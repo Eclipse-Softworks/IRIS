@@ -148,14 +148,14 @@
   },
   "Bring stdlib": {
     "prefix": "bring",
-    "body": ["bring std.${1|adaptive,ais,async,bitset,collections,container,crypto,csv,dataframe,dataset,deque,ffi,fmt,fs,heap,http,http_server,iter,json,kv,llm,log,math,meta,meta_learning,ml,net,nn,os,path,queue,reflect,rl,ros2,serial,set,speculation,sql,stochastic,string,svg,table,tensor,tensorx,termplot,testing,time,uncertainty,unicode|}"],
+    "body": ["bring std.${1|adaptive,ais,async,bitset,buffer,collections,container,crypto,csv,dataframe,dataset,deque,ffi,fmt,fs,heap,http,http_server,iter,json,kv,llm,log,math,meta,meta_learning,ml,net,nn,os,path,pcap,queue,reflect,rl,ros2,serial,set,speculation,sql,stochastic,string,svg,table,tensor,tensorx,termplot,testing,time,tls,ui,ui_icons,ui_layout,ui_motion,ui_protocol,ui_theme,ui_widgets,uncertainty,unicode|}"],
     "description": "Import a stdlib module"
   },
   "List operations": {
     "prefix": "list",
     "body": [
       "var ${1:lst} = list()",
-      "push(${1:lst}, ${2:value});"
+      "push(${1:lst}, ${2:value})"
     ],
     "description": "Create and populate a list"
   },
@@ -163,25 +163,23 @@
     "prefix": "option",
     "body": [
       "val ${1:opt} = ${2:some(value)}",
-      "if is_some(${1:opt}) {",
-      "\tval ${3:v} = unwrap(${1:opt})",
-      "\t$0",
+      "when ${1:opt} {",
+      "\tsome(${3:v}) => $0,",
+      "\tnone => ${4:0},",
       "}"
     ],
-    "description": "Option type with is_some check"
+    "description": "Handle an option<T> value with pattern matching"
   },
   "Result handling": {
     "prefix": "result",
     "body": [
       "val ${1:res} = ${2:ok(value)}",
-      "if is_ok(${1:res}) {",
-      "\tval ${3:v} = unwrap(${1:res})",
-      "\t$0",
-      "} else {",
-      "\tpanic(\"error\")",
+      "when ${1:res} {",
+      "\tok(${3:v}) => $0,",
+      "\terr(${4:msg}) => panic(${4:msg}),",
       "}"
     ],
-    "description": "Result type with is_ok check"
+    "description": "Handle a result<T> value with pattern matching"
   },
   "Print to_str": {
     "prefix": "print",
@@ -1192,5 +1190,90 @@
       "val (${3:lo}, ${4:hi}) = nig_credible_interval(${1:post})"
     ],
     "description": "Update a conjugate Normal-Inverse-Gamma posterior and compute its credible interval"
+  },
+  "Copy Record": {
+    "prefix": "copyrecord",
+    "body": [
+      "copy record ${1:Point} {",
+      "\t${2:x}: ${3:f64} = ${4:0.0},",
+      "\t${5:y}: ${3:f64} = ${6:0.0},",
+      "}"
+    ],
+    "description": "Define a bitwise-Copy value record (free to pass by value without moves under --strict-ownership)"
+  },
+  "Public Copy Record": {
+    "prefix": "pubcopyrecord",
+    "body": [
+      "pub copy record ${1:Metrics} {",
+      "\t${2:value}: ${3:f64} = ${4:0.0},",
+      "}"
+    ],
+    "description": "Define a public bitwise-Copy value record"
+  },
+  "RAII Drop Guard": {
+    "prefix": "impldrop",
+    "body": [
+      "impl Drop for ${1:Guard} {",
+      "\tdef drop(self: ${1:Guard}) -> i64 {",
+      "\t\t${0:return 0}",
+      "\t}",
+      "}"
+    ],
+    "description": "Implement deterministic RAII scope-exit cleanup via the built-in Drop trait"
+  },
+  "Clone Trait Implementation": {
+    "prefix": "implclone",
+    "body": [
+      "impl Clone for ${1:Type} {",
+      "\tdef clone(self: &${1:Type}) -> ${1:Type} {",
+      "\t\treturn ${1:Type} { $0 }",
+      "\t}",
+      "}"
+    ],
+    "description": "Implement explicit deep duplication via the Clone trait"
+  },
+  "Zero-Cost Borrow Function": {
+    "prefix": "borrowfn",
+    "body": [
+      "def ${1:inspect}(${2:item}: &${3:Type}) -> ${4:i64} {",
+      "\t${0:return 0}",
+      "}"
+    ],
+    "description": "Read-only borrowed parameter (&T) with zero move and zero retain/release overhead"
+  },
+  "Option Coalesce": {
+    "prefix": "coalesce",
+    "body": [
+      "val ${1:value} = ${2:opt} ?? ${0:fallback}"
+    ],
+    "description": "Unwrap an option/nullable value with a default fallback using ??"
+  },
+  "Raw String": {
+    "prefix": "rstr",
+    "body": [
+      "r\"${0:C:\\path\\to\\file}\""
+    ],
+    "description": "Raw string literal r\"...\" with no escape interpretation"
+  },
+  "Static Assert": {
+    "prefix": "staticassert",
+    "body": [
+      "static_assert(${1:condition})"
+    ],
+    "description": "Assert a constant expression condition at compile time"
+  },
+  "UI Owned RAII Host": {
+    "prefix": "uiowned",
+    "body": [
+      "bring std.ui",
+      "",
+      "val lib = when ui_open_native_host(UiHostMode.Desktop, \"${1:IRIS App}\", ${2:1024}, ${3:640}, \"\") {",
+      "\tok(l) => l,",
+      "\terr(msg) => panic(msg),",
+      "}",
+      "val _host_guard = OwnedUiHost { lib: lib }",
+      "val buf_guard = OwnedDrawBuffer { buf: draw_buf_new(${4:131072}) }"
+    ],
+    "description": "Wrap NativeUiLib and DrawBuffer in std.ui RAII Drop guards for automatic scope-exit cleanup"
   }
 }

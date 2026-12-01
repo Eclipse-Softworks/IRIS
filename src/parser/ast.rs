@@ -837,12 +837,15 @@ pub struct AstFieldDef {
 }
 
 /// A struct definition: `record Name { field: type, ... }`.
+/// A struct definition: `[copy] record Name { field: type, ... }`.
 #[derive(Debug, Clone)]
 pub struct AstStructDef {
     pub name: Ident,
     pub type_params: Vec<AstGenericParam>,
     pub fields: Vec<AstFieldDef>,
     pub span: Span,
+    /// Whether this struct is opt-in bitwise `Copy` (`copy record`).
+    pub is_copy: bool,
     /// Whether this struct is publicly exported (`pub record`).
     pub is_pub: bool,
     /// Doc comment (`/// ...`) preceding this item, if any.

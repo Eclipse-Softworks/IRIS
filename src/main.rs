@@ -1003,6 +1003,9 @@ fn run() {
             if cli.strict_effects {
                 iris::set_strict_effects(true);
             }
+            if cli.strict_ownership {
+                iris::set_strict_ownership(true);
+            }
             if cli.simd {
                 iris::codegen::simd::set_enabled(true);
             }

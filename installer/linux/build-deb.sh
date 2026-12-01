@@ -9,7 +9,7 @@
 # ──────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
-VERSION="1.0.0-rc3"
+VERSION="1.1.0-rc3"
 ARCH="amd64"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -117,7 +117,7 @@ fi
 # ── Generate man page ────────────────────────────────────────────────────
 echo "[3/5] Generating man page..."
 cat > "$PKG_DIR/usr/share/man/man1/iris.1" << 'MANEOF'
-.TH IRIS 1 "2026" "iris 1.0.0-rc3" "IRIS Language"
+.TH IRIS 1 "2026" "iris 1.1.0-rc3" "IRIS Language"
 .SH NAME
 iris \- IRIS programming language compiler and toolchain
 .SH SYNOPSIS

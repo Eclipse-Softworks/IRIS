@@ -185,12 +185,17 @@ typedef enum {
     IRIS_TAG_WEAK_REF = 21,
     /* Flat LLVM record pointer stored in a type-erased collection. */
     IRIS_TAG_NATIVE_OBJECT = 22,
-    /* An `async def` task handle (never freed, so not refcounted). */
+    /* An `async def` task handle (refcounted via IRIS_RC_TASK). */
     IRIS_TAG_TASK = 23,
+    IRIS_TAG_TENSOR = 24,
+    IRIS_TAG_TRAIT_OBJECT = 25,
 } IrisTag;
 
+#define IRIS_VFLAG_ARENA 1u
+
 typedef struct IrisVal {
-    IrisTag tag;
+    IrisTag  tag;
+    uint32_t vflags;
     union {
         int64_t  i64;
         int32_t  i32;
@@ -312,6 +317,8 @@ typedef enum {
     IRIS_RC_TASK_GROUP = 11,
     IRIS_RC_WEAK_REF   = 12,
     IRIS_RC_NATIVE_OBJECT = 13,
+    IRIS_RC_TENSOR     = 14,
+    IRIS_RC_TASK       = 15,
 } IrisRcKind;
 
 /* Compiler-generated destructor for a nominal record. It releases the record's
@@ -320,6 +327,7 @@ typedef void (*IrisNativeDropFn)(void *);
 
 void iris_register_native_drop(void *ptr, IrisNativeDropFn fn);
 void iris_forget_native_drop(void *ptr);
+void iris_trait_object_drop(void *ptr);
 
 // ---------------------------------------------------------------------------
 // Boxing / unboxing
@@ -346,6 +354,7 @@ IrisVal* iris_box_atomic(IrisAtomic* atomic);
 IrisVal* iris_box_mutex(IrisMutex* mutex);
 IrisVal* iris_box_grad(IrisGrad* grad);
 IrisVal* iris_box_sparse(IrisSparse* sparse);
+IrisVal* iris_box_tensor(void* tensor);
 int64_t  iris_unbox_i64(IrisVal* v);
 double   iris_unbox_f64(IrisVal* v);
 int      iris_unbox_bool(IrisVal* v);
@@ -363,6 +372,8 @@ IrisGrad*     iris_unbox_grad(IrisVal* v);
 IrisSparse*   iris_unbox_sparse(IrisVal* v);
 void*         iris_unbox_native_object(IrisVal* v);
 void*         iris_unbox_task(IrisVal* v);
+void*         iris_unbox_tensor(IrisVal* v);
+void*         iris_unbox_pop_ptr(IrisVal* box, int32_t kind);
 
 // ---------------------------------------------------------------------------
 // Print
@@ -475,9 +486,13 @@ IrisVal*  iris_list_pop(IrisList* list);
 // ---------------------------------------------------------------------------
 IrisMap* iris_map_new(void);
 void     iris_map_set(IrisMap* map, IrisVal* key, IrisVal* val);
+void     iris_map_set_str(IrisMap* map, const char* key_str, IrisVal* val);
 IrisOption* iris_map_get(IrisMap* map, IrisVal* key);
+IrisOption* iris_map_get_str(IrisMap* map, const char* key_str);
 int      iris_map_contains(IrisMap* map, IrisVal* key);
+int      iris_map_contains_str(IrisMap* map, const char* key_str);
 void     iris_map_remove(IrisMap* map, IrisVal* key);
+void     iris_map_remove_str(IrisMap* map, const char* key_str);
 int64_t  iris_map_len(IrisMap* map);
 
 // ---------------------------------------------------------------------------

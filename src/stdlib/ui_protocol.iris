@@ -42,7 +42,7 @@ pub record HostEvent {
 }
 
 /// Current host surface metrics in logical pixels and display scale.
-pub record WindowMetrics {
+pub copy record WindowMetrics {
     width: f64 = 800.0,
     height: f64 = 600.0,
     scale: f64 = 1.0,
@@ -50,7 +50,7 @@ pub record WindowMetrics {
 }
 
 /// Measured bounding extent of shaped text from `cosmic-text`.
-pub record TextMetrics {
+pub copy record TextMetrics {
     width: f64 = 0.0,
     height: f64 = 18.0,
     lines: i64 = 1,
@@ -66,7 +66,7 @@ pub record UiCameraInfo {
 }
 
 /// Four independent corner radii, ordered top-left, top-right, bottom-right, bottom-left.
-pub record UiRadii {
+pub copy record UiRadii {
     tl: f64 = 0.0,
     tr: f64 = 0.0,
     br: f64 = 0.0,
@@ -74,7 +74,7 @@ pub record UiRadii {
 }
 
 /// Row-major affine transform: `(x', y') = (a*x + c*y + e, b*x + d*y + f)`.
-pub record UiTransform {
+pub copy record UiTransform {
     a: f64 = 1.0,
     b: f64 = 0.0,
     c: f64 = 0.0,
@@ -84,13 +84,13 @@ pub record UiTransform {
 }
 
 /// One colour stop in a linear or radial gradient (`offset` is 0..1).
-pub record UiGradientStop {
+pub copy record UiGradientStop {
     offset: f64 = 0.0,
     color: UiColor = UiColor {},
 }
 
 /// One verb of an arbitrary vector path: 1=move, 2=line, 3=quad, 4=cubic, 5=close.
-pub record UiPathVerb {
+pub copy record UiPathVerb {
     kind: i64 = 0,
     x1: f64 = 0.0,
     y1: f64 = 0.0,
@@ -101,7 +101,7 @@ pub record UiPathVerb {
 }
 
 /// Reusable 4-byte-word-aligned command buffer backed by `std.ffi` out cells.
-pub record DrawBuffer {
+pub copy record DrawBuffer {
     cell: i64 = 0,
     byte_cap: i64 = 0,
     word_len: i64 = 4,
@@ -110,7 +110,7 @@ pub record DrawBuffer {
 }
 
 /// Handle bundle owning an open `iris_ui_host` session and preallocated scratch cells.
-pub record NativeUiLib {
+pub copy record NativeUiLib {
     dll: i64 = 0,
     host: i64 = 0,
     scratch_in: i64 = 0,
@@ -1543,4 +1543,31 @@ pub def ui_frame_pool_resume(handle: i64) -> i64 effect ffi {
 /// Reclaim all pool-scoped allocations from `handle` after detaching any surviving state.
 pub def ui_frame_pool_destroy(handle: i64) -> i64 effect ffi {
     return iris_ui_pool_destroy(handle)
+}
+
+/// Deterministic destructor contract for RAII resource guards.
+pub trait Drop {
+    def drop(self: Self) -> i64 effect ffi
+}
+
+/// RAII wrapper that closes an open `NativeUiLib` host session automatically on scope exit.
+pub record OwnedUiHost {
+    lib: NativeUiLib = NativeUiLib {},
+}
+
+impl Drop for OwnedUiHost {
+    def drop(self: OwnedUiHost) -> i64 effect ffi {
+        return ui_close_native_host(self.lib)
+    }
+}
+
+/// RAII wrapper that frees a `DrawBuffer` automatically on scope exit.
+pub record OwnedDrawBuffer {
+    buf: DrawBuffer = DrawBuffer {},
+}
+
+impl Drop for OwnedDrawBuffer {
+    def drop(self: OwnedDrawBuffer) -> i64 effect ffi {
+        return draw_buf_free(self.buf)
+    }
 }

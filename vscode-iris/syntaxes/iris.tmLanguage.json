@@ -16,6 +16,9 @@
       "include": "#fstrings"
     },
     {
+      "include": "#raw_strings"
+    },
+    {
       "include": "#strings"
     },
     {
@@ -93,6 +96,9 @@
           "end": "$",
           "patterns": [
             {
+              "include": "#raw_strings"
+            },
+            {
               "include": "#strings"
             },
             {
@@ -148,12 +154,18 @@
         }
       ]
     },
+    "raw_strings": {
+      "comment": "Raw string literals r\"...\" without escape processing",
+      "name": "string.quoted.other.raw.iris",
+      "begin": "\\br\"",
+      "end": "\""
+    },
     "chars": {
-      "comment": "Single-quoted character literal ('A', '\\n')",
+      "comment": "Single-quoted character literal ('A', '\\n', '\\0')",
       "patterns": [
         {
           "name": "string.quoted.single.iris",
-          "match": "'(?:[^'\\\\]|(\\\\[ntr\\\\'\"]))'",
+          "match": "'(?:[^'\\\\]|(\\\\[ntr0\\\\'\"]))'",
           "captures": {
             "1": {
               "name": "constant.character.escape.iris"
@@ -221,6 +233,9 @@
           "include": "#numbers"
         },
         {
+          "include": "#raw_strings"
+        },
+        {
           "include": "#strings"
         },
         {
@@ -259,12 +274,15 @@
         },
         {
           "name": "meta.type.definition.iris",
-          "match": "\\b(record|choice|model|trait)\\s+([A-Z][a-zA-Z0-9_]*)\\b",
+          "match": "\\b(?:(copy)\\s+)?(record|choice|model|trait)\\s+([A-Z][a-zA-Z0-9_]*)\\b",
           "captures": {
             "1": {
-              "name": "keyword.declaration.iris"
+              "name": "storage.modifier.iris"
             },
             "2": {
+              "name": "keyword.declaration.iris"
+            },
+            "3": {
               "name": "entity.name.type.iris"
             }
           }
@@ -328,7 +346,7 @@
         },
         {
           "name": "storage.modifier.iris",
-          "match": "\\b(pub|extern|unsafe|move|dyn|mut)\\b"
+          "match": "\\b(pub|extern|unsafe|move|dyn|mut)\\b|\\b(copy)(?=\\s+record\\b)"
         },
         {
           "name": "keyword.declaration.iris",
@@ -364,9 +382,14 @@
           "match": "\\b(task_group|weak_ref|channel|atomic|bitset|option|result|sparse|tensor|deque|mutex|tuple|Cell|Dual|cell|chan|grad|list|task|map|set)\\b"
         },
         {
+          "comment": "Built-in compiler traits",
+          "name": "support.type.iris",
+          "match": "\\b(Drop|Clone|Copy|Eq|Ord|Hash|Show|Default)\\b"
+        },
+        {
           "comment": "Native Desktop UI stdlib types (std.ui*)",
           "name": "support.type.iris",
-          "match": "\\b(UiButtonVariant|BoxConstraints|UiGradientStop|UiInteraction|UiNeuralGraph|WindowMetrics|BarChartSpec|SpringConfig|UiBreakpoint|UiCameraInfo|UiExtraState|ChartSeries|NativeUiLib|TextMetrics|UiAppConfig|UiElevation|UiEventKind|UiFrameStep|UiGraphLink|UiGraphNode|UiOptionBox|UiTransform|DrawBuffer|SelectSpec|TensorSpec|UiHostMode|UiPathVerb|UiReactive|WidgetKind|HostEvent|ImageSpec|RadarBlip|RadarSpec|SignalBox|UiJustify|UiListBox|MenuSpec|StatSpec|TabsSpec|UiCursor|UiInsets|UiMotion|UiSpring|UiAlign|UiClock|UiColor|UiRadii|UiState|UiStyle|UiTheme|UiToast|UiTween|UiEase|UiIcon|UiNode|UiRect|UiSize|UiTone|UiTree)\\b"
+          "match": "\\b(UiButtonVariant|OwnedDrawBuffer|BoxConstraints|UiGradientStop|UiInteraction|UiNeuralGraph|WindowMetrics|BarChartSpec|SpringConfig|UiBreakpoint|UiCameraInfo|UiExtraState|OwnedUiHost|ChartSeries|NativeUiLib|TextMetrics|UiAppConfig|UiElevation|UiEventKind|UiFrameStep|UiGraphLink|UiGraphNode|UiOptionBox|UiTransform|DrawBuffer|SelectSpec|TensorSpec|UiHostMode|UiPathVerb|UiReactive|WidgetKind|HostEvent|ImageSpec|RadarBlip|RadarSpec|SignalBox|UiJustify|UiListBox|MenuSpec|StatSpec|TabsSpec|UiCursor|UiInsets|UiMotion|UiSpring|UiAlign|UiClock|UiColor|UiRadii|UiState|UiStyle|UiTheme|UiToast|UiTween|UiEase|UiIcon|UiNode|UiRect|UiSize|UiTone|UiTree)\\b"
         },
         {
           "comment": "AI, ML, AD, LLM & Autonomy stdlib types",
@@ -406,7 +429,7 @@
         {
           "comment": "Core I/O, Strings, Options/Results, Regex builtins",
           "name": "support.function.builtin.iris",
-          "match": "\\b(regex_replace_all|json_stringify|regex_find_all|regex_replace|str_pad_right|str_pad_left|regex_match|starts_with|str_replace|str_reverse|unwrap_err|ends_with|exit_code|parse_f64|parse_i64|read_line|str_bytes|str_chars|str_count|str_index|unwrap_or|contains|eprintln|read_f64|read_i64|to_lower|to_upper|char_at|is_none|is_some|println|replace|type_of|assert|concat|format|is_err|repeat|to_f64|to_i64|to_str|unwrap|is_ok|panic|print|slice|split|args|exit|find|join|none|some|trim|err|len|ok)\\b"
+          "match": "\\b(regex_replace_all|json_stringify|regex_find_all|static_assert|regex_replace|str_pad_right|const_assert|str_pad_left|regex_match|starts_with|str_replace|str_reverse|unwrap_err|ends_with|exit_code|parse_f64|parse_i64|read_line|str_bytes|str_chars|str_count|str_index|unwrap_or|contains|eprintln|read_f64|read_i64|to_lower|to_upper|char_at|is_none|is_some|println|replace|type_of|assert|concat|format|is_err|repeat|to_f64|to_i64|to_str|unwrap|is_ok|panic|print|slice|split|args|exit|find|join|none|some|trim|err|len|ok)\\b"
         },
         {
           "comment": "Math, Bitwise & Checked/Wrapping arithmetic builtins",
@@ -464,82 +487,82 @@
           "match": "\\b(ui_run_loop|ui_set_root|ui_tree_new|draw_toast|map_signal|nord_theme|signal_get|signal_new|signal_set|tone_color|ui_divider|ui_heading|ui_run_app|ui_spinner|ui_stepper|with_alpha|color_css|draw_glow|draw_icon|mix_color|pack_rgba|ui_avatar|ui_button|ui_drawer|ui_layout|ui_select|ui_slider|ui_spacer|ui_toggle|draw_kbd|ui_badge|ui_image|ui_label|ui_modal|ui_paint|ui_radio|ui_stack|hex_rgb|lighten|ui_card|ui_chip|ui_grid|ui_icon|ui_menu|ui_tabs|ui_wrap|darken|ui_col|ui_new|ui_row|rgba|rgb)\\b"
         },
         {
-          "comment": "Embedded Standard Library functions (58 modules) (1/16)",
+          "comment": "Embedded Standard Library functions (59 modules) (1/16)",
           "name": "support.function.stdlib.iris",
           "match": "\\b(adaptive_set_min_observations_for_retrain|adaptive_predict_with_uncertainty|adaptive_uncertainty_bayes_update|sigmoid_deriv_from_output_local|adaptive_set_retrain_threshold|gaussian_posterior_precision|model_health_mean_latency_ms|replay_buffer_sample_indices|tf_static_broadcaster_create|adaptive_set_risk_threshold|adaptive_current_threshold|adaptive_observation_count|adaptive_set_learning_rate|byte_buffer_to_ascii_lossy|gaussian_credible_interval|model_expected_free_energy|nig_mean_credible_interval|rows_to_supervised_dataset|software_governor_add_rule|action_server_create_with|llm_authorization_headers|pcap_create_global_header|pcap_create_packet_record|sigmoid_deriv_from_output|world_model_predict_state|adaptive_adapt_threshold|byte_buffer_write_u16_be|byte_buffer_write_u16_le|byte_buffer_write_u32_be|byte_buffer_write_u32_le|contextual_bandit_select|contextual_bandit_update|contextual_bandit_values|local_pytorch_train_step|model_session_train_step|pcap_parse_global_header|set_symmetric_difference|tcp_listen_local_checked|active_inference_choose|active_inference_select|adaptive_should_retrain|autopilot_with_learning|byte_buffer_read_u16_be|byte_buffer_read_u16_le|byte_buffer_read_u32_be|byte_buffer_read_u32_le|bytes_timing_safe_equal|confusion_matrix_binary|gaussian_posterior_mean|legacy_create_publisher|linear_regression_train|model_health_error_rate|model_session_run_batch|nig_predictive_variance|param_declare_f64_range|param_declare_i64_range|pomdp_observation_probs|population_best_fitness|speculate_transactional|speculate_with_fallback|subscription_create_qos|transform_buffer_lookup|adaptive_learning_rate|cancellation_requested|chacha20_quarter_round|llm_response_from_json|meta_performance_trend|pomdp_learn_likelihood|pomdp_learn_transition|predict_next_telemetry|prob_exceeds_threshold|running_stats_variance|software_governor_step|sql_rows_to_f64_column|tanh_deriv_from_output)\\b"
         },
         {
-          "comment": "Embedded Standard Library functions (58 modules) (2/16)",
+          "comment": "Embedded Standard Library functions (59 modules) (2/16)",
           "name": "support.function.stdlib.iris",
           "match": "\\b(tf_broadcaster_destroy|tls_parse_client_hello|action_client_destroy|action_server_destroy|active_inference_step|adaptive_record_error|agent_production_step|contextual_bandit_new|goal_publish_feedback|is_ascii_alphanumeric|lifecycle_node_create|lifecycle_state_label|linear_model_variance|nig_credible_interval|onnx_get_output_count|pomdp_novelty_weights|pomdp_set_preferences|pomdp_state_ambiguity|risk_adjusted_predict|software_governor_new|sql_parse_f64_or_zero|tcp_read_with_timeout|tcp_write_all_checked|tf_broadcaster_create|action_client_create|action_server_create|adaptive_reset_stats|adaptive_train_batch|aes128_decrypt_block|aes128_encrypt_block|aes128_key_expansion|agent_record_outcome|aif_decide_permitted|binary_cross_entropy|byte_buffer_contains|byte_buffer_from_hex|byte_buffer_from_str|byte_buffer_has_null|clean_numeric_column|client_wait_response|epoch_ms_to_datetime|expected_free_energy|levenshtein_distance|lifecycle_deactivate|lifecycle_set_result|linear_model_predict|meta_update_efficacy|model_health_observe|normalize_whitespace|onnx_get_input_count|onnx_get_output_name|policy_gradient_loss|pomdp_set_likelihood|pomdp_set_transition|publisher_create_qos|quaternion_conjugate|quaternion_normalize|replay_buffer_sample|running_stats_update|safety_permitted_now|sample_few_shot_task|sql_query_f64_column|subscription_destroy|subscription_matches|task_group_cancelled|tcp_shutdown_checked|tensor_cross_entropy|tensorflow_run_multi|transform_buffer_new|transform_buffer_set|websocket_accept_key|action_server_ready|adapt_learning_rate|adaptive_mean_error|bitset_from_indices)\\b"
         },
         {
-          "comment": "Embedded Standard Library functions (58 modules) (3/16)",
+          "comment": "Embedded Standard Library functions (59 modules) (3/16)",
           "name": "support.function.stdlib.iris",
           "match": "\\b(bitset_intersection|brownian_increments|categorical_entropy|clean_numeric_value|client_wait_service|context_create_with|dataset_batch_count|datetime_to_epoch_s|http_request_method|is_ascii_alphabetic|is_parameter_change|layer_weight_offset|lifecycle_configure|lifecycle_is_active|linear_model_update|llm_chat_with_tools|logreg_predict_prob|mlp_train_step_adam|model_registry_find|model_session_close|nn_ad_squared_error|onnx_get_input_name|publish_float64_obj|quaternion_multiply|safety_require_when|serial_send_reading|sgd_momentum_update|sql_query_xy_params|subscription_create|tcp_connect_checked|tensor_ad_from_data|tensor_ad_parameter|tensor_batch_matmul|tensor_pool_destroy|variance_confidence|viability_bound_new|ws_server_handshake|action_wait_result|action_wait_server|adaptive_get_param|adaptive_is_unsafe|adaptive_set_param|aes128_decrypt_cbc|aes128_encrypt_cbc|agent_loop_rewards|async_queued_tasks|async_worker_count|autonomic_rule_new|byte_buffer_concat|byte_buffer_to_hex|constitution_check|deque_rotate_right|duration_from_secs|executor_spin_once|http_tls_available|is_ascii_lowercase|is_ascii_uppercase|legacy_create_node|lifecycle_activate|lifecycle_shutdown|llm_assistant_turn|model_registry_add|model_registry_new|model_session_open|node_uses_sim_time|param_declare_bool|param_declare_json|path_has_extension|pomdp_policy_value|pytorch_train_step|replay_buffer_push|safety_forbid_when|safety_keep_within|speculate_envelope|standardize_matrix)\\b"
         },
         {
-          "comment": "Embedded Standard Library functions (58 modules) (4/16)",
+          "comment": "Embedded Standard Library functions (59 modules) (4/16)",
           "name": "support.function.stdlib.iris",
           "match": "\\b(tcp_accept_checked|tcp_close_listener|tcp_listen_checked|tensor_ad_backward|tensor_shape_clone|transform_identity|adaptive_get_risk|adaptive_n_params|agent_runtime_new|aif_with_learning|aif_with_sampling|bernoulli_entropy|bitset_difference|bitset_intersects|bitset_to_indices|byte_buffer_slice|byte_buffer_zeros|channel_unbounded|count_subscribers|dataset_get_batch|dataset_normalize|deque_rotate_left|file_close_stream|file_write_stream|goal_feedback_msg|goal_is_canceling|homeostat_add_var|homeostat_is_safe|http_post_request|http_request_path|layer_bias_offset|lifecycle_cleanup|lifecycle_trigger|linear_model_load|linear_model_save|llm_messages_json|maml_inner_update|min_max_normalize|mlp_predict_class|model_session_run|next_power_of_two|nn_ad_linear_relu|param_declare_f64|param_declare_i64|param_declare_str|path_matches_glob|population_evolve|population_ranked|probs_log_softmax|publisher_destroy|publisher_matches|pytorch_run_multi|q_learning_update|quaternion_rotate|replay_buffer_new|risk_observations|round_to_decimals|running_stats_new|running_stats_std|safety_policy_new|serial_write_line|strip_json_quotes|tcp_close_checked|tensor_ad_sigmoid|tensor_layer_norm|tf_buffer_destroy|timing_safe_equal|tls_calculate_ja3|tls_calculate_ja4|tournament_select|transform_compose|transform_inverse|viability_predict|wall_timer_create|ws_unmask_payload)\\b"
         },
         {
-          "comment": "Embedded Standard Library functions (58 modules) (5/16)",
+          "comment": "Embedded Standard Library functions (59 modules) (5/16)",
           "name": "support.function.stdlib.iris",
           "match": "\\b(action_send_goal|adaptive_observe|adaptive_predict|assert_approx_eq|autonomy_v2_step|bitset_is_subset|boltzmann_sample|byte_buffer_find|byte_buffer_push|constitution_add|constitution_new|count_publishers|create_publisher|curiosity_reward|discount_rewards|dissect_ethernet|duration_from_ms|error_confidence|ewc_penalty_grad|file_open_stream|file_read_stream|gc_collect_sweep|genome_crossover|hamming_distance|homeostat_update|http_get_request|http_status_code|is_missing_token|linear_model_new|llm_message_json|llm_request_json|local_onnx_model|log_prob_softmax|ml_backend_ready|model_health_new|nig_update_batch|node_create_with|path_is_absolute|pcap_read_packet|population_score|publisher_create|rc4_crypt_buffer|safety_condition|safety_permitted|serial_configure|serial_read_line|serial_write_pin|set_intersection|sql_query_params|table_decode_row|table_encode_row|tcp_close_server|tcp_listen_local|tcp_read_bounded|tensor_ad_matmul|tensor_attention|tensor_from_data|tensor_pool_init|tf_buffer_create|tf_can_transform|tls_parse_record|train_test_split|udp_close_socket|viability_assess|viability_choose|wait_for_message|zeros_like_local|action_accepted|action_goal_msg|aes_unpad_pkcs7|aif_with_drives|bitset_is_empty|brownian_motion|byte_buffer_get|byte_buffer_new)\\b"
         },
         {
-          "comment": "Embedded Standard Library functions (58 modules) (6/16)",
+          "comment": "Embedded Standard Library functions (59 modules) (6/16)",
           "name": "support.function.stdlib.iris",
           "match": "\\b(byte_buffer_set|bytes_to_base64|channel_bounded|codepoint_count|context_destroy|dataset_shuffle|deque_from_list|ewc_consolidate|format_duration|goal_result_msg|is_ascii_letter|is_continuation|is_power_of_two|lifecycle_state|list_remove_val|llm_tool_result|local_model_run|map_values_list|mapek_agent_new|matrix_col_mean|meta_train_step|nig_std_of_mean|normal_mu_sigma|normalize_angle|normalize_input|out_write_bytes|path_components|pcap_format_mac|pomdp_posterior|pomdp_set_prior|population_best|probs_normalize|publish_float64|publish_vector3|qos_best_effort|qos_sensor_data|queue_from_list|rc4_crypt_bytes|recv_timeout_ms|risk_confidence|risk_mean_error|safety_required|sample_variance|service_destroy|set_is_disjoint|set_is_superset|shuffle_indices|softmax_entropy|sql_exec_params|stopwatch_start|tcp_accept_conn|tcp_write_bytes|tensor_mse_grad|tensor_sgd_step|tensorflow_free|tensorflow_load|tf_buffer_local|timer_create_ns|transform_point|world_model_new|ws_decode_frame|ws_encode_frame|assert_list_eq|autopilot_step|bitset_max_bit|client_destroy|client_request|context_create|deque_contains|deque_is_empty|duration_to_ms|encode_reading|epsilon_greedy|euclidean_dist|fmt_apply_spec)\\b"
         },
         {
-          "comment": "Embedded Standard Library functions (58 modules) (7/16)",
+          "comment": "Embedded Standard Library functions (59 modules) (7/16)",
           "name": "support.function.stdlib.iris",
           "match": "\\b(fmt_float_prec|format_iso8601|graph_services|heap_from_list|internal_error|is_ascii_digit|legacy_publish|linear_forward|linear_predict|linreg_predict|list_all_equal|llm_tool_calls|llm_tools_json|logreg_predict|matrix_col_std|meta_available|mlp_adam_state|mlp_train_adam|mlp_train_step|new_task_group|normalize_list|normalize_path|onnx_run_multi|param_set_bool|param_set_json|path_find_char|pcap_format_ip|population_new|publish_string|queue_contains|queue_is_empty|risk_last_risk|risk_max_error|ros2_available|safety_resolve|sample_indices|service_create|set_difference|softmax_sample|spin_node_once|sql_rows_to_xy|stopwatch_stop|tcp_close_conn|tcp_connect_to|tcp_read_bytes|tcp_write_conn|tensor_ad_data|tensor_ad_grad|tensor_ad_item|tensor_ad_relu|tensor_ad_tanh|tensor_matmul2|tensor_max_val|tensor_min_val|tensor_sigmoid|tensor_softmax|tensorflow_run|unc_confidence|with_extension|ws_extract_key|ws_send_binary|action_cancel|action_status|adaptive_free|adaptive_name|aes_pad_pkcs7|aif_agent_new|apply_sigmoid|assert_str_eq|autopilot_new|belief_update|bitset_create|brownian_path|brownian_step|client_create)\\b"
         },
         {
-          "comment": "Embedded Standard Library functions (58 modules) (8/16)",
+          "comment": "Embedded Standard Library functions (59 modules) (8/16)",
           "name": "support.function.stdlib.iris",
           "match": "\\b(csv_col_count|csv_emit_rows|csv_parse_row|csv_row_count|dataset_split|days_in_month|dense_forward|deque_to_list|dequeue_queue|few_shot_task|fmt_find_type|frame_payload|generate_uuid|genome_mutate|genome_random|goal_canceled|heap_contains|heap_is_empty|heap_pop_heap|homeostat_new|http_response|http_serve_mt|identity_pose|is_transition|is_whitespace|json_get_bool|json_set_bool|kv_write_file|llm_tool_json|mas_consensus|mlp_eval_loss|msg_from_json|msg_set_stamp|normal_sample|novelty_score|out_str_range|param_set_f64|param_set_i64|param_set_str|parse_reading|partition_i64|path_join_all|path_to_posix|pomdp_predict|ppo_clip_loss|probs_softmax|publish_int64|publish_twist|publisher_msg|q_best_action|qos_keep_last|queue_compact|queue_to_list|rc4_crypt_str|service_reply|set_from_list|set_is_subset|sigmoid_deriv|slice_reverse|split_indices|table_col_idx|tcp_listen_on|tcp_read_conn|tensor_ad_add|tensor_ad_div|tensor_ad_mul|tensor_ad_sub|tensor_ad_sum|tensor_offset|term_plot_bar|tf_set_static|timeout_after|timer_destroy|tls_is_grease|truncate_with)\\b"
         },
         {
-          "comment": "Embedded Standard Library functions (58 modules) (9/16)",
+          "comment": "Embedded Standard Library functions (59 modules) (9/16)",
           "name": "support.function.stdlib.iris",
           "match": "\\b(udp_recv_from|adaptive_new|assert_false|bearer_token|bitset_clone|bitset_union|client_ready|codepoint_at|combinations|csv_emit_row|dataset_mean|deque_create|dissect_ipv4|duration_add|encode_query|encode_shape|encode_write|executor_add|executor_new|format_clock|format_table|frame_verify|gather_batch|gc_get_stats|genmodel_new|goal_execute|goal_request|goal_succeed|graph_topics|heap_pop_val|heap_to_list|homeovar_new|integer_sqrt|is_leap_year|is_singleton|json_num_f64|json_num_i64|json_set_f64|json_set_i64|kv_read_file|linreg_train|logreg_train|make_vector3|mas_add_role|meta_analyze|meta_emit_ir|meta_program|mle_variance|mlp_backward|msg_get_json|msg_set_bool|msg_set_f64s|msg_set_json|nn_ad_linear|node_context|node_destroy|out_f64_cell|out_i64_cell|parse_f64_or|permutations|policies_all|probs_argmax|probs_sample|publish_json|publish_pose|pytorch_free|pytorch_load|reptile_step|ros2_version|router_match|sarsa_update|select_first|serial_close|set_contains|set_is_empty)\\b"
         },
         {
-          "comment": "Embedded Standard Library functions (58 modules) (10/16)",
+          "comment": "Embedded Standard Library functions (59 modules) (10/16)",
           "name": "support.function.stdlib.iris",
           "match": "\\b(sprintf_from|sql_query_xy|strip_prefix|strip_suffix|table_insert|table_select|table_to_csv|take_vector3|tensor_numel|tensor_scale|tensor_shape|tensor_zeros|tf_lookup_at|tf_run_multi|timer_cancel|timer_create|unc_lower_95|unc_upper_95|unc_variance|ws_send_ping|ws_send_pong|ws_send_text|zero_pad_int|adam_update|aif_observe|append_text|assert_none|assert_some|assert_true|bad_request|bandit_pull|channel_len|client_call|client_send|create_node|csv_get_row|dataset_std|deque_clear|dequeue_val|dissect_tcp|dissect_udp|ewc_penalty|flatten_i64|format_date|from_base64|get_rcl_lib|goal_finish|goal_status|graph_nodes|hash_sha256|hmac_simple|hmac_verify|http_header|is_response|json_encode|json_escape|knn_predict|list_repeat|llm_message|map_has_key|max_in_list|meta_record|metacog_new|min_in_list|mlp_forward|mlp_predict|msg_set_f64|msg_set_i64|msg_set_str|nig_default|node_create|node_now_ns|normal_pair|num_threads|out_set_f32)\\b"
         },
         {
-          "comment": "Embedded Standard Library functions (58 modules) (11/16)",
+          "comment": "Embedded Standard Library functions (59 modules) (11/16)",
           "name": "support.function.stdlib.iris",
           "match": "\\b(out_set_f64|out_set_i32|out_set_i64|parse_write|path_exists|path_parent|publish_msg|pytorch_run|q_table_new|qos_control|qos_default|qos_latched|response_of|reverse_str|right_align|risk_errors|ros2_now_ns|serial_open|serial_poll|set_to_list|sha1_buffer|shape_n_out|standardize|table_where|tensor_data|tensor_full|tensor_mean|tensor_pair|tensor_relu|tensor_tanh|timer_reset|udp_send_to|windows_i64|wm_features|xavier_init|agent_loop|aif_decide|apply_relu|apply_tanh|assert_err|basic_auth|bitset_xor|call_f64_2|call_i64_2|call_i64_3|call_i64_7|call_i64_8|cancel_all|capitalize|chunks_i64|context_ok|deg_to_rad|deque_size|df_add_row|df_col_idx|elapsed_ms|event_text|filter_i64|frame_kind|goal_abort|heap_clear|heap_merge|http_serve|is_message|is_request|json_parse|json_query|leaky_relu|left_align|llm_client|make_twist|map_get_or|mapek_step|mas_assign|matrix_row)\\b"
         },
         {
-          "comment": "Embedded Standard Library functions (58 modules) (12/16)",
+          "comment": "Embedded Standard Library functions (59 modules) (12/16)",
           "name": "support.function.stdlib.iris",
           "match": "\\b(meta_apply|mlp_create|model_load|model_save|month_name|msg_resize|msg_schema|next_prime|nig_update|out_set_u8|param_bool|param_json|param_list|param_type|peek_front|pomdp_load|pomdp_save|push_front|py_version|queue_peek|rad_to_deg|read_lines|relu_deriv|request_of|ros2_error|router_add|router_new|set_remove|sgd_update|sha1_bytes|shape_n_in|slice_fill|slice_find|smoothstep|split_once|str_repeat|svg_circle|take_twist|tanh_deriv|tensor_add|tensor_div|tensor_exp|tensor_get|tensor_log|tensor_mse|tensor_mul|tensor_neg|tensor_set|tensor_sub|tensor_sum|tf_send_at|toggle_bit|torch_free|torch_load|total_size|trim_start|ucb_select|unique_i64|wm_predict|wm_rollout|word_count|write_text|zero_twist|zeros_like|LOG_DEBUG|LOG_ERROR|aif_reset|assert_eq|assert_ok|clamp_f64|clamp_i64|clear_bit|clip_list|copy_file|cpu_count)\\b"
         },
         {
-          "comment": "Embedded Standard Library functions (58 modules) (13/16)",
+          "comment": "Embedded Standard Library functions (59 modules) (13/16)",
           "name": "support.function.stdlib.iris",
           "match": "\\b(decode_at|df_filter|df_to_csv|eval_rule|extension|factorial|goal_uuid|grid_step|hash_code|heap_peek|heap_push|http_body|http_send|is_cancel|is_letter|join_path|json_bool|json_null|kb_record|kv_delete|lib_close|list_fill|list_swap|llm_embed|log_debug|log_error|make_pose|maml_eval|map_clone|map_merge|mapek_run|md5_bytes|mlp_train|msg_clone|msg_stamp|nig_prior|nn_ad_sgd|node_name|onnx_free|onnx_load|pad_right|param_f64|param_has|param_i64|param_str|peek_back|pomdp_new|pop_front|precision|push_back|queue_len|queue_new|read_text|replace_n|ros2_open|rust_open|set_clear|set_clone|set_union|slice_sum|speculate|spin_once|spin_some|sql_close|sql_query|table_len|table_new|take_pose|tf_frames|tf_lookup|to_base64|torch_run|vec_scale|zero_bias|LOG_INFO)\\b"
         },
         {
-          "comment": "Embedded Standard Library functions (58 modules) (14/16)",
+          "comment": "Embedded Standard Library functions (59 modules) (14/16)",
           "name": "support.function.stdlib.iris",
           "match": "\\b(LOG_WARN|accuracy|basename|call_f64|call_i64|call_str|category|checksum|csv_rows|day_name|f1_score|find_i64|fold_i64|from_hex|gbm_path|heap_len|heap_new|heap_pop|hypot_3d|index_of|inv_lerp|is_blank|is_close|is_digit|is_prime|is_timer|join_all|json_arr|json_get|json_new|json_obj|json_set|json_str|lib_call|lib_open|llm_chat|log_info|log_warn|make_dir|msg_bool|msg_f64s|msg_free|msg_json|msg_type|new_uuid|nig_mean|node_log|onnx_run|out_free|pad_left|pop_back|popcount|probs_kl|py_call1|r2_score|ros2_lib|rust_f64|rust_i64|sha1_str|shutdown|sign_f64|sign_i64|sql_exec|sql_open|str_join|svg_line|svg_rect|svg_save|svg_text|take_f64|take_i64|take_msg|take_str|tanh_act|trim_end)\\b"
         },
         {
-          "comment": "Embedded Standard Library functions (58 modules) (15/16)",
+          "comment": "Embedded Standard Library functions (59 modules) (15/16)",
           "name": "support.function.stdlib.iris",
           "match": "\\b(truncate|try_recv|udp_bind|unc_mean|variance|vec_mean|wm_learn|abs_f64|abs_i64|all_i64|any_i64|dirname|e_const|enqueue|ewc_new|get_bit|get_pid|goal_of|heap_of|is_even|is_goal|json_ok|kv_keys|kv_pair|map_i64|mas_new|max_f64|max_i64|md5_hex|md5_str|min_f64|min_i64|msg_f64|msg_has|msg_i64|msg_len|msg_new|msg_str|nig_dof|one_hot|out_f32|out_f64|out_i32|out_i64|out_len|out_new|out_str|pad_int|pow_i64|product|py_call|py_eval|py_exec|readdir|reverse|set_add|set_bit|set_len|set_new|sigmoid|softmax|split_n|sprintf|std_dev|sum_f64|sum_i64|svg_new|text_ok|tf_free|tf_load|tf_send|vec_add|vec_std|vec_sub|vec_var)\\b"
         },
         {
-          "comment": "Embedded Standard Library functions (58 modules) (16/16)",
+          "comment": "Embedded Standard Library functions (59 modules) (16/16)",
           "name": "support.function.stdlib.iris",
           "match": "\\b(argmax|df_col|df_len|df_new|exists|getcwd|getenv|is_odd|kb_new|kv_get|kv_set|log_at|log_kv|normal|now_ms|out_u8|printf|recall|rotl32|set_of|setenv|tf_run|tf_set|to_hex|wm_new|atan2|count|debug|delay|error|frame|hypot|lines|now_s|q_get|q_set|range|remap|shell|sleep|words|cosh|drop|fail|info|init|lerp|mean|norm|relu|sinh|stem|take|tanh|warn|dot|gae|gcd|lcm|mae|mse|now|sum|tau|pi)\\b"
         }
@@ -614,15 +637,19 @@
       "patterns": [
         {
           "name": "constant.numeric.float.iris",
-          "match": "\\b[0-9]+\\.[0-9]+([eE][+-]?[0-9]+)?\\b"
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*([eE][+-]?[0-9_]+)?\\b"
         },
         {
           "name": "constant.numeric.hex.iris",
-          "match": "\\b0x[0-9a-fA-F]+\\b"
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b"
+        },
+        {
+          "name": "constant.numeric.binary.iris",
+          "match": "\\b0[bB][01_]+\\b"
         },
         {
           "name": "constant.numeric.integer.iris",
-          "match": "\\b[0-9]+\\b"
+          "match": "\\b[0-9][0-9_]*\\b"
         }
       ]
     },

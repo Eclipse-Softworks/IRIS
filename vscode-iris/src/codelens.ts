@@ -1,8 +1,8 @@
 import * as vscode from 'vscode';
 
 export class IrisCodeLensProvider implements vscode.CodeLensProvider {
-    // Find all zero-argument function definitions: `def name()` or `pub def name()`
-    private readonly zeroArgFn = /^(?:pub\s+)?def\s+(\w+)\s*\(\s*\)/gm;
+    // Find all zero-argument function definitions: `[attr] [pub] [async|const] def name()`
+    private readonly zeroArgFn = /^\s*(?:@[A-Za-z_]\w*(?:\([^)]*\))?\s+)*(?:pub\s+)?(?:async\s+|const\s+)?def\s+(\w+)\s*\(\s*\)/gm;
 
     provideCodeLenses(document: vscode.TextDocument): vscode.CodeLens[] {
         const lenses: vscode.CodeLens[] = [];

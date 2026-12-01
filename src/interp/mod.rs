@@ -7627,6 +7627,8 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
             map.insert("raw_bytes_peak".to_string(), IrValue::I64(0));
             map.insert("pool_bytes_live".to_string(), IrValue::I64(0));
             map.insert("pool_bytes_peak".to_string(), IrValue::I64(0));
+            map.insert("rc_live".to_string(), IrValue::I64(0));
+            map.insert("tasks_live".to_string(), IrValue::I64(0));
             Ok(IrValue::Map(std::sync::Arc::new(std::sync::Mutex::new(
                 map,
             ))))

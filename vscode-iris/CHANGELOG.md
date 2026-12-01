@@ -1,5 +1,30 @@
 # IRIS Language Extension Changelog
 
+## 1.1.0
+
+### Compiler Auto-Detection & Stability
+
+- **Automatic Compiler Discovery & Directory Resolution (`src/irisExe.ts`)**:
+  - Expanded discovery to walk ancestor directories (supporting subfolder workspaces such as `projects/...`), check `$IRIS_HOME/bin`, `~/.iris/bin`, `~/.cargo/bin`, Windows/macOS/Linux standard install locations, and scan `PATH` entries directly.
+  - Supports `~`, `%VAR%`, and `$VAR` expansion in `iris.executablePath`, treats `"auto"` identically to `"iris"`, and resolves directory values such as `~/.iris/bin/` to `~/.iris/bin/iris.exe` instead of failing to launch a folder.
+  - Added resilient automatic fallback when an explicit `iris.executablePath` is missing or broken (logging a one-shot diagnostic notice instead of repeatedly failing).
+  - Cached `iris --version` probe results by normalized path + file `mtimeMs` so startup preflight and status-bar badges do not spawn redundant subprocesses.
+  - Updated workspace rebuild watcher to validate `--version` before restarting the LSP so Cargo mid-link states never trigger crash popups.
+  - Added **IRIS: Select / Auto-Detect Compiler Executable** (`iris.selectExecutable`) command and status-bar menu item.
+  - Status bar now displays pre-release suffixes cleanly (e.g. `IRIS v1.1.0-rc3`).
+
+### IRIS 1.0 (RC3) Language & Tooling Updates
+
+- **TextMate Grammar (`syntaxes/iris.tmLanguage.json`)**:
+  - Added raw string literals (`r"..."`), `'\0'` null char escapes, binary integer literals (`0b...`), and `_` numeric digit separators in decimal, float, hex, and binary literals.
+  - Added contextual `copy record` modifier/declaration highlighting, built-in traits (`Drop`, `Clone`, `Copy`, `Eq`, `Ord`, `Hash`, `Show`, `Default`), `OwnedUiHost` / `OwnedDrawBuffer` RAII UI types, and compile-time `static_assert` / `const_assert` builtins across all 59 embedded stdlib modules.
+- **Settings, Commands, Tasks, CodeLens & Test Explorer**:
+  - Added `iris.strictOwnership` (`--strict-ownership`) and `iris.defines` (`-D NAME[=VALUE]`) settings and forwarded global flags consistently across `run`, `build`, `check`, `test`, `watch`, `--emit`, Tasks (plus new `check-strict` task), and Test Explorer.
+  - Updated CodeLens and Test Explorer regexes to handle attribute-annotated (`@test`, `@inline`, etc.), `const def`, and indented `mod`-scoped functions.
+- **Snippets (`snippets/iris.json`)**:
+  - Updated `bring` module choices to all 59 registered stdlib modules (adding `buffer`, `pcap`, `tls`, `ui`, `ui_icons`, `ui_layout`, `ui_motion`, `ui_protocol`, `ui_theme`, `ui_widgets`).
+  - Added RC3 snippets (`copyrecord`, `pubcopyrecord`, `impldrop`, `implclone`, `borrowfn`, `coalesce`, `rstr`, `staticassert`, `uiowned`) and modernized `option` / `result` snippets to `when` pattern matching.
+
 ## 1.0.10
 
 ### New Features & Grammar Completeness

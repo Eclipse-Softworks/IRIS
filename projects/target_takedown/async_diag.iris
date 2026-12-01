@@ -1,0 +1,335 @@
+// Asynchronous pipeline diagnostics and hardening for Aegis:
+// 1. Bounded FrameQueue (producer vs. consumer tracking with oldest-drop backpressure)
+// 2. TaskSupervisor (spawning, reaping completed tasks, and cancelling overdue tasks)
+// 3. RegistryAudit (bounds verification for active tracks, trails, and Re-ID gallery)
+// 4. EventBus (idempotent sub_id-keyed subscriptions and bounded event ring)
+
+bring std.async
+
+pub const MAX_FRAME_QUEUE: i64 = 2
+pub const MAX_EVENT_LOG: i64 = 16
+pub const TASK_DEADLINE_US: i64 = 120000
+
+/// Bounded channel-backed frame queue monitoring producer/consumer parity and drops.
+pub record FrameQueue {
+    ch: chan<i64>,
+    last_producer_seq: i64 = -1,
+    produced_total: i64 = 0,
+    consumed_total: i64 = 0,
+    dropped_frames: i64 = 0,
+    coasted_frames: i64 = 0,
+    host_overwritten: i64 = 0,
+    queue_depth: i64 = 0,
+    peak_depth: i64 = 0,
+    consumer_ratio: f64 = 1.0,
+}
+
+/// Active async task entry supervised for completion reaping or deadline cancellation.
+pub record AsyncJob {
+    handle: task<i64>,
+    track_id: i64 = 0,
+    started_us: i64 = 0,
+    deadline_us: i64 = TASK_DEADLINE_US,
+}
+
+/// Lifecycle supervisor ensuring completed or timed-out async tasks are never leaked.
+pub record TaskSupervisor {
+    in_flight: list<AsyncJob> = list(),
+    spawned_total: i64 = 0,
+    released_total: i64 = 0,
+    cancelled_total: i64 = 0,
+    in_flight_count: i64 = 0,
+    peak_in_flight: i64 = 0,
+    worker_queued: i64 = 0,
+}
+
+/// Snapshot audit of active track registry, trajectory trails, and Re-ID gallery bounds.
+pub copy record RegistryAudit {
+    active_tracks: i64 = 0,
+    tentative_tracks: i64 = 0,
+    max_trail_len: i64 = 0,
+    total_trail_points: i64 = 0,
+    reid_gallery_len: i64 = 0,
+    pruned_tracks_total: i64 = 0,
+    evicted_reid_total: i64 = 0,
+    registry_healthy: bool = true,
+}
+
+/// Semantic tracking event emitted across the Aegis `EventBus`.
+pub choice TrackEventKind {
+    Acquired,
+    Occluded,
+    Recovered,
+    ReIdentified,
+    Locked,
+    Neutralized,
+}
+
+/// Timestamped tracking event stored in the bounded `EventBus` ring.
+pub record TrackEvent {
+    kind: TrackEventKind = TrackEventKind.Acquired,
+    track_id: i64 = 0,
+    seq: i64 = 0,
+    detail: str = "",
+}
+
+/// Registered subscriber slot keyed by unique `sub_id` to prevent callback accumulation.
+pub record Subscriber {
+    sub_id: str = "",
+    delivered: i64 = 0,
+}
+
+/// Idempotent event dispatcher with bounded recent-event history.
+pub record EventBus {
+    subscribers: list<Subscriber> = list(),
+    recent: list<TrackEvent> = list(),
+    published_total: i64 = 0,
+    deduped_upserts: i64 = 0,
+}
+
+/// Create a bounded `FrameQueue` (`MAX_FRAME_QUEUE = 2`) backed by `std.async.channel_bounded`.
+pub def frame_queue_new() -> FrameQueue effect alloc {
+    return FrameQueue { ch: channel_bounded(MAX_FRAME_QUEUE) }
+}
+
+/// Record a newly produced camera frame sequence and enforce bounded queue depth.
+pub def frame_queue_ingest(
+    fq: FrameQueue,
+    producer_seq: i64,
+    host_overwritten: i64,
+) -> FrameQueue effect thread, alloc {
+    if producer_seq <= 0 || producer_seq == fq.last_producer_seq {
+        return FrameQueue {
+            ch: fq.ch,
+            last_producer_seq: fq.last_producer_seq,
+            produced_total: fq.produced_total,
+            consumed_total: fq.consumed_total,
+            dropped_frames: fq.dropped_frames,
+            coasted_frames: fq.coasted_frames,
+            host_overwritten: host_overwritten,
+            queue_depth: channel_len(fq.ch),
+            peak_depth: fq.peak_depth,
+            consumer_ratio: fq.consumer_ratio,
+        }
+    }
+    var dropped = fq.dropped_frames
+    while channel_len(fq.ch) >= MAX_FRAME_QUEUE {
+        val _old = try_recv(fq.ch)
+        dropped = dropped + 1
+    }
+    send(fq.ch, producer_seq)
+    val depth = channel_len(fq.ch)
+    val peak = if depth > fq.peak_depth { depth } else { fq.peak_depth }
+    val prod = fq.produced_total + 1
+    val denom = if prod > 0 { to_f64(prod) } else { 1.0 }
+    val ratio = to_f64(fq.consumed_total) / denom
+    return FrameQueue {
+        ch: fq.ch,
+        last_producer_seq: producer_seq,
+        produced_total: prod,
+        consumed_total: fq.consumed_total,
+        dropped_frames: dropped,
+        coasted_frames: fq.coasted_frames,
+        host_overwritten: host_overwritten,
+        queue_depth: depth,
+        peak_depth: peak,
+        consumer_ratio: if ratio > 1.0 { 1.0 } else { ratio },
+    }
+}
+
+/// Consume the next queued frame token or record a coasted tick when no new frame arrived.
+pub def frame_queue_consume(fq: FrameQueue) -> (FrameQueue, option<i64>) effect thread, alloc {
+    val item = try_recv(fq.ch)
+    val got = when item {
+        some(_) => true,
+        none => false,
+    }
+    val next_cons = if got { fq.consumed_total + 1 } else { fq.consumed_total }
+    val next_coast = if got { fq.coasted_frames } else { fq.coasted_frames + 1 }
+    val depth = channel_len(fq.ch)
+    val denom = if fq.produced_total > 0 { to_f64(fq.produced_total) } else { 1.0 }
+    val ratio = to_f64(next_cons) / denom
+    val next_fq = FrameQueue {
+        ch: fq.ch,
+        last_producer_seq: fq.last_producer_seq,
+        produced_total: fq.produced_total,
+        consumed_total: next_cons,
+        dropped_frames: fq.dropped_frames,
+        coasted_frames: next_coast,
+        host_overwritten: fq.host_overwritten,
+        queue_depth: depth,
+        peak_depth: fq.peak_depth,
+        consumer_ratio: if ratio > 1.0 { 1.0 } else { ratio },
+    }
+    return (next_fq, item)
+}
+
+/// Cooperative async verification task spawned on Re-ID or high-confidence human confirmation.
+pub async def verify_reid_match(track_id: i64, sim_milli: i64) -> i64 effect thread, alloc {
+    await async_yield()
+    return track_id * 10000 + sim_milli
+}
+
+/// Create an empty `TaskSupervisor`.
+pub def task_supervisor_new() -> TaskSupervisor effect alloc {
+    return TaskSupervisor {}
+}
+
+/// Register a newly spawned async verification task with an explicit deadline.
+pub def task_supervisor_spawn(
+    sup: TaskSupervisor,
+    track_id: i64,
+    sim_milli: i64,
+    now_us: i64,
+) -> TaskSupervisor effect time, alloc {
+    val t = verify_reid_match(track_id, sim_milli)
+    val jobs: list<AsyncJob> = list()
+    for i in 0..list_len(sup.in_flight) {
+        list_push(jobs, list_get(sup.in_flight, i))
+    }
+    list_push(
+        jobs,
+        AsyncJob {
+            handle: t,
+            track_id: track_id,
+            started_us: now_us,
+            deadline_us: TASK_DEADLINE_US,
+        },
+    )
+    val cnt = list_len(jobs)
+    val peak = if cnt > sup.peak_in_flight { cnt } else { sup.peak_in_flight }
+    return TaskSupervisor {
+        in_flight: jobs,
+        spawned_total: sup.spawned_total + 1,
+        released_total: sup.released_total,
+        cancelled_total: sup.cancelled_total,
+        in_flight_count: cnt,
+        peak_in_flight: peak,
+        worker_queued: sup.worker_queued,
+    }
+}
+
+/// Reap finished async tasks (`task_done`) and cancel overdue tasks (`task_cancel`).
+pub def task_supervisor_tick(
+    sup: TaskSupervisor,
+    now_us: i64,
+) -> TaskSupervisor effect thread, alloc {
+    if list_len(sup.in_flight) > 0 {
+        val _pump = await async_yield()
+    }
+    val kept: list<AsyncJob> = list()
+    var released = sup.released_total
+    var cancelled = sup.cancelled_total
+    for i in 0..list_len(sup.in_flight) {
+        val job = list_get(sup.in_flight, i)
+        if task_done(job.handle) {
+            released = released + 1
+        } else if now_us - job.started_us > job.deadline_us {
+            task_cancel(job.handle)
+            cancelled = cancelled + 1
+        } else {
+            list_push(kept, job)
+        }
+    }
+    val cnt = list_len(kept)
+    return TaskSupervisor {
+        in_flight: kept,
+        spawned_total: sup.spawned_total,
+        released_total: released,
+        cancelled_total: cancelled,
+        in_flight_count: cnt,
+        peak_in_flight: sup.peak_in_flight,
+        worker_queued: async_queued_tasks(),
+    }
+}
+
+/// Cancel all remaining supervised tasks cleanly during shutdown or evaluation teardown.
+pub def task_supervisor_drain(sup: TaskSupervisor) -> TaskSupervisor effect thread, alloc {
+    var released = sup.released_total
+    var cancelled = sup.cancelled_total
+    for i in 0..list_len(sup.in_flight) {
+        val job = list_get(sup.in_flight, i)
+        if task_done(job.handle) {
+            released = released + 1
+        } else {
+            task_cancel(job.handle)
+            cancelled = cancelled + 1
+        }
+    }
+    return TaskSupervisor {
+        in_flight: list(),
+        spawned_total: sup.spawned_total,
+        released_total: released,
+        cancelled_total: cancelled,
+        in_flight_count: 0,
+        peak_in_flight: sup.peak_in_flight,
+        worker_queued: async_queued_tasks(),
+    }
+}
+
+/// Create an empty `EventBus`.
+pub def event_bus_new() -> EventBus effect alloc {
+    return EventBus {}
+}
+
+/// Idempotently register or refresh a subscriber by `sub_id` without duplicating callbacks.
+pub def event_bus_subscribe(bus: EventBus, sub_id: str) -> EventBus effect alloc {
+    val subs: list<Subscriber> = list()
+    var found = false
+    for i in 0..list_len(bus.subscribers) {
+        val s = list_get(bus.subscribers, i)
+        if s.sub_id == sub_id {
+            found = true
+        }
+        list_push(subs, s)
+    }
+    if !found {
+        list_push(subs, Subscriber { sub_id: sub_id, delivered: 0 })
+    }
+    val deduped = if found { bus.deduped_upserts + 1 } else { bus.deduped_upserts }
+    return EventBus {
+        subscribers: subs,
+        recent: bus.recent,
+        published_total: bus.published_total,
+        deduped_upserts: deduped,
+    }
+}
+
+/// Remove a subscriber by `sub_id`.
+pub def event_bus_unsubscribe(bus: EventBus, sub_id: str) -> EventBus effect alloc {
+    val subs: list<Subscriber> = list()
+    for i in 0..list_len(bus.subscribers) {
+        val s = list_get(bus.subscribers, i)
+        if s.sub_id != sub_id {
+            list_push(subs, s)
+        }
+    }
+    return EventBus {
+        subscribers: subs,
+        recent: bus.recent,
+        published_total: bus.published_total,
+        deduped_upserts: bus.deduped_upserts,
+    }
+}
+
+/// Publish a tracking lifecycle event to all registered subscribers and a bounded event ring.
+pub def event_bus_publish(bus: EventBus, ev: TrackEvent) -> EventBus effect alloc {
+    val subs: list<Subscriber> = list()
+    for i in 0..list_len(bus.subscribers) {
+        val s = list_get(bus.subscribers, i)
+        list_push(subs, Subscriber { sub_id: s.sub_id, delivered: s.delivered + 1 })
+    }
+    val ring: list<TrackEvent> = list()
+    val n = list_len(bus.recent)
+    val start = if n >= MAX_EVENT_LOG { n - (MAX_EVENT_LOG - 1) } else { 0 }
+    for i in start..n {
+        list_push(ring, list_get(bus.recent, i))
+    }
+    list_push(ring, ev)
+    return EventBus {
+        subscribers: subs,
+        recent: ring,
+        published_total: bus.published_total + 1,
+        deduped_upserts: bus.deduped_upserts,
+    }
+}

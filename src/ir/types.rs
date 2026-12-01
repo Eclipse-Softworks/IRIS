@@ -216,6 +216,44 @@ pub struct TraitMethodSig {
     pub ret: Box<IrType>,
 }
 
+/// Enum metadata mapping enum name to `(variant_names, variant_field_types)`.
+pub type EnumVariantDefs = std::collections::HashMap<String, (Vec<String>, Vec<Vec<IrType>>)>;
+
+impl IrType {
+    /// Returns `true` if values of this type have bitwise `Copy` semantics
+    /// (scalars, unit `()`, immutable slices, tuples/fixed arrays of `Copy` types).
+    pub fn is_copy_type(&self) -> bool {
+        self.is_copy_type_with_defs(None, None)
+    }
+
+    /// Returns `true` if values of this type have bitwise `Copy` semantics,
+    /// treating tag-only `Enum`s (all variants have zero payload fields) as `Copy`.
+    pub fn is_copy_type_with_enums(&self, enum_defs: Option<&EnumVariantDefs>) -> bool {
+        self.is_copy_type_with_defs(enum_defs, None)
+    }
+
+    /// Returns `true` if values of this type have bitwise `Copy` semantics,
+    /// consulting enum variant metadata and `copy record` opt-ins.
+    pub fn is_copy_type_with_defs(
+        &self,
+        enum_defs: Option<&EnumVariantDefs>,
+        copy_structs: Option<&std::collections::HashSet<String>>,
+    ) -> bool {
+        match self {
+            IrType::Scalar(_) | IrType::ConstInt(_) | IrType::Slice { is_mut: false, .. } => true,
+            IrType::Tuple(elems) => elems
+                .iter()
+                .all(|e| e.is_copy_type_with_defs(enum_defs, copy_structs)),
+            IrType::Array { elem, .. } => elem.is_copy_type_with_defs(enum_defs, copy_structs),
+            IrType::Enum { name, .. } => enum_defs
+                .and_then(|defs| defs.get(name))
+                .is_some_and(|(_, fields)| fields.iter().all(|fs| fs.is_empty())),
+            IrType::Struct { name, .. } => copy_structs.is_some_and(|cs| cs.contains(name)),
+            _ => false,
+        }
+    }
+}
+
 impl std::fmt::Display for IrType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

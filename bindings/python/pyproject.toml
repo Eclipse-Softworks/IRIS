@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "iris-evolution"
-version = "1.0.0rc3"
+version = "1.1.0rc3"
 description = "Python bindings for the IRIS Autonomous Code Genome Evolution Engine"
 readme = "README.md"
 requires-python = ">=3.8"

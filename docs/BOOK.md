@@ -22,13 +22,13 @@ header-includes:
     - "\\setcounter{secnumdepth}{-2}"
     - "\\IfFileExists{fvextra.sty}{\\usepackage{fvextra}\\DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\\\\{\\},fontsize=\\small}}{}"
     - "\\makeatletter"
-    - "\\renewcommand{\\maketitle}{\\begin{titlepage}\\centering\\vspace*{1.4cm}\\includegraphics[width=0.30\\textwidth]{iris-logo.png}\\par\\vspace{1.1cm}{\\Huge\\bfseries\\@title\\par}\\vspace{0.5cm}{\\large\\color[HTML]{374151}Intermediate Representation for Intelligent Systems --- Version 1.0.0-rc3\\par}\\vspace{0.9cm}{\\color[HTML]{005EC3}\\rule{0.45\\textwidth}{1.6pt}}\\par\\vspace{1.0cm}{\\Large\\@author\\par}\\vspace{0.35cm}{\\normalsize\\color[HTML]{4B5563}\\@date\\par}\\vfill{\\small\\color[HTML]{6B7280}Complete Language Guide \\& Reference\\par}\\vspace{0.3cm}{\\small\\color[HTML]{6B7280}\\url{https://github.com/Eclipse-Softworks/IRIS}\\par}\\end{titlepage}}"
+    - "\\renewcommand{\\maketitle}{\\begin{titlepage}\\centering\\vspace*{1.4cm}\\includegraphics[width=0.30\\textwidth]{iris-logo.png}\\par\\vspace{1.1cm}{\\Huge\\bfseries\\@title\\par}\\vspace{0.5cm}{\\large\\color[HTML]{374151}Intermediate Representation for Intelligent Systems --- Version 1.1.0-rc3\\par}\\vspace{0.9cm}{\\color[HTML]{005EC3}\\rule{0.45\\textwidth}{1.6pt}}\\par\\vspace{1.0cm}{\\Large\\@author\\par}\\vspace{0.35cm}{\\normalsize\\color[HTML]{4B5563}\\@date\\par}\\vfill{\\small\\color[HTML]{6B7280}Complete Language Guide \\& Reference\\par}\\vspace{0.3cm}{\\small\\color[HTML]{6B7280}\\url{https://github.com/Eclipse-Softworks/IRIS}\\par}\\end{titlepage}}"
     - "\\makeatother"
 ---
 
 # The IRIS Programming Language
 
-**Intermediate Representation for Intelligent Systems — Version `1.0.0-rc3`**
+**Intermediate Representation for Intelligent Systems — Version `1.1.0-rc3`**
 
 \newpage
 
@@ -3414,7 +3414,7 @@ The compiler and LSP (`find_source_warnings`) also flag unused variables, parame
 
 ---
 
-**Edition**: IRIS `1.0.0-rc3`
+**Edition**: IRIS `1.1.0-rc3`
 **Toolchain**: Tested on Windows (LLVM 23.1.1 + MinGW UCRT64 `ld.lld`), Linux (`x86_64`), and macOS (`aarch64`)
 **License**: Apache License 2.0 — see [LICENSE](../LICENSE)
 **Source**: [github.com/Eclipse-Softworks/IRIS](https://github.com/Eclipse-Softworks/IRIS)

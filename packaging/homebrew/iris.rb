@@ -4,27 +4,27 @@
 class Iris < Formula
   desc "Compiled systems, AI/ML, and UI programming language (compiler, LSP, DAP, REPL)"
   homepage "https://github.com/Eclipse-Softworks/IRIS"
-  version "1.0.0-rc3"
+  version "1.1.0-rc3"
   license "Apache-2.0"
 
   on_macos do
     on_arm do
-      url "https://github.com/Eclipse-Softworks/IRIS/releases/download/v1.0.0-rc3/iris-v1.0.0-rc3-aarch64-apple-darwin.tar.gz"
+      url "https://github.com/Eclipse-Softworks/IRIS/releases/download/v1.1.0-rc3/iris-v1.1.0-rc3-aarch64-apple-darwin.tar.gz"
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
     on_intel do
-      url "https://github.com/Eclipse-Softworks/IRIS/releases/download/v1.0.0-rc3/iris-v1.0.0-rc3-x86_64-apple-darwin.tar.gz"
+      url "https://github.com/Eclipse-Softworks/IRIS/releases/download/v1.1.0-rc3/iris-v1.1.0-rc3-x86_64-apple-darwin.tar.gz"
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/Eclipse-Softworks/IRIS/releases/download/v1.0.0-rc3/iris-v1.0.0-rc3-aarch64-unknown-linux-gnu.tar.gz"
+      url "https://github.com/Eclipse-Softworks/IRIS/releases/download/v1.1.0-rc3/iris-v1.1.0-rc3-aarch64-unknown-linux-gnu.tar.gz"
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
     on_intel do
-      url "https://github.com/Eclipse-Softworks/IRIS/releases/download/v1.0.0-rc3/iris-v1.0.0-rc3-x86_64-unknown-linux-gnu.tar.gz"
+      url "https://github.com/Eclipse-Softworks/IRIS/releases/download/v1.1.0-rc3/iris-v1.1.0-rc3-x86_64-unknown-linux-gnu.tar.gz"
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
   end

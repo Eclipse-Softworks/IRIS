@@ -13,6 +13,7 @@ use crate::ir::block::{BlockId, IrBlock};
 use crate::ir::function::{IrFunction, PlaceEvent, PlaceEventKind, PlaceSlot, PlaceSpan};
 use crate::ir::instr::IrInstr;
 use crate::ir::module::IrModule;
+use crate::ir::types::IrType;
 use crate::ir::value::ValueId;
 use crate::pass::opt::apply_replacements;
 use crate::pass::Pass;
@@ -218,12 +219,16 @@ impl Pass for CfgBorrowCheckerPass {
     }
 
     fn run(&mut self, module: &mut IrModule) -> Result<(), PassError> {
+        let mut drop_plans: Vec<Option<DropElabPlan>> = Vec::with_capacity(module.functions.len());
         for func in &module.functions {
             let liveness = FunctionLiveness::compute(func);
             Self::check_use_before_def(func, &liveness)?;
-            Self::check_nll_borrows_and_moves(func, &liveness)?;
+            drop_plans.push(Self::check_nll_borrows_and_moves(func, &liveness)?);
         }
-        for func in &mut module.functions {
+        for (func, plan) in module.functions.iter_mut().zip(drop_plans.into_iter()) {
+            if let Some(plan) = plan {
+                Self::apply_drop_elaboration(func, plan);
+            }
             Self::strip_borrow_move_markers(func);
         }
         Ok(())
@@ -426,27 +431,36 @@ impl CfgBorrowCheckerPass {
         Ok(())
     }
 
-    /// Runs full IR-level NLL borrow, move, mutation, and cross-arm checking.
+    /// Runs full IR-level NLL borrow, move, mutation, cross-arm checking,
+    /// and collects static/conditional drop-elaboration actions.
     fn check_nll_borrows_and_moves(
         func: &IrFunction,
         liveness: &FunctionLiveness,
-    ) -> Result<(), PassError> {
+    ) -> Result<Option<DropElabPlan>, PassError> {
         if func.blocks.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        let has_borrows_or_moves = func.blocks.iter().any(|b| {
-            b.instrs
-                .iter()
-                .any(|i| matches!(i, IrInstr::Borrow { .. } | IrInstr::Move { .. }))
+        let has_nll_work = func.blocks.iter().any(|b| {
+            b.instrs.iter().any(|i| {
+                matches!(
+                    i,
+                    IrInstr::Borrow { .. } | IrInstr::Move { .. } | IrInstr::Drop { .. }
+                )
+            })
         });
-        if !has_borrows_or_moves {
-            return Ok(());
+        if !has_nll_work {
+            return Ok(None);
         }
 
         let analysis = Self::build_analysis(func, liveness);
         Self::check_cross_arm_block_params(&analysis)?;
         let converged_in = Self::solve_forward_dataflow(&analysis);
-        Self::verify_blocks(&analysis, &converged_in)
+        let plan = Self::verify_blocks(&analysis, &converged_in)?;
+        if plan.removed_drops.is_empty() && plan.conditional_drops.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(plan))
+        }
     }
 
     /// Builds CFG topology, per-instruction liveness, loans, and provenance.
@@ -635,15 +649,283 @@ impl CfgBorrowCheckerPass {
     fn verify_blocks(
         analysis: &NllAnalysis<'_>,
         converged_in: &HashMap<BlockId, NllState>,
-    ) -> Result<(), PassError> {
+    ) -> Result<DropElabPlan, PassError> {
+        let mut plan = DropElabPlan::default();
         for &bid in &analysis.rpo_order {
             let Some(mut state) = converged_in.get(&bid).cloned() else {
                 continue;
             };
             let block = analysis.block_map[&bid];
-            check_block_instructions(analysis, block, &mut state)?;
+            check_block_instructions(analysis, block, &mut state, &mut plan)?;
         }
-        Ok(())
+        Ok(plan)
+    }
+
+    /// Applies NLL-computed drop pruning (`Moved`) and conditional stack drop-flags (`MaybeMoved`).
+    fn apply_drop_elaboration(func: &mut IrFunction, plan: DropElabPlan) {
+        use crate::ir::instr::InstrId;
+        use crate::ir::types::{DType, IrType};
+        use crate::ir::value::ValueDef;
+
+        let bool_ty = IrType::Scalar(DType::Bool);
+        let bool_tid = func.type_arena.intern_ref(&bool_ty);
+        let flag_cell_ty = IrType::MutRef(Box::new(bool_ty.clone()));
+        let flag_cell_tid = func.type_arena.intern_ref(&flag_cell_ty);
+
+        let mut flag_for_place: HashMap<Place, ValueId> = HashMap::new();
+        let mut places: Vec<Place> = Vec::new();
+        for (_, _, place) in &plan.conditional_drops {
+            if !flag_for_place.contains_key(place) {
+                let cell_id = func.fresh_value();
+                func.value_types.insert(cell_id, flag_cell_ty.clone());
+                func.value_type_ids.insert(cell_id, flag_cell_tid);
+                flag_for_place.insert(place.clone(), cell_id);
+                places.push(place.clone());
+            }
+        }
+
+        // Precompute move targets for conditional-drop places BEFORE modifying blocks.
+        let mut move_updates: HashMap<(BlockId, usize), Vec<ValueId>> = HashMap::new();
+        if !places.is_empty() {
+            let mut def_map = HashMap::new();
+            for block in &func.blocks {
+                for (ii, instr) in block.instrs.iter().enumerate() {
+                    if let Some(res) = instr.result() {
+                        def_map.insert(res, (block.id, ii));
+                    }
+                }
+            }
+            for block in &func.blocks {
+                for (ii, instr) in block.instrs.iter().enumerate() {
+                    if let IrInstr::Move { place: mv_val, .. } = instr {
+                        let resolved =
+                            if let Some(events) = func.place_meta.events.get(&(block.id.0, ii)) {
+                                events
+                                    .iter()
+                                    .find_map(|e| match &e.kind {
+                                        PlaceEventKind::Move { slot, projections } => Some(Place {
+                                            root: PlaceRoot::Slot(*slot),
+                                            projections: projections.clone(),
+                                        }),
+                                        _ => None,
+                                    })
+                                    .unwrap_or_else(|| {
+                                        Place::whole(
+                                            resolve_place_from_val(func, &def_map, *mv_val).root,
+                                        )
+                                    })
+                            } else {
+                                Place::whole(resolve_place_from_val(func, &def_map, *mv_val).root)
+                            };
+                        for p in &places {
+                            if resolved.overlaps(p) {
+                                move_updates
+                                    .entry((block.id, ii))
+                                    .or_default()
+                                    .push(flag_for_place[p]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Initialize all drop-flag cells at the start of entry block 0.
+        if !places.is_empty() && !func.blocks.is_empty() {
+            let entry_roots: HashSet<PlaceRoot> = func.blocks[0]
+                .params
+                .iter()
+                .map(|p| resolve_root(func, p.id))
+                .collect();
+            let mut init_instrs = Vec::with_capacity(places.len() * 2);
+            for p in &places {
+                let c = func.fresh_value();
+                func.value_types.insert(c, bool_ty.clone());
+                func.value_type_ids.insert(c, bool_tid);
+                init_instrs.push(IrInstr::ConstBool {
+                    result: c,
+                    value: entry_roots.contains(&p.root),
+                });
+                init_instrs.push(IrInstr::CellNew {
+                    result: flag_for_place[p],
+                    init: c,
+                    elem_ty: bool_ty.clone(),
+                });
+            }
+            func.blocks[0].instrs.splice(0..0, init_instrs);
+        }
+
+        let init_offset = if places.is_empty() {
+            0
+        } else {
+            places.len() * 2
+        };
+
+        // Map original (BlockId, ii) of conditional drops to new indices after edits.
+        let cond_map: HashMap<(BlockId, usize), ValueId> = plan
+            .conditional_drops
+            .iter()
+            .map(|(b, i, p)| ((*b, *i), flag_for_place[p]))
+            .collect();
+        let mut split_sites: Vec<(usize, usize, ValueId)> = Vec::new();
+
+        for bi in 0..func.blocks.len() {
+            let bid = func.blocks[bi].id;
+            let orig_shift = if bi == 0 { init_offset } else { 0 };
+            let head_prefix = if orig_shift > 0 {
+                func.blocks[bi]
+                    .instrs
+                    .drain(..orig_shift)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let body = std::mem::take(&mut func.blocks[bi].instrs);
+            let mut rewritten = Vec::with_capacity(body.len() + head_prefix.len());
+            rewritten.extend(head_prefix);
+
+            for (ii, instr) in body.into_iter().enumerate() {
+                if plan.removed_drops.contains(&(bid, ii)) {
+                    continue;
+                }
+                if !places.is_empty() {
+                    let write_roots: Vec<PlaceRoot> = func
+                        .place_meta
+                        .events
+                        .get(&(bid.0, ii))
+                        .into_iter()
+                        .flat_map(|events| events.iter())
+                        .filter_map(|ev| match &ev.kind {
+                            PlaceEventKind::Write {
+                                slot,
+                                field_index: None,
+                            } => Some(PlaceRoot::Slot(*slot)),
+                            _ => None,
+                        })
+                        .collect();
+                    for write_root in write_roots {
+                        for p in &places {
+                            if p.root == write_root {
+                                let c = func.fresh_value();
+                                func.value_types.insert(c, bool_ty.clone());
+                                func.value_type_ids.insert(c, bool_tid);
+                                rewritten.push(IrInstr::ConstBool {
+                                    result: c,
+                                    value: true,
+                                });
+                                rewritten.push(IrInstr::CellStore {
+                                    cell: flag_for_place[p],
+                                    value: c,
+                                });
+                            }
+                        }
+                    }
+                    if let Some(cells) = move_updates.get(&(bid, ii)) {
+                        for &cell in cells {
+                            let c = func.fresh_value();
+                            func.value_types.insert(c, bool_ty.clone());
+                            func.value_type_ids.insert(c, bool_tid);
+                            rewritten.push(IrInstr::ConstBool {
+                                result: c,
+                                value: false,
+                            });
+                            rewritten.push(IrInstr::CellStore { cell, value: c });
+                        }
+                    }
+                }
+                if let Some(&cell) = cond_map.get(&(bid, ii)) {
+                    split_sites.push((bi, rewritten.len(), cell));
+                }
+                let def_res = instr.result();
+                rewritten.push(instr);
+                if let Some(r) = def_res {
+                    let r_root = resolve_root(func, r);
+                    for p in &places {
+                        if p.root == r_root
+                            && !matches!(
+                                rewritten.last(),
+                                Some(IrInstr::Move { .. } | IrInstr::Borrow { .. })
+                            )
+                        {
+                            let c = func.fresh_value();
+                            func.value_types.insert(c, bool_ty.clone());
+                            func.value_type_ids.insert(c, bool_tid);
+                            rewritten.push(IrInstr::ConstBool {
+                                result: c,
+                                value: true,
+                            });
+                            rewritten.push(IrInstr::CellStore {
+                                cell: flag_for_place[p],
+                                value: c,
+                            });
+                        }
+                    }
+                }
+            }
+            func.blocks[bi].instrs = rewritten;
+        }
+
+        // Split conditional drop sites in reverse order so earlier indices stay valid.
+        split_sites.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (bi, drop_idx, flag_cell) in split_sites {
+            let mut tail = func.blocks[bi].instrs.split_off(drop_idx);
+            let drop_instr = tail.remove(0);
+            let drop_bb_id = BlockId(func.blocks.len() as u32);
+            let cont_bb_id = BlockId(drop_bb_id.0 + 1);
+            let loaded = func.fresh_value();
+            func.value_types.insert(loaded, bool_ty.clone());
+            func.value_type_ids.insert(loaded, bool_tid);
+            func.blocks[bi].instrs.push(IrInstr::CellLoad {
+                result: loaded,
+                cell: flag_cell,
+                result_ty: bool_ty.clone(),
+            });
+            func.blocks[bi].instrs.push(IrInstr::CondBr {
+                cond: loaded,
+                then_block: drop_bb_id,
+                then_args: Vec::new(),
+                else_block: cont_bb_id,
+                else_args: Vec::new(),
+            });
+            func.blocks.push(IrBlock {
+                id: drop_bb_id,
+                name: Some(format!("drop_flag_then_{}", drop_bb_id.0)),
+                params: Vec::new(),
+                instrs: vec![
+                    drop_instr,
+                    IrInstr::Br {
+                        target: cont_bb_id,
+                        args: Vec::new(),
+                    },
+                ],
+            });
+            func.blocks.push(IrBlock {
+                id: cont_bb_id,
+                name: Some(format!("drop_flag_cont_{}", cont_bb_id.0)),
+                params: Vec::new(),
+                instrs: tail,
+            });
+        }
+
+        // Rebuild value_defs so all newly inserted/moved instructions match.
+        let mut defs: HashMap<ValueId, ValueDef> = HashMap::new();
+        for block in &func.blocks {
+            for param in &block.params {
+                defs.insert(param.id, ValueDef::BlockParam { block: block.id });
+            }
+            for (ii, instr) in block.instrs.iter().enumerate() {
+                if let Some(res) = instr.result() {
+                    defs.insert(
+                        res,
+                        ValueDef::InstrResult {
+                            block: block.id,
+                            instr: InstrId(ii as u32),
+                        },
+                    );
+                }
+            }
+        }
+        func.value_defs = defs;
     }
 
     /// Replaces `IrInstr::Borrow` and `IrInstr::Move` results with their root
@@ -1068,11 +1350,18 @@ fn simulate_block_transfer(analysis: &NllAnalysis<'_>, block: &IrBlock, state: &
     }
 }
 
+#[derive(Default)]
+struct DropElabPlan {
+    removed_drops: HashSet<(BlockId, usize)>,
+    conditional_drops: Vec<(BlockId, usize, Place)>,
+}
+
 /// Checks every instruction and boundary event in `block` against converged `NllState`.
 fn check_block_instructions(
     analysis: &NllAnalysis<'_>,
     block: &IrBlock,
     state: &mut NllState,
+    plan: &mut DropElabPlan,
 ) -> Result<(), PassError> {
     let pts = &analysis.liveness_pts[&block.id];
     for (ii, instr) in block.instrs.iter().enumerate() {
@@ -1097,6 +1386,18 @@ fn check_block_instructions(
                 let (target, span) = resolve_move_target(analysis, block.id, ii, *place);
                 check_move_instr(analysis, &target, span, state)?;
                 state.moved.insert(target, MoveStatus::Moved(span));
+            }
+            IrInstr::Drop { value, .. } => {
+                let drop_place = Place::whole(resolve_root(analysis.func, *value));
+                match state.moved_status(&drop_place) {
+                    Some(MoveStatus::Moved(_)) => {
+                        plan.removed_drops.insert((block.id, ii));
+                    }
+                    Some(MoveStatus::MaybeMoved(_)) => {
+                        plan.conditional_drops.push((block.id, ii, drop_place));
+                    }
+                    None => {}
+                }
             }
             _ => {
                 if let Some(target_val) = mutating_container_operand(instr) {
@@ -1317,6 +1618,9 @@ fn check_raw_operand_moves(
     instr: &IrInstr,
     state: &NllState,
 ) -> Result<(), PassError> {
+    if matches!(instr, IrInstr::Drop { .. }) {
+        return Ok(());
+    }
     for op in instr.operands() {
         let root = PlaceRoot::Value(op);
         if let Some(status) = state.moved_status(&Place::whole(root)) {
@@ -1655,14 +1959,16 @@ fn diag_use_after_move(
     use_span: PlaceSpan,
 ) -> PassError {
     let var = place_name(func, root);
-    build_e0382_diag(
+    let mut err = build_e0382_diag(
         format!("use of moved value `{}`", var),
         format!("value `{}` cannot be used while borrowed or moved", var),
         Some(use_span),
         "use of moved value here",
         Some(move_span),
         "value moved here",
-    )
+    );
+    attach_move_helps(func, root, &var, &mut err);
+    err
 }
 
 fn diag_borrow_after_move(
@@ -1672,14 +1978,16 @@ fn diag_borrow_after_move(
     borrow_span: Option<PlaceSpan>,
 ) -> PassError {
     let var = place_name(func, root);
-    build_e0382_diag(
+    let mut err = build_e0382_diag(
         format!("cannot borrow `{}` because it has been moved", var),
         format!("value `{}` cannot be used while borrowed or moved", var),
         borrow_span,
         "borrow occurs here",
         Some(move_span),
         "value moved here",
-    )
+    );
+    attach_move_helps(func, root, &var, &mut err);
+    err
 }
 
 fn diag_move_after_move(
@@ -1689,14 +1997,42 @@ fn diag_move_after_move(
     second_move: PlaceSpan,
 ) -> PassError {
     let var = place_name(func, root);
-    build_e0382_diag(
+    let mut err = build_e0382_diag(
         format!("cannot move `{}` because it has already been moved", var),
         format!("value `{}` cannot be used while borrowed or moved", var),
         Some(second_move),
         "second move occurs here",
         Some(first_move),
         "first move occurs here",
-    )
+    );
+    attach_move_helps(func, root, &var, &mut err);
+    err
+}
+
+fn attach_move_helps(func: &IrFunction, root: PlaceRoot, var: &str, err: &mut PassError) {
+    if let PassError::Diag { diag, .. } = err {
+        diag.helps.push(format!(
+            "consider borrowing `&{var}` if the consumer only reads it, or call `{var}.clone()` to create an independent owned copy"
+        ));
+        let root_val = match root {
+            PlaceRoot::Value(v) => Some(v),
+            PlaceRoot::Slot(slot) => func
+                .place_meta
+                .value_slots
+                .iter()
+                .find(|(_, s)| **s == slot)
+                .map(|(v, _)| *v),
+        };
+        if let Some(IrType::Struct { name, fields }) =
+            root_val.and_then(|v| func.value_types.get(&v))
+        {
+            if fields.iter().all(|(_, fty)| fty.is_copy_type()) {
+                diag.helps.push(format!(
+                    "if `{name}` is a plain value type, declare `copy record {name} {{ ... }}` to opt into bitwise Copy"
+                ));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

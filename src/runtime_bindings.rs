@@ -11,8 +11,11 @@ pub struct IrisTensor {
 #[repr(C)]
 pub struct IrisVal {
     pub tag: i32,
+    pub vflags: u32,
     pub data: IrisValData,
 }
+
+const _: () = assert!(std::mem::size_of::<IrisVal>() == 16);
 
 #[repr(C)]
 pub union IrisValData {

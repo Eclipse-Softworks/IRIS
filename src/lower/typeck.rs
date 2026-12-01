@@ -3030,6 +3030,9 @@ impl<'a> Checker<'a> {
                     }
                     return self.ty_from_ir(&ret);
                 }
+                if method == "clone" && args.is_empty() {
+                    return Ty::Named(n);
+                }
                 for a in &arg_tys {
                     self.taint(a);
                 }
@@ -3185,6 +3188,7 @@ impl<'a> Checker<'a> {
                 i64t
             }
             (Ty::Chan(e), "recv", 0) => (**e).clone(),
+            (_, "clone", 0) => base.clone(),
             _ => return None,
         })
     }

@@ -1,0 +1,657 @@
+// Automated 5-metric Aegis evaluation suite and 4-area asynchronous leak/lifecycle audit.
+// Evaluates:
+// 1. ID consistency across temporary occlusion
+// 2. Re-identification after full frame exit & distant re-entry
+// 3. Tracking accuracy, IoU & bounding-box drift (moving + stationary dwell)
+// 4. Capture-to-track latency (synthetic + optional live webcam)
+// 5. Sustained CPU/RAM efficiency + frame queue, task lifecycle, registry, and event bus bounds
+
+bring std.ffi
+bring std.math
+bring std.time
+bring std.ui
+bring "host_bridge.iris"
+bring "async_diag.iris"
+bring "vision.iris"
+
+/// Quantitative results covering all 5 Aegis evaluation metrics and 4 async pipeline areas.
+pub record EvalSummary {
+    occl_retained_pct: f64 = 0.0,
+    occl_switches: i64 = 0,
+    occl_passed: bool = false,
+    reid_recovered_pct: f64 = 0.0,
+    reid_passed: bool = false,
+    drift_rmse_px: f64 = 0.0,
+    stationary_drift_px: f64 = 0.0,
+    mean_iou: f64 = 0.0,
+    accuracy_passed: bool = false,
+    latency_mean_ms: f64 = 0.0,
+    latency_p95_ms: f64 = 0.0,
+    latency_max_ms: f64 = 0.0,
+    live_cam_tested: bool = false,
+    live_cam_name: str = "",
+    live_latency_ms: f64 = 0.0,
+    live_human_hits: i64 = 0,
+    live_nn_status: i64 = 0,
+    live_nn_infer_ms: f64 = 0.0,
+    rss_start_mb: f64 = 0.0,
+    rss_end_mb: f64 = 0.0,
+    cpu_pct: f64 = 0.0,
+    peak_queue_depth: i64 = 0,
+    consumer_ratio: f64 = 1.0,
+    tasks_spawned: i64 = 0,
+    tasks_released: i64 = 0,
+    tasks_leaked: i64 = 0,
+    registry_healthy: bool = true,
+    subscribers_count: i64 = 0,
+    deduped_upserts: i64 = 0,
+    all_passed: bool = false,
+}
+
+def dist2d(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    val dx = ax - bx
+    val dy = ay - by
+    return sqrt(dx * dx + dy * dy)
+}
+
+def closest_track_near(
+    tracks: list<TrackedTarget>,
+    nx: f64,
+    ny: f64,
+) -> option<TrackedTarget> effect alloc {
+    var best_i = -1
+    var best_d = 0.25
+    for i in 0..list_len(tracks) {
+        val t = list_get(tracks, i)
+        val d = dist2d(t.nx, t.ny, nx, ny)
+        if d < best_d {
+            best_d = d
+            best_i = i
+        }
+    }
+    if best_i >= 0 {
+        return some(list_get(tracks, best_i))
+    }
+    return none
+}
+
+def state_with_energy(st: TrackerState, energy: f64) -> TrackerState {
+    return TrackerState {
+        tracks: st.tracks,
+        tentative: st.tentative,
+        reid_gallery: st.reid_gallery,
+        stats: VisionStats {
+            active_count: st.stats.active_count,
+            human_count: st.stats.human_count,
+            primary_id: st.stats.primary_id,
+            next_track_id: st.stats.next_track_id,
+            neutralized_total: st.stats.neutralized_total,
+            shots_fired: st.stats.shots_fired,
+            motion_energy: energy,
+            hit_flash_hud: st.stats.hit_flash_hud,
+            occlusion_recoveries: st.stats.occlusion_recoveries,
+            reid_recoveries: st.stats.reid_recoveries,
+            id_switches: st.stats.id_switches,
+            pruned_tracks_total: st.stats.pruned_tracks_total,
+            evicted_reid_total: st.stats.evicted_reid_total,
+            drift_px_ema: st.stats.drift_px_ema,
+            iou_ema: st.stats.iou_ema,
+        },
+        clock_s: st.clock_s,
+    }
+}
+
+def eval_step_actors(
+    lib: NativeUiLib,
+    cam_id: i64,
+    ws: VisionWorkspace,
+    ctx: TrackerStepOut,
+    dt: f64,
+) -> (VisionWorkspace, TrackerStepOut, VisionStepMeta) effect ffi, time, alloc {
+    val _sync = sync_sim_actors(lib, cam_id, ctx.bogeys)
+    val cfg = VisionConfig { mode: DetectMode.Person, sensitivity: 0.72, mirror: false, dt: dt }
+    val (ws2, meta) = step_vision_workspace(lib, cam_id, ws, cfg, ctx.state.tracks)
+    val dets = extract_detections(ws2, DetectMode.Person, cfg.sensitivity)
+    val step_in = TrackerStepOut {
+        state: state_with_energy(ctx.state, meta.energy),
+        bogeys: ctx.bogeys,
+        supervisor: ctx.supervisor,
+        bus: ctx.bus,
+    }
+    val out = step_tracker(step_in, dets, cfg)
+    val now_us = (out.state.clock_s * 1000000.0) to i64
+    val ticked_sup = task_supervisor_tick(out.supervisor, now_us)
+    val final_out = TrackerStepOut {
+        state: out.state,
+        bogeys: out.bogeys,
+        supervisor: ticked_sup,
+        bus: out.bus,
+    }
+    return (ws2, final_out, meta)
+}
+
+def clear_all_sim_slots(lib: NativeUiLib, cam_id: i64) -> i64 effect ffi {
+    for s in 0..6 {
+        val _c = host_set_sim_actor(
+            lib,
+            cam_id,
+            SimActorSpec { slot: s, alive: false, archetype: 0, nx: 0.5, ny: 0.5, radius: 0.05 },
+        )
+    }
+    return 0
+}
+
+def run_eval_occlusion(lib: NativeUiLib) -> (f64, i64, bool) effect ffi, time, alloc {
+    val cam_id = ui_native_camera_open(lib, 0, 640, 360, true)
+    if cam_id <= 0 {
+        return (0.0, 1, false)
+    }
+    val _clr = clear_all_sim_slots(lib, cam_id)
+    val ws_guard = OwnedVisionWorkspace { ws: vision_workspace_new() }
+    var ws = ws_guard.ws
+    var state = TrackerState {}
+    var sup = task_supervisor_new()
+    var bus = event_bus_new()
+    var id1_before = -1
+    var post_matches = 0
+    var post_total = 0
+    var switches = 0
+
+    for f in 0..58 {
+        val walk_f = if f < 2 { 0 } else { f - 2 }
+        val ax1 = 0.18 + to_f64(walk_f) * 0.0090
+        val ax2 = 0.84 - to_f64(walk_f) * 0.0014
+        val actors = list(
+            SimBogey { slot: 0, nx: ax1, ny: 0.52, radius: 0.082, alive: f >= 2, archetype: 1 },
+            SimBogey { slot: 1, nx: ax2, ny: 0.54, radius: 0.080, alive: f >= 2, archetype: 2 },
+            SimBogey { slot: 2, nx: 0.43, ny: 0.50, radius: 0.105, alive: true, archetype: 9 },
+        )
+        val step_in = TrackerStepOut { state: state, bogeys: actors, supervisor: sup, bus: bus }
+        val (ws2, next_ctx, _m) = eval_step_actors(lib, cam_id, ws, step_in, 0.033)
+        ws = ws2
+        state = next_ctx.state
+        sup = next_ctx.supervisor
+        bus = next_ctx.bus
+        if f == 19 {
+            when closest_track_near(state.tracks, ax1, 0.52) {
+                some(t) => {
+                    id1_before = t.id
+                },
+                none => {},
+            }
+        }
+        if f >= 40 && id1_before > 0 {
+            post_total = post_total + 1
+            when closest_track_near(state.tracks, ax1, 0.52) {
+                some(t) => {
+                    if t.id == id1_before {
+                        post_matches = post_matches + 1
+                    } else {
+                        switches = switches + 1
+                    }
+                },
+                none => {},
+            }
+        }
+    }
+    val _sd = task_supervisor_drain(sup)
+    val _cc = ui_native_camera_close(lib, cam_id)
+    val pct = if post_total > 0 { (to_f64(post_matches) / to_f64(post_total)) * 100.0 } else { 0.0 }
+    return (pct, switches, id1_before > 0 && pct >= 85.0 && switches == 0)
+}
+
+def run_eval_reid(lib: NativeUiLib) -> (f64, bool) effect ffi, time, alloc {
+    val cam_id = ui_native_camera_open(lib, 0, 640, 360, true)
+    if cam_id <= 0 {
+        return (0.0, false)
+    }
+    val _clr = clear_all_sim_slots(lib, cam_id)
+    val ws_guard = OwnedVisionWorkspace { ws: vision_workspace_new() }
+    var ws = ws_guard.ws
+    var state = TrackerState {}
+    var sup = task_supervisor_new()
+    var bus = event_bus_new()
+    var id1_orig = -1
+    var reid_hits = 0
+    var reid_checks = 0
+
+    for f in 0..118 {
+        val actor1_alive = (f >= 2 && f < 24) || f >= 76
+        val ax1 = if f < 24 { 0.24 } else { 0.78 }
+        val ax2 = if f < 56 { 0.74 } else { 0.28 }
+        val actors = list(
+            SimBogey {
+                slot: 0,
+                nx: ax1,
+                ny: 0.52,
+                radius: 0.084,
+                alive: actor1_alive,
+                archetype: 1,
+            },
+            SimBogey { slot: 1, nx: ax2, ny: 0.54, radius: 0.082, alive: f >= 2, archetype: 2 },
+        )
+        val step_in = TrackerStepOut { state: state, bogeys: actors, supervisor: sup, bus: bus }
+        val (ws2, next_ctx, _m) = eval_step_actors(lib, cam_id, ws, step_in, 0.033)
+        ws = ws2
+        state = next_ctx.state
+        sup = next_ctx.supervisor
+        bus = next_ctx.bus
+        if f == 22 {
+            when closest_track_near(state.tracks, 0.24, 0.52) {
+                some(t) => {
+                    id1_orig = t.id
+                },
+                none => {},
+            }
+        }
+        if f >= 84 && id1_orig > 0 {
+            reid_checks = reid_checks + 1
+            when closest_track_near(state.tracks, 0.78, 0.52) {
+                some(t) => {
+                    if t.id == id1_orig {
+                        reid_hits = reid_hits + 1
+                    }
+                },
+                none => {},
+            }
+        }
+    }
+    val _sd = task_supervisor_drain(sup)
+    val _cc = ui_native_camera_close(lib, cam_id)
+    val pct = if reid_checks > 0 { (to_f64(reid_hits) / to_f64(reid_checks)) * 100.0 } else { 0.0 }
+    return (pct, id1_orig > 0 && pct >= 80.0 && state.stats.reid_recoveries >= 1)
+}
+
+def accuracy_gt_for_frame(f: i64) -> (f64, f64) {
+    if f < 38 {
+        return (0.24 + to_f64(f - 2) * 0.0055, 0.52)
+    }
+    if f < 134 {
+        return (0.438, 0.52)
+    }
+    val phase = to_f64(f - 134) * 0.12
+    return (0.438 + 0.14 * sin(phase), 0.52 + 0.04 * cos(phase))
+}
+
+def run_eval_accuracy(lib: NativeUiLib) -> (f64, f64, f64, bool) effect ffi, time, alloc {
+    val cam_id = ui_native_camera_open(lib, 0, 640, 360, true)
+    if cam_id <= 0 {
+        return (999.0, 999.0, 0.0, false)
+    }
+    val _clr = clear_all_sim_slots(lib, cam_id)
+    val ws_guard = OwnedVisionWorkspace { ws: vision_workspace_new() }
+    var ws = ws_guard.ws
+    var state = TrackerState {}
+    var sup = task_supervisor_new()
+    var bus = event_bus_new()
+    var sq_err_sum = 0.0
+    var err_cnt = 0
+    var stat_sq_sum = 0.0
+    var stat_cnt = 0
+    var iou_sum = 0.0
+
+    for f in 0..172 {
+        val (gt_x, gt_y) = accuracy_gt_for_frame(f)
+        val actors = list(
+            SimBogey { slot: 0, nx: gt_x, ny: gt_y, radius: 0.082, alive: f >= 2, archetype: 1 },
+        )
+        val step_in = TrackerStepOut { state: state, bogeys: actors, supervisor: sup, bus: bus }
+        val (ws2, next_ctx, _m) = eval_step_actors(lib, cam_id, ws, step_in, 0.033)
+        ws = ws2
+        state = next_ctx.state
+        sup = next_ctx.supervisor
+        bus = next_ctx.bus
+        if f >= 8 {
+            when closest_track_near(state.tracks, gt_x, gt_y) {
+                some(t) => {
+                    val dx_px = (t.nx - gt_x) * 640.0
+                    val dy_px = (t.ny - gt_y) * 360.0
+                    val e2 = dx_px * dx_px + dy_px * dy_px
+                    sq_err_sum = sq_err_sum + e2
+                    err_cnt = err_cnt + 1
+                    iou_sum = iou_sum + bbox_iou(t.nx, t.ny, t.nw, t.nh, gt_x, gt_y, 0.14, 0.31)
+                    if f >= 44 && f < 134 {
+                        stat_sq_sum = stat_sq_sum + e2
+                        stat_cnt = stat_cnt + 1
+                    }
+                },
+                none => {
+                    sq_err_sum = sq_err_sum + 2500.0
+                    err_cnt = err_cnt + 1
+                },
+            }
+        }
+    }
+    val _sd = task_supervisor_drain(sup)
+    val _fw = vision_workspace_free(ws)
+    val _cc = ui_native_camera_close(lib, cam_id)
+    val rmse = if err_cnt > 0 { sqrt(sq_err_sum / to_f64(err_cnt)) } else { 999.0 }
+    val stat_rmse = if stat_cnt > 0 { sqrt(stat_sq_sum / to_f64(stat_cnt)) } else { 999.0 }
+    val mean_iou = if err_cnt > 0 { iou_sum / to_f64(err_cnt) } else { 0.0 }
+    return (
+        rmse,
+        stat_rmse,
+        mean_iou,
+        rmse < 24.0 && stat_rmse < 16.0 && mean_iou >= 0.45 && stat_cnt >= 80,
+    )
+}
+
+def sort_f64_asc(xs: list<f64>) -> list<f64> effect alloc {
+    val out: list<f64> = list()
+    for i in 0..list_len(xs) { list_push(out, list_get(xs, i)) }
+    val n = list_len(out)
+    for i in 0..n {
+        for j in (i + 1)..n {
+            val a = list_get(out, i)
+            val b = list_get(out, j)
+            if b < a {
+                list_set(out, i, b)
+                list_set(out, j, a)
+            }
+        }
+    }
+    return out
+}
+
+def probe_live_latency(
+    lib: NativeUiLib,
+) -> (bool, str, f64, i64, i64, f64) effect ffi, time, alloc {
+    val cam_id = ui_native_camera_open(lib, 0, 640, 360, false)
+    if cam_id <= 0 {
+        return (false, "unavailable", 0.0, 0, 0, 0.0)
+    }
+    var info = ui_native_camera_info(lib, cam_id)
+    var tries = 0
+    while tries < 8 && info.seq <= 0 {
+        val _p = ui_native_poll(lib, 80)
+        info = ui_native_camera_info(lib, cam_id)
+        tries = tries + 1
+    }
+    if info.mode != 1 {
+        val _c = ui_native_camera_close(lib, cam_id)
+        return (false, info.device_name, 0.0, 0, 0, 0.0)
+    }
+    val ws_guard = OwnedVisionWorkspace { ws: vision_workspace_new() }
+    var ws = ws_guard.ws
+    var state = TrackerState {}
+    var sup = task_supervisor_new()
+    var bus = event_bus_new()
+    val bogeys: list<SimBogey> = list()
+    var lat_sum = 0.0
+    var lat_cnt = 0
+    var human_hits = 0
+    var nn_status = 0
+    var nn_ms_sum = 0.0
+    var nn_cnt = 0
+    val cfg = VisionConfig { mode: DetectMode.Person, sensitivity: 0.68, mirror: true, dt: 0.033 }
+    for _f in 0..24 {
+        val _p = ui_native_poll(lib, 20)
+        val t0 = ui_native_clock_secs(lib)
+        val (ws2, meta) = step_vision_workspace(lib, cam_id, ws, cfg, state.tracks)
+        ws = ws2
+        if meta.seq >= 0 {
+            val nn = host_camera_neural_dets(lib, cam_id, cfg.mirror, 90, ws.nn_cell)
+            nn_status = nn.status
+            val dets = if nn.status == 1 {
+                nn_ms_sum = nn_ms_sum + to_f64(nn.infer_us) / 1000.0
+                nn_cnt = nn_cnt + 1
+                extract_neural_detections(ws, cfg)
+            } else {
+                extract_detections(ws, DetectMode.Person, cfg.sensitivity)
+            }
+            val next_ctx = step_tracker(
+                TrackerStepOut { state: state, bogeys: bogeys, supervisor: sup, bus: bus },
+                dets,
+                cfg,
+            )
+            state = next_ctx.state
+            sup = next_ctx.supervisor
+            bus = next_ctx.bus
+            val step_us = ((ui_native_clock_secs(lib) - t0) * 1000000.0) to i64
+            lat_sum = lat_sum + to_f64(meta.capture_age_us + step_us) / 1000.0
+            lat_cnt = lat_cnt + 1
+            human_hits = human_hits + state.stats.human_count
+        }
+    }
+    val _sd = task_supervisor_drain(sup)
+    val _cc = ui_native_camera_close(lib, cam_id)
+    val avg = if lat_cnt > 0 { lat_sum / to_f64(lat_cnt) } else { 0.0 }
+    val nn_avg = if nn_cnt > 0 { nn_ms_sum / to_f64(nn_cnt) } else { 0.0 }
+    return (true, info.device_name, avg, human_hits, nn_status, nn_avg)
+}
+
+def summarize_latencies(lats: list<f64>) -> (f64, f64, f64) effect alloc {
+    val sorted_l = sort_f64_asc(lats)
+    var lat_sum = 0.0
+    for i in 0..list_len(sorted_l) {
+        lat_sum = lat_sum + list_get(sorted_l, i)
+    }
+    val ln = list_len(sorted_l)
+    if ln == 0 {
+        return (0.0, 0.0, 0.0)
+    }
+    return (lat_sum / to_f64(ln), list_get(sorted_l, (ln * 95) / 100), list_get(sorted_l, ln - 1))
+}
+
+def run_async_benchmark(
+    lib: NativeUiLib,
+) -> (
+    list<f64>,
+    FrameQueue,
+    TaskSupervisor,
+    EventBus,
+    bool,
+    ProcessTelemetry,
+    ProcessTelemetry,
+) effect ffi, time, alloc {
+    val p0 = host_process_telemetry(lib)
+    val cam_id = ui_native_camera_open(lib, 0, 640, 360, true)
+    val _clr = clear_all_sim_slots(lib, cam_id)
+    val ws_guard = OwnedVisionWorkspace { ws: vision_workspace_new() }
+    var ws = ws_guard.ws
+    var state = TrackerState {}
+    var sup = task_supervisor_new()
+    var bus = event_bus_new()
+    var fq = frame_queue_new()
+    val lats: list<f64> = list()
+    var reg_ok = true
+
+    for f in 0..300 {
+        val phase = to_f64(f) * 0.05
+        val a1_alive = f >= 2 && (f % 95) < 42
+        val actors = list(
+            SimBogey {
+                slot: 0,
+                nx: 0.25 + 0.14 * sin(phase),
+                ny: 0.52,
+                radius: 0.082,
+                alive: a1_alive,
+                archetype: 1,
+            },
+            SimBogey {
+                slot: 1,
+                nx: 0.72 - 0.12 * cos(phase),
+                ny: 0.54,
+                radius: 0.080,
+                alive: f >= 2,
+                archetype: 2,
+            },
+        )
+        bus = event_bus_subscribe(bus, "hud_overlay")
+        bus = event_bus_subscribe(bus, "telemetry_panel")
+        val t0 = ui_native_clock_secs(lib)
+        val step_in = TrackerStepOut { state: state, bogeys: actors, supervisor: sup, bus: bus }
+        val (ws2, next_ctx, meta) = eval_step_actors(lib, cam_id, ws, step_in, 0.033)
+        ws = ws2
+        state = next_ctx.state
+        sup = next_ctx.supervisor
+        bus = next_ctx.bus
+        fq = frame_queue_ingest(fq, meta.seq, meta.overwritten_frames)
+        val (fq2, _tok) = frame_queue_consume(fq)
+        fq = fq2
+        val step_ms = (ui_native_clock_secs(lib) - t0) * 1000.0
+        list_push(lats, to_f64(meta.capture_age_us) / 1000.0 + step_ms)
+        if !audit_tracker_registry(state).registry_healthy {
+            reg_ok = false
+        }
+    }
+    val end_us = ((state.clock_s + 0.02) * 1000000.0) to i64
+    sup = task_supervisor_tick(sup, end_us)
+    sup = task_supervisor_tick(sup, end_us + 5000)
+    val p1 = host_process_telemetry(lib)
+    val _cc = ui_native_camera_close(lib, cam_id)
+    return (lats, fq, sup, bus, reg_ok, p0, p1)
+}
+
+/// Run the full 5-metric + 4-async evaluation suite and return a structured `EvalSummary`.
+pub def run_aegis_evaluation(
+    lib: NativeUiLib,
+    include_live: bool,
+) -> EvalSummary effect ffi, time, alloc {
+    val (occl_pct, occl_sw, occl_ok) = run_eval_occlusion(lib)
+    val (reid_pct, reid_ok) = run_eval_reid(lib)
+    val (rmse_px, stat_px, mean_iou, acc_ok) = run_eval_accuracy(lib)
+    val (lats, fq, sup0, bus, reg_ok, p0, p1) = run_async_benchmark(lib)
+    val leaked = sup0.in_flight_count
+    val sup = task_supervisor_drain(sup0)
+    val (lat_mean, lat_p95, lat_max) = summarize_latencies(lats)
+    val (live_ok, live_name, live_lat, live_hits, live_nn_st, live_nn_ms) = if include_live {
+        probe_live_latency(lib)
+    } else {
+        (false, "", 0.0, 0, 0, 0.0)
+    }
+    val sub_cnt = list_len(bus.subscribers)
+    val async_ok = fq.peak_depth <= MAX_FRAME_QUEUE
+        && fq.consumer_ratio >= 0.90
+        && leaked == 0
+        && reg_ok
+        && sub_cnt == 2
+        && bus.deduped_upserts >= 590
+    return EvalSummary {
+        occl_retained_pct: occl_pct,
+        occl_switches: occl_sw,
+        occl_passed: occl_ok,
+        reid_recovered_pct: reid_pct,
+        reid_passed: reid_ok,
+        drift_rmse_px: rmse_px,
+        stationary_drift_px: stat_px,
+        mean_iou: mean_iou,
+        accuracy_passed: acc_ok,
+        latency_mean_ms: lat_mean,
+        latency_p95_ms: lat_p95,
+        latency_max_ms: lat_max,
+        live_cam_tested: live_ok,
+        live_cam_name: live_name,
+        live_latency_ms: live_lat,
+        live_human_hits: live_hits,
+        live_nn_status: live_nn_st,
+        live_nn_infer_ms: live_nn_ms,
+        rss_start_mb: to_f64(p0.rss_bytes) / 1048576.0,
+        rss_end_mb: to_f64(p1.rss_bytes) / 1048576.0,
+        cpu_pct: to_f64(p1.cpu_milli_pct) / 1000.0,
+        peak_queue_depth: fq.peak_depth,
+        consumer_ratio: fq.consumer_ratio,
+        tasks_spawned: sup.spawned_total,
+        tasks_released: sup.released_total + sup.cancelled_total,
+        tasks_leaked: leaked,
+        registry_healthy: reg_ok,
+        subscribers_count: sub_cnt,
+        deduped_upserts: bus.deduped_upserts,
+        all_passed: occl_ok && reid_ok && acc_ok && async_ok,
+    }
+}
+
+def fmt_f1(v: f64) -> str effect alloc {
+    val s = (v * 10.0 + 0.5) to i64
+    return to_str(s / 10) + "." + to_str(s % 10)
+}
+
+/// Print the 5 evaluation metrics and 4 async area diagnostics cleanly to stdout.
+pub def print_eval_report(s: EvalSummary) -> i64 effect io, alloc {
+    println("=== AEGIS EVALUATION REPORT ===")
+    println(
+        "1. Occlusion ID Consistency : "
+            + fmt_f1(s.occl_retained_pct)
+            + "% (switches="
+            + to_str(s.occl_switches)
+            + ") -> "
+            + (if s.occl_passed { "PASS" } else { "FAIL" }),
+    )
+    println(
+        "2. Re-Identification        : "
+            + fmt_f1(s.reid_recovered_pct)
+            + "% -> "
+            + (if s.reid_passed { "PASS" } else { "FAIL" }),
+    )
+    println(
+        "3. Accuracy & Drift         : RMSE="
+            + fmt_f1(s.drift_rmse_px)
+            + "px, Stat="
+            + fmt_f1(s.stationary_drift_px)
+            + "px, IoU="
+            + fmt_f1(s.mean_iou)
+            + " -> "
+            + (if s.accuracy_passed { "PASS" } else { "FAIL" }),
+    )
+    println(
+        "4. Capture-to-Track Latency : mean="
+            + fmt_f1(s.latency_mean_ms)
+            + "ms, p95="
+            + fmt_f1(s.latency_p95_ms)
+            + "ms, max="
+            + fmt_f1(s.latency_max_ms)
+            + "ms",
+    )
+    if s.live_cam_tested {
+        println(
+            "   Live Camera ("
+                + s.live_cam_name
+                + "): latency="
+                + fmt_f1(s.live_latency_ms)
+                + "ms, human_hits="
+                + to_str(s.live_human_hits)
+                + ", nn_status="
+                + to_str(s.live_nn_status)
+                + ", nn_infer="
+                + fmt_f1(s.live_nn_infer_ms)
+                + "ms",
+        )
+    }
+    println(
+        "5. Resource Efficiency      : RSS "
+            + fmt_f1(s.rss_start_mb)
+            + "MB -> "
+            + fmt_f1(s.rss_end_mb)
+            + "MB, CPU="
+            + fmt_f1(s.cpu_pct)
+            + "%",
+    )
+    println("--- ASYNC PIPELINE AUDIT (300 frames) ---")
+    println(
+        "A1. Frame Queue       : peak_depth="
+            + to_str(s.peak_queue_depth)
+            + ", consumer_ratio="
+            + fmt_f1(s.consumer_ratio * 100.0)
+            + "%",
+    )
+    println(
+        "A2. Task Lifecycle    : spawned="
+            + to_str(s.tasks_spawned)
+            + ", released="
+            + to_str(s.tasks_released)
+            + ", leaked="
+            + to_str(s.tasks_leaked),
+    )
+    println(
+        "A3. Track Registry    : bounded_healthy="
+            + (if s.registry_healthy { "true" } else { "false" }),
+    )
+    println(
+        "A4. Event Subscribers : active="
+            + to_str(s.subscribers_count)
+            + ", deduped_upserts="
+            + to_str(s.deduped_upserts),
+    )
+    println("OVERALL STATUS: " + (if s.all_passed { "ALL GATES PASS" } else { "FAILED" }))
+    return 0
+}

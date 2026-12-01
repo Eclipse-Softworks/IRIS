@@ -450,6 +450,11 @@ impl<'t> Parser<'t> {
         }
     }
 
+    fn starts_copy_record(&self) -> bool {
+        matches!(self.peek_tok(), Token::Ident(s) if s == "copy")
+            && matches!(self.peek_next_tok(), Token::Record)
+    }
+
     /// Record an error and synchronize.
     fn record_error(&mut self, err: ParseError) {
         self.errors.push(err);
@@ -729,6 +734,16 @@ impl<'t> Parser<'t> {
                         self.record_error(e);
                     }
                 },
+                Token::Ident(_) if self.starts_copy_record() => match self.parse_struct_def() {
+                    Ok(mut s) => {
+                        s.doc_comment = pending_doc.take();
+                        structs.push(s);
+                    }
+                    Err(e) => {
+                        pending_doc.take();
+                        self.record_error(e);
+                    }
+                },
                 Token::At if self.attrs_precede_extern() => match self.parse_extern_fn() {
                     Ok(mut f) => {
                         f.doc_comment = pending_doc.take();
@@ -971,6 +986,19 @@ impl<'t> Parser<'t> {
                                 self.record_error(e);
                             }
                         },
+                        Token::Ident(_) if self.starts_copy_record() => {
+                            match self.parse_struct_def() {
+                                Ok(mut s) => {
+                                    s.is_pub = true;
+                                    s.doc_comment = pending_doc.take();
+                                    structs.push(s);
+                                }
+                                Err(e) => {
+                                    pending_doc.take();
+                                    self.record_error(e);
+                                }
+                            }
+                        }
                         Token::Choice => match self.parse_enum_def() {
                             Ok(mut e2) => {
                                 e2.is_pub = true;
@@ -1238,6 +1266,17 @@ impl<'t> Parser<'t> {
                         self.record_error(e);
                     }
                 },
+                Token::Ident(_) if self.starts_copy_record() => match self.parse_struct_def() {
+                    Ok(mut s) => {
+                        s.is_pub = is_pub;
+                        s.doc_comment = pending_doc.take();
+                        structs.push(s);
+                    }
+                    Err(e) => {
+                        pending_doc.take();
+                        self.record_error(e);
+                    }
+                },
                 Token::At if self.attrs_precede_extern() => match self.parse_extern_fn() {
                     Ok(mut f) => {
                         f.doc_comment = pending_doc.take();
@@ -1382,6 +1421,15 @@ impl<'t> Parser<'t> {
                             }
                             Err(e) => self.record_error(e),
                         },
+                        Token::Ident(_) if self.starts_copy_record() => {
+                            match self.parse_struct_def() {
+                                Ok(mut s) => {
+                                    s.is_pub = true;
+                                    structs.push(s);
+                                }
+                                Err(e) => self.record_error(e),
+                            }
+                        }
                         Token::Choice => match self.parse_enum_def() {
                             Ok(mut e2) => {
                                 e2.is_pub = true;
@@ -1990,6 +2038,12 @@ impl<'t> Parser<'t> {
 
     fn parse_struct_def(&mut self) -> Result<AstStructDef, ParseError> {
         let start = self.current_span();
+        let is_copy = if self.starts_copy_record() {
+            self.advance(); // consume contextual 'copy'
+            true
+        } else {
+            false
+        };
         self.expect(&Token::Record)?;
         let name = self.expect_ident()?;
         // Optional type parameters: `[T, U, ...]`
@@ -2037,6 +2091,7 @@ impl<'t> Parser<'t> {
             type_params,
             fields,
             span: start.merge(end),
+            is_copy,
             is_pub: false,
             doc_comment: None,
         })

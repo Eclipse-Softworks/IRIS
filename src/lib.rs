@@ -316,6 +316,24 @@ pub fn strict_effects_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// Process-wide flag for affine ownership (`Copy`/Move checking on all non-`Copy` types).
+static STRICT_OWNERSHIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enable strict ownership checking for this process. Called by `--strict-ownership`.
+pub fn set_strict_ownership(on: bool) {
+    STRICT_OWNERSHIP.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// True when strict ownership checking is enabled via `--strict-ownership` or `IRIS_STRICT_OWNERSHIP`.
+pub fn strict_ownership_enabled() -> bool {
+    if STRICT_OWNERSHIP.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    std::env::var("IRIS_STRICT_OWNERSHIP")
+        .map(|v| v == "1" || v.to_lowercase() == "true")
+        .unwrap_or(false)
+}
+
 /// In strict mode, an effect violation fails the build.
 ///
 /// Effect diagnostics were previously printed to stderr and then ignored, so a
@@ -1086,6 +1104,21 @@ fn set_pending_source(path: &std::path::Path) {
 
 fn take_pending_source() -> Option<std::sync::Arc<crate::ir::module::SourceLines>> {
     PENDING_SOURCE.with(|p| p.borrow_mut().take())
+}
+
+/// True if `byte` falls inside an un-reported (`<stdlib>`) source file of the
+/// compile currently in progress.
+pub(crate) fn is_pending_source_stdlib(byte: u32) -> bool {
+    PENDING_SOURCE.with(|p| {
+        let borrow = p.borrow();
+        let Some(lines) = borrow.as_ref() else {
+            return false;
+        };
+        let Some(idx) = lines.files.iter().rposition(|f| f.base <= byte) else {
+            return false;
+        };
+        !lines.files[idx].reported
+    })
 }
 
 /// Like [`compile_file`] but returns the merged `IrModule` for further processing.

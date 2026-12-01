@@ -80,17 +80,52 @@ use self::thir_bridge::{
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+
+/// Whether all non-`Copy` types enforce affine ownership (`--strict-ownership` / `IRIS_STRICT_OWNERSHIP=1`).
+pub(crate) fn strict_all_ownership() -> bool {
+    crate::strict_ownership_enabled()
+        || std::env::var("IRIS_STRICT_OWNERSHIP")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+}
 
 /// Whether by-value record uses are implicit moves.
 ///
-/// Off by default: existing IRIS code passes record-typed values to ordinary
-/// functions and reuses them, which is not a move in today's language. Set
-/// `IRIS_STRICT_RECORD_OWNERSHIP=1` to opt into Rust-like by-value ownership.
-/// Explicit `move` is always checked regardless of this flag.
+/// Off by default: set `--strict-ownership` (`IRIS_STRICT_OWNERSHIP=1`) for full
+/// affine ownership or `IRIS_STRICT_RECORD_OWNERSHIP=1` for record-only mode.
 pub(crate) fn strict_record_ownership() -> bool {
-    static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var_os("IRIS_STRICT_RECORD_OWNERSHIP").is_some())
+    strict_all_ownership() || std::env::var_os("IRIS_STRICT_RECORD_OWNERSHIP").is_some()
+}
+
+pub(super) fn is_move_type_with_defs(
+    ty: &IrType,
+    enum_defs: &crate::ir::types::EnumVariantDefs,
+    copy_structs: &std::collections::HashSet<String>,
+    in_stdlib: bool,
+) -> bool {
+    if strict_all_ownership() && !in_stdlib {
+        !ty.is_copy_type_with_defs(Some(enum_defs), Some(copy_structs))
+    } else if strict_record_ownership() && !in_stdlib {
+        matches!(ty, IrType::Struct { name, .. } if !copy_structs.contains(name))
+    } else {
+        false
+    }
+}
+
+pub(super) fn is_shared_ref_ast_ty(ty: &crate::parser::ast::AstType) -> bool {
+    matches!(
+        ty,
+        crate::parser::ast::AstType::Ref(inner, _)
+            if !matches!(inner.as_ref(), crate::parser::ast::AstType::Slice(..))
+    )
+}
+
+pub(super) fn is_mut_ref_ast_ty(ty: &crate::parser::ast::AstType) -> bool {
+    matches!(
+        ty,
+        crate::parser::ast::AstType::RefMut(inner, _)
+            if !matches!(inner.as_ref(), crate::parser::ast::AstType::Slice(..))
+    )
 }
 
 /// Runtime builtins lowered to a call of the C runtime: the runtime's name
@@ -537,6 +572,9 @@ thread_local! {
     /// and the two are not the same thread. See #13.
     static CURRENT_PRIVATE_ITEMS: RefCell<std::collections::HashSet<String>> =
         RefCell::new(std::collections::HashSet::new());
+    /// Per-function shared-borrow (`&T`, non-slice) parameter mask.
+    static CURRENT_SHARED_REF_PARAMS: RefCell<HashMap<String, Vec<bool>>> =
+        RefCell::new(HashMap::new());
     static CURRENT_BRING_PREFIXES: RefCell<Vec<Vec<String>>> = const { RefCell::new(Vec::new()) };
     static CURRENT_BRING_MAPPINGS: RefCell<Vec<HashMap<String, String>>> = const { RefCell::new(Vec::new()) };
 }
@@ -835,6 +873,9 @@ pub fn lower(ast: &AstModule, module_name: &str) -> Result<IrModule, LowerError>
                 .collect::<Result<_, LowerError>>()?;
             let defaults: Vec<Option<AstExpr>> =
                 s.fields.iter().map(|f| f.default.clone()).collect();
+            if s.is_copy {
+                module.copy_structs.insert(s.name.name.clone());
+            }
             module.struct_defs.insert(s.name.name.clone(), fields);
             if defaults.iter().any(|d| d.is_some()) {
                 module.struct_defaults.insert(s.name.name.clone(), defaults);
@@ -955,6 +996,13 @@ pub fn lower(ast: &AstModule, module_name: &str) -> Result<IrModule, LowerError>
                     .collect::<Result<Vec<_>, _>>()?
                     .join("_")
             );
+            let is_copy_ok = template.is_copy
+                && lowered_fields.iter().all(|(_, fty)| {
+                    fty.is_copy_type_with_defs(Some(&module.enum_defs), Some(&module.copy_structs))
+                });
+            if is_copy_ok {
+                module.copy_structs.insert(mangled_name.clone());
+            }
             module
                 .add_struct_def(mangled_name.clone(), lowered_fields)
                 .ok();
@@ -1071,6 +1119,45 @@ pub fn lower(ast: &AstModule, module_name: &str) -> Result<IrModule, LowerError>
         }
     }
 
+    // Validate all `copy record` definitions: every field must be `Copy` and
+    // a `copy record` cannot implement `Drop`.
+    for s in &ast.structs {
+        if !s.is_copy || !s.type_params.is_empty() {
+            continue;
+        }
+        let has_drop = module
+            .trait_impl_methods
+            .get("Drop")
+            .is_some_and(|impls| impls.iter().any(|(ty, _, _)| ty == &s.name.name));
+        if has_drop {
+            return Err(LowerError::rich(
+                "E0204",
+                crate::diagnostics::Diagnostic::error(format!(
+                    "`copy record {}` cannot implement `Drop`",
+                    s.name.name
+                ))
+                .with_primary_span(s.name.span.start.0, s.name.span.end.0, None)
+                .with_help("remove `copy` so this resource record has move ownership and deterministic Drop"),
+            ));
+        }
+        if let Some(fields) = module.struct_defs.get(&s.name.name) {
+            for (fname, fty) in fields {
+                if !fty.is_copy_type_with_defs(Some(&module.enum_defs), Some(&module.copy_structs))
+                {
+                    return Err(LowerError::rich(
+                        "E0204",
+                        crate::diagnostics::Diagnostic::error(format!(
+                            "`copy record {}` cannot contain non-Copy field `{fname}` of type `{fty}`",
+                            s.name.name
+                        ))
+                        .with_primary_span(s.name.span.start.0, s.name.span.end.0, None)
+                        .with_help("use `record` instead of `copy record` and duplicate explicitly via `.clone()`"),
+                    ));
+                }
+            }
+        }
+    }
+
     // 3. Pre-collect function return types so call sites get concrete types.
     // Generic functions (with type_params) are excluded from fn_sigs; they're
     // monomorphized on demand during lower_call.
@@ -1101,7 +1188,15 @@ pub fn lower(ast: &AstModule, module_name: &str) -> Result<IrModule, LowerError>
     // `IrModule`, because a callee defined later in the file has not been
     // lowered yet when its caller is.
     let mut fn_param_types_map: HashMap<String, Vec<IrType>> = HashMap::new();
+    let mut shared_ref_params_map: HashMap<String, Vec<bool>> = HashMap::new();
     for func in ast.functions.iter().chain(state_init.iter()) {
+        shared_ref_params_map.insert(
+            func.name.name.clone(),
+            func.params
+                .iter()
+                .map(|p| is_shared_ref_ast_ty(&p.ty))
+                .collect(),
+        );
         user_fn_names.insert(func.name.name.clone());
         if func.type_params.is_empty() {
             // `-> Infer` (the REPL's wrappers): the checker solves it from
@@ -1558,6 +1653,22 @@ pub fn lower(ast: &AstModule, module_name: &str) -> Result<IrModule, LowerError>
             renamed.name.name = mangled;
             for param in &mut renamed.params {
                 if param.name.name == "self" {
+                    let target_self_ty = impl_def.target_ty.clone().unwrap_or_else(|| {
+                        AstType::Named(impl_def.type_name.clone(), param.ty.span())
+                    });
+                    match &param.ty {
+                        AstType::Ref(inner, sp) if matches!(inner.as_ref(), AstType::Named(n, _) if n == "self" || n == "Self") =>
+                        {
+                            param.ty = AstType::Ref(Box::new(target_self_ty), *sp);
+                            continue;
+                        }
+                        AstType::RefMut(inner, sp) if matches!(inner.as_ref(), AstType::Named(n, _) if n == "self" || n == "Self") =>
+                        {
+                            param.ty = AstType::RefMut(Box::new(target_self_ty), *sp);
+                            continue;
+                        }
+                        _ => {}
+                    }
                     // A generic target gives `self` the full type, so
                     // `list_len(self)` inside the impl sees a list rather than
                     // an unresolved name.
@@ -1566,7 +1677,7 @@ pub fn lower(ast: &AstModule, module_name: &str) -> Result<IrModule, LowerError>
                         continue;
                     }
                     if let crate::parser::ast::AstType::Named(ref n, _) = param.ty {
-                        if n == "self" {
+                        if n == "self" || n == "Self" {
                             param.ty = crate::parser::ast::AstType::Named(
                                 impl_def.type_name.clone(),
                                 param.ty.span(),
@@ -1575,6 +1686,14 @@ pub fn lower(ast: &AstModule, module_name: &str) -> Result<IrModule, LowerError>
                     }
                 }
             }
+            shared_ref_params_map.insert(
+                renamed.name.name.clone(),
+                renamed
+                    .params
+                    .iter()
+                    .map(|p| is_shared_ref_ast_ty(&p.ty))
+                    .collect(),
+            );
             // The source checker judges a method call the same way as a
             // function call (§4.2): the declared parameter names (with
             // `self` first), the defaults a call may leave out, and the
@@ -1719,6 +1838,9 @@ pub fn lower(ast: &AstModule, module_name: &str) -> Result<IrModule, LowerError>
             .or_insert_with(|| v.clone());
     }
     let fn_param_types = std::rc::Rc::new(fn_param_types_merged);
+    CURRENT_SHARED_REF_PARAMS.with(|m| {
+        *m.borrow_mut() = shared_ref_params_map;
+    });
 
     // Shared monomorphization state across all top-level function lowerings.
     let mono_cache = std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashSet::new()));
@@ -1908,6 +2030,7 @@ pub fn lower(ast: &AstModule, module_name: &str) -> Result<IrModule, LowerError>
     // for the rest of the compile.
     crate::thir::uninstall();
     crate::lower::mono::uninstall();
+    CURRENT_SHARED_REF_PARAMS.with(|m| m.borrow_mut().clear());
     if crate::lower::mono::mode().as_deref() == Some("report") {
         crate::lower::mono::report();
     }
@@ -2005,6 +2128,8 @@ pub(super) struct LoopFrame {
     /// so `continue`/`break` and the back-edge never read a shadowing inner
     /// binding or wildcard discard (`val _ = ...`) from `self.scope`.
     pub(super) for_range_var: Option<(ValueId, IrType)>,
+    /// `drop_stack` depth on loop entry, so `break`/`continue` drop loop-body locals.
+    pub(super) drop_depth: usize,
 }
 
 type ResolvedPlace = (
@@ -2056,6 +2181,10 @@ struct Lowerer<'m> {
     fn_param_types: std::rc::Rc<HashMap<String, Vec<IrType>>>,
     /// Variables in the current function whose `&mut var` reference is taken.
     mut_borrowed_vars: std::collections::HashSet<String>,
+    /// Variables/parameters in the current function bound as shared borrows `&T` (non-slice).
+    shared_ref_vars: std::collections::HashSet<String>,
+    /// True when lowering a function whose source span originates in `<stdlib>`.
+    in_stdlib: bool,
     /// Cell-backed locals (`name -> (cell_ptr_val, inner_elem_ty)`).
     cell_vars: HashMap<String, (ValueId, IrType)>,
     /// Expected type from a `val x: T = expr` annotation — used by collection
@@ -2092,10 +2221,12 @@ struct Lowerer<'m> {
     defer_stack: Vec<crate::parser::ast::AstExpr>,
     /// Deferred THIR expressions to emit before each return or at function exit.
     thir_defer_stack: Vec<crate::thir::ThirExpr>,
-    /// Active local variables whose types implement Drop: (var_name, value_id, drop_fn_name).
-    drop_stack: Vec<(String, ValueId, String)>,
+    /// Active local variables whose types implement Drop: (var_name, value_id, drop_fn_name, ty).
+    drop_stack: Vec<(String, ValueId, String, IrType)>,
     /// Active explicit IR drop scope stack (`ScopeId`).
     drop_scope_stack: Vec<crate::ir::function::ScopeId>,
+    /// Saved `drop_stack.len()` per active `drop_scope_stack` entry.
+    drop_scope_depths: Vec<usize>,
     /// Try-catch state: the catch block to branch to on `?` unwrap failure.
     try_catch_catch_bb: Option<BlockId>,
     /// Try-catch state: the continuation block after the try/catch.
@@ -2271,6 +2402,8 @@ impl<'m> Lowerer<'m> {
         );
         sub.local_struct_defs = self.local_struct_defs.clone();
         sub.local_struct_defaults = self.local_struct_defaults.clone();
+        sub.in_stdlib = self.in_stdlib;
+        sub.shared_ref_vars = self.shared_ref_vars.clone();
         sub
     }
 
@@ -2296,6 +2429,8 @@ impl<'m> Lowerer<'m> {
             scope: HashMap::new(),
             scope_slots: HashMap::new(),
             mut_borrowed_vars: std::collections::HashSet::new(),
+            shared_ref_vars: std::collections::HashSet::new(),
+            in_stdlib: false,
             cell_vars: HashMap::new(),
             taped_inline_stack: Vec::new(),
             loop_stack: Vec::new(),
@@ -2326,6 +2461,7 @@ impl<'m> Lowerer<'m> {
             thir_defer_stack: Vec::new(),
             drop_stack: Vec::new(),
             drop_scope_stack: Vec::new(),
+            drop_scope_depths: Vec::new(),
             try_catch_catch_bb: None,
             try_catch_cont_bb: None,
             try_catch_param: None,
@@ -2612,6 +2748,212 @@ impl<'m> Lowerer<'m> {
         (result, ty)
     }
 
+    fn strict_ownership_active(&self) -> bool {
+        strict_all_ownership() && !self.in_stdlib
+    }
+
+    fn is_move_type(&self, ty: &IrType) -> bool {
+        is_move_type_with_defs(
+            ty,
+            &self.module.enum_defs,
+            &self.module.copy_structs,
+            self.in_stdlib,
+        )
+    }
+
+    fn is_callee_param_shared_ref(&self, callee: &str, slot: usize) -> bool {
+        if CURRENT_SHARED_REF_PARAMS.with(|m| {
+            m.borrow()
+                .get(callee)
+                .and_then(|v| v.get(slot))
+                .copied()
+                .unwrap_or(false)
+        }) {
+            return true;
+        }
+        if let Some(gf) = self.generic_fns.get(callee) {
+            return gf
+                .params
+                .get(slot)
+                .is_some_and(|p| is_shared_ref_ast_ty(&p.ty));
+        }
+        false
+    }
+
+    fn is_shared_ref_binding(&self, name: &str) -> bool {
+        let resolved = self.resolve_unqualified_name(name);
+        self.shared_ref_vars.contains(name) || self.shared_ref_vars.contains(&resolved)
+    }
+
+    fn ast_place_root_name(expr: &AstExpr) -> Option<&str> {
+        match expr {
+            AstExpr::Ident(id) => Some(&id.name),
+            AstExpr::FieldAccess { base, .. } | AstExpr::TupleIndex { base, .. } => {
+                Self::ast_place_root_name(base)
+            }
+            _ => None,
+        }
+    }
+
+    fn thir_place_root_name(expr: &crate::thir::ThirExpr) -> Option<&str> {
+        match &expr.kind {
+            crate::thir::ThirExprKind::Value { name, .. } => Some(name.as_str()),
+            crate::thir::ThirExprKind::Field { base, .. }
+            | crate::thir::ThirExprKind::TupleIndex { base, .. } => {
+                Self::thir_place_root_name(base)
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_ast_place_slot_only(
+        &self,
+        expr: &AstExpr,
+    ) -> Option<(crate::ir::function::PlaceSlot, Vec<usize>, IrType)> {
+        match expr {
+            AstExpr::Ident(id) => {
+                let resolved = self.resolve_unqualified_name(&id.name);
+                let slot = self.scope_slots.get(&resolved).copied()?;
+                let ty = self
+                    .cell_vars
+                    .get(&resolved)
+                    .map(|(_, t)| t.clone())
+                    .or_else(|| self.scope.get(&resolved).map(|(_, t)| t.clone()))?;
+                Some((slot, Vec::new(), ty))
+            }
+            AstExpr::FieldAccess { base, field, .. } => {
+                let (slot, mut projs, base_ty) = self.resolve_ast_place_slot_only(base)?;
+                let IrType::Struct { name, fields } = &base_ty else {
+                    return None;
+                };
+                let resolved_fields = if !fields.is_empty() {
+                    fields.as_slice()
+                } else if let Some(f) = self.local_struct_defs.get(name) {
+                    f.as_slice()
+                } else {
+                    self.module.struct_def(name)?.as_slice()
+                };
+                let (idx, (_, f_ty)) = resolved_fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (n, _))| n == field)?;
+                projs.push(idx);
+                Some((slot, projs, f_ty.clone()))
+            }
+            AstExpr::TupleIndex { base, index, .. } => {
+                let (slot, mut projs, base_ty) = self.resolve_ast_place_slot_only(base)?;
+                let IrType::Tuple(elems) = base_ty else {
+                    return None;
+                };
+                let elem_ty = elems.get(*index)?.clone();
+                projs.push(*index);
+                Some((slot, projs, elem_ty))
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_thir_place_slot_only(
+        &self,
+        expr: &crate::thir::ThirExpr,
+    ) -> Option<(crate::ir::function::PlaceSlot, Vec<usize>, IrType)> {
+        match &expr.kind {
+            crate::thir::ThirExprKind::Value { name, .. } => {
+                let resolved = self.resolve_unqualified_name(name);
+                let slot = self.scope_slots.get(&resolved).copied()?;
+                let ty = self
+                    .cell_vars
+                    .get(&resolved)
+                    .map(|(_, t)| t.clone())
+                    .or_else(|| self.scope.get(&resolved).map(|(_, t)| t.clone()))?;
+                Some((slot, Vec::new(), ty))
+            }
+            crate::thir::ThirExprKind::Field { base, field, .. } => {
+                let (slot, mut projs, base_ty) = self.resolve_thir_place_slot_only(base)?;
+                let IrType::Struct { name, fields } = &base_ty else {
+                    return None;
+                };
+                let resolved_fields = if !fields.is_empty() {
+                    fields.as_slice()
+                } else if let Some(f) = self.local_struct_defs.get(name) {
+                    f.as_slice()
+                } else {
+                    self.module.struct_def(name)?.as_slice()
+                };
+                let (idx, (_, f_ty)) = resolved_fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (n, _))| n == field)?;
+                projs.push(idx);
+                Some((slot, projs, f_ty.clone()))
+            }
+            crate::thir::ThirExprKind::TupleIndex { base, index } => {
+                let (slot, mut projs, base_ty) = self.resolve_thir_place_slot_only(base)?;
+                let IrType::Tuple(elems) = base_ty else {
+                    return None;
+                };
+                let elem_ty = elems.get(*index)?.clone();
+                projs.push(*index);
+                Some((slot, projs, elem_ty))
+            }
+            _ => None,
+        }
+    }
+
+    fn shared_borrow_move_error(root: &str, ty: &IrType, span: Span) -> LowerError {
+        LowerError::rich(
+            "E0507",
+            crate::diagnostics::Diagnostic::error(format!(
+                "cannot move `{}` (type `{}`) out of shared borrow `&{}`",
+                root, ty, root
+            ))
+            .with_primary_span(span.start.0, span.end.0, Some("move out of `&` borrow here".into()))
+            .with_help(format!(
+                "call `.clone()` on `{root}` to create an owned copy, or pass `&{root}` if the consumer only reads it"
+            )),
+        )
+    }
+
+    fn consume_owned_thir(
+        &mut self,
+        expr: &crate::thir::ThirExpr,
+        val: ValueId,
+        ty: IrType,
+    ) -> Result<(ValueId, IrType), LowerError> {
+        if !self.is_move_type(&ty) {
+            return Ok((val, ty));
+        }
+        if let Some(root) = Self::thir_place_root_name(expr) {
+            if self.is_shared_ref_binding(root) && self.strict_ownership_active() {
+                return Err(Self::shared_borrow_move_error(root, &ty, expr.span));
+            }
+            if let Some((slot, projs, _)) = self.resolve_thir_place_slot_only(expr) {
+                return Ok(self.emit_move_marker(val, ty, Some((slot, projs)), expr.span));
+            }
+        }
+        Ok((val, ty))
+    }
+
+    fn consume_owned_ast(
+        &mut self,
+        expr: &AstExpr,
+        val: ValueId,
+        ty: IrType,
+    ) -> Result<(ValueId, IrType), LowerError> {
+        if !self.is_move_type(&ty) {
+            return Ok((val, ty));
+        }
+        if let Some(root) = Self::ast_place_root_name(expr) {
+            if self.is_shared_ref_binding(root) && self.strict_ownership_active() {
+                return Err(Self::shared_borrow_move_error(root, &ty, expr.span()));
+            }
+            if let Some((slot, projs, _)) = self.resolve_ast_place_slot_only(expr) {
+                return Ok(self.emit_move_marker(val, ty, Some((slot, projs)), expr.span()));
+            }
+        }
+        Ok((val, ty))
+    }
+
     /// Resolves a THIR place expression without recording a `Read` on the root local.
     fn resolve_thir_place(
         &mut self,
@@ -2786,10 +3128,823 @@ impl<'m> Lowerer<'m> {
         None
     }
 
+    fn resolve_struct_type_for_clone(&self, ty: &IrType) -> IrType {
+        if let IrType::Struct { name, fields } = ty {
+            if fields.is_empty() {
+                if let Some(def_fields) = self
+                    .local_struct_defs
+                    .get(name)
+                    .or_else(|| self.module.struct_def(name))
+                {
+                    return IrType::Struct {
+                        name: name.clone(),
+                        fields: def_fields.to_vec(),
+                    };
+                }
+            }
+        }
+        ty.clone()
+    }
+
+    fn find_user_clone_method(&self, ty: &IrType) -> Option<String> {
+        if let IrType::Struct { name, .. } = ty {
+            let inherent = format!("{name}__clone");
+            if self.fn_sigs.contains_key(&inherent) {
+                return Some(inherent);
+            }
+        }
+        if let Some(impls) = self.trait_dispatch.get("clone") {
+            for (dispatch_ty, mangled) in impls {
+                if dispatch_ty == ty {
+                    return Some(mangled.clone());
+                }
+                if let (IrType::Struct { name: n1, .. }, IrType::Struct { name: n2, .. }) =
+                    (dispatch_ty, ty)
+                {
+                    if n1 == n2 {
+                        return Some(mangled.clone());
+                    }
+                }
+                if let (IrType::Enum { name: n1, .. }, IrType::Enum { name: n2, .. }) =
+                    (dispatch_ty, ty)
+                {
+                    if n1 == n2 {
+                        return Some(mangled.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn emit_clone_method_call_ast(
+        &mut self,
+        base: &AstExpr,
+        base_val: ValueId,
+        base_ty: IrType,
+        span: Span,
+    ) -> Result<(ValueId, IrType), LowerError> {
+        if let Some((slot, projs, _)) = self.resolve_ast_place_slot_only(base) {
+            self.builder.record_place_event(
+                crate::ir::function::PlaceEventKind::Read {
+                    slot,
+                    projections: projs,
+                },
+                span.start.0,
+                span.end.0,
+            );
+        }
+        self.emit_clone_call_common(base_val, base_ty, span)
+    }
+
+    pub(super) fn emit_clone_method_call_thir(
+        &mut self,
+        base: &crate::thir::ThirExpr,
+        base_val: ValueId,
+        base_ty: IrType,
+        span: Span,
+    ) -> Result<(ValueId, IrType), LowerError> {
+        if let Some((slot, projs, _)) = self.resolve_thir_place_slot_only(base) {
+            self.builder.record_place_event(
+                crate::ir::function::PlaceEventKind::Read {
+                    slot,
+                    projections: projs,
+                },
+                span.start.0,
+                span.end.0,
+            );
+        }
+        self.emit_clone_call_common(base_val, base_ty, span)
+    }
+
+    fn emit_clone_call_common(
+        &mut self,
+        base_val: ValueId,
+        base_ty: IrType,
+        span: Span,
+    ) -> Result<(ValueId, IrType), LowerError> {
+        if base_ty.is_copy_type_with_defs(
+            Some(&self.module.enum_defs),
+            Some(&self.module.copy_structs),
+        ) {
+            return Ok((base_val, base_ty));
+        }
+        let resolved_ty = self.resolve_struct_type_for_clone(&base_ty);
+        let callee = self.ensure_clone_fn(&resolved_ty, span)?;
+        let res = self.builder.fresh_value();
+        self.builder.push_instr(
+            IrInstr::Call {
+                result: Some(res),
+                callee,
+                args: vec![base_val],
+                result_ty: Some(resolved_ty.clone()),
+            },
+            Some(resolved_ty.clone()),
+        );
+        Ok((res, resolved_ty))
+    }
+
+    fn ensure_clone_fn(&mut self, ty: &IrType, span: Span) -> Result<String, LowerError> {
+        let resolved_ty = self.resolve_struct_type_for_clone(ty);
+        if matches!(&resolved_ty, IrType::Struct { .. })
+            && self.find_destructor(&resolved_ty).is_some()
+        {
+            return Err(LowerError::rich(
+                "E0277",
+                crate::diagnostics::Diagnostic::error(format!(
+                    "`{}` implements `Drop` and cannot be cloned automatically",
+                    resolved_ty
+                ))
+                .with_primary_span(span.start.0, span.end.0, Some("cannot auto-clone `Drop` record".into()))
+                .with_help("implement an explicit `clone` method (`def clone(&self) -> Self`) if duplicating this resource is safe".to_string()),
+            ));
+        }
+        let fn_name = format!(
+            "__iris_clone__{}",
+            crate::lower::types::mangle_ir_type(&resolved_ty)
+        );
+        if self.mono_cache.borrow().contains(&fn_name)
+            || self.module.function_index.contains_key(&fn_name)
+        {
+            return Ok(fn_name);
+        }
+        self.mono_cache.borrow_mut().insert(fn_name.clone());
+        self.mono_sigs
+            .borrow_mut()
+            .insert(fn_name.clone(), resolved_ty.clone());
+        CURRENT_SHARED_REF_PARAMS.with(|m| {
+            m.borrow_mut().insert(fn_name.clone(), vec![true]);
+        });
+
+        let mut b = crate::ir::module::IrFunctionBuilder::new(
+            fn_name.clone(),
+            vec![crate::ir::function::Param {
+                name: "src".into(),
+                ty: resolved_ty.clone(),
+            }],
+            resolved_ty.clone(),
+        );
+        let entry = b.create_block(Some("entry"));
+        let src = b.add_block_param(entry, Some("src"), resolved_ty.clone());
+        b.set_current_block(entry);
+        let cloned = self.emit_clone_body_in_builder(&mut b, src, &resolved_ty, span)?;
+        b.push_instr(
+            IrInstr::Return {
+                values: vec![cloned],
+            },
+            None,
+        );
+        self.lifted_fns.borrow_mut().push(b.build());
+        Ok(fn_name)
+    }
+
+    fn emit_clone_child_in_builder(
+        &mut self,
+        b: &mut crate::ir::module::IrFunctionBuilder,
+        val: ValueId,
+        ty: &IrType,
+        span: Span,
+    ) -> Result<ValueId, LowerError> {
+        let resolved_ty = self.resolve_struct_type_for_clone(ty);
+        if resolved_ty.is_copy_type_with_defs(
+            Some(&self.module.enum_defs),
+            Some(&self.module.copy_structs),
+        ) {
+            return Ok(val);
+        }
+        let callee = if let Some(user_clone) = self.find_user_clone_method(&resolved_ty) {
+            user_clone
+        } else {
+            self.ensure_clone_fn(&resolved_ty, span)?
+        };
+        let res = b.fresh_value();
+        b.push_instr(
+            IrInstr::Call {
+                result: Some(res),
+                callee,
+                args: vec![val],
+                result_ty: Some(resolved_ty.clone()),
+            },
+            Some(resolved_ty),
+        );
+        Ok(res)
+    }
+
+    fn emit_clone_body_in_builder(
+        &mut self,
+        b: &mut crate::ir::module::IrFunctionBuilder,
+        val: ValueId,
+        ty: &IrType,
+        span: Span,
+    ) -> Result<ValueId, LowerError> {
+        if ty.is_copy_type_with_defs(
+            Some(&self.module.enum_defs),
+            Some(&self.module.copy_structs),
+        ) {
+            return Ok(val);
+        }
+        match ty {
+            IrType::Str => {
+                let empty = b.fresh_value();
+                b.push_instr(
+                    IrInstr::ConstStr {
+                        result: empty,
+                        value: String::new(),
+                    },
+                    Some(IrType::Str),
+                );
+                let out = b.fresh_value();
+                b.push_instr(
+                    IrInstr::StrConcat {
+                        result: out,
+                        lhs: val,
+                        rhs: empty,
+                    },
+                    Some(IrType::Str),
+                );
+                Ok(out)
+            }
+            IrType::Struct { fields, .. } => {
+                let mut cloned_fields = Vec::with_capacity(fields.len());
+                for (idx, (_, fty)) in fields.iter().enumerate() {
+                    let fv = b.fresh_value();
+                    b.push_instr(
+                        IrInstr::GetField {
+                            result: fv,
+                            base: val,
+                            field_index: idx,
+                            result_ty: fty.clone(),
+                        },
+                        Some(fty.clone()),
+                    );
+                    let cfv = self.emit_clone_child_in_builder(b, fv, fty, span)?;
+                    cloned_fields.push(cfv);
+                }
+                let out = b.fresh_value();
+                b.push_instr(
+                    IrInstr::MakeStruct {
+                        result: out,
+                        fields: cloned_fields,
+                        result_ty: ty.clone(),
+                    },
+                    Some(ty.clone()),
+                );
+                Ok(out)
+            }
+            IrType::Tuple(elems) => {
+                if elems.is_empty() {
+                    return Ok(val);
+                }
+                let mut cloned_elems = Vec::with_capacity(elems.len());
+                for (idx, ety) in elems.iter().enumerate() {
+                    let ev = b.fresh_value();
+                    b.push_instr(
+                        IrInstr::GetElement {
+                            result: ev,
+                            base: val,
+                            index: idx,
+                            result_ty: ety.clone(),
+                        },
+                        Some(ety.clone()),
+                    );
+                    let cev = self.emit_clone_child_in_builder(b, ev, ety, span)?;
+                    cloned_elems.push(cev);
+                }
+                let out = b.fresh_value();
+                b.push_instr(
+                    IrInstr::MakeTuple {
+                        result: out,
+                        elements: cloned_elems,
+                        result_ty: ty.clone(),
+                    },
+                    Some(ty.clone()),
+                );
+                Ok(out)
+            }
+            IrType::Array {
+                elem: elem_ty,
+                len: size,
+            } => {
+                let i64_ty = IrType::Scalar(DType::I64);
+                let mut cloned_elems = Vec::with_capacity(*size);
+                for idx in 0..*size {
+                    let idx_v = b.fresh_value();
+                    b.push_instr(
+                        IrInstr::ConstInt {
+                            result: idx_v,
+                            value: idx as i64,
+                            ty: i64_ty.clone(),
+                        },
+                        Some(i64_ty.clone()),
+                    );
+                    let ev = b.fresh_value();
+                    b.push_instr(
+                        IrInstr::ArrayLoad {
+                            result: ev,
+                            array: val,
+                            index: idx_v,
+                            elem_ty: (**elem_ty).clone(),
+                        },
+                        Some((**elem_ty).clone()),
+                    );
+                    let cev = self.emit_clone_child_in_builder(b, ev, elem_ty, span)?;
+                    cloned_elems.push(cev);
+                }
+                let out = b.fresh_value();
+                b.push_instr(
+                    IrInstr::AllocArray {
+                        result: out,
+                        elem_ty: (**elem_ty).clone(),
+                        size: *size,
+                        init: cloned_elems,
+                    },
+                    Some(ty.clone()),
+                );
+                Ok(out)
+            }
+            IrType::Option(inner) => {
+                let is_some = b.fresh_value();
+                let bool_ty = IrType::Scalar(DType::Bool);
+                b.push_instr(
+                    IrInstr::IsSome {
+                        result: is_some,
+                        operand: val,
+                    },
+                    Some(bool_ty),
+                );
+                let some_bb = b.create_block(Some("clone_some"));
+                let none_bb = b.create_block(Some("clone_none"));
+                let merge_bb = b.create_block(Some("clone_opt_merge"));
+                b.push_instr(
+                    IrInstr::CondBr {
+                        cond: is_some,
+                        then_block: some_bb,
+                        then_args: vec![],
+                        else_block: none_bb,
+                        else_args: vec![],
+                    },
+                    None,
+                );
+                b.set_current_block(some_bb);
+                let un = b.fresh_value();
+                b.push_instr(
+                    IrInstr::OptionUnwrap {
+                        result: un,
+                        operand: val,
+                        result_ty: (**inner).clone(),
+                    },
+                    Some((**inner).clone()),
+                );
+                let cloned_in = self.emit_clone_child_in_builder(b, un, inner, span)?;
+                let some_out = b.fresh_value();
+                b.push_instr(
+                    IrInstr::MakeSome {
+                        result: some_out,
+                        value: cloned_in,
+                        result_ty: ty.clone(),
+                    },
+                    Some(ty.clone()),
+                );
+                b.push_instr(
+                    IrInstr::Br {
+                        target: merge_bb,
+                        args: vec![some_out],
+                    },
+                    None,
+                );
+                b.set_current_block(none_bb);
+                let none_out = b.fresh_value();
+                b.push_instr(
+                    IrInstr::MakeNone {
+                        result: none_out,
+                        result_ty: ty.clone(),
+                    },
+                    Some(ty.clone()),
+                );
+                b.push_instr(
+                    IrInstr::Br {
+                        target: merge_bb,
+                        args: vec![none_out],
+                    },
+                    None,
+                );
+                let merged = b.add_block_param(merge_bb, Some("cloned_opt"), ty.clone());
+                b.set_current_block(merge_bb);
+                Ok(merged)
+            }
+            IrType::ResultType(ok_ty, err_ty) => {
+                let is_ok = b.fresh_value();
+                let bool_ty = IrType::Scalar(DType::Bool);
+                b.push_instr(
+                    IrInstr::IsOk {
+                        result: is_ok,
+                        operand: val,
+                    },
+                    Some(bool_ty),
+                );
+                let ok_bb = b.create_block(Some("clone_ok"));
+                let err_bb = b.create_block(Some("clone_err"));
+                let merge_bb = b.create_block(Some("clone_res_merge"));
+                b.push_instr(
+                    IrInstr::CondBr {
+                        cond: is_ok,
+                        then_block: ok_bb,
+                        then_args: vec![],
+                        else_block: err_bb,
+                        else_args: vec![],
+                    },
+                    None,
+                );
+                b.set_current_block(ok_bb);
+                let ok_v = b.fresh_value();
+                b.push_instr(
+                    IrInstr::ResultUnwrap {
+                        result: ok_v,
+                        operand: val,
+                        result_ty: (**ok_ty).clone(),
+                    },
+                    Some((**ok_ty).clone()),
+                );
+                let cloned_ok = self.emit_clone_child_in_builder(b, ok_v, ok_ty, span)?;
+                let ok_out = b.fresh_value();
+                b.push_instr(
+                    IrInstr::MakeOk {
+                        result: ok_out,
+                        value: cloned_ok,
+                        result_ty: ty.clone(),
+                    },
+                    Some(ty.clone()),
+                );
+                b.push_instr(
+                    IrInstr::Br {
+                        target: merge_bb,
+                        args: vec![ok_out],
+                    },
+                    None,
+                );
+                b.set_current_block(err_bb);
+                let err_v = b.fresh_value();
+                b.push_instr(
+                    IrInstr::ResultUnwrapErr {
+                        result: err_v,
+                        operand: val,
+                        result_ty: (**err_ty).clone(),
+                    },
+                    Some((**err_ty).clone()),
+                );
+                let cloned_err = self.emit_clone_child_in_builder(b, err_v, err_ty, span)?;
+                let err_out = b.fresh_value();
+                b.push_instr(
+                    IrInstr::MakeErr {
+                        result: err_out,
+                        value: cloned_err,
+                        result_ty: ty.clone(),
+                    },
+                    Some(ty.clone()),
+                );
+                b.push_instr(
+                    IrInstr::Br {
+                        target: merge_bb,
+                        args: vec![err_out],
+                    },
+                    None,
+                );
+                let merged = b.add_block_param(merge_bb, Some("cloned_res"), ty.clone());
+                b.set_current_block(merge_bb);
+                Ok(merged)
+            }
+            IrType::Enum { name, .. } => {
+                let Some((_, variants_fields)) = self.module.enum_defs.get(name).cloned() else {
+                    return Ok(val);
+                };
+                if variants_fields.is_empty() {
+                    return Ok(val);
+                }
+                let mut arm_bbs = Vec::with_capacity(variants_fields.len());
+                for idx in 0..variants_fields.len() {
+                    arm_bbs.push(b.create_block(Some(&format!("clone_arm_{idx}"))));
+                }
+                let merge_bb = b.create_block(Some("clone_enum_merge"));
+                let arms = arm_bbs.iter().copied().enumerate().collect();
+                b.push_instr(
+                    IrInstr::SwitchVariant {
+                        scrutinee: val,
+                        arms,
+                        default_block: None,
+                    },
+                    None,
+                );
+                for (v_idx, field_tys) in variants_fields.into_iter().enumerate() {
+                    b.set_current_block(arm_bbs[v_idx]);
+                    let mut cloned_fields = Vec::with_capacity(field_tys.len());
+                    for (f_idx, f_ty) in field_tys.iter().enumerate() {
+                        let fv = b.fresh_value();
+                        b.push_instr(
+                            IrInstr::ExtractVariantField {
+                                result: fv,
+                                operand: val,
+                                variant_idx: v_idx,
+                                field_idx: f_idx,
+                                result_ty: f_ty.clone(),
+                            },
+                            Some(f_ty.clone()),
+                        );
+                        let cfv = self.emit_clone_child_in_builder(b, fv, f_ty, span)?;
+                        cloned_fields.push(cfv);
+                    }
+                    let mv = b.fresh_value();
+                    b.push_instr(
+                        IrInstr::MakeVariant {
+                            result: mv,
+                            variant_idx: v_idx,
+                            fields: cloned_fields,
+                            result_ty: ty.clone(),
+                        },
+                        Some(ty.clone()),
+                    );
+                    b.push_instr(
+                        IrInstr::Br {
+                            target: merge_bb,
+                            args: vec![mv],
+                        },
+                        None,
+                    );
+                }
+                let merged = b.add_block_param(merge_bb, Some("cloned_enum"), ty.clone());
+                b.set_current_block(merge_bb);
+                Ok(merged)
+            }
+            IrType::List(elem_ty) => {
+                let i64_ty = IrType::Scalar(DType::I64);
+                let bool_ty = IrType::Scalar(DType::Bool);
+                let out = b.fresh_value();
+                b.push_instr(
+                    IrInstr::ListNew {
+                        result: out,
+                        elem_ty: (**elem_ty).clone(),
+                    },
+                    Some(ty.clone()),
+                );
+                let len = b.fresh_value();
+                b.push_instr(
+                    IrInstr::ListLen {
+                        result: len,
+                        list: val,
+                    },
+                    Some(i64_ty.clone()),
+                );
+                let zero = b.fresh_value();
+                b.push_instr(
+                    IrInstr::ConstInt {
+                        result: zero,
+                        value: 0,
+                        ty: i64_ty.clone(),
+                    },
+                    Some(i64_ty.clone()),
+                );
+                let cond_bb = b.create_block(Some("clone_list_cond"));
+                let body_bb = b.create_block(Some("clone_list_body"));
+                let done_bb = b.create_block(Some("clone_list_done"));
+                let idx = b.add_block_param(cond_bb, Some("idx"), i64_ty.clone());
+                b.push_instr(
+                    IrInstr::Br {
+                        target: cond_bb,
+                        args: vec![zero],
+                    },
+                    None,
+                );
+                b.set_current_block(cond_bb);
+                let cond = b.fresh_value();
+                b.push_instr(
+                    IrInstr::BinOp {
+                        result: cond,
+                        op: BinOp::CmpLt,
+                        lhs: idx,
+                        rhs: len,
+                        ty: bool_ty.clone(),
+                    },
+                    Some(bool_ty),
+                );
+                b.push_instr(
+                    IrInstr::CondBr {
+                        cond,
+                        then_block: body_bb,
+                        then_args: vec![],
+                        else_block: done_bb,
+                        else_args: vec![],
+                    },
+                    None,
+                );
+                b.set_current_block(body_bb);
+                let elem = b.fresh_value();
+                b.push_instr(
+                    IrInstr::ListGet {
+                        result: elem,
+                        list: val,
+                        index: idx,
+                        elem_ty: (**elem_ty).clone(),
+                    },
+                    Some((**elem_ty).clone()),
+                );
+                let celem = self.emit_clone_child_in_builder(b, elem, elem_ty, span)?;
+                b.push_instr(
+                    IrInstr::ListPush {
+                        list: out,
+                        value: celem,
+                    },
+                    None,
+                );
+                let one = b.fresh_value();
+                b.push_instr(
+                    IrInstr::ConstInt {
+                        result: one,
+                        value: 1,
+                        ty: i64_ty.clone(),
+                    },
+                    Some(i64_ty.clone()),
+                );
+                let next = b.fresh_value();
+                b.push_instr(
+                    IrInstr::BinOp {
+                        result: next,
+                        op: BinOp::Add,
+                        lhs: idx,
+                        rhs: one,
+                        ty: i64_ty.clone(),
+                    },
+                    Some(i64_ty),
+                );
+                b.push_instr(
+                    IrInstr::Br {
+                        target: cond_bb,
+                        args: vec![next],
+                    },
+                    None,
+                );
+                b.set_current_block(done_bb);
+                Ok(out)
+            }
+            IrType::Map(key_ty, val_ty) => {
+                let i64_ty = IrType::Scalar(DType::I64);
+                let bool_ty = IrType::Scalar(DType::Bool);
+                let out = b.fresh_value();
+                b.push_instr(
+                    IrInstr::MapNew {
+                        result: out,
+                        key_ty: (**key_ty).clone(),
+                        val_ty: (**val_ty).clone(),
+                    },
+                    Some(ty.clone()),
+                );
+                let keys = b.fresh_value();
+                let keys_ty = IrType::List(Box::new(IrType::Str));
+                b.push_instr(
+                    IrInstr::MapKeys {
+                        result: keys,
+                        map: val,
+                    },
+                    Some(keys_ty),
+                );
+                let vals = b.fresh_value();
+                let vals_ty = IrType::List(val_ty.clone());
+                b.push_instr(
+                    IrInstr::MapValues {
+                        result: vals,
+                        map: val,
+                    },
+                    Some(vals_ty),
+                );
+                let len = b.fresh_value();
+                b.push_instr(
+                    IrInstr::ListLen {
+                        result: len,
+                        list: keys,
+                    },
+                    Some(i64_ty.clone()),
+                );
+                let zero = b.fresh_value();
+                b.push_instr(
+                    IrInstr::ConstInt {
+                        result: zero,
+                        value: 0,
+                        ty: i64_ty.clone(),
+                    },
+                    Some(i64_ty.clone()),
+                );
+                let cond_bb = b.create_block(Some("clone_map_cond"));
+                let body_bb = b.create_block(Some("clone_map_body"));
+                let done_bb = b.create_block(Some("clone_map_done"));
+                let idx = b.add_block_param(cond_bb, Some("idx"), i64_ty.clone());
+                b.push_instr(
+                    IrInstr::Br {
+                        target: cond_bb,
+                        args: vec![zero],
+                    },
+                    None,
+                );
+                b.set_current_block(cond_bb);
+                let cond = b.fresh_value();
+                b.push_instr(
+                    IrInstr::BinOp {
+                        result: cond,
+                        op: BinOp::CmpLt,
+                        lhs: idx,
+                        rhs: len,
+                        ty: bool_ty.clone(),
+                    },
+                    Some(bool_ty),
+                );
+                b.push_instr(
+                    IrInstr::CondBr {
+                        cond,
+                        then_block: body_bb,
+                        then_args: vec![],
+                        else_block: done_bb,
+                        else_args: vec![],
+                    },
+                    None,
+                );
+                b.set_current_block(body_bb);
+                let k = b.fresh_value();
+                b.push_instr(
+                    IrInstr::ListGet {
+                        result: k,
+                        list: keys,
+                        index: idx,
+                        elem_ty: IrType::Str,
+                    },
+                    Some(IrType::Str),
+                );
+                let ck = self.emit_clone_child_in_builder(b, k, &IrType::Str, span)?;
+                let v = b.fresh_value();
+                b.push_instr(
+                    IrInstr::ListGet {
+                        result: v,
+                        list: vals,
+                        index: idx,
+                        elem_ty: (**val_ty).clone(),
+                    },
+                    Some((**val_ty).clone()),
+                );
+                let cv = self.emit_clone_child_in_builder(b, v, val_ty, span)?;
+                b.push_instr(
+                    IrInstr::MapSet {
+                        map: out,
+                        key: ck,
+                        value: cv,
+                    },
+                    None,
+                );
+                let one = b.fresh_value();
+                b.push_instr(
+                    IrInstr::ConstInt {
+                        result: one,
+                        value: 1,
+                        ty: i64_ty.clone(),
+                    },
+                    Some(i64_ty.clone()),
+                );
+                let next = b.fresh_value();
+                b.push_instr(
+                    IrInstr::BinOp {
+                        result: next,
+                        op: BinOp::Add,
+                        lhs: idx,
+                        rhs: one,
+                        ty: i64_ty.clone(),
+                    },
+                    Some(i64_ty),
+                );
+                b.push_instr(
+                    IrInstr::Br {
+                        target: cond_bb,
+                        args: vec![next],
+                    },
+                    None,
+                );
+                b.set_current_block(done_bb);
+                Ok(out)
+            }
+            _ => Err(LowerError::rich(
+                "E0277",
+                crate::diagnostics::Diagnostic::error(format!(
+                    "type `{}` does not implement automatic `.clone()`",
+                    ty
+                ))
+                .with_primary_span(
+                    span.start.0,
+                    span.end.0,
+                    Some("`.clone()` is not supported for this type".into()),
+                ),
+            )),
+        }
+    }
+
     /// Enters a new explicit lexical drop scope and emits `IrInstr::EnterScope`.
     fn enter_drop_scope(&mut self) -> crate::ir::function::ScopeId {
         let parent = self.drop_scope_stack.last().copied();
         let scope = self.builder.alloc_drop_scope(parent);
+        self.drop_scope_depths.push(self.drop_stack.len());
         self.drop_scope_stack.push(scope);
         if !self.builder.is_current_block_terminated() {
             self.builder.push_instr(IrInstr::EnterScope { scope }, None);
@@ -2809,14 +3964,46 @@ impl<'m> Lowerer<'m> {
                 value: val,
                 var_name: var_name.clone(),
                 drop_fn: drop_fn.clone(),
-                ty,
+                ty: ty.clone(),
             },
         );
-        self.drop_stack.push((var_name, val, drop_fn));
+        self.drop_stack.push((var_name, val, drop_fn, ty));
+    }
+
+    /// Resolves the live SSA value and type for a Drop-bearing binding.
+    fn resolve_drop_value(
+        &mut self,
+        var_name: &str,
+        recorded_val: ValueId,
+        recorded_ty: IrType,
+    ) -> (ValueId, IrType) {
+        if let Some((cell, elem_ty)) = self.cell_vars.get(var_name).cloned() {
+            let loaded = self.builder.fresh_value();
+            self.builder.push_instr(
+                IrInstr::CellLoad {
+                    result: loaded,
+                    cell,
+                    result_ty: elem_ty.clone(),
+                },
+                Some(elem_ty.clone()),
+            );
+            return (loaded, elem_ty);
+        }
+        let ty = self
+            .scope
+            .get(var_name)
+            .filter(|(v, _)| *v == recorded_val)
+            .or_else(|| self.scope.values().find(|(v, _)| *v == recorded_val))
+            .map(|(_, t)| t.clone())
+            .unwrap_or(recorded_ty);
+        (recorded_val, ty)
     }
 
     /// Exits the current explicit lexical drop scope and emits `IrInstr::ExitScope`.
     fn exit_drop_scope(&mut self) {
+        if let Some(depth) = self.drop_scope_depths.pop() {
+            self.drop_stack.truncate(depth);
+        }
         if let Some(scope) = self.drop_scope_stack.pop() {
             if !self.builder.is_current_block_terminated() {
                 self.builder.push_instr(IrInstr::ExitScope { scope }, None);
@@ -2824,28 +4011,88 @@ impl<'m> Lowerer<'m> {
         }
     }
 
-    /// Emits explicit `IrInstr::Drop` instructions for active variables implementing Drop in LIFO order.
-    fn emit_drops(&mut self, ret_values: &[ValueId]) {
-        let drops: Vec<_> = self.drop_stack.clone();
-        for (_var_name, val, drop_fn) in drops.iter().rev() {
-            if ret_values.contains(val) || self.builder.value_is_moved(*val) {
-                continue; // Ownership transferred; the new owner is responsible
+    /// Exits a lexical block scope, emitting LIFO `IrInstr::Drop`s for locals registered since
+    /// entering that scope (excluding `keep`).
+    fn exit_drop_scope_with_drops(&mut self, keep: &[ValueId]) {
+        let depth = self
+            .drop_scope_depths
+            .last()
+            .copied()
+            .unwrap_or(self.drop_stack.len());
+        self.emit_drops_since(depth, keep);
+        self.exit_drop_scope();
+    }
+
+    /// Emits explicit `IrInstr::Drop` instructions for active variables since `depth` in LIFO order.
+    fn emit_drops_since(&mut self, depth: usize, ret_values: &[ValueId]) {
+        if self.builder.is_current_block_terminated() || depth >= self.drop_stack.len() {
+            return;
+        }
+        let drops: Vec<_> = self.drop_stack[depth..].to_vec();
+        for (var_name, val, drop_fn, recorded_ty) in drops.iter().rev() {
+            if ret_values.contains(val) {
+                continue; // Ownership transferred to caller; caller is responsible
             }
-            let ty = self
-                .scope
-                .values()
-                .find(|(v, _)| v == val)
-                .map(|(_, t)| t.clone())
-                .unwrap_or_else(|| IrType::Tuple(Vec::new()));
+            let (drop_val, ty) = self.resolve_drop_value(var_name, *val, recorded_ty.clone());
             self.builder.push_instr(
                 IrInstr::Drop {
-                    value: *val,
+                    value: drop_val,
                     drop_fn: drop_fn.clone(),
                     ty,
                 },
                 None,
             );
         }
+    }
+
+    /// Drops the old value of a reassigned `var` whose type implements `Drop` and updates `drop_stack`.
+    fn drop_before_reassign(&mut self, var_name: &str, new_val: ValueId, is_cell: bool) {
+        let resolved = self.resolve_unqualified_name(var_name);
+        if is_cell {
+            if let Some((_, elem_ty)) = self.cell_vars.get(&resolved).cloned() {
+                if let Some(drop_fn) = self.find_destructor(&elem_ty) {
+                    if let Some((old_val, old_ty)) = self.load_scope_var(&resolved) {
+                        self.builder.push_instr(
+                            IrInstr::Drop {
+                                value: old_val,
+                                drop_fn,
+                                ty: old_ty,
+                            },
+                            None,
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        if let Some((old_val, old_ty)) = self
+            .scope
+            .get(var_name)
+            .cloned()
+            .or_else(|| self.scope.get(&resolved).cloned())
+        {
+            if let Some(drop_fn) = self.find_destructor(&old_ty) {
+                self.builder.push_instr(
+                    IrInstr::Drop {
+                        value: old_val,
+                        drop_fn,
+                        ty: old_ty,
+                    },
+                    None,
+                );
+                for (name, v, _, _) in self.drop_stack.iter_mut().rev() {
+                    if (name == var_name || *name == resolved) && *v == old_val {
+                        *v = new_val;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Emits explicit `IrInstr::Drop` instructions for active variables implementing Drop in LIFO order.
+    fn emit_drops(&mut self, ret_values: &[ValueId]) {
+        self.emit_drops_since(0, ret_values);
     }
 
     fn is_reverse_diff_scalar(ty: &IrType) -> bool {
@@ -4214,21 +5461,8 @@ impl<'m> Lowerer<'m> {
                             field_ty,
                             provided.1.span(),
                         )?;
-                        let (val, actual_ty) = if strict_record_ownership()
-                            && matches!(field_ty, IrType::Struct { .. })
-                        {
-                            match self.resolve_ast_place(&provided.1) {
-                                Ok((_, _, Some(place))) => self.emit_move_marker(
-                                    val,
-                                    actual_ty,
-                                    Some(place),
-                                    provided.1.span(),
-                                ),
-                                _ => (val, actual_ty),
-                            }
-                        } else {
-                            (val, actual_ty)
-                        };
+                        let (val, actual_ty) =
+                            self.consume_owned_ast(&provided.1, val, actual_ty)?;
                         field_vals.push(val);
                         field_actual_tys.push(actual_ty);
                     } else if let Some((spread_val_id, spread_ty)) = &spread_val {
@@ -4570,6 +5804,7 @@ impl<'m> Lowerer<'m> {
                 let mut elem_tys = Vec::with_capacity(elements.len());
                 for e in elements {
                     let (v, t) = self.lower_expr(e)?;
+                    let (v, t) = self.consume_owned_ast(e, v, t)?;
                     elem_vals.push(v);
                     elem_tys.push(t);
                 }
@@ -5074,7 +6309,8 @@ impl<'m> Lowerer<'m> {
                             // This is an enum variant constructor with data.
                             let mut field_vals = Vec::with_capacity(args.len());
                             for arg in args {
-                                let (v, _) = self.lower_expr(arg)?;
+                                let (v, t) = self.lower_expr(arg)?;
+                                let (v, _) = self.consume_owned_ast(arg, v, t)?;
                                 field_vals.push(v);
                             }
                             let result_ty = IrType::Enum {
@@ -5103,7 +6339,8 @@ impl<'m> Lowerer<'m> {
                         if let Some(variant_idx) = variants.iter().position(|v| v == method) {
                             let mut field_vals = Vec::with_capacity(args.len());
                             for arg in args {
-                                let (v, _) = self.lower_expr(arg)?;
+                                let (v, t) = self.lower_expr(arg)?;
+                                let (v, _) = self.consume_owned_ast(arg, v, t)?;
                                 field_vals.push(v);
                             }
                             let result_ty = IrType::Enum {
@@ -5159,7 +6396,8 @@ impl<'m> Lowerer<'m> {
                                     *span,
                                 ));
                             }
-                            let (v, _) = self.lower_expr(&args[0])?;
+                            let (v, vty) = self.lower_expr(&args[0])?;
+                            let (v, _) = self.consume_owned_ast(&args[0], v, vty)?;
                             self.builder.push_instr(
                                 IrInstr::ListPush {
                                     list: base_val,
@@ -5224,7 +6462,8 @@ impl<'m> Lowerer<'m> {
                                 ));
                             }
                             let (idx, _) = self.lower_expr(&args[0])?;
-                            let (v, _) = self.lower_expr(&args[1])?;
+                            let (v, vty) = self.lower_expr(&args[1])?;
+                            let (v, _) = self.consume_owned_ast(&args[1], v, vty)?;
                             self.builder.push_instr(
                                 IrInstr::ListSet {
                                     list: base_val,
@@ -5948,8 +7187,10 @@ impl<'m> Lowerer<'m> {
                                     *span,
                                 ));
                             }
-                            let (k, _) = self.lower_expr(&args[0])?;
-                            let (v_val, _) = self.lower_expr(&args[1])?;
+                            let (k, kty) = self.lower_expr(&args[0])?;
+                            let (k, _) = self.consume_owned_ast(&args[0], k, kty)?;
+                            let (v_val, vty) = self.lower_expr(&args[1])?;
+                            let (v_val, _) = self.consume_owned_ast(&args[1], v_val, vty)?;
                             self.builder.push_instr(
                                 IrInstr::MapSet {
                                     map: base_val,
@@ -6172,11 +7413,29 @@ impl<'m> Lowerer<'m> {
                         if let Some((_, fname)) = chosen {
                             let fname = fname.clone();
                             let param_tys = self.fn_param_types.get(&fname).cloned();
+                            let recv_val = if !self.is_callee_param_shared_ref(&fname, 0)
+                                && !param_tys
+                                    .as_ref()
+                                    .and_then(|t| t.first())
+                                    .is_some_and(|t| matches!(t, IrType::MutRef(_)))
+                            {
+                                self.consume_owned_ast(base, base_val, base_ty.clone())?.0
+                            } else {
+                                base_val
+                            };
                             let mut arg_vals = Vec::with_capacity(args.len() + 1);
-                            arg_vals.push(base_val);
+                            arg_vals.push(recv_val);
                             for (i, arg) in args.iter().enumerate() {
-                                let expected = param_tys.as_ref().and_then(|t| t.get(i + 1));
-                                let (v, _) = self.lower_expr_for_expected_ty(arg, expected)?;
+                                let slot = i + 1;
+                                let expected = param_tys.as_ref().and_then(|t| t.get(slot));
+                                let (v, vty) = self.lower_expr_for_expected_ty(arg, expected)?;
+                                let v = if !self.is_callee_param_shared_ref(&fname, slot)
+                                    && !expected.is_some_and(|t| matches!(t, IrType::MutRef(_)))
+                                {
+                                    self.consume_owned_ast(arg, v, vty)?.0
+                                } else {
+                                    v
+                                };
                                 arg_vals.push(v);
                             }
                             let ret_ty = self.sig_of(&fname, *span)?;
@@ -6233,6 +7492,14 @@ impl<'m> Lowerer<'m> {
                         return Ok((result, ret_ty));
                     }
                     other => {
+                        if method == "clone" && args.is_empty() {
+                            return self.emit_clone_method_call_ast(
+                                base,
+                                base_val,
+                                base_ty.clone(),
+                                *span,
+                            );
+                        }
                         return Err(method_on_builtin_type(other, method, base, args, *span));
                     }
                 };
@@ -6314,15 +7581,37 @@ impl<'m> Lowerer<'m> {
                     struct_mangled
                 };
 
+                if method == "clone" && args.is_empty() && !self.fn_sigs.contains_key(&mangled) {
+                    return self.emit_clone_method_call_ast(base, base_val, base_ty, *span);
+                }
+
                 // Look up return type.
                 let ret_ty = self.sig_of(&mangled, *span)?;
 
                 // Lower remaining arguments.
                 let param_tys = self.fn_param_types.get(&mangled).cloned();
-                let mut arg_vals = vec![base_val];
+                let recv_val = if !self.is_callee_param_shared_ref(&mangled, 0)
+                    && !param_tys
+                        .as_ref()
+                        .and_then(|t| t.first())
+                        .is_some_and(|t| matches!(t, IrType::MutRef(_)))
+                {
+                    self.consume_owned_ast(base, base_val, base_ty.clone())?.0
+                } else {
+                    base_val
+                };
+                let mut arg_vals = vec![recv_val];
                 for (i, arg) in args.iter().enumerate() {
-                    let expected = param_tys.as_ref().and_then(|t| t.get(i + 1));
-                    let (v, _) = self.lower_expr_for_expected_ty(arg, expected)?;
+                    let slot = i + 1;
+                    let expected = param_tys.as_ref().and_then(|t| t.get(slot));
+                    let (v, vty) = self.lower_expr_for_expected_ty(arg, expected)?;
+                    let v = if !self.is_callee_param_shared_ref(&mangled, slot)
+                        && !expected.is_some_and(|t| matches!(t, IrType::MutRef(_)))
+                    {
+                        self.consume_owned_ast(arg, v, vty)?.0
+                    } else {
+                        v
+                    };
                     arg_vals.push(v);
                 }
 
@@ -7737,10 +9026,11 @@ impl<'m> Lowerer<'m> {
         keep_ref: bool,
     ) -> Result<Option<(ValueId, IrType)>, LowerError> {
         // Compiler-synthesized blocks (scope_id == 0) carry no source scope.
-        let scope = (block.scope_id != 0 && !self.builder.is_current_block_terminated())
-            .then(|| self.builder.alloc_drop_scope(None));
+        let tracked = block.scope_id != 0 && !self.builder.is_current_block_terminated();
+        let scope = tracked.then(|| self.builder.alloc_drop_scope(None));
         if let Some(scope) = scope {
             self.builder.push_instr(IrInstr::EnterBlock { scope }, None);
+            self.enter_drop_scope();
         }
         let result = self.lower_block_with_keep_ref(block, keep_ref);
         if let Some(scope) = scope {
@@ -7748,7 +9038,14 @@ impl<'m> Lowerer<'m> {
             // terminated the current block; no instruction may follow a
             // terminator. Outer ExitBlock markers unwind such scopes.
             if !self.builder.is_current_block_terminated() {
+                let keep_val = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|opt| opt.as_ref().map(|(v, _)| *v));
+                self.exit_drop_scope_with_drops(keep_val.as_slice());
                 self.builder.push_instr(IrInstr::ExitBlock { scope }, None);
+            } else {
+                self.exit_drop_scope();
             }
         }
         result
@@ -7927,26 +9224,30 @@ impl<'m> Lowerer<'m> {
                 }
 
                 // The annotation completes what the initialiser leaves open:
+                let is_ref_binding = matches!(&**init, crate::parser::ast::AstExpr::Ref { .. })
+                    || ann_ty
+                        .as_ref()
+                        .is_some_and(|t| is_shared_ref_ast_ty(t) || is_mut_ref_ast_ty(t));
+                let is_shared_borrow_let =
+                    matches!(&**init, crate::parser::ast::AstExpr::Ref { .. })
+                        || ann_ty.as_ref().is_some_and(is_shared_ref_ast_ty);
 
-                if strict_record_ownership()
-                    && matches!(ty, IrType::Struct { .. })
-                    && matches!(
-                        &**init,
-                        crate::parser::ast::AstExpr::Ident(_)
-                            | crate::parser::ast::AstExpr::FieldAccess { .. }
-                            | crate::parser::ast::AstExpr::TupleIndex { .. }
-                    )
-                {
-                    if let Ok((_, _, Some(place))) = self.resolve_ast_place(init) {
-                        let (moved, moved_ty) =
-                            self.emit_move_marker(val, ty, Some(place), init.span());
-                        val = moved;
-                        ty = moved_ty;
-                    }
+                if !is_ref_binding {
+                    let (moved, moved_ty) = self.consume_owned_ast(init, val, ty)?;
+                    val = moved;
+                    ty = moved_ty;
                 }
 
-                if let Some(drop_fn) = self.find_destructor(&ty) {
-                    self.register_drop(name.name.clone(), val, drop_fn, ty.clone());
+                if is_shared_borrow_let {
+                    self.shared_ref_vars.insert(name.name.clone());
+                } else {
+                    self.shared_ref_vars.remove(&name.name);
+                }
+
+                if !is_ref_binding {
+                    if let Some(drop_fn) = self.find_destructor(&ty) {
+                        self.register_drop(name.name.clone(), val, drop_fn, ty.clone());
+                    }
                 }
 
                 if !name.name.starts_with('_') {
@@ -8182,8 +9483,9 @@ impl<'m> Lowerer<'m> {
                                         span: *span,
                                     });
                                 }
-                                val
+                                self.consume_owned_ast(value, val, val_ty)?.0
                             };
+                            self.drop_before_reassign(&ident.name, new_val, true);
                             self.builder.name_value(new_val, &ident.name);
                             self.record_assign_place(&ident.name, None, new_val, *span);
                             self.builder.push_instr(
@@ -8219,8 +9521,11 @@ impl<'m> Lowerer<'m> {
                                 .get(&ident.name)
                                 .or_else(|| self.scope.get(&resolved))
                                 .map(|(_, ty)| ty.clone());
-                            self.lower_expr_for_expected_ty(value, expected_ty.as_ref())?
+                            let (rv, rt) =
+                                self.lower_expr_for_expected_ty(value, expected_ty.as_ref())?;
+                            self.consume_owned_ast(value, rv, rt)?
                         };
+                        self.drop_before_reassign(&ident.name, new_val.0, false);
                         self.builder.name_value(new_val.0, &ident.name);
                         self.record_assign_place(&ident.name, None, new_val.0, *span);
                         self.scope.insert(ident.name.clone(), (new_val.0, new_val.1));
@@ -8291,6 +9596,7 @@ impl<'m> Lowerer<'m> {
                     let expected_ret = self.current_return_ty.clone();
                     let (val, ty) = self.lower_expr_for_expected_ty(expr, expected_ret.as_ref())?;
                     self.expected_expr_ty = None;
+                    let (val, ty) = self.consume_owned_ast(expr, val, ty)?;
                     // If the function returns `dyn Trait` and we're returning a
                     // concrete struct, coerce it via MakeTraitObject.
                     let (val, _ty) = if let Some(expected) = self.current_return_ty.clone() {

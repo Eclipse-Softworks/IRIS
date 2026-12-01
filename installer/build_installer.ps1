@@ -14,7 +14,7 @@
 #   - MinGW ucrt64 sysroot    (C headers + static libs)
 
 param(
-    [string]$Version = "1.0.0-rc3",
+    [string]$Version = "1.1.0-rc3",
     [switch]$SkipBuild
 )
 

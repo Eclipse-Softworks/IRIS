@@ -76,7 +76,7 @@ find_iris_bundle_root() {
             | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
     fi
     if [[ -z "$VERSION" ]]; then
-        err "Could not resolve latest release tag from GitHub (set IRIS_VERSION=v1.0.0-rc3)."
+        err "Could not resolve latest release tag from GitHub (set IRIS_VERSION=v1.1.0-rc3)."
         exit 1
     fi
     tag="v${VERSION#v}"

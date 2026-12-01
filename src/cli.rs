@@ -130,6 +130,10 @@ pub struct Cli {
     #[arg(long = "strict-effects", global = true)]
     pub strict_effects: bool,
 
+    /// Enforce Rust-like affine move semantics for all non-Copy values
+    #[arg(long = "strict-ownership", global = true)]
+    pub strict_ownership: bool,
+
     /// Native code: run element-wise `par for` bodies as explicit vector
     /// kernels (AVX2 on x86-64, NEON on AArch64) and enable LLVM's loop
     /// vectorizer on every other loop
@@ -665,6 +669,7 @@ pub struct CliArgs {
     pub no_cache: bool,
     pub sandbox: bool,
     pub strict_effects: bool,
+    pub strict_ownership: bool,
     pub simd: bool,
     pub pgo_generate: bool,
     pub pgo_use: Option<PathBuf>,
@@ -1088,6 +1093,7 @@ pub fn parse_args(args: &[String]) -> Result<ParseArgsResult, String> {
                 no_cache: cli.no_cache,
                 sandbox: cli.sandbox,
                 strict_effects: cli.strict_effects,
+                strict_ownership: cli.strict_ownership,
                 simd: cli.simd,
                 pgo_generate: cli.pgo_generate,
                 pgo_use: cli.pgo_use.clone(),
@@ -1126,6 +1132,7 @@ pub fn parse_args(args: &[String]) -> Result<ParseArgsResult, String> {
                 no_cache: cli.no_cache,
                 sandbox: cli.sandbox,
                 strict_effects: cli.strict_effects,
+                strict_ownership: cli.strict_ownership,
                 simd: cli.simd,
                 pgo_generate: cli.pgo_generate,
                 pgo_use: cli.pgo_use.clone(),
@@ -1284,6 +1291,7 @@ pub fn parse_args(args: &[String]) -> Result<ParseArgsResult, String> {
                     no_cache: cli.no_cache,
                     sandbox: cli.sandbox,
                     strict_effects: cli.strict_effects,
+                    strict_ownership: cli.strict_ownership,
                     simd: cli.simd,
                     pgo_generate: cli.pgo_generate,
                     pgo_use: cli.pgo_use.clone(),
@@ -1392,6 +1400,7 @@ pub fn parse_args(args: &[String]) -> Result<ParseArgsResult, String> {
                 no_cache: cli.no_cache,
                 sandbox: cli.sandbox,
                 strict_effects: cli.strict_effects,
+                strict_ownership: cli.strict_ownership,
                 simd: cli.simd,
                 pgo_generate: cli.pgo_generate,
                 pgo_use: cli.pgo_use.clone(),

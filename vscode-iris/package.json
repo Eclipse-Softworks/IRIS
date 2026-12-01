@@ -1,8 +1,8 @@
 {
   "name": "iris-lang",
   "displayName": "IRIS Language",
-  "description": "Complete IRIS RC2 developer experience: language server, formatter, Test Explorer, debugger, safety diagnostics, and REPL",
-  "version": "1.0.10",
+  "description": "Complete IRIS 1.0 (RC3) developer experience — automatic compiler discovery, LSP, TextMate grammar, native DWARF & trace DAP debugging, strict ownership & std.ui tooling, REPL, snippets, and tasks",
+  "version": "1.1.0",
   "publisher": "iris-lang",
   "engines": {
     "vscode": "^1.85.0"
@@ -230,12 +230,13 @@
               "build-gui",
               "bundle",
               "check",
+              "check-strict",
               "test",
               "bench",
               "profile",
               "doctor"
             ],
-            "description": "The IRIS command to run: run, build, build-debug, build-gui, bundle, check, test, bench, profile, or doctor."
+            "description": "The IRIS command to run: run, build, build-debug, build-gui, bundle, check, check-strict, test, bench, profile, or doctor."
           }
         }
       }
@@ -413,6 +414,11 @@
         "command": "iris.bugReport",
         "title": "IRIS: Collect Bug Report",
         "icon": "$(bug)"
+      },
+      {
+        "command": "iris.selectExecutable",
+        "title": "IRIS: Select / Auto-Detect Compiler Executable",
+        "icon": "$(search)"
       }
     ],
     "menus": {
@@ -546,6 +552,9 @@
         {
           "command": "iris.bugReport",
           "when": "resourceExtname == .iris"
+        },
+        {
+          "command": "iris.selectExecutable"
         }
       ]
     },
@@ -562,7 +571,7 @@
         "iris.executablePath": {
           "type": "string",
           "default": "iris",
-          "description": "Path to the iris executable. Defaults to 'iris' (must be in PATH).",
+          "markdownDescription": "Path or directory for the `iris` compiler executable. Leave as `iris` or `auto` for automatic discovery (checks workspace/ancestor `target/{release,debug}`, `IRIS_HOME`, `~/.iris/bin`, `~/.cargo/bin`, standard OS install paths, and `PATH`). Supports `~`, `%VAR%`, `$VAR`, and directory paths.",
           "scope": "machine-overridable"
         },
         "iris.maxNumberOfProblems": {
@@ -639,6 +648,19 @@
           "type": "boolean",
           "default": false,
           "markdownDescription": "Pass `--strict-effects` when running or building: every effectful function must declare an `effect` clause that covers what it does."
+        },
+        "iris.strictOwnership": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Pass `--strict-ownership` when running, building, checking, or testing: enforce Rust-like affine move semantics, `&T`/`&mut T` borrows, `copy record` value types, and explicit `.clone()`."
+        },
+        "iris.defines": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Preprocessor symbols (`-D NAME` or `-D NAME=VALUE`) passed when running, building, checking, testing, or emitting IR."
         },
         "iris.showTimingOnRun": {
           "type": "boolean",

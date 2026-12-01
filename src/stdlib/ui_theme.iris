@@ -1,7 +1,7 @@
 // std.ui_theme -- Design tokens, geometry, color math, and IRIS Obsidian & Signal palettes.
 
 /// RGBA color channel container (`0..255` per channel).
-pub record UiColor {
+pub copy record UiColor {
     r: i64 = 30,
     g: i64 = 30,
     b: i64 = 30,
@@ -81,7 +81,7 @@ pub choice UiElevation {
 }
 
 /// Per-edge padding or margin insets in logical pixels.
-pub record UiInsets {
+pub copy record UiInsets {
     top: f64 = 0.0,
     right: f64 = 0.0,
     bottom: f64 = 0.0,
@@ -89,7 +89,7 @@ pub record UiInsets {
 }
 
 /// Declarative box and text styling properties with defaults.
-pub record UiStyle {
+pub copy record UiStyle {
     bg: UiColor = UiColor { r: 0, g: 0, b: 0, a: 0 },
     fg: UiColor = UiColor { r: 212, g: 212, b: 212, a: 255 },
     border: UiColor = UiColor { r: 0, g: 0, b: 0, a: 0 },
@@ -124,13 +124,13 @@ pub record UiStyle {
 }
 
 /// Two-dimensional extent in logical pixels.
-pub record UiSize {
+pub copy record UiSize {
     w: f64 = 0.0,
     h: f64 = 0.0,
 }
 
 /// Axis-aligned rectangle in logical pixels.
-pub record UiRect {
+pub copy record UiRect {
     x: f64 = 0.0,
     y: f64 = 0.0,
     w: f64 = 0.0,
@@ -138,7 +138,7 @@ pub record UiRect {
 }
 
 /// Single-pass Flutter-style min/max layout bounds.
-pub record BoxConstraints {
+pub copy record BoxConstraints {
     min_w: f64 = 0.0,
     max_w: f64 = 100000.0,
     min_h: f64 = 0.0,
@@ -146,7 +146,7 @@ pub record BoxConstraints {
 }
 
 /// Complete theme token set anchored in IRIS Obsidian & Signal aesthetics.
-pub record UiTheme {
+pub copy record UiTheme {
     bg: UiColor,
     surface: UiColor,
     panel: UiColor,

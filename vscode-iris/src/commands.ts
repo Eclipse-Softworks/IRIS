@@ -112,6 +112,47 @@ export function runFileAtPath(
 }
 
 /**
+ * Top-level compiler flags configured by workspace/user settings (`iris.*`).
+ *
+ * Passed before any subcommand so every command (`run`, `build`, `check`,
+ * `test`, `watch`, `--emit`) honors strict ownership/effect/SIMD/GPU/defines.
+ */
+export function buildGlobalFlags(
+    cfg: { get<T>(key: string, defaultValue: T): T },
+): string[] {
+    const args: string[] = [];
+    if (cfg.get<boolean>('sandbox', false)) {
+        args.push('--sandbox');
+    }
+    if (cfg.get<boolean>('noCache', false)) {
+        args.push('--no-cache');
+    }
+    if (cfg.get<boolean>('strictEffects', false)) {
+        args.push('--strict-effects');
+    }
+    if (cfg.get<boolean>('strictOwnership', false)) {
+        args.push('--strict-ownership');
+    }
+    if (cfg.get<boolean>('simd', false)) {
+        args.push('--simd');
+    }
+    const gpu = cfg.get<string>('gpu', '').trim();
+    if (gpu) {
+        args.push('--gpu', gpu);
+    }
+    const defines = cfg.get<string[]>('defines', []);
+    if (Array.isArray(defines)) {
+        for (const entry of defines) {
+            const sym = typeof entry === 'string' ? entry.trim() : '';
+            if (sym) {
+                args.push('-D', sym);
+            }
+        }
+    }
+    return args;
+}
+
+/**
  * Command line for `iris run` / `iris build`.
  *
  * Every option goes *before* the subcommand. The compiler's `--target` and
@@ -126,23 +167,7 @@ export function buildRunArgs(
     cfg: { get<T>(key: string, defaultValue: T): T },
     forceGui?: boolean,
 ): string[] {
-    const args: string[] = [];
-    if (cfg.get<boolean>('sandbox', false)) {
-        args.push('--sandbox');
-    }
-    if (cfg.get<boolean>('noCache', false)) {
-        args.push('--no-cache');
-    }
-    if (cfg.get<boolean>('strictEffects', false)) {
-        args.push('--strict-effects');
-    }
-    if (cfg.get<boolean>('simd', false)) {
-        args.push('--simd');
-    }
-    const gpu = cfg.get<string>('gpu', '').trim();
-    if (gpu) {
-        args.push('--gpu', gpu);
-    }
+    const args = buildGlobalFlags(cfg);
     if (subcommand === 'build') {
         // --target only affects llvm/binary outputs, so it is a build-only flag.
         const target = cfg.get<string>('target', '').trim();
@@ -270,8 +295,9 @@ export async function showEmit(
     await editor.document.save();
     const exe = getIrisExe();
     const filePath = editor.document.fileName;
+    const emitArgs = [...buildGlobalFlags(vscode.workspace.getConfiguration('iris')), '--emit', kind, filePath];
     try {
-        const out = child_process.execFileSync(exe, ['--emit', kind, filePath], {
+        const out = child_process.execFileSync(exe, emitArgs, {
             encoding: 'utf8',
             timeout: 60000,
             windowsHide: true,
@@ -436,13 +462,15 @@ export async function runFileTests(getIrisExe: () => string): Promise<void> {
     if (!filePath) {
         return;
     }
-    runInTerminal('IRIS Tests', getIrisExe(), ['test', filePath], path.dirname(filePath));
+    const flags = buildGlobalFlags(vscode.workspace.getConfiguration('iris'));
+    runInTerminal('IRIS Tests', getIrisExe(), [...flags, 'test', filePath], path.dirname(filePath));
 }
 
 /** Run all tests in the workspace (`iris test`). */
 export function runWorkspaceTests(getIrisExe: () => string): void {
     const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    runInTerminal('IRIS Test Suite', getIrisExe(), ['test'], cwd);
+    const flags = buildGlobalFlags(vscode.workspace.getConfiguration('iris'));
+    runInTerminal('IRIS Test Suite', getIrisExe(), [...flags, 'test'], cwd);
 }
 
 /** Format all .iris files in the workspace (`iris fmt`). */
@@ -584,11 +612,7 @@ export async function newProjectFromTemplate(getIrisExe: () => string): Promise<
 /** Run `iris check` across the workspace or active directory without linking. */
 export function checkProject(getIrisExe: () => string): void {
     const cfg = vscode.workspace.getConfiguration('iris');
-    const args: string[] = [];
-    if (cfg.get<boolean>('strictEffects', false)) {
-        args.push('--strict-effects');
-    }
-    args.push('check');
+    const args = [...buildGlobalFlags(cfg), 'check'];
     const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
         ?? (vscode.window.activeTextEditor ? path.dirname(vscode.window.activeTextEditor.document.fileName) : undefined);
     runInTerminal('IRIS Check', getIrisExe(), args, cwd);
@@ -611,7 +635,7 @@ export async function watchFile(getIrisExe: () => string): Promise<void> {
     if (!mode) {
         return;
     }
-    const args = ['watch'];
+    const args = [...buildGlobalFlags(vscode.workspace.getConfiguration('iris')), 'watch'];
     if (mode.label === 'test') { args.push('--test'); }
     if (mode.label === 'check') { args.push('--check'); }
     args.push(filePath);

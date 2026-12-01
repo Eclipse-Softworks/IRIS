@@ -1276,7 +1276,6 @@ def ui_run_loop_step(
             }
         }
     }
-    val pool = ui_frame_pool_begin()
     val raw_tree = ui_with_theme(theme)
     val root_id = render(cur_state, raw_tree)
     val laid_out = ui_layout_with_state(ui_set_root(raw_tree, root_id), cur_state, vw, vh)
@@ -1299,15 +1298,11 @@ def ui_run_loop_step(
             cur_state = ui_state_set_clipboard(cur_state, os_clip)
         }
     }
-    val next_raw = ui_fold_loop_events(laid_out, cur_state, events)
-    val after_clip = next_raw.interaction.clipboard
+    val next_state = ui_fold_loop_events(laid_out, cur_state, events)
+    val after_clip = next_state.interaction.clipboard
     if after_clip != before_clip && len(after_clip) > 0 {
         val _cs = ui_native_clipboard_set(lib, after_clip)
     }
-    val _p = ui_frame_pool_pause()
-    val next_state = ui_state_detach(next_raw)
-    val _r = ui_frame_pool_resume(pool)
-    val _d = ui_frame_pool_destroy(pool)
     return UiLoopState {
         state: next_state,
         buf: ctx.buf,

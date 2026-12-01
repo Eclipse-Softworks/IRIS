@@ -251,12 +251,16 @@ impl<'m> Lowerer<'m> {
             let mut arg_vals = Vec::with_capacity(args.len());
             let mut arg_tys = Vec::with_capacity(args.len());
             for (i, arg) in args.iter().enumerate() {
-                let expected = generic_fn
-                    .params
-                    .get(i)
+                let param_ast = generic_fn.params.get(i);
+                let is_shared = param_ast.is_some_and(|p| super::is_shared_ref_ast_ty(&p.ty));
+                let is_mut = param_ast.is_some_and(|p| super::is_mut_ref_ast_ty(&p.ty));
+                let expected = param_ast
                     .filter(|p| matches!(p.ty, crate::parser::ast::AstType::RefMut(_, _)))
                     .map(|_| IrType::MutRef(Box::new(IrType::Infer)));
-                let (v, ty) = self.lower_thir_expr_for_expected_ty(arg, expected.as_ref())?;
+                let (mut v, ty) = self.lower_thir_expr_for_expected_ty(arg, expected.as_ref())?;
+                if !is_shared && !is_mut {
+                    v = self.consume_owned_thir(arg, v, ty.clone())?.0;
+                }
                 arg_vals.push(v);
                 arg_tys.push(ty);
             }
@@ -318,6 +322,16 @@ impl<'m> Lowerer<'m> {
                 let mut mono_fn = generic_fn.clone();
                 mono_fn.name.name = mangled.clone();
                 mono_fn.type_params = Vec::new();
+                super::CURRENT_SHARED_REF_PARAMS.with(|m| {
+                    m.borrow_mut().insert(
+                        mangled.clone(),
+                        mono_fn
+                            .params
+                            .iter()
+                            .map(|p| super::is_shared_ref_ast_ty(&p.ty))
+                            .collect(),
+                    );
+                });
                 let fn_sigs_ref = self.fn_sigs;
                 let (ir_func, extra_lifted) = lower_function_with_generics_and_subs(
                     &mono_fn,
@@ -362,13 +376,28 @@ impl<'m> Lowerer<'m> {
                     let mangled = mangled.clone();
                     let ret_ty = self.sig_of(&mangled, span)?;
                     let param_tys = self.fn_param_types.get(&mangled).cloned();
-                    let mut arg_vals = vec![first_val];
+                    let recv_val = if !self.is_callee_param_shared_ref(&mangled, 0)
+                        && !param_tys
+                            .as_ref()
+                            .and_then(|pts| pts.first())
+                            .is_some_and(|t| matches!(t, IrType::MutRef(_)))
+                    {
+                        self.consume_owned_thir(&args[0], first_val, first_ty.clone())?
+                            .0
+                    } else {
+                        first_val
+                    };
+                    let mut arg_vals = vec![recv_val];
                     for (i, arg) in args[1..].iter().enumerate() {
+                        let slot = i + 1;
                         let expected = param_tys
                             .as_ref()
-                            .and_then(|pts| pts.get(i + 1))
+                            .and_then(|pts| pts.get(slot))
                             .filter(|t| matches!(t, IrType::MutRef(_)));
-                        let (v, _) = self.lower_thir_expr_for_expected_ty(arg, expected)?;
+                        let (mut v, vty) = self.lower_thir_expr_for_expected_ty(arg, expected)?;
+                        if !self.is_callee_param_shared_ref(&mangled, slot) && expected.is_none() {
+                            v = self.consume_owned_thir(arg, v, vty)?.0;
+                        }
                         arg_vals.push(v);
                     }
                     let result = self.builder.fresh_value();
@@ -584,24 +613,14 @@ impl<'m> Lowerer<'m> {
                             return Err(self
                                 .argument_type_error_span(callee, slot, arg.span, &vty, param_ty));
                         }
-                        // A record passed by value transfers ownership to the
-                        // callee. Emit a move marker so the borrow checker
-                        // rejects any later use of the caller's binding.
-                        if super::strict_record_ownership()
-                            && matches!(param_ty, IrType::Struct { .. })
-                            && matches!(
-                                arg.kind,
-                                crate::thir::ThirExprKind::Value { .. }
-                                    | crate::thir::ThirExprKind::Field { .. }
-                                    | crate::thir::ThirExprKind::TupleIndex { .. }
-                            )
+                        // A value passed by ownership transfers ownership unless
+                        // this parameter slot is a shared `&T` or `&mut T` borrow.
+                        if !self.is_callee_param_shared_ref(&callee_name, slot)
+                            && !matches!(param_ty, IrType::MutRef(_))
                         {
-                            if let Some(Ok((_, _, Some(place)))) = self.resolve_thir_place(arg) {
-                                let (moved, moved_ty) =
-                                    self.emit_move_marker(v, vty, Some(place), arg.span);
-                                v = moved;
-                                vty = moved_ty;
-                            }
+                            let (moved, moved_ty) = self.consume_owned_thir(arg, v, vty)?;
+                            v = moved;
+                            vty = moved_ty;
                         }
                     }
                     let expected = expected_param
@@ -681,7 +700,12 @@ impl<'m> Lowerer<'m> {
                 let mut arg_vals = Vec::with_capacity(args.len());
                 for (i, a) in args.iter().enumerate() {
                     let expected = params.get(offset + i);
-                    let (v, _) = self.lower_thir_expr_for_expected_ty(a, expected)?;
+                    let (v, vty) = self.lower_thir_expr_for_expected_ty(a, expected)?;
+                    let v = if !expected.is_some_and(|t| matches!(t, IrType::MutRef(_))) {
+                        self.consume_owned_thir(a, v, vty)?.0
+                    } else {
+                        v
+                    };
                     arg_vals.push(v);
                 }
                 let result = self.builder.fresh_value();
@@ -779,7 +803,8 @@ impl<'m> Lowerer<'m> {
                 if let Some(variant_idx) = variants.iter().position(|v| v == method) {
                     let mut field_vals = Vec::with_capacity(args.len());
                     for arg in args {
-                        let (v, _) = self.lower_thir_expr_req(arg)?;
+                        let (v, t) = self.lower_thir_expr_req(arg)?;
+                        let (v, _) = self.consume_owned_thir(arg, v, t)?;
                         field_vals.push(v);
                     }
                     let result_ty = IrType::Enum {
@@ -807,7 +832,8 @@ impl<'m> Lowerer<'m> {
                 if let Some(variant_idx) = variants.iter().position(|v| v == method) {
                     let mut field_vals = Vec::with_capacity(args.len());
                     for arg in args {
-                        let (v, _) = self.lower_thir_expr_req(arg)?;
+                        let (v, t) = self.lower_thir_expr_req(arg)?;
+                        let (v, _) = self.consume_owned_thir(arg, v, t)?;
                         field_vals.push(v);
                     }
                     let result_ty = IrType::Enum {
@@ -859,7 +885,8 @@ impl<'m> Lowerer<'m> {
                             span,
                         ));
                     }
-                    let (v, _) = self.lower_thir_expr_req(&args[0])?;
+                    let (v, vty) = self.lower_thir_expr_req(&args[0])?;
+                    let (v, _) = self.consume_owned_thir(&args[0], v, vty)?;
                     self.builder.push_instr(
                         IrInstr::ListPush {
                             list: base_val,
@@ -920,7 +947,8 @@ impl<'m> Lowerer<'m> {
                         ));
                     }
                     let (idx, _) = self.lower_thir_expr_req(&args[0])?;
-                    let (v, _) = self.lower_thir_expr_req(&args[1])?;
+                    let (v, vty) = self.lower_thir_expr_req(&args[1])?;
+                    let (v, _) = self.consume_owned_thir(&args[1], v, vty)?;
                     self.builder.push_instr(
                         IrInstr::ListSet {
                             list: base_val,
@@ -1613,8 +1641,10 @@ impl<'m> Lowerer<'m> {
                             span,
                         ));
                     }
-                    let (k, _) = self.lower_thir_expr_req(&args[0])?;
-                    let (v_val, _) = self.lower_thir_expr_req(&args[1])?;
+                    let (k, kty) = self.lower_thir_expr_req(&args[0])?;
+                    let (k, _) = self.consume_owned_thir(&args[0], k, kty)?;
+                    let (v_val, vty) = self.lower_thir_expr_req(&args[1])?;
+                    let (v_val, _) = self.consume_owned_thir(&args[1], v_val, vty)?;
                     self.builder.push_instr(
                         IrInstr::MapSet {
                             map: base_val,
@@ -1789,11 +1819,29 @@ impl<'m> Lowerer<'m> {
                 if let Some((_, fname)) = chosen {
                     let fname = fname.clone();
                     let param_tys = self.fn_param_types.get(&fname).cloned();
+                    let recv_val = if !self.is_callee_param_shared_ref(&fname, 0)
+                        && !param_tys
+                            .as_ref()
+                            .and_then(|t| t.first())
+                            .is_some_and(|t| matches!(t, IrType::MutRef(_)))
+                    {
+                        self.consume_owned_thir(base, base_val, base_ty.clone())?.0
+                    } else {
+                        base_val
+                    };
                     let mut arg_vals = Vec::with_capacity(args.len() + 1);
-                    arg_vals.push(base_val);
+                    arg_vals.push(recv_val);
                     for (i, arg) in args.iter().enumerate() {
-                        let expected = param_tys.as_ref().and_then(|t| t.get(i + 1));
-                        let (v, _) = self.lower_thir_expr_for_expected_ty(arg, expected)?;
+                        let slot = i + 1;
+                        let expected = param_tys.as_ref().and_then(|t| t.get(slot));
+                        let (v, vty) = self.lower_thir_expr_for_expected_ty(arg, expected)?;
+                        let v = if !self.is_callee_param_shared_ref(&fname, slot)
+                            && !expected.is_some_and(|t| matches!(t, IrType::MutRef(_)))
+                        {
+                            self.consume_owned_thir(arg, v, vty)?.0
+                        } else {
+                            v
+                        };
                         arg_vals.push(v);
                     }
                     let ret_ty = self.sig_of(&fname, span)?;
@@ -1849,6 +1897,9 @@ impl<'m> Lowerer<'m> {
                 return Ok((result, ret_ty));
             }
             other => {
+                if method == "clone" && args.is_empty() {
+                    return self.emit_clone_method_call_thir(base, base_val, other.clone(), span);
+                }
                 return Err(method_on_builtin_type_thir(other, method, base, args, span));
             }
         };
@@ -1919,16 +1970,34 @@ impl<'m> Lowerer<'m> {
             struct_mangled
         };
 
+        if method == "clone" && args.is_empty() && !self.fn_sigs.contains_key(&mangled) {
+            return self.emit_clone_method_call_thir(base, base_val, base_ty, span);
+        }
+
         let ret_ty = self.sig_of(&mangled, span)?;
 
         let param_tys = self.fn_param_types.get(&mangled).cloned();
-        let mut arg_vals = vec![base_val];
+        let recv_val = if !self.is_callee_param_shared_ref(&mangled, 0)
+            && !param_tys
+                .as_ref()
+                .and_then(|pts| pts.first())
+                .is_some_and(|t| matches!(t, IrType::MutRef(_)))
+        {
+            self.consume_owned_thir(base, base_val, base_ty.clone())?.0
+        } else {
+            base_val
+        };
+        let mut arg_vals = vec![recv_val];
         for (i, arg) in args.iter().enumerate() {
+            let slot = i + 1;
             let expected = param_tys
                 .as_ref()
-                .and_then(|pts| pts.get(i + 1))
+                .and_then(|pts| pts.get(slot))
                 .filter(|t| matches!(t, IrType::MutRef(_)));
-            let (v, _) = self.lower_thir_expr_for_expected_ty(arg, expected)?;
+            let (mut v, vty) = self.lower_thir_expr_for_expected_ty(arg, expected)?;
+            if !self.is_callee_param_shared_ref(&mangled, slot) && expected.is_none() {
+                v = self.consume_owned_thir(arg, v, vty)?.0;
+            }
             arg_vals.push(v);
         }
 
@@ -2648,6 +2717,7 @@ impl<'m> Lowerer<'m> {
                 ));
             }
             let (val, inner_ty) = self.lower_expr(&args[0])?;
+            let (val, inner_ty) = self.consume_owned_ast(&args[0], val, inner_ty)?;
             let result_ty = IrType::Option(Box::new(inner_ty));
             let result = self.builder.fresh_value();
             self.builder.push_instr(
@@ -2759,6 +2829,7 @@ impl<'m> Lowerer<'m> {
                 ));
             }
             let (val, inner_ty) = self.lower_expr(&args[0])?;
+            let (val, inner_ty) = self.consume_owned_ast(&args[0], val, inner_ty)?;
             // The error type the checker solved (from an annotation or a
             // use); it defaulted to `i64`.
             let err_ty = self
@@ -2788,6 +2859,7 @@ impl<'m> Lowerer<'m> {
                 ));
             }
             let (val, inner_ty) = self.lower_expr(&args[0])?;
+            let (val, inner_ty) = self.consume_owned_ast(&args[0], val, inner_ty)?;
             let ok_ty = self
                 .typeck_hint(span)
                 .and_then(|h| h.part(0))
@@ -3386,7 +3458,13 @@ impl<'m> Lowerer<'m> {
             let mut elements = Vec::with_capacity(args.len());
             for arg in args {
                 match self.lower_expr(arg) {
-                    Ok(lowered) => elements.push(lowered),
+                    Ok((v, t)) => match self.consume_owned_ast(arg, v, t) {
+                        Ok(consumed) => elements.push(consumed),
+                        Err(e) => {
+                            self.binding_ty = saved;
+                            return Err(e);
+                        }
+                    },
                     Err(e) => {
                         self.binding_ty = saved;
                         return Err(e);
@@ -3433,6 +3511,7 @@ impl<'m> Lowerer<'m> {
             }
             let (list, list_ty) = self.lower_expr(&args[0])?;
             let (value, value_ty) = self.lower_expr(&args[1])?;
+            let (value, value_ty) = self.consume_owned_ast(&args[1], value, value_ty)?;
             // Pushing a concrete struct into a `list<dyn Trait>` coerces it
             // rather than failing validation with "type mismatch: dyn Trait vs
             // Struct". A heterogeneous collection is the main reason trait
@@ -3550,7 +3629,8 @@ impl<'m> Lowerer<'m> {
             }
             let (list, _) = self.lower_expr(&args[0])?;
             let (index, _) = self.lower_expr(&args[1])?;
-            let (value, _) = self.lower_expr(&args[2])?;
+            let (value, vty) = self.lower_expr(&args[2])?;
+            let (value, _) = self.consume_owned_ast(&args[2], value, vty)?;
             self.builder
                 .push_instr(IrInstr::ListSet { list, index, value }, None);
             let dummy = self.builder.fresh_value();
@@ -3753,8 +3833,10 @@ impl<'m> Lowerer<'m> {
                 ));
             }
             let (map, _) = self.lower_expr(&args[0])?;
-            let (key, _) = self.lower_expr(&args[1])?;
-            let (value, _) = self.lower_expr(&args[2])?;
+            let (key, kty) = self.lower_expr(&args[1])?;
+            let (key, _) = self.consume_owned_ast(&args[1], key, kty)?;
+            let (value, vty) = self.lower_expr(&args[2])?;
+            let (value, _) = self.consume_owned_ast(&args[2], value, vty)?;
             self.builder
                 .push_instr(IrInstr::MapSet { map, key, value }, None);
             let dummy = self.builder.fresh_value();
@@ -4065,6 +4147,7 @@ impl<'m> Lowerer<'m> {
                 ));
             }
             let (val_v, val_ty) = self.lower_expr(&args[0])?;
+            let (val_v, val_ty) = self.consume_owned_ast(&args[0], val_v, val_ty)?;
             let list_ty = IrType::List(Box::new(val_ty.clone()));
             let list = self.builder.fresh_value();
             self.builder.push_instr(
@@ -5689,12 +5772,16 @@ impl<'m> Lowerer<'m> {
             let mut arg_vals = Vec::with_capacity(args.len());
             let mut arg_tys = Vec::with_capacity(args.len());
             for (i, arg) in args.iter().enumerate() {
-                let expected = generic_fn
-                    .params
-                    .get(i)
+                let param_ast = generic_fn.params.get(i);
+                let is_shared = param_ast.is_some_and(|p| super::is_shared_ref_ast_ty(&p.ty));
+                let is_mut = param_ast.is_some_and(|p| super::is_mut_ref_ast_ty(&p.ty));
+                let expected = param_ast
                     .filter(|p| matches!(p.ty, crate::parser::ast::AstType::RefMut(_, _)))
                     .map(|_| IrType::MutRef(Box::new(IrType::Infer)));
-                let (v, ty) = self.lower_expr_for_expected_ty(arg, expected.as_ref())?;
+                let (mut v, ty) = self.lower_expr_for_expected_ty(arg, expected.as_ref())?;
+                if !is_shared && !is_mut {
+                    v = self.consume_owned_ast(arg, v, ty.clone())?.0;
+                }
                 arg_vals.push(v);
                 arg_tys.push(ty);
             }
@@ -5766,7 +5853,17 @@ impl<'m> Lowerer<'m> {
                 // Build a renamed copy of the generic function.
                 let mut mono_fn = generic_fn.clone();
                 mono_fn.name.name = mangled.clone();
-                mono_fn.type_params = Vec::new(); // no longer generic
+                mono_fn.type_params = Vec::new();
+                super::CURRENT_SHARED_REF_PARAMS.with(|m| {
+                    m.borrow_mut().insert(
+                        mangled.clone(),
+                        mono_fn
+                            .params
+                            .iter()
+                            .map(|p| super::is_shared_ref_ast_ty(&p.ty))
+                            .collect(),
+                    );
+                }); // no longer generic
 
                 // Lower the specialized function.
                 let fn_sigs_ref = self.fn_sigs;
@@ -5982,7 +6079,7 @@ impl<'m> Lowerer<'m> {
             } else {
                 let slot = arg_vals.len();
                 let expected_param = callee_param_tys.as_ref().and_then(|ts| ts.get(slot));
-                let (v, vty) = self.lower_expr_for_expected_ty(arg, expected_param)?;
+                let (mut v, mut vty) = self.lower_expr_for_expected_ty(arg, expected_param)?;
                 if let Some(param_ty) = expected_param {
                     if hints::incompatible(&vty, param_ty) {
                         return Err(self.argument_type_error(
@@ -5992,6 +6089,13 @@ impl<'m> Lowerer<'m> {
                             &vty,
                             param_ty,
                         ));
+                    }
+                    if !self.is_callee_param_shared_ref(&callee_name, slot)
+                        && !matches!(param_ty, IrType::MutRef(_))
+                    {
+                        let (moved, moved_ty) = self.consume_owned_ast(arg, v, vty)?;
+                        v = moved;
+                        vty = moved_ty;
                     }
                 }
                 let expected = expected_param

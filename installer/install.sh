@@ -4,7 +4,7 @@
 # ──────────────────────────────────────────────────────────────────────────
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/main/installer/install.sh | bash
-#   bash install.sh [--version v1.0.0-rc3] [--dir ~/.iris] [--lightweight] [--no-modify-path] [--no-vscode] [-y]
+#   bash install.sh [--version v1.1.0-rc3] [--dir ~/.iris] [--lightweight] [--no-modify-path] [--no-vscode] [-y]
 # ──────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 

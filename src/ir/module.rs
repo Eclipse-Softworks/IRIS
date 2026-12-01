@@ -54,6 +54,10 @@ pub struct IrModule {
     pub(crate) generic_templates: HashMap<String, GenericIrFn>,
     /// Struct type definitions: name → ordered list of (field_name, field_type).
     pub(crate) struct_defs: HashMap<String, Vec<(String, IrType)>>,
+    /// Struct names declared with `copy record` (bitwise `Copy` semantics).
+    pub(crate) copy_structs: HashSet<String>,
+    /// Non-escaping scalar-only `MakeStruct` values promoted to stack `alloca`.
+    pub(crate) stack_struct_values: HashMap<String, HashSet<ValueId>>,
     /// Enum type definitions: name → (variant_names, variant_field_types).
     /// `variant_field_types[i]` is the list of payload types for variant `i`.
     pub(crate) enum_defs: HashMap<String, (Vec<String>, Vec<Vec<IrType>>)>,
@@ -179,6 +183,8 @@ impl IrModule {
             function_index: HashMap::new(),
             generic_templates: HashMap::new(),
             struct_defs: HashMap::new(),
+            copy_structs: HashSet::new(),
+            stack_struct_values: HashMap::new(),
             enum_defs: HashMap::new(),
             type_aliases: HashMap::new(),
             extern_fns: Vec::new(),

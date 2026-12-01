@@ -154,6 +154,10 @@ impl<'m> Lowerer<'m> {
                 for el in elements {
                     match self.try_lower_thir_expr(el) {
                         Some(Ok((v, t))) => {
+                            let (v, t) = match self.consume_owned_thir(el, v, t) {
+                                Ok(r) => r,
+                                Err(err) => return Some(Err(err)),
+                            };
                             vals.push(v);
                             tys.push(t);
                         }
@@ -465,15 +469,23 @@ impl<'m> Lowerer<'m> {
                     Some(map_ty.clone()),
                 );
                 for (k, v) in entries {
-                    let (key_id, _) = match self.try_lower_thir_expr(k) {
+                    let (key_id, key_ty) = match self.try_lower_thir_expr(k) {
                         Some(Ok(r)) => r,
                         Some(Err(err)) => return Some(Err(err)),
                         None => return None,
                     };
-                    let (val_id, _) = match self.try_lower_thir_expr(v) {
+                    let key_id = match self.consume_owned_thir(k, key_id, key_ty) {
+                        Ok((v, _)) => v,
+                        Err(err) => return Some(Err(err)),
+                    };
+                    let (val_id, val_ty) = match self.try_lower_thir_expr(v) {
                         Some(Ok(r)) => r,
                         Some(Err(err)) => return Some(Err(err)),
                         None => return None,
+                    };
+                    let val_id = match self.consume_owned_thir(v, val_id, val_ty) {
+                        Ok((v, _)) => v,
+                        Err(err) => return Some(Err(err)),
                     };
                     self.builder.push_instr(
                         IrInstr::MapSet {
@@ -1622,16 +1634,21 @@ impl<'m> Lowerer<'m> {
         b: &crate::thir::ThirBlock,
         keep_ref: bool,
     ) -> Result<(ValueId, IrType), LowerError> {
-        let scope = (b.scope_id != 0 && !self.builder.is_current_block_terminated())
-            .then(|| self.builder.alloc_drop_scope(None));
+        let tracked = b.scope_id != 0 && !self.builder.is_current_block_terminated();
+        let scope = tracked.then(|| self.builder.alloc_drop_scope(None));
         if let Some(scope) = scope {
             self.builder.push_instr(IrInstr::EnterBlock { scope }, None);
+            self.enter_drop_scope();
         }
         // Ensure errors still close the scope in the IR we have built so far.
         let result = self.lower_thir_block_with_keep_ref(b, keep_ref);
         if let Some(scope) = scope {
             if !self.builder.is_current_block_terminated() {
+                let keep_val = result.as_ref().ok().map(|(v, _)| *v);
+                self.exit_drop_scope_with_drops(keep_val.as_slice());
                 self.builder.push_instr(IrInstr::ExitBlock { scope }, None);
+            } else {
+                self.exit_drop_scope();
             }
         }
         result
@@ -1817,23 +1834,7 @@ impl<'m> Lowerer<'m> {
                 self.binding_ty = prev_binding_ty;
                 let (val, actual_ty) =
                     self.coerce_to_trait_object(val, actual_ty, field_ty, provided.value.span)?;
-                let (val, actual_ty) = if super::strict_record_ownership()
-                    && matches!(field_ty, IrType::Struct { .. })
-                    && matches!(
-                        provided.value.kind,
-                        crate::thir::ThirExprKind::Value { .. }
-                            | crate::thir::ThirExprKind::Field { .. }
-                            | crate::thir::ThirExprKind::TupleIndex { .. }
-                    ) {
-                    match self.resolve_thir_place(&provided.value) {
-                        Some(Ok((_, _, Some(place)))) => {
-                            self.emit_move_marker(val, actual_ty, Some(place), provided.value.span)
-                        }
-                        _ => (val, actual_ty),
-                    }
-                } else {
-                    (val, actual_ty)
-                };
+                let (val, actual_ty) = self.consume_owned_thir(&provided.value, val, actual_ty)?;
                 field_vals.push(val);
                 field_actual_tys.push(actual_ty);
             } else if let Some((spread_val_id, spread_ty)) = &spread_val {
@@ -1979,26 +1980,31 @@ impl<'m> Lowerer<'m> {
                     val = nv;
                     tyval = nt;
                 }
-                // `val b = a` for a record transfers ownership in Rust. Mark the
-                // source place moved so a later use of `a` is E0382.
-                if super::strict_record_ownership()
-                    && matches!(tyval, IrType::Struct { .. })
-                    && matches!(
-                        init.kind,
-                        crate::thir::ThirExprKind::Value { .. }
-                            | crate::thir::ThirExprKind::Field { .. }
-                            | crate::thir::ThirExprKind::TupleIndex { .. }
-                    )
-                {
-                    if let Some(Ok((_, _, Some(place)))) = self.resolve_thir_place(init) {
-                        let (moved, moved_ty) =
-                            self.emit_move_marker(val, tyval, Some(place), init.span);
-                        val = moved;
-                        tyval = moved_ty;
-                    }
+                // `val b = a` for a non-Copy binding transfers ownership in Rust.
+                let is_ref_binding = matches!(init.kind, crate::thir::ThirExprKind::Ref(..))
+                    || ty.as_ref().is_some_and(|t| {
+                        super::is_shared_ref_ast_ty(t) || super::is_mut_ref_ast_ty(t)
+                    });
+                let is_shared_borrow_let =
+                    matches!(init.kind, crate::thir::ThirExprKind::Ref(..))
+                        || ty.as_ref().is_some_and(super::is_shared_ref_ast_ty);
+                if !is_ref_binding {
+                    let (moved, moved_ty) = match self.consume_owned_thir(init, val, tyval) {
+                        Ok(r) => r,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    val = moved;
+                    tyval = moved_ty;
                 }
-                if let Some(drop_fn) = self.find_destructor(&tyval) {
-                    self.register_drop(name.clone(), val, drop_fn, tyval.clone());
+                if is_shared_borrow_let {
+                    self.shared_ref_vars.insert(name.clone());
+                } else {
+                    self.shared_ref_vars.remove(name);
+                }
+                if !is_ref_binding {
+                    if let Some(drop_fn) = self.find_destructor(&tyval) {
+                        self.register_drop(name.clone(), val, drop_fn, tyval.clone());
+                    }
                 }
                 if !name.starts_with('_') {
                     self.builder.name_value(val, name);
@@ -2034,6 +2040,14 @@ impl<'m> Lowerer<'m> {
                         None => return None,
                     };
                     self.expected_expr_ty = None;
+                    let (val, ty) = if !keep_ref {
+                        match self.consume_owned_thir(expr, val, ty) {
+                            Ok(r) => r,
+                            Err(e) => return Some(Err(e)),
+                        }
+                    } else {
+                        (val, ty)
+                    };
                     let (val, _ty) = if let Some(expected) = self.current_return_ty.clone() {
                         match self.coerce_to_trait_object(val, ty, &expected, expr.span) {
                             Ok(r) => r,
@@ -2115,8 +2129,12 @@ impl<'m> Lowerer<'m> {
                                         span: s.span,
                                     }));
                                 }
-                                val
+                                match self.consume_owned_thir(value, val, val_ty) {
+                                    Ok((v, _)) => v,
+                                    Err(e) => return Some(Err(e)),
+                                }
                             };
+                            self.drop_before_reassign(name, new_val, true);
                             self.builder.name_value(new_val, name);
                             self.record_assign_place(name, None, new_val, target.span);
                             self.builder.push_instr(
@@ -2160,10 +2178,14 @@ impl<'m> Lowerer<'m> {
                                 .or_else(|| self.scope.get(&resolved))
                                 .map(|(_, ty)| ty.clone());
                             match self.lower_thir_expr_for_expected_ty(value, expected_ty.as_ref()) {
-                                Ok(r) => r,
+                                Ok((v, t)) => match self.consume_owned_thir(value, v, t) {
+                                    Ok(r) => r,
+                                    Err(e) => return Some(Err(e)),
+                                },
                                 Err(e) => return Some(Err(e)),
                             }
                         };
+                        self.drop_before_reassign(name, new_val.0, false);
                         self.builder.name_value(new_val.0, name);
                         self.record_assign_place(name, None, new_val.0, target.span);
                         self.scope.insert(name.clone(), (new_val.0, new_val.1));

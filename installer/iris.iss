@@ -10,7 +10,7 @@
 
 #define AppName      "IRIS Language"
 #ifndef AppVersion
-  #define AppVersion "1.0.0-rc3"
+  #define AppVersion "1.1.0-rc3"
 #endif
 #define AppPublisher "IRIS Language Project"
 #define AppURL       "https://github.com/Eclipse-Softworks/IRIS"
@@ -35,7 +35,7 @@ DefaultGroupName={#AppName}
 AllowNoIcons=yes
 OutputDir=dist
 OutputBaseFilename=IRIS-{#AppVersion}-windows-x64-setup
-; v1.0.0-rc3: bundles iris.exe + clang + lld + ucrt64 sysroot + VSCode extension
+; v1.1.0-rc3: bundles iris.exe + clang + lld + ucrt64 sysroot + VSCode extension
 SetupIconFile=icon.ico
 LicenseFile=..\LICENSE
 Compression=lzma2/ultra64

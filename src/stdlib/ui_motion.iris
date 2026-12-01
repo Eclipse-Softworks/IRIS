@@ -8,7 +8,7 @@
 pub bring std.ui_theme
 
 /// Frame clock. `now` is seconds since an arbitrary epoch; `dt` is the delta.
-pub record UiClock {
+pub copy record UiClock {
     now: f64 = 0.0,
     dt: f64 = 0.016,
 }
@@ -36,7 +36,7 @@ pub choice UiEase {
 }
 
 /// Damped harmonic oscillator parameters for physical UI motion.
-pub record SpringConfig {
+pub copy record SpringConfig {
     stiffness: f64 = 280.0,
     damping: f64 = 24.0,
     mass: f64 = 1.0,

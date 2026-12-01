@@ -1,15 +1,24 @@
-// Real-time CV target detection, adaptive background modeling, alpha-beta velocity
-// prediction, lock-on state machine, and synthetic camera bogey simulation.
+// Real-time human & target CV detection, host-accelerated salience & tile summaries,
+// 16-D opponent-color Re-ID gallery, occlusion persistence, and damped Kalman tracking.
 
 bring std.ffi
 bring std.math
 bring std.ui
+bring "host_bridge.iris"
+bring "async_diag.iris"
 
-pub const GRID_W: i64 = 64
-pub const GRID_H: i64 = 36
+pub const GRID_W: i64 = 96
+pub const GRID_H: i64 = 54
+pub const MAX_ACTIVE_TRACKS: i64 = 8
+pub const MAX_TENTATIVE_TRACKS: i64 = 12
+pub const MAX_REID_GALLERY: i64 = 16
+pub const MAX_TRAIL_POINTS: i64 = 24
+pub const MAX_OCCLUSION_FRAMES: i64 = 45
+pub const REID_TTL_SECS: f64 = 60.0
 
 /// Computer-vision detection pipeline mode.
 pub choice DetectMode {
+    Person,
     Motion,
     SalientColor,
     Hybrid,
@@ -24,55 +33,121 @@ pub choice TargetStatus {
     Neutralized,
 }
 
+/// Anatomical aimpoint selection policy for tracked humans.
+pub choice AimZone {
+    VitalAuto,
+    Head,
+    CenterMass,
+}
+
 /// Pre-allocated FFI byte scratch buffers reused every frame outside `ui_frame_pool`.
-pub record VisionWorkspace {
+pub copy record VisionWorkspace {
     grid_cell: i64 = 0,
-    bg_cell: i64 = 0,
-    sal_cell: i64 = 0,
+    cues_cell: i64 = 0,
+    bsm_cell: i64 = 0,
+    meta_cell: i64 = 0,
+    nn_cell: i64 = 0,
     bg_ready: bool = false,
 }
 
 /// Active CV parameters adjusted from the tactical control panel.
-pub record VisionConfig {
-    mode: DetectMode = DetectMode.Hybrid,
+pub copy record VisionConfig {
+    mode: DetectMode = DetectMode.Person,
+    aim_zone: AimZone = AimZone.VitalAuto,
     sensitivity: f64 = 0.68,
     lock_speed: f64 = 1.0,
-    auto_engage: bool = true,
+    auto_engage: bool = false,
+    mirror: bool = true,
     dt: f64 = 0.033,
 }
 
-/// Single frame cluster detection produced by the `8x6` block detector.
+/// Single-frame candidate detection with 16-D appearance signature and optional 17-keypoint pose.
 pub record Detection {
     nx: f64 = 0.5,
     ny: f64 = 0.5,
-    nw: f64 = 0.08,
-    nh: f64 = 0.10,
+    nw: f64 = 0.16,
+    nh: f64 = 0.36,
     score: f64 = 0.0,
+    is_human: bool = false,
+    is_neural: bool = false,
+    head_nx: f64 = 0.5,
+    head_ny: f64 = 0.36,
+    com_nx: f64 = 0.5,
+    com_ny: f64 = 0.44,
     sim_slot: i64 = -1,
+    embedding: list<f64> = list(),
+    kp_xs: list<f64> = list(),
+    kp_ys: list<f64> = list(),
 }
 
-/// Persistent multi-frame tracked target with lead prediction and lock-on progress.
+/// Persistent multi-frame tracked target with anatomical aimpoint, lead prediction, trail, and pose.
 pub record TrackedTarget {
     id: i64 = 1,
     status: TargetStatus = TargetStatus.Acquired,
     nx: f64 = 0.5,
     ny: f64 = 0.5,
-    nw: f64 = 0.09,
-    nh: f64 = 0.12,
+    nw: f64 = 0.16,
+    nh: f64 = 0.36,
     vx: f64 = 0.0,
     vy: f64 = 0.0,
+    aim_nx: f64 = 0.5,
+    aim_ny: f64 = 0.44,
     lead_nx: f64 = 0.5,
-    lead_ny: f64 = 0.5,
+    lead_ny: f64 = 0.44,
     confidence: f64 = 0.5,
     lock_progress: f64 = 0.0,
     engage_timer: f64 = 0.0,
     neutralize_timer: f64 = 0.0,
     missed: i64 = 0,
+    hits: i64 = 1,
+    is_human: bool = false,
+    is_neural: bool = false,
+    occluded: bool = false,
+    reid_count: i64 = 0,
     sim_slot: i64 = -1,
+    embedding: list<f64> = list(),
+    trail_xs: list<f64> = list(),
+    trail_ys: list<f64> = list(),
+    kp_xs: list<f64> = list(),
+    kp_ys: list<f64> = list(),
 }
 
-/// Autonomous patrol bogey injected when running in synthetic tactical camera mode.
-pub record SimBogey {
+/// Unconfirmed candidate awaiting multi-frame hits before promotion to `TrackedTarget`.
+pub record TentativeTrack {
+    nx: f64 = 0.5,
+    ny: f64 = 0.5,
+    nw: f64 = 0.16,
+    nh: f64 = 0.36,
+    vx: f64 = 0.0,
+    vy: f64 = 0.0,
+    score: f64 = 0.5,
+    hits: i64 = 1,
+    missed: i64 = 0,
+    is_human: bool = false,
+    is_neural: bool = false,
+    head_nx: f64 = 0.5,
+    head_ny: f64 = 0.36,
+    com_nx: f64 = 0.5,
+    com_ny: f64 = 0.44,
+    sim_slot: i64 = -1,
+    embedding: list<f64> = list(),
+    kp_xs: list<f64> = list(),
+    kp_ys: list<f64> = list(),
+}
+
+/// Bounded appearance entry retained after a confirmed target exits the frame.
+pub record ReIdEntry {
+    id: i64 = 1,
+    is_human: bool = true,
+    embedding: list<f64> = list(),
+    nw: f64 = 0.16,
+    nh: f64 = 0.36,
+    saved_at: f64 = 0.0,
+    hits: i64 = 1,
+}
+
+/// Autonomous patrol bogey or synthetic human/occluder actor injected in synthetic mode.
+pub copy record SimBogey {
     slot: i64 = 0,
     nx: f64 = 0.3,
     ny: f64 = 0.4,
@@ -82,25 +157,70 @@ pub record SimBogey {
     alive: bool = true,
     hit_flash: i64 = 0,
     respawn_timer: f64 = 0.0,
+    archetype: i64 = 0,
 }
 
-/// Aggregate mission and CV performance counters displayed on the HUD and dashboard.
-pub record VisionStats {
+/// Aggregate mission, CV accuracy, occlusion, Re-ID, and registry counters.
+pub copy record VisionStats {
     active_count: i64 = 0,
+    human_count: i64 = 0,
     primary_id: i64 = -1,
     next_track_id: i64 = 1,
     neutralized_total: i64 = 0,
     shots_fired: i64 = 0,
     motion_energy: f64 = 0.0,
     hit_flash_hud: f64 = 0.0,
+    occlusion_recoveries: i64 = 0,
+    reid_recoveries: i64 = 0,
+    id_switches: i64 = 0,
+    pruned_tracks_total: i64 = 0,
+    evicted_reid_total: i64 = 0,
+    drift_px_ema: f64 = 0.0,
+    iou_ema: f64 = 0.85,
 }
 
-/// Allocate persistent FFI buffers (`64x36` RGBA, background luma, salience map).
+/// Unified tracker state bundle passed through `step_tracker`.
+pub record TrackerState {
+    tracks: list<TrackedTarget> = list(),
+    tentative: list<TentativeTrack> = list(),
+    reid_gallery: list<ReIdEntry> = list(),
+    stats: VisionStats = VisionStats {},
+    clock_s: f64 = 0.0,
+}
+
+/// Output bundle returned by `step_tracker`.
+pub record TrackerStepOut {
+    state: TrackerState = TrackerState {},
+    bogeys: list<SimBogey> = list(),
+    supervisor: TaskSupervisor = TaskSupervisor {},
+    bus: EventBus = EventBus {},
+}
+
+copy record AssocMatch {
+    track_idx: i64 = -1,
+    det_idx: i64 = -1,
+    cost: f64 = 999.0,
+}
+
+copy record HeadPeak {
+    tx: i64 = 0,
+    ty: i64 = 0,
+    skin: i64 = 0,
+    edge: i64 = 0,
+    sal: i64 = 0,
+    hcx: i64 = 0,
+    hcy: i64 = 0,
+}
+
+/// Allocate persistent FFI buffers (`96x54` RGBA, cues, bg+sal+mask, meta+tiles, and neural dets).
 pub def vision_workspace_new() -> VisionWorkspace effect ffi, alloc {
+    val cells = GRID_W * GRID_H
     return VisionWorkspace {
-        grid_cell: out_new(GRID_W * GRID_H * 4),
-        bg_cell: out_new(GRID_W * GRID_H),
-        sal_cell: out_new(GRID_W * GRID_H),
+        grid_cell: out_new(cells * 4),
+        cues_cell: out_new(cells * 4),
+        bsm_cell: out_new(cells * 3),
+        meta_cell: out_new(2048),
+        nn_cell: out_new(4096),
         bg_ready: false,
     }
 }
@@ -108,41 +228,55 @@ pub def vision_workspace_new() -> VisionWorkspace effect ffi, alloc {
 /// Release persistent FFI scratch buffers.
 pub def vision_workspace_free(ws: VisionWorkspace) -> i64 effect ffi {
     val _f1 = out_free(ws.grid_cell)
-    val _f2 = out_free(ws.bg_cell)
-    val _f3 = out_free(ws.sal_cell)
+    val _f2 = out_free(ws.cues_cell)
+    val _f3 = out_free(ws.bsm_cell)
+    val _f4 = out_free(ws.meta_cell)
+    val _f5 = out_free(ws.nn_cell)
     return 0
 }
 
-/// Create initial patrol bogeys for synthetic camera mode.
+/// RAII guard that releases a `VisionWorkspace` automatically when dropped.
+pub record OwnedVisionWorkspace {
+    ws: VisionWorkspace = VisionWorkspace {},
+}
+
+impl Drop for OwnedVisionWorkspace {
+    def drop(self: OwnedVisionWorkspace) -> i64 effect ffi {
+        return vision_workspace_free(self.ws)
+    }
+}
+
+/// Read the `0..255` salience byte at `idx` inside `ws.bsm_cell`.
+pub def workspace_sal_u8(ws: VisionWorkspace, idx: i64) -> i64 effect ffi {
+    return out_u8(ws.bsm_cell, GRID_W * GRID_H + idx)
+}
+
+/// Mark the running background model dirty so the next frame captures a fresh backdrop.
+pub def vision_recalibrate(ws: VisionWorkspace) -> VisionWorkspace {
+    return VisionWorkspace {
+        grid_cell: ws.grid_cell,
+        cues_cell: ws.cues_cell,
+        bsm_cell: ws.bsm_cell,
+        meta_cell: ws.meta_cell,
+        nn_cell: ws.nn_cell,
+        bg_ready: false,
+    }
+}
+
+/// Create initial patrol drone bogeys for classic synthetic tactical mode.
 pub def init_sim_bogeys() -> list<SimBogey> effect alloc {
     return list(
-        SimBogey {
-            slot: 0,
-            nx: 0.30,
-            ny: 0.36,
-            vx: 0.17,
-            vy: 0.10,
-            radius: 0.058,
-            alive: true,
-        },
-        SimBogey {
-            slot: 1,
-            nx: 0.72,
-            ny: 0.62,
-            vx: -0.14,
-            vy: -0.12,
-            radius: 0.052,
-            alive: true,
-        },
-        SimBogey {
-            slot: 2,
-            nx: 0.48,
-            ny: 0.72,
-            vx: 0.12,
-            vy: -0.09,
-            radius: 0.048,
-            alive: true,
-        },
+        SimBogey { slot: 0, nx: 0.30, ny: 0.36, vx: 0.17, vy: 0.10, radius: 0.058, archetype: 0 },
+        SimBogey { slot: 1, nx: 0.72, ny: 0.62, vx: -0.14, vy: -0.12, radius: 0.052, archetype: 0 },
+        SimBogey { slot: 2, nx: 0.48, ny: 0.72, vx: 0.12, vy: -0.09, radius: 0.048, archetype: 0 },
+    )
+}
+
+/// Create initial synthetic human actors (`archetype = 1..2`) for person-tracking simulation.
+pub def init_sim_humans() -> list<SimBogey> effect alloc {
+    return list(
+        SimBogey { slot: 0, nx: 0.28, ny: 0.52, vx: 0.11, vy: 0.02, radius: 0.082, archetype: 1 },
+        SimBogey { slot: 1, nx: 0.72, ny: 0.54, vx: -0.09, vy: -0.02, radius: 0.080, archetype: 2 },
     )
 }
 
@@ -156,36 +290,99 @@ def clamp_unit(v: f64, lo: f64, hi: f64) -> f64 {
     return v
 }
 
+def clamp_int(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+def fabs_val(v: f64) -> f64 {
+    return if v < 0.0 { 0.0 - v } else { v }
+}
+
+def fmin_val(a: f64, b: f64) -> f64 {
+    return if a < b { a } else { b }
+}
+
+def fmax_val(a: f64, b: f64) -> f64 {
+    return if a > b { a } else { b }
+}
+
+def det_distance(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    val dx = ax - bx
+    val dy = ay - by
+    return sqrt(dx * dx + dy * dy)
+}
+
+/// Compute Intersection-over-Union between two center-encoded normalized bounding boxes.
+pub def bbox_iou(ax: f64, ay: f64, aw: f64, ah: f64, bx: f64, by: f64, bw: f64, bh: f64) -> f64 {
+    val ix0 = fmax_val(ax - aw * 0.5, bx - bw * 0.5)
+    val iy0 = fmax_val(ay - ah * 0.5, by - bh * 0.5)
+    val ix1 = fmin_val(ax + aw * 0.5, bx + bw * 0.5)
+    val iy1 = fmin_val(ay + ah * 0.5, by + bh * 0.5)
+    val iw = fmax_val(0.0, ix1 - ix0)
+    val ih = fmax_val(0.0, iy1 - iy0)
+    val inter = iw * ih
+    val union = aw * ah + bw * bh - inter
+    if union <= 0.00001 {
+        return 0.0
+    }
+    return inter / union
+}
+
+def bbox_iou_norm(a: Detection, b: Detection) -> f64 {
+    return bbox_iou(a.nx, a.ny, a.nw, a.nh, b.nx, b.ny, b.nw, b.nh)
+}
+
 def step_one_bogey(b: SimBogey, dt: f64) -> SimBogey {
     val flash = if b.hit_flash > 18 { b.hit_flash - 18 } else { 0 }
+    if b.archetype == 9 {
+        return b
+    }
     if !b.alive {
         val rem = b.respawn_timer - dt
-        if rem <= 0.0 {
-            val slot_f = to_f64(b.slot + 1)
-            val spawn_x = 0.22 + to_f64((b.slot * 23 + 17) % 55) * 0.01
-            val spawn_y = 0.24 + to_f64((b.slot * 31 + 11) % 50) * 0.01
+        if rem > 0.0 {
             return SimBogey {
                 slot: b.slot,
-                nx: spawn_x,
-                ny: spawn_y,
-                vx: if b.vx >= 0.0 { -0.15 - slot_f * 0.02 } else { 0.16 + slot_f * 0.02 },
-                vy: if b.vy >= 0.0 { -0.10 } else { 0.11 },
+                nx: b.nx,
+                ny: b.ny,
+                vx: b.vx,
+                vy: b.vy,
                 radius: b.radius,
-                alive: true,
-                hit_flash: 0,
-                respawn_timer: 0.0,
+                alive: false,
+                hit_flash: flash,
+                respawn_timer: rem,
+                archetype: b.archetype,
             }
+        }
+        val slot_f = to_f64(b.slot + 1)
+        val spawn_x = 0.22 + to_f64((b.slot * 23 + 17) % 55) * 0.01
+        val spawn_y = if b.archetype > 0 {
+            0.52
+        } else {
+            0.24 + to_f64((b.slot * 31 + 11) % 50) * 0.01
         }
         return SimBogey {
             slot: b.slot,
-            nx: b.nx,
-            ny: b.ny,
-            vx: b.vx,
-            vy: b.vy,
+            nx: spawn_x,
+            ny: spawn_y,
+            vx: if b.vx >= 0.0 { -0.13 - slot_f * 0.02 } else { 0.14 + slot_f * 0.02 },
+            vy: if b.archetype > 0 {
+                0.0
+            } else if b.vy >= 0.0 {
+                -0.10
+            } else {
+                0.11
+            },
             radius: b.radius,
-            alive: false,
-            hit_flash: flash,
-            respawn_timer: rem,
+            alive: true,
+            hit_flash: 0,
+            respawn_timer: 0.0,
+            archetype: b.archetype,
         }
     }
     var nx = b.nx + b.vx * dt
@@ -196,9 +393,11 @@ def step_one_bogey(b: SimBogey, dt: f64) -> SimBogey {
         vx = 0.0 - vx
         nx = clamp_unit(nx, 0.14, 0.86)
     }
-    if ny < 0.18 || ny > 0.82 {
+    val min_y = if b.archetype > 0 { 0.42 } else { 0.18 }
+    val max_y = if b.archetype > 0 { 0.64 } else { 0.82 }
+    if ny < min_y || ny > max_y {
         vy = 0.0 - vy
-        ny = clamp_unit(ny, 0.18, 0.82)
+        ny = clamp_unit(ny, min_y, max_y)
     }
     return SimBogey {
         slot: b.slot,
@@ -210,10 +409,32 @@ def step_one_bogey(b: SimBogey, dt: f64) -> SimBogey {
         alive: true,
         hit_flash: flash,
         respawn_timer: 0.0,
+        archetype: b.archetype,
     }
 }
 
-/// Advance synthetic bogeys and push their coordinates/flash into the host synthetic camera feed.
+/// Push explicit actor specs into the synthetic host camera feed.
+pub def sync_sim_actors(lib: NativeUiLib, cam_id: i64, bogeys: list<SimBogey>) -> i64 effect ffi {
+    for i in 0..list_len(bogeys) {
+        val upd = list_get(bogeys, i)
+        val _s = host_set_sim_actor(
+            lib,
+            cam_id,
+            SimActorSpec {
+                slot: upd.slot,
+                alive: upd.alive,
+                hit_flash: upd.hit_flash,
+                archetype: upd.archetype,
+                nx: upd.nx,
+                ny: upd.ny,
+                radius: upd.radius,
+            },
+        )
+    }
+    return 0
+}
+
+/// Advance synthetic bogeys/actors and push their coordinates/archetype into the host feed.
 pub def step_and_sync_bogeys(
     lib: NativeUiLib,
     cam_id: i64,
@@ -222,146 +443,487 @@ pub def step_and_sync_bogeys(
 ) -> list<SimBogey> effect ffi, alloc {
     val next: list<SimBogey> = list()
     for i in 0..list_len(bogeys) {
-        val upd = step_one_bogey(list_get(bogeys, i), dt)
-        val _s = ui_native_camera_set_sim_target(
-            lib,
-            cam_id,
-            upd.slot,
-            upd.alive,
-            upd.hit_flash,
-            upd.nx,
-            upd.ny,
-            upd.radius,
-        )
-        list_push(next, upd)
+        list_push(next, step_one_bogey(list_get(bogeys, i), dt))
     }
+    val _sync = sync_sim_actors(lib, cam_id, next)
     return next
 }
 
-/// Mark the running background model dirty so the next frame captures a fresh reference backdrop.
-pub def vision_recalibrate(ws: VisionWorkspace) -> VisionWorkspace {
-    return VisionWorkspace {
-        grid_cell: ws.grid_cell,
-        bg_cell: ws.bg_cell,
-        sal_cell: ws.sal_cell,
-        bg_ready: false,
+def mode_to_code(mode: DetectMode) -> i64 {
+    return when mode {
+        DetectMode.Person => 0,
+        DetectMode.Motion => 1,
+        DetectMode.SalientColor => 2,
+        DetectMode.Hybrid => 3,
     }
 }
 
-def iabs(v: i64) -> i64 {
-    if v < 0 {
-        return 0 - v
-    }
-    return v
-}
-
-def fabs_val(v: f64) -> f64 {
-    if v < 0.0 {
-        return 0.0 - v
-    }
-    return v
-}
-
-def compute_pixel_salience(r: i64, g: i64, b: i64, bg_luma: i64, mode: DetectMode) -> i64 {
-    val luma = (r * 77 + g * 150 + b * 29) / 256
-    val motion_diff = iabs(luma - bg_luma)
-    val max_rgb = if r >= g && r >= b {
-        r
-    } else if g >= b {
-        g
-    } else {
-        b
-    }
-    val min_rgb = if r <= g && r <= b {
-        r
-    } else if g <= b {
-        g
-    } else {
-        b
-    }
-    val chroma = max_rgb - min_rgb
-    val color_sal = chroma + (if luma > 135 { (luma - 135) * 2 } else { 0 })
-    val raw = when mode {
-        DetectMode.Motion => motion_diff * 3,
-        DetectMode.SalientColor => color_sal,
-        DetectMode.Hybrid => motion_diff * 2 + color_sal,
-    }
-    if raw < 0 {
-        return 0
-    }
-    if raw > 255 {
-        return 255
-    }
-    return raw
-}
-
-/// Update background luma + per-pixel salience map in FFI cells; return normalized motion energy.
-pub def update_salience_field(
+def write_protected_boxes(
     ws: VisionWorkspace,
-    mode: DetectMode,
-) -> (VisionWorkspace, f64) effect ffi {
-    var energy_sum = 0
-    val total = GRID_W * GRID_H
-    for idx in 0..total {
-        val base = idx * 4
-        val r = out_u8(ws.grid_cell, base)
-        val g = out_u8(ws.grid_cell, base + 1)
-        val b = out_u8(ws.grid_cell, base + 2)
-        val luma = (r * 77 + g * 150 + b * 29) / 256
-        val prev_bg = if ws.bg_ready { out_u8(ws.bg_cell, idx) } else { luma }
-        val sal = compute_pixel_salience(r, g, b, prev_bg, mode)
-        val _ws = out_set_u8(ws.sal_cell, idx, sal)
-        // Adaptive slow background update, slowed on foreground pixels to prevent target ghosting.
-        val alpha = if sal > 48 { 2 } else { 14 }
-        val next_bg = (prev_bg * (256 - alpha) + luma * alpha) / 256
-        val _wb = out_set_u8(ws.bg_cell, idx, next_bg)
-        energy_sum = energy_sum + sal
-    }
-    val norm = clamp_unit(to_f64(energy_sum) / to_f64(total * 64), 0.0, 1.0)
-    val next_ws = VisionWorkspace {
-        grid_cell: ws.grid_cell,
-        bg_cell: ws.bg_cell,
-        sal_cell: ws.sal_cell,
-        bg_ready: true,
-    }
-    return (next_ws, norm)
-}
-
-def cluster_tile(
-    ws: VisionWorkspace,
-    tx: i64,
-    ty: i64,
-    threshold: i64,
-) -> option<Detection> effect ffi {
-    val x0 = tx * 8
-    val y0 = ty * 6
-    var peak = 0
-    var weight_sum = 0
-    var sx = 0
-    var sy = 0
-    for dy in 0..6 {
-        val py = y0 + dy
-        for dx in 0..8 {
-            val px = x0 + dx
-            val v = out_u8(ws.sal_cell, py * GRID_W + px)
-            if v > peak {
-                peak = v
-            }
-            if v > threshold / 2 {
-                val w = v - threshold / 2
-                weight_sum = weight_sum + w
-                sx = sx + px * w
-                sy = sy + py * w
+    tracks: list<TrackedTarget>,
+) -> i64 effect ffi, alloc {
+    var count = 0
+    if ws.bg_ready {
+        for i in 0..list_len(tracks) {
+            val t = list_get(tracks, i)
+            if count < 7 && !t.occluded && (t.hits >= 2 || t.is_human) {
+                val x0 = clamp_int(((t.nx - t.nw * 0.58) * to_f64(GRID_W)) to i64, 0, GRID_W - 1)
+                val y0 = clamp_int(((t.ny - t.nh * 0.58) * to_f64(GRID_H)) to i64, 0, GRID_H - 1)
+                val x1 = clamp_int(((t.nx + t.nw * 0.58) * to_f64(GRID_W)) to i64, 0, GRID_W - 1)
+                val y1 = clamp_int(((t.ny + t.nh * 0.58) * to_f64(GRID_H)) to i64, 0, GRID_H - 1)
+                val packed = x0 + y0 * 256 + x1 * 65536 + y1 * 16777216
+                val _w = out_set_i64(ws.meta_cell, count + 1, packed)
+                count = count + 1
             }
         }
     }
-    if peak < threshold || weight_sum <= 0 {
+    val _wc = out_set_i64(ws.meta_cell, 0, count)
+    return count
+}
+
+/// Capture frame, update person-protected background & salience, and compute `16x9` tile features.
+pub def step_vision_workspace(
+    lib: NativeUiLib,
+    cam_id: i64,
+    ws: VisionWorkspace,
+    cfg: VisionConfig,
+    tracks: list<TrackedTarget>,
+) -> (VisionWorkspace, VisionStepMeta) effect ffi, alloc {
+    val _wb = write_protected_boxes(ws, tracks)
+    val pcfg = pack_vision_cfg(GRID_W, GRID_H, cfg.mirror, mode_to_code(cfg.mode), ws.bg_ready)
+    val bufs = VisionBuffers {
+        rgba_cell: ws.grid_cell,
+        cues_cell: ws.cues_cell,
+        bsm_cell: ws.bsm_cell,
+        meta_cell: ws.meta_cell,
+    }
+    val meta = host_camera_step_vision(lib, cam_id, pcfg, bufs)
+    val next_ws = VisionWorkspace {
+        grid_cell: ws.grid_cell,
+        cues_cell: ws.cues_cell,
+        bsm_cell: ws.bsm_cell,
+        meta_cell: ws.meta_cell,
+        nn_cell: ws.nn_cell,
+        bg_ready: meta.seq >= 0 || ws.bg_ready,
+    }
+    return (next_ws, meta)
+}
+
+def tile_u8(ws: VisionWorkspace, tx: i64, ty: i64, field: i64) -> i64 effect ffi {
+    return out_u8(ws.meta_cell, 64 + (ty * 16 + tx) * 8 + field)
+}
+
+def accumulate_strip(
+    ws: VisionWorkspace,
+    gx0: i64,
+    gx1: i64,
+    gy0: i64,
+    gy1: i64,
+) -> (f64, f64, f64, f64) effect ffi {
+    val sx = if gx1 - gx0 > 6 { (gx1 - gx0) / 5 } else { 1 }
+    val sy = if gy1 - gy0 > 5 { (gy1 - gy0) / 4 } else { 1 }
+    val cells = GRID_W * GRID_H
+    var sr = 0.0
+    var sg = 0.0
+    var sb = 0.0
+    var sl = 0.0
+    var wsum = 0.0
+    var py = gy0
+    while py <= gy1 {
+        if py >= 0 && py < GRID_H {
+            var px = gx0
+            while px <= gx1 {
+                if px >= 0 && px < GRID_W {
+                    val idx = py * GRID_W + px
+                    val base = idx * 4
+                    val r = to_f64(out_u8(ws.grid_cell, base))
+                    val g = to_f64(out_u8(ws.grid_cell, base + 1))
+                    val b = to_f64(out_u8(ws.grid_cell, base + 2))
+                    val sal = out_u8(ws.bsm_cell, cells + idx)
+                    val skin = out_u8(ws.cues_cell, base + 1)
+                    val edge = out_u8(ws.cues_cell, base + 2)
+                    val fg = sal + skin + edge
+                    val w = if fg > 48 { 1.0 + to_f64(fg) * 0.08 } else { 0.35 }
+                    val sum = r + g + b + 12.0
+                    sr = sr + (r / sum) * w
+                    sg = sg + (g / sum) * w
+                    sb = sb + (b / sum) * w
+                    sl = sl + ((r * 0.30 + g * 0.59 + b * 0.11) / 255.0) * w
+                    wsum = wsum + w
+                }
+                px = px + sx
+            }
+        }
+        py = py + sy
+    }
+    val d = if wsum > 0.01 { wsum } else { 1.0 }
+    return (sr / d, sg / d, sb / d, sl / d)
+}
+
+/// Compute a 16-D foreground-weighted opponent chromaticity embedding inside `(nx, ny, nw, nh)`.
+pub def compute_box_embedding(
+    ws: VisionWorkspace,
+    nx: f64,
+    ny: f64,
+    nw: f64,
+    nh: f64,
+) -> list<f64> effect ffi, alloc {
+    val gx0 = (clamp_unit(nx - nw * 0.32, 0.0, 0.96) * to_f64(GRID_W)) to i64
+    val gx1 = (clamp_unit(nx + nw * 0.32, 0.04, 1.0) * to_f64(GRID_W)) to i64
+    val top = clamp_unit(ny - nh * 0.48, 0.0, 0.92)
+    val span = clamp_unit(nh * 0.96, 0.08, 1.0 - top)
+    val vec: list<f64> = list()
+    var sq_sum = 0.0
+    for strip in 0..3 {
+        val (s0, s1, mult) = if strip == 0 {
+            (top, top + span * 0.27, 0.85)
+        } else if strip == 1 {
+            (top + span * 0.29, top + span * 0.66, 2.0)
+        } else {
+            (top + span * 0.68, top + span, 1.35)
+        }
+        val (
+            mr,
+            mg,
+            mb,
+            ml,
+        ) = accumulate_strip(
+            ws,
+            gx0,
+            gx1,
+            (s0 * to_f64(GRID_H)) to i64,
+            (s1 * to_f64(GRID_H)) to i64,
+        )
+        val f0 = (mr - mg) * mult
+        val f1 = (mb - (mr + mg) * 0.5) * mult
+        val f2 = (mr - 0.333) * mult
+        val f3 = (mb - 0.333) * mult
+        val f4 = (ml - 0.38) * 0.55 * mult
+        list_push(vec, f0)
+        list_push(vec, f1)
+        list_push(vec, f2)
+        list_push(vec, f3)
+        list_push(vec, f4)
+        sq_sum = sq_sum + f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3 + f4 * f4
+    }
+    val asp = (clamp_unit(nh / fmax_val(0.05, nw) / 3.5, 0.0, 1.0) - 0.5) * 0.25
+    list_push(vec, asp)
+    sq_sum = sq_sum + asp * asp
+    val norm = if sq_sum > 0.00001 { sqrt(sq_sum) } else { 1.0 }
+    val out: list<f64> = list()
+    for i in 0..list_len(vec) {
+        list_push(out, list_get(vec, i) / norm)
+    }
+    return out
+}
+
+/// Cosine similarity between two L2-normalized 16-D embeddings in `[-1.0, 1.0]`.
+pub def cosine_similarity(a: list<f64>, b: list<f64>) -> f64 effect alloc {
+    val na = list_len(a)
+    val nb = list_len(b)
+    if na == 0 || nb == 0 || na != nb {
+        return 0.5
+    }
+    var dot = 0.0
+    for i in 0..na {
+        dot = dot + list_get(a, i) * list_get(b, i)
+    }
+    return clamp_unit(dot, -1.0, 1.0)
+}
+
+/// Select the canonical anatomical aimpoint `(aim_nx, aim_ny)` for `det` under `aim_zone`.
+pub def resolve_aimpoint(det: &Detection, aim_zone: AimZone) -> (f64, f64) {
+    return when aim_zone {
+        AimZone.Head => if det.head_nx >= 0.0 {
+            (det.head_nx, det.head_ny)
+        } else {
+            (det.nx, clamp_unit(det.ny - det.nh * 0.34, 0.02, 0.98))
+        },
+        AimZone.CenterMass => if det.is_human {
+            (det.com_nx, det.com_ny)
+        } else {
+            (det.nx, det.ny)
+        },
+        AimZone.VitalAuto => if det.is_human && det.head_nx >= 0.0 && det.nh >= 0.26 {
+            (det.head_nx, det.head_ny)
+        } else if det.is_human {
+            (det.com_nx, det.com_ny)
+        } else {
+            (det.nx, det.ny)
+        },
+    }
+}
+
+def refine_head_box(ws: VisionWorkspace, pk: HeadPeak, sal_t: i64) -> option<Detection> effect ffi {
+    val min_x = clamp_int(pk.hcx - 11, 0, GRID_W - 1)
+    val max_x = clamp_int(pk.hcx + 11, 0, GRID_W - 1)
+    val min_y = clamp_int(pk.hcy - 4, 0, GRID_H - 1)
+    val max_y = clamp_int(pk.hcy + 22, 0, GRID_H - 1)
+    val cells = GRID_W * GRID_H
+    var bx0 = pk.hcx
+    var bx1 = pk.hcx
+    var by0 = pk.hcy
+    var by1 = pk.hcy
+    var support = 0
+    for py in min_y..max_y + 1 {
+        for px in min_x..max_x + 1 {
+            val idx = py * GRID_W + px
+            val sal = out_u8(ws.bsm_cell, cells + idx)
+            val edge = out_u8(ws.cues_cell, idx * 4 + 2)
+            val skin = out_u8(ws.cues_cell, idx * 4 + 1)
+            if sal >= sal_t || skin >= 64 || edge >= 32 {
+                if px < bx0 {
+                    bx0 = px
+                }
+                if px > bx1 {
+                    bx1 = px
+                }
+                if py < by0 {
+                    by0 = py
+                }
+                if py > by1 {
+                    by1 = py
+                }
+                if py > pk.hcy + 1 {
+                    support = support + sal + edge
+                }
+            }
+        }
+    }
+    if support < 210 {
         return none
     }
-    val cx = (to_f64(sx) / to_f64(weight_sum) + 0.5) / to_f64(GRID_W)
-    val cy = (to_f64(sy) / to_f64(weight_sum) + 0.5) / to_f64(GRID_H)
-    val score = clamp_unit(to_f64(peak) / 255.0, 0.25, 1.0)
-    return some(Detection { nx: cx, ny: cy, nw: 0.11, nh: 0.14, score: score, sim_slot: -1 })
+    val nw = clamp_unit(to_f64(bx1 - bx0 + 2) / to_f64(GRID_W), 0.11, 0.56)
+    val nh = clamp_unit(to_f64(by1 - by0 + 2) / to_f64(GRID_H), 0.22, 0.90)
+    val nx = clamp_unit((to_f64(bx0 + bx1) * 0.5 + 0.5) / to_f64(GRID_W), 0.04, 0.96)
+    val ny = clamp_unit((to_f64(by0 + by1) * 0.5 + 0.5) / to_f64(GRID_H), 0.08, 0.92)
+    val sc = clamp_unit(0.58 + to_f64(pk.skin + pk.edge) / 220.0, 0.58, 0.99)
+    return some(
+        Detection {
+            nx: nx,
+            ny: ny,
+            nw: nw,
+            nh: nh,
+            score: sc,
+            is_human: true,
+            head_nx: (to_f64(pk.hcx) + 0.5) / to_f64(GRID_W),
+            head_ny: (to_f64(pk.hcy) + 0.5) / to_f64(GRID_H),
+            com_nx: nx,
+            com_ny: clamp_unit(ny - nh * 0.10, 0.04, 0.96),
+            sim_slot: -1,
+        },
+    )
+}
+
+def collect_head_peaks(ws: VisionWorkspace, sens: f64) -> list<Detection> effect ffi, alloc {
+    val skin_gate = (42.0 - sens * 24.0) to i64
+    val sal_t = (54.0 - sens * 24.0) to i64
+    val peaks: list<HeadPeak> = list()
+    for ty in 0..9 {
+        for tx in 0..16 {
+            val skin = tile_u8(ws, tx, ty, 0)
+            val edge = tile_u8(ws, tx, ty, 1)
+            val sal = tile_u8(ws, tx, ty, 2)
+            if skin >= skin_gate && edge >= 5 && (sal >= 8 || skin >= 64) {
+                list_push(
+                    peaks,
+                    HeadPeak {
+                        tx: tx,
+                        ty: ty,
+                        skin: skin,
+                        edge: edge,
+                        sal: sal,
+                        hcx: tile_u8(ws, tx, ty, 4),
+                        hcy: tile_u8(ws, tx, ty, 5),
+                    },
+                )
+            }
+        }
+    }
+    val out: list<Detection> = list()
+    val taken: list<bool> = list()
+    for _i in 0..list_len(peaks) { list_push(taken, false) }
+    for _round in 0..4 {
+        var best_i = -1
+        var best_score = -1
+        for i in 0..list_len(peaks) {
+            if !list_get(taken, i) {
+                val p = list_get(peaks, i)
+                if p.skin + p.edge > best_score {
+                    best_score = p.skin + p.edge
+                    best_i = i
+                }
+            }
+        }
+        if best_i < 0 {
+            break
+        }
+        val top = list_get(peaks, best_i)
+        list_set(taken, best_i, true)
+        for j in 0..list_len(peaks) {
+            val q = list_get(peaks, j)
+            if fabs_val(to_f64(q.hcx - top.hcx)) <= 6.0
+                && fabs_val(to_f64(q.hcy - top.hcy)) <= 8.0 {
+                list_set(taken, j, true)
+            }
+        }
+        when refine_head_box(ws, top, sal_t) {
+            some(det) => list_push(out, det),
+            none => {},
+        }
+    }
+    return out
+}
+
+def extract_silhouette_blobs(ws: VisionWorkspace, sens: f64) -> list<Detection> effect ffi, alloc {
+    val thresh = (116.0 - sens * 70.0) to i64
+    val active: list<bool> = list()
+    val visited: list<bool> = list()
+    for ty in 0..9 {
+        for tx in 0..16 {
+            val peak = tile_u8(ws, tx, ty, 3)
+            val edge = tile_u8(ws, tx, ty, 1)
+            list_push(active, peak >= thresh && edge >= 6)
+            list_push(visited, false)
+        }
+    }
+    val out: list<Detection> = list()
+    for start in 0..144 {
+        if list_get(active, start) && !list_get(visited, start) {
+            val q: list<i64> = list(start)
+            list_set(visited, start, true)
+            var min_tx = start % 16
+            var max_tx = min_tx
+            var min_ty = start / 16
+            var max_ty = min_ty
+            var cnt = 0
+            while list_len(q) > 0 {
+                val cur = list_pop(q)
+                val cx = cur % 16
+                val cy = cur / 16
+                if cx < min_tx {
+                    min_tx = cx
+                }
+                if cx > max_tx {
+                    max_tx = cx
+                }
+                if cy < min_ty {
+                    min_ty = cy
+                }
+                if cy > max_ty {
+                    max_ty = cy
+                }
+                cnt = cnt + 1
+                val dirs = list(-1, 1, -16, 16)
+                for di in 0..4 {
+                    val d = list_get(dirs, di)
+                    val nb = cur + d
+                    val ok_x = if d == -1 {
+                        cx > 0
+                    } else if d == 1 {
+                        cx < 15
+                    } else {
+                        true
+                    }
+                    if ok_x && nb >= 0 && nb < 144 {
+                        if list_get(active, nb) && !list_get(visited, nb) {
+                            list_set(visited, nb, true)
+                            list_push(q, nb)
+                        }
+                    }
+                }
+            }
+            if cnt >= 2 && cnt <= 72 {
+                val nw = clamp_unit(to_f64(max_tx - min_tx + 1) / 16.0, 0.08, 0.56)
+                val nh = clamp_unit(to_f64(max_ty - min_ty + 1) / 9.0, 0.16, 0.90)
+                val asp = nh / fmax_val(0.05, nw)
+                if asp >= 1.25 && asp <= 4.2 {
+                    val nx = (to_f64(min_tx + max_tx + 1) * 0.5) / 16.0
+                    val ny = (to_f64(min_ty + max_ty + 1) * 0.5) / 9.0
+                    val sc = clamp_unit(0.42 + to_f64(cnt) * 0.02, 0.42, 0.68)
+                    list_push(
+                        out,
+                        Detection {
+                            nx: nx,
+                            ny: ny,
+                            nw: nw,
+                            nh: nh,
+                            score: sc,
+                            is_human: true,
+                            head_nx: -1.0,
+                        },
+                    )
+                }
+            }
+        }
+    }
+    return out
+}
+
+def suppress_and_attach_embeddings(
+    ws: VisionWorkspace,
+    cands: list<Detection>,
+) -> list<Detection> effect ffi, alloc {
+    val kept: list<Detection> = list()
+    val used: list<bool> = list()
+    for _i in 0..list_len(cands) { list_push(used, false) }
+    for _pass in 0..6 {
+        var best_i = -1
+        var best_s = -1.0
+        for i in 0..list_len(cands) {
+            if !list_get(used, i) {
+                val c = list_get(cands, i)
+                if c.score > best_s {
+                    best_s = c.score
+                    best_i = i
+                }
+            }
+        }
+        if best_i < 0 {
+            break
+        }
+        list_set(used, best_i, true)
+        val top = list_get(cands, best_i)
+        val emb = compute_box_embedding(ws, top.nx, top.ny, top.nw, top.nh)
+        list_push(
+            kept,
+            Detection {
+                nx: top.nx,
+                ny: top.ny,
+                nw: top.nw,
+                nh: top.nh,
+                score: top.score,
+                is_human: top.is_human,
+                is_neural: top.is_neural,
+                head_nx: top.head_nx,
+                head_ny: top.head_ny,
+                com_nx: top.com_nx,
+                com_ny: top.com_ny,
+                sim_slot: top.sim_slot,
+                embedding: emb,
+                kp_xs: top.kp_xs,
+                kp_ys: top.kp_ys,
+            },
+        )
+        for j in 0..list_len(cands) {
+            if !list_get(used, j) {
+                val o = list_get(cands, j)
+                val iou = bbox_iou_norm(top, o)
+                val distinct_heads = top.head_nx >= 0.0
+                    && o.head_nx >= 0.0
+                    && fabs_val(top.head_nx - o.head_nx) >= 0.060
+                val iou_lim = if distinct_heads { 0.46 } else { 0.28 }
+                val arm_span = !distinct_heads
+                    && fabs_val(top.nx - o.nx) < top.nw * 0.88
+                    && fabs_val(top.ny - o.ny) < top.nh * 0.58
+                    && o.nw * o.nh < top.nw * top.nh * 0.72
+                if iou > iou_lim || arm_span {
+                    list_set(used, j, true)
+                }
+            }
+        }
+    }
+    return kept
 }
 
 def merge_detection(existing: list<Detection>, cand: Detection) -> list<Detection> effect alloc {
@@ -379,10 +941,7 @@ def merge_detection(existing: list<Detection>, cand: Detection) -> list<Detectio
             val nw = clamp_unit(if span_x > d.nw { span_x } else { d.nw }, 0.08, 0.24)
             val nh = clamp_unit(if span_y > d.nh { span_y } else { d.nh }, 0.10, 0.28)
             val best_s = if cand.score > d.score { cand.score } else { d.score }
-            list_push(
-                merged,
-                Detection { nx: nx, ny: ny, nw: nw, nh: nh, score: best_s, sim_slot: -1 },
-            )
+            list_push(merged, Detection { nx: nx, ny: ny, nw: nw, nh: nh, score: best_s })
             combined = true
         } else {
             list_push(merged, d)
@@ -394,33 +953,139 @@ def merge_detection(existing: list<Detection>, cand: Detection) -> list<Detectio
     return merged
 }
 
-/// Extract clustered detections from `sal_cell` given sensitivity in `[0.0, 1.0]`.
+/// Extract clustered detections in `Person`, `Motion`, `SalientColor`, or `Hybrid` mode.
 pub def extract_detections(
     ws: VisionWorkspace,
+    mode: DetectMode,
     sensitivity: f64,
 ) -> list<Detection> effect ffi, alloc {
+    val is_person = when mode {
+        DetectMode.Person => true,
+        _ => false,
+    }
+    if is_person {
+        val cands = collect_head_peaks(ws, sensitivity)
+        val blobs = extract_silhouette_blobs(ws, sensitivity)
+        for i in 0..list_len(blobs) {
+            list_push(cands, list_get(blobs, i))
+        }
+        return suppress_and_attach_embeddings(ws, cands)
+    }
     val thresh = (138.0 - sensitivity * 96.0) to i64
     var out: list<Detection> = list()
-    for ty in 0..6 {
-        for tx in 0..8 {
-            when cluster_tile(ws, tx, ty, thresh) {
-                some(det) => {
-                    out = merge_detection(out, det)
-                },
-                none => {},
+    for ty in 0..9 {
+        for tx in 0..16 {
+            val peak = tile_u8(ws, tx, ty, 3)
+            if peak >= thresh {
+                val cx = (to_f64(tile_u8(ws, tx, ty, 4)) + 0.5) / to_f64(GRID_W)
+                val cy = (to_f64(tile_u8(ws, tx, ty, 5)) + 0.5) / to_f64(GRID_H)
+                val sc = clamp_unit(to_f64(peak) / 255.0, 0.25, 1.0)
+                out = merge_detection(
+                    out,
+                    Detection { nx: cx, ny: cy, nw: 0.11, nh: 0.14, score: sc },
+                )
+            }
+        }
+    }
+    return suppress_and_attach_embeddings(ws, out)
+}
+
+def read_one_neural_det(
+    ws: VisionWorkspace,
+    idx: i64,
+    thresh: f64,
+) -> option<Detection> effect ffi, alloc {
+    val base = 4 + idx * 44
+    val sc = to_f64(out_i64(ws.nn_cell, base + 4)) / 10000.0
+    if sc < thresh {
+        return none
+    }
+    val nx = clamp_unit(to_f64(out_i64(ws.nn_cell, base)) / 10000.0, 0.01, 0.99)
+    val ny = clamp_unit(to_f64(out_i64(ws.nn_cell, base + 1)) / 10000.0, 0.01, 0.99)
+    val nw = clamp_unit(to_f64(out_i64(ws.nn_cell, base + 2)) / 10000.0, 0.03, 1.0)
+    val nh = clamp_unit(to_f64(out_i64(ws.nn_cell, base + 3)) / 10000.0, 0.05, 1.0)
+    val head_nx = clamp_unit(to_f64(out_i64(ws.nn_cell, base + 5)) / 10000.0, 0.01, 0.99)
+    val head_ny = clamp_unit(to_f64(out_i64(ws.nn_cell, base + 6)) / 10000.0, 0.01, 0.99)
+    val com_nx = clamp_unit(to_f64(out_i64(ws.nn_cell, base + 7)) / 10000.0, 0.01, 0.99)
+    val com_ny = clamp_unit(to_f64(out_i64(ws.nn_cell, base + 8)) / 10000.0, 0.01, 0.99)
+    val kxs: list<f64> = list()
+    val kys: list<f64> = list()
+    for k in 0..17 {
+        val raw_kx = out_i64(ws.nn_cell, base + 9 + k * 2)
+        val raw_ky = out_i64(ws.nn_cell, base + 10 + k * 2)
+        if raw_kx >= 0 && raw_ky >= 0 {
+            list_push(kxs, clamp_unit(to_f64(raw_kx) / 10000.0, 0.0, 1.0))
+            list_push(kys, clamp_unit(to_f64(raw_ky) / 10000.0, 0.0, 1.0))
+        } else {
+            list_push(kxs, -1.0)
+            list_push(kys, -1.0)
+        }
+    }
+    val emb = compute_box_embedding(ws, nx, ny, nw, nh)
+    return some(
+        Detection {
+            nx: nx,
+            ny: ny,
+            nw: nw,
+            nh: nh,
+            score: sc,
+            is_human: true,
+            is_neural: true,
+            head_nx: head_nx,
+            head_ny: head_ny,
+            com_nx: com_nx,
+            com_ny: com_ny,
+            sim_slot: -1,
+            embedding: emb,
+            kp_xs: kxs,
+            kp_ys: kys,
+        },
+    )
+}
+
+def det_overlaps_any(cand: &Detection, list_ref: &list<Detection>, lim: f64) -> bool effect alloc {
+    for i in 0..list_len(list_ref) {
+        val other = list_get(list_ref, i)
+        if bbox_iou_norm(cand.clone(), other) >= lim {
+            return true
+        }
+    }
+    return false
+}
+
+/// Read ONNX pose human detections from `ws.nn_cell` and optionally fuse non-overlapping salient targets in `Hybrid` mode.
+pub def extract_neural_detections(
+    ws: VisionWorkspace,
+    cfg: VisionConfig,
+) -> list<Detection> effect ffi, alloc {
+    val raw_cnt = clamp_int(out_i64(ws.nn_cell, 0), 0, 8)
+    val thresh = clamp_unit(0.62 - cfg.sensitivity * 0.36, 0.25, 0.62)
+    val out: list<Detection> = list()
+    for i in 0..raw_cnt {
+        when read_one_neural_det(ws, i, thresh) {
+            some(d) => list_push(out, d),
+            none => {},
+        }
+    }
+    val is_hybrid = when cfg.mode {
+        DetectMode.Hybrid => true,
+        _ => false,
+    }
+    if is_hybrid && list_len(out) < 8 {
+        val hues = extract_detections(ws, DetectMode.Hybrid, cfg.sensitivity)
+        for j in 0..list_len(hues) {
+            if list_len(out) < 8 {
+                val h = list_get(hues, j)
+                if !det_overlaps_any(&h, &out, 0.25) {
+                    list_push(out, h)
+                }
             }
         }
     }
     return out
 }
 
-def det_distance(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
-    val dx = ax - bx
-    val dy = ay - by
-    return sqrt(dx * dx + dy * dy)
-}
-
-/// Link detections in synthetic mode to active `SimBogey` slot indices for crisp takedowns.
+/// Link detections in synthetic mode to active `SimBogey` slot indices.
 pub def attach_sim_slots(
     dets: list<Detection>,
     bogeys: list<SimBogey>,
@@ -433,7 +1098,7 @@ pub def attach_sim_slots(
         var best_dist = 0.22
         for j in 0..list_len(bogeys) {
             val b = list_get(bogeys, j)
-            if b.alive {
+            if b.alive && b.archetype != 9 {
                 val bx = if mirror { 1.0 - b.nx } else { b.nx }
                 val dist = det_distance(d.nx, d.ny, bx, b.ny)
                 if dist < best_dist {
@@ -450,7 +1115,16 @@ pub def attach_sim_slots(
                 nw: d.nw,
                 nh: d.nh,
                 score: d.score,
+                is_human: d.is_human,
+                is_neural: d.is_neural,
+                head_nx: d.head_nx,
+                head_ny: d.head_ny,
+                com_nx: d.com_nx,
+                com_ny: d.com_ny,
                 sim_slot: best_slot,
+                embedding: d.embedding,
+                kp_xs: d.kp_xs,
+                kp_ys: d.kp_ys,
             },
         )
     }
@@ -471,6 +1145,429 @@ def is_engaging_status(st: TargetStatus) -> bool {
     }
 }
 
+def blend_embeddings(a: list<f64>, b: list<f64>) -> list<f64> effect alloc {
+    val n = list_len(a)
+    if n == 0 || n != list_len(b) {
+        return if list_len(b) > 0 { b } else { a }
+    }
+    val raw: list<f64> = list()
+    var sq = 0.0
+    for i in 0..n {
+        val v = list_get(a, i) * 0.88 + list_get(b, i) * 0.12
+        list_push(raw, v)
+        sq = sq + v * v
+    }
+    val norm = if sq > 0.00001 { sqrt(sq) } else { 1.0 }
+    val out: list<f64> = list()
+    for i in 0..n {
+        list_push(out, list_get(raw, i) / norm)
+    }
+    return out
+}
+
+def append_trail_point(
+    xs: list<f64>,
+    ys: list<f64>,
+    nx: f64,
+    ny: f64,
+) -> (list<f64>, list<f64>) effect alloc {
+    val n = list_len(xs)
+    if n > 0 {
+        val lx = list_get(xs, n - 1)
+        val ly = list_get(ys, n - 1)
+        if det_distance(lx, ly, nx, ny) < 0.008 {
+            return (xs, ys)
+        }
+    }
+    val start = if n >= MAX_TRAIL_POINTS { n - (MAX_TRAIL_POINTS - 1) } else { 0 }
+    val ox: list<f64> = list()
+    val oy: list<f64> = list()
+    for i in start..n {
+        list_push(ox, list_get(xs, i))
+        list_push(oy, list_get(ys, i))
+    }
+    list_push(ox, nx)
+    list_push(oy, ny)
+    return (ox, oy)
+}
+
+def update_matched_track(
+    t: TrackedTarget,
+    det: Detection,
+    cfg: VisionConfig,
+) -> (TrackedTarget, f64, f64) effect alloc {
+    val safe_dt = if cfg.dt > 0.004 { cfg.dt } else { 0.016 }
+    val pred_x = clamp_unit(t.nx + t.vx * safe_dt, 0.03, 0.97)
+    val pred_y = clamp_unit(t.ny + t.vy * safe_dt, 0.05, 0.95)
+    val innov_px = det_distance(pred_x * 640.0, pred_y * 360.0, det.nx * 640.0, det.ny * 360.0)
+    val iou = bbox_iou(t.nx, t.ny, t.nw, t.nh, det.nx, det.ny, det.nw, det.nh)
+    val (raw_aim_x, raw_aim_y) = resolve_aimpoint(&det, cfg.aim_zone)
+    val move_d = det_distance(t.aim_nx, t.aim_ny, raw_aim_x, raw_aim_y)
+    val raw_vx = clamp_unit((raw_aim_x - t.aim_nx) / safe_dt, -1.6, 1.6)
+    val raw_vy = clamp_unit((raw_aim_y - t.aim_ny) / safe_dt, -1.6, 1.6)
+    val clipped = det.nw < t.nw * 0.85
+    val alpha = if move_d < 0.005 { 0.48 } else { 0.84 }
+    val beta = if move_d < 0.005 { 0.20 } else { 0.44 }
+    val vx = if clipped {
+        t.vx * 0.92
+    } else if move_d < 0.005 {
+        t.vx * 0.55
+    } else {
+        t.vx * (1.0 - beta) + raw_vx * beta
+    }
+    val vy = if move_d < 0.005 { t.vy * 0.55 } else { t.vy * (1.0 - beta) + raw_vy * beta }
+    val nx = if move_d < 0.005 { t.nx * 0.65 + det.nx * 0.35 } else { t.nx * 0.25 + det.nx * 0.75 }
+    val ny = if move_d < 0.005 { t.ny * 0.65 + det.ny * 0.35 } else { t.ny * 0.25 + det.ny * 0.75 }
+    val aim_nx = clamp_unit(t.aim_nx * (1.0 - alpha) + raw_aim_x * alpha, 0.02, 0.98)
+    val aim_ny = clamp_unit(t.aim_ny * (1.0 - alpha) + raw_aim_y * alpha, 0.02, 0.98)
+    val slot = if det.sim_slot >= 0 { det.sim_slot } else { t.sim_slot }
+    val next_emb = if !t.occluded && iou > 0.22 {
+        blend_embeddings(t.embedding, det.embedding)
+    } else {
+        t.embedding
+    }
+    val next_kxs = if list_len(det.kp_xs) == 17 { det.kp_xs } else { t.kp_xs }
+    val next_kys = if list_len(det.kp_ys) == 17 { det.kp_ys } else { t.kp_ys }
+    val (txs, tys) = append_trail_point(t.trail_xs, t.trail_ys, aim_nx, aim_ny)
+    val upd = TrackedTarget {
+        id: t.id,
+        status: t.status,
+        nx: nx,
+        ny: ny,
+        nw: if clipped { t.nw } else { t.nw * 0.70 + det.nw * 0.30 },
+        nh: t.nh * 0.70 + det.nh * 0.30,
+        vx: vx,
+        vy: vy,
+        aim_nx: aim_nx,
+        aim_ny: aim_ny,
+        lead_nx: clamp_unit(aim_nx + vx * 0.20, 0.03, 0.97),
+        lead_ny: clamp_unit(aim_ny + vy * 0.20, 0.04, 0.96),
+        confidence: clamp_unit(t.confidence * 0.68 + det.score * 0.36, 0.30, 1.0),
+        lock_progress: t.lock_progress,
+        engage_timer: t.engage_timer,
+        neutralize_timer: t.neutralize_timer,
+        missed: 0,
+        hits: t.hits + 1,
+        is_human: t.is_human || det.is_human,
+        is_neural: t.is_neural || det.is_neural,
+        occluded: false,
+        reid_count: t.reid_count,
+        sim_slot: slot,
+        embedding: next_emb,
+        trail_xs: txs,
+        trail_ys: tys,
+        kp_xs: next_kxs,
+        kp_ys: next_kys,
+    }
+    return (upd, innov_px, iou)
+}
+
+def propagate_missed_track(t: TrackedTarget, dt: f64) -> TrackedTarget {
+    val damp = if t.missed < 20 { 0.99 } else { 0.86 }
+    val vx = t.vx * damp
+    val vy = t.vy * damp
+    val nx = clamp_unit(t.nx + vx * dt, 0.04, 0.96)
+    val ny = clamp_unit(t.ny + vy * dt, 0.06, 0.94)
+    val aim_nx = clamp_unit(t.aim_nx + vx * dt, 0.03, 0.97)
+    val aim_ny = clamp_unit(t.aim_ny + vy * dt, 0.04, 0.96)
+    val next_missed = t.missed + 1
+    return TrackedTarget {
+        id: t.id,
+        status: t.status,
+        nx: nx,
+        ny: ny,
+        nw: t.nw,
+        nh: t.nh,
+        vx: vx,
+        vy: vy,
+        aim_nx: aim_nx,
+        aim_ny: aim_ny,
+        lead_nx: clamp_unit(aim_nx + vx * 0.18, 0.03, 0.97),
+        lead_ny: clamp_unit(aim_ny + vy * 0.18, 0.04, 0.96),
+        confidence: clamp_unit(t.confidence * 0.96, 0.15, 1.0),
+        lock_progress: t.lock_progress,
+        engage_timer: t.engage_timer,
+        neutralize_timer: t.neutralize_timer,
+        missed: next_missed,
+        hits: t.hits,
+        is_human: t.is_human,
+        is_neural: t.is_neural,
+        occluded: next_missed >= 2,
+        reid_count: t.reid_count,
+        sim_slot: t.sim_slot,
+        embedding: t.embedding,
+        trail_xs: t.trail_xs,
+        trail_ys: t.trail_ys,
+        kp_xs: t.kp_xs,
+        kp_ys: t.kp_ys,
+    }
+}
+
+def prune_reid_gallery(
+    gallery: list<ReIdEntry>,
+    now_s: f64,
+) -> (list<ReIdEntry>, i64) effect alloc {
+    val kept: list<ReIdEntry> = list()
+    var evicted = 0
+    for i in 0..list_len(gallery) {
+        val g = list_get(gallery, i)
+        if now_s - g.saved_at <= REID_TTL_SECS {
+            list_push(kept, g)
+        } else {
+            evicted = evicted + 1
+        }
+    }
+    if list_len(kept) <= MAX_REID_GALLERY {
+        return (kept, evicted)
+    }
+    val trimmed: list<ReIdEntry> = list()
+    val drop = list_len(kept) - MAX_REID_GALLERY
+    for i in drop..list_len(kept) {
+        list_push(trimmed, list_get(kept, i))
+    }
+    return (trimmed, evicted + drop)
+}
+
+def archive_to_reid_gallery(
+    gallery: list<ReIdEntry>,
+    t: TrackedTarget,
+    now_s: f64,
+) -> (list<ReIdEntry>, i64) effect alloc {
+    if t.hits < 4 || list_len(t.embedding) == 0 {
+        return (gallery, 0)
+    }
+    val next: list<ReIdEntry> = list()
+    for i in 0..list_len(gallery) {
+        val g = list_get(gallery, i)
+        if g.id != t.id {
+            list_push(next, g)
+        }
+    }
+    list_push(
+        next,
+        ReIdEntry {
+            id: t.id,
+            is_human: t.is_human,
+            embedding: t.embedding,
+            nw: t.nw,
+            nh: t.nh,
+            saved_at: now_s,
+            hits: t.hits,
+        },
+    )
+    return prune_reid_gallery(next, now_s)
+}
+
+def pop_best_reid_match(
+    gallery: list<ReIdEntry>,
+    det: Detection,
+    active_tracks: list<TrackedTarget>,
+) -> (option<ReIdEntry>, f64, list<ReIdEntry>) effect alloc {
+    var best_idx = -1
+    var best_sim = 0.72
+    for i in 0..list_len(gallery) {
+        val g = list_get(gallery, i)
+        var already_active = false
+        for k in 0..list_len(active_tracks) {
+            if list_get(active_tracks, k).id == g.id {
+                already_active = true
+            }
+        }
+        if !already_active && g.is_human == det.is_human {
+            val sim = cosine_similarity(g.embedding, det.embedding)
+            if sim > best_sim {
+                best_sim = sim
+                best_idx = i
+            }
+        }
+    }
+    if best_idx < 0 {
+        return (none, 0.0, gallery)
+    }
+    val winner = list_get(gallery, best_idx)
+    val rest: list<ReIdEntry> = list()
+    for i in 0..list_len(gallery) {
+        if i != best_idx {
+            list_push(rest, list_get(gallery, i))
+        }
+    }
+    return (some(winner), best_sim, rest)
+}
+
+def best_valid_pair(
+    tracks: list<TrackedTarget>,
+    dets: list<Detection>,
+    trk_used: list<bool>,
+    det_used: list<bool>,
+    dt: f64,
+) -> AssocMatch effect alloc {
+    var best = AssocMatch {}
+    for i in 0..list_len(tracks) {
+        val t = list_get(tracks, i)
+        if !list_get(trk_used, i) && !is_finished_status(t.status) {
+            val pred_x = clamp_unit(t.nx + t.vx * dt, 0.03, 0.97)
+            val pred_y = clamp_unit(t.ny + t.vy * dt, 0.05, 0.95)
+            val gate = clamp_unit(0.22 + to_f64(t.missed) * 0.006, 0.22, 0.38)
+            for j in 0..list_len(dets) {
+                if !list_get(det_used, j) {
+                    val d = list_get(dets, j)
+                    val dist = det_distance(pred_x, pred_y, d.nx, d.ny)
+                    val iou = bbox_iou(pred_x, pred_y, t.nw, t.nh, d.nx, d.ny, d.nw, d.nh)
+                    val sim = cosine_similarity(t.embedding, d.embedding)
+                    val occl_ok = !(
+                        t.occluded && t.missed >= 3 && (sim < 0.18 || (sim < 0.45 && dist > 0.22))
+                    )
+                    if (dist < gate || iou > 0.15) && occl_ok {
+                        val cost = dist * 1.4 + (1.0 - iou) * 0.7 + (1.0 - sim) * 1.1
+                        if cost < best.cost {
+                            best = AssocMatch { track_idx: i, det_idx: j, cost: cost }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return best
+}
+
+def near_coasting_track(tracks: list<TrackedTarget>, d: Detection, dt: f64) -> bool effect alloc {
+    for i in 0..list_len(tracks) {
+        val t = list_get(tracks, i)
+        if !is_finished_status(t.status) && t.missed <= 24 {
+            val dist = det_distance(t.nx + t.vx * dt, t.ny + t.vy * dt, d.nx, d.ny)
+            if dist < 0.20 && cosine_similarity(t.embedding, d.embedding) >= 0.18 {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+def update_tentative_pool(
+    tentative: list<TentativeTrack>,
+    dets: list<Detection>,
+    det_used: list<bool>,
+    active_tracks: list<TrackedTarget>,
+    dt: f64,
+) -> (list<TentativeTrack>, list<Detection>) effect alloc {
+    val next_tent: list<TentativeTrack> = list()
+    val promoted: list<Detection> = list()
+    for i in 0..list_len(tentative) {
+        val tt = list_get(tentative, i)
+        var best_j = -1
+        var best_d = 0.16
+        for j in 0..list_len(dets) {
+            if !list_get(det_used, j) {
+                val d = list_get(dets, j)
+                val dist = det_distance(tt.nx + tt.vx * dt, tt.ny + tt.vy * dt, d.nx, d.ny)
+                if dist < best_d {
+                    best_d = dist
+                    best_j = j
+                }
+            }
+        }
+        if best_j >= 0 {
+            list_set(det_used, best_j, true)
+            val d = list_get(dets, best_j)
+            val need_hits = if d.is_neural && d.score >= 0.50 {
+                2
+            } else if d.is_human && d.score >= 0.60 {
+                2
+            } else {
+                3
+            }
+            if tt.hits + 1 >= need_hits {
+                if !near_coasting_track(active_tracks, d, dt) {
+                    list_push(promoted, d)
+                }
+            } else {
+                val sd = if dt > 0.004 { dt } else { 0.033 }
+                list_push(
+                    next_tent,
+                    TentativeTrack {
+                        nx: d.nx,
+                        ny: d.ny,
+                        nw: d.nw,
+                        nh: d.nh,
+                        vx: (d.nx - tt.nx) / sd,
+                        vy: (d.ny - tt.ny) / sd,
+                        score: d.score,
+                        hits: tt.hits + 1,
+                        missed: 0,
+                        is_human: d.is_human,
+                        is_neural: d.is_neural,
+                        head_nx: d.head_nx,
+                        head_ny: d.head_ny,
+                        com_nx: d.com_nx,
+                        com_ny: d.com_ny,
+                        sim_slot: d.sim_slot,
+                        embedding: d.embedding,
+                        kp_xs: d.kp_xs,
+                        kp_ys: d.kp_ys,
+                    },
+                )
+            }
+        } else if tt.missed < 2 {
+            list_push(
+                next_tent,
+                TentativeTrack {
+                    nx: tt.nx,
+                    ny: tt.ny,
+                    nw: tt.nw,
+                    nh: tt.nh,
+                    vx: tt.vx,
+                    vy: tt.vy,
+                    score: tt.score,
+                    hits: tt.hits,
+                    missed: tt.missed + 1,
+                    is_human: tt.is_human,
+                    is_neural: tt.is_neural,
+                    head_nx: tt.head_nx,
+                    head_ny: tt.head_ny,
+                    com_nx: tt.com_nx,
+                    com_ny: tt.com_ny,
+                    sim_slot: tt.sim_slot,
+                    embedding: tt.embedding,
+                    kp_xs: tt.kp_xs,
+                    kp_ys: tt.kp_ys,
+                },
+            )
+        }
+    }
+    for j in 0..list_len(dets) {
+        if !list_get(det_used, j) && list_len(next_tent) < MAX_TENTATIVE_TRACKS {
+            val d = list_get(dets, j)
+            if !near_coasting_track(active_tracks, d, dt) {
+                if d.is_neural && d.score >= 0.68 {
+                    list_push(promoted, d)
+                } else {
+                    list_push(
+                        next_tent,
+                        TentativeTrack {
+                            nx: d.nx,
+                            ny: d.ny,
+                            nw: d.nw,
+                            nh: d.nh,
+                            score: d.score,
+                            is_human: d.is_human,
+                            is_neural: d.is_neural,
+                            head_nx: d.head_nx,
+                            head_ny: d.head_ny,
+                            com_nx: d.com_nx,
+                            com_ny: d.com_ny,
+                            sim_slot: d.sim_slot,
+                            embedding: d.embedding,
+                            kp_xs: d.kp_xs,
+                            kp_ys: d.kp_ys,
+                        },
+                    )
+                }
+            }
+        }
+    }
+    return (next_tent, promoted)
+}
+
 def advance_target_status(
     t: TrackedTarget,
     is_primary: bool,
@@ -488,6 +1585,8 @@ def advance_target_status(
                 nh: t.nh,
                 vx: t.vx,
                 vy: t.vy,
+                aim_nx: t.aim_nx,
+                aim_ny: t.aim_ny,
                 lead_nx: t.lead_nx,
                 lead_ny: t.lead_ny,
                 confidence: t.confidence,
@@ -495,7 +1594,17 @@ def advance_target_status(
                 engage_timer: t.engage_timer,
                 neutralize_timer: t.neutralize_timer + dt,
                 missed: 0,
+                hits: t.hits,
+                is_human: t.is_human,
+                is_neural: t.is_neural,
+                occluded: false,
+                reid_count: t.reid_count,
                 sim_slot: t.sim_slot,
+                embedding: t.embedding,
+                trail_xs: t.trail_xs,
+                trail_ys: t.trail_ys,
+                kp_xs: t.kp_xs,
+                kp_ys: t.kp_ys,
             },
             -1,
             false,
@@ -503,61 +1612,45 @@ def advance_target_status(
     }
     if is_engaging_status(t.status) {
         val next_et = t.engage_timer + dt
-        if next_et >= 0.42 {
-            return (
-                TrackedTarget {
-                    id: t.id,
-                    status: TargetStatus.Neutralized,
-                    nx: t.nx,
-                    ny: t.ny,
-                    nw: t.nw,
-                    nh: t.nh,
-                    vx: 0.0,
-                    vy: 0.0,
-                    lead_nx: t.nx,
-                    lead_ny: t.ny,
-                    confidence: 1.0,
-                    lock_progress: 1.0,
-                    engage_timer: next_et,
-                    neutralize_timer: 0.0,
-                    missed: 0,
-                    sim_slot: t.sim_slot,
-                },
-                t.sim_slot,
-                true,
-            )
-        }
+        val fin = next_et >= 0.42
         return (
             TrackedTarget {
                 id: t.id,
-                status: TargetStatus.Engaging,
+                status: if fin { TargetStatus.Neutralized } else { TargetStatus.Engaging },
                 nx: t.nx,
                 ny: t.ny,
                 nw: t.nw,
                 nh: t.nh,
-                vx: t.vx,
-                vy: t.vy,
-                lead_nx: t.lead_nx,
-                lead_ny: t.lead_ny,
-                confidence: t.confidence,
+                vx: if fin { 0.0 } else { t.vx },
+                vy: if fin { 0.0 } else { t.vy },
+                aim_nx: t.aim_nx,
+                aim_ny: t.aim_ny,
+                lead_nx: if fin { t.aim_nx } else { t.lead_nx },
+                lead_ny: if fin { t.aim_ny } else { t.lead_ny },
+                confidence: if fin { 1.0 } else { t.confidence },
                 lock_progress: 1.0,
                 engage_timer: next_et,
                 neutralize_timer: 0.0,
-                missed: t.missed,
+                missed: if fin { 0 } else { t.missed },
+                hits: t.hits,
+                is_human: t.is_human,
+                is_neural: t.is_neural,
+                occluded: if fin { false } else { t.occluded },
+                reid_count: t.reid_count,
                 sim_slot: t.sim_slot,
+                embedding: t.embedding,
+                trail_xs: t.trail_xs,
+                trail_ys: t.trail_ys,
+                kp_xs: t.kp_xs,
+                kp_ys: t.kp_ys,
             },
-            -1,
-            false,
+            if fin { t.sim_slot } else { -1 },
+            fin,
         )
     }
-
-    val lock_delta = if is_primary {
-        dt * (1.25 * cfg.lock_speed)
-    } else {
-        dt * 0.45 * cfg.lock_speed
-    }
-    val next_lock = clamp_unit(t.lock_progress + lock_delta, 0.0, 1.0)
-    val next_status = if is_primary && next_lock >= 1.0 {
+    val delta = if is_primary { dt * 1.25 * cfg.lock_speed } else { dt * 0.45 * cfg.lock_speed }
+    val next_lock = clamp_unit(t.lock_progress + delta, 0.0, 1.0)
+    val next_st = if is_primary && next_lock >= 1.0 {
         if cfg.auto_engage { TargetStatus.Engaging } else { TargetStatus.Locked }
     } else if next_lock >= 0.99 {
         TargetStatus.Locked
@@ -569,13 +1662,15 @@ def advance_target_status(
     return (
         TrackedTarget {
             id: t.id,
-            status: next_status,
+            status: next_st,
             nx: t.nx,
             ny: t.ny,
             nw: t.nw,
             nh: t.nh,
             vx: t.vx,
             vy: t.vy,
+            aim_nx: t.aim_nx,
+            aim_ny: t.aim_ny,
             lead_nx: t.lead_nx,
             lead_ny: t.lead_ny,
             confidence: t.confidence,
@@ -583,62 +1678,44 @@ def advance_target_status(
             engage_timer: 0.0,
             neutralize_timer: 0.0,
             missed: t.missed,
+            hits: t.hits,
+            is_human: t.is_human,
+            is_neural: t.is_neural,
+            occluded: t.occluded,
+            reid_count: t.reid_count,
             sim_slot: t.sim_slot,
+            embedding: t.embedding,
+            trail_xs: t.trail_xs,
+            trail_ys: t.trail_ys,
+            kp_xs: t.kp_xs,
+            kp_ys: t.kp_ys,
         },
         -1,
         false,
     )
 }
 
-def update_matched_track(t: TrackedTarget, det: Detection, dt: f64) -> TrackedTarget {
-    val safe_dt = if dt > 0.004 { dt } else { 0.016 }
-    val raw_vx = (det.nx - t.nx) / safe_dt
-    val raw_vy = (det.ny - t.ny) / safe_dt
-    val vx = t.vx * 0.58 + raw_vx * 0.42
-    val vy = t.vy * 0.58 + raw_vy * 0.42
-    val nx = t.nx * 0.45 + det.nx * 0.55
-    val ny = t.ny * 0.45 + det.ny * 0.55
-    val lead_x = clamp_unit(nx + vx * 0.22, 0.04, 0.96)
-    val lead_y = clamp_unit(ny + vy * 0.22, 0.06, 0.94)
-    val conf = clamp_unit(t.confidence * 0.70 + det.score * 0.40, 0.30, 1.0)
-    val slot = if det.sim_slot >= 0 { det.sim_slot } else { t.sim_slot }
-    return TrackedTarget {
-        id: t.id,
-        status: t.status,
-        nx: nx,
-        ny: ny,
-        nw: t.nw * 0.65 + det.nw * 0.35,
-        nh: t.nh * 0.65 + det.nh * 0.35,
-        vx: vx,
-        vy: vy,
-        lead_nx: lead_x,
-        lead_ny: lead_y,
-        confidence: conf,
-        lock_progress: t.lock_progress,
-        engage_timer: t.engage_timer,
-        neutralize_timer: t.neutralize_timer,
-        missed: 0,
-        sim_slot: slot,
-    }
-}
-
 def choose_primary_id(targets: list<TrackedTarget>, current_id: i64) -> i64 {
-    var has_cur = false
     for i in 0..list_len(targets) {
         val t = list_get(targets, i)
         if t.id == current_id && !is_finished_status(t.status) {
-            has_cur = true
+            return current_id
         }
-    }
-    if has_cur {
-        return current_id
     }
     var best_id = -1
     var best_score = -1.0
     for i in 0..list_len(targets) {
         val t = list_get(targets, i)
         if !is_finished_status(t.status) {
-            val s = t.lock_progress * 1.5 + t.confidence
+            val kind_bonus = if t.is_neural {
+                0.65
+            } else if t.is_human {
+                0.40
+            } else {
+                0.0
+            }
+            val center_bonus = 0.28 - det_distance(t.aim_nx, t.aim_ny, 0.5, 0.5) * 0.40
+            val s = t.lock_progress * 1.5 + t.confidence + kind_bonus + center_bonus
             if s > best_score {
                 best_score = s
                 best_id = t.id
@@ -668,6 +1745,7 @@ def trigger_bogey_hit(bogeys: list<SimBogey>, slot: i64) -> list<SimBogey> effec
                     alive: false,
                     hit_flash: 255,
                     respawn_timer: 1.6,
+                    archetype: b.archetype,
                 },
             )
         } else {
@@ -677,119 +1755,249 @@ def trigger_bogey_hit(bogeys: list<SimBogey>, slot: i64) -> list<SimBogey> effec
     return next
 }
 
-def propagate_missed_track(t: TrackedTarget, dt: f64) -> TrackedTarget {
-    return TrackedTarget {
-        id: t.id,
-        status: t.status,
-        nx: clamp_unit(t.nx + t.vx * dt, 0.05, 0.95),
-        ny: clamp_unit(t.ny + t.vy * dt, 0.08, 0.92),
-        nw: t.nw,
-        nh: t.nh,
-        vx: t.vx,
-        vy: t.vy,
-        lead_nx: t.lead_nx,
-        lead_ny: t.lead_ny,
-        confidence: clamp_unit(t.confidence * 0.92, 0.1, 1.0),
-        lock_progress: t.lock_progress,
-        engage_timer: t.engage_timer,
-        neutralize_timer: t.neutralize_timer,
-        missed: t.missed + 1,
-        sim_slot: t.sim_slot,
+def associate_tracks(
+    tracks: list<TrackedTarget>,
+    dets: list<Detection>,
+    stats: VisionStats,
+    bus: EventBus,
+    cfg: VisionConfig,
+) -> (list<TrackedTarget>, list<bool>, list<bool>, VisionStats, EventBus) effect alloc {
+    val n_trk = list_len(tracks)
+    val n_det = list_len(dets)
+    val trk_used: list<bool> = list()
+    val det_used: list<bool> = list()
+    for _i in 0..n_trk { list_push(trk_used, false) }
+    for _j in 0..n_det { list_push(det_used, false) }
+    val matched: list<TrackedTarget> = list()
+    var drift = stats.drift_px_ema
+    var iou_ema = stats.iou_ema
+    var st = stats
+    var occ_rec = st.occlusion_recoveries
+    var next_bus = bus.clone()
+    for _round in 0..n_trk {
+        val m = best_valid_pair(tracks, dets, trk_used, det_used, cfg.dt)
+        if m.track_idx < 0 {
+            break
+        }
+        list_set(trk_used, m.track_idx, true)
+        list_set(det_used, m.det_idx, true)
+        val old_t = list_get(tracks, m.track_idx)
+        val (upd_t, innov_px, iou) = update_matched_track(old_t, list_get(dets, m.det_idx), cfg)
+        drift = drift * 0.85 + innov_px * 0.15
+        iou_ema = iou_ema * 0.85 + iou * 0.15
+        if old_t.occluded && old_t.missed >= 3 {
+            occ_rec = occ_rec + 1
+            next_bus = event_bus_publish(
+                next_bus,
+                TrackEvent { kind: TrackEventKind.Recovered, track_id: upd_t.id, detail: "occl" },
+            )
+        }
+        list_push(matched, upd_t)
     }
+    val st_out = VisionStats {
+        active_count: st.active_count,
+        human_count: st.human_count,
+        primary_id: st.primary_id,
+        next_track_id: st.next_track_id,
+        neutralized_total: st.neutralized_total,
+        shots_fired: st.shots_fired,
+        motion_energy: st.motion_energy,
+        hit_flash_hud: st.hit_flash_hud,
+        occlusion_recoveries: occ_rec,
+        reid_recoveries: st.reid_recoveries,
+        id_switches: st.id_switches,
+        pruned_tracks_total: st.pruned_tracks_total,
+        evicted_reid_total: st.evicted_reid_total,
+        drift_px_ema: drift,
+        iou_ema: iou_ema,
+    }
+    return (matched, trk_used, det_used, st_out, next_bus)
 }
 
-def spawn_unmatched_tracks(
+def retain_unmatched_tracks(
+    tracks: list<TrackedTarget>,
+    trk_used: list<bool>,
+    out_trk: list<TrackedTarget>,
+    bus: EventBus,
+    dt: f64,
+) -> (list<TrackedTarget>, EventBus, i64) effect alloc {
+    val archived: list<TrackedTarget> = list()
+    var next_bus = bus.clone()
+    var pruned = 0
+    for i in 0..list_len(tracks) {
+        if !list_get(trk_used, i) {
+            val t = list_get(tracks, i)
+            if is_finished_status(t.status) {
+                if t.neutralize_timer < 1.1 {
+                    list_push(out_trk, t)
+                } else {
+                    pruned = pruned + 1
+                }
+            } else {
+                val max_miss = if t.hits >= 3 { MAX_OCCLUSION_FRAMES } else { 5 }
+                if t.missed < max_miss || is_engaging_status(t.status) {
+                    val prop = propagate_missed_track(t, dt)
+                    if !t.occluded && prop.occluded {
+                        next_bus = event_bus_publish(
+                            next_bus,
+                            TrackEvent {
+                                kind: TrackEventKind.Occluded,
+                                track_id: t.id,
+                                detail: "coast",
+                            },
+                        )
+                    }
+                    list_push(out_trk, prop)
+                } else {
+                    list_push(archived, t)
+                    pruned = pruned + 1
+                }
+            }
+        }
+    }
+    return (archived, next_bus, pruned)
+}
+
+def promote_and_reid_tracks(
+    promoted: list<Detection>,
     matched: list<TrackedTarget>,
-    dets: list<Detection>,
-    det_used: list<bool>,
-    start_id: i64,
-) -> (list<TrackedTarget>, i64) effect alloc {
-    var next_id = start_id
-    for j in 0..list_len(dets) {
-        if !list_get(det_used, j) && list_len(matched) < 6 {
-            val d = list_get(dets, j)
+    ctx_out: TrackerStepOut,
+    now_s: f64,
+    cfg: VisionConfig,
+) -> (list<ReIdEntry>, TaskSupervisor, EventBus, i64, i64) effect time, alloc {
+    var gallery = ctx_out.state.reid_gallery
+    var next_sup = ctx_out.supervisor
+    var next_bus = ctx_out.bus
+    var next_id = ctx_out.state.stats.next_track_id
+    var reid_rec = ctx_out.state.stats.reid_recoveries
+    val now_us = (now_s * 1000000.0) to i64
+    for p_idx in 0..list_len(promoted) {
+        if list_len(matched) < MAX_ACTIVE_TRACKS {
+            val d = list_get(promoted, p_idx)
+            val (aim_x, aim_y) = resolve_aimpoint(&d, cfg.aim_zone)
+            val (reid_opt, sim, gal_rem) = pop_best_reid_match(gallery, d, matched)
+            gallery = gal_rem
+            val (tid, rc) = when reid_opt {
+                some(entry) => {
+                    reid_rec = reid_rec + 1
+                    next_sup = task_supervisor_spawn(
+                        next_sup,
+                        entry.id,
+                        (sim * 1000.0) to i64,
+                        now_us,
+                    )
+                    next_bus = event_bus_publish(
+                        next_bus,
+                        TrackEvent {
+                            kind: TrackEventKind.ReIdentified,
+                            track_id: entry.id,
+                            detail: "reid",
+                        },
+                    )
+                    (entry.id, 1)
+                },
+                none => {
+                    val nid = next_id
+                    next_id = next_id + 1
+                    next_bus = event_bus_publish(
+                        next_bus,
+                        TrackEvent { kind: TrackEventKind.Acquired, track_id: nid, detail: "new" },
+                    )
+                    (nid, 0)
+                },
+            }
             list_push(
                 matched,
                 TrackedTarget {
-                    id: next_id,
-                    status: TargetStatus.Acquired,
+                    id: tid,
+                    status: TargetStatus.Tracking,
                     nx: d.nx,
                     ny: d.ny,
                     nw: d.nw,
                     nh: d.nh,
-                    lead_nx: d.nx,
-                    lead_ny: d.ny,
+                    aim_nx: aim_x,
+                    aim_ny: aim_y,
+                    lead_nx: aim_x,
+                    lead_ny: aim_y,
                     confidence: d.score,
+                    hits: 2,
+                    is_human: d.is_human,
+                    is_neural: d.is_neural,
+                    reid_count: rc,
                     sim_slot: d.sim_slot,
+                    embedding: d.embedding,
+                    trail_xs: list(aim_x),
+                    trail_ys: list(aim_y),
+                    kp_xs: d.kp_xs,
+                    kp_ys: d.kp_ys,
                 },
             )
-            next_id = next_id + 1
         }
     }
-    return (matched, next_id)
+    return (gallery, next_sup, next_bus, next_id, reid_rec)
 }
 
-def associate_detections(
-    tracks: list<TrackedTarget>,
-    dets: list<Detection>,
-    next_track_id: i64,
-    dt: f64,
-) -> (list<TrackedTarget>, i64) effect alloc {
-    val det_used: list<bool> = list()
-    for _i in 0..list_len(dets) {
-        list_push(det_used, false)
-    }
-    val matched: list<TrackedTarget> = list()
-    for i in 0..list_len(tracks) {
-        val t = list_get(tracks, i)
-        if is_finished_status(t.status) {
-            if t.neutralize_timer < 1.1 {
-                list_push(matched, t)
-            }
-        } else {
-            var best_idx = -1
-            var best_d = 0.24
-            for j in 0..list_len(dets) {
-                if !list_get(det_used, j) {
-                    val d = list_get(dets, j)
-                    val dist = det_distance(t.nx, t.ny, d.nx, d.ny)
-                    if dist < best_d {
-                        best_d = dist
-                        best_idx = j
-                    }
-                }
-            }
-            if best_idx >= 0 {
-                list_set(det_used, best_idx, true)
-                list_push(matched, update_matched_track(t, list_get(dets, best_idx), dt))
-            } else if t.missed < 6 || is_engaging_status(t.status) {
-                list_push(matched, propagate_missed_track(t, dt))
-            }
-        }
-    }
-    return spawn_unmatched_tracks(matched, dets, det_used, next_track_id)
-}
-
-/// Associate detections with `tracks`, advance lock/takedown states, and sync bogey neutralizations.
+/// Associate detections via global bipartite matching, maintain occlusion & Re-ID gallery, and step states.
 pub def step_tracker(
-    tracks: list<TrackedTarget>,
+    ctx: TrackerStepOut,
     dets: list<Detection>,
-    stats: VisionStats,
     cfg: VisionConfig,
-    bogeys: list<SimBogey>,
-) -> (list<TrackedTarget>, VisionStats, list<SimBogey>) effect alloc {
-    val (matched, next_id) = associate_detections(tracks, dets, stats.next_track_id, cfg.dt)
-    val primary = choose_primary_id(matched, stats.primary_id)
+) -> TrackerStepOut effect time, alloc {
+    val now_s = ctx.state.clock_s + cfg.dt
+    val (
+        matched,
+        trk_used,
+        det_used,
+        st_a,
+        bus_a,
+    ) = associate_tracks(ctx.state.tracks, dets, ctx.state.stats, ctx.bus, cfg)
+    var (gallery, evicted) = prune_reid_gallery(ctx.state.reid_gallery, now_s)
+    val (
+        arch_list,
+        bus_b,
+        pruned_inc,
+    ) = retain_unmatched_tracks(ctx.state.tracks, trk_used, matched, bus_a, cfg.dt)
+    for k in 0..list_len(arch_list) {
+        val (g2, ev2) = archive_to_reid_gallery(gallery, list_get(arch_list, k), now_s)
+        gallery = g2
+        evicted = evicted + ev2
+    }
+    val (
+        next_tent,
+        promoted,
+    ) = update_tentative_pool(ctx.state.tentative, dets, det_used, matched, cfg.dt)
+    val prep_ctx = TrackerStepOut {
+        state: TrackerState {
+            tracks: matched,
+            tentative: next_tent,
+            reid_gallery: gallery,
+            stats: st_a,
+            clock_s: now_s,
+        },
+        bogeys: ctx.bogeys,
+        supervisor: ctx.supervisor,
+        bus: bus_b,
+    }
+    val (
+        gal_f,
+        sup_f,
+        bus_c,
+        next_id,
+        reid_rec,
+    ) = promote_and_reid_tracks(promoted, matched, prep_ctx, now_s, cfg)
+    var mut_bus = bus_c
+    val primary = choose_primary_id(matched, st_a.primary_id)
     val advanced: list<TrackedTarget> = list()
-    var next_bogeys = bogeys
-    var neut_total = stats.neutralized_total
-    var shots = stats.shots_fired
-    var flash_hud = if stats.hit_flash_hud > cfg.dt * 1.8 {
-        stats.hit_flash_hud - cfg.dt * 1.8
+    var next_bogeys = ctx.bogeys
+    var neut_total = st_a.neutralized_total
+    var shots = st_a.shots_fired
+    var flash_hud = if st_a.hit_flash_hud > cfg.dt * 1.8 {
+        st_a.hit_flash_hud - cfg.dt * 1.8
     } else {
         0.0
     }
     var active = 0
+    var humans = 0
     for i in 0..list_len(matched) {
         val raw_t = list_get(matched, i)
         val (upd_t, hit_slot, fired_hit) = advance_target_status(raw_t, raw_t.id == primary, cfg)
@@ -798,33 +2006,60 @@ pub def step_tracker(
             shots = shots + 1
             flash_hud = 1.0
             next_bogeys = trigger_bogey_hit(next_bogeys, hit_slot)
+            mut_bus = event_bus_publish(
+                mut_bus,
+                TrackEvent { kind: TrackEventKind.Neutralized, track_id: upd_t.id, detail: "hit" },
+            )
         }
         if !is_finished_status(upd_t.status) {
             active = active + 1
+            if upd_t.is_human {
+                humans = humans + 1
+            }
         }
         list_push(advanced, upd_t)
     }
-
     val next_stats = VisionStats {
         active_count: active,
+        human_count: humans,
         primary_id: choose_primary_id(advanced, primary),
         next_track_id: next_id,
         neutralized_total: neut_total,
         shots_fired: shots,
-        motion_energy: stats.motion_energy,
+        motion_energy: st_a.motion_energy,
         hit_flash_hud: flash_hud,
+        occlusion_recoveries: st_a.occlusion_recoveries,
+        reid_recoveries: reid_rec,
+        id_switches: st_a.id_switches,
+        pruned_tracks_total: st_a.pruned_tracks_total + pruned_inc,
+        evicted_reid_total: st_a.evicted_reid_total + evicted,
+        drift_px_ema: st_a.drift_px_ema,
+        iou_ema: st_a.iou_ema,
     }
-    return (advanced, next_stats, next_bogeys)
+    return TrackerStepOut {
+        state: TrackerState {
+            tracks: advanced,
+            tentative: next_tent,
+            reid_gallery: gal_f,
+            stats: next_stats,
+            clock_s: now_s,
+        },
+        bogeys: next_bogeys,
+        supervisor: sup_f,
+        bus: mut_bus,
+    }
 }
 
 def coast_one_track(t: TrackedTarget, dt: f64) -> TrackedTarget {
     if is_finished_status(t.status) {
         return t
     }
-    val nx = clamp_unit(t.nx + t.vx * dt, 0.04, 0.96)
-    val ny = clamp_unit(t.ny + t.vy * dt, 0.06, 0.94)
-    val lead_x = clamp_unit(nx + t.vx * 0.22, 0.04, 0.96)
-    val lead_y = clamp_unit(ny + t.vy * 0.22, 0.06, 0.94)
+    val vx = t.vx * 0.96
+    val vy = t.vy * 0.96
+    val nx = clamp_unit(t.nx + vx * dt, 0.04, 0.96)
+    val ny = clamp_unit(t.ny + vy * dt, 0.06, 0.94)
+    val aim_nx = clamp_unit(t.aim_nx + vx * dt, 0.03, 0.97)
+    val aim_ny = clamp_unit(t.aim_ny + vy * dt, 0.04, 0.96)
     return TrackedTarget {
         id: t.id,
         status: t.status,
@@ -832,44 +2067,53 @@ def coast_one_track(t: TrackedTarget, dt: f64) -> TrackedTarget {
         ny: ny,
         nw: t.nw,
         nh: t.nh,
-        vx: t.vx,
-        vy: t.vy,
-        lead_nx: lead_x,
-        lead_ny: lead_y,
+        vx: vx,
+        vy: vy,
+        aim_nx: aim_nx,
+        aim_ny: aim_ny,
+        lead_nx: clamp_unit(aim_nx + vx * 0.20, 0.03, 0.97),
+        lead_ny: clamp_unit(aim_ny + vy * 0.20, 0.04, 0.96),
         confidence: t.confidence,
         lock_progress: t.lock_progress,
         engage_timer: t.engage_timer,
         neutralize_timer: t.neutralize_timer,
         missed: t.missed,
+        hits: t.hits,
+        is_human: t.is_human,
+        is_neural: t.is_neural,
+        occluded: t.occluded,
+        reid_count: t.reid_count,
         sim_slot: t.sim_slot,
+        embedding: t.embedding,
+        trail_xs: t.trail_xs,
+        trail_ys: t.trail_ys,
+        kp_xs: t.kp_xs,
+        kp_ys: t.kp_ys,
     }
 }
 
 /// Smoothly advance target kinematics and lock/engage timers between live camera frames.
-pub def coast_tracker(
-    tracks: list<TrackedTarget>,
-    stats: VisionStats,
-    cfg: VisionConfig,
-) -> (list<TrackedTarget>, VisionStats) effect alloc {
-    val primary = choose_primary_id(tracks, stats.primary_id)
+pub def coast_tracker(state: TrackerState, cfg: VisionConfig) -> TrackerState effect alloc {
+    val primary = choose_primary_id(state.tracks, state.stats.primary_id)
     val advanced: list<TrackedTarget> = list()
-    var neut_total = stats.neutralized_total
-    var shots = stats.shots_fired
-    var flash_hud = if stats.hit_flash_hud > cfg.dt * 1.8 {
-        stats.hit_flash_hud - cfg.dt * 1.8
+    var neut_total = state.stats.neutralized_total
+    var shots = state.stats.shots_fired
+    var flash_hud = if state.stats.hit_flash_hud > cfg.dt * 1.8 {
+        state.stats.hit_flash_hud - cfg.dt * 1.8
     } else {
         0.0
     }
     var active = 0
-    for i in 0..list_len(tracks) {
-        val raw_t = list_get(tracks, i)
+    var humans = 0
+    var pruned = state.stats.pruned_tracks_total
+    for i in 0..list_len(state.tracks) {
+        val raw_t = list_get(state.tracks, i)
         if !(is_finished_status(raw_t.status) && raw_t.neutralize_timer >= 1.1) {
-            val coasted = coast_one_track(raw_t, cfg.dt)
             val (
                 upd_t,
                 _hit_slot,
                 fired_hit,
-            ) = advance_target_status(coasted, coasted.id == primary, cfg)
+            ) = advance_target_status(coast_one_track(raw_t, cfg.dt), raw_t.id == primary, cfg)
             if fired_hit {
                 neut_total = neut_total + 1
                 shots = shots + 1
@@ -877,23 +2121,71 @@ pub def coast_tracker(
             }
             if !is_finished_status(upd_t.status) {
                 active = active + 1
+                if upd_t.is_human {
+                    humans = humans + 1
+                }
             }
             list_push(advanced, upd_t)
+        } else {
+            pruned = pruned + 1
         }
     }
     val next_stats = VisionStats {
         active_count: active,
+        human_count: humans,
         primary_id: choose_primary_id(advanced, primary),
-        next_track_id: stats.next_track_id,
+        next_track_id: state.stats.next_track_id,
         neutralized_total: neut_total,
         shots_fired: shots,
-        motion_energy: stats.motion_energy,
+        motion_energy: state.stats.motion_energy,
         hit_flash_hud: flash_hud,
+        occlusion_recoveries: state.stats.occlusion_recoveries,
+        reid_recoveries: state.stats.reid_recoveries,
+        id_switches: state.stats.id_switches,
+        pruned_tracks_total: pruned,
+        evicted_reid_total: state.stats.evicted_reid_total,
+        drift_px_ema: state.stats.drift_px_ema,
+        iou_ema: state.stats.iou_ema,
     }
-    return (advanced, next_stats)
+    return TrackerState {
+        tracks: advanced,
+        tentative: state.tentative,
+        reid_gallery: state.reid_gallery,
+        stats: next_stats,
+        clock_s: state.clock_s + cfg.dt,
+    }
 }
 
-/// Manually command engagement of the primary target (or designated locked target).
+/// Audit bounded registry invariants across active tracks, trajectory trails, and Re-ID gallery.
+pub def audit_tracker_registry(state: TrackerState) -> RegistryAudit effect alloc {
+    var max_trail = 0
+    var total_pts = 0
+    for i in 0..list_len(state.tracks) {
+        val n = list_len(list_get(state.tracks, i).trail_xs)
+        total_pts = total_pts + n
+        if n > max_trail {
+            max_trail = n
+        }
+    }
+    val active_n = list_len(state.tracks)
+    val tent_n = list_len(state.tentative)
+    val reid_n = list_len(state.reid_gallery)
+    return RegistryAudit {
+        active_tracks: active_n,
+        tentative_tracks: tent_n,
+        max_trail_len: max_trail,
+        total_trail_points: total_pts,
+        reid_gallery_len: reid_n,
+        pruned_tracks_total: state.stats.pruned_tracks_total,
+        evicted_reid_total: state.stats.evicted_reid_total,
+        registry_healthy: active_n <= MAX_ACTIVE_TRACKS
+            && tent_n <= MAX_TENTATIVE_TRACKS
+            && max_trail <= MAX_TRAIL_POINTS
+            && reid_n <= MAX_REID_GALLERY,
+    }
+}
+
+/// Manually command engagement of the primary target.
 pub def engage_primary_target(
     tracks: list<TrackedTarget>,
     primary_id: i64,
@@ -915,6 +2207,8 @@ pub def engage_primary_target(
                     nh: t.nh,
                     vx: t.vx,
                     vy: t.vy,
+                    aim_nx: t.aim_nx,
+                    aim_ny: t.aim_ny,
                     lead_nx: t.lead_nx,
                     lead_ny: t.lead_ny,
                     confidence: t.confidence,
@@ -922,7 +2216,17 @@ pub def engage_primary_target(
                     engage_timer: 0.0,
                     neutralize_timer: 0.0,
                     missed: t.missed,
+                    hits: t.hits,
+                    is_human: t.is_human,
+                    is_neural: t.is_neural,
+                    occluded: t.occluded,
+                    reid_count: t.reid_count,
                     sim_slot: t.sim_slot,
+                    embedding: t.embedding,
+                    trail_xs: t.trail_xs,
+                    trail_ys: t.trail_ys,
+                    kp_xs: t.kp_xs,
+                    kp_ys: t.kp_ys,
                 },
             )
         } else {
@@ -933,9 +2237,13 @@ pub def engage_primary_target(
 }
 
 /// Designate whichever tracked target contains normalized pointer click `(nx, ny)`.
-pub def designate_target_at(tracks: list<TrackedTarget>, nx: f64, ny: f64) -> option<i64> {
+pub def designate_target_at(
+    tracks: list<TrackedTarget>,
+    nx: f64,
+    ny: f64,
+) -> option<i64> effect alloc {
     var best_id = -1
-    var best_d = 0.14
+    var best_d = 0.18
     for i in 0..list_len(tracks) {
         val t = list_get(tracks, i)
         if !is_finished_status(t.status) {

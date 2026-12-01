@@ -1,94 +1,74 @@
-/// Phase 83: GC Annotation Pass
+/// Phase 83 (upgraded to uniform +1 SSA ARC): GC Annotation Pass
 ///
-/// Inserts `Retain` after each heap-allocated value (list, map, option, result,
-/// channel, etc.) is created, and `Release` once its last use has passed.
+/// Enforces a uniform `+1` ownership invariant across every heap-allocated
+/// value (`str`, `list`, `map`, `option`, `result`, `chan`, `atomic`, `mutex`,
+/// `grad`, `sparse`, `task_group`, `weak_ref`, `record`, `dyn Trait`, non-unit
+/// `tuple`, closures, payload `choice` enums, non-scalar fixed arrays,
+/// `tensor`, `task`):
 ///
-/// Every heap-typed creation gets a `Retain`, including IRIS-defined calls
-/// (`Call`, `CallClosure`, `DynCall`). The caller must own the reference it
-/// releases at last use; without the matching `Retain` a returned value that
-/// the callee did not attach a fresh reference to (for example a borrow of a
-/// parameter) is released one time too many and its memory is recycled while
-/// still in use.
-///
-/// ## Where the `Release` goes
-///
-/// A heap value created inside a loop body never dominated the function's
-/// `Return`, so a "release everything at the return" rule leaked those values
-/// forever — which is every per-frame GUI allocation. This pass instead groups
-/// every heap-typed identifier that denotes the *same allocation* into one
-/// equivalence group (block parameters merged with the branch arguments they
-/// were passed), then computes a standard backward liveness over the groups.
-/// Uses are the only thing that keeps a group alive; a group is released in a
-/// block when it is used there but not live-out of the block (liveness into a
-/// block is filtered by whether some definition of the group dominates it, so
-/// dead loop-carried groups die at their definition site instead of staying
-/// live around the back-edge forever).
-///
-/// Still never released: groups containing a function parameter (the caller
-/// owns those), groups containing a string constant (not heap), and groups
-/// that escape through a `Return` (ownership transfers to the caller).
-///
-/// In the interpreter, Retain/Release are no-ops.
-/// In LLVM IR, they lower to `@iris_retain` / `@iris_release` calls.
+/// 1. Every entry parameter of heap type receives a `Retain` on function entry
+///    (except `__poll_*` param 0, which borrows the executor's task pointer).
+/// 2. Every instruction producing a heap value receives a `Retain` right after
+///    the instruction UNLESS that instruction already returns a `+1` owned
+///    reference (`Call` to a module function, `CallClosure`, `DynCall`,
+///    `ListPop`, `ChanRecv`, `map_entries`, async constructors, `ConstStr`).
+/// 3. Raw-pointer container stores (`MakeStruct`, `MakeTraitObject`) retain
+///    each stored heap field (`CellNew`/`CellStore` maintain RC atomically in
+///    codegen).
+/// 4. Exact per-SSA-value backward liveness determines where each tracked
+///    value dies: immediately after its last intra-block use (after any
+///    post-instruction `Retain`s on that instruction), at block entry if an
+///    unused parameter, or on an outgoing CFG edge (splitting critical
+///    conditional/switch edges with a trampoline block). Returning/panicking
+///    transfers `+1` to the caller (retaining extra duplicates if the same
+///    value appears multiple times in `Return.values`).
 use std::collections::{HashMap, HashSet};
 
 use crate::error::PassError;
 use crate::ir::block::{BlockId, IrBlock};
-use crate::ir::instr::IrInstr;
+use crate::ir::function::IrFunction;
+use crate::ir::instr::{InstrId, IrInstr};
 use crate::ir::module::IrModule;
 use crate::ir::types::IrType;
-use crate::ir::value::ValueId;
+use crate::ir::value::{ValueDef, ValueId};
 use crate::pass::Pass;
 
 pub struct GcAnnotatePass;
 
-// ---------------------------------------------------------------------------
-// Union-find over heap values that may denote the same allocation.
-// ---------------------------------------------------------------------------
+pub type EnumDefMap = HashMap<String, (Vec<String>, Vec<Vec<IrType>>)>;
 
-struct UnionFind {
-    parent: Vec<usize>,
-    fc_param: Vec<bool>,
-    escaping: Vec<bool>,
-}
-
-impl UnionFind {
-    fn new() -> Self {
-        Self {
-            parent: Vec::new(),
-            fc_param: Vec::new(),
-            escaping: Vec::new(),
+/// Returns `true` for heap-allocated IR types, resolving pure tag-only `Enum`
+/// types (all variants have 0 fields) to `false` when `enum_defs` is available.
+pub(crate) fn is_heap_ty_with_enums(ty: &IrType, enum_defs: Option<&EnumDefMap>) -> bool {
+    match ty {
+        IrType::Str
+        | IrType::List(_)
+        | IrType::Map(_, _)
+        | IrType::Option(_)
+        | IrType::ResultType(_, _)
+        | IrType::Chan(_)
+        | IrType::Atomic(_)
+        | IrType::Mutex(_)
+        | IrType::Grad(_)
+        | IrType::Sparse(_)
+        | IrType::TaskGroup
+        | IrType::WeakRef(_)
+        | IrType::Struct { .. }
+        | IrType::TraitObject { .. }
+        | IrType::Fn { .. }
+        | IrType::Tensor { .. }
+        | IrType::Task(_) => true,
+        IrType::Tuple(elems) => !elems.is_empty(),
+        IrType::Array { elem, .. } => !matches!(elem.as_ref(), IrType::Scalar(_)),
+        IrType::Enum { name, .. } => {
+            if let Some(defs) = enum_defs {
+                if let Some((_, variants_fields)) = defs.get(name) {
+                    return !variants_fields.iter().all(|fs| fs.is_empty());
+                }
+            }
+            true
         }
-    }
-
-    fn add(&mut self, fc_param: bool, escaping: bool) -> usize {
-        let id = self.parent.len();
-        self.parent.push(id);
-        self.fc_param.push(fc_param);
-        self.escaping.push(escaping);
-        id
-    }
-
-    fn find(&mut self, mut x: usize) -> usize {
-        while self.parent[x] != x {
-            self.parent[x] = self.parent[self.parent[x]];
-            x = self.parent[x];
-        }
-        x
-    }
-
-    fn union(&mut self, a: usize, b: usize) {
-        let ra = self.find(a);
-        let rb = self.find(b);
-        if ra == rb {
-            return;
-        }
-        let (big, small) = if ra < rb { (ra, rb) } else { (rb, ra) };
-        self.parent[small] = big;
-        self.fc_param[big] |= self.fc_param[small];
-        self.escaping[big] |= self.escaping[small];
-        self.fc_param[small] = false;
-        self.escaping[small] = false;
+        _ => false,
     }
 }
 
@@ -98,613 +78,307 @@ impl Pass for GcAnnotatePass {
     }
 
     fn run(&mut self, module: &mut IrModule) -> Result<(), PassError> {
-        // ------------------------------------------------------------------
-        // Inter-procedural escape analysis (fixpoint).
-        // ------------------------------------------------------------------
-        let mut callee_escape: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut escaping_per_func: Vec<HashSet<ValueId>> =
-            vec![HashSet::new(); module.functions.len()];
-        let mut changed = true;
-        let mut iters = 0;
-        let max_iters = module.functions.len().max(1) + 2;
-        while changed && iters < max_iters {
-            changed = false;
-            iters += 1;
-            for (fi, func) in module.functions.iter().enumerate() {
-                let bps = build_block_param_sources(func);
-                let mut escaped: HashSet<ValueId> = HashSet::new();
-                for block in &func.blocks {
-                    for instr in &block.instrs {
-                        match instr {
-                            IrInstr::Return { values } => {
-                                escaped.extend(collect_return_escape_values(
-                                    func,
-                                    values,
-                                    &bps,
-                                    &callee_escape,
-                                ));
-                            }
-                            IrInstr::Panic { msg, .. } => {
-                                escaped.extend(collect_return_escape_values(
-                                    func,
-                                    &[*msg],
-                                    &bps,
-                                    &callee_escape,
-                                ));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                let entry_params: Vec<ValueId> = func
-                    .blocks
-                    .first()
-                    .map(|b| b.params.iter().map(|p| p.id).collect())
-                    .unwrap_or_default();
-                let new_params: Vec<usize> = entry_params
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, p)| escaped.contains(p))
-                    .map(|(i, _)| i)
-                    .collect();
-                if callee_escape.get(&func.name) != Some(&new_params) {
-                    callee_escape.insert(func.name.clone(), new_params);
-                    changed = true;
-                }
-                if escaping_per_func[fi] != escaped {
-                    escaping_per_func[fi] = escaped;
-                    changed = true;
-                }
+        let enum_defs = module.enum_defs.clone();
+        let module_fns: HashSet<String> = module.functions.iter().map(|f| f.name.clone()).collect();
+        let borrowed_params = compute_borrowed_params(module, &enum_defs);
+        let mut stack_map: HashMap<String, HashSet<ValueId>> = HashMap::new();
+        for func in &module.functions {
+            let stack_structs = compute_non_escaping_structs(func, &enum_defs, &borrowed_params);
+            if !stack_structs.is_empty() {
+                stack_map.insert(func.name.clone(), stack_structs);
             }
         }
-
-        for (fi, func) in module.functions.iter_mut().enumerate() {
-            let n = func.blocks.len();
-            if n == 0 {
-                continue;
-            }
-
-            let escaping = escaping_per_func[fi].clone();
-
-            // ------------------------------------------------------------------
-            // 1. Constant strings and function (entry block) parameters.
-            // ------------------------------------------------------------------
-            let mut const_strs: HashSet<ValueId> = HashSet::new();
-            for block in &func.blocks {
-                for instr in &block.instrs {
-                    if let IrInstr::ConstStr { result, .. } = instr {
-                        const_strs.insert(*result);
-                    }
-                }
-            }
-
-            let mut function_params: HashSet<ValueId> = HashSet::new();
-            if let Some(entry) = func.blocks.first() {
-                for param in &entry.params {
-                    if is_heap_ty(&param.ty) {
-                        function_params.insert(param.id);
-                    }
-                }
-            }
-
-            // ------------------------------------------------------------------
-            // 2. Union heap identifiers that may denote one allocation.
-            //    Seeds: heap instruction results and heap block params. A
-            //    branch's argument and the parameter it flows into are merged.
-            // ------------------------------------------------------------------
-            let mut uf = UnionFind::new();
-            let mut idx_of: HashMap<ValueId, usize> = HashMap::new();
-
-            let heap_of = |value: ValueId| -> Option<IrType> {
-                func.value_types.get(&value).cloned().filter(is_heap_ty)
-            };
-
-            for block in &func.blocks {
-                for param in &block.params {
-                    if !is_heap_ty(&param.ty) || const_strs.contains(&param.id) {
-                        continue;
-                    }
-                    let fc = function_params.contains(&param.id);
-                    let esc = escaping.contains(&param.id);
-                    let idx = uf.add(fc, esc);
-                    idx_of.insert(param.id, idx);
-                }
-                for instr in &block.instrs {
-                    let Some(result) = instr.result() else {
-                        continue;
-                    };
-                    if const_strs.contains(&result) {
-                        continue;
-                    }
-                    if heap_of(result).is_none() {
-                        continue;
-                    }
-                    let esc = escaping.contains(&result);
-                    let idx = uf.add(false, esc);
-                    idx_of.insert(result, idx);
-                }
-            }
-
-            // Merge the two sides of every branch edge.
-            let mut block_by_id: HashMap<BlockId, usize> = HashMap::new();
-            for (i, block) in func.blocks.iter().enumerate() {
-                block_by_id.insert(block.id, i);
-            }
-            let merge_edge = |uf: &mut UnionFind,
-                              idx_of: &mut HashMap<ValueId, usize>,
-                              from: ValueId,
-                              target: BlockId,
-                              arg_index: usize| {
-                let Some(&ti) = block_by_id.get(&target) else {
-                    return;
-                };
-                let Some(to_param) = func.blocks[ti].params.get(arg_index).map(|p| p.id) else {
-                    return;
-                };
-                if let (Some(&a), Some(&b)) = (idx_of.get(&from), idx_of.get(&to_param)) {
-                    uf.union(a, b);
-                }
-            };
-            for block in &func.blocks {
-                for instr in &block.instrs {
-                    match instr {
-                        IrInstr::Br { target, args } => {
-                            for (i, arg) in args.iter().enumerate() {
-                                merge_edge(&mut uf, &mut idx_of, *arg, *target, i);
-                            }
-                        }
-                        IrInstr::CondBr {
-                            then_block,
-                            then_args,
-                            else_block,
-                            else_args,
-                            ..
-                        } => {
-                            for (i, arg) in then_args.iter().enumerate() {
-                                merge_edge(&mut uf, &mut idx_of, *arg, *then_block, i);
-                            }
-                            for (i, arg) in else_args.iter().enumerate() {
-                                merge_edge(&mut uf, &mut idx_of, *arg, *else_block, i);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            // ------------------------------------------------------------------
-            // 3. Per-block use sets over representatives.
-            // ------------------------------------------------------------------
-            let mut gen: Vec<HashSet<usize>> = vec![HashSet::new(); n];
-            let mut def_in: Vec<Vec<ValueId>> = vec![Vec::new(); n];
-            let mut used_in: Vec<Vec<ValueId>> = vec![Vec::new(); n];
-            let mut rep_defs: HashMap<usize, Vec<usize>> = HashMap::new();
-
-            for (bi, block) in func.blocks.iter().enumerate() {
-                for param in &block.params {
-                    if let Some(&idx) = idx_of.get(&param.id) {
-                        let rep = uf.find(idx);
-                        def_in[bi].push(param.id);
-                        rep_defs.entry(rep).or_default().push(bi);
-                    }
-                }
-                for instr in &block.instrs {
-                    for operand in instr.operands() {
-                        if let Some(&idx) = idx_of.get(&operand) {
-                            let rep = uf.find(idx);
-                            gen[bi].insert(rep);
-                            used_in[bi].push(operand);
-                        }
-                    }
-                    if let Some(result) = instr.result() {
-                        if let Some(&idx) = idx_of.get(&result) {
-                            let rep = uf.find(idx);
-                            def_in[bi].push(result);
-                            rep_defs.entry(rep).or_default().push(bi);
-                        }
-                    }
-                }
-            }
-
-            // ------------------------------------------------------------------
-            // 4. Dominators: a representative may only flow into a block that
-            //    some definition of it dominates.
-            // ------------------------------------------------------------------
-            let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-            let mut succs_id: Vec<Vec<usize>> = vec![Vec::new(); n];
-            for (i, block) in func.blocks.iter().enumerate() {
-                for succ in block_successors(block) {
-                    if let Some(&s) = block_by_id.get(&succ) {
-                        succs_id[i].push(s);
-                    }
-                }
-            }
-            for (i, ss) in succs_id.iter().enumerate() {
-                for &s in ss {
-                    preds[s].push(i);
-                }
-            }
-
-            // Loop unrolling leaves the old header/body blocks behind as dead
-            // code. Treating those unreachable blocks as dominator roots makes
-            // every real successor look undominated by the function entry, so
-            // liveness stops at the loop and loop-invariant values get a
-            // Release inside the loop (freeing a list that is still used).
-            // Compute reachability from the entry and ignore dead predecessors.
-            let mut reachable = vec![false; n];
-            {
-                let mut stack = vec![0usize];
-                reachable[0] = true;
-                while let Some(b) = stack.pop() {
-                    for &s in &succs_id[b] {
-                        if !reachable[s] {
-                            reachable[s] = true;
-                            stack.push(s);
-                        }
-                    }
-                }
-            }
-
-            let mut dom: Vec<HashSet<usize>> = vec![HashSet::new(); n];
-            dom[0].insert(0);
-            for d in dom.iter_mut().skip(1) {
-                *d = (0..n).collect();
-            }
-            loop {
-                let mut changed = false;
-                for b in 1..n {
-                    if !reachable[b] {
-                        continue;
-                    }
-                    let live_preds: Vec<usize> =
-                        preds[b].iter().copied().filter(|&p| reachable[p]).collect();
-                    let mut new_dom: HashSet<usize> = (0..n).collect();
-                    if live_preds.is_empty() {
-                        new_dom.clear();
-                        new_dom.insert(b);
-                    } else {
-                        for p in live_preds {
-                            new_dom = new_dom.intersection(&dom[p]).copied().collect();
-                        }
-                        new_dom.insert(b);
-                    }
-                    if new_dom != dom[b] {
-                        dom[b] = new_dom;
-                        changed = true;
-                    }
-                }
-                if !changed {
-                    break;
-                }
-            }
-            let dominates =
-                |def_block: usize, b: usize| reachable[b] && dom[b].contains(&def_block);
-
-            // ------------------------------------------------------------------
-            // 5. Backward liveness fixpoint over representatives.
-            //    live_out(b) = ∪ live_in(succ(b))
-            //    live_in(b)  = gen(b) ∪ { r ∈ live_out(b) : some def of r dominates b }
-            // ------------------------------------------------------------------
-            let succs: Vec<Vec<usize>> = func
-                .blocks
-                .iter()
-                .map(|block| {
-                    block_successors(block)
-                        .into_iter()
-                        .filter_map(|s| block_by_id.get(&s).copied())
-                        .collect()
-                })
-                .collect();
-
-            let mut live_in: Vec<HashSet<usize>> = vec![HashSet::new(); n];
-            let mut live_out: Vec<HashSet<usize>> = vec![HashSet::new(); n];
-            loop {
-                let mut changed = false;
-                for b in (0..n).rev() {
-                    let mut out: HashSet<usize> = HashSet::new();
-                    for &s in &succs[b] {
-                        out.extend(live_in[s].iter().copied());
-                    }
-                    let mut inn = gen[b].clone();
-                    for r in &out {
-                        if inn.contains(r) {
-                            continue;
-                        }
-                        let reachable = rep_defs
-                            .get(r)
-                            .is_some_and(|ds| ds.iter().any(|&d| dominates(d, b)));
-                        if reachable {
-                            inn.insert(*r);
-                        }
-                    }
-                    if inn != live_in[b] {
-                        live_in[b] = inn;
-                        changed = true;
-                    }
-                    live_out[b] = out;
-                }
-                if !changed {
-                    break;
-                }
-            }
-
-            // ------------------------------------------------------------------
-            // 6. Releases: reps used in a block but not live-out of it, plus reps
-            //    created but never used anywhere (released at their definition
-            //    site). Skip function-parameter owners and escaping reps.
-            // ------------------------------------------------------------------
-            let mut releases: Vec<Vec<(ValueId, IrType)>> = vec![Vec::new(); n];
-            for b in 0..n {
-                for rep in gen[b].iter().copied() {
-                    if live_out[b].contains(&rep) {
-                        continue;
-                    }
-                    if uf.fc_param[rep] || uf.escaping[rep] {
-                        continue;
-                    }
-                    let mut pick: Option<ValueId> = None;
-                    for v in def_in[b].iter().chain(used_in[b].iter()) {
-                        if idx_of.get(v).map(|&i| uf.find(i)) == Some(rep) {
-                            pick = Some(*v);
-                            break;
-                        }
-                    }
-                    if let Some(ptr) = pick {
-                        let ty = func.value_types.get(&ptr).cloned().unwrap_or(IrType::Str);
-                        releases[b].push((ptr, ty));
-                    }
-                }
-            }
-            let mut used_reps: HashSet<usize> = HashSet::new();
-            for block_gen in gen.iter().take(n) {
-                used_reps.extend(block_gen.iter().copied());
-            }
-            for (&rep, defs) in &rep_defs {
-                if used_reps.contains(&rep) {
-                    continue;
-                }
-                if uf.fc_param[rep] || uf.escaping[rep] {
-                    continue;
-                }
-                for &d in defs {
-                    let mut pick: Option<ValueId> = None;
-                    for v in def_in[d].iter().chain(used_in[d].iter()) {
-                        if idx_of.get(v).map(|&i| uf.find(i)) == Some(rep) {
-                            pick = Some(*v);
-                            break;
-                        }
-                    }
-                    if let Some(ptr) = pick {
-                        let ty = func.value_types.get(&ptr).cloned().unwrap_or(IrType::Str);
-                        releases[d].push((ptr, ty));
-                    }
-                }
-            }
-
-            // ------------------------------------------------------------------
-            // 7. Per-block: insert Retain after creation (and when storing heap
-            //    values into structs/cells whose storage does not Retain), and
-            //    the Releases computed above immediately before the terminator.
-            // ------------------------------------------------------------------
-            for bidx in 0..func.blocks.len() {
-                // Positions: heap-creating / storing instructions and the Return position.
-                let mut inserts_after: Vec<(usize, IrInstr)> = Vec::new();
-
-                for (i, instr) in func.blocks[bidx].instrs.iter().enumerate() {
-                    if let Some(result) = instr.result() {
-                        if let Some(ty) = func.value_types.get(&result) {
-                            if is_heap_ty(ty) && !matches!(instr, IrInstr::ConstStr { .. }) {
-                                inserts_after.push((i, IrInstr::Retain { ptr: result }));
-                            }
-                        }
-                    }
-                    match instr {
-                        IrInstr::MakeStruct { fields, .. } => {
-                            for field in fields {
-                                if !const_strs.contains(field)
-                                    && func.value_types.get(field).is_some_and(is_heap_ty)
-                                {
-                                    inserts_after.push((i, IrInstr::Retain { ptr: *field }));
-                                }
-                            }
-                        }
-                        IrInstr::CellNew { init, .. } => {
-                            if !const_strs.contains(init)
-                                && func.value_types.get(init).is_some_and(is_heap_ty)
-                            {
-                                inserts_after.push((i, IrInstr::Retain { ptr: *init }));
-                            }
-                        }
-                        IrInstr::CellStore { value, .. } => {
-                            if !const_strs.contains(value)
-                                && func.value_types.get(value).is_some_and(is_heap_ty)
-                            {
-                                inserts_after.push((i, IrInstr::Retain { ptr: *value }));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-
-                let instrs = std::mem::take(&mut func.blocks[bidx].instrs);
-                let terminator_at = instrs
-                    .last()
-                    .and_then(|i| i.is_terminator().then_some(instrs.len() - 1));
-
-                let mut new_instrs: Vec<IrInstr> = Vec::with_capacity(instrs.len() + 4);
-                for (i, instr) in instrs.into_iter().enumerate() {
-                    if terminator_at == Some(i) {
-                        for (ptr, ty) in releases[bidx].drain(..) {
-                            new_instrs.push(IrInstr::Release { ptr, ty });
-                        }
-                    }
-                    new_instrs.push(instr);
-                    for (idx, retain) in &inserts_after {
-                        if *idx == i {
-                            new_instrs.push(retain.clone());
-                        }
-                    }
-                }
-                if terminator_at.is_none() {
-                    for (ptr, ty) in releases[bidx].drain(..) {
-                        new_instrs.push(IrInstr::Release { ptr, ty });
-                    }
-                }
-
-                func.blocks[bidx].instrs = new_instrs;
-            }
+        module.stack_struct_values = stack_map;
+        let empty_borrowed: Vec<bool> = Vec::new();
+        let empty_stack: HashSet<ValueId> = HashSet::new();
+        for func in &mut module.functions {
+            let fn_borrowed = borrowed_params
+                .get(&func.name)
+                .map(Vec::as_slice)
+                .unwrap_or(&empty_borrowed);
+            let fn_stack = module
+                .stack_struct_values
+                .get(&func.name)
+                .unwrap_or(&empty_stack);
+            annotate_function(func, &module_fns, &enum_defs, fn_borrowed, fn_stack);
         }
         Ok(())
     }
 }
 
-// ---------------------------------------------------------------------------
-// Escape / alias helpers
-// ---------------------------------------------------------------------------
+fn has_async_or_effect_suspend(func: &IrFunction) -> bool {
+    func.blocks.iter().any(|b| {
+        b.instrs.iter().any(|instr| match instr {
+            IrInstr::BuiltinCall { name, .. } => name.starts_with("async_"),
+            IrInstr::PushHandler { .. } | IrInstr::ResumeCont { .. } => true,
+            _ => false,
+        })
+    })
+}
 
-fn build_block_param_sources(
-    func: &crate::ir::function::IrFunction,
-) -> HashMap<ValueId, Vec<ValueId>> {
-    let mut sources: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+fn branch_targets_entry_block(func: &IrFunction) -> bool {
+    let Some(entry_id) = func.blocks.first().map(|b| b.id) else {
+        return false;
+    };
+    func.blocks.iter().any(|b| {
+        b.terminator().is_some_and(|term| match term {
+            IrInstr::Br { target, .. } => *target == entry_id,
+            IrInstr::CondBr {
+                then_block,
+                else_block,
+                ..
+            } => *then_block == entry_id || *else_block == entry_id,
+            IrInstr::SwitchVariant {
+                arms,
+                default_block,
+                ..
+            } => arms.iter().any(|(_, t)| *t == entry_id) || *default_block == Some(entry_id),
+            _ => false,
+        })
+    })
+}
 
+fn is_readonly_borrowed_use(
+    instr: &IrInstr,
+    val: ValueId,
+    borrowed_params: &HashMap<String, Vec<bool>>,
+) -> bool {
+    match instr {
+        IrInstr::GetField { base, .. } => *base == val,
+        IrInstr::GetElement { base, .. } => *base == val,
+        IrInstr::ExtractVariantField { operand, .. }
+        | IrInstr::GetVariantTag { operand, .. }
+        | IrInstr::IsSome { operand, .. }
+        | IrInstr::OptionUnwrap { operand, .. }
+        | IrInstr::IsOk { operand, .. }
+        | IrInstr::ResultUnwrap { operand, .. }
+        | IrInstr::ResultUnwrapErr { operand, .. }
+        | IrInstr::StrLen { operand, .. }
+        | IrInstr::ValueToStr { operand, .. }
+        | IrInstr::Print { operand } => *operand == val,
+        IrInstr::SwitchVariant { scrutinee, .. } => *scrutinee == val,
+        IrInstr::ListLen { list, .. }
+        | IrInstr::ListGet { list, .. }
+        | IrInstr::ListContains { list, .. } => {
+            *list == val || matches!(instr, IrInstr::ListContains { value, .. } if *value == val)
+        }
+        IrInstr::MapLen { map, .. }
+        | IrInstr::MapGet { map, .. }
+        | IrInstr::MapContains { map, .. }
+        | IrInstr::MapKeys { map, .. }
+        | IrInstr::MapValues { map, .. } => *map == val,
+        IrInstr::ArrayLoad { array, .. } => *array == val,
+        IrInstr::StrEq { lhs, rhs, .. } | IrInstr::StrConcat { lhs, rhs, .. } => {
+            *lhs == val || *rhs == val
+        }
+        IrInstr::StrContains {
+            haystack, needle, ..
+        } => *haystack == val || *needle == val,
+        IrInstr::StrStartsWith {
+            haystack, prefix, ..
+        } => *haystack == val || *prefix == val,
+        IrInstr::StrEndsWith {
+            haystack, suffix, ..
+        } => *haystack == val || *suffix == val,
+        IrInstr::Call { callee, args, .. } => borrowed_params.get(callee).is_some_and(|mask| {
+            args.iter()
+                .enumerate()
+                .all(|(i, a)| *a != val || mask.get(i).copied().unwrap_or(false))
+        }),
+        _ => false,
+    }
+}
+
+/// Computes which heap-typed entry parameters of each function are pure `+0`
+/// read-only borrows that never escape, so callers and callees can elide RC ops.
+pub(crate) fn compute_borrowed_params(
+    module: &IrModule,
+    enum_defs: &EnumDefMap,
+) -> HashMap<String, Vec<bool>> {
+    let mut indirectly_called: HashSet<String> = HashSet::new();
+    for func in &module.functions {
+        for block in &func.blocks {
+            for instr in &block.instrs {
+                if let IrInstr::MakeClosure { fn_name, .. } = instr {
+                    indirectly_called.insert(fn_name.clone());
+                }
+            }
+        }
+    }
+    for entries in module.trait_impl_methods.values() {
+        for (_, _, mangled) in entries {
+            indirectly_called.insert(mangled.clone());
+        }
+    }
+
+    let mut borrowed: HashMap<String, Vec<bool>> = HashMap::with_capacity(module.functions.len());
+    for func in &module.functions {
+        let eligible = !func.blocks.is_empty()
+            && !func.name.starts_with("__poll_")
+            && func.capture_count == 0
+            && !indirectly_called.contains(&func.name)
+            && !branch_targets_entry_block(func)
+            && !has_async_or_effect_suspend(func);
+        let mask = if eligible {
+            func.blocks[0]
+                .params
+                .iter()
+                .map(|p| is_heap_ty_with_enums(&p.ty, Some(enum_defs)))
+                .collect()
+        } else {
+            vec![false; func.blocks.first().map_or(0, |b| b.params.len())]
+        };
+        borrowed.insert(func.name.clone(), mask);
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for func in &module.functions {
+            let Some(cur_mask) = borrowed.get(&func.name).cloned() else {
+                continue;
+            };
+            if !cur_mask.iter().any(|&b| b) {
+                continue;
+            }
+            let mut next_mask = cur_mask.clone();
+            for (pi, param) in func.blocks[0].params.iter().enumerate() {
+                if !next_mask[pi] {
+                    continue;
+                }
+                let p_id = param.id;
+                let still_borrowed = func.blocks.iter().all(|b| {
+                    b.instrs.iter().all(|instr| {
+                        let ops = instr.operands();
+                        !ops.contains(&p_id) || is_readonly_borrowed_use(instr, p_id, &borrowed)
+                    })
+                });
+                if !still_borrowed {
+                    next_mask[pi] = false;
+                }
+            }
+            if next_mask != cur_mask {
+                borrowed.insert(func.name.clone(), next_mask);
+                changed = true;
+            }
+        }
+    }
+    borrowed
+}
+
+/// Identifies local scalar-field-only `MakeStruct` values whose address never
+/// escapes (only read via `GetField` or `+0` borrowed calls) for stack `alloca`.
+pub(crate) fn compute_non_escaping_structs(
+    func: &IrFunction,
+    enum_defs: &EnumDefMap,
+    borrowed_params: &HashMap<String, Vec<bool>>,
+) -> HashSet<ValueId> {
+    if func.name.starts_with("__poll_") || has_async_or_effect_suspend(func) {
+        return HashSet::new();
+    }
+    let mut candidates: Vec<ValueId> = Vec::new();
     for block in &func.blocks {
         for instr in &block.instrs {
-            match instr {
-                IrInstr::Br { target, args } => {
-                    extend_block_param_sources(func, &mut sources, *target, args);
+            if let IrInstr::MakeStruct {
+                result,
+                result_ty: IrType::Struct { fields, .. },
+                ..
+            } = instr
+            {
+                let scalar_only = fields
+                    .iter()
+                    .all(|(_, fty)| !is_heap_ty_with_enums(fty, Some(enum_defs)));
+                if scalar_only {
+                    candidates.push(*result);
                 }
-                IrInstr::CondBr {
-                    then_block,
-                    then_args,
-                    else_block,
-                    else_args,
-                    ..
-                } => {
-                    extend_block_param_sources(func, &mut sources, *then_block, then_args);
-                    extend_block_param_sources(func, &mut sources, *else_block, else_args);
-                }
-                _ => {}
             }
         }
     }
-
-    sources
-}
-
-fn extend_block_param_sources(
-    func: &crate::ir::function::IrFunction,
-    sources: &mut HashMap<ValueId, Vec<ValueId>>,
-    target: BlockId,
-    args: &[ValueId],
-) {
-    let Some(block) = func.block(target) else {
-        return;
-    };
-
-    for (param, arg) in block.params.iter().zip(args.iter()) {
-        let entry = sources.entry(param.id).or_default();
-        if !entry.contains(arg) {
-            entry.push(*arg);
-        }
-    }
-}
-
-fn collect_return_escape_values(
-    func: &crate::ir::function::IrFunction,
-    values: &[ValueId],
-    block_param_sources: &HashMap<ValueId, Vec<ValueId>>,
-    callee_escape: &HashMap<String, Vec<usize>>,
-) -> HashSet<ValueId> {
-    let mut escaped_heap_vals: HashSet<ValueId> = HashSet::new();
-    let mut seen: HashSet<ValueId> = HashSet::new();
-    let mut worklist: Vec<ValueId> = values.to_vec();
-
-    while let Some(value) = worklist.pop() {
-        if !seen.insert(value) {
-            continue;
-        }
-
-        if func.value_types.get(&value).is_some_and(is_heap_ty) {
-            escaped_heap_vals.insert(value);
-        }
-
-        worklist.extend(escape_sources_for_value(
-            func,
-            value,
-            block_param_sources,
-            callee_escape,
-        ));
+    if candidates.is_empty() {
+        return HashSet::new();
     }
 
-    escaped_heap_vals
+    let mut out = HashSet::new();
+    for r in candidates {
+        let non_escaping = func.blocks.iter().all(|b| {
+            b.instrs.iter().all(|instr| {
+                let ops = instr.operands();
+                if !ops.contains(&r) {
+                    return true;
+                }
+                match instr {
+                    IrInstr::GetField { base, .. } => *base == r,
+                    IrInstr::Call { callee, args, .. } => {
+                        borrowed_params.get(callee).is_some_and(|mask| {
+                            args.iter()
+                                .enumerate()
+                                .all(|(k, a)| *a != r || mask.get(k).copied().unwrap_or(false))
+                        })
+                    }
+                    _ => false,
+                }
+            })
+        });
+        if non_escaping {
+            out.insert(r);
+        }
+    }
+    out
 }
 
-fn escape_sources_for_value(
-    func: &crate::ir::function::IrFunction,
-    value: ValueId,
-    block_param_sources: &HashMap<ValueId, Vec<ValueId>>,
-    callee_escape: &HashMap<String, Vec<usize>>,
-) -> Vec<ValueId> {
-    if let Some(sources) = block_param_sources.get(&value) {
-        return sources.clone();
-    }
-
-    let Some(instr) = defining_instr(func, value) else {
-        return Vec::new();
-    };
-
+fn returns_owned_ref(instr: &IrInstr, module_fns: &HashSet<String>) -> bool {
     match instr {
-        IrInstr::MakeStruct { fields, .. } => fields.clone(),
-        IrInstr::MakeTuple { elements, .. } => elements.clone(),
-        IrInstr::MakeVariant { fields, .. } => fields.clone(),
-        IrInstr::MakeSome { value, .. }
-        | IrInstr::MakeOk { value, .. }
-        | IrInstr::MakeErr { value, .. } => vec![*value],
-        IrInstr::MakeClosure { captures, .. } => captures.clone(),
-        IrInstr::GetField { base, .. } | IrInstr::GetElement { base, .. } => vec![*base],
-        IrInstr::MakeTraitObject { value, .. } => vec![*value],
-        IrInstr::DynCall { obj, args, .. } => {
-            let mut ops = vec![*obj];
-            ops.extend_from_slice(args);
-            ops
+        IrInstr::Call { callee, .. } => module_fns.contains(callee),
+        IrInstr::CallClosure { .. }
+        | IrInstr::DynCall { .. }
+        | IrInstr::ListPop { .. }
+        | IrInstr::ChanRecv { .. } => true,
+        IrInstr::BuiltinCall { name, .. } => {
+            name == "map_entries"
+                || matches!(
+                    name.as_str(),
+                    "async_task_new"
+                        | "async_sleep"
+                        | "async_yield"
+                        | "async_recv"
+                        | "async_any"
+                        | "async_readable"
+                        | "async_writable"
+                )
         }
-        IrInstr::Call { callee, args, .. } => {
-            if let Some(idx) = callee_escape.get(callee) {
-                idx.iter().filter_map(|&i| args.get(i).copied()).collect()
-            } else {
-                args.clone()
+        _ => false,
+    }
+}
+
+fn post_instr_retains(
+    instr: &IrInstr,
+    tracked: &HashSet<ValueId>,
+    module_fns: &HashSet<String>,
+) -> Vec<ValueId> {
+    let mut retains = Vec::new();
+    if let Some(r) = instr.result() {
+        if tracked.contains(&r) && !returns_owned_ref(instr, module_fns) {
+            retains.push(r);
+        }
+    }
+    match instr {
+        IrInstr::MakeStruct { fields, .. } => {
+            for field in fields {
+                if tracked.contains(field) {
+                    retains.push(*field);
+                }
             }
         }
-        IrInstr::OptionUnwrap { operand, .. }
-        | IrInstr::ResultUnwrap { operand, .. }
-        | IrInstr::ResultUnwrapErr { operand, .. } => vec![*operand],
-        _ => Vec::new(),
+        IrInstr::MakeTraitObject { value, .. } => {
+            if tracked.contains(value) {
+                retains.push(*value);
+            }
+        }
+        _ => {}
     }
+    retains
 }
 
-fn defining_instr(func: &crate::ir::function::IrFunction, value: ValueId) -> Option<&IrInstr> {
-    for block in &func.blocks {
-        if block.params.iter().any(|param| param.id == value) {
-            return None;
-        }
-
-        if let Some(instr) = block
-            .instrs
-            .iter()
-            .find(|instr| instr.result().is_some_and(|result| result == value))
-        {
-            return Some(instr);
-        }
-    }
-
-    None
-}
-
-// ---------------------------------------------------------------------------
-// CFG helpers
-// ---------------------------------------------------------------------------
-
-/// Returns the direct successors of a block (targets of its terminator).
 fn block_successors(block: &IrBlock) -> Vec<BlockId> {
     match block.terminator() {
         Some(IrInstr::Br { target, .. }) => vec![*target],
@@ -728,26 +402,592 @@ fn block_successors(block: &IrBlock) -> Vec<BlockId> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Heap-type predicate
-// ---------------------------------------------------------------------------
+fn outgoing_edges<'a>(
+    term: Option<&'a IrInstr>,
+    block_by_id: &HashMap<BlockId, usize>,
+) -> Vec<(usize, &'a [ValueId])> {
+    match term {
+        Some(IrInstr::Br { target, args }) => block_by_id
+            .get(target)
+            .map(|&idx| vec![(idx, args.as_slice())])
+            .unwrap_or_default(),
+        Some(IrInstr::CondBr {
+            then_block,
+            then_args,
+            else_block,
+            else_args,
+            ..
+        }) => {
+            let mut out = Vec::with_capacity(2);
+            if let Some(&t_idx) = block_by_id.get(then_block) {
+                out.push((t_idx, then_args.as_slice()));
+            }
+            if let Some(&e_idx) = block_by_id.get(else_block) {
+                out.push((e_idx, else_args.as_slice()));
+            }
+            out
+        }
+        Some(IrInstr::SwitchVariant {
+            arms,
+            default_block,
+            ..
+        }) => {
+            let mut out = Vec::with_capacity(arms.len() + 1);
+            for (_, target) in arms {
+                if let Some(&t_idx) = block_by_id.get(target) {
+                    out.push((t_idx, &[][..]));
+                }
+            }
+            if let Some(def) = default_block {
+                if let Some(&d_idx) = block_by_id.get(def) {
+                    out.push((d_idx, &[][..]));
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
 
-/// Returns `true` for IR types that are reference-counted heap allocations.
-fn is_heap_ty(ty: &IrType) -> bool {
-    matches!(
-        ty,
-        IrType::Str
-            | IrType::List(_)
-            | IrType::Map(_, _)
-            | IrType::Option(_)
-            | IrType::ResultType(_, _)
-            | IrType::Chan(_)
-            | IrType::Atomic(_)
-            | IrType::Mutex(_)
-            | IrType::Grad(_)
-            | IrType::Sparse(_)
-            | IrType::TaskGroup
-    )
+fn compute_edge_actions(
+    alive: &HashSet<ValueId>,
+    target_live_in: &HashSet<ValueId>,
+    target_params: &[crate::ir::value::BlockParam],
+    edge_args: &[ValueId],
+    tracked: &HashSet<ValueId>,
+    val_ty: &HashMap<ValueId, IrType>,
+) -> Vec<IrInstr> {
+    let mut vals: Vec<ValueId> = alive.iter().copied().collect();
+    vals.sort_by_key(|v| v.0);
+    let mut retains = Vec::new();
+    let mut releases = Vec::new();
+
+    for v in vals {
+        let param_uses = edge_args
+            .iter()
+            .enumerate()
+            .filter(|(pi, a)| {
+                **a == v
+                    && target_params
+                        .get(*pi)
+                        .is_some_and(|p| tracked.contains(&p.id))
+            })
+            .count();
+        let needed = usize::from(target_live_in.contains(&v)) + param_uses;
+        if needed > 1 {
+            for _ in 0..(needed - 1) {
+                retains.push(IrInstr::Retain { ptr: v });
+            }
+        } else if needed == 0 {
+            releases.push(IrInstr::Release {
+                ptr: v,
+                ty: val_ty[&v].clone(),
+            });
+        }
+    }
+
+    retains.extend(releases);
+    retains
+}
+
+fn annotate_function(
+    func: &mut IrFunction,
+    module_fns: &HashSet<String>,
+    enum_defs: &EnumDefMap,
+    borrowed_params: &[bool],
+    stack_structs: &HashSet<ValueId>,
+) {
+    let n = func.blocks.len();
+    if n == 0 {
+        return;
+    }
+
+    let mut block_by_id: HashMap<BlockId, usize> = HashMap::with_capacity(n);
+    for (i, b) in func.blocks.iter().enumerate() {
+        block_by_id.insert(b.id, i);
+    }
+
+    // 1. Reachability from entry block 0.
+    let mut reachable = vec![false; n];
+    {
+        let mut stack = vec![0usize];
+        reachable[0] = true;
+        while let Some(bi) = stack.pop() {
+            for succ in block_successors(&func.blocks[bi]) {
+                if let Some(&s) = block_by_id.get(&succ) {
+                    if !reachable[s] {
+                        reachable[s] = true;
+                        stack.push(s);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Collect tracked heap SSA values H, their types, and their unique def blocks.
+    let is_poll = func.name.starts_with("__poll_");
+    let mut tracked: HashSet<ValueId> = HashSet::new();
+    let mut val_ty: HashMap<ValueId, IrType> = HashMap::new();
+    let mut def_block: HashMap<ValueId, usize> = HashMap::new();
+    let mut entry_retain_params: Vec<ValueId> = Vec::new();
+
+    for (bi, block) in func.blocks.iter().enumerate() {
+        if !reachable[bi] {
+            continue;
+        }
+        for (pi, param) in block.params.iter().enumerate() {
+            if bi == 0
+                && ((is_poll && pi == 0) || borrowed_params.get(pi).copied().unwrap_or(false))
+            {
+                continue;
+            }
+            if is_heap_ty_with_enums(&param.ty, Some(enum_defs)) {
+                tracked.insert(param.id);
+                val_ty.insert(param.id, param.ty.clone());
+                def_block.insert(param.id, bi);
+                if bi == 0 {
+                    entry_retain_params.push(param.id);
+                }
+            }
+        }
+        for instr in &block.instrs {
+            if let Some(r) = instr.result() {
+                if matches!(instr, IrInstr::ConstStr { .. }) || stack_structs.contains(&r) {
+                    continue;
+                }
+                if let Some(ty) = func.value_types.get(&r) {
+                    if is_heap_ty_with_enums(ty, Some(enum_defs)) {
+                        tracked.insert(r);
+                        val_ty.insert(r, ty.clone());
+                        def_block.insert(r, bi);
+                    }
+                }
+            }
+        }
+    }
+
+    if tracked.is_empty() {
+        return;
+    }
+
+    // 3. Dominator sets across reachable blocks.
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, block) in func.blocks.iter().enumerate() {
+        if !reachable[i] {
+            continue;
+        }
+        for succ in block_successors(block) {
+            if let Some(&s) = block_by_id.get(&succ) {
+                if reachable[s] {
+                    preds[s].push(i);
+                }
+            }
+        }
+    }
+
+    let all_reachable: HashSet<usize> = (0..n).filter(|&i| reachable[i]).collect();
+    let mut dom: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+    dom[0].insert(0);
+    for i in 1..n {
+        if reachable[i] {
+            dom[i] = all_reachable.clone();
+        }
+    }
+    let mut dom_changed = true;
+    while dom_changed {
+        dom_changed = false;
+        for i in 1..n {
+            if !reachable[i] || preds[i].is_empty() {
+                continue;
+            }
+            let mut new_dom = all_reachable.clone();
+            for &p in &preds[i] {
+                new_dom = new_dom.intersection(&dom[p]).copied().collect();
+            }
+            new_dom.insert(i);
+            if new_dom != dom[i] {
+                dom[i] = new_dom;
+                dom_changed = true;
+            }
+        }
+    }
+
+    // 4. Split blocks into body vs terminator, collect defs and uses.
+    let mut body_ends: Vec<usize> = vec![0; n];
+    let mut defs: Vec<HashSet<ValueId>> = vec![HashSet::new(); n];
+    let mut body_uses: Vec<HashSet<ValueId>> = vec![HashSet::new(); n];
+    let mut term_direct_uses: Vec<HashSet<ValueId>> = vec![HashSet::new(); n];
+
+    for (bi, block) in func.blocks.iter().enumerate() {
+        if !reachable[bi] {
+            continue;
+        }
+        let body_end = if block.instrs.last().is_some_and(|i| i.is_terminator()) {
+            block.instrs.len() - 1
+        } else {
+            block.instrs.len()
+        };
+        body_ends[bi] = body_end;
+
+        for (pi, param) in block.params.iter().enumerate() {
+            if bi == 0 && is_poll && pi == 0 {
+                continue;
+            }
+            if tracked.contains(&param.id) {
+                defs[bi].insert(param.id);
+            }
+        }
+        for instr in &block.instrs[..body_end] {
+            for op in instr.operands() {
+                if tracked.contains(&op) {
+                    body_uses[bi].insert(op);
+                }
+            }
+            if let Some(r) = instr.result() {
+                if tracked.contains(&r) {
+                    defs[bi].insert(r);
+                }
+            }
+        }
+        if body_end < block.instrs.len() {
+            match &block.instrs[body_end] {
+                IrInstr::Return { values } => {
+                    for v in values {
+                        if tracked.contains(v) {
+                            term_direct_uses[bi].insert(*v);
+                        }
+                    }
+                }
+                IrInstr::Panic { msg, .. } => {
+                    if tracked.contains(msg) {
+                        term_direct_uses[bi].insert(*msg);
+                    }
+                }
+                IrInstr::SwitchVariant { scrutinee, .. } => {
+                    if tracked.contains(scrutinee) {
+                        term_direct_uses[bi].insert(*scrutinee);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 5. Exact backward liveness fixed point over reachable blocks.
+    let mut live_in: Vec<HashSet<ValueId>> = vec![HashSet::new(); n];
+    let mut live_out: Vec<HashSet<ValueId>> = vec![HashSet::new(); n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in (0..n).rev() {
+            if !reachable[bi] {
+                continue;
+            }
+            let body_end = body_ends[bi];
+            let term = func.blocks[bi].instrs.get(body_end);
+            let mut new_out: HashSet<ValueId> = HashSet::new();
+            for (s_idx, args_s) in outgoing_edges(term, &block_by_id) {
+                if !reachable[s_idx] {
+                    continue;
+                }
+                for &v in &live_in[s_idx] {
+                    if dom[bi].contains(&def_block[&v]) {
+                        new_out.insert(v);
+                    }
+                }
+                for (pi, &arg) in args_s.iter().enumerate() {
+                    if tracked.contains(&arg)
+                        && dom[bi].contains(&def_block[&arg])
+                        && func.blocks[s_idx]
+                            .params
+                            .get(pi)
+                            .is_some_and(|p| tracked.contains(&p.id))
+                    {
+                        new_out.insert(arg);
+                    }
+                }
+            }
+
+            let mut new_in: HashSet<ValueId> = new_out.clone();
+            new_in.extend(body_uses[bi].iter().copied());
+            new_in.extend(term_direct_uses[bi].iter().copied());
+            new_in.retain(|v| !defs[bi].contains(v) && dom[bi].contains(&def_block[v]));
+
+            if new_out != live_out[bi] {
+                live_out[bi] = new_out;
+                changed = true;
+            }
+            if new_in != live_in[bi] {
+                live_in[bi] = new_in;
+                changed = true;
+            }
+        }
+    }
+
+    // 6. Rewrite reachable blocks with entry Retains, post-instruction Retains,
+    //    exact last-use Releases, and edge Retain/Release trampolines.
+    let mut new_trampolines: Vec<IrBlock> = Vec::new();
+    let mut next_block_id = func.blocks.len() as u32;
+
+    for bi in 0..n {
+        if !reachable[bi] {
+            continue;
+        }
+        let body_end = body_ends[bi];
+        let orig_instrs = std::mem::take(&mut func.blocks[bi].instrs);
+        let has_term = body_end < orig_instrs.len();
+        let mut alive_at_term = live_out[bi].clone();
+        if has_term {
+            alive_at_term.extend(term_direct_uses[bi].iter().copied());
+        }
+
+        let mut last_body_use: HashMap<ValueId, usize> = HashMap::new();
+        for (i, instr) in orig_instrs[..body_end].iter().enumerate() {
+            for op in instr.operands() {
+                if tracked.contains(&op) {
+                    last_body_use.insert(op, i);
+                }
+            }
+        }
+
+        let mut new_instrs: Vec<IrInstr> = Vec::with_capacity(orig_instrs.len() + 8);
+        if bi == 0 {
+            for p in &entry_retain_params {
+                new_instrs.push(IrInstr::Retain { ptr: *p });
+            }
+        }
+
+        // Unused block params die immediately at block entry (after entry Retains).
+        for (pi, param) in func.blocks[bi].params.iter().enumerate() {
+            if bi == 0 && is_poll && pi == 0 {
+                continue;
+            }
+            let pid = param.id;
+            if tracked.contains(&pid)
+                && !body_uses[bi].contains(&pid)
+                && !alive_at_term.contains(&pid)
+            {
+                new_instrs.push(IrInstr::Release {
+                    ptr: pid,
+                    ty: val_ty[&pid].clone(),
+                });
+            }
+        }
+
+        let mut instrs_iter = orig_instrs.into_iter();
+        for i in 0..body_end {
+            let instr = instrs_iter.next().expect("body instruction exists");
+            let retains = post_instr_retains(&instr, &tracked, module_fns);
+            let res_opt = instr.result();
+            let ops = instr.operands();
+            new_instrs.push(instr);
+            for r in retains {
+                new_instrs.push(IrInstr::Retain { ptr: r });
+            }
+
+            if let Some(r) = res_opt {
+                if tracked.contains(&r)
+                    && !last_body_use.contains_key(&r)
+                    && !alive_at_term.contains(&r)
+                {
+                    new_instrs.push(IrInstr::Release {
+                        ptr: r,
+                        ty: val_ty[&r].clone(),
+                    });
+                }
+            }
+
+            let mut dead_ops: Vec<ValueId> = Vec::new();
+            for op in ops {
+                if tracked.contains(&op)
+                    && last_body_use.get(&op) == Some(&i)
+                    && !alive_at_term.contains(&op)
+                    && !dead_ops.contains(&op)
+                {
+                    dead_ops.push(op);
+                }
+            }
+            dead_ops.sort_by_key(|v| v.0);
+            for op in dead_ops {
+                new_instrs.push(IrInstr::Release {
+                    ptr: op,
+                    ty: val_ty[&op].clone(),
+                });
+            }
+        }
+
+        if let Some(mut term) = instrs_iter.next() {
+            match &mut term {
+                IrInstr::Return { values } => {
+                    let mut vals: Vec<ValueId> = alive_at_term.iter().copied().collect();
+                    vals.sort_by_key(|v| v.0);
+                    for v in vals {
+                        let needed = values.iter().filter(|&&x| x == v).count();
+                        if needed > 1 {
+                            for _ in 0..(needed - 1) {
+                                new_instrs.push(IrInstr::Retain { ptr: v });
+                            }
+                        }
+                    }
+                    new_instrs.push(term);
+                }
+                IrInstr::Panic { .. } => {
+                    new_instrs.push(term);
+                }
+                IrInstr::Br { target, args } => {
+                    if let Some(&s_idx) = block_by_id.get(target) {
+                        if reachable[s_idx] {
+                            let actions = compute_edge_actions(
+                                &alive_at_term,
+                                &live_in[s_idx],
+                                &func.blocks[s_idx].params,
+                                args,
+                                &tracked,
+                                &val_ty,
+                            );
+                            new_instrs.extend(actions);
+                        }
+                    }
+                    new_instrs.push(term);
+                }
+                IrInstr::CondBr {
+                    then_block,
+                    then_args,
+                    else_block,
+                    else_args,
+                    ..
+                } => {
+                    let mut edge_cache: HashMap<(BlockId, Vec<ValueId>), BlockId> = HashMap::new();
+                    let mut rewrite_branch = |target: &mut BlockId, args: &mut Vec<ValueId>| {
+                        let Some(&s_idx) = block_by_id.get(target) else {
+                            return;
+                        };
+                        if !reachable[s_idx] {
+                            return;
+                        }
+                        let actions = compute_edge_actions(
+                            &alive_at_term,
+                            &live_in[s_idx],
+                            &func.blocks[s_idx].params,
+                            args,
+                            &tracked,
+                            &val_ty,
+                        );
+                        if actions.is_empty() {
+                            return;
+                        }
+                        let key = (*target, args.clone());
+                        let tramp_id = if let Some(&existing) = edge_cache.get(&key) {
+                            existing
+                        } else {
+                            let id = BlockId(next_block_id);
+                            next_block_id += 1;
+                            let mut t_instrs = actions;
+                            t_instrs.push(IrInstr::Br {
+                                target: *target,
+                                args: std::mem::take(args),
+                            });
+                            new_trampolines.push(IrBlock {
+                                id,
+                                name: Some(format!("gc_edge_{}", id.0)),
+                                params: Vec::new(),
+                                instrs: t_instrs,
+                            });
+                            edge_cache.insert(key, id);
+                            id
+                        };
+                        *target = tramp_id;
+                        args.clear();
+                    };
+                    rewrite_branch(then_block, then_args);
+                    rewrite_branch(else_block, else_args);
+                    new_instrs.push(term);
+                }
+                IrInstr::SwitchVariant {
+                    arms,
+                    default_block,
+                    ..
+                } => {
+                    let mut edge_cache: HashMap<BlockId, BlockId> = HashMap::new();
+                    let mut rewrite_switch = |target: &mut BlockId| {
+                        let Some(&s_idx) = block_by_id.get(target) else {
+                            return;
+                        };
+                        if !reachable[s_idx] {
+                            return;
+                        }
+                        let actions = compute_edge_actions(
+                            &alive_at_term,
+                            &live_in[s_idx],
+                            &func.blocks[s_idx].params,
+                            &[],
+                            &tracked,
+                            &val_ty,
+                        );
+                        if actions.is_empty() {
+                            return;
+                        }
+                        let tramp_id = if let Some(&existing) = edge_cache.get(target) {
+                            existing
+                        } else {
+                            let id = BlockId(next_block_id);
+                            next_block_id += 1;
+                            let mut t_instrs = actions;
+                            t_instrs.push(IrInstr::Br {
+                                target: *target,
+                                args: Vec::new(),
+                            });
+                            new_trampolines.push(IrBlock {
+                                id,
+                                name: Some(format!("gc_edge_{}", id.0)),
+                                params: Vec::new(),
+                                instrs: t_instrs,
+                            });
+                            edge_cache.insert(*target, id);
+                            id
+                        };
+                        *target = tramp_id;
+                    };
+                    for (_, target) in arms.iter_mut() {
+                        rewrite_switch(target);
+                    }
+                    if let Some(def) = default_block.as_mut() {
+                        rewrite_switch(def);
+                    }
+                    new_instrs.push(term);
+                }
+                _ => {
+                    new_instrs.push(term);
+                }
+            }
+        }
+
+        func.blocks[bi].instrs = new_instrs;
+    }
+
+    func.blocks.extend(new_trampolines);
+    rebuild_value_defs(func);
+}
+
+fn rebuild_value_defs(func: &mut IrFunction) {
+    let mut defs: HashMap<ValueId, ValueDef> = HashMap::new();
+    for block in &func.blocks {
+        for param in &block.params {
+            defs.insert(param.id, ValueDef::BlockParam { block: block.id });
+        }
+        for (index, instr) in block.instrs.iter().enumerate() {
+            if let Some(result) = instr.result() {
+                defs.insert(
+                    result,
+                    ValueDef::InstrResult {
+                        block: block.id,
+                        instr: InstrId(index as u32),
+                    },
+                );
+            }
+        }
+    }
+    func.value_defs = defs;
 }
 
 // ---------------------------------------------------------------------------
@@ -796,10 +1036,9 @@ mod tests {
     }
 
     #[test]
-    fn call_results_receive_a_matching_retain() {
-        // A heap value returned from an IRIS-defined function must be retained
-        // by the caller: the caller releases it at last use, and without this
-        // Retain a borrowed return would be freed while its owner still needs it.
+    fn module_call_returns_plus_one_without_duplicate_retain() {
+        // Callees return +1 owned references; callers take ownership directly
+        // without re-retaining and release at last use.
         let src = r#"
             def build(n: i64) -> list<i64> {
                 val xs: list<i64> = list()
@@ -817,15 +1056,20 @@ mod tests {
         "#;
         let ir = compile(src, "test", EmitKind::Ir).expect("should compile");
         let lines: Vec<&str> = ir.lines().collect();
-        let balanced = lines.windows(2).any(|w| {
+        let dup_retain = lines.windows(2).any(|w| {
             let call = w[0].trim();
             call.starts_with('%')
                 && call.contains("= call @build")
                 && w[1].trim().starts_with("retain ")
         });
         assert!(
-            balanced,
-            "the call result must be retained so its last-use release is balanced: {}",
+            !dup_retain,
+            "module call already returns +1 and must not double-retain: {}",
+            ir
+        );
+        assert!(
+            ir.contains("release"),
+            "caller must release returned +1 reference at last use: {}",
             ir
         );
     }
@@ -867,7 +1111,7 @@ mod tests {
     }
 
     #[test]
-    fn returned_struct_heap_field_is_not_released() {
+    fn returned_struct_owns_its_heap_field_cleanly() {
         let src = r#"
             record Boxed { xs: list<i64>, }
             def build() -> Boxed {
@@ -877,9 +1121,22 @@ mod tests {
             }
         "#;
         let ir = compile(src, "test", EmitKind::Ir).expect("should compile");
-        assert!(
-            !ir.contains("release %"),
-            "returned struct field should keep heap members alive:\n{}",
+        let retain_count = ir
+            .lines()
+            .filter(|l| l.trim().starts_with("retain "))
+            .count();
+        let release_count = ir
+            .lines()
+            .filter(|l| l.trim().starts_with("release "))
+            .count();
+        assert_eq!(
+            retain_count, 3,
+            "expected retains for xs, field store into Boxed, and Boxed result:\n{}",
+            ir
+        );
+        assert_eq!(
+            release_count, 1,
+            "expected exactly one release of local xs after Boxed retains its field:\n{}",
             ir
         );
     }
@@ -908,8 +1165,6 @@ mod tests {
 
     #[test]
     fn borrowed_list_element_survives_caller() {
-        // An IRIS function returning a list_get result must not free the
-        // element while the list still owns it.
         let src = r#"
             def first(xs: list<i64>) -> i64 {
                 list_get(xs, 0)
@@ -923,6 +1178,29 @@ mod tests {
         "#;
         let ir = compile(src, "test", EmitKind::Ir).expect("should compile");
         assert!(ir.contains("retain"), "IR should contain retain: {}", ir);
+        assert!(ir.contains("release"), "IR should contain release: {}", ir);
+    }
+
+    #[test]
+    fn diamond_branch_dead_value_releases_on_edge() {
+        let src = r#"
+            def maybe_use(flag: bool) -> i64 {
+                val xs: list<i64> = list()
+                val _ = list_push(xs, 7)
+                if flag {
+                    list_len(xs)
+                } else {
+                    0
+                }
+            }
+        "#;
+        let ir = compile(src, "test", EmitKind::Ir).expect("should compile");
+        assert!(ir.contains("retain"), "IR should retain xs: {}", ir);
+        assert!(
+            ir.contains("release"),
+            "IR should release xs on both branches (last-use and else edge): {}",
+            ir
+        );
     }
 
     #[test]

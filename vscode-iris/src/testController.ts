@@ -1,8 +1,9 @@
 import * as vscode from 'vscode';
 import * as childProcess from 'child_process';
 import * as path from 'path';
+import { buildGlobalFlags } from './commands';
 
-const TEST_FUNCTION = /^(?:pub\s+)?(?:async\s+)?def\s+(test_[A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)/gm;
+const TEST_FUNCTION = /^\s*(?:@[A-Za-z_]\w*(?:\([^)]*\))?\s+)*(?:pub\s+)?(?:async\s+)?def\s+(test_[A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)/gm;
 
 /** Replace comments and quoted literals with spaces while preserving offsets. */
 function codeOnly(source: string): string {
@@ -207,8 +208,9 @@ export class IrisTestController implements vscode.Disposable {
             }
             run.started(item);
             const started = Date.now();
+            const flags = buildGlobalFlags(vscode.workspace.getConfiguration('iris'));
             const result = await this.runProcess(
-                ['test', item.uri.fsPath, '--filter', item.label, '--no-color'],
+                [...flags, 'test', item.uri.fsPath, '--filter', item.label, '--no-color'],
                 path.dirname(item.uri.fsPath),
                 token,
             );

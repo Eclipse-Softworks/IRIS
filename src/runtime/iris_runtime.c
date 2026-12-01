@@ -108,26 +108,129 @@ static void iris_sandbox_track_conn_open(int64_t fd);
 static void iris_sandbox_track_conn_close(int64_t fd);
 static void iris_sandbox_verify_accepted_peer(int64_t fd);
 
-// Dynamic allocations registry, to tell heap strings from static string
-// constants when freeing. A hash set (open addressing, linear probing): it
-// used to be a flat array searched linearly on every string free and every
-// realloc, which made programs quadratic in their allocation count -- a loop
-// building 200k strings spent 25 s in exit cleanup alone.
-static pthread_mutex_t ds_mu = PTHREAD_MUTEX_INITIALIZER;
-#define DS_TOMBSTONE ((void *)(uintptr_t)1)
-static void **ds_slots = NULL;
-static size_t *ds_sizes = NULL; /* allocation size for each live pointer */
-static size_t ds_cap = 0;       /* a power of two */
-static size_t ds_used = 0;      /* live entries plus tombstones */
-static size_t ds_live = 0;
+// Inline allocation header + 64-shard membership set. Every xmalloc/xcalloc/
+// xrealloc payload is preceded by an IrisAllocHeader storing refcount, kind,
+// size, weak-ref list, and optional native record destructor — eliminating the
+// 3 global hash tables (ds_slots, rc_table, native_drop_slots) and their
+// per-op global mutex contention.
+//
+// Safety invariant: foreign C strings, static string literals, and list-chunk
+// arena IrisVals are NOT in alloc_shards, so alloc_shard_contains(ptr) is
+// checked before reading ((IrisAllocHeader *)ptr) - 1.
 
-/* Raw allocation diagnostics. These count every xmalloc-family allocation,
- * including buffers that never enter the RC table (record blocks, list data,
- * map buckets, JIT state, ...). */
+typedef char iris_static_assert_irisval_abi[
+    (sizeof(IrisVal) == 16 && offsetof(IrisVal, i64) == 8) ? 1 : -1];
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+static inline int64_t iris_atom_load_i64(const volatile int64_t *p) {
+  return _InterlockedCompareExchange64((volatile LONG64 *)p, 0, 0);
+}
+static inline void iris_atom_store_i64(volatile int64_t *p, int64_t v) {
+  _InterlockedExchange64((volatile LONG64 *)p, v);
+}
+static inline int64_t iris_atom_add_i64(volatile int64_t *p, int64_t d) {
+  return _InterlockedExchangeAdd64((volatile LONG64 *)p, d);
+}
+#else
+static inline int64_t iris_atom_load_i64(const int64_t *p) {
+  return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+static inline void iris_atom_store_i64(int64_t *p, int64_t v) {
+  __atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
+static inline int64_t iris_atom_add_i64(int64_t *p, int64_t d) {
+  return __atomic_fetch_add(p, d, __ATOMIC_ACQ_REL);
+}
+#endif
+
+typedef struct IrisAllocHeader {
+  int64_t rc;
+  int64_t scan_count;
+  size_t bytes;
+  IrisNativeDropFn drop_fn;
+  IrisWeakRef *weak_refs;
+  int32_t kind;
+  uint8_t color;
+  uint8_t buffered;
+  uint8_t immortal;
+  uint8_t tracked_rc;
+} IrisAllocHeader;
+
+typedef char iris_static_assert_hdr_align[
+    (sizeof(IrisAllocHeader) % 16 == 0) ? 1 : -1];
+
+static inline IrisAllocHeader *iris_hdr(void *ptr) {
+  return ((IrisAllocHeader *)ptr) - 1;
+}
+
+#define ALLOC_SHARDS 64
+#define DS_TOMBSTONE ((void *)(uintptr_t)1)
+
+typedef struct {
+  pthread_mutex_t mu;
+  void **slots;
+  size_t cap;
+  size_t used;
+  size_t live;
+} IrisAllocShard;
+
+static IrisAllocShard alloc_shards[ALLOC_SHARDS];
+static pthread_mutex_t alloc_shards_init_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t alloc_shards_ready = 0;
+
+static inline void ensure_alloc_shards(void) {
+  if (iris_atom_load_i64(&alloc_shards_ready) != 0)
+    return;
+  pthread_mutex_lock(&alloc_shards_init_mu);
+  if (iris_atom_load_i64(&alloc_shards_ready) == 0) {
+    for (size_t i = 0; i < ALLOC_SHARDS; i++) {
+      pthread_mutex_init(&alloc_shards[i].mu, NULL);
+      alloc_shards[i].slots = NULL;
+      alloc_shards[i].cap = 0;
+      alloc_shards[i].used = 0;
+      alloc_shards[i].live = 0;
+    }
+    iris_atom_store_i64(&alloc_shards_ready, 1);
+  }
+  pthread_mutex_unlock(&alloc_shards_init_mu);
+}
+
+static inline size_t alloc_shard_idx(const void *ptr) {
+  return (((uintptr_t)ptr >> 6) ^ ((uintptr_t)ptr >> 13)) & (ALLOC_SHARDS - 1);
+}
+
+/* Raw allocation diagnostics (atomic across shards). */
 static int64_t g_raw_allocs = 0;
 static int64_t g_raw_frees = 0;
 static int64_t g_raw_bytes_live = 0;
 static int64_t g_raw_bytes_peak = 0;
+static int64_t g_tasks_live = 0;
+
+/* RC statistics (atomic). */
+static int64_t gc_total_allocated = 0;
+static int64_t gc_total_freed = 0;
+static int64_t gc_cycles_collected = 0;
+static int64_t gc_weak_refs_invalidated = 0;
+static int64_t gc_rc_live = 0;
+static int64_t gc_auto_threshold = 10000;
+
+static void update_raw_bytes_peak(int64_t cur) {
+  int64_t peak = iris_atom_load_i64(&g_raw_bytes_peak);
+  while (cur > peak) {
+#if defined(_MSC_VER)
+    int64_t prev = _InterlockedCompareExchange64(
+        (volatile LONG64 *)&g_raw_bytes_peak, cur, peak);
+    if (prev == peak)
+      break;
+    peak = prev;
+#else
+    if (__atomic_compare_exchange_n(&g_raw_bytes_peak, &peak, cur, 1,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      break;
+#endif
+  }
+}
 
 /* Allocation-site counters. Codegen sets the site before each instrumented
  * allocation; zero means an instrumented or runtime-internal allocation. */
@@ -163,136 +266,92 @@ static void alloc_site_record(size_t bytes) {
 
 void iris_set_alloc_site(int64_t site) { iris_alloc_site = site; }
 
-static size_t ds_hash(void *ptr, size_t cap) {
+static size_t ds_hash(const void *ptr, size_t cap) {
   uint64_t v = (uint64_t)(uintptr_t)ptr >> 4;
   v *= 0x9E3779B97F4A7C15ULL;
   return (size_t)(v >> 32) & (cap - 1);
 }
 
-/* Must be called with ds_mu held. */
-static void ds_rehash_locked(size_t cap) {
+static void shard_rehash_locked(IrisAllocShard *s, size_t cap) {
   void **slots = (void **)calloc(cap, sizeof(void *));
-  size_t *sizes = (size_t *)calloc(cap, sizeof(size_t));
-  if (!slots || !sizes) {
-    free(slots);
-    free(sizes);
-    return; /* keep probing the old table */
-  }
-  for (size_t i = 0; i < ds_cap; i++) {
-    void *p = ds_slots[i];
+  if (!slots)
+    return;
+  for (size_t i = 0; i < s->cap; i++) {
+    void *p = s->slots[i];
     if (!p || p == DS_TOMBSTONE)
       continue;
     size_t h = ds_hash(p, cap);
     while (slots[h])
       h = (h + 1) & (cap - 1);
     slots[h] = p;
-    sizes[h] = ds_sizes ? ds_sizes[i] : 0;
   }
-  free(ds_slots);
-  free(ds_sizes);
-  ds_slots = slots;
-  ds_sizes = sizes;
-  ds_cap = cap;
-  ds_used = ds_live;
+  free(s->slots);
+  s->slots = slots;
+  s->cap = cap;
+  s->used = s->live;
 }
 
-/* Must be called with ds_mu held. */
-static void ds_add_locked(void *ptr, size_t bytes) {
-  if (ds_cap == 0 || (ds_used + 1) * 2 > ds_cap) {
-    /* Grow when live entries are dense; otherwise just drop tombstones. */
+static void shard_add_locked(IrisAllocShard *s, void *ptr) {
+  if (s->cap == 0 || (s->used + 1) * 2 > s->cap) {
     size_t cap =
-        ds_cap == 0 ? 1024 : ((ds_live + 1) * 4 > ds_cap ? ds_cap * 2 : ds_cap);
-    ds_rehash_locked(cap);
-    if (!ds_slots)
+        s->cap == 0 ? 128 : ((s->live + 1) * 4 > s->cap ? s->cap * 2 : s->cap);
+    shard_rehash_locked(s, cap);
+    if (!s->slots)
       return;
   }
-  size_t h = ds_hash(ptr, ds_cap);
+  size_t h = ds_hash(ptr, s->cap);
   size_t reuse = (size_t)-1;
-  while (ds_slots[h]) {
-    if (ds_slots[h] == ptr)
-      return; /* already recorded */
-    if (ds_slots[h] == DS_TOMBSTONE && reuse == (size_t)-1)
+  while (s->slots[h]) {
+    if (s->slots[h] == ptr)
+      return;
+    if (s->slots[h] == DS_TOMBSTONE && reuse == (size_t)-1)
       reuse = h;
-    h = (h + 1) & (ds_cap - 1);
+    h = (h + 1) & (s->cap - 1);
   }
   if (reuse != (size_t)-1) {
-    ds_slots[reuse] = ptr;
-    ds_sizes[reuse] = bytes;
+    s->slots[reuse] = ptr;
   } else {
-    ds_slots[h] = ptr;
-    ds_sizes[h] = bytes;
-    ds_used++;
+    s->slots[h] = ptr;
+    s->used++;
   }
-  ds_live++;
+  s->live++;
 }
 
-/* Must be called with ds_mu held. */
-static int ds_remove_locked(void *ptr, size_t *out_bytes) {
-  if (ds_cap == 0)
+static int shard_contains_locked(const IrisAllocShard *s, const void *ptr) {
+  if (s->cap == 0)
     return 0;
-  size_t h = ds_hash(ptr, ds_cap);
-  while (ds_slots[h]) {
-    if (ds_slots[h] == ptr) {
-      if (out_bytes)
-        *out_bytes = ds_sizes ? ds_sizes[h] : 0;
-      ds_slots[h] = DS_TOMBSTONE;
-      ds_sizes[h] = 0;
-      ds_live--;
+  size_t h = ds_hash(ptr, s->cap);
+  while (s->slots[h]) {
+    if (s->slots[h] == ptr)
       return 1;
-    }
-    h = (h + 1) & (ds_cap - 1);
+    h = (h + 1) & (s->cap - 1);
   }
   return 0;
 }
 
-static void ds_add(void *ptr, size_t bytes) {
-  if (!ptr)
-    return;
-  pthread_mutex_lock(&ds_mu);
-  ds_add_locked(ptr, bytes);
-  g_raw_allocs++;
-  g_raw_bytes_live += (int64_t)bytes;
-  if (g_raw_bytes_live > g_raw_bytes_peak)
-    g_raw_bytes_peak = g_raw_bytes_live;
-  pthread_mutex_unlock(&ds_mu);
-  alloc_site_record(bytes);
-}
-
-static int ds_contains_and_remove(void *ptr, size_t *out_bytes) {
-  if (!ptr)
+static int shard_remove_locked(IrisAllocShard *s, const void *ptr) {
+  if (s->cap == 0)
     return 0;
-  pthread_mutex_lock(&ds_mu);
-  size_t bytes = 0;
-  int found = ds_remove_locked(ptr, &bytes);
-  if (found) {
-    g_raw_frees++;
-    g_raw_bytes_live -= (int64_t)bytes;
-    if (out_bytes)
-      *out_bytes = bytes;
-  }
-  pthread_mutex_unlock(&ds_mu);
-  return found;
-}
-
-/* Whether `ptr` was allocated on its own (by xmalloc). A value stored by value
- * inside a list's chunk arena was not, and must never be freed on its own or
- * shared with another list. */
-static int ds_contains(void *ptr) {
-  if (!ptr)
-    return 0;
-  pthread_mutex_lock(&ds_mu);
-  int found = 0;
-  if (ds_cap != 0) {
-    size_t h = ds_hash(ptr, ds_cap);
-    while (ds_slots[h]) {
-      if (ds_slots[h] == ptr) {
-        found = 1;
-        break;
-      }
-      h = (h + 1) & (ds_cap - 1);
+  size_t h = ds_hash(ptr, s->cap);
+  while (s->slots[h]) {
+    if (s->slots[h] == ptr) {
+      s->slots[h] = DS_TOMBSTONE;
+      s->live--;
+      return 1;
     }
+    h = (h + 1) & (s->cap - 1);
   }
-  pthread_mutex_unlock(&ds_mu);
+  return 0;
+}
+
+static int ds_contains(void *ptr) {
+  if (!ptr || (uintptr_t)ptr <= (uintptr_t)0xFFFF)
+    return 0;
+  ensure_alloc_shards();
+  IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
+  pthread_mutex_lock(&s->mu);
+  int found = shard_contains_locked(s, ptr);
+  pthread_mutex_unlock(&s->mu);
   return found;
 }
 /* A program error (failed assert, panic, out-of-bounds index, overflow):
@@ -845,55 +904,115 @@ static void iris_ui_pool_ext_sub(IrisUiPool *p, void *ptr) {
   pthread_mutex_unlock(&p->mu);
 }
 
+static void invalidate_weak_refs_hdr_locked(IrisAllocHeader *hdr) {
+  if (!hdr)
+    return;
+  IrisWeakRef *w = hdr->weak_refs;
+  int64_t inv = 0;
+  while (w) {
+    w->target = NULL;
+    inv++;
+    w = w->next_weak;
+  }
+  if (inv > 0)
+    iris_atom_add_i64(&gc_weak_refs_invalidated, inv);
+  hdr->weak_refs = NULL;
+}
+
 static void xfree(void *ptr) {
-  if (!ptr)
+  if (!ptr || (uintptr_t)ptr <= (uintptr_t)0xFFFF)
     return;
   if (iris_ui_pool_any)
     iris_ui_pool_forget_any(ptr);
-  size_t bytes = 0;
-  ds_contains_and_remove(ptr, &bytes);
-  free(ptr);
+  ensure_alloc_shards();
+  IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
+  pthread_mutex_lock(&s->mu);
+  int found = shard_remove_locked(s, ptr);
+  if (!found) {
+    pthread_mutex_unlock(&s->mu);
+    return;
+  }
+  IrisAllocHeader *hdr = iris_hdr(ptr);
+  invalidate_weak_refs_hdr_locked(hdr);
+  size_t bytes = hdr->bytes;
+  int count_stats = (hdr->immortal == 0);
+  pthread_mutex_unlock(&s->mu);
+  if (count_stats) {
+    iris_atom_add_i64(&g_raw_frees, 1);
+    iris_atom_add_i64(&g_raw_bytes_live, -(int64_t)bytes);
+  }
+  free(hdr);
 }
 
-static void *xmalloc(size_t n) {
-  void *p = malloc(n);
-  if (!p) {
+static void *xmalloc_raw(size_t n, int track_stats, int track_pool) {
+  size_t alloc_n = n > 0 ? n : 1;
+  IrisAllocHeader *hdr =
+      (IrisAllocHeader *)malloc(sizeof(IrisAllocHeader) + alloc_n);
+  if (!hdr) {
     fprintf(stderr, "iris: out of memory\n");
     iris_fatal();
   }
-  ds_add(p, n);
-  if (iris_active_ui_pool)
+  memset(hdr, 0, sizeof(*hdr));
+  hdr->bytes = n;
+  void *p = (void *)(hdr + 1);
+  ensure_alloc_shards();
+  IrisAllocShard *s = &alloc_shards[alloc_shard_idx(p)];
+  pthread_mutex_lock(&s->mu);
+  shard_add_locked(s, p);
+  pthread_mutex_unlock(&s->mu);
+  if (track_stats) {
+    iris_atom_add_i64(&g_raw_allocs, 1);
+    int64_t live = iris_atom_add_i64(&g_raw_bytes_live, (int64_t)n) + (int64_t)n;
+    update_raw_bytes_peak(live);
+    alloc_site_record(n);
+  }
+  if (track_pool && iris_active_ui_pool)
     iris_ui_pool_track_alloc(iris_active_ui_pool, p, n);
   return p;
 }
 
+static void *xmalloc(size_t n) { return xmalloc_raw(n, 1, 1); }
+
 static void *xcalloc(size_t n, size_t sz) {
-  void *p = calloc(n, sz);
-  if (!p) {
-    fprintf(stderr, "iris: out of memory\n");
-    iris_fatal();
-  }
-  ds_add(p, n * sz);
-  if (iris_active_ui_pool)
-    iris_ui_pool_track_alloc(iris_active_ui_pool, p, n * sz);
+  size_t total = n * sz;
+  void *p = xmalloc_raw(total, 1, 1);
+  if (total > 0)
+    memset(p, 0, total);
   return p;
 }
 
 static void *xrealloc(void *p, size_t n) {
-  if (p) {
-    if (iris_ui_pool_any)
-      iris_ui_pool_forget_any(p);
-    pthread_mutex_lock(&ds_mu);
-    ds_remove_locked(p, NULL);
-    pthread_mutex_unlock(&ds_mu);
-  }
+  if (!p)
+    return xmalloc(n);
+  if (iris_ui_pool_any)
+    iris_ui_pool_forget_any(p);
+  ensure_alloc_shards();
+  IrisAllocShard *old_s = &alloc_shards[alloc_shard_idx(p)];
+  pthread_mutex_lock(&old_s->mu);
+  int found = shard_remove_locked(old_s, p);
+  pthread_mutex_unlock(&old_s->mu);
+  if (!found)
+    return xmalloc(n);
 
-  void *q = realloc(p, n);
-  if (!q) {
+  IrisAllocHeader *old_hdr = iris_hdr(p);
+  size_t old_bytes = old_hdr->bytes;
+  size_t alloc_n = n > 0 ? n : 1;
+  IrisAllocHeader *new_hdr =
+      (IrisAllocHeader *)realloc(old_hdr, sizeof(IrisAllocHeader) + alloc_n);
+  if (!new_hdr) {
     fprintf(stderr, "iris: out of memory\n");
     iris_fatal();
   }
-  ds_add(q, n);
+  new_hdr->bytes = n;
+  void *q = (void *)(new_hdr + 1);
+  IrisAllocShard *new_s = &alloc_shards[alloc_shard_idx(q)];
+  pthread_mutex_lock(&new_s->mu);
+  shard_add_locked(new_s, q);
+  pthread_mutex_unlock(&new_s->mu);
+  int64_t delta = (int64_t)n - (int64_t)old_bytes;
+  int64_t live = iris_atom_add_i64(&g_raw_bytes_live, delta) + delta;
+  update_raw_bytes_peak(live);
+  alloc_site_record(n);
   if (iris_active_ui_pool)
     iris_ui_pool_track_alloc(iris_active_ui_pool, q, n);
   return q;
@@ -912,11 +1031,7 @@ void *iris_alloc_bytes(uint64_t bytes) {
   return xmalloc((size_t)(bytes == 0 ? 1 : bytes));
 }
 
-void iris_free_bytes(void *ptr) {
-  if (ptr)
-    iris_forget_native_drop(ptr);
-  xfree(ptr);
-}
+void iris_free_bytes(void *ptr) { xfree(ptr); }
 
 /* Derived from LLVM compiler-rt's x86_64/chkstk.S (Apache-2.0 WITH
  * LLVM-exception):
@@ -961,9 +1076,15 @@ void iris_mingw_main(void) {}
 // Boxing / Unboxing
 // ---------------------------------------------------------------------------
 
-static IrisVal *box_heap_ref(IrisTag tag, void *ptr, int32_t rc_kind) {
-  IrisVal *r = xmalloc(sizeof(IrisVal));
+static inline IrisVal *iris_alloc_val(IrisTag tag) {
+  IrisVal *r = (IrisVal *)xmalloc(sizeof(IrisVal));
   r->tag = tag;
+  r->vflags = 0;
+  return r;
+}
+
+static IrisVal *box_heap_ref(IrisTag tag, void *ptr, int32_t rc_kind) {
+  IrisVal *r = iris_alloc_val(tag);
   r->ptr = ptr;
   if (ptr)
     iris_retain_kind(ptr, rc_kind);
@@ -981,38 +1102,32 @@ static void *unbox_heap_ref(IrisVal *v, IrisTag expected_tag,
 }
 
 IrisVal *iris_box_i64(int64_t v) {
-  IrisVal *r = xmalloc(sizeof(IrisVal));
-  r->tag = IRIS_TAG_I64;
+  IrisVal *r = iris_alloc_val(IRIS_TAG_I64);
   r->i64 = v;
   return r;
 }
 IrisVal *iris_box_i32(int32_t v) {
-  IrisVal *r = xmalloc(sizeof(IrisVal));
-  r->tag = IRIS_TAG_I32;
+  IrisVal *r = iris_alloc_val(IRIS_TAG_I32);
   r->i32 = v;
   return r;
 }
 IrisVal *iris_box_f64(double v) {
-  IrisVal *r = xmalloc(sizeof(IrisVal));
-  r->tag = IRIS_TAG_F64;
+  IrisVal *r = iris_alloc_val(IRIS_TAG_F64);
   r->f64 = v;
   return r;
 }
 IrisVal *iris_box_f32(float v) {
-  IrisVal *r = xmalloc(sizeof(IrisVal));
-  r->tag = IRIS_TAG_F32;
+  IrisVal *r = iris_alloc_val(IRIS_TAG_F32);
   r->f32 = v;
   return r;
 }
 IrisVal *iris_box_bool(int v) {
-  IrisVal *r = xmalloc(sizeof(IrisVal));
-  r->tag = IRIS_TAG_BOOL;
+  IrisVal *r = iris_alloc_val(IRIS_TAG_BOOL);
   r->boolean = (uint8_t)(v != 0);
   return r;
 }
 IrisVal *iris_box_str(const char *s) {
-  IrisVal *r = xmalloc(sizeof(IrisVal));
-  r->tag = IRIS_TAG_STR;
+  IrisVal *r = iris_alloc_val(IRIS_TAG_STR);
   r->str = xstrdup(s);
   if (r->str)
     iris_retain_kind(r->str, IRIS_RC_STR);
@@ -1024,8 +1139,7 @@ IrisVal *iris_box_str(const char *s) {
  * release a count someone else took: a record field retained from a split
  * list was freed with the list (and its memory reused) while still in use. */
 static IrisVal *box_owned_str(char *s) {
-  IrisVal *r = xmalloc(sizeof(IrisVal));
-  r->tag = IRIS_TAG_STR;
+  IrisVal *r = iris_alloc_val(IRIS_TAG_STR);
   r->str = s;
   if (s)
     iris_retain_kind(s, IRIS_RC_STR);
@@ -1039,23 +1153,18 @@ IrisVal *iris_box_list(IrisList *list) {
 IrisVal *iris_box_struct(IrisList *fields) {
   return box_heap_ref(IRIS_TAG_STRUCT, fields, IRIS_RC_LIST);
 }
-/* Nominal records are not reference-counted by GcAnnotatePass (local
- * bindings, list_get results, nested record fields, and trait objects hold
- * raw pointers without retaining them). Taking a single IRIS_RC_NATIVE_OBJECT
- * reference on the box caused the first list release or list_set replacement
- * to free a record still referenced by unboxed bindings. Records are
- * reclaimed by frame pools (ui_frame_pool_destroy) or at process exit. */
 IrisVal *iris_box_native_object(void *object) {
-  IrisVal *r = xmalloc(sizeof(IrisVal));
-  r->tag = IRIS_TAG_NATIVE_OBJECT;
-  r->ptr = object;
-  return r;
+  return box_heap_ref(IRIS_TAG_NATIVE_OBJECT, object, IRIS_RC_NATIVE_OBJECT);
 }
 #ifdef IRIS_SANITIZED
-/* Built with IRIS_SANITIZE: report memory errors, not leaks. The runtime
- * keeps some allocations for the life of the process by design (tasks are
- * never freed). ASAN_OPTIONS=detect_leaks=1 turns the leak report back on. */
-const char *__asan_default_options(void) { return "detect_leaks=0"; }
+/* Built with IRIS_SANITIZE: allow IRIS_SANITIZE_LEAKS=1 to enable LeakSanitizer
+ * during leak-hunting runs while keeping fast memory-error checks by default. */
+const char *__asan_default_options(void) {
+  const char *leaks = getenv("IRIS_SANITIZE_LEAKS");
+  if (leaks && leaks[0] && leaks[0] != '0')
+    return "";
+  return "detect_leaks=0";
+}
 #endif
 /* A fixed array of scalars put in a generic slot: a closure capture, a list
  * element, a spawn environment. Generated code keeps such an array on the
@@ -1068,13 +1177,11 @@ IrisVal *iris_box_scalar_array(const void *data, int64_t bytes) {
     memcpy(copy, data, (size_t)bytes);
   return box_heap_ref(IRIS_TAG_NATIVE_OBJECT, copy, IRIS_RC_NATIVE_OBJECT);
 }
-/* Tasks are never freed (a result may still be read through any handle), so
- * a task box holds a plain pointer and takes no reference. */
 IrisVal *iris_box_task(void *task) {
-  IrisVal *r = xmalloc(sizeof(IrisVal));
-  r->tag = IRIS_TAG_TASK;
-  r->ptr = task;
-  return r;
+  return box_heap_ref(IRIS_TAG_TASK, task, IRIS_RC_TASK);
+}
+IrisVal *iris_box_tensor(void *tensor) {
+  return box_heap_ref(IRIS_TAG_TENSOR, tensor, IRIS_RC_TENSOR);
 }
 IrisVal *iris_box_map(IrisMap *map) {
   return box_heap_ref(IRIS_TAG_MAP, map, IRIS_RC_MAP);
@@ -1196,6 +1303,9 @@ void *iris_unbox_task(IrisVal *v) {
 }
 void *iris_unbox_native_object(IrisVal *v) {
   return unbox_heap_ref(v, IRIS_TAG_NATIVE_OBJECT, "unbox_native_object");
+}
+void *iris_unbox_tensor(IrisVal *v) {
+  return unbox_heap_ref(v, IRIS_TAG_TENSOR, "unbox_tensor");
 }
 
 /* The text IRIS prints for a float, the same on both backends (the
@@ -1528,16 +1638,10 @@ char *iris_str_slice(const char *s, int64_t start, int64_t end_idx) {
   return r;
 }
 IrisOption *iris_str_find(const char *s, const char *sub) {
-  IrisOption *opt = xmalloc(sizeof(IrisOption));
   const char *p = strstr(s, sub);
-  if (!p) {
-    opt->has_value = 0;
-    opt->value = NULL;
-  } else {
-    opt->has_value = 1;
-    opt->value = iris_box_i64((int64_t)(p - s));
-  }
-  return opt;
+  if (!p)
+    return iris_make_none();
+  return iris_make_some(iris_box_i64((int64_t)(p - s)));
 }
 char *iris_str_replace(const char *s, const char *old_s, const char *new_s) {
   size_t ls = strlen(s), lo = strlen(old_s), ln = strlen(new_s);
@@ -1727,32 +1831,20 @@ char *iris_value_to_str(IrisVal *v) {
 
 // Parse helpers
 IrisOption *iris_parse_i64(const char *s) {
-  IrisOption *opt = xmalloc(sizeof(IrisOption));
   char *end;
   errno = 0;
   long long v = strtoll(s, &end, 10);
-  if (end == s || *end != '\0' || errno != 0) {
-    opt->has_value = 0;
-    opt->value = NULL;
-  } else {
-    opt->has_value = 1;
-    opt->value = iris_box_i64((int64_t)v);
-  }
-  return opt;
+  if (end == s || *end != '\0' || errno != 0)
+    return iris_make_none();
+  return iris_make_some(iris_box_i64((int64_t)v));
 }
 IrisOption *iris_parse_f64(const char *s) {
-  IrisOption *opt = xmalloc(sizeof(IrisOption));
   char *end;
   errno = 0;
   double v = strtod(s, &end);
-  if (end == s || *end != '\0' || errno != 0) {
-    opt->has_value = 0;
-    opt->value = NULL;
-  } else {
-    opt->has_value = 1;
-    opt->value = iris_box_f64(v);
-  }
-  return opt;
+  if (end == s || *end != '\0' || errno != 0)
+    return iris_make_none();
+  return iris_make_some(iris_box_f64(v));
 }
 
 // ---------------------------------------------------------------------------
@@ -1788,7 +1880,13 @@ double iris_max_f64(double a, double b) { return a > b ? a : b; }
 // Integer overflow-checked arithmetic
 // ---------------------------------------------------------------------------
 
-#if defined(__has_builtin) && __has_builtin(__builtin_add_overflow)
+#ifdef __has_builtin
+#if __has_builtin(__builtin_add_overflow)
+#define IRIS_USE_BUILTIN_OVERFLOW 1
+#endif
+#endif
+
+#ifdef IRIS_USE_BUILTIN_OVERFLOW
 
 int64_t iris_add_checked(int64_t a, int64_t b) {
   int64_t result;
@@ -2945,7 +3043,9 @@ static IrisVal *iris_list_arena_slot(IrisList *l) {
     c->next = l->chunks;
     l->chunks = c;
   }
-  return &l->chunks->items[l->chunks->count++];
+  IrisVal *slot = &l->chunks->items[l->chunks->count++];
+  slot->vflags = IRIS_VFLAG_ARENA;
+  return slot;
 }
 
 /* A scalar that lives inside another list's arena (`push_i64` stores values
@@ -2955,7 +3055,7 @@ static IrisVal *iris_list_arena_slot(IrisList *l) {
  * look separately owned. */
 static int iris_needs_arena_copy(const IrisVal *val) {
   return !iris_is_immediate_tag(val) && iris_tag_is_scalar(val->tag) &&
-         !ds_contains((void *)val);
+         (val->vflags & IRIS_VFLAG_ARENA) != 0;
 }
 
 void iris_list_push(IrisList *l, IrisVal *val) {
@@ -3127,28 +3227,25 @@ IrisMap *iris_map_new(void) {
   m->buckets = xcalloc(m->n_buckets, sizeof(IrisMapEntry *));
   return m;
 }
-void iris_map_set(IrisMap *m, IrisVal *key, IrisVal *val) {
-  /* Stringify the key BEFORE taking the lock: `iris_value_to_str` walks a
-   * list value and would re-enter `iris_list_get`, deadlocking on a
-   * non-recursive mutex. */
-  char *key_str = iris_value_to_str(key);
+void iris_map_set_str(IrisMap *m, const char *key_in, IrisVal *val) {
+  if (!m || !key_in)
+    return;
   iris_tx_record_map(m);
   coll_lock();
-  size_t h = hash_str(key_str) % m->n_buckets;
+  size_t h = hash_str(key_in) % m->n_buckets;
   for (IrisMapEntry *e = m->buckets[h]; e; e = e->next) {
-    if (strcmp(e->key, key_str) == 0) {
+    if (strcmp(e->key, key_in) == 0) {
       if (val)
         iris_retain(val);
       if (e->val)
         iris_release(e->val);
       e->val = val;
-      xfree(key_str);
       coll_unlock();
       return;
     }
   }
   IrisMapEntry *e = xmalloc(sizeof(IrisMapEntry));
-  e->key = key_str;
+  e->key = xstrdup(key_in);
   e->val = val;
   if (val)
     iris_retain(val);
@@ -3157,36 +3254,53 @@ void iris_map_set(IrisMap *m, IrisVal *key, IrisVal *val) {
   m->len++;
   coll_unlock();
 }
+void iris_map_set(IrisMap *m, IrisVal *key, IrisVal *val) {
+  /* Stringify the key BEFORE taking the lock: `iris_value_to_str` walks a
+   * list value and would re-enter `iris_list_get`, deadlocking on a
+   * non-recursive mutex. */
+  char *key_str = iris_value_to_str(key);
+  iris_map_set_str(m, key_str, val);
+  xfree(key_str);
+}
+IrisOption *iris_map_get_str(IrisMap *m, const char *key_in) {
+  if (!m || !key_in)
+    return iris_make_none();
+  size_t h = hash_str(key_in) % m->n_buckets;
+  for (IrisMapEntry *e = m->buckets[h]; e; e = e->next)
+    if (strcmp(e->key, key_in) == 0)
+      return iris_make_some(e->val);
+  return iris_make_none();
+}
 IrisOption *iris_map_get(IrisMap *m, IrisVal *key) {
   char *key_str = iris_value_to_str(key);
-  size_t h = hash_str(key_str) % m->n_buckets;
-  for (IrisMapEntry *e = m->buckets[h]; e; e = e->next)
-    if (strcmp(e->key, key_str) == 0) {
-      xfree(key_str);
-      return iris_make_some(e->val);
-    }
+  IrisOption *opt = iris_map_get_str(m, key_str);
   xfree(key_str);
-  return iris_make_none();
+  return opt;
+}
+int iris_map_contains_str(IrisMap *m, const char *key_in) {
+  if (!m || !key_in)
+    return 0;
+  size_t h = hash_str(key_in) % m->n_buckets;
+  for (IrisMapEntry *e = m->buckets[h]; e; e = e->next)
+    if (strcmp(e->key, key_in) == 0)
+      return 1;
+  return 0;
 }
 int iris_map_contains(IrisMap *m, IrisVal *key) {
   char *key_str = iris_value_to_str(key);
-  size_t h = hash_str(key_str) % m->n_buckets;
-  for (IrisMapEntry *e = m->buckets[h]; e; e = e->next)
-    if (strcmp(e->key, key_str) == 0) {
-      xfree(key_str);
-      return 1;
-    }
+  int found = iris_map_contains_str(m, key_str);
   xfree(key_str);
-  return 0;
+  return found;
 }
-void iris_map_remove(IrisMap *m, IrisVal *key) {
-  char *key_str = iris_value_to_str(key); /* see iris_map_set */
+void iris_map_remove_str(IrisMap *m, const char *key_in) {
+  if (!m || !key_in)
+    return;
   iris_tx_record_map(m);
   coll_lock();
-  size_t h = hash_str(key_str) % m->n_buckets;
+  size_t h = hash_str(key_in) % m->n_buckets;
   IrisMapEntry **pp = &m->buckets[h];
   while (*pp) {
-    if (strcmp((*pp)->key, key_str) == 0) {
+    if (strcmp((*pp)->key, key_in) == 0) {
       IrisMapEntry *doomed = *pp;
       *pp = doomed->next;
       if (doomed->val)
@@ -3194,14 +3308,17 @@ void iris_map_remove(IrisMap *m, IrisVal *key) {
       xfree(doomed->key);
       xfree(doomed);
       m->len--;
-      xfree(key_str);
       coll_unlock();
       return;
     }
     pp = &(*pp)->next;
   }
-  xfree(key_str);
   coll_unlock();
+}
+void iris_map_remove(IrisMap *m, IrisVal *key) {
+  char *key_str = iris_value_to_str(key); /* see iris_map_set */
+  iris_map_remove_str(m, key_str);
+  xfree(key_str);
 }
 int64_t iris_map_len(IrisMap *m) { return (int64_t)m->len; }
 
@@ -4944,7 +5061,7 @@ void iris_atomic_store(IrisAtomic *a, IrisVal *val) {
 IrisVal *iris_atomic_add(IrisAtomic *a, IrisVal *delta) {
   iris_tx_record_atomic(a);
   pthread_mutex_lock(&a->mu);
-  IrisVal *result = xmalloc(sizeof(IrisVal));
+  IrisVal *result = iris_alloc_val(IRIS_TAG_I64);
   IrisVal *replacement = NULL;
   if (a->val && a->val->tag == IRIS_TAG_I64 && delta &&
       delta->tag == IRIS_TAG_I64) {
@@ -6891,8 +7008,7 @@ IrisVal *iris_make_struct(int nfields, ...) {
     iris_list_push(l, v);
   }
   va_end(ap);
-  IrisVal *r = (IrisVal *)xmalloc(sizeof(IrisVal));
-  r->tag = IRIS_TAG_STRUCT;
+  IrisVal *r = iris_alloc_val(IRIS_TAG_STRUCT);
   r->ptr = l;
   return r;
 }
@@ -6916,8 +7032,7 @@ IrisVal *iris_make_tuple(int nelems, ...) {
     iris_list_push(l, v);
   }
   va_end(ap);
-  IrisVal *r = (IrisVal *)xmalloc(sizeof(IrisVal));
-  r->tag = IRIS_TAG_TUPLE;
+  IrisVal *r = iris_alloc_val(IRIS_TAG_TUPLE);
   r->ptr = l;
   return r;
 }
@@ -7304,15 +7419,12 @@ IrisVal *iris_make_closure(void *fn, int ncaptures, ...) {
     iris_list_push(c->captures, v);
   }
   va_end(ap);
-  IrisVal *r = (IrisVal *)xmalloc(sizeof(IrisVal));
-  r->tag = IRIS_TAG_CLOSURE;
+  IrisVal *r = iris_alloc_val(IRIS_TAG_CLOSURE);
   r->ptr = c;
   return r;
 }
 
 /* ---- Trait-object (dyn Trait) helpers (Phase 91) ---- */
-
-#define IRIS_TAG_TRAIT_OBJECT 22
 
 /* Layout: { void* data, void* vtable_id } handled as a small heap object. */
 static IrisVal *iris_make_trait_object_impl(void *data, void *vtable_id) {
@@ -7324,8 +7436,9 @@ static IrisVal *iris_make_trait_object_impl(void *data, void *vtable_id) {
       (struct IrisTraitObject *)xmalloc(sizeof(struct IrisTraitObject));
   p->data = data;
   p->vtable_id = vtable_id;
-  IrisVal *r = (IrisVal *)xmalloc(sizeof(IrisVal));
-  r->tag = IRIS_TAG_TRAIT_OBJECT;
+  if (data)
+    iris_retain_kind(data, IRIS_RC_NATIVE_OBJECT);
+  IrisVal *r = iris_alloc_val(IRIS_TAG_TRAIT_OBJECT);
   r->ptr = p;
   return r;
 }
@@ -9208,10 +9321,13 @@ void iris_set_remove(IrisList *set, IrisVal *val) {
   iris_tx_record_list(set);
   for (size_t i = 0; i < set->len; i++) {
     if (iris_val_equal(set->data[i], val)) {
+      IrisVal *removed = set->data[i];
       /* Shift remaining elements */
       for (size_t j = i; j + 1 < set->len; j++)
         set->data[j] = set->data[j + 1];
       set->len--;
+      if (removed && !iris_list_is_chunk_ptr(set, removed))
+        iris_release(removed);
       return;
     }
   }
@@ -10459,10 +10575,7 @@ IrisList *iris_str_bytes(const char *str) {
   IrisList *l = iris_list_new();
   size_t len = strlen(str);
   for (size_t i = 0; i < len; i++) {
-    IrisVal *v = (IrisVal *)xmalloc(sizeof(IrisVal));
-    v->tag = IRIS_TAG_I64;
-    v->i64 = (int64_t)(unsigned char)str[i];
-    iris_list_push(l, v);
+    iris_list_push_i64(l, (int64_t)(unsigned char)str[i]);
   }
   return l;
 }
@@ -11717,304 +11830,109 @@ int64_t iris_thread_count(void) {
 }
 
 /* ====================================================================
- * Reference-Counting Garbage Collector
- * ====================================================================
- * Side-table approach: a hash map from pointer → refcount. This avoids
- * modifying the IrisVal layout while providing real reference counting.
- */
-
-/* Initial bucket count (a power of two); the table grows 4x whenever it
- * holds more than two entries per bucket, so lookups stay O(1) however many
- * values are live. A fixed table made every retain/release slower as live
- * values accumulated: a loop building 200k strings took 17 s. */
-#define RC_TABLE_INITIAL_BUCKETS 4096
+ * Reference-Counting Garbage Collector (Inline Header + Bacon-Rajan)
+ * ==================================================================== */
 
 /* Bacon-Rajan cycle GC color codes. */
 #define RC_COLOR_BLACK 0 /* live, not a candidate */
 #define RC_COLOR_GRAY 1  /* possible cycle root */
 #define RC_COLOR_WHITE 2 /* unreachable, collect me */
 
-typedef struct RcEntry {
-  void *ptr;
-  int32_t kind;
-  int64_t count;
-  int64_t scan_count; /* scratch counter used by cycle collector */
-  int color;
-  int buffered;           /* 1 if in possible_roots */
-  int immortal;           /* 1 for interned string literals: never freed */
-  IrisWeakRef *weak_refs; /* list of active weak refs pointing to this ptr */
-  struct RcEntry *next;
-} RcEntry;
+static pthread_mutex_t gc_roots_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t gc_cycle_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static RcEntry **rc_table = NULL;
-static size_t rc_table_buckets = 0;
-static size_t rc_table_count = 0;
-/* Nonzero while a sweep walks the buckets with the lock dropped around each
- * deep free; the table must not be reallocated under it. */
-static int rc_table_sweeping = 0;
-/* Where rc_take_one_locked resumes, so draining the table is linear. */
-static size_t rc_take_cursor = 0;
-static int64_t gc_total_allocated = 0;
-static int64_t gc_total_freed = 0;
-static int64_t gc_cycles_collected = 0;
-static int64_t gc_weak_refs_invalidated = 0;
-static int64_t gc_auto_threshold = 10000;
+/* Possible cycle roots (Gray nodes), dynamically grown (never drops roots). */
+static void **possible_roots = NULL;
+static size_t possible_roots_count = 0;
+static size_t possible_roots_cap = 0;
 
-/* Global mutex protecting the rc_table from concurrent retain/release calls. */
-static pthread_mutex_t rc_global_mu = PTHREAD_MUTEX_INITIALIZER;
-
-/* Possible cycle roots (Gray nodes). */
-#define POSSIBLE_ROOTS_MAX 512
-static void *possible_roots[POSSIBLE_ROOTS_MAX];
-static int possible_roots_count = 0;
-
-static void iris_gc_cycle_collect_locked(void);
-
-static void invalidate_weak_refs_locked(RcEntry *e) {
-  if (!e)
-    return;
-  IrisWeakRef *w = e->weak_refs;
-  while (w) {
-    w->target = NULL;
-    gc_weak_refs_invalidated++;
-    w = w->next_weak;
+static void gc_push_possible_root(void *ptr) {
+  pthread_mutex_lock(&gc_roots_mu);
+  if (possible_roots_count == possible_roots_cap) {
+    size_t next_cap = possible_roots_cap ? possible_roots_cap * 2 : 512;
+    void **grown = (void **)realloc(possible_roots, next_cap * sizeof(void *));
+    if (grown) {
+      possible_roots = grown;
+      possible_roots_cap = next_cap;
+    }
   }
-  e->weak_refs = NULL;
-}
-
-/* Fibonacci hashing of the address (allocations are 16-byte aligned). */
-static size_t rc_hash_in(void *ptr, size_t buckets) {
-  uint64_t v = (uint64_t)(uintptr_t)ptr >> 4;
-  v *= 0x9E3779B97F4A7C15ULL;
-  return (size_t)(v >> 32) & (buckets - 1);
-}
-
-static size_t rc_hash(void *ptr) { return rc_hash_in(ptr, rc_table_buckets); }
-
-/* ---------------------------------------------------------------------------
- * Native record destructors.
- *
- * Records are opaque native allocations, so the runtime cannot know which
- * fields own references. The compiler emits one drop function per record type
- * and registers it against each allocation. When a NATIVE_OBJECT RC entry
- * reaches zero, the registered function releases the record's fields before
- * the block itself is freed. Without this, replacing a record (every GUI frame
- * builds a new state record) leaked all of its strings, lists and nested
- * records, so memory grew without bound.
- * ---------------------------------------------------------------------------
- */
-typedef struct {
-  void *ptr;
-  IrisNativeDropFn fn;
-} IrisNativeDropSlot;
-#define IRIS_NATIVE_DROP_TOMBSTONE ((void *)(uintptr_t)1)
-static IrisNativeDropSlot *native_drop_slots = NULL;
-static size_t native_drop_cap = 0;
-static size_t native_drop_live = 0;
-static pthread_mutex_t native_drop_mu = PTHREAD_MUTEX_INITIALIZER;
-
-static size_t native_drop_hash(void *ptr, size_t cap) {
-  uint64_t v = (uint64_t)(uintptr_t)ptr >> 4;
-  v *= 0x9E3779B97F4A7C15ULL;
-  return (size_t)(v >> 32) & (cap - 1);
-}
-
-static void native_drop_grow_locked(size_t cap) {
-  IrisNativeDropSlot *slots = (IrisNativeDropSlot *)calloc(cap, sizeof(*slots));
-  if (!slots)
-    return; /* keep the current table: slower, still correct */
-  for (size_t i = 0; i < native_drop_cap; i++) {
-    void *p = native_drop_slots[i].ptr;
-    if (!p || p == IRIS_NATIVE_DROP_TOMBSTONE)
-      continue;
-    size_t h = native_drop_hash(p, cap);
-    while (slots[h].ptr)
-      h = (h + 1) & (cap - 1);
-    slots[h] = native_drop_slots[i];
+  if (possible_roots_count < possible_roots_cap) {
+    possible_roots[possible_roots_count++] = ptr;
   }
-  free(native_drop_slots);
-  native_drop_slots = slots;
-  native_drop_cap = cap;
+  pthread_mutex_unlock(&gc_roots_mu);
 }
+
+static void iris_gc_cycle_collect_impl(void);
 
 void iris_register_native_drop(void *ptr, IrisNativeDropFn fn) {
-  if (!ptr || !fn)
+  if (!ptr || !fn || (uintptr_t)ptr <= (uintptr_t)0xFFFF)
     return;
   IrisUiPool *pool = iris_active_ui_pool;
   /* Frame-pool allocations are reclaimed wholesale by the pool. Their fields
    * belong to the same pool, so a destructor must not release them early. */
   if (pool && iris_ui_pool_owns(pool, ptr))
     return;
-  pthread_mutex_lock(&native_drop_mu);
-  if (native_drop_cap == 0 || (native_drop_live + 1) * 2 > native_drop_cap) {
-    size_t cap = native_drop_cap ? native_drop_cap * 4 : 1024;
-    native_drop_grow_locked(cap);
+  ensure_alloc_shards();
+  IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
+  pthread_mutex_lock(&s->mu);
+  if (shard_contains_locked(s, ptr)) {
+    iris_hdr(ptr)->drop_fn = fn;
   }
-  if (native_drop_cap != 0) {
-    size_t h = native_drop_hash(ptr, native_drop_cap);
-    while (native_drop_slots[h].ptr &&
-           native_drop_slots[h].ptr != IRIS_NATIVE_DROP_TOMBSTONE &&
-           native_drop_slots[h].ptr != ptr)
-      h = (h + 1) & (native_drop_cap - 1);
-    if (native_drop_slots[h].ptr == ptr) {
-      native_drop_slots[h].fn = fn;
-    } else {
-      if (native_drop_slots[h].ptr == IRIS_NATIVE_DROP_TOMBSTONE)
-        native_drop_live--;
-      native_drop_slots[h].ptr = ptr;
-      native_drop_slots[h].fn = fn;
-      native_drop_live++;
-    }
-  }
-  pthread_mutex_unlock(&native_drop_mu);
+  pthread_mutex_unlock(&s->mu);
 }
 
-static IrisNativeDropFn native_drop_take(void *ptr) {
-  if (!ptr || native_drop_cap == 0)
-    return NULL;
-  pthread_mutex_lock(&native_drop_mu);
-  IrisNativeDropFn fn = NULL;
-  size_t h = native_drop_hash(ptr, native_drop_cap);
-  while (native_drop_slots[h].ptr) {
-    if (native_drop_slots[h].ptr == ptr) {
-      fn = native_drop_slots[h].fn;
-      native_drop_slots[h].ptr = IRIS_NATIVE_DROP_TOMBSTONE;
-      native_drop_slots[h].fn = NULL;
-      native_drop_live--;
-      break;
-    }
-    h = (h + 1) & (native_drop_cap - 1);
+void iris_forget_native_drop(void *ptr) {
+  if (!ptr || (uintptr_t)ptr <= (uintptr_t)0xFFFF)
+    return;
+  ensure_alloc_shards();
+  IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
+  pthread_mutex_lock(&s->mu);
+  if (shard_contains_locked(s, ptr)) {
+    iris_hdr(ptr)->drop_fn = NULL;
   }
-  pthread_mutex_unlock(&native_drop_mu);
-  return fn;
+  pthread_mutex_unlock(&s->mu);
 }
 
-void iris_forget_native_drop(void *ptr) { (void)native_drop_take(ptr); }
-
-/* Must be called with rc_global_mu held. */
-static void rc_table_grow_locked(void) {
-  size_t buckets =
-      rc_table_buckets ? rc_table_buckets * 4 : RC_TABLE_INITIAL_BUCKETS;
-  RcEntry **table = (RcEntry **)calloc(buckets, sizeof(RcEntry *));
-  if (!table)
-    return; /* keep the current table: slower, still correct */
-  for (size_t h = 0; h < rc_table_buckets; h++) {
-    RcEntry *e = rc_table[h];
-    while (e) {
-      RcEntry *next = e->next;
-      size_t nh = rc_hash_in(e->ptr, buckets);
-      e->next = table[nh];
-      table[nh] = e;
-      e = next;
-    }
-  }
-  free(rc_table);
-  rc_table = table;
-  rc_table_buckets = buckets;
-  rc_take_cursor = 0;
-}
-
-/* Must be called with rc_global_mu held. */
-static RcEntry *rc_find(void *ptr) {
-  if (!rc_table)
-    return NULL;
-  size_t h = rc_hash(ptr);
-  RcEntry *e = rc_table[h];
-  while (e) {
-    if (e->ptr == ptr)
-      return e;
-    e = e->next;
-  }
-  return NULL;
+void iris_trait_object_drop(void *ptr) {
+  if (!ptr)
+    return;
+  void *data = *(void **)ptr;
+  if (data)
+    iris_release_kind(data, IRIS_RC_NATIVE_OBJECT);
 }
 
 /* A dropped weak ref must be unlinked from its target before its own block is
  * freed. Otherwise the target keeps a list of dead nodes and later walks into
  * freed memory when it is collected. */
 static void unlink_weak_ref_from_target(IrisWeakRef *w) {
-  if (!w || !w->target)
+  if (!w || !w->target || (uintptr_t)w->target <= (uintptr_t)0xFFFF)
     return;
-  pthread_mutex_lock(&rc_global_mu);
-  RcEntry *e = rc_find(w->target);
-  if (e) {
-    IrisWeakRef **pp = &e->weak_refs;
+  void *target = w->target;
+  ensure_alloc_shards();
+  IrisAllocShard *s = &alloc_shards[alloc_shard_idx(target)];
+  pthread_mutex_lock(&s->mu);
+  if (shard_contains_locked(s, target)) {
+    IrisAllocHeader *hdr = iris_hdr(target);
+    IrisWeakRef **pp = &hdr->weak_refs;
     while (*pp && *pp != w)
       pp = &(*pp)->next_weak;
     if (*pp == w)
       *pp = w->next_weak;
   }
-  pthread_mutex_unlock(&rc_global_mu);
-}
-
-/* Must be called with rc_global_mu held. */
-static RcEntry *rc_insert(void *ptr, int32_t kind) {
-  if (!rc_table ||
-      (rc_table_count > rc_table_buckets * 2 && !rc_table_sweeping)) {
-    rc_table_grow_locked();
-    if (!rc_table) {
-      iris_panic("out of memory creating the reference-count table");
-      return NULL;
-    }
-  }
-  size_t h = rc_hash(ptr);
-  RcEntry *e = (RcEntry *)malloc(sizeof(RcEntry));
-  if (!e) {
-    iris_panic("out of memory creating reference-count entry");
-    return NULL;
-  }
-  e->ptr = ptr;
-  e->kind = kind;
-  e->count = 1;
-  e->scan_count = 0;
-  e->color = RC_COLOR_BLACK;
-  e->buffered = 0;
-  e->immortal = 0;
-  e->weak_refs = NULL;
-  e->next = rc_table[h];
-  rc_table[h] = e;
-  rc_table_count++;
-  gc_total_allocated++;
-  if (gc_auto_threshold > 0 && (gc_total_allocated % gc_auto_threshold == 0)) {
-    iris_gc_cycle_collect_locked();
-  }
-  return e;
-}
-
-/* Must be called with rc_global_mu held. Removes and returns one live entry
- * from the RC table so cleanup can deep-free it outside the global lock. */
-static RcEntry *rc_take_one_locked(void) {
-  for (; rc_take_cursor < rc_table_buckets; rc_take_cursor++) {
-    RcEntry *e = rc_table[rc_take_cursor];
-    if (e) {
-      rc_table[rc_take_cursor] = e->next;
-      e->next = NULL;
-      rc_table_count--;
-      return e;
-    }
-  }
-  return NULL;
+  pthread_mutex_unlock(&s->mu);
 }
 
 static void rc_free_list_payload(IrisList *list) {
   if (!list)
     return;
   /* Elements first, while the arena is still there: a list can hold values
-   * in its arena and retained objects (strings, records) side by side, and
-   * the objects used to leak whenever the arena existed. Arena values are
-   * never in the refcount table, so only owned objects are released. */
-  /* One lock for the whole scan, not one per element: freeing a list of
-   * two million arena integers took 60 ms in lock traffic alone. The owned
-   * objects are gathered at the front of `data` (the list is going away)
-   * and released after the lock is dropped, since releasing takes it. */
-  size_t owned = 0;
-  pthread_mutex_lock(&rc_global_mu);
+   * in its arena and retained objects (strings, records) side by side. Arena
+   * values carry IRIS_VFLAG_ARENA, so only owned objects are released. */
   for (size_t i = 0; i < list->len; i++) {
-    if (list->data[i] && rc_find(list->data[i]))
-      list->data[owned++] = list->data[i];
+    IrisVal *v = list->data[i];
+    if (v && !iris_is_immediate_tag(v) && !(v->vflags & IRIS_VFLAG_ARENA))
+      iris_release(v);
   }
-  pthread_mutex_unlock(&rc_global_mu);
-  for (size_t i = 0; i < owned; i++)
-    iris_release(list->data[i]);
   IrisValChunk *c = list->chunks;
   while (c) {
     IrisValChunk *next = c->next;
@@ -12098,24 +12016,20 @@ static void rc_free_sparse_payload(IrisSparse *sp) {
   xfree(sp);
 }
 
+typedef struct IrisTask IrisTask;
+static void iris_task_ref(IrisTask *t);
+void iris_async_release(void *task);
+
 static void rc_deep_free_by_kind(void *ptr, int32_t kind) {
   if (iris_is_immediate_tag(ptr))
     return;
   switch (kind) {
   case IRIS_RC_BOXED: {
     IrisVal *val = (IrisVal *)ptr;
-    /* A value inside a list's chunk arena belongs to that arena, which
-     * frees it with the list. Freeing it here freed memory in the
-     * middle of a block -- heap corruption (0xC0000374) after a
-     * list_slice or list_concat of an integer list. */
     if (!ds_contains(val))
       break;
     switch (val->tag) {
     case IRIS_TAG_STR:
-      /* Release the underlying string via the RC table so ownership
-       * and refcounts are consistent. If no RC entry exists the
-       * call is a no-op; otherwise the string will be freed when
-       * its count reaches zero. */
       if (val->str)
         iris_release_kind(val->str, IRIS_RC_STR);
       break;
@@ -12149,8 +12063,17 @@ static void rc_deep_free_by_kind(void *ptr, int32_t kind) {
     case IRIS_TAG_TASK_GROUP:
       iris_release_kind(val->ptr, IRIS_RC_TASK_GROUP);
       break;
+    case IRIS_TAG_WEAK_REF:
+      iris_release_kind(val->ptr, IRIS_RC_WEAK_REF);
+      break;
     case IRIS_TAG_NATIVE_OBJECT:
       iris_release_kind(val->ptr, IRIS_RC_NATIVE_OBJECT);
+      break;
+    case IRIS_TAG_TENSOR:
+      iris_release_kind(val->ptr, IRIS_RC_TENSOR);
+      break;
+    case IRIS_TAG_TASK:
+      iris_release_kind(val->ptr, IRIS_RC_TASK);
       break;
     case IRIS_TAG_TUPLE:
     case IRIS_TAG_STRUCT:
@@ -12161,6 +12084,27 @@ static void rc_deep_free_by_kind(void *ptr, int32_t kind) {
       if (c) {
         rc_free_list_payload(c->captures);
         xfree(c);
+      }
+      break;
+    }
+    case IRIS_TAG_ENUM: {
+      IrisEnum *e = (IrisEnum *)val->ptr;
+      if (e) {
+        for (size_t i = 0; i < e->len; i++) {
+          if (e->fields[i])
+            iris_release(e->fields[i]);
+        }
+        xfree(e->fields);
+        xfree(e);
+      }
+      break;
+    }
+    case IRIS_TAG_TRAIT_OBJECT: {
+      void **p = (void **)val->ptr;
+      if (p) {
+        if (p[0])
+          iris_release_kind(p[0], IRIS_RC_NATIVE_OBJECT);
+        xfree(p);
       }
       break;
     }
@@ -12218,11 +12162,18 @@ static void rc_deep_free_by_kind(void *ptr, int32_t kind) {
     rc_free_task_group_payload((IrisTaskGroup *)ptr);
     break;
   case IRIS_RC_NATIVE_OBJECT: {
-    /* Nominal records are opaque native allocations. The compiler registers
-     * a per-type destructor that releases the record's owned fields; call it
-     * before freeing the block so replacing a record does not leak its
-     * strings, lists and nested records. */
-    IrisNativeDropFn drop = native_drop_take(ptr);
+    /* Nominal records and trait objects store an inline drop_fn in their
+     * header; invoke it before freeing the block. */
+    IrisNativeDropFn drop = NULL;
+    ensure_alloc_shards();
+    IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
+    pthread_mutex_lock(&s->mu);
+    if (shard_contains_locked(s, ptr)) {
+      IrisAllocHeader *hdr = iris_hdr(ptr);
+      drop = hdr->drop_fn;
+      hdr->drop_fn = NULL;
+    }
+    pthread_mutex_unlock(&s->mu);
     if (drop)
       drop(ptr);
     xfree(ptr);
@@ -12231,6 +12182,12 @@ static void rc_deep_free_by_kind(void *ptr, int32_t kind) {
   case IRIS_RC_WEAK_REF:
     unlink_weak_ref_from_target((IrisWeakRef *)ptr);
     xfree(ptr);
+    break;
+  case IRIS_RC_TENSOR:
+    iris_tensor_free((IrisTensor *)ptr);
+    break;
+  case IRIS_RC_TASK:
+    iris_async_release(ptr);
     break;
   default:
     xfree(ptr);
@@ -12241,20 +12198,43 @@ static void rc_deep_free_by_kind(void *ptr, int32_t kind) {
 void iris_retain_kind(void *ptr, int32_t kind) {
   if (iris_is_immediate_tag(ptr))
     return;
-  IrisUiPool *ap = iris_active_ui_pool;
-  pthread_mutex_lock(&rc_global_mu);
-  RcEntry *e = rc_find(ptr);
-  if (e) {
-    if (e->immortal) {
-      pthread_mutex_unlock(&rc_global_mu);
-      return;
-    }
-    e->count++;
-    e->color = RC_COLOR_BLACK;
-  } else {
-    rc_insert(ptr, kind);
+  if (kind == IRIS_RC_TASK) {
+    iris_task_ref((IrisTask *)ptr);
+    return;
   }
-  pthread_mutex_unlock(&rc_global_mu);
+  IrisUiPool *ap = iris_active_ui_pool;
+  ensure_alloc_shards();
+  IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
+  pthread_mutex_lock(&s->mu);
+  if (!shard_contains_locked(s, ptr)) {
+    pthread_mutex_unlock(&s->mu);
+    return;
+  }
+  IrisAllocHeader *hdr = iris_hdr(ptr);
+  if (hdr->immortal) {
+    pthread_mutex_unlock(&s->mu);
+    return;
+  }
+  int was_tracked = hdr->tracked_rc;
+  if (!was_tracked) {
+    hdr->tracked_rc = 1;
+    hdr->kind = kind;
+    hdr->rc = 1;
+    hdr->color = RC_COLOR_BLACK;
+  } else {
+    hdr->rc++;
+    hdr->color = RC_COLOR_BLACK;
+    if (hdr->kind == IRIS_RC_BOXED && kind != IRIS_RC_BOXED)
+      hdr->kind = kind;
+  }
+  pthread_mutex_unlock(&s->mu);
+  if (!was_tracked) {
+    int64_t total = iris_atom_add_i64(&gc_total_allocated, 1) + 1;
+    iris_atom_add_i64(&gc_rc_live, 1);
+    if (gc_auto_threshold > 0 && (total % gc_auto_threshold == 0)) {
+      iris_gc_cycle_collect_impl();
+    }
+  }
   if (ap && !iris_ui_pool_owns(ap, ptr)) {
     iris_ui_pool_ext_add(ap, ptr, kind, 1);
   }
@@ -12265,54 +12245,55 @@ void iris_retain(void *ptr) { iris_retain_kind(ptr, IRIS_RC_BOXED); }
 void iris_release_kind(void *ptr, int32_t kind) {
   if (iris_is_immediate_tag(ptr))
     return;
+  if (kind == IRIS_RC_TASK) {
+    iris_async_release(ptr);
+    return;
+  }
   IrisUiPool *ap = iris_active_ui_pool;
   int ext_release = (ap && !iris_ui_pool_owns(ap, ptr)) ? 1 : 0;
   int had_entry = 0;
-  pthread_mutex_lock(&rc_global_mu);
-  RcEntry *e = rc_find(ptr);
-  if (!e) {
-    pthread_mutex_unlock(&rc_global_mu);
+  int push_root = 0;
+  int should_free = 0;
+  int32_t free_kind = kind;
+
+  ensure_alloc_shards();
+  IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
+  pthread_mutex_lock(&s->mu);
+  if (!shard_contains_locked(s, ptr)) {
+    pthread_mutex_unlock(&s->mu);
     return;
   }
-  if (e->immortal) {
-    pthread_mutex_unlock(&rc_global_mu);
+  IrisAllocHeader *hdr = iris_hdr(ptr);
+  if (hdr->immortal || !hdr->tracked_rc) {
+    pthread_mutex_unlock(&s->mu);
     return;
   }
   had_entry = 1;
-  e->count--;
-  if (e->count <= 0) {
-    int32_t free_kind = e->kind;
-    e->color = RC_COLOR_BLACK;
-    pthread_mutex_unlock(&rc_global_mu);
-    rc_deep_free_by_kind(ptr, free_kind);
-    pthread_mutex_lock(&rc_global_mu);
-    gc_total_freed++;
-    size_t h = rc_hash(ptr);
-    RcEntry **pp = &rc_table[h];
-    while (*pp) {
-      if ((*pp)->ptr == ptr) {
-        RcEntry *tmp = *pp;
-        invalidate_weak_refs_locked(tmp);
-        *pp = tmp->next;
-        rc_table_count--;
-        free(tmp);
-        break;
-      }
-      pp = &((*pp)->next);
-    }
+  hdr->rc--;
+  if (hdr->rc <= 0) {
+    free_kind = hdr->kind;
+    hdr->color = RC_COLOR_BLACK;
+    hdr->tracked_rc = 0;
+    should_free = 1;
   } else {
-    if (e->color != RC_COLOR_GRAY && !e->buffered) {
-      e->color = RC_COLOR_GRAY;
-      e->buffered = 1;
-      if (possible_roots_count < POSSIBLE_ROOTS_MAX) {
-        possible_roots[possible_roots_count++] = ptr;
-      }
+    if (hdr->color != RC_COLOR_GRAY && !hdr->buffered) {
+      hdr->color = RC_COLOR_GRAY;
+      hdr->buffered = 1;
+      push_root = 1;
     }
-    if (kind != IRIS_RC_BOXED) {
-      e->kind = kind;
+    if (kind != IRIS_RC_BOXED && hdr->kind == IRIS_RC_BOXED) {
+      hdr->kind = kind;
     }
   }
-  pthread_mutex_unlock(&rc_global_mu);
+  pthread_mutex_unlock(&s->mu);
+
+  if (should_free) {
+    rc_deep_free_by_kind(ptr, free_kind);
+    iris_atom_add_i64(&gc_total_freed, 1);
+    iris_atom_add_i64(&gc_rc_live, -1);
+  } else if (push_root) {
+    gc_push_possible_root(ptr);
+  }
   if (ext_release && had_entry) {
     iris_ui_pool_ext_sub(ap, ptr);
   }
@@ -12320,20 +12301,9 @@ void iris_release_kind(void *ptr, int32_t kind) {
 
 void iris_release(void *ptr) { iris_release_kind(ptr, IRIS_RC_BOXED); }
 
-/* Interned string literals.
- *
- * `ConstStr` used to compile to a pointer into a read-only `@.str.N` global.
- * The GC annotation pass does not release the literal itself, but a literal
- * copied through a record field or `list_get` reaches `Release` as an ordinary
- * string, and a zero refcount made `rc_deep_free_by_kind` `xfree` that static
- * address -- corrupting the heap and leaving every other use of the literal
- * pointing at freed memory (observed as a garbled `mode`).
- *
- * Generated code now calls this with a per-literal cache slot. The first call
- * allocates a process-wide copy, marks its RC entry immortal, and every later
- * use of the same literal returns the same buffer. Retain/release on an
- * immortal entry are no-ops, so literals can flow through records, lists and
- * channels without ever being freed. */
+/* Interned string literals. Allocated with an immortal inline header outside
+ * any frame pool and excluded from g_raw_bytes_live so steady-state leak
+ * checks measure dynamic memory only. */
 static pthread_mutex_t iris_intern_mu = PTHREAD_MUTEX_INITIALIZER;
 
 char *iris_intern_lit(char **slot, const char *bytes, int64_t len) {
@@ -12343,29 +12313,20 @@ char *iris_intern_lit(char **slot, const char *bytes, int64_t len) {
   char *s = *slot;
   if (!s) {
     size_t n = len > 0 ? (size_t)len : 1;
-    char *copy = (char *)malloc(n);
-    if (!copy) {
-      pthread_mutex_unlock(&iris_intern_mu);
-      iris_panic("out of memory interning a string literal");
-      return NULL;
-    }
+    char *copy = (char *)xmalloc_raw(n, 0, 0);
     if (bytes && len > 0) {
       memcpy(copy, bytes, n);
     } else {
       copy[0] = '\0';
     }
     copy[n - 1] = '\0';
-    pthread_mutex_lock(&rc_global_mu);
-    RcEntry *e = rc_find(copy);
-    if (!e)
-      e = rc_insert(copy, IRIS_RC_STR);
-    if (e) {
-      e->immortal = 1;
-      e->count = 1;
-      e->color = RC_COLOR_BLACK;
-      e->buffered = 0;
-    }
-    pthread_mutex_unlock(&rc_global_mu);
+    IrisAllocHeader *hdr = iris_hdr(copy);
+    hdr->bytes = 0;
+    hdr->immortal = 1;
+    hdr->tracked_rc = 1;
+    hdr->rc = 1;
+    hdr->kind = IRIS_RC_STR;
+    hdr->color = RC_COLOR_BLACK;
     *slot = copy;
     s = copy;
   }
@@ -12424,7 +12385,7 @@ int64_t iris_ui_pool_destroy(int64_t handle) {
     }
   }
 
-  /* 2. Unregister pool before clearing rc_table / ds_slots / freeing. */
+  /* 2. Unregister pool before clearing shards / freeing. */
   pthread_mutex_lock(&iris_ui_pool_reg_mu);
   IrisUiPool **rpp = &iris_ui_pool_reg_head;
   while (*rpp) {
@@ -12437,49 +12398,41 @@ int64_t iris_ui_pool_destroy(int64_t handle) {
   iris_ui_pool_any = (iris_ui_pool_reg_head != NULL) ? 1 : 0;
   pthread_mutex_unlock(&iris_ui_pool_reg_mu);
 
-  /* 3. Drop RcEntry nodes for pool-owned objects without recursive frees. */
-  if (p->ptr_cap > 0 && p->ptrs && rc_table) {
-    pthread_mutex_lock(&rc_global_mu);
+  /* 3. Remove from alloc_shards, update counters, invalidate weak refs, and
+   * free the inline-header blocks directly. */
+  if (p->ptr_cap > 0 && p->ptrs) {
+    ensure_alloc_shards();
+    int64_t freed_count = 0;
+    int64_t freed_bytes = 0;
+    int64_t rc_freed = 0;
     for (size_t i = 0; i < p->ptr_cap; i++) {
       void *v = p->ptrs[i];
       if (!v || v == DS_TOMBSTONE)
         continue;
-      size_t h = rc_hash(v);
-      RcEntry **pp = &rc_table[h];
-      while (*pp) {
-        if ((*pp)->ptr == v) {
-          RcEntry *tmp = *pp;
-          invalidate_weak_refs_locked(tmp);
-          *pp = tmp->next;
-          rc_table_count--;
-          gc_total_freed++;
-          free(tmp);
-          break;
-        }
-        pp = &((*pp)->next);
+      IrisAllocShard *s = &alloc_shards[alloc_shard_idx(v)];
+      pthread_mutex_lock(&s->mu);
+      int removed = shard_remove_locked(s, v);
+      IrisAllocHeader *hdr = removed ? iris_hdr(v) : NULL;
+      size_t bytes = hdr ? hdr->bytes : 0;
+      int was_rc = (hdr && hdr->tracked_rc && !hdr->immortal) ? 1 : 0;
+      if (hdr)
+        invalidate_weak_refs_hdr_locked(hdr);
+      pthread_mutex_unlock(&s->mu);
+      if (removed) {
+        freed_count++;
+        freed_bytes += (int64_t)bytes;
+        if (was_rc)
+          rc_freed++;
+        free(hdr);
       }
     }
-    pthread_mutex_unlock(&rc_global_mu);
-  }
-
-  /* 4. Remove from ds_slots and free pool-owned heap blocks. */
-  if (p->ptr_cap > 0 && p->ptrs) {
-    pthread_mutex_lock(&ds_mu);
-    for (size_t i = 0; i < p->ptr_cap; i++) {
-      void *v = p->ptrs[i];
-      if (v && v != DS_TOMBSTONE) {
-        size_t bytes = 0;
-        ds_remove_locked(v, &bytes);
-        g_raw_frees++;
-        g_raw_bytes_live -= (int64_t)bytes;
-      }
+    if (freed_count > 0) {
+      iris_atom_add_i64(&g_raw_frees, freed_count);
+      iris_atom_add_i64(&g_raw_bytes_live, -freed_bytes);
     }
-    pthread_mutex_unlock(&ds_mu);
-
-    for (size_t i = 0; i < p->ptr_cap; i++) {
-      void *v = p->ptrs[i];
-      if (v && v != DS_TOMBSTONE)
-        free(v);
+    if (rc_freed > 0) {
+      iris_atom_add_i64(&gc_total_freed, rc_freed);
+      iris_atom_add_i64(&gc_rc_live, -rc_freed);
     }
     p->bytes_live = 0;
     free(p->ptrs);
@@ -12503,36 +12456,66 @@ void iris_async_resume_pool(int64_t handle) {
   iris_active_ui_pool = (IrisUiPool *)(uintptr_t)handle;
 }
 
-/* Drop an owned temporary IrisVal box. Spawn environments own their boxes but
- * do not insert the wrappers into the RC table unless another container has
- * retained them. Scalars therefore need an explicit destruction path, while
- * heap-reference boxes must also release the payload retain from box_heap_ref.
- */
+/* Drop an owned temporary IrisVal box. */
 void iris_drop_box(IrisVal *value) {
   if (iris_is_immediate_tag(value))
     return;
-  pthread_mutex_lock(&rc_global_mu);
-  int tracked = rc_find(value) != NULL;
-  pthread_mutex_unlock(&rc_global_mu);
+  ensure_alloc_shards();
+  IrisAllocShard *s = &alloc_shards[alloc_shard_idx(value)];
+  pthread_mutex_lock(&s->mu);
+  int found = shard_contains_locked(s, value);
+  int tracked = found ? iris_hdr(value)->tracked_rc : 0;
+  pthread_mutex_unlock(&s->mu);
+  if (!found)
+    return;
   if (tracked)
     iris_release(value);
   else
     rc_deep_free_by_kind(value, IRIS_RC_BOXED);
 }
 
+/* Unbox a heap payload from a temporary IrisVal* returned by ListPop/ChanRecv,
+ * transferring +1 ownership of the inner object and freeing the wrapper box. */
+void *iris_unbox_pop_ptr(IrisVal *box, int32_t kind) {
+  if (!box)
+    return NULL;
+  if (iris_is_immediate_tag(box))
+    return (void *)box;
+  if (box->tag == IRIS_TAG_TUPLE || box->tag == IRIS_TAG_CLOSURE ||
+      box->tag == IRIS_TAG_ENUM || box->tag == IRIS_TAG_STRUCT) {
+    ensure_alloc_shards();
+    IrisAllocShard *s = &alloc_shards[alloc_shard_idx(box)];
+    pthread_mutex_lock(&s->mu);
+    int tracked = shard_contains_locked(s, box) ? iris_hdr(box)->tracked_rc : 0;
+    pthread_mutex_unlock(&s->mu);
+    if (!tracked)
+      iris_retain_kind(box, IRIS_RC_BOXED);
+    return (void *)box;
+  }
+  void *inner = (box->tag == IRIS_TAG_STR) ? (void *)box->str : box->ptr;
+  if (inner)
+    iris_retain_kind(inner, kind);
+  iris_drop_box(box);
+  return inner;
+}
+
 int64_t iris_refcount(void *ptr) {
-  if (!ptr)
+  if (!ptr || (uintptr_t)ptr <= (uintptr_t)0xFFFF)
     return 0;
-  pthread_mutex_lock(&rc_global_mu);
-  RcEntry *e = rc_find(ptr);
-  int64_t c = e ? e->count : 0;
-  pthread_mutex_unlock(&rc_global_mu);
+  ensure_alloc_shards();
+  IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
+  pthread_mutex_lock(&s->mu);
+  int64_t c = 0;
+  if (shard_contains_locked(s, ptr)) {
+    IrisAllocHeader *hdr = iris_hdr(ptr);
+    c = hdr->tracked_rc ? hdr->rc : 0;
+  }
+  pthread_mutex_unlock(&s->mu);
   return c;
 }
 
 /* ── Bacon-Rajan cycle collector ─────────────────────────────────────────── */
 
-/* Call fn(child_ptr) for every RC-tracked child owned by a node. */
 typedef void (*ChildFn)(void *, void *);
 static void rc_each_child(void *ptr, int32_t kind, ChildFn fn, void *ctx) {
   if (iris_is_immediate_tag(ptr))
@@ -12552,6 +12535,7 @@ static void rc_each_child(void *ptr, int32_t kind, ChildFn fn, void *ctx) {
     case IRIS_TAG_MUTEX:
     case IRIS_TAG_TASK_GROUP:
     case IRIS_TAG_NATIVE_OBJECT:
+    case IRIS_TAG_TENSOR:
       if (val->ptr)
         fn(val->ptr, ctx);
       break;
@@ -12569,6 +12553,20 @@ static void rc_each_child(void *ptr, int32_t kind, ChildFn fn, void *ctx) {
         for (size_t i = 0; i < c->captures->len; i++)
           fn(c->captures->data[i], ctx);
       }
+      break;
+    }
+    case IRIS_TAG_ENUM: {
+      IrisEnum *e = (IrisEnum *)val->ptr;
+      if (e) {
+        for (size_t i = 0; i < e->len; i++)
+          fn(e->fields[i], ctx);
+      }
+      break;
+    }
+    case IRIS_TAG_TRAIT_OBJECT: {
+      void **p = (void **)val->ptr;
+      if (p && p[0])
+        fn(p[0], ctx);
       break;
     }
     default:
@@ -12619,6 +12617,12 @@ static void rc_each_child(void *ptr, int32_t kind, ChildFn fn, void *ctx) {
       fn(a->val, ctx);
     break;
   }
+  case IRIS_RC_MUTEX: {
+    IrisMutex *m = (IrisMutex *)ptr;
+    if (m && m->val)
+      fn(m->val, ctx);
+    break;
+  }
   case IRIS_RC_SPARSE: {
     IrisSparse *sp = (IrisSparse *)ptr;
     if (sp)
@@ -12631,161 +12635,222 @@ static void rc_each_child(void *ptr, int32_t kind, ChildFn fn, void *ctx) {
   }
 }
 
-/* Phase 2 helper: decrement scan_count of child. */
-static void rc_mark_gray_child(void *child, void *ctx) {
-  (void)ctx;
-  if (!child)
-    return;
-  RcEntry *e = rc_find(child);
-  if (e)
-    e->scan_count--;
+static IrisAllocHeader *gc_lookup_tracked_hdr(void *ptr) {
+  if (!ptr || (uintptr_t)ptr <= (uintptr_t)0xFFFF)
+    return NULL;
+  IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
+  pthread_mutex_lock(&s->mu);
+  IrisAllocHeader *hdr = shard_contains_locked(s, ptr) ? iris_hdr(ptr) : NULL;
+  if (hdr && (!hdr->tracked_rc || hdr->immortal))
+    hdr = NULL;
+  pthread_mutex_unlock(&s->mu);
+  return hdr;
 }
 
-/* Phase 3 helper: restore children to BLACK (external ref exists). */
+static void rc_mark_gray_child(void *child, void *ctx) {
+  (void)ctx;
+  IrisAllocHeader *hdr = gc_lookup_tracked_hdr(child);
+  if (hdr)
+    hdr->scan_count--;
+}
+
 static void rc_scan_black_child(void *child, void *ctx);
-static void rc_scan_black_node(RcEntry *e) {
-  if (!e || e->color == RC_COLOR_BLACK)
+static void rc_scan_black_node(void *ptr, IrisAllocHeader *hdr) {
+  if (!hdr || hdr->color == RC_COLOR_BLACK)
     return;
-  e->color = RC_COLOR_BLACK;
-  rc_each_child(e->ptr, e->kind, rc_scan_black_child, NULL);
+  hdr->color = RC_COLOR_BLACK;
+  rc_each_child(ptr, hdr->kind, rc_scan_black_child, NULL);
 }
 static void rc_scan_black_child(void *child, void *ctx) {
   (void)ctx;
-  if (!child)
-    return;
-  RcEntry *e = rc_find(child);
-  if (e) {
-    e->scan_count++;
-    rc_scan_black_node(e);
+  IrisAllocHeader *hdr = gc_lookup_tracked_hdr(child);
+  if (hdr) {
+    hdr->scan_count++;
+    rc_scan_black_node(child, hdr);
   }
 }
 
-/* Cycle collection using the Bacon-Rajan trial-deletion algorithm.
- * Must be called with rc_global_mu held. */
-static void iris_gc_cycle_collect_locked(void) {
-  if (possible_roots_count == 0)
+static void iris_gc_cycle_collect_impl(void) {
+  ensure_alloc_shards();
+  pthread_mutex_lock(&gc_cycle_mu);
+  pthread_mutex_lock(&gc_roots_mu);
+  size_t n = possible_roots_count;
+  if (n == 0) {
+    pthread_mutex_unlock(&gc_roots_mu);
+    pthread_mutex_unlock(&gc_cycle_mu);
     return;
-
-  /* Phase 1: Init scan_count from live count for all gray roots. */
-  for (int i = 0; i < possible_roots_count; i++) {
-    RcEntry *e = rc_find(possible_roots[i]);
-    if (e && e->color == RC_COLOR_GRAY)
-      e->scan_count = e->count;
   }
-
-  /* Phase 2: For each gray root, decrement scan_count of each child pointer.
-   * This simulates removing the internal (intra-cycle) references. */
-  for (int i = 0; i < possible_roots_count; i++) {
-    RcEntry *e = rc_find(possible_roots[i]);
-    if (e && e->color == RC_COLOR_GRAY)
-      rc_each_child(e->ptr, e->kind, rc_mark_gray_child, NULL);
+  void **roots = (void **)malloc(n * sizeof(void *));
+  if (!roots) {
+    pthread_mutex_unlock(&gc_roots_mu);
+    pthread_mutex_unlock(&gc_cycle_mu);
+    return;
   }
-
-  /* Phase 3: Nodes with scan_count > 0 have external references — mark BLACK.
-   * Nodes with scan_count == 0 are unreachable from outside — mark WHITE. */
-  for (int i = 0; i < possible_roots_count; i++) {
-    RcEntry *e = rc_find(possible_roots[i]);
-    if (!e)
-      continue;
-    e->buffered = 0;
-    if (e->color == RC_COLOR_GRAY) {
-      if (e->scan_count > 0) {
-        rc_scan_black_node(e); /* restore external refs transitively */
-      } else {
-        e->color = RC_COLOR_WHITE;
-      }
-    }
-  }
+  memcpy(roots, possible_roots, n * sizeof(void *));
   possible_roots_count = 0;
+  pthread_mutex_unlock(&gc_roots_mu);
 
-  /* Phase 4: Free all White (cyclic garbage) nodes. */
-  rc_table_sweeping++;
-  for (size_t h = 0; h < rc_table_buckets; h++) {
-    RcEntry **pp = &rc_table[h];
-    while (*pp) {
-      if ((*pp)->color == RC_COLOR_WHITE && !(*pp)->immortal) {
-        RcEntry *tmp = *pp;
-        *pp = tmp->next;
-        rc_table_count--;
-        /* Deep-free outside the lock to avoid recursive acquire. */
-        pthread_mutex_unlock(&rc_global_mu);
-        rc_deep_free_by_kind(tmp->ptr, tmp->kind);
-        pthread_mutex_lock(&rc_global_mu);
-        gc_total_freed++;
-        free(tmp);
+  /* Phase 1: Init scan_count from live rc for all gray roots. */
+  for (size_t i = 0; i < n; i++) {
+    IrisAllocHeader *hdr = gc_lookup_tracked_hdr(roots[i]);
+    if (hdr && hdr->color == RC_COLOR_GRAY)
+      hdr->scan_count = hdr->rc;
+  }
+
+  /* Phase 2: Subtract intra-cycle child references. */
+  for (size_t i = 0; i < n; i++) {
+    IrisAllocHeader *hdr = gc_lookup_tracked_hdr(roots[i]);
+    if (hdr && hdr->color == RC_COLOR_GRAY)
+      rc_each_child(roots[i], hdr->kind, rc_mark_gray_child, NULL);
+  }
+
+  /* Phase 3: Restore externally-referenced graphs to BLACK, mark WHITE. */
+  void **white = (void **)malloc(n * sizeof(void *));
+  size_t nwhite = 0;
+  for (size_t i = 0; i < n; i++) {
+    IrisAllocHeader *hdr = gc_lookup_tracked_hdr(roots[i]);
+    if (!hdr)
+      continue;
+    hdr->buffered = 0;
+    if (hdr->color == RC_COLOR_GRAY) {
+      if (hdr->scan_count > 0) {
+        rc_scan_black_node(roots[i], hdr);
       } else {
-        pp = &((*pp)->next);
+        hdr->color = RC_COLOR_WHITE;
+        if (white)
+          white[nwhite++] = roots[i];
       }
     }
   }
-  rc_table_sweeping--;
+  free(roots);
+
+  /* Mark white nodes immortal first so releasing sibling cycle pointers does
+   * not recursively double-free another node already queued in white[]. */
+  if (white && nwhite > 0) {
+    int32_t *wkinds = (int32_t *)malloc(nwhite * sizeof(int32_t));
+    size_t valid_white = 0;
+    for (size_t i = 0; i < nwhite; i++) {
+      IrisAllocHeader *hdr = gc_lookup_tracked_hdr(white[i]);
+      if (hdr && hdr->color == RC_COLOR_WHITE) {
+        hdr->immortal = 1;
+        hdr->tracked_rc = 0;
+        white[valid_white] = white[i];
+        if (wkinds)
+          wkinds[valid_white] = hdr->kind;
+        valid_white++;
+      }
+    }
+    for (size_t i = 0; i < valid_white; i++) {
+      int32_t k = wkinds ? wkinds[i] : IRIS_RC_BOXED;
+      rc_deep_free_by_kind(white[i], k);
+      iris_atom_add_i64(&gc_cycles_collected, 1);
+      iris_atom_add_i64(&gc_total_freed, 1);
+      iris_atom_add_i64(&gc_rc_live, -1);
+    }
+    free(wkinds);
+  }
+  free(white);
+  pthread_mutex_unlock(&gc_cycle_mu);
 }
 
 void iris_gc_collect(void) {
-  pthread_mutex_lock(&rc_global_mu);
-  /* First run the cycle collector to break cycles, then sweep zero-count
-   * entries. */
-  iris_gc_cycle_collect_locked();
-  rc_table_sweeping++;
-  for (size_t h = 0; h < rc_table_buckets; h++) {
-    RcEntry **pp = &rc_table[h];
-    while (*pp) {
-      if ((*pp)->count <= 0 && !(*pp)->immortal) {
-        RcEntry *tmp = *pp;
-        *pp = tmp->next;
-        rc_table_count--;
-        pthread_mutex_unlock(&rc_global_mu);
-        rc_deep_free_by_kind(tmp->ptr, tmp->kind);
-        pthread_mutex_lock(&rc_global_mu);
-        gc_total_freed++;
-        free(tmp);
-      } else {
-        pp = &((*pp)->next);
+  iris_gc_cycle_collect_impl();
+  ensure_alloc_shards();
+  /* Also sweep any zero-rc tracked objects left behind (should be rare). */
+  for (size_t si = 0; si < ALLOC_SHARDS; si++) {
+    for (;;) {
+      void *victim = NULL;
+      int32_t vkind = IRIS_RC_BOXED;
+      IrisAllocShard *s = &alloc_shards[si];
+      pthread_mutex_lock(&s->mu);
+      for (size_t i = 0; i < s->cap; i++) {
+        void *p = s->slots[i];
+        if (!p || p == DS_TOMBSTONE)
+          continue;
+        IrisAllocHeader *hdr = iris_hdr(p);
+        if (hdr->tracked_rc && !hdr->immortal && hdr->rc <= 0) {
+          hdr->tracked_rc = 0;
+          victim = p;
+          vkind = hdr->kind;
+          break;
+        }
       }
+      pthread_mutex_unlock(&s->mu);
+      if (!victim)
+        break;
+      rc_deep_free_by_kind(victim, vkind);
+      iris_atom_add_i64(&gc_total_freed, 1);
+      iris_atom_add_i64(&gc_rc_live, -1);
     }
   }
-  rc_table_sweeping--;
-  pthread_mutex_unlock(&rc_global_mu);
 }
 
-int64_t iris_gc_stats_allocated(void) { return gc_total_allocated; }
+int64_t iris_gc_stats_allocated(void) {
+  return iris_atom_load_i64(&gc_total_allocated);
+}
 
-int64_t iris_gc_stats_freed(void) { return gc_total_freed; }
+int64_t iris_gc_stats_freed(void) {
+  return iris_atom_load_i64(&gc_total_freed);
+}
 
-/* iris_runtime_cleanup — frees all GC-tracked live objects at program exit.
- * Also frees the RC side-table itself.  Registered via atexit() in the
- * constructor below so that sanitizers (ASAN/Valgrind) report a clean heap. */
 static void iris_runtime_cleanup(void) {
-  /* Freeing every object still alive at exit buys nothing -- the process's
-   * memory goes back to the system anyway, stdio is flushed by exit(), and
-   * LeakSanitizer counts what the refcount table still points to as
-   * reachable. It did cost crashes: an object shared between two live
-   * structures was freed once through each, so a program that printed the
-   * right answer then died with heap corruption (0xC0000374) at exit.
-   * IRIS_FREE_AT_EXIT=1 keeps the old behaviour for leak hunting. */
+  const char *leak_check = getenv("IRIS_LEAK_CHECK");
   const char *free_at_exit = getenv("IRIS_FREE_AT_EXIT");
-  if (!free_at_exit || free_at_exit[0] == '\0' || free_at_exit[0] == '0')
+  int want_leak_check =
+      (leak_check && leak_check[0] && leak_check[0] != '0');
+  int want_free =
+      want_leak_check ||
+      (free_at_exit && free_at_exit[0] && free_at_exit[0] != '0');
+  if (!want_free)
     return;
 
-  /* The main thread has no TLS destructor to run, so free its tape here. */
   iris_tape_thread_free();
+  iris_gc_collect();
 
-  /* Run cycle collector one final time before cleanup. */
-  pthread_mutex_lock(&rc_global_mu);
-  iris_gc_cycle_collect_locked();
-  possible_roots_count = 0;
-  rc_take_cursor = 0;
-  RcEntry *e = rc_take_one_locked();
-  pthread_mutex_unlock(&rc_global_mu);
-  while (e) {
-    if (!e->immortal)
-      rc_deep_free_by_kind(e->ptr, e->kind);
-    gc_total_freed++;
-    free(e);
-    pthread_mutex_lock(&rc_global_mu);
-    e = rc_take_one_locked();
-    pthread_mutex_unlock(&rc_global_mu);
+  if (want_leak_check) {
+    int64_t raw_live = iris_atom_load_i64(&g_raw_bytes_live);
+    int64_t rc_live = iris_atom_load_i64(&gc_rc_live);
+    int64_t tasks_live = iris_atom_load_i64(&g_tasks_live);
+    if (raw_live != 0 || rc_live != 0 || tasks_live != 0) {
+      fprintf(stderr,
+              "iris leak check: raw_bytes_live=%" PRId64 " rc_live=%" PRId64
+              " tasks_live=%" PRId64 "\n",
+              raw_live, rc_live, tasks_live);
+    }
   }
+
+  /* Drain any remaining non-immortal tracked objects safely. */
+  for (size_t si = 0; si < ALLOC_SHARDS; si++) {
+    for (;;) {
+      void *victim = NULL;
+      int32_t vkind = IRIS_RC_BOXED;
+      IrisAllocShard *s = &alloc_shards[si];
+      pthread_mutex_lock(&s->mu);
+      for (size_t i = 0; i < s->cap; i++) {
+        void *p = s->slots[i];
+        if (!p || p == DS_TOMBSTONE)
+          continue;
+        IrisAllocHeader *hdr = iris_hdr(p);
+        if (hdr->tracked_rc && !hdr->immortal) {
+          hdr->immortal = 1;
+          hdr->tracked_rc = 0;
+          victim = p;
+          vkind = hdr->kind;
+          break;
+        }
+      }
+      pthread_mutex_unlock(&s->mu);
+      if (!victim)
+        break;
+      rc_deep_free_by_kind(victim, vkind);
+      iris_atom_add_i64(&gc_total_freed, 1);
+      iris_atom_add_i64(&gc_rc_live, -1);
+    }
+  }
+  free(possible_roots);
+  possible_roots = NULL;
+  possible_roots_count = 0;
+  possible_roots_cap = 0;
 }
 
 #ifdef _MSC_VER
@@ -13717,8 +13782,7 @@ static void iris_sandbox_verify_accepted_peer(int64_t fd) {
  */
 
 IrisVal *iris_make_variant(int64_t tag, int32_t nfields, ...) {
-  IrisVal *v = (IrisVal *)xmalloc(sizeof(IrisVal));
-  v->tag = IRIS_TAG_ENUM;
+  IrisVal *v = iris_alloc_val(IRIS_TAG_ENUM);
 
   if (nfields == 0) {
     v->ptr = NULL;
@@ -13727,7 +13791,10 @@ IrisVal *iris_make_variant(int64_t tag, int32_t nfields, ...) {
     va_list args;
     va_start(args, nfields);
     for (int i = 0; i < nfields; i++) {
-      fields[i] = va_arg(args, IrisVal *);
+      IrisVal *fv = va_arg(args, IrisVal *);
+      if (fv)
+        iris_retain(fv);
+      fields[i] = fv;
     }
     va_end(args);
     IrisEnum *e = (IrisEnum *)xmalloc(sizeof(IrisEnum));
@@ -14231,61 +14298,81 @@ IrisWeakRef *iris_weak_ref_new(void *target) {
   IrisWeakRef *w = (IrisWeakRef *)xmalloc(sizeof(IrisWeakRef));
   w->target = target;
   w->next_weak = NULL;
-  if (!target)
+  if (!target || (uintptr_t)target <= (uintptr_t)0xFFFF) {
+    w->target = NULL;
     return w;
-  pthread_mutex_lock(&rc_global_mu);
-  RcEntry *e = rc_find(target);
-  if (e) {
-    w->next_weak = e->weak_refs;
-    e->weak_refs = w;
+  }
+  ensure_alloc_shards();
+  IrisAllocShard *s = &alloc_shards[alloc_shard_idx(target)];
+  pthread_mutex_lock(&s->mu);
+  if (shard_contains_locked(s, target)) {
+    IrisAllocHeader *hdr = iris_hdr(target);
+    if (hdr->tracked_rc && hdr->rc > 0) {
+      w->next_weak = hdr->weak_refs;
+      hdr->weak_refs = w;
+    } else {
+      w->target = NULL;
+    }
   } else {
     w->target = NULL;
   }
-  pthread_mutex_unlock(&rc_global_mu);
+  pthread_mutex_unlock(&s->mu);
   return w;
 }
 
 IrisOption *iris_weak_ref_upgrade(IrisWeakRef *w) {
-  if (!w || !w->target)
+  if (!w || !w->target || (uintptr_t)w->target <= (uintptr_t)0xFFFF)
     return iris_make_none();
-  pthread_mutex_lock(&rc_global_mu);
-  RcEntry *e = rc_find(w->target);
-  if (e && e->count > 0) {
-    e->count++;
-    e->color = RC_COLOR_BLACK;
-    void *ptr = w->target;
-    pthread_mutex_unlock(&rc_global_mu);
-    return iris_make_some((IrisVal *)ptr);
+  void *target = w->target;
+  ensure_alloc_shards();
+  IrisAllocShard *s = &alloc_shards[alloc_shard_idx(target)];
+  pthread_mutex_lock(&s->mu);
+  if (shard_contains_locked(s, target)) {
+    IrisAllocHeader *hdr = iris_hdr(target);
+    if (hdr->tracked_rc && hdr->rc > 0) {
+      hdr->rc++;
+      hdr->color = RC_COLOR_BLACK;
+      pthread_mutex_unlock(&s->mu);
+      /* iris_make_some takes its own retain on target; drop our temporary
+       * guard retain immediately after so net retain is +1. */
+      IrisOption *opt = iris_make_some((IrisVal *)target);
+      iris_release(target);
+      return opt;
+    }
   }
   w->target = NULL;
-  pthread_mutex_unlock(&rc_global_mu);
+  pthread_mutex_unlock(&s->mu);
   return iris_make_none();
 }
 
 int32_t iris_weak_ref_alive(IrisWeakRef *w) {
-  if (!w || !w->target)
+  if (!w || !w->target || (uintptr_t)w->target <= (uintptr_t)0xFFFF)
     return 0;
-  pthread_mutex_lock(&rc_global_mu);
-  RcEntry *e = rc_find(w->target);
-  int32_t alive = (e && e->count > 0) ? 1 : 0;
+  void *target = w->target;
+  ensure_alloc_shards();
+  IrisAllocShard *s = &alloc_shards[alloc_shard_idx(target)];
+  pthread_mutex_lock(&s->mu);
+  int32_t alive = 0;
+  if (shard_contains_locked(s, target)) {
+    IrisAllocHeader *hdr = iris_hdr(target);
+    alive = (hdr->tracked_rc && hdr->rc > 0) ? 1 : 0;
+  }
   if (!alive)
     w->target = NULL;
-  pthread_mutex_unlock(&rc_global_mu);
+  pthread_mutex_unlock(&s->mu);
   return alive;
 }
 
 void iris_gc_stats(int64_t *out_alloc, int64_t *out_freed, int64_t *out_cycles,
                    int64_t *out_weak_inval) {
-  pthread_mutex_lock(&rc_global_mu);
   if (out_alloc)
-    *out_alloc = gc_total_allocated;
+    *out_alloc = iris_atom_load_i64(&gc_total_allocated);
   if (out_freed)
-    *out_freed = gc_total_freed;
+    *out_freed = iris_atom_load_i64(&gc_total_freed);
   if (out_cycles)
-    *out_cycles = gc_cycles_collected;
+    *out_cycles = iris_atom_load_i64(&gc_cycles_collected);
   if (out_weak_inval)
-    *out_weak_inval = gc_weak_refs_invalidated;
-  pthread_mutex_unlock(&rc_global_mu);
+    *out_weak_inval = iris_atom_load_i64(&gc_weak_refs_invalidated);
 }
 
 IrisOption *iris_chan_recv_timeout(IrisChannel *c, int64_t timeout_ms) {
@@ -14368,10 +14455,13 @@ int64_t iris_list_remove(IrisList *l, int64_t idx) {
   }
   iris_tx_record_list(l);
   IrisVal *removed = l->data[idx];
+  int64_t out = removed ? removed->i64 : 0;
   for (size_t j = (size_t)idx; j + 1 < l->len; j++)
     l->data[j] = l->data[j + 1];
   l->len--;
-  return removed->i64;
+  if (removed && !iris_list_is_chunk_ptr(l, removed))
+    iris_release(removed);
+  return out;
 }
 
 int64_t iris_list_insert(IrisList *l, int64_t idx, IrisVal *val) {
@@ -14391,6 +14481,7 @@ int64_t iris_list_insert(IrisList *l, int64_t idx, IrisVal *val) {
   if (iris_needs_arena_copy(val)) {
     IrisVal *slot = iris_list_arena_slot(l);
     *slot = *val;
+    slot->vflags = IRIS_VFLAG_ARENA;
     val = slot;
   } else if (val) {
     iris_retain(val);
@@ -14440,25 +14531,26 @@ IrisMap *iris_gc_stats_map(void) {
   int64_t alloc = 0, freed = 0, cycles = 0, weak_inv = 0;
   iris_gc_stats(&alloc, &freed, &cycles, &weak_inv);
   IrisMap *m = iris_map_new();
-  iris_map_set(m, iris_box_str("allocated"), iris_box_i64(alloc));
-  iris_map_set(m, iris_box_str("freed"), iris_box_i64(freed));
-  iris_map_set(m, iris_box_str("cycles"), iris_box_i64(cycles));
-  iris_map_set(m, iris_box_str("weak_invalidated"), iris_box_i64(weak_inv));
+  iris_map_set_str(m, "allocated", iris_box_i64(alloc));
+  iris_map_set_str(m, "freed", iris_box_i64(freed));
+  iris_map_set_str(m, "cycles", iris_box_i64(cycles));
+  iris_map_set_str(m, "weak_invalidated", iris_box_i64(weak_inv));
   // Long-form aliases used by older interpreter-only programs.
-  iris_map_set(m, iris_box_str("cycles_collected"), iris_box_i64(cycles));
-  iris_map_set(m, iris_box_str("weak_refs_invalidated"),
-               iris_box_i64(weak_inv));
+  iris_map_set_str(m, "cycles_collected", iris_box_i64(cycles));
+  iris_map_set_str(m, "weak_refs_invalidated", iris_box_i64(weak_inv));
 
-  pthread_mutex_lock(&ds_mu);
-  int64_t raw_allocs = g_raw_allocs;
-  int64_t raw_frees = g_raw_frees;
-  int64_t raw_live = g_raw_bytes_live;
-  int64_t raw_peak = g_raw_bytes_peak;
-  pthread_mutex_unlock(&ds_mu);
-  iris_map_set(m, iris_box_str("raw_allocs"), iris_box_i64(raw_allocs));
-  iris_map_set(m, iris_box_str("raw_frees"), iris_box_i64(raw_frees));
-  iris_map_set(m, iris_box_str("raw_bytes_live"), iris_box_i64(raw_live));
-  iris_map_set(m, iris_box_str("raw_bytes_peak"), iris_box_i64(raw_peak));
+  int64_t raw_allocs = iris_atom_load_i64(&g_raw_allocs);
+  int64_t raw_frees = iris_atom_load_i64(&g_raw_frees);
+  int64_t raw_live = iris_atom_load_i64(&g_raw_bytes_live);
+  int64_t raw_peak = iris_atom_load_i64(&g_raw_bytes_peak);
+  int64_t rc_live = iris_atom_load_i64(&gc_rc_live);
+  int64_t tasks_live = iris_atom_load_i64(&g_tasks_live);
+  iris_map_set_str(m, "raw_allocs", iris_box_i64(raw_allocs));
+  iris_map_set_str(m, "raw_frees", iris_box_i64(raw_frees));
+  iris_map_set_str(m, "raw_bytes_live", iris_box_i64(raw_live));
+  iris_map_set_str(m, "raw_bytes_peak", iris_box_i64(raw_peak));
+  iris_map_set_str(m, "rc_live", iris_box_i64(rc_live));
+  iris_map_set_str(m, "tasks_live", iris_box_i64(tasks_live));
 
   IrisUiPool *ap = iris_active_ui_pool;
   int64_t pool_live = 0;
@@ -14469,8 +14561,8 @@ IrisMap *iris_gc_stats_map(void) {
     pool_peak = ap->bytes_peak;
     pthread_mutex_unlock(&ap->mu);
   }
-  iris_map_set(m, iris_box_str("pool_bytes_live"), iris_box_i64(pool_live));
-  iris_map_set(m, iris_box_str("pool_bytes_peak"), iris_box_i64(pool_peak));
+  iris_map_set_str(m, "pool_bytes_live", iris_box_i64(pool_live));
+  iris_map_set_str(m, "pool_bytes_peak", iris_box_i64(pool_peak));
 
   /* Per-site keys are opt-in: they vary with the program's allocation sites,
    * while gc_stats() is also used as a stable cross-backend diagnostic. */
@@ -14481,7 +14573,7 @@ IrisMap *iris_gc_stats_map(void) {
         continue;
       char key[48];
       snprintf(key, sizeof(key), "site:%lld", (long long)alloc_sites[i].site);
-      iris_map_set(m, iris_box_str(key), iris_box_i64(alloc_sites[i].count));
+      iris_map_set_str(m, key, iris_box_i64(alloc_sites[i].count));
     }
     pthread_mutex_unlock(&alloc_sites_mu);
   }
@@ -14657,6 +14749,7 @@ static IrisTask *iris_task_alloc(IrisPollFn poll, int kind) {
   t->poll = poll;
   t->kind = kind;
   t->refs = 1; /* the program's handle */
+  iris_atom_add_i64(&g_tasks_live, 1);
   return t;
 }
 
@@ -14677,7 +14770,7 @@ static void iris_task_slot_clear(IrisTaskSlot *slot) {
 
 static void iris_task_ref(IrisTask *t) {
   if (t)
-    t->refs++;
+    iris_atom_add_i64(&t->refs, 1);
 }
 
 static void iris_task_unref(IrisTask *t);
@@ -14700,7 +14793,7 @@ static void iris_task_drop_contents(IrisTask *t) {
 }
 
 static void iris_task_unref(IrisTask *t) {
-  if (!t || --t->refs > 0)
+  if (!t || (iris_atom_add_i64(&t->refs, -1) - 1) > 0)
     return;
   iris_task_drop_contents(t);
   IrisTask **waiters = t->waiters;
@@ -14712,6 +14805,7 @@ static void iris_task_unref(IrisTask *t) {
   free(waiters);
   if (t->result_owned && t->result)
     iris_drop_box((IrisVal *)t->result);
+  iris_atom_add_i64(&g_tasks_live, -1);
   free(t);
 }
 

@@ -312,7 +312,7 @@ def verify_generated(out_dir: Path, expected_ver: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate package manager manifests for IRIS")
-    parser.add_argument("--version", required=True, help="Release version (e.g. 1.0.0-rc3)")
+    parser.add_argument("--version", required=True, help="Release version (e.g. 1.1.0-rc3)")
     parser.add_argument("--sums", type=Path, help="Path to SHA256SUMS.txt")
     parser.add_argument("--placeholder", action="store_true", help="Allow zero placeholder SHA-256 hashes")
     parser.add_argument("--out", type=Path, default=Path("packaging"), help="Output directory")

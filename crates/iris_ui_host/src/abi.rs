@@ -46,6 +46,14 @@ unsafe fn write_out_f32(base: *mut u8, word_index: usize, value: f32) {
     }
 }
 
+unsafe fn write_out_i64(base: *mut u8, slot_index: usize, value: i64) {
+    // SAFETY: Caller verifies `out_cap` covers `(slot_index + 1) * 8` bytes.
+    let ptr = unsafe { base.add(slot_index * 8) };
+    unsafe {
+        std::ptr::copy_nonoverlapping(value.to_le_bytes().as_ptr(), ptr, 8);
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn iris_ui_version() -> i64 {
     HOST_ABI_VERSION
@@ -781,12 +789,14 @@ pub extern "C" fn iris_ui_camera_set_sim_target(
     let slot = (slot_alive_flash & 0xFF) as usize;
     let alive = ((slot_alive_flash >> 8) & 1) != 0;
     let hit_flash = ((slot_alive_flash >> 16) & 0xFF) as u8;
+    let archetype = ((slot_alive_flash >> 24) & 0xFF) as u8;
     let spec = SimTargetSpec {
         nx: (nx_e4 as f32) / 10_000.0,
         ny: (ny_e4 as f32) / 10_000.0,
         radius: (radius_e4 as f32) / 10_000.0,
         alive,
         hit_flash,
+        archetype,
     };
     // SAFETY: `host_ptr` is a live `UiHost` handle created by `iris_ui_host_create`.
     let host = unsafe { &*(host_ptr as *const UiHost) };
@@ -795,4 +805,179 @@ pub extern "C" fn iris_ui_camera_set_sim_target(
     } else {
         -1
     }
+}
+
+/// Read camera producer/consumer telemetry into `out_cell[..64]`:
+/// `[seq, sampled_seq, overwritten_frames, capture_age_us, interval_us, width, height, mode]` as 8 `i64`s.
+#[no_mangle]
+pub extern "C" fn iris_ui_camera_telemetry(
+    host_ptr: i64,
+    cam_id: i64,
+    out_cell: i64,
+    out_cap: i64,
+) -> i64 {
+    if host_ptr == 0 || out_cell == 0 || out_cap < 64 {
+        return -1;
+    }
+    // SAFETY: `host_ptr` is live and `out_cell` covers at least 64 writable bytes.
+    let host = unsafe { &*(host_ptr as *const UiHost) };
+    let Some(t) = host.camera_telemetry(cam_id) else {
+        return -1;
+    };
+    let dst = out_cell as *mut u8;
+    // SAFETY: `out_cap >= 64` covers 8 `i64` slots.
+    unsafe {
+        write_out_i64(dst, 0, (t.seq & 0x7FFF_FFFF) as i64);
+        write_out_i64(dst, 1, (t.sampled_seq & 0x7FFF_FFFF) as i64);
+        write_out_i64(dst, 2, t.overwritten_frames.min(i64::MAX as u64) as i64);
+        write_out_i64(dst, 3, t.capture_age_us.min(i64::MAX as u64) as i64);
+        write_out_i64(dst, 4, t.interval_us.min(i64::MAX as u64) as i64);
+        write_out_i64(dst, 5, i64::from(t.width));
+        write_out_i64(dst, 6, i64::from(t.height));
+        write_out_i64(dst, 7, i64::from(t.mode));
+    }
+    0
+}
+
+/// Downsample camera `cam_id` into `rgba_cell` (`grid_w * grid_h * 4`) and human cue bytes
+/// `[luma, skin_u8, edge_u8, vert_bias_u8]` into `cues_cell`, writing `[seq, capture_age_us, overwritten_frames]`
+/// into `meta_cell[..24]`. Returns `seq >= 0`, or negative on error.
+#[no_mangle]
+pub extern "C" fn iris_ui_camera_analyze_grid(
+    host_ptr: i64,
+    cam_id: i64,
+    packed_dims_mirror: i64,
+    rgba_cell: i64,
+    cues_cell: i64,
+    meta_cell: i64,
+) -> i64 {
+    if host_ptr == 0 || rgba_cell == 0 || cues_cell == 0 {
+        return -1;
+    }
+    let gw = (packed_dims_mirror & 0xFFFF).clamp(4, 512) as u32;
+    let gh = ((packed_dims_mirror >> 16) & 0xFFFF).clamp(4, 512) as u32;
+    let mirror = ((packed_dims_mirror >> 32) & 1) != 0;
+    let need = (gw as usize) * (gh as usize) * 4;
+    // SAFETY: Caller allocates `rgba_cell` and `cues_cell` for at least `gw * gh * 4` bytes.
+    let host = unsafe { &*(host_ptr as *const UiHost) };
+    let rgba_slice = unsafe { std::slice::from_raw_parts_mut(rgba_cell as *mut u8, need) };
+    let cues_slice = unsafe { std::slice::from_raw_parts_mut(cues_cell as *mut u8, need) };
+    let Some((seq, age_us, overwritten)) =
+        host.camera_analyze_human_grid(cam_id, gw, gh, mirror, rgba_slice, cues_slice)
+    else {
+        return -1;
+    };
+    if meta_cell != 0 {
+        let dst = meta_cell as *mut u8;
+        // SAFETY: Caller allocates at least 24 bytes for `meta_cell`.
+        unsafe {
+            write_out_i64(dst, 0, (seq & 0x7FFF_FFFF) as i64);
+            write_out_i64(dst, 1, age_us.min(i64::MAX as u64) as i64);
+            write_out_i64(dst, 2, overwritten.min(i64::MAX as u64) as i64);
+        }
+    }
+    (seq & 0x7FFF_FFFF) as i64
+}
+
+/// Feature marker confirming the Aegis CV + Neural Pose ABI is present in this `iris_ui_host` binary.
+#[no_mangle]
+pub extern "C" fn iris_ui_aegis_abi() -> i64 {
+    2
+}
+
+/// Read decoded YOLOv8n-pose neural human detections into `out_cell[..out_cap]`.
+/// `packed_flags`: bit 0 = `mirror`, bits `8..23` = optional `wait_ms`.
+/// Returns number of detections (`>= 0`), or negative on invalid handle/buffer.
+#[no_mangle]
+pub extern "C" fn iris_ui_camera_neural_dets(
+    host_ptr: i64,
+    cam_id: i64,
+    packed_flags: i64,
+    out_cell: i64,
+    out_cap: i64,
+) -> i64 {
+    let min_bytes = (crate::neural::NEURAL_HEADER_I64
+        + crate::neural::MAX_NEURAL_DETS * crate::neural::NEURAL_DET_STRIDE_I64)
+        * 8;
+    if host_ptr == 0 || out_cell == 0 || (out_cap as usize) < min_bytes {
+        return -1;
+    }
+    let mirror = (packed_flags & 1) != 0;
+    let wait_ms = ((packed_flags >> 8) & 0xFFFF).max(0) as u64;
+    // SAFETY: `host_ptr` is a live `UiHost` handle and `out_cell[..out_cap]` covers `min_bytes`.
+    let host = unsafe { &*(host_ptr as *const UiHost) };
+    let out_slice =
+        unsafe { std::slice::from_raw_parts_mut(out_cell as *mut u8, out_cap as usize) };
+    match host.camera_neural_dets(cam_id, mirror, wait_ms, out_slice) {
+        Some(cnt) => cnt as i64,
+        None => -1,
+    }
+}
+
+/// Run the single-pass Aegis CV grid extraction, person-protected exposure-compensated
+/// background model, salience field update, and `16x9` tile summary in native Rust.
+#[no_mangle]
+pub extern "C" fn iris_ui_camera_step_vision(
+    host_ptr: i64,
+    cam_id: i64,
+    packed_cfg: i64,
+    rgba_cell: i64,
+    cues_cell: i64,
+    bg_sal_mask_cell: i64,
+    meta_tiles_cell: i64,
+) -> i64 {
+    if host_ptr == 0
+        || rgba_cell == 0
+        || cues_cell == 0
+        || bg_sal_mask_cell == 0
+        || meta_tiles_cell == 0
+    {
+        return -1;
+    }
+    let gw = (packed_cfg & 0xFFFF).clamp(4, 512) as usize;
+    let gh = ((packed_cfg >> 16) & 0xFFFF).clamp(4, 512) as usize;
+    let cells = gw * gh;
+    // SAFETY: Caller allocates `rgba_cell` & `cues_cell` for `cells * 4`, `bg_sal_mask_cell` for `cells * 3`, and `meta_tiles_cell` for `>= 1216` bytes.
+    let host = unsafe { &*(host_ptr as *const UiHost) };
+    let rgba_slice = unsafe { std::slice::from_raw_parts_mut(rgba_cell as *mut u8, cells * 4) };
+    let cues_slice = unsafe { std::slice::from_raw_parts_mut(cues_cell as *mut u8, cells * 4) };
+    let bsm_slice =
+        unsafe { std::slice::from_raw_parts_mut(bg_sal_mask_cell as *mut u8, cells * 3) };
+    let meta_slice =
+        unsafe { std::slice::from_raw_parts_mut(meta_tiles_cell as *mut u8, 64 + 144 * 8) };
+    let Some(res) = host.camera_step_vision(
+        cam_id, packed_cfg, rgba_slice, cues_slice, bsm_slice, meta_slice,
+    ) else {
+        return -1;
+    };
+    let dst = meta_tiles_cell as *mut u8;
+    // SAFETY: `meta_tiles_cell` has at least 32 writable header bytes.
+    unsafe {
+        write_out_i64(dst, 0, (res.seq & 0x7FFF_FFFF) as i64);
+        write_out_i64(dst, 1, res.capture_age_us.min(i64::MAX as u64) as i64);
+        write_out_i64(dst, 2, res.overwritten_frames.min(i64::MAX as u64) as i64);
+        write_out_i64(dst, 3, res.energy_milli.min(i64::MAX as u64) as i64);
+    }
+    (res.seq & 0x7FFF_FFFF) as i64
+}
+
+/// Sample host process CPU/memory telemetry into `out_cell[..32]`:
+/// `[rss_bytes, private_bytes, cpu_milli_pct, host_elapsed_us]` as 4 `i64`s.
+#[no_mangle]
+pub extern "C" fn iris_ui_process_telemetry(host_ptr: i64, out_cell: i64, out_cap: i64) -> i64 {
+    if host_ptr == 0 || out_cell == 0 || out_cap < 32 {
+        return -1;
+    }
+    // SAFETY: `host_ptr` is a live `UiHost` handle created by `iris_ui_host_create`.
+    let host = unsafe { &mut *(host_ptr as *mut UiHost) };
+    let t = host.process_telemetry();
+    let dst = out_cell as *mut u8;
+    // SAFETY: `out_cap >= 32` covers 4 `i64` slots.
+    unsafe {
+        write_out_i64(dst, 0, t.rss_bytes.min(i64::MAX as u64) as i64);
+        write_out_i64(dst, 1, t.private_bytes.min(i64::MAX as u64) as i64);
+        write_out_i64(dst, 2, t.cpu_milli_pct.min(i64::MAX as u64) as i64);
+        write_out_i64(dst, 3, t.elapsed_us.min(i64::MAX as u64) as i64);
+    }
+    0
 }

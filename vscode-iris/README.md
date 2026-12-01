@@ -6,8 +6,8 @@ Full-featured IDE support for the [IRIS programming language](https://github.com
 
 ![VS Code](https://img.shields.io/badge/VS%20Code-1.85+-blue?logo=visualstudiocode)
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue)
-![Extension](https://img.shields.io/badge/extension-1.0.10-orange)
-![Compiler](https://img.shields.io/badge/compiler-1.0.0--rc3-purple)
+![Extension](https://img.shields.io/badge/extension-1.1.0-orange)
+![Compiler](https://img.shields.io/badge/compiler-1.1.0--rc3-purple)
 
 ---
 
@@ -15,7 +15,7 @@ Full-featured IDE support for the [IRIS programming language](https://github.com
 
 ### Syntax Highlighting
 
-Rich TextMate grammar for `.iris` files — preprocessor directives (`#ifdef`/`#define`), comments (`///`, `//`, `/* ... */`), strings, f-strings, char literals, attributes, model DSL blocks, keywords (including logical `and`/`or`/`not`, `mut`, `self`, `Self`), macros (`name!`), all built-in types and compiler builtins, and all 58 embedded stdlib modules (including `std.ui*` native GUI, camera, SQLite, crypto, ROS 2, AIS, and ML modules).
+Rich TextMate grammar for `.iris` files — preprocessor directives (`#ifdef`/`#define`), comments (`///`, `//`, `/* ... */`), strings, f-strings, raw strings (`r"..."`), char literals, binary/hex/underscore numeric literals (`0b1010`, `1_000_000`), attributes, model DSL blocks, keywords (including `copy record`, `mut`, `self`, `Self`, `and`/`or`/`not`), macros (`name!`), built-in traits (`Drop`, `Clone`, `Copy`, `Eq`, `Ord`, `Hash`, `Show`, `Default`), all built-in types and compiler builtins, and all 59 embedded stdlib modules (including `std.ui*` native GUI, camera, SQLite, crypto, ROS 2, AIS, and ML modules).
 
 ### Language Server Protocol (LSP)
 
@@ -92,6 +92,7 @@ UI; CodeLens actions use the same compiler and named-entry debugger.
 | **IRIS: Open REPL** | — | Launch an interactive IRIS session |
 | **IRIS: Restart Language Server** | — | Restart the LSP server |
 | **IRIS: Stop Language Server** | — | Stop the LSP server |
+| **IRIS: Select / Auto-Detect Compiler Executable** | — | Choose or auto-detect the `iris` binary (`target/`, `IRIS_HOME`, `~/.iris/bin`, `~/.cargo/bin`, `PATH`) |
 | **IRIS: Show IR Output** | — | Display the compiler's SSA IR |
 | **IRIS: Show LLVM IR Output** | — | Display the generated LLVM IR |
 | **IRIS: Show Graph / CUDA / SIMD / Compiler Output...** | — | Inspect any `--emit` output side-by-side |
@@ -100,7 +101,7 @@ UI; CodeLens actions use the same compiler and named-entry debugger.
 
 ### Snippets
 
-Scaffold current language patterns including native desktop UI apps (`uiapp`, `uisvg`, `uicard`, `uimodal`, `uispring`, `uicamera`, `uicanvas`), ownership/borrowing (`move`, `ref`, `refmut`, `derefmut`), const generics (`constgen`), traits and trait objects (`trait`, `traitg`, `impl`, `dyn`), effects/handlers (`handle`, `handleresume`, `pure`, `withpure`), speculation (`speculate`, `tx`), wrapping arithmetic (`wrap`), async/await and structured task groups, differentiable tensors, SQLite/JSON/HTTP (`sql`, `json`, `httpserv`), uncertainty (`uncertainty`), preprocessor (`ifdef`), ROS 2, LLM clients, typed metaprogramming, checked networking, FFI, embedded firmware (`embedded`), GC inspection (`gcstats`), and assertion-backed tests.
+Scaffold current language patterns including native desktop UI apps (`uiapp`, `uiowned`, `uisvg`, `uicard`, `uimodal`, `uispring`, `uicamera`, `uicanvas`), ownership/borrowing/RAII (`copyrecord`, `pubcopyrecord`, `impldrop`, `implclone`, `borrowfn`, `move`, `ref`, `refmut`, `derefmut`), const generics (`constgen`), traits and trait objects (`trait`, `traitg`, `impl`, `dyn`), effects/handlers (`handle`, `handleresume`, `pure`, `withpure`), speculation (`speculate`, `tx`), wrapping arithmetic (`wrap`), raw strings (`rstr`), `??` coalescing (`coalesce`), compile-time assertions (`staticassert`), async/await and structured task groups, differentiable tensors, SQLite/JSON/HTTP (`sql`, `json`, `httpserv`), uncertainty (`uncertainty`), preprocessor (`ifdef`), ROS 2, LLM clients, typed metaprogramming, checked networking, FFI, embedded firmware (`embedded`), GC inspection (`gcstats`), and assertion-backed tests.
 
 ### Code Lens & Status Bar
 
@@ -111,7 +112,7 @@ Scaffold current language patterns including native desktop UI apps (`uiapp`, `u
 ## Requirements
 
 - **VS Code** ≥ 1.85
-- **IRIS compiler** installed and available on `PATH` (or configure `iris.executablePath`)
+- **IRIS compiler** — automatically discovered from open workspace/ancestor `target/{release,debug}`, `IRIS_HOME`, `~/.iris/bin`, `~/.cargo/bin`, standard OS install folders, or `PATH` (or configure `iris.executablePath`)
 
 Install IRIS from [github.com/Eclipse-Softworks/IRIS/releases](https://github.com/Eclipse-Softworks/IRIS/releases) or build from source:
 
@@ -127,7 +128,7 @@ cargo build --release
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `iris.executablePath` | `"iris"` | Path to the `iris` binary |
+| `iris.executablePath` | `"iris"` | Path or directory for the `iris` binary (`"iris"` or `"auto"` auto-detects workspace/system installs) |
 | `iris.maxNumberOfProblems` | `100` | Maximum diagnostics shown in the Problems panel |
 | `iris.formatOnSave` | `false` | Auto-format `.iris` files on save |
 | `iris.format.indentSize` | `4` | Formatter indentation width |
@@ -143,6 +144,8 @@ cargo build --release
 | `iris.sandbox` | `false` | Pass `--sandbox` (deny filesystem, network, FFI, process) |
 | `iris.noCache` | `false` | Pass `--no-cache` |
 | `iris.strictEffects` | `false` | Pass `--strict-effects` |
+| `iris.strictOwnership` | `false` | Pass `--strict-ownership` (Rust-like affine move & borrow checking) |
+| `iris.defines` | `[]` | Preprocessor `-D NAME[=VALUE]` symbols passed to the compiler |
 | `iris.target` | `""` | Target preset/triple for **IRIS: Build Binary** |
 | `iris.simd` | `false` | Pass `--simd` (AVX2/NEON vector kernels & loop vectorization) |
 | `iris.gpu` | `""` | Pass `--gpu <api>` (`cuda` or empty) |

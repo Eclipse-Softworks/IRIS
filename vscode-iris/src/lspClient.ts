@@ -7,7 +7,7 @@ import {
     State,
 } from 'vscode-languageclient/node';
 import { updateStatusBar, clearVersionCache } from './statusBar';
-import { probeIrisExe, diagnoseCandidates, resetIrisExeCache, serverBinaryFor } from './irisExe';
+import { probeIrisExe, diagnoseCandidates, resetIrisExeCache, serverBinaryFor, consumeFallbackNotice } from './irisExe';
 
 export let client: LanguageClient | undefined;
 
@@ -38,10 +38,13 @@ async function reportBrokenExe(
 
     const choice = await vscode.window.showErrorMessage(
         `IRIS language server did not start: ${reason}`,
+        'Auto-Detect / Browse...',
         'Show Details',
         'Open Settings',
     );
-    if (choice === 'Show Details') {
+    if (choice === 'Auto-Detect / Browse...') {
+        vscode.commands.executeCommand('iris.selectExecutable');
+    } else if (choice === 'Show Details') {
         serverOutputChannel.show();
     } else if (choice === 'Open Settings') {
         vscode.commands.executeCommand('workbench.action.openSettings', 'iris.executablePath');
@@ -54,6 +57,10 @@ export async function startLspClient(
     serverOutputChannel: vscode.OutputChannel
 ): Promise<void> {
     const exe = getIrisExe();
+    const fallback = consumeFallbackNotice();
+    if (fallback) {
+        serverOutputChannel.appendLine(`IRIS: ${fallback}`);
+    }
 
     // Preflight: confirm the binary runs before handing it to the language
     // client, so a load failure is reported as such instead of as five opaque
@@ -71,6 +78,7 @@ export async function startLspClient(
             : `IRIS: using ${exe} (${probe.detail}), served from ${serverExe}`
     );
 
+    const cfg = vscode.workspace.getConfiguration('iris');
     const serverOptions: ServerOptions = {
         command: serverExe,
         args: ['lsp'],
@@ -83,11 +91,13 @@ export async function startLspClient(
         },
         outputChannel: serverOutputChannel,
         initializationOptions: {
-            inlayHintsEnabled: vscode.workspace.getConfiguration('iris').get<boolean>('inlayHints.enabled', true),
-            inlayHintsTypeHints: vscode.workspace.getConfiguration('iris').get<boolean>('inlayHints.typeHints', true),
-            formatIndentSize: vscode.workspace.getConfiguration('iris').get<number>('format.indentSize', 4),
-            formatMaxLineWidth: vscode.workspace.getConfiguration('iris').get<number>('format.maxLineWidth', 100),
-            maxNumberOfProblems: vscode.workspace.getConfiguration('iris').get<number>('maxNumberOfProblems', 100),
+            inlayHintsEnabled: cfg.get<boolean>('inlayHints.enabled', true),
+            inlayHintsTypeHints: cfg.get<boolean>('inlayHints.typeHints', true),
+            formatIndentSize: cfg.get<number>('format.indentSize', 4),
+            formatMaxLineWidth: cfg.get<number>('format.maxLineWidth', 100),
+            maxNumberOfProblems: cfg.get<number>('maxNumberOfProblems', 100),
+            strictOwnership: cfg.get<boolean>('strictOwnership', false),
+            strictEffects: cfg.get<boolean>('strictEffects', false),
         },
     };
 

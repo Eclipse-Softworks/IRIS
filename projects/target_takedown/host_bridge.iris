@@ -1,0 +1,258 @@
+// Native host FFI wrappers for camera producer/consumer telemetry,
+// single-call Aegis CV grid step, synthetic actors, and process resource stats.
+
+bring std.ffi
+bring std.ui
+
+/// Producer/consumer frame timing and overwrite metrics from `iris_ui_host`.
+pub copy record CameraTelemetry {
+    seq: i64 = 0,
+    sampled_seq: i64 = 0,
+    overwritten_frames: i64 = 0,
+    capture_age_us: i64 = 0,
+    interval_us: i64 = 33333,
+    width: i64 = 0,
+    height: i64 = 0,
+    mode: i64 = 0,
+}
+
+/// Process CPU and memory telemetry sampled from the OS via `iris_ui_host`.
+pub copy record ProcessTelemetry {
+    rss_bytes: i64 = 0,
+    private_bytes: i64 = 0,
+    cpu_milli_pct: i64 = 0,
+    elapsed_us: i64 = 0,
+}
+
+/// Metadata returned alongside a single-call Aegis CV vision step.
+pub copy record VisionStepMeta {
+    seq: i64 = -1,
+    capture_age_us: i64 = 0,
+    overwritten_frames: i64 = 0,
+    energy: f64 = 0.0,
+}
+
+/// Metadata returned when reading decoded YOLOv8n-pose detections from `iris_ui_camera_neural_dets`.
+pub copy record NeuralStepMeta {
+    count: i64 = 0,
+    frame_seq: i64 = -1,
+    infer_us: i64 = 0,
+    status: i64 = 0,
+}
+
+/// Pre-allocated FFI byte cell pointers passed to `host_camera_step_vision`.
+pub copy record VisionBuffers {
+    rgba_cell: i64 = 0,
+    cues_cell: i64 = 0,
+    bsm_cell: i64 = 0,
+    meta_cell: i64 = 0,
+}
+
+/// Synthetic target/human/occluder descriptor pushed to `iris_ui_camera_set_sim_target`.
+pub copy record SimActorSpec {
+    slot: i64 = 0,
+    alive: bool = true,
+    hit_flash: i64 = 0,
+    archetype: i64 = 0,
+    nx: f64 = 0.5,
+    ny: f64 = 0.5,
+    radius: f64 = 0.06,
+}
+
+/// Open `iris_ui_host`, preferring the workspace-built DLL that exposes `iris_ui_aegis_abi` (`>= 2`).
+pub def open_aegis_host(
+    mode: UiHostMode,
+    title: str,
+    w: i64,
+    h: i64,
+) -> result<NativeUiLib, str> effect ffi, alloc, env {
+    val cands = list(
+        "../../target/release/iris_ui_host.dll",
+        "./target/release/iris_ui_host.dll",
+        "../target/release/iris_ui_host.dll",
+        "../../target/debug/iris_ui_host.dll",
+        "./target/debug/iris_ui_host.dll",
+        "./iris_ui_host.dll",
+    )
+    for i in 0..list_len(cands) {
+        val cand = list_get(cands, i)
+        val dll = lib_open(cand)
+        if dll != 0 && dll != -1 {
+            val abi = ffi_call_i64(dll, "iris_ui_aegis_abi")
+            val _c = lib_close(dll)
+            if abi >= 2 {
+                return ui_open_native_host(mode, title, w, h, cand)
+            }
+        }
+    }
+    return ui_open_native_host(mode, title, w, h, "")
+}
+
+/// Read camera producer/consumer telemetry (`seq`, `sampled_seq`, `overwritten_frames`, `capture_age_us`).
+pub def host_camera_telemetry(lib: NativeUiLib, cam_id: i64) -> CameraTelemetry effect ffi {
+    if lib.dll == 0 || lib.host == 0 || cam_id <= 0 {
+        return CameraTelemetry {}
+    }
+    val rc = ffi_call_i64(lib.dll, "iris_ui_camera_telemetry", lib.host, cam_id, lib.scratch_in, 64)
+    if rc != 0 {
+        return CameraTelemetry {}
+    }
+    return CameraTelemetry {
+        seq: out_i64(lib.scratch_in, 0),
+        sampled_seq: out_i64(lib.scratch_in, 1),
+        overwritten_frames: out_i64(lib.scratch_in, 2),
+        capture_age_us: out_i64(lib.scratch_in, 3),
+        interval_us: out_i64(lib.scratch_in, 4),
+        width: out_i64(lib.scratch_in, 5),
+        height: out_i64(lib.scratch_in, 6),
+        mode: out_i64(lib.scratch_in, 7),
+    }
+}
+
+/// Pack `grid_w`, `grid_h`, `mirror`, `mode_code`, and `bg_ready` into `iris_ui_camera_step_vision` config.
+pub def pack_vision_cfg(
+    grid_w: i64,
+    grid_h: i64,
+    mirror: bool,
+    mode_code: i64,
+    bg_ready: bool,
+) -> i64 {
+    val gw = if grid_w < 4 {
+        4
+    } else if grid_w > 512 {
+        512
+    } else {
+        grid_w
+    }
+    val gh = if grid_h < 4 {
+        4
+    } else if grid_h > 512 {
+        512
+    } else {
+        grid_h
+    }
+    val mbit = if mirror { 1 } else { 0 }
+    val bbit = if bg_ready { 1 } else { 0 }
+    val mc = mode_code % 8
+    return gw + gh * 65536 + mbit * 4294967296 + mc * 8589934592 + bbit * 68719476736
+}
+
+/// Run the native single-call Aegis CV step (`rgba`, `cues`, protected `bg/sal/mask`, and `16x9` tiles).
+pub def host_camera_step_vision(
+    lib: NativeUiLib,
+    cam_id: i64,
+    packed_cfg: i64,
+    bufs: VisionBuffers,
+) -> VisionStepMeta effect ffi {
+    if lib.dll == 0 || lib.host == 0 || cam_id <= 0 {
+        return VisionStepMeta {}
+    }
+    val seq = ffi_call_i64(
+        lib.dll,
+        "iris_ui_camera_step_vision",
+        lib.host,
+        cam_id,
+        packed_cfg,
+        bufs.rgba_cell,
+        bufs.cues_cell,
+        bufs.bsm_cell,
+        bufs.meta_cell,
+    )
+    if seq < 0 {
+        return VisionStepMeta {}
+    }
+    return VisionStepMeta {
+        seq: out_i64(bufs.meta_cell, 0),
+        capture_age_us: out_i64(bufs.meta_cell, 1),
+        overwritten_frames: out_i64(bufs.meta_cell, 2),
+        energy: to_f64(out_i64(bufs.meta_cell, 3)) / 1000.0,
+    }
+}
+
+/// Push a synthetic target, human actor (`archetype 1..4`), or occluder (`9`) into synthetic camera `cam_id`.
+pub def host_set_sim_actor(lib: NativeUiLib, cam_id: i64, spec: SimActorSpec) -> i64 effect ffi {
+    if lib.dll == 0 || lib.host == 0 || cam_id <= 0 {
+        return -1
+    }
+    val s = if spec.slot < 0 { 0 } else { spec.slot % 256 }
+    val af = if spec.alive { 1 } else { 0 }
+    val fl = if spec.hit_flash < 0 {
+        0
+    } else if spec.hit_flash > 255 {
+        255
+    } else {
+        spec.hit_flash
+    }
+    val arch = if spec.archetype < 0 { 0 } else { spec.archetype % 256 }
+    val packed = s + af * 256 + fl * 65536 + arch * 16777216
+    val nx_e4 = (spec.nx * 10000.0) to i64
+    val ny_e4 = (spec.ny * 10000.0) to i64
+    val rad_e4 = (spec.radius * 10000.0) to i64
+    return ffi_call_i64(
+        lib.dll,
+        "iris_ui_camera_set_sim_target",
+        lib.host,
+        cam_id,
+        packed,
+        nx_e4,
+        ny_e4,
+        rad_e4,
+    )
+}
+
+/// Query decoded ONNX human pose detections into `nn_cell[..4096]`.
+pub def host_camera_neural_dets(
+    lib: NativeUiLib,
+    cam_id: i64,
+    mirror: bool,
+    wait_ms: i64,
+    nn_cell: i64,
+) -> NeuralStepMeta effect ffi {
+    if lib.dll == 0 || lib.host == 0 || cam_id <= 0 || nn_cell == 0 {
+        return NeuralStepMeta {}
+    }
+    val mbit = if mirror { 1 } else { 0 }
+    val wclamped = if wait_ms < 0 {
+        0
+    } else if wait_ms > 500 {
+        500
+    } else {
+        wait_ms
+    }
+    val packed = mbit + wclamped * 256
+    val rc = ffi_call_i64(
+        lib.dll,
+        "iris_ui_camera_neural_dets",
+        lib.host,
+        cam_id,
+        packed,
+        nn_cell,
+        4096,
+    )
+    if rc < 0 {
+        return NeuralStepMeta { status: -1 }
+    }
+    return NeuralStepMeta {
+        count: out_i64(nn_cell, 0),
+        frame_seq: out_i64(nn_cell, 1),
+        infer_us: out_i64(nn_cell, 2),
+        status: out_i64(nn_cell, 3),
+    }
+}
+
+/// Query current process RSS, private bytes, smoothed CPU %, and host uptime microseconds.
+pub def host_process_telemetry(lib: NativeUiLib) -> ProcessTelemetry effect ffi {
+    if lib.dll == 0 || lib.host == 0 {
+        return ProcessTelemetry {}
+    }
+    val rc = ffi_call_i64(lib.dll, "iris_ui_process_telemetry", lib.host, lib.scratch_in, 32)
+    if rc != 0 {
+        return ProcessTelemetry {}
+    }
+    return ProcessTelemetry {
+        rss_bytes: out_i64(lib.scratch_in, 0),
+        private_bytes: out_i64(lib.scratch_in, 1),
+        cpu_milli_pct: out_i64(lib.scratch_in, 2),
+        elapsed_us: out_i64(lib.scratch_in, 3),
+    }
+}

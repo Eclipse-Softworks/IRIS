@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 PackageIdentifier: EclipseSoftworks.IRIS
-PackageVersion: 1.0.0-rc3
+PackageVersion: 1.1.0-rc3
 PackageLocale: en-US
 Publisher: Eclipse Softworks
 PublisherUrl: https://github.com/Eclipse-Softworks/IRIS
@@ -16,6 +16,6 @@ Tags:
   - llvm
   - machine-learning
   - systems
-ReleaseNotesUrl: https://github.com/Eclipse-Softworks/IRIS/releases/tag/v1.0.0-rc3
+ReleaseNotesUrl: https://github.com/Eclipse-Softworks/IRIS/releases/tag/v1.1.0-rc3
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0

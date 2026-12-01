@@ -1,11 +1,13 @@
 use std::ffi::CString;
 
 use iris_ui_host::abi::{
-    iris_ui_camera_close, iris_ui_camera_info, iris_ui_camera_open, iris_ui_camera_sample_grid,
-    iris_ui_camera_set_sim_target, iris_ui_clipboard_get, iris_ui_clipboard_set, iris_ui_copy_rgba,
-    iris_ui_framebuffer_dims, iris_ui_get_metrics, iris_ui_host_create, iris_ui_host_destroy,
-    iris_ui_inject_event, iris_ui_is_open, iris_ui_last_error, iris_ui_measure_text,
-    iris_ui_now_micros, iris_ui_poll_events, iris_ui_sample_pixel, iris_ui_save_png,
+    iris_ui_aegis_abi, iris_ui_camera_analyze_grid, iris_ui_camera_close, iris_ui_camera_info,
+    iris_ui_camera_neural_dets, iris_ui_camera_open, iris_ui_camera_sample_grid,
+    iris_ui_camera_set_sim_target, iris_ui_camera_step_vision, iris_ui_camera_telemetry,
+    iris_ui_clipboard_get, iris_ui_clipboard_set, iris_ui_copy_rgba, iris_ui_framebuffer_dims,
+    iris_ui_get_metrics, iris_ui_host_create, iris_ui_host_destroy, iris_ui_inject_event,
+    iris_ui_is_open, iris_ui_last_error, iris_ui_measure_text, iris_ui_now_micros,
+    iris_ui_poll_events, iris_ui_process_telemetry, iris_ui_sample_pixel, iris_ui_save_png,
     iris_ui_set_cursor, iris_ui_set_fullscreen, iris_ui_set_icon_rgba, iris_ui_set_maximized,
     iris_ui_set_resizable, iris_ui_set_size_constraints, iris_ui_set_title, iris_ui_submit_frame,
     iris_ui_take_dropped_file, iris_ui_version,
@@ -1065,6 +1067,144 @@ fn camera_synthetic_grid_and_draw_cmd_smoke() {
         let g = (px >> 16) & 0xFF;
         assert!(r > 120 || g > 120);
     }
+
+    assert_eq!(iris_ui_camera_close(host, cam_id), 0);
+    assert_eq!(iris_ui_host_destroy(host), 0);
+}
+
+#[test]
+fn camera_human_grid_cues_and_telemetry() {
+    let title = CString::new("Human Grid & Telemetry").unwrap();
+    // SAFETY: `title` is a valid C string.
+    let host = unsafe { iris_ui_host_create(1, title.as_ptr(), 320, 180, 1000) };
+    assert_ne!(host, 0);
+
+    let cam_id = iris_ui_camera_open(host, 0, 640, 360, 1);
+    assert!(cam_id > 0);
+
+    // Clear slot 1 and place human archetype 1 at center `(0.5, 0.5)`.
+    assert_eq!(iris_ui_camera_set_sim_target(host, cam_id, 1, 0, 0, 0), 0);
+    let slot_human = (1 << 8) | (1 << 24);
+    assert_eq!(
+        iris_ui_camera_set_sim_target(host, cam_id, slot_human, 5000, 5000, 900),
+        0
+    );
+    // Second unconsumed update to slot 0 should increment overwritten_frames.
+    assert_eq!(
+        iris_ui_camera_set_sim_target(host, cam_id, slot_human, 5000, 5000, 900),
+        0
+    );
+
+    let gw: usize = 96;
+    let gh: usize = 54;
+    let mut rgba_buf = vec![0u8; gw * gh * 4];
+    let mut cues_buf = vec![0u8; gw * gh * 4];
+    let mut meta_buf = [0i64; 3];
+    let packed = (gw as i64) | ((gh as i64) << 16);
+    let seq = iris_ui_camera_analyze_grid(
+        host,
+        cam_id,
+        packed,
+        rgba_buf.as_mut_ptr() as i64,
+        cues_buf.as_mut_ptr() as i64,
+        meta_buf.as_mut_ptr() as i64,
+    );
+    assert!(seq >= 1);
+    assert!(
+        meta_buf[2] >= 1,
+        "expected overwritten_frames >= 1, got {}",
+        meta_buf[2]
+    );
+
+    // Head region for centered human (cy=0.5, h_px ≈ 0.09*3.8*360 = 123px => head at ny ≈ 0.38..0.44).
+    let mut max_skin = 0u8;
+    for gy in 18..26 {
+        for gx in 44..52 {
+            let idx = (gy * gw + gx) * 4;
+            max_skin = max_skin.max(cues_buf[idx + 1]);
+        }
+    }
+    assert!(
+        max_skin > 100,
+        "expected strong skin score at head, got {max_skin}"
+    );
+    // Backdrop corner must have zero skin false-positives.
+    assert_eq!(cues_buf[1], 0, "backdrop corner should not trigger skin");
+
+    let mut cam_tel = [0i64; 8];
+    assert_eq!(
+        iris_ui_camera_telemetry(host, cam_id, cam_tel.as_mut_ptr() as i64, 64),
+        0
+    );
+    assert_eq!(cam_tel[0], cam_tel[1], "sampled_seq must catch up to seq");
+    assert_eq!(cam_tel[5], 640);
+    assert_eq!(cam_tel[6], 360);
+
+    let mut proc_tel = [0i64; 4];
+    assert_eq!(
+        iris_ui_process_telemetry(host, proc_tel.as_mut_ptr() as i64, 32),
+        0
+    );
+    #[cfg(target_os = "windows")]
+    assert!(proc_tel[0] > 0, "expected positive RSS bytes on Windows");
+
+    assert!(iris_ui_aegis_abi() >= 2);
+    let mut nn_buf = [0i64; 512];
+    assert_eq!(
+        iris_ui_camera_neural_dets(host, cam_id, 0, nn_buf.as_mut_ptr() as i64, 4096),
+        0
+    );
+    assert_eq!(nn_buf[3], 0, "synthetic camera should report nn status 0");
+    let cells = gw * gh;
+    let mut bsm_buf = vec![0u8; cells * 3];
+    let mut meta_tiles = vec![0u8; 64 + 144 * 8];
+    // Frame 1: clear human temporarily to learn clean backdrop (bg_ready=0), then re-show with bg_ready=1 + protected box.
+    assert_eq!(iris_ui_camera_set_sim_target(host, cam_id, 0, 0, 0, 0), 0);
+    let step_cfg0 = (gw as i64) | ((gh as i64) << 16);
+    assert!(
+        iris_ui_camera_step_vision(
+            host,
+            cam_id,
+            step_cfg0,
+            rgba_buf.as_mut_ptr() as i64,
+            cues_buf.as_mut_ptr() as i64,
+            bsm_buf.as_mut_ptr() as i64,
+            meta_tiles.as_mut_ptr() as i64,
+        ) >= 1
+    );
+    assert_eq!(
+        iris_ui_camera_set_sim_target(host, cam_id, slot_human, 5000, 5000, 900),
+        0
+    );
+    meta_tiles[0..8].copy_from_slice(&1i64.to_le_bytes());
+    let packed_box: i64 = 40 | (14 << 8) | (56 << 16) | (40 << 24);
+    meta_tiles[8..16].copy_from_slice(&packed_box.to_le_bytes());
+    let bg_center_before = bsm_buf[27 * gw + 48];
+    let step_cfg1 = step_cfg0 | (1i64 << 36);
+    assert!(
+        iris_ui_camera_step_vision(
+            host,
+            cam_id,
+            step_cfg1,
+            rgba_buf.as_mut_ptr() as i64,
+            cues_buf.as_mut_ptr() as i64,
+            bsm_buf.as_mut_ptr() as i64,
+            meta_tiles.as_mut_ptr() as i64,
+        ) >= 2
+    );
+    assert_eq!(
+        bsm_buf[27 * gw + 48],
+        bg_center_before,
+        "protected foreground box must freeze background model"
+    );
+    let mut peak_tile_sal = 0u8;
+    for t in 0..144 {
+        peak_tile_sal = peak_tile_sal.max(meta_tiles[64 + t * 8 + 3]);
+    }
+    assert!(
+        peak_tile_sal > 80,
+        "expected strong tile salience on stationary human, got {peak_tile_sal}"
+    );
 
     assert_eq!(iris_ui_camera_close(host, cam_id), 0);
     assert_eq!(iris_ui_host_destroy(host), 0);

@@ -7,6 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::neural::{
+    spawn_neural_worker, write_neural_snapshot_to_buf, NeuralBus, NeuralFrameSnapshot,
+    OrtPoseEngine,
+};
+
 pub const CAM_MODE_OFFLINE: i32 = 0;
 pub const CAM_MODE_LIVE: i32 = 1;
 pub const CAM_MODE_SYNTHETIC: i32 = 2;
@@ -25,6 +30,27 @@ pub struct SimTargetSpec {
     pub radius: f32,
     pub alive: bool,
     pub hit_flash: u8,
+    pub archetype: u8,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CameraTelemetry {
+    pub seq: u64,
+    pub sampled_seq: u64,
+    pub overwritten_frames: u64,
+    pub capture_age_us: u64,
+    pub interval_us: u64,
+    pub width: u32,
+    pub height: u32,
+    pub mode: i32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VisionStepResult {
+    pub seq: u64,
+    pub capture_age_us: u64,
+    pub overwritten_frames: u64,
+    pub energy_milli: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -46,18 +72,25 @@ pub struct CameraInfo {
     pub device_name: String,
 }
 
-struct CameraSharedState {
-    width: u32,
-    height: u32,
-    seq: u64,
-    rgba: Vec<u8>,
-    mode: i32,
+pub(crate) struct CameraSharedState {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) seq: u64,
+    sampled_seq: u64,
+    overwritten_frames: u64,
+    unconsumed: bool,
+    captured_at: Instant,
+    interval_us_ema: u64,
+    pub(crate) rgba: Vec<u8>,
+    pub(crate) mode: i32,
     device_name: String,
     sim_targets: [SimTargetSpec; MAX_SIM_TARGETS],
     sim_dirty: bool,
+    sim_dirty_mask: u8,
     sim_external: bool,
     sim_backdrop: Vec<u8>,
     sim_backdrop_dims: (u32, u32),
+    neural_bus: Option<Arc<NeuralBus>>,
 }
 
 impl CameraSharedState {
@@ -69,6 +102,7 @@ impl CameraSharedState {
             radius: 0.055,
             alive: true,
             hit_flash: 0,
+            archetype: 0,
         };
         sim_targets[1] = SimTargetSpec {
             nx: 0.68,
@@ -76,20 +110,51 @@ impl CameraSharedState {
             radius: 0.048,
             alive: true,
             hit_flash: 0,
+            archetype: 0,
         };
         Self {
             width,
             height,
             seq: 0,
+            sampled_seq: 0,
+            overwritten_frames: 0,
+            unconsumed: false,
+            captured_at: Instant::now(),
+            interval_us_ema: 33_333,
             rgba: vec![0; (width as usize) * (height as usize) * 4],
             mode,
             device_name,
             sim_targets,
             sim_dirty: true,
+            sim_dirty_mask: 0,
             sim_external: false,
             sim_backdrop: Vec::new(),
             sim_backdrop_dims: (0, 0),
+            neural_bus: None,
         }
+    }
+
+    fn record_frame_produced(&mut self) {
+        if self.unconsumed {
+            self.overwritten_frames = self.overwritten_frames.saturating_add(1);
+        }
+        let elapsed_us = self.captured_at.elapsed().as_micros().min(1_000_000) as u64;
+        if elapsed_us > 0 && self.seq > 0 {
+            self.interval_us_ema = (self.interval_us_ema * 7 + elapsed_us) / 8;
+        }
+        self.captured_at = Instant::now();
+        self.seq = self.seq.wrapping_add(1);
+        self.unconsumed = true;
+        if self.mode == CAM_MODE_LIVE {
+            if let Some(ref bus) = self.neural_bus {
+                bus.notify_frame(self.seq);
+            }
+        }
+    }
+
+    fn mark_frame_consumed(&mut self) {
+        self.sampled_seq = self.seq;
+        self.unconsumed = false;
     }
 }
 
@@ -97,12 +162,20 @@ struct CameraSession {
     shared: Arc<Mutex<CameraSharedState>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    neural_bus: Option<Arc<NeuralBus>>,
+    neural_worker: Option<JoinHandle<()>>,
 }
 
 impl Drop for CameraSession {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(ref bus) = self.neural_bus {
+            bus.notify_stop();
+        }
         if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.neural_worker.take() {
             let _ = handle.join();
         }
     }
@@ -146,6 +219,18 @@ impl CameraManager {
             "IRIS Tactical Sim Feed".to_owned(),
         )));
 
+        let nn_status = if synthetic_only {
+            0
+        } else if OrtPoseEngine::global().is_some() {
+            1
+        } else {
+            -1
+        };
+        let neural_bus = (!synthetic_only).then(|| NeuralBus::new(nn_status));
+        if let (Some(ref bus), Ok(mut guard)) = (&neural_bus, shared.lock()) {
+            guard.neural_bus = Some(Arc::clone(bus));
+        }
+
         // Synchronously render one initial frame so immediate headless queries always see valid data.
         render_synthetic_frame(&shared, 0.0);
 
@@ -161,7 +246,15 @@ impl CameraManager {
             })
             .map_err(|e| format!("failed to spawn camera worker thread: {e}"))?;
 
-        let _ = rx.recv_timeout(Duration::from_millis(2200));
+        let _ = rx.recv_timeout(Duration::from_millis(7500));
+
+        let neural_worker = if !synthetic_only && nn_status == 1 {
+            neural_bus.as_ref().and_then(|bus| {
+                spawn_neural_worker(id, Arc::clone(&shared), Arc::clone(&stop), Arc::clone(bus))
+            })
+        } else {
+            None
+        };
 
         self.sessions.insert(
             id,
@@ -169,6 +262,8 @@ impl CameraManager {
                 shared,
                 stop,
                 worker: Some(handle),
+                neural_bus,
+                neural_worker,
             },
         );
         Ok(id)
@@ -190,6 +285,55 @@ impl CameraManager {
         })
     }
 
+    pub fn telemetry(&self, cam_id: i64) -> Option<CameraTelemetry> {
+        let sess = self.sessions.get(&cam_id)?;
+        let guard = sess.shared.lock().ok()?;
+        Some(CameraTelemetry {
+            seq: guard.seq,
+            sampled_seq: guard.sampled_seq,
+            overwritten_frames: guard.overwritten_frames,
+            capture_age_us: guard
+                .captured_at
+                .elapsed()
+                .as_micros()
+                .min(i64::MAX as u128) as u64,
+            interval_us: guard.interval_us_ema,
+            width: guard.width,
+            height: guard.height,
+            mode: guard.mode,
+        })
+    }
+
+    /// Copy the latest decoded ONNX human pose detections for `cam_id` into `out_buf`.
+    pub fn neural_dets(
+        &self,
+        cam_id: i64,
+        mirror: bool,
+        wait_ms: u64,
+        out_buf: &mut [u8],
+    ) -> Option<usize> {
+        let sess = self.sessions.get(&cam_id)?;
+        let (mode, target_seq) = {
+            let guard = sess.shared.lock().ok()?;
+            (guard.mode, guard.seq)
+        };
+        if mode != CAM_MODE_LIVE {
+            let empty = NeuralFrameSnapshot::default();
+            let _ = write_neural_snapshot_to_buf(&empty, mirror, out_buf);
+            return Some(0);
+        }
+        let Some(ref bus) = sess.neural_bus else {
+            let unavail = NeuralFrameSnapshot {
+                status: -1,
+                ..Default::default()
+            };
+            let _ = write_neural_snapshot_to_buf(&unavail, mirror, out_buf);
+            return Some(0);
+        };
+        let snap = bus.read_snapshot(wait_ms, target_seq);
+        Some(write_neural_snapshot_to_buf(&snap, mirror, out_buf))
+    }
+
     pub fn set_sim_target(&self, cam_id: i64, slot: usize, spec: SimTargetSpec) -> bool {
         let Some(sess) = self.sessions.get(&cam_id) else {
             return false;
@@ -200,10 +344,23 @@ impl CameraManager {
         if slot >= MAX_SIM_TARGETS {
             return false;
         }
+        let bit = 1u8 << slot;
+        if guard.unconsumed && (guard.sim_dirty_mask & bit) != 0 {
+            guard.overwritten_frames = guard.overwritten_frames.saturating_add(1);
+        }
+        if !guard.sim_dirty {
+            let elapsed_us = guard.captured_at.elapsed().as_micros().min(1_000_000) as u64;
+            if elapsed_us > 0 && guard.seq > 0 {
+                guard.interval_us_ema = (guard.interval_us_ema * 7 + elapsed_us) / 8;
+            }
+            guard.captured_at = Instant::now();
+        }
         guard.sim_targets[slot] = spec;
         guard.sim_dirty = true;
+        guard.sim_dirty_mask |= bit;
         guard.sim_external = true;
         guard.seq = guard.seq.wrapping_add(1);
+        guard.unconsumed = true;
         true
     }
 
@@ -286,7 +443,129 @@ impl CameraManager {
                 out_buf[dst + 3] = 255;
             }
         }
+        guard.mark_frame_consumed();
         Some(guard.seq)
+    }
+
+    /// Downsample latest frame into `out_rgba` and compute per-cell human cues
+    /// (`[luma, skin_u8, edge_u8, vert_bias_u8]`) in `out_cues`.
+    /// Returns `(seq, capture_age_us, overwritten_frames)`.
+    pub fn analyze_human_grid(
+        &self,
+        cam_id: i64,
+        grid_w: u32,
+        grid_h: u32,
+        mirror: bool,
+        out_rgba: &mut [u8],
+        out_cues: &mut [u8],
+    ) -> Option<(u64, u64, u64)> {
+        let gw = grid_w.clamp(4, 512) as usize;
+        let gh = grid_h.clamp(4, 512) as usize;
+        let need = gw * gh * 4;
+        if out_rgba.len() < need || out_cues.len() < need {
+            return None;
+        }
+        let sess = self.sessions.get(&cam_id)?;
+        let mut guard = sess.shared.lock().ok()?;
+        ensure_synthetic_fresh(&mut guard);
+        let sw = guard.width as usize;
+        let sh = guard.height as usize;
+        let stride = sw * 4;
+        if sw == 0 || sh == 0 || guard.rgba.len() < sh * stride {
+            return None;
+        }
+        let age_us = guard
+            .captured_at
+            .elapsed()
+            .as_micros()
+            .min(i64::MAX as u128) as u64;
+        let rgba = &guard.rgba;
+        downsample_rgba_and_cues(rgba, sw, sh, gw, gh, mirror, out_rgba, out_cues);
+        guard.mark_frame_consumed();
+        Some((guard.seq, age_us, guard.overwritten_frames))
+    }
+
+    /// Single-call Aegis CV step: downsamples frame, applies protected-mask exposure-compensated
+    /// background model + salience, and writes 16x9 tile summaries into `meta_tiles`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_vision_field(
+        &self,
+        cam_id: i64,
+        packed_cfg: i64,
+        out_rgba: &mut [u8],
+        out_cues: &mut [u8],
+        bg_sal_mask: &mut [u8],
+        meta_tiles: &mut [u8],
+    ) -> Option<VisionStepResult> {
+        let gw = (packed_cfg & 0xFFFF).clamp(4, 512) as usize;
+        let gh = ((packed_cfg >> 16) & 0xFFFF).clamp(4, 512) as usize;
+        let mirror = ((packed_cfg >> 32) & 1) != 0;
+        let mode = ((packed_cfg >> 33) & 0x7) as u8;
+        let bg_ready = ((packed_cfg >> 36) & 1) != 0;
+
+        let cells = gw * gh;
+        let rgba_need = cells * 4;
+        if out_rgba.len() < rgba_need
+            || out_cues.len() < rgba_need
+            || bg_sal_mask.len() < cells * 3
+            || meta_tiles.len() < 64 + 144 * 8
+        {
+            return None;
+        }
+
+        let sess = self.sessions.get(&cam_id)?;
+        let mut guard = sess.shared.lock().ok()?;
+        ensure_synthetic_fresh(&mut guard);
+        let sw = guard.width as usize;
+        let sh = guard.height as usize;
+        let stride = sw * 4;
+        if sw == 0 || sh == 0 || guard.rgba.len() < sh * stride {
+            return None;
+        }
+        let age_us = guard
+            .captured_at
+            .elapsed()
+            .as_micros()
+            .min(i64::MAX as u128) as u64;
+        downsample_rgba_and_cues(&guard.rgba, sw, sh, gw, gh, mirror, out_rgba, out_cues);
+        guard.mark_frame_consumed();
+        let seq = guard.seq;
+        let overwritten = guard.overwritten_frames;
+        drop(guard);
+
+        let (bg_sal, mask_rest) = bg_sal_mask.split_at_mut(cells * 2);
+        let (bg, sal) = bg_sal.split_at_mut(cells);
+        let mask = &mut mask_rest[..cells];
+
+        apply_protected_mask(mask, gw, gh, bg_ready, meta_tiles);
+        let shift = compute_global_luma_shift(&out_cues[..rgba_need], bg, mask, cells, bg_ready);
+        let energy_sum = update_salience_and_bg(
+            &out_rgba[..rgba_need],
+            &out_cues[..rgba_need],
+            bg,
+            sal,
+            mask,
+            cells,
+            bg_ready,
+            shift,
+            mode,
+        );
+        if gw == 96 && gh == 54 {
+            populate_16x9_tiles(
+                &out_rgba[..rgba_need],
+                &out_cues[..rgba_need],
+                sal,
+                meta_tiles,
+            );
+        }
+        let denom = (cells as u64).saturating_mul(64).max(1);
+        let energy_milli = energy_sum.saturating_mul(1000) / denom;
+        Some(VisionStepResult {
+            seq,
+            capture_age_us: age_us,
+            overwritten_frames: overwritten,
+            energy_milli: energy_milli.min(1000),
+        })
     }
 
     /// Copy the latest frame directly into a renderer scratch buffer with optional mirror + optical tint.
@@ -417,6 +696,272 @@ pub(crate) fn apply_sensor_tint(r: u8, g: u8, b: u8, tint_mode: i32) -> [u8; 3] 
     }
 }
 
+#[inline]
+fn luma_u8(r: u8, g: u8, b: u8) -> i32 {
+    (77 * (r as i32) + 150 * (g as i32) + 29 * (b as i32)) >> 8
+}
+
+#[inline]
+fn skin_score_u8(r: u8, g: u8, b: u8) -> u8 {
+    let ri = r as i32;
+    let gi = g as i32;
+    let bi = b as i32;
+    if ri < gi - 4 || ri <= bi {
+        return 0;
+    }
+    let y = luma_u8(r, g, b);
+    if !(24..=246).contains(&y) {
+        return 0;
+    }
+    let cb = 128 + ((-43 * ri - 85 * gi + 128 * bi) >> 8);
+    let cr = 128 + ((128 * ri - 107 * gi - 21 * bi) >> 8);
+    if !(72..=128).contains(&cb) || !(132..=182).contains(&cr) || cr - cb < 12 {
+        return 0;
+    }
+    let dist = (cb - 105).abs() + (cr - 153).abs();
+    (255 - dist * 4).clamp(48, 255) as u8
+}
+
+#[allow(clippy::too_many_arguments)]
+fn downsample_rgba_and_cues(
+    rgba: &[u8],
+    sw: usize,
+    sh: usize,
+    gw: usize,
+    gh: usize,
+    mirror: bool,
+    out_rgba: &mut [u8],
+    out_cues: &mut [u8],
+) {
+    let stride = sw * 4;
+    for gy in 0..gh {
+        let y0 = (gy * sh) / gh;
+        let y1 = (((gy + 1) * sh) / gh).max(y0 + 1).min(sh);
+        let span_y = y1 - y0;
+        let sy_a = y0 + span_y / 4;
+        let sy_b = (y0 + (span_y * 3) / 4).min(sh - 1);
+        let row_a = sy_a * stride;
+        let row_b = sy_b * stride;
+        for gx in 0..gw {
+            let src_gx = if mirror { gw - 1 - gx } else { gx };
+            let x0 = (src_gx * sw) / gw;
+            let x1 = (((src_gx + 1) * sw) / gw).max(x0 + 1).min(sw);
+            let span_x = x1 - x0;
+            let sx_a = x0 + span_x / 4;
+            let sx_b = (x0 + (span_x * 3) / 4).min(sw - 1);
+            let p00 = row_a + sx_a * 4;
+            let p01 = row_a + sx_b * 4;
+            let p10 = row_b + sx_a * 4;
+            let p11 = row_b + sx_b * 4;
+
+            let sr = rgba[p00] as u32 + rgba[p01] as u32 + rgba[p10] as u32 + rgba[p11] as u32;
+            let sg = rgba[p00 + 1] as u32
+                + rgba[p01 + 1] as u32
+                + rgba[p10 + 1] as u32
+                + rgba[p11 + 1] as u32;
+            let sb = rgba[p00 + 2] as u32
+                + rgba[p01 + 2] as u32
+                + rgba[p10 + 2] as u32
+                + rgba[p11 + 2] as u32;
+
+            let dst = (gy * gw + gx) * 4;
+            out_rgba[dst] = (sr >> 2) as u8;
+            out_rgba[dst + 1] = (sg >> 2) as u8;
+            out_rgba[dst + 2] = (sb >> 2) as u8;
+            out_rgba[dst + 3] = 255;
+
+            let l00 = luma_u8(rgba[p00], rgba[p00 + 1], rgba[p00 + 2]);
+            let l01 = luma_u8(rgba[p01], rgba[p01 + 1], rgba[p01 + 2]);
+            let l10 = luma_u8(rgba[p10], rgba[p10 + 1], rgba[p10 + 2]);
+            let l11 = luma_u8(rgba[p11], rgba[p11 + 1], rgba[p11 + 2]);
+            let luma_avg = ((l00 + l01 + l10 + l11) >> 2).min(255) as u8;
+
+            let skin_hits = skin_score_u8(rgba[p00], rgba[p00 + 1], rgba[p00 + 2]) as u32
+                + skin_score_u8(rgba[p01], rgba[p01 + 1], rgba[p01 + 2]) as u32
+                + skin_score_u8(rgba[p10], rgba[p10 + 1], rgba[p10 + 2]) as u32
+                + skin_score_u8(rgba[p11], rgba[p11 + 1], rgba[p11 + 2]) as u32;
+            let skin_avg = (skin_hits >> 2).min(255) as u8;
+
+            let hx = ((l01 - l00).abs() + (l11 - l10).abs()) >> 1;
+            let vy = ((l10 - l00).abs() + (l11 - l01).abs()) >> 1;
+            let edge_u8 = ((hx + vy) * 2).min(255) as u8;
+            let bias = (128 + (hx - vy).clamp(-127, 127)) as u8;
+
+            out_cues[dst] = luma_avg;
+            out_cues[dst + 1] = skin_avg;
+            out_cues[dst + 2] = edge_u8;
+            out_cues[dst + 3] = bias;
+        }
+    }
+}
+
+fn apply_protected_mask(mask: &mut [u8], gw: usize, gh: usize, bg_ready: bool, meta_tiles: &[u8]) {
+    mask.fill(0);
+    if !bg_ready || meta_tiles.len() < 64 {
+        return;
+    }
+    let count_raw = i64::from_le_bytes(meta_tiles[0..8].try_into().unwrap_or([0; 8]));
+    let n_boxes = count_raw.clamp(0, 7) as usize;
+    for k in 0..n_boxes {
+        let start = (k + 1) * 8;
+        let b = i64::from_le_bytes(meta_tiles[start..start + 8].try_into().unwrap_or([0; 8]));
+        let x0 = (b & 0xFF).clamp(0, (gw - 1) as i64) as usize;
+        let y0 = ((b >> 8) & 0xFF).clamp(0, (gh - 1) as i64) as usize;
+        let x1 = ((b >> 16) & 0xFF).clamp(0, (gw - 1) as i64) as usize;
+        let y1 = ((b >> 24) & 0xFF).clamp(0, (gh - 1) as i64) as usize;
+        if x0 <= x1 && y0 <= y1 {
+            for py in y0..=y1 {
+                let row = py * gw;
+                mask[row + x0..=row + x1].fill(1);
+            }
+        }
+    }
+}
+
+fn compute_global_luma_shift(
+    cues: &[u8],
+    bg: &[u8],
+    mask: &[u8],
+    cells: usize,
+    bg_ready: bool,
+) -> i32 {
+    if !bg_ready {
+        return 0;
+    }
+    let mut sum = 0i64;
+    let mut cnt = 0i64;
+    let mut idx = 0usize;
+    while idx < cells {
+        if mask[idx] == 0 {
+            sum += cues[idx * 4] as i64 - bg[idx] as i64;
+            cnt += 1;
+        }
+        idx += 2;
+    }
+    if cnt > 0 {
+        (sum / cnt) as i32
+    } else {
+        0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_salience_and_bg(
+    rgba: &[u8],
+    cues: &[u8],
+    bg: &mut [u8],
+    sal: &mut [u8],
+    mask: &[u8],
+    cells: usize,
+    bg_ready: bool,
+    global_shift: i32,
+    mode: u8,
+) -> u64 {
+    let mut energy_sum = 0u64;
+    for idx in 0..cells {
+        let base = idx * 4;
+        let r = rgba[base] as i32;
+        let g = rgba[base + 1] as i32;
+        let b = rgba[base + 2] as i32;
+        let luma = cues[base] as i32;
+        let skin = cues[base + 1] as i32;
+        let edge = cues[base + 2] as i32;
+        let prev_bg = if bg_ready { bg[idx] as i32 } else { luma };
+        let comp_diff = ((luma - global_shift) - prev_bg).abs();
+        let chroma = r.max(g).max(b) - r.min(g).min(b);
+        let color_sal = chroma + if luma > 135 { (luma - 135) * 2 } else { 0 };
+        let raw = match mode {
+            0 => comp_diff * 2 + (edge * 3) / 4 + skin / 2,
+            1 => comp_diff * 3,
+            2 => color_sal,
+            _ => comp_diff * 2 + color_sal,
+        };
+        let clamped = raw.clamp(0, 255) as u8;
+        sal[idx] = clamped;
+        energy_sum += clamped as u64;
+        bg[idx] = if !bg_ready {
+            cues[base]
+        } else if mask[idx] != 0 {
+            bg[idx]
+        } else {
+            let alpha = if clamped > 44 { 3 } else { 14 };
+            ((prev_bg * (256 - alpha) + luma * alpha) >> 8).clamp(0, 255) as u8
+        };
+    }
+    energy_sum
+}
+
+fn populate_16x9_tiles(rgba: &[u8], cues: &[u8], sal: &[u8], meta_tiles: &mut [u8]) {
+    const GW: usize = 96;
+    const GH: usize = 54;
+    for ty in 0..9usize {
+        for tx in 0..16usize {
+            let ox0 = (tx * 6).saturating_sub(1);
+            let ox1 = (tx * 6 + 7).min(GW);
+            let oy0 = (ty * 6).saturating_sub(1);
+            let oy1 = (ty * 6 + 7).min(GH);
+            let mut skin_sum = 0u32;
+            let mut sx = 0u32;
+            let mut sy = 0u32;
+            let mut w_sum = 0u32;
+            let mut ocnt = 0u32;
+            for py in oy0..oy1 {
+                for px in ox0..ox1 {
+                    let idx = py * GW + px;
+                    let sk = cues[idx * 4 + 1] as u32;
+                    let sl = sal[idx] as u32;
+                    skin_sum += sk;
+                    ocnt += 1;
+                    if sk > 24 || sl > 40 {
+                        let w = sk + (sl >> 1);
+                        w_sum += w;
+                        sx += (px as u32) * w;
+                        sy += (py as u32) * w;
+                    }
+                }
+            }
+            let skin_denom = ((ocnt * 3) / 4).max(1);
+            let skin_avg = (skin_sum / skin_denom).min(255) as u8;
+            let cx_u8 = sx
+                .checked_div(w_sum)
+                .map_or((tx * 6 + 3).min(95) as u8, |v| v.min(95) as u8);
+            let cy_u8 = sy
+                .checked_div(w_sum)
+                .map_or((ty * 6 + 3).min(53) as u8, |v| v.min(53) as u8);
+
+            let mut edge_sum = 0u32;
+            let mut sal_sum = 0u32;
+            let mut sal_peak = 0u8;
+            let mut luma_sum = 0u32;
+            let mut chroma_sum = 0u32;
+            for py in ty * 6..ty * 6 + 6 {
+                for px in tx * 6..tx * 6 + 6 {
+                    let idx = py * GW + px;
+                    let base = idx * 4;
+                    let s = sal[idx];
+                    sal_peak = sal_peak.max(s);
+                    sal_sum += s as u32;
+                    luma_sum += cues[base] as u32;
+                    edge_sum += cues[base + 2] as u32;
+                    let r = rgba[base] as u32;
+                    let g = rgba[base + 1] as u32;
+                    let b = rgba[base + 2] as u32;
+                    chroma_sum += r.max(g).max(b) - r.min(g).min(b);
+                }
+            }
+            let off = 64 + (ty * 16 + tx) * 8;
+            meta_tiles[off] = skin_avg;
+            meta_tiles[off + 1] = (edge_sum / 36).min(255) as u8;
+            meta_tiles[off + 2] = (sal_sum / 36).min(255) as u8;
+            meta_tiles[off + 3] = sal_peak;
+            meta_tiles[off + 4] = cx_u8;
+            meta_tiles[off + 5] = cy_u8;
+            meta_tiles[off + 6] = (luma_sum / 36).min(255) as u8;
+            meta_tiles[off + 7] = (chroma_sum / 36).min(255) as u8;
+        }
+    }
+}
+
 fn ensure_synthetic_fresh(guard: &mut CameraSharedState) {
     if guard.mode == CAM_MODE_SYNTHETIC && guard.sim_dirty {
         let w = guard.width;
@@ -431,6 +976,7 @@ fn ensure_synthetic_fresh(guard: &mut CameraSharedState) {
             &mut guard.rgba,
         );
         guard.sim_dirty = false;
+        guard.sim_dirty_mask = 0;
     }
 }
 
@@ -438,7 +984,6 @@ fn render_synthetic_frame(shared: &Arc<Mutex<CameraSharedState>>, elapsed: f64) 
     let Ok(mut guard) = shared.lock() else {
         return;
     };
-    let seq = guard.seq.wrapping_add(1);
     let w = guard.width;
     let h = guard.height;
     let specs = guard.sim_targets;
@@ -461,7 +1006,8 @@ fn render_synthetic_frame(shared: &Arc<Mutex<CameraSharedState>>, elapsed: f64) 
         &mut g.rgba,
     );
     g.sim_dirty = false;
-    g.seq = seq;
+    g.sim_dirty_mask = 0;
+    g.record_frame_produced();
 }
 
 fn paint_synthetic_rgba_fast(
@@ -506,56 +1052,181 @@ fn paint_synthetic_rgba_fast(
     let wf = w as f32;
     let hf = h as f32;
 
-    // Draw high-contrast target silhouettes & hit flash explosions for optical/motion tracking.
-    for spec in targets {
-        if !spec.alive && spec.hit_flash == 0 {
-            continue;
+    // Draw actors first, then foreground occluders (`archetype == 9`) on top.
+    for pass in 0..2 {
+        for spec in targets {
+            let is_occ = spec.archetype == 9;
+            if (pass == 0 && is_occ) || (pass == 1 && !is_occ) {
+                continue;
+            }
+            if !spec.alive && spec.hit_flash == 0 {
+                continue;
+            }
+            if is_occ {
+                paint_occluder_column(sw, sh, wf, spec, out);
+            } else if spec.archetype >= 1 && spec.archetype <= 4 {
+                paint_human_silhouette(sw, sh, wf, hf, spec, out);
+            } else {
+                paint_drone_silhouette(sw, sh, wf, hf, spec, out);
+            }
         }
-        let cx = spec.nx.clamp(0.05, 0.95) * wf;
-        let cy = spec.ny.clamp(0.08, 0.92) * hf;
-        let rad_px = (spec.radius.clamp(0.02, 0.25) * hf).max(8.0);
-        let max_r = if spec.hit_flash > 0 {
-            rad_px * 1.9
-        } else {
-            rad_px * 1.35
-        };
-        let min_x = (cx - max_r).floor().max(0.0) as usize;
-        let max_x = ((cx + max_r).ceil() as usize + 1).min(sw);
-        let min_y = (cy - max_r).floor().max(0.0) as usize;
-        let max_y = ((cy + max_r).ceil() as usize + 1).min(sh);
+    }
+}
 
-        for y in min_y..max_y {
-            let dy = (y as f32) - cy;
-            let row_off = y * sw * 4;
-            for x in min_x..max_x {
-                let dx = (x as f32) - cx;
-                let dist = (dx * dx + dy * dy).sqrt();
-                let off = row_off + x * 4;
-                if spec.hit_flash > 0 && dist <= rad_px * 1.8 {
-                    let fade = (1.0 - dist / (rad_px * 1.8)).clamp(0.0, 1.0);
-                    let intensity = ((spec.hit_flash as f32) / 255.0) * fade;
-                    out[off] = (out[off] as f32 + 255.0 * intensity).min(255.0) as u8;
-                    out[off + 1] = (out[off + 1] as f32 + 195.0 * intensity).min(255.0) as u8;
-                    out[off + 2] = (out[off + 2] as f32 + 95.0 * intensity).min(255.0) as u8;
+fn paint_occluder_column(sw: usize, sh: usize, wf: f32, spec: &SimTargetSpec, out: &mut [u8]) {
+    let cx = spec.nx.clamp(0.05, 0.95) * wf;
+    let half_w = (spec.radius.clamp(0.03, 0.25) * wf * 0.55).max(12.0);
+    let min_x = (cx - half_w).floor().max(0.0) as usize;
+    let max_x = ((cx + half_w).ceil() as usize + 1).min(sw);
+    for y in 0..sh {
+        let row_off = y * sw * 4;
+        for x in min_x..max_x {
+            let off = row_off + x * 4;
+            let edge = x == min_x || x + 1 >= max_x;
+            out[off] = if edge { 42 } else { 24 };
+            out[off + 1] = if edge { 52 } else { 30 };
+            out[off + 2] = if edge { 68 } else { 42 };
+            out[off + 3] = 255;
+        }
+    }
+}
+
+fn human_palette(archetype: u8) -> ([u8; 3], [u8; 3], [u8; 3]) {
+    match archetype {
+        1 => ([212, 162, 132], [36, 108, 224], [74, 86, 104]),
+        2 => ([178, 122, 92], [205, 52, 64], [176, 150, 110]),
+        3 => ([226, 180, 148], [34, 168, 112], [32, 48, 92]),
+        _ => ([142, 94, 68], [224, 152, 38], [54, 58, 66]),
+    }
+}
+
+fn paint_human_silhouette(
+    sw: usize,
+    sh: usize,
+    wf: f32,
+    hf: f32,
+    spec: &SimTargetSpec,
+    out: &mut [u8],
+) {
+    let (skin, shirt, pants) = human_palette(spec.archetype);
+    let cx = spec.nx.clamp(0.03, 0.97) * wf;
+    let cy = spec.ny.clamp(0.08, 0.92) * hf;
+    let h_px = (spec.radius.clamp(0.03, 0.25) * hf * 3.8).max(36.0);
+    let top = cy - h_px * 0.5;
+    let head_cy = top + h_px * 0.16;
+    let head_rx = (h_px * 0.11).max(4.0);
+    let head_ry = (h_px * 0.14).max(5.0);
+    let shoulder_half = (h_px * 0.22).max(9.0);
+    let pants_half = (h_px * 0.17).max(7.0);
+    let min_x = (cx - shoulder_half * 1.15).floor().max(0.0) as usize;
+    let max_x = ((cx + shoulder_half * 1.15).ceil() as usize + 1).min(sw);
+    let min_y = top.floor().max(0.0) as usize;
+    let max_y = ((cy + h_px * 0.5).ceil() as usize + 1).min(sh);
+
+    for y in min_y..max_y {
+        let yf = y as f32;
+        let v = (yf - top) / h_px;
+        let row_off = y * sw * 4;
+        for x in min_x..max_x {
+            let dx = (x as f32) - cx;
+            let off = row_off + x * 4;
+            let hnx = dx / head_rx;
+            let hny = (yf - head_cy) / head_ry;
+            let head_d2 = hnx * hnx + hny * hny;
+            if head_d2 <= 1.0 {
+                let shade = 1.0 - 0.14 * head_d2;
+                let rgb = if hny < -0.52 {
+                    [44, 34, 28]
+                } else {
+                    [
+                        ((skin[0] as f32) * shade) as u8,
+                        ((skin[1] as f32) * shade) as u8,
+                        ((skin[2] as f32) * shade) as u8,
+                    ]
+                };
+                out[off] = rgb[0];
+                out[off + 1] = rgb[1];
+                out[off + 2] = rgb[2];
+                continue;
+            }
+            if (0.28..=0.35).contains(&v) && dx.abs() <= h_px * 0.058 {
+                out[off] = skin[0];
+                out[off + 1] = skin[1];
+                out[off + 2] = skin[2];
+            } else if (0.33..=0.68).contains(&v) {
+                let slope = if v < 0.42 {
+                    0.38 + (v - 0.33) * 6.8
+                } else {
+                    1.0
+                };
+                let lim = shoulder_half * slope.min(1.0);
+                if dx.abs() <= lim {
+                    let edge_shade = if dx.abs() > lim * 0.84 { 0.82 } else { 1.0 };
+                    out[off] = ((shirt[0] as f32) * edge_shade) as u8;
+                    out[off + 1] = ((shirt[1] as f32) * edge_shade) as u8;
+                    out[off + 2] = ((shirt[2] as f32) * edge_shade) as u8;
                 }
-                if spec.alive {
-                    if dist <= rad_px * 0.42 {
-                        // Hot engine/core signature
-                        out[off] = 250;
-                        out[off + 1] = 110;
-                        out[off + 2] = 68;
-                    } else if dist <= rad_px {
-                        // Airframe body halo + lateral wings
-                        let body = (1.0 - (dist / rad_px)).clamp(0.0, 1.0);
-                        out[off] = (120.0 + 125.0 * body).min(255.0) as u8;
-                        out[off + 1] = (200.0 + 50.0 * body).min(255.0) as u8;
-                        out[off + 2] = (240.0 + 15.0 * body).min(255.0) as u8;
-                    } else if dy.abs() <= rad_px * 0.22 && dx.abs() <= rad_px * 1.32 {
-                        // Horizontal drone rotors/wings
-                        out[off] = 180;
-                        out[off + 1] = 235;
-                        out[off + 2] = 255;
-                    }
+            } else if (0.68..=1.0).contains(&v) && dx.abs() <= pants_half {
+                let gap = v > 0.78 && dx.abs() < h_px * 0.022;
+                if !gap {
+                    out[off] = pants[0];
+                    out[off + 1] = pants[1];
+                    out[off + 2] = pants[2];
+                }
+            }
+        }
+    }
+}
+
+fn paint_drone_silhouette(
+    sw: usize,
+    sh: usize,
+    wf: f32,
+    hf: f32,
+    spec: &SimTargetSpec,
+    out: &mut [u8],
+) {
+    let cx = spec.nx.clamp(0.05, 0.95) * wf;
+    let cy = spec.ny.clamp(0.08, 0.92) * hf;
+    let rad_px = (spec.radius.clamp(0.02, 0.25) * hf).max(8.0);
+    let max_r = if spec.hit_flash > 0 {
+        rad_px * 1.9
+    } else {
+        rad_px * 1.35
+    };
+    let min_x = (cx - max_r).floor().max(0.0) as usize;
+    let max_x = ((cx + max_r).ceil() as usize + 1).min(sw);
+    let min_y = (cy - max_r).floor().max(0.0) as usize;
+    let max_y = ((cy + max_r).ceil() as usize + 1).min(sh);
+
+    for y in min_y..max_y {
+        let dy = (y as f32) - cy;
+        let row_off = y * sw * 4;
+        for x in min_x..max_x {
+            let dx = (x as f32) - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let off = row_off + x * 4;
+            if spec.hit_flash > 0 && dist <= rad_px * 1.8 {
+                let fade = (1.0 - dist / (rad_px * 1.8)).clamp(0.0, 1.0);
+                let intensity = ((spec.hit_flash as f32) / 255.0) * fade;
+                out[off] = (out[off] as f32 + 255.0 * intensity).min(255.0) as u8;
+                out[off + 1] = (out[off + 1] as f32 + 195.0 * intensity).min(255.0) as u8;
+                out[off + 2] = (out[off + 2] as f32 + 95.0 * intensity).min(255.0) as u8;
+            }
+            if spec.alive {
+                if dist <= rad_px * 0.42 {
+                    out[off] = 250;
+                    out[off + 1] = 110;
+                    out[off + 2] = 68;
+                } else if dist <= rad_px {
+                    let body = (1.0 - (dist / rad_px)).clamp(0.0, 1.0);
+                    out[off] = (120.0 + 125.0 * body).min(255.0) as u8;
+                    out[off + 1] = (200.0 + 50.0 * body).min(255.0) as u8;
+                    out[off + 2] = (240.0 + 15.0 * body).min(255.0) as u8;
+                } else if dy.abs() <= rad_px * 0.22 && dx.abs() <= rad_px * 1.32 {
+                    out[off] = 180;
+                    out[off + 1] = 235;
+                    out[off + 2] = 255;
                 }
             }
         }
@@ -575,16 +1246,27 @@ fn run_camera_worker(
     let mut signaled = false;
 
     #[cfg(target_os = "windows")]
-    if !synthetic_only
-        && win_mf::capture_loop(device_index, req_w, req_h, &shared, &stop, || {
+    if !synthetic_only {
+        match win_mf::capture_loop(device_index, req_w, req_h, &shared, &stop, || {
             if !signaled {
                 signaled = true;
                 let _ = ready_tx.try_send(());
             }
-        })
-        .is_ok()
-    {
-        return;
+        }) {
+            Ok(()) => return,
+            Err(msg) => {
+                if let Some(mf_count) = msg
+                    .strip_prefix("MF_OUT_OF_RANGE:")
+                    .and_then(|s| s.parse::<i64>().ok())
+                {
+                    if device_index == mf_count
+                        && usb_phone::capture_loop(&shared, &stop, &ready_tx).is_ok()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -956,7 +1638,7 @@ mod win_mf {
             if !raw_list.is_null() {
                 unsafe { co_task_free(raw_list as *mut c_void) };
             }
-            return Err("no video capture devices found".to_owned());
+            return Err("MF_OUT_OF_RANGE:0".to_owned());
         }
 
         // Own every IMFActivate pointer in `activates` so none leak on early exit.
@@ -966,7 +1648,13 @@ mod win_mf {
         }
         unsafe { co_task_free(raw_list as *mut c_void) };
 
-        let chosen_idx = device_index.clamp(0, (activates.len() - 1) as i64) as usize;
+        if device_index < 0 {
+            return Err("negative device_index".to_owned());
+        }
+        if (device_index as usize) >= activates.len() {
+            return Err(format!("MF_OUT_OF_RANGE:{}", activates.len()));
+        }
+        let chosen_idx = device_index as usize;
         let activate = &activates[chosen_idx];
         let device_name = read_friendly_name(activate, co_task_free);
 
@@ -1091,7 +1779,7 @@ mod win_mf {
                     guard.width = out_w;
                     guard.height = out_h;
                     std::mem::swap(&mut guard.rgba, &mut staging);
-                    guard.seq = guard.seq.wrapping_add(1);
+                    guard.record_frame_produced();
                 }
                 if !got_first {
                     got_first = true;
@@ -1461,4 +2149,646 @@ mod win_mf {
         let b = ((298 * c + 516 * d + 128) >> 8).clamp(0, 255) as u8;
         [r, g, b]
     }
+}
+
+#[cfg(target_os = "windows")]
+mod usb_phone {
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::SyncSender;
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    use super::{CameraSharedState, CAM_MODE_LIVE};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const STANDBY_W: u32 = 480;
+    const STANDBY_H: u32 = 270;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum AdbState {
+        Authorized(String),
+        Unauthorized(String),
+        None,
+    }
+
+    fn find_adb() -> Option<String> {
+        if let Ok(custom) = std::env::var("IRIS_ADB_PATH") {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() && PathBuf::from(trimmed).exists() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let sdk_adb = PathBuf::from(local)
+                .join("Android")
+                .join("Sdk")
+                .join("platform-tools")
+                .join("adb.exe");
+            if sdk_adb.exists() {
+                return Some(sdk_adb.to_string_lossy().into_owned());
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let scoop_adb = PathBuf::from(profile)
+                .join("scoop")
+                .join("shims")
+                .join("adb.exe");
+            if scoop_adb.exists() {
+                return Some(scoop_adb.to_string_lossy().into_owned());
+            }
+        }
+        let ok_path = Command::new("adb")
+            .arg("version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok_path {
+            return Some("adb".to_owned());
+        }
+        None
+    }
+
+    fn run_adb(adb: &str, args: &[&str]) -> Option<String> {
+        let out = Command::new(adb)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn ensure_adb_daemon(adb: &str) -> bool {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 5037));
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok() {
+            return false;
+        }
+        let _ = Command::new(adb)
+            .arg("start-server")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+            .status();
+        true
+    }
+
+    fn query_adb_state(adb: Option<&str>) -> AdbState {
+        let Some(adb_bin) = adb else {
+            return AdbState::None;
+        };
+        let cold = ensure_adb_daemon(adb_bin);
+        let attempts = if cold { 6 } else { 1 };
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                thread::sleep(Duration::from_millis(250));
+            }
+            let Some(out) = run_adb(adb_bin, &["devices"]) else {
+                continue;
+            };
+            let state = parse_adb_devices(&out);
+            if state != AdbState::None {
+                return state;
+            }
+        }
+        AdbState::None
+    }
+
+    fn parse_adb_devices(out: &str) -> AdbState {
+        let mut fallback_unauth: Option<String> = None;
+        let mut after_header = false;
+        for line in out.lines() {
+            let trimmed = line.trim();
+            if !after_header {
+                if trimmed.starts_with("List of devices attached") {
+                    after_header = true;
+                }
+                continue;
+            }
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut parts = trimmed.split_whitespace();
+            let Some(serial) = parts.next() else {
+                continue;
+            };
+            let Some(status) = parts.next() else {
+                continue;
+            };
+            if status == "device" {
+                return AdbState::Authorized(serial.to_owned());
+            }
+            if status == "unauthorized" && fallback_unauth.is_none() {
+                fallback_unauth = Some(serial.to_owned());
+            }
+        }
+        if let Some(serial) = fallback_unauth {
+            AdbState::Unauthorized(serial)
+        } else {
+            AdbState::None
+        }
+    }
+
+    fn device_label(state: &AdbState, port: u16) -> String {
+        match state {
+            AdbState::Authorized(serial) => {
+                format!("USB Phone [{serial}] (http://127.0.0.1:{port})")
+            }
+            AdbState::Unauthorized(serial) => {
+                format!("USB Phone [{serial}] (Tap 'Allow USB debugging' on phone)")
+            }
+            AdbState::None => format!("USB Phone Bridge (http://0.0.0.0:{port})"),
+        }
+    }
+
+    pub fn capture_loop(
+        shared: &Arc<Mutex<CameraSharedState>>,
+        stop: &Arc<AtomicBool>,
+        ready_tx: &SyncSender<()>,
+    ) -> Result<(), String> {
+        let adb_bin = find_adb();
+        let mut adb_state = query_adb_state(adb_bin.as_deref());
+        if adb_state == AdbState::None && std::env::var_os("IRIS_PHONE_CAM").is_none() {
+            return Err("no USB phone detected".to_owned());
+        }
+
+        let (listener, port) = bind_listener()?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("usb_phone set_nonblocking failed: {e}"))?;
+
+        let label = device_label(&adb_state, port);
+        {
+            if let Ok(mut guard) = shared.lock() {
+                guard.width = STANDBY_W;
+                guard.height = STANDBY_H;
+                guard
+                    .rgba
+                    .resize((STANDBY_W as usize) * (STANDBY_H as usize) * 4, 0);
+                guard.mode = CAM_MODE_LIVE;
+                guard.device_name = label.clone();
+                render_standby_rgba(&mut guard.rgba, STANDBY_W, STANDBY_H, 0.0);
+                guard.seq = guard.seq.max(1);
+            }
+        }
+        let _ = ready_tx.try_send(());
+
+        let got_live_frame = Arc::new(AtomicBool::new(false));
+        let mut clients: Vec<JoinHandle<()>> = Vec::new();
+        let mut tunnel_ready = false;
+        let mut browser_launched = false;
+        let started = Instant::now();
+        let mut last_adb_poll = Instant::now() - Duration::from_secs(2);
+        let mut last_standby = Instant::now() - Duration::from_millis(200);
+
+        while !stop.load(Ordering::Acquire) {
+            if !tunnel_ready && last_adb_poll.elapsed() >= Duration::from_millis(1200) {
+                last_adb_poll = Instant::now();
+                adb_state = query_adb_state(adb_bin.as_deref());
+                if let AdbState::Authorized(ref serial) = adb_state {
+                    if let Some(ref adb) = adb_bin {
+                        let port_spec = format!("tcp:{port}");
+                        let _ = run_adb(adb, &["-s", serial, "reverse", &port_spec, &port_spec]);
+                        tunnel_ready = true;
+                        if !got_live_frame.load(Ordering::Acquire) {
+                            if let Ok(mut guard) = shared.lock() {
+                                if guard.device_name != "USB Phone Camera (Live)" {
+                                    guard.device_name = device_label(&adb_state, port);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if tunnel_ready
+                && !browser_launched
+                && !got_live_frame.load(Ordering::Acquire)
+                && started.elapsed() >= Duration::from_millis(450)
+            {
+                browser_launched = true;
+                if let (Some(ref adb), AdbState::Authorized(ref serial)) = (&adb_bin, &adb_state) {
+                    let url = format!("http://127.0.0.1:{port}");
+                    let _ = run_adb(
+                        adb,
+                        &[
+                            "-s",
+                            serial,
+                            "shell",
+                            "am",
+                            "start",
+                            "-a",
+                            "android.intent.action.VIEW",
+                            "-d",
+                            &url,
+                        ],
+                    );
+                }
+            }
+
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let shared_c = Arc::clone(shared);
+                        let stop_c = Arc::clone(stop);
+                        let live_c = Arc::clone(&got_live_frame);
+                        if let Ok(h) = thread::Builder::new()
+                            .name("iris-usb-cam-client".to_owned())
+                            .spawn(move || handle_client(stream, &shared_c, &stop_c, &live_c))
+                        {
+                            clients.push(h);
+                        }
+                    }
+                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+
+            if !got_live_frame.load(Ordering::Acquire)
+                && last_standby.elapsed() >= Duration::from_millis(66)
+            {
+                last_standby = Instant::now();
+                let phase = started.elapsed().as_secs_f32();
+                if let Ok(mut guard) = shared.lock() {
+                    if guard.device_name != "USB Phone Camera (Live)" {
+                        guard.width = STANDBY_W;
+                        guard.height = STANDBY_H;
+                        guard
+                            .rgba
+                            .resize((STANDBY_W as usize) * (STANDBY_H as usize) * 4, 0);
+                        guard.mode = CAM_MODE_LIVE;
+                        render_standby_rgba(&mut guard.rgba, STANDBY_W, STANDBY_H, phase);
+                        guard.record_frame_produced();
+                    }
+                }
+            }
+
+            clients.retain(|h| !h.is_finished());
+            thread::sleep(Duration::from_millis(12));
+        }
+
+        for h in clients {
+            let _ = h.join();
+        }
+        if tunnel_ready {
+            if let (Some(ref adb), AdbState::Authorized(ref serial)) = (&adb_bin, &adb_state) {
+                let port_spec = format!("tcp:{port}");
+                let _ = run_adb(adb, &["-s", serial, "reverse", "--remove", &port_spec]);
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_listener() -> Result<(TcpListener, u16), String> {
+        for port in 8765u16..=8770u16 {
+            if let Ok(l) = TcpListener::bind(("0.0.0.0", port)) {
+                return Ok((l, port));
+            }
+        }
+        TcpListener::bind(("0.0.0.0", 0))
+            .and_then(|l| l.local_addr().map(|addr| (l, addr.port())))
+            .map_err(|e| format!("usb_phone failed to bind HTTP listener: {e}"))
+    }
+
+    fn handle_client(
+        mut stream: TcpStream,
+        shared: &Arc<Mutex<CameraSharedState>>,
+        stop: &Arc<AtomicBool>,
+        got_live: &Arc<AtomicBool>,
+    ) {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.set_nodelay(true);
+        let mut read_buf = Vec::<u8>::with_capacity(64 * 1024);
+        let mut tmp = [0u8; 8192];
+        let mut frame_buf = Vec::<u8>::with_capacity((STANDBY_W * STANDBY_H * 4) as usize);
+
+        while !stop.load(Ordering::Acquire) {
+            let header_end = loop {
+                if let Some(pos) = find_header_end(&read_buf) {
+                    break Some(pos);
+                }
+                if read_buf.len() > 16 * 1024 {
+                    break None;
+                }
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                match stream.read(&mut tmp) {
+                    Ok(0) => return,
+                    Ok(n) => read_buf.extend_from_slice(&tmp[..n]),
+                    Err(ref e)
+                        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
+                }
+            };
+            let Some(hdr_end) = header_end else {
+                return;
+            };
+            let hdr_str = String::from_utf8_lossy(&read_buf[..hdr_end]).into_owned();
+            let mut lines = hdr_str.lines();
+            let req_line = lines.next().unwrap_or("");
+            let mut req_parts = req_line.split_whitespace();
+            let method = req_parts.next().unwrap_or("");
+            let path = req_parts.next().unwrap_or("/");
+            let mut content_len: usize = 0;
+            let mut close_requested = false;
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    if key.eq_ignore_ascii_case("content-length") {
+                        content_len = val.parse::<usize>().unwrap_or(0);
+                    } else if key.eq_ignore_ascii_case("connection")
+                        && val.eq_ignore_ascii_case("close")
+                    {
+                        close_requested = true;
+                    }
+                }
+            }
+
+            read_buf.drain(..hdr_end);
+            if content_len > 4 * 1024 * 1024 {
+                let _ = write_http(
+                    &mut stream,
+                    "413 Payload Too Large",
+                    "text/plain",
+                    b"",
+                    true,
+                );
+                return;
+            }
+            frame_buf.clear();
+            if content_len > 0 {
+                let take = read_buf.len().min(content_len);
+                frame_buf.extend_from_slice(&read_buf[..take]);
+                read_buf.drain(..take);
+                while frame_buf.len() < content_len {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let need = content_len - frame_buf.len();
+                    let cap = need.min(tmp.len());
+                    match stream.read(&mut tmp[..cap]) {
+                        Ok(0) => return,
+                        Ok(n) => frame_buf.extend_from_slice(&tmp[..n]),
+                        Err(ref e)
+                            if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => return,
+                    }
+                }
+            }
+
+            if method == "GET" {
+                let html = MOBILE_CAMERA_HTML.as_bytes();
+                if write_http(
+                    &mut stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    html,
+                    close_requested,
+                )
+                .is_err()
+                {
+                    return;
+                }
+            } else if method == "POST" && path.starts_with("/frame") {
+                let (w, h) = parse_wh_query(path);
+                let expected = (w as usize) * (h as usize) * 4;
+                if expected > 0 && frame_buf.len() == expected {
+                    if let Ok(mut guard) = shared.lock() {
+                        guard.width = w;
+                        guard.height = h;
+                        if guard.rgba.len() != expected {
+                            guard.rgba.resize(expected, 255);
+                        }
+                        guard.rgba.copy_from_slice(&frame_buf);
+                        guard.mode = CAM_MODE_LIVE;
+                        guard.device_name = "USB Phone Camera (Live)".to_owned();
+                        guard.record_frame_produced();
+                    }
+                    got_live.store(true, Ordering::Release);
+                    if write_http(
+                        &mut stream,
+                        "204 No Content",
+                        "text/plain",
+                        b"",
+                        close_requested,
+                    )
+                    .is_err()
+                    {
+                        return;
+                    }
+                } else if write_http(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    b"invalid frame dimensions",
+                    true,
+                )
+                .is_err()
+                {
+                    return;
+                }
+            } else if method == "OPTIONS" {
+                if write_http(
+                    &mut stream,
+                    "204 No Content",
+                    "text/plain",
+                    b"",
+                    close_requested,
+                )
+                .is_err()
+                {
+                    return;
+                }
+            } else {
+                let _ = write_http(&mut stream, "404 Not Found", "text/plain", b"", true);
+                return;
+            }
+
+            if close_requested {
+                return;
+            }
+        }
+    }
+
+    fn find_header_end(buf: &[u8]) -> Option<usize> {
+        buf.windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|idx| idx + 4)
+    }
+
+    fn parse_wh_query(path: &str) -> (u32, u32) {
+        let mut w = STANDBY_W;
+        let mut h = STANDBY_H;
+        if let Some((_, query)) = path.split_once('?') {
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k == "w" {
+                        if let Ok(parsed) = v.parse::<u32>() {
+                            w = parsed.clamp(16, 1280);
+                        }
+                    } else if k == "h" {
+                        if let Ok(parsed) = v.parse::<u32>() {
+                            h = parsed.clamp(16, 720);
+                        }
+                    }
+                }
+            }
+        }
+        (w, h)
+    }
+
+    fn write_http(
+        stream: &mut TcpStream,
+        status: &str,
+        content_type: &str,
+        body: &[u8],
+        close: bool,
+    ) -> std::io::Result<()> {
+        let conn = if close { "close" } else { "keep-alive" };
+        let hdr = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: {conn}\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(hdr.as_bytes())?;
+        if !body.is_empty() {
+            stream.write_all(body)?;
+        }
+        stream.flush()
+    }
+
+    fn render_standby_rgba(buf: &mut [u8], w: u32, h: u32, phase: f32) {
+        let wi = w as usize;
+        let hi = h as usize;
+        let sweep = ((phase * 0.45).fract() * w as f32) as isize;
+        for y in 0..hi {
+            let gy = y % 24 == 0;
+            for x in 0..wi {
+                let gx = x % 24 == 0;
+                let dist = (x as isize - sweep).abs();
+                let mut r: u8 = 12;
+                let mut g: u8 = 20;
+                let mut b: u8 = 34;
+                if gx || gy {
+                    r = 22;
+                    g = 40;
+                    b = 64;
+                }
+                if dist < 4 {
+                    let boost = (4 - dist) as u8 * 24;
+                    g = g.saturating_add(boost);
+                    b = b.saturating_add(boost);
+                }
+                let idx = (y * wi + x) * 4;
+                buf[idx] = r;
+                buf[idx + 1] = g;
+                buf[idx + 2] = b;
+                buf[idx + 3] = 255;
+            }
+        }
+    }
+
+    const MOBILE_CAMERA_HTML: &str = r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>IRIS USB Phone Camera</title>
+<style>
+  body { margin:0; background:#0b1120; color:#e2e8f0; font-family:system-ui,sans-serif; display:flex; flex-direction:column; align-items:center; padding:14px; gap:10px; }
+  video { width:100%; max-width:520px; border-radius:10px; border:1px solid #334155; background:#020617; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; justify-content:center; }
+  button { padding:10px 16px; border-radius:8px; border:0; background:#0284c7; color:#fff; font-weight:600; font-size:15px; }
+  button.sec { background:#334155; }
+  #status { font-size:13px; color:#38bdf8; text-align:center; }
+</style>
+</head>
+<body>
+  <h3 style="margin:4px 0">IRIS USB Phone Camera</h3>
+  <div id="status">Tap Start Camera and allow permission</div>
+  <div class="row">
+    <button onclick="startCam()">Start / Restart</button>
+    <button class="sec" onclick="flipCam()">Switch Rear / Front</button>
+  </div>
+  <video id="v" autoplay playsinline muted></video>
+  <canvas id="c" width="480" height="270" style="display:none"></canvas>
+<script>
+let facing = "environment";
+let stream = null;
+let running = false;
+const video = document.getElementById("v");
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d", { willReadFrequently: true });
+const st = document.getElementById("status");
+
+async function startCam() {
+  try {
+    if (stream) { stream.getTracks().forEach(t => t.stop()); }
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 360 } },
+      audio: false
+    });
+    video.srcObject = stream;
+    await video.play();
+    if (!running) { running = true; loop(); }
+  } catch (e) {
+    st.textContent = "Camera error: " + e.message;
+  }
+}
+
+function flipCam() {
+  facing = facing === "environment" ? "user" : "environment";
+  startCam();
+}
+
+async function loop() {
+  let frames = 0;
+  let t0 = performance.now();
+  while (running) {
+    if (video.readyState >= 2) {
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      try {
+        await fetch("/frame?w=" + canvas.width + "&h=" + canvas.height, {
+          method: "POST",
+          body: img.data,
+          keepalive: false
+        });
+        frames++;
+        const dt = performance.now() - t0;
+        if (dt >= 1000) {
+          st.textContent = "Streaming " + facing + " " + canvas.width + "x" + canvas.height + " @ " + Math.round(frames * 1000 / dt) + " fps";
+          frames = 0;
+          t0 = performance.now();
+        }
+      } catch (_) {
+        await new Promise(r => setTimeout(r, 150));
+      }
+    }
+    await new Promise(r => setTimeout(r, 10));
+  }
+}
+startCam();
+</script>
+</body>
+</html>"#;
 }

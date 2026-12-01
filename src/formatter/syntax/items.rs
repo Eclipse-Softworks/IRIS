@@ -47,6 +47,9 @@ impl<'a> Formatter<'a> {
         let body_doc = match self.tok().clone() {
             Token::Bring if allow_pub_or_bring => self.fmt_bring()?,
             Token::Extern => self.fmt_extern_fn()?,
+            Token::Ident(s) if s == "copy" && matches!(self.peek(1), Token::Record) => {
+                self.fmt_record_def()?
+            }
             Token::Record => self.fmt_record_def()?,
             Token::Choice => self.fmt_choice_def()?,
             Token::Trait => self.fmt_trait_def()?,
@@ -407,6 +410,13 @@ impl<'a> Formatter<'a> {
     }
 
     fn fmt_record_def(&mut self) -> Result<Doc, String> {
+        let copy_prefix = if matches!(self.tok(), Token::Ident(s) if s == "copy")
+            && matches!(self.peek(1), Token::Record)
+        {
+            vec![self.emit_tok(), Doc::text(" ")]
+        } else {
+            Vec::new()
+        };
         let kw = self.expect(&Token::Record)?;
         let name = self.expect_ident()?;
         let generics = if matches!(self.tok(), Token::LBracket) {
@@ -462,7 +472,8 @@ impl<'a> Formatter<'a> {
         if fields.is_empty() {
             if let Some(dangling) = self.take_dangling_comments(true) {
                 let (rbrace, rbrace_eol) = self.expect_close_split_eol(&Token::RBrace)?;
-                return Ok(Doc::concat(vec![
+                let mut docs = copy_prefix;
+                docs.extend(vec![
                     kw,
                     Doc::text(" "),
                     name,
@@ -476,10 +487,12 @@ impl<'a> Formatter<'a> {
                     Doc::HardLine,
                     rbrace,
                     rbrace_eol,
-                ]));
+                ]);
+                return Ok(Doc::concat(docs));
             }
             let (rbrace, rbrace_eol) = self.expect_close_split_eol(&Token::RBrace)?;
-            return Ok(Doc::concat(vec![
+            let mut docs = copy_prefix;
+            docs.extend(vec![
                 kw,
                 Doc::text(" "),
                 name,
@@ -488,7 +501,8 @@ impl<'a> Formatter<'a> {
                 lbrace,
                 rbrace,
                 rbrace_eol,
-            ]));
+            ]);
+            return Ok(Doc::concat(docs));
         }
 
         if matches!(trail_doc, Doc::Empty) && !last_forbids_comma {
@@ -539,7 +553,8 @@ impl<'a> Formatter<'a> {
         } else {
             Doc::group(brace_doc)
         };
-        Ok(Doc::concat(vec![
+        let mut docs = copy_prefix;
+        docs.extend(vec![
             kw,
             Doc::text(" "),
             name,
@@ -547,7 +562,8 @@ impl<'a> Formatter<'a> {
             Doc::text(" "),
             wrapped,
             rbrace_eol,
-        ]))
+        ]);
+        Ok(Doc::concat(docs))
     }
 
     fn fmt_choice_def(&mut self) -> Result<Doc, String> {

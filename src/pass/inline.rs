@@ -51,7 +51,11 @@ impl super::Pass for InlinePass {
                         )
                     })
                 });
-                !has_handler && f.blocks.len() == 1 && {
+                let is_drop_dtor = module
+                    .trait_impl_methods
+                    .get("Drop")
+                    .is_some_and(|impls| impls.iter().any(|(_, _, m)| m == &f.name));
+                !has_handler && !is_drop_dtor && f.blocks.len() == 1 && {
                     let non_term = f.blocks[0]
                         .instrs
                         .iter()

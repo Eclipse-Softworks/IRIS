@@ -9,8 +9,8 @@ and notarization work across Windows and macOS, and how package manager feeds ar
 Pushing an annotated semver tag triggers the full release matrix:
 
 ```bash
-git tag -a v1.0.0-rc3 -m "IRIS v1.0.0-rc3"
-git push origin v1.0.0-rc3
+git tag -a v1.1.0-rc3 -m "IRIS v1.1.0-rc3"
+git push origin v1.1.0-rc3
 ```
 
 1. **Cross-platform builds (`build`)** — Builds `iris` (with `IRIS_GENERATE_PREBUILT=1` on native runners) and `iris_ui_host` across 6 targets:
@@ -52,7 +52,7 @@ Unsigned / unconfigured optional steps skip cleanly without failing a tag releas
 
 ```bash
 python3 packaging/generate_manifests.py \
-  --version 1.0.0-rc3 \
+  --version 1.1.0-rc3 \
   --sums release-files/SHA256SUMS.txt \
   --out dist-manifests \
   --check
@@ -78,7 +78,7 @@ Pass `-RequireSigning` in strict release pipelines to fail instead of skipping w
 
 ```bash
 bash installer/macos/sign_and_notarize.sh sign-binaries ./staging
-bash installer/macos/sign_and_notarize.sh notarize-installer installer/dist/IRIS-1.0.0-rc3-macos-arm64.pkg
+bash installer/macos/sign_and_notarize.sh notarize-installer installer/dist/IRIS-1.1.0-rc3-macos-arm64.pkg
 ```
 
 ---

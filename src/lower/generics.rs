@@ -823,6 +823,7 @@ pub(super) fn lower_function_with_generics_and_subs(
         fn_param_types,
     );
     lowerer.current_return_ty = Some(return_ty.clone());
+    lowerer.in_stdlib = crate::is_pending_source_stdlib(func.span.start.0);
 
     // Pre-register monomorphized struct defs for Generic types used in this function.
     // Walk AST param types + return type, find Generic types, resolve with subs,
@@ -951,24 +952,33 @@ pub(super) fn lower_function_with_generics_and_subs(
         }
     }
     // Register function parameters as entry block params.
-    for (param, ir_param) in func
+    for (param_idx, (param, ir_param)) in func
         .params
         .iter()
         .zip(params.iter())
         .filter(|_| !is_async_poll)
+        .enumerate()
     {
         let val =
             lowerer
                 .builder
                 .add_block_param(entry, Some(&param.name.name), ir_param.ty.clone());
         lowerer.bind_scope_var(param.name.name.clone(), val, ir_param.ty.clone());
-        if let Some(destructor) = lowerer.find_destructor(&ir_param.ty) {
-            lowerer.register_drop(
-                param.name.name.clone(),
-                val,
-                destructor,
-                ir_param.ty.clone(),
-            );
+        let is_shared_ref = super::is_shared_ref_ast_ty(&param.ty);
+        let is_mut_ref = super::is_mut_ref_ast_ty(&param.ty);
+        if is_shared_ref {
+            lowerer.shared_ref_vars.insert(param.name.name.clone());
+        } else if !is_mut_ref {
+            if let Some(destructor) = lowerer.find_destructor(&ir_param.ty) {
+                if !(param_idx == 0 && destructor == func.name.name) {
+                    lowerer.register_drop(
+                        param.name.name.clone(),
+                        val,
+                        destructor,
+                        ir_param.ty.clone(),
+                    );
+                }
+            }
         }
     }
 
@@ -1042,6 +1052,15 @@ pub(super) fn lower_function_with_generics_and_subs(
             };
             let (value, ty) = lowerer.lower_thir_block_with_keep_ref(&tb, keep_ret_ref)?;
             lowerer.expected_expr_ty = None;
+            let (value, ty) = if !keep_ret_ref {
+                if let Some(tail_e) = tb.tail.as_ref() {
+                    lowerer.consume_owned_thir(tail_e, value, ty)?
+                } else {
+                    (value, ty)
+                }
+            } else {
+                (value, ty)
+            };
             Some(if returns_dyn {
                 lowerer.coerce_to_trait_object(value, ty, &return_ty, func.name.span)?
             } else {
@@ -1065,6 +1084,11 @@ pub(super) fn lower_function_with_generics_and_subs(
                     lowerer.lower_expr(tail)?
                 };
                 lowerer.expected_expr_ty = None;
+                let (value, ty) = if !keep_ret_ref {
+                    lowerer.consume_owned_ast(tail, value, ty)?
+                } else {
+                    (value, ty)
+                };
                 Some(if returns_dyn {
                     lowerer.coerce_to_trait_object(value, ty, &return_ty, tail.span())?
                 } else {

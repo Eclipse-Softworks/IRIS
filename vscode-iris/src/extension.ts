@@ -2,7 +2,16 @@ import * as vscode from 'vscode';
 import { initStatusBar, updateStatusBar, showServerMenu } from './statusBar';
 import { startLspClient, restartLsp, stopLsp, client } from './lspClient';
 import * as fs from 'fs';
-import { getIrisExe, resetIrisExeCache, diagnoseCandidates, workspaceBuilds } from './irisExe';
+import {
+    getIrisExe,
+    resetIrisExeCache,
+    diagnoseCandidates,
+    allWorkspaceBuilds,
+    selectIrisExecutable,
+    probeIrisExe,
+    resolveConfiguredPath,
+    isWorkspaceBuild,
+} from './irisExe';
 import {
     runIrisFile,
     runNamedFunction,
@@ -28,6 +37,7 @@ import {
     buildEmbedded,
     runBindgen,
     collectBugReport,
+    buildGlobalFlags,
     IrisEmitProvider,
     runDiagCollection,
 } from './commands';
@@ -82,6 +92,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         vscode.commands.registerCommand('iris.buildEmbedded', () => buildEmbedded(getIrisExe)),
         vscode.commands.registerCommand('iris.bindgen', () => runBindgen(getIrisExe)),
         vscode.commands.registerCommand('iris.bugReport', () => collectBugReport(getIrisExe)),
+        vscode.commands.registerCommand('iris.selectExecutable', async () => {
+            if (await selectIrisExecutable()) {
+                await restartLsp(context, getIrisExe, serverOutputChannel);
+            }
+        }),
         vscode.commands.registerCommand('iris.diagnostics', () => {
             outputChannel.clear();
             outputChannel.appendLine('=== IRIS executable resolution ===');
@@ -106,10 +121,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         })),
         vscode.commands.registerCommand('iris.runTest', (uriStr: string, fnName: string) => {
             const filePath = vscode.Uri.parse(uriStr).fsPath;
+            const flags = buildGlobalFlags(vscode.workspace.getConfiguration('iris'));
             const terminal = vscode.window.createTerminal({
                 name: `IRIS Test - ${fnName}`,
                 shellPath: getIrisExe(),
-                shellArgs: ['test', filePath, '--filter', fnName],
+                shellArgs: [...flags, 'test', filePath, '--filter', fnName],
             });
             terminal.show();
         }),
@@ -193,7 +209,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 e.affectsConfiguration('iris.inlayHints.typeHints') ||
                 e.affectsConfiguration('iris.format.indentSize') ||
                 e.affectsConfiguration('iris.format.maxLineWidth') ||
-                e.affectsConfiguration('iris.maxNumberOfProblems')
+                e.affectsConfiguration('iris.maxNumberOfProblems') ||
+                e.affectsConfiguration('iris.strictOwnership') ||
+                e.affectsConfiguration('iris.strictEffects')
             ) {
                 await restartLsp(context, getIrisExe, serverOutputChannel);
             }
@@ -207,28 +225,35 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     // replaces target/{debug,release}/iris, restart the server on the new
     // build so diagnostics come from the compiler as it now is. Polled rather
     // than watched through VS Code, whose `files.watcherExclude` commonly
-    // hides `target/`. An explicit `iris.executablePath` is left alone.
+    // hides `target/`. An explicit working non-workspace `executablePath` is left alone.
     let pending: NodeJS.Timeout | undefined;
-    const onBuild = (curr: fs.Stats, prev: fs.Stats) => {
-        const configured = vscode.workspace.getConfiguration('iris').get<string>('executablePath', '').trim();
-        if (curr.mtimeMs === prev.mtimeMs || curr.mtimeMs === 0 || (configured && configured !== 'iris' && configured !== 'iris.exe')) {
+    const onBuild = (changedPath: string, curr: fs.Stats, prev: fs.Stats) => {
+        if (curr.mtimeMs === prev.mtimeMs || curr.mtimeMs === 0) {
+            return;
+        }
+        const rawConfigured = vscode.workspace.getConfiguration('iris').get<string>('executablePath', '').trim();
+        const configuredTarget = resolveConfiguredPath(rawConfigured);
+        if (configuredTarget && !isWorkspaceBuild(configuredTarget) && probeIrisExe(configuredTarget).ok) {
             return;
         }
         if (pending) {
             clearTimeout(pending);
         }
-        // Let the linker finish writing before the binary is probed and copied.
+        // Let the linker finish writing and verify `--version` passes before
+        // restarting, so mid-link states never trigger spurious crash popups.
         pending = setTimeout(() => {
             pending = undefined;
+            if (!probeIrisExe(changedPath).ok) {
+                return;
+            }
             serverOutputChannel.appendLine('IRIS: the workspace compiler was rebuilt; restarting the language server');
             void restartLsp(context, getIrisExe, serverOutputChannel, true);
         }, 3000);
     };
-    for (const folder of vscode.workspace.workspaceFolders ?? []) {
-        for (const build of workspaceBuilds(folder.uri.fsPath)) {
-            fs.watchFile(build, { interval: 2000 }, onBuild);
-            context.subscriptions.push({ dispose: () => fs.unwatchFile(build, onBuild) });
-        }
+    for (const build of allWorkspaceBuilds()) {
+        const listener = (curr: fs.Stats, prev: fs.Stats) => onBuild(build, curr, prev);
+        fs.watchFile(build, { interval: 2000 }, listener);
+        context.subscriptions.push({ dispose: () => fs.unwatchFile(build, listener) });
     }
 }
 

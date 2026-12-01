@@ -1,7 +1,7 @@
 # Maintainer: Eclipse Softworks <dev@eclipsesoftworks.io>
 pkgname=iris-bin
-pkgver=1.0.0_rc3
-_tagver=1.0.0-rc3
+pkgver=1.1.0_rc3
+_tagver=1.1.0-rc3
 pkgrel=1
 pkgdesc="IRIS programming language compiler, bundled LLVM toolchain, LSP, DAP, and REPL"
 arch=('x86_64' 'aarch64')

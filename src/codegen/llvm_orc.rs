@@ -651,6 +651,7 @@ pub fn state_type_carried(ty: &IrType) -> bool {
 // Refcount kinds (`IRIS_RC_*`) of the GC-tracked state types.
 const RC_STR: i32 = 1;
 const RC_LIST: i32 = 2;
+const RC_NATIVE_OBJECT: i32 = 13;
 
 fn unsupported_state(name: &str, ty: &IrType) -> CodegenError {
     CodegenError::Unsupported {
@@ -804,8 +805,6 @@ unsafe fn write_state_value(
             if layout.len() != fields.len() {
                 return Err(mismatch());
             }
-            // Records are never freed, so the one this replaces stays valid
-            // for anything still holding it.
             let record = iris_alloc_bytes(size as u64).cast::<u8>();
             for (&(offset, dtype), field) in layout.iter().zip(fields) {
                 let at_field = record.add(offset);
@@ -816,7 +815,12 @@ unsafe fn write_state_value(
                     _ => return Err(mismatch()),
                 }
             }
+            iris_retain_kind(record.cast::<c_void>(), RC_NATIVE_OBJECT);
+            let old = at.cast::<*mut c_void>().read();
             at.cast::<*mut u8>().write(record);
+            if !old.is_null() {
+                iris_release_kind(old, RC_NATIVE_OBJECT);
+            }
         }
         _ => return Err(mismatch()),
     }

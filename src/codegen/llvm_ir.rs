@@ -1205,6 +1205,15 @@ fn emit_llvm_ir_impl(
                 func.name,
                 call_args.join(", ")
             )?;
+            if spawn_ret_ty == "ptr" {
+                if let Some(ret_kind) = runtime_rc_kind_for_type(&func.return_ty) {
+                    writeln!(
+                        out,
+                        "  call void @iris_release_kind(ptr %spawn_ret, i32 {})",
+                        ret_kind
+                    )?;
+                }
+            }
         }
         writeln!(out, "  br label %task_cleanup")?;
         writeln!(out, "task_cleanup:")?;
@@ -2125,6 +2134,27 @@ fn emit_function_body(
         visited
     };
 
+    let mut heap_cells: Vec<(ValueId, i32)> = Vec::new();
+    for b in func.blocks().iter().filter(|b| reachable.contains(&b.id)) {
+        for instr in &b.instrs {
+            if let IrInstr::CellNew {
+                result, elem_ty, ..
+            } = instr
+            {
+                if let Some(kind) = runtime_rc_kind_for_type(elem_ty) {
+                    if !heap_cells.iter().any(|(id, _)| id == result) {
+                        heap_cells.push((*result, kind));
+                    }
+                }
+            }
+        }
+    }
+    let empty_stack_structs: HashSet<ValueId> = HashSet::new();
+    let stack_structs = module
+        .stack_struct_values
+        .get(&func.name)
+        .unwrap_or(&empty_stack_structs);
+
     for block in func.blocks() {
         if !reachable.contains(&block.id) {
             continue;
@@ -2153,6 +2183,27 @@ fn emit_function_body(
                             ety_s,
                             ety_align(elem_ty)
                         )?;
+                        if runtime_rc_kind_for_type(elem_ty).is_some() {
+                            writeln!(
+                                out,
+                                "  store ptr null, ptr %v{}, align {}",
+                                result.0,
+                                ety_align(elem_ty)
+                            )?;
+                        }
+                    } else if let IrInstr::MakeStruct {
+                        result,
+                        result_ty: IrType::Struct { name, .. },
+                        ..
+                    } = instr
+                    {
+                        if stack_structs.contains(result) {
+                            writeln!(
+                                out,
+                                "  %struct_alloc{} = alloca %{}, align 8",
+                                result.0, name
+                            )?;
+                        }
                     }
                 }
             }
@@ -2417,10 +2468,12 @@ fn emit_function_body(
                 fn_sigs,
                 module,
                 &scalar_arrays,
+                &heap_cells,
                 &mut gep_counter,
                 str_table,
                 &emitted_types,
                 &closure_fn_map,
+                stack_structs,
                 out,
             )?;
             if debug_locs {
@@ -2458,6 +2511,8 @@ fn runtime_box_helper_for_type(ty: &IrType) -> Option<&'static str> {
         IrType::Mutex(_) => Some("iris_box_mutex"),
         IrType::Grad(_) => Some("iris_box_grad"),
         IrType::Sparse(_) => Some("iris_box_sparse"),
+        IrType::WeakRef(_) => Some("iris_box_weak_ref"),
+        IrType::Tensor { .. } => Some("iris_box_tensor"),
         IrType::Task(_) => Some("iris_box_task"),
         _ => None,
     }
@@ -2573,7 +2628,7 @@ fn runtime_unbox_helper_for_type(ty: &IrType) -> Option<&'static str> {
         // the receiving side must recover the allocation before emitting field
         // GEPs.  Leaving the IrisVal wrapper in place makes its tag/payload look
         // like record fields and produces address-dependent integer results.
-        IrType::Struct { .. } => Some("iris_unbox_native_object"),
+        IrType::Struct { .. } | IrType::TraitObject { .. } => Some("iris_unbox_native_object"),
         // `box_to_ptr` copies a fixed array into a box: a native allocation
         // for scalar elements, a runtime list otherwise.
         IrType::Array { elem, .. } if is_scalar_type(elem) => Some("iris_unbox_native_object"),
@@ -2588,6 +2643,8 @@ fn runtime_unbox_helper_for_type(ty: &IrType) -> Option<&'static str> {
         IrType::Mutex(_) => Some("iris_unbox_mutex"),
         IrType::Grad(_) => Some("iris_unbox_grad"),
         IrType::Sparse(_) => Some("iris_unbox_sparse"),
+        IrType::WeakRef(_) => Some("iris_unbox_weak_ref"),
+        IrType::Tensor { .. } => Some("iris_unbox_tensor"),
         IrType::Task(_) => Some("iris_unbox_task"),
         _ => None,
     }
@@ -2595,10 +2652,13 @@ fn runtime_unbox_helper_for_type(ty: &IrType) -> Option<&'static str> {
 
 fn runtime_rc_kind_for_type(ty: &IrType) -> Option<i32> {
     match ty {
-        // A record value is a native LLVM allocation, not an IrisVal box.
+        // A record or trait object value is a native LLVM allocation, not an IrisVal box.
         // 13 is IRIS_RC_NATIVE_OBJECT in the runtime.
-        IrType::Struct { .. } => Some(13),
+        IrType::Struct { .. } | IrType::TraitObject { .. } => Some(13),
+        IrType::Tuple(elems) if elems.is_empty() => None,
         IrType::Tuple(_) | IrType::Fn { .. } => Some(0),
+        IrType::Enum { .. } => Some(0),
+        IrType::Array { elem, .. } if !is_scalar_type(elem) => Some(2),
         IrType::Str => Some(1),
         IrType::List(_) => Some(2),
         IrType::Map(_, _) => Some(3),
@@ -2610,18 +2670,16 @@ fn runtime_rc_kind_for_type(ty: &IrType) -> Option<i32> {
         IrType::Grad(_) => Some(9),
         IrType::Sparse(_) => Some(10),
         IrType::TaskGroup => Some(11),
+        IrType::WeakRef(_) => Some(12),
+        IrType::Tensor { .. } => Some(14),
+        IrType::Task(_) => Some(15),
         _ => None,
     }
 }
 
-/// Types the GC pass treats as owned fields of a record. Tuples and closures
-/// are boxed IrisVals but are NOT tracked by `is_heap_ty`, so releasing them
-/// from a record destructor would free a value the record does not own.
+/// Types the GC pass treats as owned fields of a record.
 fn native_drop_kind(ty: &IrType) -> Option<i32> {
-    match ty {
-        IrType::Tuple(_) | IrType::Fn { .. } => None,
-        _ => runtime_rc_kind_for_type(ty),
-    }
+    runtime_rc_kind_for_type(ty)
 }
 
 /// Deterministic LLVM name for a record type's native destructor. A stable
@@ -2694,8 +2752,8 @@ fn runtime_box_helper_for_value(
     None
 }
 
-/// If `value_ty` is a scalar type, emit a boxing call and return the resulting
-/// `%boxN` ptr name. Otherwise, the value is already a ptr — return it unchanged.
+/// If `value_ty` is a scalar or container type requiring boxing, emit a boxing
+/// call and return `(ptr_name, true)`. Otherwise already a ptr -> `(value_str, false)`.
 fn box_to_ptr(
     out: &mut String,
     func: &IrFunction,
@@ -2705,6 +2763,21 @@ fn box_to_ptr(
     emitted_ty: Option<&str>,
     counter: &mut u32,
 ) -> Result<String, CodegenError> {
+    box_to_ptr_tracked(
+        out, func, value_id, value_str, value_ty, emitted_ty, counter,
+    )
+    .map(|(s, _)| s)
+}
+
+fn box_to_ptr_tracked(
+    out: &mut String,
+    func: &IrFunction,
+    value_id: ValueId,
+    value_str: &str,
+    value_ty: Option<&IrType>,
+    emitted_ty: Option<&str>,
+    counter: &mut u32,
+) -> Result<(String, bool), CodegenError> {
     let inferred_ty = inferred_value_type(func, value_id, value_ty);
     let value_ty = inferred_ty.as_ref();
     let idx = *counter;
@@ -2717,7 +2790,7 @@ fn box_to_ptr(
                 "  {} = call ptr @iris_box_i64(i64 {})",
                 boxed, value_str
             )?;
-            Ok(boxed)
+            Ok((boxed, true))
         }
         Some(IrType::Scalar(DType::I32)) => {
             *counter += 1;
@@ -2727,7 +2800,7 @@ fn box_to_ptr(
                 "  {} = call ptr @iris_box_i32(i32 {})",
                 boxed, value_str
             )?;
-            Ok(boxed)
+            Ok((boxed, true))
         }
         Some(IrType::Scalar(DType::U64 | DType::USize)) => {
             *counter += 1;
@@ -2737,7 +2810,7 @@ fn box_to_ptr(
                 "  {} = call ptr @iris_box_i64(i64 {})",
                 boxed, value_str
             )?;
-            Ok(boxed)
+            Ok((boxed, true))
         }
         Some(IrType::Scalar(DType::U32)) => {
             *counter += 1;
@@ -2746,7 +2819,7 @@ fn box_to_ptr(
             *counter += 1;
             let boxed = format!("%box{}", *counter);
             writeln!(out, "  {} = call ptr @iris_box_i64(i64 {})", boxed, widened)?;
-            Ok(boxed)
+            Ok((boxed, true))
         }
         Some(IrType::Scalar(DType::I8)) => {
             *counter += 1;
@@ -2755,7 +2828,7 @@ fn box_to_ptr(
             *counter += 1;
             let boxed = format!("%box{}", *counter);
             writeln!(out, "  {} = call ptr @iris_box_i64(i64 {})", boxed, widened)?;
-            Ok(boxed)
+            Ok((boxed, true))
         }
         Some(IrType::Scalar(DType::U8)) => {
             *counter += 1;
@@ -2764,7 +2837,7 @@ fn box_to_ptr(
             *counter += 1;
             let boxed = format!("%box{}", *counter);
             writeln!(out, "  {} = call ptr @iris_box_i64(i64 {})", boxed, widened)?;
-            Ok(boxed)
+            Ok((boxed, true))
         }
         Some(IrType::Scalar(DType::F64)) => {
             *counter += 1;
@@ -2774,7 +2847,7 @@ fn box_to_ptr(
                 "  {} = call ptr @iris_box_f64(double {})",
                 boxed, value_str
             )?;
-            Ok(boxed)
+            Ok((boxed, true))
         }
         Some(IrType::Scalar(DType::F32)) => {
             *counter += 1;
@@ -2784,14 +2857,14 @@ fn box_to_ptr(
                 "  {} = call ptr @iris_box_f32(float {})",
                 boxed, value_str
             )?;
-            Ok(boxed)
+            Ok((boxed, true))
         }
         Some(IrType::Scalar(DType::Bool)) => {
             *counter += 1;
             let boxed = format!("%box{}", idx);
             writeln!(out, "  {boxed}.w = zext i1 {value_str} to i32")?;
             writeln!(out, "  {boxed} = call ptr @iris_box_bool(i32 {boxed}.w)")?;
-            Ok(boxed)
+            Ok((boxed, true))
         }
         Some(IrType::Str) => {
             *counter += 1;
@@ -2801,9 +2874,9 @@ fn box_to_ptr(
                 "  {} = call ptr @iris_box_str(ptr {})",
                 boxed, value_str
             )?;
-            Ok(boxed)
+            Ok((boxed, true))
         }
-        Some(IrType::Struct { .. }) => {
+        Some(IrType::Struct { .. } | IrType::TraitObject { .. }) => {
             *counter += 1;
             let boxed = format!("%box{}", idx);
             writeln!(
@@ -2811,7 +2884,7 @@ fn box_to_ptr(
                 "  {} = call ptr @iris_box_native_object(ptr {})",
                 boxed, value_str
             )?;
-            Ok(boxed)
+            Ok((boxed, true))
         }
         // A fixed array is a value: the slot (closure capture, list element,
         // spawn environment) gets its own heap copy. A scalar array lives on
@@ -2834,7 +2907,7 @@ fn box_to_ptr(
                 "  {} = call ptr @iris_box_scalar_array(ptr {}, i64 {})",
                 boxed, value_str, bytes
             )?;
-            Ok(boxed)
+            Ok((boxed, true))
         }
         Some(IrType::Array { .. }) => {
             *counter += 1;
@@ -2844,7 +2917,7 @@ fn box_to_ptr(
                 "  {} = call ptr @iris_box_array_list(ptr {})",
                 boxed, value_str
             )?;
-            Ok(boxed)
+            Ok((boxed, true))
         }
         Some(ty) if runtime_box_helper_for_type(ty).is_some() => {
             *counter += 1;
@@ -2856,7 +2929,7 @@ fn box_to_ptr(
                 runtime_box_helper_for_type(ty).unwrap(),
                 value_str
             )?;
-            Ok(boxed)
+            Ok((boxed, true))
         }
         _ if runtime_box_helper_for_value(func, value_id, value_ty).is_some() => {
             *counter += 1;
@@ -2868,7 +2941,7 @@ fn box_to_ptr(
                 runtime_box_helper_for_value(func, value_id, value_ty).unwrap(),
                 value_str
             )?;
-            Ok(boxed)
+            Ok((boxed, true))
         }
         _ => match emitted_ty {
             Some("i64") => {
@@ -2879,7 +2952,7 @@ fn box_to_ptr(
                     "  {} = call ptr @iris_box_i64(i64 {})",
                     boxed, value_str
                 )?;
-                Ok(boxed)
+                Ok((boxed, true))
             }
             Some("i32") => {
                 *counter += 1;
@@ -2889,7 +2962,7 @@ fn box_to_ptr(
                     "  {} = call ptr @iris_box_i32(i32 {})",
                     boxed, value_str
                 )?;
-                Ok(boxed)
+                Ok((boxed, true))
             }
             Some("double") => {
                 *counter += 1;
@@ -2899,7 +2972,7 @@ fn box_to_ptr(
                     "  {} = call ptr @iris_box_f64(double {})",
                     boxed, value_str
                 )?;
-                Ok(boxed)
+                Ok((boxed, true))
             }
             Some("float") => {
                 *counter += 1;
@@ -2909,14 +2982,14 @@ fn box_to_ptr(
                     "  {} = call ptr @iris_box_f32(float {})",
                     boxed, value_str
                 )?;
-                Ok(boxed)
+                Ok((boxed, true))
             }
             Some("i1") => {
                 *counter += 1;
                 let boxed = format!("%box{}", idx);
                 writeln!(out, "  {boxed}.w = zext i1 {value_str} to i32")?;
                 writeln!(out, "  {boxed} = call ptr @iris_box_bool(i32 {boxed}.w)")?;
-                Ok(boxed)
+                Ok((boxed, true))
             }
             Some("i8") => {
                 *counter += 1;
@@ -2925,12 +2998,12 @@ fn box_to_ptr(
                 *counter += 1;
                 let boxed = format!("%box{}", *counter);
                 writeln!(out, "  {} = call ptr @iris_box_i64(i64 {})", boxed, widened)?;
-                Ok(boxed)
+                Ok((boxed, true))
             }
             _ => {
                 // Not a scalar — already a ptr. No boxing needed.
                 let _ = value_ty;
-                Ok(value_str.to_owned())
+                Ok((value_str.to_owned(), false))
             }
         },
     }
@@ -3332,10 +3405,12 @@ fn emit_instr_ir(
     fn_sigs: &HashMap<String, (String, Vec<String>)>,
     module: &IrModule,
     scalar_arrays: &HashSet<ValueId>,
+    heap_cells: &[(ValueId, i32)],
     gep_counter: &mut u32,
     str_table: &HashMap<String, usize>,
     emitted_types: &HashMap<ValueId, String>,
     closure_fn_map: &HashMap<ValueId, String>,
+    stack_structs: &HashSet<ValueId>,
     out: &mut String,
 ) -> Result<(), CodegenError> {
     let val = |v: ValueId| llvm_val(v, consts, func);
@@ -4315,6 +4390,20 @@ fn emit_instr_ir(
         }
 
         IrInstr::Return { values } => {
+            for &(cell_id, kind) in heap_cells {
+                *gep_counter += 1;
+                let cell_val = format!("%cell_ret_{}", gep_counter);
+                writeln!(
+                    out,
+                    "  {} = load ptr, ptr %v{}, align 8",
+                    cell_val, cell_id.0
+                )?;
+                writeln!(
+                    out,
+                    "  call void @iris_release_kind(ptr {}, i32 {})",
+                    cell_val, kind
+                )?;
+            }
             if values.is_empty() {
                 // If the function has a non-void return type but the IR
                 // produced an empty return (common for if-else branches that
@@ -4492,32 +4581,34 @@ fn emit_instr_ir(
             {
                 // Heap-allocate struct so it survives function returns.
                 let struct_ty = format!("%{}", name);
-                // Compute struct size via GEP-from-null trick.
-                writeln!(
-                    out,
-                    "  %struct_sz{r} = getelementptr {sty}, ptr null, i32 1",
-                    r = result.0,
-                    sty = struct_ty
-                )?;
-                writeln!(
-                    out,
-                    "  %struct_bytes{r} = ptrtoint ptr %struct_sz{r} to i64",
-                    r = result.0
-                )?;
-                writeln!(out, "  call void @iris_set_alloc_site(i64 {instr_loc})")?;
-                writeln!(
-                    out,
-                    "  %struct_alloc{r} = call ptr @iris_alloc_bytes(i64 %struct_bytes{r})",
-                    r = result.0
-                )?;
-                // Give the runtime a type-aware destructor so this record's
-                // owned fields are released when its last reference is gone.
-                writeln!(
-                    out,
-                    "  call void @iris_register_native_drop(ptr %struct_alloc{r}, ptr @{drop})",
-                    r = result.0,
-                    drop = native_drop_fn_name(name)
-                )?;
+                if !stack_structs.contains(result) {
+                    // Compute struct size via GEP-from-null trick.
+                    writeln!(
+                        out,
+                        "  %struct_sz{r} = getelementptr {sty}, ptr null, i32 1",
+                        r = result.0,
+                        sty = struct_ty
+                    )?;
+                    writeln!(
+                        out,
+                        "  %struct_bytes{r} = ptrtoint ptr %struct_sz{r} to i64",
+                        r = result.0
+                    )?;
+                    writeln!(out, "  call void @iris_set_alloc_site(i64 {instr_loc})")?;
+                    writeln!(
+                        out,
+                        "  %struct_alloc{r} = call ptr @iris_alloc_bytes(i64 %struct_bytes{r})",
+                        r = result.0
+                    )?;
+                    // Give the runtime a type-aware destructor so this record's
+                    // owned fields are released when its last reference is gone.
+                    writeln!(
+                        out,
+                        "  call void @iris_register_native_drop(ptr %struct_alloc{r}, ptr @{drop})",
+                        r = result.0,
+                        drop = native_drop_fn_name(name)
+                    )?;
+                }
                 for (i, (fv, (_, fty))) in fields.iter().zip(field_tys.iter()).enumerate() {
                     let fty_s = llvm_type_complete(fty)?;
                     let gep_name = format!("%sgep{}_{}", result.0, i);
@@ -4739,28 +4830,32 @@ fn emit_instr_ir(
         IrInstr::MakeTuple {
             result, elements, ..
         } => {
-            let mut args_str: Vec<String> = Vec::with_capacity(elements.len());
-            for e in elements {
-                let ev = val(*e);
-                let ety = func.value_type(*e);
-                let ptr_e = box_to_ptr(
+            if elements.is_empty() {
+                writeln!(out, "  %v{} = getelementptr i8, ptr null, i32 0", result.0)?;
+            } else {
+                let mut args_str: Vec<String> = Vec::with_capacity(elements.len());
+                for e in elements {
+                    let ev = val(*e);
+                    let ety = func.value_type(*e);
+                    let ptr_e = box_to_ptr(
+                        out,
+                        func,
+                        *e,
+                        &ev,
+                        ety,
+                        emitted_types.get(e).map(|s| s.as_str()),
+                        gep_counter,
+                    )?;
+                    args_str.push(format!("ptr {}", ptr_e));
+                }
+                writeln!(
                     out,
-                    func,
-                    *e,
-                    &ev,
-                    ety,
-                    emitted_types.get(e).map(|s| s.as_str()),
-                    gep_counter,
+                    "  %v{} = call ptr (i32, ...) @iris_make_tuple(i32 {}, {})",
+                    result.0,
+                    elements.len(),
+                    args_str.join(", ")
                 )?;
-                args_str.push(format!("ptr {}", ptr_e));
             }
-            writeln!(
-                out,
-                "  %v{} = call ptr (i32, ...) @iris_make_tuple(i32 {}, {})",
-                result.0,
-                elements.len(),
-                args_str.join(", ")
-            )?;
         }
 
         IrInstr::GetElement {
@@ -5022,14 +5117,37 @@ fn emit_instr_ir(
             if let Some(actual) = actual_ty {
                 store_val = coerce_llvm_store_val(out, &store_val, &actual, &ety_s, gep_counter)?;
             }
-            writeln!(
-                out,
-                "  store {} {}, ptr %v{}, align {}",
-                ety_s,
-                store_val,
-                result.0,
-                ety_align(elem_ty)
-            )?;
+            if let Some(kind) = runtime_rc_kind_for_type(elem_ty) {
+                *gep_counter += 1;
+                let prev = format!("%cell_prev_{}", gep_counter);
+                writeln!(out, "  {} = load ptr, ptr %v{}, align 8", prev, result.0)?;
+                writeln!(
+                    out,
+                    "  call void @iris_retain_kind(ptr {}, i32 {})",
+                    store_val, kind
+                )?;
+                writeln!(
+                    out,
+                    "  store ptr {}, ptr %v{}, align {}",
+                    store_val,
+                    result.0,
+                    ety_align(elem_ty)
+                )?;
+                writeln!(
+                    out,
+                    "  call void @iris_release_kind(ptr {}, i32 {})",
+                    prev, kind
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "  store {} {}, ptr %v{}, align {}",
+                    ety_s,
+                    store_val,
+                    result.0,
+                    ety_align(elem_ty)
+                )?;
+            }
         }
 
         IrInstr::CellLoad {
@@ -5073,14 +5191,36 @@ fn emit_instr_ir(
                 store_val =
                     coerce_llvm_store_val(out, &store_val, &actual, &slot_ty_s, gep_counter)?;
             }
-            writeln!(
-                out,
-                "  store {} {}, ptr {}, align {}",
-                slot_ty_s,
-                store_val,
-                val(*cell),
-                align
-            )?;
+            if let Some(kind) = inner_ty.as_ref().and_then(runtime_rc_kind_for_type) {
+                *gep_counter += 1;
+                let old = format!("%cell_old_{}", gep_counter);
+                let cell_s = val(*cell);
+                writeln!(out, "  {} = load ptr, ptr {}, align 8", old, cell_s)?;
+                writeln!(
+                    out,
+                    "  call void @iris_retain_kind(ptr {}, i32 {})",
+                    store_val, kind
+                )?;
+                writeln!(
+                    out,
+                    "  store ptr {}, ptr {}, align {}",
+                    store_val, cell_s, align
+                )?;
+                writeln!(
+                    out,
+                    "  call void @iris_release_kind(ptr {}, i32 {})",
+                    old, kind
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "  store {} {}, ptr {}, align {}",
+                    slot_ty_s,
+                    store_val,
+                    val(*cell),
+                    align
+                )?;
+            }
         }
 
         // ── Memory / Tensor ops ────────────────────────────────────────────
@@ -5474,7 +5614,7 @@ fn emit_instr_ir(
             chan,
             elem_ty,
         } => {
-            // iris_chan_recv returns IrisVal* (boxed); unbox to the element type.
+            // iris_chan_recv returns IrisVal* (boxed); unbox to the element type and free the box.
             let raw = format!("%raw_recv{}", gep_counter);
             *gep_counter += 1;
             writeln!(
@@ -5490,12 +5630,14 @@ fn emit_instr_ir(
                         "  %v{} = call i64 @iris_unbox_i64(ptr {})",
                         result.0, raw
                     )?;
+                    writeln!(out, "  call void @iris_drop_box(ptr {})", raw)?;
                 }
                 IrType::Scalar(DType::I32) | IrType::Scalar(DType::U32) => {
                     let tmp = format!("%raw_recv_i64_{}", gep_counter);
                     *gep_counter += 1;
                     writeln!(out, "  {} = call i64 @iris_unbox_i64(ptr {})", tmp, raw)?;
                     writeln!(out, "  %v{} = trunc i64 {} to i32", result.0, tmp)?;
+                    writeln!(out, "  call void @iris_drop_box(ptr {})", raw)?;
                 }
                 IrType::Scalar(DType::F64) => {
                     writeln!(
@@ -5503,28 +5645,33 @@ fn emit_instr_ir(
                         "  %v{} = call double @iris_unbox_f64(ptr {})",
                         result.0, raw
                     )?;
+                    writeln!(out, "  call void @iris_drop_box(ptr {})", raw)?;
                 }
                 IrType::Scalar(DType::F32) => {
                     let tmp = format!("%raw_recv_f64_{}", gep_counter);
                     *gep_counter += 1;
                     writeln!(out, "  {} = call double @iris_unbox_f64(ptr {})", tmp, raw)?;
                     writeln!(out, "  %v{} = fptrunc double {} to float", result.0, tmp)?;
+                    writeln!(out, "  call void @iris_drop_box(ptr {})", raw)?;
                 }
                 IrType::Scalar(DType::Bool) => {
                     let tmp = format!("%raw_recv_bool_{}", gep_counter);
                     *gep_counter += 1;
                     writeln!(out, "  {} = call i32 @iris_unbox_bool(ptr {})", tmp, raw)?;
                     writeln!(out, "  %v{} = trunc i32 {} to i1", result.0, tmp)?;
+                    writeln!(out, "  call void @iris_drop_box(ptr {})", raw)?;
                 }
-                IrType::Str => {
+                _ if runtime_rc_kind_for_type(elem_ty).is_some() => {
+                    let kind = runtime_rc_kind_for_type(elem_ty).unwrap();
                     writeln!(
                         out,
-                        "  %v{} = call ptr @iris_unbox_str(ptr {})",
-                        result.0, raw
+                        "  %v{} = call ptr @iris_unbox_pop_ptr(ptr {}, i32 {})",
+                        result.0, raw, kind
                     )?;
                 }
                 _ => {
-                    unbox_ptr_to_result(out, raw, result.0, elem_ty, gep_counter)?;
+                    unbox_ptr_to_result(out, raw.clone(), result.0, elem_ty, gep_counter)?;
+                    writeln!(out, "  call void @iris_drop_box(ptr {})", raw)?;
                 }
             }
         }
@@ -5556,7 +5703,7 @@ fn emit_instr_ir(
                         slot, arg_buf, i
                     )?;
                     let arg_val = val(*arg_id);
-                    let boxed = box_to_ptr(
+                    let (boxed, did_alloc) = box_to_ptr_tracked(
                         out,
                         func,
                         *arg_id,
@@ -5565,6 +5712,9 @@ fn emit_instr_ir(
                         emitted_types.get(arg_id).map(|s| s.as_str()),
                         gep_counter,
                     )?;
+                    if !did_alloc {
+                        writeln!(out, "  call void @iris_retain(ptr {})", boxed)?;
+                    }
                     writeln!(out, "  store ptr {}, ptr {}", boxed, slot)?;
                 }
                 writeln!(
@@ -6302,78 +6452,57 @@ fn emit_instr_ir(
             elem_ty,
         } => {
             let resolved_elem_ty = elem_ty.clone();
+            let tmp = format!("%raw_pop{}", gep_counter);
+            *gep_counter += 1;
+            writeln!(
+                out,
+                "  {} = call ptr @iris_list_pop(ptr {})",
+                tmp,
+                val(*list)
+            )?;
 
-            // iris_list_pop returns IrisVal* (boxed); unbox to the element type.
+            // iris_list_pop returns IrisVal* (boxed); unbox and release the wrapper box.
             match &resolved_elem_ty {
                 IrType::Scalar(DType::I64) => {
-                    let tmp = format!("%raw_pop{}", gep_counter);
-                    *gep_counter += 1;
-                    writeln!(
-                        out,
-                        "  {} = call ptr @iris_list_pop(ptr {})",
-                        tmp,
-                        val(*list)
-                    )?;
                     writeln!(
                         out,
                         "  %v{} = call i64 @iris_unbox_i64(ptr {})",
                         result.0, tmp
                     )?;
+                    writeln!(out, "  call void @iris_drop_box(ptr {})", tmp)?;
                 }
                 IrType::Scalar(DType::F64) => {
-                    let tmp = format!("%raw_pop{}", gep_counter);
-                    *gep_counter += 1;
-                    writeln!(
-                        out,
-                        "  {} = call ptr @iris_list_pop(ptr {})",
-                        tmp,
-                        val(*list)
-                    )?;
                     writeln!(
                         out,
                         "  %v{} = call double @iris_unbox_f64(ptr {})",
                         result.0, tmp
                     )?;
+                    writeln!(out, "  call void @iris_drop_box(ptr {})", tmp)?;
                 }
                 IrType::Scalar(DType::Bool) => {
-                    let tmp = format!("%raw_pop{}", gep_counter);
-                    *gep_counter += 1;
                     let tmp2 = format!("%raw_popbool{}", gep_counter);
                     *gep_counter += 1;
-                    writeln!(
-                        out,
-                        "  {} = call ptr @iris_list_pop(ptr {})",
-                        tmp,
-                        val(*list)
-                    )?;
                     writeln!(out, "  {} = call i32 @iris_unbox_bool(ptr {})", tmp2, tmp)?;
                     writeln!(out, "  %v{} = trunc i32 {} to i1", result.0, tmp2)?;
+                    writeln!(out, "  call void @iris_drop_box(ptr {})", tmp)?;
                 }
-                IrType::Str => {
-                    let tmp = format!("%raw_pop{}", gep_counter);
-                    *gep_counter += 1;
+                _ if runtime_rc_kind_for_type(&resolved_elem_ty).is_some() => {
+                    let kind = runtime_rc_kind_for_type(&resolved_elem_ty).unwrap();
                     writeln!(
                         out,
-                        "  {} = call ptr @iris_list_pop(ptr {})",
-                        tmp,
-                        val(*list)
-                    )?;
-                    writeln!(
-                        out,
-                        "  %v{} = call ptr @iris_unbox_str(ptr {})",
-                        result.0, tmp
+                        "  %v{} = call ptr @iris_unbox_pop_ptr(ptr {}, i32 {})",
+                        result.0, tmp, kind
                     )?;
                 }
                 _ => {
-                    let tmp = format!("%raw_pop{}", gep_counter);
-                    *gep_counter += 1;
-                    writeln!(
+                    unbox_ptr_to_result(
                         out,
-                        "  {} = call ptr @iris_list_pop(ptr {})",
-                        tmp,
-                        val(*list)
+                        tmp.clone(),
+                        result.0,
+                        &resolved_elem_ty,
+                        gep_counter,
                     )?;
-                    unbox_ptr_to_result(out, tmp, result.0, &resolved_elem_ty, gep_counter)?;
+                    writeln!(out, "  call void @iris_drop_box(ptr {})", tmp)?;
                 }
             }
         }
@@ -6383,15 +6512,10 @@ fn emit_instr_ir(
         IrInstr::MapSet { map, key, value } => {
             let kv = val(*key);
             let kty = func.value_type(*key);
-            let ptr_k = box_to_ptr(
-                out,
-                func,
-                *key,
-                &kv,
-                kty,
-                emitted_types.get(key).map(|s| s.as_str()),
-                gep_counter,
-            )?;
+            let key_is_str = matches!(
+                inferred_value_type(func, *key, kty).as_ref(),
+                Some(IrType::Str)
+            );
             let vv = val(*value);
             let vty = func.value_type(*value);
             let ptr_v = box_to_ptr(
@@ -6403,13 +6527,35 @@ fn emit_instr_ir(
                 emitted_types.get(value).map(|s| s.as_str()),
                 gep_counter,
             )?;
-            writeln!(
-                out,
-                "  call void @iris_map_set(ptr {}, ptr {}, ptr {})",
-                val(*map),
-                ptr_k,
-                ptr_v
-            )?;
+            if key_is_str {
+                writeln!(
+                    out,
+                    "  call void @iris_map_set_str(ptr {}, ptr {}, ptr {})",
+                    val(*map),
+                    kv,
+                    ptr_v
+                )?;
+            } else {
+                let (ptr_k, drop_k) = box_to_ptr_tracked(
+                    out,
+                    func,
+                    *key,
+                    &kv,
+                    kty,
+                    emitted_types.get(key).map(|s| s.as_str()),
+                    gep_counter,
+                )?;
+                writeln!(
+                    out,
+                    "  call void @iris_map_set(ptr {}, ptr {}, ptr {})",
+                    val(*map),
+                    ptr_k,
+                    ptr_v
+                )?;
+                if drop_k {
+                    writeln!(out, "  call void @iris_drop_box(ptr {})", ptr_k)?;
+                }
+            }
         }
         IrInstr::MapGet {
             result,
@@ -6419,63 +6565,113 @@ fn emit_instr_ir(
         } => {
             let kv = val(*key);
             let kty = func.value_type(*key);
-            let ptr_k = box_to_ptr(
-                out,
-                func,
-                *key,
-                &kv,
-                kty,
-                emitted_types.get(key).map(|s| s.as_str()),
-                gep_counter,
-            )?;
+            let key_is_str = matches!(
+                inferred_value_type(func, *key, kty).as_ref(),
+                Some(IrType::Str)
+            );
             // iris_map_get returns an option<T> as an IrisVal*; keep as ptr.
             // IsSome/OptionUnwrap will handle unboxing.
-            writeln!(
-                out,
-                "  %v{} = call ptr @iris_map_get(ptr {}, ptr {})",
-                result.0,
-                val(*map),
-                ptr_k
-            )?;
+            if key_is_str {
+                writeln!(
+                    out,
+                    "  %v{} = call ptr @iris_map_get_str(ptr {}, ptr {})",
+                    result.0,
+                    val(*map),
+                    kv
+                )?;
+            } else {
+                let (ptr_k, drop_k) = box_to_ptr_tracked(
+                    out,
+                    func,
+                    *key,
+                    &kv,
+                    kty,
+                    emitted_types.get(key).map(|s| s.as_str()),
+                    gep_counter,
+                )?;
+                writeln!(
+                    out,
+                    "  %v{} = call ptr @iris_map_get(ptr {}, ptr {})",
+                    result.0,
+                    val(*map),
+                    ptr_k
+                )?;
+                if drop_k {
+                    writeln!(out, "  call void @iris_drop_box(ptr {})", ptr_k)?;
+                }
+            }
         }
         IrInstr::MapContains { result, map, key } => {
             let kv = val(*key);
             let kty = func.value_type(*key);
-            let ptr_k = box_to_ptr(
-                out,
-                func,
-                *key,
-                &kv,
-                kty,
-                emitted_types.get(key).map(|s| s.as_str()),
-                gep_counter,
-            )?;
-            writeln!(
-                out,
-                "  %v{} = call i1 @iris_map_contains(ptr {}, ptr {})",
-                result.0,
-                val(*map),
-                ptr_k
-            )?;
+            let key_is_str = matches!(
+                inferred_value_type(func, *key, kty).as_ref(),
+                Some(IrType::Str)
+            );
+            if key_is_str {
+                writeln!(
+                    out,
+                    "  %v{} = call i1 @iris_map_contains_str(ptr {}, ptr {})",
+                    result.0,
+                    val(*map),
+                    kv
+                )?;
+            } else {
+                let (ptr_k, drop_k) = box_to_ptr_tracked(
+                    out,
+                    func,
+                    *key,
+                    &kv,
+                    kty,
+                    emitted_types.get(key).map(|s| s.as_str()),
+                    gep_counter,
+                )?;
+                writeln!(
+                    out,
+                    "  %v{} = call i1 @iris_map_contains(ptr {}, ptr {})",
+                    result.0,
+                    val(*map),
+                    ptr_k
+                )?;
+                if drop_k {
+                    writeln!(out, "  call void @iris_drop_box(ptr {})", ptr_k)?;
+                }
+            }
         }
         IrInstr::MapRemove { map, key } => {
             let kv = val(*key);
             let kty = func.value_type(*key);
-            let ptr_k = box_to_ptr(
-                out,
-                func,
-                *key,
-                &kv,
-                kty,
-                emitted_types.get(key).map(|s| s.as_str()),
-                gep_counter,
-            )?;
-            writeln!(
-                out,
-                "  call void @iris_map_remove(ptr {}, ptr {})",
-                val(*map),
-                ptr_k
-            )?;
+            let key_is_str = matches!(
+                inferred_value_type(func, *key, kty).as_ref(),
+                Some(IrType::Str)
+            );
+            if key_is_str {
+                writeln!(
+                    out,
+                    "  call void @iris_map_remove_str(ptr {}, ptr {})",
+                    val(*map),
+                    kv
+                )?;
+            } else {
+                let (ptr_k, drop_k) = box_to_ptr_tracked(
+                    out,
+                    func,
+                    *key,
+                    &kv,
+                    kty,
+                    emitted_types.get(key).map(|s| s.as_str()),
+                    gep_counter,
+                )?;
+                writeln!(
+                    out,
+                    "  call void @iris_map_remove(ptr {}, ptr {})",
+                    val(*map),
+                    ptr_k
+                )?;
+                if drop_k {
+                    writeln!(out, "  call void @iris_drop_box(ptr {})", ptr_k)?;
+                }
+            }
         }
         IrInstr::MapLen { result, map } => {
             writeln!(
@@ -6992,7 +7188,7 @@ fn emit_instr_ir(
                         }
                         Some("ptr") => {
                             // For ptr-typed values (list, str, map, etc.), box and use generic print.
-                            let boxed = box_to_ptr(
+                            let (boxed, did_alloc) = box_to_ptr_tracked(
                                 out,
                                 func,
                                 *operand,
@@ -7002,6 +7198,9 @@ fn emit_instr_ir(
                                 gep_counter,
                             )?;
                             writeln!(out, "  call void @iris_print(ptr {})", boxed)?;
+                            if did_alloc {
+                                writeln!(out, "  call void @iris_drop_box(ptr {})", boxed)?;
+                            }
                         }
                         _ => {
                             writeln!(out, "  call void @iris_print(ptr {})", val(*operand))?;
@@ -7376,7 +7575,7 @@ fn emit_instr_ir(
         } => {
             let vv = val(*value);
             let vty = func.value_type(*value);
-            let ptr_v = box_to_ptr(
+            let (ptr_v, did_alloc) = box_to_ptr_tracked(
                 out,
                 func,
                 *value,
@@ -7392,6 +7591,9 @@ fn emit_instr_ir(
                 val(*list),
                 ptr_v
             )?;
+            if did_alloc {
+                writeln!(out, "  call void @iris_drop_box(ptr {})", ptr_v)?;
+            }
         }
         IrInstr::ListSort { list } => {
             writeln!(out, "  call void @iris_list_sort(ptr {})", val(*list))?;
@@ -7815,6 +8017,11 @@ fn emit_instr_ir(
                 "  store ptr @vt_{}_{}, ptr %tovt{}, align 8",
                 target_trait, concrete_ty, result.0
             )?;
+            writeln!(
+                out,
+                "  call void @iris_register_native_drop(ptr %v{}, ptr @iris_trait_object_drop)",
+                result.0
+            )?;
         }
 
         IrInstr::DynCall {
@@ -7931,7 +8138,7 @@ fn emit_instr_ir(
                         slot, buffer, index
                     )?;
                     let argument_value = val(*argument);
-                    let boxed = box_to_ptr(
+                    let (boxed, did_alloc) = box_to_ptr_tracked(
                         out,
                         func,
                         *argument,
@@ -7940,6 +8147,9 @@ fn emit_instr_ir(
                         emitted_types.get(argument).map(|ty| ty.as_str()),
                         gep_counter,
                     )?;
+                    if !did_alloc {
+                        writeln!(out, "  call void @iris_retain(ptr {})", boxed)?;
+                    }
                     writeln!(out, "  store ptr {}, ptr {}", boxed, slot)?;
                 }
                 buffer
@@ -8096,6 +8306,8 @@ fn emit_instr_ir(
                 arg_strs[2] = format!("ptr {}", boxed);
             }
 
+            let mut temp_boxes: Vec<String> = Vec::new();
+
             if name == "map_entries" && !args.is_empty() {
                 *gep_counter += 1;
                 let boxed = format!("%boxmap{}", gep_counter);
@@ -8106,6 +8318,7 @@ fn emit_instr_ir(
                     val(args[0])
                 )?;
                 arg_strs[0] = format!("ptr {}", boxed);
+                temp_boxes.push(boxed);
             }
 
             // `iris_ffi_call_i64(void* handle, const char* name,
@@ -8221,10 +8434,11 @@ fn emit_instr_ir(
                     }) = inferred_value_type(func, *a, aty).as_ref()
                     {
                         let boxed = box_struct_value(out, sn, sf, &av, gep_counter)?;
+                        temp_boxes.push(boxed.clone());
                         arg_strs.push(format!("ptr {}", boxed));
                         continue;
                     }
-                    let boxed = box_to_ptr(
+                    let (boxed, did_alloc) = box_to_ptr_tracked(
                         out,
                         func,
                         *a,
@@ -8233,6 +8447,9 @@ fn emit_instr_ir(
                         emitted_types.get(a).map(|s| s.as_str()),
                         gep_counter,
                     )?;
+                    if did_alloc {
+                        temp_boxes.push(boxed.clone());
+                    }
                     arg_strs.push(format!("ptr {}", boxed));
                 }
             }
@@ -8259,8 +8476,7 @@ fn emit_instr_ir(
             } else if name == "map_entries" {
                 // `iris_map_entries` returns a *boxed* list, but the IR type is
                 // `list<...>` and every consumer (`list_len`, `list_get`)
-                // expects the raw `IrisList*`. Unbox it, or the first use
-                // dereferences a boxed value and segfaults.
+                // expects the raw `IrisList*`. Unbox it and release the wrapper box.
                 writeln!(
                     out,
                     "  %v{}_boxed = call {} @{}({})",
@@ -8271,7 +8487,7 @@ fn emit_instr_ir(
                 )?;
                 writeln!(
                     out,
-                    "  %v{} = call ptr @iris_unbox_list(ptr %v{}_boxed)",
+                    "  %v{} = call ptr @iris_unbox_pop_ptr(ptr %v{}_boxed, i32 2)",
                     result.0, result.0
                 )?;
             } else if fn_name == "iris_select" {
@@ -8290,6 +8506,9 @@ fn emit_instr_ir(
                     fn_name,
                     arg_strs.join(", ")
                 )?;
+            }
+            for tb in temp_boxes {
+                writeln!(out, "  call void @iris_drop_box(ptr {})", tb)?;
             }
         }
         IrInstr::PushHandler { arms } => {
@@ -8901,22 +9120,8 @@ fn emit_state_builtin(
         .unwrap_or(IrType::Scalar(DType::I64));
     let llvm_ty = llvm_type_complete(&value_ty)?;
     let stored = coerce_to_type(value, &llvm_ty, consts, func, emitted_types, counter, out)?;
-    let tracked = matches!(
-        value_ty,
-        IrType::Str
-            | IrType::List(_)
-            | IrType::Map(_, _)
-            | IrType::Option(_)
-            | IrType::ResultType(_, _)
-            | IrType::Chan(_)
-            | IrType::Atomic(_)
-            | IrType::Mutex(_)
-            | IrType::Grad(_)
-            | IrType::Sparse(_)
-            | IrType::TaskGroup
-    );
     match runtime_rc_kind_for_type(&value_ty) {
-        Some(kind) if tracked => {
+        Some(kind) => {
             *counter += 1;
             let old = format!("%state_old{}", counter);
             writeln!(
@@ -9767,6 +9972,10 @@ fn emit_runtime_declares(out: &mut String) -> Result<(), CodegenError> {
         "declare ptr @iris_map_get(ptr, ptr)",
         "declare i1 @iris_map_contains(ptr, ptr)",
         "declare void @iris_map_remove(ptr, ptr)",
+        "declare void @iris_map_set_str(ptr, ptr, ptr)",
+        "declare ptr @iris_map_get_str(ptr, ptr)",
+        "declare i1 @iris_map_contains_str(ptr, ptr)",
+        "declare void @iris_map_remove_str(ptr, ptr)",
         "declare i64 @iris_map_len(ptr)",
         // Extended collections (Phase 58)
         "declare i1 @iris_list_contains(ptr, ptr)",
@@ -9798,6 +10007,7 @@ fn emit_runtime_declares(out: &mut String) -> Result<(), CodegenError> {
         "declare void @iris_set_alloc_site(i64)",
         "declare void @iris_free_bytes(ptr)",
         "declare void @iris_register_native_drop(ptr, ptr)",
+        "declare void @iris_trait_object_drop(ptr)",
         "declare void @iris_set_argv(i32, ptr)",
         "declare void @iris_sandbox_set_policy(i32, i32, i32)",
         "declare void @iris_sandbox_set_profile(i32, i32, i32, i32, i32, i32)",
@@ -9958,6 +10168,8 @@ fn emit_runtime_declares(out: &mut String) -> Result<(), CodegenError> {
         "declare ptr @iris_box_mutex(ptr)",
         "declare ptr @iris_box_grad(ptr)",
         "declare ptr @iris_box_sparse(ptr)",
+        "declare ptr @iris_box_weak_ref(ptr)",
+        "declare ptr @iris_box_tensor(ptr)",
         // Unboxing helpers (IrisVal* → scalar)
         "declare i64 @iris_unbox_i64(ptr)",
         "declare double @iris_unbox_f64(ptr)",
@@ -9973,7 +10185,10 @@ fn emit_runtime_declares(out: &mut String) -> Result<(), CodegenError> {
         "declare ptr @iris_unbox_mutex(ptr)",
         "declare ptr @iris_unbox_grad(ptr)",
         "declare ptr @iris_unbox_sparse(ptr)",
+        "declare ptr @iris_unbox_weak_ref(ptr)",
+        "declare ptr @iris_unbox_tensor(ptr)",
         "declare ptr @iris_unbox_native_object(ptr)",
+        "declare ptr @iris_unbox_pop_ptr(ptr, i32)",
         // Typed to-string conversions
         "declare ptr @iris_i64_to_str(i64)",
         "declare ptr @iris_i32_to_str(i32)",

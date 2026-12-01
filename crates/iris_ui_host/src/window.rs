@@ -9,13 +9,13 @@ use softbuffer::{Context as SoftContext, Surface as SoftSurface};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
 use winit::window::{CursorIcon, Fullscreen, Icon, Window, WindowAttributes, WindowId};
 
 use crate::accessibility::A11yTreeState;
-use crate::camera::{CameraInfo, CameraManager, SimTargetSpec};
+use crate::camera::{CameraInfo, CameraManager, CameraTelemetry, SimTargetSpec};
 use crate::clipboard;
 use crate::protocol::{
     decode_draw_packet, decode_measure_request, encode_event_record, CursorKind, EventKind,
@@ -30,6 +30,31 @@ pub struct HostMetrics {
     pub logical_height: u32,
     pub scale_milli: u32,
     pub is_open: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcessTelemetry {
+    pub rss_bytes: u64,
+    pub private_bytes: u64,
+    pub cpu_milli_pct: u64,
+    pub elapsed_us: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CpuSampleState {
+    last_wall: Instant,
+    last_cpu_100ns: u64,
+    cpu_milli_pct: u64,
+}
+
+impl Default for CpuSampleState {
+    fn default() -> Self {
+        Self {
+            last_wall: Instant::now(),
+            last_cpu_100ns: 0,
+            cpu_milli_pct: 0,
+        }
+    }
 }
 
 /// All state that belongs to one native window. Window 1 is the primary
@@ -98,6 +123,7 @@ pub struct UiHost {
     cameras: CameraManager,
     native: Option<NativeState>,
     started_at: Instant,
+    cpu_state: CpuSampleState,
     headless_clipboard: String,
     dropped_files: VecDeque<String>,
     last_error: String,
@@ -197,6 +223,10 @@ impl NativeAppHandler {
 }
 
 impl ApplicationHandler<accesskit_winit::Event> for NativeAppHandler {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        event_loop.set_control_flow(ControlFlow::Wait);
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if !self.windows.is_empty() {
             return;
@@ -480,6 +510,7 @@ impl UiHost {
                     cameras: CameraManager::new(),
                     native: None,
                     started_at: Instant::now(),
+                    cpu_state: CpuSampleState::default(),
                     headless_clipboard: String::new(),
                     dropped_files: VecDeque::new(),
                     last_error: String::new(),
@@ -539,6 +570,7 @@ impl UiHost {
                 thread_id: std::thread::current().id(),
             }),
             started_at: Instant::now(),
+            cpu_state: CpuSampleState::default(),
             headless_clipboard: String::new(),
             dropped_files: VecDeque::new(),
             last_error: String::new(),
@@ -951,36 +983,54 @@ impl UiHost {
             if std::thread::current().id() != native.thread_id {
                 return Err("iris_ui_poll_events called from a non-UI thread".to_owned());
             }
-            let wait = if timeout_ms > 0 && self.windows[idx].events.is_empty() {
-                Some(Duration::from_millis(timeout_ms as u64))
+            let deadline = if timeout_ms > 0 && self.windows[idx].events.is_empty() {
+                Some(Instant::now() + Duration::from_millis((timeout_ms as u64).min(100)))
             } else {
-                Some(Duration::from_millis(0))
+                None
             };
-            let status = native.event_loop.pump_app_events(wait, &mut native.app);
-            if matches!(status, PumpStatus::Exit(_)) {
-                for w in self.windows.iter_mut() {
-                    w.is_open = false;
-                }
-            }
-            while let Some(path) = native.app.dropped_files.pop_front() {
-                self.dropped_files.push_back(path);
-            }
-            while let Some(ev) = native.app.pending_events.pop_front() {
-                let wid = if ev.window_id > 0 { ev.window_id } else { 1 };
-                if let Some(i) = self.windows.iter().position(|w| w.id == wid) {
-                    match ev.kind {
-                        EventKind::CloseRequested => self.windows[i].is_open = false,
-                        EventKind::Resized if ev.x >= 1.0 && ev.y >= 1.0 => {
-                            self.windows[i].logical_width = ev.x.round() as u32;
-                            self.windows[i].logical_height = ev.y.round() as u32;
-                        }
-                        EventKind::ScaleChanged if ev.x >= 0.5 => {
-                            self.windows[i].scale = ev.x.clamp(0.5, 4.0);
-                        }
-                        _ => {}
+            loop {
+                let rem = deadline
+                    .map(|dl| dl.saturating_duration_since(Instant::now()))
+                    .unwrap_or(Duration::ZERO);
+                let status = native
+                    .event_loop
+                    .pump_app_events(Some(rem), &mut native.app);
+                if matches!(status, PumpStatus::Exit(_)) {
+                    for w in self.windows.iter_mut() {
+                        w.is_open = false;
                     }
-                    self.windows[i].events.push_back(ev);
                 }
+                while let Some(path) = native.app.dropped_files.pop_front() {
+                    self.dropped_files.push_back(path);
+                }
+                while let Some(ev) = native.app.pending_events.pop_front() {
+                    let wid = if ev.window_id > 0 { ev.window_id } else { 1 };
+                    if let Some(i) = self.windows.iter().position(|w| w.id == wid) {
+                        match ev.kind {
+                            EventKind::CloseRequested => self.windows[i].is_open = false,
+                            EventKind::Resized if ev.x >= 1.0 && ev.y >= 1.0 => {
+                                self.windows[i].logical_width = ev.x.round() as u32;
+                                self.windows[i].logical_height = ev.y.round() as u32;
+                            }
+                            EventKind::ScaleChanged if ev.x >= 0.5 => {
+                                self.windows[i].scale = ev.x.clamp(0.5, 4.0);
+                            }
+                            _ => {}
+                        }
+                        self.windows[i].events.push_back(ev);
+                    }
+                }
+                let Some(dl) = deadline else {
+                    break;
+                };
+                if !self.windows[idx].events.is_empty() || !self.windows[idx].is_open {
+                    break;
+                }
+                let left = dl.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                std::thread::sleep(left.min(Duration::from_millis(2)));
             }
         } else if timeout_ms > 0 && self.windows[idx].events.is_empty() {
             let capped = (timeout_ms as u64).min(50);
@@ -1059,6 +1109,196 @@ impl UiHost {
     pub fn camera_set_sim_target(&self, cam_id: i64, slot: usize, spec: SimTargetSpec) -> bool {
         self.cameras.set_sim_target(cam_id, slot, spec)
     }
+
+    pub fn camera_telemetry(&self, cam_id: i64) -> Option<CameraTelemetry> {
+        self.cameras.telemetry(cam_id)
+    }
+
+    pub fn camera_neural_dets(
+        &self,
+        cam_id: i64,
+        mirror: bool,
+        wait_ms: u64,
+        out_buf: &mut [u8],
+    ) -> Option<usize> {
+        self.cameras.neural_dets(cam_id, mirror, wait_ms, out_buf)
+    }
+
+    pub fn camera_analyze_human_grid(
+        &self,
+        cam_id: i64,
+        grid_w: u32,
+        grid_h: u32,
+        mirror: bool,
+        out_rgba: &mut [u8],
+        out_cues: &mut [u8],
+    ) -> Option<(u64, u64, u64)> {
+        self.cameras
+            .analyze_human_grid(cam_id, grid_w, grid_h, mirror, out_rgba, out_cues)
+    }
+
+    pub fn camera_step_vision(
+        &self,
+        cam_id: i64,
+        packed_cfg: i64,
+        out_rgba: &mut [u8],
+        out_cues: &mut [u8],
+        bg_sal_mask: &mut [u8],
+        meta_tiles: &mut [u8],
+    ) -> Option<crate::camera::VisionStepResult> {
+        self.cameras.step_vision_field(
+            cam_id,
+            packed_cfg,
+            out_rgba,
+            out_cues,
+            bg_sal_mask,
+            meta_tiles,
+        )
+    }
+
+    pub fn process_telemetry(&mut self) -> ProcessTelemetry {
+        let elapsed_us = self.started_at.elapsed().as_micros().min(i64::MAX as u128) as u64;
+        let (rss_bytes, private_bytes, total_cpu_100ns) = sample_os_process_stats();
+        let wall_us = self
+            .cpu_state
+            .last_wall
+            .elapsed()
+            .as_micros()
+            .min(i64::MAX as u128) as u64;
+        if self.cpu_state.last_cpu_100ns == 0 && total_cpu_100ns > 0 {
+            self.cpu_state.last_cpu_100ns = total_cpu_100ns;
+            self.cpu_state.last_wall = Instant::now();
+        } else if wall_us >= 50_000 && total_cpu_100ns >= self.cpu_state.last_cpu_100ns {
+            let cpu_us = (total_cpu_100ns - self.cpu_state.last_cpu_100ns) / 10;
+            let cores = std::thread::available_parallelism()
+                .map(|n| n.get() as u64)
+                .unwrap_or(1)
+                .max(1);
+            let inst_milli = (cpu_us.saturating_mul(100_000)) / (wall_us.saturating_mul(cores));
+            self.cpu_state.cpu_milli_pct = if self.cpu_state.cpu_milli_pct == 0 {
+                inst_milli
+            } else {
+                (self.cpu_state.cpu_milli_pct * 3 + inst_milli) / 4
+            };
+            self.cpu_state.last_cpu_100ns = total_cpu_100ns;
+            self.cpu_state.last_wall = Instant::now();
+        }
+        ProcessTelemetry {
+            rss_bytes,
+            private_bytes,
+            cpu_milli_pct: self.cpu_state.cpu_milli_pct,
+            elapsed_us,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn sample_os_process_stats() -> (u64, u64, u64) {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCountersEx {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_usage: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    impl FileTime {
+        fn to_u64(self) -> u64 {
+            ((self.high as u64) << 32) | (self.low as u64)
+        }
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetProcessTimes(
+            h_process: *mut c_void,
+            lp_creation: *mut FileTime,
+            lp_exit: *mut FileTime,
+            lp_kernel: *mut FileTime,
+            lp_user: *mut FileTime,
+        ) -> i32;
+    }
+
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle to the calling process.
+    let proc_h = unsafe { GetCurrentProcess() };
+    let mut create_t = FileTime::default();
+    let mut exit_t = FileTime::default();
+    let mut kernel_t = FileTime::default();
+    let mut user_t = FileTime::default();
+    let cpu_100ns = unsafe {
+        if GetProcessTimes(
+            proc_h,
+            &mut create_t,
+            &mut exit_t,
+            &mut kernel_t,
+            &mut user_t,
+        ) != 0
+        {
+            kernel_t.to_u64().saturating_add(user_t.to_u64())
+        } else {
+            0
+        }
+    };
+
+    let mut rss = 0u64;
+    let mut priv_bytes = 0u64;
+    // SAFETY: `kernel32.dll` is always loaded in Win32 processes; `K32GetProcessMemoryInfo` has existed since Win7.
+    let k32 = unsafe { GetModuleHandleA(c"kernel32.dll".as_ptr().cast::<u8>()) };
+    if !k32.is_null() {
+        let sym = unsafe { GetProcAddress(k32, c"K32GetProcessMemoryInfo".as_ptr().cast::<u8>()) };
+        if !sym.is_null() {
+            let get_mem: unsafe extern "system" fn(
+                *mut c_void,
+                *mut ProcessMemoryCountersEx,
+                u32,
+            ) -> i32 = unsafe { std::mem::transmute(sym) };
+            let mut counters = ProcessMemoryCountersEx {
+                cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `counters.cb` equals `sizeof(ProcessMemoryCountersEx)`.
+            if unsafe { get_mem(proc_h, &mut counters, counters.cb) } != 0 {
+                rss = counters.working_set_size as u64;
+                priv_bytes = counters.private_usage as u64;
+            }
+        }
+    }
+    (rss, priv_bytes, cpu_100ns)
+}
+
+#[cfg(target_os = "linux")]
+fn sample_os_process_stats() -> (u64, u64, u64) {
+    let rss = std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .map(|pages| pages.saturating_mul(4096))
+        .unwrap_or(0);
+    (rss, rss, 0)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn sample_os_process_stats() -> (u64, u64, u64) {
+    (0, 0, 0)
 }
 
 fn map_cursor_icon(cursor: CursorKind) -> CursorIcon {

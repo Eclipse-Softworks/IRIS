@@ -1,8 +1,6 @@
 import * as vscode from 'vscode';
-import * as child_process from 'child_process';
 import * as fs from 'fs';
-import * as path from 'path';
-import { isWorkspaceBuild, workspaceBuilds } from './irisExe';
+import { isWorkspaceBuild, allWorkspaceBuilds, probeIrisExe } from './irisExe';
 
 let statusBar: vscode.StatusBarItem;
 let cachedVersionInfo: IrisVersionInfo | null = null;
@@ -31,9 +29,13 @@ export function getIrisVersionInfo(executablePathFinder: () => string): IrisVers
     if (cachedVersionInfo) { return cachedVersionInfo; }
     try {
         const exe = executablePathFinder();
-        const out = child_process.execSync(`"${exe}" --version`, { timeout: 5000, encoding: 'utf8' });
+        const probe = probeIrisExe(exe);
+        const out = probe.fullOutput;
+        if (!probe.ok || !out) {
+            return { version: null, gitCommit: null, gitBranch: null, buildDate: null, target: null, rustc: null, fullOutput: null };
+        }
 
-        const versionMatch = out.match(/iris\s+(\d+\.\d+\.\d+)/);
+        const versionMatch = out.match(/iris\s+(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/);
         const commitMatch = out.match(/Git commit:\s*([0-9a-f]{7,40})/);
         const branchMatch = out.match(/Git branch:\s*(\S+)/);
         const dateMatch = out.match(/Build date:\s*(\S+)/);
@@ -104,12 +106,11 @@ function newerWorkspaceBuild(exe: string): string | undefined {
     if (isWorkspaceBuild(exe)) { return undefined; }
     let exeTime: number;
     try { exeTime = fs.statSync(exe).mtimeMs; } catch { return undefined; }
-    for (const folder of vscode.workspace.workspaceFolders ?? []) {
-        for (const build of workspaceBuilds(folder.uri.fsPath)) {
-            try {
-                if (fs.statSync(build).mtimeMs > exeTime) { return build; }
-            } catch { /* not built */ }
-        }
+    for (const build of allWorkspaceBuilds()) {
+        try {
+            const st = fs.statSync(build);
+            if (st.isFile() && st.mtimeMs > exeTime) { return build; }
+        } catch { /* not built */ }
     }
     return undefined;
 }
@@ -130,6 +131,7 @@ export async function showServerMenu(
         { label: '$(debug-restart) Restart Language Server', description: 'Restart the IRIS LSP server' },
         { label: isLspRunning ? '$(debug-stop) Stop Language Server' : '$(play) Start Language Server',
           description: isLspRunning ? 'Stop the IRIS LSP server' : 'Start the IRIS LSP server' },
+        { label: '$(search) Select / Auto-Detect Compiler...', description: 'Choose or auto-detect the iris executable path' },
         { label: '$(output) Show Server Output', description: 'Open the language server output channel' },
         { label: '$(terminal) Open REPL', description: 'Open an interactive IRIS session' },
         { label: '$(check-all) Check Project', description: 'Run static type, borrow, and effect checks across workspace' },
@@ -147,6 +149,8 @@ export async function showServerMenu(
         await actions.stopLsp();
     } else if (pick.label.includes('Start')) {
         await actions.startLsp();
+    } else if (pick.label.includes('Select / Auto-Detect')) {
+        await vscode.commands.executeCommand('iris.selectExecutable');
     } else if (pick.label.includes('Output')) {
         actions.showServerOutput();
     } else if (pick.label.includes('REPL')) {

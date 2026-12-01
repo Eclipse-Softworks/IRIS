@@ -1,6 +1,6 @@
 [package]
 name = "iris_ffi"
-version = "1.0.0-rc3"
+version = "1.1.0-rc3"
 edition = "2021"
 description = "C-ABI shared library for IRIS Evolution Engine (Python, C, C++, Go interop)"
 license = "Apache-2.0"

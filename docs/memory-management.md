@@ -1,131 +1,80 @@
-# Memory Management in IRIS (and How to Keep GUI Programs Lean)
+# Memory Management in IRIS
 
-IRIS uses two tiers of memory reclamation. Long-running programs — especially
-GUIs — must understand both or they will creep upward in memory every frame.
+IRIS guarantees deterministic memory reclamation without garbage-collection pauses or mandatory arena frame pools. Native code manages heap memory through three coordinated layers:
 
-## Tier 1: reference counting for heap values
+1. **Unified 16-Byte Aligned Allocator & Inline Headers** (`src/runtime/iris_runtime.c`, `src/runtime/iris_runtime.h`)
+2. **Uniform `+1` SSA Reference Counting & Cycle Collection** (`src/pass/gc_annotate.rs`, `src/codegen/llvm_ir.rs`, `src/codegen/llvm_orc.rs`)
+3. **Deterministic RAII `Drop` Elaboration & Affine Ownership (`--strict-ownership`)** (`src/lower/`, `src/pass/cfg_borrow_checker.rs`, `src/pass/drop_elaboration.rs`)
 
-Strings, lists, maps, options, results, channels, mutexes, atomics, closures and
-tensors are reference-counted. The compiler inserts `retain` at creation and
-releases each value at its **last use** (see `src/pass/gc_annotate.rs`). This
-makes short-lived temporaries (f-strings, parsed records kept on the stack,
-channel payloads) free promptly without any per-scope bookkeeping.
+---
 
-You normally write nothing for this. It means:
+## 1. Inline `IrisAllocHeader` & 64-Shard Membership Set
 
-* Values that cross a function boundary carry their reference with them.
-  Returning a `list<T>` to a caller transfers ownership; the caller's drop is
-  what frees it.
-* Cycles between heap values are reclaimed by a Bacon–Rajan cycle collector
-  that runs alongside the reference count table.
+Every runtime heap allocation from `xmalloc` / `xcalloc` / `xrealloc` / `iris_alloc_bytes` allocates a 16-byte-aligned `IrisAllocHeader` directly ahead of the user payload pointer:
 
-## Tier 2: frame pools for transient arenas
+- `rc`: Reference count (`rc == 1` on first retain; `immortal == 1` for interned/static string literals so `iris_retain_kind` / `iris_release_kind` return immediately).
+- `kind`: Concrete `IRIS_RC_*` destructor tag:
+  - `IRIS_RC_BOXED` (0) — tagged `IrisVal*` boxes (`tuple`, closure, payload `choice` enum, boxed scalars/wrappers)
+  - `IRIS_RC_STR` (1) — heap `char*` buffers
+  - `IRIS_RC_LIST` (2), `IRIS_RC_MAP` (3), `IRIS_RC_OPTION` (4), `IRIS_RC_RESULT` (5)
+  - `IRIS_RC_CHAN` (6), `IRIS_RC_ATOMIC` (7), `IRIS_RC_MUTEX` (8)
+  - `IRIS_RC_GRAD` (9), `IRIS_RC_SPARSE` (10), `IRIS_RC_TASK_GROUP` (11), `IRIS_RC_WEAK_REF` (12)
+  - `IRIS_RC_NATIVE_OBJECT` (13) — nominal `record`s and `dyn Trait` fat pointers with inline `drop_fn`
+  - `IRIS_RC_TENSOR` (14) — `IrisTensor` handles and buffers (`iris_tensor_free`)
+  - `IRIS_RC_TASK` (15) — `IrisTask` async coroutines (`iris_async_release` / atomic `refs`)
+- `drop_fn`: Optional native destructor stored inline in the header (`iris_trait_object_drop` for `dyn Trait`, `__iris_native_drop_<hash>` for nominal records).
+- `weak_refs`: Singly linked list of weak references invalidated atomically when the target is freed.
 
-Records are native heap allocations (`iris_alloc_bytes`) but **are** tracked by
-the reference-count table as `IRIS_RC_NATIVE_OBJECT`. The compiler registers a
-per-type destructor for each record, and the last release calls that destructor
-and frees the block (`src/runtime/iris_runtime.c`, `rc_deep_free_by_kind`).
-`GcAnnotatePass` does not treat `IrType::Struct` as a compiler-managed heap
-type: a trait object (`dyn Trait`) holds a raw pointer to its wrapped record
-and releasing the wrapper does not release that payload, so automatically
-releasing records at last use would free a record still referenced by a trait
-object in a `list<dyn Trait>`. Records return to main-heap cleanup only through
-the RC table's native-object path and the cycle collector.
+Live heap pointers are tracked in a 64-shard `alloc_shards` open-addressed pointer set (replacing legacy global `ds_slots`, `rc_table`, and `native_drop_slots` hash tables), removing global mutex bottlenecks while safely distinguishing foreign C pointers, static string literals, and list-chunk arena `IrisVal` slots (`IRIS_VFLAG_ARENA` on `IrisVal.vflags`).
 
-Frame pools remain useful as bulk arenas for allocations that are created and
-discarded together within one frame. They are not the only reclamation path:
+---
 
-```iris
-val pool = ui_frame_pool_begin()
-val root = build_screen_tree(state, tree)      // any transient work
-tree = ui_layout(ui_set_root(tree, root), w, h)
-val buf = ui_paint(tree, ui_st, buf)
-val _ = ui_frame_pool_destroy(pool)            // every byte tracked above is freed now
-ui_native_submit(lib, buf)
-```
+## 2. Uniform `+1` SSA Reference Counting (`GcAnnotatePass`)
 
-Rules of thumb:
+`GcAnnotatePass` enforces a uniform `+1` ownership invariant for every heap-typed SSA value:
 
-1. **All transient UI work happens inside `ui_frame_pool_begin` / `ui_frame_pool_destroy`.**
-   Trees, layouts, paints, hit-tests, event folds — anything created fresh per frame.
-2. **Values that must survive the pool are detached onto the main heap while the
-   pool is paused.** See `ui_state_detach`, `clone_snapshot_detached`,
-   `clone_str_detached` in the standard library and in `projects/terra_pulse`.
-3. **The frame loop itself should not rebuild its context record when nothing changed.**
-   Reuse the previous context even though records are reference-counted: a
-   needless rebuild per frame still allocates, retains and releases work that
-   the frame did not need.
-4. **Poll/drain channels and filesystem in the background, not the UI thread, and
-   pool the temporaries the worker creates** (`ui_frame_pool_begin` is legal on
-   worker threads too — see `run_stage1_in_pool`).
-5. Records that form long-lived application state (e.g. `TelemetryGuiState`) are
-   effectively permanent by design. Keep them small; put big payloads in lists
-   of detached clones that are replaced wholesale and re-pooled next frame.
+- **Full type coverage**: tracks `str`, `list<T>`, `map<K, V>`, `option<T>`, `result<T, E>`, `chan<T>`, `atomic<T>`, `mutex<T>`, `grad<T>`, `sparse<T>`, `task_group`, `weak_ref<T>`, nominal `record`s, `dyn Trait`, non-unit `tuple`s, closures (`Fn`), payload `choice` enums, non-scalar fixed arrays, `tensor`, and `task<T>`.
+- **Callee `+1` convention**: IRIS functions retain their heap parameters on entry (exempting `__poll_*` param 0, which borrows the executor's task pointer) and transfer `+1` owned return values to callers. Callers take direct ownership of `+1` results from module calls, `CallClosure`, `DynCall`, `ListPop`, `ChanRecv`, `map_entries`, and async task constructors without double-retaining.
+- **Exact intra-block last-use & critical-edge `Release`**:
+  - Non-escaping values are released immediately after their last instruction use within a block (after any post-instruction `Retain`s on extracted children or struct/trait-object stores).
+  - Mutable local `CellNew` / `CellStore` slots and module `state` globals use retain-before-release swaps and release on function return.
+  - Temporary `IrisVal*` boxes created by `MapSet`/`MapGet`/`MapContains`/`MapRemove` (plus zero-box `iris_map_*_str` string-key fast paths), `ListContains`, `Print`, `json_stringify`, `map_entries`, `ListPop` (`iris_unbox_pop_ptr`), and `ChanRecv` are freed immediately after use.
+  - Conditional/switch branches insert trampoline `Release`/`Retain` edge blocks when a value dies along one arm only.
+- **Bacon–Rajan cycle collection**: uses a dynamically grown `possible_roots` buffer (no fixed overflow cap) and traverses `IrisList`, `IrisMap`, `IrisOption`, `IrisResult`, `IrisClosure`, `IrisEnum` (`IRIS_TAG_ENUM`), `IrisMutex`, `IrisTraitObject`, and native records.
 
-## Verifying you are not leaking
+---
 
-`bring std.async` exposes `gc_get_stats()` as a `map<str, i64>` and
-`gc_collect_sweep()` forces a GC pass. Keys now include the original
-`allocated`, `freed`, `cycles`, `weak_invalidated`, plus raw-allocation
-accounting (`raw_allocs`, `raw_frees`, `raw_bytes_live`, `raw_bytes_peak`),
-frame-pool bytes (`pool_bytes_live`, `pool_bytes_peak`), and per-source-site
-allocation counts under `site:<packed location>`. In a steady-state GUI,
-`freed` should track `allocated` and `raw_bytes_live` should plateau. For
-wall-clock evidence, watch the process working set while idle.
+## 3. Deterministic RAII `Drop` & `--strict-ownership`
 
-`FramePoolScopePass` makes a `ui_frame_pool_begin` compiler-managed: any begin
-still open at a `Return` or `Panic` gets an automatic
-`iris_ui_pool_destroy` inserted before that terminator, so a missing destroy
-on an ordinary exit path is impossible. The interpreter prunes weak-reference
-targets once their last `Weak` is gone and drops finished task handles before
-adding new ones; the native runtime now unlinks a weak ref from its target when
-the weak ref is freed.
+Types implementing `trait Drop` run deterministic destructors at:
+- Lexical `{ ... }` block exit (`exit_drop_scope_with_drops`)
+- Variable reassignment (`var r = ...; r = next` drops old `r` before overwriting)
+- Loop iteration boundaries and early `break` / `continue` exits (`emit_drops_since`)
+- Explicit `return`, `?` propagation, and tail-expression returns
 
-## Native side (iris_ui_host)
+When a value is statically `Moved` across all paths before exit, `CfgBorrowCheckerPass` prunes the `IrInstr::Drop`. When moved conditionally along one CFG branch (`MoveStatus::MaybeMoved`), `CfgBorrowCheckerPass` synthesizes a stack boolean drop-flag (`CellNew`/`CellStore`/`CellLoad`/`CondBr`) so `Drop::drop` runs if and only if ownership was not transferred.
 
-`crates/iris_ui_host` reuses its framebuffer, font system, clip mask and image
-premultiplication scratch across frames, and only re-sends the accessibility
-tree to the platform adapter when the widget tree actually changes. Frames that
-are visually identical cost almost no allocation.
+Pass `--strict-ownership` (or set `IRIS_STRICT_OWNERSHIP=1`) to enforce affine move-by-default semantics on all non-`Copy` types while keeping `Copy` types (`i64`, `f64`, `bool`, unit `()`, tag-only `choice` enums, immutable slices, `copy record` value records, and `Copy` tuples/arrays) implicitly copyable. Pass `IRIS_STRICT_RECORD_OWNERSHIP=1` for record-only strict mode.
 
-## Compile-time ownership checks for records
+Under `--strict-ownership`:
+- **Opt-in bitwise `Copy`**: Plain data records without heap-managed fields or `Drop` destructors can be declared `copy record Point { x: f64, y: f64 }`. Declaring `copy record` on a type with non-`Copy` fields or a `Drop` impl is rejected at compile time with `E0204`.
+- **Shared & mutable borrows (`&T`, `&mut T`)**: Functions and methods (`&self`, `param: &Type`, `&mut Type`) borrow values without moving ownership (`+0` read-only reference). Moving out of a shared `&T` binding or parameter is rejected with `E0507`.
+- **Explicit deep copy (`.clone()`)**: Non-`Copy` values (`str`, `list<T>`, `map<K, V>`, `option<T>`, `result<T, E>`, payload `choice` enums, tuples/arrays, and non-`Drop` records) expose `.clone()` via shared borrow (without moving the receiver). Records with `impl Drop` require an explicit user `clone` method (`E0277` otherwise).
+- **Diagnostics & stdlib isolation**: Move/use-after-move diagnostics (`E0382`) suggest `&var` borrows, `var.clone()`, or `copy record`. Standard library modules (`<stdlib>/*`) remain insulated from breaking existing callers while exporting `copy record` value types and RAII guards (`OwnedUiHost`, `OwnedDrawBuffer`).
 
-`CfgBorrowCheckerPass` tracks moves and loans over the CFG with non-lexical
-lifetimes. Move state is keyed by a place (binding slot plus field/tuple
-projection path), so `move p.a` invalidates only `p.a`: `p.b` stays usable, while
-moving the whole `p` after `p.a` is rejected. Reads of a field are recorded with
-their projection path as well, so a partial move does not poison unrelated
-fields. A whole-binding reassignment restores initialization.
+---
 
-With `IRIS_STRICT_RECORD_OWNERSHIP=1`, by-value record uses become implicit
-moves: passing a record to a parameter of record type, initializing a record
-field from a record binding, and binding a record to a new `val` all transfer
-ownership. The callee's parameter type is the ownership signature — no extra
-annotation is needed — and a later use of the source binding is E0382. This mode
-is opt-in because existing IRIS code commonly passes record-typed values to
-read-only helpers and reuses them. Explicit `move` is checked in both modes.
-Borrow parameters (`&T` / `&mut T`) are not moves; the existing NLL loan checks
-cover their lifetime at the call site.
+## 4. Zero-Cost Stack Promotion & `+0` Borrow Elision
 
-Destructor emission skips a value that has been moved out of its binding, so a
-transfer gives the destructor obligation to the new owner rather than running it
-twice. Fixtures: `tests/test_partial_field_move.iris`,
-`tests/test_record_call_move.iris` (positive) and
-`tests/test_partial_field_move_error.iris`, `tests/test_record_call_move_error.iris`,
-`tests/test_record_binding_move_error.iris` (compile-fail), plus the unit tests
-`test_nll_partial_field_moves_are_independent` and
-`test_raii_explicit_move_drops_new_owner_once`.
+`GcAnnotatePass` and `llvm_ir` apply two static ownership optimizations:
+- **Interprocedural `+0` borrowed parameters**: Non-escaping read-only parameters (and `&T` helpers) elide entry `Retain` and exit `Release`.
+- **Stack `MakeStruct` promotion**: Non-escaping scalar-only `MakeStruct` allocations whose references only flow into field loads or `+0` borrowed calls promote directly to entry-block `alloca` slots, bypassing `@iris_alloc_bytes` and `@iris_register_native_drop`.
 
-## How this differs from Rust
+---
 
-Rust compilers fully staticize ownership: every allocation has a unique owner,
-duplicated freely (clones) or moved, and `Drop` runs deterministically — that is
-how a Rust desktop app can sit near ~300 MB indefinitely. IRIS cannot match
-Rust's static discipline for records yet, so its GUI idiom is:
+## 5. Leak Detection & Frame Pools
 
-* reference counting for heap values (close to `Rc<T>`/`Arc<T>` semantics), and
-* explicit frame pools instead of full borrow-checked move semantics.
-
-The practical discipline above gets the same steady-state behavior Rust apps
-enjoy, as long as every transient lives inside a pool and long-lived state is
-kept shallow.
+- **`gc_stats()`** returns live runtime counters: `raw_bytes_live`, `raw_bytes_peak`, `rc_live`, `tasks_live`, `weak_refs_invalidated`, `cycles_collected`, etc.
+- **`IRIS_LEAK_CHECK=1`** enables full runtime teardown at process exit and reports any remaining live allocations, RC entries, live tasks, and top allocation sites (`exit(0)` on zero leaks, exit `1` on leaks).
+- **`IRIS_SANITIZE_LEAKS=1`** enables LSan leak detection when running binaries compiled with `-fsanitize=address`.
+- **`ui_frame_pool_*`**: Remains available as an optional scratch-arena optimization for UI workloads, though no longer required to avoid memory leaks.

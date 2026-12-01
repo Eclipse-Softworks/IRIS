@@ -1,5 +1,5 @@
 {
-  "version": "1.0.0-rc3",
+  "version": "1.1.0-rc3",
   "entries": [
     {
       "path": "projects/learning_scheduler/main.iris",
@@ -1141,6 +1141,21 @@
     },
     {
       "path": "projects/target_takedown/vision.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/target_takedown/async_diag.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/target_takedown/eval.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/target_takedown/host_bridge.iris",
       "mode": "module",
       "expected": ""
     },

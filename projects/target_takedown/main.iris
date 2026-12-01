@@ -1,26 +1,39 @@
-// IRIS Aegis-Vision Target Takedown Simulator
-// Live laptop camera capture (with synthetic tactical sensor fallback),
-// real-time CV motion/salience tracking, lead prediction, and simulated takedown HUD.
+// IRIS Aegis-Vision Target Takedown & Live Person Tracker
+// Live webcam capture (defaulting to Person mode) with synthetic human/drone fallback,
+// bounded FrameQueue, TaskSupervisor, RegistryAudit, idempotent EventBus, and 5-metric Eval view.
 
+bring std.time
 bring std.ui
+bring "host_bridge.iris"
+bring "async_diag.iris"
 bring "vision.iris"
 bring "hud.iris"
+bring "eval.iris"
 
 record CliOpts {
     force_sim: bool = false,
+    sim_humans: bool = false,
     headless: bool = false,
     probe_camera: bool = false,
+    eval_mode: bool = false,
+    eval_live: bool = false,
+    cam_index: i64 = 0,
+    has_cam_arg: bool = false,
     snap_path: str = "",
 }
 
-record TakedownModel {
+copy record TakedownModel {
     theme_idx: i64 = 0,
     tint_mode: i64 = 0,
-    detect_idx: i64 = 2,
+    detect_idx: i64 = 0,
+    aim_zone_idx: i64 = 0,
+    panel_tab: i64 = 0,
+    sim_humans: bool = false,
     mirror: bool = true,
-    auto_engage: bool = true,
+    auto_engage: bool = false,
     show_heatmap: bool = false,
     show_lead: bool = true,
+    show_skeleton: bool = true,
     sensitivity: f64 = 68.0,
     lock_speed: f64 = 110.0,
     frame_idx: i64 = 0,
@@ -29,16 +42,27 @@ record TakedownModel {
 record AppState {
     model: TakedownModel = TakedownModel {},
     ws: VisionWorkspace = VisionWorkspace {},
-    tracks: list<TrackedTarget> = list(),
+    tracker: TrackerState = TrackerState {},
     bogeys: list<SimBogey> = list(),
-    stats: VisionStats = VisionStats {},
+    fq: FrameQueue,
+    supervisor: TaskSupervisor = TaskSupervisor {},
+    bus: EventBus = EventBus {},
+    audit: RegistryAudit = RegistryAudit {},
+    proc_tel: ProcessTelemetry = ProcessTelemetry {},
+    eval_summary: EvalSummary = EvalSummary {},
+    has_eval: bool = false,
     energy_xs: list<f64> = list(),
     energy_ys: list<f64> = list(),
     cam_id: i64 = 0,
+    cam_index: i64 = 0,
     is_live: bool = false,
     device_name: str = "IRIS Sim Sensor",
     last_clock: f64 = 0.0,
     last_cam_seq: i64 = -1,
+    last_nn_seq: i64 = -1,
+    nn_status: i64 = 0,
+    nn_infer_ms: f64 = 0.0,
+    latency_ms: f64 = 0.0,
     fps_smooth: f64 = 60.0,
     vp_x: f64 = 0.0,
     vp_y: f64 = 0.0,
@@ -46,18 +70,87 @@ record AppState {
     vp_h: f64 = 0.0,
 }
 
-def parse_cli(argv: list<str>) -> CliOpts {
+def app_with_feed(
+    app: AppState,
+    model: TakedownModel,
+    ws: VisionWorkspace,
+    tracker: TrackerState,
+    bogeys: list<SimBogey>,
+) -> AppState effect alloc {
+    return AppState {
+        model: model,
+        ws: ws,
+        tracker: tracker,
+        bogeys: bogeys,
+        fq: app.fq,
+        supervisor: app.supervisor,
+        bus: app.bus,
+        audit: app.audit,
+        proc_tel: app.proc_tel,
+        eval_summary: app.eval_summary,
+        has_eval: app.has_eval,
+        energy_xs: app.energy_xs,
+        energy_ys: app.energy_ys,
+        cam_id: app.cam_id,
+        cam_index: app.cam_index,
+        is_live: app.is_live,
+        device_name: app.device_name,
+        last_clock: app.last_clock,
+        last_cam_seq: -1,
+        last_nn_seq: -1,
+        nn_status: app.nn_status,
+        nn_infer_ms: app.nn_infer_ms,
+        latency_ms: app.latency_ms,
+        fps_smooth: app.fps_smooth,
+        vp_x: app.vp_x,
+        vp_y: app.vp_y,
+        vp_w: app.vp_w,
+        vp_h: app.vp_h,
+    }
+}
+
+def parse_uint(s: str) -> i64 {
+    var acc = 0
+    for k in 0..len(s) {
+        val b = s.index(k)
+        if b >= 48 && b <= 57 {
+            acc = acc * 10 + (b - 48)
+        }
+    }
+    return acc
+}
+
+def parse_cli(argv: list<str>) -> CliOpts effect alloc {
     var force_sim = false
+    var sim_humans = false
     var headless = false
     var probe_camera = false
+    var eval_mode = false
+    var eval_live = false
+    var cam_index = 0
+    var has_cam_arg = false
     var snap = ""
     var i = 1
     while i < list_len(argv) {
         val a = list_get(argv, i)
         if a == "--sim" {
             force_sim = true
+        } else if a == "--sim-humans" {
+            force_sim = true
+            sim_humans = true
         } else if a == "--probe-camera" {
             probe_camera = true
+        } else if a == "--eval" {
+            eval_mode = true
+        } else if a == "--eval-live" {
+            eval_mode = true
+            eval_live = true
+        } else if a == "--camera" {
+            if i + 1 < list_len(argv) {
+                cam_index = parse_uint(list_get(argv, i + 1))
+                has_cam_arg = true
+                i = i + 1
+            }
         } else if a == "--headless-snapshot" {
             headless = true
             snap = if i + 1 < list_len(argv) {
@@ -73,8 +166,13 @@ def parse_cli(argv: list<str>) -> CliOpts {
     }
     return CliOpts {
         force_sim: force_sim,
+        sim_humans: sim_humans,
         headless: headless,
         probe_camera: probe_camera,
+        eval_mode: eval_mode,
+        eval_live: eval_live,
+        cam_index: cam_index,
+        has_cam_arg: has_cam_arg,
         snap_path: snap,
     }
 }
@@ -95,12 +193,33 @@ def pick_theme(idx: i64) -> UiTheme {
 
 def mode_from_idx(idx: i64) -> DetectMode {
     if idx == 0 {
-        return DetectMode.Motion
+        return DetectMode.Person
     }
     if idx == 1 {
+        return DetectMode.Motion
+    }
+    if idx == 2 {
         return DetectMode.SalientColor
     }
     return DetectMode.Hybrid
+}
+
+def aim_zone_from_idx(idx: i64) -> AimZone {
+    if idx == 1 {
+        return AimZone.Head
+    }
+    if idx == 2 {
+        return AimZone.CenterMass
+    }
+    return AimZone.VitalAuto
+}
+
+def is_neural_mode(mode: DetectMode) -> bool {
+    return when mode {
+        DetectMode.Person => true,
+        DetectMode.Hybrid => true,
+        _ => false,
+    }
 }
 
 def tint_name(mode: i64) -> str {
@@ -116,20 +235,32 @@ def tint_name(mode: i64) -> str {
     return "RGB"
 }
 
-def track_row_text(t: TrackedTarget, primary_id: i64) -> str {
-    val star = if t.id == primary_id { "* " } else { "  " }
-    val st = when t.status {
-        TargetStatus.Acquired => "ACQ",
-        TargetStatus.Tracking => "TRK",
-        TargetStatus.Locked => "LOCK",
-        TargetStatus.Engaging => "ENG",
-        TargetStatus.Neutralized => "KILL",
-    }
-    val pct = to_str((t.lock_progress * 100.0) to i64)
-    return star + "TGT-0" + to_str(t.id) + "  " + st + "  Lock " + pct + "%"
+def fmt_f1(v: f64) -> str effect alloc {
+    val s = (v * 10.0 + 0.5) to i64
+    return to_str(s / 10) + "." + to_str(s % 10)
 }
 
-def build_header(tree: UiTree, app: AppState) -> i64 effect alloc {
+def track_row_text(t: &TrackedTarget, primary_id: i64) -> str effect alloc {
+    val star = if t.id == primary_id { "* " } else { "  " }
+    val kind = if t.is_human { "HUM-0" } else { "TGT-0" }
+    val st = if t.occluded {
+        "OCCL"
+    } else if t.reid_count > 0 {
+        "REID"
+    } else {
+        when t.status {
+            TargetStatus.Acquired => "ACQ",
+            TargetStatus.Tracking => "TRK",
+            TargetStatus.Locked => "LOCK",
+            TargetStatus.Engaging => "ENG",
+            TargetStatus.Neutralized => "KILL",
+        }
+    }
+    val pct = to_str((t.lock_progress * 100.0) to i64)
+    return star + kind + to_str(t.id) + " " + st + " " + pct + "%"
+}
+
+def build_header(tree: UiTree, app: &AppState) -> i64 effect alloc {
     val src_label = if app.is_live { "LIVE CAMERA" } else { "SIM SENSOR" }
     val src_tone = if app.is_live { UiTone.Accent } else { UiTone.Secondary }
     val switch_txt = if app.is_live { "Switch to Sim" } else { "Connect Webcam" }
@@ -151,19 +282,24 @@ def build_header(tree: UiTree, app: AppState) -> i64 effect alloc {
                 UiTone.Primary,
                 "toggle_feed",
             ),
+            ui_button_tone(
+                tree,
+                "cam_idx_btn",
+                "Cam #" + to_str(app.cam_index),
+                "cycle_cam",
+                UiTone.Secondary,
+            ),
             ui_button_tone(tree, "theme_btn", "Theme", "cycle_theme", UiTone.Neutral),
         ),
     )
 }
 
-def build_stats_strip(tree: UiTree, app: AppState, vw: f64) -> i64 effect alloc {
+def build_stats_strip(tree: UiTree, app: &AppState, vw: f64) -> i64 effect alloc {
     val cols = ui_responsive_cols(vw * 0.68, 2, 4, 4)
-    val prim_txt = if app.stats.primary_id > 0 {
-        "TGT-0" + to_str(app.stats.primary_id)
-    } else {
-        "SCAN"
-    }
-    val eng_pct = to_str((app.stats.motion_energy * 100.0) to i64) + "%"
+    val st = app.tracker.stats
+    val prim_txt = if st.primary_id > 0 { "ID-0" + to_str(st.primary_id) } else { "SCAN" }
+    val eng_pct = to_str((st.motion_energy * 100.0) to i64) + "%"
+    val rss_s = fmt_f1(to_f64(app.proc_tel.rss_bytes) / 1048576.0)
     return ui_grid(
         tree,
         "stat_grid",
@@ -174,9 +310,12 @@ def build_stats_strip(tree: UiTree, app: AppState, vw: f64) -> i64 effect alloc 
                 tree,
                 "st_trk",
                 StatSpec {
-                    title: "Active Tracks",
-                    value: to_str(app.stats.active_count),
-                    delta: "Max 6",
+                    title: "Tracks / Humans",
+                    value: to_str(st.active_count) + " / " + to_str(st.human_count),
+                    delta: "Occl:"
+                        + to_str(st.occlusion_recoveries)
+                        + " ReID:"
+                        + to_str(st.reid_recoveries),
                     positive: true,
                     icon: UiIcon.Activity,
                     tone: UiTone.Primary,
@@ -188,7 +327,7 @@ def build_stats_strip(tree: UiTree, app: AppState, vw: f64) -> i64 effect alloc 
                 StatSpec {
                     title: "Primary Target",
                     value: prim_txt,
-                    delta: "Lock",
+                    delta: "Drift " + fmt_f1(st.drift_px_ema) + "px",
                     positive: true,
                     icon: UiIcon.Compass,
                     tone: UiTone.Accent,
@@ -196,25 +335,25 @@ def build_stats_strip(tree: UiTree, app: AppState, vw: f64) -> i64 effect alloc 
             ),
             ui_stat_card(
                 tree,
-                "st_kill",
+                "st_lat",
                 StatSpec {
-                    title: "Neutralized",
-                    value: to_str(app.stats.neutralized_total),
-                    delta: "Shots: " + to_str(app.stats.shots_fired),
-                    positive: true,
-                    icon: UiIcon.CheckCircle,
+                    title: "Track Latency",
+                    value: fmt_f1(app.latency_ms) + " ms",
+                    delta: "Kills: " + to_str(st.neutralized_total),
+                    positive: app.latency_ms < 45.0,
+                    icon: UiIcon.Bolt,
                     tone: UiTone.Secondary,
                 },
             ),
             ui_stat_card(
                 tree,
-                "st_energy",
+                "st_res",
                 StatSpec {
-                    title: "Scene Energy",
+                    title: "Scene / RAM",
                     value: eng_pct,
-                    delta: to_str((app.fps_smooth + 0.5) to i64) + " FPS · CV",
+                    delta: to_str((app.fps_smooth + 0.5) to i64) + " FPS · " + rss_s + "MB",
                     positive: true,
-                    icon: UiIcon.Bolt,
+                    icon: UiIcon.CheckCircle,
                     tone: UiTone.Accent,
                 },
             ),
@@ -222,28 +361,33 @@ def build_stats_strip(tree: UiTree, app: AppState, vw: f64) -> i64 effect alloc 
     )
 }
 
-def build_left_pane(tree: UiTree, app: AppState, vw: f64) -> i64 effect alloc {
+def build_left_pane(tree: UiTree, app: &AppState, vw: f64) -> i64 effect alloc {
     val vp_card = ui_card(
         tree,
         "cam_viewport",
         UiStyle { min_w: 520.0, min_h: 360.0, flex: 1.0, radius: 12.0, border_width: 1.5 },
         list(),
     )
-    val strip = build_stats_strip(tree, app, vw)
-    return ui_col(tree, "left_pane", UiStyle { gap: 10.0, flex: 1.0 }, list(vp_card, strip))
+    return ui_col(
+        tree,
+        "left_pane",
+        UiStyle { gap: 10.0, flex: 1.0 },
+        list(vp_card, build_stats_strip(tree, app, vw)),
+    )
 }
 
-def build_roster_list(tree: UiTree, app: AppState) -> i64 effect alloc {
+def build_roster_list(tree: UiTree, app: &AppState) -> i64 effect alloc {
     val rows: list<i64> = list()
-    val lim = if list_len(app.tracks) < 4 { list_len(app.tracks) } else { 4 }
+    val total_trks = list_len(app.tracker.tracks)
+    val lim = if total_trks < 4 { total_trks } else { 4 }
     for i in 0..lim {
-        val t = list_get(app.tracks, i)
-        val txt = track_row_text(t, app.stats.primary_id)
+        val trk_row = list_get(app.tracker.tracks, i)
+        val txt = track_row_text(&trk_row, app.tracker.stats.primary_id)
         list_push(
             rows,
             ui_label(
                 tree,
-                "trk_" + to_str(t.id),
+                "trk_slot_" + to_str(i),
                 txt,
                 UiStyle { font_size: 12.0, monospace: true },
             ),
@@ -258,24 +402,8 @@ def build_roster_list(tree: UiTree, app: AppState) -> i64 effect alloc {
     return ui_col(tree, "roster_col", UiStyle { gap: 4.0 }, rows)
 }
 
-def build_control_pane(tree: UiTree, app: AppState) -> i64 effect alloc {
+def build_controls_body(tree: UiTree, app: &AppState) -> list<i64> effect alloc {
     val m = app.model
-    val tint_seg = ui_segmented(
-        tree,
-        "tint_seg",
-        list("RGB", "NVG", "FLIR", "SLATE"),
-        m.tint_mode,
-        UiTone.Accent,
-        "tint_change",
-    )
-    val det_tabs = ui_tabs(
-        tree,
-        "det_tabs",
-        list("Motion", "Color", "Hybrid"),
-        m.detect_idx,
-        UiTone.Primary,
-        "det_change",
-    )
     val action_row = ui_row(
         tree,
         "engage_row",
@@ -304,37 +432,156 @@ def build_control_pane(tree: UiTree, app: AppState) -> i64 effect alloc {
         "energy_spark",
         ChartSeries {
             label: "Motion",
-            xs: app.energy_xs,
-            ys: app.energy_ys,
+            xs: app.energy_xs.clone(),
+            ys: app.energy_ys.clone(),
             tone: UiTone.Accent,
             fill: true,
         },
-        UiStyle { min_h: 62.0 },
+        UiStyle { min_h: 56.0 },
     )
-    return ui_card(
-        tree,
-        "ctrl_card",
-        UiStyle { padding: 14.0, gap: 8.0 },
-        list(
-            ui_heading(tree, "ctl_h", "Fire Control & CV", UiTone.Accent),
-            tint_seg,
-            det_tabs,
-            action_row,
-            ui_divider(tree, "Targeting"),
-            ui_toggle(tree, "auto_tog", "Auto-Takedown on Lock", m.auto_engage, UiTone.Accent),
-            ui_toggle(tree, "mir_tog", "Mirror Camera Horizontally", m.mirror, UiTone.Primary),
-            ui_toggle(tree, "heat_tog", "Salience Heatmap", m.show_heatmap, UiTone.Secondary),
-            ui_toggle(tree, "lead_tog", "Predictive Lead Pip", m.show_lead, UiTone.Accent),
-            ui_slider(tree, "sens_sl", "CV Sensitivity", m.sensitivity, 100.0),
-            ui_slider(tree, "lock_sl", "Lock Acquisition Speed", m.lock_speed, 200.0),
-            ui_divider(tree, "Tracks & Energy"),
-            build_roster_list(tree, app),
-            chart,
+    return list(
+        ui_segmented(
+            tree,
+            "tint_seg",
+            list("RGB", "NVG", "FLIR", "SLATE"),
+            m.tint_mode,
+            UiTone.Accent,
+            "tint_change",
         ),
+        ui_tabs(
+            tree,
+            "det_tabs",
+            list("Person", "Motion", "Color", "Hybrid"),
+            m.detect_idx,
+            UiTone.Primary,
+            "det_change",
+        ),
+        ui_segmented(
+            tree,
+            "aim_seg",
+            list("Auto Vital", "Headshot", "Chest COM"),
+            m.aim_zone_idx,
+            UiTone.Accent,
+            "aim_change",
+        ),
+        action_row,
+        ui_divider(tree, "Targeting"),
+        ui_toggle(tree, "auto_tog", "Auto-Takedown on Lock", m.auto_engage, UiTone.Accent),
+        ui_toggle(tree, "mir_tog", "Mirror Camera Horizontally", m.mirror, UiTone.Primary),
+        ui_toggle(tree, "skel_tog", "Neural Pose Skeleton", m.show_skeleton, UiTone.Primary),
+        ui_toggle(tree, "heat_tog", "Salience Heatmap", m.show_heatmap, UiTone.Secondary),
+        ui_toggle(tree, "lead_tog", "Predictive Lead Pip", m.show_lead, UiTone.Accent),
+        ui_toggle(tree, "simh_tog", "Sim Human Actors", m.sim_humans, UiTone.Primary),
+        ui_slider(tree, "sens_sl", "CV Sensitivity", m.sensitivity, 100.0),
+        ui_slider(tree, "lock_sl", "Lock Speed", m.lock_speed, 200.0),
+        ui_divider(tree, "Tracks & Energy"),
+        build_roster_list(tree, app),
+        chart,
     )
 }
 
-def build_studio_root(tree: UiTree, _st: UiState, app: AppState, vw: f64) -> i64 effect alloc {
+def eval_line(tree: UiTree, key: str, txt: str) -> i64 effect alloc {
+    return ui_label(tree, key, txt, UiStyle { font_size: 12.0, monospace: true })
+}
+
+def build_eval_body(tree: UiTree, app: &AppState) -> list<i64> effect alloc {
+    val st = app.tracker.stats
+    val rss_mb = fmt_f1(to_f64(app.proc_tel.rss_bytes) / 1048576.0)
+    val cpu_s = fmt_f1(to_f64(app.proc_tel.cpu_milli_pct) / 1000.0)
+    val m1 = "1. Occl Recoveries: "
+        + to_str(st.occlusion_recoveries)
+        + " (sw="
+        + to_str(st.id_switches)
+        + ")"
+    val m2 = "2. Re-ID Recoveries: "
+        + to_str(st.reid_recoveries)
+        + " (gal="
+        + to_str(app.audit.reid_gallery_len)
+        + "/16)"
+    val m3 = "3. Drift RMSE: " + fmt_f1(st.drift_px_ema) + "px | IoU: " + fmt_f1(st.iou_ema)
+    val m4 = "4. Capture->Track Latency: " + fmt_f1(app.latency_ms) + " ms"
+    val m5 = "5. Resource Usage: RSS " + rss_mb + " MB | CPU " + cpu_s + "%"
+    val a1 = "A1. Frame Queue: "
+        + to_str(app.fq.queue_depth)
+        + "/"
+        + to_str(MAX_FRAME_QUEUE)
+        + " ("
+        + fmt_f1(app.fq.consumer_ratio * 100.0)
+        + "%)"
+    val a2 = "A2. Tasks: live="
+        + to_str(app.supervisor.in_flight_count)
+        + " rel="
+        + to_str(app.supervisor.released_total)
+        + " can="
+        + to_str(app.supervisor.cancelled_total)
+    val a3 = "A3. Registry: act="
+        + to_str(app.audit.active_tracks)
+        + " tr="
+        + to_str(app.audit.max_trail_len)
+        + " pr="
+        + to_str(app.audit.pruned_tracks_total)
+    val a4 = "A4. Event Bus: subs="
+        + to_str(list_len(app.bus.subscribers))
+        + " dedup="
+        + to_str(app.bus.deduped_upserts)
+    val bench = if app.has_eval {
+        "Bench: Occl "
+            + fmt_f1(app.eval_summary.occl_retained_pct)
+            + "% | ReID "
+            + fmt_f1(app.eval_summary.reid_recovered_pct)
+            + "% | RMSE "
+            + fmt_f1(app.eval_summary.drift_rmse_px)
+            + "px"
+    } else {
+        "Click Run 5-Metric Eval for 300-frame benchmark"
+    }
+    return list(
+        ui_icon_button(
+            tree,
+            "eval_btn",
+            UiIcon.Activity,
+            "Run 5-Metric Eval",
+            UiTone.Accent,
+            "run_eval_cmd",
+        ),
+        ui_divider(tree, "5 Evaluation Metrics"),
+        eval_line(tree, "ev_m1", m1),
+        eval_line(tree, "ev_m2", m2),
+        eval_line(tree, "ev_m3", m3),
+        eval_line(tree, "ev_m4", m4),
+        eval_line(tree, "ev_m5", m5),
+        ui_divider(tree, "4 Async Pipeline Audits"),
+        eval_line(tree, "ev_a1", a1),
+        eval_line(tree, "ev_a2", a2),
+        eval_line(tree, "ev_a3", a3),
+        eval_line(tree, "ev_a4", a4),
+        ui_divider(tree, "Benchmark Result"),
+        eval_line(tree, "ev_bench", bench),
+    )
+}
+
+def build_control_pane(tree: UiTree, app: &AppState) -> i64 effect alloc {
+    val panel_seg = ui_segmented(
+        tree,
+        "panel_seg",
+        list("Controls", "Aegis Eval"),
+        app.model.panel_tab,
+        UiTone.Primary,
+        "panel_change",
+    )
+    val body = if app.model.panel_tab == 1 {
+        build_eval_body(tree, app)
+    } else {
+        build_controls_body(tree, app)
+    }
+    val items: list<
+        i64
+    > = list(ui_heading(tree, "ctl_h", "Fire Control & CV", UiTone.Accent), panel_seg)
+    for i in 0..list_len(body) { list_push(items, list_get(body, i)) }
+    return ui_card(tree, "ctrl_card", UiStyle { padding: 14.0, gap: 7.0 }, items)
+}
+
+def build_studio_root(tree: UiTree, _st: UiState, app: &AppState, vw: f64) -> i64 effect alloc {
     val hdr = build_header(tree, app)
     val left = build_left_pane(tree, app, vw)
     val right = build_control_pane(tree, app)
@@ -365,107 +612,230 @@ def push_energy_sample(
     return (nx, ny)
 }
 
-def step_vision_frame(lib: NativeUiLib, app: AppState, dt: f64) -> AppState effect ffi, alloc {
-    var bogeys = app.bogeys
-    if !app.is_live && app.cam_id > 0 {
-        bogeys = step_and_sync_bogeys(lib, app.cam_id, bogeys, dt)
+def tracker_with_energy(st: TrackerState, energy: f64) -> TrackerState {
+    val vs = st.stats
+    return TrackerState {
+        tracks: st.tracks,
+        tentative: st.tentative,
+        reid_gallery: st.reid_gallery,
+        stats: VisionStats {
+            active_count: vs.active_count,
+            human_count: vs.human_count,
+            primary_id: vs.primary_id,
+            next_track_id: vs.next_track_id,
+            neutralized_total: vs.neutralized_total,
+            shots_fired: vs.shots_fired,
+            motion_energy: energy,
+            hit_flash_hud: vs.hit_flash_hud,
+            occlusion_recoveries: vs.occlusion_recoveries,
+            reid_recoveries: vs.reid_recoveries,
+            id_switches: vs.id_switches,
+            pruned_tracks_total: vs.pruned_tracks_total,
+            evicted_reid_total: vs.evicted_reid_total,
+            drift_px_ema: vs.drift_px_ema,
+            iou_ema: vs.iou_ema,
+        },
+        clock_s: st.clock_s,
     }
+}
+
+def tracker_with_primary(st: TrackerState, tid: i64, tracks: list<TrackedTarget>) -> TrackerState {
+    val vs = st.stats
+    return TrackerState {
+        tracks: tracks,
+        tentative: st.tentative,
+        reid_gallery: st.reid_gallery,
+        stats: VisionStats {
+            active_count: vs.active_count,
+            human_count: vs.human_count,
+            primary_id: tid,
+            next_track_id: vs.next_track_id,
+            neutralized_total: vs.neutralized_total,
+            shots_fired: vs.shots_fired,
+            motion_energy: vs.motion_energy,
+            hit_flash_hud: vs.hit_flash_hud,
+            occlusion_recoveries: vs.occlusion_recoveries,
+            reid_recoveries: vs.reid_recoveries,
+            id_switches: vs.id_switches,
+            pruned_tracks_total: vs.pruned_tracks_total,
+            evicted_reid_total: vs.evicted_reid_total,
+            drift_px_ema: vs.drift_px_ema,
+            iou_ema: vs.iou_ema,
+        },
+        clock_s: st.clock_s,
+    }
+}
+
+def step_vision_frame(
+    lib: NativeUiLib,
+    app: AppState,
+    dt: f64,
+    now_clock: f64,
+    fps_smooth: f64,
+) -> AppState effect ffi, time, alloc {
+    val step_t0 = ui_native_clock_secs(lib)
+    var bogeys = if !app.is_live && app.cam_id > 0 {
+        step_and_sync_bogeys(lib, app.cam_id, app.bogeys, dt)
+    } else {
+        app.bogeys
+    }
+    var bus = event_bus_subscribe(app.bus, "hud_overlay")
+    bus = event_bus_subscribe(bus, "telemetry_panel")
     var ws = app.ws
-    var energy = app.stats.motion_energy
-    var tracks = app.tracks
-    var stats = app.stats
+    var tracker = app.tracker
+    var fq = app.fq
+    var sup = app.supervisor
     var ex = app.energy_xs
     var ey = app.energy_ys
     var next_cam_seq = app.last_cam_seq
+    var next_nn_seq = app.last_nn_seq
+    var nn_st = app.nn_status
+    var nn_ms = app.nn_infer_ms
+    var lat_ms = app.latency_ms
     val cfg = VisionConfig {
         mode: mode_from_idx(app.model.detect_idx),
+        aim_zone: aim_zone_from_idx(app.model.aim_zone_idx),
         sensitivity: app.model.sensitivity / 100.0,
         lock_speed: app.model.lock_speed / 100.0,
         auto_engage: app.model.auto_engage,
+        mirror: app.model.mirror,
         dt: dt,
     }
     val next_idx = app.model.frame_idx + 1
-
-    var need_full_cv = true
-    if app.is_live && app.cam_id > 0 {
-        val cur_seq = ui_native_camera_info(lib, app.cam_id).seq
-        if cur_seq > 0 && cur_seq == app.last_cam_seq {
-            need_full_cv = false
-            val (tr2, st2) = coast_tracker(tracks, stats, cfg)
-            tracks = tr2
-            stats = st2
-        }
+    val ctel = if app.cam_id > 0 {
+        host_camera_telemetry(lib, app.cam_id)
+    } else {
+        CameraTelemetry {}
     }
-
-    if need_full_cv {
-        val samp = if app.cam_id > 0 {
-            ui_native_camera_sample_grid(
-                lib,
-                app.cam_id,
-                GRID_W,
-                GRID_H,
-                app.model.mirror,
-                ws.grid_cell,
-            )
-        } else {
-            -1
-        }
-        if samp >= 0 {
-            next_cam_seq = samp
-            val (ws2, e2) = update_salience_field(ws, mode_from_idx(app.model.detect_idx))
+    fq = frame_queue_ingest(fq, ctel.seq, ctel.overwritten_frames)
+    val (fq2, tok_opt) = frame_queue_consume(fq)
+    fq = fq2
+    val has_new = when tok_opt {
+        some(_) => true,
+        none => !app.is_live,
+    }
+    val try_nn = app.is_live && is_neural_mode(cfg.mode) && app.cam_id > 0
+    val nn_meta = if try_nn {
+        host_camera_neural_dets(lib, app.cam_id, cfg.mirror, 0, ws.nn_cell)
+    } else {
+        NeuralStepMeta {}
+    }
+    nn_st = nn_meta.status
+    if try_nn && nn_st == 1 {
+        var step_cap_us = 0
+        if has_new {
+            val (ws2, meta) = step_vision_workspace(lib, app.cam_id, ws, cfg, tracker.tracks)
             ws = ws2
-            energy = e2
-            val raw_dets = extract_detections(ws, app.model.sensitivity / 100.0)
+            if meta.seq >= 0 {
+                next_cam_seq = meta.seq
+                step_cap_us = meta.capture_age_us
+                tracker = tracker_with_energy(tracker, meta.energy)
+            }
+        }
+        if nn_meta.frame_seq > 0 && nn_meta.frame_seq != next_nn_seq {
+            next_nn_seq = nn_meta.frame_seq
+            nn_ms = to_f64(nn_meta.infer_us) / 1000.0
+            val dets = extract_neural_detections(ws, cfg)
+            val step_in = TrackerStepOut {
+                state: tracker,
+                bogeys: bogeys,
+                supervisor: sup,
+                bus: bus,
+            }
+            val step_out = step_tracker(step_in, dets, cfg)
+            tracker = step_out.state
+            bogeys = step_out.bogeys
+            sup = step_out.supervisor
+            bus = step_out.bus
+            val step_us = ((ui_native_clock_secs(lib) - step_t0) * 1000000.0) to i64
+            val eff_us = step_cap_us + step_us + nn_meta.infer_us
+            lat_ms = lat_ms * 0.70 + (to_f64(eff_us) / 1000.0) * 0.30
+        } else {
+            tracker = coast_tracker(tracker, cfg)
+        }
+        val (nx, ny) = push_energy_sample(ex, ey, next_idx, tracker.stats.motion_energy)
+        ex = nx
+        ey = ny
+    } else if app.cam_id > 0 && has_new {
+        val (ws2, meta) = step_vision_workspace(lib, app.cam_id, ws, cfg, tracker.tracks)
+        ws = ws2
+        if meta.seq >= 0 {
+            next_cam_seq = meta.seq
+            val raw_dets = extract_detections(ws, cfg.mode, cfg.sensitivity)
             val dets = if app.is_live {
                 raw_dets
             } else {
-                attach_sim_slots(raw_dets, bogeys, app.model.mirror)
+                attach_sim_slots(raw_dets, bogeys, cfg.mirror)
             }
-            val base_stats = VisionStats {
-                active_count: stats.active_count,
-                primary_id: stats.primary_id,
-                next_track_id: stats.next_track_id,
-                neutralized_total: stats.neutralized_total,
-                shots_fired: stats.shots_fired,
-                motion_energy: energy,
-                hit_flash_hud: stats.hit_flash_hud,
+            val step_in = TrackerStepOut {
+                state: tracker_with_energy(tracker, meta.energy),
+                bogeys: bogeys,
+                supervisor: sup,
+                bus: bus,
             }
-            val (tr2, st2, bg2) = step_tracker(tracks, dets, base_stats, cfg, bogeys)
-            tracks = tr2
-            stats = st2
-            bogeys = bg2
+            val step_out = step_tracker(step_in, dets, cfg)
+            tracker = step_out.state
+            bogeys = step_out.bogeys
+            sup = step_out.supervisor
+            bus = step_out.bus
+            val step_us = ((ui_native_clock_secs(lib) - step_t0) * 1000000.0) to i64
+            lat_ms = lat_ms * 0.70 + (to_f64(meta.capture_age_us + step_us) / 1000.0) * 0.30
         }
-        val (nx, ny) = push_energy_sample(app.energy_xs, app.energy_ys, next_idx, energy)
+        val (nx, ny) = push_energy_sample(ex, ey, next_idx, tracker.stats.motion_energy)
         ex = nx
         ey = ny
+    } else {
+        tracker = coast_tracker(tracker, cfg)
     }
-
-    val next_model = TakedownModel {
-        theme_idx: app.model.theme_idx,
-        tint_mode: app.model.tint_mode,
-        detect_idx: app.model.detect_idx,
-        mirror: app.model.mirror,
-        auto_engage: app.model.auto_engage,
-        show_heatmap: app.model.show_heatmap,
-        show_lead: app.model.show_lead,
-        sensitivity: app.model.sensitivity,
-        lock_speed: app.model.lock_speed,
+    sup = task_supervisor_tick(sup, (tracker.clock_s * 1000000.0) to i64)
+    val audit = audit_tracker_registry(tracker)
+    val proc_tel = if next_idx % 8 == 1 {
+        host_process_telemetry(lib)
+    } else {
+        app.proc_tel
+    }
+    val next_m = app.model
+    val model_out = TakedownModel {
+        theme_idx: next_m.theme_idx,
+        tint_mode: next_m.tint_mode,
+        detect_idx: next_m.detect_idx,
+        aim_zone_idx: next_m.aim_zone_idx,
+        panel_tab: next_m.panel_tab,
+        sim_humans: next_m.sim_humans,
+        mirror: next_m.mirror,
+        auto_engage: next_m.auto_engage,
+        show_heatmap: next_m.show_heatmap,
+        show_lead: next_m.show_lead,
+        show_skeleton: next_m.show_skeleton,
+        sensitivity: next_m.sensitivity,
+        lock_speed: next_m.lock_speed,
         frame_idx: next_idx,
     }
     return AppState {
-        model: next_model,
+        model: model_out,
         ws: ws,
-        tracks: tracks,
+        tracker: tracker,
         bogeys: bogeys,
-        stats: stats,
+        fq: fq,
+        supervisor: sup,
+        bus: bus,
+        audit: audit,
+        proc_tel: proc_tel,
+        eval_summary: app.eval_summary,
+        has_eval: app.has_eval,
         energy_xs: ex,
         energy_ys: ey,
         cam_id: app.cam_id,
+        cam_index: app.cam_index,
         is_live: app.is_live,
         device_name: app.device_name,
-        last_clock: app.last_clock,
+        last_clock: now_clock,
         last_cam_seq: next_cam_seq,
-        fps_smooth: app.fps_smooth,
+        last_nn_seq: next_nn_seq,
+        nn_status: nn_st,
+        nn_infer_ms: nn_ms,
+        latency_ms: lat_ms,
+        fps_smooth: fps_smooth,
         vp_x: app.vp_x,
         vp_y: app.vp_y,
         vp_w: app.vp_w,
@@ -476,24 +846,23 @@ def step_vision_frame(lib: NativeUiLib, app: AppState, dt: f64) -> AppState effe
 def reopen_camera(
     lib: NativeUiLib,
     old_cam_id: i64,
+    dev_idx: i64,
     synthetic_only: bool,
 ) -> (i64, bool, str) effect ffi, alloc {
     if old_cam_id > 0 {
         val _cl = ui_native_camera_close(lib, old_cam_id)
     }
-    val cam_id = ui_native_camera_open(lib, 0, 640, 360, synthetic_only)
+    val cam_id = ui_native_camera_open(lib, dev_idx, 640, 360, synthetic_only)
     if cam_id <= 0 {
         return (0, false, "Camera Unavailable")
     }
     val info = ui_native_camera_info(lib, cam_id)
-    val live = info.mode == 1
     val name = if len(info.device_name) > 0 { info.device_name } else { "Sensor" }
-    return (cam_id, live, name)
+    return (cam_id, info.mode == 1, name)
 }
 
-def viewport_clicked_norm(st: UiState, evs: list<HostEvent>, app: AppState) -> option<UiSize> {
-    val _u = st
-    if app.vp_w <= 8.0 || app.vp_h <= 8.0 {
+def viewport_clicked_norm(evs: list<HostEvent>, vp: UiRect) -> option<UiSize> effect alloc {
+    if vp.w <= 8.0 || vp.h <= 8.0 {
         return none
     }
     for i in 0..list_len(evs) {
@@ -502,20 +871,14 @@ def viewport_clicked_norm(st: UiState, evs: list<HostEvent>, app: AppState) -> o
             UiEventKind.PointerDown => true,
             _ => false,
         }
-        if is_dn
-            && ev.x >= app.vp_x
-            && ev.x <= app.vp_x + app.vp_w
-            && ev.y >= app.vp_y
-            && ev.y <= app.vp_y + app.vp_h {
-            val nx = (ev.x - app.vp_x) / app.vp_w
-            val ny = (ev.y - app.vp_y) / app.vp_h
-            return some(UiSize { w: nx, h: ny })
+        if is_dn && ev.x >= vp.x && ev.x <= vp.x + vp.w && ev.y >= vp.y && ev.y <= vp.y + vp.h {
+            return some(UiSize { w: (ev.x - vp.x) / vp.w, h: (ev.y - vp.y) / vp.h })
         }
     }
     return none
 }
 
-def spacebar_pressed(evs: list<HostEvent>) -> bool {
+def spacebar_pressed(evs: list<HostEvent>) -> bool effect alloc {
     for i in 0..list_len(evs) {
         val ev = list_get(evs, i)
         val is_kd = when ev.kind {
@@ -534,29 +897,78 @@ def apply_ui_actions(
     ui_st: UiState,
     evs: list<HostEvent>,
     app: AppState,
-) -> (UiState, AppState) effect ffi, alloc {
+    vp: UiRect,
+) -> (UiState, AppState) effect ffi, time, alloc {
     var st = ui_st
-    var next = app
+    var theme_idx = app.model.theme_idx
+    var tint_mode = app.model.tint_mode
+    var detect_idx = app.model.detect_idx
+    var aim_zone_idx = app.model.aim_zone_idx
+    var panel_tab = app.model.panel_tab
+    var sim_humans = app.model.sim_humans
+    var mirror = app.model.mirror
+    var auto_engage = app.model.auto_engage
+    var show_heatmap = app.model.show_heatmap
+    var show_lead = app.model.show_lead
+    var show_skeleton = app.model.show_skeleton
+    var sensitivity = app.model.sensitivity
+    var lock_speed = app.model.lock_speed
+    var ws = app.ws
+    var tracker = app.tracker
+    var bogeys = app.bogeys
+    var eval_summary = app.eval_summary
+    var has_eval = app.has_eval
+    var cam_id = app.cam_id
+    var cam_index = app.cam_index
+    var is_live = app.is_live
+    var device_name = app.device_name
+    var last_cam_seq = app.last_cam_seq
+    var last_nn_seq = app.last_nn_seq
+
     val act = st.dispatched_action
     if act == "cycle_theme" {
-        next.model.theme_idx = (next.model.theme_idx + 1) % 4
+        theme_idx = (theme_idx + 1) % 4
     } else if act == "toggle_feed" {
-        val want_sim = next.is_live
-        val (cid, live, dname) = reopen_camera(lib, next.cam_id, want_sim)
-        next.cam_id = cid
-        next.is_live = live
-        next.device_name = dname
-        next.ws = vision_recalibrate(next.ws)
-        next.last_cam_seq = -1
+        val (cid, live, dname) = reopen_camera(lib, cam_id, cam_index, is_live)
+        cam_id = cid
+        is_live = live
+        device_name = dname
+        if live {
+            detect_idx = 0
+            auto_engage = false
+        }
+        ws = vision_recalibrate(ws)
+        tracker = TrackerState {}
+        last_cam_seq = -1
+        last_nn_seq = -1
+        bogeys = if sim_humans { init_sim_humans() } else { init_sim_bogeys() }
         val msg = if live {
-            "Live camera active: " + dname
+            "Live Neural Person mode: " + dname
         } else {
             "Switched to tactical sim feed"
         }
         st = ui_state_push_toast(st, "Sensor Switch", msg, UiTone.Accent, 2.5)
+    } else if act == "cycle_cam" {
+        cam_index = (cam_index + 1) % 4
+        val (cid, live, dname) = reopen_camera(lib, cam_id, cam_index, false)
+        cam_id = cid
+        is_live = live
+        device_name = dname
+        if live {
+            detect_idx = 0
+            auto_engage = false
+        }
+        ws = vision_recalibrate(ws)
+        tracker = TrackerState {}
+        last_cam_seq = -1
+        last_nn_seq = -1
+        bogeys = if sim_humans { init_sim_humans() } else { init_sim_bogeys() }
+        val msg = "Camera #" + to_str(cam_index) + ": " + dname
+        st = ui_state_push_toast(st, "Camera Switch", msg, UiTone.Accent, 2.5)
     } else if act == "recal_cmd" {
-        next.ws = vision_recalibrate(next.ws)
-        next.last_cam_seq = -1
+        ws = vision_recalibrate(ws)
+        last_cam_seq = -1
+        last_nn_seq = -1
         st = ui_state_push_toast(
             st,
             "Calibration",
@@ -564,47 +976,74 @@ def apply_ui_actions(
             UiTone.Primary,
             2.0,
         )
+    } else if act == "run_eval_cmd" {
+        eval_summary = run_aegis_evaluation(lib, false)
+        has_eval = true
+        val tone = if eval_summary.all_passed { UiTone.Accent } else { UiTone.Secondary }
+        val msg = if eval_summary.all_passed {
+            "All 5 metrics & 4 async checks PASS"
+        } else {
+            "Evaluation reported failures"
+        }
+        st = ui_state_push_toast(st, "Aegis Eval", msg, tone, 3.0)
     }
 
     if ui_state_tab_changed(st, "tint_seg") && st.extras.last_tab_idx >= 0 {
-        next.model.tint_mode = st.extras.last_tab_idx % 4
+        tint_mode = st.extras.last_tab_idx % 4
     } else if ui_state_tab_changed(st, "det_tabs") && st.extras.last_tab_idx >= 0 {
-        next.model.detect_idx = st.extras.last_tab_idx % 3
-        next.ws = vision_recalibrate(next.ws)
-        next.last_cam_seq = -1
+        detect_idx = st.extras.last_tab_idx % 4
+        ws = vision_recalibrate(ws)
+        last_cam_seq = -1
+        last_nn_seq = -1
+    } else if ui_state_tab_changed(st, "aim_seg") && st.extras.last_tab_idx >= 0 {
+        aim_zone_idx = st.extras.last_tab_idx % 3
+    } else if ui_state_tab_changed(st, "panel_seg") && st.extras.last_tab_idx >= 0 {
+        panel_tab = st.extras.last_tab_idx % 2
     }
 
     if st.has_toggle_change {
         if st.last_toggle_key == "auto_tog" {
-            next.model.auto_engage = st.last_toggle_val
+            auto_engage = st.last_toggle_val
         } else if st.last_toggle_key == "mir_tog" {
-            next.model.mirror = st.last_toggle_val
-            next.ws = vision_recalibrate(next.ws)
-            next.last_cam_seq = -1
+            mirror = st.last_toggle_val
+            ws = vision_recalibrate(ws)
+            last_cam_seq = -1
+            last_nn_seq = -1
+        } else if st.last_toggle_key == "skel_tog" {
+            show_skeleton = st.last_toggle_val
         } else if st.last_toggle_key == "heat_tog" {
-            next.model.show_heatmap = st.last_toggle_val
+            show_heatmap = st.last_toggle_val
         } else if st.last_toggle_key == "lead_tog" {
-            next.model.show_lead = st.last_toggle_val
+            show_lead = st.last_toggle_val
+        } else if st.last_toggle_key == "simh_tog" {
+            sim_humans = st.last_toggle_val
+            detect_idx = if st.last_toggle_val { 0 } else { 3 }
+            auto_engage = !st.last_toggle_val
+            ws = vision_recalibrate(ws)
+            tracker = TrackerState {}
+            last_cam_seq = -1
+            last_nn_seq = -1
+            bogeys = if sim_humans { init_sim_humans() } else { init_sim_bogeys() }
         }
     }
 
     if st.has_slider_change {
         if st.last_slider_key == "sens_sl" {
-            next.model.sensitivity = st.last_slider_val
+            sensitivity = st.last_slider_val
         } else if st.last_slider_key == "lock_sl" {
-            next.model.lock_speed = st.last_slider_val
+            lock_speed = st.last_slider_val
         }
     }
 
     var do_engage = act == "engage_cmd" || spacebar_pressed(evs)
-    when viewport_clicked_norm(st, evs, next) {
+    when viewport_clicked_norm(evs, vp) {
         some(pos) => {
-            when designate_target_at(next.tracks, pos.w, pos.h) {
+            when designate_target_at(tracker.tracks, pos.w, pos.h) {
                 some(tid) => {
-                    if tid == next.stats.primary_id {
+                    if tid == tracker.stats.primary_id {
                         do_engage = true
                     } else {
-                        next.stats.primary_id = tid
+                        tracker = tracker_with_primary(tracker, tid, tracker.tracks)
                         st = ui_state_spring_from(st, "hud.reticle", 1.28, 1.0, spring_snappy())
                     }
                 },
@@ -615,245 +1054,445 @@ def apply_ui_actions(
     }
 
     if do_engage {
-        val (tr2, fired) = engage_primary_target(next.tracks, next.stats.primary_id)
+        val (tr2, fired) = engage_primary_target(tracker.tracks, tracker.stats.primary_id)
         if fired {
-            next.tracks = tr2
+            tracker = tracker_with_primary(tracker, tracker.stats.primary_id, tr2)
             st = ui_state_spring_from(st, "hud.reticle", 0.78, 1.0, spring_bouncy())
         }
     }
-    return (st, next)
+
+    val next_app = AppState {
+        model: TakedownModel {
+            theme_idx: theme_idx,
+            tint_mode: tint_mode,
+            detect_idx: detect_idx,
+            aim_zone_idx: aim_zone_idx,
+            panel_tab: panel_tab,
+            sim_humans: sim_humans,
+            mirror: mirror,
+            auto_engage: auto_engage,
+            show_heatmap: show_heatmap,
+            show_lead: show_lead,
+            show_skeleton: show_skeleton,
+            sensitivity: sensitivity,
+            lock_speed: lock_speed,
+            frame_idx: app.model.frame_idx,
+        },
+        ws: ws,
+        tracker: tracker,
+        bogeys: bogeys,
+        fq: app.fq,
+        supervisor: app.supervisor,
+        bus: app.bus,
+        audit: app.audit,
+        proc_tel: app.proc_tel,
+        eval_summary: eval_summary,
+        has_eval: has_eval,
+        energy_xs: app.energy_xs,
+        energy_ys: app.energy_ys,
+        cam_id: cam_id,
+        cam_index: cam_index,
+        is_live: is_live,
+        device_name: device_name,
+        last_clock: app.last_clock,
+        last_cam_seq: last_cam_seq,
+        last_nn_seq: last_nn_seq,
+        nn_status: app.nn_status,
+        nn_infer_ms: app.nn_infer_ms,
+        latency_ms: app.latency_ms,
+        fps_smooth: app.fps_smooth,
+        vp_x: vp.x,
+        vp_y: vp.y,
+        vp_w: vp.w,
+        vp_h: vp.h,
+    }
+    return (st, next_app)
 }
 
-def main() -> i64 effect ffi, alloc {
+def probe_one_camera(
+    lib: NativeUiLib,
+    idx: i64,
+) -> (UiCameraInfo, NeuralStepMeta) effect ffi, alloc {
+    val (probe_id, _plive, _pname) = reopen_camera(lib, 0, idx, false)
+    var info = UiCameraInfo {}
+    var nn = NeuralStepMeta {}
+    if probe_id > 0 {
+        val nn_cell = out_new(4096)
+        defer {
+            val _f = out_free(nn_cell)
+        }
+        var tries = 0
+        while tries < 10 {
+            info = ui_native_camera_info(lib, probe_id)
+            if info.seq > 0 {
+                tries = 10
+            } else {
+                val _pe = ui_native_poll(lib, 120)
+                tries = tries + 1
+            }
+        }
+        nn = host_camera_neural_dets(lib, probe_id, true, 160, nn_cell)
+        val _pc = ui_native_camera_close(lib, probe_id)
+    }
+    return (info, nn)
+}
+
+def print_probe_line(idx: i64, info: &UiCameraInfo, nn: NeuralStepMeta) -> i64 effect io, alloc {
+    println(
+        "camera_probe index="
+            + to_str(idx)
+            + " mode="
+            + to_str(info.mode)
+            + " dims="
+            + to_str(info.width)
+            + "x"
+            + to_str(info.height)
+            + " seq="
+            + to_str(info.seq)
+            + " nn_status="
+            + to_str(nn.status)
+            + " nn_ms="
+            + fmt_f1(to_f64(nn.infer_us) / 1000.0)
+            + " nn_dets="
+            + to_str(nn.count)
+            + " device="
+            + info.device_name,
+    )
+    return 0
+}
+
+def run_probe_camera(lib: NativeUiLib, opts: &CliOpts) -> i64 effect ffi, io, alloc {
+    if opts.has_cam_arg {
+        val (info, nn) = probe_one_camera(lib, opts.cam_index)
+        return print_probe_line(opts.cam_index, &info, nn)
+    }
+    var prev_name = ""
+    for idx in 0..4 {
+        val (info, nn) = probe_one_camera(lib, idx)
+        if idx > 0 && (info.mode != 1 || info.device_name == prev_name) {
+            return 0
+        }
+        prev_name = info.device_name.clone()
+        val _p = print_probe_line(idx, &info, nn)
+        if info.mode != 1 {
+            return 0
+        }
+    }
+    return 0
+}
+
+def init_app_state(lib: NativeUiLib, opts: CliOpts) -> AppState effect ffi, alloc {
+    val use_sim = opts.force_sim || opts.headless
+    val (cam_id, is_live, dev_name) = reopen_camera(lib, 0, opts.cam_index, use_sim)
+    val use_humans = is_live || opts.sim_humans
+    val model = TakedownModel {
+        detect_idx: if use_humans { 0 } else { 3 },
+        sim_humans: opts.sim_humans,
+        auto_engage: !use_humans,
+    }
+    val bogeys = if opts.sim_humans { init_sim_humans() } else { init_sim_bogeys() }
+    return AppState {
+        model: model,
+        ws: vision_workspace_new(),
+        tracker: TrackerState {},
+        bogeys: bogeys,
+        fq: frame_queue_new(),
+        supervisor: task_supervisor_new(),
+        bus: event_bus_new(),
+        audit: RegistryAudit {},
+        proc_tel: host_process_telemetry(lib),
+        eval_summary: EvalSummary {},
+        cam_id: cam_id,
+        cam_index: opts.cam_index,
+        is_live: is_live,
+        device_name: dev_name,
+    }
+}
+
+def is_passive_move_only(evs: &list<HostEvent>) -> bool effect alloc {
+    if list_len(evs) == 0 {
+        return true
+    }
+    for i in 0..list_len(evs) {
+        val ev = list_get(evs, i)
+        val passive = when ev.kind {
+            UiEventKind.PointerMove => true,
+            _ => false,
+        }
+        if !passive {
+            return false
+        }
+    }
+    return true
+}
+
+def poll_frame_paced(
+    lib: NativeUiLib,
+    budget_ms: i64,
+    frame_t0: f64,
+) -> list<HostEvent> effect ffi, alloc {
+    val all_evs: list<HostEvent> = list()
+    var loop_guard = 0
+    while loop_guard < 8 {
+        val spent_ms = ((ui_native_clock_secs(lib) - frame_t0) * 1000.0) to i64
+        val rem_ms = budget_ms - spent_ms
+        if rem_ms <= 0 {
+            break
+        }
+        val batch = ui_native_poll(lib, rem_ms)
+        for i in 0..list_len(batch) {
+            list_push(all_evs, list_get(batch, i))
+        }
+        if !is_passive_move_only(&all_evs) {
+            break
+        }
+        loop_guard = loop_guard + 1
+    }
+    if list_len(all_evs) == 0 {
+        return ui_native_poll(lib, 0)
+    }
+    return all_evs
+}
+
+def run_frame_step(
+    lib: NativeUiLib,
+    ui_st: UiState,
+    app: AppState,
+    buf: DrawBuffer,
+    opts: CliOpts,
+) -> (UiState, AppState, bool) effect ffi, time, alloc {
+    val m = ui_native_metrics(lib)
+    if !m.is_open {
+        return (ui_st, app, false)
+    }
+    val vw = if m.width > 64.0 { m.width } else { 1360.0 }
+    val vh = if m.height > 64.0 { m.height } else { 840.0 }
+    val now = if opts.headless { app.last_clock + 0.045 } else { ui_native_clock_secs(lib) }
+    val raw_dt = now - app.last_clock
+    val dt = if raw_dt > 0.004 && raw_dt < 0.12 { raw_dt } else { 0.033 }
+    val next_fps = if opts.headless {
+        app.fps_smooth
+    } else {
+        app.fps_smooth * 0.88 + (1.0 / dt) * 0.12
+    }
+    val stepped_app = step_vision_frame(lib, app, dt, now, next_fps)
+    var st = ui_state_tick(ui_st, now)
+    val hud_cfg = HudConfig {
+        cam_id: stepped_app.cam_id,
+        mirror: stepped_app.model.mirror,
+        tint_mode: stepped_app.model.tint_mode,
+        show_heatmap: stepped_app.model.show_heatmap,
+        show_lead: stepped_app.model.show_lead,
+        show_skeleton: stepped_app.model.show_skeleton,
+        is_live: stepped_app.is_live,
+        device_name: stepped_app.device_name,
+        reticle_scale: ui_state_spring_value(st, "hud.reticle", 1.0),
+        primary_id: stepped_app.tracker.stats.primary_id,
+        hit_flash_hud: stepped_app.tracker.stats.hit_flash_hud,
+        latency_ms: stepped_app.latency_ms,
+        queue_depth: stepped_app.fq.queue_depth,
+        rss_mb: to_f64(stepped_app.proc_tel.rss_bytes) / 1048576.0,
+        nn_status: stepped_app.nn_status,
+        nn_infer_ms: stepped_app.nn_infer_ms,
+        aim_zone_idx: stepped_app.model.aim_zone_idx,
+        theme: pick_theme(stepped_app.model.theme_idx),
+    }
+
+    val raw_tree = ui_with_theme(hud_cfg.theme)
+    val root_id = build_studio_root(raw_tree, st, &stepped_app, vw)
+    val laid_out = ui_layout_with_state(ui_set_root(raw_tree, root_id), st, vw, vh)
+    val vp_raw = when ui_find_node_key(laid_out, "cam_viewport") {
+        some(idx) => list_get(laid_out.nodes, idx).layout,
+        none => UiRect {},
+    }
+    val vp = UiRect { x: vp_raw.x, y: vp_raw.y, w: vp_raw.w, h: vp_raw.h }
+    val painted = paint_takedown_hud(
+        ui_paint(laid_out, st, buf),
+        vp,
+        stepped_app.ws,
+        &stepped_app.tracker.tracks,
+        &hud_cfg,
+    )
+    val _sub = ui_native_submit(lib, painted)
+    val evs = if opts.headless {
+        ui_native_poll(lib, 0)
+    } else {
+        poll_frame_paced(lib, 24, now)
+    }
+    st = ui_process_events(laid_out, ui_clear_events(st), evs.clone())
+    val _cur = ui_native_set_cursor(lib, ui_state_cursor(st))
+    val vp_out = UiRect { x: vp.x, y: vp.y, w: vp.w, h: vp.h }
+
+    val (upd_st, upd_app) = apply_ui_actions(lib, st, evs, stepped_app, vp_out)
+    var keep = !upd_st.close_requested
+    if opts.headless && upd_app.model.frame_idx >= 36 {
+        val _png = ui_native_save_png(lib, opts.snap_path)
+        keep = false
+    }
+    return (upd_st, upd_app, keep)
+}
+
+def main() -> i64 effect ffi, time, io, fs, env, alloc {
     val opts = parse_cli(args())
-    val mode = if opts.headless || opts.probe_camera {
+    val mode = if opts.headless || opts.probe_camera || opts.eval_mode {
         UiHostMode.Headless
     } else {
         UiHostMode.Desktop
     }
-    val opened = ui_open_native_host(mode, "IRIS Aegis Target Takedown", 1360, 840, "")
-    val lib = when opened {
+    val lib = when open_aegis_host(mode, "IRIS Aegis Target Takedown", 1360, 840) {
         ok(l) => l,
         err(msg) => {
             println("failed to open native host: " + msg)
             return 1
         },
     }
+    val host_guard = OwnedUiHost { lib: lib }
     if opts.probe_camera {
-        val (probe_id, _plive, _pname) = reopen_camera(lib, 0, false)
-        var info = UiCameraInfo {}
-        if probe_id > 0 {
-            var tries = 0
-            while tries < 10 {
-                info = ui_native_camera_info(lib, probe_id)
-                if info.seq > 0 {
-                    tries = 10
-                } else {
-                    val _pe = ui_native_poll(lib, 120)
-                    tries = tries + 1
-                }
-            }
-            val _pc = ui_native_camera_close(lib, probe_id)
-        }
-        println(
-            "camera_probe mode="
-                + to_str(info.mode)
-                + " dims="
-                + to_str(info.width)
-                + "x"
-                + to_str(info.height)
-                + " seq="
-                + to_str(info.seq)
-                + " device="
-                + info.device_name,
-        )
-        val _pcl = ui_close_native_host(lib)
-        return 0
+        return run_probe_camera(lib, &opts)
+    }
+    if opts.eval_mode {
+        val sum = run_aegis_evaluation(lib, opts.eval_live)
+        val _pr = print_eval_report(sum)
+        return if sum.all_passed { 0 } else { 1 }
     }
     val _min = ui_native_set_size_constraints(lib, 860, 560, 0, 0)
-    val use_sim = opts.force_sim || opts.headless
-    val (cam_id, is_live, dev_name) = reopen_camera(lib, 0, use_sim)
-
     var ui_st = ui_state_new()
-    var app = AppState {
-        ws: vision_workspace_new(),
-        bogeys: init_sim_bogeys(),
-        cam_id: cam_id,
-        is_live: is_live,
-        device_name: dev_name,
-    }
-    var buf = draw_buf_new(32768)
-    var fake_now = 0.0
+    var app = init_app_state(lib, opts)
+    val ws_guard = OwnedVisionWorkspace { ws: app.ws }
+    val buf_guard = OwnedDrawBuffer { buf: draw_buf_new(32768) }
+    val buf = buf_guard.buf
     var running = true
-
     while running {
-        val m = ui_native_metrics(lib)
-        if !m.is_open {
-            running = false
-        } else {
-            val vw = if m.width > 64.0 { m.width } else { 1360.0 }
-            val vh = if m.height > 64.0 { m.height } else { 840.0 }
-            val now = if opts.headless {
-                fake_now = fake_now + 0.045
-                fake_now
-            } else {
-                ui_native_clock_secs(lib)
-            }
-            val frame_start = now
-            val raw_dt = now - app.last_clock
-            val dt = if raw_dt > 0.004 && raw_dt < 0.12 { raw_dt } else { 0.033 }
-            app.last_clock = now
-            if !opts.headless {
-                val inst_fps = 1.0 / dt
-                app.fps_smooth = app.fps_smooth * 0.88 + inst_fps * 0.12
-            }
-            app = step_vision_frame(lib, app, dt)
-            ui_st = ui_state_tick(ui_st, now)
-
-            val ret_scale = ui_state_spring_value(ui_st, "hud.reticle", 1.0)
-            val hud_cfg = HudConfig {
-                cam_id: app.cam_id,
-                mirror: app.model.mirror,
-                tint_mode: app.model.tint_mode,
-                show_heatmap: app.model.show_heatmap,
-                show_lead: app.model.show_lead,
-                is_live: app.is_live,
-                device_name: app.device_name,
-                reticle_scale: ret_scale,
-                primary_id: app.stats.primary_id,
-                hit_flash_hud: app.stats.hit_flash_hud,
-                theme: pick_theme(app.model.theme_idx),
-            }
-
-            val pool = ui_frame_pool_begin()
-            val raw_tree = ui_with_theme(hud_cfg.theme)
-            val root_id = build_studio_root(raw_tree, ui_st, app, vw)
-            val laid_out = ui_layout_with_state(ui_set_root(raw_tree, root_id), ui_st, vw, vh)
-            val vp_opt = ui_find_node_key(laid_out, "cam_viewport")
-            val vp = when vp_opt {
-                some(idx) => list_get(laid_out.nodes, idx).layout,
-                none => UiRect {},
-            }
-            val base_painted = ui_paint(laid_out, ui_st, buf)
-            val full_painted = paint_takedown_hud(base_painted, vp, app.ws, app.tracks, hud_cfg)
-            val _sub = ui_native_submit(lib, full_painted)
-
-            val spent_ms = if opts.headless {
-                0
-            } else {
-                ((ui_native_clock_secs(lib) - frame_start) * 1000.0) to i64
-            }
-            val wait_ms = if opts.headless {
-                0
-            } else if spent_ms < 14 {
-                14 - spent_ms
-            } else {
-                0
-            }
-            val evs = ui_native_poll(lib, wait_ms)
-            val next_st = ui_process_events(laid_out, ui_clear_events(ui_st), evs)
-            val _cur = ui_native_set_cursor(lib, ui_state_cursor(next_st))
-
-            val _p = ui_frame_pool_pause()
-            ui_st = ui_state_detach(next_st)
-            val cloned_evs: list<HostEvent> = list()
-            for j in 0..list_len(evs) {
-                val e = list_get(evs, j)
-                list_push(
-                    cloned_evs,
-                    HostEvent {
-                        kind: e.kind,
-                        button: e.button,
-                        key_code: e.key_code,
-                        x: e.x,
-                        y: e.y,
-                    },
-                )
-            }
-            app.vp_x = vp.x
-            app.vp_y = vp.y
-            app.vp_w = vp.w
-            app.vp_h = vp.h
-            val _r = ui_frame_pool_resume(pool)
-            val _d = ui_frame_pool_destroy(pool)
-
-            val (upd_st, upd_app) = apply_ui_actions(lib, ui_st, cloned_evs, app)
-            ui_st = upd_st
-            app = upd_app
-
-            if ui_st.close_requested {
-                running = false
-            }
-            if opts.headless && app.model.frame_idx >= 36 {
-                val _png = ui_native_save_png(lib, opts.snap_path)
-                running = false
-            }
-        }
+        val (ns, na, keep) = run_frame_step(lib, ui_st, app, buf, opts.clone())
+        ui_st = ns
+        app = na
+        running = keep
     }
-
+    val _sd = task_supervisor_drain(app.supervisor)
     if app.cam_id > 0 {
         val _c = ui_native_camera_close(lib, app.cam_id)
     }
-    val _fw = vision_workspace_free(app.ws)
-    val _fb = draw_buf_free(buf)
-    val _cl = ui_close_native_host(lib)
     return 0
 }
 
 def test_target_takedown_pipeline() -> i64 {
-    val opened = ui_open_native_host(UiHostMode.Headless, "Takedown Test", 960, 600, "")
-    val lib = when opened {
+    val lib = when open_aegis_host(UiHostMode.Headless, "Takedown Test", 960, 600) {
         ok(l) => l,
         err(_) => {
             return 1
         },
     }
-    val (cam_id, _live, dev_name) = reopen_camera(lib, 0, true)
-    assert(cam_id > 0)
-
-    var st = ui_state_new()
-    var app = AppState {
-        ws: vision_workspace_new(),
-        bogeys: init_sim_bogeys(),
-        cam_id: cam_id,
-        is_live: false,
-        device_name: dev_name,
-    }
-    var buf = draw_buf_new(32768)
-
-    var step = 0
-    while step < 36 {
-        val now = to_f64(step) * 0.045
-        app = step_vision_frame(lib, app, 0.045)
-        st = ui_state_tick(st, now)
-        val pool = ui_frame_pool_begin()
-        val theme = pick_theme(0)
-        val raw = ui_with_theme(theme)
-        val root = build_studio_root(raw, st, app, 960.0)
-        val laid_out = ui_layout_with_state(ui_set_root(raw, root), st, 960.0, 600.0)
-        val vp = list_get(laid_out.nodes, unwrap(ui_find_node_key(laid_out, "cam_viewport"))).layout
-        val p1 = ui_paint(laid_out, st, buf)
-        val hud_cfg = HudConfig {
-            cam_id: app.cam_id,
-            primary_id: app.stats.primary_id,
-            theme: theme,
-        }
-        val p2 = paint_takedown_hud(p1, vp, app.ws, app.tracks, hud_cfg)
-        val _sub = ui_native_submit(lib, p2)
+    val host_guard = OwnedUiHost { lib: lib }
+    val opts = CliOpts { force_sim: true, headless: true }
+    var ui_st = ui_state_new()
+    val app0 = init_app_state(lib, opts.clone())
+    val ws_guard = OwnedVisionWorkspace { ws: app0.ws }
+    val app0_ws = app0.ws
+    val app0_trk = app0.tracker.clone()
+    val app0_bogeys = app0.bogeys.clone()
+    var app = app_with_feed(
+        app0,
+        TakedownModel { detect_idx: 3, auto_engage: true },
+        app0_ws,
+        app0_trk,
+        app0_bogeys,
+    )
+    val buf_guard = OwnedDrawBuffer { buf: draw_buf_new(32768) }
+    val buf = buf_guard.buf
+    for _step in 0..40 {
+        val (ns, na, _keep) = run_frame_step(lib, ui_st, app, buf, opts.clone())
+        ui_st = ns
+        app = na
         assert(draw_buf_cmd_count(buf) > 15)
-        val _ps = ui_frame_pool_pause()
-        st = ui_state_detach(st)
-        val _rs = ui_frame_pool_resume(pool)
-        val _ds = ui_frame_pool_destroy(pool)
-        step = step + 1
     }
+    assert(app.tracker.stats.neutralized_total >= 1)
+    assert(list_len(app.tracker.tracks) >= 1)
+    val _sd = task_supervisor_drain(app.supervisor)
+    val _cc = ui_native_camera_close(lib, app.cam_id)
+    return 0
+}
 
-    assert(app.stats.neutralized_total >= 1)
-    assert(list_len(app.tracks) >= 1)
+def test_person_occlusion_and_reid() -> i64 {
+    val lib = when open_aegis_host(UiHostMode.Headless, "Aegis Eval Test", 640, 360) {
+        ok(l) => l,
+        err(_) => {
+            return 1
+        },
+    }
+    val host_guard = OwnedUiHost { lib: lib }
+    val sum = run_aegis_evaluation(lib, false)
+    assert(sum.occl_passed)
+    assert(sum.reid_passed)
+    assert(sum.accuracy_passed)
+    assert(sum.all_passed)
+    return 0
+}
 
-    val _cc = ui_native_camera_close(lib, cam_id)
-    val _fw = vision_workspace_free(app.ws)
-    val _fb = draw_buf_free(buf)
-    val _cl = ui_close_native_host(lib)
+def test_async_lifecycle_and_registry_bounds() -> i64 {
+    var fq = frame_queue_new()
+    fq = frame_queue_ingest(fq, 1, 0)
+    fq = frame_queue_ingest(fq, 2, 0)
+    fq = frame_queue_ingest(fq, 3, 0)
+    assert(fq.peak_depth <= MAX_FRAME_QUEUE)
+    assert(fq.dropped_frames >= 1)
+    val (fq2, tok) = frame_queue_consume(fq)
+    assert(is_some(tok))
+    assert(fq2.consumed_total == 1)
+
+    var sup = task_supervisor_new()
+    sup = task_supervisor_spawn(sup, 7, 920, 0)
+    sup = task_supervisor_tick(sup, 5000)
+    sup = task_supervisor_tick(sup, 10000)
+    assert(sup.released_total >= 1)
+    assert(sup.in_flight_count == 0)
+
+    var bus = event_bus_new()
+    bus = event_bus_subscribe(bus, "hud")
+    bus = event_bus_subscribe(bus, "hud")
+    assert(list_len(bus.subscribers) == 1)
+    assert(bus.deduped_upserts == 1)
+    return 0
+}
+
+def test_neural_pose_aimpoint_and_ab_filter() -> i64 {
+    val det = Detection {
+        nx: 0.40,
+        ny: 0.50,
+        nw: 0.22,
+        nh: 0.60,
+        score: 0.91,
+        is_human: true,
+        is_neural: true,
+        head_nx: 0.41,
+        head_ny: 0.25,
+        com_nx: 0.40,
+        com_ny: 0.42,
+        embedding: list(0.5, 0.5, 0.5, 0.5),
+    }
+    val (ax_auto, ay_auto) = resolve_aimpoint(&det, AimZone.VitalAuto)
+    val (ax_head, ay_head) = resolve_aimpoint(&det, AimZone.Head)
+    val (ax_com, ay_com) = resolve_aimpoint(&det, AimZone.CenterMass)
+    assert(ax_auto > 0.405 && ay_auto < 0.26)
+    assert(ax_head > 0.405 && ay_head < 0.26)
+    assert(ax_com > 0.395 && ay_com > 0.41)
+
+    val cfg = VisionConfig {
+        mode: DetectMode.Person,
+        aim_zone: AimZone.Head,
+        sensitivity: 0.75,
+        dt: 0.033,
+    }
+    val ctx0 = TrackerStepOut {
+        state: TrackerState {},
+        bogeys: list(),
+        supervisor: task_supervisor_new(),
+        bus: event_bus_new(),
+    }
+    val ctx1 = step_tracker(ctx0, list(det), cfg)
+    assert(list_len(ctx1.state.tracks) == 1)
+    val trk = list_get(ctx1.state.tracks, 0)
+    assert(trk.is_neural)
+    assert(trk.aim_ny < 0.28)
+    val _sd = task_supervisor_drain(ctx1.supervisor)
     return 0
 }

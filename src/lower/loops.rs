@@ -214,6 +214,7 @@ impl<'m> Lowerer<'m> {
         );
 
         self.builder.set_current_block(body_bb);
+        let loop_drop_depth = self.drop_stack.len();
         let loop_var_names: Vec<String> = loop_vars.iter().map(|(n, _, _)| n.clone()).collect();
         self.loop_stack.push(super::LoopFrame {
             header_bb,
@@ -221,7 +222,9 @@ impl<'m> Lowerer<'m> {
             loop_var_names,
             label: label.clone(),
             for_range_var: None,
+            drop_depth: loop_drop_depth,
         });
+        self.enter_drop_scope();
         if body.tail.is_some() {
             let _ = self.lower_thir_block(body)?;
         } else {
@@ -230,6 +233,7 @@ impl<'m> Lowerer<'m> {
         self.loop_stack.pop();
 
         if !self.builder.is_current_block_terminated() {
+            self.exit_drop_scope_with_drops(&[]);
             let mut updated_vals: Vec<ValueId> = loop_vars
                 .iter()
                 .map(|(name, original_val, _)| {
@@ -251,6 +255,8 @@ impl<'m> Lowerer<'m> {
                 },
                 None,
             );
+        } else {
+            self.exit_drop_scope();
         }
 
         self.builder.set_current_block(merge_bb);
@@ -325,6 +331,7 @@ impl<'m> Lowerer<'m> {
         );
 
         self.builder.set_current_block(body_bb);
+        let loop_drop_depth = self.drop_stack.len();
         let loop_var_names: Vec<String> = loop_vars.iter().map(|(n, _, _)| n.clone()).collect();
         self.loop_stack.push(super::LoopFrame {
             header_bb,
@@ -332,7 +339,9 @@ impl<'m> Lowerer<'m> {
             loop_var_names,
             label: label.clone(),
             for_range_var: None,
+            drop_depth: loop_drop_depth,
         });
+        self.enter_drop_scope();
         if body.tail.is_some() {
             let _ = self.lower_thir_block(body)?;
         } else {
@@ -341,6 +350,7 @@ impl<'m> Lowerer<'m> {
         self.loop_stack.pop();
 
         if !self.builder.is_current_block_terminated() {
+            self.exit_drop_scope_with_drops(&[]);
             let updated_vals: Vec<ValueId> = loop_vars
                 .iter()
                 .map(|(name, original_val, _)| {
@@ -357,6 +367,8 @@ impl<'m> Lowerer<'m> {
                 },
                 None,
             );
+        } else {
+            self.exit_drop_scope();
         }
 
         self.builder.set_current_block(merge_bb);
@@ -518,6 +530,7 @@ impl<'m> Lowerer<'m> {
         );
 
         self.builder.set_current_block(body_bb);
+        let loop_drop_depth = self.drop_stack.len();
         let loop_var_names: Vec<String> = loop_vars.iter().map(|(n, _, _)| n.clone()).collect();
         self.loop_stack.push(super::LoopFrame {
             header_bb,
@@ -525,7 +538,9 @@ impl<'m> Lowerer<'m> {
             loop_var_names,
             label: label.clone(),
             for_range_var: Some((loop_var_param, loop_var_ty.clone())),
+            drop_depth: loop_drop_depth,
         });
+        self.enter_drop_scope();
         if body.tail.is_some() {
             let _ = self.lower_thir_block(body)?;
         } else {
@@ -534,6 +549,7 @@ impl<'m> Lowerer<'m> {
         self.loop_stack.pop();
 
         if !self.builder.is_current_block_terminated() {
+            self.exit_drop_scope_with_drops(&[]);
             let cur_loop_var = loop_var_param;
             let step_val = if let Some(step_expr) = step {
                 self.lower_thir_expr_req(step_expr)?.0
@@ -570,6 +586,8 @@ impl<'m> Lowerer<'m> {
                 },
                 None,
             );
+        } else {
+            self.exit_drop_scope();
         }
 
         self.builder.set_current_block(merge_bb);
@@ -863,6 +881,7 @@ impl<'m> Lowerer<'m> {
         }
         self.scope.insert(var.to_string(), (elem_val, elem_ty));
 
+        let loop_drop_depth = self.drop_stack.len();
         let loop_var_names: Vec<String> = loop_vars.iter().map(|(n, _, _)| n.clone()).collect();
         self.loop_stack.push(super::LoopFrame {
             header_bb,
@@ -870,7 +889,9 @@ impl<'m> Lowerer<'m> {
             loop_var_names,
             label: label.clone(),
             for_range_var: None,
+            drop_depth: loop_drop_depth,
         });
+        self.enter_drop_scope();
         if body.tail.is_some() {
             let _ = self.lower_thir_block(body)?;
         } else {
@@ -879,6 +900,7 @@ impl<'m> Lowerer<'m> {
         self.loop_stack.pop();
 
         if !self.builder.is_current_block_terminated() {
+            self.exit_drop_scope_with_drops(&[]);
             let cur_idx = self
                 .scope
                 .get(&idx_name)
@@ -1091,6 +1113,7 @@ impl<'m> Lowerer<'m> {
 
         // Lower body block.
         self.builder.set_current_block(body_bb);
+        let loop_drop_depth = self.drop_stack.len();
         let loop_var_names: Vec<String> = loop_vars.iter().map(|(n, _, _)| n.clone()).collect();
         self.loop_stack.push(super::LoopFrame {
             header_bb,
@@ -1098,12 +1121,15 @@ impl<'m> Lowerer<'m> {
             loop_var_names: loop_var_names.clone(),
             label: label.clone(),
             for_range_var: None,
+            drop_depth: loop_drop_depth,
         });
+        self.enter_drop_scope();
         let _ = self.lower_block(body)?;
         self.loop_stack.pop();
 
         // Emit back-edge Br if the body wasn't terminated by break/continue.
         if !self.builder.is_current_block_terminated() {
+            self.exit_drop_scope_with_drops(&[]);
             let mut updated_vals: Vec<ValueId> = loop_vars
                 .iter()
                 .map(|(name, original_val, _)| {
@@ -1127,6 +1153,8 @@ impl<'m> Lowerer<'m> {
                 },
                 None,
             );
+        } else {
+            self.exit_drop_scope();
         }
 
         // Move to merge block and update scope with loop var final values.
@@ -1317,6 +1345,7 @@ impl<'m> Lowerer<'m> {
 
         // 9. Body block.
         self.builder.set_current_block(body_bb);
+        let loop_drop_depth = self.drop_stack.len();
         let loop_var_names: Vec<String> = loop_vars.iter().map(|(n, _, _)| n.clone()).collect();
         self.loop_stack.push(super::LoopFrame {
             header_bb,
@@ -1324,7 +1353,9 @@ impl<'m> Lowerer<'m> {
             loop_var_names,
             label: label.clone(),
             for_range_var: Some((loop_var_param, loop_var_ty.clone())),
+            drop_depth: loop_drop_depth,
         });
+        self.enter_drop_scope();
         // Use lower_block (not lower_block_stmts) so tail expressions like `print(x)` without `;`
         // are also evaluated as side-effecting statements.
         self.lower_block(body)?;
@@ -1332,6 +1363,7 @@ impl<'m> Lowerer<'m> {
 
         // 10. Emit increment and back-edge (if body not terminated by break/continue).
         if !self.builder.is_current_block_terminated() {
+            self.exit_drop_scope_with_drops(&[]);
             let cur_loop_var = loop_var_param;
             let step_val = if let Some(step_expr) = step {
                 self.lower_expr(step_expr)?.0
@@ -1368,6 +1400,8 @@ impl<'m> Lowerer<'m> {
                 },
                 None,
             );
+        } else {
+            self.exit_drop_scope();
         }
 
         // 11. Move to merge block; update scope with final values of rebound outer
@@ -1583,6 +1617,7 @@ impl<'m> Lowerer<'m> {
         }
         self.scope.insert(var.name.clone(), (elem_val, elem_ty));
 
+        let loop_drop_depth = self.drop_stack.len();
         let loop_var_names: Vec<String> = loop_vars.iter().map(|(n, _, _)| n.clone()).collect();
         self.loop_stack.push(super::LoopFrame {
             header_bb,
@@ -1590,12 +1625,15 @@ impl<'m> Lowerer<'m> {
             loop_var_names: loop_var_names.clone(),
             label: None,
             for_range_var: None,
+            drop_depth: loop_drop_depth,
         });
+        self.enter_drop_scope();
         let _ = self.lower_block(body)?;
         self.loop_stack.pop();
 
         // Emit back-edge Br if body was not terminated.
         if !self.builder.is_current_block_terminated() {
+            self.exit_drop_scope_with_drops(&[]);
             // Increment index.
             let cur_idx = self
                 .scope
@@ -1726,6 +1764,7 @@ impl<'m> Lowerer<'m> {
 
         // Lower body block.
         self.builder.set_current_block(body_bb);
+        let loop_drop_depth = self.drop_stack.len();
         let loop_var_names: Vec<String> = loop_vars.iter().map(|(n, _, _)| n.clone()).collect();
         self.loop_stack.push(super::LoopFrame {
             header_bb,
@@ -1733,12 +1772,15 @@ impl<'m> Lowerer<'m> {
             loop_var_names: loop_var_names.clone(),
             label: label.clone(),
             for_range_var: None,
+            drop_depth: loop_drop_depth,
         });
+        self.enter_drop_scope();
         let _ = self.lower_block(body)?;
         self.loop_stack.pop();
 
         // Emit back-edge Br if the body wasn't terminated by break/continue.
         if !self.builder.is_current_block_terminated() {
+            self.exit_drop_scope_with_drops(&[]);
             let updated_vals: Vec<ValueId> = loop_vars
                 .iter()
                 .map(|(name, original_val, _)| {
@@ -1755,6 +1797,8 @@ impl<'m> Lowerer<'m> {
                 },
                 None,
             );
+        } else {
+            self.exit_drop_scope();
         }
 
         // Move to merge block and update scope with final values.
@@ -1777,6 +1821,7 @@ impl<'m> Lowerer<'m> {
         span: Span,
     ) -> Result<(), LowerError> {
         let frame = self.find_loop_frame("break", label, span)?;
+        self.emit_drops_since(frame.drop_depth, &[]);
         let first_override = frame.for_range_var.as_ref().map(|(v, _)| *v);
         let args = self.collect_loop_jump_args(&frame, first_override, span)?;
 
@@ -1797,6 +1842,7 @@ impl<'m> Lowerer<'m> {
         span: Span,
     ) -> Result<(), LowerError> {
         let frame = self.find_loop_frame("continue", label, span)?;
+        self.emit_drops_since(frame.drop_depth, &[]);
 
         let first_override = if let Some((cur_loop_var, ref loop_var_ty)) = frame.for_range_var {
             let one = self.builder.fresh_value();
