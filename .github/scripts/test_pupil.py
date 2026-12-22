@@ -166,6 +166,14 @@ class Pipeline(unittest.TestCase):
                 self.assertEqual(events["push"]["branches"], ["devops/**"])
             self.assertEqual(set(events), expected)
 
+    def test_soak_duration_matches_runtime(self):
+        step = self.workflows["runtime-soak.yml"]["jobs"]["soak"]["steps"][0]
+        for duration in ("1", "15000", "7200000", "0", "-1", "7200001", "1.5", "1e5", ""):
+            with self.subTest(duration=duration):
+                proc = subprocess.run([sys.executable, "-c", step["run"]],
+                                      env=dict(os.environ, SOAK_DURATION=duration), capture_output=True)
+                self.assertEqual(proc.returncode == 0, duration in ("1", "15000", "7200000"))
+
     def test_run_gate_code_for_every_result(self):
         code = self.gate["steps"][0]["run"]
         with tempfile.TemporaryDirectory() as tmp:
