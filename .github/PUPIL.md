@@ -86,6 +86,16 @@ python .github/scripts/pupil.py health --branch devops/pupil --check
 
 Only a pushed version tag matching the compiler version can reach publication. It runs CI again against the tagged commit. A manual rehearsal never counts as approval to publish.
 
+## Intel macOS packaging
+
+CI and release builds use the same conda-forge Intel binaries. When updating `LLVM_VERSION`, regenerate `packaging/llvm-osx-64.lock` on an Intel Mac, review each package URL and SHA-256 digest, then run the unsigned rehearsal. The packaging job checks the relocated compiler against the macOS SDK.
+
+```sh
+version=$(cat LLVM_VERSION)
+micromamba create -y -n iris-intel --override-channels -c conda-forge "clang-${version%%.*}=$version" "llvm-tools=$version" "lld=$version"
+micromamba list -n iris-intel --explicit --sha256 > packaging/llvm-osx-64.lock
+```
+
 ## Local checks
 
 ```sh

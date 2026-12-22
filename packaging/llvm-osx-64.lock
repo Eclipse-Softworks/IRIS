@@ -1,0 +1,19 @@
+# platform: osx-64
+# IRIS LLVM 23.1.1 for Intel macOS. Generated with micromamba 2.10.0.
+@EXPLICIT
+https://conda.anaconda.org/conda-forge/noarch/compiler-rt23_osx-64-23.1.1-h8d5f570_0.conda#f91fee4c12a8da09503361f6be5ba96d410011abae3d11e123be05195d440d0a
+https://conda.anaconda.org/conda-forge/osx-64/libcxx-23.1.7-h88b51c2_0.conda#6c6399d61bc61263ef82a345d2672e3a03745d94d2d5dea3e3a1df2e3baae772
+https://conda.anaconda.org/conda-forge/osx-64/libzlib-1.3.2-ha1762fc_4.conda#6251fd09aed83011533d5ad3aa5ea3734a4f6bf930284129bc95c7963cb45e05
+https://conda.anaconda.org/conda-forge/osx-64/icu-79.1-py314h75928e5_0.conda#7fa4934226d42b1afb09734dc6269b1e03d15693568fbdc672e95e67e3bb24b9
+https://conda.anaconda.org/conda-forge/osx-64/liblzma-5.8.5-ha1762fc_0.conda#f3239ace7b17f953b8e736d20e3c0f6ca6cd560bbcd75f9f37c96c9c4b97ff4f
+https://conda.anaconda.org/conda-forge/osx-64/libiconv-1.18-h4ae439b_3.conda#2389e03a58ed0f5e8f2469eb4d4ba80d0af378b38854ae5eee65e5b641244082
+https://conda.anaconda.org/conda-forge/osx-64/compiler-rt23-23.1.1-h8c1e6b9_0.conda#044c6cba2a833ea3ecae5d642fabdf0b6575f0d57bdc32bf53dc84cbc39c600e
+https://conda.anaconda.org/conda-forge/osx-64/zstd-1.5.7-hbc1a06c_7.conda#5277886d9704a624dc9b79ac985861e1e431bdb39a57c082507ab577a138ec6c
+https://conda.anaconda.org/conda-forge/osx-64/libxml2-16-2.15.4-h80a421c_2.conda#5aec985f2a46eee0293a8dcfb0432d2b52962cf713341268e838dc50a915eba6
+https://conda.anaconda.org/conda-forge/osx-64/libxml2-2.15.4-h10ed765_2.conda#3acf83af93c57310487df479618bc0ba9ea6a9cd028f43081a4293aff00e1012
+https://conda.anaconda.org/conda-forge/osx-64/libllvm23-23.1.1-hd11396f_0.conda#d5a382a60764f6070cb99281805948d1ed4cd217d5f83951ff34c8b83be0aea1
+https://conda.anaconda.org/conda-forge/osx-64/llvm-tools-23-23.1.1-h36529c3_0.conda#4fc26f19403a6acbbe18775e2f24214235e56109824de6275341fca3306a0860
+https://conda.anaconda.org/conda-forge/osx-64/libclang-cpp23.1-23.1.1-default_h6e863b9_0.conda#3496171d030148f7037a4bf9c2747d437cb9863cbad7af61750adada9bce43bc
+https://conda.anaconda.org/conda-forge/osx-64/lld-23.1.1-h9313d6c_0.conda#86fa411a72135852c9fdeaa863de762df3929131ac09b0d6c27e48afb0e11c59
+https://conda.anaconda.org/conda-forge/osx-64/llvm-tools-23.1.1-h8c1e6b9_0.conda#7e53996ea9476716d2c1ee20ef1c64c520b88752634a6bcbd1104b37eb23485b
+https://conda.anaconda.org/conda-forge/osx-64/clang-23-23.1.1-default_h657ec97_0.conda#02f2a4a395093640a0a599e970dc5d8fcbda91e135d151b8b76529b4cf42a323
