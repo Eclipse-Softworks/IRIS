@@ -10,6 +10,10 @@ on:
     - cron: '0 2 * * *'     # 02:00 UTC daily
   workflow_dispatch:          # manual trigger
     inputs:
+      checks_only:
+        type: boolean
+        description: 'Run native examples, ML, packages, size and performance only'
+        default: false
       fuzz_time:
         description: 'Fuzzing duration in seconds per target'
         required: false
@@ -26,6 +30,7 @@ env:
 jobs:
   # ───────────────────── extended fuzz campaign ─────────────────────
   fuzz:
+    if: github.event_name == 'schedule' || !inputs.checks_only
     env:
       FUZZ_TIME: ${{ inputs.fuzz_time || '1800' }}
     name: Extended Fuzz (${{ matrix.target }})
@@ -100,7 +105,7 @@ jobs:
             NAME=$(basename "$f")
             echo "=== Testing: $NAME ==="
             # Set a 30-second timeout per example
-            if timeout 30 ./target/release/iris run "$f" > /dev/null 2>&1; then
+            if timeout 30 ./target/release/iris run "$f" </dev/null > /dev/null 2>&1; then
               echo "  PASS"
               PASS=$((PASS + 1))
             else
@@ -280,9 +285,11 @@ jobs:
               $psi.FileName = $irisExe
               $psi.Arguments = "run `"$($f.FullName)`""
               $psi.UseShellExecute = $false
+              $psi.RedirectStandardInput = $true
               $psi.RedirectStandardOutput = $true
               $psi.RedirectStandardError = $true
               $proc = [System.Diagnostics.Process]::Start($psi)
+              $proc.StandardInput.Close()
               $outTask = $proc.StandardOutput.ReadToEndAsync()
               $errTask = $proc.StandardError.ReadToEndAsync()
               if (-not $proc.WaitForExit(30000)) {
