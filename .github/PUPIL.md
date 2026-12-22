@@ -66,6 +66,26 @@ Use `python .github/scripts/pupil.py health --json --check` for machine-readable
 
 **Release** expects full and lightweight archives for each of six targets, eleven installers and one VSIX. The inventory validates the archive layout, LLVM marker and extension identity, then creates `release-manifest.json` and `SHA256SUMS.txt`. Verify a complete download with `sha256sum --check SHA256SUMS.txt`. Review the artifact attestations separately. For a packaging failure, inspect the named job and artifact before rerunning. If published contents are wrong, cut a corrected version and keep existing tags immutable. No release or signing credentials are needed to run the offline inventory tests.
 
+## Qualifying a branch
+
+Run these commands from the repository with GitHub CLI. Use one revision for all four runs. A push during testing leaves older runs marked stale. Read the results with the last command as often as needed.
+
+```sh
+gh workflow run ci.yml --ref devops/pupil
+gh workflow run runtime-soak.yml --ref devops/pupil -f duration_ms=60000
+gh workflow run nightly.yml --ref devops/pupil -f checks_only=true
+gh workflow run release.yml --ref devops/pupil
+python .github/scripts/pupil.py health --branch devops/pupil --check
+```
+
+- **CI** runs the same merge prerequisites as a PR, including platform tests, native and installation checks, the VS Code extension and the final Pupil gate.
+- **Runtime Soak** records elapsed time and iterations in the job summary and retains JSON and process logs for 30 days. It rejects early exits, missing completion markers and stalled progress. The one-minute check above is a smoke test. Omit the duration for the two-hour soak.
+- **Nightly** with `checks_only=true` runs native examples, ML checks, performance measurements, size tracking and the Windows installer. The scheduled run also includes the extended campaign.
+- **Release** on manual dispatch builds unsigned packages using the version from `Cargo.toml`. It does not run CI a second time, sign, notarize, create a tag or publish. Download the packages within three days and the `unsigned-inventory` report within seven days. An inventory is only generated after all platforms succeed.
+- **Pupil health** with `--branch` checks the four latest manual runs on that branch, including in-progress failures. Exit code 1 means a check is missing, stale or unsuccessful. Omit `--branch` to see default-branch health and the latest tag release.
+
+Only a pushed version tag matching the compiler version can reach publication. It runs CI again against the tagged commit. A manual rehearsal never counts as approval to publish.
+
 ## Local checks
 
 ```sh

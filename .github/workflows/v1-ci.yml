@@ -42,16 +42,9 @@ jobs:
           --test sparse_tensor_operations --test tensor_indexing_modulo_and_casts
           --test native_heap_arrays --test spawn_capture_regression
       - name: Exercise the native runtime for 15 seconds
-        shell: bash
-        env:
-          IRIS_SOAK_DURATION_MS: '15000'
-          IRIS_SOAK_REPORT_MS: '5000'
-          IRIS_SOAK_WIDTH: '256'
         run: |
-          mkdir -p target_verify
           target/debug/iris build examples/05_concurrency/runtime_soak.iris -o "$RUNNER_TEMP/runtime_soak"
-          timeout 60 "$RUNNER_TEMP/runtime_soak" | tee target_verify/runtime-soak.log
-          grep -Fxq 'runtime soak: ok' target_verify/runtime-soak.log
+          python3 .github/scripts/runtime_soak.py "$RUNNER_TEMP/runtime_soak" target_verify --duration 15000
       - name: Run native tensor examples
         env:
           IRIS_NO_INTERP_FALLBACK: '1'

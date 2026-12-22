@@ -29,20 +29,20 @@ jobs:
           - label: linux-x64
             runner: ubuntu-latest
             shell_family: unix
-            timeout_cmd: timeout
           - label: linux-arm64
             runner: ubuntu-24.04-arm
             shell_family: unix
-            timeout_cmd: timeout
           - label: windows-x64
             runner: windows-latest
             shell_family: windows
           - label: macos-arm64
             runner: macos-latest
             shell_family: unix
-            timeout_cmd: gtimeout
 
     steps:
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.x'
       - name: Validate duration before building
         shell: python
         run: |
@@ -83,7 +83,7 @@ jobs:
       - name: Install LLVM toolchain (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install llvm coreutils
+          brew install llvm
           LLVM_PREFIX="$(brew --prefix llvm)"
           echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
           echo "IRIS_CLANG=$LLVM_PREFIX/bin/clang" >> "$GITHUB_ENV"
@@ -110,55 +110,14 @@ jobs:
         shell: powershell
         run: .\target\debug\iris.exe build examples/05_concurrency/runtime_soak.iris -o runtime_soak.exe
 
-      - name: Run soak binary (Unix)
-        if: matrix.shell_family == 'unix'
-        run: |
-          set -o pipefail
-          IRIS_SOAK_DURATION_MS="$SOAK_DURATION" \
-          IRIS_SOAK_REPORT_MS=300000 \
-          IRIS_SOAK_WIDTH=256 \
-          ${{ matrix.timeout_cmd }} 150m ./runtime_soak | tee runtime-soak.log
-
-      - name: Run soak binary (Windows)
-        if: matrix.shell_family == 'windows'
-        shell: powershell
-        run: |
-          $psi = New-Object System.Diagnostics.ProcessStartInfo
-          $psi.FileName = (Resolve-Path '.\runtime_soak.exe').Path
-          $psi.UseShellExecute = $false
-          $psi.RedirectStandardOutput = $true
-          $psi.RedirectStandardError = $true
-          $psi.EnvironmentVariables['IRIS_SOAK_DURATION_MS'] = $env:SOAK_DURATION
-          $psi.EnvironmentVariables['IRIS_SOAK_REPORT_MS'] = '300000'
-          $psi.EnvironmentVariables['IRIS_SOAK_WIDTH'] = '256'
-
-          $proc = [System.Diagnostics.Process]::Start($psi)
-          $readOut = $proc.StandardOutput.ReadToEndAsync()
-          $readErr = $proc.StandardError.ReadToEndAsync()
-          if (-not $proc.WaitForExit(9000000)) {
-            try { $proc.Kill() } catch {}
-            throw 'Runtime soak timed out'
-          }
-
-          $stdout = $readOut.GetAwaiter().GetResult()
-          $stderr = $readErr.GetAwaiter().GetResult()
-
-          $stdout | Out-File -FilePath runtime-soak.log -Encoding utf8
-          if ($stderr) {
-            $stderr | Out-File -FilePath runtime-soak.stderr.log -Encoding utf8
-            Write-Host $stderr
-          }
-          if ($stdout) { Write-Host $stdout }
-
-          if ($proc.ExitCode -ne 0) {
-            throw "Runtime soak failed with exit code $($proc.ExitCode)"
-          }
+      - name: Run soak and verify progress
+        run: python .github/scripts/runtime_soak.py runtime_soak${{ runner.os == 'Windows' && '.exe' || '' }} soak-results
 
       - name: Upload soak logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: runtime-soak-${{ matrix.label }}
-          path: |
-            runtime-soak.log
-            runtime-soak.stderr.log
+          path: soak-results/
+          retention-days: 30
+          if-no-files-found: warn
