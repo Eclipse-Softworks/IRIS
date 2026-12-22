@@ -38,8 +38,23 @@ jobs:
           --test diagnostic_quality --test stdlib_text_contracts
           --test stdlib_strict_effects --test lsp_dap_cli_transport
           --test pkg_registry --test cuda_device_code --test cuda_device_tensors
-          --test tensor_autodiff_end_to_end
+          --test tensor_autodiff_end_to_end --test tensor_runtime_operations
+          --test sparse_tensor_operations --test tensor_indexing_modulo_and_casts
+          --test native_heap_arrays --test spawn_capture_regression
+      - name: Exercise the native runtime for 15 seconds
+        shell: bash
+        env:
+          IRIS_SOAK_DURATION_MS: '15000'
+          IRIS_SOAK_REPORT_MS: '5000'
+          IRIS_SOAK_WIDTH: '256'
+        run: |
+          mkdir -p target_verify
+          target/debug/iris build examples/05_concurrency/runtime_soak.iris -o "$RUNNER_TEMP/runtime_soak"
+          timeout 60 "$RUNNER_TEMP/runtime_soak" | tee target_verify/runtime-soak.log
+          grep -Fxq 'runtime soak: ok' target_verify/runtime-soak.log
       - name: Run native tensor examples
+        env:
+          IRIS_NO_INTERP_FALLBACK: '1'
         run: |
           target/debug/iris run examples/07_ml/neural_layer.iris
           target/debug/iris run examples/07_ml/tensor_autodiff.iris

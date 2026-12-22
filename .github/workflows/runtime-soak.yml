@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       duration_ms:
-        description: 'Soak duration per job in milliseconds'
+        description: 'Soak duration in milliseconds (1 to 7200000)'
         required: false
         default: '7200000'
 
@@ -43,6 +43,13 @@ jobs:
             timeout_cmd: gtimeout
 
     steps:
+      - name: Validate duration before building
+        shell: python
+        run: |
+          import os, re
+          value = os.environ["SOAK_DURATION"]
+          if not re.fullmatch("[1-9][0-9]{0,6}", value) or int(value) > 7200000:
+              raise SystemExit("Expected duration_ms between 1 and 7200000")
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
@@ -107,9 +114,7 @@ jobs:
         if: matrix.shell_family == 'unix'
         run: |
           set -o pipefail
-          DURATION="$SOAK_DURATION"
-          [[ "$DURATION" =~ ^[0-9]{1,7}$ ]] && (( 10#$DURATION > 0 && 10#$DURATION < 9000000 )) || exit 2
-          IRIS_SOAK_DURATION_MS="$DURATION" \
+          IRIS_SOAK_DURATION_MS="$SOAK_DURATION" \
           IRIS_SOAK_REPORT_MS=300000 \
           IRIS_SOAK_WIDTH=256 \
           ${{ matrix.timeout_cmd }} 150m ./runtime_soak | tee runtime-soak.log
@@ -118,17 +123,12 @@ jobs:
         if: matrix.shell_family == 'windows'
         shell: powershell
         run: |
-          $duration = $env:SOAK_DURATION
-          if ($duration -notmatch '^[0-9]{1,7}$' -or ([int]$duration -le 0 -or [int]$duration -ge 9000000)) {
-            throw 'Expected duration_ms between 1 and 8999999'
-          }
-
           $psi = New-Object System.Diagnostics.ProcessStartInfo
           $psi.FileName = (Resolve-Path '.\runtime_soak.exe').Path
           $psi.UseShellExecute = $false
           $psi.RedirectStandardOutput = $true
           $psi.RedirectStandardError = $true
-          $psi.EnvironmentVariables['IRIS_SOAK_DURATION_MS'] = $duration
+          $psi.EnvironmentVariables['IRIS_SOAK_DURATION_MS'] = $env:SOAK_DURATION
           $psi.EnvironmentVariables['IRIS_SOAK_REPORT_MS'] = '300000'
           $psi.EnvironmentVariables['IRIS_SOAK_WIDTH'] = '256'
 
