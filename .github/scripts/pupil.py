@@ -6,11 +6,14 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from datetime import datetime, timezone
+from urllib.parse import urlencode
 
 GATE = "Pupil gate"
 HELP = (
     "Use a single line on this pull request.\n\n"
     "* `@pupil status` shows the current revision and queue state.\n"
+    "* `@pupil why` lists failing jobs. `@pupil health` checks the default branch and scheduled runs.\n"
     "* `@pupil try` reruns the whole PR workflow. `@pupil retry` retries failed jobs.\n"
     "* `@pupil r+ <sha>` queues a green revision. Copy at least 12 hex digits from status.\n"
     "* `@pupil r-` withdraws it from the queue."
@@ -107,7 +110,7 @@ class Pupil:
         return len(gates) == 1 and gates[0]["conclusion"] == "success"
 
     def execute(self, text, author):
-        match = re.fullmatch(r"@pupil[ \t]+(help|status|try|retry|r-|r\+[ \t]+[0-9a-f]{12,40})",
+        match = re.fullmatch(r"@pupil[ \t]+(help|status|why|health|try|retry|r-|r\+[ \t]+[0-9a-f]{12,40})",
                              text.strip(), flags=re.ASCII)
         if not re.fullmatch(r"[A-Za-z0-9-]+", author):
             return None
@@ -117,6 +120,8 @@ class Pupil:
         if not match or match[1] == "help":
             return HELP
         command = match[1].split()[0]
+        if command == "health":
+            return health_markdown(health(self.repo, self.request))
         pr = self.pr()
         if pr["state"] != "OPEN" or pr["baseRefName"] not in ("master", "main"):
             return "Only open PRs targeting master or main are supported."
@@ -145,6 +150,10 @@ class Pupil:
         run_id = int(run["id"])
         link = f"[CI run](https://github.com/{self.repo}/actions/runs/{run_id})"
         state = run["conclusion"] or run["status"]
+        if command == "why":
+            problems = failed_jobs(self.repo, run_id, self.request)
+            details = "\n".join(problem_line(item) for item in problems[:12])
+            return f"Revision `{short}` · {link} {state}\n\n" + (details or "No failing jobs reported yet.")
         if command == "status":
             gate = "passed" if self.passed(run) else "pending or blocked"
             return (f"Revision `{short}` · {link} {state} · gate {gate} · "
@@ -189,10 +198,100 @@ class Pupil:
                      {"body": "**Pupil** · " + message})
 
 
+def failed_jobs(repo, run_id, request=api):
+    result = []
+    for page in range(1, 11):
+        path = f"repos/{repo}/actions/runs/{int(run_id)}/jobs?filter=latest&per_page=100&page={page}"
+        jobs = request("GET", path)["jobs"]
+        for job in jobs:
+            outcome = job.get("conclusion")
+            if outcome in (None, "success", "skipped", "neutral"):
+                continue
+            step = next((s["name"] for s in job.get("steps", [])
+                         if s.get("conclusion") in ("failure", "timed_out")), outcome)
+            result.append(dict(job=job["name"], step=step, outcome=outcome,
+                               url=f"https://github.com/{repo}/actions/runs/{int(run_id)}/job/{int(job['id'])}"))
+        if len(jobs) < 100:
+            break
+    return result
+
+
+def problem_line(job):
+    # No logs, actor mentions or user-provided Markdown in bot responses.
+    def safe(value):
+        return re.sub(r"[^a-zA-Z0-9 ._()/+-]", " ", value)[:100]
+    return f"- [{safe(job['job'])}]({job['url']}) — {safe(job['step'])}"
+
+
+def health(repo, request=api, now=None):
+    root = f"repos/{repo}"
+    branch = request("GET", root)["default_branch"]
+    head = request("GET", f"{root}/commits/{branch}")["sha"]
+    now = now or datetime.now(timezone.utc)
+    lanes = []
+    for name, workflow, event, max_hours in (
+            ("Compiler CI", "ci", "push", None),
+            ("Nightly", "nightly", "schedule", 48),
+            ("Runtime soak", "runtime-soak", "schedule", 216),
+            ("Release", "release", "push", None)):
+        query = {"event": event, "per_page": 1}
+        if workflow != "release":
+            query["branch"] = branch
+        path = f"{root}/actions/workflows/{workflow}.yml/runs?" + urlencode(query)
+        runs = request("GET", path)["workflow_runs"]
+        lane = dict(name=name, state="missing", jobs=[])
+        lanes.append(lane)
+        if not runs:
+            if workflow == "release":
+                lane["state"] = "no tags run"
+            continue
+        run = runs[0]
+        age = (now - datetime.fromisoformat(run["created_at"].replace("Z", "+00:00"))).total_seconds()/3600
+        state = run["conclusion"] or run["status"]
+        stale = (max_hours is not None and age > max_hours) or (workflow == "ci" and run["head_sha"] != head)
+        lane.update(state=state, stale=stale, created=run["created_at"], sha=run["head_sha"],
+                    url=f"https://github.com/{repo}/actions/runs/{int(run['id'])}")
+        if run["conclusion"] and state != "success":
+            lane["jobs"] = failed_jobs(repo, run["id"], request)
+    ok = all(lane["state"] in ("success", "no tags run") and not lane.get("stale") for lane in lanes)
+    return dict(repository=repo, branch=branch, sha=head, healthy=ok, lanes=lanes)
+
+
+def health_markdown(report):
+    lines = [f"### IRIS health · `{report['sha'][:12]}`", "", "| Pipeline | Result | Revision |",
+             "| --- | --- | --- |"]
+    for lane in report["lanes"]:
+        label = f"[{lane['name']}]({lane['url']})" if "url" in lane else lane["name"]
+        state = lane["state"] + (" · stale" if lane.get("stale") else "")
+        lines.append(f"| {label} | {state} | `{lane.get('sha', '-')[:12]}` |")
+    for lane in report["lanes"]:
+        if lane["jobs"]:
+            lines.extend(["", "**" + lane["name"] + "**"])
+            lines.extend(problem_line(job) for job in lane["jobs"][:8])
+    return "\n".join(lines)
+
+
+def report_health():
+    parser = argparse.ArgumentParser(description="Read IRIS operational health through gh.")
+    parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "Eclipse-Softworks/IRIS"))
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--check", action="store_true", help="exit 1 unless all monitored runs are healthy")
+    args = parser.parse_args(sys.argv[2:])
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repo):
+        parser.error("expected OWNER/REPOSITORY")
+    report = health(args.repo)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as summary:
+            print(health_markdown(report), file=summary)
+    print(json.dumps(report, indent=2) if args.json else health_markdown(report))
+    if args.check and not report["healthy"]:
+        sys.exit(1)
+
+
 def cli():
     parser = argparse.ArgumentParser(description="Run Pupil locally as the signed-in gh user.")
     parser.add_argument("number", type=int, help="pull request number")
-    parser.add_argument("command", choices=("status", "try", "retry", "r+", "r-"), default="status", nargs="?")
+    parser.add_argument("command", choices=("status", "why", "try", "retry", "r+", "r-"), default="status", nargs="?")
     parser.add_argument("sha", nargs="?")
     parser.add_argument("--repo", default="Eclipse-Softworks/IRIS")
     args = parser.parse_args()
@@ -218,7 +317,9 @@ def handle_event():
 
 if __name__ == "__main__":
     try:
-        if os.environ.get("GITHUB_ACTIONS") == "true":
+        if sys.argv[1:2] == ["health"]:
+            report_health()
+        elif os.environ.get("GITHUB_ACTIONS") == "true":
             handle_event()
         else:
             cli()

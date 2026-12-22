@@ -1,0 +1,31 @@
+name: Pupil health
+
+on:
+  schedule:
+    - cron: '30 10 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Check the default branch and scheduled builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/pupil.py health --check --json > health.json
+      - name: Save health report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pupil-health
+          path: health.json
+          retention-days: 30

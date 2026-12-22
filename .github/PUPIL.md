@@ -8,6 +8,8 @@ Run from a trusted checkout with Python 3.11+ and GitHub CLI signed in to the in
 
 ```sh
 gh auth status
+python .github/scripts/pupil.py health
+python .github/scripts/pupil.py 42 why
 python .github/scripts/pupil.py 42 status
 python .github/scripts/pupil.py 42 retry
 python .github/scripts/pupil.py 42 r+ 0123456789ab
@@ -20,6 +22,8 @@ After the workflow reaches the default branch, a collaborator with write permiss
 | --- | --- |
 | `@pupil help` | Command reference |
 | `@pupil status` | Current head, link to CI, gate and queue state |
+| `@pupil why` | First failing step and job link for each failure on the current PR revision |
+| `@pupil health` | Default branch, scheduled checks and latest release run |
 | `@pupil try` | Rerun the current revision's completed CI workflow |
 | `@pupil retry` | Retry failed jobs in that workflow |
 | `@pupil r+ 0123456789ab` | Enqueue the reviewed revision. Use 12–40 lowercase hex characters |
@@ -29,7 +33,7 @@ Try and retry require an existing GitHub PR run within the rerun window. Approve
 
 ## Activation order
 
-1. Review the branch against the current default branch. A push to `devops/**` tests the automation in isolation. A PR to master or main runs full CI. Fix outstanding compiler, packaging or runner failures before making the gate mandatory. Never skip the failing jobs to get a green gate.
+1. Review the branch against the current default branch. A push to `devops/**` runs Pipeline checks and Language checks. A PR to master or main runs full CI. Fix outstanding compiler, packaging or runner failures before making the gate mandatory. Never skip the failing jobs to get a green gate.
 2. Once the workflows are on the default branch, verify that **Pupil gate** reports from GitHub Actions on a normal PR. Replace obsolete required job names only after the new check exists. If organizational rules restrict write tokens, allow the command workflow the scoped permissions it declares.
 3. In Settings → Rules → Rulesets or the existing branch protection, target the exact default branch. Require PRs, add **Pupil gate** from GitHub Actions as a required check, and enable **Require merge queue**. A solo maintainer can leave the approval count at zero. Preserve other existing protections. Start with one PR per group, one concurrent build and a timeout long enough for the platform jobs, for example 90 minutes. Do not enable a second conflicting rule. See [GitHub merge queue setup](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue).
 4. Test a small PR. Request status, queue the reviewed SHA with the local CLI, and confirm CI runs on the merge group. Use `r-` while the entry is pending to test cancellation. Requeue only when ready to merge.
@@ -47,16 +51,26 @@ By default the **Pupil** workflow replies through `github-actions[bot]`. Help, s
 ## Pipeline map
 
 - **Pipeline checks** runs tests and actionlint on DevOps branches and as a reusable prerequisite of CI.
-- **CI** runs for PRs, merge groups, selected protected branch pushes, manual dispatches and release qualification. It calls Native Smoke, Install Smoke and v1-checks. The final **Pupil gate** summarizes prerequisites and rejects failed, skipped and cancelled jobs. Post-push benchmarks and fuzzing run separately from the merge decision.
+- **CI** runs for PRs, merge groups, selected protected branch pushes, manual dispatches and release qualification. It calls Native Smoke, Install Smoke and Language checks. The final **Pupil gate** summarizes prerequisites and rejects failed, skipped and cancelled jobs. Post-push benchmarks and fuzzing run separately from the merge decision.
 - **Release** verifies the version tag, reruns CI on the tagged commit, then permits packaging, signing and publication. Prereleases skip stable package channels. Pupil never creates tags.
 - **Nightly** and **Runtime Soak** remain scheduled and manually dispatchable. Check their independent results with `gh run list -R Eclipse-Softworks/IRIS --limit 20`.
 - **Dependabot** groups weekly updates for Actions, Cargo and the VS Code extension. It does not approve or merge updates.
+
+## Operating IRIS
+
+Use `python .github/scripts/pupil.py health --json --check` for machine-readable monitoring. Exit code 1 signals an unhealthy report. The daily **Pupil health** workflow runs at 10:30 UTC, writes a summary and keeps its JSON artifact for 30 days. It checks that CI covers the current default branch head, that nightly and soak started within 48 hours and nine days respectively, and that the latest tag workflow passed. A repository with no release runs is allowed. Missing, stale, running and failed required checks need attention. Follow the job links for logs. A failed release remains visible until a successful rerun or a later release.
+
+**Language checks** builds the workspace, exercises compiler diagnostics, package resolution, editor transports, standard library contracts, CUDA lowering and autodiff, runs two native tensor examples and compares five interpreted programs with separately built executables. It keeps logs and a benchmark measurement for 14 days. CUDA lowering checks run on the host. A hardware run is separate.
+
+**Performance** tracks previous binary size and emits a warning above 20% growth. Default branch and nightly measurements have separate caches. The first successful run establishes a baseline. Subsequent runs fail on invalid or missing timings or a slowdown greater than 50%. Inspect the JSON results, reproduce on the same runner type and retry transient noise. Failed comparisons do not replace the baseline. Cache eviction starts a new series.
+
+**Release** expects full and lightweight archives for each of six targets, eleven installers and one VSIX. The inventory validates the archive layout, LLVM marker and extension identity, then creates `release-manifest.json` and `SHA256SUMS.txt`. Verify a complete download with `sha256sum --check SHA256SUMS.txt`. Review the artifact attestations separately. For a packaging failure, inspect the named job and artifact before rerunning. If published contents are wrong, cut a corrected version and keep existing tags immutable. No release or signing credentials are needed to run the offline inventory tests.
 
 ## Local checks
 
 ```sh
 python -m pip install PyYAML==6.0.3
-python -m unittest discover -s .github/scripts -p "test_pupil*.py" -v
+python -m unittest discover -s .github/scripts -p "test_*.py" -v
 go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -shellcheck= -pyflakes=
 ```
 

@@ -111,6 +111,16 @@ class Commands(unittest.TestCase):
         self.command("try")
         self.assertEqual(len(self.writes), 2)
 
+    def test_why_links_first_failure_without_posting(self):
+        self.run["conclusion"] = "failure"
+        self.jobs.append(dict(name="Build @someone", id=12, conclusion="failure",
+                              steps=[dict(name="Compile", conclusion="failure")]))
+        reply = self.command("why")
+        self.assertIn("/runs/117/job/12", reply)
+        self.assertIn("Compile", reply)
+        self.assertNotIn("@someone", reply)
+        self.assertFalse(self.writes)
+
     def test_event_origin(self):
         for path, value in [("sender", {"id": 55}), ("action", "edited"), ("issue", {"number": 3}),
                             ("repository", {"full_name": "other/repo"})]:
@@ -149,7 +159,12 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(set(self.gate["needs"]), set(self.ci["jobs"]) - {"pupil", "bench", "fuzz"})
         for name in ("native-checks", "installation-checks", "language-checks"):
             path = self.ci["jobs"][name]["uses"].split("/")[-1]
-            self.assertEqual(set(self.workflows[path]["on"]), {"workflow_call", "workflow_dispatch"})
+            events = self.workflows[path]["on"]
+            expected = {"workflow_call", "workflow_dispatch"}
+            if name == "language-checks":
+                expected.add("push")
+                self.assertEqual(events["push"]["branches"], ["devops/**"])
+            self.assertEqual(set(events), expected)
 
     def test_run_gate_code_for_every_result(self):
         code = self.gate["steps"][0]["run"]

@@ -1,0 +1,156 @@
+"""Exercise monitoring, backend comparisons and release packaging offline."""
+from datetime import datetime, timezone
+import hashlib
+import io
+from pathlib import Path
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+import yaml
+
+from pupil import health, health_markdown
+from release_inventory import collect, TARGETS, INSTALLERS
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+import iris_diff_runner as parity
+
+
+class Monitoring(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        self.runs = {name: [dict(id=i, status="completed", conclusion="success",
+                                 head_sha="a"*40, created_at=self.now.isoformat())]
+                     for i, name in enumerate(["ci", "nightly", "runtime-soak", "release"], 1)}
+
+    def request(self, method, path):
+        self.assertEqual(method, "GET")
+        if path == "repos/org/iris":
+            return {"default_branch": "master"}
+        if path.endswith("/commits/master"):
+            return {"sha": "a"*40}
+        if "/jobs?" in path:
+            return {"jobs": [dict(id=77, name="Linux", conclusion="failure",
+                                  steps=[dict(name="Install", conclusion="failure")])]}
+        name = path.split("/workflows/")[1].split(".yml")[0]
+        return {"workflow_runs": self.runs[name]}
+
+    def report(self):
+        return health("org/iris", self.request, self.now)
+
+    def test_current(self):
+        self.assertTrue(self.report()["healthy"])
+        self.runs["release"] = []
+        self.assertTrue(self.report()["healthy"])
+
+    def test_missing_stale_or_wrong_head(self):
+        for name in ("nightly", "runtime-soak", "ci"):
+            with self.subTest(name=name):
+                run = self.runs[name].pop()
+                self.assertFalse(self.report()["healthy"])
+                self.runs[name].append(dict(run, created_at="2026-11-01T00:00:00Z", head_sha="b"*40))
+                self.assertFalse(self.report()["healthy"])
+                self.assertIn("stale", health_markdown(self.report()))
+                self.runs[name] = [run]
+
+    def test_failed_release(self):
+        self.runs["release"][0]["conclusion"] = "failure"
+        report = self.report()
+        self.assertFalse(report["healthy"])
+        self.assertIn("Install", health_markdown(report))
+        self.assertIn("/runs/4/job/77", health_markdown(report))
+
+
+class Backends(unittest.TestCase):
+    def test_trailing_numbers_are_output(self):
+        self.assertTrue(parity.equivalent("1\r\n0\r\n0\r\n", "1\n0\n"))
+        self.assertFalse(parity.equivalent("1\n0\n", "2\n"))
+        self.assertFalse(parity.equivalent("1\n", "1\n"))
+
+    def test_matching_failures_are_not_agreement(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(parity, "run", return_value=(1, "")):
+            self.assertFalse(parity.compare("iris", "bad.iris", Path(tmp))["passed"])
+
+
+class Release(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.out = self.root / "release"
+        for target in TARGETS:
+            for label in ("", "-lightweight"):
+                group = target + label
+                folder = self.root / group
+                folder.mkdir()
+                exe = ".exe" if "windows" in group else ""
+                entries = {"LICENSE": b"license", "LLVM_VERSION": b"23\n", "bin/iris"+exe: b"binary"}
+                if not label:
+                    entries["toolchain/llvm/bin/clang"+exe] = b"tool"
+                name = "iris-v1.0-" + group
+                if exe:
+                    with ZipFile(folder / (name+".zip"), "w") as archive:
+                        for key, data in entries.items():
+                            archive.writestr(key, data)
+                else:
+                    with tarfile.open(folder / (name+".tar.gz"), "w:gz") as archive:
+                        for key, data in entries.items():
+                            info = tarfile.TarInfo("./"+key)
+                            info.size = len(data)
+                            archive.addfile(info, io.BytesIO(data))
+        for group, extension in INSTALLERS.items():
+            folder = self.root / group
+            folder.mkdir()
+            path = folder / (group+extension)
+            if group == "vsix":
+                with ZipFile(path, "w") as vsix:
+                    vsix.writestr("extension/package.json", '{"name":"iris-lang","version":"1.0.0"}')
+            else:
+                path.write_bytes(b"package")
+
+    def inventory(self, llvm="23"):
+        return collect(self.root, self.out, "v1.0", llvm, "a"*40)
+
+    def test_workflow_matrix_matches_inventory(self):
+        workflow = Path(__file__).resolve().parents[1] / "workflows/release.yml"
+        jobs = yaml.load(workflow.read_text(encoding="utf8"), Loader=yaml.BaseLoader)["jobs"]
+        def matrix(job):
+            return jobs[job]["strategy"]["matrix"]["include"]
+        self.assertEqual({x["target"] for x in matrix("build")}, set(TARGETS))
+        self.assertEqual({"installer-"+x["installer"] for x in matrix("installers")}, INSTALLERS.keys()-{"vsix"})
+        self.assertIn("release_inventory.py", str(jobs["release"]["steps"]))
+
+    def test_checksums_and_manifest(self):
+        (self.root / "unrelated-ci-artifact.zip").write_bytes(b"unrelated")
+        self.assertEqual(len(self.inventory()["assets"]), 24)
+        sums = (self.out / "SHA256SUMS.txt").read_text().splitlines()
+        self.assertEqual(len(sums), 25)
+        for row in sums:
+            digest, name = row.split()
+            self.assertEqual(digest, hashlib.sha256((self.out/name).read_bytes()).hexdigest())
+
+    def test_missing_archive(self):
+        next((self.root/TARGETS[0]).iterdir()).unlink()
+        with self.assertRaisesRegex(ValueError, "expected one archive"):
+            self.inventory()
+
+    def test_duplicate_installer(self):
+        one, two = [next((self.root/f"installer-windows-{cpu}-portable").iterdir())
+                    for cpu in ("x64", "arm64")]
+        two.rename(two.with_name(one.name))
+        with self.assertRaisesRegex(ValueError, "duplicate asset"):
+            self.inventory()
+
+    def test_mismatched_llvm(self):
+        with self.assertRaisesRegex(ValueError, "LLVM_VERSION"):
+            self.inventory("99")
+
+    def test_missing_clang(self):
+        path = next((self.root/"aarch64-pc-windows-msvc").iterdir())
+        with ZipFile(path, "w") as archive:
+            archive.writestr("bin/iris.exe", b"binary")
+        with self.assertRaisesRegex(ValueError, "clang.exe"):
+            self.inventory()

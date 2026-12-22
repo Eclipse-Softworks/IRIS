@@ -122,8 +122,7 @@ jobs:
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update -yq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq build-essential pkg-config clang lld gdb libx11-dev libxkbcommon-dev libwayland-dev
+          bash .github/scripts/apt_install.sh build-essential pkg-config clang lld gdb libx11-dev libxkbcommon-dev libwayland-dev
           echo "IRIS_CLANG=/usr/bin/clang" >> "$GITHUB_ENV"
           # The native-debugger and worker-sandbox tests skip when their
           # prerequisites are missing; on Linux runners they must run, so a
@@ -215,46 +214,7 @@ jobs:
         run: cargo build --locked --release
 
       - name: Run benchmarks and collect results
-        run: |
-          mkdir -p bench-results
-          TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-          COMMIT=$(git rev-parse --short HEAD)
-          echo "{" > bench-results/results.json
-          echo "  \"timestamp\": \"${TIMESTAMP}\"," >> bench-results/results.json
-          echo "  \"commit\": \"${COMMIT}\"," >> bench-results/results.json
-          echo "  \"benchmarks\": [" >> bench-results/results.json
-          FIRST=true
-          for f in benches/*.iris; do
-            if [ -f "$f" ]; then
-              BENCH_NAME=$(basename "$f" .iris)
-              echo "=== Benchmarking $f ==="
-              OUTPUT=$(./target/release/iris bench "$f" -n 20 2>&1 || true)
-              # Extract the Total row's Mean time in ms (converting µs to ms when needed)
-              MEAN=$(echo "$OUTPUT" | python3 -c '
-          import re, sys
-          text = sys.stdin.read()
-          m = re.search(r"Total\s+[\d.]+(?:ms|µs)\s+([\d.]+)(ms|µs)", text)
-          if m:
-              val = float(m.group(1))
-              if m.group(2) == "µs":
-                  val /= 1000.0
-              print(f"{val:.4f}")
-          else:
-              print("0")
-          ')
-              if [ "$FIRST" = true ]; then
-                FIRST=false
-              else
-                echo "," >> bench-results/results.json
-              fi
-              echo "  { \"name\": \"${BENCH_NAME}\"," >> bench-results/results.json
-              echo "    \"mean_ms\": ${MEAN:-0} }" >> bench-results/results.json
-              echo "$OUTPUT"
-              echo ""
-            fi
-          done
-          echo "  ] }" >> bench-results/results.json
-          cat bench-results/results.json
+        run: python3 .github/scripts/collect_benchmarks.py ./target/release/iris bench-results/results.json
 
       - name: Upload benchmark results
         uses: actions/upload-artifact@v4
@@ -268,8 +228,8 @@ jobs:
         id: bench-baseline
         with:
           path: bench-baseline/
-          key: bench-baseline-v2-${{ runner.os }}
-          restore-keys: bench-baseline-v2-
+          key: bench-baseline-v3-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: bench-baseline-v3-${{ runner.os }}-
 
       - name: Check for performance regressions
         run: |
@@ -301,8 +261,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install system dependencies
         run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update -yq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq build-essential clang lld libclang-rt-dev
+          bash .github/scripts/apt_install.sh build-essential clang lld libclang-rt-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/cache@v4
         with:
