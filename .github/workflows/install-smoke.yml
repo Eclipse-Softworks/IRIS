@@ -1,41 +1,17 @@
 name: Install Smoke
 
 on:
+  workflow_call:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - 'installer/**'
-      - 'packaging/**'
-      - 'src/completions.rs'
-      - 'src/setup.rs'
-      - 'src/upgrade.rs'
-      - 'src/devtools.rs'
-      - 'src/codegen/build.rs'
-      - 'src/codegen/llvm_c_api.rs'
-      - 'src/codegen/app_bundle.rs'
-      - 'LLVM_VERSION'
-      - '.github/workflows/release.yml'
-      - '.github/workflows/install-smoke.yml'
-  push:
-    branches: [main, master]
-    paths:
-      - 'installer/**'
-      - 'packaging/**'
-      - 'src/completions.rs'
-      - 'src/setup.rs'
-      - 'src/upgrade.rs'
-      - 'src/devtools.rs'
-      - 'src/codegen/build.rs'
-      - 'src/codegen/llvm_c_api.rs'
-      - 'src/codegen/app_bundle.rs'
-      - 'LLVM_VERSION'
-      - '.github/workflows/release.yml'
-      - '.github/workflows/install-smoke.yml'
+
+permissions:
+  contents: read
 
 jobs:
   manifests-and-scripts:
     name: Package Manifests & Installer Scripts
     runs-on: ubuntu-latest
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
 
@@ -61,6 +37,7 @@ jobs:
   windows-clean-path:
     name: Windows Clean-PATH Install Smoke
     runs-on: windows-latest
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
 
@@ -76,7 +53,7 @@ jobs:
           LLVM_VER="$(tr -d '\r\n' < LLVM_VERSION)"
           LLVM_MAJOR="${LLVM_VER%%.*}"
           mkdir -p bundle-stage/bin bundle-stage/toolchain/llvm/bin
-          curl -fSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/clang+llvm-${LLVM_VER}-x86_64-pc-windows-msvc.tar.xz" -o llvm.tar.xz
+          curl --retry 4 --retry-all-errors -fSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/clang+llvm-${LLVM_VER}-x86_64-pc-windows-msvc.tar.xz" -o llvm.tar.xz
           tar xf llvm.tar.xz -C bundle-stage
           LLVM_ROOT="$(find bundle-stage -mindepth 1 -maxdepth 1 -type d -name 'clang+llvm-*' | head -1)"
           cp "$LLVM_ROOT/bin/clang.exe" bundle-stage/toolchain/llvm/bin/
@@ -186,6 +163,7 @@ jobs:
   linux-clean-container:
     name: Linux Clean-Container Install Smoke
     runs-on: ubuntu-latest
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
 
@@ -197,13 +175,13 @@ jobs:
 
       - name: Install UI build dependencies and LLVM bundle
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev rpm patchelf
+          sudo apt-get -o Acquire::Retries=4 -o APT::Update::Error-Mode=any update
+          sudo apt-get -o Acquire::Retries=4 install -y libx11-dev libxkbcommon-dev libwayland-dev rpm patchelf
 
           LLVM_VER="$(tr -d '\r\n' < LLVM_VERSION)"
           LLVM_MAJOR="${LLVM_VER%%.*}"
           mkdir -p bundle-stage/bin bundle-stage/toolchain/llvm/bin bundle-stage/toolchain/llvm/lib
-          curl -fSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/LLVM-${LLVM_VER}-Linux-X64.tar.xz" -o llvm.tar.xz
+          curl --retry 4 --retry-all-errors -fSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/LLVM-${LLVM_VER}-Linux-X64.tar.xz" -o llvm.tar.xz
           tar xf llvm.tar.xz -C bundle-stage
           LLVM_ROOT="$(find bundle-stage -mindepth 1 -maxdepth 1 -type d -name 'LLVM-*' | head -1)"
           cp -L "$LLVM_ROOT/bin/clang" "$LLVM_ROOT/bin/ld.lld" "$LLVM_ROOT/bin/lld" bundle-stage/toolchain/llvm/bin/ 2>/dev/null || true
@@ -235,7 +213,7 @@ jobs:
       - name: Test local installer inside bare ubuntu:24.04 container
         run: |
           docker run --rm -v "$PWD/bundle-stage:/bundle:ro" ubuntu:24.04 bash -euo pipefail -c '
-            apt-get update -qq && apt-get install -y -qq --no-install-recommends libc6-dev libgcc-13-dev ca-certificates >/dev/null
+            apt-get -o Acquire::Retries=4 update -qq && apt-get -o Acquire::Retries=4 install -y -qq --no-install-recommends libc6-dev libgcc-13-dev ca-certificates >/dev/null
             cp -a /bundle /tmp/bundle
             bash /tmp/bundle/install.sh --dir /tmp/iris-clean --no-modify-path --no-vscode --yes
             PATH="/tmp/iris-clean/bin:/usr/bin:/bin"
@@ -255,7 +233,7 @@ jobs:
       - name: Test .deb package inside bare ubuntu:24.04 container
         run: |
           docker run --rm -v "$PWD/installer/dist:/dist:ro" ubuntu:24.04 bash -euo pipefail -c '
-            apt-get update -qq && apt-get install -y -qq --no-install-recommends libc6-dev libgcc-13-dev >/dev/null
+            apt-get -o Acquire::Retries=4 update -qq && apt-get -o Acquire::Retries=4 install -y -qq --no-install-recommends libc6-dev libgcc-13-dev >/dev/null
             dpkg -i /dist/iris_*_amd64.deb
             PATH="/usr/bin:/bin"
             export PATH
@@ -287,6 +265,7 @@ jobs:
   macos-clean-path:
     name: macOS Clean-PATH Install Smoke
     runs-on: macos-latest
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
 
@@ -301,7 +280,7 @@ jobs:
           LLVM_VER="$(tr -d '\r\n' < LLVM_VERSION)"
           LLVM_MAJOR="${LLVM_VER%%.*}"
           mkdir -p bundle-stage/bin bundle-stage/toolchain/llvm/bin bundle-stage/toolchain/llvm/lib
-          curl -fSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/LLVM-${LLVM_VER}-macOS-ARM64.tar.xz" -o llvm.tar.xz
+          curl --retry 4 --retry-all-errors -fSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/LLVM-${LLVM_VER}-macOS-ARM64.tar.xz" -o llvm.tar.xz
           tar xf llvm.tar.xz -C bundle-stage
           LLVM_ROOT="$(find bundle-stage -mindepth 1 -maxdepth 1 -type d -name 'LLVM-*' | head -1)"
           cp -L "$LLVM_ROOT/bin/clang" "$LLVM_ROOT/bin/ld.lld" "$LLVM_ROOT/bin/lld" bundle-stage/toolchain/llvm/bin/ 2>/dev/null || true

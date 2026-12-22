@@ -10,17 +10,47 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write        # needed to create the GitHub Release
-  id-token: write        # needed for sigstore signing
-  attestations: write    # needed for artifact attestations
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
 
 jobs:
+  qualification:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  verify:
+    name: Verify release tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Match the tag to the compiler version
+        id: version
+        shell: python
+        run: |
+          import os, tomllib
+          with open("Cargo.toml", "rb") as manifest:
+              version = tomllib.load(manifest)["package"]["version"]
+          if os.environ["GITHUB_REF_NAME"] != f"v{version}":
+              raise SystemExit(f"Expected tag v{version} for this compiler")
+          prerelease = "-" in version.split("+", 1)[0]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"prerelease={str(prerelease).lower()}", file=output)
+
   # ───────────────────────────── build matrix ─────────────────────────────
   build:
+    needs: [verify, qualification]
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -654,6 +684,7 @@ jobs:
 
   # ─────────────────────────── VS Code extension ──────────────────────────
   extension:
+    needs: [verify, qualification]
     name: Package VS Code Extension
     runs-on: ubuntu-latest
     defaults:
@@ -679,8 +710,14 @@ jobs:
 
   # ──────────────────────────── GitHub Release ────────────────────────────
   release:
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     name: Create GitHub Release
-    needs: [build, installers, extension]
+    outputs:
+      prerelease: ${{ needs.verify.outputs.prerelease }}
+    needs: [verify, qualification, build, installers, extension]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -790,7 +827,7 @@ jobs:
             release-files/SHA256SUMS.txt
           generate_release_notes: true
           draft: false
-          prerelease: false
+          prerelease: ${{ needs.verify.outputs.prerelease }}
 
       - name: Upload SHA256SUMS artifact
         uses: actions/upload-artifact@v4
@@ -800,6 +837,7 @@ jobs:
 
   # ─────────────────────── Post-Release Publishing ─────────────────────────
   publish-extension:
+    if: needs.release.outputs.prerelease == 'false'
     name: Publish VS Code Extension (Marketplace & Open VSX)
     needs: [release]
     runs-on: ubuntu-latest
@@ -839,6 +877,7 @@ jobs:
           npx --yes ovsx publish "$VSIX_FILE" -p "$OVSX_PAT"
 
   publish-package-managers:
+    if: needs.release.outputs.prerelease == 'false'
     name: Generate & Publish Package Manager Manifests
     needs: [release]
     runs-on: ubuntu-latest
@@ -928,6 +967,7 @@ jobs:
           token: ${{ secrets.WINGET_TOKEN }}
 
   publish-linux-repos:
+    if: needs.release.outputs.prerelease == 'false'
     name: Build Static APT & RPM Repositories
     needs: [release]
     runs-on: ubuntu-latest
