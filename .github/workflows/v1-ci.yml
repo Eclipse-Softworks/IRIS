@@ -1,19 +1,21 @@
 name: v1-checks
 
 on:
-  push:
-    branches: [master, main]
-  pull_request:
-    branches: [master, main]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
       - name: Setup Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.x'
 
@@ -22,9 +24,13 @@ jobs:
         with:
           components: clippy,rustfmt
 
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update -yq
+          sudo apt-get install -yq clang lld libx11-dev libxkbcommon-dev libwayland-dev
       - name: Build IRIS
         run: |
-          cargo build --workspace --bins --verbose
+          cargo build --locked --workspace --bins --verbose
 
       - name: Run differential tests (interpreter vs native)
         run: |
@@ -34,7 +40,7 @@ jobs:
             examples/03_types/generics.iris \
             --iris target/debug/iris
 
-      - name: Run perf gate (requires baseline committed)
+      - name: Run benchmark smoke test (compare if a baseline exists)
         run: |
           python3 tools/iris_perf_gate.py benches/binary_search_bench.iris \
             --runs 3 \

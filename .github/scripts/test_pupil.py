@@ -1,0 +1,183 @@
+"""Command and workflow contract tests. No GitHub credentials or writes."""
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import yaml
+
+from pupil import DEQUEUE, ENQUEUE, GATE, QUERY, Failure, Pupil
+
+
+class Commands(unittest.TestCase):
+    def setUp(self):
+        self.role = "write"
+        self.pr = dict(id="PR_id", state="OPEN", headRefOid="a"*40, baseRefName="master",
+                       isDraft=False, isInMergeQueue=False, mergeable="MERGEABLE",
+                       reviewDecision=None, headRepository={"databaseId": 24}, headRefName="work")
+        self.run = dict(id=117, event="pull_request", head_sha="a"*40,
+                        path=".github/workflows/ci.yml", head_repository={"id": 24},
+                        head_branch="work", pull_requests=[dict(number=3, base={"ref": "master"})],
+                        conclusion="success", status="completed")
+        self.jobs = [dict(name=GATE, conclusion="success")]
+        self.writes = []
+        self.bot = Pupil("team/iris", 3, self.request, queue_access=True)
+        self.event = dict(action="created", repository={"full_name": "team/iris"}, sender={"id": 1},
+                          issue={"number": 3, "pull_request": {}},
+                          comment=dict(body="@pupil status", user=dict(id=1, type="User", login="dev")))
+
+    def request(self, method, endpoint, body=None):
+        if endpoint == "graphql" and body["query"] == QUERY:
+            return {"data": {"repository": {"pullRequest": self.pr}}}
+        if method == "POST":
+            self.writes.append((endpoint, body))
+            return {}
+        if endpoint.endswith("/collaborators/dev/permission"):
+            return {"permission": self.role}
+        if endpoint.startswith("repos/team/iris/actions/workflows/ci.yml/runs?"):
+            self.assertIn("head_sha=" + self.pr["headRefOid"], endpoint)
+            return {"workflow_runs": [self.run]}
+        if endpoint.startswith("repos/team/iris/actions/runs/117/jobs?"):
+            return {"jobs": self.jobs}
+        self.fail(endpoint)
+
+    def command(self, command="r+ aaaaaaaaaaaa"):
+        return self.bot.execute("@pupil " + command, "dev")
+
+    def test_single_maintainer_can_enqueue_exact_revision(self):
+        self.assertIn("Queued", self.command())
+        self.assertEqual(self.writes, [("graphql", dict(query=ENQUEUE, variables=dict(
+            id="PR_id", sha=self.pr["headRefOid"])))])
+        self.pr["isInMergeQueue"] = True
+        self.command()
+        self.assertEqual(len(self.writes), 1)
+        self.command("r-")
+        self.assertEqual(self.writes[-1][1], dict(query=DEQUEUE, variables=dict(id="PR_id")))
+
+    def test_reject_untrusted_and_malformed_commands(self):
+        for role in ("read", "triage", "none"):
+            self.role = role
+            for command in ("r+ aaaaaaaaaaaa", "try", "retry", "r-", "status"):
+                self.assertIsNone(self.command(command))
+        self.role = "admin"
+        for cmd in ("r+", "r+ aaaa", "r+ bbbbbbbbbbbb", "try\nr+", "try; echo x", "try $(date)"):
+            self.command(cmd)
+        self.assertEqual(self.writes, [])
+
+    def test_pr_requirements(self):
+        original = deepcopy(self.pr)
+        for key, value in [("reviewDecision", "CHANGES_REQUESTED"), ("reviewDecision", "REVIEW_REQUIRED"),
+                           ("mergeable", "UNKNOWN"), ("state", "CLOSED"), ("isDraft", True),
+                           ("baseRefName", "dev"), ("headRefOid", "b"*40)]:
+            self.pr = dict(original, **{key: value})
+            self.command()
+        self.assertEqual(self.writes, [])
+
+    def test_reject_stale_unrelated_or_unproven_builds(self):
+        original = deepcopy(self.run)
+        for key, value in [("head_sha", "c"*40), ("head_repository", {"id": 55}),
+                           ("head_branch", "other"), ("event", "push"), ("path", "other.yml"),
+                           ("pull_requests", [dict(number=42)]), ("status", "queued"),
+                           ("conclusion", "failure")]:
+            self.run = dict(original, **{key: value})
+            self.command()
+        self.run = original
+        for jobs in ([], [dict(name=GATE, conclusion="skipped")], self.jobs * 2):
+            self.jobs = jobs
+            self.command()
+        self.assertEqual(self.writes, [])
+
+    def test_no_direct_merge_fallback(self):
+        self.bot.queue_access = False
+        self.command()
+        self.pr["isInMergeQueue"] = True
+        self.command("r-")
+        self.assertEqual(self.writes, [])
+
+    def test_retry_and_try_only_current_pr_ci(self):
+        self.command("retry")
+        self.assertEqual(self.writes, [])
+        self.run["conclusion"] = "failure"
+        self.command("retry")
+        self.command("try")
+        self.assertEqual([w[0] for w in self.writes],
+                         ["repos/team/iris/actions/runs/117/" + op
+                          for op in ("rerun-failed-jobs", "rerun")])
+        self.run["status"] = "in_progress"
+        self.command("try")
+        self.assertEqual(len(self.writes), 2)
+
+    def test_event_origin(self):
+        for path, value in [("sender", {"id": 55}), ("action", "edited"), ("issue", {"number": 3}),
+                            ("repository", {"full_name": "other/repo"})]:
+            self.bot.handle(dict(self.event, **{path: value}))
+        self.assertEqual(self.writes, [])
+        self.bot.handle(self.event)
+        self.assertEqual(self.writes[0][0], "repos/team/iris/issues/3/comments")
+        self.assertIn("aaaaaaaaaaaa", self.writes[0][1]["body"])
+
+    def test_api_failure_does_not_report_success(self):
+        def fail(method, endpoint, body=None):
+            if endpoint == "graphql" and body["query"] == ENQUEUE:
+                raise Failure("Queue rejected")
+            return self.request(method, endpoint, body)
+        self.bot.request = fail
+        self.event["comment"]["body"] = "@pupil r+ aaaaaaaaaaaa"
+        with self.assertRaises(Failure):
+            self.bot.handle(self.event)
+        self.assertIn("Queue rejected", self.writes[0][1]["body"])
+
+
+class Pipeline(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        root = Path(__file__).resolve().parents[1] / "workflows"
+        cls.workflows = {p.name: yaml.load(p.read_text(encoding="utf8"), Loader=yaml.BaseLoader)
+                         for p in root.glob("*.yml")}
+        cls.ci = cls.workflows["ci.yml"]
+        cls.gate = cls.ci["jobs"]["pupil"]
+
+    def test_complete_merge_gate(self):
+        self.assertEqual(self.gate["name"], GATE)
+        self.assertEqual(self.gate["if"], "always()")
+        self.assertEqual(self.ci["on"]["merge_group"]["types"], ["checks_requested"])
+        self.assertIn("pull_request", self.ci["on"])
+        self.assertEqual(set(self.gate["needs"]), set(self.ci["jobs"]) - {"pupil", "bench", "fuzz"})
+        for name in ("native-checks", "installation-checks", "language-checks"):
+            path = self.ci["jobs"][name]["uses"].split("/")[-1]
+            self.assertEqual(set(self.workflows[path]["on"]), {"workflow_call", "workflow_dispatch"})
+
+    def test_run_gate_code_for_every_result(self):
+        code = self.gate["steps"][0]["run"]
+        with tempfile.TemporaryDirectory() as tmp:
+            for result in ("success", "failure", "cancelled", "skipped", None):
+                jobs = {"one": {"result": "success"}, "two": {"result": result}} if result else {}
+                env = dict(os.environ, RESULTS=json.dumps(jobs), GITHUB_STEP_SUMMARY=str(Path(tmp)/"summary"))
+                proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True)
+                self.assertEqual(proc.returncode == 0, result == "success", proc.stderr)
+
+    def test_release_and_bot_boundaries(self):
+        release = self.workflows["release.yml"]["jobs"]
+        self.assertEqual(release["qualification"]["uses"], "./.github/workflows/ci.yml")
+        for job in ("build", "extension", "release"):
+            self.assertTrue({"verify", "qualification"}.issubset(release[job]["needs"]))
+        for name, job in release.items():
+            if name.startswith("publish-"):
+                self.assertEqual(job["if"], "needs.release.outputs.prerelease == 'false'")
+        bot = self.workflows["pupil.yml"]
+        self.assertEqual(bot["on"], {"issue_comment": {"types": ["created"]}})
+        job = bot["jobs"]["command"]
+        self.assertEqual(job["permissions"]["contents"], "read")
+        self.assertEqual(job["steps"][0]["with"]["ref"], "${{ github.sha }}")
+        for step in job["steps"]:
+            if "uses" in step:
+                self.assertRegex(step["uses"], r"@[a-f0-9]{40}$")
+            self.assertNotIn("github.event.comment.body", step.get("run", ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

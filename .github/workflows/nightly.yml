@@ -16,7 +16,7 @@ on:
         default: '1800'
 
 permissions:
-  contents: write
+  contents: read
   actions: read
 
 env:
@@ -26,6 +26,8 @@ env:
 jobs:
   # ───────────────────── extended fuzz campaign ─────────────────────
   fuzz:
+    env:
+      FUZZ_TIME: ${{ inputs.fuzz_time || '1800' }}
     name: Extended Fuzz (${{ matrix.target }})
     runs-on: ubuntu-latest
     strategy:
@@ -59,7 +61,7 @@ jobs:
         continue-on-error: true
         run: |
           cargo +nightly fuzz run ${{ matrix.target }} --target x86_64-unknown-linux-gnu -- \
-            -max_total_time=${{ github.event.inputs.fuzz_time || '1800' }} -max_len=8192
+            -max_total_time="$FUZZ_TIME" -max_len=8192
       - name: Upload crash artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -266,6 +268,8 @@ jobs:
                   $pass++
               } else {
                   Write-Host "  FAIL (exit $($proc.ExitCode))"
+                  Write-Host ($errTask.GetAwaiter().GetResult())
+                  Write-Host ($outTask.GetAwaiter().GetResult())
                   $fail++
               }
           }

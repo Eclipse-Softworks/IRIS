@@ -5,13 +5,21 @@
 name: CI
 
 on:
+  workflow_dispatch:
+  workflow_call:
+  merge_group:
+    types: [checks_requested]
   push:
     branches: [master, main, dev]
   pull_request:
     branches: [master, main]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -20,6 +28,18 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  automation:
+    uses: ./.github/workflows/pipeline-checks.yml
+
+  native-checks:
+    uses: ./.github/workflows/native-smoke.yml
+
+  installation-checks:
+    uses: ./.github/workflows/install-smoke.yml
+
+  language-checks:
+    uses: ./.github/workflows/v1-ci.yml
+
   fmt:
     name: Formatting
     runs-on: ubuntu-latest
@@ -47,7 +67,7 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ runner.os }}-cargo-clippy-${{ hashFiles('**/Cargo.lock') }}
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
 
   test:
     name: Test (${{ matrix.os }} ${{ matrix.arch }})
@@ -140,15 +160,15 @@ jobs:
 
       - name: Build
         if: ${{ !matrix.cross }}
-        run: cargo build --verbose --target ${{ matrix.target }}
+        run: cargo build --locked --verbose --target ${{ matrix.target }}
 
       - name: Build (cross-compile)
         if: ${{ matrix.cross }}
-        run: cargo build --verbose --target ${{ matrix.target }}
+        run: cargo build --locked --verbose --target ${{ matrix.target }}
 
       - name: Run tests
         if: ${{ !matrix.cross }}
-        run: cargo test --verbose --target ${{ matrix.target }}
+        run: cargo test --locked --verbose --target ${{ matrix.target }}
 
       - name: Run tests (cross — build only)
         if: ${{ matrix.cross }}
@@ -171,6 +191,7 @@ jobs:
       - name: Package VSIX
         run: npx @vscode/vsce package --no-dependencies
       - uses: actions/upload-artifact@v4
+        if: github.ref_type != 'tag'
         with:
           name: vsix
           path: vscode-iris/*.vsix
@@ -191,7 +212,7 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-bench-${{ hashFiles('**/Cargo.lock') }}
       - name: Build release
-        run: cargo build --release
+        run: cargo build --locked --release
 
       - name: Run benchmarks and collect results
         run: |
@@ -292,11 +313,11 @@ jobs:
           key: sanitize-${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: sanitize-${{ runner.os }}-cargo-
       - name: Differential tester under ASan
-        run: cargo test --test differential -- --nocapture
+        run: cargo test --locked --test differential -- --nocapture
       - name: Corpus under ASan (both backends agree)
-        run: cargo test --test iris_corpus the_two_backends_agree -- --nocapture
+        run: cargo test --locked --test iris_corpus the_two_backends_agree -- --nocapture
       - name: Closure, array and heap regressions under ASan
-        run: cargo test --test native_heap_arrays --test spawn_capture_regression
+        run: cargo test --locked --test native_heap_arrays --test spawn_capture_regression
 
   fuzz:
     name: Fuzz Testing
@@ -331,3 +352,26 @@ jobs:
           name: fuzz-corpus-${{ github.sha }}
           path: fuzz/corpus/
           retention-days: 30
+
+  pupil:
+    name: Pupil gate
+    if: always()
+    needs: [automation, native-checks, installation-checks, language-checks, fmt, clippy, test, extension, sanitize]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every prerequisite to succeed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        shell: python
+        run: |
+          import json, os
+          jobs = json.loads(os.environ["RESULTS"])
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print("### Pupil gate\n\n| Job | Result |\n|---|---|", file=out)
+              for job, status in jobs.items():
+                  print(f"| {job} | {status['result']} |", file=out)
+          blocked = [job for job, status in jobs.items() if status["result"] != "success"]
+          if not jobs or blocked:
+              raise SystemExit("Pupil blocked on " + (", ".join(blocked) or "missing results"))

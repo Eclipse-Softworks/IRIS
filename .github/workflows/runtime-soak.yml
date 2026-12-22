@@ -10,7 +10,11 @@ on:
         required: false
         default: '7200000'
 
+permissions:
+  contents: read
+
 env:
+  SOAK_DURATION: ${{ inputs.duration_ms || '7200000' }}
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -60,6 +64,16 @@ jobs:
           $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "IRIS_CLANG=$llvmBin\clang.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+      - name: Install MinGW UCRT64 sysroot (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          C:/msys64/usr/bin/pacman.exe -S --noconfirm --needed \
+            mingw-w64-ucrt-x86_64-gcc \
+            mingw-w64-ucrt-x86_64-sqlite3
+          cp -f /c/msys64/ucrt64/bin/libsqlite3-0.dll /c/msys64/ucrt64/bin/sqlite3.dll || true
+          echo "C:/msys64/ucrt64/bin" >> "$GITHUB_PATH"
+
       - name: Install LLVM toolchain (macOS)
         if: runner.os == 'macOS'
         run: |
@@ -93,10 +107,9 @@ jobs:
       - name: Run soak binary (Unix)
         if: matrix.shell_family == 'unix'
         run: |
-          DURATION="${{ github.event.inputs.duration_ms }}"
-          if [ -z "$DURATION" ]; then
-            DURATION=7200000
-          fi
+          set -o pipefail
+          DURATION="$SOAK_DURATION"
+          [[ "$DURATION" =~ ^[0-9]{1,7}$ ]] && (( 10#$DURATION > 0 && 10#$DURATION < 9000000 )) || exit 2
           IRIS_SOAK_DURATION_MS="$DURATION" \
           IRIS_SOAK_REPORT_MS=300000 \
           IRIS_SOAK_WIDTH=256 \
@@ -106,9 +119,9 @@ jobs:
         if: matrix.shell_family == 'windows'
         shell: powershell
         run: |
-          $duration = '${{ github.event.inputs.duration_ms }}'
-          if ([string]::IsNullOrWhiteSpace($duration)) {
-            $duration = '7200000'
+          $duration = $env:SOAK_DURATION
+          if ($duration -notmatch '^[0-9]{1,7}$' -or ([int]$duration -le 0 -or [int]$duration -ge 9000000)) {
+            throw 'Expected duration_ms between 1 and 8999999'
           }
 
           $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -116,18 +129,20 @@ jobs:
           $psi.UseShellExecute = $false
           $psi.RedirectStandardOutput = $true
           $psi.RedirectStandardError = $true
-          $psi.Environment['IRIS_SOAK_DURATION_MS'] = $duration
-          $psi.Environment['IRIS_SOAK_REPORT_MS'] = '300000'
-          $psi.Environment['IRIS_SOAK_WIDTH'] = '256'
+          $psi.EnvironmentVariables['IRIS_SOAK_DURATION_MS'] = $duration
+          $psi.EnvironmentVariables['IRIS_SOAK_REPORT_MS'] = '300000'
+          $psi.EnvironmentVariables['IRIS_SOAK_WIDTH'] = '256'
 
           $proc = [System.Diagnostics.Process]::Start($psi)
+          $readOut = $proc.StandardOutput.ReadToEndAsync()
+          $readErr = $proc.StandardError.ReadToEndAsync()
           if (-not $proc.WaitForExit(9000000)) {
             try { $proc.Kill() } catch {}
             throw 'Runtime soak timed out'
           }
 
-          $stdout = $proc.StandardOutput.ReadToEnd()
-          $stderr = $proc.StandardError.ReadToEnd()
+          $stdout = $readOut.GetAwaiter().GetResult()
+          $stderr = $readErr.GetAwaiter().GetResult()
 
           $stdout | Out-File -FilePath runtime-soak.log -Encoding utf8
           if ($stderr) {

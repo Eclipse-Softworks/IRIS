@@ -1,13 +1,14 @@
 name: Native Smoke
 
 on:
-  push:
-    branches: [master, main, dev]
-  pull_request:
-    branches: [master, main]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: native-smoke-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
