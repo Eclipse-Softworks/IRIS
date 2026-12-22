@@ -140,7 +140,7 @@ jobs:
           esac
 
           if [[ -n "${LLVM_ARCHIVE:-}" ]]; then
-            curl -fSL "${LLVM_BASE}/${LLVM_ARCHIVE}" -o toolchain-dl/llvm.tar.xz
+            curl --retry 4 --retry-all-errors -fSL "${LLVM_BASE}/${LLVM_ARCHIVE}" -o toolchain-dl/llvm.tar.xz
             tar xf toolchain-dl/llvm.tar.xz -C toolchain-dl
             LLVM_ROOT="$(find toolchain-dl -mindepth 1 -maxdepth 1 -type d ! -name llvm | head -1)"
             test -n "${LLVM_ROOT}"
@@ -300,17 +300,17 @@ jobs:
               export DYLD_FALLBACK_LIBRARY_PATH="$PWD/toolchain/llvm/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}"
             fi
           fi
-          IRIS_GENERATE_PREBUILT=1 cargo check --target ${{ matrix.target }}
+          IRIS_GENERATE_PREBUILT=1 cargo check --locked --target ${{ matrix.target }}
 
       - name: Build release binary and UI host
         shell: bash
         run: |
-          IRIS_WATCH_GIT=1 cargo build --release --target ${{ matrix.target }}
+          IRIS_WATCH_GIT=1 cargo build --locked --release --target ${{ matrix.target }}
           if [[ "${{ matrix.target }}" == "aarch64-unknown-linux-gnu" ]]; then
-            cargo build --release -p iris_ui_host --target ${{ matrix.target }} || \
+            cargo build --locked --release -p iris_ui_host --target ${{ matrix.target }} || \
               echo "Skipping iris_ui_host on cross ARM64 Linux target without ARM64 X11/Wayland dev sysroot"
           else
-            cargo build --release -p iris_ui_host --target ${{ matrix.target }}
+            cargo build --locked --release -p iris_ui_host --target ${{ matrix.target }}
           fi
 
       - name: Sign Windows binaries (optional)
@@ -758,17 +758,7 @@ jobs:
             echo "### Platform Installers"
             echo "| Platform | Installer | Install command |"
             echo "|----------|-----------|-----------------|"
-            echo "| Linux x64   | \`iris_${VERSION}_x86_64.deb\` | \`sudo dpkg -i iris_${VERSION}_x86_64.deb\` |"
-            echo "| Linux ARM64 | \`iris_${VERSION}_aarch64.deb\` | \`sudo dpkg -i iris_${VERSION}_aarch64.deb\` |"
-            echo "| Linux x64   | \`iris-${VERSION}-1.x86_64.rpm\` | \`sudo rpm -i iris-${VERSION}-1.x86_64.rpm\` |"
-            echo "| Linux ARM64 | \`iris-${VERSION}-1.aarch64.rpm\` | \`sudo rpm -i iris-${VERSION}-1.aarch64.rpm\` |"
-            echo "| macOS x64   | \`IRIS-${VERSION}-macos-x86_64.pkg\` | Double-click or \`sudo installer -pkg ... -target /\` |"
-            echo "| macOS ARM64 | \`IRIS-${VERSION}-macos-aarch64.pkg\` | Double-click or \`sudo installer -pkg ... -target /\` |"
-            echo "| macOS x64   | \`IRIS-${VERSION}-macos-x86_64.dmg\` | Mount and run Install script |"
-            echo "| macOS ARM64 | \`IRIS-${VERSION}-macos-aarch64.dmg\` | Mount and run Install script |"
-            echo "| Windows x64 | \`IRIS-${VERSION}-windows-x86_64-portable.zip\` | Extract and add to PATH |"
-            echo "| Windows ARM64 | \`IRIS-${VERSION}-windows-aarch64-portable.zip\` | Extract and add to PATH |"
-            echo "| Windows x64 | \`IRIS-${VERSION}-windows-x64-setup.exe\` | GUI installer (auto-downloads missing LLVM/MinGW/Git/MSVC) |"
+            python3 .github/scripts/release_inventory.py --installer-table release-files/release-manifest.json
             echo ""
             echo "### VS Code Extension"
             echo "\`\`\`bash"

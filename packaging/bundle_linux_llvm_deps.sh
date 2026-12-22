@@ -21,12 +21,11 @@ fi
 
 case "$ARCH" in
     x86_64|amd64)
-        docker run --rm -i \
+        bash "$(dirname "$0")/ubuntu_container.sh" 22.04 \
             -v "$LLVM_ABS:/llvm" \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
-            ubuntu:22.04 \
-            bash -euo pipefail <<'DOCKER_X64'
+            <<'DOCKER_X64'
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
@@ -95,19 +94,18 @@ chown -R "$HOST_UID:$HOST_GID" /llvm/lib
 DOCKER_X64
         ;;
     aarch64|arm64)
-        docker run --rm -i \
+        bash "$(dirname "$0")/ubuntu_container.sh" 22.04 \
             -v "$LLVM_ABS:/llvm" \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
-            ubuntu:22.04 \
-            bash -euo pipefail <<'DOCKER_ARM64'
+            <<'DOCKER_ARM64'
 export DEBIAN_FRONTEND=noninteractive
 dpkg --add-architecture arm64
 cat > /etc/apt/sources.list <<'APTEOF'
-deb [arch=amd64] http://archive.ubuntu.com/ubuntu jammy main universe
-deb [arch=amd64] http://archive.ubuntu.com/ubuntu jammy-updates main universe
-deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy main universe
-deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy-updates main universe
+deb [arch=amd64] https://archive.ubuntu.com/ubuntu jammy main universe
+deb [arch=amd64] https://archive.ubuntu.com/ubuntu jammy-updates main universe
+deb [arch=arm64] https://ports.ubuntu.com/ubuntu-ports jammy main universe
+deb [arch=arm64] https://ports.ubuntu.com/ubuntu-ports jammy-updates main universe
 APTEOF
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends binutils python3 >/dev/null
