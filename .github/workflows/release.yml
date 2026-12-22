@@ -62,6 +62,7 @@ jobs:
     env:
       TAG: ${{ needs.verify.outputs.tag }}
     name: Build (${{ matrix.target }})
+    timeout-minutes: 45
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -135,14 +136,7 @@ jobs:
               LLVM_ARCHIVE="LLVM-${LLVM_VER}-Linux-ARM64.tar.xz"
               ;;
             x86_64-apple-darwin)
-              # Upstream no longer publishes Intel macOS archives. Homebrew
-              # builds current LLVM for the Intel runner architecture.
-              brew install --quiet llvm
-              BREW_LLVM="$(brew --prefix llvm)"
-              mkdir -p toolchain-dl/llvm/bin toolchain-dl/llvm/lib
-              cp -a "${BREW_LLVM}/bin/"* toolchain-dl/llvm/bin/
-              cp -a "${BREW_LLVM}/lib/"*.dylib toolchain-dl/llvm/lib/
-              cp -a "${BREW_LLVM}/lib/clang" toolchain-dl/llvm/lib/
+              bash packaging/intel_macos_llvm.sh "$PWD/toolchain-dl/llvm"
               ;;
             aarch64-apple-darwin)
               LLVM_ARCHIVE="LLVM-${LLVM_VER}-macOS-ARM64.tar.xz"
@@ -287,8 +281,20 @@ jobs:
             ) || true  # ensure subshell failure never kills the step
           fi
 
+          if [[ "${{ matrix.target }}" == "x86_64-apple-darwin" ]]; then
+            cp -a toolchain-dl/llvm/lib/*.dylib toolchain/llvm/lib/
+            cp -R toolchain-dl/llvm/licenses toolchain/llvm/
+          fi
+
           # Cleanup the large download
           rm -rf toolchain-dl
+          if [[ "${{ matrix.target }}" == "x86_64-apple-darwin" ]]; then
+            toolchain/llvm/bin/clang --version
+            toolchain/llvm/bin/ld.lld --version
+            printf '#include <stdio.h>\nint main(void) { return 0; }\n' |
+              toolchain/llvm/bin/clang -isysroot "$(xcrun --show-sdk-path)" -x c - -o "$RUNNER_TEMP/hello"
+            "$RUNNER_TEMP/hello"
+          fi
 
           echo "--- Toolchain contents ---"
           find toolchain -type f | head -30 || true

@@ -146,6 +146,17 @@ class Release(unittest.TestCase):
     def inventory(self, llvm="23"):
         return collect(self.root, self.out, "v1.0", llvm, "a"*40)
 
+    def test_intel_llvm_packages_are_pinned(self):
+        root = Path(__file__).resolve().parents[2]
+        llvm = (root/"LLVM_VERSION").read_text().strip()
+        entries = (root/"packaging/llvm-osx-64.lock").read_text().splitlines()
+        urls = [line for line in entries if line and not line.startswith("#")]
+        self.assertEqual(urls.pop(0), "@EXPLICIT")
+        for url in urls:
+            self.assertRegex(url, r"^https://conda[.]anaconda[.]org/conda-forge/(osx-64|noarch)/[^/]+#[a-f0-9]{64}$")
+        for name in ("clang-"+llvm.split(".")[0], "lld", "llvm-tools"):
+            self.assertTrue(any(f"/{name}-{llvm}-" in url for url in urls))
+
     def test_workflow_matrix_matches_inventory(self):
         workflow = Path(__file__).resolve().parents[1] / "workflows/release.yml"
         jobs = yaml.load(workflow.read_text(encoding="utf8"), Loader=yaml.BaseLoader)["jobs"]

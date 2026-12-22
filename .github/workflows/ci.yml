@@ -132,8 +132,13 @@ jobs:
       - name: Install LLVM toolchain (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install llvm
-          LLVM_PREFIX="$(brew --prefix llvm)"
+          if [[ "$(uname -m)" == x86_64 ]]; then
+            LLVM_PREFIX="$RUNNER_TEMP/intel-llvm"
+            bash packaging/intel_macos_llvm.sh "$LLVM_PREFIX"
+          else
+            brew install llvm
+            LLVM_PREFIX="$(brew --prefix llvm)"
+          fi
           echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
           echo "IRIS_CLANG=$LLVM_PREFIX/bin/clang" >> "$GITHUB_ENV"
           echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
