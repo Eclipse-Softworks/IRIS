@@ -362,6 +362,11 @@ fn local_reason(func: &IrFunction) -> Option<String> {
                 | IrInstr::ConstFloat { .. }
                 | IrInstr::ConstBool { .. } => true,
                 IrInstr::ConstStr { result, .. } => panic_msgs.contains(result),
+                // Launch arguments borrow tensor storage from the host. Host
+                // reference counts have no representation in a device kernel.
+                IrInstr::Retain { ptr } | IrInstr::Release { ptr, .. } => {
+                    matches!(func.value_type(*ptr).and_then(dv), Some((Dv::Tensor, _)))
+                }
                 IrInstr::Panic { msg, .. } => func
                     .blocks()
                     .iter()
@@ -989,7 +994,9 @@ fn emit_instr(
         IrInstr::ConstInt { .. }
         | IrInstr::ConstFloat { .. }
         | IrInstr::ConstBool { .. }
-        | IrInstr::ConstStr { .. } => {}
+        | IrInstr::ConstStr { .. }
+        | IrInstr::Retain { .. }
+        | IrInstr::Release { .. } => {}
         IrInstr::BinOp {
             result,
             op,

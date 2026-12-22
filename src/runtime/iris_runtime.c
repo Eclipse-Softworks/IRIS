@@ -6026,9 +6026,19 @@ IrisTensor *iris_tensor_alloc(int32_t ndim, const int64_t *shape) {
   }
 }
 
-void iris_tensor_free(IrisTensor *t) {
-  if (!t)
-    return;
+/* A tape edge owns its input until backward finishes or the graph is
+ * discarded. Each occurrence is an edge, including both inputs of x*x. */
+static void iris_tensor_detach(IrisTensor *t) {
+  IrisTensor *a = t->ad_parent0, *b = t->ad_parent1;
+  t->ad_parent0 = t->ad_parent1 = NULL;
+  if (a)
+    iris_release_kind(a, IRIS_RC_TENSOR);
+  if (b)
+    iris_release_kind(b, IRIS_RC_TENSOR);
+}
+
+static void iris_tensor_free_node(IrisTensor *t) {
+  iris_tensor_detach(t);
 
   pthread_mutex_lock(&tensor_pool_mu);
   if (tensor_pool_enabled) {
@@ -6055,6 +6065,34 @@ void iris_tensor_free(IrisTensor *t) {
   xfree(t->shape);
   xfree(t->grad);
   xfree(t);
+}
+
+/* Draining a long chain of parents must not recurse through the RC stack. */
+typedef struct {
+  IrisTensor **items;
+  size_t len, cap;
+} IrisTensorPending;
+static IRIS_THREAD_LOCAL IrisTensorPending *iris_tensor_pending;
+
+void iris_tensor_free(IrisTensor *t) {
+  if (!t)
+    return;
+  IrisTensorPending *pending = iris_tensor_pending;
+  if (pending) {
+    if (pending->len == pending->cap) {
+      pending->cap = pending->cap ? pending->cap * 2 : 16;
+      pending->items = xrealloc(pending->items, pending->cap * sizeof(*pending->items));
+    }
+    pending->items[pending->len++] = t;
+    return;
+  }
+  IrisTensorPending work = {0};
+  iris_tensor_pending = &work;
+  iris_tensor_free_node(t);
+  while (work.len)
+    iris_tensor_free_node(work.items[--work.len]);
+  iris_tensor_pending = NULL;
+  xfree(work.items);
 }
 
 IrisTensor *iris_tensor_zeros(int32_t ndim, const int64_t *shape) {
@@ -6111,6 +6149,10 @@ static void iris_tensor_ad_attach(IrisTensor *out, int32_t op,
       (parent1 && parent1->requires_grad)) {
     out->requires_grad = 1;
     out->ad_op = op;
+    if (parent0)
+      iris_retain_kind(parent0, IRIS_RC_TENSOR);
+    if (parent1)
+      iris_retain_kind(parent1, IRIS_RC_TENSOR);
     out->ad_parent0 = parent0;
     out->ad_parent1 = parent1;
   }
@@ -6782,9 +6824,9 @@ IrisList *iris_tensor_to_list(IrisTensor *tensor) {
 IrisTensor *iris_tensor_tape(IrisTensor *tensor) {
   if (!tensor)
     return NULL;
+  iris_tensor_detach(tensor);
   tensor->requires_grad = 1;
   tensor->ad_op = IRIS_TAD_LEAF;
-  tensor->ad_parent0 = tensor->ad_parent1 = NULL;
   return tensor;
 }
 
