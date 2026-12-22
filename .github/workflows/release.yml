@@ -6,6 +6,7 @@
 name: Release
 
 on:
+  workflow_dispatch:  # Unsigned packaging rehearsal. Publishing requires a tag push.
   push:
     tags: ['v*']
 
@@ -13,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -22,6 +23,7 @@ env:
 
 jobs:
   qualification:
+    if: github.event_name == 'push'
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
@@ -33,6 +35,7 @@ jobs:
       contents: read
     outputs:
       prerelease: ${{ steps.version.outputs.prerelease }}
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
       - name: Match the tag to the compiler version
@@ -42,15 +45,22 @@ jobs:
           import os, tomllib
           with open("Cargo.toml", "rb") as manifest:
               version = tomllib.load(manifest)["package"]["version"]
-          if os.environ["GITHUB_REF_NAME"] != f"v{version}":
+          if os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] != f"refs/tags/v{version}":
               raise SystemExit(f"Expected tag v{version} for this compiler")
           prerelease = "-" in version.split("+", 1)[0]
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"tag=v{version}", file=output)
               print(f"prerelease={str(prerelease).lower()}", file=output)
 
   # ───────────────────────────── build matrix ─────────────────────────────
   build:
     needs: [verify, qualification]
+    if: >-
+      !cancelled() && needs.verify.result == 'success' &&
+      ((github.event_name == 'workflow_dispatch' && needs.qualification.result == 'skipped') ||
+       (github.event_name == 'push' && needs.qualification.result == 'success'))
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -224,9 +234,6 @@ jobs:
               MSYS2_UCRT="C:/msys64/ucrt64"
 
               # Ensure mingw-w64 headers+libs are installed (runner may have a bare MSYS2).
-              # Disable signature validation to bypass outdated keyring errors on the runner.
-              sed -i 's/Required/Never/g' C:/msys64/etc/pacman.conf || true
-              sed -i 's/Optional/Never/g' C:/msys64/etc/pacman.conf || true
 
               C:/msys64/usr/bin/pacman.exe -Sy --noconfirm --needed \
                 mingw-w64-ucrt-x86_64-headers \
@@ -265,7 +272,7 @@ jobs:
                 done
 
                 # GCC CRT support files (crtbegin.o, libgcc.a, etc.)
-                GCC_LIB_DIR=$(find "$MSYS2_UCRT/lib/gcc/x86_64-w64-mingw32" -maxdepth 1 -type d 2>/dev/null | sort -rV | head -1)
+                GCC_LIB_DIR=$(find "$MSYS2_UCRT/lib/gcc/x86_64-w64-mingw32" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -rV | head -1)
                 if [[ -n "$GCC_LIB_DIR" ]]; then
                   GCC_VER=$(basename "$GCC_LIB_DIR")
                   mkdir -p "toolchain/ucrt64/lib/gcc/x86_64-w64-mingw32/$GCC_VER"
@@ -314,7 +321,7 @@ jobs:
           fi
 
       - name: Sign Windows binaries (optional)
-        if: matrix.os == 'windows-latest'
+        if: github.event_name == 'push' && matrix.os == 'windows-latest'
         shell: pwsh
         env:
           AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
@@ -332,7 +339,7 @@ jobs:
             "target\${{ matrix.target }}\release\iris_ui_host.dll"
 
       - name: Sign macOS binaries (optional)
-        if: runner.os == 'macOS'
+        if: github.event_name == 'push' && runner.os == 'macOS'
         shell: bash
         env:
           APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
@@ -355,7 +362,6 @@ jobs:
       - name: Prepare artifact
         shell: bash
         run: |
-          TAG="${GITHUB_REF#refs/tags/}"
           BIN="iris${{ matrix.ext }}"
           ARCHIVE="iris-${TAG}-${{ matrix.target }}"
           LIGHT_ARCHIVE="iris-${TAG}-${{ matrix.target }}-lightweight"
@@ -409,6 +415,7 @@ jobs:
           name: ${{ matrix.target }}
           path: ${{ env.ASSET }}
           if-no-files-found: error
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && 3 || 14 }}
 
       - name: Upload lightweight artifact
         uses: actions/upload-artifact@v4
@@ -416,11 +423,15 @@ jobs:
           name: ${{ matrix.target }}-lightweight
           path: ${{ env.LIGHT_ASSET }}
           if-no-files-found: error
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && 3 || 14 }}
 
   # ─────────────────────── platform installers ────────────────────────────
   installers:
     name: Installers (${{ matrix.installer }})
-    needs: [build]
+    needs: [verify, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.verify.result == 'success' }}
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -505,7 +516,6 @@ jobs:
       - name: Extract binary from artifact
         shell: bash
         run: |
-          TAG="${GITHUB_REF#refs/tags/}"
           VERSION="${TAG#v}"
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
           echo "TAG=${TAG}" >> "$GITHUB_ENV"
@@ -575,15 +585,15 @@ jobs:
       - name: Build .pkg installer
         if: matrix.format == 'pkg'
         env:
-          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
-          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERT_P12_BASE64: ${{ github.event_name == 'push' && secrets.APPLE_CERT_P12_BASE64 || '' }}
+          APPLE_CERT_PASSWORD: ${{ github.event_name == 'push' && secrets.APPLE_CERT_PASSWORD || '' }}
+          APPLE_SIGNING_IDENTITY: ${{ github.event_name == 'push' && secrets.APPLE_SIGNING_IDENTITY || '' }}
         run: |
           chmod +x installer/macos/build-pkg.sh
           bash installer/macos/build-pkg.sh --version "$VERSION"
 
       - name: Sign & notarize .pkg (optional)
-        if: matrix.format == 'pkg'
+        if: github.event_name == 'push' && matrix.format == 'pkg'
         shell: bash
         env:
           APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
@@ -606,15 +616,15 @@ jobs:
       - name: Build .dmg image
         if: matrix.format == 'dmg'
         env:
-          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
-          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERT_P12_BASE64: ${{ github.event_name == 'push' && secrets.APPLE_CERT_P12_BASE64 || '' }}
+          APPLE_CERT_PASSWORD: ${{ github.event_name == 'push' && secrets.APPLE_CERT_PASSWORD || '' }}
+          APPLE_SIGNING_IDENTITY: ${{ github.event_name == 'push' && secrets.APPLE_SIGNING_IDENTITY || '' }}
         run: |
           chmod +x installer/macos/build-dmg.sh
           bash installer/macos/build-dmg.sh --version "$VERSION"
 
       - name: Sign & notarize .dmg (optional)
-        if: matrix.format == 'dmg'
+        if: github.event_name == 'push' && matrix.format == 'dmg'
         shell: bash
         env:
           APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
@@ -649,7 +659,7 @@ jobs:
             -Version $env:VERSION -SkipBuild
 
       - name: Sign Windows .exe installer (optional)
-        if: matrix.format == 'installer'
+        if: github.event_name == 'push' && matrix.format == 'installer'
         shell: pwsh
         env:
           AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
@@ -684,10 +694,15 @@ jobs:
           name: installer-${{ matrix.installer }}
           path: installer-output/*
           if-no-files-found: error
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && 3 || 14 }}
 
   # ─────────────────────────── VS Code extension ──────────────────────────
   extension:
     needs: [verify, qualification]
+    if: >-
+      !cancelled() && needs.verify.result == 'success' &&
+      ((github.event_name == 'workflow_dispatch' && needs.qualification.result == 'skipped') ||
+       (github.event_name == 'push' && needs.qualification.result == 'success'))
     name: Package VS Code Extension
     runs-on: ubuntu-latest
     defaults:
@@ -698,7 +713,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - run: npm ci
       - run: npm run compile
@@ -711,9 +726,52 @@ jobs:
           name: vsix
           path: vscode-iris/*.vsix
           if-no-files-found: error
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && 3 || 14 }}
 
   # ──────────────────────────── GitHub Release ────────────────────────────
+  rehearsal:
+    name: Verify unsigned distribution
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' &&
+      needs.verify.result == 'success' && needs.build.result == 'success' &&
+      needs.installers.result == 'success' && needs.extension.result == 'success'
+    needs: [verify, build, installers, extension]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Validate the complete distribution without publishing
+        env:
+          IRIS_RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          python3 .github/scripts/release_inventory.py artifacts release-files
+          (cd release-files && sha256sum --check SHA256SUMS.txt)
+          {
+            echo "### Unsigned packaging rehearsal for $IRIS_RELEASE_TAG"
+            echo "Commit $GITHUB_SHA. No tag created and no packages published."
+            echo "| Platform | Installer | Usage |"
+            echo "|---|---|---|"
+            python3 .github/scripts/release_inventory.py --installer-table release-files/release-manifest.json
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-inventory
+          path: |
+            release-files/release-manifest.json
+            release-files/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+
   release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.qualification.result == 'success'
     permissions:
       contents: write
       id-token: write
@@ -829,7 +887,7 @@ jobs:
     steps:
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Download VSIX artifact
         uses: actions/download-artifact@v4

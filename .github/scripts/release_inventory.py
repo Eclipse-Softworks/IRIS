@@ -141,6 +141,6 @@ if __name__ == "__main__":
     else:
         if args.output is None:
             parser.error("an output directory is required")
-        manifest = collect(args.input, args.output, os.environ["GITHUB_REF_NAME"],
+        manifest = collect(args.input, args.output, os.environ.get("IRIS_RELEASE_TAG") or os.environ["GITHUB_REF_NAME"],
                            Path("LLVM_VERSION").read_text().strip(), os.environ["GITHUB_SHA"])
         print(f"Validated {len(manifest['assets'])} distribution assets for {manifest['tag']}")

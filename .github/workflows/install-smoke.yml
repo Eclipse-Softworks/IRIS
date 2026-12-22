@@ -69,8 +69,6 @@ jobs:
           fi
           rm -rf "$LLVM_ROOT" llvm.tar.xz
 
-          sed -i 's/Required/Never/g' C:/msys64/etc/pacman.conf || true
-          sed -i 's/Optional/Never/g' C:/msys64/etc/pacman.conf || true
           C:/msys64/usr/bin/pacman.exe -Sy --noconfirm --needed \
             mingw-w64-ucrt-x86_64-headers \
             mingw-w64-ucrt-x86_64-crt \

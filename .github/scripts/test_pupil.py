@@ -183,6 +183,46 @@ class Pipeline(unittest.TestCase):
                 proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True)
                 self.assertEqual(proc.returncode == 0, result == "success", proc.stderr)
 
+    def test_manual_packaging_cannot_publish(self):
+        flow = self.workflows["release.yml"]
+        jobs = flow["jobs"]
+        self.assertEqual(set(flow["on"]), {"workflow_dispatch", "push"})
+        self.assertEqual(flow["on"]["push"]["tags"], ["v*"])
+        self.assertEqual(jobs["qualification"]["if"], "github.event_name == 'push'")
+        self.assertIn("github.event_name == 'push'", jobs["release"]["if"])
+        self.assertIn("refs/tags/v", jobs["release"]["if"])
+        self.assertIn("needs.qualification.result == 'success'", jobs["release"]["if"])
+        self.assertEqual(jobs["rehearsal"]["permissions"], {"contents": "read"})
+        self.assertIn("github.event_name == 'workflow_dispatch'", jobs["rehearsal"]["if"])
+        for name in ("build", "installers", "extension", "rehearsal"):
+            for step in jobs[name]["steps"]:
+                if "secrets." in str(step):
+                    self.assertIn("github.event_name == 'push'", str(step))
+                self.assertNotIn("action-gh-release", step.get("uses", ""))
+        for name, job in jobs.items():
+            if name.startswith("publish-"):
+                self.assertEqual(job["needs"], ["release"])
+
+    def test_release_tag_verification(self):
+        code = next(s["run"] for s in self.workflows["release.yml"]["jobs"]["verify"]["steps"]
+                    if s.get("id") == "version")
+        with tempfile.TemporaryDirectory() as d:
+            manifest = Path(d)/"Cargo.toml"
+            output = Path(d)/"output"
+            for version in ("1.2.3", "1.2.3-rc4"):
+                manifest.write_text(f'[package]\nversion = "{version}"\n')
+                for event, ref, allowed in (("push", "refs/tags/v"+version, True),
+                                            ("push", "refs/tags/v0.0.1", False),
+                                            ("push", "refs/heads/v"+version, False),
+                                            ("workflow_dispatch", "refs/heads/devops/pupil", True)):
+                    output.write_text("")
+                    env = dict(os.environ, GITHUB_OUTPUT=str(output), GITHUB_REF=ref, GITHUB_EVENT_NAME=event)
+                    result = subprocess.run([sys.executable, "-c", code], cwd=d, env=env, capture_output=True)
+                    self.assertEqual(result.returncode == 0, allowed, result.stderr)
+                    if allowed:
+                        self.assertIn("tag=v"+version, output.read_text())
+                        self.assertIn("prerelease="+str("-" in version).lower(), output.read_text())
+
     def test_release_and_bot_boundaries(self):
         release = self.workflows["release.yml"]["jobs"]
         self.assertEqual(release["qualification"]["uses"], "./.github/workflows/ci.yml")
