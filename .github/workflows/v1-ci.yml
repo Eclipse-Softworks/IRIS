@@ -1,8 +1,10 @@
-name: v1-checks
+name: Language checks
 
 on:
   workflow_call:
   workflow_dispatch:
+  push:
+    branches: ['devops/**']
 
 permissions:
   contents: read
@@ -13,6 +15,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
@@ -21,16 +25,24 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          components: clippy,rustfmt
-
+          shared-key: language
       - name: Install Linux build dependencies
-        run: |
-          sudo apt-get update -yq
-          sudo apt-get install -yq clang lld libx11-dev libxkbcommon-dev libwayland-dev
+        run: bash .github/scripts/apt_install.sh clang lld gdb libx11-dev libxkbcommon-dev libwayland-dev
       - name: Build IRIS
+        run: cargo build --locked --workspace --bins
+      - name: Check diagnostics, tooling, standard library, CUDA lowering and autodiff
+        run: >-
+          cargo test --locked -p iris --no-fail-fast
+          --test diagnostic_quality --test stdlib_text_contracts
+          --test stdlib_strict_effects --test lsp_dap_cli_transport
+          --test pkg_registry --test cuda_device_code --test cuda_device_tensors
+          --test tensor_autodiff_end_to_end
+      - name: Run native tensor examples
         run: |
-          cargo build --locked --workspace --bins --verbose
+          target/debug/iris run examples/07_ml/neural_layer.iris
+          target/debug/iris run examples/07_ml/tensor_autodiff.iris
 
       - name: Run differential tests (interpreter vs native)
         run: |
@@ -38,11 +50,19 @@ jobs:
             examples/01_basics/hello.iris \
             examples/02_functions/functions.iris \
             examples/03_types/generics.iris \
+            examples/01_basics/control_flow.iris \
+            examples/02_functions/closures.iris \
             --iris target/debug/iris
 
-      - name: Run benchmark smoke test (compare if a baseline exists)
-        run: |
-          python3 tools/iris_perf_gate.py benches/binary_search_bench.iris \
-            --runs 3 \
-            --allow-record \
-            --iris target/debug/iris
+      - name: Measure benchmark smoke test
+        run: >-
+          python3 .github/scripts/collect_benchmarks.py target/debug/iris
+          target_verify/benchmark.json --iterations 3 --source benches/binary_search_bench.iris
+
+      - name: Save backend results, logs and measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: language-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target_verify/
+          retention-days: 14

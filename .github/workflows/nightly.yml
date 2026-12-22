@@ -86,10 +86,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Install clang and lld
-        run: sudo apt-get update && sudo apt-get install -y clang lld
+        run: bash .github/scripts/apt_install.sh clang lld
       - uses: Swatinem/rust-cache@v2
       - name: Build release
-        run: cargo build --release
+        run: cargo build --locked --release
 
       - name: Run all examples with iris run
         run: |
@@ -133,10 +133,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Install clang and lld
-        run: sudo apt-get update && sudo apt-get install -y clang lld
+        run: bash .github/scripts/apt_install.sh clang lld
       - uses: Swatinem/rust-cache@v2
       - name: Build release
-        run: cargo build --release
+        run: cargo build --locked --release
 
       - name: Test ML examples
         run: |
@@ -152,7 +152,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release
-        run: cargo build --release
+        run: cargo build --locked --release
+      - name: Restore previous binary size
+        uses: actions/cache/restore@v4
+        with:
+          path: size-tracking/
+          key: binary-size-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: binary-size-${{ runner.os }}-
       - name: Report binary size
         run: |
           SIZE=$(stat -c%s target/release/iris)
@@ -168,7 +174,7 @@ jobs:
             echo "Previous: $PREV bytes"
             echo "Change: $DIFF bytes (${PCT}%)"
             if [ $DIFF -gt $((PREV / 5)) ]; then
-              echo "WARNING: Binary grew by more than 20%!"
+              echo "::warning::Binary grew by more than 20%!"
             fi
           fi
           echo "$SIZE" > size-tracking/previous.txt
@@ -176,30 +182,50 @@ jobs:
       - uses: actions/cache/save@v4
         with:
           path: size-tracking/
-          key: binary-size-${{ runner.os }}-${{ github.sha }}
+          key: binary-size-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   # ───────────────── performance benchmarks ────────────────────────
   benchmarks:
     name: Performance Benchmarks
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release
-        run: cargo build --release
-      - name: Run benchmarks
+        run: cargo build --locked --release
+      - name: Run benchmarks and collect results
+        run: python3 .github/scripts/collect_benchmarks.py ./target/release/iris bench-results/results.json --iterations 50
+
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-results-${{ github.sha }}
+          path: bench-results/
+          retention-days: 90
+
+      - name: Download previous benchmark baseline
+        uses: actions/cache@v4
+        id: bench-baseline
+        with:
+          path: bench-baseline/
+          key: nightly-bench-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: nightly-bench-v1-${{ runner.os }}-
+
+      - name: Check for performance regressions
         run: |
-          mkdir -p bench-results
-          for f in benches/*.iris examples/02_functions/functions.iris; do
-            if [ -f "$f" ]; then
-              NAME=$(basename "$f" .iris)
-              echo "=== Benchmark: $NAME ==="
-              OUTPUT=$(./target/release/iris bench "$f" -n 50 2>&1 || true)
-              echo "$OUTPUT"
-              echo ""
-            fi
-          done
+          if [ -f bench-baseline/results.json ]; then
+            echo "=== Comparing against baseline ==="
+            python3 .github/scripts/compare_benchmarks.py bench-baseline/results.json bench-results/results.json
+          else
+            echo "No baseline found — this run becomes the baseline."
+          fi
+
+      - name: Update baseline
+        run: |
+          mkdir -p bench-baseline
+          cp bench-results/results.json bench-baseline/results.json
 
   windows-test-and-installer:
     name: Windows JIT & Installer Verify
@@ -238,7 +264,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release compiler
-        run: cargo build --release
+        run: cargo build --locked --release
 
       - name: Run examples with JIT on Windows
         shell: pwsh
