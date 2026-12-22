@@ -4125,12 +4125,47 @@ static int iris_async_try_run_one(void) {
   return 1;
 }
 
+#if defined(__MINGW32__)
+/* winpthreads tears down its thread-local state at process exit. Wake and
+ * join the idle workers before that happens. Never wait indefinitely for
+ * user code in a detached task (it may be blocked on the exiting thread). */
+static pthread_t iris_async_threads[32];
+static int iris_async_created;
+static int iris_async_stopping;
+
+static void iris_async_shutdown(void) {
+  pthread_mutex_lock(&iris_async_mu);
+  iris_async_stopping = 1;
+  pthread_cond_broadcast(&iris_async_ready);
+  int count = iris_async_created;
+  pthread_mutex_unlock(&iris_async_mu);
+
+  ULONGLONG deadline = GetTickCount64() + 1000;
+  for (int i = 0; i < count; ++i) {
+    pthread_t thread = iris_async_threads[i];
+    if (pthread_equal(thread, pthread_self()))
+      continue;
+    ULONGLONG now = GetTickCount64();
+    DWORD wait_ms = now < deadline ? (DWORD)(deadline - now) : 0;
+    HANDLE handle = (HANDLE)pthread_gethandle(thread);
+    if (handle && WaitForSingleObject(handle, wait_ms) == WAIT_OBJECT_0)
+      pthread_join(thread, NULL);
+  }
+}
+#else
+#define iris_async_stopping 0
+#endif
+
 static void *iris_async_worker(void *unused) {
   (void)unused;
   for (;;) {
     pthread_mutex_lock(&iris_async_mu);
-    while (!iris_async_head)
+    while (!iris_async_head && !iris_async_stopping)
       pthread_cond_wait(&iris_async_ready, &iris_async_mu);
+    if (iris_async_stopping) {
+      pthread_mutex_unlock(&iris_async_mu);
+      return NULL;
+    }
     IrisAsyncJob *job = iris_async_head;
     iris_async_head = job->next;
     if (!iris_async_head)
@@ -4153,13 +4188,24 @@ static void iris_async_start(void) {
   iris_async_workers = iris_hw_threads();
   if (iris_async_workers > 32)
     iris_async_workers = 32;
+#if defined(__MINGW32__)
+  atexit(iris_async_shutdown);
+#else
   pthread_mutex_unlock(&iris_async_mu);
+#endif
   for (int64_t i = 0; i < iris_async_workers; i++) {
     pthread_t worker;
     if (pthread_create(&worker, NULL, iris_async_worker, NULL) == 0) {
+#if defined(__MINGW32__)
+      iris_async_threads[iris_async_created++] = worker;
+#else
       pthread_detach(worker);
+#endif
     }
   }
+#if defined(__MINGW32__)
+  pthread_mutex_unlock(&iris_async_mu);
+#endif
 }
 
 static void chan_grow(IrisChannel *c) {

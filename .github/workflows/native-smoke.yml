@@ -99,25 +99,29 @@ jobs:
         run: |
           set -e
           echo "Running focused native regression tests"
-          ${{ matrix.timeout_cmd }} 20m cargo test --test mutable_bindings_var_keyword_ident_assign test_nested_if_mutations_threaded_through_while_ir -- --nocapture
-          ${{ matrix.timeout_cmd }} 20m cargo test --test native_only_execution_http_server_stdlib_regex native_returned_ -- --nocapture
+          ${{ matrix.timeout_cmd }} 20m cargo test --locked --test mutable_bindings_var_keyword_ident_assign test_nested_if_mutations_threaded_through_while_ir -- --nocapture
+          ${{ matrix.timeout_cmd }} 20m cargo test --locked --test native_only_execution_http_server_stdlib_regex native_returned_ -- --nocapture
 
       - name: Native regression tests (Windows)
         if: matrix.shell_family == 'windows'
         shell: powershell
         run: |
           Write-Host "Running focused native regression tests"
-          $proc = Start-Process -FilePath cargo -ArgumentList @('test', '--test', 'mutable_bindings_var_keyword_ident_assign', 'test_nested_if_mutations_threaded_through_while_ir', '--', '--nocapture') -PassThru -NoNewWindow -Wait
+          $proc = Start-Process -FilePath cargo -ArgumentList @('test', '--locked', '--test', 'mutable_bindings_var_keyword_ident_assign', 'test_nested_if_mutations_threaded_through_while_ir', '--', '--nocapture') -PassThru -NoNewWindow -Wait
           if ($proc.ExitCode -ne 0) { throw "mutable_bindings_var_keyword_ident_assign failed with exit code $($proc.ExitCode)" }
-          $proc = Start-Process -FilePath cargo -ArgumentList @('test', '--test', 'native_only_execution_http_server_stdlib_regex', 'native_returned_', '--', '--nocapture') -PassThru -NoNewWindow -Wait
+          $proc = Start-Process -FilePath cargo -ArgumentList @('test', '--locked', '--test', 'native_only_execution_http_server_stdlib_regex', 'native_returned_', '--', '--nocapture') -PassThru -NoNewWindow -Wait
           if ($proc.ExitCode -ne 0) { throw "native_only_execution_http_server_stdlib_regex failed with exit code $($proc.ExitCode)" }
+
+      - name: Check Windows task group shutdown
+        if: runner.os == 'Windows'
+        run: cargo test --locked --test stdlib_async_task_group --test spawn_capture_regression
 
       - name: Direct MinGW ld.lld smoke (Windows)
         if: matrix.shell_family == 'windows'
         shell: powershell
         run: |
           $env:IRIS_REQUIRE_DIRECT_LLD = '1'
-          cargo test --test direct_mingw_lld_link -- --nocapture
+          cargo test --locked --test direct_mingw_lld_link -- --nocapture
 
       - name: Native example smoke (Unix)
         if: matrix.shell_family == 'unix'
@@ -146,19 +150,23 @@ jobs:
             $psi.UseShellExecute = $false
             $psi.RedirectStandardOutput = $true
             $psi.RedirectStandardError = $true
+            $psi.RedirectStandardInput = $true
 
             foreach ($key in $ExtraEnv.Keys) {
-              $psi.Environment[$key] = [string]$ExtraEnv[$key]
+              $psi.EnvironmentVariables[$key] = [string]$ExtraEnv[$key]
             }
 
             $proc = [System.Diagnostics.Process]::Start($psi)
+            $proc.StandardInput.Close()
+            $readOut = $proc.StandardOutput.ReadToEndAsync()
+            $readErr = $proc.StandardError.ReadToEndAsync()
             if (-not $proc.WaitForExit($TimeoutMs)) {
               try { $proc.Kill() } catch {}
               throw "Timed out while running $Example"
             }
 
-            $stdout = $proc.StandardOutput.ReadToEnd()
-            $stderr = $proc.StandardError.ReadToEnd()
+            $stdout = $readOut.GetAwaiter().GetResult()
+            $stderr = $readErr.GetAwaiter().GetResult()
 
             if ($stdout) { Write-Host $stdout }
             if ($stderr) { Write-Host $stderr }
