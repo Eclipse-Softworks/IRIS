@@ -51,8 +51,7 @@ jobs:
       - name: Install LLVM toolchain (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config clang lld
+          bash .github/scripts/apt_install.sh build-essential pkg-config clang lld
           echo "IRIS_CLANG=/usr/bin/clang" >> "$GITHUB_ENV"
 
       - name: Install LLVM toolchain (Windows)
@@ -93,7 +92,7 @@ jobs:
           restore-keys: runtime-soak-${{ matrix.label }}-
 
       - name: Build debug compiler
-        run: cargo build --verbose
+        run: cargo build --locked --verbose
 
       - name: Build soak binary (Unix)
         if: matrix.shell_family == 'unix'

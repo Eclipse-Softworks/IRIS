@@ -110,11 +110,37 @@ def collect(root, out, tag, llvm, revision):
     return report
 
 
+def installer_table(report):
+    for group in INSTALLERS:
+        if group == "vsix":
+            continue
+        _, platform, arch, kind = group.split("-")
+        name = report["assets"][group]["name"]
+        label = {"linux": "Linux", "macos": "macOS", "windows": "Windows"}[platform]
+        cpu = "ARM64" if arch == "arm64" else "x64"
+        instructions = {
+            "deb": f"`sudo dpkg -i {name}`",
+            "rpm": f"`sudo rpm -i {name}`",
+            "pkg": f"`sudo installer -pkg {name} -target /`",
+            "dmg": "Mount and run the install script",
+            "portable": "Extract and add to PATH",
+            "installer": "Run the setup wizard",
+        }
+        yield f"| {label} {cpu} | `{name}` | {instructions[kind]} |"
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("artifacts", type=Path)
-    parser.add_argument("output", type=Path)
+    parser.add_argument("--installer-table", action="store_true", help="render a validated manifest")
+    parser.add_argument("input", type=Path, help="artifacts directory or manifest")
+    parser.add_argument("output", type=Path, nargs="?")
     args = parser.parse_args()
-    manifest = collect(args.artifacts, args.output, os.environ["GITHUB_REF_NAME"],
-                       Path("LLVM_VERSION").read_text().strip(), os.environ["GITHUB_SHA"])
-    print(f"Validated {len(manifest['assets'])} distribution assets for {manifest['tag']}")
+    if args.installer_table:
+        for row in installer_table(json.loads(args.input.read_text(encoding="utf8"))):
+            print(row)
+    else:
+        if args.output is None:
+            parser.error("an output directory is required")
+        manifest = collect(args.input, args.output, os.environ["GITHUB_REF_NAME"],
+                           Path("LLVM_VERSION").read_text().strip(), os.environ["GITHUB_SHA"])
+        print(f"Validated {len(manifest['assets'])} distribution assets for {manifest['tag']}")

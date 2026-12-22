@@ -21,6 +21,7 @@ jobs:
           sparse-checkout: |
             .github
             tools
+            packaging
       - name: Test Pupil and CI dependencies
         run: |
           python3 -m venv "$RUNNER_TEMP/pupil"
@@ -28,3 +29,13 @@ jobs:
           "$RUNNER_TEMP/pupil/bin/python" -m unittest discover -s .github/scripts -p 'test_*.py' -v
       - name: Validate GitHub Actions workflows
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -shellcheck= -pyflakes=
+      - name: Exercise Ubuntu package sources on DevOps branches
+        if: startsWith(github.ref, 'refs/heads/devops/')
+        run: |
+          for version in 22.04 24.04; do
+            bash packaging/ubuntu_container.sh "$version" <<'CHECK'
+          apt-get update -qq
+          cd /tmp
+          apt-get download libxml2
+          CHECK
+          done

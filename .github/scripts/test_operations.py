@@ -13,7 +13,7 @@ from zipfile import ZipFile
 import yaml
 
 from pupil import health, health_markdown
-from release_inventory import collect, TARGETS, INSTALLERS
+from release_inventory import collect, installer_table, TARGETS, INSTALLERS
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import iris_diff_runner as parity
@@ -131,6 +131,13 @@ class Release(unittest.TestCase):
         for row in sums:
             digest, name = row.split()
             self.assertEqual(digest, hashlib.sha256((self.out/name).read_bytes()).hexdigest())
+
+    def test_release_notes_use_actual_names(self):
+        report = self.inventory()
+        table = list(installer_table(report))
+        self.assertEqual(len(table), 11)
+        for group in INSTALLERS.keys()-{"vsix"}:
+            self.assertIn(report["assets"][group]["name"], "\n".join(table))
 
     def test_missing_archive(self):
         next((self.root/TARGETS[0]).iterdir()).unlink()
