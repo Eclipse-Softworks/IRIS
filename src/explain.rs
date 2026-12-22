@@ -386,6 +386,14 @@ const ENTRIES: &[Entry] = &[
     },
     // ── native code ────────────────────────────────────────────────────
     Entry {
+        code: "E0277",
+        title: "Automatic cloning is unavailable",
+        what: "Cloning this value automatically could duplicate ownership of a resource managed by Drop.",
+        wrong: "val copy = guard.clone()",
+        right: "inspect(&guard)",
+        fix: "Pass a shared borrow to a reader. If the resource supports copying, implement an explicit clone that acquires independent ownership.",
+    },
+    Entry {
         code: "E0300",
         title: "Native Code Generation Failed",
         what: "IRIS could not turn the program into native code. This is a compiler or toolchain defect, not an error in the program.",
@@ -531,6 +539,14 @@ big + 1",
         wrong: "iris run missing.iris",
         right: "iris run main.iris",
         fix: "Check the path and permissions.",
+    },
+    Entry {
+        code: "E0507",
+        title: "Move out of a shared borrow",
+        what: "The caller still owns the borrowed value. A move would take that ownership away.",
+        wrong: "consume(item)",
+        right: "inspect(&item)",
+        fix: "Let the receiver borrow the value, or pass an owned clone if the type supports cloning.",
     },
     Entry {
         code: "E0501",
