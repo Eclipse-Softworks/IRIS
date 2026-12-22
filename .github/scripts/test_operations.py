@@ -13,6 +13,7 @@ from zipfile import ZipFile
 import yaml
 
 from pupil import health, health_markdown
+from runtime_soak import evaluate
 from release_inventory import collect, installer_table, TARGETS, INSTALLERS
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
@@ -56,12 +57,43 @@ class Monitoring(unittest.TestCase):
                 self.assertIn("stale", health_markdown(self.report()))
                 self.runs[name] = [run]
 
+    def test_branch_checks_only_manual_runs_at_current_head(self):
+        def request(method, path):
+            if path.endswith("/commits/devops%2Fpupil"):
+                return {"sha": "a"*40}
+            if "/workflows/" in path:
+                self.assertIn("event=workflow_dispatch", path)
+                self.assertIn("branch=devops%2Fpupil", path)
+            return self.request(method, path)
+
+        def report():
+            return health("org/iris", request, self.now, branch="devops/pupil")
+
+        self.assertTrue(report()["healthy"])
+        self.runs["runtime-soak"][0]["head_sha"] = "b"*40
+        self.assertFalse(report()["healthy"])
+        self.assertIn("stale", health_markdown(report()))
+        self.runs["runtime-soak"][0]["head_sha"] = "a"*40
+        self.runs["release"] = []
+        self.assertFalse(report()["healthy"])
+        self.assertEqual(report()["lanes"][-1]["state"], "missing")
+
     def test_failed_release(self):
         self.runs["release"][0]["conclusion"] = "failure"
         report = self.report()
         self.assertFalse(report["healthy"])
         self.assertIn("Install", health_markdown(report))
         self.assertIn("/runs/4/job/77", health_markdown(report))
+
+
+class RuntimeSoak(unittest.TestCase):
+    def test_progress_and_completion_are_required(self):
+        line = "soak_ms=250, iterations=123\n"
+        ok = "runtime soak: ok\n"
+        self.assertTrue(evaluate(line+ok, 0, 1000, 1001)["passed"])
+        for output, code, elapsed in ((line, 0, 1000), (ok, 0, 1000), (line+ok, 124, 1000),
+                                      (line+line+ok, 0, 1000), (line+ok, 0, 400)):
+            self.assertFalse(evaluate(output, code, 1000, elapsed)["passed"])
 
 
 class Backends(unittest.TestCase):

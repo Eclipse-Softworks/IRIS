@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 from datetime import datetime, timezone
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 GATE = "Pupil gate"
 HELP = (
@@ -223,35 +223,43 @@ def problem_line(job):
     return f"- [{safe(job['job'])}]({job['url']}) — {safe(job['step'])}"
 
 
-def health(repo, request=api, now=None):
+def health(repo, request=api, now=None, branch=None):
     root = f"repos/{repo}"
-    branch = request("GET", root)["default_branch"]
-    head = request("GET", f"{root}/commits/{branch}")["sha"]
+    manual = branch is not None
+    branch = branch if manual else request("GET", root)["default_branch"]
+    head = request("GET", f"{root}/commits/{quote(branch, safe='')}")["sha"]
     now = now or datetime.now(timezone.utc)
     lanes = []
-    for name, workflow, event, max_hours in (
+    checks = (
             ("Compiler CI", "ci", "push", None),
             ("Nightly", "nightly", "schedule", 48),
             ("Runtime soak", "runtime-soak", "schedule", 216),
-            ("Release", "release", "push", None)):
+            ("Release", "release", "push", None))
+    if manual:
+        checks = (
+            ("Compiler CI", "ci", "workflow_dispatch", None),
+            ("Nightly checks", "nightly", "workflow_dispatch", None),
+            ("Runtime soak", "runtime-soak", "workflow_dispatch", None),
+            ("Unsigned rehearsal", "release", "workflow_dispatch", None))
+    for name, workflow, event, max_hours in checks:
         query = {"event": event, "per_page": 1}
-        if workflow != "release":
+        if manual or workflow != "release":
             query["branch"] = branch
         path = f"{root}/actions/workflows/{workflow}.yml/runs?" + urlencode(query)
         runs = request("GET", path)["workflow_runs"]
         lane = dict(name=name, state="missing", jobs=[])
         lanes.append(lane)
         if not runs:
-            if workflow == "release":
+            if not manual and workflow == "release":
                 lane["state"] = "no tags run"
             continue
         run = runs[0]
         age = (now - datetime.fromisoformat(run["created_at"].replace("Z", "+00:00"))).total_seconds()/3600
         state = run["conclusion"] or run["status"]
-        stale = (max_hours is not None and age > max_hours) or (workflow == "ci" and run["head_sha"] != head)
+        stale = (max_hours is not None and age > max_hours) or ((manual or workflow == "ci") and run["head_sha"] != head)
         lane.update(state=state, stale=stale, created=run["created_at"], sha=run["head_sha"],
                     url=f"https://github.com/{repo}/actions/runs/{int(run['id'])}")
-        if run["conclusion"] and state != "success":
+        if state != "success":
             lane["jobs"] = failed_jobs(repo, run["id"], request)
     ok = all(lane["state"] in ("success", "no tags run") and not lane.get("stale") for lane in lanes)
     return dict(repository=repo, branch=branch, sha=head, healthy=ok, lanes=lanes)
@@ -274,12 +282,16 @@ def health_markdown(report):
 def report_health():
     parser = argparse.ArgumentParser(description="Read IRIS operational health through gh.")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "Eclipse-Softworks/IRIS"))
+    parser.add_argument("--branch", help="check four manual workflows against a branch head")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--check", action="store_true", help="exit 1 unless all monitored runs are healthy")
     args = parser.parse_args(sys.argv[2:])
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repo):
         parser.error("expected OWNER/REPOSITORY")
-    report = health(args.repo)
+    if args.branch is not None and (not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_./-]*", args.branch)
+                                    or ".." in args.branch):
+        parser.error("expected a branch name")
+    report = health(args.repo, branch=args.branch)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as summary:
             print(health_markdown(report), file=summary)

@@ -167,7 +167,8 @@ class Pipeline(unittest.TestCase):
             self.assertEqual(set(events), expected)
 
     def test_soak_duration_matches_runtime(self):
-        step = self.workflows["runtime-soak.yml"]["jobs"]["soak"]["steps"][0]
+        steps = self.workflows["runtime-soak.yml"]["jobs"]["soak"]["steps"]
+        step = next(s for s in steps if s.get("name") == "Validate duration before building")
         for duration in ("1", "15000", "7200000", "0", "-1", "7200001", "1.5", "1e5", ""):
             with self.subTest(duration=duration):
                 proc = subprocess.run([sys.executable, "-c", step["run"]],
