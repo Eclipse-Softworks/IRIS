@@ -72,7 +72,7 @@ jobs:
   test:
     name: Test (${{ matrix.os }} ${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -163,15 +163,26 @@ jobs:
 
       - name: Build
         if: ${{ !matrix.cross }}
-        run: cargo build --locked --verbose --target ${{ matrix.target }}
+        run: cargo build --locked --target ${{ matrix.target }}
 
       - name: Build (cross-compile)
         if: ${{ matrix.cross }}
-        run: cargo build --locked --verbose --target ${{ matrix.target }}
+        run: cargo build --locked --target ${{ matrix.target }}
 
       - name: Run tests
         if: ${{ !matrix.cross }}
-        run: cargo test --locked --verbose --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          cargo test --locked --no-fail-fast --target ${{ matrix.target }} 2>&1 | tee platform-tests.log
+
+      - name: Preserve platform test results
+        if: ${{ always() && !matrix.cross }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: platform-tests-${{ matrix.target }}-${{ github.run_attempt }}
+          path: platform-tests.log
+          retention-days: 14
+          if-no-files-found: ignore
 
       - name: Run tests (cross — build only)
         if: ${{ matrix.cross }}

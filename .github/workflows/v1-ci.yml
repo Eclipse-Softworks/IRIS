@@ -41,6 +41,8 @@ jobs:
           --test tensor_autodiff_end_to_end --test tensor_runtime_operations
           --test sparse_tensor_operations --test tensor_indexing_modulo_and_casts
           --test native_heap_arrays --test spawn_capture_regression
+          --test channels_channel_send_recv_and_spawn --test stdlib_async_task_group
+          --test simd_kernels --test simd_vectorization --test simd_vectorization_backend
       - name: Exercise the native runtime for 15 seconds
         run: |
           target/debug/iris build examples/05_concurrency/runtime_soak.iris -o "$RUNNER_TEMP/runtime_soak"
