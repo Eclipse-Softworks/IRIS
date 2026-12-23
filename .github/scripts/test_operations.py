@@ -154,7 +154,7 @@ class Release(unittest.TestCase):
         self.assertEqual(urls.pop(0), "@EXPLICIT")
         for url in urls:
             self.assertRegex(url, r"^https://conda[.]anaconda[.]org/conda-forge/(osx-64|noarch)/[^/]+#[a-f0-9]{64}$")
-        for name in ("clang-"+llvm.split(".")[0], "lld", "llvm-tools"):
+        for name in ("clang-"+llvm.split(".")[0], "lld", "llvm-tools", "llvm-openmp"):
             self.assertTrue(any(f"/{name}-{llvm}-" in url for url in urls))
 
     def test_workflow_matrix_matches_inventory(self):
