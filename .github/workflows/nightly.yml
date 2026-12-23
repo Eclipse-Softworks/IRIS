@@ -40,7 +40,7 @@ jobs:
       matrix:
         target: [fuzz_lexer, fuzz_parser, fuzz_lowerer, fuzz_compiler]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: rust-src
@@ -48,7 +48,7 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -69,7 +69,7 @@ jobs:
             -max_total_time="$FUZZ_TIME" -max_len=8192
       - name: Upload crash artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-crashes-${{ matrix.target }}-${{ github.run_id }}
           path: fuzz/artifacts/${{ matrix.target }}/
@@ -77,7 +77,7 @@ jobs:
           retention-days: 90
       - name: Upload fuzz corpus
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
           path: fuzz/corpus/${{ matrix.target }}/
@@ -88,7 +88,7 @@ jobs:
     name: Smoke Test (native compilation)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
       - name: Install clang and lld
         run: bash .github/scripts/apt_install.sh clang lld
@@ -135,7 +135,7 @@ jobs:
     name: ML Pipeline Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
       - name: Install clang and lld
         run: bash .github/scripts/apt_install.sh clang lld
@@ -153,13 +153,13 @@ jobs:
     name: Binary Size Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release
         run: cargo build --locked --release
       - name: Restore previous binary size
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: size-tracking/
           key: binary-size-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -184,7 +184,7 @@ jobs:
           fi
           echo "$SIZE" > size-tracking/previous.txt
 
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: size-tracking/
           key: binary-size-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -195,7 +195,7 @@ jobs:
     timeout-minutes: 60
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release
@@ -204,14 +204,14 @@ jobs:
         run: python3 .github/scripts/collect_benchmarks.py ./target/release/iris bench-results/results.json --iterations 50
 
       - name: Upload benchmark results
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-results-${{ github.sha }}
           path: bench-results/
           retention-days: 90
 
       - name: Download previous benchmark baseline
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: bench-baseline
         with:
           path: bench-baseline/
@@ -236,7 +236,7 @@ jobs:
     name: Windows JIT & Installer Verify
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Configure LLVM toolchain
         shell: pwsh
@@ -330,7 +330,7 @@ jobs:
           & installer\build_installer.ps1 -Version "nightly" -SkipBuild
 
       - name: Upload Windows installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: IRIS-nightly-windows-x64-setup
           path: installer/dist/IRIS-nightly-windows-x64-setup.exe
