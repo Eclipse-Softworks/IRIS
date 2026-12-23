@@ -70,7 +70,7 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
 
   test:
-    name: Test (${{ matrix.os }} ${{ matrix.arch }})
+    name: Test (${{ matrix.os }} ${{ matrix.arch }}${{ matrix.part && format(' {0}/{1}', matrix.part, matrix.total) || '' }})
     runs-on: ${{ matrix.runner }}
     # Intel Mac runners have exceeded an hour while still passing suites.
     timeout-minutes: ${{ matrix.runner == 'macos-15-intel' && 100 || 60 }}
@@ -87,10 +87,32 @@ jobs:
             runner: windows-latest
             arch: x86_64
             target: x86_64-pc-windows-msvc
+            part: 1
+            total: 2
+          - os: Windows
+            runner: windows-latest
+            arch: x86_64
+            target: x86_64-pc-windows-msvc
+            part: 2
+            total: 2
           - os: macOS
             runner: macos-15-intel
             arch: x86_64
             target: x86_64-apple-darwin
+            part: 1
+            total: 3
+          - os: macOS
+            runner: macos-15-intel
+            arch: x86_64
+            target: x86_64-apple-darwin
+            part: 2
+            total: 3
+          - os: macOS
+            runner: macos-15-intel
+            arch: x86_64
+            target: x86_64-apple-darwin
+            part: 3
+            total: 3
           # ARM64 targets
           - os: macOS
             runner: macos-latest
@@ -152,15 +174,11 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Cache cargo registry & build
-        uses: actions/cache@v4
+      - name: Cache Cargo dependencies across shards and retries
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ matrix.runner }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ matrix.runner }}-${{ matrix.target }}-cargo-
+          shared-key: platform-${{ matrix.target }}
+          cache-on-failure: true
 
       - name: Build
         if: ${{ !matrix.cross }}
@@ -174,7 +192,7 @@ jobs:
         if: ${{ !matrix.cross }}
         shell: bash
         run: |
-          cargo test --color never --locked --no-fail-fast --target ${{ matrix.target }} 2>&1 | tee platform-tests.log
+          python3 .github/scripts/platform_tests.py "${{ matrix.target }}" ${{ matrix.part || 1 }} ${{ matrix.total || 1 }} 2>&1 | tee platform-tests.log
 
       - name: Summarize failing Cargo targets including aborted processes
         if: failure() && !matrix.cross
@@ -195,7 +213,7 @@ jobs:
         if: ${{ always() && !matrix.cross }}
         uses: actions/upload-artifact@v4
         with:
-          name: platform-tests-${{ matrix.target }}-${{ github.run_attempt }}
+          name: platform-tests-${{ matrix.target }}-${{ matrix.part || 1 }}-${{ github.run_attempt }}
           path: platform-tests.log
           retention-days: 14
           if-no-files-found: ignore
