@@ -60,7 +60,7 @@ By default the **Pupil** workflow replies through `github-actions[bot]`. Help, s
 
 Use `python .github/scripts/pupil.py health --json --check` for machine-readable monitoring. Exit code 1 signals an unhealthy report. The daily **Pupil health** workflow runs at 10:30 UTC, writes a summary and keeps its JSON artifact for 30 days. It checks that CI covers the current default branch head, that nightly and soak started within 48 hours and nine days respectively, and that the latest tag workflow passed. A repository with no release runs is allowed. Missing, stale, running and failed required checks need attention. Follow the job links for logs. A failed release remains visible until a successful rerun or a later release.
 
-**Language checks** builds the workspace, exercises compiler diagnostics, package resolution, editor transports, standard library contracts, CUDA lowering, autodiff, heap ownership and task capture, runs a 15-second runtime soak and two native tensor examples and compares five interpreted programs with separately built executables. It keeps logs and a benchmark measurement for 14 days. CUDA lowering checks run on the host. A hardware run is separate. The weekly Runtime Soak runs for two hours on four hosts. Manual runs accept 1 to 7200000 milliseconds.
+**Language checks** builds the workspace, exercises compiler diagnostics, package resolution, editor transports, standard library contracts, CUDA lowering, autodiff, transaction recovery, heap ownership and task capture. It runs the fixed-array and async regressions under AddressSanitizer, exercises a 15-second runtime soak and two native tensor examples, and compares five interpreted programs with separately built executables. It keeps logs and a benchmark measurement for 14 days. CUDA lowering checks run on the host. A hardware run is separate. The weekly Runtime Soak runs for two hours on four hosts. Manual runs accept 1 to 7200000 milliseconds.
 
 **Performance** tracks previous binary size and emits a warning above 20% growth. Default branch and nightly measurements have separate caches. The first successful run establishes a baseline. Subsequent runs fail on invalid or missing timings or a slowdown greater than 50%. Inspect the JSON results, reproduce on the same runner type and retry transient noise. Failed comparisons do not replace the baseline. Cache eviction starts a new series.
 
@@ -92,7 +92,7 @@ CI and release builds use the same conda-forge Intel binaries. When updating `LL
 
 ```sh
 version=$(cat LLVM_VERSION)
-micromamba create -y -n iris-intel --override-channels -c conda-forge "clang-${version%%.*}=$version" "llvm-tools=$version" "lld=$version"
+micromamba create -y -n iris-intel --override-channels -c conda-forge "clang-${version%%.*}=$version" "llvm-tools=$version" "lld=$version" "llvm-openmp=$version"
 micromamba list -n iris-intel --explicit --sha256 > packaging/llvm-osx-64.lock
 ```
 
