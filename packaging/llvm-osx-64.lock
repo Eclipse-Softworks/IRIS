@@ -1,6 +1,7 @@
 # platform: osx-64
 # IRIS LLVM 23.1.1 for Intel macOS. Generated with micromamba 2.10.0.
 @EXPLICIT
+https://conda.anaconda.org/conda-forge/osx-64/llvm-openmp-23.1.1-h8c1e6b9_0.conda#ac87d794db0d8dfbb784d2c4d278f534d2633de620d2bff7bf99b54677dfd1c6
 https://conda.anaconda.org/conda-forge/noarch/compiler-rt23_osx-64-23.1.1-h8d5f570_0.conda#f91fee4c12a8da09503361f6be5ba96d410011abae3d11e123be05195d440d0a
 https://conda.anaconda.org/conda-forge/osx-64/libcxx-23.1.7-h88b51c2_0.conda#6c6399d61bc61263ef82a345d2672e3a03745d94d2d5dea3e3a1df2e3baae772
 https://conda.anaconda.org/conda-forge/osx-64/libzlib-1.3.2-ha1762fc_4.conda#6251fd09aed83011533d5ad3aa5ea3734a4f6bf930284129bc95c7963cb45e05

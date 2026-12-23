@@ -283,6 +283,10 @@ jobs:
 
           if [[ "${{ matrix.target }}" == "x86_64-apple-darwin" ]]; then
             cp -a toolchain-dl/llvm/lib/*.dylib toolchain/llvm/lib/
+            # Clang's resource header links back to the prefix include directory.
+            mkdir -p toolchain/llvm/include
+            cp toolchain-dl/llvm/include/omp.h toolchain/llvm/include/
+            test -s "toolchain/llvm/lib/clang/$LLVM_MAJOR/include/omp.h"
             cp -R toolchain-dl/llvm/licenses toolchain/llvm/
           fi
 
@@ -398,7 +402,7 @@ jobs:
           mkdir -p staging
           cp -r staging-light/* staging/
           if [[ -d "toolchain" ]]; then
-            cp -r toolchain staging/
+            cp -R toolchain staging/
             echo "  Bundled LLVM toolchain in full release"
           fi
 
@@ -563,7 +567,7 @@ jobs:
 
           # Extract the bundled LLVM toolchain so installer scripts can package it.
           if [[ -d "extracted/toolchain" ]]; then
-            cp -r extracted/toolchain toolchain
+            cp -R extracted/toolchain toolchain
             echo "  Toolchain extracted ($(du -sh toolchain | awk '{print $1}'))"
           fi
 
