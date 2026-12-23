@@ -1143,10 +1143,13 @@ fn vector_kernel(func: &IrFunction, isa: &VectorIsa) -> Result<Option<Kernel>, C
         ));
         match use_ {
             CaptureUse::Tensor { written: w } => {
+                // Captures hold boxed IrisVal handles, just as in the scalar body.
+                let tensor = e.t();
+                e.line(format!("{tensor} = call ptr @iris_unbox_tensor(ptr {raw})"));
                 let data = e.t();
-                e.line(format!("{data} = load ptr, ptr {raw}"));
+                e.line(format!("{data} = load ptr, ptr {tensor}"));
                 let np = e.t();
-                e.line(format!("{np} = getelementptr inbounds {{ ptr, ptr, i32, i64 }}, ptr {raw}, i32 0, i32 3"));
+                e.line(format!("{np} = getelementptr inbounds {{ ptr, ptr, i32, i64 }}, ptr {tensor}, i32 0, i32 3"));
                 let n = e.t();
                 e.line(format!("{n} = load i64, ptr {np}"));
                 numels.push(n);

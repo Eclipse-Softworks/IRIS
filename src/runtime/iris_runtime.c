@@ -14865,6 +14865,11 @@ static void iris_task_unref(IrisTask *t);
 
 /* Drop a task's frame, waiter and input references. Leaves `t` itself. */
 static void iris_task_drop_contents(IrisTask *t) {
+  if (t->chan) {
+    IrisChannel *channel = t->chan;
+    t->chan = NULL;
+    iris_release_kind(channel, IRIS_RC_CHAN);
+  }
   for (int64_t i = 0; i < t->nslots; i++)
     iris_task_slot_clear(&t->slots[i]);
   free(t->slots);
@@ -15153,6 +15158,9 @@ void *iris_async_sleep(int64_t ms) {
 
 void *iris_async_recv(void *chan) {
   IrisTask *t = iris_task_alloc(NULL, IRIS_TASK_RECV);
+  /* The sender and the creating frame can both finish before the
+   * executor polls this receive. Keep the queue alive until completion. */
+  iris_retain_kind(chan, IRIS_RC_CHAN);
   t->chan = (IrisChannel *)chan;
   iris_exec_add_leaf(t);
   return t;

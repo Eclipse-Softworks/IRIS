@@ -29,13 +29,13 @@ jobs:
         with:
           shared-key: language
       - name: Install Linux build dependencies
-        run: bash .github/scripts/apt_install.sh clang lld gdb libx11-dev libxkbcommon-dev libwayland-dev
+        run: bash .github/scripts/apt_install.sh clang lld gdb libclang-rt-dev libx11-dev libxkbcommon-dev libwayland-dev
       - name: Build IRIS
         run: cargo build --locked --workspace --bins
       - name: Check diagnostics, tooling, standard library, CUDA lowering and autodiff
         run: >-
           cargo test --locked -p iris --no-fail-fast
-          --test diagnostic_quality --test stdlib_text_contracts
+          --test diagnostic_quality --test stdlib_coverage --test stdlib_text_contracts
           --test stdlib_strict_effects --test lsp_dap_cli_transport
           --test pkg_registry --test cuda_device_code --test cuda_device_tensors
           --test tensor_autodiff_end_to_end --test tensor_runtime_operations
@@ -43,6 +43,16 @@ jobs:
           --test native_heap_arrays --test spawn_capture_regression
           --test channels_channel_send_recv_and_spawn --test stdlib_async_task_group
           --test simd_kernels --test simd_vectorization --test simd_vectorization_backend
+      - name: Check native array and async lifetimes under AddressSanitizer
+        env:
+          IRIS_CLANG: /usr/bin/clang
+          IRIS_SANITIZE: address
+          IRIS_NO_INTERP_FALLBACK: '1'
+        run: |
+          for fixture in test_closure_capture_arrays test_async_tasks; do
+            target/debug/iris build "tests/$fixture.iris" -o "$RUNNER_TEMP/$fixture"
+            timeout 30s "$RUNNER_TEMP/$fixture"
+          done
       - name: Exercise the native runtime for 15 seconds
         run: |
           target/debug/iris build examples/05_concurrency/runtime_soak.iris -o "$RUNNER_TEMP/runtime_soak"
