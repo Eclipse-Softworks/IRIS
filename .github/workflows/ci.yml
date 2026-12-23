@@ -173,7 +173,22 @@ jobs:
         if: ${{ !matrix.cross }}
         shell: bash
         run: |
-          cargo test --locked --no-fail-fast --target ${{ matrix.target }} 2>&1 | tee platform-tests.log
+          cargo test --color never --locked --no-fail-fast --target ${{ matrix.target }} 2>&1 | tee platform-tests.log
+
+      - name: Summarize failing Cargo targets including aborted processes
+        if: failure() && !matrix.cross
+        shell: bash
+        run: |
+          if [[ -f platform-tests.log ]]; then
+            {
+              echo "### Failed Cargo targets"
+              # Cargo emits rerun hints even if a test binary aborts before
+              # the harness can name individual failures.
+              grep -Eo '^error: test failed, to rerun pass .--test [a-zA-Z0-9_-]+' platform-tests.log |
+                awk '{print "- " $NF}' | sort -u || true
+              echo "See the platform test log artifact for diagnostics."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Preserve platform test results
         if: ${{ always() && !matrix.cross }}

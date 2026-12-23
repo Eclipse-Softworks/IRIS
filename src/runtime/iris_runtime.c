@@ -2427,7 +2427,7 @@ static void iris_tx_sync_parent_dir(const char *path) {
     (void)fsync(dfd);
     close(dfd);
   }
-  free(dir);
+  xfree(dir);
 #else
   (void)path;
 #endif
@@ -2529,7 +2529,7 @@ static char *iris_tx_sibling_path(const char *dest, const char *tag,
   char *out = xmalloc(cap);
   snprintf(out, cap, "%s.%s.iris-txn-%s-%lu-%" PRIu64 "-%zu", dir_prefix, base,
            tag, pid, txid, idx);
-  free(dir_prefix);
+  xfree(dir_prefix);
   return out;
 }
 
@@ -2541,7 +2541,7 @@ static char *iris_tx_wal_path_for(const char *first_dest, unsigned long pid,
   size_t cap = strlen(dir_prefix) + 80;
   char *out = xmalloc(cap);
   snprintf(out, cap, "%s.iris-txn-%lu-%" PRIu64 ".wal", dir_prefix, pid, txid);
-  free(dir_prefix);
+  xfree(dir_prefix);
   return out;
 }
 
@@ -2577,7 +2577,7 @@ static char *iris_tx_hex_decode(const char *hex, size_t len) {
     int hi = iris_tx_hex_val(hex[i * 2]);
     int lo = iris_tx_hex_val(hex[i * 2 + 1]);
     if (hi < 0 || lo < 0) {
-      free(out);
+      xfree(out);
       return NULL;
     }
     out[i] = (char)((hi << 4) | lo);
@@ -2599,7 +2599,7 @@ static int iris_tx_write_wal(const char *wal_path, const char *state,
   int n =
       snprintf(buf, cap, "IRIS_TX_WAL/1\nstate=%s\ncount=%zu\n", state, count);
   if (n < 0 || (size_t)n >= cap) {
-    free(buf);
+    xfree(buf);
     return 0;
   }
   size_t pos = (size_t)n;
@@ -2609,11 +2609,11 @@ static int iris_tx_write_wal(const char *wal_path, const char *state,
     char *h_bak = iris_tx_hex_encode(entries[i].bak_path);
     int wrote = snprintf(buf + pos, cap - pos, "entry=%d|%s|%s|%s\n",
                          entries[i].existed ? 1 : 0, h_dest, h_new, h_bak);
-    free(h_dest);
-    free(h_new);
-    free(h_bak);
+    xfree(h_dest);
+    xfree(h_new);
+    xfree(h_bak);
     if (wrote < 0 || pos + (size_t)wrote >= cap) {
-      free(buf);
+      xfree(buf);
       return 0;
     }
     pos += (size_t)wrote;
@@ -2626,8 +2626,8 @@ static int iris_tx_write_wal(const char *wal_path, const char *state,
   if (!ok)
     remove(tmp_path);
   iris_tx_sync_parent_dir(wal_path);
-  free(tmp_path);
-  free(buf);
+  xfree(tmp_path);
+  xfree(buf);
   return ok;
 }
 
@@ -2653,11 +2653,11 @@ static void iris_tx_free_wal_entries(IrisTxWalEntry *entries, size_t count) {
   if (!entries)
     return;
   for (size_t i = 0; i < count; i++) {
-    free(entries[i].dest);
-    free(entries[i].new_path);
-    free(entries[i].bak_path);
+    xfree(entries[i].dest);
+    xfree(entries[i].new_path);
+    xfree(entries[i].bak_path);
   }
-  free(entries);
+  xfree(entries);
 }
 
 static void iris_tx_cleanup_wal_artifacts(const char *wal_path,
@@ -2675,7 +2675,7 @@ static void iris_tx_cleanup_wal_artifacts(const char *wal_path,
     char *tmp_path = xmalloc(tmp_cap);
     snprintf(tmp_path, tmp_cap, "%s.tmp", wal_path);
     remove(tmp_path);
-    free(tmp_path);
+    xfree(tmp_path);
     iris_tx_sync_parent_dir(wal_path);
   }
   iris_tx_free_wal_entries(entries, count);
@@ -2688,7 +2688,7 @@ static void iris_tx_discard_frame_snapshots(IrisTxFrame *frame) {
     frame->snapshots = next;
   }
   iris_tx_free_files(frame->files);
-  free(frame);
+  xfree(frame);
 }
 
 int64_t iris_transaction_commit(void) {
@@ -2712,7 +2712,7 @@ int64_t iris_transaction_commit(void) {
     for (IrisTxFile *file = frame->files; file; file = file->next)
       iris_tx_stage_write(file->path, file->contents);
     iris_tx_free_files(frame->files);
-    free(frame);
+    xfree(frame);
     return 1;
   }
 
@@ -2748,12 +2748,12 @@ int64_t iris_transaction_commit(void) {
     const char *base = NULL;
     iris_tx_split_dir_base(file->path, &dir_prefix, &base);
     int has_name = base && *base != '\0';
-    free(dir_prefix);
+    xfree(dir_prefix);
 
     int exists = 0, is_dir = 0;
     if (!has_name || !iris_tx_path_state(file->path, &exists, &is_dir) ||
         is_dir) {
-      free(ordered);
+      xfree(ordered);
       iris_tx_cleanup_wal_artifacts(NULL, entries, count);
       iris_tx_restore_frame(frame);
       return 0;
@@ -2770,13 +2770,13 @@ int64_t iris_transaction_commit(void) {
     if (!iris_tx_write_synced(entries[i].new_path,
                               ordered[i]->contents ? ordered[i]->contents : "",
                               len)) {
-      free(ordered);
+      xfree(ordered);
       iris_tx_cleanup_wal_artifacts(NULL, entries, count);
       iris_tx_restore_frame(frame);
       return 0;
     }
   }
-  free(ordered);
+  xfree(ordered);
 
   // Phase 2: Snapshot pre-existing originals into synced `.bak` copies.
   for (size_t i = 0; i < count; i++) {
@@ -2794,7 +2794,7 @@ int64_t iris_transaction_commit(void) {
   if (!iris_tx_write_wal(wal_path, "PREPARED", entries, count) ||
       !iris_tx_write_wal(wal_path, "COMMITTING", entries, count)) {
     iris_tx_cleanup_wal_artifacts(wal_path, entries, count);
-    free(wal_path);
+    xfree(wal_path);
     iris_tx_restore_frame(frame);
     return 0;
   }
@@ -2805,7 +2805,7 @@ int64_t iris_transaction_commit(void) {
     if (!iris_tx_replace_file(entries[i].new_path, entries[i].dest)) {
       iris_tx_rollback_entries(entries, i);
       iris_tx_cleanup_wal_artifacts(wal_path, entries, count);
-      free(wal_path);
+      xfree(wal_path);
       iris_tx_restore_frame(frame);
       return 0;
     }
@@ -2816,12 +2816,12 @@ int64_t iris_transaction_commit(void) {
   if (!iris_tx_write_wal(wal_path, "COMMITTED", entries, count)) {
     iris_tx_rollback_entries(entries, count);
     iris_tx_cleanup_wal_artifacts(wal_path, entries, count);
-    free(wal_path);
+    xfree(wal_path);
     iris_tx_restore_frame(frame);
     return 0;
   }
   iris_tx_cleanup_wal_artifacts(wal_path, entries, count);
-  free(wal_path);
+  xfree(wal_path);
 
   iris_tx_discard_frame_snapshots(frame);
   return 1;
@@ -2847,7 +2847,7 @@ static int iris_tx_recover_single_wal(const char *wal_path) {
   char *line = cursor;
   char *nl = strchr(cursor, '\n');
   if (!nl) {
-    free(text);
+    xfree(text);
     return 0;
   }
   *nl = '\0';
@@ -2855,14 +2855,14 @@ static int iris_tx_recover_single_wal(const char *wal_path) {
   if (l0 > 0 && line[l0 - 1] == '\r')
     line[l0 - 1] = '\0';
   if (strcmp(line, "IRIS_TX_WAL/1") != 0) {
-    free(text);
+    xfree(text);
     return 0;
   }
 
   cursor = nl + 1;
   nl = strchr(cursor, '\n');
   if (!nl) {
-    free(text);
+    xfree(text);
     return 0;
   }
   *nl = '\0';
@@ -2870,7 +2870,7 @@ static int iris_tx_recover_single_wal(const char *wal_path) {
   if (l1 > 0 && cursor[l1 - 1] == '\r')
     cursor[l1 - 1] = '\0';
   if (strncmp(cursor, "state=", 6) != 0) {
-    free(text);
+    xfree(text);
     return 0;
   }
   char *state = xstrdup(cursor + 6);
@@ -2878,21 +2878,21 @@ static int iris_tx_recover_single_wal(const char *wal_path) {
   cursor = nl + 1;
   nl = strchr(cursor, '\n');
   if (!nl) {
-    free(state);
-    free(text);
+    xfree(state);
+    xfree(text);
     return 0;
   }
   *nl = '\0';
   if (strncmp(cursor, "count=", 6) != 0) {
-    free(state);
-    free(text);
+    xfree(state);
+    xfree(text);
     return 0;
   }
   unsigned long long count_ll = strtoull(cursor + 6, NULL, 10);
   size_t count = (size_t)count_ll;
   if (count == 0 || count > 65536) {
-    free(state);
-    free(text);
+    xfree(state);
+    xfree(text);
     return 0;
   }
 
@@ -2936,18 +2936,18 @@ static int iris_tx_recover_single_wal(const char *wal_path) {
       break;
     cursor = next + 1;
   }
-  free(text);
+  xfree(text);
   if (idx != count ||
       (strcmp(state, "PREPARED") != 0 && strcmp(state, "COMMITTING") != 0 &&
        strcmp(state, "COMMITTED") != 0)) {
     iris_tx_free_wal_entries(entries, count);
-    free(state);
+    xfree(state);
     return 0;
   }
   if (strcmp(state, "COMMITTING") == 0) {
     iris_tx_rollback_entries(entries, count);
   }
-  free(state);
+  xfree(state);
   iris_tx_cleanup_wal_artifacts(wal_path, entries, count);
   return 1;
 }
@@ -2980,7 +2980,7 @@ int64_t iris_transaction_recover(const char *dir) {
            trailing ? "" : "\\");
   WIN32_FIND_DATAA ffd;
   HANDLE h = FindFirstFileA(pattern, &ffd);
-  free(pattern);
+  xfree(pattern);
   if (h != INVALID_HANDLE_VALUE) {
     do {
       if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
@@ -2991,7 +2991,7 @@ int64_t iris_transaction_recover(const char *dir) {
                  ffd.cFileName);
         if (iris_tx_recover_single_wal(wal_path))
           recovered++;
-        free(wal_path);
+        xfree(wal_path);
       }
     } while (FindNextFileA(h, &ffd));
     FindClose(h);
@@ -3010,7 +3010,7 @@ int64_t iris_transaction_recover(const char *dir) {
                ent->d_name);
       if (iris_tx_recover_single_wal(wal_path))
         recovered++;
-      free(wal_path);
+      xfree(wal_path);
     }
   }
   closedir(d);
