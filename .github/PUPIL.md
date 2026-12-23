@@ -33,7 +33,7 @@ Try and retry require an existing GitHub PR run within the rerun window. Approve
 
 ## Activation order
 
-1. Review the branch against the current default branch. A push to `devops/**` runs Pipeline checks and Language checks. A PR to master or main runs full CI. Fix outstanding compiler, packaging or runner failures before making the gate mandatory. Never skip the failing jobs to get a green gate.
+1. Review the branch against the current default branch. A push to `devops/**` runs Pipeline checks. Language checks also run unless the push only edits the automation files listed in the workflow. A PR to master or main runs full CI. Fix outstanding compiler, packaging or runner failures before making the gate mandatory. Never skip the failing jobs to get a green gate.
 2. Once the workflows are on the default branch, verify that **Pupil gate** reports from GitHub Actions on a normal PR. Replace obsolete required job names only after the new check exists. If organizational rules restrict write tokens, allow the command workflow the scoped permissions it declares.
 3. In Settings → Rules → Rulesets or the existing branch protection, target the exact default branch. Require PRs, add **Pupil gate** from GitHub Actions as a required check, and enable **Require merge queue**. A solo maintainer can leave the approval count at zero. Preserve other existing protections. Start with one PR per group, one concurrent build and a timeout long enough for the platform jobs, for example 120 minutes. Do not enable a second conflicting rule. See [GitHub merge queue setup](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue).
 4. Test a small PR. Request status, queue the reviewed SHA with the local CLI, and confirm CI runs on the merge group. Use `r-` while the entry is pending to test cancellation. Requeue only when ready to merge.
@@ -65,6 +65,19 @@ Use `python .github/scripts/pupil.py health --json --check` for machine-readable
 **Performance** tracks previous binary size and emits a warning above 20% growth. Default branch and nightly measurements have separate caches. The first successful run establishes a baseline. Subsequent runs fail on invalid or missing timings or a slowdown greater than 50%. Inspect the JSON results, reproduce on the same runner type and retry transient noise. Failed comparisons do not replace the baseline. Cache eviction starts a new series.
 
 **Release** expects full and lightweight archives for each of six targets, eleven installers and one VSIX. The inventory validates the archive layout, LLVM marker and extension identity, then creates `release-manifest.json` and `SHA256SUMS.txt`. Verify a complete download with `sha256sum --check SHA256SUMS.txt`. Review the artifact attestations separately. For a packaging failure, inspect the named job and artifact before rerunning. If published contents are wrong, cut a corrected version and keep existing tags immutable. No release or signing credentials are needed to run the offline inventory tests.
+
+## Retrying a branch
+
+For a transient failure, reuse the current manual runs. Preview the plan, then request retries.
+
+```sh
+python .github/scripts/pupil.py health --branch devops/pupil --retry-failed --dry-run
+python .github/scripts/pupil.py health --branch devops/pupil --retry-failed
+```
+
+Pupil requests GitHub's failed-job retry for completed failures, cancellations and timeouts on the current revision. Successful jobs stay complete. GitHub also repeats dependent jobs such as the gate. Pending, running, missing and stale runs are left alone. To retry one workflow directly, use `gh run rerun RUN_ID --failed`. For a PR use `@pupil retry`.
+
+Intel Mac tests run in three groups and Windows x64 tests in two. Each group is a separate matrix job with its own log artifact. Cargo metadata supplies the test list, including newly added suites. The first group also covers the library, binaries, examples and doctests. All groups must pass. Jobs on the same platform share a dependency cache that can be saved after a test failure. A new commit needs fresh test results. Run only the relevant workflow during development and use the full sequence for qualification.
 
 ## Qualifying a branch
 

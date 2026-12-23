@@ -279,10 +279,34 @@ def health_markdown(report):
     return "\n".join(lines)
 
 
+def retry_branch(report, request=api, dry_run=False):
+    """Only retry completed manual workflows on the reviewed branch revision."""
+    root = "repos/" + report["repository"]
+    branch = report["branch"]
+    for lane in report["lanes"]:
+        state = lane["state"]
+        if lane.get("stale") or lane.get("sha") != report["sha"]:
+            action = "no current run"
+        elif state not in ("failure", "cancelled", "timed_out"):
+            action = state
+        elif dry_run:
+            action = "would retry failed jobs"
+        else:
+            head = request("GET", f"{root}/commits/{quote(branch, safe='')}")["sha"]
+            if head != report["sha"]:
+                raise Failure("Branch moved. Check health again.")
+            run = int(lane["url"].rsplit("/", 1)[1])
+            request("POST", f"{root}/actions/runs/{run}/rerun-failed-jobs")
+            action = "retry requested"
+        print(f"{lane['name']}   {action}   {lane.get('url', '')}")
+
+
 def report_health():
     parser = argparse.ArgumentParser(description="Read IRIS operational health through gh.")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "Eclipse-Softworks/IRIS"))
     parser.add_argument("--branch", help="check four manual workflows against a branch head")
+    parser.add_argument("--retry-failed", action="store_true", help="retry failed jobs in current manual runs")
+    parser.add_argument("--dry-run", action="store_true", help="preview retries without submitting them")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--check", action="store_true", help="exit 1 unless all monitored runs are healthy")
     args = parser.parse_args(sys.argv[2:])
@@ -291,7 +315,13 @@ def report_health():
     if args.branch is not None and (not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_./-]*", args.branch)
                                     or ".." in args.branch):
         parser.error("expected a branch name")
+    if args.retry_failed and (not args.branch or args.json or args.check):
+        parser.error("--retry-failed requires --branch and cannot be combined with --check or --json")
+    if args.dry_run and not args.retry_failed:
+        parser.error("--dry-run requires --retry-failed")
     report = health(args.repo, branch=args.branch)
+    if args.retry_failed:
+        return retry_branch(report, dry_run=args.dry_run)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as summary:
             print(health_markdown(report), file=summary)

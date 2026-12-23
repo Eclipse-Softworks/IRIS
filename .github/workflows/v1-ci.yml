@@ -5,6 +5,15 @@ on:
   workflow_dispatch:
   push:
     branches: ['devops/**']
+    # Automation-only edits still run pipeline checks. Full CI always calls this workflow.
+    paths-ignore:
+      - '.github/PUPIL.md'
+      - '.github/scripts/pupil.py'
+      - '.github/scripts/test_*.py'
+      - '.github/scripts/platform_tests.py'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/pupil*.yml'
+      - '.github/workflows/pipeline-checks.yml'
 
 permissions:
   contents: read
