@@ -73,6 +73,11 @@ fn simd_build_runs_vector_kernels_with_the_scalar_answers() {
     );
     assert_eq!(ir.matches("call void @iris_par_for_chunked(").count(), 5);
 
+    for body in ir.split("define void @__par_body_").skip(1) {
+        let kernel = body.split('}').next().unwrap();
+        assert!(kernel.contains("call ptr @iris_unbox_tensor("), "{kernel}");
+    }
+
     let exe = scratch("kernels_simd");
     build(src, true, &exe);
     let (code, stdout, err) = run(&exe);

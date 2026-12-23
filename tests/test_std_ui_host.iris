@@ -17,6 +17,11 @@ def check_raw_draw_protocol() -> i64 {
     val m = ui_native_metrics(lib)
     assert(m.width == 320.0 && m.height == 240.0 && m.is_open)
 
+    // Even when clamped to the minimum 4x4, RGBA needs 64 bytes.
+    val grid = out_new(63)
+    assert(ui_native_camera_sample_grid(lib, -1, 1, 1, true, grid) == -2)
+    val _freed_grid = out_free(grid)
+
     val tm = ui_native_measure_text(lib, "AIS Sentinel Telemetry", 16.0, 280.0, 1)
     assert(tm.width > 30.0 && tm.height > 10.0 && tm.lines >= 1)
 

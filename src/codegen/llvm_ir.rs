@@ -2191,6 +2191,17 @@ fn emit_function_body(
                                 ety_align(elem_ty)
                             )?;
                         }
+                    } else if let IrInstr::ListGet {
+                        result,
+                        elem_ty: IrType::Array { elem, len },
+                        ..
+                    } = instr
+                    {
+                        // Reserve the value copy once even for reads inside a loop.
+                        if is_scalar_type(elem) {
+                            let ty = llvm_type_complete(elem)?;
+                            writeln!(out, "  %v{} = alloca [{len} x {ty}], align 16", result.0)?;
+                        }
                     } else if let IrInstr::MakeStruct {
                         result,
                         result_ty: IrType::Struct { name, .. },
@@ -6358,6 +6369,24 @@ fn emit_instr_ir(
                         val(*list),
                         idx_v
                     )?;
+                    if let IrType::Array { elem, len } = &resolved_elem_ty {
+                        if is_scalar_type(elem) {
+                            // The list owns the boxed buffer and can die on the next line.
+                            let id = result.0;
+                            let ty = llvm_type_complete(elem)?;
+                            writeln!(
+                                out,
+                                "  %src{id} = call ptr @iris_unbox_native_object(ptr {tmp})"
+                            )?;
+                            writeln!(
+                                out,
+                                "  %end{id} = getelementptr [{len} x {ty}], ptr null, i64 1"
+                            )?;
+                            writeln!(out, "  %size{id} = ptrtoint ptr %end{id} to i64")?;
+                            writeln!(out, "  call void @llvm.memcpy.p0.p0.i64(ptr %v{id}, ptr %src{id}, i64 %size{id}, i1 false)")?;
+                            return Ok(());
+                        }
+                    }
                     unbox_ptr_to_result(out, tmp, result.0, &resolved_elem_ty, gep_counter)?;
                 }
             }
@@ -10156,6 +10185,7 @@ fn emit_runtime_declares(out: &mut String) -> Result<(), CodegenError> {
         "declare ptr @iris_box_str(ptr)",
         "declare ptr @iris_box_struct(ptr)",
         "declare ptr @iris_box_native_object(ptr)",
+        "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)",
         "declare ptr @iris_box_scalar_array(ptr, i64)",
         "declare ptr @iris_box_array_list(ptr)",
         "declare ptr @iris_box_list(ptr)",

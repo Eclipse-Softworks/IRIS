@@ -236,7 +236,7 @@ def inspect(pt: Point, xs: list<i64>, mp: map<str, i64>, sh: Shape) -> i64 {
     val opt = some(42);
     val arr: [i64; 3] = [3, 4, 5];
     val sum = arr[0] + arr[2];
-    sum + xs[1]
+    sum + xs[1] + unwrap(opt)
 }
 
 def main() -> i64 {
