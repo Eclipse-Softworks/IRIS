@@ -450,6 +450,9 @@ fn plan(func: &IrFunction, isa: &VectorIsa) -> Option<Plan> {
         consts: HashMap::new(),
     };
     let ty_of = |v: ValueId| func.value_type(v).and_then(scalar_dtype);
+    // The caller owns captured tensor storage throughout the synchronous
+    // parallel loop. Only balanced, local reference pairs can be elided.
+    let mut retained = HashSet::new();
     for instr in &block.instrs {
         match instr {
             IrInstr::ConstInt { result, ty, .. } | IrInstr::ConstFloat { result, ty, .. } => {
@@ -522,9 +525,17 @@ fn plan(func: &IrFunction, isa: &VectorIsa) -> Option<Plan> {
                 }
                 scan.defined.insert(*result);
             }
+            IrInstr::Retain { ptr }
+                if scan.param_slot.contains_key(ptr)
+                    && matches!(func.value_type(*ptr), Some(IrType::Tensor { .. }))
+                    && retained.insert(*ptr) => {}
+            IrInstr::Release { ptr, .. } if retained.remove(ptr) => {}
             IrInstr::Return { .. } => {}
             _ => return None,
         }
+    }
+    if !retained.is_empty() {
+        return None;
     }
     let widest = scan.widest.max(32);
     let vf = (isa.bits / widest).clamp(2, 16);
