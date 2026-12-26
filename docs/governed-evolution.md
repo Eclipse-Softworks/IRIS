@@ -220,31 +220,67 @@ covered by `tests/evolve_live_cli.rs`.
 ### A service upgraded while it serves (`iris evolve-serve`)
 
 `iris evolve-serve` hosts a whole program, as `iris evolve --manifest`
-describes it, over HTTP on 127.0.0.1 and promotes new versions of it in
-place:
+describes it, over HTTP/1.1 Keep-Alive and native RFC 9113 HTTP/2 (`ALPN "h2"`
+plus cleartext `h2c` prior knowledge) with native `rustls` TLS/mTLS support,
+and promotes new versions of it in place without dropping client sockets:
 
 ```text
 iris evolve-serve --manifest program.json --baseline v1.iris \
-  --scenarios scenarios.json --constitution constitution.txt \
+  --scenarios scenarios.json --constitution constitution.iris \
   --constitution-sha256 <sha256> --audit audit.jsonl --audit-head audit.head.json \
-  [--min-output=0 --max-output 1000000] [--test NAME] [--port 8787 | --port 0 --port-file F]
+  [--bind 127.0.0.1] [--port 8787] [--admin-bind 127.0.0.1 --admin-port 8788] \
+  [--tls-cert srv.pem --tls-key srv.key --tls-client-ca ca.pem] \
+  [--admin-hmac-key-file K | --admin-ed25519-key id:hex --admin-mtls-pin sha256] \
+  [--live-sandbox] [--watchdog-max-traps 1] [--watchdog-max-error-rate 0.25]
 ```
 
-`POST /call/<gateway>` calls a gateway natively; the reply carries the serving
-generation in `X-Iris-Generation`. `POST /upgrade` takes a candidate's source
-and runs it through the seven gates against the scenarios while calls
-continue; on promotion the live state is handed over as above. Calls go
-through `ProgramCoordinator::call`, which is serialised with the handoff, so
-each call lands entirely in one generation and the next generation starts
-from the state that call left. `POST /rollback` restores the generation the
-last promotion replaced with the live state carried back
-(`ProgramCoordinator::rollback_carrying_state`); `GET /status` shows the
-generation, request counts, state and decisions; `POST /shutdown` ends the run
-with a summary and a verified audit chain. The library form is
-`iris::evolution::serve::serve`. Worked example:
-[projects/self_upgrading_service](../projects/self_upgrading_service/README.md);
-covered by `tests/evolve_serve.rs`; limits in
-[known issue #76](known-issues.md).
+- **Split listeners, Keep-Alive, HTTP/2 & chunked framing**: `POST /call/<gateway>`
+  and `GET /health` run on the data listener over persistent HTTP/1.1 Keep-Alive
+  and multiplexed RFC 9113 HTTP/2 connections (`X-Iris-Generation` / `x-iris-generation`
+  response header) with RFC 7541 HPACK (static/dynamic tables and canonical
+  Huffman), supporting concurrent `concurrency: "parallel"` gateways alongside
+  serialized state-mutating gateways. When `--admin-port` is configured, `/upgrade`,
+  `/rollback`, `/status`, `/metrics`, and `/shutdown` are isolated onto the
+  separate admin listener (`--allow-insecure-bind` is required for non-loopback
+  binds without TLS).
+- **Control-plane authentication**: Mutating admin routes accept fail-closed
+  `ControlPlaneAuth` (`--admin-hmac-key-file` HMAC-SHA256, `--admin-ed25519-key`
+  Ed25519 signatures, and/or `--admin-mtls-pin` SHA-256 client-cert fingerprints)
+  with timestamp skew checks and an in-memory replay nonce cache.
+- **Executable constitutions & live fault isolation**: `--constitution` accepts
+  either declarative JSON policy rules or a SHA-256-pinned `.iris` executable
+  constitution (`CompiledConstitution`) JIT-checked on Gate 5 and live traffic.
+  In-process ORC calls wrap execution in `invoke_jit_trapped` (`iris_call_trapped`),
+  which catches both IRIS runtime traps and OS hardware exceptions (Windows
+  vectored exception handler / POSIX `sigaction` for null dereferences and
+  divide-by-zero) and converts them into HTTP 500 errors instead of terminating
+  the daemon; passing `--live-sandbox` executes generations out-of-process in an
+  OS-sandboxed worker (`SandboxedProgramHost`, Windows AppContainer + Job limits
+  with binary stdin/stdout RPC).
+- **Live watchdog auto-rollback & observability**: If a promoted generation hits
+  consecutive traps (`--watchdog-max-traps`) or exceeds error-rate/p99-latency
+  thresholds (`--watchdog-max-error-rate`, `--watchdog-max-p99-ms`), the daemon
+  automatically rolls back to the prior healthy generation carrying state back
+  and emits Prometheus counters/gauges at `GET /metrics` (including
+  `iris_evolve_h2_streams_total`).
+- **Native stdlib integration (`std.evolve`, `std.crypto`, `std.net`)**: Both
+  interpreter/compiler-hosted runs (`--emit eval`) and standalone native
+  binaries loading `iris_evolve_host` (`IRIS_EVOLVE_LIB`; fail-closed when
+  absent or set to `none`) can embed a 7-gate coordinator via `bring std.evolve`
+  (`evolve_open`, `evolve_call`, `evolve_propose`, `evolve_rollback`,
+  `evolve_generation`, `evolve_audit_verify`, `evolve_close`), while evolution
+  candidates importing `std.evolve` are rejected at Gate 2. Paired with pure C
+  HMAC-SHA256 / HKDF-SHA256 / ChaCha20-Poly1305 / Ed25519 primitives in
+  `std.crypto` and native `rustls` `TlsListener`/`TlsStream` sockets in `std.net`
+  (`iris_net_tls`).
+
+Worked examples:
+[projects/self_upgrading_service](../projects/self_upgrading_service/README.md) and
+[projects/defense_edge_agent](../projects/defense_edge_agent/README.md); covered
+by `tests/evolve_serve.rs`, `tests/evolve_serve_production.rs`,
+`tests/evolve_serve_http2.rs`, `tests/orc_trap_isolation.rs`,
+`tests/live_sandbox_worker.rs`, `tests/std_evolve_module.rs`, and
+`tests/defense_edge_agent.rs`.
 
 ### Autonomic service daemon (`iris service-daemon`)
 
@@ -287,14 +323,19 @@ With `--serve`, `http://localhost:9090/` shows the live dashboard,
 `iris_p99_latency_ms`, `iris_allostatic_strain`, `iris_service_generation`,
 `iris_cache_hit_ratio`, ...) and `/status` the same as JSON.
 
-`tests/service_daemon_proxy.rs` fails a local service mid-run: the daemon
-serves from cache within an interval and forwards again after the service
-recovers. **Limits:** plain HTTP/1.1 (no TLS), one request per connection,
-and a cached response is the last good one for that request target, whatever its age.
+`tests/service_daemon_proxy.rs` verifies both plain-HTTP recovery and full mTLS
+Keep-Alive (`--tls-cert`/`--tls-key`/`--tls-client-ca`) + chunked POST +
+`https://` upstream (`--upstream-ca`) + `--cache-ttl-ms` expiration. **Limits:**
+dashboard/proxy listeners speak HTTP/1.1 Keep-Alive (use `iris evolve-serve` when
+HTTP/2 is required), and `iris_service_daemon` uses TLS 1.2/1.3 over TCP rather
+than QUIC/HTTP/3.
 
 ## Current boundary
 
-- Candidate validation is bounded by interpreter steps and call depth.
+- Candidate validation is bounded by interpreter steps and call depth. The steps
+  of one probe, scenario step or first value of the state count together over all
+  its calls (since rc6; before, each call had the whole limit, so nested loops
+  could go on almost without end).
 - Reachable native policy/test code may not use FFI, files, network, process,
   clock, concurrency, effect-opaque closure calls, or dynamic dispatch.
 - The activation gate materializes and installs native code but does not execute
@@ -302,21 +343,40 @@ and a cached response is the last good one for that request target, whatever its
 - AIS/ML/tensor/NN imports compile under strict effects. Extern declarations
   require explicit contracts; bundled stdlib bodies use deterministic inferred
   transitive summaries, while user and package functions require clauses.
-- The v2 program manifest supports reviewed `(str)->str` JSON, `()->i64`
-  command, and legacy `(i64)->i64` gateways. All gateways in a module switch
-  atomically. Governed program promotion (`iris evolve --manifest`) judges
-  scenarios in the interpreter and hands program state (`var` at the top
-  level) to the new generation automatically. Calls still in flight on the
-  replaced generation while it is promoted can change its state after the
+- The v2 program manifest supports reviewed `(str)->str` JSON (`json_v1`),
+  raw/framed byte lists (`bytes_v1`), batched `f64` lists (`batch_f64_v1`),
+  `()->i64` (`command_v1`), and legacy `(i64)->i64` (`scalar_i64_v1`) gateways
+  with per-gateway `exclusive` or `parallel` concurrency. All gateways in a
+  module switch atomically. Governed program promotion (`iris evolve --manifest`
+  / `iris evolve-serve`) resolves `bring std.*` imports (while rejecting local
+  file `bring` imports in in-memory candidates), judges scenarios in the
+  interpreter, and hands program state (`var` at the top level or `snapshot`/
+  `import` contracts) to the new generation automatically. Calls still in flight
+  on the replaced generation while it is promoted can change its state after the
   snapshot; quiesce writers first when every update must carry over.
 - Eight generations are retained by default. Candidate source and manifests can
   be written to the immutable content-addressed artifact store.
 - Native worker framing and resource policies are connected to a validated
-  Windows LPAC + Job Object launcher. Workers have zero capabilities, opt out
-  of broad application-package access, start suspended, and are resumed only
-  after memory/CPU/process limits and bounded output pipes are active.
-  Unsupported platforms fail closed. The scalar coordinator continues to use
-  bounded interpreter execution during its validation gates.
+  Windows LPAC + Job Object launcher (`--live-sandbox` supports out-of-process
+  live execution over length-framed binary stdin/stdout RPC on enforced
+  platforms; Linux/macOS sandbox implementations are present in source but
+  live-worker integration was verified on Windows 11 AppContainer). Workers have
+  zero capabilities, opt out of broad application-package access, start
+  suspended, and are resumed only after memory/CPU/process limits and bounded
+  pipes are active. Unsupported platforms fail closed.
+- In-process ORC execution wraps candidate invocations with `invoke_jit_trapped`
+  (`iris_call_trapped`), catching both IRIS traps (`panic`, checked division/bounds)
+  and OS hardware faults (Windows vectored exceptions / POSIX signals) cleanly;
+  `--live-sandbox` provides separate-process memory and Job/OS resource isolation
+  when strict process-level fault containment is required.
+- Standalone native `std.evolve` requires the library `iris_evolve_host`: beside
+  the program, beside the `iris` that started it, on the system's library path,
+  or named in `IRIS_EVOLVE_LIB`. It fails closed if the library is missing or
+  that variable is `none`.
+- Linux/macOS live-worker sandboxing and GPU/CUDA execution are implemented in
+  source; on this Windows host (no NVIDIA GPU attached), end-to-end verification
+  covers CPU/ORC JIT, AppContainer `--live-sandbox`, native crypto, HTTP/1.1 +
+  HTTP/2 + mTLS transport, and `service-daemon`.
 
 These constraints are what make the current claim testable: IRIS can build and
 promote bounded self-evolving software policies with measurable evidence. It is

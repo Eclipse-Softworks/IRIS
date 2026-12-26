@@ -4,6 +4,23 @@
 **Status**: Formal Research Specification & Architecture Document  
 **Target Platform**: IRIS C-ABI Shared Library (`cdylib`), Python 3.8–3.14+ Interop, Polyglot AST Synthesis  
 
+> **Status, checked against the source on 2026-12-23.** Part of this
+> specification is built and part is not:
+>
+> - **Tested:** the search and genome C API of §3.2 (`iris_evolution_search_*`,
+>   `iris_genome_*`, `iris_string_free`) is in `src/evolution/ffi.rs`, with the
+>   signatures shown, and `tests/evolution_ffi.rs` calls it; that suite passed in
+>   the full `cargo test` run of 2026-12-23. `ffi.rs` also has functions this
+>   document does not list (`iris_genome_to_python_lambda`, the
+>   `iris_genome_state_*` and `*_vec4` evaluators).
+> - **Present, not run here:** the Python package `bindings/python/iris_evolution`
+>   (`EvolutionarySearch` and friends) and its tests in `bindings/python/tests`.
+>   The Python versions named above are a target, not a tested range.
+> - **Absent:** the organism API (`iris_organism_*`, `IrisLiveOrganism`,
+>   `IrisOrganismStateC`), the Python `AutonomousOrganism` class of §4.1 B, and
+>   `to_c_expr()`. No such function exists in `src/` or `bindings/`, and no test
+>   calls one. Each is marked where it appears below.
+
 ---
 
 ## 1. Executive Summary & Problem Formulation
@@ -35,6 +52,9 @@ In IRIS, the code genome is structured as a typed abstract syntax tree (`GeneNod
 │ (Native IRIS JIT)│    │(Python Callable) │     │ (C99 Expression) │
 └──────────────────┘    └──────────────────┘     └──────────────────┘
 ```
+
+`to_c_expr()` is not implemented: a genome is printed as IRIS
+(`to_iris_expr`) or Python (`to_python_expr`) only.
 
 ### 2.2 Syntax Mapping: IRIS vs. Python
 
@@ -73,8 +93,8 @@ To enable seamless interop with Python (via standard library `ctypes`), C, C++, 
 ### 3.1 Memory Safety and Handle Management
 
 To preserve Rust's safety guarantees across the foreign function interface (FFI):
-1. **Opaque Pointers**: Internal complex types (`GeneNode`, `EvolutionarySearch`, `Organism`) are boxed and exposed as opaque pointers (`*mut IrisGenome`, `*mut IrisSearchSession`, `*mut IrisLiveOrganism`).
-2. **Explicit Deallocation**: Every allocated handle has a corresponding destructor (`iris_genome_free`, `iris_search_free`, `iris_organism_free`, `iris_string_free`).
+1. **Opaque Pointers**: Internal complex types (`GeneNode`, `EvolutionarySearch`) are boxed and exposed as opaque pointers (`*mut IrisGenome`, `*mut IrisSearchSession`). An `Organism` handle (`*mut IrisLiveOrganism`) was planned and is not implemented.
+2. **Explicit Deallocation**: Every allocated handle has a corresponding destructor (`iris_genome_free`, `iris_evolution_search_free`, `iris_genome_state_free`, `iris_string_free`).
 3. **Panic Safety**: All `extern "C"` functions wrap their logic in `std::panic::catch_unwind` to prevent unwinding across foreign stack frames (which causes undefined behavior / aborts).
 
 ### 3.2 FFI API Specification
@@ -128,45 +148,16 @@ pub unsafe extern "C" fn iris_genome_to_python_func(
 pub unsafe extern "C" fn iris_genome_free(genome: *mut IrisGenome);
 #[no_mangle]
 pub unsafe extern "C" fn iris_string_free(s: *mut c_char);
-
-// Autonomous Organism Simulation
-#[repr(C)]
-pub struct IrisOrganismStateC {
-    pub health: f64,
-    pub energy: f64,
-    pub core_temp: f64,
-    pub age: u64,
-    pub allostatic_load: f64,
-    pub generation: u64,
-    pub active_action: i64,
-    pub is_alive: bool,
-    pub generation_changed: bool,
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn iris_organism_create(seed: u64, regime_duration: u32) -> *mut IrisLiveOrganism;
-
-#[no_mangle]
-pub unsafe extern "C" fn iris_organism_step(
-    organism: *mut IrisLiveOrganism,
-    ambient_temp: f64,
-    resource_density: f64,
-    hazard_intensity: f64,
-) -> IrisOrganismStateC;
-
-#[no_mangle]
-pub unsafe extern "C" fn iris_organism_step_auto(
-    organism: *mut IrisLiveOrganism,
-) -> IrisOrganismStateC;
-
-#[no_mangle]
-pub unsafe extern "C" fn iris_organism_get_active_genome(
-    organism: *const IrisLiveOrganism,
-) -> *mut IrisGenome;
-
-#[no_mangle]
-pub unsafe extern "C" fn iris_organism_free(organism: *mut IrisLiveOrganism);
 ```
+
+**Not implemented: the organism API.** This section also specified
+`iris_organism_create(seed, regime_duration)`, `iris_organism_step` (taking
+ambient temperature, resource density and hazard intensity, and returning an
+`IrisOrganismStateC` of health, energy, core temperature, age, allostatic load
+and generation), `iris_organism_step_auto`, `iris_organism_get_active_genome`
+and `iris_organism_free`, over an opaque `IrisLiveOrganism`. None was built.
+The working organism simulation is `projects/autonomous_organism`, an IRIS
+program with no C API.
 
 ---
 
@@ -203,6 +194,11 @@ print(genome.to_python_func(func_name="policy", param_name="x"))
 ```
 
 #### B. Autonomous Self-Evolving Organism in Python
+
+**Not implemented:** there is no `AutonomousOrganism` class, because the
+organism C API it would wrap (§3.2) was never built. The example shows the
+intended use only.
+
 ```python
 from iris_evolution import AutonomousOrganism
 

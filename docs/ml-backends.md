@@ -27,10 +27,16 @@ start without `onnxruntime.dll` even if it never touched ML.
 
 ## ONNX Runtime
 
-Install ONNX Runtime and make sure the shared library is findable:
+Install ONNX Runtime and make sure the shared library is findable. `iris setup ml`
+puts it into `~/.iris/sdks/onnxruntime/lib`, where IRIS looks first. Otherwise:
 
-- **Windows** — `onnxruntime.dll` next to your binary, on `PATH`, or at
-  `C:\onnxruntime\lib\`.
+- **Windows** — `onnxruntime.dll` next to your binary, in a folder of `PATH`, or in
+  `C:\onnxruntime\lib\`, in this order. Windows 11 has an old ONNX Runtime of its own
+  (1.17 on the computer this was tested on). IRIS uses that one only when it finds no
+  other, and it cannot read models in newer file formats. A copy from `PATH` or `C:\`
+  must belong to you or to an administrator, because every user of a computer may create
+  folders in `C:\`. The window library (`iris_ui_host`) looks in the same places. It also
+  takes a path from `IRIS_ORT_DLL`, and looks into Python's packages.
 - **Linux** — `libonnxruntime.so` on `LD_LIBRARY_PATH` or in `/usr/local/lib`.
 - **macOS** — `libonnxruntime.dylib` on `DYLD_LIBRARY_PATH`, `/usr/local/lib`, or
   `/opt/homebrew/lib`.
@@ -39,11 +45,28 @@ IRIS negotiates the ORT API version downward at load time, so a library older th
 the one IRIS was built against still works provided it exposes the functions IRIS
 uses. The old statically linked path could not do this.
 
+IRIS turns off ONNX Runtime's usage telemetry when it opens a model. Where ONNX
+Runtime cannot upload telemetry, as with 1.32 on Linux, it otherwise keeps an
+event in memory for each model opened and each failed run. Set
+`IRIS_ONNX_TELEMETRY=1` to keep ONNX Runtime's own default.
+
+The three backends run the same in the interpreter (`IRIS_FORCE_INTERP=1`) as
+in native code. A tensor whose shape does not match its values, alone or in a
+batch, gives an empty result (NaN for a training step) without calling the
+backend. A single number is a tensor whose shape is an empty list.
+
 ## TensorFlow
 
 Install the TensorFlow **C** library (`libtensorflow`) and make it findable, as
-above. IRIS resolves roughly twenty `TF_*` entry points; if any are missing it
-reports a version mismatch rather than crashing.
+above, with `tensorflow` in place of `onnxruntime` in the folder names. IRIS
+resolves roughly twenty `TF_*` entry points; if any are missing it reports a
+version mismatch rather than crashing.
+
+IRIS runs the signature `serving_default` of a SavedModel, or else the first one
+by name. `tf_run_multi` takes the inputs and gives the outputs **in the order of
+their names** in that signature, because the file keeps them in no order. A call
+with another number of inputs is refused, and the message lists the names. Inputs
+are 32-bit floats. Outputs may be floats, integers or booleans.
 
 ## LibTorch
 
@@ -52,26 +75,49 @@ impractical to `dlopen` directly, so it is handled differently: `pytorch_shim.cp
 (whose entry points are already `extern "C"`) is compiled into a small standalone
 library that links LibTorch, and the IRIS runtime loads *that*.
 
-Build it once:
-
-```sh
-# Requires LibTorch and a C++ compiler — only for this plugin, not for IRIS itself.
-LIBTORCH_DIR=/path/to/libtorch cargo run --release -- <your build command>
-```
-
-Programmatically, the builder is `codegen::build::build_torch_plugin(libtorch_dir,
-output_dir)`, which produces:
+Call `iris::codegen::build::build_torch_plugin(libtorch_dir, output_dir)` from
+Rust with the LibTorch SDK and Clang available. Passing `None` for the first
+argument selects the SDK in `LIBTORCH_DIR`. The builder produces one library
+for the host platform.
 
 - `iris_torch_plugin.dll` (Windows)
 - `libiris_torch_plugin.so` (Linux)
 - `libiris_torch_plugin.dylib` (macOS)
 
-Place the result next to your binary or on the library search path. The runtime
-resolves four symbols from it: `iris_pytorch_load`, `iris_pytorch_run`,
-`iris_pytorch_free`, `iris_pytorch_train_step`.
+The plugin runs models with layers such as dropout switched off, and switches them
+on for `pytorch_train_step`. A training target must have the shape of the model's
+first output; LibTorch alone would stretch it to fit.
 
-> **Note:** a CLI subcommand to drive `build_torch_plugin` is not wired up yet;
-> the function is available but must currently be called from Rust.
+Place the plugin and its dependencies on the library search path. The runtime
+resolves `iris_pytorch_load`, `iris_pytorch_run`, `iris_pytorch_free`, and
+`iris_pytorch_train_step`. When the plugin exports `iris_pytorch_set_allocator`,
+the runtime registers its tensor allocator before inference. This lets the
+runtime own the returned tensors across the shared library boundary.
+
+## Testing with the real libraries
+
+`tests/ml_libraries.rs` runs models in all three libraries, natively and in the
+interpreter, and compares the answers with ones worked out by hand. The tests are
+left out of a normal `cargo test`. When you ask for them, a missing library fails
+them; nothing is skipped.
+
+```powershell
+cargo test --test ml_libraries -- --ignored
+```
+
+| Library | Where the test looks, after `$IRIS_HOME\sdks` and `~\.iris\sdks` | Tested with |
+|---|---|---|
+| ONNX Runtime | `C:\onnxruntime\lib` | 1.26.0 |
+| TensorFlow C library | `C:\tensorflow\lib` | 2.18.1 |
+| LibTorch, with its `include` folder | `LIBTORCH_DIR`, `C:\libtorch` | 2.1.0, CPU |
+
+LibTorch also needs Clang and, on Windows, the MSVC build tools: the test builds the
+plugin and a small C++ program that writes the TorchScript models. These versions were
+tested on Windows. On Linux and macOS the tests look in `/usr/local/lib` last, and have
+not been run there.
+
+To run the tests of one library only, give the start of their names, for example
+`cargo test --test ml_libraries -- --ignored tensorflow`.
 
 ## Vendored headers
 

@@ -34,142 +34,27 @@ Shared Libraries at Runtime (onnxruntime.dll/.so, tensorflow.dll/.so, iris_torch
 - **IrisTensor (C struct)**: `float* data, int64_t* shape, int32_t ndim, int64_t numel`
 - **Native Tensors**: Framework-specific (OrtValue, torch::Tensor, TfTensor)
 
-## ONNX Runtime Integration
+## Setting the libraries up
 
-### Windows Setup
+[ML backends](ml-backends.md) says where each library goes on Windows, Linux and macOS,
+how to build the LibTorch plugin, and which versions were tested. In short:
 
-1. **Download ONNX Runtime Shared Library**:
-   - Visit: https://github.com/microsoft/onnxruntime/releases
-   - Download: `onnxruntime-win-x64-1.17.0.zip` (or latest)
-   - Extract to: `C:\onnxruntime` (or your preferred location)
+- **ONNX Runtime**: run `iris setup ml`, or put your own copy in `C:\onnxruntime\lib`, on
+  `PATH`, or on `LD_LIBRARY_PATH`.
+- **TensorFlow**: the C library `libtensorflow`, in the same way.
+- **LibTorch**: the C++ package, and a plugin that is compiled against it once.
 
-2. **Configure Library Search Path**:
-   Ensure `onnxruntime.dll` is discoverable at runtime by doing one of:
-   - Placing `onnxruntime.dll` next to your compiled IRIS binary
-   - Adding `C:\onnxruntime\lib` to your system `PATH`
-   - Setting `$env:ONNXRUNTIME_DIR = "C:\onnxruntime"`
+IRIS itself does not have to be rebuilt.
 
-   *(Note: The legacy `$env:IRIS_NATIVE_ML_BACKENDS = "1"` is deprecated and obsolete; IRIS automatically resolves ONNX Runtime via `dlopen`/`LoadLibrary` at runtime).*
+## Testing with the real libraries
 
-3. **No Compiler Rebuild Needed**:
-   IRIS dynamically resolves ONNX entry points on first use via `iris_ml_dynload.h`. You do **not** need to run `cargo clean && cargo build`.
+```bash
+cargo test --test ml_libraries -- --ignored
+```
 
-4. **Generate Test Models**:
-   ```bash
-   cd tests
-   pip install onnx numpy
-   python create_onnx_model.py
-   ```
-
-   This creates:
-   - `fixtures/identity.onnx`: Identity function (output = input)
-   - `fixtures/add_const.onnx`: Add constant (output = input + 2.0)
-   - `fixtures/matmul.onnx`: Matrix multiplication
-
-5. **Run Tests**:
-   ```bash
-   cargo test --test ml_inference -- --nocapture
-   ```
-
-### Linux Setup
-
-1. **Download ONNX Runtime**:
-   ```bash
-   cd /opt
-   wget https://github.com/microsoft/onnxruntime/releases/download/v1.17.0/onnxruntime-linux-x64-1.17.0.tgz
-   tar xzf onnxruntime-linux-x64-1.17.0.tgz
-   ```
-
-2. **Configure Library Search Path**:
-   ```bash
-   export LD_LIBRARY_PATH=/opt/onnxruntime-linux-x64-1.17.0/lib:$LD_LIBRARY_PATH
-   ```
-   Or place `libonnxruntime.so` in `/usr/local/lib`.
-
-3. **Run Tests**:
-   ```bash
-   cd tests && python create_onnx_model.py
-   cargo test --test ml_inference
-   ```
-
-## LibTorch Integration (PyTorch C++)
-
-### Dynamic Plugin Architecture
-
-Because LibTorch exposes a C++ ABI with mangled symbols, IRIS uses a standalone dynamic C-ABI plugin (`iris_torch_plugin`) built once against LibTorch (see `docs/ml-backends.md`). IRIS runtime loads this plugin via `dlopen` on demand.
-
-### Windows Setup
-
-1. **Download LibTorch**:
-   - Visit: https://pytorch.org/get-started/locally/
-   - Select: C++ → CPU → Windows
-   - Download: `libtorch-win-shared-with-deps-*.zip`
-   - Extract to: `C:\libtorch`
-
-2. **Build the Plugin Once**:
-   Build `iris_torch_plugin.dll` using `codegen::build::build_torch_plugin` or:
-   ```powershell
-   $env:LIBTORCH = "C:\libtorch"
-   cargo test --test ml_inference
-   ```
-   Place `iris_torch_plugin.dll` and LibTorch DLLs on your `PATH` or next to your binary.
-
-3. **Create Test Models**:
-   ```python
-   import torch
-   model = torch.nn.Sequential(
-       torch.nn.Linear(3, 4),
-       torch.nn.ReLU()
-   )
-   scripted = torch.jit.script(model)
-   torch.jit.save(scripted, 'tests/fixtures/model.pt')
-   ```
-
-4. **Run Tests**:
-   ```bash
-   cargo test --test ml_inference
-   ```
-
-### Linux Setup
-
-1. Export LibTorch location:
-   ```bash
-   export LIBTORCH=/opt/libtorch
-   export LD_LIBRARY_PATH=$LIBTORCH/lib:$LD_LIBRARY_PATH
-   ```
-2. Build the plugin and run tests:
-   ```bash
-   cargo test --test ml_inference
-   ```
-
-## TensorFlow Integration
-
-### Windows Setup
-
-1. **Download TensorFlow C API**:
-   ```
-   https://storage.googleapis.com/tensorflow/libtensorflow/libtensorflow-cpu-windows-x86_64-2.13.0.zip
-   ```
-
-2. **Extract and Add to Search Path**:
-   Extract to `C:\tensorflow` and ensure `tensorflow.dll` is on `PATH` or next to your executable.
-
-3. **Run Tests**:
-   ```bash
-   cargo test --test ml_inference
-   ```
-
-### Linux Setup
-
-1. Download and extract `libtensorflow` to `/usr/local` or `/opt/tensorflow`.
-2. Add to `LD_LIBRARY_PATH` if needed:
-   ```bash
-   export LD_LIBRARY_PATH=/opt/tensorflow/lib:$LD_LIBRARY_PATH
-   ```
-3. Run tests:
-   ```bash
-   cargo test --test ml_inference
-   ```
+These tests run models in all three libraries, natively and in the interpreter. A
+missing library fails its tests. The models are part of the repository or are made by the
+tests; Python is not needed.
 
 ## Testing End-to-End Model Execution
 
@@ -212,58 +97,36 @@ fn test_onnx_add_model() {
 ### Using ML from IRIS Code
 
 ```iris
-import std.ml;
+bring std.ml
 
-def test_onnx_inference() {
-    // Load ONNX model
-    let model_id = onnx_load("model.onnx");
-    
-    // Create input tensor: [2, 3]
-    let input = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]];
-    
-    // Run inference (shape is inferred)
-    let output = onnx_run(model_id, input);
-    
-    // Use output
-    print(output);
-    
-    // Cleanup
-    onnx_free(model_id);
+def main() -> i64 {
+    val model = onnx_load("model.onnx")
+    // The numbers row by row, and the shape: 2 rows of 3.
+    val input = tensor_pair([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])
+    val output = onnx_run(model, input)
+    // Without data or shape, the run has failed.
+    println(to_str(output))
+    onnx_free(model);
+    0
 }
 ```
 
 ## Troubleshooting
 
-### "ONNX Runtime shared library not found at runtime"
+### "ONNX Runtime not found"
 
-**Cause**: `onnxruntime.dll` (Windows) or `libonnxruntime.so` (Linux) is not on the search path when an ML function is called.
+`onnxruntime.dll` (Windows) or `libonnxruntime.so` (Linux) is in none of the places that
+[ML backends](ml-backends.md) lists. Run `iris setup ml`, or put it into one of them.
 
-**Solution**:
-- On Windows: Place `onnxruntime.dll` in the same directory as the binary, add its location to `PATH`, or set `ONNXRUNTIME_DIR`.
-- On Linux: Add its parent `lib` directory to `LD_LIBRARY_PATH` (or copy to `/usr/local/lib`).
-- Note: IRIS does not require rebuilding with `cargo build`.
+### A model does not load on Windows, although ONNX Runtime does
 
-### "LibTorch plugin not found"
+Windows 11 has an old ONNX Runtime of its own, which IRIS uses when it finds no other.
+It says `Current ORT Version is: 1.17` and refuses newer models. Install a current one.
 
-**Cause**: `iris_torch_plugin.dll` / `libiris_torch_plugin.so` is missing.
+### "LibTorch plugin (iris_torch_plugin) not found"
 
-**Solution**:
-Compile the dynamic C-ABI bridge plugin once:
-```sh
-LIBTORCH_DIR=/path/to/libtorch cargo run --release -- <build_command>
-```
-Place `iris_torch_plugin` and LibTorch libraries on your system library path.
-
-### Test models not found
-
-**Cause**: `tests/fixtures/` directory missing model files.
-
-**Solution**:
-```bash
-cd tests
-pip install onnx numpy torch
-python create_onnx_model.py
-```
+The plugin has to be built once and placed on the library search path, together with
+the libraries of LibTorch. See [LibTorch](ml-backends.md#libtorch).
 
 ## Platform-Specific Notes
 
@@ -301,7 +164,6 @@ Unlike early prototype versions that attempted compile-time static linking:
 
 1. Obtain external shared libraries (e.g. `onnxruntime.dll` / `libonnxruntime.so`)
 2. Ensure they are placed on your system library search path
-3. Generate test models in `tests/fixtures/`
-4. Run inference tests: `cargo test --test ml_inference -- --nocapture`
+3. Run the tests: `cargo test --test ml_libraries -- --ignored`
 
 For questions or issues, check the build output logs in `target/debug/build/iris-*/output/`.

@@ -1,0 +1,18 @@
+{
+  "name": "iris-book",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "html": "node build.mjs --html",
+    "test": "node test.mjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "^5.3.2",
+    "@fontsource-variable/jetbrains-mono": "^5.3.1",
+    "@fontsource-variable/source-serif-4": "^5.3.2",
+    "markdown-it": "^14.3.4",
+    "pdf-lib": "^1.17.1",
+    "playwright-core": "^1.66.1"
+  }
+}

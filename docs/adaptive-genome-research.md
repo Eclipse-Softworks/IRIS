@@ -2,6 +2,17 @@
 
 *A Technical and Theoretical Architecture for Self-Evolving Autonomous Systems in IRIS*
 
+> **Status, checked 2026-12-23.** The organism of §5 and §6 (four actions,
+> Forage, Shelter, CoolDown and HeatUp, across four climate regimes) was the
+> earlier `projects/autonomous_organism`, which was replaced that day. The
+> observations in §6 came from that program, were not re-measured, and nothing
+> in the current tree reproduces them. The current
+> `projects/autonomous_organism` is a different design (five actions, three
+> vital signs, a model learned with `std.ais`), with its own measured results
+> in its README. The ORC JIT hot-swap and the seven verification gates of §4
+> belong to IRIS's evolution system (`src/evolution/`), which has its own
+> tests (`tests/evolution_*.rs`, `tests/evolving_turtle.rs`).
+
 ---
 
 ## 1. Executive Summary
@@ -142,7 +153,7 @@ To enable uninterrupted survival alongside continuous adaptation, the system is 
 ### 4.1 Fast Runtime Loop
 * Operates at high frequency.
 * Evaluates the current active generation $G_N$ compiled to native machine code via LLVM ORC JIT.
-* Holds an atomic generation lease ([`HotSwapLease`](file:///c:/Users/Moon/Desktop/Projects/IRIS/src/codegen/hot_swap.rs)):
+* Holds an atomic generation lease ([`HotSwapLease`](../src/codegen/hot_swap.rs)):
   ```rust
   let lease = hot_swap.lease("policy")?;
   let action = lease.call_i64_1("policy", sensor_state)?;
@@ -193,7 +204,7 @@ Regime 3: Cryo Freeze   (T=-18°C, R=0.1, D=0.15)-> Active metabolic heating evo
 Regime 4: Toxic Storm   (T=15°C, R=0.05, D=0.85)-> Defensive sheltering evolves.
 ```
 
-### Emergent Phenomena Observed:
+### Emergent Phenomena Observed (in the replaced program; not re-measured):
 1. **Dynamic Punctured Equilibrium**: The organism maintains a stable policy during steady seasons, followed by bursts of rapid mutation and hot-swapping when climate boundaries are crossed (Gould & Eldredge, 1972).
 2. **Parsimony Compression**: Through the multi-objective parsimony weight, redundant branches are naturally pruned during evolutionary search, keeping the executable decision trees concise and verifiable.
 3. **Generational Memory / Re-adaptation**: As regimes cycle back (e.g. from Freeze back to Glade), the background population rapidly rediscovers or re-activates latent foraging alleles, demonstrating adaptive resilience.

@@ -66,7 +66,7 @@ This project follows the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.
 
 ### Prerequisites
 
-- **Rust** 1.75+ (install via [rustup](https://rustup.rs/))
+- **Rust** 1.88 or newer (install via [rustup](https://rustup.rs/))
 - **LLVM 23.1.1** (for native compilation features)
 - **Git**
 - **Node.js 18+** and **npm** (only for VS Code extension development)
@@ -86,6 +86,19 @@ cargo run -- repl
 # Run a file
 cargo run -- run examples/01_basics/hello.iris
 ```
+
+### Disk space
+
+Cargo keeps every old copy of the test programs. One full test build takes about 9 GB
+and the folder once grew to 150 GB. This shows the size, and `--clean` removes the
+copies that a newer one has replaced:
+
+```bash
+python scripts/build_space.py
+python scripts/build_space.py --clean --cap 20   # also a folder still over 20 GB
+```
+
+Use the one `target` folder. Do not clean while a build runs.
 
 ### Running Tests
 
@@ -228,12 +241,12 @@ must agree. Three tests hold them to it:
 
 ### Standard library functions need reference tests
 
-Every public function in `src/stdlib/` must be called by an asserting test,
-or be listed in `tests/stdlib_untested.txt`; `tests/stdlib_coverage.rs`
-enforces it, and the list may only shrink. Check results against an
-independent reference: a published test vector (RFCs, FIPS, NIST), a value
-derived by hand from a specification, or a second implementation, never the
-output of the function under test. `tests/test_crypto_vectors.iris` and
+Every public function in `src/stdlib/` needs a call in an asserting test.
+`tests/stdlib_coverage.rs` checks for missing callers without an exemption list.
+This source scan cannot establish that a particular backend ran. Exercise
+the API in the relevant suite and check results against an independent
+reference such as a published vector, a hand-derived value or a second
+implementation. `tests/test_crypto_vectors.iris` and
 `tests/test_unicode_reference.iris` show the pattern.
 
 ## Project Structure

@@ -19,7 +19,8 @@ Validated on 2026-10-18 against ROS 2 Humble (Windows binary release,
 
 ## What is verified
 
-"Live" means `tests/ros2_live.rs`, run as a native binary and through ORC;
+"Live" means `tests/ros2_live.rs`, run as a native binary, through ORC and,
+since 2026-12-22, in the interpreter (Windows; the Linux run predates that);
 "interop" means [`tools/ros2/interop_check.py`](../tools/ros2/interop_check.py)
 against the `ros2` CLI and the C++ demo nodes (16 checks, all passing).
 
@@ -92,8 +93,8 @@ def main() -> i64 {
     while served < 3 {
         val ev = spin_once(ctx, 1000)
         if is_request(ev, srv) {
-            val req = request_of(ev)
-            msg_set_i64(response_of(ev), "sum", msg_i64(req, "a") + msg_i64(req, "b"));
+            val sum = msg_i64(ev.message, "a") + msg_i64(ev.message, "b")
+            msg_set_i64(response_of(ev), "sum", sum);
             assert(service_reply(srv, ev));
             served = served + 1
         };
@@ -162,13 +163,13 @@ crash: handles index a registry and are validated on every call.
 
 ## ABI notes
 
-The bridge exports plain C functions taking int64 slots, the only argument
-class `ffi_call_i64` carries. Strings arrive as `const char *`; doubles arrive
-as their bit pattern, which both IRIS backends pass for an `f64` argument, so
-no value is rounded. Text comes back through a per-thread result buffer that
+The bridge exports plain C functions taking int64 slots. Strings arrive as
+`const char *`; doubles arrive as their bit pattern, which `std.ros2` makes
+itself (`ros2_bits`), so no value is rounded. A program that calls the bridge
+directly has to do the same: since 25 December 2026 a plain `ffi_call_*` passes
+an `f64` as a real C `double`, not as its bits. Text comes back through a per-thread result buffer that
 `std.ros2` copies into an out-cell; the bridge never returns memory IRIS would
-have to free. f64 results use `ffi_call_f64` (at most two arguments, the
-native dispatcher's limit).
+have to free. f64 results use `ffi_call_f64`.
 
 The original `iris_rcl_*` functions remain, reimplemented on the new objects:
 they still scale fractional values by 1e8, as their callers expect.

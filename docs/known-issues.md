@@ -69,6 +69,11 @@ resolved defects. The release-relevant open limits are:
   parameters, lifecycle nodes, tf2, timers), verified on Windows Humble (Cyclone DDS)
   and Linux Humble with Fast DDS on 2026-10-20 (#74); macOS remains unbuilt, and
   the executor is single-threaded per context.
+- Native reverse-mode autodiff (`tape`/`backward`/`grad`) holds at most 524,288
+  operations between `backward` calls and 524,288 `tape(...)` values in use per
+  thread; past either a program stops with E0405 rather than returning a wrong
+  gradient. The interpreter has no such ceiling (#173). #263 says when values are
+  given back.
 
 These limits are release-candidate scope, not hidden implementation promises.
 
@@ -606,6 +611,8 @@ exercising `par for` and atomics separately.
 
 ## 13. `pub` is not enforced across module boundaries — **FIXED**
 
+> Three more ways past `pub` were closed on 2026-12-24; see #226.
+>
 > **Fixed** on 2026-08-16. The design the original report asked for was mostly
 > present already: `mangle_module_symbols` renames every brought symbol to
 > `module__name` and rewrites the defining module's own references to the
@@ -2124,6 +2131,9 @@ Asserted in `tests/test_generic_traits.iris`, both backends.
 
 ## 38. An impl target cannot be a generic type — **FIXED**
 
+> Records and choices of your own with type parameters followed on 2026-12-24;
+> see #228.
+>
 > ```iris
 > impl Sized2 for list<i64>   { def sz(self) -> i64 { list_len(self) } }
 > impl Sized2 for option<i64> { def sz(self) -> i64 { if is_some(self) { 1 } else { 0 } } }
@@ -3102,10 +3112,8 @@ verification, rather than a one-line change.
 > is present, so the merge stays consistent and the covered arm keeps its value.
 > `lower_result_when` had the identical shortcut and the identical fix.
 >
-> **Still open:** exhaustiveness is not *enforced* — a missing arm is accepted
-> rather than rejected. That is a separate decision about whether IRIS requires
-> total matches, and it now fails safe: the covered case is right and the
-> uncovered case yields a typed default rather than silently poisoning both.
+> **Since 2026-12-24** a missing arm is an error, E0210 (#223). Until then it
+> was accepted, and the uncovered case gave a default of the arm's type.
 
 ### Original report
 
@@ -3491,11 +3499,9 @@ That path now delegates to `lower_call`, so one implementation serves both.
 > `{"0":{"0":1.5,"1":2.5},"1":{"0":3,"1":true}}`. `test_json_auto.iris` is off
 > `KNOWN_DIVERGENT`.
 >
-> **Limit, stated:** JSON keys are numeric indices, not field names. Field names
-> are not present at runtime, and this fix does not add them — the interpreter
-> has always behaved the same way, so the two agree, but neither produces the
-> JSON a caller would want to send anywhere. Naming that properly needs the
-> record's field list carried into the runtime.
+> **Limit at that time:** JSON keys were the positions of the fields, not their
+> names. Since #311 (2026-12-25) they are the names, and this record gives
+> `{"x":1.5,"y":2.5}`.
 
 ### Original report
 
@@ -3697,10 +3703,12 @@ passes with the fix.
 `async def` bodies are compiled into state machines (`src/pass/async_lower.rs`)
 run by a per-thread cooperative executor. The boundaries:
 
-- **A task belongs to the thread that created it.** Awaiting, from inside a
-  `spawn`, a task handle created on another thread is not supported: that
-  thread's executor never sees the task, so the await reports "await can never
-  complete" (or waits on its own tasks). Create the task inside the `spawn`.
+- **A task belongs to the thread that created it.** A `spawn` or `par for`
+  worker cannot capture a task directly or through a visible container such
+  as an array (E0373). Create and await the task on the same thread and send
+  its result over a channel. See `nested` in [the async tests](../tests/test_async_tasks.iris).
+  The check uses the capture type. It cannot see a task hidden inside an
+  opaque closure environment or a trait object. Task migration remains unsupported.
 - **Tasks run while their thread waits** -- on `await`, or on a blocking
   `recv`. A program that creates a task and never waits on anything does not
   run it.
@@ -3722,18 +3730,21 @@ run by a per-thread cooperative executor. The boundaries:
   flat array made a loop building 200,000 strings spend 25 s in exit cleanup).
 - **Awaiting a channel nothing will ever send to waits forever**, like a
   blocking `recv`; the executor sleeps rather than spins while it waits.
-- **Socket reads and accepts are awaitable; writes, connects and HTTP are
-  not** (since 2026-10-20). `await tcp_accept_async(..)` and
-  `await tcp_read_async(..)` wait on the socket's readiness (`poll`, or
-  `WSAPoll` on Windows) through the builtin `async_readable(handle)`, so one
-  thread serves many connections (`tests/test_async_sockets.iris`: two
-  clients on one thread, the later one answered first, on both backends; a
-  blocking server answers them in the other order). `tcp_write_all_checked`,
-  `tcp_connect_checked` and the HTTP client still block their thread, and
-  every task on it waits with them. While sockets are pending, the executor
-  re-checks its other leaves every 50 ms: a channel send does not interrupt
-  the socket wait, so it is seen up to 50 ms late. There is no async HTTP
-  client.
+- **Socket accepts, reads, connects, writes, and HTTP client I/O are
+  awaitable; channel sends wake socket polls immediately** (updated 2026-12-07).
+  `await tcp_accept_async(..)`, `await tcp_read_async(..)`,
+  `await tcp_connect_async(..)`, and `await tcp_write_async(..)` wait
+  non-blockingly on socket readiness (`poll`, or `WSAPoll` on Windows) through
+  `async_readable(handle)` and `async_writable(handle)`, and `std.http` provides
+  `http_send_async`, `http_fetch_async`, and `http_post_async` over non-blocking
+  sockets (`tests/test_async_sockets.iris`, `tests/test_async_sockets_full.iris`,
+  and `tests/test_async_http_client.iris` pass on both native binaries and
+  `IRIS_FORCE_INTERP=1`). Channel sends (`send`) immediately interrupt pending
+  `poll`/`WSAPoll` waits via an internal non-blocking loopback wakeup socketpair
+  / pipe on both native C (`iris_runtime.c` + `iris_ext_runtime.h`) and the Rust
+  interpreter (`src/interp/async_exec.rs`), eliminating the old 50 ms wakeup
+  delay (`tests/test_async_wakeup_latency.iris`). Note: `http_send_async`
+  supports `http://` (use `std.net` `tls_*` for HTTPS).
 
 ## 73. Program state: what it does not do yet — **OPEN (by design)**
 
@@ -4611,6 +4622,4089 @@ though they make no sense, and types it guessed:
 `tests/typeck_agreement.rs` (the checker against the IR on the corpus).
 **Limits:** in `docs/architecture-vs-rustc.md`, milestone table.
 
+## 139. The ONNX shim leaked, double-freed and ignored ONNX Runtime errors — **FIXED**
+
+`src/runtime/onnx_shim.c` (found 2026-12-19, after the Linux build warned
+about two unchecked results):
+
+- `SetIntraOpNumThreads` and `GetAllocatorWithDefaultOptions` results were
+  ignored (`warn_unused_result` off Windows): a failure leaked its status,
+  and a failed allocator call would have crashed later.
+- When an output could not be converted, the shim freed the outputs array
+  but left the caller's pointer set; `iris_mlrt_run_single` then freed it
+  again.
+- Every successful run leaked the input and output names ONNX Runtime
+  allocated, and `onnx_get_input_name`/`onnx_get_output_name` leaked one
+  allocation per call. Error paths leaked input tensors, converted outputs
+  and output values.
+- A batch containing an input the runtime could not build passed NULL, which
+  was dereferenced; more inputs than the graph takes read memory that was
+  never set; every output was copied as float32, over-reading one-byte
+  bool/uint8 outputs.
+
+Each function now releases what it acquired on one cleanup path, leaves
+`*outputs` NULL after a failure, returns names copied into the IRIS
+allocator, and converts numeric output types (others are rejected).
+**Verified** (Windows x64, ONNX Runtime 1.26 and the inbox 1.17; Linux x64
+guest under QEMU, 1.32): `scripts/check_onnx_shim.py` with
+`tests/fixtures/runtime_onnx.c` runs every failure path then inference under
+AddressSanitizer, and bounds heap growth on one session: 0.0 bytes per
+cycle on Linux by exact `mallinfo2` accounting, where the original shim
+grows 320. **Limits:** Linux was a cross-built guest, not a native host;
+macOS and ARM64 were not run; LeakSanitizer is not used, because ONNX
+Runtime keeps process-lifetime allocations.
+
+## 140. ONNX, LibTorch and TensorFlow inference failed in the interpreter — **FIXED**
+
+The interpreter called native externs with integer and string arguments
+only, so an `MLTensor` went in as 0 and the native tuple came back as a raw
+pointer: `GetElement on non-tuple value` for ONNX and LibTorch, and
+`list_len: not a list` for TensorFlow batches. `run`, `run_multi`,
+`pytorch_train_step` and the ONNX name lookups now convert through native
+tensors, with the native backend's results for the same inputs.
+**Verified** on Windows with ONNX Runtime 1.17 and 1.26, LibTorch and the
+TensorFlow C library: `tests/fixtures/stdlib_onnx.iris`, `stdlib_torch.iris`
+and `stdlib_tensorflow.iris`, including rounds of refused tensors followed
+by inference and, for LibTorch, an SGD step, pass on both backends with the
+IRIS allocator balanced. The earlier interpreter failed all three.
+`tests/stdlib_coverage.rs` runs them on both backends. **Limits:** LibTorch
+and TensorFlow were not run on Linux or macOS.
+
+## 141. Concurrent first use of ONNX Runtime reported it missing — **FIXED**
+
+`iris_ort_api()` set its "attempted" flag before loading the library, so a
+second thread calling it during the first load returned NULL: "ONNX
+Runtime not found" while it was installed. The TensorFlow loader raced the
+same way. Both now load once through `InitOnceExecuteOnce` (Windows) or
+`pthread_once`. **Verified** on Windows: `runtime_onnx threads` releases 8
+threads into their first `session_create` together, then runs 1,600
+inferences concurrently on one session; 20 of 20 processes pass, and 0 of
+20 pass with the old loader. Passed 3 of 3 in the Linux guest. **Limits:**
+not run under ThreadSanitizer, because ONNX Runtime is not instrumented.
+
+## 142. ONNX Runtime telemetry grew memory per session and failed run — **FIXED**
+
+On Linux, ONNX Runtime 1.32 keeps a telemetry event in memory for each
+session it creates and each run that fails, when it cannot upload them. With
+ONNX Runtime's default, 1,000 failure cycles grew its heap by 711 KB. The
+shim now calls `DisableTelemetryEvents` when it opens a model, which also
+stops usage data being sent; `IRIS_ONNX_TELEMETRY=1` keeps ONNX Runtime's
+default. **Verified** in the Linux x64 guest (QEMU, ONNX Runtime 1.32.0,
+`mallinfo2` accounting): 4,000 failure cycles grew the heap by 4.6 KB in
+all, none of it over the last 2,000; 1,000 session open-and-close cycles
+grew 4.1 KB over the last 500, against 34.7 KB for the earlier shim. On
+Windows (1.26) private memory grew 0.0 bytes per cycle either way.
+**Limits:** a failed `DisableTelemetryEvents` call is reported and the
+model still opens, with ONNX Runtime's default.
+
+## 143. A native ML batch with a malformed tensor crashed TensorFlow — **FIXED**
+
+`run_multi` and `pytorch_train_step` passed NULL to the backend for a tensor
+whose shape did not match its values. The TensorFlow shim dereferenced it:
+`tf_run_multi` with one such tensor stopped a native program with an access
+violation (0xC0000005, Windows, reproduced with the rc6 release compiler).
+The runtime now refuses the batch before calling any backend and returns an
+empty list (at that time 0.0 for a training step, `NaN` since #284), as the interpreter does; the
+TensorFlow shim also rejects a NULL first input. **Verified** on Windows on
+both backends: the reproduction returns an empty list, and
+`tests/fixtures/stdlib_tensorflow.iris` and `stdlib_torch.iris` refuse such
+tensors in runs, batches and training steps, then infer correctly, with the
+IRIS allocator balanced. **Limits:** the LibTorch plugin was not changed;
+it is no longer handed NULL inputs from IRIS.
+
+## 144. A handler that uses the result of resume gives wrong answers — **FIXED** (now a compile error)
+
+Found 2026-12-19 while rewriting `examples/04_safety/handlers.iris`. When a
+handler did more with `k(...)` than return it, the two backends disagreed and
+neither was right:
+
+```iris
+extern def ask(value: i64) -> i64
+val r = handle { ask(1) + 10 } with { ask(v) -> resume(k) => k(v * 2) * 100 }
+```
+
+`resume` answers the effect call with its value and the handle block carries
+on; it does not run the rest of the block and return its result, which is
+what `k(v * 2) * 100` assumes (that would need the rest of the block captured
+as a function, a delimited continuation, which IRIS does not implement). The
+interpreter returned from the handler at `k(...)` and gave 12; native code
+generation failed.
+
+**Fixed 2026-12-21** by rejecting it. A handler arm may use its continuation
+only as its result, `k(value)`, in any branch (`if`, `when`, block tails);
+anything else is error E0103 on both backends, with a help line showing how
+to transform the handle expression's value instead
+(`check_handler_continuations` in `src/lower/mod.rs`, run once on the source
+before either lowering path). Every resume handler in the repository already
+had the allowed form. Tests: `tests/test_resume_result_error.iris` (must
+fail), `tests/test_resume_values.iris`.
+
+Fixing it exposed three native bugs in the same path, all **fixed**, and all
+**Verified** on both backends with the debug compiler on Windows:
+
+- resuming with a computed scalar, `k(v * 2)`, failed codegen: `ResumeCont`
+  treated every `%v` value as a pointer (`ptrtoint ptr %v3` on an `i64`). It
+  now widens by type.
+- the runtime calls every handler as `i64 (ptr, i64 x7)`, so a handler with an
+  `f64` parameter read its argument from the wrong register and saw 0
+  (`k(x + 0.25)` gave 0.25). Each handler now gets an adapter
+  (`emit_handler_adapters` in `src/codegen/llvm_ir.rs`) that converts the
+  carriers to the declared types and the result back.
+- a `bool` effect argument failed codegen (`ptrtoint i1`); narrower integers
+  now widen with `zext`/`sext`, and `f32` arguments and results convert too.
+
+## 145. A constant initialised by calling a function never finished — **FIXED**
+
+Found 2026-12-19 while rewriting `examples/03_types/macros.iris`:
+
+```iris
+const def nine() -> i64 { return 9 }
+const NINE: i64 = nine()
+```
+
+The interpreter stopped with E0408 (stack overflow) at the constant and the
+native program hung before `main`. Not specific to `const def`: any function
+called by a constant's initialiser did it. Every function's prologue lowers
+the global constants' initialisers, so `nine`'s own prologue called `nine`.
+Two constants could also form a cycle through each other's functions
+(`helper`'s prologue lowered `GREETING`, whose `greet` lowered `VIA`, whose
+`via` called `helper`).
+
+**Fixed 2026-12-21.** A function that some constant's initialiser can reach
+now lowers only the constants its body names, and those they depend on
+(`set_const_init_reach` in `src/lower/mod.rs`). Functions no initialiser
+reaches are unchanged. A truly circular definition, where the function a
+constant calls uses that constant, is error E0103 naming both. Tests:
+`tests/test_const_initialisers.iris` (const defs, plain and transitive calls,
+`str` constants, a reached function using another constant),
+`tests/test_const_cycle_error.iris` (must fail). Also: `static_assert`,
+mentioned in the writing guide, was handled only by the compile-time
+evaluator's unit test; source code that called it failed with E0100. Fixed
+2026-12-22, see #149.
+
+## 146. A function could not return a closure that captures — **FIXED**
+
+`def adder(n: i64) -> |i64| -> i64 { return |x: i64| x + n }` was rejected
+with E0202: "`adder` returns `fn(i64) -> i64`, but this value is
+`fn(i64, i64) -> i64`". A lambda's IR type lists its captures ahead of its
+parameters (closure calls skip them), and the IR return check compared the
+whole list. **Fixed 2026-12-21**: the check accepts a closure whose trailing
+parameters and result match the declared type (`closure_fits` in
+`src/pass/type_infer.rs`). **Verified** on both backends, natively with
+`IRIS_LEAK_CHECK=1`: several captures, a captured `str`, closures returned
+from `if` branches, a closure capturing a closure parameter, and one built
+per loop iteration (`tests/test_returned_closures.iris`). Calling a call's
+result directly, `pick(true)(7)`, was recorded here as a parse error; it was
+worse than that, and is fixed 2026-12-22, see #148.
+
+## 147. Number parsing and reading differed between the backends — **FIXED**
+
+Native `parse_i64(" 7 ")` and `parse_f64(" 2.5 ")` returned `none` (no
+trimming); `parse_f64("1e400")` was `none` and `parse_f64("0x10")` was 16,
+where the interpreter gives `inf` and `none`. `read_i64`/`read_f64` read one
+`scanf` token natively, leaving the rest of the line for the next
+`read_line`, while the interpreter read a whole line and stopped the program
+on anything that was not a number. **Fixed 2026-12-21**: the native runtime
+parses with the interpreter's (Rust's) grammar, `read_i64`/`read_f64` read one
+whole line on both backends and give 0 for a line that is not a number or at
+end of input, and native `read_line` reads lines of any length and drops a
+trailing `\r`. Use `read_line` with `parse_i64`/`parse_f64` to tell bad input
+from 0. Test: `tests/test_parse_numbers.iris`.
+
+## 148. Calling a call's result dropped the call — **FIXED**
+
+#146 recorded `pick(true)(7)` as a parse error. On a line of its own it was
+worse: the parser's postfix loop took `[`, `.`, `?` and `??` but not `(`, so
+the `(7)` was left over and parsed as the next statement, which needs no
+separator. `val a = pick(true)(7)` bound the closure and threw the call away,
+and `assert(a == 14)` then failed with "cannot compare `fn(i64) -> i64` and
+`i64`" — or, with the value unused, nothing failed at all. Inside an
+argument list it was a parse error.
+
+**Fixed 2026-12-22.** A `(` on the same line after any expression calls its
+value (`parse_postfix_call` in `src/parser/parse.rs`): the parser binds the
+value to a fresh local and calls that, as a closure held in a local is
+called. A `(` that starts a line still begins a new expression, as with `[`
+(`tests/diagnostics/ok_paren_on_next_line.iris`). `iris fmt` formats it
+(`fmt_postfix_after`). Calling a value that is not a function is E0118 naming
+the expression, not the local; named arguments are refused as for any
+closure. **Verified** on both backends and natively with
+`IRIS_LEAK_CHECK=1` under strict ownership (`tests/test_call_result.iris`):
+`pick(..)(..)`, `adder(adder(1)(2))(3)`, a parenthesised lambda, a method's
+result, inside arithmetic and arguments, and once per loop iteration.
+Changes accepted programs: `expr (x)` on one line was two statements and is
+now a call (see the changelog).
+
+## 149. `static_assert` could not be called — **FIXED**
+
+The VS Code extension offered `static_assert`/`const_assert`, and the
+compile-time evaluator implemented them, but nothing connected them to
+source: a call failed with E0100 "cannot find" (#145).
+
+**Fixed 2026-12-22.** `static_assert(cond)` and `static_assert(cond, "message")`
+(and `const_assert`) are checked when the program compiles, in every
+function and impl method whether or not it runs (`check_static_asserts` in
+`src/lower/mod.rs`), and leave nothing to run on either backend. A false
+condition is the new error E0130 naming the message; so is one that needs a
+value only known at run time (a local, a non-`const def` function, a
+constant computed by a builtin), with a note saying which. A type error in
+the condition is reported as that. A program defining its own function
+named `static_assert` calls it instead. **Verified** on both backends
+(`tests/test_static_assert.iris`; diagnostics
+`tests/diagnostics/static_assert_false.iris`,
+`static_assert_runtime_value.iris`). **Limits:** only inside a function —
+at the top level it is E0005, with a hint saying so. The condition may use
+literals, constants, `const def` calls, `if`, blocks, `while`/`for` and
+`str`/`f64`/`bool` values, and a brought module's constants and `const def`s
+(`geom.area(3)`, `geom.SIDES`, or by plain name when `pub`); `when`, records,
+lists, maps, other method calls and `break`/`continue` are E0130 ("not a
+compile-time value"). A const generic parameter is not known to it either:
+`static_assert(N > 0)` in `def f[T, const N: usize](..)` is E0130, because the
+assertion is checked once, not per instantiation.
+
+## 150. The compile-time evaluator disagreed with the program — **FIXED**
+
+Found 2026-12-22 by #149, which made it reachable from source; until then it
+only sized `[T; N]` arrays. On `const def` bodies:
+
+- a `return` inside an `if` or a loop left only the `if`, so
+  `if n <= 1 { return 1 }; return n * fact(n - 1)` recursed to the depth
+  limit;
+- an `if` block ran on a copy of the variables, so
+  `var r = x; if x > hi { r = hi }; return r` returned `x`;
+- a called `const def` could read its caller's locals;
+- `-n` was not checked for overflow, unlike the program's own `-`;
+- a constant using one declared after it was left unknown.
+
+**Fixed 2026-12-22** (`src/pass/const_eval.rs`): nested scopes, a `return`
+that unwinds to its call, callees that see only the constants and their
+parameters, checked negation, and constants evaluated in rounds. **Verified**
+by unit tests (`test_ctfe_agrees_with_the_program`) and through
+`static_assert` in `tests/test_static_assert.iris`.
+
+## 151. A constant could not use one whose name sorts after it — **FIXED**
+
+Found 2026-12-22. Every function's prologue lowered the global constants in
+name order, so
+
+```iris
+const B: i64 = 20
+const A: i64 = B + 1
+```
+
+failed with "cannot find `B`" (once per function), whatever the declaration
+order. The type checker typed them in the same order.
+
+**Fixed 2026-12-22.** Constants are lowered and typed in dependency order,
+depth-first in name order (`set_const_init_reach` and
+`const_prologue_order` in `src/lower/mod.rs`), so a program that compiled
+before keeps the same order, and its IR, by construction (not compared
+against an older build). Constants that use each other in a circle are E0103
+naming the circle. Only uses that reach a constant count: a local, closure
+parameter or pattern binding in an initialiser that shares a constant's name
+does not (`free_symbol_uses` in `src/compiler.rs`, the scoping used to merge
+a brought module); counting it had made `const A: i64 = { val A = 3; A + 1 }`
+a circle, though it compiles with the Dec 19 release. **Verified** on both
+backends (`tests/diagnostics/ok_constant_uses_later_constant.iris`,
+`ok_constant_local_shares_a_name.iris`, `constant_cycle.iris`,
+`tests/test_static_assert.iris`).
+
+## 152. A closure called with too many arguments dropped them — **FIXED**
+
+Found 2026-12-22: with `val f = adder(1)`, `f(2, 3)` compiled and printed 3
+on both backends, the extra argument ignored. The type checker compared a
+closure call's arguments only when the counts matched.
+
+**Fixed 2026-12-22.** A positional call of a closure whose type is known
+must give exactly its parameters, or it is E0109 ("`f` takes 1 argument but
+2 were given"; "this closure" for `adder(1)(2, 3)`). **Verified**:
+`tests/diagnostics/closure_wrong_argument_count.iris`. **Limit:** a closure
+whose type the checker does not know (an unmodelled builtin's result) is
+not counted.
+
+## 153. `spin_once(ctx, 0)` never delivered a waiting message — **FIXED**
+
+Found 2026-12-22; `projects/rf_emitter_tracker/ros_link.iris` worked around
+it by polling with `spin_once(ctx, 1)`. The ROS 2 bridge's `spin_until`
+(`src/runtime/ros2/bridge.cpp`) checked its deadline before running the
+executor, and a 0 ms deadline has passed on entry, so `spin_once(ctx, 0)`
+returned `EVENT_NONE` without spinning: only events an earlier, longer spin
+had queued came out. Measured before the fix, on both backends: with a
+matched publisher and subscription and two messages published, 100 calls of
+`spin_once(ctx, 0)` over about a second delivered neither.
+`client_wait_response` and `action_wait_result` had the same gap at 0 ms;
+`take_*`, `wait_for_message` and `executor_spin_once` already ran the ready
+work first.
+
+**Fixed 2026-12-22.** `spin_until` runs the executor at least once: when
+the deadline has already passed (0 ms, or a wait for the spin lock that used
+it up) it executes the work that is ready, without waiting for more
+(rclcpp's `spin_some`), and then reports. `spin_once(ctx, 0)` delivers what
+is waiting, one event per call, and returns `EVENT_NONE` at once when
+nothing is; `ros_link.iris` polls at 0 ms again. **Verified** on Windows
+Humble with Cyclone DDS: `ros2_live_spin_once_zero_delivers_waiting_messages`
+(`tests/ros2_live.rs`) gets both messages in two calls, in order, natively,
+in the interpreter and through ORC, and the same program fails on the
+previous bridge natively and in the interpreter. The rest of
+`tests/ros2_live.rs`, which now also runs every program in the interpreter,
+passes; `iris test projects/rf_emitter_tracker/ros_link.iris` passes 3 of 3;
+`projects/lifecycle_sensor_fusion`, which drains events with 0 ms spins,
+passes on both backends. **Limits:** a 0 ms spin runs only the work that is
+ready when it starts, so a message still in transit from another process
+arrives on a later call; not rerun on Linux. A bridge built before the fix
+keeps the old behaviour: rebuild it (`python build_ros2_bridge.py`) and
+replace any copy `IRIS_ROS2_LIB` names.
+
+The live tests had a gap of their own: `std.ros2` loads the library
+`IRIS_ROS2_LIB` names first, so when it named another copy, the native and
+ORC runs exercised that copy instead of the bridge built in the repository,
+and this test failed against a stale one. `tests/ros2_live.rs` now points
+`IRIS_ROS2_LIB` at the repository's bridge for every backend, and says so
+when it overrides a different value.
+
+## 154. `try_recv` of a channel other than `chan<i64>` was not a type error — **FIXED**
+
+Found 2026-12-22 while building `projects/rf_emitter_tracker`
+(`scanner.iris` used the builtin `chan_try_recv` instead). `std.async`
+declared `try_recv(ch: chan<i64>) -> option<i64>`, but a call with any other
+channel got no error. Measured before the fix, with `val ch: chan<str>`
+holding `"hello"`:
+
+- `to_str(unwrap(try_recv(ch)))` stopped natively with
+  `unbox_i64 type mismatch (tag=5)` and printed `hello` in the interpreter;
+- with `val s = unwrap(try_recv(ch))`, the correct line `"got: " + s`
+  failed with E0101 "cannot add `str` and `i64`"; the call itself was not
+  reported.
+
+The type checker decided whether a definition shadows a builtin by the name
+as written. A brought module's functions are registered under a mangled name
+(`async__try_recv`), so the checker missed the shadow and typed
+`try_recv(ch)` by its own builtin rule (any channel, `option` of its
+element). Lowering tests the name as written and as resolved, so it called
+the `chan<i64>` function, and neither compared the argument with the
+parameter. `channel_len` in the same module, with the same parameter type
+but no builtin rule in the checker, was already rejected with E0110. The
+other standard-library functions in this position are `min` and `max`
+(`std.iter`, of a list): `max(3, 4)` with `std.iter` brought was already
+E0109 from lowering, and is now E0109 from the checker.
+
+**Fixed 2026-12-22.**
+
+- `try_recv[T](ch: chan<T>) -> option<T>` in `src/stdlib/async.iris`, so
+  `try_recv` of a `chan<str>` is an `option<str>`. The public-API snapshot
+  `docs/stdlib-api.txt`, and its pin in `docs/rc6-language.txt`, record the
+  new signature.
+- The checker also tests the resolved name, as lowering does
+  (`infer_builtin_inner`). A module function that shadows a builtin is
+  typed by its declaration, for the program's own modules as well.
+
+**Verified** on both backends: `tests/test_try_recv_any_element.iris` (`str`,
+`f64`, record and `i64` channels), `tests/test_try_recv_and_listen.iris`
+(unchanged), `tests/diagnostics/ok_try_recv_str_channel.iris`. The checker
+change is covered by `a_brought_function_shadows_a_builtin_for_the_checker_too`
+(`tests/diagnostic_quality.rs`): a local module that declares the old
+`chan<i64>` signature, called with a `chan<str>`, is E0110 at the argument.
+With only the checker change reverted, that program compiled (measured).
+
+**Also fixed 2026-12-22**, the rest of `std.async`'s channel helpers:
+`channel_len`, `recv_timeout_ms` and `select_first` take a channel (or a
+list of channels) of any element type, and `channel_bounded[T]` and
+`channel_unbounded[T]` make one. Their element type comes from the binding
+(`val ch: chan<str> = channel_bounded(4)`) or, with none, from what the
+program sends on the channel: lowering now takes a type parameter that only
+the result mentions from the checker, which saw the later `send`
+(`infer_generic_fn_subs`'s callers in `src/lower/calls.rs`). A channel that
+nothing determines (made and only measured) is E0207, whose message now
+gives the name as written and the result's real shape: "annotate the
+binding (e.g. `val x: chan<...> = channel_bounded(...)`)". It used to say
+`async__channel_bounded` and `val x: T<...>`. Verified on both backends by
+`tests/test_async_channel_helpers_any_element.iris`, with
+`tests/test_contract_channels.iris` and `tests/test_nursery.iris`
+unchanged; `tests/diagnostics/channel_bounded_element_unknown.iris` pins the
+E0207. A program that made an unannotated channel with these helpers and
+never sent on it compiled before (as `chan<i64>`) and is now that E0207.
+
+The "parameter `ch` is declared here" label of such an E0110, for a
+function of a brought module, was drawn against the caller's file (for
+`channel_len(ch)` in a six-line program, at an empty line 7). Spans are
+offsets into one file, so the checker now names the declaration in a note
+instead when caller and callee come from different files: "parameter `ch`
+of `tune` is declared in module `radio`" (`declaring_module` in
+`src/lower/mod.rs`). A function of the program's own file keeps its label.
+`a_brought_function_shadows_a_builtin_for_the_checker_too` checks the
+note, and that no second span is drawn.
+
+## 155. `list_sort` had no type rule — **FIXED**
+
+Found 2026-12-22 while building `projects/rf_emitter_tracker`. The type
+checker had no rule for `list_sort`, and lowering ignored its argument's
+type. Measured before the fix, on both backends unless stated:
+
+- `list_sort(5)` passed `iris check`; native code generation then failed in
+  LLVM (`call void @iris_list_sort(ptr 5)`).
+- A fixed-size array (`[5, 2, 8]` is `[i64; 3]`) crashed natively (access
+  violation) and was left unsorted in the interpreter.
+- A `list` of records was left unsorted, with no error.
+- A `list` of a `choice` was sorted natively but not in the interpreter.
+- `list<i32>` and `list<bool>` were sorted natively but not in the
+  interpreter, whose in-place sort compared only `i64`, `f64`, `f32` and
+  `str`. (`list_sorted` used `irvalue_cmp`, which also orders `i32` and
+  `bool`.)
+- `val s: str = list_sort(xs)` was accepted, and printed `0`.
+
+**Fixed 2026-12-22.**
+
+- `list_sort(xs)` takes a `list<T>` (or `&mut list<T>`) where `T` is a
+  number, `bool` or `str`. Anything else is E0110: "`list_sort` takes a list,
+  but this argument is `i64`" or "`list_sort` cannot order `Reading`
+  values", each with a help line. The checker's rule says it at the call.
+  Lowering makes the same judgment on the concrete type (`list_sort_diag`
+  in `src/lower/errors.rs`, which both use), so it also catches an instance
+  of a generic function (`sorted[T]` called with a `list<Color>`) and an
+  element type that is only solved after the call.
+- The interpreter's in-place sort uses `irvalue_cmp`, like `list_sorted`
+  and the C runtime's `iris_val_compare`.
+
+What it does is unchanged. It sorts in place, ascending: numbers by value,
+`false` before `true`, and `str` by bytes, so `"Banana"` comes before
+`"apple"`. Its value is lowering's unit stand-in, `i64` `0`, so
+`val s: str = list_sort(xs)` is now E0202.
+
+**Verified** on both backends: `tests/test_list_sort.iris` (`i64`, `i32`,
+`f64`, `f32`, `bool` and `str` lists, empty and one-element lists, and a sort
+through `&mut`). Diagnostics: `tests/diagnostics/list_sort_not_a_list.iris`,
+`list_sort_array.iris`, `list_sort_records.iris` and
+`list_sort_generic_instance.iris`. All four are also rejected with the
+checker off (`IRIS_TYPECK=off`), by lowering alone.
+
+**Limits:** a `choice` is rejected, though the native backend had ordered one
+by declaration. To order records or choices, sort a list of keys. Lists of
+`u8`, `i8`, `u32`, `u64` and `usize` are accepted; reading their elements
+back natively failed to compile until #159, and `tests/test_extended_int_lists.iris`
+now sorts `u8` and `u64` lists on both backends. `list_sorted`, the copying
+sort, was typed `list<i64>` whatever it was given; that is #156.
+
+## 156. The list builtins typed every list as `list<i64>` — **FIXED**
+
+Found 2026-12-22, looking for other builtins with #155's defect. The
+runtime-builtin table (`runtime_builtin` in `src/lower/mod.rs`) gave each of
+these builtins one fixed result type, and the checker had no rules for them.
+
+Measured before the fix, on both backends, with the checker on and with it
+off (`IRIS_TYPECK=off`) unless stated:
+
+- A correct use of the result of `list_reverse`, `list_sorted`,
+  `list_unique`, `list_take`, `list_drop`, `list_flatten` or `list_min` of a
+  `list<str>` (`list_get(list_reverse(xs), 0) + "!"`, `list_min(xs) + "!"`)
+  was E0101 "cannot add `i64` and `str`": the result was typed `list<i64>`
+  or `i64`. `list_min` of a `list<f64>` was E0101 "cannot add `i64` and
+  `f64`". Reading a pair from `list_zip` or `list_enumerate` was E0124
+  "`.N` takes an element of a tuple, but this is `i64`".
+- `list_index_of(xs, "y")` of a `list<str>` gave the wrong index natively
+  (the assert on it failed). The interpreter was right.
+- `list_sum` of a `list<str>` passed `iris check` and printed `0`.
+- A program using `list_map`, `list_filter`, `list_reduce`, `list_any` and
+  `list_all` over a `list<str>` got two E0101 errors from the checker, the
+  first on `list_map`'s result. With the checker off it ran correctly, so
+  lowering typed them right.
+- Natively, `list_sorted` did not build: "use of undefined value
+  '@iris_list_sorted'".
+
+Read from source, not run: the C runtime has no `iris_list_unique`,
+`iris_list_zip`, `iris_list_enumerate` or `iris_list_flatten` either (their
+probes stopped at the type errors above). Its `list_min`, `list_max`,
+`list_index_of` and `list_count` compare `i64` elements only, and its
+`list_min` of an empty list returns `0`, where the interpreter returned
+unit.
+
+**Fixed 2026-12-22.** `src/lower/list_builtins.rs` lowers the family by the
+argument's type. `list_reverse`, `list_take` and `list_drop` keep their
+runtime calls, which copy elements of any type, and `list_sum` keeps its
+call, which adds numbers. The others are expanded into loops over the list
+(as `list_hofs.rs` does for `map`), so both backends run the same IR. The
+checker has the matching rules (`infer_builtin_inner`). Both judge the
+argument with `list_arg_diag` (`src/lower/errors.rs`):
+
+- `list_sorted`, `list_min` and `list_max` need an ordered element (a
+  number, `bool` or `str`);
+- `list_unique`, `list_index_of` and `list_count` need one they can
+  compare;
+- `list_sum` needs a number ("`list_sum` cannot add `str` values");
+- `list_flatten` needs a list of lists;
+- `list_index_of` and `list_count` look for a value of the element type.
+
+**Verified** on both backends: `tests/test_list_builtins_any_element.iris`
+(`str`, `f64`, `bool` and `i64` lists, every builtin above, and the closure
+forms over `str`). Four mutated asserts each failed on both. Diagnostics:
+`tests/diagnostics/list_sum_strings.iris`, `list_min_records.iris`,
+`list_flatten_not_nested.iris` and `list_index_of_wrong_value.iris`. With
+the checker off, lowering gives the first three the same message.
+
+**Limits:** `list_min` and `list_max` of an empty list give the element
+type's zero (`0`, `0.0`, `false`, `""`), the same as a list holding that
+value: check `list_len` first when the difference matters (tested for
+`i64`, `f64` and `str`). `list_unique` checks each element against those it
+has kept, so its time is quadratic in the number of distinct elements.
+
+## 157. `false < true` was false natively — **FIXED**
+
+Found 2026-12-22 while testing #155's `bool` sort. Measured before the fix:
+natively, `assert(f < t)` failed with `val f = false` and `val t = true`.
+
+Read from source, not run: the native backend compared `bool`s with a
+signed `icmp` on LLVM's `i1`, in which `true` reads as `-1`. The
+interpreter had no ordering for two `bool`s, so `<` on them reached its
+type-error case.
+
+**Fixed 2026-12-22.** The native backend compares `bool`s unsigned, like
+`u8` (`unsigned_operand` in `src/codegen/llvm_ir.rs`), and the interpreter
+orders `false` before `true`. **Verified** on both backends:
+`tests/test_bool_ordering.iris` (`<`, `<=`, `>` and `>=`, through a
+parameter, and a `list_sort` of `bool`s). A mutated assert failed on both.
+
+**Limits:** tested for those operators and `list_sort`; `list_min` and
+`list_max` of a `list<bool>` are tested in #156's file.
+
+## 158. `map_keys` gave text keys, and `sorted_keys` did not build natively — **FIXED**
+
+Found 2026-12-22. Both backends keep each map key as text (read from
+source: the interpreter through `value_text`, the C runtime through
+`iris_value_to_str`). Measured before the fix:
+
+- With `ks = map_keys(m)` of a `map<i64, str>`, `list_get(ks, 0) + 1` was
+  E0101 "cannot add `str` and `i64`" on both backends: lowering typed the
+  keys `list<str>`. The checker's rule said `list<i64>` (read from source).
+- Natively, `sorted_keys` did not build: "use of undefined value
+  '@iris_sorted_keys'". The interpreter ran it.
+
+Read from source, not run: the interpreter's `sorted_keys` sorted the keys
+as text, which puts `10` before `7`. `map_entries` was typed `list<str>`.
+The interpreter built `"k:v"` strings, and the C runtime built key/value
+records.
+
+**Fixed 2026-12-22.** `lower_map_key_builtin` (`src/lower/list_builtins.rs`)
+reads each key back as the map's key type: `str` as is, integers through
+`parse_i64`, floats through `parse_f64`, and `bool` as `"true"`.
+`sorted_keys` sorts the result by that type, and `map_entries` is a
+`list<(K, V)>`. The checker has the matching rules. Both judge the argument
+with `map_keys_diag`: `map_keys` of a `map<Point, str>` is E0110
+"`map_keys` cannot give back `Point` keys".
+
+**Verified** on both backends: `tests/test_map_keys_any_type.iris` (`i64`,
+`i8`, `i32`, `u8`, `str`, `f64` and `bool` keys; negative keys; `f64` keys
+`0.1 + 0.2` and `1.23456789012345` read back equal; key order; entries).
+Mutated asserts on key order and sorting failed on both. Diagnostic:
+`tests/diagnostics/map_keys_record_keys.iris`, the same message from
+lowering with the checker off. `tests/test_map_entries.iris`,
+`test_differential_regressions.iris`, `test_contract_containers.iris`,
+`test_mature_stdlibs.iris` and `test_quick_wins.iris` pass unchanged on both
+backends.
+
+**Limits:**
+
+- `map_keys` and `map_entries` come in the keys' text order, on both
+  backends: `10`, `2`, `7`. `sorted_keys` gives the key type's order.
+- Keys of another type (a record, `choice`, tuple or list) are E0110 for
+  these three builtins. Such a map still works with `map_get` and
+  `map_set`, but its keys cannot be listed.
+- `map_entries` changed type, from `list<str>` to `list<(K, V)>`. A program
+  that used its entries as strings no longer compiles. The uses in the
+  tests only count entries: `tests/test_map_entries.iris` passes unchanged,
+  and `plateau_maps_keys_and_entries` in `tests/memory_leaks.rs` passes
+  under `IRIS_LEAK_CHECK=1`.
+
+## 159. Natively, an element of a `list<u8>` could not be compared — **FIXED**
+
+Found 2026-12-22 (#155's limit). Measured before the fix: reading an
+element of a `list<u8>` back and comparing it failed to compile natively,
+with "'%v8' defined with type 'i8' but expected 'ptr'". The interpreter was
+right.
+
+Read from source, not run: the element was unboxed to its own LLVM type
+(`i8` for `u8`), but the code generator recorded every scalar other than
+`i64`, `i32`, `f64`, `f32` and `bool` as `ptr`, and the comparison used that
+type. `i8`, `u32`, `u64` and `usize` elements, and a value received from a
+`chan<u8>`, went through the same table.
+
+**Fixed 2026-12-22.** `ListGet`, `ListPop` and `ChanRecv` record a scalar
+element's own LLVM type (`llvm_type_complete`). **Verified** on both
+backends: `tests/test_extended_int_lists.iris`. It covers a `list<u8>`
+(read in a loop, compared, sorted, `list_min` and `list_max`), a
+`list<u32>` (compared, `list_index_of`), a `list<u64>` (sorted, compared,
+`list_max`), `list<i8>` and `list<usize>` (compared), and a `chan<u8>`.
+Mutated asserts failed on both.
+
+**Verified 2026-12-23.** The same test now pops all five integer types on
+both backends. It checks the high bit of `200 to u8`, the sign of `-3 to i8`,
+the full width of `9000000000 to u64` and the remaining byte list.
+
+## 160. A deque took values of any type — **FIXED**
+
+Found 2026-12-22. Measured before the fix: after `deque_push_back(d, "a")`,
+with no error, `deque_front(d)` printed `2011498414016` natively and `a` in
+the interpreter.
+
+Read from source, not run: the runtime's `deque_*` functions take and
+return `int64_t`, so natively the string was passed as a number (the
+printed value looks like its address). `std.deque` is a `list<i64>` too.
+
+**Fixed 2026-12-22.** The checker and lowering both use one rule
+(`deque_arg_diag`). `deque_push_back` and `deque_push_front` take an `i64`,
+and every `deque_*` builtin takes a deque (a `list<i64>`). Pushing a `str`
+is now E0110 "`deque_push_back` holds `i64` values, but this is `str`",
+with a help line pointing to `list`.
+
+**Verified** on both backends: `tests/test_deque_builtins.iris` (a mutated
+assert failed on both). Diagnostics: `tests/diagnostics/deque_push_str.iris`
+and `deque_len_not_a_deque.iris`. With the checker off, lowering gives both
+the same message.
+
+**Fixed properly** 2026-12-23: a deque holds values of any one type. The
+builtins are lowered to the list operations they are (`lower_deque_call`) for
+every element type but `i64`, which keeps the runtime's own functions; the
+checker gives `deque_new()` a fresh element type and fixes it from what is
+pushed. Pushing a second type is E0110 "this deque holds `str` values, but
+this is `i64`".
+
+**Verified** on both backends, with the same output:
+`tests/test_deque_any_type.iris` (strings, records, floats and options at both
+ends) and the fixtures `deque_push_str.iris` (now `ok`) and
+`deque_len_not_a_deque.iris`.
+
+## 161. Runtime builtins took any arguments, and several gave wrong native results — **FIXED**
+
+Found 2026-12-22 while bug hunting for a stable build. About 80 more built-ins
+were found and fixed on 2026-12-24; see #231.
+
+**Measured before the fix** (this session's binary; checker clean on each):
+
+| Call | Native | Interpreter |
+|---|---|---|
+| `regex_find_all(1, 2)` | access violation (0xC0000005) | `0` |
+| `env_get(5)` | access violation | empty string |
+| `bitset_count(3.5)` | access violation | `0` |
+| `random_range("a", 10)` | `2590379343808` | `3` |
+| `term_set_color("red")` (takes 2) | a garbage escape code | thread panic at `src/interp/mod.rs:8139` |
+| `python_call("math", "sqrt", 16)` | access violation | `4.0` |
+| `type_of(5)`, `type_of(1.5)`, `type_of(true)` | access violation | `int`, `float`, `bool` |
+| `type_of` of a list / `str` / option / map | `i64` / `unknown` / `unknown` / `unknown` | `list` / `str` / `option` / `map` |
+| `datetime_timestamp()` | `0` (read from source: so was `std.async`'s `now()`, which calls it) | `1797923077` |
+| `datetime_format("%Y")` | empty string | `2026` |
+| `datetime_now()` | `2026-12-22T09:04:02` (local time) | `2026-12-22T07:04:03Z` (UTC) |
+| `env_set("K", "v")` (then `env_get` gives `v`) | `false` | `true` |
+| `ffi_call_f64(h, "t_f64_three", 1, 2, 3)` (2026-12-14 binary) | `1.625` | `2.125` |
+| `ffi_call_str(h, "t_str_three", 1, 2, 3)` (2026-12-14 binary) | `three-wrong` | `three-ok` |
+| `ffi_call_void(h, "t_void_three", 1, 2, 3)` (2026-12-14 binary) | returned `1221`, stored `1221` | `0`, stored `321` |
+
+In the interpreter, `term_reset()` and `term_cursor(1, 1)` wrote their escape
+codes ahead of lines the program had printed before them.
+
+Also measured natively under `IRIS_LEAK_CHECK=1`: `datetime_now()` left one
+allocation live per call, and `bitset_set` 16 bytes per call (the 2026-12-14
+binary leaks the same 16 bytes).
+
+Read from source, not run: 150 runtime builtins had no checker rule and
+lowering judged none of their arguments, while native code passes
+each argument with its own type to a C function that reads its declared type.
+Several C functions disagreed with what codegen passed: `iris_datetime_format`
+took `(timestamp, fmt)` while codegen passed `fmt` alone;
+`iris_datetime_timestamp` returned `int64_t` where codegen read a `double`;
+`iris_http_post` took a third `content_type` that the documented
+`http_post(url, body)` never supplied, so the header came from an unset
+register (both backends printed the same empty response in the run above,
+because the connection was refused); `iris_tensor_transpose` took
+`(t, axes)` while codegen passed `(t, count, axes)`; `iris_set_add` and
+`iris_set_remove` were declared to return a pointer but return nothing;
+`env_set`, `exit_code`, the `term_*` builtins, `ffi_call_void` and
+`rust_call_void` give back a value in IRIS, but their C functions returned
+nothing, so native code read a stale register; `ffi_call_f64`, `ffi_call_str`
+and `ffi_call_void` called the foreign function with its first two arguments
+whatever the count, and the interpreter's `ffi_call_f64` with its first six. A
+negative bit position indexed before the start of the set natively (or
+shifted by a negative count), and the interpreter cast it to `usize`, so
+`bitset_set(b, -1)` would grow the set until memory ran out.
+
+**Fixed 2026-12-22.**
+
+- **Arguments:** `runtime_builtin_params` (`src/lower/runtime_params.rs`)
+  gives the parameters of 131 runtime builtins as IRIS types, taken from the
+  C prototypes and checked against the interpreter's arms. The checker and
+  lowering both judge a call by it: a wrong type is E0110 "this argument is
+  `X`, but the parameter is `Y`", a wrong count E0109, each with a note
+  "declared as `regex_find_all(pattern: str, text: str) -> list<str>`".
+  Optional trailing parameters are filled in by lowering: `http_request`'s
+  `body` (`""`), `bitset_new`'s `nbits` (`0`, ignored) and `read_password`'s
+  `prompt` (`""`; the interpreter now prints it, as native code did).
+- **`type_of(x)`** is decided when compiling, from `x`'s type, so both
+  backends give the same name. Run: `i64`, `f64`, `bool`, `str`, `u8`,
+  `list`, `map`, `option`, `struct`. In source (`type_of_name`), not run:
+  `result`, `tuple`, `enum`, `chan`, `task`, `closure`, `weak_ref`,
+  `trait_object` and the rest.
+- **C runtime:** `datetime_timestamp` returns a `double`; `datetime_now` gives
+  UTC ending in `Z`; `datetime_format(fmt)` formats the current UTC time;
+  `http_post(url, body)` takes two arguments and sends `Content-Type:
+  application/json`, as the interpreter does (read from source; no request
+  to a server was run); `iris_tensor_transpose` takes the
+  axis count codegen passes, and reverses the dimensions when there are none;
+  `iris_set_add`/`iris_set_remove` are declared `void`; `env_set` returns
+  whether the variable was set, and the `term_*` builtins, `exit_code`,
+  `ffi_call_void` and `rust_call_void` return `0`; `ffi_call_f64`,
+  `ffi_call_str` and `ffi_call_void` pass every argument, through 12, on both
+  backends (the interpreter's `ffi_call_f64` too); a bit set's word is
+  overwritten in place, as `iris_list_set` does, so `bitset_set` and
+  `bitset_clear` no longer leak, and `datetime_now` returns a plain string, so
+  it no longer leaks. A negative bit position is E0403 "index -1 is out of
+  bounds for length N" on both backends.
+- **Interpreter output order:** the `term_*` builtins and `read_password`'s
+  prompt write through the same sink as `println`, so they keep their place.
+- Hover text corrected to what both backends take: `bitset_new(nbits?: i64)`,
+  `read_password(prompt?: str)`, `dtensor_tape(x: tensor<f32, [N]>)` (it said
+  `(data, shape)`) and `python_call(module: str, func: str, arg: str)`.
+- A script compared every declaration in `llvm_runtime_decls.rs` with its C
+  prototype (459 of 463 have one) and every `call @iris_*` in
+  `llvm_ir.rs`/`llvm_orc.rs` with its declaration. After the fixes above, the
+  only difference left is `iris_effect_dispatch_or_call`'s `nargs`, passed as
+  `i64` to a C `int` (the callee reads the low 32 bits).
+
+**Verified** on both backends: `tests/test_runtime_builtin_values.iris`
+(`type_of`, the datetime builtins, `std.async`'s `now()`, bit sets, `env_set`)
+gives the same output, runs clean natively under `IRIS_LEAK_CHECK=1`, and a mutated
+assert failed on both. Diagnostics: `tests/diagnostics/runtime_builtin_wrong_type.iris`,
+`runtime_builtin_arity.iris`, `runtime_builtin_weak_ref.iris` and
+`ok_runtime_builtin_optional_args.iris`; with the checker off, lowering gives
+the same codes. Runtime error: `tests/runtime_errors/bitset_negative_position.iris`.
+`tests/test_ffi_full.iris` now calls `f64`, `str` and `void` functions with
+three arguments (`tests/fixtures/ffitest.c`); both backends give `2.125`,
+`three-ok` and `321`. The `env_set` and three-argument asserts fail on the
+2026-12-14 binary natively.
+`iris check` on the 608 `.iris` files under `tests/`, `examples/`,
+`projects/`, `benchmarks/`, `src/templates/` and `docs/`, and on 65 programs
+that each bring one stdlib module, reports no error from the new rule.
+
+**Limits:**
+- `select`, `ffi_call_*`, `rust_call_*`, `tcp_connect_async`,
+  `tcp_write_async` and `http_get_async` were not judged by the table at first;
+  since 2026-12-23 they are (`RtSig.rest`, `RtParam::Word`; fixtures
+  `ffi_call_list_arg.iris`, `select_not_a_channel.iris`). `async_any`, `type_of`
+  and the `deque_*` builtins have their own rules (#160).
+- `python_call` takes exactly one `str` argument. The interpreter accepted
+  several of any type, but native code read only one string, so other calls
+  are now E0110 or E0109.
+- `datetime_format` replaces only `%Y %m %d %H %M %S` and keeps anything else
+  as written, as the interpreter always did. (The C function called
+  `strftime`, but never received the format, so it returned an empty string.)
+- The datetime builtins are UTC on both backends; native code used local time.
+- `type_of`'s names changed in the interpreter: `int` is now `i64`, `float`
+  is now `f64`, and `type_of` of a generic parameter is the instantiated type.
+- On Windows, native `term_clear`, `term_cursor` and `term_show_cursor` used
+  the console API and printed no escape codes. Since #296 they print the same
+  codes as the interpreter, except on a console older than Windows 10.
+- FFI calls take at most 12 arguments on both backends; a larger call returns
+  `-1`, `0.0` or `""` without calling.
+- `iris_tensor_transpose` is fixed in source but **not run** natively: nothing
+  in the language produces a transpose today (only the ML fusion pass and
+  interpreter-level tests do).
+
+## 162. A `unit` function could not end with a call — **FIXED**
+
+Found 2026-12-22. Measured before the fix: `def f() -> unit { println("x") }`,
+`def g() { println("y") }`, a `-> unit` function ending in `assert(n == 3)`,
+and one ending in `if c { println("a") } else { println("b") }` each failed to
+compile with E0202 "`f` returns `unit`, but this value is `i64`". With a `;`
+after the last line they compiled. The 2026-12-14 and 2026-12-19 binaries
+give the same error.
+
+Read from source, not run: `TypeInferPass` reported it. Lowering returned the
+value of the last expression (`println`'s and `assert`'s value is the `i64`
+that stands for unit in IR) from a function declared `unit`, which lowers to
+an empty record named `unit`. The checker never judged that last expression
+for a `unit` function.
+
+**Fixed 2026-12-22.** When a function's return type is `unit`, lowering drops
+the value of its last expression, as with a `;` after it (`generics.rs`).
+
+**Verified** on both backends: `tests/test_unit_tail_expression.iris` (calls,
+`assert`, an `if` of calls, an implied `unit`) gives the same output, runs
+clean natively under `IRIS_LEAK_CHECK=1`, and a mutated assert failed on both.
+The 2026-12-14 binary rejects that file.
+
+**Limits:** the dropped value is not judged, so `def f() -> unit { 5 }` also
+compiles now. A record implementing `Drop` that ends a `unit` function is not
+dropped (#163).
+
+## 163. A `Drop` record that is never bound is never dropped — **FIXED**
+
+Found 2026-12-22. Measured on both backends, in this session's binary and the
+2026-12-14 one: with `impl Drop for Guard` printing from `drop`,
+`Guard { id: 7 };` and `make(4);` (a function returning a `Guard`) never print,
+and neither does `Guard { id: 9 }` as the last line of a `unit` function.
+`val g = Guard { id: 8 }`, `val _ = Guard { id: 5 }` and `val _g = ...`
+each print at the end of their scope.
+
+Read from source, not run: lowering registers a destructor only for a named
+binding (`register_drop`). A discarded value gets a reference-count release,
+which frees its memory but does not call `drop`.
+
+**Fixed** 2026-12-23 (`drop_discarded_temp` in `src/lower/mod.rs`, called
+from both statement paths and for a `unit` function's last line;
+`src/ir/module.rs`, `src/lower/thir_expr.rs`, `src/lower/generics.rs`): a
+statement's value whose type has a `Drop` impl is dropped right after the
+statement when the statement made it: a record literal, or a call of one of
+the program's functions or methods (not a runtime builtin, whose result may
+be a value something else still holds). A `unit` function's last line is
+dropped the same way, and now compiles: `make(9)` there was E0202 "`unit_tail`
+returns `unit`, but this value is `Guard`" in the 2026-12-19 binary.
+
+**Verified** on both backends, natively under `IRIS_LEAK_CHECK=1`:
+`tests/test_drop_discarded_values.iris`. A record literal, a function call, a
+method call and a `unit` function's last line each run `drop` at once, before
+the next statement (each guard adds its id to a shared atomic, read after
+every statement). `list_get(gs, 0)` as a statement does not drop the element
+the list still owns. A bound value is dropped only at the end of its scope.
+The 2026-12-19 binary rejects the test with the E0202 above; with that case
+removed, it fails at the first assert, "literal statement was not dropped", on
+both backends.
+
+**Verified** again on both backends with the expanded test. A discarded
+`if` or `when` runs `drop` for the branch taken. The test also checks a
+closure, a trait method and a result unwrapped with `?`. Both runs printed
+`drop total 1146`. The native run freed all 66 allocations.
+
+**Limit.** The test does not cover a function returning a value it also
+keeps elsewhere.
+
+## 164. `assert` took a condition of any type — **FIXED**
+
+Found 2026-12-22 by mutating corpus files and checking the LLVM they compile
+to. Measured before the fix: `assert(p)` of a record and `assert("yes")`
+passed `iris check`; natively the build failed in LLVM ("'%v1' defined with
+type 'ptr' but expected 'i1'"), and the interpreter stopped with E0404
+"CondBr condition must be bool". `assert(5)` passed natively (exit 0) and
+failed interpreted. `if`, `while`, `!`, `&&` and `static_assert` already
+rejected a non-`bool`.
+
+Read from source, not run: the checker's `assert` rule typed the arguments and
+then discarded the condition's type; lowering branched on whatever it got.
+
+**Fixed 2026-12-22.** The checker requires `bool` (E0202 "a condition must be
+`bool`, but this is `str`"), and `TypeInferPass` rejects any conditional
+branch on another type before constant folding, so `assert(5)`, `if` and
+`while` are caught with `IRIS_TYPECK=off` too.
+
+**Verified:** the three cases above are compile errors with the checker on
+and off; `tests/diagnostics/assert_condition_not_bool.iris`.
+
+**Limits:** the message may still be any value, shown as its text:
+`assert(false, 3.5)` stops with "assertion failed: 3.5" on both backends.
+With the checker off the error points at the `assert` call, not the condition.
+
+## 165. List, map and `len` builtins took any first argument — **FIXED**
+
+Found 2026-12-22 by replacing builtin arguments in corpus files with values of
+other types. Measured before the fix, each passing `iris check`:
+
+| Call | Native | Interpreter |
+|---|---|---|
+| `list_push(1, 5)`, `list_get(5, 0)` | invalid LLVM | E0404 "not a list" |
+| `list_len("abc")` (printed) | `0` | E0404 "list_len: not a list" |
+| `len(m)` of a map with 2 entries | `6` (the map read as a string) | E0404 "StrLen on non-string" |
+| `len(some("abc"))` | `6` | E0404 |
+| `list_get(arr, 1)` of a `[i64; 3]` | crash, exit -2147483645 | E0404 |
+| `str_len("abcd")` | undefined `@str_len` | "undefined function 'str_len'" |
+| `list_len(true)`, `len(5)`, `map_get(ok(1), "k")`, result unused | `0` | `0` |
+
+`list_remove`, `list_insert`, `list_slice` and `list_concat` were not judged
+either (`list_remove(5, 0)` passed `iris check`); their results were not run.
+The same held for other builtins over one kind of value:
+
+| Call | Native | Interpreter |
+|---|---|---|
+| `send(xs, 4)` of a `list<i64>` | access violation | E0404 |
+| `is_some((1, "t"))` | `true` | `false` |
+| `is_err(true)`, `is_some(5)` | invalid LLVM | not run |
+| `to_f64("2.5")`, `to_f64(some(1))` | invalid LLVM | "cannot cast to f64" |
+
+`list_filter`, `list_map`, `list_any`, `list_all` and `list_reduce` were not
+judged either (`list_filter(5, f)` passed `iris check`); their results before
+the fix were not run.
+
+Read from source, not run: the checker unified the element only when the
+argument was already a list or map, and accepted anything else; `len` lowered
+whatever was not a list or array as a string; `str_len` had a signature and a
+checker rule but nothing lowered it.
+
+**Fixed 2026-12-22.** Once the argument's type is known, a value of another
+kind is E0110 "`list_get` takes a list, but this argument is `i64`" (a
+fixed-size array is told to use `array_to_list`), in the checker for the
+builtins it models and in lowering for `len`, `str_len`, `list_remove`,
+`list_insert`, `list_slice`, `list_concat`, `send`, `is_some`, `is_none`,
+`is_ok`, `is_err` and `to_f64`. `send` takes a channel, `is_some`/`is_none` an
+option, `is_ok`/`is_err` a result, `to_f64` a number or `bool` (for a `str`
+the message names `parse_f64`). An argument whose type is still
+open gains no constraint from this. `len` of a map is its number of entries,
+and `str_len(s)` is `len` of a `str`. `TypeInferPass` rejects a list or map
+instruction on another kind, for what reaches it with the checker off.
+
+**Verified** on both backends: `len(m)` of 2 entries is `2`, as `map_len(m)`,
+and `str_len("abcd")` is `4` (`tests/test_value_text.iris`); the other calls
+above are compile errors with the checker on and off (with it off,
+`map_get(ok(1), "k")` fails first on the undetermined error type, E0207).
+So are `list_remove("a,b,c", 0)`, `send(xs, 4)`, `is_some((1, "t"))`,
+`is_err(true)`, `to_f64(some(1))`, `list_filter(5, f)` and
+`list_any("abc", f)`, with the checker on and off. Fixtures:
+`tests/diagnostics/list_get_not_a_list.iris`, `len_of_option.iris`,
+`map_get_not_a_map.iris`, `list_remove_not_a_list.iris`,
+`send_not_a_channel.iris`, `is_some_not_an_option.iris`, `to_f64_of_str.iris`.
+
+**Limits:** `len` of a string counts bytes (`len("héllo")` is `6`). With the
+checker off, a list or map instruction's error comes from `TypeInferPass` as
+E0202 and points at the call; for `list_filter`, `list_map`, `list_any`,
+`list_all` and `list_reduce` it names `list_len` (which they expand to) and
+points at where the value was bound. With the checker off, `send` of a list
+literal bound with a `list<i64>` annotation names the type `[i64; 3]`. The
+other std.async channel helpers (`channel_len` and so on) still take
+`chan<i64>` only (#154).
+
+`tests/orc_trap_isolation.rs` provoked its bounds trap with `list_get` of
+an unannotated `[10, 20, 30]`, a fixed array, which this fix makes a compile
+error. Since 2026-12-23 that list is annotated `list<i64>`, and the test also
+checks that an index in range reads `20`, so the trap it expects comes from
+the bounds check. Four fuzz seeds passed fixed arrays to list builtins
+(`fuzz/corpus/seed_closures`, `seed_lists`, `seed_ml_ops` and
+`seed_runtime_release`). With the 2026-12-19 binary, each passed `iris check`
+and then failed on both backends: natively an access violation, a hang or
+invalid LLVM, and on the interpreter "not a list". Their lists are now
+annotated, and all four run on both backends with the same output (`25`,
+`15`, nothing, and `alpha-beta` then `3`), natively under `IRIS_LEAK_CHECK=1`.
+
+## 166. A value's text differed between the backends — **FIXED**
+
+Found 2026-12-22. Measured before the fix, `println(x)` or `to_str(x)`:
+
+| Value | Native | Interpreter |
+|---|---|---|
+| `to_str(list(1, 2))` | `<val:6>` | `list(2 items)` |
+| `println(list(1, 2))` | `[1, 2]` | `list(2 items)` |
+| map | `<val:7>` | `map(1 entries)` |
+| `(1, "t")` | `<val:11>` | `(1, "t")` |
+| record `P { x: 1, y: "s" }` | `-160630656` (an address) | `{1, "s"}` |
+| enum `C.B` | `1` | `variant(1)` |
+| `[10, 20, 30]` (fixed-size array) | `<val:10>` | `[10, 20, 30]` |
+| channel | `<val:-977285648>` | `<channel>` |
+| `atomic_new(5)` | `<val:377843728>` | `atomic(5)` |
+| `println(b)` of a `u8` | invalid LLVM | `200` |
+
+Also natively under `IRIS_LEAK_CHECK=1`: 2000 calls of `to_str(list(i, 2))`
+left 2000 objects live (also in the 2026-12-19 binary), `to_str(some(i))`
+4000 (both binaries), and printing a list and an option 2000 times each, 6000.
+
+Read from source, not run: native code had two formatters, one for `print`
+(which handled lists) and one for `to_str` (which did not); neither handled
+maps or tuples, and the interpreter printed counts. A record or enum carries
+no names at run time natively, so `to_str` printed its pointer or tag. Native
+`print` had no case for the narrow integers. A container was boxed for
+`to_str` and `print`, and the box, which holds a reference to it, was never
+freed.
+
+**Fixed 2026-12-22.** One native formatter serves `to_str` and `print`, and
+the interpreter gives the same text: `[1, 2]`, `["a", "b"]`, `(1, "t")`,
+`{"a": 1, "b": 2}` (keys in the order of their text), nested strings quoted.
+A record, enum, trait object, function, fixed-size array or handle (channel,
+task, weak reference, atomic, mutex), alone or inside a container, is E0202
+"this `P` value cannot be shown as text". Native `print` widens the narrow
+integers. The temporary box is freed (`iris_drop_box`).
+
+**Verified** on both backends: `tests/test_value_text.iris` (lists, maps,
+tuples, options, results, f-strings, `format`, narrow integers) gives the same
+output, two mutated asserts failed on both, and it runs leak-free natively;
+the three loops above now leave nothing live, and a list, map and option stay
+usable after being printed. Fixtures: `tests/diagnostics/show_record.iris`,
+`show_enum_in_list.iris`, `ok_show_containers.iris`. Before the rule, a
+temporary check over every `.iris` file in the tree found no program showing
+a record, enum, list, map or tuple, so none was broken by it.
+
+**Fixed properly** 2026-12-23 (`src/pass/derive_ops.rs`): records, choices and
+fixed arrays have a text form, alone or inside any container. The pass writes
+one `__iris_show__T` function per type and both backends run it, so the text
+cannot differ: `P { x: 1, s: "s1", on: false }`, `M.Pair("a", 1.5)`,
+`Tree.Node(1, [Tree.Leaf])`, `[1, 2, 3]`. A record or choice is named as the
+program writes it, without the module prefix or the generic arguments. A value
+that holds something with no text at all (a channel, a function, a trait
+object) is still E0202, now naming that part.
+
+**Limits:** a map's keys are quoted whatever their type, and ordered as
+text (`{"10": "ten", "2": "two"}`), because both backends keep keys as text.
+A float with no fraction shows none (`1.0` is `1`). A `char` shows as its
+code (`99`), as before. The record error points at the whole `println(r)`
+call, not at `r`.
+
+## 167. String builtins gave different results on the two backends — **FIXED**
+
+Found 2026-12-22 by running the same string probes on both backends. Measured
+before the fix:
+
+| Call | Native | Interpreter |
+|---|---|---|
+| `to_upper("héllo wörld")` | `HéLLO WöRLD` | `HÉLLO WÖRLD` |
+| `to_lower("ÀBÇ Déf")` | `ÀbÇ déf` | `àbç déf` |
+| `to_upper("straße ǆ")` | `STRAßE ǆ` | `STRASSE Ǆ` |
+| `trim` of `x` between two no-break spaces (U+00A0) | unchanged, `len` 5 | `x` |
+| `str_replace("abc", "", "x")` | `abc` | `xaxbxcx` |
+| `str_count("aaa", "")` (also `count` in std.string) | `0` | `4` |
+| `parse_i64` of `12` after a no-break space | `none` | `some(12)` |
+| `parse_f64` of `1.5` before an em space (U+2003) | `none` | `some(1.5)` |
+| `parse_i64` of `7` after U+0085 | `none` | `some(7)` |
+
+Read from source, not run: native code used C's `toupper`/`tolower`, whose
+result depends on the C locale, and trimmed ASCII whitespace; the interpreter
+used Rust's Unicode case mapping and `str::trim`, and Rust's `replace` and
+`matches`, which find an empty pattern between every character. `read_i64`
+and `read_f64` trimmed their line with `str::trim` in the interpreter too;
+that path was not run with Unicode spaces.
+
+**Fixed 2026-12-22.** Both backends follow the native rules. Case conversion
+changes the ASCII letters A–Z and a–z only, in the C runtime explicitly rather
+than through the locale. `trim` removes space, `\t`, `\n`, `\v`, `\f` and `\r`
+from both ends, and `parse_i64`, `parse_f64`, `read_i64` and `read_f64` skip
+the same characters around a number. `str_replace` with an empty pattern
+returns the string unchanged, and `str_count` of an empty pattern is `0`.
+
+**Verified** on both backends: `tests/test_text_builtins_agree.iris` (case,
+`trim` and `parse_i64`/`parse_f64` with a real no-break space, `str_replace`,
+`str_count`, `slice` and `split` edges) prints the same; before the
+interpreter fix it failed interpreted only, at the `parse_i64` assert; and a
+mutated assert (`str_replace("abc", "", "x") ==
+"xaxbxcx"`) failed on both. After the fix, a wider set of string probes
+(`trim`, `str_replace`, `slice`, `split`, `repeat`, `contains`,
+`starts_with`, `parse_i64`, `parse_f64`, and std.string's `count`,
+`truncate`, `reverse_str`, `capitalize`, `pad_left`, `words`, `lines`,
+`split_n`, `replace_n`, `levenshtein_distance`, `hamming_distance`) gives
+identical output on both backends. Number spellings where C's `strtod` and
+Rust could differ (`infinity`, `INF`, `-nan`, `1e`, `1e400`, `1e-400`, `+.5`,
+`--5`, `007`) already agreed.
+
+**Limits:** there is no Unicode case conversion or Unicode whitespace
+trimming in IRIS now; a program that relied on the interpreter's Unicode
+results gets the ASCII-only ones, and a number with a no-break space around
+it does not parse. std.string's `levenshtein_distance` counts bytes, so
+`héllo` and `hello` are 2 apart. `len` and `slice` count bytes; a `slice`
+bound inside a multi-byte character moves to its edge, the start forward and
+the end back, on both backends: `slice("héllo", 0, 2)` is `h`,
+`slice("héllo", 1, 2)` is empty and `slice("héllo", 2, 4)` is `l`.
+
+## 168. An array where a list was expected stayed an array — **FIXED**
+
+Found 2026-12-22 when four `fuzz/corpus` seeds that used to pass `iris check`
+were rejected by the #165 rule. `[1, 2]` is a fixed-size array; the checker
+let it stand for a `list<T>` ("an array literal becomes a list") but lowering
+passed the array on, and list operations read it as a list. Measured with
+the 2026-12-19 binary:
+
+| Program | `iris check` | Native | Interpreter |
+|---|---|---|---|
+| `val ys: list<i64> = [4, 5]` then `assert(list_len(ys) == 2)` | clean | assert fails | E0404 "list_len: not a list" |
+| the same `ys` then `list_map(ys, f)` or `list_any(ys, f)` | clean | crash, exit -2147483645 | E0404 |
+| the same `ys` then `for y in ys` | E0207 | E0207 | E0207 |
+| `total([1, 2, 3])` for `def total(xs: list<i64>)` | clean | crash, exit -2147483645 | E0404 |
+| `fuzz/corpus/seed_lists.iris` (`list_sort` of `[5, 3, 1, 4, 2]`) | clean | access violation | E0404 |
+| `fuzz/corpus/seed_ml_ops.iris` (`list_sum([1.0, 2.0, 3.0])`) | clean | no result after 15 s | E0404 |
+
+Measured during the fix, at sites not yet converted: a generic
+`first([42, 1])` for `first[T](xs: list<T>)` crashed natively and was
+"list_get: not a list" interpreted; `b.items = [4, 5]` for a `list<i64>`
+field was an access violation natively; `list_push(rows, [1, 2])` and
+`list_insert(rows, 0, [1, 2])` into a `list<list<i64>>` stopped with "unbox_list
+type mismatch (tag=22)" natively; `count_or()` with a default `xs: list<i64> =
+[1, 2]` was "list_len: not a list" interpreted.
+
+**Fixed 2026-12-22.** Wherever the program states a list type, an array
+value with the same element type is copied into a list: an annotated binding,
+an argument (also of a generic function, an extension method or a closure), a
+declared result, a record field (when built or assigned), a default argument,
+an `if` branch, a reassignment, and an element given to `list_push`, `push`,
+`list_set`, `list_insert`, `map_set` or `xs[i] = ...`. Nested arrays become
+nested lists (`list<list<i64>> = [[1, 2], [3, 4]]`). `TypeInferPass` rejects
+an array stored into a list of lists, or passed for a `list<T>` parameter,
+that lowering did not convert ("this is a fixed-size array `[i64; 2]`, but a
+`list<i64>` is expected here; make it a list with `array_to_list` or
+`list(...)`").
+
+**Verified** on both backends: `tests/test_array_list_values.iris` (every
+site above, and lists of `str` and `f64`) gives the same output, a mutated
+assert fails on both, and it runs with no leak report under
+`IRIS_LEAK_CHECK=1` natively. The 2026-12-19 binary rejects that test with
+E0207 at the `for` loop.
+
+**Limits:** only places that state a list type convert. An array given
+directly to a list builtin (`list_sum([1.0, 2.0])`, or `list_map(xs, f)` after
+`val xs = [1, 2]`) is E0110 "`list_sum` takes a list, but this argument is
+`[f64; 2]`", which names `array_to_list`; the four fuzz seeds are rejected
+this way. Inside `some(...)`, `ok(...)`, a tuple or a channel the array is not
+converted: `val o: option<list<i64>> = some([1, 2])` compiles, and a list
+operation on `unwrap(o)` is then E0202 "`list_len` takes a list, but this
+argument is `[i64; 2]`"; `return ok([1, 2, 3])` for a declared
+`result<list<i64>, str>` is E0202. Arrays of different lengths are different
+types, so `if c { [1] } else { [2, 3] }` is E0208 even where a list is
+expected. The conversion copies: the list and the array are separate values.
+
+## 169. A fixed array read out of a container pointed into freed memory — **FIXED**
+
+Found 2026-12-22 while converting nested arrays for #168. A fixed array of
+scalars lives on the stack natively; stored in another array, a list, an
+option, a tuple or a channel it is boxed, and reading it back gave the
+address inside that box, which the container freed at its last use.
+Measured with the 2026-12-19 binary, natively (the interpreter gave the right
+values where it was run):
+
+| Program | Native | Interpreter |
+|---|---|---|
+| `val a = [[1, 2], [3, 4], [5, 6]]`, `val r = a[2]`, `println(r[0] + r[1])` | `2385158471382` | `11` |
+| `val t = (5, [6, 7])`, `val inner = t.1`, assert `inner[0] + inner[1] == 13` | assert fails | passes |
+| `var x = unwrap(o)` of `some([1, 2])`, `x[0] = 9`, then `unwrap(o)[0] == 1` | assert fails: the write changed the option | passes |
+| `val o: option<list<i64>> = some([1, 2])`, then `total(unwrap(o)) == 3` | assert fails | not run |
+| `(1, [2, 3])` as `(i64, list<i64>)`, then `total(t.1) == 5` | crash (exit `0xC000…`) | not run |
+
+Read from source, not run: `GcAnnotatePass` treats an array of scalars as a
+plain value (`is_heap_ty` is false for it), so nothing kept the box alive
+after the container's release; the native read returned a pointer into it.
+
+**Fixed 2026-12-22.** Natively, reading an array of scalars out of a
+container copies it to the stack (`unbox_ptr_to_result`, one place for array
+elements, list elements, option and result payloads, tuple fields and
+received values), as a scalar array is everywhere else.
+
+**Verified** on both backends: the cases above, in
+`tests/test_array_list_values.iris` (`check_scalar_arrays_read_back`); the
+emitted LLVM for them passes `llvm-as`; no leak report under
+`IRIS_LEAK_CHECK=1`.
+
+**Limits:** as first fixed, the copy was an `alloca` at the point of the
+read, and a long loop of such reads overflowed the stack (#174, fixed the
+same day: the storage is now reserved once per frame).
+
+## 170. A write into an array inside another value was lost — **FIXED**
+
+Found 2026-12-22 while testing #169. Measured with the 2026-12-19 binary:
+
+| Program | Native | Interpreter |
+|---|---|---|
+| `var a = [[1, 2], [3, 4]]`, `a[1][0] = 9`, assert `a[1][0] == 9` | assert fails | assert fails |
+| `rows[0][1] = 5` for `rows: list<[i64; 2]>` | assert fails | assert fails |
+| `p.a[1] = 7` for a record field `a: [i64; 2]` | passes | assert fails |
+
+Measured during the fix, after a first version stored back one level only:
+`c[1][0][1] = 60` on `[[[1, 2], [3, 4]], [[5, 6], [7, 8]]]` gave `60`
+natively and `6` interpreted, because the interpreter copies every array it
+reads, not only arrays of scalars.
+
+Read from source, not run: `x[i][j] = v` read `x[i]`, which for an array of
+scalars is a copy, stored into the copy, and did not store it back.
+
+**Fixed 2026-12-22.** After a store into an array that was read out of
+another value, each array on the way up is stored back into its container in
+turn, up to a list (shared, so changed in place already), a variable, or a
+record or tuple field, which is assigned. Each container and index on the way
+is lowered once.
+
+**Verified** on both backends: `tests/test_array_list_values.iris`
+(`check_nested_writes`: `a[1][0] = 9`, `a[0][1] += 5`, writes in a loop,
+`rows[0][1] = 5`, `p.a[1] = 7`, `p.a[0] += 10`, `t.1[0] = 8`, and three
+levels deep through arrays, a record field and a list), with no leak report
+natively; also inside a generic function.
+
+**Verified** 2026-12-23. Assigning to an element of a temporary array with
+value semantics now reports E0128. Before this change, `row()[0] = 9`
+compiled on both backends and a subsequent read returned the original 3.
+`tests/diagnostics/temporary_array_write.iris` and
+`temporary_nested_array_write.iris` check the location for a direct call
+and for a nested compound assignment through `list_get`. Bind a returned
+array to a variable to edit the copy, or use `rows[i][j] = v` to update
+the original. A returned list remains shared. Both cases pass on both
+backends in `tests/test_array_list_values.iris`. See #213 for index effects.
+
+## 171. A program run by `iris run` or `--emit eval` saw a `\\?\` path in `args()[0]` — **FIXED**
+
+Found 2026-12-22 by running every project without a Rust test on both
+backends. `projects/adaptive_systems_lab` stopped natively with E0407 "path
+traversal or unsafe path blocked:
+//?/C:/Users/you/AppData/Local/Temp/evidence.txt" and ran interpreted. It
+reads a file beside its executable, using a folder made from `args()[0]`.
+
+Read from source, not run: the driver started the built program from
+`std::fs::canonicalize`'s result, which on Windows is a verbatim path
+(`\\?\C:\...`); the program saw that as `args()[0]`, and the runtime sandbox
+refuses the device-namespace form `//?/` on purpose.
+
+**Fixed 2026-12-22.** `iris run` and `--emit eval` start the program from
+the canonical path without the verbatim prefix (`C:\...`, and
+`\\server\share\...` for `\\?\UNC\...`); a path with no ordinary form keeps
+it. Unit test `verbatim_prefix_is_dropped_where_an_ordinary_path_exists`.
+
+**Verified** with a program that prints `args()[0]` and asserts it does not
+start with `\\?\` or `//?/`: the old binary printed
+`\\?\C:\Users\...\iris_eval_….exe` and failed the assert; the new one
+prints `C:\Users\...` under `--emit eval` and under `iris run`. Run without
+arguments, `adaptive_systems_lab` no longer stops at the file read (the file
+is absent beside the temporary executable, so it uses its fallback text) and
+runs with no error until the 15 s limit stops it. Without arguments it is a
+desktop app that waits for input, so that limit is expected; the window was
+not observed.
+
+**Limits:** the sandbox still refuses a `\\?\` path a program builds itself.
+Only Windows produces such paths.
+
+**Fixed properly** 2026-12-23: `args()[0]` is now the source path on both
+backends under `iris run` and `--emit eval` (`runnable_path` in
+`src/codegen/build.rs` passes it in `IRIS_PROGRAM_PATH`). It was the temporary
+executable natively, so a program that looks for files beside `args()[0]`
+looked in different folders under the two. A program built with `iris build`
+still sees its own executable. **Verified** by `tests/test_program_path.iris`
+on both backends; the 2026-12-19 binary fails its assert natively.
+
+## 172. The interpreter had no HTTPS client — **FIXED**
+
+Found 2026-12-22 by running `projects/ais_sentinel` on both backends:
+natively it fetched live AIS data, interpreted it reported
+`obs=offline` and `contacts=0`. Measured without the network: natively
+`http_tls_available()` is `true`; interpreted it is `false`, and `http_send`
+of an `https://` URL returns `err("HTTPS is unavailable on this runtime")`.
+The interpreter's HTTP client speaks plain HTTP only.
+
+**Fixed** 2026-12-23 (`src/interp/https.rs`, new; `src/interp/mod.rs`; the
+`Win32_Security_Cryptography` feature of `windows-sys` in `Cargo.toml`, no new
+crate, `Cargo.lock` unchanged): the interpreter fetches `https://` URLs over
+rustls, already a dependency, and `http_tls_available()` is `true` there.
+Trusted roots are the Windows `ROOT` certificate store on Windows, the usual
+PEM bundle paths elsewhere (`/etc/ssl/certs/ca-certificates.crt` and five
+others), and on every system the file named by `SSL_CERT_FILE`. Redirects
+301, 302, 303, 307 and 308 are followed up to 10 times, never from `https` to
+`http` (as WinHTTP does by default); 303, and 301 or 302 after a `POST`, are
+followed with a `GET`. Chunked and sized bodies are decoded.
+
+**Verified:** `tests/interp_https.rs` (2 tests) runs a local rustls server
+whose certificate a test CA signed, trusted through `SSL_CERT_FILE`, and IRIS
+programs on the interpreter: `http_tls_available()`, a sized body, a chunked
+body with a chunk extension, a 302 redirect, a `POST` echo, a 404 with its
+body, and `http_get`; and, without `SSL_CERT_FILE`, a request the client
+refuses because the CA is not trusted. Changing one expected body makes the
+test fail. `cargo test --lib` covers URL parsing, redirect resolution and body
+decoding. Live, with `SSL_CERT_FILE` unset, so trusted through the Windows
+store: `https://example.com/` gave status 200 and the page's title on the
+interpreter, as natively, in three runs. A first attempt failed on both
+backends during a network interruption.
+
+**Limits:** no proxy support and no compressed bodies; at most 64 MiB of
+response (more is a transport failure, status 0); 10 s when no timeout is
+given; one connection per request. A redirect to `http` returns the redirect
+response itself. On Windows only roots already in the local store are
+trusted: Windows fetches a missing root on demand for WinHTTP (native code)
+but not for this client. Only Windows was run: the Unix bundle paths are read
+from source. Native HTTPS is unchanged.
+
+## 173. Autodiff graphs that reuse values or run long: memory blow-up, stack overflows, wrong gradients — **FIXED**
+
+Found 2026-12-22 by running every project on both backends.
+`projects/grav_forge --headless-snapshot` ran natively, but interpreted its
+memory grew by about 250 MB a second (4 GB after 18 s, killed by a watchdog);
+in the first run, without a watchdog, it stopped with "memory allocation of 112
+bytes failed" after taking the machine to its memory limit. Bisected to
+`ad_step_solver`, which records 44 simulation steps on the tape and uses each
+position several times per step.
+
+Measured before the fix, a 12-line program in which `x` is used twice per step
+(`x = x * 0.5 + x * 0.5`, then `backward`, `grad`):
+
+| | 16 steps | 20 steps | 40 steps |
+|---|---|---|---|
+| interpreted | 1.7 GB | over 2.5 GB (killed) | — |
+| native | — | — | 17 MB, gradient 1 |
+
+Long chains (`acc = acc + w * 0.5` in a loop, then `backward`), measured:
+
+| | before | after |
+|---|---|---|
+| native, 10,000 steps | right | right |
+| native, 50,000 or 200,000 steps | E0408 stack overflow | right (200,000: 100000) |
+| native, recording 200,000 steps with no `backward` | E0408 | runs |
+| native, 200,000 separate short tapes | E0408 | right |
+| interpreted, 200,000 steps | over 300 s, killed | right |
+| tensor tape (`std.tensor`), 50,000 steps, native | E0408 at `tensor_ad_backward` | right (25000) |
+
+Read from source, not run: the interpreter's tape node held its parents by
+value, so every copy of a node copied its whole history and a value used twice
+was stored twice, each step doubling the graph. Natively, each taped operation
+reserved two small stack arrays inside the loop body that were given back only
+when the function returned; `backward` walked the graph recursively, for scalar
+and tensor tapes; the tensor walk checked "already visited" by scanning the
+whole order (quadratic); and freeing the end of a tensor chain freed each
+parent from inside its child's free.
+
+Two further faults appeared once the stack overflows were fixed, both silent:
+
+- a scalar graph of more than 131,072 nodes wrapped onto its own earlier nodes
+  before `backward` ran: 200,000 steps gave the gradient 32768 instead of
+  100000, with no error;
+- a thread that made more than 131,072 `tape(...)` values got no node for the
+  rest (they are never reused, since that was #48), so every later gradient was
+  zero: 200,000 short tapes gave a wrong total, with no error.
+
+**Fixed 2026-12-22.**
+
+- **Interpreter:** a node's parents are shared, not copied, and a long chain is
+  freed by a loop, not recursively. `backward` orders the graph with a loop.
+- **Native code:** the two arrays a taped operation passes to the runtime are
+  reserved once per function in its entry block. Both `backward` walks use a
+  loop with their own stack, and the tensor walk keeps a hash set of what it
+  has visited. Freeing a tensor queues the parents it frees, and the outermost
+  free drains the queue.
+- **Native tape limits:** the tape holds 524,288 intermediate nodes between
+  `backward` calls (it was 131,072) and as many `tape(...)` values per thread,
+  still allocated only when used. Going past either now stops the program with
+  E0405 and says why. Each node records the generation of its parents' slots,
+  so `backward` refuses a graph that wrapped onto itself instead of returning
+  a wrong gradient.
+
+The runtime's prebuilt objects were regenerated (sources hash
+`550495ee6418988e`).
+
+**Verified:**
+
+- **`tests/test_autodiff_long_graphs.iris`** covers shared values, a 60,000-step
+  chain, and shared and 50,000-step tensor graphs. It passes on both backends,
+  with no leak report natively. The binary from before the fix fails it on
+  both: E0408 natively, and interpreted it was killed at 2.6 GB after 6.5 s.
+  A wrong expected value in each section fails on both backends.
+- **`tests/autodiff_tape_chunks.rs`** has five new cases, 30/30:
+  - interpreted shared values;
+  - a 100,000-step chain and 200,000 leaves natively, both past the old
+    ceiling;
+  - a 300,000-step graph and 600,000 leaves natively, each of which must stop
+    with the error.
+- **`tests/tensor_autodiff_end_to_end.rs`** has one new case, 4/4, which also
+  runs under ORC.
+- **Other suites:** the other autodiff suites, `memory_leaks` (29/29) and
+  `runtime_errors` pass.
+- **`grav_forge`:** interpreted, the headless snapshot now completes in 19 s,
+  and its PNG is byte-identical to the native one.
+
+**Limits:**
+
+- **Native ceilings:** native code still has a ceiling of 524,288 nodes per
+  graph and 524,288 `tape(...)` values per thread, and past it the program
+  stops. The interpreter has no ceiling, so such a program runs interpreted
+  and stops natively.
+- **Leaf reuse (changed on 2026-12-24, see #263):** `tape(...)` values were never
+  reused natively. A program that runs for long enough and makes new ones reaches the limit. Read
+  from source, not measured: `grav_forge` makes 12 per frame while its solver
+  runs.
+- **Overwritten handles:** the generation check covers the links inside a
+  graph. A `backward(y)` on a handle whose own slot was overwritten is not
+  detected; this was read from the design and is not tested.
+- **Interpreter memory:** the interpreter keeps about 0.9 KB per node; a
+  600,000-node graph peaked at 561 MB.
+
+## 174. A fixed array read out of a container in a long loop overflowed the stack; one kept for the next pass changed — **FIXED**
+
+Found 2026-12-22 while checking whether #169's fix shared #173's stack fault.
+
+Measured before the fix:
+
+- **A long loop of reads:** a loop of 400,000 passes reads arrays out of an
+  outer array, a map and an option, and hands each to a function. It stopped
+  natively with E0408 at `unwrap(map_get(m, "k"))`. The binary from before
+  #169 ran it, so #169's fix introduced this.
+- **A read kept for the next pass:** an array read with `list_get` and kept
+  for the next pass of the loop (`prev = cur`) changed when the read ran
+  again. Natively the result was 13 instead of 12; the interpreter gave 12,
+  and the binary from before #169 also gave 13. The same loop through
+  `map_get` and `unwrap`, and with array literals or a swap of two arrays,
+  was right.
+
+Read from source: #169 copied each read into an `alloca` at the read, which
+a loop takes again on every pass. List reads already used storage reserved
+once per frame, which every pass of the loop reuses.
+
+**Fixed 2026-12-22.** Storage for every fixed array read out of a container is
+reserved once per frame, in the function's entry block. An array that arrives
+at the top of a block as a loop variable, or as a value that joins after an
+`if`, is copied into storage of its own there. All incoming arrays are first
+copied to a staging slot, so swapping two arrays reads both old values.
+
+**Verified:**
+
+- **`tests/test_array_list_values.iris`** (`check_carried_reads`: list, map
+  and swap cases) passes on both backends, with no leak report natively.
+- **`tests/fixed_array_loops.rs`** runs the 400,000-pass loop natively; the
+  build before this fix overflowed on that program.
+- **Earlier probes:** all 34 array programs from #168 to #170 give the same
+  output on both backends, and their LLVM passes `llvm-as`.
+
+**Limits:**
+
+- **Copy cost:** every join of a fixed array copies it twice; the speed cost
+  was not measured.
+- **Array literals** took an `alloca` where they are written; since #212 they
+  use the reserved storage too, and a 100,000-pass loop building them runs.
+
+## 175. `dyn Trait` did not cross files, and a field of a `&mut` record could not be read — **FIXED**
+
+Found 2026-12-22 while building `projects/quadrotor_autopilot`.
+
+Measured before the fix:
+
+- **`dyn Trait` across files:** a trait declared in a brought file is
+  registered as `defs__Shape`, but `dyn Shape` and `impl Shape for Sq` in
+  another file were looked up as `Shape` and not found.
+- **Fields through `&mut`:** in `def step(s: &mut State)`, reading or writing
+  `s.x` was E0124 "`&mut %State` has no fields: only records do", on both
+  backends.
+
+**Fixed 2026-12-22.** A trait name is resolved the way a type name is: as
+written, then through the file's `bring` prefixes, then by a unique
+`*__Name` match; an `impl` of a brought trait is pointed at that one trait. A
+field of a `&mut` record reads through the reference, and `s.x = v`,
+`s.x += v` and nested writes store back through it.
+
+**Verified** on both backends: `tests/test_dyn_trait_across_files.iris` (with
+the support module `tests/dyn_shapes_module.iris`: a `dyn` record field, a
+local impl, `list<dyn Shape>`, a generic bound) and
+`tests/test_mut_ref_record_fields.iris` (reads, `+=`, a nested write, a push
+through a field, passing the reference on).
+
+**Verified 2026-12-23.** When two brought files declared `Measure`, the
+compiler used the first import for `dyn Measure`. Reversing the imports
+changed which assignments compiled. Both orders now give E0108 and suggest
+`dyn left.Measure` or `dyn right.Measure`. Both backends dispatched the two
+qualified types independently in local bindings and record fields. A local
+trait declaration still takes precedence. These cases cover `dyn` types
+in file imports (`tests/multi_file_mangling.rs`).
+
+## 176. Writes were lost when `&mut x` was passed to a by-value parameter — **FIXED**
+
+Found 2026-12-22. `def set(c: Counter) { c.n = 5 }` called as `set(&mut c)`
+compiles; the callee receives a copy, so `c.n` is unchanged afterwards. The
+reference is read as a value where the parameter is not `&mut`.
+
+A list is shared, so `list_set` through such a parameter is seen by the
+caller, and `projects/ais_sentinel/pilot.iris` relies on that. Refusing the
+call would break it; a warning is the likely fix and has not been written.
+
+**Fixed** 2026-12-23 (`check_mut_ref_args` in `src/lower/typeck.rs`; method
+declarations recorded in `CURRENT_METHOD_ASTS`, `src/lower/mod.rs`): `&mut x`
+passed to a parameter taken by value is error E0101 when the callee assigns
+to that parameter (`c = ..`, `c.n = ..`, `c.n += ..`): "`set` changes `c`, but
+takes it by value: the change is lost". The parameter's declaration is
+labelled when it is in the same file, and the help reads "declare `c` as
+`&mut` so the change reaches the caller, or pass the value without `&mut`".
+Functions, generic functions, and methods of records and traits are checked.
+A callee that only changes what the value shares (`list_push(c.items, ..)`,
+`c.items[0] = ..`) is still accepted, since the caller sees those changes:
+std.ui passes `&mut tree` to by-value `UiTree` parameters, and
+`projects/ais_sentinel/pilot.iris` relies on it too. A first version that
+refused every such call rejected about 80 files of the corpus, std.ui among
+them.
+
+**Verified** with `iris check`: `set(&mut c)` (writes `c.n`),
+`c.bump_by(&mut d)` (a method writing `other.n += ..`) and a generic
+`reset(&mut k, 4)` (`x = v`) are each E0101; `push_item(&mut c)` (a list push
+and an index write) and `push_one(&mut xs)` compile. Diagnostics fixtures
+`mut_ref_to_value_param.iris` and `mut_ref_to_value_method_param.iris`, and
+`ok_mut_ref_shared_list_by_value.iris`, which also runs and gives 8 on both
+backends. A full `iris check` sweep of the corpus rejects no file newly.
+
+**Fixed properly** 2026-12-23 (`src/lower/lost_writes.rs`): the checker records
+what every body does with each parameter as it checks it, and judges the calls
+once all bodies are known, so a change made anywhere down the chain is
+reported: "`relay` passes `c` on to `set`, which changes it, but takes it by
+value". Scopes are followed, so a local of the same name is no longer confused
+with the parameter. Aliases (`val r = &mut c`), closures, methods (the receiver
+included), `dyn Trait` methods, generic functions and named arguments are all
+covered.
+
+**Verified** with `iris check`: 14 programs that lose a write are each E0101
+(direct, through one and two relays, through a `&mut` parameter read as a
+value, an alias, a closure, a method, a receiver, a shadowing local, a named
+argument, an array and a generic), and 9 that must stay accepted compile, among
+them `measure(c)` (a working copy), `with_n(c, 3)` (a record rebuilt and
+returned) and `digits(n)` (a counter). Fixtures
+`mut_ref_relayed_by_value.iris`, `mut_ref_param_read_as_value.iris`,
+`mut_ref_to_value_closure_param.iris` and `ok_mut_ref_relay_shapes.iris`. A
+full `iris check` sweep of the corpus rejects no file newly.
+
+**Verified** 2026-12-23. For a relay that calls a function parameter,
+the checker follows named functions, local aliases and closure literals
+supplied at the call site. If the relay takes a copy, E0101 points to
+`relay(&mut c, set)`. If it borrows `c` correctly but passes a copy to
+`set`, E0101 points to the inner call. The four
+`tests/diagnostics/mut_ref_callback_*.iris` fixtures cover these cases.
+`ok_mut_ref_callbacks.iris` uses the same relay with a reader and a
+working copy, then mutates the original through a borrowed parameter.
+Both backends printed `callback counter 2`.
+
+**Limits.** This check needs a known callback at the call site. It does
+not trace arbitrary runtime choices, multiple levels of callback forwarding,
+or `ffi_call`. See #211 for type errors through `&mut`. A list is shared, so a
+by-value parameter that was lent `&mut xs` can keep the list: both owners then
+see each other's changes. A value whose type implements `Drop` cannot be taken
+this way (E0507).
+
+## 177. A borrowed choice with tag-only variants could not be copied out — **FIXED**
+
+Found 2026-12-22. Reading a payload-free choice (`Phase.Aborted`) out of a
+shared borrow was E0507 "cannot move out of a borrow", although such a value
+is copied. **Fixed:** the borrow checker treats a choice whose variants carry
+no payload as a plain copy.
+
+**Verified** on both backends: `tests/test_borrow_copy_choice_payload.iris`.
+
+**Fixed properly** 2026-12-23: a part taken out of a borrowed value is
+borrowed too, so giving it away is E0507 "cannot move `s` (type `str`) out of
+shared borrow `&s`". Payloads, record fields, tuple elements and list elements
+are covered at any depth, in `when`, `if let` and `while let`.
+
+**Verified** on both backends:
+`tests/diagnostics/payload_moved_out_of_borrow.iris` and
+`ok_payload_cloned_out_of_borrow.iris` (`.clone()`, a copied number and a
+borrowed read all compile). Two corpus programs relied on the old behaviour
+and now say `.clone()`:
+`projects/autonomous_deep_space_probe/supervisor.iris` and
+`projects/terra_pulse/gui.iris`.
+
+## 178. A tag-only choice read out of a container was miscompiled natively — **FIXED**
+
+Found 2026-12-22. A payload-free choice value taken out of a list, map,
+option, result, tuple or record field compared wrong natively: the boxed tag
+was compared as if it were an immediate one. The interpreter was right.
+Separately, the JIT failed on a choice comparison because `iris_enum_eq` was
+not declared for it.
+
+**Fixed:** a choice unboxed from a container goes through
+`iris_enum_from_box`, which turns a boxed tag back into an immediate one, and
+both runtime functions are declared in the runtime header.
+
+**Verified** on both backends: `tests/test_choice_values_in_containers.iris`
+(list index, `list_get`, `for`, `list_pop`, `map_get`, result, option, tuple,
+record field, variant payload, channel).
+
+## 179. Moving a field out and writing it back (`s.f = step(s.f)`) was a move error — **FIXED**
+
+Found 2026-12-22. `s.f = step(s.f)` moves `s.f` and then writes it; the write
+rebuilt the record by reading every field, including the moved one, so it was
+E0382. **Fixed:** a write is refused only when a place containing it was
+moved, and rebuilding the record reads only the fields it keeps.
+
+**Verified** on both backends: `tests/test_field_move_reinit.iris`.
+
+**Fixed properly** 2026-12-23: an assignment to a part records a write of
+exactly that part (`begin_part_write`), and the records it rebuilds on the way
+up record nothing, so the other fields are carried over rather than read.
+`val k = o.inner.xs` followed by `o.inner.tag = "z"`, `o.k = 5` and
+`o.pair.1 = 6` all compile and run.
+
+**Verified** on both backends: `tests/test_part_writes_after_move.iris`
+(5 asserts, three levels deep).
+
+## 180. `list(a, b)` of different records was not a `list<dyn Trait>` — **FIXED**
+
+Found 2026-12-22. `val shapes: list<dyn Shape> = list(Sq { .. }, Rect { .. })`
+was rejected with the checker on. With it off, native code crashed with an
+access violation and the interpreter failed with "DynCall on non-trait-object".
+
+**Fixed:** the expected `list<dyn Trait>` (from an annotation, a `return`, a
+function's last expression or an outer list) reaches the `list(...)` call,
+and each element is made a trait object.
+
+**Verified** on both backends: `tests/test_dyn_list_literals.iris`. Fixtures:
+`dyn_list_literal_missing_impl.iris` (E0108: an element whose type does not
+implement the trait) and `mixed_list_without_dyn.iris` (E0202: mixed records
+with no `dyn` expected).
+
+## 181. `1e3` was not a number, and doc comments broke impls, fields and variants — **FIXED**
+
+Found 2026-12-22.
+
+- **Exponent literals:** `1e3` and `1e-12` (no fraction) were not read as
+  float literals. **Fixed:** an exponent makes a float literal.
+  **Verified** on both backends: `tests/test_exponent_literals.iris`; the lexer
+  unit test `lex_exponent_without_fraction`; the editor grammar matches them.
+- **Doc comments:** `///` before a method in an `impl` or `trait`, before a
+  record field or before a choice variant was a parse error. **Fixed:** they
+  are attached to methods and skipped before fields and variants. **Tested:**
+  the parser unit test `parse_doc_comments_on_fields_and_variants`; the
+  formatter keeps them.
+
+## 182. `.clone()` in a brought file broke name resolution — **FIXED**
+
+Found 2026-12-22. After `.clone()` of a choice in a brought file, a bare
+`Op` in another file resolved to the generated `__iris_clone__...__Op`
+helper, which won the longest-suffix match. The earlier binary failed too.
+**Fixed:** generated `__iris_` names are never candidates for a name the
+program wrote.
+
+**Verified** on both backends: `tests/test_clone_across_brings.iris` (with
+`clone_ops_defs.iris` and `clone_ops_mid.iris`).
+
+## 183. Record field defaults were not type-checked — **FIXED**
+
+Found 2026-12-22. `record P { x: f64 = 0 }` compiled to invalid LLVM
+("integer/byte constant must have integer/byte type"), and an empty `list()`
+default had no element type. **Fixed:** each default is checked against its
+field's type. `x: f64 = 0` is now E0202; `xs: list<i64> = list()` takes its
+element type from the field.
+
+**Verified** on both backends: `tests/test_field_default_types.iris`; fixture
+`field_default_int_for_float.iris` (E0202).
+
+**Fixed properly** 2026-12-23: a generic record's defaults are checked against
+the declared field types with its type parameters in scope. Before,
+`record Box[T] { item: T, n: i64 = "x" }` compiled and `b.n` printed the
+text's address natively (`2041000820672`) and `x` interpreted; it is now
+E0202 "this field is `i64`, but the value is `str`"
+(`tests/diagnostics/generic_record_default_type.iris`), while a default that
+uses the parameter (`xs: list<T> = list()`) still compiles and runs on both
+backends.
+
+## 184. A choice whose payloads are types from a brought file was rejected — **FIXED**
+
+Found 2026-12-22. With `choice Op { Un(Kind, i64) }` and `Kind` from a
+brought file, `Op.Un(Kind.Neg, 0)` was rejected: "this argument is `Kind`,
+but the parameter is `Kind`". The payload kept the name as written while the
+brought type is registered as `defs__Kind`. **Fixed:** payload types are
+resolved the way record field types are.
+
+**Verified** on both backends: `tests/test_choice_payload_across_files.iris`
+(with `choice_payload_defs.iris`: records, copy records, lists and options of
+brought types as payloads); a `diagnostic_quality.rs` test checks that a
+payload of the wrong brought type is still E0110.
+
+## 185. Every type of one brought file was accepted as every other — **FIXED**
+
+Found 2026-12-22 while fixing #184. Two names that share a module prefix
+(`defs__Kind`, `defs__Other`) were treated as one type, so
+`val k: Kind = Other.One` across files compiled. **Fixed:** two names are
+loosely equal only when they are the same generic record or instances of it.
+
+**Verified:** the `diagnostic_quality.rs` test from #184 gives E0110 naming
+both types; the check sweep over every `.iris` file accepted no new program
+and rejected none it accepted before.
+
+## 186. A value bound by a pattern in a loop and moved was "already moved" on the next pass — **FIXED**
+
+Found 2026-12-22. In a loop, `when check(i) { err(c) => list_push(out, c), .. }`
+was E0382: the move of the last pass's `c` was carried round the loop to the
+next pass's `c`. **Fixed:** a pattern binding of a fresh value starts a new
+value on every pass. A binding taken out of a named value
+(`if let some(c) = maybe`) still aliases it, and its moves still carry over.
+
+**Verified** on both backends: `tests/test_loop_pattern_moves.iris` (`when`
+over a result and `if let` over an option, in `for` and `while` loops).
+
+## 187. `continue` in a `for ... in` loop never advanced; a labelled tuple loop was E0123 — **FIXED**
+
+Found 2026-12-22: a headless test of `projects/jit_superoptimizer` timed out.
+
+Measured before the fix:
+
+- **`continue` in a foreach:** `for x in xs { if .. { continue } .. }` went
+  back to the same element forever, on both backends. Range loops were right.
+- **Tuple loops:** in `for (a, b) in pairs`, `continue` skipped the index
+  increment the same way, and `continue outer` / `break outer` naming the
+  loop were E0123 "no loop labelled".
+
+**Fixed:** `continue` in a foreach advances the index, and the tuple-pattern
+loop increments its index before the body and keeps its label.
+
+**Verified** on native, the interpreter and the JIT:
+`tests/test_foreach_continue.iris` (nested loops, labelled `continue outer`,
+bytes of a `str`, records, `continue` then `break`, tuple loops with labelled
+`continue` and `break`). The earlier binary times out on it; an assert
+changed to a wrong value fails on both backends.
+
+## 188. Line charts ignored their x values and had no y scale — **FIXED**
+
+Found 2026-12-22 in the superoptimizer's cost chart. `ChartSeries.xs` was
+ignored: points were spaced evenly whatever their x, so uneven steps were
+drawn as even ones. The plot showed no values, so it could not be read.
+
+**Fixed** in `std.ui_layout`: points are placed by `xs` when it has one value
+per point and its values are not all equal (otherwise evenly, as before), and
+a chart that is not a sparkline labels its top and bottom with the series'
+maximum and minimum.
+
+**Verified:** `tests/ui_chart_points.rs` runs the placement function on both
+backends for uneven, unordered, missing and single-point x values; with the
+`xs` branch disabled it fails. `tests/test_std_ui_core.iris`,
+`test_std_ui_host.iris` and `test_std_ui_components.iris` pass on both
+backends.
+
+**Limits:** the y labels are the series' minimum and maximum, not a
+gridded axis; there are no x-axis labels.
+
+## 189. Nested patterns inside payloads — **FIXED**
+
+On 2026-12-22, payload patterns accepted only a name or `_`. The first
+change replaced a generic "expected `)`" error with a suggestion to use
+a guard.
+
+**Verified 2026-12-23.** `tests/test_nested_patterns.iris` passes on both
+backends, including `Op.Bin(Kind.Add, a, b)`, `ok(some(7))`, nested records
+and lists, and fallthrough after a false guard. For a missing case inside
+`some(...)`, E0210 highlights the nested pattern `Op.Leaf(x)` and names
+the uncovered variant `Op.Text`. The diagnostic fixture is
+`tests/diagnostics/nested_pattern_missing_case.iris`.
+
+## 190. The checker gave a method's copied `self` the type `self` — **FIXED**
+
+Found 2026-12-22 in `projects/mission_intelligence`. In
+`impl Rng { def gauss(self) -> f64 { .. self.next() .. } }`, the checker typed
+`self` as a type named `self`, so a value computed from it was rejected as
+the wrong type for the method's result. **Fixed:** in an impl,
+`self`, `&self` and `&mut self` take the impl's type before the method is
+checked (blanket generic impls are left as they were).
+
+**Verified:** the reduced program runs on both backends (the earlier binary
+rejected it); the check sweep over every `.iris` file rejected nothing new.
+
+## 191. `&Kind.Variant` of a payload-free variant was "cannot find `Kind`" — **FIXED**
+
+Found 2026-12-22. `cost(&Action.Charge)` was E0100 "cannot find `Action` in
+this scope", with the checker on and off and in the earlier binary;
+`&Action.Observe(5)` worked. The borrow looked for a variable named `Action`.
+**Fixed:** a path whose first name is not a local (`Kind.Variant`,
+`module.CONST`, a constant) is borrowed as a value.
+
+**Verified** on both backends: `tests/test_mut_borrow_places.iris`
+(`borrowed_variants`: variants with and without payloads, a constant).
+
+## 192. `for x in [1, 2, 3]` did not compile — **FIXED**
+
+Found 2026-12-22. A `for` over an array literal or a `[T; N]` value was E0207
+"nothing in the program determines the type of this `for`'s loop variable",
+in this and the earlier binary, even for `[1, 4]`. Loop lowering handled
+lists and `str` only. **Fixed:** a fixed array is iterated as a list of its
+elements.
+
+**Verified** on both backends: `tests/test_mut_borrow_places.iris`
+(`arrays_in_for`: integers, strings, records, choices).
+
+**Limits:** the loop copies the array into a list once, before it starts.
+
+## 193. `f(&mut h.n)` left `h.n` unchanged — **FIXED**
+
+Found 2026-12-22. Lending a part of a variable lent a copy:
+
+- `bump(&mut h.n)`, `bump(&mut h.inner.v)`, `bump(&mut t.0)`,
+  `bump(&mut xs[0])` (array) and `bump(&mut ys[1])` (list) all left the place
+  unchanged, silently, on both backends and in the earlier binary.
+  `bump(&mut x)` of a whole variable was right.
+
+**Fixed:** the cell lent to the callee is copied back into the place when
+the call returns, as the assignment `place = value` the program could have
+written. A loop that lends a part of a variable carries that variable.
+
+**Verified** on native (with the leak check), the interpreter and the JIT:
+`tests/test_mut_borrow_places.iris` (`lent_fields`, `lent_elements`: str and
+integer fields, nested fields, tuple elements, array and list elements, a
+nested array, a swap of two fields, lending inside `while`, `for`, `if` and a
+`when` arm). The earlier binary rejects or miscomputes it; an assert changed
+to a wrong value fails on both backends.
+
+**Limits** (each refused with a message, never silent):
+
+- **Copy, not alias:** the callee changes its own cell; the place changes
+  when the call returns. Only a callee that could reach the same place another
+  way would see the difference, which the borrow checker refuses for locals.
+- **A field of an element**, `&mut rows[i].n`, and **an index with effects**,
+  `&mut xs[next()]`, were E0128 here; both work since #213.
+- **A reference kept:** `val r = &mut h.n` is E0128; only an argument of a
+  call is copied back. A whole variable (`val q = &mut x`) still works.
+- **Two fields in nested calls:** `add(&mut e.n, add(&mut e.hits, 5))` is
+  refused with E0382; written as two statements it works.
+- **A by-value parameter:** passing `&mut p.f` where the parameter is not
+  `&mut` copies nothing back; when the callee changes it, that is E0101
+  (#176).
+
+## 194. Calling a `self: &mut T` method crashed — **FIXED**
+
+Found 2026-12-22. `c.tick()` with `def tick(self: &mut Counter)` passed the
+record where the method expected a reference: natively an access violation,
+interpreted "CellLoad on non-mut-cell". The binary from the start of the day
+refused the method body with E0124 instead (fields through `&mut` were added
+by #175); no test or project used such a method.
+
+**Fixed:** the receiver of a `self: &mut T` method is lent as `&mut c` would
+be: a variable is kept in a cell, a part of a variable is copied back as in
+#193, `self` inside another `&mut self` method is passed on, and a temporary
+(`fresh().tick()`) gets a cell of its own whose changes are dropped.
+
+**Verified** on native (with the leak check), the interpreter and the JIT:
+`tests/test_mut_borrow_places.iris` (`mut_self_methods`: a variable, a method
+calling another on `self`, a loop, a tuple element, a list element, a
+temporary).
+
+**Limits:** which methods take `self: &mut` is decided by method name across
+the program. A receiver of another type's method with the same name is also
+kept in a cell, which is correct but slightly slower.
+
+## 195. A `when` or `if` with a `unit` call in one arm and `{}` in another did not build natively — **FIXED**
+
+Found 2026-12-22. `when op { Op.Inc => note(), Op.Skip => {} }` and
+`if c { note() } else { }`, where `note` returns `unit`, failed the native
+build with invalid LLVM ("integer/byte constant must have integer/byte type")
+in this and the earlier binary. The interpreter ran them. A call to a `unit`
+function gave a `unit` value and an empty arm gave the `0` that stands for
+unit; the join mixed the two. **Fixed:** at a join where the arms are only
+these two kinds, every arm passes the `0`.
+
+**Verified** on both backends: `tests/test_mut_borrow_places.iris`
+(`unit_arms`) and probes covering choice, option, result and integer `when`
+and both orders of `if`/`else`.
+
+## 196. `iris fmt` gave a different result when run a second time — **FIXED**
+
+Found 2026-12-22 while formatting the new projects. `iris fmt --check` still
+reported changes straight after `iris fmt`, in three shapes:
+
+- A `when` arm with a short pattern and a long body: the first run split
+  `err(v)` over three lines and the second joined it again. `handle` arms
+  have the same shape.
+- A short type before a long initializer: `val fixed: list<SimEmitter> =
+  list(...)` became `list<` / `SimEmitter` / `>`, then whole again
+  (`projects/rf_emitter_tracker/sim.iris`).
+- A `//` comment after `|` in an or-pattern moved to the end of the arm. The
+  first run also split the pattern and the second joined it.
+
+**Cause:** the printer measures what follows a group on its line as if every
+later group stayed flat. So a long arm body or initializer broke the short
+group before it; once the body was broken, the next run measured less and
+kept the short group whole. The standard rule (Prettier's) measures only up
+to a later group's first possible break. Applying it to every group regressed
+another layout: a long function signature broke `option<T>` instead of its
+parameters.
+
+**Fixed** for the shapes that broke:
+- An arm's pattern and guard, and a type's generic arguments, stay on one
+  line when they take at most half the line width and hold no comment.
+- A comment after `|` keeps its place, and the next alternative starts a new
+  line.
+
+**Verified:**
+- Unit tests for each shape are in `src/formatter/mod.rs`.
+- The corpus idempotence test now also covers `projects/` and `benchmarks/`
+  (796 files across the repo). With the fix disabled, it fails on
+  `rf_emitter_tracker/sim.iris` and `jit_superoptimizer/rewrite.iris`.
+- Formatting changed no program's behaviour in this check: after formatting,
+  `mission_intelligence` and `jit_superoptimizer` pass their selftests on both
+  backends and their app tests, and their snapshots are byte-identical to the
+  ones from before formatting.
+
+**Limit:** a pattern or type wider than half the line, or one holding a
+comment, is still laid out by the old rule, so the first shape can recur for
+those. None of the 796 files has one.
+
+## 197. A spawned worker answering requests in rounds deadlocked natively — **FIXED**
+
+Found 2026-12-22 while building `projects/continuous_background_learning`.
+The program was a `spawn`ed worker that receives a request and sends an
+answer, more than once, with the spawning thread waiting for each answer.
+Natively it hung (E0302, no result after the timeout) in this binary and in
+the release binary from before this session. The interpreter ran it. One
+round trip worked, and so did two requests sent before the first answer was
+read.
+
+**Cause:** `spawn` queues a job for a fixed pool of worker threads. A thread
+waiting in `recv` "helped" by running a queued job itself, to stop nested
+waits from using up the pool. The spawning thread reached `recv` before any
+worker had taken the job, so it ran the worker inline. The worker then waited
+for the next request, which only the spawning thread could send.
+
+**Fixed** in `src/runtime/iris_runtime.c`:
+- A thread about to wait no longer runs a queued job. When queued jobs
+  outnumber the idle workers, it starts one more worker instead.
+- Running a job inline is left only as the fallback once the pool reaches 256
+  workers.
+- The prebuilt runtime objects were regenerated.
+
+**Verified:**
+- `tests/test_spawn_request_response.iris` covers straight-line rounds, a
+  worker loop exchanging records, and two workers relayed through main. It
+  passes natively with `IRIS_LEAK_CHECK=1` and on the interpreter, and a
+  wrong assert fails on both.
+- A chain of 100 nested spawns, each waiting on the next, still completes.
+  So does a chain of 400, past the cap, as it did before the fix.
+- These suites pass: `async_await`, `channels_channel_send_recv_and_spawn`,
+  `spawn_capture_regression`, `stdlib_async_task_group`, `test_select`,
+  `memory_leaks`, `native_sandbox_limits` and `ui_pool_runtime_stability`.
+  So do the 15 `.iris` concurrency tests run natively.
+
+**Limits:**
+- Workers started this way are not stopped, so a program that once had 200
+  jobs waiting keeps 200 threads.
+- `task_group_join` still runs queued jobs while it waits. A job that needs
+  the joining thread to continue first can still deadlock there; no test
+  covers that case.
+
+## 198. The interpreter called a failed `unwrap_err` an unsupported feature — **FIXED**
+
+Found 2026-12-23 while checking a mutant of
+`projects/continuous_background_learning/selftest.iris`. Calling
+`unwrap_err` on an `ok` stops the program on both backends with exit code
+101, but the reports differed:
+- natively: `error[E0406]: program panicked: unwrap_err called on ok`;
+- interpreted: `error[E0405]: not yet supported — result_unwrap_err called on ok`.
+
+The interpreter's version presented a program error as a missing feature.
+
+**Fixed** in `src/interp/mod.rs`: the interpreter now raises a panic with the
+native message. The other interpreter errors marked "not supported" were
+checked; none of them is a program error.
+
+**Verified:** `tests/runtime_errors/unwrap_err_on_ok.iris` and
+`unwrap_on_err.iris` are new. `tests/runtime_errors.rs` requires the same
+code, message and position from both backends, and passes with them. Before
+the fix, the first fixture gave E0405 on the interpreter and E0406 natively.
+
+**Fixed properly** 2026-12-23: both backends now say
+`unwrap_err called on ok: 7`, as `unwrap` on an `err` already showed the
+error.
+
+## 199. A function named like a builtin took over that builtin inside every brought module — **FIXED**
+
+Found 2026-12-23 while writing `projects/artificial_life_ecosystem`, whose
+`world.iris` defines `split` (a creature splitting in two). Its view brings
+`std.ui_studio`, whose own modules call the builtin `split(text, sep)`, and
+the program stopped compiling. Since #15 a program's own function wins over
+a builtin of the same name, but the compiler applied that everywhere,
+including inside brought modules, the standard library's among them. Two
+results, measured with the binary from before this session:
+- with a different signature, any program that brought such a module failed with an error inside it: a program defining `split(a, b, c)` and bringing std.json gets E0110 at `<stdlib>/json.iris:104`;
+- with the builtin's own signature, the module silently called the program's function: with `def to_upper(s: str) -> str { "#" }` in the program, std.string's `capitalize("meadow")` returned `"#eadow"`.
+
+**Fixed** in the three places a bare name is resolved: the checker
+(`src/lower/typeck.rs`), the HIR builder (`src/hir/build.rs`) and lowering
+(`src/lower/mod.rs`, `calls.rs`). Inside a brought module a builtin's name
+now means the builtin, unless the module itself or a module it brings
+defines that name. Each module's own brings are recorded when it is merged
+(`AstModule::module_brings`, `record_module_brings` in `src/compiler.rs`
+and `src/lib.rs`). Code lifted out of a module's function (closures,
+closures inside closures, `par for` bodies, and in the same way handlers
+and `spawn` bodies) counts as that function's module. The program's own
+file is unchanged: its definitions still win there (#15).
+
+**Verified:**
+- `tests/test_builtin_name_in_module.iris` (new) defines `split`, `len` and `to_upper` and brings std.json and std.string. It passes natively (with `IRIS_LEAK_CHECK=1`) and on the interpreter. The binary from before the fix rejects it with E0110.
+- Two new tests in `tests/module_system_file_brings_stdlib_brings_visibility_transitive_circular.rs`:
+  - a module that defines `split` is seen by a module that brings it, and not by one that does not;
+  - a program's `split` is not seen by a module's closure, nested closure or `par for` body, while the program's own closure still sees it.
+- **Mutants:**
+  - with the new check disabled, the first test fails and the corpus file gives E0110;
+  - with closures not attributed to their module, the second test fails at all three call sites.
+- `iris check` over every `.iris` file in the repository (756 files) rejects no file that it accepted before. `typeck_agreement`, `diagnostic_quality`, `module_system`, `multi_module_interactions`, `runtime_errors`, `stdlib` (89) and three other stdlib suites pass.
+
+**Limits:**
+- Only builtin names are scoped this way. A module still sees every other function of the program by its bare name, as before.
+- Inline `mod` blocks are not recorded, so code inside them should resolve builtin names as it did before the fix. This comes from reading the code; it was not run.
+
+**Verified 2026-12-23.** On both backends, the handler and worker in
+`tests/fixtures/module_effects.iris` used the builtins despite the importing
+program's definitions. The handler returned `"ABC"` and the worker counted
+three fields (`tests/test_builtin_name_in_module.iris`).
+
+That check exposed an extra native retain of a string returned by an IRIS
+handler. The caller now takes ownership of the handler's result directly.
+In `tests/memory_leaks.rs`, `handler_results_transfer_one_owned_reference`
+exercises plain returns, resumed values and returned arguments. Before the
+fix, 48 allocations remained live after 16 iterations. The native leak check
+now reports 96 allocations, 96 frees and zero retained bytes.
+
+## 200. Storing a choice parameter into a list with `list_set` crashed native code — **FIXED**
+
+Found 2026-12-23 while writing `projects/search_rescue_drone`. Its area
+builder stores a `Terrain` parameter into a list of cells in a loop. Native
+code stopped with an access violation (exit `0xC0000005`); the interpreter
+ran it correctly.
+
+A choice value without a payload is an immediate tag in native code: a
+small number passed where a pointer would be. `iris_list_set` in
+`src/runtime/iris_runtime.c` began by reading the stored value's `tag`, and
+reading a tag from such a value faults. A function short enough to be
+inlined took another path, so two stores in a function worked and three did
+not.
+
+**Fixed:** `iris_list_set` checks for an immediate tag before reading one,
+and stores such a value as it is, as `iris_list_push` already did. The
+prebuilt runtime objects were regenerated (`sources.hash` `f05a38765e805cbd`).
+
+**Verified:** `tests/test_choice_param_into_list.iris` (new) stores choice
+values into lists in plain and nested loops and overwrites stored ones. It
+passes natively (with `IRIS_LEAK_CHECK=1`) and on the interpreter. The
+binary from before this session crashes on it, and so does this build with
+only the check removed. `list_insert`, `list_push` and `map_set` were run
+natively with a choice parameter in the same way and work.
+
+**Limits:** the other runtime functions were searched for the same unguarded
+read only by its text (`->tag == val->tag`); the two other matches handle
+integer-only maps and atomics, which never hold a choice value.
+
+## 201. Options and results did not compare by value — **FIXED**
+
+Found 2026-12-23 while checking #200: `map_get(m, k) == some(Mark.Nought)`
+stopped the interpreter with `E0404: unsupported binop CmpEq on OptionVal`.
+Measured with one program on both backends:
+- the interpreter rejected every `==` and `!=` between two options or two results;
+- native code compared options by value, but results by address: `ok(1) == ok(1)` was **false**;
+- `==` on a record with a `result` field failed to compile natively (E0300).
+
+**Fixed:** the runtime has `iris_result_eq` (same side and equal value, as
+`iris_option_eq`), native code calls it for results and for result fields of
+records, and the interpreter compares options and results by value
+(`src/interp/mod.rs`, `src/codegen/llvm_ir.rs`, `llvm_runtime_decls.rs`).
+
+**Verified:** `tests/test_option_result_equality.iris` (new) compares options
+of numbers, strings and choices, results on both sides, and records holding
+both. It passes natively (with `IRIS_LEAK_CHECK=1`) and on the interpreter,
+with the same output. With the three fixes removed, the native run fails its
+`ok1 == ok1b` assert and the interpreter stops with E0404.
+
+**Verified 2026-12-23.** The same test now compares lists and maps containing
+options and results on both backends. It checks equal values built separately,
+different map insertion orders, changed payloads and changed variants.
+`tests/test_derived_text_and_equality.iris` also passed on both backends,
+including equality and inequality of tuples.
+
+## 202. A line starting with `(` after a field access became a method call — **FIXED**
+
+Found 2026-12-23 while writing `projects/autonomous_organism`: `x = r.action`
+followed by a line `(7, 2)` was parsed as the method call `r.action(7, 2)`,
+which then stopped the compiler with `E0900: internal compiler error: no
+signature registered for Step__action`. Measured with four small programs:
+`x = r.f`, `val y = r.f` and `x += r.f` followed by a `(` line all failed. After
+a plain name (`x = y`), a `(` that starts a line already began a new expression
+(the statement-separator rule of 2026-10-20).
+
+**Fixed:** `parse_postfix_dot` (`src/parser/parse.rs`) applies the same rule
+after `.name`: a `(` at the start of a line begins a new expression.
+
+**Verified:** the unit test `line_start_paren_after_field_access_is_a_new_expression`
+checks that the assigned value is a field access and the next line a tuple, and
+that `r` then `.scaled(2)` on the next line is still a method call.
+`tests/test_paren_line_after_field.iris` (new) covers a tuple after a field
+assignment, a compound assignment in an `if` branch and a `val` binding, and
+checks that a same-line method call, a method chain split across lines and
+`Phase.Found(7)` still work. It passes natively (with `IRIS_LEAK_CHECK=1`) and
+on the interpreter, with the same output. The binary from before the fix
+rejects it.
+
+**Limits:** a call whose `(` is put on the next line, `r.method` and then
+`(args)`, is now a field access followed by a tuple, as it already was after a
+plain name.
+
+## 203. `std.ais` model variances went negative, and the autopilot quietly took action 0 — **FIXED**
+
+Found 2026-12-23 while tuning `projects/autonomous_organism`, whose autopilot
+sometimes rested while overheating. `linear_model_update` (recursive least
+squares with forgetting) let rounding make the covariance matrix P
+asymmetric. `linear_model_variance` then returned negative values, so the
+exploration term `sqrt(variance)` was NaN, every score in `viability_choose`
+was NaN, no action was chosen (-1), and `autopilot_step` took action 0.
+Measured on the organism (the learner, seeds 1 to 20, before its energy
+weight was tuned): 3998 negative variances and 319 hours with no action
+chosen; 0 of 20 alive, mean life 755 hours. With the fix: 0 and 0; 1 of 20
+alive, mean life 1057 hours.
+
+**Fixed** (`src/stdlib/ais.iris`): after each update P is replaced by the
+mean of itself and its transpose, and `linear_model_variance` returns 0 for
+whatever rounding leaves below 0.
+
+**Verified:** `tests/test_ais_model_variance.iris` (new) makes 1500 updates
+with forgetting 0.95 on a 3-variable, 5-action plant. It asserts that no
+variance is negative, that P stays exactly symmetric, that an action is chosen
+at every step, and that a prediction lands within 0.05. It passes natively
+(with `IRIS_LEAK_CHECK=1`) and on the interpreter, with the same output. With
+the old module swapped in and rebuilt, it counts 2802 negative variances,
+83670 asymmetric entries and 69 steps without an action, and fails. All 12
+`tests/test_ais_*.iris` pass on both backends with the same output.
+
+**Limits:** symmetrising does not keep P positive definite in general, and a
+variance clamped to 0 hides an indefinite P rather than repairing it.
+
+**The silent fallback is fixed** 2026-12-23: when no action can be chosen,
+`autopilot_step`'s `reason` starts "undecided: " and names why (there are no
+actions, no action is permitted, or no predicted outcome is a number), and the
+runtime's state is "undecided" rather than "active" or "protecting".
+`safety_resolve` tells no proposal (`-1`) from a refused one: the verdict's
+rule is then "undecided", and the audit line reads "no action was chosen, took
+0" instead of "forbade -1". **Verified** on both backends:
+`tests/test_ais_undecided.iris`.
+
+## 204. A `unit` function ending in a plain value compiled again — **FIXED**
+
+Found 2026-12-23 by the full `cargo test` run:
+`parse_lower::test_parse_error_on_missing_return_type` failed because
+`def no_ret(x: f32) { x }` compiled. The fix for #162 dropped the last value
+of every function declared `unit`. #162 listed this as a limit ("`def f() ->
+unit { 5 }` also compiles now") but did not check the existing tests, one of
+which requires the error. The 2026-12-19 binary rejects it with E0202
+"`no_ret` returns `unit`, but this value is `f32`".
+
+**Fixed** (`src/lower/generics.rs`): the last value of a `unit` function is
+dropped only when it runs for its effect or is itself `unit`. An expression
+runs for its effect when it is a call, method call, macro, `raise`, `await`,
+`()` or `f()?`, or an `if`, `when`, block or `try`/`catch` whose every
+branch ends that way or with no value. Any other value is returned, and
+E0202 reports it as before #162.
+
+**Verified** on both backends: `def no_ret(x: f32) { x }` and
+`def no_ret(x: i64) { x }` are E0202 again (`--emit ir`, `run`, `iris check`
+and `IRIS_FORCE_INTERP=1`). `tests/test_unit_tail_expression.iris` (#162's
+calls, `assert`, an `if` of calls and an implied `unit`) still passes,
+natively under `IRIS_LEAK_CHECK=1` and on the interpreter. `iris check` of
+all 764 `.iris` files rejects no file the previous sweep accepted.
+`parse_lower` passes 15 of 15, and the 2026-12-23 run of the related
+suites (the corpus, `typeck_agreement`, `diagnostic_quality`,
+`memory_leaks`, the catalog programs and 499 library unit tests) passed.
+
+**Fixed properly** 2026-12-23: a function that returns nothing and ends with a
+call of one of the program's own functions that gives a value back is E0202
+"`f` returns nothing, so the `i64` that `compute` gives back is lost", with the
+fix "end the line with `;` to call it for its effect". Judged on the checker's
+types, so `println(..)` and `assert(..)` are unaffected, and each branch of an
+`if` or `when` is judged on its own.
+
+**Verified** on both backends: `tests/diagnostics/unit_tail_value_lost.iris`
+and `ok_unit_tail_for_effect.iris`. One corpus file ended a `unit` function
+with a call whose value it dropped (`tests/test_drop_discarded_values.iris`),
+and now says `;`.
+
+## 205. `&mut r` of a `&mut T` binding gave a `&mut T`, so `**pp = 99` was refused — **FIXED**
+
+Found 2026-12-23 by the full `cargo test` run:
+`deref_writeback::deref_writeback_locals_branches_loops_and_projections_parity`
+failed. `val pp: &mut &mut i64 = &mut p1` followed by `**pp = 99` was E0128
+"cannot assign through `*expr` of type `i64`" on both backends, and passing
+`&mut p1` to a parameter `&mut &mut i64` was E0101 "expected `&mut &mut
+i64`, found `&mut i64`". The 2026-12-19 binary runs both and prints `99`.
+The cause was the fix for #194. So that `self.other()` inside a
+`self: &mut T` method passes `self` on, a binding that is already `&mut T`
+was no longer kept in a cell, and that applied to `&mut name` as well as to
+method receivers. `&mut p1` then lent `p1`'s target instead of `p1`. The same
+change made `g(&mut x)` compile, with `x: &mut i64` and `g` taking `&mut i64`,
+where the 2026-12-19 binary gives E0101 "expected `&mut i64`, found `&mut
+&mut i64`".
+
+**Fixed** (`src/lower/rebound.rs`, `src/lower/mod.rs`): lowering records the
+two kinds of lending apart. A variable lent by `&mut name` is kept in a cell
+whatever its type. One lent only as the receiver of a `self: &mut T` method
+is kept in a cell unless it is already a `&mut T`, which is passed on (#194).
+
+**Verified** on both backends: `**pp = 99`, `val q: &mut i64 = *pp; *q = 99`,
+and a function taking `&mut &mut i64` that writes `**pp` each print `99`.
+`g(&mut x)` above is E0101 again, as in the 2026-12-19 binary.
+`tests/test_mut_borrow_places.iris` (#194's receivers: a variable, a method
+calling another on `self`, a loop, a tuple element, a list element, a
+temporary) still passes, natively under `IRIS_LEAK_CHECK=1` and on the
+interpreter. The `iris check` sweep above found no newly rejected file.
+`deref_writeback` passes 8 of 8, and the borrow, ownership and mutable
+binding suites pass.
+
+**Limits:** `g(&mut x)` with `x: &mut i64` is an error, not an implicit
+reborrow: pass `x`.
+
+## 206. A record's method lost to a free function of the same name — **FIXED**
+
+Found 2026-12-23 while testing #163. With `impl Maker { def make(self: &Maker,
+k: i64) -> i64 .. }` and a free `def make(id: i64)`, `m.make(5)` called the free
+function with `m` as `id`: E0109 "`make` takes 1 argument but 2 were given" on
+both backends, and in the 2026-12-19 binary. Lowering tried an extension
+method (a free function whose first parameter takes the receiver) before the
+receiver's own methods.
+
+**Fixed** (`receiver_has_own_method` in `src/lower/mod.rs`, used there and in
+`src/lower/calls.rs`): a free function is tried as an extension method only
+when the receiver has no method of that name, its own or a trait's (for a
+record, a `dyn Trait`, or a `&mut` of either).
+
+**Verified** on both backends, natively under `IRIS_LEAK_CHECK=1`:
+`tests/test_method_beats_free_function.iris`. Inherent and trait methods win
+over free functions of the same names, through `dyn` too, while `21.scale()`
+and `"abcd".area()` still reach the free functions as extension methods. The
+2026-12-19 binary fails it with the E0109 above.
+`tests/test_extension_methods.iris` passes on both backends.
+
+## 207. An error inside an f-string pointed at line 1 — **FIXED**
+
+Found 2026-12-23. An error in an interpolated expression (`f"name is {name}"`
+after `name` was moved) was reported at 1:1, and so was a wrong type
+ascription `{x:Str}`, whose suggested fix ("use `str`") would have edited
+line 1. Each expression was parsed from the f-string's text with no position
+in the file.
+
+**Fixed** (`src/parser/lexer.rs`, `src/parser/parse.rs`): the lexer keeps an
+f-string's escapes as written, so the parser knows where each `{..}` sits in
+the file; each expression and type ascription is parsed at that offset, and
+the escapes are decoded afterwards in the text and in the expressions.
+
+**Verified:** E0382 is reported at the `name` inside the braces (diagnostics
+fixture `fstring_moved_value_span.iris`, 9:24), and the ascription error at
+the ascription, with a suggestion that edits it. A program with escapes in
+the text and in expressions (`join(xs, \", \")`), multi-byte characters, a
+multi-line f-string and an empty one prints the same natively and
+interpreted as the 2026-12-19 binary does natively; the 2026-12-19
+interpreter failed on it ("str_join: expected list<str>").
+
+**Limits:** the f-string token keeps its shape, and the editor's language
+server (`src/lsp.rs`) was neither changed nor run against this.
+
+## 208. Array literals where trait objects or lists were expected — **FIXED**
+
+Found 2026-12-23 while writing the test for #206. With `trait Shape`
+implemented by `Square` and `Circle`, measured on both backends:
+
+- `val shapes: list<dyn Shape> = [Square { side: 3 }]` was an array
+  `[Square; 1]`: `list_len` and `list_push` refused it (E0202), and
+  `list_get(shapes, 0).area()` was E0117 "`i64` has no method `area`". The
+  2026-12-19 binary accepted the binding and `list_len`, and crashed (access
+  violation) when the value was pushed to or passed as a `list<dyn Shape>`.
+  The refusal came from #168, which converts an array to a list only for the
+  same element type.
+- A mixed literal, `[Square {..}, Circle {..}]`, was E0202 "this element is
+  `Circle`, but the others are `Square`" wherever a `list<dyn Shape>` was
+  expected (2026-12-19 too).
+- `[[1], [2, 3]]` as a `list<list<i64>>` was E0202, the inner lengths
+  differing (2026-12-19 too).
+- An array literal ending a function declared `-> list<i64>` was E0202
+  "`nums` returns `list<i64>`, but this value is `[i64; 3]`" (2026-12-19 too).
+- A record method's arguments were not converted. An array for a
+  `list<i64>` parameter was E0202, and the 2026-12-19 binary crashed natively.
+  A record for a `dyn Shape` parameter failed natively ("dynamic call to
+  `area` on a value that is not a trait object") and interpreted (E0404), in
+  both binaries.
+- `some([1, 2])` for an `option<list<i64>>`, `(1, [2, 3])` for an
+  `(i64, list<i64>)` and `send(ch, [4, 5])` on a `chan<list<i64>>` kept the
+  array, so `push` on the value taken out was E0202. `typeck_agreement` counted
+  these three places in `tests/test_array_list_values.iris` as disagreements
+  between the checker and lowering, under its 99.9% bar.
+
+**Fixed** (`src/lower/typeck.rs`, `src/lower/mod.rs`, `src/lower/thir_expr.rs`,
+`src/lower/calls.rs`, `src/lower/generics.rs`): the checker records, by the
+literal's span, what the program asks of an array literal: an annotation, a
+record field, a function's or a method's parameter, a returned value, a
+block's last line, a pushed or sent value, and the inside of `some`, `ok`,
+`err` and tuples. Where a list is asked for, the literal is typed as a list
+and lowering copies it into one at once. Where the element type is a trait
+object or a list, each element is checked against it rather than against the
+others, and lowering converts each (a record to `dyn Trait`, an inner literal
+to a list). A record method's arguments are converted as a function's are.
+
+**Verified** on both backends, natively under `IRIS_LEAK_CHECK=1`:
+`tests/test_dyn_list_literals.iris` covers each case above, plus a nested
+`list<list<dyn Shape>>`, a literal pushed onto a `list<list<i64>>`, and a
+`[dyn Shape; 2]` that stays an array. `typeck_agreement` now finds no
+disagreement in `tests/test_array_list_values.iris`. Two
+altered expected values each make it fail on both backends, and the
+2026-12-19 binary rejects it. A record that does not implement the trait is
+still E0108 "'Plain' does not implement trait 'Shape'", and an unannotated
+mixed literal is still E0202.
+
+**Fixed properly** 2026-12-23: a literal whose elements are different records
+sharing exactly one of the program's traits is a list of that trait's objects
+with nothing stated (`common_trait`); where more than one trait fits them all,
+the error says which to annotate. A generic function's parameter types now
+reach its arguments, so `total([Square {..}, Circle {..}], k)` for
+`xs: list<dyn Shape>` compiles.
+
+**Verified** on both backends: `tests/test_inferred_trait_objects.iris`
+(fixed arrays, `list(..)`, a generic parameter and nested lists) and
+`tests/diagnostics/ambiguous_trait_literal.iris`.
+
+## 209. Programs the move checker rejected — **FIXED (in the programs)**
+
+Found 2026-12-23 by the `iris check` sweep of the corpus. With move checking
+on by default (`docs/memory-management.md`), these were rejected by the
+current binary and the 2026-12-19 one: `projects/autonomous_service`,
+`projects/day_trader` (strategy policy `v1.iris` and the `rogue_yolo_bot`
+candidate), `projects/self_evolving_scanner` (`recon.iris`, `scanner.iris`,
+`test_recon.iris`, `test_recon_live.iris`), `projects/ui_gallery`,
+`tools/pcap_hunt.iris`, the `quicksort` and `spectral_norm` benchmarks, and the
+fuzz seeds `seed_methods.iris` and `seed_traits.iris`. Each passed a string or
+record by value and then used it again.
+
+**Fixed** in the programs, not the compiler. Read-only parameters take `&T`;
+a caller's owned value is lent automatically, so most call sites are
+unchanged. Parameters changed in place take `&mut T`, with `&mut x` at the
+call. Strings stored in more than one record are `.clone()`d, and
+`seed_methods.iris`'s `Vec2` is a `copy record`.
+
+**Verified:** each passes `iris check`, and a sweep of 766 files rejects none
+of them. Same output on both backends: `test_recon.iris` ("all offline
+assertions passed"), both fuzz seeds, `quicksort` (interpreted with
+`--max-steps 500000000`), `autonomous_service` (41 lines), and `pcap_hunt`,
+which now asserts its report (6 packets, 760 bytes, the five attacks in
+order). `spectral_norm` ran natively only (1274224152, leak check clean).
+day_trader's `test_governed_risk_constitution_blocks_rogue_trader` passes
+natively: the rogue candidate compiles, passes the first four gates and is
+refused by `safety_constitution`, as its audit log records.
+
+**Verified** with `iris test projects/ui_gallery/main.iris` on both backends.
+The two headless tests check particle counts, draw commands, line wrapping,
+headlines and menu hit areas.
+
+**Verified 2026-12-23**, the three that needed the network or the banner
+server: `test_recon.iris` passes its offline assertions; `test_recon_live.iris`
+passes against the loopback banner server in HTTP mode (`BANNER_MODE=http`,
+port 19580) -- the version fingerprint, the rejection of an injection-shaped
+target, and the OS heuristics; and `dns_enum.iris` enumerates `example.com`
+through the system resolver (7 queries, 0 errors, records returned).
+
+**Limits.** The interactive gallery window was not exercised by these tests.
+`scanner.iris` runs until it is stopped, so it is checked but not run to
+completion.
+
+## 210. Tools that print conclusions they do not compute — **FIXED**
+
+Found 2026-12-23 while adding asserts to the programs in `tools/` that had
+none. Each program below was rerun in Python, operation for operation, and
+the IRIS output matched it on both backends; the problem is what the
+programs print, not the compiler.
+
+- `tools/crunch/wind_tunnel.iris` was not a Lattice Boltzmann solver as its
+  header said: it had no streaming step, so no cell ever exchanged anything
+  with another, and it kept 5 of the 9 D2Q9 directions with weights summing to
+  8/9, so density was not conserved. It printed "Stable vortex detachment
+  observed behind trailing edge" without computing a wake. **Rewritten**
+  2026-12-23 as a real D2Q9 solver: BGK collision, streaming, half-way
+  bounce-back and a body force, periodic along x. It first checks itself
+  against the exact profile of a force-driven channel (largest error 0.147% of
+  the peak, asserted below 1%), then runs the flow past a cylinder and prints
+  only measured quantities: mean speed 0.0962, Reynolds number 17.3, drag
+  0.16813, lift 0, backflow behind the cylinder (-0.00159), and mass kept to
+  4e-14. It asserts mass conservation, that the flow and the drag follow the
+  force, and that the wake stays symmetric. At this Reynolds number the wake is
+  a closed pair of eddies, and no vortex street is claimed.
+- `tools/crunch/galaxy_sim.iris` printed "Gravitational Equilibrium Reached":
+  kinetic energy rises from 5116 to 82353 and the two cores end 129 apart,
+  having started 33 apart. **Fixed:** it prints both separations and both
+  energies and says what the run does not establish ("Energy is not tracked,
+  the softening length is fixed, and no relaxation criterion is evaluated:
+  neither a merger nor an equilibrium is established by this run"), and
+  asserts that the cores do move apart and the energy does rise.
+- `tools/crunch/three_body.iris` printed that a star "achieved gravitational
+  slingshot escape velocity" and that the others "formed an eccentric bound
+  binary pair". Neither was computed: it compared speeds, and whether a star
+  is leaving is a question about energy. **Fixed:** it computes each star's
+  kinetic energy minus what binds it to the other two (-0.058, -0.655, 0.758,
+  so one of three is above zero at the final step) and prints that with the
+  drift beside it: "Total energy drifted by -212.7% over the run, so this
+  classification is what the integration produced, not the physical outcome:
+  at dt = 0.001 the closest pass (0.0115 apart) is not resolved."
+- `tools/human_problems/amp_biophysics.iris` printed "Therapeutic Status:
+  VERIFIED VIABLE LEAD" and "Perfect 3.6-residue cationic stripe" as fixed
+  text, computing only the charge (+5) and mean hydrophobicity (-0.069).
+  **Fixed:** it computes the hydrophobic moment on an ideal helix (100 degrees
+  per residue, Eisenberg 1982) -- 0.674, matching an independent Python
+  calculation to 15 digits, which is the "stripe" the old text asserted -- and
+  prints "No membrane, toxicity or activity model was run: this is a sequence
+  calculation, not a therapeutic assessment." The charge line now says only
+  that +5 is within the range of known membrane-active peptides.
+- `tools/human_problems/genomic_alignment.iris` aligned one synthetic pair
+  100 times while its header and banner spoke of patient biopsies and
+  oncogenes. **Fixed:** the header says the sequences are generated from the
+  loop index and that no mutation is located, the banner reads
+  "Needleman-Wunsch alignment kernel (synthetic sequences)", and the line
+  reads "Aligned the same synthetic 120 x 120 pair 100 times".
+
+**Asserted now** (both backends, natively under `IRIS_LEAK_CHECK=1`; an
+altered expected value fails): what each model does compute, checked against
+the Python reruns. Galaxy and three-body: momentum is conserved (and the
+three-body centre of mass), and the epoch values and encounter counts match.
+The two epidemic models: the six compartments still sum to the population,
+and the death counts and the best policy match. Alignment: the score is -90.
+Peptide: the charge and hydrophobicity.
+
+**Verified** 2026-12-23: all five programs run with the same output on both
+backends, natively under `IRIS_LEAK_CHECK=1` with no leak. `wind_tunnel`'s
+five printed numbers match an independent Python solver to every digit shown,
+and `amp_biophysics`'s moment matches a Python calculation; the galaxy and
+three-body figures were already checked against the Python reruns.
+
+**Limits:** `galaxy_sim` and `three_body` still integrate without controlling
+energy -- the three-body drift of -213% is printed rather than repaired, and a
+shorter step would be needed to resolve the close pass. `wind_tunnel` is a
+single-relaxation-time solver with a fixed body force, checked against channel
+flow rather than against measured drag coefficients.
+
+## 211. A type error through `&mut` went unreported, and a field of a `&mut` record took any value — **FIXED**
+
+Found 2026-12-23 while rewriting #176. The checker compared a `&mut T`
+loosely, so a value used through one was never judged. Measured before the
+fix, on both backends: `def f(c: &mut C) { c.n = "xyz" }` for an `i64` field
+compiled, and the program then printed the text's address natively
+(`1479370407745`) and stopped interpreted with "unsupported binop Add on Str
+and I64"; `val s: str = c.n` compiled too. An argument was already caught,
+because lowering judges those itself.
+
+**Fixed** (`behind_mut`, `infer_value` and `resolve_value` in
+`src/lower/typeck.rs`): a value read or written through a `&mut` is judged as
+the `T` it refers to, at every use -- assignments, arguments, operands, fields,
+elements, conditions, `when` scrutinees and builtins. What a `&mut T`
+parameter borrows must still be exactly a `T`, which is lowering's E0101
+("expected `&mut i64`, found `&mut bool`"); the checker now reports that with
+the same code instead of a plain mismatch.
+
+**Verified** on both backends: `tests/diagnostics/mut_field_wrong_type.iris`
+(E0202) and `ok_mut_ref_relay_shapes.iris`, with 11 probes covering reads,
+arguments, assignments and scalars through `&mut` and `&`.
+
+**Limits:** judged where the checker knows the type; a `&mut` to a type
+parameter inside a generic body is still lowering's to judge.
+
+## 212. A fixed array was shared rather than copied, and one returned from a function pointed into its dead frame — **FIXED**
+
+Found 2026-12-23 while checking `[T; N]` after #169 and #170. A fixed array is
+a value, but it was passed and stored by address. Measured on both backends
+with the 2026-12-19 binary:
+
+| Program (expected) | Native | Interpreter |
+|---|---|---|
+| `f(a)` writing `a[0]`, a by-value `[i64; 3]` parameter (caller unchanged) | changed the caller's array | the write was lost |
+| `change(&mut a, 9)` then `a[0]` (`9`) | 9 | 1: every write through `&mut [T; N]` was lost |
+| `var b = a`, `b[0] = 9`, then `a[0]` (`1`) | 9 | 9 |
+| `C { n: 1, a: a }`, then `a[0] = 9`, then `c.a[0]` (`1`) | 9 | 1 |
+| `d = c.clone()`, `d.a[0] = 9`, then `c.a[0]` (`1`) | 9 | 1 |
+| an array built in a function, returned, read after other calls (`6`) | garbage (`-1`) | 6 |
+| `S[0] = 4` for `var S: [i64; 3]`, then `S[0]` (`4`) | 4 | 1 |
+
+Read from source: the interpreter's `ArrayStore` wrote into a copy and never
+stored it back through the cell it came from; natively an array was a pointer,
+so two names shared one, a record field held the caller's array, and a
+function returned the address of its own frame.
+
+**Fixed** 2026-12-23:
+
+- **Lowering** gives an array storage of its own wherever it gains another
+  owner: a binding, an assignment, a record or state field, `.clone()`, a
+  by-value parameter of a function or closure that writes into it, and `&mut`
+  of a part. The new `IrInstr::ArrayCopy` does it (printer, serialiser, both
+  backends and the passes).
+- **Natively** a record field and a state variable of type `[T; N]` hold the
+  array itself (`llvm_storage_type`), copied in and out; a function that gives
+  one back returns a block the caller copies and frees; and a read that cannot
+  escape points into its owner instead of copying (`find_array_views`), so
+  `c.a[i]` in a loop is still a single load.
+- **Interpreted**, a write through an array read from a cell stores back into
+  that cell, as it does natively.
+
+**Verified** on both backends, with the same output:
+`tests/test_array_values.iris` (27 asserts: by-value parameters, `&mut`,
+slices, generics, closures, methods, records, `.clone()`, arrays of arrays
+three deep, tuples, program state, a `dyn Trait` method, `await`, returned and
+escaping arrays, and an array kept across passes of a loop) -- natively under
+`IRIS_LEAK_CHECK=1` with no leak. The 2026-12-19 binary does not compile that
+test (it refuses some of its shapes), so the table above comes from separate
+small programs. Arrays of records and of `str` are copied too: writing to an
+element, or to a field of an element, of a `.clone()` leaves the original
+unchanged, in a variable, in a record field and in a by-value parameter (8
+programs). A 100,000-pass loop building array literals still runs, and `iris
+check` of the whole corpus rejects no file it accepted before.
+
+**Limits:** the copy is per assignment, so passing a large array by value
+copies it each time; pass `&mut` or `&` to avoid that.
+
+## 213. A field of a list or array element could not be assigned, and an index with effects was refused — **FIXED**
+
+Found 2026-12-23. `rows[i].n = v` was E0128 "cannot assign to this field: it
+must belong to a variable", and `f(&mut xs[next()])` was E0128 "cannot lend
+this element with `&mut`: its index has effects" (#193's limit).
+
+**Fixed:** an assignment to a part of an element stores the rebuilt value back
+into its container, through any depth; an index that has effects is computed
+once into a name the statement then uses (`pin_indices`).
+
+**Verified** on both backends: `tests/test_element_field_writes.iris` (8
+asserts, counting how often an index runs) and the rewritten fixture
+`tests/diagnostics/mut_borrow_element_field.iris`.
+
+**Limits:** the index is computed before the value, so `xs[i()].n = j()` runs
+`i` first. See #170 for the diagnostic on temporary arrays.
+
+## 214. A brought module's definition won over the program's own — **FIXED**
+
+Found 2026-12-23 while testing modules. With `bring "lib.iris"` and a `def
+area` in both files, calls in the program ran the module's: `area(4)` printed
+`1004` instead of `-4`, on both backends and on the 2026-12-19 binary. A
+record and a choice of the same name were taken from the module too: the
+2026-12-19 binary answers a program's own `Mode.Slow` with E0122
+"`own_definition_module__Mode` has no variant `Slow`". A constant of the same
+name was already the program's own.
+
+**Fixed** (`names_own_item`, `resolve_unqualified_name`,
+`resolve_brought_name`, `resolve_known_name`): a bare name in the program's own
+file means the program's own definition when it has one; a brought name is
+still reached through the module's qualifier (`lib.area(4)`). Code inside a
+brought module still resolves to what that module brings.
+
+**Verified** on both backends: `tests/test_own_definition_wins.iris`, with
+`tests/own_definition_module.iris`, checks a function, a record, a choice, a
+constant and `std.math`'s `lerp`, the module's `area` through its qualifier,
+and that the module's own code still uses its own definitions. In separate
+programs, `std.math`'s `gcd` loses to the program's own too, and handlers, `spawn`, `par for` and methods inside a brought module still reach
+that module's own definitions (a four-file probe, and
+`tests/test_builtin_name_scope.iris`).
+
+## 215. Program state holding a record or a list was never released — **FIXED**
+
+Found 2026-12-23 while leak-checking the array tests. `var KEPT: C = C { n: 1 }`
+left the record live at exit: `IRIS_LEAK_CHECK=1` reported
+`raw_bytes_live=8 rc_live=1` on this binary and on the 2026-12-19 one. A state
+variable holding a scalar or a fixed array was already clean.
+
+**Fixed:** every entry wrapper now calls a generated `__iris_state_dtor` after
+the program returns, which releases each state variable the runtime
+reference-counts and clears it.
+
+**Verified** natively: the program above and `tests/test_array_values.iris`
+(which keeps a record in state) report no leak; both did before the fix.
+
+**Limits:** state is released after `main` returns, not on `exit(n)` or a
+panic, which end the process at once.
+
+## 216. Formats in f-strings were read and ignored — **FIXED**
+
+Found 2026-12-23. `f"{x:.2f}"` printed `1.23456`, `f"{n:>5}"` printed `42` and
+`f"{x:8.2f}"` printed every digit: anything after the `:` that did not look
+like a type was dropped, on both backends and on the 2026-12-19 binary. Six
+corpus files relied on the formats, among them `tools/crunch/three_body.iris`
+(`{energy_drift * 100.0:.3f}`) and `projects/navier_stokes/cavity_flow.iris`.
+Anything else left after the expression was dropped too, so `f"{a b}"` printed
+`a`.
+
+**Fixed** (`FormatSpec` in `src/parser/parse.rs`, `iris_fmt_fixed` and
+`iris_fmt_pad` in the runtime and the interpreter): the parser reads
+`[< ^ >][0][width][.digits][f|d]` and builds the call that formats the value. A
+width with no alignment puts a number to the right and anything else to the
+left, as Python does. Text left after the expression is a parse error
+("expected `}` after the expression"), and a format it cannot read says what
+it does understand.
+
+**Verified** on both backends, with the same output:
+`tests/test_fstring_formats.iris` (21 asserts: decimals, widths, both
+alignments, centring, zero-filling with a sign, characters outside ASCII,
+expressions, fields, and a type after the colon). `iris check` of the six
+corpus files that use formats is clean. `str_pad_left` and `str_pad_right`
+counted bytes, so text outside ASCII was padded short natively; both now count
+characters, as the interpreter does.
+
+## 217. A wildcard arm did not cover `some` or `ok` — **FIXED**
+
+Found 2026-12-23 while adding nested patterns. `when o { none => a, _ => b }`
+gave `0` for a `some` value instead of `b`, and the same for `ok` in a `when`
+on a result: the lowering looked for a `some` or `ok` arm by name only, and
+used its "no arm" default when it found none. On both backends, and on the
+2026-12-19 binary.
+
+**Fixed:** a wildcard arm stands in for a missing `some` or `ok` arm, as it
+already did for `none` and `err`.
+
+**Verified** on both backends: all four shapes give the other arm's value
+(`tests/test_nested_patterns.iris` reaches them through nested patterns).
+
+## 218. `drop` never ran for most values that own a record with `impl Drop` — **FIXED**
+
+Found 2026-12-24. Only a record bound directly to a name was dropped. One kept
+in a list, a map, a field, an option, a result, a tuple, a choice or a trait
+object, and a temporary, never was; on both backends and on the 2026-12-19
+binary. The memory was freed, so the leak check said nothing. A record made in
+an `if` branch was refused with E0900.
+
+**Fixed** (`src/pass/owned_drops.rs`): each value is dropped once, where its
+last owner ends, in the order the owners are declared, last first. Three rules
+came with it, because the old behaviour would now drop too early:
+
+- Assigning, `send` and pushing move a value that owns something, as a call
+  already did. Using it afterwards is E0382; `.clone()` keeps both.
+- Moving a field out of a record with `impl Drop` is E0509: its `drop` still
+  needs the field.
+- A closure or task that outlives a value it borrows is E0597. Kept in a list,
+  a record or program state, it keeps what it owns alive.
+
+**Verified** on both backends, with the leak check: `tests/test_drop_owned_values.iris`
+and the 209 programs of `tests/cases/drop_order.txt` and `borrows_and_moves.txt`.
+
+**Limits:** `drop` does not run for a value left in a channel, a mutex or a
+task that is never awaited or is cancelled, nor for program state when the
+program ends.
+
+## 219. A name declared in a block replaced the outer one for good — **FIXED**
+
+Found 2026-12-24. `val g = 1; { val g = "x" }; println(g + 1)` used the inner
+`g` after the block, in loops and branches too, and a `for` loop removed an
+outer variable of the loop variable's name. `brk` in `tests/cases/scopes.txt`
+printed `100 100 7 50` for `100 21 21 22`. On both backends and on the
+2026-12-19 binary.
+
+**Fixed:** a block's names end with it. Assignments to an outer variable still
+reach it. **Verified** on both backends: `tests/test_shadowing_in_blocks.iris`.
+
+## 220. `defer` ran where it was not reached, or not at all — **FIXED**
+
+Found 2026-12-24. A `defer` in a branch ran even when the branch was not taken;
+one in a loop, a block or a closure never ran; and one before a later `val` of
+the same name saw the later value. On both backends and on the 2026-12-19 binary.
+
+**Fixed:** a `defer` runs when the block it is written in ends, however it ends
+(`return`, `break`, `continue`, `?`), and only if it was reached; in a loop, on
+every pass. **This changes programs** with a `defer` inside a block: it used to
+be described as running when the function returns. **Verified** on both
+backends: `tests/test_defer_scopes.iris`.
+
+## 221. Assignments on a path that may not run were lost or refused — **FIXED**
+
+Found 2026-12-24. Assigning an outer variable inside `try` or `catch`, on the
+right of `&&` or `||`, in the default of `??` or in a `while` condition gave
+E0900, "undefined value", or the wrong value. `t == 1 && { t = 6; true }` with
+`t = 0` left `t` at 6. The default of `??` was evaluated even when it was not
+needed, and a `?` in a `catch` body went back to that same `catch`.
+
+**Fixed:** these paths are lowered as branches. **Verified** on both backends:
+`tests/test_writes_on_every_path.iris`.
+
+## 222. A `dyn` method call whose result is not used never ran — **FIXED**
+
+Found 2026-12-24. `shape.log()` on a `dyn Trait` was removed as dead code when
+nothing used what it returned, on both backends and on the 2026-12-19 binary.
+
+**Fixed:** a call through a trait object counts as having effects. **Verified**
+on both backends: `tests/test_dyn_values.iris`.
+
+## 223. Patterns matched the wrong arm, and missing cases were accepted — **FIXED**
+
+Found 2026-12-24. Among the wrong results, all without an error: a bare variant
+inside a record matched every variant; `[1, ..]` did not test the `1`; `some(none)`
+printed `some(25966)`; an assignment in a guard was lost. A `when` without an arm
+for the value gave 0.
+
+**Fixed** (`src/parser/patterns.rs`, `src/lower/patterns.rs`,
+`src/lower/coverage.rs`): one lowering for all patterns, on both backends.
+
+- A `when` must cover every value, E0210, and the message names one that is
+  missing. This closes what #54 left open.
+- An `if` used as a value needs an `else` (E0119).
+- Also accepted now: negative numbers, characters and float ranges, constants,
+  `|` patterns that bind the same names, record and tuple patterns in `if let`,
+  `while let` and `val`, and list patterns on arrays. `val some(x) = ..` stops
+  with E0406 when the value is not `some`.
+- An unknown capitalised name as a whole arm is E0100. It was a new variable,
+  so a misspelt constant matched everything.
+
+**Verified** on both backends: `tests/test_pattern_forms.iris` and the 105
+programs of `tests/cases/patterns.txt`. **Limit:** for a `when` on a wide tuple
+with very many arms, the check may stop early; it then asks for a `_` arm.
+
+## 224. Branches with values of different types printed pointers or crashed — **FIXED**
+
+Found 2026-12-24. Where a `dyn Trait` was wanted, the conversion was missing in
+nested branches, `try`, `??`, closures and branches that never run:
+`A1999686336192` for `A1 Z9`. An `option<A>` or `list<A>` passed as
+`option<dyn N>` or `list<dyn N>` was an access violation natively and E0404
+interpreted.
+
+**Fixed:** each branch converts its own value. Branches of two record types
+become the one trait both implement; with none, or several, it is E0208. A
+container of records is not a container of trait objects (E0110); a literal is
+converted. Branches whose value is not used may differ in type.
+
+**Verified** on both backends: 47 programs in `tests/cases/branches.txt`.
+**Limit:** a list or branch that mixes a *generic* record with another type
+needs its type written, `list<dyn Trait>`; without it, it is E0202.
+
+## 225. Calls written with a dot misplaced or dropped arguments — **FIXED**
+
+Found 2026-12-24. `P { n: 1 }.m(2, z = 3)` ignored the name; missing and extra
+arguments read garbage; defaults of a method were E0900; a method and a
+function of one name were mixed up between files. The value before the dot was
+evaluated twice when the call was an extension function: `mk(1).look()` ran
+`mk` twice, and `1.one().one().one()` made 7 calls for 3.
+
+**Fixed** (`src/lower/placed.rs`, `src/lower/dotted.rs`): one placement of
+arguments for functions, methods, both backends and the checker. A method can
+also be called as a function, `m(p, 2)`. **Verified** on both backends:
+`tests/dotted_calls.rs`, 125 programs in `tests/cases/dotted_calls.txt` and
+`receivers.txt`. **Limits:** named arguments are evaluated in the order of the
+parameters; an extension function that takes `&mut` is called `(&mut p).f()`.
+
+## 226. A brought file's names were looked up in the wrong file — **FIXED**
+
+Found 2026-12-24. A brought file that used a name the program also had could
+get the program's: its constants, functions and records, and the parameters of
+its own functions. `l_param` printed `6 8 8 2 6` for `2 2 2 2 3`. Private items
+were usable by writing the file's name, `plib.hidden(1)`.
+
+**Fixed:** a file's own definitions come first in that file. A private item is
+E0100 (E0111 for a type) however it is written, in an inline `mod` too.
+**This refuses programs** that reached private items; the message says to add
+`pub`. `DataFrame`, `MinHeap`, `Table` and `Set` in the standard library were
+private although their functions return them, and are now `pub`.
+
+**Verified** on both backends: 63 programs in `tests/cases/names_across_files.txt`.
+**Limits:** when two brought files export one name, the bare name is the first
+file's. A brought file can still use the program's items by their bare name.
+
+## 227. An `impl` was not compared with its trait — **FIXED**
+
+Found 2026-12-24. A method with other parameter types, another result or
+another number of parameters was accepted, and a call through `dyn` was then an
+access violation. A missing method was only noticed at a `dyn` use, or never.
+Methods with `self: &mut Self` crashed when called through `dyn`.
+
+**Fixed** (`src/lower/impls.rs`): each `impl` is compared with the trait when it
+is declared (E0101, E0108, E0109, E0111), and `&mut Self` works through `dyn`.
+A trait method that takes or returns `Self` elsewhere cannot be called through
+`dyn` (E0117), as only the impl knows the type. **Verified** on both backends:
+`tests/cases/impls_and_traits.txt`. **Limit:** a trait's methods cannot have
+default arguments or type parameters.
+
+## 228. Methods of generic records and `Self` worked only in simple cases — **FIXED**
+
+Found 2026-12-24. `impl[T] Tr for Bx<T>` was E0110 or a crash for most uses;
+`impl Bx[i64]` took `i64` for a type parameter; a method with its own type
+parameter (`def pair[U]`) was E0110; `Self` as a result, literal or pattern was
+E0209 or E0100; `P.make(5)` could not find `P`.
+
+**Fixed** (`src/lower/instances.rs`): methods are made for each concrete type
+that uses them. All of the above work, on records and choices. **Verified** on
+both backends: `tests/cases/impls_and_traits.txt`.
+
+## 229. The fields of a generic record's literal were not checked — **FIXED**
+
+Found 2026-12-24. With `record Pair[T] { a: T, b: T }`, `Pair { a: 1, b: "s" }`
+printed a pointer. `H { xs: [1, 5] }` for a `list<T>` was an access violation.
+In a generic function whose type parameter had the same name, the literal took
+the function's type. `kids: list()` and defaults such as `n: list<T> = list()`
+got the wrong element type.
+
+**Fixed:** the checker solves the record's type parameters, and every field and
+default is made with its exact type. As a second line, `src/lower/flows.rs`
+compares every value in the compiled program with the place it goes to; any
+mismatch is an error instead of a wrong read.
+
+**Verified** on both backends: `tests/cases/generic_records.txt`. The second
+check gave no false alarm on the 782 corpus files checked. **Limit:** when the only field
+that decides the type is itself a generic literal written after an empty
+`list()`, the list needs an annotation (E0207).
+
+## 230. A record that contains itself overflowed the compiler's stack — **FIXED**
+
+Found 2026-12-24. `record Node { v: i64, kids: list<Node> }` ended `iris` with
+"thread 'iris-compile' has overflowed its stack", also on the 2026-12-19 binary.
+
+**Fixed:** such records work through `list`, `option`, `map`, `chan` and `dyn`,
+generic ones included. A record that directly holds itself, and a generic one
+that contains itself with ever larger arguments, is E0131. **Verified** on both
+backends: `tests/cases/recursive_records.txt`; the compiled form round-trips in
+`tests/ir_binary_serialization_deserialization.rs`.
+
+## 231. About 80 more built-ins took any argument — **FIXED**
+
+Found 2026-12-24, after #161. `file_exists(1)`, `max("a", "b")` and
+`contains(list(1, 2), 1)` compiled; `list_contains` on records was always
+`false` natively; `log2(8)` failed to link.
+
+**Fixed** (`src/lower/operands.rs`): the types and the number of arguments are
+checked, inside generic functions too (E0109, E0110). **Verified:**
+`tests/cases/builtin_arguments.txt`.
+
+## 232. A closure in a field, list or program state could not be called twice — **FIXED**
+
+Found 2026-12-24. `(h.f)(1)` moved the closure out, so a second call was E0382
+or E0507. `hook(1)` for a closure in program state, and a brought function as a
+value (`lib.twice`), were E0100. A closure with captures could not be assigned
+to program state (E0101).
+
+**Fixed:** calling a closure where it is kept borrows it. **Verified** on both
+backends: `tests/cases/closures_in_places.txt`. **Limit:** closures have no
+`.clone()`; lend one with `&f`.
+
+## 233. Smaller wrong results found on the way — **FIXED**
+
+Found 2026-12-24.
+
+- `continue` in `for i in a..b by s` went on by 1 instead of `s`, and `s` was
+  evaluated on every pass.
+- `list_slice(xs, 0, 100)` was empty in the interpreter.
+- `return` in a closure was not checked against the other branches (E0209 now).
+- A function whose every branch returns, `panic(..)` or `exit(..)` as the value
+  of a branch, and a `while let` body ending in a call without a value were refused.
+- `iris fmt` refused negative, constant and list patterns, files with a byte
+  order mark and arguments named `by` or `to`, and turned `(p)` into a tuple.
+- A file that starts with a byte order mark was E0001.
+- `println(math.nothere(1))` said that `math` does not exist; it now names the
+  missing function and the nearest one.
+
+**Verified** on both backends: `tests/cases/*.txt`, and the formatter tests in
+`src/formatter/mod.rs`. Formatting 864 programs twice gave the same text the
+second time, and every program still did the same.
+
+
+## 234. A module read back from its binary form had no definitions — **FIXED**
+
+Found 2026-12-24. `serialize_module` wrote functions only. After
+`deserialize_module`, a program with a record failed to compile natively
+(`base element of getelementptr must be sized`); choices, traits, program
+state and the captures of closures were not written either. A tape handle was
+read back as a slice. Only the library API was affected (`deserialize_module`
+and `QueryEngine::with_disk_cache`): `iris` itself does not read this form.
+
+**Fixed** (`src/codegen/ir_serial.rs`): the definitions are written too, and the
+format version is 2. Data written as version 1 is refused with an error.
+**Verified** natively: `tests/ir_binary_serialization_deserialization.rs`.
+**Limit:** source positions, attributes and names of variables are not kept, so
+a restored module has no debug information.
+
+## 235. Effect handlers gave wrong answers or crashed — **FIXED**
+
+Found 2026-12-24. The arms of `handle { .. } with { .. }` were not
+type-checked, and nothing tied an installed handler to its block:
+
+- An arm that answered `echo(s: str) -> str` with a number crashed natively.
+  `val r: str = handle { ask(1) }` compiled for an `i64`.
+- After `return`, `break`, `continue`, `?` or a caught error left the block, its
+  handlers stayed in force: a later `ask(7)` was still answered by them.
+- An arm that performed its own operation called itself until the stack
+  overflowed.
+- Beyond 64 nested blocks, native code wrote past the end of a table.
+- Natively, threads started in the block had no handlers. In the interpreter,
+  functions called from the block had none either, and an error inside an arm
+  became the answer `0`.
+- An operation with more than seven arguments did not compile natively.
+- A handler for an operation named as a built-in (`pow`) was ignored.
+- Naming a C function in any handler stopped its other calls: "no real
+  implementation".
+- `drop` of a value passed to a handled operation ran twice.
+- An arm could not use the program's constants, nor `none()` or `list()`.
+
+**Fixed** (`src/lower/handlers.rs`, `check_handler_arm` in
+`src/lower/typeck.rs`, the runtime and the interpreter): an arm is checked
+against the operation's declaration. Handlers end with their block on every way
+out. An operation in an arm goes to the handlers outside the block. Threads and
+tasks take over the handlers in force where they are created. An operation looks
+at its arguments, as a C function does, so the caller runs their `drop`; an arm
+that gives such a value away is E0507.
+**Verified** on both backends: `tests/cases/handlers.txt`, 25 of its 26 cases
+(the other is #236).
+**Limits:** an arm does not see the variables of the function around it (E0100,
+with a note). A C function that a handler also names is looked up in the C
+library when the program runs; this was run on Windows only, and one that is in
+a static library is not found.
+
+## 236. Built-in names that nothing implements — **FIXED**
+
+Found 2026-12-24. `time_ms`, `random_i64`, `random_f64`, `eprint` and
+`assert_eq` passed `iris check` and then failed to build, on both backends. They
+are E0100 now; `std.time` has `now_ms`, and `std.testing` has `assert_eq`. A call
+of each of the 276 built-in names the compiler lists was built to look for more;
+there were none.
+
+In the interpreter, `exit(code)` lost everything the program had printed before
+it. The output is written first now.
+
+A block with an `await` inside, `val x = { await f(); 5 }`, stopped the
+interpreter with an internal error (E0401). **Verified** on both backends:
+`tests/cases/handlers.txt`.
+
+## 237. `panic`, `exit` and failing threads ended programs differently — **FIXED**
+
+Found 2026-12-24.
+
+- `if n > 0 { "yes" } else { panic("no") }` was refused (E0208): `panic` and
+  `exit` counted as an `i64`. They now fit where any type is wanted.
+- A failure in a `spawn` ended a native program. In the interpreter, a `recv`
+  that waited for the failed thread stopped with an internal error (E0900). The
+  first failure now ends the program on both, with exit code 101.
+- `exit(n + 1)` under `--emit eval` was reported as a failed program with exit
+  code 1. It gives the program's code now.
+- A handler with two arms for one operation used the first and said nothing. It
+  is E0102 now.
+
+**Verified** on both backends: `tests/cases/ending_early.txt`.
+**Limit:** when `main` ends, native code stops the threads that still run and
+drops queued jobs; the interpreter gives them one second first. Join or `recv`
+what must be finished.
+
+## 238. An annotation on a built-in's result was not compared — **FIXED**
+
+Found 2026-12-24. `val s: str = args()` compiled and printed a list. So did
+`val b: bool = arange(..)` and an assignment such as `text = len(xs)`; the
+variable then held a value of another type. These are E0202 now.
+**Verified** on both backends: `tests/cases/annotations.txt`.
+
+## 239. A type alias was a type of its own — **FIXED**
+
+Found 2026-12-24. After `type Row = (i64, str)`, a `(i64, str)` was not accepted
+where a `Row` was wanted. An alias of a record had no fields, one of a generic
+record had no methods, and an unknown or circular alias was accepted.
+
+**Fixed** (`src/compiler/aliases.rs`): an alias is replaced by what it stands
+for before anything else reads the program, also in a brought file and in a
+`mod` block. A circular alias is E0103 and an unknown type E0111. An alias
+without `pub` cannot be used in another file (E0111).
+**Verified** on both backends: `tests/cases/type_aliases.txt`.
+**Limit:** an alias takes no parameters of its own.
+
+## 240. Generic records from another file — **FIXED**
+
+Found 2026-12-24. With `pub record Pair[T] { .. }` in `lib.iris`, a function of
+the program that returned a `Pair<i64>` was refused: "returns `Pair__i64`, but
+this value is `lib__Pair__i64`". `val p: Pair<str> = lib.make_ints()` was
+accepted. Records of this kind printed as `<val:22>` natively, and errors named
+the file (`lib`) where they meant the record.
+**Verified** on both backends: `tests/cases/annotations.txt`.
+
+## 241. Integers other than `i64` — **FIXED**
+
+Found 2026-12-24. Native code for `i8` and `u8` arithmetic often did not build
+(E0300), nor did a function that kept two such values in a closure, an option or
+a channel. `5 - 6` in `u64` printed `-1`, a `u32` of 4294967295 printed `-1` natively, and
+`-x` of the lowest `i32` gave the same number.
+
+**Fixed** (`src/ir/ints.rs`, which both backends, constant folding, `--simd` and
+CUDA code follow): `+ - * / %`, `-x`, `abs` and `pow` stop with E0409 when the
+result does not fit the type, and with E0402 for a division by zero.
+`wrapping_*` wraps and shifts count at the width of the type. `u64` and `usize`
+are unsigned up to 18446744073709551615, also in comparisons, text and JSON.
+`x to T` keeps the low bits of an integer, a float outside `T` becomes its
+nearest end, and NaN becomes 0.
+**Verified** on both backends: `tests/cases/numbers.txt`; 161 small programs, one
+for each type and operation, gave the same output natively and interpreted. 100
+`par for` programs gave the same output with `--simd`. CUDA code is only
+generated and tested on the CPU.
+**Limits:** `static_assert` computes in `i64` and `f64` whatever the declared
+type. Atomics are `i64`, `i32`, `f64` or `f32`. A tensor divided by zero element
+by element gives 0. `list_sum` takes `i64`, `i32` and floats.
+
+## 242. A number that its type cannot hold, and the type of a constant — **FIXED**
+
+Found 2026-12-24. `const NAME: str = 3` compiled and printed `3`, and
+`const LIMIT: u8 = 256` printed 256: the declared type of a constant was not
+read, so an `f32` constant was an `f64` and an `i32` one an `i64`. A literal
+outside its type, `val a: u8 = 256`, was accepted or failed to build. Program
+state could not be a `u8` at all.
+
+A literal its type cannot hold is E0124 now, and a constant has its declared
+type (E0202 otherwise). A plain number takes the type of the other argument in
+`pow`, `band`, `bor`, `bxor`, `shl`, `shr`, `wrapping_*` and `clamp`, as it did
+in `x + 1`. `-9223372036854775808` can be written.
+**Verified** on both backends: `tests/cases/numbers.txt`.
+**Limit:** a decimal literal is at most 9223372036854775807. Write a larger
+`u64` in hexadecimal.
+
+## 243. Operators on types that do not have them — **FIXED**
+
+Found 2026-12-24. `true + false` printed `true` natively, and `<` on two lists
+printed `false`; the interpreter stopped with a type error. `-` on a list, a map
+or a `str` passed `iris check` and failed to build. `==` compared functions and
+channels by address natively. `x to T` for something other than a number, and
+arithmetic between a `grad` and a number, did not build.
+
+`iris check` now refuses an operator that a type does not have (E0202) and says
+what to use (`src/pass/operator_rules.rs`). `==` works for everything but
+functions, handles, tensors and what holds them. `<` works for numbers, `bool`,
+`str`, `grad` and choices whose variants hold nothing, in the order they are
+declared. A `grad` works with numbers on either side.
+**Verified** on both backends: `tests/cases/operators.txt`, and 429 programs for
+the pairs of operator and type.
+**Limit:** only the first such error of a program is reported.
+
+## 244. Built-ins that took any argument: sparse lists, tensors and `grad` — **FIXED**
+
+Found 2026-12-24. `list_insert(xs, 0, "a")` and `list_concat` of a `list<i64>`
+and a `list<str>` passed `iris check`; natively both stopped with "out of
+memory". `list_mean` of strings stopped when it ran, and `panic(3)` did not build
+natively. Native code printed a sparse list as `<val:-2092040256>` and
+`grad(3.0)` as `4607182418800017408`, and did not free the sparse list.
+
+These arguments are checked now (E0110 and E0202), `sparse<T>` keeps the type of
+its list, and both backends print the same text.
+**Verified** on both backends: `tests/cases/builtin_arguments.txt`.
+
+## 245. A database handle was a memory address — **FIXED**
+
+Found 2026-12-24. `db_exec(db, ..)` after `db_close(db)` crashed on both
+backends, and so did an invented handle.
+
+Other differences: natively, `i32`, `f32` and `bool` parameters were stored as
+text, a missing parameter became NULL, and a `REAL` column was read with 15
+digits, so 0.1 + 0.2 came back as another number. With parameters, a second
+statement in the same string was left out and reported as done.
+
+**Fixed** (`src/interp/database.rs`, `iris_db_*` in the runtime): a handle is a
+place in a table. A closed or invented handle fails like any database error: -1,
+or no rows. Whole numbers and `bool` are stored as INTEGER, floats as REAL. There
+must be one value for each `?`, and one statement.
+**Verified** on both backends, also with four threads on one database:
+`tests/cases/databases.txt`.
+**Limit:** `db_query` gives no rows both for an error and for an empty result.
+
+## 246. Embedded bundles needed functions that nothing defined — **FIXED**
+
+Found 2026-12-24. A bundle from `src/codegen/embedded.rs` called the runtime's
+checks for overflow and division by zero, which are not part of it, so it did not
+link. The bundle now defines them. A failed check calls the board's fault handler
+with a code; `docs/embedded.md` lists the codes.
+**Tested** for a Cortex-M4F object: it needs only the board's functions and the
+compiler library (`tests/embedded_allocation_free.rs`).
+**Limit:** nothing was run on a board for this change.
+
+## 247. Smaller wrong results and messages — **FIXED**
+
+Found 2026-12-24.
+
+- `2 to bool` was `false` natively. Any number but 0 is `true` now.
+- An `f32` constant was computed as an `f64` natively, so `(a + b) to f64`
+  printed `0.30000000000000004` and the interpreter `0.30000001192092896`.
+- A `u8` or `u64` taken out of an option did not build natively.
+- "Value moved here" could point at an earlier read of the value.
+- A mistake in a constant was reported once for each function.
+- Operator errors inside `println(..)` pointed at `println`.
+- `to_i64(x)` was in the book but never existed. The error now shows
+  `x to i64`.
+- The editor offered four names that are not built-ins, and wrong arguments for
+  `fill` and `sparsify`.
+- `exp(1.0e21)` and other constants too large for a float did not build
+  natively. They are `inf`.
+
+**Verified** on both backends: `tests/cases/numbers.txt` for the first three.
+
+## 248. `json_stringify` crashed or wrote `null` for nested values — **FIXED**
+
+Found 2026-12-24. "Before" in #248 to #268 is the release build of 2026-12-19,
+where the same program could be run with it.
+
+- A record crashed native code. A list in a list, and a list of numbers inside a
+  tuple, were written as `null`. A choice without a payload was written as `0`.
+- Every value made of numbers, text, options, lists, maps, tuples, records and
+  choices is written out now, the same on both backends.
+- A channel, a function or another handle inside the value is E0202. It was
+  written as `null`.
+
+**Verified** on both backends: `tests/cases/json_text.txt`.
+A record was still written with the positions of its fields as names,
+`{"0":1,"1":"x"}`, and a choice by its number. Both have used names since #311.
+
+## 249. Regular expressions could run for ever, and mistakes in them were ignored — **FIXED**
+
+Found 2026-12-24. Both backends had their own matcher, and tried every way through
+a pattern in turn, so `(a*)*b` on a long text did not end.
+
+- Both follow all ways at once now. The time grows with the length of the text
+  times the size of the pattern.
+- A pattern that is not valid stops the program with E0406 and says why: `(ab`,
+  `*a`, `[z-a]`, a `\` at the end. Before, such a pattern matched something else.
+- A match is made of whole characters, not bytes, so `h.t` finds `hét`.
+
+**Verified** on both backends: `tests/cases/regular_expressions.txt`.
+**Limit:** no back-references and no look-around. [SPEC.md 17.6](SPEC.md) lists what
+a pattern can contain.
+
+## 250. `arange` and `linspace` gave the wrong number of elements — **FIXED**
+
+Found 2026-12-24. `arange(0, 10, 1)` had 11 elements, a negative step gave a wrong
+list and a step of 0 never ended. `arange` stops before its end now, in both
+directions, and a step of 0 is E0406. `linspace` gives its two ends exactly.
+**Verified** on both backends: `tests/cases/loops.txt`.
+
+## 251. A short loop that did not count by one ran the wrong passes — **FIXED**
+
+Found 2026-12-24. The optimizer writes out loops with a small, known number of
+passes. It took every such loop to count by one: `while i < 6 { println(i); i = i + 2 }`
+printed 0 to 5. An effect in the condition ran once instead of on each pass, or
+not at all. Both backends were wrong in the same way, since both run the optimizer,
+so comparing them did not show it.
+**Verified** against results worked out without the compiler: `tests/cases/loops.txt`
+and the random programs of `tests/random_programs.rs`, which compute the expected
+output in the test itself.
+
+## 252. Work was moved out of a loop although the loop changed its input — **FIXED**
+
+Found 2026-12-24. `to_str(xs)` next to `push(xs, i)` gave the same text on every
+pass, because it was computed once before the loop. An instruction that can fail
+could also fail before the output of the first pass. Only instructions that depend
+on nothing but their operands, and cannot fail, are moved now.
+**Verified** on both backends: `tests/cases/loops.txt`.
+
+## 253. A simplified value could be used under its old name — **FIXED**
+
+Found 2026-12-24. Constant folding replaces `x + 0` by `x`. It missed uses in a
+block that stands earlier in the compiled function but runs later, which could end
+in E0900. All uses are replaced now.
+**Verified** on both backends with the random programs of
+`tests/random_programs.rs`, one of which found it.
+
+## 254. A value changed on one way and given away on the other — **FIXED**
+
+Found 2026-12-24. `if c { g.id = 3 } else { val b = g }` was refused with E0382,
+although no way through it uses `g` after the move.
+**Verified** on both backends: `tests/cases/moved_on_one_way.txt`.
+
+## 255. A name declared in a loop could change an outer one — **FIXED**
+
+Found 2026-12-24. Assigning to a `var` in a loop inside a loop, where an outer
+variable has the same name, changed the outer one, crashed, or stopped the compiler
+with E0900. Each name is its own variable now, also with another type.
+**Verified** on both backends: `tests/cases/loops.txt`,
+`tests/cases/moved_on_one_way.txt`.
+
+## 256. A payload that an arm changed was dropped too early, or never — **FIXED**
+
+Found 2026-12-24. `when next() { some(g) => { set(&mut g); println(g.id) } }` ran
+`drop` before the `println`. In a loop, a payload that an arm changed was not
+dropped at all. A part that an arm changes, lends or gives away now belongs to the
+arm and is dropped where the arm ends.
+A guard that changes such a part, or lends it with `&mut`, is E0507: the next arms
+may still need the value.
+**Verified** on both backends: `tests/cases/changed_payloads.txt`.
+
+## 257. A payload could be used after it was given away — **FIXED**
+
+Found 2026-12-24. After `when m { some(g) => eat(g), none => {} }` a second match on
+`m` read the part that `eat` had dropped. It is E0382 now, except when the second
+match does not name the part.
+**Verified** on both backends: `tests/cases/changed_payloads.txt`.
+
+## 258. `drop` was missing after a move on one way — **FIXED**
+
+Found 2026-12-24. A value given away in an `if` inside another `if` never ran `drop`
+on the ways that kept it.
+**Verified** on both backends: `tests/cases/moved_on_one_way.txt`, and the random
+programs of `tests/random_programs.rs`, which expect every `drop` once.
+
+## 259. Writes through `&mut` were lost in threads, handlers, closures and loops — **FIXED**
+
+Found 2026-12-24. In the body of a `spawn` or `par for`, in the arm of a handler, in
+a closure, and for the variable of a loop, `bump(&mut n)` changed a copy that nothing
+read. `n` has the new value there now.
+**Verified** on both backends: `tests/cases/lent_variables.txt`.
+
+## 260. A closure sometimes shared the variable it had captured — **FIXED**
+
+Found 2026-12-24. A closure copies the variables it uses. If the variable was also
+lent with `&mut` somewhere, it used the variable itself: calls changed each other's
+result, and a closure that outlived the function was refused. It always copies now,
+and each call starts from the copy.
+**Verified** on both backends: `tests/cases/lent_variables.txt`.
+
+## 261. A variable lent with `&mut` could not be used after an `await` — **FIXED**
+
+Found 2026-12-24. Such a program was refused with E0202, or printed the value from
+before the change. The variable now moves with the task.
+**Verified** on both backends: `tests/cases/lent_variables.txt`.
+**Limit:** a fixed-size array and a `&mut` borrow cannot be used after an `await`
+(E0202). Use a list, or borrow again. The error now shows where.
+
+## 262. `select` arms that receive nothing — **FIXED**
+
+Found 2026-12-24. `v = recv(c) => ..` was refused with an error about types that did
+not name the cause. The arm waits on the channel itself, `v = c => ..`; anything
+else is E0124. An arm's value was lost when it had another type than the channel.
+**Verified** on both backends: `tests/cases/lent_variables.txt`.
+
+## 263. Gradients followed names instead of values — **FIXED**
+
+Found 2026-12-24. `tape`, `backward` and `grad` found the taped numbers by the names
+of variables in the source.
+
+- Wrong gradients without an error: through a helper with a loop or an early
+  `return` (1 instead of 13), through a branch or a loop variable that starts as a
+  plain number, and through a helper whose variables have names that the caller uses
+  too.
+- Recursion, and `backward` in a helper, did not build (E0300).
+- `backward` or `grad` on a number that no `tape(..)` went into, or that went
+  through a list, a record, an option, a result, program state, a `dyn` value or a
+  closure in a container, is the new error E0132. So is a rounded number.
+- `pow`, `min`, `max` and `clamp` of a `grad` value stopped in the back end. They are
+  E0202, as `sin` was.
+
+**Verified** on both backends: `tests/cases/gradients.txt`. Each operation is compared
+there with a numerical derivative.
+**Limits:** natively, more than 524,288 `tape(..)` values in use on one thread stop with
+E0405. A loop gives back the values of each pass, unless a variable outside the loop
+keeps one of them or a number computed from one. `grad_of` is numerical, with a step
+of 0.001.
+
+## 264. Changing an element with `drop` ran `drop` twice — **FIXED**
+
+Found 2026-12-24, in builds after 2026-12-19. `for t in gs { t.id = 5 }` made a second
+record for the element and dropped both. It is E0507 now: write `gs[i].id = 5`.
+`hs[1].g.id = 8` dropped the old value although only its field changed.
+**Verified** on both backends: `tests/cases/changed_elements.txt`.
+
+## 265. Parts of loop elements were refused, or moved twice — **FIXED**
+
+Found 2026-12-24.
+
+- `for o in options { if let some(p) = o { eat(p) } }` was refused with E0382, as if
+  every pass had the same element. So was `options[i]` in a loop.
+- A part of a variable from outside the loop could be given away again when the
+  variable got a new value on some passes only. That is E0382 now.
+
+**Verified** on both backends: `tests/cases/parts_of_elements.txt`,
+`tests/cases/changed_payloads.txt`.
+**Limit:** giving away an element that has no `drop`, or a part of it, does not mark
+the list: `eat(xs[0])` twice is accepted.
+
+## 266. `for (a, b) in xs` used up the list and refused arrays — **FIXED**
+
+Found 2026-12-24. The list could not be used after such a loop (E0382), unlike after
+`for x in xs`. `for (a, b) in [(1, 2)]` was refused with E0110. The names stand for
+the parts of each element now, and the list stays as it is. A `for` over a map says
+to use `map_entries` or `map_keys`.
+**Verified** on both backends: `tests/cases/taken_apart.txt`.
+**Limit:** the names cannot be patterns: `for ((a, b), c) in xs` is E0005.
+
+## 267. `val (a, b) = ..` ignored parts, and crashed the compiler — **FIXED**
+
+Found 2026-12-24. `val (a, b) = (1, 2, 3)` ignored the 3, although E0125 is documented
+for it. `val (a, b) = xs` on a list was an internal compiler error (E0902). They are
+E0125 and E0124 now. Write `_` for a part that is not needed.
+**Verified**: `tests/cases/taken_apart.txt`.
+
+## 268. An empty body after a name was read as a record — **FIXED**
+
+Found 2026-12-24. `if done { }`, `while busy { }` and `for x in xs { }` were refused
+with E0005, because `done { }` can also be a record with its default values. In front
+of a block it is the empty body now, unless the block or more of the expression
+follows on the same line, as in `if p == Config { } { .. }`. `iris fmt` reads it the
+same way.
+**Verified** on both backends: `tests/cases/branches.txt`.
+
+## 269. The editor's rename changed other names, comments and text — **FIXED**
+
+Found 2026-12-24 in the language server (`iris lsp`).
+
+- **Rename and find references** went by spelling. Renaming a local `x` also changed
+  the `x` of other functions, in comments and in strings. They follow the meaning of
+  the name now: a local name is renamed where it can be used, and in `f".."` values.
+  A record pattern `P { x }` becomes `P { x: new }`. A name that is not local, such as
+  a function or a field, is still renamed by spelling, except where the word is a
+  local name, a comment or text.
+- **Go to definition** on a parameter went to the first function with a parameter of
+  that name.
+- **Type hints** showed `: inferred` for almost every `val` and `var`. They show the
+  type that the checker found, also in methods and inside `if`. Where it is not known
+  there is no hint. Hover and completion use the same types.
+- **Completion** offered the local names of every function. Inside a function it
+  offers those that can be used at the cursor.
+- **Names bound by patterns** had no hover, definition or completion.
+
+Limits: rename works within one file. It does nothing while the file has a syntax
+error. A function and a field of the same name are renamed together.
+**Verified** by the tests in `src/lsp/local_names.rs`.
+
+## 270. Native `str_reverse` and `split(s, "")` broke characters into bytes — **FIXED**
+
+Found 2026-12-24 by comparing the backends. Natively `str_reverse("aéz")` gave text
+that is not valid UTF-8, and `split("aéz", "")` gave four parts, two of them half a
+character. Both work on whole code points now, as the interpreter did.
+**Verified** on both backends: `tests/cases/text.txt`.
+
+## 271. JSON and encoded text were read too loosely — **FIXED**
+
+Found 2026-12-24 by reading `std.json` and comparing the backends on 316 inputs.
+
+- **`json_parse`** split the text at every `,` and `:`. A comma inside a value or a
+  nested object gave wrong pairs. It reads the whole object now, and nested values
+  stay JSON text.
+- **`json_encode`** did not escape: `["k", "say \"hi\""]` gave `{"k":"say "hi""}`.
+- **`json_query`** gave a value from text that is not JSON, such as
+  `{"a": 1} trailing`, in native code only. Both backends give `""` now.
+- **`hex_decode` and `base64_decode`** made up bytes for characters that do not
+  belong there, and the backends differed. They give `""` for such text.
+
+**Verified** on both backends: `tests/cases/json_text.txt` and `tests/cases/text.txt`.
+
+## 272. Wrong values in `std.math`, `std.fmt`, `std.time`, `std.testing` and `std.uncertainty` — **FIXED**
+
+Found 2026-12-24 by reading each module and running it at its limits.
+
+| Call | Before | Now |
+|---|---|---|
+| `pow_i64(2, 62)`, `combinations(60, 30)` | stopped with E0409 | the exact number |
+| `gcd(4, -6)` | `-2` | `2` |
+| `tanh(400.0)` | `NaN` | `1` |
+| `hypot(3.0e-8, 4.0e-8)` | `0` | `0.00000005` |
+| `normalize_angle(1.0e9)` | ran one turn at a time, so an infinite angle never ended | one step |
+| `sprintf("%.2f", ["1.999"])` | `1.90` | `2.00` |
+| `sprintf("%.1f", ["9.99"])` | `9.0` | `10.0` |
+| `sprintf("%x", ["255"])` | `255` | `ff` |
+| ISO time of -1 ms | `1970-01-01T00:00:00.00-1Z` | `1969-12-31T23:59:59.999Z` |
+| `assert_approx_eq` with NaN | passed | fails |
+| `prob_exceeds_threshold(10.0, 1.0, 0.0)` | `0.5` for every input | `0.999999999999999` |
+
+`iris` also printed an effect error for `sprintf` and then said there were no errors:
+two parts of the check looked up the same name in a different order.
+**Verified** on both backends: `tests/cases/library.txt`.
+
+## 273. CSV fields with commas, hidden files and SVG text — **FIXED**
+
+Found 2026-12-24.
+
+- **`std.csv` and `std.table`** follow RFC 4180. A field with a comma, a quote or a line
+  break was written without quotes and came back as several fields.
+- **`std.path`**: `.hidden` had the extension `hidden` and no stem. `dirname("a//b")`
+  was `a/`. `join_path("", "b")` was `/b`, the root folder.
+- **`std.svg`** wrote `<` and `&` in text as they are, so the file was not valid.
+
+**Verified** on both backends: `tests/cases/library.txt`.
+
+## 274. Files were cut short, changed or lost without an error — **FIXED**
+
+Found 2026-12-24 and 2026-12-25.
+
+- **`copy_file`** went through text. In native code a file with a zero byte was cut
+  there: 2 of 10 bytes were copied and the result was `ok(true)`. Each line end of a
+  text file grew by one byte.
+- **`read_text`** of such a file gave the part before the zero byte as `ok`. It is an
+  error now; use `file_read_bytes`.
+- **`r+`** opened a file in which every write failed, on both backends.
+- **A mode that does not exist**, such as `rw`, opened the file anyway, and `rw`
+  emptied it. `file_open` gives 0 now.
+- **A closed file handle** crashed the program when used again. Calls on it do nothing
+  and say so.
+- **`file_lines`** split lines longer than 8,191 bytes, in native code only.
+- **A full disk** shows only when the last bytes are written. Writing reports it now.
+- **Reasons for a failure** were different on the two backends. Both say, for example,
+  `cannot read x: no such file`.
+
+Limit: file names that Windows does not allow, such as `a?b`, still give a different
+text on each backend.
+**Verified** on both backends: `tests/cases/files.txt`. The full disk was not tested.
+
+## 275. `std.kv` could lose the whole store — **FIXED**
+
+Found 2026-12-25. When the file could not be read, for example because another program
+held it, the store counted as empty. The next write replaced it, and every other key
+was gone.
+
+- **A store that cannot be read** makes every write fail and stays as it is.
+- **A write replaces the file in one step**, so a stop halfway leaves the old store.
+- **Keys and values that the file cannot hold**, such as a key with a line break, are
+  refused. They were reported as kept.
+- **`kv_delete`** on a store that does not exist created an empty file.
+
+Limits: use one store from one program at a time. `kv_put`, which is new, does not wait
+for the disk. See the [library reference](stdlib-reference.md#kv).
+**Verified** on both backends: `tests/test_kv_store.iris`, `tests/cases/library.txt` and,
+for a locked file on Windows, `tests/confined_programs.rs`.
+
+## 276. HTTP answers and requests were read wrongly — **FIXED**
+
+Found 2026-12-25 with a server that answers in unusual but valid ways, on both backends.
+
+- **Client.** The sizes in a chunked answer became part of the body. An answer that
+  broke off was reported as complete. A server that kept the connection open made
+  the client wait for its time limit. A space in the URL went out as it is. Host names
+  over 255 bytes overwrote memory in native code.
+- **`http_header`** found a header only with the same capitals.
+- **Server.** It read the connection once, so it lost the body of a request that came in
+  two parts. It reads one whole request now, at most a few seconds for each client, and
+  gives the client time to read the answer.
+- **`tcp_read_async`** ignored the read timeout of the connection.
+- **WebSocket** frames over 65,535 bytes were written with a wrong length.
+
+**Verified** on both backends: `tests/http_exchange.rs`, `tests/test_websocket_frames.iris`
+and `tests/test_http_parsing.iris`.
+
+## 277. HTTPS on Linux and macOS did not check the server — **FIXED**
+
+Found 2026-12-25 by reading the native client. `http_get` accepted any certificate.
+When the encrypted connection failed, it sent the request without encryption.
+`http_send` gave no answer for `https` at all. Every call now goes through the system's
+OpenSSL, checks the certificate and the host name, and fails if either is wrong.
+`tls_accept` also waited forever for a client that said nothing; it has a time limit.
+**Verified** with OpenSSL 3.5 on Windows, by building this part of the runtime against
+it and connecting to trusted, wrong-host and unknown servers. The code compiles for
+Linux and macOS and has not run there. Windows uses WinHTTP and was not affected.
+
+## 278. A program in a sandbox could leave its folders — **FIXED**
+
+Found 2026-12-25. The rules compared paths as text.
+
+- **A link** inside an allowed folder led out of it: a native program could read, write
+  and list `in/link/..` when only `in` was allowed. Both backends compare the place a
+  path really leads to.
+- **The interpreter** did not check `mkdir`, `readdir`, `path_exists`, `remove_file` and
+  the Python calls, and compared capitals on Windows, so `PRIVATE` passed a rule
+  against `private`.
+- **Host rules** in the interpreter looked at the end of the whole URL, so a path that
+  ends in an allowed name passed. On Windows a redirect could lead to any host.
+- **`..` and names of devices** were refused without any policy too, so
+  `serial_open("COM3")` always failed. They are refused only while a policy is in force.
+
+**Verified**: `tests/sandbox_paths.rs` on both backends, the host rules by a unit test in
+`src/security.rs`.
+
+## 279. Names that are not English did not work on Windows — **FIXED**
+
+Found 2026-12-25 in native code. `né日.txt` was written as `nÃ©æ—¥.txt`, and the real
+file was not found. The same went for folders, environment variables, program
+arguments, text typed at the keyboard and the output of `shell`. All of these use
+Windows' own wide characters now.
+**Verified** on both backends: `tests/cases/files.txt`. Typed input and a console with an
+old code page were checked by hand.
+
+## 280. Shell, Python and serial ports — **FIXED**
+
+Found 2026-12-25 in both backends.
+
+- **`py_eval` and `py_call`** passed code through the shell in quotes, so quotes and `%`
+  in the code changed it. Output was cut at 64 KB, and a second call overwrote the
+  result of the first. Python is started directly now, and each call has its own result.
+- **`serial_configure`** used the form of `stty` that only Linux has. It sets the port on
+  Windows and macOS too, and says when it cannot.
+- **`lib_open`** gave -1 in the interpreter and 0 in native code when a library is
+  missing (#41). Both give 0.
+
+**Verified** on both backends: `tests/cases/files.txt` and `tests/test_serial_packets.iris`.
+Serial ports were tested through files and pipes, not with a device.
+
+## 281. The interpreter printed everything at the end — **FIXED**
+
+Found 2026-12-25. Under `IRIS_FORCE_INTERP=1` the output appeared when the program
+ended. A prompt before `read_line` was not visible, a server printed nothing, the output
+of `shell` came first, and lines of several threads came in the wrong order. The command
+line prints at once now. Programs that use the compiler as a library still get the text
+as a whole.
+**Verified** by hand with prompts, pipes and threads; `tests/http_exchange.rs` needs it for
+its server.
+
+## 282. No program could be built for WebAssembly — **FIXED**
+
+Found 2026-12-25. The C runtime did not compile for wasm32, because a block header has
+40 bytes there and the runtime needs a multiple of 16. The test took the failure for a
+missing toolchain and passed.
+**Verified** with the WASI SDK's libraries and Node: `tests/wasm_target_codegen.rs`. It is
+skipped when `IRIS_WASI_SYSROOT` is not set.
+
+## 283. `std.ais` took a missing reading for a safe one — **FIXED**
+
+Found 2026-12-25.
+
+- **Self model.** A reading that was missing or not a number gave
+  `safe true, critical false, risk 0`. It gives `safe false, critical true, risk 1`.
+- **Safety rules** on a value that is not a number passed. They fail now. A rule on a
+  variable that the state does not have passed as well; it stops the program (E0406).
+- **A homeostat** kept `NaN` in its accumulated error after its sensor worked again.
+- **A learned model** did the same after one bad sample.
+- **`model_load`** left out a line that is not a number, so every weight after it got the
+  wrong place. It gives an empty list.
+- **`adaptive_predict_with_uncertainty`** derived the variance from the prediction itself.
+  It is the mean squared error of the recorded predictions; before there are two, it is
+  infinite and the confidence is 0.
+
+**Verified** on both backends: `tests/cases/autonomy.txt`.
+
+## 284. Wrong results in `std.rl`, `std.ml` and `std.tensor` — **FIXED**
+
+Found 2026-12-25.
+
+- **Exploration** never chose the last action, and replay never drew the newest entry.
+- **Scaling** turned a column of small numbers, such as `0.0000001` and `0.0000002`,
+  into zeros. `r2_score` gave 1 for such targets, whatever the prediction.
+- **`tanh`** of large numbers was `NaN`.
+- **A failed training step or model run** gave the loss `0` or an empty answer as `ok`. It
+  gives `NaN` or an error.
+- **`tensor_attention`** used `exp(score)` as the weight, so the weights did not add up
+  to 1.
+- **A tensor element outside its shape** gave another element, and tensors of different
+  sizes were added as far as the first one went. Both stop with E0403.
+
+**Verified** on both backends: `tests/cases/autonomy.txt`, and `tests/ml_libraries.rs` for
+training steps and model runs. In the interpreter these were fixed later, in #313.
+
+## 285. Program state and limits of programs run inside another — **FIXED**
+
+Found 2026-12-25 in the interpreter, which `std.reflect`, `std.meta` and `iris evolve` use.
+
+- **State of an earlier program.** Program state was kept by the address of the module. A
+  later program at the same address found its `var` already set.
+- **Limits for each call.** The step limit counted from zero in every call, so a program
+  with many calls ran far longer than allowed. The gates of `iris evolve` were affected
+  too. The limit covers the whole run now, so a candidate that passed before may be
+  refused; raise `max_interpreter_steps` if it is right.
+- **First values of `var`** ran without the check for effects.
+- **Deep recursion** ended the whole process when the caller's stack was small.
+- **Transactions** in the same folder on different threads used the same journal name.
+
+Limit: the step limit covers time, not memory.
+**Verified**: `tests/confined_programs.rs`.
+
+## 286. The JIT stopped at `sin` and `cos` of the same value — **FIXED**
+
+Found 2026-12-25. LLVM joins `sin(x)` and `cos(x)` into one call, `sincos`, which MinGW's C
+library does not have for the JIT to find. Programs built with `--emit binary` were not
+affected.
+**Verified** on Windows: `tests/orc_jit_in_process.rs` and `tests/evolving_turtle.rs`.
+
+## 287. `std.meta` could not replace a public function — **FIXED**
+
+Found 2026-12-25. The span of a function began after `pub`, so the edited source had the
+word twice. Source that brings a module of the standard library was refused; files are
+still refused there.
+**Verified**: `tests/confined_programs.rs`.
+
+## 288. Programs started in the same second got the same `uuid()` — **FIXED**
+
+Found 2026-12-25. The native `uuid()` began from the clock in whole seconds. Ten programs
+started one after the other printed one ID between them, and now print ten. Both backends take
+the 122 random bits from the operating system.
+
+`random_bytes_hex` and `ed25519_generate_keypair` gave an empty text when the system had no
+random numbers, which was always so on WASI. The program now stops, and WASI has a source of its
+own. `random_bytes_hex` also gave at most 1 MiB without saying so. It gives up to 1 GiB, and stops
+on a count that is negative or larger.
+**Verified**: `tests/test_crypto_vectors.iris` and `tests/uuid_and_random.rs` on Windows, both
+backends. The WASI source compiles; no program has run with it.
+
+## 289. `iris test --sandbox` ran tests without a sandbox — **FIXED**
+
+Found 2026-12-25. Every command accepts `--sandbox`, but only `run`, `profile`, `dap` and
+`--emit` applied it. A test or a benchmark could start a shell command, and `bug-report --run` and
+`watch` did not pass the option on. The options that every command accepts are now applied
+before the command starts, and passed to each `iris` it starts.
+**Verified**: `tests/global_options.rs` for `run`, `test`, `bench`, `profile` and `bug-report`;
+`watch` by hand.
+
+## 290. `iris check --strict-effects` found nothing — **FIXED**
+
+Found 2026-12-25. `check` and `test` ignored the option (#289), so a function declared
+`effect alloc` that prints passed. Three more faults showed once it worked:
+
+- The `effect` clause of a method was never compared with its body, on any command. It is now, and
+  a method with effects needs a clause.
+- The errors had no place in the source, and used codes that `iris explain` gives another
+  meaning. A missing clause is E0307 (was E0301), an effect that the caller does not have is E0308
+  (was E0302), and a clause that leaves an effect out is E0309 (was E0303). E0305 and E0306 have
+  explanations now.
+- 21 functions of the library had incomplete clauses. Two were public before this version:
+  `http_serve_keepalive` and `http_serve_tls` can stop the program, and now say `throw`.
+
+A callback taken out of a list is refused (E0305), because the compiler cannot tell which
+function it is.
+**Verified**: `tests/global_options.rs`, `tests/stdlib_strict_effects.rs`,
+`tests/effect_clauses_survive_mangling.rs`.
+
+## 291. `hmac_verify` told where a wrong signature differs — **FIXED**
+
+Found 2026-12-25. It compared with `==`, which stops at the first difference, though the book
+called it constant-time. It now uses `timing_safe_equal`. The time itself was not measured.
+`hmac_simple` is `sha256(key + ":" + data)`, not an HMAC. The book recommends `hmac_sha256_hex`
+now, and `projects/lattice_audit`, which labelled its seal HMAC-SHA256, uses it.
+
+## 292. `iris bench` refused programs with a `bring` — **FIXED**
+
+Found 2026-12-25. It read the one file alone. Its "Eval" time was the build, the first start and
+the program together: 2.0 s for a program that takes 8 ms. The phases are now parse, compile,
+build and run, and it times a program that has started before, because Windows scans a new file
+first.
+
+Three faults on the way:
+
+- Evaluation looked for the end of the program every 50 ms, so each `--emit eval` waited up to
+  that long. It now looks after 1 ms, then after a twentieth of the time so far.
+- A program that the system refused to start was reported as "no result after 10s".
+- `iris test` and `iris bench` gave a type error without its code and line.
+**Verified**: `tests/global_options.rs`.
+
+## 293. A GPU build needed CUDA's math library for functions it never ran — **FIXED**
+
+Found 2026-12-25 by `tests/cuda_offload.rs`. `--gpu cuda` compiled every function that could run
+on a device, so `bring std.tensor` alone asked for NVIDIA's `libdevice` (for `exp`, `tanh`) and
+the build stopped on a computer without the CUDA toolkit. It now compiles the bodies of `par for`
+loops, the `@kernel` functions and what they call.
+
+**Limit:** no kernel has run on an NVIDIA GPU; the tests run the device code on the CPU.
+
+## 294. Two programs could turn an angle for ever — **FIXED**
+
+Found 2026-12-25. `wrap180` in `projects/mission_intelligence` and `wrap_angle` in
+`projects/turtlesim_autopilot` added or took away one turn at a time until the angle was in
+range. An infinite angle never is, and for a very large one the step is lost in rounding. Both now
+use arithmetic, and the autopilot stops the turtle when its pose is not a finite number.
+**Verified** on both backends: `projects/mission_intelligence/selftest.iris` and
+`projects/turtlesim_autopilot/simulate.iris` assert ordinary, very large and infinite angles.
+
+## 295. A native program did not find the compiler's libraries — **FIXED**
+
+Found 2026-12-25. `iris run`, `iris test` and `--emit eval` build a program in a temporary folder.
+It looked for `iris_evolve_host` and `iris_net_tls` in its own folder, in `target/` and on the
+`PATH`, but not beside the `iris` that started it, so `std.evolve` and TLS sockets failed when the
+compiler was not on the `PATH`. On Linux and macOS a program did not look in its own folder
+either. Programs now look in their own folder, then beside the compiler that started them
+(`IRIS_HOST_DIR`, which the compiler sets), then where they did before. `std.ui` does too.
+
+`evolve_open` gave one error for a missing library and for a manifest that is not valid. It now
+says which of the two it was.
+
+The C runtime also did not compile for macOS: it used `INT_MAX` without `<limits.h>`.
+**Verified** on Windows: `tests/std_evolve_module.rs`. For Linux and macOS the runtime was only
+compiled, with Zig 0.17.1 for Linux x64 (glibc and musl) and macOS ARM64, not run.
+
+## 296. `read_key` and `read_password` ignored piped input on Windows — **FIXED**
+
+Found 2026-12-25. Native programs on Windows read these from the keyboard even when the input was
+a pipe or a file, so `echo secret | program` waited for ever. Now they read the input that the
+program was given.
+
+- At the end of the input, `read_key` gives -1 on both backends. The interpreter gave 0.
+- A password with letters outside ASCII came out in the console's code page. It is UTF-8 now.
+- The interpreter showed a password while it was typed, and `read_key` waited for Enter. It now
+  does what native code does.
+- `term_rows` and `term_cols` gave leftover memory when the output was not a terminal. They give
+  24 and 80. The interpreter gave these even in a terminal, and now gives the real size.
+- `read_line` in the interpreter dropped every line end character at the end of a line. Both
+  backends now drop one line end.
+
+**Verified** on both backends with pipes: `tests/keyboard_input.rs`. In a Windows console, by
+hand: single keys, an arrow key, a password with `é` and a backspace, and the size of the window.
+**Limit:** in a Linux or macOS terminal this has not been tried; the code only compiles for them.
+
+## 297. `iris pkg` could delete other folders and run commands, and locks were not repeatable — **FIXED**
+
+Found 2026-12-25.
+
+**Security.** An install trusted what a package's `iris.toml` said, also for a dependency of a
+dependency that the project never named.
+
+- A dependency's name is the folder that an install replaces. A package with a dependency called
+  `../../../precious`, or a full path, deleted that folder and put its own files there.
+- A git address such as `--upload-pack=COMMAND` was read by git as an option and ran the command.
+- The project's own `name` is the file that `iris pkg build` writes and `iris pkg clean --all`
+  removes. A project named `../../mine` wrote or removed a file outside its folder.
+
+A project's name is a plain file name now. Names of dependencies have letters, digits, `-`, `_`
+and `.` between them. Git addresses, branches, tags and commits cannot be empty or start with `-`.
+Anyone who installed a package from a source they do not trust with an older version should check
+their files.
+
+**Versions.**
+
+- `rev = ".."` worked only for the newest commit, so `iris pkg install --locked` failed as soon as
+  the repository had a new one. An older commit, a shortened name, and a tag or branch that changed
+  in an installed project work now.
+- The checksum in `iris.lock` covered git's own files, which hold times and paths, and the
+  system's path separator. A git dependency could not be verified on a second machine, nor a
+  package with folders on another system. Checksums cover the source only now. For a `path`
+  dependency they leave out build results. Locks from older versions are still accepted where
+  they were made.
+- The lock held the full path of a `path` dependency. It is relative to the project now.
+- After a change from `path` to `git`, an install updated what the `path` install had left. Where
+  that was a link, it was the user's own repository. It is replaced by a new clone now.
+- `iris pkg update NAME` reported success for a name that is not a dependency.
+- An install over a git dependency that was edited in `.iris/deps` could write the checksum of the
+  edited files to the lock. It names the files and stops now; `iris pkg clean` discards them.
+
+**The short form.** `iris install` was an older, separate installer, not `iris pkg install` as the
+book says. It refused dependencies in braces, wrote no lock, checked no names, and used the folder
+`iris_packages`. It is the same command now. `iris install URL` still puts one package in
+`iris_packages`, for a folder without an `iris.toml`.
+
+**The manifest.** `iris pkg add` and `iris pkg remove` wrote `iris.toml` anew, without its comments,
+its `authors` and any section that `iris pkg` does not use. They change the one dependency now.
+
+**Verified** on Windows with git 2 and local repositories: `tests/pkg_git.rs`.
+**Limit:** a `path` dependency of a downloaded package can still name any folder that the user can
+read. Its files are copied or linked into `.iris/deps`, not changed.
+
+## 298. `iris bundle` deleted the folder it was given — **FIXED**
+
+Found 2026-12-25. `iris bundle -o FOLDER`, `--install --install-dir FOLDER` and
+`--uninstall --install-dir FOLDER` deleted everything in `FOLDER` first, whatever it was. The same
+held for the default folder of an app with the title of another program. They now replace or
+remove a folder only if it is empty or has the `app.json` of an earlier bundle of the same app.
+Otherwise they stop and leave it as it is.
+
+**Verified** on Windows: `tests/app_bundle.rs`.
+
+## 299. Programs came without the TLS and evolution libraries — **FIXED**
+
+Found 2026-12-25. `std.net` loads `iris_net_tls` for TLS sockets, and `std.evolve` loads
+`iris_evolve_host`.
+
+- `iris bundle` left both out. It now adds each one that the program can reach a call of.
+- `iris upgrade` replaced the compiler and the UI library only. The old `iris_evolve_host`, which
+  contains a whole compiler, stayed. All libraries are replaced now, also while a program has one
+  open.
+- The packages for Linux and macOS, and the Windows ARM64 archive, had neither library.
+- `iris setup ui` installs them too, and `iris doctor` and `iris setup list` report them.
+- Programs also look in `share/iris` beside the compiler's folder, and on Linux and macOS in
+  `/usr/local/lib`, `/usr/share/iris` and `/usr/local/share/iris`, where the packages put them.
+
+**Verified** on Windows: `tests/app_bundle.rs` and `tests/upgrade_logic.rs`. The package scripts
+were checked for syntax, and the workflow files with the tests in `.github/scripts`.
+**Limit:** no Linux or macOS package has been built or installed with this change.
+
+## 300. `-o` could replace the source file — **FIXED**
+
+Found 2026-12-25. `iris build app.iris -o app.iris` replaced the program's source with the binary,
+and `iris docs`, `iris bindgen` and `--emit` did the same with their output. On Linux and macOS,
+`iris build app` did it without `-o` for a source with no extension. All of them stop with an error
+now and leave the file as it is.
+
+On Windows, `-o app` wrote a program called `app`, which the system does not start by name. It
+writes `app.exe` now.
+
+**Verified** on Windows: `tests/dev_commands.rs`. **Limit:** the case without `-o` needs a system
+where programs have no `.exe`, and has not been run.
+
+## 301. The result of `main` was printed as raw memory — **FIXED**
+
+Found 2026-12-25. `iris run` and `--emit eval` print what the entry function returns. In native code
+a list, tuple, record, choice, option, result, map or fixed array went to the function that prints
+a `str`, which showed whatever bytes were there. The interpreter printed something else again for
+some of them. Both print the value's text now, as `to_str` gives it. A function, a channel or a
+task has no text, and nothing is printed. A `str` result was not released, which
+`IRIS_LEAK_CHECK=1` reported.
+
+**Verified** on both backends, natively with `IRIS_LEAK_CHECK=1`: `tests/eval_results.rs`.
+
+## 302. A closure that captures something was refused inside a returned value — **FIXED**
+
+Found 2026-12-25. `(f, k)`, `some(f)`, `ok(f)`, a list, a map or a record with a closure `f` that uses
+a variable of the function was E0202 when the function returned it. Returning `f` alone worked.
+
+**Verified** on both backends: `tests/test_closure_results.iris`.
+
+## 303. `iris repl` ran earlier input again — **FIXED**
+
+Found 2026-12-25. The prompt kept the session as text and ran all of it for each new input.
+
+- `val r = random()` had another number each time it was used, and `push(xs, 2)` or `n = n + 1` did not
+  last. Input with an effect was the worst case: a file was written again with each later line.
+- Many values had no output, or a wrong type in `:type` and `:env`.
+- Errors named a line of the hidden program, not of the input.
+- A module that was brought from a file, a record defined twice, and input over several lines often
+  failed.
+
+Variables are kept as values now, so each input runs once. A later definition replaces the earlier
+one with its name. Errors point into the input. A variable that was moved is E0382, as in a file.
+
+**Verified** on Windows: `tests/repl_interactive_evaluation_of_iris_source_lines.rs`.
+**Limits:** the prompt uses the interpreter, so it is slower than native code. One input stops after
+1,000,000,000 steps. A variable whose type has a `Drop` is not dropped when the session ends. A
+variable that holds a borrow is computed again from its text for each input that uses it.
+
+## 304. `iris profile` measured wrongly and lost its report — **FIXED**
+
+Found 2026-12-25.
+
+- The time of a function without its callees was an estimate, and could exceed what it took. The
+  flame graph and the folded stacks counted calls, not time.
+- Only direct calls were counted. Calls through closures, `dyn` and `impl Drop` were left out, and a
+  function that calls itself counted its time several times.
+- `bring "file.iris"` failed. So did a program that ran for more than 10,000,000 steps.
+- A program that failed or called `exit` gave no report. Its exit status was not passed on.
+
+All of these are measured now, and the report comes after the program ends, however it ends.
+
+**Verified** on Windows: `tests/profile_command.rs`.
+**Limits:** it measures the interpreter, so the proportions can differ in native code. Threads that
+the program starts are not measured. A function whose last act is to call itself runs as a loop and
+counts as one call.
+
+## 305. A closed output stopped `iris` with an internal error — **FIXED**
+
+Found 2026-12-25. `iris --emit ir app.iris | head -1` ended with a Rust panic message once `head` had
+what it needed. `iris` now ends without a message and with status 141, as other command-line
+programs do.
+
+**Verified** on Windows: `tests/dev_commands.rs`.
+
+## 306. Words and types of other languages had misleading errors — **FIXED**
+
+Found 2026-12-25.
+
+- `import`, `struct`, `enum`, `class`, `interface`, `namespace` and similar words at the start of a
+  definition gave an error about the next word. The error now names the IRIS word, with a fix
+  where one word can replace the other.
+- `i16` and `u16` were accepted as names of types although IRIS has no such types. They are E0111 now,
+  with `i32` and `u32` as the suggestion.
+
+**Verified:** `tests/diagnostics/foreign_*.iris` and `tests/diagnostics/unknown_type_i16.iris`.
+
+## 307. Errors about files left out the file — **FIXED**
+
+Found 2026-12-25.
+
+- `iris run`, `build`, `profile`, `embedded` and `--emit` said that "the specified file" was not found
+  without naming it. The same held for a file that is not UTF-8 text, also when another file
+  brings it.
+- `iris bundle FILE` bundled the entry of the project when `FILE` did not exist, and `main.iris` when
+  `iris.toml` could not be read. Both are errors now.
+- `iris bug-report` wrote the user's home folder, and so often the user's name, into files that are made
+  to be shared. It writes `~` now. The program's own source is copied as it is.
+- `iris pkg help` printed to the error stream.
+
+**Verified** on Windows: `tests/dev_commands.rs`, `tests/app_bundle.rs` and `tests/pkg_git.rs`.
+
+## 308. Programs with a user interface took gigabytes to compile — **FIXED**
+
+Found 2026-12-25. The compiler gives every value its type, and each copy of a record type copied all its
+fields, with the fields of the records in them. The copies share one list now.
+
+Measured on one Windows machine with a test build of the compiler, over 384 programs from `tests/`,
+`projects/` and `examples/`: 96 s instead of 230 s in total, and at most 337 MB instead of 1,977 MB.
+`projects/day_trader` went from 12.2 s and 1,977 MB to 4.8 s and 318 MB. The IR of all programs is the
+same as before, except for the order that #309 describes.
+
+## 309. Building a program twice could give two different outputs — **FIXED**
+
+Found 2026-12-25. When a function called several instances of generic functions over containers
+(`def ident[F[_], T](c: F<T>) -> F<T>`), the instances came out in another order in each run of the
+compiler. The program did the same, but its bytes differed. They follow the order of the calls now.
+
+**Verified** on Windows: `tests/reproducible_output.rs` compiles 29 programs five times each.
+
+## 310. A message of several lines lost its end and its position — **FIXED**
+
+Found 2026-12-25. When a native program stopped with `panic("one\ntwo")`, or with an `assert` that has
+such a message, `iris run` and `--emit eval` showed the first line only, without the position in the
+source. The program on its own and the interpreter showed all of it.
+
+**Verified** on both backends: `tests/runtime_errors/several_lines.iris`.
+
+## 311. Records and choices became numbers in JSON — **FIXED**
+
+Found 2026-12-24, changed 2026-12-25. `json_stringify(User { name: "Ada", age: 36 })` gave
+`{"0":"Ada","1":36}`, and a choice named its variant by number. A field added in the middle of a
+record changed the meaning of everything saved before. Records use their field names now, and
+choices the name of the variant: `{"name":"Ada","age":36}` and `{"tag":"Circle","fields":[2.0]}`.
+Renaming a field or a variant therefore changes the JSON.
+
+**Verified** on both backends: `tests/cases/json_text.txt`, `tests/test_json_auto.iris`.
+
+## 312. TensorFlow models got the wrong inputs and gave wrong numbers — **FIXED**
+
+Found 2026-12-25, when the library was first at hand.
+
+- IRIS took the last placeholder and the last result of the graph as input and output. Models with
+  several of them, or with variables, got the wrong ones or did not run. It reads the signature of the
+  model now, and takes inputs and outputs in the order of their names.
+- Every output was read as 32-bit floats. Integers, booleans and 64-bit floats came out as other
+  numbers, partly from memory after the result. They are converted now; text is refused.
+- Inputs beyond the first were left out without a message. The number has to match now.
+- Runs of one model in several threads shared one error status.
+
+**Verified** on Windows on both backends with TensorFlow 2.18.1: `tests/ml_libraries.rs`, with four of
+TensorFlow's own sample models. **Limits:** inputs are 32-bit floats, and only one signature is used.
+
+## 313. LibTorch models ran in training mode — **FIXED**
+
+Found 2026-12-25.
+
+- A model saved while training kept dropping values at random during inference. Models run in
+  evaluation mode now, and in training mode only during a training step.
+- A training target of another shape was stretched to fit, so the model learned something else. It is
+  refused, and the weights stay as they are.
+- In the interpreter, a training step that failed had the loss 0. It is `NaN`, as in native code.
+- A model whose file name has letters outside the Windows code page did not load.
+- When two threads used LibTorch first at the same time, one could see half of the plugin's functions.
+
+**Verified** on Windows on both backends with LibTorch 2.1.0: 200 training steps agree with gradients
+worked out by hand (`tests/ml_libraries.rs`). The race between two threads was found by reading, and
+has no test.
+
+## 314. A model could not take a single number — **FIXED**
+
+Found 2026-12-25. A tensor without dimensions, `tensor_pair([2.0], [])` with a `list<i64>`, gave an empty
+answer in native code for all three libraries, without a message. The interpreter accepted it.
+
+**Verified** on both backends: `tests/fixtures/ml/tensorflow_models.iris`.
+
+## 315. The old ONNX Runtime of Windows was preferred to an installed one — **FIXED**
+
+Found 2026-12-25. Windows 11 has an ONNX Runtime of its own, 1.17 on the test computer. Windows finds it
+before any copy on `PATH`, and IRIS looked in `C:\onnxruntime\lib` last, so a current version there was
+never used and newer models did not load. IRIS uses the installed copy now, if the user or an
+administrator owns the file. Without that condition, any user of a shared computer could have placed a
+library in `C:\` for the others to run.
+
+**Verified** on Windows with ONNX Runtime 1.26.0 in `C:\onnxruntime`: `tests/ml_libraries.rs` loads
+models that 1.17 refuses. The refusal of a file with another owner was read, not run.
+
+## 316. Memory corruption when a host's threads call IRIS — **FIXED**
+
+Found 2026-12-25. The runtime leaves out its locks until a program starts a thread. Two hosts start threads
+without its knowledge:
+
+- **Libraries from `iris build --shared`.** Eight Python threads that called one through `ctypes` got wrong
+  text and access violations within seconds.
+- **The interpreter**, in programs that run models from several `spawn` blocks: wrong results and a crash
+  (0xC0000005).
+
+Both lock from the first call now.
+
+**Verified** on Windows: `host_threads_may_call_at_the_same_time` in `tests/shared_library_build.rs`,
+`threads_share_the_runtime` in `src/runtime_bindings.rs`, and the threaded parts of `tests/ml_libraries.rs`.
+
+## 317. Programs that checked nothing — **FIXED**
+
+Found 2026-12-24. Thirteen `main` functions in `projects/`, `examples/` and `tools/` had no assertion.
+All check their results now. The board programs do it while compiling, so nothing is added to their code
+but a call. Three findings:
+
+- `projects/self_evolving_scanner` lost every TXT record on Windows, where `nslookup` prints the text two
+  lines below its name. It records them now.
+- `tools/neural_dialogue/train_lm.iris` claimed to train by backpropagation through time. It is a model of
+  word pairs. It says so, and compares its loss with the lowest that the data allows.
+- `tools/conversational_evolution/conversational_organism.iris` called a fixed table of replies an evolved
+  organism.
+
+**Verified:** all run, natively and in the interpreter where they are not made for a board. `mt5_signal` was
+run on made-up prices, the DNS programs against `example.com`.
+
+## 318. ONNX Runtime complained about API versions — **FIXED**
+
+Found 2026-12-25 by a user, whose program printed "The requested API version [24] is not available" and
+six more lines like it. IRIS asked the library for its newest API first and then for each older one.
+ONNX Runtime 1.17, the copy that comes with Windows 11, prints an error for each version it does not
+have. IRIS asks for the library's own version first now. The user interface library had two more faults:
+
+- It still preferred the copy of Windows to an installed one. It follows the order of #315 now, with the
+  same condition on the owner of the file.
+- It loaded ONNX Runtime and a model that finds people whenever a camera was opened. It does so now when a
+  program first asks for people in the picture (`iris_ui_camera_neural_dets`), so that call takes longer
+  and opening a camera takes less time.
+
+**Verified** on Windows: with 1.17.1 the old code printed 9 lines and the new code none; with 1.26.0 neither
+did (`onnx_works_quietly_with_the_old_copy_of_windows` in `tests/ml_libraries.rs`, and the unit tests of
+`crates/iris_ui_host/src/neural.rs`). No camera was opened for this check.
+
+## 319. Starting a program took seconds — **FIXED**
+
+Found 2026-12-25: seconds passed between F5 and the first line of a program. Every start read, checked and
+compiled the whole program and all library functions that it could reach, and linked it again.
+
+| Milliseconds until a program has ended (Windows, 8 cores) | Before | After |
+|---|---|---|
+| Small program, first start | 2,659 | 683 |
+| Small program, started again | 1,570 | 24 |
+| `round_tracker` as it was then, first start | 7,086 | 4,882 |
+| `round_tracker`, started again | 3,915 | 269 |
+| F5 in the editor until the first output | 3,040 | 1,000 |
+
+A finished program is kept in `~/.iris/cache/runs` and used again as long as its files, its libraries, the
+options and the compiler are the same. Large programs are compiled in several parts at the same time, and
+library functions that nothing calls are not compiled. What was found on the way:
+
+- The cache of compiled objects had no limit in size, and a file could be read while another run wrote it.
+  It is limited to 512 MB now and
+  the programs to 400 MB, and files appear in one step.
+- `--no-cache` had no effect on `iris run`.
+- Ending `iris run` left the program running.
+- Text without a line break stayed in a buffer when the output was not a terminal, so it never appeared
+  in the editor.
+
+**Limits:** the first start of a new program is still the slow one. A part of it is Windows checking the new file
+(about 0.7 s on the test computer), which IRIS cannot avoid.
+
+**Verified** on Windows: `tests/quick_start.rs`.
+
+## 320. The editor extension knew too little, and some of it was wrong — **FIXED**
+
+Found 2026-12-25, extension 1.2.0:
+
+- Completion, hover and "go to definition" knew no function of the standard library.
+- Many snippets did not compile; 61 of 129 were rewritten.
+- "Generate Documentation" showed raw HTML.
+- F5 always started the debugger, which interprets the program, even without a breakpoint.
+
+**Verified** with extension 1.3.0: `tests/editor_extension.rs` compiles all snippets and compares the extension's
+word lists with the compiler; `npm run test:host` starts VS Code and runs F5, completion and definitions.
+
+## 321. Calls into other libraries: crashes and wrong numbers — **FIXED**
+
+Found 2026-12-25 in `std.ffi` and the built-in functions under it:
+
+| Program | Before | Now |
+|---|---|---|
+| Two `spawn` blocks that use memory cells (`out_new`) | access violation | works |
+| `out_i64(cell, 2305843009213693951)` | read outside the cell | 0, as for any index outside |
+| `ffi_call_f64(m, "sqrt", 144.0)`, the example of the language reference | 0 or garbage | 12 |
+| `ffi_call_args(..)` in native code | did not link | works |
+| A C function that returns the `int` -1 | 4294967295 | -1 with `c_call_i32` |
+| A function that the library does not have | -1, 0.0 or "", like a real answer | `lib_has`, and an error from `c_call_*` |
+
+C passes a `double` in another register than a whole number. IRIS passed everything as whole numbers. The type of
+the argument decides now, and `CArg` in `std.ffi` names it where IRIS has no such type.
+
+A C function that relied on the old way, and took the bits of an `f64` as an `int64_t`, has to be changed. In this
+repository only the ROS 2 bridge did; `std.ros2` sends it the bits itself now.
+
+**Limits:** `call_i64` still reads the whole register, because it cannot know that the function returns an `int`. The
+code for Linux, macOS and 64-bit ARM is written but has not run.
+
+**Verified** on Windows on both backends: `tests/test_ffi_full.iris`, `tests/test_ffi_out_cells.iris`, and with ROS 2
+Humble `tests/ros2_live.rs`.
+
+## 322. The small camera picture was noisier than it had to be — **FIXED**
+
+Found 2026-12-25. `ui_native_camera_sample_grid` shrinks a camera picture. It took four points for each cell of the
+grid, of about 44 at 1280 by 720, so most of the noise stayed. It takes the mean of all of them now.
+
+**Verified** with pictures of known content: `crates/iris_ui_host/src/camera.rs`. No camera was opened.
+
+## 323. Assigning to a captured variable changes the closure's copy, without a word — **FIXED**
+
+Found 2026-12-26. A closure, a `spawn` block and a `par for` work on copies of the variables around them, so
+`each(xs, |x: f64| { sum = sum + x })` leaves the `sum` outside as it was. That is the rule of the language, but nothing
+said so. The compiler now warns (**W0005**) at the line of the write and names the variable. The program is still built.
+To give a result back, use a loop, return the value or pass a `&mut` parameter. If the copy is meant, name it inside the
+closure: `var sum = sum`. Tests: `tests/copied_writes.rs`.
+
+## 324. `val b = a & 3` gave `a`, without a word — **FIXED**
+
+Found 2026-12-26 while checking the examples of the [book](BOOK.md). IRIS has no operator `&` between two values. The
+parser ended the statement before the `&` and read `&3` as the next one:
+
+| Program | Before | Now |
+|---|---|---|
+| `val b = a & 3` | `b` is `a` | error E0005: use `band(a, 3)` |
+| `val b = a 3`, `return a 3` | the `3` is dropped | error E0005 |
+| `val b = a println("x")` | runs both | error E0005: a `;` or a new line is missing |
+
+The [language reference](SPEC.md) always asked for a `;` between two statements on one line; now the compiler does too.
+A program without it has to be changed. In this repository, 2 of 546 programs were.
+
+**Verified:** `tests/diagnostics/bitwise_and.iris`, `bitwise_and_in_condition.iris` and
+`two_statements_on_a_line.iris`, and the parser tests in `src/parser/parse.rs`.
+
+## 325. Writing a field of a record is slow in a tight loop — **FIXED**
+
+Found 2026-12-26 with the benchmarks. The result was right, but `r.x = v` made a new record with the changed field, which
+costs a memory allocation. Native code now writes into the record itself when nothing else can see it. Nanoseconds per
+write on the development computer:
+
+| Record | Before | Now |
+| --- | --- | --- |
+| Local variable | 18 | 2 |
+| Through a `&mut` parameter | 92 | 6 to 7 |
+| With text or a list among its fields | 193 | 21 |
+| Element of a list | 178 | 77 |
+
+**Limit:** a record that something else still holds is copied as before. The interpreter always copies. Tests:
+`tests/field_writes.rs`, `tests/test_field_writes.iris`.
+
+Reading a list through a `&mut` parameter was slow for a similar reason, and no longer is: 20 million reads took
+447 ms and take 12 ms.
+
+## 326. Writes and comparisons that were silently wrong — **FIXED**
+
+Found 2026-12-26 while working on #323, #325 and the limits below. All of them compiled without a word:
+
+- `r.arr[i] = v` for a fixed array in a record was lost inside a loop, `if` or `when`, or stopped with E0900.
+- A closure that captured a `[str; N]` saw later writes to the variable outside.
+- `xs == ys`, evaluated twice for lists that changed in between, gave the first answer again.
+- The interpreter lost writes through a slice.
+
 ## RC1 capability boundaries (2026-09-01)
 
 The following are deliberate supported boundaries rather than silent stubs:
@@ -4619,8 +8713,8 @@ The following are deliberate supported boundaries rather than silent stubs:
   Compiler/interpreter-host execution supports analysis, IR emission, and
   checked edits; standalone native binaries report the service unavailable.
 - HTTPS and remote LLM calls are verified through WinHTTP on Windows with normal
-  system certificate validation. Non-Windows runtimes currently report TLS
-  unavailable and reject HTTPS before sending a request.
+  system certificate validation. Linux and macOS use the system's OpenSSL and
+  check the certificate and host name (#277); this has not run on those systems.
 - Local ONNX/PyTorch/TensorFlow model lifecycle APIs are real host integrations,
   but successful inference or training requires the matching SDK, shared
   libraries, and a compatible model. Pure registry/health/degradation behavior

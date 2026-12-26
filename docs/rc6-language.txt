@@ -1,0 +1,985 @@
+cli build --error-format Set required=false default=["human"] choices=["human", "json"]
+cli build --gpu Set required=false default=[] choices=[]
+cli build --gui SetTrue required=false default=["false"] choices=[]
+cli build --no-cache SetTrue required=false default=["false"] choices=[]
+cli build --pgo-generate SetTrue required=false default=["false"] choices=[]
+cli build --pgo-use Set required=false default=[] choices=[]
+cli build --sandbox SetTrue required=false default=["false"] choices=[]
+cli build --shared SetTrue required=false default=["false"] choices=[]
+cli build --simd SetTrue required=false default=["false"] choices=[]
+cli build --strict-effects SetTrue required=false default=["false"] choices=[]
+cli build --strict-ownership SetTrue required=false default=["false"] choices=[]
+cli build --target Set required=false default=[] choices=[]
+cli build --weights Set required=false default=[] choices=[]
+cli build -D --define Append required=false default=[] choices=[]
+cli build -g --debug SetTrue required=false default=["false"] choices=[]
+cli build -h --help Help required=false default=[] choices=[]
+cli build -o --output Set required=false default=[] choices=[]
+cli build 1:<file> Set required=false default=[] choices=[]
+cli iris --dump-ir-after Set required=false default=[] choices=[]
+cli iris --emit Set required=false default=["ir"] choices=["ir", "llvm", "llvm-complete", "cuda", "cuda-ptx", "simd", "jit", "pgo-instrument", "pgo-optimize", "graph", "onnx", "onnx-binary", "eval", "binary", "tensorrt", "python-ext"]
+cli iris --error-format Set required=false default=["human"] choices=["human", "json"]
+cli iris --gpu Set required=false default=[] choices=[]
+cli iris --max-depth Set required=false default=["250"] choices=[]
+cli iris --max-steps Set required=false default=["1000000"] choices=[]
+cli iris --no-cache SetTrue required=false default=["false"] choices=[]
+cli iris --pgo-generate SetTrue required=false default=["false"] choices=[]
+cli iris --pgo-use Set required=false default=[] choices=[]
+cli iris --sandbox SetTrue required=false default=["false"] choices=[]
+cli iris --simd SetTrue required=false default=["false"] choices=[]
+cli iris --strict-effects SetTrue required=false default=["false"] choices=[]
+cli iris --strict-ownership SetTrue required=false default=["false"] choices=[]
+cli iris --target Set required=false default=[] choices=[]
+cli iris --weights Set required=false default=[] choices=[]
+cli iris -D --define Append required=false default=[] choices=[]
+cli iris -V --version Version required=false default=[] choices=[]
+cli iris -g --debug SetTrue required=false default=["false"] choices=[]
+cli iris -h --help Help required=false default=[] choices=[]
+cli iris -o --output Set required=false default=[] choices=[]
+cli iris 1:<file> Set required=false default=[] choices=[]
+cli iris 2:<program_args> Append required=false default=[] choices=[]
+cli run --error-format Set required=false default=["human"] choices=["human", "json"]
+cli run --gpu Set required=false default=[] choices=[]
+cli run --no-cache SetTrue required=false default=["false"] choices=[]
+cli run --pgo-generate SetTrue required=false default=["false"] choices=[]
+cli run --pgo-use Set required=false default=[] choices=[]
+cli run --sandbox SetTrue required=false default=["false"] choices=[]
+cli run --simd SetTrue required=false default=["false"] choices=[]
+cli run --strict-effects SetTrue required=false default=["false"] choices=[]
+cli run --strict-ownership SetTrue required=false default=["false"] choices=[]
+cli run --target Set required=false default=[] choices=[]
+cli run --weights Set required=false default=[] choices=[]
+cli run -D --define Append required=false default=[] choices=[]
+cli run -g --debug SetTrue required=false default=["false"] choices=[]
+cli run -h --help Help required=false default=[] choices=[]
+cli run -o --output Set required=false default=[] choices=[]
+cli run 1:<file> Set required=false default=[] choices=[]
+cli run 2:<program_args> Append required=false default=[] choices=[]
+completion Self
+completion abs
+completion and
+completion arange
+completion args
+completion array_to_list
+completion assert
+completion async_any
+completion async_readable
+completion async_recv
+completion async_sleep
+completion async_writable
+completion async_yield
+completion atomic
+completion atomic_add
+completion atomic_load
+completion atomic_new
+completion atomic_store
+completion backward
+completion band
+completion barrier
+completion base64_decode
+completion base64_encode
+completion bitnot
+completion bitset_clear
+completion bitset_count
+completion bitset_get
+completion bitset_new
+completion bitset_set
+completion bor
+completion bxor
+completion ceil
+completion cell
+completion cell_get
+completion cell_set
+completion chan
+completion chan_len
+completion chan_send
+completion chan_try_recv
+completion channel
+completion char_at
+completion clamp
+completion clock_us
+completion concat
+completion const_assert
+completion contains
+completion cos
+completion cross_entropy
+completion cwd
+completion datetime_format
+completion datetime_now
+completion datetime_timestamp
+completion db_close
+completion db_exec
+completion db_exec_params
+completion db_open
+completion db_query
+completion db_query_params
+completion densify
+completion deque_back
+completion deque_front
+completion deque_len
+completion deque_new
+completion deque_pop_back
+completion deque_pop_front
+completion deque_push_back
+completion deque_push_front
+completion dtensor
+completion dtensor_add
+completion dtensor_backward
+completion dtensor_div
+completion dtensor_grad
+completion dtensor_item
+completion dtensor_matmul
+completion dtensor_mul
+completion dtensor_relu
+completion dtensor_sigmoid
+completion dtensor_sub
+completion dtensor_sum
+completion dtensor_tanh
+completion dtensor_tape
+completion dtensor_to_list
+completion einsum
+completion ends_with
+completion env_get
+completion env_set
+completion env_var
+completion eprintln
+completion err
+completion exec_cmd
+completion exit
+completion exit_code
+completion exp
+completion ffi_call
+completion ffi_call_args
+completion ffi_call_cell
+completion ffi_call_f64
+completion ffi_call_i64
+completion ffi_call_str
+completion ffi_call_void
+completion ffi_close
+completion ffi_has
+completion ffi_open
+completion file_exists
+completion file_lines
+completion file_read_all
+completion file_write_all
+completion fill
+completion find
+completion floor
+completion format
+completion gc_collect
+completion gc_stats
+completion grad
+completion grad_of
+completion handle
+completion hash
+completion hex_decode
+completion hex_encode
+completion http_get
+completion http_get_async
+completion http_post
+completion http_post_json
+completion http_request
+completion input
+completion iris_eval
+completion iris_eval_i64
+completion iris_reflection_available
+completion iris_validate
+completion is_err
+completion is_inf
+completion is_nan
+completion is_none
+completion is_ok
+completion is_some
+completion join
+completion json_stringify
+completion layer
+completion len
+completion linspace
+completion list
+completion list_add
+completion list_all
+completion list_any
+completion list_axpy
+completion list_concat
+completion list_contains
+completion list_count
+completion list_dir
+completion list_dot
+completion list_drop
+completion list_enumerate
+completion list_filter
+completion list_flatten
+completion list_get
+completion list_index_of
+completion list_insert
+completion list_len
+completion list_map
+completion list_max
+completion list_mean
+completion list_min
+completion list_mul_elem
+completion list_new
+completion list_norm
+completion list_pop
+completion list_push
+completion list_reduce
+completion list_relu
+completion list_remove
+completion list_reverse
+completion list_scale
+completion list_set
+completion list_sigmoid
+completion list_slice
+completion list_softmax
+completion list_sort
+completion list_sorted
+completion list_std
+completion list_sub
+completion list_sum
+completion list_take
+completion list_unique
+completion list_zip
+completion log
+completion log2
+completion map
+completion map_contains
+completion map_entries
+completion map_get
+completion map_keys
+completion map_len
+completion map_new
+completion map_remove
+completion map_set
+completion map_values
+completion math_e
+completion math_inf
+completion math_pi
+completion matmul
+completion max
+completion min
+completion mkdir
+completion mse_loss
+completion mut
+completion mutex
+completion mutex_lock
+completion mutex_new
+completion mutex_unlock
+completion nnz
+completion none
+completion not
+completion ok
+completion ones
+completion option
+completion or
+completion output
+completion panic
+completion par_map
+completion parse_f64
+completion parse_i64
+completion path_join
+completion pid
+completion pop
+completion pow
+completion print
+completion println
+completion push
+completion python_call
+completion python_eval
+completion python_exec
+completion python_version
+completion random
+completion random_range
+completion read_f64
+completion read_i64
+completion read_key
+completion read_line
+completion read_password
+completion recv
+completion recv_timeout
+completion reflect_available
+completion reflect_eval
+completion reflect_eval_i64
+completion reflect_validate
+completion regex_find_all
+completion regex_match
+completion regex_replace
+completion regex_replace_all
+completion remove_file
+completion repeat
+completion result
+completion round
+completion rust_call_f64
+completion rust_call_i64
+completion rust_call_void
+completion rust_lib_open
+completion self
+completion send
+completion sgd_step
+completion sha256
+completion shl
+completion shr
+completion sign
+completion sin
+completion sleep_ms
+completion slice
+completion some
+completion sorted_keys
+completion sparse
+completion sparsify
+completion split
+completion sqrt
+completion starts_with
+completion static_assert
+completion str_bytes
+completion str_chars
+completion str_count
+completion str_index
+completion str_pad_left
+completion str_pad_right
+completion str_replace
+completion str_reverse
+completion tan
+completion tape
+completion task
+completion task_cancel
+completion task_cancelled
+completion task_done
+completion task_group
+completion task_group_cancel
+completion task_group_join
+completion tcp_accept
+completion tcp_close
+completion tcp_connect
+completion tcp_connect_async
+completion tcp_listen
+completion tcp_read
+completion tcp_write
+completion tcp_write_async
+completion term_clear
+completion term_cols
+completion term_cursor
+completion term_reset
+completion term_rows
+completion term_set_color
+completion term_show_cursor
+completion thread_count
+completion time_now_ms
+completion timeout
+completion to_f64
+completion to_lower
+completion to_str
+completion to_upper
+completion transaction_begin
+completion transaction_commit
+completion transaction_depth
+completion transaction_rollback
+completion trim
+completion type_of
+completion udp_close
+completion udp_open
+completion udp_recv
+completion udp_send
+completion unit
+completion unwrap
+completion unwrap_err
+completion uuid
+completion weak_alive
+completion weak_ref
+completion weak_upgrade
+completion where
+completion wrapping_add
+completion wrapping_mul
+completion wrapping_sub
+completion zeros
+effects abort alloc, sys
+effects argc alloc, env
+effects args alloc, env
+effects argv alloc, env
+effects assert throw
+effects async_any alloc, thread
+effects async_cancel thread
+effects async_is_cancelled thread
+effects async_is_done thread
+effects async_readable alloc, net
+effects async_recv alloc, thread
+effects async_sleep time
+effects async_writable alloc, net
+effects async_yield alloc, thread
+effects atomic alloc, thread
+effects atomic_add thread
+effects atomic_load thread
+effects base64_decode alloc
+effects base64_encode alloc
+effects bitset_clear alloc
+effects bitset_count alloc
+effects bitset_get alloc
+effects bitset_new alloc
+effects bitset_set alloc
+effects cancel alloc, thread
+effects cancellation_requested thread
+effects chacha20_poly1305_open alloc
+effects chacha20_poly1305_seal alloc
+effects chan_close alloc, thread
+effects chan_len alloc, thread
+effects chan_new alloc
+effects chan_recv alloc, thread
+effects chan_select alloc, thread
+effects chan_send alloc, thread
+effects chan_try_recv alloc, thread
+effects channel alloc
+effects char_at alloc
+effects clock_us time
+effects concat alloc
+effects csprng_hex alloc, random
+effects cwd alloc, fs
+effects datetime_format alloc, time
+effects datetime_now alloc, time
+effects datetime_timestamp time
+effects db_close ffi
+effects db_exec ffi
+effects db_exec_params alloc, ffi
+effects db_open ffi
+effects db_query alloc, ffi
+effects db_query_params alloc, ffi
+effects deque_back alloc
+effects deque_front alloc
+effects deque_len alloc
+effects deque_new alloc
+effects deque_pop_back alloc
+effects deque_pop_front alloc
+effects deque_push_back alloc
+effects deque_push_front alloc
+effects dir_create alloc, fs
+effects dir_delete alloc, fs
+effects dir_list alloc, fs
+effects dlclose alloc, ffi
+effects dlopen alloc, ffi
+effects dlsym alloc, ffi
+effects dtensor alloc
+effects dtensor_add alloc
+effects dtensor_backward alloc
+effects dtensor_div alloc
+effects dtensor_grad alloc
+effects dtensor_matmul alloc
+effects dtensor_mul alloc
+effects dtensor_relu alloc
+effects dtensor_sigmoid alloc
+effects dtensor_sub alloc
+effects dtensor_sum alloc
+effects dtensor_tanh alloc
+effects dtensor_tape alloc
+effects dtensor_to_list alloc
+effects ed25519_keypair alloc, random
+effects ed25519_sign alloc
+effects ed25519_verify alloc
+effects env_get alloc, env
+effects env_set env
+effects eprintln io
+effects err alloc
+effects eval alloc, reflect
+effects eval_i64 alloc, reflect
+effects exec_cmd alloc, sys
+effects exit alloc, sys
+effects exit_code env
+effects ffi_call ffi
+effects ffi_call_args ffi
+effects ffi_call_cell ffi
+effects ffi_call_f64 ffi
+effects ffi_call_i64 ffi
+effects ffi_call_str alloc, ffi
+effects ffi_call_void ffi
+effects ffi_close ffi
+effects ffi_has ffi
+effects ffi_open ffi
+effects ffi_out_free ffi
+effects ffi_out_get_f32 ffi
+effects ffi_out_get_f64 ffi
+effects ffi_out_get_i32 ffi
+effects ffi_out_get_i32_i64 ffi
+effects ffi_out_get_i64 ffi
+effects ffi_out_get_str alloc, ffi
+effects ffi_out_get_str_range alloc, ffi
+effects ffi_out_get_u8 ffi
+effects ffi_out_len ffi
+effects ffi_out_new alloc, ffi
+effects ffi_out_set_f32 ffi
+effects ffi_out_set_f64 ffi
+effects ffi_out_set_i32 ffi
+effects ffi_out_set_i64 ffi
+effects ffi_out_set_u8 ffi
+effects ffi_out_write_bytes ffi
+effects file_append alloc, fs
+effects file_close alloc, fs
+effects file_delete alloc, fs
+effects file_exists alloc, fs
+effects file_lines alloc, fs
+effects file_open alloc, fs
+effects file_read alloc, fs
+effects file_read_all alloc, fs
+effects file_read_bytes alloc, fs
+effects file_read_lines alloc, fs
+effects file_rename alloc, fs
+effects file_size alloc, fs
+effects file_write alloc, fs
+effects file_write_all alloc, fs
+effects file_write_bytes alloc, fs
+effects format alloc
+effects gc_collect alloc
+effects gc_collect_call alloc
+effects gc_stats alloc
+effects gc_stats_map alloc
+effects getenv alloc, env
+effects getline alloc, io
+effects hex_decode alloc
+effects hex_encode alloc
+effects hkdf_sha256 alloc
+effects hmac_sha256 alloc
+effects hmac_sha256_verify alloc
+effects http_get alloc, net
+effects http_get_async alloc, net
+effects http_post alloc, net
+effects http_post_json alloc, net
+effects http_request alloc, net
+effects iris_eval alloc, reflect
+effects iris_eval_i64 alloc, reflect
+effects iris_ffi_call alloc, ffi
+effects iris_panic throw
+effects iris_validate alloc, reflect
+effects join alloc
+effects json_stringify alloc
+effects kill alloc, sys
+effects list alloc
+effects list_all alloc
+effects list_any alloc
+effects list_contains alloc
+effects list_count alloc
+effects list_dir alloc, fs
+effects list_drop alloc
+effects list_enumerate alloc
+effects list_filter alloc
+effects list_flatten alloc
+effects list_get alloc
+effects list_index_of alloc
+effects list_insert alloc
+effects list_len alloc
+effects list_map alloc
+effects list_max alloc
+effects list_min alloc
+effects list_new alloc
+effects list_pop alloc
+effects list_push alloc
+effects list_reduce alloc
+effects list_remove alloc
+effects list_reverse alloc
+effects list_set alloc
+effects list_sorted alloc
+effects list_sum alloc
+effects list_take alloc
+effects list_unique alloc
+effects list_with_capacity alloc
+effects list_zip alloc
+effects listdir alloc, fs
+effects map alloc
+effects map_contains alloc
+effects map_entries alloc
+effects map_get alloc
+effects map_insert alloc
+effects map_keys alloc
+effects map_len alloc
+effects map_new alloc
+effects map_remove alloc
+effects map_set alloc
+effects map_values alloc
+effects map_with_capacity alloc
+effects mkdir alloc, fs
+effects monotonic time
+effects none alloc
+effects now time
+effects now_ms time
+effects now_us time
+effects ok alloc
+effects option_new alloc
+effects panic throw
+effects path_exists alloc, fs
+effects path_join alloc
+effects pclose alloc, sys
+effects pid env
+effects pop alloc
+effects popen alloc, sys
+effects print io
+effects println io
+effects push alloc
+effects py_call alloc, ffi
+effects py_eval alloc, ffi
+effects py_get alloc, ffi
+effects py_import alloc, ffi
+effects py_set alloc, ffi
+effects python_call alloc, ffi
+effects python_eval alloc, ffi
+effects python_exec alloc, ffi
+effects python_version alloc, ffi
+effects raise alloc, sys
+effects random random, time
+effects random_float random, time
+effects random_int random, time
+effects random_range random, time
+effects random_seed random, time
+effects read_key io
+effects read_line alloc, io
+effects read_password alloc, io
+effects recv_timeout alloc, thread
+effects reflect_eval alloc, reflect
+effects reflect_eval_i64 alloc, reflect
+effects reflect_validate alloc, reflect
+effects regex_find_all alloc
+effects regex_replace alloc
+effects regex_replace_all alloc
+effects remove_file alloc, fs
+effects repeat alloc
+effects replace alloc
+effects result_new alloc
+effects rust_call_f64 ffi
+effects rust_call_i64 ffi
+effects rust_call_void ffi
+effects rust_lib_open ffi
+effects seed random
+effects setenv alloc, env
+effects sha256 alloc
+effects signal alloc, sys
+effects sleep time
+effects sleep_ms time
+effects sleep_us time
+effects slice alloc
+effects some alloc
+effects sorted_keys alloc
+effects spawn alloc, thread
+effects spawn_async alloc, thread
+effects split alloc
+effects sprintf alloc
+effects std.assert.assert_eq throw
+effects std.assert.assert_err throw
+effects std.assert.assert_false throw
+effects std.assert.assert_ne throw
+effects std.assert.assert_none throw
+effects std.assert.assert_ok throw
+effects std.assert.assert_some throw
+effects std.assert.assert_true throw
+effects std.async.chan_new alloc, thread
+effects std.async.chan_recv alloc, thread
+effects std.async.chan_send alloc, thread
+effects std.async.spawn alloc, thread
+effects std.async.task_group_cancel alloc, thread
+effects std.async.task_group_join alloc, thread
+effects std.async.task_group_new alloc, thread
+effects std.async.task_group_spawn alloc, thread
+effects std.env.argc alloc, env
+effects std.env.args alloc, env
+effects std.env.argv alloc, env
+effects std.env.cwd alloc, env
+effects std.env.getenv alloc, env
+effects std.env.set_cwd alloc, env
+effects std.env.setenv alloc, env
+effects std.ffi.dlclose alloc, ffi
+effects std.ffi.dlopen alloc, ffi
+effects std.ffi.dlsym alloc, ffi
+effects std.ffi.py_call alloc, ffi
+effects std.ffi.py_eval alloc, ffi
+effects std.fmt.format alloc
+effects std.fmt.print io
+effects std.fmt.printf alloc, io
+effects std.fmt.println io
+effects std.fmt.sprintf alloc
+effects std.fs.append alloc, fs
+effects std.fs.delete alloc, fs
+effects std.fs.exists alloc, fs
+effects std.fs.file_size alloc, fs
+effects std.fs.list_dir alloc, fs
+effects std.fs.read_bytes alloc, fs
+effects std.fs.read_file alloc, fs
+effects std.fs.read_lines alloc, fs
+effects std.fs.write_bytes alloc, fs
+effects std.fs.write_file alloc, fs
+effects std.http.get alloc, net
+effects std.http.post alloc, net
+effects std.http.request alloc, net
+effects std.io.flush io
+effects std.io.getline io
+effects std.io.putline alloc, io
+effects std.io.read_line io
+effects std.io.write io
+effects std.net.resolve_host alloc, net
+effects std.net.tcp_accept alloc, net
+effects std.net.tcp_close alloc, net
+effects std.net.tcp_connect alloc, net
+effects std.net.tcp_listen alloc, net
+effects std.net.tcp_recv alloc, net
+effects std.net.tcp_send alloc, net
+effects std.net.udp_bind alloc, net
+effects std.net.udp_close alloc, net
+effects std.net.udp_recv alloc, net
+effects std.net.udp_send alloc, net
+effects std.proc.exit alloc, sys
+effects std.proc.spawn alloc, sys
+effects std.random.random random, time
+effects std.random.random_float random, time
+effects std.random.random_int random, time
+effects std.random.seed random, time
+effects std.string.concat alloc
+effects std.sys.abort alloc, sys
+effects std.sys.exit alloc, sys
+effects std.sys.pclose alloc, sys
+effects std.sys.popen alloc, sys
+effects std.sys.system alloc, sys
+effects std.term.read_key io
+effects std.term.term_cols io
+effects std.term.term_rows io
+effects std.time.monotonic time
+effects std.time.now time
+effects std.time.now_ms time
+effects std.time.now_us time
+effects std.time.sleep time
+effects std.time.sleep_ms time
+effects str_bytes alloc
+effects str_chars alloc
+effects str_pad_left alloc
+effects str_pad_right alloc
+effects str_reverse alloc
+effects string_concat alloc
+effects system alloc, sys
+effects task_cancel thread
+effects task_cancelled thread
+effects task_done thread
+effects task_group alloc
+effects task_group_cancel alloc, thread
+effects task_group_cancelled alloc, thread
+effects task_group_join alloc, thread
+effects task_group_new alloc
+effects task_group_spawn alloc, thread
+effects tcp_accept alloc, net
+effects tcp_close alloc, net
+effects tcp_connect alloc, net
+effects tcp_connect_async alloc, net
+effects tcp_listen alloc, net
+effects tcp_read alloc, net
+effects tcp_recv alloc, net
+effects tcp_send alloc, net
+effects tcp_set_timeout alloc, net
+effects tcp_write alloc, net
+effects tcp_write_async alloc, net
+effects term_clear io
+effects term_cols io
+effects term_cursor io
+effects term_reset io
+effects term_rows io
+effects term_set_color io
+effects term_show_cursor io
+effects thread_count env
+effects time_now_ms time
+effects timeout time
+effects to_lower alloc
+effects to_str alloc
+effects to_upper alloc
+effects todo throw
+effects transaction_begin transaction
+effects transaction_commit transaction
+effects transaction_depth transaction
+effects transaction_rollback transaction
+effects trim alloc
+effects type_of alloc
+effects udp_bind alloc, net
+effects udp_close alloc, net
+effects udp_open alloc, net
+effects udp_recv alloc, net
+effects udp_send alloc, net
+effects unreachable throw
+effects unwrap throw
+effects unwrap_or throw
+effects uuid alloc, random, time
+effects validate alloc, reflect
+effects vec_new alloc
+effects vec_with_capacity alloc
+explain E0001
+explain E0002
+explain E0003
+explain E0004
+explain E0005
+explain E0006
+explain E0007
+explain E0100
+explain E0101
+explain E0102
+explain E0103
+explain E0104
+explain E0105
+explain E0106
+explain E0107
+explain E0108
+explain E0109
+explain E0110
+explain E0111
+explain E0112
+explain E0113
+explain E0114
+explain E0115
+explain E0116
+explain E0117
+explain E0118
+explain E0119
+explain E0122
+explain E0123
+explain E0124
+explain E0125
+explain E0126
+explain E0127
+explain E0128
+explain E0129
+explain E0130
+explain E0131
+explain E0132
+explain E0200
+explain E0201
+explain E0202
+explain E0203
+explain E0204
+explain E0205
+explain E0206
+explain E0207
+explain E0208
+explain E0209
+explain E0210
+explain E0277
+explain E0300
+explain E0301
+explain E0302
+explain E0303
+explain E0304
+explain E0305
+explain E0306
+explain E0307
+explain E0308
+explain E0309
+explain E0373
+explain E0382
+explain E0400
+explain E0401
+explain E0402
+explain E0403
+explain E0404
+explain E0405
+explain E0406
+explain E0407
+explain E0408
+explain E0409
+explain E0410
+explain E0500
+explain E0501
+explain E0507
+explain E0509
+explain E0515
+explain E0596
+explain E0597
+explain E0900
+explain E0901
+explain E0902
+explain W0005
+stdlib-api sha256 2448e1da78ed979d7bd7a7254d73d608aa292e00c522abee82ee64ad50606fa5
+symbol ! Bang
+symbol != NotEq
+symbol % Percent
+symbol %= PercentEq
+symbol & Amp
+symbol && AmpAmp
+symbol ( LParen
+symbol ) RParen
+symbol * Star
+symbol *= StarEq
+symbol + Plus
+symbol += PlusEq
+symbol , Comma
+symbol - Minus
+symbol -= MinusEq
+symbol -> Arrow
+symbol . Dot
+symbol .. DotDot
+symbol ..= DotDotEq
+symbol / Slash
+symbol /= SlashEq
+symbol : Colon
+symbol :: DoubleColon
+symbol ; Semi
+symbol < LAngle
+symbol <= LtEq
+symbol <> LtGt
+symbol = Eq
+symbol == EqEq
+symbol => FatArrow
+symbol > RAngle
+symbol >= GtEq
+symbol ? Question
+symbol ?? QuestionQuestion
+symbol @ At
+symbol [ LBracket
+symbol ] RBracket
+symbol { LBrace
+symbol | Pipe
+symbol || PipePipe
+symbol } RBrace
+word async Async
+word await Await
+word bool Bool
+word break Break
+word bring Bring
+word by By
+word catch Catch
+word choice Choice
+word const Const
+word continue Continue
+word def Def
+word defer Defer
+word defmacro DefMacro
+word dyn Dyn
+word effect Effect
+word else Else
+word extern Extern
+word f32 F32
+word f64 F64
+word false BoolLit(false)
+word for For
+word i32 I32
+word i64 I64
+word i8 I8
+word if If
+word impl Impl
+word in In
+word let Let
+word loop Loop
+word match Match
+word mod Mod
+word model Model
+word move Move
+word par Par
+word pub Pub
+word raise Raise
+word record Record
+word resume Resume
+word return Return
+word select Select
+word spawn Spawn
+word str Str
+word tensor Tensor
+word to To
+word trait Trait
+word true BoolLit(true)
+word try Try
+word type Type
+word u32 U32
+word u64 U64
+word u8 U8
+word unsafe Unsafe
+word usize Usize
+word val Val
+word var Var
+word when When
+word while While
+word with With
+word yield Yield
