@@ -1,5 +1,5 @@
 {
-  "version": "1.1.0-rc3",
+  "version": "1.1.0-rc6",
   "entries": [
     {
       "path": "projects/learning_scheduler/main.iris",
@@ -266,16 +266,6 @@
     },
     {
       "path": "projects/ledger/domain.iris",
-      "mode": "module",
-      "expected": ""
-    },
-    {
-      "path": "projects/job_pipeline/main.iris",
-      "mode": "dual",
-      "expected": "job pipeline: 8 jobs, checksum=204"
-    },
-    {
-      "path": "projects/job_pipeline/jobs.iris",
       "mode": "module",
       "expected": ""
     },
@@ -565,6 +555,11 @@
       "expected": "async gateway: stopped after"
     },
     {
+      "path": "projects/atlas/core/engine.iris",
+      "mode": "dual",
+      "expected": "Atlas verified learning, expiry, canary, activation and rollback"
+    },
+    {
       "path": "projects/cli_tools/csvkit.iris",
       "mode": "module",
       "expected": ""
@@ -645,7 +640,27 @@
       "expected": "gridworld inference: learned online, adapted to a change, compared with random and the best policy"
     },
     {
+      "path": "projects/autonomous_organism/body.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
       "path": "projects/autonomous_organism/main.iris",
+      "mode": "manual",
+      "expected": ""
+    },
+    {
+      "path": "projects/autonomous_organism/selftest.iris",
+      "mode": "dual",
+      "expected": "organism: world, body, death, reflex, safety rules and lives checked"
+    },
+    {
+      "path": "projects/autonomous_organism/trials.iris",
+      "mode": "native",
+      "expected": "trials: fresh seeds, alive of 20: learner 20, reflex rules 18, frozen after era 1 2"
+    },
+    {
+      "path": "projects/autonomous_organism/view.iris",
       "mode": "module",
       "expected": ""
     },
@@ -665,12 +680,22 @@
       "expected": ""
     },
     {
-      "path": "projects/artificial_life_ecosystem/brain.iris",
-      "mode": "module",
-      "expected": ""
+      "path": "projects/artificial_life_ecosystem/evolve.iris",
+      "mode": "native",
+      "expected": "seeds 9-16, not tuned on: both species kept in 5"
     },
     {
       "path": "projects/artificial_life_ecosystem/main.iris",
+      "mode": "manual",
+      "expected": ""
+    },
+    {
+      "path": "projects/artificial_life_ecosystem/selftest.iris",
+      "mode": "dual",
+      "expected": "ecosystem: geometry, energy, hunting, genomes, births, deaths and runs checked"
+    },
+    {
+      "path": "projects/artificial_life_ecosystem/view.iris",
       "mode": "module",
       "expected": ""
     },
@@ -710,37 +735,152 @@
       "expected": ""
     },
     {
-      "path": "projects/autonomous_drone_hunter/environment.iris",
+      "path": "projects/search_rescue_drone/compare.iris",
+      "mode": "native",
+      "expected": "compared: 4 scenarios x 40 searches; found within 10 min: greedy 117, lawnmower 81"
+    },
+    {
+      "path": "projects/search_rescue_drone/main.iris",
+      "mode": "manual",
+      "expected": ""
+    },
+    {
+      "path": "projects/search_rescue_drone/search.iris",
       "mode": "module",
       "expected": ""
     },
     {
-      "path": "projects/autonomous_drone_hunter/guidance.iris",
+      "path": "projects/search_rescue_drone/selftest.iris",
+      "mode": "dual",
+      "expected": "search and rescue: geometry, area, prior, camera, supervisor, planners and missions checked"
+    },
+    {
+      "path": "projects/search_rescue_drone/view.iris",
       "mode": "module",
       "expected": ""
     },
     {
-      "path": "projects/autonomous_drone_hunter/main.iris",
+      "path": "projects/round_tracker/app.iris",
       "mode": "module",
       "expected": ""
     },
     {
-      "path": "projects/autonomous_drone_hunter/math_3d.iris",
+      "path": "projects/round_tracker/bench.iris",
+      "mode": "manual",
+      "expected": ""
+    },
+    {
+      "path": "projects/round_tracker/camera.iris",
       "mode": "module",
       "expected": ""
     },
     {
-      "path": "projects/autonomous_drone_hunter/reporter.iris",
+      "path": "projects/round_tracker/detect.iris",
       "mode": "module",
       "expected": ""
     },
     {
-      "path": "projects/autonomous_drone_hunter/sensors.iris",
+      "path": "projects/round_tracker/main.iris",
+      "mode": "manual",
+      "expected": ""
+    },
+    {
+      "path": "projects/round_tracker/pilot.iris",
       "mode": "module",
       "expected": ""
     },
     {
-      "path": "projects/autonomous_drone_hunter/types.iris",
+      "path": "projects/round_tracker/scene.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/round_tracker/score.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/round_tracker/show.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/round_tracker/timing.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/round_tracker/track.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/round_tracker/view.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/rf_emitter_tracker/app.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/rf_emitter_tracker/lidar.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/rf_emitter_tracker/locate.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/rf_emitter_tracker/main.iris",
+      "mode": "manual",
+      "expected": ""
+    },
+    {
+      "path": "projects/rf_emitter_tracker/objects.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/rf_emitter_tracker/receiver.iris",
+      "mode": "manual",
+      "expected": ""
+    },
+    {
+      "path": "projects/rf_emitter_tracker/rf_sources.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/rf_emitter_tracker/ros_link.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/rf_emitter_tracker/scanner.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/rf_emitter_tracker/sdr.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/rf_emitter_tracker/sensing.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/rf_emitter_tracker/sim.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/rf_emitter_tracker/view.iris",
       "mode": "module",
       "expected": ""
     },
@@ -750,14 +890,9 @@
       "expected": ""
     },
     {
-      "path": "projects/continuous_background_learning/controller.iris",
-      "mode": "module",
-      "expected": ""
-    },
-    {
-      "path": "projects/continuous_background_learning/display.iris",
-      "mode": "module",
-      "expected": ""
+      "path": "projects/continuous_background_learning/compare.iris",
+      "mode": "native",
+      "expected": "compared: 6 scenarios x 3 modes"
     },
     {
       "path": "projects/continuous_background_learning/learner.iris",
@@ -766,7 +901,7 @@
     },
     {
       "path": "projects/continuous_background_learning/main.iris",
-      "mode": "module",
+      "mode": "manual",
       "expected": ""
     },
     {
@@ -775,7 +910,17 @@
       "expected": ""
     },
     {
-      "path": "projects/continuous_background_learning/types.iris",
+      "path": "projects/continuous_background_learning/rig.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/continuous_background_learning/selftest.iris",
+      "mode": "dual",
+      "expected": "learning rig: plant, learner, gate, learner thread and runs checked"
+    },
+    {
+      "path": "projects/continuous_background_learning/view.iris",
       "mode": "module",
       "expected": ""
     },
@@ -836,36 +981,46 @@
     },
     {
       "path": "projects/jit_superoptimizer/main.iris",
+      "mode": "manual",
+      "expected": ""
+    },
+    {
+      "path": "projects/jit_superoptimizer/rewrite.iris",
       "mode": "module",
       "expected": ""
     },
     {
-      "path": "projects/jit_superoptimizer/synthesizer.iris",
+      "path": "projects/jit_superoptimizer/search.iris",
       "mode": "module",
       "expected": ""
     },
     {
-      "path": "projects/jit_superoptimizer/verifier.iris",
+      "path": "projects/jit_superoptimizer/selftest.iris",
+      "mode": "dual",
+      "expected": "superoptimizer: semantics, validation, rewrites, width limits and search checked"
+    },
+    {
+      "path": "projects/jit_superoptimizer/view.iris",
       "mode": "module",
       "expected": ""
     },
     {
-      "path": "projects/mission_intelligence/display.iris",
-      "mode": "module",
-      "expected": ""
-    },
-    {
-      "path": "projects/mission_intelligence/environment.iris",
-      "mode": "module",
-      "expected": ""
-    },
-    {
-      "path": "projects/mission_intelligence/inference.iris",
+      "path": "projects/mission_intelligence/governor.iris",
       "mode": "module",
       "expected": ""
     },
     {
       "path": "projects/mission_intelligence/main.iris",
+      "mode": "manual",
+      "expected": ""
+    },
+    {
+      "path": "projects/mission_intelligence/mission.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/mission_intelligence/monitor.iris",
       "mode": "module",
       "expected": ""
     },
@@ -875,12 +1030,22 @@
       "expected": ""
     },
     {
-      "path": "projects/mission_intelligence/safety.iris",
+      "path": "projects/mission_intelligence/selftest.iris",
+      "mode": "dual",
+      "expected": "mission: geometry, physics, monitor, governor and five scenarios checked"
+    },
+    {
+      "path": "projects/mission_intelligence/soak.iris",
+      "mode": "native",
+      "expected": "without the governor: 280 of 280 runs crossed a limit"
+    },
+    {
+      "path": "projects/mission_intelligence/spacecraft.iris",
       "mode": "module",
       "expected": ""
     },
     {
-      "path": "projects/mission_intelligence/types.iris",
+      "path": "projects/mission_intelligence/view.iris",
       "mode": "module",
       "expected": ""
     },
@@ -895,32 +1060,32 @@
       "expected": ""
     },
     {
-      "path": "projects/quadrotor_autopilot/controller.iris",
+      "path": "projects/quadrotor_autopilot/autopilot.iris",
       "mode": "module",
       "expected": ""
     },
     {
-      "path": "projects/quadrotor_autopilot/ekf.iris",
+      "path": "projects/quadrotor_autopilot/estimator.iris",
       "mode": "module",
       "expected": ""
     },
     {
       "path": "projects/quadrotor_autopilot/main.iris",
+      "mode": "manual",
+      "expected": ""
+    },
+    {
+      "path": "projects/quadrotor_autopilot/selftest.iris",
+      "mode": "dual",
+      "expected": "quadrotor autopilot: missions validated, flown in calm and gusts, geofence abort landed"
+    },
+    {
+      "path": "projects/quadrotor_autopilot/vehicle.iris",
       "mode": "module",
       "expected": ""
     },
     {
-      "path": "projects/quadrotor_autopilot/math_utils.iris",
-      "mode": "module",
-      "expected": ""
-    },
-    {
-      "path": "projects/quadrotor_autopilot/physics.iris",
-      "mode": "module",
-      "expected": ""
-    },
-    {
-      "path": "projects/quantum_simulator/algorithms.iris",
+      "path": "projects/quadrotor_autopilot/view.iris",
       "mode": "module",
       "expected": ""
     },
@@ -936,11 +1101,21 @@
     },
     {
       "path": "projects/quantum_simulator/main.iris",
+      "mode": "manual",
+      "expected": ""
+    },
+    {
+      "path": "projects/quantum_simulator/register.iris",
       "mode": "module",
       "expected": ""
     },
     {
-      "path": "projects/quantum_simulator/schrodinger.iris",
+      "path": "projects/quantum_simulator/selftest.iris",
+      "mode": "dual",
+      "expected": "quantum simulator: gates, validation, Bell, GHZ, Grover and measurement checked"
+    },
+    {
+      "path": "projects/quantum_simulator/view.iris",
       "mode": "module",
       "expected": ""
     },
@@ -1162,6 +1337,216 @@
     {
       "path": "projects/ui_studio/main.iris",
       "mode": "manual",
+      "expected": ""
+    },
+    {
+      "path": "projects/iris_py_ctypes/iris_core/lib.iris",
+      "mode": "manual",
+      "expected": ""
+    },
+    {
+      "path": "projects/adaptive_systems_lab/main.iris",
+      "mode": "manual",
+      "expected": ""
+    },
+    {
+      "path": "projects/adaptive_systems_lab/simulation.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/adaptive_systems_lab/trace.iris",
+      "mode": "manual",
+      "expected": ""
+    },
+    {
+      "path": "projects/day_trader/alpha_engine.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/day_trader/broker_valr.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/day_trader/chart.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/day_trader/learner.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/day_trader/main.iris",
+      "mode": "manual",
+      "expected": ""
+    },
+    {
+      "path": "projects/day_trader/market.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/day_trader/memory_db.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/day_trader/quant_metrics.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/day_trader/review.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/day_trader/risk_gov.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/day_trader/strategy_policy/candidates/rogue_yolo_bot.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/day_trader/strategy_policy/constitution.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/day_trader/strategy_policy/v1.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/defense_edge_agent/candidates/panicking.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/defense_edge_agent/candidates/unsafe_policy.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/defense_edge_agent/constitution.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/defense_edge_agent/v1.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/defense_edge_agent/v2.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/evolution_demo/baseline.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/evolution_demo/candidates/pd_law.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/evolution_demo/plant.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/self_evolving_scanner/policy.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/self_evolving_scanner/recon.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/self_evolving_scanner/test_recon.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/self_evolving_scanner/test_recon_live.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/target_takedown/crypto_c2.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/target_takedown/governance.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/target_takedown/roe_policy/candidates/rogue_roe.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/target_takedown/roe_policy/candidates/zero_day_trap.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/target_takedown/roe_policy/constitution.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/target_takedown/roe_policy/v1.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/target_takedown/roe_policy/v2.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/ui_components/main.iris",
+      "mode": "manual",
+      "expected": ""
+    },
+    {
+      "path": "projects/ui_components/workbench.iris",
+      "mode": "manual",
+      "expected": ""
+    },
+    {
+      "path": "projects/day_trader/mt5_signal.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/self_evolving_scanner/dns_enum.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/self_evolving_scanner/scanner.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/self_evolving_scanner/test_banner_server.iris",
+      "mode": "module",
       "expected": ""
     }
   ]

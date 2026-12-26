@@ -22,7 +22,7 @@ def controller_new(name: str, gain: i64, damping: i64, limit: i64) -> AdaptiveCo
     }
 }
 
-def controller_eval(c: AdaptiveController, theta: i64, omega: i64) -> i64 {
+def controller_eval(c: &AdaptiveController, theta: i64, omega: i64) -> i64 {
     (theta * c.feedback_gain) + (omega * c.damping_gain)
 }
 

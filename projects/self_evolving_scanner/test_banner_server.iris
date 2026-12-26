@@ -1,0 +1,54 @@
+// A tiny loopback banner server, so the demo scanner has an open port with a
+// real banner to grab. Run it in another terminal:
+//   iris run projects/self_evolving_scanner/test_banner_server.iris
+//
+// BANNER_MODE selects the greeting so the recon tests can exercise different
+// fingerprint matchers (default: demo).
+//   demo  -> IRIS-SCANNER-DEMO banner
+//   http  -> nginx-style HTTP response
+//   ssh   -> OpenSSH banner
+//   redis -> Redis INFO fragment
+
+bring std.net
+bring std.os
+
+def setting(name: str, fallback: i64) -> i64 {
+    val parsed = parse_i64(getenv(name));
+    if is_some(parsed) { unwrap(parsed) } else { fallback }
+}
+
+def greeting() -> str effect env, alloc {
+    val mode = getenv("BANNER_MODE");
+    if mode == "http" {
+        val body = "IRIS demo HTTP"
+        return "HTTP/1.1 200 OK\r\nServer: nginx/1.24.0\r\nContent-Type: text/plain\r\nContent-Length: " +
+            to_str(len(body)) + "\r\nConnection: close\r\n\r\n" + body
+    };
+    if mode == "ssh" {
+        return "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5\r\n"
+    };
+    if mode == "redis" {
+        return "+INFO\r\n$46\r\nredis_version:7.0.15\r\nos:Linux\r\n"
+    };
+    "IRIS-SCANNER-DEMO banner\r\n"
+}
+
+pub def main() -> i64 effect net, env, alloc {
+    val port = setting("BANNER_PORT", 19500)
+    val max_accepts = setting("BANNER_MAX_ACCEPTS", 100)
+    assert(port > 0 && port < 65536, "BANNER_PORT must be 1 to 65535")
+    assert(max_accepts > 0, "BANNER_MAX_ACCEPTS must be at least 1")
+    // A scanner reads a banner up to the end of its first line.
+    assert(contains(greeting(), "\r\n"), "the banner has no complete line")
+    val listener = tcp_listen(port)
+    if listener < 0 { print("banner server: listen failed"); return 1 }
+    print("banner server listening on 127.0.0.1:" + to_str(port))
+    for i in 0 .. max_accepts {
+        val client = tcp_accept(listener)
+        if client >= 0 {
+            tcp_write(client, greeting())
+            tcp_close(client)
+        }
+    }
+    return 0
+}

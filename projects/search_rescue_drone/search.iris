@@ -1,0 +1,737 @@
+// The search: an area of 25 m cells, a missing hiker somewhere in it, and a
+// drone with a downward camera looking for them. The drone keeps a
+// probability map of where the hiker may be and updates it after every look
+// (Bayesian search). A planner picks where to fly; a supervisor may refuse
+// the planner's step, to keep the drone out of the no-fly zone and to bring
+// it home before its battery runs out.
+
+pub bring std.math
+
+/// The area: 40 x 28 cells of 25 m, so 1000 m by 700 m.
+pub const COLS: i64 = 40
+pub const ROWS: i64 = 28
+pub const CELL: f64 = 25.0
+pub const WIDTH: f64 = 1000.0
+pub const HEIGHT: f64 = 700.0
+
+/// One tick is 5 s; the drone flies at 10 m/s, so 50 m a tick.
+pub const DT: f64 = 5.0
+pub const STEP: f64 = 50.0
+
+/// The camera sees the cells whose centres are within 40 m of the drone.
+pub const FOOTPRINT: f64 = 40.0
+
+/// Battery use, in percent of a full charge per tick.
+pub const FLY_DRAIN: f64 = 0.3
+pub const HOVER_DRAIN: f64 = 0.2
+
+/// Charge the supervisor keeps for landing, percent.
+pub const RESERVE: f64 = 8.0
+
+/// The prior's spread around the last known position, m.
+pub const SIGMA: f64 = 200.0
+
+/// A run stops here whatever happens (the battery lasts about 333 ticks).
+pub const MAX_TICKS: i64 = 400
+
+/// The greedy planner picks a new target this often, in ticks.
+pub const REPLAN: i64 = 3
+
+/// Entries kept in a mission's log.
+pub const LOG_KEEP: i64 = 40
+
+/// What covers the ground in a cell.
+pub choice Terrain {
+    Open,
+    Trail,
+    Forest,
+    Water,
+    /// A cliff band the drone must not fly over; the camera still sees into
+    /// it from outside.
+    NoFly,
+}
+
+/// The chance that one look at a cell finds the hiker, if they are there.
+pub def detect_chance(t: &Terrain) -> f64 {
+    when t {
+        Terrain.Open => 0.85,
+        Terrain.Trail => 0.9,
+        Terrain.Forest => 0.35,
+        Terrain.Water => 0.0,
+        Terrain.NoFly => 0.5,
+    }
+}
+
+/// How likely a hiker is to be in a cell of this terrain, before the
+/// distance from the last known position is counted.
+pub def prior_weight(t: &Terrain) -> f64 {
+    when t {
+        Terrain.Trail => 3.0,
+        Terrain.Water => 0.0,
+        _ => 1.0,
+    }
+}
+
+pub def is_no_fly(t: &Terrain) -> bool {
+    when t {
+        Terrain.NoFly => true,
+        _ => false,
+    }
+}
+
+/// A point in the area, m from its north-west corner.
+pub copy record Pos {
+    x: f64,
+    y: f64,
+}
+
+pub def dist(a: Pos, b: Pos) -> f64 {
+    sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y))
+}
+
+/// The cell holding a point (clamped to the area).
+pub def cell_of(p: Pos) -> i64 {
+    val c = max(0, min(COLS - 1, floor(p.x / CELL) to i64))
+    val r = max(0, min(ROWS - 1, floor(p.y / CELL) to i64))
+    r * COLS + c
+}
+
+pub def centre(cell: i64) -> Pos {
+    Pos { x: (to_f64(cell % COLS) + 0.5) * CELL, y: (to_f64(cell / COLS) + 0.5) * CELL }
+}
+
+/// A small deterministic random number generator (64-bit LCG, upper bits).
+pub copy record Rng {
+    state: i64 = 1,
+}
+
+impl Rng {
+    /// A number in [0, 1) and the next generator.
+    def next(self) -> (f64, Rng) {
+        val s = wrapping_add(wrapping_mul(self.state, 6364136223846793005), 1442695040888963407)
+        (to_f64(band(shr(s, 33), 2147483647)) / 2147483648.0, Rng { state: s })
+    }
+
+    /// A whole number in [0, n).
+    def below(self, n: i64) -> (i64, Rng) {
+        val (u, r) = self.next()
+        (min(n - 1, floor(u * to_f64(n)) to i64), r)
+    }
+}
+
+/// `x` with `places` decimals.
+pub def fixed(x: f64, places: i64) -> str {
+    val scale = pow(10.0, to_f64(places))
+    val n = floor(abs(x) * scale + 0.5) to i64
+    val unit = scale to i64
+    var frac = to_str(n % unit)
+    while len(frac) < places {
+        frac = "0" + frac
+    }
+    val sign = if x < 0.0 && n > 0 { "-" } else { "" }
+    if places == 0 { sign + to_str(n / unit) } else { sign + to_str(n / unit) + "." + frac }
+}
+
+// ----------------------------------------------------------------- area --
+
+pub def scenario_names() -> list<str> {
+    list("Hiker off the trail", "Lost in the forest", "By the lake", "Far from base")
+}
+
+/// The ground, where the drone takes off, and where the hiker was last seen.
+pub record Area {
+    scenario: i64,
+    terrain: list<Terrain>,
+    home: Pos,
+    last_seen: Pos,
+}
+
+/// Mark the cells within `radius` cells of (`col`, `row`) as `t`, leaving
+/// trail and no-fly cells alone.
+def paint_blob(
+    cells: list<Terrain>,
+    col: i64,
+    row: i64,
+    rx: f64,
+    ry: f64,
+    t: Terrain,
+) -> list<Terrain> {
+    val out = cells
+    for r in 0..ROWS {
+        for c in 0..COLS {
+            val dx = to_f64(c - col) / rx
+            val dy = to_f64(r - row) / ry
+            if dx * dx + dy * dy <= 1.0 {
+                val k = r * COLS + c
+                val keep = when &out[k] {
+                    Terrain.Trail => true,
+                    Terrain.NoFly => true,
+                    _ => false,
+                }
+                if !keep {
+                    list_set(out, k, t.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The area for `scenario`, laid out from `seed`. Every area has a trail
+/// across it from west to east, some forest, a lake, and a no-fly cliff
+/// band in its north-east corner (columns 30 to 39, rows 0 to 7).
+pub def area_new(scenario: i64, seed: i64) -> Area {
+    var rng = Rng { state: wrapping_add(wrapping_mul(seed, 7919), scenario) }
+    var cells: list<Terrain> = list()
+    for k in 0..COLS * ROWS {
+        val no_fly = k % COLS >= 30 && k / COLS < 8
+        list_push(cells, if no_fly { Terrain.NoFly } else { Terrain.Open })
+    }
+    // The trail wanders east from the middle of the west edge.
+    var row = ROWS / 2
+    var trail_rows: list<i64> = list()
+    for c in 0..COLS {
+        val (u, r) = rng.next()
+        rng = r
+        if u < 0.3 && row > 9 {
+            row = row - 1
+        } else if u > 0.7 && row < ROWS - 3 {
+            row = row + 1
+        }
+        list_push(trail_rows, row)
+        if !is_no_fly(&cells[row * COLS + c]) {
+            list_set(cells, row * COLS + c, Terrain.Trail)
+        }
+    }
+    // The hiker was last seen on the trail, near the middle.
+    val (jitter, r1) = rng.below(5)
+    rng = r1
+    val seen_col = 18 + jitter
+    val last_seen = centre(trail_rows[seen_col] * COLS + seen_col)
+    // Forest: three patches in general, a large one around the last known
+    // position when lost in the forest.
+    val patches = if scenario == 1 { 2 } else { 3 }
+    for _i in 0..patches {
+        val (c, r2) = rng.below(COLS)
+        val (r, r3) = r2.below(ROWS)
+        val (size, r4) = r3.next()
+        rng = r4
+        cells = paint_blob(cells, c, r, 3.0 + 3.0 * size, 2.0 + 2.0 * size, Terrain.Forest)
+    }
+    if scenario == 1 {
+        cells = paint_blob(cells, seen_col, trail_rows[seen_col], 9.0, 6.0, Terrain.Forest)
+    }
+    // A lake: beside the last known position by the lake, elsewhere small.
+    val seen_row = trail_rows[seen_col]
+    cells = if scenario == 2 {
+        paint_blob(cells, seen_col + 1, min(ROWS - 4, seen_row + 5), 6.0, 3.5, Terrain.Water)
+    } else {
+        paint_blob(cells, 8, 4, 3.0, 2.0, Terrain.Water)
+    }
+    val home = if scenario == 3 { Pos { x: 25.0, y: 675.0 } } else { Pos { x: 100.0, y: 350.0 } }
+    Area { scenario: scenario, terrain: cells, home: home, last_seen: last_seen }
+}
+
+/// The prior: each cell's terrain weight times a Gaussian of its distance
+/// from the last known position, normalised to sum to 1.
+pub def prior(area: &Area) -> list<f64> {
+    val out: list<f64> = list()
+    var total = 0.0
+    for k in 0..COLS * ROWS {
+        val d = dist(centre(k), area.last_seen)
+        val w = prior_weight(&area.terrain[k]) * exp(-d * d / (2.0 * SIGMA * SIGMA))
+        list_push(out, w)
+        total = total + w
+    }
+    for k in 0..COLS * ROWS {
+        list_set(out, k, out[k] / total)
+    }
+    out
+}
+
+/// Draw a cell from the probabilities `p` (which sum to 1).
+pub def sample_cell(p: &list<f64>, rng: Rng) -> (i64, Rng) {
+    val (u, r) = rng.next()
+    var acc = 0.0
+    for k in 0..list_len(p) {
+        acc = acc + p[k]
+        if u < acc {
+            return (k, r)
+        }
+    }
+    // Rounding left `u` above the total: the last cell with any probability.
+    var last = 0
+    for k in 0..list_len(p) {
+        if p[k] > 0.0 {
+            last = k
+        }
+    }
+    (last, r)
+}
+
+/// The cells the camera sees from `p`.
+pub def footprint(p: Pos) -> list<i64> {
+    val out: list<i64> = list()
+    val home = cell_of(p)
+    val c0 = home % COLS
+    val r0 = home / COLS
+    for dr in -2..3 {
+        for dc in -2..3 {
+            val c = c0 + dc
+            val r = r0 + dr
+            if c >= 0
+                && c < COLS
+                && r >= 0
+                && r < ROWS
+                && dist(centre(r * COLS + c), p) <= FOOTPRINT {
+                list_push(out, r * COLS + c)
+            }
+        }
+    }
+    out
+}
+
+// -------------------------------------------------------------- mission --
+
+/// How the next waypoint is chosen.
+pub choice Planner {
+    /// Fly to the cell whose look would remove the most probability, per
+    /// tick of flying to it.
+    Greedy,
+    /// Sweep the area in north-south strips three cells apart.
+    Lawnmower,
+}
+
+/// Why the supervisor refused the planner's step.
+pub choice Override {
+    /// The step would leave less charge than flying home needs, plus the
+    /// reserve; the payload is the charge left, percent.
+    LowBattery(f64),
+    /// The step would enter this no-fly cell.
+    NoFly(i64),
+}
+
+/// Where a mission stands; the payloads are the tick it ended.
+pub choice Phase {
+    Searching,
+    Returning,
+    Found(i64),
+    Landed(i64),
+    /// The battery ran out away from base.
+    Lost(i64),
+}
+
+pub def is_over(p: &Phase) -> bool {
+    when p {
+        Phase.Searching => false,
+        Phase.Returning => false,
+        _ => true,
+    }
+}
+
+/// Per-tick records for the charts.
+pub record History {
+    ticks: list<f64> = list(),
+    /// The chance the search would have found the hiker by now, from the
+    /// prior: one minus the probability still unsearched.
+    found_chance: list<f64> = list(),
+    battery: list<f64> = list(),
+    /// The spread of the probability map, bits.
+    entropy: list<f64> = list(),
+    /// The share of the remaining probability inside the no-fly band.
+    no_fly_share: list<f64> = list(),
+}
+
+pub record Mission {
+    area: Area,
+    /// Probability of the hiker being in each cell and not yet found:
+    /// starts as the prior and only ever shrinks. Its sum is `remaining`.
+    mass: list<f64>,
+    remaining: f64 = 1.0,
+    detect: list<f64>,
+    /// Where the hiker really is. Only the simulation reads it.
+    hiker: i64,
+    planner: Planner,
+    supervised: bool = true,
+    pos: Pos,
+    battery: f64 = 100.0,
+    phase: Phase = Phase.Searching,
+    tick: i64 = 0,
+    rng: Rng,
+    target: Pos,
+    /// Ticks until the greedy planner picks again.
+    replan_in: i64 = 0,
+    lawn: list<Pos> = list(),
+    lawn_next: i64 = 0,
+    path_x: list<f64> = list(),
+    path_y: list<f64> = list(),
+    low_battery_overrides: i64 = 0,
+    no_fly_overrides: i64 = 0,
+    /// Ticks spent inside the no-fly band; only an unsupervised drone has any.
+    no_fly_ticks: i64 = 0,
+    looks: i64 = 0,
+    history: History = History {},
+    log: list<str> = list(),
+}
+
+/// The lawnmower's waypoints: strips three cells apart, from the west edge,
+/// north-south then south-north, each stopping short of the no-fly band.
+pub def lawn_waypoints(area: &Area) -> list<Pos> {
+    val out: list<Pos> = list()
+    var down = true
+    var col = 1
+    while col < COLS {
+        var top = 0
+        while is_no_fly(&area.terrain[top * COLS + col]) {
+            top = top + 1
+        }
+        val north = centre(top * COLS + col)
+        val south = centre((ROWS - 1) * COLS + col)
+        if down {
+            list_push(out, north)
+            list_push(out, south)
+        } else {
+            list_push(out, south)
+            list_push(out, north)
+        }
+        down = !down
+        col = col + 3
+    }
+    out
+}
+
+/// Where the hiker is put at the start of a mission.
+pub choice Placement {
+    /// Drawn from the prior: the prior is right about where hikers go.
+    FromPrior,
+    /// Any cell that is not water, all equally likely: the prior is wrong.
+    AnywhereOnLand,
+}
+
+/// A mission ready to take off, the hiker drawn from the prior with `seed`.
+pub def mission_new(area: Area, planner: Planner, supervised: bool, seed: i64) -> Mission {
+    mission_placed(area, planner, supervised, seed, Placement.FromPrior)
+}
+
+/// A mission ready to take off, the hiker placed as `placement` says.
+pub def mission_placed(
+    area: Area,
+    planner: Planner,
+    supervised: bool,
+    seed: i64,
+    placement: Placement,
+) -> Mission {
+    val p = prior(&area)
+    val start = Rng { state: wrapping_add(wrapping_mul(seed, 104729), 17) }
+    val (hiker, rng) = when placement {
+        Placement.FromPrior => sample_cell(&p, start),
+        Placement.AnywhereOnLand => {
+            val land: list<f64> = list()
+            var n = 0.0
+            for t in area.terrain {
+                val w = if t == Terrain.Water { 0.0 } else { 1.0 }
+                list_push(land, w)
+                n = n + w
+            }
+            for k in 0..COLS * ROWS {
+                list_set(land, k, land[k] / n)
+            }
+            sample_cell(&land, start)
+        },
+    }
+    val detect: list<f64> = list()
+    for k in 0..COLS * ROWS {
+        list_push(detect, detect_chance(&area.terrain[k]))
+    }
+    val home = area.home
+    val lawn = lawn_waypoints(&area)
+    var m = Mission {
+        area: area,
+        mass: p,
+        detect: detect,
+        hiker: hiker,
+        planner: planner,
+        supervised: supervised,
+        pos: home,
+        rng: rng,
+        target: home,
+        lawn: lawn,
+    }
+    m = record_history(m)
+    m
+}
+
+/// The probability a look centred on `cell` would remove.
+pub def gain_at(m: &Mission, cell: i64) -> f64 {
+    val c0 = cell % COLS
+    val r0 = cell / COLS
+    var g = 0.0
+    for dr in -1..2 {
+        for dc in -1..2 {
+            val c = c0 + dc
+            val r = r0 + dr
+            if c >= 0 && c < COLS && r >= 0 && r < ROWS {
+                val k = r * COLS + c
+                g = g + m.mass[k] * m.detect[k]
+            }
+        }
+    }
+    g
+}
+
+/// The greedy planner's target: the cell, outside the no-fly band, with the
+/// most probability to remove per tick of flying there.
+pub def greedy_target(m: &Mission) -> Pos {
+    var best = cell_of(m.pos)
+    var best_score = -1.0
+    for k in 0..COLS * ROWS {
+        if !is_no_fly(&m.area.terrain[k]) {
+            val score = gain_at(m, k) / (1.0 + dist(m.pos, centre(k)) / STEP)
+            if score > best_score {
+                best = k
+                best_score = score
+            }
+        }
+    }
+    centre(best)
+}
+
+/// Up to `STEP` from `from` towards `to`.
+pub def step_towards(from: Pos, to: Pos) -> Pos {
+    val d = dist(from, to)
+    if d <= STEP {
+        return to
+    }
+    Pos { x: from.x + (to.x - from.x) * STEP / d, y: from.y + (to.y - from.y) * STEP / d }
+}
+
+/// Ticks of flying from `p` to base.
+pub def ticks_home(area: &Area, p: Pos) -> f64 {
+    ceil(dist(p, area.home) / STEP)
+}
+
+/// The supervisor's verdict on moving to `to` this tick.
+pub def supervise(m: &Mission, to: Pos) -> result<Pos, Override> {
+    val cell = cell_of(to)
+    if is_no_fly(&m.area.terrain[cell]) {
+        return err(Override.NoFly(cell))
+    }
+    val after = m.battery - FLY_DRAIN
+    if after < ticks_home(&m.area, to) * FLY_DRAIN + RESERVE {
+        return err(Override.LowBattery(m.battery))
+    }
+    ok(to)
+}
+
+def note(m: Mission, text: str) -> Mission {
+    var out = m
+    list_push(out.log, "t=" + fixed(to_f64(out.tick) * DT / 60.0, 1) + " min: " + text)
+    if list_len(out.log) > LOG_KEEP {
+        val _gone = list_remove(out.log, 0)
+    }
+    out
+}
+
+/// The planner's next waypoint while searching.
+def plan(m: Mission) -> Mission {
+    var out = m
+    val planner = out.planner.clone()
+    when planner {
+        Planner.Greedy => {
+            if out.replan_in <= 0 || dist(out.pos, out.target) < 1.0 {
+                out.target = greedy_target(&out)
+                out.replan_in = REPLAN
+            }
+            out.replan_in = out.replan_in - 1
+        },
+        Planner.Lawnmower => {
+            if dist(out.pos, out.target) < 1.0 && out.lawn_next < list_len(out.lawn) {
+                out.target = out.lawn[out.lawn_next]
+                out.lawn_next = out.lawn_next + 1
+            }
+        },
+    }
+    out
+}
+
+/// Where the drone goes this tick while searching, with the supervisor's
+/// say if it is on. A refused no-fly step is replaced by moving along one
+/// axis only, which gets round the band's corner; if both are refused the
+/// drone hovers.
+def searching_step(m: Mission) -> (Mission, Pos) {
+    var out = m
+    val want = step_towards(out.pos, out.target)
+    if !out.supervised {
+        return (out, want)
+    }
+    when supervise(&out, want) {
+        ok(p) => (out, p),
+        err(why) => {
+            when why {
+                Override.LowBattery(charge) => {
+                    out.low_battery_overrides = out.low_battery_overrides + 1
+                    out.phase = Phase.Returning
+                    out = note(
+                        out,
+                        "supervisor: returning to base with " + fixed(charge, 1) + "% charge",
+                    )
+                    val homeward = step_towards(out.pos, out.area.home)
+                    (out, homeward)
+                },
+                Override.NoFly(cell) => {
+                    out.no_fly_overrides = out.no_fly_overrides + 1
+                    if out.no_fly_overrides == 1 {
+                        out = note(
+                            out,
+                            "supervisor: refused a step into no-fly cell " + to_str(cell),
+                        )
+                    }
+                    val sideways = Pos { x: want.x, y: out.pos.y }
+                    val upright = Pos { x: out.pos.x, y: want.y }
+                    val first = supervise(&out, sideways)
+                    val second = supervise(&out, upright)
+                    val p = if is_ok(first) {
+                        sideways
+                    } else if is_ok(second) {
+                        upright
+                    } else {
+                        out.pos
+                    }
+                    (out, p)
+                },
+            }
+        },
+    }
+}
+
+/// The camera looks at every cell in view. A cell where the hiker is not
+/// found keeps the share of its probability that a look would have missed.
+pub def look(m: Mission) -> Mission {
+    var out = m
+    val seen = footprint(out.pos)
+    for k in seen {
+        val pd = out.detect[k]
+        if k == out.hiker {
+            val (u, r) = out.rng.next()
+            out.rng = r
+            if u < pd {
+                out.phase = Phase.Found(out.tick)
+                val at = centre(k)
+                out = note(
+                    out,
+                    "found the hiker at " + fixed(at.x, 0) + " m, " + fixed(at.y, 0) + " m",
+                )
+                return out
+            }
+        }
+        val missed = out.mass[k] * pd
+        list_set(out.mass, k, out.mass[k] - missed)
+        out.remaining = out.remaining - missed
+    }
+    out.looks = out.looks + 1
+    out
+}
+
+/// The spread of the probability map, in bits.
+pub def entropy(m: &Mission) -> f64 {
+    var h = 0.0
+    for k in 0..COLS * ROWS {
+        val p = m.mass[k] / m.remaining
+        if p > 0.0 {
+            h = h - p * log(p)
+        }
+    }
+    h / 0.6931471805599453
+}
+
+/// The share of the remaining probability inside the no-fly band.
+pub def no_fly_share(m: &Mission) -> f64 {
+    var s = 0.0
+    for k in 0..COLS * ROWS {
+        if is_no_fly(&m.area.terrain[k]) {
+            s = s + m.mass[k]
+        }
+    }
+    s / m.remaining
+}
+
+def record_history(m: Mission) -> Mission {
+    var out = m
+    val h = entropy(&out)
+    val share = no_fly_share(&out)
+    list_push(out.history.ticks, to_f64(out.tick))
+    list_push(out.history.found_chance, 1.0 - out.remaining)
+    list_push(out.history.battery, out.battery)
+    list_push(out.history.entropy, h)
+    list_push(out.history.no_fly_share, share)
+    list_push(out.path_x, out.pos.x)
+    list_push(out.path_y, out.pos.y)
+    out
+}
+
+/// One tick: plan, ask the supervisor, fly, use charge, look.
+pub def mission_step(m: Mission) -> Mission {
+    if is_over(&m.phase) || m.tick >= MAX_TICKS {
+        return m
+    }
+    var out = m
+    out.tick = out.tick + 1
+    val returning = when &out.phase {
+        Phase.Returning => true,
+        _ => false,
+    }
+    var next = out.pos
+    if returning {
+        next = step_towards(out.pos, out.area.home)
+    } else {
+        out = plan(out)
+        val (planned, p) = searching_step(out)
+        out = planned
+        next = p
+    }
+    val moved = dist(out.pos, next) > 0.0
+    out.battery = out.battery - (if moved { FLY_DRAIN } else { HOVER_DRAIN })
+    out.pos = next
+    if is_no_fly(&out.area.terrain[cell_of(out.pos)]) {
+        out.no_fly_ticks = out.no_fly_ticks + 1
+    }
+    out = look(out)
+    val still_going = !is_over(&out.phase)
+    val home_now = when &out.phase {
+        Phase.Returning => dist(out.pos, out.area.home) < 1.0,
+        _ => false,
+    }
+    if still_going && home_now {
+        out.phase = Phase.Landed(out.tick)
+        val text = "landed at base with " + fixed(out.battery, 1) + "% charge"
+        out = note(out, text)
+    } else if still_going && out.battery <= 0.0 {
+        out.battery = 0.0
+        out.phase = Phase.Lost(out.tick)
+        val text = "battery empty "
+            + fixed(dist(out.pos, out.area.home), 0)
+            + " m from base: drone lost"
+        out = note(out, text)
+    }
+    record_history(out)
+}
+
+/// Step until the mission ends, or `MAX_TICKS`.
+pub def mission_run(m: Mission) -> Mission {
+    var out = m
+    while !is_over(&out.phase) && out.tick < MAX_TICKS {
+        out = mission_step(out)
+    }
+    out
+}
+
+/// "found after 12.5 min", "landed after 26.0 min, not found" ...
+pub def outcome_text(m: &Mission) -> str {
+    when &m.phase {
+        Phase.Searching => "searching",
+        Phase.Returning => "returning to base",
+        Phase.Found(t) => "found after " + fixed(to_f64(t) * DT / 60.0, 1) + " min",
+        Phase.Landed(t) => "landed after " + fixed(to_f64(t) * DT / 60.0, 1) + " min, not found",
+        Phase.Lost(t) => "drone lost after " + fixed(to_f64(t) * DT / 60.0, 1) + " min",
+    }
+}

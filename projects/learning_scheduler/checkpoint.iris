@@ -3,7 +3,7 @@ bring std.fs
 bring std.string
 
 // Save and load a cost model to/from a text file. The format is simple: four lines, first line is a version string, next three lines are the weights as decimal numbers. The file is named "iris-scheduler-model.txt" in the current working directory.
-pub def save_weights(weights: CostModel) -> result<bool, str> effect fs, io, alloc {
+pub def save_weights(weights: &CostModel) -> result<bool, str> effect fs, io, alloc {
     if !valid_model(weights) { return err("invalid model cannot be saved") };
     val content = concat("IRIS-SCHEDULER-1\n", concat(to_str(weights.first), concat("\n", concat(to_str(weights.second), concat("\n", concat(to_str(weights.bias), "\n"))))));
     return write_text("iris-scheduler-model.txt", content)

@@ -1,4 +1,5 @@
-bring std.nn /// A deterministic one-input neural model. Training uses std.nn backprop + SGD.
+// A deterministic one-input neural model. Training uses std.nn backprop + SGD.
+bring std.nn
 pub def train_weights(steps : i64) -> (list<f64>, list<f64>) {
     var weights : list<f64> = list(0.0);
     var biases : list<f64> = list(0.0);
@@ -15,7 +16,7 @@ pub def train_weights(steps : i64) -> (list<f64>, list<f64>) {
     ;
     return(weights, biases)
 }
-pub def predict(weights : list<f64>, biases : list<f64>, input : f64) -> f64 {
+pub def predict(weights : &list<f64>, biases : &list<f64>, input : f64) -> f64 {
     val activations = mlp_forward(weights, biases, list(encode_shape(1, 1)), list(input), 0);
     return list_get(list_get(activations, 1), 0)
 }

@@ -1,5 +1,5 @@
-pub record Job { id: i64, arrival: i64, size: i64, kind: i64, work: i64 }
-pub record CostModel { first: f64, second: f64, bias: f64 }
+pub copy record Job { id: i64, arrival: i64, size: i64, kind: i64, work: i64 }
+pub copy record CostModel { first: f64, second: f64, bias: f64 }
 pub choice Policy { Fifo, Size, Learned }
 pub record Report {
     mean_turnaround: f64, p95: i64, p99: i64, max_wait: i64,
@@ -18,7 +18,7 @@ pub def valid_model(weights: CostModel) -> bool {
 }
 
 // Labels are execution observations. Scheduling scores never read job.work.
-pub def estimate(weights: CostModel, job: Job) -> f64 {
+pub def estimate(weights: &CostModel, job: &Job) -> f64 {
     val slope = if job.kind == 0 { weights.first } else { weights.second };
     return 100.0 * (slope * to_f64(job.size) / 12.0 + weights.bias)
 }
@@ -48,7 +48,7 @@ pub def policy_name(policy: Policy) -> str {
 
 // Work-conserving, nonpreemptive, one-worker replay. Aging takes precedence
 // over prediction; once a job waits 120 work units, choose oldest arrival.
-pub def replay(jobs: list<Job>, weights: CostModel, policy: Policy) -> Report {
+pub def replay(jobs: &list<Job>, weights: &CostModel, policy: Policy) -> Report {
     val done: list<bool> = list();
     val turns: list<i64> = list();
     val order: list<i64> = list();

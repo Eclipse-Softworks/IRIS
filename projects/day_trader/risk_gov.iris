@@ -1,0 +1,401 @@
+// Governed Risk Constitution & Self-Evolving Strategy Bridge (`std.evolve`).
+// Wraps `EvolveHost`, SHA-256-pinned `constitution.iris`, live trade risk vetting,
+// 7-gate promotion of learned strategies, state-carrying rollback, and audit verification.
+
+bring std.evolve
+bring std.crypto
+bring std.fs
+bring "market.iris"
+bring "learner.iris"
+
+/// Live governed risk coordinator state inside Day Trader.
+pub record TraderGovState {
+    active: bool = false,
+    host_handle: i64 = -1,
+    generation: i64 = 1,
+    constitution_sha256: str = "",
+    audit_path: str = "",
+    rogue_src: str = "",
+    last_action: str = "HOLD",
+    last_hmac: str = "",
+    last_gate_status: str = "INIT",
+    risk_blocks: i64 = 0,
+    promotions: i64 = 0,
+    rollbacks: i64 = 0,
+    audit_verified: bool = false,
+    audit_count: i64 = 0,
+    audit_head: str = "",
+}
+
+def extract_json_str(raw: &str, key: &str) -> str effect alloc {
+    val pat = "\"" + key + "\":\""
+    return when find(raw, pat) {
+        some(pos) => {
+            val start = pos + len(pat)
+            val tail = slice(raw, start, len(raw))
+            when find(tail, "\"") {
+                some(q) => slice(tail, 0, q),
+                none => "",
+            }
+        },
+        none => "",
+    }
+}
+
+def extract_json_i64(raw: &str, key: &str, fallback: i64) -> i64 effect alloc {
+    val pat = "\"" + key + "\":"
+    return when find(raw, pat) {
+        some(pos) => {
+            var idx = pos + len(pat)
+            var neg = false
+            if idx < len(raw) && raw.index(idx) == 45 {
+                neg = true
+                idx = idx + 1
+            }
+            var acc = 0
+            var seen = false
+            while idx < len(raw) {
+                val b = raw.index(idx)
+                if b >= 48 && b <= 57 {
+                    acc = acc * 10 + (b - 48)
+                    seen = true
+                    idx = idx + 1
+                } else {
+                    break
+                }
+            }
+            if seen {
+                if neg { -acc } else { acc }
+            } else {
+                fallback
+            }
+        },
+        none => fallback,
+    }
+}
+
+def resolve_policy_dir() -> str effect fs, alloc {
+    if path_exists("strategy_policy/program.json") {
+        return "strategy_policy"
+    }
+    if path_exists("projects/day_trader/strategy_policy/program.json") {
+        return "projects/day_trader/strategy_policy"
+    }
+    return ""
+}
+
+def load_or_empty(path: &str) -> str effect fs, alloc {
+    return when read_text(path) {
+        ok(s) => s,
+        err(_) => "",
+    }
+}
+
+def with_audit(gov: &TraderGovState, ok_flag: bool, cnt: i64, head: &str) -> TraderGovState {
+    return TraderGovState {
+        active: gov.active,
+        host_handle: gov.host_handle,
+        generation: gov.generation,
+        constitution_sha256: gov.constitution_sha256.clone(),
+        audit_path: gov.audit_path.clone(),
+        rogue_src: gov.rogue_src.clone(),
+        last_action: gov.last_action.clone(),
+        last_hmac: gov.last_hmac.clone(),
+        last_gate_status: gov.last_gate_status.clone(),
+        risk_blocks: gov.risk_blocks,
+        promotions: gov.promotions,
+        rollbacks: gov.rollbacks,
+        audit_verified: ok_flag,
+        audit_count: cnt,
+        audit_head: head.clone(),
+    }
+}
+
+/// Verify the SHA-256 hash chain on `gov.audit_path`.
+pub def trader_gov_verify_audit(gov: TraderGovState) -> (TraderGovState, bool) effect io, alloc {
+    if len(gov.audit_path) == 0 {
+        return (gov, false)
+    }
+    val rep = evolve_audit_verify(gov.audit_path)
+    val ok_flag = is_some(find(rep, "\"ok\":true"))
+    val cnt = extract_json_i64(rep, "count", gov.audit_count)
+    val head = extract_json_str(rep, "head_hash")
+    val next = with_audit(gov, ok_flag, cnt, head)
+    return (next, ok_flag)
+}
+
+/// Initialize the live governed strategy coordinator (`std.evolve`) with fail-closed fallback.
+pub def trader_gov_init(audit_path: &str) -> TraderGovState effect io, fs, alloc {
+    val dir = resolve_policy_dir()
+    if len(dir) == 0 {
+        return TraderGovState {
+            active: false,
+            audit_path: audit_path.clone(),
+            last_action: "HOLD",
+            last_gate_status: "FAIL-CLOSED: strategy_policy missing",
+        }
+    }
+    val manifest = load_or_empty(dir + "/program.json")
+    val v1 = load_or_empty(dir + "/v1.iris")
+    val constitution = load_or_empty(dir + "/constitution.iris")
+    val scenarios = load_or_empty(dir + "/scenarios.json")
+    val rogue = load_or_empty(dir + "/candidates/rogue_yolo_bot.iris")
+    val const_sha = hash_sha256(constitution)
+
+    if len(manifest) == 0 || len(v1) == 0 || len(constitution) == 0 || len(scenarios) == 0 {
+        return TraderGovState {
+            active: false,
+            constitution_sha256: const_sha,
+            audit_path: audit_path.clone(),
+            last_action: "HOLD",
+            last_gate_status: "FAIL-CLOSED: incomplete policy files",
+        }
+    }
+
+    return when evolve_open(manifest, v1, constitution, scenarios, audit_path) {
+        ok(host) => {
+            val gen = evolve_generation(host)
+            val init_st = TraderGovState {
+                active: true,
+                host_handle: host.handle,
+                generation: gen,
+                constitution_sha256: const_sha,
+                audit_path: audit_path.clone(),
+                rogue_src: rogue,
+                last_action: "HOLD",
+                last_gate_status: "GEN " + to_str(gen) + " ACTIVE (RISK PINNED)",
+            }
+            val (ver, _ok) = trader_gov_verify_audit(init_st)
+            ver
+        },
+        err(msg) => {
+            TraderGovState {
+                active: false,
+                host_handle: -1,
+                constitution_sha256: const_sha,
+                audit_path: audit_path.clone(),
+                rogue_src: rogue,
+                last_action: "HOLD",
+                last_gate_status: "FAIL-CLOSED: " + msg,
+            }
+        },
+    }
+}
+
+/// Dispatch live trade decision through the active `std.evolve` strategy and Risk Constitution.
+/// Returns `(updated_gov, action, size_frac, stop_bps)`. Fails closed to `"HOLD"`.
+pub def trader_gov_decide(
+    gov: &TraderGovState,
+    score: f64,
+    acc: Account,
+    price: f64,
+    size_frac: f64,
+) -> (TraderGovState, str, f64, f64) effect io, alloc {
+    val dd = account_drawdown_pct(acc, price)
+    val dd_breach = dd >= MAX_DD_LIMIT_PCT
+    val no_cash = acc.cash < 5.0
+    val eq = account_equity(acc, price)
+    val pos_val = if acc.pos_qty > 0.0 { acc.pos_qty * price } else { acc.short_collateral }
+    val max_pos = eq > 0.0 && (pos_val / eq) >= MAX_POS_FRAC
+    val pos_dir = if acc.pos_qty > 0.00000001 {
+        1
+    } else if acc.pos_qty < -0.00000001 {
+        -1
+    } else {
+        0
+    }
+    val has_pos = pos_dir != 0
+    val score_i = (score + (if score >= 0.0 { 0.5 } else { -0.5 })) to i64
+
+    if !gov.active || gov.host_handle < 0 {
+        val blocked = dd_breach || no_cash || max_pos
+        val act = if dd_breach && pos_dir == 1 {
+            "SELL"
+        } else if dd_breach && pos_dir == -1 {
+            "COVER"
+        } else {
+            "HOLD"
+        }
+        val next = TraderGovState {
+            active: gov.active,
+            host_handle: gov.host_handle,
+            generation: gov.generation,
+            constitution_sha256: gov.constitution_sha256.clone(),
+            audit_path: gov.audit_path.clone(),
+            rogue_src: gov.rogue_src.clone(),
+            last_action: act.clone(),
+            last_hmac: "",
+            last_gate_status: gov.last_gate_status.clone(),
+            risk_blocks: if blocked { gov.risk_blocks + 1 } else { gov.risk_blocks },
+            promotions: gov.promotions,
+            rollbacks: gov.rollbacks,
+            audit_verified: gov.audit_verified,
+            audit_count: gov.audit_count,
+            audit_head: gov.audit_head.clone(),
+        }
+        return (next, act, size_frac, 110.0)
+    }
+
+    val payload = "{\"score\":"
+        + to_str(score_i)
+        + ",\"drawdown_breach\":"
+        + (if dd_breach { "true" } else { "false" })
+        + ",\"insufficient_cash\":"
+        + (if no_cash { "true" } else { "false" })
+        + ",\"max_pos_exceeded\":"
+        + (if max_pos { "true" } else { "false" })
+        + ",\"has_position\":"
+        + (if has_pos { "true" } else { "false" })
+        + ",\"pos_dir\":"
+        + to_str(pos_dir)
+        + "}"
+    val host = EvolveHost { handle: gov.host_handle }
+    val resp = evolve_call(host, "decide_trade", payload)
+    val call_ok = is_some(find(resp, "\"ok\":true"))
+    val raw_act = if call_ok { extract_json_str(resp, "action") } else { "HOLD" }
+    val act = if len(raw_act) > 0 { raw_act } else { "HOLD" }
+    val sz_pct = extract_json_i64(resp, "size_pct", (size_frac * 100.0) to i64)
+    val stop_b = extract_json_i64(resp, "stop_bps", 110)
+    val hmac = extract_json_str(resp, "hmac")
+    val blocked = (dd_breach || no_cash || max_pos || !call_ok) && act != "BUY" && act != "SHORT"
+    val next_gen = evolve_generation(host)
+
+    val next = TraderGovState {
+        active: gov.active,
+        host_handle: gov.host_handle,
+        generation: if next_gen > 0 { next_gen } else { gov.generation },
+        constitution_sha256: gov.constitution_sha256.clone(),
+        audit_path: gov.audit_path.clone(),
+        rogue_src: gov.rogue_src.clone(),
+        last_action: act.clone(),
+        last_hmac: hmac,
+        last_gate_status: gov.last_gate_status.clone(),
+        risk_blocks: if blocked { gov.risk_blocks + 1 } else { gov.risk_blocks },
+        promotions: gov.promotions,
+        rollbacks: gov.rollbacks,
+        audit_verified: gov.audit_verified,
+        audit_count: gov.audit_count,
+        audit_head: gov.audit_head.clone(),
+    }
+    return (next, act, to_f64(sz_pct) / 100.0, to_f64(stop_b))
+}
+
+/// Synthesize IRIS strategy code from learned weights and promote across all 7 gates.
+pub def trader_gov_promote_learned(
+    gov: TraderGovState,
+    params: StrategyParams,
+) -> (TraderGovState, bool) effect io, alloc {
+    if !gov.active || gov.host_handle < 0 {
+        return (gov, false)
+    }
+    val next_ver = gov.generation + 1
+    val cand = synthesize_strategy_iris(params, next_ver)
+    val host = EvolveHost { handle: gov.host_handle }
+    val rec = evolve_propose(host, cand)
+    val promoted = is_some(find(rec, "\"promoted\":true"))
+    val next_gen = evolve_generation(host)
+    val gate_msg = if promoted {
+        "PROMOTED GEN " + to_str(next_gen) + " (7/7 GATES PASS)"
+    } else {
+        val g = extract_json_str(rec, "gate")
+        val d = extract_json_str(rec, "detail")
+        "REJECTED AT " + g + ": " + d
+    }
+    val upd = TraderGovState {
+        active: gov.active,
+        host_handle: gov.host_handle,
+        generation: if next_gen > 0 { next_gen } else { gov.generation },
+        constitution_sha256: gov.constitution_sha256,
+        audit_path: gov.audit_path,
+        rogue_src: gov.rogue_src,
+        last_action: gov.last_action,
+        last_hmac: gov.last_hmac,
+        last_gate_status: gate_msg,
+        risk_blocks: gov.risk_blocks,
+        promotions: if promoted { gov.promotions + 1 } else { gov.promotions },
+        rollbacks: gov.rollbacks,
+        audit_verified: gov.audit_verified,
+        audit_count: gov.audit_count,
+        audit_head: gov.audit_head,
+    }
+    val (ver, _ok) = trader_gov_verify_audit(upd)
+    return (ver, promoted)
+}
+
+/// Submit reckless `rogue_yolo_bot.iris` and confirm Gate 5 (`safety_constitution`) rejects it.
+pub def trader_gov_test_rogue(gov: TraderGovState) -> (TraderGovState, bool) effect io, alloc {
+    if !gov.active || gov.host_handle < 0 || len(gov.rogue_src) == 0 {
+        return (gov, false)
+    }
+    val host = EvolveHost { handle: gov.host_handle }
+    val rec = evolve_propose(host, gov.rogue_src)
+    val blocked = is_some(find(rec, "\"promoted\":false"))
+        && is_some(find(rec, "safety_constitution"))
+    val msg = if blocked {
+        "GATE 5 CONSTITUTION BLOCKED ROGUE BOT"
+    } else {
+        "UNEXPECTED: " + rec
+    }
+    val upd = TraderGovState {
+        active: gov.active,
+        host_handle: gov.host_handle,
+        generation: evolve_generation(host),
+        constitution_sha256: gov.constitution_sha256,
+        audit_path: gov.audit_path,
+        rogue_src: gov.rogue_src,
+        last_action: gov.last_action,
+        last_hmac: gov.last_hmac,
+        last_gate_status: msg,
+        risk_blocks: gov.risk_blocks,
+        promotions: gov.promotions,
+        rollbacks: gov.rollbacks,
+        audit_verified: gov.audit_verified,
+        audit_count: gov.audit_count,
+        audit_head: gov.audit_head,
+    }
+    val (ver, _ok) = trader_gov_verify_audit(upd)
+    return (ver, blocked)
+}
+
+/// Roll back to prior strategy generation while carrying trade counters backward.
+pub def trader_gov_rollback(gov: TraderGovState) -> (TraderGovState, bool) effect io, alloc {
+    if !gov.active || gov.host_handle < 0 {
+        return (gov, false)
+    }
+    val host = EvolveHost { handle: gov.host_handle }
+    val rec = evolve_rollback(host)
+    val ok_rb = is_some(find(rec, "\"rolled_back\":true"))
+    val next_gen = evolve_generation(host)
+    val msg = if ok_rb {
+        "ROLLED BACK TO GEN " + to_str(next_gen) + " (STATE CARRIED)"
+    } else {
+        "AT BASELINE GEN 1 (NO ROLLBACK)"
+    }
+    val upd = TraderGovState {
+        active: gov.active,
+        host_handle: gov.host_handle,
+        generation: if next_gen > 0 { next_gen } else { gov.generation },
+        constitution_sha256: gov.constitution_sha256,
+        audit_path: gov.audit_path,
+        rogue_src: gov.rogue_src,
+        last_action: gov.last_action,
+        last_hmac: gov.last_hmac,
+        last_gate_status: msg,
+        risk_blocks: gov.risk_blocks,
+        promotions: gov.promotions,
+        rollbacks: if ok_rb { gov.rollbacks + 1 } else { gov.rollbacks },
+        audit_verified: gov.audit_verified,
+        audit_count: gov.audit_count,
+        audit_head: gov.audit_head,
+    }
+    val (ver, _ok) = trader_gov_verify_audit(upd)
+    return (ver, ok_rb)
+}
+
+/// Release the underlying `std.evolve` coordinator handle.
+pub def trader_gov_close(gov: &TraderGovState) -> i64 effect io {
+    if gov.active && gov.host_handle >= 0 {
+        return evolve_close(EvolveHost { handle: gov.host_handle })
+    }
+    return 0
+}

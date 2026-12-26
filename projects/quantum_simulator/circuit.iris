@@ -1,141 +1,165 @@
-// projects/quantum_simulator/circuit.iris
-// N-Qubit Quantum Statevector Register & Universal Quantum Gates
+// Circuits, their validation, and a small library of algorithms behind the
+// `Algorithm` trait.
 
-bring "complex.iris"
+pub bring "register.iris"
 
-pub record QubitRegister {
-    num_qubits: i64,
-    num_states: i64, // 2^n
-    state: list<Complex>,
+pub record Circuit {
+    qubits: i64,
+    gates: list<Gate> = list(),
 }
 
-/// Create an n-qubit register initialized to |0...0>
-pub def create_register(n_qubits: i64) -> QubitRegister {
-    var n_states = 1;
-    for i in 0 .. n_qubits {
-        n_states = n_states * 2;
-    }
+pub choice CircuitError {
+    NoQubits,
+    TooManyQubits(i64),
+    /// Gate index and the qubit it names.
+    QubitOutOfRange(i64, i64),
+    /// Gate index and the qubit it names twice.
+    RepeatedQubit(i64, i64),
+}
 
-    val state: list<Complex> = list();
-    // |0...0> has amplitude 1.0 + 0i, all others 0.0
-    list_push(state, c_one());
-    for s in 1 .. n_states {
-        list_push(state, c_zero());
-    }
-
-    QubitRegister {
-        num_qubits: n_qubits,
-        num_states: n_states,
-        state: state,
+pub def describe_circuit_error(e: &CircuitError) -> str {
+    when e {
+        CircuitError.NoQubits => "a circuit needs at least one qubit",
+        CircuitError.TooManyQubits(n) => to_str(n) + " qubits is more than the " + to_str(MAX_QUBITS) + " this simulator holds",
+        CircuitError.QubitOutOfRange(i, q) => "gate " + to_str(i + 1) + " acts on q" + to_str(q) + ", which the circuit does not have",
+        CircuitError.RepeatedQubit(i, q) => "gate " + to_str(i + 1) + " names q" + to_str(q) + " twice",
     }
 }
 
-/// Apply single-qubit Hadamard gate (H) to target qubit
-pub def apply_hadamard(reg: QubitRegister, target: i64) -> QubitRegister {
-    val next_state: list<Complex> = list();
-    for i in 0 .. reg.num_states {
-        list_push(next_state, c_zero());
+/// Accept a circuit only if every gate acts on distinct qubits it has.
+pub def check_circuit(c: Circuit) -> result<Circuit, CircuitError> {
+    if c.qubits < 1 {
+        return err(CircuitError.NoQubits)
     }
-
-    val inv_sqrt2 = 0.7071067811865475;
-    val bit_mask = shl(1, target);
-
-    for s in 0 .. reg.num_states {
-        if band(s, bit_mask) == 0 {
-            val s0 = s;
-            val s1 = bor(s, bit_mask);
-            val a0 = list_get(reg.state, s0);
-            val a1 = list_get(reg.state, s1);
-
-            val new_a0 = c_scale(c_add(a0, a1), inv_sqrt2);
-            val new_a1 = c_scale(c_sub(a0, a1), inv_sqrt2);
-
-            list_set(next_state, s0, new_a0);
-            list_set(next_state, s1, new_a1);
+    if c.qubits > MAX_QUBITS {
+        return err(CircuitError.TooManyQubits(c.qubits))
+    }
+    for i in 0..list_len(c.gates) {
+        val qs = gate_qubits(&c.gates[i])
+        for j in 0..list_len(qs) {
+            if qs[j] < 0 || qs[j] >= c.qubits {
+                return err(CircuitError.QubitOutOfRange(i, qs[j]))
+            }
+            for k in 0..j {
+                if qs[k] == qs[j] {
+                    return err(CircuitError.RepeatedQubit(i, qs[j]))
+                }
+            }
         }
     }
+    ok(c)
+}
 
-    QubitRegister {
-        num_qubits: reg.num_qubits,
-        num_states: reg.num_states,
-        state: next_state,
+/// The state after the first `upto` gates.
+pub def run_prefix(c: &Circuit, upto: i64) -> Register {
+    var r = register_new(c.qubits)
+    for i in 0..min(upto, list_len(c.gates)) {
+        r = apply(r, &c.gates[i])
+    }
+    r
+}
+
+pub def run_circuit(c: &Circuit) -> Register {
+    run_prefix(c, list_len(c.gates))
+}
+
+// -------------------------------------------------------------- algorithms --
+
+pub trait Algorithm {
+    def name(self) -> str
+    def summary(self) -> str
+    def circuit(self) -> Circuit
+}
+
+pub record BellPair {}
+
+pub record Ghz {
+    qubits: i64 = 3,
+}
+
+/// Grover search over two or three qubits for one marked basis state.
+pub record Grover {
+    qubits: i64 = 3,
+    marked: i64 = 5,
+    rounds: i64 = 2,
+}
+
+/// `H Z H` turns `|0>` into `|1>`: the two paths to `|0>` cancel.
+pub record Interference {}
+
+impl Algorithm for BellPair {
+    def name(self) -> str { "Bell pair" }
+    def summary(self) -> str { "H then CNOT: two qubits that always read the same" }
+    def circuit(self) -> Circuit {
+        Circuit { qubits: 2, gates: list(Gate.H(0), Gate.Cnot(0, 1)) }
     }
 }
 
-/// Apply Pauli-X (NOT) gate to target qubit
-pub def apply_pauli_x(reg: QubitRegister, target: i64) -> QubitRegister {
-    val next_state: list<Complex> = list();
-    for i in 0 .. reg.num_states {
-        list_push(next_state, c_zero());
-    }
-
-    val bit_mask = shl(1, target);
-    for s in 0 .. reg.num_states {
-        val flipped = bxor(s, bit_mask);
-        list_set(next_state, flipped, list_get(reg.state, s));
-    }
-
-    QubitRegister {
-        num_qubits: reg.num_qubits,
-        num_states: reg.num_states,
-        state: next_state,
+impl Algorithm for Ghz {
+    def name(self) -> str { "GHZ " + to_str(self.qubits) }
+    def summary(self) -> str { "A chain of CNOTs entangles every qubit with the first" }
+    def circuit(self) -> Circuit {
+        val gates: list<Gate> = list(Gate.H(0))
+        for q in 1..self.qubits {
+            list_push(gates, Gate.Cnot(q - 1, q))
+        }
+        Circuit { qubits: self.qubits, gates: gates }
     }
 }
 
-/// Apply Pauli-Z (Phase Flip) gate to target qubit
-pub def apply_pauli_z(reg: QubitRegister, target: i64) -> QubitRegister {
-    val next_state: list<Complex> = list();
-    val bit_mask = shl(1, target);
+def all_qubits(gates: list<Gate>, qubits: i64, make: |i64| -> Gate) -> list<Gate> {
+    var out = gates
+    for q in 0..qubits {
+        list_push(out, make(q))
+    }
+    out
+}
 
-    for s in 0 .. reg.num_states {
-        val amp = list_get(reg.state, s);
-        if band(s, bit_mask) != 0 {
-            list_push(next_state, c_scale(amp, -1.0));
-        } else {
-            list_push(next_state, amp);
+def flip_zero_bits(gates: list<Gate>, qubits: i64, marked: i64) -> list<Gate> {
+    var out = gates
+    for q in 0..qubits {
+        if band(shr(marked, q), 1) == 0 {
+            list_push(out, Gate.X(q))
         }
     }
-
-    QubitRegister {
-        num_qubits: reg.num_qubits,
-        num_states: reg.num_states,
-        state: next_state,
-    }
+    out
 }
 
-/// Apply Controlled-NOT (CNOT) gate between control and target qubits
-pub def apply_cnot(reg: QubitRegister, control: i64, target: i64) -> QubitRegister {
-    val next_state: list<Complex> = list();
-    for i in 0 .. reg.num_states {
-        list_push(next_state, c_zero());
-    }
+def all_controlled_z(qubits: i64) -> Gate {
+    if qubits == 2 { Gate.Cz(0, 1) } else { Gate.Ccz(0, 1, 2) }
+}
 
-    val c_mask = shl(1, control);
-    val t_mask = shl(1, target);
-
-    for s in 0 .. reg.num_states {
-        val amp = list_get(reg.state, s);
-        if band(s, c_mask) != 0 {
-            // Control is 1, flip target bit
-            val target_s = bxor(s, t_mask);
-            list_set(next_state, target_s, amp);
-        } else {
-            list_set(next_state, s, amp);
+impl Algorithm for Grover {
+    def name(self) -> str { "Grover " + basis_label(self.marked, self.qubits) }
+    def summary(self) -> str { "An oracle marks one state; each round amplifies it" }
+    def circuit(self) -> Circuit {
+        val n = self.qubits
+        var gates = all_qubits(list(), n, |q: i64| Gate.H(q))
+        for _r in 0..self.rounds {
+            // Oracle: flip the sign of the marked state.
+            gates = flip_zero_bits(gates, n, self.marked)
+            list_push(gates, all_controlled_z(n))
+            gates = flip_zero_bits(gates, n, self.marked)
+            // Diffusion: reflect about the uniform superposition.
+            gates = all_qubits(gates, n, |q: i64| Gate.H(q))
+            gates = all_qubits(gates, n, |q: i64| Gate.X(q))
+            list_push(gates, all_controlled_z(n))
+            gates = all_qubits(gates, n, |q: i64| Gate.X(q))
+            gates = all_qubits(gates, n, |q: i64| Gate.H(q))
         }
-    }
-
-    QubitRegister {
-        num_qubits: reg.num_qubits,
-        num_states: reg.num_states,
-        state: next_state,
+        Circuit { qubits: n, gates: gates }
     }
 }
 
-/// Calculate probability distribution of measuring basis states |0...0> to |1...1>
-pub def measure_probabilities(reg: QubitRegister) -> list<f64> {
-    val probs: list<f64> = list();
-    for s in 0 .. reg.num_states {
-        list_push(probs, c_mag_sq(list_get(reg.state, s)));
+impl Algorithm for Interference {
+    def name(self) -> str { "Interference" }
+    def summary(self) -> str { "H, Z, H on one qubit: amplitudes cancel and |1> is certain" }
+    def circuit(self) -> Circuit {
+        Circuit { qubits: 1, gates: list(Gate.H(0), Gate.Z(0), Gate.H(0)) }
     }
-    probs
+}
+
+/// The algorithms the console offers, in display order.
+pub def algorithm_library(ghz_qubits: i64, marked: i64) -> list<dyn Algorithm> {
+    list(BellPair {}, Ghz { qubits: ghz_qubits }, Grover { marked: marked }, Interference {})
 }

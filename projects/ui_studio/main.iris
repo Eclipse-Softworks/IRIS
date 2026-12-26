@@ -66,7 +66,7 @@ def theme_label(idx: i64) -> str {
     return "Obsidian"
 }
 
-def parse_snapshot_path(argv: list<str>) -> str {
+def parse_snapshot_path(argv: &list<str>) -> str {
     var i = 1
     while i < list_len(argv) {
         if list_get(argv, i) == "--headless-snapshot" {
@@ -94,40 +94,40 @@ def breakpoint_name(vw: f64) -> str {
     return "Wide"
 }
 
-def build_header(tree: UiTree, model: StudioModel, vw: f64) -> i64 effect alloc {
+def build_header(tree: UiTree, model: &StudioModel, vw: f64) -> i64 effect alloc {
     val cols = ui_responsive_cols(vw, 1, 2, 4)
     val bp_txt = breakpoint_name(vw) + " (" + to_str(cols) + "c)"
     return ui_row(
-        tree,
+        &mut tree,
         "header_bar",
         UiStyle { gap: 10.0, padding: 6.0 },
         list(
-            ui_icon(tree, "brand_ic", UiIcon.Spark, 22.0, UiTone.Accent),
-            ui_heading(tree, "brand_title", "IRIS UI Studio", UiTone.Primary),
-            ui_badge(tree, "bp_badge", bp_txt, UiTone.Secondary),
-            ui_spacer(tree, 1.0, 12.0, 0.0),
+            ui_icon(&mut tree, "brand_ic", UiIcon.Spark, 22.0, UiTone.Accent),
+            ui_heading(&mut tree, "brand_title", "IRIS UI Studio", UiTone.Primary),
+            ui_badge(&mut tree, "bp_badge", bp_txt, UiTone.Secondary),
+            ui_spacer(&mut tree, 1.0, 12.0, 0.0),
             ui_menu(
-                tree,
+                &mut tree,
                 "quick_menu",
                 "Actions",
                 list("Spring Boost", "Open Modal", "Toggle Inspector", "Reset Stats"),
                 list("spring_boost", "open_modal", "toggle_drawer", "reset_stats"),
             ),
-            ui_button_tone(tree, "drawer_btn", "Inspector", "toggle_drawer", UiTone.Primary),
-            ui_button_tone(tree, "modal_btn", "About", "open_modal", UiTone.Neutral),
-            ui_avatar(tree, "user_av", "IR", model.live_sync, UiTone.Accent),
+            ui_button_tone(&mut tree, "drawer_btn", "Inspector", "toggle_drawer", UiTone.Primary),
+            ui_button_tone(&mut tree, "modal_btn", "About", "open_modal", UiTone.Neutral),
+            ui_avatar(&mut tree, "user_av", "IR", model.live_sync, UiTone.Accent),
         ),
     )
 }
 
-def build_sidebar(tree: UiTree, model: StudioModel) -> i64 effect alloc {
+def build_sidebar(tree: UiTree, model: &StudioModel) -> i64 effect alloc {
     val sec_nav = ui_col(
-        tree,
+        &mut tree,
         "nav_list",
         UiStyle { gap: 6.0 },
         list(
             ui_nav_item(
-                tree,
+                &mut tree,
                 "nav_0",
                 UiIcon.Activity,
                 "Dashboard",
@@ -136,7 +136,7 @@ def build_sidebar(tree: UiTree, model: StudioModel) -> i64 effect alloc {
                 "sec_0",
             ),
             ui_nav_item(
-                tree,
+                &mut tree,
                 "nav_1",
                 UiIcon.Sliders,
                 "Controls",
@@ -145,7 +145,7 @@ def build_sidebar(tree: UiTree, model: StudioModel) -> i64 effect alloc {
                 "sec_1",
             ),
             ui_nav_item(
-                tree,
+                &mut tree,
                 "nav_2",
                 UiIcon.Grid,
                 "Icon Gallery",
@@ -154,7 +154,7 @@ def build_sidebar(tree: UiTree, model: StudioModel) -> i64 effect alloc {
                 "sec_2",
             ),
             ui_nav_item(
-                tree,
+                &mut tree,
                 "nav_3",
                 UiIcon.Bolt,
                 "Motion Lab",
@@ -166,13 +166,13 @@ def build_sidebar(tree: UiTree, model: StudioModel) -> i64 effect alloc {
     )
 
     val theme_row = ui_row(
-        tree,
+        &mut tree,
         "theme_switcher",
         UiStyle { gap: 8.0 },
         list(
-            ui_icon(tree, "pal_ic", UiIcon.Palette, 18.0, UiTone.Accent),
+            ui_icon(&mut tree, "pal_ic", UiIcon.Palette, 18.0, UiTone.Accent),
             ui_button_tone(
-                tree,
+                &mut tree,
                 "next_theme",
                 "Theme: " + theme_label(model.theme_idx),
                 "cycle_theme",
@@ -182,31 +182,31 @@ def build_sidebar(tree: UiTree, model: StudioModel) -> i64 effect alloc {
     )
 
     return ui_card(
-        tree,
+        &mut tree,
         "sidebar_card",
         UiStyle { padding: 12.0, gap: 10.0 },
         list(
-            ui_label(tree, "nav_cap", "WORKSPACE", UiStyle { font_size: 11.0, bold: true }),
+            ui_label(&mut tree, "nav_cap", "WORKSPACE", UiStyle { font_size: 11.0, bold: true }),
             sec_nav,
-            ui_divider(tree, "Appearance"),
+            ui_divider(&mut tree, "Appearance"),
             theme_row,
             ui_select(
-                tree,
+                &mut tree,
                 "theme_select",
                 list("Obsidian", "Daylight", "Midnight", "Nord", "Emerald", "High Contrast"),
                 model.theme_idx % 6,
                 "Choose theme...",
                 "pick_theme",
             ),
-            ui_toggle(tree, "live_toggle", "Live Telemetry", model.live_sync, UiTone.Accent),
+            ui_toggle(&mut tree, "live_toggle", "Live Telemetry", model.live_sync, UiTone.Accent),
         ),
     )
 }
 
 def build_dashboard_section(
     tree: UiTree,
-    st: UiState,
-    model: StudioModel,
+    st: &UiState,
+    model: &StudioModel,
     vw: f64,
 ) -> i64 effect alloc {
     val cols = ui_responsive_cols(vw, 1, 2, 4)
@@ -214,13 +214,13 @@ def build_dashboard_section(
     val fps_val = to_str((60.0 * pulse) to i64) + " Hz"
 
     val stats_grid = ui_grid(
-        tree,
+        &mut tree,
         "dash_stats",
         cols,
         12.0,
         list(
             ui_stat_card(
-                tree,
+                &mut tree,
                 "st_rate",
                 StatSpec {
                     title: "Frame Pacing",
@@ -232,7 +232,7 @@ def build_dashboard_section(
                 },
             ),
             ui_stat_card(
-                tree,
+                &mut tree,
                 "st_slider",
                 StatSpec {
                     title: "Render Scale",
@@ -244,7 +244,7 @@ def build_dashboard_section(
                 },
             ),
             ui_stat_card(
-                tree,
+                &mut tree,
                 "st_actions",
                 StatSpec {
                     title: "Events Dispatched",
@@ -256,7 +256,7 @@ def build_dashboard_section(
                 },
             ),
             ui_stat_card(
-                tree,
+                &mut tree,
                 "st_workers",
                 StatSpec {
                     title: "Worker Threads",
@@ -271,12 +271,12 @@ def build_dashboard_section(
     )
 
     val charts_row = ui_row(
-        tree,
+        &mut tree,
         "charts_row",
         UiStyle { gap: 12.0, flex: 1.0 },
         list(
             ui_bar_chart(
-                tree,
+                &mut tree,
                 "frame_bars",
                 BarChartSpec {
                     title: "Subsystem Budget (ms)",
@@ -286,7 +286,7 @@ def build_dashboard_section(
                 },
             ),
             ui_line_chart(
-                tree,
+                &mut tree,
                 "latency_line",
                 ChartSeries {
                     label: "Frame Smoothness",
@@ -301,25 +301,25 @@ def build_dashboard_section(
     )
 
     val rings_card = ui_card(
-        tree,
+        &mut tree,
         "rings_card",
         UiStyle { padding: 12.0, gap: 10.0 },
         list(
             ui_row(
-                tree,
+                &mut tree,
                 "rings_row",
                 UiStyle { gap: 16.0 },
                 list(
-                    ui_progress_ring(tree, "ring_gpu", "78%", 0.78, 1.0, UiTone.Accent),
-                    ui_progress_ring(tree, "ring_cache", "92%", 0.92, 1.0, UiTone.Secondary),
-                    ui_spinner(tree, "live_spin", 32.0, UiTone.Primary),
+                    ui_progress_ring(&mut tree, "ring_gpu", "78%", 0.78, 1.0, UiTone.Accent),
+                    ui_progress_ring(&mut tree, "ring_cache", "92%", 0.92, 1.0, UiTone.Secondary),
+                    ui_spinner(&mut tree, "live_spin", 32.0, UiTone.Primary),
                     ui_col(
-                        tree,
+                        &mut tree,
                         "bars_col",
                         UiStyle { gap: 8.0, flex: 1.0 },
                         list(
                             ui_progress_bar(
-                                tree,
+                                &mut tree,
                                 "pb_scale",
                                 "Surface Resolution",
                                 model.slider_val,
@@ -327,7 +327,7 @@ def build_dashboard_section(
                                 UiTone.Accent,
                             ),
                             ui_progress_bar(
-                                tree,
+                                &mut tree,
                                 "pb_mem",
                                 "Glyph Cache Utilization",
                                 64.0,
@@ -342,16 +342,16 @@ def build_dashboard_section(
     )
 
     return ui_col(
-        tree,
+        &mut tree,
         "sec_dashboard",
         UiStyle { gap: 12.0, flex: 1.0 },
         list(stats_grid, charts_row, rings_card),
     )
 }
 
-def build_controls_section(tree: UiTree, model: StudioModel) -> i64 effect alloc {
+def build_controls_section(tree: UiTree, model: &StudioModel) -> i64 effect alloc {
     val seg = ui_segmented(
-        tree,
+        &mut tree,
         "density_seg",
         list("Compact", "Balanced", "Comfortable"),
         model.seg_idx,
@@ -359,77 +359,77 @@ def build_controls_section(tree: UiTree, model: StudioModel) -> i64 effect alloc
         "seg_change",
     )
     val radios = ui_row(
-        tree,
+        &mut tree,
         "radios_row",
         UiStyle { gap: 10.0 },
         list(
-            ui_radio(tree, "r_0", "Soft AA", model.radio_idx == 0, 0, UiTone.Accent, "radio_0"),
-            ui_radio(tree, "r_1", "Sharp Hint", model.radio_idx == 1, 1, UiTone.Accent, "radio_1"),
-            ui_radio(tree, "r_2", "Subpixel", model.radio_idx == 2, 2, UiTone.Accent, "radio_2"),
+            ui_radio(&mut tree, "r_0", "Soft AA", model.radio_idx == 0, 0, UiTone.Accent, "radio_0"),
+            ui_radio(&mut tree, "r_1", "Sharp Hint", model.radio_idx == 1, 1, UiTone.Accent, "radio_1"),
+            ui_radio(&mut tree, "r_2", "Subpixel", model.radio_idx == 2, 2, UiTone.Accent, "radio_2"),
         ),
     )
     val chips = ui_wrap(
-        tree,
+        &mut tree,
         "chips_wrap",
         UiStyle { gap: 8.0 },
         list(
-            ui_chip(tree, "ch_gpu", "Vector SVG", model.chip_gpu, UiTone.Accent, "toggle_gpu"),
+            ui_chip(&mut tree, "ch_gpu", "Vector SVG", model.chip_gpu, UiTone.Accent, "toggle_gpu"),
             ui_chip(
-                tree,
+                &mut tree,
                 "ch_motion",
                 "Spring Physics",
                 model.chip_motion,
                 UiTone.Primary,
                 "toggle_motion",
             ),
-            ui_chip(tree, "ch_a11y", "AccessKit", model.chip_a11y, UiTone.Secondary, "toggle_a11y"),
+            ui_chip(&mut tree, "ch_a11y", "AccessKit", model.chip_a11y, UiTone.Secondary, "toggle_a11y"),
         ),
     )
 
     val left_card = ui_card(
-        tree,
+        &mut tree,
         "ctrl_left",
         UiStyle { padding: 14.0, gap: 10.0, flex: 1.0 },
         list(
-            ui_heading(tree, "c_h1", "Selection & Tuning", UiTone.Primary),
+            ui_heading(&mut tree, "c_h1", "Selection & Tuning", UiTone.Primary),
             seg,
             radios,
-            ui_slider(tree, "scale_slider", "Target Percentage", model.slider_val, 100.0),
-            ui_stepper(tree, "worker_step", model.stepper_val, 1.0, 16.0, 1.0, "worker_step_act"),
-            ui_checkbox(tree, "chk_dpi", "Enable HiDPI Scaling", model.high_dpi, UiTone.Accent),
+            ui_slider(&mut tree, "scale_slider", "Target Percentage", model.slider_val, 100.0),
+            ui_stepper(&mut tree, "worker_step", model.stepper_val, 1.0, 16.0, 1.0, "worker_step_act"),
+            ui_checkbox(&mut tree, "chk_dpi", "Enable HiDPI Scaling", model.high_dpi, UiTone.Accent),
             chips,
         ),
     )
 
     val right_card = ui_card(
-        tree,
+        &mut tree,
         "ctrl_right",
         UiStyle { padding: 14.0, gap: 10.0, flex: 1.0 },
         list(
-            ui_heading(tree, "c_h2", "Text & Disclosure", UiTone.Secondary),
+            ui_heading(&mut tree, "c_h2", "Text & Disclosure", UiTone.Secondary),
             ui_text_input(
-                tree,
+                &mut tree,
                 "search_inp",
                 model.search_query,
                 "Filter components...",
                 UiStyle { min_h: 36.0 },
             ),
-            ui_text_area(tree, "notes_area", model.notes_text, "Multi-line notes...", 96.0),
+            ui_text_area(&mut tree, "notes_area", model.notes_text, "Multi-line notes...", 96.0),
             ui_accordion(
-                tree,
+                &mut tree,
                 "adv_acc",
                 "Packaging & Distribution",
                 model.accordion_open,
                 "toggle_acc",
                 list(
                     ui_label(
-                        tree,
+                        &mut tree,
                         "acc_l1",
                         "Compile standalone binaries via `iris bundle .`",
                         UiStyle {},
                     ),
                     ui_icon_button(
-                        tree,
+                        &mut tree,
                         "toast_btn",
                         UiIcon.Bell,
                         "Trigger Toast",
@@ -442,82 +442,82 @@ def build_controls_section(tree: UiTree, model: StudioModel) -> i64 effect alloc
     )
 
     return ui_row(
-        tree,
+        &mut tree,
         "sec_controls",
         UiStyle { gap: 12.0, flex: 1.0 },
         list(left_card, right_card),
     )
 }
 
-def build_icon_tile(tree: UiTree, key: str, icon: UiIcon, name: str) -> i64 effect alloc {
+def build_icon_tile(tree: UiTree, key: &str, icon: UiIcon, name: &str) -> i64 effect alloc {
     return ui_card(
-        tree,
+        &mut tree,
         "tile_" + key,
         UiStyle { padding: 10.0, gap: 6.0, min_w: 112.0, min_h: 76.0 },
         list(
-            ui_icon(tree, "ic_" + key, icon, 24.0, UiTone.Accent),
-            ui_label(tree, "lbl_" + key, name, UiStyle { font_size: 12.0 }),
+            ui_icon(&mut tree, "ic_" + key, icon, 24.0, UiTone.Accent),
+            ui_label(&mut tree, "lbl_" + key, name, UiStyle { font_size: 12.0 }),
         ),
     )
 }
 
 def build_icons_section(tree: UiTree) -> i64 effect alloc {
     val tiles = list(
-        build_icon_tile(tree, "spark", UiIcon.Spark, "Spark"),
-        build_icon_tile(tree, "rocket", UiIcon.Rocket, "Rocket"),
-        build_icon_tile(tree, "layers", UiIcon.Layers, "Layers"),
-        build_icon_tile(tree, "cpu", UiIcon.Cpu, "Cpu"),
-        build_icon_tile(tree, "database", UiIcon.Database, "Database"),
-        build_icon_tile(tree, "globe", UiIcon.Globe, "Globe"),
-        build_icon_tile(tree, "cloud", UiIcon.Cloud, "Cloud"),
-        build_icon_tile(tree, "shield", UiIcon.Shield, "Shield"),
-        build_icon_tile(tree, "compass", UiIcon.Compass, "Compass"),
-        build_icon_tile(tree, "terminal", UiIcon.Terminal, "Terminal"),
-        build_icon_tile(tree, "palette", UiIcon.Palette, "Palette"),
-        build_icon_tile(tree, "settings", UiIcon.Settings, "Settings"),
+        build_icon_tile(&mut tree, "spark", UiIcon.Spark, "Spark"),
+        build_icon_tile(&mut tree, "rocket", UiIcon.Rocket, "Rocket"),
+        build_icon_tile(&mut tree, "layers", UiIcon.Layers, "Layers"),
+        build_icon_tile(&mut tree, "cpu", UiIcon.Cpu, "Cpu"),
+        build_icon_tile(&mut tree, "database", UiIcon.Database, "Database"),
+        build_icon_tile(&mut tree, "globe", UiIcon.Globe, "Globe"),
+        build_icon_tile(&mut tree, "cloud", UiIcon.Cloud, "Cloud"),
+        build_icon_tile(&mut tree, "shield", UiIcon.Shield, "Shield"),
+        build_icon_tile(&mut tree, "compass", UiIcon.Compass, "Compass"),
+        build_icon_tile(&mut tree, "terminal", UiIcon.Terminal, "Terminal"),
+        build_icon_tile(&mut tree, "palette", UiIcon.Palette, "Palette"),
+        build_icon_tile(&mut tree, "settings", UiIcon.Settings, "Settings"),
     )
     return ui_card(
-        tree,
+        &mut tree,
         "icons_card",
         UiStyle { padding: 14.0, gap: 12.0, flex: 1.0 },
         list(
-            ui_heading(tree, "ic_hdr", "24x24 Crisp SVG Vector Icons", UiTone.Accent),
-            ui_wrap(tree, "icons_wrap", UiStyle { gap: 10.0 }, tiles),
+            ui_heading(&mut tree, "ic_hdr", "24x24 Crisp SVG Vector Icons", UiTone.Accent),
+            ui_wrap(&mut tree, "icons_wrap", UiStyle { gap: 10.0 }, tiles),
         ),
     )
 }
 
-def build_motion_section(tree: UiTree, st: UiState) -> i64 effect alloc {
+def build_motion_section(tree: UiTree, st: &UiState) -> i64 effect alloc {
     val spring_val = ui_state_spring_value(st, "lab.spring", 0.5)
     val pct = to_f64((spring_val * 100.0) to i64)
     return ui_card(
-        tree,
+        &mut tree,
         "motion_card",
         UiStyle { padding: 16.0, gap: 12.0, flex: 1.0 },
         list(
-            ui_heading(tree, "m_hdr", "Spring Physics & Overlays", UiTone.Accent),
-            ui_progress_bar(tree, "m_bar", "Spring Displacement", pct, 150.0, UiTone.Accent),
+            ui_heading(&mut tree, "m_hdr", "Spring Physics & Overlays", UiTone.Accent),
+            ui_progress_bar(&mut tree, "m_bar", "Spring Displacement", pct, 150.0, UiTone.Accent),
             ui_row(
-                tree,
+                &mut tree,
                 "m_btns",
                 UiStyle { gap: 10.0 },
                 list(
                     ui_button_tone(
-                        tree,
+                        &mut tree,
                         "sp_bouncy",
                         "Bouncy Impulse",
                         "spring_bouncy",
                         UiTone.Accent,
                     ),
                     ui_button_tone(
-                        tree,
+                        &mut tree,
                         "sp_snappy",
                         "Snappy Impulse",
                         "spring_snappy",
                         UiTone.Primary,
                     ),
                     ui_button_tone(
-                        tree,
+                        &mut tree,
                         "m_toast",
                         "Push Notification",
                         "push_toast",
@@ -530,9 +530,9 @@ def build_motion_section(tree: UiTree, st: UiState) -> i64 effect alloc {
 }
 
 def build_studio_tree(tree: UiTree, st: UiState, model: StudioModel, vw: f64) -> i64 effect alloc {
-    val header = build_header(tree, model, vw)
+    val header = build_header(&mut tree, model, vw)
     val tabs = ui_tabs(
-        tree,
+        &mut tree,
         "top_tabs",
         list("Dashboard", "Controls", "Icons", "Motion"),
         model.section,
@@ -540,72 +540,72 @@ def build_studio_tree(tree: UiTree, st: UiState, model: StudioModel, vw: f64) ->
         "tab_switch",
     )
     val crumb = ui_breadcrumb(
-        tree,
+        &mut tree,
         "studio_crumb",
         list("IRIS", "UI Studio", theme_label(model.theme_idx)),
         "crumb_nav",
     )
 
     val main_panel = if model.section == 0 {
-        build_dashboard_section(tree, st, model, vw)
+        build_dashboard_section(&mut tree, st, model, vw)
     } else if model.section == 1 {
-        build_controls_section(tree, model)
+        build_controls_section(&mut tree, model)
     } else if model.section == 2 {
-        build_icons_section(tree)
+        build_icons_section(&mut tree)
     } else {
-        build_motion_section(tree, st)
+        build_motion_section(&mut tree, st)
     }
 
     val content_col = ui_col(
-        tree,
+        &mut tree,
         "main_col",
         UiStyle { gap: 10.0, padding: 6.0, flex: 1.0 },
         list(crumb, tabs, main_panel),
     )
 
     val body = if vw < 760.0 {
-        ui_col(tree, "compact_body", UiStyle { gap: 12.0, flex: 1.0 }, list(content_col))
+        ui_col(&mut tree, "compact_body", UiStyle { gap: 12.0, flex: 1.0 }, list(content_col))
     } else {
-        ui_split_pane(tree, "workspace_split", 0.24, build_sidebar(tree, model), content_col)
+        ui_split_pane(&mut tree, "workspace_split", 0.24, build_sidebar(&mut tree, model), content_col)
     }
 
     val modal = ui_modal(
-        tree,
+        &mut tree,
         "about_modal",
         "About IRIS UI Studio",
         model.modal_open,
         "close_modal",
         list(
             ui_label(
-                tree,
+                &mut tree,
                 "mod_desc",
                 "Standalone native GUI built with std.ui and iris_ui_host.",
                 UiStyle {},
             ),
-            ui_button_tone(tree, "mod_ok", "Dismiss", "close_modal", UiTone.Accent),
+            ui_button_tone(&mut tree, "mod_ok", "Dismiss", "close_modal", UiTone.Accent),
         ),
     )
 
     val drawer = ui_drawer(
-        tree,
+        &mut tree,
         "inspector_drawer",
         "Runtime Inspector",
         model.drawer_open,
         "close_drawer",
         list(
-            ui_label(tree, "drw_theme", "Theme: " + theme_label(model.theme_idx), UiStyle {}),
+            ui_label(&mut tree, "drw_theme", "Theme: " + theme_label(model.theme_idx), UiStyle {}),
             ui_label(
-                tree,
+                &mut tree,
                 "drw_ev",
                 "Dispatched actions: " + to_str(model.action_count),
                 UiStyle {},
             ),
-            ui_button_tone(tree, "drw_close", "Close", "close_drawer", UiTone.Primary),
+            ui_button_tone(&mut tree, "drw_close", "Close", "close_drawer", UiTone.Primary),
         ),
     )
 
     return ui_col(
-        tree,
+        &mut tree,
         "studio_root",
         UiStyle { padding: 14.0, gap: 10.0, flex: 1.0 },
         list(header, body, modal, drawer),
@@ -650,9 +650,9 @@ def main() -> i64 effect ffi, alloc {
 
             val pool = ui_frame_pool_begin()
             val ticked = ui_state_tick(ui_st, now)
-            val raw_tree = ui_with_theme(studio_theme(model.theme_idx))
-            val root_id = build_studio_tree(raw_tree, ticked, model, vw)
-            val laid_out = ui_layout_with_state(ui_set_root(raw_tree, root_id), ticked, vw, vh)
+            val raw_tree = ui_with_theme(studio_theme(model.theme_idx.clone()))
+            val root_id = build_studio_tree(&mut raw_tree, ticked.clone(), model.clone(), vw)
+            val laid_out = ui_layout_with_state(ui_set_root(raw_tree, root_id), ticked.clone(), vw, vh)
 
             val painted = ui_paint(laid_out, ticked, buf)
             val _sub = ui_native_submit(lib, painted)
@@ -666,13 +666,13 @@ def main() -> i64 effect ffi, alloc {
             val evs = ui_native_poll(lib, wait_ms)
             val next_st = ui_process_events(laid_out, ui_clear_events(ticked), evs)
 
-            val _cur = ui_native_set_cursor(lib, ui_state_cursor(next_st))
+            val _cur = ui_native_set_cursor(lib, ui_state_cursor(next_st.clone()))
             val _p = ui_frame_pool_pause()
             ui_st = ui_state_detach(next_st)
             val _r = ui_frame_pool_resume(pool)
             val _d = ui_frame_pool_destroy(pool)
 
-            val act = ui_st.dispatched_action
+            val act = ui_st.dispatched_action.clone()
             if len(act) > 0 {
                 model.action_count = model.action_count + 1
             }
@@ -751,9 +751,9 @@ def main() -> i64 effect ffi, alloc {
                 }
             }
             if ui_st.last_text_key == "search_inp" {
-                model.search_query = ui_st.last_text_val
+                model.search_query = ui_st.last_text_val.clone()
             } else if ui_st.last_text_key == "notes_area" {
-                model.notes_text = ui_st.last_text_val
+                model.notes_text = ui_st.last_text_val.clone()
             }
 
             if ui_st.close_requested {
@@ -780,8 +780,8 @@ def test_studio_layout() -> i64 {
     while sec < 4 {
         val model = StudioModel { section: sec, theme_idx: sec }
         val raw = ui_with_theme(studio_theme(model.theme_idx))
-        val root = build_studio_tree(raw, st, model, 1280.0)
-        val wide = ui_layout_with_state(ui_set_root(raw, root), st, 1280.0, 800.0)
+        val root = build_studio_tree(&mut raw, st.clone(), model, 1280.0)
+        val wide = ui_layout_with_state(ui_set_root(raw, root), st.clone(), 1280.0, 800.0)
         assert(is_some(ui_find_node_key(wide, "brand_title")))
         buf = ui_paint(wide, st, buf)
         assert(buf.cmd_count > 10)
@@ -790,8 +790,8 @@ def test_studio_layout() -> i64 {
 
     val compact_model = StudioModel { section: 0, theme_idx: 1 }
     val c_raw = ui_with_theme(daylight_theme())
-    val c_root = build_studio_tree(c_raw, st, compact_model, 640.0)
-    val compact = ui_layout_with_state(ui_set_root(c_raw, c_root), st, 640.0, 480.0)
+    val c_root = build_studio_tree(c_raw.clone(), st.clone(), compact_model, 640.0)
+    val compact = ui_layout_with_state(ui_set_root(c_raw, c_root), st.clone(), 640.0, 480.0)
     assert(is_some(ui_find_node_key(compact, "compact_body")))
     buf = ui_paint(compact, st, buf)
     assert(buf.cmd_count > 10)

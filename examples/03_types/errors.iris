@@ -1,28 +1,64 @@
-def divide(a : i64, b : i64) -> result<i64, str> {
+// Failures are values: result<T, E> carries a value or an error, ? passes an
+// error up to the caller, and try/catch recovers from one.
+//   iris run examples/03_types/errors.iris
+// Try: 17 / 5, 1 / 0, ten / 2
+
+const FAILED: i64 = -1
+
+def parse_number(text: &str) -> result<i64, str> {
+    return when parse_i64(text.trim()) {
+        some(n) => ok(n),
+        none => err("not a whole number: '" + text.trim() + "'"),
+    }
+}
+
+def divide(a: i64, b: i64) -> result<i64, str> {
     if b == 0 {
         return err("division by zero")
-    };
+    }
+    if b == -1 && a < -9223372036854775807 {
+        return err("the result does not fit in an i64")
+    }
     return ok(a / b)
 }
 
-def half_then_increment(value : i64) -> result<i64, str> {
-    val half = divide(value, 2)?;
-    return ok(half + 1)
+// Each ? returns the error at once; otherwise it unwraps the value.
+def evaluate(line: &str) -> result<i64, str> {
+    val parts = split(line, "/")
+    if list_len(parts) != 2 {
+        return err("expected A / B")
+    }
+    val a = parse_number(list_get(parts, 0))?
+    val b = parse_number(list_get(parts, 1))?
+    return divide(a, b)
 }
+
 def main() -> i64 {
-    assert(unwrap(half_then_increment(10)) == 6);
+    println("Divide what by what? [17 / 5]")
+    val typed = read_line().trim()
+    val line = if typed.is_empty() { "17 / 5" } else { typed }
+
+    when evaluate(line) {
+        ok(quotient) => println(f"{line} = {quotient}"),
+        err(reason) => println(f"cannot evaluate '{line}': {reason}"),
+    }
+
+    assert(unwrap(evaluate("17 / 5")) == 3)
+    assert(unwrap_err(evaluate("1 / 0")) == "division by zero")
+    assert(is_err(evaluate("ten / 2")))
     val recovered = try {
-        divide(10, 0)?
+        evaluate("8 / 0")?
     } catch reason {
-        assert(reason == "division by zero");
-        - 1
-    };
-    val maybe : option<i64> = some(42);
+        assert(reason == "division by zero")
+        FAILED
+    }
+    assert(recovered == FAILED)
+    val maybe: option<i64> = parse_i64("42")
     val selected = when maybe {
-        some(value) => value, none => 0
-    };
-    assert(recovered == - 1);
-    assert(selected == 42);
-    println("errors: ok");
+        some(value) => value,
+        none => 0,
+    }
+    assert(selected == 42)
+    println("errors: ok")
     return 0
 }

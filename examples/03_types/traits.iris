@@ -1,36 +1,60 @@
+// A trait names behaviour that types implement. A blanket impl gives every
+// Show type a describe method, and dyn Show holds any of them.
+//   iris run examples/03_types/traits.iris
+
 trait Show {
-    def show(self : Self) -> str
+    def show(self: Self) -> str
 }
 
 trait Describe {
-    def describe(self : Self) -> str
+    def describe(self: Self) -> str
 }
 
-record Sensor {
-    id : i64
+copy record Sensor {
+    id: i64,
+}
+
+record Motor {
+    name: str,
 }
 
 impl Show for Sensor {
-    def show(self : Self) -> str {
-        return "sensor"
+    def show(self: Self) -> str {
+        return "sensor " + to_str(self.id)
     }
-
 }
 
-impl[T where T : Show]Describe for T {
-    def describe(self : Self) -> str {
+impl Show for Motor {
+    def show(self: Self) -> str {
+        return "motor " + self.name
+    }
+}
+
+impl[T where T: Show] Describe for T {
+    def describe(self: Self) -> str {
         return "device: " + self.show()
     }
-
 }
-def main() -> i64 {
-    val sensor = Sensor {
-        id : 7
-    };
 
-    assert(sensor.describe() == "device: sensor");
-    val device : dyn Show = sensor;
-    assert(device.show() == "sensor");
-    println("traits: ok");
+def main() -> i64 {
+    println("Sensor id? [7]")
+    val id = parse_i64(read_line().trim()).unwrap_or(7)
+    println("Motor name? [left wheel]")
+    val typed = read_line().trim()
+    val name = if typed.is_empty() { "left wheel" } else { typed }
+
+    val sensor = Sensor { id: id }
+    val motor = Motor { name: name.clone() }
+    val devices: list<dyn Show> = list()
+    list_push(devices, sensor)
+    list_push(devices, motor.clone())
+    for device in devices {
+        println(device.show())
+    }
+
+    assert(sensor.describe() == "device: sensor " + to_str(id))
+    assert(motor.describe() == "device: motor " + name)
+    assert(list_len(devices) == 2)
+    println("traits: ok")
     return 0
 }

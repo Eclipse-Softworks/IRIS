@@ -1,12 +1,29 @@
+// A module groups related definitions. pub makes them visible to code that
+// brings the module in. Larger programs keep each module in its own file and
+// write: bring "arithmetic.iris"
+//   iris run examples/02_functions/modules.iris
+
 mod arithmetic {
-    pub def triple(value : i64) -> i64 {
+    pub def triple(value: i64) -> i64 {
         return value * 3
+    }
+
+    pub def is_multiple(value: i64, of: i64) -> bool {
+        return of != 0 && value % of == 0
     }
 }
 
 bring arithmetic
+
 def main() -> i64 {
-    assert(triple(14) == 42);
-    println("modules: ok");
+    println("Triple which whole number? [14]")
+    val value = parse_i64(read_line().trim()).unwrap_or(14)
+    val bounded = if value > -1000000 && value < 1000000 { value } else { 14 }
+    val tripled = triple(bounded)
+    println(f"{bounded} tripled is {tripled}")
+
+    assert(is_multiple(tripled, 3))
+    assert(tripled - bounded == 2 * bounded)
+    println("modules: ok")
     return 0
 }

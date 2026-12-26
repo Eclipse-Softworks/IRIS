@@ -1,5 +1,6 @@
 bring std.math
-bring "fusion.iris" /// The fusion filter on simulated sensors, offline.
+// The fusion filter on simulated sensors, offline.
+bring "fusion.iris"
 
 // The same sensors and filter as main.iris, without ROS 2: sensor A is noisy
 // (0.10 m), sensor B is precise (0.03 m) but 5% of its readings are 0.8 m

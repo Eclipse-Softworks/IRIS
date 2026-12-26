@@ -1,0 +1,14 @@
+[
+  {"inputs":[4,0],"expected":10},
+  {"inputs":[-4,0],"expected":-10},
+  {"inputs":[1.25,0.6],"expected":3.34601480216182},
+  {"inputs":[-1.25,-0.6],"expected":-3.34601480216182},
+  {"inputs":[2,-0.6],"expected":10},
+  {"inputs":[-2,0.6],"expected":-10},
+  {"inputs":[0.25,1.5],"expected":-4.112970786909077},
+  {"inputs":[-0.25,-1.5],"expected":4.112970786909077},
+  {"inputs":[5.5,1],"expected":10},
+  {"inputs":[-5.5,-1],"expected":-10},
+  {"inputs":[0.6,-0.3],"expected":3.6437089626005488},
+  {"inputs":[-0.6,0.3],"expected":-3.6437089626005488}
+]

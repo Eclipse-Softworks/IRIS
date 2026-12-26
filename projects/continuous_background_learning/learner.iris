@@ -1,138 +1,246 @@
-// projects/continuous_background_learning/learner.iris
-// Asynchronous background learning engine executing continuous online identification.
+// What the controller believes about the actuator, how a background thread
+// learns it from measurements, and the gate a learned model must pass before
+// the controller uses it.
+//
+// One step of the plant is linear in its parameters:
+//   w[k+1] = a w[k] + c u[k] + d,  a = 1 - b dt/J,  c = dt/J,  d = -load dt/J
+// so recursive least squares with forgetting estimates (a, c, d) from
+// measured (w[k], u[k], w[k+1]), and J, b and the load follow from them.
 
-bring std.math.*
-bring "types.iris"
+pub bring "plant.iris"
 
-/// Create initial nominal model prior (Generation 0)
-pub def model_create_nominal() -> ModelWeights {
-    val j_prior = 1.0;
-    val b_prior = 0.5;
-    val tau_prior = 0.0;
-    
-    // Pole placement: omega_n = 7.0 rad/s, zeta = 0.90
-    val kp = 49.0 * j_prior;
-    val kd = (12.6 * j_prior) - b_prior;
+/// Forgetting factor: data 200 steps (2 s) old counts about 1/e as much.
+pub const FORGET: f64 = 0.995
 
-    ModelWeights {
-        gen: 0,
-        est_inertia: j_prior,
-        est_damping: b_prior,
-        est_bias: tau_prior,
-        kp: kp,
-        kd: kd,
-        loss: 0.0,
+/// Samples the learner needs before its model can be considered.
+pub const MIN_SAMPLES: i64 = 200
+
+/// A candidate must predict the held-out samples this much better.
+pub const BETTER_BY: f64 = 0.8
+
+/// The parameters the controller works from.
+pub copy record Model {
+    inertia: f64 = 1.0,
+    damping: f64 = 0.8,
+    load: f64 = 0.3,
+    /// 0 for the model the controller starts with; +1 at every swap.
+    generation: i64 = 0,
+}
+
+/// One measured step.
+pub copy record Sample {
+    rate: f64,
+    torque: f64,
+    next_rate: f64,
+}
+
+/// Recursive least squares over (a, c, d), with its 3 x 3 covariance.
+pub record Rls {
+    theta: list<f64>,
+    cov: list<f64>,
+    samples: i64 = 0,
+}
+
+/// Start from what `m` predicts, with a wide covariance.
+pub def rls_new(m: Model) -> Rls {
+    val c = DT / m.inertia
+    Rls {
+        theta: list(1.0 - m.damping * c, c, -m.load * c),
+        cov: list(100.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 100.0),
     }
 }
 
-/// Compute candidate controller gains from identified physical parameters
-pub def model_compute_gains(j: f64, b: f64, tau: f64, gen: i64, loss: f64) -> ModelWeights {
-    val omega_n = 7.0;
-    val zeta = 0.90;
-    val kp = (omega_n * omega_n) * j;
-    val kd = (2.0 * zeta * omega_n * j) - b;
+pub def rls_update(r: Rls, s: Sample) -> Rls {
+    val phi = list(s.rate, s.torque, 1.0)
+    val p = &r.cov
+    val pphi: list<f64> = list()
+    for i in 0..3 {
+        list_push(pphi, p[3 * i] * phi[0] + p[3 * i + 1] * phi[1] + p[3 * i + 2] * phi[2])
+    }
+    val denom = FORGET + phi[0] * pphi[0] + phi[1] * pphi[1] + phi[2] * pphi[2]
+    val predicted = r.theta[0] * phi[0] + r.theta[1] * phi[1] + r.theta[2] * phi[2]
+    val err = s.next_rate - predicted
+    val theta: list<f64> = list()
+    for i in 0..3 {
+        list_push(theta, r.theta[i] + pphi[i] / denom * err)
+    }
+    val cov: list<f64> = list()
+    for i in 0..3 {
+        for j in 0..3 {
+            list_push(cov, (p[3 * i + j] - pphi[i] * pphi[j] / denom) / FORGET)
+        }
+    }
+    Rls { theta: theta, cov: cov, samples: r.samples + 1 }
+}
 
-    ModelWeights {
-        gen: gen,
-        est_inertia: j,
-        est_damping: b,
-        est_bias: tau,
-        kp: kp,
-        kd: kd,
-        loss: loss,
+/// The physical parameters the estimate implies.
+pub def rls_model(r: &Rls, generation: i64) -> Model {
+    val c = r.theta[1]
+    val j = if c > 0.0 { DT / c } else { -1.0 }
+    Model {
+        inertia: j,
+        damping: (1.0 - r.theta[0]) * j / DT,
+        load: -r.theta[2] * j / DT,
+        generation: generation,
     }
 }
 
-/// Add transition into sliding window replay buffer
-pub def buffer_push(buf: list<Transition>, trans: Transition, max_capacity: i64) -> list<Transition> {
-    push(buf, trans);
-    if list_len(buf) > max_capacity {
-        list_remove(buf, 0);
-    }
-    buf
+pub def rls_trace(r: &Rls) -> f64 {
+    r.cov[0] + r.cov[4] + r.cov[8]
 }
 
-/// Calculate current mean squared prediction loss on the buffer
-pub def buffer_compute_loss(buf: list<Transition>, j: f64, b: f64, tau_bias: f64, dt: f64) -> f64 {
-    val n = list_len(buf);
-    if n == 0 { return 0.0 };
-    var total_sq_err = 0.0;
-    var i = 0;
-    while i < n {
-        val t = list_get(buf, i);
-        val alpha_meas = (t.next_omega - t.omega) / dt;
-        val net_t = t.torque - (b * t.omega) - tau_bias;
-        val alpha_pred = net_t / j;
-        val err = alpha_pred - alpha_meas;
-        total_sq_err = total_sq_err + (err * err);
-        i = i + 1;
-    }
-    total_sq_err / (n to f64)
+/// The rate one step later that `m` predicts.
+pub def predict_rate(m: &Model, s: &Sample) -> f64 {
+    s.rate + DT * (s.torque - m.damping * s.rate - m.load) / m.inertia
 }
 
-/// Run an online Normalized LMS gradient descent adaptation step over the sliding window
-pub def learner_train_step(buf: list<Transition>, cur_model: ModelWeights, dt: f64, lr: f64) -> ModelWeights {
-    val n = list_len(buf);
-    if n < 8 { return cur_model };
-
-    var j = cur_model.est_inertia;
-    var b = cur_model.est_damping;
-    var tau = cur_model.est_bias;
-    var total_loss = 0.0;
-
-    // 1. Evaluate prediction loss across window
-    var i = 0;
-    while i < n {
-        val t = list_get(buf, i);
-        val alpha_meas = (t.next_omega - t.omega) / dt;
-        val net_t = t.torque - (b * t.omega) - tau;
-        val alpha_pred = net_t / j;
-        val res = alpha_pred - alpha_meas;
-        total_loss = total_loss + (res * res);
-        i = i + 1;
+/// Root-mean-square error of `m`'s one-step predictions over `samples`.
+pub def prediction_error(m: &Model, samples: &list<Sample>) -> f64 {
+    var sum = 0.0
+    for s in samples {
+        val e = s.next_rate - predict_rate(m, &s)
+        sum = sum + e * e
     }
+    sqrt(sum / to_f64(max(list_len(samples), 1)))
+}
 
-    val loss = total_loss / (n to f64);
+// ------------------------------------------------------------- the thread --
 
-    // Deadband check: if prediction loss is negligible, preserve weights
-    if loss < 0.04 {
-        return ModelWeights {
-            gen: cur_model.gen,
-            est_inertia: j,
-            est_damping: b,
-            est_bias: tau,
-            kp: cur_model.kp,
-            kd: cur_model.kd,
-            loss: loss,
-        };
+pub choice Job {
+    Learn(list<Sample>),
+    Stop,
+}
+
+/// What the learner believes after a batch.
+pub copy record Candidate {
+    model: Model = Model {},
+    samples: i64 = 0,
+    trace: f64 = 0.0,
+    done: bool = false,
+}
+
+/// The background learner: a batch in, the updated estimate out, until Stop.
+pub def learn(jobs: chan<Job>, replies: chan<Candidate>, prior: Model) -> i64 {
+    var rls = rls_new(prior)
+    loop {
+        when recv(jobs) {
+            Job.Learn(batch) => {
+                for s in batch {
+                    rls = rls_update(rls, s)
+                }
+                send(
+                    replies,
+                    Candidate {
+                        model: rls_model(&rls, 0),
+                        samples: rls.samples,
+                        trace: rls_trace(&rls),
+                    },
+                )
+            },
+            Job.Stop => {
+                send(replies, Candidate { samples: rls.samples, done: true })
+                break
+            },
+        }
     }
+    0
+}
 
-    // 2. Normalized LMS gradient step (scale invariant and unconditionally stable)
-    i = 0;
-    while i < n {
-        val t = list_get(buf, i);
-        val alpha_meas = (t.next_omega - t.omega) / dt;
-        val net_t = t.torque - (b * t.omega) - tau;
-        val alpha_pred = net_t / j;
-        val res = alpha_pred - alpha_meas;
+/// The controller's side of the learner thread.
+pub record Link {
+    jobs: chan<Job>,
+    replies: chan<Candidate>,
+    /// A batch was sent and its answer not yet read.
+    waiting: bool = false,
+}
 
-        val d_pred_dj = -net_t / (j * j);
-        val d_pred_db = -t.omega / j;
-        val d_pred_dtau = -1.0 / j;
+pub def link_start(prior: Model) -> Link {
+    val jobs: chan<Job> = channel()
+    val replies: chan<Candidate> = channel()
+    spawn { learn(jobs, replies, prior) }
+    Link { jobs: jobs, replies: replies }
+}
 
-        val norm_sq = (d_pred_dj * d_pred_dj) + (d_pred_db * d_pred_db) + (d_pred_dtau * d_pred_dtau) + 1.0;
-        val step_scale = lr / norm_sq;
+pub def link_submit(l: Link, batch: list<Sample>) -> Link {
+    var out = l
+    send(out.jobs, Job.Learn(batch))
+    out.waiting = true
+    out
+}
 
-        j = j - (step_scale * res * d_pred_dj);
-        b = b - (step_scale * res * d_pred_db);
-        tau = tau - (step_scale * res * d_pred_dtau);
-        i = i + 1;
+/// The answer to the batch in flight; waits for it if the thread is busy.
+pub def link_collect(l: Link) -> (Link, option<Candidate>) {
+    if !l.waiting {
+        return (l, none())
     }
+    var out = l
+    val c = recv(out.replies)
+    out.waiting = false
+    (out, some(c))
+}
 
-    // Physical stability projection bounds
-    j = clamp_f64(j, 0.5, 4.5);
-    b = clamp_f64(b, 0.2, 3.5);
-    tau = clamp_f64(tau, -2.5, 2.5);
+/// Stop the thread and wait until it has finished.
+pub def link_stop(l: Link) -> i64 {
+    send(l.jobs, Job.Stop)
+    var last = recv(l.replies)
+    while !last.done {
+        last = recv(l.replies)
+    }
+    last.samples
+}
 
-    model_compute_gains(j, b, tau, cur_model.gen, loss)
+// --------------------------------------------------------------- the gate --
+
+/// Why a candidate model was not swapped in.
+pub choice Refusal {
+    /// The learner had seen only this many samples.
+    TooFewSamples(i64),
+    /// Inertia and friction it implies; neither may be negative.
+    NotPhysical(f64, f64),
+    /// Its prediction error on held-out samples, and the active model's.
+    NotBetter(f64, f64),
+}
+
+pub def refusal_kinds() -> list<str> {
+    list("Too few samples", "Not physical", "Not better")
+}
+
+pub def refusal_kind(r: &Refusal) -> i64 {
+    when r {
+        Refusal.TooFewSamples(_) => 0,
+        Refusal.NotPhysical(_, _) => 1,
+        Refusal.NotBetter(_, _) => 2,
+    }
+}
+
+pub def describe_refusal(r: &Refusal) -> str {
+    when r {
+        Refusal.TooFewSamples(n) => "only " + to_str(n) + " samples seen",
+        Refusal.NotPhysical(j, b) => "inertia " + fixed(j, 2) + ", friction " + fixed(b, 2),
+        Refusal.NotBetter(c, a) => "held-out error "
+            + fixed(c * 1000.0, 2)
+            + " mrad/s, model in use "
+            + fixed(a * 1000.0, 2),
+    }
+}
+
+/// Swap in `c` only if it has seen enough data, is physically possible, and
+/// predicts `holdout`, samples it has not learned from, clearly better than
+/// `active`. The swapped-in model carries the next generation number.
+pub def review(active: &Model, c: &Candidate, holdout: &list<Sample>) -> result<Model, Refusal> {
+    if c.samples < MIN_SAMPLES {
+        return err(Refusal.TooFewSamples(c.samples))
+    }
+    val m = c.model
+    if m.inertia <= 0.0 || m.damping < 0.0 {
+        return err(Refusal.NotPhysical(m.inertia, m.damping))
+    }
+    val new_err = prediction_error(&m, holdout)
+    val old_err = prediction_error(active, holdout)
+    if new_err > BETTER_BY * old_err {
+        return err(Refusal.NotBetter(new_err, old_err))
+    }
+    var next = m
+    next.generation = active.generation + 1
+    ok(next)
 }

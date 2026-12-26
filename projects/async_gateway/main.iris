@@ -12,13 +12,13 @@ bring std.net
 bring std.async
 bring "gateway.iris"
 
-def setting(name: str, fallback: i64) -> i64 {
+def setting(name: &str, fallback: i64) -> i64 {
     val parsed = parse_i64(env_get(name));
     if is_some(parsed) { unwrap(parsed) } else { fallback }
 }
 
 // The bytes of `raw` after its headers that Content-Length still promises.
-def body_missing(raw: str) -> i64 {
+def body_missing(raw: &str) -> i64 {
     val end = find(raw, "\r\n\r\n");
     if is_some(end) == false {
         return 1
@@ -69,7 +69,7 @@ async def connection(conn: TcpStream, stop: chan<i64>) -> i64 {
     } else if shutdown {
         http(200, "{\"stopping\":true}")
     } else {
-        await handle(raw)
+        await handle(raw.clone())
     };
     if len(response) > 0 {
         tcp_write_all_checked(conn, response);
@@ -88,7 +88,7 @@ async def serve(listener: TcpListener) -> i64 {
     val inflight: list<task<i64>> = list();
     var running = true;
     while running {
-        val accepting = tcp_accept_async(listener, 2000, 2000);
+        val accepting = tcp_accept_async(listener.clone(), 2000, 2000);
         val which = await async_any(accepting, async_recv(stop));
         if which == 0 {
             val accepted = await accepting;
@@ -106,6 +106,7 @@ async def serve(listener: TcpListener) -> i64 {
         answered = answered + one;
         i = i + 1
     };
+    tcp_close_listener(listener);
     answered
 }
 
@@ -119,7 +120,7 @@ def main() -> i64 {
     val listener = unwrap(listening);
     println("async gateway listening on http://127.0.0.1:" + to_str(port));
     val answered = await serve(listener);
-    tcp_close_listener(listener);
+
     println(stats_json());
     println("async gateway: stopped after " + to_str(answered) + " requests");
     return 0

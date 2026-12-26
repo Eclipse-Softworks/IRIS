@@ -1,6 +1,7 @@
 bring std.ros2
 bring std.math
-bring "fusion.iris" /// Requires ROS 2 and the IRIS ROS 2 bridge.
+// Requires ROS 2 and the IRIS ROS 2 bridge.
+bring "fusion.iris"
 
 // A managed (rclcpp_lifecycle) node, /iris_fusion, fusing two range sensors
 // into /fused/range. Two other parts of the program play the robot: a driver
@@ -13,7 +14,7 @@ bring "fusion.iris" /// Requires ROS 2 and the IRIS ROS 2 bridge.
 // checks each phase; with IRIS_FUSION_EXTERNAL=1 it leaves the transitions to
 // `ros2 lifecycle set /iris_fusion ...` and runs until shutdown.
 
-def tuning_of(node: ROS2Node) -> Tuning {
+def tuning_of(node: &ROS2Node) -> Tuning {
     Tuning {
         process_noise: param_f64(node, "process_noise"),
         noise_a: param_f64(node, "noise_a"),
@@ -22,15 +23,15 @@ def tuning_of(node: ROS2Node) -> Tuning {
     }
 }
 
-def publish_range(p: ROS2Publisher, frame: str, stamp_ns: i64, value: f64) -> bool {
-    val m = publisher_msg(p)
-    msg_set_str(m, "header.frame_id", frame);
-    msg_set_stamp(m, "header.stamp", stamp_ns);
-    msg_set_i64(m, "radiation_type", 0);
-    msg_set_f64(m, "field_of_view", 0.3);
-    msg_set_f64(m, "min_range", 0.2);
-    msg_set_f64(m, "max_range", 6.0);
-    msg_set_f64(m, "range", value);
+def publish_range(p: &ROS2Publisher, frame: &str, stamp_ns: i64, value: f64) -> bool {
+    var m = publisher_msg(p)
+    m = msg_set_str(m, "header.frame_id", frame);
+    m = msg_set_stamp(m, "header.stamp", stamp_ns);
+    m = msg_set_i64(m, "radiation_type", 0);
+    m = msg_set_f64(m, "field_of_view", 0.3);
+    m = msg_set_f64(m, "min_range", 0.2);
+    m = msg_set_f64(m, "max_range", 6.0);
+    m = msg_set_f64(m, "range", value);
     val sent = publish_msg(p, m)
     msg_free(m);
     sent

@@ -90,7 +90,7 @@ pub record TelemetryGuiState {
 }
 
 /// Clone a string onto the currently active heap (safe during `ui_frame_pool_pause`).
-pub def clone_str_detached(s: str) -> str {
+pub def clone_str_detached(s: &str) -> str {
     if len(s) == 0 {
         return ""
     }
@@ -157,7 +157,7 @@ pub def empty_observatory_snapshot() -> ObservatorySnapshot effect alloc {
 }
 
 /// Construct initial empty `TelemetryGuiState` from CLI launch options.
-pub def gui_state_init(opts: GuiLaunchOpts) -> TelemetryGuiState effect alloc {
+pub def gui_state_init(opts: &GuiLaunchOpts) -> TelemetryGuiState effect alloc {
     val empty_runs: list<StoredRunSummary> = list()
     val empty_probed: list<SurfaceWeather> = list()
     return TelemetryGuiState {
@@ -181,7 +181,7 @@ pub def gui_state_init(opts: GuiLaunchOpts) -> TelemetryGuiState effect alloc {
     }
 }
 
-def clone_events_detached(src: list<SeismicEvent>) -> list<SeismicEvent> effect alloc {
+def clone_events_detached(src: &list<SeismicEvent>) -> list<SeismicEvent> effect alloc {
     val out: list<SeismicEvent> = list()
     for i in 0..list_len(src) {
         val e = list_get(src, i)
@@ -207,7 +207,7 @@ def clone_events_detached(src: list<SeismicEvent>) -> list<SeismicEvent> effect 
     return out
 }
 
-def clone_kps_detached(src: list<GeomagneticSample>) -> list<GeomagneticSample> effect alloc {
+def clone_kps_detached(src: &list<GeomagneticSample>) -> list<GeomagneticSample> effect alloc {
     val out: list<GeomagneticSample> = list()
     for i in 0..list_len(src) {
         val k = list_get(src, i)
@@ -226,7 +226,7 @@ def clone_kps_detached(src: list<GeomagneticSample>) -> list<GeomagneticSample> 
 
 /// Deeply clone a list of `SurfaceWeather` values onto the active non-pool heap.
 pub def clone_weather_list_detached(
-    src: list<SurfaceWeather>,
+    src: &list<SurfaceWeather>,
 ) -> list<SurfaceWeather> effect alloc {
     val out: list<SurfaceWeather> = list()
     for i in 0..list_len(src) {
@@ -257,7 +257,7 @@ def clone_alert_severity(s: AlertSeverity) -> AlertSeverity {
     }
 }
 
-def clone_analytics_detached(a: RunAnalytics) -> RunAnalytics {
+def clone_analytics_detached(a: &RunAnalytics) -> RunAnalytics {
     val g = a.gr_fit
     return RunAnalytics {
         total_quakes: a.total_quakes,
@@ -291,8 +291,8 @@ def clone_analytics_detached(a: RunAnalytics) -> RunAnalytics {
 }
 
 /// Deeply clone an `ObservatorySnapshot` onto the active non-pool heap.
-pub def clone_snapshot_detached(snap: ObservatorySnapshot) -> ObservatorySnapshot effect alloc {
-    val iss = snap.iss
+pub def clone_snapshot_detached(snap: &ObservatorySnapshot) -> ObservatorySnapshot effect alloc {
+    val iss = snap.iss.clone()
     val cloned_iss = OrbitalState {
         name: clone_str_detached(iss.name),
         latitude: iss.latitude,
@@ -315,7 +315,7 @@ pub def clone_snapshot_detached(snap: ObservatorySnapshot) -> ObservatorySnapsho
 }
 
 /// Deeply clone recent SQLite run history onto the active non-pool heap.
-pub def clone_runs_detached(runs: list<StoredRunSummary>) -> list<StoredRunSummary> effect alloc {
+pub def clone_runs_detached(runs: &list<StoredRunSummary>) -> list<StoredRunSummary> effect alloc {
     val out: list<StoredRunSummary> = list()
     for i in 0..list_len(runs) {
         val r = list_get(runs, i)
@@ -354,7 +354,7 @@ def matches_depth_filter(depth_km: f64, flt: DepthFilter) -> bool {
     }
 }
 
-def matches_search(ev: SeismicEvent, query: str) -> bool {
+def matches_search(ev: &SeismicEvent, query: &str) -> bool {
     if len(query) == 0 {
         return true
     }
@@ -364,7 +364,7 @@ def matches_search(ev: SeismicEvent, query: str) -> bool {
 }
 
 def sort_indices_by_mag_desc(
-    events: list<SeismicEvent>,
+    events: &list<SeismicEvent>,
     idxs: list<i64>,
 ) -> list<i64> effect alloc {
     val n = list_len(idxs)
@@ -384,9 +384,9 @@ def sort_indices_by_mag_desc(
 }
 
 /// Filter and rank seismic events descending by magnitude using active GUI controls.
-pub def filtered_event_indices(st: TelemetryGuiState) -> list<i64> effect alloc {
+pub def filtered_event_indices(st: &TelemetryGuiState) -> list<i64> effect alloc {
     val matched: list<i64> = list()
-    val events = st.snap.events
+    val events = st.snap.events.clone()
     for i in 0..list_len(events) {
         val ev = list_get(events, i)
         if ev.magnitude >= st.min_mag
@@ -399,8 +399,8 @@ pub def filtered_event_indices(st: TelemetryGuiState) -> list<i64> effect alloc 
 }
 
 /// Resolve selected seismic event index matching `selected_event_id`, or fallback strongest event.
-pub def resolve_selected_event_idx(st: TelemetryGuiState) -> option<i64> effect alloc {
-    val events = st.snap.events
+pub def resolve_selected_event_idx(st: &TelemetryGuiState) -> option<i64> effect alloc {
+    val events = st.snap.events.clone()
     val n = list_len(events)
     if n == 0 {
         return none
@@ -473,7 +473,7 @@ def with_map_focus(
     lat: f64,
     focus: MapFocusMode,
 ) -> TelemetryGuiState {
-    val m = st.map
+    val m = st.map.clone()
     val next_map = MapViewport {
         zoom: clamp_f64(zoom, 1.0, 6.0),
         center_lon: clamp_f64(lon, -180.0, 180.0),
@@ -521,8 +521,8 @@ def gui_with_map(st: TelemetryGuiState, next_map: MapViewport) -> TelemetryGuiSt
 
 def sync_camera_after_update(
     st: TelemetryGuiState,
-    snap: ObservatorySnapshot,
-    selected_id: str,
+    snap: &ObservatorySnapshot,
+    selected_id: &str,
 ) -> MapViewport effect alloc {
     val m = st.map
     return when m.focus {
@@ -563,11 +563,11 @@ def sync_camera_after_update(
 }
 
 def pick_selected_id_after_update(
-    events: list<SeismicEvent>,
-    current_sel: str,
+    events: &list<SeismicEvent>,
+    current_sel: &str,
     strongest_idx: i64,
 ) -> str effect alloc {
-    var sel = current_sel
+    var sel = current_sel.clone()
     var found = false
     for i in 0..list_len(events) {
         if list_get(events, i).event_id == sel {
@@ -599,7 +599,7 @@ pub def apply_live_snapshot(
         st.selected_event_id,
         snap.analytics.strongest_idx,
     )
-    val next_map = sync_camera_after_update(st, snap, sel)
+    val next_map = sync_camera_after_update(st.clone(), snap, sel)
     return TelemetryGuiState {
         feed_slug: st.feed_slug,
         active_view: st.active_view,
@@ -636,7 +636,7 @@ pub def append_probed_weather(
     st: TelemetryGuiState,
     wx: SurfaceWeather,
 ) -> TelemetryGuiState effect alloc {
-    val next_list: list<SurfaceWeather> = list(wx)
+    val next_list: list<SurfaceWeather> = list(wx.clone())
     for i in 0..list_len(st.probed_weather) {
         val existing = list_get(st.probed_weather, i)
         if existing.label != wx.label && list_len(next_list) < 8 {
@@ -675,7 +675,7 @@ pub def append_probed_weather(
     }
 }
 
-def reduce_toggle_action(st: TelemetryGuiState, key: str, value: bool) -> TelemetryGuiState {
+def reduce_toggle_action(st: TelemetryGuiState, key: &str, value: bool) -> TelemetryGuiState {
     val m = st.map
     val next_map = MapViewport {
         zoom: m.zoom,
@@ -719,7 +719,7 @@ def reduce_toggle_action(st: TelemetryGuiState, key: str, value: bool) -> Teleme
     }
 }
 
-def resolve_workspace_view(act: str, cur: WorkspaceView) -> WorkspaceView {
+def resolve_workspace_view(act: &str, cur: WorkspaceView) -> WorkspaceView {
     if act == "act_view_map" {
         return WorkspaceView.GlobalMap
     }
@@ -735,7 +735,7 @@ def resolve_workspace_view(act: str, cur: WorkspaceView) -> WorkspaceView {
     return cur
 }
 
-def resolve_depth_filter(act: str, cur: DepthFilter) -> DepthFilter {
+def resolve_depth_filter(act: &str, cur: DepthFilter) -> DepthFilter {
     if act == "act_flt_all" {
         return DepthFilter.AllRegimes
     }
@@ -751,7 +751,7 @@ def resolve_depth_filter(act: str, cur: DepthFilter) -> DepthFilter {
     return cur
 }
 
-def reduce_view_or_depth(st: TelemetryGuiState, act: str) -> TelemetryGuiState {
+def reduce_view_or_depth(st: TelemetryGuiState, act: &str) -> TelemetryGuiState {
     val page = if starts_with(act, "act_flt_") { 0 } else { st.table_page }
     return TelemetryGuiState {
         feed_slug: st.feed_slug,
@@ -784,8 +784,8 @@ def reduce_view_or_depth(st: TelemetryGuiState, act: str) -> TelemetryGuiState {
     }
 }
 
-def reduce_map_action(st: TelemetryGuiState, act: str) -> TelemetryGuiState effect alloc {
-    val m = st.map
+def reduce_map_action(st: TelemetryGuiState, act: &str) -> TelemetryGuiState effect alloc {
+    val m = st.map.clone()
     if act == "act_zoom_in" {
         return with_map_focus(st, m.zoom * 1.5, m.center_lon, m.center_lat, m.focus)
     }
@@ -801,7 +801,7 @@ def reduce_map_action(st: TelemetryGuiState, act: str) -> TelemetryGuiState effe
     }
     if act == "act_focus_iss" {
         val next = with_map_focus(
-            st,
+            st.clone(),
             max_f64(2.2, m.zoom),
             st.snap.iss.longitude,
             st.snap.iss.latitude,
@@ -860,7 +860,7 @@ def gui_with_view_map(st: TelemetryGuiState) -> TelemetryGuiState {
     }
 }
 
-def resolve_feed_slug_action(act: str) -> option<str> effect alloc {
+def resolve_feed_slug_action(act: &str) -> option<str> effect alloc {
     if act == "act_feed_all_day" {
         return some("all_day")
     }
@@ -878,9 +878,9 @@ def resolve_feed_slug_action(act: str) -> option<str> effect alloc {
 
 def with_selection_and_status(
     st: TelemetryGuiState,
-    sel_id: str,
+    sel_id: &str,
     page: i64,
-    note: str,
+    note: &str,
 ) -> TelemetryGuiState {
     return TelemetryGuiState {
         feed_slug: st.feed_slug,
@@ -888,7 +888,7 @@ def with_selection_and_status(
         depth_filter: st.depth_filter,
         min_mag: st.min_mag,
         search_text: st.search_text,
-        selected_event_id: sel_id,
+        selected_event_id: sel_id.clone(),
         table_page: page,
         auto_sync: st.auto_sync,
         loading: st.loading,
@@ -900,7 +900,7 @@ def with_selection_and_status(
         hover_lon: st.hover_lon,
         hover_in_map: st.hover_in_map,
         hovered_event_id: st.hovered_event_id,
-        status_note: note,
+        status_note: note.clone(),
         db_path: st.db_path,
         svg_path: st.svg_path,
         json_path: st.json_path,
@@ -915,7 +915,7 @@ def with_selection_and_status(
 
 def with_search_and_min_mag(
     st: TelemetryGuiState,
-    search_val: str,
+    search_val: &str,
     min_mag_val: f64,
     page: i64,
 ) -> TelemetryGuiState {
@@ -924,7 +924,7 @@ def with_search_and_min_mag(
         active_view: st.active_view,
         depth_filter: st.depth_filter,
         min_mag: clamp_f64(min_mag_val, 0.0, 7.5),
-        search_text: search_val,
+        search_text: search_val.clone(),
         selected_event_id: st.selected_event_id,
         table_page: page,
         auto_sync: st.auto_sync,
@@ -952,11 +952,11 @@ def with_search_and_min_mag(
 
 def start_fetch_for_feed(
     st: TelemetryGuiState,
-    slug: str,
-    note: str,
+    slug: &str,
+    note: &str,
 ) -> (TelemetryGuiState, GuiWorkerCmd) {
     val next = TelemetryGuiState {
-        feed_slug: slug,
+        feed_slug: slug.clone(),
         active_view: st.active_view,
         depth_filter: st.depth_filter,
         min_mag: st.min_mag,
@@ -973,7 +973,7 @@ def start_fetch_for_feed(
         hover_lon: st.hover_lon,
         hover_in_map: st.hover_in_map,
         hovered_event_id: st.hovered_event_id,
-        status_note: note,
+        status_note: note.clone(),
         db_path: st.db_path,
         svg_path: st.svg_path,
         json_path: st.json_path,
@@ -984,7 +984,7 @@ def start_fetch_for_feed(
         recent_runs: st.recent_runs,
         probed_weather: st.probed_weather,
     }
-    return (next, GuiWorkerCmd.FetchFeed(slug))
+    return (next, GuiWorkerCmd.FetchFeed(slug.clone()))
 }
 
 def apply_live_control_deltas(
@@ -992,18 +992,18 @@ def apply_live_control_deltas(
     ui_st: UiState,
 ) -> (TelemetryGuiState, UiState) {
     var cur = st
-    var out_ui = ui_st
+    var out_ui = ui_st.clone()
     if ui_st.has_toggle_change {
         cur = reduce_toggle_action(cur, ui_st.last_toggle_key, ui_st.last_toggle_val)
     }
     if ui_st.has_slider_change && ui_st.last_slider_key == "sldr_min_mag" {
-        cur = with_search_and_min_mag(cur, cur.search_text, ui_st.last_slider_val, 0)
+        cur = with_search_and_min_mag(cur.clone(), cur.search_text, ui_st.last_slider_val, 0)
     }
     if ui_st.last_text_key == "inp_search" && ui_st.last_text_val != cur.search_text {
-        cur = with_search_and_min_mag(cur, ui_st.last_text_val, cur.min_mag, 0)
+        cur = with_search_and_min_mag(cur.clone(), ui_st.last_text_val, cur.min_mag, 0)
     }
     if ui_st.dispatched_action == "act_clear_search" {
-        cur = with_search_and_min_mag(cur, "", cur.min_mag, 0)
+        cur = with_search_and_min_mag(cur.clone(), "", cur.min_mag, 0)
         out_ui = ui_state_set_text(out_ui, "inp_search", "")
     }
     return (cur, out_ui)
@@ -1011,7 +1011,7 @@ def apply_live_control_deltas(
 
 def reduce_probe_or_export(
     cur: TelemetryGuiState,
-    act: str,
+    act: &str,
 ) -> (TelemetryGuiState, GuiWorkerCmd) effect alloc {
     if act == "act_probe_wx" {
         return when resolve_selected_event_idx(cur) {
@@ -1060,7 +1060,7 @@ def reduce_probe_or_export(
 def reduce_action_dispatch(
     cur0: TelemetryGuiState,
     out_ui: UiState,
-    act: str,
+    act: &str,
 ) -> (TelemetryGuiState, GuiWorkerCmd, UiState) effect alloc {
     when resolve_feed_slug_action(act) {
         some(slug) => {
@@ -1070,7 +1070,7 @@ def reduce_action_dispatch(
         none => {},
     }
     if act == "act_refresh_now" {
-        val pair = start_fetch_for_feed(cur0, cur0.feed_slug, "Refreshing live telemetry feeds...")
+        val pair = start_fetch_for_feed(cur0.clone(), cur0.feed_slug, "Refreshing live telemetry feeds...")
         return (pair.0, pair.1, out_ui)
     }
     if act == "act_probe_wx" || act == "act_export_bundle" {
@@ -1079,17 +1079,17 @@ def reduce_action_dispatch(
     }
     if starts_with(act, "sel_eq_") {
         val ev_id = slice(act, 7, len(act))
-        val next = with_selection_and_status(cur0, ev_id, cur0.table_page, cur0.status_note)
+        val next = with_selection_and_status(cur0.clone(), ev_id, cur0.table_page, cur0.status_note)
         return (next, GuiWorkerCmd.NoOp, out_ui)
     }
     if act == "act_page_prev" {
         val prev_p = if cur0.table_page > 0 { cur0.table_page - 1 } else { 0 }
-        val next = with_selection_and_status(cur0, cur0.selected_event_id, prev_p, cur0.status_note)
+        val next = with_selection_and_status(cur0.clone(), cur0.selected_event_id, prev_p, cur0.status_note)
         return (next, GuiWorkerCmd.NoOp, out_ui)
     }
     if act == "act_page_next" {
         val p = cur0.table_page + 1
-        val next = with_selection_and_status(cur0, cur0.selected_event_id, p, cur0.status_note)
+        val next = with_selection_and_status(cur0.clone(), cur0.selected_event_id, p, cur0.status_note)
         return (next, GuiWorkerCmd.NoOp, out_ui)
     }
     val cur1 = reduce_view_or_depth(cur0, act)
@@ -1100,16 +1100,16 @@ def reduce_action_dispatch(
 pub def reduce_gui_interaction(
     st: TelemetryGuiState,
     ui_st: UiState,
-    map_pick_id: str,
+    map_pick_id: &str,
 ) -> (TelemetryGuiState, GuiWorkerCmd, UiState) effect alloc {
-    val delta_res = apply_live_control_deltas(st, ui_st)
+    val delta_res = apply_live_control_deltas(st, ui_st.clone())
     var cur = delta_res.0
     val out_ui = delta_res.1
     val sync_toggled = ui_st.has_toggle_change && ui_st.last_toggle_key == "tog_auto_sync"
     if len(map_pick_id) > 0 {
-        cur = with_selection_and_status(cur, map_pick_id, cur.table_page, cur.status_note)
+        cur = with_selection_and_status(cur.clone(), map_pick_id, cur.table_page, cur.status_note)
     }
-    val act = out_ui.dispatched_action
+    val act = out_ui.dispatched_action.clone()
     if len(act) == 0 {
         val cmd = if sync_toggled {
             GuiWorkerCmd.SetAutoSync(cur.auto_sync)
@@ -1176,7 +1176,7 @@ def test_gui_state_filtering_and_reduction() -> i64 effect alloc, thread, throw 
     val base0 = gui_state_init(GuiLaunchOpts {})
     val snap = sample_state_test_snap()
     val runs: list<StoredRunSummary> = list()
-    var st = apply_live_snapshot(base0, snap, base0.delta, runs, (120, 80, "Live ok"))
+    var st = apply_live_snapshot(base0.clone(), snap, base0.delta, runs, (120, 80, "Live ok"))
     assert(!st.loading && st.selected_event_id == "eq_a")
     assert(list_len(filtered_event_indices(st)) == 2)
 

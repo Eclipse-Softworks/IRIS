@@ -1,0 +1,201 @@
+// Asserted checks of the geometry, the spatial index, a creature's energy,
+// hunting, genomes, births and deaths, and short whole runs. Expected values
+// follow from the constants in world.iris; the arithmetic is in comments.
+
+bring "world.iris"
+
+def near(a: f64, b: f64, tol: f64) -> bool {
+    abs(a - b) <= tol
+}
+
+def check_geometry() -> i64 {
+    // The short way round a 100 m wide world.
+    assert(near(delta(95.0, 3.0, WIDTH), 8.0, 1e-12) && near(delta(3.0, 95.0, WIDTH), -8.0, 1e-12))
+    assert(near(delta(10.0, 40.0, WIDTH), 30.0, 1e-12))
+    assert(
+        cell_of(0.0, 0.0) == 0
+            && cell_of(99.9, 69.9) == COLS * ROWS - 1
+            && cell_of(25.0, 15.0) == 12,
+    )
+    assert(near(catch_chance(1.0, 1.0), 0.5, 1e-12) && near(catch_chance(1.5, 0.5), 0.75, 1e-12))
+    return 0
+}
+
+/// A world holding exactly `cs`, with the grass at `grass` everywhere.
+def world_of(cs: list<Creature>, grass: f64) -> World {
+    var w = world_new(Settings { hunters: false, seed: 7 })
+    val g: list<f64> = list()
+    for _k in 0..COLS * ROWS {
+        list_push(g, grass)
+    }
+    w.grass = g
+    w.creatures = cs
+    w.next_id = 100
+    w
+}
+
+def grazer(id: i64, x: f64, y: f64, energy: f64) -> Creature {
+    Creature { id: id, species: Species.Grazer, x: x, y: y, energy: energy, genome: Genome {} }
+}
+
+def hunter(id: i64, x: f64, y: f64, energy: f64, speed: f64) -> Creature {
+    Creature {
+        id: id,
+        species: Species.Hunter,
+        x: x,
+        y: y,
+        energy: energy,
+        genome: Genome { speed: speed, sense: 7.0 },
+    }
+}
+
+def check_energy() -> i64 {
+    // A grazer on good grass stays put and eats: +0.02 x 40 = 0.8, less
+    // 0.25 at rest and 0.01 x 6 m of sensing, so +0.49 a tick.
+    val w = world_step(world_of(list(grazer(1, 15.0, 15.0, 10.0)), 0.8))
+    val g = &w.creatures[0]
+    assert(near(g.energy, 10.49, 1e-9) && g.x == 15.0 && g.age == 1, fixed(g.energy, 6))
+    // The bite leaves 0.78; regrowth adds 2% of the missing 0.22.
+    assert(near(w.grass[cell_of(15.0, 15.0)], 0.78 + 0.02 * 0.22, 1e-12))
+    // On bare ground it starves once its energy runs out.
+    var lean = world_of(list(grazer(2, 15.0, 15.0, 0.2)), 0.0)
+    lean = world_step(lean)
+    assert(list_len(lean.creatures) == 0 && lean.grazer_deaths[0] == 1)
+    // Old age: a grazer at its last tick dies even when well fed.
+    var old = grazer(3, 15.0, 15.0, 15.0)
+    old.age = body(&Species.Grazer).lifespan - 1
+    val aged = world_step(world_of(list(old), 0.8))
+    assert(list_len(aged.creatures) == 0 && aged.grazer_deaths[2] == 1)
+    return 0
+}
+
+def check_hunting() -> i64 {
+    // A hunter 0.5 m from a grazer. The grazer senses it and flees 0.55 m,
+    // leaving 1.05 m; the hunter runs its full 1.0 m and lunges from 0.05 m.
+    var caught = 0
+    var missed = 0
+    for seed in 1..41 {
+        var w = world_of(list(grazer(1, 50.0, 35.0, 10.0), hunter(2, 50.5, 35.0, 15.0, 1.0)), 0.8)
+        w.rng = Rng { state: seed }
+        w = world_step(w)
+        if w.grazer_deaths[1] == 1 {
+            caught = caught + 1
+            // 15, less 0.35 at rest, 0.5 x 1.0^2 for running and 0.07 for
+            // sensing, plus 30 from the grazer.
+            assert(
+                list_len(w.creatures) == 1 && near(w.creatures[0].energy, 44.08, 1e-9),
+                fixed(w.creatures[0].energy, 6),
+            )
+        } else {
+            missed = missed + 1
+            assert(w.misses == 1 && w.creatures[1].resting == REST_AFTER_MISS)
+        }
+    }
+    // Catch chance 1.0 / (1.0 + 0.55) = 0.645: 40 lunges, 26 expected.
+    assert(caught + missed == 40 && caught >= 18 && caught <= 34, to_str(caught))
+    // A sated hunter does not hunt.
+    val full = world_step(
+        world_of(list(grazer(1, 50.0, 35.0, 10.0), hunter(2, 50.5, 35.0, 45.0, 1.0)), 0.8),
+    )
+    assert(full.grazer_deaths[1] == 0 && full.misses == 0)
+    return 0
+}
+
+def check_genomes_and_births() -> i64 {
+    // Mutation keeps genes within their limits and is reproducible.
+    var rng = Rng { state: 3 }
+    var g = Genome { speed: 1.9, sense: 9.8 }
+    for _i in 0..200 {
+        val (next, r) = mutate(g, 0.5, rng)
+        assert(
+            next.speed >= SPEED_MIN
+                && next.speed <= SPEED_MAX
+                && next.sense >= SENSE_MIN
+                && next.sense <= SENSE_MAX,
+        )
+        g = next
+        rng = r
+    }
+    val (a, _) = mutate(Genome {}, 0.05, Rng { state: 9 })
+    val (b, _) = mutate(Genome {}, 0.05, Rng { state: 9 })
+    assert(a.speed == b.speed && a.sense == b.sense && a.speed != 0.55)
+    // A grazer at 20.5 splits: the child takes 10, a generation further on.
+    val w = world_step(world_of(list(grazer(1, 15.0, 15.0, 20.5)), 0.8))
+    assert(list_len(w.creatures) == 2 && w.births == 1)
+    val parent = &w.creatures[0]
+    val child = &w.creatures[1]
+    assert(
+        near(parent.energy, 10.99, 1e-9)
+            && child.energy == 10.0
+            && child.generation == 1
+            && child.id == 100,
+    )
+    // At the population limit the split is refused.
+    val crowd = world_of(list(grazer(1, 15.0, 15.0, 25.0)), 0.8)
+    when split(&crowd, &crowd.creatures[0], MAX_GRAZERS) {
+        ok(_) => assert(false, "split above the limit"),
+        err(why) => {
+            val limit = when why {
+                BirthRefused.Crowded(n) => n,
+            }
+            assert(limit == MAX_GRAZERS)
+        },
+    }
+    return 0
+}
+
+def check_runs() -> i64 {
+    // The same seed gives the same world.
+    val a = world_run(world_new(Settings { seed: 5 }), 150)
+    val b = world_run(world_new(Settings { seed: 5 }), 150)
+    assert(
+        list_len(a.creatures) == list_len(b.creatures)
+            && a.births == b.births
+            && a.rng.state == b.rng.state,
+    )
+    for i in 0..list_len(a.creatures) {
+        assert(
+            a.creatures[i].x == b.creatures[i].x && a.creatures[i].energy == b.creatures[i].energy,
+        )
+    }
+    // Every creature is accounted for: 90 at the start, plus births, less
+    // deaths.
+    val deaths = a.grazer_deaths[0]
+        + a.grazer_deaths[1]
+        + a.grazer_deaths[2]
+        + a.hunter_deaths[0]
+        + a.hunter_deaths[1]
+        + a.hunter_deaths[2]
+    assert(list_len(a.creatures) == 90 + a.births - deaths)
+    val (g, h) = counts(&a)
+    assert(g <= MAX_GRAZERS && h <= MAX_HUNTERS && h > 0)
+    for x in a.grass {
+        assert(x >= 0.0 && x <= 1.0)
+    }
+    // One census point at the start and one per tick.
+    assert(list_len(a.census.ticks) == 151 && a.census.ticks[150] == 150.0)
+    // Hunters only ever eat grazers, and only hunters do.
+    assert(a.hunter_deaths[1] == 0 && a.grazer_deaths[1] > 0)
+    val calm = world_run(world_new(Settings { hunters: false, seed: 5 }), 150)
+    assert(calm.grazer_deaths[1] == 0 && counts(&calm).1 == 0)
+    println(
+        "after 150 ticks: "
+            + to_str(g)
+            + " grazers and "
+            + to_str(h)
+            + " hunters; without hunters "
+            + to_str(counts(&calm).0)
+            + " grazers",
+    )
+    return 0
+}
+
+def main() -> i64 {
+    assert(check_geometry() == 0)
+    assert(check_energy() == 0)
+    assert(check_hunting() == 0)
+    assert(check_genomes_and_births() == 0)
+    assert(check_runs() == 0)
+    println("ecosystem: geometry, energy, hunting, genomes, births, deaths and runs checked")
+    return 0
+}

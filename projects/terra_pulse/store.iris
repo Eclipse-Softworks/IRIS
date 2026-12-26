@@ -4,7 +4,7 @@ bring "domain.iris"
 
 /// Longitudinal comparison metrics between the current live ingestion run
 /// and prior observations persisted in SQLite.
-pub record HistoryDelta {
+pub copy record HistoryDelta {
     prior_runs: i64,
     stored_events_total: i64,
     new_events_count: i64,
@@ -47,7 +47,7 @@ pub def ensure_schema(db: i64) -> result<i64, TelemetryError> effect ffi, alloc 
     return ok(0)
 }
 
-record BaselineMetrics {
+copy record BaselineMetrics {
     prior_runs: i64,
     has_previous: bool,
     prev_kp: f64,
@@ -57,7 +57,7 @@ record BaselineMetrics {
 
 def read_previous_baseline(
     db: i64,
-    analytics: RunAnalytics,
+    analytics: &RunAnalytics,
 ) -> BaselineMetrics effect ffi, io, alloc {
     val prev_rows = db_query(
         db,
@@ -93,19 +93,19 @@ def read_previous_baseline(
 
 def upsert_seismic_events(
     db: i64,
-    now_s: str,
-    events: list<SeismicEvent>,
+    now_s: &str,
+    events: &list<SeismicEvent>,
 ) -> i64 effect ffi, io, alloc {
     var new_events = 0
     for i in 0..list_len(events) {
         val ev = list_get(events, i)
-        val check_p: list<str> = list(ev.event_id)
+        val check_p: list<str> = list(ev.event_id.clone())
         val existing = db_query_params(
             db,
             "SELECT first_seen_ms FROM seismic_events WHERE event_id = ? LIMIT 1;",
             check_p,
         )
-        var first_seen = now_s
+        var first_seen = now_s.clone()
         if list_len(existing) == 0 {
             new_events = new_events + 1
         } else if list_len(list_get(existing, 0)) > 0 {
@@ -116,7 +116,7 @@ def upsert_seismic_events(
         > = list(
             ev.event_id,
             first_seen,
-            now_s,
+            now_s.clone(),
             ev.time_utc,
             to_str(ev.coord.lat_deg),
             to_str(ev.coord.lon_deg),
@@ -133,7 +133,7 @@ def upsert_seismic_events(
     return new_events
 }
 
-def upsert_kp_samples(db: i64, kps: list<GeomagneticSample>) -> i64 effect ffi, io, alloc {
+def upsert_kp_samples(db: i64, kps: &list<GeomagneticSample>) -> i64 effect ffi, io, alloc {
     for i in 0..list_len(kps) {
         val sample = list_get(kps, i)
         val up_kp: list<
@@ -155,15 +155,15 @@ def upsert_kp_samples(db: i64, kps: list<GeomagneticSample>) -> i64 effect ffi, 
 
 def insert_weather_samples(
     db: i64,
-    now_s: str,
-    weather: list<SurfaceWeather>,
+    now_s: &str,
+    weather: &list<SurfaceWeather>,
 ) -> i64 effect ffi, io, alloc {
     for i in 0..list_len(weather) {
         val wx = list_get(weather, i)
         val ins_wx: list<
             str
         > = list(
-            now_s,
+            now_s.clone(),
             wx.label,
             to_str(wx.lat),
             to_str(wx.lon),
@@ -182,14 +182,14 @@ def insert_weather_samples(
 
 def insert_run_summary_row(
     db: i64,
-    now_s: str,
-    iss: OrbitalState,
-    analytics: RunAnalytics,
+    now_s: &str,
+    iss: &OrbitalState,
+    analytics: &RunAnalytics,
 ) -> i64 effect ffi, io, alloc {
     val ins_run: list<
         str
     > = list(
-        now_s,
+        now_s.clone(),
         to_str(analytics.total_quakes),
         to_str(analytics.max_magnitude),
         to_str(analytics.kp_latest),
@@ -213,7 +213,7 @@ def insert_run_summary_row(
 pub def persist_on_handle(
     db: i64,
     now_ms_val: i64,
-    snap: ObservatorySnapshot,
+    snap: &ObservatorySnapshot,
 ) -> result<HistoryDelta, TelemetryError> effect ffi, io, alloc {
     ensure_schema(db)?
     val baseline = read_previous_baseline(db, snap.analytics)
@@ -248,8 +248,8 @@ pub def persist_on_handle(
 /// Open SQLite database at `db_path`, persist live telemetry safely (`defer db_close`),
 /// and return longitudinal deltas.
 pub def persist_observatory_run(
-    db_path: str,
-    snap: ObservatorySnapshot,
+    db_path: &str,
+    snap: &ObservatorySnapshot,
 ) -> result<HistoryDelta, TelemetryError> effect ffi, io, alloc, time {
     val db = db_open(db_path)
     if db == 0 {
@@ -263,7 +263,7 @@ pub def persist_observatory_run(
 
 /// Fetch recent persisted run summaries from `db_path` ordered newest first.
 pub def fetch_recent_runs(
-    db_path: str,
+    db_path: &str,
     limit: i64,
 ) -> result<list<StoredRunSummary>, TelemetryError> effect ffi, io, alloc {
     val db = db_open(db_path)
@@ -301,14 +301,14 @@ pub def fetch_recent_runs(
     return ok(out)
 }
 
-def sample_store_event(id: str, coord: GeoCoord, mag: f64, place: str) -> SeismicEvent {
+def sample_store_event(id: &str, coord: GeoCoord, mag: f64, place: &str) -> SeismicEvent {
     return SeismicEvent {
-        event_id: id,
+        event_id: id.clone(),
         time_utc: "2026-11-14T19:00:00Z",
         coord: coord,
         magnitude: mag,
         mag_type: "mww",
-        place: place,
+        place: place.clone(),
         station_count: 25,
         gap_deg: 30.0,
         rms_sec: 0.2,
@@ -391,7 +391,7 @@ def test_store_persistence_and_deltas() -> i64 effect ffi, io, alloc, throw {
         4.5,
         "Tokyo Bay",
     )
-    val d1 = unwrap(persist_on_handle(db, 1000, sample_store_snap(list(eq1))))
+    val d1 = unwrap(persist_on_handle(db, 1000, sample_store_snap(list(eq1.clone()))))
     assert(d1.prior_runs == 0)
     assert(d1.new_events_count == 1)
     assert(d1.stored_events_total == 1)

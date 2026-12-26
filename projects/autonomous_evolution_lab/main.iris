@@ -1,4 +1,6 @@
-bring std.ais bring std.speculation /// Local candidate selection. run.ps1 performs actual audited ORC promotion.
+// Local candidate selection. run.ps1 performs actual audited ORC promotion.
+bring std.ais
+bring std.speculation
 def main() -> i64 {
     val candidate = || 42;
     val fallback = || 10;

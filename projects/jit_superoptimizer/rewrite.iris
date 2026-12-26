@@ -1,0 +1,412 @@
+// Peephole rewriting. Each `Rule` is one local transformation applied in a
+// forward sweep over the instructions; `optimize` runs every rule in rounds
+// until none changes anything, and records each application.
+
+pub bring "ir.iris"
+
+/// One local rewrite the peephole optimizer knows.
+pub choice Rule {
+    ConstFold,
+    Identity,
+    StrengthReduce,
+    ShiftMerge,
+    Cse,
+    Dce,
+}
+
+/// Every rule, in the order one round applies them.
+pub def all_rules() -> list<Rule> {
+    list(Rule.ConstFold, Rule.Identity, Rule.StrengthReduce, Rule.ShiftMerge, Rule.Cse, Rule.Dce)
+}
+
+/// What the rule is called in the trace.
+pub def rule_name(r: Rule) -> str {
+    when r {
+        Rule.ConstFold => "constant folding",
+        Rule.Identity => "algebraic identities",
+        Rule.StrengthReduce => "strength reduction",
+        Rule.ShiftMerge => "shift merging",
+        Rule.Cse => "common subexpressions",
+        Rule.Dce => "dead code",
+    }
+}
+
+/// A one-line example of what the rule does.
+pub def rule_example(r: Rule) -> str {
+    when r {
+        Rule.ConstFold => "3 + 4  ->  7",
+        Rule.Identity => "x ^ x  ->  0,  x * 1  ->  x",
+        Rule.StrengthReduce => "x * 8  ->  x << 3",
+        Rule.ShiftMerge => "(x << 1) << 2  ->  x << 3",
+        Rule.Cse => "a + b twice  ->  once",
+        Rule.Dce => "drop unused instructions",
+    }
+}
+
+/// What a rule does with one instruction.
+choice Rewrite {
+    Keep,
+    /// Use an instruction already emitted.
+    Alias(i64),
+    /// Replace with a constant.
+    Const(i64),
+    /// Emit `imm amount`, then `kind operand, that`.
+    ShiftImm(Kind, i64, i64),
+}
+
+/// One application of a rule that changed the program.
+pub record Applied {
+    round: i64,
+    rule: Rule,
+    changes: i64,
+    cost_after: i64,
+}
+
+def const_of(out: &list<Op>, j: i64, m: i64) -> option<i64> {
+    if j < 0 {
+        return none()
+    }
+    when &out[j] {
+        Op.Imm(c) => some(band(c, m)),
+        _ => none(),
+    }
+}
+
+def const_is(out: &list<Op>, j: i64, m: i64, v: i64) -> bool {
+    when const_of(out, j, m) {
+        some(c) => c == v,
+        none => false,
+    }
+}
+
+/// `k` when `v == 2^k` for `k >= 1`, otherwise -1.
+def log2_exact(v: i64) -> i64 {
+    var k = 1
+    while k < 32 {
+        if shl(1, k) == v {
+            return k
+        }
+        k = k + 1
+    }
+    -1
+}
+
+def fold(op: &Op, out: &list<Op>, width: i64) -> Rewrite {
+    val m = mask_of(width)
+    when op {
+        Op.Un(k, a) => when const_of(out, a, m) {
+            some(ca) => Rewrite.Const(apply_kind(k, ca, 0, width)),
+            none => Rewrite.Keep,
+        },
+        Op.Bin(k, a, b) => when const_of(out, a, m) {
+            some(ca) => when const_of(out, b, m) {
+                some(cb) => Rewrite.Const(apply_kind(k, ca, cb, width)),
+                none => Rewrite.Keep,
+            },
+            none => Rewrite.Keep,
+        },
+        _ => Rewrite.Keep,
+    }
+}
+
+def same_unary(out: &list<Op>, a: i64, want: Kind) -> i64 {
+    when &out[a] {
+        Op.Un(k, x) => if k == want { x } else { -1 },
+        _ => -1,
+    }
+}
+
+def identity(op: &Op, out: &list<Op>, width: i64) -> Rewrite {
+    val m = mask_of(width)
+    when op {
+        Op.Un(k, a) => {
+            // ~~x and --x are x.
+            val inner = same_unary(out, a, k)
+            if inner >= 0 { Rewrite.Alias(inner) } else { Rewrite.Keep }
+        },
+        Op.Bin(k, a, b) => {
+            val a0 = const_is(out, a, m, 0)
+            val b0 = const_is(out, b, m, 0)
+            when k {
+                Kind.Add => if b0 {
+                    Rewrite.Alias(a)
+                } else if a0 {
+                    Rewrite.Alias(b)
+                } else {
+                    Rewrite.Keep
+                },
+                Kind.Sub => if b0 {
+                    Rewrite.Alias(a)
+                } else if a == b {
+                    Rewrite.Const(0)
+                } else {
+                    Rewrite.Keep
+                },
+                Kind.Mul => if a0 || b0 {
+                    Rewrite.Const(0)
+                } else if const_is(out, b, m, 1) {
+                    Rewrite.Alias(a)
+                } else if const_is(out, a, m, 1) {
+                    Rewrite.Alias(b)
+                } else {
+                    Rewrite.Keep
+                },
+                Kind.And => if a0 || b0 {
+                    Rewrite.Const(0)
+                } else if a == b || const_is(out, b, m, m) {
+                    Rewrite.Alias(a)
+                } else if const_is(out, a, m, m) {
+                    Rewrite.Alias(b)
+                } else {
+                    Rewrite.Keep
+                },
+                Kind.Or => if const_is(out, a, m, m) || const_is(out, b, m, m) {
+                    Rewrite.Const(m)
+                } else if a == b || b0 {
+                    Rewrite.Alias(a)
+                } else if a0 {
+                    Rewrite.Alias(b)
+                } else {
+                    Rewrite.Keep
+                },
+                Kind.Xor => if a == b {
+                    Rewrite.Const(0)
+                } else if b0 {
+                    Rewrite.Alias(a)
+                } else if a0 {
+                    Rewrite.Alias(b)
+                } else {
+                    Rewrite.Keep
+                },
+                Kind.Shl => if b0 {
+                    Rewrite.Alias(a)
+                } else if a0 {
+                    Rewrite.Const(0)
+                } else {
+                    Rewrite.Keep
+                },
+                Kind.Shr => if b0 {
+                    Rewrite.Alias(a)
+                } else if a0 {
+                    Rewrite.Const(0)
+                } else {
+                    Rewrite.Keep
+                },
+                _ => Rewrite.Keep,
+            }
+        },
+        _ => Rewrite.Keep,
+    }
+}
+
+def strength(op: &Op, out: &list<Op>, width: i64) -> Rewrite {
+    val m = mask_of(width)
+    when op {
+        Op.Bin(k, a, b) => {
+            if k != Kind.Mul {
+                return Rewrite.Keep
+            }
+            val kb = when const_of(out, b, m) {
+                some(c) => log2_exact(c),
+                none => -1
+            }
+            val ka = when const_of(out, a, m) {
+                some(c) => log2_exact(c),
+                none => -1
+            }
+            if kb > 0 {
+                Rewrite.ShiftImm(Kind.Shl, a, kb)
+            } else if ka > 0 {
+                Rewrite.ShiftImm(Kind.Shl, b, ka)
+            } else {
+                Rewrite.Keep
+            }
+        },
+        _ => Rewrite.Keep,
+    }
+}
+
+def merge_shifts(op: &Op, out: &list<Op>, width: i64) -> Rewrite {
+    val m = mask_of(width)
+    when op {
+        Op.Bin(k, a, b) => {
+            if k != Kind.Shl && k != Kind.Shr {
+                return Rewrite.Keep
+            }
+            val outer = when const_of(out, b, m) {
+                some(c) => c,
+                none => -1
+            }
+            if outer < 0 {
+                return Rewrite.Keep
+            }
+            when &out[a] {
+                Op.Bin(k2, x, s) => {
+                    val inner = when const_of(out, s, m) {
+                        some(c) => c,
+                        none => -1
+                    }
+                    if k2 != k || inner < 0 {
+                        Rewrite.Keep
+                    } else if inner + outer >= width {
+                        Rewrite.Const(0)
+                    } else {
+                        Rewrite.ShiftImm(k, x, inner + outer)
+                    }
+                },
+                _ => Rewrite.Keep,
+            }
+        },
+        _ => Rewrite.Keep,
+    }
+}
+
+/// A comparable key: operation code and operands, commutative ones sorted.
+def op_key(op: &Op) -> (i64, i64, i64) {
+    when op {
+        Op.Arg(j) => (0, j, 0),
+        Op.Imm(c) => (1, c, 0),
+        Op.Un(k, a) => (10 + kind_code(k), a, -1),
+        Op.Bin(k, a, b) => if is_commutative(k) && b < a {
+            (10 + kind_code(k), b, a)
+        } else {
+            (10 + kind_code(k), a, b)
+        },
+    }
+}
+
+def kind_code(k: Kind) -> i64 {
+    when k {
+        Kind.Neg => 0,
+        Kind.Not => 1,
+        Kind.Add => 2,
+        Kind.Sub => 3,
+        Kind.Mul => 4,
+        Kind.And => 5,
+        Kind.Or => 6,
+        Kind.Xor => 7,
+        Kind.Shl => 8,
+        Kind.Shr => 9,
+    }
+}
+
+def cse(op: &Op, out: &list<Op>) -> Rewrite {
+    val (c, a, b) = op_key(op)
+    for j in 0..list_len(out) {
+        val (c2, a2, b2) = op_key(&out[j])
+        if c == c2 && a == a2 && b == b2 {
+            return Rewrite.Alias(j)
+        }
+    }
+    Rewrite.Keep
+}
+
+def decide(rule: Rule, op: &Op, out: &list<Op>, width: i64) -> Rewrite {
+    when rule {
+        Rule.ConstFold => fold(op, out, width),
+        Rule.Identity => identity(op, out, width),
+        Rule.StrengthReduce => strength(op, out, width),
+        Rule.ShiftMerge => merge_shifts(op, out, width),
+        Rule.Cse => cse(op, out),
+        Rule.Dce => Rewrite.Keep,
+    }
+}
+
+def remap_op(op: &Op, remap: &list<i64>) -> Op {
+    when op {
+        Op.Arg(j) => Op.Arg(j),
+        Op.Imm(c) => Op.Imm(c),
+        Op.Un(k, a) => Op.Un(k, remap[a]),
+        Op.Bin(k, a, b) => Op.Bin(k, remap[a], remap[b]),
+    }
+}
+
+/// Drop instructions the result does not depend on.
+pub def drop_dead(p: &Program) -> (Program, i64) {
+    val keep = live(p)
+    val out: list<Op> = list()
+    val remap: list<i64> = list()
+    var dropped = 0
+    for i in 0..list_len(p.ops) {
+        if keep[i] {
+            list_push(out, remap_op(&p.ops[i], &remap))
+            list_push(remap, list_len(out) - 1)
+        } else {
+            list_push(remap, -1)
+            dropped = dropped + 1
+        }
+    }
+    (Program { args: p.args, ops: out }, dropped)
+}
+
+/// Apply one rule to every instruction, front to back. Returns the new
+/// program and how many instructions the rule changed.
+pub def apply_rule(rule: Rule, p: &Program, width: i64) -> (Program, i64) {
+    if rule == Rule.Dce {
+        return drop_dead(p)
+    }
+    val out: list<Op> = list()
+    val remap: list<i64> = list()
+    var changes = 0
+    for i in 0..list_len(p.ops) {
+        val op = remap_op(&p.ops[i], &remap)
+        when decide(rule, &op, &out, width) {
+            Rewrite.Keep => {
+                list_push(out, op)
+                list_push(remap, list_len(out) - 1)
+            },
+            Rewrite.Alias(j) => {
+                list_push(remap, j)
+                changes = changes + 1
+            },
+            Rewrite.Const(v) => {
+                list_push(out, Op.Imm(v))
+                list_push(remap, list_len(out) - 1)
+                changes = changes + 1
+            },
+            Rewrite.ShiftImm(k, a, amount) => {
+                list_push(out, Op.Imm(amount))
+                list_push(out, Op.Bin(k, a, list_len(out) - 1))
+                list_push(remap, list_len(out) - 1)
+                changes = changes + 1
+            },
+        }
+    }
+    // The result is the last instruction. When the rule replaced it by an
+    // earlier one, everything after that one is unused by the result, so the
+    // program ends there.
+    val result = remap[list_len(remap) - 1]
+    if result < list_len(out) - 1 {
+        val kept: list<Op> = list()
+        for i in 0..result + 1 {
+            list_push(kept, copy_op(&out[i]))
+        }
+        return (Program { args: p.args, ops: kept }, changes)
+    }
+    (Program { args: p.args, ops: out }, changes)
+}
+
+/// Run every rule in rounds until a whole round changes nothing (at most
+/// eight rounds). Returns the result and each application that changed it.
+pub def optimize(p: &Program, width: i64) -> (Program, list<Applied>) {
+    var cur = p.clone()
+    val trace: list<Applied> = list()
+    for round in 1..9 {
+        var round_changes = 0
+        for rule in all_rules() {
+            val (next, changes) = apply_rule(rule, &cur, width)
+            cur = next
+            if changes > 0 {
+                round_changes = round_changes + changes
+                list_push(
+                    trace,
+                    Applied { round: round, rule: rule, changes: changes, cost_after: cost(&cur) },
+                )
+            }
+        }
+        if round_changes == 0 {
+            return (cur, trace)
+        }
+    }
+    (cur, trace)
+}

@@ -1,0 +1,675 @@
+// sensing.iris -- Wi-Fi sensing: finding people, pets and things that have
+// moved, from how they disturb the radio links between transmitters and
+// receivers, without them carrying anything.
+//
+// A link is one transmitter heard by one receiver. A body near the straight
+// line between the two absorbs and scatters the signal: moving there, it
+// makes the link's level fluctuate; standing there, it lowers it. Every link
+// keeps a baseline from its first samples (or from the last "calibrate",
+// which should happen with the room empty and still) and compares its
+// recent samples with it:
+// - swing: how much the recent levels spread, against the baseline's spread
+// - drop:  how far the recent level is below the baseline
+// Together they give the link an activity from 0 (as calibrated) to 1.
+//
+// Links whose ends are both known -- a receiver, and a transmitter the
+// tracker has located and that stays put -- are combined into an image of
+// the room (radio tomographic imaging, after Wilson and Patwari, 2010). A
+// cell scores every active link passing near it and loses for every quiet
+// one, since a body standing there would have disturbed that one too. The
+// peaks of the image are activity zones.
+//
+// Limits, which bound everything below:
+// - Only signal strength (RSSI) is used. Windows gives no channel state
+//   information (CSI) for ordinary Wi-Fi cards, so the finer methods
+//   (breathing, gestures, telling a person from a pet by the signal) are
+//   out of reach. This module cannot tell what disturbed a link; the lidar
+//   (objects.iris) names things by their size.
+// - This laptop's own Wi-Fi gives one level per access point per scan,
+//   about every 2.5 s (tools/wifi_scan.ps1 -Seconds). The connected link's
+//   `netsh` RSSI did not change at all over a minute on this laptop, so it
+//   is not used. Motion shows within seconds, not instantly.
+// - With few links the image is coarse: a zone is a region a metre or two
+//   across, along the active links. It sharpens with more receivers and
+//   transmitters.
+// - Anything present during calibration is part of the baseline: only
+//   changes since then are found.
+// - A link whose transmitter moves (a phone) is not used: its own movement
+//   would read as activity.
+
+bring "rf_sources.iris"
+bring "locate.iris"
+
+pub const LINK_KEEP: i64 = 48    // samples kept per link
+pub const RECENT_MAX: i64 = 8    // samples in the recent window, at most
+
+pub copy record SenseConfig {
+    calib_samples: i64 = 8,      // samples that make a link's baseline
+    window_s: f64 = 12.0,        // the recent window
+    min_window: i64 = 3,         // samples the swing needs
+    floor_db: f64 = 0.5,         // the least spread a link is credited with
+    sensitivity: f64 = 1.0,      // scales every activity
+    stale_s: f64 = 30.0,         // a link silent this long is ignored
+    ellipse_m: f64 = 0.6,        // how far out of its way a path through a
+                                 // cell may go and still count as on the link
+    cell_m: f64 = 0.3,           // image cell
+    quiet_weight: f64 = 0.5,     // how strongly a quiet link counts against
+    zone_min: f64 = 0.15,        // the least image value that makes a zone
+    zone_rel: f64 = 0.5,         // and at least this share of the strongest
+}
+
+// One transmitter as heard by one receiver, over time.
+pub record LinkSeries {
+    tx: str = "",                // the transmitter's id
+    rx: str = "",                // the receiver's name
+    source: str = "",
+    label: str = "",
+    times: list<f64>,
+    levels: list<f64>,
+    base_n: i64 = 0,             // baseline: count, sum, sum of squares
+    base_sum: f64 = 0.0,
+    base_sq: f64 = 0.0,
+    swing_db: f64 = 0.0,         // the recent spread (standard deviation)
+    drop_db: f64 = 0.0,          // baseline mean minus the recent level
+    act_swing: f64 = 0.0,        // activity from the swing, 0..1
+    act_drop: f64 = 0.0,         // activity from the drop, 0..1
+    activity: f64 = 0.0,         // the larger of the two
+    last_at: f64 = -1000.0,
+}
+
+pub def clamp01(v: f64) -> f64 {
+    return if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+pub def find_link(links: &list<LinkSeries>, tx: &str, rx: &str) -> i64 {
+    for i in 0..list_len(links) {
+        val l = list_get(links, i)
+        if l.tx == tx && l.rx == rx {
+            return i
+        }
+    }
+    return -1
+}
+
+pub def link_calibrated(l: &LinkSeries, cfg: SenseConfig) -> bool {
+    return l.base_n >= cfg.calib_samples
+}
+
+pub def base_mean(l: &LinkSeries) -> f64 {
+    return if l.base_n > 0 { l.base_sum / to_f64(l.base_n) } else { 0.0 }
+}
+
+pub def base_std(l: &LinkSeries) -> f64 {
+    if l.base_n < 2 {
+        return 0.0
+    }
+    val m = base_mean(l)
+    val v = l.base_sq / to_f64(l.base_n) - m * m
+    return if v > 0.0 { sqrt(v) } else { 0.0 }
+}
+
+// Adds samples to their links, making links as needed. A link still
+// calibrating takes the sample into its baseline. A sample older than its
+// link's newest is skipped.
+pub def links_add(links: list<LinkSeries>, obs: &list<RfObs>, cfg: SenseConfig) -> list<LinkSeries> {
+    val out = links
+    for i in 0..list_len(obs) {
+        val o = list_get(obs, i)
+        val at = find_link(&out, o.id, o.receiver)
+        var l = if at >= 0 {
+            list_get(out, at).clone()
+        } else {
+            LinkSeries { tx: o.id.clone(), rx: o.receiver.clone(), source: o.source.clone(), label: o.label.clone(), times: list(), levels: list() }
+        }
+        if o.seen_at < l.last_at {
+            continue
+        }
+        list_push(l.times, o.seen_at)
+        list_push(l.levels, o.rssi_dbm)
+        if list_len(l.times) > LINK_KEEP {
+            l.times = drop_first(&l.times)
+            l.levels = drop_first(&l.levels)
+        }
+        l.last_at = o.seen_at
+        if l.base_n < cfg.calib_samples {
+            l.base_n = l.base_n + 1
+            l.base_sum = l.base_sum + o.rssi_dbm
+            l.base_sq = l.base_sq + o.rssi_dbm * o.rssi_dbm
+        }
+        if at >= 0 {
+            list_set(out, at, l)
+        } else {
+            list_push(out, l)
+        }
+    }
+    return out
+}
+
+// Forgets every baseline: the next samples make new ones.
+pub def links_recalibrate(links: &list<LinkSeries>) -> list<LinkSeries> {
+    val out: list<LinkSeries> = list()
+    for i in 0..list_len(links) {
+        var l = list_get(links, i).clone()
+        l.base_n = 0
+        l.base_sum = 0.0
+        l.base_sq = 0.0
+        l.swing_db = 0.0
+        l.drop_db = 0.0
+        l.act_swing = 0.0
+        l.act_drop = 0.0
+        l.activity = 0.0
+        list_push(out, l)
+    }
+    return out
+}
+
+// How many links are still taking their baseline.
+pub def links_calibrating(links: &list<LinkSeries>, cfg: SenseConfig) -> i64 {
+    var n = 0
+    for i in 0..list_len(links) {
+        if !link_calibrated(&list_get(links, i), cfg) {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+// A link's swing, drop and activity at time `now`. A link still calibrating,
+// or silent for cfg.stale_s, has none.
+pub def link_update(l: &LinkSeries, now: f64, cfg: SenseConfig) -> LinkSeries {
+    var o = l.clone()
+    o.swing_db = 0.0
+    o.drop_db = 0.0
+    o.act_swing = 0.0
+    o.act_drop = 0.0
+    o.activity = 0.0
+    val n = list_len(l.levels)
+    if n == 0 || now - l.last_at > cfg.stale_s || !link_calibrated(l, cfg) {
+        return o
+    }
+    var cnt = 0
+    var s = 0.0
+    var sq = 0.0
+    var i = n - 1
+    while i >= 0 && cnt < RECENT_MAX && list_get(l.times, i) >= l.last_at - cfg.window_s {
+        val v = list_get(l.levels, i)
+        s = s + v
+        sq = sq + v * v
+        cnt = cnt + 1
+        i = i - 1
+    }
+    val bstd = base_std(l)
+    val floor_db = if bstd > cfg.floor_db { bstd } else { cfg.floor_db }
+    if cnt >= cfg.min_window {
+        val m = s / to_f64(cnt)
+        val v = sq / to_f64(cnt) - m * m
+        o.swing_db = if v > 0.0 { sqrt(v) } else { 0.0 }
+    }
+    var k = 0
+    var s3 = 0.0
+    var j = n - 1
+    while j >= 0 && k < 3 {
+        s3 = s3 + list_get(l.levels, j)
+        k = k + 1
+        j = j - 1
+    }
+    o.drop_db = base_mean(l) - s3 / to_f64(k)
+    // A swing 1.3x the baseline's spread starts to count, 2.8x is full; a
+    // drop of 2 spreads starts to count, 5 is full.
+    o.act_swing = clamp01(cfg.sensitivity * (o.swing_db / floor_db - 1.3) / 1.5)
+    o.act_drop = clamp01(cfg.sensitivity * (o.drop_db / floor_db - 2.0) / 3.0)
+    o.activity = if o.act_swing > o.act_drop { o.act_swing } else { o.act_drop }
+    return o
+}
+
+pub def links_update(links: &list<LinkSeries>, now: f64, cfg: SenseConfig) -> list<LinkSeries> {
+    val out: list<LinkSeries> = list()
+    for i in 0..list_len(links) {
+        list_push(out, link_update(&list_get(links, i), now, cfg))
+    }
+    return out
+}
+
+// A transmitter whose place is known: the running average of its fixes, one
+// a second. A transmitter that stays put is fixed afresh every scan, and the
+// fixes scatter (bodies across its links, fading); their average is steadier
+// than any one of them.
+pub record Anchor {
+    id: str = "",
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    n: i64 = 0,             // fixes averaged
+}
+
+// The anchors after one more look at the tracks: every transmitter fixed by
+// two or more receivers adds its fix to its average (the last 60 count, as
+// an exponential average). Transmitters no longer tracked are dropped.
+pub def anchors_update(prev: &list<Anchor>, tracks: &list<Track>) -> list<Anchor> {
+    val out: list<Anchor> = list()
+    for i in 0..list_len(tracks) {
+        val t = list_get(tracks, i)
+        val f = t.fix
+        if f.method < FIX_TWO_CIRCLE {
+            continue
+        }
+        val at = find_anchor(prev, t.id)
+        if at < 0 {
+            list_push(out, Anchor { id: t.id.clone(), x: f.x, y: f.y, n: 1 })
+        } else {
+            val p = list_get(prev, at)
+            val n = p.n + 1
+            val k = if n < 60 { 1.0 / to_f64(n) } else { 1.0 / 60.0 }
+            list_push(out, Anchor { id: t.id.clone(), x: p.x + k * (f.x - p.x), y: p.y + k * (f.y - p.y), n: n })
+        }
+    }
+    return out
+}
+
+// The anchors with at least `min_n` fixes averaged, leaving out the
+// transmitters in `moving`.
+pub def settled_anchors(anchors: &list<Anchor>, min_n: i64, moving: &list<str>) -> list<Anchor> {
+    val out: list<Anchor> = list()
+    for i in 0..list_len(anchors) {
+        val a = list_get(anchors, i)
+        if a.n >= min_n && !list_contains(moving, a.id) {
+            list_push(out, a.clone())
+        }
+    }
+    return out
+}
+
+// Transmitters that seem to move themselves: three or more calibrated links,
+// and three quarters of them active at once. A body disturbs the few links
+// it stands across; a transmitter carried about disturbs all of its own.
+// (A body right next to a transmitter can do that too, and then that
+// transmitter's links sit out until it calms down.)
+pub def moving_transmitters(links: &list<LinkSeries>, cfg: SenseConfig) -> list<str> {
+    val ids: list<str> = list()
+    for i in 0..list_len(links) {
+        val l = list_get(links, i)
+        if link_calibrated(&l, cfg) && !list_contains(ids, l.tx) {
+            list_push(ids, l.tx.clone())
+        }
+    }
+    val out: list<str> = list()
+    for k in 0..list_len(ids) {
+        val id = list_get(ids, k)
+        var n = 0
+        var active = 0
+        for i in 0..list_len(links) {
+            val l = list_get(links, i)
+            if l.tx == id && link_calibrated(&l, cfg) {
+                n = n + 1
+                if l.activity >= 0.5 {
+                    active = active + 1
+                }
+            }
+        }
+        if n >= 3 && active * 4 >= n * 3 {
+            list_push(out, id.clone())
+        }
+    }
+    return out
+}
+
+pub def find_anchor(anchors: &list<Anchor>, id: &str) -> i64 {
+    for i in 0..list_len(anchors) {
+        if list_get(anchors, i).id == id {
+            return i
+        }
+    }
+    return -1
+}
+
+// A link with both ends placed, as the image uses it.
+pub record UsedLink {
+    tx: str = "",
+    rx: str = "",
+    label: str = "",
+    x0: f64 = 0.0,               // the transmitter
+    y0: f64 = 0.0,
+    x1: f64 = 0.0,               // the receiver
+    y1: f64 = 0.0,
+    d: f64 = 0.0,
+    activity: f64 = 0.0,
+    act_swing: f64 = 0.0,
+    act_drop: f64 = 0.0,
+}
+
+// The calibrated, recent links whose two ends are placed and at least 1 m
+// apart.
+pub def used_links(links: &list<LinkSeries>, anchors: &list<Anchor>, rx: &list<Receiver>, now: f64, cfg: SenseConfig) -> list<UsedLink> {
+    val out: list<UsedLink> = list()
+    for i in 0..list_len(links) {
+        val l = list_get(links, i)
+        if !link_calibrated(&l, cfg) || now - l.last_at > cfg.stale_s {
+            continue
+        }
+        val a = find_anchor(anchors, l.tx)
+        val r = find_receiver(rx, l.rx)
+        if a < 0 || r < 0 {
+            continue
+        }
+        val an = list_get(anchors, a)
+        val re = list_get(rx, r)
+        val d = dist(an.x, an.y, re.x, re.y)
+        if d < 1.0 {
+            continue
+        }
+        list_push(
+            out,
+            UsedLink {
+                tx: l.tx.clone(),
+                rx: l.rx.clone(),
+                label: l.label.clone(),
+                x0: an.x,
+                y0: an.y,
+                x1: re.x,
+                y1: re.y,
+                d: d,
+                activity: l.activity,
+                act_swing: l.act_swing,
+                act_drop: l.act_drop,
+            },
+        )
+    }
+    return out
+}
+
+// The activity image: nx x ny cells of cfg.cell_m from (x0, y0), row by row.
+pub record SenseImage {
+    x0: f64 = 0.0,
+    y0: f64 = 0.0,
+    cell: f64 = 0.3,
+    nx: i64 = 0,
+    ny: i64 = 0,
+    v: list<f64>,
+    peak: f64 = 0.0,
+}
+
+pub def empty_image() -> SenseImage {
+    return SenseImage { v: list() }
+}
+
+// How much a link counts at (x, y): 1 on its line, falling to 0 where a
+// path through (x, y) would be cfg.ellipse_m longer than the line.
+pub def link_weight(l: &UsedLink, x: f64, y: f64, ellipse: f64) -> f64 {
+    val excess = dist(l.x0, l.y0, x, y) + dist(x, y, l.x1, l.y1) - l.d
+    return if excess < ellipse { 1.0 - excess / ellipse } else { 0.0 }
+}
+
+// The image over the box (x0, y0)-(x1, y1), at most 120 x 120 cells.
+pub def sense_image(used: &list<UsedLink>, cfg: SenseConfig, x0: f64, y0: f64, x1: f64, y1: f64) -> SenseImage {
+    val cell = cfg.cell_m
+    var nx = ((x1 - x0) / cell) to i64 + 1
+    var ny = ((y1 - y0) / cell) to i64 + 1
+    nx = if nx > 120 { 120 } else if nx < 1 { 1 } else { nx }
+    ny = if ny > 120 { 120 } else if ny < 1 { 1 } else { ny }
+    val v: list<f64> = list()
+    var peak = 0.0
+    val nl = list_len(used)
+    for iy in 0..ny {
+        val cy = y0 + (to_f64(iy) + 0.5) * cell
+        for ix in 0..nx {
+            val cx = x0 + (to_f64(ix) + 0.5) * cell
+            var s = 0.0
+            for k in 0..nl {
+                val l = list_get(used, k)
+                val w = link_weight(&l, cx, cy, cfg.ellipse_m)
+                if w > 0.0 {
+                    s = s + w * (l.activity - cfg.quiet_weight * (1.0 - l.activity)) / sqrt(l.d)
+                }
+            }
+            val c = if s > 0.0 { s } else { 0.0 }
+            peak = if c > peak { c } else { peak }
+            list_push(v, c)
+        }
+    }
+    return SenseImage { x0: x0, y0: y0, cell: cell, nx: nx, ny: ny, v: v, peak: peak }
+}
+
+// The image's value at (x, y), 0 outside it.
+pub def image_at(img: &SenseImage, x: f64, y: f64) -> f64 {
+    if img.nx == 0 {
+        return 0.0
+    }
+    val ix = floor((x - img.x0) / img.cell) to i64
+    val iy = floor((y - img.y0) / img.cell) to i64
+    if ix < 0 || iy < 0 || ix >= img.nx || iy >= img.ny {
+        return 0.0
+    }
+    return list_get(img.v, iy * img.nx + ix)
+}
+
+// A region where the links say something is: where, how strongly (the
+// image's value), roughly how large, and whether the links there swing (a
+// body moving) more than they dropped (something standing that was not there
+// at calibration).
+pub copy record Zone {
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    value: f64 = 0.0,
+    radius: f64 = 0.0,
+    moving: bool = true,
+}
+
+// The image's peaks of at least cfg.zone_min and cfg.zone_rel of the
+// strongest, strongest first, at least 1.2 m apart, at most `max_zones`.
+// Weaker peaks are mostly ghosts, where links active because of different
+// bodies cross.
+pub def sense_zones(img: &SenseImage, used: &list<UsedLink>, cfg: SenseConfig, max_zones: i64) -> list<Zone> {
+    val cand: list<Zone> = list()
+    for iy in 0..img.ny {
+        for ix in 0..img.nx {
+            val c = list_get(img.v, iy * img.nx + ix)
+            if c < cfg.zone_min {
+                continue
+            }
+            var top = true
+            for dy in -1..2 {
+                for dx in -1..2 {
+                    val jx = ix + dx
+                    val jy = iy + dy
+                    if (dx != 0 || dy != 0) && jx >= 0 && jy >= 0 && jx < img.nx && jy < img.ny {
+                        if list_get(img.v, jy * img.nx + jx) > c {
+                            top = false
+                        }
+                    }
+                }
+            }
+            if top {
+                list_push(cand, Zone { x: img.x0 + (to_f64(ix) + 0.5) * img.cell, y: img.y0 + (to_f64(iy) + 0.5) * img.cell, value: c })
+            }
+        }
+    }
+    val out: list<Zone> = list()
+    val taken: list<bool> = list()
+    for _i in 0..list_len(cand) {
+        list_push(taken, false)
+    }
+    while list_len(out) < max_zones {
+        var best = -1
+        for i in 0..list_len(cand) {
+            if !list_get(taken, i) && (best < 0 || list_get(cand, i).value > list_get(cand, best).value) {
+                best = i
+            }
+        }
+        if best < 0 {
+            break
+        }
+        list_set(taken, best, true)
+        var z = list_get(cand, best)
+        if list_len(out) > 0 && z.value < cfg.zone_rel * list_get(out, 0).value {
+            break
+        }
+        var close = false
+        for k in 0..list_len(out) {
+            if dist(list_get(out, k).x, list_get(out, k).y, z.x, z.y) < 1.2 {
+                close = true
+            }
+        }
+        if close {
+            continue
+        }
+        // Size: the cells within 2.5 m at half the peak or more.
+        var cells = 0
+        for iy in 0..img.ny {
+            val cy = img.y0 + (to_f64(iy) + 0.5) * img.cell
+            for ix in 0..img.nx {
+                val cx = img.x0 + (to_f64(ix) + 0.5) * img.cell
+                if list_get(img.v, iy * img.nx + ix) >= 0.5 * z.value && dist(cx, cy, z.x, z.y) <= 2.5 {
+                    cells = cells + 1
+                }
+            }
+        }
+        val r = sqrt(to_f64(cells) * img.cell * img.cell / 3.141592653589793)
+        z.radius = if r > img.cell { r } else { img.cell }
+        var sw = 0.0
+        var dr = 0.0
+        for k in 0..list_len(used) {
+            val l = list_get(used, k)
+            val w = link_weight(&l, z.x, z.y, cfg.ellipse_m)
+            sw = sw + w * l.act_swing
+            dr = dr + w * l.act_drop
+        }
+        z.moving = sw >= dr
+        list_push(out, z)
+    }
+    return out
+}
+
+// The strongest activity among all links (used or not): what a single
+// receiver can say without any positions -- "something moves near the link
+// between this laptop and that access point".
+pub def strongest_link(links: &list<LinkSeries>) -> i64 {
+    var best = -1
+    for i in 0..list_len(links) {
+        if best < 0 || list_get(links, i).activity > list_get(links, best).activity {
+            best = i
+        }
+    }
+    return best
+}
+
+// ----- tests -----
+
+def obs_at(tx: &str, rx: &str, level: f64, t: f64) -> RfObs {
+    return RfObs { source: "wifi", id: tx.clone(), label: "AP", rssi_dbm: level, receiver: rx.clone(), seen_at: t }
+}
+
+def test_link_baseline_swing_and_drop() -> i64 {
+    val cfg = SenseConfig {}
+    var links: list<LinkSeries> = list()
+    // Calibration: 8 samples, -50/-51 alternating (spread 0.5 dB).
+    for i in 0..8 {
+        links = links_add(links, &list(obs_at("ap", "rx", if i % 2 == 0 { -50.0 } else { -51.0 }, to_f64(i))), cfg)
+    }
+    assert(list_len(links) == 1 && links_calibrating(&links, cfg) == 0)
+    val l0 = list_get(links, 0)
+    assert(abs(base_mean(&l0) + 50.5) < 0.0001 && abs(base_std(&l0) - 0.5) < 0.0001)
+    // Still as calibrated: no activity.
+    for i in 8..12 {
+        links = links_add(links, &list(obs_at("ap", "rx", if i % 2 == 0 { -50.0 } else { -51.0 }, to_f64(i))), cfg)
+    }
+    var u = link_update(&list_get(links, 0), 12.0, cfg)
+    assert(u.activity == 0.0, "still " + to_str(u.activity))
+    // Someone walks through: the level swings by several dB.
+    val swing = list(-44.0, -57.0, -46.0, -55.0, -45.0)
+    for i in 0..5 {
+        links = links_add(links, &list(obs_at("ap", "rx", list_get(swing, i), 13.0 + to_f64(i))), cfg)
+    }
+    u = link_update(&list_get(links, 0), 18.0, cfg)
+    assert(u.swing_db > 4.0 && u.act_swing == 1.0 && u.activity == 1.0, "swing " + to_str(u.swing_db))
+    // Someone stands on the line: steady, 6 dB down.
+    for i in 0..8 {
+        links = links_add(links, &list(obs_at("ap", "rx", -56.5, 19.0 + to_f64(i))), cfg)
+    }
+    u = link_update(&list_get(links, 0), 27.0, cfg)
+    assert(u.swing_db < 0.01 && abs(u.drop_db - 6.0) < 0.0001, "drop " + to_str(u.drop_db))
+    assert(u.act_swing == 0.0 && u.act_drop == 1.0)
+    // Silent for longer than stale_s: nothing.
+    u = link_update(&list_get(links, 0), 60.0, cfg)
+    assert(u.activity == 0.0)
+    // A sample older than the newest is skipped.
+    links = links_add(links, &list(obs_at("ap", "rx", -90.0, 1.0)), cfg)
+    assert(list_len(list_get(links, 0).levels) == 8 + 4 + 5 + 8)
+    // Recalibrating: the next 8 samples are the new baseline, and until then
+    // the link reports nothing.
+    links = links_recalibrate(&links)
+    assert(links_calibrating(&links, cfg) == 1)
+    links = links_add(links, &list(obs_at("ap", "rx", -40.0, 30.0)), cfg)
+    assert(link_update(&list_get(links, 0), 30.0, cfg).activity == 0.0)
+    // At most LINK_KEEP samples.
+    for i in 0..60 {
+        links = links_add(links, &list(obs_at("ap", "rx", -56.0, 31.0 + to_f64(i))), cfg)
+    }
+    assert(list_len(list_get(links, 0).levels) == LINK_KEEP)
+    return 0
+}
+
+def track_at(id: &str, x: f64, y: f64, method: i64) -> Track {
+    return Track { id: id.clone(), source: "wifi", rx_names: list(), rx_levels: list(), rx_times: list(), fix: Fix { method: method, x: x, y: y }, trail_x: list(), trail_y: list() }
+}
+
+def test_anchors_average_fixes() -> i64 {
+    var anchors: list<Anchor> = list()
+    // The access point's fixes scatter around (3, 1); a ring is never used.
+    val xs = list(3.5, 2.5, 3.2, 2.8, 3.0)
+    for i in 0..5 {
+        anchors = anchors_update(&anchors, &list(track_at("ap", list_get(xs, i), 1.0, FIX_LEAST_SQUARES), track_at("ring", 9.0, 9.0, FIX_RING)))
+    }
+    assert(list_len(anchors) == 1 && list_get(anchors, 0).n == 5)
+    assert(abs(list_get(anchors, 0).x - 3.0) < 0.0001 && list_get(anchors, 0).y == 1.0)
+    assert(list_len(settled_anchors(&anchors, 5, &list())) == 1)
+    assert(list_len(settled_anchors(&anchors, 6, &list())) == 0)
+    assert(list_len(settled_anchors(&anchors, 5, &list("ap"))) == 0)
+    // No longer tracked: dropped.
+    assert(list_len(anchors_update(&anchors, &list())) == 0)
+    return 0
+}
+
+def test_moving_transmitter_shows_on_all_its_links() -> i64 {
+    val cfg = SenseConfig {}
+    val links = list(
+        LinkSeries { tx: "phone", rx: "a", times: list(), levels: list(), base_n: 8, activity: 0.9 },
+        LinkSeries { tx: "phone", rx: "b", times: list(), levels: list(), base_n: 8, activity: 0.8 },
+        LinkSeries { tx: "phone", rx: "c", times: list(), levels: list(), base_n: 8, activity: 0.7 },
+        LinkSeries { tx: "phone", rx: "d", times: list(), levels: list(), base_n: 8, activity: 0.1 },
+        LinkSeries { tx: "ap", rx: "a", times: list(), levels: list(), base_n: 8, activity: 1.0 },
+        LinkSeries { tx: "ap", rx: "b", times: list(), levels: list(), base_n: 8, activity: 0.0 },
+        LinkSeries { tx: "ap", rx: "c", times: list(), levels: list(), base_n: 8, activity: 0.0 },
+    )
+    val moving = moving_transmitters(&links, cfg)
+    assert(list_len(moving) == 1 && list_get(moving, 0) == "phone")
+    return 0
+}
+
+// One link across the room from (0, 0) to (6, 0), active, and the image
+// lights up along it; with a second active link crossing it at (3, 0) the
+// peak is at the crossing; a quiet link through a cell pulls it down.
+def test_image_and_zones() -> i64 {
+    val cfg = SenseConfig {}
+    val a = UsedLink { tx: "a", rx: "r1", x0: 0.0, y0: 0.0, x1: 6.0, y1: 0.0, d: 6.0, activity: 1.0, act_swing: 1.0 }
+    val b = UsedLink { tx: "b", rx: "r2", x0: 3.0, y0: -3.0, x1: 3.0, y1: 3.0, d: 6.0, activity: 1.0, act_swing: 1.0 }
+    val q = UsedLink { tx: "c", rx: "r3", x0: 4.5, y0: -3.0, x1: 4.5, y1: 3.0, d: 6.0, activity: 0.0 }
+    val img = sense_image(&list(a.clone(), b.clone(), q.clone()), cfg, -1.0, -4.0, 7.0, 4.0)
+    assert(img.nx == 27 && img.ny == 27 && list_len(img.v) == 27 * 27)
+    val at_cross = image_at(&img, 3.0, 0.0)
+    val on_a = image_at(&img, 1.5, 0.0)
+    val on_a_and_quiet = image_at(&img, 4.5, 0.0)
+    val off = image_at(&img, 1.5, 2.5)
+    assert(at_cross > on_a && on_a > on_a_and_quiet && off == 0.0, to_str(at_cross) + " " + to_str(on_a) + " " + to_str(on_a_and_quiet))
+    assert(image_at(&img, 100.0, 0.0) == 0.0)
+    val zones = sense_zones(&img, &list(a, b, q), cfg, 3)
+    assert(list_len(zones) >= 1)
+    val z = list_get(zones, 0)
+    assert(dist(z.x, z.y, 3.0, 0.0) < 0.35 && z.moving && z.radius > 0.2, to_str(z.x) + "," + to_str(z.y))
+    for k in 1..list_len(zones) {
+        assert(dist(list_get(zones, k).x, list_get(zones, k).y, z.x, z.y) >= 1.2)
+    }
+    // Nothing active: no zones.
+    val calm = UsedLink { tx: "a", rx: "r1", x0: 0.0, y0: 0.0, x1: 6.0, y1: 0.0, d: 6.0, activity: 0.0 }
+    val img2 = sense_image(&list(calm.clone()), cfg, -1.0, -4.0, 7.0, 4.0)
+    assert(img2.peak == 0.0 && list_len(sense_zones(&img2, &list(calm), cfg, 3)) == 0)
+    return 0
+}

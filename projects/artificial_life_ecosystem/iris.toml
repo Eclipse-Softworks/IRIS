@@ -1,0 +1,16 @@
+[package]
+name = "artificial_life_ecosystem"
+version = "0.2.0"
+entry = "main.iris"
+
+[dependencies]
+
+[app]
+title = "Meadow Ecosystem"
+identifier = "io.iris.artificial_life_ecosystem"
+gui = true
+bundle_ui_host = true
+window_width = 1280
+window_height = 820
+min_width = 1100
+min_height = 720

@@ -20,10 +20,10 @@ record FetchOutcome {
     ok_flag: bool,
 }
 
-def make_web_spec(name: str, url: str, is_wiki_json: bool, skip_head: i64) -> WebSourceSpec {
+def make_web_spec(name: &str, url: &str, is_wiki_json: bool, skip_head: i64) -> WebSourceSpec {
     WebSourceSpec {
-        name: name,
-        url: url,
+        name: name.clone(),
+        url: url.clone(),
         is_wiki_json: is_wiki_json,
         skip_head: skip_head,
     }
@@ -79,7 +79,7 @@ pub def default_web_sources() -> list<WebSourceSpec> effect alloc {
     specs
 }
 
-def extract_clean_body(spec: WebSourceSpec, raw_body: str, max_chars: i64) -> str effect alloc {
+def extract_clean_body(spec: &WebSourceSpec, raw_body: &str, max_chars: i64) -> str effect alloc {
     val body_text = if spec.is_wiki_json { json_query(raw_body, "extract") } else { raw_body }
     val blen = len(body_text)
     val start = if spec.skip_head > 0 && blen > spec.skip_head + 128 { spec.skip_head } else { 0 }
@@ -88,11 +88,11 @@ def extract_clean_body(spec: WebSourceSpec, raw_body: str, max_chars: i64) -> st
     normalize_whitespace(sliced)
 }
 
-def fetch_one_source(spec: WebSourceSpec) -> FetchOutcome effect net, alloc {
+def fetch_one_source(spec: &WebSourceSpec) -> FetchOutcome effect net, alloc {
     val hdrs = "User-Agent: IRIS-NeuralCipher/1.0\r\nAccept: text/plain, application/json\r\nAccept-Encoding: identity\r\n"
     val req = HttpRequest {
         method: "GET",
-        url: spec.url,
+        url: spec.url.clone(),
         headers: hdrs,
         body: "",
         timeout_ms: 10000,
@@ -101,7 +101,7 @@ def fetch_one_source(spec: WebSourceSpec) -> FetchOutcome effect net, alloc {
         ok(resp) => {
             if resp.status < 200 || resp.status >= 300 {
                 return FetchOutcome {
-                    name: spec.name,
+                    name: spec.name.clone(),
                     text: "",
                     err_msg: concat(spec.name, " HTTP status != 2xx"),
                     ok_flag: false,
@@ -109,14 +109,14 @@ def fetch_one_source(spec: WebSourceSpec) -> FetchOutcome effect net, alloc {
             }
             val cleaned = extract_clean_body(spec, resp.body, 14000)
             FetchOutcome {
-                name: spec.name,
-                text: cleaned,
+                name: spec.name.clone(),
+                text: cleaned.clone(),
                 err_msg: "",
                 ok_flag: len(cleaned) >= 48,
             }
         },
         err(e) => FetchOutcome {
-            name: spec.name,
+            name: spec.name.clone(),
             text: "",
             err_msg: concat(spec.name, concat(": ", e)),
             ok_flag: false,
@@ -146,7 +146,7 @@ def collect_outcomes(
         val msg = recv(ch)
         if msg.ok_flag {
             when make_corpus_chunk(msg.name, msg.text) {
-                ok(chunk) => list_push(chunks, chunk),
+                ok(chunk) => list_push(chunks, chunk.clone()),
                 err(e) => {
                     first_err = stage_error_text(e)
                 },
@@ -187,7 +187,7 @@ pub def fetch_live_corpus(
     collect_outcomes(ch, n)
 }
 
-def slice_byte_window(bytes: list<i64>, start: i64, width: i64) -> list<i64> effect alloc {
+def slice_byte_window(bytes: &list<i64>, start: i64, width: i64) -> list<i64> effect alloc {
     val out: list<i64> = list()
     var j = 0
     while j < width {
@@ -199,7 +199,7 @@ def slice_byte_window(bytes: list<i64>, start: i64, width: i64) -> list<i64> eff
 
 /// Slice harvested corpus chunks into non-overlapping train and validation PlainBlock splits.
 pub def split_corpus_blocks(
-    chunks: list<CorpusChunk>,
+    chunks: &list<CorpusChunk>,
     block_len: i64,
     max_blocks: i64,
 ) -> (list<PlainBlock>, list<PlainBlock>) effect alloc {
@@ -214,7 +214,7 @@ pub def split_corpus_blocks(
         var off = 0
         while off + step <= list_len(raw) && global_idx < max_blocks {
             val blk = PlainBlock {
-                source: ch.source,
+                source: ch.source.clone(),
                 bytes: slice_byte_window(raw, off, step),
             }
             if (global_idx % 4) == 3 {

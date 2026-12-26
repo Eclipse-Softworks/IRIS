@@ -18,6 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             gateway: "step".to_owned(),
             symbol: "step".to_owned(),
             abi: HostAbi::ScalarI64V1,
+            concurrency: Default::default(),
         }],
         state: None,
     };

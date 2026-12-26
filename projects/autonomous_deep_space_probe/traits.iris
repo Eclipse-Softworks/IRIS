@@ -10,7 +10,7 @@ pub trait FlightKernel {
     def kernel_name(self : Self) -> str
 }
 
-pub record NominalPDController {
+pub copy record NominalPDController {
     id : i64
 }
 
@@ -38,7 +38,7 @@ impl FlightKernel for NominalPDController {
     }
 }
 
-pub record AdaptiveInvertingController {
+pub copy record AdaptiveInvertingController {
     id : i64
 }
 
@@ -69,7 +69,7 @@ impl FlightKernel for AdaptiveInvertingController {
     }
 }
 
-pub record DeepSpaceSurvivalController {
+pub copy record DeepSpaceSurvivalController {
     id : i64
 }
 

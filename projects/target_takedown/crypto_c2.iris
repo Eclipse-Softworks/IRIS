@@ -1,0 +1,321 @@
+// Mission Cryptographic Chain-of-Custody & Encrypted C2 Link (`std.crypto` + `std.net` + `std.http`).
+// Provides Ed25519 signing, OS CSPRNG nonces, HKDF-SHA256 key derivation,
+// ChaCha20-Poly1305 AEAD telemetry sealing, HMAC-SHA256 rolling mission chain,
+// non-blocking async HTTP/1.1 C2 uplink, and native `rustls` mTLS peer exchange.
+
+bring std.crypto
+bring std.net
+bring std.http
+
+/// Live cryptographic mission identity, AEAD sealing counters, and C2 uplink state.
+pub record MissionCryptoState {
+    ed25519_pub_hex: str = "",
+    ed25519_seed_hex: str = "",
+    session_salt_hex: str = "",
+    aead_key_hex: str = "",
+    ledger_key_hex: str = "",
+    ledger_head_hash: str = "",
+    sealed_packets: i64 = 0,
+    verified_sigs: i64 = 0,
+    key_rotations: i64 = 0,
+    last_sig_hex: str = "",
+    last_ct_hex: str = "",
+    last_nonce_hex: str = "",
+    c2_url: str = "",
+    c2_status: str = "LOCAL LEDGER",
+    c2_sent: i64 = 0,
+    c2_last_http_status: i64 = 0,
+    mtls_peer_pin: str = "",
+}
+
+def split_pair_left(raw: &str) -> str effect alloc {
+    when find(raw, ":") {
+        some(i) => slice(raw, 0, i),
+        none => raw.clone(),
+    }
+}
+
+def split_pair_right(raw: &str) -> str effect alloc {
+    when find(raw, ":") {
+        some(i) => slice(raw, i + 1, len(raw)),
+        none => "",
+    }
+}
+
+/// Initialize per-mission Ed25519 keys, CSPRNG salt, and HKDF-derived AEAD + ledger keys.
+pub def mission_crypto_init(c2_url: &str) -> MissionCryptoState effect alloc, random {
+    val kp = ed25519_generate_keypair()
+    val pub_hex = split_pair_left(kp)
+    val seed_hex = split_pair_right(kp)
+    val salt = random_bytes_hex(16)
+    val aead_k = hkdf_sha256_hex(seed_hex, salt, "iris-aegis-c2-aead-v1", 32)
+    val ledger_k = hkdf_sha256_hex(seed_hex, salt, "iris-aegis-ledger-v1", 32)
+    val genesis = hash_sha256("IRIS-AEGIS-GENESIS:" + pub_hex + ":" + salt)
+    val c2_st = if len(c2_url) > 0 { "ARMED (" + c2_url + ")" } else { "LOCAL LEDGER" }
+    return MissionCryptoState {
+        ed25519_pub_hex: pub_hex,
+        ed25519_seed_hex: seed_hex,
+        session_salt_hex: salt,
+        aead_key_hex: aead_k,
+        ledger_key_hex: ledger_k,
+        ledger_head_hash: genesis,
+        c2_url: c2_url.clone(),
+        c2_status: c2_st,
+    }
+}
+
+/// Seal a mission telemetry or ROE event with ChaCha20-Poly1305 AEAD, verify decrypt round-trip,
+/// sign with Ed25519, verify the signature, and chain the HMAC-SHA256 rolling ledger.
+pub def mission_seal_event(
+    c: MissionCryptoState,
+    event_kind: &str,
+    track_id: i64,
+    decision: &str,
+    payload_json: &str,
+) -> (MissionCryptoState, bool, str) effect alloc, random {
+    val nonce = random_bytes_hex(12)
+    val head_prefix = if len(c.ledger_head_hash) >= 16 {
+        slice(c.ledger_head_hash, 0, 16)
+    } else {
+        c.ledger_head_hash
+    }
+    val aad = event_kind + "|T" + to_str(track_id) + "|" + decision + "|" + head_prefix
+    val sealed = aead_seal(c.aead_key_hex, nonce, aad, payload_json)
+    val ct_hex = when sealed {
+        ok(ct) => ct,
+        err(_) => {
+            return (c, false, "")
+        },
+    }
+    val opened_ok = when aead_open(c.aead_key_hex, nonce, aad, ct_hex) {
+        ok(pt) => pt == payload_json,
+        err(_) => false,
+    }
+    if !opened_ok {
+        return (c, false, "")
+    }
+    val sig_msg = aad + "|" + ct_hex
+    val sig = ed25519_sign_msg(c.ed25519_seed_hex, sig_msg)
+    val sig_ok = ed25519_verify_sig(c.ed25519_pub_hex, sig_msg, sig)
+    if !sig_ok {
+        return (c, false, "")
+    }
+    val next_head = hmac_sha256_hex(c.ledger_key_hex, c.ledger_head_hash + "|" + sig)
+    val next_seq = c.sealed_packets + 1
+    val envelope = "{\"seq\":"
+        + to_str(next_seq)
+        + ",\"event\":\""
+        + event_kind
+        + "\",\"track_id\":"
+        + to_str(track_id)
+        + ",\"decision\":\""
+        + decision
+        + "\",\"pub\":\""
+        + c.ed25519_pub_hex
+        + "\",\"nonce\":\""
+        + nonce
+        + "\",\"aad\":\""
+        + aad
+        + "\",\"ct\":\""
+        + ct_hex
+        + "\",\"sig\":\""
+        + sig
+        + "\",\"ledger_head\":\""
+        + next_head
+        + "\"}"
+
+    val next = MissionCryptoState {
+        ed25519_pub_hex: c.ed25519_pub_hex,
+        ed25519_seed_hex: c.ed25519_seed_hex,
+        session_salt_hex: c.session_salt_hex,
+        aead_key_hex: c.aead_key_hex,
+        ledger_key_hex: c.ledger_key_hex,
+        ledger_head_hash: next_head,
+        sealed_packets: next_seq,
+        verified_sigs: c.verified_sigs + 1,
+        key_rotations: c.key_rotations,
+        last_sig_hex: sig,
+        last_ct_hex: ct_hex,
+        last_nonce_hex: nonce,
+        c2_url: c.c2_url,
+        c2_status: c.c2_status,
+        c2_sent: c.c2_sent,
+        c2_last_http_status: c.c2_last_http_status,
+        mtls_peer_pin: c.mtls_peer_pin,
+    }
+    return (next, true, envelope)
+}
+
+/// Rotate the mission Ed25519 identity and HKDF-derived AEAD/ledger keys, preserving ledger continuity.
+pub def mission_rotate_keys(
+    c: MissionCryptoState,
+) -> (MissionCryptoState, bool) effect alloc, random {
+    val kp = ed25519_generate_keypair()
+    val new_pub = split_pair_left(kp)
+    val new_seed = split_pair_right(kp)
+    val new_salt = random_bytes_hex(16)
+    val new_aead = hkdf_sha256_hex(new_seed, new_salt, "iris-aegis-c2-aead-v1", 32)
+    val new_ledger = hkdf_sha256_hex(new_seed, new_salt, "iris-aegis-ledger-v1", 32)
+    val rot_sig = ed25519_sign_msg(
+        c.ed25519_seed_hex,
+        "ROTATE:" + c.ed25519_pub_hex + "->" + new_pub,
+    )
+    val rot_ok = ed25519_verify_sig(
+        c.ed25519_pub_hex,
+        "ROTATE:" + c.ed25519_pub_hex + "->" + new_pub,
+        rot_sig,
+    )
+    if !rot_ok {
+        return (c, false)
+    }
+    val next_head = hmac_sha256_hex(new_ledger, c.ledger_head_hash + "|ROT|" + rot_sig)
+    val next = MissionCryptoState {
+        ed25519_pub_hex: new_pub,
+        ed25519_seed_hex: new_seed,
+        session_salt_hex: new_salt,
+        aead_key_hex: new_aead,
+        ledger_key_hex: new_ledger,
+        ledger_head_hash: next_head,
+        sealed_packets: c.sealed_packets,
+        verified_sigs: c.verified_sigs + 1,
+        key_rotations: c.key_rotations + 1,
+        last_sig_hex: rot_sig,
+        last_ct_hex: c.last_ct_hex,
+        last_nonce_hex: c.last_nonce_hex,
+        c2_url: c.c2_url,
+        c2_status: "KEYS ROTATED (#" + to_str(c.key_rotations + 1) + ")",
+        c2_sent: c.c2_sent,
+        c2_last_http_status: c.c2_last_http_status,
+        mtls_peer_pin: c.mtls_peer_pin,
+    }
+    return (next, true)
+}
+
+/// Non-blocking single-threaded async HTTP/1.1 POST uplink to a remote C2 telemetry collector.
+pub async def c2_post_envelope_async(
+    url: str,
+    envelope_json: str,
+) -> result<i64, str> effect net, alloc, throw {
+    val resp = await http_post_async(url, envelope_json, "application/json")
+    when resp {
+        ok(r) => ok(r.status),
+        err(e) => err(e),
+    }
+}
+
+/// Transmit a signed+AEAD-sealed envelope over the non-blocking async HTTP/1.1 C2 uplink.
+pub def c2_sync_envelope(
+    c: &MissionCryptoState,
+    envelope_json: &str,
+) -> (MissionCryptoState, bool) effect net, alloc, throw {
+    if len(c.c2_url) == 0 {
+        val next = MissionCryptoState {
+            ed25519_pub_hex: c.ed25519_pub_hex.clone(),
+            ed25519_seed_hex: c.ed25519_seed_hex.clone(),
+            session_salt_hex: c.session_salt_hex.clone(),
+            aead_key_hex: c.aead_key_hex.clone(),
+            ledger_key_hex: c.ledger_key_hex.clone(),
+            ledger_head_hash: c.ledger_head_hash.clone(),
+            sealed_packets: c.sealed_packets,
+            verified_sigs: c.verified_sigs,
+            key_rotations: c.key_rotations,
+            last_sig_hex: c.last_sig_hex.clone(),
+            last_ct_hex: c.last_ct_hex.clone(),
+            last_nonce_hex: c.last_nonce_hex.clone(),
+            c2_url: c.c2_url.clone(),
+            c2_status: "LOCAL LEDGER (NO C2 URL)",
+            c2_sent: c.c2_sent,
+            c2_last_http_status: 0,
+            mtls_peer_pin: c.mtls_peer_pin.clone(),
+        }
+        return (next, false)
+    }
+
+    val res = await c2_post_envelope_async(c.c2_url.clone(), envelope_json.clone())
+    return when res {
+        ok(code) => {
+            val ok_http = code >= 200 && code < 300
+            val st_msg = if ok_http {
+                "SYNC OK HTTP " + to_str(code) + " (#" + to_str(c.c2_sent + 1) + ")"
+            } else {
+                "C2 HTTP " + to_str(code)
+            }
+            val next = MissionCryptoState {
+                ed25519_pub_hex: c.ed25519_pub_hex.clone(),
+                ed25519_seed_hex: c.ed25519_seed_hex.clone(),
+                session_salt_hex: c.session_salt_hex.clone(),
+                aead_key_hex: c.aead_key_hex.clone(),
+                ledger_key_hex: c.ledger_key_hex.clone(),
+                ledger_head_hash: c.ledger_head_hash.clone(),
+                sealed_packets: c.sealed_packets,
+                verified_sigs: c.verified_sigs,
+                key_rotations: c.key_rotations,
+                last_sig_hex: c.last_sig_hex.clone(),
+                last_ct_hex: c.last_ct_hex.clone(),
+                last_nonce_hex: c.last_nonce_hex.clone(),
+                c2_url: c.c2_url.clone(),
+                c2_status: st_msg,
+                c2_sent: if ok_http { c.c2_sent + 1 } else { c.c2_sent },
+                c2_last_http_status: code,
+                mtls_peer_pin: c.mtls_peer_pin.clone(),
+            }
+            (next, ok_http)
+        },
+        err(e) => {
+            val next = MissionCryptoState {
+                ed25519_pub_hex: c.ed25519_pub_hex.clone(),
+                ed25519_seed_hex: c.ed25519_seed_hex.clone(),
+                session_salt_hex: c.session_salt_hex.clone(),
+                aead_key_hex: c.aead_key_hex.clone(),
+                ledger_key_hex: c.ledger_key_hex.clone(),
+                ledger_head_hash: c.ledger_head_hash.clone(),
+                sealed_packets: c.sealed_packets,
+                verified_sigs: c.verified_sigs,
+                key_rotations: c.key_rotations,
+                last_sig_hex: c.last_sig_hex.clone(),
+                last_ct_hex: c.last_ct_hex.clone(),
+                last_nonce_hex: c.last_nonce_hex.clone(),
+                c2_url: c.c2_url.clone(),
+                c2_status: "C2 ERR: " + e,
+                c2_sent: c.c2_sent,
+                c2_last_http_status: -1,
+                mtls_peer_pin: c.mtls_peer_pin.clone(),
+            }
+            (next, false)
+        },
+    }
+}
+
+/// Establish a mutually authenticated `rustls` TLS (mTLS) connection to a tactical C2 peer,
+/// verify/record the peer certificate SHA-256 fingerprint, transmit `envelope_json`, and read its ACK.
+pub def c2_mtls_exchange(
+    host: &str,
+    port: i64,
+    ca_pem: &str,
+    cert_pem: &str,
+    key_pem: &str,
+    envelope_json: &str,
+) -> result<(str, str), str> effect net, alloc {
+    val stream_res = tls_connect(host, port, ca_pem, cert_pem, key_pem)
+    when stream_res {
+        ok(stream) => {
+            val pin = tls_peer_cert_sha256(stream)
+            val wr = tls_write(stream, envelope_json + "\n")
+            when wr {
+                ok(_) => {
+                    val rd = tls_read(stream, 8192)
+                    val _cl = tls_close_stream(stream)
+                    when rd {
+                        ok(reply) => ok((pin, reply)),
+                        err(e) => err(e),
+                    }
+                },
+                err(e) => {
+                    val _cl = tls_close_stream(stream)
+                    err(e)
+                },
+            }
+        },
+        err(e) => err(e),
+    }
+}

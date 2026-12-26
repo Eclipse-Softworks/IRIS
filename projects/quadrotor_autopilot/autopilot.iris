@@ -1,0 +1,357 @@
+// Mission planning, the cascaded flight controller and the flight state machine.
+
+bring "vehicle.iris"
+bring "estimator.iris"
+
+pub const TAKEOFF_ALT: f64 = 2.0
+pub const ARRIVE_RADIUS: f64 = 0.4
+pub const BATTERY_RESERVE: f64 = 15.0
+
+// ---------------------------------------------------------------- mission --
+
+pub copy record Waypoint {
+    pos: Vec2 = Vec2 {},
+    hold: f64 = 1.0,
+}
+
+/// The volume the vehicle may fly in. Leaving it aborts the flight.
+pub copy record Geofence {
+    min_x: f64 = -1.0,
+    max_x: f64 = 21.0,
+    max_alt: f64 = 10.0,
+}
+
+impl Geofence {
+    def contains(self, p: Vec2) -> bool {
+        p.x >= self.min_x && p.x <= self.max_x && p.y <= self.max_alt
+    }
+}
+
+/// Why a mission plan was refused, with the offending waypoint index.
+pub choice MissionError {
+    Empty,
+    OutsideFence(i64),
+    BelowGround(i64),
+    LegTooLong(i64, f64),
+}
+
+/// A validated plan: only `plan_mission` makes one.
+pub record Mission {
+    legs: list<Waypoint>,
+    fence: Geofence = Geofence {},
+    length: f64 = 0.0,
+}
+
+/// Check a list of waypoints against the fence and the maximum leg length,
+/// starting from the take-off point at the origin.
+pub def plan_mission(wps: &list<Waypoint>, fence: Geofence, max_leg: f64) -> result<Mission, MissionError> {
+    if list_len(wps) == 0 {
+        return err(MissionError.Empty)
+    }
+    var prev = Vec2 { x: 0.0, y: TAKEOFF_ALT }
+    var length = 0.0
+    for i in 0..list_len(wps) {
+        val p = wps[i].pos
+        if p.y < 0.5 {
+            return err(MissionError.BelowGround(i))
+        }
+        if !fence.contains(p) {
+            return err(MissionError.OutsideFence(i))
+        }
+        val leg = p.dist(prev)
+        if leg > max_leg {
+            return err(MissionError.LegTooLong(i, leg))
+        }
+        length = length + leg
+        prev = p
+    }
+    ok(Mission { legs: wps.clone(), fence: fence, length: length })
+}
+
+pub def describe_mission_error(e: &MissionError) -> str {
+    when e {
+        MissionError.Empty => "the plan has no waypoints",
+        MissionError.OutsideFence(i) => "waypoint " + to_str(i + 1) + " is outside the geofence",
+        MissionError.BelowGround(i) => "waypoint " + to_str(i + 1) + " is below 0.5 m",
+        MissionError.LegTooLong(i, d) => "leg to waypoint " + to_str(i + 1) + " is " + to_str(floor(d) to i64) + " m long",
+    }
+}
+
+/// The survey pattern the app and the self-test fly.
+pub def survey_plan() -> list<Waypoint> {
+    list(
+        Waypoint { pos: Vec2 { x: 4.0, y: 4.0 }, hold: 1.0 },
+        Waypoint { pos: Vec2 { x: 9.0, y: 6.0 }, hold: 1.5 },
+        Waypoint { pos: Vec2 { x: 14.0, y: 3.5 }, hold: 1.0 },
+        Waypoint { pos: Vec2 { x: 17.0, y: 2.0 }, hold: 0.5 },
+    )
+}
+
+// ------------------------------------------------------------- controller --
+
+pub copy record Gains {
+    pos_kp: f64 = 1.1,
+    pos_kd: f64 = 1.7,
+    pos_ki: f64 = 0.35,
+    alt_kp: f64 = 2.4,
+    alt_kd: f64 = 2.6,
+    alt_ki: f64 = 0.5,
+    att_kp: f64 = 60.0,
+    att_kd: f64 = 12.0,
+    max_tilt: f64 = 0.42,
+    max_accel: f64 = 4.0,
+}
+
+pub copy record Autopilot {
+    gains: Gains = Gains {},
+    x_integral: f64 = 0.0,
+    alt_integral: f64 = 0.0,
+}
+
+/// What the controller decided this tick.
+pub copy record Command {
+    thrust: Thrust = Thrust {},
+    accel: Vec2 = Vec2 {},
+    tilt_target: f64 = 0.0,
+}
+
+/// Cascaded control: position error to an acceleration, acceleration to a
+/// collective thrust and a pitch target, pitch error to differential thrust.
+pub def control(ap: Autopilot, est: &Estimator, target: Vec2, af: &Airframe, dt: f64) -> (Command, Autopilot) {
+    val g = ap.gains
+    val err = target - est.pos()
+    val vel = est.vel()
+    // Integral terms remove the steady offset a constant wind would leave;
+    // their clamps stop wind-up while the vehicle is still far away.
+    val x_int = clampf(ap.x_integral + clampf(err.x, -1.0, 1.0) * dt, -8.0, 8.0)
+    val integral = clampf(ap.alt_integral + err.y * dt, -2.0, 2.0)
+    val ax = clampf(g.pos_kp * err.x - g.pos_kd * vel.x + g.pos_ki * x_int, 0.0 - g.max_accel, g.max_accel)
+    val ay = clampf(g.alt_kp * err.y - g.alt_kd * vel.y + g.alt_ki * integral, -6.0, g.max_accel)
+    val tilt = clampf((0.0 - ax) / (GRAVITY + ay), 0.0 - g.max_tilt, g.max_tilt)
+    val collective = af.mass * (GRAVITY + ay) / cos(est.theta)
+    val torque = af.inertia * (g.att_kp * (tilt - est.theta) - g.att_kd * est.omega)
+    val split = torque / af.arm
+    val thrust = Thrust { left: collective * 0.5 - split * 0.5, right: collective * 0.5 + split * 0.5 }.limited(af)
+    val cmd = Command { thrust: thrust, accel: thrust_accel(thrust, est.theta, af), tilt_target: tilt }
+    (cmd, Autopilot { gains: g, x_integral: x_int, alt_integral: integral })
+}
+
+// ----------------------------------------------------------------- flight --
+
+pub choice AbortCause {
+    Geofence,
+    Battery,
+    Tilt,
+}
+
+/// Where the flight is. `Leg(i)` flies to waypoint `i`, `Hold(i, s)` waits
+/// there for `s` more seconds.
+pub choice Phase {
+    Armed,
+    Takeoff,
+    Leg(i64),
+    Hold(i64, f64),
+    Landing,
+    Landed,
+    Aborted(AbortCause),
+}
+
+pub def phase_label(p: &Phase) -> str {
+    when p {
+        Phase.Armed => "Armed",
+        Phase.Takeoff => "Take-off",
+        Phase.Leg(i) => "To WP " + to_str(i + 1),
+        Phase.Hold(i, _) => "Hold WP " + to_str(i + 1),
+        Phase.Landing => "Landing",
+        Phase.Landed => "Landed",
+        Phase.Aborted(c) => when c {
+            AbortCause.Geofence => "Abort: geofence",
+            AbortCause.Battery => "Abort: battery",
+            AbortCause.Tilt => "Abort: tilt",
+        },
+    }
+}
+
+pub def phase_is_final(p: &Phase) -> bool {
+    when p {
+        Phase.Landed => true,
+        Phase.Aborted(_) => true,
+        _ => false,
+    }
+}
+
+pub record FlightEvent {
+    t: f64 = 0.0,
+    text: str = "",
+}
+
+pub record Flight {
+    mission: Mission,
+    af: Airframe = Airframe {},
+    sensors: SensorSpec = SensorSpec {},
+    truth: QuadState = QuadState {},
+    est: Estimator = Estimator { x: AxisKf { p00: 0.1, p11: 0.1 }, y: AxisKf { p00: 0.1, p11: 0.1 } },
+    ap: Autopilot = Autopilot {},
+    cmd: Command = Command {},
+    wind: Vec2 = Vec2 {},
+    phase: Phase = Phase.Armed,
+    target: Vec2 = Vec2 {},
+    landing_x: f64 = 0.0,
+    reached: i64 = 0,
+    t: f64 = 0.0,
+    tick: i64 = 0,
+    battery: f64 = 100.0,
+    rng: Rng = Rng {},
+    max_tilt: f64 = 0.0,
+    err_sq: f64 = 0.0,
+    trail: list<Vec2> = list(),
+    events: list<FlightEvent> = list(),
+}
+
+pub def flight_new(m: Mission, seed: i64) -> Flight {
+    Flight { mission: m, rng: Rng { state: seed } }
+}
+
+impl Flight {
+    def est_error(self: &Flight) -> f64 { self.est.pos().dist(self.truth.pos) }
+    def rms_error(self: &Flight) -> f64 {
+        if self.tick == 0 { 0.0 } else { sqrt(self.err_sq / to_f64(self.tick)) }
+    }
+    def on_ground(self: &Flight) -> bool { self.truth.pos.y < 0.02 }
+    def progress(self: &Flight) -> f64 { to_f64(self.reached) / to_f64(list_len(self.mission.legs)) }
+}
+
+def log_event(f: &mut Flight, text: str) -> unit {
+    push(f.events, FlightEvent { t: f.t, text: text })
+}
+
+/// The next phase and the position to fly to, from the current phase and the
+/// estimated state. Pure: the caller applies the result.
+def next_phase(f: &Flight, dt: f64) -> (Phase, Vec2) {
+    val here = f.est.pos()
+    val legs = &f.mission.legs
+    when f.phase {
+        Phase.Armed => if f.t >= 0.5 {
+            (Phase.Takeoff, Vec2 { x: here.x, y: TAKEOFF_ALT })
+        } else {
+            (Phase.Armed, here)
+        },
+        Phase.Takeoff => if here.y > TAKEOFF_ALT - 0.25 {
+            (Phase.Leg(0), legs[0].pos)
+        } else {
+            (Phase.Takeoff, f.target)
+        },
+        Phase.Leg(i) => {
+            val wp = legs[i]
+            if here.dist(wp.pos) < ARRIVE_RADIUS && f.est.vel().norm() < 0.8 {
+                (Phase.Hold(i, wp.hold), wp.pos)
+            } else {
+                (Phase.Leg(i), wp.pos)
+            }
+        },
+        Phase.Hold(i, left) => if left > dt {
+            (Phase.Hold(i, left - dt), legs[i].pos)
+        } else if i + 1 < list_len(legs) {
+            (Phase.Leg(i + 1), legs[i + 1].pos)
+        } else {
+            (Phase.Landing, Vec2 { x: here.x, y: here.y })
+        },
+        Phase.Landing => if f.on_ground() {
+            (Phase.Landed, here)
+        } else {
+            (Phase.Landing, Vec2 { x: f.landing_x, y: max(here.y - 0.9, -0.3) })
+        },
+        Phase.Landed => (Phase.Landed, here),
+        Phase.Aborted(c) => (Phase.Aborted(c), Vec2 { x: here.x, y: max(here.y - 0.9, -0.3) }),
+    }
+}
+
+/// Safety checks run on the true state, as an independent monitor would.
+def safety_check(f: &Flight) -> option<AbortCause> {
+    if phase_is_final(&f.phase) {
+        return none()
+    }
+    if !f.mission.fence.contains(f.truth.pos) {
+        return some(AbortCause.Geofence)
+    }
+    if f.battery < BATTERY_RESERVE && !f.on_ground() {
+        return some(AbortCause.Battery)
+    }
+    if abs(f.truth.theta) > 1.0 {
+        return some(AbortCause.Tilt)
+    }
+    none()
+}
+
+/// Advance the whole flight by one control period.
+pub def flight_step(f: Flight, wind: &dyn WindModel, dt: f64) -> Flight {
+    var n = f
+    n.tick = n.tick + 1
+    n.t = n.t + dt
+
+    val (frame, rng) = sample_sensors(&n.truth, &n.sensors, n.rng, n.tick)
+    n.rng = rng
+    // The process model: commanded thrust plus drag in still air. Wind is
+    // what the filter has to discover from the measurements.
+    val modelled = n.cmd.accel - n.est.vel().scale(n.af.drag / n.af.mass)
+    n.est = estimate(n.est, &frame, modelled, &n.sensors, dt)
+
+    val before = phase_label(&n.phase)
+    val (phase, target) = next_phase(&n, dt)
+    when phase {
+        Phase.Hold(i, _) => if i + 1 > n.reached { n.reached = i + 1 },
+        Phase.Landing => if n.landing_x == 0.0 { n.landing_x = n.est.x.pos },
+        _ => {},
+    }
+    n.phase = phase
+    n.target = target
+    when safety_check(&n) {
+        some(cause) => {
+            n.phase = Phase.Aborted(cause)
+            n.landing_x = n.est.x.pos
+        },
+        none => {},
+    }
+    val after = phase_label(&n.phase)
+    if after != before {
+        log_event(&mut n, after)
+    }
+
+    val motors_off = when n.phase {
+        Phase.Armed => true,
+        Phase.Landed => true,
+        Phase.Aborted(c) => c == AbortCause.Tilt || n.on_ground(),
+        _ => false,
+    }
+    if motors_off {
+        n.cmd = Command {}
+    } else {
+        val (cmd, ap) = control(n.ap, &n.est, n.target, &n.af, dt)
+        n.cmd = cmd
+        n.ap = ap
+    }
+
+    n.wind = wind.wind_at(n.t, n.truth.pos.y)
+    n.truth = step_dynamics(n.truth, n.cmd.thrust, n.wind, &n.af, dt)
+    n.battery = n.battery - n.cmd.thrust.total() / n.af.max_thrust * 0.9 * dt
+    val tilt = abs(n.truth.theta)
+    if tilt > n.max_tilt { n.max_tilt = tilt }
+    val e = n.est_error()
+    n.err_sq = n.err_sq + e * e
+    if n.tick % 4 == 0 {
+        push(n.trail, n.truth.pos)
+        if list_len(n.trail) > 300 {
+            val _old = list_remove(n.trail, 0)
+        }
+    }
+    n
+}
+
+/// Fly until the flight ends or `max_t` seconds pass.
+pub def fly(f: Flight, wind: &dyn WindModel, dt: f64, max_t: f64) -> Flight {
+    var n = f
+    while !phase_is_final(&n.phase) && n.t < max_t {
+        n = flight_step(n, wind, dt)
+    }
+    n
+}

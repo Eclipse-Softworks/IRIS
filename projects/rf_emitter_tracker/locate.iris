@@ -1,0 +1,744 @@
+// locate.iris -- where is a transmitter, from how strongly receivers hear it.
+//
+// The model is log-distance path loss: a transmitter heard at level P by a
+// receiver d metres away satisfies P = P1 - 10 n log10(d), where P1 is its
+// level at 1 m and n the path-loss exponent (2 in free space, 2.5-4 indoors).
+// Each receiver that hears a transmitter gives a distance; with three or more
+// at known positions, the position that best fits all distances (weighted
+// least squares, Gauss-Newton) is the estimate. Two receivers give two
+// mirror-image candidates; one gives only a ring. A lidar object near the
+// estimate is taken as the transmitter's body ("snapped"), which is how lidar
+// sharpens a radio estimate: radio says roughly where, lidar says what is
+// there.
+//
+// LIMITS, stated where they matter: signal level is a weak range sensor.
+// Walls, bodies and multipath move a reading by 5-10 dB, which is a factor of
+// 1.6-2.5 in distance at n = 2.5. Positions are estimates with the radius
+// shown; P1 differs per device (Wi-Fi access points transmit far more than a
+// Bluetooth tag); and a receiver's level must be calibrated (offset_db) for
+// levels to compare across receivers.
+
+bring "rf_sources.iris"
+
+pub const LN10: f64 = 2.302585092994046
+
+// A receiver at a known spot on the map (metres). `offset_db` is added to
+// every level it reports (calibration). A survey receiver is a spot where
+// this laptop took readings, kept until cleared.
+pub record Receiver {
+    name: str = "",
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    offset_db: f64 = 0.0,
+    survey: bool = false,
+}
+
+// Path-loss settings for one kind of transmitter.
+pub copy record PathLoss {
+    ref_dbm: f64 = -40.0,   // level at 1 m
+    exponent: f64 = 2.5,
+    spread_db: f64 = 5.0,   // typical error of one reading
+}
+
+// Settings per source.
+pub copy record LocateConfig {
+    wifi: PathLoss = PathLoss { ref_dbm: -30.0, exponent: 2.7, spread_db: 6.0 },
+    ble: PathLoss = PathLoss { ref_dbm: -59.0, exponent: 2.2, spread_db: 6.0 },
+    sdr: PathLoss = PathLoss { ref_dbm: -10.0, exponent: 2.5, spread_db: 6.0 },
+    snap_extra_m: f64 = 0.75,   // how far beyond the radius a lidar object may be
+    max_age_s: f64 = 60.0,      // a reading older than this is not used
+}
+
+// How a fix was made.
+pub const FIX_NONE: i64 = 0
+pub const FIX_RING: i64 = 1          // one receiver: only a distance
+pub const FIX_TWO_CIRCLE: i64 = 2    // two receivers: one of two mirror points
+pub const FIX_LEAST_SQUARES: i64 = 3 // three or more receivers
+
+// An estimated position. `radius` is a rough 1-sigma error in metres. For a
+// ring, (x, y) is the receiver and `radius` the distance. For two circles,
+// (alt_x, alt_y) is the mirror candidate. `object` is the lidar object the
+// fix snapped to, or -1.
+pub copy record Fix {
+    method: i64 = 0,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    radius: f64 = 0.0,
+    alt_x: f64 = 0.0,
+    alt_y: f64 = 0.0,
+    receivers: i64 = 0,
+    object: i64 = -1,
+}
+
+// One distance measurement: a receiver at (x, y) put the transmitter `d`
+// metres away, give or take `sigma`.
+pub copy record Range {
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    d: f64 = 0.0,
+    sigma: f64 = 1.0,
+}
+
+// Something the lidar sees: the centre and extent of a cluster of points.
+// A free-standing object (person, furniture, equipment) is one Blob. A
+// structure too large for that -- a wall, a shelf run, a ceiling-high cabinet
+// -- is a row of tiles, one per grid cell, all with the same `group`, so a
+// fix can land on the nearest part of it: access points, TVs and smart
+// devices are often mounted on walls.
+pub copy record Blob {
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    w: f64 = 0.0,
+    h: f64 = 0.0,
+    points: i64 = 0,
+    structure: bool = false,
+    group: i64 = -1,
+    z_lo: f64 = 0.0,   // lowest and highest point, metres above the floor
+    z_hi: f64 = 0.0,
+}
+
+// How much closer a structure tile must be than a free-standing object to
+// be chosen over it, in metres. A transmitter is more often carried or set
+// down than fixed to a wall, so at equal distance the object wins.
+pub const STRUCTURE_PENALTY_M: f64 = 0.25
+
+// ----- path loss -----
+
+pub def pow10(x: f64) -> f64 {
+    return exp(x * LN10)
+}
+
+pub def log10(x: f64) -> f64 {
+    return log(x) / LN10
+}
+
+// The path-loss settings for a source ("wifi", "ble", "sdr").
+pub def model_for(cfg: &LocateConfig, source: &str) -> PathLoss {
+    if source == "wifi" {
+        return cfg.wifi
+    }
+    if source == "ble" {
+        return cfg.ble
+    }
+    return cfg.sdr
+}
+
+// Distance in metres for a level, clamped to 0.1..300 m.
+pub def level_to_distance(level_dbm: f64, m: PathLoss) -> f64 {
+    val d = pow10((m.ref_dbm - level_dbm) / (10.0 * m.exponent))
+    return if d < 0.1 { 0.1 } else if d > 300.0 { 300.0 } else { d }
+}
+
+// The level at `d` metres (the inverse of level_to_distance).
+pub def distance_to_level(d: f64, m: PathLoss) -> f64 {
+    return m.ref_dbm - 10.0 * m.exponent * log10(if d < 0.1 { 0.1 } else { d })
+}
+
+// 1-sigma distance error for a reading at distance d: a level error of
+// spread_db scales distance by 10^(spread/(10 n)).
+pub def distance_sigma(d: f64, m: PathLoss) -> f64 {
+    val s = d * (pow10(m.spread_db / (10.0 * m.exponent)) - 1.0)
+    return if s < 0.2 { 0.2 } else { s }
+}
+
+// A Bluetooth device that advertises its transmit power is heard at about
+// tx - 41 dB at 1 m (2.4 GHz free space); use that over the default.
+pub def model_for_obs(cfg: &LocateConfig, o: &RfObs) -> PathLoss {
+    val base = model_for(cfg, o.source)
+    if o.source == "ble" && o.has_tx {
+        return PathLoss { ref_dbm: o.tx_dbm - 41.0, exponent: base.exponent, spread_db: base.spread_db }
+    }
+    return base
+}
+
+// ----- geometry -----
+
+pub def dist(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    val dx = ax - bx
+    val dy = ay - by
+    return sqrt(dx * dx + dy * dy)
+}
+
+// The nearest lidar object or structure tile to (x, y) within `reach`
+// metres of its edge, or -1 (structure tiles count STRUCTURE_PENALTY_M
+// further away when compared with objects).
+pub def nearest_blob(blobs: &list<Blob>, x: f64, y: f64, reach: f64) -> i64 {
+    var best = -1
+    var best_d = 0.0
+    for i in 0..list_len(blobs) {
+        val b = list_get(blobs, i)
+        val half = 0.5 * (if b.w > b.h { b.w } else { b.h })
+        val gap = dist(x, y, b.x, b.y) - half
+        val d = if b.structure { gap + STRUCTURE_PENALTY_M } else { gap }
+        if gap <= reach && (best < 0 || d < best_d) {
+            best = i
+            best_d = d
+        }
+    }
+    return best
+}
+
+// Of the lidar objects and structure tiles within `reach` of (x, y), the one
+// whose position best fits the ranges, or -1 when none fits nearly as well
+// as (x, y) itself. Choosing by fit rather than by nearness matters when the
+// estimate is off: the nearest thing to a poor estimate is often the wrong
+// one, while the ranges still point at the right one. Over 100 fixes in 20
+// random simulated rooms (sim.iris) the mean error was 1.03 m by fit, 1.15 m
+// by nearness and 1.62 m unsnapped; adding nearness to the fit did not help
+// (1.15 m). A structure tile pays STRUCTURE_PENALTY_M as extra misfit.
+pub def blob_fitting_ranges(ranges: &list<Range>, blobs: &list<Blob>, x: f64, y: f64, reach: f64) -> i64 {
+    val n = list_len(ranges)
+    val base = range_cost(ranges, x, y)
+    // A fit this much worse than the estimate's (chi-square, n ranges) is
+    // still accepted: about two standard deviations of the cost.
+    val slack = 2.0 + 2.0 * sqrt(2.0 * to_f64(n))
+    var best = -1
+    var best_cost = 0.0
+    for i in 0..list_len(blobs) {
+        val b = list_get(blobs, i)
+        val half = 0.5 * (if b.w > b.h { b.w } else { b.h })
+        if dist(x, y, b.x, b.y) - half > reach {
+            continue
+        }
+        var c = range_cost(ranges, b.x, b.y)
+        if b.structure {
+            var sig = 0.0
+            for k in 0..n {
+                sig = sig + list_get(ranges, k).sigma
+            }
+            val pen = STRUCTURE_PENALTY_M / (sig / to_f64(n))
+            c = c + pen * pen * to_f64(n)
+        }
+        if c <= base + slack && (best < 0 || c < best_cost) {
+            best = i
+            best_cost = c
+        }
+    }
+    return best
+}
+
+// The lidar object whose distance from (cx, cy) best matches radius r,
+// within `reach` of the ring, or -1.
+pub def blob_on_ring(blobs: &list<Blob>, cx: f64, cy: f64, r: f64, reach: f64) -> i64 {
+    var best = -1
+    var best_d = 0.0
+    for i in 0..list_len(blobs) {
+        val b = list_get(blobs, i)
+        val off = abs(dist(cx, cy, b.x, b.y) - r)
+        val d = if b.structure { off + STRUCTURE_PENALTY_M } else { off }
+        if off <= reach && (best < 0 || d < best_d) {
+            best = i
+            best_d = d
+        }
+    }
+    return best
+}
+
+// Weighted least squares over the ranges, from (x0, y0): Gauss-Newton with
+// a Levenberg damping term. Returns (x, y, weighted rms residual).
+pub def solve_ranges(ranges: &list<Range>, x0: f64, y0: f64) -> (f64, f64, f64) {
+    var x = x0
+    var y = y0
+    var lambda = 0.01
+    var cost = range_cost(ranges, x, y)
+    for _it in 0..40 {
+        var a11 = 0.0
+        var a12 = 0.0
+        var a22 = 0.0
+        var g1 = 0.0
+        var g2 = 0.0
+        for i in 0..list_len(ranges) {
+            val r = list_get(ranges, i)
+            val dd = dist(x, y, r.x, r.y)
+            val rho = if dd < 0.001 { 0.001 } else { dd }
+            val ux = (x - r.x) / rho
+            val uy = (y - r.y) / rho
+            val w = 1.0 / (r.sigma * r.sigma)
+            val res = rho - r.d
+            a11 = a11 + w * ux * ux
+            a12 = a12 + w * ux * uy
+            a22 = a22 + w * uy * uy
+            g1 = g1 + w * ux * res
+            g2 = g2 + w * uy * res
+        }
+        val m11 = a11 * (1.0 + lambda) + 0.000001
+        val m22 = a22 * (1.0 + lambda) + 0.000001
+        val det = m11 * m22 - a12 * a12
+        if abs(det) < 0.000000001 {
+            break
+        }
+        val sx = -(m22 * g1 - a12 * g2) / det
+        val sy = -(m11 * g2 - a12 * g1) / det
+        val next = range_cost(ranges, x + sx, y + sy)
+        if next < cost {
+            x = x + sx
+            y = y + sy
+            lambda = lambda * 0.3
+            if cost - next < 0.0000001 {
+                cost = next
+                break
+            }
+            cost = next
+        } else {
+            lambda = lambda * 10.0
+            if lambda > 1000000.0 {
+                break
+            }
+        }
+    }
+    var wsum = 0.0
+    for i in 0..list_len(ranges) {
+        val r = list_get(ranges, i)
+        wsum = wsum + 1.0 / (r.sigma * r.sigma)
+    }
+    return (x, y, sqrt(cost / wsum))
+}
+
+// Sum of weighted squared range residuals at (x, y).
+pub def range_cost(ranges: &list<Range>, x: f64, y: f64) -> f64 {
+    var c = 0.0
+    for i in 0..list_len(ranges) {
+        val r = list_get(ranges, i)
+        val res = dist(x, y, r.x, r.y) - r.d
+        c = c + res * res / (r.sigma * r.sigma)
+    }
+    return c
+}
+
+// The two intersection points of two circles, or the point between them on
+// the line joining the centres when they do not meet. (x1, y1, x2, y2).
+pub def circle_pair(a: Range, b: Range) -> (f64, f64, f64, f64) {
+    val d = dist(a.x, a.y, b.x, b.y)
+    if d < 0.001 {
+        return (a.x + a.d, a.y, a.x - a.d, a.y)
+    }
+    val ex = (b.x - a.x) / d
+    val ey = (b.y - a.y) / d
+    // Circles too far apart or one inside the other: take the point where
+    // they come closest, on the centre line.
+    if d >= a.d + b.d || d <= abs(a.d - b.d) {
+        val t = if d >= a.d + b.d {
+            a.d + (d - a.d - b.d) * a.d / (a.d + b.d)
+        } else if a.d > b.d {
+            (a.d + d + b.d) * 0.5
+        } else {
+            (d - b.d - a.d) * 0.5
+        }
+        val px = a.x + ex * t
+        val py = a.y + ey * t
+        return (px, py, px, py)
+    }
+    val along = (a.d * a.d - b.d * b.d + d * d) / (2.0 * d)
+    val h2 = a.d * a.d - along * along
+    val h = if h2 > 0.0 { sqrt(h2) } else { 0.0 }
+    val mx = a.x + ex * along
+    val my = a.y + ey * along
+    return (mx - ey * h, my + ex * h, mx + ey * h, my - ex * h)
+}
+
+// A fix from the ranges, snapped to a lidar object when one is close enough.
+pub def fix_from_ranges(ranges: &list<Range>, blobs: &list<Blob>, snap_extra: f64) -> Fix {
+    val n = list_len(ranges)
+    if n == 0 {
+        return Fix {}
+    }
+    if n == 1 {
+        val r = list_get(ranges, 0)
+        val on = blob_on_ring(blobs, r.x, r.y, r.d, r.sigma + snap_extra)
+        if on >= 0 {
+            // Snapped, but still only a ring: the object is one candidate.
+            val b = list_get(blobs, on)
+            return Fix { method: FIX_RING, x: b.x, y: b.y, radius: r.sigma, alt_x: r.x, alt_y: r.y, receivers: 1, object: on }
+        }
+        return Fix { method: FIX_RING, x: r.x, y: r.y, radius: r.d, alt_x: r.x, alt_y: r.y, receivers: 1 }
+    }
+    if n == 2 {
+        val a = list_get(ranges, 0)
+        val b = list_get(ranges, 1)
+        val (x1, y1, x2, y2) = circle_pair(a, b)
+        val sig = sqrt((a.sigma * a.sigma + b.sigma * b.sigma) * 0.5)
+        val o1 = nearest_blob(blobs, x1, y1, sig + snap_extra)
+        val o2 = nearest_blob(blobs, x2, y2, sig + snap_extra)
+        // Prefer the candidate with a lidar object near it.
+        val first = o1 >= 0 && (o2 < 0 || dist(x1, y1, list_get(blobs, o1).x, list_get(blobs, o1).y) <= dist(x2, y2, list_get(blobs, o2).x, list_get(blobs, o2).y))
+        val pick = if first || o2 < 0 { o1 } else { o2 }
+        val px = if first || o2 < 0 { x1 } else { x2 }
+        val py = if first || o2 < 0 { y1 } else { y2 }
+        val ax = if first || o2 < 0 { x2 } else { x1 }
+        val ay = if first || o2 < 0 { y2 } else { y1 }
+        if pick >= 0 {
+            val ob = list_get(blobs, pick)
+            return Fix { method: FIX_TWO_CIRCLE, x: ob.x, y: ob.y, radius: sig, alt_x: ax, alt_y: ay, receivers: 2, object: pick }
+        }
+        return Fix { method: FIX_TWO_CIRCLE, x: px, y: py, radius: sig, alt_x: ax, alt_y: ay, receivers: 2 }
+    }
+    // Start from receivers weighted towards the closest.
+    var sx = 0.0
+    var sy = 0.0
+    var sw = 0.0
+    var sig2 = 0.0
+    for i in 0..n {
+        val r = list_get(ranges, i)
+        val w = 1.0 / (r.d * r.d + 0.01)
+        sx = sx + w * r.x
+        sy = sy + w * r.y
+        sw = sw + w
+        sig2 = sig2 + r.sigma * r.sigma
+    }
+    val (x, y, rms) = solve_ranges(ranges, sx / sw, sy / sw)
+    // Spread of one reading shrinks with more receivers; residual misfit adds.
+    val radius = sqrt(sig2 / to_f64(n) / to_f64(n - 1) + rms * rms)
+    val on = blob_fitting_ranges(ranges, blobs, x, y, radius + snap_extra)
+    if on >= 0 {
+        val ob = list_get(blobs, on)
+        return Fix { method: FIX_LEAST_SQUARES, x: ob.x, y: ob.y, radius: radius, alt_x: x, alt_y: y, receivers: n, object: on }
+    }
+    return Fix { method: FIX_LEAST_SQUARES, x: x, y: y, radius: radius, alt_x: x, alt_y: y, receivers: n }
+}
+
+// How the fix was made, for the device list: "3 receivers, on a wall".
+pub def fix_label(f: Fix, blobs: &list<Blob>) -> str {
+    if f.method == FIX_NONE {
+        return "no fix"
+    }
+    val on_structure = f.object >= 0 && f.object < list_len(blobs) && list_get(blobs, f.object).structure
+    if f.method == FIX_RING {
+        if f.object < 0 {
+            return "1 receiver: distance only"
+        }
+        return if on_structure { "1 receiver, wall/structure candidate" } else { "1 receiver, object candidate" }
+    }
+    val n = f.receivers
+    val snapped = if f.object < 0 { "" } else if on_structure { ", on wall/structure" } else { ", on object" }
+    return f"{n} receivers" + snapped
+}
+
+// ----- tracking -----
+
+// One transmitter over time: the latest calibrated level from each receiver
+// that heard it, and the latest fix.
+pub record Track {
+    id: str = "",
+    source: str = "",
+    label: str = "",
+    freq_mhz: f64 = 0.0,
+    tx_dbm: f64 = 0.0,
+    has_tx: bool = false,
+    rx_names: list<str>,
+    rx_levels: list<f64>,
+    rx_times: list<f64>,
+    fix: Fix = Fix {},
+    trail_x: list<f64>,
+    trail_y: list<f64>,
+    first_seen: f64 = 0.0,
+    last_seen: f64 = 0.0,
+    hits: i64 = 0,
+}
+
+pub def new_track(o: &RfObs) -> Track {
+    return Track {
+        id: o.id.clone(),
+        source: o.source.clone(),
+        label: o.label.clone(),
+        freq_mhz: o.freq_mhz,
+        tx_dbm: o.tx_dbm,
+        has_tx: o.has_tx,
+        rx_names: list(),
+        rx_levels: list(),
+        rx_times: list(),
+        trail_x: list(),
+        trail_y: list(),
+        first_seen: o.seen_at,
+        last_seen: o.seen_at,
+    }
+}
+
+// The receiver's index by name, or -1.
+pub def find_receiver(rx: &list<Receiver>, name: &str) -> i64 {
+    for i in 0..list_len(rx) {
+        if list_get(rx, i).name == name {
+            return i
+        }
+    }
+    return -1
+}
+
+// The track's index by id, or -1.
+pub def find_track(tracks: &list<Track>, id: &str) -> i64 {
+    for i in 0..list_len(tracks) {
+        if list_get(tracks, i).id == id {
+            return i
+        }
+    }
+    return -1
+}
+
+// The track with a new reading from one receiver. Readings smooth with
+// weight `alpha` on the new level (fading jumps a few dB between scans).
+pub def track_hear(t: Track, o: &RfObs, offset_db: f64, alpha: f64) -> Track {
+    var out = t
+    val level = o.rssi_dbm + offset_db
+    var at = -1
+    for i in 0..list_len(out.rx_names) {
+        if list_get(out.rx_names, i) == o.receiver {
+            at = i
+        }
+    }
+    if at < 0 {
+        list_push(out.rx_names, o.receiver.clone())
+        list_push(out.rx_levels, level)
+        list_push(out.rx_times, o.seen_at)
+    } else {
+        val old = list_get(out.rx_levels, at)
+        list_set(out.rx_levels, at, old + alpha * (level - old))
+        list_set(out.rx_times, at, o.seen_at)
+    }
+    if o.seen_at > out.last_seen {
+        out.last_seen = o.seen_at
+    }
+    if len(o.label) > 0 && !starts_with(o.label, "(") {
+        out.label = o.label.clone()
+    }
+    if o.has_tx {
+        out.tx_dbm = o.tx_dbm
+        out.has_tx = true
+    }
+    out.hits = out.hits + 1
+    return out
+}
+
+// The strongest calibrated level this track has from any receiver.
+pub def track_best_level(t: &Track) -> f64 {
+    var best = -200.0
+    for i in 0..list_len(t.rx_levels) {
+        val v = list_get(t.rx_levels, i)
+        if v > best {
+            best = v
+        }
+    }
+    return best
+}
+
+// Adds a scan's observations to the tracks. Unknown receivers are ignored
+// (they must be placed on the map first).
+pub def tracks_ingest(tracks: list<Track>, obs: &list<RfObs>, rx: &list<Receiver>, alpha: f64) -> list<Track> {
+    val out = tracks
+    for i in 0..list_len(obs) {
+        val o = list_get(obs, i)
+        val ri = find_receiver(rx, o.receiver)
+        if ri < 0 {
+            continue
+        }
+        val offset = list_get(rx, ri).offset_db
+        val ti = find_track(&out, o.id)
+        if ti < 0 {
+            list_push(out, track_hear(new_track(&o), &o, offset, 1.0))
+        } else {
+            list_set(out, ti, track_hear(list_get(out, ti).clone(), &o, offset, alpha))
+        }
+    }
+    return out
+}
+
+// The ranges a track's readings give: one per receiver, from readings newer
+// than max_age (survey receivers' readings do not age).
+pub def track_ranges(t: &Track, rx: &list<Receiver>, cfg: &LocateConfig, now: f64) -> list<Range> {
+    val out: list<Range> = list()
+    val probe = RfObs { source: t.source.clone(), has_tx: t.has_tx, tx_dbm: t.tx_dbm }
+    val m = model_for_obs(cfg, &probe)
+    for i in 0..list_len(t.rx_names) {
+        val ri = find_receiver(rx, list_get(t.rx_names, i))
+        if ri < 0 {
+            continue
+        }
+        val r = list_get(rx, ri)
+        if !r.survey && now - list_get(t.rx_times, i) > cfg.max_age_s {
+            continue
+        }
+        val d = level_to_distance(list_get(t.rx_levels, i), m)
+        list_push(out, Range { x: r.x, y: r.y, d: d, sigma: distance_sigma(d, m) })
+    }
+    return out
+}
+
+// Every track's fix, recomputed, and its trail extended.
+pub def tracks_locate(tracks: list<Track>, rx: &list<Receiver>, cfg: &LocateConfig, blobs: &list<Blob>, now: f64) -> list<Track> {
+    val out = tracks
+    for i in 0..list_len(out) {
+        var t = list_get(out, i).clone()
+        val ranges = track_ranges(&t, rx, cfg, now)
+        val f = fix_from_ranges(&ranges, blobs, cfg.snap_extra_m)
+        t.fix = f
+        if f.method >= FIX_TWO_CIRCLE {
+            val n = list_len(t.trail_x)
+            val moved = n == 0 || dist(list_get(t.trail_x, n - 1), list_get(t.trail_y, n - 1), f.x, f.y) > 0.05
+            if moved {
+                list_push(t.trail_x, f.x)
+                list_push(t.trail_y, f.y)
+                if list_len(t.trail_x) > 30 {
+                    t.trail_x = drop_first(&t.trail_x)
+                    t.trail_y = drop_first(&t.trail_y)
+                }
+            }
+        }
+        list_set(out, i, t)
+    }
+    return out
+}
+
+pub def drop_first(xs: &list<f64>) -> list<f64> {
+    val out: list<f64> = list()
+    for i in 1..list_len(xs) {
+        list_push(out, list_get(xs, i))
+    }
+    return out
+}
+
+// The tracks heard within `max_age` seconds.
+pub def tracks_expire(tracks: &list<Track>, now: f64, max_age: f64) -> list<Track> {
+    val out: list<Track> = list()
+    for i in 0..list_len(tracks) {
+        val t = list_get(tracks, i)
+        if now - t.last_seen <= max_age {
+            list_push(out, t.clone())
+        }
+    }
+    return out
+}
+
+// ----- tests -----
+
+def close(a: f64, b: f64, tol: f64) -> bool {
+    return abs(a - b) <= tol
+}
+
+def test_path_loss_round_trip() -> i64 {
+    val m = PathLoss { ref_dbm: -40.0, exponent: 2.0, spread_db: 4.0 }
+    assert(close(level_to_distance(-40.0, m), 1.0, 0.0001))
+    assert(close(level_to_distance(-60.0, m), 10.0, 0.0001))
+    assert(close(distance_to_level(10.0, m), -60.0, 0.0001))
+    assert(level_to_distance(20.0, m) == 0.1 && level_to_distance(-200.0, m) == 300.0)
+    // 4 dB at n = 2 is a factor of 10^0.2 = 1.585: sigma at 10 m is 5.85 m.
+    assert(close(distance_sigma(10.0, m), 5.849, 0.01))
+    val cfg = LocateConfig {}
+    val tag = RfObs { source: "ble", has_tx: true, tx_dbm: -12.0 }
+    assert(model_for_obs(&cfg, &tag).ref_dbm == -53.0)
+    assert(model_for_obs(&cfg, &RfObs { source: "ble" }).ref_dbm == -59.0)
+    return 0
+}
+
+def test_least_squares_three_receivers() -> i64 {
+    // A transmitter at (3, 4); receivers at three corners report exact ranges.
+    val ranges = list(
+        Range { x: 0.0, y: 0.0, d: 5.0, sigma: 1.0 },
+        Range { x: 10.0, y: 0.0, d: dist(10.0, 0.0, 3.0, 4.0), sigma: 1.0 },
+        Range { x: 0.0, y: 10.0, d: dist(0.0, 10.0, 3.0, 4.0), sigma: 1.0 },
+    )
+    val no_blobs: list<Blob> = list()
+    val f = fix_from_ranges(&ranges, &no_blobs, 0.5)
+    assert(f.method == FIX_LEAST_SQUARES && f.receivers == 3)
+    assert(close(f.x, 3.0, 0.01) && close(f.y, 4.0, 0.01), to_str(f.x) + "," + to_str(f.y))
+    assert(f.object == -1 && f.radius > 0.0 && f.radius < 1.0)
+    return 0
+}
+
+def test_noisy_ranges_snap_to_lidar() -> i64 {
+    // Ranges 15% off; a lidar object sits at the true spot (6, 2).
+    val tx = 6.0
+    val ty = 2.0
+    val ranges = list(
+        Range { x: 0.0, y: 0.0, d: dist(0.0, 0.0, tx, ty) * 1.15, sigma: 1.2 },
+        Range { x: 8.0, y: 8.0, d: dist(8.0, 8.0, tx, ty) * 0.85, sigma: 1.2 },
+        Range { x: 0.0, y: 8.0, d: dist(0.0, 8.0, tx, ty) * 1.1, sigma: 1.2 },
+        Range { x: 8.0, y: 0.0, d: dist(8.0, 0.0, tx, ty) * 0.9, sigma: 1.2 },
+    )
+    val blobs = list(Blob { x: 1.0, y: 7.0, w: 0.5, h: 0.5, points: 30 }, Blob { x: 6.0, y: 2.0, w: 0.6, h: 0.4, points: 40 })
+    val f = fix_from_ranges(&ranges, &blobs, 0.75)
+    assert(f.method == FIX_LEAST_SQUARES && f.object == 1)
+    assert(f.x == 6.0 && f.y == 2.0)
+    // The unsnapped estimate is kept in alt_x/alt_y and is near the truth.
+    assert(dist(f.alt_x, f.alt_y, tx, ty) < 1.5, to_str(f.alt_x) + "," + to_str(f.alt_y))
+    return 0
+}
+
+def test_two_receivers_and_ring() -> i64 {
+    val a = Range { x: 0.0, y: 0.0, d: 5.0, sigma: 1.0 }
+    val b = Range { x: 8.0, y: 0.0, d: 5.0, sigma: 1.0 }
+    val (x1, y1, x2, y2) = circle_pair(a, b)
+    assert(close(x1, 4.0, 0.001) && close(x2, 4.0, 0.001))
+    assert(close(abs(y1), 3.0, 0.001) && close(y1, -y2, 0.001))
+    // A lidar object below the line picks that candidate.
+    val blobs = list(Blob { x: 4.0, y: -3.2, w: 0.4, h: 0.4, points: 20 })
+    val f = fix_from_ranges(&list(a, b), &blobs, 0.75)
+    assert(f.method == FIX_TWO_CIRCLE && f.object == 0 && f.y < 0.0)
+    assert(close(f.alt_y, 3.0, 0.001))
+    // Circles that do not meet give the point between them.
+    val (px, _py, qx, _qy) = circle_pair(a, Range { x: 20.0, y: 0.0, d: 5.0, sigma: 1.0 })
+    assert(close(px, 10.0, 0.001) && px == qx)
+    // One receiver: a ring, or a lidar object on it.
+    val ring = fix_from_ranges(&list(a), &list(Blob { x: 0.0, y: 9.0, w: 0.4, h: 0.4, points: 10 }), 0.75)
+    assert(ring.method == FIX_RING && ring.object == -1 && ring.radius == 5.0)
+    val on = fix_from_ranges(&list(a), &list(Blob { x: 3.0, y: 4.2, w: 0.4, h: 0.4, points: 10 }), 0.75)
+    assert(on.method == FIX_RING && on.object == 0 && on.x == 3.0)
+    return 0
+}
+
+def test_wall_tiles_match() -> i64 {
+    // A wall along x = 5 as 0.25 m tiles from y = -2 to y = 2.
+    val blobs: list<Blob> = list()
+    for i in 0..16 {
+        list_push(blobs, Blob { x: 5.0, y: -1.875 + 0.25 * to_f64(i), w: 0.05, h: 0.25, points: 6, structure: true, group: 0 })
+    }
+    // An estimate 0.6 m in front of the wall lands on the nearest tile.
+    val at = nearest_blob(&blobs, 4.4, 1.1, 1.0)
+    assert(at >= 0 && list_get(blobs, at).structure)
+    assert(abs(list_get(blobs, at).y - 1.125) < 0.001, to_str(list_get(blobs, at).y))
+    // A free-standing object as near as the wall wins; a much nearer wall
+    // tile still wins over a far object.
+    list_push(blobs, Blob { x: 4.4, y: 1.9, w: 0.4, h: 0.4, points: 30 })
+    val obj = list_len(blobs) - 1
+    assert(nearest_blob(&blobs, 4.7, 1.5, 1.0) == obj)
+    val wall = nearest_blob(&blobs, 4.95, -1.0, 1.0)
+    assert(wall >= 0 && list_get(blobs, wall).structure)
+    // Fixes say which they landed on.
+    val on_wall = Fix { method: FIX_LEAST_SQUARES, receivers: 3, object: wall }
+    assert(fix_label(on_wall, &blobs) == "3 receivers, on wall/structure")
+    assert(fix_label(Fix { method: FIX_LEAST_SQUARES, receivers: 4, object: obj }, &blobs) == "4 receivers, on object")
+    assert(fix_label(Fix { method: FIX_RING, receivers: 1 }, &blobs) == "1 receiver: distance only")
+    return 0
+}
+
+def test_tracks_from_observations() -> i64 {
+    val cfg = LocateConfig { wifi: PathLoss { ref_dbm: -40.0, exponent: 2.0, spread_db: 4.0 } }
+    val m = cfg.wifi
+    val rx = list(
+        Receiver { name: "a", x: 0.0, y: 0.0 },
+        Receiver { name: "b", x: 10.0, y: 0.0 },
+        Receiver { name: "c", x: 0.0, y: 10.0, offset_db: 3.0 },
+    )
+    // An access point at (4, 3). Receiver c reads 3 dB low; its offset fixes it.
+    val obs = list(
+        RfObs { source: "wifi", id: "ap1", label: "Home", rssi_dbm: distance_to_level(5.0, m), receiver: "a", seen_at: 1.0 },
+        RfObs { source: "wifi", id: "ap1", label: "Home", rssi_dbm: distance_to_level(dist(10.0, 0.0, 4.0, 3.0), m), receiver: "b", seen_at: 1.0 },
+        RfObs { source: "wifi", id: "ap1", label: "Home", rssi_dbm: distance_to_level(dist(0.0, 10.0, 4.0, 3.0), m) - 3.0, receiver: "c", seen_at: 1.0 },
+        RfObs { source: "wifi", id: "ap2", label: "(hidden network)", rssi_dbm: -70.0, receiver: "nobody", seen_at: 1.0 },
+    )
+    val empty: list<Track> = list()
+    val no_blobs: list<Blob> = list()
+    val tracks = tracks_locate(tracks_ingest(empty, &obs, &rx, 0.5), &rx, &cfg, &no_blobs, 1.0)
+    assert(list_len(tracks) == 1)
+    val t = list_get(tracks, 0)
+    assert(t.label == "Home" && t.hits == 3 && list_len(t.rx_names) == 3)
+    assert(t.fix.method == FIX_LEAST_SQUARES)
+    assert(close(t.fix.x, 4.0, 0.01) && close(t.fix.y, 3.0, 0.01), to_str(t.fix.x) + "," + to_str(t.fix.y))
+    assert(list_len(t.trail_x) == 1)
+    // A later reading smooths towards the new level.
+    val later = list(RfObs { source: "wifi", id: "ap1", rssi_dbm: -50.0, receiver: "a", seen_at: 5.0 })
+    val t2 = list_get(tracks_ingest(tracks, &later, &rx, 0.5), 0)
+    assert(close(list_get(t2.rx_levels, 0), 0.5 * (distance_to_level(5.0, m) + -50.0), 0.0001))
+    assert(t2.last_seen == 5.0 && t2.label == "Home")
+    // Readings older than max_age drop out; old tracks expire.
+    assert(list_len(track_ranges(&t2, &rx, &cfg, 1000.0)) == 0)
+    assert(list_len(tracks_expire(&list(t2), 1000.0, 60.0)) == 0)
+    return 0
+}

@@ -1,4 +1,5 @@
-bring "system.iris" bring std.time
+bring "system.iris"
+bring std.time
 
 // Coarse wall-clock batches: not a real-time or per-tick jitter benchmark.
 def main() -> i64 {

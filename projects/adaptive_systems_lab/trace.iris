@@ -1,0 +1,14 @@
+bring "simulation.iris"
+
+def test_traces() -> i64 effect alloc, io, throw {
+    val cart = cart_trace(true)
+    val readings = sensor_trace(true)
+    assert(list_len(cart) == 1601 && list_len(readings) == 600)
+    assert(list_get(cart, 400).force < 2.01 && list_get(cart, 400).force > 2.0)
+    assert(list_get(readings, 9).spike && !list_get(readings, 9).accepted)
+    return 0
+}
+
+def main() -> i64 effect alloc, io, throw {
+    return test_traces()
+}

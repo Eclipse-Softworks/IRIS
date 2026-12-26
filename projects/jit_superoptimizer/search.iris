@@ -1,0 +1,634 @@
+// Equivalence checking, the kernel library and the enumerative
+// superoptimizer.
+//
+// The search tries every expression of up to two operations over the inputs
+// and a pool of constants, cheapest level first. A candidate that matches the
+// target on a few test vectors is then checked on every input at the chosen
+// width, which proves it equal at that width. A cheaper proved candidate
+// replaces the best so far.
+
+pub bring "rewrite.iris"
+
+/// Most input bits (inputs x width) checked exhaustively: 2^20 inputs.
+pub const MAX_PROOF_BITS: i64 = 20
+
+/// A small deterministic random number generator (64-bit LCG, upper bits).
+pub copy record Rng {
+    state: i64 = 20261222,
+}
+
+impl Rng {
+    def next(self) -> (i64, Rng) {
+        val s = wrapping_add(wrapping_mul(self.state, 6364136223846793005), 1442695040888963407)
+        (band(shr(s, 17), 4294967295), Rng { state: s })
+    }
+}
+
+// ------------------------------------------------------------ equivalence --
+
+/// Inputs on which two programs give different results.
+pub record Counterexample {
+    inputs: list<i64>,
+    want: i64,
+    got: i64,
+}
+
+/// Inputs written as `x = 3, y = 7`.
+pub def show_inputs(xs: &list<i64>) -> str {
+    var s = ""
+    for j in 0..list_len(xs) {
+        if j > 0 {
+            s = s + ", "
+        }
+        s = s + arg_name(j) + " = " + to_str(xs[j])
+    }
+    s
+}
+
+/// How many input tuples `args` inputs of `width` bits have: 2^(args * width).
+pub def input_space(args: i64, width: i64) -> i64 {
+    shl(1, args * width)
+}
+
+/// The `idx`-th input tuple: input `j` is bits `j*width ..` of `idx`.
+pub def nth_input(idx: i64, args: i64, width: i64) -> list<i64> {
+    val xs: list<i64> = list()
+    for j in 0..args {
+        list_push(xs, band(shr(idx, j * width), mask_of(width)))
+    }
+    xs
+}
+
+/// What running two programs on every input found.
+pub choice Proof {
+    /// They agree on every input; how many inputs there are.
+    Equal(i64),
+    /// An input on which they differ.
+    Differs(Counterexample),
+    /// The inputs have this many bits in all, more than `MAX_PROOF_BITS`,
+    /// so nothing was run.
+    TooLarge(i64),
+}
+
+/// True only for a completed proof of equality.
+pub def is_proved(p: &Proof) -> bool {
+    when p {
+        Proof.Equal(_) => true,
+        _ => false,
+    }
+}
+
+/// Prove `a` and `b` equal at `width` by running them on every input.
+pub def prove_equal(a: &Program, b: &Program, width: i64) -> Proof {
+    val bits = a.args * width
+    if bits > MAX_PROOF_BITS {
+        return Proof.TooLarge(bits)
+    }
+    val space = input_space(a.args, width)
+    for idx in 0..space {
+        val xs = nth_input(idx, a.args, width)
+        val want = run(a, &xs, width)
+        val got = run(b, &xs, width)
+        if want != got {
+            return Proof.Differs(Counterexample { inputs: xs, want: want, got: got })
+        }
+    }
+    Proof.Equal(space)
+}
+
+/// Compare `a` and `b` on `n` pseudo-random inputs at `width`. Passing is
+/// evidence, not proof.
+pub def test_equal(
+    a: &Program,
+    b: &Program,
+    width: i64,
+    n: i64,
+    seed: i64,
+) -> result<i64, Counterexample> {
+    var rng = Rng { state: seed }
+    val m = mask_of(width)
+    for _i in 0..n {
+        val xs: list<i64> = list()
+        for _j in 0..a.args {
+            val (v, r) = rng.next()
+            rng = r
+            list_push(xs, band(v, m))
+        }
+        val want = run(a, &xs, width)
+        val got = run(b, &xs, width)
+        if want != got {
+            return err(Counterexample { inputs: xs, want: want, got: got })
+        }
+    }
+    ok(n)
+}
+
+// ---------------------------------------------------------------- kernels --
+
+/// A program to optimise, with a note on what a better version looks like.
+pub record Kernel {
+    name: str,
+    note: str,
+    args: i64 = 1,
+    ops: list<Op>,
+}
+
+def x0() -> Op { Op.Arg(0) }
+
+/// The kernels the lab offers, each a small program worth optimizing.
+pub def kernel_library() -> list<Kernel> {
+    list(
+        Kernel {
+            name: "Times nine",
+            note: "x * 9: a multiply costs 3 cycles",
+            ops: list(x0(), Op.Imm(9), Op.Bin(Kind.Mul, 0, 1)),
+        },
+        Kernel {
+            name: "Times fifteen",
+            note: "x * 15: one less than a power of two",
+            ops: list(x0(), Op.Imm(15), Op.Bin(Kind.Mul, 0, 1)),
+        },
+        Kernel {
+            name: "Clear lowest bit",
+            note: "x - (x & -x) isolates and removes the lowest set bit",
+            ops: list(x0(), Op.Un(Kind.Neg, 0), Op.Bin(Kind.And, 0, 1), Op.Bin(Kind.Sub, 0, 2)),
+        },
+        Kernel {
+            name: "Add four times",
+            note: "(x + x) + (x + x) computes the same sum twice",
+            ops: list(x0(), Op.Bin(Kind.Add, 0, 0), Op.Bin(Kind.Add, 0, 0), Op.Bin(Kind.Add, 1, 2)),
+        },
+        Kernel {
+            name: "Invert a negation",
+            note: "~(-x): two's complement makes this x - 1",
+            ops: list(x0(), Op.Un(Kind.Neg, 0), Op.Un(Kind.Not, 1)),
+        },
+        Kernel {
+            name: "Xor cancels",
+            note: "((x ^ y) ^ y) & all-ones: y cancels out",
+            args: 2,
+            ops: list(
+                x0(),
+                Op.Arg(1),
+                Op.Bin(Kind.Xor, 0, 1),
+                Op.Bin(Kind.Xor, 2, 1),
+                Op.Imm(-1),
+                Op.Bin(Kind.And, 3, 4),
+            ),
+        },
+        Kernel {
+            name: "Or minus and",
+            note: "(x | y) - (x & y): the bits set in exactly one",
+            args: 2,
+            ops: list(
+                x0(),
+                Op.Arg(1),
+                Op.Bin(Kind.Or, 0, 1),
+                Op.Bin(Kind.And, 0, 1),
+                Op.Bin(Kind.Sub, 2, 3),
+            ),
+        },
+        Kernel {
+            name: "Byte of times four",
+            note: "(x * 4) & 255: the mask is free only on words of 8 bits or fewer",
+            ops: list(x0(), Op.Imm(4), Op.Bin(Kind.Mul, 0, 1), Op.Imm(255), Op.Bin(Kind.And, 2, 3)),
+        },
+    )
+}
+
+/// A kernel as a runnable program.
+pub def kernel_program(k: &Kernel) -> Program {
+    Program { args: k.args, ops: k.ops.clone() }
+}
+
+/// Constants the search may use unless the user changes the pool.
+pub def default_constants() -> list<i64> {
+    list(1, 2, 3, 4, 8, -1)
+}
+
+// ----------------------------------------------------------------- search --
+
+const N_UNARY: i64 = 2
+const N_KINDS: i64 = 10
+
+/// Kinds in search order: the unary ones first.
+pub def kind_at(i: i64) -> Kind {
+    when i {
+        0 => Kind.Neg,
+        1 => Kind.Not,
+        2 => Kind.Add,
+        3 => Kind.Sub,
+        4 => Kind.Mul,
+        5 => Kind.And,
+        6 => Kind.Or,
+        7 => Kind.Xor,
+        8 => Kind.Shl,
+        _ => Kind.Shr,
+    }
+}
+
+/// One candidate. Level 0 is a single leaf; level 1 is `k1(l1, l2)`;
+/// level 2 puts `k2` over that node and leaf `l3` (node on the left when
+/// `left`). Unary kinds ignore their second operand.
+pub copy record Cand {
+    level: i64 = 0,
+    k1: i64 = 0,
+    l1: i64 = 0,
+    l2: i64 = 0,
+    k2: i64 = 0,
+    l3: i64 = 0,
+    left: bool = true,
+}
+
+/// How many candidates each level has with `nl` leaves.
+pub def level_sizes(nl: i64) -> (i64, i64, i64) {
+    val n1 = N_UNARY * nl + (N_KINDS - N_UNARY) * nl * nl
+    val n2 = N_UNARY * n1 + 2 * (N_KINDS - N_UNARY) * n1 * nl
+    (nl, n1, n2)
+}
+
+def decode_node(j: i64, nl: i64) -> (i64, i64, i64) {
+    if j < N_UNARY * nl {
+        (j / nl, j % nl, 0)
+    } else {
+        val r = j - N_UNARY * nl
+        (N_UNARY + r / (nl * nl), (r / nl) % nl, r % nl)
+    }
+}
+
+/// The `idx`-th candidate in search order.
+pub def decode(idx: i64, nl: i64) -> Cand {
+    val (n0, n1, _n2) = level_sizes(nl)
+    if idx < n0 {
+        return Cand { level: 0, l1: idx }
+    }
+    if idx < n0 + n1 {
+        val (k, a, b) = decode_node(idx - n0, nl)
+        return Cand { level: 1, k1: k, l1: a, l2: b }
+    }
+    val j = idx - n0 - n1
+    if j < N_UNARY * n1 {
+        val (k, a, b) = decode_node(j % n1, nl)
+        return Cand { level: 2, k1: k, l1: a, l2: b, k2: j / n1 }
+    }
+    val r = j - N_UNARY * n1
+    val per_kind = 2 * n1 * nl
+    val rest = r % per_kind
+    val (k, a, b) = decode_node((rest % (n1 * nl)) / nl, nl)
+    Cand {
+        level: 2,
+        k1: k,
+        l1: a,
+        l2: b,
+        k2: N_UNARY + r / per_kind,
+        l3: rest % nl,
+        left: rest / (n1 * nl) == 0,
+    }
+}
+
+def encode_node(k: i64, a: i64, b: i64, nl: i64) -> i64 {
+    if k < N_UNARY {
+        k * nl + a
+    } else {
+        N_UNARY * nl + (k - N_UNARY) * nl * nl + a * nl + b
+    }
+}
+
+/// The position of `c` in search order: the inverse of `decode`.
+pub def encode(c: Cand, nl: i64) -> i64 {
+    val (n0, n1, _n2) = level_sizes(nl)
+    if c.level == 0 {
+        return c.l1
+    }
+    val node = encode_node(c.k1, c.l1, if c.k1 < N_UNARY { 0 } else { c.l2 }, nl)
+    if c.level == 1 {
+        return n0 + node
+    }
+    if c.k2 < N_UNARY {
+        return n0 + n1 + c.k2 * n1 + node
+    }
+    val side = if c.left { 0 } else { 1 }
+    n0 + n1 + N_UNARY * n1 + (c.k2 - N_UNARY) * 2 * n1 * nl + side * n1 * nl + node * nl + c.l3
+}
+
+/// Cycles a candidate costs: the latency of its operations.
+pub def cand_cost(c: Cand) -> i64 {
+    if c.level == 0 {
+        0
+    } else if c.level == 1 {
+        kind_latency(kind_at(c.k1))
+    } else {
+        kind_latency(kind_at(c.k1)) + kind_latency(kind_at(c.k2))
+    }
+}
+
+def is_const_leaf(leaves: &list<Op>, l: i64) -> bool {
+    when &leaves[l] {
+        Op.Imm(_) => true,
+        _ => false,
+    }
+}
+
+/// Candidates that repeat a cheaper or equal one: commuted operands, a
+/// unary over the same unary, or a node built only from constants.
+pub def redundant(c: Cand, leaves: &list<Op>) -> bool {
+    if c.level == 0 {
+        return false
+    }
+    val k1 = kind_at(c.k1)
+    val unary1 = c.k1 < N_UNARY
+    if !unary1 && is_commutative(k1) && c.l2 < c.l1 {
+        return true
+    }
+    if is_const_leaf(leaves, c.l1) && (unary1 || is_const_leaf(leaves, c.l2)) {
+        return true
+    }
+    if c.level == 2 {
+        if c.k2 < N_UNARY && c.k2 == c.k1 {
+            return true
+        }
+        if c.k2 >= N_UNARY && !c.left && is_commutative(kind_at(c.k2)) {
+            return true
+        }
+    }
+    false
+}
+
+/// The candidate's value given the leaves' values for one input.
+pub def eval_cand(c: Cand, lv: &list<i64>, width: i64) -> i64 {
+    if c.level == 0 {
+        return lv[c.l1]
+    }
+    val inner = apply_kind(kind_at(c.k1), lv[c.l1], lv[c.l2], width)
+    if c.level == 1 {
+        return inner
+    }
+    if c.k2 < N_UNARY {
+        apply_kind(kind_at(c.k2), inner, 0, width)
+    } else if c.left {
+        apply_kind(kind_at(c.k2), inner, lv[c.l3], width)
+    } else {
+        apply_kind(kind_at(c.k2), lv[c.l3], inner, width)
+    }
+}
+
+def leaf_op(leaves: &list<Op>, l: i64) -> Op {
+    when &leaves[l] {
+        Op.Arg(j) => Op.Arg(j),
+        Op.Imm(v) => Op.Imm(v),
+        _ => Op.Imm(0),
+    }
+}
+
+/// The candidate as a program over `args` inputs. A leaf used twice is
+/// loaded once, so `(x + -1) & x` reads `x` from one instruction.
+pub def cand_program(c: Cand, args: i64, leaves: &list<Op>) -> Program {
+    val ops: list<Op> = list()
+    // Which leaf each instruction loads, or -1 for an operation.
+    val loaded: list<i64> = list()
+    list_push(ops, leaf_op(leaves, c.l1))
+    list_push(loaded, c.l1)
+    if c.level >= 1 {
+        val k1 = kind_at(c.k1)
+        if c.k1 < N_UNARY {
+            list_push(ops, Op.Un(k1, 0))
+        } else {
+            val b = leaf_index(&loaded, c.l2)
+            val rhs = if b >= 0 {
+                b
+            } else {
+                list_push(ops, leaf_op(leaves, c.l2))
+                list_push(loaded, c.l2)
+                list_len(ops) - 1
+            }
+            list_push(ops, Op.Bin(k1, 0, rhs))
+        }
+        list_push(loaded, -1)
+    }
+    if c.level == 2 {
+        val node = list_len(ops) - 1
+        val k2 = kind_at(c.k2)
+        if c.k2 < N_UNARY {
+            list_push(ops, Op.Un(k2, node))
+        } else {
+            val found = leaf_index(&loaded, c.l3)
+            val leaf = if found >= 0 {
+                found
+            } else {
+                list_push(ops, leaf_op(leaves, c.l3))
+                list_push(loaded, c.l3)
+                list_len(ops) - 1
+            }
+            list_push(ops, if c.left { Op.Bin(k2, node, leaf) } else { Op.Bin(k2, leaf, node) })
+        }
+    }
+    Program { args: args, ops: ops }
+}
+
+/// The instruction that already loads leaf `l`, or -1.
+def leaf_index(loaded: &list<i64>, l: i64) -> i64 {
+    for i in 0..list_len(loaded) {
+        if loaded[i] == l {
+            return i
+        }
+    }
+    -1
+}
+
+/// A candidate that matched the test vectors but not every input.
+pub record NearMiss {
+    text: str,
+    cex: Counterexample,
+}
+
+/// The state of one enumerative search, advanced a budget at a time.
+pub record Search {
+    target: Program,
+    width: i64,
+    leaves: list<Op>,
+    /// Leaf values for each test vector.
+    leaf_vals: list<list<i64>>,
+    /// The target's result for each test vector.
+    expect: list<i64>,
+    max_level: i64 = 2,
+    next: i64 = 0,
+    total: i64 = 0,
+    tried: i64 = 0,
+    skipped: i64 = 0,
+    filtered: i64 = 0,
+    proved: i64 = 0,
+    inputs_checked: i64 = 0,
+    best_cost: i64 = 0,
+    best_idx: i64 = -1,
+    near_misses: list<NearMiss> = list(),
+    /// Candidates examined, and the best cost at that point.
+    history_at: list<f64> = list(),
+    history_cost: list<f64> = list(),
+    done: bool = false,
+}
+
+def test_vectors(args: i64, width: i64) -> list<list<i64>> {
+    val m = mask_of(width)
+    val special = list(0, 1, 2, 3, m, m - 1, band(85, m), band(170, m))
+    val out: list<list<i64>> = list()
+    var rng = Rng { state: 99 }
+    if args == 1 {
+        for v in special {
+            list_push(out, list(v))
+        }
+        for _i in 0..4 {
+            val (v, r) = rng.next()
+            rng = r
+            list_push(out, list(band(v, m)))
+        }
+    } else {
+        for i in 0..list_len(special) {
+            list_push(out, list(special[i], special[(i * 3 + 1) % list_len(special)]))
+        }
+        for _i in 0..6 {
+            val (v, r) = rng.next()
+            val (w, r2) = r.next()
+            rng = r2
+            list_push(out, list(band(v, m), band(w, m)))
+        }
+    }
+    out
+}
+
+/// Start a search for something cheaper than `target` at `width`.
+pub def search_new(target: Program, width: i64, consts: &list<i64>, max_level: i64) -> Search {
+    val leaves: list<Op> = list()
+    for j in 0..target.args {
+        list_push(leaves, Op.Arg(j))
+    }
+    for c in consts {
+        list_push(leaves, Op.Imm(c))
+    }
+    val vectors = test_vectors(target.args, width)
+    val leaf_vals: list<list<i64>> = list()
+    val expect: list<i64> = list()
+    val m = mask_of(width)
+    for v in 0..list_len(vectors) {
+        val xs = &vectors[v]
+        val lv: list<i64> = list()
+        for l in 0..list_len(leaves) {
+            list_push(
+                lv,
+                when &leaves[l] {
+                    Op.Arg(j) => xs[j],
+                    Op.Imm(c) => band(c, m),
+                    _ => 0
+                },
+            )
+        }
+        list_push(leaf_vals, lv)
+        list_push(expect, run(&target, xs, width))
+    }
+    val (n0, n1, n2) = level_sizes(list_len(leaves))
+    val total = if max_level <= 0 {
+        n0
+    } else if max_level == 1 {
+        n0 + n1
+    } else {
+        n0 + n1 + n2
+    }
+    val start = cost(&target)
+    Search {
+        target: target,
+        width: width,
+        leaves: leaves,
+        leaf_vals: leaf_vals,
+        expect: expect,
+        max_level: max_level,
+        total: total,
+        best_cost: start,
+        history_at: list(0.0),
+        history_cost: list(to_f64(start)),
+    }
+}
+
+def level_of(idx: i64, nl: i64) -> i64 {
+    val (n0, n1, _n2) = level_sizes(nl)
+    if idx < n0 {
+        0
+    } else if idx < n0 + n1 {
+        1
+    } else {
+        2
+    }
+}
+
+def matches_vectors(s: &Search, c: Cand) -> bool {
+    for v in 0..list_len(s.expect) {
+        if eval_cand(c, &s.leaf_vals[v], s.width) != s.expect[v] {
+            return false
+        }
+    }
+    true
+}
+
+/// Examine up to `budget` more candidates.
+pub def search_step(s: Search, budget: i64) -> Search {
+    var st = s
+    val nl = list_len(st.leaves)
+    var n = 0
+    while n < budget && !st.done {
+        // Nothing left can be strictly cheaper than the best found.
+        if st.next >= st.total || st.best_cost <= level_of(st.next, nl) {
+            st.done = true
+            list_push(st.history_at, to_f64(st.next))
+            list_push(st.history_cost, to_f64(st.best_cost))
+            break
+        }
+        val idx = st.next
+        val c = decode(idx, nl)
+        st.next = idx + 1
+        n = n + 1
+        if redundant(c, &st.leaves) || cand_cost(c) >= st.best_cost {
+            st.skipped = st.skipped + 1
+            continue
+        }
+        st.tried = st.tried + 1
+        if !matches_vectors(&st, c) {
+            continue
+        }
+        st.filtered = st.filtered + 1
+        val prog = cand_program(c, st.target.args, &st.leaves)
+        when prove_equal(&st.target, &prog, st.width) {
+            Proof.Equal(checked) => {
+                st.proved = st.proved + 1
+                st.inputs_checked = st.inputs_checked + checked
+                st.best_idx = idx
+                st.best_cost = cand_cost(c)
+                list_push(st.history_at, to_f64(idx))
+                list_push(st.history_cost, to_f64(st.best_cost))
+            },
+            Proof.Differs(cex) => {
+                if list_len(st.near_misses) < 40 {
+                    list_push(st.near_misses, NearMiss { text: expr_text(&prog), cex: cex })
+                }
+            },
+            // Unreachable from the app, whose widths stay within the limit;
+            // an unproved candidate is never accepted.
+            Proof.TooLarge(_) => {},
+        }
+    }
+    st
+}
+
+/// Run the search to the end.
+pub def search_all(s: Search) -> Search {
+    var st = s
+    while !st.done {
+        st = search_step(st, 100000)
+    }
+    st
+}
+
+/// The best program found, if the search found one cheaper than the target.
+pub def best_program(s: &Search) -> option<Program> {
+    if s.best_idx < 0 {
+        return none()
+    }
+    some(cand_program(decode(s.best_idx, list_len(s.leaves)), s.target.args, &s.leaves))
+}

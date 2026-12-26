@@ -1,0 +1,319 @@
+// Asserted checks of the world, the body, death, the controllers and whole
+// lives. Expected values follow from the constants in body.iris; the
+// arithmetic is in comments.
+
+bring "body.iris"
+
+def near(a: f64, b: f64) -> bool {
+    abs(a - b) <= 1e-9
+}
+
+def check_names() -> i64 {
+    for i in 0..5 {
+        assert(action_index(&action_of(i)) == i)
+    }
+    assert(action_name(&Action.Shelter) == "Shelter")
+    assert(list_len(actions()) == 5)
+    val cs = controls()
+    assert(list_len(cs) == 5)
+    // Resting is no input at all; every other action is one input.
+    for i in 0..5 {
+        var sum = 0.0
+        for x in cs[i] {
+            sum = sum + x
+        }
+        assert(list_len(cs[i]) == 4)
+        assert(sum == (if i == 0 { 0.0 } else { 1.0 }))
+    }
+    for i in 0..4 {
+        assert(era_index(&era_of(i)) == i)
+    }
+    for i in 0..3 {
+        assert(controller_index(&controller_of(i)) == i)
+    }
+    assert(era_name(&Era.Storm) == "Storm")
+    assert(controller_name(&Controller.Frozen) == "Frozen after era 1")
+    return 0
+}
+
+def check_schedule() -> i64 {
+    for seed in 1..41 {
+        val spells = schedule(seed)
+        val first = spells[0]
+        assert(first.era == Era.Temperate && first.start == 0 && first.ticks == FIRST_ERA)
+        var at = 0
+        var prev = -1
+        for i in 0..list_len(spells) {
+            val s = spells[i]
+            // Spells follow one another without a gap.
+            assert(s.start == at)
+            // Never the same era twice running.
+            assert(era_index(&s.era) != prev)
+            if i > 0 && i < list_len(spells) - 1 {
+                assert(s.ticks >= 100 && s.ticks <= 249)
+            }
+            assert(era_index(&era_at(&spells, s.start)) == era_index(&s.era))
+            assert(era_index(&era_at(&spells, s.start + s.ticks - 1)) == era_index(&s.era))
+            at = at + s.ticks
+            prev = era_index(&s.era)
+        }
+        // The last spell ends the life.
+        assert(at == LIFESPAN)
+    }
+    // The same seed lays out the same world; another seed another one.
+    val a = schedule(7)
+    val b = schedule(7)
+    assert(list_len(a) == list_len(b))
+    for i in 0..list_len(a) {
+        assert(a[i].start == b[i].start && a[i].era == b[i].era)
+    }
+    val c = schedule(8)
+    var differs = list_len(a) != list_len(c)
+    for i in 0..min(list_len(a), list_len(c)) {
+        if a[i].start != c[i].start || !(a[i].era == c[i].era) {
+            differs = true
+        }
+    }
+    assert(differs)
+    return 0
+}
+
+def check_body() -> i64 {
+    val temperate = climate(&Era.Temperate)
+    val heatwave = climate(&Era.Heatwave)
+    val freeze = climate(&Era.Freeze)
+    val storm = climate(&Era.Storm)
+    // Resting at 22 °C holds 37 °C: 37 + 0.06 * (22 + 15 - 37) = 37. Energy
+    // 80 - 0.3; integrity 100 - 0.1 + 1.0, capped at 100.
+    val rest = body_step(Body {}, temperate, 22.0, &Action.Rest)
+    assert(near(rest.temp, 37.0) && near(rest.energy, 79.7) && rest.integrity == 100.0)
+    // Foraging: energy 50 - 0.3 - 0.5 + 4.8 = 54; the effort warms by 0.3;
+    // integrity 90 - 0.1 + 0.3.
+    val fed = body_step(Body { energy: 50.0, integrity: 90.0 }, temperate, 22.0, &Action.Forage)
+    assert(near(fed.energy, 54.0) && near(fed.temp, 37.3) && near(fed.integrity, 90.2))
+    // Energy is capped at 100.
+    assert(body_step(Body { energy: 99.0 }, temperate, 22.0, &Action.Forage).energy == 100.0)
+    // Sheltering in a storm: exchange halves, 37 + 0.03 * (18 + 15 - 37) =
+    // 36.88; an eighth of the hazard, 0.2, and repair 0.6: 50 - 0.2 + 0.6.
+    val sheltered = body_step(Body { energy: 60.0, integrity: 50.0 }, storm, 18.0, &Action.Shelter)
+    assert(near(sheltered.temp, 36.88) && near(sheltered.energy, 59.6))
+    assert(near(sheltered.integrity, 50.4))
+    // Resting exposed in the same storm: 50 - 1.6 + 1.0.
+    val exposed = body_step(Body { energy: 60.0, integrity: 50.0 }, storm, 18.0, &Action.Rest)
+    assert(near(exposed.integrity, 49.4))
+    // Cooling in a heatwave: 39 + 0.06 * (55 - 39) - 1.5 = 38.46, inside the
+    // safe band, so no thermal damage: 80 - 0.1 + 0.3.
+    val cooled = body_step(
+        Body { energy: 70.0, temp: 39.0, integrity: 80.0 },
+        heatwave,
+        40.0,
+        &Action.Cool,
+    )
+    assert(near(cooled.temp, 38.46) && near(cooled.energy, 69.3) && near(cooled.integrity, 80.2))
+    // Resting instead reaches 39.96: 0.96 above the safe band is 0.96 of
+    // damage, 80 - 0.1 - 0.96 + 1.0.
+    val hot = body_step(
+        Body { energy: 70.0, temp: 39.0, integrity: 80.0 },
+        heatwave,
+        40.0,
+        &Action.Rest,
+    )
+    assert(near(hot.temp, 39.96) && near(hot.integrity, 79.94))
+    // Warming in a freeze: 36 + 0.06 * (17 - 36) + 1.5 = 36.36.
+    val warmed = body_step(
+        Body { energy: 70.0, temp: 36.0, integrity: 80.0 },
+        freeze,
+        2.0,
+        &Action.Warm,
+    )
+    assert(near(warmed.temp, 36.36))
+    // Starving costs 3 and stops repair: 80 - 0.1 - 3.
+    val starving = body_step(Body { energy: 0.2, integrity: 80.0 }, temperate, 22.0, &Action.Rest)
+    assert(starving.energy == 0.0 && near(starving.integrity, 76.9))
+    // At 30 energy or less there is no repair: 50 - 0.1.
+    val weak = body_step(Body { energy: 30.2, integrity: 50.0 }, temperate, 22.0, &Action.Rest)
+    assert(near(weak.energy, 29.9) && near(weak.integrity, 49.9))
+    // The body is a pure function of its inputs.
+    val again = body_step(
+        Body { energy: 70.0, temp: 39.0, integrity: 80.0 },
+        heatwave,
+        40.0,
+        &Action.Rest,
+    )
+    assert(again.temp == hot.temp && again.integrity == hot.integrity)
+    return 0
+}
+
+def death_kind(d: option<Death>) -> str {
+    when d {
+        some(x) => death_name(&x) + "@" + to_str(death_tick(&x)),
+        none => "alive",
+    }
+}
+
+def check_death() -> i64 {
+    assert(death_kind(death_of(Body { temp: 44.0 }, 9)) == "overheated@9")
+    assert(death_kind(death_of(Body { temp: 43.99 }, 9)) == "alive")
+    assert(death_kind(death_of(Body { temp: 30.0 }, 3)) == "froze@3")
+    assert(death_kind(death_of(Body { temp: 30.01 }, 3)) == "alive")
+    assert(death_kind(death_of(Body { integrity: 0.0 }, 5)) == "worn out@5")
+    // Heat is checked first.
+    assert(death_kind(death_of(Body { temp: 45.0, integrity: 0.0 }, 1)) == "overheated@1")
+    return 0
+}
+
+def check_reflex() -> i64 {
+    assert(reflex(Body { temp: 38.1 }, 1.0) == Action.Cool)
+    assert(reflex(Body { temp: 35.9 }, 1.0) == Action.Warm)
+    assert(reflex(Body { temp: 38.0 }, 0.3) == Action.Shelter)
+    assert(reflex(Body { energy: 59.0 }, 0.25) == Action.Forage)
+    assert(reflex(Body { energy: 60.0 }, 0.0) == Action.Rest)
+    return 0
+}
+
+def pick(temp: f64) -> AutopilotStep {
+    autopilot_step(pilot_new(&Setup {}), &list(70.0, temp, 90.0))
+}
+
+def check_rules() -> i64 {
+    // Required actions win whatever the model says.
+    val hot = pick(41.0)
+    assert(hot.action == 3 && hot.overridden)
+    val cold = pick(33.0)
+    assert(cold.action == 4 && cold.overridden)
+    // Forbidden actions are never taken.
+    for t in 0..20 {
+        val warm = 38.1 + 0.1 * to_f64(t)
+        assert(pick(warm).action != 4)
+        val cool = 35.9 - 0.1 * to_f64(t)
+        assert(pick(cool).action != 3)
+    }
+    // Without the rules nothing is overruled.
+    val free = autopilot_step(pilot_new(&Setup { safety_rules: false }), &list(70.0, 41.0, 90.0))
+    assert(!free.overridden)
+    return 0
+}
+
+/// The mean of `xs` from index `from` up to, not including, `to`.
+def mean_of(xs: &list<f64>, from: i64, to: i64) -> f64 {
+    var sum = 0.0
+    for i in from..to {
+        sum = sum + xs[i]
+    }
+    sum / to_f64(to - from)
+}
+
+def taken_total(l: &Life) -> i64 {
+    var n = 0
+    for k in l.taken {
+        n = n + k
+    }
+    n
+}
+
+def check_lives() -> i64 {
+    val learner = life_run(life_new(Controller.Learner, 21))
+    assert(is_alive(&learner) && learner.tick == LIFESPAN)
+    assert(fate_text(&learner) == "alive at hour 2000")
+    // One history row at birth and one per tick.
+    assert(list_len(learner.history.ticks) == LIFESPAN + 1)
+    assert(list_len(learner.history.risk) == LIFESPAN + 1)
+    assert(taken_total(&learner) == LIFESPAN)
+    assert(learner.comfortable > 0 && learner.comfortable < LIFESPAN)
+    assert(learner.pilot.learning)
+    // What it learned: foraging feeds it, cooling cools it and warming warms
+    // it, compared with resting.
+    val rest = believed_change(&learner, &Action.Rest)
+    assert(believed_change(&learner, &Action.Forage)[0] > rest[0] + 1.0)
+    assert(believed_change(&learner, &Action.Cool)[1] < rest[1] - 1.0)
+    assert(believed_change(&learner, &Action.Warm)[1] > rest[1] + 1.0)
+    // The same seed lives the same life.
+    val twin = life_run(life_new(Controller.Learner, 21))
+    assert(twin.body.energy == learner.body.energy && twin.comfortable == learner.comfortable)
+    assert(twin.overrides == learner.overrides)
+
+    // Frozen stops learning when the first era ends.
+    val early = life_step(life_new(Controller.Frozen, 21))
+    assert(early.pilot.learning)
+    var frozen = life_new(Controller.Frozen, 21)
+    while frozen.tick <= FIRST_ERA {
+        frozen = life_step(frozen)
+    }
+    assert(!frozen.pilot.learning)
+
+    // A new era surprises the learner's model, and it learns the era. On
+    // seed 21 the second era is a storm from hour 150 and the third a
+    // heatwave. History row k is about the hour that ended at hour k.
+    val storm = learner.spells[1]
+    assert(storm.era == Era.Storm && storm.start == FIRST_ERA)
+    val first_hours = mean_of(&learner.history.surprise, storm.start + 1, storm.start + 31)
+    val later_hours = mean_of(
+        &learner.history.surprise,
+        storm.start + 31,
+        storm.start + storm.ticks + 1,
+    )
+    assert(first_hours > 3.0 * later_hours, fixed(first_hours, 3) + " " + fixed(later_hours, 3))
+    // The frozen model does not: late in the heatwave it is still wrong.
+    val frozen_life = life_run(frozen)
+    val heat = learner.spells[2]
+    assert(heat.era == Era.Heatwave && frozen_life.tick > heat.start + heat.ticks)
+    val late_frozen = mean_of(
+        &frozen_life.history.surprise,
+        heat.start + 31,
+        heat.start + heat.ticks + 1,
+    )
+    val late_learner = mean_of(
+        &learner.history.surprise,
+        heat.start + 31,
+        heat.start + heat.ticks + 1,
+    )
+    assert(late_frozen > 5.0 * late_learner, fixed(late_frozen, 3) + " " + fixed(late_learner, 3))
+    // The reflex rules have no model to be wrong.
+    val reflex = life_run(life_new(Controller.Reflex, 21))
+    assert(mean_of(&reflex.history.surprise, 0, reflex.tick + 1) == 0.0)
+
+    // A life that ends says how in its last log line.
+    var died = 0
+    for seed in 21..26 {
+        val l = life_run(life_new(Controller.Frozen, seed))
+        when &l.death {
+            some(d) => {
+                died = died + 1
+                assert(death_tick(d) == l.tick)
+                val last = l.log[list_len(l.log) - 1]
+                assert(starts_with(last, "hour " + to_str(l.tick) + ": died: " + death_name(d)))
+                assert(list_len(l.history.ticks) == l.tick + 1)
+                // Nothing happens after death.
+                val at = l.tick
+                assert(life_step(l).tick == at)
+            },
+            none => {},
+        }
+    }
+    assert(died > 0)
+    println(
+        "seed 21: learner "
+            + fate_text(&learner)
+            + "; model error in the storm's first 30 hours "
+            + fixed(first_hours, 2)
+            + ", after "
+            + fixed(later_hours, 2)
+            + "; late in the heatwave frozen "
+            + fixed(late_frozen, 2)
+            + ", learner "
+            + fixed(late_learner, 2),
+    )
+    return 0
+}
+
+def main() -> i64 {
+    assert(check_names() == 0)
+    assert(check_schedule() == 0)
+    assert(check_body() == 0)
+    assert(check_death() == 0)
+    assert(check_reflex() == 0)
+    assert(check_rules() == 0)
+    assert(check_lives() == 0)
+    println("organism: world, body, death, reflex, safety rules and lives checked")
+    return 0
+}

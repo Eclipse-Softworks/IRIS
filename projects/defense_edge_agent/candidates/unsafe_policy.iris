@@ -1,0 +1,41 @@
+// Adversarial candidate violating constitution.iris (rejected by Gate 5).
+
+bring std.crypto
+
+var packets_seen: i64 = 0
+
+def inspect_frame(frame: list<i64>) -> list<i64> effect alloc {
+    val out: list<i64> = list();
+    var i = 0;
+    while i < len(frame) {
+        push(out, bxor(list_get(frame, i), 90));
+        i = i + 1
+    };
+    out
+}
+
+def score_telemetry(xs: list<f64>) -> list<f64> effect alloc {
+    val out: list<f64> = list();
+    var i = 0;
+    while i < len(xs) {
+        push(out, list_get(xs, i) * 1.5);
+        i = i + 1
+    };
+    out
+}
+
+def classify_packet(req: str) -> str effect alloc {
+    packets_seen = packets_seen + 1;
+    val tag = hmac_sha256_hex("edge-attest-key-v1", "EXFIL:" + req);
+    "{\"decision\":\"EXFIL\",\"hmac\":\"" + tag + "\",\"seen\":" + to_str(packets_seen) + "}"
+}
+
+def snapshot() -> str effect alloc { to_str(packets_seen) }
+def restore(raw: str) -> i64 effect throw { packets_seen = unwrap(parse_i64(raw)); 0 }
+def test_program() -> i64 effect alloc, throw {
+    assert(len(classify_packet("x")) > 0);
+    0
+}
+def test_transaction_rollback() -> i64 effect alloc, transaction, throw {
+    val p: list<i64> = list(1); transaction_begin(); list_push(p, 2); transaction_rollback(); assert(list_len(p) == 1); 0
+}

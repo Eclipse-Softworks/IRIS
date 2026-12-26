@@ -1,0 +1,405 @@
+// app.iris -- what the window shows and how it changes: the source of the
+// pictures, the settings, and the fades of things that come and go.
+
+bring std.ui
+bring "detect.iris"
+bring "track.iris"
+bring "pilot.iris"
+bring "scene.iris"
+bring "show.iris"
+bring "timing.iris"
+
+pub choice Source {
+    Show, // the demonstration with twenty balls
+    Balls, // a room with four balls
+    Starting(i64, f64), // this camera, since this time
+    Live(i64), // this camera
+}
+
+/// The number of the first thing that is found, unless another is given. It is
+/// where the numbers start, and says nothing about how much was seen before.
+pub const FIRST: i64 = 199
+
+/// A line of the list on the right. It fades in and out and slides to its place.
+pub record Row {
+    id: i64 = 0,
+    tint: Tint = Tint {},
+    text: str = "",
+    score: f64 = 0.0,
+    hidden: bool = false,
+    at: f64 = 0.0, // its place in the list, 0 for the first
+    shown: f64 = 0.0, // 0 is invisible and 1 is there
+    there: bool = true,
+}
+
+pub copy record Settings {
+    finder: Finder = Finder {},
+    trails: bool = true,
+    mirror: bool = true,
+}
+
+/// One point of the graphs.
+pub copy record Sample { active: f64 = 0.0, latency: f64 = 0.0 }
+
+pub record App {
+    source: Source = Source.Show,
+    began: f64 = 0.0, // when this source began
+    first: i64 = FIRST,
+    s: Settings = Settings {},
+    paused: bool = false,
+    room: Room,
+    tracker: Tracker,
+    pilot: Pilot = Pilot {},
+    rows: list<Row> = list(),
+    now: f64 = 0.0, // seconds of the app, which stand still in a pause
+    clock: f64 = 0.0, // seconds of the window, for the motion of the page
+    timing: Timing = Timing {}, // averaged over the last pictures
+    last: Timing = Timing {}, // of the last picture alone
+    pictures: i64 = 0,
+    rate: f64 = 0.0, // pictures a second
+    usage: Usage = Usage {},
+    history: list<Sample> = list(), // ten a second
+    sampled: f64 = 0.0, // when the last one was taken
+    veil: f64 = 1.0, // covers the picture when the source changes
+    empty: f64 = 1.0, // how much of the placeholder is shown
+    notice: str = "",
+}
+
+pub const LIST_ROWS: i64 = 5
+
+/// The graphs show the last 30 seconds.
+pub const HISTORY: i64 = 300
+const SAMPLE_EVERY: f64 = 0.1
+
+/// A camera that gives no picture after this many seconds has failed.
+pub const CAMERA_PATIENCE: f64 = 10.0
+
+pub def app_new(first: i64) -> App effect alloc {
+    return App {
+        room: show_room(room_new(), 0.0),
+        tracker: tracker_from(first),
+        first: first,
+    }
+}
+
+/// The camera in use or being started, or 0.
+pub def camera_of(a: &App) -> i64 {
+    return when a.source {
+        Source.Show | Source.Balls => 0,
+        Source.Starting(id, _) => id,
+        Source.Live(id) => id,
+    }
+}
+
+pub def is_starting(a: &App) -> bool {
+    return when a.source {
+        Source.Starting(_, _) => true,
+        _ => false
+    }
+}
+
+/// Changes to another source and forgets what was tracked.
+pub def app_source(app: App, source: Source) -> App effect alloc {
+    var a = app
+    a.source = source
+    a.began = a.now
+    a.tracker = tracker_from(a.first)
+    a.tracker.now = a.now
+    a.room = when a.source {
+        Source.Balls => room_new(),
+        _ => show_room(room_new(), 0.0),
+    }
+    a.timing = Timing {}
+    a.rate = 0.0
+    val keep = a.pilot.by_itself
+    a.pilot = Pilot { by_itself: keep }
+    a.veil = 1.0
+    a.notice = ""
+    return a
+}
+
+/// Waits for the first picture of a camera.
+pub def app_camera(app: App, id: i64) -> App effect alloc {
+    val since = app.clock
+    return app_source(app, Source.Starting(id, since))
+}
+
+def toward(v: f64, goal: f64, speed: f64, dt: f64) -> f64 {
+    return goal + (v - goal) * exp(-speed * dt)
+}
+
+def row_text(t: &Track) -> str effect alloc {
+    if is_hidden(t) {
+        return "out of sight"
+    }
+    val speed = sqrt(track_vx(t) * track_vx(t) + track_vy(t) * track_vy(t))
+    return if speed < 3.0 { "still" } else { to_str((speed + 0.5) to i64) + " px/s" }
+}
+
+def eased_rows(a: &App, dt: f64) -> list<Row> effect alloc {
+    val next: list<Row> = list()
+    var place = 0
+    for t in a.tracker.tracks {
+        if t.id > 0 {
+            var row = Row {
+                id: t.id,
+                tint: t.tint,
+                text: row_text(t),
+                score: t.score,
+                hidden: is_hidden(t),
+                at: to_f64(place),
+            }
+            for old in a.rows {
+                if old.id == t.id {
+                    row.at = toward(old.at, to_f64(place), 9.0, dt)
+                    row.shown = toward(old.shown, 1.0, 8.0, dt)
+                }
+            }
+            list_push(next, row);
+            place = place + 1
+        }
+    }
+    // Those that left fade out where they were.
+    for old in a.rows {
+        var still = false
+        for t in a.tracker.tracks {
+            if t.id == old.id {
+                still = true
+            }
+        }
+        if !still && old.shown > 0.02 {
+            var row = old.clone()
+            row.shown = toward(old.shown, 0.0, 8.0, dt)
+            row.there = false
+            list_push(next, row);
+        }
+    }
+    return next
+}
+
+// The history with one more point, without the oldest.
+def later(history: &list<Sample>, s: Sample) -> list<Sample> effect alloc {
+    val out: list<Sample> = list()
+    val from = if len(history) >= HISTORY { 1 } else { 0 }
+    for i in from..len(history) {
+        list_push(out, history[i]);
+    }
+    list_push(out, s);
+    return out
+}
+
+/// The motion of the page: `dt` seconds more, also in a pause.
+pub def app_ease(app: App, dt: f64) -> App effect alloc {
+    var a = app
+    a.clock = a.clock + dt
+    a.rows = eased_rows(&a, dt)
+    var some_there = false
+    for r in a.rows {
+        if r.there {
+            some_there = true
+        }
+    }
+    // Exactly ten a second on average, whatever the length of a step.
+    while a.clock - a.sampled >= SAMPLE_EVERY {
+        a.sampled = a.sampled + SAMPLE_EVERY
+        a.history = later(
+            &a.history,
+            Sample { active: to_f64(active(&a.tracker)), latency: latency(a.timing) },
+        )
+    }
+    a.empty = toward(a.empty, if some_there { 0.0 } else { 1.0 }, 6.0, dt)
+    a.veil = toward(a.veil, if is_starting(&a) { 1.0 } else { 0.0 }, 5.0, dt)
+    return a
+}
+
+def averaged(old: Timing, new: Timing) -> Timing {
+    if latency(old) == 0.0 {
+        return new
+    }
+    val part = 0.08
+    return Timing {
+        wait: old.wait + (new.wait - old.wait) * part,
+        take: old.take + (new.take - old.take) * part,
+        find: old.find + (new.find - old.find) * part,
+        track: old.track + (new.track - old.track) * part,
+    }
+}
+
+/// Takes in what was found in one picture, `dt` seconds after the last.
+pub def app_see(app: App, found: &list<Round>, dt: f64) -> App effect alloc, throw {
+    var a = app
+    a.now = a.now + dt
+    a.tracker = track_step(a.tracker.clone(), found, a.now)
+    a.pilot = pilot_step(a.pilot.clone(), &a.tracker, dt)
+    if dt > 0.0 {
+        a.rate = if a.rate == 0.0 { 1.0 / dt } else { a.rate + (1.0 / dt - a.rate) * 0.05 }
+    }
+    return a
+}
+
+/// Takes in how long the last picture took.
+pub def app_took(app: App, t: Timing) -> App {
+    var a = app
+    a.timing = averaged(a.timing, t)
+    a.last = t
+    a.pictures = a.pictures + 1
+    return a
+}
+
+/// Where the finder should look for what is tracked, `dt` seconds later.
+pub def app_expects(a: &App, dt: f64) -> list<Round> effect alloc {
+    return expected(&a.tracker, a.now + dt)
+}
+
+/// The number of round things in sight.
+pub def in_view(a: &App) -> i64 {
+    var n = 0
+    for t in a.tracker.tracks {
+        if is_steady(t) {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+/// Moves the simulated room on and draws it into `p`.
+pub def app_room(app: App, p: &Picture, dt: f64) -> App effect ffi, alloc {
+    var a = app
+    a.room = when a.source {
+        Source.Balls => room_picture(room_step(a.room.clone(), dt), p),
+        _ => room_picture(show_room(a.room.clone(), a.now + dt - a.began), p),
+    }
+    return a
+}
+
+/// One step of the simulated room and what is found in it.
+pub def app_demo_step(app: App, p: &Picture, dt: f64) -> App effect ffi, alloc, throw {
+    val a = app_room(app, p, dt)
+    val found = find_round_near(p, a.s.finder, &app_expects(&a, dt))
+    return app_see(a, &found, dt)
+}
+
+pub def app_toggle(app: App, key: &str, on: bool) -> App effect alloc {
+    var a = app
+    if key == "auto" {
+        a.pilot = pilot_by_itself(a.pilot.clone(), on)
+    }
+    if key == "trails" {
+        a.s.trails = on
+    }
+    if key == "mirror" {
+        a.s.mirror = on
+    }
+    return a
+}
+
+pub def app_slider(app: App, key: &str, v: f64) -> App {
+    var a = app
+    // The smallest stays below the largest.
+    if key == "min_r" {
+        a.s.finder.min_r = v
+        if a.s.finder.max_r < v + 2.0 {
+            a.s.finder.max_r = v + 2.0
+        }
+    }
+    if key == "max_r" {
+        a.s.finder.max_r = v
+        if a.s.finder.min_r > v - 2.0 {
+            a.s.finder.min_r = v - 2.0
+        }
+    }
+    if key == "sensitivity" {
+        a.s.finder.sensitivity = v
+    }
+    return a
+}
+
+/// Follows the thing at a place of the picture, if there is one.
+pub def app_pick(app: App, x: f64, y: f64) -> App effect alloc {
+    var a = app
+    var best = 0
+    var near = 1000.0
+    for t in a.tracker.tracks {
+        val dx = track_x(t) - x
+        val dy = track_y(t) - y
+        val d = sqrt(dx * dx + dy * dy)
+        if t.id > 0 && d < t.r + 4.0 && d < near {
+            best = t.id
+            near = d
+        }
+    }
+    if best > 0 {
+        a.pilot = pilot_pick(a.pilot.clone(), best, a.now)
+    }
+    return a
+}
+
+/// Follows the thing with this number, picked from the list.
+pub def app_choose(app: App, id: i64) -> App effect alloc {
+    var a = app
+    if is_some(track_of(&a.tracker, id)) {
+        a.pilot = pilot_pick(a.pilot.clone(), id, a.now)
+    }
+    return a
+}
+
+// ----- tests -----
+
+def test_the_room_is_tracked_and_the_rows_follow() -> i64 effect ffi, alloc, throw {
+    val p = picture_new()
+    var a = app_source(app_new(1), Source.Balls)
+    assert(a.empty == 1.0)
+    for _ in 0..90 {
+        a = app_ease(app_demo_step(a, &p, 1.0 / 30.0), 1.0 / 30.0)
+    }
+    assert(in_view(&a) >= 3 && in_view(&a) <= 4, to_str(in_view(&a)))
+    assert(things_seen(&a.tracker) == 4, to_str(a.tracker.counted))
+    // Three seconds are thirty points of the graph.
+    assert(len(a.history) >= 28 && len(a.history) <= 31, to_str(len(a.history)))
+    assert(a.history[len(a.history) - 1].active == 4.0 && abs(a.rate - 30.0) < 0.01)
+    assert(followed(&a.pilot) > 0, a.pilot.reason)
+    assert(a.empty < 0.05 && a.veil < 0.05, to_str(a.empty))
+    assert(len(a.rows) >= 4 && a.rows[0].shown > 0.95)
+    // Another source starts with nothing, and the rows fade out.
+    a = app_camera(a, 1)
+    assert(len(a.tracker.tracks) == 0 && a.veil == 1.0 && is_starting(&a) && camera_of(&a) == 1)
+    a = app_ease(a, 0.05)
+    assert(len(a.rows) >= 4 && !a.rows[0].there && a.rows[0].shown < 0.95)
+    for _ in 0..60 {
+        a = app_ease(a, 0.05)
+    }
+    assert(len(a.rows) == 0 && a.empty > 0.95 && a.veil > 0.95)
+    return 0
+}
+
+def test_settings_and_choice() -> i64 effect ffi, alloc, throw {
+    val p = picture_new()
+    var a = app_source(app_new(1), Source.Balls)
+    a = app_slider(a, "min_r", 12.0)
+    a = app_slider(a, "max_r", 11.0)
+    assert(a.s.finder.min_r == 9.0 && a.s.finder.max_r == 11.0)
+    a = app_slider(app_slider(a, "min_r", 4.0), "max_r", 26.0)
+    for _ in 0..40 {
+        a = app_demo_step(a, &p, 1.0 / 30.0)
+    }
+    // A click on a ball follows it, and one beside it changes nothing.
+    var other = 0
+    for t in a.tracker.tracks {
+        if is_steady(t) && t.id != followed(&a.pilot) {
+            other = t.id
+        }
+    }
+    val t = unwrap(track_of(&a.tracker, other))
+    a = app_pick(a, track_x(&t) + 1.0, track_y(&t))
+    assert(followed(&a.pilot) == other && !a.pilot.by_itself, a.pilot.reason)
+    a = app_pick(a, 1.0, 1.0)
+    assert(followed(&a.pilot) == other)
+    a = app_toggle(a, "auto", true)
+    assert(a.pilot.by_itself)
+    // The same from the list. A number that is gone changes nothing.
+    a = app_choose(a, other)
+    assert(followed(&a.pilot) == other && !a.pilot.by_itself)
+    a = app_choose(a, 99)
+    assert(followed(&a.pilot) == other)
+    return 0
+}

@@ -1,0 +1,653 @@
+pub bring std.ui_studio
+bring std.fs
+
+/// Application-owned state for the interactive examples.
+pub record Workbench {
+    page: str = "icons",
+    rich: UiDocument,
+    formula: str = r"x_{1,2} = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}",
+    code: UiDocument,
+    table: UiViewport = UiViewport { rows: 12 },
+    branches: UiViewport = UiViewport { rows: 10 },
+    outline: UiOutline,
+    date: UiDate = UiDate { year: 2026, month: 12, day: 14 },
+    time: UiTime = UiTime { hour: 9, minute: 30 },
+    color: UiColor = UiColor { r: 45, g: 212, b: 191, a: 255 },
+    dock: UiDock = UiDock.Left,
+    dragging: bool = false,
+    design: UiDesign,
+    preview: bool = false,
+    message: str = "Drag a widget onto the canvas. Drag its corner to resize.",
+    history: list<UiDesign> = list(),
+    future: list<UiDesign> = list(),
+    filter: str = "",
+}
+
+def example_form() -> UiDesign {
+    var d = UiDesign {}
+    val tools = list("Heading", "Input", "Toggle", "Checkbox", "Button")
+    val labels = list(
+        "Workspace",
+        "Project name",
+        "Live preview",
+        "Keep a local copy",
+        "Create project",
+    )
+    for i in 0..list_len(tools) {
+        d = ui_design_add(
+            d,
+            UiDesignItem {
+                kind: list_get(tools, i),
+                label: list_get(labels, i),
+                frame: UiRect { x: 40.0, y: 40.0 + 64.0 * to_f64(i), w: 232.0, h: 40.0 },
+            },
+        )
+    }
+    return d
+}
+
+// The sample uses ASCII, so its byte offsets are also editor columns.
+def sample_style(doc: UiDocument, match_text: &str, command: &str) -> i64 effect alloc {
+    val at = find(ui_revision(&mut doc).text, match_text) ?? -1
+    if at < 0 {
+        return 0
+    }
+    val _sel = ui_editor_select(&mut doc, at, at + len(match_text))
+    return ui_editor_command(doc, command)
+}
+
+/// Prepare a sample document, a code snippet and an expandable file browser.
+pub def workbench_new(argv: &list<str>) -> Workbench effect alloc {
+    val rich = ui_document(
+        "Make it yours\n\nSelect text and choose a style.\nUse Ctrl+B, Ctrl+I or Ctrl+U.\n\nWater       H2O\nEnergy      E = mc2\nRevision    Draft   Final\n\nUndo and redo keep the formatting.",
+        false,
+    )
+    val _bold = sample_style(&mut rich, "Make it yours", "bold")
+    val _sub = sample_style(&mut rich, "2", "subscript")
+    val exponent = find(ui_revision(&mut rich).text, "mc2") ?? 0
+    val _select = ui_editor_select(&mut rich, exponent + 2, exponent + 3)
+    val _super = ui_editor_command(&mut rich, "superscript")
+    val _strike = sample_style(&mut rich, "Draft", "strikethrough")
+    val _underline = sample_style(&mut rich, "Final", "underline")
+    val _end = ui_editor_select(&mut rich, 0, 0)
+    val code = ui_document(
+        "// A small IRIS program\npub def double(x: i64) -> i64 {\n    return x * 2\n}\n\ndef main() -> i64 {\n    val answer = double(21)\n    assert(answer == 42)\n    println(\"Hello, IRIS\")\n    return 0\n}",
+        true,
+    )
+    val items: list<UiBranch> = list()
+    for i in 0..50 {
+        list_push(items, UiBranch { label: "Workspace " + to_str(i + 1), expanded: i < 2 })
+        list_push(items, UiBranch { label: "Sources", depth: 1 })
+        list_push(items, UiBranch { label: "main.iris", depth: 2 })
+        list_push(items, UiBranch { label: "widgets.iris", depth: 2 })
+        list_push(items, UiBranch { label: "iris.toml", depth: 1 })
+    }
+    var page = "icons"
+    for i in 1..list_len(argv) {
+        if list_get(argv, i) == "--page" && i + 1 < list_len(argv) {
+            page = list_get(argv, i + 1)
+        }
+    }
+    return Workbench {
+        page: page,
+        rich: rich,
+        code: code,
+        outline: ui_outline(items),
+        design: example_form(),
+    }
+}
+
+def lab_button(t: UiTree, key: &str, label: &str, icon: UiIcon) -> i64 effect alloc {
+    return ui_action_button(
+        &mut t,
+        key,
+        UiButtonSpec {
+            label: label.clone(),
+            action: key.clone(),
+            size: UiButtonSize.Compact,
+            icon: icon,
+            content: UiButtonContent.Leading,
+            variant: UiButtonVariant.Soft,
+            tone: UiTone.Neutral,
+        },
+    )
+}
+
+/// Navigation shared by the five live pages.
+pub def workbench_tabs(t: UiTree, page: &str) -> i64 effect alloc {
+    val ids = list("icons", "editors", "data", "pickers", "designer")
+    val labels = list("Icons", "Editors", "Data views", "Pickers", "Designer")
+    val icons = list("grid", "braces", "table", "calendar", "layout")
+    val children: list<i64> = list()
+    for i in 0..list_len(ids) {
+        val id = list_get(ids, i)
+        val key = "page." + id
+        list_push(
+            children,
+            ui_action_button(
+                &mut t,
+                key,
+                UiButtonSpec {
+                    label: list_get(labels, i),
+                    action: key,
+                    icon: ui_icon_from_name(list_get(icons, i)),
+                    content: UiButtonContent.Leading,
+                    tone: if id == page { UiTone.Success } else { UiTone.Neutral },
+                    variant: if id == page { UiButtonVariant.Soft } else { UiButtonVariant.Ghost },
+                },
+            ),
+        )
+    }
+    return ui_grid(&mut t, "pages", 5, 8.0, children)
+}
+
+def document_panel(t: UiTree, key: &str, doc: UiDocument) -> i64 effect alloc {
+    val title = if doc.code { "Code   /   main.iris" } else { "Rich text" }
+    val heading = ui_heading(&mut t, key + ".title", title, UiTone.Neutral)
+    val tools = ui_editor_toolbar(&mut t, key, doc)
+    val editor = ui_editor(&mut t, key, &mut doc, UiStyle { flex: 1.0 })
+    val rev = ui_revision(doc)
+    val pos = text_line_col_at(rev.text, rev.caret)
+    val row = (pos.w to i64) + 1
+    val col = (pos.h to i64) + 1
+    val count = list_len(rev.marks)
+    val bottom = ui_label(
+        &mut t,
+        key + ".status",
+        f"Ln {row}    Col {col}    {count} characters",
+        UiStyle { fg: t.theme.fg_muted, monospace: true, font_size: 12.0 },
+    )
+    return ui_card(
+        &mut t,
+        key + ".card",
+        UiStyle { gap: 14.0, padding: 18.0, flex: 1.0 },
+        list(heading, tools, editor, bottom),
+    )
+}
+
+def data_cells(row: i64, v: UiViewport) -> list<str> effect alloc {
+    val k = if v.descending { 999999 - row } else { row }
+    val id = if v.sort == 1 {
+        (k % 1000) * 1000 + k / 1000
+    } else if v.sort == 2 {
+        (k % 10000) * 100 + k / 10000
+    } else {
+        k
+    }
+    return list(to_str(id + 1), to_str(id % 1000), to_str(id % 100))
+}
+
+/// Reserve space for the page header, pager and grid headings before requesting rows.
+pub def workbench_fit(w: Workbench, s: &UiState, height: f64) -> Workbench effect alloc {
+    if w.page != "data" {
+        return w
+    }
+    var panel = height - 216.0
+    var body = panel
+    if w.dock == UiDock.Top || w.dock == UiDock.Bottom {
+        val share = if w.dock == UiDock.Top {
+            ui_state_split_ratio(s, "workspace.top", 0.32)
+        } else {
+            1.0 - ui_state_split_ratio(s, "workspace.bottom", 0.68)
+        }
+        panel = (height - 224.0) * share
+        body = height - 224.0 - panel
+    }
+    var next = w.clone()
+    var table = w.table
+    var branches = w.branches
+    table.rows = ((body - 172.0) / 32.0) to i64
+    branches.rows = ((panel - 104.0) / 32.0) to i64
+    next.table = ui_viewport(table, 1000000)
+    next.branches = ui_viewport(branches, list_len(w.outline.visible))
+    return next
+}
+
+def data_page(t: UiTree, w: &Workbench) -> i64 effect alloc {
+    val v = w.table
+    val model = UiGridModel {
+        total: 1000000,
+        view: v,
+        columns: list("Sample ID", "Batch", "Reading"),
+    }
+    val grid = ui_data_grid(&mut t, "samples", model, |i: i64| data_cells(i, v))
+    val title = ui_heading(&mut t, "samples.title", "1,000,000 samples", UiTone.Neutral)
+    val hint = if v.selected < 0 {
+        "Select a column to sort. Scroll for more rows."
+    } else {
+        "Selected sample " + list_get(data_cells(v.selected, v), 0)
+    }
+    val status = ui_label(&mut t, "sample-status", hint, UiStyle { fg: t.theme.fg_muted })
+    val main = ui_col(
+        &mut t,
+        "records",
+        UiStyle {
+            bg: t.theme.panel,
+            border: t.theme.border,
+            border_width: 1.0,
+            radius: t.theme.radius,
+            padding: 16.0,
+            gap: 12.0,
+            flex: 1.0,
+            align: UiAlign.Stretch,
+            overflow_clip: true,
+        },
+        list(title, status, grid),
+    )
+    val tools = ui_toolbar(
+        &mut t,
+        "placement",
+        list(
+            lab_button(&mut t, "dock.left", "Left", UiIcon.PanelLeft),
+            lab_button(&mut t, "dock.right", "Right", UiIcon.PanelRight),
+            lab_button(&mut t, "dock.top", "Top", UiIcon.PanelTop),
+            lab_button(&mut t, "dock.bottom", "Bottom", UiIcon.PanelBottom),
+            lab_button(&mut t, "dock.hide", "Hide", UiIcon.Close),
+        ),
+    )
+    var panel = -1
+    if w.dock != UiDock.Hidden {
+        val grip = lab_button(
+            &mut t,
+            "dock.grip",
+            if w.dragging { "Drop on an edge" } else { "Drag to dock" },
+            UiIcon.Grip,
+        )
+        val outline = ui_tree_view(&mut t, "files", w.outline, w.branches)
+        panel = ui_col(
+            &mut t,
+            "browser",
+            UiStyle {
+                bg: t.theme.panel,
+                padding: 12.0,
+                gap: 12.0,
+                scrollable: true,
+                overflow_clip: true,
+            },
+            list(grip, outline),
+        )
+    }
+    val dock = ui_dock_panel(&mut t, "workspace", w.dock, panel, main)
+    return ui_col(&mut t, "data", UiStyle { flex: 1.0, gap: 14.0 }, list(tools, dock))
+}
+
+def picker_page(t: UiTree, w: &Workbench) -> i64 effect alloc {
+    val date = ui_card(
+        &mut t,
+        "date.card",
+        UiStyle { padding: 16.0, gap: 18.0, flex: 1.0 },
+        list(
+            ui_heading(&mut t, "date.title", "Calendar", UiTone.Neutral),
+            ui_date_picker(&mut t, "date", w.date),
+        ),
+    )
+    val time = ui_card(
+        &mut t,
+        "time.card",
+        UiStyle { padding: 16.0, gap: 18.0, flex: 1.0 },
+        list(
+            ui_heading(&mut t, "time.title", "Time", UiTone.Neutral),
+            ui_time_picker(&mut t, "time", w.time),
+        ),
+    )
+    val color = ui_card(
+        &mut t,
+        "color.card",
+        UiStyle { padding: 16.0, gap: 18.0, flex: 1.0 },
+        list(
+            ui_heading(&mut t, "color.title", "Color", UiTone.Neutral),
+            ui_color_picker(&mut t, "color", w.color),
+        ),
+    )
+    val row = ui_row(
+        &mut t,
+        "picker.row",
+        UiStyle { gap: 16.0, flex: 1.0 },
+        list(date, time, color),
+    )
+    val d = w.date
+    val message = f"{d.year} / {d.month} / {d.day}"
+        + "     "
+        + ui_time_text(w.time)
+        + "     "
+        + ui_color_hex(w.color)
+    return ui_col(
+        &mut t,
+        "pickers",
+        UiStyle { gap: 16.0, flex: 1.0 },
+        list(ui_banner(&mut t, "values", message, UiTone.Success, list()), row),
+    )
+}
+
+def inspector(t: UiTree, d: &UiDesign) -> i64 effect alloc {
+    val rows = list(ui_heading(&mut t, "properties", "Inspector", UiTone.Neutral))
+    if d.selected >= 0 && d.selected < list_len(d.items) {
+        val item = list_get(d.items, d.selected)
+        val r = item.frame
+        val id = "caption." + to_str(d.selected)
+        list_push(rows, ui_badge(&mut t, "kind", item.kind, UiTone.Accent))
+        list_push(rows, ui_text_input(&mut t, id, item.label, "Caption", UiStyle {}))
+        val xy = "X " + to_str(r.x to i64) + "    Y " + to_str(r.y to i64)
+        val wh = "W " + to_str(r.w to i64) + "    H " + to_str(r.h to i64)
+        list_push(
+            rows,
+            ui_label(&mut t, "xy", xy, UiStyle { fg: t.theme.fg_muted, monospace: true }),
+        )
+        list_push(
+            rows,
+            ui_label(&mut t, "wh", wh, UiStyle { fg: t.theme.fg_muted, monospace: true }),
+        )
+        list_push(rows, lab_button(&mut t, "duplicate", "Duplicate", UiIcon.Copy))
+        list_push(rows, lab_button(&mut t, "delete", "Delete", UiIcon.Trash))
+    } else {
+        list_push(
+            rows,
+            ui_label(&mut t, "hint", "Select a widget", UiStyle { fg: t.theme.fg_muted }),
+        )
+    }
+    return ui_col(
+        &mut t,
+        "inspector",
+        UiStyle {
+            bg: t.theme.surface,
+            align: UiAlign.Stretch,
+            padding: 14.0,
+            gap: 14.0,
+            min_w: 220.0,
+            max_w: 220.0,
+        },
+        rows,
+    )
+}
+
+def design_page(t: UiTree, w: &Workbench) -> i64 effect alloc {
+    val controls = ui_toolbar(
+        &mut t,
+        "design.actions",
+        list(
+            ui_tool_button(&mut t, "back", UiIcon.Undo, "Undo edit", "back"),
+            ui_tool_button(&mut t, "forward", UiIcon.Redo, "Redo edit", "forward"),
+            lab_button(&mut t, "preview", if w.preview { "Edit" } else { "Preview" }, UiIcon.Eye),
+            lab_button(
+                &mut t,
+                "snap",
+                if w.design.snap > 0.0 { "Snap on" } else { "Snap off" },
+                UiIcon.Magnet,
+            ),
+            ui_spacer(&mut t, 1.0, 0.0, 0.0),
+            lab_button(&mut t, "save-design", "Save JSON", UiIcon.Save),
+            lab_button(&mut t, "load-design", "Load JSON", UiIcon.FolderOpen),
+            lab_button(&mut t, "export", "Export IRIS", UiIcon.Code),
+        ),
+    )
+    val hint = ui_banner(&mut t, "design.hint", w.message, UiTone.Accent, list())
+    val canvas = ui_design_canvas(&mut t, "board", w.design, w.preview)
+    val content = if w.preview {
+        canvas
+    } else {
+        ui_row(
+            &mut t,
+            "design.body",
+            UiStyle { gap: 16.0, flex: 1.0 },
+            list(ui_design_palette(&mut t, "board"), canvas, inspector(&mut t, w.design)),
+        )
+    }
+    return ui_col(&mut t, "design", UiStyle { gap: 14.0, flex: 1.0 }, list(controls, hint, content))
+}
+
+def formula_panel(t: UiTree, source: &str) -> i64 effect alloc {
+    val title = ui_markdown(
+        &mut t,
+        "formula.title",
+        "**LaTeX**   ·   Edit the equation to update the preview",
+        UiStyle { fg: t.theme.fg, font_size: 15.0 },
+    )
+    val input = ui_text_input(&mut t, "formula", source, "Enter LaTeX math", UiStyle {})
+    val hint = ui_rich_text(
+        &mut t,
+        "formula.hint",
+        r"Try <code>\frac{a}{b}</code>   <code>\sqrt{x}</code>   x<sup>2</sup>   x<sub>i</sub>   <code>\pi</code>",
+        UiStyle { fg: t.theme.fg_muted, font_size: 13.0 },
+    )
+    val fields = ui_col(
+        &mut t,
+        "formula.fields",
+        UiStyle { flex: 1.2, gap: 10.0 },
+        list(title, input, hint),
+    )
+    val preview = ui_latex(
+        &mut t,
+        "formula.preview",
+        source,
+        UiStyle {
+            fg: t.theme.cyan,
+            font_size: 26.0,
+            flex: 1.0,
+            align: UiAlign.Center,
+            max_h: 110.0,
+        },
+    )
+    return ui_row(
+        &mut t,
+        "formula.panel",
+        UiStyle { padding: 18.0, gap: 20.0, bg: t.theme.panel, radius: t.theme.radius },
+        list(fields, preview),
+    )
+}
+
+/// Render the active advanced page.
+pub def workbench_view(t: UiTree, w: Workbench) -> i64 effect alloc {
+    if w.page == "editors" {
+        val editors = ui_row(
+            &mut t,
+            "editors",
+            UiStyle { flex: 1.0, gap: 16.0 },
+            list(document_panel(&mut t, "rich", w.rich), document_panel(&mut t, "code", w.code)),
+        )
+        val panel = formula_panel(&mut t, w.formula)
+        return ui_col(&mut t, "documents", UiStyle { flex: 1.0, gap: 16.0 }, list(editors, panel))
+    }
+    if w.page == "data" {
+        return data_page(&mut t, w)
+    }
+    if w.page == "pickers" {
+        return picker_page(&mut t, w)
+    }
+    return design_page(&mut t, w)
+}
+
+def remember(w: Workbench) -> i64 effect alloc {
+    if list_len(w.history) >= 64 {
+        val _old = list_remove(w.history, 0)
+    }
+    val d = w.design
+    list_push(w.history, UiDesign { items: d.items, selected: d.selected, snap: d.snap })
+    while list_len(w.future) > 0 {
+        val _clear = list_pop(w.future)
+    }
+    return 0
+}
+
+def design_files(w: Workbench, action: &str) -> Workbench effect fs, alloc {
+    var next = w.clone()
+    if action == "load-design" {
+        val saved = read_text("studio-design.json") ?? ""
+        val design = ui_design_load(saved)
+        if is_ok(design) {
+            val _save = remember(&mut next)
+            next.design = unwrap(design)
+            next.message = "Loaded studio-design.json"
+        } else {
+            next.message = "Cannot load studio-design.json"
+        }
+    } else if action == "save-design" || action == "export" {
+        val file = if action == "export" { "studio-view.iris" } else { "studio-design.json" }
+        val content = if action == "export" {
+            ui_design_source(w.design)
+        } else {
+            ui_design_json(w.design)
+        }
+        val result = write_text(file, content)
+        next.message = if is_ok(result) {
+            "Saved " + file + " in the working directory"
+        } else {
+            "Could not write " + file
+        }
+    }
+    return next
+}
+
+def design_action(w: Workbench, act: &str, box: UiRect) -> Workbench effect alloc {
+    var next = w.clone()
+    val d = w.design.clone()
+    if act == "preview" {
+        next.preview = !w.preview
+    }
+    if act == "snap" {
+        var changed = d.clone()
+        changed.snap = if d.snap > 0.0 { 0.0 } else { 8.0 }
+        next.design = changed
+    }
+    if act == "back" && list_len(w.history) > 0 {
+        list_push(next.future, d)
+        next.design = list_pop(next.history)
+    } else if act == "forward" && list_len(w.future) > 0 {
+        list_push(next.history, d)
+        next.design = list_pop(next.future)
+    } else if act.starts_with("board.add.") {
+        val _record = remember(&mut next)
+        val y = 24.0 + to_f64(list_len(d.items) % 7) * 56.0
+        next.design = ui_design_insert(d, act.slice(10, len(act)), box, 24.0, y)
+    } else if d.selected >= 0 && (act == "delete" || act == "duplicate") {
+        val _record = remember(&mut next)
+        if act == "delete" {
+            next.design = ui_design_delete(d)
+        } else {
+            val item = list_get(d.items, d.selected)
+            var r = item.frame
+            r.x = r.x + 16.0
+            r.y = r.y + 16.0
+            next.design = ui_design_add(
+                d,
+                UiDesignItem { kind: item.kind, label: item.label, frame: r },
+            )
+        }
+    }
+    return next
+}
+
+def workbench_data(
+    w: Workbench,
+    tree: &UiTree,
+    s: &UiState,
+    ev: &HostEvent,
+) -> Workbench effect alloc {
+    var next = w.clone()
+    val act = s.dispatched_action.clone()
+    if act == "dock.left" {
+        next.dock = UiDock.Left
+    }
+    if act == "dock.right" {
+        next.dock = UiDock.Right
+    }
+    if act == "dock.top" {
+        next.dock = UiDock.Top
+    }
+    if act == "dock.bottom" {
+        next.dock = UiDock.Bottom
+    }
+    if act == "dock.hide" {
+        next.dock = UiDock.Hidden
+    }
+    if ev.kind == UiEventKind.PointerDown && s.active_key == "dock.grip" {
+        next.dragging = true
+    }
+    if ev.kind == UiEventKind.PointerUp && w.dragging {
+        next.dock = ui_dock_drop(w.dock, ui_node_rect(tree, "data"), ev.x, ev.y)
+        next.dragging = false
+    }
+    val branch = ui_action_index(act, "files.branch.")
+    if branch >= 0 {
+        next.outline = ui_outline_toggle(w.outline, branch)
+    }
+    val n = list_len(next.outline.visible)
+    next.branches = ui_view_action("files", w.branches, n, act)
+    next.table = ui_view_action("samples", w.table, 1000000, act)
+    if ev.kind == UiEventKind.Wheel || ev.kind == UiEventKind.KeyDown {
+        val by_mouse = ev.kind == UiEventKind.Wheel
+        val files = if by_mouse {
+            rect_contains(ui_node_rect(tree, "browser"), s.pointer_x, s.pointer_y)
+        } else {
+            s.focused_key.starts_with("files.")
+        }
+        if files {
+            next.branches = ui_view_event(next.branches, n, ev)
+        } else if by_mouse || s.focused_key.starts_with("samples.") {
+            next.table = ui_view_event(next.table, 1000000, ev)
+        }
+    }
+    return next
+}
+
+/// Route one event after ui_apply_event. The editor itself handles text and selection.
+pub def workbench_event(
+    w: Workbench,
+    tree: &UiTree,
+    s: &UiState,
+    ev: &HostEvent,
+) -> Workbench effect fs, alloc {
+    val act = s.dispatched_action.clone()
+    var next = w.clone()
+    if act.starts_with("page.") {
+        next.page = act.slice(5, len(act))
+        next.dragging = false
+    } else if w.page == "editors" {
+        if s.last_text_key == "formula" {
+            next.formula = s.last_text_val.clone()
+        }
+        val _rich = ui_editor_action(&mut next.rich, "rich", act)
+        val _code = ui_editor_action(&mut next.code, "code", act)
+    } else if w.page == "pickers" {
+        next.date = ui_date_action("date", w.date, act)
+        next.time = ui_time_update("time", w.time, s)
+        next.color = ui_color_update("color", w.color, s)
+    } else if w.page == "data" {
+        return workbench_data(w, tree, s, ev)
+    } else if w.page == "designer" {
+        if act == "save-design" || act == "load-design" || act == "export" {
+            return design_files(w, act)
+        }
+        val d = w.design.clone()
+        if !w.preview {
+            val updated = ui_design_event(d.clone(), tree, "board", ev)
+            if d.moving && ev.kind == UiEventKind.PointerUp {
+                val r = list_get(updated.items, d.selected).frame
+                val o = d.origin
+                if r.x != o.x || r.y != o.y || r.w != o.w || r.h != o.h {
+                    next.design = ui_design_change(
+                        d.clone(),
+                        list_get(d.items, d.selected).label,
+                        o,
+                    )
+                    val _record = remember(&mut next)
+                }
+            } else if len(d.tool) > 0 && list_len(updated.items) != list_len(d.items) {
+                val _record = remember(&mut next)
+            }
+            next.design = updated
+            if d.selected >= 0
+                && s.last_text_key == "caption." + to_str(d.selected)
+                && s.focused_key == s.last_text_key {
+                val item = list_get(d.items, d.selected)
+                if item.label != s.last_text_val {
+                    val _record = remember(&mut next)
+                    next.design = ui_design_change(d, s.last_text_val, item.frame)
+                }
+            }
+        }
+        return design_action(next, act, ui_node_rect(tree, "board"))
+    } else if s.last_text_key == "filter" {
+        next.filter = s.last_text_val.clone()
+    }
+    return next
+}

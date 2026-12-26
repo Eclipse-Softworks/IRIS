@@ -1,0 +1,160 @@
+// Asserted checks of the plant, the learner, the gate, the learner thread
+// and whole runs of the rig. Expected values follow from the constants in
+// plant.iris, learner.iris and rig.iris; the arithmetic is in the comments.
+
+bring "rig.iris"
+
+def near(a: f64, b: f64, tol: f64) -> bool {
+    abs(a - b) <= tol
+}
+
+def check_plant() -> i64 {
+    // 1.3 N m against 0.3 N m of load from rest: 0.01 s x 1.0 rad/s^2.
+    val s = plant_step(Plant {}, State {}, 1.3)
+    assert(near(s.rate, 0.01, 1e-12) && near(s.angle, 0.0001, 1e-12))
+    val p = apply_change(Plant {}, &Change.Payload(2.5, 1.6, 0.4))
+    assert(near(p.inertia, 2.5, 1e-12) && near(p.damping, 1.28, 1e-12) && near(p.load, 0.7, 1e-12))
+    assert(near(apply_change(p, &Change.Load(-1.5)).load, -1.5, 1e-12))
+    // A paused sweep resumes where it stopped: at 30 s it is 15 s along.
+    val pause = Motion.Pause(10.0, 25.0)
+    assert(
+        near(sweep_time(&pause, 30.0), 15.0, 1e-12) && near(sweep_time(&pause, 12.0), 10.0, 1e-12),
+    )
+    val (held, v, acc) = reference(&pause, 12.0)
+    val (at_stop, _, _) = reference(&Motion.Sweep, 10.0)
+    assert(near(held, at_stop, 1e-12) && v == 0.0 && acc == 0.0)
+    return 0
+}
+
+/// Noise-free samples of `p` under a torque that keeps changing.
+def samples_of(p: Plant, n: i64) -> list<Sample> {
+    val out: list<Sample> = list()
+    var s = State {}
+    for k in 0..n {
+        val u = 3.0 * sin(0.7 * to_f64(k)) + 1.0 * cos(0.13 * to_f64(k)) + 0.5
+        val next = plant_step(p, s, u)
+        list_push(out, Sample { rate: s.rate, torque: u, next_rate: next.rate })
+        s = next
+    }
+    out
+}
+
+def check_learner() -> i64 {
+    val truth = Plant { inertia: 2.5, damping: 1.28, load: 0.7 }
+    val data = samples_of(truth, 300)
+    var rls = rls_new(Model {})
+    for s in data {
+        rls = rls_update(rls, s)
+    }
+    // Without noise the estimate lands within 1% of the true parameters;
+    // what is left is the starting guess, which the data has not fully
+    // outweighed after 300 samples (damping comes out 1.2855).
+    val m = rls_model(&rls, 0)
+    assert(
+        near(m.inertia, 2.5, 0.025) && near(m.damping, 1.28, 0.0128) && near(m.load, 0.7, 0.007),
+        to_str(m.inertia) + " " + to_str(m.damping) + " " + to_str(m.load),
+    )
+    assert(prediction_error(&m, &data) < 1e-5, to_str(prediction_error(&m, &data)))
+    // The starting model predicts the new plant badly.
+    assert(prediction_error(&Model {}, &data) > 0.01)
+    return 0
+}
+
+def check_gate() -> i64 {
+    val truth = Plant { inertia: 2.5, damping: 1.28, load: 0.7 }
+    val holdout = samples_of(truth, 50)
+    val good = Model { inertia: 2.5, damping: 1.28, load: 0.7 }
+    val active = Model { generation: 3 }
+    val young = review(&active, &Candidate { model: good, samples: 100 }, &holdout)
+    assert(refusal_kind(&young.unwrap_err()) == 0)
+    val odd = review(&active, &Candidate { model: Model { inertia: -1.0 }, samples: 500 }, &holdout)
+    assert(refusal_kind(&odd.unwrap_err()) == 1)
+    // The active model itself is not 20% better than the active model.
+    val same = review(&active, &Candidate { model: active, samples: 500 }, &holdout)
+    assert(refusal_kind(&same.unwrap_err()) == 2)
+    val swapped = review(&active, &Candidate { model: good, samples: 500 }, &holdout).unwrap()
+    assert(swapped.generation == 4 && near(swapped.inertia, 2.5, 1e-12))
+    return 0
+}
+
+def check_thread() -> i64 {
+    // The learner thread computes exactly what learning in line computes.
+    val data = samples_of(Plant { inertia: 1.7, damping: 0.5, load: -0.2 }, 100)
+    var link = link_start(Model {})
+    var rls = rls_new(Model {})
+    for b in 0..4 {
+        val batch: list<Sample> = list()
+        for i in 0..25 {
+            list_push(batch, data[25 * b + i])
+            rls = rls_update(rls, data[25 * b + i])
+        }
+        link = link_submit(link, batch)
+        val (l, answer) = link_collect(link)
+        link = l
+        val c = answer.unwrap()
+        val m = rls_model(&rls, 0)
+        assert(c.samples == 25 * (b + 1) && c.model.inertia == m.inertia && c.model.load == m.load)
+    }
+    assert(link_stop(link) == 100)
+    return 0
+}
+
+/// Run a rig for `seconds`; the worst batch error at or after `from` s.
+def worst_after(r: Rig, seconds: f64, from: f64) -> (Rig, f64) {
+    var out = r
+    var worst = 0.0
+    while out.time < seconds - 1e-9 {
+        out = rig_run(out, BATCH)
+        if out.time >= from {
+            worst = max(worst, out.error)
+        }
+    }
+    (out, worst)
+}
+
+def check_runs() -> i64 {
+    // Payload swap at 8 s: a learned model is swapped in within a second,
+    // and tracking settles back; without learning it does not.
+    val (learned, worst) = worst_after(rig_new(0, true, true), 30.0, 18.0)
+    assert(learned.swaps > 0 && worst < 0.003, "worst " + to_str(worst))
+    var first_swap = 100.0
+    for v in learned.verdicts {
+        if v.outcome.is_ok() && first_swap > 99.0 {
+            first_swap = v.time
+        }
+    }
+    assert(first_swap > 8.0 && first_swap <= 9.0, to_str(first_swap))
+    assert(near(learned.active.inertia, 2.5, 0.1), to_str(learned.active.inertia))
+    val (stale, stale_worst) = worst_after(rig_new(0, false, true), 30.0, 18.0)
+    assert(stale.swaps == 0 && stale_worst > 0.015, "stale " + to_str(stale_worst))
+    assert(rig_stop(learned) > 0 && rig_stop(stale) == 0)
+    // Nothing changes: the gate swaps nothing in.
+    val (calm, _) = worst_after(rig_new(5, true, true), 20.0, 0.0)
+    assert(calm.swaps == 0 && calm.active.generation == 0)
+    assert(rig_stop(calm) > 0)
+    // The arm stands still from 10 s to 25 s, so the estimate drifts. The
+    // gate keeps the drifted model out; without it the restart is worse.
+    val (gated, gated_worst) = worst_after(rig_new(4, true, true), 30.0, 25.0)
+    val (ungated, ungated_worst) = worst_after(rig_new(4, true, false), 30.0, 25.0)
+    assert(gated.swaps == 0 && gated_worst < 0.02, "gated " + to_str(gated_worst))
+    assert(ungated.swaps > 0 && ungated_worst > 0.03, "ungated " + to_str(ungated_worst))
+    println(
+        "arm held still: restart error "
+            + fixed(gated_worst * 1000.0, 2)
+            + " mrad with the gate, "
+            + fixed(ungated_worst * 1000.0, 2)
+            + " without",
+    )
+    assert(rig_stop(gated) > 0 && rig_stop(ungated) > 0)
+    return 0
+}
+
+def main() -> i64 {
+    assert(check_plant() == 0)
+    assert(check_learner() == 0)
+    assert(check_gate() == 0)
+    assert(check_thread() == 0)
+    assert(check_runs() == 0)
+    println("learning rig: plant, learner, gate, learner thread and runs checked")
+    return 0
+}

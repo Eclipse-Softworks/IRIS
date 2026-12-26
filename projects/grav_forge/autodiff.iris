@@ -45,7 +45,7 @@ def is_attractor(kind: BodyKind) -> bool {
 }
 
 /// Extract up to 6 dominant gravitational attractors from `world`.
-pub def extract_well_table(world: WorldState, cfg: SimConfig) -> WellTable effect alloc {
+pub def extract_well_table(world: &WorldState, cfg: &SimConfig) -> WellTable effect alloc {
     val xs: list<f64> = list()
     val ys: list<f64> = list()
     val gms: list<f64> = list()
@@ -68,7 +68,7 @@ pub def extract_well_table(world: WorldState, cfg: SimConfig) -> WellTable effec
     }
 }
 
-def step_well_accel(wells: WellTable, px: f64, py: f64) -> Vec2 {
+def step_well_accel(wells: &WellTable, px: f64, py: f64) -> Vec2 {
     var ax = 0.0
     var ay = 0.0
     val nw = list_len(wells.xs)
@@ -86,10 +86,10 @@ def step_well_accel(wells: WellTable, px: f64, py: f64) -> Vec2 {
 
 /// Predict `steps` forward trajectory coordinates `(xs, ys)` from `start` and `vel`.
 pub def predict_trajectory(
-    world: WorldState,
-    cfg: SimConfig,
-    start: Vec2,
-    vel: Vec2,
+    world: &WorldState,
+    cfg: &SimConfig,
+    start: &Vec2,
+    vel: &Vec2,
     steps: i64,
 ) -> (list<f64>, list<f64>) effect alloc {
     val wells = extract_well_table(world, cfg)
@@ -112,7 +112,7 @@ pub def predict_trajectory(
     return (xs, ys)
 }
 
-def eval_closest_miss(wells: WellTable, launch: Vec2, target: Vec2, ivx: f64, ivy: f64) -> f64 {
+def eval_closest_miss(wells: &WellTable, launch: &Vec2, target: &Vec2, ivx: f64, ivy: f64) -> f64 {
     val dt = 0.042
     var px = launch.x
     var py = launch.y
@@ -132,9 +132,9 @@ def eval_closest_miss(wells: WellTable, launch: Vec2, target: Vec2, ivx: f64, iv
 }
 
 def ad_eval_burn_grad(
-    wells: WellTable,
-    launch: Vec2,
-    target: Vec2,
+    wells: &WellTable,
+    launch: &Vec2,
+    target: &Vec2,
     ivx: f64,
     ivy: f64,
 ) -> (f64, f64, f64) {
@@ -174,8 +174,8 @@ def ad_eval_burn_grad(
 }
 
 def append_loss_point(
-    xs: list<f64>,
-    ys: list<f64>,
+    xs: &list<f64>,
+    ys: &list<f64>,
     step_idx: i64,
     miss: f64,
 ) -> (list<f64>, list<f64>) effect alloc {
@@ -191,7 +191,7 @@ def append_loss_point(
 }
 
 /// Initialize an AD slingshot solver aimed from `world`'s launch pad toward its target beacon.
-pub def ad_start_solver(world: WorldState, cfg: SimConfig) -> AdSolverState effect alloc {
+pub def ad_start_solver(world: &WorldState, cfg: &SimConfig) -> AdSolverState effect alloc {
     val launch = Vec2 { x: world.launch_x, y: world.launch_y }
     val target = Vec2 { x: world.beacon_x, y: world.beacon_y }
     val diff = target.sub(launch)
@@ -213,8 +213,8 @@ pub def ad_start_solver(world: WorldState, cfg: SimConfig) -> AdSolverState effe
         running: true,
         loss_xs: list(0.0),
         loss_ys: list(init_miss * 100.0),
-        path_xs: gxs,
-        path_ys: gys,
+        path_xs: gxs.clone(),
+        path_ys: gys.clone(),
         ghost_xs: gxs,
         ghost_ys: gys,
     }
@@ -222,9 +222,9 @@ pub def ad_start_solver(world: WorldState, cfg: SimConfig) -> AdSolverState effe
 
 def adam_one_step(
     s: AdSolverState,
-    wells: WellTable,
-    launch: Vec2,
-    target: Vec2,
+    wells: &WellTable,
+    launch: &Vec2,
+    target: &Vec2,
 ) -> AdSolverState effect alloc {
     val (raw_gx, raw_gy, loss_val) = ad_eval_burn_grad(wells, launch, target, s.vx, s.vy)
     val gx = clamp_f(raw_gx, -18.0, 18.0)
@@ -270,8 +270,8 @@ def adam_one_step(
 /// Advance active reverse-mode AD optimization by up to 2 Adam steps and refresh spline preview.
 pub def ad_step_solver(
     solver: AdSolverState,
-    world: WorldState,
-    cfg: SimConfig,
+    world: &WorldState,
+    cfg: &SimConfig,
 ) -> AdSolverState effect alloc {
     val wells = extract_well_table(world, cfg)
     val launch = Vec2 { x: world.launch_x, y: world.launch_y }

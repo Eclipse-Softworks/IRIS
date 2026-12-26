@@ -7,7 +7,7 @@
 bring std.json
 
 // Every row of `text`, each a list of fields. Blank lines are skipped.
-pub def csv_records(text: str) -> list<list<str>> {
+pub def csv_records(text: &str) -> list<list<str>> {
     val rows: list<list<str>> = list();
     var row: list<str> = list();
     var field = "";
@@ -70,7 +70,7 @@ pub def csv_records(text: str) -> list<list<str>> {
 }
 
 // One field as RFC 4180 output: quoted when it holds a comma, quote or break.
-pub def csv_field(value: str) -> str {
+pub def csv_field(value: &str) -> str {
     if contains(value, ",") || contains(value, "\"") || contains(value, "\n") || contains(value, "\r") {
         "\"" + str_replace(value, "\"", "\"\"") + "\""
     } else {
@@ -78,7 +78,7 @@ pub def csv_field(value: str) -> str {
     }
 }
 
-pub def csv_line(fields: list<str>) -> str {
+pub def csv_line(fields: &list<str>) -> str {
     val out: list<str> = list();
     var i = 0;
     while i < list_len(fields) {
@@ -89,7 +89,7 @@ pub def csv_line(fields: list<str>) -> str {
 }
 
 // A JSON string literal, with every control character escaped.
-pub def json_string(value: str) -> str {
+pub def json_string(value: &str) -> str {
     val parts: list<str> = list();
     val digits = "0123456789abcdef";
     var run = 0;
@@ -121,7 +121,7 @@ pub def json_string(value: str) -> str {
 }
 
 // "1189.45" -> 118945, "12" -> 1200, "-3.5" -> -350; none if not a number.
-pub def parse_cents(text: str) -> option<i64> {
+pub def parse_cents(text: &str) -> option<i64> {
     val t = trim(text);
     val negative = starts_with(t, "-");
     val digits = if negative { slice(t, 1, len(t)) } else { t };
@@ -149,7 +149,7 @@ pub def format_cents(cents: i64) -> str {
 }
 
 // The position of `name` in `header`, or -1.
-pub def column(header: list<str>, name: str) -> i64 {
+pub def column(header: &list<str>, name: &str) -> i64 {
     var found = -1;
     var i = 0;
     while i < list_len(header) && found < 0 {
@@ -163,7 +163,7 @@ pub def column(header: list<str>, name: str) -> i64 {
 
 // A filter "name=value", "name!=value", or a numeric comparison
 // "name>=n", "name<=n", "name>n", "name<n". The operator and its operands.
-pub def split_condition(condition: str) -> list<str> {
+pub def split_condition(condition: &str) -> list<str> {
     val out: list<str> = list();
     val ops = ["!=", ">=", "<=", "=", ">", "<"];
     var done = false;
@@ -173,7 +173,7 @@ pub def split_condition(condition: str) -> list<str> {
         val at = find(condition, op);
         if is_some(at) {
             push(out, slice(condition, 0, unwrap(at)));
-            push(out, op);
+            push(out, op.clone());
             push(out, slice(condition, unwrap(at) + len(op), len(condition)));
             done = true
         };
@@ -183,7 +183,7 @@ pub def split_condition(condition: str) -> list<str> {
 }
 
 // Whether `value` satisfies `op operand`; numbers compare as cents.
-pub def satisfies(value: str, op: str, operand: str) -> bool {
+pub def satisfies(value: str, op: &str, operand: &str) -> bool {
     if op == "=" {
         return value == operand
     };
@@ -201,10 +201,10 @@ pub def satisfies(value: str, op: str, operand: str) -> bool {
 }
 
 // The rows of `rows` (header first) that pass every condition.
-pub def filter_rows(rows: list<list<str>>, conditions: list<str>) -> list<list<str>> {
+pub def filter_rows(rows: list<list<str>>, conditions: &list<str>) -> list<list<str>> {
     val header = list_get(rows, 0);
     val kept: list<list<str>> = list();
-    push(kept, header);
+    push(kept, header.clone());
     var r = 1;
     while r < list_len(rows) {
         val row = list_get(rows, r);
@@ -229,7 +229,7 @@ pub def filter_rows(rows: list<list<str>>, conditions: list<str>) -> list<list<s
 }
 
 // Only the named columns, in the order named.
-pub def select_columns(rows: list<list<str>>, names: list<str>) -> list<list<str>> {
+pub def select_columns(rows: &list<list<str>>, names: &list<str>) -> list<list<str>> {
     val header = list_get(rows, 0);
     val at: list<i64> = list();
     var k = 0;
@@ -256,7 +256,7 @@ pub def select_columns(rows: list<list<str>>, names: list<str>) -> list<list<str
 
 // Rows per value of `key`, and the exact sum of `amount` (as money), sorted
 // by key: "key,count,sum_<amount>".
-pub def group_sum(rows: list<list<str>>, key: str, amount: str) -> list<list<str>> {
+pub def group_sum(rows: &list<list<str>>, key: &str, amount: &str) -> list<list<str>> {
     val header = list_get(rows, 0);
     val k_at = column(header, key);
     val a_at = column(header, amount);
@@ -269,11 +269,11 @@ pub def group_sum(rows: list<list<str>>, key: str, amount: str) -> list<list<str
         if k_at >= 0 && k_at < list_len(row) && a_at >= 0 && a_at < list_len(row) {
             val k = list_get(row, k_at);
             if map_contains(counts, k) == false {
-                push(keys, k)
+                push(keys, k.clone())
             };
-            map_set(counts, k, map_get(counts, k).unwrap_or(0) + 1);
+            map_set(counts, k.clone(), map_get(counts, k).unwrap_or(0) + 1);
             val cents = parse_cents(list_get(row, a_at));
-            map_set(sums, k, map_get(sums, k).unwrap_or(0) + (if is_some(cents) { unwrap(cents) } else { 0 }))
+            map_set(sums, k.clone(), map_get(sums, k).unwrap_or(0) + (if is_some(cents) { unwrap(cents) } else { 0 }))
         };
         r = r + 1
     };
@@ -281,7 +281,7 @@ pub def group_sum(rows: list<list<str>>, key: str, amount: str) -> list<list<str
     val sorted = keys;
     val out: list<list<str>> = list();
     val head: list<str> = list();
-    push(head, key);
+    push(head, key.clone());
     push(head, "count");
     push(head, "sum_" + amount);
     push(out, head);
@@ -289,7 +289,7 @@ pub def group_sum(rows: list<list<str>>, key: str, amount: str) -> list<list<str
     while i < list_len(sorted) {
         val k = list_get(sorted, i);
         val line: list<str> = list();
-        push(line, k);
+        push(line, k.clone());
         push(line, to_str(map_get(counts, k).unwrap_or(0)));
         push(line, format_cents(map_get(sums, k).unwrap_or(0)));
         push(out, line);
@@ -298,7 +298,7 @@ pub def group_sum(rows: list<list<str>>, key: str, amount: str) -> list<list<str
     out
 }
 
-pub def to_csv(rows: list<list<str>>) -> str {
+pub def to_csv(rows: &list<list<str>>) -> str {
     val lines: list<str> = list();
     var r = 0;
     while r < list_len(rows) {
@@ -309,7 +309,7 @@ pub def to_csv(rows: list<list<str>>) -> str {
 }
 
 // The rows after the header as a JSON array of objects (values as strings).
-pub def to_json(rows: list<list<str>>) -> str {
+pub def to_json(rows: &list<list<str>>) -> str {
     val header = list_get(rows, 0);
     val objects: list<str> = list();
     var r = 1;
@@ -330,7 +330,7 @@ pub def to_json(rows: list<list<str>>) -> str {
 
 // JSON Lines to rows: a header of `fields` (dot paths such as "meta.ok"),
 // then each line's values, read with json_query.
-pub def jsonl_rows(text: str, fields: list<str>) -> list<list<str>> {
+pub def jsonl_rows(text: &str, fields: &list<str>) -> list<list<str>> {
     val rows: list<list<str>> = list();
     val header: list<str> = list();
     var f = 0;

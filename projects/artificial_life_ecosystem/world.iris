@@ -1,292 +1,729 @@
-// projects/artificial_life_ecosystem/world.iris
-// 2D Spatial Ecology & Multi-Agent Biological Interactions
+// The world: a meadow of grass patches that wraps at its edges, grazers that
+// eat the grass and hunters that eat the grazers. Every creature carries a
+// genome; a child's genome is its parent's with small random changes, so the
+// population evolves under whatever the world rewards.
 
-bring "brain.iris"
+pub bring std.math
 
-pub record FoodItem {
-    x: f64,
-    y: f64,
-    energy_val: f64,
+/// World size in metres; it wraps at the edges.
+pub const WIDTH: f64 = 100.0
+pub const HEIGHT: f64 = 70.0
+
+/// Grass patches and the spatial index use 10 m cells.
+pub const CELL: f64 = 10.0
+pub const COLS: i64 = 10
+pub const ROWS: i64 = 7
+
+/// Births are refused above these populations.
+pub const MAX_GRAZERS: i64 = 220
+pub const MAX_HUNTERS: i64 = 24
+
+/// Grass a grazer eats in a tick, and the energy one unit of grass gives.
+const BITE: f64 = 0.02
+const GRASS_ENERGY: f64 = 40.0
+
+/// Energy a hunter gains from a grazer, and how close it must get.
+const PREY_ENERGY: f64 = 30.0
+const CATCH: f64 = 1.0
+
+/// Ticks a hunter rests after it lunges and misses.
+pub const REST_AFTER_MISS: i64 = 16
+
+/// A hunter with this much energy stops hunting.
+const SATED: f64 = 40.0
+
+/// Gene limits. Sensing stays within one cell, so a creature only ever
+/// looks at its own cell and the eight around it.
+pub const SPEED_MIN: f64 = 0.1
+pub const SPEED_MAX: f64 = 2.0
+pub const SENSE_MIN: f64 = 2.0
+pub const SENSE_MAX: f64 = 10.0
+
+pub choice Species { Grazer, Hunter }
+
+/// What a creature inherits.
+pub copy record Genome {
+    /// Top speed, m per tick.
+    speed: f64 = 0.55,
+    /// How far it notices food, prey or hunters, m.
+    sense: f64 = 6.0,
 }
 
-pub record Organism {
+/// What each species needs and can do; fixed, not inherited.
+pub copy record Body {
+    /// Energy used per tick at rest, per (m per tick)^2 moved, and per m
+    /// of sensing.
+    rest: f64,
+    motion: f64,
+    sensing: f64,
+    /// A creature splits at `split` energy; the child gets `child`.
+    split: f64,
+    child: f64,
+    lifespan: i64,
+}
+
+pub def body(s: &Species) -> Body {
+    when s {
+        Species.Grazer => Body {
+            rest: 0.25,
+            motion: 0.6,
+            sensing: 0.01,
+            split: 20.0,
+            child: 10.0,
+            lifespan: 500,
+        },
+        Species.Hunter => Body {
+            rest: 0.35,
+            motion: 0.5,
+            sensing: 0.01,
+            split: 50.0,
+            child: 25.0,
+            lifespan: 800,
+        },
+    }
+}
+
+pub record Creature {
     id: i64,
-    species: i64, // 0 = Herbivore, 1 = Predator
+    species: Species,
     x: f64,
     y: f64,
-    heading: f64, // radians
+    heading: f64 = 0.0,
     energy: f64,
-    age: i64,
-    food_eaten: i64,
-    generation: i64,
-    brain: NeuralBrain,
+    age: i64 = 0,
+    genome: Genome,
+    generation: i64 = 0,
+    /// Ticks a hunter still rests after a missed lunge.
+    resting: i64 = 0,
 }
 
-pub record EcoStats {
-    herbivore_count: i64,
-    predator_count: i64,
-    total_food: i64,
-    avg_herbivore_energy: f64,
-    max_generation: i64,
+pub def is_hunter(c: &Creature) -> bool {
+    when &c.species {
+        Species.Hunter => true,
+        Species.Grazer => false,
+    }
 }
 
-pub def atan2_approx(y: f64, x: f64) -> f64 {
-    if x > 0.0 {
-        val r = y / x;
-        r / (1.0 + 0.28 * r * r)
-    } else if x < 0.0 {
-        val r = y / x;
-        if y >= 0.0 {
-            (r / (1.0 + 0.28 * r * r)) + 3.14159265
-        } else {
-            (r / (1.0 + 0.28 * r * r)) - 3.14159265
+/// How a creature died.
+pub choice Death {
+    Starved,
+    /// Caught by the hunter with this id.
+    Eaten(i64),
+    OldAge,
+}
+
+pub def death_kinds() -> list<str> {
+    list("Starved", "Eaten", "Old age")
+}
+
+pub def death_kind(d: &Death) -> i64 {
+    when d {
+        Death.Starved => 0,
+        Death.Eaten(_) => 1,
+        Death.OldAge => 2,
+    }
+}
+
+/// Why a creature with enough energy did not split.
+pub choice BirthRefused {
+    /// Its species is at this population limit.
+    Crowded(i64),
+}
+
+/// What the user can change between runs.
+pub copy record Settings {
+    hunters: bool = true,
+    /// Grass regrows by this share of what is missing, per tick, so bare
+    /// patches recover fastest.
+    regrowth: f64 = 0.02,
+    /// Relative standard deviation of a gene's change at each birth.
+    mutation: f64 = 0.05,
+    seed: i64 = 1,
+}
+
+/// A small deterministic random number generator (64-bit LCG, upper bits).
+pub copy record Rng {
+    state: i64 = 1,
+}
+
+impl Rng {
+    /// A number in [0, 1) and the next generator.
+    def next(self) -> (f64, Rng) {
+        val s = wrapping_add(wrapping_mul(self.state, 6364136223846793005), 1442695040888963407)
+        (to_f64(band(shr(s, 33), 2147483647)) / 2147483648.0, Rng { state: s })
+    }
+
+    /// Roughly normal: mean 0, standard deviation 1 (sum of four uniforms).
+    def gauss(self) -> (f64, Rng) {
+        var r = self
+        var sum = 0.0
+        for _i in 0..4 {
+            val (u, n) = r.next()
+            sum = sum + u
+            r = n
         }
-    } else {
-        if y > 0.0 { 1.5707963 } else if y < 0.0 { -1.5707963 } else { 0.0 }
+        ((sum - 2.0) * 1.7320508075688772, r)
     }
 }
 
-/// Calculate wrapped toroidal Euclidean distance squared
-pub def toroidal_dist_sq(x1: f64, y1: f64, x2: f64, y2: f64, w: f64, h: f64) -> f64 {
-    var dx = x1 - x2;
-    if dx > 0.5 * w { dx = dx - w; }
-    else if dx < -0.5 * w { dx = dx + w; };
-
-    var dy = y1 - y2;
-    if dy > 0.5 * h { dy = dy - h; }
-    else if dy < -0.5 * h { dy = dy + h; };
-
-    dx * dx + dy * dy
+/// Counts kept per tick for the charts and the tests.
+pub record Census {
+    ticks: list<f64> = list(),
+    grazers: list<f64> = list(),
+    hunters: list<f64> = list(),
+    grass: list<f64> = list(),
+    grazer_speed: list<f64> = list(),
+    hunter_speed: list<f64> = list(),
+    grazer_sense: list<f64> = list(),
 }
 
-/// Create a newly spawned food item
-pub def spawn_food(seed: i64, w: f64, h: f64) -> FoodItem {
-    var s = seed;
-    s = wrapping_add(wrapping_mul(s, 6364136223846793005), 1442695040888963407);
-    val fx = to_f64(s % 1000) / 10.0; // 0.0 to 100.0
-    s = wrapping_add(wrapping_mul(s, 6364136223846793005), 1442695040888963407);
-    val fy = to_f64(s % 1000) / 10.0;
-    FoodItem { x: fx, y: fy, energy_val: 20.0 }
+pub record World {
+    tick: i64 = 0,
+    settings: Settings,
+    /// Grass on each patch, 0 to 1, row by row.
+    grass: list<f64>,
+    creatures: list<Creature>,
+    next_id: i64 = 0,
+    rng: Rng,
+    /// Deaths by kind (`death_kind`), per species.
+    grazer_deaths: list<i64> = list(0, 0, 0),
+    hunter_deaths: list<i64> = list(0, 0, 0),
+    births: i64 = 0,
+    /// Split attempts refused because the species was at its limit. A
+    /// creature with enough energy tries again every tick, so one creature
+    /// can be refused many times.
+    refused: i64 = 0,
+    /// Lunges that missed.
+    misses: i64 = 0,
+    census: Census = Census {},
 }
 
-/// Initialize an ecosystem world with herbivores, predators, and food patches
-pub def init_ecosystem(herb_count: i64, pred_count: i64, food_count: i64) -> (list<Organism>, list<FoodItem>) {
-    val orgs: list<Organism> = list();
-    val foods: list<FoodItem> = list();
-
-    // Spawn foods
-    for f in 0 .. food_count {
-        list_push(foods, spawn_food(f * 177 + 91, 100.0, 100.0));
+/// `x` with `places` decimals.
+pub def fixed(x: f64, places: i64) -> str {
+    val scale = pow(10.0, to_f64(places))
+    val n = floor(abs(x) * scale + 0.5) to i64
+    val unit = scale to i64
+    var frac = to_str(n % unit)
+    while len(frac) < places {
+        frac = "0" + frac
     }
-
-    // Spawn Herbivores (species 0)
-    for h in 0 .. herb_count {
-        val brain = create_random_brain(h * 313 + 7);
-        list_push(orgs, Organism {
-            id: h + 1,
-            species: 0,
-            x: to_f64((h * 13) % 95 + 2),
-            y: to_f64((h * 19) % 95 + 2),
-            heading: to_f64(h) * 0.3,
-            energy: 50.0,
-            age: 0,
-            food_eaten: 0,
-            generation: 0,
-            brain: brain,
-        });
-    }
-
-    // Spawn Predators (species 1)
-    for p in 0 .. pred_count {
-        val brain = create_random_brain((p + 100) * 521 + 13);
-        list_push(orgs, Organism {
-            id: herb_count + p + 1,
-            species: 1,
-            x: to_f64((p * 23 + 45) % 95 + 2),
-            y: to_f64((p * 29 + 50) % 95 + 2),
-            heading: to_f64(p) * 0.5,
-            energy: 65.0,
-            age: 0,
-            food_eaten: 0,
-            generation: 0,
-            brain: brain,
-        });
-    }
-
-    (orgs, foods)
+    val sign = if x < 0.0 && n > 0 { "-" } else { "" }
+    if places == 0 { sign + to_str(n / unit) } else { sign + to_str(n / unit) + "." + frac }
 }
 
-/// Simulate 1 tick of the multi-agent ecosystem
-pub def step_ecosystem(
-    orgs: list<Organism>,
-    foods: list<FoodItem>,
-    tick: i64,
-) -> (list<Organism>, list<FoodItem>, EcoStats) {
-    val next_orgs: list<Organism> = list();
-    val next_foods: list<FoodItem> = list();
-    val eaten_foods: list<i64> = list();
+// ------------------------------------------------------------- geometry --
 
-    val w = 100.0;
-    val h = 100.0;
-    var max_gen: i64 = 0;
-    var total_herb_energy = 0.0;
-    var herb_count: i64 = 0;
-    var pred_count: i64 = 0;
+def wrap(v: f64, size: f64) -> f64 {
+    var out = v
+    while out < 0.0 {
+        out = out + size
+    }
+    while out >= size {
+        out = out - size
+    }
+    out
+}
 
-    // 1. Process each organism
-    for i in 0 .. list_len(orgs) {
-        val o = list_get(orgs, i);
+/// The shortest signed difference `to - from` around a wrapped axis.
+pub def delta(from: f64, to: f64, size: f64) -> f64 {
+    var d = to - from
+    if d > size / 2.0 {
+        d = d - size
+    } else if d < -size / 2.0 {
+        d = d + size
+    }
+    d
+}
 
-        // Find nearest food
-        var min_food_dist_sq = 99999.0;
-        var min_food_angle = 0.0;
-        for f_idx in 0 .. list_len(foods) {
-            val f = list_get(foods, f_idx);
-            val d_sq = toroidal_dist_sq(o.x, o.y, f.x, f.y, w, h);
-            if d_sq < min_food_dist_sq {
-                min_food_dist_sq = d_sq;
-                min_food_angle = atan2_approx(f.y - o.y, f.x - o.x);
-            }
-        }
+pub def cell_of(x: f64, y: f64) -> i64 {
+    val cx = min(COLS - 1, floor(x / CELL) to i64)
+    val cy = min(ROWS - 1, floor(y / CELL) to i64)
+    cy * COLS + cx
+}
 
-        // Find nearest predator (if herbivore) or nearest herbivore (if predator)
-        var min_target_dist_sq = 99999.0;
-        var min_target_angle = 0.0;
-        val target_species = if o.species == 0 { 1 } else { 0 };
+/// The cell `dx`, `dy` cells away from `cell`, wrapping.
+def neighbour(cell: i64, dx: i64, dy: i64) -> i64 {
+    val cx = (cell % COLS + dx + COLS) % COLS
+    val cy = (cell / COLS + dy + ROWS) % ROWS
+    cy * COLS + cx
+}
 
-        for other_idx in 0 .. list_len(orgs) {
-            if other_idx != i {
-                val other = list_get(orgs, other_idx);
-                if other.species == target_species {
-                    val d_sq = toroidal_dist_sq(o.x, o.y, other.x, other.y, w, h);
-                    if d_sq < min_target_dist_sq {
-                        min_target_dist_sq = d_sq;
-                        min_target_angle = atan2_approx(other.y - o.y, other.x - o.x);
+// ------------------------------------------------------------ the index --
+
+/// Creatures grouped by cell: those in cell k are `order[start[k]..start[k+1]]`.
+record Index {
+    start: list<i64>,
+    order: list<i64>,
+}
+
+def index_of(cs: &list<Creature>) -> Index {
+    val n_cells = COLS * ROWS
+    val counts: list<i64> = list()
+    for _k in 0..n_cells {
+        list_push(counts, 0)
+    }
+    val cells: list<i64> = list()
+    for c in cs {
+        val k = cell_of(c.x, c.y)
+        list_push(cells, k)
+        list_set(counts, k, counts[k] + 1)
+    }
+    val start: list<i64> = list(0)
+    for k in 0..n_cells {
+        list_push(start, start[k] + counts[k])
+    }
+    val fill: list<i64> = list()
+    val order: list<i64> = list()
+    for k in 0..n_cells {
+        list_push(fill, start[k])
+    }
+    for _i in 0..list_len(cs) {
+        list_push(order, 0)
+    }
+    for i in 0..list_len(cs) {
+        val k = cells[i]
+        list_set(order, fill[k], i)
+        list_set(fill, k, fill[k] + 1)
+    }
+    Index { start: start, order: order }
+}
+
+/// Something seen: which creature, and where it is relative to the viewer.
+pub copy record Sight {
+    index: i64,
+    dx: f64,
+    dy: f64,
+    dist: f64,
+}
+
+/// The nearest creature of `species` within `range` of (x, y), other than
+/// `skip`, among those not in `gone`.
+def nearest(
+    cs: &list<Creature>,
+    idx: &Index,
+    x: f64,
+    y: f64,
+    range: f64,
+    hunter: bool,
+    gone: &list<bool>,
+) -> option<Sight> {
+    var best: option<Sight> = none()
+    var best_d = range
+    val home = cell_of(x, y)
+    for dy in -1..2 {
+        for dx in -1..2 {
+            val k = neighbour(home, dx, dy)
+            for j in idx.start[k]..idx.start[k + 1] {
+                val i = idx.order[j]
+                val c = &cs[i]
+                if is_hunter(c) == hunter && !gone[i] {
+                    val ddx = delta(x, c.x, WIDTH)
+                    val ddy = delta(y, c.y, HEIGHT)
+                    val d = sqrt(ddx * ddx + ddy * ddy)
+                    if d <= best_d {
+                        best_d = d
+                        best = some(Sight { index: i, dx: ddx, dy: ddy, dist: d })
                     }
                 }
             }
         }
+    }
+    best
+}
 
-        // Normalize sensory inputs for neural brain:
-        // [dist_food, angle_food, dist_target, angle_target, energy_level, bias]
-        val inputs: list<f64> = list();
-        list_push(inputs, min_food_dist_sq / 1000.0);
-        list_push(inputs, min_food_angle - o.heading);
-        list_push(inputs, min_target_dist_sq / 1000.0);
-        list_push(inputs, min_target_angle - o.heading);
-        list_push(inputs, o.energy / 100.0);
-        list_push(inputs, 1.0); // constant bias input
+// ------------------------------------------------------------- creation --
 
-        // Run neural policy
-        val (thrust, steer) = brain_forward(o.brain, inputs);
+/// A fresh world: grass half grown, 80 grazers and, if enabled, 10 hunters,
+/// placed at random.
+pub def world_new(settings: Settings) -> World {
+    val grass: list<f64> = list()
+    for _k in 0..COLS * ROWS {
+        list_push(grass, 0.5)
+    }
+    var w = World {
+        settings: settings,
+        grass: grass,
+        creatures: list(),
+        rng: Rng { state: settings.seed },
+    }
+    for _i in 0..80 {
+        w = spawn_random(w, Species.Grazer, Genome {})
+    }
+    if settings.hunters {
+        for _i in 0..10 {
+            w = spawn_random(w, Species.Hunter, Genome { speed: 1.0, sense: 7.0 })
+        }
+    }
+    w.census = record_census(w.census.clone(), &w)
+    w
+}
 
-        // Movement dynamics
-        val speed = 0.8 + 1.2 * thrust;
-        var next_heading = o.heading + steer * 0.35;
-        var next_x = o.x + speed * cos(next_heading);
-        var next_y = o.y + speed * sin(next_heading);
+def spawn_random(w: World, species: Species, g: Genome) -> World {
+    var out = w
+    val (ux, r1) = out.rng.next()
+    val (uy, r2) = r1.next()
+    val (uh, r3) = r2.next()
+    out.rng = r3
+    val energy = body(&species).child
+    list_push(
+        out.creatures,
+        Creature {
+            id: out.next_id,
+            species: species,
+            x: ux * WIDTH,
+            y: uy * HEIGHT,
+            heading: uh * 6.283185307179586,
+            energy: energy,
+            genome: g,
+        },
+    )
+    out.next_id = out.next_id + 1
+    out
+}
 
-        // Toroidal wrap-around
-        if next_x < 0.0 { next_x = next_x + w; }
-        else if next_x >= w { next_x = next_x - w; };
+/// A child's genome: each gene changed by a relative amount drawn from a
+/// normal distribution, then kept within its limits.
+pub def mutate(g: Genome, amount: f64, rng: Rng) -> (Genome, Rng) {
+    val (a, r1) = rng.gauss()
+    val (b, r2) = r1.gauss()
+    val speed = max(SPEED_MIN, min(SPEED_MAX, g.speed * (1.0 + amount * a)))
+    val sense = max(SENSE_MIN, min(SENSE_MAX, g.sense * (1.0 + amount * b)))
+    (Genome { speed: speed, sense: sense }, r2)
+}
 
-        if next_y < 0.0 { next_y = next_y + h; }
-        else if next_y >= h { next_y = next_y - h; };
+// ------------------------------------------------------------ behaviour --
 
-        // Metabolic energy expenditure
-        val energy_cost = 0.15 + (speed * speed * 0.08);
-        var cur_energy = o.energy - energy_cost;
-        var food_eaten = o.food_eaten;
+/// The chance that a hunter's lunge catches a grazer: the hunter's share of
+/// their combined top speeds.
+pub def catch_chance(hunter_speed: f64, grazer_speed: f64) -> f64 {
+    hunter_speed / (hunter_speed + grazer_speed)
+}
 
-        // Foraging: Eat food if within contact radius (2.2m)
-        if o.species == 0 {
-            for f_idx in 0 .. list_len(foods) {
-                val f = list_get(foods, f_idx);
-                val d_sq = toroidal_dist_sq(next_x, next_y, f.x, f.y, w, h);
-                if d_sq < 4.84 { // 2.2^2
-                    cur_energy = cur_energy + f.energy_val;
-                    food_eaten = food_eaten + 1;
-                    list_push(eaten_foods, f_idx);
-                }
+/// Where a creature moves this tick: a heading and a speed.
+copy record Move {
+    heading: f64,
+    speed: f64,
+}
+
+def wander(c: &Creature, rng: Rng) -> (Move, Rng) {
+    val (z, r) = rng.gauss()
+    (Move { heading: c.heading + 0.4 * z, speed: 0.4 * c.genome.speed }, r)
+}
+
+/// A grazer flees the nearest hunter it notices; otherwise, if its patch is
+/// poor, it heads for the richest neighbouring patch it can see; otherwise
+/// it stays and eats.
+def grazer_move(w: &World, idx: &Index, c: &Creature, gone: &list<bool>, rng: Rng) -> (Move, Rng) {
+    when nearest(&w.creatures, idx, c.x, c.y, c.genome.sense, true, gone) {
+        some(h) => {
+            return (Move { heading: atan2(-h.dy, -h.dx), speed: c.genome.speed }, rng)
+        },
+        none => {},
+    }
+    val home = cell_of(c.x, c.y)
+    if w.grass[home] >= 0.25 {
+        return (Move { heading: c.heading, speed: 0.0 }, rng)
+    }
+    var best = -1
+    var best_grass = w.grass[home] + 0.1
+    for dy in -1..2 {
+        for dx in -1..2 {
+            val k = neighbour(home, dx, dy)
+            val px = (to_f64(k % COLS) + 0.5) * CELL
+            val py = (to_f64(k / COLS) + 0.5) * CELL
+            val ddx = delta(c.x, px, WIDTH)
+            val ddy = delta(c.y, py, HEIGHT)
+            // A patch is seen if its centre is within reach of the senses.
+            if sqrt(ddx * ddx + ddy * ddy) <= c.genome.sense + CELL / 2.0
+                && w.grass[k] > best_grass {
+                best = k
+                best_grass = w.grass[k]
             }
         }
+    }
+    if best < 0 {
+        return wander(c, rng)
+    }
+    val px = (to_f64(best % COLS) + 0.5) * CELL
+    val py = (to_f64(best / COLS) + 0.5) * CELL
+    (
+        Move {
+            heading: atan2(delta(c.y, py, HEIGHT), delta(c.x, px, WIDTH)),
+            speed: 0.7 * c.genome.speed,
+        },
+        rng,
+    )
+}
 
-        // Check survival
-        if cur_energy > 0.0 {
-            // Check Darwinian reproduction threshold (Energy >= 75)
-            if cur_energy >= 75.0 {
-                // Mitotic reproduction: split energy
-                cur_energy = cur_energy * 0.5;
-                val offspring_brain = mutate_brain(o.brain, tick * 97 + o.id, 0.15);
-                val offspring = Organism {
-                    id: o.id + 10000 + tick,
-                    species: o.species,
-                    x: next_x + 0.5,
-                    y: next_y + 0.5,
-                    heading: next_heading + 0.5,
-                    energy: cur_energy,
-                    age: 0,
-                    food_eaten: 0,
-                    generation: o.generation + 1,
-                    brain: offspring_brain,
-                };
-                list_push(next_orgs, offspring);
-                if o.generation + 1 > max_gen {
-                    max_gen = o.generation + 1;
-                }
-            }
+def moved(c: Creature, m: Move) -> Creature {
+    var out = c
+    out.heading = m.heading
+    out.x = wrap(out.x + m.speed * cos(m.heading), WIDTH)
+    out.y = wrap(out.y + m.speed * sin(m.heading), HEIGHT)
+    out
+}
 
-            val updated_org = Organism {
-                id: o.id,
-                species: o.species,
-                x: next_x,
-                y: next_y,
-                heading: next_heading,
-                energy: cur_energy,
-                age: o.age + 1,
-                food_eaten: food_eaten,
-                generation: o.generation,
-                brain: o.brain,
-            };
-            list_push(next_orgs, updated_org);
+def spend(c: Creature, m: Move) -> Creature {
+    val b = body(&c.species)
+    var out = c
+    out.energy = out.energy - b.rest - b.motion * m.speed * m.speed - b.sensing * out.genome.sense
+    out.age = out.age + 1
+    out
+}
 
-            if o.species == 0 {
-                herb_count = herb_count + 1;
-                total_herb_energy = total_herb_energy + cur_energy;
+// ----------------------------------------------------------------- step --
+
+/// One tick: grazers move and eat, hunters chase and catch, everyone pays
+/// for living, the dead are removed, the well fed split, and grass regrows.
+pub def world_step(w: World) -> World {
+    var out = w
+    val n = list_len(out.creatures)
+    val idx = index_of(&out.creatures)
+    val gone: list<bool> = list()
+    for _i in 0..n {
+        list_push(gone, false)
+    }
+    // Grazers, against the hunters' positions at the start of the tick.
+    for i in 0..n {
+        if !is_hunter(&out.creatures[i]) {
+            val c = out.creatures[i].clone()
+            val (m, r) = grazer_move(&out, &idx, &c, &gone, out.rng)
+            out.rng = r
+            var g = spend(moved(c, m), m)
+            val k = cell_of(g.x, g.y)
+            val bite = min(BITE, out.grass[k])
+            list_set(out.grass, k, out.grass[k] - bite)
+            g.energy = g.energy + bite * GRASS_ENERGY
+            list_set(out.creatures, i, g)
+        }
+    }
+    // Hunters, against the grazers where they now are.
+    val after = index_of(&out.creatures)
+    val cause: list<i64> = list()
+    for _i in 0..n {
+        list_push(cause, -1)
+    }
+    for i in 0..n {
+        if is_hunter(&out.creatures[i]) {
+            val c = out.creatures[i].clone()
+            // A resting or well-fed hunter does not hunt.
+            val seen = if c.resting > 0 || c.energy >= SATED {
+                none()
             } else {
-                pred_count = pred_count + 1;
-            };
-
-            if o.generation > max_gen {
-                max_gen = o.generation;
+                nearest(&out.creatures, &after, c.x, c.y, c.genome.sense, false, &gone)
             }
+            val (m, r) = if c.resting > 0 {
+                (Move { heading: c.heading, speed: 0.0 }, out.rng)
+            } else {
+                when seen {
+                    some(p) => (
+                        Move { heading: atan2(p.dy, p.dx), speed: min(c.genome.speed, p.dist) },
+                        out.rng,
+                    ),
+                    none => wander(&c, out.rng),
+                }
+            }
+            out.rng = r
+            var h = spend(moved(c, m), m)
+            h.resting = max(0, h.resting - 1)
+            when seen {
+                some(p) => {
+                    val prey = &out.creatures[p.index]
+                    val ddx = delta(h.x, prey.x, WIDTH)
+                    val ddy = delta(h.y, prey.y, HEIGHT)
+                    if sqrt(ddx * ddx + ddy * ddy) <= CATCH {
+                        // One lunge: the faster of the two is likelier to win.
+                        val (u, r2) = out.rng.next()
+                        out.rng = r2
+                        if u < catch_chance(h.genome.speed, prey.genome.speed) {
+                            list_set(gone, p.index, true)
+                            list_set(cause, p.index, h.id)
+                            h.energy = h.energy + PREY_ENERGY
+                        } else {
+                            h.resting = REST_AFTER_MISS
+                            out.misses = out.misses + 1
+                        }
+                    }
+                },
+                none => {},
+            }
+            list_set(out.creatures, i, h)
         }
     }
-
-    // 2. Re-spawn consumed foods to maintain carrying capacity
-    for f_idx in 0 .. list_len(foods) {
-        var is_eaten = false;
-        for e in 0 .. list_len(eaten_foods) {
-            if list_get(eaten_foods, e) == f_idx {
-                is_eaten = true;
-            }
-        }
-        if is_eaten == false {
-            list_push(next_foods, list_get(foods, f_idx));
+    // Deaths and births.
+    var grazers = 0
+    var hunters = 0
+    for c in out.creatures {
+        if is_hunter(&c) {
+            hunters = hunters + 1
         } else {
-            // Respawn newly located food pellet
-            list_push(next_foods, spawn_food(tick * 37 + f_idx, w, h));
+            grazers = grazers + 1
         }
     }
+    val next: list<Creature> = list()
+    for i in 0..n {
+        val c = out.creatures[i].clone()
+        val death: option<Death> = if gone[i] {
+            some(Death.Eaten(cause[i]))
+        } else if c.energy <= 0.0 {
+            some(Death.Starved)
+        } else if c.age >= body(&c.species).lifespan {
+            some(Death.OldAge)
+        } else {
+            none()
+        }
+        when death {
+            some(d) => {
+                val k = death_kind(&d)
+                if is_hunter(&c) {
+                    list_set(out.hunter_deaths, k, out.hunter_deaths[k] + 1)
+                    hunters = hunters - 1
+                } else {
+                    list_set(out.grazer_deaths, k, out.grazer_deaths[k] + 1)
+                    grazers = grazers - 1
+                }
+            },
+            none => {
+                val b = body(&c.species)
+                if c.energy >= b.split {
+                    val count = if is_hunter(&c) { hunters } else { grazers }
+                    when split(&out, &c, count) {
+                        ok(born) => {
+                            val (parent, child, rng) = born
+                            out.rng = rng
+                            out.next_id = out.next_id + 1
+                            out.births = out.births + 1
+                            if is_hunter(&c) {
+                                hunters = hunters + 1
+                            } else {
+                                grazers = grazers + 1
+                            }
+                            list_push(next, parent)
+                            list_push(next, child)
+                        },
+                        err(_) => {
+                            out.refused = out.refused + 1
+                            list_push(next, c)
+                        },
+                    }
+                } else {
+                    list_push(next, c)
+                }
+            },
+        }
+    }
+    out.creatures = next
+    for k in 0..COLS * ROWS {
+        val g = out.grass[k]
+        list_set(out.grass, k, g + out.settings.regrowth * (1.0 - g))
+    }
+    out.tick = out.tick + 1
+    out.census = record_census(out.census.clone(), &out)
+    out
+}
 
-    val avg_energy = if herb_count > 0 { total_herb_energy / to_f64(herb_count) } else { 0.0 };
-    val stats = EcoStats {
-        herbivore_count: herb_count,
-        predator_count: pred_count,
-        total_food: list_len(next_foods),
-        avg_herbivore_energy: avg_energy,
-        max_generation: max_gen,
-    };
+/// Split `c`: the parent keeps what the child does not take, and the child
+/// gets a mutated copy of the genome. Refused when the species is full.
+pub def split(
+    w: &World,
+    c: &Creature,
+    count: i64,
+) -> result<(Creature, Creature, Rng), BirthRefused> {
+    val limit = if is_hunter(c) { MAX_HUNTERS } else { MAX_GRAZERS }
+    if count >= limit {
+        return err(BirthRefused.Crowded(limit))
+    }
+    val b = body(&c.species)
+    val (g, r1) = mutate(c.genome, w.settings.mutation, w.rng)
+    val (uh, r2) = r1.next()
+    var parent = c.clone()
+    parent.energy = c.energy - b.child
+    val child = Creature {
+        id: w.next_id,
+        species: c.species.clone(),
+        x: c.x,
+        y: c.y,
+        heading: uh * 6.283185307179586,
+        energy: b.child,
+        genome: g,
+        generation: c.generation + 1,
+        resting: 0,
+    }
+    ok((parent, child, r2))
+}
 
-    (next_orgs, next_foods, stats)
+// --------------------------------------------------------------- census --
+
+pub def counts(w: &World) -> (i64, i64) {
+    var grazers = 0
+    var hunters = 0
+    for c in w.creatures {
+        if is_hunter(&c) {
+            hunters = hunters + 1
+        } else {
+            grazers = grazers + 1
+        }
+    }
+    (grazers, hunters)
+}
+
+/// Mean (speed, sense) of the living members of a species; zeros if none.
+pub def mean_genome(w: &World, hunter: bool) -> Genome {
+    var n = 0
+    var speed = 0.0
+    var sense = 0.0
+    for c in w.creatures {
+        if is_hunter(&c) == hunter {
+            n = n + 1
+            speed = speed + c.genome.speed
+            sense = sense + c.genome.sense
+        }
+    }
+    if n == 0 {
+        Genome { speed: 0.0, sense: 0.0 }
+    } else {
+        Genome { speed: speed / to_f64(n), sense: sense / to_f64(n) }
+    }
+}
+
+pub def total_grass(w: &World) -> f64 {
+    var sum = 0.0
+    for g in w.grass {
+        sum = sum + g
+    }
+    sum
+}
+
+/// Ticks of history the charts keep.
+pub const CENSUS_KEEP: i64 = 3000
+
+def push_point(xs: list<f64>, x: f64) -> list<f64> {
+    list_push(xs, x)
+    if list_len(xs) > CENSUS_KEEP {
+        val _old = list_remove(xs, 0)
+    }
+    xs
+}
+
+def record_census(c: Census, w: &World) -> Census {
+    var out = c
+    val (g, h) = counts(w)
+    val gm = mean_genome(w, false)
+    val hm = mean_genome(w, true)
+    out.ticks = push_point(out.ticks, to_f64(w.tick))
+    out.grazers = push_point(out.grazers, to_f64(g))
+    out.hunters = push_point(out.hunters, to_f64(h))
+    out.grass = push_point(out.grass, total_grass(w))
+    out.grazer_speed = push_point(out.grazer_speed, gm.speed)
+    out.hunter_speed = push_point(out.hunter_speed, hm.speed)
+    out.grazer_sense = push_point(out.grazer_sense, gm.sense)
+    out
+}
+
+pub def world_run(w: World, ticks: i64) -> World {
+    var out = w
+    for _i in 0..ticks {
+        out = world_step(out)
+    }
+    out
 }

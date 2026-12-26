@@ -1,6 +1,7 @@
 bring std.ros2
 bring std.math
-bring "autopilot.iris" /// Requires ROS 2, the IRIS ROS 2 bridge and a running `ros2 run turtlesim turtlesim_node`.
+// Requires ROS 2, the IRIS ROS 2 bridge and a running `ros2 run turtlesim turtlesim_node`.
+bring "autopilot.iris"
 
 // A turtlesim autopilot on the real ROS 2 stack:
 //   * services   -- clear the canvas, teleport turtle1, set pen colours, spawn a follower;
@@ -11,41 +12,41 @@ bring "autopilot.iris" /// Requires ROS 2, the IRIS ROS 2 bridge and a running `
 // turtle1 flies a square, pen colour changing per side, while iris_follower
 // pursues it.
 
-def pose_of(m: ROS2Msg) -> Pose2 {
+def pose_of(m: &ROS2Msg) -> Pose2 {
     Pose2 { x: msg_f64(m, "x"), y: msg_f64(m, "y"), theta: msg_f64(m, "theta") }
 }
 
-def drive(p: ROS2Publisher, c: Command) -> bool {
+def drive(p: &ROS2Publisher, c: &Command) -> bool {
     publish_twist(p, make_twist(c.linear, 0.0, 0.0, 0.0, 0.0, c.angular))
 }
 
 // Calls a turtlesim service and returns its response (panics if it does not answer).
-def call(cli: ROS2Client, req: ROS2Msg, what: str) -> ROS2Msg {
+def call(cli: &ROS2Client, req: &ROS2Msg, what: &str) -> ROS2Msg {
     val reply = client_call(cli, req, 5000)
     msg_free(req);
     if is_none(reply) { panic("turtlesim did not answer " + what); };
     unwrap(reply)
 }
 
-def set_pen(pen: ROS2Client, r: i64, g: i64, b: i64, off: bool) -> bool {
-    val req = client_request(pen)
-    msg_set_i64(req, "r", r);
-    msg_set_i64(req, "g", g);
-    msg_set_i64(req, "b", b);
-    msg_set_i64(req, "width", 3);
-    msg_set_i64(req, "off", if off { 1 } else { 0 });
+def set_pen(pen: &ROS2Client, r: i64, g: i64, b: i64, off: bool) -> bool {
+    var req = client_request(pen)
+    req = msg_set_i64(req, "r", r);
+    req = msg_set_i64(req, "g", g);
+    req = msg_set_i64(req, "b", b);
+    req = msg_set_i64(req, "width", 3);
+    req = msg_set_i64(req, "off", if off { 1 } else { 0 });
     call(pen, req, "set_pen");
     true
 }
 
-def broadcast(bc: TfBroadcaster, child: str, p: Pose2) -> bool {
+def broadcast(bc: &TfBroadcaster, child: &str, p: &Pose2) -> bool {
     tf_send(bc, "world", child, Transform {
         translation: Vector3 { x: p.x, y: p.y, z: 0.0 },
         rotation: Quaternion { x: 0.0, y: 0.0, z: yaw_z(p.theta), w: yaw_w(p.theta) }
     })
 }
 
-def gains_of(node: ROS2Node) -> Gains {
+def gains_of(node: &ROS2Node) -> Gains {
     Gains {
         linear: param_f64(node, "linear_gain"),
         angular: param_f64(node, "angular_gain"),
@@ -77,32 +78,32 @@ def main() -> i64 {
 
     // Start at (2, 2) facing north-east, pen up, on a clean canvas.
     assert(set_pen(pen, 255, 255, 255, true));
-    val jump = client_request(teleport)
-    msg_set_f64(jump, "x", 2.0);
-    msg_set_f64(jump, "y", 2.0);
-    msg_set_f64(jump, "theta", PI * 0.25);
+    var jump = client_request(teleport)
+    jump = msg_set_f64(jump, "x", 2.0);
+    jump = msg_set_f64(jump, "y", 2.0);
+    jump = msg_set_f64(jump, "theta", PI * 0.25);
     call(teleport, jump, "teleport_absolute");
     call(clear, client_request(clear), "clear");
 
     // A follower, replacing one left by an earlier run.
     if client_wait_service(kill, 1000) {
-        val old = client_request(kill)
-        msg_set_str(old, "name", "iris_follower");
+        var old = client_request(kill)
+        old = msg_set_str(old, "name", "iris_follower");
         client_call(kill, old, 2000);
         msg_free(old);
     };
-    val born = client_request(spawner)
-    msg_set_f64(born, "x", 9.0);
-    msg_set_f64(born, "y", 9.0);
-    msg_set_f64(born, "theta", PI);
-    msg_set_str(born, "name", "iris_follower");
+    var born = client_request(spawner)
+    born = msg_set_f64(born, "x", 9.0);
+    born = msg_set_f64(born, "y", 9.0);
+    born = msg_set_f64(born, "theta", PI);
+    born = msg_set_str(born, "name", "iris_follower");
     assert(msg_str(call(spawner, born, "spawn"), "name") == "iris_follower");
 
     // Face the first corner with turtlesim's own action.
     val rotate = action_client_create(node, "/turtle1/rotate_absolute", "turtlesim/action/RotateAbsolute")
     assert(action_wait_server(rotate, 5000));
-    val turn = action_goal_msg(rotate)
-    msg_set_f64(turn, "theta", 0.0);
+    var turn = action_goal_msg(rotate)
+    turn = msg_set_f64(turn, "theta", 0.0);
     val turn_token = action_send_goal(rotate, turn)
     msg_free(turn);
     val turned = action_wait_result(rotate, turn_token, 15000)

@@ -31,7 +31,7 @@ pub record WorkerReply {
     note: str = "",
 }
 
-def make_worker_reply_base(kind: WorkerReplyKind, note: str) -> WorkerReply effect alloc {
+def make_worker_reply_base(kind: WorkerReplyKind, note: &str) -> WorkerReply effect alloc {
     val empty_runs: list<StoredRunSummary> = list()
     return WorkerReply {
         kind: kind,
@@ -54,7 +54,7 @@ def make_worker_reply_base(kind: WorkerReplyKind, note: str) -> WorkerReply effe
             pressure_hpa: 0.0,
             wind_kmh: 0.0,
         },
-        note: note,
+        note: note.clone(),
     }
 }
 
@@ -94,8 +94,8 @@ record DesktopGuiCtx {
     running: bool = true,
 }
 
-def build_header_bar(tree: UiTree, st: TelemetryGuiState) -> i64 effect alloc {
-    val a = st.snap.analytics
+def build_header_bar(tree: UiTree, st: &TelemetryGuiState) -> i64 effect alloc {
+    val a = st.snap.analytics.clone()
     val sync_txt = if st.loading {
         "SYNCING..."
     } else if st.tick > 0 {
@@ -105,29 +105,29 @@ def build_header_bar(tree: UiTree, st: TelemetryGuiState) -> i64 effect alloc {
     }
     val run_txt = f"STORED {st.delta.stored_events_total} (+{st.delta.new_events_count})"
     val kids = list(
-        tp_section_title(tree, "hdr_brand", "TERRA PULSE  |  Planetary Telemetry Console"),
+        tp_section_title(&mut tree, "hdr_brand", "TERRA PULSE  |  Planetary Telemetry Console"),
         ui_badge(
-            tree,
+            &mut tree,
             "hdr_alert",
             alert_severity_label(a.overall_alert),
             tp_alert_tone(a.overall_alert),
         ),
-        ui_badge(tree, "hdr_feed", st.feed_slug, UiTone.Neutral),
-        ui_badge(tree, "hdr_sync", sync_txt, UiTone.Neutral),
-        ui_badge(tree, "hdr_db", run_txt, UiTone.Neutral),
-        ui_spacer(tree, 1.0, 10.0, 4.0),
-        ui_toggle(tree, "tog_auto_sync", "Auto Sync", st.auto_sync, UiTone.Secondary),
-        tp_button(tree, "btn_export", "Export SVG/JSON", "act_export_bundle", false),
+        ui_badge(&mut tree, "hdr_feed", st.feed_slug, UiTone.Neutral),
+        ui_badge(&mut tree, "hdr_sync", sync_txt, UiTone.Neutral),
+        ui_badge(&mut tree, "hdr_db", run_txt, UiTone.Neutral),
+        ui_spacer(&mut tree, 1.0, 10.0, 4.0),
+        ui_toggle(&mut tree, "tog_auto_sync", "Auto Sync", st.auto_sync, UiTone.Secondary),
+        tp_button(&mut tree, "btn_export", "Export SVG/JSON", "act_export_bundle", false),
         tp_cta_button(
-            tree,
+            &mut tree,
             "btn_refresh",
             if st.loading { "Syncing..." } else { "Refresh Live" },
             "act_refresh_now",
         ),
     )
-    val row = ui_row(tree, "hdr_row", UiStyle { gap: 8.0, align: UiAlign.Center }, kids)
+    val row = ui_row(&mut tree, "hdr_row", UiStyle { gap: 8.0, align: UiAlign.Center }, kids)
     return ui_card(
-        tree,
+        &mut tree,
         "hdr_card",
         UiStyle {
             bg: tree.theme.panel,
@@ -140,37 +140,37 @@ def build_header_bar(tree: UiTree, st: TelemetryGuiState) -> i64 effect alloc {
     )
 }
 
-def build_kpi_ribbon(tree: UiTree, st: TelemetryGuiState) -> i64 effect alloc {
-    val a = st.snap.analytics
-    val iss = st.snap.iss
+def build_kpi_ribbon(tree: UiTree, st: &TelemetryGuiState) -> i64 effect alloc {
+    val a = st.snap.analytics.clone()
+    val iss = st.snap.iss.clone()
     val top_place = if list_len(st.snap.events) > 0 && a.strongest_idx < list_len(st.snap.events) {
         tp_fit_width(list_get(st.snap.events, a.strongest_idx).place, 24)
     } else {
         "Awaiting USGS feed"
     }
     val k1 = tp_kpi_card(
-        tree,
+        &mut tree,
         "kpi_mag",
         "PEAK SEISMIC",
         if a.total_quakes > 0 { f"M {format_fixed_2(a.max_magnitude)}" } else { "--" },
         f"{a.total_quakes} events ({a.shallow_count}S/{a.intermediate_count}M/{a.deep_count}D)",
     )
     val k2 = tp_kpi_card(
-        tree,
+        &mut tree,
         "kpi_energy",
         "RADIATED ENERGY",
         if a.total_quakes > 0 { f"{format_fixed_2(a.total_energy_log10_j)} log10 J" } else { "--" },
         top_place,
     )
     val k3 = tp_kpi_card(
-        tree,
+        &mut tree,
         "kpi_kp",
         "GEOMAGNETIC KP / AD",
         f"Kp {format_fixed_2(a.kp_latest)}  (Max {format_fixed_1(a.kp_peak)})",
         f"GR b={format_fixed_2(a.gr_fit.b_value)}  R^2={format_fixed_2(a.gr_fit.r2_score)}",
     )
     val k4 = tp_kpi_card(
-        tree,
+        &mut tree,
         "kpi_iss",
         "ISS EPHEMERIS",
         if iss.timestamp_s > 0 { f"{format_fixed_1(iss.altitude_km)} km" } else { "--" },
@@ -180,73 +180,73 @@ def build_kpi_ribbon(tree: UiTree, st: TelemetryGuiState) -> i64 effect alloc {
             "Awaiting orbital vector"
         },
     )
-    return ui_row(tree, "kpi_row", UiStyle { gap: 8.0, min_h: 72.0 }, list(k1, k2, k3, k4))
+    return ui_row(&mut tree, "kpi_row", UiStyle { gap: 8.0, min_h: 72.0 }, list(k1, k2, k3, k4))
 }
 
-def build_viewport_toolbar(tree: UiTree, st: TelemetryGuiState) -> i64 effect alloc {
+def build_viewport_toolbar(tree: UiTree, st: &TelemetryGuiState) -> i64 effect alloc {
     val views = list(
         tp_button(
-            tree,
+            &mut tree,
             "tab_map",
             "Global Map",
             "act_view_map",
             workspace_view_eq(st.active_view, WorkspaceView.GlobalMap),
         ),
         tp_button(
-            tree,
+            &mut tree,
             "tab_ad",
             "AD Regression",
             "act_view_ad",
             workspace_view_eq(st.active_view, WorkspaceView.AdFitView),
         ),
         tp_button(
-            tree,
+            &mut tree,
             "tab_kp",
             "Kp & Archive",
             "act_view_kp",
             workspace_view_eq(st.active_view, WorkspaceView.GeomagneticView),
         ),
         tp_button(
-            tree,
+            &mut tree,
             "tab_wx",
             "Atmosphere",
             "act_view_wx",
             workspace_view_eq(st.active_view, WorkspaceView.AtmosphericView),
         ),
-        ui_spacer(tree, 1.0, 8.0, 4.0),
-        tp_button(tree, "btn_zout", "-", "act_zoom_out", false),
-        tp_button(tree, "btn_zrst", "Reset", "act_map_reset", false),
-        tp_button(tree, "btn_zin", "+", "act_zoom_in", false),
-        tp_button(tree, "btn_f_iss", "ISS", "act_focus_iss", false),
-        tp_button(tree, "btn_f_eq", "Focus EQ", "act_focus_eq", false),
+        ui_spacer(&mut tree, 1.0, 8.0, 4.0),
+        tp_button(&mut tree, "btn_zout", "-", "act_zoom_out", false),
+        tp_button(&mut tree, "btn_zrst", "Reset", "act_map_reset", false),
+        tp_button(&mut tree, "btn_zin", "+", "act_zoom_in", false),
+        tp_button(&mut tree, "btn_f_iss", "ISS", "act_focus_iss", false),
+        tp_button(&mut tree, "btn_f_eq", "Focus EQ", "act_focus_eq", false),
     )
-    return ui_row(tree, "vp_toolbar", UiStyle { gap: 6.0, align: UiAlign.Center }, views)
+    return ui_row(&mut tree, "vp_toolbar", UiStyle { gap: 6.0, align: UiAlign.Center }, views)
 }
 
-def build_layer_toggles_row(tree: UiTree, st: TelemetryGuiState) -> i64 effect alloc {
-    val m = st.map
+def build_layer_toggles_row(tree: UiTree, st: &TelemetryGuiState) -> i64 effect alloc {
+    val m = st.map.clone()
     val cursor_txt = if st.hover_in_map {
         f"Cursor ({format_fixed_2(st.hover_lat)}, {format_fixed_2(st.hover_lon)})"
     } else {
         f"View Center ({format_fixed_1(m.center_lat)}, {format_fixed_1(m.center_lon)})"
     }
     val kids = list(
-        ui_toggle(tree, "tog_arcs", "Arcs", m.show_arcs, UiTone.Secondary),
-        ui_toggle(tree, "tog_footprint", "ISS Ring", m.show_footprint, UiTone.Secondary),
-        ui_toggle(tree, "tog_wx", "Weather", m.show_weather, UiTone.Secondary),
-        ui_toggle(tree, "tog_labels", "Labels", m.show_labels, UiTone.Secondary),
-        ui_spacer(tree, 1.0, 6.0, 4.0),
-        tp_muted_text(tree, "vp_cursor_lbl", cursor_txt),
+        ui_toggle(&mut tree, "tog_arcs", "Arcs", m.show_arcs, UiTone.Secondary),
+        ui_toggle(&mut tree, "tog_footprint", "ISS Ring", m.show_footprint, UiTone.Secondary),
+        ui_toggle(&mut tree, "tog_wx", "Weather", m.show_weather, UiTone.Secondary),
+        ui_toggle(&mut tree, "tog_labels", "Labels", m.show_labels, UiTone.Secondary),
+        ui_spacer(&mut tree, 1.0, 6.0, 4.0),
+        tp_muted_text(&mut tree, "vp_cursor_lbl", cursor_txt),
     )
-    return ui_row(tree, "vp_layers_row", UiStyle { gap: 10.0, align: UiAlign.Center }, kids)
+    return ui_row(&mut tree, "vp_layers_row", UiStyle { gap: 10.0, align: UiAlign.Center }, kids)
 }
 
-def build_viewport_card(tree: UiTree, st: TelemetryGuiState) -> i64 effect alloc {
-    val bar = build_viewport_toolbar(tree, st)
-    val layers = build_layer_toggles_row(tree, st)
+def build_viewport_card(tree: UiTree, st: &TelemetryGuiState) -> i64 effect alloc {
+    val bar = build_viewport_toolbar(&mut tree, st)
+    val layers = build_layer_toggles_row(&mut tree, st)
     val empty_kids: list<i64> = list()
     val canvas_slot = ui_card(
-        tree,
+        &mut tree,
         "map_viewport",
         UiStyle {
             bg: rgb(14, 18, 25),
@@ -263,9 +263,9 @@ def build_viewport_card(tree: UiTree, st: TelemetryGuiState) -> i64 effect alloc
     } else {
         st.status_note
     }
-    val footer = tp_muted_text(tree, "vp_status_footer", tp_fit_width(latency_txt, 92))
+    val footer = tp_muted_text(&mut tree, "vp_status_footer", tp_fit_width(latency_txt, 92))
     return ui_card(
-        tree,
+        &mut tree,
         "vp_outer_card",
         UiStyle {
             bg: tree.theme.panel,
@@ -279,91 +279,91 @@ def build_viewport_card(tree: UiTree, st: TelemetryGuiState) -> i64 effect alloc
     )
 }
 
-def build_feed_buttons_row(tree: UiTree, feed_slug: str) -> i64 effect alloc {
-    val lbl = tp_muted_text(tree, "flt_feed_lbl", "Feed:  ")
+def build_feed_buttons_row(tree: UiTree, feed_slug: &str) -> i64 effect alloc {
+    val lbl = tp_muted_text(&mut tree, "flt_feed_lbl", "Feed:  ")
     return ui_row(
-        tree,
+        &mut tree,
         "flt_feeds_row",
         UiStyle { gap: 6.0, align: UiAlign.Center },
         list(
             lbl,
-            tp_button(tree, "fd_all", "all_day", "act_feed_all_day", feed_slug == "all_day"),
-            tp_button(tree, "fd_25d", "2.5_day", "act_feed_2.5_day", feed_slug == "2.5_day"),
-            tp_button(tree, "fd_25w", "2.5_week", "act_feed_2.5_week", feed_slug == "2.5_week"),
-            tp_button(tree, "fd_45w", "4.5_week", "act_feed_4.5_week", feed_slug == "4.5_week"),
-            ui_spacer(tree, 1.0, 2.0, 2.0),
+            tp_button(&mut tree, "fd_all", "all_day", "act_feed_all_day", feed_slug == "all_day"),
+            tp_button(&mut tree, "fd_25d", "2.5_day", "act_feed_2.5_day", feed_slug == "2.5_day"),
+            tp_button(&mut tree, "fd_25w", "2.5_week", "act_feed_2.5_week", feed_slug == "2.5_week"),
+            tp_button(&mut tree, "fd_45w", "4.5_week", "act_feed_4.5_week", feed_slug == "4.5_week"),
+            ui_spacer(&mut tree, 1.0, 2.0, 2.0),
         ),
     )
 }
 
 def build_depth_buttons_row(tree: UiTree, depth_filter: DepthFilter) -> i64 effect alloc {
-    val lbl = tp_muted_text(tree, "flt_dep_lbl", "Depth:")
+    val lbl = tp_muted_text(&mut tree, "flt_dep_lbl", "Depth:")
     return ui_row(
-        tree,
+        &mut tree,
         "flt_depth_row",
         UiStyle { gap: 6.0, align: UiAlign.Center },
         list(
             lbl,
             tp_button(
-                tree,
+                &mut tree,
                 "df_all",
                 "All",
                 "act_flt_all",
                 depth_filter_eq(depth_filter, DepthFilter.AllRegimes),
             ),
             tp_button(
-                tree,
+                &mut tree,
                 "df_sh",
                 "Shallow",
                 "act_flt_shallow",
                 depth_filter_eq(depth_filter, DepthFilter.ShallowOnly),
             ),
             tp_button(
-                tree,
+                &mut tree,
                 "df_md",
                 "Mid",
                 "act_flt_mid",
                 depth_filter_eq(depth_filter, DepthFilter.MidOnly),
             ),
             tp_button(
-                tree,
+                &mut tree,
                 "df_dp",
                 "Deep",
                 "act_flt_deep",
                 depth_filter_eq(depth_filter, DepthFilter.DeepOnly),
             ),
-            ui_spacer(tree, 1.0, 2.0, 2.0),
+            ui_spacer(&mut tree, 1.0, 2.0, 2.0),
         ),
     )
 }
 
-def build_filter_panel(tree: UiTree, st: TelemetryGuiState) -> i64 effect alloc {
-    val feeds = build_feed_buttons_row(tree, st.feed_slug)
-    val depths = build_depth_buttons_row(tree, st.depth_filter)
+def build_filter_panel(tree: UiTree, st: &TelemetryGuiState) -> i64 effect alloc {
+    val feeds = build_feed_buttons_row(&mut tree, st.feed_slug)
+    val depths = build_depth_buttons_row(&mut tree, st.depth_filter)
     val slider = ui_slider_range(
-        tree,
+        &mut tree,
         "sldr_min_mag",
         f"Minimum Magnitude Filter (M >= {format_fixed_1(st.min_mag)})",
         st.min_mag,
         UiSize { w: 0.0, h: 7.0 },
     )
     val search_row = ui_row(
-        tree,
+        &mut tree,
         "flt_search_row",
         UiStyle { gap: 6.0, align: UiAlign.Center },
         list(
             ui_text_input(
-                tree,
+                &mut tree,
                 "inp_search",
                 st.search_text,
                 "Filter place, USGS ID, magType...",
                 UiStyle { flex: 1.0, min_h: 30.0 },
             ),
-            tp_button(tree, "btn_clr_search", "Clear", "act_clear_search", false),
+            tp_button(&mut tree, "btn_clr_search", "Clear", "act_clear_search", false),
         ),
     )
     return ui_card(
-        tree,
+        &mut tree,
         "flt_card",
         UiStyle {
             bg: tree.theme.panel,
@@ -376,11 +376,11 @@ def build_filter_panel(tree: UiTree, st: TelemetryGuiState) -> i64 effect alloc 
     )
 }
 
-def format_catalog_row_text(ev: SeismicEvent) -> str effect alloc, throw {
+def format_catalog_row_text(ev: &SeismicEvent) -> str effect alloc, throw {
     val mag_s = tp_fit_width(f"M{format_fixed_1(ev.magnitude)}", 6)
     val dep_s = tp_fit_width(f"{format_fixed_0(ev.coord.depth_km)}km", 6)
-    val plc_s = tp_fit_width(ev.place, 24)
-    val tim_s = tp_short_time_utc(ev.time_utc)
+    val plc_s = tp_fit_width(ev.place.clone(), 24)
+    val tim_s = tp_short_time_utc(ev.time_utc.clone())
     return f"{mag_s} {dep_s} {plc_s} {tim_s}"
 }
 
@@ -392,15 +392,15 @@ def build_catalog_header_row(
     total_pages: i64,
 ) -> i64 effect alloc {
     return ui_row(
-        tree,
+        &mut tree,
         "cat_top_row",
         UiStyle { gap: 6.0, align: UiAlign.Center },
         list(
-            tp_section_title(tree, "cat_title", f"SEISMIC CATALOG ({shown_cnt}/{total_cnt})"),
-            ui_spacer(tree, 1.0, 4.0, 4.0),
-            tp_button(tree, "btn_prev_p", "<", "act_page_prev", false),
-            tp_muted_text(tree, "cat_page_lbl", f"{page + 1}/{total_pages}"),
-            tp_button(tree, "btn_next_p", ">", "act_page_next", false),
+            tp_section_title(&mut tree, "cat_title", f"SEISMIC CATALOG ({shown_cnt}/{total_cnt})"),
+            ui_spacer(&mut tree, 1.0, 4.0, 4.0),
+            tp_button(&mut tree, "btn_prev_p", "<", "act_page_prev", false),
+            tp_muted_text(&mut tree, "cat_page_lbl", f"{page + 1}/{total_pages}"),
+            tp_button(&mut tree, "btn_next_p", ">", "act_page_next", false),
         ),
     )
 }
@@ -422,8 +422,8 @@ def append_catalog_rows(
         val ev = list_get(st.snap.events, list_get(idxs, k))
         val is_sel = ev.event_id == st.selected_event_id
         val row_node = ui_table_row_selectable(
-            tree,
-            f"sel_eq_{ev.event_id}",
+            &mut tree,
+            f"sel_eq_{ev.event_id.clone()}",
             format_catalog_row_text(ev),
             is_sel,
             if is_sel { UiTone.Secondary } else { tp_event_row_tone(ev) },
@@ -433,13 +433,13 @@ def append_catalog_rows(
     if list_len(idxs) == 0 {
         val _ = list_push(
             rows,
-            tp_muted_text(tree, "cat_empty_lbl", "No seismic events match active filter criteria."),
+            tp_muted_text(&mut tree, "cat_empty_lbl", "No seismic events match active filter criteria."),
         )
     }
     return 0
 }
 
-def build_catalog_panel(tree: UiTree, st: TelemetryGuiState) -> i64 effect alloc, throw {
+def build_catalog_panel(tree: UiTree, st: &TelemetryGuiState) -> i64 effect alloc, throw {
     val idxs = filtered_event_indices(st)
     val total = list_len(idxs)
     val page_size = 8
@@ -453,21 +453,21 @@ def build_catalog_panel(tree: UiTree, st: TelemetryGuiState) -> i64 effect alloc
     }
     val start_i = page * page_size
     val end_i = if start_i + page_size < total { start_i + page_size } else { total }
-    val hdr_row = build_catalog_header_row(tree, total, list_len(st.snap.events), page, total_pages)
+    val hdr_row = build_catalog_header_row(&mut tree, total, list_len(st.snap.events), page, total_pages)
     val rows: list<
         i64
     > = list(
         hdr_row,
         ui_table_header(
-            tree,
+            &mut tree,
             "cat_col_hdr",
             "MAG    DEPTH  LOCATION                 UTC     ",
             UiStyle {},
         ),
     )
-    val _ = append_catalog_rows(tree, st, idxs, (start_i, end_i), rows)
+    val _ = append_catalog_rows(&mut tree, st.clone(), idxs, (start_i, end_i), &mut rows)
     return ui_card(
-        tree,
+        &mut tree,
         "cat_card",
         UiStyle {
             bg: tree.theme.panel,
@@ -483,8 +483,8 @@ def build_catalog_panel(tree: UiTree, st: TelemetryGuiState) -> i64 effect alloc
 
 def build_inspector_detail_rows(
     tree: UiTree,
-    st: TelemetryGuiState,
-    ev: SeismicEvent,
+    st: &TelemetryGuiState,
+    ev: &SeismicEvent,
     hdr: i64,
 ) -> list<i64> effect alloc {
     val d_iss = if st.snap.iss.timestamp_s > 0 {
@@ -498,30 +498,30 @@ def build_inspector_detail_rows(
         0.0
     }
     val reg = depth_regime_label(depth_regime(ev.coord.depth_km))
-    val l1 = f"{ev.event_id}  |  {tp_fit_width(ev.place, 34)}"
-    val l2 = f"M{format_fixed_2(ev.magnitude)} ({ev.mag_type})  |  ({format_fixed_2(ev.coord.lat_deg)}, {format_fixed_2(ev.coord.lon_deg)})  |  {format_fixed_1(ev.coord.depth_km)} km [{reg}]"
+    val l1 = f"{ev.event_id.clone()}  |  {tp_fit_width(ev.place.clone(), 34)}"
+    val l2 = f"M{format_fixed_2(ev.magnitude)} ({ev.mag_type.clone()})  |  ({format_fixed_2(ev.coord.lat_deg)}, {format_fixed_2(ev.coord.lon_deg)})  |  {format_fixed_1(ev.coord.depth_km)} km [{reg}]"
     val l3 = f"Energy: {format_fixed_2(seismic_log10_energy_j(ev.magnitude))} log10 J   |   Stn={ev.station_count}  Gap={format_fixed_0(ev.gap_deg)} deg"
-    val l4 = f"ISS Distance: {format_fixed_1(d_iss)} km   |   Observed: {ev.time_utc}"
+    val l4 = f"ISS Distance: {format_fixed_1(d_iss)} km   |   Observed: {ev.time_utc.clone()}"
     return list(
         hdr,
-        tp_mono_text(tree, "insp_l1", l1),
-        tp_mono_text(tree, "insp_l2", l2),
-        tp_muted_text(tree, "insp_l3", l3),
-        tp_muted_text(tree, "insp_l4", l4),
+        tp_mono_text(&mut tree, "insp_l1", l1),
+        tp_mono_text(&mut tree, "insp_l2", l2),
+        tp_muted_text(&mut tree, "insp_l3", l3),
+        tp_muted_text(&mut tree, "insp_l4", l4),
     )
 }
 
-def build_inspector_panel(tree: UiTree, st: TelemetryGuiState) -> i64 effect alloc {
+def build_inspector_panel(tree: UiTree, st: &TelemetryGuiState) -> i64 effect alloc {
     val hdr = ui_row(
-        tree,
+        &mut tree,
         "insp_hdr_row",
         UiStyle { gap: 6.0, align: UiAlign.Center },
         list(
-            tp_section_title(tree, "insp_title", "ENTITY INSPECTOR"),
-            ui_spacer(tree, 1.0, 4.0, 4.0),
-            tp_button(tree, "btn_insp_focus", "Center Map", "act_focus_eq", false),
+            tp_section_title(&mut tree, "insp_title", "ENTITY INSPECTOR"),
+            ui_spacer(&mut tree, 1.0, 4.0, 4.0),
+            tp_button(&mut tree, "btn_insp_focus", "Center Map", "act_focus_eq", false),
             tp_cta_button(
-                tree,
+                &mut tree,
                 "btn_probe_wx",
                 if st.weather_probing { "Probing..." } else { "Probe Weather" },
                 "act_probe_wx",
@@ -529,18 +529,18 @@ def build_inspector_panel(tree: UiTree, st: TelemetryGuiState) -> i64 effect all
         ),
     )
     val lines = when resolve_selected_event_idx(st) {
-        some(idx) => build_inspector_detail_rows(tree, st, list_get(st.snap.events, idx), hdr),
+        some(idx) => build_inspector_detail_rows(&mut tree, st, list_get(st.snap.events, idx), hdr),
         none => list(
             hdr,
             tp_muted_text(
-                tree,
+                &mut tree,
                 "insp_empty",
                 "Select an event on the Global Map or Catalog table.",
             ),
         ),
     }
     return ui_card(
-        tree,
+        &mut tree,
         "insp_card",
         UiStyle {
             bg: tree.theme.panel,
@@ -555,33 +555,33 @@ def build_inspector_panel(tree: UiTree, st: TelemetryGuiState) -> i64 effect all
 }
 
 /// Build the full TerraPulse enterprise desktop widget hierarchy inside `tree`.
-pub def build_terra_pulse_tree(st: TelemetryGuiState, tree: UiTree) -> i64 effect alloc, throw {
-    val hdr = build_header_bar(tree, st)
-    val kpis = build_kpi_ribbon(tree, st)
-    val vp = build_viewport_card(tree, st)
+pub def build_terra_pulse_tree(st: &TelemetryGuiState, tree: UiTree) -> i64 effect alloc, throw {
+    val hdr = build_header_bar(&mut tree, st)
+    val kpis = build_kpi_ribbon(&mut tree, st)
+    val vp = build_viewport_card(&mut tree, st)
     val left_col = ui_col(
-        tree,
+        &mut tree,
         "left_col",
         UiStyle { gap: 8.0, flex: 1.55, align: UiAlign.Stretch },
         list(kpis, vp),
     )
-    val flt = build_filter_panel(tree, st)
-    val cat = build_catalog_panel(tree, st)
-    val insp = build_inspector_panel(tree, st)
+    val flt = build_filter_panel(&mut tree, st)
+    val cat = build_catalog_panel(&mut tree, st)
+    val insp = build_inspector_panel(&mut tree, st)
     val right_col = ui_col(
-        tree,
+        &mut tree,
         "right_col",
         UiStyle { gap: 8.0, flex: 1.0, min_w: 420.0, max_w: 500.0, align: UiAlign.Stretch },
         list(flt, cat, insp),
     )
     val body = ui_row(
-        tree,
+        &mut tree,
         "body_split",
         UiStyle { gap: 10.0, flex: 1.0, align: UiAlign.Stretch },
         list(left_col, right_col),
     )
     return ui_col(
-        tree,
+        &mut tree,
         "tp_root",
         UiStyle { padding: 10.0, gap: 8.0, align: UiAlign.Stretch },
         list(hdr, body),
@@ -597,15 +597,15 @@ record WorkerLoopState {
     elapsed_ms: i64,
 }
 
-def make_worker_error_reply(err_val: TelemetryError) -> WorkerReply effect alloc {
+def make_worker_error_reply(err_val: &TelemetryError) -> WorkerReply effect alloc {
     return make_worker_reply_base(WorkerReplyKind.WorkerError, format_telemetry_error(err_val))
 }
 
 def persist_worker_snapshot(
-    wcfg: WorkerRuntimeCfg,
-    snap: ObservatorySnapshot,
+    wcfg: &WorkerRuntimeCfg,
+    snap: &ObservatorySnapshot,
 ) -> (HistoryDelta, list<StoredRunSummary>) effect ffi, alloc, time {
-    val a = snap.analytics
+    val a = snap.analytics.clone()
     val empty_runs: list<StoredRunSummary> = list()
     val fallback = HistoryDelta {
         prior_runs: 0,
@@ -630,7 +630,7 @@ def persist_worker_snapshot(
     return (delta, recent)
 }
 
-def clone_telemetry_error_detached(e: TelemetryError) -> TelemetryError {
+def clone_telemetry_error_detached(e: &TelemetryError) -> TelemetryError {
     return when e {
         TelemetryError.Transport(m) => TelemetryError.Transport(clone_str_detached(m)),
         TelemetryError.HttpCode(c, m) => TelemetryError.HttpCode(c, clone_str_detached(m)),
@@ -653,9 +653,9 @@ def zero_surface_weather() -> SurfaceWeather {
 }
 
 def parse_stage1_bodies(
-    usgs_body: str,
-    noaa_body: str,
-    iss_body: str,
+    usgs_body: &str,
+    noaa_body: &str,
+    iss_body: &str,
 ) -> result<ObservatorySnapshot, TelemetryError> effect alloc, thread {
     val events = parse_usgs_csv(usgs_body)?
     val kps = parse_noaa_kp_json(noaa_body)?
@@ -681,7 +681,7 @@ record Stage1RawBodies {
 
 def run_stage1_in_pool(
     pool: i64,
-    raw: Stage1RawBodies,
+    raw: &Stage1RawBodies,
     ok_out: list<ObservatorySnapshot>,
     err_out: list<TelemetryError>,
 ) -> i64 effect ffi, alloc, thread {
@@ -703,15 +703,15 @@ def run_stage1_in_pool(
 }
 
 def parse_stage1_and_analyze_pooled(
-    usgs_body: str,
-    noaa_body: str,
-    iss_body: str,
+    usgs_body: &str,
+    noaa_body: &str,
+    iss_body: &str,
 ) -> result<ObservatorySnapshot, TelemetryError> effect ffi, alloc, thread {
     val ok_out: list<ObservatorySnapshot> = list()
     val err_out: list<TelemetryError> = list()
-    val raw = Stage1RawBodies { usgs: usgs_body, noaa: noaa_body, iss: iss_body }
+    val raw = Stage1RawBodies { usgs: usgs_body.clone(), noaa: noaa_body.clone(), iss: iss_body.clone() }
     val pool = ui_frame_pool_begin()
-    val status = run_stage1_in_pool(pool, raw, ok_out, err_out)
+    val status = run_stage1_in_pool(pool, raw, &mut ok_out, &mut err_out)
     val _freed = ui_frame_pool_destroy(pool)
     if status == 0 && list_len(ok_out) > 0 {
         return ok(list_get(ok_out, 0))
@@ -725,7 +725,7 @@ def parse_stage1_and_analyze_pooled(
 def attach_stage2_weather(
     snap1: ObservatorySnapshot,
 ) -> (ObservatorySnapshot, i64) effect net, alloc, thread, time, throw {
-    val (weather, ms2) = fetch_stage2_weather(snap1.events, snap1.iss, snap1.analytics)
+    val (weather, ms2) = fetch_stage2_weather(snap1.events.clone(), snap1.iss.clone(), snap1.analytics.clone())
     val snap = ObservatorySnapshot {
         events: snap1.events,
         kps: snap1.kps,
@@ -737,7 +737,7 @@ def attach_stage2_weather(
 }
 
 def fetch_worker_snapshot_reply(
-    wcfg: WorkerRuntimeCfg,
+    wcfg: &WorkerRuntimeCfg,
 ) -> WorkerReply effect net, ffi, alloc, thread, time, throw {
     val usgs_url = when resolve_usgs_feed_url(wcfg.feed_slug) {
         ok(u) => u,
@@ -781,7 +781,7 @@ def run_worker_fetch_cycle(
     var next_delta = ws.last_delta
     when pkt.kind {
         WorkerReplyKind.LiveSnapshot => {
-            next_snap = pkt.snap
+            next_snap = pkt.snap.clone()
             next_delta = pkt.delta
         },
         _ => {},
@@ -797,7 +797,7 @@ def run_worker_fetch_cycle(
     }
 }
 
-def send_worker_error(tick_ch: chan<WorkerReply>, e: TelemetryError) -> i64 effect alloc {
+def send_worker_error(tick_ch: chan<WorkerReply>, e: &TelemetryError) -> i64 effect alloc {
     val pkt = make_worker_reply_base(WorkerReplyKind.WorkerError, format_telemetry_error(e))
     send(tick_ch, pkt)
     return 1
@@ -824,7 +824,7 @@ def make_probed_weather_reply(wx: SurfaceWeather) -> WorkerReply effect alloc {
 }
 
 def run_worker_probe_weather(
-    label: str,
+    label: &str,
     lat: f64,
     lon: f64,
     tick_ch: chan<WorkerReply>,
@@ -850,9 +850,9 @@ def run_worker_probe_weather(
 }
 
 def export_worker_bundle(
-    cfg: WorkerRuntimeCfg,
-    snap: ObservatorySnapshot,
-    delta: HistoryDelta,
+    cfg: &WorkerRuntimeCfg,
+    snap: &ObservatorySnapshot,
+    delta: &HistoryDelta,
 ) -> WorkerReply effect fs, alloc {
     val svg_xml = build_observatory_svg(snap)
     val svg_res = write_text_checked(cfg.svg_path, svg_xml)
@@ -872,14 +872,14 @@ def export_worker_bundle(
 
 def worker_apply_cmd(
     ws: WorkerLoopState,
-    cmd: GuiWorkerCmd,
+    cmd: &GuiWorkerCmd,
     tick_ch: chan<WorkerReply>,
 ) -> WorkerLoopState effect net, fs, alloc {
     return when cmd {
         GuiWorkerCmd.NoOp => ws,
         GuiWorkerCmd.FetchFeed(slug) => WorkerLoopState {
             cfg: WorkerRuntimeCfg {
-                feed_slug: slug,
+                feed_slug: slug.clone(),
                 db_path: ws.cfg.db_path,
                 svg_path: ws.cfg.svg_path,
                 json_path: ws.cfg.json_path,
@@ -935,7 +935,7 @@ def drain_worker_cmd_queue(
 }
 
 def run_worker_event_loop(
-    wcfg: WorkerRuntimeCfg,
+    wcfg: &WorkerRuntimeCfg,
     tick_ch: chan<WorkerReply>,
     cmd_ch: chan<GuiWorkerCmd>,
     stop_ch: chan<i64>,
@@ -950,7 +950,7 @@ def run_worker_event_loop(
         prev_max_mag: 0.0,
     }
     var ws = WorkerLoopState {
-        cfg: wcfg,
+        cfg: wcfg.clone(),
         last_snap: empty_observatory_snapshot(),
         last_delta: empty_delta,
         force_now: true,
@@ -999,7 +999,7 @@ def spawn_telemetry_worker(
     return 0
 }
 
-def gui_with_status_note(cur: TelemetryGuiState, note: str, clear_busy: bool) -> TelemetryGuiState {
+def gui_with_status_note(cur: TelemetryGuiState, note: &str, clear_busy: bool) -> TelemetryGuiState {
     return TelemetryGuiState {
         feed_slug: cur.feed_slug,
         active_view: cur.active_view,
@@ -1018,7 +1018,7 @@ def gui_with_status_note(cur: TelemetryGuiState, note: str, clear_busy: bool) ->
         hover_lon: cur.hover_lon,
         hover_in_map: cur.hover_in_map,
         hovered_event_id: cur.hovered_event_id,
-        status_note: note,
+        status_note: note.clone(),
         db_path: cur.db_path,
         svg_path: cur.svg_path,
         json_path: cur.json_path,
@@ -1071,9 +1071,9 @@ def drain_worker_replies(
 }
 
 def extract_map_event_interactions(
-    app: TelemetryGuiState,
+    app: &TelemetryGuiState,
     map_r: UiRect,
-    events: list<HostEvent>,
+    events: &list<HostEvent>,
     px_end: f64,
     py_end: f64,
 ) -> (str, str, f64, f64, bool, f64) effect alloc {
@@ -1086,7 +1086,7 @@ def extract_map_event_interactions(
                 if ev.button == 0 && rect_contains(map_r, ev.x, ev.y) {
                     when hit_test_map_quake(app, map_r, ev.x, ev.y) {
                         some(eid) => {
-                            pick_id = eid
+                            pick_id = eid.clone()
                         },
                         none => {},
                     }
@@ -1123,14 +1123,14 @@ def extract_map_event_interactions(
 def eval_gui_events_in_pool(
     pool: i64,
     ctx: DesktopGuiCtx,
-    events: list<HostEvent>,
+    events: &list<HostEvent>,
     size: UiSize,
     out_picks: list<GuiEventPick>,
 ) -> i64 effect ffi, alloc, throw {
     var tree = ui_with_theme(tp_enterprise_theme())
-    val root = build_terra_pulse_tree(ctx.app, tree)
+    val root = build_terra_pulse_tree(ctx.app, &mut tree)
     tree = ui_layout(ui_set_root(tree, root), size.w, size.h)
-    val next_ui = ui_process_events(tree, ui_clear_events(ctx.ui_st), events)
+    val next_ui = ui_process_events(tree.clone(), ui_clear_events(ctx.ui_st), events)
     val map_r = when ui_find_node_key(tree, "map_viewport") {
         some(idx) => list_get(tree.nodes, idx).layout,
         none => UiRect {},
@@ -1160,7 +1160,7 @@ def eval_gui_events_in_pool(
     return 0
 }
 
-def apply_map_wheel_zoom(st: TelemetryGuiState, pick: GuiEventPick) -> MapViewport {
+def apply_map_wheel_zoom(st: TelemetryGuiState, pick: &GuiEventPick) -> MapViewport {
     val m = st.map
     if abs_f64(pick.wheel_steps) <= 0.01
         || !workspace_view_eq(st.active_view, WorkspaceView.GlobalMap) {
@@ -1194,14 +1194,14 @@ def apply_map_wheel_zoom(st: TelemetryGuiState, pick: GuiEventPick) -> MapViewpo
     }
 }
 
-def apply_hover_and_wheel(st: TelemetryGuiState, pick: GuiEventPick) -> TelemetryGuiState {
+def apply_hover_and_wheel(st: TelemetryGuiState, pick: &GuiEventPick) -> TelemetryGuiState {
     return TelemetryGuiState {
-        feed_slug: st.feed_slug,
+        feed_slug: st.feed_slug.clone(),
         active_view: st.active_view,
         depth_filter: st.depth_filter,
         min_mag: st.min_mag,
-        search_text: st.search_text,
-        selected_event_id: st.selected_event_id,
+        search_text: st.search_text.clone(),
+        selected_event_id: st.selected_event_id.clone(),
         table_page: st.table_page,
         auto_sync: st.auto_sync,
         loading: st.loading,
@@ -1212,13 +1212,13 @@ def apply_hover_and_wheel(st: TelemetryGuiState, pick: GuiEventPick) -> Telemetr
         hover_lat: pick.hover_lat,
         hover_lon: pick.hover_lon,
         hover_in_map: pick.in_map,
-        hovered_event_id: pick.hover_id,
-        status_note: st.status_note,
-        db_path: st.db_path,
-        svg_path: st.svg_path,
-        json_path: st.json_path,
+        hovered_event_id: pick.hover_id.clone(),
+        status_note: st.status_note.clone(),
+        db_path: st.db_path.clone(),
+        svg_path: st.svg_path.clone(),
+        json_path: st.json_path.clone(),
         enable_db: st.enable_db,
-        map: apply_map_wheel_zoom(st, pick),
+        map: apply_map_wheel_zoom(st.clone(), pick),
         snap: st.snap,
         delta: st.delta,
         recent_runs: st.recent_runs,
@@ -1228,12 +1228,12 @@ def apply_hover_and_wheel(st: TelemetryGuiState, pick: GuiEventPick) -> Telemetr
 
 def paint_terra_pulse_in_pool(
     app: TelemetryGuiState,
-    ui_st: UiState,
+    ui_st: &UiState,
     buf: DrawBuffer,
     size: UiSize,
 ) -> i64 effect ffi, alloc, throw {
     var tree = ui_with_theme(tp_enterprise_theme())
-    val root = build_terra_pulse_tree(app, tree)
+    val root = build_terra_pulse_tree(app, &mut tree)
     tree = ui_layout(ui_set_root(tree, root), size.w, size.h)
     val painted = ui_paint(tree, ui_st, buf)
     val _done = paint_active_viewport_overlay(painted, tree, app)
@@ -1241,18 +1241,18 @@ def paint_terra_pulse_in_pool(
 }
 
 def render_desktop_frame_pooled(
-    env: DesktopGuiEnv,
+    env: &DesktopGuiEnv,
     ctx: DesktopGuiCtx,
     size: UiSize,
 ) -> DesktopGuiCtx effect ffi, alloc, throw {
     val pool = ui_frame_pool_begin()
-    val _ok = paint_terra_pulse_in_pool(ctx.app, ctx.ui_st, ctx.buf, size)
+    val _ok = paint_terra_pulse_in_pool(ctx.app.clone(), ctx.ui_st, ctx.buf, size)
     val _freed = ui_frame_pool_destroy(pool)
     val _sub = ui_native_submit(env.lib, ctx.buf)
     val clean_ui = ui_state_mark_clean(ctx.ui_st)
     return DesktopGuiCtx {
         app: ctx.app,
-        ui_st: clean_ui,
+        ui_st: clean_ui.clone(),
         buf: ctx.buf,
         last_w: size.w,
         last_h: size.h,
@@ -1262,7 +1262,7 @@ def render_desktop_frame_pooled(
 }
 
 def process_polled_events(
-    env: DesktopGuiEnv,
+    env: &DesktopGuiEnv,
     ctx: DesktopGuiCtx,
     size: UiSize,
 ) -> DesktopGuiCtx effect ffi, alloc, throw {
@@ -1273,7 +1273,7 @@ def process_polled_events(
         return ctx
     }
     val out_picks: list<GuiEventPick> = list()
-    val _ev_rc = eval_gui_events_in_pool(pool, ctx, events, size, out_picks)
+    val _ev_rc = eval_gui_events_in_pool(pool, ctx.clone(), events, size, &mut out_picks)
     if list_len(out_picks) == 0 {
         val _d = ui_frame_pool_destroy(pool)
         return ctx
@@ -1282,11 +1282,11 @@ def process_polled_events(
     // The pick itself was detached onto the main heap; everything else from
     // the poll (the event list, HostEvent records, transient trees) dies here.
     val _d = ui_frame_pool_destroy(pool)
-    var next_app = apply_hover_and_wheel(ctx.app, pick)
+    var next_app = apply_hover_and_wheel(ctx.app.clone(), pick)
     val hover_changed = next_app.hover_in_map != ctx.app.hover_in_map
         || next_app.hovered_event_id != ctx.app.hovered_event_id
         || (next_app.hover_in_map && abs_f64(next_app.hover_lon - ctx.app.hover_lon) > 0.25)
-    val red = reduce_gui_interaction(next_app, pick.ui_st, pick.pick_id)
+    val red = reduce_gui_interaction(next_app, pick.ui_st.clone(), pick.pick_id)
     next_app = red.0
     when red.1 {
         GuiWorkerCmd.NoOp => {},
@@ -1301,7 +1301,7 @@ def process_polled_events(
     }
     return DesktopGuiCtx {
         app: next_app,
-        ui_st: settled_ui,
+        ui_st: settled_ui.clone(),
         buf: ctx.buf,
         last_w: ctx.last_w,
         last_h: ctx.last_h,
@@ -1310,23 +1310,23 @@ def process_polled_events(
     }
 }
 
-def set_dirty_ui(st: UiState) -> UiState {
+def set_dirty_ui(st: &UiState) -> UiState {
     return UiState {
-        hovered_key: st.hovered_key,
-        active_key: st.active_key,
-        focused_key: st.focused_key,
+        hovered_key: st.hovered_key.clone(),
+        active_key: st.active_key.clone(),
+        focused_key: st.focused_key.clone(),
         pointer_x: st.pointer_x,
         pointer_y: st.pointer_y,
         pointer_down: st.pointer_down,
-        dragging_key: st.dragging_key,
+        dragging_key: st.dragging_key.clone(),
         scroll_offset: st.scroll_offset,
-        dispatched_action: st.dispatched_action,
-        last_text_key: st.last_text_key,
-        last_text_val: st.last_text_val,
-        last_toggle_key: st.last_toggle_key,
+        dispatched_action: st.dispatched_action.clone(),
+        last_text_key: st.last_text_key.clone(),
+        last_text_val: st.last_text_val.clone(),
+        last_toggle_key: st.last_toggle_key.clone(),
         last_toggle_val: st.last_toggle_val,
         has_toggle_change: st.has_toggle_change,
-        last_slider_key: st.last_slider_key,
+        last_slider_key: st.last_slider_key.clone(),
         last_slider_val: st.last_slider_val,
         has_slider_change: st.has_slider_change,
         close_requested: st.close_requested,
@@ -1335,7 +1335,7 @@ def set_dirty_ui(st: UiState) -> UiState {
 }
 
 def desktop_gui_step(
-    env: DesktopGuiEnv,
+    env: &DesktopGuiEnv,
     ctx: DesktopGuiCtx,
 ) -> DesktopGuiCtx effect ffi, alloc, thread, throw {
     val metrics = ui_native_metrics(env.lib)
@@ -1354,7 +1354,7 @@ def desktop_gui_step(
         w: if metrics.width > 100.0 { metrics.width } else { 1380.0 },
         h: if metrics.height > 100.0 { metrics.height } else { 840.0 },
     }
-    val synced = drain_worker_replies(env.tick_ch, ctx.app)
+    val synced = drain_worker_replies(env.tick_ch, ctx.app.clone())
     // Rebuild the context only when the worker changed it; otherwise reuse it.
     // (Records are never freed individually, so each avoidable rebuild leaks
     // a context per frame — this is the idle hot path.)
@@ -1400,7 +1400,7 @@ pub def launch_terra_pulse_gui(
     val tick_ch: chan<WorkerReply> = channel(16)
     val cmd_ch: chan<GuiWorkerCmd> = channel(16)
     val stop_ch: chan<i64> = channel(4)
-    val _w = spawn_telemetry_worker(opts, tick_ch, cmd_ch, stop_ch)
+    val _w = spawn_telemetry_worker(opts.clone(), tick_ch, cmd_ch, stop_ch)
     defer {
         send(stop_ch, 1)
     }
@@ -1425,7 +1425,7 @@ pub def render_terra_pulse_headless(
     st: TelemetryGuiState,
     w: i64,
     h: i64,
-    png_path: str,
+    png_path: &str,
 ) -> result<(UiColor, i64), TelemetryError> effect ffi, alloc, throw {
     val opened = ui_open_native_host(UiHostMode.Headless, "TerraPulse Headless", w, h, "")
     val lib = when opened {
@@ -1442,7 +1442,7 @@ pub def render_terra_pulse_headless(
         val _fb = draw_buf_free(buf)
     }
     var tree = ui_with_theme(tp_enterprise_theme())
-    val root = build_terra_pulse_tree(st, tree)
+    val root = build_terra_pulse_tree(st, &mut tree)
     tree = ui_layout(ui_set_root(tree, root), to_f64(w), to_f64(h))
     val ui_st = ui_state_new()
     var painted = ui_paint(tree, ui_st, buf)
@@ -1517,26 +1517,26 @@ def sample_gui_test_state() -> TelemetryGuiState effect alloc, thread {
         },
     )
     val snap = ObservatorySnapshot {
-        events: events,
-        kps: kps,
-        iss: iss,
+        events: events.clone(),
+        kps: kps.clone(),
+        iss: iss.clone(),
         weather: wx,
         analytics: analyze_observatory_feeds(events, kps, iss),
     }
-    return apply_live_snapshot(base, snap, base.delta, list(), (95, 64, "Test live bundle"))
+    return apply_live_snapshot(base.clone(), snap, base.delta, list(), (95, 64, "Test live bundle"))
 }
 
 def test_enterprise_gui_headless_all_views() -> i64 effect ffi, alloc, thread, throw {
     val st = sample_gui_test_state()
-    val res_map = render_terra_pulse_headless(st, 1380, 840, "")
+    val res_map = render_terra_pulse_headless(st.clone(), 1380, 840, "")
     assert(is_ok(res_map))
     val pair_map = unwrap(res_map)
     assert(pair_map.1 > 60 && pair_map.0.a == 255)
 
-    val st_ad = reduce_gui_interaction(st, UiState { dispatched_action: "act_view_ad" }, "").0
+    val st_ad = reduce_gui_interaction(st.clone(), UiState { dispatched_action: "act_view_ad" }, "").0
     assert(is_ok(render_terra_pulse_headless(st_ad, 1380, 840, "")))
 
-    val st_kp = reduce_gui_interaction(st, UiState { dispatched_action: "act_view_kp" }, "").0
+    val st_kp = reduce_gui_interaction(st.clone(), UiState { dispatched_action: "act_view_kp" }, "").0
     assert(is_ok(render_terra_pulse_headless(st_kp, 1380, 840, "")))
 
     val st_wx = reduce_gui_interaction(st, UiState { dispatched_action: "act_view_wx" }, "").0

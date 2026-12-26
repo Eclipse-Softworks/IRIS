@@ -1,35 +1,51 @@
+// Generic records and functions work for any type. A const parameter fixes an
+// array length in the type; a higher-kinded parameter takes a type
+// constructor such as Box.
+//   iris run examples/03_types/generics.iris
+
 record Box[T] {
-    item : T
+    item: T,
 }
-record Fixed[T, const N : usize] {
-    data : [T; N]
+
+record Fixed[T, const N: usize] {
+    data: [T; N],
 }
+
 record Wrapped[F[_], A] {
-    value : F<A>
+    value: F<A>,
 }
-def identity[T](value : T) -> T {
+
+def identity[T](value: T) -> T {
     return value
 }
+
+def boxed[T](value: T) -> Box<T> {
+    return Box { item: value }
+}
+
 def main() -> i64 {
-    val value : Box<i64> = Box {
-        item : identity(42)
-    };
+    println("A word to box? [iris]")
+    val typed = read_line().trim()
+    val word = if typed.is_empty() { "iris" } else { typed }
+    println("A whole number to box? [42]")
+    val number = parse_i64(read_line().trim()).unwrap_or(42)
+    val start = if number > -1000000 && number < 1000000 { number } else { 42 }
 
-    val fixed : Fixed<i64, 3> = Fixed {
-        data : [3, 4, 5]
-    };
+    val number_box: Box<i64> = boxed(identity(start))
+    val word_box: Box<str> = boxed(word.clone())
+    val run: Fixed<i64, 3> = Fixed { data: [start, start + 1, start + 2] }
+    val wrapped: Wrapped<Box, str> = Wrapped { value: Box { item: word.clone() } }
 
-    val wrapped : Wrapped<Box, str> = Wrapped {
-        value : Box {
-            item : "iris"
-        }
+    val boxed_number = number_box.item
+    val boxed_word = word_box.item
+    val last = run.data[2]
+    println(f"boxed {boxed_number} and '{boxed_word}'; run ends at {last}")
 
-    };
-
-    assert(value.item == 42);
-    assert(identity("typed") == "typed");
-    assert(fixed.data[2] == 5);
-    assert(wrapped.value.item == "iris");
-    println("generics: ok");
+    assert(boxed_number == start)
+    assert(boxed_word == word)
+    assert(identity("typed") == "typed")
+    assert(last - run.data[0] == 2)
+    assert(wrapped.value.item == word)
+    println("generics: ok")
     return 0
 }

@@ -1,0 +1,309 @@
+// objects.iris -- what is in the room and what moves in it: the lidar's
+// objects followed from one cloud to the next, named by their size and
+// movement, and checked against the Wi-Fi sensing.
+//
+// Names come from height above the floor, footprint, and whether the object
+// has moved since it was first seen:
+//   person         1.0-2.2 m tall, footprint up to 1.2 m, has moved 0.5 m
+//   pet            0.12-0.9 m tall, footprint up to 1.0 m, has moved 0.3 m
+//   moving object  anything else that has moved 0.5 m
+//   object         has not moved: furniture, and also a person who has not
+//                  moved since the lidar first saw them
+// These are size rules, not recognition. A child or a robot vacuum can read
+// as a pet, a person crouching as a pet, and someone sitting still from the
+// start as an object until they move. Each object also gets the Wi-Fi
+// activity at its spot (0-1), which says whether the radio links agree that
+// something is there; the Wi-Fi cannot tell a person from a pet either.
+//
+// Objects are matched between clouds by nearest predicted position within
+// a gate. When two objects touch, the lidar sees one; the merged cluster is
+// not allowed to move or resize the object it is matched to, so furniture
+// that someone walks past does not start "moving".
+
+bring "locate.iris"
+bring "sensing.iris"
+
+pub record ObjTrack {
+    id: i64 = 0,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    vx: f64 = 0.0,          // m/s
+    vy: f64 = 0.0,
+    w: f64 = 0.0,           // footprint
+    h: f64 = 0.0,
+    z_hi: f64 = 0.0,        // height above the floor
+    start_x: f64 = 0.0,     // where it was first seen
+    start_y: f64 = 0.0,
+    moved: f64 = 0.0,       // the farthest it has been from there
+    hits: i64 = 0,
+    first_seen: f64 = 0.0,
+    last_seen: f64 = 0.0,
+    kind: str = "object",
+    wifi: f64 = 0.0,        // Wi-Fi activity at its spot, 0..1
+    trail_x: list<f64>,
+    trail_y: list<f64>,
+}
+
+pub copy record ObjConfig {
+    gate_m: f64 = 0.9,      // the farthest an object moves between clouds
+    keep_s: f64 = 2.0,      // an object unseen this long is forgotten
+    resize_m: f64 = 0.35,   // a bigger change of footprint is a merge
+    trail_max: i64 = 40,
+}
+
+// How fast it moves, m/s.
+pub def obj_speed(t: &ObjTrack) -> f64 {
+    return sqrt(t.vx * t.vx + t.vy * t.vy)
+}
+
+// The name the size rules give it.
+pub def classify(t: &ObjTrack) -> str {
+    val size = if t.w > t.h { t.w } else { t.h }
+    if t.z_hi >= 1.0 && t.z_hi <= 2.2 && size <= 1.2 && t.moved >= 0.5 {
+        return "person"
+    }
+    if t.z_hi >= 0.12 && t.z_hi < 0.9 && size <= 1.0 && t.moved >= 0.3 {
+        return "pet"
+    }
+    if t.moved >= 0.5 {
+        return "moving object"
+    }
+    return "object"
+}
+
+// A new object from a cluster.
+pub def new_obj(id: i64, b: &Blob, now: f64) -> ObjTrack {
+    return ObjTrack {
+        id: id,
+        x: b.x,
+        y: b.y,
+        w: b.w,
+        h: b.h,
+        z_hi: b.z_hi,
+        start_x: b.x,
+        start_y: b.y,
+        hits: 1,
+        first_seen: now,
+        last_seen: now,
+        trail_x: list(b.x),
+        trail_y: list(b.y),
+    }
+}
+
+// The object after its cluster in a new cloud.
+pub def obj_absorb(t: &ObjTrack, b: &Blob, now: f64, cfg: ObjConfig) -> ObjTrack {
+    var o = t.clone()
+    o.hits = o.hits + 1
+    val dt = now - t.last_seen
+    o.last_seen = now
+    val merged = abs(b.w - t.w) > cfg.resize_m || abs(b.h - t.h) > cfg.resize_m
+    if merged && t.hits >= 3 {
+        // Touching something else: keep the old place and size.
+        o.vx = 0.0
+        o.vy = 0.0
+        return o
+    }
+    if dt > 0.05 {
+        val ivx = (b.x - t.x) / dt
+        val ivy = (b.y - t.y) / dt
+        o.vx = if t.hits > 1 { 0.5 * t.vx + 0.5 * ivx } else { ivx }
+        o.vy = if t.hits > 1 { 0.5 * t.vy + 0.5 * ivy } else { ivy }
+    }
+    o.x = b.x
+    o.y = b.y
+    o.w = 0.7 * t.w + 0.3 * b.w
+    o.h = 0.7 * t.h + 0.3 * b.h
+    o.z_hi = 0.7 * t.z_hi + 0.3 * b.z_hi
+    val from_start = dist(o.x, o.y, o.start_x, o.start_y)
+    o.moved = if from_start > o.moved { from_start } else { o.moved }
+    val n = list_len(o.trail_x)
+    if n == 0 || dist(list_get(o.trail_x, n - 1), list_get(o.trail_y, n - 1), o.x, o.y) > 0.1 {
+        list_push(o.trail_x, o.x)
+        list_push(o.trail_y, o.y)
+        if list_len(o.trail_x) > cfg.trail_max {
+            o.trail_x = drop_first(&o.trail_x)
+            o.trail_y = drop_first(&o.trail_y)
+        }
+    }
+    return o
+}
+
+// The objects after a new cloud's clusters (structure tiles are ignored),
+// and the next free id. Each object takes the nearest unclaimed cluster to
+// where it should be now, nearest pairs first, within cfg.gate_m; clusters
+// left over are new objects; objects unseen for cfg.keep_s are dropped.
+pub def objects_update(tracks: &list<ObjTrack>, blobs: &list<Blob>, now: f64, next_id: i64, cfg: ObjConfig) -> (list<ObjTrack>, i64) {
+    val nt = list_len(tracks)
+    val nb = list_len(blobs)
+    val t_used: list<bool> = list()
+    val b_used: list<bool> = list()
+    for _i in 0..nt {
+        list_push(t_used, false)
+    }
+    for i in 0..nb {
+        list_push(b_used, list_get(blobs, i).structure)
+    }
+    val out: list<ObjTrack> = list()
+    loop {
+        var bt = -1
+        var bb = -1
+        var best = cfg.gate_m
+        for ti in 0..nt {
+            if list_get(t_used, ti) {
+                continue
+            }
+            val t = list_get(tracks, ti)
+            val ahead = if now - t.last_seen < 1.0 { now - t.last_seen } else { 1.0 }
+            val px = t.x + t.vx * ahead
+            val py = t.y + t.vy * ahead
+            for bi in 0..nb {
+                if list_get(b_used, bi) {
+                    continue
+                }
+                val b = list_get(blobs, bi)
+                val d = dist(px, py, b.x, b.y)
+                if d < best {
+                    best = d
+                    bt = ti
+                    bb = bi
+                }
+            }
+        }
+        if bt < 0 {
+            break
+        }
+        list_set(t_used, bt, true)
+        list_set(b_used, bb, true)
+        list_push(out, obj_absorb(&list_get(tracks, bt), &list_get(blobs, bb), now, cfg))
+    }
+    for ti in 0..nt {
+        val t = list_get(tracks, ti)
+        if !list_get(t_used, ti) && now - t.last_seen <= cfg.keep_s {
+            list_push(out, t.clone())
+        }
+    }
+    var id = next_id
+    for bi in 0..nb {
+        if !list_get(b_used, bi) {
+            list_push(out, new_obj(id, &list_get(blobs, bi), now))
+            id = id + 1
+        }
+    }
+    val named: list<ObjTrack> = list()
+    for i in 0..list_len(out) {
+        var t = list_get(out, i).clone()
+        t.kind = classify(&t)
+        list_push(named, t)
+    }
+    return (named, id)
+}
+
+// Each object's Wi-Fi activity: the image's value at its spot, where 0.35
+// (one fully active link of 8 m straight through it) counts as full.
+pub def objects_fuse_wifi(tracks: &list<ObjTrack>, img: &SenseImage) -> list<ObjTrack> {
+    val out: list<ObjTrack> = list()
+    for i in 0..list_len(tracks) {
+        var t = list_get(tracks, i).clone()
+        t.wifi = clamp01(image_at(img, t.x, t.y) / 0.35)
+        list_push(out, t)
+    }
+    return out
+}
+
+// How many objects have the name `kind`.
+pub def count_kind(tracks: &list<ObjTrack>, kind: &str) -> i64 {
+    var n = 0
+    for i in 0..list_len(tracks) {
+        if list_get(tracks, i).kind == kind {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+// Whether a Wi-Fi zone has a lidar object that has moved within `near_m`
+// of it: if not, the Wi-Fi sees something the lidar does not (out of its
+// view, behind something, or the lidar is off).
+pub def zone_has_mover(z: Zone, tracks: &list<ObjTrack>, near_m: f64) -> bool {
+    for i in 0..list_len(tracks) {
+        val t = list_get(tracks, i)
+        if t.kind != "object" && dist(t.x, t.y, z.x, z.y) <= near_m {
+            return true
+        }
+    }
+    return false
+}
+
+// ----- tests -----
+
+def blob_at(x: f64, y: f64, w: f64, h: f64, top: f64) -> Blob {
+    return Blob { x: x, y: y, w: w, h: h, points: 30, z_lo: 0.1, z_hi: top }
+}
+
+def test_objects_are_followed_and_named() -> i64 {
+    val cfg = ObjConfig {}
+    var tracks: list<ObjTrack> = list()
+    var next = 1
+    // A tall walker, a low runner, a desk, and a wall tile, every 0.5 s.
+    for step in 0..10 {
+        val t = to_f64(step) * 0.5
+        val blobs = list(
+            blob_at(1.0 + 0.3 * to_f64(step), 0.0, 0.45, 0.3, 1.75),
+            blob_at(5.0, 2.0 - 0.2 * to_f64(step), 0.55, 0.25, 0.45),
+            blob_at(-2.0, 3.0, 1.2, 0.6, 0.75),
+            Blob { x: 0.0, y: -3.0, w: 0.25, h: 0.02, points: 9, structure: true, group: 0, z_hi: 2.0 },
+        )
+        val (next_tracks, id) = objects_update(&tracks, &blobs, t, next, cfg)
+        tracks = next_tracks
+        next = id
+    }
+    // Three objects (the wall is not one), the same ids throughout.
+    assert(list_len(tracks) == 3 && next == 4, to_str(list_len(tracks)) + " " + to_str(next))
+    var person = -1
+    var pet = -1
+    var desk = -1
+    for i in 0..3 {
+        val o = list_get(tracks, i)
+        if o.kind == "person" { person = i }
+        if o.kind == "pet" { pet = i }
+        if o.kind == "object" { desk = i }
+    }
+    assert(person >= 0 && pet >= 0 && desk >= 0)
+    val p = list_get(tracks, person)
+    assert(p.id == 1 && p.hits == 10 && abs(p.x - 3.7) < 0.0001)
+    assert(abs(obj_speed(&p) - 0.6) < 0.01, "speed " + to_str(obj_speed(&p)))
+    assert(abs(p.moved - 2.7) < 0.0001 && list_len(p.trail_x) == 10)
+    assert(list_get(tracks, pet).id == 2 && list_get(tracks, desk).id == 3)
+    assert(list_get(tracks, desk).moved == 0.0)
+    // The walker reaches the desk and the lidar sees one cluster: the desk
+    // stays put, and the walker coasts.
+    val merged = list(blob_at(-1.6, 3.0, 2.0, 0.8, 1.75), blob_at(5.0, 0.0, 0.55, 0.25, 0.45))
+    val (after, _id) = objects_update(&tracks, &merged, 5.0, next, cfg)
+    var desk_after = -1
+    for i in 0..list_len(after) {
+        if list_get(after, i).id == 3 {
+            desk_after = i
+        }
+    }
+    assert(desk_after >= 0 && list_get(after, desk_after).x == -2.0 && list_get(after, desk_after).kind == "object")
+    // Gone for longer than keep_s: forgotten.
+    val (later, _id2) = objects_update(&tracks, &list(), 8.0, next, cfg)
+    assert(list_len(later) == 0)
+    return 0
+}
+
+def test_size_rules() -> i64 {
+    val tall = ObjTrack { w: 0.5, h: 0.3, z_hi: 1.7, moved: 0.6, trail_x: list(), trail_y: list() }
+    assert(classify(&tall) == "person")
+    val still = ObjTrack { w: 0.5, h: 0.3, z_hi: 1.7, moved: 0.2, trail_x: list(), trail_y: list() }
+    assert(classify(&still) == "object")
+    val low = ObjTrack { w: 0.6, h: 0.3, z_hi: 0.4, moved: 0.35, trail_x: list(), trail_y: list() }
+    assert(classify(&low) == "pet")
+    val cart = ObjTrack { w: 1.6, h: 0.8, z_hi: 1.0, moved: 2.0, trail_x: list(), trail_y: list() }
+    assert(classify(&cart) == "moving object")
+    val wifi = objects_fuse_wifi(&list(tall), &SenseImage { x0: 0.0, y0: 0.0, cell: 1.0, nx: 1, ny: 1, v: list(0.7) })
+    assert(list_get(wifi, 0).wifi == 1.0)
+    val moving = list(ObjTrack { kind: "pet", x: 1.0, y: 1.0, trail_x: list(), trail_y: list() })
+    assert(zone_has_mover(Zone { x: 1.5, y: 1.0 }, &moving, 1.0) && !zone_has_mover(Zone { x: 3.0, y: 1.0 }, &moving, 1.0))
+    return 0
+}

@@ -1,0 +1,1041 @@
+// Production-Grade VALR RSA Spot Exchange Adapter (`https://api.valr.com`)
+// Implements:
+//   - Pure RFC-6234 SHA-512 & RFC-2104 HMAC-SHA512 (32-bit limb U64 arithmetic, verified vs FIPS/RFC vectors)
+//   - Exact VALR REST v1 signing (`X-VALR-API-KEY`, `X-VALR-SIGNATURE`, `X-VALR-TIMESTAMP`)
+//   - Live exchange pair rules (`/v1/public/pairs`: minBaseAmount, minQuoteAmount, tickSize)
+//   - Live authenticated wallet reconciliation (`GET /v1/account/balances`)
+//   - Fail-closed order rounding, Rand cap enforcement, idempotent `customerOrderId`,
+//     post-only Maker limit placement (`POST /v1/orders/limit`), market stop exits (`POST /v1/orders/market`),
+//     and open-order cancellation (`GET /v1/orders/open`, `DELETE /v1/orders/order`).
+// SAFETY: Always operates in `DRY_RUN` unless `BrokerConfig.armed == true` with explicit Rand cap.
+
+bring std.http
+bring std.crypto
+bring std.time
+bring "market.iris"
+
+const M32: i64 = 4294967295
+const TWO32: i64 = 4294967296
+
+/// Unsigned 64-bit word represented as two non-negative 32-bit limbs `[0, 0xFFFFFFFF]`
+/// so all shifts & additions are 100% unsigned and portable across interpreter & LLVM.
+copy record U64 {
+    hi: i64 = 0,
+    lo: i64 = 0,
+}
+
+/// Live exchange precision and minimum-order rules fetched from VALR `/v1/public/pairs`.
+pub copy record ValrPairRules {
+    ok: bool = false,
+    active: bool = false,
+    min_base_amount: f64 = 0.00001,
+    min_quote_zar: f64 = 10.0,
+    tick_size: f64 = 1.0,
+    base_decimals: i64 = 8,
+}
+
+/// Live authenticated wallet balance snapshot from VALR `GET /v1/account/balances`.
+pub record ValrBalances {
+    ok: bool = false,
+    zar_available: f64 = 0.0,
+    zar_reserved: f64 = 0.0,
+    base_available: f64 = 0.0,
+    base_reserved: f64 = 0.0,
+    error_msg: str = "",
+}
+
+/// Fail-closed broker configuration (always `armed = false` / `DRY_RUN` by default).
+pub record ValrBrokerConfig {
+    api_key: str = "",
+    api_secret: str = "",
+    pair: str = "BTCZAR",
+    armed: bool = false,
+    max_live_zar: f64 = 200.0,
+    maker_only: bool = true,
+    daily_loss_cap_pct: f64 = 2.5,
+}
+
+/// Validated, exchange-rounded spot order ready for dry-run audit or live submission.
+pub record ValrPreparedOrder {
+    ok: bool = false,
+    side: str = "BUY",
+    pair: str = "BTCZAR",
+    price_str: str = "0",
+    qty_str: str = "0",
+    price_val: f64 = 0.0,
+    qty_val: f64 = 0.0,
+    notional_zar: f64 = 0.0,
+    customer_order_id: str = "",
+    reject_reason: str = "",
+}
+
+/// Order submission / dry-run receipt returned by the broker adapter.
+pub record ValrOrderReceipt {
+    ok: bool = false,
+    dry_run: bool = true,
+    http_status: i64 = 0,
+    order_id: str = "",
+    customer_order_id: str = "",
+    payload_json: str = "",
+    sig_prefix: str = "",
+    message: str = "",
+}
+
+def mk_u64(hi: i64, lo: i64) -> U64 {
+    return U64 { hi: band(hi, M32), lo: band(lo, M32) }
+}
+
+def u64_add(a: U64, b: U64) -> U64 {
+    val lo_sum = a.lo + b.lo
+    val carry = lo_sum / TWO32
+    val hi_sum = a.hi + b.hi + carry
+    return U64 { hi: band(hi_sum, M32), lo: band(lo_sum, M32) }
+}
+
+def u64_xor(a: U64, b: U64) -> U64 {
+    return U64 { hi: bxor(a.hi, b.hi), lo: bxor(a.lo, b.lo) }
+}
+
+def u64_and(a: U64, b: U64) -> U64 {
+    return U64 { hi: band(a.hi, b.hi), lo: band(a.lo, b.lo) }
+}
+
+def u64_not(a: U64) -> U64 {
+    return U64 { hi: bxor(a.hi, M32), lo: bxor(a.lo, M32) }
+}
+
+def u64_shr(a: U64, n: i64) -> U64 {
+    if n == 0 {
+        return a
+    }
+    if n < 32 {
+        val hi_n = band(shr(a.hi, n), M32)
+        val lo_n = band(bor(shr(a.lo, n), shl(a.hi, 32 - n)), M32)
+        return U64 { hi: hi_n, lo: lo_n }
+    }
+    return U64 { hi: 0, lo: band(shr(a.hi, n - 32), M32) }
+}
+
+def u64_rotr(a: U64, n: i64) -> U64 {
+    if n == 0 {
+        return a
+    }
+    if n < 32 {
+        val k = 32 - n
+        val hi_n = band(bor(shr(a.hi, n), shl(a.lo, k)), M32)
+        val lo_n = band(bor(shr(a.lo, n), shl(a.hi, k)), M32)
+        return U64 { hi: hi_n, lo: lo_n }
+    }
+    if n == 32 {
+        return U64 { hi: a.lo, lo: a.hi }
+    }
+    val m = n - 32
+    val k = 32 - m
+    val hi_n = band(bor(shr(a.lo, m), shl(a.hi, k)), M32)
+    val lo_n = band(bor(shr(a.hi, m), shl(a.lo, k)), M32)
+    return U64 { hi: hi_n, lo: lo_n }
+}
+
+def sha512_k_hi() -> list<i64> effect alloc {
+    return list(
+        0x428a2f98,
+        0x71374491,
+        0xb5c0fbcf,
+        0xe9b5dba5,
+        0x3956c25b,
+        0x59f111f1,
+        0x923f82a4,
+        0xab1c5ed5,
+        0xd807aa98,
+        0x12835b01,
+        0x243185be,
+        0x550c7dc3,
+        0x72be5d74,
+        0x80deb1fe,
+        0x9bdc06a7,
+        0xc19bf174,
+        0xe49b69c1,
+        0xefbe4786,
+        0x0fc19dc6,
+        0x240ca1cc,
+        0x2de92c6f,
+        0x4a7484aa,
+        0x5cb0a9dc,
+        0x76f988da,
+        0x983e5152,
+        0xa831c66d,
+        0xb00327c8,
+        0xbf597fc7,
+        0xc6e00bf3,
+        0xd5a79147,
+        0x06ca6351,
+        0x14292967,
+        0x27b70a85,
+        0x2e1b2138,
+        0x4d2c6dfc,
+        0x53380d13,
+        0x650a7354,
+        0x766a0abb,
+        0x81c2c92e,
+        0x92722c85,
+        0xa2bfe8a1,
+        0xa81a664b,
+        0xc24b8b70,
+        0xc76c51a3,
+        0xd192e819,
+        0xd6990624,
+        0xf40e3585,
+        0x106aa070,
+        0x19a4c116,
+        0x1e376c08,
+        0x2748774c,
+        0x34b0bcb5,
+        0x391c0cb3,
+        0x4ed8aa4a,
+        0x5b9cca4f,
+        0x682e6ff3,
+        0x748f82ee,
+        0x78a5636f,
+        0x84c87814,
+        0x8cc70208,
+        0x90befffa,
+        0xa4506ceb,
+        0xbef9a3f7,
+        0xc67178f2,
+        0xca273ece,
+        0xd186b8c7,
+        0xeada7dd6,
+        0xf57d4f7f,
+        0x06f067aa,
+        0x0a637dc5,
+        0x113f9804,
+        0x1b710b35,
+        0x28db77f5,
+        0x32caab7b,
+        0x3c9ebe0a,
+        0x431d67c4,
+        0x4cc5d4be,
+        0x597f299c,
+        0x5fcb6fab,
+        0x6c44198c,
+    )
+}
+
+def sha512_k_lo() -> list<i64> effect alloc {
+    return list(
+        0xd728ae22,
+        0x23ef65cd,
+        0xec4d3b2f,
+        0x8189dbbc,
+        0xf348b538,
+        0xb605d019,
+        0xaf194f9b,
+        0xda6d8118,
+        0xa3030242,
+        0x45706fbe,
+        0x4ee4b28c,
+        0xd5ffb4e2,
+        0xf27b896f,
+        0x3b1696b1,
+        0x25c71235,
+        0xcf692694,
+        0x9ef14ad2,
+        0x384f25e3,
+        0x8b8cd5b5,
+        0x77ac9c65,
+        0x592b0275,
+        0x6ea6e483,
+        0xbd41fbd4,
+        0x831153b5,
+        0xee66dfab,
+        0x2db43210,
+        0x98fb213f,
+        0xbeef0ee4,
+        0x3da88fc2,
+        0x930aa725,
+        0xe003826f,
+        0x0a0e6e70,
+        0x46d22ffc,
+        0x5c26c926,
+        0x5ac42aed,
+        0x9d95b3df,
+        0x8baf63de,
+        0x3c77b2a8,
+        0x47edaee6,
+        0x1482353b,
+        0x4cf10364,
+        0xbc423001,
+        0xd0f89791,
+        0x0654be30,
+        0xd6ef5218,
+        0x5565a910,
+        0x5771202a,
+        0x32bbd1b8,
+        0xb8d2d0c8,
+        0x5141ab53,
+        0xdf8eeb99,
+        0xe19b48a8,
+        0xc5c95a63,
+        0xe3418acb,
+        0x7763e373,
+        0xd6b2b8a3,
+        0x5defb2fc,
+        0x43172f60,
+        0xa1f0ab72,
+        0x1a6439ec,
+        0x23631e28,
+        0xde82bde9,
+        0xb2c67915,
+        0xe372532b,
+        0xea26619c,
+        0x21c0c207,
+        0xcde0eb1e,
+        0xee6ed178,
+        0x72176fba,
+        0xa2c898a6,
+        0xbef90dae,
+        0x131c471b,
+        0x23047d84,
+        0x40c72493,
+        0x15c9bebc,
+        0x9c100d4c,
+        0xcb3e42b6,
+        0xfc657e2a,
+        0x3ad6faec,
+        0x4a475817,
+    )
+}
+
+def byte_to_hex2(b: i64) -> str effect alloc {
+    val hex = "0123456789abcdef"
+    val hi = band(shr(b, 4), 15)
+    val lo = band(b, 15)
+    return slice(hex, hi, hi + 1) + slice(hex, lo, lo + 1)
+}
+
+/// Pure RFC-6234 SHA-512 hash over a byte list (`0..255`), returning 64 digest bytes.
+pub def sha512_bytes(data: &list<i64>) -> list<i64> effect alloc {
+    val orig_len = list_len(data)
+    val padded: list<i64> = list()
+    for i in 0..orig_len {
+        list_push(padded, band(list_get(data, i), 255))
+    }
+    list_push(padded, 128)
+    while (list_len(&padded) % 128) != 112 {
+        list_push(padded, 0)
+    }
+    // Append 128-bit big-endian bit length (upper 64 bits = 0 for messages < 2^61 bytes)
+    for _z in 0..8 {
+        list_push(padded, 0)
+    }
+    val bit_len = orig_len * 8
+    list_push(padded, band(shr(bit_len, 56), 255))
+    list_push(padded, band(shr(bit_len, 48), 255))
+    list_push(padded, band(shr(bit_len, 40), 255))
+    list_push(padded, band(shr(bit_len, 32), 255))
+    list_push(padded, band(shr(bit_len, 24), 255))
+    list_push(padded, band(shr(bit_len, 16), 255))
+    list_push(padded, band(shr(bit_len, 8), 255))
+    list_push(padded, band(bit_len, 255))
+
+    var h0 = mk_u64(0x6a09e667, 0xf3bcc908)
+    var h1 = mk_u64(0xbb67ae85, 0x84caa73b)
+    var h2 = mk_u64(0x3c6ef372, 0xfe94f82b)
+    var h3 = mk_u64(0xa54ff53a, 0x5f1d36f1)
+    var h4 = mk_u64(0x510e527f, 0xade682d1)
+    var h5 = mk_u64(0x9b05688c, 0x2b3e6c1f)
+    var h6 = mk_u64(0x1f83d9ab, 0xfb41bd6b)
+    var h7 = mk_u64(0x5be0cd19, 0x137e2179)
+
+    val k_hi = sha512_k_hi()
+    val k_lo = sha512_k_lo()
+    val n_blocks = list_len(&padded) / 128
+
+    for blk in 0..n_blocks {
+        val base = blk * 128
+        val w: list<U64> = list()
+        for t in 0..16 {
+            val o = base + t * 8
+            val hi32 = bor(
+                bor(shl(list_get(&padded, o), 24), shl(list_get(&padded, o + 1), 16)),
+                bor(shl(list_get(&padded, o + 2), 8), list_get(&padded, o + 3)),
+            )
+            val lo32 = bor(
+                bor(shl(list_get(&padded, o + 4), 24), shl(list_get(&padded, o + 5), 16)),
+                bor(shl(list_get(&padded, o + 6), 8), list_get(&padded, o + 7)),
+            )
+            list_push(w, mk_u64(hi32, lo32))
+        }
+        for t in 16..80 {
+            val w15 = list_get(&w, t - 15)
+            val s0 = u64_xor(u64_xor(u64_rotr(w15, 1), u64_rotr(w15, 8)), u64_shr(w15, 7))
+            val w2 = list_get(&w, t - 2)
+            val s1 = u64_xor(u64_xor(u64_rotr(w2, 19), u64_rotr(w2, 61)), u64_shr(w2, 6))
+            val wt = u64_add(u64_add(list_get(&w, t - 16), s0), u64_add(list_get(&w, t - 7), s1))
+            list_push(w, wt)
+        }
+
+        var a = h0
+        var b = h1
+        var c = h2
+        var d = h3
+        var e = h4
+        var f = h5
+        var g = h6
+        var hh = h7
+
+        for t in 0..80 {
+            val S1 = u64_xor(u64_xor(u64_rotr(e, 14), u64_rotr(e, 18)), u64_rotr(e, 41))
+            val ch = u64_xor(u64_and(e, f), u64_and(u64_not(e), g))
+            val kt = mk_u64(list_get(&k_hi, t), list_get(&k_lo, t))
+            val temp1 = u64_add(u64_add(u64_add(hh, S1), ch), u64_add(kt, list_get(&w, t)))
+            val S0 = u64_xor(u64_xor(u64_rotr(a, 28), u64_rotr(a, 34)), u64_rotr(a, 39))
+            val maj = u64_xor(u64_xor(u64_and(a, b), u64_and(a, c)), u64_and(b, c))
+            val temp2 = u64_add(S0, maj)
+
+            hh = g
+            g = f
+            f = e
+            e = u64_add(d, temp1)
+            d = c
+            c = b
+            b = a
+            a = u64_add(temp1, temp2)
+        }
+
+        h0 = u64_add(h0, a)
+        h1 = u64_add(h1, b)
+        h2 = u64_add(h2, c)
+        h3 = u64_add(h3, d)
+        h4 = u64_add(h4, e)
+        h5 = u64_add(h5, f)
+        h6 = u64_add(h6, g)
+        h7 = u64_add(h7, hh)
+    }
+
+    val words = list(h0, h1, h2, h3, h4, h5, h6, h7)
+    val digest: list<i64> = list()
+    for i in 0..8 {
+        val wd = list_get(&words, i)
+        list_push(digest, band(shr(wd.hi, 24), 255))
+        list_push(digest, band(shr(wd.hi, 16), 255))
+        list_push(digest, band(shr(wd.hi, 8), 255))
+        list_push(digest, band(wd.hi, 255))
+        list_push(digest, band(shr(wd.lo, 24), 255))
+        list_push(digest, band(shr(wd.lo, 16), 255))
+        list_push(digest, band(shr(wd.lo, 8), 255))
+        list_push(digest, band(wd.lo, 255))
+    }
+    return digest
+}
+
+/// Compute lowercase 128-character hex SHA-512 hash of `data`.
+pub def sha512_hex(data: &str) -> str effect alloc {
+    val bs = str_bytes(data)
+    val dig = sha512_bytes(&bs)
+    var out = ""
+    for i in 0..list_len(&dig) {
+        out = out + byte_to_hex2(list_get(&dig, i))
+    }
+    return out
+}
+
+/// Pure RFC-2104 HMAC-SHA512 returning lowercase 128-character hex digest (exact VALR v1 auth).
+pub def hmac_sha512_hex(key: &str, data: &str) -> str effect alloc {
+    val raw_k = str_bytes(key)
+    val k_block: list<i64> = list()
+    if list_len(&raw_k) > 128 {
+        val hk = sha512_bytes(&raw_k)
+        for i in 0..list_len(&hk) {
+            list_push(k_block, list_get(&hk, i))
+        }
+    } else {
+        for i in 0..list_len(&raw_k) {
+            list_push(k_block, band(list_get(&raw_k, i), 255))
+        }
+    }
+    while list_len(&k_block) < 128 {
+        list_push(k_block, 0)
+    }
+
+    val inner: list<i64> = list()
+    for i in 0..128 {
+        list_push(inner, bxor(list_get(&k_block, i), 0x36))
+    }
+    val msg_b = str_bytes(data)
+    for j in 0..list_len(&msg_b) {
+        list_push(inner, band(list_get(&msg_b, j), 255))
+    }
+    val inner_hash = sha512_bytes(&inner)
+
+    val outer: list<i64> = list()
+    for i in 0..128 {
+        list_push(outer, bxor(list_get(&k_block, i), 0x5c))
+    }
+    for j in 0..list_len(&inner_hash) {
+        list_push(outer, list_get(&inner_hash, j))
+    }
+    val final_dig = sha512_bytes(&outer)
+
+    var out = ""
+    for i in 0..list_len(&final_dig) {
+        out = out + byte_to_hex2(list_get(&final_dig, i))
+    }
+    return out
+}
+
+/// Sign a VALR REST v1 request: `HMAC-SHA512(apiSecret, timestamp + verb + path + body)`.
+pub def valr_sign_request(
+    api_secret: &str,
+    timestamp_ms: i64,
+    verb: &str,
+    path: &str,
+    body: &str,
+) -> str effect alloc {
+    val payload = to_str(timestamp_ms) + verb + path + body
+    return hmac_sha512_hex(api_secret, payload)
+}
+
+def valr_auth_headers(
+    api_key: &str,
+    api_secret: &str,
+    ts_ms: i64,
+    verb: &str,
+    path: &str,
+    body: &str,
+) -> (str, str) effect alloc {
+    val sig = valr_sign_request(api_secret, ts_ms, verb, path, body)
+    val hdr = "User-Agent: iris-day-trader/1.0\r\n"
+        + "Content-Type: application/json\r\n"
+        + "X-VALR-API-KEY: "
+        + api_key
+        + "\r\n"
+        + "X-VALR-SIGNATURE: "
+        + sig.clone()
+        + "\r\n"
+        + "X-VALR-TIMESTAMP: "
+        + to_str(ts_ms)
+        + "\r\n"
+    return (hdr, sig)
+}
+
+def extract_str_val(raw: &str, key: &str) -> str effect alloc {
+    val pat = "\"" + key + "\":\""
+    val p_opt = find(raw, pat)
+    if is_none(p_opt) {
+        return ""
+    }
+    val start = when p_opt {
+        some(p) => p + len(pat),
+        none => 0,
+    }
+    val tail = slice(raw, start, len(raw))
+    return when find(tail, "\"") {
+        some(q) => slice(tail, 0, q),
+        none => "",
+    }
+}
+
+def parse_f64_clean(s: &str, fallback: f64) -> f64 {
+    var int_p = 0
+    var frac_p = 0
+    var div = 1.0
+    var in_frac = false
+    var seen = false
+    for i in 0..len(s) {
+        val b = s.index(i)
+        if b == 46 {
+            in_frac = true
+        } else if b >= 48 && b <= 57 {
+            seen = true
+            val d = b - 48
+            if in_frac && div < 1000000000.0 {
+                frac_p = frac_p * 10 + d
+                div = div * 10.0
+            } else if !in_frac {
+                int_p = int_p * 10 + d
+            }
+        }
+    }
+    return if seen { to_f64(int_p) + to_f64(frac_p) / div } else { fallback }
+}
+
+def extract_num_val(raw: &str, key: &str, fallback: f64) -> f64 effect alloc {
+    val sv = extract_str_val(raw.clone(), key.clone())
+    if len(sv) > 0 {
+        return parse_f64_clean(sv, fallback)
+    }
+    val pat = "\"" + key + "\":"
+    val p_opt = find(raw, pat)
+    if is_none(p_opt) {
+        return fallback
+    }
+    var idx = when p_opt {
+        some(p) => p + len(pat),
+        none => 0,
+    }
+    val start = idx
+    while idx < len(raw) {
+        val ch = raw.index(idx)
+        if (ch >= 48 && ch <= 57) || ch == 46 {
+            idx = idx + 1
+        } else {
+            break
+        }
+    }
+    if idx > start {
+        return parse_f64_clean(slice(raw, start, idx), fallback)
+    }
+    return fallback
+}
+
+/// Base currency prefix for supported VALR ZAR spot pairs (`BTCZAR` -> `"BTC"`).
+pub def valr_base_currency(pair: &str) -> str {
+    if pair == "ETHZAR" {
+        return "ETH"
+    }
+    if pair == "SOLZAR" {
+        return "SOL"
+    }
+    return "BTC"
+}
+
+/// Parse `/v1/public/pairs` JSON payload for `pair`'s live tick & minimum order rules.
+pub def parse_valr_pair_rules(body: &str, pair: &str) -> ValrPairRules effect alloc {
+    val needle = "\"symbol\":\"" + pair + "\""
+    val p_opt = find(body, needle)
+    if is_none(p_opt) {
+        return ValrPairRules {}
+    }
+    val pos = when p_opt {
+        some(p) => p,
+        none => 0,
+    }
+    val end_i = if pos + 450 < len(body) { pos + 450 } else { len(body) }
+    val win = slice(body, pos, end_i)
+    val active = is_some(find(win, "\"active\":true"))
+    val min_b = extract_num_val(win.clone(), "minBaseAmount", 0.00001)
+    val min_q = extract_num_val(win.clone(), "minQuoteAmount", 10.0)
+    val tick = extract_num_val(win.clone(), "tickSize", 1.0)
+    val dec = (extract_num_val(win, "baseDecimalPlaces", 8.0) + 0.5) to i64
+    return ValrPairRules {
+        ok: true,
+        active: active,
+        min_base_amount: min_b,
+        min_quote_zar: min_q,
+        tick_size: if tick > 0.0 { tick } else { 1.0 },
+        base_decimals: if dec >= 2 && dec <= 8 { dec } else { 8 },
+    }
+}
+
+/// Fetch live pair minimums and tick size directly from VALR `/v1/public/pairs`.
+pub def valr_fetch_pair_rules(pair: &str) -> ValrPairRules effect net, alloc {
+    val res = http_send(
+        HttpRequest {
+            method: "GET",
+            url: "https://api.valr.com/v1/public/pairs",
+            headers: "User-Agent: iris-day-trader/1.0\r\n",
+            body: "",
+            timeout_ms: 8000,
+        },
+    )
+    return when res {
+        ok(r) => if r.status == 200 { parse_valr_pair_rules(r.body, pair) } else { ValrPairRules {} },
+        err(_) => ValrPairRules {},
+    }
+}
+
+/// Parse authenticated `GET /v1/account/balances` JSON for `ZAR` and `base_ccy` wallet amounts.
+pub def parse_valr_balances_json(body: &str, base_ccy: &str) -> ValrBalances effect alloc {
+    val zar_pat = "\"currency\":\"ZAR\""
+    val base_pat = "\"currency\":\"" + base_ccy + "\""
+    var zar_av = 0.0
+    var zar_rs = 0.0
+    var base_av = 0.0
+    var base_rs = 0.0
+    var found_any = false
+
+    val zp = find(body, zar_pat)
+    if is_some(zp) {
+        found_any = true
+        val pos = when zp {
+            some(i) => i,
+            none => 0,
+        }
+        val end_i = if pos + 240 < len(body) { pos + 240 } else { len(body) }
+        val win = slice(body, pos, end_i)
+        zar_av = extract_num_val(win.clone(), "available", 0.0)
+        zar_rs = extract_num_val(win, "reserved", 0.0)
+    }
+    val bp = find(body, base_pat)
+    if is_some(bp) {
+        found_any = true
+        val pos = when bp {
+            some(i) => i,
+            none => 0,
+        }
+        val end_i = if pos + 240 < len(body) { pos + 240 } else { len(body) }
+        val win = slice(body, pos, end_i)
+        base_av = extract_num_val(win.clone(), "available", 0.0)
+        base_rs = extract_num_val(win, "reserved", 0.0)
+    }
+    return ValrBalances {
+        ok: found_any,
+        zar_available: zar_av,
+        zar_reserved: zar_rs,
+        base_available: base_av,
+        base_reserved: base_rs,
+        error_msg: if found_any { "" } else { "currency entries not found in VALR balances" },
+    }
+}
+
+/// Query real authenticated VALR wallet balances (`GET /v1/account/balances`, read-only).
+pub def valr_fetch_balances(cfg: &ValrBrokerConfig) -> ValrBalances effect time, net, alloc {
+    if len(cfg.api_key) == 0 || len(cfg.api_secret) == 0 {
+        return ValrBalances { ok: false, error_msg: "VALR_API_KEY / VALR_API_SECRET not set" }
+    }
+    val path = "/v1/account/balances"
+    val ts = now_ms()
+    val (hdr, _sig) = valr_auth_headers(
+        cfg.api_key.clone(),
+        cfg.api_secret.clone(),
+        ts,
+        "GET",
+        path.clone(),
+        "",
+    )
+    val res = http_send(
+        HttpRequest {
+            method: "GET",
+            url: "https://api.valr.com" + path,
+            headers: hdr,
+            body: "",
+            timeout_ms: 8000,
+        },
+    )
+    return when res {
+        ok(r) => if r.status == 200 {
+            parse_valr_balances_json(r.body, valr_base_currency(cfg.pair.clone()))
+        } else {
+            ValrBalances {
+                ok: false,
+                error_msg: "HTTP " + to_str(r.status) + ": " + slice(r.body, 0, if len(r.body) < 120 { len(r.body) } else { 120 }),
+            }
+        },
+        err(e) => ValrBalances { ok: false, error_msg: e },
+    }
+}
+
+def fmt_base_qty_8(qty: f64) -> str effect alloc {
+    val av = if qty < 0.0 { 0.0 } else { qty }
+    val scaled = (av * 100000000.0) to i64
+    val whole = scaled / 100000000
+    val rem = scaled % 100000000
+    var rs = to_str(rem)
+    while len(rs) < 8 {
+        rs = "0" + rs
+    }
+    return to_str(whole) + "." + rs
+}
+
+def round_to_tick(price: f64, tick: f64) -> f64 {
+    val t = if tick > 0.0 { tick } else { 1.0 }
+    val steps = ((price / t) + 0.5) to i64
+    return to_f64(steps) * t
+}
+
+/// Strictly validate and round a spot BUY or SELL order against live VALR exchange rules,
+/// wallet availability, hard `max_live_zar` cap, and idempotent `customerOrderId`.
+pub def valr_prepare_spot_order(
+    cfg: &ValrBrokerConfig,
+    rules: ValrPairRules,
+    side: &str,
+    raw_price: f64,
+    notional_zar: f64,
+    base_qty_sell: f64,
+    avail_zar: f64,
+    avail_base: f64,
+    bar_idx: i64,
+    nonce_hex: &str,
+) -> ValrPreparedOrder effect alloc {
+    if !rules.ok || !rules.active {
+        return ValrPreparedOrder { ok: false, reject_reason: "pair inactive or rules unavailable" }
+    }
+    if side != "BUY" && side != "SELL" {
+        return ValrPreparedOrder { ok: false, reject_reason: "VALR spot only supports BUY/SELL" }
+    }
+    if raw_price <= 0.0 {
+        return ValrPreparedOrder { ok: false, reject_reason: "invalid price <= 0" }
+    }
+    val px = round_to_tick(raw_price, rules.tick_size)
+    val px_str = to_str((px + 0.5) to i64)
+    val max_order_zar = cfg.max_live_zar * MAX_POS_FRAC
+
+    var qty = 0.0
+    var not_zar = 0.0
+    if side == "BUY" {
+        var bud = notional_zar
+        if bud > max_order_zar {
+            bud = max_order_zar
+        }
+        if bud > avail_zar * 0.98 {
+            bud = avail_zar * 0.98
+        }
+        if bud < rules.min_quote_zar {
+            return ValrPreparedOrder {
+                ok: false,
+                reject_reason: "order notional "
+                    + fmt_zar(bud)
+                    + " below VALR min "
+                    + fmt_zar(rules.min_quote_zar),
+            }
+        }
+        qty = bud / px
+        not_zar = qty * px
+    } else {
+        var sq = base_qty_sell
+        if sq > avail_base {
+            sq = avail_base
+        }
+        qty = sq
+        not_zar = qty * px
+    }
+
+    if qty < rules.min_base_amount {
+        return ValrPreparedOrder {
+            ok: false,
+            reject_reason: "qty below VALR minBaseAmount",
+        }
+    }
+    if not_zar < rules.min_quote_zar {
+        return ValrPreparedOrder {
+            ok: false,
+            reject_reason: "notional below VALR minQuoteAmount",
+        }
+    }
+    val cid = "iris_" + cfg.pair + "_" + to_str(bar_idx) + "_" + nonce_hex
+    return ValrPreparedOrder {
+        ok: true,
+        side: side.clone(),
+        pair: cfg.pair.clone(),
+        price_str: px_str,
+        qty_str: fmt_base_qty_8(qty),
+        price_val: px,
+        qty_val: qty,
+        notional_zar: not_zar,
+        customer_order_id: cid,
+    }
+}
+
+/// Submit a VALR Post-Only Maker Limit Order (`POST /v1/orders/limit`).
+/// In `DRY_RUN` (`cfg.armed == false`), builds and signs the exact payload without sending live funds.
+pub def valr_submit_limit_order(
+    cfg: &ValrBrokerConfig,
+    ord: &ValrPreparedOrder,
+) -> ValrOrderReceipt effect time, net, alloc {
+    if !ord.ok {
+        return ValrOrderReceipt {
+            ok: false,
+            dry_run: !cfg.armed,
+            message: "rejected: " + ord.reject_reason,
+        }
+    }
+    val path = "/v1/orders/limit"
+    val body = "{\"side\":\""
+        + ord.side
+        + "\",\"quantity\":\""
+        + ord.qty_str
+        + "\",\"price\":\""
+        + ord.price_str
+        + "\",\"pair\":\""
+        + ord.pair
+        + "\",\"postOnly\":"
+        + (if cfg.maker_only { "true" } else { "false" })
+        + ",\"timeInForce\":\"GTC\",\"customerOrderId\":\""
+        + ord.customer_order_id
+        + "\"}"
+    val ts = now_ms()
+    val sign_secret = if len(cfg.api_secret) > 0 { cfg.api_secret.clone() } else { "dry-run-key" }
+    val (hdr, sig) = valr_auth_headers(
+        cfg.api_key.clone(),
+        sign_secret,
+        ts,
+        "POST",
+        path.clone(),
+        body.clone(),
+    )
+    val sig_pfx = if len(sig) >= 16 { slice(sig, 0, 16) } else { sig }
+
+    if !cfg.armed {
+        return ValrOrderReceipt {
+            ok: true,
+            dry_run: true,
+            http_status: 0,
+            order_id: "DRY-" + ord.customer_order_id.clone(),
+            customer_order_id: ord.customer_order_id.clone(),
+            payload_json: body,
+            sig_prefix: sig_pfx,
+            message: "DRY_RUN signed VALR limit order ready (pass --arm-real-cash to transmit)",
+        }
+    }
+    if len(cfg.api_key) == 0 || len(cfg.api_secret) == 0 {
+        return ValrOrderReceipt {
+            ok: false,
+            dry_run: false,
+            message: "FAIL-CLOSED: VALR_API_KEY / VALR_API_SECRET missing while armed",
+        }
+    }
+
+    val res = http_send(
+        HttpRequest {
+            method: "POST",
+            url: "https://api.valr.com" + path,
+            headers: hdr,
+            body: body.clone(),
+            timeout_ms: 8000,
+        },
+    )
+    return when res {
+        ok(r) => {
+            val oid = extract_str_val(r.body.clone(), "id")
+            val ok_s = r.status >= 200 && r.status < 300
+            ValrOrderReceipt {
+                ok: ok_s,
+                dry_run: false,
+                http_status: r.status,
+                order_id: oid,
+                customer_order_id: ord.customer_order_id.clone(),
+                payload_json: body,
+                sig_prefix: sig_pfx,
+                message: if ok_s {
+                    "LIVE_SUBMITTED"
+                } else {
+                    "HTTP " + to_str(r.status) + ": " + slice(r.body, 0, if len(r.body) < 120 { len(r.body) } else { 120 })
+                },
+            }
+        },
+        err(e) => ValrOrderReceipt {
+            ok: false,
+            dry_run: false,
+            customer_order_id: ord.customer_order_id.clone(),
+            payload_json: body,
+            sig_prefix: sig_pfx,
+            message: "network error: " + e,
+        },
+    }
+}
+
+/// Emergency Market SELL exit (`POST /v1/orders/market`) for hard stop-loss protection.
+pub def valr_submit_market_sell(
+    cfg: &ValrBrokerConfig,
+    ord: &ValrPreparedOrder,
+) -> ValrOrderReceipt effect time, net, alloc {
+    if !ord.ok || ord.side != "SELL" {
+        return ValrOrderReceipt {
+            ok: false,
+            dry_run: !cfg.armed,
+            message: "invalid market sell order",
+        }
+    }
+    val path = "/v1/orders/market"
+    val body = "{\"side\":\"SELL\",\"baseAmount\":\""
+        + ord.qty_str
+        + "\",\"pair\":\""
+        + ord.pair
+        + "\",\"customerOrderId\":\""
+        + ord.customer_order_id
+        + "\"}"
+    val ts = now_ms()
+    val sign_secret = if len(cfg.api_secret) > 0 { cfg.api_secret.clone() } else { "dry-run-key" }
+    val (hdr, sig) = valr_auth_headers(
+        cfg.api_key.clone(),
+        sign_secret,
+        ts,
+        "POST",
+        path.clone(),
+        body.clone(),
+    )
+    val sig_pfx = if len(sig) >= 16 { slice(sig, 0, 16) } else { sig }
+
+    if !cfg.armed {
+        return ValrOrderReceipt {
+            ok: true,
+            dry_run: true,
+            order_id: "DRY-MKT-" + ord.customer_order_id.clone(),
+            customer_order_id: ord.customer_order_id.clone(),
+            payload_json: body,
+            sig_prefix: sig_pfx,
+            message: "DRY_RUN signed VALR emergency market exit ready",
+        }
+    }
+    if len(cfg.api_key) == 0 || len(cfg.api_secret) == 0 {
+        return ValrOrderReceipt {
+            ok: false,
+            dry_run: false,
+            message: "FAIL-CLOSED: VALR_API_KEY / VALR_API_SECRET missing",
+        }
+    }
+    val res = http_send(
+        HttpRequest {
+            method: "POST",
+            url: "https://api.valr.com" + path,
+            headers: hdr,
+            body: body.clone(),
+            timeout_ms: 8000,
+        },
+    )
+    return when res {
+        ok(r) => {
+            val oid = extract_str_val(r.body.clone(), "id")
+            val ok_s = r.status >= 200 && r.status < 300
+            ValrOrderReceipt {
+                ok: ok_s,
+                dry_run: false,
+                http_status: r.status,
+                order_id: oid,
+                customer_order_id: ord.customer_order_id.clone(),
+                payload_json: body,
+                sig_prefix: sig_pfx,
+                message: if ok_s { "LIVE_MARKET_EXIT" } else { "HTTP " + to_str(r.status) },
+            }
+        },
+        err(e) => ValrOrderReceipt { ok: false, dry_run: false, message: "network error: " + e },
+    }
+}
+
+/// Cancel a specific open VALR order (`DELETE /v1/orders/order`).
+pub def valr_cancel_order(
+    cfg: &ValrBrokerConfig,
+    order_id: &str,
+) -> bool effect time, net, alloc {
+    if !cfg.armed || len(order_id) == 0 {
+        return true
+    }
+    if len(cfg.api_key) == 0 || len(cfg.api_secret) == 0 {
+        return false
+    }
+    val path = "/v1/orders/order"
+    val body = "{\"orderId\":\"" + order_id + "\",\"pair\":\"" + cfg.pair + "\"}"
+    val ts = now_ms()
+    val (hdr, _sig) = valr_auth_headers(
+        cfg.api_key.clone(),
+        cfg.api_secret.clone(),
+        ts,
+        "DELETE",
+        path.clone(),
+        body.clone(),
+    )
+    val res = http_send(
+        HttpRequest {
+            method: "DELETE",
+            url: "https://api.valr.com" + path,
+            headers: hdr,
+            body: body,
+            timeout_ms: 8000,
+        },
+    )
+    return when res {
+        ok(r) => r.status >= 200 && r.status < 300,
+        err(_) => false,
+    }
+}

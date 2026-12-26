@@ -1,62 +1,151 @@
-// projects/continuous_background_learning/plant.iris
-// Dynamic second-order cyber-physical continuous plant with sudden drift injection.
+// The actuator: a motor turning a payload arm, stepped at 100 Hz. Only the
+// simulation reads `Plant`; the controller and the learner work from a
+// `Model`, a separate type, so the truth cannot leak into them.
 
-bring "types.iris"
+/// Seconds per control step.
+pub const DT: f64 = 0.01
 
-/// Initialize nominal plant parameters: J = 1.0 kg*m^2, b = 0.5 N*m*s/rad, bias = 0.0 N*m
-pub def plant_create_nominal() -> PlantParams {
-    PlantParams {
-        inertia: 1.0,
-        damping: 0.5,
-        bias_torque: 0.0,
+/// The motor's torque limit, N m, either way.
+pub const TORQUE_LIMIT: f64 = 30.0
+
+/// The true physical parameters.
+pub copy record Plant {
+    /// Moment of inertia of motor and payload, kg m^2.
+    inertia: f64 = 1.0,
+    /// Viscous friction, N m s.
+    damping: f64 = 0.8,
+    /// Constant load torque, N m.
+    load: f64 = 0.3,
+}
+
+pub copy record State {
+    /// Arm angle, rad.
+    angle: f64 = 0.0,
+    /// Angular rate, rad/s.
+    rate: f64 = 0.0,
+}
+
+/// One step: J w' = u - b w - load (semi-implicit Euler).
+pub def plant_step(p: Plant, s: State, torque: f64) -> State {
+    val rate = s.rate + DT * (torque - p.damping * s.rate - p.load) / p.inertia
+    State { angle: s.angle + DT * rate, rate: rate }
+}
+
+/// Something that happens to the hardware.
+pub choice Change {
+    /// A new payload: inertia and friction multiplied, load torque added.
+    Payload(f64, f64, f64),
+    /// Friction multiplied by this factor.
+    Friction(f64),
+    /// The load torque becomes this value.
+    Load(f64),
+}
+
+pub record Event {
+    at: f64,
+    change: Change,
+}
+
+pub def apply_change(p: Plant, c: &Change) -> Plant {
+    when c {
+        Change.Payload(j, b, l) => Plant {
+            inertia: p.inertia * j,
+            damping: p.damping * b,
+            load: p.load + l,
+        },
+        Change.Friction(b) => Plant { inertia: p.inertia, damping: p.damping * b, load: p.load },
+        Change.Load(l) => Plant { inertia: p.inertia, damping: p.damping, load: l },
     }
 }
 
-/// Induce a sudden physical drift: 2.8x mass surge, 3.6x viscous friction, and external constant bias torque.
-pub def plant_apply_drift(p: PlantParams) -> PlantParams {
-    PlantParams {
-        inertia: 2.8,
-        damping: 1.8,
-        bias_torque: 0.85,
+pub def change_text(c: &Change) -> str {
+    when c {
+        Change.Payload(j, b, l) => "new payload: inertia x"
+            + fixed(j, 1)
+            + ", friction x"
+            + fixed(b, 1)
+            + ", load +"
+            + fixed(l, 1)
+            + " N m",
+        Change.Friction(b) => "friction x" + fixed(b, 1),
+        Change.Load(l) => "load torque now " + fixed(l, 1) + " N m",
     }
 }
 
-/// Create an initial resting state for the plant.
-pub def plant_initial_state() -> PlantState {
-    PlantState {
-        theta: 0.0,
-        omega: 0.0,
-        time_s: 0.0,
+pub def scenario_names() -> list<str> {
+    list(
+        "Payload swap",
+        "Friction rise",
+        "Load reversal",
+        "Two changes",
+        "Arm held still",
+        "No change",
+    )
+}
+
+/// How the reference moves.
+pub choice Motion {
+    /// Two sinusoids, all the time.
+    Sweep,
+    /// The sweep stops between these times and resumes where it left off.
+    Pause(f64, f64),
+}
+
+pub def scenario_motion(i: i64) -> Motion {
+    when i {
+        4 => Motion.Pause(10.0, 25.0),
+        _ => Motion.Sweep,
     }
 }
 
-/// Integrate continuous plant dynamics forward by dt seconds:
-///   d(omega)/dt = (tau - b * omega - tau_bias) / J
-///   d(theta)/dt = omega
-pub def plant_step(p: PlantParams, state: PlantState, torque: f64, dt: f64) -> (PlantState, Transition) {
-    // Angular acceleration alpha from rigid body dynamics
-    val net_torque = torque - (p.damping * state.omega) - p.bias_torque;
-    val alpha = net_torque / p.inertia;
+/// What happens to the hardware in each scenario.
+pub def scenario_events(i: i64) -> list<Event> {
+    when i {
+        0 => list(Event { at: 8.0, change: Change.Payload(2.5, 1.6, 0.4) }),
+        1 => list(Event { at: 8.0, change: Change.Friction(3.0) }),
+        2 => list(Event { at: 8.0, change: Change.Load(-1.5) }),
+        3 => list(
+            Event { at: 8.0, change: Change.Payload(2.5, 1.6, 0.4) },
+            Event { at: 20.0, change: Change.Friction(0.4) },
+        ),
+        _ => list(),
+    }
+}
 
-    // Semi-implicit symplectic integration step
-    val new_omega = state.omega + (alpha * dt);
-    val new_theta = state.theta + (new_omega * dt);
-    val new_time = state.time_s + dt;
+/// `x` with `places` decimals.
+pub def fixed(x: f64, places: i64) -> str {
+    val scale = pow(10.0, to_f64(places))
+    val n = floor(abs(x) * scale + 0.5) to i64
+    val unit = scale to i64
+    var frac = to_str(n % unit)
+    while len(frac) < places {
+        frac = "0" + frac
+    }
+    val sign = if x < 0.0 && n > 0 { "-" } else { "" }
+    if places == 0 { sign + to_str(n / unit) } else { sign + to_str(n / unit) + "." + frac }
+}
 
-    val next_state = PlantState {
-        theta: new_theta,
-        omega: new_omega,
-        time_s: new_time,
-    };
+/// A small deterministic random number generator (64-bit LCG, upper bits).
+pub copy record Rng {
+    state: i64 = 20261223,
+}
 
-    val transition = Transition {
-        theta: state.theta,
-        omega: state.omega,
-        torque: torque,
-        next_theta: new_theta,
-        next_omega: new_omega,
-        time_s: state.time_s,
-    };
+impl Rng {
+    /// A number in [0, 1) and the next generator.
+    def next(self) -> (f64, Rng) {
+        val s = wrapping_add(wrapping_mul(self.state, 6364136223846793005), 1442695040888963407)
+        (to_f64(band(shr(s, 33), 2147483647)) / 2147483648.0, Rng { state: s })
+    }
 
-    (next_state, transition)
+    /// Roughly normal: mean 0, standard deviation 1 (sum of four uniforms).
+    def gauss(self) -> (f64, Rng) {
+        var r = self
+        var sum = 0.0
+        for _i in 0..4 {
+            val (u, n) = r.next()
+            sum = sum + u
+            r = n
+        }
+        ((sum - 2.0) * 1.7320508075688772, r)
+    }
 }

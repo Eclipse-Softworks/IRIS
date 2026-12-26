@@ -1,16 +1,54 @@
+// Lists grow, maps look values up by key, tuples group a few values and
+// fixed arrays have a set length.
+//   iris run examples/01_basics/collections.iris
+
 def main() -> i64 {
-    var fixed = [2, 4, 6];
-    fixed[1] = 8;
-    val values : list<i64> = list(10, 20);
-    list_push(values, 30);
-    val scores : map<str, i64> = map();
-    map_set(scores, "iris", 42);
-    val pair = ("ready", 3);
-    assert(fixed[1] == 8);
-    assert(list_len(values) == 3);
-    assert(list_get(values, 2) == 30);
-    assert(unwrap(map_get(scores, "iris")) == 42);
-    assert(pair.0 == "ready");
-    println("collections: ok");
+    println("Enter whole numbers separated by commas [4, 8, 15, 16, 23, 42]")
+    val typed = read_line().trim()
+    val text = if typed.is_empty() { "4, 8, 15, 16, 23, 42" } else { typed }
+
+    val numbers: list<i64> = list()
+    var skipped = 0
+    for piece in split(text, ",") {
+        if let some(n) = parse_i64(piece.trim()) {
+            list_push(numbers, n)
+        } else {
+            skipped = skipped + 1
+        }
+    }
+    if list_len(numbers) == 0 {
+        println("No whole numbers read; using 4, 8, 15, 16, 23, 42")
+        for n in list(4, 8, 15, 16, 23, 42) {
+            list_push(numbers, n)
+        }
+    }
+
+    val counts: map<str, i64> = map()
+    var smallest = list_get(numbers, 0)
+    var largest = smallest
+    for n in numbers {
+        val kind = if n % 2 == 0 { "even" } else { "odd" }
+        // Read the count before map_set takes ownership of the key.
+        val seen = map_get(counts, kind).unwrap_or(0)
+        map_set(counts, kind, seen + 1)
+        smallest = min(smallest, n)
+        largest = max(largest, n)
+    }
+    val bounds = (smallest, largest)
+    var ends = [0, 0]
+    ends[0] = list_get(numbers, 0)
+    ends[1] = list_get(numbers, list_len(numbers) - 1)
+
+    val count = list_len(numbers)
+    val evens = map_get(counts, "even").unwrap_or(0)
+    val odds = map_get(counts, "odd").unwrap_or(0)
+    val low = bounds.0
+    val high = bounds.1
+    println(f"{count} numbers ({skipped} skipped): {evens} even, {odds} odd, from {low} to {high}")
+
+    assert(evens + odds == count)
+    assert(low <= ends[0] && ends[0] <= high)
+    assert(low <= ends[1] && ends[1] <= high)
+    println("collections: ok")
     return 0
 }

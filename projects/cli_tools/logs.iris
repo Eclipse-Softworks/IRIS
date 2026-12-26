@@ -25,7 +25,7 @@ pub record LogStats {
     worst_minute_5xx: i64,
 }
 
-def text_between(line: str, open: str, close: str) -> option<str> {
+def text_between(line: &str, open: &str, close: &str) -> option<str> {
     val start = find(line, open);
     if is_some(start) == false {
         return none()
@@ -35,7 +35,7 @@ def text_between(line: str, open: str, close: str) -> option<str> {
     if is_some(end) { some(slice(rest, 0, unwrap(end))) } else { none() }
 }
 
-pub def parse_log_line(line: str) -> option<LogEntry> {
+pub def parse_log_line(line: &str) -> option<LogEntry> {
     val first_space = find(line, " ");
     val stamp = text_between(line, "[", "]");
     val request = text_between(line, "\"", "\"");
@@ -70,17 +70,17 @@ pub def parse_log_line(line: str) -> option<LogEntry> {
 }
 
 // Add one to `key`, remembering first-seen order in `order`.
-def bump(counts: map<str, i64>, order: list<str>, key: str) -> i64 {
+def bump(counts: map<str, i64>, order: list<str>, key: &str) -> i64 {
     val now = map_get(counts, key).unwrap_or(0) + 1;
     if now == 1 {
-        push(order, key)
+        push(order, key.clone())
     };
-    map_set(counts, key, now);
+    map_set(counts, key.clone(), now);
     now
 }
 
 // The key with the highest count; the first seen among equals.
-def most(counts: map<str, i64>, order: list<str>) -> str {
+def most(counts: &map<str, i64>, order: &list<str>) -> str {
     var best = "";
     var best_count = -1;
     var i = 0;
@@ -96,7 +96,7 @@ def most(counts: map<str, i64>, order: list<str>) -> str {
     best
 }
 
-pub def analyze(text: str, scan_threshold: i64) -> LogStats {
+pub def analyze(text: &str, scan_threshold: i64) -> LogStats {
     val lines = split(str_replace(text, "\r\n", "\n"), "\n");
     // Counts by status class; index 2 is 2xx, and so on.
     val classes: list<i64> = list();
@@ -128,12 +128,12 @@ pub def analyze(text: str, scan_threshold: i64) -> LogStats {
                 if class >= 1 && class <= 5 {
                     list_set(classes, class, list_get(classes, class) + 1)
                 };
-                bump(path_hits, path_order, e.path);
+                bump(&mut path_hits, &mut path_order, e.path);
                 if e.status == 404 {
-                    bump(not_found, nf_order, e.ip)
+                    bump(&mut not_found, &mut nf_order, e.ip)
                 };
                 if e.status >= 500 {
-                    bump(errors, error_order, e.minute)
+                    bump(&mut errors, &mut error_order, e.minute)
                 }
             }
         };
@@ -158,17 +158,17 @@ pub def analyze(text: str, scan_threshold: i64) -> LogStats {
         unparsed: total - parsed,
         by_class: classes,
         bytes: bytes,
-        top_path: top,
+        top_path: top.clone(),
         top_path_hits: map_get(path_hits, top).unwrap_or(0),
         scanners: scanners,
-        worst_minute: worst,
+        worst_minute: worst.clone(),
         worst_minute_5xx: map_get(errors, worst).unwrap_or(0),
     }
 }
 
 // The report logstat prints.
-pub def report(stats: LogStats) -> str {
-    val classes = stats.by_class;
+pub def report(stats: &LogStats) -> str {
+    val classes = stats.by_class.clone();
     var out = "lines "
         + to_str(stats.lines)
         + ", parsed "

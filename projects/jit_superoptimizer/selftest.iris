@@ -1,0 +1,172 @@
+// Asserted checks of the superoptimizer, small enough for the interpreter's
+// default step limit. Proofs here use 4-bit words; the app proves at up to
+// 8 bits.
+
+bring "search.iris"
+
+def check_semantics() -> i64 {
+    assert(apply_kind(Kind.Sub, 3, 5, 8) == 254)
+    assert(apply_kind(Kind.Neg, 1, 0, 4) == 15 && apply_kind(Kind.Not, 0, 0, 6) == 63)
+    assert(apply_kind(Kind.Mul, 15, 15, 4) == 1)
+    assert(apply_kind(Kind.Shl, 1, 8, 8) == 0 && apply_kind(Kind.Shr, 128, 7, 8) == 1)
+    assert(apply_kind(Kind.Add, 200, 100, 8) == 44)
+    val p = program(1, list(Op.Arg(0), Op.Imm(9), Op.Bin(Kind.Mul, 0, 1)))
+    assert(run(&p, &list(30), 8) == 14 && cost(&p) == 3 && work_count(&p) == 1)
+    assert(expr_text(&p) == "x * 9" && op_text(&p, 2) == "t2 = mul t0, t1")
+    return 0
+}
+
+def check_validation() -> i64 {
+    val bad = list(
+        program(1, list()),
+        program(1, list(Op.Arg(0), Op.Bin(Kind.Add, 0, 2))),
+        program(1, list(Op.Arg(1))),
+        program(1, list(Op.Arg(0))),
+    )
+    val widths = list(8, 8, 8, 40)
+    val want = list(
+        "a program needs at least one instruction",
+        "instruction 1 reads t2, which is not computed before it",
+        "instruction 0 reads input 1, which the program does not take",
+        "40-bit words are outside 1 to 32",
+    )
+    for i in 0..list_len(bad) {
+        val got = when check_program(bad[i].clone(), widths[i]) {
+            ok(_) => "accepted",
+            err(e) => describe_program_error(&e),
+        }
+        assert(got == want[i], got)
+    }
+    return 0
+}
+
+/// Every kernel's peephole result is proved equal to it on 4-bit words.
+def check_peephole() -> i64 {
+    val lib = kernel_library()
+    val want_cost = list(3, 3, 3, 2, 2, 2, 3, 1)
+    for k in 0..list_len(lib) {
+        val p = kernel_program(&lib[k])
+        val (opt, trace) = optimize(&p, 4)
+        assert(cost(&opt) == want_cost[k], lib[k].name + " cost " + to_str(cost(&opt)))
+        val proof = prove_equal(&p, &opt, 4)
+        assert(is_proved(&proof), lib[k].name + " changed meaning")
+        assert(list_len(trace) > 0 || cost(&opt) == cost(&p))
+    }
+    // Common subexpressions: (x + x) + (x + x) computes x + x once.
+    val (four, trace4) = optimize(&kernel_program(&lib[3]), 4)
+    assert(expr_text(&four) == "(x + x) + (x + x)" && work_count(&four) == 2)
+    assert(trace4[0].rule == Rule.Cse)
+    // Shift merging: (x << 1) << 2 is x << 3.
+    val shifts = program(
+        1,
+        list(Op.Arg(0), Op.Imm(1), Op.Bin(Kind.Shl, 0, 1), Op.Imm(2), Op.Bin(Kind.Shl, 2, 3)),
+    )
+    val (merged, _t) = optimize(&shifts, 8)
+    assert(expr_text(&merged) == "x << 3", expr_text(&merged))
+    // Constant folding all the way down.
+    val consts = program(1, list(Op.Imm(3), Op.Imm(4), Op.Bin(Kind.Add, 0, 1), Op.Un(Kind.Neg, 2)))
+    val (folded, _t2) = optimize(&consts, 8)
+    assert(expr_text(&folded) == "249" && cost(&folded) == 0)
+    return 0
+}
+
+/// A rewrite that is exact on narrow words can be wrong on wider ones.
+def check_width_matters() -> i64 {
+    val lib = kernel_library()
+    val byte = kernel_program(&lib[7])
+    val (opt, _trace) = optimize(&byte, 8)
+    assert(expr_text(&opt) == "x << 2")
+    assert(when prove_equal(&byte, &opt, 8) {
+        Proof.Equal(n) => n,
+        _ => -1
+    }
+        == 256)
+    val cex = when prove_equal(&byte, &opt, 9) {
+        Proof.Differs(c) => c,
+        _ => Counterexample { inputs: list(), want: -1, got: -1 },
+    }
+    assert(list_len(cex.inputs) == 1, "9-bit words should differ")
+    assert(cex.inputs[0] == 64 && cex.want == 0 && cex.got == 256, show_inputs(&cex.inputs))
+    assert(is_err(test_equal(&byte, &opt, 32, 200, 5)))
+    // Past 2^20 inputs nothing is run, and that is not a proof: two 16-bit
+    // inputs are 32 bits.
+    val xor = kernel_program(&lib[5])
+    assert(when prove_equal(&xor, &xor, 16) {
+        Proof.TooLarge(b) => b,
+        _ => 0
+    }
+        == 32)
+    assert(when prove_equal(&byte, &byte, 21) {
+        Proof.TooLarge(b) => b,
+        _ => 0
+    }
+        == 21)
+    return 0
+}
+
+def same_cand(a: Cand, b: Cand) -> bool {
+    a.level == b.level
+        && a.k1 == b.k1
+        && a.l1 == b.l1
+        && a.l2 == b.l2
+        && a.k2 == b.k2
+        && a.l3 == b.l3
+        && a.left == b.left
+}
+
+def check_enumeration() -> i64 {
+    val (n0, n1, n2) = level_sizes(7)
+    assert(n0 == 7 && n1 == 406 && n2 == 46284)
+    for idx in list(0, 6, 7, 20, 412, 413, 1224, 1225, 20000, 46695) {
+        assert(encode(decode(idx, 7), 7) == idx, "index " + to_str(idx))
+    }
+    // (x << 3) + x over leaves x, 1, 2, 3, 4, 8, -1 is x * 9.
+    val leaves = list(Op.Arg(0), Op.Imm(1), Op.Imm(2), Op.Imm(3), Op.Imm(4), Op.Imm(8), Op.Imm(-1))
+    val c = Cand { level: 2, k1: 8, l1: 0, l2: 3, k2: 2, l3: 0, left: true }
+    assert(same_cand(decode(encode(c, 7), 7), c))
+    val found = cand_program(c, 1, &leaves)
+    assert(expr_text(&found) == "(x << 3) + x" && cand_cost(c) == 2)
+    assert(is_proved(&prove_equal(&kernel_program(&kernel_library()[0]), &found, 4)))
+    return 0
+}
+
+def check_search() -> i64 {
+    val lib = kernel_library()
+    val consts = default_constants()
+    // Three kernels whose best form is found within the first few hundred
+    // candidates; each answer is proved on all 4-bit inputs.
+    val want = list("x << 2", "x + -1", "x", "x ^ y")
+    var j = 0
+    for k in list(3, 4, 5, 6) {
+        val s = search_all(search_new(kernel_program(&lib[k]), 4, &consts, 2))
+        val best = when best_program(&s) {
+            some(b) => expr_text(&b),
+            none => "(none)"
+        }
+        assert(best == want[j], lib[k].name + ": " + best)
+        assert(s.done && s.proved >= 1)
+        j = j + 1
+    }
+    // Nothing of one operation beats a multiply by nine.
+    val one = search_all(search_new(kernel_program(&lib[0]), 4, &consts, 1))
+    assert(one.done && one.best_idx < 0 && one.next == one.total)
+    println(
+        "depth 1 for x * 9: "
+            + to_str(one.tried)
+            + " tried, "
+            + to_str(one.skipped)
+            + " skipped, none cheaper",
+    )
+    return 0
+}
+
+def main() -> i64 {
+    assert(check_semantics() == 0)
+    assert(check_validation() == 0)
+    assert(check_peephole() == 0)
+    assert(check_width_matters() == 0)
+    assert(check_enumeration() == 0)
+    assert(check_search() == 0)
+    println("superoptimizer: semantics, validation, rewrites, width limits and search checked")
+    return 0
+}

@@ -1,11 +1,26 @@
-def main() -> i64 {
-    val results : chan<i64> = channel();
-    spawn {
-        send(results, 21 * 2);
-    };
+// spawn runs a block on another thread; a channel carries values between
+// threads, and recv waits for the next one.
+//   iris run examples/05_concurrency/channels.iris
 
-    val answer = recv(results);
-    assert(answer == 42);
-    println("channels: ok");
+def main() -> i64 {
+    println("How many workers (1 to 64)? [4]")
+    val typed = parse_i64(read_line().trim()).unwrap_or(4)
+    val workers = if typed >= 1 && typed <= 64 { typed } else { 4 }
+
+    val results: chan<i64> = channel()
+    for worker in 1..workers + 1 {
+        spawn {
+            send(results, worker * worker)
+        }
+    }
+    var total = 0
+    for received in 0..workers {
+        total = total + recv(results)
+    }
+    println(f"{workers} workers sent squares adding up to {total}")
+
+    // 1 + 4 + ... + n^2 = n(n + 1)(2n + 1) / 6, in whatever order they arrive.
+    assert(total == workers * (workers + 1) * (2 * workers + 1) / 6)
+    println("channels: ok")
     return 0
 }

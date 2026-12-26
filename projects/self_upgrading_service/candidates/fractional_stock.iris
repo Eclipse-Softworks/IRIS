@@ -10,7 +10,7 @@ var reserved: i64 = 0
 var refused: i64 = 0
 
 // The value of `key` in a flat JSON object, without quotes; "" if absent.
-def field(json: str, key: str) -> str effect alloc, throw {
+def field(json: &str, key: &str) -> str effect alloc, throw {
     val marker = "\"" + key + "\":";
     val at = find(json, marker);
     if is_some(at) == false {
@@ -30,13 +30,13 @@ def field(json: str, key: str) -> str effect alloc, throw {
     }
 }
 
-def number(json: str, key: str) -> i64 effect alloc, throw {
+def number(json: &str, key: &str) -> i64 effect alloc, throw {
     val parsed = parse_i64(field(json, key));
     if is_some(parsed) { unwrap(parsed) } else { 0 }
 }
 
 // The position of `sku` in the catalogue, or -1.
-def slot(sku: str) -> i64 effect alloc {
+def slot(sku: &str) -> i64 effect alloc {
     var found = -1;
     var i = 0;
     while i < len(skus) && found < 0 {

@@ -1,0 +1,98 @@
+// Deterministic self-test for the quadrotor autopilot. No window: it plans
+// missions, flies them in still air and in gusts, and forces a geofence abort.
+//
+//   iris run projects/quadrotor_autopilot/selftest.iris
+//   IRIS_FORCE_INTERP=1 iris --emit eval projects/quadrotor_autopilot/selftest.iris
+
+bring "vehicle.iris"
+bring "estimator.iris"
+bring "autopilot.iris"
+
+const DT: f64 = 0.04
+
+def expect_error(wps: &list<Waypoint>, want: str) -> i64 {
+    when plan_mission(wps, Geofence {}, 9.0) {
+        ok(_) => {
+            assert(false, "plan accepted, expected: " + want)
+            1
+        },
+        err(e) => {
+            val text = describe_mission_error(&e)
+            assert(text == want, text)
+            0
+        },
+    }
+}
+
+def check_planning() -> i64 {
+    val empty: list<Waypoint> = list()
+    assert(expect_error(&empty, "the plan has no waypoints") == 0)
+    val outside = list(Waypoint { pos: Vec2 { x: 3.0, y: 3.0 } }, Waypoint { pos: Vec2 { x: 6.0, y: 11.0 } })
+    assert(expect_error(&outside, "waypoint 2 is outside the geofence") == 0)
+    val low = list(Waypoint { pos: Vec2 { x: 3.0, y: 0.2 } })
+    assert(expect_error(&low, "waypoint 1 is below 0.5 m") == 0)
+    val far = list(Waypoint { pos: Vec2 { x: 3.0, y: 3.0 } }, Waypoint { pos: Vec2 { x: 15.0, y: 3.0 } })
+    assert(expect_error(&far, "leg to waypoint 2 is 12 m long") == 0)
+
+    val plan = survey_plan()
+    val mission = unwrap(plan_mission(&plan, Geofence {}, 9.0))
+    assert(list_len(mission.legs) == 4)
+    assert(mission.length > 18.0 && mission.length < 20.0)
+    return 0
+}
+
+/// Fly the survey and check it end to end. Returns the flight for reporting.
+def fly_survey(wind: &dyn WindModel, seed: i64) -> Flight {
+    val mission = unwrap(plan_mission(&survey_plan(), Geofence {}, 9.0))
+    val f = fly(flight_new(mission, seed), wind, DT, 60.0)
+    assert(f.phase == Phase.Landed, phase_label(&f.phase))
+    assert(f.reached == 4)
+    assert(f.max_tilt < 0.6, "max tilt " + to_str(f.max_tilt))
+    assert(abs(f.truth.pos.x - 17.0) < 1.5, "landed at x = " + to_str(f.truth.pos.x))
+    assert(f.battery > BATTERY_RESERVE)
+    assert(f.est.fixes > 20)
+    f
+}
+
+def check_geofence_abort() -> i64 {
+    // A 30 m/s gale (20 m/s at 4 m) is more than the tilt limit can hold
+    // against, so it carries the vehicle past the east fence: the monitor must
+    // abort and the vehicle must come down.
+    val fence = Geofence { min_x: -1.0, max_x: 18.0, max_alt: 10.0 }
+    val mission = unwrap(plan_mission(&survey_plan(), fence, 9.0))
+    val gale = SteadyBreeze { speed: 30.0 }
+    val f = fly(flight_new(mission, 7), &gale, DT, 60.0)
+    assert(f.phase == Phase.Aborted(AbortCause.Geofence), phase_label(&f.phase))
+    var logged = false
+    for e in f.events {
+        if e.text == "Abort: geofence" { logged = true }
+    }
+    assert(logged)
+    var t = f.t
+    var g = f
+    while !g.on_ground() && t < 40.0 {
+        g = flight_step(g, &gale, DT)
+        t = g.t
+    }
+    assert(g.on_ground(), "still airborne at " + to_str(g.truth.pos.y) + " m")
+    assert(g.phase == Phase.Aborted(AbortCause.Geofence))
+    return 0
+}
+
+def main() -> i64 {
+    assert(check_planning() == 0)
+
+    val calm = fly_survey(&CalmAir {}, 11)
+    assert(calm.rms_error() < 0.3, "calm rms " + to_str(calm.rms_error()))
+
+    val gusts = GustFront { base: 1.0, gust: 2.5, period: 5.0 }
+    val windy = fly_survey(&gusts, 11)
+    assert(windy.rms_error() < 0.45, "gust rms " + to_str(windy.rms_error()))
+
+    assert(check_geofence_abort() == 0)
+
+    println("calm: landed after " + to_str(floor(calm.t) to i64) + " s, estimate rms " + to_str(floor(calm.rms_error() * 100.0) to i64) + " cm")
+    println("gusts: landed after " + to_str(floor(windy.t) to i64) + " s, estimate rms " + to_str(floor(windy.rms_error() * 100.0) to i64) + " cm")
+    println("quadrotor autopilot: missions validated, flown in calm and gusts, geofence abort landed")
+    return 0
+}

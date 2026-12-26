@@ -1,0 +1,16 @@
+[package]
+name = "rf_emitter_tracker"
+version = "0.1.0"
+entry = "main.iris"
+
+[dependencies]
+
+[app]
+title = "RF emitter + lidar room tracker"
+identifier = "io.iris.rf_emitter_tracker"
+gui = true
+bundle_ui_host = true
+window_width = 1440
+window_height = 900
+min_width = 1200
+min_height = 720

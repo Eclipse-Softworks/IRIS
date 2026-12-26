@@ -1,0 +1,286 @@
+// Assertion tests for recon.iris.
+//
+// Deliberately offline: every case below is a synthetic banner or a captured
+// `nslookup` response. Live network behaviour is covered by
+// test_recon_live.iris, which needs the loopback banner server.
+//
+//   iris run projects/self_evolving_scanner/test_recon.iris
+
+bring "recon.iris"
+bring std.os
+
+pub def main() -> i64 effect sys, env, alloc {
+    // -- target validation: this is the shell-injection boundary -------------
+    assert(safe_target("127.0.0.1"));
+    assert(safe_target("example.com"));
+    assert(safe_target("::1"));
+    assert(safe_target("host-name_1.internal"));
+    assert(!safe_target(""));
+    assert(!safe_target("-oProxyCommand=x"));
+    assert(!safe_target("bad; rm -rf /"));
+    assert(!safe_target("a b"));
+    assert(!safe_target("host&whoami"));
+    assert(!safe_target("host|whoami"));
+    assert(!safe_target("host`whoami`"));
+    assert(!safe_target("host\nwhoami"));
+
+    // -- HTTP header parsing keeps original case and anchors at line start ---
+    val http = "HTTP/1.1 200 OK\r\nServer: Apache/2.4.58 (Ubuntu)\r\nX-Powered-Server: fake\r\n\r\n";
+    assert(first_line(http) == "HTTP/1.1 200 OK");
+    assert(header_value(http, "server") == "Apache/2.4.58 (Ubuntu)");
+    assert(header_value(http, "X-Powered-Server") == "fake");
+    assert(header_value(http, "missing") == "");
+
+    // -- product/version split ----------------------------------------------
+    val apache = product_version("Apache/2.4.58 (Ubuntu)");
+    assert(apache.product == "Apache");
+    assert(apache.version == "2.4.58");
+    val bare = product_version("cloudflare");
+    assert(bare.product == "cloudflare");
+    assert(bare.version == "");
+
+    // -- banner classification ----------------------------------------------
+    val nginx = classify_banner(80, "HTTP/1.1 200 OK\r\nServer: nginx/1.24.0\r\n\r\n");
+    assert(nginx.service == "http");
+    assert(nginx.product == "nginx");
+    assert(nginx.version == "1.24.0");
+    assert(nginx.confidence == "high");
+    assert(contains(nginx.evidence, "Server: nginx/1.24.0"));
+
+    val ssh = classify_banner(22, "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5\r\n");
+    assert(ssh.service == "ssh");
+    assert(ssh.product == "OpenSSH");
+    assert(ssh.version == "9.6p1");
+    assert(ssh.confidence == "high");
+
+    val ftp = classify_banner(21, "220 (vsFTPd 3.0.5)\r\n");
+    assert(ftp.service == "ftp");
+    assert(ftp.product == "vsFTPd");
+    assert(ftp.version == "3.0.5");
+
+    val redis = classify_banner(6379, "$46\r\nredis_version:7.0.15\r\nos:Linux\r\n");
+    assert(redis.service == "redis");
+    assert(redis.product == "redis");
+    assert(redis.version == "7.0.15");
+    assert(redis.confidence == "high");
+
+    val smtp = classify_banner(25, "220 mail.example.com ESMTP Postfix\r\n");
+    assert(smtp.service == "smtp");
+    assert(contains(smtp.product, "Postfix"));
+
+    val plain_ftp = classify_banner(21, "220 welcome\r\n");
+    assert(plain_ftp.service == "ftp");
+    assert(plain_ftp.confidence == "low");
+
+    val silent = classify_banner(9999, "");
+    assert(silent.service == "unknown");
+    assert(silent.evidence == "no response");
+
+    val tls = classify_banner(443, "");
+    assert(tls.service == "tls");
+    assert(tls.confidence == "low");
+    assert(contains(tls.evidence, "no TLS handshake"));
+
+    val mysql = classify_banner(3306, "\n\t binary");
+    assert(mysql.service == "mysql");
+
+    // -- TTL parsing ---------------------------------------------------------
+    assert(ttl_from("Reply from 127.0.0.1: bytes=32 time<1ms TTL=128") == 128);
+    assert(ttl_from("64 bytes from 10.0.0.5: icmp_seq=1 ttl=64 time=0.031 ms") == 64);
+    assert(ttl_from("Request timed out.") == -1);
+
+    // -- IP-shaped answer detection -----------------------------------------
+    assert(is_ip_like("1.2.3.4"));
+    assert(is_ip_like("2606:4700:10::6814:179b"));
+    assert(is_ip_like("::1"));
+    assert(!is_ip_like("example.com"));
+    assert(!is_ip_like("dead.beef"));
+    assert(!is_ip_like("cafe.com"));
+    assert(!is_ip_like("1.2.3"));
+    assert(!is_ip_like("999.1.1.1"));
+    assert(!is_ip_like("1:2"));
+    assert(!is_ip_like("(root)"));
+    assert(!is_ip_like(""));
+
+    // -- DNS answer parsing against output captured on this machine ----------
+    val mx_output = "Non-authoritative answer:\r\nServer:  192.168.0.1\r\nAddress:  192.168.0.1\r\n\r\nexample.com\tMX preference = 0, mail exchanger = (root)\r\n";
+    val mx = parse_dns_answer("MX", "example.com", mx_output);
+    assert(list_len(mx) == 1);
+    assert(list_get(mx, 0).kind == "MX");
+    assert(list_get(mx, 0).value == "(root)");
+
+    val ns_output = "Non-authoritative answer:\r\nServer:  192.168.0.1\r\nAddress:  192.168.0.1\r\n\r\nexample.com\tnameserver = elliott.ns.cloudflare.com\r\nexample.com\tnameserver = hera.ns.cloudflare.com\r\n";
+    val ns = parse_dns_answer("NS", "example.com", ns_output);
+    assert(list_len(ns) == 2);
+    assert(list_get(ns, 0).value == "elliott.ns.cloudflare.com");
+    assert(list_get(ns, 1).value == "hera.ns.cloudflare.com");
+
+    val a_output = "Server:  192.168.0.1\r\nAddress:  192.168.0.1\r\n\r\nName:    example.com\r\nAddresses:  172.66.147.243\r\n\t  104.20.23.154\r\n";
+    val a = parse_dns_answer("A", "example.com", a_output);
+    assert(list_len(a) == 2);
+    assert(list_get(a, 0).kind == "A");
+    assert(list_get(a, 0).value == "172.66.147.243");
+    assert(list_get(a, 1).value == "104.20.23.154");
+    // The resolver's own address must never leak into the answers.
+    for i in 0..list_len(a) {
+        assert(list_get(a, i).value != "192.168.0.1");
+    };
+
+    // A/AAAA answers overlap on Windows; keep one copy of each record.
+    val dedup: list<DnsRecord> = list();
+    push_unique_dns(&mut dedup, DnsRecord { kind: "AAAA", name: "h", value: "::1" });
+    push_unique_dns(&mut dedup, DnsRecord { kind: "AAAA", name: "h", value: "::1" });
+    push_unique_dns(&mut dedup, DnsRecord { kind: "A", name: "h", value: "1.2.3.4" });
+    assert(list_len(dedup) == 2);
+    assert(list_get(dedup, 0).value == "::1");
+    assert(list_get(dedup, 1).value == "1.2.3.4");
+
+    // A default Windows query mixes both families; label each address by shape.
+    val mixed_output = "Name:    example.com\r\nAddresses:  2606:4700:10::6814:179a\r\n\t  172.66.147.243\r\n";
+    val mixed = parse_dns_answer("A", "example.com", mixed_output);
+    assert(list_len(mixed) == 2);
+    assert(list_get(mixed, 0).kind == "AAAA");
+    assert(list_get(mixed, 1).kind == "A");
+
+    // Timeout noise produces no records.
+    val timeout_output = "*** Request to 192.168.0.1 timed-out\r\nServer:  192.168.0.1\r\nAddress:  192.168.0.1\r\n\r\nDNS request timed out.\r\n    timeout was 2 seconds.\r\n";
+    assert(list_len(parse_dns_answer("TXT", "example.com", timeout_output)) == 0);
+
+    // Windows prints the text below `text =`, a long one in pieces.
+    val txt_output = "Server:  UnKnown\r\nAddress:  192.168.0.1\r\n\r\nexample.com\ttext =\r\n\r\n\t\"v=spf1 -all\"\r\nexample.com\ttext =\r\n\r\n\t\"name: first\"\r\n\t\"second\"\r\n";
+    val txt = parse_dns_answer("TXT", "example.com", txt_output);
+    assert(list_len(txt) == 2);
+    assert(list_get(txt, 0).value == "\"v=spf1 -all\"");
+    assert(list_get(txt, 1).value == "\"name: first\" \"second\"");
+    // Other systems print it on the same line; a record without text is none.
+    val inline_text = parse_dns_answer("TXT", "example.com", "example.com\ttext = \"v=spf1 -all\"\nexample.com\ttext =\n");
+    assert(list_len(inline_text) == 1);
+    assert(list_get(inline_text, 0).value == "\"v=spf1 -all\"");
+
+    // A marker must not match inside an unrelated token ("context" != "text").
+    val context_output = "example.com\tcontext = not-a-txt-record\r\n";
+    assert(list_len(parse_dns_answer("TXT", "example.com", context_output)) == 0);
+
+    // SOA key/value lines.
+    val soa_output = "Server:  192.168.0.1\r\nAddress:  192.168.0.1\r\n\r\nexample.com\r\n\tprimary name server = hera.ns.cloudflare.com\r\n\tresponsible mail addr = dns.cloudflare.com\r\n\tserial  = 2305012345\r\n";
+    val soa = parse_dns_answer("SOA", "example.com", soa_output);
+    assert(list_len(soa) == 2);
+    assert(list_get(soa, 0).value == "hera.ns.cloudflare.com");
+    assert(list_get(soa, 1).value == "dns.cloudflare.com");
+
+    // -- script config parsing ----------------------------------------------
+    val good = parse_script_line("http_server|http_head|80,8080|Server:|info|detect an HTTP server");
+    assert(is_some(good));
+    val spec = unwrap(good);
+    assert(spec.name == "http_server");
+    assert(spec.probe_kind == "http_head");
+    assert(list_len(spec.ports) == 2);
+    assert(list_get(spec.ports, 0) == 80);
+    assert(list_get(spec.ports, 1) == 8080);
+    assert(spec.pattern == "Server:");
+    assert(spec.severity == "info");
+
+    assert(is_none(parse_script_line("# a comment")));
+    assert(is_none(parse_script_line("")));
+    assert(is_none(parse_script_line("short|banner|22")));
+    assert(is_none(parse_script_line("x|not_a_probe|22|SSH-|info|d")));
+    assert(is_none(parse_script_line("x|banner|22|SSH-|critical|d")));
+    assert(is_none(parse_script_line("x|banner|notaport|SSH-|info|d")));
+    assert(is_none(parse_script_line("x|banner|0|SSH-|info|d")));
+
+    val config = "# demo\n\nhttp_server|http_head|80|Server:|info|http\nredis_key|redis_info|6379|redis_version:|low|redis\nbroken|nope|1|x|info|skipped\n";
+    val specs = load_scripts(config);
+    assert(list_len(specs) == 2);
+    assert(list_get(specs, 0).name == "http_server");
+    assert(list_get(specs, 1).name == "redis_key");
+
+    // -- request templates ---------------------------------------------------
+    assert(contains(request_for("http_head", "127.0.0.1"), "HEAD / HTTP/1.0"));
+    assert(contains(request_for("http_get", "127.0.0.1"), "GET / HTTP/1.0"));
+    assert(request_for("banner", "127.0.0.1") == "");
+    assert(len(request_for("smtp_ehlo", "127.0.0.1")) > 0);
+
+    // -- JSON shape ----------------------------------------------------------
+    val items: list<Fingerprint> = list();
+    push(items, nginx);
+    val fjson = fingerprints_json(items);
+    assert(contains(fjson, "\"service\":\"http\""));
+    assert(contains(fjson, "\"product\":\"nginx\""));
+    assert(contains(fjson, "\"port\":80"));
+
+    val guess = OsGuess {
+        family: "Windows",
+        confidence: "low",
+        evidence: "TTL 128",
+    };
+    assert(contains(os_json(guess), "\"family\":\"Windows\""));
+
+    val dns_empty: list<DnsRecord> = list();
+    val report = DnsReport {
+        domain: "example.com",
+        queries: 7,
+        errors: 0,
+        wildcard: false,
+        records: dns_empty,
+    };
+    assert(contains(dns_json(report), "\"queries\":7"));
+    assert(contains(dns_json(report), "\"wildcard\":false"));
+
+    val findings: list<ScriptFinding> = list();
+    push(findings, ScriptFinding {
+        name: "demo",
+        port: 19500,
+        severity: "info",
+        detail: "ok",
+    });
+    assert(contains(findings_json(findings), "\"port\":19500"));
+
+    // -- subdomain sweep: wildcard zones are skipped without querying --------
+    val labels: list<str> = list();
+    push(labels, "www");
+    push(labels, "mail");
+    val skipped = enumerate_subdomains("example.com", labels, true, 10);
+    assert(list_len(skipped) == 0);
+    // Invalid labels are never turned into queries.
+    val bad_labels: list<str> = list();
+    push(bad_labels, "bad label");
+    push(bad_labels, "ok-label");
+    assert(list_len(enumerate_subdomains("", bad_labels, false, 10)) == 0);
+
+    // -- OS heuristics without ICMP (deterministic) --------------------------
+    setenv("SCAN_OS_PING", "0");
+    val banner_hints: list<str> = list();
+    push(banner_hints, "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5");
+    val ssh_ports: list<i64> = list();
+    push(ssh_ports, 22);
+    val ubuntu = detect_os("127.0.0.1", banner_hints, ssh_ports);
+    assert(ubuntu.family == "Ubuntu Linux", "family = " + ubuntu.family);
+    assert(ubuntu.confidence == "medium");
+    assert(contains(ubuntu.evidence, "banner names Ubuntu"));
+
+    val no_hints: list<str> = list();
+    val no_ports: list<i64> = list();
+    val unknown = detect_os("127.0.0.1", no_hints, no_ports);
+    assert(unknown.family == "unknown");
+    assert(unknown.confidence == "low");
+
+    val windows_ports: list<i64> = list();
+    push(windows_ports, 445);
+    val win = detect_os("127.0.0.1", no_hints, windows_ports);
+    assert(win.family == "Windows");
+    assert(win.confidence == "low");
+
+    assert(os_family_matches("Ubuntu Linux", "Linux/Unix-like"));
+    assert(os_family_matches("Windows", "Windows"));
+    assert(!os_family_matches("Ubuntu Linux", "Windows"));
+    assert(!os_family_matches("FreeBSD", "Ubuntu Linux"));
+
+    // Injection-shaped targets are rejected before ping runs.
+    val rejected = detect_os("127.0.0.1; whoami", no_hints, no_ports);
+    assert(rejected.family == "unknown");
+    assert(contains(rejected.evidence, "rejected"));
+    setenv("SCAN_OS_PING", "");
+
+    print("recon.iris: all offline assertions passed");
+    return 0
+}

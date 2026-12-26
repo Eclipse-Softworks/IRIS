@@ -1,0 +1,559 @@
+// The circuit lab: application state, the std.ui_studio view, the circuit
+// diagram and event handling. `main.iris` runs the frame loop.
+
+pub bring std.ui_studio
+pub bring "circuit.iris"
+
+const FRAMES_PER_GATE: i64 = 8
+
+pub record App {
+    alg_idx: i64 = 2,
+    ghz_qubits: i64 = 4,
+    marked: i64 = 5,
+    title: str = "",
+    summary: str = "",
+    circuit: Circuit = Circuit { qubits: 1 },
+    reg: Register = register_new(1),
+    /// Gates applied so far.
+    cursor: i64 = 0,
+    playing: bool = false,
+    frame: i64 = 0,
+    shots: i64 = 1000,
+    counts: list<i64> = list(),
+    rng: Rng = Rng {},
+    page: str = "circuit",
+    light: bool = false,
+    about: bool = false,
+    show_phase: bool = true,
+    gates_tree: UiOutline = ui_outline(list()),
+    tree_view: UiViewport = UiViewport { rows: 8 },
+    grid_view: UiViewport = UiViewport { rows: 16 },
+    shots_view: UiViewport = UiViewport { rows: 8 },
+    toast: str = "",
+    toast_error: bool = false,
+}
+
+/// Format `x` with `places` decimals.
+pub def fixed(x: f64, places: i64) -> str {
+    val scale = pow(10.0, to_f64(places))
+    val n = floor(abs(x) * scale + 0.5) to i64
+    val unit = scale to i64
+    var frac = to_str(n % unit)
+    while len(frac) < places { frac = "0" + frac }
+    val sign = if x < 0.0 && n > 0 { "-" } else { "" }
+    if places == 0 { sign + to_str(n / unit) } else { sign + to_str(n / unit) + "." + frac }
+}
+
+def gate_outline(title: &str, c: &Circuit) -> UiOutline {
+    val items: list<UiBranch> = list()
+    list_push(items, UiBranch { label: title.clone(), depth: 0 })
+    for i in 0..list_len(c.gates) {
+        list_push(items, UiBranch { label: to_str(i + 1) + ". " + gate_label(&c.gates[i]), depth: 1 })
+    }
+    ui_outline(items)
+}
+
+/// Build the selected algorithm's circuit and reset the state to `|0...0>`.
+pub def load(app: App) -> App {
+    var a = app
+    val lib = algorithm_library(a.ghz_qubits, a.marked)
+    val algo = lib[a.alg_idx]
+    a.title = algo.name()
+    a.summary = algo.summary()
+    when check_circuit(algo.circuit()) {
+        ok(c) => {
+            a.reg = register_new(c.qubits)
+            a.gates_tree = gate_outline(&a.title, &c)
+            a.circuit = c
+        },
+        err(e) => {
+            a.toast = describe_circuit_error(&e)
+            a.toast_error = true
+        },
+    }
+    a.cursor = 0
+    a.playing = false
+    a.counts = list()
+    a
+}
+
+pub def app_new() -> App {
+    load(App {})
+}
+
+/// Apply the next gate, if any.
+pub def step(app: App) -> App {
+    var a = app
+    if a.cursor >= list_len(a.circuit.gates) {
+        return a
+    }
+    a.reg = apply(a.reg, &a.circuit.gates[a.cursor])
+    a.cursor = a.cursor + 1
+    if a.cursor == list_len(a.circuit.gates) {
+        a.playing = false
+        a.toast = a.title + ": all " + to_str(a.cursor) + " gates applied"
+        a.toast_error = false
+    }
+    a
+}
+
+pub def run_all(app: App) -> App {
+    var a = app
+    while a.cursor < list_len(a.circuit.gates) {
+        a = step(a)
+    }
+    a
+}
+
+/// Sample the current state `shots` times.
+pub def measure(app: App) -> App {
+    var a = app
+    val (counts, rng) = sample_counts(&a.reg, a.shots, a.rng)
+    a.counts = counts
+    a.rng = rng
+    a
+}
+
+/// One frame: while playing, apply a gate every few frames.
+pub def app_tick(app: App) -> App {
+    var a = app
+    a.frame = a.frame + 1
+    if a.playing && a.frame % FRAMES_PER_GATE == 0 {
+        a = step(a)
+    }
+    a
+}
+
+/// The most likely basis state and its probability.
+pub def most_likely(r: &Register) -> (i64, f64) {
+    val ps = probabilities(r)
+    var best = 0
+    for i in 1..list_len(ps) {
+        if ps[i] > ps[best] { best = i }
+    }
+    (best, ps[best])
+}
+
+// ------------------------------------------------------------------ view --
+
+def tool(t: UiTree, key: &str, label: &str, icon: UiIcon, tone: UiTone) -> i64 effect alloc {
+    ui_action_button(
+        &mut t,
+        key,
+        UiButtonSpec {
+            label: label.clone(),
+            action: key.clone(),
+            size: UiButtonSize.Compact,
+            icon: icon,
+            content: UiButtonContent.Leading,
+            variant: UiButtonVariant.Soft,
+            tone: tone,
+        },
+    )
+}
+
+def header(t: UiTree, app: &App) -> i64 effect alloc {
+    val purity = qubit_purity(&app.reg, 0)
+    val entangled = purity < 0.99
+    ui_row(
+        &mut t,
+        "header",
+        UiStyle { gap: 10.0, padding: 4.0 },
+        list(
+            ui_icon(&mut t, "brand", UiIcon.Cpu, 26.0, UiTone.Accent),
+            ui_label(&mut t, "title", "Quantum Circuit Lab", UiStyle { font_size: 21.0, bold: true, fg: t.theme.fg }),
+            ui_badge(&mut t, "qubits_badge", to_str(app.circuit.qubits) + if app.circuit.qubits == 1 { " qubit" } else { " qubits" }, UiTone.Primary),
+            ui_badge(&mut t, "gate_badge", "gate " + to_str(app.cursor) + " of " + to_str(list_len(app.circuit.gates)), UiTone.Neutral),
+            ui_badge(&mut t, "ent_badge", if entangled { "q0 entangled" } else { "q0 separable" }, if entangled { UiTone.Accent } else { UiTone.Muted }),
+            ui_spacer(&mut t, 1.0, 8.0, 0.0),
+            tool(&mut t, "theme", if app.light { "Midnight" } else { "Daylight" }, if app.light { UiIcon.Moon } else { UiIcon.Sun }, UiTone.Neutral),
+            tool(&mut t, "about", "About", UiIcon.Info, UiTone.Neutral),
+        ),
+    )
+}
+
+def toolbar(t: UiTree, app: &App) -> i64 effect alloc {
+    ui_toolbar(
+        &mut t,
+        "tools",
+        list(
+            tool(&mut t, "play", if app.playing { "Pause" } else { "Play" }, if app.playing { UiIcon.Pause } else { UiIcon.Play }, UiTone.Success),
+            tool(&mut t, "step", "Step", UiIcon.SkipForward, UiTone.Primary),
+            tool(&mut t, "run_all", "Run all", UiIcon.FastForward, UiTone.Primary),
+            tool(&mut t, "reset", "Reset", UiIcon.RotateCcw, UiTone.Neutral),
+            tool(&mut t, "measure", "Measure " + to_str(app.shots), UiIcon.BarChart, UiTone.Accent),
+            ui_spacer(&mut t, 1.0, 8.0, 0.0),
+            ui_segmented(&mut t, "algorithm", list("Bell", "GHZ", "Grover", "Interference"), app.alg_idx, UiTone.Accent, "algorithm"),
+        ),
+    )
+}
+
+def sidebar(t: UiTree, app: &App) -> i64 effect alloc {
+    val shots_badge = if list_len(app.counts) > 0 { to_str(app.shots) } else { "" }
+    ui_card(
+        &mut t,
+        "sidebar",
+        UiStyle { padding: 12.0, gap: 10.0, scrollable: true, overflow_clip: true },
+        list(
+            ui_label(&mut t, "nav_cap", "Views", UiStyle { font_size: 12.0, fg: t.theme.fg_muted }),
+            ui_nav_item(&mut t, "nav_circuit", UiIcon.Network, "Circuit", app.page == "circuit", "", "page.circuit"),
+            ui_nav_item(&mut t, "nav_state", UiIcon.Table, "State vector", app.page == "state", to_str(list_len(app.reg.amps)), "page.state"),
+            ui_nav_item(&mut t, "nav_shots", UiIcon.BarChart, "Measurements", app.page == "shots", shots_badge, "page.shots"),
+            ui_divider(&mut t, "Parameters"),
+            ui_label(&mut t, "ghz_lbl", "GHZ qubits", UiStyle { fg: t.theme.fg_muted, font_size: 12.0 }),
+            ui_stepper(&mut t, "ghz_qubits", to_f64(app.ghz_qubits), 2.0, 6.0, 1.0, "ghz_qubits"),
+            ui_label(&mut t, "marked_lbl", "Grover marked state", UiStyle { fg: t.theme.fg_muted, font_size: 12.0 }),
+            ui_stepper(&mut t, "marked", to_f64(app.marked), 0.0, 7.0, 1.0, "marked"),
+            ui_label(&mut t, "shots_lbl", "Shots per measurement: " + to_str(app.shots), UiStyle { fg: t.theme.fg_muted, font_size: 12.0 }),
+            ui_slider(&mut t, "shots", "", to_f64(app.shots), 4000.0),
+            ui_toggle(&mut t, "show_phase", "Show phases", app.show_phase, UiTone.Accent),
+            ui_divider(&mut t, "Gates"),
+            ui_tree_view(&mut t, "gates", &app.gates_tree, app.tree_view),
+        ),
+    )
+}
+
+def stat_row(t: UiTree, app: &App) -> i64 effect alloc {
+    val (best, p) = most_likely(&app.reg)
+    val purity = qubit_purity(&app.reg, 0)
+    ui_grid(
+        &mut t,
+        "stats",
+        4,
+        10.0,
+        list(
+            ui_stat_card(&mut t, "s_best", StatSpec { title: "Most likely", value: basis_label(best, app.reg.qubits), delta: "p = " + fixed(p, 3), icon: UiIcon.Star, tone: UiTone.Accent }),
+            ui_stat_card(&mut t, "s_norm", StatSpec { title: "Total probability", value: fixed(total_probability(&app.reg), 6), delta: "unitary gates keep it 1", icon: UiIcon.CheckCircle, tone: UiTone.Success }),
+            ui_stat_card(&mut t, "s_q0", StatSpec { title: "P(q0 = 1)", value: fixed(prob_one(&app.reg, 0), 3), delta: "first qubit", icon: UiIcon.Circle, tone: UiTone.Primary }),
+            ui_stat_card(&mut t, "s_purity", StatSpec { title: "Purity of q0", value: fixed(purity, 3), delta: if purity < 0.99 { "entangled" } else { "not entangled" }, positive: purity > 0.99, icon: UiIcon.Link, tone: UiTone.Secondary }),
+        ),
+    )
+}
+
+def prob_bars(t: UiTree, key: &str, title: &str, app: &App) -> i64 effect alloc {
+    val labels: list<str> = list()
+    val ps = probabilities(&app.reg)
+    for i in 0..list_len(ps) {
+        list_push(labels, basis_label(i, app.reg.qubits))
+    }
+    ui_bar_chart(&mut t, key, BarChartSpec { title: title.clone(), labels: labels, values: ps, tone: UiTone.Accent })
+}
+
+def circuit_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val no_actions: list<i64> = list()
+    ui_col(
+        &mut t,
+        "page_circuit",
+        UiStyle { gap: 10.0, flex: 1.0 },
+        list(
+            ui_banner(&mut t, "summary", app.title + ": " + app.summary, UiTone.Primary, &no_actions),
+            stat_row(&mut t, app),
+            ui_card(&mut t, "circuit_canvas", UiStyle { min_h: 260.0, flex: 1.0, radius: 12.0, border_width: 1.0, border: t.theme.border }, list()),
+            prob_bars(&mut t, "probs", "Probability of each basis state", app),
+        ),
+    )
+}
+
+def state_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val names: list<str> = list()
+    val re: list<str> = list()
+    val im: list<str> = list()
+    val p: list<str> = list()
+    val ph: list<str> = list()
+    for i in 0..list_len(app.reg.amps) {
+        val a = app.reg.amps[i]
+        list_push(names, basis_label(i, app.reg.qubits))
+        list_push(re, fixed(a.re, 4))
+        list_push(im, fixed(a.im, 4))
+        list_push(p, fixed(a.norm2(), 4))
+        list_push(ph, if a.norm2() < 1e-12 { "-" } else { fixed(a.phase() * 180.0 / PI, 1) + " deg" })
+    }
+    val total = list_len(names)
+    val grid = ui_data_grid(
+        &mut t,
+        "amps",
+        &UiGridModel { columns: list("State", "Re", "Im", "Probability", "Phase"), total: total, view: ui_viewport(app.grid_view, total) },
+        |i: i64| list(names[i], re[i], im[i], p[i], ph[i]),
+    )
+    ui_col(&mut t, "page_state", UiStyle { gap: 10.0, flex: 1.0 }, list(grid, prob_bars(&mut t, "state_probs", "Probability", app)))
+}
+
+def shots_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val no_actions: list<i64> = list()
+    if list_len(app.counts) == 0 {
+        return ui_col(
+            &mut t,
+            "page_shots",
+            UiStyle { gap: 10.0, flex: 1.0 },
+            list(ui_banner(&mut t, "no_shots", "No measurements yet: press Measure to sample the current state.", UiTone.Neutral, &no_actions)),
+        )
+    }
+    val labels: list<str> = list()
+    val values: list<f64> = list()
+    val counts: list<str> = list()
+    val freqs: list<str> = list()
+    val probs: list<str> = list()
+    val diffs: list<str> = list()
+    val ps = probabilities(&app.reg)
+    val shots = app.shots
+    var worst = 0.0
+    var best = 0
+    for i in 0..list_len(app.counts) {
+        list_push(labels, basis_label(i, app.reg.qubits))
+        list_push(values, to_f64(app.counts[i]))
+        val freq = to_f64(app.counts[i]) / to_f64(max(shots, 1))
+        worst = max(worst, abs(freq - ps[i]))
+        if app.counts[i] > app.counts[best] { best = i }
+        list_push(counts, to_str(app.counts[i]))
+        list_push(freqs, fixed(freq, 4))
+        list_push(probs, fixed(ps[i], 4))
+        list_push(diffs, (if freq >= ps[i] { "+" } else { "" }) + fixed((freq - ps[i]) * 100.0, 2) + " %")
+    }
+    val total = list_len(labels)
+    val table = ui_data_grid(
+        &mut t,
+        "shot_table",
+        &UiGridModel { columns: list("Outcome", "Count", "Frequency", "Probability", "Difference"), total: total, view: ui_viewport(app.shots_view, total) },
+        |i: i64| list(labels[i], counts[i], freqs[i], probs[i], diffs[i]),
+    )
+    ui_col(
+        &mut t,
+        "page_shots",
+        UiStyle { gap: 10.0, flex: 1.0 },
+        list(
+            ui_grid(
+                &mut t,
+                "shot_stats",
+                3,
+                10.0,
+                list(
+                    ui_stat_card(&mut t, "m_shots", StatSpec { title: "Shots", value: to_str(shots), delta: "seeded sampler", icon: UiIcon.Hash, tone: UiTone.Primary }),
+                    ui_stat_card(&mut t, "m_best", StatSpec { title: "Most frequent", value: basis_label(best, app.reg.qubits), delta: to_str(app.counts[best]) + " times", icon: UiIcon.Star, tone: UiTone.Accent }),
+                    ui_stat_card(&mut t, "m_dev", StatSpec { title: "Largest deviation", value: fixed(worst * 100.0, 1) + " %", delta: "frequency vs probability", positive: worst < 0.05, icon: UiIcon.Activity, tone: UiTone.Secondary }),
+                ),
+            ),
+            ui_bar_chart(&mut t, "counts", BarChartSpec { title: "Counts per outcome", labels: labels.clone(), values: values, tone: UiTone.Secondary }),
+            table,
+        ),
+    )
+}
+
+/// The whole window.
+pub def app_view(t: UiTree, app: &App) -> i64 effect alloc {
+    val page = if app.page == "state" {
+        state_page(&mut t, app)
+    } else if app.page == "shots" {
+        shots_page(&mut t, app)
+    } else {
+        circuit_page(&mut t, app)
+    }
+    val body = ui_split_pane(&mut t, "split", 0.24, sidebar(&mut t, app), page)
+    val about = ui_modal(
+        &mut t,
+        "about_modal",
+        "About the circuit lab",
+        app.about,
+        "about.close",
+        list(
+            ui_label(&mut t, "about_1", "A state-vector simulator for up to 8 qubits. Circuits are checked", UiStyle {}),
+            ui_label(&mut t, "about_2", "before they run; each algorithm is a record implementing the", UiStyle {}),
+            ui_label(&mut t, "about_3", "Algorithm trait, and measurement uses a seeded generator.", UiStyle {}),
+            tool(&mut t, "about.close", "Close", UiIcon.Check, UiTone.Accent),
+        ),
+    )
+    ui_col(
+        &mut t,
+        "root",
+        UiStyle { padding: 14.0, gap: 10.0, flex: 1.0 },
+        list(header(&mut t, app), toolbar(&mut t, app), body, about),
+    )
+}
+
+// --------------------------------------------------------------- diagram --
+
+def seg(x1: f64, y1: f64, x2: f64, y2: f64) -> UiRect { UiRect { x: x1, y: y1, w: x2, h: y2 } }
+
+def text_at(buf: DrawBuffer, x: f64, y: f64, w: f64, text: &str, color: UiColor, size: f64) -> DrawBuffer effect ffi, alloc {
+    draw_cmd_text(buf, UiRect { x: x, y: y, w: w, h: size * 1.4 }, text, UiStyle { fg: color, font_size: size })
+}
+
+/// Draw the circuit diagram into `r`, over the card `ui_paint` drew.
+pub def paint_circuit(buf: DrawBuffer, r: UiRect, app: &App) -> DrawBuffer effect ffi, alloc {
+    if r.w < 80.0 || r.h < 60.0 || app.page != "circuit" || app.about {
+        return buf
+    }
+    val c = &app.circuit
+    val n = c.qubits
+    val count = list_len(c.gates)
+    val left = r.x + 56.0
+    val right = r.x + r.w - 96.0
+    val col = min(56.0, (right - left) / to_f64(max(count, 1)))
+    val wheels = app.show_phase && n <= 4
+    val wheel_h = if wheels { 64.0 } else { 0.0 }
+    val avail = r.h - wheel_h
+    val row = min(56.0, (avail - 40.0) / to_f64(n))
+    val top = r.y + 8.0 + (avail - row * to_f64(n)) / 2.0
+    val fg = if app.light { rgba(15, 23, 42, 255) } else { rgba(226, 232, 240, 255) }
+    val muted = if app.light { rgba(100, 116, 139, 255) } else { rgba(148, 163, 184, 255) }
+    val wire = if app.light { rgba(71, 85, 105, 160) } else { rgba(148, 163, 184, 120) }
+    val done = rgba(56, 189, 248, 255)
+    val todo = if app.light { rgba(148, 163, 184, 255) } else { rgba(100, 116, 139, 255) }
+    var b = draw_cmd_push_clip(buf, r)
+
+    for q in 0..n {
+        val y = top + (to_f64(q) + 0.5) * row
+        b = text_at(b, r.x + 14.0, y - 9.0, 40.0, "q" + to_str(q), muted, 13.0)
+        b = draw_cmd_line(b, seg(left - 8.0, y, right + 8.0, y), wire, 1.5, false)
+        val p1 = prob_one(&app.reg, q)
+        val bar = UiRect { x: right + 20.0, y: y - 6.0, w: 60.0, h: 12.0 }
+        b = draw_cmd_round_rect(b, bar, 4.0, UiStyle { bg: if app.light { rgba(226, 232, 240, 255) } else { rgba(30, 41, 59, 255) } })
+        b = draw_cmd_round_rect(b, UiRect { x: bar.x, y: bar.y, w: 60.0 * p1, h: 12.0 }, 4.0, UiStyle { bg: done })
+        b = text_at(b, right + 20.0, y + 7.0, 70.0, "P1 " + fixed(p1, 2), muted, 10.0)
+    }
+
+    val box = min(28.0, min(col, row) - 6.0)
+    for i in 0..count {
+        val g = &c.gates[i]
+        val x = left + (to_f64(i) + 0.5) * col
+        val color = if i < app.cursor { done } else { todo }
+        val qs = gate_qubits(g)
+        var lo = qs[0]
+        var hi = qs[0]
+        for q in qs {
+            lo = min(lo, q)
+            hi = max(hi, q)
+        }
+        val ylo = top + (to_f64(lo) + 0.5) * row
+        val yhi = top + (to_f64(hi) + 0.5) * row
+        if list_len(qs) > 1 {
+            b = draw_cmd_line(b, seg(x, ylo, x, yhi), color, 2.0, false)
+        }
+        val sym = gate_symbol(g)
+        when g {
+            Gate.Cnot(ctl, tgt) => {
+                val yc = top + (to_f64(ctl) + 0.5) * row
+                val yt = top + (to_f64(tgt) + 0.5) * row
+                b = draw_cmd_circle(b, x, yc, 5.0, UiStyle { bg: color })
+                b = draw_cmd_circle(b, x, yt, box * 0.4, UiStyle { bg: rgba(0, 0, 0, 0), border: color, border_width: 2.0 })
+                b = draw_cmd_line(b, seg(x - box * 0.4, yt, x + box * 0.4, yt), color, 2.0, false)
+                b = draw_cmd_line(b, seg(x, yt - box * 0.4, x, yt + box * 0.4), color, 2.0, false)
+            },
+            Gate.Swap(sa, sb) => {
+                for q in list(sa, sb) {
+                    val y = top + (to_f64(q) + 0.5) * row
+                    b = draw_cmd_line(b, seg(x - 6.0, y - 6.0, x + 6.0, y + 6.0), color, 2.0, false)
+                    b = draw_cmd_line(b, seg(x - 6.0, y + 6.0, x + 6.0, y - 6.0), color, 2.0, false)
+                }
+            },
+            Gate.Cz(_, _) => {
+                for q in qs {
+                    b = draw_cmd_circle(b, x, top + (to_f64(q) + 0.5) * row, 5.0, UiStyle { bg: color })
+                }
+            },
+            Gate.Ccz(_, _, _) => {
+                for q in qs {
+                    b = draw_cmd_circle(b, x, top + (to_f64(q) + 0.5) * row, 5.0, UiStyle { bg: color })
+                }
+            },
+            _ => {
+                val rect = UiRect { x: x - box / 2.0, y: ylo - box / 2.0, w: box, h: box }
+                val fill = if i < app.cursor { rgba(14, 116, 144, 255) } else { if app.light { rgba(241, 245, 249, 255) } else { rgba(30, 41, 59, 255) } }
+                b = draw_cmd_round_rect(b, rect, 5.0, UiStyle { bg: fill, border: color, border_width: 1.5 })
+                val text_color = if i < app.cursor { rgba(255, 255, 255, 255) } else { fg }
+                val size = if len(sym) > 1 { 10.0 } else { 13.0 }
+                b = text_at(b, x - to_f64(len(sym)) * size * 0.32, ylo - size * 0.7, box, sym, text_color, size)
+            },
+        }
+    }
+
+    // Cursor: the gates left of it have been applied.
+    val cx = left + to_f64(app.cursor) * col
+    b = draw_cmd_line(b, seg(cx, top - 10.0, cx, top + row * to_f64(n) + 4.0), rgba(244, 114, 182, 230), 2.0, true)
+    b = text_at(b, cx + 4.0, top - 22.0, 120.0, "applied: " + to_str(app.cursor), rgba(244, 114, 182, 255), 11.0)
+
+    if wheels {
+        // One wheel per basis amplitude: the hand's angle is its phase and
+        // its length grows with the magnitude.
+        val k = list_len(app.reg.amps)
+        val base = r.y + r.h - wheel_h
+        b = draw_cmd_line(b, seg(r.x + 14.0, base, r.x + r.w - 14.0, base), wire, 1.0, false)
+        b = text_at(b, r.x + 14.0, base + 6.0, 260.0, "Amplitude phases (hand length = magnitude)", muted, 11.0)
+        val step_x = min(72.0, (r.w - 60.0) / to_f64(k))
+        val row_left = r.x + (r.w - step_x * to_f64(k)) / 2.0
+        val y = base + 34.0
+        val rad = 10.0
+        for i in 0..k {
+            val a = app.reg.amps[i]
+            val x = row_left + (to_f64(i) + 0.5) * step_x
+            val live = a.norm2() > 1e-9
+            b = draw_cmd_circle(b, x, y, rad, UiStyle { bg: rgba(0, 0, 0, 0), border: if live { done } else { wire }, border_width: 1.0 })
+            if live {
+                val hand = rad * min(1.0, 0.35 + sqrt(a.norm2()))
+                val th = a.phase()
+                b = draw_cmd_line(b, seg(x, y, x + cos(th) * hand, y - sin(th) * hand), done, 2.0, false)
+            }
+            val lbl = basis_label(i, n)
+            b = text_at(b, x - to_f64(len(lbl)) * 2.9, y + rad + 2.0, 60.0, lbl, muted, 9.0)
+        }
+    }
+    draw_cmd_pop_clip(b)
+}
+
+// ---------------------------------------------------------------- events --
+
+/// Apply what the last event did to the application state.
+pub def app_update(app: App, st: &UiState) -> App {
+    var a = app
+    val act = st.dispatched_action.clone()
+    if act == "play" {
+        if a.cursor >= list_len(a.circuit.gates) {
+            a = load(a)
+        }
+        a.playing = !a.playing
+    } else if act == "step" {
+        a.playing = false
+        a = step(a)
+    } else if act == "run_all" {
+        a = run_all(a)
+    } else if act == "reset" {
+        a = load(a)
+    } else if act == "measure" {
+        a = measure(a)
+        a.page = "shots"
+    } else if act == "theme" {
+        a.light = !a.light
+    } else if act == "about" {
+        a.about = true
+    } else if act == "about.close" {
+        a.about = false
+    } else if act.starts_with("page.") {
+        a.page = act.slice(5, len(act))
+    }
+    if ui_state_tab_changed(st, "algorithm") && st.extras.last_tab_idx >= 0 {
+        a.alg_idx = st.extras.last_tab_idx % 4
+        a = load(a)
+    }
+    if st.has_slider_change {
+        val v = st.last_slider_val
+        if st.last_slider_key == "shots" {
+            a.shots = max(10, (floor(v / 10.0 + 0.5) to i64) * 10)
+        } else if st.last_slider_key == "ghz_qubits" {
+            a.ghz_qubits = floor(v + 0.5) to i64
+            if a.alg_idx == 1 { a = load(a) }
+        } else if st.last_slider_key == "marked" {
+            a.marked = floor(v + 0.5) to i64
+            if a.alg_idx == 2 { a = load(a) }
+        }
+    }
+    if st.has_toggle_change && st.last_toggle_key == "show_phase" {
+        a.show_phase = st.last_toggle_val
+    }
+    val branch = ui_action_index(act, "gates.branch.")
+    if branch >= 0 {
+        a.gates_tree = ui_outline_toggle(a.gates_tree, branch)
+    }
+    a.tree_view = ui_view_action("gates", a.tree_view, list_len(a.gates_tree.visible), act)
+    a.grid_view = ui_view_action("amps", a.grid_view, list_len(a.reg.amps), act)
+    a.shots_view = ui_view_action("shot_table", a.shots_view, list_len(a.counts), act)
+    a
+}

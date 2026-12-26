@@ -4,29 +4,29 @@ bring std.string
 bring std.ui
 bring domain
 
-def j_quote(s: str) -> str effect alloc {
+def j_quote(s: &str) -> str effect alloc {
     val esc = json_escape(s)
     return f"\"{esc}\""
 }
 
-def j_kv_str(k: str, v: str) -> str effect alloc {
+def j_kv_str(k: &str, v: &str) -> str effect alloc {
     return concat(concat(j_quote(k), ":"), j_quote(v))
 }
 
-def j_kv_num(k: str, v: f64) -> str effect alloc {
+def j_kv_num(k: &str, v: f64) -> str effect alloc {
     return concat(concat(j_quote(k), ":"), to_str(v))
 }
 
-def j_kv_int(k: str, v: i64) -> str effect alloc {
+def j_kv_int(k: &str, v: i64) -> str effect alloc {
     return concat(concat(j_quote(k), ":"), to_str(v))
 }
 
-def j_kv_bool(k: str, v: bool) -> str effect alloc {
+def j_kv_bool(k: &str, v: bool) -> str effect alloc {
     val b = if v { "true" } else { "false" }
     return concat(concat(j_quote(k), ":"), b)
 }
 
-def join_json_fields(fields: list<str>) -> str effect alloc {
+def join_json_fields(fields: &list<str>) -> str effect alloc {
     var out = "{"
     val n = list_len(fields)
     for i in 0..n {
@@ -38,7 +38,7 @@ def join_json_fields(fields: list<str>) -> str effect alloc {
     return concat(out, "}")
 }
 
-def render_contact_json(c: VesselContact) -> str effect alloc {
+def render_contact_json(c: &VesselContact) -> str effect alloc {
     val f: list<str> = list()
     list_push(f, j_kv_str("label", c.label))
     list_push(f, j_kv_int("mmsi", c.mmsi.raw))
@@ -51,7 +51,7 @@ def render_contact_json(c: VesselContact) -> str effect alloc {
     return join_json_fields(f)
 }
 
-def render_weather_json(w: MarineWeather) -> str effect alloc {
+def render_weather_json(w: &MarineWeather) -> str effect alloc {
     val f: list<str> = list()
     list_push(f, j_kv_num("wave_height_m", w.wave_height_m))
     list_push(f, j_kv_num("wave_dir_deg", w.wave_dir_deg))
@@ -66,7 +66,7 @@ def render_weather_json(w: MarineWeather) -> str effect alloc {
     return join_json_fields(f)
 }
 
-def render_verdict_json(v: AisPilotVerdict) -> str effect alloc {
+def render_verdict_json(v: &AisPilotVerdict) -> str effect alloc {
     val f: list<str> = list()
     list_push(f, j_kv_str("regime", sea_regime_label(v.regime)))
     list_push(f, j_kv_str("proposed_action", helm_action_label(v.proposed_action)))
@@ -84,7 +84,7 @@ def render_verdict_json(v: AisPilotVerdict) -> str effect alloc {
 }
 
 /// Render a single `SentinelDecision` as an RFC-8259 JSON object string.
-pub def render_decision_json(d: SentinelDecision) -> str effect alloc {
+pub def render_decision_json(d: &SentinelDecision) -> str effect alloc {
     val f: list<str> = list()
     list_push(f, concat("\"vessel\":", render_contact_json(d.contact)))
     list_push(f, j_kv_num("range_nm", d.encounter.range_nm))
@@ -97,7 +97,7 @@ pub def render_decision_json(d: SentinelDecision) -> str effect alloc {
     return join_json_fields(f)
 }
 
-def render_summary_json(s: FleetSummary) -> str effect alloc {
+def render_summary_json(s: &FleetSummary) -> str effect alloc {
     val f: list<str> = list()
     list_push(f, j_kv_str("corridor", s.corridor))
     list_push(f, j_kv_int("waypoint_count", s.waypoint_count))
@@ -115,8 +115,8 @@ def render_summary_json(s: FleetSummary) -> str effect alloc {
 
 /// Render a full sentinel report (`summary` + `decisions` array) as JSON.
 pub def render_sentinel_json(
-    summary: FleetSummary,
-    decisions: list<SentinelDecision>,
+    summary: &FleetSummary,
+    decisions: &list<SentinelDecision>,
 ) -> str effect alloc {
     var arr = "["
     val n = list_len(decisions)
@@ -136,19 +136,19 @@ pub def render_sentinel_json(
 
 /// Write formatted JSON report atomically via `std.fs` to `out_path`.
 pub def write_sentinel_json(
-    summary: FleetSummary,
-    decisions: list<SentinelDecision>,
-    out_path: str,
+    summary: &FleetSummary,
+    decisions: &list<SentinelDecision>,
+    out_path: &str,
 ) -> result<str, AisError> effect fs, io, alloc {
     val payload = render_sentinel_json(summary, decisions)
     return when file_write_all(out_path, payload) {
-        ok(_n) => ok(out_path),
+        ok(_n) => ok(out_path.clone()),
         err(msg) => err(AisError.IoFailed(f"failed writing JSON to {out_path}: {msg}")),
     }
 }
 
 /// Format high-level fleet summary header for stdout reporting.
-pub def format_fleet_banner(s: FleetSummary) -> str effect alloc {
+pub def format_fleet_banner(s: &FleetSummary) -> str effect alloc {
     val head = f"=== AIS SENTINEL REPORT [{s.corridor}] obs={s.observed_at_iso} ==="
     val stats = f"contacts={s.waypoint_count} overrides={s.override_count} min_cpa={to_str(s.min_cpa_nm)}nm max_wave={to_str(s.max_wave_m)}m max_gust={to_str(s.max_gust_kn)}kn avg_health={to_str(s.avg_health)}"
     val state_line = f"pomdp_model={s.pomdp_saved_path}"
@@ -156,7 +156,7 @@ pub def format_fleet_banner(s: FleetSummary) -> str effect alloc {
 }
 
 /// Format compact single-line telemetry and `std.ais` verdict row for stdout.
-pub def format_decision_row(d: SentinelDecision) -> str effect alloc {
+pub def format_decision_row(d: &SentinelDecision) -> str effect alloc {
     val act = helm_action_label(d.verdict.approved_action)
     val reg = sea_regime_label(d.verdict.regime)
     val ov_tag = if d.verdict.overridden { "OVERRIDE" } else { "DIRECT" }
@@ -167,7 +167,7 @@ pub def format_decision_row(d: SentinelDecision) -> str effect alloc {
 }
 
 /// Format detailed `std.ais` safety shield, world-model, and governor diagnostics.
-pub def format_decision_detail(d: SentinelDecision) -> str effect alloc {
+pub def format_decision_detail(d: &SentinelDecision) -> str effect alloc {
     val row = format_decision_row(d)
     val sub = f"  ais: conf={to_str(d.verdict.active_inf_conf)} wm_wave={to_str(d.verdict.wm_predicted_wave_m)}m wm_cpa={to_str(d.verdict.wm_predicted_cpa_nm)}nm health={to_str(d.verdict.homeostat_health)} gov={d.verdict.governor_action} ewc={to_str(d.verdict.ewc_penalty_val)} rule='{d.verdict.safety_rule}'"
     return f"{row}\n{sub}"
@@ -316,7 +316,7 @@ def fmt_f1(v: f64) -> str effect alloc {
     return f"{whole}.{frac}"
 }
 
-def push_capped_f64(xs: list<f64>, next_val: f64, cap: i64) -> list<f64> effect alloc {
+def push_capped_f64(xs: &list<f64>, next_val: f64, cap: i64) -> list<f64> effect alloc {
     val out: list<f64> = list()
     val n = list_len(xs)
     val start = if n >= cap { n - cap + 1 } else { 0 }
@@ -327,7 +327,7 @@ def push_capped_f64(xs: list<f64>, next_val: f64, cap: i64) -> list<f64> effect 
     return out
 }
 
-def mean_confidence(decs: list<SentinelDecision>) -> f64 effect alloc {
+def mean_confidence(decs: &list<SentinelDecision>) -> f64 effect alloc {
     val n = list_len(decs)
     if n <= 0 {
         return 0.0
@@ -372,7 +372,7 @@ pub def init_console_state(
         alerts_only: false,
         paused: false,
         loading: false,
-        feed_status: summary.feed_source,
+        feed_status: summary.feed_source.clone(),
         summary: summary,
         own_ship: own,
         decisions: decs,
@@ -381,7 +381,7 @@ pub def init_console_state(
     }
 }
 
-def has_mmsi_in_decisions(decs: list<SentinelDecision>, mmsi: i64) -> bool effect alloc {
+def has_mmsi_in_decisions(decs: &list<SentinelDecision>, mmsi: i64) -> bool effect alloc {
     if mmsi <= 0 {
         return false
     }
@@ -395,7 +395,7 @@ def has_mmsi_in_decisions(decs: list<SentinelDecision>, mmsi: i64) -> bool effec
 
 /// Return an updated `ConsoleState` incorporating a new telemetry snapshot.
 pub def console_with_telemetry(
-    st: ConsoleState,
+    st: &ConsoleState,
     tick_num: i64,
     summary: FleetSummary,
     own: VesselContact,
@@ -415,12 +415,12 @@ pub def console_with_telemetry(
         offline: st.offline,
         tick: tick_num,
         alert_range_nm: st.alert_range_nm,
-        filter_text: st.filter_text,
+        filter_text: st.filter_text.clone(),
         selected_mmsi: keep_sel,
         alerts_only: st.alerts_only,
         paused: st.paused,
         loading: false,
-        feed_status: summary.feed_source,
+        feed_status: summary.feed_source.clone(),
         summary: summary,
         own_ship: own,
         decisions: decs,
@@ -430,7 +430,7 @@ pub def console_with_telemetry(
 }
 
 /// Incorporate a background `TelemetryTick` (including optional `feed_status`).
-pub def console_with_tick(st: ConsoleState, msg: TelemetryTick) -> ConsoleState effect alloc {
+pub def console_with_tick(st: &ConsoleState, msg: TelemetryTick) -> ConsoleState effect alloc {
     val next = console_with_telemetry(st, msg.tick, msg.summary, msg.own_ship, msg.decisions)
     val status_txt = if len(msg.feed_status) > 0 { msg.feed_status } else { next.feed_status }
     return ConsoleState {
@@ -477,7 +477,7 @@ def corridor_eq(a: CorridorKind, b: CorridorKind) -> bool {
     }
 }
 
-def resolve_corridor_action(act: str, cur: CorridorKind) -> CorridorKind {
+def resolve_corridor_action(act: &str, cur: CorridorKind) -> CorridorKind {
     if act == "cor_gof" {
         return CorridorKind.GulfOfFinland
     }
@@ -496,7 +496,7 @@ def resolve_corridor_action(act: str, cur: CorridorKind) -> CorridorKind {
     return cur
 }
 
-def parse_sel_mmsi(act: str, fallback: i64) -> i64 {
+def parse_sel_mmsi(act: &str, fallback: i64) -> i64 {
     if !starts_with(act, "sel_mmsi_") {
         return fallback
     }
@@ -512,7 +512,7 @@ def parse_sel_mmsi(act: str, fallback: i64) -> i64 {
     return if mmsi > 0 { mmsi } else { fallback }
 }
 
-def toggle_or(ui_st: UiState, key: str, fallback: bool) -> bool {
+def toggle_or(ui_st: UiState, key: &str, fallback: bool) -> bool {
     if ui_st.has_toggle_change && ui_st.last_toggle_key == key {
         return ui_st.last_toggle_val
     }
@@ -520,18 +520,18 @@ def toggle_or(ui_st: UiState, key: str, fallback: bool) -> bool {
 }
 
 /// Apply widget interactions recorded in `ui_st` onto `st`.
-pub def apply_console_ui_events(st: ConsoleState, ui_st: UiState) -> ConsoleState {
-    val act = ui_st.dispatched_action
-    val offline_val = toggle_or(ui_st, "tog_offline", st.offline)
+pub def apply_console_ui_events(st: ConsoleState, ui_st: &UiState) -> ConsoleState {
+    val act = ui_st.dispatched_action.clone()
+    val offline_val = toggle_or(ui_st.clone(), "tog_offline", st.offline)
     val paused_val = if act == "reset_sim" {
         false
     } else {
-        toggle_or(ui_st, "tog_pause", st.paused)
+        toggle_or(ui_st.clone(), "tog_pause", st.paused)
     }
     val alerts_val = if act == "reset_sim" {
         false
     } else {
-        toggle_or(ui_st, "tog_alerts", st.alerts_only)
+        toggle_or(ui_st.clone(), "tog_alerts", st.alerts_only)
     }
     val range_val = if ui_st.has_slider_change && ui_st.last_slider_key == "sld_alert_range" {
         ui_st.last_slider_val
@@ -582,7 +582,7 @@ pub def apply_console_ui_events(st: ConsoleState, ui_st: UiState) -> ConsoleStat
 }
 
 /// Return the picked vessel MMSI when the radar scope was clicked, or `0` otherwise.
-pub def pick_radar_mmsi(st: ConsoleState, ui_st: UiState, tree: UiTree) -> i64 effect alloc {
+pub def pick_radar_mmsi(st: &ConsoleState, ui_st: &UiState, tree: &UiTree) -> i64 effect alloc {
     if ui_st.dispatched_action != "radar_scope" {
         return 0
     }
@@ -608,7 +608,7 @@ pub def pick_radar_mmsi(st: ConsoleState, ui_st: UiState, tree: UiTree) -> i64 e
 /// Apply widget interactions plus an already-picked radar MMSI onto `st`.
 pub def apply_console_ui_with_pick(
     st: ConsoleState,
-    ui_st: UiState,
+    ui_st: &UiState,
     picked_mmsi: i64,
 ) -> ConsoleState {
     val base = apply_console_ui_events(st, ui_st)
@@ -637,14 +637,14 @@ pub def apply_console_ui_with_pick(
 /// Apply widget interactions plus pixel radar blip selection using `tree` layout geometry.
 pub def apply_console_ui_interactions(
     st: ConsoleState,
-    ui_st: UiState,
-    tree: UiTree,
+    ui_st: &UiState,
+    tree: &UiTree,
 ) -> ConsoleState effect alloc {
     val picked_mmsi = pick_radar_mmsi(st, ui_st, tree)
     return apply_console_ui_with_pick(st, ui_st, picked_mmsi)
 }
 
-def radar_vessel_tone(d: SentinelDecision, idx: i64) -> UiTone {
+def radar_vessel_tone(d: &SentinelDecision, idx: i64) -> UiTone {
     if d.verdict.overridden {
         return UiTone.Danger
     }
@@ -667,7 +667,7 @@ def radar_vessel_tone(d: SentinelDecision, idx: i64) -> UiTone {
     return UiTone.Secondary
 }
 
-def matches_filter(d: SentinelDecision, needle: str) -> bool effect alloc {
+def matches_filter(d: &SentinelDecision, needle: &str) -> bool effect alloc {
     val trimmed = trim(needle)
     if len(trimmed) == 0 {
         return true
@@ -716,9 +716,9 @@ def resolve_selected_decision(
     return none()
 }
 
-def build_console_header(tree: UiTree, st: ConsoleState) -> i64 effect alloc {
+def build_console_header(tree: UiTree, st: &ConsoleState) -> i64 effect alloc {
     val c_name = corridor_display_name(st.corridor)
-    val obs_iso = st.summary.observed_at_iso
+    val obs_iso = st.summary.observed_at_iso.clone()
     val ovr = st.summary.override_count
     val min_cpa_s = fmt_f1(st.summary.min_cpa_nm)
     val mode_lbl = if st.loading {
@@ -742,75 +742,75 @@ def build_console_header(tree: UiTree, st: ConsoleState) -> i64 effect alloc {
     }
     val tick_lbl = if st.offline { f"SIM #{st.tick}" } else { f"POLL #{st.tick}" }
     val step_btn = if st.offline {
-        ui_button_tone(tree, "btn_step", "Step Sim", "step_sim", UiTone.Secondary)
+        ui_button_tone(&mut tree, "btn_step", "Step Sim", "step_sim", UiTone.Secondary)
     } else {
-        ui_button_tone(tree, "btn_refresh", "Refresh Live", "refresh_live", UiTone.Secondary)
+        ui_button_tone(&mut tree, "btn_refresh", "Refresh Live", "refresh_live", UiTone.Secondary)
     }
     val kids = list(
-        ui_heading(tree, "hdr_title", "AIS SENTINEL", UiTone.Secondary),
-        ui_badge(tree, "hdr_mode", mode_lbl, mode_tone),
-        ui_badge(tree, "hdr_corridor", c_name, UiTone.Secondary),
-        ui_badge(tree, "hdr_tick", f"{tick_lbl} | {obs_iso}", UiTone.Neutral),
-        ui_badge(tree, "hdr_risk", f"OVR {ovr} | MIN {min_cpa_s}nm", risk_tone),
-        ui_spacer(tree, 1.0, 8.0, 4.0),
+        ui_heading(&mut tree, "hdr_title", "AIS SENTINEL", UiTone.Secondary),
+        ui_badge(&mut tree, "hdr_mode", mode_lbl, mode_tone),
+        ui_badge(&mut tree, "hdr_corridor", c_name, UiTone.Secondary),
+        ui_badge(&mut tree, "hdr_tick", f"{tick_lbl} | {obs_iso}", UiTone.Neutral),
+        ui_badge(&mut tree, "hdr_risk", f"OVR {ovr} | MIN {min_cpa_s}nm", risk_tone),
+        ui_spacer(&mut tree, 1.0, 8.0, 4.0),
         step_btn,
-        ui_button_tone(tree, "btn_corridor", "Next Sector", "switch_corridor", UiTone.Secondary),
-        ui_button_tone(tree, "btn_reset", "Reset", "reset_sim", UiTone.Secondary),
+        ui_button_tone(&mut tree, "btn_corridor", "Next Sector", "switch_corridor", UiTone.Secondary),
+        ui_button_tone(&mut tree, "btn_reset", "Reset", "reset_sim", UiTone.Secondary),
     )
-    val row = ui_row(tree, "hdr_row", UiStyle { gap: 8.0, align: UiAlign.Center }, kids)
-    return ui_card(tree, "hdr_card", UiStyle { min_h: 58.0 }, list(row))
+    val row = ui_row(&mut tree, "hdr_row", UiStyle { gap: 8.0, align: UiAlign.Center }, kids)
+    return ui_card(&mut tree, "hdr_card", UiStyle { min_h: 58.0 }, list(row))
 }
 
-def sector_pill(tree: UiTree, key: str, title: str, active: bool) -> i64 effect alloc {
+def sector_pill(tree: UiTree, key: &str, title: &str, active: bool) -> i64 effect alloc {
     val tone = if active { UiTone.Secondary } else { UiTone.Neutral }
-    return ui_button_tone(tree, key, title, key, tone)
+    return ui_button_tone(&mut tree, key, title, key, tone)
 }
 
-def build_corridor_bar(tree: UiTree, st: ConsoleState) -> i64 effect alloc {
+def build_corridor_bar(tree: UiTree, st: &ConsoleState) -> i64 effect alloc {
     val pills = list(
-        sector_pill(tree, "cor_gof", "GoF", corridor_eq(st.corridor, CorridorKind.GulfOfFinland)),
-        sector_pill(tree, "cor_aland", "Aland", corridor_eq(st.corridor, CorridorKind.AlandSea)),
-        sector_pill(tree, "cor_skag", "Skag", corridor_eq(st.corridor, CorridorKind.Skagerrak)),
-        sector_pill(tree, "cor_dover", "Dover", corridor_eq(st.corridor, CorridorKind.DoverStrait)),
+        sector_pill(&mut tree, "cor_gof", "GoF", corridor_eq(st.corridor, CorridorKind.GulfOfFinland)),
+        sector_pill(&mut tree, "cor_aland", "Aland", corridor_eq(st.corridor, CorridorKind.AlandSea)),
+        sector_pill(&mut tree, "cor_skag", "Skag", corridor_eq(st.corridor, CorridorKind.Skagerrak)),
+        sector_pill(&mut tree, "cor_dover", "Dover", corridor_eq(st.corridor, CorridorKind.DoverStrait)),
     )
-    return ui_row(tree, "ctrl_cor_row", UiStyle { gap: 6.0, align: UiAlign.Center }, pills)
+    return ui_row(&mut tree, "ctrl_cor_row", UiStyle { gap: 6.0, align: UiAlign.Center }, pills)
 }
 
-def build_toggles_row(tree: UiTree, st: ConsoleState) -> i64 effect alloc {
+def build_toggles_row(tree: UiTree, st: &ConsoleState) -> i64 effect alloc {
     val off_tone = if st.offline { UiTone.Secondary } else { UiTone.Neutral }
     val pause_tone = if st.paused { UiTone.Secondary } else { UiTone.Neutral }
     val alert_tone = if st.alerts_only { UiTone.Secondary } else { UiTone.Neutral }
     return ui_row(
-        tree,
+        &mut tree,
         "ctrl_mode_row",
         UiStyle { gap: 10.0, align: UiAlign.Center },
         list(
-            ui_toggle(tree, "tog_offline", "Offline", st.offline, off_tone),
-            ui_toggle(tree, "tog_pause", "Pause", st.paused, pause_tone),
-            ui_toggle(tree, "tog_alerts", "Alerts", st.alerts_only, alert_tone),
+            ui_toggle(&mut tree, "tog_offline", "Offline", st.offline, off_tone),
+            ui_toggle(&mut tree, "tog_pause", "Pause", st.paused, pause_tone),
+            ui_toggle(&mut tree, "tog_alerts", "Alerts", st.alerts_only, alert_tone),
         ),
     )
 }
 
-def build_filter_row(tree: UiTree, st: ConsoleState) -> i64 effect alloc {
+def build_filter_row(tree: UiTree, st: &ConsoleState) -> i64 effect alloc {
     return ui_row(
-        tree,
+        &mut tree,
         "ctrl_flt_row",
         UiStyle { gap: 6.0, align: UiAlign.Center },
         list(
             ui_text_input(
-                tree,
+                &mut tree,
                 "inp_filter",
                 st.filter_text,
                 "Filter name, MMSI, flag, or action...",
                 UiStyle { flex: 1.0, min_h: 32.0 },
             ),
-            ui_button_tone(tree, "btn_clear_flt", "Clear", "clear_filter", UiTone.Secondary),
+            ui_button_tone(&mut tree, "btn_clear_flt", "Clear", "clear_filter", UiTone.Secondary),
         ),
     )
 }
 
-def build_controls_card(tree: UiTree, st: ConsoleState) -> i64 effect alloc {
+def build_controls_card(tree: UiTree, st: &ConsoleState) -> i64 effect alloc {
     val rng_txt = fmt_f1(st.alert_range_nm)
     val feed_txt = if len(st.feed_status) > 0 {
         st.feed_status
@@ -820,38 +820,38 @@ def build_controls_card(tree: UiTree, st: ConsoleState) -> i64 effect alloc {
         st.summary.feed_source
     }
     val col = ui_col(
-        tree,
+        &mut tree,
         "ctrl_col",
         UiStyle { gap: 6.0 },
         list(
             ui_label(
-                tree,
+                &mut tree,
                 "lbl_ctrl",
                 f"Bridge Controls (Alert CPA <= {rng_txt} nm)",
                 UiStyle { fg: tree.theme.fg, font_size: 13.0, bold: true },
             ),
-            build_corridor_bar(tree, st),
-            build_toggles_row(tree, st),
+            build_corridor_bar(&mut tree, st),
+            build_toggles_row(&mut tree, st),
             ui_label(
-                tree,
+                &mut tree,
                 "lbl_mode",
                 feed_txt,
                 UiStyle { fg: tree.theme.fg_muted, font_size: 11.0 },
             ),
             ui_slider_range(
-                tree,
+                &mut tree,
                 "sld_alert_range",
                 "Alert CPA (nm)",
                 st.alert_range_nm,
                 UiSize { w: 0.5, h: 12.0 },
             ),
-            build_filter_row(tree, st),
+            build_filter_row(&mut tree, st),
         ),
     )
-    return ui_card(tree, "ctrl_card", UiStyle { min_h: 212.0 }, list(col))
+    return ui_card(&mut tree, "ctrl_card", UiStyle { min_h: 212.0 }, list(col))
 }
 
-def radar_span_nm(st: ConsoleState, visible: list<SentinelDecision>) -> f64 effect alloc {
+def radar_span_nm(st: &ConsoleState, visible: &list<SentinelDecision>) -> f64 effect alloc {
     var max_r = if st.alert_range_nm * 2.0 > 12.0 { st.alert_range_nm * 2.0 } else { 12.0 }
     for i in 0..list_len(visible) {
         val r = list_get(visible, i).encounter.range_nm * 1.12
@@ -864,8 +864,8 @@ def radar_span_nm(st: ConsoleState, visible: list<SentinelDecision>) -> f64 effe
 
 def build_radar_card(
     tree: UiTree,
-    st: ConsoleState,
-    visible: list<SentinelDecision>,
+    st: &ConsoleState,
+    visible: &list<SentinelDecision>,
 ) -> i64 effect alloc {
     val blips: list<RadarBlip> = list()
     for i in 0..list_len(visible) {
@@ -873,7 +873,7 @@ def build_radar_card(
         list_push(
             blips,
             RadarBlip {
-                label: d.contact.label,
+                label: d.contact.label.clone(),
                 bearing_deg: d.encounter.bearing_deg,
                 range_nm: d.encounter.range_nm,
                 course_deg: d.contact.cog_deg,
@@ -884,7 +884,7 @@ def build_radar_card(
     }
     val span = radar_span_nm(st, visible)
     val span_txt = fmt_f1(span)
-    val sel = resolve_selected_decision(st, visible)
+    val sel = resolve_selected_decision(st.clone(), visible.clone())
     val sel_label = when sel {
         some(d) => d.contact.label,
         none => "",
@@ -897,13 +897,13 @@ def build_radar_card(
         blips: blips,
     }
     val scope = ui_radar_scope_interactive(
-        tree,
+        &mut tree,
         "radar_scope",
         spec,
         sel_label,
         UiStyle { flex: 1.0, min_h: 410.0 },
     )
-    return ui_card(tree, "radar_card", UiStyle { flex: 1.0, min_h: 432.0 }, list(scope))
+    return ui_card(&mut tree, "radar_card", UiStyle { flex: 1.0, min_h: 432.0 }, list(scope))
 }
 
 def build_series_xs(n: i64) -> list<f64> effect alloc {
@@ -932,24 +932,24 @@ def build_charts_card(tree: UiTree, st: ConsoleState) -> i64 effect alloc {
         fill: true,
     }
     val col = ui_col(
-        tree,
+        &mut tree,
         "charts_col",
         UiStyle { gap: 6.0, flex: 1.0 },
         list(
             ui_label(
-                tree,
+                &mut tree,
                 "lbl_spark",
                 "POMDP Belief Confidence",
                 UiStyle { fg: tree.theme.fg_muted, font_size: 12.0, bold: true },
             ),
-            ui_sparkline(tree, "spark_conf", conf_series, UiStyle { min_h: 50.0 }),
-            ui_line_chart(tree, "chart_cpa", cpa_series, UiStyle { flex: 1.0, min_h: 118.0 }),
+            ui_sparkline(&mut tree, "spark_conf", conf_series, UiStyle { min_h: 50.0 }),
+            ui_line_chart(&mut tree, "chart_cpa", cpa_series, UiStyle { flex: 1.0, min_h: 118.0 }),
         ),
     )
-    return ui_card(tree, "charts_card", UiStyle { flex: 1.15, min_h: 214.0 }, list(col))
+    return ui_card(&mut tree, "charts_card", UiStyle { flex: 1.15, min_h: 214.0 }, list(col))
 }
 
-def build_risk_tensor_card(tree: UiTree, visible: list<SentinelDecision>) -> i64 effect alloc {
+def build_risk_tensor_card(tree: UiTree, visible: &list<SentinelDecision>) -> i64 effect alloc {
     val n = list_len(visible)
     val rows = if n > 0 { n } else { 1 }
     val cells: list<f64> = list()
@@ -983,7 +983,7 @@ def build_risk_tensor_card(tree: UiTree, visible: list<SentinelDecision>) -> i64
         }
     }
     val view = ui_tensor_from_grid(
-        tree,
+        &mut tree,
         "tensor_risk",
         TensorSpec {
             width: 4,
@@ -995,7 +995,7 @@ def build_risk_tensor_card(tree: UiTree, visible: list<SentinelDecision>) -> i64
         },
         UiStyle { flex: 1.0, min_h: 192.0 },
     )
-    return ui_card(tree, "tensor_card", UiStyle { flex: 0.85, min_h: 214.0 }, list(view))
+    return ui_card(&mut tree, "tensor_card", UiStyle { flex: 0.85, min_h: 214.0 }, list(view))
 }
 
 def fmt_f2(v: f64) -> str effect alloc {
@@ -1008,78 +1008,78 @@ def fmt_f2(v: f64) -> str effect alloc {
     return f"{sign}{whole}.{frac_s}"
 }
 
-def build_inspector_top(tree: UiTree, d: SentinelDecision) -> i64 effect alloc {
-    val c = d.contact
+def build_inspector_top(tree: UiTree, d: &SentinelDecision) -> i64 effect alloc {
+    val c = d.contact.clone()
     val sh_txt = if d.verdict.overridden { "SHIELD OVR" } else { "SHIELD OK" }
     val sh_tone = if d.verdict.overridden { UiTone.Secondary } else { UiTone.Neutral }
     val flag_short = truncate(c.mmsi.flag_country, 11)
     return ui_row(
-        tree,
+        &mut tree,
         "insp_top",
         UiStyle { gap: 6.0, align: UiAlign.Stretch },
         list(
             ui_label(
-                tree,
+                &mut tree,
                 "insp_name",
                 truncate(c.label, 18),
                 UiStyle { fg: tree.theme.azure, font_size: 13.0, bold: true, min_w: 155.0 },
             ),
-            ui_spacer(tree, 1.0, 6.0, 4.0),
-            ui_badge(tree, "insp_mmsi", f"{c.mmsi.raw} ({flag_short})", UiTone.Neutral),
+            ui_spacer(&mut tree, 1.0, 6.0, 4.0),
+            ui_badge(&mut tree, "insp_mmsi", f"{c.mmsi.raw} ({flag_short})", UiTone.Neutral),
             ui_badge(
-                tree,
+                &mut tree,
                 "insp_act",
                 helm_action_label(d.verdict.approved_action),
                 UiTone.Secondary,
             ),
-            ui_badge(tree, "insp_sh", sh_txt, sh_tone),
+            ui_badge(&mut tree, "insp_sh", sh_txt, sh_tone),
         ),
     )
 }
 
 def build_inspector_card(
     tree: UiTree,
-    st: ConsoleState,
-    visible: list<SentinelDecision>,
+    st: &ConsoleState,
+    visible: &list<SentinelDecision>,
 ) -> i64 effect alloc {
-    val sel = resolve_selected_decision(st, visible)
+    val sel = resolve_selected_decision(st.clone(), visible.clone())
     if is_none(sel) {
         val empty_lbl = ui_label(
-            tree,
+            &mut tree,
             "insp_empty",
             "Selected Vessel Inspector: No target visible (adjust filter or sector).",
             UiStyle { fg: tree.theme.fg_muted, font_size: 12.0 },
         )
-        return ui_card(tree, "insp_card", UiStyle { min_h: 102.0 }, list(empty_lbl))
+        return ui_card(&mut tree, "insp_card", UiStyle { min_h: 102.0 }, list(empty_lbl))
     }
     val d = unwrap(sel)
-    val c = d.contact
+    val c = d.contact.clone()
     val kin = f"Pos {fmt_f2(c.lat.deg)},{fmt_f2(c.lon.deg)} | SOG {fmt_f1(c.sog.value)}kn COG {to_str((c.cog_deg + 0.5) to i64)}d HDG {c.heading_deg}d | {nav_status_label(c.nav_status)} | CPA {fmt_f1(d.encounter.cpa_nm)}nm TCPA {fmt_f1(d.encounter.tcpa_min)}m"
     val env = f"Wave {fmt_f1(d.weather.wave_height_m)}m/{fmt_f1(d.weather.wave_period_s)}s | Wind {fmt_f1(d.weather.wind_knots)}kn G{fmt_f1(d.weather.gust_knots)}kn | Cur {fmt_f1(d.weather.current_knots)}kn SST {fmt_f1(d.weather.sea_temp_c)}C | Rule:{d.verdict.safety_rule} Conf:{to_str((d.verdict.active_inf_conf * 100.0 + 0.5) to i64)}%"
     val col = ui_col(
-        tree,
+        &mut tree,
         "insp_col",
         UiStyle { gap: 4.0 },
         list(
-            build_inspector_top(tree, d),
+            build_inspector_top(&mut tree, d),
             ui_label(
-                tree,
+                &mut tree,
                 "insp_kin",
                 kin,
                 UiStyle { fg: tree.theme.fg, font_size: 11.0, monospace: true },
             ),
             ui_label(
-                tree,
+                &mut tree,
                 "insp_env",
                 env,
                 UiStyle { fg: tree.theme.fg_muted, font_size: 11.0, monospace: true },
             ),
         ),
     )
-    return ui_card(tree, "insp_card", UiStyle { min_h: 102.0 }, list(col))
+    return ui_card(&mut tree, "insp_card", UiStyle { min_h: 102.0 }, list(col))
 }
 
-def format_console_table_row(d: SentinelDecision) -> str effect alloc {
+def format_console_table_row(d: &SentinelDecision) -> str effect alloc {
     val name_col = pad_right(truncate(d.contact.label, 14), 14, " ")
     val mmsi_col = pad_right(to_str(d.contact.mmsi.raw), 9, " ")
     val brg_rng = f"{to_str((d.encounter.bearing_deg + 0.5) to i64)}d/{fmt_f1(d.encounter.range_nm)}nm"
@@ -1092,12 +1092,12 @@ def format_console_table_row(d: SentinelDecision) -> str effect alloc {
 
 def append_visible_table_rows(
     tree: UiTree,
-    st: ConsoleState,
-    visible: list<SentinelDecision>,
+    st: &ConsoleState,
+    visible: &list<SentinelDecision>,
     children: list<i64>,
     limit: i64,
 ) -> i64 effect alloc {
-    val sel = resolve_selected_decision(st, visible)
+    val sel = resolve_selected_decision(st.clone(), visible.clone())
     val active_mmsi = when sel {
         some(d) => d.contact.mmsi.raw,
         none => 0,
@@ -1110,14 +1110,14 @@ def append_visible_table_rows(
         val row_tone = if is_sel { UiTone.Secondary } else { UiTone.Neutral }
         list_push(
             children,
-            ui_table_row_selectable(tree, f"sel_mmsi_{mmsi}", row_txt, is_sel, row_tone),
+            ui_table_row_selectable(&mut tree, f"sel_mmsi_{mmsi}", row_txt, is_sel, row_tone),
         )
     }
     if limit == 0 {
         list_push(
             children,
             ui_label(
-                tree,
+                &mut tree,
                 "tbl_empty",
                 "No AIS targets match current filter.",
                 UiStyle { fg: tree.theme.fg_muted, font_size: 12.0 },
@@ -1129,8 +1129,8 @@ def append_visible_table_rows(
 
 def build_table_card(
     tree: UiTree,
-    st: ConsoleState,
-    visible: list<SentinelDecision>,
+    st: &ConsoleState,
+    visible: &list<SentinelDecision>,
 ) -> i64 effect alloc {
     val children: list<i64> = list()
     val wave = fmt_f1(st.summary.max_wave_m)
@@ -1141,7 +1141,7 @@ def build_table_card(
     list_push(
         children,
         ui_label(
-            tree,
+            &mut tree,
             "tbl_banner",
             banner,
             UiStyle {
@@ -1156,46 +1156,46 @@ def build_table_card(
     list_push(
         children,
         ui_table_header(
-            tree,
+            &mut tree,
             "tbl_hdr",
             "VESSEL         | MMSI      | BRG/RNG    | CPA   | HELM ACTION          | RISK",
             UiStyle { min_h: 28.0 },
         ),
     )
-    val _rows = append_visible_table_rows(tree, st, visible, children, limit)
-    val col = ui_col(tree, "tbl_col", UiStyle { gap: 4.0, flex: 1.0 }, children)
-    return ui_card(tree, "tbl_card", UiStyle { flex: 1.0, min_h: 274.0 }, list(col))
+    val _rows = append_visible_table_rows(&mut tree, st, visible, &mut children, limit)
+    val col = ui_col(&mut tree, "tbl_col", UiStyle { gap: 4.0, flex: 1.0 }, children)
+    return ui_card(&mut tree, "tbl_card", UiStyle { flex: 1.0, min_h: 274.0 }, list(col))
 }
 
 /// Build the complete declarative AIS Sentinel console `UiTree` from `st` and return root node ID.
 pub def build_ais_console_tree(st: ConsoleState, tree: UiTree) -> i64 effect alloc {
-    val visible = filtered_decisions(st)
-    val header = build_console_header(tree, st)
+    val visible = filtered_decisions(st.clone())
+    val header = build_console_header(&mut tree, st)
     val left = ui_col(
-        tree,
+        &mut tree,
         "left_pane",
         UiStyle { flex: 1.05, gap: 10.0, min_w: 420.0 },
-        list(build_controls_card(tree, st), build_radar_card(tree, st, visible)),
+        list(build_controls_card(&mut tree, st), build_radar_card(&mut tree, st, visible)),
     )
     val analytics = ui_row(
-        tree,
+        &mut tree,
         "right_analytics",
         UiStyle { min_h: 216.0, gap: 10.0 },
-        list(build_charts_card(tree, st), build_risk_tensor_card(tree, visible)),
+        list(build_charts_card(&mut tree, st.clone()), build_risk_tensor_card(&mut tree, visible)),
     )
     val right = ui_col(
-        tree,
+        &mut tree,
         "right_pane",
         UiStyle { flex: 1.35, gap: 10.0 },
         list(
             analytics,
-            build_inspector_card(tree, st, visible),
-            build_table_card(tree, st, visible),
+            build_inspector_card(&mut tree, st, visible),
+            build_table_card(&mut tree, st, visible),
         ),
     )
-    val body = ui_row(tree, "body_split", UiStyle { flex: 1.0, gap: 10.0 }, list(left, right))
+    val body = ui_row(&mut tree, "body_split", UiStyle { flex: 1.0, gap: 10.0 }, list(left, right))
     return ui_col(
-        tree,
+        &mut tree,
         "ais_root",
         UiStyle { padding: 12.0, gap: 10.0, bg: tree.theme.bg },
         list(header, body),
@@ -1235,7 +1235,7 @@ def sample_test_decision() -> SentinelDecision effect alloc, throw {
     }
 }
 
-def click_widget_events(tree: UiTree, ui_st: UiState, key: str) -> UiState effect alloc, throw {
+def click_widget_events(tree: UiTree, ui_st: UiState, key: &str) -> UiState effect alloc, throw {
     val idx = unwrap(ui_find_node_key(tree, key))
     val r = list_get(tree.nodes, idx).layout
     val cx = r.x + r.w * 0.5
@@ -1252,7 +1252,7 @@ def click_widget_events(tree: UiTree, ui_st: UiState, key: str) -> UiState effec
 
 def test_ais_sentinel_gui_console() -> i64 effect ffi, alloc, throw {
     val dec = sample_test_decision()
-    val contact = dec.contact
+    val contact = dec.contact.clone()
     val summary = FleetSummary {
         corridor: "gulf_of_finland",
         corridor_kind: CorridorKind.GulfOfFinland,
@@ -1267,7 +1267,7 @@ def test_ais_sentinel_gui_console() -> i64 effect ffi, alloc, throw {
     }
     val st0 = init_console_state(summary, contact, list(dec), true)
     var tree = ui_new()
-    val root = build_ais_console_tree(st0, tree)
+    val root = build_ais_console_tree(st0.clone(), &mut tree)
     tree = ui_layout(ui_set_root(tree, root), 1280.0, 800.0)
     assert(list_len(tree.radars) == 1)
     assert(list_len(list_get(tree.radars, 0).blips) == 1)
@@ -1278,26 +1278,26 @@ def test_ais_sentinel_gui_console() -> i64 effect ffi, alloc, throw {
     val rad_box = list_get(tree.nodes, rad_idx).layout
     assert(rad_box.w > 200.0 && rad_box.h > 200.0)
 
-    val ui_step = click_widget_events(tree, ui_state_new(), "btn_step")
+    val ui_step = click_widget_events(&mut tree, ui_state_new(), "btn_step")
     assert(ui_step.dispatched_action == "step_sim")
     val st1 = apply_console_ui_interactions(st0, ui_step, tree)
     assert(st1.tick == 1)
 
-    val ui_aland = click_widget_events(tree, ui_state_new(), "cor_aland")
-    val st2 = apply_console_ui_events(st1, ui_aland)
+    val ui_aland = click_widget_events(&mut tree, ui_state_new(), "cor_aland")
+    val st2 = apply_console_ui_events(st1.clone(), ui_aland)
     assert(corridor_display_name(st2.corridor) == "Aland Sea TSS")
 
-    val ui_row = click_widget_events(tree, ui_state_new(), "sel_mmsi_230992750")
-    val st3 = apply_console_ui_events(st1, ui_row)
+    val ui_row = click_widget_events(&mut tree, ui_state_new(), "sel_mmsi_230992750")
+    val st3 = apply_console_ui_events(st1.clone(), ui_row)
     assert(st3.selected_mmsi == 230992750)
 
-    val ui_live = click_widget_events(tree, ui_state_new(), "tog_offline")
+    val ui_live = click_widget_events(&mut tree, ui_state_new(), "tog_offline")
     val st4 = apply_console_ui_events(st1, ui_live)
     assert(!st4.offline && st4.loading)
 
     val svg = ui_render_svg(tree)
     assert(contains(svg, "AIS SENTINEL"))
-    val http_resp = ui_http_mirror_response(tree, "AIS Sentinel")
+    val http_resp = ui_http_mirror_response(&mut tree, "AIS Sentinel")
     assert(contains(http_resp, "HTTP/1.1 200 OK"))
 
     val px = ui_render_headless(tree, ui_state_new(), UiSize { w: 1280.0, h: 800.0 }, "")

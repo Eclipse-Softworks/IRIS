@@ -81,11 +81,11 @@ pub def select_best_by[T](items: list<T>, score_fn: (T) -> f64) -> option<T> eff
         return none
     }
     var best = list_get(items, 0)
-    var best_score = score_fn(best)
+    var best_score = score_fn(best.clone())
     var i = 1
     while i < n {
         val cand = list_get(items, i)
-        val sc = score_fn(cand)
+        val sc = score_fn(cand.clone())
         if sc > best_score {
             best = cand
             best_score = sc
@@ -148,7 +148,7 @@ pub def build_worker_specs(worker_count: i64, epochs: i64) -> list<ClassifierSpe
 }
 
 def extract_block_shard(
-    blocks: list<PlainBlock>,
+    blocks: &list<PlainBlock>,
     start_idx: i64,
     end_idx: i64,
 ) -> SampleShard effect alloc, throw {
@@ -165,7 +165,7 @@ def extract_block_shard(
             val key = unwrap(make_key_schedule("k", kb))
             val ct = encrypt_for_family(list_get(fams, c), blk.bytes, key, idx + c * 7)
             val feats = extract_cipher_features(ct)
-            append_features_and_onehot(x_flat, y_flat, feats, c)
+            append_features_and_onehot(&mut x_flat, &mut y_flat, feats, c)
             count = count + 1
             c = c + 1
         }
@@ -181,7 +181,7 @@ def extract_block_shard(
 def append_features_and_onehot(
     x_flat: list<f64>,
     y_flat: list<f64>,
-    feats: list<f64>,
+    feats: &list<f64>,
     cls_id: i64,
 ) -> i64 effect alloc {
     var f = 0
@@ -222,8 +222,9 @@ def generate_features_concurrent(
         val e_raw = s + stride
         val e = if e_raw > total { total } else { e_raw }
         if s < e {
+            val worker_blocks = blocks.clone()
             spawn(tg) {
-                val shard = extract_block_shard(blocks, s, e)
+                val shard = extract_block_shard(worker_blocks, s, e)
                 val _p = atomic_add(counter, shard.count)
                 send(ch, shard)
             }
@@ -248,8 +249,8 @@ def merge_sample_shards(
     var i = 0
     while i < active {
         val sh = recv(ch)
-        append_f64_list(all_x, sh.x_flat)
-        append_f64_list(all_y, sh.y_flat)
+        append_f64_list(&mut all_x, sh.x_flat)
+        append_f64_list(&mut all_y, sh.y_flat)
         count = count + sh.count
         i = i + 1
     }
@@ -273,7 +274,7 @@ def compute_active_shards(w_eff: i64, total: i64, stride: i64) -> i64 {
     active
 }
 
-def append_f64_list(dst: list<f64>, src: list<f64>) -> i64 effect alloc {
+def append_f64_list(dst: list<f64>, src: &list<f64>) -> i64 effect alloc {
     val n = list_len(src)
     var i = 0
     while i < n {
@@ -302,7 +303,7 @@ pub def build_feature_dataset(
     }
 }
 
-def spec_layer_sizes(spec: ClassifierSpec) -> list<i64> effect alloc {
+def spec_layer_sizes(spec: &ClassifierSpec) -> list<i64> effect alloc {
     val ls: list<i64> = list()
     list_push(ls, 16)
     list_push(ls, spec.hidden1)
@@ -313,7 +314,7 @@ def spec_layer_sizes(spec: ClassifierSpec) -> list<i64> effect alloc {
     ls
 }
 
-def slice_sample_features(x_flat: list<f64>, sample_idx: i64) -> list<f64> effect alloc {
+def slice_sample_features(x_flat: &list<f64>, sample_idx: i64) -> list<f64> effect alloc {
     val row: list<f64> = list()
     val base = sample_idx * 16
     var f = 0
@@ -324,7 +325,7 @@ def slice_sample_features(x_flat: list<f64>, sample_idx: i64) -> list<f64> effec
     row
 }
 
-def argmax_onehot(y_flat: list<f64>, sample_idx: i64) -> i64 effect alloc {
+def argmax_onehot(y_flat: &list<f64>, sample_idx: i64) -> i64 effect alloc {
     val base = sample_idx * 6
     var best_c = 0
     var c = 1
@@ -339,9 +340,9 @@ def argmax_onehot(y_flat: list<f64>, sample_idx: i64) -> i64 effect alloc {
 
 /// Evaluate overall and per-class accuracy of a trained classifier on flattened data.
 pub def evaluate_classifier(
-    model: MlpWeights,
-    x_flat: list<f64>,
-    y_flat: list<f64>,
+    model: &MlpWeights,
+    x_flat: &list<f64>,
+    y_flat: &list<f64>,
     n_samples: i64,
 ) -> (f64, list<f64>) effect alloc {
     val hits: list<i64> = list(0, 0, 0, 0, 0, 0)
@@ -378,9 +379,9 @@ pub def evaluate_classifier(
 }
 
 def eval_candidate_metrics(
-    spec: ClassifierSpec,
+    spec: &ClassifierSpec,
     model: MlpWeights,
-    ds: FeatureDataset,
+    ds: &FeatureDataset,
 ) -> TrainedClassifier effect alloc {
     val tr_loss = mlp_eval_loss(
         model.weights,
@@ -407,7 +408,7 @@ def eval_candidate_metrics(
     val eval_res = evaluate_classifier(model, ds.x_val, ds.y_val, ds.n_val)
     TrainedClassifier {
         worker_id: spec.worker_id,
-        arch_name: spec.arch_name,
+        arch_name: spec.arch_name.clone(),
         model: model,
         train_loss: tr_loss,
         val_loss: va_loss,
@@ -417,8 +418,8 @@ def eval_candidate_metrics(
 }
 
 def train_single_worker(
-    spec: ClassifierSpec,
-    ds: FeatureDataset,
+    spec: &ClassifierSpec,
+    ds: &FeatureDataset,
 ) -> TrainedClassifier effect alloc, random, time {
     val layers = spec_layer_sizes(spec)
     val created = mlp_create(layers)
@@ -447,7 +448,7 @@ def train_single_worker(
     eval_candidate_metrics(spec, model, ds)
 }
 
-def unpack_dataset_vecs(vecs: list<list<f64>>, counts: list<i64>) -> FeatureDataset effect alloc {
+def unpack_dataset_vecs(vecs: list<list<f64>>, counts: &list<i64>) -> FeatureDataset effect alloc {
     FeatureDataset {
         x_train: list_get(vecs, 0),
         y_train: list_get(vecs, 1),
@@ -475,10 +476,13 @@ pub def train_classifier_tournament(
     var i = 0
     while i < n {
         val idx = i
+        val worker_specs = specs.clone()
+        val worker_ds_vecs = ds_vecs.clone()
+        val worker_ds_counts = ds_counts.clone()
         spawn(tg) {
             val cand = train_single_worker(
-                list_get(specs, idx),
-                unpack_dataset_vecs(ds_vecs, ds_counts),
+                list_get(worker_specs, idx),
+                unpack_dataset_vecs(worker_ds_vecs, worker_ds_counts),
             )
             val _p = atomic_add(done_cnt, 1)
             send(ch, cand)
@@ -493,25 +497,25 @@ pub def train_classifier_tournament(
         k = k + 1
     }
     val _completed = atomic_load(done_cnt)
-    val winner = unwrap(select_best_by(candidates, score_classifier_candidate))
+    val winner = unwrap(select_best_by(candidates.clone(), score_classifier_candidate))
     (winner, candidates)
 }
 
-def score_classifier_candidate(c: TrainedClassifier) -> f64 {
+def score_classifier_candidate(c: &TrainedClassifier) -> f64 {
     c.val_acc - c.val_loss * 0.05
 }
 
 /// Predict cipher class and per-class confidence vector for raw ciphertext bytes.
 pub def classify_ciphertext(
-    clf: TrainedClassifier,
-    ct_bytes: list<i64>,
+    clf: &TrainedClassifier,
+    ct_bytes: &list<i64>,
 ) -> CipherPrediction effect alloc {
     val feats = extract_cipher_features(ct_bytes)
     val probs = mlp_predict(
         clf.model.weights,
         clf.model.biases,
         clf.model.shapes,
-        feats,
+        feats.clone(),
         clf.model.use_relu,
     )
     val cid = mlp_predict_class(
@@ -529,7 +533,7 @@ pub def classify_ciphertext(
 }
 
 /// Evaluate SIMD parallel RMS weight energy via an in-place par for tensor kernel.
-pub def simd_weight_energy(weights: list<f64>) -> f64 effect alloc {
+pub def simd_weight_energy(weights: &list<f64>) -> f64 effect alloc {
     val n = list_len(weights)
     if n == 0 {
         return 0.0
@@ -542,7 +546,7 @@ pub def simd_weight_energy(weights: list<f64>) -> f64 effect alloc {
     sqrt(sum_sq / to_f64(n))
 }
 
-def encode_f64_sep(vals: list<f64>) -> str effect alloc {
+def encode_f64_sep(vals: &list<f64>) -> str effect alloc {
     var out = ""
     val n = list_len(vals)
     var i = 0
@@ -554,7 +558,7 @@ def encode_f64_sep(vals: list<f64>) -> str effect alloc {
     out
 }
 
-def encode_i64_sep(vals: list<i64>) -> str effect alloc {
+def encode_i64_sep(vals: &list<i64>) -> str effect alloc {
     var out = ""
     val n = list_len(vals)
     var i = 0
@@ -566,17 +570,17 @@ def encode_i64_sep(vals: list<i64>) -> str effect alloc {
     out
 }
 
-def parse_i64_safe(s: str) -> i64 effect throw {
+def parse_i64_safe(s: &str) -> i64 effect throw {
     val parsed = parse_i64(s)
     if is_some(parsed) { unwrap(parsed) } else { 0 }
 }
 
-def parse_f64_safe(s: str) -> f64 effect throw {
+def parse_f64_safe(s: &str) -> f64 effect throw {
     val parsed = parse_f64(s)
     if is_some(parsed) { unwrap(parsed) } else { 0.0 }
 }
 
-def parse_f64_sep(raw: str) -> list<f64> effect alloc, throw {
+def parse_f64_sep(raw: &str) -> list<f64> effect alloc, throw {
     val parts = split(raw, ",")
     val out: list<f64> = list()
     var i = 0
@@ -588,7 +592,7 @@ def parse_f64_sep(raw: str) -> list<f64> effect alloc, throw {
     out
 }
 
-def parse_i64_sep(raw: str) -> list<i64> effect alloc, throw {
+def parse_i64_sep(raw: &str) -> list<i64> effect alloc, throw {
     val parts = split(raw, ",")
     val out: list<i64> = list()
     var i = 0
@@ -602,8 +606,8 @@ def parse_i64_sep(raw: str) -> list<i64> effect alloc, throw {
 
 /// Persist trained cipher classifier weights and validation metadata to disk as JSON.
 pub def save_classifier_state(
-    dir_path: str,
-    clf: TrainedClassifier,
+    dir_path: &str,
+    clf: &TrainedClassifier,
 ) -> result<str, StageError> effect fs, alloc {
     val _ok = make_dir(dir_path)
     val path = concat(dir_path, "/classifier_state.json")
@@ -636,7 +640,7 @@ pub def save_classifier_state(
 
 /// Reload previously trained cipher classifier weights from JSON state on disk.
 pub def load_classifier_state(
-    dir_path: str,
+    dir_path: &str,
 ) -> result<TrainedClassifier, StageError> effect fs, alloc, throw {
     val path = concat(dir_path, "/classifier_state.json")
     when read_text(path) {

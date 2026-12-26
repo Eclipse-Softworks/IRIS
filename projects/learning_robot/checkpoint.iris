@@ -1,4 +1,6 @@
-bring "system.iris" bring std.fs bring std.string
+bring "system.iris"
+bring std.fs
+bring std.string
 
 pub def save_checkpoint(path: str, dynamics: Dynamics) -> result<bool, str> {
     if !valid(dynamics) { return err("invalid dynamics") };

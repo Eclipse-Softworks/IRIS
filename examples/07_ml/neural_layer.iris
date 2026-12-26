@@ -1,17 +1,38 @@
+// One linear layer, y = x W + b, with a squared-error loss. backward gives
+// the gradient of the loss for each weight.
+//   iris run examples/07_ml/neural_layer.iris
 bring std.tensor
 bring std.nn
+
+def ask_f64(question: str, fallback: f64) -> f64 {
+    println(f"{question} [{fallback}]")
+    val answer = parse_f64(read_line().trim()).unwrap_or(fallback)
+    return if answer >= -1000.0 && answer <= 1000.0 { answer } else { fallback }
+}
+
 def main() -> i64 {
-    val input = tensor_ad_from_data(list(1.0, 2.0), list(1, 2));
-    val weights = tensor_ad_parameter(tensor_ad_from_data(list(3.0, 4.0), list(2, 1)));
-    val bias = tensor_ad_from_data(list(1.0), list(1, 1));
-    val target = tensor_ad_from_data(list(0.0), list(1, 1));
-    val prediction = nn_ad_linear(input, weights, bias);
-    val loss = nn_ad_squared_error(prediction, target);
-    tensor_ad_backward(loss);
-    val gradient = tensor_ad_data(tensor_ad_grad(weights));
-    assert(list_get(tensor_ad_data(prediction), 0) == 12.0);
-    assert(list_get(gradient, 0) == 24.0);
-    assert(list_get(gradient, 1) == 48.0);
-    println("neural layer: ok");
+    val x1 = ask_f64("First input?", 1.0)
+    val x2 = ask_f64("Second input?", 2.0)
+
+    val input = tensor_ad_from_data(list(x1, x2), list(1, 2))
+    val weights = tensor_ad_parameter(tensor_ad_from_data(list(3.0, 4.0), list(2, 1)))
+    val bias = tensor_ad_from_data(list(1.0), list(1, 1))
+    val target = tensor_ad_from_data(list(0.0), list(1, 1))
+    val prediction = nn_ad_linear(input, weights, bias)
+    val loss = nn_ad_squared_error(prediction, target)
+    tensor_ad_backward(loss)
+    val predicted = list_get(tensor_ad_data(prediction), 0)
+    val gradient = tensor_ad_data(tensor_ad_grad(weights))
+    val g1 = list_get(gradient, 0)
+    val g2 = list_get(gradient, 1)
+    println(f"prediction {predicted}; weight gradients {g1}, {g2}")
+
+    // y = 3 x1 + 4 x2 + 1 and loss = y^2, so d(loss)/dw_i = 2 y x_i.
+    val y = 3.0 * x1 + 4.0 * x2 + 1.0
+    val tolerance = 1.0e-9 * max(1.0, abs(2.0 * y * max(abs(x1), abs(x2))))
+    assert(abs(predicted - y) <= tolerance)
+    assert(abs(g1 - 2.0 * y * x1) <= tolerance)
+    assert(abs(g2 - 2.0 * y * x2) <= tolerance)
+    println("neural layer: ok")
     return 0
 }

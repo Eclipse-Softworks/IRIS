@@ -1,12 +1,40 @@
+// Interpolation, splitting, trimming, joining and searching.
+//   iris run examples/01_basics/strings.iris
+
+const DEFAULT_WORDS: str = "learn, build, verify"
+
+def ask(question: str, fallback: str) -> str {
+    println(f"{question} [{fallback}]")
+    val answer = read_line().trim()
+    return if answer.is_empty() { fallback } else { answer }
+}
+
 def main() -> i64 {
-    val name = "IRIS";
-    val message = f"Welcome to {name}";
-    val words = split("learn,build,verify", ",");
-    assert(message == "Welcome to IRIS");
-    assert(len(name) == 4);
-    assert(contains(message, name));
-    assert(list_get(words, 2) == "verify");
-    assert(join(words, " / ") == "learn / build / verify");
-    println("strings: ok");
+    val name = ask("Who is this for?", "IRIS")
+    val text = ask("Some words, separated by commas?", DEFAULT_WORDS)
+
+    val message = f"Welcome to {name}"
+    val words: list<str> = list()
+    for word in split(text, ",") {
+        val clean = word.trim()
+        if !clean.is_empty() {
+            list_push(words, clean)
+        }
+    }
+    val joined = join(words, " / ")
+    val count = list_len(words)
+    println(message)
+    println(f"{count} words: {joined}")
+
+    assert(contains(message, name))
+    assert(message.starts_with("Welcome to "))
+    assert(len(message) == len("Welcome to ") + len(name))
+    for word in words {
+        assert(contains(joined, word))
+    }
+    if text == DEFAULT_WORDS {
+        assert(joined == "learn / build / verify")
+    }
+    println("strings: ok")
     return 0
 }

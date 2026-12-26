@@ -1,0 +1,24 @@
+// Generation 2: the improved PD law -- the LQR-optimal gains, saturated at
+// the actuator rating. The cart is already moving while this is installed.
+
+def saturate(u: f64) -> f64 effect pure {
+    return if u > 10.0 { 10.0 } else { if u < -10.0 { -10.0 } else { u } }
+}
+
+def policy(error: f64, velocity: f64) -> f64 effect pure {
+    return saturate(4.340176623413436 * error - 3.4653432951749576 * velocity)
+}
+
+def test_policy() -> i64 effect throw {
+    assert(policy(1.0, 0.0) == 4.340176623413436);
+    return 0
+}
+
+def test_transaction_rollback() -> i64 effect alloc, transaction {
+    val state: list<i64> = list()
+    push(state, 10);
+    transaction_begin();
+    push(state, 99);
+    transaction_rollback();
+    return if list_len(state) == 1 && list_get(state, 0) == 10 { 0 } else { 1 }
+}

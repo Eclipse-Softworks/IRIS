@@ -1,0 +1,152 @@
+// main.iris -- the RF emitter + lidar room tracker window.
+//
+//   iris run main.iris                  live: this laptop's Wi-Fi and Bluetooth,
+//                                       an RTL-SDR if rtl_power is found, a
+//                                       ROS 2 lidar and remote receivers
+//   iris run main.iris -- --demo        a random simulated room
+//   iris run main.iris -- --headless-snapshot out.png [--seconds 45] [--light]
+//                                       simulate, draw one frame, save it
+//   iris run main.iris -- --headless-snapshot out.png --live [--seconds 20]
+//                                       scan for real for that long, then save
+//
+// The tools directory (wifi_scan.ps1, ble_scan.ps1) is found from the
+// current directory, or set RF_TRACKER_TOOLS. rtl_power is found on PATH or
+// from RTL_POWER.
+
+bring std.ui
+bring std.os
+bring std.time
+bring "view.iris"
+
+def flag_value(argv: &list<str>, flag: &str) -> str {
+    for i in 0..list_len(argv) - 1 {
+        if list_get(argv, i) == flag {
+            return list_get(argv, i + 1).clone()
+        }
+    }
+    return ""
+}
+
+def has_flag(argv: &list<str>, flag: &str) -> bool {
+    for i in 0..list_len(argv) {
+        if list_get(argv, i) == flag {
+            return true
+        }
+    }
+    return false
+}
+
+def find_tools() -> str effect env, fs, alloc {
+    val set = getenv("RF_TRACKER_TOOLS")
+    if len(set) > 0 {
+        return set
+    }
+    if exists("tools/wifi_scan.ps1") {
+        return "tools"
+    }
+    if exists("projects/rf_emitter_tracker/tools/wifi_scan.ps1") {
+        return "projects/rf_emitter_tracker/tools"
+    }
+    return "tools"
+}
+
+def main() -> i64 effect ffi, alloc, env, fs, time, sys {
+    val argv = args()
+    val snap = flag_value(&argv, "--headless-snapshot")
+    val headless = len(snap) > 0
+    val live = has_flag(&argv, "--live")
+    val demo = (headless && !live) || has_flag(&argv, "--demo")
+    val secs_arg = parse_f64(flag_value(&argv, "--seconds"))
+    val sim_secs = if is_some(secs_arg) { unwrap(secs_arg) } else { 45.0 }
+    val seed = time_now_ms()
+
+    val mode = if headless { UiHostMode.Headless } else { UiHostMode.Desktop }
+    val opened = ui_open_native_host(mode, "RF emitter + lidar room tracker", 1440, 900, "")
+    val host = when opened {
+        ok(lib) => OwnedUiHost { lib: lib },
+        err(msg) => {
+            println(msg)
+            assert(false, msg)
+            return 1
+        },
+    }
+    val lib = host.lib
+    val _min = ui_native_set_size_constraints(lib, 1200, 720, 0, 0)
+    val owned = OwnedDrawBuffer { buf: draw_buf_new(65536) }
+
+    var a = new_app(find_tools(), if demo { "" } else { find_rtl_power() }, demo, seed)
+    a.s.light = has_flag(&argv, "--light")
+    if headless && demo {
+        // A simulated clock: the room as it is `sim_secs` in.
+        var t = 0.0
+        while t <= sim_secs {
+            a = app_step(a, t)
+            t = t + 0.25
+        }
+    } else if headless {
+        // Real scanners on the real clock for `sim_secs`.
+        val start = ui_native_clock_secs(lib)
+        while ui_native_clock_secs(lib) - start <= sim_secs {
+            a = app_step(a, ui_native_clock_secs(lib) - start)
+            val _z = sleep(100)
+        }
+    }
+    var state = ui_state_new()
+    var drag = MapDrag {}
+    var frames = 0
+    var fit_pending = true
+    while !state.close_requested.clone() {
+        val metrics = ui_native_metrics(lib)
+        if !metrics.is_open {
+            break
+        }
+        val now = if headless && demo { sim_secs } else { ui_native_clock_secs(lib) }
+        if !headless {
+            a = app_step(a, now)
+        }
+        val ticked = ui_state_tick(ui_clear_events(state), now)
+        val t = ui_with_theme(if a.s.light { daylight_theme() } else { midnight_theme() })
+        val root = view(&mut t, &a)
+        val tree = ui_layout_with_state(ui_set_root(t, root), ticked.clone(), metrics.width, metrics.height)
+        val map_r = when node_rect(&tree, MAP_KEY) {
+            some(r) => r,
+            none => UiRect {},
+        }
+        if fit_pending && map_r.w > 100.0 {
+            // Show the whole room; draw again with that view.
+            a.s = fit_view(a.s.clone(), map_r, &a)
+            fit_pending = false
+            state = ticked
+            continue
+        }
+        val painted = paint_all(&tree, &ticked, owned.buf, &a)
+        assert(ui_native_submit(lib, painted) == 0)
+        frames = frames + 1
+        if headless {
+            assert(ui_native_save_png(lib, snap) == 0)
+            println("saved " + snap + " (" + to_str(draw_buf_cmd_count(painted)) + " draw commands, seed " + to_str(seed) + ")")
+            break
+        }
+        // About 20 frames a second: new readings arrive continuously.
+        val events = ui_native_poll(lib, 45)
+        state = ticked
+        for i in 0..list_len(events) {
+            val ev = list_get(events, i)
+            val (a2, d2, used) = map_event(a, drag, map_r, &ev)
+            a = a2
+            drag = d2
+            state = ui_clear_events(state)
+            if !(used && ev.kind == UiEventKind.Wheel) {
+                state = ui_apply_event(&mut tree, state, ev)
+            }
+            a = apply_widgets(a, &state)
+            val act = state.dispatched_action.clone()
+            if act == "fit" || act == "new_room" || (state.has_toggle_change && state.last_toggle_key == "demo") {
+                fit_pending = true
+            }
+        }
+        val _cur = ui_native_set_cursor(lib, ui_state_cursor(state.clone()))
+    }
+    assert(frames >= 1)
+    return 0
+}

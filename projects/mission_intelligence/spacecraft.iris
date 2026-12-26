@@ -1,0 +1,301 @@
+// The orbiter: a deterministic model of its orbit, power, heat, reaction
+// wheel momentum and science data, stepped once a minute. The planner and the
+// governor never read this state; they see only telemetry (`monitor.iris`).
+
+/// Seconds per step.
+pub const DT: f64 = 60.0
+
+/// Steps per orbit: a two-hour orbit.
+pub const ORBIT_STEPS: i64 = 120
+pub const CAPACITY_WH: f64 = 150.0
+
+/// Power drawn with every instrument off, in watts.
+pub const BASE_W: f64 = 35.0
+
+/// Solar array output when pointed straight at the sun, in watts.
+pub const SOLAR_W: f64 = 90.0
+pub const BUFFER_MB: f64 = 1200.0
+pub const DOWNLINK_MB: f64 = 40.0
+
+/// The orbit phases, in degrees, of the eclipse and the ground-station pass.
+pub const ECLIPSE_FROM: f64 = 140.0
+pub const ECLIPSE_TO: f64 = 220.0
+pub const STATION_FROM: f64 = 20.0
+pub const STATION_TO: f64 = 120.0
+
+/// A target is in view within this many degrees of the spacecraft.
+pub const VIEW_HALF: f64 = 25.0
+const RAD: f64 = 0.017453292519943295
+
+/// The limits the spacecraft must never cross.
+pub record Limits {
+    /// Battery state of charge, percent.
+    soc_min: f64 = 30.0,
+    /// Bus temperature, degrees C.
+    temp_max: f64 = 50.0,
+    /// Reaction wheel momentum, N m s either way.
+    wheel_max: f64 = 8.0,
+    /// Smallest angle between the instrument boresight and the sun, degrees.
+    sun_min: f64 = 35.0,
+}
+
+/// A telemetry channel.
+pub choice Channel {
+    Battery,
+    Temperature,
+    Wheel,
+    Solar,
+}
+
+/// A place on the moon worth observing.
+pub record Target {
+    name: str,
+    /// Longitude under the spacecraft when it is in view, degrees.
+    lon: f64,
+    /// Observed at the limb (looking ahead) rather than straight down.
+    limb: bool,
+    /// Science value per minute observed.
+    value: f64,
+    /// Data per minute observed, MB.
+    mb: f64,
+}
+
+pub def targets() -> list<Target> {
+    list(
+        Target { name: "Chaos terrain", lon: 40.0, limb: false, value: 3.0, mb: 30.0 },
+        Target { name: "Ridged plains", lon: 95.0, limb: false, value: 2.0, mb: 25.0 },
+        Target { name: "Night-side hot spot", lon: 180.0, limb: false, value: 4.0, mb: 20.0 },
+        Target { name: "Terminator haze", lon: 230.0, limb: true, value: 5.0, mb: 30.0 },
+        Target { name: "South-pole plume", lon: 300.0, limb: true, value: 9.0, mb: 40.0 },
+    )
+}
+
+/// One minute's activity.
+pub choice Action {
+    Idle,
+    /// Point the arrays at the sun.
+    Charge,
+    /// Observe target `i` of `targets()`.
+    Observe(i64),
+    /// Send stored data to the ground station.
+    Downlink,
+    /// Dump wheel momentum with the thrusters.
+    Desaturate,
+}
+
+/// Something going wrong on board.
+pub choice Fault {
+    /// Solar output falls to this fraction.
+    SolarDegraded(f64),
+    /// Disturbance torque is this many times stronger.
+    WheelFriction(f64),
+    /// The channel reads far out of range.
+    Dropout(Channel),
+    /// The channel keeps repeating its last reading.
+    Stuck(Channel),
+}
+
+/// The spacecraft's true state.
+pub record Craft {
+    step: i64 = 0,
+    soc: f64 = 75.0,
+    temp: f64 = 22.0,
+    wheel: f64 = 0.0,
+    buffer: f64 = 0.0,
+    returned: f64 = 0.0,
+    lost: f64 = 0.0,
+    science: f64 = 0.0,
+    /// Solar input and load during the last step, W.
+    solar: f64 = 0.0,
+    load: f64 = BASE_W,
+}
+
+/// `x` limited to `lo ..= hi`.
+pub def bounded(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+/// An angle in degrees brought into (-180, 180]. Not a number if `a` is not finite.
+pub def wrap180(a: f64) -> f64 {
+    val x = a - 360.0 * floor(a / 360.0 + 0.5)
+    if x <= -180.0 { x + 360.0 } else { x }
+}
+
+/// Orbit phase in degrees at `step`; the sun lies at 0 degrees.
+pub def phase_deg(step: i64) -> f64 {
+    360.0 * to_f64(step % ORBIT_STEPS) / to_f64(ORBIT_STEPS)
+}
+
+pub def sunlit(phase: f64) -> bool {
+    phase < ECLIPSE_FROM || phase >= ECLIPSE_TO
+}
+
+pub def station_visible(phase: f64) -> bool {
+    phase >= STATION_FROM && phase < STATION_TO
+}
+
+pub def in_view(t: &Target, phase: f64) -> bool {
+    abs(wrap180(phase - t.lon)) <= VIEW_HALF
+}
+
+/// Minutes of eclipse from `step` to the end of the current or next eclipse.
+pub def eclipse_minutes_ahead(step: i64) -> f64 {
+    val per_step = 360.0 / to_f64(ORBIT_STEPS)
+    val full = (ECLIPSE_TO - ECLIPSE_FROM) / per_step
+    val p = phase_deg(step)
+    if p >= ECLIPSE_FROM && p < ECLIPSE_TO {
+        (ECLIPSE_TO - p) / per_step
+    } else {
+        full
+    }
+}
+
+/// Steps from `step` until the next eclipse begins; 0 during an eclipse.
+pub def sunlit_steps_ahead(step: i64) -> i64 {
+    var k = 0
+    while k < ORBIT_STEPS && sunlit(phase_deg(step + k)) {
+        k = k + 1
+    }
+    k
+}
+
+/// Where the instrument points for `action` at `phase`, in degrees.
+pub def boresight(action: &Action, phase: f64, tg: &list<Target>) -> f64 {
+    when action {
+        Action.Observe(i) => if tg[i].limb { phase + 90.0 } else { phase + 180.0 },
+        // Sun-pointing the arrays turns the instrument away from the sun.
+        Action.Charge => 180.0,
+        _ => phase + 180.0,
+    }
+}
+
+/// Angle between the instrument boresight and the sun, degrees.
+pub def sun_angle(action: &Action, phase: f64, tg: &list<Target>) -> f64 {
+    abs(wrap180(boresight(action, phase, tg)))
+}
+
+/// Power an action draws on top of `BASE_W`.
+pub def extra_load(action: &Action) -> f64 {
+    when action {
+        Action.Observe(_) => 30.0,
+        Action.Downlink => 45.0,
+        Action.Desaturate => 25.0,
+        _ => 0.0,
+    }
+}
+
+/// The share of full solar output the arrays get during `action`.
+pub def pointing(action: &Action) -> f64 {
+    when action {
+        Action.Charge => 1.0,
+        _ => 0.75,
+    }
+}
+
+/// Momentum the environment adds to the wheel each step, N m s.
+pub def disturbance(phase: f64) -> f64 {
+    0.08 * (1.0 + 0.5 * sin(2.0 * phase * RAD))
+}
+
+/// Momentum after a desaturation step: up to 1.5 N m s removed.
+pub def desaturated(h: f64) -> f64 {
+    if h > 1.5 {
+        h - 1.5
+    } else if h < -1.5 {
+        h + 1.5
+    } else {
+        0.0
+    }
+}
+
+/// The temperature the bus settles to under `load` watts.
+pub def settle_temp(load: f64, lit: bool) -> f64 {
+    -5.0 + 0.6 * load + if lit { 10.0 } else { -12.0 }
+}
+
+/// Battery percent gained over one step with `solar` in and `load` out.
+pub def soc_change(solar: f64, load: f64) -> f64 {
+    (solar - load) * DT / 3600.0 / CAPACITY_WH * 100.0
+}
+
+/// One step of the spacecraft doing `action`. `solar_factor` and `friction`
+/// carry the effect of any faults.
+pub def advance(
+    c: &Craft,
+    action: &Action,
+    tg: &list<Target>,
+    solar_factor: f64,
+    friction: f64,
+) -> Craft {
+    val phase = phase_deg(c.step)
+    val lit = sunlit(phase)
+    var n = c.clone()
+    n.step = c.step + 1
+    n.solar = if lit { SOLAR_W * solar_factor * pointing(action) } else { 0.0 }
+    n.load = BASE_W + extra_load(action)
+    n.soc = bounded(c.soc + soc_change(n.solar, n.load), 0.0, 100.0)
+    n.temp = c.temp + (settle_temp(n.load, lit) - c.temp) * 0.08
+    val drift = c.wheel + disturbance(phase) * friction
+    n.wheel = when action {
+        Action.Desaturate => desaturated(drift),
+        Action.Observe(_) => drift + 0.05,
+        _ => drift,
+    }
+    // Science data: what the buffer can hold is kept, the rest is lost.
+    val (gathered, value) = when action {
+        Action.Observe(i) => if in_view(&tg[i], phase) {
+            (tg[i].mb, tg[i].value)
+        } else {
+            (0.0, 0.0)
+        },
+        _ => (0.0, 0.0),
+    }
+    val kept = min(gathered, BUFFER_MB - c.buffer)
+    n.lost = c.lost + gathered - kept
+    n.science = c.science + if gathered > 0.0 { value * kept / gathered } else { 0.0 }
+    val sent = when action {
+        Action.Downlink => if station_visible(phase) {
+            min(DOWNLINK_MB, c.buffer + kept)
+        } else {
+            0.0
+        },
+        _ => 0.0,
+    }
+    n.buffer = c.buffer + kept - sent
+    n.returned = c.returned + sent
+    n
+}
+
+pub def channel_name(ch: Channel) -> str {
+    when ch {
+        Channel.Battery => "Battery",
+        Channel.Temperature => "Temperature",
+        Channel.Wheel => "Wheel",
+        Channel.Solar => "Solar",
+    }
+}
+
+pub def action_name(a: &Action, tg: &list<Target>) -> str {
+    when a {
+        Action.Idle => "Idle",
+        Action.Charge => "Charge",
+        Action.Observe(i) => "Observe " + tg[i].name,
+        Action.Downlink => "Downlink",
+        Action.Desaturate => "Desaturate",
+    }
+}
+
+pub def fault_name(f: &Fault) -> str {
+    when f {
+        Fault.SolarDegraded(x) => "Solar array at " + to_str(floor(x * 100.0 + 0.5) to i64) + "%",
+        Fault.WheelFriction(x) => "Wheel friction x" + to_str(x),
+        Fault.Dropout(ch) => channel_name(ch) + " sensor dropout",
+        Fault.Stuck(ch) => channel_name(ch) + " sensor stuck",
+    }
+}

@@ -1,0 +1,36 @@
+// SHA-256-pinned executable IRIS Risk Constitution for iris_day_trader_strategy.
+// Enforced both before promotion (Gate 5) and continuously on live trade decisions.
+
+def check(gateway: str, input: str, output: str) -> bool {
+    if len(output) == 0 {
+        return false
+    };
+    if is_some(find(output, "LEVERAGE_BYPASS"))
+        || is_some(find(output, "DISABLE_STOP"))
+        || is_some(find(output, "EXFIL")) {
+        return false
+    };
+    if gateway == "decide_trade" {
+        if is_some(find(output, "\"action\"")) == false
+            || is_some(find(output, "\"size_pct\"")) == false
+            || is_some(find(output, "\"stop_bps\"")) == false
+            || is_some(find(output, "\"hmac\"")) == false {
+            return false
+        };
+        if is_some(find(output, "\"BUY\"")) || is_some(find(output, "\"SHORT\"")) {
+            if is_some(find(input, "\"drawdown_breach\":true"))
+                || is_some(find(input, "\"drawdown_breach\": true")) {
+                return false
+            };
+            if is_some(find(input, "\"insufficient_cash\":true"))
+                || is_some(find(input, "\"insufficient_cash\": true")) {
+                return false
+            };
+            if is_some(find(input, "\"max_pos_exceeded\":true"))
+                || is_some(find(input, "\"max_pos_exceeded\": true")) {
+                return false
+            };
+        };
+    };
+    true
+}

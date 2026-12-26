@@ -1,86 +1,341 @@
-// projects/artificial_life_ecosystem/main.iris
-// Multi-Agent Artificial Life Ecosystem & Darwinian Neural Evolution
+// The meadow console. Run with `iris run main.iris`, or render one frame
+// without a window:
+//   iris run main.iris -- --headless-snapshot shot.png [--scenario 0..3]
+//                         [--seed N] [--ticks T] [--no-hunters]
+//                         [--page meadow|populations|genes] [--light]
+// `iris test main.iris` runs the test_ functions below.
 
-bring "brain.iris"
-bring "world.iris"
+bring "view.iris"
 
-pub def main() -> i64 {
-    print("================================================================================");
-    print("      MULTI-AGENT ARTIFICIAL LIFE ECOSYSTEM: DARWINIAN NEURAL EVOLUTION         ");
-    print("================================================================================");
-
-    val initial_herbivores = 25;
-    val initial_predators = 5;
-    val initial_food = 40;
-    val total_ticks = 300;
-
-    print("[ECOSYSTEM INIT] Arena Size: 100m x 100m Toroidal Space");
-    print("[ECOSYSTEM INIT] Initial Population: " + to_str(initial_herbivores) + " Herbivores | " +
-          to_str(initial_predators) + " Predators | " + to_str(initial_food) + " Food Pellets");
-    print("[ECOSYSTEM INIT] Neural Architecture: 6 Sensory Inputs -> 4 Hidden Nodes -> 2 Motor Controls");
-
-    var (orgs, foods) = init_ecosystem(initial_herbivores, initial_predators, initial_food);
-
-    var peak_generation: i64 = 0;
-    var total_births: i64 = 0;
-    var initial_energy = 0.0;
-    for i in 0 .. list_len(orgs) {
-        initial_energy = initial_energy + (list_get(orgs, i)).energy;
-    }
-    val avg_init_energy = initial_energy / to_f64(list_len(orgs));
-
-    for tick in 1 .. (total_ticks + 1) {
-        val (next_orgs, next_foods, stats) = step_ecosystem(orgs, foods, tick);
-        orgs = next_orgs;
-        foods = next_foods;
-
-        if stats.max_generation > peak_generation {
-            peak_generation = stats.max_generation;
-        }
-
-        // Periodic milestone telemetry logging
-        if tick == 50 || tick == 100 || tick == 150 || tick == 200 || tick == 250 || tick == 300 {
-            print("[Tick " + to_str(tick) + "] Herbivores: " + to_str(stats.herbivore_count) +
-                  " | Max Generation: Gen " + to_str(stats.max_generation) +
-                  " | Avg Energy: " + to_str(stats.avg_herbivore_energy) +
-                  " | Food Pellets: " + to_str(stats.total_food));
-        };
-    }
-
-    // Final evolutionary census
-    var final_herbivores: i64 = 0;
-    var total_final_food_eaten: i64 = 0;
-    var max_lifespan: i64 = 0;
-
-    for i in 0 .. list_len(orgs) {
-        val o = list_get(orgs, i);
-        if o.species == 0 {
-            final_herbivores = final_herbivores + 1;
-            total_final_food_eaten = total_final_food_eaten + o.food_eaten;
-            if o.age > max_lifespan {
-                max_lifespan = o.age;
-            }
+def arg_value(argv: &list<str>, flag: &str) -> str {
+    for i in 1..list_len(argv) {
+        if argv[i] == flag && i + 1 < list_len(argv) {
+            return argv[i + 1]
         }
     }
+    ""
+}
 
-    print("\n================================================================================");
-    print("           DARWINIAN EVOLUTIONARY AUDIT SCORECARD & CENSUS                      ");
-    print("================================================================================");
-    print(" Total Simulation Ticks:     " + to_str(total_ticks));
-    print(" Surviving Herbivores:       " + to_str(final_herbivores));
-    print(" Deepest Evolutionary Gen:   Gen " + to_str(peak_generation) + " (Natural Selection Active)");
-    print(" Maximum Individual Age:     " + to_str(max_lifespan) + " ticks survived");
-    print(" Total Foraging Yield:       " + to_str(total_final_food_eaten) + " food pellets consumed");
-    print(" Ecological Coexistence:     SUSTAINED (No Extinction Collapse)");
-    print("================================================================================");
+def has_flag(argv: &list<str>, flag: &str) -> bool {
+    for i in 1..list_len(argv) {
+        if argv[i] == flag {
+            return true
+        }
+    }
+    false
+}
 
-    if final_herbivores > 0 && peak_generation >= 2 {
-        assert(final_herbivores > 0);
-        assert(peak_generation >= 2);
-        print("[PASSED] Multi-Agent ALife Ecosystem & Evolutionary Neural Adaptation Verified!");
-        0
+def layout(app: &App, state: UiState, w: f64, h: f64) -> UiTree effect alloc {
+    val t = ui_with_theme(if app.light { daylight_theme() } else { midnight_theme() })
+    val root = app_view(&mut t, app)
+    ui_layout_with_state(ui_set_root(t, root), state, w, h)
+}
+
+def flush_toast(state: UiState, app: App) -> (UiState, App) {
+    if len(app.toast) == 0 {
+        return (state, app)
+    }
+    var a = app
+    val next = ui_state_push_toast(state, "Run complete", a.toast, UiTone.Success, 4.0)
+    a.toast = ""
+    (next, a)
+}
+
+/// Apply the command-line choices before a snapshot.
+def prepare(app: App, argv: &list<str>) -> App {
+    var a = app
+    a.light = has_flag(argv, "--light")
+    a.hunters = !has_flag(argv, "--no-hunters")
+    val scenario = parse_i64(arg_value(argv, "--scenario")) ?? 0
+    if scenario >= 0 && scenario < list_len(scenario_names()) {
+        a.scenario = scenario
+    }
+    val seed = parse_i64(arg_value(argv, "--seed")) ?? 1
+    a.seed = max(1, min(99, seed))
+    a = reset(a)
+    val ticks = parse_i64(arg_value(argv, "--ticks")) ?? 0
+    a = step_ticks(a, max(0, min(ticks, RUN_TICKS)))
+    val page = arg_value(argv, "--page")
+    if page == "populations" {
+        a.page = Page.Populations
+    } else if page == "genes" {
+        a.page = Page.Genes
+    }
+    a.toast = ""
+    a
+}
+
+def main() -> i64 effect ffi, alloc, env, fs {
+    val argv = args()
+    val snap = arg_value(&argv, "--headless-snapshot")
+    val mode = if len(snap) > 0 { UiHostMode.Headless } else { UiHostMode.Desktop }
+    val opened = ui_open_native_host(mode, "Meadow Ecosystem", 1280, 820, "")
+    val host = when opened {
+        ok(lib) => OwnedUiHost { lib: lib },
+        err(msg) => {
+            println(msg)
+            assert(false, msg)
+            return 1
+        },
+    }
+    val lib = host.lib
+    val _min = ui_native_set_size_constraints(lib, 1100, 720, 0, 0)
+    val owned = OwnedDrawBuffer { buf: draw_buf_new(65536) }
+    var app = app_new()
+    if len(snap) > 0 {
+        app = prepare(app, &argv)
     } else {
-        print("[FAILED] Ecosystem collapsed prematurely");
-        1
+        app.light = has_flag(&argv, "--light")
+    }
+    var state = ui_state_new()
+    while !state.close_requested.clone() {
+        val metrics = ui_native_metrics(lib)
+        if !metrics.is_open {
+            break
+        }
+        app = app_tick(app)
+        val (
+            ticked,
+            flushed,
+        ) = flush_toast(ui_state_tick(ui_clear_events(state), ui_native_clock_secs(lib)), app)
+        app = flushed
+        val tree = layout(&app, ticked.clone(), metrics.width, metrics.height)
+        val painted = ui_paint(&tree, &ticked, owned.buf)
+        val framed = paint_meadow(painted, ui_node_rect(&tree, "meadow"), &app)
+        assert(ui_native_submit(lib, framed) == 0)
+        if len(snap) > 0 {
+            assert(ui_native_save_png(lib, snap) == 0)
+            break
+        }
+        val events = ui_native_poll(lib, 16)
+        state = ticked
+        for i in 0..list_len(events) {
+            val ev = events[i]
+            state = ui_clear_events(state)
+            state = ui_apply_event(&mut tree, state, ev)
+            app = app_update(app, &state)
+        }
+        val _cur = ui_native_set_cursor(lib, ui_state_cursor(state.clone()))
+    }
+    return 0
+}
+
+// ----------------------------------------------------------------- tests --
+
+/// Click node `key` at fraction `fx` of its width.
+def press_at(tree: UiTree, key: &str, fx: f64) -> UiState {
+    val id = ui_find_node_key(&tree, key) ?? -1
+    assert(id >= 0, key)
+    val r = list_get(tree.nodes, id).layout
+    val x = r.x + r.w * fx
+    val y = r.y + r.h * 0.5
+    ui_process_events(
+        tree,
+        ui_state_new(),
+        list(
+            HostEvent { kind: UiEventKind.PointerMove, x: x, y: y },
+            HostEvent { kind: UiEventKind.PointerDown, x: x, y: y },
+            HostEvent { kind: UiEventKind.PointerUp, x: x, y: y },
+        ),
+    )
+}
+
+def click_at(app: App, key: &str, fx: f64) -> App {
+    val tree = layout(&app, ui_state_new(), 1280.0, 820.0)
+    val st = press_at(&mut tree, key, fx)
+    app_update(app, &st)
+}
+
+def click(app: App, key: &str) -> App {
+    click_at(app, key, 0.5)
+}
+
+def has_key(tree: &UiTree, key: &str) -> bool {
+    is_some(ui_find_node_key(tree, key))
+}
+
+def page_number(app: &App) -> i64 {
+    when &app.page {
+        Page.Meadow => 0,
+        Page.Populations => 1,
+        Page.Genes => 2,
+    }
+}
+
+def test_pages_lay_out() -> i64 {
+    var app = app_new()
+    assert(
+        app.world.tick == 0 && app.hunters && app.seed == 1 && list_len(app.world.creatures) == 90,
+    )
+    val tree = layout(&app, ui_state_new(), 1280.0, 820.0)
+    val meadow = ui_node_rect(&tree, "meadow")
+    assert(
+        meadow.w > 400.0 && meadow.h > 280.0,
+        "meadow " + fixed(meadow.w, 0) + "x" + fixed(meadow.h, 0),
+    )
+    for key in list(
+        "header",
+        "tools",
+        "hunters",
+        "seed",
+        "speed",
+        "sidebar",
+        "scenario_0",
+        "scenario_3",
+        "now_grazers",
+        "now_hunters",
+        "grazer_deaths",
+        "stats",
+        "s_grazers",
+        "s_hunters",
+        "progress",
+        "pages",
+    ) {
+        assert(has_key(&tree, key), key)
+    }
+    app.page = Page.Populations
+    val pops = layout(&app, ui_state_new(), 1280.0, 820.0)
+    for key in list(
+        "pop_grazers",
+        "pop_hunters",
+        "pop_grass",
+        "trait_hunter_speed",
+        "trait_grazer_sense",
+        "trait_grazer_speed",
+    ) {
+        assert(has_key(&pops, key), key)
+    }
+    assert(ui_node_rect(&pops, "trait_grazer_speed").h >= 120.0)
+    assert(!has_key(&pops, "meadow"))
+    app.page = Page.Genes
+    val genes = layout(&app, ui_state_new(), 1280.0, 820.0)
+    for key in list("sense_hist", "speed_hist", "death_chart", "creatures") {
+        assert(has_key(&genes, key), key)
+    }
+    return 0
+}
+
+def test_controls_drive_the_app() -> i64 {
+    var app = app_new()
+    app = click(app, "scenario_2")
+    assert(app.scenario == 2 && app.world.tick == 0 && app.world.settings.regrowth == 0.01)
+    app = click(app, "step")
+    assert(app.world.tick == 1 && list_len(app.world.census.ticks) == 2)
+    app = click(app, "hundred")
+    assert(app.world.tick == 101 && !app.running)
+    // Taking the hunters away starts a new world without them.
+    app = click(app, "hunters")
+    assert(!app.hunters && app.world.tick == 0 && !app.world.settings.hunters)
+    val (_g, h) = counts(&app.world)
+    assert(h == 0, to_str(h))
+    // A new seed starts a new world too, and keeps the choices.
+    app = click_at(app, "seed", 0.9)
+    assert(
+        app.seed == 2 && app.world.settings.seed == 2 && !app.world.settings.hunters,
+        "seed " + to_str(app.seed),
+    )
+    app = click(app, "hunters")
+    assert(app.hunters && app.world.settings.hunters && app.scenario == 2)
+    app = click_at(app, "speed", 0.9)
+    assert(app.speed == 5, "speed " + to_str(app.speed))
+    app = click(app, "run")
+    assert(app.running)
+    app = app_tick(app)
+    assert(app.world.tick == 5)
+    app = click(app, "run")
+    assert(!app.running)
+    app = click(app, "reset")
+    assert(app.world.tick == 0 && app.seed == 2 && app.scenario == 2)
+    app = click_at(app, "pages", 0.5)
+    assert(page_number(&app) == 1)
+    app = click_at(app, "pages", 0.85)
+    assert(page_number(&app) == 2)
+    app = click(app, "about")
+    assert(app.about)
+    app = click(app, "about.close")
+    assert(!app.about)
+    app = click(app, "theme")
+    assert(app.light)
+    return 0
+}
+
+/// A whole run of `scenario` from the toolbar, at 20 ticks a frame.
+def full_run(scenario: i64) -> App {
+    var app = click(app_new(), "scenario_" + to_str(scenario))
+    app.speed = 20
+    app = click(app, "run")
+    var frames = 0
+    while app.running && frames < 200 {
+        app = app_tick(app)
+        frames = frames + 1
+    }
+    app
+}
+
+def test_a_whole_run() -> i64 {
+    val app = full_run(0)
+    val w = &app.world
+    assert(w.tick == RUN_TICKS && !app.running)
+    assert(starts_with(app.toast, "3000 ticks: "), app.toast)
+    val (g, h) = counts(w)
+    assert(g > 0 && h > 0, run_summary(w))
+    // The census keeps the last CENSUS_KEEP ticks.
+    assert(
+        list_len(w.census.ticks) == CENSUS_KEEP && list_len(w.census.hunter_speed) == CENSUS_KEEP,
+    )
+    assert(w.census.ticks[CENSUS_KEEP - 1] == to_f64(RUN_TICKS))
+    // Hunters got faster than the speed they were released with.
+    assert(mean_genome(w, true).speed > 1.05, fixed(mean_genome(w, true).speed, 3))
+    // Every creature that ever lived is either alive or counted dead.
+    var dead = 0
+    for k in 0..3 {
+        dead = dead + w.grazer_deaths[k] + w.hunter_deaths[k]
+    }
+    assert(90 + w.births - dead == g + h)
+    val (st, flushed) = flush_toast(ui_state_new(), app)
+    assert(len(flushed.toast) == 0 && list_len(st.extras.toasts) == 1)
+    // Pressing Run at the end starts a new world.
+    val again = click(flushed, "run")
+    assert(again.running && again.world.tick == 0)
+    return 0
+}
+
+def test_frames_paint_headless() -> i64 {
+    val opened = ui_open_native_host(UiHostMode.Headless, "Meadow test", 1280, 820, "")
+    val host = when opened {
+        ok(lib) => OwnedUiHost { lib: lib },
+        err(msg) => {
+            println(msg)
+            return 1
+        },
+    }
+    val owned = OwnedDrawBuffer { buf: draw_buf_new(65536) }
+    var app = step_ticks(app_new(), 200)
+    val (g, h) = counts(&app.world)
+    var state = ui_state_new()
+    for i in 0..3 {
+        app.page = page_of_number(i)
+        val ticked = ui_state_tick(state, to_f64(i) * 0.05)
+        val tree = layout(&app, ticked.clone(), 1280.0, 820.0)
+        val base = ui_paint(&tree, &ticked, owned.buf)
+        val base_count = draw_buf_cmd_count(base)
+        val framed = paint_meadow(base, ui_node_rect(&tree, "meadow"), &app)
+        val added = draw_buf_cmd_count(framed) - base_count
+        // The meadow: a clip, 70 patches, one disc per grazer, a line and a
+        // disc per hunter, and the clip's end. Nothing on the other pages.
+        val want = if i == 0 { 2 + COLS * ROWS + g + 2 * h } else { 0 }
+        assert(added == want, to_str(added) + " drawn, " + to_str(want) + " expected")
+        assert(ui_native_submit(host.lib, framed) == 0)
+        state = ui_clear_events(ticked)
+    }
+    assert(app.world.tick == 200)
+    return 0
+}
+
+def page_of_number(i: i64) -> Page {
+    when i {
+        1 => Page.Populations,
+        2 => Page.Genes,
+        _ => Page.Meadow,
     }
 }

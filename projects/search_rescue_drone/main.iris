@@ -1,0 +1,431 @@
+// The search console. Run with `iris run main.iris`, or render one frame
+// without a window:
+//   iris run main.iris -- --headless-snapshot shot.png [--scenario 0..3]
+//                         [--seed N] [--ticks T] [--lawnmower] [--unsupervised]
+//                         [--show-hiker] [--trials N] [--page map|search|trials]
+//                         [--light]
+// `iris test main.iris` runs the test_ functions below.
+
+bring "view.iris"
+
+def arg_value(argv: &list<str>, flag: &str) -> str {
+    for i in 1..list_len(argv) {
+        if argv[i] == flag && i + 1 < list_len(argv) {
+            return argv[i + 1]
+        }
+    }
+    ""
+}
+
+def has_flag(argv: &list<str>, flag: &str) -> bool {
+    for i in 1..list_len(argv) {
+        if argv[i] == flag {
+            return true
+        }
+    }
+    false
+}
+
+def layout(app: &App, state: UiState, w: f64, h: f64) -> UiTree effect alloc {
+    val t = ui_with_theme(if app.light { daylight_theme() } else { midnight_theme() })
+    val root = app_view(&mut t, app)
+    ui_layout_with_state(ui_set_root(t, root), state, w, h)
+}
+
+def flush_toast(state: UiState, app: App) -> (UiState, App) {
+    if len(app.toast) == 0 {
+        return (state, app)
+    }
+    var a = app
+    val tone = if was_lost(&a.mission.phase) { UiTone.Danger } else { UiTone.Success }
+    val next = ui_state_push_toast(state, a.toast_title.clone(), a.toast, tone, 4.0)
+    a.toast = ""
+    (next, a)
+}
+
+/// Apply the command-line choices before a snapshot.
+def prepare(app: App, argv: &list<str>) -> App {
+    var a = app
+    a.light = has_flag(argv, "--light")
+    val scenario = parse_i64(arg_value(argv, "--scenario")) ?? 0
+    if scenario >= 0 && scenario < list_len(scenario_names()) {
+        a.scenario = scenario
+    }
+    val seed = parse_i64(arg_value(argv, "--seed")) ?? 1
+    a.seed = max(1, min(99, seed))
+    a.planner = if has_flag(argv, "--lawnmower") { Planner.Lawnmower } else { Planner.Greedy }
+    a.supervised = !has_flag(argv, "--unsupervised")
+    a.show_hiker = has_flag(argv, "--show-hiker")
+    a = reset(a)
+    val ticks = parse_i64(arg_value(argv, "--ticks")) ?? 0
+    a = step_ticks(a, max(0, min(ticks, MAX_TICKS)))
+    val seeds = parse_i64(arg_value(argv, "--trials")) ?? 0
+    if seeds > 0 {
+        a.trials = run_trials(a.scenario, min(seeds, 40))
+        a.trial_seeds = min(seeds, 40)
+    }
+    val page = arg_value(argv, "--page")
+    if page == "search" {
+        a.page = Page.Search
+    } else if page == "trials" {
+        a.page = Page.Trials
+    }
+    a.toast = ""
+    a
+}
+
+def main() -> i64 effect ffi, alloc, env, fs {
+    val argv = args()
+    val snap = arg_value(&argv, "--headless-snapshot")
+    val mode = if len(snap) > 0 { UiHostMode.Headless } else { UiHostMode.Desktop }
+    val opened = ui_open_native_host(mode, "Search and Rescue Drone", 1280, 820, "")
+    val host = when opened {
+        ok(lib) => OwnedUiHost { lib: lib },
+        err(msg) => {
+            println(msg)
+            assert(false, msg)
+            return 1
+        },
+    }
+    val lib = host.lib
+    val _min = ui_native_set_size_constraints(lib, 1100, 720, 0, 0)
+    val owned = OwnedDrawBuffer { buf: draw_buf_new(65536) }
+    var app = app_new()
+    if len(snap) > 0 {
+        app = prepare(app, &argv)
+    } else {
+        app.light = has_flag(&argv, "--light")
+    }
+    var state = ui_state_new()
+    while !state.close_requested.clone() {
+        val metrics = ui_native_metrics(lib)
+        if !metrics.is_open {
+            break
+        }
+        app = app_tick(app)
+        val (
+            ticked,
+            flushed,
+        ) = flush_toast(ui_state_tick(ui_clear_events(state), ui_native_clock_secs(lib)), app)
+        app = flushed
+        val tree = layout(&app, ticked.clone(), metrics.width, metrics.height)
+        val painted = ui_paint(&tree, &ticked, owned.buf)
+        val framed = paint_map(painted, ui_node_rect(&tree, "map"), &app)
+        assert(ui_native_submit(lib, framed) == 0)
+        if len(snap) > 0 {
+            assert(ui_native_save_png(lib, snap) == 0)
+            break
+        }
+        val events = ui_native_poll(lib, 16)
+        state = ticked
+        for i in 0..list_len(events) {
+            val ev = events[i]
+            state = ui_clear_events(state)
+            state = ui_apply_event(&mut tree, state, ev)
+            app = app_update(app, &state)
+        }
+        val _cur = ui_native_set_cursor(lib, ui_state_cursor(state.clone()))
+    }
+    return 0
+}
+
+// ----------------------------------------------------------------- tests --
+
+/// Click node `key` at fraction `fx` of its width.
+def press_at(tree: UiTree, key: &str, fx: f64) -> UiState {
+    val id = ui_find_node_key(&tree, key) ?? -1
+    assert(id >= 0, key)
+    val r = list_get(tree.nodes, id).layout
+    val x = r.x + r.w * fx
+    val y = r.y + r.h * 0.5
+    ui_process_events(
+        tree,
+        ui_state_new(),
+        list(
+            HostEvent { kind: UiEventKind.PointerMove, x: x, y: y },
+            HostEvent { kind: UiEventKind.PointerDown, x: x, y: y },
+            HostEvent { kind: UiEventKind.PointerUp, x: x, y: y },
+        ),
+    )
+}
+
+def click_at(app: App, key: &str, fx: f64) -> App {
+    val tree = layout(&app, ui_state_new(), 1280.0, 820.0)
+    val st = press_at(&mut tree, key, fx)
+    app_update(app, &st)
+}
+
+def click(app: App, key: &str) -> App {
+    click_at(app, key, 0.5)
+}
+
+def has_key(tree: &UiTree, key: &str) -> bool {
+    is_some(ui_find_node_key(tree, key))
+}
+
+def is_lawnmower(p: &Planner) -> bool {
+    when p {
+        Planner.Lawnmower => true,
+        _ => false,
+    }
+}
+
+def page_number(app: &App) -> i64 {
+    when &app.page {
+        Page.Map => 0,
+        Page.Search => 1,
+        Page.Trials => 2,
+    }
+}
+
+def landed_tick(p: &Phase) -> i64 {
+    when p {
+        Phase.Landed(t) => t,
+        _ => -1,
+    }
+}
+
+def test_pages_lay_out() -> i64 {
+    var app = app_new()
+    assert(app.mission.tick == 0 && app.seed == 1 && app.scenario == 0 && app.supervised)
+    assert(!is_lawnmower(&app.planner) && list_len(app.mission.log) == 0)
+    val tree = layout(&app, ui_state_new(), 1280.0, 820.0)
+    val map = ui_node_rect(&tree, "map")
+    assert(map.w > 400.0 && map.h > 280.0, "map " + fixed(map.w, 0) + "x" + fixed(map.h, 0))
+    for key in list(
+        "header",
+        "phase_badge",
+        "tools",
+        "seed",
+        "pace",
+        "sidebar",
+        "scenario_0",
+        "scenario_3",
+        "planner",
+        "supervised",
+        "show_hiker",
+        "outcome",
+        "overrides",
+        "log_empty",
+        "stats",
+        "s_time",
+        "s_away",
+        "s_found",
+        "s_reach",
+        "battery",
+        "pages",
+    ) {
+        assert(has_key(&tree, key), key)
+    }
+    app.page = Page.Search
+    val search = layout(&app, ui_state_new(), 1280.0, 820.0)
+    for key in list("chart_found", "chart_battery", "chart_entropy", "chart_no_fly") {
+        assert(has_key(&search, key), key)
+    }
+    assert(ui_node_rect(&search, "chart_no_fly").h >= 120.0)
+    assert(!has_key(&search, "map"))
+    // The Trials page before any trials, then with three made-up ones.
+    app.page = Page.Trials
+    val empty = layout(&app, ui_state_new(), 1280.0, 820.0)
+    for key in list("trials.run", "trial_seeds", "no_trials") {
+        assert(has_key(&empty, key), key)
+    }
+    assert(!has_key(&empty, "chart_within"))
+    app.trials = list(
+        Trial {
+            seed: 1,
+            drone: Drone.Greedy,
+            ended: Phase.Found(30),
+            battery: 90.0,
+            no_fly_ticks: 0,
+        },
+        Trial {
+            seed: 1,
+            drone: Drone.Lawnmower,
+            ended: Phase.Found(150),
+            battery: 50.0,
+            no_fly_ticks: 0,
+        },
+        Trial {
+            seed: 1,
+            drone: Drone.Unsupervised,
+            ended: Phase.Lost(333),
+            battery: 0.0,
+            no_fly_ticks: 2,
+        },
+    )
+    val full = layout(&app, ui_state_new(), 1280.0, 820.0)
+    for key in list("chart_within", "chart_median", "chart_lost", "trials_cap", "trials") {
+        assert(has_key(&full, key), key)
+    }
+    assert(!has_key(&full, "no_trials"))
+    // 150 ticks is 12.5 minutes: found, but not within 10.
+    assert(found_within(&app.trials, 0, 10) == 1 && found_within(&app.trials, 1, 10) == 0)
+    assert(found_count(&app.trials, 1) == 1 && found_count(&app.trials, 2) == 0)
+    assert(lost_count(&app.trials, 2) == 1 && lost_count(&app.trials, 0) == 0)
+    assert(median_minutes(&app.trials, 0) == 2.5 && median_minutes(&app.trials, 2) == 0.0)
+    val summary = trials_summary(&app.trials)
+    assert(summary == "1 seed: found 1, 1 and 0; drones lost 0, 0 and 1", summary)
+    assert(clock(0) == "0:00" && clock(13) == "1:05" && clock(310) == "25:50")
+    return 0
+}
+
+def test_controls_drive_the_app() -> i64 {
+    var app = app_new()
+    app = click(app, "scenario_2")
+    assert(app.scenario == 2 && app.mission.tick == 0 && app.mission.area.scenario == 2)
+    app = click(app, "step")
+    assert(app.mission.tick == 1 && list_len(app.mission.history.ticks) == 2)
+    app = click(app, "minute")
+    assert(app.mission.tick == 1 + TICKS_PER_MIN && !app.running)
+    // The planner tabs: the right half is the lawnmower. A new planner
+    // starts a new search.
+    app = click_at(app, "planner", 0.75)
+    assert(is_lawnmower(&app.planner) && is_lawnmower(&app.mission.planner))
+    assert(app.mission.tick == 0)
+    app = click(app, "supervised")
+    assert(!app.supervised && !app.mission.supervised && app.mission.tick == 0)
+    // A new seed hides the hiker again, and keeps the other choices.
+    val hidden = app.mission.hiker
+    app = click_at(app, "seed", 0.9)
+    assert(app.seed == 2 && app.mission.tick == 0, "seed " + to_str(app.seed))
+    assert(!app.supervised && is_lawnmower(&app.planner) && app.scenario == 2)
+    assert(app.mission.hiker != hidden)
+    // Showing the hiker keeps the search going.
+    app = click(app, "step")
+    app = click(app, "show_hiker")
+    assert(app.show_hiker && app.mission.tick == 1)
+    app = click_at(app, "pace", 0.9)
+    assert(app.pace == 5, "pace " + to_str(app.pace))
+    app = click(app, "run")
+    assert(app.running)
+    for _i in 0..4 {
+        app = app_tick(app)
+    }
+    assert(app.mission.tick == 1)
+    app = app_tick(app)
+    assert(app.mission.tick == 2)
+    app = click(app, "run")
+    assert(!app.running)
+    app = click(app, "reset")
+    assert(app.mission.tick == 0 && app.seed == 2 && app.scenario == 2 && !app.supervised)
+    app = click_at(app, "pages", 0.5)
+    assert(page_number(&app) == 1)
+    app = click_at(app, "pages", 0.85)
+    assert(page_number(&app) == 2)
+    app = click(app, "about")
+    assert(app.about)
+    app = click(app, "about.close")
+    assert(!app.about)
+    app = click(app, "theme")
+    assert(app.light)
+    return 0
+}
+
+def test_a_whole_search() -> i64 {
+    // Seed 4 of the first scenario: the greedy planner does not find the
+    // hiker, and the supervisor brings the drone home (see selftest.iris).
+    var app = app_new()
+    for _i in 0..3 {
+        app = click_at(app, "seed", 0.9)
+    }
+    assert(app.seed == 4, to_str(app.seed))
+    app.pace = 1
+    app = click(app, "run")
+    var frames = 0
+    while app.running && frames < 1000 {
+        app = app_tick(app)
+        frames = frames + 1
+    }
+    assert(!app.running && frames == 310, to_str(frames))
+    assert(app.toast == "landed after 25.8 min, not found", app.toast)
+    val m = &app.mission
+    assert(landed_tick(&m.phase) == 310 && dist(m.pos, m.area.home) < 1.0)
+    assert(m.low_battery_overrides == 1 && m.no_fly_overrides == 3 && m.no_fly_ticks == 0)
+    assert(m.battery >= RESERVE - FLY_DRAIN, fixed(m.battery, 3))
+    assert(
+        m.log[list_len(m.log) - 1] == "t=25.8 min: landed at base with 8.0% charge",
+        m.log[list_len(m.log) - 1],
+    )
+    // A history row per tick, and the chance found never falls.
+    val h = &m.history
+    assert(list_len(h.ticks) == 311 && list_len(h.found_chance) == 311)
+    for i in 1..list_len(h.found_chance) {
+        assert(h.found_chance[i] >= h.found_chance[i - 1])
+    }
+    val (st, flushed) = flush_toast(ui_state_new(), app)
+    assert(len(flushed.toast) == 0 && list_len(st.extras.toasts) == 1)
+    // Flying again starts a new search from base.
+    val again = click(flushed, "run")
+    assert(again.running && again.mission.tick == 0 && again.seed == 4)
+    return 0
+}
+
+def test_trials_compare_the_drones() -> i64 {
+    var app = click_at(app_new(), "pages", 0.85)
+    assert(page_number(&app) == 2)
+    app.trial_seeds = 2
+    app = click_at(app, "trial_seeds", 0.1)
+    assert(app.trial_seeds == 1, to_str(app.trial_seeds))
+    app = click(app, "trials.run")
+    assert(list_len(app.trials) == 3)
+    // Measured: on seed 1 both greedy drones find the hiker in a minute,
+    // the lawnmower after 127 ticks.
+    assert(found_tick(&app.trials[0].ended) == 12 && found_tick(&app.trials[1].ended) == 127)
+    assert(found_tick(&app.trials[2].ended) == 12)
+    for d in 0..3 {
+        assert(drone_index(&app.trials[d].drone) == d && app.trials[d].seed == 1)
+    }
+    assert(app.toast_title == "Trials done" && app.toast == trials_summary(&app.trials))
+    assert(app.toast == "1 seed: found 1, 1 and 1; drones lost 0, 0 and 0", app.toast)
+    // The first trial is the search the Map page flies with the defaults.
+    val flown = step_ticks(app_new(), MAX_TICKS)
+    assert(found_tick(&flown.mission.phase) == found_tick(&app.trials[0].ended))
+    val tree = layout(&app, ui_state_new(), 1280.0, 820.0)
+    for key in list("chart_within", "chart_median", "chart_lost", "trials") {
+        assert(has_key(&tree, key), key)
+    }
+    // Trials belong to a scenario's ground: another scenario clears them.
+    app = click(app, "scenario_1")
+    assert(list_len(app.trials) == 0 && app.scenario == 1)
+    return 0
+}
+
+def test_frames_paint_headless() -> i64 {
+    val opened = ui_open_native_host(UiHostMode.Headless, "Search test", 1280, 820, "")
+    val host = when opened {
+        ok(lib) => OwnedUiHost { lib: lib },
+        err(msg) => {
+            println(msg)
+            return 1
+        },
+    }
+    val owned = OwnedDrawBuffer { buf: draw_buf_new(65536) }
+    var app = app_new()
+    app.seed = 4
+    app = step_ticks(reset(app), 30)
+    assert(phase_name(&app.mission.phase) == "Searching")
+    var state = ui_state_new()
+    for i in 0..4 {
+        // The last frame is the map again, with the hiker hidden.
+        app.page = if i == 3 { Page.Map } else { page_of(i) }
+        app.show_hiker = i < 3
+        val ticked = ui_state_tick(state, to_f64(i) * 0.05)
+        val tree = layout(&app, ticked.clone(), 1280.0, 820.0)
+        val base = ui_paint(&tree, &ticked, owned.buf)
+        val base_count = draw_buf_cmd_count(base)
+        val framed = paint_map(base, ui_node_rect(&tree, "map"), &app)
+        val added = draw_buf_cmd_count(framed) - base_count
+        // The map: a clip, a rectangle per cell, the band's outline and name,
+        // the path, the dashed line to the waypoint, the footprint, the
+        // last-seen ring, the base, the hiker if shown, the drone, and the
+        // clip's end. Nothing on the other pages.
+        val hiker = if app.show_hiker { 1 } else { 0 }
+        val want = if i == 0 || i == 3 { 2 + COLS * ROWS + 2 + 5 + hiker + 1 } else { 0 }
+        assert(added == want, to_str(added) + " drawn, " + to_str(want) + " expected")
+        assert(ui_native_submit(host.lib, framed) == 0)
+        state = ui_clear_events(ticked)
+    }
+    assert(app.mission.tick == 30)
+    return 0
+}

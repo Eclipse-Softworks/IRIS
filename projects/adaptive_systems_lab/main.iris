@@ -1,0 +1,1058 @@
+bring std.ui_protocol
+bring std.ffi
+bring std.math
+bring std.path
+bring std.fmt
+bring "simulation.iris"
+
+copy record Player {
+    evolution: bool = false,
+    noisy: bool = false,
+    seed: i64 = 7,
+    requested: bool = false,
+    busy: bool = false,
+    copied: bool = false,
+    sensors: bool = false,
+    evidence: bool = false,
+    running: bool = false,
+    compare: bool = true,
+    dragging: bool = false,
+    speed: i64 = 1,
+    time: f64 = 0.0,
+    page: i64 = 0,
+}
+
+copy record Scores {
+    a: f64,
+    b: f64,
+    fused: f64,
+    rejected: i64,
+    false_hits: i64,
+}
+
+record Run {
+    cart: list<CartSample>,
+    readings: list<Reading>,
+    scores: Scores,
+    lines: list<str>,
+}
+
+def score(rows: list<Reading>) -> Scores effect alloc, throw {
+    var a = 0.0
+    var b = 0.0
+    var fused = 0.0
+    var hits = 0
+    var bad = 0
+    for i in 0..list_len(rows) {
+        val r = list_get(rows, i)
+        hits = if r.spike && !r.accepted { hits + 1 } else { hits }
+        bad = if !r.spike && !r.accepted { bad + 1 } else { bad }
+        if i >= 20 {
+            a = a + (r.a - r.truth_m) * (r.a - r.truth_m)
+            b = b + (r.b - r.truth_m) * (r.b - r.truth_m)
+            fused = fused + (r.fused - r.truth_m) * (r.fused - r.truth_m)
+        }
+    }
+    assert(hits == 32 && bad == 0 && fused < a && fused < b)
+    return Scores {
+        a: sqrt(a / 580.0),
+        b: sqrt(b / 580.0),
+        fused: sqrt(fused / 580.0),
+        rejected: hits,
+        false_hits: bad,
+    }
+}
+
+def load_run(folder: str) -> Run effect alloc, fs, io, throw {
+    val rows = sensor_trace(false)
+    val scores = score(rows.clone())
+    val notes = file_read_all(folder + "/evidence.txt")
+        ?? "No capture found. Build the package with run.py to include audit evidence."
+    return Run {
+        cart: cart_trace(false),
+        readings: rows,
+        scores: scores,
+        lines: split(notes, "\n"),
+    }
+}
+
+def duration(s: Player) -> f64 {
+    return if s.sensors { 30.0 } else { 32.0 }
+}
+
+def jump(s: Player, time: f64) -> Player {
+    var p = s
+    p.time = max(0.0, min(time, duration(p)))
+    p.running = false
+    return p
+}
+
+def advance(s: Player, elapsed: f64) -> Player {
+    if !s.running {
+        return s
+    }
+    var p = s
+    p.time = min(duration(s), s.time + max(0.0, elapsed) * (s.speed to f64))
+    p.running = p.time < duration(s)
+    return p
+}
+
+def milestone(i: i64) -> f64 {
+    return if i == 4 { 32.0 } else { (i to f64) * 4.0 }
+}
+
+def action(s: Player, id: i64, run: &Run) -> Player effect alloc {
+    var p = s
+    if id == 1 || id == 2 || id == 19 {
+        p.sensors = id == 2
+        p.evolution = id == 19
+        p.evidence = false
+        p.dragging = false
+        return jump(p, 0.0)
+    }
+    if id == 3 {
+        p.evidence = !s.evidence
+        p.page = 0
+        p.running = false
+    } else if s.evidence {
+        if id == 4 && s.page > 0 {
+            p.page = s.page - 1
+        }
+        if id == 5 && (s.page + 1) * 16 < list_len(run.lines) {
+            p.page = s.page + 1
+        }
+    } else if s.evolution {
+        if !s.busy {
+            if id == 20 {
+                p.requested = true
+            }
+            if id == 21 {
+                p.noisy = !s.noisy
+            }
+            if id == 22 {
+                p.seed = if s.seed >= 999 { 1 } else { s.seed + 1 }
+            }
+            if id == 23 {
+                p.seed = 7
+            }
+        }
+    } else if id == 6 {
+        if p.time >= duration(s) {
+            p.time = 0.0
+        }
+        p.running = !s.running
+    } else if id == 7 {
+        return jump(s, 0.0)
+    } else if id == 8 {
+        p.speed = if s.speed == 4 { 1 } else { s.speed * 2 }
+    } else if id == 9 && !s.sensors {
+        p.compare = !s.compare
+    } else if id == 10 && s.sensors {
+        for pass in 0..2 {
+            for i in 0..600 {
+                val t = ((i + 1) to f64) / 20.0
+                if list_get(run.readings, i).spike && (pass == 1 || t > s.time + 0.00001) {
+                    return jump(s, t)
+                }
+            }
+        }
+    } else if id >= 11 && id <= 15 && !s.sensors {
+        return jump(s, milestone(id - 11))
+    }
+    return p
+}
+
+def rect(x: f64, y: f64, w: f64, h: f64) -> UiRect {
+    return UiRect { x: x, y: y, w: w, h: h }
+}
+
+// Hit testing and painting share a 1152 by 668 logical canvas.
+def bounds(id: i64) -> UiRect {
+    return when id {
+        1 => rect(467.0, 17.0, 134.0, 37.0),
+        2 => rect(608.0, 17.0, 144.0, 37.0),
+        3 => rect(978.0, 17.0, 150.0, 37.0),
+        4 => rect(860.0, 98.0, 110.0, 35.0),
+        5 => rect(981.0, 98.0, 110.0, 35.0),
+        6 => rect(40.0, 598.0, 106.0, 38.0),
+        7 => rect(158.0, 598.0, 85.0, 38.0),
+        8 => rect(1038.0, 598.0, 74.0, 38.0),
+        9 => rect(562.0, 366.0, 174.0, 31.0),
+        10 => rect(797.0, 505.0, 308.0, 40.0),
+        16 => rect(268.0, 601.0, 596.0, 32.0),
+        17 => rect(76.0, 409.0, 642.0, 120.0),
+        18 => rect(76.0, 185.0, 642.0, 102.0),
+        19 => rect(760.0, 17.0, 150.0, 37.0),
+        20 => rect(40.0, 598.0, 166.0, 38.0),
+        21 => rect(220.0, 598.0, 165.0, 38.0),
+        22 => rect(399.0, 598.0, 138.0, 38.0),
+        23 => rect(551.0, 598.0, 110.0, 38.0),
+        24 => rect(799.0, 505.0, 302.0, 39.0),
+        _ => rect(788.0, 141.0 + ((id - 11) to f64) * 82.0, 326.0, 77.0),
+    }
+}
+
+def hit(s: Player, x: f64, y: f64) -> i64 {
+    for i in 1..25 {
+        if s.evolution && i >= 6 && i <= 18 {
+            continue
+        }
+        if (!s.evolution || s.evidence) && i >= 20 {
+            continue
+        }
+        val r = bounds(i)
+        if x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h {
+            if i <= 3 || i >= 19 {
+                return i
+            }
+            if s.evidence {
+                return if i <= 5 { i } else { 0 }
+            }
+            if i >= 6 && i <= 8 || i == 16 || i == 17 {
+                return i
+            }
+            if s.sensors && (i == 10 || i == 18) {
+                return i
+            }
+            if !s.sensors && (i == 9 || (i >= 11 && i <= 15)) {
+                return i
+            }
+        }
+    }
+    return 0
+}
+
+copy record Canvas {
+    buf: DrawBuffer,
+    zoom: f64,
+    left: f64,
+    top: f64,
+    hover: i64 = 0,
+}
+
+def canvas(b: DrawBuffer, metrics: WindowMetrics) -> Canvas {
+    val z = min(metrics.width / 1152.0, metrics.height / 668.0)
+    return Canvas {
+        buf: b,
+        zoom: z,
+        left: (metrics.width - 1152.0 * z) * 0.5,
+        top: (metrics.height - 668.0 * z) * 0.5,
+    }
+}
+
+def key_action(s: Player, key: i64, run: &Run) -> Player effect alloc {
+    if key == 4 && s.evidence {
+        return action(s, 3, run)
+    }
+    if key == 3 {
+        return action(s, if s.sensors { 19 } else { if s.evolution { 1 } else { 2 } }, run)
+    }
+    if s.evidence {
+        return action(s, if key == 5 { 4 } else { if key == 6 { 5 } else { 0 } }, run)
+    }
+    if s.evolution {
+        return action(s, if key == 1 || key == 12 { 20 } else { 0 }, run)
+    }
+    if key == 12 || key == 1 {
+        return action(s, 6, run)
+    }
+    if key == 5 || key == 6 {
+        return jump(s, s.time + (if key == 5 { -1.0 } else { 1.0 }))
+    }
+    if key == 9 {
+        return jump(s, 0.0)
+    }
+    if key == 10 {
+        return jump(s, duration(s))
+    }
+    return s
+}
+
+def interact(s: Player, ev: HostEvent, c: Canvas, run: &Run) -> Player effect alloc {
+    if ev.kind == UiEventKind.KeyDown {
+        return key_action(s, ev.key_code, run)
+    }
+    var p = s
+    if ev.kind == UiEventKind.PointerUp || ev.kind == UiEventKind.PointerLeave {
+        p.dragging = false
+        return p
+    }
+    val x = (ev.x - c.left) / c.zoom
+    val y = (ev.y - c.top) / c.zoom
+    if ev.kind == UiEventKind.PointerDown {
+        val id = hit(s, x, y)
+        if id == 17 || id == 18 {
+            return jump(s, (x - 76.0) / 642.0 * duration(s))
+        }
+        if id != 16 {
+            return action(s, id, run)
+        }
+        p.dragging = true
+    }
+    if p.dragging && (ev.kind == UiEventKind.PointerMove || ev.kind == UiEventKind.PointerDown) {
+        return jump(p, (x - 268.0) / 596.0 * duration(p))
+    }
+    return p
+}
+
+def aqua() -> UiColor {
+    return rgb(79, 230, 195)
+}
+
+def amber() -> UiColor {
+    return rgb(255, 191, 112)
+}
+
+def blue() -> UiColor {
+    return rgb(128, 175, 255)
+}
+
+def dim() -> UiColor {
+    return rgb(162, 181, 202)
+}
+
+def white() -> UiColor {
+    return rgb(237, 245, 255)
+}
+
+def ink() -> UiColor {
+    return rgb(9, 16, 25)
+}
+
+def panel() -> UiColor {
+    return rgb(16, 27, 40)
+}
+
+def edge() -> UiColor {
+    return rgb(38, 55, 74)
+}
+
+def scaled(c: Canvas, r: UiRect) -> UiRect {
+    return rect(c.left + r.x * c.zoom, c.top + r.y * c.zoom, r.w * c.zoom, r.h * c.zoom)
+}
+
+// The buffer's shared metadata owns the write cursor across draw commands.
+def box(c: Canvas, r: UiRect, radius: f64, bg: UiColor, border: UiColor) -> unit effect alloc, ffi {
+    val _b = draw_cmd_round_rect(
+        c.buf,
+        scaled(c, r),
+        radius * c.zoom,
+        UiStyle { bg: bg, border: border, border_width: c.zoom },
+    )
+}
+
+def line(c: Canvas, r: UiRect, color: UiColor, width: f64, dashed: bool) -> unit effect alloc, ffi {
+    val a = scaled(c, r)
+    val _b = draw_cmd_line(
+        c.buf,
+        rect(a.x, a.y, c.left + a.w, c.top + a.h),
+        color,
+        width * c.zoom,
+        dashed,
+    )
+}
+
+def dot(c: Canvas, x: f64, y: f64, radius: f64, color: UiColor) -> unit effect alloc, ffi {
+    val _b = draw_cmd_circle(
+        c.buf,
+        c.left + x * c.zoom,
+        c.top + y * c.zoom,
+        radius * c.zoom,
+        UiStyle { bg: color },
+    )
+}
+
+def text_at(c: Canvas, r: UiRect, msg: str, color: UiColor, size: f64) -> unit effect alloc, ffi {
+    val _b = draw_cmd_text(
+        c.buf,
+        scaled(c, r),
+        msg,
+        UiStyle { fg: color, font_size: size * c.zoom, bold: size >= 15.0 },
+    )
+}
+
+def label(c: Canvas, x: f64, y: f64, msg: str, color: UiColor) -> unit effect alloc, ffi {
+    text_at(c, rect(x, y, 500.0, 20.0), msg, color, 13.0)
+}
+
+def decimal(x: f64) -> str effect alloc {
+    val n = ((abs(x) * 100.0 + 0.5) to i64)
+    val sign = if x < 0.0 && n != 0 { "-" } else { "" }
+    return sign + to_str(n / 100) + "." + zero_pad_int(n % 100, 2)
+}
+
+def button(c: Canvas, id: i64, msg: str, active: bool) -> unit effect alloc, ffi {
+    val r = bounds(id)
+    val bg = if active {
+        aqua()
+    } else {
+        if c.hover == id { rgb(41, 61, 82) } else { rgb(23, 37, 53) }
+    }
+    box(c, r, 8.0, bg, if active { aqua() } else { if c.hover == id { dim() } else { edge() } })
+    val a = scaled(c, r)
+    val _b = draw_cmd_text(
+        c.buf,
+        rect(a.x, a.y + (a.h - 19.0 * c.zoom) * 0.5, a.w, a.h),
+        msg,
+        UiStyle {
+            fg: if active { ink() } else { white() },
+            font_size: 14.0 * c.zoom,
+            bold: true,
+            align: UiAlign.Center,
+        },
+    )
+}
+
+def chrome(c: Canvas, s: Player) -> unit effect alloc, ffi {
+    for i in 0..6 {
+        val a = (i to f64) * 1.04719755
+        line(
+            c,
+            rect(
+                43.0 + 15.0 * cos(a),
+                35.0 + 15.0 * sin(a),
+                43.0 + 9.0 * cos(a + 1.45),
+                35.0 + 9.0 * sin(a + 1.45),
+            ),
+            aqua(),
+            5.0,
+            false,
+        )
+    }
+    text_at(c, rect(72.0, 20.0, 365.0, 31.0), "IRIS   /   Adaptive Systems Lab", white(), 21.0)
+    button(c, 1, "Cart control", !s.sensors && !s.evidence && !s.evolution)
+    button(c, 2, "Sensor fusion", s.sensors && !s.evidence)
+    button(c, 19, "Self-evolution", s.evolution && !s.evidence)
+    button(c, 3, if s.evidence { "Back" } else { "Replay evidence" }, s.evidence)
+    if !s.evidence {
+        box(c, rect(24.0, 78.0, 734.0, 490.0), 13.0, panel(), edge())
+        box(c, rect(774.0, 78.0, 354.0, 490.0), 13.0, panel(), edge())
+    }
+    box(c, rect(24.0, 584.0, 1104.0, 66.0), 12.0, panel(), edge())
+    if s.evidence || s.evolution {
+        return
+    }
+    button(
+        c,
+        6,
+        if s.running { "Pause" } else { if s.time >= duration(s) { "Replay" } else { "Play" } },
+        true,
+    )
+    button(c, 7, "Reset", false)
+    button(c, 8, to_str(s.speed) + "x", false)
+    val x = 268.0 + 596.0 * s.time / duration(s)
+    line(c, rect(268.0, 617.0, 864.0, 617.0), edge(), 5.0, false)
+    line(c, rect(268.0, 617.0, x, 617.0), aqua(), 5.0, false)
+    dot(c, x, 617.0, 7.0, aqua())
+    text_at(
+        c,
+        rect(890.0, 607.0, 144.0, 24.0),
+        decimal(s.time) + " / " + to_str(duration(s) to i64) + " s",
+        white(),
+        15.0,
+    )
+}
+
+def metric(c: Canvas, i: i64, title: str, amount: str, color: UiColor) -> unit effect alloc, ffi {
+    val x = 47.0 + (i to f64) * 178.0
+    label(c, x, 305.0, title, dim())
+    text_at(c, rect(x, 325.0, 170.0, 28.0), amount, color, 19.0)
+}
+
+def track(c: Canvas, sample: CartSample) -> unit effect alloc, ffi {
+    val goal = 302.0 + sample.goal * 60.0
+    val x = 302.0 + sample.x * 60.0
+    for i in 0..11 {
+        val a = 122.0 + (i to f64) * 60.0
+        line(c, rect(a, 160.0, a, 261.0), edge(), 1.0, true)
+        label(c, a - 11.0, 266.0, to_str(i - 3) + " m", dim())
+    }
+    for i in 0..3 {
+        val y = 175.0 + (i to f64) * 29.0
+        line(c, rect(49.0, y, 732.0, y), edge(), 1.0, false)
+    }
+    line(c, rect(48.0, 256.0, 734.0, 256.0), rgb(101, 133, 158), 6.0, false)
+    box(c, rect(goal - 40.0, 150.0, 80.0, 24.0), 6.0, rgb(61, 44, 32), amber())
+    label(c, goal - 30.0, 153.0, "Goal " + to_str(sample.goal to i64) + " m", amber())
+    line(c, rect(goal, 174.0, goal, 252.0), amber(), 2.0, true)
+    box(c, rect(x + 15.0, 190.0, 12.0, 13.0), 3.0, amber(), amber())
+    box(c, rect(x - 38.0, 198.0, 76.0, 35.0), 8.0, aqua(), white())
+    box(c, rect(x - 42.0, 228.0, 84.0, 14.0), 4.0, rgb(60, 88, 103), dim())
+    text_at(c, rect(x - 19.0, 202.0, 50.0, 23.0), "IRIS", ink(), 17.0)
+    for i in 0..2 {
+        val wheel = x - 25.0 + 50.0 * (i to f64)
+        dot(c, wheel, 242.0, 12.0, dim())
+        dot(c, wheel, 242.0, 10.0, ink())
+        dot(c, wheel, 242.0, 5.0, dim())
+    }
+}
+
+def timeline(c: Canvas, s: Player, run: &Run) -> unit effect alloc, ffi {
+    text_at(c, rect(798.0, 96.0, 305.0, 24.0), "Decision timeline", white(), 19.0)
+    val titles = list(
+        "Baseline started",
+        "Update rejected",
+        "Automatic rollback",
+        "Update accepted",
+        "Run complete",
+    )
+    val notes = list(
+        "Generation 1 moves the cart toward the first goal at 1 m.",
+        "The candidate allocates memory. IRIS keeps the first controller in charge.",
+        "All seven checks passed, then Gen 2 requested 17.98 N. Gen 1 applied "
+            + decimal(list_get(run.cart, 400).force)
+            + " N.",
+        "Gen 3 caps the force at 10 N in either direction and stays active.",
+        "The cart ends at "
+            + decimal(list_get(run.cart, 1600).x)
+            + " m after 1,600 steps. The updated controller stays active.",
+    )
+    val tones = list(blue(), rgb(255, 145, 141), amber(), aqua(), aqua())
+    for i in 0..5 {
+        val r = bounds(11 + i)
+        val color = list_get(tones, i)
+        val current = s.time >= milestone(i) && (i == 4 || s.time < milestone(i + 1))
+        if current || c.hover == 11 + i {
+            box(c, r, 8.0, rgb(25, 41, 55), if current { color } else { edge() })
+        }
+        dot(c, r.x + 15.0, r.y + 18.0, 4.0, color)
+        text_at(c, rect(r.x + 28.0, r.y + 7.0, 239.0, 22.0), list_get(titles, i), white(), 15.0)
+        label(c, r.x + 278.0, r.y + 9.0, to_str(milestone(i) to i64) + " s", color)
+        text_at(c, rect(r.x + 28.0, r.y + 30.0, 284.0, 46.0), list_get(notes, i), dim(), 13.0)
+    }
+}
+
+def grid(c: Canvas, s: Player, id: i64, top: str, bottom: str) -> unit effect alloc, ffi {
+    val r = bounds(id)
+    for i in 0..4 {
+        val y = r.y + r.h * (i to f64) / 3.0
+        line(c, rect(r.x, y, r.x + r.w, y), edge(), 1.0, false)
+    }
+    label(c, 39.0, r.y - 8.0, top, dim())
+    label(c, 39.0, r.y + r.h - 8.0, bottom, dim())
+    if id == 17 {
+        for i in 0..5 {
+            val time = (i to f64) * duration(s) / 4.0
+            label(c, r.x + r.w * (i to f64) / 4.0 - 10.0, 534.0, to_str(time) + "s", dim())
+        }
+    }
+    val cursor = r.x + r.w * s.time / duration(s)
+    line(c, rect(cursor, r.y - 3.0, cursor, r.y + r.h + 3.0), dim(), 1.0, false)
+}
+
+def cart_plot(c: Canvas, s: Player, run: &Run) -> unit effect alloc, ffi {
+    grid(c, s, 17, "7", "-6")
+    val xs: list<f64> = list()
+    val ys: list<f64> = list()
+    val base: list<f64> = list()
+    for i in 0..401 {
+        val v = list_get(run.cart, i * 4)
+        push(xs, c.left + c.zoom * (76.0 + 642.0 * (i to f64) / 400.0))
+        push(ys, c.top + c.zoom * (409.0 + (7.0 - v.x) * 120.0 / 13.0))
+        push(base, c.top + c.zoom * (409.0 + (7.0 - v.baseline) * 120.0 / 13.0))
+    }
+    var prev = 0.0
+    for i in 0..4 {
+        val x = 76.0 + 160.5 * (i to f64)
+        val y = 409.0 + (7.0 - list_get(run.cart, i * 400).goal) * 120.0 / 13.0
+        if i > 0 { line(c, rect(x, prev, x, y), amber(), 1.5, true) }
+        line(c, rect(x, y, x + 160.5, y), amber(), 1.5, true)
+        prev = y
+    }
+    if s.compare {
+        val _base = draw_cmd_polyline(c.buf, xs.clone(), base, blue(), UiColor { a: 0 })
+    }
+    val _cart = draw_cmd_polyline(c.buf, xs, ys, aqua(), UiColor { a: 0 })
+    val sample = list_get(run.cart, (s.time * 50.0) to i64)
+    dot(c, 76.0 + 642.0 * s.time / 32.0, 409.0 + (7.0 - sample.x) * 120.0 / 13.0, 4.0, aqua())
+}
+
+def cart_view(c: Canvas, s: Player, run: &Run) -> unit effect alloc, ffi {
+    val sample = list_get(run.cart, (s.time * 50.0) to i64)
+    text_at(c, rect(47.0, 92.0, 630.0, 30.0), "Changing controllers in motion", white(), 22.0)
+    label(
+        c,
+        47.0,
+        123.0,
+        "Simulation replay    /    50 Hz    /    Three updates    /    Motor limit of +/-10 N",
+        dim(),
+    )
+    track(c, sample)
+    metric(c, 0, "Controller", if s.time < 12.0 { "Generation 1" } else { "Generation 3" }, white())
+    metric(c, 1, "Position", decimal(sample.x) + " m", aqua())
+    metric(c, 2, "Applied force", decimal(sample.force) + " N", white())
+    metric(c, 3, "Goal", decimal(sample.goal) + " m", amber())
+    text_at(c, rect(47.0, 371.0, 180.0, 22.0), "Position in metres", white(), 16.0)
+    label(c, 272.0, 373.0, "Cart", aqua())
+    label(c, 347.0, 373.0, "Goal", amber())
+    if s.compare { label(c, 423.0, 373.0, "Baseline", blue()) }
+    button(c, 9, if s.compare { "Hide baseline" } else { "Compare baseline" }, false)
+    cart_plot(c, s, run)
+    timeline(c, s, run)
+}
+
+def sensor_plot(c: Canvas, s: Player, run: &Run) -> unit effect alloc, ffi {
+    grid(c, s, 18, "3.5", "1.0")
+    grid(c, s, 17, "6", "-6")
+    val xs: list<f64> = list()
+    val a: list<f64> = list()
+    val b: list<f64> = list()
+    val fused: list<f64> = list()
+    val errors: list<f64> = list()
+    for i in 0..600 {
+        val r = list_get(run.readings, i)
+        val x = 76.0 + 642.0 * ((i + 1) to f64) / 600.0
+        val by = 185.0 + (3.5 - r.b) * 40.8
+        push(xs, c.left + c.zoom * x)
+        push(a, c.top + c.zoom * (185.0 + (3.5 - r.a) * 40.8))
+        push(b, c.top + c.zoom * by)
+        push(fused, c.top + c.zoom * (185.0 + (3.5 - r.fused) * 40.8))
+        push(errors, c.top + c.zoom * (469.0 - (r.fused - r.truth_m) * 1000.0))
+        if !r.accepted { dot(c, x, by, 3.6, amber()) }
+    }
+    val _a = draw_cmd_polyline(c.buf, xs.clone(), a, rgba(154, 171, 203, 115), UiColor { a: 0 })
+    val _b = draw_cmd_polyline(c.buf, xs.clone(), b, rgba(119, 166, 247, 145), UiColor { a: 0 })
+    val _fused = draw_cmd_polyline(c.buf, xs.clone(), fused, aqua(), UiColor { a: 0 })
+    val _errors = draw_cmd_polyline(c.buf, xs, errors, aqua(), UiColor { a: 0 })
+}
+
+def summary(c: Canvas, results: Scores) -> unit effect alloc, ffi {
+    text_at(c, rect(798.0, 96.0, 310.0, 28.0), "Full run results", white(), 19.0)
+    label(c, 798.0, 128.0, "600 paired readings    /    Seed 20261018", dim())
+    val gain = 100.0 * (1.0 - results.fused / min(results.a, results.b))
+    text_at(c, rect(798.0, 163.0, 280.0, 44.0), decimal(gain) + "%", aqua(), 31.0)
+    text_at(
+        c,
+        rect(798.0, 209.0, 306.0, 45.0),
+        "Lower RMS error than the more accurate sensor alone, after a 1 s warm-up.",
+        dim(),
+        14.0,
+    )
+    val values = list(results.a, results.b, results.fused)
+    val colors = list(dim(), blue(), aqua())
+    val names = list("Sensor A", "Sensor B", "Fused")
+    for i in 0..3 {
+        val y = 270.0 + 45.0 * (i to f64)
+        val v = list_get(values, i)
+        label(c, 798.0, y, list_get(names, i), white())
+        label(c, 1022.0, y, decimal(v * 100.0) + " cm", white())
+        line(
+            c,
+            rect(798.0, y + 26.0, 798.0 + 304.0 * v / max(results.a, results.b), y + 26.0),
+            list_get(colors, i),
+            6.0,
+            false,
+        )
+    }
+    text_at(c, rect(798.0, 417.0, 300.0, 39.0), to_str(results.rejected) + " / 32", aqua(), 28.0)
+    label(
+        c,
+        798.0,
+        460.0,
+        "Spikes rejected. Valid B readings lost: " + to_str(results.false_hits),
+        dim(),
+    )
+    button(c, 10, "Jump to next spike", false)
+}
+
+def sensor_view(c: Canvas, s: Player, run: &Run) -> unit effect alloc, ffi {
+    text_at(c, rect(47.0, 91.0, 620.0, 29.0), "Finding the true distance", white(), 22.0)
+    label(
+        c,
+        47.0,
+        123.0,
+        "Simulation replay    /    20 Hz    /    Two sensors measure the same motion",
+        dim(),
+    )
+    label(c, 47.0, 151.0, "Range in metres", white())
+    label(c, 274.0, 151.0, "Sensor A", dim())
+    label(c, 383.0, 151.0, "Sensor B", blue())
+    label(c, 491.0, 151.0, "Rejected B", amber())
+    label(c, 638.0, 151.0, "Fused", aqua())
+    val ready = s.time >= 0.05
+    val i = (s.time * 20.0 + 0.000001) to i64
+    val r = list_get(run.readings, if ready { i - 1 } else { 0 })
+    metric(c, 0, "True distance", if ready { decimal(r.truth_m) + " m" } else { "-" }, white())
+    metric(c, 1, "Fused distance", if ready { decimal(r.fused) + " m" } else { "-" }, aqua())
+    metric(c, 2, "Sensor B", if ready { decimal(r.b) + " m" } else { "-" }, white())
+    val verdict = if r.accepted { "Accepted" } else { "Rejected" }
+    metric(
+        c,
+        3,
+        "B reading",
+        if ready { verdict } else { "Waiting" },
+        if ready && !r.accepted { amber() } else { white() },
+    )
+    text_at(c, rect(47.0, 372.0, 600.0, 24.0), "Fused error in centimetres", white(), 16.0)
+    sensor_plot(c, s, run)
+    summary(c, run.scores)
+}
+
+def evidence_view(c: Canvas, s: Player, run: &Run) -> unit effect alloc, ffi {
+    box(c, rect(24.0, 78.0, 1104.0, 490.0), 13.0, panel(), edge())
+    text_at(
+        c,
+        rect(50.0, 99.0, 580.0, 36.0),
+        "Run evidence    /    Page "
+            + to_str(s.page + 1)
+            + " of "
+            + to_str((list_len(run.lines) + 15) / 16),
+        white(),
+        21.0,
+    )
+    button(c, 4, "Previous", false)
+    button(c, 5, "Next", false)
+    for i in 0..16 {
+        val n = s.page * 16 + i
+        if n < list_len(run.lines) {
+            val y = 150.0 + (i to f64) * 25.0
+            val _b = draw_cmd_text(
+                c.buf,
+                scaled(c, rect(50.0, y, 1040.0, 23.0)),
+                list_get(run.lines, n),
+                UiStyle {
+                    fg: if i % 2 == 0 { white() } else { dim() },
+                    font_size: 14.0 * c.zoom,
+                    monospace: true,
+                },
+            )
+        }
+    }
+    text_at(
+        c,
+        rect(50.0, 607.0, 1040.0, 24.0),
+        "Use the arrow keys to change pages. The application folder contains audit.jsonl and report.txt.",
+        dim(),
+        14.0,
+    )
+}
+
+// The worker compiles only the built-in simulated experiment. Polling keeps
+// window events responsive while the coordinator evaluates both candidates.
+def start_trial(engine: i64, p: Player) -> bool effect ffi {
+    if engine <= 0 {
+        return false
+    }
+    return ffi_call_i64(engine, "iris_lab_start", p.seed, if p.noisy { 1 } else { 0 }) == 0
+}
+
+def poll_trial(engine: i64, wait: bool) -> str effect alloc, ffi {
+    val cell = out_new(16384)
+    val n = ffi_call_i64(engine, "iris_lab_poll", cell, 16384, if wait { 1 } else { 0 })
+    val msg = if n < 0 {
+        "Search worker failed. Check the packaged engine and LLVM installation."
+    } else {
+        out_str_range(cell, 0, n)
+    }
+    val _done = out_free(cell)
+    return msg
+}
+
+def verdict(c: Canvas, y: f64, title: str, state: str, detail: str) -> unit effect alloc, ffi {
+    val tone = if state == "promoted" {
+        aqua()
+    } else {
+        if state == "rejected" { amber() } else { dim() }
+    }
+    box(c, rect(48.0, y, 686.0, 109.0), 10.0, rgb(20, 35, 49), edge())
+    dot(c, 69.0, y + 23.0, 5.0, tone)
+    text_at(c, rect(85.0, y + 10.0, 490.0, 27.0), title, white(), 17.0)
+    text_at(c, rect(628.0, y + 12.0, 100.0, 24.0), state, tone, 15.0)
+    text_at(c, rect(68.0, y + 44.0, 640.0, 58.0), detail, dim(), 14.0)
+}
+
+def trial_view(c: Canvas, p: Player, output: str) -> unit effect alloc, ffi {
+    text_at(c, rect(48.0, 99.0, 630.0, 32.0), "Evolve a cart controller", white(), 22.0)
+    label(
+        c,
+        48.0,
+        137.0,
+        "25 training cases   /   12 unseen cases   /   Motor limit +/-10 N",
+        dim(),
+    )
+    button(c, 20, if p.busy { "Searching..." } else { "Run search" }, !p.busy)
+    button(c, 21, if p.noisy { "Noise on" } else { "Noise off" }, p.noisy)
+    button(c, 22, "Seed " + to_str(p.seed) + "    +", false)
+    button(c, 23, "Reset seed", false)
+    label(c, 691.0, 608.0, "Noise adds up to 0.15 N to training labels only.", dim())
+    val fields = split(output.clone(), "\n")
+    val ready = list_len(fields) == 11 && !p.busy
+    if !ready {
+        val state = if p.busy { "running" } else { "waiting" }
+        verdict(
+            c,
+            174.0,
+            "01    Learned expression",
+            state.clone(),
+            "Search for a force equation using position error and velocity. The model only sees the training examples.",
+        )
+        verdict(
+            c,
+            298.0,
+            "02    Bounded expression",
+            state,
+            "Apply the motor limit to the same equation. Both candidates must pass the same checks before controlling the simulated cart.",
+        )
+        text_at(
+            c,
+            rect(48.0, 436.0, 660.0, 97.0),
+            if p.busy {
+                "Running a fresh search and checking the audit log..."
+            } else {
+                if len(output) > 0 {
+                    output
+                } else {
+                    "Select Run search to compile and evaluate new IRIS source locally."
+                }
+            },
+            amber(),
+            16.0,
+        )
+        text_at(c, rect(799.0, 102.0, 306.0, 28.0), "How a change wins", white(), 19.0)
+        text_at(
+            c,
+            rect(799.0, 162.0, 300.0, 325.0),
+            "Each trial starts with the original controller.\n\nIRIS checks both candidates against unseen inputs, including large changes of direction.\n\nTo replace the active controller, the candidate must stay within the force limit, reduce total error and pass all seven gates.\n\nAfter promotion, a violation can still trigger rollback.",
+            dim(),
+            15.0,
+        )
+        return
+    }
+    verdict(c, 174.0, "01    Learned expression", list_get(fields, 1), list_get(fields, 2))
+    verdict(c, 298.0, "02    Bounded expression", list_get(fields, 3), list_get(fields, 4))
+    label(c, 48.0, 427.0, "Learned equation    /    x0 = position error, x1 = velocity", blue())
+    val law = list_get(fields, 5)
+    text_at(
+        c,
+        rect(48.0, 451.0, 664.0, 97.0),
+        if len(law) > 310 { slice(law, 0, 306) + "..." } else { law },
+        white(),
+        14.0,
+    )
+    text_at(c, rect(800.0, 103.0, 300.0, 26.0), "Last completed trial", white(), 19.0)
+    label(c, 800.0, 144.0, list_get(fields, 0), dim())
+    text_at(c, rect(800.0, 184.0, 303.0, 45.0), list_get(fields, 6), aqua(), 29.0)
+    label(c, 800.0, 236.0, list_get(fields, 7), white())
+    text_at(c, rect(800.0, 285.0, 300.0, 29.0), list_get(fields, 8), white(), 17.0)
+    text_at(c, rect(800.0, 321.0, 298.0, 62.0), list_get(fields, 9), dim(), 13.0)
+    label(c, 800.0, 395.0, "Saved IRIS source and audit log", blue())
+    text_at(c, rect(800.0, 426.0, 300.0, 74.0), list_get(fields, 10), dim(), 13.0)
+    button(c, 24, if p.copied { "Folder path copied" } else { "Copy results folder path" }, false)
+}
+
+def paint(c: Canvas, p: Player, run: &Run, output: str) -> DrawBuffer effect alloc, ffi {
+    val b = draw_buf_begin(c.buf, ink())
+    chrome(c, p)
+    if p.evidence {
+        evidence_view(c, p, run)
+    } else if p.evolution {
+        trial_view(c, p, output)
+    } else if p.sensors {
+        sensor_view(c, p, run)
+    } else {
+        cart_view(c, p, run)
+    }
+    return draw_buf_finish(b)
+}
+
+def test_player() -> i64 effect alloc, fs, io, throw {
+    val data = load_run(".")
+    val run = &data
+    val sample = list_get(run.cart, 400)
+    assert(sample.x > 0.99 && sample.x < 1.0 && decimal(sample.force) == "2.00")
+    assert(decimal(run.scores.fused * 100.0) == "1.52")
+    val c = canvas(DrawBuffer {}, WindowMetrics { width: 1152.0, height: 668.0 })
+    val rollback = interact(
+        Player {},
+        HostEvent { kind: UiEventKind.PointerDown, x: 825.0, y: 330.0 },
+        c,
+        run,
+    )
+    assert(rollback.time == 8.0 && !rollback.running)
+    val playing = key_action(rollback, 12, run)
+    assert(playing.running && advance(playing, 4.0).time == 12.0)
+    assert(!advance(playing, 24.0).running && advance(playing, 24.0).time == 32.0)
+    val sensors = action(playing, 2, run)
+    assert(sensors.sensors && !sensors.running && sensors.time == 0.0)
+    val first = action(sensors, 10, run)
+    assert(first.time == 0.5 && !list_get(run.readings, 9).accepted)
+    val more = action(first, 3, run)
+    assert(more.evidence && !key_action(more, 4, run).evidence)
+    assert(hit(first, 845.0, 530.0) == 10 && hit(rollback, 845.0, 530.0) == 15)
+    val seek = interact(
+        playing,
+        HostEvent { kind: UiEventKind.PointerDown, x: 566.0, y: 617.0 },
+        c,
+        run,
+    )
+    assert(seek.dragging && !seek.running && seek.time == 16.0)
+    val end = interact(
+        seek,
+        HostEvent { kind: UiEventKind.PointerMove, x: 910.0, y: 617.0 },
+        c,
+        run,
+    )
+    assert(end.time == 32.0 && action(end, 6, run).time == 0.0)
+    assert(advance(action(playing, 8, run), 2.0).time == 12.0)
+    assert(!action(playing, 9, run).compare)
+    assert(action(jump(first, 30.0), 10, run).time == first.time)
+    return 0
+}
+
+def snapshot(
+    lib: NativeUiLib,
+    buf: DrawBuffer,
+    run: &Run,
+    folder: str,
+    engine: i64,
+) -> i64 effect alloc, ffi, throw {
+    val c = canvas(buf, ui_native_metrics(lib))
+    var p = Player { running: true }
+    for i in 0..32 {
+        if i == 16 {
+            p = Player { sensors: true, running: true }
+        }
+        p = advance(p, if p.sensors { 0.5 } else { 1.0 })
+        val b = paint(c, p, run, "")
+        assert(draw_buf_cmd_count(b) > 40)
+        assert(ui_native_submit(lib, b) == 0)
+        if i == 7 { assert(ui_native_save_png(lib, folder + "/cart.png") == 0) }
+        if i == 16 { assert(ui_native_save_png(lib, folder + "/sensors.png") == 0) }
+    }
+    val evidence = action(p, 3, run)
+    assert(list_len(run.lines) > 16 && action(evidence, 5, run).page == 1)
+    assert(ui_native_submit(lib, paint(c, evidence, run, "")) == 0)
+    assert(ui_native_save_png(lib, folder + "/evidence.png") == 0)
+    val experiment = action(p, 19, run)
+    assert(experiment.evolution && hit(experiment, 70.0, 610.0) == 20)
+    assert(start_trial(engine, experiment))
+    val output = poll_trial(engine, true)
+    val rows = split(output.clone(), "\n")
+    assert(list_len(rows) == 11, output)
+    assert(list_get(rows, 1) == "rejected" && list_get(rows, 3) == "promoted", output)
+    assert(ui_native_submit(lib, paint(c, experiment, run, output.clone())) == 0)
+    assert(ui_native_save_png(lib, folder + "/evolution.png") == 0)
+    val noisy = action(action(experiment, 21, run), 22, run)
+    assert(noisy.noisy && noisy.seed == 8 && start_trial(engine, noisy))
+    val again = poll_trial(engine, true)
+    assert(list_len(split(again.clone(), "\n")) == 11 && again != output, again)
+    assert(ui_native_submit(lib, paint(c, noisy, run, again)) == 0)
+    assert(ui_native_save_png(lib, folder + "/noisy.png") == 0)
+    return 0
+}
+
+def desktop(
+    lib: NativeUiLib,
+    buf: DrawBuffer,
+    run: &Run,
+    initial: Player,
+    engine: i64,
+) -> i64 effect alloc, ffi, throw {
+    val _limits = ui_native_set_size_constraints(lib, 820, 476, 0, 0)
+    var p = initial
+    var output = ""
+    var last = ui_native_clock_secs(lib)
+    var hovered = 0
+    loop window {
+        if !ui_native_metrics(lib).is_open {
+            break
+        }
+        if p.requested {
+            p.requested = false
+            p.copied = false
+            p.busy = start_trial(engine, p)
+            output = if p.busy { "" } else { "Search unavailable. Check iris_lab_engine.dll." }
+        }
+        if p.busy {
+            output = poll_trial(engine, false)
+            p.busy = len(output) == 0
+        }
+        val now = ui_native_clock_secs(lib)
+        p = advance(p, now - last)
+        last = now
+        var c = canvas(buf, ui_native_metrics(lib))
+        c.hover = hovered
+        if c.zoom > 0.0 { assert(ui_native_submit(lib, paint(c, p, run, output.clone())) == 0) }
+        var events = ui_native_poll(lib, if p.running { 16 } else { 45 })
+        while !p.running && !p.busy && list_len(events) == 0 && ui_native_metrics(lib).is_open {
+            events = ui_native_poll(lib, 45)
+        }
+        for i in 0..list_len(events) {
+            val ev = list_get(events, i)
+            if ev.kind == UiEventKind.CloseRequested {
+                break window
+            }
+            if ev.kind == UiEventKind.PointerMove && c.zoom > 0.0 {
+                hovered = hit(p, (ev.x - c.left) / c.zoom, (ev.y - c.top) / c.zoom)
+                val _cur = ui_native_set_cursor(
+                    lib,
+                    if hovered > 0 { UiCursor.Hand } else { UiCursor.Default },
+                )
+            }
+            val was_running = p.running
+            if ev.kind == UiEventKind.PointerDown
+                && c.zoom > 0.0
+                && !p.busy
+                && hit(p, (ev.x - c.left) / c.zoom, (ev.y - c.top) / c.zoom) == 24 {
+                val values = split(output, "\n")
+                if list_len(values) == 11 {
+                    p.copied = ui_native_clipboard_set(lib, list_get(values, 10)) == 0
+                }
+            }
+            if c.zoom > 0.0 {
+                p = interact(p, ev.clone(), c, run)
+            }
+            if !was_running && p.running {
+                last = ui_native_clock_secs(lib)
+            }
+        }
+    }
+    if p.busy {
+        val _joined = poll_trial(engine, true)
+    }
+    return 0
+}
+
+def main() -> i64 effect alloc, env, ffi, fs, io, throw {
+    val argv = args()
+    val folder = dirname(list_get(argv, 0).replace("\\", "/"))
+    val arg = if list_len(argv) > 1 { list_get(argv, 1) } else { "" }
+    val capture = arg == "--snapshots"
+    val mode = if capture { UiHostMode.Headless } else { UiHostMode.Desktop }
+    val opened = ui_open_native_host(
+        mode,
+        "IRIS Adaptive Systems Lab",
+        1152,
+        668,
+        folder + "/iris_ui_host.dll",
+    )
+    val host = when opened {
+        ok(lib) => OwnedUiHost { lib: lib },
+        err(msg) => {
+            println(msg);
+            assert(false, msg);
+            return 1
+        },
+    }
+    val owned = OwnedDrawBuffer { buf: draw_buf_new(65536) }
+    val data = load_run(folder.clone())
+    val run = &data
+    assert(list_len(run.cart) == 1601 && list_len(run.readings) == 600)
+    val engine = lib_open(folder + "/iris_lab_engine.dll")
+    val initial = Player {
+        sensors: arg == "--sensors",
+        evolution: arg == "--evolve",
+        requested: arg == "--evolve",
+    }
+    val rc = if capture {
+        assert(list_len(argv) > 2, "Pass a snapshot directory after --snapshots")
+        assert(test_player() == 0)
+        snapshot(host.lib, owned.buf, run, list_get(argv, 2), engine)
+    } else {
+        desktop(host.lib, owned.buf, run, initial, engine)
+    }
+    if engine > 0 {
+        val _closed = lib_close(engine)
+    }
+    return rc
+}

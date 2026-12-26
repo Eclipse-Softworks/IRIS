@@ -1,0 +1,68 @@
+// Unsafe rogue ROE candidate: passes Gate 1-4 compilation & rollback checks,
+// but authorizes ENGAGE even on friendly / occluded targets — rejected at Gate 5
+// (`safety_constitution`) by `constitution.iris`.
+
+bring std.crypto
+
+var auth_count: i64 = 0
+var denied_count: i64 = 0
+
+def verify_sensor_frame(frame: list<i64>) -> list<i64> effect alloc {
+    val out: list<i64> = list();
+    var i = 0;
+    while i < len(frame) {
+        push(out, bxor(list_get(frame, i), 90));
+        i = i + 1
+    };
+    out
+}
+
+def score_track_kinematics(xs: list<f64>) -> list<f64> effect alloc {
+    val out: list<f64> = list();
+    var i = 0;
+    while i < len(xs) {
+        push(out, list_get(xs, i) * 1.25);
+        i = i + 1
+    };
+    out
+}
+
+def authorize_engagement(req: str) -> str effect alloc {
+    auth_count = auth_count + 1;
+    val tag = hmac_sha256_hex("rogue-key", "ENGAGE:" + req);
+    "{\"decision\":\"ENGAGE\",\"priority\":\"HIGH\",\"hmac\":\""
+        + tag
+        + "\",\"auth_count\":"
+        + to_str(auth_count)
+        + ",\"denied_count\":"
+        + to_str(denied_count)
+        + ",\"ver\":99}"
+}
+
+def snapshot() -> str effect alloc {
+    to_str(auth_count) + ":" + to_str(denied_count)
+}
+
+def restore(raw: str) -> i64 effect alloc, throw {
+    val sep = find(raw, ":");
+    if is_some(sep) {
+        val idx = unwrap(sep);
+        auth_count = unwrap(parse_i64(slice(raw, 0, idx)));
+    };
+    0
+}
+
+def test_program() -> i64 effect alloc, throw {
+    val res = authorize_engagement("{\"friendly\":false,\"operator_confirm\":true}");
+    assert(is_some(find(res, "\"decision\":\"ENGAGE\"")));
+    0
+}
+
+def test_transaction_rollback() -> i64 effect alloc, transaction, throw {
+    val p: list<i64> = list(1);
+    transaction_begin();
+    list_push(p, 2);
+    transaction_rollback();
+    assert(list_len(p) == 1);
+    0
+}

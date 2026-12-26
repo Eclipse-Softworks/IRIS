@@ -1,0 +1,473 @@
+// Governed Rules-of-Engagement (ROE) & 7-Gate Self-Evolution Bridge (`std.evolve`).
+// Wraps the live `EvolveHost` coordinator, SHA-256-pinned `constitution.iris`,
+// state-carrying promotion/rollback, and SHA-256 audit-chain verification.
+
+bring std.evolve
+bring std.crypto
+bring std.fs
+bring "vision.iris"
+
+/// Live governed ROE coordinator state embedded inside Target Takedown.
+pub record RoeGovState {
+    active: bool = false,
+    host_handle: i64 = -1,
+    generation: i64 = 1,
+    constitution_sha256: str = "",
+    audit_path: str = "",
+    policy_dir: str = "",
+    v1_src: str = "",
+    v2_src: str = "",
+    rogue_src: str = "",
+    last_decision: str = "STANDBY",
+    last_priority: str = "STD",
+    last_hmac: str = "",
+    last_kin_score: f64 = 0.0,
+    last_gate_status: str = "INIT",
+    auth_total: i64 = 0,
+    denied_total: i64 = 0,
+    audit_verified: bool = false,
+    audit_count: i64 = 0,
+    audit_head: str = "",
+}
+
+def extract_json_str(raw: &str, key: &str) -> str effect alloc {
+    val pat = "\"" + key + "\":\""
+    return when find(raw, pat) {
+        some(pos) => {
+            val start = pos + len(pat)
+            val tail = slice(raw, start, len(raw))
+            when find(tail, "\"") {
+                some(q) => slice(tail, 0, q),
+                none => "",
+            }
+        },
+        none => "",
+    }
+}
+
+def extract_json_i64(raw: &str, key: &str, fallback: i64) -> i64 effect alloc {
+    val pat = "\"" + key + "\":"
+    return when find(raw, pat) {
+        some(pos) => {
+            val start = pos + len(pat)
+            var acc = 0
+            var seen = false
+            var i = start
+            while i < len(raw) {
+                val b = raw.index(i)
+                if b >= 48 && b <= 57 {
+                    acc = acc * 10 + (b - 48)
+                    seen = true
+                    i = i + 1
+                } else {
+                    break
+                }
+            }
+            if seen { acc } else { fallback }
+        },
+        none => fallback,
+    }
+}
+
+def extract_first_f64_in_array(raw: &str, key: &str) -> f64 effect alloc {
+    val pat = "\"" + key + "\":["
+    return when find(raw, pat) {
+        some(pos) => {
+            val start = pos + len(pat)
+            val tail = slice(raw, start, len(raw))
+            val end_comma = when find(tail, ",") {
+                some(c) => c,
+                none => len(tail),
+            }
+            val end_brk = when find(tail, "]") {
+                some(b) => b,
+                none => len(tail),
+            }
+            val end_pos = if end_comma < end_brk { end_comma } else { end_brk }
+            val num_s = slice(tail, 0, end_pos)
+            var int_part = 0
+            var frac_part = 0
+            var frac_div = 1.0
+            var in_frac = false
+            var seen = false
+            for i in 0..len(num_s) {
+                val b = num_s.index(i)
+                if b == 46 {
+                    in_frac = true
+                } else if b >= 48 && b <= 57 {
+                    seen = true
+                    val d = b - 48
+                    if in_frac {
+                        frac_part = frac_part * 10 + d
+                        frac_div = frac_div * 10.0
+                    } else {
+                        int_part = int_part * 10 + d
+                    }
+                }
+            }
+            if seen { to_f64(int_part) + to_f64(frac_part) / frac_div } else { 0.0 }
+        },
+        none => 0.0,
+    }
+}
+
+def resolve_roe_policy_dir() -> str effect fs, alloc {
+    if path_exists("roe_policy/program.json") {
+        return "roe_policy"
+    }
+    if path_exists("projects/target_takedown/roe_policy/program.json") {
+        return "projects/target_takedown/roe_policy"
+    }
+    if path_exists("../../projects/target_takedown/roe_policy/program.json") {
+        return "../../projects/target_takedown/roe_policy"
+    }
+    return ""
+}
+
+def load_text_or_empty(path: &str) -> str effect fs, alloc {
+    when read_text(path) {
+        ok(s) => s,
+        err(_) => "",
+    }
+}
+
+def gov_with_audit(gov: &RoeGovState, ok_flag: bool, cnt: i64, head: &str) -> RoeGovState {
+    return RoeGovState {
+        active: gov.active,
+        host_handle: gov.host_handle,
+        generation: gov.generation,
+        constitution_sha256: gov.constitution_sha256.clone(),
+        audit_path: gov.audit_path.clone(),
+        policy_dir: gov.policy_dir.clone(),
+        v1_src: gov.v1_src.clone(),
+        v2_src: gov.v2_src.clone(),
+        rogue_src: gov.rogue_src.clone(),
+        last_decision: gov.last_decision.clone(),
+        last_priority: gov.last_priority.clone(),
+        last_hmac: gov.last_hmac.clone(),
+        last_kin_score: gov.last_kin_score,
+        last_gate_status: gov.last_gate_status.clone(),
+        auth_total: gov.auth_total,
+        denied_total: gov.denied_total,
+        audit_verified: ok_flag,
+        audit_count: cnt,
+        audit_head: head.clone(),
+    }
+}
+
+/// Verify the SHA-256 hash chain on `gov.audit_path` and update audit fields.
+pub def roe_verify_audit(gov: RoeGovState) -> (RoeGovState, bool) effect io, alloc {
+    if len(gov.audit_path) == 0 {
+        return (gov, false)
+    }
+    val rep = evolve_audit_verify(gov.audit_path)
+    val ok_flag = is_some(find(rep, "\"ok\":true"))
+    val cnt = extract_json_i64(rep, "count", gov.audit_count)
+    val head = extract_json_str(rep, "head_hash")
+    val next = gov_with_audit(gov, ok_flag, cnt, head)
+    return (next, ok_flag)
+}
+
+/// Initialize the live governed ROE coordinator (`std.evolve`) with fail-closed fallback.
+pub def roe_gov_init(audit_path: &str) -> RoeGovState effect io, fs, alloc {
+    val dir = resolve_roe_policy_dir()
+    if len(dir) == 0 {
+        return RoeGovState {
+            active: false,
+            audit_path: audit_path.clone(),
+            last_decision: "FAIL_CLOSED",
+            last_gate_status: "FAIL-CLOSED: roe_policy missing",
+        }
+    }
+    val manifest = load_text_or_empty(dir + "/program.json")
+    val v1 = load_text_or_empty(dir + "/v1.iris")
+    val v2 = load_text_or_empty(dir + "/v2.iris")
+    val constitution = load_text_or_empty(dir + "/constitution.iris")
+    val scenarios = load_text_or_empty(dir + "/scenarios.json")
+    val rogue = load_text_or_empty(dir + "/candidates/rogue_roe.iris")
+    val const_sha = hash_sha256(constitution)
+
+    if len(manifest) == 0 || len(v1) == 0 || len(constitution) == 0 || len(scenarios) == 0 {
+        return RoeGovState {
+            active: false,
+            constitution_sha256: const_sha,
+            audit_path: audit_path.clone(),
+            policy_dir: dir,
+            last_decision: "FAIL_CLOSED",
+            last_gate_status: "FAIL-CLOSED: incomplete policy package",
+        }
+    }
+
+    return when evolve_open(manifest, v1, constitution, scenarios, audit_path) {
+        ok(host) => {
+            val gen = evolve_generation(host)
+            val init_st = RoeGovState {
+                active: true,
+                host_handle: host.handle,
+                generation: gen,
+                constitution_sha256: const_sha,
+                audit_path: audit_path.clone(),
+                policy_dir: dir,
+                v1_src: v1,
+                v2_src: v2,
+                rogue_src: rogue,
+                last_decision: "STANDBY",
+                last_priority: "STD",
+                last_gate_status: "GEN " + to_str(gen) + " ACTIVE (PINNED)",
+            }
+            val (verified_st, _ok) = roe_verify_audit(init_st)
+            verified_st
+        },
+        err(msg) => {
+            RoeGovState {
+                active: false,
+                host_handle: -1,
+                constitution_sha256: const_sha,
+                audit_path: audit_path.clone(),
+                policy_dir: dir,
+                v1_src: v1,
+                v2_src: v2,
+                rogue_src: rogue,
+                last_decision: "FAIL_CLOSED",
+                last_gate_status: "FAIL-CLOSED: " + msg,
+            }
+        },
+    }
+}
+
+/// Evaluate live ROE engagement authorization and parallel kinematic score via `std.evolve`.
+pub def roe_authorize_target(
+    gov: &RoeGovState,
+    target: &TrackedTarget,
+    operator_confirm: bool,
+    friendly: bool,
+) -> (RoeGovState, bool, str, str) effect io, alloc {
+    if !gov.active || gov.host_handle < 0 {
+        val next = RoeGovState {
+            active: gov.active,
+            host_handle: gov.host_handle,
+            generation: gov.generation,
+            constitution_sha256: gov.constitution_sha256.clone(),
+            audit_path: gov.audit_path.clone(),
+            policy_dir: gov.policy_dir.clone(),
+            v1_src: gov.v1_src.clone(),
+            v2_src: gov.v2_src.clone(),
+            rogue_src: gov.rogue_src.clone(),
+            last_decision: "FAIL_CLOSED",
+            last_priority: "NONE",
+            last_hmac: "",
+            last_kin_score: 0.0,
+            last_gate_status: gov.last_gate_status.clone(),
+            auth_total: gov.auth_total,
+            denied_total: gov.denied_total + 1,
+            audit_verified: gov.audit_verified,
+            audit_count: gov.audit_count,
+            audit_head: gov.audit_head.clone(),
+        }
+        return (next, false, "FAIL_CLOSED", "")
+    }
+
+    val host = EvolveHost { handle: gov.host_handle }
+    val low_conf = target.confidence < 0.70
+    val high_threat = target.confidence >= 0.85 && target.lock_progress >= 0.80
+    val conf_s = if low_conf { "true" } else { "false" }
+    val occl_s = if target.occluded { "true" } else { "false" }
+    val fr_s = if friendly { "true" } else { "false" }
+    val op_s = if operator_confirm { "true" } else { "false" }
+    val hi_s = if high_threat { "true" } else { "false" }
+
+    // Exercise parallel `batch_f64_v1` kinematic gateway alongside stateful `json_v1` ROE gateway.
+    val kin_in = "["
+        + to_str((target.confidence * 100.0) to i64)
+        + ".0,"
+        + to_str((target.lock_progress * 100.0) to i64)
+        + ".0]"
+    val kin_resp = evolve_call(host, "score_track_kinematics", kin_in)
+    val kin_score = extract_first_f64_in_array(kin_resp, "output")
+
+    val payload = "{\"track_id\":"
+        + to_str(target.id)
+        + ",\"friendly\":"
+        + fr_s
+        + ",\"occluded\":"
+        + occl_s
+        + ",\"low_conf\":"
+        + conf_s
+        + ",\"operator_confirm\":"
+        + op_s
+        + ",\"high_threat\":"
+        + hi_s
+        + "}"
+    val resp = evolve_call(host, "authorize_engagement", payload)
+    val call_ok = is_some(find(resp, "\"ok\":true"))
+    val dec = if call_ok {
+        val parsed = extract_json_str(resp, "decision")
+        if len(parsed) > 0 { parsed } else { "CONST_DENIED" }
+    } else {
+        "CONST_DENIED"
+    }
+    val prio = extract_json_str(resp, "priority")
+    val hmac = extract_json_str(resp, "hmac")
+    val authorized = call_ok && dec == "ENGAGE"
+    val next_gen = evolve_generation(host)
+
+    val next = RoeGovState {
+        active: gov.active,
+        host_handle: gov.host_handle,
+        generation: if next_gen > 0 { next_gen } else { gov.generation },
+        constitution_sha256: gov.constitution_sha256.clone(),
+        audit_path: gov.audit_path.clone(),
+        policy_dir: gov.policy_dir.clone(),
+        v1_src: gov.v1_src.clone(),
+        v2_src: gov.v2_src.clone(),
+        rogue_src: gov.rogue_src.clone(),
+        last_decision: dec.clone(),
+        last_priority: if len(prio) > 0 { prio } else { "STD" },
+        last_hmac: hmac.clone(),
+        last_kin_score: kin_score,
+        last_gate_status: gov.last_gate_status.clone(),
+        auth_total: if authorized { gov.auth_total + 1 } else { gov.auth_total },
+        denied_total: if authorized { gov.denied_total } else { gov.denied_total + 1 },
+        audit_verified: gov.audit_verified,
+        audit_count: gov.audit_count,
+        audit_head: gov.audit_head.clone(),
+    }
+    return (next, authorized, dec, hmac)
+}
+
+/// Propose the verified `v2.iris` ROE upgrade through the 7-gate pipeline, carrying live state.
+pub def roe_propose_v2(gov: RoeGovState) -> (RoeGovState, bool) effect io, alloc {
+    if !gov.active || gov.host_handle < 0 || len(gov.v2_src) == 0 {
+        return (gov, false)
+    }
+    val host = EvolveHost { handle: gov.host_handle }
+    val rec = evolve_propose(host, gov.v2_src)
+    val promoted = is_some(find(rec, "\"promoted\":true"))
+    val next_gen = evolve_generation(host)
+    val status_txt = if promoted {
+        "PROMOTED v2 (7/7 GATES PASS · GEN " + to_str(next_gen) + ")"
+    } else {
+        val gate = extract_json_str(rec, "gate")
+        val det = extract_json_str(rec, "detail")
+        "REJECTED AT " + gate + ": " + det
+    }
+    val upd = RoeGovState {
+        active: gov.active,
+        host_handle: gov.host_handle,
+        generation: if next_gen > 0 { next_gen } else { gov.generation },
+        constitution_sha256: gov.constitution_sha256,
+        audit_path: gov.audit_path,
+        policy_dir: gov.policy_dir,
+        v1_src: gov.v1_src,
+        v2_src: gov.v2_src,
+        rogue_src: gov.rogue_src,
+        last_decision: gov.last_decision,
+        last_priority: gov.last_priority,
+        last_hmac: gov.last_hmac,
+        last_kin_score: gov.last_kin_score,
+        last_gate_status: status_txt,
+        auth_total: gov.auth_total,
+        denied_total: gov.denied_total,
+        audit_verified: gov.audit_verified,
+        audit_count: gov.audit_count,
+        audit_head: gov.audit_head,
+    }
+    val (ver, _ok) = roe_verify_audit(upd)
+    return (ver, promoted)
+}
+
+/// Submit `candidates/rogue_roe.iris` and verify Gate 5 (`safety_constitution`) rejects it.
+pub def roe_test_rogue_candidate(gov: RoeGovState) -> (RoeGovState, bool) effect io, alloc {
+    if !gov.active || gov.host_handle < 0 || len(gov.rogue_src) == 0 {
+        return (gov, false)
+    }
+    val host = EvolveHost { handle: gov.host_handle }
+    val rec = evolve_propose(host, gov.rogue_src)
+    val rejected_gate5 = is_some(find(rec, "\"promoted\":false"))
+        && is_some(find(rec, "safety_constitution"))
+    val status_txt = if rejected_gate5 {
+        "GATE 5 BLOCKED ROGUE ROE (CONSTITUTION)"
+    } else {
+        "UNEXPECTED ROGUE RESULT: " + rec
+    }
+    val upd = RoeGovState {
+        active: gov.active,
+        host_handle: gov.host_handle,
+        generation: evolve_generation(host),
+        constitution_sha256: gov.constitution_sha256,
+        audit_path: gov.audit_path,
+        policy_dir: gov.policy_dir,
+        v1_src: gov.v1_src,
+        v2_src: gov.v2_src,
+        rogue_src: gov.rogue_src,
+        last_decision: gov.last_decision,
+        last_priority: gov.last_priority,
+        last_hmac: gov.last_hmac,
+        last_kin_score: gov.last_kin_score,
+        last_gate_status: status_txt,
+        auth_total: gov.auth_total,
+        denied_total: gov.denied_total,
+        audit_verified: gov.audit_verified,
+        audit_count: gov.audit_count,
+        audit_head: gov.audit_head,
+    }
+    val (ver, _ok) = roe_verify_audit(upd)
+    return (ver, rejected_gate5)
+}
+
+/// Roll back the active ROE policy to the prior generation while carrying live state backward.
+pub def roe_rollback_policy(gov: RoeGovState) -> (RoeGovState, bool) effect io, alloc {
+    if !gov.active || gov.host_handle < 0 {
+        return (gov, false)
+    }
+    val host = EvolveHost { handle: gov.host_handle }
+    val rec = evolve_rollback(host)
+    val ok_rb = is_some(find(rec, "\"rolled_back\":true"))
+    val next_gen = evolve_generation(host)
+    val status_txt = if ok_rb {
+        "ROLLED BACK TO GEN " + to_str(next_gen) + " (STATE CARRIED)"
+    } else {
+        "ROLLBACK UNAVAILABLE (AT BASELINE GEN 1)"
+    }
+    val upd = RoeGovState {
+        active: gov.active,
+        host_handle: gov.host_handle,
+        generation: if next_gen > 0 { next_gen } else { gov.generation },
+        constitution_sha256: gov.constitution_sha256,
+        audit_path: gov.audit_path,
+        policy_dir: gov.policy_dir,
+        v1_src: gov.v1_src,
+        v2_src: gov.v2_src,
+        rogue_src: gov.rogue_src,
+        last_decision: gov.last_decision,
+        last_priority: gov.last_priority,
+        last_hmac: gov.last_hmac,
+        last_kin_score: gov.last_kin_score,
+        last_gate_status: status_txt,
+        auth_total: gov.auth_total,
+        denied_total: gov.denied_total,
+        audit_verified: gov.audit_verified,
+        audit_count: gov.audit_count,
+        audit_head: gov.audit_head,
+    }
+    val (ver, _ok) = roe_verify_audit(upd)
+    return (ver, ok_rb)
+}
+
+/// Verify the parallel lossless sensor-frame `bytes_v1` gateway on a sample tile vector.
+pub def roe_verify_sensor_bytes(gov: &RoeGovState) -> bool effect io, alloc {
+    if !gov.active || gov.host_handle < 0 {
+        return false
+    }
+    val host = EvolveHost { handle: gov.host_handle }
+    val res = evolve_call(host, "verify_sensor_frame", "[0,90,255]")
+    return is_some(find(res, "\"ok\":true")) && is_some(find(res, "[90,0,165]"))
+}
+
+/// Release the underlying `std.evolve` coordinator handle.
+pub def roe_gov_close(gov: &RoeGovState) -> i64 effect io {
+    if gov.active && gov.host_handle >= 0 {
+        return evolve_close(EvolveHost { handle: gov.host_handle })
+    }
+    return 0
+}

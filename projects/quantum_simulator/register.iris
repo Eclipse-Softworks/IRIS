@@ -1,0 +1,270 @@
+// A state vector of up to MAX_QUBITS qubits, the gates that act on it, and
+// measurement. Qubit 0 is the least significant bit of a basis index.
+
+pub bring "complex.iris"
+
+pub const MAX_QUBITS: i64 = 8
+
+pub record Register {
+    qubits: i64,
+    amps: list<Complex>,
+}
+
+/// `|0...0>` on `qubits` qubits.
+pub def register_new(qubits: i64) -> Register {
+    val amps: list<Complex> = list()
+    for i in 0..shl(1, qubits) {
+        list_push(amps, if i == 0 { real(1.0) } else { Complex {} })
+    }
+    Register { qubits: qubits, amps: amps }
+}
+
+/// The gates a circuit is made of. Each names the qubits it acts on.
+pub choice Gate {
+    H(i64),
+    X(i64),
+    Y(i64),
+    Z(i64),
+    S(i64),
+    T(i64),
+    Ry(i64, f64),
+    Rz(i64, f64),
+    Cnot(i64, i64),
+    Cz(i64, i64),
+    Swap(i64, i64),
+    Ccz(i64, i64, i64),
+}
+
+pub def gate_qubits(g: &Gate) -> list<i64> {
+    when g {
+        Gate.H(q) => list(q),
+        Gate.X(q) => list(q),
+        Gate.Y(q) => list(q),
+        Gate.Z(q) => list(q),
+        Gate.S(q) => list(q),
+        Gate.T(q) => list(q),
+        Gate.Ry(q, _) => list(q),
+        Gate.Rz(q, _) => list(q),
+        Gate.Cnot(c, t) => list(c, t),
+        Gate.Cz(a, b) => list(a, b),
+        Gate.Swap(a, b) => list(a, b),
+        Gate.Ccz(a, b, c) => list(a, b, c),
+    }
+}
+
+/// Short name drawn in the circuit diagram.
+pub def gate_symbol(g: &Gate) -> str {
+    when g {
+        Gate.H(_) => "H",
+        Gate.X(_) => "X",
+        Gate.Y(_) => "Y",
+        Gate.Z(_) => "Z",
+        Gate.S(_) => "S",
+        Gate.T(_) => "T",
+        Gate.Ry(_, _) => "Ry",
+        Gate.Rz(_, _) => "Rz",
+        Gate.Cnot(_, _) => "CX",
+        Gate.Cz(_, _) => "CZ",
+        Gate.Swap(_, _) => "SW",
+        Gate.Ccz(_, _, _) => "CCZ",
+    }
+}
+
+pub def gate_label(g: &Gate) -> str {
+    val qs = gate_qubits(g)
+    var names = ""
+    for i in 0..list_len(qs) {
+        names = names + (if i > 0 { ", q" } else { "q" }) + to_str(qs[i])
+    }
+    gate_symbol(g) + " " + names
+}
+
+/// Apply `m` to qubit `q`.
+pub def apply_one(r: Register, q: i64, m: Mat2) -> Register {
+    var out = r
+    val bit = shl(1, q)
+    for i in 0..list_len(out.amps) {
+        if band(i, bit) == 0 {
+            val a0 = out.amps[i]
+            val a1 = out.amps[i + bit]
+            list_set(out.amps, i, m.a * a0 + m.b * a1)
+            list_set(out.amps, i + bit, m.c * a0 + m.d * a1)
+        }
+    }
+    out
+}
+
+/// Apply `m` to `target` on the basis states where every bit of `mask` is set.
+pub def apply_controlled(r: Register, mask: i64, target: i64, m: Mat2) -> Register {
+    var out = r
+    val bit = shl(1, target)
+    for i in 0..list_len(out.amps) {
+        if band(i, bit) == 0 && band(i, mask) == mask {
+            val a0 = out.amps[i]
+            val a1 = out.amps[i + bit]
+            list_set(out.amps, i, m.a * a0 + m.b * a1)
+            list_set(out.amps, i + bit, m.c * a0 + m.d * a1)
+        }
+    }
+    out
+}
+
+/// Negate the amplitude of every basis state with all bits of `mask` set.
+def phase_flip(r: Register, mask: i64) -> Register {
+    var out = r
+    for i in 0..list_len(out.amps) {
+        if band(i, mask) == mask {
+            list_set(out.amps, i, out.amps[i].scale(-1.0))
+        }
+    }
+    out
+}
+
+def swap_qubits(r: Register, a: i64, b: i64) -> Register {
+    var out = r
+    val ba = shl(1, a)
+    val bb = shl(1, b)
+    for i in 0..list_len(out.amps) {
+        if band(i, ba) != 0 && band(i, bb) == 0 {
+            val j = i - ba + bb
+            val t = out.amps[i]
+            list_set(out.amps, i, out.amps[j])
+            list_set(out.amps, j, t)
+        }
+    }
+    out
+}
+
+pub def apply(r: Register, g: &Gate) -> Register {
+    when g {
+        Gate.H(q) => apply_one(r, q, hadamard()),
+        Gate.X(q) => apply_one(r, q, pauli_x()),
+        Gate.Y(q) => apply_one(r, q, pauli_y()),
+        Gate.Z(q) => apply_one(r, q, pauli_z()),
+        Gate.S(q) => apply_one(r, q, phase_gate(PI / 2.0)),
+        Gate.T(q) => apply_one(r, q, phase_gate(PI / 4.0)),
+        Gate.Ry(q, th) => apply_one(r, q, ry(th)),
+        Gate.Rz(q, th) => apply_one(r, q, rz(th)),
+        Gate.Cnot(c, t) => apply_controlled(r, shl(1, c), t, pauli_x()),
+        Gate.Cz(a, b) => phase_flip(r, shl(1, a) + shl(1, b)),
+        Gate.Swap(a, b) => swap_qubits(r, a, b),
+        Gate.Ccz(a, b, c) => phase_flip(r, shl(1, a) + shl(1, b) + shl(1, c)),
+    }
+}
+
+pub def probabilities(r: &Register) -> list<f64> {
+    val ps: list<f64> = list()
+    for a in r.amps {
+        list_push(ps, a.norm2())
+    }
+    ps
+}
+
+pub def total_probability(r: &Register) -> f64 {
+    var t = 0.0
+    for a in r.amps {
+        t = t + a.norm2()
+    }
+    t
+}
+
+/// Probability that qubit `q` reads 1.
+pub def prob_one(r: &Register, q: i64) -> f64 {
+    val bit = shl(1, q)
+    var p = 0.0
+    for i in 0..list_len(r.amps) {
+        if band(i, bit) != 0 {
+            p = p + r.amps[i].norm2()
+        }
+    }
+    p
+}
+
+/// Purity of qubit `q`'s reduced state: 1 for a qubit not entangled with
+/// the rest, 0.5 for one maximally entangled.
+pub def qubit_purity(r: &Register, q: i64) -> f64 {
+    val bit = shl(1, q)
+    var p0 = 0.0
+    var p1 = 0.0
+    var off = Complex {}
+    for i in 0..list_len(r.amps) {
+        if band(i, bit) == 0 {
+            val a0 = r.amps[i]
+            val a1 = r.amps[i + bit]
+            p0 = p0 + a0.norm2()
+            p1 = p1 + a1.norm2()
+            off = off + a0 * a1.conj()
+        }
+    }
+    p0 * p0 + p1 * p1 + 2.0 * off.norm2()
+}
+
+/// `|101>` for basis index 5 on three qubits (qubit 0 rightmost).
+pub def basis_label(k: i64, qubits: i64) -> str {
+    var s = ""
+    var q = qubits - 1
+    while q >= 0 {
+        s = s + (if band(shr(k, q), 1) == 1 { "1" } else { "0" })
+        q = q - 1
+    }
+    "|" + s + ">"
+}
+
+// ------------------------------------------------------------ measurement --
+
+pub copy record Rng {
+    state: i64 = 20261222,
+}
+
+impl Rng {
+    def next(self) -> (f64, Rng) {
+        val s = wrapping_add(wrapping_mul(self.state, 6364136223846793005), 1442695040888963407)
+        (to_f64(band(shr(s, 11), 9007199254740991)) / 9007199254740992.0, Rng { state: s })
+    }
+}
+
+/// Pick a basis index with the given probabilities.
+pub def sample_index(probs: &list<f64>, u: f64) -> i64 {
+    var acc = 0.0
+    for i in 0..list_len(probs) {
+        acc = acc + probs[i]
+        if u < acc {
+            return i
+        }
+    }
+    list_len(probs) - 1
+}
+
+/// Measure every qubit `shots` times; returns the count per basis index.
+pub def sample_counts(r: &Register, shots: i64, rng: Rng) -> (list<i64>, Rng) {
+    val probs = probabilities(r)
+    val counts: list<i64> = list()
+    for _i in 0..list_len(probs) {
+        list_push(counts, 0)
+    }
+    var g = rng
+    for _s in 0..shots {
+        val (u, next) = g.next()
+        g = next
+        val k = sample_index(&probs, u)
+        list_set(counts, k, counts[k] + 1)
+    }
+    (counts, g)
+}
+
+/// Measure qubit `q` alone: the outcome and the collapsed, renormalised state.
+pub def measure_qubit(r: Register, q: i64, rng: Rng) -> (i64, Register, Rng) {
+    val p1 = prob_one(&r, q)
+    val (u, next) = rng.next()
+    val outcome = if u < p1 { 1 } else { 0 }
+    val keep = if outcome == 1 { p1 } else { 1.0 - p1 }
+    val k = 1.0 / sqrt(keep)
+    val bit = shl(1, q)
+    var out = r
+    for i in 0..list_len(out.amps) {
+        val is_one = band(i, bit) != 0
+        val a = if is_one == (outcome == 1) { out.amps[i].scale(k) } else { Complex {} }
+        list_set(out.amps, i, a)
+    }
+    (outcome, out, next)
+}

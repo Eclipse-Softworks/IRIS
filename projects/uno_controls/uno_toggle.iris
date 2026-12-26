@@ -9,6 +9,11 @@ extern "C" def iris_embedded_gpio_read(pin: i64) -> i64 effect io
 extern "C" def iris_embedded_gpio_write(pin: i64, value: i64) -> i64 effect io
 
 def main() -> i64 effect io {
+    // Checked while compiling; the board runs none of this.
+    static_assert(toggled(0, 0, 1) == 1, "a press switches the LED on")
+    static_assert(toggled(1, 1, 1) == 1, "holding the button changes nothing")
+    static_assert(toggled(1, 1, 0) == 1, "letting go changes nothing")
+    static_assert(toggled(1, 0, 1) == 0, "the next press switches it off")
     iris_embedded_gpio_write(13, toggle_step(iris_embedded_gpio_read(2)));
     return 0
 }

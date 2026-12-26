@@ -1,39 +1,66 @@
-/// return exits this function immediately; ranges exclude their upper bound.
-def first_even(start : i64) -> i64 {
-    for n in start .. start + 3 {
+// for, while and loop, with continue, break and an early return. Ranges
+// exclude their upper bound; a range pattern with ..= includes it.
+//   iris run examples/01_basics/control_flow.iris
+
+def ask_i64(question: str, fallback: i64, lo: i64, hi: i64) -> i64 {
+    println(f"{question} [{fallback}]")
+    val answer = parse_i64(read_line().trim()).unwrap_or(fallback)
+    return if answer >= lo && answer <= hi { answer } else { fallback }
+}
+
+// return leaves the function at once.
+def first_even(start: i64) -> i64 {
+    for n in start..start + 3 {
         if n % 2 == 0 {
             return n
-        };
-
-    };
-    return - 1
+        }
+    }
+    return -1
 }
+
 def main() -> i64 {
-    var sum = 0;
-    for n in 1 .. 11 {
+    val limit = ask_i64("Add the odd numbers from 1 up to (1 to 10000)?", 10, 1, 10000)
+
+    var sum = 0
+    for n in 1..limit + 1 {
         if n % 2 == 0 {
             continue
-        };
-        sum = sum + n;
-    };
+        }
+        sum = sum + n
+    }
 
-    var remaining = 3;
-    while remaining>0 {
-        remaining = remaining - 1;
-    };
+    var remaining = limit
+    var halvings = 0
+    while remaining > 1 {
+        remaining = remaining / 2
+        halvings = halvings + 1
+    }
 
-    var steps = 0;
+    var multiple = limit
     loop {
-        steps = steps + 1;
-        if steps == 2 {
+        if multiple % 7 == 0 {
             break
-        };
-    };
+        }
+        multiple = multiple + 1
+    }
 
-    assert(sum == 25);
-    assert(remaining == 0);
-    assert(steps == 2);
-    assert(first_even(7) == 8);
-    println("control flow: ok");
+    val size = when limit {
+        1..=9 => "small",
+        10..=99 => "medium",
+        _ => "large",
+    }
+    println(f"odd sum {sum}; halved {halvings} times; next multiple of 7 is {multiple}; {size}")
+
+    // The odd numbers up to n add up to a square.
+    val odd_count = (limit + 1) / 2
+    assert(sum == odd_count * odd_count)
+    var power = 1
+    for step in 0..halvings {
+        power = power * 2
+    }
+    assert(power <= limit && limit < power * 2)
+    assert(multiple % 7 == 0 && multiple - limit < 7)
+    assert(first_even(limit) % 2 == 0)
+    println("control flow: ok")
     return 0
 }

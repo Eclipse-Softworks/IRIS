@@ -1,15 +1,23 @@
 // Parse a configuration value, prepare an output path, and batch numeric data.
-// Run: iris run examples/06_data/stdlib_pipeline.iris
+// The setting comes from IRIS_PIPELINE_CONFIG, for example
+//   IRIS_PIPELINE_CONFIG="output=./reports/../out/daily.csv" iris run examples/06_data/stdlib_pipeline.iris
 bring std.string
 bring std.path
 bring std.iter
 
+const DEFAULT_CONFIG: str = "  output=./build/../out/report.tmp  "
+
 def main() -> i64 {
-    val config = normalize_whitespace("  output=./build/../out/report.tmp  ")
-    val pair = split_once(config, "=")
-    assert(is_some(pair));
-    val (key, value) = unwrap(pair)
+    val from_env = env_get("IRIS_PIPELINE_CONFIG")
+    val raw = if from_env.is_empty() { DEFAULT_CONFIG } else { from_env }
+    val config = normalize_whitespace(raw)
+
+    val (key, value) = when split_once(config, "=") {
+        some(pair) => pair,
+        none => ("output", "out/report.tmp"),
+    }
     val output = with_extension(normalize_path(value), "json")
+    println(f"{key} -> {output}")
 
     val samples = range(1, 7)
     val scale = 2
@@ -17,9 +25,13 @@ def main() -> i64 {
     val batches = chunks_i64(scaled, 2)
     val first_total = fold_i64(list_get(batches, 0), 0, |acc: i64, x: i64| acc + x)
 
-    assert(key == "output");
-    assert(output == "out/report.json");
-    assert(first_total == 6);
-    println("stdlib pipeline: ok");
+    assert(output.ends_with(".json"))
+    assert(list_len(batches) == 3)
+    assert(first_total == 6)
+    if raw == DEFAULT_CONFIG {
+        assert(key == "output")
+        assert(output == "out/report.json")
+    }
+    println("stdlib pipeline: ok")
     return 0
 }

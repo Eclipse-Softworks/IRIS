@@ -19,7 +19,7 @@ var cancelled_calls: i64 = 0
 var in_flight: i64 = 0
 var peak_in_flight: i64 = 0
 
-pub def sku_hash(sku: str) -> i64 {
+pub def sku_hash(sku: &str) -> i64 {
     var h = 7;
     var i = 0;
     while i < len(sku) {
@@ -32,7 +32,7 @@ pub def sku_hash(sku: str) -> i64 {
 // Supplier `s` quotes `sku` after 20..79 ms, except that supplier 2 never
 // answers for a SKU starting with "rare". The SKU decides which supplier is
 // fastest; the three answer 25 ms apart (wider than a Windows timer tick).
-pub def latency_ms(supplier: i64, sku: str) -> i64 {
+pub def latency_ms(supplier: i64, sku: &str) -> i64 {
     val h = sku_hash(sku);
     if supplier == 2 && starts_with(sku, "rare") {
         HUNG_MS
@@ -41,7 +41,7 @@ pub def latency_ms(supplier: i64, sku: str) -> i64 {
     }
 }
 
-pub def price(supplier: i64, sku: str) -> i64 {
+pub def price(supplier: i64, sku: &str) -> i64 {
     100 + (sku_hash(sku) * 13 + supplier * 41) % 50
 }
 
@@ -50,17 +50,17 @@ async def supplier_quote(supplier: i64, sku: str) -> i64 {
     price(supplier, sku)
 }
 
-def start_calls(sku: str) -> list<task<i64>> {
+def start_calls(sku: &str) -> list<task<i64>> {
     val calls: list<task<i64>> = list();
     var s = 0;
     while s < SUPPLIERS {
-        push(calls, supplier_quote(s, sku));
+        push(calls, supplier_quote(s, sku.clone()));
         s = s + 1
     };
     calls
 }
 
-pub def http(status: i64, body: str) -> str {
+pub def http(status: i64, body: &str) -> str {
     val reason = if status == 200 {
         "OK"
     } else if status == 404 {
@@ -147,7 +147,7 @@ pub def peak_requests_in_flight() -> i64 {
 }
 
 // The path of an HTTP request line ("GET /quote/bolt HTTP/1.1").
-pub def request_path(raw: str) -> str {
+pub def request_path(raw: &str) -> str {
     val first = find(raw, " ");
     if is_some(first) == false {
         return ""

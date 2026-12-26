@@ -1,12 +1,13 @@
-bring "domain.iris" /// Beginner project: integer-money ledger with rejected overdrafts.
+// Beginner project: integer-money ledger with rejected overdrafts.
+bring "domain.iris"
 def test_ledger() -> i64 {
     val entries : list<Entry> = list(Entry {
         label : "opening", cents : 10000
     }
    );
-    assert(unwrap(debit(entries, "parts", 2500)) == 7500);
-    assert(is_err(debit(entries, "too expensive", 8000)));
-    assert(is_err(debit(entries, "invalid", - 1)));
+    assert(unwrap(debit(&mut entries, "parts", 2500)) == 7500);
+    assert(is_err(debit(&mut entries, "too expensive", 8000)));
+    assert(is_err(debit(&mut entries, "invalid", - 1)));
     assert(balance(entries) == 7500);
     assert(list_len(entries) == 2);
     return 0

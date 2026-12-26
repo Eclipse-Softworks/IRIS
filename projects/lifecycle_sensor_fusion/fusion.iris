@@ -5,9 +5,9 @@
 bring std.math
 
 // State estimate (distance, closing speed) and its covariance.
-pub record Kf { d: f64, v: f64, p00: f64, p01: f64, p11: f64 }
+pub copy record Kf { d: f64, v: f64, p00: f64, p01: f64, p11: f64 }
 
-pub record Tuning { process_noise: f64, noise_a: f64, noise_b: f64, gate_sigma: f64 }
+pub copy record Tuning { process_noise: f64, noise_a: f64, noise_b: f64, gate_sigma: f64 }
 
 // A wide prior: the first readings decide.
 pub def kf_new(d0: f64) -> Kf {
@@ -15,7 +15,7 @@ pub def kf_new(d0: f64) -> Kf {
 }
 
 // Predict `dt` seconds ahead (white-acceleration process noise `q`).
-pub def kf_predict(k: Kf, dt: f64, q: f64) -> Kf {
+pub def kf_predict(k: &Kf, dt: f64, q: f64) -> Kf {
     val dt2 = dt * dt
     Kf {
         d: k.d + k.v * dt,
@@ -28,14 +28,14 @@ pub def kf_predict(k: Kf, dt: f64, q: f64) -> Kf {
 
 // The innovation gate: whether reading `z` (std dev `sigma`) is within
 // `gate` standard deviations of the prediction.
-pub def kf_plausible(k: Kf, z: f64, sigma: f64, gate: f64) -> bool {
+pub def kf_plausible(k: &Kf, z: f64, sigma: f64, gate: f64) -> bool {
     val s = k.p00 + sigma * sigma
     val y = z - k.d
     y * y <= gate * gate * s
 }
 
 // Fuses one range reading with standard deviation `sigma`.
-pub def kf_update(k: Kf, z: f64, sigma: f64) -> Kf {
+pub def kf_update(k: &Kf, z: f64, sigma: f64) -> Kf {
     val s = k.p00 + sigma * sigma
     val k0 = k.p00 / s
     val k1 = k.p01 / s
@@ -54,7 +54,7 @@ pub def truth(t: f64) -> f64 { 2.0 + 0.5 * sin(0.5 * t) }
 
 // Park-Miller minimal standard generator: state * 48271 mod (2^31 - 1).
 // Products stay below 2^47, so i64 arithmetic never overflows.
-pub record Rng { state: i64 }
+pub copy record Rng { state: i64 }
 
 pub def rng_next(r: Rng) -> Rng { Rng { state: (r.state * 48271) % 2147483647 } }
 

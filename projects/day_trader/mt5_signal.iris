@@ -1,0 +1,58 @@
+// Offline signal process used by mt5_demo.py. Receives only completed FX
+// candles. It has no network, account, credential or order interface.
+bring std.fs
+bring "market.iris"
+bring "learner.iris"
+
+def is_finite_number(x: f64) -> bool { !is_nan(x) && !is_inf(x) }
+
+def main() -> i64 effect fs, io, alloc {
+    val raw = when read_text("candles.json") {
+        ok(s) => s,
+        err(_) => "",
+    }
+    // The bridge writes timestamp, open, high, low, close, tick volume.
+    // A unit scale preserves the broker's quote currency.
+    val bars = parse_binance_klines_zar(raw, 1.0)
+    if list_len(bars) != 120 {
+        return 2
+    }
+    val history: list<Bar> = list()
+    // No position. Only the FX asset class matters for this feature extraction.
+    val acc = account_new_for_asset(10000.0, "EURUSD")
+    var learner = learner_new(4242)
+    var feat = MarketFeatures {}
+    for i in 0..120 {
+        val bar = list_get(bars, i)
+        if bar.high < bar.low
+            || bar.close > bar.high
+            || bar.close < bar.low
+            || bar.open > bar.high
+            || bar.open < bar.low {
+            return 3
+        }
+        list_push(history, bar)
+        val (next, latest) = extract_features(learner, &history, acc)
+        learner = next
+        feat = latest
+    }
+    val p = demo_momentum_params()
+    val score = score_signal(p, feat)
+    // Every comparison with a value that is not a number is false: such a
+    // score would pass for a calm market.
+    for x in [score, feat.atr_bps, feat.efficiency_ratio] {
+        assert(is_finite_number(x), "the signal is not a number")
+    }
+    assert(feat.atr_bps >= 0.0, "a range cannot be negative")
+    val side = if feat.atr_bps <= 0.0 || feat.efficiency_ratio < 0.25 {
+        "HOLD"
+    } else if score >= p.buy_thresh && feat.ema_fast > feat.ema_slow && feat.roc_5_bps > 0.0 {
+        "BUY"
+    } else if score <= p.short_thresh && feat.ema_fast < feat.ema_slow && feat.roc_5_bps < 0.0 {
+        "SELL"
+    } else {
+        "HOLD"
+    }
+    println(side + " " + to_str(score) + " " + to_str(feat.atr_bps))
+    return 0
+}

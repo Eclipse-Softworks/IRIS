@@ -1,12 +1,38 @@
-def apply(value : i64, operation : |i64 | -> i64) -> i64 {
+// Closures capture the values around them and can be passed to functions
+// like any other value.
+//   iris run examples/02_functions/closures.iris
+
+def ask_i64(question: str, fallback: i64, lo: i64, hi: i64) -> i64 {
+    println(f"{question} [{fallback}]")
+    val answer = parse_i64(read_line().trim()).unwrap_or(fallback)
+    return if answer >= lo && answer <= hi { answer } else { fallback }
+}
+
+def apply(value: i64, operation: |i64| -> i64) -> i64 {
     return operation(value)
 }
+
+def apply_twice(value: i64, operation: |i64| -> i64) -> i64 {
+    return operation(operation(value))
+}
+
 def main() -> i64 {
-    val offset = 7;
-    val add_offset = |value : i64 |value + offset;
-    val square = |value : i64 |value * value;
-    assert(apply(35, add_offset) == 42);
-    assert(apply(9, square) == 81);
-    println("closures: ok");
+    val start = ask_i64("Start from (-1000 to 1000)?", 35, -1000, 1000)
+    val offset = ask_i64("Add how much (-1000 to 1000)?", 7, -1000, 1000)
+
+    val add_offset = |value: i64| value + offset
+    val square = |value: i64| value * value
+    val shifted = apply(start, add_offset)
+    val squared = apply(start, square)
+    // Passing a closure moves it, like any other owned value, so add_offset
+    // cannot be passed again. Make another.
+    val add_again = |value: i64| value + offset
+    val twice = apply_twice(start, add_again)
+    println(f"{start} + {offset} = {shifted}; squared {squared}; adding twice gives {twice}")
+
+    assert(shifted == start + offset)
+    assert(squared == start * start)
+    assert(twice == start + 2 * offset)
+    println("closures: ok")
     return 0
 }

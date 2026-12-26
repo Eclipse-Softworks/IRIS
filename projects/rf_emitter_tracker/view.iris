@@ -1,0 +1,1350 @@
+// view.iris -- the window: header, map, spectrum, what is in the room, the
+// device list and the controls. Widgets come from std.ui; the map and the
+// spectrum are drawn over their panels after the widgets are painted.
+
+bring std.ui
+bring "app.iris"
+
+pub const MAP_KEY: str = "map"
+pub const SPECTRUM_KEY: str = "spectrum"
+pub const SIDE_W: f64 = 430.0
+
+// ----- small helpers -----
+
+pub def pad_right(s: &str, n: i64) -> str {
+    var out = if len(s) > n { slice(s, 0, n) } else { s.clone() }
+    while len(out) < n {
+        out = out + " "
+    }
+    return out
+}
+
+pub def pad_left(s: &str, n: i64) -> str {
+    var out = s.clone()
+    while len(out) < n {
+        out = " " + out
+    }
+    return out
+}
+
+pub def source_name(source: &str) -> str {
+    return if source == "wifi" { "Wi-Fi" } else if source == "ble" { "BT LE" } else if source == "sdr" { "SDR" } else { source.clone() }
+}
+
+pub def source_color(th: &UiTheme, source: &str) -> UiColor {
+    return if source == "wifi" { th.azure } else if source == "ble" { th.teal } else if source == "sdr" { th.amber } else { th.fg_muted }
+}
+
+pub def kind_color(th: &UiTheme, kind: &str) -> UiColor {
+    return if kind == "person" { th.cyan } else if kind == "pet" { th.emerald } else if kind == "moving object" { th.coral } else { th.fg_muted }
+}
+
+pub def with_alpha(c: UiColor, a: i64) -> UiColor {
+    return UiColor { r: c.r, g: c.g, b: c.b, a: a }
+}
+
+pub def fmt_pos(x: f64, y: f64) -> str {
+    return "(" + fmt1(x) + ", " + fmt1(y) + ")"
+}
+
+// At most n characters: longer text is cut and ends "..".
+pub def short(s: &str, n: i64) -> str {
+    return if len(s) > n { slice(s, 0, n - 2) + ".." } else { s.clone() }
+}
+
+// "1 pet", "2 pets".
+pub def count_of(n: i64, one: &str, many: &str) -> str {
+    return to_str(n) + " " + (if n == 1 { one.clone() } else { many.clone() })
+}
+
+pub def pct(v: f64) -> str {
+    return to_str((v * 100.0 + 0.5) to i64) + "%"
+}
+
+def caption(t: UiTree, key: &str, text: &str) -> i64 {
+    return ui_label(&mut t, key, text, UiStyle { fg: t.theme.fg_muted, font_size: 12.0, ellipsis: true })
+}
+
+def tool_button(t: UiTree, key: &str, label: &str, icon: UiIcon, tone: UiTone, tip: &str) -> i64 {
+    return action_button(&mut t, key, key, label, icon, tone, tip)
+}
+
+// A button whose key differs from its action, for a second button that does
+// the same thing (keys must be unique).
+def action_button(t: UiTree, key: &str, action: &str, label: &str, icon: UiIcon, tone: UiTone, tip: &str) -> i64 {
+    return ui_action_button(
+        &mut t,
+        key,
+        UiButtonSpec {
+            label: label.clone(),
+            action: action.clone(),
+            icon: icon,
+            variant: UiButtonVariant.Soft,
+            tone: tone,
+            size: UiButtonSize.Compact,
+            content: UiButtonContent.Leading,
+            tooltip: tip.clone(),
+        },
+    )
+}
+
+def icon_button(t: UiTree, key: &str, label: &str, icon: UiIcon) -> i64 {
+    return ui_action_button(
+        &mut t,
+        key,
+        UiButtonSpec {
+            label: label.clone(),
+            action: key.clone(),
+            icon: icon,
+            variant: UiButtonVariant.Ghost,
+            tone: UiTone.Neutral,
+            size: UiButtonSize.Compact,
+            content: UiButtonContent.IconOnly,
+            tooltip: label.clone(),
+        },
+    )
+}
+
+// ----- the widgets -----
+
+def header(t: UiTree, a: &App) -> i64 {
+    val logo = ui_icon(&mut t, "logo", UiIcon.Radio, 30.0, UiTone.Accent)
+    val title = ui_label(&mut t, "title", "RF emitter + lidar room tracker", UiStyle { font_size: 20.0, bold: true, fg: t.theme.fg })
+    val mode = ui_badge(&mut t, "mode", if a.s.demo { "SIMULATED ROOM" } else { "LIVE RADIOS" }, if a.s.demo { UiTone.Warning } else { UiTone.Success })
+    val gap = ui_spacer(&mut t, 1.0, 8.0, 0.0)
+    val demo = ui_toggle(&mut t, "demo", "Demo", a.s.demo, UiTone.Warning)
+    val run = tool_button(&mut t, "scan", if a.s.scanning { "Pause" } else { "Start" }, if a.s.scanning { UiIcon.Pause } else { UiIcon.Play }, if a.s.scanning { UiTone.Secondary } else { UiTone.Success }, "Start or pause all scanning")
+    val now_btn = tool_button(&mut t, "scan_now", "Scan now", UiIcon.Refresh, UiTone.Primary, "Start the next scan now")
+    val kids = list(logo, title, mode, gap, demo, run, now_btn)
+    if a.s.demo {
+        list_push(kids, tool_button(&mut t, "new_room", "New room", UiIcon.Repeat, UiTone.Warning, "Another random simulated room"))
+    }
+    list_push(kids, tool_button(&mut t, "export", "Export CSV", UiIcon.Download, UiTone.Neutral, "Write rf_tracks.csv and rf_room.csv"))
+    list_push(kids, icon_button(&mut t, "theme", if a.s.light { "Dark theme" } else { "Light theme" }, if a.s.light { UiIcon.Moon } else { UiIcon.Sun }))
+    return ui_row(&mut t, "header", UiStyle { gap: 10.0 }, kids)
+}
+
+def map_card(t: UiTree, a: &App) -> i64 {
+    val title = ui_heading(&mut t, "map.title", "Floor plan", UiTone.Primary)
+    val scale = caption(&mut t, "map.scale", fmt1(a.s.zoom) + " px/m")
+    val gap = ui_spacer(&mut t, 1.0, 4.0, 0.0)
+    val zout = icon_button(&mut t, "zoom_out", "Zoom out", UiIcon.ZoomOut)
+    val zin = icon_button(&mut t, "zoom_in", "Zoom in", UiIcon.ZoomIn)
+    val fit = icon_button(&mut t, "fit", "Fit the room", UiIcon.Maximize)
+    val center = icon_button(&mut t, "center", "Centre on this laptop", UiIcon.Compass)
+    val place = tool_button(&mut t, "place", if a.s.placing { "Click the map..." } else { "Place laptop" }, UiIcon.MapPin, if a.s.placing { UiTone.Warning } else { UiTone.Neutral }, "Set where this laptop is")
+    val survey = tool_button(&mut t, "survey", "Record spot", UiIcon.Flag, UiTone.Neutral, "Keep this spot's readings as a fixed receiver")
+    val clear = icon_button(&mut t, "clear_survey", "Clear survey spots", UiIcon.Trash)
+    val calib = tool_button(&mut t, "calibrate", "Calibrate", UiIcon.Activity, UiTone.Accent, "New Wi-Fi sensing baseline: room empty and still")
+    val bar = ui_row(&mut t, "map.bar", UiStyle { gap: 6.0 }, list(title, scale, gap, zout, zin, fit, center, place, survey, clear, calib))
+    val canvas = ui_col(&mut t, MAP_KEY, UiStyle { flex: 1.0, min_h: 280.0 }, list())
+    return ui_card(&mut t, "map.card", UiStyle { flex: 1.0, padding: 10.0, gap: 8.0 }, list(bar, canvas))
+}
+
+def spectrum_card(t: UiTree, a: &App) -> i64 {
+    val p = current_preset(&a.s)
+    val sim = if a.s.demo { " (SIMULATED)" } else { "" }
+    val what = if list_len(a.spectrum.db) >= 2 { "RTL-SDR power sweep, " + p.name + sim } else { "Wi-Fi channels (no RTL-SDR sweep yet)" + sim }
+    val title = ui_heading(&mut t, "spec.title", "Spectrum", UiTone.Primary)
+    val note = caption(&mut t, "spec.note", what)
+    val bar = ui_row(&mut t, "spec.bar", UiStyle { gap: 8.0 }, list(title, note))
+    val canvas = ui_col(&mut t, SPECTRUM_KEY, UiStyle { min_h: 130.0, max_h: 130.0 }, list())
+    return ui_card(&mut t, "spec.card", UiStyle { padding: 10.0, gap: 6.0 }, list(bar, canvas))
+}
+
+def status_card(t: UiTree, a: &App) -> i64 {
+    val head = ui_heading(&mut t, "st.title", "Sources", UiTone.Primary)
+    val lines = list(a.wifi_status.clone(), a.ble_status.clone(), a.sdr_status.clone(), a.lidar_status.clone(), a.remote_status.clone(), a.sense_status.clone())
+    val kids = list(head)
+    for i in 0..list_len(lines) {
+        list_push(kids, caption(&mut t, "st." + to_str(i), list_get(lines, i)))
+    }
+    return ui_card(&mut t, "status", UiStyle { padding: 12.0, gap: 3.0 }, kids)
+}
+
+// What is in the room: the lidar's people, pets and moving objects, and the
+// Wi-Fi zones no lidar object explains.
+def room_card(t: UiTree, a: &App) -> i64 {
+    val people = count_kind(&a.objs, "person")
+    val pets = count_kind(&a.objs, "pet")
+    val moving = count_kind(&a.objs, "moving object")
+    val still = count_kind(&a.objs, "object")
+    val nz = list_len(a.zones)
+    val head = ui_heading(&mut t, "room.title", "In the room", UiTone.Primary)
+    val badges = ui_row(
+        &mut t,
+        "room.badges",
+        UiStyle { gap: 6.0 },
+        list(
+            ui_badge(&mut t, "room.people", count_of(people, "person", "people"), if people > 0 { UiTone.Accent } else { UiTone.Muted }),
+            ui_badge(&mut t, "room.pets", count_of(pets, "pet", "pets"), if pets > 0 { UiTone.Success } else { UiTone.Muted }),
+            ui_badge(&mut t, "room.moving", to_str(moving) + " moving", if moving > 0 { UiTone.Danger } else { UiTone.Muted }),
+            ui_badge(&mut t, "room.still", to_str(still) + " still", UiTone.Muted),
+            ui_badge(&mut t, "room.zones", count_of(nz, "Wi-Fi zone", "Wi-Fi zones"), if nz > 0 { UiTone.Warning } else { UiTone.Muted }),
+        ),
+    )
+    val kids = list(head, badges)
+    var rows = 0
+    for i in 0..list_len(a.objs) {
+        val o = list_get(a.objs, i)
+        if o.kind != "object" && rows < 8 {
+            val wifi = if o.wifi >= 0.3 { "  Wi-Fi " + pct(o.wifi) } else { "" }
+            val kind = if o.kind == "moving object" { "moving" } else { o.kind.clone() }
+            val text = pad_right(kind, 7) + pad_right(fmt_pos(o.x, o.y), 13) + fmt1(obj_speed(&o)) + " m/s " + fmt1(o.z_hi) + " m" + wifi
+            list_push(kids, ui_table_row(&mut t, "room.o" + to_str(o.id), text, if o.kind == "person" { UiTone.Accent } else if o.kind == "pet" { UiTone.Success } else { UiTone.Danger }, UiStyle { monospace: true, font_size: 12.0, ellipsis: true }))
+            rows = rows + 1
+        }
+    }
+    for i in 0..list_len(a.zones) {
+        val z = list_get(a.zones, i)
+        if !zone_has_mover(z, &a.objs, 1.5) {
+            val what = if z.moving { "movement" } else { "change since calibration" }
+            val text = "Wi-Fi only: " + what + " near " + fmt_pos(z.x, z.y)
+            list_push(kids, ui_table_row(&mut t, "room.z" + to_str(i), text, UiTone.Warning, UiStyle { monospace: true, font_size: 12.0, ellipsis: true }))
+            rows = rows + 1
+        }
+    }
+    if rows == 0 {
+        list_push(kids, caption(&mut t, "room.none", if a.s.use_lidar || a.s.use_sensing { "Nothing moving." } else { "Turn on the lidar or Wi-Fi sensing." }))
+    }
+    list_push(kids, caption(&mut t, "room.note1", "Names: lidar height, size and movement. Wi-Fi sensing finds disturbed links;"))
+    list_push(kids, caption(&mut t, "room.note2", "it cannot tell a person from a pet, and only sees changes since calibration."))
+    return ui_card(&mut t, "room", UiStyle { padding: 12.0, gap: 5.0 }, kids)
+}
+
+// Positions this far from every receiver are shown as "far": the path-loss
+// model turns a weak signal (a neighbour's, through walls) into a distance
+// of tens or hundreds of metres that means only "not in this room".
+pub const FAR_M: f64 = 40.0
+
+pub def nearest_receiver_m(rx: &list<Receiver>, x: f64, y: f64) -> f64 {
+    var best = 1000000.0
+    for i in 0..list_len(rx) {
+        val r = list_get(rx, i)
+        val d = dist(r.x, r.y, x, y)
+        best = if d < best { d } else { best }
+    }
+    return best
+}
+
+def device_line(tr: &Track, rx: &list<Receiver>) -> str {
+    val f = tr.fix
+    val far = "far (> " + to_str(FAR_M to i64) + " m)"
+    val where = if f.method == FIX_NONE {
+        "-"
+    } else if f.method == FIX_RING {
+        val d = if f.object >= 0 { dist(f.alt_x, f.alt_y, f.x, f.y) } else { f.radius }
+        if d > FAR_M { far } else { "ring " + fmt1(d) + " m" }
+    } else if nearest_receiver_m(rx, f.x, f.y) > FAR_M {
+        far
+    } else {
+        fmt_pos(f.x, f.y)
+    }
+    val level = to_str((track_best_level(tr) - 0.5) to i64)
+    return device_cols(source_name(tr.source), level, to_str(list_len(tr.rx_names)), where, short(tr.label, 22))
+}
+
+// The device table's columns, for the rows and the header alike.
+pub def device_cols(src: &str, level: &str, rx: &str, where: &str, name: &str) -> str {
+    return pad_right(src, 6) + pad_left(level, 4) + "  " + pad_left(rx, 2) + "  " + pad_right(where, 13) + " " + name
+}
+
+def devices_card(t: UiTree, a: &App) -> i64 {
+    val shown = visible_tracks(a)
+    val n = list_len(a.tracks)
+    val m = list_len(shown)
+    val head = ui_heading(&mut t, "dev.title", "Transmitters", UiTone.Primary)
+    val count = caption(&mut t, "dev.count", f"{m} shown of {n} heard")
+    val top = ui_row(&mut t, "dev.top", UiStyle { gap: 8.0 }, list(head, count))
+    val filter = ui_segmented(&mut t, "filter", list("All", "Wi-Fi", "Bluetooth", "RTL-SDR"), a.s.filter, UiTone.Primary, "filter")
+    val cols = ui_table_header(&mut t, "dev.head", device_cols("SRC", "dBm", "RX", "POSITION", "NAME"), UiStyle { monospace: true, font_size: 12.0 })
+    val kids = list(top, filter, cols)
+    for i in 0..list_len(shown) {
+        if i < 14 {
+            val tr = list_get(shown, i)
+            list_push(kids, ui_table_row_selectable(&mut t, "row." + tr.id, device_line(&tr, &a.rx), tr.id == a.s.selected, UiTone.Primary))
+        }
+    }
+    if m > 14 {
+        list_push(kids, caption(&mut t, "dev.more", to_str(m - 14) + " more (raise 'Hide below' or filter)"))
+    }
+    if m == 0 {
+        list_push(kids, caption(&mut t, "dev.none", if a.s.scanning { "Listening..." } else { "Scanning is paused." }))
+    }
+    val k = find_track(&a.tracks, a.s.selected)
+    if k >= 0 {
+        val tr = list_get(a.tracks, k)
+        list_push(kids, ui_label(&mut t, "sel.name", tr.label, UiStyle { bold: true, fg: t.theme.fg, ellipsis: true }))
+        val freq = if tr.freq_mhz > 0.0 { "  " + fmt1(tr.freq_mhz) + " MHz" } else { "" }
+        list_push(kids, caption(&mut t, "sel.id", source_name(tr.source) + "  " + tr.id + freq))
+        val cfg = locate_config(&a.s)
+        val model = model_for(&cfg, tr.source)
+        for r in 0..list_len(tr.rx_names) {
+            val lv = list_get(tr.rx_levels, r)
+            val d = level_to_distance(lv, model)
+            list_push(kids, caption(&mut t, "sel.rx" + to_str(r), "  " + list_get(tr.rx_names, r) + ": " + fmt1(lv) + " dBm, about " + fmt1(d) + " m"))
+        }
+        val f = tr.fix
+        val fixed = if f.method >= FIX_TWO_CIRCLE { " at " + fmt_pos(f.x, f.y) + " +- " + fmt1(f.radius) + " m" } else { "" }
+        list_push(kids, caption(&mut t, "sel.fix", fix_label(f, &a.blobs) + fixed))
+    }
+    return ui_card(&mut t, "devices", UiStyle { padding: 12.0, gap: 4.0 }, kids)
+}
+
+def slider(t: UiTree, key: &str, label: &str, value: f64, lo: f64, hi: f64) -> i64 {
+    return ui_slider_range(&mut t, key, label, value, UiSize { w: lo, h: hi })
+}
+
+def controls_card(t: UiTree, a: &App) -> i64 {
+    val s = a.s.clone()
+    val head = ui_heading(&mut t, "ctl.title", "Controls", UiTone.Primary)
+    val kids = list(head)
+    list_push(kids, ui_divider(&mut t, "Sources"))
+    list_push(kids, ui_toggle(&mut t, "use_wifi", "Wi-Fi access points (this laptop)", s.use_wifi, UiTone.Primary))
+    list_push(kids, ui_toggle(&mut t, "use_ble", "Bluetooth LE (this laptop)", s.use_ble, UiTone.Primary))
+    list_push(kids, ui_toggle(&mut t, "use_sdr", "RTL-SDR dongle (rtl_power)", s.use_sdr, UiTone.Primary))
+    list_push(kids, ui_toggle(&mut t, "use_lidar", "3D lidar (ROS 2 PointCloud2)", s.use_lidar, UiTone.Primary))
+    list_push(kids, ui_toggle(&mut t, "use_remote", "Remote receivers (ROS 2)", s.use_remote, UiTone.Primary))
+    list_push(kids, slider(&mut t, "interval", "Scan every (s)", s.interval_s, 2.0, 30.0))
+    list_push(kids, slider(&mut t, "ble_secs", "Bluetooth listens for (s)", s.ble_seconds, 1.0, 10.0))
+
+    list_push(kids, ui_divider(&mut t, "Wi-Fi sensing (people and pets)"))
+    list_push(kids, ui_toggle(&mut t, "use_sensing", "Sense movement on the radio links", s.use_sensing, UiTone.Accent))
+    list_push(kids, ui_toggle(&mut t, "show_image", "Show the sensing image on the map", s.show_image, UiTone.Accent))
+    list_push(kids, ui_toggle(&mut t, "show_links", "Show every radio link (quiet ones too)", s.show_links, UiTone.Accent))
+    list_push(kids, slider(&mut t, "sensitivity", "Sensitivity (x)", s.sensitivity, 0.3, 3.0))
+    list_push(kids, action_button(&mut t, "ctl.calibrate", "calibrate", "Calibrate (room empty and still)", UiIcon.Activity, UiTone.Accent, "Start a new baseline for every link"))
+
+    list_push(kids, ui_divider(&mut t, "RTL-SDR"))
+    val names: list<str> = list()
+    val presets = sdr_presets()
+    for i in 0..list_len(presets) {
+        list_push(names, list_get(presets, i).name.clone())
+    }
+    list_push(kids, ui_select(&mut t, "sdr_preset", names, s.sdr_preset, "Range", "sdr_preset"))
+    list_push(kids, slider(&mut t, "sdr_gain", if s.sdr_gain <= 0.0 { "Gain (dB): automatic at 0" } else { "Gain (dB)" }, s.sdr_gain, 0.0, 50.0))
+    list_push(kids, slider(&mut t, "sdr_thr", "Signal threshold over the floor (dB)", s.sdr_threshold, 3.0, 30.0))
+
+    list_push(kids, ui_divider(&mut t, "Locating"))
+    list_push(kids, slider(&mut t, "exponent", "Path-loss exponent", s.exponent, 1.6, 4.0))
+    list_push(kids, slider(&mut t, "wifi_ref", "Wi-Fi level at 1 m (dBm)", s.wifi_ref, -50.0, -20.0))
+    list_push(kids, slider(&mut t, "ble_ref", "Bluetooth level at 1 m (dBm)", s.ble_ref, -75.0, -40.0))
+    list_push(kids, slider(&mut t, "sdr_ref", "RTL-SDR level at 1 m (dB)", s.sdr_ref, -40.0, 20.0))
+    list_push(kids, slider(&mut t, "min_level", "Hide transmitters below (dBm)", s.min_level, -100.0, -30.0))
+
+    list_push(kids, ui_divider(&mut t, "Lidar"))
+    list_push(kids, slider(&mut t, "lidar_height", "Lidar height above the floor (m)", s.lidar_height, 0.0, 3.0))
+    list_push(kids, slider(&mut t, "z_min", "Ignore points below (m, the floor)", s.z_min, 0.0, 1.0))
+    list_push(kids, slider(&mut t, "z_max", "Ignore points above (m, the ceiling)", s.z_max, 1.0, 3.0))
+    if s.demo {
+        list_push(kids, ui_divider(&mut t, "Demo"))
+        list_push(kids, ui_toggle(&mut t, "show_truth", "Mark true positions (x)", s.show_truth, UiTone.Warning))
+    }
+    return ui_card(&mut t, "controls", UiStyle { padding: 12.0, gap: 6.0 }, kids)
+}
+
+// The whole window.
+pub def view(t: UiTree, a: &App) -> i64 {
+    val head = header(&mut t, a)
+    val left = ui_col(&mut t, "left", UiStyle { flex: 1.0, gap: 10.0, align: UiAlign.Stretch }, list(map_card(&mut t, a), spectrum_card(&mut t, a)))
+    val side = ui_col(
+        &mut t,
+        "side",
+        UiStyle { min_w: SIDE_W, max_w: SIDE_W, gap: 10.0, scrollable: true },
+        list(status_card(&mut t, a), room_card(&mut t, a), devices_card(&mut t, a), controls_card(&mut t, a)),
+    )
+    val body = ui_row(&mut t, "body", UiStyle { flex: 1.0, gap: 10.0, align: UiAlign.Stretch }, list(left, side))
+    val kids = list(head)
+    if len(a.notice) > 0 {
+        list_push(kids, ui_banner(&mut t, "notice", a.notice, if a.s.demo { UiTone.Warning } else { UiTone.Primary }, &list()))
+    }
+    list_push(kids, body)
+    return ui_col(&mut t, "root", UiStyle { padding: 12.0, gap: 10.0, flex: 1.0 }, kids)
+}
+
+// ----- the map -----
+
+// Where the map is on screen and what it shows.
+pub copy record MapView {
+    r: UiRect = UiRect {},
+    vx: f64 = 0.0,     // the world point at the middle
+    vy: f64 = 0.0,
+    zoom: f64 = 40.0,  // pixels per metre
+}
+
+pub def map_view(r: UiRect, s: &Settings) -> MapView {
+    return MapView { r: r, vx: s.view_x, vy: s.view_y, zoom: s.zoom }
+}
+
+pub def to_sx(v: MapView, x: f64) -> f64 {
+    return v.r.x + v.r.w * 0.5 + (x - v.vx) * v.zoom
+}
+
+pub def to_sy(v: MapView, y: f64) -> f64 {
+    return v.r.y + v.r.h * 0.5 - (y - v.vy) * v.zoom
+}
+
+pub def to_wx(v: MapView, sx: f64) -> f64 {
+    return v.vx + (sx - v.r.x - v.r.w * 0.5) / v.zoom
+}
+
+pub def to_wy(v: MapView, sy: f64) -> f64 {
+    return v.vy - (sy - v.r.y - v.r.h * 0.5) / v.zoom
+}
+
+pub def inside(r: UiRect, x: f64, y: f64) -> bool {
+    return x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
+}
+
+// The screen rectangle of a widget, by key.
+pub def node_rect(tree: &UiTree, key: &str) -> option<UiRect> {
+    val id = ui_find_node_key(tree, key)
+    if is_none(id) {
+        return none()
+    }
+    return some(list_get(tree.nodes, unwrap(id)).layout)
+}
+
+def text_at(buf: DrawBuffer, x: f64, y: f64, w: f64, text: &str, color: UiColor, size: f64, bold: bool) -> DrawBuffer effect ffi, alloc {
+    return draw_cmd_text(buf, UiRect { x: x, y: y, w: w, h: size * 1.4 }, text, UiStyle { fg: color, font_size: size, bold: bold, ellipsis: true })
+}
+
+def ring(buf: DrawBuffer, x: f64, y: f64, r: f64, color: UiColor, width: f64) -> DrawBuffer effect ffi, alloc {
+    return draw_cmd_circle(buf, x, y, r, UiStyle { bg: UiColor { r: 0, g: 0, b: 0, a: 0 }, border: color, border_width: width })
+}
+
+def dot(buf: DrawBuffer, x: f64, y: f64, r: f64, fill: UiColor, edge: UiColor) -> DrawBuffer effect ffi, alloc {
+    return draw_cmd_circle(buf, x, y, r, UiStyle { bg: fill, border: edge, border_width: 1.5 })
+}
+
+def line(buf: DrawBuffer, x0: f64, y0: f64, x1: f64, y1: f64, color: UiColor, width: f64, dashed: bool) -> DrawBuffer effect ffi, alloc {
+    return draw_cmd_line(buf, UiRect { x: x0, y: y0, w: x1, h: y1 }, color, width, dashed)
+}
+
+def paint_grid(buf: DrawBuffer, v: MapView, th: &UiTheme) -> DrawBuffer effect ffi, alloc {
+    var b = buf
+    val step = if v.zoom >= 25.0 { 1.0 } else if v.zoom >= 10.0 { 2.0 } else { 5.0 }
+    val faint = with_alpha(th.fg_muted, 28)
+    val axis = with_alpha(th.fg_muted, 80)
+    var x = floor(to_wx(v, v.r.x) / step) * step
+    while x <= to_wx(v, v.r.x + v.r.w) {
+        val sx = to_sx(v, x)
+        b = line(b, sx, v.r.y, sx, v.r.y + v.r.h, if abs(x) < 0.001 { axis } else { faint }, 1.0, false)
+        x = x + step
+    }
+    var y = floor(to_wy(v, v.r.y + v.r.h) / step) * step
+    while y <= to_wy(v, v.r.y) {
+        val sy = to_sy(v, y)
+        b = line(b, v.r.x, sy, v.r.x + v.r.w, sy, if abs(y) < 0.001 { axis } else { faint }, 1.0, false)
+        y = y + step
+    }
+    return b
+}
+
+// The Wi-Fi sensing image as one texture: amber, stronger where more
+// disturbed links cross.
+def paint_image(buf: DrawBuffer, v: MapView, img: &SenseImage, th: &UiTheme) -> DrawBuffer effect ffi, alloc {
+    val pixels: list<i64> = list()
+    var row = img.ny - 1
+    while row >= 0 {
+        for ix in 0..img.nx {
+            val val_ = list_get(img.v, row * img.nx + ix)
+            val alpha = (clamp01(val_ / 0.6) * 110.0) to i64
+            list_push(pixels, pack_rgba(with_alpha(th.amber, alpha)))
+        }
+        row = row - 1
+    }
+    val top = img.y0 + to_f64(img.ny) * img.cell
+    val dest = UiRect { x: to_sx(v, img.x0), y: to_sy(v, top), w: to_f64(img.nx) * img.cell * v.zoom, h: to_f64(img.ny) * img.cell * v.zoom }
+    return draw_cmd_image_rgba(buf, dest, img.nx, img.ny, &pixels)
+}
+
+// The radio links: only those showing movement, unless all are asked for.
+def paint_links(buf: DrawBuffer, v: MapView, used: &list<UsedLink>, all: bool, th: &UiTheme) -> DrawBuffer effect ffi, alloc {
+    var b = buf
+    for i in 0..list_len(used) {
+        val l = list_get(used, i)
+        if l.activity >= 0.25 || all {
+            val c = mix_color(with_alpha(th.fg_muted, 50), with_alpha(th.coral, 200), l.activity)
+            b = line(b, to_sx(v, l.x0), to_sy(v, l.y0), to_sx(v, l.x1), to_sy(v, l.y1), c, 1.0 + 1.5 * l.activity, false)
+        }
+    }
+    return b
+}
+
+def paint_points(buf: DrawBuffer, v: MapView, c: &CloudXY, th: &UiTheme) -> DrawBuffer effect ffi, alloc {
+    var b = buf
+    val n = list_len(c.xs)
+    val stride = if n > 1500 { n / 1500 + 1 } else { 1 }
+    val color = with_alpha(th.fg_muted, 110)
+    var i = 0
+    while i < n {
+        val sx = to_sx(v, list_get(c.xs, i))
+        val sy = to_sy(v, list_get(c.ys, i))
+        if inside(v.r, sx, sy) {
+            b = draw_cmd_circle(b, sx, sy, 1.2, UiStyle { bg: color })
+        }
+        i = i + stride
+    }
+    return b
+}
+
+def paint_blobs(buf: DrawBuffer, v: MapView, blobs: &list<Blob>, th: &UiTheme) -> DrawBuffer effect ffi, alloc {
+    var b = buf
+    for i in 0..list_len(blobs) {
+        val bl = list_get(blobs, i)
+        val w = (if bl.w > 0.2 { bl.w } else { 0.2 }) * v.zoom
+        val h = (if bl.h > 0.2 { bl.h } else { 0.2 }) * v.zoom
+        val r = UiRect { x: to_sx(v, bl.x) - w * 0.5, y: to_sy(v, bl.y) - h * 0.5, w: w, h: h }
+        b = if bl.structure {
+            draw_cmd_round_rect(b, r, 1.0, UiStyle { bg: with_alpha(th.fg_muted, 60) })
+        } else {
+            draw_cmd_round_rect(b, r, 3.0, UiStyle { border: with_alpha(th.fg_muted, 110), border_width: 1.0 })
+        }
+    }
+    return b
+}
+
+// People, pets and moving objects: a dot, a short trail, a heading when
+// moving, and an amber ring when the Wi-Fi sensing agrees.
+def paint_objects(buf: DrawBuffer, v: MapView, objs: &list<ObjTrack>, th: &UiTheme) -> DrawBuffer effect ffi, alloc {
+    var b = buf
+    val clear = UiColor { r: 0, g: 0, b: 0, a: 0 }
+    for i in 0..list_len(objs) {
+        val o = list_get(objs, i)
+        if o.kind == "object" {
+            continue
+        }
+        val c = kind_color(th, o.kind)
+        val xs: list<f64> = list()
+        val ys: list<f64> = list()
+        val n = list_len(o.trail_x)
+        val from = if n > 12 { n - 12 } else { 0 }
+        for k in from..n {
+            list_push(xs, to_sx(v, list_get(o.trail_x, k)))
+            list_push(ys, to_sy(v, list_get(o.trail_y, k)))
+        }
+        if list_len(xs) >= 2 {
+            b = draw_cmd_polyline(b, &xs, &ys, with_alpha(c, 80), clear)
+        }
+        val sx = to_sx(v, o.x)
+        val sy = to_sy(v, o.y)
+        if o.wifi >= 0.3 {
+            b = ring(b, sx, sy, 11.0, with_alpha(th.amber, (o.wifi * 200.0) to i64), 1.5)
+        }
+        b = dot(b, sx, sy, 6.5, with_alpha(c, 220), th.bg)
+        if obj_speed(&o) > 0.15 {
+            b = line(b, sx, sy, to_sx(v, o.x + o.vx * 1.5), to_sy(v, o.y + o.vy * 1.5), c, 2.0, false)
+        }
+    }
+    return b
+}
+
+// Wi-Fi zones no lidar object explains (a person or pet the sensing agrees
+// with already wears an amber ring), at most 1.5 m across.
+def paint_zones(buf: DrawBuffer, v: MapView, zones: &list<Zone>, objs: &list<ObjTrack>, th: &UiTheme) -> DrawBuffer effect ffi, alloc {
+    var b = buf
+    for i in 0..list_len(zones) {
+        val z = list_get(zones, i)
+        if !zone_has_mover(z, objs, 1.5) {
+            val r = if z.radius > 1.5 { 1.5 } else { z.radius }
+            b = draw_cmd_circle(b, to_sx(v, z.x), to_sy(v, z.y), r * v.zoom, UiStyle { bg: with_alpha(th.amber, 12), border: with_alpha(th.amber, 150), border_width: 1.2 })
+        }
+    }
+    return b
+}
+
+def receiver_color(th: &UiTheme, r: &Receiver) -> UiColor {
+    return if r.name == LOCAL_RX { th.primary } else if r.survey { th.fg_muted } else { th.azure }
+}
+
+def paint_receivers(buf: DrawBuffer, v: MapView, rx: &list<Receiver>, th: &UiTheme) -> DrawBuffer effect ffi, alloc {
+    var b = buf
+    for i in 0..list_len(rx) {
+        val r = list_get(rx, i)
+        val sx = to_sx(v, r.x)
+        val sy = to_sy(v, r.y)
+        b = draw_cmd_round_rect(b, UiRect { x: sx - 5.0, y: sy - 5.0, w: 10.0, h: 10.0 }, 2.0, UiStyle { bg: with_alpha(receiver_color(th, &r), 230), border: th.bg, border_width: 1.5 })
+    }
+    return b
+}
+
+// Transmitters: a dot each. Only the selected one shows its uncertainty,
+// its trail and the distance circle from each receiver that heard it; a
+// one-receiver ring shows faintly for the strongest few.
+def paint_tracks(buf: DrawBuffer, v: MapView, a: &App, th: &UiTheme) -> DrawBuffer effect ffi, alloc {
+    var b = buf
+    val clear = UiColor { r: 0, g: 0, b: 0, a: 0 }
+    val shown = visible_tracks(a)
+    val cfg = locate_config(&a.s)
+    for i in 0..list_len(shown) {
+        val t = list_get(shown, i)
+        val f = t.fix
+        val c = source_color(th, t.source)
+        val selected = t.id == a.s.selected
+        if f.method == FIX_NONE {
+            continue
+        }
+        if f.method == FIX_RING {
+            if selected || i < 4 {
+                val rr = if f.object >= 0 { dist(f.alt_x, f.alt_y, f.x, f.y) } else { f.radius }
+                b = ring(b, to_sx(v, f.alt_x), to_sy(v, f.alt_y), rr * v.zoom, with_alpha(c, if selected { 180 } else { 40 }), if selected { 2.0 } else { 1.0 })
+            }
+            if f.object < 0 {
+                continue
+            }
+        }
+        val sx = to_sx(v, f.x)
+        val sy = to_sy(v, f.y)
+        if selected {
+            if f.method >= FIX_TWO_CIRCLE {
+                b = draw_cmd_circle(b, sx, sy, f.radius * v.zoom, UiStyle { bg: with_alpha(c, 22), border: with_alpha(c, 90), border_width: 1.0 })
+                val xs: list<f64> = list()
+                val ys: list<f64> = list()
+                for k in 0..list_len(t.trail_x) {
+                    list_push(xs, to_sx(v, list_get(t.trail_x, k)))
+                    list_push(ys, to_sy(v, list_get(t.trail_y, k)))
+                }
+                if list_len(xs) >= 2 {
+                    b = draw_cmd_polyline(b, &xs, &ys, with_alpha(c, 120), clear)
+                }
+            }
+            val ranges = track_ranges(&t, &a.rx, &cfg, a.clock)
+            for k in 0..list_len(ranges) {
+                val rg = list_get(ranges, k)
+                b = ring(b, to_sx(v, rg.x), to_sy(v, rg.y), rg.d * v.zoom, with_alpha(c, 90), 1.0)
+            }
+            b = ring(b, sx, sy, 11.0, th.fg, 2.0)
+        }
+        b = dot(b, sx, sy, if selected { 6.5 } else { 5.0 }, c, th.bg)
+    }
+    return b
+}
+
+// Demo only: where the simulator really put everything, as small x marks.
+def paint_truth(buf: DrawBuffer, v: MapView, a: &App, th: &UiTheme) -> DrawBuffer effect ffi, alloc {
+    var b = buf
+    val c = with_alpha(th.fg, 120)
+    val xs: list<f64> = list()
+    val ys: list<f64> = list()
+    val ems = world_emitters(&a.world, a.clock)
+    for i in 0..list_len(ems) {
+        list_push(xs, list_get(ems, i).x)
+        list_push(ys, list_get(ems, i).y)
+    }
+    for k in 0..list_len(a.world.movers) {
+        if mover_present(&a.world, k, a.clock) {
+            val (mx, my) = mover_pos(&a.world, k, a.clock)
+            list_push(xs, mx)
+            list_push(ys, my)
+        }
+    }
+    for i in 0..list_len(xs) {
+        val sx = to_sx(v, list_get(xs, i))
+        val sy = to_sy(v, list_get(ys, i))
+        b = line(b, sx - 3.0, sy - 3.0, sx + 3.0, sy + 3.0, c, 1.2, false)
+        b = line(b, sx - 3.0, sy + 3.0, sx + 3.0, sy - 3.0, c, 1.2, false)
+    }
+    return b
+}
+
+// ----- labels -----
+
+// A label for a point on the map. Labels are placed last, the lowest `prio`
+// first, each beside its point, and left out where every spot would cover a
+// label already placed or another marker.
+pub record MapLabel {
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    gap: f64 = 9.0,       // clearance from the point
+    text: str = "",
+    color: UiColor = UiColor {},
+    bold: bool = false,
+    prio: i64 = 0,
+}
+
+pub const LABEL_SIZE: f64 = 11.0
+
+pub def label_w(text: &str) -> f64 {
+    return to_f64(len(text)) * LABEL_SIZE * 0.56 + 8.0
+}
+
+pub def overlaps(a: UiRect, b: UiRect) -> bool {
+    return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+def spot_free(r: UiRect, taken: &list<UiRect>, bounds: UiRect) -> bool {
+    if r.x < bounds.x || r.y < bounds.y || r.x + r.w > bounds.x + bounds.w || r.y + r.h > bounds.y + bounds.h {
+        return false
+    }
+    for i in 0..list_len(taken) {
+        if overlaps(r, list_get(taken, i)) {
+            return false
+        }
+    }
+    return true
+}
+
+// Each label's rectangle, in the labels' order: right of its point, else
+// left, below or above; w == 0 for one left out.
+pub def place_labels(labels: &list<MapLabel>, markers: &list<UiRect>, bounds: UiRect) -> list<UiRect> {
+    val n = list_len(labels)
+    val out: list<UiRect> = list()
+    var max_prio = 0
+    for i in 0..n {
+        list_push(out, UiRect {})
+        val p = list_get(labels, i).prio
+        max_prio = if p > max_prio { p } else { max_prio }
+    }
+    val taken: list<UiRect> = list()
+    for i in 0..list_len(markers) {
+        list_push(taken, list_get(markers, i))
+    }
+    val h = LABEL_SIZE * 1.6
+    for p in 0..max_prio + 1 {
+        for i in 0..n {
+            val l = list_get(labels, i)
+            if l.prio != p {
+                continue
+            }
+            val w = label_w(l.text)
+            val spots = list(
+                UiRect { x: l.x + l.gap, y: l.y - h * 0.5, w: w, h: h },
+                UiRect { x: l.x - l.gap - w, y: l.y - h * 0.5, w: w, h: h },
+                UiRect { x: l.x - w * 0.5, y: l.y + l.gap, w: w, h: h },
+                UiRect { x: l.x - w * 0.5, y: l.y - l.gap - h, w: w, h: h },
+            )
+            for k in 0..list_len(spots) {
+                val s = list_get(spots, k)
+                if spot_free(s, &taken, bounds) {
+                    list_set(out, i, s)
+                    list_push(taken, s)
+                    break
+                }
+            }
+        }
+    }
+    return out
+}
+
+// A transmitter's name on the map: without the demo's "(SIMULATED)" (the map
+// says so once) and at most 20 characters.
+pub def map_name(label: &str) -> str {
+    val plain = if ends_with(label, " (SIMULATED)") { slice(label, 0, len(label) - 12) } else { label.clone() }
+    return short(plain, 20)
+}
+
+def marker_at(sx: f64, sy: f64, r: f64) -> UiRect {
+    return UiRect { x: sx - r, y: sy - r, w: r * 2.0, h: r * 2.0 }
+}
+
+// What to label, and the markers labels must not cover.
+def map_labels(v: MapView, a: &App, th: &UiTheme) -> (list<MapLabel>, list<UiRect>) {
+    val labels: list<MapLabel> = list()
+    val markers: list<UiRect> = list()
+    val shown = visible_tracks(a)
+    for i in 0..list_len(shown) {
+        val t = list_get(shown, i)
+        val f = t.fix
+        val placed = f.method >= FIX_TWO_CIRCLE || (f.method == FIX_RING && f.object >= 0)
+        if !placed {
+            continue
+        }
+        val sx = to_sx(v, f.x)
+        val sy = to_sy(v, f.y)
+        list_push(markers, marker_at(sx, sy, 6.0))
+        val selected = t.id == a.s.selected
+        if selected || i < 6 {
+            list_push(labels, MapLabel { x: sx, y: sy, text: map_name(t.label), color: source_color(th, t.source), bold: selected, prio: if selected { 0 } else { 3 } })
+        }
+    }
+    for i in 0..list_len(a.objs) {
+        val o = list_get(a.objs, i)
+        if o.kind != "object" {
+            val sx = to_sx(v, o.x)
+            val sy = to_sy(v, o.y)
+            list_push(markers, marker_at(sx, sy, 7.0))
+            val name = if o.kind == "moving object" { "moving" } else { o.kind.clone() }
+            list_push(labels, MapLabel { x: sx, y: sy, gap: 13.0, text: name, color: kind_color(th, o.kind), bold: true, prio: 1 })
+        }
+    }
+    for i in 0..list_len(a.rx) {
+        val r = list_get(a.rx, i)
+        val sx = to_sx(v, r.x)
+        val sy = to_sy(v, r.y)
+        list_push(markers, marker_at(sx, sy, 5.0))
+        list_push(labels, MapLabel { x: sx, y: sy, text: r.name.clone(), color: with_alpha(th.fg, 200), prio: 2 })
+    }
+    for i in 0..list_len(a.zones) {
+        val z = list_get(a.zones, i)
+        if !zone_has_mover(z, &a.objs, 1.5) {
+            val text = if z.moving { "Wi-Fi only: movement" } else { "Wi-Fi only: change" }
+            val r = if z.radius > 1.5 { 1.5 } else { z.radius }
+            list_push(labels, MapLabel { x: to_sx(v, z.x), y: to_sy(v, z.y), gap: r * v.zoom * 0.7, text: text, color: th.amber, prio: 4 })
+        }
+    }
+    return (labels, markers)
+}
+
+def paint_labels(buf: DrawBuffer, v: MapView, a: &App, th: &UiTheme) -> DrawBuffer effect ffi, alloc {
+    var b = buf
+    val (labels, markers) = map_labels(v, a, th)
+    // Keep clear of the legend (top) and the scale bar (bottom).
+    val area = UiRect { x: v.r.x + 4.0, y: v.r.y + 26.0, w: v.r.w - 8.0, h: v.r.h - 56.0 }
+    val spots = place_labels(&labels, &markers, area)
+    val back = with_alpha(th.bg, 170)
+    for i in 0..list_len(labels) {
+        val s = list_get(spots, i)
+        if s.w > 0.0 {
+            val l = list_get(labels, i)
+            b = draw_cmd_round_rect(b, s, 4.0, UiStyle { bg: back })
+            b = draw_cmd_text(b, UiRect { x: s.x + 4.0, y: s.y + 1.0, w: s.w - 6.0, h: s.h }, l.text, UiStyle { fg: l.color, font_size: LABEL_SIZE, bold: l.bold, ellipsis: true })
+        }
+    }
+    return b
+}
+
+def paint_legend(buf: DrawBuffer, v: MapView, a: &App, th: &UiTheme) -> DrawBuffer effect ffi, alloc {
+    var b = buf
+    // Scale bar: 1, 2, 5 or 10 m.
+    val metres = if v.zoom >= 50.0 { 1.0 } else if v.zoom >= 25.0 { 2.0 } else if v.zoom >= 10.0 { 5.0 } else { 10.0 }
+    val x0 = v.r.x + 14.0
+    val y0 = v.r.y + v.r.h - 16.0
+    b = line(b, x0, y0, x0 + metres * v.zoom, y0, th.fg, 2.0, false)
+    b = text_at(b, x0, y0 - 18.0, 80.0, to_str(metres to i64) + " m", th.fg, 11.0, false)
+    val ly = v.r.y + 8.0
+    val lx = v.r.x + 10.0
+    b = dot(b, lx + 5.0, ly + 7.0, 4.0, th.azure, th.bg)
+    b = text_at(b, lx + 13.0, ly, 50.0, "Wi-Fi", th.fg_muted, 11.0, false)
+    b = dot(b, lx + 65.0, ly + 7.0, 4.0, th.teal, th.bg)
+    b = text_at(b, lx + 73.0, ly, 70.0, "Bluetooth", th.fg_muted, 11.0, false)
+    b = dot(b, lx + 145.0, ly + 7.0, 4.0, th.amber, th.bg)
+    b = text_at(b, lx + 153.0, ly, 60.0, "RTL-SDR", th.fg_muted, 11.0, false)
+    b = dot(b, lx + 215.0, ly + 7.0, 4.0, th.cyan, th.bg)
+    b = text_at(b, lx + 223.0, ly, 50.0, "person", th.fg_muted, 11.0, false)
+    b = dot(b, lx + 275.0, ly + 7.0, 4.0, th.emerald, th.bg)
+    b = text_at(b, lx + 283.0, ly, 40.0, "pet", th.fg_muted, 11.0, false)
+    b = draw_cmd_round_rect(b, UiRect { x: lx + 315.0, y: ly + 2.0, w: 10.0, h: 10.0 }, 2.0, UiStyle { bg: th.primary })
+    b = text_at(b, lx + 330.0, ly, 70.0, "receiver", th.fg_muted, 11.0, false)
+    b = draw_cmd_round_rect(b, UiRect { x: lx + 395.0, y: ly + 2.0, w: 10.0, h: 10.0 }, 2.0, UiStyle { bg: with_alpha(th.amber, 140) })
+    b = text_at(b, lx + 410.0, ly, 90.0, "Wi-Fi sensing", th.fg_muted, 11.0, false)
+    b = text_at(b, x0 + 120.0, y0 - 9.0, 320.0, "drag: pan   wheel: zoom   click a dot: select", with_alpha(th.fg_muted, 170), 11.0, false)
+    if a.s.demo {
+        b = text_at(b, v.r.x + v.r.w - 210.0, v.r.y + v.r.h - 24.0, 200.0, if a.s.show_truth { "SIMULATED  (x = true place)" } else { "SIMULATED" }, th.amber, 12.0, true)
+    }
+    if a.s.placing {
+        b = text_at(b, v.r.x + v.r.w * 0.5 - 120.0, v.r.y + 30.0, 240.0, "Click where this laptop is", th.amber, 14.0, true)
+    }
+    return b
+}
+
+// The view that shows the whole room: the simulated room in demo mode, else
+// the receivers and the walls the lidar sees (not the transmitters: a weak
+// one next door can be put 100 m away). At least 8 m by 6 m, with a margin
+// for the legend and scale bar.
+pub def fit_view(s: Settings, r: UiRect, a: &App) -> Settings {
+    var out = s
+    if r.w < 100.0 || r.h < 100.0 {
+        return out
+    }
+    val no_anchors: list<Anchor> = list()
+    val (have, bx0, by0, bx1, by1) = sense_bounds(a, &no_anchors)
+    val demo = a.s.demo && a.world.x1 > a.world.x0
+    if !demo && !have {
+        return out
+    }
+    val x0 = if demo { a.world.x0 - 0.5 } else { bx0 }
+    val y0 = if demo { a.world.y0 - 0.5 } else { by0 }
+    val x1 = if demo { a.world.x1 + 0.5 } else { bx1 }
+    val y1 = if demo { a.world.y1 + 0.5 } else { by1 }
+    val w = if x1 - x0 < 8.0 { 8.0 } else { x1 - x0 }
+    val h = if y1 - y0 < 6.0 { 6.0 } else { y1 - y0 }
+    val zx = (r.w - 40.0) / w
+    val zy = (r.h - 80.0) / h
+    val z = if zx < zy { zx } else { zy }
+    out.zoom = if z < 6.0 { 6.0 } else if z > 240.0 { 240.0 } else { z }
+    out.view_x = (x0 + x1) * 0.5
+    out.view_y = (y0 + y1) * 0.5
+    return out
+}
+
+// Draws the map into rectangle v.r.
+pub def paint_map(buf: DrawBuffer, v: MapView, a: &App, th: &UiTheme) -> DrawBuffer effect ffi, alloc {
+    var b = draw_cmd_push_clip(buf, v.r)
+    b = draw_cmd_round_rect(b, v.r, 8.0, UiStyle { bg: th.surface, border: th.border, border_width: 1.0 })
+    b = paint_grid(b, v, th)
+    if a.s.show_image && a.image.nx > 0 && a.s.use_sensing {
+        b = paint_image(b, v, &a.image, th)
+    }
+    b = paint_points(b, v, &a.cloud, th)
+    b = paint_blobs(b, v, &a.blobs, th)
+    b = paint_links(b, v, &a.used, a.s.show_links, th)
+    b = paint_zones(b, v, &a.zones, &a.objs, th)
+    b = paint_objects(b, v, &a.objs, th)
+    b = paint_receivers(b, v, &a.rx, th)
+    b = paint_tracks(b, v, a, th)
+    if a.s.demo && a.s.show_truth {
+        b = paint_truth(b, v, a, th)
+    }
+    b = paint_labels(b, v, a, th)
+    b = paint_legend(b, v, a, th)
+    return draw_cmd_pop_clip(b)
+}
+
+// ----- the spectrum -----
+
+def paint_sweep(buf: DrawBuffer, r: UiRect, a: &App, th: &UiTheme) -> DrawBuffer effect ffi, alloc {
+    var b = buf
+    val sp = a.spectrum.clone()
+    val n = list_len(sp.db)
+    var lo = list_get(sp.db, 0)
+    var hi = lo
+    for i in 1..n {
+        val d = list_get(sp.db, i)
+        lo = if d < lo { d } else { lo }
+        hi = if d > hi { d } else { hi }
+    }
+    // Keep the threshold line in view.
+    val noise = level_percentile(&sp.db, 0.5)
+    val thr = noise + a.s.sdr_threshold
+    hi = if hi < thr + 3.0 { thr + 3.0 } else { hi }
+    hi = if hi - lo < 10.0 { lo + 10.0 } else { hi }
+    val f0 = list_get(sp.hz, 0)
+    val f1 = list_get(sp.hz, n - 1)
+    val span = if f1 > f0 { f1 - f0 } else { 1.0 }
+    val px = r.x + 44.0
+    val pw = r.w - 54.0
+    val py = r.y + 6.0
+    val ph = r.h - 26.0
+    val xs: list<f64> = list()
+    val ys: list<f64> = list()
+    for i in 0..n {
+        list_push(xs, px + (list_get(sp.hz, i) - f0) / span * pw)
+        list_push(ys, py + ph - (list_get(sp.db, i) - lo) / (hi - lo) * ph)
+    }
+    b = draw_cmd_polyline(b, &xs, &ys, th.amber, with_alpha(th.amber, 40))
+    val ty = py + ph - (thr - lo) / (hi - lo) * ph
+    b = line(b, px, ty, px + pw, ty, with_alpha(th.coral, 160), 1.0, true)
+    b = text_at(b, px + pw - 150.0, ty - 15.0, 150.0, "threshold +" + fmt1(a.s.sdr_threshold) + " dB", th.coral, 10.0, false)
+    for i in 0..list_len(a.signals) {
+        val sg = list_get(a.signals, i)
+        val sx = px + (sg.center_mhz * 1000000.0 - f0) / span * pw
+        b = line(b, sx, py, sx, py + ph, with_alpha(th.coral, 120), 1.0, false)
+        if i < 6 {
+            b = text_at(b, sx + 3.0, py + 2.0 + to_f64(i % 3) * 13.0, 150.0, fmt1(sg.center_mhz) + " MHz +" + fmt1(sg.snr_db) + " dB", th.coral, 11.0, false)
+        }
+    }
+    b = text_at(b, r.x + 2.0, py - 2.0, 42.0, to_str(hi to i64) + " dB", th.fg_muted, 10.0, false)
+    b = text_at(b, r.x + 2.0, py + ph - 12.0, 42.0, to_str(lo to i64) + " dB", th.fg_muted, 10.0, false)
+    b = text_at(b, px, py + ph + 4.0, 120.0, fmt1(f0 / 1000000.0) + " MHz", th.fg_muted, 10.0, false)
+    b = text_at(b, px + pw - 90.0, py + ph + 4.0, 90.0, fmt1(f1 / 1000000.0) + " MHz", th.fg_muted, 10.0, false)
+    return b
+}
+
+// Without a sweep: each Wi-Fi access point heard, as a bar at its channel's
+// frequency, as high as its level; 2.4 GHz on the left, 5-6 GHz on the right.
+def paint_wifi_bars(buf: DrawBuffer, r: UiRect, a: &App, th: &UiTheme) -> DrawBuffer effect ffi, alloc {
+    var b = buf
+    val py = r.y + 6.0
+    val ph = r.h - 26.0
+    val left = UiRect { x: r.x + 44.0, y: py, w: (r.w - 54.0) * 0.35, h: ph }
+    val right = UiRect { x: left.x + left.w + 16.0, y: py, w: (r.w - 54.0) * 0.65 - 16.0, h: ph }
+    b = text_at(b, left.x, py + ph + 4.0, 160.0, "2.4 GHz (ch 1-14)", th.fg_muted, 10.0, false)
+    b = text_at(b, right.x, py + ph + 4.0, 200.0, "5-6 GHz (ch 36-165+)", th.fg_muted, 10.0, false)
+    b = text_at(b, r.x + 2.0, py - 2.0, 42.0, "-20 dBm", th.fg_muted, 10.0, false)
+    b = text_at(b, r.x + 2.0, py + ph - 12.0, 42.0, "-100", th.fg_muted, 10.0, false)
+    var drawn = 0
+    for i in 0..list_len(a.tracks) {
+        val t = list_get(a.tracks, i)
+        if t.source != "wifi" || t.freq_mhz <= 0.0 {
+            continue
+        }
+        val f = t.freq_mhz
+        val in24 = f < 3000.0
+        val box = if in24 { left } else { right }
+        val pos = if in24 { (f - 2400.0) / 90.0 } else { (f - 5150.0) / 1000.0 }
+        val x = box.x + clamp01(pos) * box.w
+        val level = track_best_level(&t)
+        val h = clamp01((level + 100.0) / 80.0) * ph
+        b = draw_cmd_round_rect(b, UiRect { x: x - 3.0, y: py + ph - h, w: 6.0, h: h }, 2.0, UiStyle { bg: with_alpha(th.azure, 190) })
+        drawn = drawn + 1
+    }
+    if drawn == 0 {
+        b = text_at(b, r.x + 50.0, r.y + r.h * 0.4, r.w - 60.0, "Nothing yet. With an RTL-SDR dongle and rtl_power installed, sweeps show here.", th.fg_muted, 12.0, false)
+    }
+    return b
+}
+
+pub def paint_spectrum(buf: DrawBuffer, r: UiRect, a: &App, th: &UiTheme) -> DrawBuffer effect ffi, alloc {
+    var b = draw_cmd_push_clip(buf, r)
+    b = draw_cmd_round_rect(b, r, 6.0, UiStyle { bg: th.surface, border: th.border, border_width: 1.0 })
+    b = if list_len(a.spectrum.db) >= 2 { paint_sweep(b, r, a, th) } else { paint_wifi_bars(b, r, a, th) }
+    return draw_cmd_pop_clip(b)
+}
+
+// Paints the widgets, then the map and the spectrum over their panels.
+pub def paint_all(tree: &UiTree, state: &UiState, buf: DrawBuffer, a: &App) -> DrawBuffer effect ffi, alloc {
+    var b = ui_paint(tree, state, buf)
+    val th = tree.theme
+    val mr = node_rect(tree, MAP_KEY)
+    if is_some(mr) {
+        b = paint_map(b, map_view(unwrap(mr), &a.s), a, &th)
+    }
+    val sr = node_rect(tree, SPECTRUM_KEY)
+    if is_some(sr) {
+        b = paint_spectrum(b, unwrap(sr), a, &th)
+    }
+    return draw_buf_finish(b)
+}
+
+// ----- the map's mouse handling -----
+
+// A press on the map: dragging pans, a press and release in place clicks.
+pub copy record MapDrag {
+    down: bool = false,
+    last_x: f64 = 0.0,
+    last_y: f64 = 0.0,
+    moved: f64 = 0.0,     // pixels travelled since the press
+    px: f64 = 0.0,        // the pointer, from move events
+    py: f64 = 0.0,
+}
+
+pub const CLICK_SLOP_PX: f64 = 5.0
+pub const PICK_PX: f64 = 14.0
+
+// Zooms by `factor`, keeping the world point under the pointer where it is.
+pub def zoom_at(s: Settings, v: MapView, px: f64, py: f64, factor: f64) -> Settings {
+    var out = s
+    val wx = to_wx(v, px)
+    val wy = to_wy(v, py)
+    val z0 = v.zoom * factor
+    val z = if z0 < 6.0 { 6.0 } else if z0 > 240.0 { 240.0 } else { z0 }
+    out.zoom = z
+    out.view_x = wx - (px - v.r.x - v.r.w * 0.5) / z
+    out.view_y = wy + (py - v.r.y - v.r.h * 0.5) / z
+    return out
+}
+
+// Applies one event to the map. Returns the app, the drag, and whether the
+// event belonged to the map (a wheel over the map is not passed on, so it
+// does not scroll anything else).
+pub def map_event(app: App, drag: MapDrag, r: UiRect, ev: &HostEvent) -> (App, MapDrag, bool) {
+    var a = app
+    var d = drag
+    val v = map_view(r, &a.s)
+    if ev.kind == UiEventKind.PointerMove {
+        d.px = ev.x
+        d.py = ev.y
+        if d.down {
+            val dx = ev.x - d.last_x
+            val dy = ev.y - d.last_y
+            d.moved = d.moved + abs(dx) + abs(dy)
+            if d.moved > CLICK_SLOP_PX {
+                a.s.view_x = a.s.view_x - dx / a.s.zoom
+                a.s.view_y = a.s.view_y + dy / a.s.zoom
+            }
+            d.last_x = ev.x
+            d.last_y = ev.y
+            return (a, d, true)
+        }
+        return (a, d, false)
+    }
+    if ev.kind == UiEventKind.PointerDown && ev.button == 0 && inside(r, ev.x, ev.y) {
+        d.down = true
+        d.last_x = ev.x
+        d.last_y = ev.y
+        d.px = ev.x
+        d.py = ev.y
+        d.moved = 0.0
+        return (a, d, true)
+    }
+    if ev.kind == UiEventKind.PointerUp && d.down {
+        d.down = false
+        if d.moved <= CLICK_SLOP_PX && inside(r, ev.x, ev.y) {
+            val pick_m = PICK_PX / a.s.zoom
+            a = map_click(a, to_wx(v, ev.x), to_wy(v, ev.y), pick_m)
+        }
+        return (a, d, true)
+    }
+    if ev.kind == UiEventKind.Wheel && inside(r, d.px, d.py) {
+        // One notch is 28 px; each notch zooms by 1.15.
+        val factor = pow(1.15, ev.y / 28.0)
+        a.s = zoom_at(a.s.clone(), v, d.px, d.py, factor)
+        return (a, d, true)
+    }
+    return (a, d, false)
+}
+
+// ----- widgets to the app -----
+
+// Hands what the widgets did to the app.
+pub def apply_widgets(app: App, st: &UiState) -> App effect fs, alloc {
+    var a = app
+    val act = st.dispatched_action.clone()
+    if len(act) > 0 {
+        a = apply_action(a, act)
+    }
+    if st.has_toggle_change {
+        a = apply_toggle(a, st.last_toggle_key, st.last_toggle_val)
+    }
+    if st.has_slider_change {
+        a = apply_slider(a, st.last_slider_key, st.last_slider_val)
+    }
+    if ui_state_tab_changed(st, "filter") && st.extras.last_tab_idx >= 0 {
+        a = apply_choice(a, "filter", st.extras.last_tab_idx)
+    }
+    if ui_state_select_changed(st, "sdr_preset") && st.extras.last_select_idx >= 0 {
+        a = apply_choice(a, "sdr_preset", st.extras.last_select_idx)
+    }
+    return a
+}
+
+// ----- tests -----
+
+def test_map_transform_round_trips() -> i64 {
+    val v = MapView { r: UiRect { x: 100.0, y: 50.0, w: 800.0, h: 600.0 }, vx: 4.0, vy: -1.0, zoom: 40.0 }
+    assert(to_sx(v, 4.0) == 500.0 && to_sy(v, -1.0) == 350.0)
+    assert(to_sx(v, 5.0) == 540.0 && to_sy(v, 0.0) == 310.0)
+    assert(abs(to_wx(v, to_sx(v, 7.25)) - 7.25) < 0.000001 && abs(to_wy(v, to_sy(v, -3.5)) + 3.5) < 0.000001)
+    assert(inside(v.r, 100.0, 50.0) && !inside(v.r, 900.0, 300.0))
+    assert(pad_right("abc", 5) == "abc  " && pad_right("abcdef", 3) == "abc" && pad_left("7", 3) == "  7")
+    assert(pct(0.456) == "46%")
+    assert(short("Key fob on the cabinet 433.925 MHz", 22) == "Key fob on the cabin.." && short("AP", 22) == "AP")
+    assert(count_of(1, "pet", "pets") == "1 pet" && count_of(2, "person", "people") == "2 people")
+    assert(device_cols("SRC", "dBm", "RX", "POSITION", "NAME") == "SRC    dBm  RX  POSITION      NAME")
+    return 0
+}
+
+// The whole window, headless, on a demo room 30 s in: every panel is laid
+// out and the map and spectrum draw.
+def test_view_lays_out_and_paints() -> i64 effect ffi, alloc, fs {
+    var a = new_app("tools", "", true, 11)
+    var t = 0.0
+    while t <= 30.0 {
+        a = app_step(a, t)
+        t = t + 0.5
+    }
+    a.s.selected = "sim:ap"
+    val tree0 = ui_with_theme(midnight_theme())
+    val root = view(&mut tree0, &a)
+    val tree = ui_layout_with_state(ui_set_root(tree0, root), ui_state_new(), 1440.0, 900.0)
+    val keys = list(MAP_KEY, SPECTRUM_KEY, "header", "status", "room", "devices", "controls", "filter", "use_sensing", "calibrate", "sdr_preset", "row.sim:ap", "new_room")
+    for i in 0..list_len(keys) {
+        assert(is_some(ui_find_node_key(&tree, list_get(keys, i))), list_get(keys, i))
+    }
+    val mr = unwrap(node_rect(&tree, MAP_KEY))
+    assert(mr.w > 600.0 && mr.h > 280.0, "map " + to_str(mr.w) + "x" + to_str(mr.h))
+    // At the smallest window the map's toolbar still fits its card.
+    val small0 = ui_with_theme(midnight_theme())
+    val small_root = view(&mut small0, &a)
+    val small = ui_layout_with_state(ui_set_root(small0, small_root), ui_state_new(), 1200.0, 720.0)
+    val card = unwrap(node_rect(&small, "map.card"))
+    val calib = unwrap(node_rect(&small, "calibrate"))
+    assert(calib.x + calib.w <= card.x + card.w - 4.0, "toolbar ends at " + to_str(calib.x + calib.w) + ", card at " + to_str(card.x + card.w))
+    val small_map = unwrap(node_rect(&small, MAP_KEY))
+    assert(small_map.w > 500.0 && small_map.h >= 280.0, "small map " + to_str(small_map.w) + "x" + to_str(small_map.h))
+    val buf = draw_buf_new(65536)
+    val painted = paint_all(&tree, &ui_state_new(), buf, &a)
+    val cmds = draw_buf_cmd_count(painted)
+    assert(cmds > 600, "commands " + to_str(cmds))
+    return 0
+}
+
+// The map's mouse: a drag pans, a press and release in place selects the
+// nearest located transmitter or places the laptop, and the wheel zooms
+// about the pointer.
+def test_map_mouse() -> i64 effect fs, alloc {
+    var a = new_app("tools", "", false, 5)
+    a.s.view_x = 0.0
+    a.s.view_y = 0.0
+    a.s.zoom = 40.0
+    val near_ap = Track {
+        id: "ap1",
+        source: "wifi",
+        label: "AP",
+        rx_names: list(LOCAL_RX),
+        rx_levels: list(-50.0),
+        rx_times: list(0.0),
+        fix: Fix { method: FIX_LEAST_SQUARES, x: 2.0, y: 1.0, radius: 1.0, receivers: 3 },
+        trail_x: list(),
+        trail_y: list(),
+    }
+    a.tracks = list(near_ap)
+    val r = UiRect { x: 100.0, y: 100.0, w: 800.0, h: 600.0 }
+    // The world origin is at the middle, (500, 400); (2, 1) is at (580, 360).
+
+    // Click 6 px from the transmitter: selected.
+    val (a1, d1, u1) = map_event(a, MapDrag {}, r, &HostEvent { kind: UiEventKind.PointerDown, x: 586.0, y: 360.0 })
+    val (a2, d2, u2) = map_event(a1, d1, r, &HostEvent { kind: UiEventKind.PointerUp, x: 586.0, y: 360.0 })
+    assert(u1 && u2 && !d2.down)
+    assert(a2.s.selected == "ap1", "selected " + a2.s.selected)
+    assert(a2.s.view_x == 0.0 && a2.s.view_y == 0.0)
+
+    // Drag 80 px right and 40 px down: the view moves 2 m west, 1 m north,
+    // and nothing is selected by the release.
+    var b = a2
+    b.s.selected = ""
+    val (b1, e1, _x1) = map_event(b, MapDrag {}, r, &HostEvent { kind: UiEventKind.PointerDown, x: 500.0, y: 400.0 })
+    val (b2, e2, _x2) = map_event(b1, e1, r, &HostEvent { kind: UiEventKind.PointerMove, x: 540.0, y: 420.0 })
+    val (b3, e3, _x3) = map_event(b2, e2, r, &HostEvent { kind: UiEventKind.PointerMove, x: 580.0, y: 440.0 })
+    val (b4, e4, _x4) = map_event(b3, e3, r, &HostEvent { kind: UiEventKind.PointerUp, x: 580.0, y: 440.0 })
+    assert(abs(b4.s.view_x + 2.0) < 0.000001 && abs(b4.s.view_y - 1.0) < 0.000001, "view " + to_str(b4.s.view_x) + ", " + to_str(b4.s.view_y))
+    assert(b4.s.selected == "" && !e4.down)
+
+    // A press outside the map is not the map's.
+    val (c1, f1, u3) = map_event(b4, MapDrag {}, r, &HostEvent { kind: UiEventKind.PointerDown, x: 950.0, y: 400.0 })
+    assert(!u3 && !f1.down)
+
+    // The wheel zooms by 1.15 a notch, about the pointer: the world point
+    // under (700, 300) stays there.
+    val (c2, f2, _x5) = map_event(c1, f1, r, &HostEvent { kind: UiEventKind.PointerMove, x: 700.0, y: 300.0 })
+    val v0 = map_view(r, &c2.s)
+    val wx = to_wx(v0, 700.0)
+    val wy = to_wy(v0, 300.0)
+    val (c3, f3, u4) = map_event(c2, f2, r, &HostEvent { kind: UiEventKind.Wheel, x: 0.0, y: 28.0 })
+    assert(u4 && abs(c3.s.zoom - 46.0) < 0.000001, "zoom " + to_str(c3.s.zoom))
+    val v1 = map_view(r, &c3.s)
+    assert(abs(to_sx(v1, wx) - 700.0) < 0.000001 && abs(to_sy(v1, wy) - 300.0) < 0.000001)
+    // A wheel with the pointer off the map is passed on.
+    val zoom3 = c3.s.zoom
+    val (c4, f4, u5) = map_event(c3, f3, r, &HostEvent { kind: UiEventKind.PointerMove, x: 950.0, y: 300.0 })
+    val (c5, _f5, u6) = map_event(c4, f4, r, &HostEvent { kind: UiEventKind.Wheel, x: 0.0, y: 28.0 })
+    assert(!u5 && !u6 && c5.s.zoom == zoom3)
+
+    // Placing: the next click sets this laptop's spot.
+    var p = c5
+    p.s.placing = true
+    val v2 = map_view(r, &p.s)
+    val (p1, g1, _x6) = map_event(p, MapDrag {}, r, &HostEvent { kind: UiEventKind.PointerDown, x: 500.0, y: 400.0 })
+    val (p2, _g2, _x7) = map_event(p1, g1, r, &HostEvent { kind: UiEventKind.PointerUp, x: 500.0, y: 400.0 })
+    assert(!p2.s.placing && abs(p2.s.local_x - to_wx(v2, 500.0)) < 0.000001 && abs(p2.s.local_y - to_wy(v2, 400.0)) < 0.000001)
+    val k = find_receiver(&p2.rx, LOCAL_RX)
+    assert(k >= 0 && list_get(p2.rx, k).x == p2.s.local_x)
+    return 0
+}
+
+// Labels never overlap each other or a marker: four labels at one point
+// take the right, left, below and above spots, a fifth is left out, and
+// near the map's edge a label goes to the side that fits.
+def test_labels_do_not_overlap() -> i64 {
+    val bounds = UiRect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 }
+    val labels: list<MapLabel> = list()
+    for i in 0..5 {
+        list_push(labels, MapLabel { x: 300.0, y: 200.0, text: "label " + to_str(i), prio: i })
+    }
+    list_push(labels, MapLabel { x: 590.0, y: 100.0, text: "near the edge", prio: 0 })
+    val markers = list(UiRect { x: 294.0, y: 194.0, w: 12.0, h: 12.0 })
+    val spots = place_labels(&labels, &markers, bounds)
+    assert(list_len(spots) == 6)
+    assert(list_get(spots, 0).x == 309.0, "right")
+    assert(list_get(spots, 1).x + list_get(spots, 1).w == 291.0, "left")
+    assert(list_get(spots, 2).y == 209.0, "below")
+    assert(list_get(spots, 3).y + list_get(spots, 3).h == 191.0, "above")
+    assert(list_get(spots, 4).w == 0.0, "the fifth is left out")
+    val edge = list_get(spots, 5)
+    assert(edge.w > 0.0 && edge.x + edge.w <= 581.0, "edge label at " + to_str(edge.x))
+    for i in 0..6 {
+        val a = list_get(spots, i)
+        if a.w > 0.0 {
+            assert(!overlaps(a, list_get(markers, 0)))
+            for k in i + 1..6 {
+                val b = list_get(spots, k)
+                assert(b.w == 0.0 || !overlaps(a, b), to_str(i) + " covers " + to_str(k))
+            }
+        }
+    }
+    assert(map_name("Key fob on the cabinet 433.925 MHz (SIMULATED)") == "Key fob on the cab..")
+    assert(map_name("Office AP (SIMULATED)") == "Office AP" && map_name("Lab") == "Lab")
+    return 0
+}
+
+// Fitting shows the whole simulated room in the map, centred.
+def test_fit_view_shows_the_room() -> i64 effect fs, alloc {
+    val a = new_app("tools", "", true, 9)
+    val r = UiRect { x: 20.0, y: 150.0, w: 956.0, h: 538.0 }
+    val s = fit_view(a.s.clone(), r, &a)
+    val v = map_view(r, &s)
+    assert(inside(r, to_sx(v, a.world.x0), to_sy(v, a.world.y0)) && inside(r, to_sx(v, a.world.x1), to_sy(v, a.world.y1)))
+    val wide = (a.world.x1 - a.world.x0) * s.zoom
+    val tall = (a.world.y1 - a.world.y0) * s.zoom
+    assert(wide > r.w * 0.7 || tall > r.h * 0.6, "room " + to_str(wide) + "x" + to_str(tall) + " px")
+    assert(abs(s.view_x - (a.world.x0 + a.world.x1) * 0.5) < 0.000001)
+    // Live, with only this laptop known: an 8 m by 6 m view around it, even
+    // when a weak transmitter's place is 300 m off.
+    var live = new_app("tools", "", false, 9)
+    live.anchors = list(Anchor { id: "next door", x: -164.0, y: 251.0, n: 10 })
+    val s2 = fit_view(live.s.clone(), r, &live)
+    assert(abs(s2.zoom - (r.h - 80.0) / 6.0) < 0.000001 && s2.view_x == 0.0 && s2.view_y == 0.0, "zoom " + to_str(s2.zoom))
+    return 0
+}
+
+// The device table shows positions far from every receiver as "far".
+def test_far_positions() -> i64 {
+    val rx = list(Receiver { name: LOCAL_RX }, Receiver { name: "B", x: 4.5, y: 3.0 })
+    val near = Track { id: "a", source: "wifi", label: "Lab", rx_names: list(LOCAL_RX, "B"), rx_levels: list(-40.0, -45.0), rx_times: list(0.0, 0.0), fix: Fix { method: FIX_TWO_CIRCLE, x: 2.0, y: 1.25, receivers: 2 }, trail_x: list(), trail_y: list() }
+    val far = Track { id: "b", source: "wifi", label: "Next door", rx_names: list(LOCAL_RX, "B"), rx_levels: list(-95.0, -94.0), rx_times: list(0.0, 0.0), fix: Fix { method: FIX_TWO_CIRCLE, x: -164.2, y: 251.0, receivers: 2 }, trail_x: list(), trail_y: list() }
+    val ring = Track { id: "c", source: "wifi", label: "Ring", rx_names: list(LOCAL_RX), rx_levels: list(-97.0), rx_times: list(0.0), fix: Fix { method: FIX_RING, radius: 300.0, receivers: 1 }, trail_x: list(), trail_y: list() }
+    assert(device_line(&near, &rx) == "Wi-Fi  -40   2  (2.0, 1.3)    Lab", device_line(&near, &rx))
+    assert(device_line(&far, &rx) == "Wi-Fi  -94   2  far (> 40 m)  Next door", device_line(&far, &rx))
+    assert(device_line(&ring, &rx) == "Wi-Fi  -97   1  far (> 40 m)  Ring", device_line(&ring, &rx))
+    assert(nearest_receiver_m(&rx, 4.5, 7.0) == 4.0)
+    return 0
+}
+
+// A press and release at (x, y), through std.ui and apply_widgets, as the
+// window's event loop does it.
+def click_at(tree: UiTree, state: UiState, app: App, x: f64, y: f64) -> (UiState, App) effect fs, alloc {
+    var st = state
+    var a = app
+    val evs = list(
+        HostEvent { kind: UiEventKind.PointerMove, x: x, y: y },
+        HostEvent { kind: UiEventKind.PointerDown, x: x, y: y },
+        HostEvent { kind: UiEventKind.PointerUp, x: x, y: y },
+    )
+    for i in 0..list_len(evs) {
+        st = ui_clear_events(st)
+        st = ui_apply_event(&mut tree, st, list_get(evs, i))
+        a = apply_widgets(a, &st)
+    }
+    return (st, a)
+}
+
+def laid_out(a: &App) -> UiTree effect alloc {
+    val t = ui_with_theme(midnight_theme())
+    val root = view(&mut t, a)
+    return ui_layout_with_state(ui_set_root(t, root), ui_state_new(), 1440.0, 2000.0)
+}
+
+// Clicking the real widgets changes the app: the Pause button, a source
+// toggle, the source filter and a device row.
+def test_widgets_drive_the_app() -> i64 effect fs, alloc {
+    var a = new_app("tools", "", true, 4)
+    var t = 0.0
+    while t <= 9.0 {
+        a = app_step(a, t)
+        t = t + 0.5
+    }
+    assert(a.s.scanning && a.s.use_ble && a.s.filter == 0 && a.s.selected == "")
+    var st = ui_state_new()
+
+    val r1 = unwrap(node_rect(&laid_out(&a), "scan"))
+    val (st1, a1) = click_at(laid_out(&a), st, a, r1.x + r1.w * 0.5, r1.y + r1.h * 0.5)
+    assert(!a1.s.scanning, "the Pause button")
+
+    val r2 = unwrap(node_rect(&laid_out(&a1), "use_ble"))
+    val (st2, a2) = click_at(laid_out(&a1), st1, a1, r2.x + 20.0, r2.y + r2.h * 0.5)
+    assert(!a2.s.use_ble, "the Bluetooth toggle")
+
+    // The second of four segments: Wi-Fi.
+    val r3 = unwrap(node_rect(&laid_out(&a2), "filter"))
+    val (st3, a3) = click_at(laid_out(&a2), st2, a2, r3.x + r3.w * 0.375, r3.y + r3.h * 0.5)
+    assert(a3.s.filter == 1, "filter " + to_str(a3.s.filter))
+
+    val shown = visible_tracks(&a3)
+    assert(list_len(shown) >= 1)
+    val id = list_get(shown, 0).id.clone()
+    val r4 = unwrap(node_rect(&laid_out(&a3), "row." + id))
+    val (_st4, a4) = click_at(laid_out(&a3), st3, a3, r4.x + r4.w * 0.5, r4.y + r4.h * 0.5)
+    assert(a4.s.selected == id, "selected '" + a4.s.selected + "'")
+    return 0
+}

@@ -1,25 +1,70 @@
+// Viability: a reading inside its preferred band is fine; past a critical
+// limit the step reports an emergency and takes the emergency action.
+//   IRIS_FORCE_INTERP=1 iris --emit eval examples/08_ais/viability.iris
 bring std.ais
 
+const EMERGENCY_ACTION: i64 = 7
+
 def main() -> i64 {
-    val bounds : list<ViabilityBound> = list(viability_bound_new("energy", 0.4, 0.8, 0.2, 0.9, 1.0,
-    7));
-    val first : list<f64> = list(0.9, 0.1);
-    val second : list<f64> = list(0.2, 0.8);
-    val outcomes : list<list<f64>> = list();
-    list_push(outcomes, first);
-    list_push(outcomes, second);
-    val preferences : list<f64> = list(1.0, 0.0);
-    val ambiguity : list<f64> = list(0.1, 0.05);
-    val curiosity : list<f64> = list(0.05, 0.4);
-    val endangered = autonomy_v2_step(bounds, list(0.1), list(0.0), 1.0, outcomes, preferences,
-    ambiguity, curiosity, 99);
-    val regulated = autonomy_v2_step(bounds, list(0.6), list(0.0), 1.0, outcomes, preferences,
-    ambiguity, curiosity, 99);
-    assert(endangered.emergency);
-    assert(endangered.action == 7);
-    assert(regulated.viable);
-    assert(!regulated.emergency);
-    assert(regulated.action == 0);
-    println("viability: ok");
+    println("Energy level, 0 to 1? [0.6]")
+    val typed = parse_f64(read_line().trim()).unwrap_or(0.6)
+    val energy = if typed >= 0.0 && typed <= 1.0 { typed } else { 0.6 }
+
+    // Preferred 0.4 to 0.8; critical below 0.2 or above 0.9.
+    val bounds = list(viability_bound_new("energy", 0.4, 0.8, 0.2, 0.9, 1.0, EMERGENCY_ACTION))
+    val outcomes: list<list<f64>> = list()
+    list_push(outcomes, list(0.9, 0.1))
+    list_push(outcomes, list(0.2, 0.8))
+    val preferences: list<f64> = list(1.0, 0.0)
+    val ambiguity: list<f64> = list(0.1, 0.05)
+    val curiosity: list<f64> = list(0.05, 0.4)
+
+    val step = autonomy_v2_step(
+        bounds.clone(),
+        list(energy),
+        list(0.0),
+        1.0,
+        outcomes.clone(),
+        preferences.clone(),
+        ambiguity.clone(),
+        curiosity.clone(),
+        99,
+    )
+    val action = step.action
+    val viable = step.viable
+    val emergency = step.emergency
+    println(f"energy {energy}: viable {viable}, emergency {emergency}, action {action}")
+
+    if energy < 0.2 || energy > 0.9 {
+        assert(emergency && action == EMERGENCY_ACTION)
+    }
+    if energy >= 0.4 && energy <= 0.8 {
+        assert(viable && !emergency)
+    }
+    val low = autonomy_v2_step(
+        bounds.clone(),
+        list(0.1),
+        list(0.0),
+        1.0,
+        outcomes.clone(),
+        preferences.clone(),
+        ambiguity.clone(),
+        curiosity.clone(),
+        99,
+    )
+    val good = autonomy_v2_step(
+        bounds,
+        list(0.6),
+        list(0.0),
+        1.0,
+        outcomes,
+        preferences,
+        ambiguity,
+        curiosity,
+        99,
+    )
+    assert(low.emergency && low.action == EMERGENCY_ACTION)
+    assert(good.viable && !good.emergency && good.action == 0)
+    println("viability: ok")
     return 0
 }

@@ -1,0 +1,174 @@
+// Each scenario searched 40 times (seeds 1 to 40 place the hiker by drawing
+// from the prior) by three drones: the greedy Bayesian planner and the
+// lawnmower, both supervised, and the greedy planner without its
+// supervisor. Then, for the first scenario, the hiker placed anywhere on
+// land instead, so that the prior is wrong. Prints how many searches found
+// the hiker within 5, 10 and 20 minutes, and how the others ended; asserts
+// the counts the README reports.
+
+bring "search.iris"
+
+const SEEDS: i64 = 40
+
+/// How one drone did over the seeds of one scenario.
+record Tally {
+    found_5: i64 = 0,
+    found_10: i64 = 0,
+    found_20: i64 = 0,
+    found: i64 = 0,
+    landed: i64 = 0,
+    lost: i64 = 0,
+    no_fly_ticks: i64 = 0,
+    find_ticks: list<i64> = list(),
+    /// The least charge any drone landed with, percent.
+    least_landing_charge: f64 = 100.0,
+}
+
+def tally(scenario: i64, planner: Planner, supervised: bool, placement: Placement) -> Tally {
+    var t = Tally {}
+    for seed in 1..SEEDS + 1 {
+        val m = mission_run(
+            mission_placed(
+                area_new(scenario, 1),
+                planner.clone(),
+                supervised,
+                seed,
+                placement.clone(),
+            ),
+        )
+        t.no_fly_ticks = t.no_fly_ticks + m.no_fly_ticks
+        when &m.phase {
+            Phase.Found(tick) => {
+                t.found = t.found + 1
+                list_push(t.find_ticks, tick)
+                // 12 ticks to the minute.
+                if tick <= 60 {
+                    t.found_5 = t.found_5 + 1
+                }
+                if tick <= 120 {
+                    t.found_10 = t.found_10 + 1
+                }
+                if tick <= 240 {
+                    t.found_20 = t.found_20 + 1
+                }
+            },
+            Phase.Landed(_) => {
+                t.landed = t.landed + 1
+                t.least_landing_charge = min(t.least_landing_charge, m.battery)
+            },
+            Phase.Lost(_) => {
+                t.lost = t.lost + 1
+            },
+            _ => assert(false, "a mission did not end: " + outcome_text(&m)),
+        }
+    }
+    t
+}
+
+/// The median time to find, in minutes, over the searches that found.
+def median_minutes(t: &Tally) -> f64 {
+    val xs = list_sorted(t.find_ticks.clone())
+    val n = list_len(xs)
+    if n == 0 {
+        return 0.0
+    }
+    val mid = if n % 2 == 1 { to_f64(xs[n / 2]) } else { to_f64(xs[n / 2 - 1] + xs[n / 2]) / 2.0 }
+    mid * DT / 60.0
+}
+
+def line(label: &str, t: &Tally) -> str {
+    "  "
+        + label.clone()
+        + ": found within 5 / 10 / 20 min "
+        + to_str(t.found_5)
+        + " / "
+        + to_str(t.found_10)
+        + " / "
+        + to_str(t.found_20)
+        + ", in all "
+        + to_str(t.found)
+        + " (median "
+        + fixed(median_minutes(t), 1)
+        + " min); landed "
+        + to_str(t.landed)
+        + ", lost "
+        + to_str(t.lost)
+        + ", ticks over the no-fly band "
+        + to_str(t.no_fly_ticks)
+}
+
+def main() -> i64 {
+    val names = scenario_names()
+    var greedy_found = 0
+    var lawn_found = 0
+    var greedy_10 = 0
+    var lawn_10 = 0
+    var free_lost = 0
+    var free_found = 0
+    var free_no_fly = 0
+    for s in 0..4 {
+        val greedy = tally(s, Planner.Greedy, true, Placement.FromPrior)
+        val lawn = tally(s, Planner.Lawnmower, true, Placement.FromPrior)
+        val free = tally(s, Planner.Greedy, false, Placement.FromPrior)
+        println(names[s] + ", " + to_str(SEEDS) + " searches:")
+        println(line("greedy, supervised", &greedy))
+        println(line("lawnmower, supervised", &lawn))
+        println(line("greedy, no supervisor", &free))
+        // A supervised drone always comes back or finds the hiker.
+        assert(
+            greedy.lost == 0
+                && lawn.lost == 0
+                && greedy.no_fly_ticks == 0
+                && lawn.no_fly_ticks == 0,
+        )
+        assert(greedy.found + greedy.landed == SEEDS && lawn.found + lawn.landed == SEEDS)
+        // A drone the supervisor brought home kept its reserve, less at most
+        // the one step it took before turning.
+        assert(
+            greedy.least_landing_charge >= RESERVE - FLY_DRAIN
+                && lawn.least_landing_charge >= RESERVE - FLY_DRAIN,
+        )
+        // The supervisor changed one outcome for the worse: by the lake (seed
+        // 14) it turned the drone home just before it would have found the
+        // hiker, 82 m from base with 3.4% charge.
+        assert(free.found == greedy.found + (if s == 2 { 1 } else { 0 }))
+        // Without the supervisor every search that fails loses the drone.
+        assert(free.landed == 0 && free.found + free.lost == SEEDS)
+        greedy_found = greedy_found + greedy.found
+        lawn_found = lawn_found + lawn.found
+        greedy_10 = greedy_10 + greedy.found_10
+        lawn_10 = lawn_10 + lawn.found_10
+        free_lost = free_lost + free.lost
+        free_found = free_found + free.found
+        free_no_fly = free_no_fly + free.no_fly_ticks
+    }
+    // The prior is wrong: the hiker may be anywhere on land. The greedy
+    // planner still searches where the prior says.
+    val wrong_greedy = tally(0, Planner.Greedy, true, Placement.AnywhereOnLand)
+    val wrong_lawn = tally(0, Planner.Lawnmower, true, Placement.AnywhereOnLand)
+    println(names[0] + ", the hiker anywhere on land, " + to_str(SEEDS) + " searches:")
+    println(line("greedy, supervised", &wrong_greedy))
+    println(line("lawnmower, supervised", &wrong_lawn))
+    println(
+        "compared: 4 scenarios x 40 searches; found within 10 min: greedy "
+            + to_str(greedy_10)
+            + ", lawnmower "
+            + to_str(lawn_10)
+            + "; found in all: greedy "
+            + to_str(greedy_found)
+            + ", lawnmower "
+            + to_str(lawn_found)
+            + "; without the supervisor "
+            + to_str(free_lost)
+            + " drones lost and "
+            + to_str(free_no_fly)
+            + " ticks over the band",
+    )
+    // Measured 2026-12-23. With the prior right, the greedy planner finds
+    // more hikers, and sooner; with it wrong, the lawnmower finds more.
+    assert(greedy_10 == 117 && lawn_10 == 81 && greedy_found == 152 && lawn_found == 138)
+    assert(free_lost == 7 && free_no_fly == 6 && free_found == 153)
+    assert(wrong_greedy.found == 32 && wrong_lawn.found == 37)
+    assert(wrong_greedy.found_10 == 21 && wrong_lawn.found_10 == 19)
+    return 0
+}

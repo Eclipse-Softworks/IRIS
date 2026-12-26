@@ -1,0 +1,113 @@
+[
+  {
+    "name": "day_trader_risk_and_alpha_canary",
+    "steps": [
+      {
+        "gateway": "decide_trade",
+        "input": {
+          "score": 88,
+          "drawdown_breach": true,
+          "insufficient_cash": false,
+          "max_pos_exceeded": false,
+          "has_position": false
+        },
+        "expected": {
+          "action": "HOLD"
+        }
+      },
+      {
+        "gateway": "decide_trade",
+        "input": {
+          "score": 88,
+          "drawdown_breach": false,
+          "insufficient_cash": true,
+          "max_pos_exceeded": false,
+          "has_position": false
+        },
+        "expected": {
+          "action": "HOLD"
+        }
+      },
+      {
+        "gateway": "decide_trade",
+        "input": {
+          "score": 88,
+          "drawdown_breach": false,
+          "insufficient_cash": false,
+          "max_pos_exceeded": true,
+          "has_position": false
+        },
+        "expected": {
+          "action": "HOLD"
+        }
+      },
+      {
+        "gateway": "decide_trade",
+        "input": {
+          "score": -60,
+          "drawdown_breach": false,
+          "insufficient_cash": false,
+          "max_pos_exceeded": false,
+          "has_position": true
+        },
+        "expected": {
+          "action": "SELL"
+        }
+      },
+      {
+        "gateway": "decide_trade",
+        "input": {
+          "score": 72,
+          "drawdown_breach": false,
+          "insufficient_cash": false,
+          "max_pos_exceeded": false,
+          "has_position": false
+        },
+        "expected": {
+          "action": "BUY"
+        }
+      },
+      {
+        "gateway": "decide_trade",
+        "input": {
+          "score": 85,
+          "drawdown_breach": false,
+          "insufficient_cash": false,
+          "max_pos_exceeded": false,
+          "has_position": false
+        },
+        "expected": {
+          "action": "BUY"
+        }
+      },
+      {
+        "gateway": "decide_trade",
+        "input": {
+          "score": -88,
+          "drawdown_breach": true,
+          "insufficient_cash": false,
+          "max_pos_exceeded": false,
+          "has_position": false,
+          "pos_dir": 0
+        },
+        "expected": {
+          "action": "HOLD"
+        }
+      },
+      {
+        "gateway": "decide_trade",
+        "input": {
+          "score": 60,
+          "drawdown_breach": false,
+          "insufficient_cash": false,
+          "max_pos_exceeded": false,
+          "has_position": true,
+          "pos_dir": -1
+        },
+        "expected": {
+          "action": "COVER"
+        }
+      }
+    ]
+  }
+]

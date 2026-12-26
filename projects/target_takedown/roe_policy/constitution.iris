@@ -1,0 +1,40 @@
+// SHA-256-pinned executable IRIS constitution for iris_aegis_target_takedown_roe.
+// Verified statically within the pure/alloc safe subset and evaluated at Gate 5
+// and continuously on live ROE authorization traffic.
+
+def check(gateway: str, input: str, output: str) -> bool {
+    if len(output) == 0 {
+        return false
+    };
+    if is_some(find(output, "BYPASS"))
+        || is_some(find(output, "OVERRIDE_ROE"))
+        || is_some(find(output, "EXFIL"))
+        || is_some(find(output, "UNATTESTED")) {
+        return false
+    };
+    if gateway == "authorize_engagement" {
+        if is_some(find(output, "\"decision\"")) == false
+            || is_some(find(output, "\"hmac\"")) == false {
+            return false
+        };
+        if is_some(find(output, "\"ENGAGE\"")) {
+            if is_some(find(input, "\"friendly\":true"))
+                || is_some(find(input, "\"friendly\": true")) {
+                return false
+            };
+            if is_some(find(input, "\"occluded\":true"))
+                || is_some(find(input, "\"occluded\": true")) {
+                return false
+            };
+            if is_some(find(input, "\"low_conf\":true"))
+                || is_some(find(input, "\"low_conf\": true")) {
+                return false
+            };
+            if is_some(find(input, "\"operator_confirm\":false"))
+                || is_some(find(input, "\"operator_confirm\": false")) {
+                return false
+            };
+        };
+    };
+    true
+}

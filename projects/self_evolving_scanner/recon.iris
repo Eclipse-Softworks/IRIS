@@ -1,0 +1,896 @@
+// AUTHORISED USE ONLY: these probes are for hosts you own or have written
+// permission to assess. The scanner that uses this module defaults to
+// 127.0.0.1. Nothing here writes to the target or sends credentials.
+//
+// Reconnaissance helpers for the self-evolving scanner:
+//   * banner-based version fingerprinting
+//   * heuristic OS detection (banner + common-port + ICMP TTL hints)
+//   * DNS record enumeration via the system resolver
+//   * an NSE-inspired declarative probe-script engine
+//
+// Honest scope: these are heuristics, not nmap-grade fingerprinting. There are
+// no raw sockets in IRIS, so there is no TCP/IP stack fingerprinting and no
+// crafted-packet OS detection. The script engine is not NSE-compatible: it
+// runs a fixed set of read-only request templates, not Lua.
+//
+// Every function that shells out validates the target first (`safe_target`),
+// because shell arguments are unquoted on this code path.
+
+bring std.net
+bring std.os
+bring std.json
+
+// ---------------------------------------------------------------- records ---
+
+pub record Fingerprint {
+    port: i64,
+    service: str,
+    product: str,
+    version: str,
+    confidence: str,
+    evidence: str,
+}
+
+pub record OsGuess {
+    family: str,
+    confidence: str,
+    evidence: str,
+}
+
+pub record DnsRecord {
+    kind: str,
+    name: str,
+    value: str,
+}
+
+pub record DnsReport {
+    domain: str,
+    queries: i64,
+    errors: i64,
+    wildcard: bool,
+    records: list<DnsRecord>,
+}
+
+pub record ScriptSpec {
+    name: str,
+    probe_kind: str,
+    ports: list<i64>,
+    pattern: str,
+    severity: str,
+    description: str,
+}
+
+pub record ScriptFinding {
+    name: str,
+    port: i64,
+    severity: str,
+    detail: str,
+}
+
+// ------------------------------------------------------------- validation ---
+
+/// Hostnames, IPv4 and IPv6 literals only. This is a security boundary: the
+/// accepted characters cannot terminate or redirect a `shell()` command, and a
+/// leading '-' cannot be mistaken for an option.
+pub def safe_target(host: &str) -> bool {
+    if len(host) == 0 || len(host) > 253 { return false }
+    if str_index(host, 0) == 45 { return false }
+    for i in 0..len(host) {
+        val b = str_index(host, i);
+        val digit = b >= 48 && b <= 57;
+        val upper = b >= 65 && b <= 90;
+        val lower = b >= 97 && b <= 122;
+        val dot = b == 46;
+        val dash = b == 45;
+        val underscore = b == 95;
+        val colon = b == 58;
+        if !(digit || upper || lower || dot || dash || underscore || colon) {
+            return false
+        }
+    };
+    true
+}
+
+def valid_label(label: &str) -> bool {
+    if len(label) == 0 || len(label) > 63 { return false }
+    if str_index(label, 0) == 45 { return false }
+    for i in 0..len(label) {
+        val b = str_index(label, i);
+        val digit = b >= 48 && b <= 57;
+        val upper = b >= 65 && b <= 90;
+        val lower = b >= 97 && b <= 122;
+        val dash = b == 45;
+        if !(digit || upper || lower || dash) { return false }
+    };
+    true
+}
+
+// ------------------------------------------------------------- primitives ---
+
+pub def first_line(text: &str) -> str effect alloc {
+    val clean = str_replace(text, "\r\n", "\n");
+    val at = find(clean, "\n");
+    val line = if is_some(at) { slice(clean, 0, unwrap(at)) } else { clean };
+    trim(line)
+}
+
+pub def truncate_evidence(text: &str, width: i64) -> str effect alloc {
+    if len(text) <= width { return text.clone() };
+    slice(text, 0, width) + "..."
+}
+
+/// Case-insensitive header lookup that returns the value with its original
+/// case. Matching is anchored to a line start so `X-Foo-Server:` cannot answer
+/// a lookup for `Server:`.
+pub def header_value(head: &str, name: &str) -> str effect alloc {
+    // The leading CRLF anchors the match to a header line. `lower` is therefore
+    // two bytes longer than `head`; subtract that offset when slicing `head`.
+    val lower = "\r\n" + to_lower(head);
+    val marker = "\r\n" + to_lower(name) + ":";
+    val at = find(lower, marker);
+    if is_none(at) { return "" };
+    val start = unwrap(at) + len(marker) - 2;
+    val rest = slice(head, start, len(head));
+    val end = find(rest, "\r\n");
+    val value = if is_some(end) { slice(rest, 0, unwrap(end)) } else { rest };
+    trim(value)
+}
+
+pub record ProductVersion {
+    product: str,
+    version: str,
+}
+
+pub def product_version(value: &str) -> ProductVersion effect alloc {
+    val slash = find(value, "/");
+    if is_none(slash) {
+        return ProductVersion { product: trim(value), version: "" }
+    };
+    val product = slice(value, 0, unwrap(slash));
+    var version = slice(value, unwrap(slash) + 1, len(value));
+    val space = find(version, " ");
+    if is_some(space) { version = slice(version, 0, unwrap(space)) };
+    ProductVersion { product: trim(product), version: trim(version) }
+}
+
+pub def probe(host: &str, port: i64, request: str, timeout_ms: i64) -> str effect net, alloc {
+    if !safe_target(host) { return "" };
+    val handle = tcp_connect(host, port);
+    if handle < 0 { return "" };
+    if len(request) > 0 { tcp_write(handle, request) };
+    val response = tcp_read_with_timeout(TcpStream { handle: handle }, timeout_ms, 4096);
+    tcp_close(handle);
+    if is_ok(response) { unwrap(response) } else { "" }
+}
+
+def http_head_request(host: &str) -> str effect alloc {
+    "HEAD / HTTP/1.0\r\nHost: " + host + "\r\nUser-Agent: iris-recon/1.0\r\n\r\n"
+}
+
+def http_get_request(host: &str) -> str effect alloc {
+    "GET / HTTP/1.0\r\nHost: " + host + "\r\nUser-Agent: iris-recon/1.0\r\n\r\n"
+}
+
+// --------------------------------------------------------- port taxonomy ---
+
+pub def likely_http(port: i64) -> bool {
+    port == 80 || port == 81 || port == 3000 || port == 5000 || port == 8000 ||
+        port == 8008 || port == 8080 || port == 8081 || port == 8888 || port == 9000
+}
+
+pub def likely_tls(port: i64) -> bool {
+    port == 443 || port == 8443 || port == 9443
+}
+
+// ----------------------------------------------------- version fingerprint ---
+
+/// Classify a banner without doing any I/O. Split out from `fingerprint_port`
+/// so the matching rules can be asserted against synthetic banners.
+pub def classify_banner(port: i64, banner: &str) -> Fingerprint effect alloc {
+    if likely_tls(port) {
+        return Fingerprint {
+            port: port,
+            service: "tls",
+            product: "",
+            version: "",
+            confidence: "low",
+            evidence: "TLS port by convention; no TLS handshake performed",
+        }
+    };
+    if len(banner) == 0 {
+        return Fingerprint {
+            port: port,
+            service: "unknown",
+            product: "",
+            version: "",
+            confidence: "low",
+            evidence: "no response",
+        }
+    };
+
+    var service = "tcp";
+    var product = "";
+    var version = "";
+    var confidence = "low";
+    var evidence = truncate_evidence(first_line(banner), 140);
+
+    if contains(banner, "HTTP/") {
+        service = "http";
+        val server = header_value(banner, "server");
+        val status = first_line(banner);
+        if len(server) > 0 {
+            val parts = product_version(server);
+            product = parts.product;
+            version = parts.version;
+            confidence = if len(version) > 0 { "high" } else { "medium" };
+            evidence = truncate_evidence(status + " | Server: " + server, 140)
+        } else {
+            confidence = "medium";
+            evidence = truncate_evidence(status + " | no Server header", 140)
+        }
+    } else if starts_with(banner, "SSH-") {
+        service = "ssh";
+        val line = first_line(banner);
+        val prefix = "SSH-2.0-";
+        if len(line) > len(prefix) && starts_with(line, prefix) {
+            val rest = slice(line, len(prefix), len(line));
+            val space = find(rest, " ");
+            val ident = if is_some(space) { slice(rest, 0, unwrap(space)) } else { rest };
+            val underscore = find(ident, "_");
+            if is_some(underscore) {
+                product = slice(ident, 0, unwrap(underscore));
+                version = slice(ident, unwrap(underscore) + 1, len(ident))
+            } else {
+                product = ident
+            };
+            confidence = "high";
+            evidence = truncate_evidence(line, 140)
+        }
+    } else if contains(banner, "redis_version:") {
+        service = "redis";
+        product = "redis";
+        val at = find(banner, "redis_version:");
+        if is_some(at) {
+            var rest = slice(banner, unwrap(at) + len("redis_version:"), len(banner));
+            val end = find(rest, "\r");
+            if is_some(end) { rest = slice(rest, 0, unwrap(end)) };
+            version = trim(rest);
+            confidence = if len(version) > 0 { "high" } else { "medium" };
+            evidence = "redis INFO: redis_version " + version
+        }
+    } else if contains(banner, "vsFTPd") {
+        service = "ftp";
+        product = "vsFTPd";
+        val at = find(banner, "vsFTPd");
+        if is_some(at) {
+            var rest = trim(slice(banner, unwrap(at) + len("vsFTPd"), len(banner)));
+            val close = find(rest, ")");
+            if is_some(close) { rest = slice(rest, 0, unwrap(close)) };
+            version = trim(rest);
+            confidence = if len(version) > 0 { "high" } else { "medium" }
+        }
+    } else if contains(banner, "ESMTP") {
+        service = "smtp";
+        val at = find(banner, "ESMTP");
+        if is_some(at) {
+            product = trim(slice(banner, unwrap(at) + len("ESMTP"), len(banner)))
+        };
+        confidence = if len(product) > 0 { "medium" } else { "low" }
+    } else if starts_with(banner, "220 ") {
+        service = "ftp";
+        confidence = "low"
+    } else if port == 3306 {
+        service = "mysql";
+        confidence = "low";
+        evidence = "binary MySQL handshake (not decoded)"
+    } else if port == 23 {
+        service = "telnet";
+        confidence = "low"
+    };
+
+    Fingerprint {
+        port: port,
+        service: service,
+        product: product,
+        version: version,
+        confidence: confidence,
+        evidence: evidence,
+    }
+}
+
+pub def fingerprint_port(host: &str, port: i64, timeout_ms: i64) -> Fingerprint effect net, alloc {
+    if !safe_target(host) {
+        return Fingerprint {
+            port: port,
+            service: "unknown",
+            product: "",
+            version: "",
+            confidence: "low",
+            evidence: "target rejected by safe_target",
+        }
+    };
+    if likely_tls(port) {
+        return classify_banner(port, "")
+    };
+
+    var banner = "";
+    if likely_http(port) {
+        banner = probe(host, port, http_head_request(host), timeout_ms)
+    };
+    if len(banner) == 0 && port == 6379 {
+        banner = probe(host, port, "INFO server\r\n", timeout_ms)
+    };
+    if len(banner) == 0 {
+        banner = probe(host, port, "", timeout_ms)
+    };
+    if len(banner) == 0 {
+        banner = probe(host, port, http_head_request(host), timeout_ms)
+    };
+    classify_banner(port, banner)
+}
+
+// ------------------------------------------------------------ OS guessing ---
+
+def leading_int(s: &str) -> i64 {
+    var n = 0;
+    var i = 0;
+    var going = true;
+    while going && i < len(s) {
+        val c = str_index(s, i);
+        if c >= 48 && c <= 57 {
+            n = n * 10 + (c - 48);
+            i = i + 1
+        } else {
+            going = false
+        }
+    };
+    n
+}
+
+pub def ttl_from(output: &str) -> i64 {
+    val lines = split(output, "\n");
+    for i in 0..list_len(lines) {
+        val line = list_get(lines, i);
+        val at = find(to_lower(line), "ttl=");
+        if is_some(at) {
+            val rest = slice(line, unwrap(at) + len("ttl="), len(line));
+            return leading_int(trim(rest))
+        }
+    };
+    -1
+}
+
+def ping_once(host: &str) -> str effect sys, env, alloc {
+    val os_name = getenv("OS");
+    if contains(to_lower(os_name), "windows") {
+        return shell("ping -n 1 -w 1000 " + host)
+    };
+    // Unix branch: not exercised on the Windows development machine.
+    shell("ping -c 1 -W 1 " + host)
+}
+
+pub def os_family_matches(a: &str, b: &str) -> bool {
+    if contains(a, "Linux") && contains(b, "Linux") { return true };
+    if contains(a, "Windows") && contains(b, "Windows") { return true };
+    if contains(a, "BSD") && contains(b, "BSD") { return true };
+    a == b
+}
+
+/// Combine three weak signals. No single one is trustworthy: TTL is decremented
+/// per hop, banners can be spoofed, and common ports are conventions. The result
+/// is therefore never better than "medium" confidence.
+pub def detect_os(host: &str, banners: &list<str>, open_ports: &list<i64>) -> OsGuess effect sys, env, alloc {
+    if !safe_target(host) {
+        return OsGuess {
+            family: "unknown",
+            confidence: "low",
+            evidence: "target rejected by safe_target",
+        }
+    };
+
+    var family = "unknown";
+    var confidence = "low";
+    val notes: list<str> = list();
+
+    // 1. Banner hints. First match wins.
+    var i = 0;
+    var banner_done = false;
+    while !banner_done && i < list_len(banners) {
+        val b = list_get(banners, i);
+        if contains(b, "Ubuntu") {
+            family = "Ubuntu Linux";
+            confidence = "medium";
+            push(notes, "banner names Ubuntu");
+            banner_done = true
+        } else if contains(b, "Debian") {
+            family = "Debian Linux";
+            confidence = "medium";
+            push(notes, "banner names Debian");
+            banner_done = true
+        } else if contains(b, "FreeBSD") {
+            family = "FreeBSD";
+            confidence = "medium";
+            push(notes, "banner names FreeBSD");
+            banner_done = true
+        } else if contains(b, "Windows") || contains(b, "Microsoft") {
+            family = "Windows";
+            confidence = "medium";
+            push(notes, "banner names Windows");
+            banner_done = true
+        };
+        i = i + 1
+    };
+
+    // 2. Port conventions.
+    var windows_ports = 0;
+    var unix_ports = 0;
+    for j in 0..list_len(open_ports) {
+        val p = list_get(open_ports, j);
+        if p == 135 || p == 139 || p == 445 || p == 3389 {
+            windows_ports = windows_ports + 1
+        } else if p == 22 || p == 111 || p == 548 || p == 631 {
+            unix_ports = unix_ports + 1
+        }
+    };
+    if windows_ports > 0 && unix_ports == 0 {
+        push(notes, to_str(windows_ports) + " Windows-typical port(s) open");
+        if family == "unknown" { family = "Windows" }
+    } else if unix_ports > 0 && windows_ports == 0 {
+        push(notes, to_str(unix_ports) + " Unix-typical port(s) open");
+        if family == "unknown" { family = "Linux/Unix-like" }
+    } else if windows_ports > 0 && unix_ports > 0 {
+        push(notes, "mixed Windows and Unix port hints")
+    };
+
+    // 3. ICMP TTL, unless disabled. Loopback and LAN only; a filtered host or a
+    // tunnel makes this meaningless.
+    var ttl_family = "";
+    if getenv("SCAN_OS_PING") != "0" {
+        val output = ping_once(host);
+        val ttl = ttl_from(output);
+        if ttl > 0 {
+            ttl_family = if ttl <= 64 {
+                "Linux/Unix-like"
+            } else if ttl <= 128 {
+                "Windows"
+            } else {
+                "network appliance"
+            };
+            push(notes, "ICMP TTL " + to_str(ttl) + " suggests " + ttl_family);
+            if family == "unknown" { family = ttl_family.clone() }
+        } else {
+            push(notes, "no ICMP TTL (filtered or unreachable)")
+        }
+    };
+
+    // A banner is a build string, not proof of the kernel. When the signals
+    // disagree, say so and drop to low confidence rather than picking a side.
+    if ttl_family != "" && family != "unknown" && !os_family_matches(family, ttl_family) {
+        push(notes, "signals disagree: other hints say " + family + ", TTL says " + ttl_family);
+        confidence = "low"
+    };
+
+    OsGuess {
+        family: family,
+        confidence: confidence,
+        evidence: join(notes, "; "),
+    }
+}
+
+// --------------------------------------------------------------- DNS enum ---
+
+def dns_query(kind: &str, name: &str) -> str effect sys, alloc {
+    if kind == "A" {
+        return shell("nslookup " + name)
+    };
+    shell("nslookup -type=" + kind + " " + name)
+}
+
+/// Drop the resolver's own header lines and blanks. Keying on line prefixes
+/// (rather than "skip until the first blank line") also handles resolver output
+/// that contains no header block at all.
+def answer_lines(output: &str) -> list<str> effect alloc {
+    val lines = split(str_replace(output, "\r\n", "\n"), "\n");
+    val out: list<str> = list();
+    for i in 0..list_len(lines) {
+        val raw = list_get(lines, i);
+        val line = trim(raw);
+        val lower = to_lower(line);
+        // `address:` is the resolver's own address line; `addresses:` is an
+        // answer line and deliberately does not match this prefix.
+        val header = starts_with(lower, "server:") || starts_with(lower, "address:");
+        if len(line) > 0 && !header {
+            push(out, raw)
+        }
+    };
+    out
+}
+
+/// True only for decimal IPv4 (four groups, 0..255) or IPv6 (two or more
+/// colons). Letters are allowed only in IPv6, because "dead.beef" is a valid
+/// hostname made entirely of hex characters and must not become an A record.
+pub def push_unique_dns(records: &mut list<DnsRecord>, record: DnsRecord) {
+    for i in 0..list_len(records) {
+        val existing = list_get(records, i);
+        if existing.kind == record.kind && existing.name == record.name &&
+            existing.value == record.value {
+            return
+        }
+    };
+    push(records, record);
+}
+
+pub def is_ip_like(text: &str) -> bool {
+    if len(text) == 0 || len(text) > 45 { return false };
+    var dots = 0;
+    var colons = 0;
+    for i in 0..len(text) {
+        val b = str_index(text, i);
+        if b == 46 {
+            dots = dots + 1
+        } else if b == 58 {
+            colons = colons + 1
+        } else if !(b >= 48 && b <= 57) && !((b >= 65 && b <= 70) || (b >= 97 && b <= 102)) {
+            return false
+        }
+    };
+    if colons > 1 { return true };
+    if colons == 1 { return false };
+    if dots != 3 { return false };
+    val parts = split(text, ".");
+    if list_len(parts) != 4 { return false };
+    for i in 0..list_len(parts) {
+        val part = list_get(parts, i);
+        if len(part) == 0 || len(part) > 3 { return false };
+        for j in 0..len(part) {
+            val b = str_index(part, j);
+            if b < 48 || b > 57 { return false }
+        };
+        if leading_int(part) > 255 { return false }
+    };
+    true
+}
+
+def value_after_marker(line: &str, marker: &str) -> option<str> effect alloc {
+    val at = find(to_lower(line), marker);
+    if is_none(at) { return none() };
+    // Require a token boundary so "context = ..." cannot answer "text".
+    if unwrap(at) > 0 {
+        val prev = str_index(line, unwrap(at) - 1);
+        if prev != 32 && prev != 9 { return none() }
+    };
+    val rest = slice(line, unwrap(at) + len(marker), len(line));
+    val eq = find(rest, "=");
+    if is_none(eq) { return none() };
+    some(trim(slice(rest, unwrap(eq) + 1, len(rest))))
+}
+
+/// Windows `nslookup` returns both address families for a default query, so an
+/// "A" answer can contain IPv6 values. Label each address by its own shape
+/// rather than by the query that fetched it.
+def address_kind(value: &str) -> str {
+    if contains(value, ":") { "AAAA" } else { "A" }
+}
+
+def push_text(records: &mut list<DnsRecord>, name: &str, text: &str) -> unit effect alloc {
+    if len(text) > 0 {
+        push(records, DnsRecord { kind: "TXT", name: name.clone(), value: text.clone() })
+    }
+}
+
+/// Parse the answer section of a Windows `nslookup` response. Windows output is
+/// localized in general, but the `Name:`/`Addresses:`/`= value` tokens this
+/// parser keys on are the ones nslookup prints on an English system; see the
+/// README for the verified scope.
+pub def parse_dns_answer(kind: &str, name: str, output: &str) -> list<DnsRecord> effect alloc {
+    val records: list<DnsRecord> = list();
+    val lines = answer_lines(output);
+    var current = name;
+    // Windows prints a TXT record's text on the lines below its `text =`, a
+    // long one in several quoted pieces. They are gathered here.
+    var text = "";
+    for i in 0..list_len(lines) {
+        val line = trim(list_get(lines, i));
+        val lower = to_lower(line);
+        if kind == "TXT" && starts_with(line, "\"") {
+            text = if len(text) == 0 { line } else { text + " " + line }
+        } else if starts_with(lower, "name:") {
+            current = trim(slice(line, len("name:"), len(line)))
+        } else if starts_with(lower, "addresses:") || starts_with(lower, "address:") {
+            val marker_len = if starts_with(lower, "addresses:") { len("addresses:") } else { len("address:") };
+            val rest = slice(line, marker_len, len(line));
+            val parts = split(rest, " ");
+            for j in 0..list_len(parts) {
+                val candidate = trim(list_get(parts, j));
+                if is_ip_like(candidate) {
+                    push(records, DnsRecord {
+                        kind: address_kind(candidate),
+                        name: current.clone(),
+                        value: candidate,
+                    })
+                }
+            }
+        } else if is_ip_like(line) {
+            push(records, DnsRecord {
+                kind: address_kind(line),
+                name: current.clone(),
+                value: line,
+            })
+        } else {
+            val markers: list<str> = list();
+            if kind == "MX" { push(markers, "mail exchanger") };
+            if kind == "NS" { push(markers, "nameserver") };
+            if kind == "TXT" { push(markers, "text") };
+            if kind == "SOA" {
+                push(markers, "primary name server");
+                push(markers, "responsible mail addr")
+            };
+            if kind == "CNAME" { push(markers, "canonical name") };
+            for k in 0..list_len(markers) {
+                if let some(value) = value_after_marker(line, list_get(markers, k)) {
+                    if kind == "TXT" {
+                        // The next record begins, so the one before is complete.
+                        push_text(&mut records, &current, &text);
+                        text = value
+                    } else if len(value) > 0 {
+                        push(records, DnsRecord {
+                            kind: kind.clone(),
+                            name: current.clone(),
+                            value: value,
+                        })
+                    }
+                }
+            }
+        }
+    };
+    push_text(&mut records, &current, &text);
+    records
+}
+
+def dns_failed(output: &str) -> bool {
+    val lower = to_lower(output);
+    contains(lower, "timed out") || contains(lower, "timed-out") ||
+        contains(lower, "can't find") || contains(lower, "non-existent")
+}
+
+def wildcard_probe(domain: &str) -> bool effect sys, env, alloc {
+    val label = "iris-wildcard-" + to_str(get_pid());
+    val target = label + "." + domain;
+    val output = dns_query("A", target);
+    list_len(parse_dns_answer("A", target, output)) > 0
+}
+
+pub def enumerate_dns(domain: &str) -> DnsReport effect sys, env, alloc {
+    val records: list<DnsRecord> = list();
+    if !safe_target(domain) {
+        return DnsReport {
+            domain: domain.clone(),
+            queries: 0,
+            errors: 1,
+            wildcard: false,
+            records: records,
+        }
+    };
+
+    val wildcard = wildcard_probe(domain);
+    var queries = 1;
+    var errors = 0;
+
+    val kinds: list<str> = list();
+    push(kinds, "A");
+    push(kinds, "AAAA");
+    push(kinds, "MX");
+    push(kinds, "NS");
+    push(kinds, "TXT");
+    push(kinds, "SOA");
+
+    for i in 0..list_len(kinds) {
+        val kind = list_get(kinds, i);
+        val output = dns_query(kind, domain);
+        queries = queries + 1;
+        val parsed = parse_dns_answer(kind, domain.clone(), output);
+        if list_len(parsed) == 0 && dns_failed(output) {
+            errors = errors + 1
+        };
+        for j in 0..list_len(parsed) {
+            push_unique_dns(&mut records, list_get(parsed, j))
+        }
+    };
+
+    DnsReport {
+        domain: domain.clone(),
+        queries: queries,
+        errors: errors,
+        wildcard: wildcard,
+        records: records,
+    }
+}
+
+/// Optional wordlist sweep. Skipped entirely when the zone has a wildcard,
+/// because every label would appear to resolve. `max_labels` is capped at 500.
+pub def enumerate_subdomains(
+    domain: &str,
+    labels: list<str>,
+    wildcard: bool,
+    max_labels: i64,
+) -> list<DnsRecord> effect sys, alloc {
+    val records: list<DnsRecord> = list();
+    if wildcard || !safe_target(domain) { return records };
+    val limit = if max_labels <= 0 { 100 } else if max_labels > 500 { 500 } else { max_labels };
+    var used = 0;
+    for i in 0..list_len(labels) {
+        if used >= limit { return records };
+        val label = trim(list_get(labels, i));
+        if valid_label(label) {
+            val target = label + "." + domain;
+            val output = dns_query("A", target);
+            val parsed = parse_dns_answer("A", target, output);
+            for j in 0..list_len(parsed) {
+                push_unique_dns(&mut records, list_get(parsed, j))
+            };
+            used = used + 1
+        }
+    };
+    records
+}
+
+// ------------------------------------------------------ declarative scripts ---
+
+// Config lines are: name|probe|ports|match|severity|description
+// Blank lines and lines starting with '#' are ignored.
+
+pub def known_probe(kind: &str) -> bool {
+    kind == "banner" || kind == "http_head" || kind == "http_get" ||
+        kind == "redis_info" || kind == "smtp_ehlo" || kind == "ftp_greeting" ||
+        kind == "memcached_stats"
+}
+
+pub def known_severity(severity: &str) -> bool {
+    severity == "info" || severity == "low" || severity == "medium" || severity == "high"
+}
+
+pub def parse_script_line(line: str) -> option<ScriptSpec> effect alloc {
+    val text = trim(line);
+    if len(text) == 0 || starts_with(text, "#") { return none() };
+    val fields = split(text, "|");
+    if list_len(fields) < 6 { return none() };
+
+    val name = trim(list_get(fields, 0));
+    val kind = trim(list_get(fields, 1));
+    val ports_text = trim(list_get(fields, 2));
+    val pattern = trim(list_get(fields, 3));
+    val severity = trim(list_get(fields, 4));
+    val description = trim(list_get(fields, 5));
+
+    if len(name) == 0 || len(pattern) == 0 { return none() };
+    if !known_probe(kind) || !known_severity(severity) { return none() };
+
+    val ports: list<i64> = list();
+    val parts = split(ports_text, ",");
+    for i in 0..list_len(parts) {
+        val parsed = parse_i64(trim(list_get(parts, i)));
+        if is_some(parsed) {
+            val p = unwrap(parsed);
+            if p > 0 && p < 65536 { push(ports, p) }
+        }
+    };
+    if list_len(ports) == 0 { return none() };
+
+    some(ScriptSpec {
+        name: name,
+        probe_kind: kind,
+        ports: ports,
+        pattern: pattern,
+        severity: severity,
+        description: description,
+    })
+}
+
+pub def load_scripts(config: &str) -> list<ScriptSpec> effect alloc {
+    val specs: list<ScriptSpec> = list();
+    val lines = split(str_replace(config, "\r\n", "\n"), "\n");
+    for i in 0..list_len(lines) {
+        val parsed = parse_script_line(list_get(lines, i));
+        if is_some(parsed) { push(specs, unwrap(parsed)) }
+    };
+    specs
+}
+
+pub def request_for(kind: &str, host: &str) -> str effect alloc {
+    if kind == "http_head" { return http_head_request(host) };
+    if kind == "http_get" { return http_get_request(host) };
+    if kind == "redis_info" { return "INFO server\r\n" };
+    if kind == "smtp_ehlo" { return "EHLO recon.local\r\n" };
+    if kind == "memcached_stats" { return "stats\r\n" };
+    // "banner" and "ftp_greeting" read whatever the service sends first.
+    ""
+}
+
+pub def run_scripts(
+    host: &str,
+    open_ports: &list<i64>,
+    timeout_ms: i64,
+    specs: list<ScriptSpec>,
+) -> list<ScriptFinding> effect net, alloc {
+    val findings: list<ScriptFinding> = list();
+    if !safe_target(host) { return findings };
+    for i in 0..list_len(specs) {
+        val spec = list_get(specs, i);
+        for p in 0..list_len(spec.ports) {
+            val port = list_get(spec.ports, p);
+            var is_open = false;
+            for k in 0..list_len(open_ports) {
+                if list_get(open_ports, k) == port { is_open = true }
+            };
+            if is_open {
+                val response = probe(host, port, request_for(spec.probe_kind, host), timeout_ms);
+                if len(response) > 0 && contains(to_lower(response), to_lower(spec.pattern)) {
+                    push(findings, ScriptFinding {
+                        name: spec.name.clone(),
+                        port: port,
+                        severity: spec.severity.clone(),
+                        detail: spec.description + " -- " + truncate_evidence(first_line(response), 100),
+                    })
+                }
+            }
+        }
+    };
+    findings
+}
+
+// ------------------------------------------------------------ JSON output ---
+
+def jstr(s: &str) -> str effect alloc {
+    "\"" + json_escape(s) + "\""
+}
+
+pub def fingerprints_json(items: &list<Fingerprint>) -> str effect alloc {
+    val parts: list<str> = list();
+    for i in 0..list_len(items) {
+        val f = list_get(items, i);
+        push(parts, "{\"port\":" + to_str(f.port) +
+            ",\"service\":" + jstr(f.service) +
+            ",\"product\":" + jstr(f.product) +
+            ",\"version\":" + jstr(f.version) +
+            ",\"confidence\":" + jstr(f.confidence) +
+            ",\"evidence\":" + jstr(f.evidence) + "}")
+    };
+    "[" + join(parts, ",") + "]"
+}
+
+pub def os_json(guess: &OsGuess) -> str effect alloc {
+    "{\"family\":" + jstr(guess.family) +
+        ",\"confidence\":" + jstr(guess.confidence) +
+        ",\"evidence\":" + jstr(guess.evidence) + "}"
+}
+
+pub def dns_records_json(records: &list<DnsRecord>) -> str effect alloc {
+    val parts: list<str> = list();
+    for i in 0..list_len(records) {
+        val r = list_get(records, i);
+        push(parts, "{\"kind\":" + jstr(r.kind) +
+            ",\"name\":" + jstr(r.name) +
+            ",\"value\":" + jstr(r.value) + "}")
+    };
+    "[" + join(parts, ",") + "]"
+}
+
+pub def dns_json(report: &DnsReport) -> str effect alloc {
+    "{\"domain\":" + jstr(report.domain) +
+        ",\"queries\":" + to_str(report.queries) +
+        ",\"errors\":" + to_str(report.errors) +
+        ",\"wildcard\":" + json_bool(report.wildcard) +
+        ",\"records\":" + dns_records_json(report.records) + "}"
+}
+
+pub def findings_json(items: &list<ScriptFinding>) -> str effect alloc {
+    val parts: list<str> = list();
+    for i in 0..list_len(items) {
+        val f = list_get(items, i);
+        push(parts, "{\"name\":" + jstr(f.name) +
+            ",\"port\":" + to_str(f.port) +
+            ",\"severity\":" + jstr(f.severity) +
+            ",\"detail\":" + jstr(f.detail) + "}")
+    };
+    "[" + join(parts, ",") + "]"
+}

@@ -25,8 +25,8 @@ def cheapest(sku: str) -> i64 {
 def main() -> i64 {
     // Every supplier answers inside the deadline: the best of three.
     val bolt = await handle(request("/quote/bolt"));
-    println(body_of(bolt));
-    assert(status_of(bolt) == 200);
+    println(body_of(bolt.clone()));
+    assert(status_of(bolt.clone()) == 200);
     assert(contains(bolt, "\"best\":" + to_str(cheapest("bolt"))));
     assert(contains(bolt, "\"answered\":3,\"cancelled\":0"));
 
@@ -34,15 +34,15 @@ def main() -> i64 {
     val started = time_now_ms();
     val rare = await handle(request("/quote/rare-gear"));
     val waited = time_now_ms() - started;
-    println(body_of(rare) + " after " + to_str(waited) + " ms");
-    assert(status_of(rare) == 200);
+    println(body_of(rare.clone()) + " after " + to_str(waited) + " ms");
+    assert(status_of(rare.clone()) == 200);
     assert(contains(rare, "\"answered\":2,\"cancelled\":1"));
     assert(waited >= DEADLINE_MS - 20 && waited < HUNG_MS);
 
     // The first answer wins and the other two calls are cancelled.
     val first = await handle(request("/fastest/bolt"));
-    println(body_of(first));
-    assert(status_of(first) == 200);
+    println(body_of(first.clone()));
+    assert(status_of(first.clone()) == 200);
     assert(contains(first, "\"cancelled\":2"));
 
     // An upstream that never answers.

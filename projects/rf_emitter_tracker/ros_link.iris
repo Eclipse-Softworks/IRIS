@@ -1,0 +1,370 @@
+// ros_link.iris -- the ROS 2 side: the lidar's point cloud in, and the
+// observations of remote receivers in (or out, for a receiver node).
+//
+// Several receivers make positions possible (locate.iris). Other machines
+// run receiver.iris, which scans with their own radios and publishes on
+// /rf_tracker/observations as std_msgs/msg/String. Any machine on the same
+// network and ROS_DOMAIN_ID is heard; nothing else is needed to connect.
+// A message is a few lines of text:
+//
+//   rx|NAME|X|Y|OFFSET_DB
+//   obs|SOURCE|ID|LABEL|LEVEL_DBM|FREQ_MHZ|TX_DBM_OR_EMPTY|AGE_S
+//   obs|...
+//
+// The receiver says where it stands on the map (metres) and its calibration
+// offset. AGE_S is how long before sending the level was measured (one
+// batch can hold several scans, which the Wi-Fi sensing needs as a series).
+// Observations are stamped with the tracker's clock on arrival minus their
+// age, so the machines' clocks need not agree. A line without AGE_S (an
+// older receiver) is taken as measured on arrival.
+
+bring std.ros2
+bring std.os
+bring "rf_sources.iris"
+bring "locate.iris"
+bring "lidar.iris"
+
+pub const OBS_TOPIC: str = "/rf_tracker/observations"
+pub const CLOUD_TYPE: str = "sensor_msgs/msg/PointCloud2"
+pub const STRING_TYPE: str = "std_msgs/msg/String"
+
+// ----- the wire format -----
+
+// A field with the separators taken out.
+pub def clean_field(s: &str) -> str {
+    return str_replace(str_replace(str_replace(s, "|", "/"), "\n", " "), "\r", " ")
+}
+
+// One message for a receiver's scan.
+// `now` is the sender's clock, the one its observations' seen_at use.
+pub def encode_obs_batch(rx: &Receiver, obs: &list<RfObs>, now: f64) -> str {
+    var text = "rx|" + clean_field(rx.name) + "|" + to_str(rx.x) + "|" + to_str(rx.y) + "|" + to_str(rx.offset_db) + "\n"
+    for i in 0..list_len(obs) {
+        val o = list_get(obs, i)
+        val tx = if o.has_tx { to_str(o.tx_dbm) } else { "" }
+        val age = if now > o.seen_at { now - o.seen_at } else { 0.0 }
+        text = text + "obs|" + clean_field(o.source) + "|" + clean_field(o.id) + "|" + clean_field(o.label) + "|" + to_str(o.rssi_dbm) + "|" + to_str(o.freq_mhz) + "|" + tx + "|" + to_str(age) + "\n"
+    }
+    return text
+}
+
+// A received message: the receiver (name "" when the message had none) and
+// its observations, stamped `now`.
+pub def decode_obs_batch(text: &str, now: f64) -> (Receiver, list<RfObs>) {
+    var rx = Receiver {}
+    val obs: list<RfObs> = list()
+    val lines = unix_lines(text)
+    for i in 0..list_len(lines) {
+        val f = split(trim(list_get(lines, i)), "|")
+        val n = list_len(f)
+        if n >= 5 && list_get(f, 0) == "rx" {
+            rx = Receiver {
+                name: list_get(f, 1),
+                x: parse_f64_or(list_get(f, 2), 0.0),
+                y: parse_f64_or(list_get(f, 3), 0.0),
+                offset_db: parse_f64_or(list_get(f, 4), 0.0),
+            }
+        } else if n >= 7 && list_get(f, 0) == "obs" && len(rx.name) > 0 {
+            val level = parse_f64(list_get(f, 4))
+            if is_none(level) {
+                continue
+            }
+            val tx = parse_f64(list_get(f, 6))
+            val age = if n >= 8 { parse_f64_or(list_get(f, 7), 0.0) } else { 0.0 }
+            list_push(
+                obs,
+                RfObs {
+                    source: list_get(f, 1),
+                    id: list_get(f, 2),
+                    label: list_get(f, 3),
+                    rssi_dbm: unwrap(level),
+                    freq_mhz: parse_f64_or(list_get(f, 5), 0.0),
+                    tx_dbm: tx ?? 0.0,
+                    has_tx: is_some(tx),
+                    receiver: rx.name.clone(),
+                    seen_at: now - (if age > 0.0 { age } else { 0.0 }),
+                },
+            )
+        }
+    }
+    return (rx, obs)
+}
+
+// The receivers with `rx` added, or moved and recalibrated if its name is
+// already known. Survey spots are never replaced by a remote receiver.
+pub def upsert_receiver(rxs: list<Receiver>, rx: Receiver) -> list<Receiver> {
+    val out = rxs
+    if len(rx.name) == 0 {
+        return out
+    }
+    val at = find_receiver(&out, rx.name)
+    if at < 0 {
+        list_push(out, rx)
+    } else if !list_get(out, at).survey {
+        list_set(out, at, rx)
+    }
+    return out
+}
+
+// ----- the bridge -----
+
+// Points IRIS_ROS2_LIB at the bridge when it is not set and the library is
+// in this folder or the repository root above the project. Returns where it
+// looked first that exists, or "".
+pub def find_ros2_bridge() -> str effect env, fs, alloc {
+    val set = getenv("IRIS_ROS2_LIB")
+    if len(set) > 0 {
+        return set
+    }
+    val places = list("iris_ros2.dll", "..\\..\\iris_ros2.dll", "..\\iris_ros2.dll", "libiris_ros2.so", "../../libiris_ros2.so")
+    for i in 0..list_len(places) {
+        val p = list_get(places, i)
+        if exists(p) {
+            val _s = setenv("IRIS_ROS2_LIB", p)
+            return p
+        }
+    }
+    return ""
+}
+
+// ----- the link -----
+
+// A ROS 2 node with what the app needs: the lidar subscription, the
+// observation subscription (tracker) and the observation publisher
+// (receiver). A part not asked for has handle 0.
+pub record RosLink {
+    ok: bool = false,
+    error: str = "",
+    ctx: ROS2Context,
+    node: ROS2Node,
+    cloud_sub: ROS2Sub,
+    obs_sub: ROS2Sub,
+    obs_pub: ROS2Publisher,
+    cloud_topic: str = "",
+}
+
+pub def no_sub() -> ROS2Sub {
+    return ROS2Sub { handle: 0, node: 0, ctx: 0, msg_type: "" }
+}
+
+pub def no_pub() -> ROS2Publisher {
+    return ROS2Publisher { handle: 0, node: 0, msg_type: "" }
+}
+
+pub def closed_link(why: &str) -> RosLink {
+    return RosLink {
+        ok: false,
+        error: why.clone(),
+        ctx: ROS2Context { handle: 0 },
+        node: ROS2Node { handle: 0, ctx: 0 },
+        cloud_sub: no_sub(),
+        obs_sub: no_sub(),
+        obs_pub: no_pub(),
+    }
+}
+
+// Opens a node. `cloud_topic` "" skips the lidar; `listen` subscribes to
+// remote observations; `publish` creates the observation publisher.
+pub def ros_link_open(node_name: &str, cloud_topic: &str, obs_topic: &str, listen: bool, publish: bool) -> RosLink effect alloc, env, ffi, fs, throw {
+    val _bridge = find_ros2_bridge()
+    if !ros2_available() {
+        return closed_link("ROS 2 bridge not loadable: build it with `python build_ros2_bridge.py` and run with the ROS 2 bin directory on PATH (or set IRIS_ROS2_LIB)")
+    }
+    val ctx = context_create()
+    if ctx.handle == 0 {
+        return closed_link("ROS 2 context failed: " + ros2_error())
+    }
+    val node = node_create(&ctx, node_name, "")
+    if node.handle == 0 {
+        return closed_link("ROS 2 node failed: " + ros2_error())
+    }
+    val cloud = if len(cloud_topic) > 0 {
+        subscription_create_qos(&node, cloud_topic, CLOUD_TYPE, &qos_sensor_data())
+    } else {
+        no_sub()
+    }
+    val obs_in = if listen { subscription_create(&node, obs_topic, STRING_TYPE) } else { no_sub() }
+    val obs_out = if publish { publisher_create(&node, obs_topic, STRING_TYPE) } else { no_pub() }
+    return RosLink {
+        ok: true,
+        ctx: ctx,
+        node: node,
+        cloud_sub: cloud,
+        obs_sub: obs_in,
+        obs_pub: obs_out,
+        cloud_topic: cloud_topic.clone(),
+    }
+}
+
+pub def ros_link_close(link: &RosLink) -> bool effect alloc, env, ffi {
+    if !link.ok {
+        return false
+    }
+    return context_destroy(&link.ctx)
+}
+
+// What one poll brought: the newest cloud (got_cloud) and every observation
+// message that arrived.
+pub record RosPoll {
+    got_cloud: bool = false,
+    cloud: CloudXY,
+    batches: list<str>,
+}
+
+// Handles everything waiting (up to max_events), without blocking. Only the
+// newest cloud is decoded: a lidar can publish faster than the map redraws.
+pub def ros_link_poll(link: &RosLink, cfg: LidarConfig, max_events: i64) -> RosPoll effect alloc, env, ffi, throw {
+    val batches: list<str> = list()
+    if !link.ok {
+        return RosPoll { cloud: empty_cloud(), batches: batches }
+    }
+    var newest = ROS2Msg { handle: 0 }
+    for _i in 0..max_events {
+        val ev = spin_once(&link.ctx, 0)
+        if ev.kind == EVENT_NONE {
+            break
+        }
+        if link.cloud_sub.handle != 0 && is_message(&ev, &link.cloud_sub) {
+            if newest.handle != 0 {
+                val _f = msg_free(&newest)
+            }
+            newest = msg_clone(&ev.message)
+        } else if link.obs_sub.handle != 0 && is_message(&ev, &link.obs_sub) {
+            list_push(batches, msg_str(&ev.message, "data"))
+        }
+    }
+    if newest.handle == 0 {
+        return RosPoll { cloud: empty_cloud(), batches: batches }
+    }
+    val cloud = cloud_from_msg(&newest, cfg)
+    val _f = msg_free(&newest)
+    return RosPoll { got_cloud: true, cloud: cloud, batches: batches }
+}
+
+// Publishes one receiver's scan; `now` is this machine's clock.
+pub def ros_link_publish(link: &RosLink, rx: &Receiver, obs: &list<RfObs>, now: f64) -> bool effect alloc, env, ffi {
+    if !link.ok || link.obs_pub.handle == 0 {
+        return false
+    }
+    return publish_string(&link.obs_pub, encode_obs_batch(rx, obs, now))
+}
+
+// ----- building clouds (tests and the simulated lidar) -----
+
+// Bytes of x, y, z as little-endian float32, 16 bytes a point (the fourth
+// float is intensity, 0), as uint8 values for msg_set_f64s.
+pub def float32_cloud_bytes(xs: &list<f64>, ys: &list<f64>, zs: &list<f64>) -> list<f64> effect ffi, alloc {
+    val out: list<f64> = list()
+    val scratch = ffi_out_new(8)
+    for p in 0..list_len(xs) {
+        for axis in 0..4 {
+            val v = if axis == 0 { list_get(xs, p) } else if axis == 1 { list_get(ys, p) } else if axis == 2 { list_get(zs, p) } else { 0.0 }
+            val _s = ffi_out_set_f32(scratch, 0, v)
+            for b in 0..4 {
+                list_push(out, to_f64(ffi_out_get_u8(scratch, b)))
+            }
+        }
+    }
+    val _f = ffi_out_free(scratch)
+    return out
+}
+
+// A PointCloud2 for `pub_obj` holding the points (x, y, z, intensity float32).
+pub def make_cloud_msg(pub_obj: &ROS2Publisher, frame: &str, xs: &list<f64>, ys: &list<f64>, zs: &list<f64>) -> ROS2Msg effect alloc, env, ffi, throw {
+    val n = list_len(xs)
+    var m = publisher_msg(pub_obj)
+    m = msg_set_str(m, "header.frame_id", frame)
+    m = msg_set_json(m, "fields", "[{\"name\":\"x\",\"offset\":0,\"datatype\":7,\"count\":1},{\"name\":\"y\",\"offset\":4,\"datatype\":7,\"count\":1},{\"name\":\"z\",\"offset\":8,\"datatype\":7,\"count\":1},{\"name\":\"intensity\",\"offset\":12,\"datatype\":7,\"count\":1}]")
+    m = msg_set_i64(m, "height", 1)
+    m = msg_set_i64(m, "width", n)
+    m = msg_set_i64(m, "point_step", 16)
+    m = msg_set_i64(m, "row_step", 16 * n)
+    m = msg_set_bool(m, "is_dense", true)
+    m = msg_set_f64s(m, "data", &float32_cloud_bytes(xs, ys, zs))
+    return m
+}
+
+// ----- tests -----
+
+def test_obs_protocol() -> i64 {
+    val rx = Receiver { name: "hall|pi", x: 4.5, y: -2.0, offset_db: 1.5 }
+    val obs = list(
+        RfObs { source: "wifi", id: "aa:bb:cc:00:11:22", label: "Office|5G", rssi_dbm: -48.0, freq_mhz: 5180.0, seen_at: 500.0 },
+        RfObs { source: "ble", id: "c1:22:33:44:55:66", label: "Tag", rssi_dbm: -70.0, tx_dbm: -8.0, has_tx: true, seen_at: 497.5 },
+    )
+    // Sent at 500 on the receiver's clock; arrives at 99 on the tracker's.
+    val text = encode_obs_batch(&rx, &obs, 500.0)
+    val (got_rx, got) = decode_obs_batch(text, 99.0)
+    assert(got_rx.name == "hall/pi" && got_rx.x == 4.5 && got_rx.y == -2.0 && got_rx.offset_db == 1.5)
+    assert(list_len(got) == 2)
+    val a = list_get(got, 0)
+    assert(a.label == "Office/5G" && a.rssi_dbm == -48.0 && a.freq_mhz == 5180.0 && !a.has_tx)
+    assert(a.receiver == "hall/pi" && a.seen_at == 99.0)
+    val b = list_get(got, 1)
+    assert(b.has_tx && b.tx_dbm == -8.0 && b.source == "ble")
+    assert(b.seen_at == 96.5, "age " + to_str(b.seen_at))
+    // A line from an older receiver, without the age: taken as on arrival.
+    val (_r, old) = decode_obs_batch("rx|pi|0|0|0\nobs|wifi|ap|Lab|-50|2412|\n", 40.0)
+    assert(list_len(old) == 1 && list_get(old, 0).seen_at == 40.0)
+    // Observations before any rx line are ignored.
+    val (_r, orphan) = decode_obs_batch("obs|wifi|x|y|-50|2412|\n", 1.0)
+    assert(list_len(orphan) == 0)
+    return 0
+}
+
+def test_upsert_receiver() -> i64 {
+    var rxs = list(Receiver { name: "laptop", x: 0.0, y: 0.0 }, Receiver { name: "spot 1", x: 2.0, y: 2.0, survey: true })
+    rxs = upsert_receiver(rxs, Receiver { name: "pi", x: 5.0, y: 1.0 })
+    rxs = upsert_receiver(rxs, Receiver { name: "pi", x: 6.0, y: 1.0 })
+    rxs = upsert_receiver(rxs, Receiver { name: "spot 1", x: 9.0, y: 9.0 })
+    assert(list_len(rxs) == 3)
+    assert(list_get(rxs, 2).x == 6.0 && list_get(rxs, 1).x == 2.0)
+    return 0
+}
+
+// Publishes a PointCloud2 and an observation batch on a live ROS 2 graph and
+// reads both back through the link. Needs the bridge; without it, says so.
+def test_ros_loopback() -> i64 {
+    val probe = find_ros2_bridge()
+    if !ros2_available() {
+        println("test_ros_loopback: SKIPPED, the ROS 2 bridge is not loadable here (" + probe + ")")
+        return 0
+    }
+    val link = ros_link_open("rf_tracker_test", "/rf_tracker_test/points", "/rf_tracker_test/obs", true, true)
+    assert(link.ok, link.error)
+    val cloud_pub = publisher_create_qos(&link.node, "/rf_tracker_test/points", CLOUD_TYPE, &qos_sensor_data())
+    var tries = 0
+    while (publisher_matches(&cloud_pub) < 1 || publisher_matches(&link.obs_pub) < 1) && tries < 300 {
+        spin_some(&link.ctx, 10)
+        sleep_ms(10)
+        tries = tries + 1
+    }
+    assert(publisher_matches(&cloud_pub) > 0 && publisher_matches(&link.obs_pub) > 0)
+    val m = make_cloud_msg(&cloud_pub, "lidar", &list(1.5, -2.25, 3.0), &list(0.5, 4.0, -1.0), &list(0.25, 1.0, 9.0))
+    assert(publish_msg(&cloud_pub, &m))
+    val _freed = msg_free(&m)
+    val rx = Receiver { name: "pi", x: 3.0, y: 1.0 }
+    assert(ros_link_publish(&link, &rx, &list(RfObs { source: "wifi", id: "ap", label: "Lab", rssi_dbm: -55.0, freq_mhz: 2437.0 }), 0.0))
+    var got_cloud = false
+    var got_obs = false
+    var rounds = 0
+    while (!got_cloud || !got_obs) && rounds < 200 {
+        val poll = ros_link_poll(&link, LidarConfig {}, 50)
+        if poll.got_cloud {
+            // z = 9 is above the height band.
+            assert(poll.cloud.total == 3 && list_len(poll.cloud.xs) == 2)
+            assert(list_get(poll.cloud.xs, 1) == -2.25 && list_get(poll.cloud.ys, 1) == 4.0)
+            got_cloud = true
+        }
+        for i in 0..list_len(poll.batches) {
+            val (who, obs) = decode_obs_batch(list_get(poll.batches, i), 1.0)
+            assert(who.name == "pi" && list_len(obs) == 1 && list_get(obs, 0).label == "Lab")
+            got_obs = true
+        }
+        sleep_ms(10)
+        rounds = rounds + 1
+    }
+    assert(got_cloud && got_obs)
+    assert(ros_link_close(&link))
+    return 0
+}

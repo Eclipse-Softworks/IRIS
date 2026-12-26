@@ -1,4 +1,6 @@
-bring "policy.iris" bring std.llm /// Required: IRIS_CHAT_URL, IRIS_MODEL. Optional credential: IRIS_LLM_KEY.
+// Required: IRIS_CHAT_URL, IRIS_MODEL. Optional credential: IRIS_LLM_KEY.
+bring "policy.iris"
+bring std.llm
 def main() -> i64 {
     val url = env_get("IRIS_CHAT_URL");
     val model_name = env_get("IRIS_MODEL");

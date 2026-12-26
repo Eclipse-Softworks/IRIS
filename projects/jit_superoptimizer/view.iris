@@ -1,0 +1,1072 @@
+// The superoptimizer lab: application state, the std.ui_studio view, the
+// dataflow diagram and event handling. `main.iris` runs the frame loop.
+
+pub bring std.ui_studio
+pub bring "search.iris"
+
+/// Word widths the app proves at; every input of each is checked.
+pub def widths() -> list<i64> {
+    list(4, 6, 8)
+}
+
+/// Everything the window shows and the user has chosen.
+pub record App {
+    kernels: list<Kernel> = kernel_library(),
+    kernel: i64 = 0,
+    width_idx: i64 = 2,
+    depth: i64 = 2,
+    /// Candidates examined per frame while searching.
+    budget: i64 = 300,
+    consts: list<i64> = default_constants(),
+    pool_on: list<bool> = list(true, true, true, true, true, true),
+    original: Program = Program {},
+    peephole: Program = Program {},
+    trace: list<Applied> = list(),
+    /// Inputs the peephole result was proved on, or -1 if it differs.
+    peephole_checked: i64 = 0,
+    search: Search,
+    searching: bool = false,
+    /// Result of the 32-bit random test; empty until run.
+    fuzz: str = "",
+    fuzz_ok: bool = true,
+    page: str = "program",
+    light: bool = false,
+    about: bool = false,
+    toast: str = "",
+    toast_error: bool = false,
+    miss_view: UiViewport = UiViewport { rows: 8 },
+    trace_view: UiViewport = UiViewport { rows: 8 },
+}
+
+/// Format `x` with `places` decimals.
+pub def fixed(x: f64, places: i64) -> str {
+    val scale = pow(10.0, to_f64(places))
+    val n = floor(abs(x) * scale + 0.5) to i64
+    val unit = scale to i64
+    var frac = to_str(n % unit)
+    while len(frac) < places {
+        frac = "0" + frac
+    }
+    val sign = if x < 0.0 && n > 0 { "-" } else { "" }
+    if places == 0 { sign + to_str(n / unit) } else { sign + to_str(n / unit) + "." + frac }
+}
+
+/// `n` with thousands separators: 65536 -> "65,536".
+pub def grouped(n: i64) -> str {
+    val s = to_str(n)
+    var out = ""
+    for i in 0..len(s) {
+        if i > 0 && (len(s) - i) % 3 == 0 {
+            out = out + ","
+        }
+        out = out + s.slice(i, i + 1)
+    }
+    out
+}
+
+/// The word width currently selected, in bits.
+pub def width_of(app: &App) -> i64 {
+    widths()[app.width_idx]
+}
+
+/// The constants switched on in the pool.
+pub def pool(app: &App) -> list<i64> {
+    val out: list<i64> = list()
+    for i in 0..list_len(app.consts) {
+        if app.pool_on[i] {
+            list_push(out, app.consts[i])
+        }
+    }
+    out
+}
+
+/// Start a fresh search with the current settings.
+pub def restart(app: App) -> App {
+    var a = app
+    a.search = search_new(a.original.clone(), width_of(&a), &pool(&a), a.depth)
+    a.searching = false
+    a.fuzz = ""
+    a
+}
+
+/// Load the selected kernel: peephole-optimise it, prove the result, and
+/// get a search ready.
+pub def load(app: App) -> App {
+    var a = app
+    a.original = kernel_program(&a.kernels[a.kernel])
+    val w = width_of(&a)
+    val (opt, trace) = optimize(&a.original, w)
+    a.peephole_checked = when prove_equal(&a.original, &opt, w) {
+        Proof.Equal(n) => n,
+        _ => -1,
+    }
+    a.peephole = opt
+    a.trace = trace
+    a.trace_view = UiViewport { rows: 8 }
+    a.miss_view = UiViewport { rows: 8 }
+    restart(a)
+}
+
+/// The lab as it opens: the first kernel, 8-bit words, nothing searched.
+pub def app_new() -> App {
+    load(App { search: search_new(Program { ops: list(Op.Arg(0)) }, 4, &list(), 0) })
+}
+
+/// The cheapest program known: the search's best, else the peephole result.
+pub def best_known(app: &App) -> Program {
+    when best_program(&app.search) {
+        some(p) => p,
+        none => app.peephole.clone(),
+    }
+}
+
+/// Examine one budget of candidates; announce the result when done.
+pub def advance(app: App) -> App {
+    var a = app
+    val was_done = a.search.done
+    a.search = search_step(a.search, a.budget)
+    if a.search.done && !was_done {
+        a.searching = false
+        a.toast = when best_program(&a.search) {
+            some(p) => expr_text(&p)
+                + " costs "
+                + to_str(cost(&p))
+                + ", proved on "
+                + grouped(a.search.inputs_checked)
+                + " inputs",
+            none => "nothing cheaper than cost "
+                + to_str(cost(&a.original))
+                + " within depth "
+                + to_str(a.depth),
+        }
+        a.toast_error = false
+    }
+    a
+}
+
+/// One frame: while searching, examine another budget of candidates.
+pub def app_tick(app: App) -> App {
+    if app.searching { advance(app) } else { app }
+}
+
+/// Test the best known program against the original on 32-bit words.
+pub def verify_wide(app: App) -> App {
+    var a = app
+    val best = best_known(&a)
+    when test_equal(&a.original, &best, 32, 4000, 1234) {
+        ok(n) => {
+            a.fuzz = "32-bit words: "
+                + expr_text(&best)
+                + " agreed on "
+                + grouped(n)
+                + " random inputs (tested, not proved)"
+            a.fuzz_ok = true
+        },
+        err(c) => {
+            a.fuzz = "32-bit words: "
+                + expr_text(&best)
+                + " differs at "
+                + show_inputs(&c.inputs)
+                + ": "
+                + to_str(c.want)
+                + " expected, "
+                + to_str(c.got)
+                + " computed"
+            a.fuzz_ok = false
+        },
+    }
+    a
+}
+
+// ------------------------------------------------------------------ view --
+
+def tool(t: UiTree, key: &str, label: &str, icon: UiIcon, tone: UiTone) -> i64 effect alloc {
+    ui_action_button(
+        &mut t,
+        key,
+        UiButtonSpec {
+            label: label.clone(),
+            action: key.clone(),
+            size: UiButtonSize.Compact,
+            icon: icon,
+            content: UiButtonContent.Leading,
+            variant: UiButtonVariant.Soft,
+            tone: tone,
+        },
+    )
+}
+
+def status(app: &App) -> (str, UiTone) {
+    val s = &app.search
+    if app.searching {
+        ("searching " + to_str(s.next * 100 / max(s.total, 1)) + "%", UiTone.Accent)
+    } else if s.done && s.best_idx >= 0 {
+        ("cheaper form proved", UiTone.Success)
+    } else if s.done {
+        ("nothing cheaper", UiTone.Warning)
+    } else {
+        ("ready", UiTone.Neutral)
+    }
+}
+
+def header(t: UiTree, app: &App) -> i64 effect alloc {
+    val (text, tone) = status(app)
+    ui_row(
+        &mut t,
+        "header",
+        UiStyle { gap: 10.0, padding: 4.0 },
+        list(
+            ui_icon(&mut t, "brand", UiIcon.Bolt, 26.0, UiTone.Accent),
+            ui_label(
+                &mut t,
+                "title",
+                "Superoptimizer Lab",
+                UiStyle { font_size: 21.0, bold: true, fg: t.theme.fg },
+            ),
+            ui_badge(&mut t, "width_badge", to_str(width_of(app)) + "-bit words", UiTone.Primary),
+            ui_badge(
+                &mut t,
+                "inputs_badge",
+                to_str(app.original.args)
+                    + if app.original.args == 1 { " input" } else { " inputs" },
+                UiTone.Neutral,
+            ),
+            ui_badge(&mut t, "status_badge", text, tone),
+            ui_spacer(&mut t, 1.0, 8.0, 0.0),
+            tool(
+                &mut t,
+                "theme",
+                if app.light { "Midnight" } else { "Daylight" },
+                if app.light { UiIcon.Moon } else { UiIcon.Sun },
+                UiTone.Neutral,
+            ),
+            tool(&mut t, "about", "About", UiIcon.Info, UiTone.Neutral),
+        ),
+    )
+}
+
+def toolbar(t: UiTree, app: &App) -> i64 effect alloc {
+    val labels: list<str> = list()
+    for w in widths() {
+        list_push(labels, to_str(w) + "-bit")
+    }
+    ui_toolbar(
+        &mut t,
+        "tools",
+        list(
+            tool(
+                &mut t,
+                "search",
+                if app.searching { "Pause" } else { "Search" },
+                if app.searching { UiIcon.Pause } else { UiIcon.Search },
+                UiTone.Success,
+            ),
+            tool(&mut t, "step", "Step", UiIcon.SkipForward, UiTone.Primary),
+            tool(&mut t, "restart", "Restart", UiIcon.RotateCcw, UiTone.Neutral),
+            tool(&mut t, "verify", "Test 32-bit", UiIcon.Shield, UiTone.Accent),
+            ui_spacer(&mut t, 1.0, 8.0, 0.0),
+            ui_segmented(&mut t, "width", labels, app.width_idx, UiTone.Accent, "width"),
+        ),
+    )
+}
+
+def sidebar(t: UiTree, app: &App) -> i64 effect alloc {
+    val items: list<i64> = list()
+    list_push(
+        items,
+        ui_label(
+            &mut t,
+            "kernels_cap",
+            "Kernels",
+            UiStyle { font_size: 12.0, fg: t.theme.fg_muted },
+        ),
+    )
+    for i in 0..list_len(app.kernels) {
+        val k = &app.kernels[i]
+        val icon = if k.args == 2 { UiIcon.Network } else { UiIcon.Code }
+        list_push(
+            items,
+            ui_nav_item(
+                &mut t,
+                "kernel_" + to_str(i),
+                icon,
+                k.name.clone(),
+                i == app.kernel,
+                to_str(cost(&kernel_program(k))),
+                "kernel." + to_str(i),
+            ),
+        )
+    }
+    list_push(items, ui_divider(&mut t, "Search"))
+    list_push(
+        items,
+        ui_label(
+            &mut t,
+            "depth_lbl",
+            "Operations per candidate",
+            UiStyle { fg: t.theme.fg_muted, font_size: 12.0 },
+        ),
+    )
+    list_push(items, ui_stepper(&mut t, "depth", to_f64(app.depth), 1.0, 2.0, 1.0, "depth"))
+    list_push(
+        items,
+        ui_label(
+            &mut t,
+            "budget_lbl",
+            "Candidates per frame: " + to_str(app.budget),
+            UiStyle { fg: t.theme.fg_muted, font_size: 12.0 },
+        ),
+    )
+    list_push(items, ui_slider(&mut t, "budget", "", to_f64(app.budget), 3000.0))
+    list_push(
+        items,
+        ui_label(
+            &mut t,
+            "pool_lbl",
+            "Constants the search may use",
+            UiStyle { fg: t.theme.fg_muted, font_size: 12.0 },
+        ),
+    )
+    val chips: list<i64> = list()
+    for i in 0..list_len(app.consts) {
+        val text = if app.consts[i] == -1 { "all ones" } else { to_str(app.consts[i]) }
+        list_push(
+            chips,
+            ui_chip(
+                &mut t,
+                "const_" + to_str(i),
+                text,
+                app.pool_on[i],
+                UiTone.Accent,
+                "const." + to_str(i),
+            ),
+        )
+    }
+    list_push(items, ui_wrap(&mut t, "pool", UiStyle { gap: 6.0 }, chips))
+    ui_card(
+        &mut t,
+        "sidebar",
+        UiStyle { padding: 12.0, gap: 8.0, scrollable: true, overflow_clip: true },
+        items,
+    )
+}
+
+/// `n` with a singular or plural noun: "1 cycle", "3 cycles".
+def counted(n: i64, noun: &str) -> str {
+    to_str(n) + " " + noun + if n == 1 { "" } else { "s" }
+}
+
+def cycles(n: i64) -> str {
+    counted(n, "cycle")
+}
+
+def stat_row(t: UiTree, app: &App) -> i64 effect alloc {
+    val s = &app.search
+    val orig = cost(&app.original)
+    val peep = cost(&app.peephole)
+    val (best_value, best_delta, best_ok) = when best_program(s) {
+        some(p) => (cycles(cost(&p)), expr_text(&p), true),
+        none => if s.done {
+            ("none", "nothing cheaper within depth " + to_str(app.depth), false)
+        } else {
+            ("-", "press Search", true)
+        },
+    }
+    val checked = if app.peephole_checked < 0 {
+        "differs!"
+    } else {
+        grouped(input_space(app.original.args, width_of(app)))
+    }
+    ui_grid(
+        &mut t,
+        "stats",
+        4,
+        10.0,
+        list(
+            ui_stat_card(
+                &mut t,
+                "s_orig",
+                StatSpec {
+                    title: "Original",
+                    value: cycles(orig),
+                    delta: counted(work_count(&app.original), "operation"),
+                    icon: UiIcon.Code,
+                    tone: UiTone.Primary,
+                },
+            ),
+            ui_stat_card(
+                &mut t,
+                "s_peep",
+                StatSpec {
+                    title: "Peephole rewrites",
+                    value: cycles(peep),
+                    delta: counted(list_len(app.trace), "rule application"),
+                    positive: peep <= orig,
+                    icon: UiIcon.Bolt,
+                    tone: UiTone.Secondary,
+                },
+            ),
+            ui_stat_card(
+                &mut t,
+                "s_best",
+                StatSpec {
+                    title: "Search",
+                    value: best_value,
+                    delta: best_delta,
+                    positive: best_ok,
+                    icon: UiIcon.Search,
+                    tone: UiTone.Accent,
+                },
+            ),
+            ui_stat_card(
+                &mut t,
+                "s_proof",
+                StatSpec {
+                    title: "Inputs per proof",
+                    value: checked,
+                    delta: "every " + to_str(width_of(app)) + "-bit input",
+                    positive: app.peephole_checked >= 0,
+                    icon: UiIcon.Shield,
+                    tone: UiTone.Success,
+                },
+            ),
+        ),
+    )
+}
+
+def program_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val no_actions: list<i64> = list()
+    val kids: list<i64> = list()
+    val k = &app.kernels[app.kernel]
+    list_push(kids, ui_banner(&mut t, "note", k.name + ": " + k.note, UiTone.Primary, &no_actions))
+    list_push(kids, stat_row(&mut t, app))
+    list_push(
+        kids,
+        ui_card(
+            &mut t,
+            "dataflow",
+            UiStyle {
+                min_h: 300.0,
+                flex: 1.0,
+                radius: 12.0,
+                border_width: 1.0,
+                border: t.theme.border,
+            },
+            list(),
+        ),
+    )
+    if len(app.fuzz) > 0 {
+        list_push(
+            kids,
+            ui_banner(
+                &mut t,
+                "fuzz",
+                app.fuzz.clone(),
+                if app.fuzz_ok { UiTone.Success } else { UiTone.Warning },
+                &no_actions,
+            ),
+        )
+    }
+    ui_col(&mut t, "page_program", UiStyle { gap: 10.0, flex: 1.0 }, kids)
+}
+
+def search_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val no_actions: list<i64> = list()
+    val s = &app.search
+    val examined = grouped(s.next) + " of " + grouped(s.total) + " candidates examined"
+    val progress_text = if !s.done {
+        "Searching: " + examined
+    } else if s.next < s.total {
+        "Finished: " + examined + "; none of the rest can cost less than " + cycles(s.best_cost)
+    } else {
+        "Finished: all " + grouped(s.total) + " candidates examined"
+    }
+    val progress = ui_progress_bar(
+        &mut t,
+        "progress",
+        progress_text,
+        to_f64(s.next),
+        to_f64(max(s.total, 1)),
+        if s.done { UiTone.Success } else { UiTone.Accent },
+    )
+    // The best cost only changes at a proof, so draw it as steps that run
+    // to the current position.
+    val hx: list<f64> = list()
+    val hy: list<f64> = list()
+    for i in 0..list_len(s.history_at) {
+        if i > 0 {
+            list_push(hx, s.history_at[i])
+            list_push(hy, s.history_cost[i - 1])
+        }
+        list_push(hx, s.history_at[i])
+        list_push(hy, s.history_cost[i])
+    }
+    if list_len(hy) > 0 && to_f64(s.next) > hx[list_len(hx) - 1] {
+        list_push(hx, to_f64(s.next))
+        list_push(hy, hy[list_len(hy) - 1])
+    }
+    val stats = ui_grid(
+        &mut t,
+        "search_stats",
+        4,
+        10.0,
+        list(
+            ui_stat_card(
+                &mut t,
+                "m_tried",
+                StatSpec {
+                    title: "Evaluated",
+                    value: grouped(s.tried),
+                    delta: "on " + to_str(list_len(s.expect)) + " test vectors",
+                    icon: UiIcon.Activity,
+                    tone: UiTone.Primary,
+                },
+            ),
+            ui_stat_card(
+                &mut t,
+                "m_skipped",
+                StatSpec {
+                    title: "Skipped",
+                    value: grouped(s.skipped),
+                    delta: "repeats, or no cheaper",
+                    icon: UiIcon.Filter,
+                    tone: UiTone.Secondary,
+                },
+            ),
+            ui_stat_card(
+                &mut t,
+                "m_filtered",
+                StatSpec {
+                    title: "Matched the vectors",
+                    value: grouped(s.filtered),
+                    delta: "then checked on every input",
+                    icon: UiIcon.CheckCircle,
+                    tone: UiTone.Accent,
+                },
+            ),
+            ui_stat_card(
+                &mut t,
+                "m_proved",
+                StatSpec {
+                    title: "Proved",
+                    value: grouped(s.proved),
+                    delta: grouped(s.inputs_checked) + " inputs run",
+                    icon: UiIcon.Shield,
+                    tone: UiTone.Success,
+                },
+            ),
+        ),
+    )
+    val chart = ui_line_chart(
+        &mut t,
+        "best_chart",
+        ChartSeries {
+            label: "Cheapest proved cost (cycles) by candidate examined",
+            xs: hx,
+            ys: hy,
+            tone: UiTone.Accent,
+            fill: true,
+        },
+        UiStyle { min_h: 170.0, flex: 1.0 },
+    )
+    val misses = if list_len(s.near_misses) == 0 {
+        ui_banner(
+            &mut t,
+            "no_misses",
+            "No near misses yet: a candidate that matches every test vector but not every input appears here with the input that tells them apart.",
+            UiTone.Neutral,
+            &no_actions,
+        )
+    } else {
+        val texts: list<str> = list()
+        val ins: list<str> = list()
+        val wants: list<str> = list()
+        val gots: list<str> = list()
+        for i in 0..list_len(s.near_misses) {
+            val m = &s.near_misses[i]
+            list_push(texts, m.text.clone())
+            list_push(ins, show_inputs(&m.cex.inputs))
+            list_push(wants, to_str(m.cex.want))
+            list_push(gots, to_str(m.cex.got))
+        }
+        val total = list_len(texts)
+        ui_data_grid(
+            &mut t,
+            "misses",
+            &UiGridModel {
+                columns: list("Candidate", "Input that differs", "Target", "Candidate gives"),
+                total: total,
+                view: ui_viewport(app.miss_view, total),
+            },
+            |i: i64| list(texts[i], ins[i], wants[i], gots[i]),
+        )
+    }
+    ui_col(
+        &mut t,
+        "page_search",
+        UiStyle { gap: 10.0, flex: 1.0 },
+        list(progress, stats, chart, misses),
+    )
+}
+
+def listing(t: UiTree, key: &str, title: &str, p: &Program) -> i64 effect alloc {
+    val keep = live(p)
+    val rows: list<str> = list()
+    val lat: list<str> = list()
+    for i in 0..list_len(p.ops) {
+        if keep[i] {
+            list_push(rows, op_text(p, i))
+            list_push(lat, to_str(op_latency(&p.ops[i])))
+        }
+    }
+    val total = list_len(rows)
+    val heading = ui_label(
+        &mut t,
+        key + "_title",
+        title + "  (" + cycles(cost(p)) + ")",
+        UiStyle { font_size: 13.0, bold: true, fg: t.theme.fg },
+    )
+    val grid = ui_data_grid(
+        &mut t,
+        key,
+        &UiGridModel {
+            columns: list("Instruction", "Cycles"),
+            total: total,
+            view: ui_viewport(UiViewport { rows: 8 }, total),
+        },
+        |i: i64| list(rows[i], lat[i]),
+    )
+    ui_col(&mut t, key + "_box", UiStyle { gap: 6.0 }, list(heading, grid))
+}
+
+def rewrites_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val no_actions: list<i64> = list()
+    val rounds: list<str> = list()
+    val names: list<str> = list()
+    val changed: list<str> = list()
+    val costs: list<str> = list()
+    for i in 0..list_len(app.trace) {
+        val a = &app.trace[i]
+        list_push(rounds, to_str(a.round))
+        list_push(names, rule_name(a.rule))
+        list_push(changed, to_str(a.changes))
+        list_push(costs, to_str(a.cost_after))
+    }
+    val total = list_len(names)
+    val trace = if total == 0 {
+        ui_banner(
+            &mut t,
+            "no_trace",
+            "No rule changed this kernel: it is already in the form the peephole rules produce.",
+            UiTone.Neutral,
+            &no_actions,
+        )
+    } else {
+        ui_data_grid(
+            &mut t,
+            "trace",
+            &UiGridModel {
+                columns: list("Round", "Rule", "Instructions changed", "Cost after"),
+                total: total,
+                view: ui_viewport(app.trace_view, total),
+            },
+            |i: i64| list(rounds[i], names[i], changed[i], costs[i]),
+        )
+    }
+    val rule_rows: list<str> = list()
+    val rule_examples: list<str> = list()
+    for r in all_rules() {
+        list_push(rule_rows, rule_name(r))
+        list_push(rule_examples, rule_example(r))
+    }
+    val rules = ui_data_grid(
+        &mut t,
+        "rules",
+        &UiGridModel {
+            columns: list("Rule", "Example"),
+            total: 6,
+            view: ui_viewport(UiViewport { rows: 6 }, 6),
+        },
+        |i: i64| list(rule_rows[i], rule_examples[i]),
+    )
+    val listings = ui_grid(
+        &mut t,
+        "listings",
+        2,
+        10.0,
+        list(
+            listing(&mut t, "list_orig", "Original", &app.original),
+            listing(&mut t, "list_peep", "After peephole rules", &app.peephole),
+        ),
+    )
+    ui_col(
+        &mut t,
+        "page_rewrites",
+        UiStyle { gap: 10.0, flex: 1.0, scrollable: true, overflow_clip: true },
+        list(listings, trace, rules),
+    )
+}
+
+/// The whole window.
+pub def app_view(t: UiTree, app: &App) -> i64 effect alloc {
+    val page = if app.page == "search" {
+        search_page(&mut t, app)
+    } else if app.page == "rewrites" {
+        rewrites_page(&mut t, app)
+    } else {
+        program_page(&mut t, app)
+    }
+    val tabs = ui_tabs(
+        &mut t,
+        "pages",
+        list("Program", "Search", "Rewrites"),
+        if app.page == "search" {
+            1
+        } else if app.page == "rewrites" {
+            2
+        } else {
+            0
+        },
+        UiTone.Accent,
+        "pages",
+    )
+    val main = ui_col(&mut t, "main", UiStyle { gap: 10.0, flex: 1.0 }, list(tabs, page))
+    val body = ui_split_pane(&mut t, "split", 0.22, sidebar(&mut t, app), main)
+    val about = ui_modal(
+        &mut t,
+        "about_modal",
+        "About the superoptimizer lab",
+        app.about,
+        "about.close",
+        list(
+            ui_label(
+                &mut t,
+                "about_1",
+                "Peephole rules rewrite a kernel locally; the search then tries every",
+                UiStyle {},
+            ),
+            ui_label(
+                &mut t,
+                "about_2",
+                "expression of up to two operations. A rewrite or candidate counts only",
+                UiStyle {},
+            ),
+            ui_label(
+                &mut t,
+                "about_3",
+                "once it gives the same result on every input of the chosen width.",
+                UiStyle {},
+            ),
+            tool(&mut t, "about.close", "Close", UiIcon.Check, UiTone.Accent),
+        ),
+    )
+    ui_col(
+        &mut t,
+        "root",
+        UiStyle { padding: 14.0, gap: 10.0, flex: 1.0 },
+        list(header(&mut t, app), toolbar(&mut t, app), body, about),
+    )
+}
+
+// --------------------------------------------------------------- diagram --
+
+def seg(x1: f64, y1: f64, x2: f64, y2: f64) -> UiRect { UiRect { x: x1, y: y1, w: x2, h: y2 } }
+
+def text_at(
+    buf: DrawBuffer,
+    x: f64,
+    y: f64,
+    w: f64,
+    text: &str,
+    color: UiColor,
+    size: f64,
+) -> DrawBuffer effect ffi, alloc {
+    draw_cmd_text(
+        buf,
+        UiRect { x: x, y: y, w: w, h: size * 1.4 },
+        text,
+        UiStyle { fg: color, font_size: size },
+    )
+}
+
+/// Longest path from an input or constant to each instruction.
+def levels(p: &Program) -> list<i64> {
+    val out: list<i64> = list()
+    for i in 0..list_len(p.ops) {
+        val (a, b) = operands(&p.ops[i])
+        var lv = 0
+        if a >= 0 {
+            lv = max(lv, out[a] + 1)
+        }
+        if b >= 0 {
+            lv = max(lv, out[b] + 1)
+        }
+        list_push(out, lv)
+    }
+    out
+}
+
+def node_label(op: &Op) -> str {
+    when op {
+        Op.Arg(j) => arg_name(j),
+        Op.Imm(c) => if c == -1 { "ones" } else { to_str(c) },
+        Op.Un(k, _) => kind_name(k),
+        Op.Bin(k, _, _) => kind_name(k),
+    }
+}
+
+/// One program as a left-to-right dataflow graph inside `r`.
+def paint_program(
+    buf: DrawBuffer,
+    r: UiRect,
+    title: &str,
+    p: &Program,
+    app: &App,
+) -> DrawBuffer effect ffi, alloc {
+    val fg = if app.light { rgba(15, 23, 42, 255) } else { rgba(226, 232, 240, 255) }
+    val muted = if app.light { rgba(100, 116, 139, 255) } else { rgba(148, 163, 184, 255) }
+    val edge = if app.light { rgba(71, 85, 105, 200) } else { rgba(148, 163, 184, 170) }
+    var b = text_at(buf, r.x + 12.0, r.y + 10.0, r.w - 24.0, title, fg, 13.0)
+    if list_len(p.ops) == 0 {
+        return text_at(b, r.x + 12.0, r.y + 40.0, r.w - 24.0, "nothing yet", muted, 12.0)
+    }
+    b = text_at(
+        b,
+        r.x + 12.0,
+        r.y + 30.0,
+        r.w - 24.0,
+        expr_text(p) + "   (" + cycles(cost(p)) + ")",
+        muted,
+        11.0,
+    )
+    val keep = live(p)
+    val lv = levels(p)
+    var deepest = 0
+    for i in 0..list_len(p.ops) {
+        if keep[i] {
+            deepest = max(deepest, lv[i])
+        }
+    }
+    // Rows within each level, in instruction order.
+    val row: list<i64> = list()
+    val per_level: list<i64> = list()
+    for _l in 0..deepest + 1 {
+        list_push(per_level, 0)
+    }
+    for i in 0..list_len(p.ops) {
+        if keep[i] {
+            list_push(row, per_level[lv[i]])
+            list_set(per_level, lv[i], per_level[lv[i]] + 1)
+        } else {
+            list_push(row, 0)
+        }
+    }
+    val box_w = 62.0
+    val box_h = 28.0
+    val top = r.y + 62.0
+    val col_w = if deepest == 0 { 0.0 } else { (r.w - 40.0 - box_w) / to_f64(deepest) }
+    val xs: list<f64> = list()
+    val ys: list<f64> = list()
+    for i in 0..list_len(p.ops) {
+        val n_here = per_level[lv[i]]
+        val span = r.h - 80.0
+        list_push(xs, r.x + 20.0 + to_f64(lv[i]) * col_w)
+        list_push(ys, top + (to_f64(row[i]) + 0.5) * span / to_f64(max(n_here, 1)) - box_h / 2.0)
+    }
+    // An edge that skips a level is routed above the boxes it passes, each
+    // on its own lane, so it cannot be mistaken for the chain it crosses.
+    var lanes = 0
+    for i in 0..list_len(p.ops) {
+        if keep[i] {
+            val (a, c) = operands(&p.ops[i])
+            for o in list(a, c) {
+                if o < 0 {
+                    continue
+                }
+                val x0 = xs[o] + box_w
+                val y0 = ys[o] + box_h / 2.0
+                val x1 = xs[i]
+                val y1 = ys[i] + box_h / 2.0
+                if lv[i] - lv[o] <= 1 {
+                    b = draw_cmd_line(b, seg(x0, y0, x1, y1), edge, 1.5, false)
+                } else {
+                    var above = min(ys[o], ys[i])
+                    for j in 0..list_len(p.ops) {
+                        if keep[j] && lv[j] > lv[o] && lv[j] < lv[i] {
+                            above = min(above, ys[j])
+                        }
+                    }
+                    lanes = lanes + 1
+                    val lane = above - 10.0 - 9.0 * to_f64(lanes)
+                    b = draw_cmd_line(b, seg(x0, y0, x0 + 10.0, lane), edge, 1.5, false)
+                    b = draw_cmd_line(b, seg(x0 + 10.0, lane, x1 - 10.0, lane), edge, 1.5, false)
+                    b = draw_cmd_line(b, seg(x1 - 10.0, lane, x1, y1), edge, 1.5, false)
+                }
+            }
+        }
+    }
+    val last = list_len(p.ops) - 1
+    for i in 0..list_len(p.ops) {
+        if keep[i] {
+            val op = &p.ops[i]
+            val fill = when op {
+                Op.Arg(_) => rgba(37, 99, 235, 255),
+                Op.Imm(_) => if app.light {
+                    rgba(203, 213, 225, 255)
+                } else {
+                    rgba(51, 65, 85, 255)
+                },
+                Op.Bin(k, _, _) => if k == Kind.Mul {
+                    rgba(234, 88, 12, 255)
+                } else {
+                    rgba(13, 148, 136, 255)
+                },
+                Op.Un(_, _) => rgba(13, 148, 136, 255),
+            }
+            val text_color = when op {
+                Op.Imm(_) => fg,
+                _ => rgba(255, 255, 255, 255),
+            }
+            val rect = UiRect { x: xs[i], y: ys[i], w: box_w, h: box_h }
+            val ring = if i == last { rgba(250, 204, 21, 255) } else { rgba(0, 0, 0, 0) }
+            b = draw_cmd_round_rect(
+                b,
+                rect,
+                7.0,
+                UiStyle { bg: fill, border: ring, border_width: if i == last { 2.5 } else { 0.0 } },
+            )
+            val label = node_label(op)
+            b = text_at(
+                b,
+                xs[i] + box_w / 2.0 - to_f64(len(label)) * 3.6,
+                ys[i] + 6.0,
+                box_w,
+                label,
+                text_color,
+                12.0,
+            )
+            val l = op_latency(op)
+            if l > 0 {
+                b = text_at(
+                    b,
+                    xs[i] + box_w - 16.0,
+                    ys[i] - 13.0,
+                    30.0,
+                    to_str(l) + "c",
+                    muted,
+                    10.0,
+                )
+            }
+        }
+    }
+    b
+}
+
+/// The original, peephole and searched programs side by side.
+pub def paint_dataflow(buf: DrawBuffer, r: UiRect, app: &App) -> DrawBuffer effect ffi, alloc {
+    if r.w < 120.0 || r.h < 120.0 || app.page != "program" || app.about {
+        return buf
+    }
+    val divider = if app.light { rgba(203, 213, 225, 255) } else { rgba(51, 65, 85, 255) }
+    var b = draw_cmd_push_clip(buf, r)
+    val w = r.w / 3.0
+    b = paint_program(b, UiRect { x: r.x, y: r.y, w: w, h: r.h }, "Original", &app.original, app)
+    b = draw_cmd_line(b, seg(r.x + w, r.y + 12.0, r.x + w, r.y + r.h - 12.0), divider, 1.0, false)
+    b = paint_program(
+        b,
+        UiRect { x: r.x + w, y: r.y, w: w, h: r.h },
+        "After peephole rules",
+        &app.peephole,
+        app,
+    )
+    b = draw_cmd_line(
+        b,
+        seg(r.x + 2.0 * w, r.y + 12.0, r.x + 2.0 * w, r.y + r.h - 12.0),
+        divider,
+        1.0,
+        false,
+    )
+    val best = when best_program(&app.search) {
+        some(p) => p,
+        none => Program { args: app.original.args },
+    }
+    val title = if app.search.best_idx >= 0 {
+        "Found by search"
+    } else if app.search.done {
+        "Search: nothing cheaper"
+    } else {
+        "Search: not finished"
+    }
+    b = paint_program(b, UiRect { x: r.x + 2.0 * w, y: r.y, w: w, h: r.h }, title, &best, app)
+    draw_cmd_pop_clip(b)
+}
+
+// ---------------------------------------------------------------- events --
+
+/// Apply what the last event did to the application state.
+pub def app_update(app: App, st: &UiState) -> App {
+    var a = app
+    val act = st.dispatched_action.clone()
+    if act == "search" {
+        if a.search.done {
+            a = restart(a)
+        }
+        a.searching = !a.searching
+    } else if act == "step" {
+        a.searching = false
+        if a.search.done {
+            a = restart(a)
+        }
+        a = advance(a)
+    } else if act == "restart" {
+        a = restart(a)
+    } else if act == "verify" {
+        a = verify_wide(a)
+        a.page = "program"
+    } else if act == "theme" {
+        a.light = !a.light
+    } else if act == "about" {
+        a.about = true
+    } else if act == "about.close" {
+        a.about = false
+    }
+    val kernel = ui_action_index(act, "kernel.")
+    if kernel >= 0 && kernel < list_len(a.kernels) && kernel != a.kernel {
+        a.kernel = kernel
+        a = load(a)
+    }
+    val chip = ui_action_index(act, "const.")
+    if chip >= 0 && chip < list_len(a.pool_on) {
+        list_set(a.pool_on, chip, !a.pool_on[chip])
+        a = restart(a)
+    }
+    if ui_state_tab_changed(st, "width") && st.extras.last_tab_idx >= 0 {
+        val w = st.extras.last_tab_idx % list_len(widths())
+        if w != a.width_idx {
+            a.width_idx = w
+            a = load(a)
+        }
+    }
+    if ui_state_tab_changed(st, "pages") && st.extras.last_tab_idx >= 0 {
+        a.page = when st.extras.last_tab_idx {
+            1 => "search",
+            2 => "rewrites",
+            _ => "program",
+        }
+    }
+    if st.has_slider_change {
+        val v = st.last_slider_val
+        if st.last_slider_key == "depth" {
+            val d = max(1, min(2, floor(v + 0.5) to i64))
+            if d != a.depth {
+                a.depth = d
+                a = restart(a)
+            }
+        } else if st.last_slider_key == "budget" {
+            a.budget = max(50, (floor(v / 50.0 + 0.5) to i64) * 50)
+        }
+    }
+    a.miss_view = ui_view_action("misses", a.miss_view, list_len(a.search.near_misses), act)
+    a.trace_view = ui_view_action("trace", a.trace_view, list_len(a.trace), act)
+    a
+}

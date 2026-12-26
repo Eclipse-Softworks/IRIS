@@ -71,7 +71,7 @@ record SecurityAlert {
     mitigation: str
 }
 
-record IDSMetrics {
+copy record IDSMetrics {
     total_packets: i64,
     benign_packets: i64,
     attack_packets: i64,
@@ -224,7 +224,7 @@ def sanitize_json_str(s: str) -> str {
 }
 
 def match_dpi_signatures(pkt: Packet, rules: list<SignatureRule>) -> option<SignatureRule> {
-    val normalized = normalize_payload(pkt.payload);
+    val normalized = normalize_payload(pkt.payload.clone());
     val num_rules = list_len(rules);
     for i in 0 .. num_rules {
         val r = list_get(rules, i);
@@ -251,7 +251,7 @@ def find_flow_index(flows: list<FlowRecord>, ip: str) -> i64 {
 }
 
 def update_flow_tracker(flows: list<FlowRecord>, pkt: Packet) -> FlowRecord {
-    val idx = find_flow_index(flows, pkt.src_ip);
+    val idx = find_flow_index(flows.clone(), pkt.src_ip.clone());
     val port_tag = "[" + to_str(pkt.dst_port) + "]";
     var res = FlowRecord {
         ip: pkt.src_ip,
@@ -260,12 +260,12 @@ def update_flow_tracker(flows: list<FlowRecord>, pkt: Packet) -> FlowRecord {
         syn_count: if pkt.tcp_flags == "SYN" { 1 } else { 0 },
         ack_count: if pkt.tcp_flags == "ACK" { 1 } else { 0 },
         unique_ports_count: 1,
-        port_history: port_tag,
+        port_history: port_tag.clone(),
         first_seen: pkt.timestamp,
         last_seen: pkt.timestamp
     };
     if idx < 0 {
-        list_push(flows, res);
+        list_push(flows, res.clone());
     } else {
         val existing = list_get(flows, idx);
         val is_new_port = !contains(existing.port_history, port_tag);
@@ -282,7 +282,7 @@ def update_flow_tracker(flows: list<FlowRecord>, pkt: Packet) -> FlowRecord {
             first_seen: existing.first_seen,
             last_seen: pkt.timestamp
         };
-        list_set(flows, idx, res);
+        list_set(flows, idx, res.clone());
     };
     return res
 }
@@ -345,7 +345,7 @@ def find_firewall_rule(firewall: list<FirewallRule>, ip: str) -> i64 {
 }
 
 def is_ip_blocked(firewall: list<FirewallRule>, ip: str) -> bool {
-    val idx = find_firewall_rule(firewall, ip);
+    val idx = find_firewall_rule(firewall.clone(), ip);
     if idx >= 0 {
         val rule = list_get(firewall, idx);
         return rule.action == "DROP";
@@ -354,7 +354,7 @@ def is_ip_blocked(firewall: list<FirewallRule>, ip: str) -> bool {
 }
 
 def quarantine_ip(firewall: list<FirewallRule>, ip: str, reason: str) -> bool {
-    val idx = find_firewall_rule(firewall, ip);
+    val idx = find_firewall_rule(firewall.clone(), ip.clone());
     if idx >= 0 {
         return false; // Already present
     }
@@ -368,7 +368,7 @@ def quarantine_ip(firewall: list<FirewallRule>, ip: str, reason: str) -> bool {
 }
 
 def record_blocked_packet(firewall: list<FirewallRule>, ip: str) -> i64 {
-    val idx = find_firewall_rule(firewall, ip);
+    val idx = find_firewall_rule(firewall.clone(), ip);
     if idx >= 0 {
         val rule = list_get(firewall, idx);
         val updated = FirewallRule {
@@ -377,7 +377,7 @@ def record_blocked_packet(firewall: list<FirewallRule>, ip: str) -> i64 {
             reason: rule.reason,
             blocked_count: rule.blocked_count + 1
         };
-        list_set(firewall, idx, updated);
+        list_set(firewall, idx, updated.clone());
         return updated.blocked_count;
     }
     return 0
@@ -633,15 +633,15 @@ def run_ids_pipeline() -> IDSMetrics {
         if pkt.size > 65535 {
             dropped_count = dropped_count + 1;
             attack_count = attack_count + 1;
-            quarantine_ip(firewall_table, pkt.src_ip, "PARSER_BOMB_OVERSIZED");
+            quarantine_ip(&mut firewall_table, pkt.src_ip.clone(), "PARSER_BOMB_OVERSIZED");
             csv_log = csv_log + to_str(pkt.id) + "," + format_f64_2(pkt.timestamp) + "," + pkt.src_ip + "," + to_str(pkt.dst_port) + "," + pkt.protocol + "," + to_str(pkt.size) + ",0.00,DROPPED,PARSER_BOMB_OVERSIZED\n";
             continue;
         }
 
-        if is_ip_blocked(firewall_table, pkt.src_ip) {
+        if is_ip_blocked(&mut firewall_table, pkt.src_ip.clone()) {
             dropped_count = dropped_count + 1;
             attack_count = attack_count + 1;
-            record_blocked_packet(firewall_table, pkt.src_ip);
+            record_blocked_packet(&mut firewall_table, pkt.src_ip.clone());
             mitigation_action = "FIREWALL_DROP";
             csv_log = csv_log + to_str(pkt.id) + "," + format_f64_2(pkt.timestamp) + "," + pkt.src_ip + "," + to_str(pkt.dst_port) + "," + pkt.protocol + "," + to_str(pkt.size) + ",0.00,DROPPED,IP_QUARANTINED\n";
             continue;
@@ -650,13 +650,13 @@ def run_ids_pipeline() -> IDSMetrics {
         // --------------------------------------------------------------------
         // Stage 1: Deep Packet Inspection (DPI) Signature Matching
         // --------------------------------------------------------------------
-        val dpi_match = match_dpi_signatures(pkt, signature_rules);
+        val dpi_match = match_dpi_signatures(pkt.clone(), signature_rules.clone());
         when dpi_match {
             some(rule) => {
                 is_threat = true;
-                alert_category = rule.category;
+                alert_category = rule.category.clone();
                 detection_source = "DPI_SIGNATURE";
-                threat_severity = rule.severity;
+                threat_severity = rule.severity.clone();
                 threat_score = rule.threat_score;
                 mitigation_action = "QUARANTINE_IP";
             }
@@ -666,7 +666,7 @@ def run_ids_pipeline() -> IDSMetrics {
         // --------------------------------------------------------------------
         // Stage 2: Stateful Flow Tracking & Port Scan Reconnaissance
         // --------------------------------------------------------------------
-        val flow = update_flow_tracker(flow_table, pkt);
+        val flow = update_flow_tracker(flow_table.clone(), pkt.clone());
         if !is_threat {
             // Reconnaissance: single source scanning >= 5 unique destination ports
             if flow.unique_ports_count >= 5 {
@@ -692,7 +692,7 @@ def run_ids_pipeline() -> IDSMetrics {
         // --------------------------------------------------------------------
         // Stage 3: Information Entropy & Shannon Analysis
         // --------------------------------------------------------------------
-        val ent = compute_entropy(pkt.payload);
+        val ent = compute_entropy(pkt.payload.clone());
         if !is_threat {
             // Abnormal high entropy in data stream indicates encrypted C2 tunneling or exfiltration
             if ent > 5.2 && len(pkt.payload) > 50 {
@@ -712,11 +712,11 @@ def run_ids_pipeline() -> IDSMetrics {
             val duration = if (pkt.timestamp - flow.first_seen) < 0.001 { 0.001 } else { pkt.timestamp - flow.first_seen };
             val pkt_rate = to_f64(flow.packet_count) / duration;
             val syn_ratio = to_f64(flow.syn_count) / to_f64(flow.packet_count);
-            val ais_match = match_ais_anomaly(pkt_rate, syn_ratio, ent, ais_detectors);
+            val ais_match = match_ais_anomaly(pkt_rate, syn_ratio, ent, ais_detectors.clone());
             when ais_match {
                 some(det) => {
                     is_threat = true;
-                    alert_category = det.threat_label;
+                    alert_category = det.threat_label.clone();
                     detection_source = "AIS_NEGATIVE_SELECTION";
                     threat_severity = "HIGH";
                     threat_score = 8.5;
@@ -734,18 +734,18 @@ def run_ids_pipeline() -> IDSMetrics {
             dropped_count = dropped_count + 1;
 
             // Execute automated containment
-            val newly_blocked = quarantine_ip(firewall_table, pkt.src_ip, alert_category);
+            val newly_blocked = quarantine_ip(&mut firewall_table, pkt.src_ip.clone(), alert_category.clone());
             val alert_obj = SecurityAlert {
                 alert_id: alert_counter,
                 packet_id: pkt.id,
                 timestamp: pkt.timestamp,
-                src_ip: pkt.src_ip,
-                dst_ip: pkt.dst_ip,
-                attack_category: alert_category,
-                detection_engine: detection_source,
-                threat_level: threat_severity,
+                src_ip: pkt.src_ip.clone(),
+                dst_ip: pkt.dst_ip.clone(),
+                attack_category: alert_category.clone(),
+                detection_engine: detection_source.clone(),
+                threat_level: threat_severity.clone(),
                 threat_score: threat_score,
-                mitigation: mitigation_action
+                mitigation: mitigation_action.clone()
             };
             list_push(alerts, alert_obj);
 
@@ -760,10 +760,10 @@ def run_ids_pipeline() -> IDSMetrics {
                 + "    \"alert_id\": " + to_str(alert_counter) + ",\n"
                 + "    \"packet_id\": " + to_str(pkt.id) + ",\n"
                 + "    \"timestamp\": " + format_f64_2(pkt.timestamp) + ",\n"
-                + "    \"src_ip\": \"" + sanitize_json_str(pkt.src_ip) + "\",\n"
+                + "    \"src_ip\": \"" + sanitize_json_str(pkt.src_ip.clone()) + "\",\n"
                 + "    \"dst_ip\": \"" + sanitize_json_str(pkt.dst_ip) + "\",\n"
                 + "    \"dst_port\": " + to_str(pkt.dst_port) + ",\n"
-                + "    \"category\": \"" + sanitize_json_str(alert_category) + "\",\n"
+                + "    \"category\": \"" + sanitize_json_str(alert_category.clone()) + "\",\n"
                 + "    \"engine\": \"" + sanitize_json_str(detection_source) + "\",\n"
                 + "    \"severity\": \"" + sanitize_json_str(threat_severity) + "\",\n"
                 + "    \"score\": " + format_f64_2(threat_score) + ",\n"

@@ -1,0 +1,1074 @@
+// app.iris -- the tracker's state and everything that changes it, apart
+// from drawing. The window loop (main.iris) calls `app_step` every frame and
+// the `apply_*` functions for the user's input; view.iris draws the result.
+
+bring std.fs
+bring "rf_sources.iris"
+bring "sdr.iris"
+bring "locate.iris"
+bring "lidar.iris"
+bring "ros_link.iris"
+bring "sim.iris"
+bring "sensing.iris"
+bring "objects.iris"
+bring "scanner.iris"
+
+pub const LOCAL_RX: str = "This laptop"
+pub const DEMO_LINK_HZ: f64 = 4.0   // simulated link samples per second
+
+// What the controls set.
+pub record Settings {
+    scanning: bool = true,
+    demo: bool = false,
+    use_wifi: bool = true,
+    use_ble: bool = true,
+    use_sdr: bool = true,
+    use_lidar: bool = true,
+    use_remote: bool = true,
+    use_sensing: bool = true,   // Wi-Fi sensing: people and pets from links
+    show_image: bool = true,    // draw the sensing image on the map
+    show_truth: bool = true,    // demo: mark where things really are
+    show_links: bool = false,   // every radio link, quiet ones too
+    interval_s: f64 = 8.0,
+    ble_seconds: f64 = 4.0,
+    sdr_preset: i64 = 0,
+    sdr_gain: f64 = 0.0,        // 0: the tuner's automatic gain
+    sdr_threshold: f64 = 10.0,  // dB above the noise floor
+    exponent: f64 = 2.5,
+    wifi_ref: f64 = -30.0,      // level at 1 m, dBm
+    ble_ref: f64 = -59.0,
+    sdr_ref: f64 = -10.0,       // rtl_power's relative scale
+    sensitivity: f64 = 1.0,     // Wi-Fi sensing
+    lidar_height: f64 = 0.0,    // the lidar's height above the floor, m
+    z_min: f64 = 0.08,          // the height band kept, m above the floor
+    z_max: f64 = 2.2,
+    min_level: f64 = -100.0,
+    filter: i64 = 0,            // 0 all, 1 Wi-Fi, 2 Bluetooth, 3 RTL-SDR
+    zoom: f64 = 42.0,           // pixels per metre
+    view_x: f64 = 4.0,          // map centre, metres
+    view_y: f64 = 0.0,
+    placing: bool = false,      // the next map click sets this laptop's spot
+    local_x: f64 = 0.0,
+    local_y: f64 = 0.0,
+    selected: str = "",
+    light: bool = false,
+    cloud_topic: str = "/points",
+    max_track_age: f64 = 180.0,
+}
+
+pub record App {
+    s: Settings,
+    rx: list<Receiver>,
+    tracks: list<Track>,
+    cloud: CloudXY,
+    blobs: list<Blob>,
+    spectrum: Spectrum,
+    signals: list<SdrSignal>,
+    last_wifi: list<RfObs>,
+    last_ble: list<RfObs>,
+    last_sdr: list<RfObs>,
+    wifi_job: Job,
+    wifi_fallback: bool = false,
+    ble_job: Job,
+    sdr_job: Job,
+    world: SimWorld,            // the simulated room (demo mode)
+    links: list<LinkSeries>,    // Wi-Fi sensing
+    used: list<UsedLink>,
+    image: SenseImage,
+    zones: list<Zone>,
+    anchors: list<Anchor>,      // transmitters' averaged places
+    objs: list<ObjTrack>,       // what the lidar sees, followed
+    next_obj: i64 = 1,
+    next_scan: f64 = 0.0,
+    last_locate: f64 = -100.0,
+    last_cloud_at: f64 = -100.0,
+    last_link_t: f64 = 0.0,
+    last_sense: f64 = -100.0,
+    clock: f64 = 0.0,
+    wifi_status: str = "Wi-Fi: waiting",
+    ble_status: str = "Bluetooth: waiting",
+    sdr_status: str = "RTL-SDR: waiting",
+    lidar_status: str = "Lidar: waiting",
+    remote_status: str = "Remote receivers: none heard",
+    sense_status: str = "Wi-Fi sensing: waiting",
+    notice: str = "",
+    link: RosLink,
+    link_tried: bool = false,
+    rng: Rng = Rng { s: 99 },
+    survey_n: i64 = 0,
+    tools_dir: str = "tools",
+    sdr_exe: str = "",
+    scans: i64 = 0,
+    clouds: i64 = 0,
+    remote_msgs: i64 = 0,
+    dirty: bool = true,
+}
+
+// ----- construction -----
+
+pub def empty_spectrum() -> Spectrum {
+    return Spectrum { hz: list(), db: list() }
+}
+
+pub def empty_world() -> SimWorld {
+    return SimWorld { furniture: list(), movers: list(), fixed: list(), receivers: list() }
+}
+
+pub def local_receivers(s: &Settings) -> list<Receiver> {
+    return list(Receiver { name: LOCAL_RX, x: s.local_x, y: s.local_y })
+}
+
+// A seed folded into the generator's range.
+pub def seed_rng(seed: i64) -> Rng {
+    return Rng { s: ((seed % 2147483648) + 2147483648) % 2147483648 }
+}
+
+// A fresh app. `tools_dir` holds the scan helpers; `sdr_exe` is rtl_power's
+// path ("" when not installed); `seed` picks the simulated room (the window
+// passes the clock, so every run differs).
+pub def new_app(tools_dir: &str, sdr_exe: &str, demo: bool, seed: i64) -> App {
+    val s = Settings { demo: demo }
+    val world = if demo { sim_world(seed, 0.0) } else { empty_world() }
+    val rx = if demo { world.receivers.clone() } else { local_receivers(&s) }
+    return App {
+        s: s,
+        rx: rx,
+        tracks: list(),
+        cloud: empty_cloud(),
+        blobs: list(),
+        spectrum: empty_spectrum(),
+        signals: list(),
+        last_wifi: list(),
+        last_ble: list(),
+        last_sdr: list(),
+        wifi_job: idle_job(),
+        ble_job: idle_job(),
+        sdr_job: idle_job(),
+        world: world,
+        links: list(),
+        used: list(),
+        image: empty_image(),
+        zones: list(),
+        anchors: list(),
+        objs: list(),
+        link: closed_link("not opened"),
+        rng: rng_next(seed_rng(seed)),
+        tools_dir: tools_dir.clone(),
+        sdr_exe: sdr_exe.clone(),
+        notice: if demo { "Demo mode: a random simulated room. People and a pet walk in after a few seconds." } else { "Scanning with this laptop's radios. Place more receivers to get positions." },
+    }
+}
+
+pub def locate_config(s: &Settings) -> LocateConfig {
+    return LocateConfig {
+        wifi: PathLoss { ref_dbm: s.wifi_ref, exponent: s.exponent, spread_db: 6.0 },
+        ble: PathLoss { ref_dbm: s.ble_ref, exponent: s.exponent, spread_db: 6.0 },
+        sdr: PathLoss { ref_dbm: s.sdr_ref, exponent: s.exponent, spread_db: 6.0 },
+    }
+}
+
+pub def lidar_config(s: &Settings) -> LidarConfig {
+    return LidarConfig { lidar_height: s.lidar_height, z_min: s.z_min, z_max: s.z_max }
+}
+
+pub def sense_config(s: &Settings) -> SenseConfig {
+    return SenseConfig { sensitivity: s.sensitivity }
+}
+
+pub def current_preset(s: &Settings) -> SdrPreset {
+    val ps = sdr_presets()
+    val i = if s.sdr_preset >= 0 && s.sdr_preset < list_len(ps) { s.sdr_preset } else { 0 }
+    return list_get(ps, i)
+}
+
+// Forgets everything heard and seen (switching rooms or modes).
+pub def reset_data(app: App) -> App {
+    var a = app
+    a.tracks = list()
+    a.blobs = list()
+    a.cloud = empty_cloud()
+    a.spectrum = empty_spectrum()
+    a.signals = list()
+    a.links = list()
+    a.used = list()
+    a.image = empty_image()
+    a.zones = list()
+    a.anchors = list()
+    a.objs = list()
+    a.last_wifi = list()
+    a.last_ble = list()
+    a.last_sdr = list()
+    a.survey_n = 0
+    a.s.selected = ""
+    a.next_scan = 0.0
+    a.last_cloud_at = -100.0
+    a.last_sense = -100.0
+    a.last_link_t = a.clock
+    a.lidar_status = "Lidar: waiting"
+    a.sense_status = "Wi-Fi sensing: waiting"
+    a.dirty = true
+    return a
+}
+
+// A new random simulated room, starting now.
+pub def new_room(app: App) -> App {
+    var a = app
+    a.rng = rng_next(a.rng)
+    a.world = sim_world(a.rng.s, a.clock)
+    a = reset_data(a)
+    a.rx = a.world.receivers.clone()
+    val nf = list_len(a.world.furniture)
+    val nm = list_len(a.world.movers)
+    a.notice = f"New simulated room: {nf} pieces of furniture, {nm} people and pets walking in over the next 10 s."
+    return a
+}
+
+// ----- which tracks to show -----
+
+pub def source_shown(s: &Settings, source: &str) -> bool {
+    return s.filter == 0
+        || (s.filter == 1 && source == "wifi")
+        || (s.filter == 2 && source == "ble")
+        || (s.filter == 3 && source == "sdr")
+}
+
+// The tracks passing the source filter and the level threshold, strongest
+// first.
+pub def visible_tracks(app: &App) -> list<Track> {
+    val picked: list<Track> = list()
+    for i in 0..list_len(app.tracks) {
+        val t = list_get(app.tracks, i)
+        if source_shown(&app.s, t.source) && track_best_level(&t) >= app.s.min_level {
+            list_push(picked, t.clone())
+        }
+    }
+    // Insertion sort by level (lists here are tens of entries).
+    val out: list<Track> = list()
+    for i in 0..list_len(picked) {
+        val t = list_get(picked, i)
+        val level = track_best_level(&t)
+        var at = list_len(out)
+        for k in 0..list_len(out) {
+            if at == list_len(out) && track_best_level(&list_get(out, k)) < level {
+                at = k
+            }
+        }
+        list_push(out, t.clone())
+        var k = list_len(out) - 1
+        while k > at {
+            list_set(out, k, list_get(out, k - 1).clone())
+            k = k - 1
+        }
+        list_set(out, at, t.clone())
+    }
+    return out
+}
+
+// ----- data in -----
+
+// Adds observations (those at or above the level threshold) to the tracks.
+pub def ingest(app: App, obs: &list<RfObs>) -> App {
+    var a = app
+    val kept: list<RfObs> = list()
+    for i in 0..list_len(obs) {
+        val o = list_get(obs, i)
+        if o.rssi_dbm >= a.s.min_level {
+            list_push(kept, o.clone())
+        }
+    }
+    a.tracks = tracks_ingest(a.tracks.clone(), &kept, &a.rx, 0.5)
+    a.dirty = true
+    return a
+}
+
+// Adds real scan levels to the sensing links too: every level is a sample.
+pub def ingest_links(app: App, obs: &list<RfObs>) -> App {
+    var a = app
+    if a.s.use_sensing {
+        a.links = links_add(a.links.clone(), obs, sense_config(&a.s))
+    }
+    return a
+}
+
+// Re-tags observations as heard by `receiver`.
+pub def as_heard_by(obs: &list<RfObs>, receiver: &str) -> list<RfObs> {
+    val out: list<RfObs> = list()
+    for i in 0..list_len(obs) {
+        var o = list_get(obs, i).clone()
+        o.receiver = receiver.clone()
+        list_push(out, o)
+    }
+    return out
+}
+
+// The Wi-Fi job: one scan, or with sensing on, repeated scans for one
+// interval (the series the sensing needs).
+pub def start_wifi(app: App, now: f64) -> App {
+    var a = app
+    val secs = if a.s.use_sensing { (a.s.interval_s + 0.5) to i64 } else { 0 }
+    a.wifi_job = start_job(wifi_command(a.tools_dir, secs), now)
+    a.wifi_fallback = false
+    return a
+}
+
+// Starts the scans that are due, or in demo mode makes one simulated scan.
+pub def start_scans(app: App, now: f64) -> App {
+    var a = app
+    a.next_scan = now + a.s.interval_s
+    a.scans = a.scans + 1
+    if a.s.demo {
+        val (obs, r) = world_observations(&a.world, now, a.rng, 3.0, a.s.exponent)
+        a.rng = r
+        var shown: list<RfObs> = list()
+        for i in 0..list_len(obs) {
+            val o = list_get(obs, i)
+            val wanted = (o.source == "wifi" && a.s.use_wifi) || (o.source == "ble" && a.s.use_ble) || (o.source == "sdr" && a.s.use_sdr)
+            if wanted {
+                list_push(shown, o.clone())
+            }
+        }
+        val n = list_len(shown)
+        val nrx = list_len(a.rx)
+        a.wifi_status = if a.s.use_wifi { "Wi-Fi: SIMULATED" } else { "Wi-Fi: off" }
+        a.ble_status = if a.s.use_ble { "Bluetooth: SIMULATED" } else { "Bluetooth: off" }
+        a.sdr_status = if a.s.use_sdr { "RTL-SDR: SIMULATED" } else { "RTL-SDR: off" }
+        if a.s.use_sdr {
+            // A simulated sweep for the spectrum panel, through the same
+            // parser as a dongle's output. Its own random stream, so the
+            // scans draw the same numbers with or without it.
+            val p = current_preset(&a.s)
+            val sweep_rng = Rng { s: (((a.world.seed + a.scans * 7919) % 2147483648) + 2147483648) % 2147483648 }
+            val (csv, _r) = world_sweep_csv(&a.world, now, sweep_rng, p.lo_mhz, p.hi_mhz, p.bin_khz, a.s.exponent)
+            val (sp, sigs, _rep) = parse_sdr_scan(csv, a.s.sdr_threshold, LOCAL_RX, now)
+            val ns = list_len(sigs)
+            a.spectrum = sp
+            a.signals = sigs
+            a.sdr_status = "RTL-SDR: SIMULATED sweep of " + p.name + ", " + to_str(ns) + (if ns == 1 { " signal" } else { " signals" })
+        }
+        a.notice = f"Demo scan {a.scans}: {n} simulated readings from {nrx} receivers."
+        return ingest(a, &shown)
+    }
+    if a.s.use_wifi && !a.wifi_job.busy {
+        a = start_wifi(a, now)
+    }
+    if a.s.use_ble && !a.ble_job.busy {
+        val secs = (a.s.ble_seconds + 0.5) to i64
+        a.ble_job = start_job(ble_command(a.tools_dir, secs), now)
+    }
+    if a.s.use_sdr && !a.sdr_job.busy {
+        if len(a.sdr_exe) == 0 {
+            a.sdr_status = "RTL-SDR: rtl_power not found (install the rtl-sdr tools or set RTL_POWER)"
+        } else {
+            val p = current_preset(&a.s)
+            val gain = if a.s.sdr_gain <= 0.0 { -1.0 } else { a.s.sdr_gain }
+            a.sdr_job = start_job(rtl_power_command(a.sdr_exe, p.lo_mhz, p.hi_mhz, p.bin_khz, gain, 1), now)
+            a.sdr_status = "RTL-SDR: sweeping " + p.name
+        }
+    }
+    return a
+}
+
+// Collects the output of finished scans.
+pub def poll_scans(app: App, now: f64) -> App {
+    var a = app
+    val wout = poll_job(&a.wifi_job)
+    if is_some(wout) {
+        a.wifi_job.busy = false
+        val text = unwrap(wout)
+        val started = a.wifi_job.started
+        val report = if a.wifi_fallback { parse_netsh_interface(text, LOCAL_RX, now) } else { parse_wifi_scan(text, LOCAL_RX, started) }
+        if !report.ok && !a.wifi_fallback {
+            // No WinRT scan: fall back to the connected access point.
+            a.wifi_job = start_job(netsh_interface_command(), now)
+            a.wifi_fallback = true
+            a.wifi_status = report.status
+        } else {
+            a.wifi_status = report.status.clone()
+            a.last_wifi = report.obs.clone()
+            a = ingest(a, &report.obs)
+            if !a.wifi_fallback {
+                a = ingest_links(a, &report.obs)
+            }
+            // With sensing on, scanning goes on without a gap.
+            if a.s.use_sensing && a.s.scanning && a.s.use_wifi && report.ok && !a.wifi_fallback {
+                a = start_wifi(a, now)
+            }
+        }
+    }
+    val bout = poll_job(&a.ble_job)
+    if is_some(bout) {
+        a.ble_job.busy = false
+        val report = parse_ble_scan(unwrap(bout), LOCAL_RX, now)
+        a.ble_status = report.status.clone()
+        a.last_ble = report.obs.clone()
+        a = ingest(a, &report.obs)
+        a = ingest_links(a, &report.obs)
+    }
+    val sout = poll_job(&a.sdr_job)
+    if is_some(sout) {
+        a.sdr_job.busy = false
+        val (spec, sigs, report) = parse_sdr_scan(unwrap(sout), a.s.sdr_threshold, LOCAL_RX, now)
+        a.sdr_status = report.status.clone()
+        if report.ok {
+            a.spectrum = spec
+            a.signals = sigs
+        }
+        a.last_sdr = report.obs.clone()
+        a = ingest(a, &report.obs)
+    }
+    return a
+}
+
+// A new cloud: its objects and structures, and the objects followed.
+pub def take_cloud(app: App, cloud: CloudXY, now: f64) -> App {
+    var a = app
+    a.blobs = cluster_points(&cloud, lidar_config(&a.s))
+    val (objs, next) = objects_update(&a.objs, &a.blobs, now, a.next_obj, ObjConfig {})
+    a.objs = objs
+    a.next_obj = next
+    a.cloud = cloud
+    a.last_cloud_at = now
+    a.clouds = a.clouds + 1
+    a.dirty = true
+    return a
+}
+
+// Counts for the lidar's status line.
+pub def lidar_summary(a: &App) -> str {
+    val objs = count_objects(&a.blobs)
+    val walls = count_structures(&a.blobs)
+    val people = count_kind(&a.objs, "person")
+    val pets = count_kind(&a.objs, "pet")
+    return f"{objs} objects ({people} people, {pets} pets), {walls} structures"
+}
+
+// Opens ROS 2 once when the lidar or remote receivers are wanted, then
+// takes the newest cloud and any remote observations.
+pub def poll_ros(app: App, now: f64) -> App {
+    var a = app
+    if a.s.demo {
+        if a.s.use_lidar && now - a.last_cloud_at >= 0.5 {
+            val (cloud, r) = world_cloud(&a.world, now, a.rng)
+            a.rng = r
+            val pts = list_len(cloud.xs)
+            a = take_cloud(a, cloud, now)
+            a.lidar_status = f"Lidar: SIMULATED, {pts} points, " + lidar_summary(&a)
+        }
+        return a
+    }
+    if !(a.s.use_lidar || a.s.use_remote) {
+        return a
+    }
+    if !a.link_tried {
+        a.link_tried = true
+        a.link = ros_link_open("rf_emitter_tracker", if a.s.use_lidar { a.s.cloud_topic.clone() } else { "" }, OBS_TOPIC, a.s.use_remote, false)
+        if !a.link.ok {
+            a.lidar_status = "Lidar: " + a.link.error
+            a.remote_status = "Remote receivers: ROS 2 unavailable"
+        } else {
+            a.lidar_status = "Lidar: listening on " + a.s.cloud_topic + " (sensor_msgs/PointCloud2)"
+        }
+    }
+    if !a.link.ok {
+        return a
+    }
+    val poll = ros_link_poll(&a.link, lidar_config(&a.s), 64)
+    if poll.got_cloud && a.s.use_lidar {
+        val kept = list_len(poll.cloud.xs)
+        val total = poll.cloud.total
+        a = take_cloud(a, poll.cloud, now)
+        a.lidar_status = f"Lidar: {kept} of {total} points, " + lidar_summary(&a)
+    } else if a.s.use_lidar && a.clouds > 0 && now - a.last_cloud_at > 5.0 {
+        a.lidar_status = "Lidar: no cloud for " + to_str((now - a.last_cloud_at) to i64) + " s on " + a.s.cloud_topic
+    }
+    if a.s.use_remote {
+        for i in 0..list_len(poll.batches) {
+            val (who, obs) = decode_obs_batch(list_get(poll.batches, i), now)
+            if len(who.name) > 0 && who.name != LOCAL_RX {
+                a.rx = upsert_receiver(a.rx.clone(), who)
+                a.remote_msgs = a.remote_msgs + 1
+                a = ingest(a, &obs)
+                a = ingest_links(a, &obs)
+            }
+        }
+        val remote = list_len(a.rx) - 1 - a.survey_n
+        if remote > 0 {
+            a.remote_status = f"Remote receivers: {remote} ({a.remote_msgs} reports)"
+        }
+    }
+    return a
+}
+
+// The box the sensing image covers: the receivers, the placed transmitters
+// and the lidar's structures, with a metre to spare. (false, ...) when there
+// is nothing to cover.
+pub def sense_bounds(a: &App, anchors: &list<Anchor>) -> (bool, f64, f64, f64, f64) {
+    var have = false
+    var x0 = 0.0
+    var y0 = 0.0
+    var x1 = 0.0
+    var y1 = 0.0
+    val xs: list<f64> = list()
+    val ys: list<f64> = list()
+    for i in 0..list_len(a.rx) {
+        list_push(xs, list_get(a.rx, i).x)
+        list_push(ys, list_get(a.rx, i).y)
+    }
+    for i in 0..list_len(anchors) {
+        list_push(xs, list_get(anchors, i).x)
+        list_push(ys, list_get(anchors, i).y)
+    }
+    for i in 0..list_len(a.blobs) {
+        val b = list_get(a.blobs, i)
+        if b.structure {
+            list_push(xs, b.x)
+            list_push(ys, b.y)
+        }
+    }
+    for i in 0..list_len(xs) {
+        val x = list_get(xs, i)
+        val y = list_get(ys, i)
+        if !have {
+            x0 = x
+            x1 = x
+            y0 = y
+            y1 = y
+            have = true
+        } else {
+            x0 = if x < x0 { x } else { x0 }
+            x1 = if x > x1 { x } else { x1 }
+            y0 = if y < y0 { y } else { y0 }
+            y1 = if y > y1 { y } else { y1 }
+        }
+    }
+    return (have, x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0)
+}
+
+// Wi-Fi sensing: in demo mode the simulated links' samples since the last
+// frame; once a second the links' activity, the image and its zones.
+pub def poll_sensing(app: App, now: f64) -> App {
+    var a = app
+    if !a.s.use_sensing {
+        a.last_link_t = now
+        return a
+    }
+    val cfg = sense_config(&a.s)
+    if a.s.demo && now > a.last_link_t {
+        val (obs, r) = world_link_samples(&a.world, a.last_link_t, now, DEMO_LINK_HZ, a.rng, a.s.exponent)
+        a.rng = r
+        a.links = links_add(a.links.clone(), &obs, cfg)
+        a.last_link_t = now
+    }
+    if now - a.last_sense < 1.0 {
+        return a
+    }
+    a.last_sense = now
+    a.links = links_update(&a.links, now, cfg)
+    a.anchors = anchors_update(&a.anchors, &a.tracks)
+    val anchors = settled_anchors(&a.anchors, 5, &moving_transmitters(&a.links, cfg))
+    a.used = used_links(&a.links, &anchors, &a.rx, now, cfg)
+    val (have, x0, y0, x1, y1) = sense_bounds(&a, &anchors)
+    if have && list_len(a.used) > 0 {
+        a.image = sense_image(&a.used, cfg, x0, y0, x1, y1)
+        a.zones = sense_zones(&a.image, &a.used, cfg, 3)
+    } else {
+        a.image = empty_image()
+        a.zones = list()
+    }
+    a.objs = objects_fuse_wifi(&a.objs, &a.image)
+    val n = list_len(a.links)
+    val calibrating = links_calibrating(&a.links, cfg)
+    var active = 0
+    for i in 0..n {
+        if list_get(a.links, i).activity >= 0.5 {
+            active = active + 1
+        }
+    }
+    val placed = list_len(a.used)
+    val nz = list_len(a.zones)
+    a.sense_status = if n == 0 {
+        "Wi-Fi sensing: no links yet"
+    } else if calibrating > 0 {
+        f"Wi-Fi sensing: calibrating {calibrating} of {n} links -- keep the room still"
+    } else if placed == 0 {
+        f"Wi-Fi sensing: {n} links, {active} active; none placed yet (locate the transmitters with 2+ receivers)"
+    } else {
+        f"Wi-Fi sensing: {n} links ({placed} placed), {active} active, {nz} zones"
+    }
+    return a
+}
+
+// Recomputes positions when something changed (at most 4 times a second)
+// and forgets transmitters not heard for max_track_age.
+pub def relocate(app: App, now: f64) -> App {
+    var a = app
+    if !a.dirty || now - a.last_locate < 0.25 {
+        return a
+    }
+    val cfg = locate_config(&a.s)
+    a.tracks = tracks_locate(tracks_expire(&a.tracks, now, a.s.max_track_age), &a.rx, &cfg, &a.blobs, now)
+    a.last_locate = now
+    a.dirty = false
+    return a
+}
+
+// One frame's worth of work.
+pub def app_step(app: App, now: f64) -> App {
+    var a = app
+    a.clock = now
+    if a.s.scanning && now >= a.next_scan {
+        a = start_scans(a, now)
+    }
+    a = poll_scans(a, now)
+    a = poll_ros(a, now)
+    a = relocate(a, now)
+    return poll_sensing(a, now)
+}
+
+// ----- the user's input -----
+
+// Moves this laptop's receiver on the map.
+pub def place_laptop(app: App, x: f64, y: f64) -> App {
+    var a = app
+    a.s.local_x = x
+    a.s.local_y = y
+    val at = find_receiver(&a.rx, LOCAL_RX)
+    if at >= 0 {
+        var r = list_get(a.rx, at).clone()
+        r.x = x
+        r.y = y
+        list_set(a.rx, at, r)
+    }
+    a.notice = "This laptop is now at (" + fmt1(x) + ", " + fmt1(y) + ") m."
+    a.dirty = true
+    return a
+}
+
+// Keeps this laptop's latest readings as a fixed receiver where it stands,
+// so one laptop moved between spots acts as several receivers for
+// transmitters that stay put.
+pub def survey_here(app: App) -> App {
+    var a = app
+    val heard = list_len(a.last_wifi) + list_len(a.last_ble) + list_len(a.last_sdr)
+    if heard == 0 {
+        a.notice = "Nothing heard yet at this spot: wait for a scan to finish, then record."
+        return a
+    }
+    a.survey_n = a.survey_n + 1
+    val name = "Survey " + to_str(a.survey_n)
+    list_push(a.rx, Receiver { name: name.clone(), x: a.s.local_x, y: a.s.local_y, survey: true })
+    val obs: list<RfObs> = list()
+    val parts = list(a.last_wifi.clone(), a.last_ble.clone(), a.last_sdr.clone())
+    for p in 0..3 {
+        val part = list_get(parts, p)
+        for i in 0..list_len(part) {
+            list_push(obs, list_get(part, i).clone())
+        }
+    }
+    val tagged = as_heard_by(&obs, name)
+    a = ingest(a, &tagged)
+    a.notice = name + " recorded " + to_str(heard) + " readings at (" + fmt1(a.s.local_x) + ", " + fmt1(a.s.local_y) + "). Move the laptop, place it on the map, and record again."
+    return a
+}
+
+// Removes survey spots and their readings.
+pub def clear_survey(app: App) -> App {
+    var a = app
+    val keep: list<Receiver> = list()
+    for i in 0..list_len(a.rx) {
+        val r = list_get(a.rx, i)
+        if !r.survey {
+            list_push(keep, r.clone())
+        }
+    }
+    a.rx = keep
+    a.survey_n = 0
+    a.tracks = list()
+    a.notice = "Survey spots cleared."
+    a.dirty = true
+    return a
+}
+
+// Switches between a simulated room and the real radios.
+pub def set_demo(app: App, on: bool) -> App {
+    var a = app
+    a.s.demo = on
+    if on {
+        a = new_room(a)
+        a.notice = "Demo mode: a random simulated room. Nothing here is real."
+        return a
+    }
+    a = reset_data(a)
+    a.world = empty_world()
+    a.rx = local_receivers(&a.s)
+    a.notice = "Real radios: this laptop scans; add receivers for positions."
+    return a
+}
+
+// Starts a new baseline for every link.
+pub def calibrate(app: App) -> App {
+    var a = app
+    a.links = links_recalibrate(&a.links)
+    a.zones = list()
+    a.image = empty_image()
+    val n = sense_config(&a.s).calib_samples
+    a.notice = f"Calibrating Wi-Fi sensing: keep the room empty and still for the next {n} samples of every link."
+    return a
+}
+
+// The tracks as CSV.
+pub def tracks_csv(app: &App) -> str {
+    var text = "id,source,label,freq_mhz,best_level_dbm,receivers,method,x_m,y_m,radius_m,on\n"
+    for i in 0..list_len(app.tracks) {
+        val t = list_get(app.tracks, i)
+        val f = t.fix
+        val on = if f.object < 0 || f.object >= list_len(app.blobs) { "" } else if list_get(app.blobs, f.object).structure { "structure" } else { "object" }
+        text = text + clean_csv(t.id) + "," + t.source + "," + clean_csv(t.label) + "," + to_str(t.freq_mhz) + "," + to_str(track_best_level(&t)) + "," + to_str(list_len(t.rx_names)) + "," + to_str(f.method) + "," + to_str(f.x) + "," + to_str(f.y) + "," + to_str(f.radius) + "," + on + "\n"
+    }
+    return text
+}
+
+// What the lidar and the Wi-Fi sensing see in the room, as CSV.
+pub def room_csv(app: &App) -> str {
+    var text = "kind,id,x_m,y_m,height_m,speed_m_s,moved_m,wifi_activity\n"
+    for i in 0..list_len(app.objs) {
+        val o = list_get(app.objs, i)
+        text = text + o.kind + "," + to_str(o.id) + "," + to_str(o.x) + "," + to_str(o.y) + "," + to_str(o.z_hi) + "," + to_str(obj_speed(&o)) + "," + to_str(o.moved) + "," + to_str(o.wifi) + "\n"
+    }
+    for i in 0..list_len(app.zones) {
+        val z = list_get(app.zones, i)
+        val what = if z.moving { "wifi zone (movement)" } else { "wifi zone (change since calibration)" }
+        text = text + what + ",," + to_str(z.x) + "," + to_str(z.y) + ",,,," + to_str(z.value) + "\n"
+    }
+    return text
+}
+
+pub def clean_csv(s: &str) -> str {
+    return "\"" + str_replace(s, "\"", "'") + "\""
+}
+
+// Handles a button.
+pub def apply_action(app: App, act: &str) -> App effect fs, alloc {
+    var a = app
+    if act == "scan" {
+        a.s.scanning = !a.s.scanning
+        a.notice = if a.s.scanning { "Scanning resumed." } else { "Scanning paused." }
+        if a.s.scanning {
+            a.next_scan = 0.0
+        }
+    } else if act == "scan_now" {
+        a.next_scan = 0.0
+    } else if act == "zoom_in" {
+        a.s.zoom = if a.s.zoom * 1.25 > 240.0 { 240.0 } else { a.s.zoom * 1.25 }
+    } else if act == "zoom_out" {
+        a.s.zoom = if a.s.zoom / 1.25 < 6.0 { 6.0 } else { a.s.zoom / 1.25 }
+    } else if act == "center" {
+        a.s.view_x = a.s.local_x
+        a.s.view_y = a.s.local_y
+    } else if act == "place" {
+        a.s.placing = !a.s.placing
+        a.notice = if a.s.placing { "Click the map where this laptop is." } else { "" }
+    } else if act == "survey" {
+        a = survey_here(a)
+    } else if act == "clear_survey" {
+        a = clear_survey(a)
+    } else if act == "clear_tracks" {
+        a.tracks = list()
+        a.s.selected = ""
+        a.notice = "Device list cleared."
+    } else if act == "calibrate" {
+        a = calibrate(a)
+    } else if act == "new_room" {
+        if a.s.demo {
+            a = new_room(a)
+        }
+    } else if act == "export" {
+        val written = write_text("rf_tracks.csv", tracks_csv(&a))
+        val room = write_text("rf_room.csv", room_csv(&a))
+        a.notice = when written {
+            ok(_) => "Wrote rf_tracks.csv (" + to_str(list_len(a.tracks)) + " devices) and " + (when room { ok(_) => "rf_room.csv.", err(e) => "not rf_room.csv: " + e }),
+            err(e) => "Could not write rf_tracks.csv: " + e,
+        }
+    } else if act == "theme" {
+        a.s.light = !a.s.light
+    } else if starts_with(act, "row.") {
+        val id = slice(act, 4, len(act))
+        a.s.selected = if a.s.selected == id { "" } else { id }
+    }
+    return a
+}
+
+// Handles a toggle.
+pub def apply_toggle(app: App, key: &str, on: bool) -> App {
+    var a = app
+    if key == "demo" {
+        return set_demo(a, on)
+    }
+    if key == "use_wifi" { a.s.use_wifi = on }
+    if key == "use_ble" { a.s.use_ble = on }
+    if key == "use_sdr" { a.s.use_sdr = on }
+    if key == "use_lidar" {
+        a.s.use_lidar = on
+        if !on {
+            a.blobs = list()
+            a.objs = list()
+            a.cloud = empty_cloud()
+            a.lidar_status = "Lidar: off"
+            a.dirty = true
+        }
+    }
+    if key == "use_remote" { a.s.use_remote = on }
+    if key == "use_sensing" {
+        a.s.use_sensing = on
+        if !on {
+            a.zones = list()
+            a.image = empty_image()
+            a.used = list()
+            a.sense_status = "Wi-Fi sensing: off"
+        }
+    }
+    if key == "show_image" { a.s.show_image = on }
+    if key == "show_truth" { a.s.show_truth = on }
+    if key == "show_links" { a.s.show_links = on }
+    return a
+}
+
+// Handles a slider.
+pub def apply_slider(app: App, key: &str, v: f64) -> App {
+    var a = app
+    if key == "interval" { a.s.interval_s = v }
+    if key == "ble_secs" { a.s.ble_seconds = v }
+    if key == "sdr_gain" { a.s.sdr_gain = v }
+    if key == "sdr_thr" { a.s.sdr_threshold = v }
+    if key == "exponent" { a.s.exponent = v }
+    if key == "wifi_ref" { a.s.wifi_ref = v }
+    if key == "ble_ref" { a.s.ble_ref = v }
+    if key == "sdr_ref" { a.s.sdr_ref = v }
+    if key == "sensitivity" {
+        a.s.sensitivity = v
+        a.last_sense = -100.0
+    }
+    if key == "lidar_height" { a.s.lidar_height = v }
+    if key == "z_min" { a.s.z_min = if v < a.s.z_max - 0.2 { v } else { a.s.z_max - 0.2 } }
+    if key == "z_max" { a.s.z_max = if v > a.s.z_min + 0.2 { v } else { a.s.z_min + 0.2 } }
+    if key == "min_level" { a.s.min_level = v }
+    if key == "zoom" { a.s.zoom = v }
+    a.dirty = true
+    return a
+}
+
+// Handles a segmented control or a dropdown.
+pub def apply_choice(app: App, key: &str, idx: i64) -> App {
+    var a = app
+    if key == "filter" { a.s.filter = idx }
+    if key == "sdr_preset" {
+        a.s.sdr_preset = idx
+        a.notice = "RTL-SDR range: " + current_preset(&a.s).name + " (next sweep)."
+    }
+    return a
+}
+
+// A click on the map at world (x, y): places the laptop when placing, else
+// selects the nearest shown transmitter within `pick_m`.
+pub def map_click(app: App, x: f64, y: f64, pick_m: f64) -> App {
+    var a = app
+    if a.s.placing {
+        a.s.placing = false
+        return place_laptop(a, x, y)
+    }
+    val shown = visible_tracks(&a)
+    var best = ""
+    var best_d = pick_m
+    for i in 0..list_len(shown) {
+        val t = list_get(shown, i)
+        if t.fix.method >= FIX_TWO_CIRCLE {
+            val d = dist(t.fix.x, t.fix.y, x, y)
+            if d < best_d {
+                best_d = d
+                best = t.id.clone()
+            }
+        }
+    }
+    if len(best) > 0 {
+        a.s.selected = best
+    }
+    return a
+}
+
+// 1 decimal place.
+pub def fmt1(v: f64) -> str {
+    val neg = v < 0.0
+    val s = ((if neg { -v } else { v }) * 10.0 + 0.5) to i64
+    return (if neg && s > 0 { "-" } else { "" }) + to_str(s / 10) + "." + to_str(s % 10)
+}
+
+// ----- tests -----
+
+// Forty simulated seconds in a random room: scans every 8 s, a cloud twice a
+// second, link samples four times a second. Every transmitter is located,
+// the lidar names the people and the pet, and once the links have their
+// baseline the Wi-Fi sensing shows zones while they walk about.
+def test_demo_runs_a_random_room() -> i64 {
+    var a = new_app("tools", "", true, 7)
+    val nm = list_len(a.world.movers)
+    var t = 0.0
+    var zone_seconds = 0
+    var checked = 0
+    while t <= 40.0 {
+        a = app_step(a, t)
+        if t >= 20.0 && floor(t) == t {
+            checked = checked + 1
+            if list_len(a.zones) > 0 {
+                zone_seconds = zone_seconds + 1
+            }
+        }
+        t = t + 0.25
+    }
+    assert(a.scans == 6, "scans " + to_str(a.scans))
+    assert(a.clouds == 81, "clouds " + to_str(a.clouds))
+    val truth = world_emitters(&a.world, 40.0)
+    assert(list_len(a.tracks) == list_len(truth), to_str(list_len(a.tracks)))
+    for i in 0..list_len(a.tracks) {
+        assert(list_get(a.tracks, i).fix.method == FIX_LEAST_SQUARES)
+    }
+    assert(count_objects(&a.blobs) >= list_len(a.world.furniture) && count_structures(&a.blobs) == 1)
+    var people = 0
+    for k in 0..nm {
+        if list_get(a.world.movers, k).kind == "person" {
+            people = people + 1
+        }
+    }
+    assert(count_kind(&a.objs, "person") == people && count_kind(&a.objs, "pet") == 1, lidar_summary(&a))
+    assert(starts_with(a.lidar_status, "Lidar: SIMULATED"))
+    // Sensing: 4 fixed transmitters x 4 receivers, all calibrated and placed.
+    assert(list_len(a.links) == 16 && links_calibrating(&a.links, sense_config(&a.s)) == 0)
+    assert(list_len(a.used) == 16, "used " + to_str(list_len(a.used)))
+    assert(zone_seconds >= checked * 3 / 4, to_str(zone_seconds) + " of " + to_str(checked))
+    assert(contains(a.sense_status, "16 links (16 placed)"), a.sense_status)
+    // The RTL-SDR panel: a simulated 433 MHz sweep with the key fob in it.
+    assert(list_len(a.spectrum.db) == 800 && a.spectrum.sweeps == 1, "bins " + to_str(list_len(a.spectrum.db)))
+    assert(list_len(a.signals) == 1 && abs(list_get(a.signals, 0).center_mhz - 433.925) < 0.003, a.sdr_status)
+    assert(a.sdr_status == "RTL-SDR: SIMULATED sweep of ISM 433, 1 signal", a.sdr_status)
+    return 0
+}
+
+// Every run is a different room; the same seed, the same room.
+def test_rooms_differ_by_seed() -> i64 {
+    val a = new_app("tools", "", true, 1000)
+    val b = new_app("tools", "", true, 1001)
+    val c = new_app("tools", "", true, 1000)
+    assert(a.world.x1 != b.world.x1 && a.world.x1 == c.world.x1)
+    val first = a.world.x1
+    var d = a
+    d.clock = 50.0
+    d = apply_action(d, "new_room")
+    assert(d.world.x1 != first && d.world.t0 == 50.0 && list_len(d.tracks) == 0)
+    return 0
+}
+
+def test_filters_and_selection() -> i64 {
+    var a = new_app("tools", "", true, 3)
+    var t = 0.0
+    while t <= 16.0 {
+        a = app_step(a, t)
+        t = t + 0.5
+    }
+    // The phone (with the first person, in by now) and the tag.
+    a = apply_choice(a, "filter", 2)
+    val ble = visible_tracks(&a)
+    assert(list_len(ble) == 2, to_str(list_len(ble)))
+    for i in 0..2 {
+        assert(list_get(ble, i).source == "ble")
+    }
+    assert(track_best_level(&list_get(ble, 0)) >= track_best_level(&list_get(ble, 1)))
+    a = apply_choice(a, "filter", 0)
+    assert(list_len(visible_tracks(&a)) == 5)
+    a = apply_slider(a, "min_level", -40.0)
+    assert(list_len(visible_tracks(&a)) < 5)
+    a = apply_slider(a, "min_level", -100.0)
+    // Clicking near the access point selects it.
+    val ap = list_get(a.tracks, find_track(&a.tracks, "sim:ap"))
+    a = map_click(a, ap.fix.x + 0.2, ap.fix.y, 1.0)
+    assert(a.s.selected == "sim:ap")
+    a = apply_action(a, "row.sim:ap")
+    assert(a.s.selected == "")
+    return 0
+}
+
+def test_survey_turns_one_laptop_into_receivers() -> i64 {
+    // A transmitter that stays put at (3, 2); the laptop records at three
+    // spots. Readings are made exact so the result is checkable.
+    var a = new_app("tools", "", false, 0)
+    val m = PathLoss { ref_dbm: a.s.wifi_ref, exponent: a.s.exponent, spread_db: 6.0 }
+    val spots = list(0.0, 0.0, 6.0, 0.0, 0.0, 5.0)
+    for k in 0..3 {
+        val x = list_get(spots, 2 * k)
+        val y = list_get(spots, 2 * k + 1)
+        a = place_laptop(a, x, y)
+        a.last_wifi = list(RfObs { source: "wifi", id: "ap", label: "Lab", rssi_dbm: distance_to_level(dist(x, y, 3.0, 2.0), m), receiver: LOCAL_RX, seen_at: 1.0 })
+        a = apply_action(a, "survey")
+    }
+    assert(a.survey_n == 3 && list_len(a.rx) == 4)
+    a = relocate(a, 1.0)
+    val t = list_get(a.tracks, 0)
+    // Three survey spots plus the laptop's own (none: it never scanned).
+    assert(t.fix.method == FIX_LEAST_SQUARES && t.fix.receivers == 3, to_str(t.fix.receivers))
+    assert(dist(t.fix.x, t.fix.y, 3.0, 2.0) < 0.05, fmt1(t.fix.x) + "," + fmt1(t.fix.y))
+    a = apply_action(a, "clear_survey")
+    assert(list_len(a.rx) == 1 && list_len(a.tracks) == 0)
+    return 0
+}
+
+// Real scan levels feed the sensing links; calibrate starts them over.
+def test_real_levels_feed_sensing() -> i64 {
+    var a = new_app("tools", "", false, 0)
+    val text = "wifi|02:00:5e:10:00:01|Lab|-40|2412000|4|2300\nwifi|02:00:5e:10:00:01|Lab|-41|2412000|4|4600\n"
+    val report = parse_wifi_scan(text, LOCAL_RX, 10.0)
+    a = ingest_links(a, &report.obs)
+    assert(list_len(a.links) == 1 && list_len(list_get(a.links, 0).levels) == 2)
+    assert(abs(list_get(list_get(a.links, 0).times, 1) - 14.6) < 0.0001)
+    a = apply_action(a, "calibrate")
+    assert(list_get(a.links, 0).base_n == 0 && contains(a.notice, "empty and still"))
+    a = apply_toggle(a, "use_sensing", false)
+    a = ingest_links(a, &report.obs)
+    assert(list_len(list_get(a.links, 0).levels) == 2 && a.sense_status == "Wi-Fi sensing: off")
+    // One laptop: links, but no positions, so no image.
+    a = apply_toggle(a, "use_sensing", true)
+    a = poll_sensing(a, 15.0)
+    assert(list_len(a.used) == 0 && list_len(a.zones) == 0)
+    return 0
+}
+
+def test_controls() -> i64 {
+    var a = new_app("tools", "", false, 0)
+    a = apply_action(a, "scan")
+    assert(!a.s.scanning)
+    a = apply_action(a, "zoom_in")
+    assert(a.s.zoom == 52.5)
+    a = apply_slider(a, "z_max", -1.0)
+    assert(a.s.z_max == a.s.z_min + 0.2)
+    a = apply_slider(a, "lidar_height", 1.2)
+    assert(lidar_config(&a.s).lidar_height == 1.2)
+    a = apply_slider(a, "sensitivity", 2.0)
+    assert(sense_config(&a.s).sensitivity == 2.0)
+    a = apply_toggle(a, "use_lidar", false)
+    assert(!a.s.use_lidar && a.lidar_status == "Lidar: off")
+    a = apply_choice(a, "sdr_preset", 5)
+    assert(current_preset(&a.s).name == "ADS-B")
+    a = apply_action(a, "place")
+    assert(a.s.placing)
+    a = map_click(a, 2.5, -1.0, 1.0)
+    assert(!a.s.placing && a.s.local_x == 2.5 && list_get(a.rx, 0).y == -1.0)
+    // Without rtl_power the SDR says so instead of failing.
+    a = apply_action(a, "scan")
+    a.s.use_wifi = false
+    a.s.use_ble = false
+    a = start_scans(a, 0.0)
+    assert(contains(a.sdr_status, "rtl_power not found"))
+    // "New room" does nothing outside demo mode.
+    val before = a.world.x1
+    a = apply_action(a, "new_room")
+    assert(a.world.x1 == before)
+    assert(fmt1(-0.04) == "0.0" && fmt1(2.25) == "2.3" && fmt1(-3.5) == "-3.5")
+    return 0
+}

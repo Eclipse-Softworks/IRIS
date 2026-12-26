@@ -1,113 +1,321 @@
-// projects/jit_superoptimizer/ir.iris
-// Micro-Op Intermediate Representation & Cost Modeling for JIT Superoptimization
+// Straight-line programs over W-bit words: the instruction set, its
+// semantics at any width from 1 to 32 bits, validation, a latency model and
+// printing. Every value is kept in [0, 2^W).
 
-// OpCode identifiers:
-// 1 = CONST, 2 = VAR, 3 = ADD, 4 = SUB, 5 = MUL, 6 = SHL, 7 = SHR, 8 = XOR, 9 = AND, 10 = OR
+/// The widest word the instruction set models.
+pub const MAX_WIDTH: i64 = 32
 
-pub record IrNode {
-    id: i64,
-    op: i64,       // OpCode
-    val_const: i64,// Immediate value if CONST
-    var_idx: i64,  // Variable index if VAR (0 = x, 1 = y)
-    left_id: i64,  // Child 1 node index (-1 if leaf)
-    right_id: i64, // Child 2 node index (-1 if leaf)
+/// The operation an instruction performs, without its operands.
+pub choice Kind {
+    Neg,
+    Not,
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
 }
 
-pub record IrProgram {
-    nodes: list<IrNode>,
-    root_id: i64,
+/// One instruction. Operands name earlier instructions by index.
+pub choice Op {
+    Arg(i64),
+    Imm(i64),
+    Un(Kind, i64),
+    Bin(Kind, i64, i64),
 }
 
-/// Compute instruction cycle latency cost on modern superscalar CPUs
-pub def compute_node_cost(op: i64) -> i64 {
-    if op == 1 || op == 2 {
-        0 // Register/Const leaf has 0 execution latency
-    } else if op == 3 || op == 4 {
-        1 // Add/Sub: 1 cycle
-    } else if op == 5 {
-        4 // Multiply: 4 cycles
-    } else if op == 6 || op == 7 {
-        1 // Shift: 1 cycle
-    } else if op == 8 || op == 9 || op == 10 {
-        1 // Bitwise logic: 1 cycle
+/// A program: `args` inputs, then instructions; the last one is the result.
+pub record Program {
+    args: i64 = 1,
+    ops: list<Op> = list(),
+}
+
+/// The low `width` bits set: every value is kept within this mask.
+pub def mask_of(width: i64) -> i64 {
+    shl(1, width) - 1
+}
+
+/// True for operations that take one operand.
+pub def is_unary(k: Kind) -> bool {
+    when k {
+        Kind.Neg => true,
+        Kind.Not => true,
+        _ => false,
+    }
+}
+
+/// True when swapping the two operands never changes the result.
+pub def is_commutative(k: Kind) -> bool {
+    when k {
+        Kind.Add => true,
+        Kind.Mul => true,
+        Kind.And => true,
+        Kind.Or => true,
+        Kind.Xor => true,
+        _ => false,
+    }
+}
+
+/// Cycles an instruction costs: multiply 3, other arithmetic 1, inputs and
+/// constants nothing.
+pub def kind_latency(k: Kind) -> i64 {
+    when k {
+        Kind.Mul => 3,
+        _ => 1,
+    }
+}
+
+/// The mnemonic used in listings: `add`, `shl`, ...
+pub def kind_name(k: Kind) -> str {
+    when k {
+        Kind.Neg => "neg",
+        Kind.Not => "not",
+        Kind.Add => "add",
+        Kind.Sub => "sub",
+        Kind.Mul => "mul",
+        Kind.And => "and",
+        Kind.Or => "or",
+        Kind.Xor => "xor",
+        Kind.Shl => "shl",
+        Kind.Shr => "shr",
+    }
+}
+
+/// The operator used in infix expressions: `+`, `<<`, ...
+pub def kind_symbol(k: Kind) -> str {
+    when k {
+        Kind.Neg => "-",
+        Kind.Not => "~",
+        Kind.Add => "+",
+        Kind.Sub => "-",
+        Kind.Mul => "*",
+        Kind.And => "&",
+        Kind.Or => "|",
+        Kind.Xor => "^",
+        Kind.Shl => "<<",
+        Kind.Shr => ">>",
+    }
+}
+
+/// `kind` applied to operand values `a` and `b` (`b` unused when unary).
+/// Shifts by the width or more give 0.
+pub def apply_kind(k: Kind, a: i64, b: i64, width: i64) -> i64 {
+    val m = mask_of(width)
+    val r = when k {
+        Kind.Neg => 0 - a,
+        Kind.Not => bxor(a, m),
+        Kind.Add => a + b,
+        Kind.Sub => a - b,
+        Kind.Mul => wrapping_mul(a, b),
+        Kind.And => band(a, b),
+        Kind.Or => bor(a, b),
+        Kind.Xor => bxor(a, b),
+        Kind.Shl => if b >= width { 0 } else { shl(a, b) },
+        Kind.Shr => if b >= width { 0 } else { shr(a, b) },
+    }
+    band(r, m)
+}
+
+/// The instructions an operation reads; -1 where it has no operand.
+pub def operands(op: &Op) -> (i64, i64) {
+    when op {
+        Op.Arg(_) => (-1, -1),
+        Op.Imm(_) => (-1, -1),
+        Op.Un(_, a) => (a, -1),
+        Op.Bin(_, a, b) => (a, b),
+    }
+}
+
+/// Cycles one instruction costs; loading an input or a constant is free.
+pub def op_latency(op: &Op) -> i64 {
+    when op {
+        Op.Un(k, _) => kind_latency(k),
+        Op.Bin(k, _, _) => kind_latency(k),
+        _ => 0,
+    }
+}
+
+/// An independent copy of an instruction.
+pub def copy_op(op: &Op) -> Op {
+    when op {
+        Op.Arg(j) => Op.Arg(j),
+        Op.Imm(c) => Op.Imm(c),
+        Op.Un(k, a) => Op.Un(k, a),
+        Op.Bin(k, a, b) => Op.Bin(k, a, b),
+    }
+}
+
+/// Run `p` on inputs `xs` at `width` bits.
+pub def run(p: &Program, xs: &list<i64>, width: i64) -> i64 {
+    val m = mask_of(width)
+    val vals: list<i64> = list()
+    for i in 0..list_len(p.ops) {
+        val v = when &p.ops[i] {
+            Op.Arg(j) => band(xs[j], m),
+            Op.Imm(c) => band(c, m),
+            Op.Un(k, a) => apply_kind(k, vals[a], 0, width),
+            Op.Bin(k, a, b) => apply_kind(k, vals[a], vals[b], width),
+        }
+        list_push(vals, v)
+    }
+    vals[list_len(vals) - 1]
+}
+
+/// Which instructions the result depends on.
+pub def live(p: &Program) -> list<bool> {
+    val n = list_len(p.ops)
+    val keep: list<bool> = list()
+    for _i in 0..n {
+        list_push(keep, false)
+    }
+    if n == 0 {
+        return keep
+    }
+    list_set(keep, n - 1, true)
+    var i = n - 1
+    while i >= 0 {
+        if keep[i] {
+            val (a, b) = operands(&p.ops[i])
+            if a >= 0 { list_set(keep, a, true) }
+            if b >= 0 { list_set(keep, b, true) }
+        }
+        i = i - 1
+    }
+    keep
+}
+
+/// Latency of the instructions the result depends on.
+pub def cost(p: &Program) -> i64 {
+    val keep = live(p)
+    var total = 0
+    for i in 0..list_len(p.ops) {
+        if keep[i] {
+            total = total + op_latency(&p.ops[i])
+        }
+    }
+    total
+}
+
+/// Instructions that do work (not inputs or constants) on the result's path.
+pub def work_count(p: &Program) -> i64 {
+    val keep = live(p)
+    var n = 0
+    for i in 0..list_len(p.ops) {
+        if keep[i] && op_latency(&p.ops[i]) > 0 {
+            n = n + 1
+        }
+    }
+    n
+}
+
+// ------------------------------------------------------------ validation --
+
+/// Why a program cannot run.
+pub choice ProgramError {
+    Empty,
+    /// The width asked for.
+    BadWidth(i64),
+    /// Instruction index and the operand it names.
+    ForwardOperand(i64, i64),
+    /// Instruction index and the input it names.
+    MissingInput(i64, i64),
+}
+
+/// A sentence describing a `ProgramError`, for the user.
+pub def describe_program_error(e: &ProgramError) -> str {
+    when e {
+        ProgramError.Empty => "a program needs at least one instruction",
+        ProgramError.BadWidth(w) => to_str(w) + "-bit words are outside 1 to " + to_str(MAX_WIDTH),
+        ProgramError.ForwardOperand(i, a) => "instruction "
+            + to_str(i)
+            + " reads t"
+            + to_str(a)
+            + ", which is not computed before it",
+        ProgramError.MissingInput(i, j) => "instruction "
+            + to_str(i)
+            + " reads input "
+            + to_str(j)
+            + ", which the program does not take",
+    }
+}
+
+/// Accept a program only if every operand names an earlier instruction and
+/// every input exists.
+pub def check_program(p: Program, width: i64) -> result<Program, ProgramError> {
+    if list_len(p.ops) == 0 {
+        return err(ProgramError.Empty)
+    }
+    if width < 1 || width > MAX_WIDTH {
+        return err(ProgramError.BadWidth(width))
+    }
+    for i in 0..list_len(p.ops) {
+        when &p.ops[i] {
+            Op.Arg(j) => {
+                if j < 0 || j >= p.args {
+                    return err(ProgramError.MissingInput(i, j))
+                }
+            },
+            _ => {
+                val (a, b) = operands(&p.ops[i])
+                for o in list(a, b) {
+                    if o >= i {
+                        return err(ProgramError.ForwardOperand(i, o))
+                    }
+                }
+            },
+        }
+    }
+    ok(p)
+}
+
+// -------------------------------------------------------------- printing --
+
+/// The name of input `j`: `x`, `y`, then `z2`, `z3`, ...
+pub def arg_name(j: i64) -> str {
+    if j == 0 {
+        "x"
+    } else if j == 1 {
+        "y"
     } else {
-        2
+        "z" + to_str(j)
     }
 }
 
-/// Calculate total cumulative instruction cycle cost of an expression tree
-pub def calculate_program_cost(prog: IrProgram) -> i64 {
-    var total_cost: i64 = 0;
-    for i in 0 .. list_len(prog.nodes) {
-        val node = list_get(prog.nodes, i);
-        total_cost = total_cost + compute_node_cost(node.op);
+/// One instruction as assembly, e.g. `t3 = shl t0, t2`.
+pub def op_text(p: &Program, i: i64) -> str {
+    val rhs = when &p.ops[i] {
+        Op.Arg(j) => "arg " + arg_name(j),
+        Op.Imm(c) => "imm " + to_str(c),
+        Op.Un(k, a) => kind_name(k) + " t" + to_str(a),
+        Op.Bin(k, a, b) => kind_name(k) + " t" + to_str(a) + ", t" + to_str(b),
     }
-    total_cost
+    "t" + to_str(i) + " = " + rhs
 }
 
-/// Evaluate expression tree recursively for input x
-pub def eval_ir_node(prog: IrProgram, node_id: i64, input_x: i64) -> i64 {
-    if node_id < 0 || node_id >= list_len(prog.nodes) {
-        return 0;
-    }
-    val node = list_get(prog.nodes, node_id);
-    if node.op == 1 {
-        return node.val_const; // CONST
-    } else if node.op == 2 {
-        return input_x;        // VAR x
-    }
-
-    val left_val = eval_ir_node(prog, node.left_id, input_x);
-    val right_val = eval_ir_node(prog, node.right_id, input_x);
-
-    if node.op == 3 {
-        left_val + right_val
-    } else if node.op == 4 {
-        left_val - right_val
-    } else if node.op == 5 {
-        left_val * right_val
-    } else if node.op == 6 {
-        shl(left_val, right_val)
-    } else if node.op == 7 {
-        shr(left_val, right_val)
-    } else if node.op == 8 {
-        bxor(left_val, right_val)
-    } else if node.op == 9 {
-        band(left_val, right_val)
-    } else if node.op == 10 {
-        bor(left_val, right_val)
-    } else {
-        0
+def term(p: &Program, i: i64, top: bool) -> str {
+    when &p.ops[i] {
+        Op.Arg(j) => arg_name(j),
+        Op.Imm(c) => to_str(c),
+        Op.Un(k, a) => kind_symbol(k) + term(p, a, false),
+        Op.Bin(k, a, b) => {
+            val inner = term(p, a, false) + " " + kind_symbol(k) + " " + term(p, b, false)
+            if top { inner } else { "(" + inner + ")" }
+        },
     }
 }
 
-/// Evaluate the entire IR program on input x
-pub def eval_program(prog: IrProgram, input_x: i64) -> i64 {
-    eval_ir_node(prog, prog.root_id, input_x)
+/// The result as an infix expression, e.g. `(x << 3) + x`.
+pub def expr_text(p: &Program) -> str {
+    if list_len(p.ops) == 0 {
+        return "(empty)"
+    }
+    term(p, list_len(p.ops) - 1, true)
 }
 
-/// Convert program to human-readable algebraic string
-pub def ir_to_str(prog: IrProgram, node_id: i64) -> str {
-    if node_id < 0 || node_id >= list_len(prog.nodes) {
-        return "?";
-    }
-    val node = list_get(prog.nodes, node_id);
-    if node.op == 1 {
-        return to_str(node.val_const);
-    } else if node.op == 2 {
-        return "x";
-    }
-
-    val l_str = ir_to_str(prog, node.left_id);
-    val r_str = ir_to_str(prog, node.right_id);
-
-    if node.op == 3 { "(" + l_str + " + " + r_str + ")" }
-    else if node.op == 4 { "(" + l_str + " - " + r_str + ")" }
-    else if node.op == 5 { "(" + l_str + " * " + r_str + ")" }
-    else if node.op == 6 { "(" + l_str + " << " + r_str + ")" }
-    else if node.op == 7 { "(" + l_str + " >> " + r_str + ")" }
-    else if node.op == 8 { "(" + l_str + " ^ " + r_str + ")" }
-    else if node.op == 9 { "(" + l_str + " & " + r_str + ")" }
-    else if node.op == 10 { "(" + l_str + " | " + r_str + ")" }
-    else { "?" }
+/// Build a program from instructions.
+pub def program(args: i64, ops: list<Op>) -> Program {
+    Program { args: args, ops: ops }
 }

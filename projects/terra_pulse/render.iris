@@ -7,7 +7,7 @@ bring "domain.iris"
 bring "store.iris"
 
 /// Escape XML reserved characters for safe embedding inside SVG `<text>` elements.
-pub def xml_escape(s: str) -> str effect io, alloc {
+pub def xml_escape(s: &str) -> str effect io, alloc {
     val n = len(s)
     val parts: list<str> = list()
     for i in 0..n {
@@ -44,8 +44,8 @@ pub def map_proj_y(lat_deg: f64) -> f64 {
 /// Draw a sequence of connected `(lon, lat)` vertices as geographic coastline line segments.
 def draw_geo_polyline(
     ctx: SVGContext,
-    coords: list<f64>,
-    color: str,
+    coords: &list<f64>,
+    color: &str,
     width: f64,
 ) -> SVGContext effect io, alloc {
     var cur = ctx
@@ -304,8 +304,8 @@ def svg_text_escaped(
     return svg_text(ctx, pos.0, pos.1, xml_escape(text), style.0, style.1)
 }
 
-def draw_svg_map_canvas(snap: ObservatorySnapshot) -> SVGContext effect io, alloc {
-    val a = snap.analytics
+def draw_svg_map_canvas(snap: &ObservatorySnapshot) -> SVGContext effect io, alloc {
+    val a = snap.analytics.clone()
     var ctx = svg_new(1280, 760)
     ctx = svg_rect(ctx, 0.0, 0.0, 1280.0, 760.0, "#070d16")
     ctx = svg_rect(ctx, 40.0, 70.0, 1200.0, 490.0, "#0c1624")
@@ -336,8 +336,8 @@ def draw_svg_map_canvas(snap: ObservatorySnapshot) -> SVGContext effect io, allo
 
 def draw_svg_seismic_markers(
     ctx: SVGContext,
-    events: list<SeismicEvent>,
-    analytics: RunAnalytics,
+    events: &list<SeismicEvent>,
+    analytics: &RunAnalytics,
 ) -> SVGContext effect io, alloc {
     var cur = ctx
     for i in 0..list_len(events) {
@@ -363,9 +363,9 @@ def draw_svg_seismic_markers(
 }
 
 def draw_svg_orbital_weather(
-    ctx: SVGContext,
-    iss: OrbitalState,
-    weather: list<SurfaceWeather>,
+    ctx: &SVGContext,
+    iss: &OrbitalState,
+    weather: &list<SurfaceWeather>,
 ) -> SVGContext effect io, alloc {
     val iss_x = map_proj_x(iss.longitude)
     val iss_y = map_proj_y(iss.latitude)
@@ -382,8 +382,8 @@ def draw_svg_orbital_weather(
 }
 
 def draw_svg_kp_panel(
-    ctx: SVGContext,
-    kps: list<GeomagneticSample>,
+    ctx: &SVGContext,
+    kps: &list<GeomagneticSample>,
 ) -> SVGContext effect io, alloc {
     var cur = svg_rect(ctx, 40.0, 585.0, 680.0, 150.0, "#0c1624")
     cur = svg_text_escaped(
@@ -423,11 +423,11 @@ def draw_svg_kp_panel(
     return cur
 }
 
-def format_ci_line(prefix: str, val_s: str, lo: f64, hi: f64) -> str effect io, alloc {
+def format_ci_line(prefix: &str, val_s: &str, lo: f64, hi: f64) -> str effect io, alloc {
     return f"{prefix}{val_s}  95% CI [{format_fixed_2(lo)}, {format_fixed_2(hi)}]"
 }
 
-def draw_svg_ad_panel(ctx: SVGContext, a: RunAnalytics) -> SVGContext effect io, alloc {
+def draw_svg_ad_panel(ctx: &SVGContext, a: &RunAnalytics) -> SVGContext effect io, alloc {
     var cur = svg_rect(ctx, 745.0, 585.0, 495.0, 150.0, "#0c1624")
     cur = svg_text_escaped(
         cur,
@@ -457,7 +457,7 @@ def draw_svg_ad_panel(ctx: SVGContext, a: RunAnalytics) -> SVGContext effect io,
 }
 
 /// Build complete global live SVG observatory chart (`1280x760`) as an SVG XML string.
-pub def build_observatory_svg(snap: ObservatorySnapshot) -> str effect io, alloc {
+pub def build_observatory_svg(snap: &ObservatorySnapshot) -> str effect io, alloc {
     var ctx = draw_svg_map_canvas(snap)
     ctx = draw_svg_seismic_markers(ctx, snap.events, snap.analytics)
     ctx = draw_svg_orbital_weather(ctx, snap.iss, snap.weather)
@@ -468,8 +468,8 @@ pub def build_observatory_svg(snap: ObservatorySnapshot) -> str effect io, alloc
 
 /// Write UTF-8 text output cleanly to `path`, returning byte count on success.
 pub def write_text_checked(
-    path: str,
-    contents: str,
+    path: &str,
+    contents: &str,
 ) -> result<i64, TelemetryError> effect fs, io, alloc {
     return when write_text(path, contents) {
         ok(written) => if written {
@@ -481,13 +481,13 @@ pub def write_text_checked(
     }
 }
 
-def push_kv(keys: list<str>, vals: list<str>, k: str, v: str) -> i64 effect io, alloc {
-    val _ = list_push(keys, k)
-    val _ = list_push(vals, v)
+def push_kv(keys: list<str>, vals: list<str>, k: &str, v: &str) -> i64 effect io, alloc {
+    val _ = list_push(keys, k.clone())
+    val _ = list_push(vals, v.clone())
     return 0
 }
 
-def build_weather_json_items(weather: list<SurfaceWeather>) -> str effect io, alloc {
+def build_weather_json_items(weather: &list<SurfaceWeather>) -> str effect io, alloc {
     val wx_items: list<str> = list()
     for i in 0..list_len(weather) {
         val wx = list_get(weather, i)
@@ -510,25 +510,25 @@ def build_weather_json_items(weather: list<SurfaceWeather>) -> str effect io, al
 def append_seismic_json_fields(
     keys: list<str>,
     vals: list<str>,
-    snap: ObservatorySnapshot,
+    snap: &ObservatorySnapshot,
 ) -> i64 effect io, alloc {
-    val a = snap.analytics
+    val a = snap.analytics.clone()
     val strongest = if list_len(snap.events) > 0 {
         list_get(snap.events, a.strongest_idx).place
     } else {
         "none"
     }
-    val _ = push_kv(keys, vals, "alert_tier", json_str(alert_severity_label(a.overall_alert)))
-    val _ = push_kv(keys, vals, "quake_count", json_num_i64(a.total_quakes))
-    val _ = push_kv(keys, vals, "max_magnitude", json_num_f64(a.max_magnitude))
-    val _ = push_kv(keys, vals, "strongest_place", json_str(json_escape(strongest)))
-    val _ = push_kv(keys, vals, "shallow_count", json_num_i64(a.shallow_count))
-    val _ = push_kv(keys, vals, "intermediate_count", json_num_i64(a.intermediate_count))
-    val _ = push_kv(keys, vals, "deep_count", json_num_i64(a.deep_count))
-    val _ = push_kv(keys, vals, "total_energy_log10_j", json_num_f64(a.total_energy_log10_j))
-    val _ = push_kv(keys, vals, "closest_iss_km", json_num_f64(a.closest_iss_km))
-    val _ = push_kv(keys, vals, "gr_a", json_num_f64(a.gr_fit.a_value))
-    val _ = push_kv(keys, vals, "gr_b", json_num_f64(a.gr_fit.b_value))
+    val _ = push_kv(&mut keys, &mut vals, "alert_tier", json_str(alert_severity_label(a.overall_alert)))
+    val _ = push_kv(&mut keys, &mut vals, "quake_count", json_num_i64(a.total_quakes))
+    val _ = push_kv(&mut keys, &mut vals, "max_magnitude", json_num_f64(a.max_magnitude))
+    val _ = push_kv(&mut keys, &mut vals, "strongest_place", json_str(json_escape(strongest)))
+    val _ = push_kv(&mut keys, &mut vals, "shallow_count", json_num_i64(a.shallow_count))
+    val _ = push_kv(&mut keys, &mut vals, "intermediate_count", json_num_i64(a.intermediate_count))
+    val _ = push_kv(&mut keys, &mut vals, "deep_count", json_num_i64(a.deep_count))
+    val _ = push_kv(&mut keys, &mut vals, "total_energy_log10_j", json_num_f64(a.total_energy_log10_j))
+    val _ = push_kv(&mut keys, &mut vals, "closest_iss_km", json_num_f64(a.closest_iss_km))
+    val _ = push_kv(&mut keys, &mut vals, "gr_a", json_num_f64(a.gr_fit.a_value))
+    val _ = push_kv(&mut keys, &mut vals, "gr_b", json_num_f64(a.gr_fit.b_value))
     val _ = push_kv(keys, vals, "gr_r2", json_num_f64(a.gr_fit.r2_score))
     return 0
 }
@@ -536,40 +536,40 @@ def append_seismic_json_fields(
 def append_orbital_history_json_fields(
     keys: list<str>,
     vals: list<str>,
-    snap: ObservatorySnapshot,
-    delta: HistoryDelta,
+    snap: &ObservatorySnapshot,
+    delta: &HistoryDelta,
 ) -> i64 effect io, alloc {
-    val a = snap.analytics
+    val a = snap.analytics.clone()
     val kp_time = if list_len(snap.kps) > 0 {
         list_get(snap.kps, list_len(snap.kps) - 1).time_tag
     } else {
         "none"
     }
-    val _ = push_kv(keys, vals, "kp_latest", json_num_f64(a.kp_latest))
-    val _ = push_kv(keys, vals, "kp_peak", json_num_f64(a.kp_peak))
-    val _ = push_kv(keys, vals, "kp_time_tag", json_str(json_escape(kp_time)))
-    val _ = push_kv(keys, vals, "iss_lat", json_num_f64(snap.iss.latitude))
-    val _ = push_kv(keys, vals, "iss_lon", json_num_f64(snap.iss.longitude))
-    val _ = push_kv(keys, vals, "iss_alt_km", json_num_f64(snap.iss.altitude_km))
-    val _ = push_kv(keys, vals, "iss_vel_kmh", json_num_f64(snap.iss.velocity_kmh))
-    val _ = push_kv(keys, vals, "iss_visibility", json_str(json_escape(snap.iss.visibility)))
-    val _ = push_kv(keys, vals, "prior_runs", json_num_i64(delta.prior_runs))
-    val _ = push_kv(keys, vals, "new_quakes_since_last_run", json_num_i64(delta.new_events_count))
-    val _ = push_kv(keys, vals, "stored_quakes_total", json_num_i64(delta.stored_events_total))
+    val _ = push_kv(&mut keys, &mut vals, "kp_latest", json_num_f64(a.kp_latest))
+    val _ = push_kv(&mut keys, &mut vals, "kp_peak", json_num_f64(a.kp_peak))
+    val _ = push_kv(&mut keys, &mut vals, "kp_time_tag", json_str(json_escape(kp_time)))
+    val _ = push_kv(&mut keys, &mut vals, "iss_lat", json_num_f64(snap.iss.latitude))
+    val _ = push_kv(&mut keys, &mut vals, "iss_lon", json_num_f64(snap.iss.longitude))
+    val _ = push_kv(&mut keys, &mut vals, "iss_alt_km", json_num_f64(snap.iss.altitude_km))
+    val _ = push_kv(&mut keys, &mut vals, "iss_vel_kmh", json_num_f64(snap.iss.velocity_kmh))
+    val _ = push_kv(&mut keys, &mut vals, "iss_visibility", json_str(json_escape(snap.iss.visibility)))
+    val _ = push_kv(&mut keys, &mut vals, "prior_runs", json_num_i64(delta.prior_runs))
+    val _ = push_kv(&mut keys, &mut vals, "new_quakes_since_last_run", json_num_i64(delta.new_events_count))
+    val _ = push_kv(&mut keys, &mut vals, "stored_quakes_total", json_num_i64(delta.stored_events_total))
     val _ = push_kv(keys, vals, "correlated_weather", build_weather_json_items(snap.weather))
     return 0
 }
 
 /// Serialize analytics, telemetry feeds, and history delta into RFC-8259 JSON.
-pub def build_summary_json(snap: ObservatorySnapshot, delta: HistoryDelta) -> str effect io, alloc {
+pub def build_summary_json(snap: &ObservatorySnapshot, delta: &HistoryDelta) -> str effect io, alloc {
     val keys: list<str> = list()
     val vals: list<str> = list()
-    val _ = append_seismic_json_fields(keys, vals, snap)
-    val _ = append_orbital_history_json_fields(keys, vals, snap, delta)
+    val _ = append_seismic_json_fields(&mut keys, &mut vals, snap)
+    val _ = append_orbital_history_json_fields(&mut keys, &mut vals, snap, delta)
     return json_obj(keys, vals)
 }
 
-def render_runs_table_rows(recent_runs: list<StoredRunSummary>) -> str effect io, alloc {
+def render_runs_table_rows(recent_runs: &list<StoredRunSummary>) -> str effect io, alloc {
     val rows: list<str> = list()
     for i in 0..list_len(recent_runs) {
         val r = list_get(recent_runs, i)
@@ -580,10 +580,10 @@ def render_runs_table_rows(recent_runs: list<StoredRunSummary>) -> str effect io
 }
 
 def render_dashboard_head_banner(
-    snap: ObservatorySnapshot,
-    delta: HistoryDelta,
+    snap: &ObservatorySnapshot,
+    delta: &HistoryDelta,
 ) -> str effect io, alloc {
-    val a = snap.analytics
+    val a = snap.analytics.clone()
     val p1 = concat(
         "<!doctype html><html><head><meta charset='utf-8'><title>TerraPulse IRIS Observatory</title>",
         "<style>body{background:#070d16;color:#e2e8f0;font-family:system-ui,sans-serif;margin:24px;}h1{color:#38bdf8;}.card{background:#0c1624;border:1px solid #1e293b;border-radius:10px;padding:16px;margin-bottom:16px;}table{width:100%;border-collapse:collapse;}th,td{padding:8px;border-bottom:1px solid #1e293b;text-align:left;}</style></head><body>",
@@ -595,10 +595,10 @@ def render_dashboard_head_banner(
 /// Build HTML5 live observatory dashboard embedding the real generated SVG map
 /// and tabular SQLite history runs.
 pub def build_dashboard_html(
-    snap: ObservatorySnapshot,
-    delta: HistoryDelta,
-    recent_runs: list<StoredRunSummary>,
-    summary_json: str,
+    snap: &ObservatorySnapshot,
+    delta: &HistoryDelta,
+    recent_runs: &list<StoredRunSummary>,
+    summary_json: &str,
 ) -> str effect io, alloc {
     val head = render_dashboard_head_banner(snap, delta)
     val mid = concat(
@@ -618,9 +618,9 @@ pub def build_dashboard_html(
 /// Format HTTP/1.1 response with explicit `Content-Type` and `Content-Length`.
 pub def format_http_response(
     status: i64,
-    status_text: str,
-    content_type: str,
-    body: str,
+    status_text: &str,
+    content_type: &str,
+    body: &str,
 ) -> str effect io, alloc {
     val line1 = concat(
         "HTTP/1.1 ",
@@ -640,7 +640,7 @@ pub def format_http_response(
 }
 
 /// Extract HTTP request target path cleanly from raw HTTP/1.1 request bytes.
-pub def extract_http_path(raw_req: str) -> str effect alloc, throw {
+pub def extract_http_path(raw_req: &str) -> str effect alloc, throw {
     val first_sp = find(raw_req, " ")
     if !is_some(first_sp) {
         return "/"
@@ -657,10 +657,10 @@ pub def extract_http_path(raw_req: str) -> str effect alloc, throw {
 }
 
 def route_http_response(
-    path: str,
-    svg_xml: str,
-    summary_json: str,
-    dashboard_html: str,
+    path: &str,
+    svg_xml: &str,
+    summary_json: &str,
+    dashboard_html: &str,
 ) -> str effect io, alloc {
     if path == "/" {
         return format_http_response(200, "OK", "text/html; charset=utf-8", dashboard_html)
@@ -688,9 +688,9 @@ def route_http_response(
 /// Serve the live observatory dashboard (`/`, `/map.svg`, `/api/summary`, `/health`) over TCP.
 pub def serve_observatory_http(
     port: i64,
-    svg_xml: str,
-    summary_json: str,
-    dashboard_html: str,
+    svg_xml: &str,
+    summary_json: &str,
+    dashboard_html: &str,
 ) -> i64 effect net, io, alloc, throw {
     val listener = when tcp_listen_local_checked(port) {
         ok(l) => l,

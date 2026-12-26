@@ -1,0 +1,826 @@
+/// Type-safe IRIS shared-library core combining SIMD-ready signal kernels
+/// and a stateful cyber-physical PID controller for Python ctypes integration.
+
+/// Major ABI version exposed to foreign callers.
+pub const ABI_MAJOR: i64 = 1
+
+/// Fixed FIR convolution kernel tap count verified at compile time.
+pub const FIR_TAPS: usize = 8
+
+/// Number of f64 state slots backing each opaque controller handle.
+pub const CTRL_SLOTS: i64 = 12
+
+const def validate_fir_taps(n: usize) -> bool {
+    return n == 8
+}
+
+const def validate_slot_count(n: i64) -> bool {
+    return n >= 12
+}
+
+/// Higher-kinded unary wrapper holding a single value of type `T`.
+pub record SingleBox[T] {
+    item: T,
+}
+
+/// Higher-kinded unary wrapper holding a list of values of type `T`.
+pub record ListBox[T] {
+    items: list<T>,
+}
+
+/// Higher-kinded unary wrapper holding an optional value of type `T`.
+pub record OptionBox[T] {
+    item: option<T>,
+}
+
+/// Phantom type-state witness marking unvalidated raw input data.
+pub copy record RawStage {
+    seq: i64 = 0,
+}
+
+/// Phantom type-state witness marking normalized/filtered signal data.
+pub copy record FilteredStage {
+    seq: i64 = 0,
+    gain: f64 = 1.0,
+}
+
+/// Phantom type-state witness marking actuated & saturated control output.
+pub copy record ClampedStage {
+    seq: i64 = 0,
+    clamped: bool = false,
+}
+
+/// Higher-kinded pipeline envelope binding a stage witness `S` to container `F<T>`.
+pub record StageEnvelope[S, F[_], T] {
+    witness: S,
+    container: F<T>,
+}
+
+/// Compile-time sized signal window storing exactly `N` elements of `T`.
+pub record SignalWindow[T, const N: usize] {
+    data: [T; N],
+}
+
+/// Trait implemented by weighted numeric samples for bounded generic reductions.
+pub trait SignalMetric {
+    def weighted_sq(self) -> f64
+}
+
+/// Weighted sample point used to compute RMS and weighted signal energy.
+pub copy record SamplePoint {
+    value: f64 = 0.0,
+    weight: f64 = 1.0,
+}
+
+impl SignalMetric for SamplePoint {
+    def weighted_sq(self) -> f64 {
+        return self.value * self.value * self.weight
+    }
+}
+
+/// Controller tuning gains and actuation limits.
+pub copy record PidConfig {
+    kp: f64 = 1.0,
+    ki: f64 = 0.0,
+    kd: f64 = 0.0,
+    out_min: f64 = -1.0,
+    out_max: f64 = 1.0,
+    slew_rate: f64 = 10.0,
+}
+
+/// Mutable controller integrator/derivative state snapshot.
+pub copy record PidState {
+    integral: f64 = 0.0,
+    prev_error: f64 = 0.0,
+    prev_output: f64 = 0.0,
+    last_error: f64 = 0.0,
+    last_clamped: bool = false,
+    step_count: i64 = 0,
+}
+
+/// Outcome of actuation clamping: unconstrained `(cmd, err)` or clamped `(cmd, err)`.
+pub choice ActuationResult {
+    Linear(f64, f64),
+    Clamped(f64, f64),
+}
+
+def hkt_passthrough[F[_], T](wrapped: F<T>) -> F<T> {
+    return wrapped
+}
+
+/// Evaluate weighted energy using a bounded generic `SignalMetric` type parameter.
+pub def metric_energy[T where T: SignalMetric](pt: T) -> f64 {
+    return pt.weighted_sq()
+}
+
+def fir8_weights() -> SignalWindow<f64, 8> {
+    return SignalWindow {
+        data: [0.04, 0.08, 0.14, 0.24, 0.24, 0.14, 0.08, 0.04],
+    }
+}
+
+def fir8_dot_window(weights: &SignalWindow<f64, 8>, ring: &SignalWindow<f64, 8>, head: i64) -> f64 {
+    var acc = 0.0
+    for k in 0..8 {
+        val idx = (head - k + 8) % 8
+        acc = acc + weights.data[k] * ring.data[idx]
+    }
+    return acc
+}
+
+/// Return the IRIS domain ABI version exposed by this shared library.
+pub def iris_signal_abi_version() -> i64 {
+    return ABI_MAJOR
+}
+
+/// Scale and offset each element of `samples`: `out[i] = samples[i] * gain + offset`.
+pub def iris_signal_scale_bias(samples: &list<f64>, gain: f64, offset: f64) -> list<f64> {
+    val env: StageEnvelope<RawStage, SingleBox, f64> = StageEnvelope {
+        witness: RawStage { seq: 1 },
+        container: hkt_passthrough(SingleBox { item: gain }),
+    }
+    val kept: SingleBox<f64> = hkt_passthrough(env.container)
+    val scale = kept.item
+    val staged: StageEnvelope<FilteredStage, SingleBox, f64> = StageEnvelope {
+        witness: FilteredStage { seq: env.witness.seq + 1, gain: scale },
+        container: kept,
+    }
+    val n = list_len(samples)
+    val out: list<f64> = list()
+    for i in 0..n {
+        val v = list_get(samples, i)
+        list_push(out, v * staged.witness.gain + offset)
+    }
+    return out
+}
+
+/// Compute the inner product of `xs` and `ys`; traps cleanly if lengths differ.
+pub def iris_signal_dot(xs: &list<f64>, ys: &list<f64>) -> f64 {
+    val n = list_len(xs)
+    val m = list_len(ys)
+    if n != m {
+        return to_f64(iris_checked_div(1, 0))
+    }
+    var acc = 0.0
+    for i in 0..n {
+        acc = acc + list_get(xs, i) * list_get(ys, i)
+    }
+    return acc
+}
+
+/// Compute the root-mean-square energy of `samples` via bounded generic `SamplePoint`.
+pub def iris_signal_rms(samples: &list<f64>) -> f64 {
+    val n = list_len(samples)
+    if n == 0 {
+        return 0.0
+    }
+    var raw_sq = 0.0
+    for i in 0..n {
+        val v = list_get(samples, i)
+        raw_sq = raw_sq + v * v
+    }
+    val pt = SamplePoint { value: sqrt(raw_sq), weight: 1.0 / to_f64(n) }
+    return sqrt(metric_energy(pt))
+}
+
+/// Apply a normalized 8-tap causal FIR filter backed by a const-generic `SignalWindow<f64, 8>`.
+pub def iris_signal_fir8(samples: &list<f64>) -> list<f64> {
+    val env: StageEnvelope<RawStage, SingleBox, f64> = StageEnvelope {
+        witness: RawStage { seq: 1 },
+        container: hkt_passthrough(SingleBox { item: 1.0 }),
+    }
+    val kept: SingleBox<f64> = hkt_passthrough(env.container)
+    val _staged: StageEnvelope<FilteredStage, SingleBox, f64> = StageEnvelope {
+        witness: FilteredStage { seq: env.witness.seq + 1, gain: kept.item },
+        container: kept,
+    }
+    val n = list_len(samples)
+    val out: list<f64> = list()
+    if n == 0 {
+        return out
+    }
+    val weights = fir8_weights()
+    val first = list_get(samples, 0)
+    var ring = SignalWindow {
+        data: [first, first, first, first, first, first, first, first],
+    }
+    for i in 0..n {
+        val head = i % 8
+        ring.data[head] = list_get(samples, i)
+        val filtered = fir8_dot_window(&weights, &ring, head)
+        list_push(out, filtered)
+    }
+    return out
+}
+
+/// Checked integer division demonstrating safe IRIS `E0402` error trapping over ctypes.
+pub def iris_checked_div(a: i64, b: i64) -> i64 {
+    return a / b
+}
+
+def load_pid_config(handle: &list<f64>) -> PidConfig {
+    return PidConfig {
+        kp: list_get(handle, 0),
+        ki: list_get(handle, 1),
+        kd: list_get(handle, 2),
+        out_min: list_get(handle, 3),
+        out_max: list_get(handle, 4),
+        slew_rate: list_get(handle, 5),
+    }
+}
+
+def load_pid_state(handle: &list<f64>) -> PidState {
+    return PidState {
+        integral: list_get(handle, 6),
+        prev_error: list_get(handle, 7),
+        prev_output: list_get(handle, 8),
+        last_error: list_get(handle, 9),
+        last_clamped: list_get(handle, 10) > 0.5,
+        step_count: list_get(handle, 11) to i64,
+    }
+}
+
+def store_pid_state(handle: &mut list<f64>, st: PidState) -> unit {
+    list_set(handle, 6, st.integral)
+    list_set(handle, 7, st.prev_error)
+    list_set(handle, 8, st.prev_output)
+    list_set(handle, 9, st.last_error)
+    val clamped_f = if st.last_clamped { 1.0 } else { 0.0 }
+    list_set(handle, 10, clamped_f)
+    val _done = list_set(handle, 11, to_f64(st.step_count))
+}
+
+def clamp_actuation(
+    raw_cmd: f64,
+    cfg: PidConfig,
+    st: PidState,
+    dt: f64,
+    err_val: f64,
+) -> ActuationResult {
+    var cmd = raw_cmd
+    var clamped = false
+    if cfg.slew_rate > 0.0 && st.step_count > 0 {
+        val max_delta = cfg.slew_rate * dt
+        val hi = st.prev_output + max_delta
+        val lo = st.prev_output - max_delta
+        if cmd > hi {
+            cmd = hi
+            clamped = true
+        } else if cmd < lo {
+            cmd = lo
+            clamped = true
+        }
+    }
+    if cmd > cfg.out_max {
+        cmd = cfg.out_max
+        clamped = true
+    } else if cmd < cfg.out_min {
+        cmd = cfg.out_min
+        clamped = true
+    }
+    if clamped {
+        return ActuationResult.Clamped(cmd, err_val)
+    }
+    return ActuationResult.Linear(cmd, err_val)
+}
+
+/// Create an isolated PID controller handle with symmetric limits `[-out_limit, +out_limit]`.
+pub def iris_ctrl_create(kp: f64, ki: f64, kd: f64, out_limit: f64, slew_rate: f64) -> list<f64> {
+    val lim = abs(out_limit)
+    val slew = abs(slew_rate)
+    val handle: list<f64> = list()
+    list_push(handle, kp)
+    list_push(handle, ki)
+    list_push(handle, kd)
+    list_push(handle, 0.0 - lim)
+    list_push(handle, lim)
+    list_push(handle, slew)
+    for _i in 6..12 {
+        list_push(handle, 0.0)
+    }
+    return handle
+}
+
+/// Override controller output bounds with explicit `[out_min, out_max]` limits.
+pub def iris_ctrl_set_bounds(handle: list<f64>, out_min: f64, out_max: f64) -> unit {
+    val lo = if out_min <= out_max { out_min } else { out_max }
+    val hi = if out_min <= out_max { out_max } else { out_min }
+    list_set(handle, 3, lo)
+    val _done = list_set(handle, 4, hi)
+}
+
+/// Advance the PID controller by `dt` seconds with conditional anti-windup and slew clamping.
+pub def iris_ctrl_step(handle: list<f64>, setpoint: f64, measured: f64, dt: f64) -> f64 {
+    // The C ABI passes IrisList* directly. Borrow the local handle for IRIS.
+    return step_pid(&mut handle, setpoint, measured, dt)
+}
+
+def step_pid(handle: &mut list<f64>, setpoint: f64, measured: f64, dt: f64) -> f64 {
+    if dt <= 0.0 {
+        return to_f64(iris_checked_div(1, 0))
+    }
+    val cfg = load_pid_config(handle)
+    val st = load_pid_state(handle)
+    val err_val = setpoint - measured
+    val raw_env: StageEnvelope<RawStage, SingleBox, f64> = StageEnvelope {
+        witness: RawStage { seq: st.step_count },
+        container: hkt_passthrough(SingleBox { item: err_val }),
+    }
+    val kept_filt: SingleBox<f64> = hkt_passthrough(raw_env.container)
+    val filt_env: StageEnvelope<FilteredStage, SingleBox, f64> = StageEnvelope {
+        witness: FilteredStage { seq: raw_env.witness.seq + 1, gain: cfg.kp },
+        container: kept_filt,
+    }
+    val d_err = if st.step_count > 0 { (err_val - st.prev_error) / dt } else { 0.0 }
+    val cand_integral = st.integral + err_val * dt
+    val p_term = cfg.kp * filt_env.container.item
+    val i_term = cfg.ki * cand_integral
+    val d_term = cfg.kd * d_err
+    val raw_cmd = p_term + i_term + d_term
+    val act = clamp_actuation(raw_cmd, cfg, st, dt, err_val)
+    val cmd = when act {
+        ActuationResult.Linear(c, _) => c,
+        ActuationResult.Clamped(c, _) => c,
+    }
+    val was_clamped = when act {
+        ActuationResult.Linear(_, _) => false,
+        ActuationResult.Clamped(_, _) => true,
+    }
+    val kept_clamped: SingleBox<f64> = hkt_passthrough(filt_env.container)
+    val clamped_env: StageEnvelope<ClampedStage, SingleBox, f64> = StageEnvelope {
+        witness: ClampedStage { seq: filt_env.witness.seq + 1, clamped: was_clamped },
+        container: kept_clamped,
+    }
+    val next_integral = if clamped_env.witness.clamped { st.integral } else { cand_integral }
+    val next_st = PidState {
+        integral: next_integral,
+        prev_error: err_val,
+        prev_output: cmd,
+        last_error: clamped_env.container.item,
+        last_clamped: clamped_env.witness.clamped,
+        step_count: st.step_count + 1,
+    }
+    store_pid_state(handle, next_st)
+    return cmd
+}
+
+/// Return the tracking error recorded by the most recent `iris_ctrl_step` call.
+pub def iris_ctrl_last_error(handle: &list<f64>) -> f64 {
+    return list_get(handle, 9)
+}
+
+/// Return whether the most recent `iris_ctrl_step` hit output or slew-rate saturation.
+pub def iris_ctrl_last_clamped(handle: &list<f64>) -> bool {
+    return list_get(handle, 10) > 0.5
+}
+
+/// Return the total number of completed steps executed on `handle`.
+pub def iris_ctrl_step_count(handle: &list<f64>) -> i64 {
+    return list_get(handle, 11) to i64
+}
+
+/// Clear dynamic controller integrator/derivative history while preserving tuning gains.
+pub def iris_ctrl_reset(handle: list<f64>) -> unit {
+    reset_pid(&mut handle)
+}
+
+def reset_pid(handle: &mut list<f64>) -> unit {
+    for i in 6..12 {
+        list_set(handle, i, 0.0)
+    }
+}
+
+/// Clear all state and tuning slots prior to releasing a controller handle.
+pub def iris_ctrl_destroy(handle: list<f64>) -> unit {
+    for i in 0..12 {
+        list_set(handle, i, 0.0)
+    }
+}
+
+/// Zero-copy contiguous `f64` scale+bias kernel: `out[i] = xs[i] * gain + offset`.
+pub def iris_buf_scale_bias(xs: &[f64], out: &mut [f64], n: i64, gain: f64, offset: f64) -> i64 {
+    val raw = RawStage { seq: 1 }
+    val staged = FilteredStage { seq: raw.seq + 1, gain: gain }
+    val s = staged.gain
+    var i = 0
+    while i < n {
+        out[i] = xs[i] * s + offset
+        i = wrapping_add(i, 1)
+    }
+    return n
+}
+
+def fir8_clamp_sample(xs: &[f64], w: &SignalWindow<f64, 8>, x0: f64, i: i64) -> f64 {
+    val s0 = xs[i]
+    val s1 = if i >= 1 { xs[wrapping_sub(i, 1)] } else { x0 }
+    val s2 = if i >= 2 { xs[wrapping_sub(i, 2)] } else { x0 }
+    val s3 = if i >= 3 { xs[wrapping_sub(i, 3)] } else { x0 }
+    val s4 = if i >= 4 { xs[wrapping_sub(i, 4)] } else { x0 }
+    val s5 = if i >= 5 { xs[wrapping_sub(i, 5)] } else { x0 }
+    val s6 = if i >= 6 { xs[wrapping_sub(i, 6)] } else { x0 }
+    val p0 = w.data[0] * s0 + w.data[1] * s1 + w.data[2] * s2 + w.data[3] * s3
+    val p1 = w.data[4] * s4 + w.data[5] * s5 + w.data[6] * s6 + w.data[7] * x0
+    return p0 + p1
+}
+
+/// Zero-copy causal 8-tap FIR filter over contiguous `f64` slices using `SignalWindow<f64, 8>`.
+pub def iris_buf_fir8(xs: &[f64], out: &mut [f64], n: i64) -> i64 {
+    if n <= 0 {
+        return 0
+    }
+    val w = fir8_weights()
+    val pre = if n < 7 { n } else { 7 }
+    val x0 = xs[0]
+    var i = 0
+    while i < pre {
+        out[i] = fir8_clamp_sample(xs, &w, x0, i)
+        i = wrapping_add(i, 1)
+    }
+    val w0 = w.data[0]
+    val w1 = w.data[1]
+    val w2 = w.data[2]
+    val w3 = w.data[3]
+    val w4 = w.data[4]
+    val w5 = w.data[5]
+    val w6 = w.data[6]
+    val w7 = w.data[7]
+    while i < n {
+        val a0 = xs[i]
+        val a1 = xs[wrapping_sub(i, 1)]
+        val a2 = xs[wrapping_sub(i, 2)]
+        val a3 = xs[wrapping_sub(i, 3)]
+        val a4 = xs[wrapping_sub(i, 4)]
+        val a5 = xs[wrapping_sub(i, 5)]
+        val a6 = xs[wrapping_sub(i, 6)]
+        val a7 = xs[wrapping_sub(i, 7)]
+        out[i] = w0 * a0 + w1 * a1 + w2 * a2 + w3 * a3 + w4 * a4 + w5 * a5 + w6 * a6 + w7 * a7
+        i = wrapping_add(i, 1)
+    }
+    return n
+}
+
+/// Zero-copy 8-way unrolled dot product over contiguous `f64` slices.
+pub def iris_buf_dot(xs: &[f64], ys: &[f64], n: i64) -> f64 {
+    if n <= 0 {
+        return 0.0
+    }
+    var s0 = 0.0
+    var s1 = 0.0
+    var s2 = 0.0
+    var s3 = 0.0
+    var s4 = 0.0
+    var s5 = 0.0
+    var s6 = 0.0
+    var s7 = 0.0
+    val limit = wrapping_sub(n, n % 8)
+    var i = 0
+    while i < limit {
+        s0 = s0 + xs[i] * ys[i]
+        s1 = s1 + xs[wrapping_add(i, 1)] * ys[wrapping_add(i, 1)]
+        s2 = s2 + xs[wrapping_add(i, 2)] * ys[wrapping_add(i, 2)]
+        s3 = s3 + xs[wrapping_add(i, 3)] * ys[wrapping_add(i, 3)]
+        s4 = s4 + xs[wrapping_add(i, 4)] * ys[wrapping_add(i, 4)]
+        s5 = s5 + xs[wrapping_add(i, 5)] * ys[wrapping_add(i, 5)]
+        s6 = s6 + xs[wrapping_add(i, 6)] * ys[wrapping_add(i, 6)]
+        s7 = s7 + xs[wrapping_add(i, 7)] * ys[wrapping_add(i, 7)]
+        i = wrapping_add(i, 8)
+    }
+    while i < n {
+        s0 = s0 + xs[i] * ys[i]
+        i = wrapping_add(i, 1)
+    }
+    return ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
+}
+
+/// Zero-copy 8-way unrolled RMS kernel backed by bounded generic `SignalMetric`.
+pub def iris_buf_rms(xs: &[f64], n: i64) -> f64 {
+    if n <= 0 {
+        return 0.0
+    }
+    var s0 = 0.0
+    var s1 = 0.0
+    var s2 = 0.0
+    var s3 = 0.0
+    var s4 = 0.0
+    var s5 = 0.0
+    var s6 = 0.0
+    var s7 = 0.0
+    val limit = wrapping_sub(n, n % 8)
+    var i = 0
+    while i < limit {
+        val x0 = xs[i]
+        val x1 = xs[wrapping_add(i, 1)]
+        val x2 = xs[wrapping_add(i, 2)]
+        val x3 = xs[wrapping_add(i, 3)]
+        val x4 = xs[wrapping_add(i, 4)]
+        val x5 = xs[wrapping_add(i, 5)]
+        val x6 = xs[wrapping_add(i, 6)]
+        val x7 = xs[wrapping_add(i, 7)]
+        s0 = s0 + x0 * x0
+        s1 = s1 + x1 * x1
+        s2 = s2 + x2 * x2
+        s3 = s3 + x3 * x3
+        s4 = s4 + x4 * x4
+        s5 = s5 + x5 * x5
+        s6 = s6 + x6 * x6
+        s7 = s7 + x7 * x7
+        i = wrapping_add(i, 8)
+    }
+    while i < n {
+        val v = xs[i]
+        s0 = s0 + v * v
+        i = wrapping_add(i, 1)
+    }
+    val total = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
+    val pt = SamplePoint { value: sqrt(total), weight: 1.0 / to_f64(n) }
+    return sqrt(metric_energy(pt))
+}
+
+/// Advance unboxed PID state slice `state[0..13]` by one tick with zero heap allocation.
+pub def iris_ctrl_step_buf(state: &mut [f64], setpoint: f64, measured: f64, dt: f64) -> f64 {
+    if dt <= 0.0 {
+        return to_f64(iris_checked_div(1, 0))
+    }
+    val kp = state[0]
+    val ki = state[1]
+    val kd = state[2]
+    val out_min = state[3]
+    val out_max = state[4]
+    val slew_rate = state[5]
+    val integral = state[6]
+    val prev_err = state[7]
+    val prev_out = state[8]
+    val steps = state[11]
+    val err_val = setpoint - measured
+    val d_err = if steps > 0.5 { (err_val - prev_err) / dt } else { 0.0 }
+    val cand_integral = integral + err_val * dt
+    var cmd = kp * err_val + ki * cand_integral + kd * d_err
+    var clamped = false
+    if slew_rate > 0.0 && steps > 0.5 {
+        val max_delta = slew_rate * dt
+        val hi = prev_out + max_delta
+        val lo = prev_out - max_delta
+        if cmd > hi {
+            cmd = hi
+            clamped = true
+        } else if cmd < lo {
+            cmd = lo
+            clamped = true
+        }
+    }
+    if cmd > out_max {
+        cmd = out_max
+        clamped = true
+    } else if cmd < out_min {
+        cmd = out_min
+        clamped = true
+    }
+    state[6] = if clamped { integral } else { cand_integral }
+    state[7] = err_val
+    state[8] = cmd
+    state[9] = err_val
+    state[10] = if clamped { 1.0 } else { 0.0 }
+    state[11] = steps + 1.0
+    return cmd
+}
+
+def pid_clamp_val(raw_cmd: f64, prev_out: f64, out_min: f64, out_max: f64, max_delta: f64) -> f64 {
+    var cmd = raw_cmd
+    if max_delta > 0.0 {
+        val hi = prev_out + max_delta
+        val lo = prev_out - max_delta
+        if cmd > hi {
+            cmd = hi
+        } else if cmd < lo {
+            cmd = lo
+        }
+    }
+    if cmd > out_max {
+        cmd = out_max
+    } else if cmd < out_min {
+        cmd = out_min
+    }
+    return cmd
+}
+
+/// Batch-execute `n` PID controller steps using `dt = state[12]` with zero heap allocations.
+pub def iris_ctrl_step_batch(
+    state: &mut [f64],
+    setpoints: &[f64],
+    measured: &[f64],
+    out_cmd: &mut [f64],
+    n: i64,
+) -> i64 {
+    val dt = state[12]
+    if dt <= 0.0 {
+        return iris_checked_div(1, 0)
+    }
+    val kp = state[0]
+    val ki = state[1]
+    val kd = state[2]
+    val out_min = state[3]
+    val out_max = state[4]
+    val slew_delta = state[5] * dt
+    var integral = state[6]
+    var prev_err = state[7]
+    var prev_out = state[8]
+    var last_err = state[9]
+    var last_clamped = state[10] > 0.5
+    var steps = state[11] to i64
+    var i = 0
+    while i < n {
+        val err_val = setpoints[i] - measured[i]
+        val d_err = if steps > 0 { (err_val - prev_err) / dt } else { 0.0 }
+        val cand_int = integral + err_val * dt
+        val raw_cmd = kp * err_val + ki * cand_int + kd * d_err
+        val md = if steps > 0 { slew_delta } else { 0.0 }
+        val cmd = pid_clamp_val(raw_cmd, prev_out, out_min, out_max, md)
+        val clamped = cmd != raw_cmd
+        integral = if clamped { integral } else { cand_int }
+        prev_err = err_val
+        prev_out = cmd
+        last_err = err_val
+        last_clamped = clamped
+        steps = wrapping_add(steps, 1)
+        out_cmd[i] = cmd
+        i = wrapping_add(i, 1)
+    }
+    state[6] = integral
+    state[7] = prev_err
+    state[8] = prev_out
+    state[9] = last_err
+    state[10] = if last_clamped { 1.0 } else { 0.0 }
+    state[11] = to_f64(steps)
+    return n
+}
+
+/// Simulate `ticks` closed-loop steps (`meas += cmd * 0.01`) natively with zero heap allocations.
+pub def iris_ctrl_sim_plant(state: &mut [f64], setpoint: f64, dt: f64, ticks: i64) -> f64 {
+    if dt <= 0.0 {
+        return to_f64(iris_checked_div(1, 0))
+    }
+    val kp = state[0]
+    val ki = state[1]
+    val kd = state[2]
+    val out_min = state[3]
+    val out_max = state[4]
+    val slew_delta = state[5] * dt
+    var integral = state[6]
+    var prev_err = state[7]
+    var prev_out = state[8]
+    var last_err = state[9]
+    var last_clamped = state[10] > 0.5
+    var steps = state[11] to i64
+    var meas = 0.0
+    var i = 0
+    while i < ticks {
+        val err_val = setpoint - meas
+        val d_err = if steps > 0 { (err_val - prev_err) / dt } else { 0.0 }
+        val cand_int = integral + err_val * dt
+        val raw_cmd = kp * err_val + ki * cand_int + kd * d_err
+        val md = if steps > 0 { slew_delta } else { 0.0 }
+        val cmd = pid_clamp_val(raw_cmd, prev_out, out_min, out_max, md)
+        val clamped = cmd != raw_cmd
+        integral = if clamped { integral } else { cand_int }
+        prev_err = err_val
+        prev_out = cmd
+        last_err = err_val
+        last_clamped = clamped
+        steps = wrapping_add(steps, 1)
+        meas = meas + cmd * 0.01
+        i = wrapping_add(i, 1)
+    }
+    state[6] = integral
+    state[7] = prev_err
+    state[8] = prev_out
+    state[9] = last_err
+    state[10] = if last_clamped { 1.0 } else { 0.0 }
+    state[11] = to_f64(steps)
+    return meas
+}
+
+/// Run a whole closed control loop of `n` ticks in one call: each tick reads
+/// the plant's position, advances the controller, and moves the plant.
+///
+/// `plant` is a linear plant of up to two states, `[pos, vel, a11, a12, a21,
+/// a22, b1, b2]`: `pos' = a11*pos + a12*vel + b1*cmd` and `vel' = a21*pos +
+/// a22*vel + b2*cmd`. Its first two slots are read at the start and hold the
+/// final state at the end. The tick length is `state[12]`, as for
+/// `iris_ctrl_step_batch`. `out_pos[i]` is the position after tick `i`.
+pub def iris_ctrl_run(
+    state: &mut [f64],
+    plant: &mut [f64],
+    setpoints: &[f64],
+    out_cmd: &mut [f64],
+    out_pos: &mut [f64],
+    n: i64,
+) -> i64 {
+    val dt = state[12]
+    if dt <= 0.0 {
+        return iris_checked_div(1, 0)
+    }
+    val kp = state[0]
+    val ki = state[1]
+    val kd = state[2]
+    val out_min = state[3]
+    val out_max = state[4]
+    val slew_delta = state[5] * dt
+    var integral = state[6]
+    var prev_err = state[7]
+    var prev_out = state[8]
+    var last_err = state[9]
+    var last_clamped = state[10] > 0.5
+    var steps = state[11] to i64
+    var pos = plant[0]
+    var vel = plant[1]
+    val a11 = plant[2]
+    val a12 = plant[3]
+    val a21 = plant[4]
+    val a22 = plant[5]
+    val b1 = plant[6]
+    val b2 = plant[7]
+    var i = 0
+    while i < n {
+        val err_val = setpoints[i] - pos
+        val d_err = if steps > 0 { (err_val - prev_err) / dt } else { 0.0 }
+        val cand_int = integral + err_val * dt
+        val raw_cmd = kp * err_val + ki * cand_int + kd * d_err
+        val md = if steps > 0 { slew_delta } else { 0.0 }
+        val cmd = pid_clamp_val(raw_cmd, prev_out, out_min, out_max, md)
+        val clamped = cmd != raw_cmd
+        integral = if clamped { integral } else { cand_int }
+        prev_err = err_val
+        prev_out = cmd
+        last_err = err_val
+        last_clamped = clamped
+        steps = wrapping_add(steps, 1)
+        val next_pos = a11 * pos + a12 * vel + b1 * cmd
+        vel = a21 * pos + a22 * vel + b2 * cmd
+        pos = next_pos
+        out_cmd[i] = cmd
+        out_pos[i] = pos
+        i = wrapping_add(i, 1)
+    }
+    state[6] = integral
+    state[7] = prev_err
+    state[8] = prev_out
+    state[9] = last_err
+    state[10] = if last_clamped { 1.0 } else { 0.0 }
+    state[11] = to_f64(steps)
+    plant[0] = pos
+    plant[1] = vel
+    return n
+}
+
+def test_hkt_and_fir8_pipeline() -> i64 {
+    val xs: list<f64> = list()
+    for _i in 0..10 {
+        list_push(xs, 3.0)
+    }
+    val scaled = iris_signal_scale_bias(&xs, 2.0, -1.0)
+    assert(list_len(scaled) == 10)
+    assert(abs(list_get(scaled, 0) - 5.0) < 0.000000001)
+    val filtered = iris_signal_fir8(&scaled)
+    assert(list_len(filtered) == 10)
+    assert(abs(list_get(filtered, 9) - 5.0) < 0.000000001)
+    val rms = iris_signal_rms(&filtered)
+    assert(abs(rms - 5.0) < 0.000000001)
+    val box_env: StageEnvelope<RawStage, ListBox, f64> = StageEnvelope {
+        witness: RawStage { seq: 1 },
+        container: hkt_passthrough(ListBox { items: xs }),
+    }
+    assert(list_len(box_env.container.items) == 10)
+    return 0
+}
+
+def test_pid_controller_clamping_and_antiwindup() -> i64 {
+    val ctrl = iris_ctrl_create(2.0, 0.5, 0.1, 10.0, 50.0)
+    val u1 = step_pid(&mut ctrl, 20.0, 0.0, 0.1)
+    assert(abs(u1 - 10.0) < 0.000000001)
+    assert(iris_ctrl_last_clamped(&ctrl))
+    assert(iris_ctrl_step_count(&ctrl) == 1)
+    assert(abs(iris_ctrl_last_error(&ctrl) - 20.0) < 0.000000001)
+    reset_pid(&mut ctrl)
+    assert(iris_ctrl_step_count(&ctrl) == 0)
+    iris_ctrl_destroy(ctrl)
+    return 0
+}
+
+def main() -> i64 {
+    assert(validate_fir_taps(FIR_TAPS))
+    assert(validate_slot_count(CTRL_SLOTS))
+    val opt_probe: OptionBox<i64> = hkt_passthrough(OptionBox { item: some(1) })
+    assert(is_some(opt_probe.item))
+    assert(iris_signal_abi_version() == 1)
+    assert(iris_checked_div(84, 2) == 42)
+    val a: list<f64> = list()
+    val b: list<f64> = list()
+    list_push(a, 1.0)
+    list_push(a, 2.0)
+    list_push(b, 3.0)
+    list_push(b, 4.0)
+    assert(abs(iris_signal_dot(&a, &b) - 11.0) < 0.000000001)
+    assert(test_hkt_and_fir8_pipeline() == 0)
+    assert(test_pid_controller_clamping_and_antiwindup() == 0)
+    return 0
+}

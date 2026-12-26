@@ -1,0 +1,29 @@
+{
+  "schema": "iris-evolution-program/2",
+  "program_id": "iris_aegis_target_takedown_roe",
+  "entrypoints": [
+    {
+      "gateway": "verify_sensor_frame",
+      "symbol": "verify_sensor_frame",
+      "abi": "bytes_v1",
+      "concurrency": "parallel"
+    },
+    {
+      "gateway": "score_track_kinematics",
+      "symbol": "score_track_kinematics",
+      "abi": "batch_f64_v1",
+      "concurrency": "parallel"
+    },
+    {
+      "gateway": "authorize_engagement",
+      "symbol": "authorize_engagement",
+      "abi": "json_v1",
+      "concurrency": "exclusive"
+    }
+  ],
+  "state": {
+    "schema": "roe_state/1",
+    "snapshot_symbol": "snapshot",
+    "import_symbol": "restore"
+  }
+}

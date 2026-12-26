@@ -40,7 +40,7 @@ def hex_val(ch: i64) -> i64 {
     return -1
 }
 
-def parse_positive_int(s: str, fallback: i64) -> i64 {
+def parse_positive_int(s: &str, fallback: i64) -> i64 {
     val n = len(s);
     if n == 0 { return fallback }
     var acc = 0;
@@ -52,7 +52,7 @@ def parse_positive_int(s: str, fallback: i64) -> i64 {
     return acc
 }
 
-pub def decode_url_percent(s: str) -> str {
+pub def decode_url_percent(s: &str) -> str {
     var out = "";
     val n = len(s);
     var i = 0;
@@ -80,7 +80,7 @@ pub def decode_url_percent(s: str) -> str {
     return out
 }
 
-pub def normalize_input(raw: str) -> str {
+pub def normalize_input(raw: &str) -> str {
     val decoded = decode_url_percent(raw);
     val comment_stripped = str_replace(decoded, "/**/", " ");
     return comment_stripped
@@ -140,7 +140,7 @@ pub def init_cve_catalog() -> list<CveRule> {
     return rules
 }
 
-pub def inspect_http_request(raw_req: str, rules: list<CveRule>) -> InspectionResult {
+pub def inspect_http_request(raw_req: &str, rules: &list<CveRule>) -> InspectionResult {
     val uri = normalize_input(http_request_path(raw_req));
     val user_agent = normalize_input(http_header(raw_req, "User-Agent"));
     val content_type = normalize_input(http_header(raw_req, "Content-Type"));
@@ -189,24 +189,24 @@ pub def inspect_http_request(raw_req: str, rules: list<CveRule>) -> InspectionRe
     }
 }
 
-def build_http_200(body: str) -> str {
+def build_http_200(body: &str) -> str {
     val len_str = to_str(len(body));
     return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Aegis-IDS: INSPECTED_CLEAN\r\nContent-Length: " + len_str + "\r\n\r\n" + body
 }
 
-def build_http_403_blocked(cve_id: str, reason: str, score: f64) -> str {
+def build_http_403_blocked(cve_id: &str, reason: &str, score: f64) -> str {
     val body = "{\"error\":\"ACCESS_DENIED\",\"ids_status\":\"BLOCKED_BY_AEGIS_IDS\",\"matched_cve\":\"" + cve_id + "\",\"threat_score\":" + to_str(score) + ",\"reason\":\"" + reason + "\"}";
     val len_str = to_str(len(body));
     return "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nX-Aegis-IDS: THREAT_BLOCKED\r\nX-Aegis-Rule: " + cve_id + "\r\nContent-Length: " + len_str + "\r\n\r\n" + body
 }
 
-def build_http_403_quarantine(ip: str) -> str {
+def build_http_403_quarantine(ip: &str) -> str {
     val body = "{\"error\":\"HOST_QUARANTINED\",\"firewall_action\":\"STAGE_0_EARLY_DROP\",\"client_ip\":\"" + ip + "\"}";
     val len_str = to_str(len(body));
     return "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nX-Aegis-Firewall: BLOCKED_QUARANTINED_IP\r\nContent-Length: " + len_str + "\r\n\r\n" + body
 }
 
-pub def handle_transaction(raw_req: str, quarantine: list<str>, rules: list<CveRule>) -> (str, str, str) {
+pub def handle_transaction(raw_req: &str, quarantine: list<str>, rules: &list<CveRule>) -> (str, str, str) {
     val fwd_ip = http_header(raw_req, "X-Forwarded-For");
     val client_ip = if len(fwd_ip) > 0 { fwd_ip } else { "127.0.0.1" };
 
@@ -215,14 +215,14 @@ pub def handle_transaction(raw_req: str, quarantine: list<str>, rules: list<CveR
     for q in 0 .. q_len {
         val bad_ip = list_get(quarantine, q);
         if bad_ip == client_ip {
-            return ("QUARANTINE_DROP", client_ip, build_http_403_quarantine(client_ip));
+            return ("QUARANTINE_DROP", client_ip.clone(), build_http_403_quarantine(client_ip));
         }
     }
 
     // Stage 1 to 2: IDS Deep Packet & Header Inspection
     val result = inspect_http_request(raw_req, rules);
     if result.is_blocked {
-        list_push(quarantine, client_ip);
+        list_push(quarantine, client_ip.clone());
         val resp = build_http_403_blocked(result.rule_id, result.reason, result.threat_score);
         return ("ATTACK_BLOCKED:" + result.rule_id, client_ip, resp);
     }
@@ -241,7 +241,22 @@ pub def handle_transaction(raw_req: str, quarantine: list<str>, rules: list<CveR
     return ("BENIGN_SERVED", client_ip, build_http_200(body))
 }
 
+/// What the server promises, tried before it accepts anyone: harmless requests
+/// are served, an attack is blocked, and its sender stays out afterwards.
+def check_engine(rules: &list<CveRule>) -> unit {
+    val quarantine: list<str> = list();
+    val from = " HTTP/1.1\r\nX-Forwarded-For: 192.0.2.99\r\n\r\n";
+    val (served, _, page) = handle_transaction("GET /health" + from, &mut quarantine, rules);
+    assert(served == "BENIGN_SERVED" && contains(page, "200 OK"), "a harmless request got " + served);
+    val (blocked, _, refusal) = handle_transaction("GET /../../secret" + from, &mut quarantine, rules);
+    assert(blocked == "ATTACK_BLOCKED:CWE-22" && contains(refusal, "403 Forbidden"), "a path attack got " + blocked);
+    val (dropped, _, _) = handle_transaction("GET /health" + from, &mut quarantine, rules);
+    assert(dropped == "QUARANTINE_DROP", "a quarantined host got " + dropped);
+}
+
 def main() -> i64 {
+    val rules = init_cve_catalog();
+    check_engine(rules);
     val port = parse_positive_int(getenv("AEGIS_PORT"), 18088);
     val listener = tcp_listen(port);
     if listener < 0 {
@@ -253,13 +268,12 @@ def main() -> i64 {
     println("          AEGIS-IRIS: LIVE NETWORK SERVER WITH EMBEDDED IDS/WAF                 ");
     println("================================================================================");
     println("[+] Listening on http://127.0.0.1:" + to_str(port));
-    println("[+] Embedded Aegis-IRIS Deep Packet & Header Inspection: ENGAGED");
+    println("[+] Inspection checked: an attack is blocked and its sender quarantined");
     println("[+] Zero-Trust Dynamic Quarantine Table: INITIALIZED (0 Blocked Hosts)");
     println("[+] Server ready to accept incoming TCP connections...");
     println("================================================================================");
     println("");
 
-    val rules = init_cve_catalog();
     val quarantine: list<str> = list();
 
     // Check optional max requests limit from env (e.g. for scripted benchmarks)
@@ -275,7 +289,7 @@ def main() -> i64 {
             val raw_req = tcp_read(conn);
             if len(raw_req) > 0 {
                 req_count = req_count + 1;
-                val (verdict, client_ip, resp) = handle_transaction(raw_req, quarantine, rules);
+                val (verdict, client_ip, resp) = handle_transaction(raw_req, &mut quarantine, rules);
                 tcp_write(conn, resp);
 
                 val method = http_request_method(raw_req);

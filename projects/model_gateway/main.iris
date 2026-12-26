@@ -1,4 +1,6 @@
-bring "policy.iris" bring std.llm /// Deterministic offline contract. Use live.iris with your configured service.
+// Deterministic offline contract. Use live.iris with your configured service.
+bring "policy.iris"
+bring std.llm
 def main() -> i64 {
     val client = llm_client("http://127.0.0.1:8080/v1/chat/completions",
     "http://127.0.0.1:8080/v1/embeddings", "local-model", "", 5000);

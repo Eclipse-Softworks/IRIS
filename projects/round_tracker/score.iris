@@ -1,0 +1,316 @@
+// score.iris -- how good the finding and the tracking are, against the truth.
+//
+// The simulated rooms know where each ball really is. The scores are those of the
+// CLEAR MOT benchmark (Bernardin and Stiefelhagen 2008): a mark belongs to a
+// thing if their boxes share at least half of their common area. A thing that is
+// covered by more than half need not be found, and it is no mistake to find it.
+
+bring std.math
+
+/// Where a thing really is.
+pub copy record Truth {
+    key: i64 = 0, // the same for the same thing at all times, from 1
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    r: f64 = 0.0,
+    open: f64 = 1.0, // the share of it that can be seen
+}
+
+/// Where something was found. The number is 0 when there is none yet.
+pub copy record Mark { id: i64 = 0, x: f64 = 0.0, y: f64 = 0.0, r: f64 = 0.0 }
+
+// What was last known about a thing.
+copy record Last {
+    key: i64 = 0,
+    id: i64 = 0,
+    covered: bool = false,
+    away: bool = false,
+    row: i64 = 0, // the picture in which it was found
+    dx: f64 = 0.0,
+    dy: f64 = 0.0,
+    dr: f64 = 0.0,
+}
+
+pub record Score {
+    pictures: i64 = 0,
+    things: i64 = 0, // that should have been found, over all pictures
+    hits: i64 = 0,
+    wrong: i64 = 0,
+    swaps: i64 = 0, // another number while it was in sight
+    hidden: i64 = 0, // times that a thing came out from behind something
+    hidden_kept: i64 = 0, // .. with its number
+    returns: i64 = 0, // times that a thing came back into the picture
+    returns_kept: i64 = 0,
+    overlap: f64 = 0.0,
+    gap: f64 = 0.0,
+    dx: f64 = 0.0,
+    dy: f64 = 0.0,
+    dr: f64 = 0.0,
+    shake: f64 = 0.0,
+    shakes: i64 = 0,
+    last: list<Last> = list(),
+}
+
+/// The common area of two boxes as a share of the area of both.
+pub def box_overlap(ax: f64, ay: f64, ar: f64, bx: f64, by: f64, br: f64) -> f64 {
+    val left = max(ax - ar, bx - br)
+    val right = min(ax + ar, bx + br)
+    val top = max(ay - ar, by - br)
+    val low = min(ay + ar, by + br)
+    if right <= left || low <= top {
+        return 0.0
+    }
+    val both = (right - left) * (low - top)
+    return both / (4.0 * ar * ar + 4.0 * br * br - both)
+}
+
+def last_of(s: &Score, key: i64) -> i64 {
+    for i in 0..len(s.last) {
+        if s.last[i].key == key {
+            return i
+        }
+    }
+    return -1
+}
+
+// Which mark belongs to which thing: first those that belonged together before.
+def paired(s: &Score, truth: &list<Truth>, marks: &list<Mark>) -> list<i64> effect alloc {
+    val of: list<i64> = list()
+    for _ in truth {
+        list_push(of, -1);
+    }
+    val taken: list<bool> = list()
+    for _ in marks {
+        list_push(taken, false);
+    }
+    for before in list(true, false) {
+        for _ in 0..len(truth) {
+            var best = 0.5
+            var bi = -1
+            var bj = -1
+            for i in 0..len(truth) {
+                val t = truth[i]
+                val k = last_of(s, t.key)
+                val id = if k >= 0 { s.last[k].id } else { 0 }
+                for j in 0..len(marks) {
+                    val m = marks[j]
+                    if of[i] < 0 && !taken[j] && (!before || (id > 0 && id == m.id)) {
+                        val both = box_overlap(t.x, t.y, t.r, m.x, m.y, m.r)
+                        if both >= best {
+                            best = both
+                            bi = i
+                            bj = j
+                        }
+                    }
+                }
+            }
+            if bi >= 0 {
+                list_set(of, bi, bj);
+                list_set(taken, bj, true);
+            }
+        }
+    }
+    return of
+}
+
+/// Takes in one picture: what is there and what was found.
+pub def score_step(s0: Score, truth: &list<Truth>, marks: &list<Mark>) -> Score effect alloc {
+    val of = paired(&s0, truth, marks)
+    var s = s0
+    s.pictures = s.pictures + 1
+    // Those that are not in the picture any more.
+    for i in 0..len(s.last) {
+        var there = false
+        for t in truth {
+            if t.key == s.last[i].key {
+                there = true
+            }
+        }
+        if !there {
+            var l = s.last[i]
+            l.away = true
+            list_set(s.last, i, l);
+        }
+    }
+    for i in 0..len(truth) {
+        val t = truth[i]
+        val needed = t.open >= 0.5
+        if needed {
+            s.things = s.things + 1
+        }
+        var at = last_of(&s, t.key)
+        if at < 0 {
+            list_push(s.last, Last { key: t.key });
+            at = len(s.last) - 1
+        }
+        var l = s.last[at]
+        if !needed {
+            l.covered = true
+        }
+        if of[i] >= 0 && needed {
+            val m = marks[of[i]]
+            s.hits = s.hits + 1
+            s.overlap = s.overlap + box_overlap(t.x, t.y, t.r, m.x, m.y, m.r)
+            val dx = m.x - t.x
+            val dy = m.y - t.y
+            val dr = m.r - t.r
+            s.gap = s.gap + sqrt(dx * dx + dy * dy)
+            s.dx = s.dx + dx
+            s.dy = s.dy + dy
+            s.dr = s.dr + dr
+            if l.row == s.pictures - 1 && l.row > 0 {
+                val jx = dx - l.dx
+                val jy = dy - l.dy
+                s.shake = s.shake + jx * jx + jy * jy
+                s.shakes = s.shakes + 1
+            }
+            if m.id > 0 {
+                if l.id > 0 {
+                    val same = if l.id == m.id { 1 } else { 0 }
+                    if l.away {
+                        s.returns = s.returns + 1
+                        s.returns_kept = s.returns_kept + same
+                    } else if l.covered {
+                        s.hidden = s.hidden + 1
+                        s.hidden_kept = s.hidden_kept + same
+                    } else {
+                        s.swaps = s.swaps + 1 - same
+                    }
+                }
+                l.id = m.id
+                l.covered = false
+                l.away = false
+            }
+            l.row = s.pictures
+            l.dx = dx
+            l.dy = dy
+            l.dr = dr
+        }
+        list_set(s.last, at, l);
+    }
+    // Marks on nothing.
+    for j in 0..len(marks) {
+        var owned = false
+        for k in of {
+            if k == j {
+                owned = true
+            }
+        }
+        for t in truth {
+            val m = marks[j]
+            if t.open < 0.5 && box_overlap(t.x, t.y, t.r, m.x, m.y, m.r) >= 0.2 {
+                owned = true
+            }
+        }
+        if !owned {
+            s.wrong = s.wrong + 1
+        }
+    }
+    return s
+}
+
+def share(a: i64, b: i64) -> f64 {
+    return if b == 0 { 1.0 } else { to_f64(a) / to_f64(b) }
+}
+
+/// The share of the marks that are on a thing.
+pub def precision(s: &Score) -> f64 {
+    return share(s.hits, s.hits + s.wrong)
+}
+
+/// The share of the things that have a mark.
+pub def recall(s: &Score) -> f64 {
+    return share(s.hits, s.things)
+}
+
+/// All the times that a thing got another number.
+pub def switches(s: &Score) -> i64 {
+    return s.swaps + s.hidden - s.hidden_kept + s.returns - s.returns_kept
+}
+
+/// Multiple object tracking accuracy: 1 without any mistake.
+pub def mota(s: &Score) -> f64 {
+    val bad = s.things - s.hits + s.wrong + switches(s)
+    return 1.0 - share(bad, s.things)
+}
+
+/// The mean common area of the boxes, from 0.5 to 1.
+pub def mean_overlap(s: &Score) -> f64 {
+    return if s.hits == 0 { 0.0 } else { s.overlap / to_f64(s.hits) }
+}
+
+/// The mean distance from the true middle, in pixels.
+pub def mean_gap(s: &Score) -> f64 {
+    return if s.hits == 0 { 0.0 } else { s.gap / to_f64(s.hits) }
+}
+
+/// How far the boxes are to one side on average: across, down, and in radius.
+pub def drift(s: &Score) -> (f64, f64, f64) {
+    if s.hits == 0 {
+        return (0.0, 0.0, 0.0)
+    }
+    val n = to_f64(s.hits)
+    return (s.dx / n, s.dy / n, s.dr / n)
+}
+
+/// How much a box shakes: the root mean square change of its error from one
+/// picture to the next, in pixels.
+pub def jitter(s: &Score) -> f64 {
+    return if s.shakes == 0 { 0.0 } else { sqrt(s.shake / to_f64(s.shakes)) }
+}
+
+// ----- tests -----
+
+def test_boxes() -> i64 {
+    assert(box_overlap(0.0, 0.0, 1.0, 0.0, 0.0, 1.0) == 1.0)
+    assert(box_overlap(0.0, 0.0, 1.0, 2.0, 0.0, 1.0) == 0.0)
+    // Half of each box is common: 2 of 6.
+    assert(abs(box_overlap(0.0, 0.0, 1.0, 1.0, 0.0, 1.0) - 1.0 / 3.0) < 0.0000001)
+    return 0
+}
+
+def test_each_kind_of_mistake_is_counted() -> i64 effect alloc {
+    val a = Truth { key: 1, x: 10.0, y: 10.0, r: 5.0 }
+    val b = Truth { key: 2, x: 50.0, y: 10.0, r: 5.0 }
+    val covered = Truth { key: 1, x: 10.0, y: 10.0, r: 5.0, open: 0.2 }
+    val on_a = Mark { id: 7, x: 10.5, y: 10.0, r: 5.0 }
+    val on_b = Mark { id: 8, x: 50.0, y: 10.0, r: 5.0 }
+    var s = Score {}
+    s = score_step(s, &list(a, b), &list(on_a, on_b))
+    assert(s.things == 2 && s.hits == 2 && s.wrong == 0 && mota(&s) == 1.0)
+    // One is missed, and one is found where nothing is.
+    s = score_step(s, &list(a, b), &list(on_a, Mark { id: 9, x: 90.0, y: 90.0, r: 5.0 }))
+    assert(s.things == 4 && s.hits == 3 && s.wrong == 1 && abs(mota(&s) - 0.5) < 0.0000001)
+    assert(precision(&s) == 0.75 && recall(&s) == 0.75)
+    // Covered: nothing is asked. It comes out with its number.
+    s = score_step(s, &list(covered, b), &list(on_b))
+    s = score_step(s, &list(a, b), &list(on_a, on_b))
+    assert(s.hidden == 1 && s.hidden_kept == 1 && switches(&s) == 0, to_str(s))
+    // It leaves the picture and comes back with another number.
+    s = score_step(s, &list(b), &list(on_b))
+    s = score_step(s, &list(a, b), &list(Mark { id: 12, x: 10.0, y: 10.0, r: 5.0 }, on_b))
+    assert(s.returns == 1 && s.returns_kept == 0 && switches(&s) == 1)
+    // Another number while it is in sight.
+    s = score_step(s, &list(a, b), &list(Mark { id: 12, x: 10.0, y: 10.0, r: 5.0 }, on_a))
+    s = score_step(s, &list(a, b), &list(Mark { id: 13, x: 10.0, y: 10.0, r: 5.0 }, on_b))
+    assert(s.swaps == 1, to_str(s.swaps))
+    return 0
+}
+
+def test_drift_and_jitter() -> i64 effect alloc {
+    var s = Score {}
+    for k in 0..100 {
+        // Always 0.5 to the right, and 0.2 up or down in turn.
+        val up = if k % 2 == 0 { 0.2 } else { -0.2 }
+        s = score_step(
+            s,
+            &list(Truth { key: 1, x: to_f64(k), y: 20.0, r: 8.0 }),
+            &list(Mark { id: 1, x: to_f64(k) + 0.5, y: 20.0 + up, r: 8.5 }),
+        )
+    }
+    val (dx, dy, dr) = drift(&s)
+    assert(abs(dx - 0.5) < 0.000001 && abs(dy) < 0.000001 && abs(dr - 0.5) < 0.000001)
+    assert(abs(jitter(&s) - 0.4) < 0.000001, to_str(jitter(&s)))
+    assert(abs(mean_gap(&s) - sqrt(0.29)) < 0.000001 && mean_overlap(&s) > 0.8)
+    return 0
+}

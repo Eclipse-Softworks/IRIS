@@ -5,7 +5,7 @@ pub choice Command {
     Regime(i64), Count(i64), Seed(i64), Inspect(i64), Quit
 }
 
-pub def parse_command(input: str) -> result<Command, str> {
+pub def parse_command(input: &str) -> result<Command, str> {
     val text = trim_end(trim_start(input));
     if text == "" || text == "quit" || text == "exit" { return ok(Command.Quit) };
     if text == "help" { return ok(Command.Help) };

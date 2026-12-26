@@ -1,0 +1,5 @@
+// Generation 1: the sloppy proportional controller. It gets there, slowly
+// and with overshoot, and never needs more than a few newtons.
+def policy(error: f64, velocity: f64) -> f64 effect pure {
+    return 0.5 * error
+}

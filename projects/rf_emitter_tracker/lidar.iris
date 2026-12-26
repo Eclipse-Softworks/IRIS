@@ -1,0 +1,516 @@
+// lidar.iris -- a 3D lidar's point cloud as objects on the floor plan.
+//
+// A 3D lidar driver (Livox, Ouster, Velodyne, Hesai, RoboSense...) publishes
+// sensor_msgs/msg/PointCloud2 over ROS 2. This module decodes the x, y, z
+// fields of such a message (float32 or float64, either byte order, packed or
+// organised rows), keeps the points in a height band -- above the floor,
+// below the ceiling -- and clusters them on a ground-plane grid. A cluster of
+// person or furniture size becomes one `Blob`; a larger one (a wall, a shelf
+// run) becomes a row of structure tiles, one per grid cell, so a radio fix
+// can land on the nearest part of it (see Blob in locate.iris).
+//
+// The cloud is taken in the lidar's own frame: put the lidar at the map
+// origin, x forward, y left, or move the receivers to match. A tf lookup to a
+// map frame is not done. Heights are measured from the floor: give the
+// lidar's height above it (`lidar_height`) and z + lidar_height is the
+// height of a point. The band keeps the floor itself out (z_min) and the
+// ceiling (z_max); each object keeps its lowest and highest point, which is
+// how objects.iris tells a person from a pet.
+
+bring std.ros2
+bring "locate.iris"
+
+// PointField datatypes (sensor_msgs/msg/PointField).
+pub const PF_INT8: i64 = 1
+pub const PF_UINT8: i64 = 2
+pub const PF_INT16: i64 = 3
+pub const PF_UINT16: i64 = 4
+pub const PF_INT32: i64 = 5
+pub const PF_UINT32: i64 = 6
+pub const PF_FLOAT32: i64 = 7
+pub const PF_FLOAT64: i64 = 8
+
+// Where x, y and z are in each point.
+pub copy record CloudLayout {
+    ok: bool = false,
+    x_off: i64 = 0,
+    y_off: i64 = 0,
+    z_off: i64 = 0,
+    kind: i64 = 7,          // PF_FLOAT32 or PF_FLOAT64, the same for x, y, z
+    point_step: i64 = 0,
+    row_step: i64 = 0,
+    width: i64 = 0,
+    height: i64 = 1,
+    big_endian: bool = false,
+}
+
+// Filtering and clustering settings.
+pub copy record LidarConfig {
+    lidar_height: f64 = 0.0, // the lidar's height above the floor, metres
+    z_min: f64 = 0.08,       // the height band kept, metres above the floor
+    z_max: f64 = 2.2,
+    max_range: f64 = 40.0,
+    cell_m: f64 = 0.25,      // grid cell for clustering
+    min_points: i64 = 4,     // a smaller cluster is noise
+    max_object_m: f64 = 2.5, // a larger cluster is a structure, kept as tiles
+    max_points: i64 = 15000, // decimate clouds larger than this
+}
+
+// The kept points (x, y on the floor plan; z height), and how many the
+// message had.
+pub record CloudXY {
+    xs: list<f64>,
+    ys: list<f64>,
+    zs: list<f64>,
+    total: i64 = 0,
+}
+
+pub def empty_cloud() -> CloudXY {
+    return CloudXY { xs: list(), ys: list(), zs: list() }
+}
+
+// The layout from a message's fields. Clouds without float x, y, z of one
+// type are rejected (ok false).
+pub def layout_from_fields(
+    names: &list<str>,
+    offsets: &list<i64>,
+    types: &list<i64>,
+    point_step: i64,
+    row_step: i64,
+    width: i64,
+    height: i64,
+    big_endian: bool,
+) -> CloudLayout {
+    var x = -1
+    var y = -1
+    var z = -1
+    var kind = 0
+    var mixed = false
+    for i in 0..list_len(names) {
+        val name = list_get(names, i)
+        if name == "x" || name == "y" || name == "z" {
+            val t = list_get(types, i)
+            if kind == 0 {
+                kind = t
+            } else if kind != t {
+                mixed = true
+            }
+            if name == "x" { x = list_get(offsets, i) }
+            if name == "y" { y = list_get(offsets, i) }
+            if name == "z" { z = list_get(offsets, i) }
+        }
+    }
+    val ok = x >= 0 && y >= 0 && z >= 0 && !mixed && (kind == PF_FLOAT32 || kind == PF_FLOAT64) && point_step > 0
+    return CloudLayout {
+        ok: ok,
+        x_off: x,
+        y_off: y,
+        z_off: z,
+        kind: kind,
+        point_step: point_step,
+        row_step: if row_step > 0 { row_step } else { point_step * width },
+        width: width,
+        height: if height > 0 { height } else { 1 },
+        big_endian: big_endian,
+    }
+}
+
+// The float at byte `at` of `bytes` (a cell of f64 values, one per byte, as
+// the ROS 2 bridge returns a uint8[] field). `scratch` is an 8-byte cell.
+pub def read_float(bytes: i64, at: i64, kind: i64, big_endian: bool, scratch: i64) -> f64 effect ffi {
+    val size = if kind == PF_FLOAT64 { 8 } else { 4 }
+    for b in 0..size {
+        val src = if big_endian { at + size - 1 - b } else { at + b }
+        val _w = ffi_out_set_u8(scratch, b, (ffi_out_get_f64(bytes, src)) to i64)
+    }
+    return if kind == PF_FLOAT64 { ffi_out_get_f64(scratch, 0) } else { ffi_out_get_f32(scratch, 0) }
+}
+
+// True for a finite float (rejects the NaN that marks "no return").
+pub def finite(v: f64) -> bool {
+    return v == v && v < 1.0e30 && v > -1.0e30
+}
+
+// The points of a cloud held in `bytes` (`n_bytes` of them), filtered to
+// the height band and range, at most cfg.max_points of them.
+pub def decode_cloud(bytes: i64, n_bytes: i64, lay: CloudLayout, cfg: LidarConfig) -> CloudXY effect ffi, alloc {
+    val out = empty_cloud()
+    if !lay.ok {
+        return out
+    }
+    val n = lay.width * lay.height
+    val stride = if n > cfg.max_points && cfg.max_points > 0 { (n + cfg.max_points - 1) / cfg.max_points } else { 1 }
+    val size = if lay.kind == PF_FLOAT64 { 8 } else { 4 }
+    val scratch = ffi_out_new(8)
+    var p = 0
+    while p < n {
+        val base = (p / lay.width) * lay.row_step + (p % lay.width) * lay.point_step
+        if base + lay.point_step > n_bytes || base + lay.z_off + size > n_bytes {
+            break
+        }
+        val x = read_float(bytes, base + lay.x_off, lay.kind, lay.big_endian, scratch)
+        val y = read_float(bytes, base + lay.y_off, lay.kind, lay.big_endian, scratch)
+        val z = read_float(bytes, base + lay.z_off, lay.kind, lay.big_endian, scratch) + cfg.lidar_height
+        if finite(x) && finite(y) && finite(z) && z >= cfg.z_min && z <= cfg.z_max {
+            val r = sqrt(x * x + y * y)
+            if r <= cfg.max_range && r > 0.05 {
+                list_push(out.xs, x)
+                list_push(out.ys, y)
+                list_push(out.zs, z)
+            }
+        }
+        p = p + stride
+    }
+    val _f = ffi_out_free(scratch)
+    return CloudXY { xs: out.xs, ys: out.ys, zs: out.zs, total: n }
+}
+
+// Decodes a sensor_msgs/msg/PointCloud2 message.
+pub def cloud_from_msg(m: &ROS2Msg, cfg: LidarConfig) -> CloudXY effect alloc, env, ffi, throw {
+    val names: list<str> = list()
+    val offsets: list<i64> = list()
+    val types: list<i64> = list()
+    val nf = msg_len(m, "fields")
+    for i in 0..nf {
+        val at = "fields[" + to_str(i) + "]"
+        list_push(names, msg_str(m, at + ".name"))
+        list_push(offsets, msg_i64(m, at + ".offset"))
+        list_push(types, msg_i64(m, at + ".datatype"))
+    }
+    val lay = layout_from_fields(
+        &names,
+        &offsets,
+        &types,
+        msg_i64(m, "point_step"),
+        msg_i64(m, "row_step"),
+        msg_i64(m, "width"),
+        msg_i64(m, "height"),
+        msg_bool(m, "is_bigendian"),
+    )
+    if !lay.ok {
+        return empty_cloud()
+    }
+    val h = ros2_lib()
+    val n = ffi_call_i64(h, "iris_ros2_msg_get_f64s", m.handle, "data", 0, 0)
+    if n <= 0 {
+        return empty_cloud()
+    }
+    val cell = ffi_out_new(n * 8)
+    val _got = ffi_call_i64(h, "iris_ros2_msg_get_f64s", m.handle, "data", cell, n)
+    val cloud = decode_cloud(cell, n, lay, cfg)
+    val _f = ffi_out_free(cell)
+    return cloud
+}
+
+// ----- clustering -----
+
+pub def cell_key(ix: i64, iy: i64) -> str {
+    return to_str(ix) + "," + to_str(iy)
+}
+
+pub def floor_div(v: f64, size: f64) -> i64 {
+    val q = v / size
+    val t = q to i64
+    return if q < 0.0 && to_f64(t) != q { t - 1 } else { t }
+}
+
+// What the cloud holds: connected grid cells (8-neighbourhood) form
+// clusters. A cluster up to max_object_m across is one object Blob (the
+// centre and extent of its points); a larger one is a structure, returned as
+// one tile per cell with a shared `group`. Clusters below min_points are
+// noise and left out.
+pub def cluster_points(c: &CloudXY, cfg: LidarConfig) -> list<Blob> {
+    val index: map<str, i64> = map()
+    val cxs: list<i64> = list()
+    val cys: list<i64> = list()
+    val counts: list<i64> = list()
+    val sumx: list<f64> = list()
+    val sumy: list<f64> = list()
+    val minx: list<f64> = list()
+    val maxx: list<f64> = list()
+    val miny: list<f64> = list()
+    val maxy: list<f64> = list()
+    val minz: list<f64> = list()
+    val maxz: list<f64> = list()
+    val have_z = list_len(c.zs) == list_len(c.xs)
+    for i in 0..list_len(c.xs) {
+        val x = list_get(c.xs, i)
+        val y = list_get(c.ys, i)
+        val z = if have_z { list_get(c.zs, i) } else { 0.0 }
+        val ix = floor_div(x, cfg.cell_m)
+        val iy = floor_div(y, cfg.cell_m)
+        val key = cell_key(ix, iy)
+        val found = map_get(index, key.clone())
+        if is_none(found) {
+            map_set(index, key, list_len(cxs))
+            list_push(cxs, ix)
+            list_push(cys, iy)
+            list_push(counts, 1)
+            list_push(sumx, x)
+            list_push(sumy, y)
+            list_push(minx, x)
+            list_push(maxx, x)
+            list_push(miny, y)
+            list_push(maxy, y)
+            list_push(minz, z)
+            list_push(maxz, z)
+        } else {
+            val k = unwrap(found)
+            list_set(counts, k, list_get(counts, k) + 1)
+            list_set(sumx, k, list_get(sumx, k) + x)
+            list_set(sumy, k, list_get(sumy, k) + y)
+            if x < list_get(minx, k) { list_set(minx, k, x) }
+            if x > list_get(maxx, k) { list_set(maxx, k, x) }
+            if y < list_get(miny, k) { list_set(miny, k, y) }
+            if y > list_get(maxy, k) { list_set(maxy, k, y) }
+            if z < list_get(minz, k) { list_set(minz, k, z) }
+            if z > list_get(maxz, k) { list_set(maxz, k, z) }
+        }
+    }
+    val ncell = list_len(cxs)
+    val seen: list<bool> = list()
+    for _i in 0..ncell {
+        list_push(seen, false)
+    }
+    val blobs: list<Blob> = list()
+    var groups = 0
+    for start in 0..ncell {
+        if list_get(seen, start) {
+            continue
+        }
+        list_set(seen, start, true)
+        val queue: list<i64> = list(start)
+        var head = 0
+        var pts = 0
+        var sx = 0.0
+        var sy = 0.0
+        var x0 = list_get(minx, start)
+        var x1 = list_get(maxx, start)
+        var y0 = list_get(miny, start)
+        var y1 = list_get(maxy, start)
+        var z0 = list_get(minz, start)
+        var z1 = list_get(maxz, start)
+        while head < list_len(queue) {
+            val k = list_get(queue, head)
+            head = head + 1
+            pts = pts + list_get(counts, k)
+            sx = sx + list_get(sumx, k)
+            sy = sy + list_get(sumy, k)
+            if list_get(minx, k) < x0 { x0 = list_get(minx, k) }
+            if list_get(maxx, k) > x1 { x1 = list_get(maxx, k) }
+            if list_get(miny, k) < y0 { y0 = list_get(miny, k) }
+            if list_get(maxy, k) > y1 { y1 = list_get(maxy, k) }
+            if list_get(minz, k) < z0 { z0 = list_get(minz, k) }
+            if list_get(maxz, k) > z1 { z1 = list_get(maxz, k) }
+            for dx in -1..2 {
+                for dy in -1..2 {
+                    val nb = map_get(index, cell_key(list_get(cxs, k) + dx, list_get(cys, k) + dy))
+                    if is_some(nb) {
+                        val j = unwrap(nb)
+                        if !list_get(seen, j) {
+                            list_set(seen, j, true)
+                            list_push(queue, j)
+                        }
+                    }
+                }
+            }
+        }
+        val w = x1 - x0
+        val h = y1 - y0
+        if pts < cfg.min_points {
+            continue
+        }
+        if w <= cfg.max_object_m && h <= cfg.max_object_m {
+            list_push(blobs, Blob { x: sx / to_f64(pts), y: sy / to_f64(pts), w: w, h: h, points: pts, z_lo: z0, z_hi: z1 })
+        } else {
+            for q in 0..list_len(queue) {
+                val k = list_get(queue, q)
+                val n = list_get(counts, k)
+                list_push(
+                    blobs,
+                    Blob {
+                        x: list_get(sumx, k) / to_f64(n),
+                        y: list_get(sumy, k) / to_f64(n),
+                        w: list_get(maxx, k) - list_get(minx, k),
+                        h: list_get(maxy, k) - list_get(miny, k),
+                        points: n,
+                        structure: true,
+                        group: groups,
+                        z_lo: list_get(minz, k),
+                        z_hi: list_get(maxz, k),
+                    },
+                )
+            }
+            groups = groups + 1
+        }
+    }
+    return blobs
+}
+
+// The free-standing objects among `blobs` (structure tiles left out).
+pub def count_objects(blobs: &list<Blob>) -> i64 {
+    var n = 0
+    for i in 0..list_len(blobs) {
+        if !list_get(blobs, i).structure {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+// How many structures (walls...) `blobs` holds.
+pub def count_structures(blobs: &list<Blob>) -> i64 {
+    var top = -1
+    for i in 0..list_len(blobs) {
+        val g = list_get(blobs, i).group
+        if g > top {
+            top = g
+        }
+    }
+    return top + 1
+}
+
+// ----- tests -----
+
+// A cloud's bytes in a cell, as the bridge would return them: x, y, z as
+// float32 (or float64) at offsets 0, 4, 8 (0, 8, 16), point_step `step`.
+def pack_points(xs: &list<f64>, ys: &list<f64>, zs: &list<f64>, step: i64, kind: i64, big_endian: bool) -> i64 effect ffi, alloc {
+    val n = list_len(xs)
+    val size = if kind == PF_FLOAT64 { 8 } else { 4 }
+    val cell = ffi_out_new(n * step * 8)
+    val scratch = ffi_out_new(8)
+    for p in 0..n {
+        for axis in 0..3 {
+            val v = if axis == 0 { list_get(xs, p) } else if axis == 1 { list_get(ys, p) } else { list_get(zs, p) }
+            val _s = if kind == PF_FLOAT64 { ffi_out_set_f64(scratch, 0, v) } else { ffi_out_set_f32(scratch, 0, v) }
+            for b in 0..size {
+                val dst = p * step + axis * size + if big_endian { size - 1 - b } else { b }
+                val _w = ffi_out_set_f64(cell, dst, to_f64(ffi_out_get_u8(scratch, b)))
+            }
+        }
+    }
+    val _f = ffi_out_free(scratch)
+    return cell
+}
+
+def xyz_layout(n: i64, step: i64, kind: i64, big_endian: bool) -> CloudLayout {
+    val size = if kind == PF_FLOAT64 { 8 } else { 4 }
+    return layout_from_fields(
+        &list("x", "y", "z", "intensity"),
+        &list(0, size, 2 * size, 3 * size),
+        &list(kind, kind, kind, PF_FLOAT32),
+        step,
+        0,
+        n,
+        1,
+        big_endian,
+    )
+}
+
+def test_layout_rules() -> i64 {
+    val ok = xyz_layout(10, 16, PF_FLOAT32, false)
+    assert(ok.ok && ok.x_off == 0 && ok.y_off == 4 && ok.z_off == 8 && ok.row_step == 160)
+    val no_z = layout_from_fields(&list("x", "y"), &list(0, 4), &list(7, 7), 8, 0, 3, 1, false)
+    assert(!no_z.ok)
+    val ints = layout_from_fields(&list("x", "y", "z"), &list(0, 2, 4), &list(3, 3, 3), 6, 0, 3, 1, false)
+    assert(!ints.ok)
+    return 0
+}
+
+def test_decode_float32_and_float64() -> i64 {
+    val xs = list(1.5, -2.25, 3.0, 0.0, 100.0)
+    val ys = list(0.5, 4.0, -1.0, 0.0, 0.0)
+    val zs = list(0.25, 1.0, 5.0, 0.5, 0.5)
+    val cfg = LidarConfig {}
+    for variant in 0..4 {
+        val kind = if variant < 2 { PF_FLOAT32 } else { PF_FLOAT64 }
+        val big = variant % 2 == 1
+        val step = if kind == PF_FLOAT64 { 32 } else { 16 }
+        val cell = pack_points(&xs, &ys, &zs, step, kind, big)
+        val c = decode_cloud(cell, 5 * step, xyz_layout(5, step, kind, big), cfg)
+        val _f = ffi_out_free(cell)
+        // Kept: the first two. Dropped: z = 5 (above the band), the point at
+        // the origin, and the one 100 m away.
+        assert(c.total == 5 && list_len(c.xs) == 2, "variant " + to_str(variant))
+        assert(list_get(c.xs, 0) == 1.5 && list_get(c.ys, 1) == 4.0 && list_get(c.zs, 1) == 1.0)
+        assert(list_get(c.xs, 1) == -2.25)
+    }
+    // A lidar 1 m up: z = -0.8 is 0.2 m above the floor and kept; the floor
+    // itself (z = -1) is not.
+    val up = pack_points(&list(1.0, 2.0), &list(0.0, 0.0), &list(-0.8, -1.0), 16, PF_FLOAT32, false)
+    val c2 = decode_cloud(up, 32, xyz_layout(2, 16, PF_FLOAT32, false), LidarConfig { lidar_height: 1.0 })
+    val _g = ffi_out_free(up)
+    assert(list_len(c2.xs) == 1 && abs(list_get(c2.zs, 0) - 0.2) < 0.00001)
+    return 0
+}
+
+def test_decimation() -> i64 {
+    val xs: list<f64> = list()
+    val ys: list<f64> = list()
+    val zs: list<f64> = list()
+    for i in 0..100 {
+        list_push(xs, 1.0 + to_f64(i) * 0.01)
+        list_push(ys, 1.0)
+        list_push(zs, 0.5)
+    }
+    val cell = pack_points(&xs, &ys, &zs, 12, PF_FLOAT32, false)
+    val c = decode_cloud(cell, 1200, xyz_layout(100, 12, PF_FLOAT32, false), LidarConfig { max_points: 30 })
+    val _f = ffi_out_free(cell)
+    // Every 4th point: 25 of 100.
+    assert(c.total == 100 && list_len(c.xs) == 25, to_str(list_len(c.xs)))
+    assert(abs(list_get(c.xs, 1) - 1.04) < 0.000001)
+    return 0
+}
+
+def test_clusters() -> i64 {
+    // A person-sized cluster at (3, 1), a second at (-2, 4), a 6 m wall at
+    // y = -3, and one stray point.
+    val c = empty_cloud()
+    for i in 0..5 {
+        for j in 0..4 {
+            list_push(c.xs, 2.85 + 0.075 * to_f64(i))
+            list_push(c.ys, 0.85 + 0.1 * to_f64(j))
+            list_push(c.zs, 0.2 + 0.4 * to_f64(j))
+            list_push(c.xs, -2.1 + 0.05 * to_f64(i))
+            list_push(c.ys, 3.9 + 0.05 * to_f64(j))
+            list_push(c.zs, 1.0)
+        }
+    }
+    for i in 0..60 {
+        list_push(c.xs, -3.0 + 0.1 * to_f64(i))
+        list_push(c.ys, -3.0)
+        list_push(c.zs, 1.0)
+    }
+    list_push(c.xs, 8.0)
+    list_push(c.ys, 8.0)
+    list_push(c.zs, 1.0)
+    val blobs = cluster_points(&c, LidarConfig {})
+    // Two objects; the wall as one structure of 24 tiles (x from -3.0 to
+    // 2.9 in 0.25 m cells); the stray point dropped.
+    assert(count_objects(&blobs) == 2, "objects " + to_str(count_objects(&blobs)))
+    assert(count_structures(&blobs) == 1)
+    assert(list_len(blobs) == 26, "blobs " + to_str(list_len(blobs)))
+    var person = -1
+    var wall_points = 0
+    for i in 0..list_len(blobs) {
+        val b = list_get(blobs, i)
+        if b.structure {
+            assert(b.group == 0 && b.y == -3.0 && b.w <= 0.25)
+            wall_points = wall_points + b.points
+        } else if b.x > 0.0 {
+            person = i
+        }
+    }
+    assert(wall_points == 60)
+    val b = list_get(blobs, person)
+    assert(abs(b.x - 3.0) < 0.01 && abs(b.y - 1.0) < 0.01 && b.points == 20)
+    assert(abs(b.w - 0.3) < 0.001 && abs(b.h - 0.3) < 0.001)
+    assert(abs(b.z_lo - 0.2) < 0.0001 && abs(b.z_hi - 1.4) < 0.0001)
+    // A radio estimate just in front of the wall lands on it, at the tile
+    // nearest the estimate, not at the wall's middle.
+    val at = nearest_blob(&blobs, 2.0, -2.6, 1.0)
+    assert(at >= 0 && list_get(blobs, at).structure)
+    assert(abs(list_get(blobs, at).x - 2.0) < 0.2, to_str(list_get(blobs, at).x))
+    assert(floor_div(-0.1, 0.25) == -1 && floor_div(0.3, 0.25) == 1 && floor_div(-0.5, 0.25) == -2)
+    return 0
+}

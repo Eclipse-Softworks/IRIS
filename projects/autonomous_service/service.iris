@@ -39,7 +39,7 @@ def policy_rate_throttle(sensory: i64) -> i64 {
 // Autonomic MAPE-K Controller Step
 def serve_traffic(
     telemetry: ServiceTelemetry,
-    regime: RegimeContext,
+    regime: &RegimeContext,
     action: i64,
     tick: i64
 ) -> ServiceTelemetry {
@@ -181,7 +181,7 @@ def main() -> i64 {
         };
 
         // 2. Serve traffic under active policy
-        telem = serve_traffic(telem, regime, action, tick);
+        telem = serve_traffic(telem, &regime, action, tick);
 
         // 3. Autonomic Governance: If allostatic strain exceeds threshold, hot-swap!
         var swap_event = "   [STEADY-STATE]";
@@ -210,7 +210,7 @@ def main() -> i64 {
             }
         };
 
-        println(f"Tick {tick} | {regime_name} | Gen {telem.active_generation} | Lat {telem.p99_latency_ms}ms | Strain {telem.allostatic_strain} | {swap_event}");
+        println(f"Tick {tick} | {regime.name} | Gen {telem.active_generation} | Lat {telem.p99_latency_ms}ms | Strain {telem.allostatic_strain} | {swap_event}");
     };
 
     println("\n================================================================");

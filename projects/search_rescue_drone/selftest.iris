@@ -1,0 +1,288 @@
+// Asserted checks of the geometry, the area, the prior, the camera, the
+// probability update, the supervisor, both planners, and whole missions.
+// Expected values follow from the constants in search.iris; the arithmetic
+// is in comments.
+
+bring "search.iris"
+
+def near(a: f64, b: f64, tol: f64) -> bool {
+    abs(a - b) <= tol
+}
+
+def count_terrain(area: &Area, want: &Terrain) -> i64 {
+    var n = 0
+    for t in area.terrain {
+        if t == want.clone() {
+            n = n + 1
+        }
+    }
+    n
+}
+
+def check_geometry() -> i64 {
+    assert(cell_of(Pos { x: 0.0, y: 0.0 }) == 0)
+    assert(cell_of(Pos { x: 999.9, y: 699.9 }) == COLS * ROWS - 1)
+    // (60, 30) is column 2, row 1.
+    assert(cell_of(Pos { x: 60.0, y: 30.0 }) == 42)
+    val c = centre(42)
+    assert(c.x == 62.5 && c.y == 37.5)
+    assert(near(dist(Pos { x: 0.0, y: 0.0 }, Pos { x: 30.0, y: 40.0 }), 50.0, 1e-12))
+    // One tick of flying is 50 m.
+    val s = step_towards(Pos { x: 0.0, y: 0.0 }, Pos { x: 300.0, y: 400.0 })
+    assert(near(s.x, 30.0, 1e-12) && near(s.y, 40.0, 1e-12))
+    assert(step_towards(Pos { x: 0.0, y: 0.0 }, Pos { x: 10.0, y: 0.0 }).x == 10.0)
+    return 0
+}
+
+def check_area() -> i64 {
+    for scenario in 0..4 {
+        val a = area_new(scenario, 1)
+        // The no-fly band: columns 30 to 39, rows 0 to 7.
+        assert(is_no_fly(&a.terrain[30]) && is_no_fly(&a.terrain[7 * COLS + 39]))
+        assert(!is_no_fly(&a.terrain[29]) && !is_no_fly(&a.terrain[8 * COLS + 30]))
+        assert(count_terrain(&a, &Terrain.NoFly) == 80)
+        // The trail crosses every column outside the band.
+        assert(count_terrain(&a, &Terrain.Trail) >= 30)
+        // The hiker was last seen on the trail.
+        val seen = a.terrain[cell_of(a.last_seen)]
+        assert(seen == Terrain.Trail)
+    }
+    assert(
+        count_terrain(&area_new(1, 1), &Terrain.Forest)
+            > count_terrain(&area_new(0, 1), &Terrain.Forest),
+    )
+    assert(
+        count_terrain(&area_new(2, 1), &Terrain.Water)
+            > count_terrain(&area_new(0, 1), &Terrain.Water),
+    )
+    val far = area_new(3, 1)
+    assert(far.home.x == 25.0 && far.home.y == 675.0)
+    // The same seed gives the same area.
+    val again = area_new(0, 1)
+    val first = area_new(0, 1)
+    for k in 0..COLS * ROWS {
+        assert(again.terrain[k] == first.terrain[k])
+    }
+    return 0
+}
+
+def check_prior() -> i64 {
+    val a = area_new(2, 1)
+    val p = prior(&a)
+    var total = 0.0
+    var trail = -1
+    var open = -1
+    for k in 0..COLS * ROWS {
+        total = total + p[k]
+        val t = a.terrain[k]
+        if t == Terrain.Water {
+            assert(p[k] == 0.0)
+        }
+        if t == Terrain.Trail && trail < 0 {
+            trail = k
+        }
+        if t == Terrain.Open && open < 0 {
+            open = k
+        }
+    }
+    assert(near(total, 1.0, 1e-9), fixed(total, 12))
+    // Divided by the distance term, a trail cell weighs three times an open one.
+    val g_trail = exp(-pow(dist(centre(trail), a.last_seen), 2.0) / (2.0 * SIGMA * SIGMA))
+    val g_open = exp(-pow(dist(centre(open), a.last_seen), 2.0) / (2.0 * SIGMA * SIGMA))
+    assert(near((p[trail] / g_trail) / (p[open] / g_open), 3.0, 1e-9))
+    // Drawing from the prior never picks a cell it gives nothing.
+    var rng = Rng { state: 5 }
+    for _i in 0..200 {
+        val (k, r) = sample_cell(&p, rng)
+        rng = r
+        assert(p[k] > 0.0)
+    }
+    return 0
+}
+
+def check_camera() -> i64 {
+    // From a cell centre the camera sees that cell and its eight neighbours
+    // (the diagonal ones are 35.4 m away, the next ones 50 m).
+    assert(list_len(footprint(centre(10 * COLS + 10))) == 9)
+    // From the area's corner: (12.5, 12.5) at 17.7 m, (37.5, 12.5) and
+    // (12.5, 37.5) at 39.5 m; (37.5, 37.5) is 53 m away.
+    assert(list_len(footprint(Pos { x: 0.0, y: 0.0 })) == 3)
+    // On a cell edge: 12.5 m to two centres, 28 m to two, 37.5 m to one.
+    assert(list_len(footprint(Pos { x: 25.0, y: 12.5 })) == 5)
+    // One look removes the share of each cell's probability it would have
+    // found the hiker with.
+    var m = mission_new(area_new(0, 1), Planner.Greedy, true, 1)
+    m.hiker = 0
+    m.pos = m.area.last_seen
+    val seen = footprint(m.pos)
+    val before = m.mass.clone()
+    val remaining = m.remaining
+    var removed = 0.0
+    for k in seen {
+        removed = removed + before[k] * m.detect[k]
+    }
+    m = look(m)
+    for k in seen {
+        assert(near(m.mass[k], before[k] * (1.0 - m.detect[k]), 1e-15))
+    }
+    assert(near(m.remaining, remaining - removed, 1e-12) && removed > 0.0)
+    assert(m.looks == 1 && !is_over(&m.phase))
+    return 0
+}
+
+def check_detection() -> i64 {
+    // The hiker is in the drone's own open cell; each look finds them with
+    // probability 0.85. Forty looks with different generators: 34 expected.
+    var found = 0
+    for i in 0..40 {
+        var m = mission_new(area_new(0, 1), Planner.Greedy, true, 1)
+        var k = 0
+        while m.area.terrain[k] != Terrain.Open {
+            k = k + 1
+        }
+        m.hiker = k
+        m.pos = centre(k)
+        m.rng = Rng { state: 1000 + i }
+        m = look(m)
+        when &m.phase {
+            Phase.Found(_) => {
+                found = found + 1
+            },
+            _ => {},
+        }
+    }
+    assert(found >= 28 && found <= 39, to_str(found))
+    // A hiker in the water cannot be there, and one beyond the camera is
+    // never found.
+    var m = mission_new(area_new(0, 1), Planner.Greedy, true, 1)
+    m.hiker = COLS * ROWS - 1
+    m.pos = centre(0)
+    for _i in 0..20 {
+        m = look(m)
+    }
+    assert(!is_over(&m.phase))
+    return 0
+}
+
+def check_supervisor() -> i64 {
+    var m = mission_new(area_new(0, 1), Planner.Greedy, true, 1)
+    // A step into the band is refused, naming the cell.
+    m.pos = centre(8 * COLS + 31)
+    val into = centre(7 * COLS + 31)
+    val refused = when supervise(&m, into) {
+        err(why) => why,
+        ok(_) => Override.LowBattery(-1.0),
+    }
+    when refused {
+        Override.NoFly(cell) => assert(cell == 7 * COLS + 31),
+        _ => assert(false, "a step into the no-fly band was allowed"),
+    }
+    // 10% charge, 900 m from base: 18 ticks home need 5.4% plus the 8%
+    // reserve, more than the 9.7% left after the step.
+    m.pos = Pos { x: 900.0, y: 600.0 }
+    m.battery = 10.0
+    val stranded = when supervise(&m, Pos { x: 950.0, y: 600.0 }) {
+        err(why) => why,
+        ok(_) => Override.NoFly(-1),
+    }
+    when stranded {
+        Override.LowBattery(charge) => assert(charge == 10.0),
+        _ => assert(false, "a step that strands the drone was allowed"),
+    }
+    // With a full charge the same step is fine.
+    m.battery = 100.0
+    assert(is_ok(supervise(&m, Pos { x: 950.0, y: 600.0 })))
+    return 0
+}
+
+def check_planners() -> i64 {
+    val a = area_new(0, 1)
+    // Lawnmower: 13 strips (columns 1, 4, ..., 37), two waypoints each,
+    // none in the band; the strips under the band start at row 8.
+    val lawn = lawn_waypoints(&a)
+    assert(list_len(lawn) == 26)
+    for p in lawn {
+        assert(!is_no_fly(&a.terrain[cell_of(p)]))
+    }
+    assert(lawn[0].y == 12.5 && lawn[1].y == 687.5)
+    // Strip 10 is column 31, under the band, flown north first.
+    assert(lawn[20].x == 787.5 && lawn[20].y == 212.5)
+    // Greedy: with all the probability in one cell, the target is that cell
+    // or a neighbour, whose look would cover it.
+    var m = mission_new(a, Planner.Greedy, true, 1)
+    for k in 0..COLS * ROWS {
+        list_set(m.mass, k, 0.0)
+    }
+    val goal = 20 * COLS + 25
+    list_set(m.mass, goal, 1.0)
+    val t = cell_of(greedy_target(&m))
+    assert(abs(t % COLS - goal % COLS) <= 1 && abs(t / COLS - goal / COLS) <= 1, to_str(t))
+    // It never picks a cell in the band, however much is there.
+    list_set(m.mass, goal, 0.0)
+    list_set(m.mass, 3 * COLS + 35, 1.0)
+    assert(!is_no_fly(&m.area.terrain[cell_of(greedy_target(&m))]))
+    return 0
+}
+
+def check_missions() -> i64 {
+    // The same seed flies the same mission.
+    val a = mission_run(mission_new(area_new(1, 1), Planner.Greedy, true, 3))
+    val b = mission_run(mission_new(area_new(1, 1), Planner.Greedy, true, 3))
+    assert(a.tick == b.tick && a.remaining == b.remaining && a.pos.x == b.pos.x)
+    assert(list_len(a.history.ticks) == a.tick + 1 && list_len(a.path_x) == a.tick + 1)
+    var lost_seed = -1
+    for seed in 1..41 {
+        val sup = mission_run(mission_new(area_new(0, 1), Planner.Greedy, true, seed))
+        val free = mission_run(mission_new(area_new(0, 1), Planner.Greedy, false, seed))
+        when &sup.phase {
+            Phase.Found(_) => {
+                // The hiker is in view of where the drone found them.
+                assert(list_contains(footprint(sup.pos), sup.hiker))
+            },
+            Phase.Landed(_) => {
+                // The supervisor brought the drone back with its reserve.
+                assert(sup.battery >= RESERVE - FLY_DRAIN, fixed(sup.battery, 2))
+                assert(dist(sup.pos, sup.area.home) < 1.0 && sup.low_battery_overrides == 1)
+            },
+            _ => assert(false, "seed " + to_str(seed) + ": " + outcome_text(&sup)),
+        }
+        // Without the supervisor a failed search loses the drone; it also
+        // flies over the band.
+        when &free.phase {
+            Phase.Lost(_) => {
+                assert(free.battery == 0.0 && dist(free.pos, free.area.home) > 1.0)
+                lost_seed = seed
+            },
+            Phase.Found(_) => {},
+            _ => assert(false, "unsupervised seed " + to_str(seed) + ": " + outcome_text(&free)),
+        }
+        assert(sup.no_fly_ticks == 0)
+    }
+    assert(lost_seed > 0)
+    val lost = mission_run(mission_new(area_new(0, 1), Planner.Greedy, false, lost_seed))
+    val landed = mission_run(mission_new(area_new(0, 1), Planner.Greedy, true, lost_seed))
+    println(
+        "seed "
+            + to_str(lost_seed)
+            + ": with the supervisor "
+            + outcome_text(&landed)
+            + "; without it "
+            + outcome_text(&lost),
+    )
+    return 0
+}
+
+def main() -> i64 {
+    assert(check_geometry() == 0)
+    assert(check_area() == 0)
+    assert(check_prior() == 0)
+    assert(check_camera() == 0)
+    assert(check_detection() == 0)
+    assert(check_supervisor() == 0)
+    assert(check_planners() == 0)
+    assert(check_missions() == 0)
+    println(
+        "search and rescue: geometry, area, prior, camera, supervisor, planners and missions checked",
+    )
+    return 0
+}

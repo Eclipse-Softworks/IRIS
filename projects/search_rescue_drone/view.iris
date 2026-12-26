@@ -1,0 +1,1117 @@
+// The search console: application state, the std.ui_studio view, the map
+// canvas, and event handling. `main.iris` runs the frame loop.
+
+pub bring std.ui_studio
+pub bring "search.iris"
+
+/// Every scenario's ground is laid out from this seed, so the map of a
+/// scenario never changes; the app's seed places the hiker.
+pub const AREA_SEED: i64 = 1
+
+/// Ticks in one minute of flight.
+pub const TICKS_PER_MIN: i64 = 12
+
+/// How many of the latest log lines the sidebar shows.
+pub const LOG_SHOWN: i64 = 8
+
+/// The pages of the main panel.
+pub choice Page { Map, Search, Trials }
+
+/// The three drones the Trials page compares.
+pub choice Drone {
+    Greedy,
+    Lawnmower,
+    /// The greedy planner with its supervisor switched off.
+    Unsupervised,
+}
+
+pub def drones() -> list<Drone> {
+    list(Drone.Greedy, Drone.Lawnmower, Drone.Unsupervised)
+}
+
+pub def drone_index(d: &Drone) -> i64 {
+    when d {
+        Drone.Greedy => 0,
+        Drone.Lawnmower => 1,
+        Drone.Unsupervised => 2,
+    }
+}
+
+pub def drone_name(d: &Drone) -> str {
+    when d {
+        Drone.Greedy => "Greedy, supervised",
+        Drone.Lawnmower => "Lawnmower, supervised",
+        Drone.Unsupervised => "Greedy, no supervisor",
+    }
+}
+
+def drone_planner(d: &Drone) -> Planner {
+    when d {
+        Drone.Lawnmower => Planner.Lawnmower,
+        _ => Planner.Greedy,
+    }
+}
+
+def drone_supervised(d: &Drone) -> bool {
+    when d {
+        Drone.Unsupervised => false,
+        _ => true,
+    }
+}
+
+/// How one search on the Trials page ended.
+pub record Trial {
+    seed: i64,
+    drone: Drone,
+    ended: Phase,
+    battery: f64,
+    no_fly_ticks: i64,
+}
+
+/// The tick a search found the hiker, or -1 if it did not.
+pub def found_tick(p: &Phase) -> i64 {
+    when p {
+        Phase.Found(t) => t,
+        _ => -1,
+    }
+}
+
+pub def was_lost(p: &Phase) -> bool {
+    when p {
+        Phase.Lost(_) => true,
+        _ => false,
+    }
+}
+
+/// The tick a search ended, or -1 while it goes on.
+def ended_tick(p: &Phase) -> i64 {
+    when p {
+        Phase.Found(t) => t,
+        Phase.Landed(t) => t,
+        Phase.Lost(t) => t,
+        _ => -1,
+    }
+}
+
+pub def phase_name(p: &Phase) -> str {
+    when p {
+        Phase.Searching => "Searching",
+        Phase.Returning => "Returning",
+        Phase.Found(_) => "Found",
+        Phase.Landed(_) => "Landed, not found",
+        Phase.Lost(_) => "Drone lost",
+    }
+}
+
+def phase_tone(p: &Phase) -> UiTone {
+    when p {
+        Phase.Searching => UiTone.Primary,
+        Phase.Returning => UiTone.Warning,
+        Phase.Found(_) => UiTone.Success,
+        Phase.Landed(_) => UiTone.Neutral,
+        Phase.Lost(_) => UiTone.Danger,
+    }
+}
+
+/// Search the scenario's area once per seed, from 1 to `seeds`, with each
+/// of the three drones.
+pub def run_trials(scenario: i64, seeds: i64) -> list<Trial> {
+    val out: list<Trial> = list()
+    for seed in 1..seeds + 1 {
+        for d in drones() {
+            val m = mission_run(
+                mission_new(
+                    area_new(scenario, AREA_SEED),
+                    drone_planner(&d),
+                    drone_supervised(&d),
+                    seed,
+                ),
+            )
+            list_push(
+                out,
+                Trial {
+                    seed: seed,
+                    drone: d,
+                    ended: m.phase.clone(),
+                    battery: m.battery,
+                    no_fly_ticks: m.no_fly_ticks,
+                },
+            )
+        }
+    }
+    out
+}
+
+/// How many of drone `d`'s searches found the hiker within `minutes`.
+pub def found_within(trials: &list<Trial>, d: i64, minutes: i64) -> i64 {
+    var n = 0
+    for t in trials {
+        val tick = found_tick(&t.ended)
+        if drone_index(&t.drone) == d && tick >= 0 && tick <= minutes * TICKS_PER_MIN {
+            n = n + 1
+        }
+    }
+    n
+}
+
+/// How many of drone `d`'s searches found the hiker at all.
+pub def found_count(trials: &list<Trial>, d: i64) -> i64 {
+    var n = 0
+    for t in trials {
+        if drone_index(&t.drone) == d && found_tick(&t.ended) >= 0 {
+            n = n + 1
+        }
+    }
+    n
+}
+
+pub def lost_count(trials: &list<Trial>, d: i64) -> i64 {
+    var n = 0
+    for t in trials {
+        if drone_index(&t.drone) == d && was_lost(&t.ended) {
+            n = n + 1
+        }
+    }
+    n
+}
+
+/// The median minutes drone `d` took to find the hiker, over the searches
+/// that found; 0 when none did.
+pub def median_minutes(trials: &list<Trial>, d: i64) -> f64 {
+    val ticks: list<i64> = list()
+    for t in trials {
+        val tick = found_tick(&t.ended)
+        if drone_index(&t.drone) == d && tick >= 0 {
+            list_push(ticks, tick)
+        }
+    }
+    val xs = list_sorted(ticks)
+    val n = list_len(xs)
+    if n == 0 {
+        return 0.0
+    }
+    val mid = if n % 2 == 1 { to_f64(xs[n / 2]) } else { to_f64(xs[n / 2 - 1] + xs[n / 2]) / 2.0 }
+    mid * DT / 60.0
+}
+
+/// "10 seeds: found 9, 8 and 9; drones lost 0, 0 and 1".
+pub def trials_summary(trials: &list<Trial>) -> str {
+    val seeds = list_len(trials) / 3
+    var found = ""
+    var lost = ""
+    for d in 0..3 {
+        val sep = if d == 0 {
+            ""
+        } else if d == 1 {
+            ", "
+        } else {
+            " and "
+        }
+        found = found + sep + to_str(found_count(trials, d))
+        lost = lost + sep + to_str(lost_count(trials, d))
+    }
+    val unit = if seeds == 1 { " seed" } else { " seeds" }
+    to_str(seeds) + unit + ": found " + found + "; drones lost " + lost
+}
+
+/// Everything the window shows and the user has chosen.
+pub record App {
+    scenario: i64 = 0,
+    /// Places the hiker and decides what the camera sees.
+    seed: i64 = 1,
+    planner: Planner = Planner.Greedy,
+    supervised: bool = true,
+    /// Draw the hiker before the drone finds them.
+    show_hiker: bool = false,
+    mission: Mission,
+    running: bool = false,
+    /// Frames per tick while running.
+    pace: i64 = 4,
+    frame: i64 = 0,
+    page: Page = Page.Map,
+    light: bool = false,
+    about: bool = false,
+    trial_seeds: i64 = 10,
+    trials: list<Trial> = list(),
+    trials_view: UiViewport = UiViewport { rows: 12 },
+    toast_title: str = "",
+    toast: str = "",
+}
+
+/// A mission with the app's scenario, seed, planner and supervisor switch.
+pub def mission_for(app: &App) -> Mission {
+    mission_new(area_new(app.scenario, AREA_SEED), app.planner.clone(), app.supervised, app.seed)
+}
+
+/// The console as it opens: the first scenario, seed 1, greedy and supervised.
+pub def app_new() -> App {
+    App { mission: mission_new(area_new(0, AREA_SEED), Planner.Greedy, true, 1) }
+}
+
+/// The drone back at base, ready to take off.
+pub def reset(app: App) -> App {
+    var a = app
+    a.mission = mission_for(&a)
+    a.running = false
+    a.frame = 0
+    a.toast = ""
+    a
+}
+
+pub def mission_done(m: &Mission) -> bool {
+    is_over(&m.phase) || m.tick >= MAX_TICKS
+}
+
+/// Fly `n` ticks, stopping when the search ends.
+pub def step_ticks(app: App, n: i64) -> App {
+    var a = app
+    val was_done = mission_done(&a.mission)
+    for _i in 0..n {
+        if mission_done(&a.mission) {
+            break
+        }
+        a.mission = mission_step(a.mission)
+    }
+    if mission_done(&a.mission) {
+        a.running = false
+        if !was_done {
+            a.toast_title = "Search over"
+            a.toast = outcome_text(&a.mission)
+        }
+    }
+    a
+}
+
+/// One frame: while running, a tick every `pace` frames.
+pub def app_tick(app: App) -> App {
+    if !app.running {
+        return app
+    }
+    var a = app
+    a.frame = a.frame + 1
+    if a.frame < a.pace {
+        return a
+    }
+    a.frame = 0
+    step_ticks(a, 1)
+}
+
+/// "12:35", minutes and seconds of flight.
+pub def clock(tick: i64) -> str {
+    val secs = floor(to_f64(tick) * DT) to i64
+    val s = secs % 60
+    to_str(secs / 60) + ":" + (if s < 10 { "0" } else { "" }) + to_str(s)
+}
+
+def percent(x: f64) -> str {
+    fixed(100.0 * x, 0) + "%"
+}
+
+def page_index(p: &Page) -> i64 {
+    when p {
+        Page.Map => 0,
+        Page.Search => 1,
+        Page.Trials => 2,
+    }
+}
+
+pub def page_of(i: i64) -> Page {
+    when i {
+        1 => Page.Search,
+        2 => Page.Trials,
+        _ => Page.Map,
+    }
+}
+
+def planner_index(p: &Planner) -> i64 {
+    when p {
+        Planner.Greedy => 0,
+        Planner.Lawnmower => 1,
+    }
+}
+
+// ------------------------------------------------------------------ view --
+
+def tool(t: UiTree, key: &str, label: &str, icon: UiIcon, tone: UiTone) -> i64 effect alloc {
+    ui_action_button(
+        &mut t,
+        key,
+        UiButtonSpec {
+            label: label.clone(),
+            action: key.clone(),
+            size: UiButtonSize.Compact,
+            icon: icon,
+            content: UiButtonContent.Leading,
+            variant: UiButtonVariant.Soft,
+            tone: tone,
+        },
+    )
+}
+
+def header(t: UiTree, app: &App) -> i64 effect alloc {
+    val m = &app.mission
+    ui_row(
+        &mut t,
+        "header",
+        UiStyle { gap: 10.0, padding: 4.0 },
+        list(
+            ui_icon(&mut t, "brand", UiIcon.Navigation, 26.0, UiTone.Accent),
+            ui_label(
+                &mut t,
+                "title",
+                "Search and Rescue Drone",
+                UiStyle { font_size: 21.0, bold: true, fg: t.theme.fg },
+            ),
+            ui_badge(&mut t, "clock_badge", clock(m.tick), UiTone.Primary),
+            ui_badge(&mut t, "phase_badge", phase_name(&m.phase), phase_tone(&m.phase)),
+            ui_badge(
+                &mut t,
+                "supervisor_badge",
+                if app.supervised { "Supervised" } else { "No supervisor" },
+                if app.supervised { UiTone.Success } else { UiTone.Danger },
+            ),
+            ui_spacer(&mut t, 1.0, 8.0, 0.0),
+            tool(
+                &mut t,
+                "theme",
+                if app.light { "Midnight" } else { "Daylight" },
+                if app.light { UiIcon.Moon } else { UiIcon.Sun },
+                UiTone.Neutral,
+            ),
+            tool(&mut t, "about", "About", UiIcon.Info, UiTone.Neutral),
+        ),
+    )
+}
+
+def toolbar(t: UiTree, app: &App) -> i64 effect alloc {
+    val muted = UiStyle { fg: t.theme.fg_muted, font_size: 12.0 }
+    ui_toolbar(
+        &mut t,
+        "tools",
+        list(
+            tool(
+                &mut t,
+                "run",
+                if app.running { "Pause" } else { "Fly" },
+                if app.running { UiIcon.Pause } else { UiIcon.Play },
+                UiTone.Success,
+            ),
+            tool(&mut t, "step", "1 tick", UiIcon.SkipForward, UiTone.Primary),
+            tool(&mut t, "minute", "1 min", UiIcon.Clock, UiTone.Primary),
+            tool(&mut t, "reset", "Reset", UiIcon.RotateCcw, UiTone.Neutral),
+            ui_spacer(&mut t, 1.0, 8.0, 0.0),
+            ui_label(&mut t, "seed_lbl", "Seed", muted),
+            ui_stepper(&mut t, "seed", to_f64(app.seed), 1.0, 99.0, 1.0, "seed"),
+            ui_label(&mut t, "pace_lbl", "Frames per tick", muted),
+            ui_stepper(&mut t, "pace", to_f64(app.pace), 1.0, 30.0, 1.0, "pace"),
+        ),
+    )
+}
+
+def sidebar(t: UiTree, app: &App) -> i64 effect alloc {
+    val m = &app.mission
+    val muted = UiStyle { fg: t.theme.fg_muted, font_size: 12.0 }
+    val items: list<i64> = list()
+    list_push(items, ui_label(&mut t, "scen_cap", "Scenarios", muted))
+    val names = scenario_names()
+    val icons = list(UiIcon.Route, UiIcon.Layers, UiIcon.Globe, UiIcon.Compass)
+    for i in 0..list_len(names) {
+        list_push(
+            items,
+            ui_nav_item(
+                &mut t,
+                "scenario_" + to_str(i),
+                icons[i],
+                names[i],
+                i == app.scenario,
+                "",
+                "scenario." + to_str(i),
+            ),
+        )
+    }
+    list_push(items, ui_divider(&mut t, "Drone"))
+    list_push(
+        items,
+        ui_tabs(
+            &mut t,
+            "planner",
+            list("Greedy", "Lawnmower"),
+            planner_index(&app.planner),
+            UiTone.Primary,
+            "planner",
+        ),
+    )
+    list_push(items, ui_toggle(&mut t, "supervised", "Supervisor", app.supervised, UiTone.Success))
+    list_push(
+        items,
+        ui_toggle(&mut t, "show_hiker", "Show the hiker", app.show_hiker, UiTone.Danger),
+    )
+    list_push(items, ui_divider(&mut t, "This search"))
+    list_push(items, ui_label(&mut t, "outcome", outcome_text(m), muted))
+    list_push(
+        items,
+        ui_label(
+            &mut t,
+            "looks",
+            to_str(m.looks) + " looks, " + fixed(m.battery, 1) + "% charge left",
+            muted,
+        ),
+    )
+    list_push(
+        items,
+        ui_label(
+            &mut t,
+            "overrides",
+            "Supervisor: "
+                + to_str(m.low_battery_overrides)
+                + " low-battery and "
+                + to_str(m.no_fly_overrides)
+                + " no-fly refusals",
+            muted,
+        ),
+    )
+    list_push(
+        items,
+        ui_label(
+            &mut t,
+            "no_fly_ticks",
+            to_str(m.no_fly_ticks) + " ticks over the no-fly band",
+            muted,
+        ),
+    )
+    list_push(items, ui_divider(&mut t, "Log"))
+    val n = list_len(m.log)
+    if n == 0 {
+        list_push(items, ui_label(&mut t, "log_empty", "Nothing yet.", muted))
+    }
+    for i in max(0, n - LOG_SHOWN)..n {
+        list_push(items, ui_label(&mut t, "log_" + to_str(i), m.log[i], muted))
+    }
+    ui_card(
+        &mut t,
+        "sidebar",
+        UiStyle { padding: 12.0, gap: 8.0, scrollable: true, overflow_clip: true },
+        items,
+    )
+}
+
+def stat_row(t: UiTree, app: &App) -> i64 effect alloc {
+    val m = &app.mission
+    val away = dist(m.pos, m.area.home)
+    val home_minutes = ticks_home(&m.area, m.pos) * DT / 60.0
+    val share = no_fly_share(m)
+    ui_grid(
+        &mut t,
+        "stats",
+        4,
+        10.0,
+        list(
+            ui_stat_card(
+                &mut t,
+                "s_time",
+                StatSpec {
+                    title: "Flight time",
+                    value: clock(m.tick),
+                    delta: "tick " + to_str(m.tick),
+                    positive: true,
+                    icon: UiIcon.Clock,
+                    tone: UiTone.Primary,
+                },
+            ),
+            ui_stat_card(
+                &mut t,
+                "s_away",
+                StatSpec {
+                    title: "From base",
+                    value: fixed(away, 0) + " m",
+                    delta: fixed(home_minutes, 1) + " min to fly home",
+                    positive: m.battery > ticks_home(&m.area, m.pos) * FLY_DRAIN + RESERVE,
+                    icon: UiIcon.Home,
+                    tone: UiTone.Accent,
+                },
+            ),
+            ui_stat_card(
+                &mut t,
+                "s_found",
+                StatSpec {
+                    title: "Chance found by now",
+                    value: percent(1.0 - m.remaining),
+                    delta: "if the prior is right",
+                    positive: true,
+                    icon: UiIcon.Search,
+                    tone: UiTone.Success,
+                },
+            ),
+            ui_stat_card(
+                &mut t,
+                "s_reach",
+                StatSpec {
+                    title: "Out of reach",
+                    value: percent(share),
+                    delta: "of what is left is in the no-fly band",
+                    positive: share < 0.1,
+                    icon: UiIcon.Shield,
+                    tone: UiTone.Warning,
+                },
+            ),
+        ),
+    )
+}
+
+def map_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val m = &app.mission
+    val need = ticks_home(&m.area, m.pos) * FLY_DRAIN + RESERVE
+    val canvas = ui_card(
+        &mut t,
+        "map",
+        UiStyle {
+            min_h: 320.0,
+            flex: 1.0,
+            radius: 12.0,
+            border_width: 1.0,
+            border: t.theme.border,
+        },
+        list(),
+    )
+    ui_col(
+        &mut t,
+        "page_map",
+        UiStyle { gap: 10.0, flex: 1.0 },
+        list(
+            stat_row(&mut t, app),
+            canvas,
+            ui_progress_bar(
+                &mut t,
+                "battery",
+                "Battery " + fixed(m.battery, 1) + "%, flying home needs " + fixed(need, 1) + "%",
+                m.battery,
+                100.0,
+                if m.battery < need + 5.0 { UiTone.Danger } else { UiTone.Success },
+            ),
+        ),
+    )
+}
+
+def series(
+    t: UiTree,
+    key: &str,
+    label: &str,
+    ys: &list<f64>,
+    xs: &list<f64>,
+    tone: UiTone,
+) -> i64 effect alloc {
+    ui_line_chart(
+        &mut t,
+        key,
+        ChartSeries {
+            label: label.clone(),
+            xs: xs.clone(),
+            ys: ys.clone(),
+            tone: tone,
+            fill: false,
+        },
+        UiStyle { min_h: 150.0, flex: 1.0 },
+    )
+}
+
+def search_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val h = &app.mission.history
+    val minutes: list<f64> = list()
+    for tick in h.ticks {
+        list_push(minutes, tick * DT / 60.0)
+    }
+    ui_grid(
+        &mut t,
+        "page_search",
+        2,
+        10.0,
+        list(
+            series(
+                &mut t,
+                "chart_found",
+                "Chance the search has found the hiker, by minute",
+                &h.found_chance,
+                &minutes,
+                UiTone.Success,
+            ),
+            series(&mut t, "chart_battery", "Battery, %", &h.battery, &minutes, UiTone.Warning),
+            series(
+                &mut t,
+                "chart_entropy",
+                "Spread of the probability map, bits",
+                &h.entropy,
+                &minutes,
+                UiTone.Accent,
+            ),
+            series(
+                &mut t,
+                "chart_no_fly",
+                "Share of what is left inside the no-fly band",
+                &h.no_fly_share,
+                &minutes,
+                UiTone.Danger,
+            ),
+        ),
+    )
+}
+
+def trials_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val no_actions: list<i64> = list()
+    val muted = UiStyle { fg: t.theme.fg_muted, font_size: 12.0 }
+    val controls = ui_row(
+        &mut t,
+        "trial_controls",
+        UiStyle { gap: 10.0 },
+        list(
+            tool(&mut t, "trials.run", "Run trials", UiIcon.Play, UiTone.Success),
+            ui_label(&mut t, "trial_seeds_lbl", "Seeds", muted),
+            ui_stepper(
+                &mut t,
+                "trial_seeds",
+                to_f64(app.trial_seeds),
+                1.0,
+                40.0,
+                1.0,
+                "trial_seeds",
+            ),
+            ui_label(
+                &mut t,
+                "trial_note",
+                "Each seed hides the hiker once; all three drones search for them.",
+                muted,
+            ),
+        ),
+    )
+    val trials = &app.trials
+    val n = list_len(trials)
+    if n == 0 {
+        val banner = ui_banner(
+            &mut t,
+            "no_trials",
+            "No trials yet: press Run trials to search this scenario with each drone.",
+            UiTone.Primary,
+            &no_actions,
+        )
+        return ui_col(
+            &mut t,
+            "page_trials",
+            UiStyle { gap: 10.0, flex: 1.0 },
+            list(controls, banner),
+        )
+    }
+    val labels = list("Greedy", "Lawnmower", "No supervisor")
+    val within: list<f64> = list()
+    val lost: list<f64> = list()
+    val median: list<f64> = list()
+    for d in 0..3 {
+        list_push(within, to_f64(found_within(trials, d, 10)))
+        list_push(lost, to_f64(lost_count(trials, d)))
+        list_push(median, median_minutes(trials, d))
+    }
+    val charts = ui_grid(
+        &mut t,
+        "trial_charts",
+        3,
+        10.0,
+        list(
+            ui_bar_chart(
+                &mut t,
+                "chart_within",
+                BarChartSpec {
+                    title: "Found within 10 min",
+                    labels: labels.clone(),
+                    values: within,
+                    tone: UiTone.Success,
+                },
+            ),
+            ui_bar_chart(
+                &mut t,
+                "chart_median",
+                BarChartSpec {
+                    title: "Median minutes to find",
+                    labels: labels.clone(),
+                    values: median,
+                    tone: UiTone.Primary,
+                },
+            ),
+            ui_bar_chart(
+                &mut t,
+                "chart_lost",
+                BarChartSpec {
+                    title: "Drones lost",
+                    labels: labels,
+                    values: lost,
+                    tone: UiTone.Danger,
+                },
+            ),
+        ),
+    )
+    val view = ui_viewport(app.trials_view, n)
+    val rows: list<list<str>> = list()
+    for i in view.first..min(n, view.first + view.rows) {
+        val tr = &trials[i]
+        val end = ended_tick(&tr.ended)
+        list_push(
+            rows,
+            list(
+                to_str(tr.seed),
+                drone_name(&tr.drone),
+                phase_name(&tr.ended),
+                if end >= 0 { clock(end) } else { "" },
+                fixed(tr.battery, 1) + "%",
+                to_str(tr.no_fly_ticks),
+            ),
+        )
+    }
+    val first = view.first
+    val table = ui_data_grid(
+        &mut t,
+        "trials",
+        &UiGridModel {
+            columns: list("Seed", "Drone", "Ended", "At", "Charge left", "Ticks over band"),
+            total: n,
+            view: view,
+        },
+        |i: i64| rows[i - first].clone(),
+    )
+    ui_col(
+        &mut t,
+        "page_trials",
+        UiStyle { gap: 10.0, flex: 1.0, scrollable: true, overflow_clip: true },
+        list(
+            controls,
+            charts,
+            ui_label(
+                &mut t,
+                "trials_cap",
+                trials_summary(trials),
+                UiStyle { font_size: 13.0, bold: true, fg: t.theme.fg },
+            ),
+            table,
+        ),
+    )
+}
+
+/// The whole window.
+pub def app_view(t: UiTree, app: &App) -> i64 effect alloc {
+    val page = when &app.page {
+        Page.Map => map_page(&mut t, app),
+        Page.Search => search_page(&mut t, app),
+        Page.Trials => trials_page(&mut t, app),
+    }
+    val tabs = ui_tabs(
+        &mut t,
+        "pages",
+        list("Map", "Search", "Trials"),
+        page_index(&app.page),
+        UiTone.Accent,
+        "pages",
+    )
+    val main = ui_col(&mut t, "main", UiStyle { gap: 10.0, flex: 1.0 }, list(tabs, page))
+    val body = ui_split_pane(&mut t, "split", 0.25, sidebar(&mut t, app), main)
+    val about = ui_modal(
+        &mut t,
+        "about_modal",
+        "About the search",
+        app.about,
+        "about.close",
+        list(
+            ui_label(
+                &mut t,
+                "about_1",
+                "A hiker is missing. The map's warm cells are where they are likely",
+                UiStyle {},
+            ),
+            ui_label(
+                &mut t,
+                "about_2",
+                "to be: near where they were last seen, most likely on the trail.",
+                UiStyle {},
+            ),
+            ui_label(
+                &mut t,
+                "about_3",
+                "Each look that misses cools the cells it saw. The greedy planner flies",
+                UiStyle {},
+            ),
+            ui_label(
+                &mut t,
+                "about_4",
+                "to the warmest reachable cells; the lawnmower sweeps strips. The",
+                UiStyle {},
+            ),
+            ui_label(
+                &mut t,
+                "about_5",
+                "supervisor refuses steps into the no-fly band and turns the drone",
+                UiStyle {},
+            ),
+            ui_label(
+                &mut t,
+                "about_6",
+                "home while it still has the charge to get there. All simulated.",
+                UiStyle {},
+            ),
+            tool(&mut t, "about.close", "Close", UiIcon.Check, UiTone.Accent),
+        ),
+    )
+    ui_col(
+        &mut t,
+        "root",
+        UiStyle { padding: 14.0, gap: 10.0, flex: 1.0 },
+        list(header(&mut t, app), toolbar(&mut t, app), body, about),
+    )
+}
+
+// ---------------------------------------------------------------- canvas --
+
+def mix(a: i64, b: i64, f: f64) -> i64 {
+    a + floor((to_f64(b - a)) * f + 0.5) to i64
+}
+
+def terrain_color(t: &Terrain, light: bool) -> UiColor {
+    when t {
+        Terrain.Open => if light { rgba(208, 218, 186, 255) } else { rgba(44, 56, 44, 255) },
+        Terrain.Trail => if light { rgba(178, 142, 98, 255) } else { rgba(150, 118, 78, 255) },
+        Terrain.Forest => if light { rgba(98, 150, 102, 255) } else { rgba(22, 76, 46, 255) },
+        Terrain.Water => if light { rgba(122, 172, 226, 255) } else { rgba(32, 72, 132, 255) },
+        Terrain.NoFly => if light { rgba(228, 172, 172, 255) } else { rgba(92, 34, 46, 255) },
+    }
+}
+
+/// The smallest box, in metres, around the no-fly cells.
+def no_fly_box(area: &Area) -> UiRect {
+    var c0 = COLS
+    var r0 = ROWS
+    var c1 = -1
+    var r1 = -1
+    for k in 0..COLS * ROWS {
+        if is_no_fly(&area.terrain[k]) {
+            c0 = min(c0, k % COLS)
+            c1 = max(c1, k % COLS)
+            r0 = min(r0, k / COLS)
+            r1 = max(r1, k / COLS)
+        }
+    }
+    UiRect {
+        x: to_f64(c0) * CELL,
+        y: to_f64(r0) * CELL,
+        w: to_f64(c1 - c0 + 1) * CELL,
+        h: to_f64(r1 - r0 + 1) * CELL,
+    }
+}
+
+/// The area from above. Each cell is its terrain's colour, warmed in
+/// proportion to the square root of its share of the remaining probability,
+/// relative to the warmest cell. Over it: the no-fly band's outline and
+/// name, the path flown, a dashed line to the planner's waypoint while
+/// searching, the camera's footprint, where the hiker was last seen, the
+/// base, the hiker (once found, or with "Show the hiker"), and the drone.
+pub def paint_map(buf: DrawBuffer, r: UiRect, app: &App) -> DrawBuffer effect ffi, alloc {
+    if r.w < 160.0 || r.h < 120.0 || app.about {
+        return buf
+    }
+    val on_map = when &app.page {
+        Page.Map => true,
+        _ => false,
+    }
+    if !on_map {
+        return buf
+    }
+    val m = &app.mission
+    val scale = min((r.w - 24.0) / WIDTH, (r.h - 24.0) / HEIGHT)
+    val ox = r.x + (r.w - WIDTH * scale) / 2.0
+    val oy = r.y + (r.h - HEIGHT * scale) / 2.0
+    var b = draw_cmd_push_clip(buf, r)
+    var top = 0.0
+    for k in 0..COLS * ROWS {
+        top = max(top, m.mass[k])
+    }
+    val heat = rgba(251, 146, 60, 255)
+    for k in 0..COLS * ROWS {
+        val base = terrain_color(&m.area.terrain[k], app.light)
+        val f = if top > 0.0 { 0.9 * sqrt(m.mass[k] / top) } else { 0.0 }
+        val px = ox + to_f64(k % COLS) * CELL * scale
+        val py = oy + to_f64(k / COLS) * CELL * scale
+        b = draw_cmd_round_rect(
+            b,
+            UiRect { x: px, y: py, w: CELL * scale, h: CELL * scale },
+            0.0,
+            UiStyle {
+                bg: rgba(
+                    mix(base.r, heat.r, f),
+                    mix(base.g, heat.g, f),
+                    mix(base.b, heat.b, f),
+                    255,
+                ),
+            },
+        )
+    }
+    val ink = if app.light { rgba(15, 23, 42, 255) } else { rgba(241, 245, 249, 255) }
+    val danger = rgba(239, 68, 68, 255)
+    val band = no_fly_box(&m.area)
+    b = draw_cmd_round_rect(
+        b,
+        UiRect {
+            x: ox + band.x * scale,
+            y: oy + band.y * scale,
+            w: band.w * scale,
+            h: band.h * scale,
+        },
+        0.0,
+        UiStyle { border: danger, border_width: 2.0 },
+    )
+    val band_name = "NO-FLY: CLIFFS"
+    b = draw_cmd_text(
+        b,
+        UiRect {
+            x: ox + band.x * scale + 8.0,
+            y: oy + band.y * scale + 6.0,
+            w: band.w * scale - 16.0,
+            h: 18.0,
+        },
+        &band_name,
+        UiStyle { fg: danger, font_size: 12.0, bold: true },
+    )
+    if list_len(m.path_x) >= 2 {
+        val xs: list<f64> = list()
+        val ys: list<f64> = list()
+        for i in 0..list_len(m.path_x) {
+            list_push(xs, ox + m.path_x[i] * scale)
+            list_push(ys, oy + m.path_y[i] * scale)
+        }
+        b = draw_cmd_polyline(b, &xs, &ys, rgba(56, 189, 248, 255), rgba(0, 0, 0, 0))
+    }
+    val dx = ox + m.pos.x * scale
+    val dy = oy + m.pos.y * scale
+    val searching = when &m.phase {
+        Phase.Searching => true,
+        _ => false,
+    }
+    if searching {
+        b = draw_cmd_line(
+            b,
+            UiRect { x: dx, y: dy, w: ox + m.target.x * scale, h: oy + m.target.y * scale },
+            ink,
+            1.0,
+            true,
+        )
+    }
+    b = draw_cmd_circle(
+        b,
+        dx,
+        dy,
+        FOOTPRINT * scale,
+        UiStyle { bg: rgba(56, 189, 248, 40), border: rgba(56, 189, 248, 200), border_width: 1.5 },
+    )
+    b = draw_cmd_circle(
+        b,
+        ox + m.area.last_seen.x * scale,
+        oy + m.area.last_seen.y * scale,
+        7.0,
+        UiStyle { border: rgba(250, 204, 21, 255), border_width: 2.5 },
+    )
+    b = draw_cmd_round_rect(
+        b,
+        UiRect {
+            x: ox + m.area.home.x * scale - 7.0,
+            y: oy + m.area.home.y * scale - 7.0,
+            w: 14.0,
+            h: 14.0,
+        },
+        3.0,
+        UiStyle { bg: ink, border: rgba(56, 189, 248, 255), border_width: 2.0 },
+    )
+    val found = found_tick(&m.phase) >= 0
+    if found || app.show_hiker {
+        val at = centre(m.hiker)
+        b = draw_cmd_circle(
+            b,
+            ox + at.x * scale,
+            oy + at.y * scale,
+            6.0,
+            UiStyle { bg: danger, border: rgba(255, 255, 255, 255), border_width: 2.0 },
+        )
+    }
+    b = draw_cmd_circle(
+        b,
+        dx,
+        dy,
+        5.0,
+        UiStyle { bg: rgba(56, 189, 248, 255), border: ink, border_width: 1.5 },
+    )
+    draw_cmd_pop_clip(b)
+}
+
+// ---------------------------------------------------------------- events --
+
+/// Apply what the last event did to the application state.
+pub def app_update(app: App, st: &UiState) -> App {
+    var a = app
+    val act = st.dispatched_action.clone()
+    if act == "run" {
+        if mission_done(&a.mission) {
+            a = reset(a)
+        }
+        a.running = !a.running
+        a.toast = ""
+    } else if act == "step" {
+        a.running = false
+        a = step_ticks(a, 1)
+    } else if act == "minute" {
+        a.running = false
+        a = step_ticks(a, TICKS_PER_MIN)
+    } else if act == "reset" {
+        a = reset(a)
+    } else if act == "theme" {
+        a.light = !a.light
+    } else if act == "about" {
+        a.about = true
+    } else if act == "about.close" {
+        a.about = false
+    } else if act == "trials.run" {
+        a.trials = run_trials(a.scenario, a.trial_seeds)
+        a.trials_view = UiViewport { rows: 12 }
+        a.toast_title = "Trials done"
+        a.toast = trials_summary(&a.trials)
+    }
+    val scenario = ui_action_index(act, "scenario.")
+    if scenario >= 0 && scenario < list_len(scenario_names()) && scenario != a.scenario {
+        a.scenario = scenario
+        // The trials were of the old scenario's ground.
+        a.trials = list()
+        a = reset(a)
+    }
+    if ui_state_tab_changed(st, "planner") && st.extras.last_tab_idx >= 0 {
+        val planner = if st.extras.last_tab_idx == 1 { Planner.Lawnmower } else { Planner.Greedy }
+        if planner_index(&planner) != planner_index(&a.planner) {
+            a.planner = planner
+            a = reset(a)
+        }
+    }
+    if st.has_toggle_change && st.last_toggle_key == "supervised" {
+        a.supervised = st.last_toggle_val
+        a = reset(a)
+    }
+    if st.has_toggle_change && st.last_toggle_key == "show_hiker" {
+        a.show_hiker = st.last_toggle_val
+    }
+    if ui_state_tab_changed(st, "pages") && st.extras.last_tab_idx >= 0 {
+        a.page = page_of(st.extras.last_tab_idx)
+    }
+    if st.has_slider_change && st.last_slider_key == "pace" {
+        a.pace = max(1, min(30, floor(st.last_slider_val + 0.5) to i64))
+    }
+    if st.has_slider_change && st.last_slider_key == "trial_seeds" {
+        a.trial_seeds = max(1, min(40, floor(st.last_slider_val + 0.5) to i64))
+    }
+    if st.has_slider_change && st.last_slider_key == "seed" {
+        val seed = max(1, min(99, floor(st.last_slider_val + 0.5) to i64))
+        if seed != a.seed {
+            a.seed = seed
+            a = reset(a)
+        }
+    }
+    a.trials_view = ui_view_action("trials", a.trials_view, list_len(a.trials), act)
+    a
+}

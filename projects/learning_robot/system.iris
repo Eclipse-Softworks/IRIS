@@ -1,10 +1,10 @@
 bring std.ais
 
-pub record Dynamics { retention: f64, gain: f64 }
-pub record Observation { velocity: f64, command: f64, next_velocity: f64 }
-pub record Plant { dynamics: Dynamics, drag: f64, noise: f64 }
-pub record Episode { mse: f64, saturated: i64 }
-pub record Adaptation { active: Dynamics, triggers: i64, accepted: i64 }
+pub copy record Dynamics { retention: f64, gain: f64 }
+pub copy record Observation { velocity: f64, command: f64, next_velocity: f64 }
+pub copy record Plant { dynamics: Dynamics, drag: f64, noise: f64 }
+pub copy record Episode { mse: f64, saturated: i64 }
+pub copy record Adaptation { active: Dynamics, triggers: i64, accepted: i64 }
 
 pub def predict(dynamics: Dynamics, velocity: f64, command: f64) -> f64 {
     return dynamics.retention * velocity + dynamics.gain * command
@@ -44,7 +44,7 @@ pub def collect(plant: Plant, count: i64, seed: i64) -> list<Observation> {
     return samples
 }
 
-pub def prediction_loss(samples: list<Observation>, dynamics: Dynamics, start: i64, count: i64) -> f64 {
+pub def prediction_loss(samples: &list<Observation>, dynamics: Dynamics, start: i64, count: i64) -> f64 {
     assert(count > 0 && start >= 0 && start + count <= list_len(samples));
     var loss = 0.0;
     for index in start .. (start + count) {
@@ -55,7 +55,7 @@ pub def prediction_loss(samples: list<Observation>, dynamics: Dynamics, start: i
     return loss / to_f64(count)
 }
 
-def train_batch(samples: list<Observation>, initial: Dynamics, start: i64) -> Dynamics {
+def train_batch(samples: &list<Observation>, initial: Dynamics, start: i64) -> Dynamics {
     val a = tape(initial.retention);
     val b = tape(initial.gain);
     var loss = tape(0.0);
@@ -69,7 +69,7 @@ def train_batch(samples: list<Observation>, initial: Dynamics, start: i64) -> Dy
     return Dynamics { retention: initial.retention - 0.3 * grad(a), gain: initial.gain - 0.3 * grad(b) }
 }
 
-pub def train(samples: list<Observation>, initial: Dynamics) -> Dynamics {
+pub def train(samples: &list<Observation>, initial: Dynamics) -> Dynamics {
     assert(list_len(samples) >= 32 && list_len(samples) % 8 == 0);
     var current = initial;
     for epoch in 0 .. 30 {
@@ -108,7 +108,7 @@ pub def episode(plant: Plant, dynamics: Dynamics, scenario: i64, conventional: b
     return Episode { mse: loss / 120.0, saturated: saturated }
 }
 
-pub def acceptable(selection: list<Observation>, validation_plant: Plant, active: Dynamics, candidate: Dynamics) -> bool {
+pub def acceptable(selection: &list<Observation>, validation_plant: Plant, active: Dynamics, candidate: Dynamics) -> bool {
     if !valid(candidate) { return false };
     val old_loss = prediction_loss(selection, active, 0, list_len(selection));
     val new_loss = prediction_loss(selection, candidate, 0, list_len(selection));
@@ -118,7 +118,7 @@ pub def acceptable(selection: list<Observation>, validation_plant: Plant, active
 
 // Three consecutive disjoint windows request one training job. Training and
 // selection use separate trajectories. Jobs run between control episodes.
-pub def adapt(observations: list<Observation>, selection: list<Observation>, validation_plant: Plant, active: Dynamics) -> Adaptation {
+pub def adapt(observations: &list<Observation>, selection: &list<Observation>, validation_plant: Plant, active: Dynamics) -> Adaptation {
     assert(list_len(observations) == 96);
     var consecutive = 0;
     var triggered = false;
@@ -136,7 +136,7 @@ pub def adapt(observations: list<Observation>, selection: list<Observation>, val
 }
 
 // Compare both models on the same recent observations; restore parameters only.
-pub def recover(recent: list<Observation>, active: Dynamics, previous: Dynamics) -> Dynamics {
+pub def recover(recent: &list<Observation>, active: Dynamics, previous: Dynamics) -> Dynamics {
     if !valid(active) { return previous };
     val old_loss = prediction_loss(recent, previous, 0, list_len(recent));
     val new_loss = prediction_loss(recent, active, 0, list_len(recent));

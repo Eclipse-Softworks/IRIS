@@ -1,0 +1,326 @@
+// Display preferences and read-only analysis for the paper account.
+bring std.ui
+bring std.fs
+bring "market.iris"
+
+/// Keep review state local to each sleeve. Zero means all fills, newest first.
+pub copy record Review {
+    span: i64 = 80,
+    averages: bool = true,
+    volume: bool = true,
+    drawdown: bool = false,
+    filter: i64 = 0,
+    page: i64 = 0,
+}
+
+/// One paper session's mark and its loss-limit reference.
+pub copy record RiskView {
+    price: f64,
+    start: f64,
+    equity: f64,
+    remaining: f64,
+    locked: bool,
+}
+
+/// Compute the exact same session threshold used for simulated entries.
+pub def inspect_risk(a: Account, price: f64, baseline: f64) -> RiskView {
+    val eq = account_equity(a, price)
+    val start = if baseline > 0.0 { baseline } else { eq }
+    val room = eq - start * 0.975
+    return RiskView {
+        price: price,
+        start: start,
+        equity: eq,
+        remaining: if room < 0.0 { 0.0 } else { room },
+        locked: daily_loss_tripped(eq, start, 2.5),
+    }
+}
+
+def value_row(t: UiTree, key: &str, caption: &str, value: &str) -> i64 effect alloc {
+    val name = ui_label(
+        &mut t,
+        key + ".name",
+        caption,
+        UiStyle { fg: t.theme.fg_muted, flex: 1.0, font_size: 13.0 },
+    )
+    val text = ui_label(
+        &mut t,
+        key + ".value",
+        value,
+        UiStyle { fg: t.theme.fg, monospace: true, font_size: 13.0 },
+    )
+    return ui_row(&mut t, key, UiStyle { padding: 3.0 }, list(name, text))
+}
+
+/// Show account values directly from the active paper sleeve.
+pub def risk_panel(t: UiTree, a: Account, r: RiskView) -> list<i64> effect alloc {
+    val status = if r.locked { "Session limit reached" } else { "Within session limit" }
+    val tone = if r.locked { UiTone.Danger } else { UiTone.Success }
+    val dir = if a.pos_qty > 0.0 {
+        "Long"
+    } else if a.pos_qty < 0.0 {
+        "Short"
+    } else {
+        "Flat"
+    }
+    return list(
+        ui_banner(&mut t, "risk.limit", status, tone, list()),
+        ui_divider(&mut t, "Paper session   /   2.5% loss limit"),
+        value_row(&mut t, "risk.ref", "Starting equity", fmt_zar(r.start)),
+        value_row(&mut t, "risk.eq", "Marked equity", fmt_zar(r.equity)),
+        value_row(&mut t, "risk.net", "Session change", fmt_zar(r.equity - r.start)),
+        value_row(&mut t, "risk.room", "Room to limit", fmt_zar(r.remaining)),
+        ui_divider(&mut t, "Position   /   " + dir),
+        value_row(&mut t, "risk.cash", "Cash", fmt_zar(a.cash)),
+        value_row(&mut t, "risk.collateral", "Short collateral", fmt_zar(a.short_collateral)),
+        value_row(&mut t, "risk.gross", "Gross position", fmt_zar(abs(a.pos_qty) * r.price)),
+        value_row(&mut t, "risk.open", "Open price P&L", fmt_zar(a.pos_qty * (r.price - a.avg_entry))),
+        ui_divider(&mut t, "Account totals"),
+        value_row(&mut t, "risk.real", "Realized P&L", fmt_zar(a.realized_pnl)),
+        value_row(&mut t, "risk.fees", "Fees paid", fmt_zar(a.fees_paid)),
+        value_row(&mut t, "risk.peak", "Peak equity", fmt_zar(a.peak_equity)),
+        value_row(&mut t, "risk.streak", "Consecutive losses", to_str(a.consecutive_losses)),
+    )
+}
+
+/// Compact, keyboard-accessible tool with an explicit selected state.
+pub def desk_tool(t: UiTree, key: &str, text: &str, icon: UiIcon, on: bool) -> i64 effect alloc {
+    return ui_action_button(
+        &mut t,
+        key,
+        UiButtonSpec {
+            label: text.clone(),
+            action: key.clone(),
+            icon: icon,
+            content: UiButtonContent.Leading,
+            variant: if on { UiButtonVariant.Soft } else { UiButtonVariant.Outline },
+            tone: if on { UiTone.Accent } else { UiTone.Neutral },
+            size: UiButtonSize.Compact,
+        },
+    )
+}
+
+/// The controls change only the presentation of recent history.
+pub def chart_controls(t: UiTree, v: Review) -> i64 effect alloc {
+    return ui_grid(
+        &mut t,
+        "tools",
+        4,
+        6.0,
+        list(
+            desk_tool(&mut t, "chart.span", to_str(v.span) + " bars", UiIcon.ZoomIn, false),
+            desk_tool(&mut t, "chart.ema", "EMA", UiIcon.Activity, v.averages),
+            desk_tool(&mut t, "chart.vol", "Volume", UiIcon.BarChart, v.volume),
+            desk_tool(
+                &mut t,
+                "chart.lower",
+                if v.drawdown { "Drawdown" } else { "Equity" },
+                UiIcon.Chart,
+                true,
+            ),
+        ),
+    )
+}
+
+def matches_filter(f: &TradeFill, filter: i64) -> bool {
+    val opening = f.side == "BUY" || f.side == "SHORT"
+    return filter == 0 || (filter == 1 && opening) || (filter == 2 && !opening)
+}
+
+/// Newest first, with stable indices into the unmodified bounded fill history.
+pub def matching_fills(fills: &list<TradeFill>, filter: i64) -> list<i64> effect alloc {
+    val indices: list<i64> = list()
+    val n = list_len(fills)
+    for i in 0..n {
+        val id = n - i - 1
+        if matches_filter(list_get(fills, id), filter) { list_push(indices, id) }
+    }
+    return indices
+}
+
+/// Apply a review action without affecting the trading engine.
+pub def review_action(v: Review, key: &str, fills: &list<TradeFill>) -> Review effect alloc {
+    var out = v
+    if key == "chart.span" {
+        out.span = if v.span == 80 {
+            160
+        } else if v.span == 160 {
+            40
+        } else {
+            80
+        }
+    }
+    if key == "chart.ema" {
+        out.averages = !v.averages
+    }
+    if key == "chart.vol" {
+        out.volume = !v.volume
+    }
+    if key == "chart.lower" {
+        out.drawdown = !v.drawdown
+    }
+    if key == "ledger.filter" {
+        out.filter = (v.filter + 1) % 3
+        out.page = 0
+    }
+    if key == "ledger.next" || key == "ledger.previous" {
+        val n = list_len(matching_fills(fills, v.filter))
+        val page = if v.page * 6 >= n && n > 0 { (n - 1) / 6 } else { v.page }
+        if key == "ledger.next" && (page + 1) * 6 < n {
+            out.page = page + 1
+        }
+        if key == "ledger.previous" && page > 0 {
+            out.page = page - 1
+        }
+    }
+    return out
+}
+
+def page_button(t: UiTree, key: &str, label: &str, disabled: bool) -> i64 effect alloc {
+    return ui_action_button(
+        &mut t,
+        key,
+        UiButtonSpec {
+            label: label.clone(),
+            action: key.clone(),
+            disabled: disabled,
+            size: UiButtonSize.Compact,
+            tone: UiTone.Neutral,
+            variant: UiButtonVariant.Outline,
+        },
+    )
+}
+
+/// Display six signed fills at a time in the quote currency and ZAR P&L.
+pub def ledger_panel(
+    t: UiTree,
+    v: Review,
+    fills: &list<TradeFill>,
+    symbol: &str,
+) -> list<i64> effect alloc {
+    val ids = matching_fills(fills, v.filter)
+    val n = list_len(ids)
+    val last = if n == 0 { 0 } else { (n - 1) / 6 }
+    val page = if v.page > last { last } else { v.page }
+    val filter = if v.filter == 0 {
+        "All fills"
+    } else if v.filter == 1 {
+        "Entries"
+    } else {
+        "Exits"
+    }
+    val items = list(
+        ui_divider(&mut t, "Recent paper fills   /   " + to_str(n) + " matched"),
+        ui_grid(
+            &mut t,
+            "ledger.controls",
+            2,
+            8.0,
+            list(
+                desk_tool(&mut t, "ledger.filter", filter, UiIcon.Filter, v.filter != 0),
+                page_button(&mut t, "ledger.csv", "Export CSV", n == 0),
+            ),
+        ),
+    )
+    if n == 0 {
+        list_push(
+            items,
+            ui_label(&mut t, "empty", "No matching fills yet.", UiStyle { fg: t.theme.fg_muted }),
+        )
+    }
+    for j in (page * 6)..(page * 6 + 6) {
+        if j < n {
+            val f = list_get(fills, list_get(ids, j))
+            val id = "fill." + to_str(j)
+            val tag = "#"
+                + to_str(f.bar_idx)
+                + "  "
+                + f.side
+                + "  "
+                + fmt_asset_price(symbol, f.price)
+            list_push(items, value_row(&mut t, id, tag, fmt_zar(f.pnl)))
+            val detail = "Fee " + fmt_zar(f.fee) + "    v" + to_str(f.gen) + "    " + f.sig_short
+            list_push(
+                items,
+                ui_label(
+                    &mut t,
+                    id + ".fee",
+                    detail,
+                    UiStyle { font_size: 11.0, fg: t.theme.fg_muted, monospace: true },
+                ),
+            )
+        }
+    }
+    val pos = to_str(page + 1) + " / " + to_str(last + 1)
+    list_push(
+        items,
+        ui_grid(
+            &mut t,
+            "ledger.pages",
+            3,
+            8.0,
+            list(
+                page_button(&mut t, "ledger.previous", "Newer", page == 0),
+                ui_label(
+                    &mut t,
+                    "ledger.page",
+                    pos,
+                    UiStyle { align: UiAlign.Center, fg: t.theme.fg_muted },
+                ),
+                page_button(&mut t, "ledger.next", "Older", page == last),
+            ),
+        ),
+    )
+    return items
+}
+
+def csv_text(text: &str) -> str effect alloc {
+    val s = text.trim()
+    val guard = s.starts_with("=") || s.starts_with("+") || s.starts_with("-") || s.starts_with("@")
+    return "\"" + (if guard { "'" } else { "" }) + text.replace("\"", "\"\"") + "\""
+}
+
+/// Serialize all matching retained fills, newest first. Excludes credentials and signing keys.
+pub def fills_csv(symbol: &str, fills: &list<TradeFill>, filter: i64) -> str effect alloc {
+    val rows = list(
+        "symbol,bar,side,price,quantity,fee_zar,pnl_zar,generation,reason,signature_prefix",
+    )
+    val ids = matching_fills(fills, filter)
+    for i in 0..list_len(ids) {
+        val f = list_get(fills, list_get(ids, i))
+        list_push(
+            rows,
+            join(
+                list(
+                    csv_text(symbol),
+                    to_str(f.bar_idx),
+                    csv_text(f.side),
+                    to_str(f.price),
+                    to_str(f.qty),
+                    to_str(f.fee),
+                    to_str(f.pnl),
+                    to_str(f.gen),
+                    csv_text(f.reason),
+                    csv_text(f.sig_short),
+                ),
+                ",",
+            ),
+        )
+    }
+    return join(rows, "\r\n") + "\r\n"
+}
+
+/// Save on explicit request. Never reuse an existing export name.
+pub def save_review(dir: &str, data: &str) -> result<str, str> effect fs, alloc {
+    val root = if len(dir) > 0 { dir + "/" } else { "" }
+    for i in 1..1001 {
+        val file = root + "paper-fills-" + to_str(i) + ".csv"
+        if !path_exists(file) {
+            if is_ok(write_text(file, data)) {
+                return ok(file)
+            }
+            return err("Cannot write " + file)
+        }
+    }
+    return err("No free export names in " + dir)
+}

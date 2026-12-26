@@ -1,0 +1,868 @@
+// Persistent 12D Market Regime Vector Database (`regime_vectors.vdb`),
+// Per-Asset Brain & Account Persistence (`brain_<SYM>.db`), and Append-Only Trade Journal.
+// Stores historical trade outcomes + winning strategies indexed by 12D normalized regime embeddings
+// so the trading desk recalls matching market conditions via cosine k-NN across restarts.
+
+bring std.fs
+bring std.math
+bring "market.iris"
+bring "learner.iris"
+
+/// 12-dimensional L2-normalized embedding of the current market microstructure & trend regime.
+pub copy record RegimeVector {
+    v0: f64 = 0.0,
+    v1: f64 = 0.0,
+    v2: f64 = 0.0,
+    v3: f64 = 0.0,
+    v4: f64 = 0.0,
+    v5: f64 = 0.0,
+    v6: f64 = 0.0,
+    v7: f64 = 0.0,
+    v8: f64 = 0.0,
+    v9: f64 = 0.0,
+    v10: f64 = 0.0,
+    v11: f64 = 0.0,
+}
+
+/// Persisted vector entry: either a closed trade outcome (`kind = 0`) or a winning
+/// walk-forward promoted regime strategy (`kind = 1`).
+pub record VectorMemoryEntry {
+    id: i64 = 0,
+    symbol: str = "BTCZAR",
+    asset_class: i64 = 0,
+    kind: i64 = 0,
+    direction: i64 = 1,
+    reward_bps: f64 = 0.0,
+    pnl_zar: f64 = 0.0,
+    vec: RegimeVector = RegimeVector {},
+    params: StrategyParams = StrategyParams {},
+}
+
+/// In-memory handle synchronized to `regime_vectors.vdb`.
+pub record VectorMemoryDB {
+    path: str = "",
+    entries: list<VectorMemoryEntry> = list(),
+    next_id: i64 = 1,
+    total_queries: i64 = 0,
+    total_inserts: i64 = 0,
+}
+
+/// Similarity-weighted k-NN recall result returned before each trade or evolution cycle.
+pub copy record VectorRecall {
+    matches: i64 = 0,
+    best_sim: f64 = 0.0,
+    avg_sim: f64 = 0.0,
+    alpha_bias: f64 = 0.0,
+    win_rate: f64 = 0.0,
+    has_strategy: bool = false,
+    recalled_params: StrategyParams = StrategyParams {},
+}
+
+def clamp_v(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+/// Format a signed float cleanly to 6 decimal places without 64-bit integer overflow.
+pub def fmt_f6(v: f64) -> str effect alloc {
+    val neg = v < 0.0
+    val av_raw = if neg { -v } else { v }
+    val av = if av_raw > 999999999.0 { 999999999.0 } else { av_raw }
+    var whole = av to i64
+    var frac = ((av - to_f64(whole)) * 1000000.0 + 0.5) to i64
+    if frac >= 1000000 {
+        whole = whole + 1
+        frac = frac - 1000000
+    } else if frac < 0 {
+        frac = 0
+    }
+    var r_str = to_str(frac)
+    while len(r_str) < 6 {
+        r_str = "0" + r_str
+    }
+    val sign = if neg && (whole > 0 || frac > 0) { "-" } else { "" }
+    return sign + to_str(whole) + "." + r_str
+}
+
+/// Parse a signed floating-point number (`-12.345678`) with fallback.
+pub def parse_signed_f64(s: &str, fallback: f64) -> f64 {
+    var int_p = 0
+    var frac_p = 0
+    var div = 1.0
+    var neg = false
+    var in_frac = false
+    var seen = false
+    for i in 0..len(s) {
+        val b = s.index(i)
+        if b == 45 && !seen && !in_frac {
+            neg = true
+        } else if b == 46 {
+            in_frac = true
+        } else if b >= 48 && b <= 57 {
+            seen = true
+            val d = b - 48
+            if in_frac && div < 100000000.0 {
+                frac_p = frac_p * 10 + d
+                div = div * 10.0
+            } else if !in_frac {
+                int_p = int_p * 10 + d
+            }
+        }
+    }
+    if !seen {
+        return fallback
+    }
+    val mag = to_f64(int_p) + to_f64(frac_p) / div
+    return if neg { -mag } else { mag }
+}
+
+/// Parse a signed integer with fallback.
+pub def parse_signed_i64(s: &str, fallback: i64) -> i64 {
+    var acc = 0
+    var neg = false
+    var seen = false
+    for i in 0..len(s) {
+        val b = s.index(i)
+        if b == 45 && !seen {
+            neg = true
+        } else if b >= 48 && b <= 57 {
+            seen = true
+            acc = acc * 10 + (b - 48)
+        }
+    }
+    if !seen {
+        return fallback
+    }
+    return if neg { -acc } else { acc }
+}
+
+def split_delim(line: &str, delim_byte: i64) -> list<str> effect alloc {
+    val parts: list<str> = list()
+    val n = len(line)
+    var start = 0
+    for i in 0..n {
+        val b = line.index(i)
+        if b == delim_byte {
+            list_push(parts, slice(line, start, i))
+            start = i + 1
+        }
+    }
+    list_push(parts, slice(line, start, n))
+    return parts
+}
+
+/// Resolve persistent data directory (`projects/day_trader/data` or user override).
+pub def resolve_data_dir(override_dir: str) -> str effect fs, alloc {
+    if len(override_dir) > 0 {
+        return override_dir
+    }
+    if path_exists("data/.gitkeep") {
+        return "data"
+    }
+    if path_exists("projects/day_trader/data/.gitkeep") {
+        return "projects/day_trader/data"
+    }
+    return "target"
+}
+
+/// Replace filename-unsafe punctuation (`.`, `=`, `/`, `-`) with `_`.
+pub def sanitize_sym(sym: &str) -> str effect alloc {
+    var out = ""
+    for i in 0..len(sym) {
+        val b = sym.index(i)
+        val ch = slice(sym, i, i + 1)
+        if b == 46 || b == 61 || b == 47 || b == 45 || b == 32 {
+            out = out + "_"
+        } else {
+            out = out + ch
+        }
+    }
+    return out
+}
+
+/// Embed live market microstructure + macro features into a unit-length 12D vector.
+pub def embed_market_regime(f: MarketFeatures, asset_class: i64) -> RegimeVector {
+    val x0 = clamp_v(f.ema_spread_bps / 45.0, -3.0, 3.0)
+    val x1 = clamp_v(f.macro_trend_bps / 75.0, -3.0, 3.0)
+    val x2 = clamp_v((f.rsi - 50.0) / 20.0, -2.5, 2.5)
+    val x3 = clamp_v(f.bb_z, -3.0, 3.0)
+    val x4 = clamp_v(f.roc_5_bps / 60.0, -3.0, 3.0)
+    val x5 = clamp_v((f.atr_bps - 35.0) / 55.0, -1.5, 3.0)
+    val x6 = clamp_v(f.vwap_dev_bps / 55.0, -3.0, 3.0)
+    val x7 = clamp_v((f.efficiency_ratio - 0.35) * 3.0, -1.5, 2.5)
+    val x8 = clamp_v(f.donchian_pos * 1.5, -2.0, 2.0)
+    val x9 = clamp_v((f.vol_bps - 30.0) / 50.0, -1.5, 3.0)
+    val x10 = to_f64(asset_class) * 0.35
+    val x11 = if f.macro_trend_bps >= 0.0 { 0.8 } else { -0.8 }
+
+    val sq = x0 * x0
+        + x1 * x1
+        + x2 * x2
+        + x3 * x3
+        + x4 * x4
+        + x5 * x5
+        + x6 * x6
+        + x7 * x7
+        + x8 * x8
+        + x9 * x9
+        + x10 * x10
+        + x11 * x11
+    val norm = sqrt(if sq > 0.000001 { sq } else { 1.0 })
+    return RegimeVector {
+        v0: x0 / norm,
+        v1: x1 / norm,
+        v2: x2 / norm,
+        v3: x3 / norm,
+        v4: x4 / norm,
+        v5: x5 / norm,
+        v6: x6 / norm,
+        v7: x7 / norm,
+        v8: x8 / norm,
+        v9: x9 / norm,
+        v10: x10 / norm,
+        v11: x11 / norm,
+    }
+}
+
+/// Compute exact cosine similarity `[-1.0, 1.0]` between two regime embeddings.
+pub def cosine_similarity(a: RegimeVector, b: RegimeVector) -> f64 {
+    val dot = a.v0 * b.v0
+        + a.v1 * b.v1
+        + a.v2 * b.v2
+        + a.v3 * b.v3
+        + a.v4 * b.v4
+        + a.v5 * b.v5
+        + a.v6 * b.v6
+        + a.v7 * b.v7
+        + a.v8 * b.v8
+        + a.v9 * b.v9
+        + a.v10 * b.v10
+        + a.v11 * b.v11
+    val na = a.v0 * a.v0
+        + a.v1 * a.v1
+        + a.v2 * a.v2
+        + a.v3 * a.v3
+        + a.v4 * a.v4
+        + a.v5 * a.v5
+        + a.v6 * a.v6
+        + a.v7 * a.v7
+        + a.v8 * a.v8
+        + a.v9 * a.v9
+        + a.v10 * a.v10
+        + a.v11 * a.v11
+    val nb = b.v0 * b.v0
+        + b.v1 * b.v1
+        + b.v2 * b.v2
+        + b.v3 * b.v3
+        + b.v4 * b.v4
+        + b.v5 * b.v5
+        + b.v6 * b.v6
+        + b.v7 * b.v7
+        + b.v8 * b.v8
+        + b.v9 * b.v9
+        + b.v10 * b.v10
+        + b.v11 * b.v11
+    val denom = sqrt(na) * sqrt(nb)
+    if denom <= 0.000001 {
+        return 0.0
+    }
+    return clamp_v(dot / denom, -1.0, 1.0)
+}
+
+def serialize_vdb_entry(e: &VectorMemoryEntry) -> str effect alloc {
+    val v = e.vec
+    val p = e.params
+    val meta = to_str(e.id)
+        + "|"
+        + e.symbol.clone()
+        + "|"
+        + to_str(e.asset_class)
+        + "|"
+        + to_str(e.kind)
+        + "|"
+        + to_str(e.direction)
+        + "|"
+        + fmt_f6(e.reward_bps)
+        + "|"
+        + fmt_f6(e.pnl_zar)
+    val vec_s = "|"
+        + fmt_f6(v.v0)
+        + "|"
+        + fmt_f6(v.v1)
+        + "|"
+        + fmt_f6(v.v2)
+        + "|"
+        + fmt_f6(v.v3)
+        + "|"
+        + fmt_f6(v.v4)
+        + "|"
+        + fmt_f6(v.v5)
+        + "|"
+        + fmt_f6(v.v6)
+        + "|"
+        + fmt_f6(v.v7)
+        + "|"
+        + fmt_f6(v.v8)
+        + "|"
+        + fmt_f6(v.v9)
+        + "|"
+        + fmt_f6(v.v10)
+        + "|"
+        + fmt_f6(v.v11)
+    val p_s1 = "|"
+        + fmt_f6(p.w_ema)
+        + "|"
+        + fmt_f6(p.w_rsi)
+        + "|"
+        + fmt_f6(p.w_bb)
+        + "|"
+        + fmt_f6(p.w_roc)
+        + "|"
+        + fmt_f6(p.w_vol)
+        + "|"
+        + fmt_f6(p.w_macro)
+        + "|"
+        + fmt_f6(p.w_vwap)
+        + "|"
+        + fmt_f6(p.w_breakout)
+        + "|"
+        + fmt_f6(p.buy_thresh)
+        + "|"
+        + fmt_f6(p.sell_thresh)
+    val p_s2 = "|"
+        + fmt_f6(p.short_thresh)
+        + "|"
+        + fmt_f6(p.cover_thresh)
+        + "|"
+        + (if p.allow_short { "1" } else { "0" })
+        + "|"
+        + fmt_f6(p.size_frac)
+        + "|"
+        + fmt_f6(p.stop_bps)
+        + "|"
+        + fmt_f6(p.tp_bps)
+        + "|"
+        + fmt_f6(p.atr_stop_mult)
+        + "|"
+        + fmt_f6(p.trail_atr_mult)
+        + "|"
+        + fmt_f6(p.min_er)
+    return meta + vec_s + p_s1 + p_s2
+}
+
+def parse_vdb_entry(line: &str) -> (VectorMemoryEntry, bool) effect alloc {
+    if len(line) < 20 || line.index(0) == 35 {
+        return (VectorMemoryEntry {}, false)
+    }
+    val cols = split_delim(line, 124)
+    if list_len(cols) < 38 {
+        return (VectorMemoryEntry {}, false)
+    }
+    val vec = RegimeVector {
+        v0: parse_signed_f64(list_get(cols, 7), 0.0),
+        v1: parse_signed_f64(list_get(cols, 8), 0.0),
+        v2: parse_signed_f64(list_get(cols, 9), 0.0),
+        v3: parse_signed_f64(list_get(cols, 10), 0.0),
+        v4: parse_signed_f64(list_get(cols, 11), 0.0),
+        v5: parse_signed_f64(list_get(cols, 12), 0.0),
+        v6: parse_signed_f64(list_get(cols, 13), 0.0),
+        v7: parse_signed_f64(list_get(cols, 14), 0.0),
+        v8: parse_signed_f64(list_get(cols, 15), 0.0),
+        v9: parse_signed_f64(list_get(cols, 16), 0.0),
+        v10: parse_signed_f64(list_get(cols, 17), 0.0),
+        v11: parse_signed_f64(list_get(cols, 18), 0.0),
+    }
+    val p = StrategyParams {
+        w_ema: parse_signed_f64(list_get(cols, 19), 0.0),
+        w_rsi: parse_signed_f64(list_get(cols, 20), 0.0),
+        w_bb: parse_signed_f64(list_get(cols, 21), 0.0),
+        w_roc: parse_signed_f64(list_get(cols, 22), 0.0),
+        w_vol: parse_signed_f64(list_get(cols, 23), 0.0),
+        w_macro: parse_signed_f64(list_get(cols, 24), 0.0),
+        w_vwap: parse_signed_f64(list_get(cols, 25), 0.0),
+        w_breakout: parse_signed_f64(list_get(cols, 26), 0.0),
+        buy_thresh: parse_signed_f64(list_get(cols, 27), 26.0),
+        sell_thresh: parse_signed_f64(list_get(cols, 28), -22.0),
+        short_thresh: parse_signed_f64(list_get(cols, 29), -26.0),
+        cover_thresh: parse_signed_f64(list_get(cols, 30), 20.0),
+        allow_short: parse_signed_i64(list_get(cols, 31), 1) != 0,
+        size_frac: parse_signed_f64(list_get(cols, 32), 0.20),
+        stop_bps: parse_signed_f64(list_get(cols, 33), 100.0),
+        tp_bps: parse_signed_f64(list_get(cols, 34), 240.0),
+        atr_stop_mult: parse_signed_f64(list_get(cols, 35), 0.0),
+        trail_atr_mult: parse_signed_f64(list_get(cols, 36), 0.0),
+        min_er: parse_signed_f64(list_get(cols, 37), 0.0),
+    }
+    val ent = VectorMemoryEntry {
+        id: parse_signed_i64(list_get(cols, 0), 0),
+        symbol: list_get(cols, 1),
+        asset_class: parse_signed_i64(list_get(cols, 2), 0),
+        kind: parse_signed_i64(list_get(cols, 3), 0),
+        direction: parse_signed_i64(list_get(cols, 4), 1),
+        reward_bps: parse_signed_f64(list_get(cols, 5), 0.0),
+        pnl_zar: parse_signed_f64(list_get(cols, 6), 0.0),
+        vec: vec,
+        params: p,
+    }
+    return (ent, true)
+}
+
+/// Load persisted 12D market regime vectors from disk (or initialize an empty DB at `path`).
+pub def vdb_load(path: &str) -> VectorMemoryDB effect fs, alloc {
+    val entries: list<VectorMemoryEntry> = list()
+    var max_id = 0
+    if path_exists(path.clone()) {
+        when read_lines(path.clone()) {
+            ok(lines) => {
+                for i in 0..list_len(lines) {
+                    val (ent, ok_p) = parse_vdb_entry(list_get(lines, i))
+                    if ok_p {
+                        if ent.id > max_id {
+                            max_id = ent.id
+                        }
+                        list_push(entries, ent)
+                    }
+                }
+            },
+            err(_e) => {},
+        }
+    }
+    return VectorMemoryDB {
+        path: path.clone(),
+        entries: entries.clone(),
+        next_id: max_id + 1,
+        total_queries: 0,
+        total_inserts: list_len(entries),
+    }
+}
+
+/// Insert a new regime vector into memory and immediately persist it to `db.path`.
+/// Automatically compacts oldest rows if stored vectors exceed 2,000 entries.
+pub def vdb_insert_and_persist(
+    db: VectorMemoryDB,
+    entry: &VectorMemoryEntry,
+) -> VectorMemoryDB effect fs, alloc {
+    val saved = VectorMemoryEntry {
+        id: db.next_id,
+        symbol: entry.symbol.clone(),
+        asset_class: entry.asset_class,
+        kind: entry.kind,
+        direction: entry.direction,
+        reward_bps: entry.reward_bps,
+        pnl_zar: entry.pnl_zar,
+        vec: entry.vec,
+        params: entry.params,
+    }
+    val cur_entries = db.entries
+    list_push(cur_entries, saved)
+    val n = list_len(cur_entries)
+    if n > 2000 {
+        val kept: list<VectorMemoryEntry> = list()
+        val start = n - 1500
+        var blob = ""
+        for i in start..n {
+            val e = list_get(cur_entries, i)
+            blob = blob + serialize_vdb_entry(&e) + "\n"
+            list_push(kept, e)
+        }
+        val _wr = write_text(db.path.clone(), blob)
+        return VectorMemoryDB {
+            path: db.path,
+            entries: kept,
+            next_id: db.next_id + 1,
+            total_queries: db.total_queries,
+            total_inserts: db.total_inserts + 1,
+        }
+    }
+    val line = serialize_vdb_entry(&list_get(cur_entries, n - 1)) + "\n"
+    val _ap = append_text(db.path.clone(), line)
+    return VectorMemoryDB {
+        path: db.path,
+        entries: cur_entries,
+        next_id: db.next_id + 1,
+        total_queries: db.total_queries,
+        total_inserts: db.total_inserts + 1,
+    }
+}
+
+/// Query top-k nearest regime memories by cosine similarity (`sim >= 0.50`) and return
+/// similarity-weighted `alpha_bias` in `[-22.0, +22.0]` plus any matching winning strategy.
+pub def vdb_query_knn(
+    db: &VectorMemoryDB,
+    query: RegimeVector,
+    symbol: &str,
+    asset_class: i64,
+    k: i64,
+) -> VectorRecall effect alloc {
+    val n = list_len(&db.entries)
+    if n == 0 {
+        return VectorRecall {}
+    }
+    val top_k = if k < 1 {
+        5
+    } else if k > 12 {
+        12
+    } else {
+        k
+    }
+    val used: list<i64> = list()
+    var matches = 0
+    var best_sim = 0.0
+    var sum_sim = 0.0
+    var outcome_weight = 0.0
+    var outcome_vote = 0.0
+    var win_weight = 0.0
+    var best_strat_sim = 0.0
+    var has_strat = false
+    var best_strat = StrategyParams {}
+
+    // Also inspect all PROMOTED_REGIME_STRATEGY entries directly for strategy warm-recall
+    for s_i in 0..n {
+        val es = list_get(&db.entries, s_i)
+        if es.kind == 1 && es.reward_bps > 0.0 {
+            val raw_s = cosine_similarity(query, es.vec)
+            val bonus_s = if es.symbol == symbol {
+                raw_s * 1.10
+            } else if es.asset_class == asset_class {
+                raw_s * 1.04
+            } else {
+                raw_s
+            }
+            val sim_s = clamp_v(bonus_s, -1.0, 1.0)
+            if sim_s >= 0.72 && sim_s > best_strat_sim {
+                best_strat_sim = sim_s
+                has_strat = true
+                best_strat = es.params
+            }
+        }
+    }
+
+    for _pick in 0..top_k {
+        var best_idx = -1
+        var best_val = 0.50
+        for i in 0..n {
+            var already = false
+            for u in 0..list_len(&used) {
+                if list_get(&used, u) == i {
+                    already = true
+                    break
+                }
+            }
+            if !already {
+                val ent = list_get(&db.entries, i)
+                val raw_sim = cosine_similarity(query, ent.vec)
+                val boosted = if ent.symbol == symbol {
+                    raw_sim * 1.10
+                } else if ent.asset_class == asset_class {
+                    raw_sim * 1.04
+                } else {
+                    raw_sim
+                }
+                val adj_sim = clamp_v(boosted, -1.0, 1.0)
+                if adj_sim > best_val {
+                    best_val = adj_sim
+                    best_idx = i
+                }
+            }
+        }
+        if best_idx < 0 {
+            break
+        }
+        list_push(used, best_idx)
+        val hit = list_get(&db.entries, best_idx)
+        matches = matches + 1
+        sum_sim = sum_sim + best_val
+        if best_val > best_sim {
+            best_sim = best_val
+        }
+        if hit.kind == 0 {
+            val w = best_val * best_val
+            val rw = clamp_v(hit.reward_bps / 60.0, -2.0, 2.0)
+            val dir_f = if hit.direction < 0 { -1.0 } else { 1.0 }
+            outcome_vote = outcome_vote + w * rw * dir_f
+            outcome_weight = outcome_weight + w
+            if hit.reward_bps > 0.0 {
+                win_weight = win_weight + w
+            }
+        }
+    }
+
+    val avg_sim = if matches > 0 { sum_sim / to_f64(matches) } else { 0.0 }
+    val alpha_bias = if outcome_weight > 0.001 {
+        clamp_v((outcome_vote / outcome_weight) * 14.0, -22.0, 22.0)
+    } else {
+        0.0
+    }
+    val wr = if outcome_weight > 0.001 { win_weight / outcome_weight } else { 0.0 }
+    return VectorRecall {
+        matches: matches,
+        best_sim: best_sim,
+        avg_sim: avg_sim,
+        alpha_bias: alpha_bias,
+        win_rate: wr,
+        has_strategy: has_strat,
+        recalled_params: best_strat,
+    }
+}
+
+def append_params_kv(out_in: &str, pfx: &str, p: StrategyParams) -> str effect alloc {
+    var out = out_in.clone()
+    out = out + pfx + "_w_ema=" + fmt_f6(p.w_ema) + "\n"
+    out = out + pfx + "_w_rsi=" + fmt_f6(p.w_rsi) + "\n"
+    out = out + pfx + "_w_bb=" + fmt_f6(p.w_bb) + "\n"
+    out = out + pfx + "_w_roc=" + fmt_f6(p.w_roc) + "\n"
+    out = out + pfx + "_w_vol=" + fmt_f6(p.w_vol) + "\n"
+    out = out + pfx + "_w_macro=" + fmt_f6(p.w_macro) + "\n"
+    out = out + pfx + "_w_vwap=" + fmt_f6(p.w_vwap) + "\n"
+    out = out + pfx + "_w_breakout=" + fmt_f6(p.w_breakout) + "\n"
+    out = out + pfx + "_buy_thresh=" + fmt_f6(p.buy_thresh) + "\n"
+    out = out + pfx + "_sell_thresh=" + fmt_f6(p.sell_thresh) + "\n"
+    out = out + pfx + "_short_thresh=" + fmt_f6(p.short_thresh) + "\n"
+    out = out + pfx + "_cover_thresh=" + fmt_f6(p.cover_thresh) + "\n"
+    out = out + pfx + "_allow_short=" + (if p.allow_short { "1" } else { "0" }) + "\n"
+    out = out + pfx + "_size_frac=" + fmt_f6(p.size_frac) + "\n"
+    out = out + pfx + "_stop_bps=" + fmt_f6(p.stop_bps) + "\n"
+    out = out + pfx + "_tp_bps=" + fmt_f6(p.tp_bps) + "\n"
+    out = out + pfx + "_atr_mult=" + fmt_f6(p.atr_stop_mult) + "\n"
+    out = out + pfx + "_trail_mult=" + fmt_f6(p.trail_atr_mult) + "\n"
+    out = out + pfx + "_min_er=" + fmt_f6(p.min_er) + "\n"
+    return out
+}
+
+def brain_file_path_prefixed(data_dir: str, prefix: &str, symbol: &str) -> str effect alloc {
+    val pfx = if len(prefix) > 0 { prefix } else { "brain" }
+    return data_dir + "/" + pfx + "_" + sanitize_sym(symbol) + ".db"
+}
+
+def brain_file_path(data_dir: &str, symbol: &str) -> str effect alloc {
+    return brain_file_path_prefixed(data_dir.clone(), "brain", symbol)
+}
+
+/// Persist full per-asset paper account state + learned `StrategyParams` to `<prefix>_<SYM>.db`.
+pub def save_symbol_brain_prefixed(
+    data_dir: &str,
+    prefix: &str,
+    symbol: &str,
+    acc: Account,
+    lrn: &LearnerState,
+) -> bool effect fs, alloc {
+    var s = "symbol=" + symbol.clone() + "\n"
+    s = s + "acc_start=" + fmt_f6(acc.starting_cash) + "\n"
+    s = s + "acc_cash=" + fmt_f6(acc.cash) + "\n"
+    s = s + "acc_pos=" + fmt_f6(acc.pos_qty) + "\n"
+    s = s + "acc_scol=" + fmt_f6(acc.short_collateral) + "\n"
+    s = s + "acc_entry=" + fmt_f6(acc.avg_entry) + "\n"
+    s = s + "acc_stop=" + fmt_f6(acc.stop_price) + "\n"
+    s = s + "acc_tp=" + fmt_f6(acc.take_profit) + "\n"
+    s = s + "acc_trail=" + fmt_f6(acc.trail_dist_bps) + "\n"
+    s = s + "acc_peak=" + fmt_f6(acc.peak_equity) + "\n"
+    s = s + "acc_dd=" + fmt_f6(acc.max_drawdown_pct) + "\n"
+    s = s + "acc_rpnl=" + fmt_f6(acc.realized_pnl) + "\n"
+    s = s + "acc_gp=" + fmt_f6(acc.gross_profit) + "\n"
+    s = s + "acc_gl=" + fmt_f6(acc.gross_loss) + "\n"
+    s = s + "acc_fees=" + fmt_f6(acc.fees_paid) + "\n"
+    s = s + "acc_trades=" + to_str(acc.total_trades) + "\n"
+    s = s + "acc_wins=" + to_str(acc.winning_trades) + "\n"
+    s = s + "acc_losses=" + to_str(acc.losing_trades) + "\n"
+    s = s + "acc_consec=" + to_str(acc.consecutive_losses) + "\n"
+    s = s + "acc_fee_bps=" + fmt_f6(acc.fee_bps) + "\n"
+    s = s + "acc_slip_bps=" + fmt_f6(acc.slip_bps) + "\n"
+    s = s + "lrn_oos=" + fmt_f6(lrn.best_oos_pnl) + "\n"
+    s = s + "lrn_upd=" + to_str(lrn.updates) + "\n"
+    s = s + "lrn_ep=" + to_str(lrn.episodes_trained) + "\n"
+    s = s + "lrn_seed=" + to_str(lrn.rng_seed) + "\n"
+    s = append_params_kv(s, "p", lrn.params)
+    s = append_params_kv(s, "bp", lrn.best_params)
+
+    val path = brain_file_path_prefixed(data_dir.clone(), prefix, symbol)
+    return when write_text(path, s) {
+        ok(_b) => true,
+        err(_e) => false,
+    }
+}
+
+/// Persist full per-asset paper account state + learned `StrategyParams` to `brain_<SYM>.db`.
+pub def save_symbol_brain(
+    data_dir: &str,
+    symbol: &str,
+    acc: Account,
+    lrn: &LearnerState,
+) -> bool effect fs, alloc {
+    return save_symbol_brain_prefixed(data_dir, "brain", symbol, acc, lrn)
+}
+
+def find_kv(lines: &list<str>, key: &str, fallback: str) -> str effect alloc {
+    val pat = key + "="
+    val plen = len(pat)
+    for i in 0..list_len(lines) {
+        val ln = list_get(lines, i)
+        if len(ln) >= plen && slice(ln, 0, plen) == pat {
+            return slice(ln, plen, len(ln))
+        }
+    }
+    return fallback
+}
+
+def read_params_kv(
+    lines: &list<str>,
+    pfx: &str,
+    base: StrategyParams,
+) -> StrategyParams effect alloc {
+    return StrategyParams {
+        w_ema: parse_signed_f64(find_kv(lines, pfx + "_w_ema", ""), base.w_ema),
+        w_rsi: parse_signed_f64(find_kv(lines, pfx + "_w_rsi", ""), base.w_rsi),
+        w_bb: parse_signed_f64(find_kv(lines, pfx + "_w_bb", ""), base.w_bb),
+        w_roc: parse_signed_f64(find_kv(lines, pfx + "_w_roc", ""), base.w_roc),
+        w_vol: parse_signed_f64(find_kv(lines, pfx + "_w_vol", ""), base.w_vol),
+        w_macro: parse_signed_f64(find_kv(lines, pfx + "_w_macro", ""), base.w_macro),
+        w_vwap: parse_signed_f64(find_kv(lines, pfx + "_w_vwap", ""), base.w_vwap),
+        w_breakout: parse_signed_f64(find_kv(lines, pfx + "_w_breakout", ""), base.w_breakout),
+        buy_thresh: parse_signed_f64(find_kv(lines, pfx + "_buy_thresh", ""), base.buy_thresh),
+        sell_thresh: parse_signed_f64(find_kv(lines, pfx + "_sell_thresh", ""), base.sell_thresh),
+        short_thresh: parse_signed_f64(
+            find_kv(lines, pfx + "_short_thresh", ""),
+            base.short_thresh,
+        ),
+        cover_thresh: parse_signed_f64(
+            find_kv(lines, pfx + "_cover_thresh", ""),
+            base.cover_thresh,
+        ),
+        allow_short: parse_signed_i64(find_kv(lines, pfx + "_allow_short", "1"), 1) != 0,
+        size_frac: parse_signed_f64(find_kv(lines, pfx + "_size_frac", ""), base.size_frac),
+        stop_bps: parse_signed_f64(find_kv(lines, pfx + "_stop_bps", ""), base.stop_bps),
+        tp_bps: parse_signed_f64(find_kv(lines, pfx + "_tp_bps", ""), base.tp_bps),
+        atr_stop_mult: parse_signed_f64(find_kv(lines, pfx + "_atr_mult", ""), base.atr_stop_mult),
+        trail_atr_mult: parse_signed_f64(
+            find_kv(lines, pfx + "_trail_mult", ""),
+            base.trail_atr_mult,
+        ),
+        min_er: parse_signed_f64(find_kv(lines, pfx + "_min_er", ""), base.min_er),
+    }
+}
+
+/// Restore persisted account & learned `StrategyParams` for `symbol` if `<prefix>_<SYM>.db` exists.
+pub def load_symbol_brain_prefixed(
+    data_dir: &str,
+    prefix: &str,
+    symbol: &str,
+    default_cash: f64,
+    default_seed: i64,
+) -> (Account, LearnerState, bool) effect fs, alloc {
+    val def_acc = account_new_for_asset(default_cash, symbol.clone())
+    val def_lrn = learner_new(default_seed)
+    val path = brain_file_path_prefixed(data_dir.clone(), prefix, symbol.clone())
+    if !path_exists(path.clone()) {
+        return (def_acc, def_lrn, false)
+    }
+    return when read_lines(path) {
+        ok(lines) => {
+            if list_len(lines) < 10 {
+                (def_acc, def_lrn, false)
+            } else {
+                val acc = Account {
+                    starting_cash: parse_signed_f64(
+                        find_kv(&lines, "acc_start", ""),
+                        def_acc.starting_cash,
+                    ),
+                    cash: parse_signed_f64(find_kv(&lines, "acc_cash", ""), def_acc.cash),
+                    pos_qty: parse_signed_f64(find_kv(&lines, "acc_pos", ""), 0.0),
+                    short_collateral: parse_signed_f64(find_kv(&lines, "acc_scol", ""), 0.0),
+                    avg_entry: parse_signed_f64(find_kv(&lines, "acc_entry", ""), 0.0),
+                    stop_price: parse_signed_f64(find_kv(&lines, "acc_stop", ""), 0.0),
+                    take_profit: parse_signed_f64(find_kv(&lines, "acc_tp", ""), 0.0),
+                    trail_dist_bps: parse_signed_f64(find_kv(&lines, "acc_trail", ""), 0.0),
+                    peak_equity: parse_signed_f64(
+                        find_kv(&lines, "acc_peak", ""),
+                        def_acc.peak_equity,
+                    ),
+                    max_drawdown_pct: parse_signed_f64(find_kv(&lines, "acc_dd", ""), 0.0),
+                    realized_pnl: parse_signed_f64(find_kv(&lines, "acc_rpnl", ""), 0.0),
+                    gross_profit: parse_signed_f64(find_kv(&lines, "acc_gp", ""), 0.0),
+                    gross_loss: parse_signed_f64(find_kv(&lines, "acc_gl", ""), 0.0),
+                    fees_paid: parse_signed_f64(find_kv(&lines, "acc_fees", ""), 0.0),
+                    total_trades: parse_signed_i64(find_kv(&lines, "acc_trades", "0"), 0),
+                    winning_trades: parse_signed_i64(find_kv(&lines, "acc_wins", "0"), 0),
+                    losing_trades: parse_signed_i64(find_kv(&lines, "acc_losses", "0"), 0),
+                    consecutive_losses: parse_signed_i64(find_kv(&lines, "acc_consec", "0"), 0),
+                    fee_bps: parse_signed_f64(find_kv(&lines, "acc_fee_bps", ""), def_acc.fee_bps),
+                    slip_bps: parse_signed_f64(
+                        find_kv(&lines, "acc_slip_bps", ""),
+                        def_acc.slip_bps,
+                    ),
+                }
+                val p = read_params_kv(&lines, "p", def_lrn.params)
+                val bp = read_params_kv(&lines, "bp", def_lrn.best_params)
+                val lrn = LearnerState {
+                    params: p,
+                    best_params: bp,
+                    best_oos_pnl: parse_signed_f64(
+                        find_kv(&lines, "lrn_oos", "-999999.0"),
+                        -999999.0,
+                    ),
+                    updates: parse_signed_i64(find_kv(&lines, "lrn_upd", "0"), 0),
+                    episodes_trained: parse_signed_i64(find_kv(&lines, "lrn_ep", "0"), 0),
+                    rng_seed: parse_signed_i64(find_kv(&lines, "lrn_seed", ""), def_lrn.rng_seed),
+                }
+                (acc, lrn, true)
+            }
+        },
+        err(_e) => (def_acc, def_lrn, false),
+    }
+}
+
+/// Restore persisted account & learned `StrategyParams` for `symbol` if `brain_<SYM>.db` exists.
+pub def load_symbol_brain(
+    data_dir: &str,
+    symbol: &str,
+    default_cash: f64,
+    default_seed: i64,
+) -> (Account, LearnerState, bool) effect fs, alloc {
+    return load_symbol_brain_prefixed(data_dir, "brain", symbol, default_cash, default_seed)
+}
+
+/// Append one signed trade fill + Vector DB recall telemetry to `<data_dir>/trade_journal.jsonl`.
+pub def append_trade_journal(
+    data_dir: &str,
+    symbol: &str,
+    fl: &TradeFill,
+    eq_zar: f64,
+    vdb_sim: f64,
+    vdb_bias: f64,
+) -> bool effect fs, alloc {
+    val line = "{\"symbol\":\""
+        + symbol
+        + "\",\"bar\":"
+        + to_str(fl.bar_idx)
+        + ",\"side\":\""
+        + fl.side
+        + "\",\"price\":"
+        + fmt_f6(fl.price)
+        + ",\"qty\":"
+        + fmt_f6(fl.qty)
+        + ",\"fee_zar\":"
+        + fmt_f6(fl.fee)
+        + ",\"pnl_zar\":"
+        + fmt_f6(fl.pnl)
+        + ",\"eq_zar\":"
+        + fmt_f6(eq_zar)
+        + ",\"gen\":"
+        + to_str(fl.gen)
+        + ",\"reason\":\""
+        + fl.reason
+        + "\",\"vdb_sim\":"
+        + fmt_f6(vdb_sim)
+        + ",\"vdb_bias\":"
+        + fmt_f6(vdb_bias)
+        + ",\"sig\":\""
+        + fl.sig_short
+        + "\"}\n"
+    return when append_text(data_dir + "/trade_journal.jsonl", line) {
+        ok(_b) => true,
+        err(_e) => false,
+    }
+}

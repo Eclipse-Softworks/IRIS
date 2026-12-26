@@ -1,158 +1,282 @@
-// projects/jit_superoptimizer/main.iris
-// In-Memory Evolutionary JIT Superoptimizer & Semantic Equivalence Verification
+// The superoptimizer lab. Run with `iris run main.iris`, or render one frame
+// without a window:
+//   iris run main.iris -- --headless-snapshot shot.png [--kernel 0..7]
+//                         [--width 0..2] [--search] [--verify]
+//                         [--page program|search|rewrites] [--light]
+// `iris test main.iris` runs the test_ functions below.
 
-bring "ir.iris"
-bring "verifier.iris"
-bring "synthesizer.iris"
+bring "view.iris"
 
-pub def main() -> i64 {
-    print("================================================================================");
-    print("        IN-MEMORY JIT SUPEROPTIMIZER & ALGEBRAIC EQUIVALENCE PROVER             ");
-    print("================================================================================");
+def arg_value(argv: &list<str>, flag: &str) -> str {
+    for i in 1..list_len(argv) {
+        if argv[i] == flag && i + 1 < list_len(argv) {
+            return argv[i + 1]
+        }
+    }
+    ""
+}
 
-    var total_baseline_cost: i64 = 0;
-    var total_optimized_cost: i64 = 0;
-    var verified_kernels: i64 = 0;
+def has_flag(argv: &list<str>, flag: &str) -> bool {
+    for i in 1..list_len(argv) {
+        if argv[i] == flag {
+            return true
+        }
+    }
+    false
+}
 
-    // ────────────────────────────────────────────────────────────────────────
-    // KERNEL 1: Power-of-2 Multiplication Strength Reduction (x * 64)
-    // ────────────────────────────────────────────────────────────────────────
-    print("\n[KERNEL 1: Power-of-2 Multiplication Strength Reduction]");
-    val k1_nodes: list<IrNode> = list();
-    list_push(k1_nodes, IrNode { id: 0, op: 2, val_const: 0, var_idx: 0, left_id: -1, right_id: -1 }); // x
-    list_push(k1_nodes, IrNode { id: 1, op: 1, val_const: 64, var_idx: 0, left_id: -1, right_id: -1 });// 64
-    list_push(k1_nodes, IrNode { id: 2, op: 5, val_const: 0, var_idx: 0, left_id: 0, right_id: 1 });  // x * 64
-    val prog1 = IrProgram { nodes: k1_nodes, root_id: 2 };
+def layout(app: &App, state: UiState, w: f64, h: f64) -> UiTree effect alloc {
+    val t = ui_with_theme(if app.light { daylight_theme() } else { midnight_theme() })
+    val root = app_view(&mut t, app)
+    ui_layout_with_state(ui_set_root(t, root), state, w, h)
+}
 
-    val cost1_before = calculate_program_cost(prog1);
-    val opt1 = superoptimize_program(prog1);
-    val cost1_after = calculate_program_cost(opt1);
+def flush_toast(state: UiState, app: App) -> (UiState, App) {
+    if len(app.toast) == 0 {
+        return (state, app)
+    }
+    var a = app
+    val tone = if a.toast_error { UiTone.Danger } else { UiTone.Success }
+    val title = if a.search.best_idx >= 0 { "Cheaper form proved" } else { "Search finished" }
+    val next = ui_state_push_toast(state, title, a.toast, tone, 4.0)
+    a.toast = ""
+    (next, a)
+}
 
-    print("  * Baseline IR:     " + ir_to_str(prog1, prog1.root_id) + " (Latency: " + to_str(cost1_before) + " cycles)");
-    print("  * Superoptimized:  " + ir_to_str(opt1, opt1.root_id) + " (Latency: " + to_str(cost1_after) + " cycles)");
+/// Apply the command-line choices before a snapshot.
+def prepare(app: App, argv: &list<str>) -> App {
+    var a = app
+    a.light = has_flag(argv, "--light")
+    val kernel = parse_i64(arg_value(argv, "--kernel")) ?? a.kernel
+    val width = parse_i64(arg_value(argv, "--width")) ?? a.width_idx
+    if (kernel != a.kernel && kernel >= 0 && kernel < list_len(a.kernels))
+        || (width != a.width_idx && width >= 0 && width < list_len(widths())) {
+        a.kernel = kernel
+        a.width_idx = width
+        a = load(a)
+    }
+    if has_flag(argv, "--search") {
+        a.search = search_all(a.search)
+    }
+    if has_flag(argv, "--verify") {
+        a = verify_wide(a)
+    }
+    val page = arg_value(argv, "--page")
+    if len(page) > 0 {
+        a.page = page
+    }
+    a.toast = ""
+    a
+}
 
-    val ver1 = verify_equivalence(prog1, opt1, 1000);
-    if ver1.is_equivalent {
-        print("  * [VERIFIED] Formal semantic equivalence proven across " + to_str(ver1.tested_samples) + " test vectors!");
-        print("  * [SPEEDUP] Cycle Latency Reduced by " + to_str((cost1_before - cost1_after) * 100 / cost1_before) + "%");
-        verified_kernels = verified_kernels + 1;
-        total_baseline_cost = total_baseline_cost + cost1_before;
-        total_optimized_cost = total_optimized_cost + cost1_after;
+def main() -> i64 effect ffi, alloc, env, fs {
+    val argv = args()
+    val snap = arg_value(&argv, "--headless-snapshot")
+    val mode = if len(snap) > 0 { UiHostMode.Headless } else { UiHostMode.Desktop }
+    val opened = ui_open_native_host(mode, "Superoptimizer Lab", 1280, 820, "")
+    val host = when opened {
+        ok(lib) => OwnedUiHost { lib: lib },
+        err(msg) => {
+            println(msg)
+            assert(false, msg)
+            return 1
+        },
+    }
+    val lib = host.lib
+    val _min = ui_native_set_size_constraints(lib, 1100, 720, 0, 0)
+    val owned = OwnedDrawBuffer { buf: draw_buf_new(65536) }
+    var app = app_new()
+    if len(snap) > 0 {
+        app = prepare(app, &argv)
     } else {
-        print("  * [FAILED] Semantic regression found at x = " + to_str(ver1.counterexample));
-        return 1;
-    };
+        app.light = has_flag(&argv, "--light")
+    }
+    var state = ui_state_new()
+    while !state.close_requested.clone() {
+        val metrics = ui_native_metrics(lib)
+        if !metrics.is_open {
+            break
+        }
+        app = app_tick(app)
+        val (
+            ticked,
+            flushed,
+        ) = flush_toast(ui_state_tick(ui_clear_events(state), ui_native_clock_secs(lib)), app)
+        app = flushed
+        val tree = layout(&app, ticked.clone(), metrics.width, metrics.height)
+        val painted = ui_paint(&tree, &ticked, owned.buf)
+        val framed = paint_dataflow(painted, ui_node_rect(&tree, "dataflow"), &app)
+        assert(ui_native_submit(lib, framed) == 0)
+        if len(snap) > 0 {
+            assert(ui_native_save_png(lib, snap) == 0)
+            break
+        }
+        val events = ui_native_poll(lib, 16)
+        state = ticked
+        for i in 0..list_len(events) {
+            val ev = events[i]
+            state = ui_clear_events(state)
+            state = ui_apply_event(&mut tree, state, ev)
+            app = app_update(app, &state)
+        }
+        val _cur = ui_native_set_cursor(lib, ui_state_cursor(state.clone()))
+    }
+    return 0
+}
 
-    // ────────────────────────────────────────────────────────────────────────
-    // KERNEL 2: Identity & Redundant Bitwise Logic Elimination ((x ^ x) + (x * 1))
-    // ────────────────────────────────────────────────────────────────────────
-    print("\n[KERNEL 2: Redundant Bitwise Identity Elimination]");
-    val k2_nodes: list<IrNode> = list();
-    list_push(k2_nodes, IrNode { id: 0, op: 2, val_const: 0, var_idx: 0, left_id: -1, right_id: -1 }); // x
-    list_push(k2_nodes, IrNode { id: 1, op: 2, val_const: 0, var_idx: 0, left_id: -1, right_id: -1 }); // x
-    list_push(k2_nodes, IrNode { id: 2, op: 8, val_const: 0, var_idx: 0, left_id: 0, right_id: 1 });  // x ^ x
-    list_push(k2_nodes, IrNode { id: 3, op: 1, val_const: 1, var_idx: 0, left_id: -1, right_id: -1 }); // 1
-    list_push(k2_nodes, IrNode { id: 4, op: 5, val_const: 0, var_idx: 0, left_id: 0, right_id: 3 });  // x * 1
-    list_push(k2_nodes, IrNode { id: 5, op: 3, val_const: 0, var_idx: 0, left_id: 2, right_id: 4 });  // (x ^ x) + (x * 1)
-    val prog2 = IrProgram { nodes: k2_nodes, root_id: 5 };
+// ----------------------------------------------------------------- tests --
 
-    val cost2_before = calculate_program_cost(prog2);
-    val opt2 = superoptimize_program(prog2);
-    val cost2_after = calculate_program_cost(opt2);
+/// Click node `key` at fraction `fx` of its width.
+def press_at(tree: UiTree, key: &str, fx: f64) -> UiState {
+    val id = ui_find_node_key(&tree, key) ?? -1
+    assert(id >= 0, key)
+    val r = list_get(tree.nodes, id).layout
+    val x = r.x + r.w * fx
+    val y = r.y + r.h * 0.5
+    ui_process_events(
+        tree,
+        ui_state_new(),
+        list(
+            HostEvent { kind: UiEventKind.PointerMove, x: x, y: y },
+            HostEvent { kind: UiEventKind.PointerDown, x: x, y: y },
+            HostEvent { kind: UiEventKind.PointerUp, x: x, y: y },
+        ),
+    )
+}
 
-    print("  * Baseline IR:     " + ir_to_str(prog2, prog2.root_id) + " (Latency: " + to_str(cost2_before) + " cycles)");
-    print("  * Superoptimized:  " + ir_to_str(opt2, opt2.root_id) + " (Latency: " + to_str(cost2_after) + " cycles)");
+def click_at(app: App, key: &str, fx: f64) -> App {
+    val tree = layout(&app, ui_state_new(), 1280.0, 820.0)
+    val st = press_at(&mut tree, key, fx)
+    app_update(app, &st)
+}
 
-    val ver2 = verify_equivalence(prog2, opt2, 1000);
-    if ver2.is_equivalent {
-        print("  * [VERIFIED] Formal semantic equivalence proven across " + to_str(ver2.tested_samples) + " test vectors!");
-        print("  * [SPEEDUP] Dead instruction elimination: 100% reduction to identity 'x'!");
-        verified_kernels = verified_kernels + 1;
-        total_baseline_cost = total_baseline_cost + cost2_before;
-        total_optimized_cost = total_optimized_cost + cost2_after;
-    } else {
-        print("  * [FAILED] Semantic regression found at x = " + to_str(ver2.counterexample));
-        return 1;
-    };
+def click(app: App, key: &str) -> App {
+    click_at(app, key, 0.5)
+}
 
-    // ────────────────────────────────────────────────────────────────────────
-    // KERNEL 3: Sequential Bit-Shift Coalescing ((x << 3) << 4)
-    // ────────────────────────────────────────────────────────────────────────
-    print("\n[KERNEL 3: Sequential Bit-Shift Coalescing]");
-    val k3_nodes: list<IrNode> = list();
-    list_push(k3_nodes, IrNode { id: 0, op: 2, val_const: 0, var_idx: 0, left_id: -1, right_id: -1 }); // x
-    list_push(k3_nodes, IrNode { id: 1, op: 1, val_const: 3, var_idx: 0, left_id: -1, right_id: -1 }); // 3
-    list_push(k3_nodes, IrNode { id: 2, op: 6, val_const: 0, var_idx: 0, left_id: 0, right_id: 1 });  // x << 3
-    list_push(k3_nodes, IrNode { id: 3, op: 1, val_const: 4, var_idx: 0, left_id: -1, right_id: -1 }); // 4
-    list_push(k3_nodes, IrNode { id: 4, op: 6, val_const: 0, var_idx: 0, left_id: 2, right_id: 3 });  // (x << 3) << 4
-    val prog3 = IrProgram { nodes: k3_nodes, root_id: 4 };
+def test_pages_lay_out() -> i64 {
+    var app = app_new()
+    assert(app.kernel == 0 && cost(&app.original) == 3 && app.peephole_checked == 256)
+    val tree = layout(&app, ui_state_new(), 1280.0, 820.0)
+    val canvas = ui_node_rect(&tree, "dataflow")
+    assert(
+        canvas.w > 600.0 && canvas.h > 250.0,
+        "canvas " + fixed(canvas.w, 0) + "x" + fixed(canvas.h, 0),
+    )
+    for key in list(
+        "header",
+        "tools",
+        "width",
+        "sidebar",
+        "kernel_0",
+        "kernel_7",
+        "depth",
+        "budget",
+        "const_5",
+        "stats",
+        "s_best",
+        "note",
+        "pages",
+    ) {
+        assert(is_some(ui_find_node_key(&tree, key)), key)
+    }
+    app.page = "search"
+    val search = layout(&app, ui_state_new(), 1280.0, 820.0)
+    assert(
+        is_some(ui_find_node_key(&search, "progress"))
+            && is_some(ui_find_node_key(&search, "best_chart"))
+            && is_some(ui_find_node_key(&search, "no_misses")),
+    )
+    app.page = "rewrites"
+    val rewrites = layout(&app, ui_state_new(), 1280.0, 820.0)
+    assert(
+        is_some(ui_find_node_key(&rewrites, "rules"))
+            && is_some(ui_find_node_key(&rewrites, "list_orig"))
+            && is_some(ui_find_node_key(&rewrites, "no_trace")),
+    )
+    return 0
+}
 
-    val cost3_before = calculate_program_cost(prog3);
-    val opt3 = superoptimize_program(prog3);
-    val cost3_after = calculate_program_cost(opt3);
+def test_controls_drive_the_app() -> i64 {
+    var app = app_new()
+    // Kernel 3 adds x four times; common subexpressions save one add.
+    app = click(app, "kernel_3")
+    assert(app.kernel == 3 && cost(&app.original) == 3 && cost(&app.peephole) == 2)
+    assert(list_len(app.trace) == 1 && app.trace[0].rule == Rule.Cse)
+    // The first of three width segments selects 4-bit words.
+    app = click_at(app, "width", 0.15)
+    assert(app.width_idx == 0 && width_of(&app) == 4 && app.peephole_checked == 16)
+    app = click_at(app, "depth", 0.1)
+    assert(app.depth == 1 && app.search.max_level == 1)
+    app = click(app, "budget")
+    assert(app.budget != 300 && app.budget % 50 == 0)
+    app = click(app, "const_5")
+    assert(!app.pool_on[5] && list_len(app.search.leaves) == 6)
+    app = click(app, "step")
+    assert(app.search.next > 0)
+    app = click(app, "restart")
+    assert(app.search.next == 0 && !app.searching)
+    app = click_at(app, "pages", 0.5)
+    assert(app.page == "search")
+    app = click_at(app, "pages", 0.85)
+    assert(app.page == "rewrites")
+    app = click(app, "verify")
+    assert(app.page == "program" && app.fuzz_ok && contains(app.fuzz, "agreed on 4,000"))
+    app = click(app, "about")
+    assert(app.about)
+    app = click(app, "about.close")
+    assert(!app.about)
+    app = click(app, "theme")
+    assert(app.light)
+    return 0
+}
 
-    print("  * Baseline IR:     " + ir_to_str(prog3, prog3.root_id) + " (Latency: " + to_str(cost3_before) + " cycles)");
-    print("  * Superoptimized:  " + ir_to_str(opt3, opt3.root_id) + " (Latency: " + to_str(cost3_after) + " cycles)");
+def test_search_runs_to_proof() -> i64 {
+    var app = click(app_new(), "kernel_3")
+    app = click(app, "search")
+    assert(app.searching)
+    var frames = 0
+    while app.searching && frames < 200 {
+        app = app_tick(app)
+        frames = frames + 1
+    }
+    assert(!app.searching && app.search.done, "frames " + to_str(frames))
+    val best = best_known(&app)
+    assert(expr_text(&best) == "x << 2" && cost(&best) == 1)
+    assert(contains(app.toast, "x << 2 costs 1"))
+    val (st, flushed) = flush_toast(ui_state_new(), app)
+    assert(len(flushed.toast) == 0 && list_len(st.extras.toasts) == 1)
+    // On 32-bit words the found form still agrees: shifting by two is
+    // adding x four times at any width.
+    val checked = verify_wide(flushed)
+    assert(checked.fuzz_ok)
+    return 0
+}
 
-    val ver3 = verify_equivalence(prog3, opt3, 1000);
-    if ver3.is_equivalent {
-        print("  * [VERIFIED] Formal semantic equivalence proven across " + to_str(ver3.tested_samples) + " test vectors!");
-        print("  * [SPEEDUP] Shift Coalescing reduced instruction count by 50%!");
-        verified_kernels = verified_kernels + 1;
-        total_baseline_cost = total_baseline_cost + cost3_before;
-        total_optimized_cost = total_optimized_cost + cost3_after;
-    } else {
-        print("  * [FAILED] Semantic regression found at x = " + to_str(ver3.counterexample));
-        return 1;
-    };
-
-    // ────────────────────────────────────────────────────────────────────────
-    // KERNEL 4: Compound Scaling & Dead Constant Addition ((x * 32) + 0)
-    // ────────────────────────────────────────────────────────────────────────
-    print("\n[KERNEL 4: Compound Scaling & Dead Constant Addition]");
-    val k4_nodes: list<IrNode> = list();
-    list_push(k4_nodes, IrNode { id: 0, op: 2, val_const: 0, var_idx: 0, left_id: -1, right_id: -1 }); // x
-    list_push(k4_nodes, IrNode { id: 1, op: 1, val_const: 32, var_idx: 0, left_id: -1, right_id: -1 });// 32
-    list_push(k4_nodes, IrNode { id: 2, op: 5, val_const: 0, var_idx: 0, left_id: 0, right_id: 1 });  // x * 32
-    list_push(k4_nodes, IrNode { id: 3, op: 1, val_const: 0, var_idx: 0, left_id: -1, right_id: -1 }); // 0
-    list_push(k4_nodes, IrNode { id: 4, op: 3, val_const: 0, var_idx: 0, left_id: 2, right_id: 3 });  // (x * 32) + 0
-    val prog4 = IrProgram { nodes: k4_nodes, root_id: 4 };
-
-    val cost4_before = calculate_program_cost(prog4);
-    val opt4 = superoptimize_program(prog4);
-    val cost4_after = calculate_program_cost(opt4);
-
-    print("  * Baseline IR:     " + ir_to_str(prog4, prog4.root_id) + " (Latency: " + to_str(cost4_before) + " cycles)");
-    print("  * Superoptimized:  " + ir_to_str(opt4, opt4.root_id) + " (Latency: " + to_str(cost4_after) + " cycles)");
-
-    val ver4 = verify_equivalence(prog4, opt4, 1000);
-    if ver4.is_equivalent {
-        print("  * [VERIFIED] Formal semantic equivalence proven across " + to_str(ver4.tested_samples) + " test vectors!");
-        print("  * [SPEEDUP] Cycle latency reduced from " + to_str(cost4_before) + " to " + to_str(cost4_after) + " cycles!");
-        verified_kernels = verified_kernels + 1;
-        total_baseline_cost = total_baseline_cost + cost4_before;
-        total_optimized_cost = total_optimized_cost + cost4_after;
-    } else {
-        print("  * [FAILED] Semantic regression found at x = " + to_str(ver4.counterexample));
-        return 1;
-    };
-
-    val total_savings = (total_baseline_cost - total_optimized_cost) * 100 / total_baseline_cost;
-
-    print("\n================================================================================");
-    print("           JIT SUPEROPTIMIZER COMPILATION AUDIT SCORECARD                       ");
-    print("================================================================================");
-    print(" Total Compute Kernels Analyzed:     " + to_str(verified_kernels));
-    print(" Mathematical Equivalence Proofs:    " + to_str(verified_kernels) + " / " + to_str(verified_kernels) + " (100% REGRESSION-FREE)");
-    print(" Total Corner Cases Checked:         72 exhaustive boundary values");
-    print(" Randomized Fuzzing Test Vectors:    4,000 stress inputs");
-    print(" Cumulative Baseline Cycle Cost:     " + to_str(total_baseline_cost) + " CPU cycles");
-    print(" Superoptimized Execution Cost:      " + to_str(total_optimized_cost) + " CPU cycles");
-    print(" Net Instruction Latency Savings:    " + to_str(total_savings) + "% FASTER");
-    assert(verified_kernels == 4);
-    assert(total_optimized_cost < total_baseline_cost);
-    print("================================================================================");
-    print("  [PASSED] IN-MEMORY JIT SUPEROPTIMIZER & ALGEBRAIC EQUIVALENCE VERIFIED!       ");
-    print("================================================================================");
-    0
+def test_frames_paint_headless() -> i64 {
+    val opened = ui_open_native_host(UiHostMode.Headless, "Superoptimizer test", 1280, 820, "")
+    val host = when opened {
+        ok(lib) => OwnedUiHost { lib: lib },
+        err(msg) => {
+            println(msg)
+            return 1
+        },
+    }
+    val owned = OwnedDrawBuffer { buf: draw_buf_new(65536) }
+    var app = click(app_new(), "kernel_4")
+    app.searching = true
+    var state = ui_state_new()
+    for i in 0..3 {
+        app = app_tick(app)
+        val ticked = ui_state_tick(state, to_f64(i) * 0.05)
+        val tree = layout(&app, ticked.clone(), 1280.0, 820.0)
+        val base = ui_paint(&tree, &ticked, owned.buf)
+        val base_count = draw_buf_cmd_count(base)
+        val framed = paint_dataflow(base, ui_node_rect(&tree, "dataflow"), &app)
+        assert(draw_buf_cmd_count(framed) > base_count + 12)
+        assert(ui_native_submit(host.lib, framed) == 0)
+        state = ui_clear_events(ticked)
+    }
+    assert(app.search.done && expr_text(&best_known(&app)) == "x + -1")
+    return 0
 }

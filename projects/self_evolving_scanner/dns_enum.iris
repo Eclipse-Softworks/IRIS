@@ -1,0 +1,49 @@
+// Standalone DNS enumeration demo for recon.iris.
+//
+// Authorised use only: only enumerate zones you own or may query. This reads
+// public DNS records through the system resolver; it does not attempt zone
+// transfers or brute-force credentials.
+//
+//   $env:SCAN_DNS="example.com"
+//   iris run projects/self_evolving_scanner/dns_enum.iris
+//
+// Optional wordlist sweep (comma-separated labels):
+//   $env:SCAN_DNS_WORDS="www,mail,dev"
+//   $env:SCAN_DNS_MAX="10"
+
+bring "recon.iris"
+bring std.os
+
+pub def main() -> i64 effect sys, env, alloc {
+    val domain = getenv("SCAN_DNS");
+    if len(domain) == 0 {
+        print("set SCAN_DNS=<domain> to enumerate its public DNS records");
+        return 2
+    };
+
+    print("enumerating public DNS records for " + domain);
+    val report = enumerate_dns(domain);
+    assert(report.domain == domain && report.errors <= report.queries, "the report does not add up");
+    for record in report.records {
+        assert(len(record.kind) > 0 && len(record.value) > 0, "an empty record for " + record.name)
+    };
+    print(dns_json(report));
+    print("queries=" + to_str(report.queries) + " errors=" + to_str(report.errors) +
+        " wildcard=" + to_str(if report.wildcard { 1 } else { 0 }));
+
+    val words = getenv("SCAN_DNS_WORDS");
+    if len(words) > 0 {
+        if report.wildcard {
+            print("subdomain sweep skipped: zone answers wildcard queries")
+        } else {
+            val max = parse_i64(getenv("SCAN_DNS_MAX"));
+            val limit = if is_some(max) { unwrap(max) } else { 25 };
+            val found = enumerate_subdomains(domain, split(words, ","), report.wildcard, limit);
+            for record in found {
+                assert(ends_with(record.name, domain), record.name + " is not part of " + domain)
+            };
+            print("subdomains: " + dns_records_json(found))
+        }
+    };
+    return 0
+}

@@ -40,7 +40,7 @@ pub choice SimEvent {
 }
 
 /// 2D simulation vector in normalized workspace coordinates (`[0..1]`).
-pub record Vec2 {
+pub copy record Vec2 {
     x: f64 = 0.0,
     y: f64 = 0.0,
 }
@@ -118,7 +118,7 @@ pub def body_kinetic_energy(b: Body) -> f64 {
 }
 
 /// Expanding ring shockwave produced by probe dockings, launches, and body mergers.
-pub record Shockwave {
+pub copy record Shockwave {
     x: f64 = 0.5,
     y: f64 = 0.5,
     radius: f64 = 0.01,
@@ -128,7 +128,7 @@ pub record Shockwave {
 }
 
 /// Live simulation parameters tuned from the UI control panel.
-pub record SimConfig {
+pub copy record SimConfig {
     gravity_g: f64 = 0.021,
     time_scale: f64 = 1.0,
     softening: f64 = 0.032,
@@ -137,7 +137,7 @@ pub record SimConfig {
 }
 
 /// Interactive tractor-beam gravity brush state driven by pointer drag.
-pub record BrushInput {
+pub copy record BrushInput {
     active: bool = false,
     x: f64 = 0.5,
     y: f64 = 0.5,
@@ -145,7 +145,7 @@ pub record BrushInput {
 }
 
 /// Real-time energy balance and algebraic-effect mission score counters.
-pub record SimTelemetry {
+pub copy record SimTelemetry {
     kinetic: f64 = 0.0,
     potential: f64 = 0.0,
     total_energy: f64 = 0.0,
@@ -214,7 +214,7 @@ pub def scenario_from_index(idx: i64) -> ScenarioId {
 }
 
 /// Score simulation events through an intercepted algebraic effect handler (`handle ... with`).
-pub def score_sim_events(events: list<SimEvent>) -> i64 {
+pub def score_sim_events(events: &list<SimEvent>) -> i64 {
     var total = 0
     for i in 0..list_len(events) {
         val ev = list_get(events, i)
@@ -251,7 +251,7 @@ def make_body_with_seed(id: i64, spec: Body) -> Body effect alloc {
         vx: spec.vx,
         vy: spec.vy,
         mass: spec.mass,
-        radius: spec.visual_radius(),
+        radius: spec.clone().visual_radius(),
         color_idx: spec.color_idx,
         trail_x: tx,
         trail_y: ty,
@@ -465,7 +465,7 @@ pub def make_scenario(sc: ScenarioId) -> WorldState effect alloc {
         ScenarioId.BlackHoleCollider => build_black_hole_bodies(),
     }
     return WorldState {
-        bodies: bodies,
+        bodies: bodies.clone(),
         waves: list(),
         launch_x: 0.13,
         launch_y: 0.80,
@@ -492,8 +492,8 @@ def color_for_kind(kind: BodyKind) -> i64 {
 pub def spawn_body(
     world: WorldState,
     kind: BodyKind,
-    pos: Vec2,
-    vel: Vec2,
+    pos: &Vec2,
+    vel: &Vec2,
     mass: f64,
 ) -> WorldState effect alloc {
     val next: list<Body> = list()
@@ -563,7 +563,7 @@ pub def clear_debris(world: WorldState) -> WorldState effect alloc {
     }
 }
 
-def accel_on_body(idx: i64, bodies: list<Body>, cfg: SimConfig, brush: BrushInput) -> Vec2 {
+def accel_on_body(idx: i64, bodies: &list<Body>, cfg: &SimConfig, brush: &BrushInput) -> Vec2 {
     val b = list_get(bodies, idx)
     val eps2 = cfg.softening * cfg.softening + 0.0004
     var ax = 0.0
@@ -621,8 +621,8 @@ def append_trail_point(
 
 def integrate_substep(
     bodies: list<Body>,
-    cfg: SimConfig,
-    brush: BrushInput,
+    cfg: &SimConfig,
+    brush: &BrushInput,
     sub_dt: f64,
     record_trail: bool,
 ) -> list<Body> effect alloc {
@@ -698,7 +698,7 @@ def combine_bodies(a: Body, b: Body) -> Body {
         vx: merged.vx,
         vy: merged.vy,
         mass: merged.mass,
-        radius: merged.visual_radius(),
+        radius: merged.clone().visual_radius(),
         color_idx: merged.color_idx,
         trail_x: merged.trail_x,
         trail_y: merged.trail_y,
@@ -762,7 +762,7 @@ def resolve_mergers(
 
 def check_beacon_docking(
     bodies: list<Body>,
-    beacon: Vec2,
+    beacon: &Vec2,
     waves: list<Shockwave>,
     events: list<SimEvent>,
 ) -> list<Body> effect alloc {
@@ -791,7 +791,7 @@ def check_beacon_docking(
     return out
 }
 
-def step_waves(waves: list<Shockwave>, dt: f64) -> list<Shockwave> effect alloc {
+def step_waves(waves: &list<Shockwave>, dt: f64) -> list<Shockwave> effect alloc {
     val out: list<Shockwave> = list()
     for i in 0..list_len(waves) {
         val w = list_get(waves, i)
@@ -813,13 +813,13 @@ def step_waves(waves: list<Shockwave>, dt: f64) -> list<Shockwave> effect alloc 
     return out
 }
 
-def compute_telemetry(bodies: list<Body>, cfg: SimConfig, prev: SimTelemetry) -> SimTelemetry {
+def compute_telemetry(bodies: &list<Body>, cfg: &SimConfig, prev: &SimTelemetry) -> SimTelemetry {
     val n = list_len(bodies)
     var ke = 0.0
     var pe = 0.0
     for i in 0..n {
         val bi = list_get(bodies, i)
-        ke = ke + bi.kinetic_energy()
+        ke = ke + bi.clone().kinetic_energy()
         for j in (i + 1)..n {
             val bj = list_get(bodies, j)
             val dist = Vec2 { x: bi.x, y: bi.y }.dist_to(Vec2 { x: bj.x, y: bj.y })
@@ -838,7 +838,7 @@ def compute_telemetry(bodies: list<Body>, cfg: SimConfig, prev: SimTelemetry) ->
     }
 }
 
-def tally_event_counters(prev: SimTelemetry, events: list<SimEvent>) -> SimTelemetry {
+def tally_event_counters(prev: &SimTelemetry, events: &list<SimEvent>) -> SimTelemetry {
     var mergers = prev.mergers
     var dockings = prev.dockings
     for i in 0..list_len(events) {
@@ -867,8 +867,8 @@ def tally_event_counters(prev: SimTelemetry, events: list<SimEvent>) -> SimTelem
 /// Advance N-body physics, collision mergers, shockwaves, and beacon docking by `dt` seconds.
 pub def step_world(
     world: WorldState,
-    cfg: SimConfig,
-    brush: BrushInput,
+    cfg: &SimConfig,
+    brush: &BrushInput,
     dt: f64,
 ) -> (WorldState, list<SimEvent>) effect alloc {
     val events: list<SimEvent> = list()
@@ -879,12 +879,12 @@ pub def step_world(
     val b1 = integrate_substep(world.bodies, cfg, brush, sub_dt, false)
     val b2 = integrate_substep(b1, cfg, brush, sub_dt, true)
     val next_waves = step_waves(world.waves, dt * cfg.time_scale)
-    val merged = resolve_mergers(b2, next_waves, events, cfg.merge_collisions)
+    val merged = resolve_mergers(b2, next_waves.clone(), events.clone(), cfg.merge_collisions)
     val docked = check_beacon_docking(
         merged,
         Vec2 { x: world.beacon_x, y: world.beacon_y },
-        next_waves,
-        events,
+        next_waves.clone(),
+        events.clone(),
     )
     val next_tel = compute_telemetry(docked, cfg, tally_event_counters(world.telemetry, events))
     val next_world = WorldState {
@@ -929,7 +929,7 @@ def body_kind_from_code(code: i64) -> BodyKind {
 }
 
 /// Serialize a `WorldState` snapshot into structured JSON using `std.json`.
-pub def world_to_json(w: WorldState) -> str effect alloc {
+pub def world_to_json(w: &WorldState) -> str effect alloc {
     val body_objs: list<str> = list()
     for i in 0..list_len(w.bodies) {
         val b = list_get(w.bodies, i)
@@ -960,7 +960,7 @@ pub def world_to_json(w: WorldState) -> str effect alloc {
     )
 }
 
-def query_f64_field(raw: str, path: str) -> result<f64, str> effect alloc {
+def query_f64_field(raw: &str, path: &str) -> result<f64, str> effect alloc {
     val tok = trim(json_query(raw, path))
     if len(tok) == 0 {
         return err(f"missing JSON field '{path}'")
@@ -971,7 +971,7 @@ def query_f64_field(raw: str, path: str) -> result<f64, str> effect alloc {
     }
 }
 
-def query_i64_field(raw: str, path: str) -> result<i64, str> effect alloc {
+def query_i64_field(raw: &str, path: &str) -> result<i64, str> effect alloc {
     val tok = trim(json_query(raw, path))
     if len(tok) == 0 {
         return err(f"missing JSON integer '{path}'")
@@ -982,7 +982,7 @@ def query_i64_field(raw: str, path: str) -> result<i64, str> effect alloc {
     }
 }
 
-def parse_body_entry(raw: str, idx: i64, body_id: i64) -> result<Body, str> effect alloc {
+def parse_body_entry(raw: &str, idx: i64, body_id: i64) -> result<Body, str> effect alloc {
     val kind_code = query_i64_field(raw, f"bodies.{idx}.k")?
     val x = query_f64_field(raw, f"bodies.{idx}.x")?
     val y = query_f64_field(raw, f"bodies.{idx}.y")?
@@ -1009,7 +1009,7 @@ def parse_body_entry(raw: str, idx: i64, body_id: i64) -> result<Body, str> effe
 }
 
 /// Deserialize a JSON snapshot produced by `world_to_json` with explicit `result` validation.
-pub def world_from_json(raw: str) -> result<WorldState, str> effect alloc {
+pub def world_from_json(raw: &str) -> result<WorldState, str> effect alloc {
     val sc_str = trim(json_query(raw, "scenario"))
     if len(sc_str) == 0 {
         return err("clipboard text is not a GravForge JSON snapshot")
@@ -1031,7 +1031,7 @@ pub def world_from_json(raw: str) -> result<WorldState, str> effect alloc {
     }
     return ok(
         WorldState {
-            bodies: bodies,
+            bodies: bodies.clone(),
             waves: list(),
             launch_x: lx,
             launch_y: ly,

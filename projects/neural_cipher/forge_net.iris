@@ -31,7 +31,7 @@ pub record AliceBilinearWeights {
 }
 
 /// Hyperparameters governing adversarial DiffTensor training.
-pub record NeuralForgeConfig {
+pub copy record NeuralForgeConfig {
     steps: i64,
     batch_size: i64,
     hidden: i64,
@@ -77,7 +77,7 @@ record EveParams {
     b3: ParamVec,
 }
 
-record CryptShardResult {
+copy record CryptShardResult {
     ok_count: i64,
     flips: i64,
     trials: i64,
@@ -143,7 +143,7 @@ def init_param_vec(rows: i64, cols: i64) -> ParamVec effect alloc, random, time 
     }
 }
 
-def to_ad_param(p: ParamVec) -> DiffTensor effect alloc {
+def to_ad_param(p: &ParamVec) -> DiffTensor effect alloc {
     tensor_ad_parameter(tensor_ad_from_data(p.data, list(p.rows, p.cols)))
 }
 
@@ -158,8 +158,8 @@ def clamp_grad(g: f64) -> f64 {
 }
 
 def apply_adam_grad(
-    p: ParamVec,
-    ad_w: DiffTensor,
+    p: &ParamVec,
+    ad_w: &DiffTensor,
     lr: f64,
     step_num: i64,
 ) -> ParamVec effect alloc {
@@ -238,7 +238,7 @@ def push_bipolar_byte(dst: list<f64>, byte_val: i64) -> i64 effect alloc {
 }
 
 def sample_corpus_batch(
-    blocks: list<PlainBlock>,
+    blocks: &list<PlainBlock>,
     batch: i64,
     step: i64,
 ) -> list<f64> effect alloc, random, time {
@@ -254,7 +254,7 @@ def sample_corpus_batch(
         } else {
             (floor(random() * 256.0) to i64)
         }
-        val _z = push_bipolar_byte(out, byte_val)
+        val _z = push_bipolar_byte(&mut out, byte_val)
         r = r + 1
     }
     out
@@ -270,7 +270,7 @@ def random_bipolar_batch(batch: i64) -> list<f64> effect alloc, random, time {
     out
 }
 
-def flip_batch_bit(msg: list<f64>, batch: i64, bit_idx: i64) -> list<f64> effect alloc {
+def flip_batch_bit(msg: &list<f64>, batch: i64, bit_idx: i64) -> list<f64> effect alloc {
     val out: list<f64> = list()
     var r = 0
     while r < batch {
@@ -286,10 +286,10 @@ def flip_batch_bit(msg: list<f64>, batch: i64, bit_idx: i64) -> list<f64> effect
 }
 
 def bilinear_tensors(
-    x: DiffTensor,
-    key: DiffTensor,
-    ones_b: DiffTensor,
-    ts: list<DiffTensor>,
+    x: &DiffTensor,
+    key: &DiffTensor,
+    ones_b: &DiffTensor,
+    ts: &list<DiffTensor>,
 ) -> DiffTensor effect alloc {
     val hx = tensor_ad_tanh(tensor_ad_matmul(x, list_get(ts, 0)))
     val hk = tensor_ad_tanh(tensor_ad_matmul(key, list_get(ts, 1)))
@@ -308,7 +308,7 @@ def bilinear_tensors(
     )
 }
 
-def alice_to_ad_list(a: AliceParams) -> list<DiffTensor> effect alloc {
+def alice_to_ad_list(a: &AliceParams) -> list<DiffTensor> effect alloc {
     val out: list<DiffTensor> = list()
     list_push(out, to_ad_param(a.wx))
     list_push(out, to_ad_param(a.wk))
@@ -321,8 +321,8 @@ def alice_to_ad_list(a: AliceParams) -> list<DiffTensor> effect alloc {
 }
 
 def step_alice_from_list(
-    a: AliceParams,
-    ts: list<DiffTensor>,
+    a: &AliceParams,
+    ts: &list<DiffTensor>,
     lr: f64,
     step_num: i64,
 ) -> AliceParams effect alloc {
@@ -337,7 +337,7 @@ def step_alice_from_list(
     }
 }
 
-def eve_to_ad_list(e: EveParams) -> list<DiffTensor> effect alloc {
+def eve_to_ad_list(e: &EveParams) -> list<DiffTensor> effect alloc {
     val out: list<DiffTensor> = list()
     list_push(out, to_ad_param(e.w1))
     list_push(out, to_ad_param(e.b1))
@@ -349,8 +349,8 @@ def eve_to_ad_list(e: EveParams) -> list<DiffTensor> effect alloc {
 }
 
 def step_eve_from_list(
-    e: EveParams,
-    ts: list<DiffTensor>,
+    e: &EveParams,
+    ts: &list<DiffTensor>,
     lr: f64,
     step_num: i64,
 ) -> EveParams effect alloc {
@@ -365,9 +365,9 @@ def step_eve_from_list(
 }
 
 def eve_tensors(
-    c_t: DiffTensor,
-    ones_b: DiffTensor,
-    ts: list<DiffTensor>,
+    c_t: &DiffTensor,
+    ones_b: &DiffTensor,
+    ts: &list<DiffTensor>,
 ) -> DiffTensor effect alloc {
     val h1 = tensor_ad_tanh(
         tensor_ad_add(
@@ -389,7 +389,7 @@ def eve_tensors(
     )
 }
 
-def bit_acc(pred: list<f64>, target: list<f64>) -> f64 effect alloc {
+def bit_acc(pred: &list<f64>, target: &list<f64>) -> f64 effect alloc {
     val n = len(target)
     if n == 0 {
         return 0.0
@@ -512,7 +512,7 @@ def tanh_scalar(x: f64) -> f64 {
 pub def neural_round_mask(
     r_byte: i64,
     k_byte: i64,
-    kernel: AliceBilinearWeights,
+    kernel: &AliceBilinearWeights,
 ) -> i64 effect alloc {
     val hidden = kernel.hidden
     val r_vec = byte_to_bipolar(r_byte)
@@ -546,7 +546,7 @@ pub def neural_round_mask(
     quantize_output_byte(h2, kernel)
 }
 
-def quantize_output_byte(h2: list<f64>, kernel: AliceBilinearWeights) -> i64 effect alloc {
+def quantize_output_byte(h2: &list<f64>, kernel: &AliceBilinearWeights) -> i64 effect alloc {
     val hidden = kernel.hidden
     var out_byte = 0
     var o = 0
@@ -565,7 +565,7 @@ def quantize_output_byte(h2: list<f64>, kernel: AliceBilinearWeights) -> i64 eff
     out_byte
 }
 
-def feistel_round_key(key: KeySchedule, round: i64) -> i64 effect alloc {
+def feistel_round_key(key: &KeySchedule, round: i64) -> i64 effect alloc {
     val kl = list_len(key.bytes)
     band(bxor(list_get(key.bytes, round % kl), round * 73 + 29), 255)
 }
@@ -574,8 +574,8 @@ def feistel_round_key(key: KeySchedule, round: i64) -> i64 effect alloc {
 pub def neural_feistel_encrypt_u16(
     l0: i64,
     r0: i64,
-    key: KeySchedule,
-    kernel: AliceBilinearWeights,
+    key: &KeySchedule,
+    kernel: &AliceBilinearWeights,
 ) -> (i64, i64) effect alloc {
     var l = band(l0, 255)
     var r = band(r0, 255)
@@ -595,8 +595,8 @@ pub def neural_feistel_encrypt_u16(
 pub def neural_feistel_decrypt_u16(
     cl: i64,
     cr: i64,
-    key: KeySchedule,
-    kernel: AliceBilinearWeights,
+    key: &KeySchedule,
+    kernel: &AliceBilinearWeights,
 ) -> (i64, i64) effect alloc {
     var l = band(cl, 255)
     var r = band(cr, 255)
@@ -612,7 +612,7 @@ pub def neural_feistel_decrypt_u16(
     (l, r)
 }
 
-def pad_u16_even(plain: list<i64>) -> list<i64> effect alloc {
+def pad_u16_even(plain: &list<i64>) -> list<i64> effect alloc {
     val out: list<i64> = list()
     val n = list_len(plain)
     var i = 0
@@ -629,7 +629,7 @@ def pad_u16_even(plain: list<i64>) -> list<i64> effect alloc {
     out
 }
 
-def unpad_u16_even(dec: list<i64>) -> result<list<i64>, StageError> effect alloc {
+def unpad_u16_even(dec: &list<i64>) -> result<list<i64>, StageError> effect alloc {
     val n = list_len(dec)
     if n < 2 || (n % 2) != 0 {
         return err(StageError.CryptoError("invalid neural-feistel block padding"))
@@ -650,9 +650,9 @@ def unpad_u16_even(dec: list<i64>) -> result<list<i64>, StageError> effect alloc
 
 /// Encrypt arbitrary-length byte stream under invented Neural-Feistel-CBC mode.
 pub def neural_forge_encrypt_bytes(
-    plain: list<i64>,
-    key: KeySchedule,
-    kernel: AliceBilinearWeights,
+    plain: &list<i64>,
+    key: &KeySchedule,
+    kernel: &AliceBilinearWeights,
     iv_seed: i64,
 ) -> list<i64> effect alloc {
     val padded = pad_u16_even(plain)
@@ -676,9 +676,9 @@ pub def neural_forge_encrypt_bytes(
 
 /// Decrypt Neural-Feistel-CBC byte stream back to the exact original bytes.
 pub def neural_forge_decrypt_bytes(
-    cipher: list<i64>,
-    key: KeySchedule,
-    kernel: AliceBilinearWeights,
+    cipher: &list<i64>,
+    key: &KeySchedule,
+    kernel: &AliceBilinearWeights,
     iv_seed: i64,
 ) -> result<list<i64>, StageError> effect alloc {
     val n = list_len(cipher)
@@ -705,8 +705,8 @@ pub def neural_forge_decrypt_bytes(
 }
 
 def eval_crypt_shard(
-    kernel: AliceBilinearWeights,
-    key: KeySchedule,
+    kernel: &AliceBilinearWeights,
+    key: &KeySchedule,
     start_t: i64,
     end_t: i64,
 ) -> CryptShardResult effect alloc {
@@ -758,7 +758,7 @@ pub def verify_invented_cipher_concurrent(
     workers: i64,
 ) -> CryptShardResult effect alloc, thread {
     val w_eff = clamp_i64(workers, 1, 4)
-    val mats = pack_kernel_lists(kernel)
+    val mats = pack_kernel_lists(kernel.clone())
     val hidden = kernel.hidden
     val k_label = key.label
     val k_bytes = key.bytes
@@ -773,9 +773,12 @@ pub def verify_invented_cipher_concurrent(
         val e = if e_raw > total_trials { total_trials } else { e_raw }
         if s < e {
             launched = launched + 1
+            val worker_mats = mats.clone()
+            val worker_k_label = k_label.clone()
+            val worker_k_bytes = k_bytes.clone()
             spawn(tg) {
-                val wk_kernel = unpack_kernel_lists(mats, hidden)
-                val wk_key = KeySchedule { label: k_label, bytes: k_bytes }
+                val wk_kernel = unpack_kernel_lists(worker_mats, hidden)
+                val wk_key = KeySchedule { label: worker_k_label, bytes: worker_k_bytes }
                 send(ch, eval_crypt_shard(wk_kernel, wk_key, s, e))
             }
         }
@@ -806,7 +809,7 @@ def sum_crypt_shards(ch: chan<CryptShardResult>, launched: i64) -> CryptShardRes
 
 /// Train Alice, Bob & Eve from scratch using DiffTensor autodiff on live web corpus bytes.
 pub def train_neural_forge(
-    blocks: list<PlainBlock>,
+    blocks: &list<PlainBlock>,
     key: KeySchedule,
     cfg: NeuralForgeConfig,
     workers: i64,
@@ -822,7 +825,7 @@ pub def train_neural_forge(
     var e_last = 0.5
     var step = 1
     while step <= cfg.steps {
-        val ab = run_ab_joint_step(alice, bob, eve, blocks, (cfg, step))
+        val ab = run_ab_joint_step(alice, bob, eve.clone(), blocks.clone(), (cfg, step))
         alice = ab.0
         bob = ab.1
         if step == 1 {
@@ -831,7 +834,7 @@ pub def train_neural_forge(
         }
         b_last = ab.2
         e_last = ab.3
-        eve = run_eve_substeps(alice, eve, blocks, (cfg, step))
+        eve = run_eve_substeps(alice.clone(), eve, blocks.clone(), (cfg, step))
         if step == 1 || (step % 25) == 0 || step == cfg.steps {
             list_push(bob_hist, b_last)
             list_push(eve_hist, e_last)
@@ -846,7 +849,7 @@ pub def train_neural_forge(
         bob_hist: bob_hist,
         eve_hist: eve_hist,
     }
-    finalize_forge_artifact(alice, blocks, key, (cfg, workers, hist))
+    finalize_forge_artifact(alice, blocks.clone(), key, (cfg, workers, hist))
 }
 
 def finalize_forge_artifact(
@@ -859,7 +862,7 @@ def finalize_forge_artifact(
     val workers = meta.1
     val hist = meta.2
     val kernel = extract_alice_weights(alice, cfg.hidden)
-    val audit = verify_invented_cipher_concurrent(kernel, key, 100, workers)
+    val audit = verify_invented_cipher_concurrent(kernel.clone(), key.clone(), 100, workers)
     val sac = to_f64(audit.flips) / to_f64(audit.trials * 16)
     val sample_plain = if list_len(blocks) > 0 {
         list_get(blocks, 0).bytes
@@ -889,7 +892,7 @@ def finalize_forge_artifact(
 /// Update forge artifact with the attack verdict from the trained Cipher Classifier.
 pub def attach_classifier_attack(
     art: NeuralForgeArtifact,
-    label: str,
+    label: &str,
     conf: f64,
 ) -> NeuralForgeArtifact {
     NeuralForgeArtifact {
@@ -905,12 +908,12 @@ pub def attach_classifier_attack(
         roundtrip_total: art.roundtrip_total,
         epoch_bob_acc: art.epoch_bob_acc,
         epoch_eve_acc: art.epoch_eve_acc,
-        classifier_label: label,
+        classifier_label: label.clone(),
         classifier_conf: conf,
     }
 }
 
-def encode_f64_csv(vals: list<f64>) -> str effect alloc {
+def encode_f64_csv(vals: &list<f64>) -> str effect alloc {
     var out = ""
     var i = 0
     val n = list_len(vals)
@@ -922,7 +925,7 @@ def encode_f64_csv(vals: list<f64>) -> str effect alloc {
     out
 }
 
-def decode_f64_csv(raw: str) -> list<f64> effect alloc, throw {
+def decode_f64_csv(raw: &str) -> list<f64> effect alloc, throw {
     val parts = split(raw, ",")
     val out: list<f64> = list()
     var i = 0
@@ -939,8 +942,8 @@ def decode_f64_csv(raw: str) -> list<f64> effect alloc, throw {
 
 /// Save Alice's trained Neural-Feistel kernel weights to JSON state directory.
 pub def save_forge_kernel(
-    dir_path: str,
-    k: AliceBilinearWeights,
+    dir_path: &str,
+    k: &AliceBilinearWeights,
 ) -> result<str, StageError> effect fs, alloc {
     val _ok = make_dir(dir_path)
     val path = concat(dir_path, "/neural_forge_kernel.json")
@@ -963,7 +966,7 @@ pub def save_forge_kernel(
 
 /// Reload trained Neural-Feistel kernel weights from JSON state directory.
 pub def load_forge_kernel(
-    dir_path: str,
+    dir_path: &str,
 ) -> result<AliceBilinearWeights, StageError> effect fs, alloc, throw {
     val path = concat(dir_path, "/neural_forge_kernel.json")
     when read_text(path) {
@@ -1021,7 +1024,7 @@ def test_neural_forge_learns_and_encrypts() -> i64 effect alloc, random, thread,
     list_push(blocks, unwrap(make_plain_block("t1", str_to_u8(s))))
     val key = unwrap(make_key_schedule("forge-test", str_to_u8("iris-quantum-seed")))
     val cfg = default_forge_config(160)
-    val art = train_neural_forge(blocks, key, cfg, 2)
+    val art = train_neural_forge(blocks, key.clone(), cfg, 2)
     assert(art.bob_final_acc >= 0.85)
     assert(art.eve_final_acc <= 0.68)
     assert(art.roundtrip_passed == 100)

@@ -53,17 +53,17 @@ pub record Mmsi {
 }
 
 /// Validated WGS-84 latitude in decimal degrees `[-90.0, 90.0]`.
-pub record GeoLat {
+pub copy record GeoLat {
     deg: f64,
 }
 
 /// Validated WGS-84 longitude in decimal degrees `[-180.0, 180.0]`.
-pub record GeoLon {
+pub copy record GeoLon {
     deg: f64,
 }
 
 /// Validated surface speed over ground in knots `[0.0, 102.2]`.
-pub record Knots {
+pub copy record Knots {
     value: f64,
 }
 
@@ -295,7 +295,7 @@ pub def nav_status_from_code(code: i64) -> NavStatus {
 }
 
 /// Convert `NavStatus` back into ITU-R M.1371 integer code.
-pub def nav_status_code(st: NavStatus) -> i64 {
+pub def nav_status_code(st: &NavStatus) -> i64 {
     return when st {
         NavStatus.UnderWayEngine => 0,
         NavStatus.AtAnchor => 1,
@@ -311,7 +311,7 @@ pub def nav_status_code(st: NavStatus) -> i64 {
 }
 
 /// Human-readable label for `NavStatus`.
-pub def nav_status_label(st: NavStatus) -> str effect alloc {
+pub def nav_status_label(st: &NavStatus) -> str effect alloc {
     return when st {
         NavStatus.UnderWayEngine => "Under way using engine",
         NavStatus.AtAnchor => "At anchor",
@@ -357,7 +357,7 @@ pub def sea_regime_label(reg: SeaRegime) -> str {
 }
 
 /// Exhaustive diagnostic message extraction from `AisError`.
-pub def ais_error_message(e: AisError) -> str {
+pub def ais_error_message(e: &AisError) -> str {
     return when e {
         AisError.NmeaChecksumFailed(msg) => concat("NMEA checksum mismatch: ", msg),
         AisError.ValidationFailed(msg) => concat("validation error: ", msg),
@@ -368,7 +368,7 @@ pub def ais_error_message(e: AisError) -> str {
 }
 
 /// Parse non-negative float cleanly from decimal string into `option<f64>`.
-pub def safe_parse_float(raw: str) -> option<f64> {
+pub def safe_parse_float(raw: &str) -> option<f64> {
     val s = trim(raw)
     if len(s) == 0 {
         return none()
@@ -421,7 +421,7 @@ def vel_xy_nm_per_min(sog_kn: f64, cog_deg: f64) -> (f64, f64) {
 }
 
 /// Compute geodesic range, initial bearing, CPA (nautical miles), and TCPA (minutes).
-pub def compute_encounter_cpa(own: VesselContact, target: VesselContact) -> EncounterMetrics {
+pub def compute_encounter_cpa(own: &VesselContact, target: &VesselContact) -> EncounterMetrics {
     val mid_lat_rad = geo_deg_to_rad((own.lat.deg + target.lat.deg) * 0.5)
     val dx = (target.lon.deg - own.lon.deg) * 60.0 * cos(mid_lat_rad)
     val dy = (target.lat.deg - own.lat.deg) * 60.0
@@ -447,7 +447,7 @@ pub def compute_encounter_cpa(own: VesselContact, target: VesselContact) -> Enco
     return EncounterMetrics {
         own_lat: own.lat.deg,
         own_lon: own.lon.deg,
-        target_label: target.label,
+        target_label: target.label.clone(),
         target_mmsi: target.mmsi.raw,
         range_nm: range_nm,
         bearing_deg: brg,

@@ -1,0 +1,85 @@
+// Live tests for recon.iris against the loopback banner server.
+//
+// Start the server first, in http mode:
+//   $env:BANNER_MODE="http"
+//   iris run projects/self_evolving_scanner/test_banner_server.iris
+// then, in another terminal:
+//   iris run projects/self_evolving_scanner/test_recon_live.iris
+//
+// `python projects/self_evolving_scanner/verify.py` does both automatically.
+
+bring "recon.iris"
+bring std.os
+
+def setting(name: str, fallback: i64) -> i64 {
+    val parsed = parse_i64(getenv(name));
+    if is_some(parsed) { unwrap(parsed) } else { fallback }
+}
+
+pub def main() -> i64 effect net, sys, env, alloc {
+    val host = "127.0.0.1";
+    val port = setting("BANNER_PORT", 19500);
+
+    // -- version fingerprinting ---------------------------------------------
+    val fp = fingerprint_port(host, port, 500);
+    assert(fp.port == port);
+    assert(fp.service == "http", "service = " + fp.service);
+    assert(fp.product == "nginx", "product = " + fp.product);
+    assert(fp.version == "1.24.0", "version = " + fp.version);
+    assert(fp.confidence == "high", "confidence = " + fp.confidence);
+
+    // Injection-shaped targets are rejected before any I/O.
+    val blocked = fingerprint_port("127.0.0.1; whoami", port, 100);
+    assert(blocked.service == "unknown");
+    assert(contains(blocked.evidence, "rejected"));
+
+    // -- OS heuristics -------------------------------------------------------
+    val banners: list<str> = list();
+    push(banners, fp.evidence.clone());
+    val open_ports: list<i64> = list();
+    push(open_ports, port);
+
+    val guess = detect_os(host, banners, open_ports);
+    assert(len(guess.evidence) > 0, "empty OS evidence");
+    assert(guess.confidence == "low" || guess.confidence == "medium");
+    assert(guess.family != "", "empty OS family");
+    if contains(to_lower(getenv("OS")), "windows") {
+        // Loopback ping on Windows reports TTL 128, with no contradicting
+        // banner hint in the demo server's response.
+        assert(guess.family == "Windows", "family = " + guess.family);
+        assert(guess.confidence == "low", "confidence = " + guess.confidence);
+    };
+
+    val rejected = detect_os("127.0.0.1 && whoami", banners, open_ports);
+    assert(rejected.family == "unknown");
+    assert(contains(rejected.evidence, "rejected"));
+
+    // -- declarative scripts -------------------------------------------------
+    // One matching rule and one negative control on the same open port.
+    val config = "demo_http|http_head|" + to_str(port) + "|Server: nginx|info|detect the demo HTTP server\n" +
+        "negative_control|banner|" + to_str(port) + "|NEVER-MATCHES-xyz|low|must not fire\n" +
+        "closed_port|banner|" + to_str(port + 1) + "|IRIS|info|must not fire on a closed port\n";
+    val specs = load_scripts(config);
+    assert(list_len(specs) == 3, "specs parsed = " + to_str(list_len(specs)));
+
+    val findings = run_scripts(host, open_ports, 500, specs);
+    assert(list_len(findings) == 1, "findings = " + to_str(list_len(findings)));
+    val finding = list_get(findings, 0);
+    assert(finding.name == "demo_http", "finding = " + finding.name);
+    assert(finding.port == port);
+    assert(finding.severity == "info");
+    assert(contains(finding.detail, "detect the demo HTTP server"));
+
+    // -- JSON round-trip shape ----------------------------------------------
+    val fingerprints: list<Fingerprint> = list();
+    push(fingerprints, fp);
+    val json = "{\"fingerprints\":" + fingerprints_json(fingerprints) +
+        ",\"os\":" + os_json(guess) +
+        ",\"findings\":" + findings_json(findings) + "}";
+    assert(contains(json, "\"product\":\"nginx\""));
+    assert(contains(json, "\"name\":\"demo_http\""));
+    assert(contains(json, "\"family\":"));
+
+    print("recon.iris: live assertions passed against 127.0.0.1:" + to_str(port));
+    return 0
+}

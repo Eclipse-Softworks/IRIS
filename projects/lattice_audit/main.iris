@@ -43,7 +43,7 @@ pub record RawLockWitness {
 }
 
 /// Type-state witness certifying registry & OSV advisory inspection.
-pub record RegistryCheckedWitness {
+pub copy record RegistryCheckedWitness {
     queries_ok: i64,
     queries_failed: i64,
     offline: bool,
@@ -201,7 +201,7 @@ pub def filter_list_gen[T](xs: list<T>, pred: |T| -> bool) -> list<T> effect all
     val out: list<T> = list()
     for i in 0..list_len(xs) {
         val item = list_get(xs, i)
-        val _ = if pred(item) { list_push(out, item) } else { 0 }
+        val _ = if pred(item.clone()) { list_push(out, item) } else { 0 }
     }
     return out
 }
@@ -273,7 +273,7 @@ def stage_load_batch(
     lock_rep: LockfileReport,
     limit: i64,
 ) -> result<StageEnvelope<RawLockWitness, ListBox, LockedPackage>, AuditError> effect alloc {
-    val selected = passthrough_hkt(select_lock_candidates(lock_rep, limit))
+    val selected = passthrough_hkt(select_lock_candidates(lock_rep.clone(), limit))
     val lb = ListBox { items: selected }
     val witness = RawLockWitness { source_tag: lock_rep.path, lockfile_sha256: lock_rep.sha256 }
     return ok(StageEnvelope { witness: witness, container: lb })
@@ -343,22 +343,22 @@ def emit_attested_batch(
     cert: StageBox<AttestedCertWitness, ListBox<AuditedPackage>>,
     json_path: str,
 ) -> result<str, AuditError> effect alloc, fs, io {
-    val summary_box = SingleBox { value: cert.witness.summary }
-    println(f"HKT Container : {cert.payload.container_kind()} | {summary_box.container_kind()}")
-    println(f"Generic Summary: {render_summary_bound(cert.payload.items)}")
+    val summary_box = SingleBox { value: cert.witness.summary.clone() }
+    println(f"HKT Container : {cert.payload.clone().container_kind()} | {summary_box.clone().container_kind()}")
+    println(f"Generic Summary: {render_summary_bound(cert.payload.items.clone())}")
     println(render_summary_bound(summary_box))
     println("Package Verdicts:")
     val items = cert.payload.items
     for i in 0..list_len(items) {
         println(render_summary_bound(SingleBox { value: list_get(items, i) }))
     }
-    val elevated = filter_list_gen(items, |p: AuditedPackage| p.risk_score > 0)
-    val total_risk = fold_list_gen(items, 0, |acc: i64, p: AuditedPackage| acc + p.risk_score)
-    val scores = map_list_gen(items, |p: AuditedPackage| p.risk_score)
+    val elevated = filter_list_gen(items.clone(), |p: AuditedPackage| p.risk_score > 0)
+    val total_risk = fold_list_gen(items.clone(), 0, |acc: i64, p: AuditedPackage| acc + p.risk_score)
+    val scores = map_list_gen(items.clone(), |p: AuditedPackage| p.risk_score)
     println(
         f"Elevated Risk : {list_len(elevated)}/{list_len(scores)} crates | aggregate_score={total_risk}",
     )
-    val _w = print_top_risk_window(items)
+    val _w = print_top_risk_window(items.clone())
     val json_str_out = render_attestation_json(cert.witness.summary, items)
     if len(json_path) > 0 {
         val _wrote = write_json_certificate(json_path, json_str_out)?
@@ -388,7 +388,7 @@ def resolve_crate_spec(
         val rep = LockfileReport {
             path: f"cli:{spec}",
             sha256: synth_sha,
-            packages: list(pkg),
+            packages: list(pkg.clone()),
             duplicate_names: empty_dups,
             workspace_count: 0,
             missing_checksum_count: 0,
@@ -402,7 +402,7 @@ def resolve_crate_spec(
             return err(AuditError.ValidationFailed("bare --crate requires --lock or name@version"))
         },
     }
-    val found = passthrough_hkt(find_locked_crate(rep, spec))
+    val found = passthrough_hkt(find_locked_crate(rep.clone(), spec))
     return ok((rep, OptionBox { maybe: found }))
 }
 
@@ -414,13 +414,13 @@ def run_singleton_crate_pipeline(
     } else {
         some(load_cargo_lock(cfg.lock_path)?)
     }
-    val resolved = resolve_crate_spec(cfg.target_crate, lock_opt)?
+    val resolved = resolve_crate_spec(cfg.target_crate.clone(), lock_opt)?
     val lock_rep = resolved.0
     val env_raw: StageEnvelope<RawLockWitness, OptionBox, LockedPackage> = StageEnvelope {
-        witness: RawLockWitness { source_tag: lock_rep.path, lockfile_sha256: lock_rep.sha256 },
+        witness: RawLockWitness { source_tag: lock_rep.path.clone(), lockfile_sha256: lock_rep.sha256.clone() },
         container: resolved.1,
     }
-    val crate_label = render_summary_bound(env_raw.container.maybe)
+    val crate_label = render_summary_bound(env_raw.container.maybe.clone())
     val pkg = when env_raw.container.maybe {
         some(p) => p,
         none => {
@@ -440,13 +440,13 @@ def run_singleton_crate_pipeline(
         SingleBox { value: pkg },
         |p: LockedPackage| evaluate_audited_package(p, tel, cfg.offline),
     )
-    val summary = seal_attestation_summary(lock_rep, list(eval_box.value), cfg.hmac_key)?
+    val summary = seal_attestation_summary(lock_rep, list(eval_box.value.clone()), cfg.hmac_key)?
     val cert = seal_stage(AttestedCertWitness { summary: summary }, eval_box)
     println(
-        f"HKT Container : {env_raw.container.container_kind()} -> {cert.payload.container_kind()} | {crate_label}",
+        f"HKT Container : {env_raw.container.container_kind()} -> {cert.payload.clone().container_kind()} | {crate_label}",
     )
-    println(render_summary_bound(SingleBox { value: cert.witness.summary }))
-    println(render_summary_bound(SingleBox { value: cert.payload.value }))
+    println(render_summary_bound(SingleBox { value: cert.witness.summary.clone() }))
+    println(render_summary_bound(SingleBox { value: cert.payload.value.clone() }))
     val json_out = render_attestation_json(cert.witness.summary, list(cert.payload.value))
     if len(cfg.json_path) > 0 {
         val _w = write_json_certificate(cfg.json_path, json_out)?
@@ -456,13 +456,13 @@ def run_singleton_crate_pipeline(
 
 def run_batch_pipeline(cfg: CliConfig) -> result<str, AuditError> effect alloc, fs, io, net, time {
     val lock_rep = load_cargo_lock(cfg.lock_path)?
-    val raw_env = stage_load_batch(lock_rep, cfg.limit)?
+    val raw_env = stage_load_batch(lock_rep.clone(), cfg.limit)?
     val checked_env = stage_verify_batch(raw_env, cfg.offline)
     val cert = stage_attest_batch(lock_rep, checked_env, cfg.hmac_key)?
     return emit_attested_batch(cert, cfg.json_path)
 }
 
-def with_string_flag(cfg: CliConfig, flag: str, v: str) -> CliConfig {
+def with_string_flag(cfg: CliConfig, flag: &str, v: str) -> CliConfig {
     val lock_path = if flag == "--lock" { v } else { cfg.lock_path }
     val target_crate = if flag == "--crate" { v } else { cfg.target_crate }
     val json_path = if flag == "--json" { v } else { cfg.json_path }
@@ -490,7 +490,7 @@ def with_mode_flags(cfg: CliConfig, limit: i64, offline: bool, show_help: bool) 
     }
 }
 
-def require_flag_value(argv: list<str>, i: i64, flag: str) -> result<str, AuditError> effect alloc {
+def require_flag_value(argv: &list<str>, i: i64, flag: &str) -> result<str, AuditError> effect alloc {
     if i + 1 >= list_len(argv) {
         return err(AuditError.ValidationFailed(concat(flag, " requires a value")))
     }
@@ -504,15 +504,15 @@ def step_cli_arg(
 ) -> result<(i64, CliConfig), AuditError> effect alloc {
     val flag = list_get(argv, i)
     if flag == "--help" || flag == "-h" {
-        return ok((i + 1, with_mode_flags(cfg, cfg.limit, cfg.offline, true)))
+        return ok((i + 1, with_mode_flags(cfg.clone(), cfg.limit, cfg.offline, true)))
     }
     if flag == "--offline" {
-        return ok((i + 1, with_mode_flags(cfg, cfg.limit, true, cfg.show_help)))
+        return ok((i + 1, with_mode_flags(cfg.clone(), cfg.limit, true, cfg.show_help)))
     }
     if flag == "--limit" {
         val raw = require_flag_value(argv, i, flag)?
         val n = parse_uint_digits(raw)?
-        return ok((i + 2, with_mode_flags(cfg, n, cfg.offline, cfg.show_help)))
+        return ok((i + 2, with_mode_flags(cfg.clone(), n, cfg.offline, cfg.show_help)))
     }
     if flag == "--lock" || flag == "--crate" || flag == "--json" || flag == "--hmac-key" {
         val v = require_flag_value(argv, i, flag)?
@@ -526,7 +526,7 @@ pub def parse_cli_args(argv: list<str>) -> result<CliConfig, AuditError> effect 
     var cfg = CliConfig {}
     var i = 1
     while i < list_len(argv) {
-        val step = step_cli_arg(argv, i, cfg)?
+        val step = step_cli_arg(argv.clone(), i, cfg)?
         i = step.0
         cfg = step.1
     }
@@ -590,7 +590,7 @@ def make_sample_audited(
         name: unwrap(parse_package_name(name)),
         version: unwrap(parse_semver(ver)),
         origin: PackageOrigin.CratesIo,
-        checksum: some(sha),
+        checksum: some(sha.clone()),
         dep_count: 1,
         deps: list("core"),
     }
@@ -599,7 +599,7 @@ def make_sample_audited(
         locked_ver: ver,
         yanked: yanked,
         upstream_checksum: some(sha),
-        max_stable: some(pkg.version),
+        max_stable: some(pkg.version.clone()),
         license: "MIT",
         crate_size_bytes: 1024,
         downloads: 100,
@@ -628,14 +628,14 @@ def make_sample_audited(
 def test_hkt_and_bounded_traits() -> i64 effect alloc, throw {
     val a1 = make_sample_audited("alpha", "1.0.0", 15, false)
     val a2 = make_sample_audited("beta", "0.2.0", 45, true)
-    val xs: list<AuditedPackage> = passthrough_hkt(list(a1, a2))
-    val lb = ListBox { items: xs }
-    assert(lb.container_kind() == "ListBox<AuditedPackage>")
-    assert(lb.cardinality() == 2 && lb.is_populated())
-    assert(render_summary_bound(xs) == "batch(crates=2)")
+    val xs: list<AuditedPackage> = passthrough_hkt(list(a1.clone(), a2))
+    val lb = ListBox { items: xs.clone() }
+    assert(lb.clone().container_kind() == "ListBox<AuditedPackage>")
+    assert(lb.clone().cardinality() == 2 && lb.is_populated())
+    assert(render_summary_bound(xs.clone()) == "batch(crates=2)")
     val opt_present: option<LockedPackage> = some(a1.pkg)
-    val ob = OptionBox { maybe: opt_present }
-    assert(ob.cardinality() == 1 && render_summary_bound(opt_present) == "singleton(present)")
+    val ob = OptionBox { maybe: opt_present.clone() }
+    assert(ob.cardinality() == 1 && render_summary_bound(opt_present.clone()) == "singleton(present)")
     val opt_mapped = map_option_gen(opt_present, |p: LockedPackage| p.name.value)
     assert(is_some(opt_mapped) && unwrap(opt_mapped) == "alpha")
     val scores = map_list_gen(xs, |p: AuditedPackage| p.risk_score)
@@ -648,8 +648,8 @@ def test_typestate_and_risk_window() -> i64 effect alloc, io, time, throw {
     val a1 = make_sample_audited("low_c", "1.0.0", 5, false)
     val a2 = make_sample_audited("high_c", "0.1.0", 85, true)
     val a3 = make_sample_audited("mid_c", "2.0.0", 25, false)
-    val items = list(a1, a2, a3)
-    val win = unwrap(build_risk_window5(items))
+    val items = list(a1.clone(), a2.clone(), a3.clone())
+    val win = unwrap(build_risk_window5(items.clone()))
     assert(win.len == 3 && win.slots[0].risk_score == 85 && win.slots[0].pkg.name.value == "high_c")
     val empty_dups: list<str> = list()
     val rep = LockfileReport {
@@ -666,7 +666,7 @@ def test_typestate_and_risk_window() -> i64 effect alloc, io, time, throw {
         RawLockWitness,
         ListBox,
         LockedPackage
-    > = unwrap(stage_load_batch(rep, 3))
+    > = unwrap(stage_load_batch(rep.clone(), 3))
     val checked_env: StageEnvelope<
         RegistryCheckedWitness,
         ListBox,
@@ -678,7 +678,7 @@ def test_typestate_and_risk_window() -> i64 effect alloc, io, time, throw {
     assert(raw_env.container.cardinality() == 3)
     val cert = unwrap(stage_attest_batch(rep, checked_env, "unit-key"))
     assert(cert.payload.cardinality() == 3)
-    assert(contains(render_summary_bound(SingleBox { value: cert.witness.summary }), "Merkle Root"))
+    assert(contains(render_summary_bound(SingleBox { value: cert.witness.summary.clone() }), "Merkle Root"))
     return 0
 }
 

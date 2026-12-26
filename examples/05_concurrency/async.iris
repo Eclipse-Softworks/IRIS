@@ -1,11 +1,30 @@
-async def square(value : i64) -> i64 {
+// An async def returns a task at once; await waits for its result. Tasks run
+// cooperatively on the thread that created them.
+//   iris run examples/05_concurrency/async.iris
+
+async def square(value: i64) -> i64 {
     return value * value
 }
+
+async def sum_of_squares(a: i64, b: i64) -> i64 {
+    val first = square(a)
+    val second = square(b)
+    return await first + await second
+}
+
+def ask_i64(question: str, fallback: i64) -> i64 {
+    println(f"{question} [{fallback}]")
+    val answer = parse_i64(read_line().trim()).unwrap_or(fallback)
+    return if answer > -1000000 && answer < 1000000 { answer } else { fallback }
+}
+
 def main() -> i64 {
-    val first = square(3);
-    val second = square(4);
-    val total = await first + await second;
-    assert(total == 25);
-    println("async: ok");
+    val a = ask_i64("First side?", 3)
+    val b = ask_i64("Second side?", 4)
+    val total = await sum_of_squares(a, b)
+    println(f"{a} squared plus {b} squared is {total}")
+
+    assert(total == a * a + b * b)
+    println("async: ok")
     return 0
 }

@@ -1,63 +1,82 @@
-// projects/quantum_simulator/complex.iris
-// Complex Number Arithmetic & Polar Representation for Quantum Mechanics
+// Complex numbers and 2x2 complex matrices, as plain values.
 
-pub record Complex {
-    re: f64,
-    im: f64,
+bring std.math
+
+pub copy record Complex {
+    re: f64 = 0.0,
+    im: f64 = 0.0,
 }
 
-pub def c_new(re: f64, im: f64) -> Complex {
-    Complex { re: re, im: im }
+impl Add for Complex {
+    def add(self, o: Complex) -> Complex { Complex { re: self.re + o.re, im: self.im + o.im } }
 }
 
-pub def c_zero() -> Complex {
-    Complex { re: 0.0, im: 0.0 }
+impl Sub for Complex {
+    def sub(self, o: Complex) -> Complex { Complex { re: self.re - o.re, im: self.im - o.im } }
 }
 
-pub def c_one() -> Complex {
-    Complex { re: 1.0, im: 0.0 }
-}
-
-pub def c_add(a: Complex, b: Complex) -> Complex {
-    Complex { re: a.re + b.re, im: a.im + b.im }
-}
-
-pub def c_sub(a: Complex, b: Complex) -> Complex {
-    Complex { re: a.re - b.re, im: a.im - b.im }
-}
-
-pub def c_mul(a: Complex, b: Complex) -> Complex {
-    Complex {
-        re: a.re * b.re - a.im * b.im,
-        im: a.re * b.im + a.im * b.re,
+impl Mul for Complex {
+    def mul(self, o: Complex) -> Complex {
+        Complex { re: self.re * o.re - self.im * o.im, im: self.re * o.im + self.im * o.re }
     }
 }
 
-pub def c_scale(a: Complex, s: f64) -> Complex {
-    Complex { re: a.re * s, im: a.im * s }
+impl Complex {
+    def scale(self, k: f64) -> Complex { Complex { re: self.re * k, im: self.im * k } }
+    def conj(self) -> Complex { Complex { re: self.re, im: 0.0 - self.im } }
+    def norm2(self) -> f64 { self.re * self.re + self.im * self.im }
+    def phase(self) -> f64 { atan2(self.im, self.re) }
+    def near(self, o: Complex) -> bool { (self - o).norm2() < 1e-20 }
 }
 
-pub def c_conj(a: Complex) -> Complex {
-    Complex { re: a.re, im: -a.im }
-}
-
-pub def c_mag_sq(a: Complex) -> f64 {
-    a.re * a.re + a.im * a.im
-}
-
-pub def c_mag(a: Complex) -> f64 {
-    sqrt(c_mag_sq(a))
-}
-
-pub def c_div(a: Complex, b: Complex) -> Complex {
-    val denom = c_mag_sq(b);
-    Complex {
-        re: (a.re * b.re + a.im * b.im) / denom,
-        im: (a.im * b.re - a.re * b.im) / denom,
-    }
-}
-
-/// Euler's formula: e^(i * theta) = cos(theta) + i * sin(theta)
-pub def c_exp_i(theta: f64) -> Complex {
+/// `e^(i theta)`.
+pub def cis(theta: f64) -> Complex {
     Complex { re: cos(theta), im: sin(theta) }
+}
+
+pub def real(x: f64) -> Complex {
+    Complex { re: x }
+}
+
+/// A 2x2 complex matrix `[a b; c d]`, the action of a one-qubit gate.
+pub copy record Mat2 {
+    a: Complex = Complex { re: 1.0 },
+    b: Complex = Complex {},
+    c: Complex = Complex {},
+    d: Complex = Complex { re: 1.0 },
+}
+
+impl Mat2 {
+    def times(self, o: Mat2) -> Mat2 {
+        Mat2 {
+            a: self.a * o.a + self.b * o.c,
+            b: self.a * o.b + self.b * o.d,
+            c: self.c * o.a + self.d * o.c,
+            d: self.c * o.b + self.d * o.d,
+        }
+    }
+    def near(self, o: Mat2) -> bool {
+        self.a.near(o.a) && self.b.near(o.b) && self.c.near(o.c) && self.d.near(o.d)
+    }
+}
+
+pub const SQRT_HALF: f64 = 0.7071067811865476
+pub const PI: f64 = 3.141592653589793
+
+pub def hadamard() -> Mat2 {
+    Mat2 { a: real(SQRT_HALF), b: real(SQRT_HALF), c: real(SQRT_HALF), d: real(0.0 - SQRT_HALF) }
+}
+pub def pauli_x() -> Mat2 { Mat2 { a: real(0.0), b: real(1.0), c: real(1.0), d: real(0.0) } }
+pub def pauli_y() -> Mat2 {
+    Mat2 { a: real(0.0), b: Complex { im: -1.0 }, c: Complex { im: 1.0 }, d: real(0.0) }
+}
+pub def pauli_z() -> Mat2 { Mat2 { d: real(-1.0) } }
+pub def phase_gate(theta: f64) -> Mat2 { Mat2 { d: cis(theta) } }
+pub def ry(theta: f64) -> Mat2 {
+    val c = cos(theta / 2.0)
+    val s = sin(theta / 2.0)
+    Mat2 { a: real(c), b: real(0.0 - s), c: real(s), d: real(c) }
+}
+pub def rz(theta: f64) -> Mat2 {
+    Mat2 { a: cis(0.0 - theta / 2.0), d: cis(theta / 2.0) }
 }

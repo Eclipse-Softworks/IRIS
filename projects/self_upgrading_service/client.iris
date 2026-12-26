@@ -10,16 +10,16 @@
 bring std.http
 bring std.json
 
-def setting(name: str, fallback: str) -> str {
+def setting(name: &str, fallback: &str) -> str {
     val value = env_get(name);
     if len(value) == 0 { fallback } else { value }
 }
 
-def send(method: str, path: str, body: str) -> HttpResponse {
+def send(method: str, path: &str, body: str) -> HttpResponse {
     val url = "http://127.0.0.1:" + setting("IRIS_SERVICE_PORT", "8787") + path;
     val request = HttpRequest {
         method: method,
-        url: url,
+        url: url.clone(),
         headers: "Content-Type: application/json\r\n",
         body: body,
         timeout_ms: 60000,
@@ -33,13 +33,13 @@ def send(method: str, path: str, body: str) -> HttpResponse {
 }
 
 // One gateway call: the reply, which must be a 200.
-def call(gateway: str, body: str) -> str {
+def call(gateway: &str, body: str) -> str {
     val response = send("POST", "/call/" + gateway, body);
     assert(response.status == 200);
     response.body
 }
 
-def item(sku: str, qty: i64) -> str {
+def item(sku: &str, qty: i64) -> str {
     "{\"sku\":\"" + sku + "\",\"qty\":" + to_str(qty) + "}"
 }
 
@@ -49,12 +49,12 @@ def generation() -> str {
     json_query(response.body, "generation")
 }
 
-def stat(name: str) -> str {
+def stat(name: &str) -> str {
     json_query(call("stats", "{}"), name)
 }
 
 // Offer a version; the reply's status and body.
-def upgrade(file: str) -> HttpResponse {
+def upgrade(file: &str) -> HttpResponse {
     val path = setting("IRIS_SERVICE_DIR", "projects/self_upgrading_service") + "/" + file;
     val source = file_read_all(path);
     if is_ok(source) == false {

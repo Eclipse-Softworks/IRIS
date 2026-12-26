@@ -1,0 +1,969 @@
+// sim.iris -- simulated rooms, for the demo mode and for testing the whole
+// pipeline against known truth.
+//
+// Every room is drawn at random from a seed:
+// - its size, and where the lidar stands in it
+// - two to four pieces of furniture
+// - transmitters: a Wi-Fi access point and a smart TV on the walls, a
+//   433.92 MHz key fob and a Bluetooth tag on the furniture
+// - four receivers near the corners
+// - one or two people and a pet wandering about; the pet stops and starts
+// The people and the pet come in a few seconds after the room starts, so the
+// Wi-Fi sensing can calibrate on the empty room first. The first person
+// carries a phone (Bluetooth). The program seeds from the clock, so every run
+// is a different room; the tests use fixed seeds. Everything the GUI shows in
+// demo mode comes from here, and the GUI labels it SIMULATED.
+//
+// The lidar part is geometric, not physical: it samples the surfaces it
+// would see, without occlusion. The radio part uses the path-loss model the
+// locator assumes, plus two things it does not know about: a fixed
+// multipath offset per link (up to 2 dB either way), and the bodies. A body
+// near the line between a transmitter and a receiver weakens the signal, and
+// when it moves the signal also fluctuates. That is what the Wi-Fi sensing
+// detects. Real rooms fit any of this worse.
+
+bring "rf_sources.iris"
+bring "locate.iris"
+bring "lidar.iris"
+bring "sensing.iris"
+bring "objects.iris"
+bring "sdr.iris"
+
+pub const TWO_PI: f64 = 6.283185307179586
+
+// A deterministic generator (31-bit LCG), the same on every backend.
+pub copy record Rng {
+    s: i64 = 12345,
+}
+
+pub def rng_next(r: Rng) -> Rng {
+    return Rng { s: (r.s * 1103515245 + 12345) % 2147483648 }
+}
+
+pub def rng_unit(r: Rng) -> f64 {
+    return (to_f64(r.s) + 0.5) / 2147483648.0
+}
+
+// A standard normal sample (Box-Muller) and the advanced generator.
+pub def rng_normal(r: Rng) -> (f64, Rng) {
+    val a = rng_next(r)
+    val b = rng_next(a)
+    val g = sqrt(-2.0 * log(rng_unit(a))) * cos(TWO_PI * rng_unit(b))
+    return (g, b)
+}
+
+// A uniform sample in [lo, hi) and the advanced generator.
+pub def rng_range(r: Rng, lo: f64, hi: f64) -> (f64, Rng) {
+    val n = rng_next(r)
+    return (lo + (hi - lo) * rng_unit(n), n)
+}
+
+// A transmitter in the room.
+pub record SimEmitter {
+    source: str = "",
+    id: str = "",
+    label: str = "",
+    freq_mhz: f64 = 0.0,
+    ref_dbm: f64 = -40.0,  // its level at 1 m
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+}
+
+// A piece of furniture: a box standing on the floor.
+pub record Furniture {
+    name: str = "",
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    w: f64 = 1.0,          // along x
+    h: f64 = 0.5,          // along y
+    height: f64 = 0.75,
+}
+
+// A person or a pet. It wanders over a Lissajous path inside the box
+// (cx +- ax, cy +- ay), and with `pause` near 1 it nearly stops now and then.
+pub record Mover {
+    kind: str = "person",  // "person" or "pet"
+    name: str = "",
+    cx: f64 = 0.0,
+    cy: f64 = 0.0,
+    ax: f64 = 1.0,
+    ay: f64 = 1.0,
+    wx: f64 = 0.2,
+    wy: f64 = 0.2,
+    px: f64 = 0.0,
+    py: f64 = 0.0,
+    pause: f64 = 0.0,
+    w: f64 = 0.45,         // footprint
+    h: f64 = 0.3,
+    height: f64 = 1.75,
+    body_db: f64 = 6.0,    // how much it weakens a link it stands across
+    enter_at: f64 = 5.0,   // seconds after the room starts
+}
+
+// One simulated room.
+pub record SimWorld {
+    seed: i64 = 0,
+    t0: f64 = 0.0,         // when the room started, on the caller's clock
+    x0: f64 = -2.0,        // the walls
+    y0: f64 = -4.0,
+    x1: f64 = 10.0,
+    y1: f64 = 4.0,
+    furniture: list<Furniture>,
+    movers: list<Mover>,
+    fixed: list<SimEmitter>,  // the transmitters that stay put
+    receivers: list<Receiver>,
+}
+
+// Whether two boxes (centre and size) come closer than `gap`.
+pub def boxes_near(ax: f64, ay: f64, aw: f64, ah: f64, bx: f64, by: f64, bw: f64, bh: f64, gap: f64) -> bool {
+    return abs(ax - bx) < (aw + bw) * 0.5 + gap && abs(ay - by) < (ah + bh) * 0.5 + gap
+}
+
+// A point on wall `wall` (0 bottom, 1 right, 2 top, 3 left), a fraction
+// `f` along it, 5 cm inside.
+pub def wall_point(x0: f64, y0: f64, x1: f64, y1: f64, wall: i64, f: f64) -> (f64, f64) {
+    if wall == 0 {
+        return (x0 + f * (x1 - x0), y0 + 0.05)
+    }
+    if wall == 1 {
+        return (x1 - 0.05, y0 + f * (y1 - y0))
+    }
+    if wall == 2 {
+        return (x0 + f * (x1 - x0), y1 - 0.05)
+    }
+    return (x0 + 0.05, y0 + f * (y1 - y0))
+}
+
+// Whether a mover's whole path, with `gap` to spare, keeps clear of the
+// furniture, the lidar at the origin, and the movers already placed.
+pub def path_is_clear(m: &Mover, furn: &list<Furniture>, placed: &list<Mover>, gap: f64, mover_gap: f64) -> bool {
+    val bw = 2.0 * m.ax + m.w
+    val bh = 2.0 * m.ay + m.h
+    for i in 0..list_len(furn) {
+        val f = list_get(furn, i)
+        if boxes_near(m.cx, m.cy, bw, bh, f.x, f.y, f.w, f.h, gap) {
+            return false
+        }
+    }
+    if boxes_near(m.cx, m.cy, bw, bh, 0.0, 0.0, 0.0, 0.0, 0.5) {
+        return false
+    }
+    for i in 0..list_len(placed) {
+        val o = list_get(placed, i)
+        if boxes_near(m.cx, m.cy, bw, bh, o.cx, o.cy, 2.0 * o.ax + o.w, 2.0 * o.ay + o.h, mover_gap) {
+            return false
+        }
+    }
+    return true
+}
+
+// A random person or pet wandering in the room, or none() when no clear
+// path was found.
+pub def place_mover(kind: &str, name: &str, x0: f64, y0: f64, x1: f64, y1: f64, furn: &list<Furniture>, placed: &list<Mover>, rng: Rng) -> (option<Mover>, Rng) {
+    var r = rng
+    val pet = kind == "pet"
+    for attempt in 0..160 {
+        val shrink = 1.0 - 0.004 * to_f64(attempt)
+        val (ax, r1) = rng_range(r, if pet { 0.6 } else { 1.0 }, if pet { 1.5 } else { 2.4 })
+        val (ay, r2) = rng_range(r1, if pet { 0.4 } else { 0.6 }, if pet { 1.1 } else { 1.6 })
+        val (wx, r3) = rng_range(r2, if pet { 0.25 } else { 0.12 }, if pet { 0.45 } else { 0.24 })
+        val (wy, r4) = rng_range(r3, if pet { 0.2 } else { 0.1 }, if pet { 0.4 } else { 0.22 })
+        val (px, r5) = rng_range(r4, 0.0, TWO_PI)
+        val (py, r6) = rng_range(r5, 0.0, TWO_PI)
+        val (pause, r7) = rng_range(r6, if pet { 0.6 } else { 0.0 }, if pet { 0.9 } else { 0.3 })
+        val (height, r8) = rng_range(r7, if pet { 0.3 } else { 1.55 }, if pet { 0.6 } else { 1.9 })
+        val (body, r9) = rng_range(r8, if pet { 1.5 } else { 5.0 }, if pet { 2.5 } else { 7.0 })
+        val (enter, r10) = rng_range(r9, if pet { 5.0 } else { 4.0 }, if pet { 10.0 } else { 9.0 })
+        val (u, r11) = rng_range(r10, 0.0, 1.0)
+        val (v, r12) = rng_range(r11, 0.0, 1.0)
+        r = r12
+        val w = if pet { 0.55 } else { 0.45 }
+        val h = if pet { 0.25 } else { 0.3 }
+        val sx = ax * shrink
+        val sy = ay * shrink
+        val lo_x = x0 + 0.7 + sx + w * 0.5
+        val hi_x = x1 - 0.7 - sx - w * 0.5
+        val lo_y = y0 + 0.7 + sy + h * 0.5
+        val hi_y = y1 - 0.7 - sy - h * 0.5
+        if hi_x <= lo_x || hi_y <= lo_y {
+            continue
+        }
+        val m = Mover {
+            kind: kind.clone(),
+            name: name.clone(),
+            cx: lo_x + u * (hi_x - lo_x),
+            cy: lo_y + v * (hi_y - lo_y),
+            ax: sx,
+            ay: sy,
+            wx: wx,
+            wy: wy,
+            px: px,
+            py: py,
+            pause: pause,
+            w: w,
+            h: h,
+            height: height,
+            body_db: body,
+            enter_at: enter,
+        }
+        // Keep apart from other movers when possible, so the lidar sees
+        // them separately most of the time.
+        val mover_gap = if attempt < 100 { 0.6 } else { -100.0 }
+        if path_is_clear(&m, furn, placed, 0.6, mover_gap) {
+            return (some(m), r)
+        }
+    }
+    return (none(), r)
+}
+
+// A random room from `seed`, starting at time `t0`.
+pub def sim_world(seed: i64, t0: f64) -> SimWorld {
+    var r = Rng { s: ((seed % 2147483648) + 2147483648) % 2147483648 }
+    for _i in 0..4 {
+        r = rng_next(r)
+    }
+    val (room_w, r1) = rng_range(r, 8.0, 13.0)
+    val (room_d, r2) = rng_range(r1, 6.0, 9.0)
+    val (left, r3) = rng_range(r2, 1.0, 3.0)
+    val (below, r4) = rng_range(r3, room_d * 0.35, room_d * 0.65)
+    r = r4
+    val x0 = -left
+    val y0 = -below
+    val x1 = x0 + room_w
+    val y1 = y0 + room_d
+
+    // Furniture, kept off the walls, the lidar and each other.
+    val names = list("Desk", "Cabinet", "Sofa", "Table", "Shelf")
+    val widths = list(1.2, 0.8, 1.9, 1.0, 1.0)
+    val depths = list(0.6, 0.4, 0.85, 1.0, 0.35)
+    val heights = list(0.75, 1.8, 0.8, 0.75, 1.9)
+    val (count_u, r5) = rng_range(r, 0.0, 3.0)
+    r = r5
+    val want = 2 + (count_u to i64)
+    val furn: list<Furniture> = list()
+    var tries = 0
+    while list_len(furn) < want && tries < 300 {
+        tries = tries + 1
+        val (ku, ra) = rng_range(r, 0.0, 5.0)
+        val (fx, rb) = rng_range(ra, x0 + 1.0, x1 - 1.0)
+        val (fy, rc) = rng_range(rb, y0 + 1.0, y1 - 1.0)
+        val (turn, rd) = rng_range(rc, 0.0, 1.0)
+        r = rd
+        val k = if (ku to i64) > 4 { 4 } else { ku to i64 }
+        val across = turn < 0.5
+        val w = if across { list_get(depths, k) } else { list_get(widths, k) }
+        val h = if across { list_get(widths, k) } else { list_get(depths, k) }
+        var ok = fx - w * 0.5 > x0 + 0.6 && fx + w * 0.5 < x1 - 0.6 && fy - h * 0.5 > y0 + 0.6 && fy + h * 0.5 < y1 - 0.6
+        ok = ok && !boxes_near(fx, fy, w, h, 0.0, 0.0, 0.0, 0.0, 0.8)
+        for i in 0..list_len(furn) {
+            val o = list_get(furn, i)
+            if boxes_near(fx, fy, w, h, o.x, o.y, o.w, o.h, 0.8) {
+                ok = false
+            }
+        }
+        if ok {
+            list_push(furn, Furniture { name: list_get(names, k), x: fx, y: fy, w: w, h: h, height: list_get(heights, k) })
+        }
+    }
+
+    // Transmitters: two on opposite walls, two on furniture.
+    val (wall_u, r6) = rng_range(r, 0.0, 4.0)
+    val (fa, r7) = rng_range(r6, 0.2, 0.8)
+    val (fb, r8) = rng_range(r7, 0.2, 0.8)
+    r = r8
+    val wall = if (wall_u to i64) > 3 { 3 } else { wall_u to i64 }
+    val (apx, apy) = wall_point(x0, y0, x1, y1, wall, fa)
+    val (tvx, tvy) = wall_point(x0, y0, x1, y1, (wall + 2) % 4, fb)
+    val fixed: list<SimEmitter> = list(
+        SimEmitter { source: "wifi", id: "sim:ap", label: "Office AP (SIMULATED)", freq_mhz: 2437.0, ref_dbm: -30.0, x: apx, y: apy },
+        SimEmitter { source: "wifi", id: "sim:tv", label: "Smart TV (SIMULATED)", freq_mhz: 5180.0, ref_dbm: -34.0, x: tvx, y: tvy },
+    )
+    if list_len(furn) >= 1 {
+        val f = list_get(furn, 0)
+        list_push(fixed, SimEmitter { source: "sdr", id: "sdr:433.925", label: "Key fob on the " + to_lower(f.name) + " 433.925 MHz (SIMULATED)", freq_mhz: 433.925, ref_dbm: -10.0, x: f.x, y: f.y })
+    }
+    if list_len(furn) >= 2 {
+        val f = list_get(furn, 1)
+        list_push(fixed, SimEmitter { source: "ble", id: "sim:tag", label: "Tag on the " + to_lower(f.name) + " (SIMULATED)", ref_dbm: -59.0, x: f.x, y: f.y })
+    }
+
+    // Receivers, one near each corner, clear of furniture and the lidar.
+    val rx_names = list("This laptop", "Receiver B", "Receiver C", "Receiver D")
+    val (first_u, r9) = rng_range(r, 0.0, 4.0)
+    r = r9
+    val first = if (first_u to i64) > 3 { 3 } else { first_u to i64 }
+    val rxs: list<Receiver> = list()
+    for n in 0..4 {
+        val corner = (first + n) % 4
+        val left_side = corner == 0 || corner == 3
+        val low_side = corner == 0 || corner == 1
+        var placed = false
+        var attempt = 0
+        while !placed && attempt < 60 {
+            attempt = attempt + 1
+            val (u, ra) = rng_range(r, 0.0, 1.0)
+            val (v, rb) = rng_range(ra, 0.0, 1.0)
+            r = rb
+            val span_x = (x1 - x0) * 0.25
+            val span_y = (y1 - y0) * 0.25
+            val rx_x = if left_side { x0 + 0.5 + u * span_x } else { x1 - 0.5 - u * span_x }
+            val rx_y = if low_side { y0 + 0.5 + v * span_y } else { y1 - 0.5 - v * span_y }
+            var ok = !boxes_near(rx_x, rx_y, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5)
+            for i in 0..list_len(furn) {
+                val f = list_get(furn, i)
+                if boxes_near(rx_x, rx_y, 0.0, 0.0, f.x, f.y, f.w, f.h, 0.3) {
+                    ok = false
+                }
+            }
+            if ok || attempt == 60 {
+                list_push(rxs, Receiver { name: list_get(rx_names, n), x: rx_x, y: rx_y })
+                placed = true
+            }
+        }
+    }
+
+    // One or two people and a pet.
+    val (two_u, r10) = rng_range(r, 0.0, 1.0)
+    r = r10
+    val movers: list<Mover> = list()
+    val people = if two_u < 0.5 { 1 } else { 2 }
+    for p in 0..people {
+        val (m, rn) = place_mover("person", "Person " + to_str(p + 1), x0, y0, x1, y1, &furn, &movers, r)
+        r = rn
+        if is_some(m) {
+            list_push(movers, unwrap(m))
+        }
+    }
+    val (pet, rp) = place_mover("pet", "Pet", x0, y0, x1, y1, &furn, &movers, r)
+    r = rp
+    if is_some(pet) {
+        list_push(movers, unwrap(pet))
+    }
+    return SimWorld { seed: seed, t0: t0, x0: x0, y0: y0, x1: x1, y1: y1, furniture: furn, movers: movers, fixed: fixed, receivers: rxs }
+}
+
+// Where a mover is `t` seconds after the room started. The pause term slows
+// the path's clock to nearly a stop once every 18 s or so.
+pub def mover_at(m: &Mover, t: f64) -> (f64, f64) {
+    val tau = t - (m.pause / 0.35) * sin(0.35 * t)
+    return (m.cx + m.ax * sin(m.wx * tau + m.px), m.cy + m.ay * sin(m.wy * tau + m.py))
+}
+
+// A mover's speed in m/s at time t (after the room started).
+pub def mover_speed(m: &Mover, t: f64) -> f64 {
+    val (ax, ay) = mover_at(m, t - 0.1)
+    val (bx, by) = mover_at(m, t + 0.1)
+    return dist(ax, ay, bx, by) / 0.2
+}
+
+// Whether mover `k` is in the room at time t (the caller's clock).
+pub def mover_present(w: &SimWorld, k: i64, t: f64) -> bool {
+    return t - w.t0 >= list_get(w.movers, k).enter_at
+}
+
+// Mover k's position at time t (the caller's clock).
+pub def mover_pos(w: &SimWorld, k: i64, t: f64) -> (f64, f64) {
+    return mover_at(&list_get(w.movers, k), t - w.t0)
+}
+
+// The index of the first person, or -1.
+pub def phone_holder(w: &SimWorld) -> i64 {
+    for k in 0..list_len(w.movers) {
+        if list_get(w.movers, k).kind == "person" {
+            return k
+        }
+    }
+    return -1
+}
+
+// The transmitters and where they are at time t. The phone is with the
+// first person, once they are in.
+pub def world_emitters(w: &SimWorld, t: f64) -> list<SimEmitter> {
+    val out: list<SimEmitter> = list()
+    val k = phone_holder(w)
+    if k >= 0 && mover_present(w, k, t) {
+        val (px, py) = mover_pos(w, k, t)
+        list_push(out, SimEmitter { source: "ble", id: "sim:phone", label: "Phone (SIMULATED)", ref_dbm: -55.0, x: px + 0.15, y: py })
+    }
+    for i in 0..list_len(w.fixed) {
+        list_push(out, list_get(w.fixed, i).clone())
+    }
+    return out
+}
+
+// A link's fixed multipath offset, from -2 to 2 dB: a hash of the room's
+// seed, the transmitter's place and the receiver.
+pub def link_offset(seed: i64, e: &SimEmitter, rx: i64) -> f64 {
+    val h = (seed % 1000003) * 31 + rx * 7919 + len(e.id) * 104729 + (e.x * 100.0) to i64 * 17 + (e.y * 100.0) to i64 * 7
+    val r = rng_next(rng_next(Rng { s: ((h % 2147483648) + 2147483648) % 2147483648 }))
+    return 4.0 * (rng_unit(r) - 0.5)
+}
+
+// How far out of its way a path through (bx, by) goes compared with the
+// straight line from (ax, ay) to (cx, cy): 0 on the line.
+pub def excess_path(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
+    return dist(ax, ay, bx, by) + dist(bx, by, cx, cy) - dist(ax, ay, cx, cy)
+}
+
+// The level receiver `ri` hears from `e` at time t, before fading: path
+// loss, the link's multipath offset, and the shadow of every body near the
+// line between them (not one carrying the transmitter).
+pub def link_level(w: &SimWorld, e: &SimEmitter, ri: i64, t: f64, exponent: f64) -> f64 {
+    val rx = list_get(w.receivers, ri)
+    val m = PathLoss { ref_dbm: e.ref_dbm, exponent: exponent, spread_db: 0.0 }
+    var level = distance_to_level(dist(e.x, e.y, rx.x, rx.y), m) + link_offset(w.seed, e, ri)
+    for k in 0..list_len(w.movers) {
+        if mover_present(w, k, t) {
+            val (bx, by) = mover_pos(w, k, t)
+            if dist(bx, by, e.x, e.y) > 0.4 && dist(bx, by, rx.x, rx.y) > 0.4 {
+                val excess = excess_path(e.x, e.y, bx, by, rx.x, rx.y)
+                level = level - list_get(w.movers, k).body_db * exp(-excess / 0.25)
+            }
+        }
+    }
+    return level
+}
+
+// How much a moving body near the line makes it fluctuate (standard
+// deviation, dB), at time t.
+pub def link_flicker(w: &SimWorld, e: &SimEmitter, ri: i64, t: f64) -> f64 {
+    val rx = list_get(w.receivers, ri)
+    var s = 0.0
+    for k in 0..list_len(w.movers) {
+        if mover_present(w, k, t) {
+            val m = list_get(w.movers, k)
+            val (bx, by) = mover_at(&m, t - w.t0)
+            if dist(bx, by, e.x, e.y) > 0.4 && dist(bx, by, rx.x, rx.y) > 0.4 {
+                val excess = excess_path(e.x, e.y, bx, by, rx.x, rx.y)
+                val moving = mover_speed(&m, t - w.t0) / 0.25
+                s = s + 0.7 * m.body_db * exp(-excess / 0.5) * (if moving > 1.0 { 1.0 } else { moving })
+            }
+        }
+    }
+    return s
+}
+
+// What every receiver hears at time t (one scan), with `fading_db` of
+// Gaussian fading. Levels below -95 dBm are not heard.
+pub def world_observations(w: &SimWorld, t: f64, rng: Rng, fading_db: f64, exponent: f64) -> (list<RfObs>, Rng) {
+    val out: list<RfObs> = list()
+    var r = rng
+    val ems = world_emitters(w, t)
+    for i in 0..list_len(ems) {
+        val e = list_get(ems, i)
+        for k in 0..list_len(w.receivers) {
+            val (g, next) = rng_normal(r)
+            r = next
+            val level = link_level(w, &e, k, t, exponent) + fading_db * g
+            if level >= -95.0 {
+                list_push(
+                    out,
+                    RfObs {
+                        source: e.source.clone(),
+                        id: e.id.clone(),
+                        label: e.label.clone(),
+                        rssi_dbm: level,
+                        freq_mhz: e.freq_mhz,
+                        receiver: list_get(w.receivers, k).name.clone(),
+                        seen_at: t,
+                    },
+                )
+            }
+        }
+    }
+    return (out, r)
+}
+
+// The fixed transmitters' levels at every receiver, `hz` times a second for
+// the times in (t_from, t_to], as whole dBm the way a Wi-Fi card reports
+// them: the stream the Wi-Fi sensing reads. The phone is left out (it moves
+// with its holder, so it says nothing about the room).
+pub def world_link_samples(w: &SimWorld, t_from: f64, t_to: f64, hz: f64, rng: Rng, exponent: f64) -> (list<RfObs>, Rng) {
+    val out: list<RfObs> = list()
+    var r = rng
+    var k = floor(t_from * hz) to i64 + 1
+    while to_f64(k) / hz <= t_to {
+        val t = to_f64(k) / hz
+        for i in 0..list_len(w.fixed) {
+            val e = list_get(w.fixed, i)
+            for ri in 0..list_len(w.receivers) {
+                val (g1, ra) = rng_normal(r)
+                val (g2, rb) = rng_normal(ra)
+                r = rb
+                val level = link_level(w, &e, ri, t, exponent) + link_flicker(w, &e, ri, t) * g1 + 0.5 * g2
+                if level >= -95.0 {
+                    list_push(
+                        out,
+                        RfObs {
+                            source: e.source.clone(),
+                            id: e.id.clone(),
+                            label: e.label.clone(),
+                            rssi_dbm: floor(level + 0.5),
+                            freq_mhz: e.freq_mhz,
+                            receiver: list_get(w.receivers, ri).name.clone(),
+                            seen_at: t,
+                        },
+                    )
+                }
+            }
+        }
+        k = k + 1
+    }
+    return (out, r)
+}
+
+// Points along a segment, `step` apart, at three heights up to `top`.
+pub def add_segment(c: CloudXY, x0: f64, y0: f64, x1: f64, y1: f64, step: f64, top: f64, rng: Rng) -> (CloudXY, Rng) {
+    val out = c
+    var r = rng
+    val n = (dist(x0, y0, x1, y1) / step) to i64 + 1
+    for i in 0..n {
+        val f = if n > 1 { to_f64(i) / to_f64(n - 1) } else { 0.0 }
+        for level in 0..3 {
+            val (gx, r1) = rng_normal(r)
+            val (gy, r2) = rng_normal(r1)
+            r = r2
+            list_push(out.xs, x0 + (x1 - x0) * f + 0.015 * gx)
+            list_push(out.ys, y0 + (y1 - y0) * f + 0.015 * gy)
+            list_push(out.zs, top * to_f64(level + 1) / 3.0)
+        }
+    }
+    return (out, r)
+}
+
+// The outline of a w x h box centred at (x, y), `top` metres tall.
+pub def add_box(c: CloudXY, x: f64, y: f64, w: f64, h: f64, top: f64, rng: Rng) -> (CloudXY, Rng) {
+    val x0 = x - w * 0.5
+    val x1 = x + w * 0.5
+    val y0 = y - h * 0.5
+    val y1 = y + h * 0.5
+    val (a, r1) = add_segment(c, x0, y0, x1, y0, 0.08, top, rng)
+    val (b, r2) = add_segment(a, x1, y0, x1, y1, 0.08, top, r1)
+    val (d, r3) = add_segment(b, x1, y1, x0, y1, 0.08, top, r2)
+    return add_segment(d, x0, y1, x0, y0, 0.08, top, r3)
+}
+
+// The room as the lidar (at the origin, on the floor) sees it at time t.
+pub def world_cloud(w: &SimWorld, t: f64, rng: Rng) -> (CloudXY, Rng) {
+    val c = empty_cloud()
+    val (w1, r1) = add_segment(c, w.x0, w.y0, w.x1, w.y0, 0.1, 2.0, rng)
+    val (w2, r2) = add_segment(w1, w.x1, w.y0, w.x1, w.y1, 0.1, 2.0, r1)
+    val (w3, r3) = add_segment(w2, w.x1, w.y1, w.x0, w.y1, 0.1, 2.0, r2)
+    val (w4, r4) = add_segment(w3, w.x0, w.y1, w.x0, w.y0, 0.1, 2.0, r3)
+    var cloud = w4
+    var r = r4
+    for i in 0..list_len(w.furniture) {
+        val f = list_get(w.furniture, i)
+        val (next, rn) = add_box(cloud, f.x, f.y, f.w, f.h, f.height, r)
+        cloud = next
+        r = rn
+    }
+    for k in 0..list_len(w.movers) {
+        if mover_present(w, k, t) {
+            val m = list_get(w.movers, k)
+            val (mx, my) = mover_at(&m, t - w.t0)
+            val (next, rn) = add_box(cloud, mx, my, m.w, m.h, m.height, r)
+            cloud = next
+            r = rn
+        }
+    }
+    val total = list_len(cloud.xs)
+    return (CloudXY { xs: cloud.xs, ys: cloud.ys, zs: cloud.zs, total: total }, r)
+}
+
+// One rtl_power sweep of lo..hi MHz in bin_khz steps, as rtl_power writes
+// it (a CSV row: date, time, low Hz, high Hz, step Hz, samples, levels),
+// heard at receiver 0 (this laptop): a noise floor of about -48 dB and a
+// peak for each SDR transmitter in the range, shadowed by bodies like every
+// other simulated link. The demo feeds it to the same parser as a dongle.
+pub def world_sweep_csv(w: &SimWorld, t: f64, rng: Rng, lo_mhz: f64, hi_mhz: f64, bin_khz: f64, exponent: f64) -> (str, Rng) {
+    var r = rng
+    val step_hz = bin_khz * 1000.0
+    val lo_hz = lo_mhz * 1000000.0
+    val n = ((hi_mhz - lo_mhz) * 1000.0 / bin_khz) to i64
+    // A key fob's burst is about 20 kHz wide; a wide bin holds all of it.
+    val spread = if step_hz > 10000.0 { step_hz } else { 10000.0 }
+    val peak_hz: list<f64> = list()
+    val peak_db: list<f64> = list()
+    val ems = world_emitters(w, t)
+    for i in 0..list_len(ems) {
+        val e = list_get(ems, i)
+        if e.source == "sdr" && e.freq_mhz >= lo_mhz && e.freq_mhz <= hi_mhz && list_len(w.receivers) > 0 {
+            list_push(peak_hz, e.freq_mhz * 1000000.0)
+            list_push(peak_db, link_level(w, &e, 0, t, exponent))
+        }
+    }
+    val cols: list<str> = list("2026-01-01", " 00:00:00", " " + fmt_num(lo_hz), " " + fmt_num(lo_hz + step_hz * to_f64(n)), " " + fmt_num(step_hz), " 4096")
+    for k in 0..n {
+        val f = lo_hz + step_hz * to_f64(k)
+        val (g, next) = rng_normal(r)
+        r = next
+        var p = pow(10.0, (-48.0 + 1.2 * g) / 10.0)
+        for j in 0..list_len(peak_hz) {
+            val off = (f - list_get(peak_hz, j)) / spread
+            if abs(off) <= 2.0 {
+                p = p + pow(10.0, (list_get(peak_db, j) - 6.0 * off * off) / 10.0)
+            }
+        }
+        list_push(cols, " " + fmt_num(10.0 * log10(p)))
+    }
+    return (join(cols, ",") + "\n", r)
+}
+
+// ----- tests -----
+
+def test_rng_is_deterministic() -> i64 {
+    val a = rng_next(Rng {})
+    assert(a.s == (12345 * 1103515245 + 12345) % 2147483648)
+    var r = Rng { s: 7 }
+    var sum = 0.0
+    var sq = 0.0
+    for _i in 0..2000 {
+        val (g, next) = rng_normal(r)
+        r = next
+        sum = sum + g
+        sq = sq + g * g
+    }
+    val mean = sum / 2000.0
+    val var_ = sq / 2000.0 - mean * mean
+    assert(abs(mean) < 0.1 && abs(var_ - 1.0) < 0.15, to_str(mean) + " " + to_str(var_))
+    return 0
+}
+
+// Every seed gives a different room, the same seed the same room, and every
+// room is well formed: things inside the walls, furniture apart, the lidar
+// clear, four receivers, at least one person and the pet.
+def test_worlds_are_random_and_valid() -> i64 {
+    val widths: list<f64> = list()
+    for seed in 1..13 {
+        val w = sim_world(seed * 7777, 0.0)
+        assert(w.x0 < 0.0 && w.x1 > 0.0 && w.y0 < 0.0 && w.y1 > 0.0, "lidar outside, seed " + to_str(seed))
+        assert(w.x1 - w.x0 >= 8.0 && w.x1 - w.x0 <= 13.0 && w.y1 - w.y0 >= 6.0 && w.y1 - w.y0 <= 9.0)
+        val nf = list_len(w.furniture)
+        assert(nf >= 2 && nf <= 4, "furniture " + to_str(nf))
+        for i in 0..nf {
+            val f = list_get(w.furniture, i)
+            assert(f.x - f.w * 0.5 > w.x0 + 0.5 && f.x + f.w * 0.5 < w.x1 - 0.5)
+            assert(f.y - f.h * 0.5 > w.y0 + 0.5 && f.y + f.h * 0.5 < w.y1 - 0.5)
+            for j in 0..i {
+                val g = list_get(w.furniture, j)
+                assert(!boxes_near(f.x, f.y, f.w, f.h, g.x, g.y, g.w, g.h, 0.5))
+            }
+        }
+        assert(list_len(w.receivers) == 4 && list_get(w.receivers, 0).name == "This laptop")
+        assert(list_len(w.fixed) == 4)
+        var people = 0
+        var pets = 0
+        for k in 0..list_len(w.movers) {
+            val m = list_get(w.movers, k)
+            if m.kind == "person" {
+                people = people + 1
+            } else {
+                pets = pets + 1
+            }
+            assert(m.cx - m.ax - m.w * 0.5 > w.x0 + 0.5 && m.cx + m.ax + m.w * 0.5 < w.x1 - 0.5)
+            assert(m.cy - m.ay - m.h * 0.5 > w.y0 + 0.5 && m.cy + m.ay + m.h * 0.5 < w.y1 - 0.5)
+            assert(m.enter_at >= 4.0 && m.enter_at <= 10.0)
+        }
+        assert(people >= 1 && pets == 1, "people " + to_str(people) + " pets " + to_str(pets) + " seed " + to_str(seed))
+        list_push(widths, w.x1 - w.x0)
+    }
+    // Different seeds, different rooms.
+    var distinct = 0
+    for i in 1..list_len(widths) {
+        if abs(list_get(widths, i) - list_get(widths, i - 1)) > 0.01 {
+            distinct = distinct + 1
+        }
+    }
+    assert(distinct >= 10, "distinct " + to_str(distinct))
+    // The same seed, the same room.
+    val a = sim_world(42, 0.0)
+    val b = sim_world(42, 0.0)
+    assert(a.x1 == b.x1 && list_len(a.movers) == list_len(b.movers) && list_get(a.fixed, 0).x == list_get(b.fixed, 0).x)
+    return 0
+}
+
+// Before anyone comes in the lidar sees the walls and the furniture; later
+// also every person and the pet, as separate objects of their height.
+def test_world_cloud_has_furniture_then_movers() -> i64 {
+    var checked = 0
+    for seed in 1..7 {
+        val w = sim_world(seed * 1234567, 100.0)
+        val nf = list_len(w.furniture)
+        val (empty, r0) = world_cloud(&w, 101.0, Rng { s: seed })
+        val before = cluster_points(&empty, LidarConfig {})
+        assert(count_objects(&before) == nf, "seed " + to_str(seed) + ": " + to_str(count_objects(&before)) + " objects, " + to_str(nf) + " furniture")
+        assert(count_structures(&before) == 1)
+        // Find a moment when the movers are well apart, then look.
+        var t = 115.0
+        var found = false
+        while !found && t < 200.0 {
+            var apart = true
+            for i in 0..list_len(w.movers) {
+                for j in 0..i {
+                    val (ax, ay) = mover_pos(&w, i, t)
+                    val (bx, by) = mover_pos(&w, j, t)
+                    if dist(ax, ay, bx, by) < 1.2 {
+                        apart = false
+                    }
+                }
+            }
+            if apart {
+                found = true
+            } else {
+                t = t + 0.5
+            }
+        }
+        assert(found)
+        val (full, _r) = world_cloud(&w, t, r0)
+        val blobs = cluster_points(&full, LidarConfig {})
+        assert(count_objects(&blobs) == nf + list_len(w.movers), "seed " + to_str(seed))
+        for k in 0..list_len(w.movers) {
+            val m = list_get(w.movers, k)
+            val (mx, my) = mover_pos(&w, k, t)
+            val at = nearest_blob(&blobs, mx, my, 0.3)
+            assert(at >= 0 && !list_get(blobs, at).structure)
+            val b = list_get(blobs, at)
+            assert(abs(b.z_hi - m.height) < 0.01, m.name + " height " + to_str(b.z_hi))
+            checked = checked + 1
+        }
+    }
+    assert(checked >= 12)
+    return 0
+}
+
+// A body standing across a link weakens it; moving, it makes it fluctuate.
+def test_bodies_shadow_links() -> i64 {
+    val w = sim_world(99, 0.0)
+    val e = list_get(w.fixed, 0)
+    val rx = list_get(w.receivers, 0)
+    val mid = Mover { kind: "person", cx: (e.x + rx.x) * 0.5, cy: (e.y + rx.y) * 0.5, ax: 0.0, ay: 0.0, body_db: 6.0, enter_at: 0.0 }
+    val parked = SimWorld { seed: w.seed, x0: w.x0, y0: w.y0, x1: w.x1, y1: w.y1, furniture: list(), movers: list(mid), fixed: w.fixed.clone(), receivers: w.receivers.clone() }
+    val nobody = SimWorld { seed: w.seed, x0: w.x0, y0: w.y0, x1: w.x1, y1: w.y1, furniture: list(), movers: list(), fixed: w.fixed.clone(), receivers: w.receivers.clone() }
+    // Standing on the line: the full 6 dB; standing still: no flicker.
+    val drop = link_level(&nobody, &e, 0, 5.0, 2.5) - link_level(&parked, &e, 0, 5.0, 2.5)
+    assert(abs(drop - 6.0) < 0.01, "drop " + to_str(drop))
+    assert(link_flicker(&parked, &e, 0, 5.0) < 0.001)
+    // Walking across it, the link flickers.
+    val walker = Mover { kind: "person", cx: (e.x + rx.x) * 0.5, cy: (e.y + rx.y) * 0.5, ax: 1.0, ay: 1.0, wx: 0.3, wy: 0.4, body_db: 6.0, enter_at: 0.0 }
+    val walking = SimWorld { seed: w.seed, x0: w.x0, y0: w.y0, x1: w.x1, y1: w.y1, furniture: list(), movers: list(walker), fixed: w.fixed.clone(), receivers: w.receivers.clone() }
+    assert(link_flicker(&walking, &e, 0, 0.0) > 2.0, to_str(link_flicker(&walking, &e, 0, 0.0)))
+    // The samples: whole dBm, the phone left out, `hz` a second.
+    val (samples, _r) = world_link_samples(&w, 10.0, 12.0, 4.0, Rng {}, 2.5)
+    assert(list_len(samples) == 8 * 4 * 4, to_str(list_len(samples)))
+    for i in 0..list_len(samples) {
+        val o = list_get(samples, i)
+        assert(o.rssi_dbm == floor(o.rssi_dbm) && o.id != "sim:phone")
+        assert(o.seen_at > 10.0 && o.seen_at <= 12.0)
+    }
+    return 0
+}
+
+// The whole pipeline on random rooms: five scans with 3 dB fading, then
+// every transmitter is located. Truth is known, so the error is too.
+def test_pipeline_locates_simulated_transmitters() -> i64 {
+    val cfg = LocateConfig {
+        wifi: PathLoss { ref_dbm: -30.0, exponent: 2.5, spread_db: 4.0 },
+        ble: PathLoss { ref_dbm: -57.0, exponent: 2.5, spread_db: 4.0 },
+        sdr: PathLoss { ref_dbm: -10.0, exponent: 2.5, spread_db: 4.0 },
+    }
+    var worst = 0.0
+    var total_err = 0.0
+    var total_raw = 0.0
+    var fixes = 0
+    var snapped = 0
+    var on_wall = 0
+    for seed in 1..6 {
+        val w = sim_world(seed * 4242, 0.0)
+        val rx = w.receivers.clone()
+        var rng = Rng { s: 2026 + seed }
+        var tracks: list<Track> = list()
+        var blobs: list<Blob> = list()
+        for scan in 0..5 {
+            val t = 20.0 + to_f64(scan)
+            val (obs, r1) = world_observations(&w, t, rng, 3.0, 2.5)
+            val (cloud, r2) = world_cloud(&w, t, r1)
+            rng = r2
+            blobs = cluster_points(&cloud, LidarConfig {})
+            tracks = tracks_locate(tracks_ingest(tracks, &obs, &rx, 0.4), &rx, &cfg, &blobs, t)
+        }
+        val truth = world_emitters(&w, 24.0)
+        assert(list_len(tracks) == list_len(truth))
+        for i in 0..list_len(truth) {
+            val e = list_get(truth, i)
+            val k = find_track(&tracks, e.id)
+            assert(k >= 0, e.id)
+            val f = list_get(tracks, k).fix
+            assert(f.method == FIX_LEAST_SQUARES && f.receivers == 4, e.id)
+            val err = dist(f.x, f.y, e.x, e.y)
+            println("seed " + to_str(seed) + " " + e.id + ": error " + to_str(err) + " m, unsnapped " + to_str(dist(f.alt_x, f.alt_y, e.x, e.y)) + " m, radius " + to_str(f.radius) + ", " + fix_label(f, &blobs))
+            worst = if err > worst { err } else { worst }
+            total_err = total_err + err
+            total_raw = total_raw + dist(f.alt_x, f.alt_y, e.x, e.y)
+            fixes = fixes + 1
+            if f.object >= 0 {
+                snapped = snapped + 1
+                if list_get(blobs, f.object).structure {
+                    on_wall = on_wall + 1
+                }
+            }
+        }
+    }
+    val mean = total_err / to_f64(fixes)
+    val raw_mean = total_raw / to_f64(fixes)
+    println("fixes " + to_str(fixes) + ", mean error " + to_str(mean) + " m (unsnapped " + to_str(raw_mean) + "), worst " + to_str(worst) + " m, snapped " + to_str(snapped) + ", on walls " + to_str(on_wall))
+    // Measured on these 25 fixes: mean 1.05 m, unsnapped 1.6 m, worst 3.3 m.
+    // The bodies (5-7 dB across a link) and multipath offsets make errors of
+    // metres possible; snapping to what the lidar sees must still help.
+    assert(fixes == 25)
+    assert(mean < 1.4, "mean " + to_str(mean))
+    assert(mean < raw_mean, "snapping did not help")
+    assert(worst < 4.5, "worst " + to_str(worst))
+    assert(snapped >= 20, "snapped " + to_str(snapped))
+    assert(on_wall >= 4, "on wall " + to_str(on_wall))
+    return 0
+}
+
+// The lidar follows every person, the pet and the furniture in random rooms
+// and names them: people and the pet by size once they have moved, the
+// furniture as objects.
+def test_lidar_names_people_pets_and_furniture() -> i64 {
+    var right = 0
+    var wrong = 0
+    var furniture_ok = 0
+    var furniture_n = 0
+    for seed in 1..7 {
+        val w = sim_world(seed * 555, 0.0)
+        var rng = Rng { s: seed }
+        var objs: list<ObjTrack> = list()
+        var next = 1
+        var t = 0.0
+        while t <= 40.0 {
+            val (cloud, r) = world_cloud(&w, t, rng)
+            rng = r
+            val (o, n) = objects_update(&objs, &cluster_points(&cloud, LidarConfig {}), t, next, ObjConfig {})
+            objs = o
+            next = n
+            t = t + 0.5
+        }
+        for k in 0..list_len(w.movers) {
+            val m = list_get(w.movers, k)
+            val (mx, my) = mover_pos(&w, k, 40.0)
+            var best = -1
+            for i in 0..list_len(objs) {
+                if dist(list_get(objs, i).x, list_get(objs, i).y, mx, my) < 0.4 {
+                    best = i
+                }
+            }
+            if best >= 0 && list_get(objs, best).kind == m.kind {
+                right = right + 1
+            } else {
+                wrong = wrong + 1
+                println("seed " + to_str(seed) + " " + m.name + ": " + (if best >= 0 { list_get(objs, best).kind } else { "not found" }))
+            }
+        }
+        for i in 0..list_len(w.furniture) {
+            val f = list_get(w.furniture, i)
+            furniture_n = furniture_n + 1
+            for j in 0..list_len(objs) {
+                val o = list_get(objs, j)
+                if dist(o.x, o.y, f.x, f.y) < 0.2 && o.kind == "object" {
+                    furniture_ok = furniture_ok + 1
+                }
+            }
+        }
+    }
+    println("movers named right " + to_str(right) + ", wrong " + to_str(wrong) + "; furniture as objects " + to_str(furniture_ok) + " of " + to_str(furniture_n))
+    assert(furniture_ok == furniture_n)
+    assert(right >= 12 && wrong <= 1, "right " + to_str(right) + " wrong " + to_str(wrong))
+    return 0
+}
+
+// Wi-Fi sensing in random rooms, with the transmitters' true places (so this
+// checks the sensing, not the locating): calibrated on the empty room, it
+// shows nothing while the room stays empty; once people and the pet are in,
+// its strongest zone is near one of them.
+def test_wifi_sensing_finds_people_and_pets() -> i64 {
+    val cfg = SenseConfig {}
+    var evals = 0
+    var near15 = 0
+    var near25 = 0
+    var zones_n = 0
+    var ghosts = 0
+    var empty_zones = 0
+    for seed in 1..6 {
+        val w = sim_world(seed * 31337, 0.0)
+        var rng = Rng { s: seed }
+        var links: list<LinkSeries> = list()
+        val anchors: list<Anchor> = list()
+        for i in 0..list_len(w.fixed) {
+            val e = list_get(w.fixed, i)
+            list_push(anchors, Anchor { id: e.id.clone(), x: e.x, y: e.y })
+        }
+        var t = 0.0
+        while t < 34.0 {
+            val (obs, r) = world_link_samples(&w, t, t + 0.25, 4.0, rng, 2.5)
+            rng = r
+            links = links_add(links, &obs, cfg)
+            t = t + 0.25
+            if floor(t) == t && t >= 3.0 {
+                links = links_update(&links, t, cfg)
+                var anyone = false
+                for k in 0..list_len(w.movers) {
+                    anyone = anyone || mover_present(&w, k, t)
+                }
+                val used = used_links(&links, &anchors, &w.receivers, t, cfg)
+                val zones = sense_zones(&sense_image(&used, cfg, w.x0, w.y0, w.x1, w.y1), &used, cfg, 3)
+                if !anyone {
+                    empty_zones = empty_zones + list_len(zones)
+                } else if t >= 14.0 {
+                    evals = evals + 1
+                    for zi in 0..list_len(zones) {
+                        val z = list_get(zones, zi)
+                        var best = 1000.0
+                        for k in 0..list_len(w.movers) {
+                            if mover_present(&w, k, t) {
+                                val (mx, my) = mover_pos(&w, k, t)
+                                best = if dist(mx, my, z.x, z.y) < best { dist(mx, my, z.x, z.y) } else { best }
+                            }
+                        }
+                        zones_n = zones_n + 1
+                        if best > 2.5 { ghosts = ghosts + 1 }
+                        if zi == 0 && best < 1.5 { near15 = near15 + 1 }
+                        if zi == 0 && best < 2.5 { near25 = near25 + 1 }
+                    }
+                }
+            }
+        }
+    }
+    println("checks " + to_str(evals) + ": strongest zone within 1.5 m " + to_str(near15) + ", within 2.5 m " + to_str(near25) + "; zones " + to_str(zones_n) + ", ghosts " + to_str(ghosts) + "; zones in the empty room " + to_str(empty_zones))
+    // Measured over 15 rooms (405 checks): 82% within 1.5 m, 96% within
+    // 2.5 m, 8.6% of zones ghosts more than 2.5 m from anyone.
+    assert(empty_zones == 0)
+    assert(evals == 5 * 21)
+    assert(near25 >= evals * 85 / 100, "within 2.5 m " + to_str(near25))
+    assert(near15 >= evals * 65 / 100, "within 1.5 m " + to_str(near15))
+    assert(ghosts * 100 <= zones_n * 20, "ghosts " + to_str(ghosts))
+    return 0
+}
+
+// The simulated sweep parses like a real one: one sweep of the 433 MHz band
+// in 5 kHz bins, a floor near -48 dB, and the key fob found at 433.925 MHz
+// clear of the threshold. A band with no transmitter in it shows none.
+def test_simulated_sweep_parses_like_rtl_power() -> i64 {
+    val w = sim_world(21, 0.0)
+    val (csv, r1) = world_sweep_csv(&w, 1.0, Rng { s: 4 }, 432.0, 436.0, 5.0, 2.5)
+    val (sp, sigs, _rep) = parse_sdr_scan(csv, 10.0, "This laptop", 1.0)
+    assert(sp.sweeps == 1 && list_len(sp.db) == 800, "bins " + to_str(list_len(sp.db)))
+    assert(list_get(sp.hz, 0) == 432000000.0 && list_get(sp.hz, 1) - list_get(sp.hz, 0) == 5000.0)
+    val floor_db = level_percentile(&sp.db, 0.5)
+    assert(abs(floor_db + 48.0) < 0.5, "floor " + to_str(floor_db))
+    assert(list_len(sigs) == 1, "signals " + to_str(list_len(sigs)))
+    val s0 = list_get(sigs, 0)
+    assert(abs(s0.center_mhz - 433.925) < 0.003 && s0.snr_db > 10.0, "fob at " + to_str(s0.center_mhz) + " snr " + to_str(s0.snr_db))
+    assert(signal_id(s0.center_mhz) == "sdr:433.925")
+    val (csv2, _r2) = world_sweep_csv(&w, 1.0, r1, 863.0, 928.0, 50.0, 2.5)
+    val (sp2, sigs2, _rep2) = parse_sdr_scan(csv2, 10.0, "This laptop", 1.0)
+    assert(list_len(sp2.db) == 1300 && list_len(sigs2) == 0, "868 band signals " + to_str(list_len(sigs2)))
+    return 0
+}

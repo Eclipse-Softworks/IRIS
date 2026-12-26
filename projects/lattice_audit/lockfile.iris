@@ -25,7 +25,7 @@ def empty_draft(active: bool) -> DraftPkg effect alloc {
     }
 }
 
-def strip_toml_quotes(raw: str) -> str {
+def strip_toml_quotes(raw: &str) -> str {
     val s = trim(raw)
     val n = len(s)
     if n >= 2 && starts_with(s, "\"") && ends_with(s, "\"") {
@@ -34,7 +34,7 @@ def strip_toml_quotes(raw: str) -> str {
     return s
 }
 
-def extract_kv_value(line: str, prefix: str) -> str {
+def extract_kv_value(line: &str, prefix: &str) -> str {
     val n = len(line)
     val p = len(prefix)
     if n <= p {
@@ -43,7 +43,7 @@ def extract_kv_value(line: str, prefix: str) -> str {
     return strip_toml_quotes(slice(line, p, n))
 }
 
-def clean_dep_entry(line: str) -> str {
+def clean_dep_entry(line: &str) -> str {
     val no_comma = if ends_with(line, ",") {
         slice(line, 0, len(line) - 1)
     } else {
@@ -59,14 +59,14 @@ def clean_dep_entry(line: str) -> str {
     return slice(inner, 0, cut)
 }
 
-def classify_origin(source_str: str) -> PackageOrigin {
+def classify_origin(source_str: &str) -> PackageOrigin {
     if len(source_str) == 0 {
         return PackageOrigin.WorkspaceLocal
     }
     if contains(source_str, "crates.io-index") {
         return PackageOrigin.CratesIo
     }
-    return PackageOrigin.OtherSource(source_str)
+    return PackageOrigin.OtherSource(source_str.clone())
 }
 
 def flush_draft(d: DraftPkg) -> result<LockedPackage, AuditError> effect alloc {
@@ -91,7 +91,7 @@ def flush_draft(d: DraftPkg) -> result<LockedPackage, AuditError> effect alloc {
     )
 }
 
-def step_dep_line(d: DraftPkg, line: str) -> DraftPkg effect alloc {
+def step_dep_line(d: DraftPkg, line: &str) -> DraftPkg effect alloc {
     if line == "]" {
         return DraftPkg {
             active: d.active,
@@ -108,7 +108,7 @@ def step_dep_line(d: DraftPkg, line: str) -> DraftPkg effect alloc {
     return d
 }
 
-def step_kv_line(d: DraftPkg, line: str) -> DraftPkg effect alloc {
+def step_kv_line(d: DraftPkg, line: &str) -> DraftPkg effect alloc {
     val name = if starts_with(line, "name = ") { extract_kv_value(line, "name = ") } else { d.name }
     val version = if starts_with(line, "version = ") {
         extract_kv_value(line, "version = ")
@@ -137,7 +137,7 @@ def step_kv_line(d: DraftPkg, line: str) -> DraftPkg effect alloc {
     }
 }
 
-def list_has_str(xs: list<str>, target: str) -> bool effect alloc {
+def list_has_str(xs: &list<str>, target: &str) -> bool effect alloc {
     for i in 0..list_len(xs) {
         if list_get(xs, i) == target {
             return true
@@ -146,7 +146,7 @@ def list_has_str(xs: list<str>, target: str) -> bool effect alloc {
     return false
 }
 
-def analyze_lock_packages(pkgs: list<LockedPackage>) -> (list<str>, i64, i64) effect alloc {
+def analyze_lock_packages(pkgs: &list<LockedPackage>) -> (list<str>, i64, i64) effect alloc {
     val seen: list<str> = list()
     val dups: list<str> = list()
     var ws_count = 0
@@ -155,7 +155,7 @@ def analyze_lock_packages(pkgs: list<LockedPackage>) -> (list<str>, i64, i64) ef
         val p = list_get(pkgs, i)
         val already_seen = list_has_str(seen, p.name.value)
         val already_dup = list_has_str(dups, p.name.value)
-        val _ = if already_seen && !already_dup { list_push(dups, p.name.value) } else { 0 }
+        val _ = if already_seen && !already_dup { list_push(dups, p.name.value.clone()) } else { 0 }
         val _2 = if !already_seen { list_push(seen, p.name.value) } else { 0 }
         val is_ws = when p.origin {
             PackageOrigin.WorkspaceLocal => true,
@@ -170,8 +170,8 @@ def analyze_lock_packages(pkgs: list<LockedPackage>) -> (list<str>, i64, i64) ef
 
 /// Parse raw `Cargo.lock` TOML text into a typed `LockfileReport` with SHA-256 hash.
 pub def parse_cargo_lock_text(
-    path: str,
-    raw: str,
+    path: &str,
+    raw: &str,
 ) -> result<LockfileReport, AuditError> effect alloc, io {
     val lock_sha = parse_sha256(hash_sha256(raw))?
     val lines = split(raw, "\n")
@@ -198,7 +198,7 @@ pub def parse_cargo_lock_text(
     val metrics = analyze_lock_packages(pkgs)
     return ok(
         LockfileReport {
-            path: path,
+            path: path.clone(),
             sha256: lock_sha,
             packages: pkgs,
             duplicate_names: metrics.0,
@@ -209,7 +209,7 @@ pub def parse_cargo_lock_text(
 }
 
 /// Load and parse a `Cargo.lock` file from disk via strict filesystem effects.
-pub def load_cargo_lock(path: str) -> result<LockfileReport, AuditError> effect fs, io, alloc {
+pub def load_cargo_lock(path: &str) -> result<LockfileReport, AuditError> effect fs, io, alloc {
     if !path_exists(path) {
         return err(AuditError.LockfileReadFailed(concat("lockfile not found: ", path)))
     }
@@ -241,7 +241,7 @@ pub def select_lock_candidates(
 /// Find the first locked package matching `target_name` in `report`, if present.
 pub def find_locked_crate(
     report: LockfileReport,
-    target_name: str,
+    target_name: &str,
 ) -> option<LockedPackage> effect alloc {
     for i in 0..list_len(report.packages) {
         val pkg = list_get(report.packages, i)
@@ -261,7 +261,7 @@ def test_parse_cargo_lock_real_shape() -> i64 effect alloc, io, throw {
     assert(list_len(rep.duplicate_names) == 1)
     assert(rep.workspace_count == 1)
     assert(rep.missing_checksum_count == 0)
-    assert(is_some(find_locked_crate(rep, "alpha")))
+    assert(is_some(find_locked_crate(rep.clone(), "alpha")))
     assert(!is_some(find_locked_crate(rep, "missing")))
     return 0
 }

@@ -1,4 +1,5 @@
-bring "plant.iris" /// Derives the optimal cart controller and the canary cases the gates score against.
+// Derives the optimal cart controller and the canary cases the gates score against.
+bring "plant.iris"
 
 // The reference behaviour candidates are judged by: the LQR-optimal law for
 // the cart, u = k_error * (target - x) - k_velocity * v, from the discrete
@@ -74,7 +75,7 @@ def main() -> i64 {
                 PlantInput {
                     position: x,
                     velocity: v,
-                    force: saturate(optimal_force(g, target - x, v)),
+                    force: saturate(optimal_force(g.clone(), target - x, v)),
                     dt: dt,
                 },
             )
@@ -93,7 +94,7 @@ def main() -> i64 {
         val error = 0.4 * (i to f64) - 0.8
         for j in 0..5 {
             val velocity = 0.25 * (j to f64) - 0.5
-            val u = optimal_force(g, error, velocity)
+            val u = optimal_force(g.clone(), error, velocity)
             biggest = max(biggest, abs(u));
             if count > 0 {
                 json = json + ", "

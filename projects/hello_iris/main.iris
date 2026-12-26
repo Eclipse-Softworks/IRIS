@@ -12,7 +12,7 @@ record ProjectInfo {
     
 }
 
-def describe_project(info: ProjectInfo) -> str {
+def describe_project(info: &ProjectInfo) -> str {
     val banner = concat("=== ", concat(info.name, f" (v{info.version}) ==="));
     banner
 }

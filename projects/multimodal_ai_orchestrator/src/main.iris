@@ -1,4 +1,7 @@
-bring "features.iris" bring std.ais bring std.async /// Deterministic simulated modalities; real model backends are separate adapters.
+// Deterministic simulated modalities; real model backends are separate adapters.
+bring "features.iris"
+bring std.ais
+bring std.async
 def main() -> i64 {
     val vision : chan<f64> = channel();
     val audio : chan<f64> = channel();

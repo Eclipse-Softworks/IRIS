@@ -1,0 +1,114 @@
+// camera.iris -- pictures from a camera of this computer.
+//
+// The window library shows a drawn stand-in until the camera gives its first
+// picture. Only real pictures are used here. They stay in memory: nothing is
+// saved or sent.
+
+bring std.ui
+bring "detect.iris"
+
+// What the library says about a camera that gives real pictures.
+const REAL: i64 = 1
+
+/// Opens a camera. Its pictures come later, or never if there is none.
+pub def camera_open(lib: NativeUiLib, index: i64) -> option<i64> effect ffi {
+    val id = ui_native_camera_open(lib, index, 1280, 720, false)
+    return if id > 0 { some(id) } else { none() }
+}
+
+pub def camera_is_real(info: &UiCameraInfo) -> bool {
+    return info.mode == REAL && info.seq > 0
+}
+
+/// The part of the small picture that a camera of this shape fills: as large as
+/// possible without stretching, so that round things stay round.
+pub def fitted(width: i64, height: i64) -> (i64, i64) {
+    if width <= 0 || height <= 0 {
+        return (GRID_W, GRID_H)
+    }
+    if width * GRID_H >= height * GRID_W {
+        return (GRID_W, GRID_W * height / width)
+    }
+    return (GRID_H * width / height, GRID_H)
+}
+
+/// Copies the newest picture of a camera into `p`, with a dark border where the
+/// shape differs. `work` is overwritten. Gives the number of the picture, or
+/// none if there is none.
+pub def camera_picture(
+    lib: NativeUiLib,
+    id: i64,
+    info: &UiCameraInfo,
+    mirror: bool,
+    p: &Picture,
+    work: &Picture,
+) -> option<i64> effect ffi {
+    val (w, h) = fitted(info.width, info.height)
+    val seq = ui_native_camera_sample_grid(
+        lib,
+        id,
+        w,
+        h,
+        mirror,
+        if w == GRID_W && h == GRID_H { p.cell } else { work.cell },
+    )
+    if seq < 0 {
+        return none()
+    }
+    if w < GRID_W || h < GRID_H {
+        val left = (GRID_W - w) / 2
+        val top = (GRID_H - h) / 2
+        for y in 0..GRID_H {
+            for x in 0..GRID_W {
+                val here = x >= left && x < left + w && y >= top && y < top + h
+                for k in 0..3 {
+                    val v = if here {
+                        out_u8(work.cell, ((y - top) * w + x - left) * 4 + k)
+                    } else {
+                        0
+                    }
+                    val _ = out_set_u8(p.cell, (y * GRID_W + x) * 4 + k, v)
+                }
+            }
+        }
+    }
+    return some(seq)
+}
+
+// ----- tests -----
+
+def test_pictures_of_any_shape_are_not_stretched() -> i64 {
+    assert(fitted(1280, 720) == (192, 108))
+    assert(fitted(640, 480) == (144, 108))
+    assert(fitted(1920, 800) == (192, 80))
+    assert(fitted(480, 640) == (81, 108))
+    return 0
+}
+
+// The stand-in that the library draws without a camera is not taken for one.
+def test_a_drawn_picture_is_not_a_camera() -> i64 effect ffi, alloc {
+    val host = OwnedUiHost {
+        lib: ui_open_native_host(UiHostMode.Headless, "camera", 320, 200, "").unwrap(),
+    }
+    val id = ui_native_camera_open(host.lib, 0, 640, 480, true)
+    assert(id > 0)
+    val info = ui_native_camera_info(host.lib, id)
+    assert(!camera_is_real(&info), to_str(info.mode))
+    // The pixels arrive all the same, inside a border for another shape.
+    val p = picture_new()
+    val work = picture_new()
+    val square = UiCameraInfo { width: 400, height: 400, mode: info.mode, seq: info.seq }
+    assert(is_some(camera_picture(host.lib, id, &square, false, &p, &work)))
+    var border = 0
+    var middle = 0
+    for y in 0..GRID_H {
+        border = border
+            + out_u8(p.cell, (y * GRID_W + 5) * 4)
+            + out_u8(p.cell, (y * GRID_W + 186) * 4)
+        middle = middle + out_u8(p.cell, (y * GRID_W + 96) * 4 + 1)
+    }
+    assert(border == 0 && middle > 0, to_str(border) + " " + to_str(middle))
+    assert(is_none(camera_picture(host.lib, 99, &square, false, &p, &work)))
+    val _ = ui_native_camera_close(host.lib, id)
+    return 0
+}

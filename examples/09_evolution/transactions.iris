@@ -1,16 +1,32 @@
-/// Rollback is supported for enlisted in-memory state, not arbitrary external I/O.
+// A transaction records changes to enlisted in-memory state; rollback undoes
+// them and commit keeps them. External I/O is not rolled back.
+//   IRIS_FORCE_INTERP=1 iris --emit eval examples/09_evolution/transactions.iris
+
 def main() -> i64 {
-    val state : list<i64> = list(10);
-    transaction_begin();
-    list_push(state, 99);
-    transaction_rollback();
-    assert(transaction_depth() == 0);
-    assert(list_len(state) == 1);
-    assert(list_get(state, 0) == 10);
-    transaction_begin();
-    list_push(state, 20);
-    transaction_commit();
-    assert(list_len(state) == 2);
-    println("transactions: ok");
+    val state: list<i64> = list(10)
+
+    println("A value to add inside a transaction? [99]")
+    val value = parse_i64(read_line().trim()).unwrap_or(99)
+    println("Keep it? yes or no [no]")
+    val keep = read_line().trim().to_lower() == "yes"
+
+    transaction_begin()
+    list_push(state, value)
+    if keep {
+        transaction_commit()
+    } else {
+        transaction_rollback()
+    }
+    val size = list_len(state)
+    println(f"kept: {keep}; the list now has {size} values")
+
+    assert(transaction_depth() == 0)
+    assert(list_get(state, 0) == 10)
+    if keep {
+        assert(size == 2 && list_get(state, 1) == value)
+    } else {
+        assert(size == 1)
+    }
+    println("transactions: ok")
     return 0
 }

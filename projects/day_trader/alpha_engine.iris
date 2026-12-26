@@ -1,0 +1,295 @@
+// Institutional Real-Cash Alpha, Cost-Hurdle & Risk-Parity Sizing Engine
+// Designed for positive real-money expectancy net of exchange fees, bid/ask spread, & slippage:
+//   1. Multi-horizon causal regime filter (Bull Trend / Bear Trend / Range / Dead-Chaos)
+//   2. Real-cash round-trip friction & spread-spike hurdle (eliminates fee-drag churning)
+//   3. Hard exhaustion entry guard (blocks buying parabolic tops & shorting capitulation bottoms)
+//   4. Asymmetric payoff geometry (wide ATR Chandelier winners, tight cost-safe stops)
+//   5. Volatility-parity fractional-Kelly sizing with smooth drawdown & loss-streak throttling
+
+bring std.math
+bring "market.iris"
+
+pub const REGIME_RANGE: i64 = 0
+pub const REGIME_BULL_TREND: i64 = 1
+pub const REGIME_BEAR_TREND: i64 = -1
+pub const REGIME_DEAD_OR_CHAOS: i64 = 2
+
+/// Compact causal indicator snapshot used by both backtesting and live execution.
+pub copy record RegimeInput {
+    ema_spread_bps: f64 = 0.0,
+    macro_trend_bps: f64 = 0.0,
+    rsi: f64 = 50.0,
+    bb_z: f64 = 0.0,
+    roc_5_bps: f64 = 0.0,
+    vol_bps: f64 = 25.0,
+    atr_bps: f64 = 25.0,
+    vwap_dev_bps: f64 = 0.0,
+    efficiency_ratio: f64 = 0.3,
+    donchian_pos: f64 = 0.0,
+}
+
+/// Real-cash regime & tradeability diagnosis computed before every entry decision.
+pub copy record RealCashTradePlan {
+    regime_code: i64 = 0,
+    allow_long: bool = false,
+    allow_short: bool = false,
+    rt_cost_bps: f64 = 20.0,
+    stop_bps: f64 = 80.0,
+    tp_bps: f64 = 180.0,
+    trail_bps: f64 = 0.0,
+    size_frac: f64 = 0.20,
+    structural_bonus: f64 = 0.0,
+    blocked_reason: i64 = 0,
+}
+
+def clamp_ae(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+/// Compute total round-trip execution friction in basis points (`2 * taker_fee + effective_spread`).
+pub def round_trip_cost_bps(fee_bps: f64, slip_bps: f64, live_spread_bps: f64) -> f64 {
+    val modeled_spread = slip_bps * 2.0
+    val eff_spread = if live_spread_bps > modeled_spread {
+        live_spread_bps
+    } else {
+        modeled_spread
+    }
+    val raw = 2.0 * fee_bps + eff_spread
+    return if raw < 1.5 { 1.5 } else { raw }
+}
+
+/// Classify current market regime strictly from causal indicators and round-trip costs:
+/// - `REGIME_DEAD_OR_CHAOS (2)`: volatility too low to clear fees or flash-crash chaos spike
+/// - `REGIME_BULL_TREND (1)`: confirmed macro uptrend (LONG-biased)
+/// - `REGIME_BEAR_TREND (-1)`: confirmed macro downtrend (SHORT-biased)
+/// - `REGIME_RANGE (0)`: liquid mean-reverting range
+pub def classify_market_regime(inp: RegimeInput, rt_cost_bps: f64) -> i64 {
+    // 1. Dead-market fee trap: stay in cash when typical bar range cannot pay round-trip costs.
+    val min_atr = rt_cost_bps * 0.70
+    if inp.atr_bps < min_atr {
+        return REGIME_DEAD_OR_CHAOS
+    }
+    // 2. Extreme flash-crash / news-spike chaos guard (bar range > 3.8x ATR)
+    if inp.atr_bps > 1.0 && inp.vol_bps > inp.atr_bps * 3.8 {
+        return REGIME_DEAD_OR_CHAOS
+    }
+    // 3. Structural trend thresholds scale proportionally with asset ATR (FX vs Crypto/Stocks)
+    val macro_thr = clamp_ae(inp.atr_bps * 0.35, 3.0, 22.0)
+    val fast_thr = clamp_ae(inp.atr_bps * 0.10, 1.0, 10.0)
+
+    if inp.macro_trend_bps > macro_thr
+        && inp.ema_spread_bps > -fast_thr
+        && inp.efficiency_ratio >= 0.16 {
+        return REGIME_BULL_TREND
+    }
+    if inp.macro_trend_bps < -macro_thr
+        && inp.ema_spread_bps < fast_thr
+        && inp.efficiency_ratio >= 0.16 {
+        return REGIME_BEAR_TREND
+    }
+    return REGIME_RANGE
+}
+
+/// Compute volatility-parity, drawdown-throttled fractional-Kelly position fraction.
+/// Targets disciplined per-trade stop-out risk (~0.70% of equity) and automatically cuts
+/// exposure during drawdowns and losing streaks so adverse regimes never compound.
+pub def compute_real_cash_size_frac(
+    base_size_frac: f64,
+    stop_bps: f64,
+    rt_cost_bps: f64,
+    dd_pct: f64,
+    consec_losses: i64,
+    asset_class: i64,
+) -> f64 {
+    if dd_pct >= 4.5 {
+        return 0.0
+    }
+    val risk_budget_bps = if asset_class == 1 { 48.0 } else { 72.0 }
+    val risk_denom = stop_bps + rt_cost_bps
+    val vol_parity = if risk_denom > 8.0 {
+        risk_budget_bps / risk_denom
+    } else {
+        base_size_frac
+    }
+    var sized = 0.55 * vol_parity + 0.45 * base_size_frac
+
+    // Smooth half-Kelly drawdown throttle
+    if dd_pct >= 3.0 {
+        sized = sized * 0.40
+    } else if dd_pct >= 1.5 {
+        sized = sized * 0.68
+    }
+
+    // Loss-streak de-risking (recovers automatically to 1.0x after a winning trade)
+    if consec_losses >= 2 {
+        sized = sized * 0.55
+    } else if consec_losses == 1 {
+        sized = sized * 0.80
+    }
+
+    return clamp_ae(sized, 0.08, MAX_POS_FRAC)
+}
+
+/// Mild regime alignment nudge in `[-10.0, +10.0]` (never whipsaws exits; gently rewards
+/// pullbacks to value inside confirmed trends and penalizes chasing parabolic exhaustion).
+pub def compute_structural_alpha_bonus(inp: RegimeInput, regime_code: i64) -> f64 {
+    if regime_code == REGIME_DEAD_OR_CHAOS {
+        return 0.0
+    }
+    if regime_code == REGIME_BULL_TREND {
+        if inp.rsi > 76.0 && inp.bb_z > 2.0 {
+            return -12.0
+        }
+        if inp.rsi >= 38.0 && inp.rsi <= 58.0 && inp.vwap_dev_bps <= 15.0 {
+            return 8.0
+        }
+        return 4.0
+    }
+    if regime_code == REGIME_BEAR_TREND {
+        if inp.rsi < 24.0 && inp.bb_z < -2.0 {
+            return 12.0
+        }
+        if inp.rsi >= 42.0 && inp.rsi <= 62.0 && inp.vwap_dev_bps >= -15.0 {
+            return -8.0
+        }
+        return -4.0
+    }
+    return 0.0
+}
+
+/// Build a complete real-cash execution plan for the current bar:
+/// enforces spread-spike protection, exhaustion-chase blocking, cost-aware stops & >= 2.2:1
+/// reward:risk targets, regime-aligned directional gates, and volatility-parity Kelly sizing.
+pub def build_real_cash_trade_plan(
+    inp: RegimeInput,
+    base_stop_bps: f64,
+    base_tp_bps: f64,
+    atr_stop_mult: f64,
+    trail_atr_mult: f64,
+    base_size_frac: f64,
+    allow_short_param: bool,
+    fee_bps: f64,
+    slip_bps: f64,
+    live_spread_bps: f64,
+    dd_pct: f64,
+    consec_losses: i64,
+    asset_class: i64,
+) -> RealCashTradePlan {
+    val rt_cost = round_trip_cost_bps(fee_bps, slip_bps, live_spread_bps)
+    val normal_spread = if slip_bps > 0.25 { slip_bps * 2.0 } else { 2.0 }
+
+    // Live orderbook spread-spike guard (protects real cash during thin overnight books)
+    val spread_spike = live_spread_bps > 0.0 && live_spread_bps > (normal_spread * 3.0 + 6.0)
+    val regime = classify_market_regime(inp, rt_cost)
+
+    // Cost-aware adaptive stop: scales naturally to each asset's ATR (tight on 6bp FX, wider on Crypto/Stocks)
+    val stop_floor = if asset_class == 1 { 8.0 } else { 18.0 }
+    val tp_floor = if asset_class == 1 { 16.0 } else { 35.0 }
+    val trail_floor = if asset_class == 1 { 12.0 } else { 26.0 }
+    val min_cost_stop = rt_cost * 2.0
+    val raw_stop = if atr_stop_mult > 0.0 && inp.atr_bps > 1.5 {
+        inp.atr_bps * atr_stop_mult
+    } else if inp.atr_bps > 1.5 {
+        0.55 * (inp.atr_bps * 1.85) + 0.45 * base_stop_bps
+    } else {
+        base_stop_bps
+    }
+    val eff_stop = clamp_ae(
+        if raw_stop > min_cost_stop { raw_stop } else { min_cost_stop },
+        stop_floor,
+        360.0,
+    )
+
+    // Asymmetric positive-expectancy target: >= 4.0x round-trip friction AND >= 2.2x stop risk
+    val min_cost_tp = rt_cost * 4.0
+    val min_rr_tp = eff_stop * 2.2
+    var eff_tp = if atr_stop_mult > 0.0 && inp.atr_bps > 1.5 { min_rr_tp } else { base_tp_bps }
+    if min_cost_tp > eff_tp {
+        eff_tp = min_cost_tp
+    }
+    if min_rr_tp > eff_tp {
+        eff_tp = min_rr_tp
+    }
+    eff_tp = clamp_ae(eff_tp, tp_floor, 900.0)
+
+    // Wide ATR Chandelier trailing stop: gives winners room to breathe and compound multi-bar moves
+    val eff_trail = if trail_atr_mult > 0.0 && inp.atr_bps > 1.5 {
+        val tr = inp.atr_bps * trail_atr_mult
+        val min_tr = eff_stop * 1.15
+        clamp_ae(if tr > min_tr { tr } else { min_tr }, trail_floor, 420.0)
+    } else {
+        0.0
+    }
+
+    val sz = compute_real_cash_size_frac(
+        base_size_frac,
+        eff_stop,
+        rt_cost,
+        dd_pct,
+        consec_losses,
+        asset_class,
+    )
+    val bonus = compute_structural_alpha_bonus(inp, regime)
+
+    if spread_spike {
+        return RealCashTradePlan {
+            regime_code: regime,
+            allow_long: false,
+            allow_short: false,
+            rt_cost_bps: rt_cost,
+            stop_bps: eff_stop,
+            tp_bps: eff_tp,
+            trail_bps: eff_trail,
+            size_frac: sz,
+            structural_bonus: 0.0,
+            blocked_reason: 1,
+        }
+    }
+    if regime == REGIME_DEAD_OR_CHAOS || sz <= 0.01 {
+        return RealCashTradePlan {
+            regime_code: regime,
+            allow_long: false,
+            allow_short: false,
+            rt_cost_bps: rt_cost,
+            stop_bps: eff_stop,
+            tp_bps: eff_tp,
+            trail_bps: eff_trail,
+            size_frac: sz,
+            structural_bonus: 0.0,
+            blocked_reason: 2,
+        }
+    }
+
+    // Exhaustion-chase hard blocks: never buy parabolic overbought tops or short capitulation lows
+    val overbought_chase = inp.rsi > 76.0 && inp.bb_z > 2.0
+    val oversold_chase = inp.rsi < 24.0 && inp.bb_z < -2.0
+
+    // Regime-aligned directional permissions:
+    // - Strong BULL trend: LONG only (blocks counter-trend shorts)
+    // - Strong BEAR trend: SHORT only (blocks knife-catching longs)
+    // - Liquid RANGE: both allowed only when volatility clears 1.1x round-trip friction
+    val range_liquid = regime == REGIME_RANGE && inp.atr_bps >= rt_cost * 1.1
+    val can_long = !overbought_chase && ((regime == REGIME_BULL_TREND) || range_liquid)
+    val can_short = allow_short_param
+        && !oversold_chase
+        && ((regime == REGIME_BEAR_TREND) || range_liquid)
+
+    return RealCashTradePlan {
+        regime_code: regime,
+        allow_long: can_long,
+        allow_short: can_short,
+        rt_cost_bps: rt_cost,
+        stop_bps: eff_stop,
+        tp_bps: eff_tp,
+        trail_bps: eff_trail,
+        size_frac: sz,
+        structural_bonus: bonus,
+        blocked_reason: 0,
+    }
+}

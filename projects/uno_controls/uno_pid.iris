@@ -10,6 +10,13 @@ extern "C" def iris_embedded_adc_read(channel: i64) -> i64 effect io
 extern "C" def iris_embedded_pwm_write(pin: i64, duty: i64) -> i64 effect io
 
 def main() -> i64 effect io {
+    // Checked while compiling; the board runs none of this.
+    static_assert(pid_limit(PID_DUTY_MAX + 1, 0, PID_DUTY_MAX) == PID_DUTY_MAX, "the duty stops at its maximum")
+    static_assert(pid_limit(-1, 0, PID_DUTY_MAX) == 0, "and at zero")
+    static_assert(
+        PID_I_LIMIT / PID_SCALE == PID_DUTY_MAX,
+        "the integral alone reaches full duty and no more",
+    )
     val setpoint = iris_embedded_adc_read(1);
     val measurement = iris_embedded_adc_read(0);
     iris_embedded_pwm_write(9, pid_step(setpoint, measurement));

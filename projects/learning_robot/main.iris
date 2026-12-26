@@ -1,7 +1,7 @@
 bring std.ais
 
 // One-axis discrete dynamics: v_next = retention * v + gain * command.
-record Dynamics {
+copy record Dynamics {
     retention: f64, gain: f64
 }
 

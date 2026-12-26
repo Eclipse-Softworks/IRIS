@@ -3,35 +3,34 @@
 // (simulate.iris) fly the same code.
 bring std.math
 
-pub record Pose2 { x: f64, y: f64, theta: f64 }
-pub record Command { linear: f64, angular: f64 }
-pub record Gains { linear: f64, angular: f64, max_speed: f64, max_turn: f64 }
-pub record Waypoint { x: f64, y: f64 }
+pub copy record Pose2 { x: f64, y: f64, theta: f64 }
+pub copy record Command { linear: f64, angular: f64 }
+pub copy record Gains { linear: f64, angular: f64, max_speed: f64, max_turn: f64 }
+pub copy record Waypoint { x: f64, y: f64 }
 
-// The angle in (-pi, pi].
+// The angle in (-pi, pi]. Not a number if `a` is not finite.
 pub def wrap_angle(a: f64) -> f64 {
-    var r = a
-    while r > PI { r = r - TAU };
-    while r <= 0.0 - PI { r = r + TAU };
-    r
+    val r = a - TAU * floor(a / TAU + 0.5)
+    if r <= 0.0 - PI { r + TAU } else { r }
 }
 
-pub def distance_to(p: Pose2, x: f64, y: f64) -> f64 {
+pub def distance_to(p: &Pose2, x: f64, y: f64) -> f64 {
     val dx = x - p.x
     val dy = y - p.y
     sqrt(dx * dx + dy * dy)
 }
 
 // How far the robot must turn to face (x, y).
-pub def bearing_error(p: Pose2, x: f64, y: f64) -> f64 {
+pub def bearing_error(p: &Pose2, x: f64, y: f64) -> f64 {
     wrap_angle(atan2(y - p.y, x - p.x) - p.theta)
 }
 
 // Proportional steering toward (x, y). Forward speed is scaled by how well
 // the robot faces the target (the cosine of the heading error), so it pivots
-// at a corner instead of swinging wide.
-pub def steer(p: Pose2, x: f64, y: f64, g: Gains) -> Command {
+// at a corner instead of swinging wide. A pose that is not finite stops it.
+pub def steer(p: &Pose2, x: f64, y: f64, g: &Gains) -> Command {
     val err = bearing_error(p, x, y)
+    if is_nan(err) || !(distance_to(p, x, y) < 1.0e300) { return Command { linear: 0.0, angular: 0.0 } }
     val facing = max(0.0, cos(err))
     Command {
         linear: clamp(g.linear * distance_to(p, x, y) * facing, 0.0, g.max_speed),
@@ -40,7 +39,7 @@ pub def steer(p: Pose2, x: f64, y: f64, g: Gains) -> Command {
 }
 
 // Pursuit: steer toward the leader, stopping `gap` short of it.
-pub def pursue(p: Pose2, leader: Pose2, gap: f64, g: Gains) -> Command {
+pub def pursue(p: &Pose2, leader: &Pose2, gap: f64, g: &Gains) -> Command {
     val err = bearing_error(p, leader.x, leader.y)
     val facing = max(0.0, cos(err))
     val excess = max(0.0, distance_to(p, leader.x, leader.y) - gap)
@@ -50,12 +49,12 @@ pub def pursue(p: Pose2, leader: Pose2, gap: f64, g: Gains) -> Command {
     }
 }
 
-pub def arrived(p: Pose2, w: Waypoint, tolerance: f64) -> bool {
+pub def arrived(p: &Pose2, w: &Waypoint, tolerance: f64) -> bool {
     distance_to(p, w.x, w.y) <= tolerance
 }
 
 // One step of turtlesim's kinematics: turn, then move along the new heading.
-pub def unicycle_step(p: Pose2, c: Command, dt: f64) -> Pose2 {
+pub def unicycle_step(p: &Pose2, c: &Command, dt: f64) -> Pose2 {
     val theta = wrap_angle(p.theta + c.angular * dt)
     Pose2 { x: p.x + cos(theta) * c.linear * dt, y: p.y + sin(theta) * c.linear * dt, theta: theta }
 }

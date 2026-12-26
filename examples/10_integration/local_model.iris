@@ -1,19 +1,35 @@
+// Load a local ONNX model and close it. Needs ONNX Runtime and a compatible
+// model: set IRIS_ONNX_MODEL to its path, or type the path when asked.
+//   iris run examples/10_integration/local_model.iris
 bring std.llm
-bring std.ml /// SDK integration: provide a compatible ONNX model and its runtime libraries.
+bring std.ml
+
+def model_path() -> str {
+    val from_env = env_get("IRIS_ONNX_MODEL")
+    if !from_env.is_empty() {
+        return from_env
+    }
+    println("Path to an ONNX model?")
+    return read_line().trim()
+}
 
 def main() -> i64 {
-    val path = env_get("IRIS_ONNX_MODEL");
-    assert(len(path)>0);
-    val loaded = local_onnx_model(path);
-    if is_err(loaded) {
-        println(unwrap_err(loaded));
+    val path = model_path()
+    if path.is_empty() {
+        println("no model path given")
         return 1
-    };
-
-    val session = unwrap(loaded);
-    assert(session.handle != 0);
-    assert(session.backend == "onnx");
-    onnx_free(session.handle);
-    println("local model: loaded and closed");
-    return 0
+    }
+    when local_onnx_model(path) {
+        ok(session) => {
+            assert(session.handle != 0)
+            assert(session.backend == "onnx")
+            onnx_free(session.handle)
+            println("local model: loaded and closed")
+            return 0
+        },
+        err(reason) => {
+            println(reason)
+            return 1
+        },
+    }
 }

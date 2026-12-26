@@ -1,0 +1,16 @@
+[package]
+name = "autonomous_organism"
+version = "0.2.0"
+entry = "main.iris"
+
+[dependencies]
+
+[app]
+title = "Autonomous Organism"
+identifier = "io.iris.autonomous_organism"
+gui = true
+bundle_ui_host = true
+window_width = 1280
+window_height = 820
+min_width = 1100
+min_height = 720

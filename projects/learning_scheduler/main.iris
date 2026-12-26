@@ -81,8 +81,8 @@ def main() -> i64 {
                     Command.Compare => {
                         val jobs = workload(count, seed + 47, regime);
                         println("HELD-OUT REPLAY / turnaround, wait, and makespan in work units");
-                        show_report(jobs, active, Policy.Fifo);
-                        show_report(jobs, active, Policy.Size);
+                        show_report(jobs.clone(), active, Policy.Fifo);
+                        show_report(jobs.clone(), active, Policy.Size);
                         show_report(jobs, active, Policy.Learned);
                     },
                     Command.Train => {

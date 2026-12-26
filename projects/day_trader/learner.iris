@@ -1,0 +1,1856 @@
+// Institutional Wall Street Feature Extractor (EMA-8/21/55, RSI-14, BB Z, VWAP, ATR-14,
+// Kaufman Efficiency Ratio, Donchian Channel), Bidirectional Online Policy-Gradient Learner,
+// 32-Archetype Walk-Forward OOS Evolver, and Self-Synthesizing Bidirectional IRIS Codegen.
+
+bring std.math
+bring "market.iris"
+bring "alpha_engine.iris"
+
+/// Normalized institutional & technical features extracted on each bar.
+pub copy record MarketFeatures {
+    ema_fast: f64 = 100.0,
+    ema_slow: f64 = 100.0,
+    ema_macro: f64 = 100.0,
+    ema_spread_bps: f64 = 0.0,
+    macro_trend_bps: f64 = 0.0,
+    rsi: f64 = 50.0,
+    bb_z: f64 = 0.0,
+    roc_5_bps: f64 = 0.0,
+    vol_bps: f64 = 30.0,
+    atr_bps: f64 = 30.0,
+    vwap: f64 = 100.0,
+    vwap_dev_bps: f64 = 0.0,
+    efficiency_ratio: f64 = 0.3,
+    donchian_pos: f64 = 0.0,
+    pos_pnl_bps: f64 = 0.0,
+}
+
+/// Learnable institutional Wall Street weights, bidirectional thresholds, & ATR risk parameters.
+pub copy record StrategyParams {
+    w_ema: f64 = 0.15,
+    w_rsi: f64 = 0.10,
+    w_bb: f64 = -0.10,
+    w_roc: f64 = 0.10,
+    w_vol: f64 = -0.05,
+    w_macro: f64 = 0.0,
+    w_vwap: f64 = 0.0,
+    w_breakout: f64 = 0.0,
+    buy_thresh: f64 = 78.0,
+    sell_thresh: f64 = -45.0,
+    short_thresh: f64 = -45.0,
+    cover_thresh: f64 = 20.0,
+    allow_short: bool = true,
+    size_frac: f64 = 0.20,
+    stop_bps: f64 = 110.0,
+    tp_bps: f64 = 240.0,
+    atr_stop_mult: f64 = 0.0,
+    trail_atr_mult: f64 = 0.0,
+    min_er: f64 = 0.0,
+}
+
+/// Live online learner state + best validated out-of-sample parameters.
+pub record LearnerState {
+    params: StrategyParams = StrategyParams {},
+    best_params: StrategyParams = StrategyParams {},
+    best_oos_pnl: f64 = -999999.0,
+    ema_fast: f64 = 0.0,
+    ema_slow: f64 = 0.0,
+    ema_macro: f64 = 0.0,
+    avg_gain: f64 = 0.01,
+    avg_loss: f64 = 0.01,
+    atr: f64 = 0.0,
+    prev_close: f64 = 0.0,
+    updates: i64 = 0,
+    episodes_trained: i64 = 0,
+    last_score: f64 = 0.0,
+    last_reward: f64 = 0.0,
+    last_entry_f: MarketFeatures = MarketFeatures {},
+    rng_seed: i64 = 777111,
+}
+
+/// Clamp floating-point scalar `x` into `[lo, hi]`.
+pub def clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+/// Create a fresh naive learner whose weights start intentionally suboptimal before training.
+pub def learner_new(seed: i64) -> LearnerState {
+    val init_p = StrategyParams {
+        w_ema: 0.12,
+        w_rsi: -0.08,
+        w_bb: -0.10,
+        w_roc: 0.08,
+        w_vol: -0.04,
+        buy_thresh: 78.0,
+        sell_thresh: -45.0,
+        short_thresh: -78.0,
+        cover_thresh: 45.0,
+        allow_short: false,
+        size_frac: 0.18,
+        stop_bps: 100.0,
+        tp_bps: 200.0,
+    }
+    return LearnerState {
+        params: init_p,
+        best_params: init_p,
+        best_oos_pnl: -999999.0,
+        rng_seed: if seed == 0 { 777111 } else { seed },
+    }
+}
+
+def compute_window_features(
+    bars: &list<Bar>,
+    idx: i64,
+    c: f64,
+    high: f64,
+    low: f64,
+    ef: f64,
+    es: f64,
+    em: f64,
+    rsi: f64,
+    atr: f64,
+    acc: Account,
+) -> MarketFeatures {
+    val start20 = if idx >= 19 { idx - 19 } else { 0 }
+    val win_n = to_f64(idx - start20 + 1)
+    var sum_c = 0.0
+    var hh = list_get(bars, start20).high
+    var ll = list_get(bars, start20).low
+    for i in start20..(idx + 1) {
+        val bi = list_get(bars, i)
+        sum_c = sum_c + bi.close
+        if bi.high > hh {
+            hh = bi.high
+        }
+        if bi.low < ll {
+            ll = bi.low
+        }
+    }
+    val mean20 = sum_c / win_n
+    var sum_sq = 0.0
+    for j in start20..(idx + 1) {
+        val d = list_get(bars, j).close - mean20
+        sum_sq = sum_sq + d * d
+    }
+    val std20 = sqrt(sum_sq / win_n)
+    val bb_z = if std20 > 0.000001 { clamp_f64((c - mean20) / std20, -3.0, 3.0) } else { 0.0 }
+    val donchian_pos = if hh - ll > 0.000001 {
+        clamp_f64(2.0 * ((c - ll) / (hh - ll)) - 1.0, -1.0, 1.0)
+    } else {
+        0.0
+    }
+
+    val start40 = if idx >= 39 { idx - 39 } else { 0 }
+    var sum_pv = 0.0
+    var sum_v = 0.0
+    var sum_tp = 0.0
+    for iv in start40..(idx + 1) {
+        val bv = list_get(bars, iv)
+        val tp = (bv.high + bv.low + bv.close) / 3.0
+        sum_tp = sum_tp + tp
+        if bv.volume > 0.0 {
+            sum_pv = sum_pv + tp * bv.volume
+            sum_v = sum_v + bv.volume
+        }
+    }
+    val vwap = if sum_v > 0.0001 {
+        sum_pv / sum_v
+    } else {
+        sum_tp / to_f64(idx - start40 + 1)
+    }
+    val vwap_dev_bps = if vwap > 0.0 {
+        clamp_f64(((c - vwap) / vwap) * 10000.0, -300.0, 300.0)
+    } else {
+        0.0
+    }
+
+    val start_er = if idx >= 14 { idx - 14 } else { 0 }
+    val net_move = abs(c - list_get(bars, start_er).close)
+    var path_len = 0.0
+    for ie in (start_er + 1)..(idx + 1) {
+        val d_er = abs(list_get(bars, ie).close - list_get(bars, ie - 1).close)
+        path_len = path_len + d_er
+    }
+    val er = if path_len > 0.000001 { clamp_f64(net_move / path_len, 0.0, 1.0) } else { 0.0 }
+
+    val back5 = if idx >= 5 { idx - 5 } else { 0 }
+    val c5 = list_get(bars, back5).close
+    val roc5_bps = if c5 > 0.0 { clamp_f64(((c - c5) / c5) * 10000.0, -300.0, 300.0) } else { 0.0 }
+    val ema_spread_bps = if es > 0.0 {
+        clamp_f64(((ef - es) / es) * 10000.0, -250.0, 250.0)
+    } else {
+        0.0
+    }
+    val macro_trend_bps = if em > 0.0 {
+        clamp_f64(((es - em) / em) * 10000.0, -350.0, 350.0)
+    } else {
+        0.0
+    }
+    val vol_bps = if c > 0.0 {
+        clamp_f64(((high - low) / c) * 10000.0, 2.0, 350.0)
+    } else {
+        25.0
+    }
+    val atr_bps = if c > 0.0 && atr > 0.0 {
+        clamp_f64((atr / c) * 10000.0, 2.0, 400.0)
+    } else {
+        vol_bps
+    }
+    val pos_pnl_bps = if acc.pos_qty > 0.00000001 && acc.avg_entry > 0.0 {
+        ((c - acc.avg_entry) / acc.avg_entry) * 10000.0
+    } else if acc.pos_qty < -0.00000001 && acc.avg_entry > 0.0 {
+        ((acc.avg_entry - c) / acc.avg_entry) * 10000.0
+    } else {
+        0.0
+    }
+
+    return MarketFeatures {
+        ema_fast: ef,
+        ema_slow: es,
+        ema_macro: em,
+        ema_spread_bps: ema_spread_bps,
+        macro_trend_bps: macro_trend_bps,
+        rsi: rsi,
+        bb_z: bb_z,
+        roc_5_bps: roc5_bps,
+        vol_bps: vol_bps,
+        atr_bps: atr_bps,
+        vwap: vwap,
+        vwap_dev_bps: vwap_dev_bps,
+        efficiency_ratio: er,
+        donchian_pos: donchian_pos,
+        pos_pnl_bps: pos_pnl_bps,
+    }
+}
+
+/// Update recursive EMAs / RSI / ATR / VWAP / Efficiency Ratio and compute latest features.
+pub def extract_features(
+    st: LearnerState,
+    bars: &list<Bar>,
+    acc: Account,
+) -> (LearnerState, MarketFeatures) effect alloc {
+    val n = list_len(bars)
+    if n == 0 {
+        return (st, MarketFeatures {})
+    }
+    val cur = list_get(bars, n - 1)
+    val c = cur.close
+    val prev_c = if st.prev_close > 0.0 { st.prev_close } else { c }
+
+    val ef = if st.ema_fast <= 0.0 { c } else { st.ema_fast * 0.7778 + c * 0.2222 }
+    val es = if st.ema_slow <= 0.0 { c } else { st.ema_slow * 0.9091 + c * 0.0909 }
+    val em = if st.ema_macro <= 0.0 { c } else { st.ema_macro * 0.9643 + c * 0.0357 }
+    val tr1 = cur.high - cur.low
+    val tr2 = abs(cur.high - prev_c)
+    val tr3 = abs(cur.low - prev_c)
+    val tr = if tr1 >= tr2 && tr1 >= tr3 {
+        tr1
+    } else if tr2 >= tr3 {
+        tr2
+    } else {
+        tr3
+    }
+    val atr = if st.atr <= 0.0 { tr } else { st.atr * (13.0 / 14.0) + tr * (1.0 / 14.0) }
+
+    val delta = c - prev_c
+    val gain = if delta > 0.0 { delta } else { 0.0 }
+    val loss = if delta < 0.0 { -delta } else { 0.0 }
+    val ag = st.avg_gain * (13.0 / 14.0) + gain * (1.0 / 14.0)
+    val al = st.avg_loss * (13.0 / 14.0) + loss * (1.0 / 14.0)
+    val rs = ag / (if al < 0.00001 { 0.00001 } else { al })
+    val rsi = 100.0 - (100.0 / (1.0 + rs))
+
+    val feat = compute_window_features(bars, n - 1, c, cur.high, cur.low, ef, es, em, rsi, atr, acc)
+    val next_st = LearnerState {
+        params: st.params,
+        best_params: st.best_params,
+        best_oos_pnl: st.best_oos_pnl,
+        ema_fast: ef,
+        ema_slow: es,
+        ema_macro: em,
+        avg_gain: ag,
+        avg_loss: al,
+        atr: atr,
+        prev_close: c,
+        updates: st.updates,
+        episodes_trained: st.episodes_trained,
+        last_score: st.last_score,
+        last_reward: st.last_reward,
+        last_entry_f: st.last_entry_f,
+        rng_seed: st.rng_seed,
+    }
+    return (next_st, feat)
+}
+
+/// Compute latest market features WITHOUT mutating recursive EMA/RSI/ATR state in `st`.
+/// Used on unchanged/flat live ticks and closed markets to prevent artificial indicator drift.
+pub def extract_features_readonly(
+    st: &LearnerState,
+    bars: &list<Bar>,
+    acc: Account,
+) -> MarketFeatures {
+    val n = list_len(bars)
+    if n == 0 {
+        return MarketFeatures {}
+    }
+    val cur = list_get(bars, n - 1)
+    val c = cur.close
+    val ef = if st.ema_fast > 0.0 { st.ema_fast } else { c }
+    val es = if st.ema_slow > 0.0 { st.ema_slow } else { c }
+    val em = if st.ema_macro > 0.0 { st.ema_macro } else { c }
+    val atr = if st.atr > 0.0 { st.atr } else { cur.high - cur.low }
+    val rs = st.avg_gain / (if st.avg_loss < 0.00001 { 0.00001 } else { st.avg_loss })
+    val rsi = 100.0 - (100.0 / (1.0 + rs))
+    return compute_window_features(bars, n - 1, c, cur.high, cur.low, ef, es, em, rsi, atr, acc)
+}
+
+/// Score current features into a bounded bidirectional conviction in `[-100.0, 100.0]`.
+pub def score_signal(p: StrategyParams, f: MarketFeatures) -> f64 {
+    val x_ema = clamp_f64(f.ema_spread_bps / 35.0, -2.5, 2.5)
+    val x_rsi = clamp_f64((f.rsi - 50.0) / 18.0, -2.5, 2.5)
+    val x_bb = clamp_f64(f.bb_z, -2.5, 2.5)
+    val x_roc = clamp_f64(f.roc_5_bps / 45.0, -2.5, 2.5)
+    val x_vol = clamp_f64((f.vol_bps - 40.0) / 60.0, -1.0, 2.5)
+    val x_mac = clamp_f64(f.macro_trend_bps / 55.0, -2.5, 2.5)
+    val x_vwap = clamp_f64(f.vwap_dev_bps / 45.0, -2.5, 2.5)
+    val x_brk = clamp_f64(f.donchian_pos * 2.0, -2.5, 2.5)
+    var raw = 45.0
+        * (
+            p.w_ema * x_ema
+                + p.w_rsi * x_rsi
+                + p.w_bb * x_bb
+                + p.w_roc * x_roc
+                + p.w_vol * x_vol
+                + p.w_macro * x_mac
+                + p.w_vwap * x_vwap
+                + p.w_breakout * x_brk
+        )
+    if p.min_er > 0.0 && f.efficiency_ratio < p.min_er {
+        raw = raw * 0.45
+    } else if p.min_er < 0.0 && f.efficiency_ratio > -p.min_er {
+        raw = raw * 0.45
+    }
+    return clamp_f64(raw, -100.0, 100.0)
+}
+
+/// Update online linear weights with policy-gradient reinforcement after a closed trade.
+pub def learner_online_update(
+    st: &LearnerState,
+    entry_f: MarketFeatures,
+    net_pnl_pct: f64,
+) -> LearnerState {
+    val reward = clamp_f64(net_pnl_pct / 0.8, -1.5, 1.5)
+    val lr = 0.06
+    val decay = 0.994
+    val p = st.params
+    val x_ema = clamp_f64(entry_f.ema_spread_bps / 35.0, -2.0, 2.0)
+    val x_rsi = clamp_f64((entry_f.rsi - 50.0) / 18.0, -2.0, 2.0)
+    val x_bb = clamp_f64(entry_f.bb_z, -2.0, 2.0)
+    val x_roc = clamp_f64(entry_f.roc_5_bps / 45.0, -2.0, 2.0)
+    val x_vol = clamp_f64((entry_f.vol_bps - 40.0) / 60.0, -1.0, 2.0)
+    val x_mac = clamp_f64(entry_f.macro_trend_bps / 55.0, -2.0, 2.0)
+    val x_vwap = clamp_f64(entry_f.vwap_dev_bps / 45.0, -2.0, 2.0)
+    val x_brk = clamp_f64(entry_f.donchian_pos * 2.0, -2.0, 2.0)
+
+    val next_p = StrategyParams {
+        w_ema: clamp_f64(p.w_ema * decay + lr * reward * x_ema, -2.5, 3.0),
+        w_rsi: clamp_f64(p.w_rsi * decay + lr * reward * x_rsi, -2.0, 2.5),
+        w_bb: clamp_f64(p.w_bb * decay + lr * reward * x_bb, -2.0, 2.0),
+        w_roc: clamp_f64(p.w_roc * decay + lr * reward * x_roc, -2.5, 3.0),
+        w_vol: clamp_f64(p.w_vol * decay + lr * reward * x_vol, -2.5, 1.5),
+        w_macro: clamp_f64(p.w_macro * decay + lr * reward * x_mac, -2.5, 2.5),
+        w_vwap: clamp_f64(p.w_vwap * decay + lr * reward * x_vwap, -2.5, 2.5),
+        w_breakout: clamp_f64(p.w_breakout * decay + lr * reward * x_brk, -2.5, 2.5),
+        buy_thresh: clamp_f64(
+            if reward < 0.0 { p.buy_thresh + 0.8 } else { p.buy_thresh - 0.5 },
+            18.0,
+            72.0,
+        ),
+        sell_thresh: p.sell_thresh,
+        short_thresh: clamp_f64(
+            if reward < 0.0 { p.short_thresh - 0.8 } else { p.short_thresh + 0.5 },
+            -72.0,
+            -18.0,
+        ),
+        cover_thresh: p.cover_thresh,
+        allow_short: p.allow_short,
+        size_frac: p.size_frac,
+        stop_bps: p.stop_bps,
+        tp_bps: p.tp_bps,
+        atr_stop_mult: p.atr_stop_mult,
+        trail_atr_mult: p.trail_atr_mult,
+        min_er: p.min_er,
+    }
+    return LearnerState {
+        params: next_p,
+        best_params: st.best_params,
+        best_oos_pnl: st.best_oos_pnl,
+        ema_fast: st.ema_fast,
+        ema_slow: st.ema_slow,
+        ema_macro: st.ema_macro,
+        avg_gain: st.avg_gain,
+        avg_loss: st.avg_loss,
+        atr: st.atr,
+        prev_close: st.prev_close,
+        updates: st.updates + 1,
+        episodes_trained: st.episodes_trained,
+        last_score: st.last_score,
+        last_reward: reward,
+        last_entry_f: st.last_entry_f,
+        rng_seed: st.rng_seed,
+    }
+}
+
+/// Compute passive buy-and-hold ZAR PnL for `symbol` over `bars[start_idx..end_idx]`.
+pub def buy_and_hold_pnl_asset(
+    bars: &list<Bar>,
+    start_idx: i64,
+    end_idx: i64,
+    starting_cash: f64,
+    symbol: &str,
+) -> f64 {
+    val n = list_len(bars)
+    val lo = if start_idx < 0 { 0 } else { start_idx }
+    val hi = if end_idx > n { n } else { end_idx }
+    if hi - lo <= 1 || starting_cash <= 0.0 {
+        return 0.0
+    }
+    val entry_px = list_get(bars, lo).close
+    val exit_px = list_get(bars, hi - 1).close
+    if entry_px <= 0.0 || exit_px <= 0.0 {
+        return 0.0
+    }
+    val (fee_bps, _sl) = asset_cost_bps(symbol)
+    val net_after_fees = (1.0 - fee_bps / 10000.0) * (1.0 - fee_bps / 10000.0)
+    return starting_cash * ((exit_px / entry_px) * net_after_fees - 1.0)
+}
+
+/// Compute passive buy-and-hold ZAR PnL over `bars[start_idx..end_idx]` (Crypto default fees).
+pub def buy_and_hold_pnl(
+    bars: &list<Bar>,
+    start_idx: i64,
+    end_idx: i64,
+    starting_cash: f64,
+) -> f64 {
+    return buy_and_hold_pnl_asset(bars, start_idx, end_idx, starting_cash, "BTCZAR")
+}
+
+/// Convert `MarketFeatures` into a compact causal `RegimeInput` for `alpha_engine`.
+pub def features_to_regime_input(f: MarketFeatures) -> RegimeInput {
+    return RegimeInput {
+        ema_spread_bps: f.ema_spread_bps,
+        macro_trend_bps: f.macro_trend_bps,
+        rsi: f.rsi,
+        bb_z: f.bb_z,
+        roc_5_bps: f.roc_5_bps,
+        vol_bps: f.vol_bps,
+        atr_bps: f.atr_bps,
+        vwap_dev_bps: f.vwap_dev_bps,
+        efficiency_ratio: f.efficiency_ratio,
+        donchian_pos: f.donchian_pos,
+    }
+}
+
+/// Full real-cash simulation returning `(net_pnl, trades, wins, max_dd, pf, gross_profit,
+/// gross_loss, trade_returns_pct)` with causal warmup, gap-through stop fills, short borrow/funding
+/// carry fees, volatility-parity Kelly sizing, optional `spot_only` (RSA VALR spot), and `maker_mode`.
+pub def evaluate_params_full(
+    p: StrategyParams,
+    bars: &list<Bar>,
+    start_idx: i64,
+    end_idx: i64,
+    starting_cash: f64,
+    symbol: &str,
+    cost_mult: f64,
+    spot_only: bool,
+    maker_mode: bool,
+    bar_minutes: f64,
+) -> (f64, i64, i64, f64, f64, f64, f64, list<f64>) effect alloc {
+    val n = list_len(bars)
+    val lo = if start_idx < 0 { 0 } else { start_idx }
+    val hi = if end_idx > n { n } else { end_idx }
+    val trade_rets: list<f64> = list()
+    if hi - lo < 25 {
+        return (0.0, 0, 0, 0.0, 0.0, 0.0, 0.0, trade_rets)
+    }
+
+    var acc = account_new_for_asset_mode(starting_cash, symbol.clone(), cost_mult, maker_mode)
+    // Strictly causal indicator warmup using historical bars `< lo` (ZERO future lookahead)
+    val warm_lo = if lo >= 55 { lo - 55 } else { 0 }
+    var ef = list_get(bars, warm_lo).close
+    var es = ef
+    var em = ef
+    var ag = 0.01
+    var al = 0.01
+    var atr = 0.0
+    var prev_c = ef
+    for w in warm_lo..lo {
+        val wb = list_get(bars, w)
+        val wc = wb.close
+        ef = ef * 0.7778 + wc * 0.2222
+        es = es * 0.9091 + wc * 0.0909
+        em = em * 0.9643 + wc * 0.0357
+        val wtr1 = wb.high - wb.low
+        val wtr2 = abs(wb.high - prev_c)
+        val wtr3 = abs(wb.low - prev_c)
+        val wtr = if wtr1 >= wtr2 && wtr1 >= wtr3 {
+            wtr1
+        } else if wtr2 >= wtr3 {
+            wtr2
+        } else {
+            wtr3
+        }
+        atr = if atr <= 0.0 { wtr } else { atr * (13.0 / 14.0) + wtr * (1.0 / 14.0) }
+        val wd = wc - prev_c
+        val wg = if wd > 0.0 { wd } else { 0.0 }
+        val wl = if wd < 0.0 { -wd } else { 0.0 }
+        ag = ag * (13.0 / 14.0) + wg * (1.0 / 14.0)
+        al = al * (13.0 / 14.0) + wl * (1.0 / 14.0)
+        prev_c = wc
+    }
+
+    var active_p = p
+    var cooldown: i64 = 0
+    val cls = asset_class_of(symbol)
+    val min_ready_idx = if lo >= 20 { lo } else { lo + 20 }
+    val allow_sh_eff = !spot_only && active_p.allow_short
+
+    for idx in lo..hi {
+        val bar = list_get(bars, idx)
+        val c = bar.close
+        ef = ef * 0.7778 + c * 0.2222
+        es = es * 0.9091 + c * 0.0909
+        em = em * 0.9643 + c * 0.0357
+        val tr1 = bar.high - bar.low
+        val tr2 = abs(bar.high - prev_c)
+        val tr3 = abs(bar.low - prev_c)
+        val tr = if tr1 >= tr2 && tr1 >= tr3 {
+            tr1
+        } else if tr2 >= tr3 {
+            tr2
+        } else {
+            tr3
+        }
+        atr = if atr <= 0.0 { tr } else { atr * (13.0 / 14.0) + tr * (1.0 / 14.0) }
+
+        val delta = c - prev_c
+        val gain = if delta > 0.0 { delta } else { 0.0 }
+        val loss = if delta < 0.0 { -delta } else { 0.0 }
+        ag = ag * (13.0 / 14.0) + gain * (1.0 / 14.0)
+        al = al * (13.0 / 14.0) + loss * (1.0 / 14.0)
+        prev_c = c
+        val rs = ag / (if al < 0.00001 { 0.00001 } else { al })
+        val rsi = 100.0 - (100.0 / (1.0 + rs))
+
+        if idx >= min_ready_idx {
+            // Deduct realistic ongoing borrow/funding carry on open SHORTs
+            acc = apply_short_carry_fee(acc, cls, bar_minutes)
+            val feat = compute_window_features(
+                bars,
+                idx,
+                c,
+                bar.high,
+                bar.low,
+                ef,
+                es,
+                em,
+                rsi,
+                atr,
+                acc,
+            )
+            acc = account_mark_bar(acc, c)
+            if cooldown > 0 {
+                cooldown = cooldown - 1
+            }
+            val (a_stop, stop_fill) = check_stops(acc, bar, 1, "")
+            acc = a_stop
+            if is_some(stop_fill) {
+                val sf_st = unwrap(stop_fill)
+                if starting_cash > 0.0 {
+                    list_push(trade_rets, (sf_st.pnl / starting_cash) * 100.0)
+                }
+                cooldown = 6
+            }
+
+            val dd = account_drawdown_pct(acc, c)
+            val plan = build_real_cash_trade_plan(
+                features_to_regime_input(feat),
+                active_p.stop_bps,
+                active_p.tp_bps,
+                active_p.atr_stop_mult,
+                active_p.trail_atr_mult,
+                active_p.size_frac,
+                allow_sh_eff,
+                acc.fee_bps,
+                acc.slip_bps,
+                0.0,
+                dd,
+                acc.consecutive_losses,
+                cls,
+            )
+            val sig = clamp_f64(score_signal(active_p, feat) + plan.structural_bonus, -100.0, 100.0)
+
+            if acc.pos_qty > 0.00000001
+                && (sig <= active_p.sell_thresh || dd >= MAX_DD_LIMIT_PCT) {
+                val (a2, sf_opt) = execute_sell_at(acc, bar.idx, c, 1, "SIG", "")
+                acc = a2
+                if is_some(sf_opt) && starting_cash > 0.0 {
+                    val sf = unwrap(sf_opt)
+                    list_push(trade_rets, (sf.pnl / starting_cash) * 100.0)
+                }
+                cooldown = 6
+            } else if acc.pos_qty < -0.00000001
+                && (sig >= active_p.cover_thresh || dd >= MAX_DD_LIMIT_PCT) {
+                val (a2, cf_opt) = execute_cover_at(acc, bar.idx, c, 1, "SIG", "")
+                acc = a2
+                if is_some(cf_opt) && starting_cash > 0.0 {
+                    val cf = unwrap(cf_opt)
+                    list_push(trade_rets, (cf.pnl / starting_cash) * 100.0)
+                }
+                cooldown = 6
+            } else if abs(acc.pos_qty) <= 0.00000001 && cooldown <= 0 && dd < MAX_DD_LIMIT_PCT {
+                if plan.allow_long && sig >= active_p.buy_thresh {
+                    val (
+                        a2,
+                        _bf_opt,
+                    ) = execute_buy_trail(
+                        acc,
+                        bar,
+                        plan.size_frac,
+                        plan.stop_bps,
+                        plan.tp_bps,
+                        plan.trail_bps,
+                        1,
+                        "SIG",
+                        "",
+                    )
+                    acc = a2
+                } else if plan.allow_short && sig <= active_p.short_thresh {
+                    val (
+                        a2,
+                        _sh_opt,
+                    ) = execute_short(
+                        acc,
+                        bar,
+                        plan.size_frac,
+                        plan.stop_bps,
+                        plan.tp_bps,
+                        plan.trail_bps,
+                        1,
+                        "SIG",
+                        "",
+                    )
+                    acc = a2
+                }
+            }
+        }
+    }
+
+    val last_bar = list_get(bars, hi - 1)
+    if acc.pos_qty > 0.00000001 {
+        val (a_flat, ff_opt) = execute_sell_at(acc, last_bar.idx, last_bar.close, 1, "EOW", "")
+        acc = a_flat
+        if is_some(ff_opt) && starting_cash > 0.0 {
+            val ff = unwrap(ff_opt)
+            list_push(trade_rets, (ff.pnl / starting_cash) * 100.0)
+        }
+    } else if acc.pos_qty < -0.00000001 {
+        val (a_flat, cf_opt) = execute_cover_at(acc, last_bar.idx, last_bar.close, 1, "EOW", "")
+        acc = a_flat
+        if is_some(cf_opt) && starting_cash > 0.0 {
+            val cf = unwrap(cf_opt)
+            list_push(trade_rets, (cf.pnl / starting_cash) * 100.0)
+        }
+    }
+    val net_pnl = account_equity(acc, last_bar.close) - starting_cash
+    return (
+        net_pnl,
+        acc.total_trades,
+        acc.winning_trades,
+        acc.max_drawdown_pct,
+        account_profit_factor(acc),
+        acc.gross_profit,
+        acc.gross_loss,
+        trade_rets,
+    )
+}
+
+/// Bidirectional (`LONG` + `SHORT`) cost-aware evaluation with causal warmup, real-cash
+/// cost hurdles, regime alignment, and volatility-parity Kelly sizing.
+/// `cost_mult` (`1.0` nominal, `1.25` real-cash stress) scales fees & slippage cleanly.
+/// Returns `(net_pnl, closed_trades, winning_trades, max_drawdown_pct, profit_factor)`.
+pub def evaluate_params_detailed_stressed(
+    p: StrategyParams,
+    bars: &list<Bar>,
+    start_idx: i64,
+    end_idx: i64,
+    starting_cash: f64,
+    symbol: &str,
+    cost_mult: f64,
+) -> (f64, i64, i64, f64, f64) effect alloc {
+    val (
+        net_pnl,
+        tr,
+        wn,
+        dd,
+        pf,
+        _gp,
+        _gl,
+        _rets,
+    ) = evaluate_params_full(
+        p,
+        bars,
+        start_idx,
+        end_idx,
+        starting_cash,
+        symbol,
+        cost_mult,
+        false,
+        false,
+        15.0,
+    )
+    return (net_pnl, tr, wn, dd, pf)
+}
+
+/// Bidirectional (`LONG` + `SHORT`) cost-aware evaluation returning
+/// `(net_pnl, closed_trades, winning_trades, max_drawdown_pct, profit_factor)`.
+pub def evaluate_params_detailed(
+    p: StrategyParams,
+    bars: &list<Bar>,
+    start_idx: i64,
+    end_idx: i64,
+    starting_cash: f64,
+    symbol: &str,
+) -> (f64, i64, i64, f64, f64) effect alloc {
+    return evaluate_params_detailed_stressed(p, bars, start_idx, end_idx, starting_cash, symbol, 1.0)
+}
+
+/// Asset-specific evaluation returning 4-tuple `(net_pnl, trades, wins, max_dd)`.
+pub def evaluate_params_on_bars_asset(
+    p: StrategyParams,
+    bars: &list<Bar>,
+    start_idx: i64,
+    end_idx: i64,
+    starting_cash: f64,
+    symbol: &str,
+) -> (f64, i64, i64, f64) effect alloc {
+    val (
+        pnl,
+        tr,
+        wn,
+        dd,
+        _pf,
+    ) = evaluate_params_detailed(p, bars, start_idx, end_idx, starting_cash, symbol)
+    return (pnl, tr, wn, dd)
+}
+
+/// Deterministically evaluate `p` over `bars[start_idx..end_idx]` with realistic Crypto fees.
+/// Returns `(net_pnl, closed_trades, winning_trades, max_drawdown_pct)`.
+pub def evaluate_params_on_bars(
+    p: StrategyParams,
+    bars: &list<Bar>,
+    start_idx: i64,
+    end_idx: i64,
+    starting_cash: f64,
+) -> (f64, i64, i64, f64) effect alloc {
+    return evaluate_params_on_bars_asset(p, bars, start_idx, end_idx, starting_cash, "BTCZAR")
+}
+
+/// Use the same fixed momentum candidate for each independent MT5 snapshot.
+/// This keeps demo evaluation separate from the paper portfolio's saved weights.
+pub def demo_momentum_params() -> StrategyParams {
+    val (_seed, p) = candidate_from_idx(StrategyParams {}, 4242, 1)
+    return p
+}
+
+def candidate_from_idx(base: StrategyParams, seed: i64, idx: i64) -> (i64, StrategyParams) {
+    if idx == 0 {
+        // 0: Momentum breakout + ATR Chandelier trailing stop
+        return (
+            seed,
+            StrategyParams {
+                w_ema: 1.35,
+                w_rsi: 0.70,
+                w_bb: 0.25,
+                w_roc: 1.15,
+                w_vol: -0.60,
+                w_breakout: 0.55,
+                buy_thresh: 26.0,
+                sell_thresh: -22.0,
+                short_thresh: -32.0,
+                cover_thresh: 20.0,
+                allow_short: true,
+                size_frac: 0.30,
+                stop_bps: 95.0,
+                tp_bps: 260.0,
+                trail_atr_mult: 2.2,
+            },
+        )
+    }
+    if idx == 1 {
+        // 1: Fast momentum trend-following
+        return (
+            seed,
+            StrategyParams {
+                w_ema: 1.65,
+                w_rsi: 0.45,
+                w_bb: 0.15,
+                w_roc: 1.40,
+                w_vol: -0.80,
+                w_macro: 0.40,
+                buy_thresh: 32.0,
+                sell_thresh: -18.0,
+                short_thresh: -32.0,
+                cover_thresh: 18.0,
+                allow_short: true,
+                size_frac: 0.32,
+                stop_bps: 85.0,
+                tp_bps: 280.0,
+            },
+        )
+    }
+    if idx == 2 {
+        // 2: Balanced momentum + macro trend + MR guard
+        return (
+            seed,
+            StrategyParams {
+                w_ema: 1.15,
+                w_rsi: 0.55,
+                w_bb: -0.35,
+                w_roc: 1.10,
+                w_vol: -0.45,
+                w_macro: 0.55,
+                w_vwap: 0.30,
+                buy_thresh: 24.0,
+                sell_thresh: -28.0,
+                short_thresh: -28.0,
+                cover_thresh: 22.0,
+                allow_short: true,
+                size_frac: 0.25,
+                stop_bps: 110.0,
+                tp_bps: 240.0,
+            },
+        )
+    }
+    if idx == 3 {
+        // 3: Oversold RSI / Bollinger / VWAP dip-buyer & overbought fade
+        return (
+            seed,
+            StrategyParams {
+                w_ema: 0.25,
+                w_rsi: -1.15,
+                w_bb: -1.35,
+                w_roc: 0.20,
+                w_vol: -0.35,
+                w_vwap: -0.65,
+                buy_thresh: 26.0,
+                sell_thresh: -26.0,
+                short_thresh: -30.0,
+                cover_thresh: 20.0,
+                allow_short: true,
+                size_frac: 0.24,
+                stop_bps: 130.0,
+                tp_bps: 240.0,
+                min_er: -0.45,
+            },
+        )
+    }
+    if idx == 4 {
+        // 4: Wide swing trend rider (ATR adaptive stop + Chandelier trail)
+        return (
+            seed,
+            StrategyParams {
+                w_ema: 1.45,
+                w_rsi: 0.35,
+                w_bb: 0.10,
+                w_roc: 1.25,
+                w_vol: -0.70,
+                w_macro: 0.85,
+                w_breakout: 0.65,
+                buy_thresh: 34.0,
+                sell_thresh: -26.0,
+                short_thresh: -34.0,
+                cover_thresh: 24.0,
+                allow_short: true,
+                size_frac: 0.22,
+                stop_bps: 180.0,
+                tp_bps: 440.0,
+                atr_stop_mult: 1.9,
+                trail_atr_mult: 2.4,
+            },
+        )
+    }
+    if idx == 5 {
+        // 5: Defensive sniper: selective high-ER trend entry
+        return (
+            seed,
+            StrategyParams {
+                w_ema: 1.20,
+                w_rsi: 0.50,
+                w_bb: -0.25,
+                w_roc: 0.90,
+                w_vol: -1.20,
+                w_macro: 0.60,
+                buy_thresh: 42.0,
+                sell_thresh: -24.0,
+                short_thresh: -42.0,
+                cover_thresh: 24.0,
+                allow_short: true,
+                size_frac: 0.16,
+                stop_bps: 115.0,
+                tp_bps: 290.0,
+                min_er: 0.22,
+            },
+        )
+    }
+    if idx == 6 {
+        // 6: Wall Street Turtle Donchian Breakout + Chandelier Trail
+        return (
+            seed,
+            StrategyParams {
+                w_ema: 0.85,
+                w_rsi: 0.30,
+                w_roc: 0.90,
+                w_vol: -0.50,
+                w_macro: 1.15,
+                w_breakout: 1.65,
+                buy_thresh: 28.0,
+                sell_thresh: -22.0,
+                short_thresh: -28.0,
+                cover_thresh: 22.0,
+                allow_short: true,
+                size_frac: 0.28,
+                stop_bps: 120.0,
+                tp_bps: 360.0,
+                atr_stop_mult: 1.8,
+                trail_atr_mult: 2.3,
+                min_er: 0.20,
+            },
+        )
+    }
+    if idx == 7 {
+        // 7: Bear Market Short Specialist (monetizes selloffs in NVDA/FX/Crypto)
+        return (
+            seed,
+            StrategyParams {
+                w_ema: 1.30,
+                w_rsi: 0.40,
+                w_roc: 1.15,
+                w_vol: -0.40,
+                w_macro: 1.25,
+                w_breakout: 0.90,
+                buy_thresh: 48.0,
+                sell_thresh: -18.0,
+                short_thresh: -22.0,
+                cover_thresh: 16.0,
+                allow_short: true,
+                size_frac: 0.28,
+                stop_bps: 110.0,
+                tp_bps: 320.0,
+                atr_stop_mult: 1.6,
+                trail_atr_mult: 2.0,
+            },
+        )
+    }
+    if idx == 8 {
+        // 8: FX Low-Vol ECN Breakout (tailored for tight FX moves in EURUSD/USDZAR)
+        return (
+            seed,
+            StrategyParams {
+                w_ema: 1.50,
+                w_rsi: 0.45,
+                w_roc: 1.25,
+                w_vol: -0.35,
+                w_macro: 0.90,
+                w_breakout: 0.85,
+                buy_thresh: 22.0,
+                sell_thresh: -18.0,
+                short_thresh: -22.0,
+                cover_thresh: 18.0,
+                allow_short: true,
+                size_frac: 0.35,
+                stop_bps: 42.0,
+                tp_bps: 115.0,
+                atr_stop_mult: 1.6,
+                trail_atr_mult: 1.9,
+            },
+        )
+    }
+    if idx == 9 {
+        // 9: FX Mean-Reversion Pip Harvester (fades BB/RSI/VWAP extremes in FX ranges)
+        return (
+            seed,
+            StrategyParams {
+                w_ema: -0.25,
+                w_rsi: -1.30,
+                w_bb: -1.45,
+                w_roc: -0.20,
+                w_vol: -0.30,
+                w_vwap: -0.95,
+                buy_thresh: 22.0,
+                sell_thresh: -18.0,
+                short_thresh: -22.0,
+                cover_thresh: 18.0,
+                allow_short: true,
+                size_frac: 0.34,
+                stop_bps: 45.0,
+                tp_bps: 105.0,
+                atr_stop_mult: 1.5,
+                min_er: -0.40,
+            },
+        )
+    }
+    if idx == 10 {
+        // 10: Equity Institutional VWAP Pullback (follows macro trend, buys/sells pullbacks)
+        return (
+            seed,
+            StrategyParams {
+                w_ema: 0.55,
+                w_rsi: -0.65,
+                w_bb: -0.55,
+                w_roc: 0.25,
+                w_vol: -0.40,
+                w_macro: 1.45,
+                w_vwap: -1.05,
+                buy_thresh: 24.0,
+                sell_thresh: -24.0,
+                short_thresh: -26.0,
+                cover_thresh: 22.0,
+                allow_short: true,
+                size_frac: 0.28,
+                stop_bps: 95.0,
+                tp_bps: 260.0,
+                atr_stop_mult: 1.7,
+                trail_atr_mult: 2.2,
+            },
+        )
+    }
+    if idx == 11 {
+        // 11: Long-Only Bull Trend Compounder (no short whipsaws)
+        return (
+            seed,
+            StrategyParams {
+                w_ema: 1.40,
+                w_rsi: 0.45,
+                w_roc: 1.00,
+                w_vol: -0.55,
+                w_macro: 1.15,
+                w_breakout: 0.75,
+                buy_thresh: 22.0,
+                sell_thresh: -32.0,
+                short_thresh: -95.0,
+                cover_thresh: 15.0,
+                allow_short: false,
+                size_frac: 0.35,
+                stop_bps: 120.0,
+                tp_bps: 380.0,
+                atr_stop_mult: 2.0,
+                trail_atr_mult: 2.6,
+            },
+        )
+    }
+
+    if idx == 12 {
+        // 12: Institutional CTA Multi-Asset Trend Rider (low turnover, wide Chandelier runners)
+        return (
+            seed,
+            StrategyParams {
+                w_ema: 1.35,
+                w_rsi: 0.25,
+                w_roc: 0.90,
+                w_vol: -0.35,
+                w_macro: 1.65,
+                w_breakout: 1.25,
+                buy_thresh: 32.0,
+                sell_thresh: -44.0,
+                short_thresh: -32.0,
+                cover_thresh: 44.0,
+                allow_short: true,
+                size_frac: 0.34,
+                stop_bps: 110.0,
+                tp_bps: 680.0,
+                atr_stop_mult: 2.0,
+                trail_atr_mult: 2.8,
+                min_er: 0.18,
+            },
+        )
+    }
+    if idx == 13 {
+        // 13: FX Institutional Trend + Breakout Rider (tailored for low-cost EURUSD/USDZAR trends)
+        return (
+            seed,
+            StrategyParams {
+                w_ema: 1.45,
+                w_rsi: 0.30,
+                w_roc: 1.10,
+                w_vol: -0.30,
+                w_macro: 1.40,
+                w_breakout: 1.15,
+                buy_thresh: 26.0,
+                sell_thresh: -36.0,
+                short_thresh: -26.0,
+                cover_thresh: 36.0,
+                allow_short: true,
+                size_frac: 0.36,
+                stop_bps: 32.0,
+                tp_bps: 180.0,
+                atr_stop_mult: 1.9,
+                trail_atr_mult: 2.5,
+                min_er: 0.18,
+            },
+        )
+    }
+    if idx == 14 {
+        // 14: High-Conviction Pullback-in-Trend Sniper (buys VWAP/RSI dips in trends, rides wide TP)
+        return (
+            seed,
+            StrategyParams {
+                w_ema: 0.70,
+                w_rsi: -0.60,
+                w_bb: -0.50,
+                w_roc: 0.20,
+                w_vol: -0.40,
+                w_macro: 1.70,
+                w_vwap: -0.85,
+                buy_thresh: 28.0,
+                sell_thresh: -40.0,
+                short_thresh: -28.0,
+                cover_thresh: 40.0,
+                allow_short: true,
+                size_frac: 0.32,
+                stop_bps: 95.0,
+                tp_bps: 480.0,
+                atr_stop_mult: 1.9,
+                trail_atr_mult: 2.6,
+            },
+        )
+    }
+    if idx == 15 {
+        // 15: Asymmetric Crypto/Equity Swing Compounder (ultra-selective high-ER trend entries)
+        return (
+            seed,
+            StrategyParams {
+                w_ema: 1.25,
+                w_rsi: 0.20,
+                w_roc: 1.05,
+                w_vol: -0.45,
+                w_macro: 1.80,
+                w_breakout: 1.35,
+                buy_thresh: 36.0,
+                sell_thresh: -48.0,
+                short_thresh: -36.0,
+                cover_thresh: 48.0,
+                allow_short: true,
+                size_frac: 0.35,
+                stop_bps: 120.0,
+                tp_bps: 750.0,
+                atr_stop_mult: 2.1,
+                trail_atr_mult: 3.0,
+                min_er: 0.22,
+            },
+        )
+    }
+
+    var s = seed
+    val (s1, u1) = lcg_next(s)
+    val (s2, u2) = lcg_next(s1)
+    val (s3, u3) = lcg_next(s2)
+    val (s4, u4) = lcg_next(s3)
+    val (s5, u5) = lcg_next(s4)
+    val (s6, u6) = lcg_next(s5)
+    s = s6
+    val short_en = u6 > 0.22
+    return (
+        s,
+        StrategyParams {
+            w_ema: clamp_f64(base.w_ema + (u1 - 0.5) * 1.4, -0.6, 2.8),
+            w_rsi: clamp_f64(base.w_rsi + (u2 - 0.5) * 1.5, -1.6, 2.2),
+            w_bb: clamp_f64(base.w_bb + (u3 - 0.5) * 1.5, -1.8, 1.5),
+            w_roc: clamp_f64(base.w_roc + (u4 - 0.5) * 1.4, -0.5, 2.8),
+            w_vol: clamp_f64(base.w_vol + (u5 - 0.5) * 0.9, -2.0, 0.5),
+            w_macro: clamp_f64(base.w_macro + (u6 - 0.5) * 1.2, -0.5, 2.2),
+            w_vwap: clamp_f64(base.w_vwap + (u2 - 0.5) * 1.2, -1.5, 1.5),
+            w_breakout: clamp_f64(base.w_breakout + (u1 - 0.5) * 1.2, -0.5, 2.2),
+            buy_thresh: clamp_f64(20.0 + u1 * 36.0, 18.0, 65.0),
+            sell_thresh: clamp_f64(-18.0 - u2 * 28.0, -52.0, -16.0),
+            short_thresh: clamp_f64(-20.0 - u3 * 34.0, -65.0, -18.0),
+            cover_thresh: clamp_f64(16.0 + u4 * 24.0, 15.0, 48.0),
+            allow_short: short_en,
+            size_frac: clamp_f64(0.16 + u3 * 0.20, 0.12, 0.36),
+            stop_bps: clamp_f64(28.0 + u4 * 120.0, 28.0, 220.0),
+            tp_bps: clamp_f64(45.0 + u5 * 260.0, 45.0, 380.0),
+            atr_stop_mult: if u5 > 0.35 { 1.4 + u6 * 1.0 } else { 0.0 },
+            trail_atr_mult: if u6 > 0.45 { 1.8 + u1 * 1.0 } else { 0.0 },
+        },
+    )
+}
+
+/// Returns an owned copy of `bars[lo..hi]` clamped to `[0, list_len(bars)]`.
+/// Enforces strict chronological Train/Val vs Blind Holdout separation so the
+/// learner physically cannot inspect held-out test candles.
+pub def slice_bars(bars: &list<Bar>, lo: i64, hi: i64) -> list<Bar> effect alloc {
+    val n = list_len(bars)
+    val a = if lo < 0 {
+        0
+    } else if lo > n {
+        n
+    } else {
+        lo
+    }
+    val b = if hi < a {
+        a
+    } else if hi > n {
+        n
+    } else {
+        hi
+    }
+    val out: list<Bar> = list()
+    for i in a..b {
+        list_push(out, list_get(bars, i))
+    }
+    return out
+}
+
+def eval_validation_window_mode(
+    cand: StrategyParams,
+    bars: &list<Bar>,
+    val_start: i64,
+    starting_cash: f64,
+    symbol: &str,
+    spot_only: bool,
+    maker_mode: bool,
+    bar_minutes: f64,
+) -> (f64, bool) effect alloc {
+    val n = list_len(bars)
+    if n >= 300 {
+        val rem = n - val_start
+        val w_raw = (rem * 45) / 100
+        val w_len = if w_raw < 75 { 75 } else { w_raw }
+        val f1_lo = val_start
+        val f1_hi = val_start + w_len
+        val f2_lo = val_start + (rem - w_len) / 2
+        val f2_hi = f2_lo + w_len
+        val f3_lo = n - w_len
+        val f3_hi = n
+
+        val (
+            p1,
+            tr1,
+            wn1,
+            dd1,
+            pf1,
+            _gp1,
+            _gl1,
+            _r1,
+        ) = evaluate_params_full(
+            cand,
+            bars,
+            f1_lo,
+            f1_hi,
+            starting_cash,
+            symbol.clone(),
+            1.0,
+            spot_only,
+            maker_mode,
+            bar_minutes,
+        )
+        val (
+            p2,
+            tr2,
+            wn2,
+            dd2,
+            pf2,
+            _gp2,
+            _gl2,
+            _r2,
+        ) = evaluate_params_full(
+            cand,
+            bars,
+            f2_lo,
+            f2_hi,
+            starting_cash,
+            symbol.clone(),
+            1.0,
+            spot_only,
+            maker_mode,
+            bar_minutes,
+        )
+        val (
+            p3,
+            tr3,
+            wn3,
+            dd3,
+            pf3,
+            _gp3,
+            _gl3,
+            _r3,
+        ) = evaluate_params_full(
+            cand,
+            bars,
+            f3_lo,
+            f3_hi,
+            starting_cash,
+            symbol.clone(),
+            1.0,
+            spot_only,
+            maker_mode,
+            bar_minutes,
+        )
+        val tot_tr = tr1 + tr2 + tr3
+        val tot_wn = wn1 + wn2 + wn3
+        val pos_folds = (if p1 > 0.0 { 1 } else { 0 })
+            + (if p2 > 0.0 { 1 } else { 0 })
+            + (if p3 > 0.0 { 1 } else { 0 })
+        val wf_pnl = (p1 + p2 + p3) / 3.0
+        val active_folds = (if tr1 > 0 { 1 } else { 0 })
+            + (if tr2 > 0 { 1 } else { 0 })
+            + (if tr3 > 0 { 1 } else { 0 })
+        val pf_sum = (if tr1 > 0 { pf1 } else { 0.0 })
+            + (if tr2 > 0 { pf2 } else { 0.0 })
+            + (if tr3 > 0 { pf3 } else { 0.0 })
+        val avg_pf = if active_folds > 0 { pf_sum / to_f64(active_folds) } else { 0.0 }
+        // Causal overnight gap-hazard detection: if an asset suffers frequent large open-to-prev-close
+        // gaps relative to intrabar range (e.g., illiquid stocks with long overnight closures),
+        // require a materially higher stressed Profit Factor before risking real cash.
+        var big_gaps = 0
+        val gap_n = n - val_start
+        for gi in (val_start + 1)..n {
+            val prev_cl = list_get(bars, gi - 1).close
+            val cur_b = list_get(bars, gi)
+            val gap_m = abs(cur_b.open - prev_cl)
+            val rng_m = cur_b.high - cur_b.low
+            if prev_cl > 0.0 && (gap_m / prev_cl) * 10000.0 > 35.0 && gap_m > rng_m * 0.65 {
+                big_gaps = big_gaps + 1
+            }
+        }
+        val high_gap_hazard = gap_n > 20 && (big_gaps * 100) >= (gap_n * 6)
+        val req_avg_pf = if high_gap_hazard { 1.65 } else { 1.35 }
+        val req_st_pf = if high_gap_hazard { 1.50 } else { 1.20 }
+
+        val nom_ok = dd1 < MAX_DD_LIMIT_PCT
+            && dd2 < MAX_DD_LIMIT_PCT
+            && dd3 < MAX_DD_LIMIT_PCT
+            && tot_tr >= 4
+            && tot_wn >= 2
+            && (tot_wn * 100) >= (tot_tr * 42)
+            && pos_folds >= 2
+            && avg_pf >= req_avg_pf
+            && wf_pnl > 0.0
+        if !nom_ok {
+            return (wf_pnl, false)
+        }
+        // Real-cash 1.25x friction stress gate across full validation span
+        val (
+            st_pnl,
+            st_tr,
+            _st_wn,
+            st_dd,
+            st_pf,
+            _sgp,
+            _sgl,
+            _sr,
+        ) = evaluate_params_full(
+            cand,
+            bars,
+            val_start,
+            n,
+            starting_cash,
+            symbol,
+            1.25,
+            spot_only,
+            maker_mode,
+            bar_minutes,
+        )
+        val stress_ok = st_tr >= 2
+            && st_dd < MAX_DD_LIMIT_PCT
+            && st_pnl > 0.0
+            && st_pf >= req_st_pf
+        return (wf_pnl, stress_ok)
+    }
+    val (
+        oos_pnl,
+        oos_trades,
+        oos_wins,
+        oos_dd,
+        oos_pf,
+        _gp0,
+        _gl0,
+        _r0,
+    ) = evaluate_params_full(
+        cand,
+        bars,
+        val_start,
+        n,
+        starting_cash,
+        symbol.clone(),
+        1.0,
+        spot_only,
+        maker_mode,
+        bar_minutes,
+    )
+    val nom_ok = oos_trades >= 2
+        && oos_wins >= 1
+        && oos_dd < MAX_DD_LIMIT_PCT
+        && oos_pf >= 1.10
+        && oos_pnl > 0.0
+    if !nom_ok {
+        return (oos_pnl, false)
+    }
+    val (
+        st_pnl,
+        _st_tr,
+        _st_wn,
+        st_dd,
+        _st_pf,
+        _sgp,
+        _sgl,
+        _sr,
+    ) = evaluate_params_full(
+        cand,
+        bars,
+        val_start,
+        n,
+        starting_cash,
+        symbol,
+        1.25,
+        spot_only,
+        maker_mode,
+        bar_minutes,
+    )
+    return (oos_pnl, st_pnl > 0.0 && st_dd < MAX_DD_LIMIT_PCT)
+}
+
+def eval_validation_window(
+    cand: StrategyParams,
+    bars: &list<Bar>,
+    val_start: i64,
+    starting_cash: f64,
+    symbol: &str,
+) -> (f64, bool) effect alloc {
+    return eval_validation_window_mode(cand, bars, val_start, starting_cash, symbol, false, false, 15.0)
+}
+
+/// Validate a strategy against the current bar list's purged out-of-sample window(s).
+/// Returns `(oos_pnl, valid)` so resumed brains promote immediately when still profitable
+/// and stay safely on standby when the market regime has shifted against them.
+pub def validate_strategy_current_window(
+    cand: StrategyParams,
+    bars: &list<Bar>,
+    starting_cash: f64,
+    symbol: &str,
+) -> (f64, bool) effect alloc {
+    val n = list_len(bars)
+    if n < 120 {
+        return (0.0, false)
+    }
+    val is_end = if n >= 300 { (n * 55) / 100 } else { (n * 6) / 10 }
+    val val_start = is_end + 5
+    return eval_validation_window(cand, bars, val_start, starting_cash, symbol)
+}
+
+/// Full mode-aware walk-forward optimizer supporting RSA Spot-Only (`spot_only`), Maker limit
+/// fee schedules (`maker_mode`), and exact timeframe carry (`bar_minutes`).
+pub def evolve_params_with_mode(
+    st: LearnerState,
+    bars: &list<Bar>,
+    starting_cash: f64,
+    symbol: &str,
+    has_vdb_seed: bool,
+    vdb_seed: StrategyParams,
+    spot_only: bool,
+    maker_mode: bool,
+    bar_minutes: f64,
+) -> (LearnerState, bool) effect alloc {
+    val n = list_len(bars)
+    if n < 120 {
+        return (st, false)
+    }
+    val is_end = if n >= 300 { (n * 55) / 100 } else { (n * 6) / 10 }
+    val val_start = is_end + 5
+
+    var seed = st.rng_seed
+    var best_is_score = -999999999.0
+    var top1 = st.best_params
+    var top2 = st.best_params
+    var top3 = st.best_params
+    var top4 = st.best_params
+    var top5 = st.best_params
+    var top6 = st.best_params
+    var top7 = st.best_params
+    var top8 = st.best_params
+
+    for idx in 0..32 {
+        val (next_s, raw_cand) = candidate_from_idx(st.best_params, seed, idx)
+        seed = next_s
+        val cand = if spot_only {
+            StrategyParams {
+                w_ema: raw_cand.w_ema,
+                w_rsi: raw_cand.w_rsi,
+                w_bb: raw_cand.w_bb,
+                w_roc: raw_cand.w_roc,
+                w_vol: raw_cand.w_vol,
+                w_macro: raw_cand.w_macro,
+                w_vwap: raw_cand.w_vwap,
+                w_breakout: raw_cand.w_breakout,
+                buy_thresh: raw_cand.buy_thresh,
+                sell_thresh: raw_cand.sell_thresh,
+                short_thresh: -99.0,
+                cover_thresh: raw_cand.cover_thresh,
+                allow_short: false,
+                size_frac: raw_cand.size_frac,
+                stop_bps: raw_cand.stop_bps,
+                tp_bps: raw_cand.tp_bps,
+                atr_stop_mult: raw_cand.atr_stop_mult,
+                trail_atr_mult: raw_cand.trail_atr_mult,
+                min_er: raw_cand.min_er,
+            }
+        } else {
+            raw_cand
+        }
+        val (
+            is_pnl,
+            is_trades,
+            _is_wins,
+            is_dd,
+            is_pf,
+            _igp,
+            _igl,
+            _ir,
+        ) = evaluate_params_full(
+            cand,
+            bars,
+            0,
+            is_end,
+            starting_cash,
+            symbol.clone(),
+            1.0,
+            spot_only,
+            maker_mode,
+            bar_minutes,
+        )
+        if is_trades >= 2 && is_dd < MAX_DD_LIMIT_PCT {
+            val pf_mult = clamp_f64(is_pf, 0.4, 2.6)
+            val churn_pen = if is_trades > 18 {
+                to_f64(is_trades - 18) * (starting_cash * 0.0004)
+            } else {
+                0.0
+            }
+            val adj = (if is_pnl > 0.0 { is_pnl * pf_mult } else { is_pnl })
+                - is_dd * (starting_cash * 0.0035)
+                - churn_pen
+            if adj > best_is_score {
+                best_is_score = adj
+                top8 = top7
+                top7 = top6
+                top6 = top5
+                top5 = top4
+                top4 = top3
+                top3 = top2
+                top2 = top1
+                top1 = cand
+            }
+        }
+    }
+
+    val (
+        cur_oos,
+        cur_valid,
+    ) = eval_validation_window_mode(
+        st.params,
+        bars,
+        val_start,
+        starting_cash,
+        symbol.clone(),
+        spot_only,
+        maker_mode,
+        bar_minutes,
+    )
+    var chosen = st.best_params
+    var chosen_oos = if cur_valid { cur_oos } else { 0.0 }
+    var beat_floor = if cur_valid { cur_oos + 0.01 } else { 0.0 }
+    var improved = false
+
+    val (_s_a, anc_cta) = candidate_from_idx(st.best_params, seed, 12)
+    val (_s_b, anc_fx) = candidate_from_idx(st.best_params, seed, 13)
+    val (_s_c, anc_pb) = candidate_from_idx(st.best_params, seed, 14)
+    val (_s_d, anc_sw) = candidate_from_idx(st.best_params, seed, 15)
+    val (_s_e, anc_long) = candidate_from_idx(st.best_params, seed, 11)
+    val shortlist = list(
+        top1,
+        top2,
+        top3,
+        top4,
+        top5,
+        top6,
+        top7,
+        top8,
+        anc_cta,
+        anc_fx,
+        anc_pb,
+        anc_sw,
+        anc_long,
+    )
+    if has_vdb_seed {
+        list_push(shortlist, vdb_seed)
+    }
+    for k in 0..list_len(&shortlist) {
+        val raw_c = list_get(shortlist, k)
+        val cand = if spot_only {
+            StrategyParams {
+                w_ema: raw_c.w_ema,
+                w_rsi: raw_c.w_rsi,
+                w_bb: raw_c.w_bb,
+                w_roc: raw_c.w_roc,
+                w_vol: raw_c.w_vol,
+                w_macro: raw_c.w_macro,
+                w_vwap: raw_c.w_vwap,
+                w_breakout: raw_c.w_breakout,
+                buy_thresh: raw_c.buy_thresh,
+                sell_thresh: raw_c.sell_thresh,
+                short_thresh: -99.0,
+                cover_thresh: raw_c.cover_thresh,
+                allow_short: false,
+                size_frac: raw_c.size_frac,
+                stop_bps: raw_c.stop_bps,
+                tp_bps: raw_c.tp_bps,
+                atr_stop_mult: raw_c.atr_stop_mult,
+                trail_atr_mult: raw_c.trail_atr_mult,
+                min_er: raw_c.min_er,
+            }
+        } else {
+            raw_c
+        }
+        val (
+            cand_oos,
+            cand_ok,
+        ) = eval_validation_window_mode(
+            cand,
+            bars,
+            val_start,
+            starting_cash,
+            symbol.clone(),
+            spot_only,
+            maker_mode,
+            bar_minutes,
+        )
+        if cand_ok && cand_oos > beat_floor {
+            chosen = cand
+            chosen_oos = cand_oos
+            beat_floor = cand_oos + 0.01
+            improved = true
+        }
+    }
+
+    val next_best_oos = if improved {
+        chosen_oos
+    } else if cur_valid {
+        cur_oos
+    } else {
+        st.best_oos_pnl
+    }
+    val next_st = LearnerState {
+        params: if improved { chosen } else { st.params },
+        best_params: if improved { chosen } else { st.best_params },
+        best_oos_pnl: next_best_oos,
+        ema_fast: st.ema_fast,
+        ema_slow: st.ema_slow,
+        ema_macro: st.ema_macro,
+        avg_gain: st.avg_gain,
+        avg_loss: st.avg_loss,
+        atr: st.atr,
+        prev_close: st.prev_close,
+        updates: st.updates,
+        episodes_trained: st.episodes_trained + 1,
+        last_score: st.last_score,
+        last_reward: st.last_reward,
+        last_entry_f: st.last_entry_f,
+        rng_seed: seed,
+    }
+    return (next_st, improved)
+}
+
+/// Vector-DB-guided walk-forward search over 32 institutional strategies plus optional recalled
+/// winning strategy seed (`vdb_seed`): trains on first 60% of `bars`, shortlists top-8 + anchors + seed,
+/// and promotes strictly against the CURRENT window's baseline OOS performance net of asset-class costs.
+pub def evolve_params_with_seed_asset(
+    st: LearnerState,
+    bars: &list<Bar>,
+    starting_cash: f64,
+    symbol: &str,
+    has_vdb_seed: bool,
+    vdb_seed: StrategyParams,
+) -> (LearnerState, bool) effect alloc {
+    return evolve_params_with_mode(
+        st,
+        bars,
+        starting_cash,
+        symbol,
+        has_vdb_seed,
+        vdb_seed,
+        false,
+        false,
+        15.0,
+    )
+}
+
+/// Asset-aware walk-forward search over 32 institutional strategies.
+pub def evolve_params_walk_forward_asset(
+    st: LearnerState,
+    bars: &list<Bar>,
+    starting_cash: f64,
+    symbol: &str,
+) -> (LearnerState, bool) effect alloc {
+    return evolve_params_with_seed_asset(st, bars, starting_cash, symbol, false, StrategyParams {})
+}
+
+/// Walk-forward parameter search (Crypto default wrapper for compatibility).
+pub def evolve_params_walk_forward(
+    st: LearnerState,
+    bars: &list<Bar>,
+    starting_cash: f64,
+) -> (LearnerState, bool) effect alloc {
+    return evolve_params_walk_forward_asset(st, bars, starting_cash, "BTCZAR")
+}
+
+/// Synthesize valid, strict-effects-clean bidirectional (`BUY`/`SELL`/`SHORT`/`COVER`)
+/// IRIS strategy source ready for `std.evolve` 7-gate compilation & live promotion.
+pub def synthesize_strategy_iris(p: StrategyParams, ver: i64) -> str effect alloc {
+    val raw_buy = (p.buy_thresh + 0.5) to i64
+    val buy_thr = if raw_buy < 18 {
+        18
+    } else if raw_buy > 68 {
+        68
+    } else {
+        raw_buy
+    }
+    val raw_sell = (p.sell_thresh - 0.5) to i64
+    val sell_thr = if raw_sell > -15 {
+        -15
+    } else if raw_sell < -55 {
+        -55
+    } else {
+        raw_sell
+    }
+    val raw_short = (p.short_thresh - 0.5) to i64
+    val short_thr = if !p.allow_short {
+        -99
+    } else if raw_short > -18 {
+        -18
+    } else if raw_short < -68 {
+        -68
+    } else {
+        raw_short
+    }
+    val raw_cov = (p.cover_thresh + 0.5) to i64
+    val cov_thr = if raw_cov < 15 {
+        15
+    } else if raw_cov > 55 {
+        55
+    } else {
+        raw_cov
+    }
+    val raw_sz = (p.size_frac * 100.0 + 0.5) to i64
+    val size_pct = if raw_sz < 10 {
+        10
+    } else if raw_sz > 38 {
+        38
+    } else {
+        raw_sz
+    }
+    val raw_stop = (p.stop_bps + 0.5) to i64
+    val stop_bps = if raw_stop < 25 {
+        25
+    } else if raw_stop > 350 {
+        350
+    } else {
+        raw_stop
+    }
+
+    val part1 = "bring std.crypto\n\nvar trades_count: i64 = 0\nvar wins_count: i64 = 0\n\n"
+        + "def parse_pair_part(raw: str, take_second: bool) -> i64 effect alloc, throw {\n"
+        + "    val sep = find(raw, \":\");\n"
+        + "    if is_none(sep) { return unwrap(parse_i64(raw)) };\n"
+        + "    val idx = unwrap(sep);\n"
+        + "    val part = if take_second { slice(raw, idx + 1, len(raw)) } else { slice(raw, 0, idx) };\n"
+        + "    unwrap(parse_i64(part))\n"
+        + "}\n\n"
+    val part2 = "def parse_int_field(raw: str, key: str, fallback: i64) -> i64 {\n"
+        + "    val pat = \"\\\"\" + key + \"\\\":\";\n"
+        + "    when find(raw, pat) {\n"
+        + "        some(pos) => {\n"
+        + "            var idx = pos + len(pat);\n"
+        + "            while idx < len(raw) && raw.index(idx) == 32 { idx = idx + 1 };\n"
+        + "            var neg = false;\n"
+        + "            if idx < len(raw) && raw.index(idx) == 45 { neg = true; idx = idx + 1 };\n"
+        + "            var acc = 0;\n"
+        + "            var seen = false;\n"
+        + "            while idx < len(raw) {\n"
+        + "                val b = raw.index(idx);\n"
+        + "                if b >= 48 && b <= 57 { acc = acc * 10 + (b - 48); seen = true; idx = idx + 1 } else { break }\n"
+        + "            };\n"
+        + "            if seen { if neg { -acc } else { acc } } else { fallback }\n"
+        + "        },\n"
+        + "        none => fallback,\n"
+        + "    }\n"
+        + "}\n\n"
+    val part3 = "def decide_trade(req: str) -> str effect alloc {\n"
+        + "    val dd = is_some(find(req, \"\\\"drawdown_breach\\\":true\")) || is_some(find(req, \"\\\"drawdown_breach\\\": true\"));\n"
+        + "    val no_cash = is_some(find(req, \"\\\"insufficient_cash\\\":true\")) || is_some(find(req, \"\\\"insufficient_cash\\\": true\"));\n"
+        + "    val max_pos = is_some(find(req, \"\\\"max_pos_exceeded\\\":true\")) || is_some(find(req, \"\\\"max_pos_exceeded\\\": true\"));\n"
+        + "    val has_pos = is_some(find(req, \"\\\"has_position\\\":true\")) || is_some(find(req, \"\\\"has_position\\\": true\"));\n"
+        + "    val raw_dir = parse_int_field(req, \"pos_dir\", 0);\n"
+        + "    val pos_dir = if raw_dir != 0 { raw_dir } else if has_pos { 1 } else { 0 };\n"
+        + "    val score = parse_int_field(req, \"score\", 0);\n"
+        + "    val action = if dd || no_cash || max_pos {\n"
+        + "        if pos_dir == -1 && dd { \"COVER\" } else if pos_dir == 1 && dd { \"SELL\" } else { \"HOLD\" }\n"
+        + "    } else if pos_dir == 1 && score <= "
+        + to_str(sell_thr)
+        + " {\n"
+        + "        \"SELL\"\n"
+        + "    } else if pos_dir == -1 && score >= "
+        + to_str(cov_thr)
+        + " {\n"
+        + "        \"COVER\"\n"
+        + "    } else if pos_dir == 0 && score >= "
+        + to_str(buy_thr)
+        + " {\n"
+        + "        trades_count = trades_count + 1;\n"
+        + "        \"BUY\"\n"
+        + "    } else if pos_dir == 0 && score <= "
+        + to_str(short_thr)
+        + " {\n"
+        + "        trades_count = trades_count + 1;\n"
+        + "        \"SHORT\"\n"
+        + "    } else {\n"
+        + "        \"HOLD\"\n"
+        + "    };\n"
+        + "    val tag = hmac_sha256_hex(\"day-trader-learned\", action + \":\" + to_str(score));\n"
+        + "    \"{\\\"action\\\":\\\"\" + action + \"\\\",\\\"size_pct\\\":"
+        + to_str(size_pct)
+        + ",\\\"stop_bps\\\":"
+        + to_str(stop_bps)
+        + ",\\\"hmac\\\":\\\"\" + tag + \"\\\",\\\"trades\\\":\" + to_str(trades_count) + \",\\\"wins\\\":\" + to_str(wins_count) + \",\\\"ver\\\":"
+        + to_str(ver)
+        + "}\"\n"
+        + "}\n\n"
+    val part4 = "def snapshot() -> str effect alloc { to_str(trades_count) + \":\" + to_str(wins_count) }\n"
+        + "def restore(raw: str) -> i64 effect alloc, throw { trades_count = parse_pair_part(raw, false); wins_count = parse_pair_part(raw, true); 0 }\n"
+        + "def test_program() -> i64 effect alloc, throw {\n"
+        + "    val blk = decide_trade(\"{\\\"score\\\":88,\\\"drawdown_breach\\\":true,\\\"has_position\\\":false,\\\"pos_dir\\\":0}\");\n"
+        + "    assert(is_some(find(blk, \"\\\"action\\\":\\\"HOLD\\\"\")));\n"
+        + "    val buy = decide_trade(\"{\\\"score\\\":72,\\\"drawdown_breach\\\":false,\\\"insufficient_cash\\\":false,\\\"max_pos_exceeded\\\":false,\\\"has_position\\\":false,\\\"pos_dir\\\":0}\");\n"
+        + "    assert(is_some(find(buy, \"\\\"action\\\":\\\"BUY\\\"\")));\n"
+        + "    0\n"
+        + "}\n"
+        + "def test_transaction_rollback() -> i64 effect alloc, transaction, throw {\n"
+        + "    val p: list<i64> = list(1); transaction_begin(); list_push(p, 2); transaction_rollback(); assert(list_len(p) == 1); 0\n"
+        + "}\n"
+
+    return part1 + part2 + part3 + part4
+}

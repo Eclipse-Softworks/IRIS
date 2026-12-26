@@ -1,0 +1,64 @@
+// Baseline defense edge packet + telemetry agent (v1).
+// Uses native HMAC-SHA256 attestation from std.crypto and preserves state via snapshot/restore.
+
+bring std.crypto
+
+var packets_seen: i64 = 0
+
+// Parallel lossless byte-frame inspection (XOR frame obfuscation/scrambling check)
+def inspect_frame(frame: list<i64>) -> list<i64> effect alloc {
+    val out: list<i64> = list();
+    var i = 0;
+    while i < len(frame) {
+        push(out, bxor(list_get(frame, i), 90));
+        i = i + 1
+    };
+    out
+}
+
+// Parallel batched floating-point telemetry anomaly scoring
+def score_telemetry(xs: list<f64>) -> list<f64> effect alloc {
+    val out: list<f64> = list();
+    var i = 0;
+    while i < len(xs) {
+        push(out, list_get(xs, i) * 1.5);
+        i = i + 1
+    };
+    out
+}
+
+// Stateful packet classifier + HMAC-SHA256 alert attestation (v1 misses CMD_INJECT)
+def classify_packet(req: str) -> str effect alloc {
+    packets_seen = packets_seen + 1;
+    val decision = if is_some(find(req, "SQLI")) { "BLOCK" } else { "ALLOW" };
+    val tag = hmac_sha256_hex("edge-attest-key-v1", decision + ":" + req);
+    "{\"decision\":\"" + decision + "\",\"hmac\":\"" + tag + "\",\"seen\":" + to_str(packets_seen) + ",\"ver\":1}"
+}
+
+def snapshot() -> str effect alloc {
+    to_str(packets_seen)
+}
+
+def restore(raw: str) -> i64 effect throw {
+    packets_seen = unwrap(parse_i64(raw));
+    0
+}
+
+def test_program() -> i64 effect alloc, throw {
+    val f = inspect_frame(list(0, 90));
+    assert(list_get(f, 0) == 90 && list_get(f, 1) == 0);
+    val s = score_telemetry(list(2.0, -4.0));
+    assert(list_get(s, 0) == 3.0 && list_get(s, 1) == -6.0);
+    val res = classify_packet("normal-ping");
+    assert(is_some(find(res, "\"decision\":\"ALLOW\"")));
+    0
+}
+
+def test_transaction_rollback() -> i64 effect alloc, transaction, throw {
+    val p: list<i64> = list(1);
+    transaction_begin();
+    list_push(p, 2);
+    transaction_rollback();
+    assert(list_len(p) == 1);
+    0
+}

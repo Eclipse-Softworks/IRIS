@@ -1,0 +1,398 @@
+// bench.iris -- measures the finder and the tracker against the truth.
+//
+//   iris run bench.iris                        all places, 67 s of pictures each
+//   iris run bench.iris -- --seconds 20        shorter
+//   iris run bench.iris -- --place busy        one of clean, webcam, soft, busy
+//   iris run bench.iris -- --seed 5            other noise and other walls
+//   iris run bench.iris -- --json out.json     the figures also as a file
+//
+// The pictures are drawn by scene.iris, so where each ball really is, is known.
+// The finder and the tracker get the pictures only. `iris run main.iris -- --bench 60`
+// measures the running window, and with `--camera 0` a real camera, for which
+// nobody knows the truth: there the times and the load are measured, not the hits.
+//
+// A px is one of the small picture, which is 192 wide: on a screen or camera
+// picture 1920 wide it is ten.
+
+bring std.os
+bring std.fs
+bring std.json
+bring std.math
+bring "scene.iris"
+bring "show.iris"
+bring "score.iris"
+bring "track.iris"
+bring std.telemetry
+bring "timing.iris"
+
+/// What the balls are filmed with, and in front of what.
+pub choice Place {
+    Clean,
+    Webcam,
+    Soft,
+    Busy,
+}
+
+pub def place_name(p: Place) -> str {
+    return when p {
+        Place.Clean => "clean picture, plain wall",
+        Place.Webcam => "webcam noise, plain wall",
+        Place.Soft => "webcam noise, blurred wall",
+        Place.Busy => "webcam noise, cluttered wall",
+    }
+}
+
+def place_key(p: Place) -> str {
+    return when p {
+        Place.Clean => "clean",
+        Place.Webcam => "webcam",
+        Place.Soft => "soft",
+        Place.Busy => "busy",
+    }
+}
+
+/// What came out of one run.
+pub record Outcome {
+    place: str = "",
+    seconds: f64 = 0.0,
+    pictures: i64 = 0,
+    // A: numbers of balls that were hidden for a while
+    hidden: i64 = 0,
+    hidden_kept: i64 = 0,
+    // B: numbers of balls that left the picture and came back
+    returns: i64 = 0,
+    returns_kept: i64 = 0,
+    swaps_in_sight: i64 = 0,
+    // C: how good the boxes are
+    precision: f64 = 0.0,
+    recall: f64 = 0.0,
+    mota: f64 = 0.0,
+    wrong_boxes: i64 = 0,
+    overlap: f64 = 0.0,
+    gap_px: f64 = 0.0,
+    drift_x_px: f64 = 0.0,
+    drift_y_px: f64 = 0.0,
+    drift_radius_px: f64 = 0.0,
+    jitter_px: f64 = 0.0,
+    jitter_before_tracking_px: f64 = 0.0,
+    // the tracks
+    first_label: str = "",
+    last_label: str = "",
+    numbers: i64 = 0,
+    completed: i64 = 0,
+    completed_fell: bool = false,
+    active_least: i64 = 0,
+    active_most: i64 = 0,
+    // D: the part of the latency that is spent here
+    find_ms: f64 = 0.0,
+    find_p95_ms: f64 = 0.0,
+    track_ms: f64 = 0.0,
+    track_p95_ms: f64 = 0.0,
+}
+
+def truth_of(room: &Room) -> list<Truth> effect alloc {
+    val out: list<Truth> = list()
+    for k in 0..len(room.things) {
+        val t = room.things[k]
+        if t.shape == Shape.Ball && t.x > -t.size && t.x < to_f64(GRID_W) + t.size {
+            list_push(
+                out,
+                Truth { key: t.key, x: t.x, y: t.y, r: t.size, open: open_part(room, k) },
+            );
+        }
+    }
+    return out
+}
+
+def room_for(place: Place, seed: i64) -> Room effect alloc {
+    var room = room_new()
+    room.noise = 1 + seed * 991
+    if place != Place.Clean {
+        room.eye = webcam_eye()
+    }
+    if place == Place.Soft {
+        room.wall = soft_wall(5 + seed, 0.14)
+    }
+    if place == Place.Busy {
+        room.wall = busy_wall(78 + seed)
+    }
+    return room
+}
+
+/// Shows the demonstration to the finder and the tracker, 30 pictures a second.
+pub def measure(place: Place, seconds: f64, seed: i64) -> Outcome effect ffi, alloc, throw {
+    val p = picture_new()
+    var room = room_for(place, seed)
+    var tr = tracker_from(199)
+    var raw = Score {}
+    var kept = Score {}
+    var find_ms = Meter { keep: 1000000 }
+    var track_ms = Meter { keep: 1000000 }
+    var out = Outcome { place: place_name(place), seconds: seconds, active_least: 1000 }
+    val pictures = (seconds * 30.0) to i64
+    for k in 0..pictures {
+        val t = to_f64(k) / 30.0
+        room = room_picture(show_room(room, t), &p)
+        val t0 = clock_ms()
+        val found = find_round_near(&p, Finder {}, &expected(&tr, t))
+        val t1 = clock_ms()
+        val before = tr.completed
+        tr = track_step(tr, &found, t)
+        val t2 = clock_ms()
+        meter_add(&mut find_ms, t1 - t0);
+        meter_add(&mut track_ms, t2 - t1);
+        out.completed_fell = out.completed_fell || tr.completed < before
+
+        val truth = truth_of(&room)
+        val finds: list<Mark> = list()
+        for f in found {
+            if is_clear(f) {
+                list_push(finds, Mark { x: f.x, y: f.y, r: f.r });
+            }
+        }
+        raw = score_step(raw, &truth, &finds)
+        val marks: list<Mark> = list()
+        for q in tr.tracks {
+            if q.id > 0 && is_steady(q) {
+                list_push(marks, Mark { id: q.id, x: track_x(q), y: track_y(q), r: q.r });
+            }
+        }
+        kept = score_step(kept, &truth, &marks)
+        // The first balls need a moment to come in.
+        if t > 1.5 {
+            out.active_least = min(out.active_least, active(&tr))
+            out.active_most = max(out.active_most, active(&tr))
+        }
+    }
+    val (dx, dy, dr) = drift(&kept)
+    out.pictures = pictures
+    out.hidden = kept.hidden
+    out.hidden_kept = kept.hidden_kept
+    out.returns = kept.returns
+    out.returns_kept = kept.returns_kept
+    out.swaps_in_sight = kept.swaps
+    out.precision = precision(&kept)
+    out.recall = recall(&kept)
+    out.mota = mota(&kept)
+    out.wrong_boxes = kept.wrong
+    out.overlap = mean_overlap(&kept)
+    out.gap_px = mean_gap(&kept)
+    out.drift_x_px = dx
+    out.drift_y_px = dy
+    out.drift_radius_px = dr
+    out.jitter_px = jitter(&kept)
+    out.jitter_before_tracking_px = jitter(&raw)
+    out.numbers = things_seen(&tr)
+    out.first_label = label(199)
+    out.last_label = label(198 + things_seen(&tr))
+    out.completed = tr.completed
+    out.find_ms = find_ms.mean
+    out.find_p95_ms = meter_percentile(&find_ms, 0.95)
+    out.track_ms = track_ms.mean
+    out.track_p95_ms = meter_percentile(&track_ms, 0.95)
+    return out
+}
+
+/// How much a ball that lies still seems to move, before and after tracking.
+pub def still_ball(place: Place, seed: i64) -> (f64, f64) effect ffi, alloc, throw {
+    val p = picture_new()
+    var room = room_for(place, seed)
+    val ball = Thing {
+        key: 1,
+        x: 60.0,
+        y: 60.0,
+        size: 10.0,
+        tint: Tint { r: 0.95, g: 0.5, b: 0.1 },
+    }
+    room.things = list(ball)
+    var tr = Tracker {}
+    var raw = Score {}
+    var kept = Score {}
+    for k in 0..300 {
+        val t = to_f64(k) / 30.0
+        room.time = t
+        room = room_picture(room, &p)
+        val found = find_round_near(&p, Finder {}, &expected(&tr, t))
+        tr = track_step(tr, &found, t)
+        val truth = list(Truth { key: 1, x: ball.x, y: ball.y, r: ball.size })
+        val finds: list<Mark> = list()
+        for f in found {
+            if is_clear(f) {
+                list_push(finds, Mark { x: f.x, y: f.y, r: f.r });
+            }
+        }
+        val marks: list<Mark> = list()
+        for q in tr.tracks {
+            if q.id > 0 {
+                list_push(marks, Mark { id: q.id, x: track_x(q), y: track_y(q), r: q.r });
+            }
+        }
+        // The first second is for settling.
+        if k >= 30 {
+            raw = score_step(raw, &truth, &finds)
+            kept = score_step(kept, &truth, &marks)
+        }
+    }
+    assert(kept.hits == 270 && kept.wrong == 0 && things_seen(&tr) == 1, to_str(kept.hits))
+    return (jitter(&raw), jitter(&kept))
+}
+
+def percent(part: f64) -> str effect alloc {
+    return rounded(part * 100.0, 1) + "%"
+}
+
+pub def outcome_text(o: &Outcome) -> str effect alloc {
+    return o.place
+        + ", "
+        + rounded(o.seconds, 0)
+        + " s, "
+        + to_str(o.pictures)
+        + " pictures"
+        + "\n  A  number kept while hidden       "
+        + to_str(o.hidden_kept)
+        + " of "
+        + to_str(o.hidden)
+        + "\n  B  number known after coming back "
+        + to_str(o.returns_kept)
+        + " of "
+        + to_str(o.returns)
+        + "\n     numbers changed in sight      "
+        + to_str(o.swaps_in_sight)
+        + "\n  C  boxes on a ball               "
+        + percent(o.precision)
+        + ", "
+        + to_str(o.wrong_boxes)
+        + " wrong"
+        + "\n     balls with a box              "
+        + percent(o.recall)
+        + "\n     tracking accuracy (MOTA)      "
+        + rounded(o.mota, 3)
+        + "\n     box overlap                   "
+        + rounded(o.overlap, 3)
+        + "\n     distance from the middle      "
+        + rounded(o.gap_px, 3)
+        + " px"
+        + "\n     drift across, down, radius    "
+        + rounded(o.drift_x_px, 3)
+        + ", "
+        + rounded(o.drift_y_px, 3)
+        + ", "
+        + rounded(o.drift_radius_px, 3)
+        + " px"
+        + "\n     shaking                       "
+        + rounded(o.jitter_px, 3)
+        + " px (before tracking "
+        + rounded(o.jitter_before_tracking_px, 3)
+        + ")"
+        + "\n  D  finding                       "
+        + rounded(o.find_ms, 2)
+        + " ms, 95% below "
+        + rounded(o.find_p95_ms, 2)
+        + "\n     tracking                      "
+        + rounded(o.track_ms, 3)
+        + " ms, 95% below "
+        + rounded(o.track_p95_ms, 3)
+        + "\n  numbers "
+        + o.first_label
+        + " to "
+        + o.last_label
+        + " ("
+        + to_str(o.numbers)
+        + "), completed "
+        + to_str(o.completed)
+        + ", active "
+        + to_str(o.active_least)
+        + " to "
+        + to_str(o.active_most)
+}
+
+def option_of(argv: &list<str>, name: &str) -> option<str> {
+    for i in 0..len(argv) - 1 {
+        if argv[i] == name {
+            return some(argv[i + 1].clone())
+        }
+    }
+    return none()
+}
+
+def main() -> i64 effect ffi, alloc, env, throw, io {
+    val argv = args()
+    val seconds = when option_of(&argv, "--seconds") {
+        some(s) => max(parse_f64(s) ?? SHOW_SECONDS, 3.0),
+        none => SHOW_SECONDS
+    }
+    val seed = when option_of(&argv, "--seed") {
+        some(s) => parse_i64(s) ?? 0,
+        none => 0
+    }
+    val only = option_of(&argv, "--place") ?? ""
+    val all: list<Outcome> = list()
+    for place in list(Place.Clean, Place.Webcam, Place.Soft, Place.Busy) {
+        if only != "" && only != place_key(place) {
+            continue
+        }
+        val o = measure(place, seconds, seed)
+        println(outcome_text(&o))
+        assert(o.pictures > 0 && !o.completed_fell)
+        list_push(all, o);
+        val (raw, kept) = still_ball(place, seed)
+        println(
+            "     a ball that lies still shakes "
+                + rounded(kept, 3)
+                + " px (before tracking "
+                + rounded(raw, 3)
+                + ")\n",
+        )
+    }
+    assert(len(all) > 0, "there is no place called " + only)
+    if let some(path) = option_of(&argv, "--json") {
+        assert(is_ok(write_text(path, json_stringify(all))), "cannot write " + path)
+    }
+    return 0
+}
+
+// ----- tests -----
+
+def whole_show(place: Place, seed: i64) -> Outcome effect ffi, alloc, throw {
+    return measure(place, SHOW_SECONDS, seed)
+}
+
+// What must hold in every place: one number for each of the twenty balls, two or
+// three at a time, and no number lost behind the pillar or outside the picture.
+def behaves(o: &Outcome) -> unit effect alloc {
+    val all = outcome_text(o)
+    assert(o.first_label == "OBJ-0199" && o.last_label == "OBJ-0218", all)
+    assert(o.active_least == 2 && o.active_most == 3, all)
+    assert(!o.completed_fell && o.completed >= 20, all)
+    assert(o.hidden >= 20 && o.hidden_kept == o.hidden, all)
+    assert(o.returns == 4 && o.returns_kept == 4, all)
+    assert(o.swaps_in_sight == 0 && o.wrong_boxes == 0, all)
+    // A bounce costs the filter a moment, so moving balls do not shake less than
+    // the finds do. A ball that lies still shakes less: see below.
+    assert(o.jitter_px < 0.15, all)
+}
+
+def test_the_demonstration() -> i64 effect ffi, alloc, throw {
+    val o = whole_show(Place.Clean, 0)
+    behaves(&o)
+    assert(
+        o.mota > 0.93 && o.overlap > 0.9 && o.gap_px < 0.4 && o.jitter_px < 0.1,
+        outcome_text(&o),
+    )
+    return 0
+}
+
+def test_a_webcam_and_a_cluttered_wall() -> i64 effect ffi, alloc, throw {
+    val o = whole_show(Place.Busy, 0)
+    behaves(&o)
+    assert(o.mota > 0.88 && o.overlap > 0.85 && o.gap_px < 0.6, outcome_text(&o))
+    return 0
+}
+
+def test_a_ball_that_lies_still() -> i64 effect ffi, alloc, throw {
+    for place in list(Place.Clean, Place.Busy) {
+        val (raw, kept) = still_ball(place, 0)
+        assert(kept < 0.05 && kept < raw * 0.7, to_str(kept) + " of " + to_str(raw))
+    }
+    return 0
+}

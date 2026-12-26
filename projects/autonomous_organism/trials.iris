@@ -1,0 +1,145 @@
+// Every controller lives the worlds of seeds 1 to 20, on which the world,
+// the reflex rules and the autopilot were tuned, and of seeds 21 to 40,
+// which were run only after tuning ended. Then the learner on the fresh
+// seeds with other forgetting factors. Prints the results and asserts the
+// numbers the README reports.
+
+bring "body.iris"
+
+/// How one controller did over a range of seeds.
+record Tally {
+    alive: i64 = 0,
+    ticks: i64 = 0,
+    comfortable: i64 = 0,
+    overrides: i64 = 0,
+    /// Deaths by era (in `era_index` order) and cause: heat, cold, wear.
+    deaths: list<i64> = list(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    /// Each seed's ticks lived.
+    lives: list<i64> = list(),
+}
+
+def cause_index(d: &Death) -> i64 {
+    when d {
+        Death.Overheated(_) => 0,
+        Death.Froze(_) => 1,
+        Death.WornOut(_) => 2,
+    }
+}
+
+def tally(controller: Controller, first: i64, setup: &Setup) -> Tally {
+    var t = Tally {}
+    for seed in first..first + 20 {
+        val l = life_run(life_new_setup(controller.clone(), seed, setup))
+        t.ticks = t.ticks + l.tick
+        t.comfortable = t.comfortable + l.comfortable
+        t.overrides = t.overrides + l.overrides
+        list_push(t.lives, l.tick)
+        when &l.death {
+            some(d) => {
+                val era = era_at(&l.spells, l.tick - 1)
+                val k = era_index(&era) * 3 + cause_index(d)
+                list_set(t.deaths, k, t.deaths[k] + 1)
+            },
+            none => {
+                t.alive = t.alive + 1
+            },
+        }
+    }
+    t
+}
+
+def mean_life(t: &Tally) -> i64 {
+    t.ticks / 20
+}
+
+def comfort(t: &Tally) -> str {
+    fixed(100.0 * to_f64(t.comfortable) / to_f64(t.ticks), 1)
+}
+
+/// "storm 14, heatwave 4" in era order, skipping eras with no deaths.
+def deaths_text(t: &Tally) -> str {
+    var out = ""
+    for e in 0..4 {
+        val n = t.deaths[e * 3] + t.deaths[e * 3 + 1] + t.deaths[e * 3 + 2]
+        if n > 0 {
+            val name = to_lower(era_name(&era_of(e)))
+            out = out + (if len(out) > 0 { ", " } else { "" }) + name + " " + to_str(n)
+        }
+    }
+    if len(out) == 0 { "none" } else { out }
+}
+
+def lives_text(t: &Tally) -> str {
+    var out = ""
+    for n in t.lives {
+        out = out + " " + to_str(n)
+    }
+    out
+}
+
+def report(label: &str, t: &Tally) -> str {
+    "  "
+        + label
+        + ": alive "
+        + to_str(t.alive)
+        + "/20, mean life "
+        + to_str(mean_life(t))
+        + " h, comfortable "
+        + comfort(t)
+        + "%, safety overrides "
+        + to_str(t.overrides)
+        + ", deaths: "
+        + deaths_text(t)
+}
+
+def main() -> i64 {
+    val runs: list<Tally> = list()
+    for first in list(1, 21) {
+        println(if first == 1 { "seeds 1-20 (tuned on):" } else { "seeds 21-40 (fresh):" })
+        for c in 0..3 {
+            val t = tally(controller_of(c), first, &Setup {})
+            println(report(&controller_name(&controller_of(c)), &t))
+            println("    lives:" + lives_text(&t))
+            list_push(runs, t)
+        }
+    }
+    // runs: learner, frozen, reflex on seeds 1-20, then on seeds 21-40.
+    val learner = runs[0]
+    val frozen = runs[1]
+    val reflex = runs[2]
+    assert(learner.alive == 20 && mean_life(&learner) == 2000 && comfort(&learner) == "39.9")
+    assert(frozen.alive == 4 && mean_life(&frozen) == 922)
+    assert(reflex.alive == 17 && mean_life(&reflex) == 1855 && comfort(&reflex) == "38.7")
+    val fresh_learner = runs[3]
+    val fresh_frozen = runs[4]
+    val fresh_reflex = runs[5]
+    assert(fresh_learner.alive == 20 && mean_life(&fresh_learner) == 2000)
+    assert(comfort(&fresh_learner) == "45.3")
+    assert(fresh_frozen.alive == 2 && mean_life(&fresh_frozen) == 872)
+    assert(deaths_text(&fresh_frozen) == "heatwave 4, storm 14")
+    assert(fresh_reflex.alive == 18 && mean_life(&fresh_reflex) == 1927)
+    assert(comfort(&fresh_reflex) == "42.3" && deaths_text(&fresh_reflex) == "storm 2")
+
+    println("learner on seeds 21-40, other forgetting factors:")
+    val ablation: list<i64> = list()
+    for f in list(1.0, 0.99, 0.9) {
+        val t = tally(Controller.Learner, 21, &Setup { forgetting: f })
+        println(report(&("forgetting " + fixed(f, 2)), &t))
+        list_push(ablation, t.alive)
+        list_push(ablation, mean_life(&t))
+    }
+    assert(ablation[0] == 19 && ablation[1] == 1937)
+    assert(ablation[2] == 20 && ablation[3] == 2000)
+    assert(ablation[4] == 18 && ablation[5] == 1933)
+
+    // The learner without its four safety rules.
+    println("learner without the safety rules:")
+    val tuned_free = tally(Controller.Learner, 1, &Setup { safety_rules: false })
+    println(report("seeds 1-20", &tuned_free))
+    val fresh_free = tally(Controller.Learner, 21, &Setup { safety_rules: false })
+    println(report("seeds 21-40", &fresh_free))
+    assert(tuned_free.alive == 14 && mean_life(&tuned_free) == 1750 && tuned_free.overrides == 0)
+    assert(fresh_free.alive == 18 && mean_life(&fresh_free) == 1910)
+    println("trials: fresh seeds, alive of 20: learner 20, reflex rules 18, frozen after era 1 2")
+    return 0
+}

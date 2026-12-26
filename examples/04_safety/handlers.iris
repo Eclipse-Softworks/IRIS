@@ -1,13 +1,38 @@
-extern
-def echo(value : str) -> str
+// An effect is declared like an extern; handle ... with decides what it does.
+// A plain handler answers the call and the block carries on. A handler that
+// takes resume(k) answers it with k(value) instead, and must end with that
+// call: k does not return the block's result, so `k(x) * 2` is an error.
+// Transform the handle expression's value instead.
+//   iris run examples/04_safety/handlers.iris
+
+extern def echo(value: str) -> str
+
+def shout(word: str) -> str {
+    return echo(word) + "!"
+}
+
 def main() -> i64 {
-    val intercepted = handle {
-        echo("hello")
+    println("A word to echo? [hello]")
+    val typed = read_line().trim()
+    val word = if typed.is_empty() { "hello" } else { typed }
+
+    // echo answers "handled"; shout still adds its "!".
+    val answered = handle {
+        shout(word.clone())
     } with {
         echo(value) => "handled",
-    };
+    }
 
-    assert(intercepted == "handled");
-    println("handlers: ok");
+    // k answers echo with the upper-cased word; shout carries on.
+    val resumed = handle {
+        shout(word.clone())
+    } with {
+        echo(value) -> resume(k) => k(value.to_upper()),
+    }
+    println(f"answered: {answered}; resumed: {resumed}")
+
+    assert(answered == "handled!")
+    assert(resumed == word.to_upper() + "!")
+    println("handlers: ok")
     return 0
 }

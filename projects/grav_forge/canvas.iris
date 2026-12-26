@@ -119,7 +119,7 @@ def paint_cosmos_backdrop(
     return b
 }
 
-def displaced_grid_point(world: WorldState, gx: f64, gy: f64) -> Vec2 {
+def displaced_grid_point(world: &WorldState, gx: f64, gy: f64) -> Vec2 {
     var px = gx
     var py = gy
     for i in 0..list_len(world.bodies) {
@@ -138,8 +138,8 @@ def displaced_grid_point(world: WorldState, gx: f64, gy: f64) -> Vec2 {
 
 def paint_grid_rows(
     buf: DrawBuffer,
-    pxs: list<f64>,
-    pys: list<f64>,
+    pxs: &list<f64>,
+    pys: &list<f64>,
     cols: i64,
     rows: i64,
 ) -> DrawBuffer effect ffi, alloc {
@@ -161,8 +161,8 @@ def paint_grid_rows(
 
 def paint_grid_cols(
     buf: DrawBuffer,
-    pxs: list<f64>,
-    pys: list<f64>,
+    pxs: &list<f64>,
+    pys: &list<f64>,
     cols: i64,
     rows: i64,
 ) -> DrawBuffer effect ffi, alloc {
@@ -185,7 +185,7 @@ def paint_grid_cols(
 def paint_spacetime_grid(
     buf: DrawBuffer,
     vp: UiRect,
-    world: WorldState,
+    world: &WorldState,
 ) -> DrawBuffer effect ffi, alloc {
     val cols = 10
     val rows = 6
@@ -208,8 +208,8 @@ def paint_spacetime_grid(
 def paint_norm_polyline(
     buf: DrawBuffer,
     vp: UiRect,
-    xs: list<f64>,
-    ys: list<f64>,
+    xs: &list<f64>,
+    ys: &list<f64>,
     stroke: UiColor,
 ) -> DrawBuffer effect ffi, alloc {
     val n = list_len(xs)
@@ -228,7 +228,7 @@ def paint_norm_polyline(
 def paint_ad_splines(
     buf: DrawBuffer,
     vp: UiRect,
-    solver: AdSolverState,
+    solver: &AdSolverState,
 ) -> DrawBuffer effect ffi, alloc {
     var b = paint_norm_polyline(buf, vp, solver.ghost_xs, solver.ghost_ys, rgba(148, 163, 184, 72))
     val main_col = if solver.best_miss < 0.045 {
@@ -248,10 +248,10 @@ def paint_ad_splines(
     return b
 }
 
-def paint_beacon_and_pad(buf: DrawBuffer, view: CanvasView) -> DrawBuffer effect ffi, alloc {
+def paint_beacon_and_pad(buf: DrawBuffer, view: &CanvasView) -> DrawBuffer effect ffi, alloc {
     val vp = view.vp
-    val w = view.world
-    val s = view.solver
+    val w = view.world.clone()
+    val s = view.solver.clone()
     val lx = to_px_x(vp, w.launch_x)
     val ly = to_px_y(vp, w.launch_y)
     var b = draw_cmd_circle(
@@ -324,8 +324,8 @@ def paint_beacon_and_pad(buf: DrawBuffer, view: CanvasView) -> DrawBuffer effect
 def paint_single_body(
     buf: DrawBuffer,
     vp: UiRect,
-    body: Body,
-    cfg: CanvasConfig,
+    body: &Body,
+    cfg: &CanvasConfig,
 ) -> DrawBuffer effect ffi, alloc {
     var b = buf
     if cfg.show_trails && list_len(body.trail_x) >= 2 {
@@ -422,8 +422,8 @@ def by_safe(v: f64) -> f64 {
     return v
 }
 
-def paint_drag_overlay(buf: DrawBuffer, view: CanvasView) -> DrawBuffer effect ffi, alloc {
-    val d = view.drag
+def paint_drag_overlay(buf: DrawBuffer, view: &CanvasView) -> DrawBuffer effect ffi, alloc {
+    val d = view.drag.clone()
     if !d.active {
         return buf
     }
@@ -486,7 +486,7 @@ def paint_drag_overlay(buf: DrawBuffer, view: CanvasView) -> DrawBuffer effect f
     return b
 }
 
-def paint_hud_pills(buf: DrawBuffer, view: CanvasView) -> DrawBuffer effect ffi, alloc {
+def paint_hud_pills(buf: DrawBuffer, view: &CanvasView) -> DrawBuffer effect ffi, alloc {
     val vp = view.vp
     val status_txt = if view.cfg.paused { "PAUSED" } else { "LIVE SYMPLECTIC" }
     val top_txt = scenario_label(view.world.scenario) + "  |  " + tool_label(view.cfg.tool)
@@ -567,7 +567,7 @@ def paint_hud_pills(buf: DrawBuffer, view: CanvasView) -> DrawBuffer effect ffi,
 }
 
 /// Paint the entire interactive GravForge cosmos viewport into `buf` cleanly.
-pub def paint_grav_canvas(buf: DrawBuffer, view: CanvasView) -> DrawBuffer effect ffi, alloc {
+pub def paint_grav_canvas(buf: DrawBuffer, view: &CanvasView) -> DrawBuffer effect ffi, alloc {
     val vp = view.vp
     if vp.w <= 8.0 || vp.h <= 8.0 {
         return buf
