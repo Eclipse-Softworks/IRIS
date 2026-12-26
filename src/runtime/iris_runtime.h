@@ -1374,4 +1374,7 @@ void iris_profile_register(const char* fn, const char* const* labels, int64_t* c
 void iris_overflow_abort(int32_t op, int64_t a, int64_t b);
 void iris_div_zero_abort(void);
 
+/* Programs built for `iris dap`: a source line begins. */
+void iris_debug_line(int64_t line, int64_t* slot);
+
 #endif /* IRIS_RUNTIME_H */

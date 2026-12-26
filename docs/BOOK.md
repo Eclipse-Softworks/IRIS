@@ -2808,7 +2808,7 @@ def main() -> i64 {
 
 ### 15.2 ROS 2 Robotics Integration
 
-`std.ros2` provides direct robotics primitives—geometry transforms (`Vector3`, `Quaternion`, `Pose`, `Transform`, `transform_point`, `transform_inverse`), QoS profiles (`qos_sensor_data`, `qos_control`), and live middleware bindings to **`rclcpp`**, **`rclcpp_action`**, **`rclcpp_lifecycle`**, and **`tf2_ros`** via a thin C-ABI bridge (`iris_ros2.dll` / `libiris_ros2.so`).
+`std.ros2` provides direct robotics primitives—geometry transforms (`Vector3`, `Quaternion`, `Pose`, `Transform`, `transform_point`, `transform_inverse`), QoS profiles (`qos_sensor_data`, `qos_control`), and live middleware bindings to **`rclcpp`**, **`rclcpp_action`**, **`rclcpp_lifecycle`**, and **`tf2_ros`** via a thin C-ABI bridge (`iris_ros2.dll` / `libiris_ros2.so`). `context_serve` takes in what arrives while the program calculates, several threads can take events, and QoS profiles can carry a deadline, a lifespan and liveliness ([details](ros2-build.md)).
 
 Offline geometry and QoS helpers work anywhere with zero ROS installation:
 
@@ -3050,7 +3050,7 @@ Every interactive control carries a stable string `key` and emits typed action e
 - **Text Entry**:
   - `ui_text_input(tree, key, text, placeholder, style)` — 5th parameter is `UiStyle`!
   - `ui_text_area(tree, key, text, placeholder, min_h)` — 5th parameter is `min_h: f64`!
-- **Telemetry & Visualization**: `ui_stat_card` (`StatSpec`), `ui_bar_chart` (`BarChartSpec`), `ui_line_chart` (`ChartSeries`), `ui_sparkline`, `ui_progress_bar`, `ui_progress_ring`, `ui_spinner`, `ui_avatar`, `ui_breadcrumb`, `ui_image` (`ImageSpec`), `ui_radar_scope`.
+- **Telemetry & Visualization**: `ui_stat_card` (`StatSpec`), `ui_bar_chart` (`BarChartSpec`), `ui_line_chart` (`ChartSeries`, with round values on both axes and an `x_label`), `ui_sparkline`, `ui_progress_bar`, `ui_progress_ring`, `ui_spinner`, `ui_avatar`, `ui_breadcrumb`, `ui_image` (`ImageSpec`), `ui_radar_scope`.
 - **Overlays & Transient Notifications**: `ui_modal(tree, key, title, open, action, children)`, `ui_drawer(...)`, and floating toast notifications via `ui_state_push_toast(...)`.
 
 ---
@@ -3343,7 +3343,7 @@ Remember: avoid tests that merely print output without asserting. Every test sho
 Measure compilation and execution timings objectively with **`iris bench`** and **`iris profile`**:
 
 - **`iris bench <file.iris> [-n ITERATIONS]`**: runs 3 warmup passes followed by `ITERATIONS` (default `10`) measured runs, reporting minimum, maximum, mean, median, and standard deviation of each phase: parsing the file and what it brings, compiling to IR, building the native program, and running it.
-- **`iris profile <file.iris>`**: runs the program in the interpreter and reports, for each function, its calls, its time with and without the functions it calls, and its instructions. `--svg FILE` writes a flame graph and `--folded FILE` the stacks for other viewers. The proportions can differ in native code, and threads that the program starts are not measured.
+- **`iris profile <file.iris>`**: runs the program in the interpreter and reports, for each function, its calls, its time with and without the functions it calls, and its instructions. `--svg FILE` writes a flame graph and `--folded FILE` the stacks for other viewers. Threads that the program starts are measured too: their times are added to the table, and the flame graph shows them under `[threads]`. The proportions can differ in native code.
 - **Native acceleration flags**: combine `--simd`, `--pgo-generate` + `--pgo-use FILE`, and (on release builds) `--release` UI host libraries after measuring baseline hotspots.
 
 To measure inside a running program, use `std.telemetry`. A meter keeps the mean, the extremes and the percentiles of a value, a rate counts how often something happens, and `process_usage` reads the processor time and memory of the program itself:
@@ -3398,7 +3398,7 @@ Keep codebases uniform and CI automation clean using IRIS's built-in developer t
 `iris dap` speaks the standard Debug Adapter Protocol (`vscode-iris` configures it automatically) in two complementary modes:
 
 1. **Trace-based interpreter DAP (`"native": false`, default)**: records deterministic execution traces supporting line/conditional/hit-count/logpoint breakpoints, expression watches, variable/local inspection, named `test_*` launches, and **time-travel debugging (`stepBack`, `reverseContinue`)**.
-2. **Native DWARF DAP (`"native": true` or `"attach"` with `processId`/`pid`/`target`)**: compile with **`iris build -g main.iris`** to emit DWARF debug metadata mapping machine instructions to IRIS source lines (`-O0`) across scalars, `str`, `record` structs, `choice` enums, fixed arrays, `option`, `result`, tuples, lists, and maps across brought modules. `iris dap` relays sessions to GNU GDB (`gdb -i dap`, tested with GDB 17.1 on Windows), `lldb-dap`, or `IRIS_NATIVE_DAP`, exposing `supportsStepBack` automatically whenever the underlying native debugger provides reverse execution (e.g., `rr`).
+2. **Native DWARF DAP (`"native": true` or `"attach"` with `processId`/`pid`/`target`)**: compile with **`iris build -g main.iris`** to emit DWARF debug metadata mapping machine instructions to IRIS source lines (`-O0`) across scalars, `str`, `record` structs, `choice` enums, fixed arrays, `option`, `result`, tuples, lists, and maps across brought modules. `iris dap` relays sessions to GNU GDB (`gdb -i dap`, tested with GDB 17.1 on Windows), `lldb-dap`, or `IRIS_NATIVE_DAP`, and offers `stepBack` and `reverseContinue` for a program that it has launched under GDB: it runs the program again up to the line before. What the program did outside itself is then done twice, and only its first thread can go back. An attached process can step back only if the debugger itself can (e.g. `rr`).
 
 #### Common Mistakes
 

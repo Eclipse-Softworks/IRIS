@@ -7458,8 +7458,13 @@ IrisVal *iris_atomic_add(IrisAtomic *a, IrisVal *delta) {
     replacement = iris_box_i32((int32_t)sum);
     result->tag = IRIS_TAG_I32;
     result->i32 = (int32_t)sum;
-  } else if (a->val &&
-             (a->val->tag == IRIS_TAG_F64 || a->val->tag == IRIS_TAG_F32)) {
+  } else if (a->val && a->val->tag == IRIS_TAG_F32) {
+    /* Rounded to an `f32` each time, as `+` does. */
+    float d = (float)(iris_unbox_f64(a->val) + iris_unbox_f64(delta));
+    replacement = iris_box_f32(d);
+    result->tag = IRIS_TAG_F32;
+    result->f32 = d;
+  } else if (a->val && a->val->tag == IRIS_TAG_F64) {
     double d = iris_unbox_f64(a->val) + iris_unbox_f64(delta);
     replacement = iris_box_f64(d);
     result->tag = IRIS_TAG_F64;
@@ -20044,3 +20049,162 @@ void iris_cuda_launch(const char *ptx, const char *kernel, const char *sig,
 }
 
 #include "iris_ext_runtime.h"
+
+/* ── Stepping backwards in a native program ───────────────────────────────
+ *
+ * A program built for `iris dap` calls iris_debug_line as each source line
+ * begins. That numbers the lines in the order they run, so the debugger
+ * can run the program again up to any of them (src/dap_native.rs). Only the
+ * first thread counts: the others do not run in the same order twice. */
+
+typedef struct {
+    int64_t tick; /* the number of the line's start; 0 when there is none */
+    int64_t line; /* its file and line, as file << 32 | line */
+} IrisDebugVisit;
+
+typedef struct {
+    uintptr_t at;      /* the address of the call's own slot */
+    int64_t serial;    /* which call it is; a later one can have the slot */
+    IrisDebugVisit last, before;
+} IrisDebugCall;
+
+typedef struct {
+    int64_t last, before; /* when the line was last begun, and the time before */
+} IrisDebugLine;
+
+static IRIS_THREAD_LOCAL int iris_debug_here; /* 1: the first thread, 2: another */
+static int64_t iris_debug_claimed;
+static int64_t iris_debug_now, iris_debug_serial, iris_debug_goal;
+static IrisDebugCall *iris_debug_calls;
+static size_t iris_debug_depth, iris_debug_room;
+static IrisDebugLine **iris_debug_files;
+static size_t *iris_debug_sizes, iris_debug_file_count;
+static int64_t iris_debug_found_line;
+
+/* What only the debugger calls; the linker would leave it out. */
+int64_t iris_debug_back(uint64_t sp, int64_t begun);
+int64_t iris_debug_last(int64_t line, int64_t begun);
+int64_t iris_debug_found(void);
+int64_t iris_debug_count(void);
+static void *const iris_debug_asks[] = {(void *)iris_debug_back, (void *)iris_debug_last,
+                                        (void *)iris_debug_found, (void *)iris_debug_count};
+static void *const *volatile iris_debug_asked;
+
+/* The debugger stops here, at the line it asked for. */
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+void iris_debug_stop(void) {
+#if !defined(_MSC_VER)
+    __asm__ volatile("");
+#endif
+}
+
+static void *iris_debug_grow(void *old, size_t from, size_t to, size_t size) {
+    char *more = (char *)realloc(old, to * size);
+    if (!more) abort();
+    memset(more + from * size, 0, (to - from) * size);
+    return more;
+}
+
+static IrisDebugLine *iris_debug_visits(int64_t line) {
+    size_t file = (size_t)(line >> 32), at = (size_t)(line & 0xffffffff);
+    if (file >= iris_debug_file_count) {
+        iris_debug_files = (IrisDebugLine **)iris_debug_grow(
+            iris_debug_files, iris_debug_file_count, file + 1, sizeof *iris_debug_files);
+        iris_debug_sizes = (size_t *)iris_debug_grow(
+            iris_debug_sizes, iris_debug_file_count, file + 1, sizeof *iris_debug_sizes);
+        iris_debug_file_count = file + 1;
+    }
+    if (at >= iris_debug_sizes[file]) {
+        size_t size = at + at / 2 + 64;
+        iris_debug_files[file] = (IrisDebugLine *)iris_debug_grow(
+            iris_debug_files[file], iris_debug_sizes[file], size, sizeof(IrisDebugLine));
+        iris_debug_sizes[file] = size;
+    }
+    return &iris_debug_files[file][at];
+}
+
+/* `slot` is a variable of the calling function, 0 when the call begins. */
+void iris_debug_line(int64_t line, int64_t *slot) {
+    if (iris_debug_here != 1) {
+        if (iris_debug_here == 2) return;
+        if (iris_atom_add_i64(&iris_debug_claimed, 1) != 0) {
+            iris_debug_here = 2;
+            return;
+        }
+        iris_debug_here = 1;
+        iris_debug_asked = iris_debug_asks;
+        const char *goal = getenv("IRIS_DEBUG_STOP_AT");
+        iris_debug_goal = goal ? strtoll(goal, NULL, 10) : 0;
+    }
+    /* The stack grows down: calls below this one have returned. */
+    uintptr_t at = (uintptr_t)slot;
+    while (iris_debug_depth > 0) {
+        IrisDebugCall *top = &iris_debug_calls[iris_debug_depth - 1];
+        if (top->at > at || (top->at == at && top->serial == *slot)) break;
+        iris_debug_depth--;
+    }
+    IrisDebugCall *call;
+    if (*slot == 0) {
+        if (iris_debug_depth == iris_debug_room) {
+            size_t room = iris_debug_room * 2 + 64;
+            iris_debug_calls = (IrisDebugCall *)iris_debug_grow(
+                iris_debug_calls, iris_debug_room, room, sizeof *iris_debug_calls);
+            iris_debug_room = room;
+        }
+        *slot = ++iris_debug_serial;
+        call = &iris_debug_calls[iris_debug_depth++];
+        memset(call, 0, sizeof *call);
+        call->at = at;
+        call->serial = *slot;
+    } else {
+        /* Not there after its thread has changed stacks: then it has no past. */
+        if (iris_debug_depth == 0) return;
+        call = &iris_debug_calls[iris_debug_depth - 1];
+        if (call->serial != *slot) return;
+        /* The line goes on, after a call or in another branch of it. */
+        if (call->last.line == line) return;
+    }
+    IrisDebugLine *visits = iris_debug_visits(line);
+    visits->before = visits->last;
+    visits->last = ++iris_debug_now;
+    call->before = call->last;
+    call->last.tick = iris_debug_now;
+    call->last.line = line;
+    if (iris_debug_now == iris_debug_goal) iris_debug_stop();
+}
+
+/* The number of the line begun before the one the program is stopped at, in
+ * the call whose stack ends at `sp` or in one that led to it; 0 when it is the
+ * first. `begun` says that the present line has been counted already, as it is
+ * after iris_debug_stop. -1: the thread that asks is not the first. */
+int64_t iris_debug_back(uint64_t sp, int64_t begun) {
+    iris_debug_found_line = 0;
+    if (iris_debug_here != 1) return -1;
+    for (size_t i = iris_debug_depth; i-- > 0;) {
+        IrisDebugCall *call = &iris_debug_calls[i];
+        if (call->at < sp) continue;
+        IrisDebugVisit visit = begun ? call->before : call->last;
+        begun = 0;
+        if (visit.tick == 0) continue;
+        iris_debug_found_line = visit.line;
+        return visit.tick;
+    }
+    return 0;
+}
+
+/* When `line` was last begun, before the present one; 0: never. */
+int64_t iris_debug_last(int64_t line, int64_t begun) {
+    if (iris_debug_here != 1) return -1;
+    size_t file = (size_t)(line >> 32), at = (size_t)(line & 0xffffffff);
+    if (file >= iris_debug_file_count || at >= iris_debug_sizes[file]) return 0;
+    IrisDebugLine *visits = &iris_debug_files[file][at];
+    return begun && visits->last == iris_debug_now ? visits->before : visits->last;
+}
+
+/* The line that iris_debug_back found, and how many have begun. */
+int64_t iris_debug_found(void) { return iris_debug_found_line; }
+int64_t iris_debug_count(void) { return iris_debug_now; }

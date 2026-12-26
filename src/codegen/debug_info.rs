@@ -1170,8 +1170,39 @@ impl Emitter<'_> {
     }
 }
 
+/// The variable that tells the calls of a function apart for `iris_debug_line`.
+const CALL_SLOT: &str = "%.iris.debug.call";
+
+/// Which instructions begin a source line, for `iris_debug_line`.
+#[derive(Default)]
+struct LineStarts {
+    /// The line begun last in this block.
+    begun: Option<(usize, u32)>,
+    /// The block has a position of its own so far, not one left from the block
+    /// written before it.
+    placed: bool,
+    /// Nothing may come between a `musttail` call and its `ret`.
+    after_tail_call: bool,
+}
+
+impl LineStarts {
+    /// Whether the line of `position` begins with the instruction `code`.
+    fn at(&mut self, position: Option<Position>, code: &str) -> Option<(usize, u32)> {
+        let after_tail_call =
+            std::mem::replace(&mut self.after_tail_call, code.contains("musttail call"));
+        let (file, line, _) = position.filter(|_| self.placed && !after_tail_call)?;
+        if self.begun == Some((file, line)) || code.contains(" = phi ") {
+            return None;
+        }
+        self.begun = Some((file, line));
+        self.begun
+    }
+}
+
 /// Per-function state while rewriting its body.
 struct FunctionScope {
+    /// Set when the function tells the runtime where its lines begin.
+    lines: Option<LineStarts>,
     sp: u32,
     file: usize,
     entry: Position,
@@ -1196,8 +1227,14 @@ struct FunctionScope {
 }
 
 /// Rewrite `ir` (emitted with location markers) to carry DWARF metadata,
-/// resolving byte offsets through `map`.
-pub(crate) fn attach_debug_info(ir: &str, module: &IrModule, map: &SourceMap) -> String {
+/// resolving byte offsets through `map`. With `count_lines` the program calls
+/// `iris_debug_line` as each line begins, which stepping backwards needs.
+pub(crate) fn attach_debug_info(
+    ir: &str,
+    module: &IrModule,
+    map: &SourceMap,
+    count_lines: bool,
+) -> String {
     let mut md = Metadata {
         next: FIRST_ID,
         nodes: Vec::new(),
@@ -1251,8 +1288,14 @@ pub(crate) fn attach_debug_info(ir: &str, module: &IrModule, map: &SourceMap) ->
                 .map(|(name, _)| name.trim_matches('"'))
                 .unwrap_or("?");
             let function = source_function(module, &functions, llvm_name);
-            let new_scope = open_function(&mut emitter, line, llvm_name, function, &mut out);
+            let mut new_scope = open_function(&mut emitter, line, llvm_name, function, &mut out);
             uses_dbg_declare |= !new_scope.entry_decls.is_empty();
+            if count_lines && function.is_some() {
+                new_scope.lines = Some(LineStarts::default());
+                let decls = &mut new_scope.entry_decls;
+                decls.push(format!("  {CALL_SLOT} = alloca i64"));
+                decls.push(format!("  store i64 0, ptr {CALL_SLOT}"));
+            }
             scope = Some(new_scope);
             continue;
         }
@@ -1281,6 +1324,9 @@ pub(crate) fn attach_debug_info(ir: &str, module: &IrModule, map: &SourceMap) ->
                 .and_then(|byte| emitter.resolver.resolve(byte))
             {
                 function.current = Some(position);
+                if let Some(lines) = &mut function.lines {
+                    lines.placed = true;
+                }
             }
             continue;
         }
@@ -1294,6 +1340,9 @@ pub(crate) fn attach_debug_info(ir: &str, module: &IrModule, map: &SourceMap) ->
 
         // Labels, blank lines and comments carry no location.
         if !line.starts_with(' ') || trimmed.is_empty() || trimmed.starts_with(';') {
+            if let Some(lines) = function.lines.as_mut().filter(|_| line.contains(':')) {
+                *lines = LineStarts::default();
+            }
             let target = if function.seen_first_instr {
                 &mut function.body
             } else {
@@ -1312,6 +1361,18 @@ pub(crate) fn attach_debug_info(ir: &str, module: &IrModule, map: &SourceMap) ->
 
         let position = function.current.unwrap_or(function.entry);
         let loc = emitter.location(function.sp, function.file, position);
+        let begins = function.lines.as_mut();
+        if let Some((file, at)) = begins.and_then(|lines| lines.at(function.current, trimmed)) {
+            // The standard library's lines are not shown.
+            let path = &map.files()[file].path;
+            if !path.to_string_lossy().starts_with('<') {
+                let _ = writeln!(
+                    function.body,
+                    "  call void @iris_debug_line(i64 {}, ptr {CALL_SLOT}), !dbg !{loc}",
+                    (file as i64) << 32 | i64::from(at)
+                );
+            }
+        }
         // Insert before any trailing comment, never inside it.
         let (code, comment) = match line.find("  ;") {
             Some(at) => line.split_at(at),
@@ -1330,6 +1391,9 @@ pub(crate) fn attach_debug_info(ir: &str, module: &IrModule, map: &SourceMap) ->
 
     if uses_dbg_declare {
         out.push_str("\ndeclare void @llvm.dbg.declare(metadata, metadata, metadata)\n");
+    }
+    if count_lines {
+        out.push_str("\ndeclare void @iris_debug_line(i64, ptr)\n");
     }
     let version = emitter
         .md
@@ -1430,6 +1494,7 @@ fn open_function(
         .map(str::to_owned)
         .collect();
     FunctionScope {
+        lines: None,
         sp,
         file,
         entry,
@@ -1551,7 +1616,7 @@ mod tests {
             "define i64 @{}inspect(ptr {xs_param}) {{\nentry:\n;@iris.loc 40\n  %v0 = bitcast ptr {xs_param} to ptr\n;@iris.var ys\tptr\tptr\t%v0\n  ret i64 0\n}}\n",
             crate::codegen::llvm_ir::USER_SYMBOL_PREFIX,
         );
-        let annotated = attach_debug_info(&ir, &module, &map);
+        let annotated = attach_debug_info(&ir, &module, &map, false);
         assert!(
             annotated.contains("!DIDerivedType(tag: DW_TAG_pointer_type, name: \"ptr\""),
             "expected ptr DIDerivedType in:\n{annotated}"
@@ -1720,7 +1785,7 @@ mod tests {
             crate::codegen::llvm_ir::param_ref("n"),
             crate::codegen::llvm_ir::param_ref("s"),
         );
-        let annotated = attach_debug_info(&ir, &module, &map);
+        let annotated = attach_debug_info(&ir, &module, &map, false);
         for needle in [
             "!DICompositeType(tag: DW_TAG_structure_type, name: \"Point\"",
             "!DIDerivedType(tag: DW_TAG_member, name: \"x\"",
