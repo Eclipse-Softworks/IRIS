@@ -14,10 +14,10 @@ def mean_ms(output):
     rows = [line.split() for line in text.splitlines() if line.split()[:1] == ["Total"]]
     if len(rows) != 1 or len(rows[0]) != 6:
         raise ValueError("expected one Total row with five timing columns")
-    match = re.fullmatch(r"(\d+(?:\.\d+)?)(s|ms|\u00b5s)", rows[0][2])
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)(s|ms|us|\u00b5s)", rows[0][2])
     if not match:
         raise ValueError(f"invalid mean {rows[0][2]}")
-    value = float(match[1]) * {"s": 1000, "ms": 1, "\u00b5s": 0.001}[match[2]]
+    value = float(match[1]) * {"s": 1000, "ms": 1, "us": 0.001, "\u00b5s": 0.001}[match[2]]
     if not math.isfinite(value) or value <= 0:
         raise ValueError(f"invalid mean {rows[0][2]}")
     return value

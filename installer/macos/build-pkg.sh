@@ -10,7 +10,7 @@
 # ──────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
-VERSION="1.1.0-rc3"
+VERSION="1.1.0-rc6"
 ARCH="$(uname -m)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -60,10 +60,13 @@ if [[ ! -f "$IRIS_BIN" ]]; then
 else
     echo "[1/6] Using existing release binary."
 fi
-UI_HOST_LIB="$ROOT/target/release/libiris_ui_host.dylib"
-if [[ ! -f "$UI_HOST_LIB" ]]; then
-    (cd "$ROOT" && cargo build --release -p iris_ui_host) || true
-fi
+# Libraries that IRIS programs load when they need them.
+HELPERS=(ui_host net_tls evolve_host)
+for helper in "${HELPERS[@]}"; do
+    if [[ ! -f "$ROOT/target/release/libiris_$helper.dylib" ]]; then
+        (cd "$ROOT" && cargo build --release -p "iris_$helper") || true
+    fi
+done
 
 # ── Stage files ───────────────────────────────────────────────────────────
 echo "[2/6] Staging files..."
@@ -77,14 +80,19 @@ fi
 # Strip quarantine
 xattr -cr "$STAGE_DIR/usr/local/bin/iris" 2>/dev/null || true
 
-if [[ -f "$UI_HOST_LIB" ]]; then
-    cp "$UI_HOST_LIB" "$STAGE_DIR/usr/local/lib/libiris_ui_host.dylib"
-    chmod 755 "$STAGE_DIR/usr/local/lib/libiris_ui_host.dylib"
-    cp "$UI_HOST_LIB" "$STAGE_DIR/usr/local/share/iris/libiris_ui_host.dylib"
-    chmod 755 "$STAGE_DIR/usr/local/share/iris/libiris_ui_host.dylib"
-    xattr -cr "$STAGE_DIR/usr/local/lib/libiris_ui_host.dylib" "$STAGE_DIR/usr/local/share/iris/libiris_ui_host.dylib" 2>/dev/null || true
-    echo "  Bundled libiris_ui_host.dylib"
-fi
+for helper in "${HELPERS[@]}"; do
+    lib="libiris_$helper.dylib"
+    if [[ ! -f "$ROOT/target/release/$lib" ]]; then
+        echo "  Warning: $lib was not built, so the package leaves it out" >&2
+        continue
+    fi
+    for dest in "$STAGE_DIR/usr/local/lib/$lib" "$STAGE_DIR/usr/local/share/iris/$lib"; do
+        cp "$ROOT/target/release/$lib" "$dest"
+        chmod 755 "$dest"
+        xattr -cr "$dest" 2>/dev/null || true
+    done
+    echo "  Bundled $lib"
+done
 
 # Examples
 cp -R "$ROOT/examples/"* "$STAGE_DIR/usr/local/share/iris/examples/" 2>/dev/null || true

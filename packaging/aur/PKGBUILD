@@ -1,7 +1,7 @@
 # Maintainer: Eclipse Softworks <dev@eclipsesoftworks.io>
 pkgname=iris-bin
-pkgver=1.1.0_rc3
-_tagver=1.1.0-rc3
+pkgver=1.1.0_rc6
+_tagver=1.1.0-rc6
 pkgrel=1
 pkgdesc="IRIS programming language compiler, bundled LLVM toolchain, LSP, DAP, and REPL"
 arch=('x86_64' 'aarch64')
@@ -18,9 +18,12 @@ sha256sums_aarch64=('00000000000000000000000000000000000000000000000000000000000
 
 package() {
   install -Dm755 "${srcdir}/bin/iris" "${pkgdir}/usr/bin/iris"
-  if [[ -f "${srcdir}/bin/libiris_ui_host.so" ]]; then
-    install -Dm755 "${srcdir}/bin/libiris_ui_host.so" "${pkgdir}/usr/share/iris/libiris_ui_host.so"
-  fi
+  local lib
+  for lib in libiris_ui_host.so libiris_net_tls.so libiris_evolve_host.so; do
+    if [[ -f "${srcdir}/bin/$lib" ]]; then
+      install -Dm755 "${srcdir}/bin/$lib" "${pkgdir}/usr/share/iris/$lib"
+    fi
+  done
   if [[ -d "${srcdir}/toolchain" ]]; then
     mkdir -p "${pkgdir}/usr/share/iris/toolchain"
     cp -a "${srcdir}/toolchain/." "${pkgdir}/usr/share/iris/toolchain/"

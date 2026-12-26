@@ -3,53 +3,34 @@
 import argparse
 import json
 import os
-import re
+import math
 import subprocess
 import sys
 import statistics
 from pathlib import Path
 
-ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+# Use the same Total row, ANSI handling and units as the CI comparison.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".github" / "scripts"))
+from collect_benchmarks import mean_ms
 
-def run_cmd(cmd, timeout=600):
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
-    return p.returncode, p.stdout
 
 def bench_once(iris, benchfile):
-    cmd = [str(iris), 'bench', benchfile]
-    rc, out = run_cmd(cmd, timeout=600)
-    # Save raw output for debugging
+    run = subprocess.run(
+        [str(iris), "bench", benchfile], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL, encoding="utf-8", timeout=600,
+    )
     try:
-        Path('target_verify').mkdir(parents=True, exist_ok=True)
-        logf = Path('target_verify') / (Path(benchfile).stem + '.bench.log')
-        logf.write_text(out)
-    except Exception:
-        pass
+        log = Path("target_verify") / (Path(benchfile).stem + ".bench.log")
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(run.stdout, encoding="utf-8")
+    except OSError as exc:
+        print(f"Could not save benchmark log: {exc}", file=sys.stderr)
+    try:
+        return run.returncode, mean_ms(run.stdout)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return run.returncode, None
 
-    def to_ms(value: str) -> float | None:
-        match = re.fullmatch(r'([-+]?[0-9]*\.?[0-9]+)\s*(µs|us|ms|s)', value)
-        if not match:
-            return None
-        amount = float(match.group(1))
-        unit = match.group(2)
-        if unit in ('µs', 'us'):
-            return amount / 1000.0
-        if unit == 'ms':
-            return amount
-        return amount * 1000.0
-
-    lines = ANSI_RE.sub('', out).strip().splitlines()
-    for line in lines:
-        cleaned = line.strip()
-        if not cleaned.startswith('Total'):
-            continue
-        parts = cleaned.split()
-        if len(parts) < 3:
-            continue
-        ms = to_ms(parts[2])
-        if ms is not None:
-            return rc, ms
-    return rc, None
 
 def main():
     p = argparse.ArgumentParser()
@@ -61,7 +42,9 @@ def main():
     p.add_argument('--allow-record', action='store_true', help='allow recording a missing baseline')
     args = p.parse_args()
 
-    iris = Path(args.iris)
+    if args.runs < 1 or not math.isfinite(args.threshold_pct) or args.threshold_pct < 0:
+        p.error("runs must be positive and threshold must be finite and nonnegative")
+    iris = Path(args.iris).resolve()
     if not iris.exists():
         print(f"iris binary not found at {iris}")
         sys.exit(2)
@@ -97,6 +80,8 @@ def main():
             sys.exit(2)
 
     baseline = baselines[key]
+    if type(baseline) not in (int, float) or not math.isfinite(baseline) or baseline <= 0:
+        p.error(f"invalid baseline for {key}")
     # regression means median slower (larger) than baseline
     pct = (median - baseline) / baseline * 100.0
     print(f"baseline={baseline} median={median} change={pct:.2f}%")

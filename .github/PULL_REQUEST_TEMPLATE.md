@@ -6,11 +6,17 @@ Brief description of the changes in this PR.
 
 Closes #(issue number)
 
+## RC6 feature freeze
+
+See [final stabilization](../docs/STABILITY.md#final-stabilization). Defer new language features.
+
+- [ ] This change preserves the RC6 language surface or documents a required correctness correction and migration.
+- [ ] I ran the applicable regression checks and recorded their results below.
+
 ## Type of Change
 
 - [ ] Bug fix (non-breaking change that fixes an issue)
-- [ ] New feature (non-breaking change that adds functionality)
-- [ ] Breaking change (fix or feature that would cause existing functionality to change)
+- [ ] Required compatibility correction with migration notes
 - [ ] Documentation update
 - [ ] Refactoring (no functional changes)
 - [ ] Test improvement

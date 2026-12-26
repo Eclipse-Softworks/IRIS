@@ -1,5 +1,5 @@
 def main() -> i64 {
-    val xs = [5, 3, 1, 4, 2];
+    val xs: list<i64> = [5, 3, 1, 4, 2];
     list_sort(xs);
     val _first = list_get(xs, 0);
     val _last = list_get(xs, 4);

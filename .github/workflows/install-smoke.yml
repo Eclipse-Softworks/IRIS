@@ -15,6 +15,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Check Bash installer downloads offline
+        run: bash installer/tests/download.sh
+
       - name: Validate manifests & repository scripts
         run: |
           python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --quiet pyyaml
@@ -100,12 +103,16 @@ jobs:
           IRIS_MSYS2_INCLUDE="$PWD/bundle-stage/toolchain/ucrt64/include" \
           IRIS_GENERATE_PREBUILT=1 \
             cargo build --locked --release --bin iris
-          cargo build --locked --release -p iris_ui_host
+          cargo build --locked --release -p iris_ui_host -p iris_net_tls -p iris_evolve_host
 
           cp target/release/iris.exe bundle-stage/bin/
-          cp target/release/iris_ui_host.dll bundle-stage/bin/
+          cp target/release/iris_{ui_host,net_tls,evolve_host}.dll bundle-stage/bin/
           cp installer/install.ps1 bundle-stage/
           cp LLVM_VERSION bundle-stage/
+
+      - name: Check PowerShell installer downloads offline
+        shell: pwsh
+        run: ./installer/tests/download.ps1
 
       - name: Install into clean prefix and verify with stripped PATH
         shell: pwsh
@@ -198,10 +205,10 @@ jobs:
 
           export IRIS_CLANG="$PWD/bundle-stage/toolchain/llvm/bin/clang"
           IRIS_GENERATE_PREBUILT=1 cargo build --locked --release --bin iris
-          cargo build --locked --release -p iris_ui_host
+          cargo build --locked --release -p iris_ui_host -p iris_net_tls -p iris_evolve_host
 
           cp target/release/iris bundle-stage/bin/
-          cp target/release/libiris_ui_host.so bundle-stage/bin/
+          cp target/release/libiris_{ui_host,net_tls,evolve_host}.so bundle-stage/bin/
           cp installer/install.sh bundle-stage/
           cp LLVM_VERSION bundle-stage/
 
@@ -299,10 +306,10 @@ jobs:
           export IRIS_CLANG="$PWD/bundle-stage/toolchain/llvm/bin/clang"
           export DYLD_FALLBACK_LIBRARY_PATH="$PWD/bundle-stage/toolchain/llvm/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}"
           IRIS_GENERATE_PREBUILT=1 cargo build --locked --release --bin iris
-          cargo build --locked --release -p iris_ui_host
+          cargo build --locked --release -p iris_ui_host -p iris_net_tls -p iris_evolve_host
 
           cp target/release/iris bundle-stage/bin/
-          cp target/release/libiris_ui_host.dylib bundle-stage/bin/
+          cp target/release/libiris_{ui_host,net_tls,evolve_host}.dylib bundle-stage/bin/
           cp installer/install.sh bundle-stage/
           cp LLVM_VERSION bundle-stage/
 

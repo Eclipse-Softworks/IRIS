@@ -61,6 +61,12 @@ def simulate_epidemic(intervention_day: i64, beta_reduction_pct: i64) -> i64 {
         day = day + 1;
     }
 
+    // The model moves people between compartments and loses none: the six
+    // add up to the population (to rounding), and none goes negative.
+    assert(abs(s + e + i + h + r + d - total_pop) < 0.000001, "population not conserved")
+    assert(s >= 0.0 && e >= 0.0 && i >= 0.0 && h >= 0.0 && r >= 0.0 && d >= 0.0)
+    assert(peak_icu >= h)
+
     // Return total lives lost as integer
     d to i64
 }
@@ -84,6 +90,13 @@ def main() -> i64 {
     val deaths_early = simulate_epidemic(25, 45);
     val saved_early = deaths_uncontrolled - deaths_early;
     println(f"[Scenario C: Early Action ] Total Fatalities: {deaths_early} | Lives Saved: {saved_early}");
+
+    // The same model in Python (operation for operation, IEEE doubles)
+    // gives these counts.
+    assert(deaths_uncontrolled == 29757)
+    assert(deaths_late == 29749)
+    assert(deaths_early == 27029)
+    assert(deaths_early < deaths_late && deaths_late < deaths_uncontrolled)
 
     println("-----------------------------------------------------------------");
     println(f" CONCLUSION: Early intervention prevented {saved_early} human deaths.");

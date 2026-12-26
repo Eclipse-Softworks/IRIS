@@ -10,7 +10,7 @@
 # ──────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
-VERSION="1.1.0-rc3"
+VERSION="1.1.0-rc6"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
@@ -44,10 +44,13 @@ if [[ ! -f "$IRIS_BIN" ]]; then
 else
     echo "[1/5] Using existing release binary."
 fi
-UI_HOST_LIB="$ROOT/target/release/libiris_ui_host.so"
-if [[ ! -f "$UI_HOST_LIB" ]]; then
-    (cd "$ROOT" && cargo build --release -p iris_ui_host)
-fi
+# Libraries that IRIS programs load when they need them.
+HELPERS=(ui_host net_tls evolve_host)
+for helper in "${HELPERS[@]}"; do
+    if [[ ! -f "$ROOT/target/release/libiris_$helper.so" ]]; then
+        (cd "$ROOT" && cargo build --release -p "iris_$helper")
+    fi
+done
 
 # ── Stage files ───────────────────────────────────────────────────────────
 echo "[2/5] Staging files..."
@@ -55,11 +58,12 @@ echo "[2/5] Staging files..."
 cp "$IRIS_BIN" "$APPDIR/usr/bin/iris"
 chmod 755 "$APPDIR/usr/bin/iris"
 strip "$APPDIR/usr/bin/iris" 2>/dev/null || true
-if [[ -f "$UI_HOST_LIB" ]]; then
-    cp "$UI_HOST_LIB" "$APPDIR/usr/lib/libiris_ui_host.so"
-    chmod 755 "$APPDIR/usr/lib/libiris_ui_host.so"
-    strip --strip-unneeded "$APPDIR/usr/lib/libiris_ui_host.so" 2>/dev/null || true
-fi
+for helper in "${HELPERS[@]}"; do
+    lib="libiris_$helper.so"
+    cp "$ROOT/target/release/$lib" "$APPDIR/usr/lib/$lib"
+    chmod 755 "$APPDIR/usr/lib/$lib"
+    strip --strip-unneeded "$APPDIR/usr/lib/$lib" 2>/dev/null || true
+done
 
 cp -r "$ROOT/stdlib/"* "$APPDIR/usr/share/iris/stdlib/" 2>/dev/null || true
 cp -r "$ROOT/examples/"* "$APPDIR/usr/share/iris/examples/" 2>/dev/null || true

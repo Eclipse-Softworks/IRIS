@@ -11,7 +11,7 @@
 #[cfg(fuzzing)]
 use libfuzzer_sys::fuzz_target;
 
-fn run(data: &[u8]) {
+pub(crate) fn run(data: &[u8]) {
     if let Ok(src) = std::str::from_utf8(data) {
         let (ast, errors) = iris::compile_with_recovery(src);
         // Only attempt lowering if parsing produced at least one function

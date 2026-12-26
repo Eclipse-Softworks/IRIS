@@ -11,7 +11,7 @@
 #[cfg(fuzzing)]
 use libfuzzer_sys::fuzz_target;
 
-fn run(data: &[u8]) {
+pub(crate) fn run(data: &[u8]) {
     if let Ok(src) = std::str::from_utf8(data) {
         let mut lexer = iris::parser::lexer::Lexer::new(src);
         if let Ok(tokens) = lexer.tokenize() {

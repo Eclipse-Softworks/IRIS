@@ -12,28 +12,13 @@
 #[cfg(fuzzing)]
 use libfuzzer_sys::fuzz_target;
 
-fn run(data: &[u8]) {
-    if let Ok(src) = std::str::from_utf8(data) {
-        // compile_with_recovery: lex + parse (never panics)
-        let (ast, _parse_errors) = iris::compile_with_recovery(src);
-
-        // lowering: may fail with LowerError — must not panic
-        let lower_result = iris::lower::lower(&ast, "fuzz");
-        if let Ok(mut module) = lower_result {
-            // Run the standard pass pipeline
-            use iris::pass::{ConstFoldPass, CsePass, DcePass, OpExpandPass, Pass};
-            use iris::pass::type_infer::TypeInferPass;
-            use iris::pass::validate::ValidatePass;
-
-            // Each pass must not panic
-            let _ = ValidatePass.run(&mut module);
-            let _ = TypeInferPass.run(&mut module);
-            let _ = ConstFoldPass.run(&mut module);
-            let _ = OpExpandPass.run(&mut module);
-            let _ = DcePass.run(&mut module);
-            let _ = CsePass.run(&mut module);
-
-            // Codegen: must not panic on any IR (well-formed or malformed)
+pub(crate) fn run(data: &[u8]) {
+    let Ok(src) = std::str::from_utf8(data) else { return };
+    let (mut ast, errors) = iris::compile_with_recovery(src);
+    // Run the real compiler pipeline, including borrow checking and drop
+    // elaboration. Never run a generated program or resolve external modules.
+    if errors.is_empty() {
+        if let Ok(module) = iris::compile_ast_to_module(&mut ast, "fuzz", None) {
             let _ = iris::codegen::printer::emit_ir_text(&module);
         }
     }

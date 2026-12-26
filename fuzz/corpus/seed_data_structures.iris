@@ -16,7 +16,8 @@ def main() -> i64 {
     val _a1 = area(c);
     val _a2 = area(r);
     val _xs = [10, 20, 30];
-    val m = map()map_set(m, "a", 1);
+    val m = map();
+    map_set(m, "a", 1);
     map_set(m, "b", 2);
     val n = Node {
         value : 1, next : 0

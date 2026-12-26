@@ -11,7 +11,7 @@
 # ──────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
-VERSION="1.1.0-rc3"
+VERSION="1.1.0-rc6"
 INSTALL_DIR="${IRIS_INSTALL_DIR:-$HOME/.iris}"
 BIN_DIR="$INSTALL_DIR/bin"
 
@@ -218,11 +218,13 @@ cp "$IRIS_BIN" "$BIN_DIR/iris"
 chmod +x "$BIN_DIR/iris"
 ok "Binary installed."
 local_host_dir="$(dirname "$IRIS_BIN")"
-if [[ -f "$local_host_dir/libiris_ui_host.so" ]]; then
-    cp "$local_host_dir/libiris_ui_host.so" "$BIN_DIR/libiris_ui_host.so"
-    chmod +x "$BIN_DIR/libiris_ui_host.so"
-    ok "UI host installed -> $BIN_DIR/libiris_ui_host.so"
-fi
+for lib in libiris_ui_host.so libiris_net_tls.so libiris_evolve_host.so; do
+    if [[ -f "$local_host_dir/$lib" ]]; then
+        cp "$local_host_dir/$lib" "$BIN_DIR/$lib"
+        chmod +x "$BIN_DIR/$lib"
+        ok "Installed $lib -> $BIN_DIR/$lib"
+    fi
+done
 
 # Step 4: Install stdlib + examples
 step "Installing standard library and examples..."

@@ -1,6 +1,9 @@
-// Human Problem: Genomic Cancer Mutation Alignment (Bioinformatics)
-// Performs dynamic programming sequence alignment between a reference oncogene
-// (e.g. BRCA1 / EGFR) and patient tumor biopsy sequences to pinpoint mutations.
+// Needleman-Wunsch global sequence alignment, the kernel used to align a
+// biopsy read against a reference oncogene.
+//
+// The sequences here are synthetic and generated from the loop index, not read
+// from any patient data, and one pair is aligned `num_patients` times to
+// measure the kernel: no mutation is located (known-issues #210).
 
 def align_sequence(ref_len: i64, read_len: i64, match_score: i64, mismatch_score: i64, gap_penalty: i64) -> i64 {
     val width = read_len + 1;
@@ -62,8 +65,7 @@ def align_sequence(ref_len: i64, read_len: i64, match_score: i64, mismatch_score
 
 def main() -> i64 {
     println("=================================================================");
-    println(" GENOMICS CRISIS: Cancer Oncogene Sequence Alignment             ");
-    println(" Aligning patient biopsy reads against reference genome          ");
+    println(" Needleman-Wunsch alignment kernel (synthetic sequences)         ");
     println("=================================================================");
 
     val ref_len = 120;
@@ -79,8 +81,17 @@ def main() -> i64 {
         patient = patient + 1;
     }
 
-    println(f"Processed {num_patients} patient biopsy alignments (14,641 matrix cells each).");
-    println(f"Average Alignment Score: {total_alignment_score / num_patients}");
+    // Every "patient" aligns the same synthetic pair, so each score is the
+    // same; the same dynamic program in Python gives -90.
+    assert(align_sequence(ref_len, read_len, 2, -1, -2) == -90)
+    assert(total_alignment_score == -90 * num_patients)
+    // Empty inputs: nothing to align scores 0, and a reference of 3 against
+    // an empty read costs three gaps.
+    assert(align_sequence(0, 0, 2, -1, -2) == 0)
+    assert(align_sequence(3, 0, 2, -1, -2) == -6)
+
+    println(f"Aligned the same synthetic 120 x 120 pair {num_patients} times ({(ref_len + 1) * (read_len + 1)} matrix cells each).");
+    println(f"Alignment score: {total_alignment_score / num_patients} (match +2, mismatch -1, gap -2)");
     println("=================================================================");
 
     0

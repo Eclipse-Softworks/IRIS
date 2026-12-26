@@ -17,8 +17,20 @@ curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/main/install
 irm https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/main/installer/install.ps1 | iex
 ```
 
-Or download `IRIS-1.0.0-rc2-windows-x64-setup.exe` from the
+Or choose the Windows x64 setup executable from the
 [latest release](https://github.com/Eclipse-Softworks/IRIS/releases/latest).
+
+### Release selection and verification
+
+Without a version flag, both scripts prefer a compiler bundled beside the
+installer or a local release build. Otherwise they download the latest
+stable release. Set `-Version vX.Y.Z` on Windows or `--version vX.Y.Z` in
+Bash to request a particular published tag, including its leading `v`.
+
+Downloaded archives require a matching entry in `SHA256SUMS.txt` before
+extraction. A missing, duplicate or incorrect digest stops installation.
+An optional editor extension that fails this check is skipped. Local
+bundles are trusted as supplied. Verify their checksums before extracting.
 
 ### Managing Components, Diagnostics & Upgrades
 
