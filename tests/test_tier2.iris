@@ -13,7 +13,7 @@ impl Greet for Person {
 }
 
 // ─── Feature 2: Comparison operator overloading ────────────
-record Vec2 { x: i64, y: i64 }
+copy record Vec2 { x: i64, y: i64 }
 
 impl Eq for Vec2 {
     def eq(self, other: Vec2) -> bool {
@@ -32,7 +32,7 @@ impl Ord for Vec2 {
 }
 
 // ─── Feature 14: char/byte iteration ───────────────────────
-def sum_bytes(s: str) -> i64 {
+def sum_bytes(s: &str) -> i64 {
     var total = 0;
     for b in s {
         total = total + b
@@ -43,7 +43,7 @@ def sum_bytes(s: str) -> i64 {
 def main() -> i64 {
     // Feature 1: Default trait methods
     val p = Person { name: "Alice" };
-    val g = p.greet();
+    val g = p.clone().greet();
     val f = p.farewell();
     println("greet: " + g);
     println("farewell: " + f);

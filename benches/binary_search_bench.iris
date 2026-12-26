@@ -1,7 +1,7 @@
 // Benchmark: Binary search
 // Tests recursive divide-and-conquer with comparison chains.
 
-def binary_search(arr: list<i64>, target: i64, low: i64, high: i64) -> i64 {
+def binary_search(arr: &list<i64>, target: i64, low: i64, high: i64) -> i64 {
     if low > high {
         -1
     } else {

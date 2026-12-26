@@ -34,7 +34,8 @@ def guard_enum_value() -> i64 {
     val c = Color.Green
     when c {
         Color.Red => 1,
-        Color.Green if true => 2,
+        Color.Green if c != Color.Red => 2,
+        Color.Green => 4,
         Color.Blue => 3,
     }
 }

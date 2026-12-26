@@ -1,0 +1,7 @@
+// expect: E0409 at 5:19
+// message: integer overflow in string repetition
+def main() -> i64 {
+    val big = 9223372036854775807
+    val _unused = repeat("abc", big)
+    return 0
+}

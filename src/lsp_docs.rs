@@ -580,9 +580,9 @@ def main() -> i64 {
     Doc {
         name: "defer",
         kind: "keyword",
-        summary: "run an expression when the function exits",
-        detail: "Deferred expressions run in reverse order on every exit path, including early \
-`return`.",
+        summary: "run an expression when its block ends",
+        detail: "Deferred expressions run in reverse order at the end of the block they are in, on every \
+way out of it: `return`, `break`, `continue` and `?` too.",
         idiom: Some("pair each acquisition with a `defer` release on the next line."),
         example: Some(
             r#"
@@ -598,7 +598,7 @@ def work(log: list<str>) -> i64 {
 
 def main() -> i64 {
     val log: list<str> = list();
-    assert(work(log) == 42);
+    assert(work(&mut log) == 42);
     assert(list_get(log, 0) == "closed");
     return 0
 }

@@ -1,0 +1,9 @@
+// expect: E0406 at 7:12
+// message: expected some, got none: missing
+bring std.testing
+
+def main() -> i64 {
+    val absent: option<i64> = none
+    assert(assert_some(absent, "missing") == 1)
+    return 0
+}

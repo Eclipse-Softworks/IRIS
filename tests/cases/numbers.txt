@@ -1,0 +1,449 @@
+Number types: their range, arithmetic, conversions, literals and constants.
+
+=== every integer type is checked at its own width
+--- main.iris
+def main() -> i64 {
+    val a: u8 = 200
+    val b: i8 = -100
+    val c: u32 = 4000000000
+    val d: u64 = 0xFFFF_FFFF_FFFF_FFF0
+    println(a + 55)
+    println(b - 28)
+    println(c + 294967295)
+    println(d + 15)
+    println(d / 3)
+    println(d % 7)
+    println(d > 1)
+    0
+}
+--- prints
+255
+-128
+4294967295
+18446744073709551615
+6148914691236517200
+0
+true
+
+=== a sum past the end of u8 stops the program
+--- main.iris
+def add(a: u8, b: u8) -> u8 { a + b }
+def main() -> i64 { println(add(200, 55)); println(add(200, 56)); 0 }
+--- stops
+255
+exit 101
+E0409 at 1:31: integer overflow in addition (200 + 56)
+
+=== an unsigned number does not go below zero
+--- main.iris
+def less(a: u64, b: u64) -> u64 { a - b }
+def main() -> i64 { println(less(5, 5)); println(less(5, 6)); 0 }
+--- stops
+0
+exit 101
+E0409 at 1:35: integer overflow in subtraction (5 - 6)
+
+=== a product past the end of i8 stops the program
+--- main.iris
+def times(a: i8, b: i8) -> i8 { a * b }
+def main() -> i64 { println(times(-64, 2)); println(times(64, 2)); 0 }
+--- stops
+-128
+exit 101
+E0409 at 1:33: integer overflow in multiplication (64 * 2)
+
+=== the lowest number has no negation
+--- main.iris
+def neg(a: i32) -> i32 { -a }
+def main() -> i64 { println(neg(-2147483647)); println(neg(-2147483648)); 0 }
+--- stops
+2147483647
+exit 101
+E0409 at 1:26: integer overflow in subtraction (0 - -2147483648)
+
+=== the lowest number has no absolute value
+--- main.iris
+def size(a: i8) -> i8 { abs(a) }
+def main() -> i64 { println(size(-127)); println(size(-128)); 0 }
+--- stops
+127
+exit 101
+E0409 at 1:25: integer overflow in abs(-128)
+
+=== the lowest number divided by -1 does not fit
+--- main.iris
+def div(a: i64, b: i64) -> i64 { a / b }
+def main() -> i64 { println(div(-9223372036854775807, -1)); println(div(-9223372036854775807 - 1, -1)); 0 }
+--- stops
+9223372036854775807
+exit 101
+E0409 at 1:34: integer overflow in division (-9223372036854775808 / -1)
+
+=== a division of a narrow number by zero stops the program
+--- main.iris
+def div(a: u8, b: u8) -> u8 { a / b }
+def main() -> i64 { println(div(9, 2)); println(div(9, 0)); 0 }
+--- stops
+4
+exit 101
+E0402 at 1:31: division by zero
+
+=== a power is checked at the width of its type
+--- main.iris
+def square(a: u8) -> u8 { pow(a, 2) }
+def main() -> i64 { println(square(15)); println(pow(2, 62)); println(square(16)); 0 }
+--- stops
+225
+4611686018427387904
+exit 101
+E0409 at 1:27: integer overflow in pow(16, 2)
+
+=== wrapping arithmetic wraps at the width of its type
+--- main.iris
+def main() -> i64 {
+    val a: u8 = 250
+    val b: i8 = 127
+    val c: u32 = 0
+    val d: u64 = 0
+    println(wrapping_add(a, 10))
+    println(wrapping_add(b, 1))
+    println(wrapping_sub(c, 1))
+    println(wrapping_sub(d, 1))
+    println(wrapping_mul(a, a))
+    println(wrapping_add(9223372036854775807, 1))
+    0
+}
+--- prints
+4
+-128
+4294967295
+18446744073709551615
+36
+-9223372036854775808
+
+=== a shift to the right of an unsigned number brings in zeros
+--- main.iris
+def main() -> i64 {
+    val a: u8 = 128
+    val b: i8 = -128
+    val c: u64 = 0x8000_0000_0000_0000
+    println(shr(a, 7))
+    println(shr(b, 7))
+    println(shr(c, 63))
+    println(shl(a, 1))
+    println(shl(1, 65))
+    0
+}
+--- prints
+1
+-1
+1
+0
+2
+
+=== a plain number takes the type of the other argument
+--- main.iris
+def hash(s: &str) -> u32 {
+    var h: u32 = 0x811C9DC5
+    for i in 0..len(s) { h = wrapping_mul(bxor(h, str_index(s, i) to u32), 16777619) }
+    h
+}
+def main() -> i64 {
+    val x: u8 = 7
+    println(hash("iris"))
+    println(clamp(x, 1, 5))
+    println(max(x, 9))
+    println(shl(1, x))
+    println(pow(1.5 to f32, 2.0))
+    0
+}
+--- prints
+782861478
+5
+9
+128
+2.25
+
+=== a plain number that the other type cannot hold is refused
+--- main.iris
+def main() -> i64 {
+    val x: u8 = 7
+    println(band(x, 256))
+    println(x + 300)
+    0
+}
+--- refused
+E0124 at 3:21: `256` is not a value of `u8`
+E0124 at 4:17: `300` is not a value of `u8`
+
+=== a conversion keeps the low bits of a whole number
+--- main.iris
+def main() -> i64 {
+    val n = 300
+    val m = -1
+    println(n to u8)
+    println(m to u8)
+    println(m to u32)
+    println(m to u64)
+    println((200 to u8) to i8)
+    println((m to i8) to u64)
+    0
+}
+--- prints
+44
+255
+4294967295
+18446744073709551615
+-56
+18446744073709551615
+
+=== a float outside the type becomes its nearest end, and NaN becomes 0
+--- main.iris
+def main() -> i64 {
+    val big = 1.0e30
+    val nan = 0.0 / 0.0
+    println(big to i64)
+    println(-big to i64)
+    println(big to u8)
+    println(-1.5 to u8)
+    println(-1.5 to i8)
+    println(big to u64)
+    println(nan to i32)
+    0
+}
+--- prints
+9223372036854775807
+-9223372036854775808
+255
+0
+-1
+18446744073709551615
+0
+
+=== any number but zero is true
+--- main.iris
+def main() -> i64 {
+    val two = 2
+    val small = 0.5
+    println(two to bool)
+    println(256 to bool)
+    println(small to bool)
+    println(0 to bool)
+    println(true to u8)
+    0
+}
+--- prints
+true
+true
+true
+false
+1
+
+=== a conversion is between numbers
+--- main.iris
+def main() -> i64 { println("7" to i64); 0 }
+--- refused
+E0202 at 1:29: `to` converts numbers, but this is `str`
+
+=== a number its type cannot hold is refused
+--- main.iris
+record P { level: u8 }
+def take(x: i8) -> i8 { x }
+def main() -> i64 {
+    val a: u8 = 256
+    val b: i8 = -129
+    val c: u32 = -1
+    val p = P { level: 1000 }
+    val xs: list<u8> = [1, 2, 300]
+    println(take(128))
+    0
+}
+--- refused
+E0124 at 4:17: `256` is not a value of `u8`
+E0124 at 5:18: `-129` is not a value of `i8`
+E0124 at 6:19: `-1` is not a value of `u32`
+E0124 at 7:24: `1000` is not a value of `u8`
+E0124 at 8:31: `300` is not a value of `u8`
+E0124 at 9:18: `128` is not a value of `i8`
+
+=== the ends of each type are accepted
+--- main.iris
+def main() -> i64 {
+    val a: i8 = -128
+    val b: i32 = -2147483648
+    val c: u32 = 4294967295
+    val d: i64 = -9223372036854775808
+    val e: u8 = 255
+    println(a); println(b); println(c); println(d); println(e)
+    0
+}
+--- prints
+-128
+-2147483648
+4294967295
+-9223372036854775808
+255
+
+=== a decimal number above the largest `i64` is a `u64`
+--- main.iris
+def main() -> i64 { println(9223372036854775808); println(18446744073709551615); 0 }
+--- prints
+9223372036854775808
+18446744073709551615
+
+=== a decimal number too large for any type
+--- main.iris
+def main() -> i64 { println(18446744073709551616); 0 }
+--- refused
+E0004 at 1:29: `18446744073709551616` is too large: the largest whole number is 18446744073709551615, of a `u64`
+
+=== a constant has its declared type
+--- main.iris
+const LIMIT: u8 = 255
+const RATIO: f32 = 0.1
+const STEP: i32 = 3
+def at_least(x: u8) -> bool { x >= LIMIT }
+def main() -> i64 {
+    println(LIMIT)
+    println(RATIO)
+    println(at_least(255))
+    val n: i32 = STEP * 2
+    println(n)
+    0
+}
+--- prints
+255
+0.1
+true
+6
+
+=== a constant of the wrong type is refused
+--- main.iris
+const NAME: str = 3
+const LIMIT: u8 = 256
+def main() -> i64 { println(NAME); println(LIMIT); 0 }
+--- refused
+E0202 at 1:19: mismatched types: expected `str`, found `integer`
+E0124 at 2:19: `256` is not a value of `u8`
+
+=== a closure can be a constant
+--- main.iris
+const TWICE = |x: i64| x * 2
+def main() -> i64 { println(TWICE(21)); 0 }
+--- prints
+42
+
+=== program state has its declared type
+--- main.iris
+var level: u8 = 250
+var ratio: f32 = 0.1
+def lift() -> unit { level += 5 }
+def main() -> i64 { lift(); println(level); println(ratio); lift(); 0 }
+--- stops
+255
+0.1
+exit 101
+E0409 at 4:61: integer overflow in addition (255 + 5)
+
+=== program state of the wrong type is refused
+--- main.iris
+var level: u8 = 256
+var name: str = 4
+def main() -> i64 { println(level); println(name); 0 }
+--- refused
+E0124 at 1:17: `256` is not a value of `u8`
+E0202 at 2:17: mismatched types: expected `str`, found `integer`
+
+=== a closure keeps a narrow number as it is
+--- main.iris
+def main() -> i64 {
+    val a: u8 = 255
+    val b: i8 = -7
+    val c: f32 = 0.1
+    val d: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    val fa = || a
+    val fb = || b
+    val fc = || c
+    val fd = || d
+    println(fa()); println(fb()); println(fc()); println(fd())
+    0
+}
+--- prints
+255
+-7
+0.1
+18446744073709551615
+
+=== narrow numbers in options, results, tuples, maps and channels
+--- main.iris
+def main() -> i64 {
+    val a: u8 = 255
+    val b: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    val o = some(a)
+    val r: result<u64, str> = ok(b)
+    val t = (a, b)
+    val m: map<str, u64> = map()
+    map_set(m, "k", b)
+    val c = channel()
+    send(c, a)
+    println(unwrap(o)); println(unwrap(r)); println(t.0); println(t.1)
+    println(unwrap(map_get(m, "k"))); println(recv(c))
+    0
+}
+--- prints
+255
+18446744073709551615
+255
+18446744073709551615
+18446744073709551615
+255
+
+=== f32 arithmetic is rounded to f32
+--- main.iris
+def main() -> i64 {
+    val a: f32 = 0.1
+    val b: f32 = 0.2
+    println(a + b)
+    println((a + b) to f64)
+    println(a == 0.1)
+    println((0.1 to f32) to f64)
+    0
+}
+--- prints
+0.3
+0.30000001192092896
+true
+0.10000000149011612
+
+=== adding zero keeps the sign of zero
+--- main.iris
+def shown(x: f64) -> str { to_str(1.0 / (x + 0.0)) }
+def main() -> i64 { println(shown(-0.0)); println(shown(0.0)); 0 }
+--- prints
+inf
+inf
+
+=== numbers past the largest f64, and those that are none
+--- main.iris
+def main() -> i64 {
+    val big = exp(1.0e21)
+    println(big)
+    println(-big)
+    println(big - big)
+    println(1.0 / big)
+    println([big, 1.0])
+    println(f"{big}")
+    println(exp(710.0) == big)
+    println(f32_of(1.0e300))
+    0
+}
+def f32_of(x: f64) -> f32 { x to f32 }
+--- prints
+inf
+-inf
+NaN
+0
+[inf, 1]
+inf
+true
+inf

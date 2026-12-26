@@ -49,6 +49,28 @@ impl IrBlock {
         self.terminator().is_some()
     }
 
+    /// The blocks this one can go on to.
+    pub fn successors(&self) -> Vec<BlockId> {
+        match self.terminator() {
+            Some(IrInstr::Br { target, .. }) => vec![*target],
+            Some(IrInstr::CondBr {
+                then_block,
+                else_block,
+                ..
+            }) => vec![*then_block, *else_block],
+            Some(IrInstr::SwitchVariant {
+                arms,
+                default_block,
+                ..
+            }) => {
+                let mut next: Vec<BlockId> = arms.iter().map(|(_, b)| *b).collect();
+                next.extend(*default_block);
+                next
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// Iterates over all `ValueId`s used as operands across all instructions.
     pub fn all_operands(&self) -> impl Iterator<Item = ValueId> + '_ {
         self.instrs.iter().flat_map(|i| i.operands())

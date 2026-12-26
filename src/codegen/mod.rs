@@ -1,15 +1,20 @@
 pub mod app_bundle;
+mod borrowed_reads;
 pub mod build;
 pub mod cuda;
 pub(crate) mod debug_info;
 pub mod embedded;
+mod field_writes;
 pub mod graph_printer;
+pub mod helpers;
 pub mod hot_swap;
 pub mod ir_serial;
 pub mod jit;
 pub mod llvm_c_api;
 pub mod llvm_ir;
+mod llvm_opt_passes;
 pub mod llvm_orc;
+mod llvm_runtime_decls;
 // `llvm_native` (inkwell in-process backend) was removed in 1.0.0-rc1.
 //
 // It was gated behind a `native-llvm` feature pinned to LLVM 14, which no CI job
@@ -22,10 +27,13 @@ pub mod llvm_orc;
 
 pub mod onnx;
 pub mod onnx_binary;
+pub(crate) mod parts;
 pub mod pgo;
 pub mod printer;
 pub mod python_ext;
+pub mod shared_lib;
 pub mod simd;
+mod tape_regions;
 pub mod tensorrt;
 
 pub use build::{
@@ -47,6 +55,7 @@ pub use onnx_binary::emit_onnx_binary;
 pub use pgo::{emit_pgo_instrument, emit_pgo_optimize};
 pub use printer::emit_ir_text;
 pub use python_ext::emit_python_ext;
+pub use shared_lib::{build_shared_lib, emit_shared_lib_shim};
 pub use simd::emit_simd;
 pub use tensorrt::build_engine as build_tensorrt_engine;
 

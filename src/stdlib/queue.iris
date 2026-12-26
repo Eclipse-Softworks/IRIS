@@ -7,12 +7,12 @@ pub def queue_new() -> Queue effect alloc {
 }
 
 // Returns true if the queue has no elements left to dequeue.
-pub def queue_is_empty(q: Queue) -> bool effect alloc {
+pub def queue_is_empty(q: &Queue) -> bool effect alloc {
     q.head >= list_len(q.items)
 }
 
 // Returns the number of elements available to dequeue.
-pub def queue_len(q: Queue) -> i64 effect alloc {
+pub def queue_len(q: &Queue) -> i64 effect alloc {
     val total = list_len(q.items);
     if q.head >= total { 0 } else { total - q.head }
 }
@@ -40,12 +40,12 @@ pub def enqueue(q: Queue, v: i64) -> Queue effect alloc {
 }
 
 // Returns the front element without removing it.
-pub def queue_peek(q: Queue) -> i64 effect alloc {
+pub def queue_peek(q: &Queue) -> i64 effect alloc {
     list_get(q.items, q.head)
 }
 
 // Returns the front element.
-pub def dequeue_val(q: Queue) -> i64 effect alloc {
+pub def dequeue_val(q: &Queue) -> i64 effect alloc {
     list_get(q.items, q.head)
 }
 
@@ -63,7 +63,7 @@ pub def dequeue_queue(q: Queue) -> Queue effect alloc {
 }
 
 // Converts remaining queue elements into a standard list.
-pub def queue_to_list(q: Queue) -> list<i64> effect alloc {
+pub def queue_to_list(q: &Queue) -> list<i64> effect alloc {
     val res: list<i64> = list();
     val total = list_len(q.items);
     for i in q.head .. total {
@@ -73,7 +73,7 @@ pub def queue_to_list(q: Queue) -> list<i64> effect alloc {
 }
 
 // Builds a new queue from an existing list of items.
-pub def queue_from_list(items: list<i64>) -> Queue effect alloc {
+pub def queue_from_list(items: &list<i64>) -> Queue effect alloc {
     val q_items: list<i64> = list();
     val n = list_len(items);
     for i in 0 .. n {
@@ -83,7 +83,7 @@ pub def queue_from_list(items: list<i64>) -> Queue effect alloc {
 }
 
 // Checks if element exists in the remaining queue items.
-pub def queue_contains(q: Queue, v: i64) -> bool effect alloc {
+pub def queue_contains(q: &Queue, v: i64) -> bool effect alloc {
     val total = list_len(q.items);
     for i in q.head .. total {
         if list_get(q.items, i) == v {

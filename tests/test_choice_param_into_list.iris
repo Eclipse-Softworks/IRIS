@@ -1,0 +1,56 @@
+// A choice value without a payload, passed to a function and stored into a
+// list with `list_set`, crashed native code with an access violation when the
+// function was too large to inline (known-issues #200): the runtime read a
+// tag from the value, which is an immediate tag, not a pointer.
+choice Mark { Empty, Cross, Nought }
+
+def count(xs: &list<Mark>, m: Mark) -> i64 {
+    var n = 0
+    for x in xs {
+        if x == m {
+            n = n + 1
+        }
+    }
+    n
+}
+
+/// Every element becomes `m`.
+def fill(xs: list<Mark>, m: Mark) -> list<Mark> {
+    val out = xs
+    for k in 0..list_len(out) {
+        list_set(out, k, m.clone())
+    }
+    out
+}
+
+/// The elements in a box of rows by columns: nested loops, as a grid painter
+/// has them.
+def paint(xs: list<Mark>, cols: i64, rows: i64, m: Mark) -> list<Mark> {
+    val out = xs
+    for r in 0..rows {
+        for c in 0..cols {
+            if (r + c) % 2 == 0 {
+                list_set(out, r * cols + c, m.clone())
+            }
+        }
+    }
+    out
+}
+
+def main() -> i64 {
+    val xs = list(Mark.Empty, Mark.Empty, Mark.Empty, Mark.Empty, Mark.Empty, Mark.Empty)
+    val crosses = fill(xs, Mark.Cross)
+    assert(count(&crosses, Mark.Cross) == 6)
+    // Overwrite stored choice values with another one.
+    val noughts = fill(crosses, Mark.Nought)
+    assert(count(&noughts, Mark.Nought) == 6 && count(&noughts, Mark.Cross) == 0)
+    var grid: list<Mark> = list()
+    for _k in 0..12 {
+        list_push(grid, Mark.Empty)
+    }
+    val painted = paint(grid, 4, 3, Mark.Cross)
+    assert(count(&painted, Mark.Cross) == 6 && count(&painted, Mark.Empty) == 6)
+    assert(painted[0] == Mark.Cross && painted[1] == Mark.Empty && painted[5] == Mark.Cross)
+    println("choice values stored into lists: 6, 6 and 6 of 12")
+    return 0
+}

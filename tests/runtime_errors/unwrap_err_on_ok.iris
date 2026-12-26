@@ -1,0 +1,9 @@
+// expect: E0406 at 7:13
+// message: unwrap_err called on ok: 3
+// output: before
+def main() -> i64 {
+    val r: result<i64, str> = ok(3)
+    println("before")
+    println(r.unwrap_err())
+    return 0
+}

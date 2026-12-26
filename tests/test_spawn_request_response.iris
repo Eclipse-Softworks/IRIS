@@ -1,0 +1,106 @@
+// A spawned worker that answers requests over channels, round after round.
+// Natively this deadlocked (known issue #197): the main thread, waiting in
+// `recv`, ran the queued worker itself, and the worker then waited for a
+// request only the main thread could send.
+
+record Batch {
+    values: list<f64> = list(),
+    stop: bool = false,
+}
+
+record Summary {
+    round: i64 = 0,
+    count: i64 = 0,
+    total: f64 = 0.0,
+}
+
+def summarise(inbox: chan<Batch>, outbox: chan<Summary>) -> i64 {
+    var round = 0
+    var count = 0
+    var total = 0.0
+    loop {
+        val b = recv(inbox)
+        if b.stop {
+            break
+        }
+        for v in b.values {
+            total = total + v
+            count = count + 1
+        }
+        round = round + 1
+        send(outbox, Summary { round: round, count: count, total: total })
+    }
+    0
+}
+
+def straight_line_rounds() -> i64 {
+    val inbox: chan<i64> = channel()
+    val outbox: chan<i64> = channel()
+    spawn {
+        val a = recv(inbox)
+        send(outbox, a + 1)
+        val b = recv(inbox)
+        send(outbox, b + 1)
+    }
+    send(inbox, 5)
+    assert(recv(outbox) == 6)
+    send(inbox, 7)
+    assert(recv(outbox) == 8)
+    0
+}
+
+def record_rounds() -> i64 {
+    val inbox: chan<Batch> = channel()
+    val outbox: chan<Summary> = channel()
+    spawn { summarise(inbox, outbox) }
+    for k in 1..6 {
+        val values: list<f64> = list()
+        for i in 0..k {
+            list_push(values, to_f64(i) + 0.5)
+        }
+        send(inbox, Batch { values: values })
+        val s = recv(outbox)
+        // Counts are cumulative: 1 + 2 + ... + k values so far.
+        assert(s.round == k && s.count == k * (k + 1) / 2, "round " + to_str(s.round))
+    }
+    send(inbox, Batch { stop: true })
+    0
+}
+
+// Two workers; main passes each one's answer on to the other.
+def two_workers() -> i64 {
+    val to_a: chan<i64> = channel()
+    val from_a: chan<i64> = channel()
+    val to_b: chan<i64> = channel()
+    val from_b: chan<i64> = channel()
+    spawn {
+        for _i in 0..3 {
+            val v = recv(to_a)
+            send(from_a, v * 2)
+        }
+    }
+    spawn {
+        for _i in 0..3 {
+            val v = recv(to_b)
+            send(from_b, v + 3)
+        }
+    }
+    var x = 1
+    for _i in 0..3 {
+        send(to_a, x)
+        x = recv(from_a)
+        send(to_b, x)
+        x = recv(from_b)
+    }
+    // ((1 * 2 + 3) * 2 + 3) * 2 + 3 = 29
+    assert(x == 29, to_str(x))
+    0
+}
+
+def main() -> i64 {
+    assert(straight_line_rounds() == 0)
+    assert(record_rounds() == 0)
+    assert(two_workers() == 0)
+    println("spawned workers answer round after round")
+    return 0
+}

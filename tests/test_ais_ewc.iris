@@ -7,7 +7,7 @@
 // weights A relied on -- it learns B while keeping A.
 bring std.ais
 
-def loss(w: list<f64>, xs: list<list<f64>>, ys: list<f64>) -> f64 {
+def loss(w: &list<f64>, xs: &list<list<f64>>, ys: &list<f64>) -> f64 {
     var total = 0.0
     for i in 0..list_len(xs) {
         val x = list_get(xs, i)
@@ -17,7 +17,7 @@ def loss(w: list<f64>, xs: list<list<f64>>, ys: list<f64>) -> f64 {
     total / to_f64(list_len(xs))
 }
 
-def grad(w: list<f64>, xs: list<list<f64>>, ys: list<f64>) -> list<f64> {
+def grad(w: &list<f64>, xs: &list<list<f64>>, ys: &list<f64>) -> list<f64> {
     var g0 = 0.0
     var g1 = 0.0
     val n = to_f64(list_len(xs))
@@ -30,7 +30,7 @@ def grad(w: list<f64>, xs: list<list<f64>>, ys: list<f64>) -> list<f64> {
     list(g0, g1)
 }
 
-def train(start: list<f64>, xs: list<list<f64>>, ys: list<f64>, ewc: EWCState, use_ewc: bool) -> list<f64> {
+def train(start: &list<f64>, xs: &list<list<f64>>, ys: &list<f64>, ewc: &EWCState, use_ewc: bool) -> list<f64> {
     var w0 = list_get(start, 0)
     var w1 = list_get(start, 1)
     for step in 0..2000 {

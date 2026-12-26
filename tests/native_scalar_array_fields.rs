@@ -15,7 +15,12 @@ def main() -> i64 {
 "#;
     let llvm = compile(source, "record_array_native", EmitKind::LlvmComplete).unwrap();
     assert!(!llvm.contains("= call ptr @iris_array_load("), "{llvm}");
-    assert!(llvm.contains("call void @iris_bounds_check("), "{llvm}");
+    // The checked-index helper also appears inside generic list helpers.
+    // Require the checks for these two field accesses and their actual bound.
+    for index in [0, 2] {
+        let check = format!("call void @__iris_chk_index(i64 {index}, i64 3,");
+        assert!(llvm.contains(&check), "missing {check}\n{llvm}");
+    }
     let module = compile_to_module(source, "record_array_native").unwrap();
     execute_binary_for_eval(&module).expect("record scalar array must execute natively");
 }

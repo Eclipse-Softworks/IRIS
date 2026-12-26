@@ -431,8 +431,8 @@ pub def draw_cmd_circle(
 /// Append a multi-point polyline command with optional translucent fill under the curve.
 pub def draw_cmd_polyline(
     buf: DrawBuffer,
-    xs: list<f64>,
-    ys: list<f64>,
+    xs: &list<f64>,
+    ys: &list<f64>,
     stroke: UiColor,
     fill_under: UiColor,
 ) -> DrawBuffer effect ffi, alloc {
@@ -471,7 +471,7 @@ pub def draw_cmd_pop_clip(buf: DrawBuffer) -> DrawBuffer effect ffi, alloc {
 pub def draw_cmd_text(
     buf: DrawBuffer,
     r: UiRect,
-    text: str,
+    text: &str,
     style: UiStyle,
 ) -> DrawBuffer effect ffi, alloc {
     val lh = if style.line_height > 0.0 { style.line_height } else { style.font_size * 1.35 }
@@ -493,7 +493,7 @@ pub def draw_cmd_image_rgba(
     dest: UiRect,
     img_w: i64,
     img_h: i64,
-    pixels: list<i64>,
+    pixels: &list<i64>,
 ) -> DrawBuffer effect ffi, alloc {
     val total = img_w * img_h
     val avail = list_len(pixels)
@@ -521,7 +521,7 @@ pub def draw_cmd_a11y_state(
     role: i64,
     r: UiRect,
     state_flags: i64,
-    label: str,
+    label: &str,
 ) -> DrawBuffer effect ffi, alloc {
     var b = push_i32(buf, 9)
     b = push_i32(b, id)
@@ -542,7 +542,7 @@ pub def draw_cmd_a11y(
     id: i64,
     role: i64,
     r: UiRect,
-    label: str,
+    label: &str,
 ) -> DrawBuffer effect ffi, alloc {
     return draw_cmd_a11y_state(buf, id, 0, role, r, 0, label)
 }
@@ -604,7 +604,7 @@ pub def draw_cmd_linear_gradient(
     x1: f64,
     y1: f64,
     spread: i64,
-    stops: list<UiGradientStop>,
+    stops: &list<UiGradientStop>,
 ) -> DrawBuffer effect ffi, alloc {
     var b = push_i32(buf, 11)
     b = push_f32(b, r.x)
@@ -630,7 +630,7 @@ pub def draw_cmd_radial_gradient(
     cy: f64,
     radius: f64,
     spread: i64,
-    stops: list<UiGradientStop>,
+    stops: &list<UiGradientStop>,
 ) -> DrawBuffer effect ffi, alloc {
     var b = push_i32(buf, 12)
     b = push_f32(b, r.x)
@@ -675,7 +675,7 @@ pub def draw_cmd_box_shadow(
 pub def draw_cmd_path(
     buf: DrawBuffer,
     transform: UiTransform,
-    verbs: list<UiPathVerb>,
+    verbs: &list<UiPathVerb>,
     fill: UiColor,
     stroke: UiColor,
     stroke_width: f64,
@@ -730,7 +730,7 @@ pub def draw_cmd_svg_path(
     r: UiRect,
     view_size: UiSize,
     transform: UiTransform,
-    path_data: str,
+    path_data: &str,
     fill: UiColor,
     stroke: UiColor,
     stroke_width: f64,
@@ -869,6 +869,15 @@ def candidate_host_paths(dll_override: str) -> list<str> effect alloc, env {
     list_push(paths, "../lib/libiris_ui_host.so")
     list_push(paths, "./libiris_ui_host.dylib")
     list_push(paths, "../Frameworks/libiris_ui_host.dylib")
+    // Beside the compiler that started this program.
+    val host_dir = env_get("IRIS_HOST_DIR")
+    if len(host_dir) > 0 {
+        list_push(paths, host_dir + "/iris_ui_host.dll")
+        list_push(paths, host_dir + "/libiris_ui_host.so")
+        list_push(paths, host_dir + "/../lib/libiris_ui_host.so")
+        list_push(paths, host_dir + "/libiris_ui_host.dylib")
+        list_push(paths, host_dir + "/../lib/libiris_ui_host.dylib")
+    }
     // Installed IRIS prefix paths ($IRIS_HOME, ~/.iris, %LOCALAPPDATA%\Programs\IRIS, system)
     val iris_home = env_get("IRIS_HOME")
     if len(iris_home) > 0 {
@@ -1010,10 +1019,10 @@ def encode_event_kind(kind: UiEventKind) -> i64 {
 /// Open a native or headless `iris_ui_host` shared-library session.
 pub def ui_open_native_host(
     mode: UiHostMode,
-    title: str,
+    title: &str,
     w: i64,
     h: i64,
-    dll_override: str,
+    dll_override: &str,
 ) -> result<NativeUiLib, str> effect ffi, alloc, env {
     val dll = probe_ui_host_dll(dll_override)
     if dll == 0 {
@@ -1058,7 +1067,7 @@ pub def ui_close_native_host(lib: NativeUiLib) -> i64 effect ffi {
 /// Measure text layout size via `cosmic-text` inside `iris_ui_host`.
 pub def ui_native_measure_text(
     lib: NativeUiLib,
-    text: str,
+    text: &str,
     font_size: f64,
     max_w: f64,
     flags: i64,
@@ -1141,7 +1150,7 @@ pub def ui_native_poll(lib: NativeUiLib, timeout_ms: i64) -> list<HostEvent> eff
 }
 
 /// Inject a synthetic `HostEvent` into a host queue (for deterministic testing/automation).
-pub def ui_native_inject_event(lib: NativeUiLib, ev: HostEvent) -> i64 effect ffi {
+pub def ui_native_inject_event(lib: NativeUiLib, ev: &HostEvent) -> i64 effect ffi {
     val cell = lib.scratch_out
     for k in 0..16 {
         val _z = out_set_i32(cell, k, 0)
@@ -1176,7 +1185,7 @@ pub def ui_native_metrics(lib: NativeUiLib) -> WindowMetrics effect ffi {
 }
 
 /// Open an additional native window in the same host session (1-based id).
-pub def ui_native_window_create(lib: NativeUiLib, title: str, w: i64, h: i64) -> i64 effect ffi {
+pub def ui_native_window_create(lib: NativeUiLib, title: &str, w: i64, h: i64) -> i64 effect ffi {
     return ffi_call_i64(lib.dll, "iris_ui_window_create", lib.host, title, w, h)
 }
 
@@ -1271,7 +1280,7 @@ pub def ui_native_sample_pixel(lib: NativeUiLib, x_px: i64, y_px: i64) -> UiColo
 }
 
 /// Export the current rendered host framebuffer to a PNG image file.
-pub def ui_native_save_png(lib: NativeUiLib, path: str) -> i64 effect ffi {
+pub def ui_native_save_png(lib: NativeUiLib, path: &str) -> i64 effect ffi {
     return ffi_call_i64(lib.dll, "iris_ui_save_png", lib.host, path)
 }
 
@@ -1314,7 +1323,7 @@ pub def ui_native_set_cursor_window(lib: NativeUiLib, id: i64, cursor: UiCursor)
 }
 
 /// Update the native window title string on the primary window.
-pub def ui_native_set_title(lib: NativeUiLib, title: str) -> i64 effect ffi {
+pub def ui_native_set_title(lib: NativeUiLib, title: &str) -> i64 effect ffi {
     return ffi_call_i64(lib.dll, "iris_ui_set_title", lib.host, 1, title)
 }
 
@@ -1393,7 +1402,7 @@ pub def ui_native_clipboard_get(lib: NativeUiLib) -> str effect ffi, alloc {
 }
 
 /// Write UTF-8 text to the clipboard (isolated in Headless mode, OS clipboard in Desktop mode).
-pub def ui_native_clipboard_set(lib: NativeUiLib, text: str) -> i64 effect ffi {
+pub def ui_native_clipboard_set(lib: NativeUiLib, text: &str) -> i64 effect ffi {
     return ffi_call_i64(lib.dll, "iris_ui_clipboard_set", lib.host, text)
 }
 
@@ -1445,6 +1454,36 @@ pub def ui_native_camera_info(lib: NativeUiLib, cam_id: i64) -> UiCameraInfo eff
     val seq = out_i32(lib.scratch_ev, 3)
     val name = if n > 16 { out_str_range(lib.scratch_ev, 16, n - 16) } else { "" }
     return UiCameraInfo { width: w, height: h, mode: mode, seq: seq, device_name: name }
+}
+
+/// How the pictures of a camera arrive.
+pub copy record UiCameraTiming {
+    seq: i64 = 0, // the number of the newest picture
+    taken: i64 = 0, // the number of the last one that was sampled
+    lost: i64 = 0, // replaced by a newer one before anyone sampled them
+    age_ms: f64 = 0.0, // since the system handed over the newest one
+    interval_ms: f64 = 0.0, // between two pictures, averaged
+    width: i64 = 0,
+    height: i64 = 0,
+}
+
+/// Timing of camera `cam_id`, or `none` when there is no such camera.
+pub def ui_native_camera_timing(lib: NativeUiLib, cam_id: i64) -> option<UiCameraTiming> effect ffi, alloc {
+    val rc = ffi_call_i64(lib.dll, "iris_ui_camera_telemetry", lib.host, cam_id, lib.scratch_in, 64)
+    if rc != 0 {
+        return none()
+    }
+    return some(
+        UiCameraTiming {
+            seq: out_i64(lib.scratch_in, 0),
+            taken: out_i64(lib.scratch_in, 1),
+            lost: out_i64(lib.scratch_in, 2),
+            age_ms: to_f64(out_i64(lib.scratch_in, 3)) / 1000.0,
+            interval_ms: to_f64(out_i64(lib.scratch_in, 4)) / 1000.0,
+            width: out_i64(lib.scratch_in, 5),
+            height: out_i64(lib.scratch_in, 6),
+        },
+    )
 }
 
 /// Downsample camera `cam_id` into `out_cell` (`grid_w * grid_h * 4` RGBA8 bytes). Return frame seq.

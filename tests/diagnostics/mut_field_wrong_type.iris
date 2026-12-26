@@ -1,0 +1,10 @@
+// expect: E0202 at 4:26
+// message: cannot assign `str` to a variable of type `i64`
+record C { n: i64 }
+def f(c: &mut C) { c.n = "xyz" }
+
+def main() -> i64 {
+    var c = C { n: 1 }
+    f(&mut c)
+    c.n
+}

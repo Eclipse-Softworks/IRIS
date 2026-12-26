@@ -1,0 +1,6 @@
+// expect: E0409 at 5:12
+// message: integer overflow in addition (9223372036854775807 + 1)
+def main() -> i64 {
+    val value = atomic(9223372036854775807)
+    return atomic_add(value, 1)
+}

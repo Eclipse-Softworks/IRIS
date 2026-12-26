@@ -1,0 +1,10 @@
+// expect: E0103 at 4:1
+// message: `A` uses `B`, which uses `A`
+
+const A: i64 = B + 1
+const B: i64 = A + 1
+
+def main() -> i64 {
+    assert(A > 0)
+    return 0
+}

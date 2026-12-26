@@ -1,0 +1,11 @@
+// expect: E0110 at 9:27
+// message: `list_min` cannot order `Reading` values
+
+record Reading { id: i64, level: f64 }
+
+def main() -> i64 {
+    val readings: list<Reading> = list()
+    list_push(readings, Reading { id: 2, level: 0.5 })
+    val lowest = list_min(readings)
+    return 0
+}

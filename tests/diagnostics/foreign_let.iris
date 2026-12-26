@@ -1,0 +1,10 @@
+// expect: E0005 at 5:1
+// message: IRIS declares constants with `const`, not `let`
+// fix: const LIMIT = 5
+// fix-compiles
+let LIMIT = 5
+
+def main() -> i64 {
+    assert(LIMIT == 5)
+    0
+}

@@ -1,0 +1,32 @@
+// Moving one part of a record out leaves the others usable (known-issues
+// #179): a sibling can be written and read, at any depth, and the moved part
+// written back. Before, any write under the record was a use of moved value.
+
+record In { xs: list<i64>, tag: str, more: list<i64> }
+record Out { inner: In, tag: str, k: i64, pair: (list<i64>, i64) }
+
+def make() -> Out {
+    Out {
+        inner: In { xs: list(1, 2), tag: "a", more: list(3) },
+        tag: "b",
+        k: 1,
+        pair: (list(4), 5),
+    }
+}
+def eat(xs: list<i64>) -> i64 { list_len(xs) }
+
+def main() -> i64 {
+    var o = make()
+    val taken = o.inner.xs
+    o.inner.tag = "z"
+    o.k = 5
+    o.pair.1 = 6
+    assert(o.inner.tag == "z" && o.k == 5 && o.pair.1 == 6 && list_len(taken) == 2)
+    val more = o.inner.more
+    o.tag = "c"
+    assert(eat(more) == 1 && o.tag == "c")
+    o.inner.xs = list(9, 9, 9)
+    assert(list_len(o.inner.xs) == 3)
+    println("part writes ok " + o.inner.tag)
+    0
+}

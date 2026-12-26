@@ -1,0 +1,54 @@
+// Functions returning closures that capture their arguments. A lambda's type
+// lists its captures before its parameters, and the return check compared
+// the whole list, so `adder` was rejected as returning `fn(i64, i64)`.
+def adder(n: i64) -> |i64| -> i64 {
+    return |x: i64| x + n
+}
+
+def affine(a: i64, b: i64) -> |i64| -> i64 {
+    return |x: i64| a * x + b
+}
+
+def greeter(prefix: str) -> |str| -> str {
+    return |name: str| prefix + name
+}
+
+def pick(double: bool) -> |i64| -> i64 {
+    if double {
+        return |x: i64| x * 2
+    }
+    return |x: i64| x + 100
+}
+
+def twice(f: |i64| -> i64) -> |i64| -> i64 {
+    return |x: i64| f(f(x))
+}
+
+def apply(f: |i64| -> i64, x: i64) -> i64 {
+    return f(x)
+}
+
+def main() -> i64 {
+    val add5 = adder(5)
+    val line = affine(3, 1)
+    val hi = greeter("hi ")
+    val add10 = twice(adder(5))
+    assert(add5(10) == 15)
+    assert(add5(-5) == 0)
+    assert(line(4) == 13)
+    assert(hi("iris") == "hi iris")
+    val doubled = pick(true)
+    val shifted = pick(false)
+    assert(doubled(7) == 14)
+    assert(shifted(7) == 107)
+    assert(add10(1) == 11)
+    assert(apply(adder(2), 40) == 42)
+    var total = 0
+    for i in 0..5 {
+        val f = adder(i)
+        total = total + f(10)
+    }
+    assert(total == 60)
+    println("returned closures ok")
+    return 0
+}

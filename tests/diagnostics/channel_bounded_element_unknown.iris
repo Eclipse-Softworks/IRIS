@@ -1,0 +1,11 @@
+// expect: E0207 at 8:14
+// message: annotate the binding (e.g. `val x: chan<...> = channel_bounded(...)`)
+
+bring std.async
+
+def main() -> i64 {
+    // Nothing is sent on it, so nothing says what it carries.
+    val ch = channel_bounded(2)
+    assert(channel_len(ch) == 0)
+    return 0
+}

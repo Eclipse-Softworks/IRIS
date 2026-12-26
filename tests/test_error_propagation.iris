@@ -136,7 +136,7 @@ def check_try_in_if() -> i64 {
     }
 
 }
-def read_env(key : str) -> result<str, str> {
+def read_env(key : &str) -> result<str, str> {
     val v = env_var(key);
     if is_some(v) {
         ok(unwrap(v))
@@ -212,7 +212,7 @@ def check_option_none_path() -> i64 {
     }
 
 }
-def try_map_get(m : map<i64, str>, key : i64) -> option<str> {
+def try_map_get(m : &map<i64, str>, key : i64) -> option<str> {
     val v = map_get(m, key)?;
     some(v)
 }

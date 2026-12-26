@@ -14,7 +14,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
 use winit::window::{CursorIcon, Fullscreen, Icon, Window, WindowAttributes, WindowId};
 
-use crate::accessibility::A11yTreeState;
+use crate::accessibility::{A11ySnapshot, A11yTreeState};
 use crate::camera::{CameraInfo, CameraManager, CameraTelemetry, SimTargetSpec};
 use crate::clipboard;
 use crate::protocol::{
@@ -73,7 +73,6 @@ struct WindowState {
     maximized: bool,
     events: VecDeque<UiHostEvent>,
     a11y: A11yTreeState,
-    last_a11y_fingerprint: u64,
     renderer: Box<dyn RendererBackend>,
     // Native presentation. Both are None for headless hosts.
     surface: Option<SoftSurface<Arc<Window>, Arc<Window>>>,
@@ -106,7 +105,6 @@ impl WindowState {
             maximized: false,
             events: VecDeque::new(),
             a11y: A11yTreeState::default(),
-            last_a11y_fingerprint: 0,
             renderer,
             surface,
             last_surface_size: (0, 0),
@@ -137,10 +135,10 @@ struct NativeState {
 
 struct NativeWinState {
     window: Arc<Window>,
-    a11y_adapter: Option<A11yAdapter>,
+    a11y_adapter: A11yAdapter,
+    a11y_snapshot: A11ySnapshot,
     /// Public 1-based window id carried with every event.
     id: i64,
-    title: String,
     last_scale: f32,
     last_cursor_pos: (f32, f32),
     last_cursor: CursorKind,
@@ -179,15 +177,16 @@ impl NativeAppHandler {
         }
     }
 
-    fn register_window(&mut self, window: Arc<Window>, id: i64, title: String, scale: f32) {
+    fn register_window(&mut self, window: Arc<Window>, id: i64, title: &str, scale: f32) {
         let adapter = A11yAdapter::with_event_loop_proxy(&window, self.proxy());
+        window.set_visible(true);
         self.windows.insert(
             window.id(),
             NativeWinState {
                 window,
-                a11y_adapter: Some(adapter),
+                a11y_adapter: adapter,
+                a11y_snapshot: A11ySnapshot::new(title),
                 id,
-                title,
                 last_scale: scale,
                 last_cursor_pos: (0.0, 0.0),
                 last_cursor: CursorKind::Default,
@@ -242,8 +241,8 @@ impl ApplicationHandler<accesskit_winit::Event> for NativeAppHandler {
             Ok(win) => {
                 let win = Arc::new(win);
                 let scale = win.scale_factor() as f32;
-                win.set_visible(true);
-                self.register_window(win, 1, self.primary_title.clone(), scale);
+                let title = self.primary_title.clone();
+                self.register_window(win, 1, &title, scale);
             }
             Err(err) => {
                 self.init_error = Some(format!("failed to create winit window: {err}"));
@@ -258,11 +257,9 @@ impl ApplicationHandler<accesskit_winit::Event> for NativeAppHandler {
         ) {
             return;
         }
-        for ws in self.windows.values_mut() {
-            if let Some(adapter) = ws.a11y_adapter.as_mut() {
-                let title = ws.title.clone();
-                adapter.update_if_active(|| A11yTreeState::default().build_tree_update(&title));
-            }
+        if let Some(ws) = self.windows.get_mut(&event.window_id) {
+            ws.a11y_adapter
+                .update_if_active(|| ws.a11y_snapshot.tree_update());
         }
     }
 
@@ -279,9 +276,7 @@ impl ApplicationHandler<accesskit_winit::Event> for NativeAppHandler {
             let Some(ws) = self.windows.get_mut(&window_id) else {
                 return;
             };
-            if let Some(adapter) = ws.a11y_adapter.as_mut() {
-                adapter.process_event(&ws.window, &event);
-            }
+            ws.a11y_adapter.process_event(&ws.window, &event);
             wid = ws.id;
             scale = ws.last_scale.max(0.5);
             cursor_pos = ws.last_cursor_pos;
@@ -612,14 +607,13 @@ impl UiHost {
                     .map_err(|e| format!("failed to create winit window: {e}"))?,
             );
             let win_scale = (win.scale_factor() as f32).clamp(0.5, 4.0);
-            win.set_visible(true);
-            native
-                .app
-                .register_window(Arc::clone(&win), id, title.to_owned(), win_scale);
             let context = SoftContext::new(Arc::clone(&win))
                 .map_err(|e| format!("failed to create softbuffer context: {e}"))?;
             let surface = SoftSurface::new(&context, Arc::clone(&win))
                 .map_err(|e| format!("failed to create softbuffer surface: {e}"))?;
+            native
+                .app
+                .register_window(Arc::clone(&win), id, title, win_scale);
             (Some(surface), Some(context), win_scale)
         } else {
             (None, None, scale)
@@ -742,11 +736,16 @@ impl UiHost {
             .index_for(window_id)
             .ok_or_else(|| format!("unknown window id {window_id}"))?;
         let public_id = self.windows[idx].id;
+        if self.windows[idx].title == title {
+            return Ok(());
+        }
         self.windows[idx].title = title.to_owned();
         if let Some(native) = self.native.as_mut() {
             if let Some(ws) = Self::find_native_window_mut(native, public_id) {
-                ws.title = title.to_owned();
                 ws.window.set_title(title);
+                ws.a11y_snapshot.set_title(title);
+                ws.a11y_adapter
+                    .update_if_active(|| ws.a11y_snapshot.tree_update());
             }
         }
         Ok(())
@@ -931,18 +930,11 @@ impl UiHost {
                     .present()
                     .map_err(|e| format!("softbuffer present failed: {e}"))?;
             }
-            let fingerprint = win.a11y.fingerprint();
-            if win.last_a11y_fingerprint != fingerprint && win.a11y.node_count() > 0 {
-                let title = win.title.clone();
-                for ws in native.app.windows.values_mut() {
-                    if ws.id == id {
-                        if let Some(adapter) = ws.a11y_adapter.as_mut() {
-                            let tree = &win.a11y;
-                            adapter.update_if_active(|| tree.build_tree_update(&title));
-                        }
-                    }
+            if let Some(ws) = Self::find_native_window_mut(native, id) {
+                if ws.a11y_snapshot.capture(&win.a11y, &win.title) {
+                    ws.a11y_adapter
+                        .update_if_active(|| ws.a11y_snapshot.tree_update());
                 }
-                win.last_a11y_fingerprint = fingerprint;
             }
         }
         Ok(())

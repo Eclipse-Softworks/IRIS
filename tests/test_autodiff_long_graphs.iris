@@ -1,0 +1,66 @@
+// Autodiff graphs that reuse values and run for many steps (known-issues #173).
+//
+// The interpreter copied a node's whole history into every node that used it,
+// so a value used twice per step doubled the graph each step (past 2.5 GB at
+// 20 steps). Natively, every taped operation in a loop reserved stack space it
+// never gave back, backward walked the graph recursively, a graph larger than
+// 131,072 nodes wrapped onto itself, and a thread that made more than 131,072
+// tape(...) values got zero gradients: crashes or wrong numbers, no error.
+// Each section below failed on at least one backend before the fix. Sizes are
+// kept inside the interpreter's default step limit; the cases past 131,072
+// nodes or leaves are in tests/autodiff_tape_chunks.rs (native only).
+bring std.tensor
+
+def check_shared_values() -> i64 {
+    // x is used twice per step: one node with two uses, not a copied tree.
+    val x0 = tape(1.0)
+    var x = x0
+    for _i in 0..40 {
+        x = x * 0.5 + x * 0.5
+    }
+    val _ = backward(x)
+    assert(grad(x0) == 1.0)
+    return 0
+}
+
+def check_long_chain() -> i64 {
+    // 60,000 steps: natively this overflowed the stack from about 50,000.
+    val w = tape(2.0)
+    var acc = tape(0.0)
+    for _i in 0..60000 {
+        acc = acc + w * 0.5
+    }
+    val _ = backward(acc)
+    assert(grad(w) == 30000.0)
+    return 0
+}
+
+def check_tensor_graphs() -> i64 {
+    val half = tensor_ad_from_data(list(0.5), list(1))
+    val one = tensor_ad_from_data(list(1.0), list(1))
+    // Shared: a tensor used twice per step.
+    val x0 = tensor_ad_parameter(tensor_ad_from_data(list(1.0), list(1)))
+    var x = tensor_ad_mul(&x0, one)
+    for _i in 0..40 {
+        x = tensor_ad_add(tensor_ad_mul(x, half), tensor_ad_mul(x, half))
+    }
+    val _ = tensor_ad_backward(tensor_ad_sum(x))
+    assert(tensor_ad_item(tensor_ad_grad(x0)) == 1.0)
+    // Long: freeing the end of the chain released it link by link.
+    val w = tensor_ad_parameter(tensor_ad_from_data(list(2.0), list(1)))
+    var acc = tensor_ad_from_data(list(0.0), list(1))
+    for _i in 0..50000 {
+        acc = tensor_ad_add(acc, tensor_ad_mul(w, half))
+    }
+    val _b = tensor_ad_backward(tensor_ad_sum(acc))
+    assert(tensor_ad_item(tensor_ad_grad(w)) == 25000.0)
+    return 0
+}
+
+def main() -> i64 {
+    assert(check_shared_values() == 0)
+    assert(check_long_chain() == 0)
+    assert(check_tensor_graphs() == 0)
+    println("long autodiff graphs ok")
+    return 0
+}

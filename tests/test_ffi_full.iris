@@ -69,6 +69,42 @@ def check_float_returns() -> i64 {
     0
 }
 
+// `f64`, `str` and `void` calls with three arguments: native code called
+// them with the first two and dropped the rest, while the interpreter passed
+// all three (known-issues #161).
+def check_three_argument_returns() -> i64 {
+    val h = lib_open("./iris_ffitest.dll");
+    assert(h != -1);
+    assert(ffi_call_f64(h, "t_f64_three", 1, 2, 3) == 2.125);
+    assert(ffi_call_str(h, "t_str_three", 1, 2, 3) == "three-ok");
+    assert(ffi_call_void(h, "t_void_three", 1, 2, 3) == 0);
+    assert(ffi_call_i64(h, "t_last_void") == 321);
+    lib_close(h);
+    0
+}
+
+// The plain calls pass a real number as C passes one. They sent its bits as a
+// whole number, so `ffi_call_f64(m, "sqrt", 144.0)` gave a wrong answer.
+def check_plain_calls_with_reals() -> i64 {
+    val h = lib_open("./iris_ffitest.dll");
+    assert(h != -1);
+    assert(ffi_call_f64(h, "t_eight_reals", 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0) == 204.0);
+    val half: f32 = 0.5;
+    assert(ffi_call_f64(h, "t_mixed", 1, 2.5, -3, 0.25, half, "four") == 1.0 + 25.0 - 300.0 + 250.0 + 5000.0 + 400000.0);
+    assert(ffi_call_i64(h, "t_whole_of", 41.75, 1) == 42);
+    assert(ffi_call_str(h, "t_sign", -0.5) == "minus");
+    assert(ffi_call_str(h, "t_sign", 0.5) == "plus");
+    assert(ffi_call_void(h, "t_keep", 6.25, 4) == 0);
+    assert(ffi_call_i64(h, "t_last_void") == 25);
+    assert(rust_call_f64(h, "t_half_of", 9.0) == 4.5);
+    assert(rust_call_i64(h, "t_whole_of", 41.75, 1) == 42);
+    // A function that is not there still gives what it gave before.
+    assert(ffi_call_i64(h, "t_nothing", 1.5) == -1);
+    assert(ffi_call_str(h, "t_nothing", 1.5) == "");
+    lib_close(h);
+    0
+}
+
 def check_string_return() -> i64 {
     val h = lib_open("./iris_ffitest.dll");
     assert(h != -1);
@@ -112,6 +148,62 @@ def check_out_cells() -> i64 {
     0
 }
 
+// Every kind of argument and result. A `double` travels in another register than a
+// whole number, and an `int` or `bool` leaves the rest of its register undefined:
+// `sqrt(9.0)` gave 0 and `atoi("-1")` gave 4294967295 before these functions.
+def check_every_kind() -> i64 {
+    val h = lib_open_any(&list("./iris_no_such.dll", "./iris_ffitest.dll")).unwrap();
+    assert(is_err(lib_open_any(&list("./iris_no_such.dll"))));
+    assert(lib_has(h, "t_mixed") && !lib_has(h, "t_nothing") && !lib_has(0, "t_mixed"));
+
+    val mixed = list(CArg.Int(1), CArg.Real(2.5), CArg.Int(-3), CArg.Real(0.25), CArg.Real32(0.5), CArg.Text("four"));
+    assert(c_call_f64(h, "t_mixed", &mixed).unwrap() == 1.0 + 25.0 - 300.0 + 250.0 + 5000.0 + 400000.0);
+    assert(c_call_f32(h, "t_half", &list(CArg.Real32(10.5), CArg.Int(3), CArg.Real32(0.5))).unwrap() == 9.0);
+
+    val reals: list<CArg> = list();
+    for i in 1..9 { list_push(reals, CArg.Real(to_f64(i))); }
+    assert(c_call_f64(h, "t_eight_reals", &reals).unwrap() == 204.0);
+
+    val long = list(CArg.Int(1), CArg.Int(2), CArg.Int(3), CArg.Real(4.0), CArg.Int(5), CArg.Real(6.0), CArg.Int(7), CArg.Real32(8.0));
+    assert(c_call_f64(h, "t_long_mix", &long).unwrap() == 204.0);
+
+    assert(c_call_i32(h, "t_int", &list(CArg.Int(5))).unwrap() == -5);
+    assert(c_call_i32(h, "t_int", &list(CArg.Int(-2147483647))).unwrap() == 2147483647);
+    assert(c_call_bool(h, "t_is_big", &list(CArg.Real(100.5))).unwrap());
+    assert(!c_call_bool(h, "t_is_big", &list(CArg.Real(99.5))).unwrap());
+    assert(c_call_i64(h, "t_zero", &list()).unwrap() == 7);
+    val eight: list<CArg> = list();
+    for _ in 0..8 { list_push(eight, CArg.Int(1)); }
+    assert(c_call_i64(h, "t_eight", &eight).unwrap() == 36);
+    assert(ffi_call_args(h, "t_three", 1, 20, 300) == 321);
+
+    // Memory that goes in, and memory that comes out.
+    val xs = OwnedCell { cell: out_from_f64s(&list(0.5, 1.5, 40.0)) };
+    assert(c_call_f64(h, "t_sum", &list(CArg.Int(xs.cell), CArg.Int(3))).unwrap() == 42.0);
+    val squares = OwnedCell { cell: out_new(40) };
+    assert(c_call_void(h, "t_squares", &list(CArg.Int(squares.cell), CArg.Int(5))).unwrap());
+    assert(out_i64s(squares.cell, 5) == list(0, 1, 4, 9, 16));
+
+    // What cannot be called says why.
+    assert(c_call_i64(h, "t_nothing", &list()).unwrap_err() == "the library has no function t_nothing");
+    assert(is_err(c_call_i64(0, "t_zero", &list())));
+    // Up to 24 arguments: the last ones by their place.
+    val twenty: list<CArg> = list();
+    for i in 1..21 { list_push(twenty, CArg.Int(i)); }
+    assert(c_call_i64(h, "t_twenty", &twenty).unwrap() == 78 + 100 * 112 + 200000);
+    assert(ffi_call_i64(h, "t_twenty", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20) == 211278);
+    for _ in 0..5 { list_push(twenty, CArg.Int(1)); }
+    assert(contains(c_call_i64(h, "t_twenty", &twenty).unwrap_err(), "at most 24"));
+    lib_close(h);
+    0
+}
+
+def check_owned_library() -> i64 {
+    val m = OwnedLib { handle: lib_open("./iris_ffitest.dll") };
+    assert(lib_call(m.handle, "t_zero") == 7);
+    0
+}
+
 def check_rust_aliases() -> i64 {
     // `rust_open`/`rust_i64`/`rust_f64` are the same dispatch under a name that
     // documents intent -- a Rust cdylib exports C symbols like any other
@@ -151,6 +243,8 @@ def check_python_bridge() -> i64 {
     // bridge shells out rather than embedding, so these are asserted on their
     // observable results.
     assert(py_exec("x = 1 + 1") == 0);
+    assert(py_eval("6 * 7") == "42");
+    assert(py_call("os.path", "basename", "/a/b/report.txt") == "report.txt");
     assert(len(py_version()) > 0);
     assert(starts_with(py_version(), "Python"));
 
@@ -166,9 +260,9 @@ def main() -> i64 {
     val a = check_open_and_zero_arg();
     val b = check_integer_args();
     val c = check_float_returns();
-    val d = check_string_return();
+    val d = check_string_return() + check_three_argument_returns() + check_plain_calls_with_reals();
     val e = check_out_cells();
-    val f = check_rust_aliases();
+    val f = check_rust_aliases() + check_every_kind() + check_owned_library();
     val g = check_missing_symbol_is_not_a_wrong_answer();
     val p = check_python_bridge();
     assert(a + b + c + d + e + f + g + p == 0);

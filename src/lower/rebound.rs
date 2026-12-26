@@ -1,8 +1,11 @@
-//! AST and THIR rebound-variable, captured-mutation, and taped-inlining analyses.
+//! AST and THIR rebound-variable, and captured-mutation analyses.
 
-use crate::parser::ast::{AstBlock, AstExpr, AstStmt};
+use crate::parser::ast::{AstBlock, AstExpr, AstHandlerArm, AstStmt};
 
+use super::control::Code;
+use super::patterns::sure_names_in;
 use super::{synth_marker_at, SynthMarker};
+use crate::thir::{ThirBlock, ThirExpr, ThirExprKind, ThirStmt};
 
 fn push_rebound_name(names: &mut Vec<String>, name: &str) {
     if name != "_" && !names.iter().any(|n| n == name) {
@@ -10,42 +13,74 @@ fn push_rebound_name(names: &mut Vec<String>, name: &str) {
     }
 }
 
-pub(super) fn find_rebound_vars_thir(
-    then_blk: &crate::thir::ThirBlock,
-    else_blk: Option<&crate::thir::ThirBlock>,
-) -> Option<Vec<String>> {
-    let mut names: Vec<String> = Vec::new();
-    collect_rebound_vars_in_thir_block(then_blk, &mut names, true)?;
-    if let Some(else_blk) = else_blk {
-        for name in find_rebound_vars_thir_block(else_blk, false) {
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
+/// Adds to `names` what `find` finds in a scope that has declared `own`:
+/// those are its own variables, not the ones around it.
+fn push_from_scope<'a>(
+    names: &mut Vec<String>,
+    own: impl IntoIterator<Item = &'a str>,
+    find: impl FnOnce(&mut Vec<String>),
+) {
+    let mut found = Vec::new();
+    find(&mut found);
+    for name in own {
+        found.retain(|n| n != name);
     }
-    // Filter to outer scope happens in caller; here just return all.
-    Some(names)
+    for name in &found {
+        push_rebound_name(names, name);
+    }
 }
 
-pub(super) fn find_rebound_vars_thir_block(
-    block: &crate::thir::ThirBlock,
-    include_lets: bool,
-) -> Vec<String> {
+/// The variable that gets a new value when a part of it, `place`, is written:
+/// `r` for `r.n`, `r.inner.n` and `r.row[i]`. None for `xs[i]`, whose elements
+/// are written where they are.
+fn changed_by_part_thir(place: &ThirExpr) -> Option<&str> {
+    let (mut cur, mut part) = (place, false);
+    loop {
+        (cur, part) = match &cur.kind {
+            ThirExprKind::Field { base, .. } | ThirExprKind::TupleIndex { base, .. } => {
+                (base, true)
+            }
+            ThirExprKind::Index { base, .. } => (base, false),
+            ThirExprKind::Value { name, .. } if part => return Some(name),
+            _ => return None,
+        };
+    }
+}
+
+/// AST counterpart of [`changed_by_part_thir`].
+fn changed_by_part(place: &AstExpr) -> Option<&str> {
+    let (mut cur, mut part) = (place, false);
+    loop {
+        (cur, part) = match cur {
+            AstExpr::FieldAccess { base, .. } | AstExpr::TupleIndex { base, .. } => (base, true),
+            AstExpr::Index { base, .. } => (base, false),
+            AstExpr::Ident(id) if part => return Some(&id.name),
+            _ => return None,
+        };
+    }
+}
+
+pub(super) fn find_rebound_vars_thir_block(block: &crate::thir::ThirBlock) -> Vec<String> {
     let mut names = Vec::new();
-    collect_rebound_vars_in_thir_block(block, &mut names, include_lets);
+    collect_rebound_vars_in_thir_block(block, &mut names);
     names
 }
 
 pub(super) fn collect_rebound_vars_in_thir_block(
     block: &crate::thir::ThirBlock,
     names: &mut Vec<String>,
-    include_lets: bool,
 ) -> Option<()> {
+    let mut own: Vec<&str> = Vec::new();
     for stmt in &block.stmts {
-        collect_rebound_vars_in_thir_stmt(stmt, names, include_lets)?;
+        push_from_scope(names, own.iter().copied(), |found| {
+            let _ = collect_rebound_vars_in_thir_stmt(stmt, found);
+        });
+        own.extend(declared_thir(stmt));
     }
     if let Some(tail) = &block.tail {
-        collect_rebound_vars_in_thir_expr(tail, names)?;
+        push_from_scope(names, own, |found| {
+            let _ = collect_rebound_vars_in_thir_expr(tail, found);
+        });
     }
     Some(())
 }
@@ -53,13 +88,9 @@ pub(super) fn collect_rebound_vars_in_thir_block(
 pub(super) fn collect_rebound_vars_in_thir_stmt(
     stmt: &crate::thir::ThirStmt,
     names: &mut Vec<String>,
-    include_lets: bool,
 ) -> Option<()> {
     match &stmt.kind {
-        crate::thir::ThirStmtKind::Let { name, init, .. } => {
-            if include_lets {
-                push_rebound_name(names, name);
-            }
+        crate::thir::ThirStmtKind::Let { init, .. } => {
             collect_rebound_vars_in_thir_expr(init, names)?;
             Some(())
         }
@@ -69,30 +100,29 @@ pub(super) fn collect_rebound_vars_in_thir_stmt(
         }
         crate::thir::ThirStmtKind::While { cond, body, .. } => {
             collect_rebound_vars_in_thir_expr(cond, names)?;
-            collect_rebound_vars_in_thir_block(body, names, false)?;
+            collect_rebound_vars_in_thir_block(body, names)?;
             Some(())
         }
         crate::thir::ThirStmtKind::Loop { body, .. } => {
-            collect_rebound_vars_in_thir_block(body, names, false)?;
+            collect_rebound_vars_in_thir_block(body, names)?;
             Some(())
         }
         crate::thir::ThirStmtKind::ForRange {
-            var,
             start,
             end,
             step,
+            var,
             body,
             ..
         } => {
-            if include_lets {
-                push_rebound_name(names, var);
-            }
             collect_rebound_vars_in_thir_expr(start, names)?;
             collect_rebound_vars_in_thir_expr(end, names)?;
             if let Some(st) = step {
                 collect_rebound_vars_in_thir_expr(st, names)?;
             }
-            collect_rebound_vars_in_thir_block(body, names, false)?;
+            push_from_scope(names, [var.as_str()], |found| {
+                let _ = collect_rebound_vars_in_thir_block(body, found);
+            });
             Some(())
         }
         crate::thir::ThirStmtKind::ParFor {
@@ -102,35 +132,27 @@ pub(super) fn collect_rebound_vars_in_thir_stmt(
             body,
             ..
         } => {
-            if include_lets {
-                push_rebound_name(names, var);
-            }
             collect_rebound_vars_in_thir_expr(start, names)?;
             collect_rebound_vars_in_thir_expr(end, names)?;
-            collect_rebound_vars_in_thir_block(body, names, false)?;
+            push_from_scope(names, [var.as_str()], |found| {
+                let _ = collect_rebound_vars_in_thir_block(body, found);
+            });
             Some(())
         }
         crate::thir::ThirStmtKind::ForEach {
             var, iter, body, ..
         } => {
-            if include_lets {
-                push_rebound_name(names, var);
-            }
             collect_rebound_vars_in_thir_expr(iter, names)?;
-            collect_rebound_vars_in_thir_block(body, names, false)?;
+            push_from_scope(names, [var.as_str()], |found| {
+                let _ = collect_rebound_vars_in_thir_block(body, found);
+            });
             Some(())
         }
         crate::thir::ThirStmtKind::Assign { target, value, .. } => {
-            let mut cur = target;
-            while let crate::thir::ThirExprKind::Field { base, .. }
-            | crate::thir::ThirExprKind::TupleIndex { base, .. } = &cur.kind
-            {
-                cur = base;
-            }
-            if let crate::thir::ThirExprKind::Value { name, .. } = &cur.kind {
-                if !names.contains(name) {
-                    names.push(name.clone());
-                }
+            if let ThirExprKind::Value { name, .. } = &target.kind {
+                push_rebound_name(names, name);
+            } else if let Some(name) = changed_by_part_thir(target) {
+                push_rebound_name(names, name);
             }
             collect_rebound_vars_in_thir_expr(target, names)?;
             collect_rebound_vars_in_thir_expr(value, names)?;
@@ -143,20 +165,18 @@ pub(super) fn collect_rebound_vars_in_thir_stmt(
             Some(())
         }
         crate::thir::ThirStmtKind::Spawn { body, group } => {
-            collect_rebound_vars_in_thir_block(body, names, false)?;
+            collect_rebound_vars_in_thir_block(body, names)?;
             if let Some(g) = group {
                 collect_rebound_vars_in_thir_expr(g, names)?;
             }
             Some(())
         }
         crate::thir::ThirStmtKind::Mask { body, .. } => {
-            collect_rebound_vars_in_thir_block(body, names, false)
+            collect_rebound_vars_in_thir_block(body, names)
         }
         crate::thir::ThirStmtKind::Handle { expr, arms, .. } => {
             collect_rebound_vars_in_thir_expr(expr, names)?;
-            for arm in arms {
-                collect_rebound_vars_in_thir_expr(&arm.body, names)?;
-            }
+            collect_rebound_vars_in_thir_handlers(arms, names);
             Some(())
         }
         crate::thir::ThirStmtKind::Defer(expr) | crate::thir::ThirStmtKind::Yield(expr) => {
@@ -165,10 +185,12 @@ pub(super) fn collect_rebound_vars_in_thir_stmt(
         crate::thir::ThirStmtKind::Select { arms, default } => {
             for arm in arms {
                 collect_rebound_vars_in_thir_expr(&arm.channel, names)?;
-                collect_rebound_vars_in_thir_block(&arm.body, names, false)?;
+                push_from_scope(names, [arm.binding.as_str()], |found| {
+                    let _ = collect_rebound_vars_in_thir_block(&arm.body, found);
+                });
             }
             if let Some(d) = default {
-                collect_rebound_vars_in_thir_block(d, names, false)?;
+                collect_rebound_vars_in_thir_block(d, names)?;
             }
             Some(())
         }
@@ -184,6 +206,14 @@ pub(super) fn collect_rebound_vars_in_thir_expr(
 ) -> Option<()> {
     match &expr.kind {
         crate::thir::ThirExprKind::Literal(_) | crate::thir::ThirExprKind::Value { .. } => Some(()),
+        // `&mut p.f` writes the field back after the call, rebinding `p`
+        // (#193).
+        crate::thir::ThirExprKind::RefMut(inner) => {
+            if let Some(name) = changed_by_part_thir(inner) {
+                push_rebound_name(names, name);
+            }
+            collect_rebound_vars_in_thir_expr(inner, names)
+        }
         crate::thir::ThirExprKind::BinOp { lhs, rhs, .. } => {
             collect_rebound_vars_in_thir_expr(lhs, names)?;
             collect_rebound_vars_in_thir_expr(rhs, names)?;
@@ -194,7 +224,6 @@ pub(super) fn collect_rebound_vars_in_thir_expr(
         | crate::thir::ThirExprKind::Await(expr)
         | crate::thir::ThirExprKind::Try(expr)
         | crate::thir::ThirExprKind::Ref(expr)
-        | crate::thir::ThirExprKind::RefMut(expr)
         | crate::thir::ThirExprKind::Deref(expr)
         | crate::thir::ThirExprKind::Move(expr)
         | crate::thir::ThirExprKind::Unsafe(expr)
@@ -213,7 +242,18 @@ pub(super) fn collect_rebound_vars_in_thir_expr(
             }
             Some(())
         }
-        crate::thir::ThirExprKind::MethodCall { receiver, args, .. } => {
+        crate::thir::ThirExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            // `p.f.m()` with `m(self: &mut T)` writes `p.f` back (#194).
+            if super::is_mut_self_method(method) {
+                if let Some(name) = changed_by_part_thir(receiver) {
+                    push_rebound_name(names, name);
+                }
+            }
             collect_rebound_vars_in_thir_expr(receiver, names)?;
             for a in args {
                 collect_rebound_vars_in_thir_expr(a, names)?;
@@ -227,7 +267,7 @@ pub(super) fn collect_rebound_vars_in_thir_expr(
             Some(())
         }
         crate::thir::ThirExprKind::Mask { body, .. } => {
-            collect_rebound_vars_in_thir_block(body, names, false)?;
+            collect_rebound_vars_in_thir_block(body, names)?;
             Some(())
         }
         crate::thir::ThirExprKind::StructLit { fields, spread, .. } => {
@@ -251,37 +291,41 @@ pub(super) fn collect_rebound_vars_in_thir_expr(
             else_block,
         } => {
             collect_rebound_vars_in_thir_expr(cond, names)?;
-            collect_rebound_vars_in_thir_block(then_block, names, false)?;
+            collect_rebound_vars_in_thir_block(then_block, names)?;
             if let Some(else_block) = else_block {
-                collect_rebound_vars_in_thir_block(else_block, names, false)?;
+                collect_rebound_vars_in_thir_block(else_block, names)?;
             }
             Some(())
         }
-        crate::thir::ThirExprKind::Block(b) => collect_rebound_vars_in_thir_block(b, names, false),
+        crate::thir::ThirExprKind::Block(b) => collect_rebound_vars_in_thir_block(b, names),
         crate::thir::ThirExprKind::When {
             scrutinee, arms, ..
         } => {
             collect_rebound_vars_in_thir_expr(scrutinee, names)?;
             for arm in arms {
-                if let Some(guard) = &arm.guard {
-                    collect_rebound_vars_in_thir_expr(guard, names)?;
-                }
-                collect_rebound_vars_in_thir_expr(&arm.body, names)?;
+                push_from_scope(names, sure_names_in(&arm.pattern), |found| {
+                    if let Some(guard) = &arm.guard {
+                        let _ = collect_rebound_vars_in_thir_expr(guard, found);
+                    }
+                    let _ = collect_rebound_vars_in_thir_expr(&arm.body, found);
+                });
             }
             Some(())
         }
         crate::thir::ThirExprKind::Handle { expr, arms, .. } => {
             collect_rebound_vars_in_thir_expr(expr, names)?;
-            for arm in arms {
-                collect_rebound_vars_in_thir_expr(&arm.body, names)?;
-            }
+            collect_rebound_vars_in_thir_handlers(arms, names);
             Some(())
         }
         crate::thir::ThirExprKind::TryCatch {
-            body, catch_body, ..
+            body,
+            catch_param,
+            catch_body,
         } => {
             collect_rebound_vars_in_thir_expr(body, names)?;
-            collect_rebound_vars_in_thir_expr(catch_body, names)?;
+            push_from_scope(names, [catch_param.as_str()], |found| {
+                let _ = collect_rebound_vars_in_thir_expr(catch_body, found);
+            });
             Some(())
         }
         crate::thir::ThirExprKind::NullCoal { expr, default } => {
@@ -315,135 +359,253 @@ pub(super) fn collect_rebound_vars_in_thir_expr(
             }
             Some(())
         }
-        crate::thir::ThirExprKind::Lambda { body, .. } => {
-            collect_rebound_vars_in_thir_expr(body, names)
+        crate::thir::ThirExprKind::Lambda { params, body } => {
+            push_from_scope(names, params.iter().map(|p| p.name.as_str()), |found| {
+                let _ = collect_rebound_vars_in_thir_expr(body, found);
+            });
+            Some(())
         }
     }
 }
 
-/// True when `block` is built only from forms this inliner fully traverses.
-///
-/// A whitelist, not a `return` detector, and deliberately so. A `return` can
-/// only be reached through a block, and blocks appear in exactly two expression
-/// forms (`If` and `Mask`) -- but reaching those means recursing through every
-/// expression variant, and the nearest existing walker
-/// (`collect_rebound_vars_in_expr`) covers 33 of roughly a hundred. Missing one
-/// branch would mean inlining a body whose `return` terminates the *caller*: a
-/// miscompile, not a missed optimisation. Whitelisting inverts the failure --
-/// an unrecognised form declines the inline, and the program merely gets the
-/// same error it did before.
-pub(super) fn taped_inline_ok_block(block: &AstBlock) -> bool {
-    taped_inline_ok_block_with_terminal_return(block, true)
+fn collect_rebound_vars_in_thir_handlers(
+    arms: &[crate::thir::ThirHandlerArm],
+    names: &mut Vec<String>,
+) {
+    for arm in arms {
+        let own = arm.params.iter().chain(&arm.resume_param);
+        push_from_scope(names, own.map(String::as_str), |found| {
+            let _ = collect_rebound_vars_in_thir_expr(&arm.body, found);
+        });
+    }
 }
 
-/// Checks a block used by taped-call inlining.
-///
-/// Only the callee's outermost block may use a final `return expr` as its
-/// result. A final return in an `if` arm is still an early return from the
-/// callee, and lowering that arm inline would emit a return from the caller.
-pub(super) fn taped_inline_ok_block_with_terminal_return(
-    block: &AstBlock,
-    allow_terminal_return: bool,
-) -> bool {
-    let (stmts, has_terminal_return) = if allow_terminal_return && block.tail.is_none() {
-        match block.stmts.split_last() {
-            Some((
-                AstStmt::Return {
-                    value: Some(value), ..
-                },
-                prefix,
-            )) => (prefix, taped_inline_ok_expr(value)),
-            _ => (block.stmts.as_slice(), false),
+/// Whether `body` changes part of the variable `name` in place (`name[i] = v`)
+/// or lends it with `&mut`. By name: a local that shadows it counts too, which
+/// costs a parameter a copy it did not need.
+pub(super) fn writes_into(body: &AstBlock, name: &str) -> bool {
+    fn root_is(e: &AstExpr, name: &str) -> bool {
+        match e {
+            AstExpr::Ident(id) => id.name == name,
+            AstExpr::Index { base, .. }
+            | AstExpr::FieldAccess { base, .. }
+            | AstExpr::TupleIndex { base, .. } => root_is(base, name),
+            _ => false,
         }
-    } else {
-        (block.stmts.as_slice(), false)
-    };
-    let stmts_ok = stmts.iter().all(|st| match st {
-        AstStmt::Let { init, .. } => taped_inline_ok_expr(init),
-        AstStmt::LetTuple { init, .. } => taped_inline_ok_expr(init),
-        AstStmt::Expr(e) => taped_inline_ok_expr(e),
-        AstStmt::Assign { target, value, .. } => {
-            taped_inline_ok_expr(target) && taped_inline_ok_expr(value)
-        }
-        // `return` is the case this exists to reject. `break`/`continue` are
-        // rejected because in an inlined body they would bind to whatever loop
-        // encloses the *call site*. Everything else is simply not traversed.
-        _ => false,
-    });
-    stmts_ok && (block.tail.as_deref().is_some_and(taped_inline_ok_expr) || has_terminal_return)
-}
-
-pub(super) fn taped_inline_ok_expr(expr: &AstExpr) -> bool {
-    match expr {
-        AstExpr::Ident(_)
-        | AstExpr::IntLit { .. }
-        | AstExpr::FloatLit { .. }
-        | AstExpr::BoolLit { .. }
-        | AstExpr::StringLit { .. } => true,
-        AstExpr::BinOp { lhs, rhs, .. } => taped_inline_ok_expr(lhs) && taped_inline_ok_expr(rhs),
-        AstExpr::UnaryOp { expr, .. } => taped_inline_ok_expr(expr),
-        AstExpr::Cast { expr, .. } => taped_inline_ok_expr(expr),
-        AstExpr::FieldAccess { base, .. } => taped_inline_ok_expr(base),
-        AstExpr::Tuple { elements, .. } => elements.iter().all(taped_inline_ok_expr),
-        AstExpr::Index { base, indices, .. } => {
-            taped_inline_ok_expr(base) && indices.iter().all(taped_inline_ok_expr)
-        }
-        AstExpr::Call {
-            args, named_args, ..
-        } => {
-            args.iter().all(taped_inline_ok_expr)
-                && named_args.iter().all(|(_, e)| taped_inline_ok_expr(e))
-        }
-        AstExpr::MethodCall { base, args, .. } => {
-            taped_inline_ok_expr(base) && args.iter().all(taped_inline_ok_expr)
-        }
-        // The one block-bearing form worth supporting: a helper whose body is
-        // `if cond { a } else { b }`. Both arms are checked by the same rule.
+    }
+    fn stmts_write(stmts: &[AstStmt], name: &str) -> bool {
+        stmts.iter().any(|s| match s {
+            AstStmt::Assign { target, .. } => {
+                !matches!(**target, AstExpr::Ident(_)) && root_is(target, name)
+            }
+            AstStmt::While { body, .. }
+            | AstStmt::Loop { body, .. }
+            | AstStmt::MaskStmt { body, .. }
+            | AstStmt::ForRange { body, .. }
+            | AstStmt::ParFor { body, .. }
+            | AstStmt::ForEach { body, .. } => stmts_write(&body.stmts, name),
+            AstStmt::Spawn { body, .. } => stmts_write(body, name),
+            AstStmt::Select { arms, default, .. } => {
+                arms.iter().any(|a| stmts_write(&a.body.stmts, name))
+                    || default
+                        .as_ref()
+                        .is_some_and(|d| stmts_write(&d.stmts, name))
+            }
+            _ => false,
+        })
+    }
+    if stmts_write(&body.stmts, name) {
+        return true;
+    }
+    let mut found = false;
+    crate::pass::lint::walk_block_exprs(body, &mut |e: &AstExpr| match e {
+        AstExpr::RefMut { expr, .. } => found |= root_is(expr, name),
         AstExpr::If {
-            cond,
             then_block,
             else_block,
             ..
         } => {
-            taped_inline_ok_expr(cond)
-                && taped_inline_ok_block_with_terminal_return(then_block, false)
-                && else_block.as_ref().map_or(true, |block| {
-                    taped_inline_ok_block_with_terminal_return(block, false)
-                })
+            found |= stmts_write(&then_block.stmts, name)
+                || else_block
+                    .as_ref()
+                    .is_some_and(|b| stmts_write(&b.stmts, name));
         }
-        _ => false,
+        AstExpr::Block(b) | AstExpr::Mask { body: b, .. } => found |= stmts_write(&b.stmts, name),
+        _ => {}
+    });
+    found
+}
+
+/// The variables that a part of the program lends mutably, and those it
+/// changes. A name that is declared in it hides the variable around it, and
+/// does not count.
+#[derive(Default)]
+pub(super) struct MutBorrows {
+    /// Lent by `&mut name`. Such a variable is kept in a cell, so `&mut r`
+    /// of a binding `r: &mut T` is a `&mut &mut T`.
+    explicit: std::collections::HashSet<String>,
+    /// Lent as the receiver of a `self: &mut T` method (#194). A binding
+    /// that is already a `&mut T` is passed on as it is.
+    receivers: std::collections::HashSet<String>,
+    /// Assigned, or a part of it is.
+    changed: std::collections::HashSet<String>,
+}
+
+impl MutBorrows {
+    /// Whether a new binding `name`, which is a `&mut T` when
+    /// `is_mut_ref`, must be kept in a cell. Before, a `&mut T` binding lent
+    /// by `&mut name` was passed on as well, so `&mut p` of `p: &mut i64`
+    /// became a `&mut i64` and `**pp = 99` was refused.
+    pub(super) fn needs_cell(&self, name: &str, is_mut_ref: bool) -> bool {
+        self.explicit.contains(name) || (!is_mut_ref && self.receivers.contains(name))
+    }
+
+    /// Whether `name` is assigned, or a part of it is.
+    pub(super) fn changes(&self, name: &str) -> bool {
+        self.changed.contains(name)
+    }
+
+    /// What `code` lends and changes of the variables around it. The body of
+    /// a closure, a `spawn` or a `par for` in it is a function of its own,
+    /// and is not looked into.
+    pub(super) fn of(code: Code) -> MutBorrows {
+        let mut lent = MutBorrows::default();
+        match code {
+            Code::Ast(e) => collect_mut_borrowed_in_expr(e, &mut lent),
+            Code::AstBlock(b) => collect_mut_borrowed_in_block(b, &mut lent),
+            Code::Thir(e) => collect_mut_borrowed_in_thir_expr(e, &mut lent),
+            Code::ThirBlock(b) => collect_mut_borrowed_in_thir_block(b, &mut lent),
+        }
+        lent.changed.extend(code.assigns());
+        lent
+    }
+
+    fn lends(&self, name: &str) -> bool {
+        self.explicit.contains(name) || self.receivers.contains(name)
+    }
+
+    /// Adds what `find` finds in a scope that has declared `own`: those are
+    /// its own variables, not the ones around it.
+    fn add_scope<'a>(
+        &mut self,
+        own: impl IntoIterator<Item = &'a str>,
+        find: impl FnOnce(&mut MutBorrows),
+    ) {
+        let mut found = MutBorrows::default();
+        find(&mut found);
+        for name in own {
+            found.explicit.remove(name);
+            found.receivers.remove(name);
+        }
+        self.explicit.extend(found.explicit);
+        self.receivers.extend(found.receivers);
     }
 }
 
-/// Scans a block for local variable names whose `&mut name` reference is taken.
-///
-/// Used during lowering to allocate mutable cell slots for those variables so
-/// `*ref = val` writes propagate back to reads of the original binding. Nested
-/// `Lambda`, `Spawn`, and `ParFor` bodies form separate lowered functions and are
-/// excluded so shadowed parameter names do not pollute outer scopes.
-pub(super) fn find_mut_borrowed_vars(block: &AstBlock) -> std::collections::HashSet<String> {
-    let mut names = std::collections::HashSet::new();
-    collect_mut_borrowed_in_block(block, &mut names);
-    names
+/// The statements of a block and its value.
+#[derive(Clone, Copy)]
+pub(super) enum Stmts<'a> {
+    Ast(&'a [AstStmt], Option<&'a AstExpr>),
+    Thir(&'a [ThirStmt], Option<&'a ThirExpr>),
 }
 
-/// Expression-level sibling of [`find_mut_borrowed_vars`] for lambda bodies.
-pub(super) fn find_mut_borrowed_vars_expr(expr: &AstExpr) -> std::collections::HashSet<String> {
-    let mut names = std::collections::HashSet::new();
-    collect_mut_borrowed_in_expr(expr, &mut names);
-    names
+impl<'a> Stmts<'a> {
+    pub(super) fn of_ast(block: &'a AstBlock) -> Stmts<'a> {
+        Stmts::Ast(&block.stmts, block.tail.as_deref())
+    }
+
+    pub(super) fn of_thir(block: &'a ThirBlock) -> Stmts<'a> {
+        Stmts::Thir(&block.stmts, block.tail.as_deref())
+    }
+
+    /// What each statement declares, and how the rest of the block lends it.
+    pub(super) fn lends(self) -> Vec<MutBorrows> {
+        let mut anywhere = MutBorrows::default();
+        let (names, declares): (Vec<Vec<&str>>, _) = match self {
+            Stmts::Ast(stmts, tail) => {
+                for stmt in stmts {
+                    collect_mut_borrowed_in_stmt(stmt, &mut anywhere);
+                }
+                if let Some(tail) = tail {
+                    collect_mut_borrowed_in_expr(tail, &mut anywhere);
+                }
+                (stmts.iter().map(declared).collect(), stmts.len())
+            }
+            Stmts::Thir(stmts, tail) => {
+                for stmt in stmts {
+                    collect_mut_borrowed_in_thir_stmt(stmt, &mut anywhere);
+                }
+                if let Some(tail) = tail {
+                    collect_mut_borrowed_in_thir_expr(tail, &mut anywhere);
+                }
+                let own = |s: &'a ThirStmt| declared_thir(s).into_iter().collect();
+                (stmts.iter().map(own).collect(), stmts.len())
+            }
+        };
+        (0..declares)
+            .map(|at| {
+                let mut lent = MutBorrows::default();
+                if names[at].iter().any(|name| anywhere.lends(name)) {
+                    self.after(at).collect(&mut lent);
+                }
+                lent
+            })
+            .collect()
+    }
+
+    fn after(self, at: usize) -> Stmts<'a> {
+        match self {
+            Stmts::Ast(stmts, tail) => Stmts::Ast(&stmts[at + 1..], tail),
+            Stmts::Thir(stmts, tail) => Stmts::Thir(&stmts[at + 1..], tail),
+        }
+    }
+
+    fn collect(self, out: &mut MutBorrows) {
+        let mut own: Vec<&str> = Vec::new();
+        match self {
+            Stmts::Ast(stmts, tail) => {
+                for stmt in stmts {
+                    out.add_scope(own.iter().copied(), |found| {
+                        collect_mut_borrowed_in_stmt(stmt, found)
+                    });
+                    own.extend(declared(stmt));
+                }
+                if let Some(tail) = tail {
+                    out.add_scope(own, |found| collect_mut_borrowed_in_expr(tail, found));
+                }
+            }
+            Stmts::Thir(stmts, tail) => {
+                for stmt in stmts {
+                    out.add_scope(own.iter().copied(), |found| {
+                        collect_mut_borrowed_in_thir_stmt(stmt, found)
+                    });
+                    own.extend(declared_thir(stmt));
+                }
+                if let Some(tail) = tail {
+                    out.add_scope(own, |found| collect_mut_borrowed_in_thir_expr(tail, found));
+                }
+            }
+        }
+    }
 }
 
-/// THIR expression sibling of [`find_mut_borrowed_vars_expr`].
-pub(super) fn find_mut_borrowed_vars_thir_expr(
-    expr: &crate::thir::ThirExpr,
-) -> std::collections::HashSet<String> {
-    let mut names = std::collections::HashSet::new();
-    collect_mut_borrowed_in_thir_expr(expr, &mut names);
-    names
+/// The names that `stmt` declares for the statements after it.
+fn declared(stmt: &AstStmt) -> Vec<&str> {
+    match stmt {
+        AstStmt::Let { name, .. } => vec![&name.name],
+        AstStmt::LetTuple { names, .. } => names.iter().map(|n| n.name.as_str()).collect(),
+        _ => Vec::new(),
+    }
 }
 
-fn collect_mut_borrowed_in_block(block: &AstBlock, out: &mut std::collections::HashSet<String>) {
+fn declared_thir(stmt: &ThirStmt) -> Option<&str> {
+    match &stmt.kind {
+        crate::thir::ThirStmtKind::Let { name, .. } => Some(name),
+        _ => None,
+    }
+}
+
+fn collect_mut_borrowed_in_block(block: &AstBlock, out: &mut MutBorrows) {
     if block.stmts.is_empty() && block.tail.is_none() {
         match synth_marker_at(block.span) {
             Some(SynthMarker::Block(tb)) => {
@@ -454,6 +616,7 @@ fn collect_mut_borrowed_in_block(block: &AstBlock, out: &mut std::collections::H
                 collect_mut_borrowed_in_thir_expr(&e, out);
                 return;
             }
+            Some(SynthMarker::Default(_)) => return,
             None => {
                 if let Some(tb) = crate::thir::block_at(block.span) {
                     collect_mut_borrowed_in_thir_block(&tb, out);
@@ -462,15 +625,10 @@ fn collect_mut_borrowed_in_block(block: &AstBlock, out: &mut std::collections::H
             }
         }
     }
-    for stmt in &block.stmts {
-        collect_mut_borrowed_in_stmt(stmt, out);
-    }
-    if let Some(tail) = &block.tail {
-        collect_mut_borrowed_in_expr(tail, out);
-    }
+    Stmts::of_ast(block).collect(out);
 }
 
-fn collect_mut_borrowed_in_stmt(stmt: &AstStmt, out: &mut std::collections::HashSet<String>) {
+fn collect_mut_borrowed_in_stmt(stmt: &AstStmt, out: &mut MutBorrows) {
     match stmt {
         AstStmt::Let { init, .. } | AstStmt::LetTuple { init, .. } => {
             collect_mut_borrowed_in_expr(init, out)
@@ -498,6 +656,7 @@ fn collect_mut_borrowed_in_stmt(stmt: &AstStmt, out: &mut std::collections::Hash
             start,
             end,
             step,
+            var,
             body,
             ..
         } => {
@@ -506,22 +665,33 @@ fn collect_mut_borrowed_in_stmt(stmt: &AstStmt, out: &mut std::collections::Hash
             if let Some(s) = step {
                 collect_mut_borrowed_in_expr(s, out);
             }
-            collect_mut_borrowed_in_block(body, out);
+            out.add_scope([var.name.as_str()], |found| {
+                collect_mut_borrowed_in_block(body, found)
+            });
         }
-        AstStmt::ForEach { iter, body, .. } => {
+        AstStmt::ForEach {
+            var, iter, body, ..
+        } => {
             collect_mut_borrowed_in_expr(iter, out);
-            collect_mut_borrowed_in_block(body, out);
+            out.add_scope([var.name.as_str()], |found| {
+                collect_mut_borrowed_in_block(body, found)
+            });
         }
         AstStmt::HandleStmt { expr, arms, .. } => {
             collect_mut_borrowed_in_expr(expr, out);
             for arm in arms {
-                collect_mut_borrowed_in_expr(&arm.body, out);
+                let own = arm.params.iter().chain(&arm.resume_param);
+                out.add_scope(own.map(|p| p.name.as_str()), |found| {
+                    collect_mut_borrowed_in_expr(&arm.body, found)
+                });
             }
         }
         AstStmt::Select { arms, default, .. } => {
             for arm in arms {
                 collect_mut_borrowed_in_expr(&arm.channel, out);
-                collect_mut_borrowed_in_block(&arm.body, out);
+                out.add_scope([arm.binding.as_str()], |found| {
+                    collect_mut_borrowed_in_block(&arm.body, found)
+                });
             }
             if let Some(d) = default {
                 collect_mut_borrowed_in_block(d, out);
@@ -545,11 +715,11 @@ pub(super) fn unwrap_mut_borrow_target_ast(expr: &AstExpr) -> Option<&str> {
     }
 }
 
-fn collect_mut_borrowed_in_expr(expr: &AstExpr, out: &mut std::collections::HashSet<String>) {
+fn collect_mut_borrowed_in_expr(expr: &AstExpr, out: &mut MutBorrows) {
     match expr {
         AstExpr::RefMut { expr: inner, .. } => {
             if let Some(name) = unwrap_mut_borrow_target_ast(inner) {
-                out.insert(name.to_string());
+                out.explicit.insert(name.to_string());
             }
             collect_mut_borrowed_in_expr(inner, out);
         }
@@ -569,14 +739,20 @@ fn collect_mut_borrowed_in_expr(expr: &AstExpr, out: &mut std::collections::Hash
             expr: lhs,
             default: rhs,
             ..
-        }
-        | AstExpr::TryCatch {
-            body: lhs,
-            catch_body: rhs,
-            ..
         } => {
             collect_mut_borrowed_in_expr(lhs, out);
             collect_mut_borrowed_in_expr(rhs, out);
+        }
+        AstExpr::TryCatch {
+            body,
+            catch_param,
+            catch_body,
+            ..
+        } => {
+            collect_mut_borrowed_in_expr(body, out);
+            out.add_scope([catch_param.as_str()], |found| {
+                collect_mut_borrowed_in_expr(catch_body, found)
+            });
         }
         AstExpr::Call {
             args, named_args, ..
@@ -588,7 +764,15 @@ fn collect_mut_borrowed_in_expr(expr: &AstExpr, out: &mut std::collections::Hash
                 collect_mut_borrowed_in_expr(a, out);
             }
         }
-        AstExpr::MethodCall { base, args, .. } => {
+        AstExpr::MethodCall {
+            base, method, args, ..
+        } => {
+            // `x.m()` with `m(self: &mut T)` lends `x` as `&mut x` does (#194).
+            if super::is_mut_self_method(method) {
+                if let Some(name) = unwrap_mut_borrow_target_ast(base) {
+                    out.receivers.insert(name.to_string());
+                }
+            }
             collect_mut_borrowed_in_expr(base, out);
             for a in args {
                 collect_mut_borrowed_in_expr(a, out);
@@ -633,16 +817,21 @@ fn collect_mut_borrowed_in_expr(expr: &AstExpr, out: &mut std::collections::Hash
         } => {
             collect_mut_borrowed_in_expr(scrutinee, out);
             for arm in arms {
-                if let Some(g) = &arm.guard {
-                    collect_mut_borrowed_in_expr(g, out);
-                }
-                collect_mut_borrowed_in_expr(&arm.body, out);
+                out.add_scope(sure_names_in(&arm.pattern), |found| {
+                    if let Some(g) = &arm.guard {
+                        collect_mut_borrowed_in_expr(g, found);
+                    }
+                    collect_mut_borrowed_in_expr(&arm.body, found);
+                });
             }
         }
         AstExpr::Handle { expr, arms, .. } => {
             collect_mut_borrowed_in_expr(expr, out);
             for arm in arms {
-                collect_mut_borrowed_in_expr(&arm.body, out);
+                let own = arm.params.iter().chain(&arm.resume_param);
+                out.add_scope(own.map(|p| p.name.as_str()), |found| {
+                    collect_mut_borrowed_in_expr(&arm.body, found)
+                });
             }
         }
         AstExpr::Tuple { elements, .. }
@@ -668,22 +857,11 @@ fn collect_mut_borrowed_in_expr(expr: &AstExpr, out: &mut std::collections::Hash
     }
 }
 
-fn collect_mut_borrowed_in_thir_block(
-    block: &crate::thir::ThirBlock,
-    out: &mut std::collections::HashSet<String>,
-) {
-    for stmt in &block.stmts {
-        collect_mut_borrowed_in_thir_stmt(stmt, out);
-    }
-    if let Some(tail) = &block.tail {
-        collect_mut_borrowed_in_thir_expr(tail, out);
-    }
+fn collect_mut_borrowed_in_thir_block(block: &ThirBlock, out: &mut MutBorrows) {
+    Stmts::of_thir(block).collect(out);
 }
 
-fn collect_mut_borrowed_in_thir_stmt(
-    stmt: &crate::thir::ThirStmt,
-    out: &mut std::collections::HashSet<String>,
-) {
+fn collect_mut_borrowed_in_thir_stmt(stmt: &crate::thir::ThirStmt, out: &mut MutBorrows) {
     use crate::thir::ThirStmtKind;
     match &stmt.kind {
         ThirStmtKind::Let { init, .. } => collect_mut_borrowed_in_thir_expr(init, out),
@@ -710,6 +888,7 @@ fn collect_mut_borrowed_in_thir_stmt(
             start,
             end,
             step,
+            var,
             body,
             ..
         } => {
@@ -718,22 +897,33 @@ fn collect_mut_borrowed_in_thir_stmt(
             if let Some(s) = step {
                 collect_mut_borrowed_in_thir_expr(s, out);
             }
-            collect_mut_borrowed_in_thir_block(body, out);
+            out.add_scope([var.as_str()], |found| {
+                collect_mut_borrowed_in_thir_block(body, found)
+            });
         }
-        ThirStmtKind::ForEach { iter, body, .. } => {
+        ThirStmtKind::ForEach {
+            var, iter, body, ..
+        } => {
             collect_mut_borrowed_in_thir_expr(iter, out);
-            collect_mut_borrowed_in_thir_block(body, out);
+            out.add_scope([var.as_str()], |found| {
+                collect_mut_borrowed_in_thir_block(body, found)
+            });
         }
         ThirStmtKind::Handle { expr, arms, .. } => {
             collect_mut_borrowed_in_thir_expr(expr, out);
             for arm in arms {
-                collect_mut_borrowed_in_thir_expr(&arm.body, out);
+                let own = arm.params.iter().chain(&arm.resume_param);
+                out.add_scope(own.map(String::as_str), |found| {
+                    collect_mut_borrowed_in_thir_expr(&arm.body, found)
+                });
             }
         }
         ThirStmtKind::Select { arms, default } => {
             for arm in arms {
                 collect_mut_borrowed_in_thir_expr(&arm.channel, out);
-                collect_mut_borrowed_in_thir_block(&arm.body, out);
+                out.add_scope([arm.binding.as_str()], |found| {
+                    collect_mut_borrowed_in_thir_block(&arm.body, found)
+                });
             }
             if let Some(d) = default {
                 collect_mut_borrowed_in_thir_block(d, out);
@@ -747,7 +937,6 @@ fn collect_mut_borrowed_in_thir_stmt(
 }
 
 pub(super) fn unwrap_mut_borrow_target_thir(expr: &crate::thir::ThirExpr) -> Option<&str> {
-    use crate::thir::ThirExprKind;
     match &expr.kind {
         ThirExprKind::Value { name, .. } => Some(name.as_str()),
         ThirExprKind::Unsafe(inner) => unwrap_mut_borrow_target_thir(inner),
@@ -758,15 +947,11 @@ pub(super) fn unwrap_mut_borrow_target_thir(expr: &crate::thir::ThirExpr) -> Opt
     }
 }
 
-fn collect_mut_borrowed_in_thir_expr(
-    expr: &crate::thir::ThirExpr,
-    out: &mut std::collections::HashSet<String>,
-) {
-    use crate::thir::ThirExprKind;
+fn collect_mut_borrowed_in_thir_expr(expr: &crate::thir::ThirExpr, out: &mut MutBorrows) {
     match &expr.kind {
         ThirExprKind::RefMut(inner) => {
             if let Some(name) = unwrap_mut_borrow_target_thir(inner) {
-                out.insert(name.to_string());
+                out.explicit.insert(name.to_string());
             }
             collect_mut_borrowed_in_thir_expr(inner, out);
         }
@@ -786,14 +971,19 @@ fn collect_mut_borrowed_in_thir_expr(
         | ThirExprKind::NullCoal {
             expr: lhs,
             default: rhs,
-        }
-        | ThirExprKind::TryCatch {
-            body: lhs,
-            catch_body: rhs,
-            ..
         } => {
             collect_mut_borrowed_in_thir_expr(lhs, out);
             collect_mut_borrowed_in_thir_expr(rhs, out);
+        }
+        ThirExprKind::TryCatch {
+            body,
+            catch_param,
+            catch_body,
+        } => {
+            collect_mut_borrowed_in_thir_expr(body, out);
+            out.add_scope([catch_param.as_str()], |found| {
+                collect_mut_borrowed_in_thir_expr(catch_body, found)
+            });
         }
         ThirExprKind::Call {
             args, named_args, ..
@@ -805,7 +995,18 @@ fn collect_mut_borrowed_in_thir_expr(
                 collect_mut_borrowed_in_thir_expr(a, out);
             }
         }
-        ThirExprKind::MethodCall { receiver, args, .. } => {
+        ThirExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            // `x.m()` with `m(self: &mut T)` lends `x` as `&mut x` does (#194).
+            if super::is_mut_self_method(method) {
+                if let Some(name) = unwrap_mut_borrow_target_thir(receiver) {
+                    out.receivers.insert(name.to_string());
+                }
+            }
             collect_mut_borrowed_in_thir_expr(receiver, out);
             for a in args {
                 collect_mut_borrowed_in_thir_expr(a, out);
@@ -847,16 +1048,21 @@ fn collect_mut_borrowed_in_thir_expr(
         ThirExprKind::When { scrutinee, arms } => {
             collect_mut_borrowed_in_thir_expr(scrutinee, out);
             for arm in arms {
-                if let Some(g) = &arm.guard {
-                    collect_mut_borrowed_in_thir_expr(g, out);
-                }
-                collect_mut_borrowed_in_thir_expr(&arm.body, out);
+                out.add_scope(sure_names_in(&arm.pattern), |found| {
+                    if let Some(g) = &arm.guard {
+                        collect_mut_borrowed_in_thir_expr(g, found);
+                    }
+                    collect_mut_borrowed_in_thir_expr(&arm.body, found);
+                });
             }
         }
         ThirExprKind::Handle { expr, arms, .. } => {
             collect_mut_borrowed_in_thir_expr(expr, out);
             for arm in arms {
-                collect_mut_borrowed_in_thir_expr(&arm.body, out);
+                let own = arm.params.iter().chain(&arm.resume_param);
+                out.add_scope(own.map(String::as_str), |found| {
+                    collect_mut_borrowed_in_thir_expr(&arm.body, found)
+                });
             }
         }
         ThirExprKind::Tuple(elems) | ThirExprKind::Array(elems) => {
@@ -874,12 +1080,9 @@ fn collect_mut_borrowed_in_thir_expr(
     }
 }
 
-/// Scans a block for variables that get rebound, returning unique names.
-///
-/// At the direct level: includes `val`/`var` binding names, `x = expr`
-/// targets, and `for`-loop variables.
-/// In nested blocks: recursively collects `x = expr` mutations so that outer
-/// variables modified inside inner loops are threaded through as SSA params.
+/// The names that `block` assigns, at any depth. A name it declares hides an
+/// outer variable rather than changing it: counted as a change, a `val a` in
+/// a loop inside a loop left the outer `a` without a value (#255).
 pub(super) fn find_rebound_vars(block: &AstBlock) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     if block.stmts.is_empty() && block.tail.is_none() {
@@ -887,31 +1090,27 @@ pub(super) fn find_rebound_vars(block: &AstBlock) -> Vec<String> {
         let marker = synth_marker_at(block.span);
         let tb = match marker {
             Some(SynthMarker::Block(tb)) => Some(tb),
-            Some(SynthMarker::Expr(_)) => None,
+            Some(SynthMarker::Expr(_) | SynthMarker::Default(_)) => None,
             None => crate::thir::block_at(block.span),
         };
         if let Some(tb) = tb {
-            let _ = collect_rebound_vars_in_thir_block(&tb, &mut names, true);
+            let _ = collect_rebound_vars_in_thir_block(&tb, &mut names);
             names.sort();
             names.dedup();
             return names;
         }
     }
-    collect_rebound_vars_in_block(block, &mut names, true);
+    collect_rebound_vars_in_block(block, &mut names);
     names
 }
 
-pub(super) fn collect_rebound_vars_in_block(
-    block: &AstBlock,
-    names: &mut Vec<String>,
-    include_lets: bool,
-) {
+pub(super) fn collect_rebound_vars_in_block(block: &AstBlock, names: &mut Vec<String>) {
     if block.stmts.is_empty() && block.tail.is_none() {
         // Synthetic marker (see lower_expr): facts live in the THIR registry
         // payload, not in the AST.
         match synth_marker_at(block.span) {
             Some(SynthMarker::Block(tb)) => {
-                let _ = collect_rebound_vars_in_thir_block(&tb, names, include_lets);
+                let _ = collect_rebound_vars_in_thir_block(&tb, names);
                 return;
             }
             Some(SynthMarker::Expr(e)) => {
@@ -920,85 +1119,91 @@ pub(super) fn collect_rebound_vars_in_block(
                     .unwrap_or(());
                 return;
             }
+            Some(SynthMarker::Default(_)) => return,
             None => {
                 if let Some(tb) = crate::thir::block_at(block.span) {
-                    let _ = collect_rebound_vars_in_thir_block(&tb, names, include_lets);
+                    let _ = collect_rebound_vars_in_thir_block(&tb, names);
                     return;
                 }
             }
         }
     }
-    for stmt in &block.stmts {
-        collect_rebound_vars_in_stmt(stmt, names, include_lets);
+    collect_rebound_vars_in_scope(&block.stmts, block.tail.as_deref(), names);
+}
+
+fn collect_rebound_vars_in_scope(
+    stmts: &[AstStmt],
+    tail: Option<&AstExpr>,
+    names: &mut Vec<String>,
+) {
+    let mut own: Vec<&str> = Vec::new();
+    for stmt in stmts {
+        push_from_scope(names, own.iter().copied(), |found| {
+            collect_rebound_vars_in_stmt(stmt, found);
+        });
+        own.extend(declared(stmt));
     }
-    if let Some(tail) = &block.tail {
-        collect_rebound_vars_in_expr(tail, names);
+    if let Some(tail) = tail {
+        push_from_scope(names, own, |found| {
+            collect_rebound_vars_in_expr(tail, found)
+        });
     }
 }
 
-pub(super) fn collect_rebound_vars_in_stmt(
-    stmt: &AstStmt,
-    names: &mut Vec<String>,
-    include_lets: bool,
-) {
+pub(super) fn collect_rebound_vars_in_stmt(stmt: &AstStmt, names: &mut Vec<String>) {
     match stmt {
-        AstStmt::Let { name, init, .. } => {
-            if include_lets {
-                push_rebound_name(names, &name.name);
-            }
+        AstStmt::Let { init, .. } => {
             collect_rebound_vars_in_expr(init, names);
         }
         AstStmt::Expr(expr) => collect_rebound_vars_in_expr(expr, names),
         AstStmt::While { cond, body, .. } => {
             collect_rebound_vars_in_expr(cond, names);
-            collect_rebound_vars_in_block(body, names, false);
+            collect_rebound_vars_in_block(body, names);
         }
         AstStmt::Loop { body, .. } => {
-            collect_rebound_vars_in_block(body, names, false);
+            collect_rebound_vars_in_block(body, names);
         }
         AstStmt::Break { .. } | AstStmt::Continue { .. } => {}
         AstStmt::ForRange {
-            var,
             start,
             end,
+            step,
+            var,
             body,
             ..
+        } => {
+            collect_rebound_vars_in_expr(start, names);
+            collect_rebound_vars_in_expr(end, names);
+            if let Some(step) = step {
+                collect_rebound_vars_in_expr(step, names);
+            }
+            push_from_scope(names, [var.name.as_str()], |found| {
+                collect_rebound_vars_in_block(body, found);
+            });
         }
-        | AstStmt::ParFor {
+        AstStmt::ParFor {
             var,
             start,
             end,
             body,
             ..
         } => {
-            if include_lets {
-                push_rebound_name(names, &var.name);
-            }
             collect_rebound_vars_in_expr(start, names);
             collect_rebound_vars_in_expr(end, names);
-            collect_rebound_vars_in_block(body, names, false);
+            push_from_scope(names, [var.name.as_str()], |found| {
+                collect_rebound_vars_in_block(body, found);
+            });
         }
         AstStmt::Assign { target, value, .. } => {
-            let mut cur = target.as_ref();
-            while let AstExpr::FieldAccess { base, .. } = cur {
-                cur = base.as_ref();
-            }
-            if let AstExpr::Ident(ident) = cur {
+            if let AstExpr::Ident(ident) = target.as_ref() {
                 push_rebound_name(names, &ident.name);
+            } else if let Some(name) = changed_by_part(target) {
+                push_rebound_name(names, name);
             }
             collect_rebound_vars_in_expr(target, names);
             collect_rebound_vars_in_expr(value, names);
         }
-        AstStmt::LetTuple {
-            names: tuple_names,
-            init,
-            ..
-        } => {
-            if include_lets {
-                for name in tuple_names {
-                    push_rebound_name(names, &name.name);
-                }
-            }
+        AstStmt::LetTuple { init, .. } => {
             collect_rebound_vars_in_expr(init, names);
         }
         AstStmt::Return { value, .. } => {
@@ -1007,21 +1212,21 @@ pub(super) fn collect_rebound_vars_in_stmt(
             }
         }
         AstStmt::Spawn { body, .. } => {
-            for stmt in body {
-                collect_rebound_vars_in_stmt(stmt, names, false);
-            }
+            collect_rebound_vars_in_scope(body, None, names);
         }
         AstStmt::ForEach {
             var, iter, body, ..
         } => {
-            if include_lets {
-                push_rebound_name(names, &var.name);
-            }
             collect_rebound_vars_in_expr(iter, names);
-            collect_rebound_vars_in_block(body, names, false);
+            push_from_scope(names, [var.name.as_str()], |found| {
+                collect_rebound_vars_in_block(body, found);
+            });
         }
-        AstStmt::MaskStmt { body, .. } => collect_rebound_vars_in_block(body, names, false),
-        AstStmt::HandleStmt { expr, .. } => collect_rebound_vars_in_expr(expr, names),
+        AstStmt::MaskStmt { body, .. } => collect_rebound_vars_in_block(body, names),
+        AstStmt::HandleStmt { expr, arms, .. } => {
+            collect_rebound_vars_in_expr(expr, names);
+            collect_rebound_vars_in_handlers(arms, names);
+        }
         AstStmt::Defer { expr, .. } => collect_rebound_vars_in_expr(expr, names),
         AstStmt::Yield { expr, .. } => {
             collect_rebound_vars_in_expr(expr, names);
@@ -1029,10 +1234,12 @@ pub(super) fn collect_rebound_vars_in_stmt(
         AstStmt::Select { arms, default, .. } => {
             for arm in arms {
                 collect_rebound_vars_in_expr(&arm.channel, names);
-                collect_rebound_vars_in_block(&arm.body, names, false);
+                push_from_scope(names, [arm.binding.as_str()], |found| {
+                    collect_rebound_vars_in_block(&arm.body, found);
+                });
             }
             if let Some(d) = default {
-                collect_rebound_vars_in_block(d, names, false);
+                collect_rebound_vars_in_block(d, names);
             }
         }
     }
@@ -1242,6 +1449,15 @@ pub(super) fn find_captured_mutation_thir_expr(
     }
 }
 
+fn collect_rebound_vars_in_handlers(arms: &[AstHandlerArm], names: &mut Vec<String>) {
+    for arm in arms {
+        let own = arm.params.iter().chain(&arm.resume_param);
+        push_from_scope(names, own.map(|p| p.name.as_str()), |found| {
+            collect_rebound_vars_in_expr(&arm.body, found);
+        });
+    }
+}
+
 pub(super) fn collect_rebound_vars_in_expr(expr: &AstExpr, names: &mut Vec<String>) {
     match expr {
         AstExpr::Ident(_)
@@ -1253,17 +1469,29 @@ pub(super) fn collect_rebound_vars_in_expr(expr: &AstExpr, names: &mut Vec<Strin
             collect_rebound_vars_in_expr(lhs, names);
             collect_rebound_vars_in_expr(rhs, names);
         }
-        AstExpr::Call { args, .. } | AstExpr::Tuple { elements: args, .. } => {
-            for arg in args {
+        AstExpr::Call {
+            args, named_args, ..
+        } => {
+            for arg in args.iter().chain(named_args.iter().map(|(_, arg)| arg)) {
                 collect_rebound_vars_in_expr(arg, names);
+            }
+        }
+        AstExpr::Tuple { elements, .. } => {
+            for element in elements {
+                collect_rebound_vars_in_expr(element, names);
             }
         }
         AstExpr::UnaryOp { expr, .. }
         | AstExpr::Cast { expr, .. }
         | AstExpr::Await { expr, .. }
-        | AstExpr::Try { expr, .. }
-        | AstExpr::Lambda { body: expr, .. } => {
+        | AstExpr::Try { expr, .. } => {
             collect_rebound_vars_in_expr(expr, names);
+        }
+        AstExpr::Lambda { params, body, .. } => {
+            let own = params.iter().map(|p| p.name.name.as_str());
+            push_from_scope(names, own, |found| {
+                collect_rebound_vars_in_expr(body, found)
+            });
         }
         AstExpr::If {
             cond,
@@ -1272,9 +1500,9 @@ pub(super) fn collect_rebound_vars_in_expr(expr: &AstExpr, names: &mut Vec<Strin
             ..
         } => {
             collect_rebound_vars_in_expr(cond, names);
-            collect_rebound_vars_in_block(then_block, names, false);
+            collect_rebound_vars_in_block(then_block, names);
             if let Some(else_block) = else_block {
-                collect_rebound_vars_in_block(else_block, names, false);
+                collect_rebound_vars_in_block(else_block, names);
             }
         }
         AstExpr::Block(block) => {
@@ -1289,13 +1517,14 @@ pub(super) fn collect_rebound_vars_in_expr(expr: &AstExpr, names: &mut Vec<Strin
                         return;
                     }
                     Some(SynthMarker::Block(tb)) => {
-                        let _ = collect_rebound_vars_in_thir_block(&tb, names, false);
+                        let _ = collect_rebound_vars_in_thir_block(&tb, names);
                         return;
                     }
+                    Some(SynthMarker::Default(_)) => return,
                     None => {}
                 }
             }
-            collect_rebound_vars_in_block(block, names, false);
+            collect_rebound_vars_in_block(block, names);
         }
         AstExpr::Index { base, indices, .. } => {
             collect_rebound_vars_in_expr(base, names);
@@ -1319,10 +1548,12 @@ pub(super) fn collect_rebound_vars_in_expr(expr: &AstExpr, names: &mut Vec<Strin
         } => {
             collect_rebound_vars_in_expr(scrutinee, names);
             for arm in arms {
-                if let Some(guard) = &arm.guard {
-                    collect_rebound_vars_in_expr(guard, names);
-                }
-                collect_rebound_vars_in_expr(&arm.body, names);
+                push_from_scope(names, sure_names_in(&arm.pattern), |found| {
+                    if let Some(guard) = &arm.guard {
+                        collect_rebound_vars_in_expr(guard, found);
+                    }
+                    collect_rebound_vars_in_expr(&arm.body, found);
+                });
             }
         }
         AstExpr::ArrayLit { elems, .. } => {
@@ -1330,14 +1561,25 @@ pub(super) fn collect_rebound_vars_in_expr(expr: &AstExpr, names: &mut Vec<Strin
                 collect_rebound_vars_in_expr(elem, names);
             }
         }
-        AstExpr::MethodCall { base, args, .. } => {
+        AstExpr::MethodCall {
+            base, method, args, ..
+        } => {
+            // `p.f.m()` with `m(self: &mut T)` writes `p.f` back (#194).
+            if super::is_mut_self_method(method) {
+                if let Some(name) = changed_by_part(base) {
+                    push_rebound_name(names, name);
+                }
+            }
             collect_rebound_vars_in_expr(base, names);
             for arg in args {
                 collect_rebound_vars_in_expr(arg, names);
             }
         }
-        AstExpr::Mask { body, .. } => collect_rebound_vars_in_block(body, names, false),
-        AstExpr::Handle { expr, .. } => collect_rebound_vars_in_expr(expr, names),
+        AstExpr::Mask { body, .. } => collect_rebound_vars_in_block(body, names),
+        AstExpr::Handle { expr, arms, .. } => {
+            collect_rebound_vars_in_expr(expr, names);
+            collect_rebound_vars_in_handlers(arms, names);
+        }
         AstExpr::NullCoal { expr, default, .. } => {
             collect_rebound_vars_in_expr(expr, names);
             collect_rebound_vars_in_expr(default, names);
@@ -1348,10 +1590,15 @@ pub(super) fn collect_rebound_vars_in_expr(expr: &AstExpr, names: &mut Vec<Strin
                 collect_rebound_vars_in_expr(v, names);
             }
         }
-        AstExpr::Ref { expr, .. }
-        | AstExpr::RefMut { expr, .. }
-        | AstExpr::Deref { expr, .. }
-        | AstExpr::Move { expr, .. } => {
+        AstExpr::Ref { expr, .. } | AstExpr::Deref { expr, .. } | AstExpr::Move { expr, .. } => {
+            collect_rebound_vars_in_expr(expr, names);
+        }
+        // `&mut p.f` writes the field back after the call, rebinding `p`
+        // (#193).
+        AstExpr::RefMut { expr, .. } => {
+            if let Some(name) = changed_by_part(expr) {
+                push_rebound_name(names, name);
+            }
             collect_rebound_vars_in_expr(expr, names);
         }
         AstExpr::Unsafe { body, .. } => collect_rebound_vars_in_expr(body, names),
@@ -1362,10 +1609,15 @@ pub(super) fn collect_rebound_vars_in_expr(expr: &AstExpr, names: &mut Vec<Strin
             }
         }
         AstExpr::TryCatch {
-            body, catch_body, ..
+            body,
+            catch_param,
+            catch_body,
+            ..
         } => {
             collect_rebound_vars_in_expr(body, names);
-            collect_rebound_vars_in_expr(catch_body, names);
+            push_from_scope(names, [catch_param.as_str()], |found| {
+                collect_rebound_vars_in_expr(catch_body, found);
+            });
         }
         AstExpr::Raise { args, .. } => {
             for a in args {

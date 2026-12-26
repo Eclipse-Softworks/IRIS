@@ -379,6 +379,12 @@ std::shared_ptr<NodeEntity> node_of(int64_t handle)
 // Spinning
 // ---------------------------------------------------------------------------
 
+// Runs the executor until `ready()` holds or `timeout_ms` passes (negative:
+// no limit). The executor always runs at least once: a deadline that has
+// already passed -- a 0 ms timeout, or one the wait for the spin lock used
+// up -- still executes the work that is ready now, without waiting for more
+// (rclcpp's spin_some). Returning at the deadline before spinning would never
+// deliver a message that is already waiting.
 bool spin_until(ContextEntity & ctx, int64_t timeout_ms, const std::function<bool()> & ready)
 {
   using Clock = std::chrono::steady_clock;
@@ -392,6 +398,7 @@ bool spin_until(ContextEntity & ctx, int64_t timeout_ms, const std::function<boo
   } else if (!lock.try_lock_until(deadline)) {
     return ready();
   }
+  bool spun = false;
   while (true) {
     if (ready()) {
       return true;
@@ -401,11 +408,17 @@ bool spin_until(ContextEntity & ctx, int64_t timeout_ms, const std::function<boo
     }
     auto now = Clock::now();
     if (timeout_ms >= 0 && now >= deadline) {
-      return ready();
+      if (spun) {
+        return ready();
+      }
+      ctx.executor->spin_some(std::chrono::nanoseconds(0));
+      spun = true;
+      continue;
     }
     auto remaining = timeout_ms < 0 ? std::chrono::nanoseconds(-1) :
       std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now);
     ctx.executor->spin_once(remaining);
+    spun = true;
   }
 }
 

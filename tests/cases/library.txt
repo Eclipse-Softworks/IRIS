@@ -1,0 +1,245 @@
+Standard library functions at the edges of what they accept.
+
+=== std.math: whole numbers
+--- main.iris
+bring std.math
+def main() -> i64 {
+    println(f"{gcd(-12, 18)} {gcd(0, 0)} {lcm(4, 6)} {lcm(0, 5)}")
+    println(f"{sign_i64(-3)} {is_even(-4)} {is_odd(-3)} {pow_i64(2, 62)} {pow_i64(5, 0)}")
+    println(f"{is_power_of_two(0)} {is_power_of_two(64)} {next_power_of_two(65)} {next_power_of_two(0)}")
+    println(f"{integer_sqrt(15)} {integer_sqrt(16)} {integer_sqrt(9223372036854775807)}")
+    println(f"{is_prime(1)} {is_prime(2)} {is_prime(91)} {is_prime(97)} {next_prime(13)}")
+    println(f"{factorial(0)} {factorial(20)} {permutations(5, 2)} {combinations(60, 30)} {combinations(3, 5)}")
+    0
+}
+--- prints
+6 0 12 0
+-1 true true 4611686018427387904 1
+false true 128 1
+3 4 3037000499
+false true false true 17
+1 2432902008176640000 20 118264581564861424 0
+
+=== std.math: numbers with a point
+--- main.iris
+bring std.math
+def main() -> i64 {
+    println(f"{normalize_angle(7.0)} {normalize_angle(0.0 - 1.0)} {normalize_angle(1.0e9)}")
+    println(f"{atan2(1.0, 0.0 - 1.0)} {atan2(0.0, 0.0)} {hypot(3.0, 4.0)} {hypot_3d(1.0, 2.0, 2.0)}")
+    println(f"{round_to_decimals(2.345, 2)} {round_to_decimals(0.0 - 1.5, 0)} {is_close(0.1 + 0.2, 0.3, 1.0e-9)}")
+    println(f"{smoothstep(0.0, 1.0, 0.5)} {inv_lerp(2.0, 2.0, 5.0)} {remap(5.0, 0.0, 10.0, 0.0, 1.0)}")
+    val none_yet: list<f64> = list()
+    println(f"{mean(&none_yet)} {variance(&none_yet)} {sum_f64([0.5, 0.25])} {variance([1.0, 3.0])}")
+    0
+}
+--- prints
+0.7168146928204138 -1 0.5773954624831035
+2.356194490192345 0 5 3
+2.35 -2 true
+0.5 0 0.5
+0 0 0.75 2
+
+=== std.fmt: printf formats
+--- main.iris
+bring std.fmt
+def main() -> i64 {
+    println(sprintf("[%5d] [%-5d] [%05d] [%s] [%%]", ["42", "42", "-42", "x"]))
+    println(sprintf("[%.2f] [%8.3f] [%.0f] [%f]", ["3.14159", "2.5", "2.5", "1"]))
+    println(sprintf("[%.1f] [%.2f] [%.3f]", ["-0.04", "1e3", "nan"]))
+    println(sprintf("[%10s] [%-10s] [%s]", ["é日", "é日", "last"]))
+    println(sprintf("%d of %d", ["1"]))
+    println(pad_int(-7, 5) + "|" + zero_pad_int(-7, 5) + "|" + left_align("ab", 4) + "|" + right_align("ab", 4))
+    0
+}
+--- prints
+[   42] [42   ] [-0042] [x] [%]
+[3.14] [   2.500] [2] [1]
+[-0.0] [1000.00] [nan]
+[     é日] [é日     ] [last]
+1 of
+   -7|-0007|ab  |  ab
+
+=== std.time: before 1970, leap years and long spans
+--- main.iris
+bring std.time
+def main() -> i64 {
+    println(format_iso8601(-1) + " " + format_iso8601(0) + " " + format_iso8601(951782400000))
+    println(format_date(-86400000) + " " + format_clock(-1000))
+    println(f"{is_leap_year(1900)} {is_leap_year(2000)} {is_leap_year(2024)} {days_in_month(2023, 2)} {days_in_month(2024, 2)}")
+    for ms in [-62135596800000, -86400001, -1000, 0, 1700000000000, 253402300799000] {
+        val back = datetime_to_epoch_s(&epoch_ms_to_datetime(ms)) * 1000
+        println(f"{ms} {back <= ms && ms - back < 1000} {format_iso8601(ms)}")
+    }
+    println(format_duration(0) + " | " + format_duration(999) + " | " + format_duration(90061001) + " | " + format_duration(-1500))
+    0
+}
+--- prints
+1969-12-31T23:59:59.999Z 1970-01-01T00:00:00.000Z 2000-02-29T00:00:00.000Z
+1969-12-31 23:59:59
+false true true 28 29
+-62135596800000 true 0001-01-01T00:00:00.000Z
+-86400001 true 1969-12-30T23:59:59.999Z
+-1000 true 1969-12-31T23:59:59.000Z
+0 true 1970-01-01T00:00:00.000Z
+1700000000000 true 2023-11-14T22:13:20.000Z
+253402300799000 true 9999-12-31T23:59:59.000Z
+0ms | 999ms | 1d 1h | -1500ms
+
+=== std.testing: not a number is not close to anything
+--- main.iris
+bring std.testing
+def main() -> i64 {
+    println(to_str(assert_approx_eq(1.0, 1.0000001, 0.001, "near")))
+    val nan = 0.0 / 0.0
+    println(to_str(nan == nan))
+    val seen = try { assert_approx_eq(nan, 1.0, 0.001, "nan"); "accepted" } catch e { "refused" }
+    println(seen)
+    0
+}
+--- prints
+true
+false
+FAIL [assert_approx_eq] nan — expected ~1 (tol=0.001), got NaN
+accepted
+
+=== std.uncertainty: the chance of passing a limit
+--- main.iris
+bring std.uncertainty
+def main() -> i64 {
+    println(f"{prob_exceeds_threshold(0.0, 1.0, 0.0)}")
+    val p = prob_exceeds_threshold(0.0, 1.0, 1.0)
+    println(f"{p > 0.1586 && p < 0.1588} {prob_exceeds_threshold(2.0, 0.0, 1.0)} {prob_exceeds_threshold(0.0, 0.0, 1.0)}")
+    println(f"{softmax([1000.0, 1000.0])} {bernoulli_entropy(0.0)} {bernoulli_entropy(0.5)}")
+    0
+}
+--- prints
+0.5
+true 1 0
+[0.5, 0.5] 0 0.6931471805599453
+
+=== std.csv and std.table: quotes, commas and line breaks in a field
+--- main.iris
+bring std.csv
+bring std.table
+def main() -> i64 {
+    val row: list<str> = ["a,b", "say \"hi\"", "two\nlines", "", " x "]
+    val text = csv_emit_row(&row)
+    println(text)
+    println(to_str(csv_parse_row(&text) == row))
+    val sheet = csv_emit_rows([csv_emit_row(["n", "v"]), text])
+    println(f"{csv_row_count(&sheet)} {csv_col_count(&sheet)} {csv_get_row(&sheet, 1) == row}")
+    println(to_str(csv_parse_row("a,,\"b\"\"c\",")))
+    var t = table_new(["name", "note"])
+    t = table_insert(t, ["x|y", "1,2"])
+    t = table_insert(t, ["z", "\""])
+    println(to_str(table_col_idx(&t, "note")) + " " + to_str(table_col_idx(&t, "none")) + " " + to_str(table_select(&t, "name")))
+    println(table_to_csv(&t))
+    println(to_str(table_len(&table_where(t, "note", "1,2"))))
+    0
+}
+--- prints
+"a,b","say ""hi""","two
+lines",, x
+true
+2 2 true
+["a", "", "b"c", ""]
+1 -1 ["x|y", "z"]
+name,note
+x|y,"1,2"
+z,""""
+1
+
+=== std.path
+--- main.iris
+bring std.path
+def main() -> i64 {
+    for p in ["a/b.txt", "/a/b/", "b.tar.gz", ".hidden", "a/.hidden", "", "/", "a//b", "//b", "dir.d/file"] {
+        println("[" + p + "] base " + basename(p) + " dir " + dirname(p) + " ext " + extension(p) + " stem " + stem(p) + " norm " + normalize_path(p))
+    }
+    println(normalize_path("a/./b/../c") + " " + normalize_path("../x") + " " + normalize_path("/../x") + " " + normalize_path("a/.."))
+    println(join_path("a", "b") + " " + join_path("a/", "b") + " " + join_path("a", "/b") + " " + join_path("", "b") + " " + path_join_all(["a", "b", "c"]))
+    println(with_extension("a/b.txt", "md") + " " + with_extension("a.d/b", "md") + " " + to_str(path_has_extension("a.TXT", "txt")))
+    println(to_str(path_matches_glob("a/b.txt", "a/*.txt")) + " " + to_str(path_matches_glob("a/b.txt", "*.md")) + " " + to_str(path_components("/a/b")))
+    0
+}
+--- prints
+[a/b.txt] base b.txt dir a ext txt stem b norm a/b.txt
+[/a/b/] base  dir /a/b ext  stem  norm /a/b
+[b.tar.gz] base b.tar.gz dir . ext gz stem b.tar norm b.tar.gz
+[.hidden] base .hidden dir . ext  stem .hidden norm .hidden
+[a/.hidden] base .hidden dir a ext  stem .hidden norm a/.hidden
+[] base  dir . ext  stem  norm .
+[/] base  dir / ext  stem  norm /
+[a//b] base b dir a ext  stem b norm a/b
+[//b] base b dir // ext  stem b norm /b
+[dir.d/file] base file dir dir.d ext  stem file norm dir.d/file
+a/c ../x /x .
+a/b a/b a/b b a/b/c
+a/b.md a.d/b.md false
+true false ["a", "b"]
+
+=== std.deque, std.buffer and std.dataset
+--- main.iris
+bring std.deque
+bring std.buffer
+bring std.dataset
+def main() -> i64 {
+    val d = deque_from_list([1, 2, 3, 4])
+    println(to_str(deque_to_list(&deque_rotate_left(d, 1))) + " " + to_str(deque_to_list(&deque_rotate_right(deque_from_list([1, 2, 3]), 4))))
+    println(to_str(deque_to_list(&deque_rotate_left(deque_create(), 3))) + " " + to_str(deque_contains(&deque_from_list([5]), 5)))
+    val b = byte_buffer_from_hex("00ff7F")
+    println(byte_buffer_to_hex(&b) + f" {byte_buffer_get(&b, 1)} {byte_buffer_has_null(&b)} {byte_buffer_read_u16_be(&b, 1)} {byte_buffer_read_u16_le(&b, 1)}")
+    var w = byte_buffer_write_u32_le(byte_buffer_new(), 305419896)
+    w = byte_buffer_write_u16_be(w, 43981)
+    val (there, missing) = (byte_buffer_from_hex("abcd"), byte_buffer_from_hex("99"))
+    println(byte_buffer_to_hex(&w) + f" {byte_buffer_read_u32_le(&w, 0)} {byte_buffer_find(&w, &there)} {byte_buffer_find(&w, &missing)}")
+    val xs = [1.0, 2.0, 3.0, 4.0, 5.0]
+    println(f"{dataset_batch_count(&xs, 2)} {dataset_get_batch(&xs, 2, 0)} {dataset_get_batch(&xs, 2, 1)} {dataset_mean(&xs)}")
+    val (train, test) = dataset_split(&xs, 0.6)
+    println(f"{train} {test} {len(dataset_shuffle(&xs, 1))} {dataset_shuffle(&xs, 1) == dataset_shuffle(&xs, 1)}")
+    println(f"{dataset_normalize([2.0, 2.0])}")
+    0
+}
+--- prints
+[2, 3, 4, 1] [3, 1, 2]
+[] true
+00ff7f 255 true 65407 32767
+78563412abcd 305419896 4 -1
+2 [1, 2] [3, 4] 3
+[1, 2, 3] [4, 5] 5 true
+[0, 0]
+
+=== std.kv says so when it cannot keep a key or a value
+--- main.iris
+bring std.kv
+bring std.fs
+def main() -> i64 {
+    remove_file("s.kv");
+    println(to_str(kv_set("s.kv", "a", "1")) + to_str(kv_set("s.kv", "a=b", "x=y")) + to_str(kv_set("s.kv", "line", "one\ntwo")))
+    println(to_str(kv_set("s.kv", "a", "2")) + " [" + kv_get("s.kv", "a") + "] [" + kv_get("s.kv", "a=b") + "] [" + kv_get("s.kv", "line") + "] [" + kv_get("s.kv", "none") + "]")
+    println(to_str(kv_keys("s.kv")))
+    println(to_str(kv_delete("s.kv", "a")) + to_str(kv_delete("s.kv", "a")) + " [" + kv_get("s.kv", "a") + "] " + to_str(len(kv_keys("s.kv"))))
+    0
+}
+--- prints
+truefalsefalse
+true [2] [] [] []
+["a"]
+truefalse [] 0
+
+=== std.svg writes text as text
+--- main.iris
+bring std.svg
+bring std.fs
+def main() -> i64 {
+    val c = svg_text(&svg_new(20, 10), 1.0, 2.0, "a<b & \"c\"", "red", 8)
+    println(to_str(svg_save(&svg_rect(&c, 0.0, 0.0, 5.0, 5.0, "blue"), "p.svg")))
+    println(unwrap(read_text("p.svg")))
+    0
+}
+--- prints
+0
+<svg width="20" height="10" xmlns="http://www.w3.org/2000/svg">
+  <text x="1.00" y="2.00" fill="red" font-size="8" font-family="sans-serif">a&lt;b &amp; &quot;c&quot;</text>
+  <rect x="0.00" y="0.00" width="5.00" height="5.00" fill="blue" />
+</svg>

@@ -3,10 +3,13 @@
 //! ## Wire format
 //!
 //! ```text
-//! Header: b"IRIS" | version(u8=1) | module_name(str) | func_count(u32)
+//! Header: b"IRIS" | version(u8=2) | module_name(str) | definitions | func_count(u32)
+//! Definitions: records | copy records | choices | extern functions | traits
+//!   | trait implementations | program state | constants | stack records
 //! For each function:
 //!   name(str) | next_value(u32) | param_count(u32) | [param_name + param_ty]
-//!   | return_ty | block_count(u32) | [block]
+//!   | return_ty | capture_count(u32) | value_count(u32) | [vid(u32) + ty]
+//!   | block_count(u32) | [block]
 //! For each block:
 //!   id(u32) | name(str, empty = None) | bp_count(u32)
 //!   | [bp_vid(u32) + bp_ty + bp_name(str)] | instr_count(u32) | [instr]
@@ -18,7 +21,7 @@ use std::collections::HashMap;
 use crate::ir::block::{BlockId, IrBlock};
 use crate::ir::function::{FunctionId, IrFunction, Param, SpanTable};
 use crate::ir::instr::{BinOp, InstrId, IrInstr, ScalarUnaryOp, TensorOp};
-use crate::ir::module::IrModule;
+use crate::ir::module::{IrExternFn, IrModule};
 use crate::ir::types::{DType, Dim, IrType, Shape, TraitMethodSig};
 use crate::ir::value::{BlockParam, ValueDef, ValueId};
 
@@ -166,19 +169,28 @@ const OP_CELL_LOAD: u8 = 0x85;
 const OP_CELL_STORE: u8 = 0x86;
 const OP_ENTER_BLOCK: u8 = 0x87;
 const OP_EXIT_BLOCK: u8 = 0x88;
+const OP_ARRAY_COPY: u8 = 0x89;
 
 const MAGIC: &[u8; 4] = b"IRIS";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 // ── Writer ───────────────────────────────────────────────────────────────────
 
+/// Written for the number of fields of a record inside its own fields.
+const LINK: u32 = u32::MAX;
+
 struct Writer {
     buf: Vec<u8>,
+    /// The records whose fields are being written.
+    within: Vec<String>,
 }
 
 impl Writer {
     fn new() -> Self {
-        Self { buf: Vec::new() }
+        Self {
+            buf: Vec::new(),
+            within: Vec::new(),
+        }
     }
     fn u8(&mut self, v: u8) {
         self.buf.push(v);
@@ -252,7 +264,7 @@ impl Writer {
     fn ty(&mut self, t: &IrType) {
         match t {
             // Opaque tape handle: a tag and nothing else to encode.
-            IrType::TapeRef => self.u8(0x16),
+            IrType::TapeRef => self.u8(0x1A),
             IrType::Scalar(d) => {
                 self.u8(0x01);
                 self.dtype(*d);
@@ -288,11 +300,18 @@ impl Writer {
             IrType::Struct { name, fields } => {
                 self.u8(0x05);
                 self.str(name);
+                // A record inside its own fields is written as a link to them.
+                if self.within.contains(name) {
+                    self.u32(LINK);
+                    return;
+                }
+                self.within.push(name.clone());
                 self.u32(fields.len() as u32);
                 for (fname, fty) in fields {
                     self.str(fname);
                     self.ty(fty);
                 }
+                self.within.pop();
             }
             IrType::Enum { name, variants } => {
                 self.u8(0x06);
@@ -761,6 +780,12 @@ impl Writer {
                 self.ty(elem_ty);
                 self.u32(*size as u32);
                 self.vids(init);
+            }
+            IrInstr::ArrayCopy { result, array, ty } => {
+                self.u8(OP_ARRAY_COPY);
+                self.vid(*result);
+                self.vid(*array);
+                self.ty(ty);
             }
             IrInstr::ArrayLoad {
                 result,
@@ -1608,10 +1633,18 @@ impl Writer {
                     self.str(&arm.func_name);
                     self.u32(arm.num_args as u32);
                     self.bool(arm.has_resume);
+                    self.bool(arm.closure.is_some());
+                    if let Some(closure) = arm.closure {
+                        self.vid(closure);
+                    }
                 }
             }
-            IrInstr::PopHandler => {
+            IrInstr::PopHandler { closures } => {
                 self.u8(OP_POP_HANDLER);
+                self.u32(closures.len() as u32);
+                for closure in closures {
+                    self.vid(*closure);
+                }
             }
             IrInstr::ResumeCont {
                 cont,
@@ -1627,16 +1660,199 @@ impl Writer {
     }
 }
 
+// ── Definitions ──────────────────────────────────────────────────────────────
+
+/// A map's entries by name, so the same module always gives the same bytes.
+fn by_name<V>(map: &HashMap<String, V>) -> Vec<(&String, &V)> {
+    let mut entries: Vec<_> = map.iter().collect();
+    entries.sort_by_key(|(name, _)| *name);
+    entries
+}
+
+impl Writer {
+    fn tys(&mut self, tys: &[IrType]) {
+        self.u32(tys.len() as u32);
+        for ty in tys {
+            self.ty(ty);
+        }
+    }
+
+    fn opt_str(&mut self, s: &Option<String>) {
+        self.bool(s.is_some());
+        if let Some(s) = s {
+            self.str(s);
+        }
+    }
+
+    fn definitions(&mut self, module: &IrModule) {
+        self.u32(module.struct_defs.len() as u32);
+        for (name, fields) in by_name(&module.struct_defs) {
+            self.ty(&IrType::Struct {
+                name: name.clone(),
+                fields: fields.clone().into(),
+            });
+        }
+        let mut copies: Vec<_> = module.copy_structs.iter().collect();
+        copies.sort();
+        self.u32(copies.len() as u32);
+        for name in copies {
+            self.str(name);
+        }
+        self.u32(module.enum_defs.len() as u32);
+        for (name, (variants, payloads)) in by_name(&module.enum_defs) {
+            self.str(name);
+            self.u32(variants.len() as u32);
+            for (i, variant) in variants.iter().enumerate() {
+                self.str(variant);
+                self.tys(payloads.get(i).map_or(&[], Vec::as_slice));
+            }
+        }
+        self.u32(module.extern_fns.len() as u32);
+        for f in &module.extern_fns {
+            self.str(&f.name);
+            self.tys(&f.param_types);
+            self.ty(&f.ret_ty);
+            self.opt_str(&f.abi);
+            self.opt_str(&f.link_lib);
+        }
+        self.u32(module.trait_defs.len() as u32);
+        for (name, methods) in by_name(&module.trait_defs) {
+            self.str(name);
+            self.u32(methods.len() as u32);
+            for m in methods {
+                self.str(&m.name);
+                self.tys(&m.params);
+                self.ty(&m.ret);
+            }
+        }
+        self.u32(module.trait_impl_methods.len() as u32);
+        for (name, methods) in by_name(&module.trait_impl_methods) {
+            self.str(name);
+            self.u32(methods.len() as u32);
+            for (ty, method, function) in methods {
+                self.str(ty);
+                self.str(method);
+                self.str(function);
+            }
+        }
+        self.u32(module.state_vars.len() as u32);
+        for (name, ty) in &module.state_vars {
+            self.str(name);
+            self.ty(ty);
+        }
+        self.u32(module.const_ints.len() as u32);
+        for (name, n) in by_name(&module.const_ints) {
+            self.str(name);
+            self.i64(*n);
+        }
+        self.u32(module.stack_struct_values.len() as u32);
+        for (name, values) in by_name(&module.stack_struct_values) {
+            let mut values: Vec<_> = values.iter().copied().collect();
+            values.sort_by_key(|v| v.0);
+            self.str(name);
+            self.vids(&values);
+        }
+    }
+}
+
+impl Reader<'_> {
+    fn tys(&mut self) -> Result<Vec<IrType>, String> {
+        let n = self.u32()?;
+        (0..n).map(|_| self.ty()).collect()
+    }
+
+    fn opt_str(&mut self) -> Result<Option<String>, String> {
+        Ok(if self.bool()? {
+            Some(self.str()?)
+        } else {
+            None
+        })
+    }
+
+    fn definitions(&mut self, module: &mut IrModule) -> Result<(), String> {
+        for _ in 0..self.u32()? {
+            match self.ty()? {
+                IrType::Struct { name, fields } => {
+                    module.struct_defs.insert(name, fields.to_vec());
+                }
+                other => return Err(format!("expected a record definition, got {other}")),
+            }
+        }
+        for _ in 0..self.u32()? {
+            module.copy_structs.insert(self.str()?);
+        }
+        for _ in 0..self.u32()? {
+            let name = self.str()?;
+            let (mut variants, mut payloads) = (Vec::new(), Vec::new());
+            for _ in 0..self.u32()? {
+                variants.push(self.str()?);
+                payloads.push(self.tys()?);
+            }
+            module.enum_defs.insert(name, (variants, payloads));
+        }
+        for _ in 0..self.u32()? {
+            module.extern_fns.push(IrExternFn {
+                name: self.str()?,
+                param_types: self.tys()?,
+                ret_ty: self.ty()?,
+                abi: self.opt_str()?,
+                link_lib: self.opt_str()?,
+            });
+        }
+        for _ in 0..self.u32()? {
+            let name = self.str()?;
+            let mut methods = Vec::new();
+            for _ in 0..self.u32()? {
+                methods.push(TraitMethodSig {
+                    name: self.str()?,
+                    params: self.tys()?,
+                    ret: Box::new(self.ty()?),
+                });
+            }
+            module.trait_defs.insert(name, methods);
+        }
+        for _ in 0..self.u32()? {
+            let name = self.str()?;
+            let mut methods = Vec::new();
+            for _ in 0..self.u32()? {
+                methods.push((self.str()?, self.str()?, self.str()?));
+            }
+            module.trait_impl_methods.insert(name, methods);
+        }
+        for _ in 0..self.u32()? {
+            let var = (self.str()?, self.ty()?);
+            module.state_vars.push(var);
+        }
+        for _ in 0..self.u32()? {
+            let (name, n) = (self.str()?, self.i64()?);
+            module.const_ints.insert(name, n);
+        }
+        for _ in 0..self.u32()? {
+            let (name, values) = (self.str()?, self.vids()?);
+            module
+                .stack_struct_values
+                .insert(name, values.into_iter().collect());
+        }
+        Ok(())
+    }
+}
+
 // ── Reader ───────────────────────────────────────────────────────────────────
 
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
+    /// The fields of the records that contain themselves, by record name.
+    links: HashMap<String, crate::ir::types::SharedFields>,
 }
 
 impl<'a> Reader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+        Self {
+            data,
+            pos: 0,
+            links: HashMap::new(),
+        }
     }
 
     fn u8(&mut self) -> Result<u8, String> {
@@ -1788,11 +2004,20 @@ impl<'a> Reader<'a> {
             0x04 => IrType::Infer,
             0x05 => {
                 let name = self.str()?;
-                let n = self.u32()? as usize;
-                let mut fields = Vec::with_capacity(n);
+                let n = self.u32()?;
+                if n == LINK {
+                    let link = self.links.entry(name.clone()).or_default().clone();
+                    let fields = crate::ir::types::Fields::Shared(link);
+                    return Ok(IrType::Struct { name, fields });
+                }
+                let mut fields = Vec::new();
                 for _ in 0..n {
                     fields.push((self.str()?, self.ty()?));
                 }
+                if let Some(link) = self.links.get(&name) {
+                    let _ = link.set(fields.clone());
+                }
+                let fields = fields.into();
                 IrType::Struct { name, fields }
             }
             0x06 => {
@@ -1829,7 +2054,7 @@ impl<'a> Reader<'a> {
             0x0D => IrType::Atomic(Box::new(self.ty()?)),
             0x0E => IrType::Mutex(Box::new(self.ty()?)),
             0x0F => IrType::Grad(Box::new(self.ty()?)),
-            0x10 => IrType::Sparse(Box::new(self.ty()?)),
+            0x10 => IrType::sparse(self.ty()?),
             0x11 => IrType::List(Box::new(self.ty()?)),
             0x12 => {
                 let k = self.ty()?;
@@ -1868,6 +2093,7 @@ impl<'a> Reader<'a> {
             }
             0x18 => IrType::ConstInt(self.u64()? as i64),
             0x19 => IrType::MutRef(Box::new(self.ty()?)),
+            0x1A => IrType::TapeRef,
             t => return Err(format!("unknown type tag 0x{:02x}", t)),
         })
     }
@@ -2204,6 +2430,12 @@ impl<'a> Reader<'a> {
                     init,
                 }
             }
+            OP_ARRAY_COPY => {
+                let result = self.vid()?;
+                let array = self.vid()?;
+                let ty = self.ty()?;
+                IrInstr::ArrayCopy { result, array, ty }
+            }
             OP_ARRAY_LOAD => {
                 let result = self.vid()?;
                 let array = self.vid()?;
@@ -2465,16 +2697,26 @@ impl<'a> Reader<'a> {
                     let func_name = self.str()?;
                     let num_args = self.u32()? as usize;
                     let has_resume = self.bool()?;
+                    let closure = if self.bool()? {
+                        Some(self.vid()?)
+                    } else {
+                        None
+                    };
                     arms.push(crate::ir::instr::HandlerArm {
                         effect_name,
                         func_name,
                         num_args,
                         has_resume,
+                        closure,
                     });
                 }
                 IrInstr::PushHandler { arms }
             }
-            OP_POP_HANDLER => IrInstr::PopHandler,
+            OP_POP_HANDLER => {
+                let count = self.u32()?;
+                let closures = (0..count).map(|_| self.vid()).collect::<Result<_, _>>()?;
+                IrInstr::PopHandler { closures }
+            }
             OP_PAR_FOR => {
                 let var = self.vid()?;
                 let start = self.vid()?;
@@ -3124,6 +3366,7 @@ pub fn serialize_module(module: &IrModule) -> Vec<u8> {
     w.buf.extend_from_slice(MAGIC);
     w.u8(VERSION);
     w.str(&module.name);
+    w.definitions(module);
     w.u32(module.functions.len() as u32);
     for func in &module.functions {
         w.str(&func.name);
@@ -3134,6 +3377,14 @@ pub fn serialize_module(module: &IrModule) -> Vec<u8> {
             w.ty(&p.ty);
         }
         w.ty(&func.return_ty);
+        w.u32(func.capture_count as u32);
+        let mut value_types: Vec<_> = func.value_types.iter().collect();
+        value_types.sort_by_key(|(v, _)| v.0);
+        w.u32(value_types.len() as u32);
+        for (v, ty) in value_types {
+            w.vid(*v);
+            w.ty(ty);
+        }
         w.u32(func.blocks.len() as u32);
         for block in &func.blocks {
             w.u32(block.id.0);
@@ -3176,6 +3427,7 @@ pub fn deserialize_module(data: &[u8]) -> Result<IrModule, String> {
 
     let module_name = r.str()?;
     let mut module = IrModule::new(module_name);
+    r.definitions(&mut module)?;
 
     let func_count = r.u32()? as usize;
     for _ in 0..func_count {
@@ -3198,11 +3450,15 @@ fn deserialize_function(r: &mut Reader) -> Result<IrFunction, String> {
         params.push(Param { name: pname, ty });
     }
     let return_ty = r.ty()?;
+    let capture_count = r.u32()? as usize;
+    let mut value_types: HashMap<ValueId, IrType> = HashMap::new();
+    for _ in 0..r.u32()? {
+        value_types.insert(r.vid()?, r.ty()?);
+    }
 
     let block_count = r.u32()? as usize;
     let mut blocks = Vec::with_capacity(block_count);
     let mut value_defs: HashMap<ValueId, ValueDef> = HashMap::new();
-    let mut value_types: HashMap<ValueId, IrType> = HashMap::new();
 
     // Register entry-block params (function arguments) as value defs.
     for (i, param) in params.iter().enumerate() {
@@ -3278,7 +3534,7 @@ fn deserialize_function(r: &mut Reader) -> Result<IrFunction, String> {
         attrs: Vec::new(),
         span_table: SpanTable::default(),
         value_names: Default::default(),
-        capture_count: 0,
+        capture_count,
         is_const: false,
         place_meta: Default::default(),
         drop_scopes: Vec::new(),

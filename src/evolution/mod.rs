@@ -14,18 +14,23 @@
 
 pub mod artifact;
 pub mod audit;
+pub mod auth;
+pub mod constitution;
 pub mod daemon;
 pub mod ffi;
 pub mod fitness;
 pub mod float_search;
 pub mod genome;
+pub mod http2;
 pub mod live;
+pub mod live_worker;
 pub mod manifest;
 pub mod map_elites;
 pub mod mutation;
 mod native;
 pub mod program;
 pub mod serve;
+pub mod tls;
 pub mod unrestricted;
 
 pub use daemon::{run_service_daemon, DaemonConfig};
@@ -526,6 +531,7 @@ pub enum EvolutionError {
     InvalidPolicy(String),
     Compile(String),
     Runtime(String),
+    RuntimeTrap { detail: String },
     Audit(String),
     Gate { gate: EvolutionGate, detail: String },
 }
@@ -536,6 +542,9 @@ impl std::fmt::Display for EvolutionError {
             Self::InvalidPolicy(detail) => write!(formatter, "invalid evolution policy: {detail}"),
             Self::Compile(detail) => write!(formatter, "candidate compilation failed: {detail}"),
             Self::Runtime(detail) => write!(formatter, "candidate runtime failed: {detail}"),
+            Self::RuntimeTrap { detail } => {
+                write!(formatter, "candidate runtime trapped: {detail}")
+            }
             Self::Audit(detail) => write!(formatter, "evolution audit failed: {detail}"),
             Self::Gate { gate, detail } => {
                 write!(
@@ -552,7 +561,12 @@ impl std::error::Error for EvolutionError {}
 
 impl From<CodegenError> for EvolutionError {
     fn from(error: CodegenError) -> Self {
-        Self::Runtime(error.to_string())
+        match error {
+            CodegenError::RuntimeTrap { function, detail } => Self::RuntimeTrap {
+                detail: format!("{function}: {detail}"),
+            },
+            other => Self::Runtime(other.to_string()),
+        }
     }
 }
 
@@ -809,7 +823,7 @@ impl EvolutionCoordinator {
         let roots = validation_roots(&self.policy);
         validate_reachable_safe_subset(module, &roots)
             .and_then(|_| validate_policy_abi(module, &self.policy))
-            .map_err(|error| {
+            .inspect_err(|error| {
                 record_failed_gate(
                     audit.as_deref_mut(),
                     &candidate_hash,
@@ -817,7 +831,6 @@ impl EvolutionCoordinator {
                     EvolutionGate::LanguageSafety,
                     &error.to_string(),
                 );
-                error
             })?;
         pass_gate(
             &mut gates,
@@ -1328,7 +1341,7 @@ fn validate_reachable_safe_subset(
     Ok(())
 }
 
-fn forbidden_reason(instruction: &IrInstr) -> Option<String> {
+pub(crate) fn forbidden_reason(instruction: &IrInstr) -> Option<String> {
     match instruction {
         IrInstr::CallExtern { name, .. } => Some(format!("external call '{name}'")),
         IrInstr::CallClosure { .. } => Some("an effect-opaque closure call".into()),
@@ -1377,6 +1390,15 @@ fn forbidden_reason(instruction: &IrInstr) -> Option<String> {
                     // over between generations by the coordinator.
                     | "state_get"
                     | "state_set"
+                    // Pure deterministic cryptographic transforms (no I/O or RNG).
+                    | "sha256"
+                    | "hmac_sha256"
+                    | "hmac_sha256_verify"
+                    | "hkdf_sha256"
+                    | "chacha20_poly1305_seal"
+                    | "chacha20_poly1305_open"
+                    | "ed25519_sign"
+                    | "ed25519_verify"
             ) =>
         {
             Some(format!("unapproved runtime builtin '{name}'"))
@@ -1631,7 +1653,7 @@ fn interpret_values(
     let function_def = module
         .function_by_name(function)
         .ok_or_else(|| EvolutionError::Runtime(format!("function '{function}' is missing")))?;
-    crate::interp::eval_function_in_module_opts(
+    crate::interp::eval_untrusted(
         module,
         function_def,
         args,

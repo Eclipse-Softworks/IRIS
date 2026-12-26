@@ -1,0 +1,8 @@
+// expect: E0110 at 6:21
+// message: `map_get` takes a map, but this argument is `list<i64>`
+
+def main() -> i64 {
+    val scores = list(1, 2)
+    val s = map_get(scores, "a")
+    return 0
+}

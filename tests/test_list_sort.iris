@@ -1,0 +1,105 @@
+// `list_sort(xs)` sorts `xs` in place, ascending, when its elements are
+// numbers, `bool` or `str` (known-issues #155), with the same result on both
+// backends. Any other argument is a compile error (E0110): see
+// tests/diagnostics/list_sort_*.iris.
+
+def sort_through_borrow(xs: &mut list<i64>) -> i64 {
+    list_sort(xs)
+    return list_get(xs, 0)
+}
+
+def check_integers() -> unit {
+    // i64, with a duplicate and a negative.
+    val ns: list<i64> = list()
+    list_push(ns, 3)
+    list_push(ns, -1)
+    list_push(ns, 10)
+    list_push(ns, 2)
+    list_push(ns, 2)
+    list_sort(ns)
+    assert(list_len(ns) == 5)
+    assert(list_get(ns, 0) == -1)
+    assert(list_get(ns, 1) == 2)
+    assert(list_get(ns, 2) == 2)
+    assert(list_get(ns, 3) == 3)
+    assert(list_get(ns, 4) == 10)
+
+    // i32: left unsorted by the interpreter before #155.
+    val small: list<i32> = list()
+    list_push(small, 5 to i32)
+    list_push(small, -2 to i32)
+    list_push(small, 0 to i32)
+    list_sort(small)
+    assert(list_get(small, 0) == (-2 to i32))
+    assert(list_get(small, 1) == (0 to i32))
+    assert(list_get(small, 2) == (5 to i32));
+}
+
+def check_floats() -> unit {
+    val xs: list<f64> = list()
+    list_push(xs, 2.5)
+    list_push(xs, -1.0)
+    list_push(xs, 0.5)
+    list_sort(xs)
+    assert(list_get(xs, 0) == -1.0)
+    assert(list_get(xs, 1) == 0.5)
+    assert(list_get(xs, 2) == 2.5)
+
+    val fs: list<f32> = list()
+    list_push(fs, 1.5 to f32)
+    list_push(fs, 0.25 to f32)
+    list_sort(fs)
+    assert(list_get(fs, 0) == (0.25 to f32))
+    assert(list_get(fs, 1) == (1.5 to f32));
+}
+
+def check_bools_and_strings() -> unit {
+    // false before true; also left unsorted by the interpreter before #155.
+    val flags: list<bool> = list()
+    list_push(flags, true)
+    list_push(flags, false)
+    list_push(flags, true)
+    list_sort(flags)
+    assert(list_get(flags, 0) == false)
+    assert(list_get(flags, 1) == true)
+    assert(list_get(flags, 2) == true)
+
+    // Byte order, so capitals come first.
+    val words: list<str> = list()
+    list_push(words, "pear")
+    list_push(words, "apple")
+    list_push(words, "fig")
+    list_push(words, "Banana")
+    list_sort(words)
+    assert(join(words, ",") == "Banana,apple,fig,pear", join(words, ","));
+}
+
+def check_edges() -> unit {
+    // Empty and single-element lists are left as they are.
+    val none_yet: list<i64> = list()
+    list_sort(none_yet)
+    assert(list_len(none_yet) == 0)
+    val one: list<str> = list()
+    list_push(one, "only")
+    list_sort(one)
+    assert(list_get(one, 0) == "only")
+
+    // Through a `&mut` borrow: the caller's list is the one sorted.
+    var owned: list<i64> = list()
+    list_push(owned, 9)
+    list_push(owned, 4)
+    list_push(owned, 7)
+    assert(sort_through_borrow(&mut owned) == 4)
+    assert(list_get(owned, 0) == 4)
+    assert(list_get(owned, 1) == 7)
+    assert(list_get(owned, 2) == 9);
+}
+
+def main() -> i64 {
+    check_integers()
+    check_floats()
+    check_bools_and_strings()
+    check_edges()
+    println("list_sort of i64, i32, f64, f32, bool and str lists ok")
+    return 0
+}

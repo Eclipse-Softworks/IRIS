@@ -54,7 +54,7 @@ pub record LocalModel {
     backend: str,
 }
 
-pub def llm_client(chat_url: str, embeddings_url: str, model_name: str, api_key_env: str, timeout_ms: i64) -> LlmClient {
+pub def llm_client(chat_url: &str, embeddings_url: &str, model_name: &str, api_key_env: &str, timeout_ms: i64) -> LlmClient {
     return LlmClient {
         chat_url: chat_url,
         embeddings_url: embeddings_url,
@@ -64,22 +64,22 @@ pub def llm_client(chat_url: str, embeddings_url: str, model_name: str, api_key_
     }
 }
 
-pub def llm_message(role: str, content: str) -> LlmMessage {
+pub def llm_message(role: &str, content: &str) -> LlmMessage {
     return LlmMessage { role: role, content: content, tool_calls_json: "", tool_call_id: "" }
 }
 
 /// The result of tool call `call_id`, to send back to the model.
-pub def llm_tool_result(call_id: str, content: str) -> LlmMessage {
+pub def llm_tool_result(call_id: &str, content: &str) -> LlmMessage {
     return LlmMessage { role: "tool", content: content, tool_calls_json: "", tool_call_id: call_id }
 }
 
 /// The model's own turn, kept in the conversation: its text and any tool
 /// calls it made (the provider expects to see them before their results).
-pub def llm_assistant_turn(response: LlmResponse) -> LlmMessage {
+pub def llm_assistant_turn(response: &LlmResponse) -> LlmMessage {
     return LlmMessage { role: "assistant", content: response.content, tool_calls_json: response.tool_calls_json, tool_call_id: "" }
 }
 
-pub def llm_message_json(message: LlmMessage) -> str effect alloc {
+pub def llm_message_json(message: &LlmMessage) -> str effect alloc {
     val content = if message.content == "" && message.tool_calls_json != "" { "null" } else { json_stringify(message.content) }
     var out = concat(concat(concat("{\"role\":", json_stringify(message.role)), ",\"content\":"), content)
     if message.tool_calls_json != "" {
@@ -92,7 +92,7 @@ pub def llm_message_json(message: LlmMessage) -> str effect alloc {
 }
 
 /// The tool calls in a response, in order; empty when the model answered.
-pub def llm_tool_calls(response: LlmResponse) -> list<LlmToolCall> effect alloc {
+pub def llm_tool_calls(response: &LlmResponse) -> list<LlmToolCall> effect alloc {
     val calls: list<LlmToolCall> = list()
     if response.tool_calls_json == "" || response.tool_calls_json == "null" {
         return calls
@@ -116,7 +116,7 @@ pub def llm_tool_calls(response: LlmResponse) -> list<LlmToolCall> effect alloc 
     return calls
 }
 
-pub def llm_messages_json(messages: list<LlmMessage>) -> str effect alloc {
+pub def llm_messages_json(messages: &list<LlmMessage>) -> str effect alloc {
     val encoded: list<str> = list()
     for i in 0..list_len(messages) {
         list_push(encoded, llm_message_json(list_get(messages, i)));
@@ -124,7 +124,7 @@ pub def llm_messages_json(messages: list<LlmMessage>) -> str effect alloc {
     return concat(concat("[", join(encoded, ",")), "]")
 }
 
-pub def llm_tool_json(tool: LlmTool) -> str effect alloc {
+pub def llm_tool_json(tool: &LlmTool) -> str effect alloc {
     return concat(concat(concat(concat(concat(concat(
         "{\"type\":\"function\",\"function\":{\"name\":",
         json_stringify(tool.name)),
@@ -135,7 +135,7 @@ pub def llm_tool_json(tool: LlmTool) -> str effect alloc {
         "}}")
 }
 
-pub def llm_tools_json(tools: list<LlmTool>) -> str effect alloc {
+pub def llm_tools_json(tools: &list<LlmTool>) -> str effect alloc {
     val encoded: list<str> = list()
     for i in 0..list_len(tools) {
         list_push(encoded, llm_tool_json(list_get(tools, i)));
@@ -143,7 +143,7 @@ pub def llm_tools_json(tools: list<LlmTool>) -> str effect alloc {
     return concat(concat("[", join(encoded, ",")), "]")
 }
 
-pub def llm_authorization_headers(client: LlmClient) -> result<str, str> effect env, alloc {
+pub def llm_authorization_headers(client: &LlmClient) -> result<str, str> effect env, alloc {
     if client.api_key_env == "" {
         return ok("Accept: application/json\r\n")
     }
@@ -154,7 +154,7 @@ pub def llm_authorization_headers(client: LlmClient) -> result<str, str> effect 
     return ok(concat(concat("Authorization: Bearer ", key), "\r\nAccept: application/json\r\n"))
 }
 
-pub def llm_request_json(client: LlmClient, messages: list<LlmMessage>, temperature: f64, max_tokens: i64, tools_json: str) -> str effect alloc {
+pub def llm_request_json(client: &LlmClient, messages: &list<LlmMessage>, temperature: f64, max_tokens: i64, tools_json: &str) -> str effect alloc {
     val tools = if tools_json == "" { "" } else { concat(",\"tools\":", tools_json) }
     return concat(concat(concat(concat(concat(concat(concat(concat(concat(
         "{\"model\":", json_stringify(client.model_name)),
@@ -164,7 +164,7 @@ pub def llm_request_json(client: LlmClient, messages: list<LlmMessage>, temperat
         tools), "}")
 }
 
-pub def llm_response_from_json(status: i64, raw_json: str) -> result<LlmResponse, str> effect alloc {
+pub def llm_response_from_json(status: i64, raw_json: &str) -> result<LlmResponse, str> effect alloc {
     if status < 200 || status >= 300 {
         return err(concat(concat("LLM provider returned HTTP ", to_str(status)), concat(": ", raw_json)))
     }
@@ -180,7 +180,7 @@ pub def llm_response_from_json(status: i64, raw_json: str) -> result<LlmResponse
     return ok(LlmResponse { status: status, content: content, tool_calls_json: tool_calls, raw_json: raw_json })
 }
 
-pub def llm_chat_with_tools(client: LlmClient, messages: list<LlmMessage>, temperature: f64, max_tokens: i64, tools_json: str) -> result<LlmResponse, str> effect net, env, alloc, throw {
+pub def llm_chat_with_tools(client: &LlmClient, messages: &list<LlmMessage>, temperature: f64, max_tokens: i64, tools_json: &str) -> result<LlmResponse, str> effect net, env, alloc, throw {
     val headers = llm_authorization_headers(client)
     if is_err(headers) { return err(unwrap_err(headers)) }
     val request = HttpRequest {
@@ -196,11 +196,11 @@ pub def llm_chat_with_tools(client: LlmClient, messages: list<LlmMessage>, tempe
     return llm_response_from_json(value.status, value.body)
 }
 
-pub def llm_chat(client: LlmClient, messages: list<LlmMessage>, temperature: f64, max_tokens: i64) -> result<LlmResponse, str> effect net, env, alloc, throw {
+pub def llm_chat(client: &LlmClient, messages: &list<LlmMessage>, temperature: f64, max_tokens: i64) -> result<LlmResponse, str> effect net, env, alloc, throw {
     return llm_chat_with_tools(client, messages, temperature, max_tokens, "")
 }
 
-pub def llm_embed(client: LlmClient, input: str) -> result<EmbeddingResponse, str> effect net, env, alloc, throw {
+pub def llm_embed(client: &LlmClient, input: &str) -> result<EmbeddingResponse, str> effect net, env, alloc, throw {
     val headers = llm_authorization_headers(client)
     if is_err(headers) { return err(unwrap_err(headers)) }
     val body = concat(concat(concat(concat("{\"model\":", json_stringify(client.model_name)), ",\"input\":"), json_stringify(input)), "}")
@@ -222,26 +222,34 @@ pub def llm_embed(client: LlmClient, input: str) -> result<EmbeddingResponse, st
 }
 
 /// Load a custom local model through a backend already supported by std.ml.
-pub def local_onnx_model(path: str) -> result<LocalModel, str> effect ffi, fs, alloc {
+pub def local_onnx_model(path: &str) -> result<LocalModel, str> effect ffi, fs, alloc {
     val handle = onnx_load(path)
     if handle == 0 { return err("failed to load local ONNX model") }
     return ok(LocalModel { handle: handle, backend: "onnx" })
 }
 
-pub def local_model_run(local: LocalModel, input: MLTensor) -> result<MLTensor, str> effect ffi, alloc {
-    if local.backend == "onnx" {
-        return ok(onnx_run(local.handle, input))
+pub def local_model_run(local: &LocalModel, input: &MLTensor) -> result<MLTensor, str> effect ffi, alloc {
+    val out = if local.backend == "onnx" {
+        onnx_run(local.handle, input)
+    } else if local.backend == "pytorch" {
+        pytorch_run(local.handle, input)
+    } else if local.backend == "tensorflow" {
+        tensorflow_run(local.handle, input)
+    } else {
+        return err(concat("unsupported local model backend: ", local.backend))
     }
-    if local.backend == "pytorch" {
-        return ok(pytorch_run(local.handle, input))
+    // The backends give no data and no shape when a run fails; a result with
+    // no elements still has a shape.
+    if list_len(out.0) == 0 && list_len(out.1) == 0 {
+        return err(concat("the model run failed: ", local.backend))
     }
-    if local.backend == "tensorflow" {
-        return ok(tensorflow_run(local.handle, input))
-    }
-    return err(concat("unsupported local model backend: ", local.backend))
+    return ok(out)
 }
 
-pub def local_pytorch_train_step(local: LocalModel, inputs: list<MLTensor>, targets: list<MLTensor>, learning_rate: f64) -> result<f64, str> effect ffi, alloc {
+pub def local_pytorch_train_step(local: &LocalModel, inputs: &list<MLTensor>, targets: &list<MLTensor>, learning_rate: f64) -> result<f64, str> effect ffi, alloc {
     if local.backend != "pytorch" { return err("training requires a PyTorch local model") }
-    return ok(pytorch_train_step(local.handle, inputs, targets, learning_rate))
+    val loss = pytorch_train_step(local.handle, inputs, targets, learning_rate)
+    // Not a number: the step failed, or the training no longer converges.
+    if loss != loss { return err("the training step gave no loss") }
+    return ok(loss)
 }

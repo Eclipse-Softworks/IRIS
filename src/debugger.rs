@@ -17,6 +17,7 @@
 //! - Debug-console completions drawn from in-scope variables
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use crate::error::Error;
 
@@ -29,6 +30,10 @@ use crate::error::Error;
 pub struct TraceEntry {
     /// Name of the function being executed.
     pub func_name: String,
+    /// Index in the debug build's source map.
+    pub source_id: usize,
+    /// Bytes of program output produced before reaching this line.
+    pub stdout_len: usize,
     /// 1-based source line number.
     pub line: u32,
     /// 1-based source column number.
@@ -69,7 +74,11 @@ pub struct BreakpointInfo {
 pub struct DebugSession {
     source: String,
     entry_function: Option<String>,
-    breakpoints: HashMap<u32, BreakpointInfo>, // line -> info
+    breakpoints: HashMap<(usize, u32), BreakpointInfo>,
+    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) output: String,
+    pub(crate) exit_code: i32,
+    visits: Vec<u64>,
     trace: Vec<TraceEntry>,
     cursor: usize,
     /// Log messages emitted by log-points during the last `continue` / `step`.
@@ -93,6 +102,10 @@ impl DebugSession {
             source: String::new(),
             entry_function: None,
             breakpoints: HashMap::new(),
+            paths: Vec::new(),
+            output: String::new(),
+            exit_code: 0,
+            visits: Vec::new(),
             trace: Vec::new(),
             cursor: 0,
             pending_logs: Vec::new(),
@@ -120,12 +133,20 @@ impl DebugSession {
 
     /// Registers a breakpoint at `line` (1-based) with optional metadata.
     pub fn set_breakpoint(&mut self, line: u32, info: Option<BreakpointInfo>) {
-        self.breakpoints.insert(line, info.unwrap_or_default());
+        self.set_source_breakpoint(0, line, info.unwrap_or_default());
+    }
+
+    pub(crate) fn set_source_breakpoint(&mut self, source: usize, line: u32, info: BreakpointInfo) {
+        self.breakpoints.insert((source, line), info);
     }
 
     /// Removes a breakpoint.
     pub fn remove_breakpoint(&mut self, line: u32) {
-        self.breakpoints.remove(&line);
+        self.breakpoints.remove(&(0, line));
+    }
+
+    pub(crate) fn clear_source_breakpoints(&mut self, id: usize) {
+        self.breakpoints.retain(|(source, _), _| *source != id);
     }
 
     /// Removes all breakpoints.
@@ -137,70 +158,73 @@ impl DebugSession {
     ///
     /// After this call, use `step()` / `continue_to_breakpoint()` to walk the trace.
     pub fn start(&mut self) -> Result<(), Error> {
+        self.start_trace(None)
+    }
+
+    /// Compile with the same imports, checks and source map as a debug build.
+    pub(crate) fn start_file(&mut self, path: &Path) -> Result<(), Error> {
+        self.start_trace(Some(path))
+    }
+
+    fn start_trace(&mut self, path: Option<&Path>) -> Result<(), Error> {
         self.trace.clear();
+        self.paths.clear();
+        self.output.clear();
+        self.pending_logs.clear();
+        self.visits.clear();
         self.cursor = 0;
         self.exception_message = None;
-
+        self.exit_code = 0;
         let source = &self.source;
-        let entry_function = self.entry_function.as_deref();
+        let entry = self.entry_function.as_deref();
 
-        // Run the compilation and trace collection inside a spawned thread with a larger stack size.
-        // This prevents stack overflow when running under cargo-tarpaulin or other instrumented
-        // testing tools that consume extra stack space.
-        let res = std::thread::scope(|s| {
-            let builder = std::thread::Builder::new()
-                .name("debugger_start_thread".to_string())
-                .stack_size(16 * 1024 * 1024); // 16MB stack
-
-            let handler = builder.spawn_scoped(s, || {
-                let module = crate::compile_to_module_debug(source, "debug")?;
-                let trace = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-                let mut exception_msg = None;
-                {
-                    let t = std::rc::Rc::clone(&trace);
-                    if let Err(e) =
-                        crate::interp::collect_trace_function(&module, source, entry_function, t)
-                    {
-                        exception_msg = Some(format!("{}", e));
-                    }
-                }
-                let trace_vec = std::rc::Rc::try_unwrap(trace)
-                    .map_err(|_| ())
-                    .unwrap_or_default()
-                    .into_inner();
-                Ok::<_, Error>((trace_vec, exception_msg))
-            });
-
-            match handler {
-                Ok(h) => h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
-                Err(_) => {
-                    // Fallback to current thread if Builder fails to spawn scoped thread
-                    let module = crate::compile_to_module_debug(source, "debug")?;
+        // Compilation and nested interpreter calls need a larger stack.
+        let (trace, paths, output, result) = std::thread::scope(|scope| {
+            let handle = std::thread::Builder::new()
+                .name("iris-debugger".into())
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    let (module, paths) = if let Some(path) = path {
+                        let (module, map) = crate::compile_file_to_module_debug(path)?;
+                        let paths = map.files().iter().map(|file| file.path.clone()).collect();
+                        (module, paths)
+                    } else {
+                        (crate::compile_to_module_debug(source, "debug")?, Vec::new())
+                    };
                     let trace = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-                    let mut exception_msg = None;
-                    {
-                        let t = std::rc::Rc::clone(&trace);
-                        if let Err(e) = crate::interp::collect_trace_function(
-                            &module,
-                            source,
-                            entry_function,
-                            t,
-                        ) {
-                            exception_msg = Some(format!("{}", e));
-                        }
-                    }
-                    let trace_vec = std::rc::Rc::try_unwrap(trace)
-                        .map_err(|_| ())
-                        .unwrap_or_default()
-                        .into_inner();
-                    Ok::<_, Error>((trace_vec, exception_msg))
-                }
-            }
+                    let (result, output) = crate::interp::trace_with_output(
+                        &module,
+                        source,
+                        entry,
+                        std::rc::Rc::clone(&trace),
+                    );
+                    let entries = trace.take();
+                    Ok::<_, Error>((entries, paths, output, result))
+                })?;
+            handle
+                .join()
+                .map_err(|_| std::io::Error::other("debugger thread panicked"))?
         })?;
-
-        self.trace = res.0;
-        self.exception_message = res.1;
-
+        // Hit conditions use the original visit number in both directions.
+        let mut counts = HashMap::new();
+        self.visits = trace
+            .iter()
+            .map(|frame| {
+                let count = counts.entry((frame.source_id, frame.line)).or_insert(0);
+                *count += 1;
+                *count
+            })
+            .collect();
+        self.trace = trace;
+        self.paths = paths;
+        self.output = output;
+        match result {
+            Ok(code) => self.exit_code = code,
+            Err(error) => {
+                self.exit_code = 101;
+                self.exception_message = Some(error.to_string());
+            }
+        }
         Ok(())
     }
 
@@ -255,9 +279,7 @@ impl DebugSession {
             }
             self.cursor += 1;
         }
-        // Reached end
-        self.cursor = self.trace.len().saturating_sub(1);
-        true
+        false
     }
 
     /// Step into: simply advance one step (enters function calls).
@@ -279,8 +301,7 @@ impl DebugSession {
             }
             self.cursor += 1;
         }
-        self.cursor = self.trace.len().saturating_sub(1);
-        true
+        false
     }
 
     // ── Breakpoints ───────────────────────────────────────────────────────
@@ -293,10 +314,10 @@ impl DebugSession {
             return false;
         };
         let line = entry.line;
-        let Some(bp) = self.breakpoints.get_mut(&line) else {
+        let Some(bp) = self.breakpoints.get_mut(&(entry.source_id, line)) else {
             return false;
         };
-        bp.hit_count += 1;
+        bp.hit_count = self.visits[index];
 
         // Check hit-count condition (e.g. ">5", "==3", "10" meaning ==10).
         if let Some(ref hc) = bp.hit_condition {
@@ -324,87 +345,58 @@ impl DebugSession {
         true
     }
 
-    fn trace_site(&self, idx: usize) -> Option<(String, u32, u32)> {
-        self.trace
-            .get(idx)
-            .map(|e| (e.func_name.clone(), e.line, e.depth))
+    /// On launch the first instruction is eligible for a breakpoint.
+    pub(crate) fn break_on_entry_line(&mut self) -> bool {
+        self.check_breakpoint_at(0)
     }
 
-    fn is_same_trace_site(site: Option<&(String, u32, u32)>, entry: &TraceEntry) -> bool {
-        site.is_some_and(|(func_name, line, depth)| {
-            *line == entry.line && *depth == entry.depth && *func_name == entry.func_name
-        })
-    }
-
-    /// Advances the cursor to the next frame that matches a registered breakpoint
-    /// (respecting conditions, hit counts, and log-points).
-    ///
-    /// Returns a reference to that frame, or `None` if no breakpoint is hit.
-    pub fn continue_to_breakpoint(&mut self) -> Option<&TraceEntry> {
-        self.pending_logs.clear();
-        let mut last_site = (self.cursor > 0)
-            .then(|| self.trace_site(self.cursor))
-            .flatten();
-        self.cursor += 1;
-        while let Some(entry) = self.trace.get(self.cursor) {
-            if Self::is_same_trace_site(last_site.as_ref(), entry) {
-                self.cursor += 1;
-                continue;
-            }
-            last_site = Some((entry.func_name.clone(), entry.line, entry.depth));
-            if self.check_breakpoint_at(self.cursor) {
-                return self.trace.get(self.cursor);
-            }
+    /// Advance to a breakpoint or the next line at the requested call depth.
+    /// Step-over and step-out still respect nested breakpoints.
+    pub(crate) fn advance(&mut self, max_depth: Option<u32>) -> Option<&'static str> {
+        while self.cursor < self.trace.len() {
             self.cursor += 1;
-        }
-        None
-    }
-
-    /// Rewinds the cursor to the previous frame that matches a registered breakpoint
-    /// (respecting conditions, hit counts, and log-points).
-    ///
-    /// Returns a reference to that frame, or `None` if the start of the trace is
-    /// reached without hitting a breakpoint.
-    pub fn reverse_continue(&mut self) -> Option<&TraceEntry> {
-        self.pending_logs.clear();
-        if self.cursor == 0 || self.trace.is_empty() {
-            return None;
-        }
-        let mut last_site = (self.cursor < self.trace.len())
-            .then(|| self.trace_site(self.cursor))
-            .flatten();
-        let mut idx = if self.cursor < self.trace.len() {
-            self.cursor - 1
-        } else {
-            self.trace.len() - 1
-        };
-        loop {
-            let entry = &self.trace[idx];
-            if !Self::is_same_trace_site(last_site.as_ref(), entry) {
-                last_site = Some((entry.func_name.clone(), entry.line, entry.depth));
-                if self.check_breakpoint_at(idx) {
-                    self.cursor = idx;
-                    return self.trace.get(idx);
+            if self.check_breakpoint_at(self.cursor) {
+                return Some("breakpoint");
+            }
+            if let Some(frame) = self.current_frame() {
+                if max_depth.is_some_and(|depth| frame.depth <= depth) {
+                    return Some("step");
                 }
             }
-            if idx == 0 {
-                break;
-            }
-            idx -= 1;
         }
-        self.cursor = 0;
         None
     }
 
-    // ── Variable mutation ─────────────────────────────────────────────────
+    /// Advance past the current line to the next matching breakpoint.
+    pub fn continue_to_breakpoint(&mut self) -> Option<&TraceEntry> {
+        self.pending_logs.clear();
+        self.advance(None)?;
+        self.current_frame()
+    }
+
+    /// Rewind to the previous breakpoint, or to the start of the trace.
+    pub fn reverse_continue(&mut self) -> Option<&TraceEntry> {
+        self.pending_logs.clear();
+        while self.cursor > 0 {
+            self.cursor -= 1;
+            if self.check_breakpoint_at(self.cursor) {
+                return self.current_frame();
+            }
+        }
+        None
+    }
 
     /// Sets a variable's display value in the current frame.
     /// Returns `true` if the variable was found and updated.
     pub fn set_variable(&mut self, name: &str, value: &str) -> bool {
-        if self.cursor >= self.trace.len() {
+        self.set_frame_variable(0, name, value)
+    }
+
+    pub(crate) fn set_frame_variable(&mut self, index: usize, name: &str, value: &str) -> bool {
+        let Some(id) = self.visible_indices().nth(index) else {
             return false;
-        }
-        let frame = &mut self.trace[self.cursor];
+        };
+        let frame = &mut self.trace[id];
         for (n, v) in &mut frame.variables {
             if n == name {
                 *v = value.to_owned();
@@ -424,25 +416,23 @@ impl DebugSession {
     /// Returns a simulated call stack from the current cursor position.
     /// Walks backwards through the trace to find distinct function frames.
     pub fn all_visible_frames(&self) -> Vec<&TraceEntry> {
-        if self.cursor >= self.trace.len() {
-            return Vec::new();
-        }
-        let current = &self.trace[self.cursor];
-        let mut frames = vec![current];
-        let mut target_depth = current.depth;
+        self.visible_indices().map(|id| &self.trace[id]).collect()
+    }
 
-        // Walk backward to find caller frames at decreasing depths
-        for i in (0..self.cursor).rev() {
-            let entry = &self.trace[i];
-            if entry.depth < target_depth {
-                frames.push(entry);
-                target_depth = entry.depth;
-                if target_depth == 0 {
-                    break;
-                }
-            }
-        }
-        frames
+    fn visible_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        let mut next = self.current_frame().map(|_| self.cursor);
+        std::iter::from_fn(move || {
+            let index = next?;
+            let depth = self.trace[index].depth;
+            next = if depth == 0 {
+                None
+            } else {
+                self.trace[..index]
+                    .iter()
+                    .rposition(|frame| frame.depth < depth)
+            };
+            Some(index)
+        })
     }
 
     /// Returns a list of variable names in scope at the current frame.
@@ -484,7 +474,7 @@ fn check_hit_condition(count: u64, cond: &str) -> bool {
     } else if let Some(rest) = cond.strip_prefix('%') {
         rest.trim()
             .parse::<u64>()
-            .map_or(true, |n| n > 0 && count % n == 0)
+            .map_or(true, |n| n > 0 && count.is_multiple_of(n))
     } else {
         // Plain number means == n.
         cond.parse::<u64>().map_or(true, |n| count == n)
@@ -492,7 +482,7 @@ fn check_hit_condition(count: u64, cond: &str) -> bool {
 }
 
 /// Evaluates a condition expression against the current variable snapshot.
-/// Returns `true` if the expression evaluates to `true` (or the evaluation fails).
+/// Unknown variables do not satisfy a condition.
 fn evaluate_condition(vars: &[(String, String)], expr: &str) -> bool {
     // Try simple comparisons first: "x > 5", "name == \"foo\""
     for op in &["==", "!=", ">=", "<=", ">", "<"] {
@@ -508,8 +498,7 @@ fn evaluate_condition(vars: &[(String, String)], expr: &str) -> bool {
     if let Some(val) = find_var(vars, expr.trim()) {
         return val == "true";
     }
-    // Can't evaluate — default to firing.
-    true
+    false
 }
 
 fn find_var(vars: &[(String, String)], name: &str) -> Option<String> {

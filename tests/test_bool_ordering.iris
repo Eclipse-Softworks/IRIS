@@ -1,0 +1,28 @@
+// `false` orders before `true` (known-issues #157). Natively `<` compared
+// bools as signed 1-bit integers, where `true` is -1, so `false < true` was
+// false; the interpreter stopped with an error on any bool `<`.
+
+def ordered(a: bool, b: bool) -> bool {
+    a <= b
+}
+
+def main() -> i64 {
+    val f = false
+    val t = true
+    assert(f < t && !(t < f) && !(f < f))
+    assert(f <= t && t <= t && !(t <= f))
+    assert(t > f && !(f > t) && !(t > t))
+    assert(t >= f && f >= f && !(f >= t))
+    // Through a parameter, where nothing is known at compile time.
+    assert(ordered(false, true) && ordered(true, true) && !ordered(true, false))
+    // Sorting bools puts every `false` first.
+    val flags: list<bool> = list()
+    list_push(flags, true)
+    list_push(flags, false)
+    list_push(flags, true)
+    list_push(flags, false)
+    list_sort(flags)
+    assert(!list_get(flags, 0) && !list_get(flags, 1) && list_get(flags, 2) && list_get(flags, 3))
+    println("bool ordering ok")
+    return 0
+}

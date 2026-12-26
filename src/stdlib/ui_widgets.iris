@@ -109,9 +109,9 @@ pub def ui_neural_graph_new(count: i64) -> UiNeuralGraph effect alloc {
 pub def draw_neural_graph(
     buf: DrawBuffer,
     r: UiRect,
-    g: UiNeuralGraph,
+    g: &UiNeuralGraph,
     clock: UiClock,
-    palette: list<UiColor>,
+    palette: &list<UiColor>,
     bg: UiColor,
     growth: f64,
 ) -> DrawBuffer effect ffi, alloc {
@@ -175,11 +175,11 @@ pub def draw_neural_graph(
 pub def draw_nav_rail(
     buf: DrawBuffer,
     r: UiRect,
-    items: list<str>,
-    icons: list<UiIcon>,
+    items: &list<str>,
+    icons: &list<UiIcon>,
     selected: i64,
     hovered: i64,
-    search: str,
+    search: &str,
     focused: bool,
     theme: UiTheme,
     clock: UiClock,
@@ -248,7 +248,7 @@ pub def draw_nav_rail(
 }
 
 /// Index of the nav item under a pointer, or -1.
-pub def nav_item_at(r: UiRect, ev: HostEvent, count: i64) -> i64 {
+pub def nav_item_at(r: UiRect, ev: &HostEvent, count: i64) -> i64 {
     if ev.x < r.x || ev.x > r.x + r.w {
         return -1
     }
@@ -263,8 +263,8 @@ pub def nav_item_at(r: UiRect, ev: HostEvent, count: i64) -> i64 {
 pub def draw_search_box(
     buf: DrawBuffer,
     r: UiRect,
-    text: str,
-    placeholder: str,
+    text: &str,
+    placeholder: &str,
     focused: bool,
     theme: UiTheme,
     clock: UiClock,
@@ -316,7 +316,7 @@ pub def draw_search_box(
 pub def draw_segmented(
     buf: DrawBuffer,
     r: UiRect,
-    options: list<str>,
+    options: &list<str>,
     selected: i64,
     prev_selected: i64,
     anim: f64,
@@ -363,7 +363,7 @@ pub def draw_segmented(
     return b
 }
 
-pub def segmented_at(r: UiRect, ev: HostEvent, count: i64) -> i64 {
+pub def segmented_at(r: UiRect, ev: &HostEvent, count: i64) -> i64 {
     if ev.x < r.x || ev.x > r.x + r.w || ev.y < r.y || ev.y > r.y + r.h {
         return -1
     }
@@ -385,7 +385,7 @@ pub def draw_progress_ring(
     color: UiColor,
     track: UiColor,
     thickness: f64,
-    label: str,
+    label: &str,
     theme: UiTheme,
 ) -> DrawBuffer effect ffi, alloc {
     val cx = r.x + r.w * 0.5
@@ -425,9 +425,9 @@ pub def draw_progress_ring(
 pub def draw_legend(
     buf: DrawBuffer,
     r: UiRect,
-    labels: list<str>,
-    colors: list<UiColor>,
-    counts: list<i64>,
+    labels: &list<str>,
+    colors: &list<UiColor>,
+    counts: &list<i64>,
     theme: UiTheme,
 ) -> DrawBuffer effect ffi, alloc {
     var b = buf
@@ -476,7 +476,7 @@ pub def draw_divider(
 pub def draw_kbd(
     buf: DrawBuffer,
     r: UiRect,
-    text: str,
+    text: &str,
     theme: UiTheme,
 ) -> DrawBuffer effect ffi, alloc {
     var b = draw_cmd_round_rect(
@@ -497,9 +497,9 @@ pub def draw_kbd(
 pub def draw_metric_tile(
     buf: DrawBuffer,
     r: UiRect,
-    value: str,
-    label: str,
-    series: list<f64>,
+    value: &str,
+    label: &str,
+    series: &list<f64>,
     color: UiColor,
     theme: UiTheme,
 ) -> DrawBuffer effect ffi, alloc {
@@ -595,7 +595,7 @@ pub def draw_spinner(
 pub def draw_toast(
     buf: DrawBuffer,
     r: UiRect,
-    text: str,
+    text: &str,
     color: UiColor,
     theme: UiTheme,
     alpha: f64,

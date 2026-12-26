@@ -14,7 +14,7 @@ def test_try_catch() -> i64 {
     } catch e { -1 };
     val r3: i64 = try {
         val v = try {
-            safe_divide(10, 0)?;
+            safe_divide(10, 0)?
         } catch e2 { -2 };
         v
     } catch e { -3 };

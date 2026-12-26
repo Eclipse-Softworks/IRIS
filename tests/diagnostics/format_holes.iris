@@ -1,5 +1,5 @@
 // expect: E0126 at 5:13
-// message: 2 holes but 1 values
+// message: 2 holes but 1 value is given
 def main() -> i64 {
     val a = 1
     val s = format("{} and {}", a)

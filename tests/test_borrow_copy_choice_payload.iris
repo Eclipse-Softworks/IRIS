@@ -1,0 +1,33 @@
+// A payload-free choice is plain data: `Phase.Aborted(c)` built from a `c`
+// read out of a shared borrow is an owned value. Until 2026-12-22 the borrow
+// checker treated it as still borrowing the argument (#177), so
+// `val phase = next_phase(&n)` followed by returning `n` was E0507 ("cannot
+// move out of shared borrow `n`").
+choice Cause { Fence, Battery }
+choice Phase { Idle, Leg(i64), Aborted(Cause) }
+record F { phase: Phase = Phase.Idle, n: i64 = 0 }
+def next_phase(f: &F) -> Phase {
+    when f.phase {
+        Phase.Idle => Phase.Leg(0),
+        Phase.Leg(i) => if i > 1 { Phase.Aborted(Cause.Fence) } else { Phase.Leg(i + 1) },
+        Phase.Aborted(c) => Phase.Aborted(c),
+    }
+}
+def step(f: F) -> F {
+    var n = f
+    val phase = next_phase(&n)
+    when phase {
+        Phase.Leg(i) => { n.n = n.n + i },
+        _ => {},
+    }
+    n.phase = phase
+    n
+}
+def main() -> i64 {
+    var f = F {}
+    for k in 0..6 { f = step(f) }
+    assert(f.n == 3)
+    assert(f.phase == Phase.Aborted(Cause.Fence))
+    println("copy choice payload ok")
+    0
+}

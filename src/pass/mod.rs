@@ -7,6 +7,7 @@ pub mod const_eval;
 pub mod const_fold;
 pub mod copy_prop;
 pub mod dead_node;
+pub mod derive_ops;
 pub mod drop_elaboration;
 pub mod effect_checker;
 pub mod effect_registry;
@@ -20,11 +21,14 @@ pub mod lint;
 pub mod loop_unroll;
 pub mod ml_fusion;
 pub mod mono;
+mod operator_rules;
 pub mod opt;
+pub(crate) mod owned_drops;
 pub mod shape_check;
 pub mod shape_infer_graph;
 pub mod strength_reduce;
 pub mod tail_call;
+pub(crate) mod tape;
 pub mod type_infer;
 pub mod validate;
 pub mod variance_checker;
@@ -105,7 +109,11 @@ impl PassManager {
     /// Returns `Err((pass_name, error))` at the first failure.
     pub fn run(&mut self, module: &mut IrModule) -> Result<(), (String, PassError)> {
         for pass in &mut self.passes {
+            let started = std::time::Instant::now();
             pass.run(module).map_err(|e| (pass.name().to_owned(), e))?;
+            if started.elapsed().as_millis() >= 10 {
+                crate::codegen::build::report_step(pass.name(), started);
+            }
             if let Some(ref target) = self.dump_after {
                 if pass.name() == target.as_str() {
                     use crate::codegen::printer::emit_ir_text;
@@ -263,26 +271,38 @@ impl Default for PassManager {
 // ---------------------------------------------------------------------------
 
 /// Builds the formalized SSA pipeline sequence with CFG liveness checking.
+///
+/// `IRIS_OPTIMIZE=0` leaves out the passes that only make programs faster. A
+/// program that behaves differently without them has met a compiler error,
+/// which is what the tests with generated programs look for.
 pub fn build_standard_pipeline() -> PassManager {
+    let optimize = std::env::var("IRIS_OPTIMIZE").map_or(true, |v| v != "0");
     let mut pm = PassManager::new();
     pm.add_pass(crate::pass::validate::ValidatePass);
+    pm.add_pass(crate::pass::derive_ops::DeriveOpsPass);
     pm.add_pass(crate::pass::type_infer::TypeInferPass);
     pm.add_pass(MonoPass);
     pm.add_pass(crate::pass::cfg_borrow_checker::CfgBorrowCheckerPass);
     pm.add_pass(crate::pass::drop_elaboration::DropElaborationPass);
+    // Before anything folds or merges the numbers whose gradients it records.
+    pm.add_pass(crate::pass::tape::TapePass);
     pm.add_pass(ShapeCheckPass);
-    pm.add_pass(InlinePass::default());
-    pm.add_pass(ConstFoldPass);
-    pm.add_pass(CopyPropPass);
-    // GraphPass (DeadNodePass) is skipped in this IR pipeline
-    // Tail calls become loops before LICM, so loop-invariant motion sees the
-    // recursion as the loop it now is.
-    pm.add_pass(crate::pass::tail_call::TailCallPass);
-    pm.add_pass(LicmPass);
-    pm.add_pass(LoopUnrollPass::default());
-    pm.add_pass(StrengthReducePass);
-    pm.add_pass(MlFusionPass);
-    pm.add_pass(crate::pass::opt::OptPass);
+    if optimize {
+        pm.add_pass(InlinePass::default());
+        pm.add_pass(ConstFoldPass);
+        pm.add_pass(CopyPropPass);
+        // GraphPass (DeadNodePass) is skipped in this IR pipeline
+        // Tail calls become loops before LICM, so loop-invariant motion sees
+        // the recursion as the loop it now is.
+        pm.add_pass(crate::pass::tail_call::TailCallPass);
+        pm.add_pass(LicmPass);
+        pm.add_pass(LoopUnrollPass::default());
+        pm.add_pass(StrengthReducePass);
+        pm.add_pass(MlFusionPass);
+        pm.add_pass(crate::pass::opt::OptPass);
+    } else {
+        pm.add_pass(OpExpandPass);
+    }
     pm.add_pass(ExhaustivePass);
     pm.add_pass(GcAnnotatePass);
     pm.add_pass(FramePoolScopePass);
@@ -320,10 +340,9 @@ pub fn verify_uses_defined(module: &IrModule, after_pass: &str) -> Result<(), St
                 let check = |label: &str, args: &[ValueId]| -> Result<(), String> {
                     for (i, v) in args.iter().enumerate() {
                         if !defined.contains(v) {
-                            let defs: Vec<u32> = defined.iter().map(|v| v.0).collect::<Vec<_>>();
                             return Err(format!(
-                                "[after {}] {}: block{} instr{} {}[{}] = %{} not defined in function '{}'. defined IDs: {:?}",
-                                after_pass, func.name, bi, ii, label, i, v.0, func.name, defs
+                                "[after {}] {}: block{} instr{} {}[{}] = %{} not defined in function '{}'. instruction: {:?}",
+                                after_pass, func.name, bi, ii, label, i, v.0, func.name, instr
                             ));
                         }
                     }

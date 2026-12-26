@@ -1,0 +1,131 @@
+// A `val` or `var` inside a block, a branch or a loop is a variable of its
+// own: when the block ends, the outer one of that name is there again with the
+// value it had (known-issues #219). Before, the inner one replaced it for good.
+def bump(x: &mut i64) { *x += 1 }
+
+def in_branches() {
+    val g = 1
+    if true {
+        val g = 5
+        assert(g == 5)
+    }
+    assert(g == 1)
+    var h = 1
+    if h == 1 {
+        h = 2
+        var h = 30
+        h = h + 1
+        assert(h == 31)
+    } else {
+        h = 9
+    }
+    assert(h == 2)
+    val x = if h == 2 {
+        val h = 8
+        h + 1
+    } else {
+        0
+    }
+    assert(x == 9 && h == 2)
+    val label = when some(4) {
+        some(h) => h * 10,
+        none => 0,
+    }
+    assert(label == 40 && h == 2)
+}
+
+def in_loops() {
+    var g = 1
+    var n = 0
+    while n < 3 {
+        n = n + 1
+        g = g + 10
+        if n == 2 {
+            val g = 100
+            assert(g == 100)
+            break
+        }
+    }
+    assert(g == 21)
+    for i in 0..3 {
+        val g = 7
+        if i == 1 { continue }
+        assert(g == 7)
+    }
+    assert(g == 21)
+    loop {
+        g = g + 1
+        val g = 50
+        if g > 1 { break }
+    }
+    assert(g == 22)
+    var i = 40
+    for i in 0..3 { assert(i < 3) }
+    for i in list("a", "b") { assert(len(i) == 1) }
+    assert(i == 40)
+    i += 1
+    assert(i == 41)
+}
+
+def in_cells() {
+    var g = 1
+    {
+        var g = 10
+        bump(&mut g)
+        assert(g == 11)
+    }
+    assert(g == 1)
+    bump(&mut g)
+    assert(g == 2)
+    val xs = [1, 2]
+    {
+        val xs = [5, 6, 7]
+        assert(len(xs) == 3)
+    }
+    assert(len(xs) == 2)
+}
+
+def of_another_type() {
+    val x = 2
+    {
+        val x = "text"
+        assert(len(x) == 4)
+    }
+    assert(x + 1 == 3)
+}
+
+def in_closures() {
+    var h = 2
+    val double = |a: i64| {
+        val h = a
+        h * 2
+    }
+    assert(double(4) == 8 && h == 2)
+    h = 3
+    assert(double(h) == 6 && h == 3)
+}
+
+/// `continue` in a loop with a step goes on by that step, and the step is
+/// worked out once.
+def steps() {
+    var seen = 0
+    var asked = 0
+    for i in 0..10 by { asked += 1
+        3 } {
+        if i == 3 { continue }
+        seen = seen * 10 + i
+    }
+    assert(seen == 69)
+    assert(asked == 1)
+}
+
+def main() -> i64 {
+    in_branches()
+    in_loops()
+    in_cells()
+    of_another_type()
+    in_closures()
+    steps()
+    println("shadowing in blocks ok")
+    0
+}

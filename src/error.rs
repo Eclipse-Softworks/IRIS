@@ -109,6 +109,17 @@ pub fn describe_location(source: Option<&str>, byte: u32) -> String {
 // Parse errors
 // ---------------------------------------------------------------------------
 
+/// What is wrong with the literal `text`.
+fn invalid_literal(text: &str) -> String {
+    if !text.is_empty() && text.chars().all(|c| c.is_ascii_digit() || c == '_') {
+        return format!(
+            "`{text}` is too large: the largest whole number is {}, of a `u64`",
+            u64::MAX
+        );
+    }
+    format!("invalid literal '{text}' — this does not look like a valid number, string, or boolean")
+}
+
 #[derive(Debug, Clone, Error)]
 pub enum ParseError {
     #[error("unexpected character '{ch}' — this character is not valid in IRIS source code")]
@@ -117,12 +128,10 @@ pub enum ParseError {
     #[error("unterminated string — this string literal is never closed with a matching quote")]
     UnterminatedString { pos: u32 },
 
-    #[error("invalid escape sequence '\\{escaped}' — valid escapes are \\n, \\t, \\r, \\\\ and \\\"", escaped = ch.map(|c| c.to_string()).unwrap_or_else(|| "EOF".into()))]
+    #[error("invalid escape sequence '\\{escaped}' — valid escapes are \\n, \\t, \\r, \\\\, \\\" and \\u{{..}}", escaped = ch.map(|c| c.to_string()).unwrap_or_else(|| "EOF".into()))]
     InvalidEscape { ch: Option<char>, pos: u32 },
 
-    #[error(
-        "invalid literal '{text}' — this does not look like a valid number, string, or boolean"
-    )]
+    #[error("{}", invalid_literal(text))]
     InvalidLiteral { text: String, span: Span },
 
     #[error("expected {expected}, but found '{found}' — the compiler was looking for {expected} at this point")]
@@ -206,7 +215,7 @@ pub enum LowerError {
         span: Span,
     },
 
-    #[error("'{name}' is already defined — each function name must be unique within its module. Consider renaming one of them")]
+    #[error("`{name}` is already defined: each name must be unique within its module")]
     DuplicateFunction { name: String, span: Span },
 
     #[error("{detail}")]
@@ -280,6 +289,10 @@ pub enum PassError {
         code: &'static str,
         diag: Box<crate::diagnostics::Diagnostic>,
     },
+
+    /// Several of them.
+    #[error("{} (and {} more)", .0[0].1.message, .0.len() - 1)]
+    Multiple(Vec<(&'static str, Box<crate::diagnostics::Diagnostic>)>),
 }
 
 // ---------------------------------------------------------------------------
@@ -326,6 +339,11 @@ pub enum InterpError {
     #[error("{0}")]
     SecurityViolation(#[from] crate::security::SecurityError),
 
+    /// Stops a thread of a program that is over: its `main` has ended, or
+    /// another thread failed, and that error is the one reported.
+    #[error("the program is over")]
+    ProgramOver,
+
     /// Wraps any runtime error with the source byte offset of the instruction
     /// that triggered it, enabling source-excerpt rendering in diagnostics.
     #[error("{inner}")]
@@ -359,9 +377,15 @@ pub enum CodegenError {
     TargetLacks { target: String, detail: String },
 
     /// The native program was built, then failed or timed out when run.
-    /// `stdout` is what it printed first, shown before the error.
+    /// `stdout` is what it printed first, shown before the error. `chosen` is
+    /// for a program that ended itself with `exit(3)`: the code, and what it
+    /// wrote to stderr.
     #[error("the program failed: {detail}")]
-    NativeRun { detail: String, stdout: String },
+    NativeRun {
+        detail: String,
+        stdout: String,
+        chosen: Option<(i32, String)>,
+    },
 
     /// The native program stopped with a runtime error its runtime reported
     /// (`error[E0403]: ...`), read back so it renders like the interpreter's.
@@ -375,6 +399,11 @@ pub enum CodegenError {
         stdout: String,
         stderr: String,
     },
+
+    /// An in-process ORC JIT call triggered a recoverable runtime trap
+    /// (bounds check, division by zero, unwrap, overflow, or panic).
+    #[error("runtime trap in '{function}': {detail}")]
+    RuntimeTrap { function: String, detail: String },
 
     #[error("I/O error during code generation: {0}")]
     Io(#[from] std::io::Error),
@@ -461,6 +490,31 @@ impl LowerError {
 }
 
 impl PassError {
+    /// The error for all of `found`, one for each place: a generic function is
+    /// judged for each type that it is used with.
+    pub fn all(found: Vec<PassError>) -> Result<(), PassError> {
+        let mut told = Vec::new();
+        let mut places = std::collections::HashSet::new();
+        for e in found {
+            match e {
+                PassError::Diag { code, diag } => {
+                    if places.insert(diag.primary_span()) {
+                        told.push((code, diag));
+                    }
+                }
+                other => return Err(other),
+            }
+        }
+        told.sort_by_key(|(_, diag)| diag.primary_span());
+        match told.len() {
+            0 => Ok(()),
+            1 => told
+                .pop()
+                .map_or(Ok(()), |(code, diag)| Err(PassError::Diag { code, diag })),
+            _ => Err(PassError::Multiple(told)),
+        }
+    }
+
     /// A rich error from a diagnostic built with the `Diagnostic` API.
     pub fn rich(code: &'static str, diag: crate::diagnostics::Diagnostic) -> PassError {
         PassError::Diag {
@@ -526,6 +580,7 @@ impl Error {
                 PassError::ShapeMismatch { .. } => "E0204",
                 PassError::ConstEvalError { .. } => "E0206",
                 PassError::Diag { code, .. } => code,
+                PassError::Multiple(found) => found[0].0,
             },
             Error::Codegen(CodegenError::ToolchainMissing { .. }) => "E0301",
             Error::Codegen(CodegenError::NativeRun { .. }) => "E0302",
@@ -550,7 +605,7 @@ impl Error {
                     InterpError::SecurityViolation(_) => "E0407",
                     InterpError::StackOverflow { .. } => "E0408",
                     InterpError::IntegerOverflow { .. } => "E0409",
-                    InterpError::Located { .. } => "E0400",
+                    InterpError::Located { .. } | InterpError::ProgramOver => "E0400",
                     InterpError::UnmatchedExitBlock { .. } => "E0401",
                 }
             }

@@ -1,15 +1,7 @@
-//! Every public standard-library function must be exercised by a test that
-//! checks its result, or be listed in `tests/stdlib_untested.txt`.
-//!
-//! "Exercised" is measured cheaply: the function is called in a file under
-//! `tests/` or `projects/` that asserts something. That is a floor, not
-//! proof of correctness; a reference test (known answers from a published
-//! vector, an independent implementation, or a hand-derived value) is the
-//! standard to write to. The list may only shrink: a new public function
-//! needs a test, and a listed function that gains one must leave the list.
-//!
-//! `IRIS_UPDATE_STDLIB_UNTESTED=1 cargo test --test stdlib_coverage`
-//! rewrites the list from the current tree.
+//! Every public stdlib function tracked here needs a call in an asserting source.
+//! This lexical check finds missing calls. The corpus and integration tests
+//! execute the fixtures and check their results. Optional backends need
+//! their own environment to run.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -108,50 +100,154 @@ fn untested_now() -> BTreeSet<String> {
         .collect()
 }
 
-fn listed() -> BTreeSet<String> {
-    std::fs::read_to_string(root().join("tests/stdlib_untested.txt"))
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(str::to_owned)
-        .collect()
-}
-
 #[test]
-fn every_public_stdlib_function_is_tested_or_listed() {
-    let now = untested_now();
-    if std::env::var("IRIS_UPDATE_STDLIB_UNTESTED").is_ok() {
-        let mut text = String::from(
-            "# Public stdlib functions no asserting test calls yet. This list may only\n\
-             # shrink; see tests/stdlib_coverage.rs.\n",
-        );
-        for f in &now {
-            text.push_str(f);
-            text.push('\n');
+fn isolated_file_and_model_calls() {
+    use std::process::Command;
+    for name in [
+        "stdlib_files",
+        "stdlib_models",
+        "stdlib_native",
+        // With whatever ONNX Runtime the computer has, such as the one that
+        // comes with Windows. ml_libraries.rs requires all three libraries.
+        "stdlib_onnx",
+    ] {
+        let source = root().join("tests/fixtures").join(format!("{name}.iris"));
+        for backend in ["0", "1"] {
+            if backend == "1" && name == "stdlib_native" {
+                continue;
+            }
+            let work =
+                std::env::temp_dir().join(format!("iris-{name}-{}-{backend}", std::process::id()));
+            std::fs::create_dir(&work).unwrap();
+            if name == "stdlib_onnx" {
+                for graph in ["identity.onnx", "add_const.onnx", "matmul.onnx"] {
+                    let mut bytes = std::fs::read(source.with_file_name(graph)).unwrap();
+                    // The exporter tagged these opset-12 graphs with IR 13.
+                    // They only use IR 8 features. Lower the version field on
+                    // the temporary copies for the Windows inbox ORT 1.17.
+                    assert_eq!(&bytes[..2], &[8, 13]);
+                    bytes[1] = 8;
+                    std::fs::write(work.join(graph), bytes).unwrap();
+                }
+            }
+            let result = Command::new(env!("CARGO_BIN_EXE_iris"))
+                .current_dir(&work)
+                .env("IRIS_NATIVE_TIMEOUT", "120")
+                .env("IRIS_FORCE_INTERP", backend)
+                .env_remove("IRIS_TEST_MISSING_LLM_KEY")
+                .args(["--emit", "eval"])
+                .arg(&source)
+                .output();
+            std::fs::remove_dir_all(&work).unwrap();
+            let out = result.unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if name == "stdlib_onnx" && stderr.contains("iris: ONNX Runtime not found") {
+                eprintln!("skipping ONNX graph tests: {stderr}");
+                continue;
+            }
+            assert!(
+                out.status.success(),
+                "{name} interpreter={backend}: {stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if name == "stdlib_onnx" {
+                assert!(stdout.contains("ONNX identity, addition and matrix product passed"));
+            } else if name == "stdlib_files" {
+                for marker in [
+                    "probe",
+                    "test warning",
+                    "phase=ready",
+                    "Samples",
+                    "FAIL [assert_none] expected-none",
+                    "FAIL [assert_err] expected-error",
+                    "FAIL [assert_approx_eq] outside-tolerance",
+                ] {
+                    assert!(stdout.contains(marker), "{name} missing {marker}: {stdout}");
+                }
+            }
         }
-        std::fs::write(root().join("tests/stdlib_untested.txt"), text).unwrap();
-        return;
     }
-    let listed = listed();
-    let new: Vec<_> = now.difference(&listed).collect();
+}
+
+/// http_serve_mt runs forever. Own the process so even a failed assertion
+/// closes the listener and joins the child.
+#[test]
+fn threaded_server_responds_to_two_connections() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Child, Command};
+    use std::time::{Duration, Instant};
+
+    struct Server(Child, PathBuf);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            let _ = std::fs::remove_file(&self.1);
+        }
+    }
+
+    let exe = std::env::temp_dir().join(format!(
+        "iris-http-contract-{}{}",
+        std::process::id(),
+        std::env::consts::EXE_SUFFIX
+    ));
+    let build = Command::new(env!("CARGO_BIN_EXE_iris"))
+        .args(["--emit", "binary", "-o"])
+        .arg(&exe)
+        .arg(root().join("tests/fixtures/stdlib_http_server.iris"))
+        .output()
+        .unwrap();
     assert!(
-        new.is_empty(),
-        "public stdlib functions with no asserting test (add a test that checks the result):\n  {}",
-        new.iter()
-            .map(|s| s.as_str())
-            .collect::<Vec<_>>()
-            .join("\n  ")
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
     );
+    let address = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut server = Server(
+        Command::new(&exe)
+            .env("IRIS_CONTRACT_PORT", address.port().to_string())
+            .spawn()
+            .unwrap(),
+        exe,
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    for (path, status, body) in [("/one", "200 OK", "one"), ("/other", "404 Not Found", "")] {
+        let mut stream = loop {
+            assert!(
+                server.0.try_wait().unwrap().is_none(),
+                "unexpected server exit"
+            );
+            if let Ok(s) = TcpStream::connect_timeout(&address, Duration::from_millis(250)) {
+                break s;
+            }
+            assert!(Instant::now() < deadline, "server never listened");
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
+        let expected = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut response = vec![0; expected.len()];
+        stream.read_exact(&mut response).unwrap();
+        assert_eq!(response, expected.as_bytes());
+    }
 }
 
 #[test]
-fn the_untested_list_is_accurate() {
-    let now = untested_now();
-    let stale: Vec<_> = listed().difference(&now).cloned().collect();
+fn every_public_stdlib_function_has_an_asserting_caller() {
+    let missing = untested_now();
     assert!(
-        stale.is_empty(),
-        "these are now tested or no longer exist; remove them from tests/stdlib_untested.txt:\n  {}",
-        stale.join("\n  ")
+        missing.is_empty(),
+        "add a test that checks the result of each uncovered function:\n{missing:#?}"
     );
 }

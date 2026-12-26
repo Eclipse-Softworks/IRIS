@@ -1,0 +1,15 @@
+// expect: E0101 at 13:9
+// message: changes `c`, but takes it by value: the change is lost
+
+record Counter { n: i64 }
+
+// `c` is a copy: the assignment changes only this function's copy.
+def set(c: Counter) {
+    c.n = 5
+}
+
+def main() -> i64 {
+    var c = Counter { n: 1 }
+    set(&mut c)
+    return c.n
+}

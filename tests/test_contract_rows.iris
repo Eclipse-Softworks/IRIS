@@ -1,0 +1,27 @@
+bring std.table
+bring std.dataframe
+bring std.csv
+
+def main() -> i64 {
+    val cols = csv_parse_row("x,y")
+    assert(len(cols) == 2 && list_get(cols, 1) == "y")
+    assert(csv_emit_row(cols) == "x,y")
+    assert(table_encode_row(cols) == "x\ty")
+    assert(list_get(table_decode_row("x\ty"), 1) == "y")
+    val t = table_new(cols.clone())
+    assert(table_col_idx(t, "y") == 1 && table_col_idx(t, "absent") == -1)
+    val df = df_new(cols)
+    assert(df_col_idx(df, "x") == 0 && df_col_idx(df, "absent") == -1)
+    assert(df_to_csv(df) == "x,y")
+    val blanks = csv_parse_row("a,,b,")
+    assert(len(blanks) == 4 && list_get(blanks, 1) == "" && list_get(blanks, 3) == "")
+    assert(csv_emit_row(blanks) == "a,,b,")
+    assert(table_encode_row(table_decode_row("a\t\tb")) == "a\t\tb")
+    val row: list<f64> = list()
+    push(row, -2.5)
+    push(row, 3.25)
+    val with_data = df_add_row(df.clone(), row)
+    assert(df_to_csv(with_data) == "x,y\n-2.5,3.25")
+    assert(df_to_csv(df) == "x,y")
+    return 0
+}

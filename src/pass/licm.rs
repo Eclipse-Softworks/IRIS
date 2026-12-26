@@ -46,29 +46,10 @@ fn licm_func(func: &mut IrFunction) {
     let mut predecessors: Vec<HashSet<usize>> = vec![HashSet::new(); num_blocks];
 
     for (i, block) in func.blocks.iter().enumerate() {
-        if let Some(last) = block.instrs.last() {
-            match last {
-                IrInstr::Br { target, .. } => {
-                    if let Some(idx) = block_index(func, *target) {
-                        successors[i].insert(idx);
-                        predecessors[idx].insert(i);
-                    }
-                }
-                IrInstr::CondBr {
-                    then_block,
-                    else_block,
-                    ..
-                } => {
-                    if let Some(idx) = block_index(func, *then_block) {
-                        successors[i].insert(idx);
-                        predecessors[idx].insert(i);
-                    }
-                    if let Some(idx) = block_index(func, *else_block) {
-                        successors[i].insert(idx);
-                        predecessors[idx].insert(i);
-                    }
-                }
-                _ => {}
+        for next in block.successors() {
+            if let Some(idx) = block_index(func, next) {
+                successors[i].insert(idx);
+                predecessors[idx].insert(i);
             }
         }
     }
@@ -174,17 +155,19 @@ fn licm_func(func: &mut IrFunction) {
         }
     }
 
-    // Integer constants that are not zero: dividing by one cannot trap.
-    let nonzero: HashSet<ValueId> = func
+    // Signed MIN / -1 overflows even though the divisor is nonzero.
+    let safe_divisors: HashSet<ValueId> = func
         .blocks
         .iter()
         .flat_map(|block| block.instrs.iter())
         .filter_map(|instr| match instr {
-            IrInstr::ConstInt { result, value, .. } if *value != 0 => Some(*result),
+            IrInstr::ConstInt { result, value, .. } if *value != 0 && *value != -1 => Some(*result),
             _ => None,
         })
         .collect();
 
+    let written = func.written_arrays();
+    let tensors_change = super::opt::writes_to_tensors(func);
     for (header, body) in &loops {
         // Find preheader: a predecessor of the header, outside the loop, that
         // *dominates* the header.
@@ -211,18 +194,37 @@ fn licm_func(func: &mut IrFunction) {
             None => continue, // No sound preheader available — skip this loop.
         };
 
+        // How far into the header nothing has happened yet: an instruction
+        // that fails before the loop must not come before what the program
+        // did first.
+        let quiet = func.blocks[*header]
+            .instrs
+            .iter()
+            .position(|i| super::opt::is_side_effecting(i) && !can_trap(i, &safe_divisors))
+            .unwrap_or(usize::MAX);
+
         // Identify loop-invariant instructions.
         let mut invariant: HashSet<ValueId> = HashSet::new();
         let mut changed = true;
         while changed {
             changed = false;
             for &bi in body {
-                for instr in &func.blocks[bi].instrs {
+                for (at, instr) in func.blocks[bi].instrs.iter().enumerate() {
                     if let Some(result) = instr.result() {
                         if invariant.contains(&result) {
                             continue;
                         }
-                        if is_side_effecting_for_licm(instr) {
+                        let of_tensors =
+                            tensors_change && matches!(instr, IrInstr::TensorOp { .. });
+                        if of_tensors || stays_in_loop(instr, func) {
+                            continue;
+                        }
+                        // `r.a[0] = i` reads the array out of the record,
+                        // writes to it and makes a new record of it. All of
+                        // that has to happen in every pass.
+                        if written.contains(&result)
+                            || instr.operands().iter().any(|v| written.contains(v))
+                        {
                             continue;
                         }
                         // Hoisting runs the instruction whether or not its
@@ -231,7 +233,7 @@ fn licm_func(func: &mut IrFunction) {
                         // fail (a division by zero, an index out of range)
                         // moves only from there: `if len(s) > 0 { a % len(s) }`
                         // inside a loop used to divide by zero.
-                        if bi != *header && can_trap(instr, &nonzero) {
+                        if (bi != *header || at > quiet) && can_trap(instr, &safe_divisors) {
                             continue;
                         }
                         // All operands must be either defined outside loop or invariant.
@@ -297,14 +299,16 @@ fn block_index(func: &IrFunction, bid: BlockId) -> Option<usize> {
 }
 
 /// Whether `instr` can fail at run time for some operands.
-fn can_trap(instr: &IrInstr, nonzero: &HashSet<ValueId>) -> bool {
+fn can_trap(instr: &IrInstr, safe_divisors: &HashSet<ValueId>) -> bool {
     use crate::ir::instr::BinOp;
     match instr {
-        IrInstr::BinOp { op, rhs, ty, .. } => {
-            matches!(op, BinOp::Div | BinOp::FloorDiv | BinOp::Mod)
-                && !matches!(ty, IrType::Scalar(DType::F32 | DType::F64))
-                && !nonzero.contains(rhs)
-        }
+        IrInstr::BinOp {
+            op: BinOp::Div | BinOp::FloorDiv | BinOp::Mod,
+            rhs,
+            ty,
+            ..
+        } => !matches!(ty, IrType::Scalar(DType::F32 | DType::F64)) && !safe_divisors.contains(rhs),
+        IrInstr::BinOp { .. } | IrInstr::UnaryOp { .. } => super::opt::checked_arithmetic(instr),
         IrInstr::StrIndex { .. }
         | IrInstr::StrSlice { .. }
         | IrInstr::StrRepeat { .. }
@@ -320,8 +324,18 @@ fn can_trap(instr: &IrInstr, nonzero: &HashSet<ValueId>) -> bool {
 /// whose result depends on nothing but their operands: no effects, and no
 /// fresh mutable object (`split` returns a new list each time; hoisting it
 /// would share one list across iterations). Records are immutable values here
-/// (a field assignment builds a new record), so building one can move.
-fn is_side_effecting_for_licm(instr: &IrInstr) -> bool {
+/// (a field assignment builds a new record), so building one can move. What
+/// reads a list or a map stays, since the loop may change it: `to_str(xs)`
+/// next to `push(xs, i)` gave the same text every time, and `xs == ys` the
+/// same answer.
+fn stays_in_loop(instr: &IrInstr, func: &IrFunction) -> bool {
+    if matches!(
+        instr,
+        IrInstr::ValueToStr { .. } | IrInstr::BinOp { .. } | IrInstr::UnaryOp { .. }
+    ) {
+        let fixed = |v: &ValueId| super::opt::never_changes(func.value_types.get(v));
+        return !instr.operands().iter().all(fixed);
+    }
     !matches!(
         instr,
         IrInstr::BinOp { .. }
@@ -354,18 +368,15 @@ fn is_side_effecting_for_licm(instr: &IrInstr) -> bool {
             | IrInstr::StrToLower { .. }
             | IrInstr::StrTrim { .. }
             | IrInstr::StrRepeat { .. }
-            | IrInstr::ValueToStr { .. }
             | IrInstr::ParseI64 { .. }
             | IrInstr::ParseF64 { .. }
             | IrInstr::StrIndex { .. }
             | IrInstr::StrSlice { .. }
             | IrInstr::StrFind { .. }
             | IrInstr::StrReplace { .. }
-            | IrInstr::StrJoin { .. }
             | IrInstr::GetVariantTag { .. }
             | IrInstr::GradValue { .. }
             | IrInstr::GradTangent { .. }
-            | IrInstr::TapeGrad { .. }
             | IrInstr::Sparsify { .. }
             | IrInstr::Densify { .. }
             | IrInstr::MakeGrad { .. }

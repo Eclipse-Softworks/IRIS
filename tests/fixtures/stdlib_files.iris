@@ -1,0 +1,65 @@
+bring std.fs
+bring std.os
+bring std.kv
+bring std.svg
+bring std.log
+bring std.termplot
+bring std.serial
+bring std.testing
+
+def main() -> i64 {
+    assert(!exists("sample.txt"))
+    assert(is_err(file_open_stream("absent.txt", "rb")))
+    assert(is_err(copy_file("absent.txt", "copy.txt")))
+    assert(!exists("copy.txt"))
+    val out = unwrap(file_open_stream("sample.txt", "wb"))
+    assert(is_ok(file_write_stream(out, "ab")))
+    assert(is_ok(file_close_stream(out)))
+    assert(exists("sample.txt"))
+    assert(is_ok(append_text("sample.txt", "cd")))
+    assert(is_ok(copy_file("sample.txt", "copy.txt")))
+    val input = unwrap(file_open_stream("copy.txt", "rb"))
+    assert(unwrap(file_read_stream(input, 2)) == "ab")
+    assert(unwrap(file_read_stream(input, 2)) == "cd")
+    assert(is_ok(file_close_stream(input)))
+    assert(is_ok(append_text("sample.txt", "!")))
+    assert(unwrap(read_text("sample.txt")) == "abcd!")
+    assert(unwrap(read_text("copy.txt")) == "abcd")
+    assert(kv_write_file("settings", "key=value\n"))
+    assert(kv_read_file("settings") == "key=value\n")
+    assert(kv_write_file("settings", "key=updated\n"))
+    assert(kv_read_file("settings") == "key=updated\n")
+    assert(svg_save(svg_new(3, 4), "plot.svg") == 0)
+    assert(ends_with(unwrap(read_text("plot.svg")), "</svg>\n"))
+    // Negative helper paths must return false *and* identify the failure.
+    val present: option<i64> = some(1)
+    val good: result<i64, str> = ok(1)
+    assert(!assert_none(present, "expected-none"))
+    assert(!assert_err(good, "expected-error"))
+    assert(!assert_approx_eq(2.0, 1.0, 0.5, "outside-tolerance"))
+    assert(debug("probe"))
+    assert(warn("test warning"))
+    assert(log_kv("phase", "ready"))
+    val bars: list<f64> = list()
+    push(bars, 1.0)
+    assert(term_plot_bar(bars, 3, "Samples") == 0)
+    // Empty port names fail validation before any device configuration.
+    assert(is_err(serial_open("", 9600)))
+    val writer = Serial { file: file_open("frames", "wb"), port: "fixture", baud: 9600 }
+    assert(writer.file != 0)
+    assert(is_ok(serial_write_line(writer, "ready")))
+    assert(is_ok(serial_send_reading(writer, "volts", 2.5)))
+    assert(is_ok(serial_write_pin(writer, 3, 1)))
+    assert(is_ok(serial_close(writer)))
+    val frames = unwrap(read_text("frames"))
+    assert(starts_with(frames, "ready\n") && contains(frames, "volts"))
+    val reader = Serial { file: file_open("frames", "rb"), port: "fixture", baud: 9600 }
+    assert(reader.file != 0)
+    assert(unwrap(serial_read_line(reader)) == "ready")
+    val reading = unwrap(serial_poll(reader))
+    assert(reading.name == "volts" && reading.value == 2.5)
+    assert(unwrap(serial_read_line(reader)) == encode_write(3, 1))
+    assert(is_err(serial_read_line(reader)))
+    assert(is_ok(serial_close(reader)))
+    return 0
+}

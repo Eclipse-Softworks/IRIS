@@ -1,11 +1,11 @@
 //! Diagnostic and error-construction helpers for HIR/THIR -> IR lowering.
 
 use crate::error::LowerError;
-use crate::ir::types::IrType;
+use crate::ir::types::{DType, IrType};
 use crate::parser::ast::{AstBinOp, AstExpr, AstType, Ident};
 use crate::parser::lexer::Span;
 
-use super::{hints, Lowerer, CURRENT_FN_ASTS, CURRENT_PRIVATE_ITEMS};
+use super::{dotted, hints, Lowerer, CURRENT_PRIVATE_ITEMS};
 
 /// `x[i]` on a value `[]` does not index (E0124), with what does.
 pub(super) fn not_indexable(base_ty: &IrType, span: crate::parser::lexer::Span) -> LowerError {
@@ -77,18 +77,45 @@ pub(super) fn binop_mismatch_thir(
     binop_mismatch(op, &lhs_ast, lhs_ty, &rhs_ast, rhs_ty, span)
 }
 
-/// `binop_mismatch`'s diagnostic, which the source type checker gives too.
-pub(crate) fn binop_mismatch_diag(
+/// E0101 unless `op` is one a sparse list has: with another, `+` and `-`; with
+/// a number, `*`.
+pub(super) fn sparse_operands(
     op: AstBinOp,
-    lhs: &AstExpr,
     lhs_ty: &IrType,
-    rhs: &AstExpr,
     rhs_ty: &IrType,
     span: Span,
-) -> crate::diagnostics::Diagnostic {
-    use crate::diagnostics::{Diagnostic, Edit, Fix};
-    use hints::Kind;
-    let verb = match op {
+) -> Result<(), LowerError> {
+    let fits = match (lhs_ty, rhs_ty) {
+        (IrType::Sparse(a), IrType::Sparse(b)) => {
+            a == b && matches!(op, AstBinOp::Add | AstBinOp::Sub)
+        }
+        (IrType::Sparse(of), by) | (by, IrType::Sparse(of)) => {
+            **of == *by && matches!(op, AstBinOp::Mul)
+        }
+        _ => true,
+    };
+    if fits {
+        return Ok(());
+    }
+    let message = format!(
+        "cannot {} `{}` and `{}`",
+        verb(op),
+        hints::type_name(lhs_ty),
+        hints::type_name(rhs_ty)
+    );
+    let diag = crate::diagnostics::Diagnostic::error(message)
+        .with_primary_span(span.start.0, span.end.0, None)
+        .with_help(
+            "a sparse list has `+` and `-` with another of its type, and `*` with a number of \
+             its type; for the rest, work on the list `densify` gives",
+        )
+        .with_code("E0101");
+    Err(LowerError::rich("E0101", diag))
+}
+
+/// What `op` does, for a message.
+fn verb(op: AstBinOp) -> &'static str {
+    match op {
         AstBinOp::Add => "add",
         AstBinOp::Sub => "subtract",
         AstBinOp::Mul => "multiply",
@@ -101,7 +128,21 @@ pub(crate) fn binop_mismatch_diag(
         | AstBinOp::CmpGt
         | AstBinOp::CmpGe => "compare",
         _ => "combine",
-    };
+    }
+}
+
+/// `binop_mismatch`'s diagnostic, which the source type checker gives too.
+pub(crate) fn binop_mismatch_diag(
+    op: AstBinOp,
+    lhs: &AstExpr,
+    lhs_ty: &IrType,
+    rhs: &AstExpr,
+    rhs_ty: &IrType,
+    span: Span,
+) -> crate::diagnostics::Diagnostic {
+    use crate::diagnostics::{Diagnostic, Edit, Fix};
+    use hints::Kind;
+    let verb = verb(op);
     let (l, r) = (hints::type_name(lhs_ty), hints::type_name(rhs_ty));
     let mut diag = Diagnostic::error(format!("cannot {verb} `{l}` and `{r}`"))
         .with_primary_span(span.start.0, span.end.0, None)
@@ -160,6 +201,342 @@ pub(crate) fn binop_mismatch_diag(
         _ => {}
     }
     diag.with_code("E0101")
+}
+
+/// What a list builtin needs of its list's elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ElemNeed {
+    /// Any element (`list_reverse`, `list_take`, `list_zip`, ...).
+    Any,
+    /// An order, `<` (`list_sort`, `list_min`, ...).
+    Order,
+    /// An equality, `==` (`list_unique`, `list_count`, ...).
+    Equality,
+    /// A number the runtime adds: `i64`, `i32`, `f64` or `f32` (`list_sum`).
+    Sum,
+    /// A number read as `f64` (`list_dot`, `list_mean`, `mse_loss`, ...).
+    Number,
+    /// A number of the types a sparse list holds, as `Sum` (`sparsify`).
+    Sparse,
+    /// A list (`list_flatten`).
+    List,
+}
+
+/// What `name`'s first argument, a list, needs of its elements; `None` for
+/// a name that is not one of these list builtins.
+pub(crate) fn list_builtin_need(name: &str) -> Option<ElemNeed> {
+    Some(match name {
+        "list_sort" | "list_sorted" | "list_min" | "list_max" => ElemNeed::Order,
+        "list_unique" | "list_index_of" | "list_count" => ElemNeed::Equality,
+        "list_sum" => ElemNeed::Sum,
+        "list_flatten" => ElemNeed::List,
+        "list_reverse" | "list_take" | "list_drop" | "list_zip" | "list_enumerate" => ElemNeed::Any,
+        _ => return None,
+    })
+}
+
+/// A list builtin's list argument it cannot take, as an E0110 diagnostic;
+/// `None` when it can, or when the type is not known yet (lowering judges an
+/// instance of a generic function, and a list whose elements are solved
+/// later). The checker and lowering both ask this, so the two agree on what
+/// each builtin takes and say it the same way.
+///
+/// Whether a record, a choice or a tuple has an order depends on the program,
+/// so lowering judges those (`ordering.rs`: `order_diag`, `equality_diag`).
+/// Before these checks anything was accepted: a list of records was left
+/// unsorted, a fixed-size array crashed natively, `list_sort(5)` failed in
+/// LLVM, `list_sum` of strings was 0 (known-issues #155, #156).
+pub(crate) fn list_arg_diag(
+    func: &str,
+    need: ElemNeed,
+    arg_ty: &IrType,
+    span: Span,
+) -> Option<crate::diagnostics::Diagnostic> {
+    use crate::diagnostics::Diagnostic;
+    let unknown = |t: &IrType| {
+        matches!(
+            t,
+            IrType::Infer | IrType::TypeParam(_) | IrType::HktApp { .. }
+        ) || matches!(t, IrType::Struct { name, .. } if name.is_empty())
+    };
+    let ty = match arg_ty {
+        IrType::MutRef(inner) => inner.as_ref(),
+        t => t,
+    };
+    if unknown(ty) {
+        return None;
+    }
+    // As written in source: `Color`, not `enum.Color` (as `type_infer` says it).
+    let shown = |t: &IrType| hints::type_name(t).replace('%', "").replace("enum.", "");
+    let (message, help) = match ty {
+        IrType::List(elem) => {
+            let fits = match need {
+                ElemNeed::Any | ElemNeed::Equality => true,
+                ElemNeed::Order => matches!(
+                    elem.as_ref(),
+                    IrType::Scalar(_)
+                        | IrType::Str
+                        | IrType::Struct { .. }
+                        | IrType::Enum { .. }
+                        | IrType::Tuple(_)
+                ),
+                ElemNeed::Sparse => matches!(
+                    elem.as_ref(),
+                    IrType::Scalar(DType::I64 | DType::I32 | DType::F64 | DType::F32)
+                ),
+                ElemNeed::Sum | ElemNeed::Number => {
+                    matches!(elem.as_ref(), IrType::Scalar(d) if *d != DType::Bool)
+                }
+                ElemNeed::List => matches!(elem.as_ref(), IrType::List(_)),
+            };
+            if fits || unknown(elem) {
+                return None;
+            }
+            let elem = shown(elem);
+            match need {
+                ElemNeed::Order => (
+                    format!("`{func}` cannot order `{elem}` values"),
+                    "work on a list of keys: numbers, text, or tuples of them",
+                ),
+                ElemNeed::Sum => (
+                    format!("`{func}` cannot add `{elem}` values"),
+                    "it adds numbers",
+                ),
+                ElemNeed::Sparse => (
+                    format!("`{func}` takes a list of numbers, but this is a `list<{elem}>`"),
+                    "a sparse list holds `i64`, `i32`, `f64` or `f32` values",
+                ),
+                ElemNeed::Number => (
+                    format!("`{func}` takes a list of numbers, but this is a `list<{elem}>`"),
+                    "",
+                ),
+                ElemNeed::List => (
+                    format!("`{func}` takes a list of lists, but this is a `list<{elem}>`"),
+                    "",
+                ),
+                ElemNeed::Any | ElemNeed::Equality => unreachable!("every element fits"),
+            }
+        }
+        IrType::Array { .. } => (
+            format!(
+                "`{func}` takes a list, but this argument is `{}`",
+                shown(ty)
+            ),
+            "a fixed-size array is not a list: build a `list` with `list()` and \
+             `list_push`, or make one with `array_to_list`",
+        ),
+        _ => (
+            format!(
+                "`{func}` takes a list, but this argument is `{}`",
+                shown(ty)
+            ),
+            "",
+        ),
+    };
+    let mut diag = Diagnostic::error(message)
+        .with_code("E0110")
+        .with_primary_span(span.start.0, span.end.0, None);
+    if !help.is_empty() {
+        diag = diag.with_help(help);
+    }
+    Some(diag)
+}
+
+/// `map_keys`, `sorted_keys` or `map_entries` of an argument whose keys it
+/// cannot give back (known-issues #158). A map keeps each key as its text
+/// (both backends store the key's `to_str`), so the keys come back as the
+/// map's key type only when that text can be read back: `str`, numbers and
+/// `bool`. `None` when it can, or when the type is not known yet.
+pub(crate) fn map_keys_diag(
+    func: &str,
+    arg_ty: &IrType,
+    span: Span,
+) -> Option<crate::diagnostics::Diagnostic> {
+    use crate::diagnostics::Diagnostic;
+    let unknown = |t: &IrType| {
+        matches!(
+            t,
+            IrType::Infer | IrType::TypeParam(_) | IrType::HktApp { .. }
+        ) || matches!(t, IrType::Struct { name, .. } if name.is_empty())
+    };
+    let ty = match arg_ty {
+        IrType::MutRef(inner) => inner.as_ref(),
+        t => t,
+    };
+    if unknown(ty) {
+        return None;
+    }
+    let shown = |t: &IrType| hints::type_name(t).replace('%', "").replace("enum.", "");
+    let (message, help) = match ty {
+        // Lowering judges the key type: whether it has text, a `drop` or an
+        // order depends on the program.
+        IrType::Map(..) => return None,
+        _ => (
+            format!("`{func}` takes a map, but this argument is `{}`", shown(ty)),
+            "",
+        ),
+    };
+    let mut diag = Diagnostic::error(message)
+        .with_code("E0110")
+        .with_primary_span(span.start.0, span.end.0, None);
+    if !help.is_empty() {
+        diag = diag.with_help(help);
+    }
+    Some(diag)
+}
+
+/// The container argument of `len`, `list_len`, `str_len`, the element
+/// builtins (`list_get`, `list_push`, ...) or the map builtins (`map_get`,
+/// `map_set`, ...), when its type is known and is not what `func` takes: an
+/// E0110 diagnostic; `None` when it fits or is not known yet.
+///
+/// Before this check anything was accepted (known-issues #165): natively
+/// `list_get(5, 0)` was invalid LLVM, `list_len("abc")` was 0 and `len(m)` of
+/// a map read the map as a string (6 for two entries), while the interpreter
+/// stopped with a type error, or gave the same 0 when the value was unused.
+pub(crate) fn container_arg_diag(
+    func: &str,
+    arg_ty: &IrType,
+    span: Span,
+) -> Option<crate::diagnostics::Diagnostic> {
+    use crate::diagnostics::Diagnostic;
+    let unknown = |t: &IrType| {
+        matches!(
+            t,
+            IrType::Infer | IrType::TypeParam(_) | IrType::HktApp { .. }
+        ) || matches!(t, IrType::Struct { name, .. } if name.is_empty())
+    };
+    let ty = match arg_ty {
+        IrType::MutRef(inner) => inner.as_ref(),
+        t => t,
+    };
+    if unknown(ty) {
+        return None;
+    }
+    let shown = |t: &IrType| hints::type_name(t).replace('%', "").replace("enum.", "");
+    let takes = match func {
+        // `len` of a fixed-size array is its length, known when compiling.
+        "len" => match ty {
+            IrType::Str | IrType::List(_) | IrType::Map(..) | IrType::Array { .. } => return None,
+            _ => "a string, list or map",
+        },
+        "str_len" => match ty {
+            IrType::Str => return None,
+            _ => "a `str`",
+        },
+        f if f.starts_with("map_") => match ty {
+            IrType::Map(..) => return None,
+            _ => "a map",
+        },
+        // Natively `send` to a list crashed (access violation), and
+        // `is_some((1, "t"))` was `true` where the interpreter said `false`.
+        "send" | "chan_send" => match ty {
+            IrType::Chan(_) => return None,
+            _ => "a channel",
+        },
+        "is_some" | "is_none" => match ty {
+            IrType::Option(_) => return None,
+            _ => "an option",
+        },
+        "is_ok" | "is_err" => match ty {
+            IrType::ResultType(..) => return None,
+            _ => "a result",
+        },
+        "to_f64" => match ty {
+            IrType::Scalar(_) => return None,
+            _ => "a number or `bool`",
+        },
+        _ => return list_arg_diag(func, ElemNeed::Any, ty, span),
+    };
+    // Text is read as a number by `parse_f64`, the call most likely meant.
+    let text_to_number = func == "to_f64" && *ty == IrType::Str;
+    let mut diag = Diagnostic::error(format!(
+        "`{func}` takes {takes}, but this argument is `{}`{}",
+        shown(ty),
+        if text_to_number {
+            "; text becomes a number with `parse_f64`"
+        } else {
+            ""
+        }
+    ))
+    .with_code("E0110")
+    .with_primary_span(span.start.0, span.end.0, None);
+    if text_to_number {
+        diag = diag.with_help(
+            "`parse_f64` gives an option: `some(x)` for a number, `none` for other text",
+        );
+    }
+    Some(diag)
+}
+
+/// The `deque_*` builtins hold `i64` values only: the runtime deque is a
+/// list of `int64_t` (as `std.deque` is a `list<i64>`). Anything else was
+/// taken as it was: natively a `str` was stored as its address and read back
+/// as a number, while the interpreter kept the string (known-issues #160).
+/// `args` are the arguments' types and spans; `None` when they fit, or are
+/// not known yet.
+pub(crate) fn deque_arg_diag(
+    func: &str,
+    args: &[(IrType, Span)],
+) -> Option<crate::diagnostics::Diagnostic> {
+    use crate::diagnostics::Diagnostic;
+    let unknown = |t: &IrType| {
+        matches!(
+            t,
+            IrType::Infer | IrType::TypeParam(_) | IrType::HktApp { .. }
+        ) || matches!(t, IrType::Struct { name, .. } if name.is_empty())
+    };
+    let shown = |t: &IrType| hints::type_name(t).replace('%', "").replace("enum.", "");
+    let help = "`deque_new()` makes one; every value in it has one type";
+    let (message, span) = if let Some((ty, span)) = args.first().filter(|_| func != "deque_new") {
+        let ty = match ty {
+            IrType::MutRef(inner) => inner.as_ref(),
+            t => t,
+        };
+        let elem = match ty {
+            IrType::List(e) => Some(e.as_ref()),
+            t if unknown(t) => return None,
+            _ => None,
+        };
+        if let Some(elem) = elem {
+            match args.get(1).filter(|_| func.starts_with("deque_push_")) {
+                Some((v, at)) if v != elem && !unknown(v) && !unknown(elem) => (
+                    format!(
+                        "this deque holds `{}` values, but this is `{}`",
+                        shown(elem),
+                        shown(v)
+                    ),
+                    *at,
+                ),
+                _ => return None,
+            }
+        } else {
+            (
+                format!(
+                    "`{func}` takes a deque (a `list<T>`), but this argument is `{}`",
+                    shown(ty)
+                ),
+                *span,
+            )
+        }
+    } else {
+        return None;
+    };
+    Some(
+        Diagnostic::error(message)
+            .with_code("E0110")
+            .with_primary_span(span.start.0, span.end.0, None)
+            .with_help(help),
+    )
+}
+
+/// `list_sort(xs)` of a value it cannot sort (known-issues #155): see
+/// `list_arg_diag`.
+pub(crate) fn list_sort_diag(
+    arg_ty: &IrType,
+    span: Span,
+) -> Option<crate::diagnostics::Diagnostic> {
+    list_arg_diag("list_sort", ElemNeed::Order, arg_ty, span)
 }
 
 /// A builtin was called with the wrong number of arguments. `detail` is the
@@ -228,7 +605,7 @@ pub(super) fn no_such_field(
     at: Span,
 ) -> LowerError {
     use crate::diagnostics::{Diagnostic, Fix};
-    let record = record.split("__").next().unwrap_or(record);
+    let record = hints::record_name(record);
     let list = fields
         .iter()
         .map(|(n, _)| n.as_str())
@@ -353,21 +730,18 @@ pub(super) fn method_on_builtin_type_thir(
 
 /// `name(a: i64, b: str) -> bool`, as declared, for notes in diagnostics.
 pub(super) fn signature_of(name: &str) -> Option<String> {
-    CURRENT_FN_ASTS.with(|m| {
-        let map = m.borrow();
-        let f = map.get(name)?;
-        let params: Vec<String> = f
-            .params
-            .iter()
-            .map(|p| format!("{}: {}", p.name.name, crate::lsp::ast_type_str(&p.ty)))
-            .collect();
-        Some(format!(
-            "def {}({}) -> {}",
-            f.name.name,
-            params.join(", "),
-            crate::lsp::ast_type_str(&f.return_ty)
-        ))
-    })
+    let f = super::declaration_of(name)?;
+    let params: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| format!("{}: {}", p.name.name, crate::lsp::ast_type_str(&p.ty)))
+        .collect();
+    Some(format!(
+        "def {}({}) -> {}",
+        f.name.name.rsplit("__").next().unwrap_or(&f.name.name),
+        params.join(", "),
+        crate::lsp::ast_type_str(&f.return_ty)
+    ))
 }
 
 /// E0207 for a function declared `-> Infer` whose body does not determine
@@ -632,6 +1006,8 @@ impl<'m> Lowerer<'m> {
             diag = diag.with_help(format!(
                 "`{name}` is defined in module `{module}` but is not `pub`; add `pub` to its definition to use it here"
             ));
+        } else if let Some(help) = dotted::method_hint(name) {
+            diag = diag.with_help(help);
         }
         LowerError::rich("E0100", diag)
     }
@@ -730,6 +1106,8 @@ impl<'m> Lowerer<'m> {
             diag = diag.with_help(format!(
                 "`{name}` is defined in module `{module}` but is not `pub`; add `pub` to its definition to use it here"
             ));
+        } else if let Some(help) = dotted::method_hint(name) {
+            diag = diag.with_help(help);
         }
         LowerError::rich("E0100", diag)
     }

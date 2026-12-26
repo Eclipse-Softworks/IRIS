@@ -1,8 +1,8 @@
 [package]
 name = "iris"
-version = "1.1.0-rc3"
+version = "1.1.0-rc6"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.88"
 description = "IRIS: A compiled systems language for Autonomous Intelligent Systems"
 license = "Apache-2.0"
 repository = "https://github.com/Eclipse-Softworks/IRIS"
@@ -12,6 +12,11 @@ homepage = "https://github.com/Eclipse-Softworks/IRIS"
 name = "iris"
 path = "src/main.rs"
 
+[[example]]
+name = "iris_lab_engine"
+path = "projects/adaptive_systems_lab/engine.rs"
+crate-type = ["cdylib"]
+
 [lib]
 name = "iris"
 path = "src/lib.rs"
@@ -19,18 +24,23 @@ path = "src/lib.rs"
 [workspace]
 members = [
     ".",
+    "crates/iris_evolve_host",
     "crates/iris_ffi",
+    "crates/iris_govern",
+    "crates/iris_net_tls",
     "crates/iris_ui_host",
-    "projects/autonomous_organism",
 ]
 
 [dependencies]
 thiserror = "1.0"
-serde_json = "1"
+# float_roundtrip: a float read from JSON is the nearest one, as natively.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 rand = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
+# The version that `toml` uses, for changing iris.toml without losing comments.
+toml_edit = "0.22"
 rustyline = "12.0"
 clap = { version = "4", features = ["derive"] }
 libloading = "0.8"
@@ -38,6 +48,13 @@ semver = "1.0"
 sha2 = "0.10"
 flate2 = "1.0"
 tar = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+chacha20poly1305 = "0.10"
+
+[dev-dependencies]
+rcgen = "0.11"
 
 [target.'cfg(unix)'.dependencies]
 # Native worker sandbox (Landlock/seccomp on Linux, Seatbelt on macOS).
@@ -45,11 +62,15 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
+    "Win32_Devices_Communication",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
     "Win32_Security_Isolation",
     "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_System_JobObjects",
     "Win32_System_Pipes",
     "Win32_System_Threading",

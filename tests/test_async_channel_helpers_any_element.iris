@@ -1,0 +1,63 @@
+// The std.async channel helpers take channels of any element type
+// (known-issues #154). `channel_bounded`, `channel_unbounded`,
+// `channel_len`, `select_first` and `recv_timeout_ms` were declared for
+// `chan<i64>` only, so a `chan<str>` could not be made or measured with them.
+
+bring std.async
+
+record Reading { id: i64, label: str }
+
+def check_strings() -> unit {
+    val names: chan<str> = channel_bounded(4)
+    assert(channel_len(names) == 0)
+    send(names, "alpha")
+    send(names, "beta")
+    assert(channel_len(names) == 2)
+    val boxes: list<chan<str>> = list()
+    push(boxes, names)
+    assert(select_first(boxes) == 0)
+    assert(recv(names) == "alpha")
+    when recv_timeout_ms(names, 50) {
+        some(s) => assert(s == "beta"),
+        none => assert(false, "a value was waiting"),
+    }
+    assert(is_none(recv_timeout_ms(names, 10)))
+    assert(select_first(boxes) == -1);
+}
+
+def check_inferred_from_use() -> unit {
+    // No annotation: what is sent on the channel gives its element type.
+    val later = channel_bounded(2)
+    send(later, "later")
+    assert(channel_len(later) == 1)
+    assert(recv(later) + "!" == "later!")
+    val scores = channel_unbounded()
+    send(scores, 2.5)
+    send(scores, 4.0)
+    assert(channel_len(scores) == 2)
+    assert(recv(scores) + recv(scores) == 6.5);
+}
+
+def check_records() -> unit {
+    val readings: chan<Reading> = channel_unbounded()
+    send(readings, Reading { id: 7, label: "north" })
+    assert(channel_len(readings) == 1)
+    if let some(r) = recv_timeout_ms(readings, 50) {
+        assert(r.id == 7 && r.label == "north")
+    } else {
+        assert(false, "a reading was waiting")
+    }
+    assert(channel_len(readings) == 0);
+}
+
+def main() -> i64 {
+    check_strings()
+    check_inferred_from_use()
+    check_records()
+    // i64 channels work as before.
+    val ch = channel_bounded(2)
+    send(ch, 41)
+    assert(recv(ch) + 1 == 42)
+    println("std.async channel helpers of str, f64, record and i64 channels ok")
+    return 0
+}

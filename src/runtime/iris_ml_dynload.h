@@ -32,15 +32,106 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef _WIN32
 #include <windows.h>
+#include <aclapi.h>
 #define IRIS_DL_OPEN(path)      ((void*)LoadLibraryA(path))
 #define IRIS_DL_SYM(h, name)    ((void*)GetProcAddress((HMODULE)(h), (name)))
 #else
 #include <dlfcn.h>
 #define IRIS_DL_OPEN(path)      dlopen((path), RTLD_LAZY)
 #define IRIS_DL_SYM(h, name)    dlsym((h), (name))
+#endif
+
+/* Run a loader exactly once per process. Concurrent first callers wait until it
+ * has finished and then see everything it stored. A plain "attempted" flag set
+ * before loading let a second thread return "not found" while the first was
+ * still loading, and raced on the stored pointers. */
+#ifdef _WIN32
+typedef INIT_ONCE iris_dl_once_t;
+#define IRIS_DL_ONCE_INIT INIT_ONCE_STATIC_INIT
+typedef struct { void (*fn)(void); } iris_dl_once_job;
+static BOOL CALLBACK iris_dl_once_thunk(PINIT_ONCE once, PVOID job, PVOID* ctx) {
+    (void)once;
+    (void)ctx;
+    ((iris_dl_once_job*)job)->fn();
+    return TRUE;
+}
+static void iris_dl_once(iris_dl_once_t* once, void (*fn)(void)) {
+    iris_dl_once_job job = {fn};
+    InitOnceExecuteOnce(once, iris_dl_once_thunk, &job, NULL);
+}
+#else
+#include <pthread.h>
+typedef pthread_once_t iris_dl_once_t;
+#define IRIS_DL_ONCE_INIT PTHREAD_ONCE_INIT
+static void iris_dl_once(iris_dl_once_t* once, void (*fn)(void)) { pthread_once(once, fn); }
+#endif
+
+#ifdef _WIN32
+/* Whether the current user or an administrator owns the file. Any user of the
+ * computer may create a folder in C:\, so its place alone proves nothing. */
+static int iris_dl_trusted_owner(const char* path) {
+    PSID owner = NULL;
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    if (GetNamedSecurityInfoA((char*)path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, NULL, NULL,
+                              NULL, &descriptor) != ERROR_SUCCESS)
+        return 0;
+    int trusted = IsWellKnownSid(owner, WinBuiltinAdministratorsSid) || IsWellKnownSid(owner, WinLocalSystemSid);
+    HANDLE token = NULL;
+    if (!trusted && OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        union { TOKEN_USER user; char bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]; } me;
+        DWORD size = 0;
+        trusted = GetTokenInformation(token, TokenUser, &me, sizeof(me), &size) && EqualSid(owner, me.user.User.Sid);
+        CloseHandle(token);
+    }
+    LocalFree(descriptor);
+    return trusted;
+}
+
+/* The library in one folder, or NULL. What it depends on may lie next to it. */
+static void* iris_dl_open_in(const char* dir, size_t dir_len, const char* lib_name, int any_owner) {
+    char path[1024];
+    int n = snprintf(path, sizeof(path), "%.*s\\%s", (int)dir_len, dir, lib_name);
+    if (n <= 0 || n >= (int)sizeof(path) || GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return NULL;
+    if (!any_owner && !iris_dl_trusted_owner(path)) return NULL;
+    return (void*)LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+}
+
+/* Windows 11 has an old onnxruntime.dll of its own, and loading by name finds it
+ * before any copy on PATH. Look for one that somebody installed first: next to
+ * the program, in the folders of PATH outside Windows, in C:\<sdk_name>\lib. */
+static void* iris_dl_open_installed(const char* sdk_name, const char* lib_name) {
+    char dir[1024], windows[MAX_PATH];
+    void* lib = NULL;
+    DWORD exe_len = GetModuleFileNameA(NULL, dir, sizeof(dir));
+    while (exe_len > 0 && exe_len < sizeof(dir) && dir[exe_len - 1] != '\\') --exe_len;
+    if (exe_len > 0 && exe_len < sizeof(dir)) lib = iris_dl_open_in(dir, exe_len - 1, lib_name, 1);
+
+    UINT windows_len = GetWindowsDirectoryA(windows, sizeof(windows));
+    const char* at = getenv("PATH");
+    while (!lib && at && *at) {
+        size_t len = strcspn(at, ";");
+        const char* next = at[len] ? at + len + 1 : at + len;
+        if (len > 2 && len < sizeof(dir)) {
+            for (size_t i = 0; i < len; ++i) dir[i] = at[i] == '/' ? '\\' : at[i];
+            dir[len] = '\0';
+            int absolute = dir[1] == ':' || (dir[0] == '\\' && dir[1] == '\\');
+            int of_windows = windows_len > 0 && windows_len < sizeof(windows) &&
+                             _strnicmp(dir, windows, windows_len) == 0 &&
+                             (dir[windows_len] == '\\' || dir[windows_len] == '\0');
+            if (absolute && !of_windows) lib = iris_dl_open_in(dir, len, lib_name, 0);
+        }
+        at = next;
+    }
+    if (!lib) {
+        int n = snprintf(dir, sizeof(dir), "C:\\%s\\lib", sdk_name);
+        if (n > 0 && n < (int)sizeof(dir)) lib = iris_dl_open_in(dir, (size_t)n, lib_name, 0);
+    }
+    return lib;
+}
 #endif
 
 /* Try each candidate name in order; return the first that loads, or NULL. */
@@ -86,7 +177,11 @@ static void* iris_dl_open_from_iris_sdk(const char* sdk_name, const char* lib_na
         if (n > 0 && n < (int)sizeof(buf)) { void* h = IRIS_DL_OPEN(buf); if (h) return h; }
     }
 #endif
+#ifdef _WIN32
+    return iris_dl_open_installed(sdk_name, lib_name);
+#else
     return NULL;
+#endif
 }
 
 /* ------------------------------------------------------------------------- */
@@ -100,19 +195,13 @@ static void* iris_dl_open_from_iris_sdk(const char* sdk_name, const char* lib_na
 
 typedef const OrtApiBase* (ORT_API_CALL* fn_OrtGetApiBase)(void);
 
-/* Returns the ORT API table, or NULL if onnxruntime could not be loaded.
- * Caches both success and failure so we only warn once. */
-static const OrtApi* iris_ort_api(void) {
-    static const OrtApi* cached = NULL;
-    static int attempted = 0;
+static const OrtApi* iris_ort_api_value;
 
-    if (attempted) return cached;
-    attempted = 1;
-
+/* Load onnxruntime and store its API table in iris_ort_api_value. Runs once. */
+static void iris_ort_api_load(void) {
     static const char* const candidates[] = {
 #ifdef _WIN32
-        "onnxruntime.dll",
-        "C:\\onnxruntime\\lib\\onnxruntime.dll",
+        "onnxruntime.dll", /* the copy that comes with Windows */
 #elif defined(__APPLE__)
         "libonnxruntime.dylib",
         "/usr/local/lib/libonnxruntime.dylib",
@@ -142,39 +231,55 @@ static const OrtApi* iris_ort_api(void) {
         fprintf(stderr,
                 "iris: ONNX Runtime not found. Run `iris setup ml` or ensure the "
                 "onnxruntime shared library is on the library search path.\n");
-        return NULL;
+        return;
     }
 
     fn_OrtGetApiBase get_base = (fn_OrtGetApiBase)IRIS_DL_SYM(lib, "OrtGetApiBase");
     if (!get_base) {
         fprintf(stderr, "iris: onnxruntime loaded but OrtGetApiBase is missing — "
                         "the library may be corrupt or not ONNX Runtime.\n");
-        return NULL;
+        return;
     }
 
     const OrtApiBase* base = get_base();
     if (!base || !base->GetApi) {
         fprintf(stderr, "iris: OrtGetApiBase() returned no API table.\n");
-        return NULL;
+        return;
     }
 
     /* Negotiate downward: GetApi(v) returns NULL when the loaded library is older
      * than v. Walking down lets one IRIS build work against a range of ORT
      * versions instead of pinning the exact one present at compile time — which
-     * the old statically-linked path could not do. */
-    for (uint32_t v = ORT_API_VERSION; v >= 1; --v) {
+     * the old statically-linked path could not do. ONNX Runtime 1.N knows the
+     * versions up to N and prints an error for each newer one, so start there. */
+    uint32_t newest = ORT_API_VERSION;
+    const char* release = base->GetVersionString ? base->GetVersionString() : NULL;
+    if (release && strncmp(release, "1.", 2) == 0) {
+        unsigned long minor = strtoul(release + 2, NULL, 10);
+        if (minor >= 1 && minor < newest) newest = (uint32_t)minor;
+    }
+    for (uint32_t v = newest; v >= 1; --v) {
         const OrtApi* api = base->GetApi(v);
         if (api) {
-            cached = api;
-            return cached;
+            iris_ort_api_value = api;
+            return;
         }
     }
 
     fprintf(stderr,
             "iris: onnxruntime is too old — no compatible API version "
             "(IRIS was built against %d).\n", ORT_API_VERSION);
-    return NULL;
+    return;
 }
+
+/* Returns the ORT API table, or NULL if onnxruntime could not be loaded. The
+ * outcome is cached, so a missing library is reported once. */
+static const OrtApi* iris_ort_api(void) {
+    static iris_dl_once_t once = IRIS_DL_ONCE_INIT;
+    iris_dl_once(&once, iris_ort_api_load);
+    return iris_ort_api_value;
+}
+
 
 /* ------------------------------------------------------------------------- */
 /* TensorFlow                                                                */
@@ -192,7 +297,11 @@ typedef struct TF_SessionOptions TF_SessionOptions;
 typedef struct TF_Status TF_Status;
 typedef struct TF_Tensor TF_Tensor;
 typedef struct TF_Operation TF_Operation;
-typedef struct TF_Buffer TF_Buffer;
+typedef struct TF_Buffer {
+    const void* data;
+    size_t length;
+    void (*data_deallocator)(void* data, size_t length);
+} TF_Buffer;
 
 typedef struct TF_Output {
     TF_Operation* oper;
@@ -200,8 +309,18 @@ typedef struct TF_Output {
 } TF_Output;
 
 /* Only the values IRIS references. */
-#define TF_FLOAT 1
-#define TF_OK    0
+#define TF_FLOAT  1
+#define TF_DOUBLE 2
+#define TF_INT32  3
+#define TF_UINT8  4
+#define TF_INT16  5
+#define TF_INT8   6
+#define TF_INT64  9
+#define TF_BOOL   10
+#define TF_UINT16 17
+#define TF_UINT32 22
+#define TF_UINT64 23
+#define TF_OK     0
 typedef int TF_DataType;
 typedef int TF_Code;
 
@@ -232,6 +351,11 @@ typedef void (*TF_DeallocatorFn)(void* data, size_t len, void* arg);
     X(void*,        TF_TensorData,     (const TF_Tensor*))                                 \
     X(int,          TF_NumDims,        (const TF_Tensor*))                                 \
     X(int64_t,      TF_Dim,            (const TF_Tensor*, int))                            \
+    X(TF_DataType,  TF_TensorType,     (const TF_Tensor*))                                 \
+    X(TF_Buffer*,   TF_NewBuffer,      (void))                                             \
+    X(void,         TF_DeleteBuffer,   (TF_Buffer*))                                       \
+    X(TF_Operation*, TF_GraphOperationByName, (TF_Graph*, const char*))                    \
+    X(int,          TF_OperationNumOutputs, (TF_Operation*))                               \
     X(TF_Operation*, TF_GraphNextOperation, (TF_Graph*, size_t*))                          \
     X(const char*,  TF_OperationName,  (TF_Operation*))                                    \
     X(const char*,  TF_OperationOpType, (TF_Operation*))
@@ -241,15 +365,14 @@ typedef void (*TF_DeallocatorFn)(void* data, size_t len, void* arg);
 IRIS_TF_FUNCS(IRIS_TF_DECL)
 #undef IRIS_TF_DECL
 
-/* Returns 1 if TensorFlow is usable, 0 otherwise. Caches the outcome. */
-static int iris_tf_available(void) {
-    static int state = -1; /* -1 unknown, 0 unavailable, 1 ready */
-    if (state >= 0) return state;
+static int iris_tf_state; /* 0 unavailable, 1 ready */
+
+/* Load TensorFlow and its p_TF_* pointers, setting iris_tf_state. Runs once. */
+static void iris_tf_load(void) {
 
     static const char* const candidates[] = {
 #ifdef _WIN32
         "tensorflow.dll",
-        "C:\\tensorflow\\lib\\tensorflow.dll",
 #elif defined(__APPLE__)
         "libtensorflow.dylib",
         "/usr/local/lib/libtensorflow.dylib",
@@ -278,8 +401,7 @@ static int iris_tf_available(void) {
         fprintf(stderr,
                 "iris: TensorFlow not found. Install the TensorFlow C library and "
                 "ensure it is on the library search path.\n");
-        state = 0;
-        return 0;
+        return;
     }
 
     int missing = 0;
@@ -292,12 +414,17 @@ static int iris_tf_available(void) {
     if (missing) {
         fprintf(stderr, "iris: TensorFlow library is missing required symbols — "
                         "version mismatch?\n");
-        state = 0;
-        return 0;
+        return;
     }
 
-    state = 1;
-    return 1;
+    iris_tf_state = 1;
+}
+
+/* Returns 1 if TensorFlow is usable, 0 otherwise. Caches the outcome. */
+static int iris_tf_available(void) {
+    static iris_dl_once_t once = IRIS_DL_ONCE_INIT;
+    iris_dl_once(&once, iris_tf_load);
+    return iris_tf_state;
 }
 
 /* Route the plain TF_* spellings in tf_shim.c through the loaded pointers. */
@@ -320,6 +447,11 @@ static int iris_tf_available(void) {
 #define TF_TensorData                 (*p_TF_TensorData)
 #define TF_NumDims                    (*p_TF_NumDims)
 #define TF_Dim                        (*p_TF_Dim)
+#define TF_TensorType                 (*p_TF_TensorType)
+#define TF_NewBuffer                  (*p_TF_NewBuffer)
+#define TF_DeleteBuffer               (*p_TF_DeleteBuffer)
+#define TF_GraphOperationByName       (*p_TF_GraphOperationByName)
+#define TF_OperationNumOutputs        (*p_TF_OperationNumOutputs)
 #define TF_GraphNextOperation         (*p_TF_GraphNextOperation)
 #define TF_OperationName              (*p_TF_OperationName)
 #define TF_OperationOpType            (*p_TF_OperationOpType)

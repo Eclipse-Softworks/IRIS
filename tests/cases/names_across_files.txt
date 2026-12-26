@@ -1,0 +1,2459 @@
+Which names a file sees of the files it brings, and which are private.
+
+=== `_ => "other"`
+--- lib4.iris
+bring "lib1.iris"
+
+pub const NEXT: i64 = LIMIT + 1
+pub record Conf { n: i64 = LIMIT, who: str = helper() }
+
+pub def c() -> i64 {
+    return LIMIT
+}
+
+pub def h() -> str {
+    return helper()
+}
+
+pub def r() -> i64 {
+    val x = Rec { a: 3 }
+    return x.a
+}
+
+pub def l(v: Lv) -> str {
+    return when v {
+        Low => "low",
+        Lv.High => "high"
+    }
+}
+
+pub def d(x: i64 = LIMIT) -> i64 {
+    return x
+}
+
+pub def cl(xs: list<i64>) -> list<i64> {
+    return xs.map(|x: i64| x + LIMIT)
+}
+
+pub def pat(x: i64) -> str {
+    return when x {
+        LIMIT => "limit",
+        _ => "other"
+    }
+}
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib4.iris"
+
+def helper() -> str {
+    return "main"
+}
+
+def main() -> i64 {
+    println(lib4.h());
+    0
+}
+--- prints
+lib1
+
+=== `_ => "other"` (2)
+--- lib4.iris
+bring "lib1.iris"
+
+pub const NEXT: i64 = LIMIT + 1
+pub record Conf { n: i64 = LIMIT, who: str = helper() }
+
+pub def c() -> i64 {
+    return LIMIT
+}
+
+pub def h() -> str {
+    return helper()
+}
+
+pub def r() -> i64 {
+    val x = Rec { a: 3 }
+    return x.a
+}
+
+pub def l(v: Lv) -> str {
+    return when v {
+        Low => "low",
+        Lv.High => "high"
+    }
+}
+
+pub def d(x: i64 = LIMIT) -> i64 {
+    return x
+}
+
+pub def cl(xs: list<i64>) -> list<i64> {
+    return xs.map(|x: i64| x + LIMIT)
+}
+
+pub def pat(x: i64) -> str {
+    return when x {
+        LIMIT => "limit",
+        _ => "other"
+    }
+}
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib4.iris"
+
+record Rec { a: str, b: i64 }
+
+def main() -> i64 {
+    println(lib4.r());
+    0
+}
+--- prints
+3
+
+=== `_ => "other"` (3)
+--- lib4.iris
+bring "lib1.iris"
+
+pub const NEXT: i64 = LIMIT + 1
+pub record Conf { n: i64 = LIMIT, who: str = helper() }
+
+pub def c() -> i64 {
+    return LIMIT
+}
+
+pub def h() -> str {
+    return helper()
+}
+
+pub def r() -> i64 {
+    val x = Rec { a: 3 }
+    return x.a
+}
+
+pub def l(v: Lv) -> str {
+    return when v {
+        Low => "low",
+        Lv.High => "high"
+    }
+}
+
+pub def d(x: i64 = LIMIT) -> i64 {
+    return x
+}
+
+pub def cl(xs: list<i64>) -> list<i64> {
+    return xs.map(|x: i64| x + LIMIT)
+}
+
+pub def pat(x: i64) -> str {
+    return when x {
+        LIMIT => "limit",
+        _ => "other"
+    }
+}
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib4.iris"
+
+const LIMIT: i64 = 6
+
+def main() -> i64 {
+    println(lib4.c());
+    0
+}
+--- prints
+40
+
+=== `_ => "other"` (4)
+--- lib4.iris
+bring "lib1.iris"
+
+pub const NEXT: i64 = LIMIT + 1
+pub record Conf { n: i64 = LIMIT, who: str = helper() }
+
+pub def c() -> i64 {
+    return LIMIT
+}
+
+pub def h() -> str {
+    return helper()
+}
+
+pub def r() -> i64 {
+    val x = Rec { a: 3 }
+    return x.a
+}
+
+pub def l(v: Lv) -> str {
+    return when v {
+        Low => "low",
+        Lv.High => "high"
+    }
+}
+
+pub def d(x: i64 = LIMIT) -> i64 {
+    return x
+}
+
+pub def cl(xs: list<i64>) -> list<i64> {
+    return xs.map(|x: i64| x + LIMIT)
+}
+
+pub def pat(x: i64) -> str {
+    return when x {
+        LIMIT => "limit",
+        _ => "other"
+    }
+}
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib4.iris"
+
+const LIMIT: i64 = 6
+
+def main() -> i64 {
+    println(lib4.NEXT);
+    0
+}
+--- prints
+41
+
+=== `_ => "other"` (5)
+--- lib4.iris
+bring "lib1.iris"
+
+pub const NEXT: i64 = LIMIT + 1
+pub record Conf { n: i64 = LIMIT, who: str = helper() }
+
+pub def c() -> i64 {
+    return LIMIT
+}
+
+pub def h() -> str {
+    return helper()
+}
+
+pub def r() -> i64 {
+    val x = Rec { a: 3 }
+    return x.a
+}
+
+pub def l(v: Lv) -> str {
+    return when v {
+        Low => "low",
+        Lv.High => "high"
+    }
+}
+
+pub def d(x: i64 = LIMIT) -> i64 {
+    return x
+}
+
+pub def cl(xs: list<i64>) -> list<i64> {
+    return xs.map(|x: i64| x + LIMIT)
+}
+
+pub def pat(x: i64) -> str {
+    return when x {
+        LIMIT => "limit",
+        _ => "other"
+    }
+}
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib4.iris"
+
+const LIMIT: i64 = 6
+
+def helper() -> str {
+    return "main"
+}
+
+def main() -> i64 {
+    val c = lib4.Conf {}
+    println(to_str(lib4.d()) + " " + to_str(c.n) + c.who);
+    0
+}
+--- prints
+40 40lib1
+
+=== `_ => "other"` (6)
+--- lib4.iris
+bring "lib1.iris"
+
+pub const NEXT: i64 = LIMIT + 1
+pub record Conf { n: i64 = LIMIT, who: str = helper() }
+
+pub def c() -> i64 {
+    return LIMIT
+}
+
+pub def h() -> str {
+    return helper()
+}
+
+pub def r() -> i64 {
+    val x = Rec { a: 3 }
+    return x.a
+}
+
+pub def l(v: Lv) -> str {
+    return when v {
+        Low => "low",
+        Lv.High => "high"
+    }
+}
+
+pub def d(x: i64 = LIMIT) -> i64 {
+    return x
+}
+
+pub def cl(xs: list<i64>) -> list<i64> {
+    return xs.map(|x: i64| x + LIMIT)
+}
+
+pub def pat(x: i64) -> str {
+    return when x {
+        LIMIT => "limit",
+        _ => "other"
+    }
+}
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib4.iris"
+
+const LIMIT: i64 = 6
+
+def main() -> i64 {
+    println(lib4.pat(40) + lib4.pat(6));
+    0
+}
+--- prints
+limitother
+
+=== `_ => "other"` (7)
+--- lib4.iris
+bring "lib1.iris"
+
+pub const NEXT: i64 = LIMIT + 1
+pub record Conf { n: i64 = LIMIT, who: str = helper() }
+
+pub def c() -> i64 {
+    return LIMIT
+}
+
+pub def h() -> str {
+    return helper()
+}
+
+pub def r() -> i64 {
+    val x = Rec { a: 3 }
+    return x.a
+}
+
+pub def l(v: Lv) -> str {
+    return when v {
+        Low => "low",
+        Lv.High => "high"
+    }
+}
+
+pub def d(x: i64 = LIMIT) -> i64 {
+    return x
+}
+
+pub def cl(xs: list<i64>) -> list<i64> {
+    return xs.map(|x: i64| x + LIMIT)
+}
+
+pub def pat(x: i64) -> str {
+    return when x {
+        LIMIT => "limit",
+        _ => "other"
+    }
+}
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib4.iris"
+
+const LIMIT: i64 = 6
+
+def main() -> i64 {
+    println(lib4.cl([1, 2])[0]);
+    0
+}
+--- prints
+41
+
+=== `_ => "other"` (8)
+--- lib4.iris
+bring "lib1.iris"
+
+pub const NEXT: i64 = LIMIT + 1
+pub record Conf { n: i64 = LIMIT, who: str = helper() }
+
+pub def c() -> i64 {
+    return LIMIT
+}
+
+pub def h() -> str {
+    return helper()
+}
+
+pub def r() -> i64 {
+    val x = Rec { a: 3 }
+    return x.a
+}
+
+pub def l(v: Lv) -> str {
+    return when v {
+        Low => "low",
+        Lv.High => "high"
+    }
+}
+
+pub def d(x: i64 = LIMIT) -> i64 {
+    return x
+}
+
+pub def cl(xs: list<i64>) -> list<i64> {
+    return xs.map(|x: i64| x + LIMIT)
+}
+
+pub def pat(x: i64) -> str {
+    return when x {
+        LIMIT => "limit",
+        _ => "other"
+    }
+}
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib4.iris"
+bring "lib1.iris"
+
+def main() -> i64 {
+    println(
+        to_str(lib4.c())
+            + lib4.h()
+            + to_str(lib4.r())
+            + to_str(lib4.NEXT)
+            + to_str(lib4.d())
+            + lib4.pat(40)
+            + lib4.pat(6)
+            + lib4.l(lib1.Lv.Low)
+            + to_str(lib4.cl([1, 2])[0]),
+    );
+    0
+}
+--- prints
+40lib134140limitotherlow41
+
+=== `_ => "other"` (9)
+--- lib4.iris
+bring "lib1.iris"
+
+pub const NEXT: i64 = LIMIT + 1
+pub record Conf { n: i64 = LIMIT, who: str = helper() }
+
+pub def c() -> i64 {
+    return LIMIT
+}
+
+pub def h() -> str {
+    return helper()
+}
+
+pub def r() -> i64 {
+    val x = Rec { a: 3 }
+    return x.a
+}
+
+pub def l(v: Lv) -> str {
+    return when v {
+        Low => "low",
+        Lv.High => "high"
+    }
+}
+
+pub def d(x: i64 = LIMIT) -> i64 {
+    return x
+}
+
+pub def cl(xs: list<i64>) -> list<i64> {
+    return xs.map(|x: i64| x + LIMIT)
+}
+
+pub def pat(x: i64) -> str {
+    return when x {
+        LIMIT => "limit",
+        _ => "other"
+    }
+}
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib4.iris"
+bring "lib1.iris"
+
+choice Lv { Other, High, Low }
+
+def main() -> i64 {
+    println(lib4.l(lib1.Lv.Low) + lib4.l(lib1.Lv.High));
+    0
+}
+--- prints
+lowhigh
+
+=== `Lv.High => "high"`
+--- lib4.iris
+bring "lib1.iris"
+
+pub def c() -> i64 {
+    return LIMIT
+}
+
+pub def h() -> str {
+    return helper()
+}
+
+pub def r() -> i64 {
+    val x = Rec { a: 3 }
+    return x.a
+}
+
+pub def l(v: Lv) -> str {
+    return when v {
+        Lv.Low => "low",
+        Lv.High => "high"
+    }
+}
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib4.iris"
+bring "lib1.iris"
+
+const LIMIT: i64 = 6
+
+def helper() -> str {
+    return "main"
+}
+
+record Rec { a: str, b: i64 }
+
+def main() -> i64 {
+    println(to_str(lib4.c()) + " " + lib4.h() + " " + to_str(lib4.r()));
+    0
+}
+--- prints
+40 lib1 3
+
+=== noclash
+--- lib4.iris
+bring "lib1.iris"
+
+pub def c() -> i64 {
+    return LIMIT
+}
+
+pub def h() -> str {
+    return helper()
+}
+
+pub def r() -> i64 {
+    val x = Rec { a: 3 }
+    return x.a
+}
+
+pub def l(v: Lv) -> str {
+    return when v {
+        Lv.Low => "low",
+        Lv.High => "high"
+    }
+}
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib4.iris"
+bring "lib1.iris"
+
+def main() -> i64 {
+    println(to_str(lib4.c()) + " " + lib4.h() + " " + to_str(lib4.r()) + " " + lib4.l(lib1.Lv.Low));
+    0
+}
+--- prints
+40 lib1 3 low
+
+=== `pub const LOW: Lv = Lv.Low`
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- lib2.iris
+pub const LIMIT: i64 = 50
+
+pub def helper() -> str {
+    return "lib2"
+}
+--- main.iris
+bring "lib1.iris"
+bring "lib2.iris"
+
+def main() -> i64 {
+    println(to_str(LIMIT) + helper());
+    0
+}
+--- prints
+40lib1
+
+=== `return LIMIT`
+--- lib6.iris
+pub def leak() -> str {
+    return helper()
+}
+
+pub def leakc() -> i64 {
+    return LIMIT
+}
+--- main.iris
+bring "lib6.iris"
+
+const LIMIT: i64 = 6
+
+def helper() -> str {
+    return "main"
+}
+
+def main() -> i64 {
+    println(lib6.leak() + to_str(lib6.leakc()));
+    0
+}
+--- prints
+main6
+
+=== `pub const LOW: Lv = Lv.Low` (2)
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib1.iris"
+
+def main() -> i64 {
+    println(HID);
+    0
+}
+--- refused
+E0100 at 4:13: cannot find `HID` in this scope
+
+=== `pub const LOW: Lv = Lv.Low` (3)
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib1.iris"
+
+def main() -> i64 {
+    println(LIMIT);
+    0
+}
+--- prints
+40
+
+=== `pub const LOW: Lv = Lv.Low` (4)
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib1.iris"
+
+def main() -> i64 {
+    println(helper());
+    0
+}
+--- prints
+lib1
+
+=== `pub const LOW: Lv = Lv.Low` (5)
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib1.iris"
+
+def main() -> i64 {
+    println(hidden());
+    0
+}
+--- refused
+E0100 at 4:13: cannot find `hidden` in this scope
+
+=== lib1HID
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib1.iris"
+
+def main() -> i64 {
+    println(lib1.HID);
+    0
+}
+--- refused
+E0100 at 4:13: cannot use `lib1.HID` here
+
+=== lib1LIMIT
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib1.iris"
+
+def main() -> i64 {
+    println(lib1.LIMIT);
+    0
+}
+--- prints
+40
+
+=== closure
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib1.iris"
+
+def main() -> i64 {
+    val f = |x: i64| x + LIMIT
+    println(f(1));
+    println((|x: i64| if x == LIMIT { 1 } else { 2 })(40));
+    0
+}
+--- prints
+41
+1
+
+=== `pub const LOW: Lv = Lv.Low` (6)
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib1.iris"
+
+def main() -> i64 {
+    val f = |x: i64| when x {
+        LIMIT => 1,
+        _ => 2
+    }
+    println(f(40));
+    0
+}
+--- prints
+1
+
+=== `pub const LOW: Lv = Lv.Low` (7)
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib1.iris"
+
+def main() -> i64 {
+    val f = |x: i64| when x {
+        lib1.LIMIT => 1,
+        _ => 2
+    }
+    println(f(40) + f(6))
+    val g = |x: i64| x + lib1.LIMIT
+    println(g(1));
+    0
+}
+--- prints
+3
+41
+
+=== closure owns
+--- main.iris
+const LIMIT: i64 = 40
+
+def main() -> i64 {
+    val f = |x: i64| when x {
+        LIMIT => 1,
+        _ => 2
+    }
+    println(f(40) + f(6));
+    0
+}
+--- prints
+3
+
+=== closqual
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib1.iris"
+
+def main() -> i64 {
+    val g = |x: i64| x + lib1.LIMIT
+    println(g(1));
+    0
+}
+--- prints
+41
+
+=== parameter
+--- main.iris
+const n: i64 = 5
+const LIMIT: i64 = 7
+
+def f(n: i64) -> i64 {
+    return n + 1
+}
+
+def g(LIMIT: i64) -> i64 {
+    return LIMIT + 1
+}
+
+def h[T](n: T, LIMIT: i64) -> i64 {
+    return LIMIT + 1
+}
+
+record P { n: i64 }
+
+impl P {
+    def m(self: &P, n: i64) -> i64 {
+        return n + self.n
+    }
+}
+
+def main() -> i64 {
+    println(
+        to_str(f(1))
+            + " "
+            + to_str(g(1))
+            + " "
+            + to_str(h(1, 1))
+            + " "
+            + to_str((|n: i64| n + 1)(1))
+            + " "
+            + to_str(P { n: 1 }.m(2)),
+    )
+    val LIMIT = 100
+    println(LIMIT + n);
+    0
+}
+--- prints
+2 2 2 2 3
+105
+
+=== parallel loop
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib1.iris"
+
+def main() -> i64 {
+    val a = atomic(0)
+    par for i in 0..3 { atomic_add(a, LIMIT) }
+    println(atomic_load(a))
+    0
+}
+--- prints
+120
+
+=== `f(1.0) > 3.0`
+--- main.iris
+bring std.math
+
+def main() -> i64 {
+    val f = |x: f64| x * PI
+    println(f(1.0) > 3.0);
+    0
+}
+--- prints
+true
+
+=== typeclash
+--- lib4.iris
+bring "lib1.iris"
+
+pub def c() -> i64 {
+    return LIMIT
+}
+
+pub def h() -> str {
+    return helper()
+}
+
+pub def r() -> i64 {
+    val x = Rec { a: 3 }
+    return x.a
+}
+
+pub def l(v: Lv) -> str {
+    return when v {
+        Lv.Low => "low",
+        Lv.High => "high"
+    }
+}
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib4.iris"
+
+const LIMIT: str = "main"
+
+def main() -> i64 {
+    println(lib4.c());
+    0
+}
+--- prints
+40
+
+=== handler
+--- main.iris
+const LIMIT: i64 = 5
+extern def echo(s: str) -> str
+
+def main() -> i64 {
+    val r = handle { echo("hello") } with {
+        echo(s) -> resume(v) => v(s + to_str(LIMIT))
+    }
+    println(r);
+    0
+}
+--- prints
+hello5
+
+=== handlerb
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib1.iris"
+
+extern def echo(s: str) -> str
+
+def main() -> i64 {
+    val r = handle { echo("hello") } with {
+        echo(s) -> resume(v) => v(s + to_str(LIMIT))
+    }
+    println(r);
+    0
+}
+--- prints
+hello40
+
+=== `pub const LOW: Lv = Lv.Low` (8)
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib1.iris"
+
+def main() -> i64 {
+    val c = channel()
+    spawn { send(c, LIMIT + lib1.LIMIT) }
+    println(recv(c));
+    0
+}
+--- prints
+80
+
+=== `pub const LOW: Lv = Lv.Low` (9)
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib1.iris"
+
+async def f(x: i64) -> i64 {
+    return x + LIMIT + lib1.LIMIT
+}
+
+def main() -> i64 {
+    println(await f(1));
+    0
+}
+--- prints
+81
+
+=== `pub const LOW: Lv = Lv.Low` (10)
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+
+pub def helper() -> str {
+    return "lib1"
+}
+
+def hidden() -> str {
+    return "hidden1"
+}
+
+pub record Rec { a: i64 }
+pub choice Lv { Low, High }
+pub const LOW: Lv = Lv.Low
+--- main.iris
+bring "lib1.iris"
+
+def f[T](x: T) -> i64 {
+    return LIMIT + lib1.LIMIT
+}
+
+record P { n: i64 = LIMIT }
+
+def g(x: i64 = LIMIT) -> i64 {
+    return x
+}
+
+const M: i64 = LIMIT + 1
+const M2: i64 = lib1.LIMIT + 1
+
+def main() -> i64 {
+    println(f("a") + P {}.n + g() + M + M2);
+    0
+}
+--- prints
+242
+
+=== `return 1`
+--- badlib.iris
+// a comment line
+// another
+pub def f(a: i64) -> i64 {
+    return a + "x"
+}
+
+pub trait Show {
+    def show(self) -> str
+}
+
+pub record R { n: i64 }
+
+impl Show for R {
+    def show(self) -> i64 {
+        return 1
+    }
+}
+--- main.iris
+bring "badlib.iris"
+
+def main() -> i64 {
+    println(badlib.f(1));
+    0
+}
+--- refused
+E0101 at 4:12: cannot add `i64` and `str`
+E0101 at 14:23: `show` of `impl Show for R` returns `i64`, but the trait's returns `str`
+
+=== `_ => "other"` (10)
+--- seclib.iris
+def hidden(k: i64) -> i64 {
+    return k + 1
+}
+
+def _helper(k: i64) -> i64 {
+    return hidden(k) * 10
+}
+
+pub def shown(k: i64) -> i64 {
+    return _helper(k)
+}
+
+record Priv { n: i64 }
+pub record Open { n: i64 }
+choice Mode { On, Off(i64) }
+type Id = i64
+const SECRET: i64 = 9
+pub const PUBLIC: i64 = 7
+
+pub def make() -> Priv {
+    return Priv { n: 3 }
+}
+
+pub def classify(n: i64) -> str {
+    return when n {
+        SECRET => "secret",
+        PUBLIC => "public",
+        _ => "other"
+    }
+}
+--- main.iris
+bring "seclib.iris"
+
+def main() -> i64 {
+    println(seclib.shown(1));
+    println(seclib.PUBLIC);
+    val o = seclib.Open { n: 4 };
+    println(o.n);
+    println(seclib.make().n);
+    println(seclib.classify(9));
+    println(classify(7));
+    0
+}
+--- prints
+20
+7
+4
+3
+secret
+public
+
+=== `_ => "other"` (11)
+--- seclib.iris
+def hidden(k: i64) -> i64 {
+    return k + 1
+}
+
+def _helper(k: i64) -> i64 {
+    return hidden(k) * 10
+}
+
+pub def shown(k: i64) -> i64 {
+    return _helper(k)
+}
+
+record Priv { n: i64 }
+pub record Open { n: i64 }
+choice Mode { On, Off(i64) }
+type Id = i64
+const SECRET: i64 = 9
+pub const PUBLIC: i64 = 7
+
+pub def make() -> Priv {
+    return Priv { n: 3 }
+}
+
+pub def classify(n: i64) -> str {
+    return when n {
+        SECRET => "secret",
+        PUBLIC => "public",
+        _ => "other"
+    }
+}
+--- main.iris
+bring "seclib.iris"
+
+def main() -> i64 {
+    println(seclib.hidden(1));
+    0
+}
+--- refused
+E0100 at 4:13: cannot use `seclib.hidden` here
+
+=== `_ => "other"` (12)
+--- seclib.iris
+def hidden(k: i64) -> i64 {
+    return k + 1
+}
+
+def _helper(k: i64) -> i64 {
+    return hidden(k) * 10
+}
+
+pub def shown(k: i64) -> i64 {
+    return _helper(k)
+}
+
+record Priv { n: i64 }
+pub record Open { n: i64 }
+choice Mode { On, Off(i64) }
+type Id = i64
+const SECRET: i64 = 9
+pub const PUBLIC: i64 = 7
+
+pub def make() -> Priv {
+    return Priv { n: 3 }
+}
+
+pub def classify(n: i64) -> str {
+    return when n {
+        SECRET => "secret",
+        PUBLIC => "public",
+        _ => "other"
+    }
+}
+--- main.iris
+bring "seclib.iris"
+
+def main() -> i64 {
+    println(seclib.SECRET);
+    0
+}
+--- refused
+E0100 at 4:13: cannot use `seclib.SECRET` here
+
+=== `_ => "other"` (13)
+--- seclib.iris
+def hidden(k: i64) -> i64 {
+    return k + 1
+}
+
+def _helper(k: i64) -> i64 {
+    return hidden(k) * 10
+}
+
+pub def shown(k: i64) -> i64 {
+    return _helper(k)
+}
+
+record Priv { n: i64 }
+pub record Open { n: i64 }
+choice Mode { On, Off(i64) }
+type Id = i64
+const SECRET: i64 = 9
+pub const PUBLIC: i64 = 7
+
+pub def make() -> Priv {
+    return Priv { n: 3 }
+}
+
+pub def classify(n: i64) -> str {
+    return when n {
+        SECRET => "secret",
+        PUBLIC => "public",
+        _ => "other"
+    }
+}
+--- main.iris
+bring "seclib.iris"
+
+def main() -> i64 {
+    val p = seclib.Priv { n: 4 };
+    println(p.n);
+    0
+}
+--- refused
+E0100 at 4:13: cannot use `seclib.Priv` here
+
+=== `_ => "other"` (14)
+--- seclib.iris
+def hidden(k: i64) -> i64 {
+    return k + 1
+}
+
+def _helper(k: i64) -> i64 {
+    return hidden(k) * 10
+}
+
+pub def shown(k: i64) -> i64 {
+    return _helper(k)
+}
+
+record Priv { n: i64 }
+pub record Open { n: i64 }
+choice Mode { On, Off(i64) }
+type Id = i64
+const SECRET: i64 = 9
+pub const PUBLIC: i64 = 7
+
+pub def make() -> Priv {
+    return Priv { n: 3 }
+}
+
+pub def classify(n: i64) -> str {
+    return when n {
+        SECRET => "secret",
+        PUBLIC => "public",
+        _ => "other"
+    }
+}
+--- main.iris
+bring "seclib.iris"
+
+def f(p: seclib.Priv) -> i64 {
+    return p.n
+}
+
+def main() -> i64 {
+    println(f(seclib.make()));
+    0
+}
+--- refused
+E0100 at 3:10: cannot use `seclib.Priv` here
+
+=== `_ => "other"` (15)
+--- seclib.iris
+def hidden(k: i64) -> i64 {
+    return k + 1
+}
+
+def _helper(k: i64) -> i64 {
+    return hidden(k) * 10
+}
+
+pub def shown(k: i64) -> i64 {
+    return _helper(k)
+}
+
+record Priv { n: i64 }
+pub record Open { n: i64 }
+choice Mode { On, Off(i64) }
+type Id = i64
+const SECRET: i64 = 9
+pub const PUBLIC: i64 = 7
+
+pub def make() -> Priv {
+    return Priv { n: 3 }
+}
+
+pub def classify(n: i64) -> str {
+    return when n {
+        SECRET => "secret",
+        PUBLIC => "public",
+        _ => "other"
+    }
+}
+--- main.iris
+bring "seclib.iris"
+
+def main() -> i64 {
+    val x: seclib.Id = 4;
+    println(x);
+    0
+}
+--- refused
+E0100 at 4:12: cannot use `seclib.Id` here
+
+=== `_ => "other"` (16)
+--- seclib.iris
+def hidden(k: i64) -> i64 {
+    return k + 1
+}
+
+def _helper(k: i64) -> i64 {
+    return hidden(k) * 10
+}
+
+pub def shown(k: i64) -> i64 {
+    return _helper(k)
+}
+
+record Priv { n: i64 }
+pub record Open { n: i64 }
+choice Mode { On, Off(i64) }
+type Id = i64
+const SECRET: i64 = 9
+pub const PUBLIC: i64 = 7
+
+pub def make() -> Priv {
+    return Priv { n: 3 }
+}
+
+pub def classify(n: i64) -> str {
+    return when n {
+        SECRET => "secret",
+        PUBLIC => "public",
+        _ => "other"
+    }
+}
+--- main.iris
+bring "seclib.iris"
+
+def main() -> i64 {
+    val m = seclib.Mode.On;
+    val k = seclib.Mode.Off(3);
+    println(1);
+    0
+}
+--- refused
+E0100 at 4:13: cannot use `seclib.Mode` here
+E0100 at 5:13: cannot use `seclib.Mode` here
+
+=== `_ => "other"` (17)
+--- seclib.iris
+def hidden(k: i64) -> i64 {
+    return k + 1
+}
+
+def _helper(k: i64) -> i64 {
+    return hidden(k) * 10
+}
+
+pub def shown(k: i64) -> i64 {
+    return _helper(k)
+}
+
+record Priv { n: i64 }
+pub record Open { n: i64 }
+choice Mode { On, Off(i64) }
+type Id = i64
+const SECRET: i64 = 9
+pub const PUBLIC: i64 = 7
+
+pub def make() -> Priv {
+    return Priv { n: 3 }
+}
+
+pub def classify(n: i64) -> str {
+    return when n {
+        SECRET => "secret",
+        PUBLIC => "public",
+        _ => "other"
+    }
+}
+--- main.iris
+bring "seclib.iris"
+
+def main() -> i64 {
+    println(when 9 {
+        seclib.SECRET => "s",
+        _ => "o"
+    });
+    0
+}
+--- refused
+E0100 at 5:9: cannot use `seclib.SECRET` here
+
+=== barepat
+--- seclib.iris
+def hidden(k: i64) -> i64 {
+    return k + 1
+}
+
+def _helper(k: i64) -> i64 {
+    return hidden(k) * 10
+}
+
+pub def shown(k: i64) -> i64 {
+    return _helper(k)
+}
+
+record Priv { n: i64 }
+pub record Open { n: i64 }
+choice Mode { On, Off(i64) }
+type Id = i64
+const SECRET: i64 = 9
+pub const PUBLIC: i64 = 7
+
+pub def make() -> Priv {
+    return Priv { n: 3 }
+}
+
+pub def classify(n: i64) -> str {
+    return when n {
+        SECRET => "secret",
+        PUBLIC => "public",
+        _ => "other"
+    }
+}
+--- main.iris
+bring "seclib.iris"
+
+def main() -> i64 {
+    println(when 3 {
+        SECRET => "s",
+        _ => "o"
+    });
+    0
+}
+--- refused
+E0100 at 5:9: cannot use `seclib.SECRET` here
+E0100 at 5:9: cannot find `SECRET` in this scope
+
+=== `_ => "other"` (18)
+--- seclib.iris
+def hidden(k: i64) -> i64 {
+    return k + 1
+}
+
+def _helper(k: i64) -> i64 {
+    return hidden(k) * 10
+}
+
+pub def shown(k: i64) -> i64 {
+    return _helper(k)
+}
+
+record Priv { n: i64 }
+pub record Open { n: i64 }
+choice Mode { On, Off(i64) }
+type Id = i64
+const SECRET: i64 = 9
+pub const PUBLIC: i64 = 7
+
+pub def make() -> Priv {
+    return Priv { n: 3 }
+}
+
+pub def classify(n: i64) -> str {
+    return when n {
+        SECRET => "secret",
+        PUBLIC => "public",
+        _ => "other"
+    }
+}
+--- main.iris
+bring "seclib.iris"
+
+record Box2 { SECRET: i64, hidden: i64 }
+
+def main() -> i64 {
+    val seclib = Box2 { SECRET: 5, hidden: 6 };
+    println(seclib.SECRET + seclib.hidden);
+    0
+}
+--- prints
+11
+
+=== program state
+--- seclib.iris
+def hidden(k: i64) -> i64 {
+    return k + 1
+}
+
+def _helper(k: i64) -> i64 {
+    return hidden(k) * 10
+}
+
+pub def shown(k: i64) -> i64 {
+    return _helper(k)
+}
+
+record Priv { n: i64 }
+pub record Open { n: i64 }
+choice Mode { On, Off(i64) }
+type Id = i64
+const SECRET: i64 = 9
+pub const PUBLIC: i64 = 7
+
+pub def make() -> Priv {
+    return Priv { n: 3 }
+}
+
+pub def classify(n: i64) -> str {
+    return when n {
+        SECRET => "secret",
+        PUBLIC => "public",
+        _ => "other"
+    }
+}
+--- main.iris
+bring "seclib.iris"
+
+record S { hidden: i64 }
+var seclib: S = S { hidden: 8 }
+
+def main() -> i64 {
+    println(seclib.hidden);
+    0
+}
+--- refused
+E0202 at 7:13: this `fn(i64) -> i64` value cannot be shown as text: `fn(i64) -> i64` is a function, which has no text form; show what it computes instead
+
+=== `_ => "other"` (19)
+--- seclib.iris
+def hidden(k: i64) -> i64 {
+    return k + 1
+}
+
+def _helper(k: i64) -> i64 {
+    return hidden(k) * 10
+}
+
+pub def shown(k: i64) -> i64 {
+    return _helper(k)
+}
+
+record Priv { n: i64 }
+pub record Open { n: i64 }
+choice Mode { On, Off(i64) }
+type Id = i64
+const SECRET: i64 = 9
+pub const PUBLIC: i64 = 7
+
+pub def make() -> Priv {
+    return Priv { n: 3 }
+}
+
+pub def classify(n: i64) -> str {
+    return when n {
+        SECRET => "secret",
+        PUBLIC => "public",
+        _ => "other"
+    }
+}
+--- main.iris
+bring "seclib.iris"
+
+trait T {
+    def t(self) -> i64
+}
+
+impl T for seclib.Priv {
+    def t(self) -> i64 {
+        return self.n
+    }
+}
+
+def main() -> i64 {
+    println(seclib.make().t());
+    0
+}
+--- refused
+E0100 at 7:1: cannot use `seclib.Priv` here
+
+=== barecall
+--- seclib.iris
+def hidden(k: i64) -> i64 {
+    return k + 1
+}
+
+def _helper(k: i64) -> i64 {
+    return hidden(k) * 10
+}
+
+pub def shown(k: i64) -> i64 {
+    return _helper(k)
+}
+
+record Priv { n: i64 }
+pub record Open { n: i64 }
+choice Mode { On, Off(i64) }
+type Id = i64
+const SECRET: i64 = 9
+pub const PUBLIC: i64 = 7
+
+pub def make() -> Priv {
+    return Priv { n: 3 }
+}
+
+pub def classify(n: i64) -> str {
+    return when n {
+        SECRET => "secret",
+        PUBLIC => "public",
+        _ => "other"
+    }
+}
+--- main.iris
+bring "seclib.iris"
+
+def main() -> i64 {
+    println(hidden(1));
+    0
+}
+--- refused
+E0100 at 4:13: cannot find `hidden` in this scope
+
+=== barerec
+--- seclib.iris
+def hidden(k: i64) -> i64 {
+    return k + 1
+}
+
+def _helper(k: i64) -> i64 {
+    return hidden(k) * 10
+}
+
+pub def shown(k: i64) -> i64 {
+    return _helper(k)
+}
+
+record Priv { n: i64 }
+pub record Open { n: i64 }
+choice Mode { On, Off(i64) }
+type Id = i64
+const SECRET: i64 = 9
+pub const PUBLIC: i64 = 7
+
+pub def make() -> Priv {
+    return Priv { n: 3 }
+}
+
+pub def classify(n: i64) -> str {
+    return when n {
+        SECRET => "secret",
+        PUBLIC => "public",
+        _ => "other"
+    }
+}
+--- main.iris
+bring "seclib.iris"
+
+def f(p: Priv) -> i64 {
+    return p.n
+}
+
+def main() -> i64 {
+    println(f(make()));
+    0
+}
+--- refused
+E0111 at 3:10: unknown type `Priv`
+
+=== `_ => "other"` (20)
+--- seclib.iris
+def hidden(k: i64) -> i64 {
+    return k + 1
+}
+
+def _helper(k: i64) -> i64 {
+    return hidden(k) * 10
+}
+
+pub def shown(k: i64) -> i64 {
+    return _helper(k)
+}
+
+record Priv { n: i64 }
+pub record Open { n: i64 }
+choice Mode { On, Off(i64) }
+type Id = i64
+const SECRET: i64 = 9
+pub const PUBLIC: i64 = 7
+
+pub def make() -> Priv {
+    return Priv { n: 3 }
+}
+
+pub def classify(n: i64) -> str {
+    return when n {
+        SECRET => "secret",
+        PUBLIC => "public",
+        _ => "other"
+    }
+}
+--- main.iris
+bring "seclib.iris"
+
+def main() -> i64 {
+    println(seclib._helper(1));
+    0
+}
+--- refused
+E0100 at 4:13: cannot use `seclib._helper` here
+
+=== `_ => "other"` (21)
+--- seclib.iris
+def hidden(k: i64) -> i64 {
+    return k + 1
+}
+
+def _helper(k: i64) -> i64 {
+    return hidden(k) * 10
+}
+
+pub def shown(k: i64) -> i64 {
+    return _helper(k)
+}
+
+record Priv { n: i64 }
+pub record Open { n: i64 }
+choice Mode { On, Off(i64) }
+type Id = i64
+const SECRET: i64 = 9
+pub const PUBLIC: i64 = 7
+
+pub def make() -> Priv {
+    return Priv { n: 3 }
+}
+
+pub def classify(n: i64) -> str {
+    return when n {
+        SECRET => "secret",
+        PUBLIC => "public",
+        _ => "other"
+    }
+}
+--- main.iris
+bring "seclib.iris"
+
+def main() -> i64 {
+    println(seclib.hidden(1));
+    val x: str = 4;
+    0
+}
+--- refused
+E0100 at 4:13: cannot use `seclib.hidden` here
+E0202 at 5:18: mismatched types: expected `str`, found `integer`
+
+=== `math.quarter(16)`
+--- main.iris
+mod math {
+    def half(a: i64) -> i64 {
+        return a / 2
+    }
+
+    pub def quarter(a: i64) -> i64 {
+        return half(half(a))
+    }
+}
+
+def main() -> i64 {
+    println(math.quarter(16));
+    0
+}
+--- prints
+4
+
+=== `math.half(16)`
+--- main.iris
+mod math {
+    def half(a: i64) -> i64 {
+        return a / 2
+    }
+
+    pub def quarter(a: i64) -> i64 {
+        return half(half(a))
+    }
+}
+
+def main() -> i64 {
+    println(math.half(16));
+    0
+}
+--- refused
+E0100 at 12:13: cannot use `math.half` here
+
+=== modbare
+--- main.iris
+bring math
+
+mod math {
+    def half(a: i64) -> i64 {
+        return a / 2
+    }
+
+    pub def quarter(a: i64) -> i64 {
+        return half(half(a))
+    }
+}
+
+def main() -> i64 {
+    println(quarter(16));
+    println(half(16));
+    0
+}
+--- refused
+E0100 at 15:13: cannot find `half` in this scope
+
+=== `return seclib.hidden(k)`
+--- midlib.iris
+bring "seclib.iris"
+
+pub def through(k: i64) -> i64 {
+    return seclib.hidden(k)
+}
+--- seclib.iris
+def hidden(k: i64) -> i64 {
+    return k + 1
+}
+
+def _helper(k: i64) -> i64 {
+    return hidden(k) * 10
+}
+
+pub def shown(k: i64) -> i64 {
+    return _helper(k)
+}
+
+record Priv { n: i64 }
+pub record Open { n: i64 }
+choice Mode { On, Off(i64) }
+type Id = i64
+const SECRET: i64 = 9
+pub const PUBLIC: i64 = 7
+
+pub def make() -> Priv {
+    return Priv { n: 3 }
+}
+
+pub def classify(n: i64) -> str {
+    return when n {
+        SECRET => "secret",
+        PUBLIC => "public",
+        _ => "other"
+    }
+}
+--- main.iris
+bring "midlib.iris"
+
+def main() -> i64 {
+    println(midlib.through(1));
+    0
+}
+--- refused
+E0100 at 4:12: cannot use `seclib.hidden` here
+
+=== `return LIMIT + 1`
+--- varlib.iris
+bring "constlib.iris"
+
+pub choice Level { LIMIT, FREE }
+
+pub def name(l: Level) -> str {
+    return when l {
+        LIMIT => "limit",
+        FREE => "free"
+    }
+}
+
+pub def both() -> i64 {
+    return LIMIT + 1
+}
+--- constlib.iris
+pub const LIMIT: i64 = 5
+--- main.iris
+bring "varlib.iris"
+
+def main() -> i64 {
+    println(varlib.name(varlib.Level.LIMIT) + " " + varlib.name(varlib.Level.FREE));
+    println(varlib.both());
+    0
+}
+--- prints
+limit free
+6
+
+=== `return p.n`
+--- main.iris
+def f(p: Nope) -> i64 {
+    return p.n
+}
+
+def main() -> i64 { 0 }
+--- refused
+E0111 at 1:10: unknown type `Nope`
+
+=== `return 1` (2)
+--- main.iris
+def f(p: Nope) -> i64 {
+    return 1
+}
+
+def main() -> i64 { 0 }
+--- refused
+E0111 at 1:10: unknown type `Nope`
+
+=== `len(x)`
+--- main.iris
+record R { n: Nope }
+
+def g() -> Nope {
+    return 1
+}
+
+def main() -> i64 {
+    val x: list<Nope> = list();
+    println(len(x));
+    0
+}
+--- refused
+E0111 at 1:15: unknown type `Nope`
+E0111 at 3:12: unknown type `Nope`
+E0111 at 8:17: unknown type `Nope`
+
+=== `return helper(k)`
+--- leaklib.iris
+pub def callf(k: i64) -> i64 {
+    return helper(k)
+}
+--- main.iris
+bring "leaklib.iris"
+
+def helper(k: i64) -> i64 {
+    return k + 100
+}
+
+def main() -> i64 {
+    println(leaklib.callf(1));
+    0
+}
+--- prints
+101
+
+=== `return r.n`
+--- leakty.iris
+pub def callf(k: i64) -> i64 {
+    val r = Mine { n: k };
+    return r.n
+}
+--- main.iris
+bring "leakty.iris"
+
+record Mine { n: i64 }
+
+def main() -> i64 {
+    println(leakty.callf(1));
+    0
+}
+--- prints
+1
+
+=== `return total`
+--- leakst.iris
+pub def callf(k: i64) -> i64 {
+    total = total + k;
+    return total
+}
+--- main.iris
+bring "leakst.iris"
+
+var total: i64 = 5
+
+def main() -> i64 {
+    println(leakst.callf(1));
+    0
+}
+--- prints
+6
+
+=== `_ => "other"` (22)
+--- leakc.iris
+pub def callf(k: i64) -> i64 {
+    return LIMIT + k
+}
+
+pub def pat(k: i64) -> str {
+    return when k {
+        LIMIT => "limit",
+        _ => "other"
+    }
+}
+--- main.iris
+bring "leakc.iris"
+
+const LIMIT: i64 = 5
+
+def main() -> i64 {
+    println(leakc.callf(1));
+    println(leakc.pat(5));
+    println(leakc.pat(6));
+    0
+}
+--- refused
+E0100 at 7:9: cannot find `LIMIT` in this scope
+
+=== `return LIMIT + k`
+--- leakc2.iris
+pub def callf(k: i64) -> i64 {
+    return LIMIT + k
+}
+--- main.iris
+bring "leakc2.iris"
+
+const LIMIT: i64 = 5
+
+def main() -> i64 {
+    println(leakc2.callf(1));
+    0
+}
+--- prints
+6
+
+=== a built-in's name in a `mod` block means the built-in
+--- main.iris
+bring "lib.iris"
+
+mod m {
+    pub def size(s: str) -> i64 { return len(s) }
+}
+
+mod splits {
+    pub def split(s: str) -> str { return "own " + s }
+    pub def go(s: str) -> str { return split(s) }
+}
+
+def len(x: i64) -> i64 { return x * 100 }
+def helper(x: i64) -> i64 { return x + 1 }
+
+mod uses {
+    pub def h() -> i64 { return helper(1) }
+}
+
+def main() -> i64 {
+    println(m.size("abc"))
+    println(len(2))
+    println(splits.go("x"))
+    println(uses.h())
+    println(both("ab"))
+    0
+}
+--- lib.iris
+pub def len(x: i64) -> i64 { return x * 1000 }
+
+mod tool {
+    pub def size(s: str) -> i64 { return len(s) }
+}
+
+pub def both(s: str) -> i64 { return tool.size(s) + len(1) }
+--- prints
+3
+200
+own x
+2
+1002
+
+=== a `mod` block in another, and one of a brought file
+--- main.iris
+bring "lib.iris"
+
+mod outer {
+    mod inner {
+        pub const FOUR: i64 = 4
+        pub def twice(x: i64) -> i64 { return x * 2 }
+    }
+    pub def go() -> i64 { return inner.twice(inner.FOUR) }
+}
+
+def main() -> i64 {
+    println(outer.go())
+    println(outer.inner.twice(3))
+    println(outer.inner.FOUR)
+    println(lib.tool.half(8))
+    0
+}
+--- lib.iris
+mod tool {
+    pub def half(x: i64) -> i64 { return x / 2 }
+}
+--- prints
+8
+6
+4
+4

@@ -393,6 +393,10 @@ fn emit_instr(out: &mut String, instr: &IrInstr) -> Result<(), CodegenError> {
             write!(out, ")")?;
         }
 
+        IrInstr::ArrayCopy { result, array, ty } => {
+            write!(out, "{} = array_copy {} : {}", result, array, ty)?;
+        }
+
         IrInstr::ArrayLoad {
             result,
             array,
@@ -1123,10 +1127,13 @@ fn emit_instr(out: &mut String, instr: &IrInstr) -> Result<(), CodegenError> {
                     write!(out, ", ")?;
                 }
                 write!(out, "{} -> {}", arm.effect_name, arm.func_name)?;
+                if let Some(closure) = arm.closure {
+                    write!(out, "({closure})")?;
+                }
             }
             writeln!(out, "]")?;
         }
-        IrInstr::PopHandler => {
+        IrInstr::PopHandler { .. } => {
             writeln!(out, "pop_handler")?;
         }
         IrInstr::ResumeCont {

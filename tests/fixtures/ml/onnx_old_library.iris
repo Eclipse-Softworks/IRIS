@@ -1,0 +1,16 @@
+// A graph in a file format that ONNX Runtime 1.17 reads, and the same graph in
+// a newer one. That the second is refused shows which library was loaded.
+bring std.ml
+
+def main() -> i64 {
+    val input = tensor_pair([0.0, 1.0, 2.0, 3.0, 4.0, 5.0], [2, 3])
+    val same = onnx_load("old_format.onnx")
+    assert(ml_backend_ready(same), "the old library did not load")
+    val out = onnx_run(same, &input)
+    assert(len(out.0) == 6 && out.1[0] == 2 && out.1[1] == 3)
+    for i in 0..6 { assert(out.0[i] == to_f64(i)) }
+    assert(onnx_free(same) == 0)
+    assert(!ml_backend_ready(onnx_load("identity.onnx")), "a newer library was loaded")
+    println("old ONNX Runtime passed")
+    0
+}

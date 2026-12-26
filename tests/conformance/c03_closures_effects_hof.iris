@@ -4,11 +4,11 @@
 // functions, inside functions carrying explicit effect clauses. Closures and
 // effects are each covered alone; the combination is not.
 
-def apply_twice(f: |i64| -> i64, x: i64) -> i64 {
+def apply_twice(f: &|i64| -> i64, x: i64) -> i64 {
     f(f(x))
 }
 
-def map_ints(xs: list<i64>, f: |i64| -> i64) -> list<i64> effect alloc {
+def map_ints(xs: &list<i64>, f: &|i64| -> i64) -> list<i64> effect alloc {
     val out: list<i64> = list()
     val n = list_len(xs)
     for i in 0 .. n {
@@ -17,7 +17,7 @@ def map_ints(xs: list<i64>, f: |i64| -> i64) -> list<i64> effect alloc {
     out
 }
 
-def fold_ints(xs: list<i64>, init: i64, f: |i64, i64| -> i64) -> i64 {
+def fold_ints(xs: &list<i64>, init: i64, f: |i64, i64| -> i64) -> i64 {
     var acc = init
     val n = list_len(xs)
     for i in 0 .. n {

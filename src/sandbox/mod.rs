@@ -165,6 +165,49 @@ impl PreparedLaunch {
     pub fn run(&self) -> Result<SandboxRunOutput, SandboxError> {
         platform::run(&self.command, self.limits)
     }
+
+    /// Spawn a persistent OS-sandboxed worker with length-framed JSON pipes.
+    ///
+    /// Returns immediately with an active [`SandboxedSession`] whose `stdin` and
+    /// `stdout` carry [`protocol::write_json_frame`] / [`protocol::read_json_frame`]
+    /// messages inside the platform isolation boundary.
+    pub fn spawn_piped(&self) -> Result<SandboxedSession, SandboxError> {
+        let inner = platform::spawn_piped(&self.command, self.limits)?;
+        Ok(SandboxedSession { inner })
+    }
+}
+
+/// Persistent OS-sandboxed worker communicating over length-framed JSON pipes.
+pub struct SandboxedSession {
+    inner: platform::PipedSession,
+}
+
+impl SandboxedSession {
+    pub fn write_frame<T: serde::Serialize>(&mut self, value: &T) -> Result<(), SandboxError> {
+        self.inner.write_frame(value)
+    }
+
+    pub fn read_frame<T: serde::de::DeserializeOwned>(&mut self) -> Result<T, SandboxError> {
+        self.inner.read_frame()
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        self.inner.is_alive()
+    }
+
+    pub fn stderr_snapshot(&self) -> Vec<u8> {
+        self.inner.stderr_snapshot()
+    }
+
+    pub fn terminate(&mut self) {
+        self.inner.terminate();
+    }
+}
+
+impl Drop for SandboxedSession {
+    fn drop(&mut self) {
+        self.inner.terminate();
+    }
 }
 
 /// Captured result and observed resource use from an enforced worker run.
@@ -262,5 +305,45 @@ mod platform {
 
     pub(super) fn current_process_is_appcontainer() -> Result<bool, SandboxError> {
         Ok(false)
+    }
+
+    pub(super) struct PipedSession;
+
+    impl PipedSession {
+        pub(super) fn write_frame<T: serde::Serialize>(
+            &mut self,
+            _value: &T,
+        ) -> Result<(), SandboxError> {
+            Err(SandboxError::Unavailable(
+                "no enforced native sandbox backend is compiled for this platform".into(),
+            ))
+        }
+
+        pub(super) fn read_frame<T: serde::de::DeserializeOwned>(
+            &mut self,
+        ) -> Result<T, SandboxError> {
+            Err(SandboxError::Unavailable(
+                "no enforced native sandbox backend is compiled for this platform".into(),
+            ))
+        }
+
+        pub(super) fn is_alive(&mut self) -> bool {
+            false
+        }
+
+        pub(super) fn stderr_snapshot(&self) -> Vec<u8> {
+            Vec::new()
+        }
+
+        pub(super) fn terminate(&mut self) {}
+    }
+
+    pub(super) fn spawn_piped(
+        _command: &CommandSpec,
+        _limits: ResourceLimits,
+    ) -> Result<PipedSession, SandboxError> {
+        Err(SandboxError::Unavailable(
+            "no enforced native sandbox backend is compiled for this platform".into(),
+        ))
     }
 }

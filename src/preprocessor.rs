@@ -42,7 +42,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use crate::error::ParseError;
-use crate::parser::lexer::{Lexer, Spanned, Token};
+use crate::parser::lexer::{Lexer, Spanned, Token, BYTE_ORDER_MARK};
 
 /// The build the predefined symbols describe, set by the driver.
 #[derive(Clone, Debug, Default)]
@@ -151,6 +151,58 @@ struct Frame {
     /// Whether the current branch is kept.
     active: bool,
     else_seen: bool,
+}
+
+/// Only a line that starts in code can introduce a directive. Track lexical
+/// context even in inactive branches so a commented-out #endif cannot close
+/// the group. Leave the actual text and all diagnostic spans to the lexer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineContext {
+    Code,
+    BlockComment(usize),
+    String { raw: bool },
+}
+
+impl LineContext {
+    fn scan(&mut self, line: &str) {
+        let mut bytes = line.as_bytes();
+        while let Some((&first, rest)) = bytes.split_first() {
+            bytes = rest;
+            match (*self, first) {
+                (Self::Code, b'/') if rest.starts_with(b"/") => break,
+                (Self::Code, b'/') if rest.starts_with(b"*") => {
+                    *self = Self::BlockComment(1);
+                    bytes = &rest[1..];
+                }
+                (Self::BlockComment(depth), b'/') if rest.starts_with(b"*") => {
+                    *self = Self::BlockComment(depth + 1);
+                    bytes = &rest[1..];
+                }
+                (Self::BlockComment(depth), b'*') if rest.starts_with(b"/") => {
+                    *self = if depth == 1 {
+                        Self::Code
+                    } else {
+                        Self::BlockComment(depth - 1)
+                    };
+                    bytes = &rest[1..];
+                }
+                // In a character literal a double quote is just a character.
+                (Self::Code, b'\'') if rest.starts_with(b"\"'") => bytes = &rest[2..],
+                (Self::Code, b'"') => {
+                    let prefix = &line.as_bytes()[..line.len() - rest.len() - 1];
+                    let raw = prefix.strip_suffix(b"r").is_some_and(|before| {
+                        !before
+                            .last()
+                            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    });
+                    *self = Self::String { raw };
+                }
+                (Self::String { raw: false }, b'\\') if !rest.is_empty() => bytes = &rest[1..],
+                (Self::String { .. }, b'"') => *self = Self::Code,
+                _ => {}
+            }
+        }
+    }
 }
 
 impl Preprocessor {
@@ -277,7 +329,15 @@ impl Preprocessor {
                 });
             }
         }
+        // Plain files still need the predefined and command-line macros above.
+        if !source.as_bytes().contains(&b'#') {
+            return Ok(Processed {
+                text: source.to_owned(),
+                macros,
+            });
+        }
         let mut offset: u32 = 0;
+        let mut context = LineContext::Code;
 
         // Split with `split_inclusive` on the newline rather than `lines()`.
         //
@@ -296,14 +356,19 @@ impl Preprocessor {
             offset += raw_with_term.len() as u32;
             let raw_line = raw_with_term.strip_suffix('\n').unwrap_or(raw_with_term);
             let had_newline = raw_with_term.ends_with('\n');
-            let line = raw_line.trim_start();
-            let active = stack.last().map_or(true, |f| f.active);
+            let line = match line_no {
+                0 => raw_line.trim_start_matches(BYTE_ORDER_MARK).trim_start(),
+                _ => raw_line.trim_start(),
+            };
+            let active = stack.last().is_none_or(|f| f.active);
             let err = |msg: &str| self.error(filename, line_no + 1, msg);
 
             let emitted = 'line: {
-                let Some(directive_text) = line.strip_prefix('#') else {
+                if context != LineContext::Code || !line.starts_with('#') {
+                    context.scan(raw_line);
                     break 'line active;
-                };
+                }
+                let directive_text = &line[1..];
                 let directive_end = directive_text
                     .find([' ', '\t', '\r', '\n', '('])
                     .unwrap_or(directive_text.len());
@@ -427,7 +492,7 @@ impl Preprocessor {
                 // becomes blanks of the same byte length, keeping its newline, so
                 // every later line number and byte offset still matches the
                 // caller's source. Debug line tables and diagnostics rely on it.
-                output.extend(std::iter::repeat(' ').take(raw_line.len()));
+                output.extend(std::iter::repeat_n(' ', raw_line.len()));
             }
             if had_newline {
                 output.push('\n');
@@ -979,6 +1044,37 @@ inside
         ] {
             assert!(pp().process(src, "t.iris").is_err(), "{src}");
         }
+    }
+
+    #[test]
+    fn comments_cannot_redefine_a_macro_or_end_a_skipped_group() {
+        let src = "#define VALUE 7\r\n/* é /* nested */\r\n#define VALUE 99\r\n*/\r\n\
+                   #if 0\r\n/*\r\n#endif\r\n*/\r\n#else\r\nval x = VALUE\r\n#endif";
+        let processed = pp().process_full(src, "t.iris").unwrap();
+        assert_eq!(processed.text.len(), src.len());
+        let tokens = processed.tokenize().unwrap();
+        let value = tokens.iter().find(|t| t.node == Token::IntLit(7)).unwrap();
+        assert_eq!(value.span.start.0 as usize, src.rfind("VALUE").unwrap());
+    }
+
+    #[test]
+    fn directive_text_inside_multiline_strings_is_preserved() {
+        let body = r##"val quote = '"' // /* "
+val text = "escaped \" /*
+#error not a directive
+end"
+val raw = r"start
+#ifdef EXAMPLE
+end\"
+val msg = f"start
+#endif
+{quote}"
+"##;
+        let src = format!("{body}#define NUMBER 8\nval n = NUMBER\n");
+        let processed = pp().process_full(&src, "t.iris").unwrap();
+        assert!(processed.text.starts_with(body));
+        let tokens = processed.tokenize().unwrap();
+        assert!(tokens.iter().any(|t| t.node == Token::IntLit(8)));
     }
 
     #[test]

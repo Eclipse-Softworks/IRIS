@@ -5,14 +5,14 @@ bring std.buffer
 bring std.crypto
 
 def hex(bytes: list<i64>) -> str {
-    byte_buffer_to_hex(ByteBuffer { data: bytes, len: list_len(bytes) })
+    byte_buffer_to_hex(ByteBuffer { data: bytes.clone(), len: list_len(bytes) })
 }
 
-def unhex(text: str) -> list<i64> {
+def unhex(text: &str) -> list<i64> {
     byte_buffer_from_hex(text).data
 }
 
-def buf(text: str) -> ByteBuffer {
+def buf(text: &str) -> ByteBuffer {
     byte_buffer_from_hex(text)
 }
 
@@ -45,12 +45,12 @@ def sha1_vectors() -> i64 {
 def aes_block_vectors() -> i64 {
     val w = aes128_key_expansion(unhex("2b7e151628aed2a6abf7158809cf4f3c"));
     val ct = aes128_encrypt_block(unhex("3243f6a8885a308d313198a2e0370734"), w);
-    assert(hex(ct) == "3925841d02dc09fbdc118597196a0b32");
+    assert(hex(ct.clone()) == "3925841d02dc09fbdc118597196a0b32");
     assert(hex(aes128_decrypt_block(ct, w)) == "3243f6a8885a308d313198a2e0370734");
 
     val w2 = aes128_key_expansion(unhex("000102030405060708090a0b0c0d0e0f"));
     val ct2 = aes128_encrypt_block(unhex("00112233445566778899aabbccddeeff"), w2);
-    assert(hex(ct2) == "69c4e0d86a7b0430d8cdb78070b4c55a");
+    assert(hex(ct2.clone()) == "69c4e0d86a7b0430d8cdb78070b4c55a");
     assert(hex(aes128_decrypt_block(ct2, w2)) == "00112233445566778899aabbccddeeff");
     0
 }

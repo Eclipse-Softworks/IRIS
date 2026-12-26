@@ -1,0 +1,29 @@
+// Fields of a record reached through a `&mut` parameter can be read and
+// written directly: `kf.p`, `kf.z = ...`, `kf.p += ...`, a nested field and
+// a list field, and the reference can be passed on. Until 2026-12-22 every
+// read `kf.p` was E0124 ("`&mut Kf` has no fields"); only `(*kf).p` worked.
+
+record Inner { v: f64 = 1.0 }
+record Kf { z: f64 = 0.0, p: f64 = 1.0, inner: Inner = Inner {}, hist: list<f64> = list() }
+def upd(kf: &mut Kf, meas: f64) -> unit {
+    val k = kf.p / (kf.p + 1.0)
+    kf.z = kf.z + k * (meas - kf.z)
+    kf.p = (1.0 - k) * kf.p
+    kf.p += 0.25
+    kf.inner.v = kf.inner.v * 3.0
+    push(kf.hist, kf.z)
+}
+def read_only(kf: &Kf) -> f64 { kf.inner.v + kf.z }
+def twice(kf: &mut Kf) -> unit { upd(kf, 4.0) }
+def main() -> i64 {
+    var kf = Kf {}
+    upd(&mut kf, 2.0)
+    assert(kf.z == 1.0 && kf.p == 0.75)
+    assert(kf.inner.v == 3.0 && list_len(kf.hist) == 1)
+    twice(&mut kf)
+    println(to_str(kf.z) + " " + to_str(kf.p) + " " + to_str(kf.inner.v) + " " + to_str(list_len(kf.hist)))
+    assert(kf.inner.v == 9.0 && list_len(kf.hist) == 2)
+    assert(read_only(&kf) == 9.0 + kf.z)
+    println("mut ref record fields ok")
+    return 0
+}

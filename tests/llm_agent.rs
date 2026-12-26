@@ -27,9 +27,11 @@ fn turn(i: usize) -> String {
     .to_string()
 }
 
-/// Serve scripted turns until three requests have been answered; returns
-/// the port and the request bodies as they arrive.
-fn mock_model() -> (
+/// Serve a fixed number of local requests and retain each JSON body.
+fn mock_http(
+    count: usize,
+    respond: fn(usize, &str) -> (u16, String),
+) -> (
     u16,
     Arc<Mutex<Vec<serde_json::Value>>>,
     std::thread::JoinHandle<()>,
@@ -38,12 +40,28 @@ fn mock_model() -> (
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&requests);
+    listener.set_nonblocking(true).unwrap();
     let server = std::thread::spawn(move || {
-        for i in 0..3 {
-            let (mut stream, _) = listener.accept().unwrap();
+        use std::time::{Duration, Instant};
+        for i in 0..count {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(pair) => break pair,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "missing request {i}");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
             let mut raw = Vec::new();
             let mut chunk = [0u8; 8192];
-            let body = loop {
+            let (headers, body) = loop {
                 let n = stream.read(&mut chunk).unwrap();
                 assert!(n > 0, "the client closed before its request ended");
                 raw.extend_from_slice(&chunk[..n]);
@@ -58,18 +76,79 @@ fn mock_model() -> (
                         })
                         .unwrap_or(0);
                     if body.len() >= length {
-                        break body[..length].to_owned();
+                        break (head.to_owned(), body[..length].to_owned());
                     }
                 }
             };
             seen.lock()
                 .unwrap()
                 .push(serde_json::from_str(&body).expect("the agent sent JSON"));
-            let reply = turn(i);
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            let (status, reply) = respond(i, &headers);
+            write!(stream, "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
         }
     });
     (port, requests, server)
+}
+
+#[test]
+fn provider_round_trips_and_errors_on_both_backends() {
+    for mode in ["0", "1"] {
+        let (port, requests, server) = mock_http(5, |i, headers| {
+            let route = if matches!(i, 0 | 4) {
+                "/chat"
+            } else {
+                "/embed"
+            };
+            assert!(headers.starts_with(&format!("POST {route} ")), "{headers}");
+            assert!(headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-only"));
+            match i {
+                0 => (
+                    200,
+                    serde_json::json!({"choices":[{"message":{"content":null,"tool_calls":[
+                        {"id":"abc","function":{"name":"count","arguments":"{}"}}
+                    ]}}]})
+                    .to_string(),
+                ),
+                1 => (200, r#"{"data":[{"embedding":[0.25,-1.5]}]}"#.into()),
+                2 => (200, r#"{"data":[]}"#.into()),
+                3 => (429, "limit".into()),
+                _ => (503, "busy".into()),
+            }
+        });
+        let run = Command::new(env!("CARGO_BIN_EXE_iris"))
+            .args(["--emit", "eval", "tests/fixtures/stdlib_provider.iris"])
+            .env("IRIS_FORCE_INTERP", mode)
+            .env("IRIS_FIXTURE_URL", format!("http://127.0.0.1:{port}"))
+            .env("IRIS_FIXTURE_TOKEN", "test-only")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success() && stdout.contains("provider contract passed"),
+            "interpreter={mode}: {stdout}{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        server.join().unwrap();
+        let bodies = requests.lock().unwrap();
+        assert_eq!(bodies.len(), 5);
+        assert_eq!(
+            bodies[0],
+            serde_json::json!({
+                "model":"tiny", "messages":[{"role":"user", "content":"count \"red\"\nblue"}],
+                "temperature":0.25, "max_tokens":12,
+                "tools":[{"type":"function","function":{"name":"count","description":"Count items","parameters":{}}}]
+            })
+        );
+        for (i, input) in ["a\"b", "empty", "busy"].into_iter().enumerate() {
+            assert_eq!(
+                bodies[i + 1],
+                serde_json::json!({"model":"tiny","input":input})
+            );
+        }
+        assert!(bodies[4].get("tools").is_none());
+    }
 }
 
 fn check(requests: &[serde_json::Value], stdout: &str, backend: &str) {
@@ -124,7 +203,7 @@ fn the_agent_speaks_the_tool_calling_protocol_over_http_on_both_backends() {
     let main = root.join("projects/llm_agent/main.iris");
     let question = "Check A-100 and reorder if we have fewer than 20 on hand.";
 
-    let (port, requests, server) = mock_model();
+    let (port, requests, server) = mock_http(3, |i, _| (200, turn(i)));
     let run = Command::new(env!("CARGO_BIN_EXE_iris"))
         .args(["--emit", "eval"])
         .arg(&main)
@@ -163,7 +242,7 @@ fn the_agent_speaks_the_tool_calling_protocol_over_http_on_both_backends() {
         "{}",
         String::from_utf8_lossy(&build.stderr)
     );
-    let (port, requests, server) = mock_model();
+    let (port, requests, server) = mock_http(3, |i, _| (200, turn(i)));
     let run = Command::new(&exe)
         .arg(question)
         .env(

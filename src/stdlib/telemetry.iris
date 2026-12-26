@@ -1,0 +1,249 @@
+// src/stdlib/telemetry.iris -- how long things take, how often they happen, and
+// what the program uses of the computer.
+//
+//     val began = clock_ms()
+//     work()
+//     meter_add(&mut m, clock_ms() - began);
+//     println(meter_text(&m))      // work: 100 values, mean 1.9 ms, 95% below 2.4 ms, ...
+//
+// Every number is measured. What a system does not tell is `none` or 0, never a
+// guess.
+
+bring std.ffi
+bring std.fs
+bring std.math
+
+// ── Time ─────────────────────────────────────────────────────────────────────
+
+/// Milliseconds of a clock that never goes back, with microseconds after the
+/// point. Where it starts means nothing: use the difference of two readings.
+pub def clock_ms() -> f64 effect time {
+    return to_f64(clock_us()) / 1000.0
+}
+
+// ── Meters ───────────────────────────────────────────────────────────────────
+
+/// Values of one quantity. The mean, the spread and the extremes are those of all
+/// values; the percentiles are those of the last `keep` ones, so that a meter in a
+/// program that runs for days does not grow.
+pub record Meter {
+    name: str = "",
+    unit: str = "",
+    keep: i64 = 1000,
+    count: i64 = 0,
+    skipped: i64 = 0, // values that are not a number
+    mean: f64 = 0.0,
+    squares: f64 = 0.0, // the sum of the squared distances from the mean
+    least: f64 = 0.0,
+    most: f64 = 0.0,
+    last: f64 = 0.0,
+    recent: list<f64> = list(),
+}
+
+pub def meter_new(name: &str, unit: &str) -> Meter {
+    return Meter { name: name.clone(), unit: unit.clone() }
+}
+
+/// Takes in one value (Welford 1962: the mean and spread without the values).
+pub def meter_add(m: &mut Meter, value: f64) -> unit effect alloc {
+    if is_nan(value) || is_inf(value) {
+        m.skipped = m.skipped + 1
+        return
+    }
+    if len(m.recent) < max(m.keep, 1) {
+        list_push(m.recent, value);
+    } else {
+        list_set(m.recent, m.count % len(m.recent), value);
+    }
+    m.least = if m.count == 0 { value } else { min(m.least, value) }
+    m.most = if m.count == 0 { value } else { max(m.most, value) }
+    m.last = value
+    m.count = m.count + 1
+    val away = value - m.mean
+    m.mean = m.mean + away / to_f64(m.count)
+    m.squares = m.squares + away * (value - m.mean)
+}
+
+/// How far the values lie from their mean: the standard deviation of a sample.
+pub def meter_spread(m: &Meter) -> f64 {
+    return if m.count < 2 { 0.0 } else { sqrt(m.squares / to_f64(m.count - 1)) }
+}
+
+/// The value that `part` of the recent values do not exceed: 0.95 for all but the
+/// highest twentieth. 0.0 without any value.
+pub def meter_percentile(m: &Meter, part: f64) -> f64 {
+    val sorted = m.recent.clone()
+    list_sort(sorted);
+    return percentile_of(&sorted, part)
+}
+
+def percentile_of(sorted: &list<f64>, part: f64) -> f64 {
+    val n = len(sorted)
+    if n == 0 {
+        return 0.0
+    }
+    return sorted[min(max(ceil(part * to_f64(n)) to i64 - 1, 0), n - 1)]
+}
+
+/// The figures of a meter, for example for `json_stringify`.
+pub record MeterFigures {
+    name: str,
+    unit: str,
+    count: i64,
+    mean: f64,
+    spread: f64,
+    least: f64,
+    half: f64, // half of the recent values are not above this
+    p95: f64,
+    p99: f64,
+    most: f64,
+}
+
+pub def meter_figures(m: &Meter) -> MeterFigures {
+    val sorted = m.recent.clone()
+    list_sort(sorted);
+    return MeterFigures {
+        name: m.name.clone(),
+        unit: m.unit.clone(),
+        count: m.count,
+        mean: m.mean,
+        spread: meter_spread(m),
+        least: m.least,
+        half: percentile_of(&sorted, 0.5),
+        p95: percentile_of(&sorted, 0.95),
+        p99: percentile_of(&sorted, 0.99),
+        most: m.most,
+    }
+}
+
+pub def meter_text(m: &Meter) -> str effect alloc {
+    val f = meter_figures(m)
+    val unit = if f.unit == "" { "" } else { " " + f.unit }
+    return f.name
+        + ": " + to_str(f.count) + " values, mean " + shown(f.mean) + unit
+        + ", 95% below " + shown(f.p95) + unit
+        + ", most " + shown(f.most) + unit
+}
+
+// Three digits after the point.
+def shown(v: f64) -> str effect alloc {
+    return to_str(floor(v * 1000.0 + 0.5) / 1000.0)
+}
+
+// ── Rates ────────────────────────────────────────────────────────────────────
+
+/// How often something happens, over the last `span_ms`.
+pub record Rate { span_ms: f64 = 1000.0, times: list<f64> = list() }
+
+/// It happened, at this reading of `clock_ms`.
+pub def rate_tick(r: &mut Rate, now_ms: f64) -> unit effect alloc {
+    list_push(r.times, now_ms);
+    // Drop the old ones now and then, not at every tick.
+    if len(r.times) >= 64 && r.times[len(r.times) / 2] < now_ms - r.span_ms {
+        r.times = recent_times(r, now_ms)
+    }
+}
+
+def recent_times(r: &Rate, now_ms: f64) -> list<f64> {
+    return r.times.filter(|t: f64| t > now_ms - r.span_ms)
+}
+
+/// Times a second. 0.0 as long as it did not happen twice within the span.
+pub def rate_per_second(r: &Rate, now_ms: f64) -> f64 {
+    val times = recent_times(r, now_ms)
+    val n = len(times)
+    if n < 2 || times[n - 1] <= times[0] {
+        return 0.0
+    }
+    return to_f64(n - 1) * 1000.0 / (times[n - 1] - times[0])
+}
+
+// ── The program ──────────────────────────────────────────────────────────────
+
+/// What this program has used of the computer up to now.
+pub copy record ProcessUsage {
+    at_ms: f64 = 0.0, // when, by `clock_ms`
+    cpu_ms: f64 = 0.0, // processor time since the start, all threads together
+    cores: i64 = 1,
+    memory_bytes: i64 = 0, // in physical memory now; 0 where it is not known
+    peak_memory_bytes: i64 = 0,
+}
+
+/// Asks the system. `none` where it cannot be asked. Written for Windows, Linux
+/// and macOS; it has run on Windows only.
+pub def process_usage() -> option<ProcessUsage> effect ffi, alloc, env, time, fs {
+    val now = clock_ms()
+    val kernel = OwnedLib { handle: lib_open("kernel32.dll") }
+    val c = OwnedCell { cell: out_new(256) }
+    if kernel.handle != 0 {
+        val me = lib_call(kernel.handle, "GetCurrentProcess")
+        val times = c_call_i32(
+            kernel.handle,
+            "GetProcessTimes",
+            &list(
+                CArg.Int(me),
+                CArg.Int(c.cell),
+                CArg.Int(c.cell + 8),
+                CArg.Int(c.cell + 16),
+                CArg.Int(c.cell + 24),
+            ),
+        )
+        if (times ?? 0) == 0 {
+            return none()
+        }
+        // In steps of 100 ns.
+        val cpu = to_f64(out_i64(c.cell, 2) + out_i64(c.cell, 3)) / 10000.0
+        out_set_i32(c.cell, 0, 72);
+        val _ = c_call_i32(
+            kernel.handle,
+            "K32GetProcessMemoryInfo",
+            &list(CArg.Int(me), CArg.Int(c.cell), CArg.Int(72)),
+        )
+        return some(
+            ProcessUsage {
+                at_ms: now,
+                cpu_ms: cpu,
+                cores: thread_count(),
+                memory_bytes: out_i64(c.cell, 2),
+                peak_memory_bytes: out_i64(c.cell, 1),
+            },
+        )
+    }
+    val linux = OwnedLib { handle: lib_open("libc.so.6") }
+    val mac = OwnedLib { handle: if linux.handle != 0 { 0 } else { lib_open("/usr/lib/libSystem.B.dylib") } }
+    val system = if linux.handle != 0 { linux.handle } else { mac.handle }
+    val asked = c_call_i32(system, "getrusage", &list(CArg.Int(0), CArg.Int(c.cell)))
+    if (asked ?? -1) != 0 {
+        return none()
+    }
+    // Two times of a second count and a microsecond count, then the peak: in
+    // units of 1024 bytes on Linux and of one byte on macOS.
+    val cpu = to_f64(out_i64(c.cell, 0) + out_i64(c.cell, 2)) * 1000.0
+        + to_f64(out_i32(c.cell, 2) + out_i32(c.cell, 6)) / 1000.0
+    val peak = out_i64(c.cell, 4) * (if linux.handle != 0 { 1024 } else { 1 })
+    var memory = 0
+    if linux.handle != 0 {
+        // The second number counts pages.
+        val parts = split(read_text("/proc/self/statm") ?? "", " ")
+        if len(parts) > 1 {
+            memory = (parse_i64(parts[1]) ?? 0) * (c_call_i32(system, "getpagesize", &list()) ?? 0)
+        }
+    }
+    return some(
+        ProcessUsage {
+            at_ms: now,
+            cpu_ms: cpu,
+            cores: thread_count(),
+            memory_bytes: memory,
+            peak_memory_bytes: peak,
+        },
+    )
+}
+
+/// The part of the whole processor that the program used between two readings:
+/// 100 means that all cores were busy. Windows counts processor time in steps of
+/// 15.6 ms, so readings less than a second apart give a rough figure.
+pub def cpu_percent(before: ProcessUsage, after: ProcessUsage) -> f64 {
+    val passed = (after.at_ms - before.at_ms) * to_f64(max(after.cores, 1))
+    return if passed <= 0.0 { 0.0 } else { (after.cpu_ms - before.cpu_ms) * 100.0 / passed }
+}

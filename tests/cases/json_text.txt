@@ -1,0 +1,185 @@
+json_stringify: every value is written whole, however deep it is.
+
+=== records, also inside other values
+--- main.iris
+record P { n: i64, s: str }
+record Q { p: P, xs: list<i64>, o: option<str> }
+def main() -> i64 {
+    println(json_stringify(P { n: 1, s: "a\"b" }))
+    println(json_stringify(Q { p: P { n: 1, s: "é\n" }, xs: [1, 2], o: some("x") }))
+    val ps: list<P> = [P { n: 1, s: "q" }]
+    println(json_stringify(ps))
+    val o: option<P> = some(P { n: 5, s: "o" })
+    println(json_stringify(o))
+    val m: map<str, P> = map()
+    map_set(m, "k", P { n: 1, s: "v" })
+    println(json_stringify(m))
+    0
+}
+--- prints
+{"n":1,"s":"a\"b"}
+{"p":{"n":1,"s":"é\n"},"xs":[1,2],"o":"x"}
+[{"n":1,"s":"q"}]
+{"n":5,"s":"o"}
+{"k":{"n":1,"s":"v"}}
+
+=== choices, with and without a payload
+--- main.iris
+record P { n: i64 }
+choice K { A, B(i64), C(str, P) }
+def main() -> i64 {
+    println(json_stringify(K.A))
+    println(json_stringify(K.C("z", P { n: 2 })))
+    val ks: list<K> = [K.B(2), K.A]
+    println(json_stringify(ks))
+    0
+}
+--- prints
+{"tag":"A","fields":[]}
+{"tag":"C","fields":["z",{"n":2}]}
+[{"tag":"B","fields":[2]},{"tag":"A","fields":[]}]
+
+=== names of generic records, borrowed records and other files
+--- main.iris
+bring "shapes.iris"
+record Pair[T] { first: T, second: T }
+def main() -> i64 {
+    println(json_stringify(Pair { first: "a", second: "b" }))
+    println(json_stringify(Circle { radius: 2.5, mode: Mode.Dashed(3) }))
+    val c = Circle { radius: 1.0, mode: Mode.Plain }
+    val r: &Circle = &c
+    println(json_stringify(r))
+    0
+}
+--- shapes.iris
+pub choice Mode { Plain, Dashed(i64) }
+pub record Circle { radius: f64, mode: Mode }
+--- prints
+{"first":"a","second":"b"}
+{"radius":2.5,"mode":{"tag":"Dashed","fields":[3]}}
+{"radius":1,"mode":{"tag":"Plain","fields":[]}}
+
+=== a field can be read back by its name
+--- main.iris
+bring std.json
+record Reading { sensor: str, value: f64, tags: list<str> }
+def main() -> i64 {
+    val text = json_stringify(Reading { sensor: "t1", value: 21.5, tags: ["a", "b"] })
+    println(json_query(text, "sensor") + " " + json_query(text, "value") + " " + json_query(text, "tags.1"))
+    0
+}
+--- prints
+t1 21.5 b
+
+=== options and results
+--- main.iris
+def main() -> i64 {
+    val xs: list<option<i64>> = [some(1), none()]
+    println(json_stringify(xs))
+    val good: result<i64, str> = ok(4)
+    val bad: result<i64, str> = err("no")
+    println(json_stringify(good))
+    println(json_stringify(bad))
+    0
+}
+--- prints
+[1,null]
+{"ok":4}
+{"err":"no"}
+
+=== tuples, arrays and numbers
+--- main.iris
+def main() -> i64 {
+    println(json_stringify((1, "x", 2.5, true)))
+    println(json_stringify([[1, 2], [3, 4]]))
+    println(json_stringify([1.5, 1.0, 1.0e21, 0.1]))
+    println(json_stringify("tab\t\\ é"))
+    println(json_stringify([1.0 / 0.0, 0.0 / 0.0]))
+    0
+}
+--- prints
+[1,"x",2.5,true]
+[[1,2],[3,4]]
+[1.5,1,1000000000000000000000,0.1]
+"tab\t\\ é"
+[null,null]
+
+=== a channel has no JSON form
+--- main.iris
+def main() -> i64 {
+    val c: chan<i64> = channel()
+    val waiting: list<chan<i64>> = [c]
+    println(json_stringify(waiting))
+    0
+}
+--- refused
+E0202 at 4:13: this `list<chan<i64>>` value cannot be written as JSON: `chan<i64>` is a handle, which has no JSON form; write what it holds instead
+
+=== nor has a function
+--- main.iris
+record Job { name: str, run: |i64| -> i64 }
+def main() -> i64 { println(json_stringify(Job { name: "a", run: |x: i64| x })); 0 }
+--- refused
+E0202 at 2:29: this `Job` value cannot be written as JSON: `fn(i64) -> i64` is a function, which has no JSON form; write what it computes instead
+
+=== json_query decodes every escape and reads whole numbers exactly
+--- main.iris
+bring std.json
+def main() -> i64 {
+    println(json_query("{\"k\":\"\\u00e9\\ud83d\\ude42\\/\\\\\\\"\"}", "k"))
+    println(json_query("[\"\\b\\f\\n\\u001f\"]", ""))
+    println(json_query("[9223372036854775807, 9223372036854775808, 1e2, 1.0, -0, 0.1]", ""))
+    println(json_query("{\"a\":{\"b\":[1,{\"c\":\"deep\"}]}}", "a.b.1.c"))
+    println(json_query(" {\"z\": 1, \"a\": [null, true, \"x\"]} ", ""))
+    println(json_query("{\"\":{\"\":7}}", "."))
+    println(json_query("[5, 6]", "+1") + "|" + json_query("[5, 6]", "01") + "|" + json_query("[5]", "1"))
+    0
+}
+--- prints
+é🙂/\"
+["\b\f\n\u001f"]
+[9223372036854775807,9223372036854775808,100,1,-0,0.1]
+deep
+{"a":[null,true,"x"],"z":1}
+7
+|6|
+
+=== json_query gives nothing for text that is not JSON
+--- main.iris
+bring std.json
+def main() -> i64 {
+    for text in ["", "\"a\\", "\"abc", "{\"a\":1,}", "[1,2", "[1,2,]", "[1 2]", "{\"a\" 1}", "01", "1.", "1E400", "tru", "true x",
+                 "\"\\x\"", "\"\\u12\"", "\"\\ud83d\"", "\"line\nend\"", "{1:2}", "NaN"] {
+        assert(json_query(text, "") == "", text)
+        assert(json_query(text, "0") == "", text)
+    }
+    // 127 lists inside each other are read, 128 are not.
+    assert(json_query(repeat("[", 127) + repeat("]", 127), "") != "")
+    assert(json_query(repeat("[", 128) + repeat("]", 128), "") == "")
+    println("ok")
+    0
+}
+--- prints
+ok
+
+=== json_parse reads any object into pairs, in the order of the text
+--- main.iris
+bring std.json
+def main() -> i64 {
+    println(json_parse("{\"url\": \"http://x:1/a,b\", \"n\": 30, \"o\": {\"a\": [1, 2]}, \"t\": true, \"q\\\"\": \"\\u00e9}\", \"e\": \"\"}"))
+    println(json_parse(" { } "))
+    println(len(json_parse("[1,2]")) + len(json_parse("{\"a\":")) + len(json_parse("")))
+    val pairs = json_set(json_set(json_new(), "say \"hi\"", "a,b:c\n"), "é", "\\")
+    val text = json_encode(pairs)
+    println(text)
+    println(json_parse(text) == pairs)
+    println(json_obj(["a\"b"], [json_str("x")]))
+    0
+}
+--- prints
+["url", "http://x:1/a,b", "n", "30", "o", "{"a":[1,2]}", "t", "true", "q"", "é}", "e", ""]
+[]
+0
+{"say \"hi\"":"a,b:c\n","é":"\\"}
+true
+{"a\"b":"x"}

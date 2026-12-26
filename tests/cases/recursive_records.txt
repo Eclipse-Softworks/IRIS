@@ -1,0 +1,566 @@
+Records that contain themselves.
+
+=== `copy.kids[1].kids[0].v`
+--- main.iris
+record Node { v: str, kids: list<Node> }
+
+def total(n: &Node) -> i64 {
+    var s = 1;
+    for k in n.kids {
+        s = s + total(k)
+    };
+    return s
+}
+
+def depth(n: &Node) -> i64 {
+    var d = 0;
+    for k in n.kids {
+        val x = depth(k);
+        if x > d {
+            d = x
+        }
+    };
+    return d + 1
+}
+
+def leaf(v: str) -> Node {
+    return Node { v: v, kids: list() }
+}
+
+def main() -> i64 {
+    var t = Node { v: "root", kids: list(leaf("a"), Node { v: "b", kids: list(leaf("c")) }) }
+    println(total(&t));
+    println(depth(&t))
+    push(t.kids, leaf("d"))
+    println(total(&t))
+    t.kids[1].kids[0].v = "changed"
+    println(t.kids[1].kids[0].v)
+    val copy = t.clone()
+    t.kids[0].v = "only t"
+    println(copy.kids[0].v + " " + t.kids[0].v)
+    println(copy.kids[1].kids[0].v)
+    0
+}
+--- prints
+4
+3
+5
+changed
+a only t
+changed
+
+=== `sum(&unwrap(l))`
+--- main.iris
+record Link { v: i64, next: option<Link> }
+
+def sum(l: &Link) -> i64 {
+    return l.v
+        + when l.next {
+            some(n) => sum(n),
+            none => 0
+        }
+}
+
+def cons(v: i64, rest: option<Link>) -> option<Link> {
+    return some(Link { v: v, next: rest })
+}
+
+def main() -> i64 {
+    var l: option<Link> = none
+    for i in 1..5 {
+        l = cons(i, l)
+    }
+    println(sum(&unwrap(l)))
+    0
+}
+--- prints
+10
+
+=== `deep(&a)`
+--- main.iris
+record A { n: i64, bs: list<B> }
+record B { n: i64, back: option<A> }
+
+def deep(a: &A) -> i64 {
+    var s = a.n;
+    for b in a.bs {
+        s = s + b.n;
+        if let some(x) = b.back {
+            s = s + deep(x)
+        }
+    };
+    return s
+}
+
+def main() -> i64 {
+    val a = A {
+        n: 1,
+        bs: list(B { n: 2, back: some(A { n: 10, bs: list() }) }, B { n: 3, back: none }),
+    };
+    println(deep(&a));
+    0
+}
+--- prints
+16
+
+=== `len(t.kids)`
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}");
+        return 0
+    }
+}
+
+record Node { g: G, kids: list<Node> }
+
+def mk(i: i64) -> Node {
+    return Node { g: G { id: i }, kids: list() }
+}
+
+def main() -> i64 {
+    val t = Node { g: G { id: 1 }, kids: list(mk(2), Node { g: G { id: 3 }, kids: list(mk(4)) }) };
+    println(len(t.kids));
+    0
+}
+--- prints
+2
+drop 1
+drop 2
+drop 3
+drop 4
+
+=== `contains(list(a.clone(), c.clone()), b)`
+--- main.iris
+record Node { v: i64, kids: list<Node> }
+
+def mk(v: i64) -> Node {
+    return Node { v: v, kids: list() }
+}
+
+def main() -> i64 {
+    val a = Node { v: 1, kids: list(mk(2), mk(3)) }
+    val b = Node { v: 1, kids: list(mk(2), mk(3)) }
+    val c = Node { v: 1, kids: list(mk(2), mk(4)) }
+    println(a == b);
+    println(a == c);
+    println(f"{a}");
+    println(a);
+    println(contains(list(a.clone(), c.clone()), b))
+    0
+}
+--- refused
+E0110 at 15:13: the first argument of `contains` is `list<Node>`, but it takes `str`
+
+=== `count(&root)`
+--- main.iris
+record Dir { files: list<str>, sub: map<str, Dir> }
+
+def dir() -> Dir {
+    return Dir { files: list(), sub: map() }
+}
+
+def count(d: &Dir) -> i64 {
+    var n = len(d.files);
+    for k in map_keys(d.sub) {
+        if let some(s) = map_get(d.sub, k) {
+            n = n + count(s)
+        }
+    };
+    return n
+}
+
+def main() -> i64 {
+    var root = dir()
+    push(root.files, "a")
+    var etc = dir()
+    push(etc.files, "b");
+    push(etc.files, "c")
+    map_set(root.sub, "etc", etc)
+    println(count(&root))
+    0
+}
+--- prints
+3
+
+=== trait object
+--- main.iris
+trait Shape {
+    def area(self: &Self) -> i64
+}
+
+record Group { items: list<dyn Shape>, inner: list<Group> }
+record Sq { s: i64 }
+
+impl Shape for Sq {
+    def area(self: &Sq) -> i64 {
+        return self.s * self.s
+    }
+}
+
+impl Shape for Group {
+    def area(self: &Group) -> i64 {
+        var t = 0;
+        for i in self.items {
+            t = t + i.area()
+        };
+        for g in self.inner {
+            t = t + g.area()
+        };
+        return t
+    }
+}
+
+def main() -> i64 {
+    val g = Group { items: list(), inner: list() }
+    push(g.items, Sq { s: 2 });
+    push(g.items, Group { items: [Sq { s: 3 }], inner: list() })
+    val top = Group { items: [Sq { s: 1 }], inner: list(g) }
+    println(top.area());
+    val d: dyn Shape = top;
+    println(d.area())
+    0
+}
+--- prints
+14
+14
+
+=== `1`
+--- main.iris
+record A { n: i64, a: A }
+
+def main() -> i64 {
+    println(1);
+    0
+}
+--- refused
+E0131 at 1:8: record `A` holds another `A` in every value, so none can be made
+
+=== `1` (2)
+--- main.iris
+record W[T] { v: T }
+record A { n: i64, b: (i64, B) }
+record B { w: W<A> }
+
+def main() -> i64 {
+    println(1);
+    0
+}
+--- refused
+E0131 at 2:8: record `A` holds another `A` in every value, so none can be made
+
+=== `n.v`
+--- main.iris
+record N[T] { v: T, kids: list<N<list<T>>> }
+
+def main() -> i64 {
+    val n: N<i64> = N { v: 1, kids: list() };
+    println(n.v);
+    0
+}
+--- refused
+E0131 at 1:8: record `N` contains itself with other type arguments each time, which takes endlessly many types
+
+=== `f(Item { name: "y", on: |i: Item| "none" })`
+--- main.iris
+record Item { name: str, on: |Item| -> str }
+
+def main() -> i64 {
+    val i = Item { name: "x", on: |i: Item| i.name + "!" };
+    val f = i.on;
+    println(f(Item { name: "y", on: |i: Item| "none" }));
+    0
+}
+--- prints
+y!
+
+=== `e == c`
+--- main.iris
+choice Ex { Num(i64), Bin(Op), Many(list<Op>) }
+
+record Op {
+    l: Ex,
+    r: Ex,
+    notes: list<Op>,
+}
+
+def ev(e: &Ex) -> i64 {
+    return when e {
+        Ex.Num(n) => n,
+        Ex.Bin(o) => ev(&o.l) * ev(&o.r),
+        Ex.Many(os) => {
+            var s = 0;
+            for o in os {
+                s = s + ev(&o.l)
+            };
+            s
+        }
+    }
+}
+
+def main() -> i64 {
+    val e = Ex.Bin(
+        Op {
+            l: Ex.Num(3),
+            r: Ex.Many(
+                list(
+                    Op { l: Ex.Num(4), r: Ex.Num(0), notes: list() },
+                    Op { l: Ex.Num(5), r: Ex.Num(0), notes: list() },
+                ),
+            ),
+            notes: list(),
+        },
+    );
+    println(ev(&e));
+    val c = e.clone();
+    println(ev(&c));
+    println(e == c);
+    0
+}
+--- prints
+27
+27
+true
+
+=== `f(&Node { v: 6, kids: list(mk(1)) })`
+--- main.iris
+record Node { v: i64, kids: list<Node> }
+
+def f(n: &Node) -> str {
+    return when n {
+        Node { v: 0, kids: [] } => "zero leaf",
+        Node { v, kids: [Node { v: 9 }, ..] } => f"nine first {v}",
+        Node { v } => f"other {v}"
+    }
+}
+
+def mk(v: i64) -> Node {
+    return Node { v: v, kids: list() }
+}
+
+def main() -> i64 {
+    println(f(&mk(0)));
+    println(f(&Node { v: 5, kids: list(mk(9)) }));
+    println(f(&Node { v: 6, kids: list(mk(1)) }));
+    0
+}
+--- prints
+zero leaf
+nine first 5
+other 6
+
+=== program state
+--- main.iris
+record Node { v: i64, kids: list<Node> }
+var root: Node = Node { v: 1, kids: list() }
+def add(v: i64) { push(root.kids, Node { v: v, kids: list() }) }
+
+def main() -> i64 {
+    add(2);
+    add(3);
+    println(len(root.kids));
+    println(root.kids[1].v);
+    0
+}
+--- prints
+2
+3
+
+=== channel
+--- main.iris
+record Msg { v: i64, reply: option<chan<Msg>> }
+
+def main() -> i64 {
+    val c: chan<Msg> = channel();
+    val back: chan<Msg> = channel();
+    spawn {
+        val m = recv(c);
+        if let some(r) = m.reply { send(r, Msg { v: m.v * 2, reply: none }) }
+    };
+    send(c, Msg { v: 21, reply: some(back) });
+    println(recv(back).v);
+    0
+}
+--- prints
+42
+
+=== `math.twice(6)`
+--- main.iris
+mod math {
+    pub def twice(x: i64) -> i64 {
+        return x * 2
+    }
+}
+
+bring math
+
+def main() -> i64 {
+    println(math.twice(6));
+    0
+}
+--- prints
+12
+
+=== `q.n`
+--- main.iris
+mod geo {
+    pub def twice(x: i64) -> i64 {
+        return x * 2
+    }
+
+    pub const K: i64 = 5
+    pub record Q { n: i64 }
+}
+
+bring geo
+
+def main() -> i64 {
+    println(geo.twice(6));
+    println(twice(1));
+    println(geo.K);
+    val q = Q { n: 1 };
+    println(q.n);
+    0
+}
+--- prints
+12
+2
+5
+1
+
+=== `geo.twice(6)`
+--- main.iris
+mod geo {
+    pub def twice(x: i64) -> i64 {
+        return x * 2
+    }
+}
+
+def main() -> i64 {
+    println(geo.twice(6));
+    0
+}
+--- prints
+12
+
+=== `t.v`
+--- main.iris
+record Node[T] { v: T, kids: list<Node<T>> }
+
+def main() -> i64 {
+    val t = Node { v: "a", kids: list() };
+    println(t.v);
+    0
+}
+--- prints
+a
+
+=== `1` (3)
+--- main.iris
+def main() -> i64 {
+    println(1);
+    0
+}
+--- prints
+1
+
+=== `t.kids[0].v`
+--- main.iris
+record Node { v: str, kids: list<Node> }
+
+def main() -> i64 {
+    val t = Node { v: "a", kids: list(Node { v: "b", kids: list() }) };
+    println(t.kids[0].v);
+    0
+}
+--- prints
+b
+
+=== `if let some(n) = t.next { println(n.v) }`
+--- main.iris
+record Link[T] { v: T, next: option<Link<T>> }
+
+def main() -> i64 {
+    val t = Link { v: 1, next: some(Link { v: 2, next: none }) };
+    println(t.v);
+    if let some(n) = t.next { println(n.v) };
+    0
+}
+--- prints
+1
+2
+
+=== `sum(&Tree.Fork(list(Tree.Leaf(1), Tree.Leaf(5))))`
+--- main.iris
+choice Tree { Leaf(i64), Fork(list<Tree>) }
+
+def sum(t: &Tree) -> i64 {
+    return when t {
+        Tree.Leaf(n) => n,
+        Tree.Fork(ks) => {
+            var s = 0;
+            for k in ks {
+                s = s + sum(k)
+            };
+            s
+        }
+    }
+}
+
+def main() -> i64 {
+    println(sum(&Tree.Fork(list(Tree.Leaf(1), Tree.Leaf(5)))));
+    0
+}
+--- prints
+6
+
+=== `a.bs[0].n`
+--- main.iris
+record A { n: i64, bs: list<B> }
+record B { n: i64, a: option<A> }
+
+def main() -> i64 {
+    val a = A { n: 1, bs: list(B { n: 2, a: none }) };
+    println(a.bs[0].n);
+    0
+}
+--- prints
+2
+
+=== `ev(&Ex.Add(Bin { l: Ex.Num(3), r: Ex.Num(4) }))`
+--- main.iris
+choice Ex { Num(i64), Add(Bin) }
+record Bin { l: Ex, r: Ex }
+
+def ev(e: &Ex) -> i64 {
+    return when e {
+        Ex.Num(n) => n,
+        Ex.Add(b) => ev(&b.l) + ev(&b.r)
+    }
+}
+
+def main() -> i64 {
+    println(ev(&Ex.Add(Bin { l: Ex.Num(3), r: Ex.Num(4) })));
+    0
+}
+--- prints
+7
+
+=== `geo.f(6)`
+--- main.iris
+mod geo {
+    defmacro dbl(x) => x * 2
+
+    pub def f(x: i64) -> i64 {
+        return dbl!(x) + 1
+    }
+}
+
+def main() -> i64 {
+    println(geo.f(6));
+    0
+}
+--- prints
+13

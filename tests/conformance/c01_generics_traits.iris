@@ -4,8 +4,8 @@
 // function, and again as an extension method. Each of those works alone in the
 // existing corpus; none of them is exercised together.
 
-record Meters { v: f64 }
-record Feet { v: f64 }
+copy record Meters { v: f64 }
+copy record Feet { v: f64 }
 
 trait ToMetres {
     def to_metres(self: Self) -> f64
@@ -25,7 +25,7 @@ def total_metres[T where T: ToMetres](a: T, b: T) -> f64 {
 }
 
 // A plain module-level fn whose first param is a record: extension-method form.
-def doubled(m: Meters) -> Meters { Meters { v: m.v * 2.0 } }
+def doubled(m: &Meters) -> Meters { Meters { v: m.v * 2.0 } }
 
 def main() -> i64 {
     val a = Meters { v: 10.0 }

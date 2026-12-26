@@ -1,6 +1,6 @@
 pub type Tensor = (list<f64>, list<i64>)
 
-pub def tensor_shape_clone(shape: list<i64>) -> list<i64> {
+pub def tensor_shape_clone(shape: &list<i64>) -> list<i64> {
     val n = list_len(shape)
     val out: list<i64> = list()
     var i = 0
@@ -11,7 +11,7 @@ pub def tensor_shape_clone(shape: list<i64>) -> list<i64> {
     out
 }
 
-pub def tensor_numel(shape: list<i64>) -> i64 {
+pub def tensor_numel(shape: &list<i64>) -> i64 {
     val n = list_len(shape)
     if n == 0 {
         0
@@ -26,7 +26,7 @@ pub def tensor_numel(shape: list<i64>) -> i64 {
     }
 }
 
-pub def tensor_full(shape: list<i64>, fill: f64) -> Tensor {
+pub def tensor_full(shape: &list<i64>, fill: f64) -> Tensor {
     val out: list<f64> = list()
     val total = tensor_numel(shape)
     var i = 0
@@ -37,30 +37,42 @@ pub def tensor_full(shape: list<i64>, fill: f64) -> Tensor {
     (out, tensor_shape_clone(shape))
 }
 
-pub def tensor_zeros(shape: list<i64>) -> Tensor {
+pub def tensor_zeros(shape: &list<i64>) -> Tensor {
     tensor_full(shape, 0.0)
 }
 
-pub def tensor_from_data(data: list<f64>, shape: list<i64>) -> Tensor {
+pub def tensor_from_data(data: list<f64>, shape: &list<i64>) -> Tensor {
     (data, tensor_shape_clone(shape))
 }
 
-pub def tensor_offset(shape: list<i64>, indices: list<i64>) -> i64 {
+// The place of an element in the data, or -1 when the tensor has no such
+// element: `tensor_get` and `tensor_set` then stop with E0403.
+pub def tensor_offset(shape: &list<i64>, indices: &list<i64>) -> i64 {
     val rank = list_len(shape)
+    if list_len(indices) != rank { return -1 }
     var flat = 0
     var i = 0
     while i < rank {
-        flat = flat * list_get(shape, i) + list_get(indices, i)
+        val at = list_get(indices, i)
+        if at < 0 || at >= list_get(shape, i) { return -1 }
+        flat = flat * list_get(shape, i) + at
         i = i + 1
     }
     flat
 }
 
-pub def tensor_get(t: Tensor, indices: list<i64>) -> f64 {
+// How many elements an operation on two tensors goes through: the larger
+// count, so that tensors of different sizes stop with E0403.
+def tensor_pairs(a: &Tensor, b: &Tensor) -> i64 {
+    val (m, n) = (list_len(a.0), list_len(b.0))
+    if m > n { m } else { n }
+}
+
+pub def tensor_get(t: &Tensor, indices: &list<i64>) -> f64 {
     list_get(t.0, tensor_offset(t.1, indices))
 }
 
-pub def tensor_set(t: Tensor, indices: list<i64>, value: f64) -> i64 {
+pub def tensor_set(t: Tensor, indices: &list<i64>, value: f64) -> i64 {
     list_set(t.0, tensor_offset(t.1, indices), value)
 }
 
@@ -72,8 +84,8 @@ pub def tensor_shape(t: Tensor) -> list<i64> {
     t.1
 }
 
-pub def tensor_add(a: Tensor, b: Tensor) -> Tensor {
-    val total = list_len(a.0)
+pub def tensor_add(a: &Tensor, b: &Tensor) -> Tensor {
+    val total = tensor_pairs(a, b)
     val out: list<f64> = list()
     var i = 0
     while i < total {
@@ -83,7 +95,7 @@ pub def tensor_add(a: Tensor, b: Tensor) -> Tensor {
     (out, tensor_shape_clone(a.1))
 }
 
-pub def tensor_relu(t: Tensor) -> Tensor {
+pub def tensor_relu(t: &Tensor) -> Tensor {
     val total = list_len(t.0)
     val out: list<f64> = list()
     var i = 0
@@ -95,7 +107,7 @@ pub def tensor_relu(t: Tensor) -> Tensor {
     (out, tensor_shape_clone(t.1))
 }
 
-pub def tensor_sigmoid(t: Tensor) -> Tensor {
+pub def tensor_sigmoid(t: &Tensor) -> Tensor {
     val total = list_len(t.0)
     val out: list<f64> = list()
     var i = 0
@@ -107,7 +119,7 @@ pub def tensor_sigmoid(t: Tensor) -> Tensor {
     (out, tensor_shape_clone(t.1))
 }
 
-pub def tensor_matmul2(a: Tensor, b: Tensor, m: i64, k: i64, n: i64) -> Tensor {
+pub def tensor_matmul2(a: &Tensor, b: &Tensor, m: i64, k: i64, n: i64) -> Tensor {
     val out_shape: list<i64> = list()
     val _ = list_push(out_shape, m)
     val _ = list_push(out_shape, n)
@@ -136,8 +148,8 @@ pub def tensor_matmul2(a: Tensor, b: Tensor, m: i64, k: i64, n: i64) -> Tensor {
 
 // ── Elementwise ops ──────────────────────────────────────────────────────────
 
-pub def tensor_sub(a: Tensor, b: Tensor) -> Tensor {
-    val total = list_len(a.0)
+pub def tensor_sub(a: &Tensor, b: &Tensor) -> Tensor {
+    val total = tensor_pairs(a, b)
     val out: list<f64> = list()
     var i = 0
     while i < total {
@@ -147,8 +159,8 @@ pub def tensor_sub(a: Tensor, b: Tensor) -> Tensor {
     (out, tensor_shape_clone(a.1))
 }
 
-pub def tensor_mul(a: Tensor, b: Tensor) -> Tensor {
-    val total = list_len(a.0)
+pub def tensor_mul(a: &Tensor, b: &Tensor) -> Tensor {
+    val total = tensor_pairs(a, b)
     val out: list<f64> = list()
     var i = 0
     while i < total {
@@ -158,8 +170,8 @@ pub def tensor_mul(a: Tensor, b: Tensor) -> Tensor {
     (out, tensor_shape_clone(a.1))
 }
 
-pub def tensor_div(a: Tensor, b: Tensor) -> Tensor {
-    val total = list_len(a.0)
+pub def tensor_div(a: &Tensor, b: &Tensor) -> Tensor {
+    val total = tensor_pairs(a, b)
     val out: list<f64> = list()
     var i = 0
     while i < total {
@@ -169,7 +181,7 @@ pub def tensor_div(a: Tensor, b: Tensor) -> Tensor {
     (out, tensor_shape_clone(a.1))
 }
 
-pub def tensor_scale(t: Tensor, s: f64) -> Tensor {
+pub def tensor_scale(t: &Tensor, s: f64) -> Tensor {
     val total = list_len(t.0)
     val out: list<f64> = list()
     var i = 0
@@ -180,24 +192,28 @@ pub def tensor_scale(t: Tensor, s: f64) -> Tensor {
     (out, tensor_shape_clone(t.1))
 }
 
-pub def tensor_neg(t: Tensor) -> Tensor {
+pub def tensor_neg(t: &Tensor) -> Tensor {
     tensor_scale(t, -1.0)
 }
 
-pub def tensor_tanh(t: Tensor) -> Tensor {
+pub def tensor_tanh(t: &Tensor) -> Tensor {
     val total = list_len(t.0)
     val out: list<f64> = list()
     var i = 0
     while i < total {
         val x = list_get(t.0, i)
-        val e2 = exp(x + x)
-        val _ = list_push(out, (e2 - 1.0) / (e2 + 1.0))
+        // Past 20 the answer is 1 to the last digit, and exp soon is infinite.
+        val y = if x > 20.0 { 1.0 } else if x < -20.0 { -1.0 } else {
+            val e2 = exp(x + x)
+            (e2 - 1.0) / (e2 + 1.0)
+        }
+        val _ = list_push(out, y)
         i = i + 1
     }
     (out, tensor_shape_clone(t.1))
 }
 
-pub def tensor_exp(t: Tensor) -> Tensor {
+pub def tensor_exp(t: &Tensor) -> Tensor {
     val total = list_len(t.0)
     val out: list<f64> = list()
     var i = 0
@@ -208,7 +224,7 @@ pub def tensor_exp(t: Tensor) -> Tensor {
     (out, tensor_shape_clone(t.1))
 }
 
-pub def tensor_log(t: Tensor) -> Tensor {
+pub def tensor_log(t: &Tensor) -> Tensor {
     val total = list_len(t.0)
     val out: list<f64> = list()
     var i = 0
@@ -221,7 +237,7 @@ pub def tensor_log(t: Tensor) -> Tensor {
 
 // ── Reductions ───────────────────────────────────────────────────────────────
 
-pub def tensor_sum(t: Tensor) -> f64 {
+pub def tensor_sum(t: &Tensor) -> f64 {
     val total = list_len(t.0)
     var acc = 0.0
     var i = 0
@@ -232,12 +248,12 @@ pub def tensor_sum(t: Tensor) -> f64 {
     acc
 }
 
-pub def tensor_mean(t: Tensor) -> f64 {
+pub def tensor_mean(t: &Tensor) -> f64 {
     val total = list_len(t.0)
     if total == 0 { 0.0 } else { tensor_sum(t) / (total to f64) }
 }
 
-pub def tensor_max_val(t: Tensor) -> f64 {
+pub def tensor_max_val(t: &Tensor) -> f64 {
     val total = list_len(t.0)
     if total == 0 {
         0.0
@@ -253,7 +269,7 @@ pub def tensor_max_val(t: Tensor) -> f64 {
     }
 }
 
-pub def tensor_min_val(t: Tensor) -> f64 {
+pub def tensor_min_val(t: &Tensor) -> f64 {
     val total = list_len(t.0)
     if total == 0 {
         0.0
@@ -271,10 +287,9 @@ pub def tensor_min_val(t: Tensor) -> f64 {
 
 // ── Softmax (numerically stable) ─────────────────────────────────────────────
 
-pub def tensor_softmax(t: Tensor) -> Tensor {
+pub def tensor_softmax(t: &Tensor) -> Tensor {
     val m = tensor_max_val(t)
-    val shifted = tensor_scale(t, 1.0)  // copy
-    val total = list_len(shifted.0)
+    val total = list_len(t.0)
     val exps: list<f64> = list()
     var i = 0
     var sum_exp = 0.0
@@ -295,7 +310,7 @@ pub def tensor_softmax(t: Tensor) -> Tensor {
 
 // ── Layer normalisation ───────────────────────────────────────────────────────
 
-pub def tensor_layer_norm(t: Tensor, eps: f64) -> Tensor {
+pub def tensor_layer_norm(t: &Tensor, eps: f64) -> Tensor {
     val mean = tensor_mean(t)
     val total = list_len(t.0)
     var var_acc = 0.0
@@ -318,8 +333,8 @@ pub def tensor_layer_norm(t: Tensor, eps: f64) -> Tensor {
 // ── Loss functions ────────────────────────────────────────────────────────────
 
 // Mean squared error between predictions and targets.
-pub def tensor_mse(pred: Tensor, target: Tensor) -> f64 {
-    val total = list_len(pred.0)
+pub def tensor_mse(pred: &Tensor, target: &Tensor) -> f64 {
+    val total = tensor_pairs(pred, target)
     if total == 0 { 0.0 } else {
         var acc = 0.0
         var i = 0
@@ -332,9 +347,10 @@ pub def tensor_mse(pred: Tensor, target: Tensor) -> f64 {
     }
 }
 
-// Cross-entropy loss: -sum(target * log(pred + eps)).
-pub def tensor_cross_entropy(pred: Tensor, target: Tensor) -> f64 {
-    val total = list_len(pred.0)
+// Cross-entropy loss: -sum(target * log(pred + eps)) / N, N the number of
+// elements.
+pub def tensor_cross_entropy(pred: &Tensor, target: &Tensor) -> f64 {
+    val total = tensor_pairs(pred, target)
     if total == 0 { 0.0 } else {
         var acc = 0.0
         var i = 0
@@ -349,8 +365,8 @@ pub def tensor_cross_entropy(pred: Tensor, target: Tensor) -> f64 {
 }
 
 // MSE gradient: 2*(pred - target) / N.
-pub def tensor_mse_grad(pred: Tensor, target: Tensor) -> Tensor {
-    val total = list_len(pred.0)
+pub def tensor_mse_grad(pred: &Tensor, target: &Tensor) -> Tensor {
+    val total = tensor_pairs(pred, target)
     val out: list<f64> = list()
     var i = 0
     while i < total {
@@ -364,8 +380,8 @@ pub def tensor_mse_grad(pred: Tensor, target: Tensor) -> Tensor {
 // ── Gradient descent step ─────────────────────────────────────────────────────
 
 // params = params - lr * grad
-pub def tensor_sgd_step(params: Tensor, grad: Tensor, lr: f64) -> Tensor {
-    val total = list_len(params.0)
+pub def tensor_sgd_step(params: &Tensor, grad: &Tensor, lr: f64) -> Tensor {
+    val total = tensor_pairs(params, grad)
     val out: list<f64> = list()
     var i = 0
     while i < total {
@@ -377,25 +393,29 @@ pub def tensor_sgd_step(params: Tensor, grad: Tensor, lr: f64) -> Tensor {
 
 // ── Attention (scaled dot-product) ───────────────────────────────────────────
 
-// Computes Softmax(Q * K^T / sqrt(d_k)) * V
-// q, k, v are 1-D tensors of length d_k (single-head, single-token).
-pub def tensor_attention(q: Tensor, k: Tensor, v: Tensor) -> Tensor {
+// Computes Softmax(Q * K^T / sqrt(d_k)) * V for one query of length d_k. `k`
+// and `v` hold a row of length d_k for each token; the weights of the tokens
+// add up to 1, so with a single token the answer is `v`.
+pub def tensor_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Tensor {
     val d_k = list_len(q.0)
+    val tokens = if d_k == 0 { 0 } else { tensor_pairs(k, v) / d_k }
     val scale = 1.0 / sqrt(d_k to f64)
-    // dot(q, k)
-    var score = 0.0
-    var i = 0
-    while i < d_k {
-        score = score + list_get(q.0, i) * list_get(k.0, i)
-        i = i + 1
+    val scores: list<f64> = list()
+    for token in 0 .. tokens {
+        var score = 0.0
+        for i in 0 .. d_k {
+            score = score + list_get(q.0, i) * list_get(k.0, token * d_k + i)
+        }
+        list_push(scores, score * scale)
     }
-    val attn = exp(score * scale)
-    // weight * v (scalar weight since single head/token)
+    val weights = tensor_softmax((scores, [tokens]))
     val out: list<f64> = list()
-    i = 0
-    while i < d_k {
-        val _ = list_push(out, attn * list_get(v.0, i))
-        i = i + 1
+    for i in 0 .. d_k {
+        var acc = 0.0
+        for token in 0 .. tokens {
+            acc = acc + list_get(weights.0, token) * list_get(v.0, token * d_k + i)
+        }
+        list_push(out, acc)
     }
     (out, tensor_shape_clone(q.1))
 }
@@ -403,7 +423,7 @@ pub def tensor_attention(q: Tensor, k: Tensor, v: Tensor) -> Tensor {
 // ── Linear layer forward pass ─────────────────────────────────────────────────
 
 // y = x @ W^T + b  where x: [in_dim], W: [out_dim, in_dim], b: [out_dim]
-pub def linear_forward(x: Tensor, w: Tensor, b: Tensor, in_dim: i64, out_dim: i64) -> Tensor {
+pub def linear_forward(x: &Tensor, w: &Tensor, b: &Tensor, in_dim: i64, out_dim: i64) -> Tensor {
     val out: list<f64> = list()
     var row = 0
     while row < out_dim {
@@ -421,7 +441,7 @@ pub def linear_forward(x: Tensor, w: Tensor, b: Tensor, in_dim: i64, out_dim: i6
     (out, shape)
 }
 
-pub def tensor_batch_matmul(a: Tensor, b: Tensor, batch: i64, m: i64, k: i64, n: i64) -> Tensor {
+pub def tensor_batch_matmul(a: &Tensor, b: &Tensor, batch: i64, m: i64, k: i64, n: i64) -> Tensor {
     val out_shape: list<i64> = list()
     val _ = list_push(out_shape, batch)
     val _ = list_push(out_shape, m)
@@ -478,25 +498,369 @@ pub def tensor_pool_destroy() -> i64 {
 
 pub type DiffTensor = tensor<f32, [N]>
 
-pub def tensor_ad_from_data(data: list<f64>, shape: list<i64>) -> DiffTensor effect alloc {
+pub def tensor_ad_from_data(data: &list<f64>, shape: &list<i64>) -> DiffTensor effect alloc {
     dtensor(data, shape)
 }
 
-pub def tensor_ad_parameter(value: DiffTensor) -> DiffTensor effect alloc {
+pub def tensor_ad_parameter(value: &DiffTensor) -> DiffTensor effect alloc {
     dtensor_tape(value)
 }
 
-pub def tensor_ad_add(a: DiffTensor, b: DiffTensor) -> DiffTensor effect alloc { dtensor_add(a, b) }
-pub def tensor_ad_sub(a: DiffTensor, b: DiffTensor) -> DiffTensor effect alloc { dtensor_sub(a, b) }
-pub def tensor_ad_mul(a: DiffTensor, b: DiffTensor) -> DiffTensor effect alloc { dtensor_mul(a, b) }
-pub def tensor_ad_div(a: DiffTensor, b: DiffTensor) -> DiffTensor effect alloc { dtensor_div(a, b) }
-pub def tensor_ad_matmul(a: DiffTensor, b: DiffTensor) -> DiffTensor effect alloc { dtensor_matmul(a, b) }
-pub def tensor_ad_relu(x: DiffTensor) -> DiffTensor effect alloc { dtensor_relu(x) }
-pub def tensor_ad_sigmoid(x: DiffTensor) -> DiffTensor effect alloc { dtensor_sigmoid(x) }
-pub def tensor_ad_tanh(x: DiffTensor) -> DiffTensor effect alloc { dtensor_tanh(x) }
-pub def tensor_ad_sum(x: DiffTensor) -> DiffTensor effect alloc { dtensor_sum(x) }
+pub def tensor_ad_add(a: &DiffTensor, b: &DiffTensor) -> DiffTensor effect alloc { dtensor_add(a, b) }
+pub def tensor_ad_sub(a: &DiffTensor, b: &DiffTensor) -> DiffTensor effect alloc { dtensor_sub(a, b) }
+pub def tensor_ad_mul(a: &DiffTensor, b: &DiffTensor) -> DiffTensor effect alloc { dtensor_mul(a, b) }
+pub def tensor_ad_div(a: &DiffTensor, b: &DiffTensor) -> DiffTensor effect alloc { dtensor_div(a, b) }
+pub def tensor_ad_matmul(a: &DiffTensor, b: &DiffTensor) -> DiffTensor effect alloc { dtensor_matmul(a, b) }
+pub def tensor_ad_relu(x: &DiffTensor) -> DiffTensor effect alloc { dtensor_relu(x) }
+pub def tensor_ad_sigmoid(x: &DiffTensor) -> DiffTensor effect alloc { dtensor_sigmoid(x) }
+pub def tensor_ad_tanh(x: &DiffTensor) -> DiffTensor effect alloc { dtensor_tanh(x) }
+pub def tensor_ad_sum(x: &DiffTensor) -> DiffTensor effect alloc { dtensor_sum(x) }
 
-pub def tensor_ad_backward(loss: DiffTensor) -> i64 effect alloc { dtensor_backward(loss) }
-pub def tensor_ad_grad(parameter: DiffTensor) -> DiffTensor effect alloc { dtensor_grad(parameter) }
-pub def tensor_ad_item(value: DiffTensor) -> f64 { dtensor_item(value) }
-pub def tensor_ad_data(value: DiffTensor) -> list<f64> effect alloc { dtensor_to_list(value) }
+pub def tensor_ad_backward(loss: &DiffTensor) -> i64 effect alloc { dtensor_backward(loss) }
+pub def tensor_ad_grad(parameter: &DiffTensor) -> DiffTensor effect alloc { dtensor_grad(parameter) }
+pub def tensor_ad_item(value: &DiffTensor) -> f64 { dtensor_item(value) }
+pub def tensor_ad_data(value: &DiffTensor) -> list<f64> effect alloc { dtensor_to_list(value) }
+
+// ---------------------------------------------------------------------------
+// Shapes that stretch, single axes, matrix products, attention, convolution
+// ---------------------------------------------------------------------------
+
+// Counts an axis from the end when it is negative: -1 is the last one.
+def axis_of(t: &Tensor, axis: i64) -> i64 effect throw {
+    val rank = list_len(t.1)
+    val at = if axis < 0 { axis + rank } else { axis }
+    assert(at >= 0 && at < rank, "the tensor has no axis " + to_str(axis))
+    at
+}
+
+// How many elements lie before, along and after an axis.
+def around(shape: &list<i64>, axis: i64) -> (i64, i64, i64) {
+    var before = 1
+    var after = 1
+    for i in 0..list_len(shape) {
+        if i < axis { before = before * list_get(shape, i) }
+        if i > axis { after = after * list_get(shape, i) }
+    }
+    (before, list_get(shape, axis), after)
+}
+
+/// The shape two tensors have together: sizes are compared from the last axis,
+/// and a size of 1, or a missing axis, stretches to the other's size.
+pub def tensor_broadcast_shape(a: &list<i64>, b: &list<i64>) -> list<i64> effect alloc, throw {
+    val rank = max(list_len(a), list_len(b))
+    val out: list<i64> = list()
+    for i in 0..rank {
+        val at_a = i - (rank - list_len(a))
+        val at_b = i - (rank - list_len(b))
+        val m = if at_a < 0 { 1 } else { list_get(a, at_a) }
+        val n = if at_b < 0 { 1 } else { list_get(b, at_b) }
+        assert(m == n || m == 1 || n == 1, "shapes " + to_str(a) + " and " + to_str(b) + " do not fit together")
+        list_push(out, if m == 1 { n } else { m });
+    }
+    out
+}
+
+// The step in the data for each axis of `shape`: 0 where `own` is stretched.
+def stretched_steps(own: &list<i64>, shape: &list<i64>) -> list<i64> effect alloc {
+    val rank = list_len(shape)
+    val out: list<i64> = list()
+    for _ in 0..rank { list_push(out, 0); }
+    var step = 1
+    for back in 0..list_len(own) {
+        val at = list_len(own) - 1 - back
+        val size = list_get(own, at)
+        if size != 1 { list_set(out, rank - 1 - back, step); }
+        step = step * size
+    }
+    out
+}
+
+/// Combines two tensors element by element after stretching them to their
+/// common shape: `tensor_zip(a, b, |x: f64, y: f64| x + y)`.
+pub def tensor_zip(a: &Tensor, b: &Tensor, f: |f64, f64| -> f64) -> Tensor effect alloc, throw {
+    val shape = tensor_broadcast_shape(a.1, b.1)
+    val rank = list_len(shape)
+    val step_a = stretched_steps(a.1, shape)
+    val step_b = stretched_steps(b.1, shape)
+    val at: list<i64> = list()
+    for _ in 0..rank { list_push(at, 0); }
+    val out: list<f64> = list()
+    var i = 0
+    var j = 0
+    for _ in 0..tensor_numel(shape) {
+        list_push(out, f(list_get(a.0, i), list_get(b.0, j)));
+        var d = rank - 1
+        while d >= 0 {
+            list_set(at, d, list_get(at, d) + 1);
+            i = i + list_get(step_a, d)
+            j = j + list_get(step_b, d)
+            if list_get(at, d) < list_get(shape, d) { break }
+            i = i - list_get(step_a, d) * list_get(shape, d)
+            j = j - list_get(step_b, d) * list_get(shape, d)
+            list_set(at, d, 0);
+            d = d - 1
+        }
+    }
+    (out, shape)
+}
+
+/// Applies a function to every element.
+pub def tensor_map(t: &Tensor, f: |f64| -> f64) -> Tensor effect alloc, throw {
+    val out: list<f64> = list()
+    for x in t.0 { list_push(out, f(x)); }
+    (out, tensor_shape_clone(t.1))
+}
+
+/// The same elements in another shape. One size may be -1: it is worked out.
+pub def tensor_reshape(t: &Tensor, shape: &list<i64>) -> Tensor effect alloc, throw {
+    var known = 1
+    var open = -1
+    for i in 0..list_len(shape) {
+        val n = list_get(shape, i)
+        if n == -1 {
+            assert(open == -1, "only one size may be -1")
+            open = i
+        } else { known = known * n }
+    }
+    val total = list_len(t.0)
+    val out = tensor_shape_clone(shape)
+    if open >= 0 {
+        assert(known > 0 && total % known == 0, to_str(total) + " elements do not fit the shape " + to_str(shape))
+        list_set(out, open, total / known);
+    }
+    assert(tensor_numel(out) == total, to_str(total) + " elements do not fit the shape " + to_str(shape))
+    (t.0.clone(), out)
+}
+
+/// Reorders the axes: `tensor_permute(t, list(1, 0))` transposes a matrix.
+pub def tensor_permute(t: &Tensor, axes: &list<i64>) -> Tensor effect alloc, throw {
+    val rank = list_len(t.1)
+    assert(list_len(axes) == rank, "name every axis once")
+    val used: list<bool> = list()
+    for _ in 0..rank { list_push(used, false); }
+    val own = stretched_steps(t.1, t.1)
+    val shape: list<i64> = list()
+    val steps: list<i64> = list()
+    for a in axes {
+        val at_axis = axis_of(t, a)
+        assert(!list_get(used, at_axis), "name every axis once")
+        list_set(used, at_axis, true);
+        list_push(shape, list_get(t.1, at_axis));
+        list_push(steps, list_get(own, at_axis));
+    }
+    val at: list<i64> = list()
+    for _ in 0..rank { list_push(at, 0); }
+    val out: list<f64> = list()
+    var i = 0
+    for _ in 0..list_len(t.0) {
+        list_push(out, list_get(t.0, i));
+        var d = rank - 1
+        while d >= 0 {
+            list_set(at, d, list_get(at, d) + 1);
+            i = i + list_get(steps, d)
+            if list_get(at, d) < list_get(shape, d) { break }
+            i = i - list_get(steps, d) * list_get(shape, d)
+            list_set(at, d, 0);
+            d = d - 1
+        }
+    }
+    (out, shape)
+}
+
+// The shape without one axis, or with size 1 there. A tensor has at least one axis.
+def reduced_shape(shape: &list<i64>, axis: i64, keep: bool) -> list<i64> effect alloc {
+    val out: list<i64> = list()
+    for i in 0..list_len(shape) {
+        if i != axis { list_push(out, list_get(shape, i)); } else if keep || list_len(shape) == 1 { list_push(out, 1); }
+    }
+    out
+}
+
+/// The sum along one axis (-1: the last). `keep` leaves the axis with size 1,
+/// so that the result still fits the original.
+pub def tensor_sum_axis(t: &Tensor, axis: i64, keep: bool) -> Tensor effect alloc, throw {
+    val a = axis_of(t, axis)
+    val (before, along, after) = around(t.1, a)
+    val out: list<f64> = list()
+    for i in 0..before {
+        for k in 0..after {
+            var sum = 0.0
+            for j in 0..along { sum = sum + list_get(t.0, (i * along + j) * after + k) }
+            list_push(out, sum);
+        }
+    }
+    (out, reduced_shape(t.1, a, keep))
+}
+
+/// The mean along one axis.
+pub def tensor_mean_axis(t: &Tensor, axis: i64, keep: bool) -> Tensor effect alloc, throw {
+    val along = list_get(t.1, axis_of(t, axis))
+    assert(along > 0, "an axis without elements has no mean")
+    tensor_scale(tensor_sum_axis(t, axis, keep), 1.0 / to_f64(along))
+}
+
+/// The place of the largest element along one axis; the first one of equals.
+pub def tensor_argmax_axis(t: &Tensor, axis: i64) -> list<i64> effect alloc, throw {
+    val a = axis_of(t, axis)
+    val (before, along, after) = around(t.1, a)
+    assert(along > 0, "an axis without elements has no largest one")
+    val out: list<i64> = list()
+    for i in 0..before {
+        for k in 0..after {
+            var best = 0
+            for j in 1..along {
+                if list_get(t.0, (i * along + j) * after + k) > list_get(t.0, (i * along + best) * after + k) { best = j }
+            }
+            list_push(out, best);
+        }
+    }
+    out
+}
+
+/// The largest element along one axis.
+pub def tensor_max_axis(t: &Tensor, axis: i64, keep: bool) -> Tensor effect alloc, throw {
+    val a = axis_of(t, axis)
+    val (before, along, after) = around(t.1, a)
+    val places = tensor_argmax_axis(t, axis)
+    val out: list<f64> = list()
+    for i in 0..before {
+        for k in 0..after { list_push(out, list_get(t.0, (i * along + list_get(places, i * after + k)) * after + k)); }
+    }
+    (out, reduced_shape(t.1, a, keep))
+}
+
+/// Softmax along one axis: every row along it adds up to 1.
+pub def tensor_softmax_axis(t: &Tensor, axis: i64) -> Tensor effect alloc, throw {
+    val top = tensor_max_axis(t, axis, true)
+    val e = tensor_zip(t, top, |x: f64, m: f64| exp(x - m))
+    val sums = tensor_sum_axis(e, axis, true)
+    tensor_zip(e, sums, |x: f64, s: f64| x / s)
+}
+
+/// The part of a tensor from `start` up to, not including, `end` on one axis.
+pub def tensor_narrow(t: &Tensor, axis: i64, start: i64, end: i64) -> Tensor effect alloc, throw {
+    val a = axis_of(t, axis)
+    val (before, along, after) = around(t.1, a)
+    assert(start >= 0 && start <= end && end <= along, "no elements " + to_str(start) + ".." + to_str(end) + " on an axis of " + to_str(along))
+    val out: list<f64> = list()
+    for i in 0..before {
+        for at in ((i * along + start) * after)..((i * along + end) * after) { list_push(out, list_get(t.0, at)); }
+    }
+    val shape = tensor_shape_clone(t.1)
+    list_set(shape, a, end - start);
+    (out, shape)
+}
+
+/// Joins two tensors along one axis; their other sizes must be equal.
+pub def tensor_concat(a: &Tensor, b: &Tensor, axis: i64) -> Tensor effect alloc, throw {
+    val x = axis_of(a, axis)
+    assert(list_len(a.1) == list_len(b.1), "only tensors with the same number of axes can be joined")
+    for i in 0..list_len(a.1) { assert(i == x || list_get(a.1, i) == list_get(b.1, i), "the sizes differ on axis " + to_str(i)) }
+    val (before, along_a, after) = around(a.1, x)
+    val along_b = list_get(b.1, x)
+    val out: list<f64> = list()
+    for i in 0..before {
+        for k in 0..(along_a * after) { list_push(out, list_get(a.0, i * along_a * after + k)); }
+        for k in 0..(along_b * after) { list_push(out, list_get(b.0, i * along_b * after + k)); }
+    }
+    val shape = tensor_shape_clone(a.1)
+    list_set(shape, x, along_a + along_b);
+    (out, shape)
+}
+
+/// The matrix product of the last two axes. Axes before them are batches and
+/// stretch to a common shape as in `tensor_zip`.
+pub def tensor_matmul(a: &Tensor, b: &Tensor) -> Tensor effect alloc, throw {
+    val ra = list_len(a.1)
+    val rb = list_len(b.1)
+    assert(ra >= 2 && rb >= 2, "a matrix product needs at least two axes on each side")
+    val m = list_get(a.1, ra - 2)
+    val k = list_get(a.1, ra - 1)
+    val n = list_get(b.1, rb - 1)
+    assert(list_get(b.1, rb - 2) == k, "shapes " + to_str(a.1) + " and " + to_str(b.1) + " have no matrix product")
+    val batch_a: list<i64> = list()
+    val batch_b: list<i64> = list()
+    for i in 0..(ra - 2) { list_push(batch_a, list_get(a.1, i)); }
+    for i in 0..(rb - 2) { list_push(batch_b, list_get(b.1, i)); }
+    val shape = tensor_broadcast_shape(batch_a, batch_b)
+    val steps_a = stretched_steps(batch_a, shape)
+    val steps_b = stretched_steps(batch_b, shape)
+    var batches = 1
+    for size in shape { batches = batches * size }
+    val out: list<f64> = list()
+    for index in 0..batches {
+        var left = index
+        var at_a = 0
+        var at_b = 0
+        for back in 0..list_len(shape) {
+            val d = list_len(shape) - 1 - back
+            val here = left % list_get(shape, d)
+            left = left / list_get(shape, d)
+            at_a = at_a + here * list_get(steps_a, d)
+            at_b = at_b + here * list_get(steps_b, d)
+        }
+        for r in 0..m {
+            for c in 0..n {
+                var sum = 0.0
+                for i in 0..k { sum = sum + list_get(a.0, (at_a * m + r) * k + i) * list_get(b.0, (at_b * k + i) * n + c) }
+                list_push(out, sum);
+            }
+        }
+    }
+    list_push(shape, m);
+    list_push(shape, n);
+    (out, shape)
+}
+
+/// Scaled dot-product attention for whole matrices (Vaswani et al. 2017, eq. 1):
+/// softmax(Q K^T / sqrt(d_k)) V, with batches before the last two axes. With
+/// `causal`, a token sees only itself and the tokens before it.
+pub def tensor_attention_matrix(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> Tensor effect alloc, throw {
+    val rank = list_len(k.1)
+    assert(rank >= 2, "attention needs a row for each token")
+    val axes: list<i64> = list()
+    for i in 0..(rank - 2) { list_push(axes, i); }
+    list_push(axes, rank - 1);
+    list_push(axes, rank - 2);
+    val width = list_get(k.1, rank - 1)
+    val scores = tensor_scale(tensor_matmul(q, tensor_permute(k, axes)), 1.0 / sqrt(to_f64(width)))
+    if causal {
+        val cols = list_get(scores.1, list_len(scores.1) - 1)
+        val rows = list_get(scores.1, list_len(scores.1) - 2)
+        for i in 0..list_len(scores.0) {
+            if i % cols > (i / cols) % rows { list_set(scores.0, i, -1.0e300); }
+        }
+    }
+    tensor_matmul(tensor_softmax_axis(scores, -1), v)
+}
+
+/// A two-dimensional convolution as neural networks use it (the kernel is not
+/// flipped). `x` is [channels, height, width], `kernels` is [outputs, channels,
+/// kernel height, kernel width]; `padding` adds zeros on every side.
+pub def tensor_conv2d(x: &Tensor, kernels: &Tensor, stride: i64, padding: i64) -> Tensor effect alloc, throw {
+    assert(list_len(x.1) == 3 && list_len(kernels.1) == 4, "conv2d takes [channels, height, width] and [outputs, channels, height, width]")
+    assert(stride > 0 && padding >= 0, "the stride must be positive and the padding not negative")
+    val (channels, height, width) = (list_get(x.1, 0), list_get(x.1, 1), list_get(x.1, 2))
+    val (outputs, kh, kw) = (list_get(kernels.1, 0), list_get(kernels.1, 2), list_get(kernels.1, 3))
+    assert(list_get(kernels.1, 1) == channels, "the kernels are for " + to_str(list_get(kernels.1, 1)) + " channels, not " + to_str(channels))
+    assert(height + 2 * padding >= kh && width + 2 * padding >= kw, "the kernel is larger than the padded input")
+    val oh = (height + 2 * padding - kh) / stride + 1
+    val ow = (width + 2 * padding - kw) / stride + 1
+    val out: list<f64> = list()
+    for o in 0..outputs { for r in 0..oh { for c in 0..ow {
+        var sum = 0.0
+        for ch in 0..channels { for i in 0..kh {
+            val y = r * stride + i - padding
+            if y >= 0 && y < height {
+                for j in 0..kw {
+                    val z = c * stride + j - padding
+                    if z >= 0 && z < width {
+                        sum = sum + list_get(x.0, (ch * height + y) * width + z) * list_get(kernels.0, ((o * channels + ch) * kh + i) * kw + j)
+                    }
+                }
+            }
+        } }
+        list_push(out, sum);
+    } } }
+    (out, list(outputs, oh, ow))
+}

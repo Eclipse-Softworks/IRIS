@@ -11,9 +11,9 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* Error traps (below) need setjmp: GCC or Clang, and not WebAssembly, whose
- * setjmp needs the exception-handling proposal. */
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(__wasm__)
+/* Error traps (below) need setjmp: GCC, Clang, or MSVC, and not WebAssembly,
+ * whose setjmp needs the exception-handling proposal. */
+#if (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)) && !defined(__wasm__)
 #define IRIS_ERROR_TRAPS 1
 #include <setjmp.h>
 #else
@@ -145,17 +145,18 @@ extern "C" {
 // ---------------------------------------------------------------------------
 #include <stdint.h>
 
-int64_t iris_add_checked(int64_t a, int64_t b);
-int64_t iris_sub_checked(int64_t a, int64_t b);
-int64_t iris_mul_checked(int64_t a, int64_t b);
 
 /* Allocation boundary used by generated native/JIT code. Keeping both sides
  * in the runtime prevents cross-CRT malloc/free pairs on Windows ORC. */
 void* iris_alloc_bytes(uint64_t bytes);
 void  iris_free_bytes(void* ptr);
 void  iris_chkstk_ms(void);
+/* Stack-overflow guard threshold (lowest safe SP before guard page). */
+extern int64_t iris_stack_warn_limit;
 /* ORC supplies this no-op for MinGW's synthetic `main` initializer. */
 void  iris_mingw_main(void);
+void  iris_sincos(double x, double* sine, double* cosine);
+void  iris_sincosf(float x, float* sine, float* cosine);
 
 // ---------------------------------------------------------------------------
 // Tagged value type — used for boxed heap values (lists, maps, closures, etc.)
@@ -189,9 +190,13 @@ typedef enum {
     IRIS_TAG_TASK = 23,
     IRIS_TAG_TENSOR = 24,
     IRIS_TAG_TRAIT_OBJECT = 25,
+    /* A u64 or usize above INT64_MAX, its bits in `i64`; a smaller one is an
+     * IRIS_TAG_I64. */
+    IRIS_TAG_U64 = 26,
 } IrisTag;
 
 #define IRIS_VFLAG_ARENA 1u
+#define IRIS_VFLAG_INLINE_ENUM 2u
 
 typedef struct IrisVal {
     IrisTag  tag;
@@ -229,19 +234,30 @@ typedef struct {
     size_t        len;
     size_t        cap;
     IrisValChunk* chunks;
+    void*         raw_data;
+    uint8_t       elem_kind;
 } IrisList;
 
 typedef struct IrisMapEntry {
     char*                key;
     IrisVal*             val;
     struct IrisMapEntry* next;
+    size_t               hash;
+    int64_t              inline_i64;
+    uint8_t              is_inline_i64;
+    IrisVal*             key_val; /* the key itself, where `key` is only its text */
 } IrisMapEntry;
 
 typedef struct {
     IrisMapEntry** buckets;
     size_t         n_buckets;
     size_t         len;
+    uint8_t        key_order; /* IRIS_KEYS_*: how its entries are listed */
 } IrisMap;
+
+#define IRIS_KEYS_TEXT 0
+#define IRIS_KEYS_INTEGER 1
+#define IRIS_KEYS_FLOAT 2
 
 typedef struct {
     uint8_t  has_value;
@@ -259,10 +275,12 @@ typedef struct {
 } IrisGrad;
 
 typedef struct {
-    size_t*   indices;
-    IrisVal** values;
+    size_t*   indices;  // ascending
+    IrisVal** values;   // its own numbers, none of them zero
     size_t    len;
     size_t    cap;
+    size_t    size;     // length of the whole list
+    IrisTag   tag;      // type of its numbers
 } IrisSparse;
 
 // Channel: blocking bounded FIFO backed by pthreads
@@ -300,6 +318,7 @@ typedef struct {
 typedef struct IrisWeakRef {
     void*               target;
     struct IrisWeakRef* next_weak;
+    IrisVal*            snapshot;
 } IrisWeakRef;
 
 typedef enum {
@@ -326,6 +345,8 @@ typedef enum {
 typedef void (*IrisNativeDropFn)(void *);
 
 void iris_register_native_drop(void *ptr, IrisNativeDropFn fn);
+int32_t iris_record_unique(void* record, int32_t shared);
+void*     iris_list_unique_record(IrisList* list, int64_t idx);
 void iris_forget_native_drop(void *ptr);
 void iris_trait_object_drop(void *ptr);
 
@@ -334,6 +355,7 @@ void iris_trait_object_drop(void *ptr);
 // ---------------------------------------------------------------------------
 IrisVal* iris_box_i64(int64_t v);
 IrisVal* iris_box_i32(int32_t v);
+IrisVal* iris_box_u64(uint64_t v);
 IrisVal* iris_box_f64(double v);
 IrisVal* iris_box_f32(float v);
 IrisVal* iris_box_bool(int v);
@@ -381,6 +403,7 @@ void*         iris_unbox_pop_ptr(IrisVal* box, int32_t kind);
 void iris_print(void* v);
 void iris_print_i64(int64_t v);
 void iris_print_i32(int32_t v);
+void iris_print_u64(uint64_t v);
 void iris_print_f64(double v);
 void iris_print_f32(float v);
 void iris_print_bool(int v);
@@ -402,6 +425,8 @@ double  iris_read_f64(void);
 // ---------------------------------------------------------------------------
 int64_t  iris_str_len(const char* s);
 char*    iris_str_concat(const char* a, const char* b);
+char*    iris_str_concat_i64_buf(const char* prefix, int64_t v, char* stack_buf, size_t buf_cap);
+void     iris_str_buf_release(char* ptr, const char* stack_buf);
 int      iris_str_eq(const char* a, const char* b);
 int64_t  iris_str_cmp(const char* a, const char* b);
 int      iris_str_contains(const char* s, const char* sub);
@@ -425,6 +450,7 @@ char*     iris_str_join(IrisList* list, const char* delim);
 // Typed value-to-string conversions
 char*    iris_i64_to_str(int64_t v);
 char*    iris_i32_to_str(int32_t v);
+char*    iris_u64_to_str(uint64_t v);
 char*    iris_f64_to_str(double v);
 char*    iris_f32_to_str(float v);
 char*    iris_bool_to_str(int v);
@@ -438,10 +464,10 @@ IrisOption* iris_parse_f64(const char* s);
 // ---------------------------------------------------------------------------
 // Math helpers (integer / special cases not covered by LLVM intrinsics)
 // ---------------------------------------------------------------------------
-int64_t iris_pow_i64(int64_t base, int64_t exp);
+/* `kind`: 0 i8, 1 u8, 2 i32, 3 u32, 4 i64, 5 u64 (`IntKind::code`). */
+int64_t iris_pow_int(int64_t base, int64_t exp, int32_t kind);
 int64_t iris_min_i64(int64_t a, int64_t b);
 int64_t iris_max_i64(int64_t a, int64_t b);
-int64_t iris_abs_i64(int64_t v);
 double  iris_sign_f64(double v);
 double  iris_clamp_f64(double x, double lo, double hi);
 double  iris_pow_f64(double base, double exp);
@@ -472,6 +498,9 @@ IrisList* iris_list_new(void);
 void      iris_list_push(IrisList* list, IrisVal* val);
 void      iris_list_push_i64(IrisList* list, int64_t val);
 void      iris_list_push_f64(IrisList* list, double val);
+void      iris_list_push_repeat_i64(IrisList* list, int64_t count, int64_t val);
+void      iris_list_push_repeat_f64(IrisList* list, int64_t count, double val);
+void*     iris_list_reserve_push_fast(IrisList* list, int64_t count, int32_t elem_kind);
 int64_t   iris_list_len(IrisList* list);
 IrisVal*  iris_list_get(IrisList* list, int64_t idx);
 int64_t   iris_list_get_i64(IrisList* list, int64_t idx);
@@ -485,8 +514,17 @@ IrisVal*  iris_list_pop(IrisList* list);
 // Map
 // ---------------------------------------------------------------------------
 IrisMap* iris_map_new(void);
+IrisMap* iris_map_new_by(int32_t key_order);
+int64_t  iris_map_note_key(IrisMap* map, const char* key_str, IrisVal* key);
+IrisList* iris_map_key_values(IrisMap* map);
 void     iris_map_set(IrisMap* map, IrisVal* key, IrisVal* val);
 void     iris_map_set_str(IrisMap* map, const char* key_str, IrisVal* val);
+void     iris_map_set_str_i64(IrisMap* map, const char* key_str, int64_t val);
+int      iris_map_get_str_i64(IrisMap* map, const char* key_str, int64_t* out_val);
+IrisVal* iris_make_variant_1(int64_t tag, IrisVal* f0);
+IrisVal* iris_make_variant_2(int64_t tag, IrisVal* f0, IrisVal* f1);
+IrisVal* iris_make_variant_1_owned(int64_t tag, IrisVal* f0);
+IrisVal* iris_make_variant_2_owned(int64_t tag, IrisVal* f0, IrisVal* f1);
 IrisOption* iris_map_get(IrisMap* map, IrisVal* key);
 IrisOption* iris_map_get_str(IrisMap* map, const char* key_str);
 int      iris_map_contains(IrisMap* map, IrisVal* key);
@@ -494,6 +532,8 @@ int      iris_map_contains_str(IrisMap* map, const char* key_str);
 void     iris_map_remove(IrisMap* map, IrisVal* key);
 void     iris_map_remove_str(IrisMap* map, const char* key_str);
 int64_t  iris_map_len(IrisMap* map);
+
+extern int64_t iris_tx_global_depth;
 
 // ---------------------------------------------------------------------------
 // Transactional speculation (thread-local, nestable)
@@ -520,6 +560,11 @@ IrisList* iris_map_keys(IrisMap* map);
 IrisList* iris_map_values(IrisMap* map);
 int      iris_map_eq(IrisMap* a, IrisMap* b);
 int      iris_option_eq(IrisOption* a, IrisOption* b);
+int      iris_result_eq(IrisResult* a, IrisResult* b);
+// Enum values: equality across their representations, and a value read out
+// of a container turned into one that outlives the container (#178).
+int      iris_enum_eq(IrisVal* a, IrisVal* b);
+IrisVal* iris_enum_from_box(IrisVal* v);
 
 // ---------------------------------------------------------------------------
 // File I/O
@@ -533,6 +578,9 @@ int64_t  iris_file_open(const char* path, const char* mode);
 int      iris_file_close(int64_t handle);
 char*    iris_file_read(int64_t handle, int64_t bytes);
 int      iris_file_write(int64_t handle, const char* data);
+int64_t  iris_serial_open(const char* port, int64_t baud);
+IrisList* iris_serial_receive(int64_t handle, int64_t most, int64_t wait_ms);
+int64_t  iris_serial_transmit(int64_t handle, IrisList* bytes);
 
 // ---------------------------------------------------------------------------
 // Database operations (SQLite via embedded sqlite3)
@@ -595,6 +643,7 @@ IrisVal*     iris_map_entries(IrisVal* map);
 IrisVal*     iris_recv_timeout(IrisChannel* chan, int64_t timeout_ms);
 void         iris_chan_send_b(IrisVal* chan, IrisVal* val);
 IrisWeakRef* iris_weak_ref(IrisVal* val);
+IrisWeakRef* iris_weak_ref_snapshot(IrisVal* value);
 int32_t      iris_weak_alive(IrisWeakRef* w);
 IrisVal*     iris_weak_upgrade(IrisWeakRef* w);
 IrisMap*     iris_gc_stats_map(void);
@@ -602,6 +651,7 @@ int32_t      iris_gc_collect_call(void);
 int64_t      iris_ui_pool_begin(void);
 int64_t      iris_ui_pool_pause(void);
 int64_t      iris_ui_pool_resume(int64_t handle);
+void         iris_ui_pool_clear_cell(int64_t handle, void **cell);
 int64_t      iris_ui_pool_destroy(int64_t handle);
 int64_t      iris_async_pause_pool(void);
 void         iris_async_resume_pool(int64_t handle);
@@ -617,11 +667,9 @@ typedef struct {
     int64_t value;      ///< The resumed value (boxed to 64 bits)
 } Continuation;
 
-/// Push a handler arm onto the thread-local handler stack.
-/// fn_name is the handler function name (for interpreter dispatch).
-void         iris_push_handler_arm(const char* effect_name, const char* fn_name, int64_t num_args, int32_t has_resume);
-/// Store a native function pointer for the most recently pushed handler arm.
-void         iris_push_handler_fn(void* fn);
+/// Add an arm to the handlers `iris_push_handler_frame` installs next: `fn`,
+/// an `int64_t (void* cont, const int64_t* args)`, answers `effect_name`.
+void         iris_push_handler_arm(const char* effect_name, void* fn, int32_t has_resume, IrisVal* closure);
 void         iris_push_handler_frame(void);
 void         iris_pop_handler(void);
 
@@ -641,25 +689,28 @@ int32_t      iris_handler_depth(void);
 /// Returns NULL if no handler matches.
 void*        iris_find_handler_fn(const char* name);
 
-/// Dispatch an effect call: if a handler is registered, call it; otherwise
-/// call the real extern function. All args are packed as int64_t (works for
-/// i64 and ptr on x86-64). cont is the Continuation* (NULL for non-resume).
-/// Returns the effective result as int64_t (caller casts to expected type).
+/// Perform an operation: the innermost handler in force answers it, else
+/// `real_fn` does. Arguments and result are 64-bit carriers, which the
+/// functions the compiler emits convert to the declared types.
 int64_t      iris_effect_dispatch_or_call(
                  const char* effect_name,
-                 void* real_fn,
-                 void* cont,
-                 int nargs,
+                 int64_t (*real_fn)(const int64_t* args),
+                 Continuation* cont,
                  const int64_t* args);
 void         iris_unhandled_effect_abort(const char* effect_name);
+/// The C library's function `name`, for an operation that is also handled;
+/// stops the program when there is none.
+void*        iris_extern_or_abort(const char* name);
 
 // ---------------------------------------------------------------------------
 // Atomics and mutexes
 // ---------------------------------------------------------------------------
 IrisAtomic* iris_atomic_new(IrisVal* initial);
+/* The caller owns the returned snapshot and must drop or transfer it. */
 IrisVal*    iris_atomic_load(IrisAtomic* a);
 void        iris_atomic_store(IrisAtomic* a, IrisVal* val);
 IrisVal*    iris_atomic_add(IrisAtomic* a, IrisVal* val);
+IrisVal*    iris_atomic_add_int(IrisAtomic* a, IrisVal* val, int32_t kind);
 IrisMutex*  iris_mutex_new(IrisVal* initial);
 IrisVal*    iris_mutex_lock(IrisMutex* mu);
 void        iris_mutex_unlock(IrisMutex* mu);
@@ -683,22 +734,15 @@ typedef struct IrisTensor IrisTensor;
 // Sparse tensors
 // ---------------------------------------------------------------------------
 IrisSparse* iris_sparsify(IrisList* dense);
-IrisSparse* iris_sparsify_i64_array(int64_t* data, int64_t len);
-IrisSparse* iris_sparsify_f64_array(double* data, int64_t len);
 IrisList*   iris_densify(IrisSparse* sparse);
 int64_t     iris_sparse_nnz(IrisSparse* sparse);
 IrisSparse* iris_sparse_add(IrisSparse* a, IrisSparse* b);
 IrisSparse* iris_sparse_sub(IrisSparse* a, IrisSparse* b);
 IrisSparse* iris_sparse_mul_scalar(IrisSparse* a, double s);
+IrisSparse* iris_sparse_mul_int(IrisSparse* a, int64_t s);
 
 /// Sparsify a dense tensor: extract non-zero (index, value) pairs.
 IrisSparse* iris_tensor_sparsify(IrisTensor* t);
-/// Densify a sparse representation back to a dense 1D tensor.
-IrisTensor* iris_sparse_to_tensor(IrisSparse* sp, int64_t size);
-/// Sparse-dense vector dot product.
-double      iris_sparse_dot(IrisSparse* sp, IrisTensor* dense);
-/// Number of non-zero elements in sparse.
-int64_t     iris_sparse_nnz(IrisSparse* sp);
 
 // ---------------------------------------------------------------------------
 // Reverse-mode AD runtime
@@ -707,6 +751,9 @@ void*  iris_tape_record(double value, const char* op, int64_t parent_count,
                         void* const* parents, const double* parent_primals);
 void   iris_backward(void* loss);
 double iris_tape_grad(void* tape_node);
+int64_t iris_tape_mark(int64_t leaves);
+void   iris_tape_release(int64_t leaves, int64_t mark);
+void   iris_tape_pin(void);
 
 // ---------------------------------------------------------------------------
 // Non-scalar array fallback (for complex element types)
@@ -751,13 +798,14 @@ IrisTensor* iris_tensor_log(IrisTensor* t);
 IrisTensor* iris_tensor_sqrt(IrisTensor* t);
 IrisTensor* iris_tensor_abs(IrisTensor* t);
 IrisTensor* iris_tensor_reshape(IrisTensor* t, int32_t new_ndim, const int64_t* new_shape);
-IrisTensor* iris_tensor_transpose(IrisTensor* t, const int32_t* axes);
+IrisTensor* iris_tensor_transpose(IrisTensor* t, int32_t naxes, const int32_t* axes);
 IrisTensor* iris_tensor_reduce_sum(IrisTensor* t, int32_t axis, int keepdims);
 IrisTensor* iris_tensor_reduce_max(IrisTensor* t, int32_t axis, int keepdims);
 IrisTensor* iris_tensor_reduce_mean(IrisTensor* t, int32_t axis, int keepdims);
 IrisTensor* iris_tensor_reduce_multi(IrisTensor* t, const char* op, int32_t n_axes, const int32_t* axes, int32_t keepdims);
 IrisTensor* iris_tensor_einsum(const char* notation, IrisTensor* a, IrisTensor* b);
 IrisTensor* iris_tensor_einsum_single(const char* notation, IrisTensor* a);
+IrisTensor* iris_tensor_try_from_lists(IrisList* data, IrisList* shape);
 IrisTensor* iris_tensor_from_lists(IrisList* data, IrisList* shape);
 IrisList*   iris_tensor_to_list(IrisTensor* t);
 IrisTensor* iris_tensor_tape(IrisTensor* t);
@@ -825,6 +873,7 @@ IRIS_EXPORT double      iris_pytorch_train_step(void* model, IrisTensor** inputs
 // Time / OS
 // ---------------------------------------------------------------------------
 int64_t iris_now_ms(void);
+int64_t iris_clock_us(void);
 void    iris_sleep_ms(int64_t ms);
 
 // ---------------------------------------------------------------------------
@@ -858,11 +907,11 @@ IrisVal* iris_extract_variant_field(IrisVal* v, int64_t field_idx);
 // ---------------------------------------------------------------------------
 int64_t iris_read_key(void);           /* read one keypress (no echo, no Enter) */
 char*   iris_read_password(const char* prompt); /* read line with echo off */
-void    iris_term_clear(void);         /* clear screen */
-void    iris_term_cursor(int64_t row, int64_t col); /* move cursor */
-void    iris_term_show_cursor(int show); /* show/hide cursor (1=show, 0=hide) */
-void    iris_term_set_color(int64_t fg, int64_t bg); /* set ANSI color (0-255) */
-void    iris_term_reset(void);         /* reset terminal to normal */
+int64_t iris_term_clear(void);         /* clear screen */
+int64_t iris_term_cursor(int64_t row, int64_t col); /* move cursor */
+int64_t iris_term_show_cursor(int64_t show); /* show/hide cursor (1=show, 0=hide) */
+int64_t iris_term_set_color(int64_t fg, int64_t bg); /* set ANSI color (0-255) */
+int64_t iris_term_reset(void);         /* reset terminal to normal */
 int64_t iris_term_rows(void);          /* terminal height */
 int64_t iris_term_cols(void);          /* terminal width */
 
@@ -871,6 +920,8 @@ int64_t iris_term_cols(void);          /* terminal width */
 // ---------------------------------------------------------------------------
 int64_t iris_udp_open(int64_t port);      /* open UDP socket bound to port (0 = ephemeral) */
 void    iris_udp_send(int64_t fd, const char* addr_port, int64_t data_len); /* send datagram */
+int64_t iris_udp_send_call(int64_t fd, const char* packet);
+int64_t iris_udp_close_call(int64_t fd);
 char*   iris_udp_recv(int64_t fd);         /* receive datagram, returns "addr:port:data" */
 void    iris_udp_close(int64_t fd);
 
@@ -881,6 +932,14 @@ char*     iris_http_request(const char* method, const char* url, const char* bod
 char*     iris_http_request_headers(const char* method, const char* url, const char* body, const char* headers, int64_t timeout_ms);
 int64_t   iris_http_last_status(void);
 int64_t   iris_http_tls_available(void);
+char*     iris_http_request_text(const char* method, const char* url, const char* body, const char* headers);
+char*     iris_http_url_host(const char* url);
+int64_t   iris_http_url_port(const char* url);
+int64_t   iris_http_receive(int64_t conn, int64_t is_head, int64_t late);
+char*     iris_http_response(int64_t conn);
+char*     iris_http_read_request(int64_t conn, int64_t tls, int64_t max_body);
+int64_t   iris_http_request_status(void);
+int64_t   iris_http_end(int64_t conn, int64_t refused);
 
 // ---------------------------------------------------------------------------
 // TCP Networking
@@ -895,13 +954,40 @@ void    iris_tcp_close(int64_t conn);
 int64_t iris_tcp_set_timeout(int64_t conn, int64_t read_timeout_ms, int64_t write_timeout_ms);
 int64_t iris_tcp_write_all(int64_t conn, const char* data);
 char*   iris_tcp_read_max(int64_t conn, int64_t max_bytes);
+IrisList* iris_tcp_read_octets(int64_t conn, int64_t max_bytes);
+int64_t iris_tcp_write_octets(int64_t conn, IrisList* data, int64_t count);
 int64_t iris_tcp_shutdown(int64_t conn);
+int64_t iris_tcp_timeout_ms(int64_t conn, int64_t writing);
+int64_t iris_tcp_connect_start(const char* host, int64_t port);
+int64_t iris_tcp_connect_finish(int64_t fd);
+int64_t iris_tcp_write_nonblocking(int64_t fd, const char* data, int64_t offset);
+
+// Native TLS sockets (backed by iris_net_tls)
+int64_t iris_tls_listen(const char* bind_ip, int64_t port, const char* cert_pem, const char* key_pem, const char* client_ca_pem);
+int64_t iris_tls_listener_port(int64_t listener_handle);
+int64_t iris_tls_accept(int64_t listener_handle);
+int64_t iris_tls_connect(const char* host, int64_t port, const char* ca_pem, const char* client_cert_pem, const char* client_key_pem);
+char*   iris_tls_read(int64_t stream_handle, int64_t max_bytes);
+int64_t iris_tls_write(int64_t stream_handle, const char* data);
+char*   iris_tls_peer_cert_sha256(int64_t stream_handle);
+int64_t iris_tls_set_timeout(int64_t stream_handle, int64_t read_ms, int64_t write_ms);
+int64_t iris_tls_close_stream(int64_t stream_handle);
+int64_t iris_tls_close_listener(int64_t listener_handle);
+
+// Governed evolution std.evolve host stubs (real implementation in IRIS host / interpreter)
+int64_t iris_evolve_open(const char* manifest_json, const char* baseline_source, const char* constitution_text, const char* scenarios_json, const char* audit_path);
+char*   iris_evolve_call(int64_t handle, const char* gateway, const char* input_json);
+char*   iris_evolve_propose(int64_t handle, const char* candidate_source);
+char*   iris_evolve_rollback(int64_t handle);
+int64_t iris_evolve_generation(int64_t handle);
+char*   iris_evolve_audit_verify(const char* audit_path);
+int64_t iris_evolve_close(int64_t handle);
 
 // ---------------------------------------------------------------------------
 // HTTP
 // ---------------------------------------------------------------------------
 char*   iris_http_get(const char* url);
-char*   iris_http_post(const char* url, const char* body, const char* content_type);
+char*   iris_http_post(const char* url, const char* body);
 char*   iris_http_post_json(const char* url, const char* json_body);
 
 // ---------------------------------------------------------------------------
@@ -910,6 +996,9 @@ char*   iris_http_post_json(const char* url, const char* json_body);
 IrisVal* iris_json_parse(const char* str);
 char*    iris_json_stringify(IrisVal* val);
 char*    iris_json_query(const char* json, const char* path);
+int64_t  iris_fs_copy(const char* from, const char* to);
+int64_t  iris_fs_text_state(const char* path);
+int64_t  iris_fs_put_text(const char* path, const char* text);
 
 // ---------------------------------------------------------------------------
 // Set collection (backed by a sorted list)
@@ -933,8 +1022,8 @@ char*     iris_regex_replace_all(const char* pattern, const char* str, const cha
 // DateTime
 // ---------------------------------------------------------------------------
 char*     iris_datetime_now(void);
-int64_t   iris_datetime_timestamp(void);
-char*     iris_datetime_format(int64_t timestamp, const char* fmt);
+double    iris_datetime_timestamp(void);
+char*     iris_datetime_format(const char* fmt);
 
 // ---------------------------------------------------------------------------
 // OS / Path
@@ -978,6 +1067,10 @@ char*     iris_str_reverse(const char* str);
 
 // -- String extras --
 char*     iris_str_pad_left(const char* str, int64_t width, const char* pad);
+/* `{x:.2f}` and `{s:>8}` in an f-string. `side`: 0 left, 1 centre, 2 right,
+ * 3 right with zeros after the sign. */
+char*     iris_fmt_fixed(double x, int64_t decimals);
+char*     iris_fmt_pad(const char* str, int64_t width, int64_t side);
 char*     iris_str_pad_right(const char* str, int64_t width, const char* pad);
 IrisList* iris_str_chars(const char* str);
 IrisList* iris_str_bytes(const char* str);
@@ -993,8 +1086,8 @@ int       iris_is_inf(double x);
 
 // -- OS / System --
 char*     iris_env_get(const char* key);
-void      iris_env_set(const char* key, const char* val);
-void      iris_exit_code(int64_t code);
+int       iris_env_set(const char* key, const char* val);
+int64_t   iris_exit_code(int64_t code);
 char*     iris_exec_cmd(const char* cmd);
 int64_t   iris_pid(void);
 
@@ -1003,6 +1096,15 @@ char*     iris_uuid(void);
 char*     iris_sha256(const char* input);
 char*     iris_hex_encode(const char* input);
 char*     iris_hex_decode(const char* input);
+char*     iris_hmac_sha256(const char* key, const char* data);
+int       iris_hmac_sha256_verify(const char* key, const char* data, const char* sig_hex);
+char*     iris_hkdf_sha256(const char* ikm, const char* salt, const char* info, int64_t out_len);
+char*     iris_chacha20_poly1305_seal(const char* key_hex, const char* nonce_hex, const char* aad, const char* plaintext);
+char*     iris_chacha20_poly1305_open(const char* key_hex, const char* nonce_hex, const char* aad, const char* ct_and_tag_hex);
+char*     iris_ed25519_keypair(void);
+char*     iris_ed25519_sign(const char* seed_hex, const char* message);
+int       iris_ed25519_verify(const char* pub_hex, const char* message, const char* sig_hex);
+char*     iris_csprng_hex(int64_t num_bytes);
 
 // -- Deque --
 IrisList* iris_deque_new(void);
@@ -1029,7 +1131,14 @@ int       iris_ffi_close(void* handle);
 int64_t   iris_ffi_call_i64(void* handle, const char* func_name, int64_t* args, int nargs);
 double    iris_ffi_call_f64(void* handle, const char* func_name, int64_t* args, int nargs);
 const char* iris_ffi_call_str(void* handle, const char* func_name, int64_t* args, int nargs);
-void      iris_ffi_call_void(void* handle, const char* func_name, int64_t* args, int nargs);
+int64_t   iris_ffi_call_void(void* handle, const char* func_name, int64_t* args, int nargs);
+int64_t   iris_ffi_call_args(void* handle, const char* func_name, int64_t* args, int nargs);
+int64_t   iris_ffi_call_reals_i64(void* handle, const char* func_name, int64_t* args, int nargs, int64_t reals);
+double    iris_ffi_call_reals_f64(void* handle, const char* func_name, int64_t* args, int nargs, int64_t reals);
+const char* iris_ffi_call_reals_str(void* handle, const char* func_name, int64_t* args, int nargs, int64_t reals);
+int64_t   iris_ffi_call_reals_void(void* handle, const char* func_name, int64_t* args, int nargs, int64_t reals);
+int       iris_ffi_has(void* handle, const char* func_name);
+int64_t   iris_ffi_call_cell(void* handle, const char* func_name, int64_t cell, int64_t count, int64_t reals, int64_t gives);
 
 /* FFI out-parameter cells — let IRIS own memory and pass its address, so C
  * functions that return through a pointer become callable. See the block
@@ -1054,15 +1163,15 @@ int64_t      iris_ffi_out_set_f32(int64_t cell, int64_t index, double v);
 int64_t      iris_ffi_out_set_u8(int64_t cell, int64_t byte_offset, int64_t v);
 int64_t      iris_ffi_out_write_bytes(int64_t cell, int64_t byte_offset, const char* data);
 // Python FFI
-const char* iris_python_eval(const char* code);
+char*     iris_python_eval(const char* code);
 int64_t   iris_python_exec(const char* code_or_path);
-const char* iris_python_call(const char* module, const char* func, const char* args_json);
-const char* iris_python_version(void);
+char*     iris_python_call(const char* module, const char* func, const char* arg);
+char*     iris_python_version(void);
 // Rust FFI (aliases for C FFI — Rust cdylibs export extern "C" symbols)
 void*     iris_rust_lib_open(const char* path);
 int64_t   iris_rust_call_i64(void* handle, const char* func_name, int64_t* args, int nargs);
 double    iris_rust_call_f64(void* handle, const char* func_name, int64_t* args, int nargs);
-void      iris_rust_call_void(void* handle, const char* func_name, int64_t* args, int nargs);
+int64_t   iris_rust_call_void(void* handle, const char* func_name, int64_t* args, int nargs);
 
 // -- Functional list ops --
 double    iris_list_sum(IrisList* list);
@@ -1189,6 +1298,7 @@ int64_t      iris_adaptive_adapt_threshold(int64_t handle, double observed_error
 double       iris_adaptive_current_threshold(int64_t handle);
 int64_t      iris_adaptive_observation_count(int64_t handle);
 double       iris_adaptive_mean_error(int64_t handle);
+double       iris_adaptive_squared_error(int64_t handle);
 double       iris_adaptive_max_error(int64_t handle);
 int64_t      iris_adaptive_error_count(int64_t handle);
 double       iris_adaptive_last_risk(int64_t handle);
@@ -1204,6 +1314,7 @@ int32_t      iris_validate(const char* source);
 IrisResult*  iris_eval(const char* source);
 IrisResult*  iris_eval_i64(const char* source);
 IrisResult*  iris_meta_analyze(const char* source);
+IrisResult*  iris_reflect_compute(const char* source, int64_t max_steps);
 IrisResult*  iris_meta_emit_ir(const char* source);
 IrisResult*  iris_meta_apply_edit(const char* source, int64_t start_byte, int64_t end_byte, const char* replacement);
 
@@ -1233,12 +1344,18 @@ typedef struct IrisErrorTrap {
     jmp_buf jump;
 #endif
     struct IrisErrorTrap* prev;
+    void* handlers;     /* the effect handlers in force where it was pushed */
     char message[4096];
 } IrisErrorTrap;
 void iris_error_trap_push(IrisErrorTrap* trap);
 void iris_error_trap_pop(IrisErrorTrap* trap);
+int iris_call_trapped(void (*fn)(void*), void* ctx, char* err_buf, size_t err_cap);
+void iris_runtime_enable_mt(void);
 #if IRIS_ERROR_TRAPS
-#if defined(__MINGW64__) || (defined(__MINGW32__) && defined(_WIN64))
+#if defined(_MSC_VER) && defined(_M_X64)
+#define IRIS_TRAP_SET(trap) \
+    (setjmp((trap)->jump) == 0 ? ((((_JUMP_BUFFER*)(void*)&(trap)->jump)->Frame = 0), 0) : 1)
+#elif defined(__MINGW64__) || (defined(__MINGW32__) && defined(_WIN64))
 #define IRIS_TRAP_SET(trap) _setjmp((trap)->jump, NULL)
 #else
 #define IRIS_TRAP_SET(trap) setjmp((trap)->jump)

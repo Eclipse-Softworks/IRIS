@@ -1,0 +1,43 @@
+bring std.async
+bring std.os
+bring std.log
+
+async def slow_task() -> i64 {
+    await async_sleep(5000)
+    1
+}
+
+def main() -> i64 {
+    val tasks: list<task<i64>> = list()
+    assert(cancel_all(tasks) == 0)
+    val pending = slow_task()
+    push(tasks, pending)
+    assert(cancel_all(tasks) == 1)
+    assert(task_cancelled(pending) && task_done(pending))
+    assert(cancel_all(tasks) == 0)
+    val ch = channel_bounded(2)
+    assert(channel_len(ch) == 0)
+    val channels: list<chan<i64>> = list()
+    push(channels, ch)
+    assert(select_first(channels) == -1)
+    send(ch, 7)
+    assert(channel_len(ch) == 1 && select_first(channels) == 0)
+    assert(recv(ch) == 7)
+    val second = channel_bounded(1)
+    push(channels, second)
+    send(second, 11)
+    assert(select_first(channels) == 1)
+    send(ch, 13)
+    send(ch, 17)
+    assert(channel_len(ch) == 2 && select_first(channels) == 0)
+    assert(recv(ch) == 13 && recv(ch) == 17 && recv(second) == 11)
+    assert(channel_len(ch) == 0 && select_first(channels) == -1)
+    assert(num_threads() > 0 && cpu_count() > 0)
+    assert(delay(1))
+    assert(gc_collect_sweep())
+    assert(len(getcwd()) > 0)
+    assert(exists("."))
+    assert(len(readdir(".")) > 0)
+    assert(LOG_DEBUG() < LOG_INFO() && LOG_INFO() < LOG_WARN() && LOG_WARN() < LOG_ERROR())
+    return 0
+}

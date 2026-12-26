@@ -16,7 +16,10 @@
 //! `sandbox-exec` is deprecated by Apple but present on every current macOS;
 //! if it is missing the backend reports itself unavailable (fail closed).
 
-use super::unix::{apply_common_limits, platform_error, supervise, Sample, WorkDir};
+pub(super) use super::unix::PipedSession;
+use super::unix::{
+    apply_common_limits, apply_piped_limits, platform_error, supervise, Sample, WorkDir,
+};
 use super::{CommandSpec, ResourceLimits, SandboxAvailability, SandboxError, SandboxRunOutput};
 
 use std::os::unix::process::CommandExt;
@@ -117,6 +120,40 @@ pub(super) fn run(
     let result = supervise(child, limits, started, task_sample);
     drop(work);
     result
+}
+
+pub(super) fn spawn_piped(
+    command: &CommandSpec,
+    limits: ResourceLimits,
+) -> Result<PipedSession, SandboxError> {
+    limits.validate().map_err(SandboxError::InvalidLimits)?;
+    if !Path::new(SANDBOX_EXEC).is_file() {
+        return Err(SandboxError::Unavailable(format!(
+            "{SANDBOX_EXEC} is not present on this system"
+        )));
+    }
+    let work = WorkDir::stage(command.executable())?;
+    let policy = profile(&work);
+
+    let mut process = Command::new(SANDBOX_EXEC);
+    process
+        .arg("-p")
+        .arg(&policy)
+        .arg(&work.worker)
+        .args(command.arguments())
+        .current_dir(&work.path)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: runs in the forked child before exec; only setrlimit calls.
+    unsafe {
+        process.pre_exec(move || apply_piped_limits(&limits));
+    }
+    let child = process
+        .spawn()
+        .map_err(|error| platform_error("start piped sandboxed worker", error))?;
+    Ok(PipedSession::from_child(child, work, limits))
 }
 
 #[repr(C)]

@@ -1,0 +1,9 @@
+// expect: E0110 at 7:20
+// message: `to_f64` takes a number or `bool`, but this argument is `str`
+// message: parse_f64
+
+def main() -> i64 {
+    val text = "2.5"
+    val x = to_f64(text)
+    return 0
+}

@@ -8,7 +8,7 @@
 //! Exit code: 0 if all tests pass, 1 if any fail or panic, 2 for I/O errors.
 //!
 //! Usage:
-//!   iris test [file.iris] [--filter <substr>] [--no-color]
+//!   `iris test [file.iris] [--filter <substr> | --exact <name>] [--no-color]`
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -185,6 +185,13 @@ mod tests {
     }
 
     #[test]
+    fn exact_selection_does_not_run_siblings() {
+        assert!(TestFilter::Contains("test_ok").matches("test_ok_more"));
+        assert!(TestFilter::Exact("test_ok").matches("test_ok"));
+        assert!(!TestFilter::Exact("test_ok").matches("test_ok_more"));
+    }
+
+    #[test]
     fn failure_reason_prefers_captured_output() {
         let output = std::process::Output {
             status: exit_status(1),
@@ -274,14 +281,30 @@ mod tests {
     }
 }
 
-fn test_file(path: &Path, filter: Option<&str>) -> Result<FileResult, String> {
+/// Selection for a test command. Editors need an unambiguous function name.
+#[derive(Debug, Clone, Copy)]
+pub enum TestFilter<'a> {
+    Contains(&'a str),
+    Exact(&'a str),
+}
+
+impl TestFilter<'_> {
+    fn matches(self, name: &str) -> bool {
+        match self {
+            Self::Contains(text) => name.contains(text),
+            Self::Exact(text) => name == text,
+        }
+    }
+}
+
+fn test_file(path: &Path, filter: Option<TestFilter<'_>>) -> Result<FileResult, String> {
     let source = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
     let compile_fail = compile_fail_expectation(&source);
     let compile_started = Instant::now();
 
     // Compile with bring resolution.
-    let module = match crate::compile_file_to_module(path) {
+    let module = match crate::compile_program_to_module(path, None) {
         Ok(module) => {
             if compile_fail.is_some() {
                 return Ok(FileResult {
@@ -299,10 +322,19 @@ fn test_file(path: &Path, filter: Option<&str>) -> Result<FileResult, String> {
         }
         Err(error) => {
             let Some(expectation) = compile_fail else {
-                return Err(format!("{}: {}", path.display(), error));
+                return Err(format!(
+                    "{} does not compile\n{}",
+                    path.display(),
+                    crate::diagnostics::render_error_with_file(
+                        &source,
+                        &error,
+                        &path.display().to_string()
+                    )
+                    .trim_end()
+                ));
             };
             if filter
-                .map(|value| !"compile_fail".contains(value))
+                .map(|value| !value.matches("compile_fail"))
                 .unwrap_or(false)
             {
                 return Ok(FileResult {
@@ -342,7 +374,7 @@ fn test_file(path: &Path, filter: Option<&str>) -> Result<FileResult, String> {
         .functions()
         .iter()
         .filter(|f| f.name.starts_with("test_") && f.params.is_empty())
-        .filter(|f| filter.map(|s| f.name.contains(s)).unwrap_or(true))
+        .filter(|f| filter.map(|s| s.matches(&f.name)).unwrap_or(true))
         .map(|f| f.name.clone())
         .collect();
 
@@ -365,6 +397,15 @@ pub fn run_test_command(
     _args: &[String],
     file: Option<PathBuf>,
     filter: Option<String>,
+    no_color: bool,
+) -> Result<(), String> {
+    run_filtered_tests(file, filter.as_deref().map(TestFilter::Contains), no_color)
+}
+
+/// Run tests selected by substring or by exact name.
+pub fn run_filtered_tests(
+    file: Option<PathBuf>,
+    filter: Option<TestFilter<'_>>,
     no_color: bool,
 ) -> Result<(), String> {
     let color = !no_color;
@@ -423,7 +464,7 @@ pub fn run_test_command(
             c(RESET)
         );
 
-        let file_result = match test_file(path, filter.as_deref()) {
+        let file_result = match test_file(path, filter) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("{}error:{} {}", c(RED), c(RESET), e);
@@ -478,6 +519,11 @@ pub fn run_test_command(
 
     // Summary line.
     let total = total_pass + total_fail + total_panic + total_ignored;
+    if total == 0 {
+        if let Some(TestFilter::Exact(name)) = filter {
+            return Err(format!("no zero-argument test named '{name}'"));
+        }
+    }
     let failed = total_fail + total_panic;
     eprintln!();
     if failed == 0 {
@@ -500,7 +546,6 @@ pub fn run_test_command(
             total_panic,
             total_ignored
         );
-        let _ = total; // suppress unused
         Err(format!("{} test(s) failed", failed))
     }
 }

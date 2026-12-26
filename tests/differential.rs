@@ -273,7 +273,7 @@ impl Gen {
     fn string(&mut self, depth: u32) -> String {
         if depth == 0 || self.rng.chance(25) {
             return match self.some_var(Ty::Str) {
-                Some(v) if self.rng.chance(70) => v,
+                Some(v) if self.rng.chance(70) => format!("{v}.clone()"),
                 _ => self.lit_str(),
             };
         }
@@ -281,7 +281,7 @@ impl Gen {
         match self.rng.below(16) {
             13 => format!("to_str({})", self.float(d)),
             14 => match self.some_var(Ty::Tuple) {
-                Some(t) => format!("{t}.1"),
+                Some(t) => format!("{t}.1.clone()"),
                 None => self.lit_str(),
             },
             15 => match self.some_var(Ty::Map) {
@@ -310,7 +310,7 @@ impl Gen {
                 None => self.lit_str(),
             },
             9 => match self.some_var(Ty::Rec) {
-                Some(r) => format!("{r}.b"),
+                Some(r) => format!("{r}.b.clone()"),
                 None => self.lit_str(),
             },
             10 => format!(
@@ -407,7 +407,7 @@ impl Gen {
             Ty::Int => self.int(depth),
             Ty::Str => self.string(depth),
             Ty::Bool => self.boolean(depth),
-            Ty::IntList => self.int_list(),
+            Ty::IntList => format!("{}.clone()", self.int_list()),
             _ => unreachable!("helpers take i64, str, bool and list<i64>"),
         }
     }
@@ -433,7 +433,7 @@ impl Gen {
                 for _ in 0..1 + self.rng.below(3) {
                     let (a, b, c) = (self.int(1), self.string(1), self.int_list());
                     out.push_str(&format!(
-                        "{pad}push({name}, Rec {{ a: {a}, b: {b}, c: {c} }});\n"
+                        "{pad}push({name}, Rec {{ a: {a}, b: {b}, c: {c}.clone() }});\n"
                     ));
                 }
                 self.declare(&name, Ty::RecList, false);
@@ -536,7 +536,7 @@ impl Gen {
                 let name = self.fresh("r");
                 let (a, b, c) = (self.int(2), self.string(2), self.int_list());
                 out.push_str(&format!(
-                    "{pad}var {name} = Rec {{ a: {a}, b: {b}, c: {c} }};\n"
+                    "{pad}var {name} = Rec {{ a: {a}, b: {b}, c: {c}.clone() }};\n"
                 ));
                 self.declare(&name, Ty::Rec, true);
             }

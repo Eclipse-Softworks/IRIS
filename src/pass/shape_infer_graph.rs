@@ -7,7 +7,7 @@
 //! Registered ops (Phase 4 + Phase 6):
 //! - `Dense`, `Linear`    — replaces last dim with `units` hyperparameter
 //! - `Softmax`, `ReLU`, `Sigmoid`, `Tanh`, `GELU`, `Add` — identity (same shape out)
-//! - `Concat(axis=N)`     — sums dim[N] across all inputs
+//! - `Concat(axis=N)`     — sums `dim[N]` across all inputs
 //! - `BatchNorm`, `Dropout`, `LayerNorm` — identity (passthrough shape)
 //! - `MaxPool(stride=S)`, `AvgPool(stride=S)` — divide the last 2 spatial dims by S (default 2)
 //! - `GlobalAveragePool`, `GlobalMaxPool` — collapse last 2 spatial dims to 1

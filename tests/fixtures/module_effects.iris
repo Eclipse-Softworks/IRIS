@@ -1,0 +1,14 @@
+// Imported by test_builtin_name_in_module.iris, which shadows both builtins.
+extern def echo(s: str) -> str
+
+pub def by_handler(s: str) -> str {
+    handle { echo(s) } with {
+        echo(text) -> resume(k) => k(to_upper(text))
+    }
+}
+
+pub def by_spawn(s: str) -> i64 {
+    val ch = channel()
+    spawn { send(ch, list_len(split(s, ","))) }
+    recv(ch)
+}

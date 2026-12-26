@@ -108,6 +108,99 @@ pub choice UiIcon {
     Grip,
     MoreHorizontal,
     MoreVertical,
+    FolderOpen,
+    FolderPlus,
+    FilePlus,
+    FileText,
+    Archive,
+    Inbox,
+    Paperclip,
+    Printer,
+    Scissors,
+    Bold,
+    Italic,
+    Underline,
+    AlignLeft,
+    AlignCenter,
+    AlignRight,
+    Table,
+    SortAsc,
+    SortDesc,
+    Pin,
+    Send,
+    Message,
+    Users,
+    Keyboard,
+    Monitor,
+    Phone,
+    Microphone,
+    Video,
+    Headphones,
+    Repeat,
+    Text,
+    Heading,
+    Quote,
+    Strikethrough,
+    Pilcrow,
+    Indent,
+    Outdent,
+    WrapText,
+    Braces,
+    Brackets,
+    Hash,
+    AtSign,
+    Eraser,
+    PenTool,
+    Highlighter,
+    Ruler,
+    MousePointer,
+    Move,
+    Resize,
+    Magnet,
+    Columns,
+    Rows,
+    PanelTop,
+    PanelBottom,
+    Layout,
+    Split,
+    Tree,
+    Expand,
+    Shrink,
+    Square,
+    Circle,
+    Triangle,
+    Diamond,
+    Hexagon,
+    Contrast,
+    Droplet,
+    Pipette,
+    Brush,
+    Swatches,
+    CalendarCheck,
+    CalendarPlus,
+    Timer,
+    Hourglass,
+    Alarm,
+    FastForward,
+    Rewind,
+    SkipBack,
+    SkipForward,
+    Music,
+    Cast,
+    Battery,
+    Plug,
+    Power,
+    Server,
+    HardDrive,
+    Bluetooth,
+    WifiOff,
+    Map,
+    Navigation,
+    Flag,
+    Route,
+    Gauge,
+    BarChart,
+    PieChart,
 }
 
 /// Canonical 24x24 SVG path `d` data for `icon`.
@@ -212,6 +305,99 @@ pub def icon_svg_path(icon: UiIcon) -> str {
         UiIcon.Grip => "M9 5h1 M9 12h1 M9 19h1 M15 5h1 M15 12h1 M15 19h1",
         UiIcon.MoreHorizontal => "M5 12h.5 M12 12h.5 M19 12h.5",
         UiIcon.MoreVertical => "M12 5h.01 M12 12h.01 M12 19h.01",
+        UiIcon.FolderOpen => "M3 17V5h7l2 2h9v3 M2 19l3-9h17l-3 9z",
+        UiIcon.FolderPlus => "M3 19V5h7l2 2h9v12z M9 13h6 M12 10v6",
+        UiIcon.FilePlus => "M5 3h9l5 5v13H5z M14 3v5h5 M9 14h6 M12 11v6",
+        UiIcon.FileText => "M5 3h9l5 5v13H5z M14 3v5h5 M9 12h6 M9 16h5",
+        UiIcon.Archive => "M3 4h18v5H3z M5 9v11h14V9 M10 13h4",
+        UiIcon.Inbox => "M3 13l3-9h12l3 9v7H3z M3 13h5l2 3h4l2-3h5",
+        UiIcon.Paperclip => "M8 13l8-8a3 3 0 0 1 4 4L10 19a5 5 0 0 1-7-7l9-9 M8 13a1 1 0 0 0 2 2l7-7",
+        UiIcon.Printer => "M7 9V3h10v6 M7 17H3V9h18v8h-4 M7 14h10v7H7z M17 11.5h1",
+        UiIcon.Scissors => "M9 6a3 3 0 1 0-6 0 3 3 0 0 0 6 0z M9 18a3 3 0 1 0-6 0 3 3 0 0 0 6 0z M8 8l12 12 M8 16L20 4",
+        UiIcon.Bold => "M7 4h6a4 4 0 0 1 0 8H7z M7 12h7a4 4 0 0 1 0 8H7z",
+        UiIcon.Italic => "M10 4h9 M5 20h9 M15 4L9 20",
+        UiIcon.Underline => "M6 4v7a6 6 0 0 0 12 0V4 M4 21h16",
+        UiIcon.AlignLeft => "M4 5h16 M4 10h10 M4 15h16 M4 20h8",
+        UiIcon.AlignCenter => "M4 5h16 M7 10h10 M4 15h16 M8 20h8",
+        UiIcon.AlignRight => "M4 5h16 M10 10h10 M4 15h16 M12 20h8",
+        UiIcon.Table => "M3 4h18v16H3z M3 9h18 M3 14h18 M10 9v11",
+        UiIcon.SortAsc => "M7 20V4L3 8 M7 4l4 4 M13 7h3 M13 12h5 M13 17h8",
+        UiIcon.SortDesc => "M7 4v16l-4-4 M7 20l4-4 M13 7h8 M13 12h5 M13 17h3",
+        UiIcon.Pin => "M7 4h10 M9 4l-1 7-3 3h14l-3-3-1-7 M12 14v7",
+        UiIcon.Send => "M3 4l18 8-18 8 3-8z M6 12h15",
+        UiIcon.Message => "M4 4h16v13H9l-5 4z M8 9h8 M8 13h5",
+        UiIcon.Users => "M12 8a4 4 0 1 0-8 0 4 4 0 0 0 8 0z M2 20v-1a6 5 0 0 1 12 0v1 M16 5a3 3 0 0 1 0 6 M17 14q5 1 5 6",
+        UiIcon.Keyboard => "M2 5h20v14H2z M5 9h1 M9 9h1 M13 9h1 M17 9h1 M5 12h1 M9 12h1 M13 12h1 M17 12h1 M8 15h8",
+        UiIcon.Monitor => "M3 4h18v12H3z M12 16v4 M8 20h8",
+        UiIcon.Phone => "M6 2h12v20H6z M10 18h4",
+        UiIcon.Microphone => "M9 6a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0z M5 11a7 7 0 0 0 14 0 M12 18v3 M9 21h6",
+        UiIcon.Video => "M3 6h12v12H3z M15 10l6-4v12l-6-4",
+        UiIcon.Headphones => "M3 17v-5a9 9 0 0 1 18 0v5 M3 13h4v7H3z M21 13h-4v7h4z",
+        UiIcon.Repeat => "M4 11V7h15l-4-4 M19 7l-4 4 M20 13v4H5l4 4 M5 17l4-4",
+        UiIcon.Text => "M4 7V4h16v3M12 4v16M8 20h8",
+        UiIcon.Heading => "M5 4v16M17 4v16M5 12h12M20 16l2-2v6",
+        UiIcon.Quote => "M3 6h7v8l-5 5M3 6v7h7M14 6h7v8l-5 5M14 6v7h7",
+        UiIcon.Strikethrough => "M18 7Q15 2 9 5Q4 8 10 12M3 12h18M14 12Q20 16 15 19Q9 22 5 17",
+        UiIcon.Pilcrow => "M19 4H9a5 5 0 0 0 0 10h2M11 4v16M16 4v16",
+        UiIcon.Indent => "M4 4h16M4 20h16M12 9h8M12 15h8M4 9l4 3-4 3",
+        UiIcon.Outdent => "M4 4h16M4 20h16M12 9h8M12 15h8M8 9l-4 3 4 3",
+        UiIcon.WrapText => "M3 6h17M3 11h14a4 4 0 0 1 0 8h-4l3-3M13 19l3 3M3 16h5",
+        UiIcon.Braces => "M9 3H7v6l-3 3 3 3v6h2M15 3h2v6l3 3-3 3v6h-2",
+        UiIcon.Brackets => "M9 3H5v18h4M15 3h4v18h-4",
+        UiIcon.Hash => "M10 3L6 21M18 3l-4 18M4 9h17M3 15h17",
+        UiIcon.AtSign => "M16 12a4 4 0 1 0-8 0 4 4 0 0 0 8 0M16 8v6q3 5 5-1A9 9 0 1 0 16 20",
+        UiIcon.Eraser => "M3 14L14 3l7 7-10 10H9zM8 9l7 7M11 20h10",
+        UiIcon.PenTool => "M4 4l13 4 3 8-4 4-8-3zM4 4l8 8M12 13h1M14 21l7-7",
+        UiIcon.Highlighter => "M5 15L16 4l4 4-11 11zM3 21l3-5M11 21h10",
+        UiIcon.Ruler => "M3 15L15 3l6 6L9 21zM7 11l3 3M11 7l3 3M15 3l3 3",
+        UiIcon.MousePointer => "M4 3l16 9-7 2-2 7z",
+        UiIcon.Move => "M3 12h18M12 3v18M6 9l-3 3 3 3M18 9l3 3-3 3M9 6l3-3 3 3M9 18l3 3 3-3",
+        UiIcon.Resize => "M4 11V4h7M4 4l16 16M13 20h7v-7",
+        UiIcon.Magnet => "M3 4h6v10a3 3 0 0 0 6 0V4h6v10a9 9 0 0 1-18 0zM3 9h6M15 9h6",
+        UiIcon.Columns => "M3 4h18v16H3zM9 4v16M15 4v16",
+        UiIcon.Rows => "M3 4h18v16H3zM3 9h18M3 15h18",
+        UiIcon.PanelTop => "M3 4h18v16H3zM3 10h18",
+        UiIcon.PanelBottom => "M3 4h18v16H3zM3 14h18",
+        UiIcon.Layout => "M3 4h18v16H3zM3 10h18M10 10v10",
+        UiIcon.Split => "M3 5h7v14H3zM14 5h7v14h-7z",
+        UiIcon.Tree => "M5 3v15h5M5 8h5M11 5h9v6h-9zM11 15h9v6h-9z",
+        UiIcon.Expand => "M4 9V4h5M15 4h5v5M4 15v5h5M15 20h5v-5",
+        UiIcon.Shrink => "M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5",
+        UiIcon.Square => "M4 4h16v16H4z",
+        UiIcon.Circle => "M21 12a9 9 0 1 0-18 0 9 9 0 0 0 18 0z",
+        UiIcon.Triangle => "M12 3L2 21h20z",
+        UiIcon.Diamond => "M12 2l10 10-10 10L2 12z",
+        UiIcon.Hexagon => "M12 2l9 5v10l-9 5-9-5V7z",
+        UiIcon.Contrast => "M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18zM12 3v18M15 7v10M18 10v4",
+        UiIcon.Droplet => "M12 2Q5 11 5 14a7 7 0 0 0 14 0Q19 11 12 2z",
+        UiIcon.Pipette => "M6 14l9-9 4 4-9 9H6zM4 20l2-2M12 4l8 8M16 6l4-4 2 2-4 4",
+        UiIcon.Brush => "M9 14L19 3l2 2-9 12zM9 14q-4-1-4 4l-2 3q10 0 9-4",
+        UiIcon.Swatches => "M4 3h6v15a3 3 0 1 1-6 0zM10 10l6-6 4 4-11 12M14 15h7v6H7M7 17v1",
+        UiIcon.CalendarCheck => "M3 5h18v16H3zM7 3v4M17 3v4M3 10h18M8 15l3 3 5-5",
+        UiIcon.CalendarPlus => "M3 5h18v16H3zM7 3v4M17 3v4M3 10h18M9 15h6M12 12v6",
+        UiIcon.Timer => "M20 13a8 8 0 1 0-16 0 8 8 0 1 0 16 0M9 2h6M12 2v3M12 13l3-4M18 7l2-2",
+        UiIcon.Hourglass => "M5 3h14M5 21h14M7 3v4l10 10v4M17 3v4L7 17v4",
+        UiIcon.Alarm => "M20 13a8 8 0 1 0-16 0 8 8 0 1 0 16 0M12 9v4l3 2M3 6l4-4M17 2l4 4",
+        UiIcon.FastForward => "M3 5l9 7-9 7zM12 5l9 7-9 7z",
+        UiIcon.Rewind => "M21 5l-9 7 9 7zM12 5l-9 7 9 7z",
+        UiIcon.SkipBack => "M5 5v14M19 5L8 12l11 7z",
+        UiIcon.SkipForward => "M19 5v14M5 5l11 7-11 7z",
+        UiIcon.Music => "M9 17V5l11-2v12M9 17a3 3 0 1 0-6 0 3 3 0 0 0 6 0M20 15a3 3 0 1 0-6 0 3 3 0 0 0 6 0",
+        UiIcon.Cast => "M3 8V4h18v15h-8M3 12a7 7 0 0 1 7 7M3 16a3 3 0 0 1 3 3M3 19h.1",
+        UiIcon.Battery => "M2 7h17v10H2zM22 10v4M5 10v4M8 10v4",
+        UiIcon.Plug => "M6 8h12v3a6 6 0 0 1-12 0zM9 3v5M15 3v5M12 17v4",
+        UiIcon.Power => "M12 3v9M7 6a8 8 0 1 0 10 0",
+        UiIcon.Server => "M3 4h18v6H3zM3 14h18v6H3zM6 7h1M6 17h1",
+        UiIcon.HardDrive => "M3 13l3-9h12l3 9v7H3zM3 13h18M6 16h1M10 16h1",
+        UiIcon.Bluetooth => "M5 6l13 12-6 4V2l6 4L5 18",
+        UiIcon.WifiOff => "M3 3l18 18M8 6q7-3 13 2M3 8l2-1M6 12l3-2M15 10l3 2M9 16q3-2 6 0M12 19h.1",
+        UiIcon.Map => "M3 6l6-3 6 3 6-3v15l-6 3-6-3-6 3zM9 3v15M15 6v15",
+        UiIcon.Navigation => "M3 11L21 3l-8 18-2-8z",
+        UiIcon.Flag => "M5 21V4q4-3 8 0t7 0v10q-3 3-7 0t-8 0",
+        UiIcon.Route => "M6 5h11a4 4 0 0 1 0 8H7a3 3 0 0 0 0 6h11M4 3h4v4H4zM16 17h4v4h-4z",
+        UiIcon.Gauge => "M3 17a10 10 0 1 1 18 0M12 15l5-6M5 12h2M12 6v2",
+        UiIcon.BarChart => "M3 20h18M5 16V9h3v7zM11 16V4h3v12zM17 16v-5h3v5z",
+        UiIcon.PieChart => "M11 3a9 9 0 1 0 10 10H11zM14 2v8h8a9 9 0 0 0-8-8z",
     }
 }
 
@@ -259,7 +445,7 @@ pub def draw_icon_styled(
 /// Draw an arbitrary custom 24x24 SVG path `d` string into `r`.
 pub def draw_svg_icon(
     buf: DrawBuffer,
-    path_data: str,
+    path_data: &str,
     r: UiRect,
     stroke: UiColor,
     fill: UiColor,
@@ -277,298 +463,812 @@ pub def draw_svg_icon(
     )
 }
 
-/// Resolve a lowercase icon name (`"search"`, `"rocket"`, `"sun"`, etc.) to `UiIcon`.
-pub def ui_icon_from_name(name: str) -> UiIcon {
+/// Canonical lowercase names in catalog order. Aliases are excluded.
+pub def ui_icon_names() -> list<str> effect alloc {
+    return list(
+        "search",
+        "plus",
+        "minus",
+        "close",
+        "check",
+        "chevron-left",
+        "chevron-right",
+        "chevron-up",
+        "chevron-down",
+        "arrow-left",
+        "arrow-right",
+        "arrow-up",
+        "arrow-down",
+        "play",
+        "pause",
+        "stop",
+        "refresh",
+        "rotate-ccw",
+        "settings",
+        "sliders",
+        "brain",
+        "network",
+        "chart",
+        "folder",
+        "file",
+        "bolt",
+        "shield",
+        "eye",
+        "eye-off",
+        "home",
+        "link",
+        "external-link",
+        "download",
+        "upload",
+        "copy",
+        "clipboard",
+        "save",
+        "undo",
+        "redo",
+        "share",
+        "spark",
+        "radio",
+        "layers",
+        "terminal",
+        "code",
+        "git-branch",
+        "package",
+        "rocket",
+        "clock",
+        "calendar",
+        "bell",
+        "mail",
+        "map-pin",
+        "user",
+        "lock",
+        "unlock",
+        "key",
+        "filter",
+        "grid",
+        "list",
+        "trash",
+        "edit",
+        "star",
+        "heart",
+        "bookmark",
+        "tag",
+        "cpu",
+        "database",
+        "globe",
+        "cloud",
+        "wifi",
+        "activity",
+        "search-small",
+        "info",
+        "warning",
+        "alert-circle",
+        "check-circle",
+        "help-circle",
+        "sun",
+        "moon",
+        "palette",
+        "menu",
+        "sidebar",
+        "panel-left",
+        "panel-right",
+        "maximize",
+        "minimize",
+        "volume",
+        "volume-mute",
+        "camera",
+        "image",
+        "compass",
+        "log-in",
+        "log-out",
+        "zoom-in",
+        "zoom-out",
+        "grip",
+        "more-horizontal",
+        "more-vertical",
+        "folder-open",
+        "folder-plus",
+        "file-plus",
+        "file-text",
+        "archive",
+        "inbox",
+        "paperclip",
+        "printer",
+        "scissors",
+        "bold",
+        "italic",
+        "underline",
+        "align-left",
+        "align-center",
+        "align-right",
+        "table",
+        "sort-asc",
+        "sort-desc",
+        "pin",
+        "send",
+        "message",
+        "users",
+        "keyboard",
+        "monitor",
+        "phone",
+        "microphone",
+        "video",
+        "headphones",
+        "repeat",
+        "text",
+        "heading",
+        "quote",
+        "strikethrough",
+        "pilcrow",
+        "indent",
+        "outdent",
+        "wrap-text",
+        "braces",
+        "brackets",
+        "hash",
+        "at-sign",
+        "eraser",
+        "pen-tool",
+        "highlighter",
+        "ruler",
+        "mouse-pointer",
+        "move",
+        "resize",
+        "magnet",
+        "columns",
+        "rows",
+        "panel-top",
+        "panel-bottom",
+        "layout",
+        "split",
+        "tree",
+        "expand",
+        "shrink",
+        "square",
+        "circle",
+        "triangle",
+        "diamond",
+        "hexagon",
+        "contrast",
+        "droplet",
+        "pipette",
+        "brush",
+        "swatches",
+        "calendar-check",
+        "calendar-plus",
+        "timer",
+        "hourglass",
+        "alarm",
+        "fast-forward",
+        "rewind",
+        "skip-back",
+        "skip-forward",
+        "music",
+        "cast",
+        "battery",
+        "plug",
+        "power",
+        "server",
+        "hard-drive",
+        "bluetooth",
+        "wifi-off",
+        "map",
+        "navigation",
+        "flag",
+        "route",
+        "gauge",
+        "bar-chart",
+        "pie-chart",
+    )
+}
+
+/// Lookup result distinguishing the Spark icon from the fallback for an unknown name.
+pub copy record UiIconLookup {
+    found: bool = false,
+    icon: UiIcon = UiIcon.Spark,
+}
+
+/// Resolve a lowercase icon name or alias and report whether it exists.
+pub def ui_lookup_icon(name: &str) -> UiIconLookup {
     if name == "search" {
-        return UiIcon.Search
+        return UiIconLookup { found: true, icon: UiIcon.Search }
     }
     if name == "plus" || name == "add" {
-        return UiIcon.Plus
+        return UiIconLookup { found: true, icon: UiIcon.Plus }
     }
     if name == "minus" {
-        return UiIcon.Minus
+        return UiIconLookup { found: true, icon: UiIcon.Minus }
     }
     if name == "close" || name == "x" {
-        return UiIcon.Close
+        return UiIconLookup { found: true, icon: UiIcon.Close }
     }
     if name == "check" {
-        return UiIcon.Check
+        return UiIconLookup { found: true, icon: UiIcon.Check }
     }
     if name == "chevron-left" {
-        return UiIcon.ChevronLeft
+        return UiIconLookup { found: true, icon: UiIcon.ChevronLeft }
     }
     if name == "chevron-right" {
-        return UiIcon.ChevronRight
+        return UiIconLookup { found: true, icon: UiIcon.ChevronRight }
     }
     if name == "chevron-up" {
-        return UiIcon.ChevronUp
+        return UiIconLookup { found: true, icon: UiIcon.ChevronUp }
     }
     if name == "chevron-down" {
-        return UiIcon.ChevronDown
+        return UiIconLookup { found: true, icon: UiIcon.ChevronDown }
     }
     if name == "arrow-left" {
-        return UiIcon.ArrowLeft
+        return UiIconLookup { found: true, icon: UiIcon.ArrowLeft }
     }
     if name == "arrow-right" {
-        return UiIcon.ArrowRight
+        return UiIconLookup { found: true, icon: UiIcon.ArrowRight }
     }
     if name == "arrow-up" {
-        return UiIcon.ArrowUp
+        return UiIconLookup { found: true, icon: UiIcon.ArrowUp }
     }
     if name == "arrow-down" {
-        return UiIcon.ArrowDown
+        return UiIconLookup { found: true, icon: UiIcon.ArrowDown }
     }
     if name == "play" {
-        return UiIcon.Play
+        return UiIconLookup { found: true, icon: UiIcon.Play }
     }
     if name == "pause" {
-        return UiIcon.Pause
+        return UiIconLookup { found: true, icon: UiIcon.Pause }
     }
     if name == "stop" {
-        return UiIcon.Stop
+        return UiIconLookup { found: true, icon: UiIcon.Stop }
     }
     if name == "refresh" {
-        return UiIcon.Refresh
+        return UiIconLookup { found: true, icon: UiIcon.Refresh }
+    }
+    if name == "rotate-ccw" {
+        return UiIconLookup { found: true, icon: UiIcon.RotateCcw }
     }
     if name == "settings" || name == "gear" {
-        return UiIcon.Settings
+        return UiIconLookup { found: true, icon: UiIcon.Settings }
     }
     if name == "sliders" {
-        return UiIcon.Sliders
+        return UiIconLookup { found: true, icon: UiIcon.Sliders }
     }
     if name == "brain" {
-        return UiIcon.Brain
+        return UiIconLookup { found: true, icon: UiIcon.Brain }
     }
     if name == "network" {
-        return UiIcon.Network
+        return UiIconLookup { found: true, icon: UiIcon.Network }
     }
     if name == "chart" {
-        return UiIcon.Chart
+        return UiIconLookup { found: true, icon: UiIcon.Chart }
     }
     if name == "folder" {
-        return UiIcon.Folder
+        return UiIconLookup { found: true, icon: UiIcon.Folder }
     }
     if name == "file" {
-        return UiIcon.File
+        return UiIconLookup { found: true, icon: UiIcon.File }
     }
     if name == "bolt" || name == "zap" {
-        return UiIcon.Bolt
+        return UiIconLookup { found: true, icon: UiIcon.Bolt }
     }
     if name == "shield" {
-        return UiIcon.Shield
+        return UiIconLookup { found: true, icon: UiIcon.Shield }
     }
     if name == "eye" {
-        return UiIcon.Eye
+        return UiIconLookup { found: true, icon: UiIcon.Eye }
     }
     if name == "eye-off" {
-        return UiIcon.EyeOff
+        return UiIconLookup { found: true, icon: UiIcon.EyeOff }
     }
     if name == "home" {
-        return UiIcon.Home
+        return UiIconLookup { found: true, icon: UiIcon.Home }
     }
     if name == "link" {
-        return UiIcon.Link
+        return UiIconLookup { found: true, icon: UiIcon.Link }
     }
     if name == "external-link" {
-        return UiIcon.ExternalLink
+        return UiIconLookup { found: true, icon: UiIcon.ExternalLink }
     }
     if name == "download" {
-        return UiIcon.Download
+        return UiIconLookup { found: true, icon: UiIcon.Download }
     }
     if name == "upload" {
-        return UiIcon.Upload
+        return UiIconLookup { found: true, icon: UiIcon.Upload }
     }
     if name == "copy" {
-        return UiIcon.Copy
+        return UiIconLookup { found: true, icon: UiIcon.Copy }
     }
     if name == "clipboard" {
-        return UiIcon.Clipboard
+        return UiIconLookup { found: true, icon: UiIcon.Clipboard }
     }
     if name == "save" {
-        return UiIcon.Save
+        return UiIconLookup { found: true, icon: UiIcon.Save }
     }
     if name == "undo" {
-        return UiIcon.Undo
+        return UiIconLookup { found: true, icon: UiIcon.Undo }
     }
     if name == "redo" {
-        return UiIcon.Redo
+        return UiIconLookup { found: true, icon: UiIcon.Redo }
     }
     if name == "share" {
-        return UiIcon.Share
+        return UiIconLookup { found: true, icon: UiIcon.Share }
     }
     if name == "spark" {
-        return UiIcon.Spark
+        return UiIconLookup { found: true, icon: UiIcon.Spark }
     }
     if name == "radio" {
-        return UiIcon.Radio
+        return UiIconLookup { found: true, icon: UiIcon.Radio }
     }
     if name == "layers" {
-        return UiIcon.Layers
+        return UiIconLookup { found: true, icon: UiIcon.Layers }
     }
     if name == "terminal" {
-        return UiIcon.Terminal
+        return UiIconLookup { found: true, icon: UiIcon.Terminal }
     }
     if name == "code" {
-        return UiIcon.Code
+        return UiIconLookup { found: true, icon: UiIcon.Code }
     }
     if name == "git-branch" {
-        return UiIcon.GitBranch
+        return UiIconLookup { found: true, icon: UiIcon.GitBranch }
     }
     if name == "package" {
-        return UiIcon.Package
+        return UiIconLookup { found: true, icon: UiIcon.Package }
     }
     if name == "rocket" {
-        return UiIcon.Rocket
+        return UiIconLookup { found: true, icon: UiIcon.Rocket }
     }
     if name == "clock" {
-        return UiIcon.Clock
+        return UiIconLookup { found: true, icon: UiIcon.Clock }
     }
     if name == "calendar" {
-        return UiIcon.Calendar
+        return UiIconLookup { found: true, icon: UiIcon.Calendar }
     }
     if name == "bell" {
-        return UiIcon.Bell
+        return UiIconLookup { found: true, icon: UiIcon.Bell }
     }
     if name == "mail" {
-        return UiIcon.Mail
+        return UiIconLookup { found: true, icon: UiIcon.Mail }
     }
     if name == "map-pin" {
-        return UiIcon.MapPin
+        return UiIconLookup { found: true, icon: UiIcon.MapPin }
     }
     if name == "user" {
-        return UiIcon.User
+        return UiIconLookup { found: true, icon: UiIcon.User }
     }
     if name == "lock" {
-        return UiIcon.Lock
+        return UiIconLookup { found: true, icon: UiIcon.Lock }
     }
     if name == "unlock" {
-        return UiIcon.Unlock
+        return UiIconLookup { found: true, icon: UiIcon.Unlock }
     }
     if name == "key" {
-        return UiIcon.Key
+        return UiIconLookup { found: true, icon: UiIcon.Key }
     }
     if name == "filter" {
-        return UiIcon.Filter
+        return UiIconLookup { found: true, icon: UiIcon.Filter }
     }
     if name == "grid" {
-        return UiIcon.Grid
+        return UiIconLookup { found: true, icon: UiIcon.Grid }
     }
     if name == "list" {
-        return UiIcon.List
+        return UiIconLookup { found: true, icon: UiIcon.List }
     }
     if name == "trash" {
-        return UiIcon.Trash
+        return UiIconLookup { found: true, icon: UiIcon.Trash }
     }
     if name == "edit" {
-        return UiIcon.Edit
+        return UiIconLookup { found: true, icon: UiIcon.Edit }
     }
     if name == "star" {
-        return UiIcon.Star
+        return UiIconLookup { found: true, icon: UiIcon.Star }
     }
     if name == "heart" {
-        return UiIcon.Heart
+        return UiIconLookup { found: true, icon: UiIcon.Heart }
     }
     if name == "bookmark" {
-        return UiIcon.Bookmark
+        return UiIconLookup { found: true, icon: UiIcon.Bookmark }
     }
     if name == "tag" {
-        return UiIcon.Tag
+        return UiIconLookup { found: true, icon: UiIcon.Tag }
     }
     if name == "cpu" {
-        return UiIcon.Cpu
+        return UiIconLookup { found: true, icon: UiIcon.Cpu }
     }
     if name == "database" {
-        return UiIcon.Database
+        return UiIconLookup { found: true, icon: UiIcon.Database }
     }
     if name == "globe" {
-        return UiIcon.Globe
+        return UiIconLookup { found: true, icon: UiIcon.Globe }
     }
     if name == "cloud" {
-        return UiIcon.Cloud
+        return UiIconLookup { found: true, icon: UiIcon.Cloud }
     }
     if name == "wifi" {
-        return UiIcon.Wifi
+        return UiIconLookup { found: true, icon: UiIcon.Wifi }
     }
     if name == "activity" {
-        return UiIcon.Activity
+        return UiIconLookup { found: true, icon: UiIcon.Activity }
+    }
+    if name == "search-small" {
+        return UiIconLookup { found: true, icon: UiIcon.SearchSmall }
     }
     if name == "info" {
-        return UiIcon.Info
+        return UiIconLookup { found: true, icon: UiIcon.Info }
     }
     if name == "warning" {
-        return UiIcon.Warning
+        return UiIconLookup { found: true, icon: UiIcon.Warning }
     }
     if name == "alert-circle" {
-        return UiIcon.AlertCircle
+        return UiIconLookup { found: true, icon: UiIcon.AlertCircle }
     }
     if name == "check-circle" {
-        return UiIcon.CheckCircle
+        return UiIconLookup { found: true, icon: UiIcon.CheckCircle }
     }
     if name == "help-circle" {
-        return UiIcon.HelpCircle
+        return UiIconLookup { found: true, icon: UiIcon.HelpCircle }
     }
     if name == "sun" {
-        return UiIcon.Sun
+        return UiIconLookup { found: true, icon: UiIcon.Sun }
     }
     if name == "moon" {
-        return UiIcon.Moon
+        return UiIconLookup { found: true, icon: UiIcon.Moon }
     }
     if name == "palette" {
-        return UiIcon.Palette
+        return UiIconLookup { found: true, icon: UiIcon.Palette }
     }
     if name == "menu" {
-        return UiIcon.Menu
+        return UiIconLookup { found: true, icon: UiIcon.Menu }
     }
     if name == "sidebar" {
-        return UiIcon.Sidebar
+        return UiIconLookup { found: true, icon: UiIcon.Sidebar }
     }
     if name == "panel-left" {
-        return UiIcon.PanelLeft
+        return UiIconLookup { found: true, icon: UiIcon.PanelLeft }
     }
     if name == "panel-right" {
-        return UiIcon.PanelRight
+        return UiIconLookup { found: true, icon: UiIcon.PanelRight }
     }
     if name == "maximize" {
-        return UiIcon.Maximize
+        return UiIconLookup { found: true, icon: UiIcon.Maximize }
     }
     if name == "minimize" {
-        return UiIcon.Minimize
+        return UiIconLookup { found: true, icon: UiIcon.Minimize }
     }
     if name == "volume" {
-        return UiIcon.Volume
+        return UiIconLookup { found: true, icon: UiIcon.Volume }
     }
     if name == "volume-mute" {
-        return UiIcon.VolumeMute
+        return UiIconLookup { found: true, icon: UiIcon.VolumeMute }
     }
     if name == "camera" {
-        return UiIcon.Camera
+        return UiIconLookup { found: true, icon: UiIcon.Camera }
     }
     if name == "image" {
-        return UiIcon.Image
+        return UiIconLookup { found: true, icon: UiIcon.Image }
     }
     if name == "compass" {
-        return UiIcon.Compass
+        return UiIconLookup { found: true, icon: UiIcon.Compass }
     }
     if name == "log-in" {
-        return UiIcon.LogIn
+        return UiIconLookup { found: true, icon: UiIcon.LogIn }
     }
     if name == "log-out" {
-        return UiIcon.LogOut
+        return UiIconLookup { found: true, icon: UiIcon.LogOut }
     }
     if name == "zoom-in" {
-        return UiIcon.ZoomIn
+        return UiIconLookup { found: true, icon: UiIcon.ZoomIn }
     }
     if name == "zoom-out" {
-        return UiIcon.ZoomOut
+        return UiIconLookup { found: true, icon: UiIcon.ZoomOut }
     }
     if name == "grip" {
-        return UiIcon.Grip
+        return UiIconLookup { found: true, icon: UiIcon.Grip }
     }
     if name == "more-horizontal" {
-        return UiIcon.MoreHorizontal
+        return UiIconLookup { found: true, icon: UiIcon.MoreHorizontal }
     }
     if name == "more-vertical" {
-        return UiIcon.MoreVertical
+        return UiIconLookup { found: true, icon: UiIcon.MoreVertical }
     }
-    return UiIcon.Spark
+    if name == "folder-open" {
+        return UiIconLookup { found: true, icon: UiIcon.FolderOpen }
+    }
+    if name == "folder-plus" {
+        return UiIconLookup { found: true, icon: UiIcon.FolderPlus }
+    }
+    if name == "file-plus" {
+        return UiIconLookup { found: true, icon: UiIcon.FilePlus }
+    }
+    if name == "file-text" {
+        return UiIconLookup { found: true, icon: UiIcon.FileText }
+    }
+    if name == "archive" {
+        return UiIconLookup { found: true, icon: UiIcon.Archive }
+    }
+    if name == "inbox" {
+        return UiIconLookup { found: true, icon: UiIcon.Inbox }
+    }
+    if name == "paperclip" {
+        return UiIconLookup { found: true, icon: UiIcon.Paperclip }
+    }
+    if name == "printer" {
+        return UiIconLookup { found: true, icon: UiIcon.Printer }
+    }
+    if name == "scissors" {
+        return UiIconLookup { found: true, icon: UiIcon.Scissors }
+    }
+    if name == "bold" {
+        return UiIconLookup { found: true, icon: UiIcon.Bold }
+    }
+    if name == "italic" {
+        return UiIconLookup { found: true, icon: UiIcon.Italic }
+    }
+    if name == "underline" {
+        return UiIconLookup { found: true, icon: UiIcon.Underline }
+    }
+    if name == "align-left" {
+        return UiIconLookup { found: true, icon: UiIcon.AlignLeft }
+    }
+    if name == "align-center" {
+        return UiIconLookup { found: true, icon: UiIcon.AlignCenter }
+    }
+    if name == "align-right" {
+        return UiIconLookup { found: true, icon: UiIcon.AlignRight }
+    }
+    if name == "table" {
+        return UiIconLookup { found: true, icon: UiIcon.Table }
+    }
+    if name == "sort-asc" {
+        return UiIconLookup { found: true, icon: UiIcon.SortAsc }
+    }
+    if name == "sort-desc" {
+        return UiIconLookup { found: true, icon: UiIcon.SortDesc }
+    }
+    if name == "pin" {
+        return UiIconLookup { found: true, icon: UiIcon.Pin }
+    }
+    if name == "send" {
+        return UiIconLookup { found: true, icon: UiIcon.Send }
+    }
+    if name == "message" {
+        return UiIconLookup { found: true, icon: UiIcon.Message }
+    }
+    if name == "users" {
+        return UiIconLookup { found: true, icon: UiIcon.Users }
+    }
+    if name == "keyboard" {
+        return UiIconLookup { found: true, icon: UiIcon.Keyboard }
+    }
+    if name == "monitor" {
+        return UiIconLookup { found: true, icon: UiIcon.Monitor }
+    }
+    if name == "phone" {
+        return UiIconLookup { found: true, icon: UiIcon.Phone }
+    }
+    if name == "microphone" {
+        return UiIconLookup { found: true, icon: UiIcon.Microphone }
+    }
+    if name == "video" {
+        return UiIconLookup { found: true, icon: UiIcon.Video }
+    }
+    if name == "headphones" {
+        return UiIconLookup { found: true, icon: UiIcon.Headphones }
+    }
+    if name == "repeat" {
+        return UiIconLookup { found: true, icon: UiIcon.Repeat }
+    }
+    if name == "text" {
+        return UiIconLookup { found: true, icon: UiIcon.Text }
+    }
+    if name == "heading" {
+        return UiIconLookup { found: true, icon: UiIcon.Heading }
+    }
+    if name == "quote" {
+        return UiIconLookup { found: true, icon: UiIcon.Quote }
+    }
+    if name == "strikethrough" {
+        return UiIconLookup { found: true, icon: UiIcon.Strikethrough }
+    }
+    if name == "pilcrow" {
+        return UiIconLookup { found: true, icon: UiIcon.Pilcrow }
+    }
+    if name == "indent" {
+        return UiIconLookup { found: true, icon: UiIcon.Indent }
+    }
+    if name == "outdent" {
+        return UiIconLookup { found: true, icon: UiIcon.Outdent }
+    }
+    if name == "wrap-text" {
+        return UiIconLookup { found: true, icon: UiIcon.WrapText }
+    }
+    if name == "braces" {
+        return UiIconLookup { found: true, icon: UiIcon.Braces }
+    }
+    if name == "brackets" {
+        return UiIconLookup { found: true, icon: UiIcon.Brackets }
+    }
+    if name == "hash" {
+        return UiIconLookup { found: true, icon: UiIcon.Hash }
+    }
+    if name == "at-sign" {
+        return UiIconLookup { found: true, icon: UiIcon.AtSign }
+    }
+    if name == "eraser" {
+        return UiIconLookup { found: true, icon: UiIcon.Eraser }
+    }
+    if name == "pen-tool" {
+        return UiIconLookup { found: true, icon: UiIcon.PenTool }
+    }
+    if name == "highlighter" {
+        return UiIconLookup { found: true, icon: UiIcon.Highlighter }
+    }
+    if name == "ruler" {
+        return UiIconLookup { found: true, icon: UiIcon.Ruler }
+    }
+    if name == "mouse-pointer" {
+        return UiIconLookup { found: true, icon: UiIcon.MousePointer }
+    }
+    if name == "move" {
+        return UiIconLookup { found: true, icon: UiIcon.Move }
+    }
+    if name == "resize" {
+        return UiIconLookup { found: true, icon: UiIcon.Resize }
+    }
+    if name == "magnet" {
+        return UiIconLookup { found: true, icon: UiIcon.Magnet }
+    }
+    if name == "columns" {
+        return UiIconLookup { found: true, icon: UiIcon.Columns }
+    }
+    if name == "rows" {
+        return UiIconLookup { found: true, icon: UiIcon.Rows }
+    }
+    if name == "panel-top" {
+        return UiIconLookup { found: true, icon: UiIcon.PanelTop }
+    }
+    if name == "panel-bottom" {
+        return UiIconLookup { found: true, icon: UiIcon.PanelBottom }
+    }
+    if name == "layout" {
+        return UiIconLookup { found: true, icon: UiIcon.Layout }
+    }
+    if name == "split" {
+        return UiIconLookup { found: true, icon: UiIcon.Split }
+    }
+    if name == "tree" {
+        return UiIconLookup { found: true, icon: UiIcon.Tree }
+    }
+    if name == "expand" {
+        return UiIconLookup { found: true, icon: UiIcon.Expand }
+    }
+    if name == "shrink" {
+        return UiIconLookup { found: true, icon: UiIcon.Shrink }
+    }
+    if name == "square" {
+        return UiIconLookup { found: true, icon: UiIcon.Square }
+    }
+    if name == "circle" {
+        return UiIconLookup { found: true, icon: UiIcon.Circle }
+    }
+    if name == "triangle" {
+        return UiIconLookup { found: true, icon: UiIcon.Triangle }
+    }
+    if name == "diamond" {
+        return UiIconLookup { found: true, icon: UiIcon.Diamond }
+    }
+    if name == "hexagon" {
+        return UiIconLookup { found: true, icon: UiIcon.Hexagon }
+    }
+    if name == "contrast" {
+        return UiIconLookup { found: true, icon: UiIcon.Contrast }
+    }
+    if name == "droplet" {
+        return UiIconLookup { found: true, icon: UiIcon.Droplet }
+    }
+    if name == "pipette" {
+        return UiIconLookup { found: true, icon: UiIcon.Pipette }
+    }
+    if name == "brush" {
+        return UiIconLookup { found: true, icon: UiIcon.Brush }
+    }
+    if name == "swatches" {
+        return UiIconLookup { found: true, icon: UiIcon.Swatches }
+    }
+    if name == "calendar-check" {
+        return UiIconLookup { found: true, icon: UiIcon.CalendarCheck }
+    }
+    if name == "calendar-plus" {
+        return UiIconLookup { found: true, icon: UiIcon.CalendarPlus }
+    }
+    if name == "timer" {
+        return UiIconLookup { found: true, icon: UiIcon.Timer }
+    }
+    if name == "hourglass" {
+        return UiIconLookup { found: true, icon: UiIcon.Hourglass }
+    }
+    if name == "alarm" {
+        return UiIconLookup { found: true, icon: UiIcon.Alarm }
+    }
+    if name == "fast-forward" {
+        return UiIconLookup { found: true, icon: UiIcon.FastForward }
+    }
+    if name == "rewind" {
+        return UiIconLookup { found: true, icon: UiIcon.Rewind }
+    }
+    if name == "skip-back" {
+        return UiIconLookup { found: true, icon: UiIcon.SkipBack }
+    }
+    if name == "skip-forward" {
+        return UiIconLookup { found: true, icon: UiIcon.SkipForward }
+    }
+    if name == "music" {
+        return UiIconLookup { found: true, icon: UiIcon.Music }
+    }
+    if name == "cast" {
+        return UiIconLookup { found: true, icon: UiIcon.Cast }
+    }
+    if name == "battery" {
+        return UiIconLookup { found: true, icon: UiIcon.Battery }
+    }
+    if name == "plug" {
+        return UiIconLookup { found: true, icon: UiIcon.Plug }
+    }
+    if name == "power" {
+        return UiIconLookup { found: true, icon: UiIcon.Power }
+    }
+    if name == "server" {
+        return UiIconLookup { found: true, icon: UiIcon.Server }
+    }
+    if name == "hard-drive" {
+        return UiIconLookup { found: true, icon: UiIcon.HardDrive }
+    }
+    if name == "bluetooth" {
+        return UiIconLookup { found: true, icon: UiIcon.Bluetooth }
+    }
+    if name == "wifi-off" {
+        return UiIconLookup { found: true, icon: UiIcon.WifiOff }
+    }
+    if name == "map" {
+        return UiIconLookup { found: true, icon: UiIcon.Map }
+    }
+    if name == "navigation" {
+        return UiIconLookup { found: true, icon: UiIcon.Navigation }
+    }
+    if name == "flag" {
+        return UiIconLookup { found: true, icon: UiIcon.Flag }
+    }
+    if name == "route" {
+        return UiIconLookup { found: true, icon: UiIcon.Route }
+    }
+    if name == "gauge" {
+        return UiIconLookup { found: true, icon: UiIcon.Gauge }
+    }
+    if name == "bar-chart" {
+        return UiIconLookup { found: true, icon: UiIcon.BarChart }
+    }
+    if name == "pie-chart" {
+        return UiIconLookup { found: true, icon: UiIcon.PieChart }
+    }
+    return UiIconLookup {}
+}
+
+/// Filter the complete catalog by case-insensitive name fragments, accepting spaces or underscores.
+pub def ui_search_icons(query: &str) -> list<str> effect alloc {
+    val names = ui_icon_names()
+    val terms = query.trim().to_lower().replace("_", " ").replace("-", " ").split(" ")
+    val hits: list<str> = list()
+    for i in 0..list_len(names) {
+        val name = list_get(names, i)
+        var matches = true
+        for j in 0..list_len(terms) {
+            val word = list_get(terms, j)
+            if len(word) > 0 && !contains(name, word) {
+                matches = false
+                break
+            }
+        }
+        if matches { list_push(hits, name) }
+    }
+    return hits
+}
+
+/// Resolve a lowercase name, falling back to Spark for compatibility.
+pub def ui_icon_from_name(name: &str) -> UiIcon {
+    return ui_lookup_icon(name).icon
 }

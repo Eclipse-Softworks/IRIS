@@ -6,7 +6,8 @@ choice Color {
 }
 
 def test_exhaustive_match() -> i64 {
-    val c = Color.Red when c {
+    val c = Color.Red
+    when c {
         Color.Red => 1,
         Color.Green => 2,
         Color.Blue => 3,
@@ -17,7 +18,8 @@ def test_exhaustive_match() -> i64 {
 }
 
 def test_non_exhaustive_match() -> i64 {
-    val c = Color.Red when c {
+    val c = Color.Red
+    when c {
         Color.Red => 1,
         Color.Green => 2,
         
@@ -30,7 +32,8 @@ def test_non_exhaustive_match() -> i64 {
 }
 
 def test_wildcard_match() -> i64 {
-    val c = Color.Red when c {
+    val c = Color.Red
+    when c {
         Color.Red => 1,
         _ => 99,
         
@@ -43,7 +46,8 @@ def test_wildcard_match() -> i64 {
 }
 
 def test_option_exhaustive() -> i64 {
-    val o = some(42)when o {
+    val o = some(42)
+    when o {
         some(x) => x,
         none => 0,
         
@@ -53,7 +57,8 @@ def test_option_exhaustive() -> i64 {
 }
 
 def test_option_non_exhaustive() -> i64 {
-    val o = some(42)when o {
+    val o = some(42)
+    when o {
         some(x) => x,
         
         // Missing none - should error
@@ -65,7 +70,8 @@ def test_option_non_exhaustive() -> i64 {
 }
 
 def test_result_exhaustive() -> i64 {
-    val r = ok(42)when r {
+    val r = ok(42)
+    when r {
         ok(x) => x,
         err(e) => - 1,
         
@@ -75,7 +81,8 @@ def test_result_exhaustive() -> i64 {
 }
 
 def test_result_non_exhaustive() -> i64 {
-    val r = ok(42)when r {
+    val r = ok(42)
+    when r {
         ok(x) => x,
         
         // Missing err - should error

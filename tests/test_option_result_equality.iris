@@ -1,0 +1,71 @@
+// `==` and `!=` compare options and results by value on both backends
+// (known-issues #201). The interpreter rejected every such comparison, and
+// native code compared results by address, so `ok(1) == ok(1)` was false.
+choice Mark { Empty, Cross }
+
+record Reading {
+    value: option<i64>,
+    status: result<i64, str>,
+}
+
+def main() -> i64 {
+    val a: option<i64> = some(1)
+    val b: option<i64> = some(1)
+    val c: option<i64> = some(2)
+    val n: option<i64> = none()
+    val n2: option<i64> = none()
+    assert(a == b && !(a != b))
+    assert(a != c && !(a == c))
+    assert(n == n2 && a != n)
+    val s1: option<str> = some("ab")
+    val s2: option<str> = some("a" + "b")
+    assert(s1 == s2)
+    val m1: option<Mark> = some(Mark.Cross)
+    assert(m1 == some(Mark.Cross) && m1 != some(Mark.Empty))
+    val ok1: result<i64, str> = ok(1)
+    val ok1b: result<i64, str> = ok(1)
+    val ok2: result<i64, str> = ok(2)
+    val bad: result<i64, str> = err("no signal")
+    val bad2: result<i64, str> = err("no " + "signal")
+    val other: result<i64, str> = err("late")
+    assert(ok1 == ok1b && !(ok1 != ok1b))
+    assert(ok1 != ok2 && ok1 != bad)
+    assert(bad == bad2 && bad != other)
+    // Inside records, field by field.
+    val r1 = Reading { value: some(3), status: ok(7) }
+    val r2 = Reading { value: some(3), status: ok(7) }
+    val r3 = Reading { value: some(3), status: err("late") }
+    assert(r1 == r2 && r1 != r3)
+    // Equal contents from independent allocations, including absent values.
+    val opts: list<option<str>> = list(some("ab"), none())
+    val same_opts: list<option<str>> = list(some("a" + "b"), none())
+    assert(opts == same_opts)
+    list_set(same_opts, 1, some(""))
+    assert(opts != same_opts)
+    val results: list<result<i64, str>> = list(ok(1), err("no signal"))
+    val same_results: list<result<i64, str>> = list(ok(1), err("no " + "signal"))
+    assert(results == same_results)
+    list_set(same_results, 1, err("late"))
+    assert(results != same_results)
+
+    val values: map<str, option<i64>> = map()
+    val same_values: map<str, option<i64>> = map()
+    map_set(values, "a", some(1))
+    map_set(values, "b", none())
+    map_set(same_values, "b", none())
+    map_set(same_values, "a", some(1))
+    assert(values == same_values)
+    map_set(same_values, "a", some(2))
+    assert(values != same_values)
+    val status: map<str, result<i64, str>> = map()
+    val same_status: map<str, result<i64, str>> = map()
+    map_set(status, "a", ok(1))
+    map_set(status, "b", err("no signal"))
+    map_set(same_status, "b", err("no " + "signal"))
+    map_set(same_status, "a", ok(1))
+    assert(status == same_status)
+    map_set(same_status, "a", err("late"))
+    assert(status != same_status)
+    println("options and results compare by value")
+    return 0
+}

@@ -1,0 +1,475 @@
+The arguments of built-in functions are checked.
+
+=== `arange("a", "b", "c")`
+--- main.iris
+def main() -> i64 {
+    println(arange("a", "b", "c"));
+    0
+}
+--- refused
+E0110 at 2:20: `arange` takes `i64` or `f64` here, but this argument is `str`
+
+=== `arange(0.0, 1.0, 0.5)`
+--- main.iris
+def main() -> i64 {
+    println(arange(0.0, 1.0, 0.5));
+    0
+}
+--- prints
+[0, 0.5]
+
+=== `linspace("a", "b", 3)`
+--- main.iris
+def main() -> i64 {
+    println(linspace("a", "b", 3));
+    0
+}
+--- refused
+E0110 at 2:22: `linspace` takes `i64` or `f64` here, but this argument is `str`
+
+=== `linspace(0, 10, 3)`
+--- main.iris
+def main() -> i64 {
+    println(linspace(0, 10, 3));
+    0
+}
+--- prints
+[0, 5, 10]
+
+=== `grad_of("a", 1.0)`
+--- main.iris
+def main() -> i64 {
+    println(grad_of("a", 1.0));
+    0
+}
+--- refused
+E0110 at 2:21: `grad_of` takes `|T| -> T` here, but this argument is `str`
+
+=== `grad_of(|x: f64| x * x, 3.0)`
+--- main.iris
+def main() -> i64 {
+    println(grad_of(|x: f64| x * x, 3.0));
+    0
+}
+--- prints
+5.999999999999339
+
+=== `list_remove(c, "a")`
+--- main.iris
+def main() -> i64 {
+    val c = list(1, 2);
+    println(list_remove(c, "a"));
+    0
+}
+--- refused
+E0110 at 3:13: the second argument of `list_remove` is `str`, but it takes `i64`
+
+=== `task_group_join(3)`
+--- main.iris
+def main() -> i64 {
+    task_group_join(3);
+    0
+}
+--- refused
+E0110 at 2:21: the argument of `task_group_join` is `i64`, but it takes `task_group`
+
+=== `nnz(3)`
+--- main.iris
+def main() -> i64 {
+    println(nnz(3));
+    0
+}
+--- refused
+E0110 at 2:13: the argument of `nnz` is `i64`, but it takes `sparse<T>`
+
+=== `nnz(sparsify(list(0, 1, 2)))`
+--- main.iris
+def main() -> i64 {
+    println(nnz(sparsify(list(0, 1, 2))));
+    0
+}
+--- prints
+2
+
+=== `densify(list(1, 2))`
+--- main.iris
+def main() -> i64 {
+    println(densify(list(1, 2)));
+    0
+}
+--- refused
+E0110 at 2:13: the argument of `densify` is `list<i64>`, but it takes `sparse<T>`
+
+=== `densify(sparsify(list(0, 1)))`
+--- main.iris
+def main() -> i64 {
+    println(densify(sparsify(list(0, 1))));
+    0
+}
+--- prints
+[0, 1]
+
+=== `1`
+--- main.iris
+def main() -> i64 {
+    val g = grad("a");
+    println(1);
+    0
+}
+--- refused
+E0110 at 2:13: the argument of `grad` is `str`, but it takes `i64` or `f64`
+
+=== `to_f64(list(1))`
+--- main.iris
+def main() -> i64 {
+    println(to_f64(list(1)));
+    0
+}
+--- refused
+E0110 at 2:20: `to_f64` takes a number or `bool`, but this argument is `list<i64>`
+
+=== `to_f64("2.5")`
+--- main.iris
+def main() -> i64 {
+    println(to_f64("2.5"));
+    0
+}
+--- refused
+E0110 at 2:20: `to_f64` takes a number or `bool`, but this argument is `str`; text becomes a number with `parse_f64`
+
+=== `tape("a")`
+--- main.iris
+def main() -> i64 {
+    println(tape("a"));
+    0
+}
+--- refused
+E0110 at 2:13: `tape` records numbers, but this is `str`
+
+=== `sparsify(3)`
+--- main.iris
+def main() -> i64 {
+    println(sparsify(3));
+    0
+}
+--- refused
+E0110 at 2:22: `sparsify` takes a list, but this argument is `i64`
+
+=== `fill("a", 1)`
+--- main.iris
+def main() -> i64 {
+    println(fill("a", 1));
+    0
+}
+--- refused
+E0202 at 2:18: cannot combine `i64` and `str`
+
+=== `to_f64(true)`
+--- main.iris
+def main() -> i64 {
+    println(to_f64(true));
+    0
+}
+--- prints
+1
+
+=== `json_stringify(list(1))`
+--- main.iris
+def main() -> i64 {
+    println(json_stringify(list(1)));
+    0
+}
+--- prints
+[1]
+
+=== `ex(3)`
+--- main.iris
+def ex[T](p: T) -> bool {
+    return file_exists(p)
+}
+
+def main() -> i64 {
+    println(ex(3));
+    0
+}
+--- refused
+E0110 at 2:12: the argument of `file_exists` is `i64`, but it takes `str`
+
+=== `up(3)`
+--- main.iris
+def up[T](p: T) -> str {
+    return to_upper(p)
+}
+
+def main() -> i64 {
+    println(up(3));
+    0
+}
+--- refused
+E0110 at 2:12: the argument of `to_upper` is `i64`, but it takes `str`
+
+=== `max("a", "b")`
+--- main.iris
+def main() -> i64 {
+    println(list_relu(list(1, -2)));
+    println(list_add(list(1, 2), list(3, 4)));
+    println(list_std(list(1, 3)));
+    println(list_scale(list(1, 2), 3));
+    println(max("a", "b"));
+    0
+}
+--- refused
+E0110 at 6:13: the first argument of `max` is `str`, but it takes `i64` or `f64`
+
+=== `log2(8.0)`
+--- main.iris
+def main() -> i64 {
+    println(band(true, false));
+    println(bor(6, 1));
+    println(pow(2, 10));
+    println(pow(2.0, 0.5));
+    println(min(3, 4));
+    println(abs(-4));
+    println(sign(-3));
+    println(clamp(5, 1, 3));
+    println(round(2.6));
+    println(shl(1, 4));
+    println(log2(8.0));
+    0
+}
+--- prints
+false
+7
+1024
+1.4142135623730951
+3
+4
+-1
+3
+3
+16
+3
+
+=== `ones(2)`
+--- main.iris
+def main() -> i64 {
+    println(arange(0, 3, 1));
+    println(linspace(0.0, 1.0, 3));
+    println(fill(2, 7));
+    println(ones(2));
+    0
+}
+--- prints
+[0, 1, 2]
+[0, 0.5, 1]
+[7, 7]
+[1, 1]
+
+=== `contains(list(1, 2), 1)`
+--- main.iris
+def main() -> i64 {
+    println(contains(list(1, 2), 1));
+    0
+}
+--- refused
+E0110 at 2:13: the first argument of `contains` is `list<i64>`, but it takes `str`
+
+=== `contains(list(P { n: 1 }), P { n: 1 })`
+--- main.iris
+record P { n: i64 }
+
+def main() -> i64 {
+    println(contains(list(P { n: 1 }), P { n: 1 }));
+    0
+}
+--- refused
+E0110 at 4:13: the first argument of `contains` is `list<P>`, but it takes `str`
+
+=== `contains("abc", "b")`
+--- main.iris
+record P { n: i64 }
+
+def main() -> i64 {
+    println(list_contains(list(P { n: 1 }), P { n: 1 }));
+    println(list_contains(list("a"), "a"));
+    println(contains("abc", "b"));
+    0
+}
+--- prints
+true
+true
+true
+
+=== `contains("abc", 1)`
+--- main.iris
+def main() -> i64 {
+    println(contains("abc", 1));
+    0
+}
+--- refused
+E0110 at 2:13: the second argument of `contains` is `i64`, but it takes `str`
+
+=== `u.v + u.kids[1].v`
+--- main.iris
+record Tree[T] { v: T, kids: list<Tree<T>> }
+
+def leaf[T](v: T) -> Tree<T> {
+    return Tree { v: v, kids: list() }
+}
+
+def mapt[T, U](t: &Tree<T>, f: &|T| -> U) -> Tree<U> {
+    val ks: list<Tree<U>> = list();
+    for k in t.kids { push(ks, mapt(k, f)) };
+    return Tree { v: f(t.v.clone()), kids: ks }
+}
+
+def main() -> i64 {
+    val t = Tree { v: 1, kids: list(leaf(2), leaf(5)) };
+    val u = mapt(&t, &|x: i64| f"n{x}");
+    println(u.v + u.kids[1].v);
+    0
+}
+--- prints
+n1n5
+
+=== `twice(|x: i64| x * 2, 3)`
+--- main.iris
+def twice(f: |i64| -> i64, n: i64) -> i64 {
+    return if n == 0 { f(1) } else { f(n) + twice(f, n - 1) }
+}
+
+def main() -> i64 {
+    println(twice(|x: i64| x * 2, 3));
+    0
+}
+--- prints
+14
+
+=== `each(|x: i64| x * 2)`
+--- main.iris
+def each(f: |i64| -> i64) -> i64 {
+    var s = 0;
+    for i in 0..3 {
+        s = s + one(f, i)
+    };
+    return s
+}
+
+def one(f: |i64| -> i64, i: i64) -> i64 {
+    return f(i)
+}
+
+def main() -> i64 {
+    println(each(|x: i64| x * 2));
+    0
+}
+--- refused
+E0382 at 4:21: cannot move `f` because it has already been moved
+
+=== `each(|x: i64| x * 2)` (2)
+--- main.iris
+def each(f: |i64| -> i64) -> i64 {
+    var s = 0;
+    for i in 0..3 {
+        s = s + one(f.clone(), i)
+    };
+    return s + f(5)
+}
+
+def one(f: |i64| -> i64, i: i64) -> i64 {
+    return f(i)
+}
+
+def main() -> i64 {
+    println(each(|x: i64| x * 2));
+    0
+}
+--- refused
+E0277 at 4:21: type `fn(i64) -> i64` does not implement automatic `.clone()`
+
+=== `list_mean` is of numbers
+--- main.iris
+def main() -> i64 { val xs: list<str> = ["a"]; println(list_mean(xs)); 0 }
+--- refused
+E0110 at 1:66: `list_mean` takes a list of numbers, but this is a `list<str>`
+
+=== `list_mean` of whole numbers has a fraction
+--- main.iris
+def main() -> i64 { val xs: list<i64> = [1, 2]; println(list_mean(xs)); 0 }
+--- prints
+1.5
+
+=== `panic` takes a text
+--- main.iris
+def main() -> i64 { panic(3) }
+--- refused
+E0110 at 1:27: `panic` takes `str` here, but this argument is `i64`
+
+=== `list_insert` takes what the list holds
+--- main.iris
+def main() -> i64 { val xs: list<i64> = [1]; list_insert(xs, 0, "a"); 0 }
+--- refused
+E0202 at 1:65: this element is `str`, but the others are `i64`
+
+=== `list_concat` joins lists of one type
+--- main.iris
+def main() -> i64 {
+    val a: list<i64> = [1]
+    val b: list<str> = ["b"]
+    println(list_concat(a, b))
+    0
+}
+--- refused
+E0110 at 4:28: this argument is `list<str>`, but the parameter is `list<i64>`
+
+=== a sparse list knows its places, and gives the list back
+--- main.iris
+def main() -> i64 {
+    val xs: list<i64> = [0, 5, 0, -2]
+    val s = sparsify(xs)
+    println(s)
+    println(nnz(s))
+    println(densify(s))
+    println(densify(s + s))
+    0
+}
+--- prints
+sparse(2 nonzeros)
+2
+[0, 5, 0, -2]
+[0, 10, 0, -4]
+
+=== a sparse list of f32 keeps its type
+--- main.iris
+def main() -> i64 {
+    val xs: list<f32> = [0.0, 0.1]
+    println(densify(sparsify(xs)))
+    0
+}
+--- prints
+[0, 0.1]
+
+=== only numbers can be sparse
+--- main.iris
+def main() -> i64 { val xs: list<str> = ["a"]; println(sparsify(xs)); 0 }
+--- refused
+E0110 at 1:65: `sparsify` takes a list of numbers, but this is a `list<str>`
+
+=== a grad shows its value and its derivative
+--- main.iris
+def main() -> i64 { println(grad(2.0) * grad(2.0)); 0 }
+--- prints
+grad(4, 4)
+
+=== a function that only reads a list takes an array too
+--- main.iris
+def main() -> i64 { println(list_contains([1, 2], 2)); println(list_contains(array_to_list([1, 2]), 2)); 0 }
+--- prints
+true
+true
+
+=== one that changes the list does not
+--- main.iris
+def main() -> i64 { val a = [1, 2]; push(a, 3); 0 }
+--- refused
+E0110 at 1:42: `push` takes a list, but this argument is `[i64; 2]`

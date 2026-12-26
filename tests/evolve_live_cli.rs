@@ -20,13 +20,18 @@ fn run(name: &str, extra: &[&str]) -> (String, PathBuf) {
     let constitution = p.join("constitution.txt");
     let hash = sha256_hex(&std::fs::read(&constitution).unwrap());
     let output = Command::new(env!("CARGO_BIN_EXE_iris"))
+        .env("IRIS_LEAK_CHECK", "1")
         .arg("evolve-live")
         .arg("--plant")
         .arg(p.join("plant.iris"))
         .arg("--baseline")
         .arg(p.join("baseline.iris"))
         .arg("--cases")
-        .arg(p.join("cases.json"))
+        .arg(p.join(if extra.contains(&"--training-cases") {
+            "held_out.json"
+        } else {
+            "cases.json"
+        }))
         .arg("--constitution")
         .arg(&constitution)
         .arg("--constitution-sha256")
@@ -55,6 +60,7 @@ fn run(name: &str, extra: &[&str]) -> (String, PathBuf) {
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "{text}");
+    assert!(!text.contains("iris leak check:"), "{text}");
     (text, dir)
 }
 
@@ -160,5 +166,57 @@ fn a_search_beside_the_loop_rediscovers_the_optimal_law() {
         .find(|l| l.contains("rolled back     generation 2"))
         .unwrap_or_else(|| panic!("no rollback in:\n{out}"));
     assert!(rollback.contains("[t=   8.00s]"), "{rollback}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn held_out_cases_reject_the_raw_fit_and_admit_the_bounded_variant() {
+    if !is_orc_jit_available() {
+        eprintln!("LLVM ORC unavailable; held-out search skipped");
+        return;
+    }
+    let training = project().join("cases.json");
+    let (out, dir) = run(
+        "held_out",
+        &[
+            "--search",
+            "--seed",
+            "7",
+            "--training-cases",
+            training.to_str().unwrap(),
+        ],
+    );
+    assert!(out.contains("12 held-out cases"), "{out}");
+    assert!(
+        out.contains("held-out mean absolute error") && out.contains("improved 12/12"),
+        "{out}"
+    );
+    assert!(
+        out.contains("[t=   4.00s] rejected        searched:"),
+        "{out}"
+    );
+    assert!(out.contains("safety_constitution"), "{out}");
+    assert!(
+        out.contains("[t=   8.00s] promoted        searched_bounded: generation 2 after 7/7 gates"),
+        "{out}"
+    );
+    assert!(
+        out.contains("1 promoted, 1 rejected, 0 rolled back; active generation 2"),
+        "{out}"
+    );
+    let records = read_verified_records(&dir.join("audit.jsonl")).unwrap();
+    let failed = records
+        .iter()
+        .find(|r| r.event.kind == EvolutionEventKind::GateFailed)
+        .unwrap();
+    assert_eq!(failed.event.gate.as_deref(), Some("safety_constitution"));
+    let promoted = records.last().unwrap();
+    assert_eq!(promoted.event.kind, EvolutionEventKind::Promoted);
+    assert_ne!(promoted.event.candidate_hash, failed.event.candidate_hash);
+    assert!(records.iter().any(|r| r
+        .event
+        .evidence
+        .get("detail")
+        .is_some_and(|s| s.contains("accepted 12 cases"))));
     let _ = std::fs::remove_dir_all(dir);
 }

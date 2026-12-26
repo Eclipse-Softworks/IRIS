@@ -1,0 +1,268 @@
+// End-to-end IRIS Studio widget contracts on the interpreter and native backend.
+bring std.ui_studio
+
+def paint_studio(tree: &UiTree) -> i64 {
+    val b = ui_paint(tree, ui_state_new(), draw_buf_new(512))
+    assert(draw_buf_cmd_count(b) > 4)
+    val _freed = draw_buf_free(b)
+    return 0
+}
+
+def check_documents() -> i64 {
+    val doc = ui_document("héllo\nworld", false)
+    val _sel = ui_editor_select(&mut doc, 4, 1)
+    assert(ui_editor_selection(doc) == "éll")
+    val _mark = ui_editor_command(&mut doc, "bold")
+    val _underline = ui_editor_command(&mut doc, "underline")
+    assert(list_get(ui_revision(&mut doc).marks, 1) == 5)
+    val _edit = ui_editor_insert(&mut doc, "i")
+    assert(ui_revision(&mut doc).text == "hio\nworld")
+    val _undo = ui_editor_command(&mut doc, "undo")
+    assert(ui_revision(&mut doc).text == "héllo\nworld")
+    val _redo = ui_editor_command(&mut doc, "redo")
+    assert(ui_revision(&mut doc).text == "hio\nworld")
+    val t = ui_new()
+    val code = ui_document("val x = 5\n// note\nprintln(\"ok\")", true)
+    val area = ui_editor(&mut t, "area", &mut doc, UiStyle { min_h: 140.0 })
+    val source = ui_editor(&mut t, "source", &mut code, UiStyle {})
+    val tree = ui_layout(
+        ui_set_root(&mut t, ui_col(&mut t, "root", UiStyle {}, list(area, source))),
+        600.0,
+        340.0,
+    )
+    val r = ui_node_rect(tree, "area")
+    val down = HostEvent { kind: UiEventKind.PointerDown, x: r.x + 12.0, y: r.y + 10.0 }
+    val drag = HostEvent { kind: UiEventKind.PointerMove, x: r.x + 36.0, y: r.y + 10.0 }
+    val up = HostEvent { kind: UiEventKind.PointerUp, x: r.x + 36.0, y: r.y + 10.0 }
+    val s = ui_process_events(&mut tree, ui_state_new(), list(down, drag, up))
+    assert(ui_editor_selection(doc) == "hio")
+    val cut = ui_apply_event(
+        &mut tree,
+        s,
+        HostEvent { kind: UiEventKind.KeyDown, modifiers: 2, key_code: 120 },
+    )
+    assert(ui_state_clipboard(cut) == "hio" && ui_revision(&mut doc).text == "\nworld")
+    val paste = ui_apply_event(
+        &mut tree,
+        cut,
+        HostEvent { kind: UiEventKind.KeyDown, modifiers: 2, key_code: 118 },
+    )
+    assert(ui_revision(&mut doc).text == "hio\nworld")
+    val typed = ui_apply_event(&mut tree, paste, HostEvent { kind: UiEventKind.TextInput, text: "!" })
+    assert(typed.last_text_val == "hio!\nworld")
+    assert(ui_revision(code).text.starts_with("val x"))
+    assert(paint_studio(tree) == 0)
+    val _event = ui_document_event(&mut doc, r, HostEvent { kind: UiEventKind.TextInput, text: "?" }, "")
+    assert(ui_revision(&mut doc).text == "hio!?\nworld")
+    val painted = ui_paint_document(doc, tree.theme, r, true, draw_buf_new(512))
+    assert(draw_buf_cmd_count(painted) > 2)
+    val _release = draw_buf_free(painted)
+    val position = UiRect { x: 11.0, y: 14.0, w: 210.0, h: 85.0 }
+    assert(ui_place(&mut t, area, position) == area)
+    assert(list_get(t.nodes, area).position.x == 11.0)
+    return 0
+}
+
+def check_virtual() -> i64 {
+    val t = ui_new()
+    val calls: list<i64> = list()
+    val v = UiViewport { rows: 8, first: 999999 }
+    val model = UiGridModel { total: 1000000, view: v, columns: list("ID", "Value") }
+    val grid = ui_data_grid(
+        &mut t,
+        "grid",
+        model,
+        |i: i64| {
+            list_push(calls, i)
+            list(to_str(i), "cell")
+        },
+    )
+    assert(list_len(calls) == 8)
+    assert(list_get(calls, 0) == 999992 && list_get(calls, 7) == 999999)
+    assert(list_len(t.nodes) < 50)
+    val laid = ui_layout(ui_set_root(t, grid), 640.0, 400.0)
+    assert(paint_studio(laid) == 0)
+    val back = ui_view_action("grid", v, model.total, "grid.back")
+    assert(back.first == 999984)
+    val wheel = ui_view_event(back, model.total, HostEvent { kind: UiEventKind.Wheel, y: 28.0 })
+    assert(wheel.first == 999981)
+    val sorted = ui_view_action("grid", back, model.total, "grid.sort.1")
+    assert(sorted.sort == 1 && sorted.first == 0)
+    assert(ui_view_action("grid", sorted, model.total, "grid.sort.1").descending)
+    val outline = ui_outline(
+        list(
+            UiBranch { label: "Root" },
+            UiBranch { label: "Child", depth: 1 },
+            UiBranch { label: "Leaf", depth: 2 },
+            UiBranch { label: "Next" },
+        ),
+    )
+    val collapsed = ui_outline_toggle(outline, 0)
+    assert(list_len(collapsed.visible) == 2 && list_get(collapsed.visible, 1) == 3)
+    assert(list_len(ui_outline_toggle(collapsed.clone(), 0).visible) == 4)
+    val t2 = ui_new()
+    val root = ui_tree_view(&mut t2, "tree", collapsed, UiViewport { rows: 1 })
+    assert(ui_has_node(t2, "tree.branch.0") && !ui_has_node(t2, "tree.branch.3"))
+    assert(paint_studio(ui_layout(ui_set_root(t2, root), 380.0, 180.0)) == 0)
+    return 0
+}
+
+def check_pickers() -> i64 {
+    assert(ui_month_days(2000, 2) == 29 && ui_month_days(1900, 2) == 28)
+    assert(ui_weekday(ui_date(2024, 1, 1)) == 0)
+    val leap = ui_date_action("date", ui_date(2024, 1, 31), "date.next")
+    assert(leap.day == 29 && leap.month == 2)
+    assert(ui_date_action("date", leap, "date.year-next").day == 28)
+    assert(ui_date_action("date", leap, "date.day.12").day == 12)
+    val time = ui_time_update(
+        "time",
+        UiTime { hour: 7 },
+        UiState {
+            has_slider_change: true,
+            last_slider_key: "time.minute",
+            last_slider_val: 78.0,
+        },
+    )
+    assert(ui_time_text(time) == "07:59:00")
+    val color = ui_color_update(
+        "c",
+        rgb(15, 16, 255),
+        UiState {
+            has_slider_change: true,
+            last_slider_key: "c.a",
+            last_slider_val: 128.0,
+        },
+    )
+    assert(ui_color_hex(color) == "#0F10FF80")
+    val t = ui_new()
+    val root = ui_grid(
+        &mut t,
+        "pickers",
+        3,
+        12.0,
+        list(
+            ui_date_picker(&mut t, "date", leap),
+            ui_time_picker(&mut t, "time", time),
+            ui_color_picker(&mut t, "c", color),
+        ),
+    )
+    assert(!ui_has_node(t, "date.day.30") && ui_has_node(t, "date.day.29"))
+    assert(paint_studio(ui_layout(ui_set_root(t, root), 1060.0, 580.0)) == 0)
+    return 0
+}
+
+def check_dock() -> i64 {
+    val t = ui_new()
+    val pane = ui_col(&mut t, "panel", UiStyle { bg: t.theme.surface }, list())
+    val body = ui_col(&mut t, "body", UiStyle { bg: t.theme.panel }, list())
+    val root = ui_dock_panel(&mut t, "dock", UiDock.Bottom, pane, body)
+    val tree = ui_layout(ui_set_root(t, root), 720.0, 480.0)
+    val r = ui_node_rect(tree, "panel")
+    assert(r.y > 300.0 && r.w == 720.0)
+    val s = ui_process_events(
+        &mut tree,
+        ui_state_new(),
+        list(
+            HostEvent { kind: UiEventKind.PointerDown, x: 300.0, y: r.y - 4.0 },
+            HostEvent { kind: UiEventKind.PointerMove, x: 300.0, y: 120.0 },
+        ),
+    )
+    assert(s.extras.has_split_change && s.extras.last_split_ratio == 0.25)
+    assert(
+        ui_dock_drop(UiDock.Bottom, ui_node_rect(tree, "dock.bottom"), 3.0, 210.0) == UiDock.Left,
+    )
+    assert(paint_studio(tree) == 0)
+    return 0
+}
+
+def check_designer() -> i64 {
+    val tools = ui_design_tools()
+    assert(list_len(tools) == 8)
+    assert(list_get(tools, 0) == "Button" && list_get(tools, 7) == "Badge")
+    val t = ui_new()
+    val d = UiDesign {}
+    val palette = ui_design_palette(&mut t, "board")
+    val canvas = ui_design_canvas(&mut t, "board", d, false)
+    val tree = ui_layout(
+        ui_set_root(&mut t, ui_row(&mut t, "r", UiStyle {}, list(palette, canvas))),
+        840.0,
+        440.0,
+    )
+    val p = ui_node_rect(tree, "board.add.Button")
+    val c = ui_node_rect(tree, "board")
+    val drag = ui_design_event(
+        d,
+        tree,
+        "board",
+        HostEvent { kind: UiEventKind.PointerDown, x: p.x + 4.0, y: p.y + 4.0 },
+    )
+    val added = ui_design_event(
+        drag,
+        tree,
+        "board",
+        HostEvent { kind: UiEventKind.PointerUp, x: c.x + 17.0, y: c.y + 27.0 },
+    )
+    assert(list_len(added.items) == 1 && added.selected == 0)
+    val item = list_get(added.items, 0)
+    assert(item.frame.x == 16.0 && item.frame.y == 24.0)
+    val grab = ui_design_event(
+        added,
+        tree,
+        "board",
+        HostEvent { kind: UiEventKind.PointerDown, x: c.x + 20.0, y: c.y + 28.0 },
+    )
+    val moved = ui_design_event(
+        grab,
+        tree,
+        "board",
+        HostEvent { kind: UiEventKind.PointerUp, x: c.x + 52.0, y: c.y + 36.0 },
+    )
+    assert(list_get(moved.items, 0).frame.x == 48.0)
+    val grip = ui_design_event(
+        moved.clone(),
+        tree,
+        "board",
+        HostEvent { kind: UiEventKind.PointerDown, x: c.x + 204.0, y: c.y + 68.0 },
+    )
+    assert(grip.resizing)
+    val resize = ui_design_event(
+        grip,
+        tree,
+        "board",
+        HostEvent { kind: UiEventKind.PointerMove, x: c.x + 228.0, y: c.y + 84.0 },
+    )
+    val frame = list_get(resize.items, 0).frame
+    assert(frame.w == 184.0 && frame.h == 56.0)
+    val cancel = ui_design_event(
+        resize,
+        tree,
+        "board",
+        HostEvent { kind: UiEventKind.KeyDown, key_code: 4 },
+    )
+    assert(!cancel.moving && list_get(cancel.items, 0).frame.w == 160.0)
+    val edit = ui_design_change(moved, "Café \"A\"\\ok", item.frame)
+    val loaded = ui_design_load(ui_design_json(edit))
+    assert(is_ok(loaded))
+    assert(list_get(unwrap(loaded).items, 0).label == "Café \"A\"\\ok")
+    assert(contains(ui_design_source(edit), "ui_design_canvas"))
+    assert(!is_ok(ui_design_load("{}")))
+    assert(!is_ok(ui_design_load("{\"version\":1,\"count\":1,\"items\":[]}")))
+    assert(!is_ok(ui_design_load(ui_design_json(edit).replace("Button", "Unknown"))))
+    assert(list_len(ui_design_delete(edit.clone()).items) == 0)
+    val t2 = ui_new()
+    val root = ui_design_canvas(&mut t2, "screen", edit, false)
+    val laid = ui_layout(ui_set_root(t2, root), 320.0, 220.0)
+    assert(ui_node_rect(laid, "screen.item.0").x == 16.0)
+    assert(paint_studio(laid) == 0)
+    return 0
+}
+
+def main() -> i64 {
+    assert(check_documents() == 0)
+    assert(check_virtual() == 0)
+    assert(check_pickers() == 0)
+    assert(check_dock() == 0)
+    assert(check_designer() == 0)
+    println("Studio ok. 8 of 1000000 rows requested.")
+    return 0
+}

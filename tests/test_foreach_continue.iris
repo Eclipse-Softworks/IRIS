@@ -1,0 +1,91 @@
+// `continue` inside `for x in <list or str>` moves to the next element.
+// It used to jump back with the same index, so the loop never ended (#187).
+// A labelled `for (a, b) in ...` used to lose its label.
+
+record P { x: i64, tag: str }
+
+def count_pos(xs: list<i64>) -> i64 {
+    var n = 0
+    for v in xs {
+        if v <= 0 { continue }
+        n = n + 1
+    }
+    n
+}
+
+def main() -> i64 {
+    // nested: continue in the inner foreach, labelled continue to the outer one
+    var pairs = 0
+    var outer_seen = 0
+    for outer a in list(1, 2, 3) {
+        outer_seen = outer_seen + 1
+        for b in list(10, 20, 30) {
+            if b == 20 { continue }
+            if a == 2 { continue outer }
+            pairs = pairs + 1
+        }
+    }
+    println("pairs " + to_str(pairs) + " outer " + to_str(outer_seen))
+    assert(pairs == 4 && outer_seen == 3)
+
+    // bytes of a str
+    var letters = 0
+    for ch in "a b c" {
+        if ch == 32 { continue }
+        letters = letters + 1
+    }
+    assert(letters == 3)
+
+    // records, with an outer var rebound before the continue
+    val ps = list(P { x: 1, tag: "a" }, P { x: -2, tag: "skip" }, P { x: 3, tag: "c" })
+    var total = 0
+    var tags = ""
+    for p in ps {
+        total = total + 100
+        if p.x < 0 { continue }
+        total = total + p.x
+        tags = tags + p.tag
+    }
+    println("total " + to_str(total) + " tags " + tags)
+    assert(total == 304 && tags == "ac")
+
+    // continue then break
+    var last = 0
+    for v in list(5, -1, 7, 99, 8) {
+        if v < 0 { continue }
+        if v == 99 { break }
+        last = v
+    }
+    assert(last == 7)
+    assert(count_pos(list(-1, 0, 3, 4, -5)) == 2)
+
+    // `for (a, b) in ...` is desugared separately: same rule, and it keeps
+    // its label
+    var s = 0
+    var it = 0
+    for (a, b) in list((1, 2), (-3, 4), (5, 6)) {
+        it = it + 1
+        if it > 10 { break }
+        if a < 0 { continue }
+        s = s + a * b
+    }
+    assert(it == 3 && s == 32)
+    var n = 0
+    for outer (a, b) in list((1, 2), (3, 4)) {
+        for c in list(1, 2, 3) {
+            if c == 2 { continue outer }
+            n = n + a + b + c
+        }
+    }
+    assert(n == 12)
+    var stop_at = 0
+    for rows (a, b) in list((1, 2), (3, 4), (5, 6)) {
+        for c in list(0, 1) {
+            if a == 3 { break rows }
+            stop_at = stop_at + a * 10 + c
+        }
+    }
+    assert(stop_at == 21)
+    println("foreach continue ok")
+    return 0
+}

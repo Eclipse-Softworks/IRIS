@@ -1,0 +1,56 @@
+bring std.uncertainty
+bring std.stochastic
+
+def main() -> i64 {
+    val samples: list<f64> = list()
+    push(samples, 1.0)
+    assert(categorical_entropy(samples) == 0.0)
+    assert(gaussian_posterior_precision(1.0, 2, 2.0) == 5.0)
+    assert(gaussian_posterior_mean(0.0, 1.0, samples, 1.0) == 0.5)
+    val ci = gaussian_credible_interval(0.0, 1.0)
+    assert(ci.0 < -1.9 && ci.1 > 1.9)
+    assert(risk_adjusted_predict(2.0, 4.0, 1.0, 5.0) == 3.5)
+    assert(nig_std_of_mean(nig_prior(0.0, 1.0, 2.0, 4.0)) == 2.0)
+    val p = prob_exceeds_threshold(0.0, 1.0, 0.0)
+    assert(p > 0.499 && p < 0.501)
+    assert(normal_mu_sigma(7.0, 0.0) == 7.0)
+    // Check both coordinates and reject a sampler that duplicates one draw.
+    var x2 = 0.0
+    var y2 = 0.0
+    var xy = 0.0
+    for i in 0..512 {
+        val pair = normal_pair()
+        x2 = x2 + pair.0 * pair.0
+        y2 = y2 + pair.1 * pair.1
+        xy = xy + pair.0 * pair.1
+    }
+    assert(x2 / 512.0 > 0.4 && x2 / 512.0 < 1.8)
+    assert(y2 / 512.0 > 0.4 && y2 / 512.0 < 1.8)
+    assert(abs(xy / 512.0) < 0.4)
+    assert(brownian_step(0.0) == 0.0)
+    assert(len(brownian_increments(2, 0.0)) == 2)
+    assert(len(brownian_path(2, 0.0)) == 3)
+    assert(list_get(brownian_motion(2, 1.0, 1.0, 0.0), 2) == 2.0)
+    assert(list_get(gbm_path(2, 1.0, 3.0, 0.0, 0.0), 2) == 3.0)
+    assert(abs(ci.0 + 1.96) < 0.000001 && abs(ci.1 - 1.96) < 0.000001)
+    assert(risk_adjusted_predict(2.0, 1.0, 1.0, 5.0) == 2.0)
+    val equal: list<f64> = list()
+    push(equal, 0.5)
+    push(equal, 0.5)
+    assert(abs(categorical_entropy(equal) - 0.69314718) < 0.000001)
+    assert(len(brownian_increments(0, 1.0)) == 0)
+    assert(list_get(brownian_path(0, 1.0), 0) == 0.0)
+    assert(list_get(brownian_motion(4, 0.5, -1.0, 0.0), 4) == -2.0)
+    // Euler steps with zero diffusion multiply by 1 + mu * dt.
+    assert(list_get(gbm_path(2, 0.5, 2.0, 1.0, 0.0), 2) == 4.5)
+    var sum_z = 0.0
+    var squares = 0.0
+    for i in 0..512 {
+        val draw = normal()
+        sum_z = sum_z + draw
+        squares = squares + draw * draw
+    }
+    assert(abs(sum_z / 512.0) < 0.4)
+    assert(squares / 512.0 > 0.4 && squares / 512.0 < 1.8)
+    return 0
+}

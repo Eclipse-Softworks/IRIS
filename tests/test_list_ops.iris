@@ -1,11 +1,31 @@
 // Test: list_remove and list_insert builtins
 
-// A failing `check` must fail the run. It used to return 1, and the callers
-// summed the results and dropped them -- and `--emit eval` ignores main's
-// return value anyway (known-issues #53), so every check silently passed.
+// Assert the values directly so a mismatch points to the failed check.
 def check(b: bool) -> i64 { assert(b); 0 }
 
+// Native removal used to return the i64 slot of every boxed element.
+// Check both the removed value and what remains in the list.
+def typed_removal() {
+    val floats = list(2.25, 3.5)
+    assert(list_remove(floats, 0) == 2.25)
+    assert(floats == list(3.5))
+    val names = list("a", "item" + to_str(7), "z")
+    // The index expression must run once, even for a boxed value.
+    val indices = list(0, 1)
+    val name = list_remove(names, list_pop(indices))
+    assert(len(indices) == 1)
+    assert(names == list("a", "z"))
+    assert(name == "item7")
+    val lists = list(list(4, 5), list(6))
+    val inner = list_remove(lists, 0)
+    assert(inner[0] == 4 && lists[0][0] == 6)
+    val rows = list([4, 5], [6, 7])
+    val row = list_remove(rows, 0)
+    assert(row[1] == 5 && rows[0][1] == 7)
+}
+
 def main() -> i64 {
+    typed_removal()
     // Test list_remove
     val lst1: list<i64> = list(10, 20, 30, 40, 50);
     val removed: i64 = list_remove(lst1, 2);

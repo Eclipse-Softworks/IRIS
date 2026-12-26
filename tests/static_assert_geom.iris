@@ -1,0 +1,15 @@
+// Brought by test_static_assert.iris: a module's constants and `const def`s,
+// asserted on inside the module and reached from the other file.
+pub const SIDES: i64 = LATER - 1
+const LATER: i64 = 5
+
+/// The area of a square with side `s`.
+pub const def area(s: i64) -> i64 {
+    return s * s
+}
+
+/// `SIDES`, after checking its square when the program compiles.
+pub def checked_sides() -> i64 {
+    static_assert(area(SIDES) == 16, "area of SIDES")
+    return SIDES
+}

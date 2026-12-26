@@ -1,0 +1,12 @@
+// expect: E0128 at 5:47
+// message: `&mut` of a field or element can only be passed straight to a call
+record H { n: i64 }
+
+def pick(h: &mut H) -> &mut i64 { return &mut h.n }
+
+def main() -> i64 {
+    var h = H { n: 5 }
+    val r = pick(&mut h)
+    *r += 1
+    return h.n
+}

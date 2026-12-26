@@ -12,12 +12,14 @@ use crate::error::CodegenError;
 use crate::ir::block::BlockId;
 use crate::ir::function::IrFunction;
 use crate::ir::instr::IrInstr;
+use crate::ir::ints;
 use crate::ir::module::{IrModule, STATE_INIT_FN};
-use crate::ir::types::IrType;
+use crate::ir::types::{DType, IrType};
 use crate::ir::value::ValueId;
 
 use super::llvm_c_api::compile_llvm_ir_to_object_bytes_optimized;
 use super::llvm_ir::emit_llvm_ir_with_target;
+use super::llvm_runtime_decls::power_body;
 
 const HARDWARE_REPORT_VERSION: &str = "IRIS-HW/1";
 
@@ -509,6 +511,21 @@ fn walk_allocation_free(
                             .checked_add((bits * *size as u64).div_ceil(8))
                             .ok_or_else(|| codegen_error("fixed-array footprint overflow"))?;
                     }
+                    // A fixed array is copied into storage of its own, in the
+                    // frame like the array it is copied from.
+                    IrInstr::ArrayCopy {
+                        ty: IrType::Array { elem, len },
+                        ..
+                    } if matches!(elem.as_ref(), IrType::Scalar(_))
+                        && target != Some(EmbeddedTarget::ArduinoUno) =>
+                    {
+                        let IrType::Scalar(dtype) = elem.as_ref() else {
+                            unreachable!("matched above")
+                        };
+                        fixed_array_bytes = fixed_array_bytes
+                            .checked_add((dtype.bit_width() as u64 * *len as u64).div_ceil(8))
+                            .ok_or_else(|| codegen_error("fixed-array footprint overflow"))?;
+                    }
                     IrInstr::Call { callee, .. } => {
                         if !functions.contains_key(callee.as_str()) {
                             return Err(codegen_error(format!(
@@ -663,6 +680,7 @@ pub fn build_embedded_bundle(
     if has_state {
         llvm_ir.push_str(&embedded_state_entry(&embedded_entry, &step));
     }
+    let llvm_ir = without_unwinding(&llvm_ir);
     if contains_allocator_reference(&llvm_ir) {
         return Err(codegen_error(
             "generated reachable code references a hosted allocator despite passing embedded validation",
@@ -715,6 +733,23 @@ pub fn build_embedded_bundle(
     })
 }
 
+/// Marks every function as one nothing unwinds through. Without it an ARM
+/// object asks for `__aeabi_unwind_cpp_pr0`, which a board does not have.
+fn without_unwinding(llvm_ir: &str) -> String {
+    let mut out = String::with_capacity(llvm_ir.len());
+    for line in llvm_ir.lines() {
+        match line.strip_suffix(" {") {
+            Some(head) if line.starts_with("define ") && !line.contains(" nounwind") => {
+                out.push_str(head);
+                out.push_str(" nounwind {");
+            }
+            _ => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out
+}
+
 fn contains_allocator_reference(llvm_ir: &str) -> bool {
     llvm_ir.lines().any(|line| {
         let line = line.trim_start();
@@ -763,6 +798,7 @@ fn verify_elf_machine(object: &[u8], target: EmbeddedTarget) -> Result<(), Codeg
 
 fn embedded_runtime_ir(target: EmbeddedTarget) -> String {
     let layout = super::llvm_ir::target_data_layout(target.triple());
+    let kinds = power_kinds();
     format!(
         r#"; IRIS allocation-free embedded runtime
 target datalayout = "{layout}"
@@ -771,9 +807,14 @@ target triple = "{triple}"
 @iris_embedded_fault_code = global i32 0, align 4
 @iris_embedded_allocation_count = constant i64 0, align 8
 
-declare {{ i64, i1 }} @llvm.sadd.with.overflow.i64(i64, i64)
-declare {{ i64, i1 }} @llvm.ssub.with.overflow.i64(i64, i64)
-declare {{ i64, i1 }} @llvm.smul.with.overflow.i64(i64, i64)
+; Where the program was, as the position the compiler packs: the hosted runtime
+; prints it, and a board can read it after a fault.
+@iris_loc_files = global ptr null, align 8
+@iris_embedded_fault_location = global i64 0, align 8
+
+define ptr @iris_loc_slot() nounwind section ".text.iris_loc_slot" {{
+  ret ptr @iris_embedded_fault_location
+}}
 
 define void @iris_embedded_fault(i32 %code) noreturn nounwind section ".text.iris_embedded_fault" {{
 entry:
@@ -783,43 +824,22 @@ halt:
   br label %halt
 }}
 
-define i64 @iris_add_checked(i64 %a, i64 %b) nounwind section ".text.iris_add_checked" {{
+; Overflow in `+`, `-` and `*` are faults 1 to 3; division, `abs` and `pow`
+; are 6, 8 and 9.
+define void @iris_overflow_abort(i32 %op, i64 %a, i64 %b) noreturn nounwind section ".text.iris_overflow_abort" {{
 entry:
-  %pair = call {{ i64, i1 }} @llvm.sadd.with.overflow.i64(i64 %a, i64 %b)
-  %value = extractvalue {{ i64, i1 }} %pair, 0
-  %overflow = extractvalue {{ i64, i1 }} %pair, 1
-  br i1 %overflow, label %fault, label %ok
-fault:
-  call void @iris_embedded_fault(i32 1)
+  %operation = and i32 %op, 7
+  %basic = icmp ult i32 %operation, 3
+  %offset = select i1 %basic, i32 1, i32 3
+  %code = add i32 %operation, %offset
+  call void @iris_embedded_fault(i32 %code)
   unreachable
-ok:
-  ret i64 %value
 }}
 
-define i64 @iris_sub_checked(i64 %a, i64 %b) nounwind section ".text.iris_sub_checked" {{
+define void @iris_div_zero_abort() noreturn nounwind section ".text.iris_div_zero_abort" {{
 entry:
-  %pair = call {{ i64, i1 }} @llvm.ssub.with.overflow.i64(i64 %a, i64 %b)
-  %value = extractvalue {{ i64, i1 }} %pair, 0
-  %overflow = extractvalue {{ i64, i1 }} %pair, 1
-  br i1 %overflow, label %fault, label %ok
-fault:
-  call void @iris_embedded_fault(i32 2)
+  call void @iris_embedded_fault(i32 5)
   unreachable
-ok:
-  ret i64 %value
-}}
-
-define i64 @iris_mul_checked(i64 %a, i64 %b) nounwind section ".text.iris_mul_checked" {{
-entry:
-  %pair = call {{ i64, i1 }} @llvm.smul.with.overflow.i64(i64 %a, i64 %b)
-  %value = extractvalue {{ i64, i1 }} %pair, 0
-  %overflow = extractvalue {{ i64, i1 }} %pair, 1
-  br i1 %overflow, label %fault, label %ok
-fault:
-  call void @iris_embedded_fault(i32 3)
-  unreachable
-ok:
-  ret i64 %value
 }}
 
 define void @iris_bounds_check_abort(i64 %index, i64 %size) noreturn nounwind section ".text.iris_bounds_check_abort" {{
@@ -841,41 +861,20 @@ ok:
   ret void
 }}
 
-define i64 @iris_pow_i64(i64 %base, i64 %exp) nounwind section ".text.iris_pow_i64" {{
-entry:
-  %negative = icmp slt i64 %exp, 0
-  br i1 %negative, label %zero, label %loop
-loop:
-  %i = phi i64 [ 0, %entry ], [ %next_i, %body ]
-  %acc = phi i64 [ 1, %entry ], [ %next_acc, %body ]
-  %done = icmp eq i64 %i, %exp
-  br i1 %done, label %result, label %body
-body:
-  %next_acc = call i64 @iris_mul_checked(i64 %acc, i64 %base)
-  %next_i = add i64 %i, 1
-  br label %loop
-result:
-  ret i64 %acc
-zero:
-  ret i64 0
-}}
+define internal i64 @iris_power(i64 %base, i64 %exp, i64 %most, i64 %most_below, i1 %is_u64) nounwind section ".text.iris_pow_int" {{
+{power}}}
 
-define i64 @iris_min_i64(i64 %a, i64 %b) nounwind section ".text.iris_min_i64" {{
-  %c = icmp slt i64 %a, %b
-  %r = select i1 %c, i64 %a, i64 %b
-  ret i64 %r
-}}
-define i64 @iris_max_i64(i64 %a, i64 %b) nounwind section ".text.iris_max_i64" {{
-  %c = icmp sgt i64 %a, %b
-  %r = select i1 %c, i64 %a, i64 %b
-  ret i64 %r
-}}
-define i64 @iris_abs_i64(i64 %value) nounwind section ".text.iris_abs_i64" {{
-  %negative = icmp slt i64 %value, 0
-  %negated = sub i64 0, %value
-  %result = select i1 %negative, i64 %negated, i64 %value
-  ret i64 %result
-}}
+define i64 @iris_pow_int(i64 %base, i64 %exp, i32 %kind) nounwind section ".text.iris_pow_int" {{
+entry:
+  switch i32 %kind, label %kind_i64 [
+    i32 0, label %kind_i8
+    i32 1, label %kind_u8
+    i32 2, label %kind_i32
+    i32 3, label %kind_u32
+    i32 5, label %kind_u64
+  ]
+{kinds}}}
+
 define double @iris_sign_f64(double %value) nounwind section ".text.iris_sign_f64" {{
   %positive = fcmp ogt double %value, 0.0
   %negative = fcmp olt double %value, 0.0
@@ -884,8 +883,36 @@ define double @iris_sign_f64(double %value) nounwind section ".text.iris_sign_f6
   ret double %result
 }}
 "#,
-        triple = target.triple()
+        triple = target.triple(),
+        power = power_body(
+            "call void @iris_div_zero_abort()",
+            "call void @iris_overflow_abort(i32 6, i64 %base, i64 %exp)",
+        ),
     )
+}
+
+/// `iris_pow_int`'s blocks: each integer kind with the greatest sizes it holds
+/// above and below zero.
+fn power_kinds() -> String {
+    [
+        ("i8", DType::I8),
+        ("u8", DType::U8),
+        ("i32", DType::I32),
+        ("u32", DType::U32),
+        ("i64", DType::I64),
+        ("u64", DType::U64),
+    ]
+    .into_iter()
+    .filter_map(|(name, dtype)| {
+        let (least, most) = ints::range(dtype)?;
+        Some(format!(
+            "kind_{name}:\n  %of_{name} = call i64 @iris_power(i64 %base, i64 %exp, i64 {}, i64 {}, i1 {})\n  ret i64 %of_{name}\n",
+            most as u64,
+            least.unsigned_abs() as u64,
+            dtype == DType::U64
+        ))
+    })
+    .collect()
 }
 
 fn llvm_c_string(value: &str) -> String {
@@ -976,7 +1003,7 @@ entry:
 fn embedded_header(proof: &EmbeddedProof) -> String {
     let embedded_entry = embedded_entry_symbol(proof);
     format!(
-        "#ifndef IRIS_EMBEDDED_H\n#define IRIS_EMBEDDED_H\n\n#include <stdint.h>\n\n#define IRIS_EMBEDDED_REPORT_VERSION \"{}\"\n#define IRIS_EMBEDDED_TARGET \"{}\"\n#define IRIS_EMBEDDED_FINGERPRINT \"{}\"\n#define IRIS_EMBEDDED_FIXED_ARRAY_BYTES {}ULL\n#define IRIS_EMBEDDED_ENTRY_SYMBOL {}\n\nint64_t {}(void);\nextern volatile int32_t iris_embedded_fault_code;\nextern const int64_t iris_embedded_allocation_count;\nvoid iris_embedded_validation_run(void);\nvoid iris_board_validation_report(const char* version, const char* target, const char* fingerprint, int64_t result, int64_t allocations, int32_t faults);\n\nint64_t iris_embedded_gpio_read(int64_t pin);\nint64_t iris_embedded_gpio_write(int64_t pin, int64_t value);\nint64_t iris_embedded_adc_read(int64_t channel);\nint64_t iris_embedded_pwm_write(int64_t channel, int64_t duty);\nint64_t iris_embedded_monotonic_us(void);\nint64_t iris_embedded_watchdog_kick(void);\nint64_t iris_embedded_uart_write_byte(int64_t byte);\n\n#endif\n",
+        "#ifndef IRIS_EMBEDDED_H\n#define IRIS_EMBEDDED_H\n\n#include <stdint.h>\n\n#define IRIS_EMBEDDED_REPORT_VERSION \"{}\"\n#define IRIS_EMBEDDED_TARGET \"{}\"\n#define IRIS_EMBEDDED_FINGERPRINT \"{}\"\n#define IRIS_EMBEDDED_FIXED_ARRAY_BYTES {}ULL\n#define IRIS_EMBEDDED_ENTRY_SYMBOL {}\n\nint64_t {}(void);\n/* 0 until the program stops: 1 addition, 2 subtraction or negation and\n   3 multiplication overflowed, 4 array index out of bounds, 5 division by\n   zero, 6 division, 8 abs and 9 pow overflowed. */\nextern volatile int32_t iris_embedded_fault_code;\nextern const int64_t iris_embedded_allocation_count;\nvoid iris_embedded_validation_run(void);\nvoid iris_board_validation_report(const char* version, const char* target, const char* fingerprint, int64_t result, int64_t allocations, int32_t faults);\n\nint64_t iris_embedded_gpio_read(int64_t pin);\nint64_t iris_embedded_gpio_write(int64_t pin, int64_t value);\nint64_t iris_embedded_adc_read(int64_t channel);\nint64_t iris_embedded_pwm_write(int64_t channel, int64_t duty);\nint64_t iris_embedded_monotonic_us(void);\nint64_t iris_embedded_watchdog_kick(void);\nint64_t iris_embedded_uart_write_byte(int64_t byte);\n\n#endif\n",
         HARDWARE_REPORT_VERSION,
         proof.target.preset(),
         proof.fingerprint,

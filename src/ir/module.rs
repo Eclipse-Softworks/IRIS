@@ -44,8 +44,34 @@ pub struct GenericTraitDef {
     pub methods: Vec<TraitMethodSig>,
 }
 
+/// Whose program state (`var` at the top level) the interpreter keeps: every
+/// module's own, a copy's too, until the module is dropped. An address would
+/// not do, since the next module can get the same one.
+#[derive(Debug)]
+pub(crate) struct ProgramId(pub(crate) u64);
+
+impl Default for ProgramId {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Clone for ProgramId {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl Drop for ProgramId {
+    fn drop(&mut self) {
+        crate::interp::forget_program_state(self.0);
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct IrModule {
+    pub(crate) program_id: ProgramId,
     pub name: String,
     pub(crate) functions: Vec<IrFunction>,
     pub(crate) function_index: HashMap<String, FunctionId>,
@@ -114,6 +140,8 @@ pub struct SourceFileLines {
     /// Errors inside this file are reported in it. Not the standard
     /// library's: a failure there is reported at the line that called it.
     pub reported: bool,
+    /// Its text, to show a line of it in a warning. Only of reported files.
+    pub text: Option<std::sync::Arc<str>>,
 }
 
 impl SourceFileLines {
@@ -130,6 +158,7 @@ impl SourceFileLines {
             len: text.len() as u32,
             line_starts,
             reported,
+            text: reported.then(|| text.into()),
         }
     }
 }
@@ -178,6 +207,7 @@ pub const STATE_INIT_FN: &str = "__iris_state_init";
 impl IrModule {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
+            program_id: ProgramId::default(),
             name: name.into(),
             functions: Vec::new(),
             function_index: HashMap::new(),
@@ -449,6 +479,9 @@ pub struct IrFunctionBuilder {
     /// Made by `new_return_decided_by_body`: `build_returning` gives the
     /// return type, and `build` is not allowed.
     return_pending: bool,
+    /// The blocks begun after a `panic` or an `exit`, for what is written
+    /// around it: the call in `f(panic(..))`. Nothing in them runs.
+    never: Vec<BlockId>,
 }
 
 impl IrFunctionBuilder {
@@ -484,6 +517,7 @@ impl IrFunctionBuilder {
             current_span: None,
             line_span: None,
             return_pending: false,
+            never: Vec::new(),
         }
     }
 
@@ -526,6 +560,11 @@ impl IrFunctionBuilder {
         &self.func.name
     }
 
+    /// The type recorded for `v` so far, if any.
+    pub fn value_type(&self, v: ValueId) -> Option<&IrType> {
+        self.func.value_type(v)
+    }
+
     /// Records where `value` came from, unless a more specific (inner)
     /// expression already did.
     pub fn note_value_span(&mut self, value: ValueId, byte: u32) {
@@ -566,10 +605,139 @@ impl IrFunctionBuilder {
         slot
     }
 
+    pub(crate) fn shared_ref_name(&self, val: ValueId) -> Option<&str> {
+        self.func
+            .place_meta
+            .shared_refs
+            .get(&val)
+            .map(String::as_str)
+    }
+
+    /// The function as built so far.
+    pub(crate) fn func(&self) -> &IrFunction {
+        &self.func
+    }
+
+    pub(crate) fn place_meta(&self) -> &PlaceMeta {
+        &self.func.place_meta
+    }
+
+    pub(crate) fn place_meta_mut(&mut self) -> &mut PlaceMeta {
+        &mut self.func.place_meta
+    }
+
+    /// `val` was bound to a name, or assigned to one, by value.
+    pub(crate) fn mark_owned_binding(&mut self, val: ValueId) {
+        self.func.place_meta.owned_bindings.insert(val);
+    }
+
+    pub(crate) fn mark_shared_borrow(&mut self, val: ValueId, slot: Option<PlaceSlot>) {
+        let meta = &mut self.func.place_meta;
+        let name = slot
+            .and_then(|s| meta.slot_names.get(&s))
+            .cloned()
+            .unwrap_or_else(|| "temporary".into());
+        meta.shared_refs.insert(val, name);
+    }
+
+    pub(crate) fn mark_shared_ref(&mut self, val: ValueId, name: &str) {
+        self.func
+            .place_meta
+            .shared_refs
+            .insert(val, name.to_owned());
+    }
+
     /// Associates `val` with `slot` if `val` has no slot yet (e.g. a newly created
     /// `BlockParam` or assignment RHS result).
     pub fn map_value_slot_if_unset(&mut self, val: ValueId, slot: PlaceSlot) {
         self.func.place_meta.value_slots.entry(val).or_insert(slot);
+    }
+
+    /// Whether `val` is held by a named binding or was taken out of one,
+    /// through payload, field, element or cell reads (`some(c)` matched
+    /// against a binding `maybe`). A pattern binding over such a value
+    /// aliases what the binding holds; one over a temporary (`when f(i)`)
+    /// holds a value of its own.
+    pub fn derives_from_named_place(&self, val: ValueId) -> bool {
+        self.source_slot(val, true).is_some()
+    }
+
+    /// The variable that `val` is still a part of on the next pass of a loop,
+    /// unless that has a new value by then. A `for` loop goes on to another
+    /// element, and `xs[i]` may be another one each time.
+    pub(crate) fn lasting_source(&self, val: ValueId) -> Option<PlaceSlot> {
+        self.source_slot(val, false)
+    }
+
+    /// The variable `val` is or was taken out of. With `of_container` an
+    /// element counts as a part of its list.
+    fn source_slot(&self, val: ValueId, of_container: bool) -> Option<PlaceSlot> {
+        let places = &self.func.place_meta;
+        let mut cur = val;
+        for _ in 0..32 {
+            let pass = || places.passes.get(&cur).filter(|_| !of_container);
+            if let Some(slot) = places.value_slots.get(&cur).or_else(pass) {
+                return Some(*slot);
+            }
+            let source = self.func.blocks.iter().find_map(|b| {
+                b.instrs.iter().find_map(|i| match i {
+                    IrInstr::OptionUnwrap {
+                        result, operand, ..
+                    }
+                    | IrInstr::ResultUnwrap {
+                        result, operand, ..
+                    }
+                    | IrInstr::ResultUnwrapErr {
+                        result, operand, ..
+                    }
+                    | IrInstr::ExtractVariantField {
+                        result, operand, ..
+                    } if *result == cur => Some(*operand),
+                    IrInstr::GetField { result, base, .. }
+                    | IrInstr::GetElement { result, base, .. }
+                        if *result == cur =>
+                    {
+                        Some(*base)
+                    }
+                    IrInstr::ListGet { result, list, .. } if *result == cur && of_container => {
+                        Some(*list)
+                    }
+                    IrInstr::CellLoad { result, cell, .. } if *result == cur => Some(*cell),
+                    _ => None,
+                })
+            });
+            cur = source?;
+        }
+        None
+    }
+
+    /// `element` is what a `for` loop goes through as `name`: here, on each
+    /// pass, it is a new one.
+    pub(crate) fn note_pass(&mut self, name: &str, element: ValueId) {
+        let slot = self.alloc_place_slot(name, None);
+        self.func.place_meta.passes.insert(element, slot);
+        self.record_place_event(
+            PlaceEventKind::Write {
+                slot,
+                projections: Vec::new(),
+            },
+            0,
+            0,
+        );
+    }
+
+    /// The variable `slot` was taken out of the variable `source`.
+    pub(crate) fn note_taken_from(&mut self, slot: PlaceSlot, source: PlaceSlot) {
+        self.func.place_meta.taken_from.insert(slot, source);
+    }
+
+    /// The full `(start, end)` span recorded for `val`, if any.
+    pub fn value_full_span(&self, val: ValueId) -> Option<(u32, u32)> {
+        self.func
+            .place_meta
+            .value_spans
+            .get(&val)
+            .map(|s| (s.start, s.end))
     }
 
     /// Records a full `(start, end)` span for `val` when not already present.
@@ -687,11 +855,20 @@ impl IrFunctionBuilder {
     /// `result_ty` is the type of the instruction's result value, if any.
     /// It must be `Some` iff the instruction produces a result.
     ///
-    /// Panics in debug builds if the current block is already sealed.
+    /// After a `panic` or an `exit`, which have no value and may be written
+    /// wherever one goes, the instruction starts a block of its own (`never`).
+    ///
+    /// Panics in debug builds if the current block is sealed otherwise.
     pub fn push_instr(&mut self, instr: IrInstr, result_ty: Option<IrType>) -> Option<ValueId> {
-        let block_id = self
+        let mut block_id = self
             .current_block
             .expect("IrFunctionBuilder: no current block set before push_instr");
+        let written = &self.func.blocks[block_id.0 as usize].instrs;
+        if written.last().is_some_and(IrInstr::ends_program) {
+            block_id = self.create_block(Some("never"));
+            self.never.push(block_id);
+            self.current_block = Some(block_id);
+        }
 
         let block = &self.func.blocks[block_id.0 as usize];
         debug_assert!(
@@ -740,20 +917,8 @@ impl IrFunctionBuilder {
         result
     }
 
-    /// Returns the first block param of the current block, if any.
-    /// Useful when a block has no tail expression but has an incoming value
-    /// (e.g. from `?` unwrapping).
-    pub fn current_block_first_param(&self) -> Option<(ValueId, IrType)> {
-        let block_id = self.current_block?;
-        self.func.blocks[block_id.0 as usize]
-            .params
-            .first()
-            .map(|p| (p.id, p.ty.clone()))
-    }
-
-    /// Returns true if the current block already ends with a terminator.
-    /// Appends an argument to the `Br` terminating `block`, when it targets
-    /// `target`. Returns whether it did.
+    /// Appends an argument to the jump to `target` that ends `block`, on
+    /// either side of a `CondBr`. Returns whether there is one.
     ///
     /// Needed because a branch's arguments are emitted before its sibling has
     /// been lowered, so whether a value carries an autodiff tape handle is not
@@ -767,10 +932,37 @@ impl IrFunctionBuilder {
                 args.push(arg);
                 true
             }
+            Some(IrInstr::CondBr {
+                then_block,
+                then_args,
+                else_block,
+                else_args,
+                ..
+            }) => {
+                let sides = [(then_block, then_args), (else_block, else_args)];
+                let mut found = false;
+                for (_, args) in sides.into_iter().filter(|(to, _)| **to == target) {
+                    args.push(arg);
+                    found = true;
+                }
+                found
+            }
             _ => false,
         }
     }
 
+    /// The instruction that defines `val`, in any block: `None` for a block
+    /// parameter.
+    pub(crate) fn defining_instr(&self, val: ValueId) -> Option<&IrInstr> {
+        self.func
+            .blocks
+            .iter()
+            .rev()
+            .flat_map(|b| b.instrs.iter().rev())
+            .find(|instr| instr.result() == Some(val))
+    }
+
+    /// Returns true if the current block already ends with a terminator.
     pub fn is_current_block_terminated(&self) -> bool {
         if let Some(block_id) = self.current_block {
             self.func.blocks[block_id.0 as usize].is_sealed()
@@ -836,10 +1028,50 @@ impl IrFunctionBuilder {
         }
     }
 
+    /// Notes that no way leads to `block`, where the ways of an expression
+    /// were to meet: each of them panics.
+    pub fn note_never(&mut self, block: BlockId) {
+        self.never.push(block);
+    }
+
+    /// Empties the blocks that only code after a `panic` leads to. They use
+    /// the value it does not have, whose type may fit nothing around it.
+    fn empty_never_blocks(&mut self) {
+        let reached_from = |func: &IrFunction, mut work: Vec<BlockId>| {
+            let mut seen = HashSet::new();
+            while let Some(id) = work.pop() {
+                if seen.insert(id) {
+                    work.extend(func.blocks[id.0 as usize].successors());
+                }
+            }
+            seen
+        };
+        if self.never.is_empty() {
+            return;
+        }
+        let runs = reached_from(&self.func, vec![BlockId(0)]);
+        let after = reached_from(&self.func, std::mem::take(&mut self.never));
+        for id in after.difference(&runs) {
+            let gone = std::mem::replace(
+                &mut self.func.blocks[id.0 as usize].instrs,
+                vec![IrInstr::Return { values: vec![] }],
+            );
+            for value in gone.iter().filter_map(IrInstr::result) {
+                self.func.value_defs.remove(&value);
+                self.func.value_types.remove(&value);
+                self.func.value_type_ids.remove(&value);
+            }
+            let spans = &mut self.func.span_table;
+            spans.entries.retain(|(block, _), _| *block != id.0);
+            spans.line_spans.retain(|(block, _), _| *block != id.0);
+        }
+    }
+
     /// Consumes the builder and returns the completed `IrFunction`.
     ///
     /// Panics in debug builds if any block is not sealed (lacks a terminator).
-    pub fn build(self) -> IrFunction {
+    pub fn build(mut self) -> IrFunction {
+        self.empty_never_blocks();
         assert!(
             !self.return_pending,
             "a builder whose body decides the return type is finished with build_returning"

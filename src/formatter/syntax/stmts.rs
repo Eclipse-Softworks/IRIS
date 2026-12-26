@@ -263,17 +263,8 @@ impl<'a> Formatter<'a> {
         let kw = self.emit_tok();
         let mut parts = vec![kw, Doc::text(" ")];
 
-        if matches!(self.tok(), Token::LParen) {
-            let names = self.fmt_delimited_list(
-                &Token::LParen,
-                &Token::RParen,
-                false,
-                DelimListStyle::Tuple,
-                Self::expect_ident,
-            )?;
-            parts.push(names);
-        } else if self.is_refutable_let_pattern_start() {
-            parts.push(self.fmt_sub_pattern()?);
+        if self.at_let_pattern() {
+            parts.push(self.fmt_pattern()?);
         } else {
             parts.push(self.expect_ident()?);
             if matches!(self.tok(), Token::Colon) {
@@ -296,13 +287,16 @@ impl<'a> Formatter<'a> {
         Ok(Doc::group(Doc::concat(parts)))
     }
 
-    fn is_refutable_let_pattern_start(&self) -> bool {
+    /// Whether `val` is followed by a pattern rather than a name.
+    fn at_let_pattern(&self) -> bool {
         match self.tok() {
+            Token::LParen | Token::LBracket => true,
             Token::Ident(name) if name == "none" => !matches!(self.peek(1), Token::Dot),
-            Token::Ident(name) if name == "some" || name == "ok" || name == "err" => {
-                matches!(self.peek(1), Token::LParen)
-            }
-            Token::Ident(_) => matches!(self.peek(1), Token::Dot | Token::At),
+            Token::Ident(name) if name == "_" => false,
+            Token::Ident(_) => matches!(
+                self.peek(1),
+                Token::Dot | Token::At | Token::LParen | Token::LBrace
+            ),
             _ => false,
         }
     }
@@ -322,9 +316,9 @@ impl<'a> Formatter<'a> {
             parts.push(Doc::text(" "));
             parts.push(self.expect(&Token::Eq)?);
             parts.push(Doc::text(" "));
-            parts.push(self.fmt_expr()?);
+            parts.push(self.fmt_head()?);
         } else {
-            parts.push(self.fmt_expr()?);
+            parts.push(self.fmt_head()?);
         }
         parts.push(Doc::text(" "));
         parts.push(self.fmt_block_for_owner(Some(gid))?);
@@ -349,29 +343,19 @@ impl<'a> Formatter<'a> {
             parts.push(self.emit_tok());
             parts.push(Doc::text(" "));
         }
-        if matches!(self.tok(), Token::LParen) {
-            parts.push(self.fmt_delimited_list(
-                &Token::LParen,
-                &Token::RParen,
-                false,
-                DelimListStyle::Tuple,
-                Self::expect_ident,
-            )?);
-        } else {
-            parts.push(self.expect_ident()?);
-        }
+        parts.push(self.fmt_pattern()?);
         parts.push(Doc::text(" "));
         parts.push(self.expect(&Token::In)?);
         parts.push(Doc::text(" "));
-        parts.push(self.fmt_expr()?);
+        parts.push(self.fmt_head()?);
         if matches!(self.tok(), Token::DotDot | Token::DotDotEq) {
             parts.push(self.emit_tight_tok());
-            parts.push(self.fmt_expr()?);
+            parts.push(self.fmt_head()?);
             if matches!(self.tok(), Token::By) {
                 parts.push(Doc::text(" "));
                 parts.push(self.emit_tok());
                 parts.push(Doc::text(" "));
-                parts.push(self.fmt_expr()?);
+                parts.push(self.fmt_head()?);
             }
         }
         parts.push(Doc::text(" "));
@@ -402,10 +386,10 @@ impl<'a> Formatter<'a> {
         parts.push(Doc::text(" "));
         parts.push(self.expect(&Token::In)?);
         parts.push(Doc::text(" "));
-        parts.push(self.fmt_expr()?);
+        parts.push(self.fmt_head()?);
         if matches!(self.tok(), Token::DotDot | Token::DotDotEq) {
             parts.push(self.emit_tight_tok());
-            parts.push(self.fmt_expr()?);
+            parts.push(self.fmt_head()?);
         }
         parts.push(Doc::text(" "));
         parts.push(self.fmt_block_for_owner(Some(gid))?);
@@ -538,40 +522,49 @@ impl<'a> Formatter<'a> {
     pub fn fmt_pattern(&mut self) -> Result<Doc, String> {
         let mut parts = vec![self.fmt_sub_pattern()?];
         while matches!(self.tok(), Token::Pipe) {
-            parts.push(Doc::Line);
-            parts.push(self.emit_tok());
-            parts.push(Doc::text(" "));
+            let bar = self.emit_tok();
+            if crate::formatter::doc::has_trailing_line_comment(&bar) {
+                // `A | // note` keeps its comment: the next alternative starts
+                // a line, so the comment cannot drift to the end of the arm.
+                parts.push(Doc::text(" "));
+                parts.push(bar);
+                parts.push(Doc::HardLine);
+            } else {
+                parts.push(Doc::Line);
+                parts.push(bar);
+                parts.push(Doc::text(" "));
+            }
             parts.push(self.fmt_sub_pattern()?);
         }
         Ok(Doc::group(Doc::concat(parts)))
     }
 
+    /// `3`, `-3`, `2.5`, `'a'`, `"text"` or `true`.
+    fn fmt_pattern_literal(&mut self) -> Doc {
+        if matches!(self.tok(), Token::Minus) {
+            let minus = self.emit_tok();
+            return Doc::concat(vec![minus, self.emit_tok()]);
+        }
+        self.emit_tok()
+    }
+
     pub fn fmt_sub_pattern(&mut self) -> Result<Doc, String> {
         match self.tok().clone() {
-            Token::Minus if matches!(self.peek(1), Token::IntLit(_) | Token::FloatLit(_)) => {
-                let minus = self.emit_tok();
-                let lit = self.emit_tok();
-                let mut parts = vec![Doc::concat(vec![minus, lit])];
+            Token::Minus
+            | Token::IntLit(_)
+            | Token::TwoTo63
+            | Token::BigInt(_)
+            | Token::FloatLit(_)
+            | Token::CharLit(_)
+            | Token::BoolLit(_)
+            | Token::StringLit(_) => {
+                let mut parts = vec![self.fmt_pattern_literal()];
                 if matches!(self.tok(), Token::DotDotEq) {
                     parts.push(self.emit_tight_tok());
-                    if matches!(self.tok(), Token::Minus) {
-                        parts.push(self.emit_tok());
-                    }
-                    parts.push(self.emit_tok());
+                    parts.push(self.fmt_pattern_literal());
                 }
                 Ok(Doc::concat(parts))
             }
-            Token::IntLit(_) | Token::FloatLit(_) => {
-                let first = self.emit_tok();
-                if matches!(self.tok(), Token::DotDotEq) {
-                    let dd = self.emit_tight_tok();
-                    let hi = self.emit_tok();
-                    Ok(Doc::concat(vec![first, dd, hi]))
-                } else {
-                    Ok(first)
-                }
-            }
-            Token::BoolLit(_) | Token::StringLit(_) | Token::CharLit(_) => Ok(self.emit_tok()),
             Token::LParen => self.fmt_delimited_list(
                 &Token::LParen,
                 &Token::RParen,
@@ -610,6 +603,11 @@ impl<'a> Formatter<'a> {
                         sub,
                     ]));
                 }
+                let mut parts = vec![first];
+                while matches!(self.tok(), Token::Dot) {
+                    parts.push(self.emit_tight_tok());
+                    parts.push(self.expect_ident()?);
+                }
                 if matches!(self.tok(), Token::LBrace) {
                     let fields = self.fmt_delimited_list(
                         &Token::LBrace,
@@ -627,12 +625,9 @@ impl<'a> Formatter<'a> {
                             }
                         },
                     )?;
-                    return Ok(Doc::concat(vec![first, Doc::text(" "), fields]));
-                }
-                let mut parts = vec![first];
-                while matches!(self.tok(), Token::Dot) {
-                    parts.push(self.emit_tight_tok());
-                    parts.push(self.expect_ident()?);
+                    parts.push(Doc::text(" "));
+                    parts.push(fields);
+                    return Ok(Doc::concat(parts));
                 }
                 if matches!(self.tok(), Token::LParen) {
                     parts.push(self.fmt_delimited_list(

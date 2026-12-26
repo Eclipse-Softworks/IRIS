@@ -2,7 +2,8 @@
 //! audit hardening flags.
 
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 struct TestDir(PathBuf);
 
@@ -42,6 +43,25 @@ fn combined_output(out: &Output) -> String {
     let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
     s.push_str(&String::from_utf8_lossy(&out.stderr));
     s
+}
+
+// A broken network policy could leave the server fixture in its accept loop.
+fn run_denied_binary(exe: &std::path::Path) -> Output {
+    let mut child = Command::new(exe)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start sandbox fixture");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("sandbox fixture did not terminate: {}", exe.display());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output().unwrap()
 }
 
 #[test]
@@ -108,6 +128,26 @@ fn compiled_sandbox_binary_enforces_embedded_policy_across_c_runtime_calls() {
                 .to_owned(),
         ),
         (
+            "http_server",
+            "bring std.http_server\ndef main() -> i64 { http_serve_mt(0, |request: str| request) }\n".to_owned(),
+        ),
+        (
+            "tcp_listener",
+            "bring std.net\ndef main() -> i64 { tcp_listen_on(0) }\n".to_owned(),
+        ),
+        (
+            "tcp_checked",
+            "bring std.net\ndef main() -> bool { is_ok(tcp_listen_checked(0)) }\n".to_owned(),
+        ),
+        (
+            "udp_send",
+            "bring std.net\ndef main() -> bool { udp_send_to(-1, \"127.0.0.1\", 0, \"test\") }\n".to_owned(),
+        ),
+        (
+            "udp_receive",
+            "bring std.net\ndef main() -> i64 { val packet = udp_recv_from(-1); packet.1 }\n".to_owned(),
+        ),
+        (
             "proc_exec",
             "def main() -> i64 effect io { val _ = exec_cmd(\"echo hi\"); 0 }\n".to_owned(),
         ),
@@ -138,7 +178,7 @@ fn compiled_sandbox_binary_enforces_embedded_policy_across_c_runtime_calls() {
             "build failed for '{name}':\n{}",
             combined_output(&build)
         );
-        let ran = Command::new(&exe_path).output().expect("run binary");
+        let ran = run_denied_binary(&exe_path);
         let text = combined_output(&ran);
         assert!(
             !ran.status.success(),

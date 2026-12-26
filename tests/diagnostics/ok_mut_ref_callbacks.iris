@@ -1,0 +1,21 @@
+// expect: ok
+record Counter { n: i64 }
+def set(c: Counter) -> i64 { c.n = 5; 0 }
+def relay(c: Counter, f: |Counter| -> i64) -> i64 { f(c) }
+def change(c: &mut Counter, f: |&mut Counter| -> i64) -> i64 { f(c) }
+def bump(c: &mut Counter) -> i64 { c.n += 1; 0 }
+
+def main() -> i64 {
+    var c = Counter { n: 1 }
+    // The setter only receives an explicit copy. The other calls must be
+    // judged using their own callbacks, even when they use the same relay.
+    assert(relay(c.clone(), set) == 0)
+    val read = |x: Counter| x.n
+    assert(relay(&mut c, read) == 1)
+    assert(relay(&mut c, |x: Counter| { x.n += 6; x.n }) == 7)
+    assert(c.n == 1)
+    assert(change(&mut c, bump) == 0)
+    assert(c.n == 2)
+    println("callback counter " + to_str(c.n))
+    0
+}

@@ -1,0 +1,565 @@
+Literals of generic records: every field is checked and gets its exact type.
+
+=== `len(h.xs)`
+--- main.iris
+record H[T] { s: str, xs: list<T> }
+
+def total[T](h: &H<T>) -> i64 {
+    var t = 0;
+    for x in h.xs {
+        t += 1
+    }
+    return t
+}
+
+def main() -> i64 {
+    val h = H { s: "a", xs: [1, 5] };
+    println(total(&h));
+    val ys = ["p", "q", "r"];
+    val g = H { s: "b", xs: ys };
+    println(total(&g));
+    println(g.xs[2]);
+    val z = H { s: "c", xs: list(1.5) };
+    println(total(&z));
+    println(len(h.xs));
+    0
+}
+--- prints
+2
+3
+r
+1
+2
+
+=== `map_len(o.m)`
+--- main.iris
+record O[T] { o: option<list<T>>, m: map<str, T> }
+
+def main() -> i64 {
+    val o = O { o: some([1, 2]), m: { "a": 3 } };
+    when o.o {
+        some(xs) => println(len(xs)),
+        none => println("no")
+    };
+    println(map_len(o.m));
+    0
+}
+--- prints
+2
+1
+
+=== `p.b`
+--- main.iris
+record Pair[T] { a: T, b: T }
+
+def main() -> i64 {
+    val p = Pair { a: 1, b: "s" };
+    println(p.a);
+    println(p.b);
+    0
+}
+--- refused
+E0202 at 4:29: this field is `integer`, but the value is `str`
+
+=== `p.n`
+--- main.iris
+record Bx[T] { v: T, n: i64 }
+
+def main() -> i64 {
+    val p = Bx { v: 1, n: "s" };
+    println(p.n);
+    0
+}
+--- refused
+E0202 at 4:27: this field is `i64`, but the value is `str`
+
+=== `len(p.v)`
+--- main.iris
+record Bx[T] { v: list<T> }
+
+def main() -> i64 {
+    val p = Bx { v: 4 };
+    println(len(p.v));
+    0
+}
+--- refused
+E0202 at 4:21: this field is `list<_>`, but the value is `integer`
+
+=== trait object
+--- main.iris
+trait Sh {
+    def area(self: &Self) -> i64
+}
+
+record Sq { s: i64 }
+
+impl Sh for Sq {
+    def area(self: &Self) -> i64 {
+        return self.s * self.s
+    }
+}
+
+record W[T] {
+    sh: dyn Sh,
+    all: list<dyn Sh>,
+    v: T,
+}
+
+def main() -> i64 {
+    val w = W { sh: Sq { s: 3 }, all: [Sq { s: 1 }, Sq { s: 2 }], v: "k" };
+    println(w.sh.area());
+    println(w.all[1].area());
+    println(w.v);
+    0
+}
+--- prints
+9
+4
+k
+
+=== `len(o.ys[1])`
+--- main.iris
+record In[T] { xs: list<T> }
+record Out[T] { inn: In<T>, ys: list<list<T>> }
+
+def main() -> i64 {
+    val o = Out { inn: In { xs: [1, 2, 3] }, ys: [[1], [2, 3]] };
+    println(len(o.inn.xs));
+    println(len(o.ys[1]));
+    0
+}
+--- prints
+3
+2
+
+=== closure
+--- main.iris
+record M[T, U] { f: |T| -> U, xs: list<T> }
+
+def run[T, U](m: &M<T, U>) -> list<U> {
+    var out: list<U> = list();
+    for x in m.xs { push(out, (m.f)(x.clone())) }
+    return out
+}
+
+def main() -> i64 {
+    val r = run(&M { f: |x: i64| f"<{x}>", xs: [1, 2] });
+    println(r[0] + r[1]);
+    0
+}
+--- prints
+<1><2>
+
+=== default
+--- main.iris
+record D[T] {
+    v: T,
+    tags: list<str> = ["x", "y"],
+    n: list<T> = list(),
+}
+
+def main() -> i64 {
+    val d = D { v: 3 };
+    println(len(d.tags));
+    println(len(d.n));
+    val e = D { v: 1.5, n: [2.5] };
+    println(e.n[0]);
+    0
+}
+--- prints
+2
+0
+2.5
+
+=== `x.c`
+--- main.iris
+record F[T] {
+    a: T,
+    b: f64,
+    c: i32,
+}
+
+def main() -> i64 {
+    val x = F { a: 1, b: 2, c: 7 };
+    println(x.b);
+    println(x.c);
+    0
+}
+--- refused
+E0202 at 8:26: expected `f64`, found an integer
+
+=== `m.xs[0] + m.v`
+--- main.iris
+record Bx[T] { v: T, xs: list<T> }
+
+def mk[T](v: T, w: T) -> Bx<T> {
+    return Bx { v: v, xs: [w] }
+}
+
+def take(b: Bx<f64>) -> f64 {
+    return b.v
+}
+
+def main() -> i64 {
+    val a: Bx<f64> = Bx { v: 1.5, xs: [2.5] };
+    println(take(a));
+    println(take(Bx { v: 4.5, xs: list() }));
+    println(len(mk("a", "b").xs));
+    val m = mk(1, 2);
+    println(m.xs[0] + m.v);
+    0
+}
+--- prints
+1.5
+4.5
+1
+3
+
+=== `a.v`
+--- main.iris
+record Bx[T] { v: T }
+
+def main() -> i64 {
+    val a: Bx<f64> = Bx { v: "s" };
+    println(a.v);
+    0
+}
+--- refused
+E0202 at 4:30: this field is `f64`, but the value is `str`
+
+=== `len(b.xs)`
+--- main.iris
+record Bx[T] {
+    v: T,
+    xs: list<T>,
+    n: i64,
+}
+
+def main() -> i64 {
+    val a = Bx { v: 1, xs: [1, 2], n: 5 };
+    val b = Bx { ..a, n: 6, xs: [7, 8, 9] };
+    println(b.v + b.n);
+    println(len(b.xs));
+    0
+}
+--- prints
+7
+3
+
+=== `a.xs[0]`
+--- main.iris
+record H[T] { s: str, xs: list<T> }
+
+def main() -> i64 {
+    val a = H { s: "a", xs: list(1) };
+    val ys = ["p", "q"];
+    val b = H { s: "b", xs: ys };
+    println(len(b.xs));
+    println(b.xs[1]);
+    println(a.xs[0]);
+    0
+}
+--- prints
+2
+q
+1
+
+=== `b.xs[1]`
+--- main.iris
+record H[T] { s: str, xs: list<T> }
+
+def main() -> i64 {
+    val ys = ["p", "q"];
+    val b = H { s: "b", xs: ys };
+    println(len(b.xs));
+    println(b.xs[1]);
+    0
+}
+--- prints
+2
+q
+
+=== phantom
+--- main.iris
+record Tag[T] { n: i64, v: option<T> }
+
+def main() -> i64 {
+    val a = Tag { n: 1, v: some("s") };
+    val b = Tag { n: 2, v: some(2.5) };
+    println(a.v.unwrap());
+    println(b.v.unwrap());
+    val c: Tag<bool> = Tag { n: 3, v: none };
+    println(c.v.is_none());
+    0
+}
+--- prints
+s
+2.5
+true
+
+=== `t.n`
+--- main.iris
+record Bx[T] { v: T }
+record St[T] { items: list<T>, n: i64 }
+
+def wrap[T](v: T) -> Bx<list<T>> {
+    return Bx { v: [v] }
+}
+
+def pairup[T](a: T, b: T) -> i64 {
+    val s = Bx { v: (a, b) };
+    val t = Bx { v: 3 };
+    return t.v
+}
+
+def empty[T]() -> St<T> {
+    return St { items: list(), n: 0 }
+}
+
+def push1[T](s: St<T>, x: T) -> St<T> {
+    var xs = s.items;
+    push(xs, x);
+    return St { items: xs, n: s.n + 1 }
+}
+
+def main() -> i64 {
+    println(len(wrap("a").v));
+    println(wrap("a").v[0]);
+    println(pairup("x", "y"));
+    val s: St<str> = empty();
+    val t = push1(push1(s, "p"), "q");
+    println(t.items[1]);
+    println(t.n);
+    0
+}
+--- prints
+1
+a
+3
+q
+2
+
+=== `s.n`
+--- main.iris
+record St[T] { items: list<T>, n: i64 }
+
+def main() -> i64 {
+    val s = St { items: list(), n: 0 };
+    println(s.n);
+    0
+}
+--- refused
+E0207 at 4:25: type annotations needed: nothing in the program determines what this list holds
+
+=== spreadbad
+--- main.iris
+record Bx[T] { v: T, n: i64 }
+
+def main() -> i64 {
+    val a = Bx { v: 1, n: 5 };
+    val b = Bx { ..a, v: "s" };
+    println(b.v);
+    0
+}
+--- refused
+E0202 at 5:26: the field `v` is `i64`, but the value is `str`
+
+=== `h(1.5)`
+--- main.iris
+record Bx[T] { v: T, xs: list<T> }
+
+def f[T](x: T) -> i64 {
+    val b = Bx { v: 1, xs: list() };
+    push(b.xs, 5);
+    return b.v + b.xs[0]
+}
+
+def g[T](x: T) -> Bx<T> {
+    val b = Bx { v: x, xs: list() };
+    return b
+}
+
+def h[T](x: T) -> i64 {
+    val b = Bx { v: "q", xs: ["r", "s"] };
+    println(b.v + b.xs[1]);
+    return len(b.xs)
+}
+
+def main() -> i64 {
+    println(f("s"));
+    println(f(2.5));
+    val b = g("k");
+    println(b.v);
+    println(len(b.xs));
+    println(h(1));
+    println(h(1.5));
+    0
+}
+--- prints
+6
+6
+k
+0
+qs
+2
+qs
+2
+
+=== `none => println("no")`
+--- main.iris
+record Node[T] { kids: list<Node<T>>, v: T }
+record Link[T] { v: T, next: option<Link<T>> }
+
+def sum(n: &Node<i64>) -> i64 {
+    var s = n.v;
+    for k in n.kids {
+        s = s + sum(&k)
+    };
+    return s
+}
+
+def main() -> i64 {
+    val t = Node {
+        v: 1,
+        kids: [Node { v: 2, kids: list() }, Node { v: 3, kids: [Node { v: 4, kids: list() }] }],
+    }
+    println(sum(&t))
+    val l = Link { v: "a", next: some(Link { v: "b", next: none }) }
+    when l.next {
+        some(m) => println(l.v + m.v),
+        none => println("no")
+    }
+    0
+}
+--- prints
+10
+ab
+
+=== `len(e.d.n)`
+--- main.iris
+record D[T] {
+    n: list<T> = list(),
+    v: T,
+    m: map<str, T> = map(),
+    o: option<T> = none,
+}
+
+record E[T] { d: D<T>, w: T }
+
+def main() -> i64 {
+    val d = D { v: 2.5 }
+    push(d.n, 1.5)
+    println(d.v + d.n[0])
+    println(is_none(d.o))
+    val e = E { d: D { v: "x" }, w: "y" }
+    println(e.d.v + e.w)
+    println(len(e.d.n))
+    0
+}
+--- prints
+4
+true
+xy
+0
+
+=== `b.kids[0].v + b.v.v`
+--- main.iris
+record Bx[T] { v: T }
+record Hold[T] { kids: list<T>, v: T }
+
+record Holf[T] {
+    v: T,
+    kids: list<T>,
+    last: option<T>,
+}
+
+def main() -> i64 {
+    val a = Holf { v: Bx { v: 1 }, kids: list(), last: none }
+    push(a.kids, Bx { v: 4 })
+    println(a.kids[0].v + a.v.v)
+    val b = Hold { kids: list(), v: Bx { v: "s" } }
+    push(b.kids, Bx { v: "t" })
+    println(b.kids[0].v + b.v.v)
+    0
+}
+--- refused
+E0207 at 14:26: type annotations needed: nothing in the program determines what this list holds
+
+=== `b.n`
+--- main.iris
+record Bx[T] {
+    v: T,
+    n: i64,
+    xs: list<T>,
+}
+
+def main() -> i64 {
+    val a = Bx { v: 1.5, n: 5, xs: list() };
+    val b = Bx { ..a, v: 7 };
+    println(b.v);
+    println(b.n);
+    0
+}
+--- refused
+E0202 at 9:26: the field `v` is `f64`, but the value is `i64`
+
+=== `u.xs[0]`
+--- main.iris
+record Two[A, B] {
+    a: A,
+    xs: list<B>,
+    ys: map<str, A>,
+}
+
+def main() -> i64 {
+    val t: Two<i64, str> = Two { a: 1, xs: list(), ys: map() };
+    push(t.xs, "z");
+    println(t.xs[0]);
+    println(len(t.ys));
+    val u = Two { a: "p", xs: [1.5], ys: map() };
+    println(u.a);
+    println(u.xs[0]);
+    0
+}
+--- prints
+z
+0
+p
+1.5
+
+=== `len(p.empty().items)`
+--- main.iris
+record St[T] { items: list<T>, cap: i64 }
+
+impl St[T] {
+    def one(x: T) -> St<T> {
+        return St { items: [x], cap: 1 }
+    }
+    def twin(self: &St<T>) -> St<T> {
+        val s = St { items: self.items.clone(), cap: self.cap * 2 };
+        return s
+    }
+    def pair[U](self: &St<T>, u: U) -> St<U> {
+        return St { items: list(u.clone(), u), cap: 2 }
+    }
+    def empty(self: &St<T>) -> St<T> {
+        val s = St { items: list(), cap: 0 };
+        return s
+    }
+}
+
+def main() -> i64 {
+    val s = St.one("a");
+    println(s.items[0]);
+    val t = s.twin();
+    println(t.cap);
+    val p = t.pair(2.5);
+    println(p.items[1]);
+    println(len(p.empty().items));
+    0
+}
+--- prints
+a
+2
+2.5
+0

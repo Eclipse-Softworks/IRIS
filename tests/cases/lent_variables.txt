@@ -1,0 +1,1653 @@
+Variables lent with `&mut`: loops, threads, closures, handlers, async functions, `select`.
+
+=== a payload with the name of a lent variable
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+choice C { None0, One(G), Two(G, G) }
+
+def set(g: &mut G) {
+    g.id = 7
+}
+
+def main() -> i64 {
+    var g = G { id: 1 }
+    when C.Two(mk(2), mk(3)) {
+        C.Two(g, d) => { println("in") },
+        _ => {}
+    }
+    set(&mut g)
+    0
+}
+--- prints
+mk 2
+mk 3
+in
+drop 2
+drop 3
+drop 7
+
+=== `if let` with the name of a lent variable
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def maybe(c: bool, n: i64) -> option<G> { if c { some(mk(n)) } else { none() } }
+
+def set(g: &mut G) {
+    g.id = 7
+}
+
+def main() -> i64 {
+    var g = G { id: 1 }
+    if let some(g) = maybe(true, 2) { println("in") }
+    set(&mut g)
+    0
+}
+--- prints
+mk 2
+in
+drop 2
+drop 7
+
+=== a payload with that name, read
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+choice C { None0, One(G), Two(G, G) }
+
+def set(g: &mut G) {
+    g.id = 7
+}
+
+def main() -> i64 {
+    var g = G { id: 1 }
+    when C.Two(mk(2), mk(3)) {
+        C.Two(g, d) => { println("in " + to_str(g.id)) },
+        _ => {}
+    }
+    set(&mut g)
+    0
+}
+--- prints
+mk 2
+mk 3
+in 2
+drop 2
+drop 3
+drop 7
+
+=== an inner variable with the name of an outer one
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def main() -> i64 {
+    var g = G { id: 1 }
+    {
+        val g = mk(2);
+        println("in")
+    }
+    val (g, h) = (mk(3), mk(4));
+    println("in2")
+    0
+}
+--- prints
+mk 2
+in
+drop 2
+mk 3
+mk 4
+in2
+drop 4
+drop 3
+drop 1
+
+=== both of them lent
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def set(g: &mut G) {
+    g.id = 7
+}
+
+def main() -> i64 {
+    var g = G { id: 1 }
+    {
+        var (g, h) = (mk(3), mk(4));
+        println("in2");
+        set(&mut g);
+        println(g.id)
+    }
+    set(&mut g)
+    0
+}
+--- prints
+mk 3
+mk 4
+in2
+7
+drop 4
+drop 7
+drop 7
+
+=== a loop variable and a closure parameter with that name
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def set(g: &mut G) {
+    g.id = 7
+}
+
+def main() -> i64 {
+    for g in [mk(3), mk(4)] { println("in " + to_str(g.id)) }
+    val f = |g: G| {
+        println("closure");
+        g.id
+    }
+    println(f(mk(5)))
+    var g = G { id: 1 }
+    set(&mut g)
+    0
+}
+--- prints
+mk 3
+mk 4
+in 3
+in 4
+drop 3
+drop 4
+mk 5
+closure
+drop 5
+5
+drop 7
+
+=== an inner variable with the name of a parameter
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def set(g: &mut G) {
+    g.id = 7
+}
+
+def f(g: G) {
+    println("in");
+    {
+        var g = mk(9);
+        set(&mut g);
+        println("deep")
+    }
+    println("end")
+}
+
+def main() -> i64 {
+    f(mk(1));
+    0
+}
+--- prints
+mk 1
+in
+mk 9
+deep
+drop 7
+end
+drop 1
+
+=== a borrowed payload with that name
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+choice C { None0, One(G), Two(G, G) }
+
+def set(g: &mut G) {
+    g.id = g.id + 70
+}
+
+def look(c: &C) {
+    when c {
+        C.One(g) => { println("in " + to_str(g.id)) },
+        _ => {}
+    }
+}
+
+def go(c: &C) {
+    var g = mk(1);
+    when c {
+        C.One(g) => { println("in " + to_str(g.id)) },
+        _ => {}
+    };
+    set(&mut g)
+}
+
+def main() -> i64 {
+    val c = C.One(mk(2));
+    look(&c);
+    go(&c);
+    look(&c);
+    0
+}
+--- prints
+mk 2
+in 2
+mk 1
+in 2
+drop 71
+in 2
+drop 2
+
+=== a name lent as a number, and borrows with the same name
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def peek(g: &G) -> i64 { g.id + 1 }
+
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+def main() -> i64 {
+    val xs = [G { id: 1 }, G { id: 2 }]
+    val g = G { id: 3 }
+    {
+        val p = &g;
+        println(peek(p))
+    }
+    for p in &xs { println(peek(p)) }
+    {
+        var p = 1;
+        bump(&mut p);
+        println(p)
+    }
+    println("end")
+    0
+}
+--- prints
+4
+2
+3
+2
+end
+drop 3
+drop 1
+drop 2
+
+=== the variable of a loop
+--- main.iris
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+def main() -> i64 {
+    var n = 5
+    for n in 0..3 { println(bump(&mut n)) }
+    println(n)
+    for x in [10, 20] {
+        println(bump(&mut x));
+        println(x)
+    }
+    0
+}
+--- prints
+1
+2
+3
+5
+11
+11
+21
+21
+
+=== the elements of a list of records
+--- main.iris
+record P { x: i64 }
+
+def up(p: &mut P) {
+    p.x += 1
+}
+
+impl P {
+    def inc(self: &mut P) {
+        self.x += 5
+    }
+}
+
+def main() -> i64 {
+    val ps = [P { x: 1 }, P { x: 2 }]
+    for p in ps {
+        up(&mut p);
+        println(p.x)
+    }
+    for p in ps {
+        p.inc();
+        println(p.x)
+    }
+    for p in &ps { println(p.x) }
+    0
+}
+--- prints
+2
+3
+6
+7
+1
+2
+
+=== the elements of a list that need `drop`
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def set(g: &mut G) {
+    g.id = g.id + 70
+}
+
+def main() -> i64 {
+    val gs = [mk(1), mk(2)]
+    for g in gs {
+        set(&mut g);
+        println("in " + to_str(g.id))
+    }
+    0
+}
+--- refused
+E0507 at 18:14: cannot move `G` out of a list, which still owns it
+
+=== lists in a list
+--- main.iris
+def grow(l: &mut list<i64>) { push(l, 9) }
+
+def main() -> i64 {
+    val xs: list<list<i64>> = [[1], [2]]
+    for l in xs {
+        grow(&mut l);
+        println(len(l))
+    }
+    println(to_str(xs))
+    0
+}
+--- prints
+2
+2
+[[1, 9], [2, 9]]
+
+=== `while` and a labelled loop
+--- main.iris
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+def main() -> i64 {
+    var i = 0;
+    while i < 6 {
+        println(bump(&mut i));
+        i += 1
+    }
+    for lp k in 0..9 {
+        if bump(&mut k) > 2 {
+            println(k);
+            continue lp
+        };
+        println("n");
+        if k > 5 {
+            break
+        }
+    }
+    0
+}
+--- prints
+1
+3
+5
+n
+n
+3
+4
+5
+6
+7
+8
+9
+
+=== a parameter
+--- main.iris
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+def f(n: i64) -> i64 {
+    println(bump(&mut n));
+    n
+}
+
+def main() -> i64 {
+    println(f(5));
+    0
+}
+--- prints
+6
+6
+
+=== a parameter of a closure
+--- main.iris
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+def main() -> i64 {
+    val f = |n: i64| {
+        println(bump(&mut n));
+        n
+    };
+    println(f(5));
+    0
+}
+--- prints
+6
+6
+
+=== a part of a tuple
+--- main.iris
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+def main() -> i64 {
+    val (a, b) = (1, 2);
+    println(bump(&mut a));
+    println(a + b);
+    0
+}
+--- prints
+2
+4
+
+=== the variable of a `par for`
+--- main.iris
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+def main() -> i64 {
+    par for i in 0..1 {
+        println(bump(&mut i));
+        println(i)
+    }
+    0
+}
+--- prints
+1
+1
+
+=== a variable of a `par for` body
+--- main.iris
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+def main() -> i64 {
+    par for i in 0..1 {
+        var n = 5;
+        println(bump(&mut n));
+        println(n)
+    }
+    0
+}
+--- prints
+6
+6
+
+=== a variable of a `spawn` body
+--- main.iris
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+def main() -> i64 {
+    val done: chan<i64> = channel()
+    spawn {
+        var n = 5;
+        println(bump(&mut n));
+        println(n);
+        send(done, 1)
+    }
+    recv(done);
+    0
+}
+--- prints
+6
+6
+
+=== methods that change, in `spawn` and `par for`
+--- main.iris
+record P { x: i64 }
+
+impl P {
+    def inc(self: &mut P) {
+        self.x += 5
+    }
+}
+
+def main() -> i64 {
+    val done: chan<i64> = channel()
+    spawn {
+        val p = P { x: 1 };
+        p.inc();
+        println(p.x);
+        val xs: list<i64> = list();
+        push(xs, 3);
+        println(len(xs));
+        send(done, 1)
+    }
+    recv(done)
+    par for i in 0..1 {
+        val p = P { x: 1 };
+        p.inc();
+        println(p.x)
+    }
+    0
+}
+--- prints
+6
+1
+6
+
+=== a loop in a closure
+--- main.iris
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+def main() -> i64 {
+    var t = 0;
+    val f = |k: i64| {
+        for i in 0..k {
+            println(bump(&mut i));
+            println(i)
+        };
+        k
+    };
+    println(f(2));
+    0
+}
+--- prints
+1
+1
+2
+2
+2
+
+=== `spawn` has a copy of what it assigns
+--- main.iris
+def main() -> i64 {
+    val done: chan<i64> = channel();
+    var n = 1
+    spawn {
+        n = 2;
+        println(n);
+        send(done, 1)
+    }
+    recv(done);
+    println(n);
+    0
+}
+--- prints
+2
+1
+
+=== `spawn` has a copy of what it lends
+--- main.iris
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+def main() -> i64 {
+    val done: chan<i64> = channel();
+    var n = 1
+    spawn {
+        println(bump(&mut n));
+        println(n);
+        send(done, 1)
+    }
+    recv(done);
+    println(n);
+    0
+}
+--- prints
+2
+2
+1
+
+=== `par for` has a copy of what it lends
+--- main.iris
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+def main() -> i64 {
+    var n = 1
+    par for i in 0..1 {
+        println(bump(&mut n));
+        println(n)
+    }
+    println(n);
+    0
+}
+--- prints
+2
+2
+1
+
+=== `par for` has a copy of what it assigns
+--- main.iris
+def main() -> i64 {
+    var n = 1
+    par for i in 0..1 {
+        n = 5;
+        println(n)
+    }
+    println(n);
+    0
+}
+--- prints
+5
+1
+
+=== a closure that lends its copy starts from it on each call
+--- main.iris
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+def main() -> i64 {
+    var n = 1
+    val f = || {
+        println(bump(&mut n));
+        println(n)
+    }
+    f();
+    f()
+    println(n);
+    0
+}
+--- prints
+2
+2
+2
+2
+1
+
+=== a closure that assigns its copy starts from it on each call
+--- main.iris
+def main() -> i64 {
+    var n = 1
+    val f = || {
+        n = n + 1;
+        println(n)
+    }
+    f();
+    f()
+    println(n);
+    0
+}
+--- prints
+2
+2
+1
+
+=== a closure with a copy of a record that a method changes
+--- main.iris
+record P { x: i64 }
+
+impl P {
+    def inc(self: &mut P) {
+        self.x += 5
+    }
+}
+
+def main() -> i64 {
+    var p = P { x: 1 }
+    val f = || {
+        p.inc();
+        println(p.x)
+    }
+    f();
+    f()
+    println(p.x);
+    0
+}
+--- prints
+6
+6
+1
+
+=== a closure copies a variable that is lent outside
+--- main.iris
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+def main() -> i64 {
+    var n = 1
+    val f = || {
+        println(bump(&mut n));
+        println(n)
+    }
+    println(bump(&mut n))
+    f();
+    f()
+    println(n);
+    0
+}
+--- prints
+2
+2
+2
+2
+2
+2
+
+=== a closure with a copy of a record whose field it assigns
+--- main.iris
+record P { x: i64 }
+
+def main() -> i64 {
+    var p = P { x: 1 }
+    val f = || {
+        p.x = p.x + 1;
+        println(p.x)
+    }
+    f();
+    f()
+    println(p.x);
+    0
+}
+--- prints
+2
+2
+1
+
+=== a closure that counts
+--- main.iris
+def main() -> i64 {
+    var n = 1
+    val f = |k: i64| {
+        n = n + k;
+        n
+    }
+    println(f(1));
+    println(f(2));
+    println(n);
+    0
+}
+--- prints
+2
+3
+1
+
+=== a closure that outlives the variable it copied
+--- main.iris
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+def clobber(k: i64) -> i64 {
+    var a = k;
+    bump(&mut a);
+    var b = k * 3;
+    bump(&mut b);
+    a + b
+}
+
+def mk() -> || -> i64 {
+    var n = 1
+    bump(&mut n)
+    return || { n + 100 }
+}
+
+def mk2(k: i64) -> || -> i64 {
+    var n = k
+    bump(&mut n)
+    return || {
+        n = n + 1;
+        n
+    }
+}
+
+def main() -> i64 {
+    val f = mk()
+    val g = mk2(10)
+    println(clobber(77))
+    println(f())
+    println(g());
+    println(g())
+    println(clobber(77))
+    println(f())
+    0
+}
+--- prints
+310
+102
+12
+12
+310
+102
+
+=== a lent variable in a block after the closure
+--- main.iris
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+def main() -> i64 {
+    var n = 1
+    val f = || {
+        n = n + 1;
+        println(n)
+    }
+    f();
+    f()
+    println(n)
+    {
+        var n = 50;
+        bump(&mut n);
+        println(n)
+    }
+    0
+}
+--- prints
+2
+2
+1
+51
+
+=== `spawn`, `par for` and a closure, after a lend
+--- main.iris
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+def main() -> i64 {
+    var n = 1
+    bump(&mut n)
+    val done: chan<i64> = channel()
+    spawn {
+        n = n + 5;
+        println(n);
+        send(done, 1)
+    }
+    recv(done)
+    println(n)
+    par for i in 0..1 {
+        n = n + 7;
+        println(n)
+    }
+    println(n)
+    val f = |k: i64| {
+        n = n + k;
+        n
+    }
+    println(f(1));
+    println(f(1));
+    println(n)
+    0
+}
+--- prints
+7
+2
+9
+2
+3
+3
+2
+
+=== in an arm of a handler
+--- main.iris
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+extern def ask(s: str) -> i64
+
+def main() -> i64 {
+    val r = handle { ask("a") } with {
+        ask(s) -> resume(k) => {
+            var n = 5;
+            println(bump(&mut n));
+            println(n);
+            k(n)
+        }
+    }
+    println(r);
+    0
+}
+--- prints
+6
+6
+6
+
+=== `select` with values of two channels
+--- main.iris
+def main() -> i64 {
+    val c: chan<list<i64>> = channel()
+    val e: chan<i64> = channel()
+    send(c, [5, 6])
+    select {
+        v = c => {
+            println(v.len());
+            println(v)
+        }
+        w = e => { println(w) }
+    }
+    select {
+        v = c => { println(v) }
+        default => { println("none") }
+    }
+    0
+}
+--- prints
+2
+[5, 6]
+none
+
+=== the value of a `select` arm
+--- main.iris
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+def main() -> i64 {
+    val c: chan<i64> = channel();
+    send(c, 4)
+    select {
+        n = c => {
+            println(bump(&mut n));
+            println(n)
+        }
+    }
+    0
+}
+--- prints
+5
+5
+
+=== text, maps and options after an `await`
+--- main.iris
+bring std.async
+
+def addm(m: &mut map<str, i64>) { map_set(*m, "k" + to_str((*m).len()), 1) }
+
+def seto(o: &mut option<str>) {
+    *o = some("new" + to_str(3))
+}
+
+async def one() -> i64 {
+    await async_yield();
+    1
+}
+
+async def f() -> i64 {
+    var m: map<str, i64> = map()
+    var t = (1, "x")
+    var o: option<str> = some("k")
+    addm(&mut m);
+    seto(&mut o)
+    await one()
+    addm(&mut m)
+    println(m.len());
+    println(unwrap(o));
+    println(t.1)
+    0
+}
+
+def main() -> i64 {
+    println(await f());
+    println(await f());
+    0
+}
+--- prints
+2
+new3
+x
+0
+2
+new3
+x
+0
+
+=== a number after an `await`
+--- main.iris
+bring std.async
+
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+async def one() -> i64 {
+    await async_yield();
+    1
+}
+
+async def f() -> i64 {
+    var n = 5
+    println(bump(&mut n))
+    val a = await one()
+    println(n + a)
+    0
+}
+
+def main() -> i64 {
+    println(await f());
+    0
+}
+--- prints
+6
+7
+0
+
+=== a loop variable after an `await`
+--- main.iris
+bring std.async
+
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+async def one() -> i64 {
+    await async_yield();
+    1
+}
+
+async def f() -> i64 {
+    for i in 0..2 {
+        println(bump(&mut i));
+        val b = await one();
+        println(i + b)
+    }
+    0
+}
+
+def main() -> i64 {
+    println(await f());
+    0
+}
+--- prints
+1
+2
+2
+3
+0
+
+=== a record after an `await`
+--- main.iris
+bring std.async
+
+record P { x: i64 }
+
+impl P {
+    def inc(self: &mut P) {
+        self.x = self.x + 1
+    }
+}
+
+async def one() -> i64 {
+    await async_yield();
+    1
+}
+
+async def f() -> i64 {
+    val p = P { x: 1 }
+    p.inc()
+    await one()
+    println(p.x)
+    0
+}
+
+def main() -> i64 {
+    println(await f());
+    0
+}
+--- prints
+2
+0
+
+=== a value with `drop` after an `await`
+--- main.iris
+bring std.async
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def set(g: &mut G) {
+    g.id = g.id + 70
+}
+
+async def one() -> i64 {
+    await async_yield();
+    1
+}
+
+async def f() -> i64 {
+    val g = G { id: 1 }
+    set(&mut g)
+    await one()
+    println(g.id)
+    0
+}
+
+def main() -> i64 {
+    println(await f());
+    0
+}
+--- prints
+71
+drop 71
+0
+
+=== a payload after an `await`
+--- main.iris
+bring std.async
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def set(g: &mut G) {
+    g.id = g.id + 70
+}
+
+async def one() -> i64 {
+    await async_yield();
+    1
+}
+
+async def f() -> i64 {
+    when some(G { id: 2 }) {
+        some(t) => {
+            set(&mut t);
+            await one();
+            println(t.id)
+        }
+        none => {}
+    }
+    println("end")
+    0
+}
+
+def main() -> i64 {
+    println(await f());
+    0
+}
+--- prints
+72
+drop 72
+end
+0
+
+=== an element after an `await`
+--- main.iris
+bring std.async
+
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+async def one() -> i64 {
+    await async_yield();
+    1
+}
+
+async def f() -> i64 {
+    for i in [4, 5] {
+        println(bump(&mut i));
+        val b = await one();
+        println(i + b)
+    }
+    0
+}
+
+def main() -> i64 {
+    println(await f());
+    0
+}
+--- prints
+5
+6
+6
+7
+0
+
+=== given away after one `await`, before another
+--- main.iris
+bring std.async
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+async def one() -> i64 {
+    await async_yield();
+    1
+}
+
+async def f() -> i64 {
+    val g = G { id: 1 }
+    val c = await one()
+    if c > 0 {
+        val h = g;
+        println(h.id)
+    }
+    await one()
+    println("end")
+    0
+}
+
+def main() -> i64 {
+    println(await f());
+    println(await f());
+    0
+}
+--- prints
+1
+drop 1
+end
+0
+1
+drop 1
+end
+0
+
+=== lists, records and moves in a loop that waits
+--- main.iris
+bring std.async
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def set(g: &mut G) {
+    g.id = g.id + 70
+}
+
+async def one() -> i64 {
+    await async_yield();
+    1
+}
+
+async def f() -> i64 {
+    var xs: list<i64> = [1, 2]
+    var i = 0
+    while i < 3 {
+        push(xs, i);
+        val g = G { id: i };
+        set(&mut g);
+        await one();
+        println(g.id);
+        if i == 1 {
+            val z = g;
+            await one();
+            println(z.id)
+        }
+        i = i + 1
+    }
+    println(xs)
+    0
+}
+
+def main() -> i64 {
+    println(await f());
+    println(await f());
+    0
+}
+--- prints
+70
+drop 70
+71
+71
+drop 71
+72
+drop 72
+[1, 2, 0, 1, 2]
+0
+70
+drop 70
+71
+71
+drop 71
+72
+drop 72
+[1, 2, 0, 1, 2]
+0
+
+=== lent before and after an `await`
+--- main.iris
+bring std.async
+
+def app(s: &mut str) {
+    *s = *s + "bc"
+}
+
+async def one() -> i64 {
+    await async_yield();
+    1
+}
+
+async def f() -> i64 {
+    var s = "a"
+    for i in 0..3 {
+        app(&mut s);
+        await one();
+        app(&mut s)
+    }
+    println(s)
+    0
+}
+
+def main() -> i64 {
+    println(await f());
+    println(await f());
+    0
+}
+--- prints
+abcbcbcbcbcbc
+0
+abcbcbcbcbcbc
+0
+
+=== `continue`, `break` and a payload in a loop that waits
+--- main.iris
+bring std.async
+
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def set(g: &mut G) {
+    g.id = g.id + 70
+}
+
+async def one() -> i64 {
+    await async_yield();
+    1
+}
+
+async def f() -> i64 {
+    var n = 5
+    for k in 0..3 {
+        if k == 1 {
+            continue
+        }
+        bump(&mut n);
+        if k == 2 {
+            await one();
+            break
+        }
+    }
+    println(n)
+    val r = when some(G { id: 9 }) {
+        some(t) => {
+            set(&mut t);
+            await one();
+            val u = await one();
+            t.id + u
+        }
+        none => 0
+    }
+    println(r)
+    0
+}
+
+def main() -> i64 {
+    println(await f());
+    println(await f());
+    0
+}
+--- prints
+7
+drop 79
+80
+0
+7
+drop 79
+80
+0
+
+=== a `&mut` across an `await`
+--- main.iris
+bring std.async
+
+async def one() -> i64 {
+    await async_yield();
+    1
+}
+
+async def f() -> i64 {
+    var n = 1
+    val p = &mut n
+    await one()
+    *p = 4
+    println(n)
+    0
+}
+
+def main() -> i64 {
+    println(await f());
+    println(await f());
+    0
+}
+--- prints
+4
+0
+4
+0
+
+=== an array across an `await`
+--- main.iris
+bring std.async
+
+def arr(a: &mut [i64; 3]) {
+    a[0] = 7
+}
+
+async def one() -> i64 {
+    await async_yield();
+    1
+}
+
+async def f() -> i64 {
+    var a: [i64; 3] = [1, 2, 3]
+    arr(&mut a)
+    await one()
+    println(a[0])
+    0
+}
+
+def main() -> i64 {
+    println(await f());
+    println(await f());
+    0
+}
+--- prints
+7
+0
+7
+0
+
+=== `recv` in a `select` arm
+--- main.iris
+def main() -> i64 {
+    val c: chan<i64> = channel()
+    send(c, 5)
+    select {
+        v = recv(c) => { println(v) }
+    }
+    0
+}
+--- refused
+E0124 at 5:13: `select` waits on channels, and this is `i64`
+
+=== an arm's value with the channel's type
+--- main.iris
+record P { x: i64 }
+
+def main() -> i64 {
+    val c = channel()
+    val d: chan<P> = channel()
+    send(c, 5)
+    select {
+        v = c => { println(v + 1) }
+        p = d => { println(p.x) }
+    }
+    send(d, P { x: 8 })
+    select {
+        v = c => { println(v + 1) }
+        p = d => {
+            val f = |n: i64| n + p.x;
+            println(f(1))
+        }
+    }
+    0
+}
+--- prints
+6
+9
+
+=== an arm's value used as another type
+--- main.iris
+def main() -> i64 {
+    val c: chan<i64> = channel()
+    send(c, 5)
+    select {
+        v = c => {
+            val s: str = v;
+            println(s)
+        }
+    }
+    select {
+        v = c => { println(v.nope()) }
+        default => {}
+    }
+    0
+}
+--- refused
+E0202 at 6:26: mismatched types: expected `str`, found `i64`

@@ -1,0 +1,12 @@
+// expect: ok
+// A record and an enum have a text form (#166), their fields and variants
+// named as the program writes them.
+choice Mode { Idle, Busy }
+record Reading { id: i64, level: f64, mode: Mode }
+
+def main() -> i64 {
+    val r = Reading { id: 1, level: 0.5, mode: Mode.Busy }
+    println(r)
+    assert(to_str(r) == "Reading { id: 1, level: 0.5, mode: Mode.Busy }", to_str(r))
+    return 0
+}

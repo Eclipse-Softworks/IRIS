@@ -64,6 +64,9 @@ extern "C" {
         n_outputs: *mut usize,
     ) -> i32;
     fn iris_onnx_session_free(session: *mut c_void);
+    fn iris_onnx_get_input_name(session: i64, idx: i64) -> *const c_char;
+    fn iris_onnx_get_output_name(session: i64, idx: i64) -> *const c_char;
+    fn iris_free_bytes(ptr: *mut c_void);
 
     #[cfg(libtorch_enabled)]
     fn iris_pytorch_load(model_path: *const c_char) -> *mut c_void;
@@ -87,6 +90,22 @@ extern "C" {
         n_outputs: *mut usize,
     ) -> i32;
     fn iris_tf_free(model: *mut c_void);
+
+    fn iris_mlrt_pytorch_run_tensors(
+        model: i64,
+        inputs: *mut *mut IrisTensor,
+        n_inputs: usize,
+        outputs: *mut *mut *mut IrisTensor,
+        n_outputs: *mut usize,
+    ) -> i32;
+    fn iris_mlrt_pytorch_train_step_tensors(
+        model: i64,
+        inputs: *mut *mut IrisTensor,
+        n_inputs: usize,
+        targets: *mut *mut IrisTensor,
+        n_targets: usize,
+        lr: f64,
+    ) -> f64;
 }
 
 fn list_to_vec_f64(list: *mut IrisList) -> Option<Vec<f64>> {
@@ -138,9 +157,6 @@ fn list_to_vec_i64(list: *mut IrisList) -> Option<Vec<i64>> {
 unsafe fn tensor_pair_to_native(pair: TensorPair) -> Option<*mut IrisTensor> {
     let data = list_to_vec_f64(pair.data)?;
     let shape = list_to_vec_i64(pair.shape)?;
-    if shape.is_empty() {
-        return None;
-    }
     let tensor = iris_tensor_alloc(shape.len() as i32, shape.as_ptr());
     if tensor.is_null() {
         return None;
@@ -227,6 +243,185 @@ fn run_single_input(
         }
         free(output_ptrs as *mut c_void);
         first_pair
+    }
+}
+
+/// A tensor as the interpreter holds an `MLTensor`: row-major values and
+/// dimensions.
+pub type FlatTensor = (Vec<f64>, Vec<i64>);
+
+/// Build a native tensor, rejecting what `iris_mlrt_tensor_from_pair` in the
+/// C runtime rejects: a negative dimension or a value count that differs from
+/// the shape. Checking first matters because `iris_tensor_alloc` aborts the
+/// process on an invalid shape.
+unsafe fn flat_to_native(data: &[f64], shape: &[i64]) -> Option<*mut IrisTensor> {
+    let mut count: i64 = 1;
+    for &dim in shape {
+        if dim < 0 {
+            return None;
+        }
+        count = count.checked_mul(dim)?;
+    }
+    if u64::try_from(count).ok()? != data.len() as u64 {
+        return None;
+    }
+    let tensor = iris_tensor_alloc(i32::try_from(shape.len()).ok()?, shape.as_ptr());
+    if tensor.is_null() {
+        return None;
+    }
+    let tensor_ref = &mut *tensor;
+    for (idx, value) in data.iter().enumerate() {
+        *tensor_ref.data.add(idx) = *value as f32;
+    }
+    Some(tensor)
+}
+
+/// A model runtime the interpreter can call with `MLTensor` values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MlBackend {
+    Onnx,
+    Torch,
+    TensorFlow,
+}
+
+/// Build one native tensor per input, or none: a tensor that cannot be built
+/// frees the ones already made.
+unsafe fn flats_to_natives(inputs: &[FlatTensor]) -> Option<Vec<*mut IrisTensor>> {
+    let mut natives = Vec::with_capacity(inputs.len());
+    for (data, shape) in inputs {
+        match flat_to_native(data, shape) {
+            Some(tensor) => natives.push(tensor),
+            None => {
+                natives.into_iter().for_each(|t| iris_tensor_free(t));
+                return None;
+            }
+        }
+    }
+    Some(natives)
+}
+
+/// Run a model for the interpreter, with the semantics of the native
+/// `iris_mlrt_*_run_multi`: every output on success, `None` when there are no
+/// inputs, an input cannot form a tensor, or the run fails. The runtimes
+/// report their own run failures.
+pub fn ml_run_flat(
+    backend: MlBackend,
+    handle: i64,
+    inputs: &[FlatTensor],
+) -> Option<Vec<FlatTensor>> {
+    if handle == 0 || inputs.is_empty() {
+        return None;
+    }
+    unsafe {
+        let mut natives = flats_to_natives(inputs)?;
+        let mut outputs: *mut *mut IrisTensor = std::ptr::null_mut();
+        let mut n_outputs: usize = 0;
+        let (ins, n_ins) = (natives.as_mut_ptr(), natives.len());
+        let status = match backend {
+            MlBackend::Onnx => iris_onnx_session_run(
+                handle as *mut c_void,
+                ins,
+                n_ins,
+                &mut outputs,
+                &mut n_outputs,
+            ),
+            MlBackend::Torch => {
+                iris_mlrt_pytorch_run_tensors(handle, ins, n_ins, &mut outputs, &mut n_outputs)
+            }
+            MlBackend::TensorFlow => iris_tf_run(
+                handle as *mut c_void,
+                ins,
+                n_ins,
+                &mut outputs,
+                &mut n_outputs,
+            ),
+        };
+        natives.into_iter().for_each(|t| iris_tensor_free(t));
+        if status != 0 || outputs.is_null() {
+            // The LibTorch plugin can fail after allocating its zeroed array
+            // and some tensors; the other runtimes return nothing.
+            if !outputs.is_null() {
+                for idx in 0..n_outputs {
+                    let tensor = *outputs.add(idx);
+                    if !tensor.is_null() {
+                        iris_tensor_free(tensor);
+                    }
+                }
+                free(outputs as *mut c_void);
+            }
+            return None;
+        }
+        let mut result = Vec::with_capacity(n_outputs);
+        for idx in 0..n_outputs {
+            let tensor = *outputs.add(idx);
+            if tensor.is_null() {
+                continue;
+            }
+            let t = &*tensor;
+            let data = (0..t.numel as usize)
+                .map(|k| *t.data.add(k) as f64)
+                .collect();
+            let shape = (0..t.ndim as usize).map(|k| *t.shape.add(k)).collect();
+            result.push((data, shape));
+            iris_tensor_free(tensor);
+        }
+        free(outputs as *mut c_void);
+        Some(result)
+    }
+}
+
+/// One LibTorch SGD step for the interpreter, as the native
+/// `iris_mlrt_pytorch_train_step` returns it: the loss, or NaN when the
+/// inputs or targets cannot form tensors or the plugin is unavailable.
+pub fn torch_train_step_flat(
+    model: i64,
+    inputs: &[FlatTensor],
+    targets: &[FlatTensor],
+    lr: f64,
+) -> f64 {
+    if model == 0 || inputs.is_empty() || targets.is_empty() {
+        return f64::NAN;
+    }
+    unsafe {
+        let Some(mut ins) = flats_to_natives(inputs) else {
+            return f64::NAN;
+        };
+        let Some(mut tgts) = flats_to_natives(targets) else {
+            ins.into_iter().for_each(|t| iris_tensor_free(t));
+            return f64::NAN;
+        };
+        let loss = iris_mlrt_pytorch_train_step_tensors(
+            model,
+            ins.as_mut_ptr(),
+            ins.len(),
+            tgts.as_mut_ptr(),
+            tgts.len(),
+            lr,
+        );
+        ins.into_iter().for_each(|t| iris_tensor_free(t));
+        tgts.into_iter().for_each(|t| iris_tensor_free(t));
+        loss
+    }
+}
+
+/// An ONNX session's input or output name, or "" when out of range. The shim
+/// returns a copy in the IRIS allocator, released here.
+pub fn onnx_io_name(session: i64, idx: i64, input: bool) -> String {
+    unsafe {
+        let ptr = if input {
+            iris_onnx_get_input_name(session, idx)
+        } else {
+            iris_onnx_get_output_name(session, idx)
+        };
+        if ptr.is_null() {
+            return String::new();
+        }
+        let name = std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        // An empty result is the shim's static "" and is not ours to free.
+        if !name.is_empty() {
+            iris_free_bytes(ptr as *mut c_void);
+        }
+        name
     }
 }
 
@@ -357,5 +552,27 @@ mod tests {
         let (data, shape) = tensor_pair_to_slices(pair).expect("slices");
         assert_eq!(data, vec![1.0, 2.5, -3.0, 4.25]);
         assert_eq!(shape, vec![2, 2]);
+    }
+
+    /// The runtime skips its locks until a program starts a thread. The copy in
+    /// the compiler has to lock always: the interpreter's threads are Rust's.
+    #[test]
+    fn threads_share_the_runtime() {
+        std::thread::scope(|scope| {
+            for worker in 0..8 {
+                scope.spawn(move || {
+                    for step in 0..20_000 {
+                        let data = [f64::from(worker), f64::from(step)];
+                        unsafe {
+                            let tensor = flat_to_native(&data, &[1, 2]).expect("tensor");
+                            let got = [*(*tensor).data, *(*tensor).data.add(1)];
+                            let shape = [*(*tensor).shape, *(*tensor).shape.add(1)];
+                            iris_tensor_free(tensor);
+                            assert_eq!((got.map(f64::from), shape), (data, [1, 2]));
+                        }
+                    }
+                });
+            }
+        });
     }
 }

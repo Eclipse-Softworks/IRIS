@@ -28,7 +28,7 @@ pub def zero_pad_int(n: i64, width: i64) -> str effect alloc {
 }
 
 /// Left-align a string in a field of at least `width` characters.
-pub def left_align(s: str, width: i64) -> str effect alloc {
+pub def left_align(s: &str, width: i64) -> str effect alloc {
     var result = s
     var current_len = len(result)
     while current_len < width {
@@ -39,7 +39,7 @@ pub def left_align(s: str, width: i64) -> str effect alloc {
 }
 
 /// Right-align a string in a field of at least `width` characters.
-pub def right_align(s: str, width: i64) -> str effect alloc {
+pub def right_align(s: &str, width: i64) -> str effect alloc {
     var result = s
     var current_len = len(result)
     while current_len < width {
@@ -50,75 +50,56 @@ pub def right_align(s: str, width: i64) -> str effect alloc {
 }
 
 /// Internal: find the index of the first format type char (d,s,f,g,x,i) at or after `start`.
-pub def fmt_find_type(s: str, start: i64) -> i64 effect alloc {
+pub def fmt_find_type(s: &str, start: i64) -> i64 effect alloc {
     val n = len(s)
-    var j = start
-    var result = n
-    while j < n {
-        val c = slice(s, j, j + 1)
-        val is_type = c == "d" || c == "s" || c == "f" || c == "g" || c == "x" || c == "i"
-        result = if is_type && result == n { j } else { result }
-        j = j + 1
+    for j in start .. n {
+        if contains("dsfgxi", slice(s, j, j + 1)) && slice(s, j, j + 1) != "" { return j }
     }
-    result
+    n
 }
 
-/// Internal: truncate a decimal string to `prec` places with rounding.
-pub def fmt_float_prec(s: str, prec: i64) -> str effect alloc, throw {
-    val dot_opt = find(s, ".")
-    if is_some(dot_opt) {
-        val dp = unwrap(dot_opt)
-        val int_part = slice(s, 0, dp)
-        val dec_part = slice(s, dp + 1, len(s))
-        val dec_len = len(dec_part)
-        if prec <= 0 {
-            int_part
-        } else {
-            val kept = if dec_len >= prec { slice(dec_part, 0, prec) } else {
-                concat(dec_part, repeat("0", prec - dec_len))
+/// Internal: a number in decimal text, rounded to `prec` places. Text that is
+/// not a number is returned as it is.
+pub def fmt_float_prec(s: &str, prec: i64) -> str effect alloc {
+    when parse_f64(s) {
+        some(x) => iris_fmt_fixed(x, if prec > 0 { prec } else { 0 }),
+        none => s,
+    }
+}
+
+// The hex digits of a whole number; a negative one as its 64 bits. Text that
+// is not a whole number is returned as it is.
+def fmt_hex(s: &str) -> str effect alloc {
+    when parse_i64(s) {
+        none => s,
+        some(n) => {
+            val digits: list<str> = list()
+            var shift = 60
+            while shift >= 0 {
+                val d = band(shr(n, shift), 15)
+                if d != 0 || list_len(digits) > 0 || shift == 0 { push(digits, slice("0123456789abcdef", d, d + 1)) }
+                shift = shift - 4
             }
-            val round_digit_str = if dec_len > prec { slice(dec_part, prec, prec + 1) } else { "0" }
-            val round_opt = parse_i64(round_digit_str)
-            val round_val = if is_some(round_opt) { unwrap(round_opt) } else { 0 }
-            val should_round = round_val >= 5
-            val result_dec = if should_round && prec > 0 {
-                val last_pos = prec - 1
-                val last_str = slice(kept, last_pos, last_pos + 1)
-                val last_opt = parse_i64(last_str)
-                val last_val = if is_some(last_opt) { unwrap(last_opt) } else { 0 }
-                val new_last = last_val + 1
-                val prefix_dec = if prec > 1 { slice(kept, 0, prec - 1) } else { "" }
-                if new_last < 10 {
-                    concat(prefix_dec, to_str(new_last))
-                } else {
-                    concat(prefix_dec, "0")
-                }
-            } else {
-                kept
-            }
-            concat(concat(int_part, "."), result_dec)
+            join(digits, "")
         }
-    } else {
-        if prec <= 0 { s } else { concat(concat(s, "."), repeat("0", prec)) }
     }
 }
 
 /// Internal: apply format spec (flags+width+prec) and type_char to arg string.
-pub def fmt_apply_spec(spec: str, type_char: str, arg: str) -> str effect alloc, throw {
+pub def fmt_apply_spec(spec: &str, type_char: &str, arg: &str) -> str effect alloc {
     val has_minus = starts_with(spec, "-")
     val spec_body = if has_minus { slice(spec, 1, len(spec)) } else { spec }
-    val dot_opt = find(spec_body, ".")
-    val has_dot = is_some(dot_opt)
-    val width_str = if has_dot { slice(spec_body, 0, unwrap(dot_opt)) } else { spec_body }
-    val prec_str = if has_dot { slice(spec_body, unwrap(dot_opt) + 1, len(spec_body)) } else { "" }
+    val dot = find(spec_body, ".") ?? -1
+    val width_str = if dot >= 0 { slice(spec_body, 0, dot) } else { spec_body }
+    val prec_str = if dot >= 0 { slice(spec_body, dot + 1, len(spec_body)) } else { "" }
     val zero_fill = len(width_str) > 0 && starts_with(width_str, "0")
     val width_digits = if zero_fill { slice(width_str, 1, len(width_str)) } else { width_str }
-    val width_opt = if len(width_digits) > 0 { parse_i64(width_digits) } else { some(0) }
-    val width = if is_some(width_opt) { unwrap(width_opt) } else { 0 }
-    val prec_opt = if len(prec_str) > 0 { parse_i64(prec_str) } else { some(-1) }
-    val prec = if is_some(prec_opt) { unwrap(prec_opt) } else { -1 }
+    val width = parse_i64(width_digits) ?? 0
+    val prec = parse_i64(prec_str) ?? -1
     val arg_prec = if prec >= 0 && (type_char == "f" || type_char == "g") {
         fmt_float_prec(arg, prec)
+    } else if type_char == "x" {
+        fmt_hex(arg)
     } else {
         arg
     }
@@ -144,11 +125,10 @@ pub def fmt_apply_spec(spec: str, type_char: str, arg: str) -> str effect alloc,
 }
 
 /// Internal: recursive sprintf worker. Processes one % spec per call.
-pub def sprintf_from(fmt: str, args: list<str>, arg_start: i64) -> str effect alloc, throw {
+pub def sprintf_from(fmt: &str, args: &list<str>, arg_start: i64) -> str effect alloc {
     val n = len(fmt)
-    val pos = find(fmt, "%")
-    if is_some(pos) {
-        val p = unwrap(pos)
+    val p = find(fmt, "%") ?? -1
+    if p >= 0 {
         val prefix = slice(fmt, 0, p)
         val after_pct = slice(fmt, p + 1, n)
         val after_len = len(after_pct)
@@ -175,13 +155,13 @@ pub def sprintf_from(fmt: str, args: list<str>, arg_start: i64) -> str effect al
 /// `args`: `list<str>` of pre-stringified argument values.
 /// Example: `sprintf("%05d %.2f", [to_str(7), to_str(3.14)])`
 /// Supported specifiers: `%s` (string), `%d`/`%i` (integer), `%f` (float), `%g` (general float), `%x` (hex), `%%` (literal %)
-/// Flags: `-` (left-align), `0` (zero-pad), width, `.precision`
-pub def sprintf(fmt: str, args: list<str>) -> str effect alloc, throw {
+/// Flags: `-` (left-align), `0` (zero-pad), width, `.precision` (for `%f` and `%g`: digits after the point, rounded to the nearest)
+pub def sprintf(fmt: &str, args: &list<str>) -> str effect alloc {
     sprintf_from(fmt, args, 0)
 }
 
 /// Convenience: format and print with a newline.
-pub def printf(fmt: str, args: list<str>) -> str effect io, alloc, throw {
+pub def printf(fmt: &str, args: &list<str>) -> str effect io, alloc {
     val result = sprintf_from(fmt, args, 0);
     print(result);
     result
@@ -193,7 +173,7 @@ pub def printf(fmt: str, args: list<str>) -> str effect io, alloc, throw {
 /// Widths are UTF-8 byte counts; supplied widths are minimums (never truncate).
 /// Ragged rows are padded with empty cells. Extra cells create extra columns.
 /// Rows use " | " separators and LF, with no final newline. Empty headers are omitted.
-pub def format_table(headers: list<str>, rows: list<list<str>>, col_widths: option<list<i64>>) -> str effect alloc, throw {
+pub def format_table(headers: &list<str>, rows: &list<list<str>>, col_widths: &option<list<i64>>) -> str effect alloc, throw {
     var columns = list_len(headers)
     var r = 0
     while r < list_len(rows) {

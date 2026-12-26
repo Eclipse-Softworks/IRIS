@@ -378,7 +378,7 @@ pub def ui_motion_tick(m: UiMotion, now: f64) -> UiMotion effect alloc {
 /// Start or retarget a delayed named tween.
 pub def ui_motion_to_delayed(
     m: UiMotion,
-    key: str,
+    key: &str,
     target: f64,
     duration: f64,
     delay: f64,
@@ -427,7 +427,7 @@ pub def ui_motion_to_delayed(
 /// Start or retarget a named tween. `now` should be `motion.clock.now`.
 pub def ui_motion_to(
     m: UiMotion,
-    key: str,
+    key: &str,
     target: f64,
     duration: f64,
     curve: UiEase,
@@ -439,7 +439,7 @@ pub def ui_motion_to(
 /// Drive `key` toward `target` with a critically/under-damped spring preserving velocity on retarget.
 pub def ui_motion_spring(
     m: UiMotion,
-    key: str,
+    key: &str,
     target: f64,
     cfg: SpringConfig,
 ) -> UiMotion effect alloc {
@@ -491,7 +491,7 @@ pub def ui_motion_spring(
 /// Start a spring at explicit `initial` value toward `target`.
 pub def ui_motion_spring_from(
     m: UiMotion,
-    key: str,
+    key: &str,
     initial: f64,
     target: f64,
     cfg: SpringConfig,
@@ -537,7 +537,7 @@ pub def ui_motion_spring_from(
 }
 
 /// Current interpolated or spring-simulated value of `key`, or `fallback` if none exists.
-pub def ui_motion_value(m: UiMotion, key: str, fallback: f64) -> f64 effect alloc {
+pub def ui_motion_value(m: &UiMotion, key: &str, fallback: f64) -> f64 effect alloc {
     var s = 0
     while s < list_len(m.springs) {
         val sp = list_get(m.springs, s)
@@ -569,7 +569,7 @@ pub def ui_motion_value(m: UiMotion, key: str, fallback: f64) -> f64 effect allo
 }
 
 /// Check whether `key` currently has an active tween or spring in flight.
-pub def ui_motion_is_active(m: UiMotion, key: str) -> bool effect alloc {
+pub def ui_motion_is_active(m: &UiMotion, key: &str) -> bool effect alloc {
     var i = 0
     while i < list_len(m.tweens) {
         if list_get(m.tweens, i).key == key {
@@ -588,7 +588,7 @@ pub def ui_motion_is_active(m: UiMotion, key: str) -> bool effect alloc {
 }
 
 /// Return true if any tween or spring is currently animating inside `m`.
-pub def ui_motion_has_active(m: UiMotion) -> bool effect alloc {
+pub def ui_motion_has_active(m: &UiMotion) -> bool effect alloc {
     return list_len(m.tweens) > 0 || list_len(m.springs) > 0
 }
 

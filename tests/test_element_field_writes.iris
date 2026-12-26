@@ -1,0 +1,50 @@
+// `rows[i].n = v`: a field of a list or array element is assigned, through any
+// depth, and an index with effects is evaluated once (known-issues #213).
+// Before, the assignment was E0128 "it must belong to a variable" and
+// `f(&mut rows[next()])` was refused.
+
+record Row { n: i64, name: str, a: [i64; 2] }
+record Table { rows: list<Row>, best: (Row, i64) }
+
+var CALLS: i64 = 0
+
+def next(i: i64) -> i64 {
+    CALLS += 1
+    i
+}
+def row(n: i64) -> Row { Row { n: n, name: "r" + to_str(n), a: [n, n] } }
+def bump(n: &mut i64) { *n += 100 }
+def rename(r: &mut Row) { r.name = r.name + "!" }
+
+def main() -> i64 {
+    val rows: list<Row> = list(row(1), row(2))
+    rows[1].n = 9
+    rows[0].n += 4
+    rows[0].name = "first"
+    rows[1].a[1] = 7
+    assert(rows[0].n == 5 && rows[1].n == 9 && rows[1].a[1] == 7 && rows[1].a[0] == 2)
+    assert(rows[0].name == "first" && rows[1].name == "r2")
+
+    rows[next(1)].n += 1
+    assert(rows[1].n == 10 && CALLS == 1, "the index ran more than once")
+    bump(&mut rows[next(0)].n)
+    rename(&mut rows[next(1)])
+    assert(rows[0].n == 105 && rows[1].name == "r2!" && CALLS == 3)
+    val xs = list(1, 2, 3)
+    bump(&mut xs[next(2)])
+    assert(xs[2] == 103 && CALLS == 4)
+
+    var fixed = [row(3), row(4)]
+    fixed[1].n = 40
+    assert(fixed[1].n == 40 && fixed[0].n == 3)
+
+    var t = Table { rows: rows, best: (row(5), 1) }
+    t.rows[0].n = 1
+    t.best.0.n = 6
+    assert(t.rows[0].n == 1 && t.best.0.n == 6)
+    val order = list(1, 0)
+    t.rows[order[0]].n = 77
+    assert(t.rows[1].n == 77)
+    println("element fields ok")
+    0
+}

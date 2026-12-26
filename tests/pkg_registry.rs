@@ -5,7 +5,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 fn iris(dir: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_iris"))
@@ -45,6 +45,85 @@ fn app(dir: &Path, registry: &str, req: &str) {
         &dir.join("main.iris"),
         "bring \"mathx\"\ndef main() -> i64 {\n    assert(triple(4) == 12)\n    println(\"app ok\")\n    return 0\n}\n",
     );
+}
+
+/// `iris pkg serve`, stopped when the test ends, however it does: a server that
+/// a failed test left behind kept `iris.exe` from being built again.
+struct Server(Child);
+
+impl Server {
+    /// The server of the registry `dir`, and its address.
+    fn start(dir: &str) -> (Self, String) {
+        let mut server = Command::new(env!("CARGO_BIN_EXE_iris"))
+            .args(["pkg", "serve", dir, "--port", "0"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .map(Server)
+            .expect("serve");
+        let mut line = String::new();
+        BufReader::new(server.0.stderr.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let port = line.trim().rsplit(':').next().unwrap();
+        let url = format!("http://127.0.0.1:{}", port.trim_end_matches('/'));
+        (server, url)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn failed_registry_update_preserves_installed_source_and_lock() {
+    use sha2::{Digest, Sha256};
+    let root = std::env::temp_dir().join(format!("iris_pkg_update_{}", rand::random::<u64>()));
+    let registry = root.join("registry");
+    let reg = registry.to_string_lossy();
+    let lib = root.join("mathx");
+    let project = root.join("app");
+    std::fs::create_dir_all(&registry).unwrap();
+    library(&lib, "0.1.0");
+    assert!(iris(&lib, &["publish", "--registry", &reg])
+        .status
+        .success());
+    app(&project, &reg, "^0.1");
+    assert!(iris(&project, &["install"]).status.success());
+    let installed = project.join(".iris/deps/mathx/lib.iris");
+    let lock = project.join("iris.lock");
+    let source = std::fs::read(&installed).unwrap();
+    let pinned = std::fs::read(&lock).unwrap();
+    library(&lib, "0.1.1");
+    assert!(iris(&lib, &["publish", "--registry", &reg])
+        .status
+        .success());
+    let archive = registry.join("pkgs/mathx-0.1.1.tar.gz");
+    let index = registry.join("index.json");
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+    let bad = b"incomplete archive";
+    std::fs::write(&archive, bad).unwrap();
+    for reason in ["checksum mismatch", "failed to extract"] {
+        let out = iris(&project, &["update", "mathx"]);
+        assert!(!out.status.success());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(std::fs::read(&installed).unwrap(), source);
+        assert_eq!(std::fs::read(&lock).unwrap(), pinned);
+        assert_eq!(
+            std::fs::read_dir(project.join(".iris/deps"))
+                .unwrap()
+                .count(),
+            1
+        );
+        metadata["packages"]["mathx"]["versions"]["0.1.1"]["checksum"] =
+            format!("sha256:{:x}", Sha256::digest(bad)).into();
+        std::fs::write(&index, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -103,28 +182,11 @@ fn publish_install_and_serve_a_registry() {
         .contains("mathx@0.1.0"));
 
     // Over HTTP: ^0.2 is 0.2.0.
-    let mut server = Command::new(env!("CARGO_BIN_EXE_iris"))
-        .args(["pkg", "serve", &reg, "--port", "0"])
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("serve");
-    let mut line = String::new();
-    BufReader::new(server.stderr.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    let port = line
-        .trim()
-        .rsplit(':')
-        .next()
-        .unwrap()
-        .trim_end_matches('/')
-        .to_string();
-    let url = format!("http://127.0.0.1:{port}");
+    let (server, url) = Server::start(&reg);
     let over_http = root.join("app_http");
     app(&over_http, &url, "^0.2");
     let out = iris(&over_http, &["install"]);
-    let _ = server.kill();
-    let _ = server.wait();
+    drop(server);
     assert!(
         out.status.success(),
         "{}",
@@ -191,23 +253,7 @@ fn vendor_offline_locked_verify_and_tree_for_transitive_deps() {
         .success());
 
     // Serve over HTTP, install and vendor, then stop HTTP server and delete registry dir.
-    let mut server = Command::new(env!("CARGO_BIN_EXE_iris"))
-        .args(["pkg", "serve", &reg, "--port", "0"])
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("serve");
-    let mut line = String::new();
-    BufReader::new(server.stderr.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    let port = line
-        .trim()
-        .rsplit(':')
-        .next()
-        .unwrap()
-        .trim_end_matches('/')
-        .to_string();
-    let url = format!("http://127.0.0.1:{port}");
+    let (server, url) = Server::start(&reg);
 
     let app_dir = root.join("consumer");
     write(
@@ -240,8 +286,7 @@ fn vendor_offline_locked_verify_and_tree_for_transitive_deps() {
     );
 
     // Tear down registry and server completely so offline build must rely on .iris/vendor/.
-    let _ = server.kill();
-    let _ = server.wait();
+    drop(server);
     std::fs::remove_dir_all(&registry).unwrap();
 
     // Unvendored missing deps check after `clean` vs `install --offline --locked`.

@@ -13,11 +13,12 @@
 //!   frame right after it is defined and reloaded right before each use, so
 //!   nothing depends on the native stack across a suspension (arguments are
 //!   re-read from the slots the constructor filled, and constants are
-//!   re-created at entry);
+//!   re-created at entry). The slot of a fixed array holds the array itself;
 //! * each `await` splits its block: if the awaited task is already done,
 //!   execution continues immediately; otherwise the task registers as a
 //!   waiter and returns 0 ("pending"), and is re-polled when the awaited task
-//!   completes;
+//!   completes. A variable lent with `&mut` lives in a cell on the stack: its
+//!   value is moved into the frame here and into a new cell on the re-poll;
 //! * a dispatcher at entry jumps to the continuation for the saved state.
 //!
 //! Because this is an IR-to-IR transformation, the interpreter and the native
@@ -25,6 +26,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::diagnostics::Diagnostic;
 use crate::error::PassError;
 use crate::ir::block::{BlockId, IrBlock};
 use crate::ir::function::IrFunction;
@@ -33,6 +35,7 @@ use crate::ir::module::IrModule;
 use crate::ir::types::{DType, IrType};
 use crate::ir::value::{ValueDef, ValueId};
 use crate::lower::ASYNC_POLL_PREFIX;
+use crate::pass::gc_annotate::is_heap_ty_with_enums;
 use crate::pass::Pass;
 
 pub struct AsyncLowerPass;
@@ -62,36 +65,46 @@ impl Pass for AsyncLowerPass {
     }
 }
 
+/// `error` about `value`, where the program has it.
+fn cannot_wait(function: &IrFunction, value: ValueId, problem: &str) -> PassError {
+    let full = function.place_meta.value_spans.get(&value);
+    let first = || function.span_table.get_for_val(value);
+    let used = || {
+        function.blocks.iter().find_map(|block| {
+            let mut uses = block.instrs.iter().enumerate();
+            uses.find_map(|(at, instr)| {
+                let uses = instr.operands().contains(&value);
+                uses.then(|| function.debug_span(block.id.0, at))?
+            })
+        })
+    };
+    let at = || first().or_else(used).map(|b| (b, b + 1));
+    match full.map(|s| (s.start, s.end)).or_else(at) {
+        Some((start, end)) => PassError::Diag {
+            code: "E0202",
+            diag: Box::new(
+                Diagnostic::error(problem)
+                    .with_code("E0202")
+                    .with_primary_span(start, end, None),
+            ),
+        },
+        None => error(function, problem),
+    }
+}
+
 fn error(function: &IrFunction, detail: impl Into<String>) -> PassError {
+    let name = &function.name;
     PassError::TypeError {
-        func: function.name.clone(),
+        func: name
+            .strip_prefix(ASYNC_POLL_PREFIX)
+            .unwrap_or(name)
+            .to_owned(),
         detail: detail.into(),
     }
 }
 
 fn is_builtin(instr: &IrInstr, wanted: &str) -> bool {
     matches!(instr, IrInstr::BuiltinCall { name, .. } if name == wanted)
-}
-
-fn successors(block: &IrBlock) -> Vec<BlockId> {
-    match block.terminator() {
-        Some(IrInstr::Br { target, .. }) => vec![*target],
-        Some(IrInstr::CondBr {
-            then_block,
-            else_block,
-            ..
-        }) => vec![*then_block, *else_block],
-        Some(IrInstr::SwitchVariant {
-            arms,
-            default_block,
-            ..
-        }) => {
-            let mut next: Vec<BlockId> = arms.iter().map(|(_, b)| *b).collect();
-            next.extend(*default_block);
-            next
-        }
-        _ => Vec::new(),
-    }
 }
 
 /// Where a value that lives across an `await` is kept while the task is
@@ -103,6 +116,14 @@ enum Slot {
     Arg(i64),
     /// A raw spill slot, written right after the value is defined.
     Spill(i64),
+}
+
+/// What outlives the awaits of a poll function.
+struct Live {
+    /// The values used after some await.
+    values: Vec<ValueId>,
+    /// The cells used after an await, by the result of that await.
+    cells: HashMap<ValueId, Vec<ValueId>>,
 }
 
 /// Builds the new instructions and values of one poll function.
@@ -213,7 +234,7 @@ fn lower_poll_function(function: &mut IrFunction) -> Result<(), PassError> {
     if function
         .blocks
         .iter()
-        .any(|b| successors(b).contains(&entry))
+        .any(|b| b.successors().contains(&entry))
     {
         return Err(error(
             function,
@@ -265,10 +286,10 @@ fn lower_poll_function(function: &mut IrFunction) -> Result<(), PassError> {
         .chain(rw.constant_ids.values().copied())
         .collect();
     kept_in_registers.insert(task);
-    let spills = live_across_awaits(rw.function, &kept_in_registers)?;
+    let live = live_across_awaits(rw.function, &kept_in_registers)?;
     let mut next_slot = first_spill_slot;
     let mut slots: HashMap<ValueId, Slot> = HashMap::new();
-    for value in spills {
+    for value in live.values {
         let slot = match arg_slots.get(&value) {
             Some(&arg) => Slot::Arg(arg),
             None => {
@@ -279,7 +300,7 @@ fn lower_poll_function(function: &mut IrFunction) -> Result<(), PassError> {
         slots.insert(value, slot);
     }
     spill(&mut rw, entry, &slots);
-    let resume_points = split_at_awaits(&mut rw, next_slot);
+    let resume_points = split_at_awaits(&mut rw, next_slot, &live.cells);
     dispatch(&mut rw, entry, &resume_points, hoisted);
 
     let function = rw.function;
@@ -335,12 +356,19 @@ fn complete_on_return(rw: &mut Rewriter) {
     }
 }
 
-/// Values live immediately after some `await` (other than those in
+/// Values and cells live immediately after some `await` (other than those in
 /// `kept_in_registers` and that await's own result), in a stable order.
 fn live_across_awaits(
     function: &IrFunction,
     kept_in_registers: &HashSet<ValueId>,
-) -> Result<Vec<ValueId>, PassError> {
+) -> Result<Live, PassError> {
+    let new_cells: HashSet<ValueId> = function
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instrs)
+        .filter(|instr| matches!(instr, IrInstr::CellNew { .. }))
+        .filter_map(IrInstr::result)
+        .collect();
     let block_count = function.blocks.len();
     let index_of: HashMap<BlockId, usize> = function
         .blocks
@@ -352,7 +380,7 @@ fn live_across_awaits(
         .blocks
         .iter()
         .map(|b| {
-            successors(b)
+            b.successors()
                 .iter()
                 .filter_map(|s| index_of.get(s).copied())
                 .collect()
@@ -387,6 +415,7 @@ fn live_across_awaits(
     }
 
     let mut spills: HashSet<ValueId> = HashSet::new();
+    let mut cells: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
     for (b, block) in function.blocks.iter().enumerate() {
         let mut live: HashSet<ValueId> = succ[b]
             .iter()
@@ -395,11 +424,14 @@ fn live_across_awaits(
         for instr in block.instrs.iter().rev() {
             if is_builtin(instr, "async_await") {
                 let own = instr.result();
-                spills.extend(
-                    live.iter()
-                        .copied()
-                        .filter(|v| !kept_in_registers.contains(v) && Some(*v) != own),
-                );
+                let (mut held, values): (Vec<_>, Vec<_>) = live
+                    .iter()
+                    .copied()
+                    .filter(|v| !kept_in_registers.contains(v) && Some(*v) != own)
+                    .partition(|v| new_cells.contains(v));
+                spills.extend(values);
+                held.sort_by_key(|v| v.0);
+                cells.extend(own.map(|own| (own, held)));
             }
             if let Some(result) = instr.result() {
                 live.remove(&result);
@@ -410,19 +442,26 @@ fn live_across_awaits(
 
     let mut ordered: Vec<ValueId> = spills.into_iter().collect();
     ordered.sort_by_key(|v| v.0);
-    for value in &ordered {
-        if matches!(
-            function.value_types.get(value),
-            Some(IrType::Array { .. } | IrType::Slice { .. } | IrType::MutRef(_))
-        ) {
-            return Err(error(
-                function,
-                "a fixed-size array cannot be used after an `await` in the same function: \
-it lives on the stack, which does not survive suspension; use a list instead",
-            ));
-        }
+    let type_of = |value: &ValueId| Some((*value, function.value_types.get(value)?));
+    let held = |cell: &ValueId| match type_of(cell)? {
+        (cell, IrType::MutRef(held)) => Some((cell, held.as_ref())),
+        _ => None,
+    };
+    let spilled = ordered.iter().filter_map(type_of);
+    for (value, ty) in spilled.chain(cells.values().flatten().filter_map(held)) {
+        let problem = match ty {
+            IrType::Slice { .. } | IrType::MutRef(_) => {
+                "a `&mut` borrow cannot be used after an `await`: what it points to moves \
+when the task is suspended; borrow it again after the `await`"
+            }
+            _ => continue,
+        };
+        return Err(cannot_wait(function, value, problem));
     }
-    Ok(ordered)
+    Ok(Live {
+        values: ordered,
+        cells,
+    })
 }
 
 /// Store each spilled value to its slot right after its definition, and
@@ -468,8 +507,24 @@ fn spill(rw: &mut Rewriter, entry: BlockId, slots: &HashMap<ValueId, Slot>) {
             if !replacements.is_empty() {
                 crate::pass::opt::apply_replacements(&mut instr, &replacements);
             }
+            // A fixed array is kept as a value: what is written to the copy
+            // that was read back goes to the frame too.
+            let written = match instr {
+                IrInstr::ArrayStore { array, .. } => replacements
+                    .iter()
+                    .find(|(_, loaded)| **loaded == array)
+                    .and_then(|(value, loaded)| match slots.get(value) {
+                        Some(Slot::Spill(slot)) => Some((*slot, *loaded)),
+                        _ => None,
+                    }),
+                _ => None,
+            };
             let result = instr.result();
             new.push(instr);
+            if let Some((slot, loaded)) = written {
+                let store = rw.spill_store(slot, loaded);
+                new.push(store);
+            }
             if let Some((result, Slot::Spill(slot))) =
                 result.and_then(|r| slots.get(&r).map(|&slot| (r, slot)))
             {
@@ -481,8 +536,12 @@ fn spill(rw: &mut Rewriter, entry: BlockId, slots: &HashMap<ValueId, Slot>) {
     }
 }
 
-/// Split every block at each `await`; returns (state, continuation) pairs.
-fn split_at_awaits(rw: &mut Rewriter, mut next_slot: i64) -> Vec<(i64, BlockId)> {
+/// Split every block at each `await`; returns (state, where it resumes) pairs.
+fn split_at_awaits(
+    rw: &mut Rewriter,
+    mut next_slot: i64,
+    cells: &HashMap<ValueId, Vec<ValueId>>,
+) -> Vec<(i64, BlockId)> {
     let mut resume_points: Vec<(i64, BlockId)> = Vec::new();
     let mut work: Vec<usize> = (0..rw.function.blocks.len()).collect();
     while let Some(index) = work.pop() {
@@ -549,15 +608,54 @@ fn split_at_awaits(rw: &mut Rewriter, mut next_slot: i64) -> Vec<(i64, BlockId)>
         let continue_block = rw.push_block(continuation);
         work.push(continue_block.0 as usize);
 
-        // Suspend: wait on the future and report "pending".
+        // Suspend: wait on the future and report "pending". Returning drops
+        // the references that cells hold, so the frame takes its own; the
+        // new cell takes it over.
+        let mut suspend = Vec::new();
+        let mut restore = Vec::new();
+        for &cell in cells.get(&result).into_iter().flatten() {
+            let Some(IrType::MutRef(ty)) = rw.function.value_types.get(&cell).cloned() else {
+                continue;
+            };
+            let held = rw.fresh((*ty).clone());
+            suspend.push(IrInstr::CellLoad {
+                result: held,
+                cell,
+                result_ty: (*ty).clone(),
+            });
+            let (reload, reloaded) = rw.spill_load(next_slot, (*ty).clone());
+            restore.push(reload);
+            restore.push(IrInstr::CellNew {
+                result: cell,
+                init: reloaded,
+                elem_ty: (*ty).clone(),
+            });
+            if is_heap_ty_with_enums(&ty, None) {
+                suspend.push(IrInstr::Retain { ptr: held });
+                restore.push(IrInstr::Release {
+                    ptr: reloaded,
+                    ty: *ty,
+                });
+            }
+            suspend.push(rw.spill_store(next_slot, held));
+            next_slot += 1;
+        }
         let (wait, _) = rw.call("async_wait", vec![task, future], IrType::Scalar(DType::I64));
         let pending = rw.int(0);
-        let suspend_block = rw.push_block(vec![
-            wait,
-            IrInstr::Return {
-                values: vec![pending],
-            },
-        ]);
+        suspend.push(wait);
+        suspend.push(IrInstr::Return {
+            values: vec![pending],
+        });
+        let suspend_block = rw.push_block(suspend);
+        let resume_block = if restore.is_empty() {
+            continue_block
+        } else {
+            restore.push(IrInstr::Br {
+                target: continue_block,
+                args: Vec::new(),
+            });
+            rw.push_block(restore)
+        };
 
         // Before the await: save the future and the state, then take the fast
         // path when the future is already done.
@@ -579,7 +677,7 @@ fn split_at_awaits(rw: &mut Rewriter, mut next_slot: i64) -> Vec<(i64, BlockId)>
             else_args: Vec::new(),
         });
         rw.function.blocks[index].instrs = instrs;
-        resume_points.push((state, continue_block));
+        resume_points.push((state, resume_block));
     }
     resume_points.sort_by_key(|(state, _)| *state);
     resume_points

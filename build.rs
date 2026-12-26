@@ -13,6 +13,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/runtime/tf_shim.c");
     println!("cargo:rerun-if-changed=src/runtime/iris_ml_kernels.c");
     println!("cargo:rerun-if-changed=src/runtime/iris_ml_kernels.h");
+    println!("cargo:rerun-if-changed=src/runtime/iris_ext_runtime.h");
+    println!("cargo:rerun-if-changed=src/runtime/iris_crypto_ed25519.h");
     println!("cargo:rerun-if-env-changed=SQLITE3_DIR");
     println!("cargo:rerun-if-env-changed=IRIS_LINK_ML_SHIMS");
     println!("cargo:rerun-if-env-changed=IRIS_USE_DEFAULT_SDK_PATHS");
@@ -299,6 +301,9 @@ fn generate_prebuilt_runtime() {
             "src/runtime/vendor",
             "-Wno-pragma-pack",
         ]);
+        if !target.contains("msvc") {
+            cmd.args(["-ffunction-sections", "-fdata-sections"]);
+        }
         if target.contains("windows")
             && !target.contains("msvc")
             && std::path::Path::new(&msys2_inc).is_dir()
@@ -375,7 +380,7 @@ fn llvm_host_triple() -> String {
 /// somebody edited the runtime, not resist an adversary — and FNV keeps the
 /// build script dependency-free.
 fn runtime_sources_hash() -> String {
-    const SOURCES: [&str; 8] = [
+    const SOURCES: [&str; 11] = [
         "src/runtime/iris_runtime.c",
         "src/runtime/iris_runtime.h",
         "src/runtime/onnx_shim.c",
@@ -384,6 +389,9 @@ fn runtime_sources_hash() -> String {
         "src/runtime/iris_ml_kernels.c",
         "src/runtime/iris_ml_kernels.h",
         "src/runtime/iris_ml_dynload.h",
+        "src/runtime/iris_ext_runtime.h",
+        "src/runtime/iris_crypto_ed25519.h",
+        "src/runtime/iris_case.inc",
     ];
 
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -445,6 +453,7 @@ fn compile_c_runtime() {
     build.file("src/runtime/tf_shim.c");
     build.file("src/runtime/iris_ml_kernels.c");
     build.file(&resolver);
+    build.define("IRIS_HOST_THREADS", None);
     build.include("src/runtime");
     // Supplies the vendored onnxruntime_c_api.h that iris_ml_dynload.h includes
     // for ABI layout. Header-only: it creates no link-time dependency.
@@ -466,10 +475,11 @@ fn compile_c_runtime() {
     build.flag_if_supported("-std=gnu11");
     build.flag_if_supported("-fPIC");
     build.compile("iris_runtime_c");
-    if cfg!(windows) {
+    // Cargo runs this script on the host, but the library is linked for TARGET.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rustc-link-lib=winhttp");
+        stage_sqlite_runtime_dll();
     }
-    stage_sqlite_runtime_dll();
 }
 
 /// Generate the explicit bridge between the statically linked C runtime and
@@ -483,6 +493,8 @@ fn generate_jit_runtime_resolver(out_dir: &std::path::Path) -> std::path::PathBu
     ];
     let source_paths = [
         "src/runtime/iris_runtime.c",
+        "src/runtime/iris_ext_runtime.h",
+        "src/runtime/iris_crypto_ed25519.h",
         "src/runtime/onnx_shim.c",
         "src/runtime/tf_shim.c",
         "src/runtime/iris_ml_kernels.c",
@@ -506,12 +518,14 @@ fn generate_jit_runtime_resolver(out_dir: &std::path::Path) -> std::path::PathBu
         .filter(|name| target.starts_with("wasm32") || !name.starts_with("iris_wasm_"))
         .cloned()
         .collect();
-    // Data the generated code writes: the file table a runtime error's
-    // position indexes. Not a function, so the scan above does not find it.
+    // Data the generated code writes or reads directly: not functions, so the
+    // scan above does not find them.
     names.push("iris_loc_files".to_string());
+    names.push("iris_stack_warn_limit".to_string());
+    names.push("iris_tx_global_depth".to_string());
     assert!(
-        names.iter().any(|name| name == "iris_add_checked"),
-        "generated JIT runtime table omitted iris_add_checked"
+        names.iter().any(|name| name == "iris_overflow_abort"),
+        "generated JIT runtime table omitted iris_overflow_abort"
     );
 
     let resolver_path = out_dir.join("iris_jit_runtime_resolver.c");

@@ -90,11 +90,54 @@ fn print_compiler_error(
     }
 }
 
+/// Stops when `-o` names the file that is being read: a mistyped name would
+/// replace the user's source.
+fn keep_source(source: &std::path::Path, output: Option<&std::path::Path>) {
+    let real = |path: &std::path::Path| path.canonicalize().ok();
+    if output
+        .and_then(real)
+        .is_some_and(|o| real(source) == Some(o))
+    {
+        eprintln!(
+            "error: the output '{}' is the source file, which it would replace; give another name",
+            source.display()
+        );
+        process::exit(1);
+    }
+}
+
 fn is_native_run_target(target: Option<&str>) -> bool {
     resolved_target(target) == iris::codegen::native_target_triple()
 }
 
+/// Ends the process quietly when nothing reads its output any more, as in
+/// `iris check src | head`: `println!` panics then, which printed a backtrace
+/// note and an error about a pipe. The status is a program's that is stopped
+/// for this (128 + SIGPIPE).
+fn end_quietly_on_closed_output() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let text = info.payload().downcast_ref::<String>();
+        if text.is_some_and(|text| closed_output(text)) {
+            process::exit(141);
+        }
+        report(info);
+    }));
+}
+
+/// Whether `message` is the panic of a failed `println!` to a closed pipe.
+fn closed_output(message: &str) -> bool {
+    // ERROR_BROKEN_PIPE and ERROR_NO_DATA, or EPIPE.
+    const CLOSED: &[&str] = if cfg!(windows) {
+        &["(os error 109)", "(os error 232)"]
+    } else {
+        &["(os error 32)"]
+    };
+    message.starts_with("failed printing to std") && CLOSED.iter().any(|os| message.ends_with(os))
+}
+
 fn main() {
+    end_quietly_on_closed_output();
     let builder = std::thread::Builder::new().stack_size(STACK_SIZE);
     let handler = builder
         .spawn(run)
@@ -111,8 +154,166 @@ fn main() {
     }
 }
 
+/// Applies the options that hold for every command to this process.
+fn apply_run_settings(settings: &iris::cli::RunSettings) {
+    if settings.no_cache {
+        // Read where the compiler looks for what it built before.
+        std::env::set_var("IRIS_NO_CACHE", "1");
+    }
+    if settings.sandbox {
+        iris::security::set_security_policy(iris::security::SecurityPolicy::sandboxed());
+    }
+    if settings.strict_effects {
+        iris::set_strict_effects(true);
+    }
+    if settings.simd {
+        iris::codegen::simd::set_enabled(true);
+    }
+    if settings.pgo_generate {
+        iris::codegen::pgo::set_instrument(true);
+    }
+    match settings.gpu.as_deref() {
+        None => {}
+        Some("cuda") => iris::codegen::cuda::set_offload(true),
+        Some(other) => {
+            eprintln!("error: --gpu {other}: the GPU API IRIS targets is `cuda`");
+            process::exit(1);
+        }
+    }
+    if let Some(path) = &settings.weights {
+        match std::fs::read_to_string(path) {
+            Ok(text) => iris::codegen::onnx_binary::set_weights(Some(text)),
+            Err(e) => {
+                eprintln!("error: cannot read the weights {}: {}", path.display(), e);
+                process::exit(1);
+            }
+        }
+    }
+    if let Some(path) = &settings.pgo_use {
+        match std::fs::read_to_string(path) {
+            Ok(text) => iris::codegen::pgo::set_profile(Some(text)),
+            Err(e) => {
+                eprintln!("error: cannot read the profile {}: {}", path.display(), e);
+                process::exit(1);
+            }
+        }
+    }
+}
+
+/// Where `iris run` keeps the program it builds, when a later run may use it.
+fn run_slot(
+    cli: &iris::cli::CliArgs,
+    settings: &iris::cli::RunSettings,
+) -> Option<iris::run_cache::Slot> {
+    // A profile or weights are files of their own, and a policy is built in.
+    let plain = cli.run_after_build
+        && cli.output.is_none()
+        && cli.target.is_none()
+        && cli.dump_ir_after.is_none()
+        && !(cli.debug || cli.shared_lib || settings.no_cache || settings.pgo_generate)
+        && settings.pgo_use.is_none()
+        && settings.weights.is_none()
+        && settings.gpu.is_none()
+        && iris::security::get_security_policy().is_default_permissive();
+    let mut settings = settings.to_args();
+    if cli.gui_subsystem {
+        settings.push("--gui".into());
+    }
+    plain
+        .then(|| iris::run_cache::Slot::new(&cli.path, &settings))
+        .flatten()
+}
+
+/// Runs a built program to its end and shows its runtime error, if any, with
+/// the source line, for which `lines` gives the program's files. Returns the
+/// exit code; an error when the program did not start.
+fn run_program(
+    cli: &iris::cli::CliArgs,
+    program: &std::path::Path,
+    lines: impl FnOnce() -> Option<std::sync::Arc<iris::ir::module::SourceLines>>,
+) -> std::io::Result<i32> {
+    use std::io::Write;
+    // Canonicalize so Command finds the binary in the current directory on
+    // Windows (relative paths without ".\" are not searched). Without the
+    // `\\?\` prefix, which the program would see in `args()[0]`
+    // (known-issues #171).
+    let run_path = iris::codegen::build::runnable_path(program);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(metadata) = std::fs::metadata(&run_path) {
+            let mut perms = metadata.permissions();
+            perms.set_mode(0o755);
+            let _ = std::fs::set_permissions(&run_path, perms);
+        }
+    }
+    // A runtime error is written here rather than to stderr, then shown with
+    // the source line.
+    let error_file = std::env::temp_dir().join(format!("iris-error-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&error_file);
+    let mut cmd = std::process::Command::new(&run_path);
+    cmd.args(&cli.program_args)
+        .env("IRIS_ERROR_FILE", &error_file)
+        // An editor reads the output from a pipe and shows it as it comes.
+        .env("IRIS_SHOW_OUTPUT", "1");
+    iris::codegen::build::share_helper_folder(&mut cmd);
+    let active_policy = iris::security::get_security_policy();
+    if !active_policy.is_default_permissive() {
+        cmd.env("IRIS_SANDBOX", "1")
+            .env("IRIS_SECURITY_POLICY", active_policy.to_runtime_spec());
+    }
+    let status = iris::attached::status(&mut cmd)?;
+    if let Ok(text) = std::fs::read_to_string(&error_file) {
+        let _ = std::fs::remove_file(&error_file);
+        if let Some((_, report)) = iris::codegen::build::split_runtime_report(&text) {
+            let _ = std::io::stdout().flush();
+            match lines() {
+                Some(lines) => {
+                    let source = std::fs::read_to_string(&cli.path).unwrap_or_default();
+                    let err = iris::error::Error::Codegen(report.into_error(
+                        Some(&lines),
+                        String::new(),
+                        String::new(),
+                    ));
+                    print_compiler_error(
+                        &source,
+                        &err,
+                        Some(&cli.path.display().to_string()),
+                        cli.error_format,
+                    );
+                }
+                // The files are different now; the report names the place.
+                None => eprintln!("{}", text.trim_end()),
+            }
+        }
+    }
+    #[cfg(unix)]
+    if !status.success() {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            eprintln!("error: native program terminated by signal {signal}");
+        }
+    }
+    #[cfg(windows)]
+    if !status.success() {
+        if let Some(code) = status.code() {
+            if (code as u32) >= 0xC0000000 {
+                eprintln!(
+                    "error: native program crashed ({})",
+                    iris::codegen::build::describe_exit(&status)
+                );
+            }
+        }
+    }
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    Ok(status.code().unwrap_or(1))
+}
+
 fn run() {
     let args: Vec<String> = std::env::args().collect();
+    let settings = iris::cli::RunSettings::from_args(&args);
+    apply_run_settings(&settings);
 
     match parse_args(&args) {
         Ok(ParseArgsResult::Help) => {
@@ -134,7 +335,7 @@ fn run() {
             } else {
                 iris::devtools::WatchMode::Run
             };
-            process::exit(iris::devtools::watch(&file, mode));
+            process::exit(iris::devtools::watch(&file, mode, &settings.to_args()));
         }
         Ok(ParseArgsResult::Doctor { fix }) => {
             process::exit(iris::devtools::doctor(
@@ -158,7 +359,17 @@ fn run() {
             process::exit(iris::devtools::new_project(&template, &name));
         }
         Ok(ParseArgsResult::BugReport { file, output, run }) => {
-            process::exit(iris::devtools::bug_report(&file, output.as_deref(), run));
+            process::exit(iris::devtools::bug_report(
+                &file,
+                output.as_deref(),
+                run,
+                // The report compiles with `--emit`, which `--debug` is not for.
+                &iris::cli::RunSettings {
+                    debug: false,
+                    ..settings.clone()
+                }
+                .to_args(),
+            ));
         }
         Ok(ParseArgsResult::Completions(shell)) => {
             print!("{}", iris::completions::generate(shell));
@@ -177,7 +388,7 @@ fn run() {
                 process::exit(1);
             }
         }
-        Ok(ParseArgsResult::Dap) => {
+        Ok(ParseArgsResult::Dap { .. }) => {
             if let Err(e) = iris::dap::run_dap_server() {
                 eprintln!("DAP server error: {}", e);
                 process::exit(1);
@@ -704,8 +915,8 @@ fn run() {
                     if !args.uninstall {
                         eprintln!("bundled standalone app: {}", out.artifact_path.display());
                         eprintln!("  executable: {}", out.executable_path.display());
-                        if let Some(ref host) = out.ui_host_bundled {
-                            eprintln!("  ui host lib: {}", host.display());
+                        for library in &out.helpers {
+                            eprintln!("  library: {}", library.display());
                         }
                         if let Some(ref inst) = out.installed_dir {
                             eprintln!("  installed: {}", inst.display());
@@ -765,6 +976,8 @@ fn run() {
             shim_out,
             no_clang,
         }) => {
+            keep_source(&header, output.as_deref());
+            keep_source(&header, shim_out.as_deref());
             let opts = iris::bindgen::BindgenOptions {
                 link_lib: lib,
                 abi: Some("C".to_owned()),
@@ -808,9 +1021,15 @@ fn run() {
         Ok(ParseArgsResult::Test {
             file,
             filter,
+            exact,
             no_color,
         }) => {
-            if let Err(e) = iris::test_runner::run_test_command(&args, file, filter, no_color) {
+            use iris::test_runner::{run_filtered_tests, TestFilter};
+            let selection = exact
+                .as_deref()
+                .map(TestFilter::Exact)
+                .or_else(|| filter.as_deref().map(TestFilter::Contains));
+            if let Err(e) = run_filtered_tests(file, selection, no_color) {
                 eprintln!("error: {}", e);
                 process::exit(1);
             }
@@ -828,10 +1047,22 @@ fn run() {
                 process::exit(1);
             }
         }
-        Ok(ParseArgsResult::Profile) => {
-            if let Err(e) = iris::profiler::run_profile_command(&args) {
-                eprintln!("error: {}", e);
-                process::exit(1);
+        Ok(ParseArgsResult::Profile {
+            options,
+            program_args,
+            error_format,
+        }) => {
+            iris::set_program_args(&options.file.to_string_lossy(), &program_args);
+            let file = options.file.clone();
+            match iris::profiler::run_profile_command(options) {
+                Ok(0) => {}
+                Ok(status) => process::exit(status),
+                Err(e) => {
+                    let source = std::fs::read_to_string(&file).unwrap_or_default();
+                    let name = file.display().to_string();
+                    print_compiler_error(&source, &e, Some(&name), error_format);
+                    process::exit(if e.is_runtime() { 101 } else { 1 });
+                }
             }
         }
         Ok(ParseArgsResult::Upgrade {
@@ -890,6 +1121,7 @@ fn run() {
                     process::exit(1);
                 }
             };
+            keep_source(&path, output.as_deref());
             let source = match std::fs::read_to_string(&path) {
                 Ok(s) => s,
                 Err(e) => {
@@ -976,7 +1208,28 @@ fn run() {
             audit,
             serve,
             port,
+            tls_cert,
+            tls_key,
+            tls_client_ca,
+            upstream_ca,
+            cache_ttl_ms,
         }) => {
+            let tls = match (tls_cert, tls_key) {
+                (Some(cert_path), Some(key_path)) => {
+                    Some(iris::evolution::daemon::DaemonTlsConfig {
+                        cert_path,
+                        key_path,
+                        min_protocol: "TLS1.2".to_owned(),
+                        require_client_cert: tls_client_ca.is_some(),
+                        client_ca_path: tls_client_ca,
+                    })
+                }
+                (None, None) => None,
+                _ => {
+                    eprintln!("error: --tls-cert and --tls-key must be provided together");
+                    process::exit(1);
+                }
+            };
             if let Err(e) = iris::evolution::run_service_daemon(iris::evolution::DaemonConfig {
                 upstream,
                 listen,
@@ -989,7 +1242,9 @@ fn run() {
                 audit,
                 serve: serve.then_some(port),
                 ready: None,
-                tls: None,
+                tls,
+                upstream_ca_pem: upstream_ca,
+                cache_ttl_ms,
             }) {
                 eprintln!("error: {}", e);
                 process::exit(1);
@@ -997,47 +1252,7 @@ fn run() {
         }
         Ok(ParseArgsResult::Args(cli)) => {
             iris::set_program_args(&cli.path.to_string_lossy(), &cli.program_args);
-            if cli.sandbox {
-                iris::security::set_security_policy(iris::security::SecurityPolicy::sandboxed());
-            }
-            if cli.strict_effects {
-                iris::set_strict_effects(true);
-            }
-            if cli.strict_ownership {
-                iris::set_strict_ownership(true);
-            }
-            if cli.simd {
-                iris::codegen::simd::set_enabled(true);
-            }
-            if cli.pgo_generate {
-                iris::codegen::pgo::set_instrument(true);
-            }
-            match cli.gpu.as_deref() {
-                None => {}
-                Some("cuda") => iris::codegen::cuda::set_offload(true),
-                Some(other) => {
-                    eprintln!("error: --gpu {other}: the GPU API IRIS targets is `cuda`");
-                    process::exit(1);
-                }
-            }
-            if let Some(path) = &cli.weights {
-                match std::fs::read_to_string(path) {
-                    Ok(text) => iris::codegen::onnx_binary::set_weights(Some(text)),
-                    Err(e) => {
-                        eprintln!("error: cannot read the weights {}: {}", path.display(), e);
-                        process::exit(1);
-                    }
-                }
-            }
-            if let Some(path) = &cli.pgo_use {
-                match std::fs::read_to_string(path) {
-                    Ok(text) => iris::codegen::pgo::set_profile(Some(text)),
-                    Err(e) => {
-                        eprintln!("error: cannot read the profile {}: {}", path.display(), e);
-                        process::exit(1);
-                    }
-                }
-            }
+            keep_source(&cli.path, cli.output.as_deref());
             if cli.target.is_some()
                 && !matches!(
                     cli.emit,
@@ -1092,6 +1307,22 @@ fn run() {
                 }
             }
             if cli.emit == iris::EmitKind::Binary {
+                let slot = run_slot(&cli, &settings);
+                if let Some(kept) = slot.as_ref().and_then(|slot| slot.find()) {
+                    if iris::codegen::build::verbose() {
+                        eprintln!("iris: nothing changed; starting {}", kept.program.display());
+                    }
+                    for warning in &kept.warnings {
+                        eprintln!("{warning}");
+                    }
+                    // Another run may have replaced it just now: then build.
+                    if let Ok(code) = run_program(&cli, &kept.program, || kept.lines(&cli.path)) {
+                        process::exit(code);
+                    }
+                }
+                if slot.is_some() {
+                    iris::run_cache::start_noting();
+                }
                 let source = std::fs::read_to_string(&cli.path).unwrap_or_default();
                 // Debug builds use the debugger's pipeline: no inlining, DCE
                 // or unrolling, so every source function keeps its frame and
@@ -1102,8 +1333,10 @@ fn run() {
                         source_map = Some(map);
                         module
                     })
-                } else {
+                } else if cli.shared_lib {
                     iris::compile_file_to_module_with_opts(&cli.path, cli.dump_ir_after.as_deref())
+                } else {
+                    iris::compile_program_to_module(&cli.path, cli.dump_ir_after.as_deref())
                 };
                 let module = match compiled {
                     Ok(m) => m,
@@ -1134,7 +1367,16 @@ fn run() {
                 // in whatever directory it was run from.
                 let run_scratch = (cli.run_after_build && cli.output.is_none())
                     .then(|| std::env::temp_dir().join(format!("iris-run-{}", std::process::id())));
-                let output_path = cli.output.clone().unwrap_or_else(|| {
+                // Windows starts a program by name only if it ends in `.exe`.
+                let to_windows = resolved_target(cli.target.as_deref()).contains("windows");
+                let named = cli.output.clone().map(|path| {
+                    if to_windows && !cli.shared_lib && path.extension().is_none() {
+                        path.with_extension("exe")
+                    } else {
+                        path
+                    }
+                });
+                let output_path = named.unwrap_or_else(|| {
                     let stem = cli
                         .path
                         .file_stem()
@@ -1144,12 +1386,22 @@ fn run() {
                         .target
                         .as_deref()
                         .is_some_and(|t| resolved_target(Some(t)).contains("wasm32"));
-                    let ext = if is_wasm {
-                        ".wasm"
+                    let name = if cli.shared_lib {
+                        if cfg!(target_os = "windows") {
+                            format!("{stem}.dll")
+                        } else if cfg!(target_os = "macos") {
+                            format!("lib{stem}.dylib")
+                        } else {
+                            format!("lib{stem}.so")
+                        }
                     } else {
-                        std::env::consts::EXE_SUFFIX
+                        let ext = if is_wasm {
+                            ".wasm"
+                        } else {
+                            std::env::consts::EXE_SUFFIX
+                        };
+                        format!("{stem}{ext}")
                     };
-                    let name = format!("{}{}", stem, ext);
                     match &run_scratch {
                         Some(dir) => {
                             let _ = std::fs::create_dir_all(dir);
@@ -1158,11 +1410,31 @@ fn run() {
                         None => PathBuf::from(name),
                     }
                 });
+                // A source without an extension has the name of its program.
+                keep_source(&cli.path, Some(&output_path));
+                if cli.shared_lib {
+                    match iris::codegen::shared_lib::build_shared_lib(&module, &output_path) {
+                        Ok(path) => {
+                            eprintln!("wrote shared library: {}", path.display());
+                            process::exit(0);
+                        }
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            process::exit(1);
+                        }
+                    }
+                }
                 let built = if let Some(map) = &source_map {
                     iris::codegen::build::build_binary_debug(&module, map, &output_path)
-                } else if cli.gui_subsystem {
+                } else {
+                    use iris::codegen::build::ProgramCode;
                     let opts = iris::codegen::NativeBuildOptions {
-                        gui_subsystem: true,
+                        gui_subsystem: cli.gui_subsystem,
+                        // A program to keep gets all of the optimiser's time.
+                        code: match cli.run_after_build && cli.output.is_none() {
+                            true => ProgramCode::InParts,
+                            false => ProgramCode::Reached,
+                        },
                         ..Default::default()
                     };
                     iris::codegen::build_binary_with_options(
@@ -1170,12 +1442,6 @@ fn run() {
                         &output_path,
                         cli.target.as_deref(),
                         &opts,
-                    )
-                } else {
-                    iris::codegen::build_binary_with_target(
-                        &module,
-                        &output_path,
-                        cli.target.as_deref(),
                     )
                 };
                 match built {
@@ -1198,84 +1464,22 @@ fn run() {
                                 );
                                 process::exit(1);
                             }
-                            // Canonicalize so Command finds the binary in the
-                            // current directory on Windows (relative paths
-                            // without ".\" are not searched).
-                            let run_path =
-                                std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                if let Ok(metadata) = std::fs::metadata(&run_path) {
-                                    let mut perms = metadata.permissions();
-                                    perms.set_mode(0o755);
-                                    let _ = std::fs::set_permissions(&run_path, perms);
-                                }
-                            }
-                            // A runtime error is written here rather than to
-                            // stderr, then shown with the source line.
-                            let error_file = std::env::temp_dir()
-                                .join(format!("iris-error-{}.txt", std::process::id()));
-                            let _ = std::fs::remove_file(&error_file);
-                            let mut cmd = std::process::Command::new(&run_path);
-                            cmd.args(&cli.program_args)
-                                .env("IRIS_ERROR_FILE", &error_file);
-                            let active_policy = iris::security::get_security_policy();
-                            if !active_policy.is_default_permissive() {
-                                cmd.env("IRIS_SANDBOX", "1")
-                                    .env("IRIS_SECURITY_POLICY", active_policy.to_runtime_spec());
-                            }
-                            let status = cmd.status().unwrap_or_else(|e| {
-                                eprintln!("error: could not run binary: {}", e);
-                                process::exit(1);
-                            });
-                            if let Ok(text) = std::fs::read_to_string(&error_file) {
-                                let _ = std::fs::remove_file(&error_file);
-                                if let Some((_, report)) =
-                                    iris::codegen::build::split_runtime_report(&text)
-                                {
-                                    use std::io::Write;
-                                    let _ = std::io::stdout().flush();
-                                    let err = iris::error::Error::Codegen(report.into_error(
-                                        module.source.as_deref(),
-                                        String::new(),
-                                        String::new(),
-                                    ));
-                                    print_compiler_error(
-                                        &source,
-                                        &err,
-                                        Some(&cli.path.display().to_string()),
-                                        cli.error_format,
-                                    );
-                                }
-                            }
-                            #[cfg(unix)]
-                            if !status.success() {
-                                use std::os::unix::process::ExitStatusExt;
-                                if let Some(signal) = status.signal() {
-                                    eprintln!(
-                                        "error: native program terminated by signal {signal}"
-                                    );
-                                }
-                            }
-                            #[cfg(windows)]
-                            if !status.success() {
-                                if let Some(code) = status.code() {
-                                    if (code as u32) >= 0xC0000000 {
-                                        eprintln!(
-                                            "error: native program crashed ({})",
-                                            iris::codegen::build::describe_exit(&status)
-                                        );
-                                    }
-                                }
-                            }
+                            // A library to link may change without its name.
+                            let links = module.extern_fns.iter().any(|f| f.link_lib.is_some());
+                            let kept = match (&slot, iris::run_cache::stop_noting()) {
+                                (Some(slot), Some(inputs)) if !links => slot.keep(inputs, &path),
+                                _ => None,
+                            };
+                            let run_path = kept.as_deref().unwrap_or(&path);
+                            let code = run_program(&cli, run_path, || module.source.clone())
+                                .unwrap_or_else(|e| {
+                                    eprintln!("error: could not run binary: {}", e);
+                                    1
+                                });
                             if let Some(dir) = &run_scratch {
                                 let _ = std::fs::remove_dir_all(dir);
                             }
-                            use std::io::Write;
-                            let _ = std::io::stdout().flush();
-                            let _ = std::io::stderr().flush();
-                            process::exit(status.code().unwrap_or(1));
+                            process::exit(code);
                         }
                     }
                     Err(e) => {
@@ -1303,7 +1507,22 @@ fn run() {
             }
 
             let source = std::fs::read_to_string(&cli.path).unwrap_or_default();
-            let result = if matches!(
+            let mut eval_status = 0;
+            if cli.output.is_none() {
+                iris::interp::print_at_once();
+            }
+            let result = if cli.emit == iris::EmitKind::Eval {
+                iris::eval_file_with_status(
+                    &cli.path,
+                    cli.max_steps,
+                    cli.max_depth,
+                    cli.dump_ir_after.as_deref(),
+                )
+                .map(|(output, status)| {
+                    eval_status = status;
+                    output
+                })
+            } else if matches!(
                 cli.emit,
                 iris::EmitKind::Llvm | iris::EmitKind::LlvmComplete
             ) && cli.target.is_some()
@@ -1346,32 +1565,10 @@ fn run() {
                     } else {
                         print!("{}", output);
 
-                        // Propagate `main`'s return value as the process exit
-                        // code, which is what a built binary already does.
-                        //
-                        // `--emit eval` used to print the value and exit 0
-                        // regardless, so the documented test idiom -- "return a
-                        // non-zero code on mismatch" -- silently passed: a test
-                        // that detected a failure and returned 1 still exited 0.
-                        // 34 corpus files used exactly that idiom. See
-                        // known-issues #53.
-                        //
-                        // Both eval paths document the same output shape --
-                        // printed lines first, then the returned value last --
-                        // so the final line is the value. A non-integer return
-                        // (f64, str) leaves the exit code at 0, since there is
-                        // no meaningful code to report.
-                        if cli.emit == iris::EmitKind::Eval {
-                            if let Some(last) = output.lines().last() {
-                                if let Ok(code) = last.trim().parse::<i64>() {
-                                    if code != 0 {
-                                        // Exit codes are a byte; 256 would
-                                        // otherwise be reported as success.
-                                        let code = (code.rem_euclid(256)) as i32;
-                                        process::exit(if code == 0 { 1 } else { code });
-                                    }
-                                }
-                            }
+                        if eval_status != 0 {
+                            use std::io::Write;
+                            let _ = std::io::stdout().flush();
+                            process::exit(eval_status);
                         }
                     }
                 }
@@ -1381,8 +1578,14 @@ fn run() {
                         use iris::error::{CodegenError, Error};
                         use std::io::Write;
                         match &e {
-                            Error::Codegen(CodegenError::NativeRun { stdout, .. }) => {
-                                print!("{stdout}")
+                            Error::Codegen(CodegenError::NativeRun { stdout, chosen, .. }) => {
+                                print!("{stdout}");
+                                // `exit(3)` is how the program meant to end.
+                                if let Some((code, stderr)) = chosen {
+                                    let _ = std::io::stdout().flush();
+                                    eprint!("{stderr}");
+                                    process::exit(*code);
+                                }
                             }
                             Error::Codegen(CodegenError::Runtime { stdout, stderr, .. }) => {
                                 print!("{stdout}");
@@ -1428,11 +1631,16 @@ fn run_repl() {
     let history_path = ".iris_history";
     let _ = rl.load_history(history_path);
 
+    // A program's prompt has to be seen before its answer is typed.
+    iris::interp::print_at_once();
     let mut accumulator = String::new();
-    let mut brace_depth: i32 = 0;
 
     loop {
-        let prompt = if brace_depth > 0 { "... " } else { ">> " };
+        let prompt = if accumulator.is_empty() {
+            ">> "
+        } else {
+            "... "
+        };
 
         match rl.readline(prompt) {
             Ok(line) => {
@@ -1441,32 +1649,14 @@ fn run_repl() {
                     continue;
                 }
                 let _ = rl.add_history_entry(line.as_str());
-
-                // Track brace depth for multiline input.
-                for ch in line.chars() {
-                    if ch == '{' {
-                        brace_depth += 1;
-                    }
-                    if ch == '}' {
-                        brace_depth -= 1;
-                    }
-                }
                 accumulator.push_str(&line);
                 accumulator.push('\n');
-
-                // Only evaluate when braces are balanced.
-                if brace_depth <= 0 {
-                    brace_depth = 0;
-                    let input = accumulator.trim().to_owned();
-                    accumulator.clear();
-                    if !input.is_empty() {
-                        run_repl_input(&mut repl, &input);
-                    }
+                if !iris::repl::wants_more(&accumulator) {
+                    run_repl_input(&mut repl, &std::mem::take(&mut accumulator));
                 }
             }
             Err(ReadlineError::Interrupted) => {
                 accumulator.clear();
-                brace_depth = 0;
                 println!("(cancelled)");
             }
             Err(ReadlineError::Eof) => {
@@ -1499,8 +1689,7 @@ fn run_repl_input(repl: &mut iris::ReplState, input: &str) {
         Ok(_) => {}
         Err(e) => {
             // Use the rich diagnostic renderer when possible.
-            // In the REPL the "source" is the input line itself.
-            let rendered = render_error_colored(input, &e);
+            let rendered = render_error_colored(repl.error_source(), &e);
             if rendered.trim().is_empty() {
                 eprintln!("\x1b[1;31merror\x1b[0m: {}", e);
             } else {
@@ -1847,8 +2036,16 @@ fn promote_governed(request: GovernedPromotion) {
 /// `iris evolve-serve`: serve the baseline until `POST /shutdown`, printing
 /// each decision as it happens and a summary at the end.
 fn run_evolve_serve(args: iris::cli::EvolveServeArgs) {
+    use iris::evolution::auth::{
+        parse_ed25519_verifying_key_hex, ControlPlaneAuth, DEFAULT_MAX_SKEW_SECS,
+    };
+    use iris::evolution::constitution::CompiledConstitution;
     use iris::evolution::program::Scenario;
-    use iris::evolution::serve::{serve_with_hot_swap, ServeConfig};
+    use iris::evolution::serve::{
+        serve_with_hot_swap, LiveWatchdogConfig, ServeConfig, ServeOptions,
+    };
+    use iris::evolution::tls::TlsServerConfig;
+    use std::collections::{BTreeMap, BTreeSet};
     let fail = |what: &str, error: &dyn std::fmt::Display| -> ! {
         eprintln!("error: {what}: {error}");
         process::exit(1);
@@ -1884,6 +2081,88 @@ fn run_evolve_serve(args: iris::cli::EvolveServeArgs) {
         }),
         expected_sha256: args.constitution_sha256.clone(),
     };
+    let compiled_constitution = args.constitution_iris.as_ref().map(|path| {
+        let bytes = std::fs::read(path)
+            .unwrap_or_else(|e| fail(&format!("IRIS constitution '{}'", path.display()), &e));
+        std::sync::Arc::new(
+            CompiledConstitution::from_source(&bytes, &args.constitution_sha256, true)
+                .unwrap_or_else(|e| fail("IRIS constitution", &e)),
+        )
+    });
+    let tls = match (args.tls_cert, args.tls_key) {
+        (Some(cert_pem), Some(key_pem)) => Some(TlsServerConfig {
+            cert_pem,
+            key_pem,
+            client_ca_pem: args.tls_client_ca,
+            require_client_cert: args.require_client_cert,
+        }),
+        (None, None) => {
+            if args.tls_client_ca.is_some() || args.require_client_cert {
+                fail(
+                    "evolve-serve",
+                    &"--tls-client-ca / --require-client-cert require --tls-cert and --tls-key",
+                );
+            }
+            None
+        }
+        _ => fail(
+            "evolve-serve",
+            &"--tls-cert and --tls-key must be provided together",
+        ),
+    };
+    let mut auth_parts = Vec::new();
+    if !args.auth_ed25519_keys.is_empty() {
+        let mut trusted_keys = BTreeMap::new();
+        for spec in &args.auth_ed25519_keys {
+            let Some((key_id, val)) = spec.split_once('=') else {
+                fail(
+                    "auth-ed25519-key",
+                    &"expected `key_id=hex` or `key_id=@path`",
+                );
+            };
+            let hex = if let Some(path) = val.strip_prefix('@') {
+                std::fs::read_to_string(path)
+                    .unwrap_or_else(|e| fail(&format!("Ed25519 key file '{path}'"), &e))
+            } else {
+                val.to_owned()
+            };
+            let vk = parse_ed25519_verifying_key_hex(&hex)
+                .unwrap_or_else(|e| fail("auth-ed25519-key", &e));
+            trusted_keys.insert(key_id.to_owned(), vk);
+        }
+        auth_parts.push(ControlPlaneAuth::Ed25519 {
+            trusted_keys,
+            max_skew_secs: DEFAULT_MAX_SKEW_SECS,
+        });
+    }
+    if let Some(spec) = &args.auth_hmac_key_file {
+        let (key_id, path) = match spec.split_once('=') {
+            Some((id, p)) => (id.to_owned(), std::path::Path::new(p)),
+            None => ("hmac".to_owned(), std::path::Path::new(spec.as_str())),
+        };
+        let secret = iris::evolution::audit::load_hmac_key_file(path)
+            .unwrap_or_else(|e| fail("auth-hmac-key-file", &e));
+        auth_parts.push(ControlPlaneAuth::HmacSha256 {
+            key_id,
+            secret,
+            max_skew_secs: DEFAULT_MAX_SKEW_SECS,
+        });
+    }
+    if !args.auth_mtls_pins.is_empty() {
+        let allowed_cert_sha256: BTreeSet<String> = args
+            .auth_mtls_pins
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .collect();
+        auth_parts.push(ControlPlaneAuth::MtlsPinned {
+            allowed_cert_sha256,
+        });
+    }
+    let control_auth = match auth_parts.len() {
+        0 => ControlPlaneAuth::Open,
+        1 => auth_parts.remove(0),
+        _ => ControlPlaneAuth::And(auth_parts),
+    };
     let hot_swap = resolve_hot_swap_config(
         args.max_generations.as_deref(),
         args.generation_archive.as_deref(),
@@ -1901,6 +2180,28 @@ fn run_evolve_serve(args: iris::cli::EvolveServeArgs) {
         tests: args.tests.clone(),
         port: args.port,
         max_body_bytes: args.max_body,
+        options: ServeOptions {
+            bind: args.bind,
+            admin_bind: args.admin_bind,
+            admin_port: args.admin_port,
+            admin_port_file: args.admin_port_file,
+            allow_insecure_bind: args.allow_insecure_bind,
+            tls,
+            control_auth,
+            keep_alive_timeout_ms: args.keep_alive_timeout_ms,
+            max_keep_alive_requests: 1000,
+            compiled_constitution,
+            watchdog: LiveWatchdogConfig {
+                enabled: !args.no_watchdog,
+                max_error_rate: args.watchdog_max_error_rate,
+                max_p99_ms: args.watchdog_max_p99_ms,
+                window_size: 32,
+                max_consecutive_traps: args.watchdog_max_traps,
+            },
+            live_sandbox: args
+                .live_sandbox
+                .then(iris::sandbox::ResourceLimits::default),
+        },
     };
     let port_file = args.port_file.clone();
     let report = serve_with_hot_swap(
@@ -1947,7 +2248,9 @@ fn run_evolve_serve(args: iris::cli::EvolveServeArgs) {
 /// `iris evolve-live`: run the loop, printing each evolution event as it
 /// happens and a summary at the end. Exits non-zero on any failure.
 fn run_evolve_live(args: iris::cli::EvolveLiveArgs) {
-    use iris::evolution::live::{run_live_with_hot_swap, LiveConfig, LiveEventKind};
+    use iris::evolution::live::{
+        run_live_with_hot_swap, run_live_with_training, LiveConfig, LiveEvent, LiveEventKind,
+    };
     let fail = |what: &str, error: &dyn std::fmt::Display| -> ! {
         eprintln!("error: {what}: {error}");
         process::exit(1);
@@ -2033,7 +2336,7 @@ fn run_evolve_live(args: iris::cli::EvolveLiveArgs) {
         args.min_output,
         args.max_output
     );
-    let report = run_live_with_hot_swap(config, &mut audit, hot_swap, |event| {
+    let print_event = |event: &LiveEvent| {
         println!(
             "[t={:7.2}s] {:<15} {}: {}",
             event.time,
@@ -2041,7 +2344,15 @@ fn run_evolve_live(args: iris::cli::EvolveLiveArgs) {
             event.subject,
             event.detail
         );
-    })
+    };
+    let report = if let Some(path) = args.training_cases {
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| fail("training cases", &e));
+        let training =
+            serde_json::from_slice(&bytes).unwrap_or_else(|e| fail("training cases", &e));
+        run_live_with_training(config, &mut audit, hot_swap, training, print_event)
+    } else {
+        run_live_with_hot_swap(config, &mut audit, hot_swap, print_event)
+    }
     .unwrap_or_else(|e| fail("evolve-live", &e));
     println!("\nsetpoint  final error  settled        peak force  generation");
     for segment in &report.segments {

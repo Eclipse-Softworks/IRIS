@@ -1,0 +1,7 @@
+// expect: E0001 at 3:1
+// message: IRIS brings in modules with `bring`, not `#include`
+#include <math.h>
+
+def main() -> i64 {
+    0
+}

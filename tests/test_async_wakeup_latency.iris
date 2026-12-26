@@ -1,0 +1,45 @@
+// Verifies that a channel send from another OS thread interrupts a pending
+// socket poll (`async_readable`) immediately via the executor's wakeup fd
+// rather than stalling for the 50 ms socket recheck interval.
+
+bring std.net
+
+def open_local() -> TcpListener effect net, alloc, throw {
+    var port = 47601;
+    var r = tcp_listen_local_checked(port);
+    while is_ok(r) == false && port < 47699 {
+        port = port + 1;
+        r = tcp_listen_local_checked(port)
+    };
+    unwrap(r)
+}
+
+async def race_socket_and_channel(handle: i64, ch: chan<i64>) -> i64 effect net, alloc {
+    val winner = await async_any(async_readable(handle), async_recv(ch));
+    winner
+}
+
+def main() -> i64 effect net, thread, alloc, throw {
+    val ln = open_local();
+    val ch: chan<i64> = channel();
+
+    // Repeat 20 rounds: if each round waited the 50ms socket fallback, 20 rounds
+    // would take >= 1000 ms; with the wakeup pipe/socketpair it completes promptly.
+    val t0 = time_now_ms();
+    var round = 0;
+    while round < 20 {
+        val c2: chan<i64> = ch;
+        spawn {
+            sleep_ms(1);
+            send(c2, round);
+            0
+        };
+        val w = await race_socket_and_channel(ln.handle, ch);
+        assert(w == 1);
+        round = round + 1;
+    };
+    val elapsed = time_now_ms() - t0;
+    assert(elapsed < 750);
+    val _ = tcp_close_listener(ln);
+    0
+}

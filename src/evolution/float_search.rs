@@ -190,6 +190,30 @@ impl FloatGene {
     /// assertion-backed `test_policy` and the `test_transaction_rollback`
     /// probe that the default [`super::EvolutionPolicy`] requires.
     pub fn to_iris_source(&self, function: &str, inputs: usize) -> String {
+        Self::render_source(function, inputs, &self.to_iris_expr())
+    }
+
+    /// Evaluate the tree once, then apply the host's declared output range.
+    /// Preserve non-finite results for rejection by the existing gates.
+    pub(super) fn bounded_source(
+        &self,
+        function: &str,
+        inputs: usize,
+        low: f64,
+        high: f64,
+    ) -> String {
+        let expr = self.to_iris_expr();
+        let body = format!(
+            "val raw = {expr}\n    // Keep NaN and infinity visible to the constitution gate.\n    \
+             if raw - raw != 0.0 {{ raw }} else {{\n        \
+             if raw < {low} {{ {low} }} else {{ if raw > {high} {{ {high} }} else {{ raw }} }}\n    }}",
+            low = float_literal(low),
+            high = float_literal(high),
+        );
+        Self::render_source(function, inputs, &body)
+    }
+
+    fn render_source(function: &str, inputs: usize, body: &str) -> String {
         let params = (0..inputs)
             .map(|i| format!("x{i}: f64"))
             .collect::<Vec<_>>()
@@ -215,7 +239,7 @@ impl FloatGene {
              \x20   assert(list_len(state) == 1);\n\
              \x20   assert(list_get(state, 0) == 10);\n\
              \x20   0\n}}\n",
-            self.to_iris_expr()
+            body
         )
     }
 
@@ -293,18 +317,13 @@ fn float_literal(value: f64) -> String {
     if !value.is_finite() {
         return "0.0".to_owned();
     }
-    let text = if value.fract() == 0.0 && value.abs() < 1e15 {
-        format!("{value:.1}")
-    } else {
-        let fixed = format!("{value:.17}");
-        let trimmed = fixed.trim_end_matches('0');
-        if trimmed.ends_with('.') {
-            format!("{trimmed}0")
-        } else {
-            trimmed.to_owned()
-        }
-    };
-    if value < 0.0 {
+    // Display uses round-trippable decimal notation. A fixed number of
+    // fractional places can round a small coefficient or output bound to zero.
+    let mut text = value.to_string();
+    if !text.contains('.') {
+        text.push_str(".0");
+    }
+    if value.is_sign_negative() {
         format!("({text})")
     } else {
         text
@@ -933,7 +952,7 @@ mod tests {
                 .iter()
                 .map(|x| crate::interp::IrValue::F64(*x))
                 .collect();
-            let output = crate::interp::eval_function_in_module_opts(
+            let output = crate::interp::eval_untrusted(
                 &module,
                 function,
                 &args,
@@ -952,7 +971,40 @@ mod tests {
     }
 
     #[test]
+    fn bounded_policy_clips_only_finite_values() {
+        let source = FloatGene::Input(0).bounded_source("policy", 2, -2.5, 1.0);
+        let module = crate::evolution::compile_candidate(&source, "bounded").unwrap();
+        let policy = module.function_by_name("policy").unwrap();
+        for (x, expected) in [
+            (-3.0, -2.5),
+            (0.5, 0.5),
+            (2.0, 1.0),
+            (f64::INFINITY, f64::INFINITY),
+            (f64::NAN, f64::NAN),
+        ] {
+            let output = crate::interp::eval_untrusted(
+                &module,
+                policy,
+                &[
+                    crate::interp::IrValue::F64(x),
+                    crate::interp::IrValue::F64(0.0),
+                ],
+                crate::interp::InterpOptions::default(),
+            )
+            .unwrap();
+            let crate::interp::IrValue::F64(y) = output[0] else {
+                panic!("expected f64")
+            };
+            assert!(
+                y == expected || (y.is_nan() && expected.is_nan()),
+                "{x} -> {y}"
+            );
+        }
+    }
+
+    #[test]
     fn float_literals_are_valid_iris() {
+        assert_eq!(float_literal(1e-19).parse::<f64>().unwrap(), 1e-19);
         assert_eq!(float_literal(3.0), "3.0");
         assert_eq!(float_literal(-0.25), "(-0.25)");
         assert_eq!(float_literal(1e-9), "0.000000001");

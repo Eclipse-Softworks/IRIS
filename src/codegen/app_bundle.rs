@@ -9,6 +9,7 @@ use flate2::write::{DeflateEncoder, ZlibEncoder};
 use flate2::Compression;
 
 use crate::codegen::build::{build_binary_with_security_and_options, NativeBuildOptions};
+use crate::codegen::helpers::{self, Helper};
 use crate::pkg::{AppManifest, Manifest};
 
 /// Target distribution format produced by `iris bundle`.
@@ -76,7 +77,8 @@ pub struct BundleOutput {
     pub bundle_dir: PathBuf,
     pub artifact_path: PathBuf,
     pub executable_path: PathBuf,
-    pub ui_host_bundled: Option<PathBuf>,
+    /// The libraries beside the program that it loads when it needs them.
+    pub helpers: Vec<PathBuf>,
     pub installed_dir: Option<PathBuf>,
     pub format_used: BundleFormat,
     pub note: Option<String>,
@@ -513,21 +515,17 @@ fn sanitize_slug(name: &str) -> String {
     }
 }
 
-fn find_manifest_near(start: &Path) -> Option<(PathBuf, Manifest)> {
-    let dir = if start.is_dir() {
-        start.to_path_buf()
-    } else {
-        start.parent()?.to_path_buf()
-    };
-    let toml_path = dir.join("iris.toml");
-    if toml_path.is_file() {
-        if let Ok(text) = fs::read_to_string(&toml_path) {
-            if let Ok(m) = Manifest::parse(&text) {
-                return Some((dir, m));
-            }
-        }
+/// The `iris.toml` in the folder `dir`, if there is one.
+fn manifest_in(dir: &Path) -> Result<Option<Manifest>, String> {
+    let file = dir.join("iris.toml");
+    if !file.is_file() {
+        return Ok(None);
     }
-    None
+    fs::read_to_string(&file)
+        .map_err(|e| e.to_string())
+        .and_then(|text| Manifest::parse(&text))
+        .map(Some)
+        .map_err(|e| format!("{}: {e}", file.display()))
 }
 
 fn resolve_metadata(cfg: &BundleConfig) -> Result<ResolvedMeta, String> {
@@ -540,8 +538,8 @@ fn resolve_metadata(cfg: &BundleConfig) -> Result<ResolvedMeta, String> {
     };
 
     let (root_dir, manifest_opt) = if input_abs.is_dir() {
-        if let Some((dir, m)) = find_manifest_near(&input_abs) {
-            (dir, Some(m))
+        if let Some(m) = manifest_in(&input_abs)? {
+            (input_abs.clone(), Some(m))
         } else {
             let main_f = input_abs.join("main.iris");
             if !main_f.is_file() {
@@ -557,11 +555,12 @@ fn resolve_metadata(cfg: &BundleConfig) -> Result<ResolvedMeta, String> {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        let found = find_manifest_near(&dir);
-        (dir, found.map(|(_, m)| m))
+        let manifest = manifest_in(&dir)?;
+        (dir, manifest)
     };
 
-    let entry_file = if input_abs.is_file() {
+    // A file that was named and is not there is not the project's entry.
+    let entry_file = if !input_abs.is_dir() {
         input_abs.clone()
     } else if let Some(ref m) = manifest_opt {
         root_dir.join(&m.entry)
@@ -648,16 +647,6 @@ fn resolve_metadata(cfg: &BundleConfig) -> Result<ResolvedMeta, String> {
     })
 }
 
-fn ui_host_lib_filename() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "iris_ui_host.dll"
-    } else if cfg!(target_os = "macos") {
-        "libiris_ui_host.dylib"
-    } else {
-        "libiris_ui_host.so"
-    }
-}
-
 fn find_repo_root(start: &Path) -> Option<PathBuf> {
     let mut cur = Some(start);
     while let Some(dir) = cur {
@@ -674,62 +663,11 @@ fn find_repo_root(start: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Locate a preinstalled `iris_ui_host` dynamic library via `IRIS_UI_HOST_LIB`,
-/// next to the running `iris` binary, inside any discovered install prefix, or
-/// in standard Unix system library directories.
-pub fn find_installed_ui_host() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("IRIS_UI_HOST_LIB") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
+fn find_or_build_helper(helper: &Helper, start: &Path, prefer_release: bool) -> Option<PathBuf> {
+    if let Some(named) = helper.named() {
+        return Some(named);
     }
-    let lib_name = ui_host_lib_filename();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let cand = dir.join(lib_name);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    for prefix in crate::codegen::build::install_prefix_dirs() {
-        for sub in ["bin", "", "lib", "share/iris"] {
-            let cand = if sub.is_empty() {
-                prefix.join(lib_name)
-            } else {
-                prefix.join(sub).join(lib_name)
-            };
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        for dir in [
-            "/usr/local/lib",
-            "/usr/lib",
-            "/usr/share/iris",
-            "/usr/local/share/iris",
-        ] {
-            let cand = Path::new(dir).join(lib_name);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    None
-}
-
-fn find_or_build_ui_host(start: &Path, prefer_release: bool) -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("IRIS_UI_HOST_LIB") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let lib_name = ui_host_lib_filename();
+    let lib_name = &helper.file();
     // Prefer workspace target/release before target/debug (and before current_exe().parent())
     // so running `cargo` / `./target/debug/iris.exe` never accidentally ships the slow debug DLL.
     let profile_order: &[&str] = if prefer_release {
@@ -758,7 +696,7 @@ fn find_or_build_ui_host(start: &Path, prefer_release: bool) -> Option<PathBuf> 
         }
     }
 
-    if let Some(installed) = find_installed_ui_host() {
+    if let Some(installed) = helper.installed() {
         return Some(installed);
     }
 
@@ -776,7 +714,7 @@ fn find_or_build_ui_host(start: &Path, prefer_release: bool) -> Option<PathBuf> 
     if let Some(repo) = repo {
         let profile_dir = if prefer_release { "release" } else { "debug" };
         let mut cmd = Command::new("cargo");
-        cmd.current_dir(&repo).args(["build", "-p", "iris_ui_host"]);
+        cmd.current_dir(&repo).args(["build", "-p", helper.name]);
         if prefer_release {
             cmd.arg("--release");
         }
@@ -1021,6 +959,39 @@ fn write_app_metadata_json(meta: &ResolvedMeta, dst: &Path) -> Result<(), String
     fs::write(dst, text).map_err(|e| format!("failed to write '{}': {e}", dst.display()))
 }
 
+/// Deletes `dir` when an earlier `iris bundle` made it for this app. Any other
+/// folder with something in it is an error, so that a mistyped `-o` or
+/// `--install-dir` never deletes the user's files.
+fn remove_earlier_bundle(dir: &Path, meta: &ResolvedMeta) -> Result<(), String> {
+    if fs::symlink_metadata(dir).is_err() {
+        return Ok(());
+    }
+    let mut entries =
+        fs::read_dir(dir).map_err(|e| format!("cannot use '{}': {e}", dir.display()))?;
+    if entries.next().is_none() {
+        return Ok(());
+    }
+    // What `write_app_metadata_json` writes, in the two places it goes.
+    let made_for_this_app = ["app.json", "Contents/Resources/app.json"]
+        .iter()
+        .filter_map(|file| fs::read_to_string(dir.join(file)).ok())
+        .filter_map(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .any(|doc| {
+            doc["window"]["resizable"].is_boolean()
+                && (doc["identifier"] == meta.identifier.as_str()
+                    || doc["name"] == meta.slug.as_str())
+        });
+    if !made_for_this_app {
+        return Err(format!(
+            "'{}' has files that `iris bundle` did not make for '{}'. Choose another folder, or \
+             delete this one yourself",
+            dir.display(),
+            meta.title
+        ));
+    }
+    fs::remove_dir_all(dir).map_err(|e| format!("cannot remove '{}': {e}", dir.display()))
+}
+
 fn default_install_dir(meta: &ResolvedMeta) -> Result<PathBuf, String> {
     if cfg!(target_os = "windows") {
         let base = std::env::var_os("LOCALAPPDATA")
@@ -1196,10 +1167,7 @@ pub fn run_bundle(cfg: &BundleConfig) -> Result<BundleOutput, String> {
             Some(d) => d.clone(),
             None => default_install_dir(&meta)?,
         };
-        if target_dir.exists() {
-            fs::remove_dir_all(&target_dir)
-                .map_err(|e| format!("failed to remove '{}': {e}", target_dir.display()))?;
-        }
+        remove_earlier_bundle(&target_dir, &meta)?;
         if !cfg.no_register {
             unregister_os_installation(&meta);
         }
@@ -1207,7 +1175,7 @@ pub fn run_bundle(cfg: &BundleConfig) -> Result<BundleOutput, String> {
             bundle_dir: target_dir.clone(),
             artifact_path: target_dir.clone(),
             executable_path: target_dir,
-            ui_host_bundled: None,
+            helpers: Vec::new(),
             installed_dir: None,
             format_used: fmt_used,
             note: Some(format!("uninstalled '{}'", meta.title)),
@@ -1235,9 +1203,7 @@ pub fn run_bundle(cfg: &BundleConfig) -> Result<BundleOutput, String> {
         base_out.clone()
     };
 
-    if staging_dir.exists() {
-        let _ = fs::remove_dir_all(&staging_dir);
-    }
+    remove_earlier_bundle(&staging_dir, &meta)?;
     fs::create_dir_all(&staging_dir).map_err(|e| {
         format!(
             "failed to create bundle directory '{}': {e}",
@@ -1260,7 +1226,7 @@ pub fn run_bundle(cfg: &BundleConfig) -> Result<BundleOutput, String> {
     let _ = fs::create_dir_all(&tmp_res);
     let extra_obj = compile_windows_resource_object(&meta, &ico_bytes, &rgba64, &tmp_res);
 
-    let (exe_dest, ui_host_dest_dir, assets_dest, meta_dest, rpaths) = match fmt_used {
+    let (exe_dest, helpers_dest_dir, assets_dest, meta_dest, rpaths) = match fmt_used {
         BundleFormat::App => {
             let contents = staging_dir.join("Contents");
             let macos_dir = contents.join("MacOS");
@@ -1364,6 +1330,9 @@ pub fn run_bundle(cfg: &BundleConfig) -> Result<BundleOutput, String> {
         }
     };
 
+    // First, so that a bundle that fails to build can be recognised and replaced.
+    write_app_metadata_json(&meta, &meta_dest)?;
+
     let module = crate::compile_file_to_module(&meta.entry_file).map_err(|e| {
         let src = fs::read_to_string(&meta.entry_file).unwrap_or_default();
         crate::diagnostics::render_error(&src, &e)
@@ -1379,35 +1348,44 @@ pub fn run_bundle(cfg: &BundleConfig) -> Result<BundleOutput, String> {
         gui_subsystem: meta.use_gui,
         extra_objects,
         rpaths,
+        code: Default::default(),
     };
     let built_exe =
         build_binary_with_security_and_options(&module, &exe_dest, None, &policy, &build_opts)
             .map_err(|e| format!("failed to build standalone binary: {e}"))?;
     let _ = fs::remove_dir_all(&tmp_res);
 
-    let mut ui_host_bundled = None;
-    if meta.bundle_ui_host {
-        if let Some(lib_src) = find_or_build_ui_host(&meta.root_dir, cfg.release) {
-            fs::create_dir_all(&ui_host_dest_dir).map_err(|e| e.to_string())?;
-            let dst = ui_host_dest_dir.join(ui_host_lib_filename());
-            fs::copy(&lib_src, &dst).map_err(|e| {
-                format!(
-                    "failed to copy UI host library '{}' to '{}': {e}",
-                    lib_src.display(),
-                    dst.display()
-                )
-            })?;
-            ui_host_bundled = Some(dst);
+    let mut helpers = Vec::new();
+    for helper in &helpers::ALL {
+        let ui = helper.name == helpers::UI.name;
+        if !(if ui {
+            meta.bundle_ui_host
         } else {
-            return Err(format!(
-                "could not find `{}` to bundle; build it with `cargo build --release -p iris_ui_host` or set IRIS_UI_HOST_LIB",
-                ui_host_lib_filename()
-            ));
+            helper.needed_by(&module)
+        }) {
+            continue;
         }
+        let Some(lib_src) = find_or_build_helper(helper, &meta.root_dir, cfg.release) else {
+            return Err(format!(
+                "could not find `{}` to bundle; build it with `cargo build --release -p {}` or set {}",
+                helper.file(),
+                helper.name,
+                helper.variable
+            ));
+        };
+        fs::create_dir_all(&helpers_dest_dir).map_err(|e| e.to_string())?;
+        let dst = helpers_dest_dir.join(helper.file());
+        fs::copy(&lib_src, &dst).map_err(|e| {
+            format!(
+                "failed to copy library '{}' to '{}': {e}",
+                lib_src.display(),
+                dst.display()
+            )
+        })?;
+        helpers.push(dst);
     }
 
     stage_assets(&meta, &assets_dest)?;
-    write_app_metadata_json(&meta, &meta_dest)?;
 
     let mut note: Option<String> = None;
     let artifact_path = match fmt_used {
@@ -1486,9 +1464,7 @@ pub fn run_bundle(cfg: &BundleConfig) -> Result<BundleOutput, String> {
             Some(d) => d.clone(),
             None => default_install_dir(&meta)?,
         };
-        if dest.exists() {
-            let _ = fs::remove_dir_all(&dest);
-        }
+        remove_earlier_bundle(&dest, &meta)?;
         copy_dir_recursive(&staging_dir, &dest)?;
         let installed_exe = match fmt_used {
             BundleFormat::App => dest.join("Contents").join("MacOS").join(&meta.slug),
@@ -1507,7 +1483,7 @@ pub fn run_bundle(cfg: &BundleConfig) -> Result<BundleOutput, String> {
         bundle_dir: staging_dir,
         artifact_path,
         executable_path: built_exe,
-        ui_host_bundled,
+        helpers,
         installed_dir,
         format_used: fmt_used,
         note,

@@ -1,0 +1,16 @@
+// expect: ok
+
+record Sim { trail: list<i64> = list(), tick: i64 = 0 }
+
+def extend(xs: list<i64>, v: i64) -> list<i64> {
+    var ys = xs
+    list_push(ys, v)
+    ys
+}
+
+def main() -> i64 {
+    var s = Sim {}
+    s.trail = extend(s.trail, 1)
+    s.trail = extend(s.trail, 2)
+    return list_len(s.trail)
+}

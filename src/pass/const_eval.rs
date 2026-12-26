@@ -12,6 +12,7 @@ use crate::parser::ast::{
     AstUnaryOp,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// A compile-time evaluated constant value.
 #[derive(Debug, Clone, PartialEq)]
@@ -91,6 +92,9 @@ pub enum ConstEvalError {
     Custom(String),
     /// Checked integer arithmetic overflowed, e.g. `multiplication (a * b)`.
     Overflow(String),
+    /// A `return` unwinding to the `const def` call that gives its value.
+    /// Only one outside any call reaches a caller.
+    Return(ConstValue),
 }
 
 impl std::fmt::Display for ConstEvalError {
@@ -137,6 +141,9 @@ impl std::fmt::Display for ConstEvalError {
             ConstEvalError::Overflow(what) => {
                 write!(f, "integer overflow in {} in a constant expression", what)
             }
+            ConstEvalError::Return(_) => {
+                write!(f, "`return` outside a function in a constant expression")
+            }
         }
     }
 }
@@ -144,75 +151,202 @@ impl std::fmt::Display for ConstEvalError {
 impl std::error::Error for ConstEvalError {}
 
 /// Compile-time constant evaluator environment.
-#[derive(Debug, Clone, Default)]
+///
+/// Values live in nested scopes, as they do when the program runs: a block's
+/// `val`s end with it, an assignment updates the variable where it was
+/// declared, and a `const def` call sees only the constants and its own
+/// parameters. `static_assert` reports what this computes, so it must agree
+/// with the program (#145).
+#[derive(Debug, Clone)]
 pub struct ConstEvaluator {
-    env: HashMap<String, ConstValue>,
-    functions: HashMap<String, AstFunction>,
+    /// Innermost last. Scope 0 holds the constants.
+    scopes: Vec<HashMap<String, ConstValue>>,
+    functions: Arc<HashMap<String, AstFunction>>,
+    brought: Arc<BroughtNames>,
     call_depth: usize,
+}
+
+/// How a program reaches what the modules it brings in define, as lowering
+/// resolves it: `geom.area(3)` and `geom.SIDES` through `qualifiers`
+/// (`geom` -> the mangled prefix `geom`), and a `pub` item by its plain name
+/// through `prefixes`, which are tried first. Brought items are merged into
+/// the program as `prefix__name`; `private` lists the non-`pub` ones.
+#[derive(Debug, Clone, Default)]
+pub struct BroughtNames {
+    pub prefixes: Vec<String>,
+    pub qualifiers: HashMap<String, String>,
+    pub private: HashSet<String>,
+}
+
+impl Default for ConstEvaluator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ConstEvaluator {
     pub fn new() -> Self {
-        Self {
-            env: HashMap::new(),
-            functions: HashMap::new(),
-            call_depth: 0,
-        }
+        Self::with_env(HashMap::new())
     }
 
     pub fn with_env(env: HashMap<String, ConstValue>) -> Self {
         Self {
-            env,
-            functions: HashMap::new(),
+            scopes: vec![env],
+            functions: Arc::new(HashMap::new()),
+            brought: Arc::new(BroughtNames::default()),
             call_depth: 0,
         }
     }
 
     pub fn with_module(module: &AstModule) -> Self {
+        Self::with_module_brought(module, BroughtNames::default())
+    }
+
+    /// The module's functions and constants, reached as `brought` says.
+    pub fn with_module_brought(module: &AstModule, brought: BroughtNames) -> Self {
         let mut eval = Self::new();
+        eval.brought = Arc::new(brought);
+        // Every function, so a call of one that is not `const def` says so
+        // rather than that it does not exist.
         for func in &module.functions {
-            if func.is_const {
-                eval.register_function(func.clone());
-            }
+            eval.register_function(func.clone());
         }
-        for c in &module.consts {
-            if let Ok(val) = eval.eval_expr(&c.value) {
-                eval.bind(c.name.name.clone(), val);
+        // A constant may use one declared after it: evaluate in rounds until
+        // no more resolve. One that never does (its value needs the program
+        // to run) is left unbound.
+        let mut pending: Vec<_> = module.consts.iter().collect();
+        while !pending.is_empty() {
+            let before = pending.len();
+            pending.retain(|c| match eval.eval_expr(&c.value) {
+                Ok(val) => {
+                    eval.bind(c.name.name.clone(), val);
+                    false
+                }
+                Err(_) => true,
+            });
+            if pending.len() == before {
+                break;
             }
         }
         eval
     }
 
     pub fn register_function(&mut self, func: AstFunction) {
-        self.functions.insert(func.name.name.clone(), func);
+        Arc::make_mut(&mut self.functions).insert(func.name.name.clone(), func);
     }
 
+    /// Binds `name` in the innermost scope.
     pub fn bind(&mut self, name: impl Into<String>, val: ConstValue) {
-        self.env.insert(name.into(), val);
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.into(), val);
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<&ConstValue> {
-        self.env.get(name)
+        self.scopes.iter().rev().find_map(|s| s.get(name))
+    }
+
+    /// Updates `name` in the scope that declared it.
+    fn assign(&mut self, name: &str, val: ConstValue) -> Result<(), ConstEvalError> {
+        match self.scopes.iter_mut().rev().find_map(|s| s.get_mut(name)) {
+            Some(slot) => {
+                *slot = val;
+                Ok(())
+            }
+            None => Err(ConstEvalError::UndefinedIdentifier(name.to_owned())),
+        }
+    }
+
+    /// What a plain name for a function or constant refers to: a brought
+    /// module's `pub` item of that name first, as lowering resolves it, then
+    /// the name itself.
+    fn resolve_global(&self, name: &str, exists: impl Fn(&str) -> bool) -> String {
+        for prefix in &self.brought.prefixes {
+            let candidate = format!("{prefix}__{name}");
+            if !self.brought.private.contains(&candidate) && exists(&candidate) {
+                return candidate;
+            }
+        }
+        name.to_owned()
+    }
+
+    /// The mangled prefix when `base` names a brought module (`geom` in
+    /// `geom.area(3)`), not a value.
+    fn qualifier(&self, base: &AstExpr) -> Option<String> {
+        let AstExpr::Ident(q) = base else {
+            return None;
+        };
+        if self.get(&q.name).is_some() {
+            return None;
+        }
+        self.brought.qualifiers.get(&q.name).cloned()
     }
 
     /// Evaluates an AST expression into a `ConstValue`.
     pub fn eval_expr(&self, expr: &AstExpr) -> Result<ConstValue, ConstEvalError> {
+        self.clone().eval(expr)
+    }
+
+    fn eval(&mut self, expr: &AstExpr) -> Result<ConstValue, ConstEvalError> {
         match expr {
             AstExpr::IntLit { value, .. } => Ok(ConstValue::Int(*value)),
             AstExpr::FloatLit { value, .. } => Ok(ConstValue::Float(*value)),
             AstExpr::BoolLit { value, .. } => Ok(ConstValue::Bool(*value)),
             AstExpr::StringLit { value, .. } => Ok(ConstValue::Str(value.clone())),
-            AstExpr::Ident(ident) => self
-                .env
-                .get(&ident.name)
-                .cloned()
-                .ok_or_else(|| ConstEvalError::UndefinedIdentifier(ident.name.clone())),
+            AstExpr::Ident(ident) => {
+                // A local, then a constant.
+                if let Some(v) = self.scopes[1..]
+                    .iter()
+                    .rev()
+                    .find_map(|s| s.get(&ident.name))
+                {
+                    return Ok(v.clone());
+                }
+                let name = self.resolve_global(&ident.name, |c| self.scopes[0].contains_key(c));
+                self.scopes[0]
+                    .get(&name)
+                    .cloned()
+                    .ok_or_else(|| ConstEvalError::UndefinedIdentifier(ident.name.clone()))
+            }
+            // `geom.SIDES`: a brought module's constant.
+            AstExpr::FieldAccess { base, field, .. } if self.qualifier(base).is_some() => {
+                let prefix = self.qualifier(base).unwrap_or_default();
+                let name = format!("{prefix}__{field}");
+                self.scopes[0]
+                    .get(&name)
+                    .cloned()
+                    .ok_or(ConstEvalError::UndefinedIdentifier(name))
+            }
+            // `geom.area(3)`: a brought module's function.
+            AstExpr::MethodCall {
+                base,
+                method,
+                args,
+                names,
+                span,
+            } if self.qualifier(base).is_some() => {
+                let prefix = self.qualifier(base).unwrap_or_default();
+                let (args, named) = args.split_at(args.len() - names.len());
+                let call = AstExpr::Call {
+                    callee: crate::parser::ast::Ident {
+                        name: format!("{prefix}__{method}"),
+                        span: *span,
+                    },
+                    args: args.to_vec(),
+                    named_args: names.iter().cloned().zip(named.iter().cloned()).collect(),
+                    span: *span,
+                };
+                self.eval(&call)
+            }
             AstExpr::UnaryOp {
                 op, expr: inner, ..
             } => {
-                let v = self.eval_expr(inner)?;
+                let v = self.eval(inner)?;
                 match (op, v) {
-                    (AstUnaryOp::Neg, ConstValue::Int(n)) => Ok(ConstValue::Int(-n)),
+                    (AstUnaryOp::Neg, ConstValue::Int(n)) => n
+                        .checked_neg()
+                        .map(ConstValue::Int)
+                        .ok_or_else(|| ConstEvalError::Overflow(format!("negation (-({n}))"))),
                     (AstUnaryOp::Neg, ConstValue::Float(f)) => Ok(ConstValue::Float(-f)),
                     (AstUnaryOp::Not, ConstValue::Bool(b)) => Ok(ConstValue::Bool(!b)),
                     (op, other) => Err(ConstEvalError::TypeMismatch {
@@ -227,7 +361,7 @@ impl ConstEvaluator {
             AstExpr::BinOp { op, lhs, rhs, .. } => {
                 // Short-circuiting for logical operators
                 if *op == AstBinOp::And {
-                    let l = self.eval_expr(lhs)?;
+                    let l = self.eval(lhs)?;
                     let b = l.as_bool().ok_or_else(|| ConstEvalError::TypeMismatch {
                         expected: "bool",
                         found: l.type_name().to_string(),
@@ -235,7 +369,7 @@ impl ConstEvaluator {
                     if !b {
                         return Ok(ConstValue::Bool(false));
                     }
-                    let r = self.eval_expr(rhs)?;
+                    let r = self.eval(rhs)?;
                     let rb = r.as_bool().ok_or_else(|| ConstEvalError::TypeMismatch {
                         expected: "bool",
                         found: r.type_name().to_string(),
@@ -244,7 +378,7 @@ impl ConstEvaluator {
                 }
 
                 if *op == AstBinOp::Or {
-                    let l = self.eval_expr(lhs)?;
+                    let l = self.eval(lhs)?;
                     let b = l.as_bool().ok_or_else(|| ConstEvalError::TypeMismatch {
                         expected: "bool",
                         found: l.type_name().to_string(),
@@ -252,7 +386,7 @@ impl ConstEvaluator {
                     if b {
                         return Ok(ConstValue::Bool(true));
                     }
-                    let r = self.eval_expr(rhs)?;
+                    let r = self.eval(rhs)?;
                     let rb = r.as_bool().ok_or_else(|| ConstEvalError::TypeMismatch {
                         expected: "bool",
                         found: r.type_name().to_string(),
@@ -260,8 +394,8 @@ impl ConstEvaluator {
                     return Ok(ConstValue::Bool(rb));
                 }
 
-                let left = self.eval_expr(lhs)?;
-                let right = self.eval_expr(rhs)?;
+                let left = self.eval(lhs)?;
+                let right = self.eval(rhs)?;
 
                 match (op, left, right) {
                     // Int arithmetic
@@ -357,7 +491,7 @@ impl ConstEvaluator {
                 else_block,
                 ..
             } => {
-                let cond_val = self.eval_expr(cond)?;
+                let cond_val = self.eval(cond)?;
                 let is_true = cond_val
                     .as_bool()
                     .ok_or_else(|| ConstEvalError::TypeMismatch {
@@ -366,20 +500,20 @@ impl ConstEvaluator {
                     })?;
 
                 if is_true {
-                    self.eval_block(then_block)
+                    self.eval_scoped(then_block)
                 } else if let Some(alt) = else_block {
-                    self.eval_block(alt)
+                    self.eval_scoped(alt)
                 } else {
                     Ok(ConstValue::Tuple(vec![]))
                 }
             }
-            AstExpr::Block(block) => self.eval_block(block),
+            AstExpr::Block(block) => self.eval_scoped(block),
             AstExpr::Tuple { elements, .. } => {
-                let vals: Result<Vec<_>, _> = elements.iter().map(|e| self.eval_expr(e)).collect();
+                let vals: Result<Vec<_>, _> = elements.iter().map(|e| self.eval(e)).collect();
                 Ok(ConstValue::Tuple(vals?))
             }
             AstExpr::TupleIndex { base, index, .. } => {
-                let base_val = self.eval_expr(base)?;
+                let base_val = self.eval(base)?;
                 match base_val {
                     ConstValue::Tuple(elements) => {
                         if *index < elements.len() {
@@ -398,17 +532,17 @@ impl ConstEvaluator {
                 }
             }
             AstExpr::ArrayLit { elems, .. } => {
-                let vals: Result<Vec<_>, _> = elems.iter().map(|e| self.eval_expr(e)).collect();
+                let vals: Result<Vec<_>, _> = elems.iter().map(|e| self.eval(e)).collect();
                 Ok(ConstValue::Array(vals?))
             }
             AstExpr::Index { base, indices, .. } => {
-                let base_val = self.eval_expr(base)?;
+                let base_val = self.eval(base)?;
                 if indices.len() != 1 {
                     return Err(ConstEvalError::NonConstExpr(
-                        "multi-dimensional indexing not supported in CTFE".into(),
+                        "indexing with more than one index".into(),
                     ));
                 }
-                let idx_val = self.eval_expr(&indices[0])?;
+                let idx_val = self.eval(&indices[0])?;
                 let idx = idx_val
                     .as_usize()
                     .ok_or_else(|| ConstEvalError::TypeMismatch {
@@ -436,7 +570,7 @@ impl ConstEvaluator {
             AstExpr::Cast {
                 expr: inner, ty, ..
             } => {
-                let v = self.eval_expr(inner)?;
+                let v = self.eval(inner)?;
                 match (v, ty) {
                     (
                         ConstValue::Int(n),
@@ -462,14 +596,14 @@ impl ConstEvaluator {
                             "static_assert requires at least 1 boolean argument".into(),
                         ));
                     }
-                    let cond = self.eval_expr(&args[0])?;
+                    let cond = self.eval(&args[0])?;
                     let passed = cond.as_bool().ok_or_else(|| ConstEvalError::TypeMismatch {
                         expected: "bool",
                         found: cond.type_name().to_string(),
                     })?;
                     if !passed {
                         let msg = if args.len() > 1 {
-                            match self.eval_expr(&args[1])? {
+                            match self.eval(&args[1])? {
                                 ConstValue::Str(s) => s,
                                 other => format!("static assertion failed: {:?}", other),
                             }
@@ -483,11 +617,13 @@ impl ConstEvaluator {
 
                 if self.call_depth >= 256 {
                     return Err(ConstEvalError::Custom(
-                        "CTFE recursion depth limit exceeded (256)".into(),
+                        "calls nested more than 256 deep (recursion that does not end?)".into(),
                     ));
                 }
 
-                let func = self.functions.get(&callee.name).cloned().ok_or_else(|| {
+                let functions = Arc::clone(&self.functions);
+                let resolved = self.resolve_global(&callee.name, |c| functions.contains_key(c));
+                let func = functions.get(&resolved).ok_or_else(|| {
                     ConstEvalError::UndefinedIdentifier(format!("const function '{}'", callee.name))
                 })?;
 
@@ -509,40 +645,66 @@ impl ConstEvaluator {
 
                 let mut arg_vals = Vec::with_capacity(args.len());
                 for arg in args {
-                    arg_vals.push(self.eval_expr(arg)?);
+                    arg_vals.push(self.eval(arg)?);
                 }
 
-                let mut call_eval = self.clone();
-                call_eval.call_depth += 1;
+                // The callee sees the constants and its parameters, not the
+                // caller's locals.
+                let mut call_eval = ConstEvaluator {
+                    scopes: vec![self.scopes[0].clone(), HashMap::new()],
+                    functions: Arc::clone(&self.functions),
+                    brought: Arc::clone(&self.brought),
+                    call_depth: self.call_depth + 1,
+                };
                 for (param, val) in func.params.iter().zip(arg_vals) {
                     call_eval.bind(param.name.name.clone(), val);
                 }
 
-                call_eval.eval_block(&func.body)
+                match call_eval.exec_block(&func.body) {
+                    Err(ConstEvalError::Return(value)) => Ok(value),
+                    other => other,
+                }
             }
-            other => Err(ConstEvalError::NonConstExpr(format!(
-                "{:?}",
-                std::mem::discriminant(other)
-            ))),
+            other => Err(ConstEvalError::NonConstExpr(describe(other).to_owned())),
         }
     }
 
-    /// Evaluates a block in a scoped sub-environment.
+    /// Evaluates a block as a function body, in a scope of its own: a
+    /// `return` gives its value.
     pub fn eval_block(&self, block: &AstBlock) -> Result<ConstValue, ConstEvalError> {
         let mut scoped_eval = self.clone();
+        scoped_eval.scopes.push(HashMap::new());
         scoped_eval.eval_block_mut(block)
     }
 
-    /// Evaluates a block mutating the current environment.
+    /// Evaluates a block as a function body in the current scope, so its
+    /// bindings remain afterwards: a `return` gives its value.
     pub fn eval_block_mut(&mut self, block: &AstBlock) -> Result<ConstValue, ConstEvalError> {
+        match self.exec_block(block) {
+            Err(ConstEvalError::Return(value)) => Ok(value),
+            other => other,
+        }
+    }
+
+    /// Runs `block` in a new innermost scope, which ends with it.
+    fn eval_scoped(&mut self, block: &AstBlock) -> Result<ConstValue, ConstEvalError> {
+        self.scopes.push(HashMap::new());
+        let result = self.exec_block(block);
+        self.scopes.pop();
+        result
+    }
+
+    /// Runs `block`'s statements and tail in the current scope. A `return`
+    /// unwinds as `ConstEvalError::Return` to the call that catches it.
+    fn exec_block(&mut self, block: &AstBlock) -> Result<ConstValue, ConstEvalError> {
         for stmt in &block.stmts {
             match stmt {
                 AstStmt::Let { name, init, .. } => {
-                    let val = self.eval_expr(init)?;
+                    let val = self.eval(init)?;
                     self.bind(name.name.clone(), val);
                 }
                 AstStmt::LetTuple { names, init, .. } => {
-                    let val = self.eval_expr(init)?;
+                    let val = self.eval(init)?;
                     if let ConstValue::Tuple(elements) = val {
                         if elements.len() != names.len() {
                             return Err(ConstEvalError::Custom(format!(
@@ -564,7 +726,7 @@ impl ConstEvaluator {
                 AstStmt::Assign {
                     target, value, op, ..
                 } => {
-                    let new_val = self.eval_expr(value)?;
+                    let new_val = self.eval(value)?;
                     if let AstExpr::Ident(ident) = target.as_ref() {
                         let final_val = if let Some(bin_op) = op {
                             let curr = self.get(&ident.name).cloned().ok_or_else(|| {
@@ -594,30 +756,38 @@ impl ConstEvaluator {
                                 })?),
                                 _ => {
                                     return Err(ConstEvalError::NonConstExpr(
-                                        "unsupported assignment op in CTFE".into(),
+                                        "this compound assignment".into(),
                                     ))
                                 }
                             }
                         } else {
                             new_val
                         };
-                        self.bind(ident.name.clone(), final_val);
+                        self.assign(&ident.name, final_val)?;
                     } else {
                         return Err(ConstEvalError::NonConstExpr(
-                            "non-identifier assignment target in CTFE".into(),
+                            "an assignment to a field or element".into(),
                         ));
                     }
                 }
                 AstStmt::While { cond, body, .. } => {
                     let mut iterations = 0;
-                    while self.eval_expr(cond)?.as_bool().unwrap_or(false) {
+                    loop {
+                        let c = self.eval(cond)?;
+                        let go = c.as_bool().ok_or_else(|| ConstEvalError::TypeMismatch {
+                            expected: "bool",
+                            found: c.type_name().to_string(),
+                        })?;
+                        if !go {
+                            break;
+                        }
                         iterations += 1;
                         if iterations > 100_000 {
                             return Err(ConstEvalError::Custom(
-                                "CTFE loop limit exceeded (100,000 iterations)".into(),
+                                "a loop ran more than 100,000 times".into(),
                             ));
                         }
-                        self.eval_block_mut(body)?;
+                        self.eval_scoped(body)?;
                     }
                 }
                 AstStmt::ForRange {
@@ -629,60 +799,85 @@ impl ConstEvaluator {
                     body,
                     ..
                 } => {
-                    let s = self.eval_expr(start)?.as_int().ok_or_else(|| {
-                        ConstEvalError::TypeMismatch {
-                            expected: "i64",
-                            found: "non-int".into(),
-                        }
-                    })?;
-                    let e = self.eval_expr(end)?.as_int().ok_or_else(|| {
-                        ConstEvalError::TypeMismatch {
-                            expected: "i64",
-                            found: "non-int".into(),
-                        }
-                    })?;
+                    let s =
+                        self.eval(start)?
+                            .as_int()
+                            .ok_or_else(|| ConstEvalError::TypeMismatch {
+                                expected: "i64",
+                                found: "non-int".into(),
+                            })?;
+                    let e =
+                        self.eval(end)?
+                            .as_int()
+                            .ok_or_else(|| ConstEvalError::TypeMismatch {
+                                expected: "i64",
+                                found: "non-int".into(),
+                            })?;
                     let st = if let Some(step_expr) = step {
-                        self.eval_expr(step_expr)?.as_int().unwrap_or(1)
+                        self.eval(step_expr)?.as_int().unwrap_or(1)
                     } else {
                         1
                     };
-                    let mut curr = s;
-                    let mut iterations = 0;
-                    while if *inclusive { curr <= e } else { curr < e } {
-                        iterations += 1;
-                        if iterations > 100_000 {
-                            return Err(ConstEvalError::Custom(
-                                "CTFE loop limit exceeded (100,000 iterations)".into(),
-                            ));
-                        }
-                        self.bind(var.name.clone(), ConstValue::Int(curr));
-                        self.eval_block_mut(body)?;
-                        curr += st;
-                    }
+                    // The loop variable lives in a scope of the loop's own.
+                    self.scopes.push(HashMap::new());
+                    let looped = self.run_range(&var.name, s, e, *inclusive, st, body);
+                    self.scopes.pop();
+                    looped?;
                 }
                 AstStmt::Return { value, .. } => {
-                    if let Some(val_expr) = value {
-                        return self.eval_expr(val_expr);
-                    } else {
-                        return Ok(ConstValue::Tuple(vec![]));
-                    }
+                    let value = match value {
+                        Some(val_expr) => self.eval(val_expr)?,
+                        None => ConstValue::Tuple(vec![]),
+                    };
+                    return Err(ConstEvalError::Return(value));
                 }
                 AstStmt::Expr(expr) => {
-                    let _ = self.eval_expr(expr)?;
+                    let _ = self.eval(expr)?;
                 }
-                _ => {
-                    return Err(ConstEvalError::NonConstExpr(
-                        "statement cannot be evaluated in CTFE".into(),
-                    ))
+                AstStmt::Break { .. } => {
+                    return Err(ConstEvalError::NonConstExpr("a `break`".into()))
                 }
+                AstStmt::Continue { .. } => {
+                    return Err(ConstEvalError::NonConstExpr("a `continue`".into()))
+                }
+                _ => return Err(ConstEvalError::NonConstExpr("this statement".into())),
             }
         }
 
         if let Some(tail) = &block.tail {
-            self.eval_expr(tail)
+            self.eval(tail)
         } else {
             Ok(ConstValue::Tuple(vec![]))
         }
+    }
+
+    /// `for var in start..end` (or `..=`), in the loop's scope.
+    fn run_range(
+        &mut self,
+        var: &str,
+        start: i64,
+        end: i64,
+        inclusive: bool,
+        step: i64,
+        body: &AstBlock,
+    ) -> Result<(), ConstEvalError> {
+        let mut curr = start;
+        let mut iterations = 0;
+        while if inclusive { curr <= end } else { curr < end } {
+            iterations += 1;
+            if iterations > 100_000 {
+                return Err(ConstEvalError::Custom(
+                    "a loop ran more than 100,000 times".into(),
+                ));
+            }
+            self.bind(var.to_owned(), ConstValue::Int(curr));
+            self.eval_scoped(body)?;
+            match curr.checked_add(step) {
+                Some(next) => curr = next,
+                None => break,
+            }
+        }
+        Ok(())
     }
 
     /// Evaluates an expression as an integer length for arrays (`[T; N]`).
@@ -900,6 +1095,23 @@ fn simplify_block(block: &mut AstBlock, evaluator: &ConstEvaluator) {
         if let AstStmt::Let { ty: Some(ty), .. } = stmt {
             simplify_type(ty, evaluator);
         }
+    }
+}
+
+/// What an expression the evaluator does not compute is, for its error.
+fn describe(expr: &AstExpr) -> &'static str {
+    match expr {
+        AstExpr::MethodCall { .. } => "a method call",
+        AstExpr::FieldAccess { .. } => "a field access",
+        AstExpr::StructLit { .. } => "a record literal",
+        AstExpr::Lambda { .. } => "a closure",
+        AstExpr::When { .. } => "a `when`",
+        AstExpr::MapLiteral { .. } => "a map literal",
+        AstExpr::MacroCall { .. } => "a macro call",
+        AstExpr::Await { .. } => "an `await`",
+        AstExpr::Try { .. } | AstExpr::TryCatch { .. } => "error handling",
+        AstExpr::Handle { .. } | AstExpr::Mask { .. } => "an effect handler",
+        _ => "this kind of expression",
     }
 }
 
@@ -1145,5 +1357,100 @@ mod tests {
         };
 
         assert_eq!(eval.eval_block(&block).unwrap(), ConstValue::Int(15));
+    }
+
+    /// Evaluates `expr` against the constants and functions of `items`.
+    fn eval_in(items: &str, expr: &str) -> Result<ConstValue, ConstEvalError> {
+        use crate::parser::{Lexer, Parser};
+        let source = format!("{items}\nconst __PROBE: i64 = {expr}\n");
+        let tokens = Lexer::new(&source).tokenize().expect("lexes");
+        let module = Parser::new(&tokens).parse_module().expect("parses");
+        let probe = module
+            .consts
+            .iter()
+            .find(|c| c.name.name == "__PROBE")
+            .expect("probe constant");
+        ConstEvaluator::with_module(&module).eval_expr(&probe.value)
+    }
+
+    /// The evaluator must compute what the program computes: `static_assert`
+    /// reports its answer (#145).
+    #[test]
+    fn test_ctfe_agrees_with_the_program() {
+        // A `return` inside an `if` leaves the function. It used to leave
+        // only the `if`, so `fact` recursed until the depth limit.
+        let fact = "const def fact(n: i64) -> i64 {\n\
+                    if n <= 1 { return 1 }\n\
+                    return n * fact(n - 1)\n}";
+        assert_eq!(eval_in(fact, "fact(5)"), Ok(ConstValue::Int(120)));
+
+        // An assignment inside an `if` reaches the variable outside it. It
+        // used to update a copy, so `f(5)` was 0.
+        let assign = "const def f(n: i64) -> i64 {\n\
+                      var r = 0\n\
+                      if n > 0 { r = 1 }\n\
+                      return r\n}";
+        assert_eq!(eval_in(assign, "f(5)"), Ok(ConstValue::Int(1)));
+
+        // A block's `val` ends with the block and does not replace the
+        // outer one it shadows.
+        let shadow = "const def g() -> i64 {\n\
+                      val x = 1\n\
+                      if true { val x = 2 }\n\
+                      return x\n}";
+        assert_eq!(eval_in(shadow, "g()"), Ok(ConstValue::Int(1)));
+
+        // A `return` inside a loop leaves the function.
+        let first = "const def first_square_over(n: i64) -> i64 {\n\
+                     for i in 0..100 {\n\
+                     if i * i > n { return i }\n\
+                     }\n\
+                     return -1\n}";
+        assert_eq!(
+            eval_in(first, "first_square_over(50)"),
+            Ok(ConstValue::Int(8))
+        );
+
+        // A loop accumulating through a nested `if`.
+        let evens = "const def evens(n: i64) -> i64 {\n\
+                     var c = 0\n\
+                     var i = 0\n\
+                     while i < n {\n\
+                     if i % 2 == 0 { c += 1 }\n\
+                     i += 1\n\
+                     }\n\
+                     return c\n}";
+        assert_eq!(eval_in(evens, "evens(10)"), Ok(ConstValue::Int(5)));
+
+        // A callee sees the constants and its parameters, not its caller's
+        // locals.
+        let scope = "const K: i64 = 3\n\
+                     const def inner() -> i64 { return y + K }\n\
+                     const def outer() -> i64 {\n\
+                     val y = 10\n\
+                     return inner()\n}";
+        assert!(matches!(
+            eval_in(scope, "outer()"),
+            Err(ConstEvalError::UndefinedIdentifier(name)) if name == "y"
+        ));
+
+        // A constant that uses one declared after it.
+        assert_eq!(
+            eval_in("const A: i64 = B * 2\nconst B: i64 = 21", "A"),
+            Ok(ConstValue::Int(42))
+        );
+
+        // Negating the most negative integer overflows, as it does when the
+        // program runs, rather than panicking the compiler.
+        assert!(matches!(
+            eval_in("const M: i64 = -9223372036854775807 - 1", "-M"),
+            Err(ConstEvalError::Overflow(_))
+        ));
+
+        // A function that is not `const def` is named as such.
+        assert!(matches!(
+            eval_in("def plain() -> i64 { return 1 }", "plain()"),
+            Err(ConstEvalError::NonConstExpr(why)) if why.contains("plain")
+        ));
     }
 }

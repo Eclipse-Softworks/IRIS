@@ -1,9 +1,7 @@
-//! Basic package manager for IRIS.
+//! `iris install <url>`: a package from a Git URL, without an `iris.toml`.
 //!
-//! Supports `iris install` (install deps from `iris.toml`) and
-//! `iris install <url>` (install a package from a Git URL).
-//!
-//! Packages live in `iris_packages/<name>/` next to the project.
+//! Packages live in `iris_packages/<name>/` next to the project. Without a
+//! URL, `iris install` is `iris pkg install`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -47,7 +45,8 @@ pub fn install_from_url(url: &str) -> Result<Package, String> {
     } else {
         eprintln!("  {} — cloning {} ...", name, url);
         let status = Command::new("git")
-            .args(["clone", "--depth", "1", url, target.to_str().unwrap_or("")])
+            .args(["clone", "--depth", "1", "--", url])
+            .arg(&target)
             .status()
             .map_err(|e| format!("git clone failed: {}", e))?;
         if !status.success() {
@@ -58,82 +57,6 @@ pub fn install_from_url(url: &str) -> Result<Package, String> {
     let pkg = read_manifest(&target)?;
     eprintln!("  installed {} v{}", pkg.name, pkg.version);
     Ok(pkg)
-}
-
-/// Install all dependencies listed in `iris.toml` in the current directory.
-pub fn install_all() -> Result<Vec<Package>, String> {
-    let cwd = std::env::current_dir().map_err(|e| format!("cannot read cwd: {}", e))?;
-    let manifest_path = cwd.join("iris.toml");
-
-    if !manifest_path.exists() {
-        return Err("no iris.toml found in current directory".into());
-    }
-
-    let text =
-        fs::read_to_string(&manifest_path).map_err(|e| format!("cannot read iris.toml: {}", e))?;
-    let deps = parse_dependencies(&text)?;
-
-    if deps.is_empty() {
-        eprintln!("no dependencies to install");
-        return Ok(vec![]);
-    }
-
-    let pkgs_dir = packages_dir()?;
-    fs::create_dir_all(&pkgs_dir).map_err(|e| format!("cannot create {}: {}", PACKAGES_DIR, e))?;
-
-    let mut installed = Vec::new();
-    for (dep_name, dep_url) in &deps {
-        let target = pkgs_dir.join(dep_name);
-
-        if target.join(".git").exists() {
-            eprintln!("  {} — updating ...", dep_name);
-            let status = Command::new("git")
-                .args(["pull", "--ff-only"])
-                .current_dir(&target)
-                .status()
-                .map_err(|e| format!("git pull failed: {}", e))?;
-            if !status.success() {
-                return Err(format!("git pull failed for '{}'", dep_name));
-            }
-        } else {
-            eprintln!("  {} — cloning {} ...", dep_name, dep_url);
-            let status = Command::new("git")
-                .args([
-                    "clone",
-                    "--depth",
-                    "1",
-                    dep_url,
-                    target.to_str().unwrap_or(""),
-                ])
-                .status()
-                .map_err(|e| format!("git clone failed: {}", e))?;
-            if !status.success() {
-                return Err(format!("git clone failed for '{}'", dep_name));
-            }
-        }
-
-        match read_manifest(&target) {
-            Ok(pkg) => {
-                eprintln!("  installed {} v{}", pkg.name, pkg.version);
-                installed.push(pkg);
-            }
-            Err(_) => {
-                eprintln!(
-                    "  warning: no valid iris.toml in '{}', using directory name",
-                    dep_name
-                );
-                installed.push(Package {
-                    name: dep_name.clone(),
-                    version: "0.0.0".into(),
-                    description: String::new(),
-                    path: target,
-                });
-            }
-        }
-    }
-
-    eprintln!("installed {} package(s)", installed.len());
-    Ok(installed)
 }
 
 /// List all installed packages in `iris_packages/`.
@@ -232,34 +155,6 @@ fn parse_manifest(text: &str, pkg_dir: &Path) -> Result<Package, String> {
     })
 }
 
-/// Parse the `[dependencies]` section of an `iris.toml`, returning name → url pairs.
-fn parse_dependencies(text: &str) -> Result<Vec<(String, String)>, String> {
-    let mut deps = Vec::new();
-    let mut in_deps_section = false;
-
-    for line in text.lines() {
-        let trimmed = line.trim();
-
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let section = &trimmed[1..trimmed.len() - 1].trim();
-            in_deps_section = *section == "dependencies";
-            continue;
-        }
-
-        if in_deps_section {
-            if let Some((key, value)) = parse_key_value(trimmed) {
-                deps.push((key, value));
-            }
-        }
-    }
-
-    Ok(deps)
-}
-
 /// Parse `key = "value"` from a line. Returns `(key, value)`.
 fn parse_key_value(line: &str) -> Option<(String, String)> {
     let eq_pos = line.find('=')?;
@@ -334,8 +229,7 @@ pub fn resolve_package_path(base: &Path, name: &str) -> Option<PathBuf> {
 /// Run the `iris install` command.
 pub fn run_install(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
-        // `iris install` — install all deps from iris.toml
-        install_all()?;
+        crate::pkg::cmd_install(false)?;
     } else {
         // `iris install <url>` — install from URL
         let url = &args[0];

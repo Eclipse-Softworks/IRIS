@@ -1,0 +1,17 @@
+// expect: E0406 at 11:5
+// message: program panicked: the sensor is silent
+// then: no reading in 5 s
+// output: before
+//
+// A message with a line break kept only its first line natively, and lost the
+// position with the rest (known-issues #310).
+
+def stop(why: str) {
+    println("before")
+    panic("the sensor is silent\n  " + why)
+}
+
+def main() -> i64 {
+    stop("no reading in 5 s")
+    0
+}

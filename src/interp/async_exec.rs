@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{InterpError, IrValue, SharedChannel};
+use super::{threads, InterpError, IrValue, SharedChannel};
 
 /// What completes a leaf task.
 #[derive(Debug)]
@@ -62,6 +62,10 @@ pub struct TaskState {
     pub scheduled: bool,
     pub cancelled: bool,
     pub leaf: Leaf,
+    /// While it is not running: the handlers in force where it was created,
+    /// and those it has installed. `None` when there are none: it then runs
+    /// with those of whoever runs it.
+    pub handlers: super::Handlers,
 }
 
 // Shallow on purpose: tasks reference each other in cycles (a task's frame
@@ -106,12 +110,23 @@ fn new_task(poll_fn: Option<String>, leaf: Leaf) -> TaskRef {
         scheduled: false,
         cancelled: false,
         leaf,
+        handlers: None,
     }))
+}
+
+pub fn take_handlers(task: &TaskRef) -> super::Handlers {
+    lock(task).handlers.take()
+}
+
+pub fn keep_handlers(task: &TaskRef, handlers: super::Handlers) {
+    lock(task).handlers = handlers;
 }
 
 /// A task that runs `poll_fn` when scheduled.
 pub fn task_new(poll_fn: &str) -> TaskRef {
-    new_task(Some(poll_fn.to_owned()), Leaf::None)
+    let task = new_task(Some(poll_fn.to_owned()), Leaf::None);
+    keep_handlers(&task, super::HANDLERS.with_borrow(Clone::clone));
+    task
 }
 
 pub fn frame_set(task: &TaskRef, slot: i64, value: IrValue) -> Result<(), InterpError> {
@@ -362,6 +377,79 @@ mod socket_poll {
         fn poll(fds: *mut PollFd, count: Count, timeout_ms: i32) -> i32;
     }
 
+    #[cfg(any(windows, unix))]
+    mod wake_pair {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::{Mutex, OnceLock};
+
+        struct Pair {
+            rd: TcpStream,
+            wr: Mutex<TcpStream>,
+            fd: i64,
+        }
+
+        static PAIR: OnceLock<Option<Pair>> = OnceLock::new();
+
+        fn init_pair() -> Option<&'static Pair> {
+            PAIR.get_or_init(|| {
+                let ln = TcpListener::bind("127.0.0.1:0").ok()?;
+                let addr = ln.local_addr().ok()?;
+                let wr = TcpStream::connect(addr).ok()?;
+                let (rd, _) = ln.accept().ok()?;
+                rd.set_nonblocking(true).ok()?;
+                wr.set_nonblocking(true).ok()?;
+                let _ = wr.set_nodelay(true);
+                let _ = rd.set_nodelay(true);
+                #[cfg(windows)]
+                let fd = {
+                    use std::os::windows::io::AsRawSocket;
+                    rd.as_raw_socket() as i64
+                };
+                #[cfg(unix)]
+                let fd = {
+                    use std::os::unix::io::AsRawFd;
+                    rd.as_raw_fd() as i64
+                };
+                Some(Pair {
+                    rd,
+                    wr: Mutex::new(wr),
+                    fd,
+                })
+            })
+            .as_ref()
+        }
+
+        pub fn fd() -> Option<i64> {
+            init_pair().map(|p| p.fd)
+        }
+
+        pub fn signal() {
+            if let Some(p) = PAIR.get().and_then(|o| o.as_ref()) {
+                if let Ok(mut w) = p.wr.try_lock() {
+                    let _ = w.write(b"w");
+                }
+            }
+        }
+
+        pub fn drain() {
+            if let Some(p) = PAIR.get().and_then(|o| o.as_ref()) {
+                let mut buf = [0u8; 64];
+                loop {
+                    match (&p.rd).read(&mut buf) {
+                        Ok(n) if n > 0 => continue,
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn signal_wakeup() {
+        #[cfg(any(windows, unix))]
+        wake_pair::signal();
+    }
+
     /// Which `(socket, writable)` interests are ready, waiting up to `timeout`.
     /// Hang-ups and errors count as ready; so does everything when the poll
     /// itself fails, so the I/O that follows reports it.
@@ -370,6 +458,11 @@ mod socket_poll {
         if interests.is_empty() {
             return Vec::new();
         }
+        let wake_fd = if timeout.is_zero() {
+            None
+        } else {
+            wake_pair::fd()
+        };
         let mut fds: Vec<PollFd> = interests
             .iter()
             .map(|&(s, writable)| PollFd {
@@ -378,13 +471,26 @@ mod socket_poll {
                 revents: 0,
             })
             .collect();
+        if let Some(wfd) = wake_fd {
+            fds.push(PollFd {
+                fd: wfd as _,
+                events: READ,
+                revents: 0,
+            });
+        }
         let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
         // SAFETY: `fds` is a live, correctly laid out array of `len` entries.
         #[cfg(windows)]
         let got = unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, timeout_ms) };
         #[cfg(unix)]
         let got = unsafe { poll(fds.as_mut_ptr(), fds.len() as Count, timeout_ms) };
-        fds.iter().map(|fd| got < 0 || fd.revents != 0).collect()
+        if wake_fd.is_some() && got > 0 && fds.last().is_some_and(|w| w.revents != 0) {
+            wake_pair::drain();
+        }
+        fds[..interests.len()]
+            .iter()
+            .map(|fd| got < 0 || fd.revents != 0)
+            .collect()
     }
 
     #[cfg(not(any(windows, unix)))]
@@ -408,6 +514,7 @@ static WAKE: Condvar = Condvar::new();
 /// Called after every channel send.
 pub fn notify_channel_activity() {
     WAKE_EPOCH.fetch_add(1, Ordering::SeqCst);
+    socket_poll::signal_wakeup();
     if IDLE_WAITERS.load(Ordering::SeqCst) > 0 {
         let _guard = WAKE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         WAKE.notify_all();
@@ -421,7 +528,7 @@ pub fn wake_epoch() -> u64 {
 /// Sleep for up to `wait`, or until a channel send after `epoch` was read.
 /// With `async_readable` sockets pending, wait on those instead.
 pub fn idle_wait(epoch: u64, wait: Duration) {
-    if wait.is_zero() {
+    if wait.is_zero() || WAKE_EPOCH.load(Ordering::SeqCst) != epoch {
         return;
     }
     let interests: Vec<(i64, bool)> = EXECUTOR.with(|e| {
@@ -609,7 +716,10 @@ pub fn block_on(
         let epoch = wake_epoch();
         match step(&mut poll)? {
             Step::Progress => {}
-            Step::Idle(wait) => idle_wait(epoch, wait),
+            Step::Idle(wait) => {
+                threads::go_on()?;
+                idle_wait(epoch, wait.min(threads::LOOK));
+            }
             Step::Empty => {
                 return Err(InterpError::Panic {
                     msg: "await can never complete: no task is ready, sleeping or \

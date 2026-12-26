@@ -17,10 +17,21 @@ def check_raw_draw_protocol() -> i64 {
     val m = ui_native_metrics(lib)
     assert(m.width == 320.0 && m.height == 240.0 && m.is_open)
 
-    // Even when clamped to the minimum 4x4, RGBA needs 64 bytes.
-    val grid = out_new(63)
-    assert(ui_native_camera_sample_grid(lib, -1, 1, 1, true, grid) == -2)
-    val _freed_grid = out_free(grid)
+    // A 4x4 RGBA grid needs 64 bytes. Reject a smaller buffer before
+    // looking up a camera or writing any pixels.
+    val small = out_new(16)
+    assert(ui_native_camera_sample_grid(lib, -1, 4, 4, false, small) == -2)
+    assert(ui_native_camera_set_sim_target(lib, -1, 0, false, 0, 0.0, 0.0, 0.0) < 0)
+    assert(ui_native_set_cursor_window(lib, 1, UiCursor.Hand) == 0)
+    assert(ui_native_set_maximized(lib, false) == 0)
+    assert(ui_native_set_fullscreen(lib, false) == 0)
+    assert(ui_native_set_icon_rgba(lib, 4, 4, small, 16) < 0)
+    assert(ui_native_set_icon_rgba(lib, 2, 2, small, 16) == 0)
+    assert(ui_native_set_maximized(lib, true) == 0)
+    assert(ui_native_set_maximized(lib, false) == 0)
+    assert(ui_native_set_fullscreen(lib, true) == 0)
+    assert(ui_native_set_fullscreen(lib, false) == 0)
+    val _release_small = out_free(small)
 
     val tm = ui_native_measure_text(lib, "AIS Sentinel Telemetry", 16.0, 280.0, 1)
     assert(tm.width > 30.0 && tm.height > 10.0 && tm.lines >= 1)
@@ -103,13 +114,13 @@ def check_raw_draw_protocol() -> i64 {
     0
 }
 
-def build_host_dashboard(state: UiState, tree: UiTree) -> i64 {
-    val ttl = ui_heading(tree, "h1", "Maritime Sentinel", UiTone.Accent)
-    val bdg = ui_badge(tree, "b1", "HEADLESS", UiTone.Success)
-    val btn = ui_button(tree, "step_btn", "Step", "step_sim")
-    val row = ui_row(tree, "top", UiStyle { gap: 10.0 }, list(ttl, bdg, btn))
+def build_host_dashboard(state: &UiState, tree: UiTree) -> i64 {
+    val ttl = ui_heading(&mut tree, "h1", "Maritime Sentinel", UiTone.Accent)
+    val bdg = ui_badge(&mut tree, "b1", "HEADLESS", UiTone.Success)
+    val btn = ui_button(&mut tree, "step_btn", "Step", "step_sim")
+    val row = ui_row(&mut tree, "top", UiStyle { gap: 10.0 }, list(ttl, bdg, btn))
     val rad = ui_radar_scope(
-        tree,
+        &mut tree,
         "rad",
         RadarSpec {
             title: "GOF SECTOR",
@@ -130,7 +141,7 @@ def build_host_dashboard(state: UiState, tree: UiTree) -> i64 {
         UiStyle { flex: 1.0 },
     )
     val lch = ui_line_chart(
-        tree,
+        &mut tree,
         "cpa",
         ChartSeries {
             label: "CPA (nm)",
@@ -142,7 +153,7 @@ def build_host_dashboard(state: UiState, tree: UiTree) -> i64 {
         UiStyle { flex: 1.0 },
     )
     val grid = ui_tensor_from_grid(
-        tree,
+        &mut tree,
         "grid",
         TensorSpec {
             width: 2,
@@ -154,8 +165,8 @@ def build_host_dashboard(state: UiState, tree: UiTree) -> i64 {
         },
         UiStyle { min_h: 90.0 },
     )
-    val body = ui_row(tree, "mid", UiStyle { gap: 10.0, flex: 1.0 }, list(rad, lch))
-    return ui_col(tree, "root", UiStyle { padding: 12.0, gap: 10.0 }, list(row, body, grid))
+    val body = ui_row(&mut tree, "mid", UiStyle { gap: 10.0, flex: 1.0 }, list(rad, lch))
+    return ui_col(&mut tree, "root", UiStyle { padding: 12.0, gap: 10.0 }, list(row, body, grid))
 }
 
 def check_pump_and_run_loop() -> i64 {
@@ -168,7 +179,7 @@ def check_pump_and_run_loop() -> i64 {
     }
 
     var tree = ui_new()
-    val root = build_host_dashboard(ui_state_new(), tree)
+    val root = build_host_dashboard(ui_state_new(), &mut tree)
     tree = ui_layout(ui_set_root(tree, root), 640.0, 480.0)
     val btn_idx = when ui_find_node_key(tree, "step_btn") {
         some(i) => i,
@@ -204,7 +215,7 @@ def check_pump_and_run_loop() -> i64 {
     val _cl = ui_close_native_host(lib)
 
     val snap_tree = ui_new()
-    val snap_root = build_host_dashboard(ui_state_new(), snap_tree)
+    val snap_root = build_host_dashboard(ui_state_new(), &mut snap_tree)
     val snap = ui_render_headless(
         ui_set_root(snap_tree, snap_root),
         ui_state_new(),
@@ -393,27 +404,27 @@ def check_mature_host_opcodes_and_controls() -> i64 {
     return 0
 }
 
-def render_app_smoke(st: UiState, tree: UiTree) -> i64 effect alloc {
+def render_app_smoke(st: &UiState, tree: UiTree) -> i64 effect alloc {
     val body = ui_grid(
-        tree,
+        &mut tree,
         "g",
         2,
         12.0,
         list(
             ui_stat_card(
-                tree,
+                &mut tree,
                 "s1",
                 StatSpec { title: "Render", value: "60 FPS", delta: "+2%", icon: UiIcon.Rocket },
             ),
-            ui_progress_ring(tree, "pr", "78%", 0.78, 1.0, UiTone.Accent),
+            ui_progress_ring(&mut tree, "pr", "78%", 0.78, 1.0, UiTone.Accent),
         ),
     )
     val chart = ui_bar_chart(
-        tree,
+        &mut tree,
         "bc",
         BarChartSpec { title: "Load", labels: list("A", "B", "C"), values: list(40.0, 85.0, 65.0) },
     )
-    return ui_col(tree, "root", UiStyle { padding: 16.0, gap: 12.0 }, list(body, chart))
+    return ui_col(&mut tree, "root", UiStyle { padding: 16.0, gap: 12.0 }, list(body, chart))
 }
 
 def check_mature_ui_app_runner() -> i64 {
@@ -443,6 +454,12 @@ def check_frame_pool_multiframe_draw_buf_reuse() -> i64 {
             return 1
         },
     }
+    // Keep the layout outside the pool and exercise the same runs after every teardown.
+    val fraction = ui_typeset(
+        r"\frac{1}{2}",
+        UiTextFormat.Latex,
+        UiStyle { font_size: 36.0, fg: rgb(255, 40, 40), align: UiAlign.Center },
+    )
     var st = ui_state_new()
     var buf = draw_buf_new(16384)
     var clicked = false
@@ -451,13 +468,18 @@ def check_frame_pool_multiframe_draw_buf_reuse() -> i64 {
         val pool = ui_frame_pool_begin()
         val ticked = ui_state_tick(st, to_f64(i) * 0.016)
         val raw = ui_with_theme(obsidian_theme())
-        val btn = ui_button_tone(raw, "stress_btn", "Pulse", "pulse_act", UiTone.Accent)
-        val inner = render_app_smoke(ticked, raw)
-        val root = ui_col(raw, "wrap", UiStyle { gap: 10.0 }, list(btn, inner))
-        val laid_out = ui_layout_with_state(ui_set_root(raw, root), ticked, 640.0, 480.0)
+        val btn = ui_button_tone(&mut raw, "stress_btn", "Pulse", "pulse_act", UiTone.Accent)
+        val inner = render_app_smoke(ticked, &mut raw)
+        val math = ui_formatted_label(&mut raw, "fraction", &mut fraction)
+        val root = ui_col(&mut raw, "wrap", UiStyle { gap: 10.0 }, list(btn, math, inner))
+        val laid_out = ui_layout_with_state(ui_set_root(raw, root), ticked.clone(), 640.0, 480.0)
         buf = ui_paint(laid_out, ticked, buf)
         assert(draw_buf_cmd_count(buf) > 0)
-        val _sub = ui_native_submit(lib, buf)
+        assert(ui_native_submit(lib, buf) == 0)
+        val area = ui_text_bounds(list_get(laid_out.nodes, math), fraction)
+        // Equal-sized numerator and denominator put the bar on the middle row.
+        val px = ui_native_sample_pixel(lib, 320, (area.y + area.h * 0.5) to i64)
+        assert(px.r > 190 && px.g < 80, "fraction bar missing in frame " + to_str(i))
         if i == 1 {
             val found = ui_find_node_key(laid_out, "stress_btn")
             assert(is_some(found))
@@ -495,7 +517,49 @@ def check_frame_pool_multiframe_draw_buf_reuse() -> i64 {
     return 0
 }
 
+// A non-empty path can still fail SVG parsing. Check for actual ink in every tile.
+def tile_has_ink(lib: NativeUiLib, index: i64) -> bool {
+    val x0 = (index % 16) * 24
+    val y0 = (index / 16) * 24
+    for y in 2..22 by 2 {
+        for x in 2..22 by 2 {
+            if ui_native_sample_pixel(lib, x0 + x, y0 + y).r > 20 {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+def check_catalog_raster() -> i64 {
+    val names = ui_icon_names()
+    val height = ((list_len(names) + 15) / 16) * 24
+    val opened = ui_open_native_host(UiHostMode.Headless, "Icons", 384, height, "")
+    val lib = when opened {
+        ok(l) => l,
+        err(msg) => {
+            println(msg)
+            return 1
+        },
+    }
+    var buf = draw_buf_begin(draw_buf_new(4096), rgb(0, 0, 0))
+    for i in 0..list_len(names) {
+        val x = to_f64(i % 16) * 24.0
+        val y = to_f64(i / 16) * 24.0
+        val icon = ui_icon_from_name(list_get(names, i))
+        buf = draw_icon(buf, icon, UiRect { x: x, y: y, w: 24.0, h: 24.0 }, rgb(255, 255, 255))
+    }
+    assert(ui_native_submit(lib, buf) == 0)
+    for i in 0..list_len(names) {
+        assert(tile_has_ink(lib, i), list_get(names, i))
+    }
+    val _fb = draw_buf_free(buf)
+    val _cl = ui_close_native_host(lib)
+    return 0
+}
+
 def main() -> i64 {
+    assert(check_catalog_raster() == 0)
     assert(check_raw_draw_protocol() == 0)
     assert(check_extended_draw_opcodes() == 0)
     assert(check_pump_and_run_loop() == 0)

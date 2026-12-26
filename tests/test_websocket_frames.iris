@@ -1,0 +1,96 @@
+// WebSocket frames (RFC 6455) of every length form, and the opening handshake.
+bring std.net
+bring std.buffer
+
+def payload_of(n: i64) -> ByteBuffer {
+    val data = list()
+    for i in 0..n { push(data, i * 7 % 256) }
+    ByteBuffer { data: data, len: n }
+}
+
+def head_of(frame: &ByteBuffer, n: i64) -> str { byte_buffer_to_hex(byte_buffer_slice(frame, 0, n)) }
+
+def lengths() {
+    val key = [0x37, 0xfa, 0x21, 0x3d]
+    for n in [0, 1, 125, 126, 65535, 65536, 70000] {
+        val payload = payload_of(n)
+        for masked in [false, true] {
+            val frame = ws_encode_frame(true, 2, payload, masked, key)
+            val read = unwrap(ws_decode_frame(frame))
+            assert(read.fin && read.opcode == 2 && read.is_masked == masked)
+            assert(read.payload.len == n && read.payload.data == payload.data, f"{n} bytes, masked: {masked}")
+            // One byte less is not a whole frame.
+            assert(is_err(ws_decode_frame(byte_buffer_slice(frame, 0, frame.len - 1))))
+        }
+    }
+    assert(head_of(ws_encode_frame(true, 2, payload_of(125), false, key), 2) == "827d")
+    assert(head_of(ws_encode_frame(true, 2, payload_of(126), false, key), 4) == "827e007e")
+    assert(head_of(ws_encode_frame(true, 2, payload_of(65535), false, key), 4) == "827effff")
+    assert(head_of(ws_encode_frame(false, 0, payload_of(65536), false, key), 10) == "007f0000000000010000")
+    // The masked "Hello" of the RFC, section 5.7.
+    val hello = ws_encode_frame(true, 1, byte_buffer_from_str("Hello"), true, key)
+    assert(byte_buffer_to_hex(hello) == "818537fa213d7f9f4d5158")
+}
+
+def refused() {
+    for frame in ["", "82", "827e01", "827f00000000", "8285aabb", "820561", "827f7fffffffffffffff61", "827fffffffffffffffff61"] {
+        assert(is_err(ws_decode_frame(byte_buffer_from_hex(frame))), "accepted " + frame)
+    }
+}
+
+def handshake() {
+    // The key and its answer are the RFC's own, section 1.3.
+    val request = "GET /chat HTTP/1.1\r\nHost: h\r\nsec-websocket-KEY:  dGhlIHNhbXBsZSBub25jZQ== \r\n\r\n"
+    val reply = unwrap(ws_server_handshake(request))
+    assert(contains(reply, "\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"), reply)
+    assert(is_err(ws_server_handshake("GET /chat HTTP/1.1\r\nHost: h\r\n\r\n")))
+}
+
+def receive(stream: &TcpStream) -> WebSocketFrame {
+    var seen = byte_buffer_new()
+    loop {
+        if let ok(frame) = ws_decode_frame(seen) { return frame }
+        val more = unwrap(tcp_read_bytes(stream, 5000, 65536))
+        seen = byte_buffer_concat(seen, more)
+    }
+}
+
+// A frame longer than one read, sent masked by a client as the RFC demands.
+def over_a_socket() {
+    var port = 47900
+    var tried = tcp_listen_local_checked(port)
+    while is_err(tried) && port < 47999 {
+        port = port + 1
+        tried = tcp_listen_local_checked(port)
+    }
+    val listener = unwrap(tried)
+    val done = channel()
+    spawn {
+        val client = unwrap(tcp_connect_checked("127.0.0.1", port, 5000, 5000))
+        assert(unwrap(ws_send_binary(client, payload_of(70000), true)) == 70014)
+        assert(unwrap(ws_send_text(client, "café", true)) == 11)
+        send(done, tcp_read_bytes(client, 5000, 10))
+        tcp_close_checked(client)
+    }
+    val server = unwrap(tcp_accept_checked(listener, 5000, 5000))
+    var seen = byte_buffer_new()
+    while seen.len < 70014 + 11 { seen = byte_buffer_concat(seen, unwrap(tcp_read_bytes(server, 5000, 65536))) }
+    val first = unwrap(ws_decode_frame(seen))
+    assert(first.is_masked && first.payload.data == payload_of(70000).data)
+    val second = unwrap(ws_decode_frame(byte_buffer_slice(seen, 70014, seen.len)))
+    assert(second.opcode == 1 && byte_buffer_to_hex(second.payload) == "636166c3a9")
+    // Two frames, two keys.
+    assert(first.mask_key != second.mask_key)
+    assert(unwrap(ws_send_ping(server, byte_buffer_from_str("hi"), false)) == 4)
+    assert(byte_buffer_to_hex(unwrap(recv(done))) == "89026869")
+    tcp_close_checked(server)
+    tcp_close_listener(listener);
+}
+
+def main() -> i64 {
+    lengths()
+    refused()
+    handshake()
+    over_a_socket()
+    0
+}

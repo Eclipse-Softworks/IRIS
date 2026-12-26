@@ -1,0 +1,78 @@
+// The text of a value, as `to_str`, `print`, `format` and f-strings give it,
+// is the same on both backends (known-issues #166). Lists, maps and tuples
+// were `<val:6>`, `<val:7>` and `<val:11>` natively but `list(2 items)`,
+// `map(1 entries)` and `(1, "t")` interpreted; `print` of a list was `[1, 2]`
+// natively, not what `to_str` gave. Inside a container a string is quoted; a
+// map's keys are kept as text, so they are quoted too, in key order.
+// Also: `len` of a map and `str_len`, which read a map as a string natively
+// (6 for two entries) or were undefined (#165).
+
+def check_lists() -> unit {
+    assert(to_str(list(1, 2)) == "[1, 2]")
+    assert(to_str(list("a", "b")) == "[\"a\", \"b\"]")
+    val empty: list<i64> = list()
+    assert(to_str(empty) == "[]")
+    assert(to_str(list(list(1), list(2, 3))) == "[[1], [2, 3]]")
+    assert(to_str(list(true, false)) == "[true, false]")
+    assert(to_str(list(1.5, 0.25)) == "[1.5, 0.25]")
+    val none_f: option<f64> = none()
+    assert(to_str(list(some(1.5), none_f)) == "[some(1.5), none]")
+}
+
+def check_maps() -> unit {
+    val m: map<str, i64> = map()
+    map_set(m, "k", 1)
+    map_set(m, "a b", 22)
+    assert(to_str(m) == "{\"a b\": 22, \"k\": 1}")
+    val numbered: map<i64, str> = map()
+    map_set(numbered, 10, "ten")
+    map_set(numbered, 2, "two")
+    // Number keys are listed by size.
+    assert(to_str(numbered) == "{\"2\": \"two\", \"10\": \"ten\"}")
+    val nested: map<str, list<i64>> = map()
+    map_set(nested, "xs", list(1, 2))
+    assert(to_str(nested) == "{\"xs\": [1, 2]}")
+    assert(len(m) == 2)
+    assert(len(m) == map_len(m))
+}
+
+def check_tuples_and_wrappers() -> unit {
+    assert(to_str((1, "t")) == "(1, \"t\")")
+    assert(to_str((1, "t", 2.5)) == "(1, \"t\", 2.5)")
+    assert(to_str(some("x")) == "some(\"x\")")
+    val bad: result<i64, str> = err("bad")
+    assert(to_str(bad) == "err(\"bad\")")
+    val xs = list(1, 2)
+    val pair = (3, "q")
+    assert(f"in {xs} and {pair}" == "in [1, 2] and (3, \"q\")")
+    assert(format("{} {}", xs, pair) == "[1, 2] (3, \"q\")")
+}
+
+def check_narrow_numbers() -> unit {
+    val a: u8 = 200
+    val b: i8 = -5
+    val c: u32 = 4000000000
+    assert(to_str(a) == "200" && to_str(b) == "-5" && to_str(c) == "4000000000")
+    assert(to_str(list(a)) == "[200]")
+    // `println` of a narrow integer was invalid LLVM natively.
+    println(a)
+    println(b)
+    println(c)
+}
+
+def check_lengths() -> unit {
+    assert(str_len("abcd") == 4)
+    assert(len("abcd") == 4)
+    assert(len(list(1, 2, 3)) == 3)
+}
+
+def main() -> i64 {
+    check_lists()
+    check_maps()
+    check_tuples_and_wrappers()
+    check_narrow_numbers()
+    check_lengths()
+    println(list(1, 2))
+    println("value text ok")
+    return 0
+}

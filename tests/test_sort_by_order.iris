@@ -1,0 +1,141 @@
+// Sorting orders exactly the values that `<` orders: numbers, text, choices
+// whose variants hold nothing, records with an `impl Ord`, and tuples of these.
+
+choice Level { Low, Middle, High }
+
+record Task {
+    name: str,
+    urgency: i64,
+}
+
+impl Ord for Task {
+    def lt(self: Task, other: Task) -> bool {
+        return self.urgency < other.urgency
+    }
+    def le(self: Task, other: Task) -> bool {
+        return self.urgency <= other.urgency
+    }
+    def gt(self: Task, other: Task) -> bool {
+        return self.urgency > other.urgency
+    }
+    def ge(self: Task, other: Task) -> bool {
+        return self.urgency >= other.urgency
+    }
+}
+
+record Point {
+    x: i64,
+    y: i64,
+}
+
+def names(tasks: &list<Task>) -> str {
+    var out = ""
+    for t in tasks {
+        out = out + t.name + " "
+    }
+    return out
+}
+
+def task(name: str, urgency: i64) -> Task {
+    return Task { name: name, urgency: urgency }
+}
+
+def biggest[T](xs: list<T>) -> T {
+    val sorted = list_sorted(xs)
+    return sorted[len(sorted) - 1]
+}
+
+def choices() -> unit {
+    val levels: list<Level> = [Level.High, Level.Low, Level.Middle, Level.Low]
+    val sorted = list_sorted(levels)
+    assert(sorted == [Level.Low, Level.Low, Level.Middle, Level.High])
+    assert(levels[0] == Level.High, "`list_sorted` leaves its list alone")
+    list_sort(levels)
+    assert(levels == sorted)
+    assert(list_max(levels) == Level.High)
+    assert(list_min(levels) == Level.Low)
+}
+
+def records() -> unit {
+    val tasks: list<Task> = [
+        task("write", 2),
+        task("sleep", 0),
+        task("test", 2),
+        task("plan", 1),
+        task("send", 3),
+    ]
+    list_sort(tasks)
+    // `write` and `test` are equally urgent and keep their order.
+    assert(names(&tasks) == "sleep plan write test send ")
+    assert(list_min(tasks).name == "sleep")
+    assert(list_max(tasks).name == "send")
+    assert(biggest(tasks).name == "send")
+}
+
+def tuples() -> unit {
+    assert((1, "b") < (2, "a"))
+    assert((1, "a") < (1, "b"))
+    assert(!((1, "a") < (1, "a")))
+    assert((1, "a") <= (1, "a"))
+    assert((2, 0.5) > (1, 9.5))
+    assert((2, 0.5) >= (2, 0.5))
+    assert(!((1, (2, 3)) >= (1, (2, 4))))
+    val scores: list<(i64, str)> = [(3, "carol"), (1, "dave"), (3, "alice"), (2, "bob")]
+    list_sort(scores)
+    assert(to_str(scores) == "[(1, \"dave\"), (2, \"bob\"), (3, \"alice\"), (3, \"carol\")]")
+    assert(list_max(scores).1 == "carol")
+    val ranked = list_sorted(
+        [(Level.High, task("a", 5)), (Level.Low, task("b", 9)), (Level.High, task("c", 1))],
+    )
+    assert(ranked[0].1.name + ranked[1].1.name + ranked[2].1.name == "bca")
+}
+
+// Every length up to 40, against the order the numbers have.
+def lengths() -> unit {
+    for n in 0..40 {
+        val pairs: list<(i64, i64)> = list()
+        val keys: list<i64> = list()
+        for i in 0..n {
+            val key = (i * 7919 + 13) % 17
+            list_push(pairs, (key, i))
+            list_push(keys, key)
+        }
+        list_sort(pairs)
+        list_sort(keys)
+        for i in 0..n {
+            assert(pairs[i].0 == keys[i])
+            if i > 0 {
+                assert(pairs[i - 1] < pairs[i])
+            }
+        }
+    }
+}
+
+// What compares for equality is what `==` compares.
+def equalities() -> unit {
+    val a = Point { x: 1, y: 2 }
+    val b = Point { x: 3, y: 4 }
+    val points = [a, b, a, a]
+    assert(len(list_unique(points)) == 2)
+    assert(list_count(points, a) == 3)
+    assert(list_index_of(points, b) == 1)
+    assert(list_index_of(points, Point { x: 9, y: 9 }) == -1)
+    val levels = [Level.High, Level.Low, Level.High]
+    assert(len(list_unique(levels)) == 2)
+    assert(list_count(levels, Level.High) == 2)
+    val pairs = [(1, "a"), (2, "b"), (1, "a")]
+    assert(len(list_unique(pairs)) == 2)
+    assert(list_index_of(pairs, (2, "b")) == 1)
+    val nested: list<list<i64>> = [[1, 2], [1], [1, 2]]
+    assert(len(list_unique(nested)) == 2)
+}
+
+def main() -> i64 {
+    choices()
+    records()
+    tuples()
+    lengths()
+    equalities()
+    println("sorting follows `<`")
+    return 0
+}

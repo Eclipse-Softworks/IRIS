@@ -1,0 +1,10 @@
+// expect: E0130 at 6:19
+// message: must be known when the program compiles
+
+const LIMIT: i64 = 3
+def f(LIMIT: i64) -> i64 {
+    static_assert(LIMIT == 3)
+    return LIMIT
+}
+
+def main() -> i64 { return f(4) }

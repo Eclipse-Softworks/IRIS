@@ -3,64 +3,117 @@
 // Rows are represented as `list<str>`. A table is a `list<str>` of
 // serialized rows (each row stored as a joined comma-separated string),
 // because IRIS doesn't support `list<list<str>>` in a type-checked way.
+//
+// A field in double quotes may hold commas, line ends and doubled quotes
+// (RFC 4180); emitting quotes the fields that need it. Lines may end in LF or
+// CRLF.
 
 /// Parse a single CSV row string into a `list<str>` of fields.
-/// Uses simple comma splitting (does not handle quoted fields).
-pub def csv_parse_row(row: str) -> list<str> effect alloc {
-    split(row, ",")
+pub def csv_parse_row(row: &str) -> list<str> effect alloc {
+    val bytes: list<i64> = str_bytes(row)
+    val n = list_len(bytes)
+    val fields: list<str> = list()
+    var i = 0
+    loop {
+        // `parts` are the pieces of this field, without its quotes.
+        val parts: list<str> = list()
+        if i < n && list_get(bytes, i) == 34 {
+            i = i + 1
+            var start = i
+            while i < n {
+                if list_get(bytes, i) != 34 {
+                    i = i + 1
+                } else if i + 1 < n && list_get(bytes, i + 1) == 34 {
+                    push(parts, slice(row, start, i + 1))
+                    i = i + 2
+                    start = i
+                } else {
+                    break
+                }
+            }
+            push(parts, slice(row, start, i))
+            i = i + 1
+        }
+        val rest = i
+        while i < n && list_get(bytes, i) != 44 { i = i + 1 }
+        if rest < i { push(parts, slice(row, rest, i)) }
+        push(fields, join(parts, ""))
+        if i >= n { break }
+        i = i + 1
+    }
+    fields
+}
+
+// The place of the line end that closes the row starting at `start`: one
+// inside quotes belongs to its field.
+def csv_row_end(bytes: &list<i64>, start: i64) -> i64 effect alloc {
+    val n = list_len(bytes)
+    var i = start
+    var quoted = false
+    var field_start = true
+    while i < n {
+        val b = list_get(bytes, i)
+        if quoted {
+            if b == 34 {
+                if i + 1 < n && list_get(bytes, i + 1) == 34 { i = i + 1 } else { quoted = false }
+            }
+        } else if b == 10 {
+            return i
+        } else if b == 34 && field_start {
+            quoted = true
+        }
+        field_start = !quoted && b == 44
+        i = i + 1
+    }
+    n
 }
 
 /// Returns the number of rows in a CSV text (count of non-empty lines).
-pub def csv_row_count(text: str) -> i64 effect alloc {
-    val lines = split(text, "\n")
-    val n = list_len(lines)
-    var count = 0
-    var i = 0
-    while i < n {
-        val line = list_get(lines, i)
-        count = if len(line) > 0 { count + 1 } else { count }
-        i = i + 1
-    }
-    count
+pub def csv_row_count(text: &str) -> i64 effect alloc {
+    list_len(csv_rows(text))
 }
 
 /// Returns the number of columns in the first row of a CSV text.
-pub def csv_col_count(text: str) -> i64 effect alloc {
-    val lines = split(text, "\n")
-    if list_len(lines) > 0 {
-        list_len(csv_parse_row(list_get(lines, 0)))
-    } else {
-        0
-    }
+pub def csv_col_count(text: &str) -> i64 effect alloc {
+    val rows = csv_rows(text)
+    if list_len(rows) > 0 { list_len(csv_parse_row(list_get(rows, 0))) } else { 0 }
 }
 
 /// Emits a CSV row (`list<str>` of fields) as a comma-separated string.
-pub def csv_emit_row(row: list<str>) -> str effect alloc {
-    join(row, ",")
+pub def csv_emit_row(row: &list<str>) -> str effect alloc {
+    val cells: list<str> = list()
+    for i in 0 .. list_len(row) {
+        val cell = list_get(row, i)
+        val plain = !(contains(cell, ",") || contains(cell, "\"") || contains(cell, "\n") || contains(cell, "\r"))
+        push(cells, if plain { cell } else { concat(concat("\"", cell.replace("\"", "\"\"")), "\"") })
+    }
+    join(cells, ",")
 }
 
-/// Parses CSV text, returns a `list<str>` of raw row strings (one entry per line).
-/// Skips empty lines.
-pub def csv_rows(text: str) -> list<str> effect alloc {
-    val all = split(text, "\n")
-    val n = list_len(all)
-    var result: list<str> = list()
-    var i = 0
-    while i < n {
-        val line = list_get(all, i)
-        val _ = if len(line) > 0 { push(result, line); 0 } else { 0 }
-        i = i + 1
+/// Parses CSV text, returns a `list<str>` of raw row strings (one entry per
+/// row). Skips empty lines.
+pub def csv_rows(text: &str) -> list<str> effect alloc {
+    val bytes: list<i64> = str_bytes(text)
+    val n = list_len(bytes)
+    val rows: list<str> = list()
+    var start = 0
+    while start < n {
+        val stop = csv_row_end(bytes, start)
+        // A line may end in CRLF.
+        val end = if stop > start && list_get(bytes, stop - 1) == 13 { stop - 1 } else { stop }
+        if start < end { push(rows, slice(text, start, end)) }
+        start = stop + 1
     }
-    result
+    rows
 }
 
 /// Returns the Nth row as a `list<str>` of fields.
-pub def csv_get_row(text: str, row_idx: i64) -> list<str> effect alloc {
+pub def csv_get_row(text: &str, row_idx: i64) -> list<str> effect alloc {
     val rows = csv_rows(text)
     csv_parse_row(list_get(rows, row_idx))
 }
 
 /// Emits a `list<str>` of raw row strings as a CSV text (newline-separated).
-pub def csv_emit_rows(rows: list<str>) -> str effect alloc {
+pub def csv_emit_rows(rows: &list<str>) -> str effect alloc {
     join(rows, "\n")
 }

@@ -1,0 +1,7 @@
+// expect: E0128 at 5:5
+// message: cannot assign to an element of a temporary array
+def main() -> i64 {
+    val rows: list<[[i64; 2]; 2]> = list([[1, 2], [3, 4]])
+    list_get(rows, 0)[1][0] += 9
+    rows[0][1][0]
+}

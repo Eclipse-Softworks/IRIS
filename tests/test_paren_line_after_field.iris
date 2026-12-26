@@ -1,0 +1,74 @@
+// A line that starts with `(` begins a new expression, also after a line
+// that ends in a field access. `x = r.action` followed by a line `(7, 2)`
+// used to parse as the method call `r.action(7, 2)` and stop the compiler
+// with E0900, "no signature registered for `Step__action`".
+
+record Inner {
+    n: i64,
+}
+
+record Step {
+    inner: Inner,
+    action: i64,
+}
+
+def make() -> Step {
+    Step { inner: Inner { n: 3 }, action: 1 }
+}
+
+def scaled(s: Step, k: i64) -> i64 {
+    s.action * k
+}
+
+choice Phase {
+    Idle,
+    Found(i64),
+}
+
+def main() -> i64 {
+    // An assignment from a field, then the block's tuple.
+    var inner = Inner { n: 0 }
+    val (a, b) = {
+        val r = make()
+        inner = r.inner
+        (r.action, 2)
+    }
+    assert(a == 1 && b == 2 && inner.n == 3)
+
+    // The same in an `if` branch, with a scalar field and a compound
+    // assignment.
+    var total = 10
+    val go = a == 1
+    val t = if go {
+        val r = make()
+        total += r.action
+        (r.inner.n, total)
+    } else {
+        (0, 0)
+    }
+    assert(t.0 == 3 && t.1 == 11 && total == 11)
+
+    // A binding from a field, then a tuple.
+    val pair = {
+        val r = make()
+        val got = r.action
+        (got, got + 1)
+    }
+    assert(pair.0 == 1 && pair.1 == 2)
+
+    // On the same line `.name(...)` is still a call, and a `.` that starts
+    // a line still continues the expression before it.
+    val s = make()
+    assert(s.scaled(4) == 4)
+    val chained = make()
+        .scaled(5)
+    assert(chained == 5)
+    val found = Phase.Found(7)
+    val tick = when found {
+        Phase.Found(t) => t,
+        Phase.Idle => 0,
+    }
+    assert(tick == 7)
+    println("a ( line after a field access starts a new expression: 5 cases checked")
+    0
+}

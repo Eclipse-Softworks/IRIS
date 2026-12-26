@@ -7,7 +7,7 @@ def get_val[T](b: Box<T>) -> T {
 
 def main() -> i64 {
     var b = Box { value: 42 }
-    assert(get_val(b) == 42);
+    assert(get_val(b.clone()) == 42);
 
     // A second instantiation at another type, to catch a monomorphisation that
     // reuses one specialisation for both.

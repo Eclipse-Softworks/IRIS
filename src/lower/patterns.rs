@@ -1,3061 +1,1077 @@
 //! Pattern-matching (`when`, `Option`, `Result`, literal/struct/enum patterns) lowering.
 
-use std::collections::HashMap;
-
 use crate::error::LowerError;
 use crate::ir::block::BlockId;
 use crate::ir::instr::{BinOp, IrInstr, ScalarUnaryOp};
 use crate::ir::types::{DType, IrType};
 use crate::ir::value::ValueId;
-use crate::parser::ast::{AstExpr, AstWhenArm, AstWhenPattern};
+use crate::parser::ast::AstWhenPattern;
 use crate::parser::lexer::Span;
 
-use super::{collect_rebound_vars_in_expr, collect_rebound_vars_in_thir_expr, hints, Lowerer};
+use super::control::{Code, Lowered, Names, Way};
+use super::rebound::MutBorrows;
+use super::{hints, Lowerer};
 
-/// Returns true if a pattern extracts variable bindings (needs safe evaluation order with guards).
-pub(super) fn pattern_has_bindings(pattern: &AstWhenPattern) -> bool {
-    match pattern {
-        AstWhenPattern::Binding { .. } => true,
-        AstWhenPattern::OptionSome { binding: Some(_) } => true,
-        AstWhenPattern::ResultOk { binding: Some(_) } => true,
-        AstWhenPattern::ResultErr { binding: Some(_) } => true,
-        AstWhenPattern::EnumVariant { bindings, .. } if !bindings.is_empty() => true,
-        // A tuple pattern has bindings if ANY sub-pattern is an ident binding
-        AstWhenPattern::Tuple(subs) => subs.iter().any(|s| pattern_has_bindings(s)
-            || matches!(s, AstWhenPattern::EnumVariant { enum_name, .. } if enum_name.is_empty())),
-        // A struct pattern has bindings if any field sub-pattern has bindings or is a bare ident
-        AstWhenPattern::Struct { fields, .. } => fields.iter().any(|(_, f)| pattern_has_bindings(f)
-            || matches!(f, AstWhenPattern::EnumVariant { enum_name, .. } if enum_name.is_empty())
-            || matches!(f, AstWhenPattern::Wildcard)),
-        _ => false,
+/// One arm of a `when`, from either tree.
+pub(super) struct Arm<'a> {
+    pub(super) pattern: &'a AstWhenPattern,
+    pub(super) guard: Option<Code<'a>>,
+    pub(super) body: Code<'a>,
+    /// Where the pattern is written.
+    pub(super) span: Span,
+}
+
+/// Which values of an option or a result the arms so far take in any case.
+#[derive(Default)]
+struct Taken {
+    /// `some` or `ok`.
+    good: bool,
+    /// `none` or `err`.
+    other: bool,
+}
+
+impl Taken {
+    /// Whether an arm with `pattern` takes every value that is left.
+    fn leaves_only(&self, pattern: &AstWhenPattern) -> bool {
+        match pattern {
+            AstWhenPattern::Wildcard => true,
+            AstWhenPattern::OptionSome { .. } | AstWhenPattern::ResultOk { .. } => self.other,
+            AstWhenPattern::OptionNone | AstWhenPattern::ResultErr { .. } => self.good,
+            AstWhenPattern::Binding { pattern, .. } => self.leaves_only(pattern),
+            _ => false,
+        }
+    }
+
+    fn add(&mut self, pattern: &AstWhenPattern) {
+        match pattern {
+            AstWhenPattern::OptionSome { .. } | AstWhenPattern::ResultOk { .. } => self.good = true,
+            AstWhenPattern::OptionNone | AstWhenPattern::ResultErr { .. } => self.other = true,
+            AstWhenPattern::Binding { pattern, .. } => self.add(pattern),
+            _ => {}
+        }
     }
 }
 
+/// What each arm of a `when` gives.
+#[derive(Clone, Copy)]
+struct Giving<'a> {
+    wanted: Option<&'a IrType>,
+    keep_ref: bool,
+}
+
 impl<'m> Lowerer<'m> {
-    fn collect_pending_when_rebound_vals(
-        rebound_names: &[String],
-        arm_scope: &std::collections::HashMap<String, (ValueId, IrType)>,
-        outer_scope: &std::collections::HashMap<String, (ValueId, IrType)>,
-    ) -> Vec<ValueId> {
-        rebound_names
-            .iter()
-            .map(|name| {
-                arm_scope
-                    .get(name)
-                    .or_else(|| outer_scope.get(name))
-                    .map(|(v, _)| *v)
-                    .expect("rebound variable missing from arm and outer scope")
-            })
-            .collect()
-    }
-
-    fn emit_when_merge_branches(
+    /// Lowers `when scrutinee { pattern if guard => body, ... }`. The first
+    /// arm that fits runs. What is matched, when it has no name, is held until
+    /// that arm is over.
+    pub(super) fn lower_when(
         &mut self,
-        merge_bb: BlockId,
-        default_ty: &IrType,
-        branches: Vec<(BlockId, ValueId, IrType, Vec<ValueId>, bool)>,
+        scrutinee: Code,
+        arms: &[Arm],
         span: Span,
-    ) -> IrType {
-        let result_ty = if !branches.is_empty()
-            && branches
+        keep_ref: bool,
+    ) -> Lowered {
+        if arms.is_empty() {
+            return Err(LowerError::rich(
+                "E0127",
+                crate::diagnostics::Diagnostic::error(
+                    "a `when` needs at least one arm".to_string(),
+                )
+                .with_primary_span(span.start.0, span.end.0, None),
+            ));
+        }
+        let wanted = self.wanted_of_ways(span);
+        let (scrut, ty) = self.lower_value(scrutinee)?;
+        self.mark_shared_scrutinee(scrutinee.place_root(), scrut);
+        let by_variant = matches!(ty, IrType::Enum { .. })
+            && arms
                 .iter()
-                .all(|(_, _, ty, _, _)| matches!(ty, IrType::MutRef(_)))
-        {
-            branches[0].2.clone()
-        } else if let Some((_, _, ty, _, _)) = branches
-            .iter()
-            .find(|(_, _, ty, _, _)| !matches!(ty, IrType::MutRef(_)))
-        {
-            ty.clone()
-        } else {
-            default_ty.clone()
+                .all(|arm| arm.guard.is_none() && self.names_variants(&ty, arm.pattern));
+        let names = self.names();
+        let merge_bb = self.builder.create_block(Some("when_merge"));
+        let result = Giving {
+            wanted: wanted.as_ref(),
+            keep_ref,
         };
-        let any_shared_borrow = branches.iter().any(|(_, _, _, _, is_shared)| *is_shared);
-        for (end_bb, val, ty, rebound_vals, _) in branches {
-            self.builder.set_current_block(end_bb);
-            let val = if !any_shared_borrow {
-                self.coerce_branch_mut_ref(val, ty, &result_ty, span).0
-            } else {
-                val
-            };
-            let mut args = Vec::with_capacity(1 + rebound_vals.len());
-            args.push(val);
-            args.extend(rebound_vals);
-            self.builder.push_instr(
-                IrInstr::Br {
-                    target: merge_bb,
-                    args,
-                },
-                None,
-            );
-        }
-        result_ty
+        let ways = if by_variant {
+            self.lower_arms_by_variant(&names, scrut, &ty, arms, result)?
+        } else {
+            self.lower_arms_in_turn(&names, scrut, &ty, arms, result)?
+        };
+        self.join(merge_bb, "when_result", &names, ways, span)
     }
 
-    pub(super) fn lower_thir_when_expr_with_keep_ref(
+    /// The body of `arm`, which starts at the block `at`. `depth` is how long
+    /// `hidden` was before the pattern bound its names; `bound` is what a
+    /// guard has bound already.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_arm(
         &mut self,
-        scrutinee: &crate::thir::ThirExpr,
-        arms: &[crate::thir::ThirArm],
-        span: Span,
-        keep_ref: bool,
-    ) -> Result<(ValueId, IrType), LowerError> {
-        if arms.is_empty() {
-            return Err(LowerError::rich(
-                "E0127",
-                crate::diagnostics::Diagnostic::error(
-                    "a `when` needs at least one arm".to_string(),
-                )
-                .with_primary_span(span.start.0, span.end.0, None),
-            ));
-        }
+        at: BlockId,
+        scrut: ValueId,
+        ty: &IrType,
+        arm: &Arm,
+        depth: usize,
+        bound: Option<&[&str]>,
+        giving: Giving,
+    ) -> Result<Option<Way>, LowerError> {
+        self.builder.set_current_block(at);
+        let lent = MutBorrows::of(arm.body);
+        let lent_outside = std::mem::replace(&mut self.mut_borrowed_vars, lent);
+        let temporary = !self.builder.derives_from_named_place(scrut);
+        let value = self.in_scope(
+            |value: &Option<(ValueId, IrType)>| value.as_ref().map(|(val, _)| *val),
+            |this| {
+                this.hold_temporary(scrut, ty);
+                let names = match bound {
+                    Some(names) => {
+                        this.lend_after_guard(scrut, names);
+                        names.to_vec()
+                    }
+                    None => this.bind_names(scrut, ty, arm)?,
+                };
+                this.own_changed(
+                    &names,
+                    temporary && !names_a_part_twice(arm.pattern),
+                    arm.span,
+                );
+                let value = this.wanting(giving.wanted, |this| {
+                    this.lower_code(arm.body, giving.keep_ref)
+                })?;
+                if let Some((val, ty)) = &value {
+                    let root = arm.body.place_root();
+                    this.check_branch_gives(root, *val, ty, arm.body.span())?;
+                }
+                this.give(value, giving.wanted, arm.body.span())
+            },
+        );
+        self.mut_borrowed_vars = lent_outside;
+        Ok(self.way_from_here(value?, depth, arm.body.is_borrow()))
+    }
 
-        let (scrut_val, scrut_ty) = self.lower_thir_expr_req(scrutinee)?;
-
-        let is_option_when = arms.iter().any(|a| {
-            matches!(
-                a.pattern,
-                AstWhenPattern::OptionSome { .. } | AstWhenPattern::OptionNone
-            )
-        });
-        let is_result_when = arms.iter().any(|a| {
-            matches!(
-                a.pattern,
-                AstWhenPattern::ResultOk { .. } | AstWhenPattern::ResultErr { .. }
-            )
-        });
-
-        let option_has_guards = is_option_when && arms.iter().any(|a| a.guard.is_some());
-        let result_has_guards = is_result_when && arms.iter().any(|a| a.guard.is_some());
-
-        if is_option_when && !option_has_guards {
-            return self
-                .lower_thir_option_when_with_keep_ref(scrut_val, &scrut_ty, arms, span, keep_ref);
-        }
-        if is_result_when && !result_has_guards {
-            return self
-                .lower_thir_result_when_with_keep_ref(scrut_val, &scrut_ty, arms, span, keep_ref);
-        }
-
-        let is_enum_scrut = matches!(&scrut_ty, IrType::Enum { .. });
-        let has_guard = arms.iter().any(|a| a.guard.is_some());
-        let needs_chain = has_guard || !is_enum_scrut;
-        if needs_chain {
-            return self.lower_thir_when_as_chain_with_keep_ref(
-                scrut_val, &scrut_ty, arms, span, keep_ref,
-            );
-        }
-
-        let (enum_name, variants) = match &scrut_ty {
-            IrType::Enum { name, variants } => (name.clone(), variants.clone()),
-            _ => {
-                return Err(LowerError::rich(
-                    "E0124",
-                    crate::diagnostics::Diagnostic::error(format!(
-                        "this `when` matches variants, but the value is `{}`, not a choice",
-                        hints::type_name(&scrut_ty)
-                    ))
-                    .with_primary_span(span.start.0, span.end.0, None),
-                ));
-            }
+    /// Arms that name variants of a choice: a `SwitchVariant` terminator
+    /// dispatches to one block per arm.
+    fn lower_arms_by_variant(
+        &mut self,
+        names: &Names,
+        scrut: ValueId,
+        ty: &IrType,
+        arms: &[Arm],
+        giving: Giving,
+    ) -> Result<Vec<Way>, LowerError> {
+        let IrType::Enum { name, variants } = ty else {
+            return Err(self.undetermined(arms[0].span, "the choice this `when` matches"));
         };
-
-        let mut arm_blocks: Vec<BlockId> = Vec::new();
-        let mut default_block_opt: Option<BlockId> = None;
-        for (arm_idx, arm) in arms.iter().enumerate() {
-            match &arm.pattern {
+        let mut default_block = None;
+        let mut switch_arms: Vec<(usize, BlockId)> = Vec::new();
+        let mut blocks = Vec::new();
+        for (i, arm) in arms.iter().enumerate() {
+            let alternatives = match arm.pattern {
                 AstWhenPattern::Wildcard => {
                     let bb = self
                         .builder
-                        .create_block(Some(&format!("when_{}_wildcard", enum_name)));
-                    default_block_opt = Some(bb);
-                    arm_blocks.push(bb);
+                        .create_block(Some(&format!("when_{name}_wildcard")));
+                    default_block = default_block.or(Some(bb));
+                    blocks.push(bb);
+                    continue;
                 }
+                AstWhenPattern::Or(alternatives) => alternatives.as_slice(),
+                one => std::slice::from_ref(one),
+            };
+            let bb = self.builder.create_block(Some(&match arm.pattern {
                 AstWhenPattern::EnumVariant { variant_name, .. } => {
-                    arm_blocks.push(
-                        self.builder
-                            .create_block(Some(&format!("when_{}_{}", enum_name, variant_name))),
-                    );
+                    format!("when_{name}_{variant_name}")
                 }
-                AstWhenPattern::Or(_) => {
-                    arm_blocks.push(
-                        self.builder
-                            .create_block(Some(&format!("when_or_{}", arm_idx))),
-                    );
-                }
-                AstWhenPattern::Binding { .. } => {
-                    return self.lower_thir_when_as_chain_with_keep_ref(
-                        scrut_val, &scrut_ty, arms, span, keep_ref,
-                    );
-                }
-                _ => {
+                _ => format!("when_or_{i}"),
+            }));
+            blocks.push(bb);
+            for pattern in alternatives {
+                let AstWhenPattern::EnumVariant { variant_name, .. } = pattern else {
+                    return Err(self.cannot_match(pattern, ty, arm.span));
+                };
+                let Some(variant) = variants.iter().position(|v| v == variant_name) else {
                     return Err(LowerError::rich(
-                        "E0103",
-                        crate::diagnostics::Diagnostic::error(
-                            "this pattern cannot match a choice value: use `Choice.Variant` or `Choice.Variant(a, b)`".to_string(),
-                        )
-                        .with_primary_span(arm.span.start.0, arm.span.end.0, None),
-                    ));
-                }
-            }
-        }
-        let merge_bb = self.builder.create_block(Some("when_merge"));
-
-        let mut switch_arms: Vec<(usize, BlockId)> = Vec::new();
-        for (arm_idx, arm) in arms.iter().enumerate() {
-            match &arm.pattern {
-                AstWhenPattern::EnumVariant { variant_name, .. } => {
-                    let variant_idx =
-                        variants
-                            .iter()
-                            .position(|v| v == variant_name)
-                            .ok_or_else(|| {
-                                LowerError::rich(
-                                    "E0122",
-                                    crate::diagnostics::Diagnostic::error(format!(
-                                        "`{1}` has no variant `{0}`",
-                                        variant_name, enum_name
-                                    ))
-                                    .with_primary_span(
-                                        arm.span.start.0,
-                                        arm.span.end.0,
-                                        None,
-                                    ),
-                                )
-                            })?;
-                    switch_arms.push((variant_idx, arm_blocks[arm_idx]));
-                }
-                AstWhenPattern::Or(subs) => {
-                    for sub in subs {
-                        if let AstWhenPattern::EnumVariant { variant_name, .. } = sub {
-                            let variant_idx = variants
-                                .iter()
-                                .position(|v| v == variant_name)
-                                .ok_or_else(|| {
-                                    LowerError::rich(
-                                        "E0122",
-                                        crate::diagnostics::Diagnostic::error(format!(
-                                            "`{1}` has no variant `{0}`",
-                                            variant_name, enum_name
-                                        ))
-                                        .with_primary_span(arm.span.start.0, arm.span.end.0, None),
-                                    )
-                                })?;
-                            switch_arms.push((variant_idx, arm_blocks[arm_idx]));
-                        } else {
-                            return Err(LowerError::rich(
-                                "E0103",
-                                crate::diagnostics::Diagnostic::error(
-                                    "this pattern is not supported inside `|` alternatives: give it its own arm".to_string(),
-                                )
-                                .with_primary_span(arm.span.start.0, arm.span.end.0, None),
-                            ));
-                        }
-                    }
-                }
-                AstWhenPattern::Wildcard => {}
-                _ => {
-                    return Err(LowerError::rich(
-                        "E0103",
-                        crate::diagnostics::Diagnostic::error(
-                            "this pattern cannot match a choice value: use `Choice.Variant` or `Choice.Variant(a, b)`".to_string(),
-                        )
-                        .with_primary_span(arm.span.start.0, arm.span.end.0, None),
-                    ));
-                }
-            }
-        }
-
-        self.builder.push_instr(
-            IrInstr::SwitchVariant {
-                scrutinee: scrut_val,
-                arms: switch_arms,
-                default_block: default_block_opt,
-            },
-            None,
-        );
-
-        let variant_field_types: Vec<Vec<IrType>> = self
-            .module
-            .enum_variant_fields(&enum_name)
-            .cloned()
-            .unwrap_or_default();
-
-        let outer_scope = self.scope.clone();
-        let outer_cells = self.cell_vars.clone();
-        let mut rebound_names: Vec<String> = Vec::new();
-        for arm in arms {
-            let _ = collect_rebound_vars_in_thir_expr(&arm.body, &mut rebound_names);
-        }
-        rebound_names
-            .retain(|name| outer_scope.contains_key(name) && !outer_cells.contains_key(name));
-
-        let mut fallback_ty: Option<IrType> = None;
-        let mut pending_branches = Vec::new();
-        for (arm, &arm_bb) in arms.iter().zip(arm_blocks.iter()) {
-            self.scope = outer_scope.clone();
-            self.cell_vars = outer_cells.clone();
-            self.builder.set_current_block(arm_bb);
-
-            if let AstWhenPattern::EnumVariant {
-                variant_name,
-                bindings,
-                ..
-            } = &arm.pattern
-            {
-                if !bindings.is_empty() {
-                    let vidx = variants.iter().position(|v| v == variant_name);
-                    let empty_fields: Vec<IrType> = Vec::new();
-                    let field_types: &Vec<IrType> = vidx
-                        .and_then(|i| variant_field_types.get(i))
-                        .unwrap_or(&empty_fields);
-                    let variant_idx = vidx.unwrap_or(0);
-                    if bindings.len() > field_types.len() {
-                        return Err(LowerError::rich(
-                            "E0125",
-                            crate::diagnostics::Diagnostic::error(format!(
-                                "`{enum_name}.{variant_name}` has {} field{}, but the pattern binds {}",
-                                field_types.len(),
-                                if field_types.len() == 1 { "" } else { "s" },
-                                bindings.len()
-                            ))
-                            .with_code("E0125")
-                            .with_primary_span(arm.span.start.0, arm.span.end.0, None),
-                        ));
-                    }
-                    for (field_idx, binding_name) in bindings.iter().enumerate() {
-                        let field_ty = field_types[field_idx].clone();
-                        let result = self.builder.fresh_value();
-                        self.builder.push_instr(
-                            IrInstr::ExtractVariantField {
-                                result,
-                                operand: scrut_val,
-                                variant_idx,
-                                field_idx,
-                                result_ty: field_ty.clone(),
-                            },
-                            Some(field_ty.clone()),
-                        );
-                        self.bind_scope_var(binding_name.clone(), result, field_ty);
-                    }
-                }
-            }
-
-            let (arm_val, arm_ty) = if keep_ref {
-                self.lower_thir_expr_keep_ref_req(&arm.body)?
-            } else {
-                self.lower_thir_expr_req(&arm.body)?
-            };
-            if fallback_ty.is_none() {
-                fallback_ty = Some(arm_ty.clone());
-            }
-            if !self.builder.is_current_block_terminated() {
-                let rebound_vals = Self::collect_pending_when_rebound_vals(
-                    &rebound_names,
-                    &self.scope,
-                    &outer_scope,
-                );
-                pending_branches.push((
-                    self.builder.current_block(),
-                    arm_val,
-                    arm_ty,
-                    rebound_vals,
-                    Self::expr_is_shared_borrow_thir(&arm.body),
-                ));
-            }
-        }
-        self.scope = outer_scope;
-        self.cell_vars = outer_cells;
-
-        let default_ty = fallback_ty.unwrap_or(IrType::Scalar(DType::I64));
-        let result_ty =
-            self.emit_when_merge_branches(merge_bb, &default_ty, pending_branches, span);
-        let result = self
-            .builder
-            .add_block_param(merge_bb, Some("when_result"), result_ty.clone());
-        let mut rebound_params = Vec::new();
-        for name in &rebound_names {
-            let Some((_, ty)) = self.scope.get(name).cloned() else {
-                continue;
-            };
-            let param = self
-                .builder
-                .add_block_param(merge_bb, Some(name), ty.clone());
-            rebound_params.push((name.clone(), param, ty));
-        }
-        self.builder.set_current_block(merge_bb);
-        for (name, param, ty) in rebound_params {
-            self.scope.insert(name, (param, ty));
-        }
-
-        Ok((result, result_ty))
-    }
-
-    pub(super) fn lower_thir_option_when_with_keep_ref(
-        &mut self,
-        scrut_val: ValueId,
-        scrut_ty: &IrType,
-        arms: &[crate::thir::ThirArm],
-        span: Span,
-        keep_ref: bool,
-    ) -> Result<(ValueId, IrType), LowerError> {
-        let inner_ty = match scrut_ty {
-            IrType::Option(inner) => (**inner).clone(),
-            other => {
-                return Err(LowerError::TypeMismatch {
-                    expected: "an option, for `some`/`none` arms".into(),
-                    found: other.to_string(),
-                    span,
-                })
-            }
-        };
-        let some_arm = arms
-            .iter()
-            .find(|a| matches!(a.pattern, AstWhenPattern::OptionSome { .. }));
-        let none_arm = arms
-            .iter()
-            .find(|a| matches!(a.pattern, AstWhenPattern::OptionNone))
-            .or_else(|| {
-                arms.iter()
-                    .find(|a| matches!(a.pattern, AstWhenPattern::Wildcard))
-            });
-
-        if some_arm.is_none() && none_arm.is_none() {
-            return Err(LowerError::rich(
-                "E0127",
-                crate::diagnostics::Diagnostic::error(
-                    "a `when` on an option needs `some(...)` and `none` arms".to_string(),
-                )
-                .with_primary_span(span.start.0, span.end.0, None),
-            ));
-        }
-
-        let is_some_result = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::IsSome {
-                result: is_some_result,
-                operand: scrut_val,
-            },
-            Some(IrType::Scalar(DType::Bool)),
-        );
-
-        let some_bb = self.builder.create_block(Some("option_some"));
-        let none_bb = self.builder.create_block(Some("option_none"));
-        let merge_bb = self.builder.create_block(Some("option_merge"));
-
-        let outer_scope = self.scope.clone();
-        let outer_cells = self.cell_vars.clone();
-        let mut rebound_names = Vec::new();
-        for arm in arms {
-            let _ = collect_rebound_vars_in_thir_expr(&arm.body, &mut rebound_names);
-        }
-        rebound_names
-            .retain(|name| outer_scope.contains_key(name) && !outer_cells.contains_key(name));
-
-        let unit_ty = IrType::Scalar(DType::I64);
-        let partial = some_arm.is_none() || none_arm.is_none();
-
-        let unit_val = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::ConstInt {
-                result: unit_val,
-                value: 0,
-                ty: unit_ty.clone(),
-            },
-            Some(unit_ty.clone()),
-        );
-
-        self.builder.push_instr(
-            IrInstr::CondBr {
-                cond: is_some_result,
-                then_block: some_bb,
-                then_args: vec![],
-                else_block: none_bb,
-                else_args: vec![],
-            },
-            None,
-        );
-
-        let mut pending_branches = Vec::new();
-        self.builder.set_current_block(some_bb);
-        self.scope = outer_scope.clone();
-        self.cell_vars = outer_cells.clone();
-        let (some_val, mut first_ty): (ValueId, Option<IrType>) = if let Some(arm) = some_arm {
-            if let AstWhenPattern::OptionSome {
-                binding: Some(ref bind_name),
-            } = arm.pattern
-            {
-                let unwrapped = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::OptionUnwrap {
-                        result: unwrapped,
-                        operand: scrut_val,
-                        result_ty: inner_ty.clone(),
-                    },
-                    Some(inner_ty.clone()),
-                );
-                self.bind_scope_var(bind_name.clone(), unwrapped, inner_ty.clone());
-            }
-            let (v, ty) = if keep_ref {
-                self.lower_thir_expr_keep_ref_req(&arm.body)?
-            } else {
-                self.lower_thir_expr_req(&arm.body)?
-            };
-            (v, Some(ty))
-        } else {
-            (unit_val, Some(unit_ty.clone()))
-        };
-        if !self.builder.is_current_block_terminated() {
-            let rebound_vals =
-                Self::collect_pending_when_rebound_vals(&rebound_names, &self.scope, &outer_scope);
-            pending_branches.push((
-                self.builder.current_block(),
-                some_val,
-                first_ty.clone().unwrap_or_else(|| unit_ty.clone()),
-                rebound_vals,
-                some_arm.is_some_and(|arm| Self::expr_is_shared_borrow_thir(&arm.body)),
-            ));
-        }
-
-        self.builder.set_current_block(none_bb);
-        self.scope = outer_scope.clone();
-        self.cell_vars = outer_cells.clone();
-        let (none_val, none_ty) = if let Some(arm) = none_arm {
-            let (v, ty) = if keep_ref {
-                self.lower_thir_expr_keep_ref_req(&arm.body)?
-            } else {
-                self.lower_thir_expr_req(&arm.body)?
-            };
-            if first_ty.is_none() {
-                first_ty = Some(ty.clone());
-            }
-            (v, ty)
-        } else if partial {
-            let def_ty = match first_ty.clone() {
-                Some(IrType::MutRef(inner)) => *inner,
-                Some(t) => t,
-                None => unit_ty.clone(),
-            };
-            (self.emit_default_value(&def_ty), def_ty)
-        } else {
-            (unit_val, unit_ty.clone())
-        };
-        if !self.builder.is_current_block_terminated() {
-            let rebound_vals =
-                Self::collect_pending_when_rebound_vals(&rebound_names, &self.scope, &outer_scope);
-            pending_branches.push((
-                self.builder.current_block(),
-                none_val,
-                none_ty,
-                rebound_vals,
-                none_arm.is_some_and(|arm| Self::expr_is_shared_borrow_thir(&arm.body)),
-            ));
-        }
-
-        self.scope = outer_scope;
-        self.cell_vars = outer_cells;
-        let default_ty = first_ty.unwrap_or(unit_ty);
-        let result_ty =
-            self.emit_when_merge_branches(merge_bb, &default_ty, pending_branches, span);
-        let result =
-            self.builder
-                .add_block_param(merge_bb, Some("option_result"), result_ty.clone());
-        let mut rebound_params = Vec::new();
-        for name in &rebound_names {
-            let Some((_, ty)) = self.scope.get(name) else {
-                continue;
-            };
-            let param = self
-                .builder
-                .add_block_param(merge_bb, Some(name), ty.clone());
-            rebound_params.push((name.clone(), param, ty.clone()));
-        }
-        self.builder.set_current_block(merge_bb);
-        for (name, param, ty) in rebound_params {
-            self.scope.insert(name, (param, ty));
-        }
-        Ok((result, result_ty))
-    }
-
-    pub(super) fn lower_thir_result_when_with_keep_ref(
-        &mut self,
-        scrut_val: ValueId,
-        scrut_ty: &IrType,
-        arms: &[crate::thir::ThirArm],
-        span: Span,
-        keep_ref: bool,
-    ) -> Result<(ValueId, IrType), LowerError> {
-        let (ok_inner_ty, err_inner_ty) = match scrut_ty {
-            IrType::ResultType(ok, err) => ((**ok).clone(), (**err).clone()),
-            other => {
-                return Err(LowerError::TypeMismatch {
-                    expected: "a result, for `ok`/`err` arms".into(),
-                    found: other.to_string(),
-                    span,
-                })
-            }
-        };
-        let ok_arm = arms
-            .iter()
-            .find(|a| matches!(a.pattern, AstWhenPattern::ResultOk { .. }));
-        let err_arm = arms
-            .iter()
-            .find(|a| matches!(a.pattern, AstWhenPattern::ResultErr { .. }))
-            .or_else(|| {
-                arms.iter()
-                    .find(|a| matches!(a.pattern, AstWhenPattern::Wildcard))
-            });
-
-        if ok_arm.is_none() && err_arm.is_none() {
-            return Err(LowerError::rich(
-                "E0127",
-                crate::diagnostics::Diagnostic::error(
-                    "a `when` on a result needs `ok(...)` and `err(...)` arms".to_string(),
-                )
-                .with_primary_span(span.start.0, span.end.0, None),
-            ));
-        }
-
-        let is_ok_result = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::IsOk {
-                result: is_ok_result,
-                operand: scrut_val,
-            },
-            Some(IrType::Scalar(DType::Bool)),
-        );
-
-        let ok_bb = self.builder.create_block(Some("result_ok"));
-        let err_bb = self.builder.create_block(Some("result_err"));
-        let merge_bb = self.builder.create_block(Some("result_merge"));
-
-        let outer_scope = self.scope.clone();
-        let outer_cells = self.cell_vars.clone();
-        let mut rebound_names = Vec::new();
-        for arm in arms {
-            let _ = collect_rebound_vars_in_thir_expr(&arm.body, &mut rebound_names);
-        }
-        rebound_names
-            .retain(|name| outer_scope.contains_key(name) && !outer_cells.contains_key(name));
-
-        let unit_ty = IrType::Scalar(DType::I64);
-        let partial = ok_arm.is_none() || err_arm.is_none();
-
-        let unit_val = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::ConstInt {
-                result: unit_val,
-                value: 0,
-                ty: unit_ty.clone(),
-            },
-            Some(unit_ty.clone()),
-        );
-
-        self.builder.push_instr(
-            IrInstr::CondBr {
-                cond: is_ok_result,
-                then_block: ok_bb,
-                then_args: vec![],
-                else_block: err_bb,
-                else_args: vec![],
-            },
-            None,
-        );
-
-        let mut pending_branches = Vec::new();
-        self.builder.set_current_block(ok_bb);
-        self.scope = outer_scope.clone();
-        self.cell_vars = outer_cells.clone();
-        let (ok_val, mut first_ty): (ValueId, Option<IrType>) = if let Some(arm) = ok_arm {
-            if let AstWhenPattern::ResultOk {
-                binding: Some(ref bind_name),
-            } = arm.pattern
-            {
-                let unwrapped = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::ResultUnwrap {
-                        result: unwrapped,
-                        operand: scrut_val,
-                        result_ty: ok_inner_ty.clone(),
-                    },
-                    Some(ok_inner_ty.clone()),
-                );
-                self.bind_scope_var(bind_name.clone(), unwrapped, ok_inner_ty.clone());
-            }
-            let (v, ty) = if keep_ref {
-                self.lower_thir_expr_keep_ref_req(&arm.body)?
-            } else {
-                self.lower_thir_expr_req(&arm.body)?
-            };
-            (v, Some(ty))
-        } else {
-            (unit_val, Some(unit_ty.clone()))
-        };
-        if !self.builder.is_current_block_terminated() {
-            let rebound_vals =
-                Self::collect_pending_when_rebound_vals(&rebound_names, &self.scope, &outer_scope);
-            pending_branches.push((
-                self.builder.current_block(),
-                ok_val,
-                first_ty.clone().unwrap_or_else(|| unit_ty.clone()),
-                rebound_vals,
-                ok_arm.is_some_and(|arm| Self::expr_is_shared_borrow_thir(&arm.body)),
-            ));
-        }
-
-        self.builder.set_current_block(err_bb);
-        self.scope = outer_scope.clone();
-        self.cell_vars = outer_cells.clone();
-        let (err_val, err_ty) = if let Some(arm) = err_arm {
-            if let AstWhenPattern::ResultErr {
-                binding: Some(ref bind_name),
-            } = arm.pattern
-            {
-                let unwrapped = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::ResultUnwrapErr {
-                        result: unwrapped,
-                        operand: scrut_val,
-                        result_ty: err_inner_ty.clone(),
-                    },
-                    Some(err_inner_ty.clone()),
-                );
-                self.bind_scope_var(bind_name.clone(), unwrapped, err_inner_ty.clone());
-            }
-            let (v, ty) = if keep_ref {
-                self.lower_thir_expr_keep_ref_req(&arm.body)?
-            } else {
-                self.lower_thir_expr_req(&arm.body)?
-            };
-            if first_ty.is_none() {
-                first_ty = Some(ty.clone());
-            }
-            (v, ty)
-        } else if partial {
-            let def_ty = match first_ty.clone() {
-                Some(IrType::MutRef(inner)) => *inner,
-                Some(t) => t,
-                None => unit_ty.clone(),
-            };
-            (self.emit_default_value(&def_ty), def_ty)
-        } else {
-            (unit_val, unit_ty.clone())
-        };
-        if !self.builder.is_current_block_terminated() {
-            let rebound_vals =
-                Self::collect_pending_when_rebound_vals(&rebound_names, &self.scope, &outer_scope);
-            pending_branches.push((
-                self.builder.current_block(),
-                err_val,
-                err_ty,
-                rebound_vals,
-                err_arm.is_some_and(|arm| Self::expr_is_shared_borrow_thir(&arm.body)),
-            ));
-        }
-
-        self.scope = outer_scope;
-        self.cell_vars = outer_cells;
-        let default_ty = first_ty.unwrap_or(unit_ty);
-        let result_ty =
-            self.emit_when_merge_branches(merge_bb, &default_ty, pending_branches, span);
-        let result =
-            self.builder
-                .add_block_param(merge_bb, Some("result_result"), result_ty.clone());
-        let mut rebound_params = Vec::new();
-        for name in &rebound_names {
-            let Some((_, ty)) = self.scope.get(name) else {
-                continue;
-            };
-            let param = self
-                .builder
-                .add_block_param(merge_bb, Some(name), ty.clone());
-            rebound_params.push((name.clone(), param, ty.clone()));
-        }
-        self.builder.set_current_block(merge_bb);
-        for (name, param, ty) in rebound_params {
-            self.scope.insert(name, (param, ty));
-        }
-        Ok((result, result_ty))
-    }
-
-    pub(super) fn lower_thir_when_as_chain_with_keep_ref(
-        &mut self,
-        scrut_val: ValueId,
-        scrut_ty: &IrType,
-        arms: &[crate::thir::ThirArm],
-        span: Span,
-        keep_ref: bool,
-    ) -> Result<(ValueId, IrType), LowerError> {
-        let merge_bb = self.builder.create_block(Some("when_merge"));
-        let no_match_bb = self.builder.create_block(Some("when_no_match"));
-        let _no_match_scrut = self
-            .builder
-            .add_block_param(no_match_bb, None, scrut_ty.clone());
-
-        let outer_scope = self.scope.clone();
-        let outer_cells = self.cell_vars.clone();
-        let mut rebound_names = Vec::new();
-        for arm in arms {
-            let _ = collect_rebound_vars_in_thir_expr(&arm.body, &mut rebound_names);
-        }
-        rebound_names
-            .retain(|name| outer_scope.contains_key(name) && !outer_cells.contains_key(name));
-
-        let mut pending_branches: Vec<(BlockId, ValueId, IrType, Vec<ValueId>, bool)> = Vec::new();
-
-        let (enum_name_opt, enum_variants_opt): (Option<String>, Option<Vec<String>>) =
-            if let IrType::Enum { name, variants } = scrut_ty {
-                (Some(name.clone()), Some(variants.clone()))
-            } else {
-                (None, None)
-            };
-        let enum_variant_field_types: Vec<Vec<IrType>> = if let Some(ref ename) = enum_name_opt {
-            self.module
-                .enum_variant_fields(ename)
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
-        let mut current_check_bb = self.builder.current_block();
-        let mut current_scrut_val = scrut_val;
-
-        for (arm_idx, arm) in arms.iter().enumerate() {
-            let is_last = arm_idx == arms.len() - 1;
-            let has_guard_with_bindings = arm.guard.is_some() && pattern_has_bindings(&arm.pattern);
-
-            let (bind_guard_bb_opt, guard_bb_scrut_opt) = if has_guard_with_bindings {
-                let bb = self
-                    .builder
-                    .create_block(Some(&format!("when_guard_{}", arm_idx)));
-                let scrut_param = self.builder.add_block_param(bb, None, scrut_ty.clone());
-                (Some(bb), Some(scrut_param))
-            } else {
-                (None, None)
-            };
-
-            let arm_body_bb = self
-                .builder
-                .create_block(Some(&format!("when_arm_{}", arm_idx)));
-            let arm_bb_scrut = self
-                .builder
-                .add_block_param(arm_body_bb, None, scrut_ty.clone());
-
-            let (next_check_bb, next_bb_scrut_opt) = if is_last {
-                (no_match_bb, None)
-            } else {
-                let bb = self
-                    .builder
-                    .create_block(Some(&format!("when_check_{}", arm_idx + 1)));
-                let scrut_param = self.builder.add_block_param(bb, None, scrut_ty.clone());
-                (bb, Some(scrut_param))
-            };
-
-            self.builder.set_current_block(current_check_bb);
-            self.scope = outer_scope.clone();
-            self.cell_vars = outer_cells.clone();
-
-            let pat_cond = self.emit_pattern_condition(
-                current_scrut_val,
-                scrut_ty,
-                &arm.pattern,
-                &enum_name_opt,
-                &enum_variants_opt,
-                span,
-            )?;
-
-            let (body_scope, body_cells) = if let Some(bind_guard_bb) = bind_guard_bb_opt {
-                let guard_bb_scrut = guard_bb_scrut_opt.unwrap_or(current_scrut_val);
-                self.builder.push_instr(
-                    IrInstr::CondBr {
-                        cond: pat_cond,
-                        then_block: bind_guard_bb,
-                        then_args: vec![current_scrut_val],
-                        else_block: next_check_bb,
-                        else_args: vec![current_scrut_val],
-                    },
-                    None,
-                );
-
-                self.builder.set_current_block(bind_guard_bb);
-                self.scope = outer_scope.clone();
-                self.cell_vars = outer_cells.clone();
-                self.bind_pattern_vars(
-                    guard_bb_scrut,
-                    scrut_ty,
-                    &arm.pattern,
-                    &enum_variants_opt,
-                    &enum_variant_field_types,
-                    arm.span,
-                )?;
-                let guard_expr = arm.guard.as_ref().unwrap();
-                let (guard_val, _) = self.lower_thir_expr_req(guard_expr)?;
-                self.builder.push_instr(
-                    IrInstr::CondBr {
-                        cond: guard_val,
-                        then_block: arm_body_bb,
-                        then_args: vec![guard_bb_scrut],
-                        else_block: next_check_bb,
-                        else_args: vec![current_scrut_val],
-                    },
-                    None,
-                );
-
-                (self.scope.clone(), self.cell_vars.clone())
-            } else {
-                let final_cond = if let Some(ref guard_expr) = arm.guard {
-                    let (guard_val, _) = self.lower_thir_expr_req(guard_expr)?;
-                    let and_result = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::BinOp {
-                            result: and_result,
-                            op: BinOp::BitAnd,
-                            lhs: pat_cond,
-                            rhs: guard_val,
-                            ty: IrType::Scalar(DType::Bool),
-                        },
-                        Some(IrType::Scalar(DType::Bool)),
-                    );
-                    and_result
-                } else {
-                    pat_cond
-                };
-
-                self.builder.push_instr(
-                    IrInstr::CondBr {
-                        cond: final_cond,
-                        then_block: arm_body_bb,
-                        then_args: vec![current_scrut_val],
-                        else_block: next_check_bb,
-                        else_args: vec![current_scrut_val],
-                    },
-                    None,
-                );
-
-                (outer_scope.clone(), outer_cells.clone())
-            };
-
-            self.builder.set_current_block(arm_body_bb);
-            self.scope = body_scope;
-            self.cell_vars = body_cells;
-
-            if arm.guard.is_none() || !pattern_has_bindings(&arm.pattern) {
-                self.bind_pattern_vars(
-                    arm_bb_scrut,
-                    scrut_ty,
-                    &arm.pattern,
-                    &enum_variants_opt,
-                    &enum_variant_field_types,
-                    arm.span,
-                )?;
-            }
-
-            let (arm_val, arm_ty) = if keep_ref {
-                self.lower_thir_expr_keep_ref_req(&arm.body)?
-            } else {
-                self.lower_thir_expr_req(&arm.body)?
-            };
-            if !self.builder.is_current_block_terminated() {
-                let arm_scope = self.scope.clone();
-                let rebound_vals = Self::collect_pending_when_rebound_vals(
-                    &rebound_names,
-                    &arm_scope,
-                    &outer_scope,
-                );
-                pending_branches.push((
-                    self.builder.current_block(),
-                    arm_val,
-                    arm_ty,
-                    rebound_vals,
-                    Self::expr_is_shared_borrow_thir(&arm.body),
-                ));
-            }
-
-            current_scrut_val = next_bb_scrut_opt.unwrap_or(scrut_val);
-            current_check_bb = next_check_bb;
-        }
-
-        self.builder.set_current_block(no_match_bb);
-        self.scope = outer_scope.clone();
-        self.cell_vars = outer_cells.clone();
-        let panic_msg = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::ConstStr {
-                result: panic_msg,
-                value: "when: no pattern matched".to_string(),
-            },
-            Some(IrType::Str),
-        );
-        self.builder.push_instr(
-            IrInstr::Panic {
-                msg: panic_msg,
-                span_byte: None,
-            },
-            None,
-        );
-
-        self.scope = outer_scope;
-        self.cell_vars = outer_cells;
-        let result_ty = self.emit_when_merge_branches(
-            merge_bb,
-            &IrType::Scalar(DType::I64),
-            pending_branches,
-            span,
-        );
-        let result = self
-            .builder
-            .add_block_param(merge_bb, Some("when_result"), result_ty.clone());
-        let mut rebound_params = Vec::new();
-        for name in &rebound_names {
-            let Some((_, ty)) = self.scope.get(name) else {
-                continue;
-            };
-            let param = self
-                .builder
-                .add_block_param(merge_bb, Some(name), ty.clone());
-            rebound_params.push((name.clone(), param, ty.clone()));
-        }
-        self.builder.set_current_block(merge_bb);
-        for (name, param, ty) in rebound_params {
-            self.scope.insert(name, (param, ty));
-        }
-        Ok((result, result_ty))
-    }
-
-    /// Lowers `when scrutinee { EnumName.Variant => expr, ... }` to SSA.
-    ///
-    /// Emits a `SwitchVariant` terminator that dispatches to one block per arm,
-    /// each of which produces a value and jumps to a merge block.
-    pub(super) fn lower_when_expr_with_keep_ref(
-        &mut self,
-        scrutinee: &AstExpr,
-        arms: &[AstWhenArm],
-        span: Span,
-        keep_ref: bool,
-    ) -> Result<(ValueId, IrType), LowerError> {
-        if arms.is_empty() {
-            return Err(LowerError::rich(
-                "E0127",
-                crate::diagnostics::Diagnostic::error(
-                    "a `when` needs at least one arm".to_string(),
-                )
-                .with_primary_span((span).start.0, (span).end.0, None),
-            ));
-        }
-
-        // 1. Evaluate the scrutinee.
-        let (scrut_val, scrut_ty) = self.lower_expr(scrutinee)?;
-
-        // Check if this is an option or result pattern match.
-        let is_option_when = arms.iter().any(|a| {
-            matches!(
-                a.pattern,
-                AstWhenPattern::OptionSome { .. } | AstWhenPattern::OptionNone
-            )
-        });
-        let is_result_when = arms.iter().any(|a| {
-            matches!(
-                a.pattern,
-                AstWhenPattern::ResultOk { .. } | AstWhenPattern::ResultErr { .. }
-            )
-        });
-
-        // If any option/result arm has a guard, use chain lowering so that
-        // guards are evaluated correctly with bindings in scope.
-        let option_has_guards = is_option_when && arms.iter().any(|a| a.guard.is_some());
-        let result_has_guards = is_result_when && arms.iter().any(|a| a.guard.is_some());
-
-        if is_option_when && !option_has_guards {
-            return self
-                .lower_option_when_with_keep_ref(scrut_val, &scrut_ty, arms, span, keep_ref);
-        }
-        if is_result_when && !result_has_guards {
-            return self
-                .lower_result_when_with_keep_ref(scrut_val, &scrut_ty, arms, span, keep_ref);
-        }
-
-        // Check if any arm has guards or non-enum patterns (wildcard, literal).
-        // For enum matches with wildcards, use SwitchVariant with default_block.
-        // Only use chain if there are guards or non-enum literal patterns.
-        let is_enum_scrut = matches!(&scrut_ty, IrType::Enum { .. });
-        let has_guard = arms.iter().any(|a| a.guard.is_some());
-
-        // Use chain only if: has guard OR not enum type OR has literal patterns (non-wildcard)
-        let needs_chain = has_guard || !is_enum_scrut;
-        if needs_chain {
-            return self
-                .lower_when_as_chain_with_keep_ref(scrut_val, &scrut_ty, arms, span, keep_ref);
-        }
-
-        // 2. Verify it is an enum type and extract variants.
-        let (enum_name, variants) = match &scrut_ty {
-            IrType::Enum { name, variants } => (name.clone(), variants.clone()),
-            _ => {
-                return Err(LowerError::rich(
-                    "E0124",
-                    crate::diagnostics::Diagnostic::error(format!(
-                        "this `when` matches variants, but the value is `{}`, not a choice",
-                        hints::type_name(&scrut_ty)
-                    ))
-                    .with_primary_span((span).start.0, (span).end.0, None),
-                ));
-            }
-        };
-
-        // 3. Allocate one block per arm and a merge block.
-        let mut arm_blocks: Vec<BlockId> = Vec::new();
-        let mut default_block_opt: Option<BlockId> = None;
-        for (arm_idx, arm) in arms.iter().enumerate() {
-            match &arm.pattern {
-                AstWhenPattern::Wildcard => {
-                    // Wildcard becomes the default block
-                    let bb = self
-                        .builder
-                        .create_block(Some(&format!("when_{}_wildcard", enum_name)));
-                    default_block_opt = Some(bb);
-                    arm_blocks.push(bb);
-                }
-                AstWhenPattern::EnumVariant { .. } => {
-                    // Regular variant arm
-                    arm_blocks.push(
-                        self.builder.create_block(Some(&format!(
-                            "when_{}_{}",
-                            enum_name, arm.variant_name
-                        ))),
-                    );
-                }
-                AstWhenPattern::Or(_) => {
-                    // Or-pattern: allocate one shared body block
-                    arm_blocks.push(
-                        self.builder
-                            .create_block(Some(&format!("when_or_{}", arm_idx))),
-                    );
-                }
-                AstWhenPattern::Binding { .. } => {
-                    // Binding pattern: delegate to chain lowering
-                    return self.lower_when_as_chain_with_keep_ref(
-                        scrut_val, &scrut_ty, arms, span, keep_ref,
-                    );
-                }
-                _ => {
-                    return Err(LowerError::rich("E0103", crate::diagnostics::Diagnostic::error("this pattern cannot match a choice value: use `Choice.Variant` or `Choice.Variant(a, b)`".to_string()).with_primary_span((arm.span).start.0, (arm.span).end.0, None)));
-                }
-            }
-        }
-        let merge_bb = self.builder.create_block(Some("when_merge"));
-
-        // 4. Build the arms list for SwitchVariant (skip wildcard patterns).
-        let mut switch_arms: Vec<(usize, BlockId)> = Vec::new();
-        for (arm_idx, arm) in arms.iter().enumerate() {
-            match &arm.pattern {
-                AstWhenPattern::EnumVariant { variant_name, .. } => {
-                    let variant_idx =
-                        variants
-                            .iter()
-                            .position(|v| v == variant_name)
-                            .ok_or_else(|| {
-                                LowerError::rich(
-                                    "E0122",
-                                    crate::diagnostics::Diagnostic::error(format!(
-                                        "`{1}` has no variant `{0}`",
-                                        variant_name, enum_name
-                                    ))
-                                    .with_primary_span(
-                                        (arm.span).start.0,
-                                        (arm.span).end.0,
-                                        None,
-                                    ),
-                                )
-                            })?;
-                    switch_arms.push((variant_idx, arm_blocks[arm_idx]));
-                }
-                AstWhenPattern::Or(subs) => {
-                    // Or-pattern: each sub-pattern maps to the shared body block
-                    for sub in subs {
-                        if let AstWhenPattern::EnumVariant { variant_name, .. } = sub {
-                            let variant_idx = variants
-                                .iter()
-                                .position(|v| v == variant_name)
-                                .ok_or_else(|| {
-                                    LowerError::rich(
-                                        "E0122",
-                                        crate::diagnostics::Diagnostic::error(format!(
-                                            "`{1}` has no variant `{0}`",
-                                            variant_name, enum_name
-                                        ))
-                                        .with_primary_span(
-                                            (arm.span).start.0,
-                                            (arm.span).end.0,
-                                            None,
-                                        ),
-                                    )
-                                })?;
-                            switch_arms.push((variant_idx, arm_blocks[arm_idx]));
-                        } else {
-                            return Err(LowerError::rich("E0103", crate::diagnostics::Diagnostic::error("this pattern is not supported inside `|` alternatives: give it its own arm".to_string()).with_primary_span((arm.span).start.0, (arm.span).end.0, None)));
-                        }
-                    }
-                }
-                AstWhenPattern::Wildcard => {
-                    // Skip - handled as default_block
-                }
-                _ => {
-                    return Err(LowerError::rich("E0103", crate::diagnostics::Diagnostic::error("this pattern cannot match a choice value: use `Choice.Variant` or `Choice.Variant(a, b)`".to_string()).with_primary_span((arm.span).start.0, (arm.span).end.0, None)));
-                }
-            }
-        }
-
-        // 5. Emit SwitchVariant terminator in the current block.
-        self.builder.push_instr(
-            IrInstr::SwitchVariant {
-                scrutinee: scrut_val,
-                arms: switch_arms,
-                default_block: default_block_opt,
-            },
-            None,
-        );
-
-        // 6. Lower each arm body.
-        // Get the variant field types for this enum so we can emit ExtractVariantField.
-        let variant_field_types: Vec<Vec<IrType>> = self
-            .module
-            .enum_variant_fields(&enum_name)
-            .cloned()
-            .unwrap_or_default();
-
-        let outer_scope = self.scope.clone();
-        let outer_cells = self.cell_vars.clone();
-
-        // Variables the arms assign to must travel to the merge block as block
-        // arguments, exactly as the option and result paths already do. Without
-        // this the assignment was simply *lost*: `when c { C.X => { a = 1; } }`
-        // restored the outer scope afterwards, so `a` kept its old value and the
-        // program silently computed the wrong answer. See known-issues #3.
-        let mut rebound_names: Vec<String> = Vec::new();
-        for arm in arms {
-            collect_rebound_vars_in_expr(&arm.body, &mut rebound_names);
-        }
-        rebound_names
-            .retain(|name| outer_scope.contains_key(name) && !outer_cells.contains_key(name));
-
-        let mut pending_branches: Vec<(BlockId, ValueId, IrType, Vec<ValueId>, bool)> = Vec::new();
-        for (arm, &arm_bb) in arms.iter().zip(arm_blocks.iter()) {
-            self.scope = outer_scope.clone();
-            self.cell_vars = outer_cells.clone();
-            self.builder.set_current_block(arm_bb);
-
-            // Emit ExtractVariantField instructions for pattern bindings.
-            if let AstWhenPattern::EnumVariant {
-                variant_name,
-                bindings,
-                ..
-            } = &arm.pattern
-            {
-                if !bindings.is_empty() {
-                    // Find the variant index for field type lookup.
-                    let vidx = variants.iter().position(|v| v == variant_name);
-                    let empty_fields: Vec<IrType> = Vec::new();
-                    let field_types: &Vec<IrType> = vidx
-                        .and_then(|i| variant_field_types.get(i))
-                        .unwrap_or(&empty_fields);
-                    let variant_idx = vidx.unwrap_or(0);
-                    if bindings.len() > field_types.len() {
-                        return Err(LowerError::rich(
-                            "E0125",
-                            crate::diagnostics::Diagnostic::error(format!(
-                                "`{enum_name}.{variant_name}` has {} field{}, but the pattern binds {}",
-                                field_types.len(),
-                                if field_types.len() == 1 { "" } else { "s" },
-                                bindings.len()
-                            ))
-                            .with_code("E0125")
-                            .with_primary_span(arm.span.start.0, arm.span.end.0, None),
-                        ));
-                    }
-                    for (field_idx, binding_name) in bindings.iter().enumerate() {
-                        let field_ty = field_types[field_idx].clone();
-                        let result = self.builder.fresh_value();
-                        self.builder.push_instr(
-                            IrInstr::ExtractVariantField {
-                                result,
-                                operand: scrut_val,
-                                variant_idx,
-                                field_idx,
-                                result_ty: field_ty.clone(),
-                            },
-                            Some(field_ty.clone()),
-                        );
-                        self.bind_scope_var(binding_name.clone(), result, field_ty);
-                    }
-                }
-            }
-
-            let (arm_val, arm_ty) = if keep_ref {
-                self.lower_expr_keep_ref(&arm.body)?
-            } else {
-                self.lower_expr(&arm.body)?
-            };
-            if !self.builder.is_current_block_terminated() {
-                let arm_scope = self.scope.clone();
-                let rebound_vals = Self::collect_pending_when_rebound_vals(
-                    &rebound_names,
-                    &arm_scope,
-                    &outer_scope,
-                );
-                pending_branches.push((
-                    self.builder.current_block(),
-                    arm_val,
-                    arm_ty,
-                    rebound_vals,
-                    Self::expr_is_shared_borrow_ast(&arm.body),
-                ));
-            }
-        }
-        self.scope = outer_scope;
-        self.cell_vars = outer_cells;
-
-        let result_ty = self.emit_when_merge_branches(
-            merge_bb,
-            &IrType::Scalar(DType::I64),
-            pending_branches,
-            span,
-        );
-
-        // 7. Merge block receives the result, then the rebound variables.
-        let result = self
-            .builder
-            .add_block_param(merge_bb, Some("when_result"), result_ty.clone());
-        let mut rebound_params = Vec::new();
-        for name in &rebound_names {
-            let Some((_, ty)) = self.scope.get(name).cloned() else {
-                continue;
-            };
-            let param = self
-                .builder
-                .add_block_param(merge_bb, Some(name), ty.clone());
-            rebound_params.push((name.clone(), param, ty));
-        }
-        self.builder.set_current_block(merge_bb);
-        for (name, param, ty) in rebound_params {
-            self.scope.insert(name, (param, ty));
-        }
-
-        Ok((result, result_ty))
-    }
-
-    /// Lowers `when opt_val { some(x) => body, none => body }` for option types.
-    pub(super) fn lower_option_when_with_keep_ref(
-        &mut self,
-        scrut_val: ValueId,
-        scrut_ty: &IrType,
-        arms: &[AstWhenArm],
-        span: Span,
-        keep_ref: bool,
-    ) -> Result<(ValueId, IrType), LowerError> {
-        // Extract inner type from option type.
-        let inner_ty = match scrut_ty {
-            IrType::Option(inner) => (**inner).clone(),
-            other => {
-                return Err(LowerError::TypeMismatch {
-                    expected: "an option, for `some`/`none` arms".into(),
-                    found: other.to_string(),
-                    span,
-                })
-            }
-        };
-        // Find the some and none arms.
-        let some_arm = arms
-            .iter()
-            .find(|a| matches!(a.pattern, AstWhenPattern::OptionSome { .. }));
-        let none_arm = arms
-            .iter()
-            .find(|a| matches!(a.pattern, AstWhenPattern::OptionNone))
-            .or_else(|| {
-                arms.iter()
-                    .find(|a| matches!(a.pattern, AstWhenPattern::Wildcard))
-            });
-
-        if some_arm.is_none() && none_arm.is_none() {
-            return Err(LowerError::rich(
-                "E0127",
-                crate::diagnostics::Diagnostic::error(
-                    "a `when` on an option needs `some(...)` and `none` arms".to_string(),
-                )
-                .with_primary_span((span).start.0, (span).end.0, None),
-            ));
-        }
-
-        // Emit IsSome test.
-        let is_some_result = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::IsSome {
-                result: is_some_result,
-                operand: scrut_val,
-            },
-            Some(IrType::Scalar(DType::Bool)),
-        );
-
-        let some_bb = self.builder.create_block(Some("option_some"));
-        let none_bb = self.builder.create_block(Some("option_none"));
-        let merge_bb = self.builder.create_block(Some("option_merge"));
-
-        let outer_scope = self.scope.clone();
-        let outer_cells = self.cell_vars.clone();
-        let mut rebound_names = Vec::new();
-        for arm in arms {
-            collect_rebound_vars_in_expr(&arm.body, &mut rebound_names);
-        }
-        rebound_names
-            .retain(|name| outer_scope.contains_key(name) && !outer_cells.contains_key(name));
-
-        let unit_ty = IrType::Scalar(DType::I64);
-
-        // When only one arm is present the whole expression evaluates to unit (i64 0).
-        // When both arms are present the result type comes from the arm bodies.
-        let partial = some_arm.is_none() || none_arm.is_none();
-
-        // Pre-compute a unit value in the current (pre-branch) block BEFORE the CondBr
-        // terminates the block, so it's accessible from both successor arms.
-        let unit_val = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::ConstInt {
-                result: unit_val,
-                value: 0,
-                ty: unit_ty.clone(),
-            },
-            Some(unit_ty.clone()),
-        );
-
-        self.builder.push_instr(
-            IrInstr::CondBr {
-                cond: is_some_result,
-                then_block: some_bb,
-                then_args: vec![],
-                else_block: none_bb,
-                else_args: vec![],
-            },
-            None,
-        );
-
-        let mut pending_branches: Vec<(BlockId, ValueId, IrType, Vec<ValueId>, bool)> = Vec::new();
-
-        // Some branch.
-        self.builder.set_current_block(some_bb);
-        self.scope = outer_scope.clone();
-        self.cell_vars = outer_cells.clone();
-        let (some_val, some_ty, some_is_shared, result_ty): (
-            ValueId,
-            IrType,
-            bool,
-            Option<IrType>,
-        ) = if let Some(arm) = some_arm {
-            // Bind the inner value if a name was given.
-            if let AstWhenPattern::OptionSome {
-                binding: Some(ref bind_name),
-            } = arm.pattern
-            {
-                // Unwrap the option to get the inner value.
-                let unwrapped = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::OptionUnwrap {
-                        result: unwrapped,
-                        operand: scrut_val,
-                        result_ty: inner_ty.clone(),
-                    },
-                    Some(inner_ty.clone()),
-                );
-                self.bind_scope_var(bind_name.clone(), unwrapped, inner_ty.clone());
-            }
-            let (v, ty) = if keep_ref {
-                self.lower_expr_keep_ref(&arm.body)?
-            } else {
-                self.lower_expr(&arm.body)?
-            };
-            // The covered arm keeps its value even when the match is partial.
-            // Discarding it here is what made `when o { some(x) => x }` return
-            // 0 for every input (#54).
-            (
-                v,
-                ty.clone(),
-                Self::expr_is_shared_borrow_ast(&arm.body),
-                Some(ty),
-            )
-        } else {
-            (unit_val, unit_ty.clone(), false, Some(unit_ty.clone()))
-        };
-        if !self.builder.is_current_block_terminated() {
-            let some_scope = self.scope.clone();
-            let rebound_vals =
-                Self::collect_pending_when_rebound_vals(&rebound_names, &some_scope, &outer_scope);
-            pending_branches.push((
-                self.builder.current_block(),
-                some_val,
-                some_ty,
-                rebound_vals,
-                some_is_shared,
-            ));
-        }
-
-        // None branch.
-        self.builder.set_current_block(none_bb);
-        self.scope = outer_scope.clone();
-        self.cell_vars = outer_cells.clone();
-        let (none_val, none_ty, none_is_shared) = if let Some(arm) = none_arm {
-            let (v, ty) = if keep_ref {
-                self.lower_expr_keep_ref(&arm.body)?
-            } else {
-                self.lower_expr(&arm.body)?
-            };
-            (v, ty, Self::expr_is_shared_borrow_ast(&arm.body))
-        } else if partial {
-            // No `none` arm. The branch still needs a value of the same type as
-            // the arm that *is* present, so the merge stays well-typed.
-            let def_ty = match result_ty.clone() {
-                Some(IrType::MutRef(inner)) => *inner,
-                Some(t) => t,
-                None => unit_ty.clone(),
-            };
-            (self.emit_default_value(&def_ty), def_ty, false)
-        } else {
-            (unit_val, unit_ty.clone(), false)
-        };
-        if !self.builder.is_current_block_terminated() {
-            let none_scope = self.scope.clone();
-            let rebound_vals =
-                Self::collect_pending_when_rebound_vals(&rebound_names, &none_scope, &outer_scope);
-            pending_branches.push((
-                self.builder.current_block(),
-                none_val,
-                none_ty,
-                rebound_vals,
-                none_is_shared,
-            ));
-        }
-
-        self.scope = outer_scope;
-        self.cell_vars = outer_cells;
-        let result_ty = self.emit_when_merge_branches(merge_bb, &unit_ty, pending_branches, span);
-        let result =
-            self.builder
-                .add_block_param(merge_bb, Some("option_result"), result_ty.clone());
-        let mut rebound_params = Vec::new();
-        for name in &rebound_names {
-            let Some((_, ty)) = self.scope.get(name) else {
-                continue;
-            };
-            let param = self
-                .builder
-                .add_block_param(merge_bb, Some(name), ty.clone());
-            rebound_params.push((name.clone(), param, ty.clone()));
-        }
-        self.builder.set_current_block(merge_bb);
-        for (name, param, ty) in rebound_params {
-            self.scope.insert(name, (param, ty));
-        }
-        Ok((result, result_ty))
-    }
-
-    /// Lowers `when res_val { ok(x) => body, err(e) => body }` for result types.
-    pub(super) fn lower_result_when_with_keep_ref(
-        &mut self,
-        scrut_val: ValueId,
-        scrut_ty: &IrType,
-        arms: &[AstWhenArm],
-        span: Span,
-        keep_ref: bool,
-    ) -> Result<(ValueId, IrType), LowerError> {
-        let (ok_inner_ty, err_inner_ty) = match scrut_ty {
-            IrType::ResultType(ok, err) => ((**ok).clone(), (**err).clone()),
-            other => {
-                return Err(LowerError::TypeMismatch {
-                    expected: "a result, for `ok`/`err` arms".into(),
-                    found: other.to_string(),
-                    span,
-                })
-            }
-        };
-        let ok_arm = arms
-            .iter()
-            .find(|a| matches!(a.pattern, AstWhenPattern::ResultOk { .. }));
-        let err_arm = arms
-            .iter()
-            .find(|a| matches!(a.pattern, AstWhenPattern::ResultErr { .. }))
-            .or_else(|| {
-                arms.iter()
-                    .find(|a| matches!(a.pattern, AstWhenPattern::Wildcard))
-            });
-
-        if ok_arm.is_none() && err_arm.is_none() {
-            return Err(LowerError::rich(
-                "E0127",
-                crate::diagnostics::Diagnostic::error(
-                    "a `when` on a result needs `ok(...)` and `err(...)` arms".to_string(),
-                )
-                .with_primary_span((span).start.0, (span).end.0, None),
-            ));
-        }
-
-        // Emit IsOk test.
-        let is_ok_result = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::IsOk {
-                result: is_ok_result,
-                operand: scrut_val,
-            },
-            Some(IrType::Scalar(DType::Bool)),
-        );
-
-        let ok_bb = self.builder.create_block(Some("result_ok"));
-        let err_bb = self.builder.create_block(Some("result_err"));
-        let merge_bb = self.builder.create_block(Some("result_merge"));
-
-        let outer_scope = self.scope.clone();
-        let outer_cells = self.cell_vars.clone();
-        let mut rebound_names = Vec::new();
-        for arm in arms {
-            collect_rebound_vars_in_expr(&arm.body, &mut rebound_names);
-        }
-        rebound_names
-            .retain(|name| outer_scope.contains_key(name) && !outer_cells.contains_key(name));
-
-        let unit_ty = IrType::Scalar(DType::I64);
-
-        // When only one arm is present the whole expression evaluates to unit (i64 0).
-        let partial = ok_arm.is_none() || err_arm.is_none();
-
-        // Pre-compute unit value BEFORE the CondBr terminates the block,
-        // so it's accessible from both successor arms.
-        let unit_val = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::ConstInt {
-                result: unit_val,
-                value: 0,
-                ty: unit_ty.clone(),
-            },
-            Some(unit_ty.clone()),
-        );
-
-        self.builder.push_instr(
-            IrInstr::CondBr {
-                cond: is_ok_result,
-                then_block: ok_bb,
-                then_args: vec![],
-                else_block: err_bb,
-                else_args: vec![],
-            },
-            None,
-        );
-
-        let mut pending_branches: Vec<(BlockId, ValueId, IrType, Vec<ValueId>, bool)> = Vec::new();
-
-        // Ok branch.
-        self.builder.set_current_block(ok_bb);
-        self.scope = outer_scope.clone();
-        self.cell_vars = outer_cells.clone();
-        let (ok_val, ok_ty, ok_is_shared, result_ty): (ValueId, IrType, bool, Option<IrType>) =
-            if let Some(arm) = ok_arm {
-                if let AstWhenPattern::ResultOk {
-                    binding: Some(ref bind_name),
-                } = arm.pattern
-                {
-                    let unwrapped = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::ResultUnwrap {
-                            result: unwrapped,
-                            operand: scrut_val,
-                            result_ty: ok_inner_ty.clone(),
-                        },
-                        Some(ok_inner_ty.clone()),
-                    );
-                    self.bind_scope_var(bind_name.clone(), unwrapped, ok_inner_ty.clone());
-                }
-                let (v, ty) = if keep_ref {
-                    self.lower_expr_keep_ref(&arm.body)?
-                } else {
-                    self.lower_expr(&arm.body)?
-                };
-                // The covered arm keeps its value even when the match is partial;
-                // see the same fix in `lower_option_when` (#54).
-                (
-                    v,
-                    ty.clone(),
-                    Self::expr_is_shared_borrow_ast(&arm.body),
-                    Some(ty),
-                )
-            } else {
-                (unit_val, unit_ty.clone(), false, Some(unit_ty.clone()))
-            };
-        if !self.builder.is_current_block_terminated() {
-            let ok_scope = self.scope.clone();
-            let rebound_vals =
-                Self::collect_pending_when_rebound_vals(&rebound_names, &ok_scope, &outer_scope);
-            pending_branches.push((
-                self.builder.current_block(),
-                ok_val,
-                ok_ty,
-                rebound_vals,
-                ok_is_shared,
-            ));
-        }
-
-        // Err branch.
-        self.builder.set_current_block(err_bb);
-        self.scope = outer_scope.clone();
-        self.cell_vars = outer_cells.clone();
-        let (err_val, err_ty, err_is_shared) = if let Some(arm) = err_arm {
-            if let AstWhenPattern::ResultErr {
-                binding: Some(ref bind_name),
-            } = arm.pattern
-            {
-                let unwrapped = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::ResultUnwrapErr {
-                        result: unwrapped,
-                        operand: scrut_val,
-                        result_ty: err_inner_ty.clone(),
-                    },
-                    Some(err_inner_ty.clone()),
-                );
-                self.bind_scope_var(bind_name.clone(), unwrapped, err_inner_ty.clone());
-            }
-            let (v, ty) = if keep_ref {
-                self.lower_expr_keep_ref(&arm.body)?
-            } else {
-                self.lower_expr(&arm.body)?
-            };
-            (v, ty, Self::expr_is_shared_borrow_ast(&arm.body))
-        } else if partial {
-            // No `err` arm: the branch still needs a value of the arm's type so
-            // the merge stays well-typed.
-            let def_ty = match result_ty.clone() {
-                Some(IrType::MutRef(inner)) => *inner,
-                Some(t) => t,
-                None => unit_ty.clone(),
-            };
-            (self.emit_default_value(&def_ty), def_ty, false)
-        } else {
-            (unit_val, unit_ty.clone(), false)
-        };
-        if !self.builder.is_current_block_terminated() {
-            let err_scope = self.scope.clone();
-            let rebound_vals =
-                Self::collect_pending_when_rebound_vals(&rebound_names, &err_scope, &outer_scope);
-            pending_branches.push((
-                self.builder.current_block(),
-                err_val,
-                err_ty,
-                rebound_vals,
-                err_is_shared,
-            ));
-        }
-
-        self.scope = outer_scope;
-        self.cell_vars = outer_cells;
-        let result_ty = self.emit_when_merge_branches(merge_bb, &unit_ty, pending_branches, span);
-        let result =
-            self.builder
-                .add_block_param(merge_bb, Some("result_result"), result_ty.clone());
-        let mut rebound_params = Vec::new();
-        for name in &rebound_names {
-            let Some((_, ty)) = self.scope.get(name) else {
-                continue;
-            };
-            let param = self
-                .builder
-                .add_block_param(merge_bb, Some(name), ty.clone());
-            rebound_params.push((name.clone(), param, ty.clone()));
-        }
-        self.builder.set_current_block(merge_bb);
-        for (name, param, ty) in rebound_params {
-            self.scope.insert(name, (param, ty));
-        }
-        Ok((result, result_ty))
-    }
-
-    /// Lowers a `when` expression as an if-else chain.
-    ///
-    /// Used for:
-    /// - Arms with guards (`pattern if cond =>`)
-    /// - Wildcard patterns (`_`)
-    /// - Literal patterns (integer, bool, string)
-    /// - Enum patterns when guards or wildcards are mixed in
-    pub(super) fn lower_when_as_chain_with_keep_ref(
-        &mut self,
-        scrut_val: ValueId,
-        scrut_ty: &IrType,
-        arms: &[AstWhenArm],
-        span: Span,
-        keep_ref: bool,
-    ) -> Result<(ValueId, IrType), LowerError> {
-        // Create a merge block that all arms jump to with their result value.
-        let merge_bb = self.builder.create_block(Some("when_merge"));
-
-        // Pre-allocate: we'll build the chain from first arm to last.
-        // We need a "no-match" fallback block (panic or unreachable) for non-exhaustive matches.
-        // But we emit a runtime panic for safety.
-        let no_match_bb = self.builder.create_block(Some("when_no_match"));
-        let _no_match_scrut = self
-            .builder
-            .add_block_param(no_match_bb, None, scrut_ty.clone());
-
-        let outer_scope = self.scope.clone();
-        let outer_cells = self.cell_vars.clone();
-        let mut rebound_names = Vec::new();
-        for arm in arms {
-            collect_rebound_vars_in_expr(&arm.body, &mut rebound_names);
-        }
-        rebound_names
-            .retain(|name| outer_scope.contains_key(name) && !outer_cells.contains_key(name));
-
-        let mut pending_branches: Vec<(BlockId, ValueId, IrType, Vec<ValueId>, bool)> = Vec::new();
-
-        // Extract enum variant info if scrutinee is an enum.
-        let (enum_name_opt, enum_variants_opt): (Option<String>, Option<Vec<String>>) =
-            if let IrType::Enum { name, variants } = scrut_ty {
-                (Some(name.clone()), Some(variants.clone()))
-            } else {
-                (None, None)
-            };
-        let enum_variant_field_types: Vec<Vec<IrType>> = if let Some(ref ename) = enum_name_opt {
-            self.module
-                .enum_variant_fields(ename)
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
-        // We chain arms: for each arm, emit:
-        //   current_bb: cond = (pattern_matches && guard?)
-        //               condBr cond -> arm_body_bb, next_check_bb
-        //   arm_body_bb: bind vars, lower body, br merge_bb
-        //   next_check_bb: (next iteration's current_bb)
-        let mut current_check_bb = self.builder.current_block();
-        // The initial scrutinee value (from entry block or expression result)
-        let mut current_scrut_val = scrut_val;
-
-        for (arm_idx, arm) in arms.iter().enumerate() {
-            let is_last = arm_idx == arms.len() - 1;
-            let has_guard_with_bindings = arm.guard.is_some() && pattern_has_bindings(&arm.pattern);
-
-            // IMPORTANT: create bind_guard_bb BEFORE arm_body_bb so the validator's
-            // linear block scan sees value definitions before their uses.
-            let (bind_guard_bb_opt, guard_bb_scrut_opt) = if has_guard_with_bindings {
-                let bb = self
-                    .builder
-                    .create_block(Some(&format!("when_guard_{}", arm_idx)));
-                let scrut_param = self.builder.add_block_param(bb, None, scrut_ty.clone());
-                (Some(bb), Some(scrut_param))
-            } else {
-                (None, None)
-            };
-
-            // Create the arm body block.
-            let arm_body_bb = self
-                .builder
-                .create_block(Some(&format!("when_arm_{}", arm_idx)));
-            let arm_bb_scrut = self
-                .builder
-                .add_block_param(arm_body_bb, None, scrut_ty.clone());
-
-            // Create the next-check block (reuse no_match_bb for last arm).
-            let (next_check_bb, next_bb_scrut_opt) = if is_last {
-                (no_match_bb, None)
-            } else {
-                let bb = self
-                    .builder
-                    .create_block(Some(&format!("when_check_{}", arm_idx + 1)));
-                let scrut_param = self.builder.add_block_param(bb, None, scrut_ty.clone());
-                (bb, Some(scrut_param))
-            };
-
-            // Emit the pattern match condition into current_check_bb.
-            self.builder.set_current_block(current_check_bb);
-            self.scope = outer_scope.clone();
-            self.cell_vars = outer_cells.clone();
-
-            // Compute the pattern condition (tag check only, no extraction).
-            let pat_cond = self.emit_pattern_condition(
-                current_scrut_val,
-                scrut_ty,
-                &arm.pattern,
-                &enum_name_opt,
-                &enum_variants_opt,
-                span,
-            )?;
-
-            // If guard is present AND pattern has extractable bindings, use a 3-block approach:
-            //   check_bb → (pat matches?) → bind_guard_bb → (guard?) → arm_body_bb
-            // This ensures bindings are available to the guard expression.
-            let (body_scope, body_cells) = if let Some(bind_guard_bb) = bind_guard_bb_opt {
-                let guard_bb_scrut = guard_bb_scrut_opt.unwrap_or(current_scrut_val);
-                // In check_bb: branch on pattern condition.
-                self.builder.push_instr(
-                    IrInstr::CondBr {
-                        cond: pat_cond,
-                        then_block: bind_guard_bb,
-                        then_args: vec![current_scrut_val],
-                        else_block: next_check_bb,
-                        else_args: vec![current_scrut_val],
-                    },
-                    None,
-                );
-
-                // In bind_guard_bb: emit bindings, evaluate guard.
-                self.builder.set_current_block(bind_guard_bb);
-                self.scope = outer_scope.clone();
-                self.cell_vars = outer_cells.clone();
-                self.bind_pattern_vars(
-                    guard_bb_scrut,
-                    scrut_ty,
-                    &arm.pattern,
-                    &enum_variants_opt,
-                    &enum_variant_field_types,
-                    arm.span,
-                )?;
-                let guard_expr = arm.guard.as_ref().unwrap();
-                let (guard_val, _) = self.lower_expr(guard_expr)?;
-                self.builder.push_instr(
-                    IrInstr::CondBr {
-                        cond: guard_val,
-                        then_block: arm_body_bb,
-                        then_args: vec![guard_bb_scrut],
-                        else_block: next_check_bb,
-                        else_args: vec![current_scrut_val],
-                    },
-                    None,
-                );
-
-                // Body scope carries the bindings from bind_guard_bb.
-                (self.scope.clone(), self.cell_vars.clone())
-            } else {
-                // Simple case: combine pat_cond + optional guard in single block.
-                let final_cond = if let Some(ref guard_expr) = arm.guard {
-                    let (guard_val, _) = self.lower_expr(guard_expr)?;
-                    let and_result = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::BinOp {
-                            result: and_result,
-                            op: BinOp::BitAnd,
-                            lhs: pat_cond,
-                            rhs: guard_val,
-                            ty: IrType::Scalar(DType::Bool),
-                        },
-                        Some(IrType::Scalar(DType::Bool)),
-                    );
-                    and_result
-                } else {
-                    pat_cond
-                };
-
-                self.builder.push_instr(
-                    IrInstr::CondBr {
-                        cond: final_cond,
-                        then_block: arm_body_bb,
-                        then_args: vec![current_scrut_val],
-                        else_block: next_check_bb,
-                        else_args: vec![current_scrut_val],
-                    },
-                    None,
-                );
-
-                (outer_scope.clone(), outer_cells.clone())
-            };
-
-            // Emit arm body block.
-            self.builder.set_current_block(arm_body_bb);
-            self.scope = body_scope;
-            self.cell_vars = body_cells;
-
-            // Bind pattern variables (no-op if already bound by bind_guard_bb path).
-            if arm.guard.is_none() || !pattern_has_bindings(&arm.pattern) {
-                self.bind_pattern_vars(
-                    arm_bb_scrut,
-                    scrut_ty,
-                    &arm.pattern,
-                    &enum_variants_opt,
-                    &enum_variant_field_types,
-                    arm.span,
-                )?;
-            }
-
-            let (arm_val, arm_ty) = if keep_ref {
-                self.lower_expr_keep_ref(&arm.body)?
-            } else {
-                self.lower_expr(&arm.body)?
-            };
-            if !self.builder.is_current_block_terminated() {
-                let arm_scope = self.scope.clone();
-                let rebound_vals = Self::collect_pending_when_rebound_vals(
-                    &rebound_names,
-                    &arm_scope,
-                    &outer_scope,
-                );
-                pending_branches.push((
-                    self.builder.current_block(),
-                    arm_val,
-                    arm_ty,
-                    rebound_vals,
-                    Self::expr_is_shared_borrow_ast(&arm.body),
-                ));
-            }
-
-            // Update current scrutinee value for next iteration (from next_check_bb's block parameter)
-            current_scrut_val = next_bb_scrut_opt.unwrap_or(scrut_val);
-            current_check_bb = next_check_bb;
-        }
-
-        // Emit the no-match block (runtime panic).
-        self.builder.set_current_block(no_match_bb);
-        self.scope = outer_scope.clone();
-        self.cell_vars = outer_cells.clone();
-        let panic_msg = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::ConstStr {
-                result: panic_msg,
-                value: "when: no pattern matched".to_string(),
-            },
-            Some(IrType::Str),
-        );
-        self.builder.push_instr(
-            IrInstr::Panic {
-                msg: panic_msg,
-                span_byte: None,
-            },
-            None,
-        );
-        // Panic is now a terminator; we do not need a dummy branch to merge_bb.
-
-        self.scope = outer_scope;
-        self.cell_vars = outer_cells;
-        let result_ty = self.emit_when_merge_branches(
-            merge_bb,
-            &IrType::Scalar(DType::I64),
-            pending_branches,
-            span,
-        );
-        let result = self
-            .builder
-            .add_block_param(merge_bb, Some("when_result"), result_ty.clone());
-        let mut rebound_params = Vec::new();
-        for name in &rebound_names {
-            let Some((_, ty)) = self.scope.get(name) else {
-                continue;
-            };
-            let param = self
-                .builder
-                .add_block_param(merge_bb, Some(name), ty.clone());
-            rebound_params.push((name.clone(), param, ty.clone()));
-        }
-        self.builder.set_current_block(merge_bb);
-        for (name, param, ty) in rebound_params {
-            self.scope.insert(name, (param, ty));
-        }
-        Ok((result, result_ty))
-    }
-
-    /// Emits instructions computing a bool condition for whether `scrut_val` matches `pattern`.
-    pub(super) fn emit_pattern_condition(
-        &mut self,
-        scrut_val: ValueId,
-        scrut_ty: &IrType,
-        pattern: &AstWhenPattern,
-        enum_name_opt: &Option<String>,
-        enum_variants_opt: &Option<Vec<String>>,
-        span: Span,
-    ) -> Result<ValueId, LowerError> {
-        match pattern {
-            AstWhenPattern::Binding { pattern: inner, .. } => self.emit_pattern_condition(
-                scrut_val,
-                scrut_ty,
-                inner,
-                enum_name_opt,
-                enum_variants_opt,
-                span,
-            ),
-            AstWhenPattern::Struct {
-                struct_name,
-                fields,
-                ..
-            } => {
-                // Struct pattern: look up the struct def, extract field indices, check sub-patterns.
-                let bool_ty = IrType::Scalar(DType::Bool);
-                let def = self.module.struct_def(struct_name).ok_or_else(|| {
-                    LowerError::rich(
-                        "E0111",
+                        "E0122",
                         crate::diagnostics::Diagnostic::error(format!(
-                            "unknown record `{}` in this pattern",
-                            struct_name
+                            "`{name}` has no variant `{variant_name}`"
                         ))
                         .with_primary_span(
-                            (span).start.0,
-                            (span).end.0,
+                            arm.span.start.0,
+                            arm.span.end.0,
                             None,
                         ),
-                    )
-                })?;
-                let field_map: HashMap<String, (usize, IrType)> = def
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (n, t))| (n.clone(), (i, t.clone())))
-                    .collect();
-                let mut all_ok = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::ConstBool {
-                        result: all_ok,
-                        value: true,
-                    },
-                    Some(bool_ty.clone()),
-                );
-                for (field_name, sub_pat) in fields {
-                    let (field_idx, field_ty) = field_map.get(field_name).ok_or_else(|| {
-                        LowerError::rich(
-                            "E0113",
-                            crate::diagnostics::Diagnostic::error(format!(
-                                "`{1}` has no field `{0}`",
-                                field_name, struct_name
-                            ))
-                            .with_primary_span(
-                                (span).start.0,
-                                (span).end.0,
-                                None,
-                            ),
-                        )
-                    })?;
-                    let field_val = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::GetField {
-                            result: field_val,
-                            base: scrut_val,
-                            field_index: *field_idx,
-                            result_ty: field_ty.clone(),
-                        },
-                        Some(field_ty.clone()),
-                    );
-                    let sub_cond = match sub_pat {
-                        AstWhenPattern::EnumVariant { enum_name, .. } if enum_name.is_empty() => {
-                            let t = self.builder.fresh_value();
-                            self.builder.push_instr(
-                                IrInstr::ConstBool {
-                                    result: t,
-                                    value: true,
-                                },
-                                Some(bool_ty.clone()),
-                            );
-                            t
-                        }
-                        AstWhenPattern::Wildcard => {
-                            let t = self.builder.fresh_value();
-                            self.builder.push_instr(
-                                IrInstr::ConstBool {
-                                    result: t,
-                                    value: true,
-                                },
-                                Some(bool_ty.clone()),
-                            );
-                            t
-                        }
-                        other => self.emit_pattern_condition(
-                            field_val, field_ty, other, &None, &None, span,
-                        )?,
-                    };
-                    let new_ok = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::BinOp {
-                            result: new_ok,
-                            op: BinOp::BitAnd,
-                            lhs: all_ok,
-                            rhs: sub_cond,
-                            ty: bool_ty.clone(),
-                        },
-                        Some(bool_ty.clone()),
-                    );
-                    all_ok = new_ok;
-                }
-                Ok(all_ok)
-            }
-            AstWhenPattern::Wildcard => {
-                // Always matches: emit `true`.
-                let result = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::ConstBool {
-                        result,
-                        value: true,
-                    },
-                    Some(IrType::Scalar(DType::Bool)),
-                );
-                Ok(result)
-            }
-            AstWhenPattern::IntLit(n) => {
-                // scrutinee == n
-                let lit_val = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::ConstInt {
-                        result: lit_val,
-                        value: *n,
-                        ty: scrut_ty.clone(),
-                    },
-                    Some(scrut_ty.clone()),
-                );
-                let result = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::BinOp {
-                        result,
-                        op: BinOp::CmpEq,
-                        lhs: scrut_val,
-                        rhs: lit_val,
-                        ty: scrut_ty.clone(),
-                    },
-                    Some(IrType::Scalar(DType::Bool)),
-                );
-                Ok(result)
-            }
-            AstWhenPattern::FloatLit(f) => {
-                // scrutinee == f (float comparison)
-                let f64_ty = IrType::Scalar(DType::F64);
-                let lit_val = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::ConstFloat {
-                        result: lit_val,
-                        value: *f,
-                        ty: f64_ty.clone(),
-                    },
-                    Some(f64_ty.clone()),
-                );
-                let result = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::BinOp {
-                        result,
-                        op: BinOp::CmpEq,
-                        lhs: scrut_val,
-                        rhs: lit_val,
-                        ty: f64_ty.clone(),
-                    },
-                    Some(IrType::Scalar(DType::Bool)),
-                );
-                Ok(result)
-            }
-            AstWhenPattern::BoolLit(b) => {
-                // scrutinee == b
-                let lit_val = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::ConstBool {
-                        result: lit_val,
-                        value: *b,
-                    },
-                    Some(IrType::Scalar(DType::Bool)),
-                );
-                let result = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::BinOp {
-                        result,
-                        op: BinOp::CmpEq,
-                        lhs: scrut_val,
-                        rhs: lit_val,
-                        ty: scrut_ty.clone(),
-                    },
-                    Some(IrType::Scalar(DType::Bool)),
-                );
-                Ok(result)
-            }
-            AstWhenPattern::StringLit(s) => {
-                // StrEq(scrutinee, s)
-                let str_val = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::ConstStr {
-                        result: str_val,
-                        value: s.clone(),
-                    },
-                    Some(IrType::Str),
-                );
-                let result = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::StrEq {
-                        result,
-                        lhs: scrut_val,
-                        rhs: str_val,
-                    },
-                    Some(IrType::Scalar(DType::Bool)),
-                );
-                Ok(result)
-            }
-            AstWhenPattern::Tuple(subs) => {
-                // For a tuple pattern (a, b, ...): extract each element and check each sub-pattern.
-                // Pure bindings (EnumVariant with empty enum_name) always succeed.
-                // Literal sub-patterns (IntLit, BoolLit, StringLit) emit a check.
-                // All checks are AND-ed together.
-                let bool_ty = IrType::Scalar(DType::Bool);
-                let tuple_elems = match scrut_ty {
-                    IrType::Tuple(ref elems) => elems.clone(),
-                    _ => {
-                        return Err(LowerError::rich(
-                            "E0124",
-                            crate::diagnostics::Diagnostic::error(format!(
-                                "a tuple pattern cannot match `{}`",
-                                hints::type_name(scrut_ty)
-                            ))
-                            .with_primary_span(
-                                (span).start.0,
-                                (span).end.0,
-                                None,
-                            ),
-                        ))
-                    }
+                    ));
                 };
-                let mut all_ok = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::ConstBool {
-                        result: all_ok,
-                        value: true,
-                    },
-                    Some(bool_ty.clone()),
-                );
-                for (i, sub) in subs.iter().enumerate() {
-                    let elem_ty = tuple_elems
-                        .get(i)
-                        .cloned()
-                        .unwrap_or(IrType::Scalar(DType::I64));
-                    let elem_val = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::GetElement {
-                            result: elem_val,
-                            base: scrut_val,
-                            index: i,
-                            result_ty: elem_ty.clone(),
-                        },
-                        Some(elem_ty.clone()),
-                    );
-                    // Check sub-pattern
-                    let sub_ok = match sub {
-                        // Binding or wildcard: always true
-                        AstWhenPattern::EnumVariant {
-                            enum_name,
-                            variant_name,
-                            ..
-                        } if enum_name.is_empty() => {
-                            // Bind this element under variant_name (handled separately in bindings)
-                            let _ = variant_name;
-                            let t = self.builder.fresh_value();
-                            self.builder.push_instr(
-                                IrInstr::ConstBool {
-                                    result: t,
-                                    value: true,
-                                },
-                                Some(bool_ty.clone()),
-                            );
-                            t
-                        }
-                        AstWhenPattern::Wildcard => {
-                            let t = self.builder.fresh_value();
-                            self.builder.push_instr(
-                                IrInstr::ConstBool {
-                                    result: t,
-                                    value: true,
-                                },
-                                Some(bool_ty.clone()),
-                            );
-                            t
-                        }
-                        other => self.emit_pattern_condition(
-                            elem_val, &elem_ty, other, &None, &None, span,
-                        )?,
-                    };
-                    let new_all = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::BinOp {
-                            result: new_all,
-                            op: BinOp::BitAnd,
-                            lhs: all_ok,
-                            rhs: sub_ok,
-                            ty: bool_ty.clone(),
-                        },
-                        Some(bool_ty.clone()),
-                    );
-                    all_ok = new_all;
+                if !switch_arms.iter().any(|(v, _)| *v == variant) {
+                    switch_arms.push((variant, bb));
                 }
-                Ok(all_ok)
             }
-            AstWhenPattern::OptionNone => {
-                // !IsSome(scrutinee)
-                let is_some_result = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::IsSome {
-                        result: is_some_result,
-                        operand: scrut_val,
-                    },
-                    Some(IrType::Scalar(DType::Bool)),
-                );
-                let result = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::UnaryOp {
-                        result,
-                        op: ScalarUnaryOp::Not,
-                        operand: is_some_result,
-                        ty: IrType::Scalar(DType::Bool),
-                    },
-                    Some(IrType::Scalar(DType::Bool)),
-                );
-                Ok(result)
+        }
+        self.builder.push_instr(
+            IrInstr::SwitchVariant {
+                scrutinee: scrut,
+                arms: switch_arms,
+                default_block,
+            },
+            None,
+        );
+        let depth = self.hidden.len();
+        let mut ways = Vec::new();
+        for (arm, at) in arms.iter().zip(blocks) {
+            self.set_names(names);
+            ways.extend(self.lower_arm(at, scrut, ty, arm, depth, None, giving)?);
+        }
+        Ok(ways)
+    }
+
+    /// Any other arms, each tried when those before it do not fit:
+    ///
+    /// ```text
+    /// check:  condBr (the pattern fits) -> arm, next check
+    /// arm:    bind the names; condBr guard -> body, next check
+    /// ```
+    fn lower_arms_in_turn(
+        &mut self,
+        names: &Names,
+        scrut: ValueId,
+        ty: &IrType,
+        arms: &[Arm],
+        giving: Giving,
+    ) -> Result<Vec<Way>, LowerError> {
+        // A guard may assign: the arms after it go on with that.
+        let mut names = names.clone();
+        let depth = self.hidden.len();
+        let mut ways = Vec::new();
+        let mut taken = Taken::default();
+        for (i, arm) in arms.iter().enumerate() {
+            let fits = match taken.leaves_only(arm.pattern) {
+                true => None,
+                false => self.lower_fits(scrut, ty, arm.pattern, arm.span)?,
+            };
+            let arm_bb = self.builder.create_block(Some(&format!("when_arm_{i}")));
+            if fits.is_none() && arm.guard.is_none() {
+                self.jump(arm_bb, vec![]);
+                ways.extend(self.lower_arm(arm_bb, scrut, ty, arm, depth, None, giving)?);
+                return Ok(ways);
             }
-            AstWhenPattern::OptionSome { .. } => {
-                // IsSome(scrutinee)
-                let result = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::IsSome {
-                        result,
-                        operand: scrut_val,
-                    },
-                    Some(IrType::Scalar(DType::Bool)),
-                );
-                Ok(result)
-            }
-            AstWhenPattern::ResultOk { .. } => {
-                // IsOk(scrutinee)
-                let result = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::IsOk {
-                        result,
-                        operand: scrut_val,
-                    },
-                    Some(IrType::Scalar(DType::Bool)),
-                );
-                Ok(result)
-            }
-            AstWhenPattern::ResultErr { .. } => {
-                // !IsOk(scrutinee)
-                let is_ok_result = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::IsOk {
-                        result: is_ok_result,
-                        operand: scrut_val,
-                    },
-                    Some(IrType::Scalar(DType::Bool)),
-                );
-                let result = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::UnaryOp {
-                        result,
-                        op: ScalarUnaryOp::Not,
-                        operand: is_ok_result,
-                        ty: IrType::Scalar(DType::Bool),
-                    },
-                    Some(IrType::Scalar(DType::Bool)),
-                );
-                Ok(result)
-            }
-            AstWhenPattern::EnumVariant {
-                variant_name,
-                enum_name,
-                ..
-            } => {
-                // If enum_name is empty, this is a plain identifier binding (always matches).
-                if enum_name.is_empty() {
-                    let result = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::ConstBool {
-                            result,
-                            value: true,
-                        },
-                        Some(IrType::Scalar(DType::Bool)),
-                    );
-                    return Ok(result);
+            let next_bb = self
+                .builder
+                .create_block(Some(&format!("when_check_{}", i + 1)));
+            let mut to_next = Vec::new();
+            match fits {
+                None => self.jump(arm_bb, vec![]),
+                Some(fits) => {
+                    to_next.push((self.builder.current_block(), names.vars.clone()));
+                    self.branch(fits, arm_bb, next_bb);
                 }
-                // GetVariantTag(scrutinee) == variant_idx_const
-                let variants = enum_variants_opt.as_ref().ok_or_else(|| {
-                    LowerError::rich(
-                        "E0124",
-                        crate::diagnostics::Diagnostic::error(
-                            "a variant pattern can only match a choice value".to_string(),
-                        )
-                        .with_primary_span(
-                            (span).start.0,
-                            (span).end.0,
-                            None,
-                        ),
-                    )
-                })?;
-                let variant_idx =
-                    variants
-                        .iter()
-                        .position(|v| v == variant_name)
-                        .ok_or_else(|| {
-                            LowerError::rich(
-                                "E0122",
-                                crate::diagnostics::Diagnostic::error(format!(
-                                    "`{1}` has no variant `{0}`",
-                                    variant_name,
-                                    enum_name_opt.as_deref().unwrap_or("?")
-                                ))
-                                .with_primary_span(
-                                    (span).start.0,
-                                    (span).end.0,
-                                    None,
-                                ),
-                            )
-                        })?;
-                let tag_val = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::GetVariantTag {
-                        result: tag_val,
-                        operand: scrut_val,
-                    },
-                    Some(IrType::Scalar(DType::I64)),
-                );
-                let idx_val = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::ConstInt {
-                        result: idx_val,
-                        value: variant_idx as i64,
-                        ty: IrType::Scalar(DType::I64),
-                    },
-                    Some(IrType::Scalar(DType::I64)),
-                );
-                let result = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::BinOp {
-                        result,
-                        op: BinOp::CmpEq,
-                        lhs: tag_val,
-                        rhs: idx_val,
-                        ty: IrType::Scalar(DType::I64),
-                    },
-                    Some(IrType::Scalar(DType::Bool)),
-                );
-                Ok(result)
             }
-            AstWhenPattern::Range { lo, hi } => {
-                // lo <= scrutinee && scrutinee <= hi
-                let lo_val = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::ConstInt {
-                        result: lo_val,
-                        value: *lo,
-                        ty: scrut_ty.clone(),
-                    },
-                    Some(scrut_ty.clone()),
-                );
-                let hi_val = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::ConstInt {
-                        result: hi_val,
-                        value: *hi,
-                        ty: scrut_ty.clone(),
-                    },
-                    Some(scrut_ty.clone()),
-                );
-                let lo_ok = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::BinOp {
-                        result: lo_ok,
-                        op: BinOp::CmpLe,
-                        lhs: lo_val,
-                        rhs: scrut_val,
-                        ty: scrut_ty.clone(),
-                    },
-                    Some(IrType::Scalar(DType::Bool)),
-                );
-                let hi_ok = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::BinOp {
-                        result: hi_ok,
-                        op: BinOp::CmpLe,
-                        lhs: scrut_val,
-                        rhs: hi_val,
-                        ty: scrut_ty.clone(),
-                    },
-                    Some(IrType::Scalar(DType::Bool)),
-                );
-                let result = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::BinOp {
-                        result,
-                        op: BinOp::BitAnd,
-                        lhs: lo_ok,
-                        rhs: hi_ok,
-                        ty: IrType::Scalar(DType::Bool),
-                    },
-                    Some(IrType::Scalar(DType::Bool)),
-                );
-                Ok(result)
-            }
-            AstWhenPattern::Or(sub_pats) => {
-                let mut cond_val = None;
-                for p in sub_pats {
-                    let sub_cond = self.emit_pattern_condition(
-                        scrut_val,
-                        scrut_ty,
-                        p,
-                        enum_name_opt,
-                        enum_variants_opt,
-                        span,
-                    )?;
-                    if let Some(prev) = cond_val {
-                        let combined = self.builder.fresh_value();
-                        self.builder.push_instr(
-                            IrInstr::BinOp {
-                                result: combined,
-                                op: BinOp::BitOr,
-                                lhs: prev,
-                                rhs: sub_cond,
-                                ty: IrType::Scalar(DType::Bool),
-                            },
-                            Some(IrType::Scalar(DType::Bool)),
-                        );
-                        cond_val = Some(combined);
-                    } else {
-                        cond_val = Some(sub_cond);
+            match arm.guard {
+                None => {
+                    taken.add(arm.pattern);
+                    ways.extend(self.lower_arm(arm_bb, scrut, ty, arm, depth, None, giving)?);
+                }
+                Some(guard) => {
+                    self.builder.set_current_block(arm_bb);
+                    let lent = MutBorrows::of(guard);
+                    let lent_outside = std::mem::replace(&mut self.mut_borrowed_vars, lent);
+                    let guard = self.bind_names(scrut, ty, arm).and_then(|bound| {
+                        self.check_guard_changes(&bound, guard.span())?;
+                        Ok((self.lower_value(guard)?.0, bound))
+                    });
+                    self.mut_borrowed_vars = lent_outside;
+                    let (guard, bound) = guard?;
+                    if !self.builder.is_current_block_terminated() {
+                        to_next.push((self.builder.current_block(), self.variables_at(depth)));
+                        let body_bb = self.builder.create_block(Some(&format!("when_body_{i}")));
+                        self.branch(guard, body_bb, next_bb);
+                        ways.extend(self.lower_arm(
+                            body_bb,
+                            scrut,
+                            ty,
+                            arm,
+                            depth,
+                            Some(&bound),
+                            giving,
+                        )?);
                     }
+                    self.unhide_variables(depth);
                 }
-                Ok(cond_val.unwrap_or_else(|| {
-                    let res = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::ConstBool {
-                            result: res,
-                            value: true,
-                        },
-                        Some(IrType::Scalar(DType::Bool)),
-                    );
-                    res
+            }
+            self.builder.set_current_block(next_bb);
+            self.set_names(&names);
+            self.merge_variables(next_bb, &names.vars, &to_next);
+            names = self.names();
+        }
+
+        // No arm fits. The checker refuses a `when` that can get here
+        // (E0210) wherever it knows the type of what is matched.
+        let msg = self.builder.fresh_value();
+        self.builder.push_instr(
+            IrInstr::ConstStr {
+                result: msg,
+                value: "when: no pattern matched".to_string(),
+            },
+            Some(IrType::Str),
+        );
+        self.builder.push_instr(
+            IrInstr::Panic {
+                msg,
+                span_byte: None,
+            },
+            None,
+        );
+        Ok(ways)
+    }
+
+    /// `bind_pattern`, and the names that it has bound.
+    fn bind_names<'a>(
+        &mut self,
+        scrut: ValueId,
+        ty: &IrType,
+        arm: &Arm<'a>,
+    ) -> Result<Vec<&'a str>, LowerError> {
+        let slot = |this: &Self, name: &str| this.scope_slots.get(name).copied();
+        let names = names_in(arm.pattern).into_iter();
+        let before: Vec<_> = names.map(|name| (name, slot(self, name))).collect();
+        self.bind_pattern(scrut, ty, arm.pattern, arm.span)?;
+        let bound = before
+            .into_iter()
+            .filter(|(name, was)| slot(self, name) != *was);
+        Ok(bound.map(|(name, _)| name).collect())
+    }
+
+    /// The arm's own are the parts `names` that it lends with `&mut` or
+    /// changes: they leave what is matched, and are dropped where the arm
+    /// ends. Without a scope of its own such a part was dropped after the
+    /// last line that names it, and `set(&mut g); println(g.id)` read what
+    /// was gone (#256). Of a `temporary` the other parts go with them, so
+    /// that parts are always dropped first to last.
+    fn own_changed(&mut self, names: &[&str], temporary: bool, span: Span) {
+        let mut parts = Vec::new();
+        let mut any = false;
+        for &name in names {
+            let changed = self.cell_vars.contains_key(name) || self.mut_borrowed_vars.changes(name);
+            if self.is_shared_ref_binding(name) || !(changed || temporary) {
+                continue;
+            }
+            if let Some((val, ty)) = self.scope.get(name).filter(|(_, ty)| self.needs_drop(ty)) {
+                any |= changed;
+                parts.push((name, *val, ty.clone()));
+            }
+        }
+        if !any {
+            return;
+        }
+        for (name, val, ty) in &mut parts {
+            if !self.cell_vars.contains_key(*name) {
+                self.is_fresh(name, *val);
+                (*val, _) = self.emit_move_marker(*val, ty.clone(), None, span);
+                self.bind_scope_var(*name, *val, ty.clone());
+            }
+        }
+        for (name, val, ty) in parts.iter().rev() {
+            self.own_binding(name, *val, ty);
+        }
+    }
+
+    /// After a guard that has bound `names`: a cell for each one that the
+    /// body lends. In the guard that would have taken the part from the arms
+    /// after this one.
+    fn lend_after_guard(&mut self, scrut: ValueId, names: &[&str]) {
+        for &name in names {
+            if self.cell_vars.contains_key(name) || !self.mut_borrowed_vars.needs_cell(name, false)
+            {
+                continue;
+            }
+            if let Some((val, ty)) = self.scope.get(name).cloned() {
+                self.bind_payload(scrut, name, val, ty);
+            }
+        }
+    }
+
+    /// E0507 for a guard that changes a part that has to be dropped, or lends
+    /// it with `&mut`. The part would leave what is matched, which the next
+    /// arms still need when the guard is false.
+    fn check_guard_changes(&self, names: &[&str], guard: Span) -> Result<(), LowerError> {
+        for name in names {
+            let ty = match (self.cell_vars.get(*name), self.scope.get(*name)) {
+                (Some((_, ty)), _) => ty,
+                (None, Some((_, ty))) if self.mut_borrowed_vars.changes(name) => ty,
+                _ => continue,
+            };
+            if self.needs_drop(ty) {
+                let ty = hints::type_name(ty);
+                return Err(LowerError::rich(
+                    "E0507",
+                    crate::diagnostics::Diagnostic::error(format!(
+                        "a guard cannot change `{name}` or lend it with `&mut`: the arms after it may still need this `{ty}`"
+                    ))
+                    .with_primary_span(guard.start.0, guard.end.0, None)
+                    .with_help("do that in the body of the arm; a guard may read it, or lend it with `&`"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The name, variants and payload types of the choice `ty`.
+    #[allow(clippy::type_complexity)]
+    fn choice_of(&self, ty: &IrType) -> Option<(String, Vec<String>, Vec<Vec<IrType>>)> {
+        let IrType::Enum { name, .. } = ty else {
+            return None;
+        };
+        Some((
+            name.clone(),
+            self.module.enum_def(name)?.clone(),
+            self.module
+                .enum_variant_fields(name)
+                .cloned()
+                .unwrap_or_default(),
+        ))
+    }
+
+    /// Whether `pattern` is a name alone, which stands for any value of type
+    /// `ty`, and not one of its variants.
+    fn is_name_alone(&self, ty: &IrType, pattern: &AstWhenPattern) -> bool {
+        matches!(pattern, AstWhenPattern::EnumVariant { enum_name, variant_name, bindings }
+            if enum_name.is_empty()
+                && bindings.is_empty()
+                && !self
+                    .choice_of(ty)
+                    .is_some_and(|(_, variants, _)| variants.contains(variant_name)))
+    }
+
+    /// `part` was read out of `of`: borrowed if that is (#177).
+    fn share_part(&mut self, of: ValueId, part: ValueId) {
+        if let Some(root) = self.builder.shared_ref_name(of).map(str::to_owned) {
+            self.builder.mark_shared_ref(part, &root);
+        }
+    }
+
+    /// Whether `pattern` says which variants of the choice `ty` it takes and
+    /// nothing more, so that an arm with it can be found by its variant.
+    fn names_variants(&self, ty: &IrType, pattern: &AstWhenPattern) -> bool {
+        match pattern {
+            AstWhenPattern::Wildcard => true,
+            AstWhenPattern::EnumVariant { .. } => !self.is_name_alone(ty, pattern),
+            AstWhenPattern::Or(any) => any
+                .iter()
+                .all(|p| !matches!(p, AstWhenPattern::Wildcard) && self.names_variants(ty, p)),
+            _ => false,
+        }
+    }
+
+    fn cannot_match(&self, pattern: &AstWhenPattern, ty: &IrType, span: Span) -> LowerError {
+        LowerError::rich(
+            "E0124",
+            crate::diagnostics::Diagnostic::error(super::coverage::cannot_match(
+                pattern,
+                &hints::type_name(ty),
+            ))
+            .with_primary_span(span.start.0, span.end.0, None),
+        )
+    }
+
+    fn emit(&mut self, ty: IrType, instr: impl FnOnce(ValueId) -> IrInstr) -> ValueId {
+        let result = self.builder.fresh_value();
+        self.builder.push_instr(instr(result), Some(ty));
+        result
+    }
+
+    /// `lhs op rhs`, for two values of type `ty`.
+    fn compares(&mut self, op: BinOp, lhs: ValueId, rhs: ValueId) -> ValueId {
+        self.emit(BOOL, |result| IrInstr::BinOp {
+            result,
+            op,
+            lhs,
+            rhs,
+            ty: BOOL,
+        })
+    }
+
+    fn not(&mut self, operand: ValueId) -> ValueId {
+        self.emit(BOOL, |result| IrInstr::UnaryOp {
+            result,
+            op: ScalarUnaryOp::Not,
+            operand,
+            ty: BOOL,
+        })
+    }
+
+    /// Both of two conditions, where `None` always holds.
+    fn both(&mut self, a: Option<ValueId>, b: Option<ValueId>) -> Option<ValueId> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(self.compares(BinOp::BitAnd, a, b)),
+            (one, other) => one.or(other),
+        }
+    }
+
+    /// The number `value`, of type `ty`.
+    fn whole(&mut self, value: i64, ty: &IrType) -> ValueId {
+        self.emit(ty.clone(), |result| IrInstr::ConstInt {
+            result,
+            value,
+            ty: ty.clone(),
+        })
+    }
+
+    fn fraction(&mut self, value: f64, ty: &IrType) -> ValueId {
+        self.emit(ty.clone(), |result| IrInstr::ConstFloat {
+            result,
+            value,
+            ty: ty.clone(),
+        })
+    }
+
+    /// The fields of the record `ty`.
+    pub(super) fn fields_of(&self, ty: &IrType) -> Option<Vec<(String, IrType)>> {
+        let IrType::Struct { name, fields } = ty else {
+            return None;
+        };
+        Some(
+            self.module
+                .struct_def(name)
+                .cloned()
+                .unwrap_or_else(|| fields.to_vec()),
+        )
+    }
+
+    /// The types of what the tuple pattern `pattern` takes apart: the parts of
+    /// a tuple, or the fields of a record in their order.
+    fn part_types(
+        &self,
+        ty: &IrType,
+        pattern: &AstWhenPattern,
+        span: Span,
+    ) -> Result<Vec<IrType>, LowerError> {
+        let tys: Vec<IrType> = match (ty, self.fields_of(ty)) {
+            (IrType::Tuple(tys), _) => tys.clone(),
+            (_, Some(fields)) => fields.into_iter().map(|(_, ty)| ty).collect(),
+            _ => return Err(self.cannot_match(pattern, ty, span)),
+        };
+        match pattern {
+            AstWhenPattern::Tuple(parts) if parts.len() != tys.len() => Err(LowerError::rich(
+                "E0125",
+                crate::diagnostics::Diagnostic::error(super::coverage::wrong_count(
+                    parts.len(),
+                    &hints::type_name(ty),
+                    tys.len(),
+                ))
+                .with_primary_span(span.start.0, span.end.0, None),
+            )),
+            _ => Ok(tys),
+        }
+    }
+
+    /// Part `index`, of type `ty`, of the tuple or record `base`.
+    pub(super) fn part(
+        &mut self,
+        base: ValueId,
+        whole: &IrType,
+        index: usize,
+        ty: &IrType,
+    ) -> ValueId {
+        match whole {
+            IrType::Tuple(_) => self.element(base, index, ty),
+            _ => self.field(base, index, ty),
+        }
+    }
+
+    fn field(&mut self, base: ValueId, field_index: usize, ty: &IrType) -> ValueId {
+        self.emit(ty.clone(), |result| IrInstr::GetField {
+            result,
+            base,
+            field_index,
+            result_ty: ty.clone(),
+        })
+    }
+
+    fn element(&mut self, base: ValueId, index: usize, ty: &IrType) -> ValueId {
+        self.emit(ty.clone(), |result| IrInstr::GetElement {
+            result,
+            base,
+            index,
+            result_ty: ty.clone(),
+        })
+    }
+
+    /// Element `index` of `of`, a list or a fixed array of type `ty`.
+    fn item(&mut self, of: ValueId, ty: &IrType, index: usize) -> Option<(ValueId, IrType)> {
+        let elem_ty = match ty {
+            IrType::List(elem) | IrType::Array { elem, .. } => (**elem).clone(),
+            _ => return None,
+        };
+        let index = self.whole(index as i64, &I64);
+        let item = self.emit(elem_ty.clone(), |result| match ty {
+            IrType::List(_) => IrInstr::ListGet {
+                result,
+                list: of,
+                index,
+                elem_ty: elem_ty.clone(),
+            },
+            _ => IrInstr::ArrayLoad {
+                result,
+                array: of,
+                index,
+                elem_ty: elem_ty.clone(),
+            },
+        });
+        Some((item, elem_ty))
+    }
+
+    /// Whether `pattern` fits `value`; `None` when it fits any value of its
+    /// type `ty`.
+    fn lower_fits(
+        &mut self,
+        value: ValueId,
+        ty: &IrType,
+        pattern: &AstWhenPattern,
+        span: Span,
+    ) -> Result<Option<ValueId>, LowerError> {
+        use AstWhenPattern as P;
+        if self.is_name_alone(ty, pattern) {
+            return Ok(None);
+        }
+        let wrong = |this: &Self| Err(this.cannot_match(pattern, ty, span));
+        Ok(match pattern {
+            P::Wildcard => None,
+            P::Binding { pattern, .. } => return self.lower_fits(value, ty, pattern, span),
+            P::Or(any) => {
+                let mut fits: Option<ValueId> = None;
+                for pattern in any {
+                    let Some(one) = self.lower_fits(value, ty, pattern, span)? else {
+                        return Ok(None);
+                    };
+                    fits = Some(match fits {
+                        Some(before) => self.compares(BinOp::BitOr, before, one),
+                        None => one,
+                    });
+                }
+                fits
+            }
+            P::IntLit(n) => {
+                let n = self.whole(n.value as i64, ty);
+                Some(self.compares(BinOp::CmpEq, value, n))
+            }
+            P::FloatLit(f) => {
+                let f = self.fraction(*f, ty);
+                Some(self.compares(BinOp::CmpEq, value, f))
+            }
+            P::BoolLit(b) => {
+                let b = self.emit(BOOL, |result| IrInstr::ConstBool { result, value: *b });
+                Some(self.compares(BinOp::CmpEq, value, b))
+            }
+            P::StringLit(s) => {
+                let text = self.emit(IrType::Str, |result| IrInstr::ConstStr {
+                    result,
+                    value: s.clone(),
+                });
+                Some(self.emit(BOOL, |result| IrInstr::StrEq {
+                    result,
+                    lhs: value,
+                    rhs: text,
                 }))
             }
-            AstWhenPattern::Slice { prefix, rest } => {
-                let bool_ty = IrType::Scalar(DType::Bool);
-                let i64_ty = IrType::Scalar(DType::I64);
-                let prefix_len = prefix.len() as i64;
-
-                // Get list length
-                let len_val = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::ListLen {
-                        result: len_val,
-                        list: scrut_val,
-                    },
-                    Some(i64_ty.clone()),
+            P::Range { lo, hi } => {
+                let (lo, hi) = (
+                    self.whole(lo.value as i64, ty),
+                    self.whole(hi.value as i64, ty),
                 );
-
-                // Check length: if no rest, len == prefix.len(); if rest, len >= prefix.len()
-                let prefix_len_val = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::ConstInt {
-                        result: prefix_len_val,
-                        value: prefix_len,
-                        ty: i64_ty.clone(),
-                    },
-                    Some(i64_ty.clone()),
-                );
-                let len_check = if rest.is_some() {
-                    let cmp = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::BinOp {
-                            result: cmp,
-                            op: BinOp::CmpGe,
-                            lhs: len_val,
-                            rhs: prefix_len_val,
-                            ty: i64_ty.clone(),
-                        },
-                        Some(bool_ty.clone()),
-                    );
-                    cmp
-                } else {
-                    let cmp = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::BinOp {
-                            result: cmp,
-                            op: BinOp::CmpEq,
-                            lhs: len_val,
-                            rhs: prefix_len_val,
-                            ty: i64_ty.clone(),
-                        },
-                        Some(bool_ty.clone()),
-                    );
-                    cmp
-                };
-
-                // If no prefix elements, length check is the only condition
-                if prefix.is_empty() {
-                    return Ok(len_check);
-                }
-
-                // Restructure with CondBr: check length first, only then check elements.
-                // This avoids ListGet out-of-bounds panics when length is insufficient.
-                let check_elems_bb = self.builder.create_block(Some("check_elems"));
-                let no_match_bb = self.builder.create_block(Some("no_match"));
-                let merge_bb = self.builder.create_block(Some("merge"));
-
-                self.builder.push_instr(
-                    IrInstr::CondBr {
-                        cond: len_check,
-                        then_block: check_elems_bb,
-                        then_args: vec![],
-                        else_block: no_match_bb,
-                        else_args: vec![],
-                    },
-                    None,
-                );
-
-                // no_match: length was insufficient — false → merge
-                self.builder.set_current_block(no_match_bb);
-                let false_val = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::ConstBool {
-                        result: false_val,
-                        value: false,
-                    },
-                    Some(bool_ty.clone()),
-                );
-                self.builder.push_instr(
-                    IrInstr::Br {
-                        target: merge_bb,
-                        args: vec![false_val],
-                    },
-                    None,
-                );
-
-                // check_elems: length is sufficient — check each prefix element via ListGet
-                self.builder.set_current_block(check_elems_bb);
-                let elem_ty = match scrut_ty {
-                    IrType::List(inner) => (**inner).clone(),
-                    _ => return Err(self.undetermined(span, "the list this slice pattern matches")),
-                };
-
-                let mut all_ok = len_check;
-                for (i, sub) in prefix.iter().enumerate() {
-                    let idx_val = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::ConstInt {
-                            result: idx_val,
-                            value: i as i64,
-                            ty: i64_ty.clone(),
-                        },
-                        Some(i64_ty.clone()),
-                    );
-                    let elem_val = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::ListGet {
-                            result: elem_val,
-                            list: scrut_val,
-                            index: idx_val,
-                            elem_ty: elem_ty.clone(),
-                        },
-                        Some(elem_ty.clone()),
-                    );
-                    let sub_ok =
-                        self.emit_pattern_condition(elem_val, &elem_ty, sub, &None, &None, span)?;
-                    let new_all = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::BinOp {
-                            result: new_all,
-                            op: BinOp::BitAnd,
-                            lhs: all_ok,
-                            rhs: sub_ok,
-                            ty: bool_ty.clone(),
-                        },
-                        Some(bool_ty.clone()),
-                    );
-                    all_ok = new_all;
-                }
-                self.builder.push_instr(
-                    IrInstr::Br {
-                        target: merge_bb,
-                        args: vec![all_ok],
-                    },
-                    None,
-                );
-
-                // merge: result = phi from no_match(false) or check_elems(all_ok)
-                let result =
-                    self.builder
-                        .add_block_param(merge_bb, Some("slice_match"), bool_ty.clone());
-                self.builder.set_current_block(merge_bb);
-                Ok(result)
+                Some(self.between(value, lo, hi))
             }
+            P::FloatRange { lo, hi } => {
+                let (lo, hi) = (self.fraction(*lo, ty), self.fraction(*hi, ty));
+                Some(self.between(value, lo, hi))
+            }
+            P::OptionSome { .. } | P::OptionNone => {
+                if !matches!(ty, IrType::Option(_)) {
+                    return wrong(self);
+                }
+                let some = self.emit(BOOL, |result| IrInstr::IsSome {
+                    result,
+                    operand: value,
+                });
+                Some(match pattern {
+                    P::OptionNone => self.not(some),
+                    _ => some,
+                })
+            }
+            P::ResultOk { .. } | P::ResultErr { .. } => {
+                if !matches!(ty, IrType::ResultType(..)) {
+                    return wrong(self);
+                }
+                let ok = self.emit(BOOL, |result| IrInstr::IsOk {
+                    result,
+                    operand: value,
+                });
+                Some(match pattern {
+                    P::ResultErr { .. } => self.not(ok),
+                    _ => ok,
+                })
+            }
+            P::EnumVariant { variant_name, .. } => {
+                let Some((choice, variants, _)) = self.choice_of(ty) else {
+                    return wrong(self);
+                };
+                let Some(variant) = variants.iter().position(|v| v == variant_name) else {
+                    return Err(LowerError::rich(
+                        "E0122",
+                        crate::diagnostics::Diagnostic::error(format!(
+                            "`{choice}` has no variant `{variant_name}`"
+                        ))
+                        .with_primary_span(span.start.0, span.end.0, None),
+                    ));
+                };
+                let tag = self.emit(I64, |result| IrInstr::GetVariantTag {
+                    result,
+                    operand: value,
+                });
+                let variant = self.whole(variant as i64, &I64);
+                Some(self.compares(BinOp::CmpEq, tag, variant))
+            }
+            P::Tuple(parts) => {
+                let mut fits = None;
+                for (i, part_ty) in self.part_types(ty, pattern, span)?.iter().enumerate() {
+                    if self.fits_any(part_ty, &parts[i]) {
+                        continue;
+                    }
+                    let part = self.part(value, ty, i, part_ty);
+                    let one = self.lower_fits(part, part_ty, &parts[i], span)?;
+                    fits = self.both(fits, one);
+                }
+                fits
+            }
+            P::Struct { fields, .. } => {
+                let Some(def) = self.fields_of(ty) else {
+                    return wrong(self);
+                };
+                let mut fits = None;
+                for (name, part) in fields {
+                    let Some(i) = def.iter().position(|(n, _)| n == name) else {
+                        return Err(LowerError::rich(
+                            "E0113",
+                            crate::diagnostics::Diagnostic::error(format!(
+                                "`{}` has no field `{name}`",
+                                hints::type_name(ty)
+                            ))
+                            .with_primary_span(
+                                span.start.0,
+                                span.end.0,
+                                None,
+                            ),
+                        ));
+                    };
+                    if self.fits_any(&def[i].1, part) {
+                        continue;
+                    }
+                    let field = self.field(value, i, &def[i].1);
+                    let one = self.lower_fits(field, &def[i].1, part, span)?;
+                    fits = self.both(fits, one);
+                }
+                fits
+            }
+            P::Slice { prefix, rest } => match ty {
+                IrType::List(_) => Some(self.lower_list_fits(value, ty, prefix, rest, span)?),
+                IrType::Array { len, .. } => {
+                    if prefix.len() > *len || (rest.is_none() && prefix.len() < *len) {
+                        return wrong(self);
+                    }
+                    self.lower_items_fit(value, ty, prefix, span)?
+                }
+                _ => return wrong(self),
+            },
+        })
+    }
+
+    /// Whether `pattern` fits every value of type `ty` without a look at one.
+    fn fits_any(&self, ty: &IrType, pattern: &AstWhenPattern) -> bool {
+        match pattern {
+            AstWhenPattern::Wildcard => true,
+            AstWhenPattern::Binding { pattern, .. } => self.fits_any(ty, pattern),
+            _ => self.is_name_alone(ty, pattern),
         }
     }
 
-    /// Binds pattern variable names into the current scope.
-    pub(super) fn bind_pattern_vars(
+    fn between(&mut self, value: ValueId, lo: ValueId, hi: ValueId) -> ValueId {
+        let above = self.compares(BinOp::CmpLe, lo, value);
+        let below = self.compares(BinOp::CmpLe, value, hi);
+        self.compares(BinOp::BitAnd, above, below)
+    }
+
+    /// Whether the first elements of `of` fit `prefix`, one for one.
+    fn lower_items_fit(
         &mut self,
-        scrut_val: ValueId,
-        scrut_ty: &IrType,
+        of: ValueId,
+        ty: &IrType,
+        prefix: &[AstWhenPattern],
+        span: Span,
+    ) -> Result<Option<ValueId>, LowerError> {
+        let mut fits = None;
+        for (i, part) in prefix.iter().enumerate() {
+            let (IrType::List(elem) | IrType::Array { elem, .. }) = ty else {
+                break;
+            };
+            if self.fits_any(elem, part) {
+                continue;
+            }
+            if let Some((item, elem)) = self.item(of, ty, i) {
+                let one = self.lower_fits(item, &elem, part, span)?;
+                fits = self.both(fits, one);
+            }
+        }
+        Ok(fits)
+    }
+
+    /// A list pattern: the length, and only if that fits, the elements.
+    fn lower_list_fits(
+        &mut self,
+        list: ValueId,
+        ty: &IrType,
+        prefix: &[AstWhenPattern],
+        rest: &Option<String>,
+        span: Span,
+    ) -> Result<ValueId, LowerError> {
+        let len = self.emit(I64, |result| IrInstr::ListLen { result, list });
+        let want = self.whole(prefix.len() as i64, &I64);
+        let op = match rest {
+            Some(_) => BinOp::CmpGe,
+            None => BinOp::CmpEq,
+        };
+        let long_enough = self.compares(op, len, want);
+        let IrType::List(elem) = ty else {
+            return Err(self.undetermined(span, "the list this slice pattern matches"));
+        };
+        if prefix.iter().all(|p| self.fits_any(elem, p)) {
+            return Ok(long_enough);
+        }
+        let items_bb = self.builder.create_block(Some("check_elems"));
+        let short_bb = self.builder.create_block(Some("no_match"));
+        let merge_bb = self.builder.create_block(Some("merge"));
+        self.branch(long_enough, items_bb, short_bb);
+        self.builder.set_current_block(short_bb);
+        let no = self.emit(BOOL, |result| IrInstr::ConstBool {
+            result,
+            value: false,
+        });
+        self.jump(merge_bb, vec![no]);
+        self.builder.set_current_block(items_bb);
+        let fits = self
+            .lower_items_fit(list, ty, prefix, span)?
+            .unwrap_or(long_enough);
+        self.jump(merge_bb, vec![fits]);
+        let result = self
+            .builder
+            .add_block_param(merge_bb, Some("slice_match"), BOOL);
+        self.builder.set_current_block(merge_bb);
+        Ok(result)
+    }
+
+    /// Gives the names in `pattern` the parts of `value` they stand for.
+    fn bind_pattern(
+        &mut self,
+        value: ValueId,
+        ty: &IrType,
         pattern: &AstWhenPattern,
-        enum_variants_opt: &Option<Vec<String>>,
-        enum_variant_field_types: &[Vec<IrType>],
         span: Span,
     ) -> Result<(), LowerError> {
+        use AstWhenPattern as P;
         match pattern {
-            AstWhenPattern::Binding {
-                name,
-                pattern: inner,
-                ..
-            } => {
-                self.bind_scope_var(name.clone(), scrut_val, scrut_ty.clone());
-                self.bind_pattern_vars(
-                    scrut_val,
-                    scrut_ty,
-                    inner,
-                    enum_variants_opt,
-                    enum_variant_field_types,
-                    span,
-                )?;
+            P::EnumVariant { variant_name, .. } if self.is_name_alone(ty, pattern) => {
+                self.bind_payload(value, variant_name.clone(), value, ty.clone());
             }
-            AstWhenPattern::OptionSome {
-                binding: Some(bind_name),
+            P::Binding { name, pattern, .. } => {
+                self.bind_payload(value, name.clone(), value, ty.clone());
+                self.bind_pattern(value, ty, pattern, span)?;
+            }
+            P::OptionSome {
+                binding: Some(name),
             } => {
-                let inner_ty = match scrut_ty {
-                    IrType::Option(inner) => (**inner).clone(),
-                    _ => return Err(self.undetermined(span, "what this `some` holds")),
+                let IrType::Option(inner) = ty else {
+                    return Err(self.cannot_match(pattern, ty, span));
                 };
-                let unwrapped = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::OptionUnwrap {
-                        result: unwrapped,
-                        operand: scrut_val,
-                        result_ty: inner_ty.clone(),
-                    },
-                    Some(inner_ty.clone()),
-                );
-                self.bind_scope_var(bind_name.clone(), unwrapped, inner_ty);
+                let part = self.emit((**inner).clone(), |result| IrInstr::OptionUnwrap {
+                    result,
+                    operand: value,
+                    result_ty: (**inner).clone(),
+                });
+                self.bind_payload(value, name.clone(), part, (**inner).clone());
             }
-            AstWhenPattern::ResultOk {
-                binding: Some(bind_name),
+            P::ResultOk {
+                binding: Some(name),
             } => {
-                let ok_ty = match scrut_ty {
-                    IrType::ResultType(ok, _) => (**ok).clone(),
-                    _ => return Err(self.undetermined(span, "the success type of this `ok`")),
+                let IrType::ResultType(ok, _) = ty else {
+                    return Err(self.cannot_match(pattern, ty, span));
                 };
-                let unwrapped = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::ResultUnwrap {
-                        result: unwrapped,
-                        operand: scrut_val,
-                        result_ty: ok_ty.clone(),
-                    },
-                    Some(ok_ty.clone()),
-                );
-                self.bind_scope_var(bind_name.clone(), unwrapped, ok_ty);
+                let part = self.emit((**ok).clone(), |result| IrInstr::ResultUnwrap {
+                    result,
+                    operand: value,
+                    result_ty: (**ok).clone(),
+                });
+                self.bind_payload(value, name.clone(), part, (**ok).clone());
             }
-            AstWhenPattern::ResultErr {
-                binding: Some(bind_name),
+            P::ResultErr {
+                binding: Some(name),
             } => {
-                let err_ty = match scrut_ty {
-                    IrType::ResultType(_, err) => (**err).clone(),
-                    _ => return Err(self.undetermined(span, "the error type of this `err`")),
+                let IrType::ResultType(_, err) = ty else {
+                    return Err(self.cannot_match(pattern, ty, span));
                 };
-                let unwrapped = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::ResultUnwrapErr {
-                        result: unwrapped,
-                        operand: scrut_val,
-                        result_ty: err_ty.clone(),
-                    },
-                    Some(err_ty.clone()),
-                );
-                self.bind_scope_var(bind_name.clone(), unwrapped, err_ty);
+                let part = self.emit((**err).clone(), |result| IrInstr::ResultUnwrapErr {
+                    result,
+                    operand: value,
+                    result_ty: (**err).clone(),
+                });
+                self.bind_payload(value, name.clone(), part, (**err).clone());
             }
-            AstWhenPattern::EnumVariant {
+            P::EnumVariant {
                 variant_name,
                 bindings,
                 ..
             } => {
-                if !bindings.is_empty() {
-                    if let Some(variants) = enum_variants_opt {
-                        let vidx = variants.iter().position(|v| v == variant_name);
-                        let empty_fields: Vec<IrType> = Vec::new();
-                        let field_types: &Vec<IrType> = vidx
-                            .and_then(|i| enum_variant_field_types.get(i))
-                            .unwrap_or(&empty_fields);
-                        let variant_idx = vidx.unwrap_or(0);
-                        for (field_idx, binding_name) in bindings.iter().enumerate() {
-                            let field_ty = match field_types.get(field_idx) {
-                                Some(ty) => ty.clone(),
-                                None => {
-                                    return Err(self.undetermined(
-                                        span,
-                                        "the type of the field this pattern binds",
-                                    ))
-                                }
-                            };
-                            let result = self.builder.fresh_value();
-                            self.builder.push_instr(
-                                IrInstr::ExtractVariantField {
-                                    result,
-                                    operand: scrut_val,
-                                    variant_idx,
-                                    field_idx,
-                                    result_ty: field_ty.clone(),
-                                },
-                                Some(field_ty.clone()),
-                            );
-                            self.bind_scope_var(binding_name.clone(), result, field_ty);
-                        }
-                    }
-                }
-            }
-            AstWhenPattern::Struct {
-                struct_name,
-                fields,
-                ..
-            } => {
-                let def = self
-                    .module
-                    .struct_def(struct_name)
-                    .cloned()
-                    .unwrap_or_default();
-                let field_map: HashMap<String, (usize, IrType)> = def
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (n, t))| (n, (i, t)))
-                    .collect();
-                for (field_name, sub_pat) in fields {
-                    if let Some((field_idx, field_ty)) = field_map.get(field_name) {
-                        let field_val = self.builder.fresh_value();
-                        self.builder.push_instr(
-                            IrInstr::GetField {
-                                result: field_val,
-                                base: scrut_val,
-                                field_index: *field_idx,
-                                result_ty: field_ty.clone(),
-                            },
-                            Some(field_ty.clone()),
-                        );
-                        match sub_pat {
-                            AstWhenPattern::EnumVariant {
-                                enum_name,
-                                variant_name,
-                                ..
-                            } if enum_name.is_empty() => {
-                                self.bind_scope_var(
-                                    variant_name.clone(),
-                                    field_val,
-                                    field_ty.clone(),
-                                );
-                            }
-                            AstWhenPattern::Binding { name, .. } => {
-                                self.bind_scope_var(name.clone(), field_val, field_ty.clone());
-                            }
-                            _ => {
-                                self.bind_pattern_vars(
-                                    field_val,
-                                    field_ty,
-                                    sub_pat,
-                                    enum_variants_opt,
-                                    enum_variant_field_types,
-                                    span,
-                                )?;
-                            }
-                        }
-                    }
-                }
-            }
-            // Tuple pattern: bind each element to its name (sub-patterns that are ident bindings).
-            AstWhenPattern::Tuple(subs) => {
-                let tuple_elems = if let IrType::Tuple(ref elems) = scrut_ty {
-                    elems.clone()
-                } else {
-                    vec![]
+                let Some((choice, variants, fields)) = self.choice_of(ty) else {
+                    return Ok(());
                 };
-                for (i, sub) in subs.iter().enumerate() {
-                    if let AstWhenPattern::EnumVariant {
-                        enum_name,
-                        variant_name,
-                        ..
-                    } = sub
-                    {
-                        if enum_name.is_empty() {
-                            // This is an ident binding
-                            let elem_ty = tuple_elems
-                                .get(i)
-                                .cloned()
-                                .unwrap_or(IrType::Scalar(DType::I64));
-                            let result = self.builder.fresh_value();
-                            self.builder.push_instr(
-                                IrInstr::GetElement {
-                                    result,
-                                    base: scrut_val,
-                                    index: i,
-                                    result_ty: elem_ty.clone(),
-                                },
-                                Some(elem_ty.clone()),
-                            );
-                            self.bind_scope_var(variant_name.clone(), result, elem_ty);
-                        }
-                    }
-                }
-            }
-            // Slice pattern: bind prefix elements and optional rest sub-list.
-            AstWhenPattern::Slice { prefix, rest } => {
-                let i64_ty = IrType::Scalar(DType::I64);
-                let elem_ty = match scrut_ty {
-                    IrType::List(inner) => (**inner).clone(),
-                    _ => return Err(self.undetermined(span, "the list this slice pattern matches")),
+                let Some(variant_idx) = variants.iter().position(|v| v == variant_name) else {
+                    return Ok(());
                 };
-                // Bind each prefix element
-                for (i, sub) in prefix.iter().enumerate() {
-                    if let AstWhenPattern::EnumVariant {
-                        enum_name,
-                        variant_name,
-                        ..
-                    } = sub
-                    {
-                        if enum_name.is_empty() {
-                            let idx_val = self.builder.fresh_value();
-                            self.builder.push_instr(
-                                IrInstr::ConstInt {
-                                    result: idx_val,
-                                    value: i as i64,
-                                    ty: i64_ty.clone(),
-                                },
-                                Some(i64_ty.clone()),
-                            );
-                            let elem_val = self.builder.fresh_value();
-                            self.builder.push_instr(
-                                IrInstr::ListGet {
-                                    result: elem_val,
-                                    list: scrut_val,
-                                    index: idx_val,
-                                    elem_ty: elem_ty.clone(),
-                                },
-                                Some(elem_ty.clone()),
-                            );
-                            self.bind_scope_var(variant_name.clone(), elem_val, elem_ty.clone());
-                        }
-                    }
+                let fields = fields.get(variant_idx).cloned().unwrap_or_default();
+                if bindings.len() > fields.len() {
+                    return Err(LowerError::rich(
+                        "E0125",
+                        crate::diagnostics::Diagnostic::error(super::coverage::wrong_payload(
+                            &format!("{choice}.{variant_name}"),
+                            fields.len(),
+                            bindings.len(),
+                        ))
+                        .with_primary_span(span.start.0, span.end.0, None),
+                    ));
                 }
-                // Bind rest variable as sub-list via ListSlice(prefix.len, len)
-                if let Some(rest_name) = rest {
-                    let prefix_len_val = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::ConstInt {
-                            result: prefix_len_val,
-                            value: prefix.len() as i64,
-                            ty: i64_ty.clone(),
-                        },
-                        Some(i64_ty.clone()),
-                    );
-                    let len_val = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::ListLen {
-                            result: len_val,
-                            list: scrut_val,
-                        },
-                        Some(i64_ty.clone()),
-                    );
-                    let rest_val = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::ListSlice {
-                            result: rest_val,
-                            list: scrut_val,
-                            start: prefix_len_val,
-                            end: len_val,
-                        },
-                        Some(scrut_ty.clone()),
-                    );
-                    self.bind_scope_var(rest_name.clone(), rest_val, scrut_ty.clone());
+                for (field_idx, (name, ty)) in bindings.iter().zip(fields).enumerate() {
+                    let part = self.emit(ty.clone(), |result| IrInstr::ExtractVariantField {
+                        result,
+                        operand: value,
+                        variant_idx,
+                        field_idx,
+                        result_ty: ty.clone(),
+                    });
+                    self.bind_payload(value, name.clone(), part, ty);
                 }
             }
-            // No bindings for wildcard, literals, none.
+            P::Struct { fields, .. } => {
+                let def = self.fields_of(ty).unwrap_or_default();
+                for (name, part) in fields.iter().filter(|(_, p)| has_names(p)) {
+                    if let Some(i) = def.iter().position(|(n, _)| n == name) {
+                        let field = self.field(value, i, &def[i].1);
+                        self.share_part(value, field);
+                        self.bind_pattern(field, &def[i].1, part, span)?;
+                    }
+                }
+            }
+            P::Tuple(parts) => {
+                for (i, part_ty) in self.part_types(ty, pattern, span)?.iter().enumerate() {
+                    if has_names(&parts[i]) {
+                        let part = self.part(value, ty, i, part_ty);
+                        self.share_part(value, part);
+                        self.bind_pattern(part, part_ty, &parts[i], span)?;
+                    }
+                }
+            }
+            P::Slice { prefix, rest } => {
+                for (i, part) in prefix.iter().enumerate().filter(|(_, p)| has_names(p)) {
+                    if let Some((item, elem)) = self.item(value, ty, i) {
+                        self.share_part(value, item);
+                        self.bind_pattern(item, &elem, part, span)?;
+                    }
+                }
+                if let Some(name) = rest.as_ref().filter(|n| *n != "_") {
+                    let (list, list_ty) = self.array_as_list(value, ty.clone());
+                    let start = self.whole(prefix.len() as i64, &I64);
+                    let end = self.emit(I64, |result| IrInstr::ListLen { result, list });
+                    let part = self.emit(list_ty.clone(), |result| IrInstr::ListSlice {
+                        result,
+                        list,
+                        start,
+                        end,
+                    });
+                    self.bind_payload(value, name.clone(), part, list_ty);
+                }
+            }
             _ => {}
         }
         Ok(())
     }
+}
+
+const BOOL: IrType = IrType::Scalar(DType::Bool);
+const I64: IrType = IrType::Scalar(DType::I64);
+
+/// The names in `pattern` that are bound for certain. A name alone may turn
+/// out to be a variant of what is matched.
+pub(super) fn sure_names_in(pattern: &AstWhenPattern) -> Vec<&str> {
+    let mut names = Vec::new();
+    push_names(pattern, false, &mut names);
+    names
+}
+
+/// The names that `pattern` may bind.
+pub(crate) fn names_in(pattern: &AstWhenPattern) -> Vec<&str> {
+    let mut names = Vec::new();
+    push_names(pattern, true, &mut names);
+    names
+}
+
+/// Adds the names that `pattern` binds, and with `alone` also those that may
+/// be variants.
+fn push_names<'a>(pattern: &'a AstWhenPattern, alone: bool, names: &mut Vec<&'a str>) {
+    use AstWhenPattern as P;
+    match pattern {
+        P::Binding { name, pattern, .. } => {
+            push_names(pattern, alone, names);
+            names.push(name);
+        }
+        P::OptionSome { binding } | P::ResultOk { binding } | P::ResultErr { binding } => {
+            names.extend(binding.as_deref());
+        }
+        P::EnumVariant {
+            enum_name,
+            variant_name,
+            bindings,
+        } if enum_name.is_empty() && bindings.is_empty() => {
+            if alone {
+                names.push(variant_name);
+            }
+        }
+        P::EnumVariant { bindings, .. } => names.extend(bindings.iter().map(String::as_str)),
+        P::Tuple(parts) | P::Or(parts) => {
+            for part in parts {
+                push_names(part, alone, names);
+            }
+        }
+        P::Struct { fields, .. } => {
+            for (_, part) in fields {
+                push_names(part, alone, names);
+            }
+        }
+        P::Slice { prefix, rest } => {
+            for part in prefix {
+                push_names(part, alone, names);
+            }
+            names.extend(rest.as_deref());
+        }
+        _ => {}
+    }
+}
+
+/// Whether `pattern` names a value and a part of it, as `all @ C.One(g)` does.
+fn names_a_part_twice(pattern: &AstWhenPattern) -> bool {
+    use AstWhenPattern as P;
+    match pattern {
+        P::Binding { pattern, .. } => has_names(pattern),
+        P::Tuple(parts) | P::Or(parts) => parts.iter().any(names_a_part_twice),
+        P::Slice { prefix, .. } => prefix.iter().any(names_a_part_twice),
+        P::Struct { fields, .. } => fields.iter().any(|(_, part)| names_a_part_twice(part)),
+        _ => false,
+    }
+}
+
+fn has_names(pattern: &AstWhenPattern) -> bool {
+    !names_in(pattern).is_empty()
 }

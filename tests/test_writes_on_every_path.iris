@@ -1,0 +1,110 @@
+// A variable of the enclosing function can be assigned on any path: in `try`
+// and `catch`, on the right of `&&` and `||`, in the default of `??`, in a
+// `while` condition and in the guard of an arm (known-issues #221). Before,
+// each of these was refused, stopped the interpreter, or gave a wrong value.
+def fail(on: bool) -> result<i64, str> {
+    if on { return err("bad") }
+    ok(1)
+}
+
+def in_try(on: bool) -> i64 {
+    var x = 0
+    try {
+        x = 5
+        fail(on)?
+        x = 7
+    } catch e {
+        assert(e == "bad")
+    }
+    x
+}
+
+def in_catch(on: bool) -> i64 {
+    var x = 0
+    try { fail(on)?; } catch _e { x = 9 }
+    x
+}
+
+/// A `?` in the body of a `catch` leaves the function: it does not go to the
+/// `catch` it is in.
+def question_in_catch() -> result<i64, str> {
+    try { fail(true)?; } catch _e {
+        fail(true)?;
+    }
+    ok(2)
+}
+
+def in_conditions() {
+    var t = 0
+    val no = t == 1 && { t = 6
+        true }
+    assert(!no && t == 0)
+    val yes = t == 1 || { t = 6
+        true }
+    assert(yes && t == 6)
+    var tries = 0
+    var n = 0
+    while n < 3 && { tries += 1
+        true } { n += 1 }
+    assert(tries == 3 && n == 3)
+}
+
+def slow(calls: &mut i64) -> i64 {
+    *calls += 1
+    7
+}
+
+/// The default of `??` is only worked out when it is needed.
+def in_defaults() {
+    var calls = 0
+    val there: option<i64> = some(3)
+    val gone: option<i64> = none()
+    assert((there ?? slow(&mut calls)) == 3 && calls == 0)
+    assert((gone ?? slow(&mut calls)) == 7 && calls == 1)
+    var hits = 0
+    val got = gone ?? { hits += 1
+        40 }
+    assert(got == 40 && hits == 1)
+}
+
+def in_guards() {
+    var asked = 0
+    val got = when 4 {
+        n if { asked += 1
+            n > 10 } => "big",
+        n if { asked += 1
+            n > 2 } => "some",
+        _ => "few",
+    }
+    assert(got == "some" && asked == 2)
+}
+
+/// Each branch that leaves counts as one: nothing after it is missing.
+def all_leave(n: i64) -> i64 {
+    if n > 0 { return 1 } else {
+        when n {
+            0 => { return 2 },
+            _ => panic("negative"),
+        }
+    }
+}
+
+def main() -> i64 {
+    assert(in_try(true) == 5 && in_try(false) == 7)
+    assert(in_catch(true) == 9 && in_catch(false) == 0)
+    assert(question_in_catch() == err("bad"))
+    var t = 0
+    for i in 0..4 {
+        try {
+            fail(i % 2 == 0)?
+            t += 10
+        } catch _e { t += 1 }
+    }
+    assert(t == 22)
+    in_conditions()
+    in_defaults()
+    in_guards()
+    assert(all_leave(3) == 1 && all_leave(0) == 2)
+    println("writes on every path ok")
+    0
+}

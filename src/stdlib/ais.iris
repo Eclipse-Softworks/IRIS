@@ -29,7 +29,7 @@ pub def running_stats_new() -> RunningStats {
     RunningStats { count: 0, mean: 0.0, m2: 0.0, lowest: 1.0e30, highest: -1.0e30 }
 }
 
-pub def running_stats_update(rs: RunningStats, x: f64) -> RunningStats {
+pub def running_stats_update(rs: &RunningStats, x: f64) -> RunningStats {
     val nc = rs.count + 1
     val d = x - rs.mean
     val nm = rs.mean + d / to_f64(nc)
@@ -42,11 +42,11 @@ pub def running_stats_update(rs: RunningStats, x: f64) -> RunningStats {
     }
 }
 
-pub def running_stats_variance(rs: RunningStats) -> f64 {
+pub def running_stats_variance(rs: &RunningStats) -> f64 {
     if rs.count < 2 { 0.0 } else { rs.m2 / to_f64(rs.count - 1) }
 }
 
-pub def running_stats_std(rs: RunningStats) -> f64 {
+pub def running_stats_std(rs: &RunningStats) -> f64 {
     sqrt(running_stats_variance(rs))
 }
 
@@ -65,9 +65,9 @@ pub def world_model_new(n_state_dim: i64, n_action_dim: i64) -> WorldModel effec
 }
 
 pub def world_model_predict_state(
-    wm: WorldModel,
-    state: list<f64>,
-    action: list<f64>,
+    wm: &WorldModel,
+    state: &list<f64>,
+    action: &list<f64>,
 ) -> list<f64> {
     val ns = wm.n_state_dim
     val na = wm.n_action_dim
@@ -120,7 +120,7 @@ pub def population_new(pop_size: i64, n_genes: i64, mut_rate: f64) -> Population
     }
 }
 
-pub def genome_mutate(g: Genome, rate: f64, scale: f64) -> Genome effect random {
+pub def genome_mutate(g: &Genome, rate: f64, scale: f64) -> Genome effect random {
     val new_genes: list<f64> = list()
     for i in 0..list_len(g.genes) {
         val gene = list_get(g.genes, i)
@@ -130,7 +130,7 @@ pub def genome_mutate(g: Genome, rate: f64, scale: f64) -> Genome effect random 
     Genome { genes: new_genes, fitness: g.fitness, age: g.age + 1 }
 }
 
-pub def genome_crossover(a: Genome, b: Genome) -> Genome effect random {
+pub def genome_crossover(a: &Genome, b: &Genome) -> Genome effect random {
     val na = list_len(a.genes)
     val nb = list_len(b.genes)
     val n = if na < nb { na } else { nb }
@@ -333,7 +333,7 @@ pub def normalize_input(data: list<f64>) -> list<f64> {
     res
 }
 
-pub def clip_list(values: list<f64>, low: f64, high: f64) -> list<f64> {
+pub def clip_list(values: &list<f64>, low: f64, high: f64) -> list<f64> {
     val res: list<f64> = list()
     for i in 0..list_len(values) {
         val v = list_get(values, i)
@@ -342,7 +342,7 @@ pub def clip_list(values: list<f64>, low: f64, high: f64) -> list<f64> {
     res
 }
 
-pub def argmax(values: list<f64>) -> i64 {
+pub def argmax(values: &list<f64>) -> i64 {
     val n = list_len(values)
     if n <= 0 {
         return -1
@@ -359,7 +359,7 @@ pub def argmax(values: list<f64>) -> i64 {
     best_i
 }
 
-pub def epsilon_greedy(values: list<f64>, epsilon: f64) -> i64 effect random {
+pub def epsilon_greedy(values: &list<f64>, epsilon: f64) -> i64 effect random {
     val n = list_len(values)
     if n <= 0 {
         return -1
@@ -370,7 +370,7 @@ pub def epsilon_greedy(values: list<f64>, epsilon: f64) -> i64 effect random {
     if random() < eps { random_range(0, n) } else { argmax(values) }
 }
 
-pub def softmax_sample(logits: list<f64>) -> i64 effect random {
+pub def softmax_sample(logits: &list<f64>) -> i64 effect random {
     val n = list_len(logits)
     if n <= 0 {
         return -1
@@ -396,14 +396,14 @@ pub def softmax_sample(logits: list<f64>) -> i64 effect random {
     var cum = 0.0
     for i in 0..n {
         cum = cum + list_get(probs, i);
-        if cum >= r {
+        if cum > r {
             return i
         }
     }
     n - 1
 }
 
-pub def boltzmann_sample(logits: list<f64>, temperature: f64) -> i64 {
+pub def boltzmann_sample(logits: &list<f64>, temperature: f64) -> i64 {
     val n = list_len(logits)
     if n <= 0 {
         return -1
@@ -414,7 +414,7 @@ pub def boltzmann_sample(logits: list<f64>, temperature: f64) -> i64 {
     softmax_sample(scaled)
 }
 
-pub def ucb_select(means: list<f64>, counts: list<i64>, total_pulls: i64) -> i64 {
+pub def ucb_select(means: &list<f64>, counts: &list<i64>, total_pulls: i64) -> i64 {
     val n = list_len(means)
     if n <= 0 {
         return -1
@@ -436,7 +436,7 @@ pub def ucb_select(means: list<f64>, counts: list<i64>, total_pulls: i64) -> i64
     best_a
 }
 
-pub def discount_rewards(rewards: list<f64>, gamma: f64) -> list<f64> {
+pub def discount_rewards(rewards: &list<f64>, gamma: f64) -> list<f64> {
     val n = list_len(rewards)
     val ret: list<f64> = list()
     if n <= 0 {
@@ -453,7 +453,7 @@ pub def discount_rewards(rewards: list<f64>, gamma: f64) -> list<f64> {
     ret
 }
 
-pub def gae(rewards: list<f64>, values: list<f64>, gamma: f64, lambda: f64) -> list<f64> {
+pub def gae(rewards: &list<f64>, values: &list<f64>, gamma: f64, lambda: f64) -> list<f64> {
     val n = list_len(rewards)
     val adv: list<f64> = list()
     if n <= 0 {
@@ -493,7 +493,7 @@ pub def normalize_list(values: list<f64>) -> list<f64> {
     res
 }
 
-pub def list_mean(vals: list<f64>) -> f64 {
+pub def list_mean(vals: &list<f64>) -> f64 {
     val n = list_len(vals)
     if n <= 0 {
         return 0.0
@@ -505,7 +505,7 @@ pub def list_mean(vals: list<f64>) -> f64 {
     s / to_f64(n)
 }
 
-pub def list_std(vals: list<f64>) -> f64 {
+pub def list_std(vals: &list<f64>) -> f64 {
     val n = list_len(vals)
     if n <= 1 {
         return 0.0
@@ -551,19 +551,24 @@ pub record MASState {
 }
 
 // EWC penalty
-pub def ewc_penalty(ewc: EWCState, current_params: list<f64>) -> f64 {
+pub def ewc_penalty(ewc: &EWCState, current_params: &list<f64>) -> f64 {
     var pen = 0.0
-    for i in 0..list_len(current_params) {
+    // A parameter added since the last task has no anchor to be held to.
+    val anchored = list_len(ewc.old_params)
+    val n = list_len(current_params)
+    for i in 0..(if n < anchored { n } else { anchored }) {
         val d = list_get(current_params, i) - list_get(ewc.old_params, i)
         pen = pen + list_get(ewc.importance_weights, i) * d * d
     }
     ewc.lambda_ewc * 0.5 * pen
 }
 
-// Homeostatic update
+// Homeostatic update. A reading that is not a number makes the homeostat unsafe
+// (`homeostat_is_safe`) until a number comes; it asks for no new correction and
+// leaves the accumulated error as it was.
 pub def homeostat_update(
-    h: Homeostat,
-    sensor_values: list<f64>,
+    h: &Homeostat,
+    sensor_values: &list<f64>,
     dt: f64,
 ) -> (Homeostat, list<f64>) {
     val n_vars = list_len(h.variables)
@@ -574,7 +579,8 @@ pub def homeostat_update(
     for i in 0..n_vars {
         val v = list_get(h.variables, i)
         val sensor_val = if i < n_sensors { list_get(sensor_values, i) } else { v.current_value }
-        val error = v.set_point - sensor_val
+        val lost = sensor_val != sensor_val
+        val error = if lost { 0.0 } else { v.set_point - sensor_val }
         val new_integral = v.integral + error * dt
         val correction = v.correction_gain * error + (v.correction_gain * 0.1) * new_integral
         val v_updated = HomeostaticVariable {
@@ -603,11 +609,11 @@ pub def homeostat_update(
     (Homeostat { variables: new_vars, health: nh, allostatic_load: h.allostatic_load }, corrections)
 }
 
-pub def homeostat_is_safe(h: Homeostat) -> bool {
+pub def homeostat_is_safe(h: &Homeostat) -> bool {
     val n = list_len(h.variables)
     for i in 0..n {
         val v = list_get(h.variables, i)
-        if abs(v.current_value - v.set_point) > v.tolerance {
+        if !(abs(v.current_value - v.set_point) <= v.tolerance) {
             return false
         }
     }
@@ -617,8 +623,8 @@ pub def homeostat_is_safe(h: Homeostat) -> bool {
 // Belief update
 // Belief update
 pub def belief_update(
-    beliefs: BeliefState,
-    gm: GenerativeModel,
+    beliefs: &BeliefState,
+    gm: &GenerativeModel,
     obs_idx: i64,
     lr: f64,
 ) -> BeliefState {
@@ -655,10 +661,10 @@ pub def belief_update(
 /// ambiguity (the expected entropy of the observation given the next state).
 /// Lower is better.
 pub def model_expected_free_energy(
-    gm: GenerativeModel,
-    beliefs: BeliefState,
+    gm: &GenerativeModel,
+    beliefs: &BeliefState,
     action: i64,
-    log_preferences: list<f64>,
+    log_preferences: &list<f64>,
 ) -> f64 {
     val ns = gm.n_states
     val no = gm.n_obs
@@ -701,9 +707,9 @@ pub def model_expected_free_energy(
 
 /// The action with the lowest expected free energy (the first among equals).
 pub def active_inference_choose(
-    gm: GenerativeModel,
-    beliefs: BeliefState,
-    log_preferences: list<f64>,
+    gm: &GenerativeModel,
+    beliefs: &BeliefState,
+    log_preferences: &list<f64>,
 ) -> i64 {
     var best_a = 0
     var best_efe = 1.0e30
@@ -721,8 +727,8 @@ pub def active_inference_choose(
 /// free energy with no preference among observations (pure information
 /// seeking). Use active_inference_choose to pass preferences.
 pub def active_inference_step(
-    gm: GenerativeModel,
-    beliefs: BeliefState,
+    gm: &GenerativeModel,
+    beliefs: &BeliefState,
     obs_idx: i64,
     lr: f64,
 ) -> (BeliefState, i64) {
@@ -737,12 +743,12 @@ pub def constitution_new(safety_mode: i64) -> Constitution {
     Constitution { constraints: list(), total_violations: 0, safety_mode: safety_mode }
 }
 
-pub def constitution_add(c: Constitution, name: str, severity: i64) -> Constitution {
+pub def constitution_add(c: Constitution, name: &str, severity: i64) -> Constitution {
     list_push(c.constraints, Constraint { name: name, severity: severity });
     c
 }
 
-pub def constitution_check(c: Constitution, name: str) -> bool {
+pub def constitution_check(c: &Constitution, name: &str) -> bool {
     val n = list_len(c.constraints)
     for i in 0..n {
         val con = list_get(c.constraints, i)
@@ -754,7 +760,7 @@ pub def constitution_check(c: Constitution, name: str) -> bool {
 }
 
 // Epistemic drive
-pub def novelty_score(observation: list<f64>, memory: list<list<f64>>) -> f64 {
+pub def novelty_score(observation: &list<f64>, memory: &list<list<f64>>) -> f64 {
     val n = list_len(memory)
     if n <= 0 {
         return 1.0
@@ -790,7 +796,7 @@ pub def mas_new(n_agents: i64, threshold: f64) -> MASState {
     }
 }
 
-pub def mas_add_role(mas: MASState, role_name: str) -> MASState {
+pub def mas_add_role(mas: MASState, role_name: &str) -> MASState {
     list_push(mas.roles, role_name);
     mas
 }
@@ -805,7 +811,7 @@ pub def mas_assign(mas: MASState, assignments: list<i64>) -> MASState {
     }
 }
 
-pub def mas_consensus(mas: MASState, votes: list<i64>) -> (bool, f64) {
+pub def mas_consensus(mas: &MASState, votes: &list<i64>) -> (bool, f64) {
     val n = list_len(votes)
     if n <= 0 {
         return (false, 0.0)
@@ -830,7 +836,7 @@ pub def meta_record(mc: MetaCognition, performance: f64) -> MetaCognition {
     mc
 }
 
-pub def meta_performance_trend(history: list<f64>, window: i64) -> f64 {
+pub def meta_performance_trend(history: &list<f64>, window: i64) -> f64 {
     val n = list_len(history)
     val w = if window > n { n } else { window }
     if w < 2 {
@@ -954,8 +960,8 @@ pub record SoftwareGovernor {
 }
 
 pub def autonomic_rule_new(
-    metric_name: str,
-    operator: str,
+    metric_name: &str,
+    operator: &str,
     threshold: f64,
     action_idx: i64,
     severity: i64,
@@ -1003,7 +1009,7 @@ pub def software_governor_add_rule(gov: SoftwareGovernor, rule: AutonomicRule) -
 // programming error is loud: a rule that silently never fires is far more
 // dangerous in an autonomic system than one that stops the program while it is
 // being written. See known-issues #29.
-pub def eval_rule(rule: AutonomicRule, metric_val: f64) -> bool {
+pub def eval_rule(rule: &AutonomicRule, metric_val: f64) -> bool {
     if rule.operator == ">" {
         return metric_val > rule.threshold
     };
@@ -1032,37 +1038,25 @@ pub def eval_rule(rule: AutonomicRule, metric_val: f64) -> bool {
     false
 }
 
-pub def model_save(weights: list<f64>, path: str) -> bool effect fs, io {
-    var content = "";
-    var i = 0;
-    val len = list_len(weights);
-    while i < len {
-        val w = list_get(weights, i);
-        content = concat(content, concat(to_str(w), "\n"));
-        i = i + 1
-    };
-    val r = file_write_all(path, content);
-    when r {
-        ok(bytes) => true,
-        err(e) => false
-    }
+pub def model_save(weights: &list<f64>, path: &str) -> bool effect fs, io {
+    val lines: list<str> = list()
+    push_numbers(lines, weights)
+    write_lines(path, lines)
 }
 
-pub def model_load(path: str) -> list<f64> effect fs, io {
-    val weights: list<f64> = list();
-    val lines = file_lines(path);
-    var i = 0;
-    val len = list_len(lines);
-    while i < len {
-        val line = list_get(lines, i);
-        if len(line) > 0 {
-            val parsed = parse_f64(line);
-            if is_some(parsed) {
-                list_push(weights, unwrap(parsed));
-            }
+/// The weights saved by model_save, one on each line. Empty when the file is
+/// missing or a line of it is not a number: leaving that line out would give
+/// every weight after it the wrong place.
+pub def model_load(path: &str) -> list<f64> effect fs, io {
+    val weights: list<f64> = list()
+    for line in file_lines(path) {
+        val text = trim(line)
+        if len(text) > 0 {
+            val parsed = parse_f64(text)
+            if !is_some(parsed) { return list() }
+            list_push(weights, unwrap(parsed))
         }
-        i = i + 1
-    };
+    }
     weights
 }
 
@@ -1082,7 +1076,7 @@ pub def model_load(path: str) -> list<f64> effect fs, io {
 
 // Attach externally computed fitness values to a population and refresh its
 // best/average statistics. `fitnesses` is positional: entry i scores genome i.
-pub def population_score(pop: Population, fitnesses: list<f64>) -> Population {
+pub def population_score(pop: Population, fitnesses: &list<f64>) -> Population {
     val n = list_len(pop.genomes);
     val scored: list<Genome> = list();
     var total = 0.0;
@@ -1108,7 +1102,7 @@ pub def population_score(pop: Population, fitnesses: list<f64>) -> Population {
 }
 
 // Highest fitness currently in the population.
-pub def population_best_fitness(pop: Population) -> f64 {
+pub def population_best_fitness(pop: &Population) -> f64 {
     var best = -1.0e30;
     val n = list_len(pop.genomes);
     for i in 0..n {
@@ -1121,6 +1115,8 @@ pub def population_best_fitness(pop: Population) -> f64 {
 }
 
 // Genomes ordered by fitness, fittest first.
+//
+// A fitness that is not a number ranks last.
 //
 // Selection sort over a `taken` marker rather than an in-place swap: genomes
 // are records in a list and this keeps the original population untouched, which
@@ -1135,11 +1131,11 @@ pub def population_ranked(pop: Population) -> list<Genome> {
     val out: list<Genome> = list();
     for round in 0..n {
         var best_i = 0 - 1;
-        var best_f = -1.0e30;
+        var best_f = 0.0;
         for i in 0..n {
             if list_get(taken, i) == 0 {
                 val g = list_get(pop.genomes, i);
-                if g.fitness > best_f {
+                if best_i < 0 || g.fitness > best_f || best_f != best_f {
                     best_f = g.fitness;
                     best_i = i;
                 };
@@ -1173,7 +1169,7 @@ pub def tournament_select(pop: Population, k: i64) -> Genome effect random {
     var champion = list_get(pop.genomes, random_range(0, n));
     for i in 1..rounds {
         val challenger = list_get(pop.genomes, random_range(0, n));
-        if challenger.fitness > champion.fitness {
+        if challenger.fitness > champion.fitness || champion.fitness != champion.fitness {
             champion = challenger
         };
     };
@@ -1265,7 +1261,7 @@ pub record AutonomyV2Decision {
 }
 
 pub def viability_bound_new(
-    name: str,
+    name: &str,
     preferred_low: f64,
     preferred_high: f64,
     critical_low: f64,
@@ -1286,25 +1282,24 @@ pub def viability_bound_new(
 
 // Predict a bounded-horizon state under the currently measured drift.  This is
 // deliberately model-light: callers with a learned world model can pass its
-// predicted derivative instead of a finite-difference drift.
-pub def viability_predict(values: list<f64>, drift: list<f64>, horizon: f64) -> list<f64> {
+// predicted derivative instead of a finite-difference drift.  A value without a
+// drift is taken to stay as it is.
+pub def viability_predict(values: &list<f64>, drift: &list<f64>, horizon: f64) -> list<f64> {
     val predicted: list<f64> = list()
-    val n = if list_len(values) < list_len(drift) { list_len(values) } else { list_len(drift) }
-    for i in 0..n {
-        list_push(predicted, list_get(values, i) + list_get(drift, i) * horizon);
+    for i in 0..list_len(values) {
+        val rate = if i < list_len(drift) { list_get(drift, i) } else { 0.0 }
+        list_push(predicted, list_get(values, i) + rate * horizon);
     };
     predicted
 }
 
+// How far the values are from their bounds.  A bound whose value is missing or
+// not a number cannot be said to hold: it counts as critical, with the risk of
+// a value at the edge of its critical envelope.
 pub def viability_assess(
-    bounds: list<ViabilityBound>,
+    bounds: &list<ViabilityBound>,
     predicted: list<f64>,
 ) -> ViabilityAssessment {
-    val n = if list_len(bounds) < list_len(predicted) {
-        list_len(bounds)
-    } else {
-        list_len(predicted)
-    }
     var total_risk = 0.0
     var max_risk = 0.0
     var dominant = 0 - 1
@@ -1312,10 +1307,13 @@ pub def viability_assess(
     var is_safe = true
     var is_critical = false
 
-    for i in 0..n {
+    for i in 0..list_len(bounds) {
         val bound = list_get(bounds, i)
-        val value = list_get(predicted, i)
-        val below = if value < bound.preferred_low {
+        val value = if i < list_len(predicted) { list_get(predicted, i) } else { 0.0 / 0.0 }
+        val unknown = value != value
+        val below = if unknown {
+            1.0
+        } else if value < bound.preferred_low {
             (bound.preferred_low - value) / (bound.preferred_low - bound.critical_low + 1.0e-12)
         } else {
             0.0
@@ -1330,8 +1328,9 @@ pub def viability_assess(
         if local > 0.0 {
             is_safe = false
         };
-        if value <= bound.critical_low || value >= bound.critical_high {
+        if unknown || value <= bound.critical_low || value >= bound.critical_high {
             is_critical = true
+            is_safe = false
         };
         if local > max_risk {
             max_risk = local
@@ -1351,7 +1350,7 @@ pub def viability_assess(
     }
 }
 
-pub def categorical_entropy(probabilities: list<f64>) -> f64 {
+pub def categorical_entropy(probabilities: &list<f64>) -> f64 {
     var entropy = 0.0
     for i in 0..list_len(probabilities) {
         val p = list_get(probabilities, i)
@@ -1366,8 +1365,8 @@ pub def categorical_entropy(probabilities: list<f64>) -> f64 {
 // Preferences and predicted outcomes are categorical distributions.
 pub def expected_free_energy(
     policy: i64,
-    predicted_outcomes: list<f64>,
-    preferences: list<f64>,
+    predicted_outcomes: &list<f64>,
+    preferences: &list<f64>,
     ambiguity: f64,
     epistemic_value: f64,
 ) -> ExpectedFreeEnergy {
@@ -1383,20 +1382,22 @@ pub def expected_free_energy(
         val d = q - preferred
         risk = risk + d * d
     };
+    val unclear = if ambiguity < 0.0 { 0.0 } else { ambiguity }
+    val learned = if epistemic_value < 0.0 { 0.0 } else { epistemic_value }
     ExpectedFreeEnergy {
         policy: policy,
         pragmatic_risk: risk,
-        ambiguity: if ambiguity < 0.0 { 0.0 } else { ambiguity },
-        epistemic_value: if epistemic_value < 0.0 { 0.0 } else { epistemic_value },
-        total: risk + ambiguity - epistemic_value,
+        ambiguity: unclear,
+        epistemic_value: learned,
+        total: risk + unclear - learned,
     }
 }
 
 pub def active_inference_select(
-    policy_outcomes: list<list<f64>>,
-    preferences: list<f64>,
-    ambiguities: list<f64>,
-    epistemic_values: list<f64>,
+    policy_outcomes: &list<list<f64>>,
+    preferences: &list<f64>,
+    ambiguities: &list<f64>,
+    epistemic_values: &list<f64>,
 ) -> ActiveInferenceDecision {
     val evaluations: list<ExpectedFreeEnergy> = list()
     var best_policy = 0 - 1
@@ -1440,14 +1441,14 @@ pub def active_inference_select(
 // pre-empt goal-seeking policies; otherwise active inference chooses the policy
 // with minimum expected free energy.
 pub def autonomy_v2_step(
-    bounds: list<ViabilityBound>,
-    values: list<f64>,
-    drift: list<f64>,
+    bounds: &list<ViabilityBound>,
+    values: &list<f64>,
+    drift: &list<f64>,
     horizon: f64,
-    policy_outcomes: list<list<f64>>,
-    preferences: list<f64>,
-    ambiguities: list<f64>,
-    epistemic_values: list<f64>,
+    policy_outcomes: &list<list<f64>>,
+    preferences: &list<f64>,
+    ambiguities: &list<f64>,
+    epistemic_values: &list<f64>,
     emergency_action: i64,
 ) -> AutonomyV2Decision {
     val predicted = viability_predict(values, drift, horizon)
@@ -1530,14 +1531,14 @@ pub def agent_record_outcome(
 
 pub def agent_production_step(
     runtime: AgentRuntime,
-    bounds: list<ViabilityBound>,
-    values: list<f64>,
-    drift: list<f64>,
+    bounds: &list<ViabilityBound>,
+    values: &list<f64>,
+    drift: &list<f64>,
     horizon: f64,
-    policy_outcomes: list<list<f64>>,
-    preferences: list<f64>,
-    ambiguities: list<f64>,
-    epistemic_values: list<f64>,
+    policy_outcomes: &list<list<f64>>,
+    preferences: &list<f64>,
+    ambiguities: &list<f64>,
+    epistemic_values: &list<f64>,
     emergency_action: i64,
 ) -> AgentStep {
     val decision = autonomy_v2_step(
@@ -1595,7 +1596,7 @@ pub def agent_production_step(
 // ---------------------------------------------------------------------------
 
 /// `xs` scaled to sum to 1; uniform when the sum is not positive.
-pub def probs_normalize(xs: list<f64>) -> list<f64> {
+pub def probs_normalize(xs: &list<f64>) -> list<f64> {
     val n = list_len(xs)
     var total = 0.0
     for i in 0..n {
@@ -1613,7 +1614,7 @@ pub def probs_normalize(xs: list<f64>) -> list<f64> {
 }
 
 /// softmax(xs), computed stably.
-pub def probs_softmax(xs: list<f64>) -> list<f64> {
+pub def probs_softmax(xs: &list<f64>) -> list<f64> {
     val n = list_len(xs)
     val out: list<f64> = list()
     if n == 0 {
@@ -1636,7 +1637,7 @@ pub def probs_softmax(xs: list<f64>) -> list<f64> {
 }
 
 /// log(softmax(xs)): turns arbitrary preference scores into log-probabilities.
-pub def probs_log_softmax(xs: list<f64>) -> list<f64> {
+pub def probs_log_softmax(xs: &list<f64>) -> list<f64> {
     val n = list_len(xs)
     val out: list<f64> = list()
     if n == 0 {
@@ -1658,7 +1659,7 @@ pub def probs_log_softmax(xs: list<f64>) -> list<f64> {
 }
 
 /// KL(p || q) in nats, over the entries where p > 0.
-pub def probs_kl(p: list<f64>, q: list<f64>) -> f64 {
+pub def probs_kl(p: &list<f64>, q: &list<f64>) -> f64 {
     var kl = 0.0
     for i in 0..list_len(p) {
         val pi = list_get(p, i)
@@ -1670,7 +1671,7 @@ pub def probs_kl(p: list<f64>, q: list<f64>) -> f64 {
 }
 
 /// Index of the largest entry; the first among equals.
-pub def probs_argmax(xs: list<f64>) -> i64 {
+pub def probs_argmax(xs: &list<f64>) -> i64 {
     var best = 0
     for i in 1..list_len(xs) {
         if list_get(xs, i) > list_get(xs, best) {
@@ -1680,18 +1681,24 @@ pub def probs_argmax(xs: list<f64>) -> i64 {
     best
 }
 
-/// An index drawn from the categorical distribution `probs`.
-pub def probs_sample(probs: list<f64>) -> i64 effect random {
+/// An index drawn from the categorical distribution `probs`; never one whose
+/// probability is 0, unless they all are.
+pub def probs_sample(probs: &list<f64>) -> i64 effect random {
     val r = random()
     var cum = 0.0
     val n = list_len(probs)
+    var last = n - 1
     for i in 0..n {
-        cum = cum + list_get(probs, i)
-        if r < cum {
-            return i
+        if list_get(probs, i) > 0.0 {
+            cum = cum + list_get(probs, i)
+            last = i
+            if r < cum {
+                return i
+            }
         }
     }
-    n - 1
+    // Rounding can leave the sum just below 1.
+    last
 }
 
 // ---------------------------------------------------------------------------
@@ -1746,7 +1753,7 @@ pub def pomdp_new(n_states: i64, n_obs: i64, n_actions: i64) -> Pomdp {
 
 /// Set P(o | s) for every o; `probs` is normalised. The counts become
 /// `probs` times `confidence`: how many observations the setting is worth.
-pub def pomdp_set_likelihood(m: Pomdp, s: i64, probs: list<f64>, confidence: f64) -> Pomdp {
+pub def pomdp_set_likelihood(m: Pomdp, s: i64, probs: &list<f64>, confidence: f64) -> Pomdp {
     val p = probs_normalize(probs)
     for o in 0..m.n_obs {
         list_set(m.a, o * m.n_states + s, list_get(p, o))
@@ -1760,7 +1767,7 @@ pub def pomdp_set_transition(
     m: Pomdp,
     act: i64,
     s: i64,
-    probs: list<f64>,
+    probs: &list<f64>,
     confidence: f64,
 ) -> Pomdp {
     val p = probs_normalize(probs)
@@ -1774,20 +1781,20 @@ pub def pomdp_set_transition(
 
 /// Preferences over observations as scores (higher is preferred); stored as
 /// their log-softmax, so only differences matter.
-pub def pomdp_set_preferences(m: Pomdp, scores: list<f64>) -> Pomdp {
+pub def pomdp_set_preferences(m: Pomdp, scores: &list<f64>) -> Pomdp {
     val lc = probs_log_softmax(scores)
     for o in 0..m.n_obs { list_set(m.log_c, o, list_get(lc, o)) }
     m
 }
 
-pub def pomdp_set_prior(m: Pomdp, probs: list<f64>) -> Pomdp {
+pub def pomdp_set_prior(m: Pomdp, probs: &list<f64>) -> Pomdp {
     val p = probs_normalize(probs)
     for s in 0..m.n_states { list_set(m.d, s, list_get(p, s)) }
     m
 }
 
 /// The predicted state distribution after `act`: sum over s of P(s2|s,act) q(s).
-pub def pomdp_predict(m: Pomdp, q: list<f64>, act: i64) -> list<f64> {
+pub def pomdp_predict(m: &Pomdp, q: &list<f64>, act: i64) -> list<f64> {
     val ns = m.n_states
     val out: list<f64> = list()
     for s2 in 0..ns { list_push(out, 0.0) }
@@ -1802,7 +1809,7 @@ pub def pomdp_predict(m: Pomdp, q: list<f64>, act: i64) -> list<f64> {
 }
 
 /// The predicted observation distribution: sum over s of P(o|s) q(s).
-pub def pomdp_observation_probs(m: Pomdp, q: list<f64>) -> list<f64> {
+pub def pomdp_observation_probs(m: &Pomdp, q: &list<f64>) -> list<f64> {
     val ns = m.n_states
     val out: list<f64> = list()
     for o in 0..m.n_obs {
@@ -1817,7 +1824,7 @@ pub def pomdp_observation_probs(m: Pomdp, q: list<f64>) -> list<f64> {
 
 /// Bayes' rule: the posterior over states after observing `obs` from `prior`.
 /// An observation the model gives probability 0 leaves the prior unchanged.
-pub def pomdp_posterior(m: Pomdp, prior: list<f64>, obs: i64) -> list<f64> {
+pub def pomdp_posterior(m: &Pomdp, prior: &list<f64>, obs: i64) -> list<f64> {
     val ns = m.n_states
     val out: list<f64> = list()
     var total = 0.0
@@ -1836,7 +1843,7 @@ pub def pomdp_posterior(m: Pomdp, prior: list<f64>, obs: i64) -> list<f64> {
 }
 
 /// H[P(o | s)] for each state: how ambiguous each state's observations are.
-pub def pomdp_state_ambiguity(m: Pomdp) -> list<f64> {
+pub def pomdp_state_ambiguity(m: &Pomdp) -> list<f64> {
     val ns = m.n_states
     val out: list<f64> = list()
     for s in 0..ns {
@@ -1854,7 +1861,7 @@ pub def pomdp_state_ambiguity(m: Pomdp) -> list<f64> {
 
 /// 1/pa - 1/(sum over o of pa): how much one more observation of each (o, s)
 /// would change the likelihood estimate. Large where the counts are small.
-pub def pomdp_novelty_weights(m: Pomdp) -> list<f64> {
+pub def pomdp_novelty_weights(m: &Pomdp) -> list<f64> {
     val ns = m.n_states
     val no = m.n_obs
     val out: list<f64> = list()
@@ -1893,8 +1900,8 @@ pub record PolicyValue {
 }
 
 pub def pomdp_policy_value(
-    m: Pomdp,
-    q: list<f64>,
+    m: &Pomdp,
+    q: &list<f64>,
     policy: list<i64>,
     w_epistemic: f64,
     w_novelty: f64,
@@ -1992,7 +1999,7 @@ pub def policies_all(n_actions: i64, horizon: i64) -> list<list<i64>> {
 
 /// Add an observation to the likelihood counts, weighted by the posterior
 /// over the state it came from, and renormalise the affected columns.
-pub def pomdp_learn_likelihood(m: Pomdp, obs: i64, posterior: list<f64>, rate: f64) -> Pomdp {
+pub def pomdp_learn_likelihood(m: Pomdp, obs: i64, posterior: &list<f64>, rate: f64) -> Pomdp {
     val ns = m.n_states
     for s in 0..ns {
         val w = list_get(posterior, s) * rate
@@ -2012,8 +2019,8 @@ pub def pomdp_learn_likelihood(m: Pomdp, obs: i64, posterior: list<f64>, rate: f
 pub def pomdp_learn_transition(
     m: Pomdp,
     act: i64,
-    before: list<f64>,
-    after: list<f64>,
+    before: &list<f64>,
+    after: &list<f64>,
     rate: f64,
 ) -> Pomdp {
     val ns = m.n_states
@@ -2142,7 +2149,7 @@ pub def aif_decide(agent: AifAgent) -> (AifAgent, AifDecision) {
 /// `aif_decide` among the actions `permitted` allows (see safety_permitted):
 /// a policy whose first action is forbidden gets probability 0. With nothing
 /// permitted the decision's action is -1.
-pub def aif_decide_permitted(agent: AifAgent, permitted: list<bool>) -> (AifAgent, AifDecision) {
+pub def aif_decide_permitted(agent: AifAgent, permitted: &list<bool>) -> (AifAgent, AifDecision) {
     val m = agent.model
     val h_a = pomdp_state_ambiguity(m)
     val w_a = if agent.w_novelty != 0.0 { pomdp_novelty_weights(m) } else { h_a }
@@ -2260,7 +2267,17 @@ pub def linear_model_new(
     }
 }
 
-pub def linear_model_predict(m: LinearModel, x: list<f64>) -> list<f64> {
+def all_finite(xs: &list<f64>) -> bool {
+    for i in 0..list_len(xs) {
+        val x = list_get(xs, i)
+        if x - x != 0.0 {
+            return false
+        }
+    }
+    true
+}
+
+pub def linear_model_predict(m: &LinearModel, x: &list<f64>) -> list<f64> {
     val out: list<f64> = list()
     for o in 0..m.n_out {
         var s = 0.0
@@ -2273,9 +2290,14 @@ pub def linear_model_predict(m: LinearModel, x: list<f64>) -> list<f64> {
 }
 
 /// Fit one sample: the gain k = P x / (lambda + x'P x), each output's weights
-/// move by its prediction error times k, and P = (P - k x'P) / lambda.
-pub def linear_model_update(m: LinearModel, x: list<f64>, y: list<f64>) -> LinearModel {
+/// move by its prediction error times k, and P = (P - k x'P) / lambda. A
+/// sample with a value that is not a finite number is left out: it would turn
+/// every weight into one that is not a number, for good.
+pub def linear_model_update(m: LinearModel, x: &list<f64>, y: &list<f64>) -> LinearModel {
     val n = m.n_in
+    if !all_finite(x) || !all_finite(y) {
+        return m
+    }
     val px: list<f64> = list()
     for r in 0..n {
         var s = 0.0
@@ -2314,6 +2336,18 @@ pub def linear_model_update(m: LinearModel, x: list<f64>, y: list<f64>) -> Linea
         val scale = m.max_variance / top
         for i in 0..(n * n) { list_set(m.p, i, list_get(m.p, i) * scale) }
     }
+    // P is symmetric in exact arithmetic, but rounding in the update above
+    // breaks that, and with it x'P x >= 0: with forgetting, an input that
+    // barely varies (a temperature held near 37 beside the constant 1) gave
+    // negative variances, whose square root in viability_choose was NaN.
+    // Average P with its transpose.
+    for r in 0..n {
+        for c in (r + 1)..n {
+            val mean = 0.5 * (list_get(m.p, r * n + c) + list_get(m.p, c * n + r))
+            list_set(m.p, r * n + c, mean)
+            list_set(m.p, c * n + r, mean)
+        }
+    }
     var mm = m
     val err = sq / to_f64(if m.n_out < 1 { 1 } else { m.n_out })
     mm.mse = if m.updates == 0 { err } else { 0.9 * m.mse + 0.1 * err }
@@ -2323,7 +2357,7 @@ pub def linear_model_update(m: LinearModel, x: list<f64>, y: list<f64>) -> Linea
 
 /// x'P x: how uncertain the model's prediction at `x` is, relative to the
 /// noise. Large far from the data it was fitted on.
-pub def linear_model_variance(m: LinearModel, x: list<f64>) -> f64 {
+pub def linear_model_variance(m: &LinearModel, x: &list<f64>) -> f64 {
     val n = m.n_in
     var v = 0.0
     for r in 0..n {
@@ -2333,11 +2367,12 @@ pub def linear_model_variance(m: LinearModel, x: list<f64>) -> f64 {
         }
         v = v + list_get(x, r) * s
     }
-    v
+    // A variance is never negative: what rounding in P leaves below 0 is 0.
+    if v < 0.0 { 0.0 } else { v }
 }
 
 /// The features of a state and an action: the state, the action, and 1.
-pub def wm_features(state: list<f64>, action: list<f64>) -> list<f64> {
+pub def wm_features(state: &list<f64>, action: &list<f64>) -> list<f64> {
     val x: list<f64> = list()
     for i in 0..list_len(state) { list_push(x, list_get(state, i)) }
     for i in 0..list_len(action) { list_push(x, list_get(action, i)) }
@@ -2352,22 +2387,22 @@ pub def wm_new(n_state: i64, n_action: i64, forgetting: f64) -> LinearModel {
 
 pub def wm_learn(
     m: LinearModel,
-    state: list<f64>,
-    action: list<f64>,
-    next_state: list<f64>,
+    state: &list<f64>,
+    action: &list<f64>,
+    next_state: &list<f64>,
 ) -> LinearModel {
     linear_model_update(m, wm_features(state, action), next_state)
 }
 
-pub def wm_predict(m: LinearModel, state: list<f64>, action: list<f64>) -> list<f64> {
+pub def wm_predict(m: &LinearModel, state: &list<f64>, action: &list<f64>) -> list<f64> {
     linear_model_predict(m, wm_features(state, action))
 }
 
 /// The states the model predicts over `steps` steps holding `action`.
 pub def wm_rollout(
-    m: LinearModel,
-    state: list<f64>,
-    action: list<f64>,
+    m: &LinearModel,
+    state: &list<f64>,
+    action: &list<f64>,
     steps: i64,
 ) -> list<list<f64>> {
     val out: list<list<f64>> = list()
@@ -2402,12 +2437,12 @@ pub record ViabilityChoice {
 /// tries an action never learns what it does. Remaining ties go to the lowest
 /// index. An empty `permitted` permits everything.
 pub def viability_choose(
-    bounds: list<ViabilityBound>,
-    m: LinearModel,
-    state: list<f64>,
-    actions: list<list<f64>>,
+    bounds: &list<ViabilityBound>,
+    m: &LinearModel,
+    state: &list<f64>,
+    actions: &list<list<f64>>,
     steps: i64,
-    permitted: list<bool>,
+    permitted: &list<bool>,
     exploration: f64,
 ) -> ViabilityChoice {
     val risks: list<f64> = list()
@@ -2459,7 +2494,10 @@ pub def viability_choose(
 //                 response, such as shutting down when overheated)
 //   keep_within   forbid every action the world model predicts would take
 //                 state[variable] outside [low, high] at the next step
-// A rule is never silently inert: an unknown operator stops the program.
+// A rule is never silently inert: an unknown operator, or a variable the state
+// does not have, stops the program. While the state's value is not a number,
+// the condition counts as holding, and a prediction that is not a number is
+// outside every range: a sensor that fails must not switch a rule off.
 // ---------------------------------------------------------------------------
 
 pub record SafetyRule {
@@ -2493,9 +2531,9 @@ pub def safety_policy_new() -> SafetyPolicy {
 
 pub def safety_forbid_when(
     p: SafetyPolicy,
-    name: str,
+    name: &str,
     variable: i64,
-    op: str,
+    op: &str,
     threshold: f64,
     action: i64,
     severity: i64,
@@ -2519,9 +2557,9 @@ pub def safety_forbid_when(
 
 pub def safety_require_when(
     p: SafetyPolicy,
-    name: str,
+    name: &str,
     variable: i64,
-    op: str,
+    op: &str,
     threshold: f64,
     action: i64,
     severity: i64,
@@ -2545,7 +2583,7 @@ pub def safety_require_when(
 
 pub def safety_keep_within(
     p: SafetyPolicy,
-    name: str,
+    name: &str,
     variable: i64,
     low: f64,
     high: f64,
@@ -2569,7 +2607,7 @@ pub def safety_keep_within(
 }
 
 /// `value op threshold`, for op one of > < >= <= == !=.
-pub def safety_condition(op: str, value: f64, threshold: f64) -> bool {
+pub def safety_condition(op: &str, value: f64, threshold: f64) -> bool {
     if op == ">" {
         return value > threshold
     }
@@ -2593,14 +2631,25 @@ pub def safety_condition(op: str, value: f64, threshold: f64) -> bool {
 }
 
 def rule_fires(r: SafetyRule, state: list<f64>) -> bool {
-    r.variable >= 0
-        && r.variable < list_len(state)
-        && safety_condition(r.op, list_get(state, r.variable), r.threshold)
+    check_rule_variable(r, state)
+    val value = list_get(state, r.variable)
+    safety_condition(r.op, value, r.threshold) || value != value
+}
+
+def check_rule_variable(r: &SafetyRule, state: &list<f64>) -> unit {
+    if r.variable < 0 || r.variable >= list_len(state) {
+        panic(
+            "safety rule '"
+                + r.name
+                + "': the state has no variable "
+                + to_str(r.variable),
+        )
+    }
 }
 
 /// Which of `n_actions` actions the state-based rules allow now. keep_within
 /// rules need predictions: see safety_permitted.
-pub def safety_permitted_now(p: SafetyPolicy, state: list<f64>, n_actions: i64) -> list<bool> {
+pub def safety_permitted_now(p: &SafetyPolicy, state: &list<f64>, n_actions: i64) -> list<bool> {
     val ok: list<bool> = list()
     for a in 0..n_actions { list_push(ok, true) }
     for i in 0..list_len(p.rules) {
@@ -2615,22 +2664,21 @@ pub def safety_permitted_now(p: SafetyPolicy, state: list<f64>, n_actions: i64) 
 /// Which actions every rule allows, keep_within judged on the model's
 /// prediction of the next state under each action.
 pub def safety_permitted(
-    p: SafetyPolicy,
-    state: list<f64>,
-    m: LinearModel,
-    actions: list<list<f64>>,
+    p: &SafetyPolicy,
+    state: &list<f64>,
+    m: &LinearModel,
+    actions: &list<list<f64>>,
 ) -> list<bool> {
     val n = list_len(actions)
     val ok = safety_permitted_now(p, state, n)
     for i in 0..list_len(p.rules) {
         val r = list_get(p.rules, i)
         if r.kind == 2 {
+            check_rule_variable(r, state)
             for a in 0..n {
                 val next = wm_predict(m, state, list_get(actions, a))
-                if r.variable < list_len(next) {
-                    val v = list_get(next, r.variable)
-                    if v < r.low || v > r.high { list_set(ok, a, false) }
-                }
+                val v = list_get(next, r.variable)
+                if !(v >= r.low && v <= r.high) { list_set(ok, a, false) }
             }
         }
     }
@@ -2638,7 +2686,7 @@ pub def safety_permitted(
 }
 
 /// The action the most severe firing require_when rule demands, or -1.
-pub def safety_required(p: SafetyPolicy, state: list<f64>) -> i64 {
+pub def safety_required(p: &SafetyPolicy, state: &list<f64>) -> i64 {
     var best = 0 - 1
     var best_severity = 0 - 1
     for i in 0..list_len(p.rules) {
@@ -2675,10 +2723,12 @@ def record_safety_audit(audit: list<str>, idx: i64, msg: str) -> i64 {
 
 /// The action to take given the one proposed: a required action first, then
 /// the proposal if permitted, then the first permitted action, then
-/// `fallback`. Every override is counted and written to the audit trail.
+/// `fallback`. Every override is counted and written to the audit trail. A
+/// negative `proposed` means no action was chosen: the verdict's rule is then
+/// "undecided", not "forbidden".
 pub def safety_resolve(
     p: SafetyPolicy,
-    state: list<f64>,
+    state: &list<f64>,
     permitted: list<bool>,
     proposed: i64,
     fallback: i64,
@@ -2728,14 +2778,20 @@ pub def safety_resolve(
         }
     }
     val action = if first_permitted >= 0 { first_permitted } else { fallback }
+    // A negative proposal is no proposal (`viability_choose` found none):
+    // nothing was forbidden.
+    val proposed_any = proposed >= 0
     val _a = record_safety_audit(
         p.audit,
         p.interventions,
-        "forbade " + to_str(proposed) + ", took " + to_str(action),
+        (if proposed_any { "forbade " + to_str(proposed) } else { "no action was chosen" })
+            + ", took "
+            + to_str(action),
     )
     var q = p
     q.interventions = p.interventions + 1
-    (q, SafetyVerdict { action: action, permitted: permitted, overridden: true, rule: "forbidden" })
+    val rule = if proposed_any { "forbidden" } else { "undecided" }
+    (q, SafetyVerdict { action: action, permitted: permitted, overridden: true, rule: rule })
 }
 
 // ---------------------------------------------------------------------------
@@ -2795,10 +2851,27 @@ pub def autopilot_with_learning(pilot: Autopilot, learning: bool) -> Autopilot {
     ap
 }
 
+/// Why `viability_choose` chose nothing: there was no action to choose, the
+/// policy permits none, or what the model predicts for those it permits is not
+/// a number, so none can be called better.
+def undecided_reason(actions: &list<list<f64>>, permitted: &list<bool>) -> str {
+    if list_len(actions) == 0 {
+        return "there are no actions"
+    }
+    if list_len(permitted) > 0 && !list_contains(permitted, true) {
+        return "no action is permitted"
+    }
+    "no predicted outcome is a number"
+}
+
 /// One cycle: learn from what the last action did, then choose the action
 /// that keeps the predicted state viable among those the safety policy
 /// permits, with a required action taking precedence.
-pub def autopilot_step(pilot: Autopilot, state: list<f64>) -> AutopilotStep {
+///
+/// When no action can be chosen, the step still gives one -- the first the
+/// policy permits, else 0 -- with `reason` starting "undecided: " and the
+/// runtime's state "undecided": a caller that must not act on it checks that.
+pub def autopilot_step(pilot: Autopilot, state: &list<f64>) -> AutopilotStep {
     var ap = pilot
     if ap.learning && ap.prev_action >= 0 {
         ap.model = wm_learn(ap.model, ap.prev_state, list_get(ap.actions, ap.prev_action), state)
@@ -2823,12 +2896,23 @@ pub def autopilot_step(pilot: Autopilot, state: list<f64>) -> AutopilotStep {
     var rt = ap.runtime
     rt.cycle = rt.cycle + 1
     rt.last_action = verdict.action
-    rt.state = if verdict.overridden { "protecting" } else { "active" }
-    ap.runtime = rt
-    val reason = if verdict.overridden {
-        "safety: " + verdict.rule
+    // Nothing chosen and no safety rule requiring an action: the policy gave
+    // the first it permits, else 0, and the step says so.
+    val undecided = pick.action < 0 && verdict.rule == "undecided"
+    rt.state = if undecided {
+        "undecided"
     } else {
-        if pick.critical { "best of critical options" } else { "viable" }
+        if verdict.overridden { "protecting" } else { "active" }
+    }
+    ap.runtime = rt
+    val reason = if undecided {
+        "undecided: " + undecided_reason(&ap.actions, &verdict.permitted)
+    } else {
+        if verdict.overridden {
+            "safety: " + verdict.rule
+        } else {
+            if pick.critical { "best of critical options" } else { "viable" }
+        }
     }
     AutopilotStep {
         pilot: ap,
@@ -2852,7 +2936,8 @@ pub record GovernorStep {
     reason: str,
 }
 
-/// One autonomic cycle. The metrics are recorded and fed to the homeostat
+/// One autonomic cycle. The metrics are recorded (the last 128 cycles are kept)
+/// and fed to the homeostat
 /// (by position), every rule is evaluated against the metric it names, and
 /// the most severe firing rule picks the action -- unless the constitution
 /// does not clear that action's name (constitution_check false), in which
@@ -2860,15 +2945,14 @@ pub record GovernorStep {
 /// measured stops the program: a rule that can never fire is a bug.
 pub def software_governor_step(
     gov: SoftwareGovernor,
-    metric_names: list<str>,
-    metrics: list<f64>,
+    metric_names: &list<str>,
+    metrics: &list<f64>,
     dt: f64,
 ) -> GovernorStep {
-    if list_len(gov.metrics_history) < 128 {
-        val snapshot: list<f64> = list()
-        for i in 0..list_len(metrics) { list_push(snapshot, list_get(metrics, i)) }
-        list_push(gov.metrics_history, snapshot)
-    }
+    val snapshot: list<f64> = list()
+    for i in 0..list_len(metrics) { list_push(snapshot, list_get(metrics, i)) }
+    if list_len(gov.metrics_history) >= 128 { list_remove(gov.metrics_history, 0) }
+    list_push(gov.metrics_history, snapshot)
     val updated = homeostat_update(gov.homeostat, metrics, dt)
     var g = gov
     g.homeostat = updated.0
@@ -2954,8 +3038,8 @@ def action_name_at(g: SoftwareGovernor, idx: i64) -> str {
 /// tasks protected (online EWC).
 pub def ewc_consolidate(
     ewc: EWCState,
-    params: list<f64>,
-    grad_samples: list<list<f64>>,
+    params: &list<f64>,
+    grad_samples: &list<list<f64>>,
 ) -> EWCState {
     val n = list_len(params)
     val k = list_len(grad_samples)
@@ -2981,7 +3065,7 @@ pub def ewc_consolidate(
 
 /// The gradient of ewc_penalty: lambda * F_i * (theta_i - anchor_i). Add it to
 /// the new task's gradient.
-pub def ewc_penalty_grad(ewc: EWCState, params: list<f64>) -> list<f64> {
+pub def ewc_penalty_grad(ewc: &EWCState, params: &list<f64>) -> list<f64> {
     val out: list<f64> = list()
     for i in 0..list_len(params) {
         val f = if i < list_len(ewc.importance_weights) {
@@ -3009,27 +3093,38 @@ def push_numbers(lines: list<str>, xs: list<f64>) -> i64 {
 }
 
 def write_lines(path: str, lines: list<str>) -> bool effect fs, io {
-    var content = ""
-    for i in 0..list_len(lines) {
-        content = content + list_get(lines, i) + "\n"
-    }
-    val r = file_write_all(path, content)
+    val content = join(lines, "\n")
+    val r = file_write_all(path, if len(content) > 0 { content + "\n" } else { "" })
     when r {
         ok(n) => true,
         err(e) => false
     }
 }
 
-def number_at(lines: list<str>, i: i64) -> f64 {
-    if i >= list_len(lines) {
-        return 0.0
+/// The number on each line after the first; none when one is not a number.
+def numbers_after_title(lines: &list<str>) -> option<list<f64>> {
+    val out: list<f64> = list()
+    for i in 1..list_len(lines) {
+        val parsed = parse_f64(trim(list_get(lines, i)))
+        if !is_some(parsed) {
+            return none()
+        }
+        list_push(out, unwrap(parsed))
     }
-    val parsed = parse_f64(trim(list_get(lines, i)))
-    if is_some(parsed) { unwrap(parsed) } else { 0.0 }
+    some(out)
+}
+
+/// A count read from a file with `lines` lines: none when it is not a whole
+/// number from 1 to `lines`, which also keeps the products below in range.
+def saved_count(x: f64, lines: i64) -> option<i64> {
+    if !(x >= 1.0 && x <= to_f64(lines)) || to_f64(x to i64) != x {
+        return none()
+    }
+    some(x to i64)
 }
 
 /// Save a model with what it has learned: its counts, preferences and prior.
-pub def pomdp_save(m: Pomdp, path: str) -> bool effect fs, io {
+pub def pomdp_save(m: &Pomdp, path: &str) -> bool effect fs, io {
     val lines: list<
         str
     > = list("iris-pomdp 1", to_str(m.n_states), to_str(m.n_obs), to_str(m.n_actions))
@@ -3041,26 +3136,28 @@ pub def pomdp_save(m: Pomdp, path: str) -> bool effect fs, io {
 }
 
 /// A model saved by pomdp_save; none if the file is missing or not one.
-pub def pomdp_load(path: str) -> option<Pomdp> effect fs, io {
+pub def pomdp_load(path: &str) -> option<Pomdp> effect fs, io {
     val lines = file_lines(path)
     if list_len(lines) < 4 || trim(list_get(lines, 0)) != "iris-pomdp 1" {
         return none()
     }
-    val ns = number_at(lines, 1) to i64
-    val no = number_at(lines, 2) to i64
-    val na = number_at(lines, 3) to i64
-    if list_len(lines) < 4 + no * ns + na * ns * ns + no + ns {
+    val saved = numbers_after_title(&lines)?
+    val size = list_len(lines)
+    val ns = saved_count(list_get(saved, 0), size)?
+    val no = saved_count(list_get(saved, 1), size)?
+    val na = saved_count(list_get(saved, 2), size)?
+    if size != 4 + no * ns + na * ns * ns + no + ns {
         return none()
     }
     val m = pomdp_new(ns, no, na)
-    var at = 4
-    for i in 0..(no * ns) { list_set(m.pa, i, number_at(lines, at + i)) }
+    var at = 3
+    for i in 0..(no * ns) { list_set(m.pa, i, list_get(saved, at + i)) }
     at = at + no * ns
-    for i in 0..(na * ns * ns) { list_set(m.pb, i, number_at(lines, at + i)) }
+    for i in 0..(na * ns * ns) { list_set(m.pb, i, list_get(saved, at + i)) }
     at = at + na * ns * ns
-    for i in 0..no { list_set(m.log_c, i, number_at(lines, at + i)) }
+    for i in 0..no { list_set(m.log_c, i, list_get(saved, at + i)) }
     at = at + no
-    for i in 0..ns { list_set(m.d, i, number_at(lines, at + i)) }
+    for i in 0..ns { list_set(m.d, i, list_get(saved, at + i)) }
     // The means of the counts.
     for s in 0..ns {
         var col = 0.0
@@ -3092,7 +3189,7 @@ pub def pomdp_load(path: str) -> option<Pomdp> effect fs, io {
 }
 
 /// Save a linear model's weights and covariance, so learning resumes.
-pub def linear_model_save(m: LinearModel, path: str) -> bool effect fs, io {
+pub def linear_model_save(m: &LinearModel, path: &str) -> bool effect fs, io {
     val lines: list<
         str
     > = list(
@@ -3109,20 +3206,289 @@ pub def linear_model_save(m: LinearModel, path: str) -> bool effect fs, io {
     write_lines(path, lines)
 }
 
-pub def linear_model_load(path: str) -> option<LinearModel> effect fs, io {
+/// A model saved by linear_model_save; none if the file is missing or not one.
+pub def linear_model_load(path: &str) -> option<LinearModel> effect fs, io {
     val lines = file_lines(path)
     if list_len(lines) < 7 || trim(list_get(lines, 0)) != "iris-linear-model 1" {
         return none()
     }
-    val n_in = number_at(lines, 1) to i64
-    val n_out = number_at(lines, 2) to i64
-    if list_len(lines) < 7 + n_in * n_out + n_in * n_in {
+    val saved = numbers_after_title(&lines)?
+    val size = list_len(lines)
+    val n_in = saved_count(list_get(saved, 0), size)?
+    val n_out = saved_count(list_get(saved, 1), size)?
+    if size != 7 + n_in * n_out + n_in * n_in {
         return none()
     }
-    var m = linear_model_new(n_in, n_out, number_at(lines, 3), number_at(lines, 4))
-    m.updates = number_at(lines, 5) to i64
-    m.mse = number_at(lines, 6)
-    for i in 0..(n_in * n_out) { list_set(m.w, i, number_at(lines, 7 + i)) }
-    for i in 0..(n_in * n_in) { list_set(m.p, i, number_at(lines, 7 + n_in * n_out + i)) }
+    var m = linear_model_new(n_in, n_out, list_get(saved, 2), list_get(saved, 3))
+    m.updates = list_get(saved, 4) to i64
+    m.mse = list_get(saved, 5)
+    for i in 0..(n_in * n_out) { list_set(m.w, i, list_get(saved, 6 + i)) }
+    for i in 0..(n_in * n_in) { list_set(m.p, i, list_get(saved, 6 + n_in * n_out + i)) }
     some(m)
 }
+
+// ---------------------------------------------------------------------------
+// Plans that depend on what will be seen
+//
+// `aif_decide` compares fixed sequences of actions. A better plan says what to
+// do after each observation: "look at the sign, then go where it points". This
+// is sophisticated inference (Friston, Da Costa, Hafner, Hesp and Parr 2021,
+// "Sophisticated Inference", Neural Computation 33(3)): the expected free energy
+// of an action is that of its own step, plus that of the actions to come, for
+// each observation that may follow, with the belief it will lead to:
+//
+//     G(u | q) = g(u | q) + sum over o of P(o | u) * sum over v of Q(v) G(v | q after u, o)
+//
+// with Q(v) the softmax of -precision * G(v | ...), and g the value of a single
+// step that `pomdp_policy_value` gives.
+// ---------------------------------------------------------------------------
+
+pub record PlanOptions {
+    /// How many actions ahead. The work is (actions * observations) ^ depth.
+    depth: i64 = 3,
+    /// How surely the agent will take the best action later on: a large number
+    /// for always, 1 for the softmax of the paper.
+    precision: f64 = 16.0,
+    /// What information about the state, and about the model, is worth.
+    w_epistemic: f64 = 1.0,
+    w_novelty: f64 = 0.0,
+    /// Observations less likely than this are not followed, except the likeliest:
+    /// they count as the average of the others. 0 follows all.
+    least_probability: f64 = 0.0625,
+}
+
+/// The expected free energy of each action now, lower is better, when every
+/// later action is chosen after seeing what the ones before it lead to.
+pub def pomdp_plan(m: &Pomdp, q: &list<f64>, options: &PlanOptions) -> list<f64> {
+    val h_a = pomdp_state_ambiguity(m)
+    val w_a = if options.w_novelty != 0.0 { pomdp_novelty_weights(m) } else { list() }
+    planned(m, q, options, h_a, w_a, options.depth)
+}
+
+def planned(m: &Pomdp, q: &list<f64>, options: &PlanOptions, h_a: &list<f64>, w_a: &list<f64>, depth: i64) -> list<f64> {
+    val ns = m.n_states
+    val out: list<f64> = list()
+    for act in 0..m.n_actions {
+        val qs = pomdp_predict(m, q, act)
+        val qo = pomdp_observation_probs(m, qs)
+        // Of this step: the entropy that the observations would have anyway,
+        // less their whole entropy, less what they are liked.
+        var g = 0.0
+        for s in 0..ns { g = g + options.w_epistemic * qs[s] * h_a[s] }
+        for o in 0..m.n_obs {
+            val p = qo[o]
+            if p > 1.0e-300 { g = g + p * (options.w_epistemic * log(p) - m.log_c[o]) }
+            if options.w_novelty != 0.0 { for s in 0..ns { g = g - options.w_novelty * p * w_a[o * ns + s] * qs[s] } }
+        }
+        if depth > 1 {
+            val likeliest = probs_argmax(qo)
+            var later = 0.0
+            var followed = 0.0
+            for o in 0..m.n_obs {
+                val p = qo[o]
+                if p > 0.0 && (p >= options.least_probability || o == likeliest) {
+                    val next = planned(m, pomdp_posterior(m, qs, o), options, h_a, w_a, depth - 1)
+                    val scores: list<f64> = list()
+                    for v in next { list_push(scores, -options.precision * v) }
+                    val chosen = probs_softmax(scores)
+                    for v in 0..len(next) { if chosen[v] > 0.0 { later = later + p * chosen[v] * next[v] } }
+                    followed = followed + p
+                }
+            }
+            if followed > 0.0 { g = g + later / followed }
+        }
+        list_push(out, g)
+    }
+    out
+}
+
+/// What `aif_plan` chose: the action (-1 when none is permitted), the
+/// probability of each, and the expected free energy of each.
+pub record PlanDecision {
+    action: i64,
+    action_probs: list<f64>,
+    values: list<f64>,
+}
+
+/// `aif_decide` with a plan `depth` actions deep that depends on what will be
+/// seen. It uses the drives, the precision and the sampling of the agent, and
+/// not its policies: make the agent with a horizon of 1.
+pub def aif_plan(agent: AifAgent, depth: i64) -> (AifAgent, PlanDecision) {
+    val all: list<bool> = list()
+    for _ in 0..agent.model.n_actions { list_push(all, true) }
+    aif_plan_permitted(agent, depth, all)
+}
+
+/// `aif_plan` among the actions that `permitted` allows now. The plan may count
+/// on forbidden actions later, since what will be permitted then is not known.
+pub def aif_plan_permitted(agent: AifAgent, depth: i64, permitted: &list<bool>) -> (AifAgent, PlanDecision) {
+    val options = PlanOptions { depth: depth, precision: agent.gamma, w_epistemic: agent.w_epistemic, w_novelty: agent.w_novelty }
+    val values = pomdp_plan(agent.model, agent.belief, options)
+    val scores: list<f64> = list()
+    var any = false
+    for a in 0..len(values) {
+        val allowed = a < len(permitted) && permitted[a]
+        any = any || allowed
+        list_push(scores, if allowed { -agent.gamma * values[a] } else { -1.0e300 })
+    }
+    val probs: list<f64> = if any { probs_softmax(scores) } else { list() }
+    if !any { for _ in values { list_push(probs, 0.0) } }
+    var ag = agent
+    ag.last_action = if !any { -1 } else if ag.stochastic { probs_sample(probs) } else { probs_argmax(probs) }
+    val action = ag.last_action
+    (ag, PlanDecision { action: action, action_probs: probs, values: values })
+}
+
+// ---------------------------------------------------------------------------
+// Learning from a whole episode
+//
+// What is seen later tells where the agent was earlier. The forward-backward
+// algorithm (Baum and others 1970) gives that belief for every moment, and
+// learning from it is better than learning from the belief of the moment.
+// `actions[t]` is what was done between `observations[t]` and the next one.
+// ---------------------------------------------------------------------------
+
+record Passes { forward: list<list<f64>>, backward: list<list<f64>>, evidence: f64 }
+
+def passes(m: &Pomdp, observations: &list<i64>, actions: &list<i64>) -> Passes effect throw {
+    val n = len(observations)
+    assert(len(actions) == max(0, n - 1), "an episode has one action less than observations")
+    for o in observations { assert(o >= 0 && o < m.n_obs, "the model has no observation " + to_str(o)) }
+    for a in actions { assert(a >= 0 && a < m.n_actions, "the model has no action " + to_str(a)) }
+    val ns = m.n_states
+    val forward: list<list<f64>> = list()
+    var evidence = 0.0
+    for t in 0..n {
+        val before = if t == 0 { m.d.clone() } else { pomdp_predict(m, forward[t - 1], actions[t - 1]) }
+        val now: list<f64> = list()
+        var total = 0.0
+        for s in 0..ns {
+            val v = before[s] * m.a[observations[t] * ns + s]
+            list_push(now, v)
+            total = total + v
+        }
+        evidence = evidence + log(total)
+        // What the model holds impossible tells nothing about the state.
+        list_push(forward, if total > 0.0 { probs_normalize(now) } else { before })
+    }
+    val backward: list<list<f64>> = list()
+    for _ in 0..n { list_push(backward, list()) }
+    for back in 0..n {
+        val t = n - 1 - back
+        val now: list<f64> = list()
+        for s in 0..ns {
+            if back == 0 { list_push(now, 1.0) } else {
+                val row = (actions[t] * ns + s) * ns
+                var v = 0.0
+                for s2 in 0..ns { v = v + m.b[row + s2] * m.a[observations[t + 1] * ns + s2] * backward[t + 1][s2] }
+                list_push(now, v)
+            }
+        }
+        var most = 0.0
+        for v in now { most = max(most, v) }
+        for s in 0..ns { list_set(now, s, if most > 0.0 { now[s] / most } else { 1.0 }) }
+        list_set(backward, t, now)
+    }
+    Passes { forward: forward, backward: backward, evidence: evidence }
+}
+
+/// The belief about the state at every moment, given the whole episode.
+pub def pomdp_smooth(m: &Pomdp, observations: &list<i64>, actions: &list<i64>) -> list<list<f64>> effect throw {
+    val p = passes(m, observations, actions)
+    val out: list<list<f64>> = list()
+    for t in 0..len(observations) { list_push(out, joint(p.forward[t], p.backward[t])) }
+    out
+}
+
+def joint(f: &list<f64>, b: &list<f64>) -> list<f64> {
+    val out: list<f64> = list()
+    var total = 0.0
+    for s in 0..len(f) {
+        list_push(out, f[s] * b[s])
+        total = total + out[s]
+    }
+    if total > 0.0 { probs_normalize(out) } else { f.clone() }
+}
+
+/// The logarithm of how probable the model holds these observations, given the
+/// actions. Of two models, the one with the higher number explains the episode
+/// better; -inf when an observation was impossible.
+pub def pomdp_evidence(m: &Pomdp, observations: &list<i64>, actions: &list<i64>) -> f64 effect throw {
+    val p = passes(m, observations, actions)
+    p.evidence
+}
+
+/// Learns the likelihood and the transitions from an episode, each moment and
+/// step weighted by the belief that the whole episode gives and by `rate`.
+pub def pomdp_learn_episode(m: Pomdp, observations: &list<i64>, actions: &list<i64>, rate: f64) -> Pomdp effect throw {
+    val ns = m.n_states
+    val p = passes(m, observations, actions)
+    // The steps first, with the model as it was, then the counts.
+    val steps: list<list<f64>> = list()
+    for t in 0..len(actions) {
+        val both: list<f64> = list()
+        var total = 0.0
+        for s in 0..ns {
+            val row = (actions[t] * ns + s) * ns
+            for s2 in 0..ns {
+                val v = p.forward[t][s] * m.b[row + s2] * m.a[observations[t + 1] * ns + s2] * p.backward[t + 1][s2]
+                list_push(both, v)
+                total = total + v
+            }
+        }
+        for i in 0..len(both) { list_set(both, i, if total > 0.0 { rate * both[i] / total } else { 0.0 }) }
+        list_push(steps, both)
+    }
+    for t in 0..len(observations) {
+        val q = joint(p.forward[t], p.backward[t])
+        for s in 0..ns {
+            val at = observations[t] * ns + s
+            list_set(m.pa, at, m.pa[at] + rate * q[s])
+        }
+    }
+    for t in 0..len(actions) {
+        for i in 0..ns * ns {
+            val at = actions[t] * ns * ns + i
+            list_set(m.pb, at, m.pb[at] + steps[t][i])
+        }
+    }
+    means_of_counts(m)
+}
+
+def means_of_counts(m: Pomdp) -> Pomdp {
+    val ns = m.n_states
+    for s in 0..ns {
+        var total = 0.0
+        for o in 0..m.n_obs { total = total + m.pa[o * ns + s] }
+        if total > 0.0 { for o in 0..m.n_obs { list_set(m.a, o * ns + s, m.pa[o * ns + s] / total) } }
+    }
+    for row in 0..m.n_actions * ns {
+        var total = 0.0
+        for s2 in 0..ns { total = total + m.pb[row * ns + s2] }
+        if total > 0.0 { for s2 in 0..ns { list_set(m.b, row * ns + s2, m.pb[row * ns + s2] / total) } }
+    }
+    m
+}
+
+/// Lets old experience count for less, so that the model can follow a world that
+/// changes: every count times `keep`, such as 0.99 after each episode. The
+/// probabilities stay, and what is known counts as one observation at least.
+pub def pomdp_forget(m: Pomdp, keep: f64) -> Pomdp effect throw {
+    assert(keep > 0.0 && keep <= 1.0, "keep is above 0 and at most 1")
+    val ns = m.n_states
+    for s in 0..ns {
+        var total = 0.0
+        for o in 0..m.n_obs { total = total + m.pa[o * ns + s] }
+        val f = kept(total, keep)
+        for o in 0..m.n_obs { list_set(m.pa, o * ns + s, m.pa[o * ns + s] * f) }
+    }
+    for row in 0..m.n_actions * ns {
+        var total = 0.0
+        for s2 in 0..ns { total = total + m.pb[row * ns + s2] }
+        val f = kept(total, keep)
+        for s2 in 0..ns { list_set(m.pb, row * ns + s2, m.pb[row * ns + s2] * f) }
+    }
+    m
+}
+
+def kept(total: f64, keep: f64) -> f64 { if total <= 1.0 { 1.0 } else { max(keep, 1.0 / total) } }

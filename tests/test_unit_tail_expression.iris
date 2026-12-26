@@ -1,0 +1,43 @@
+// A function returning `unit` may end with a call or an `if` and no `;`
+// (known-issues #162). The last expression runs for its effect, as it does
+// with a `;` after it. `def f() -> unit { println("x") }` and
+// `def g() { println("y") }` were rejected with "`f` returns `unit`, but
+// this value is `i64`", because the value of `println`, `assert` and an `if`
+// of them was returned as the function's result.
+
+var calls: i64 = 0
+
+def note(n: i64) -> unit {
+    calls = calls + n
+}
+
+def say(s: str) -> unit {
+    println(s)
+}
+
+def implied(s: str) {
+    println("implied " + s)
+}
+
+def checked(n: i64) -> unit {
+    assert(n > 0, "checked needs a positive number")
+}
+
+def branch(n: i64) -> unit {
+    if n > 0 { note(10) } else { note(100) }
+}
+
+def chained() -> unit {
+    note(1)
+}
+
+def main() -> i64 {
+    say("hello")
+    implied("there")
+    checked(3)
+    branch(1)
+    branch(0)
+    chained()
+    assert(calls == 111, "calls = " + to_str(calls))
+    return 0
+}

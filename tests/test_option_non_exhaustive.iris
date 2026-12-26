@@ -1,12 +1,11 @@
-// Exhaustiveness: a `when` on an option that omits `none` must be rejected.
+// iris-test: compile-fail
+// iris-test: error=does not handle `none`
+// Exhaustiveness: a `when` on an option that omits `none` is rejected, with
+// E0210 naming the missing case.
 //
-// It is not. Worse, the match does not even evaluate the arm that applies:
-// `o` is `some(42)`, so this should be 42, but a partial match yields the unit
-// value and the function returns 0 for every input. See known-issues #54.
-//
-// This file is listed in MUST_FAIL in tests/iris_corpus.rs: it is expected to
-// fail today. When the defect is fixed -- either by rejecting the match at
-// compile time, or by evaluating the covered arm -- it comes off that list.
+// It used to be accepted, and this function returned 0 for every input
+// (known-issues #54). This file is listed in MUST_FAIL in
+// tests/iris_corpus.rs, so accepting it again fails the corpus gate.
 def option_non_exhaustive_value() -> i64 {
     val o = some(42)
     when o {
@@ -21,8 +20,6 @@ def test_option_non_exhaustive() -> i64 {
 }
 
 def main() -> i64 {
-    // `some(42)` is covered by the arm that is present, so the answer is 42
-    // whichever way exhaustiveness is ultimately enforced.
     assert(test_option_non_exhaustive() == 0);
     return 0
 }

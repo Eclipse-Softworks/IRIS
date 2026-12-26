@@ -7,8 +7,9 @@
 //! environment the bridge can load from (a sourced shell, or the ROS 2 bin
 //! directory on PATH). Without them every test here says so and passes.
 //!
-//! Each program runs as a native binary and, where LLVM ORC is available,
-//! in-process through the JIT.
+//! Each program runs as a native binary, in the interpreter
+//! (`IRIS_FORCE_INTERP=1`) and, where LLVM ORC is available, in-process
+//! through the JIT.
 
 use std::path::{Path, PathBuf};
 
@@ -56,16 +57,58 @@ fn ros2_ready(test: &str) -> bool {
         );
         return false;
     }
+    use_bridge(&library);
     true
 }
 
-/// Runs `source` as a native binary and `function` through ORC; the program's
-/// asserts are the test.
+/// Makes every backend load `library`, the bridge built in this repository.
+/// `std.ros2` takes `IRIS_ROS2_LIB` first, and the environment may name
+/// another copy (an installed one, say), which would otherwise be the bridge
+/// under test. Programs
+/// this process starts inherit the variable; ORC runs them inside it, where
+/// the runtime reads it with the C library's `getenv` -- on Windows only
+/// `_putenv_s` updates what that reads. Every test calls this before
+/// running anything, so nothing reads the variable while it changes.
+fn use_bridge(library: &Path) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if let Some(named) = std::env::var_os("IRIS_ROS2_LIB") {
+            let same = std::fs::canonicalize(&named).ok() == std::fs::canonicalize(library).ok();
+            if !same {
+                eprintln!(
+                    "ros2_live: testing {}, not {} (IRIS_ROS2_LIB)",
+                    library.display(),
+                    Path::new(&named).display()
+                );
+            }
+        }
+        #[cfg(windows)]
+        {
+            extern "C" {
+                fn _putenv_s(
+                    name: *const std::os::raw::c_char,
+                    value: *const std::os::raw::c_char,
+                ) -> i32;
+            }
+            let name = std::ffi::CString::new("IRIS_ROS2_LIB").unwrap();
+            let value = std::ffi::CString::new(library.to_string_lossy().as_bytes()).unwrap();
+            assert_eq!(
+                unsafe { _putenv_s(name.as_ptr(), value.as_ptr()) },
+                0,
+                "set IRIS_ROS2_LIB"
+            );
+        }
+        std::env::set_var("IRIS_ROS2_LIB", library);
+    });
+}
+
+/// Runs `source` as a native binary and in the interpreter, and `function`
+/// through ORC; the program's asserts are the test.
 ///
 /// The binary is built and run here rather than through `EmitKind::Eval`,
 /// which falls back to the interpreter when the native program fails -- a
 /// native assert failure would pass unnoticed.
-fn run_both(source: &str, name: &str, function: &str) {
+fn run_backends(source: &str, name: &str, function: &str) {
     let dir = std::env::temp_dir();
     let path = dir.join(format!("iris_ros2_live_{name}_{}.iris", std::process::id()));
     std::fs::write(&path, source).expect("write ROS 2 fixture");
@@ -91,6 +134,21 @@ fn run_both(source: &str, name: &str, function: &str) {
     );
     let _ = std::fs::remove_file(&exe);
 
+    let interp = std::process::Command::new(env!("CARGO_BIN_EXE_iris"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("IRIS_FORCE_INTERP", "1")
+        .args(["--emit", "eval"])
+        .arg(&path)
+        .output()
+        .expect("run ROS 2 program in the interpreter");
+    assert!(
+        interp.status.success(),
+        "{name}: interpreter run failed ({}):\n{}\n{}",
+        interp.status,
+        String::from_utf8_lossy(&interp.stdout),
+        String::from_utf8_lossy(&interp.stderr)
+    );
+
     if is_orc_jit_available() {
         let engine = OrcJitEngine::new().expect("create ORC session");
         let loaded = engine.load_module(&module).expect("load ROS 2 module");
@@ -99,9 +157,9 @@ fn run_both(source: &str, name: &str, function: &str) {
             0,
             "{name}: ORC"
         );
-        eprintln!("{name}: native and ORC");
+        eprintln!("{name}: native, interpreter and ORC");
     } else {
-        eprintln!("{name}: native only -- LLVM ORC is unavailable here");
+        eprintln!("{name}: native and interpreter -- LLVM ORC is unavailable here");
     }
     let _ = std::fs::remove_file(path);
 }
@@ -109,7 +167,7 @@ fn run_both(source: &str, name: &str, function: &str) {
 const TOPICS: &str = r#"
 bring std.ros2
 
-def matched(ctx: ROS2Context, p: ROS2Publisher) -> bool {
+def matched(ctx: &ROS2Context, p: &ROS2Publisher) -> bool {
     var tries = 0
     while publisher_matches(p) < 1 && tries < 300 {
         spin_some(ctx, 10);
@@ -140,15 +198,15 @@ def topics_contract() -> i64 {
     val scan_pub = publisher_create_qos(node, "/iris_live/topics/scan", "sensor_msgs/msg/LaserScan", qos_sensor_data())
     val scan_sub = subscription_create_qos(node, "/iris_live/topics/scan", "sensor_msgs/msg/LaserScan", qos_sensor_data())
     assert(matched(ctx, scan_pub));
-    val scan = publisher_msg(scan_pub)
-    msg_set_str(scan, "header.frame_id", "laser");
-    msg_set_stamp(scan, "header.stamp", 1500000007);
+    var scan = publisher_msg(scan_pub)
+    scan = msg_set_str(scan, "header.frame_id", "laser");
+    scan = msg_set_stamp(scan, "header.stamp", 1500000007);
     val ranges: list<f64> = list()
     list_push(ranges, 0.5);
     list_push(ranges, 1.75);
     list_push(ranges, 3.0);
-    msg_set_f64s(scan, "ranges", ranges);
-    msg_set_f64(scan, "ranges[3]", 4.25);
+    scan = msg_set_f64s(scan, "ranges", ranges);
+    scan = msg_set_f64(scan, "ranges[3]", 4.25);
     assert(publish_msg(scan_pub, scan));
     msg_free(scan);
     var seen = false
@@ -206,9 +264,9 @@ def services_contract() -> i64 {
     val srv = service_create(node, "/iris_live/services/add", "example_interfaces/srv/AddTwoInts")
     val cli = client_create(node, "/iris_live/services/add", "example_interfaces/srv/AddTwoInts")
     assert(client_wait_service(cli, 5000));
-    val req = client_request(cli)
-    msg_set_i64(req, "a", 40);
-    msg_set_i64(req, "b", 2);
+    var req = client_request(cli)
+    req = msg_set_i64(req, "a", 40);
+    req = msg_set_i64(req, "b", 2);
     val token = client_send(cli, req)
     msg_free(req);
     var answered = false
@@ -216,7 +274,8 @@ def services_contract() -> i64 {
     while !answered && tries < 200 {
         val ev = spin_once(ctx, 50)
         if is_request(ev, srv) {
-            val sum = msg_i64(request_of(ev), "a") + msg_i64(request_of(ev), "b")
+            val request = request_of(ev.clone())
+            val sum = msg_i64(request, "a") + msg_i64(request, "b")
             msg_set_i64(response_of(ev), "sum", sum);
             assert(service_reply(srv, ev));
             answered = true
@@ -285,7 +344,7 @@ def lifecycle_tf_contract() -> i64 {
         translation: Vector3 { x: 0.5, y: 0.0, z: 0.0 },
         rotation: Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
     }
-    buffer = transform_buffer_set(buffer, StampedTransform { parent_frame: "map", child_frame: "base_link", stamp_ns: 10, transform: base });
+    buffer = transform_buffer_set(buffer, StampedTransform { parent_frame: "map", child_frame: "base_link", stamp_ns: 10, transform: base.clone() });
     buffer = transform_buffer_set(buffer, StampedTransform { parent_frame: "base_link", child_frame: "laser", stamp_ns: 10, transform: laser });
     val chained = transform_buffer_lookup(buffer, "map", "laser")
     assert(is_some(chained) && unwrap(chained).translation.x == 1.5);
@@ -327,8 +386,8 @@ def actions_contract() -> i64 {
     assert(action_wait_server(client, 5000));
 
     // Goal, feedback, result.
-    val goal = action_goal_msg(client)
-    msg_set_i64(goal, "order", 4);
+    var goal = action_goal_msg(client)
+    goal = msg_set_i64(goal, "order", 4);
     val token = action_send_goal(client, goal)
     msg_free(goal);
     var feedbacks = 0
@@ -357,8 +416,8 @@ def actions_contract() -> i64 {
     assert(finished && accepted && feedbacks == 1);
 
     // Cancellation: the server sees CANCELING and finishes the goal canceled.
-    val long_goal = action_goal_msg(client)
-    msg_set_i64(long_goal, "order", 40);
+    var long_goal = action_goal_msg(client)
+    long_goal = msg_set_i64(long_goal, "order", 40);
     val long_token = action_send_goal(client, long_goal)
     msg_free(long_goal);
     var cancel_code = 0 - 1
@@ -386,30 +445,118 @@ def actions_contract() -> i64 {
 def main() -> i64 { actions_contract() }
 "#;
 
+// A 0 ms spin runs the work that is ready. The bridge used to return at the
+// 0 ms deadline before running the executor, so spin_once(ctx, 0) never
+// delivered a message that was already waiting (docs/known-issues.md).
+const SPIN_ZERO: &str = r#"
+bring std.ros2
+
+def spin_zero_contract() -> i64 {
+    val ctx = context_create()
+    assert(ctx.handle != 0);
+    val node = node_create(ctx, "iris_live_spin_zero", "")
+    assert(node.handle != 0);
+    val chatter = publisher_create(node, "/iris_live/spin_zero", "std_msgs/msg/String")
+    val chatter_sub = subscription_create(node, "/iris_live/spin_zero", "std_msgs/msg/String")
+    var tries = 0
+    while publisher_matches(chatter) < 1 && tries < 300 {
+        spin_some(ctx, 10);
+        sleep_ms(10);
+        tries = tries + 1
+    };
+    assert(publisher_matches(chatter) > 0);
+
+    // Nothing is waiting: a 0 ms spin comes back at once, without an event.
+    assert(spin_once(ctx, 0).kind == EVENT_NONE);
+
+    // Published, then only 0 ms spins: each runs the work that is ready, so
+    // the waiting messages arrive, one per call, in order.
+    assert(publish_string(chatter, "first"));
+    assert(publish_string(chatter, "second"));
+    sleep_ms(50);
+    val got: list<str> = list()
+    var polls = 0
+    while list_len(got) < 2 && polls < 100 {
+        val ev = spin_once(ctx, 0)
+        if is_message(ev, chatter_sub) {
+            list_push(got, msg_str(ev.message, "data"))
+        } else {
+            sleep_ms(10)
+        };
+        polls = polls + 1
+    };
+    assert(list_len(got) == 2, "spin_once(ctx, 0) delivered " + to_str(list_len(got)) + " of 2 messages in " + to_str(polls) + " calls");
+    assert(list_get(got, 0) == "first" && list_get(got, 1) == "second");
+    assert(spin_once(ctx, 0).kind == EVENT_NONE);
+
+    assert(context_destroy(ctx));
+    0
+}
+
+def main() -> i64 { spin_zero_contract() }
+"#;
+
 #[test]
 fn ros2_live_topics_any_type_json_and_timers() {
     if ros2_ready("ros2_live_topics") {
-        run_both(TOPICS, "topics", "topics_contract");
+        run_backends(TOPICS, "topics", "topics_contract");
+    }
+}
+
+#[test]
+fn ros2_live_stdlib_contract() {
+    if !ros2_ready("ros2_live_stdlib_contract") {
+        return;
+    }
+    for interp in [false, true] {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_iris"));
+        if interp {
+            command.env("IRIS_FORCE_INTERP", "1");
+        } else {
+            command.env_remove("IRIS_FORCE_INTERP");
+        }
+        let result = command
+            .env("IRIS_ROS2_LIB", bridge_library().unwrap())
+            .env("ROS_LOCALHOST_ONLY", "1")
+            .env("ROS_DOMAIN_ID", (std::process::id() % 60 + 30).to_string())
+            .env("IRIS_NATIVE_TIMEOUT", "90")
+            .args(["--emit", "eval", "tests/fixtures/stdlib_ros2.iris"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}:\n{}\n{}",
+            if interp { "interpreter" } else { "native" },
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 }
 
 #[test]
 fn ros2_live_services_and_parameters() {
     if ros2_ready("ros2_live_services") {
-        run_both(SERVICES, "services", "services_contract");
+        run_backends(SERVICES, "services", "services_contract");
     }
 }
 
 #[test]
 fn ros2_live_lifecycle_and_tf2() {
     if ros2_ready("ros2_live_lifecycle_tf") {
-        run_both(LIFECYCLE_TF, "lifecycle_tf", "lifecycle_tf_contract");
+        run_backends(LIFECYCLE_TF, "lifecycle_tf", "lifecycle_tf_contract");
     }
 }
 
 #[test]
 fn ros2_live_actions_with_feedback_and_cancel() {
     if ros2_ready("ros2_live_actions") {
-        run_both(ACTIONS, "actions", "actions_contract");
+        run_backends(ACTIONS, "actions", "actions_contract");
+    }
+}
+
+#[test]
+fn ros2_live_spin_once_zero_delivers_waiting_messages() {
+    if ros2_ready("ros2_live_spin_zero") {
+        run_backends(SPIN_ZERO, "spin_zero", "spin_zero_contract");
     }
 }

@@ -22,6 +22,9 @@ pub struct Formatter<'a> {
     next_group_id: u32,
     /// Nesting depth of `(...)` / `[...]` expression groups (reset inside `{ ... }` blocks).
     pub(crate) expr_group_depth: usize,
+    /// Where the expression starts that a block comes after, as the condition
+    /// of an `if`, while that is written.
+    head: Option<usize>,
 }
 
 /// How an optional comma at the end of a list item was handled.
@@ -49,6 +52,7 @@ impl<'a> Formatter<'a> {
             forbid_next_trailing_comma: false,
             next_group_id: 1,
             expr_group_depth: 0,
+            head: None,
         }
     }
 
@@ -145,6 +149,25 @@ impl<'a> Formatter<'a> {
                 self.tok(),
                 self.pos
             ))
+        }
+    }
+
+    /// `doc` as one unbreakable line when it is short and holds no comment:
+    /// used for a `when` or `handle` arm's head and for generic type
+    /// arguments. A group is measured with everything after it on its line
+    /// laid flat, so a long tail (an arm body, an initializer) would
+    /// otherwise break a short group before it, such as `err(v)` or
+    /// `list<Item>`; once the tail is broken, the next run joins the short
+    /// group again. Breaking the tail first is stable.
+    pub fn inline_if_short(&self, doc: Doc) -> Doc {
+        if !doc::is_plain_inline(&doc) {
+            return doc;
+        }
+        let flat = doc::render(&doc, self.indent_width, usize::MAX / 4);
+        if !flat.contains('\n') && flat.chars().count() <= self.max_line_width / 2 {
+            Doc::text(flat)
+        } else {
+            doc
         }
     }
 
@@ -442,10 +465,12 @@ impl<'a> Formatter<'a> {
         }
 
         if !trailing_comma_seen && !items.is_empty() && !last_forbids_trailing_comma {
-            let emit_on_break = matches!(
-                style,
-                DelimListStyle::TrailingCommaOnBreak | DelimListStyle::Tuple
-            );
+            // A comma after the only item of `(x)` would make it a 1-tuple.
+            let emit_on_break = match style {
+                DelimListStyle::TrailingCommaOnBreak => true,
+                DelimListStyle::Tuple => items.len() > 1,
+                DelimListStyle::NoTrailingComma => false,
+            };
             if emit_on_break {
                 trail_doc = Doc::if_break(Doc::text(","), Doc::Empty);
             }

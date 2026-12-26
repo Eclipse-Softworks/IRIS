@@ -24,7 +24,8 @@ extern def host_clock() -> i64
 def main() -> i64 effect ffi { host_clock() }
 "#;
     let error = iris::compile_to_module_strict(source, "missing_extern_contract").unwrap_err();
-    assert!(error.to_string().contains("effect violation"), "{error}");
+    assert_eq!(error.diagnostic_code(), "E0306", "{error}");
+    assert!(error.to_string().contains("host_clock"), "{error}");
 }
 
 #[test]
@@ -85,7 +86,7 @@ def main() -> i64 effect io, alloc, throw {
     val xs: list<i64> = list();
     list_push(xs, 1);
     list_push(xs, 2);
-    assert(xs.size() == 2);
+    assert(xs.clone().size() == 2);
     println("ok");
     0
 }
@@ -94,7 +95,7 @@ def main() -> i64 effect io, alloc, throw {
 
     // The specific failure this issue is about.
     assert!(
-        !text.contains("E0302"),
+        !text.contains("E0308"),
         "a trait method in a brought module was treated as `pure` again \
          (known-issues #39):\n{}",
         text
@@ -131,7 +132,7 @@ def main() -> i64 effect io, alloc, throw {
 "#,
     );
     assert!(
-        !text.contains("E0303"),
+        !text.contains("E0309"),
         "a std.container method performs an effect its clause does not cover:\n{}",
         text
     );
@@ -236,7 +237,7 @@ def main() -> i64 effect io, alloc, throw {
     val xs: list<i64> = list();
     list_push(xs, 1);
     list_push(xs, 2);
-    assert(xs.size() == 2);
+    assert(xs.clone().size() == 2);
     assert(is_singleton(xs) == false);
     println("ok");
     0
@@ -358,7 +359,7 @@ def main() -> i64 {
         text
     );
     assert!(
-        text.contains("E0302") || text.contains("E0301"),
+        text.contains("E0308") || text.contains("E0307"),
         "expected effect diagnostic:\n{}",
         text
     );

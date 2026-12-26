@@ -3,16 +3,16 @@ def double(x: i64) -> i64 {
     x * 2
 }
 
-def add_prefix(s: str, prefix: str) -> str {
+def add_prefix(s: &str, prefix: &str) -> str {
     prefix + s
 }
 
-record Point {
+copy record Point {
     x: i64,
     y: i64,
 }
 
-def distance_to(a: Point, b: Point) -> i64 {
+def distance_to(a: &Point, b: &Point) -> i64 {
     val dx = a.x - b.x;
     val dy = a.y - b.y;
     dx * dx + dy * dy

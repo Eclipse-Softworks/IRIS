@@ -1,0 +1,220 @@
+Loops: what they count, what runs on each pass, and names that hide others.
+
+=== a loop that counts by two
+--- main.iris
+def main() -> i64 {
+    var i = 0
+    while i < 6 { println(i); i = i + 2 }
+    println("end " + to_str(i))
+    0
+}
+--- prints
+0
+2
+4
+end 6
+
+=== a loop that doubles, or jumps past its end
+--- main.iris
+def main() -> i64 {
+    var i = 1
+    while i < 8 { println(i); i = i * 2 }
+    println("end " + to_str(i))
+    var j = 0
+    while j < 5 { j = j + 3 }
+    println("end " + to_str(j))
+    0
+}
+--- prints
+1
+2
+4
+end 8
+end 6
+
+=== a condition with an effect runs once more than the body
+--- main.iris
+def tick(i: i64) -> i64 { println("tick " + to_str(i)); i }
+def main() -> i64 {
+    var i = 0
+    while { println("head"); i < 2 } { println("body " + to_str(i)); i = i + 1 }
+    var j = 0
+    while tick(j) >= 0 && j < 2 { j = j + 1 }
+    println(i * 10 + j)
+    0
+}
+--- prints
+head
+body 0
+head
+body 1
+head
+tick 0
+tick 1
+tick 2
+22
+
+=== a loop that starts from one of two values
+--- main.iris
+def from(late: bool) -> i64 {
+    var i = 0
+    if late { i = 2 }
+    while i < 4 { println(i); i = i + 1 }
+    i
+}
+def main() -> i64 { println(from(true)); println(from(false)); 0 }
+--- prints
+2
+3
+4
+0
+1
+2
+3
+4
+
+=== a short loop adds to a list
+--- main.iris
+def below(n: i64) -> list<i64> {
+    val xs: list<i64> = list()
+    for i in 0..4 { if i * 3 < n { push(xs, i * 3) } }
+    xs
+}
+def main() -> i64 { println(to_str(below(7))); println(to_str(below(0))); 0 }
+--- prints
+[0, 3, 6]
+[]
+
+=== the text of a list that the loop changes
+--- main.iris
+def main() -> i64 {
+    val xs: list<str> = ["a"]
+    for i in 0..3 {
+        println(to_str(xs) + " " + join(xs, "+"))
+        push(xs, to_str(i))
+    }
+    0
+}
+--- prints
+["a"] a
+["a", "0"] a+0
+["a", "0", "1"] a+0+1
+
+=== a division by zero after a line was printed
+--- main.iris
+def share(n: i64, by: i64) -> i64 {
+    var i = 0
+    while { println("pass " + to_str(i)); i < n / by } { i = i + 1 }
+    i
+}
+def main() -> i64 { println(share(2, 1)); println(share(2, 0)); 0 }
+--- stops
+pass 0
+pass 1
+pass 2
+2
+pass 0
+exit 101
+E0402 at 3:47: division by zero
+
+=== a name declared in a loop inside a loop hides the outer one
+--- main.iris
+def counted(a: i64) -> i64 {
+    for i in 0..3 { for j in 0..3 { val a = i * j; if a == 4 { println(a) } } }
+    a
+}
+def by_while(a: i64) -> i64 {
+    var i = 0
+    while i < 3 {
+        var j = 0
+        while j < 2 { var a = 5; a = a + j; println(a); j = j + 1 }
+        i = i + 2
+    }
+    a
+}
+def in_a_branch(a: i64) -> i64 {
+    for i in 0..2 { if i == 1 { for a in 10..12 { println(a) } } }
+    a
+}
+def main() -> i64 { println(counted(7)); println(by_while(8)); println(in_a_branch(9)); 0 }
+--- prints
+4
+7
+5
+6
+5
+6
+8
+10
+11
+9
+
+=== the hidden name may have another type
+--- main.iris
+def main() -> i64 {
+    var a = "outer"
+    for i in 0..2 {
+        for j in 0..2 { var a = i + j; a = a * 10; println(a) }
+        a = a + to_str(i)
+    }
+    println(a)
+    0
+}
+--- prints
+0
+10
+10
+20
+outer01
+
+=== a tuple taken apart in a loop inside a loop
+--- main.iris
+def main() -> i64 {
+    val a = 1
+    var b = "b"
+    for i in 0..2 { for j in 0..2 { val (a, b) = (i, j); if a > b { println(f"{a}{b}") } } }
+    b = b + "!"
+    println(f"{a}{b}")
+    0
+}
+--- prints
+10
+1b!
+
+=== linspace gives its two ends exactly
+--- main.iris
+def main() -> i64 {
+    println(to_str(linspace(0.0, 1.0, 5)))
+    println(to_str(linspace(2.0, 3.0, 1)))
+    println(len(linspace(0.0, 1.0, 0)))
+    val xs = linspace(0.0, 0.7, 8)
+    println(xs[7] == 0.7)
+    0
+}
+--- prints
+[0, 0.25, 0.5, 0.75, 1]
+[2]
+0
+true
+
+=== arange stops before its end, also downwards
+--- main.iris
+def main() -> i64 {
+    println(len(arange(0.0, 1.0, 0.1)))
+    println(to_str(arange(0, 7, 3)))
+    println(to_str(arange(5, 0, -2)))
+    println(len(arange(5, 0, 1)))
+    0
+}
+--- prints
+10
+[0, 3, 6]
+[5, 3, 1]
+0
+
+=== arange with a step of 0 stops the program
+--- main.iris
+def main() -> i64 { println(to_str(arange(0, 5, 0))); 0 }
+--- stops
+exit 101
+E0406 at 1:36: program panicked: `arange` needs a step other than 0

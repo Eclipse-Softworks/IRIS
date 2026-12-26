@@ -4,6 +4,8 @@ pub bring std.ui_theme
 pub bring std.ui_protocol
 pub bring std.ui_motion
 pub bring std.ui_icons
+pub bring std.ui_document
+pub bring std.ui_text
 
 /// Reactive HKT value cell carrying monotonic revision counter.
 pub record SignalBox[T] {
@@ -36,22 +38,22 @@ pub def signal_new[T](initial: T) -> SignalBox<T> {
 }
 
 /// Read the current payload inside a `SignalBox<T>`.
-pub def signal_get[T](sig: SignalBox<T>) -> T {
+pub def signal_get[T](sig: &SignalBox<T>) -> T {
     return sig.value
 }
 
 /// Produce an updated `SignalBox<T>` incrementing its monotonic version.
-pub def signal_set[T](sig: SignalBox<T>, next: T) -> SignalBox<T> {
+pub def signal_set[T](sig: &SignalBox<T>, next: T) -> SignalBox<T> {
     return SignalBox { value: next, version: sig.version + 1 }
 }
 
 /// Read the monotonic revision and value of a `SignalBox<T>` alongside formatted summary.
-pub def ui_signal_summary(label: str, sig: SignalBox<str>) -> str effect alloc {
+pub def ui_signal_summary(label: &str, sig: &SignalBox<str>) -> str effect alloc {
     return f"{label}(v={sig.version}, {sig.value})"
 }
 
 /// Functor map over `SignalBox<A>` preserving revision number.
-pub def map_signal[A, B](sig: SignalBox<A>, f: |A| -> B) -> SignalBox<B> {
+pub def map_signal[A, B](sig: &SignalBox<A>, f: |A| -> B) -> SignalBox<B> {
     return SignalBox { value: f(sig.value), version: sig.version }
 }
 
@@ -61,7 +63,7 @@ pub def ui_list_box[T](items: list<T>, version: i64) -> UiListBox<T> {
 }
 
 /// Return the first item of `UiListBox<T>`, or `fallback` when empty.
-pub def ui_list_box_first[T](lb: UiListBox<T>, fallback: T) -> T effect alloc {
+pub def ui_list_box_first[T](lb: &UiListBox<T>, fallback: T) -> T effect alloc {
     if list_len(lb.items) == 0 {
         return fallback
     }
@@ -74,7 +76,7 @@ pub def ui_option_box[T](maybe: option<T>, version: i64) -> UiOptionBox<T> {
 }
 
 /// Unwrap an `UiOptionBox<T>` or return `fallback` when `none`.
-pub def ui_option_box_or[T](ob: UiOptionBox<T>, fallback: T) -> T {
+pub def ui_option_box_or[T](ob: &UiOptionBox<T>, fallback: T) -> T {
     return when ob.maybe {
         some(v) => v,
         none => fallback,
@@ -269,6 +271,10 @@ pub record UiNode {
     layout: UiRect = UiRect {},
     measured: UiSize = UiSize {},
     icon: UiIcon = UiIcon.Spark,
+    button_content: UiButtonContent = UiButtonContent.Text,
+    position: UiRect = UiRect {},
+    vertical: bool = false,
+    busy: bool = false,
     tooltip: str = "",
     disabled: bool = false,
     selected_idx: i64 = 0,
@@ -297,10 +303,12 @@ pub record UiTree {
     images: list<ImageSpec> = list(),
     stats: list<StatSpec> = list(),
     menus: list<MenuSpec> = list(),
+    documents: list<UiDocument> = list(),
     scroll_keys: list<str> = list(),
     scroll_offsets: list<f64> = list(),
     split_keys: list<str> = list(),
     split_ratios: list<f64> = list(),
+    text_layouts: list<UiTextLayout> = list(),
 }
 
 /// Multi-select, drag/drop, clipboard and multi-line editing state retained by `UiState`.
@@ -380,6 +388,10 @@ def clone_node_with(n: UiNode, id: i64, layout: UiRect, measured: UiSize) -> UiN
         layout: layout,
         measured: measured,
         icon: n.icon,
+        button_content: n.button_content,
+        position: n.position,
+        vertical: n.vertical,
+        busy: n.busy,
         tooltip: n.tooltip,
         disabled: n.disabled,
         selected_idx: n.selected_idx,
@@ -408,10 +420,12 @@ def clone_tree_with(t: UiTree, root: i64, width: f64, height: f64, scroll_y: f64
         images: t.images,
         stats: t.stats,
         menus: t.menus,
+        documents: t.documents,
         scroll_keys: t.scroll_keys,
         scroll_offsets: t.scroll_offsets,
         split_keys: t.split_keys,
         split_ratios: t.split_ratios,
+        text_layouts: t.text_layouts,
     }
 }
 
@@ -437,6 +451,61 @@ pub def ui_add_node(tree: UiTree, node: UiNode) -> i64 effect alloc {
     val stored = clone_node_with(node, id, node.layout, node.measured)
     list_push(tree.nodes, stored)
     return id
+}
+
+/// Position a child of a stack relative to its inner bounds, in logical pixels.
+pub def ui_place(tree: UiTree, child: i64, position: UiRect) -> i64 effect alloc {
+    var item = list_get(tree.nodes, child)
+    item.position = position
+    list_set(tree.nodes, child, item)
+    return child
+}
+
+/// Add a precomputed text layout. Pass a retained layout by &mut to reuse it.
+pub def ui_formatted_label(tree: UiTree, key: &str, content: UiTextLayout) -> i64 effect alloc {
+    val idx = list_len(tree.text_layouts)
+    val node = UiNode {
+        key: key,
+        kind: WidgetKind.Label,
+        text: content.text,
+        style: content.style,
+        data_idx: idx,
+        children: list(),
+    }
+    list_push(tree.text_layouts, content)
+    return ui_add_node(tree, node)
+}
+
+/// Add a math label from LaTeX source without dollar delimiters.
+pub def ui_latex(tree: UiTree, key: &str, source: &str, style: UiStyle) -> i64 effect alloc {
+    return ui_formatted_label(tree, key, ui_typeset(source, UiTextFormat.Latex, style))
+}
+
+/// Add Markdown prose with headings, bullets, emphasis, code and inline dollar math.
+pub def ui_markdown(tree: UiTree, key: &str, source: &str, style: UiStyle) -> i64 effect alloc {
+    return ui_formatted_label(tree, key, ui_typeset(source, UiTextFormat.Markdown, style))
+}
+
+/// Add styled text using b, i, u, s, code, sup, sub and br tags and inline dollar math.
+pub def ui_rich_text(tree: UiTree, key: &str, source: &str, style: UiStyle) -> i64 effect alloc {
+    return ui_formatted_label(tree, key, ui_typeset(source, UiTextFormat.RichText, style))
+}
+
+/// Append an editable document. Keep doc alive across frames outside the frame pool.
+pub def ui_editor(tree: UiTree, key: &str, doc: UiDocument, style: UiStyle) -> i64 effect alloc {
+    val index = list_len(tree.documents)
+    list_push(tree.documents, doc)
+    return ui_add_node(
+        tree,
+        UiNode {
+            key: key,
+            kind: WidgetKind.TextArea,
+            text: ui_revision(doc).text,
+            data_idx: index,
+            style: style,
+            children: list(),
+        },
+    )
 }
 
 /// Mark `root_id` as the entry widget of `tree`.
@@ -508,7 +577,7 @@ pub def ui_push_menu(tree: UiTree, spec: MenuSpec) -> i64 effect alloc {
 }
 
 /// Find the arena index of the first node whose `key` equals `key`.
-pub def ui_find_node_key(tree: UiTree, key: str) -> option<i64> effect alloc {
+pub def ui_find_node_key(tree: &UiTree, key: &str) -> option<i64> effect alloc {
     val n = list_len(tree.nodes)
     for i in 0..n {
         if list_get(tree.nodes, i).key == key {
@@ -592,7 +661,7 @@ pub def split_divider_rect(layout: UiRect, ratio: f64) -> UiRect {
 }
 
 /// Compute the centered card rect of an open `Modal` inside viewport `(vw, vh)`.
-pub def modal_card_rect(vw: f64, vh: f64, node: UiNode) -> UiRect {
+pub def modal_card_rect(vw: f64, vh: f64, node: &UiNode) -> UiRect {
     val cw = fmin(540.0, fmax(260.0, vw - 48.0))
     val ch = fmin(vh - 64.0, fmax(220.0, node.measured.h + 64.0))
     return UiRect {
@@ -604,7 +673,7 @@ pub def modal_card_rect(vw: f64, vh: f64, node: UiNode) -> UiRect {
 }
 
 /// Compute the docked panel rect of an open `Drawer` inside viewport `(vw, vh)`.
-pub def drawer_panel_rect(vw: f64, vh: f64, node: UiNode) -> UiRect {
+pub def drawer_panel_rect(vw: f64, vh: f64, node: &UiNode) -> UiRect {
     val max_pw = if node.style.max_w > 0.0 { node.style.max_w } else { 360.0 }
     val pw = fmin(max_pw, fmax(240.0, vw * 0.85))
     return UiRect {
@@ -624,12 +693,19 @@ def tabs_total_width(tree: UiTree, node: UiNode, is_segmented: bool) -> f64 effe
     if n == 0 {
         return 140.0
     }
+    // Tabs and segmented controls paint and hit-test equal slots
+    // (`layout.w / n`), so they need `n` slots as wide as the widest label;
+    // a breadcrumb lays its items out by their own widths.
+    val equal_slots = node.kind != WidgetKind.Breadcrumb
     var sum_w = 0.0
+    var widest = 0.0
     for i in 0..n {
         val lbl = list_get(spec.labels, i)
-        sum_w = sum_w + to_f64(len(lbl)) * 8.2 + if is_segmented { 24.0 } else { 28.0 }
+        val item_w = to_f64(len(lbl)) * 8.2 + if is_segmented { 24.0 } else { 28.0 }
+        sum_w = sum_w + item_w
+        widest = fmax(widest, item_w)
     }
-    return fmax(160.0, sum_w)
+    return fmax(160.0, if equal_slots { widest * to_f64(n) } else { sum_w })
 }
 
 def select_measured_size(tree: UiTree, node: UiNode) -> UiSize effect alloc {
@@ -644,6 +720,26 @@ def select_measured_size(tree: UiTree, node: UiNode) -> UiSize effect alloc {
     return UiSize { w: fmax(160.0, best_w + 44.0), h: 36.0 }
 }
 
+def button_size(node: UiNode, text: UiSize) -> UiSize {
+    val pad = if node.style.pad_x >= 0.0 { node.style.pad_x } else { 14.0 }
+    val side = if node.style.min_h > 0.0 {
+        node.style.min_h
+    } else {
+        fmax(34.0, text.h + 14.0)
+    }
+    val glyph = node.style.font_size + 4.0
+    val extra = when node.button_content {
+        UiButtonContent.Text => 0.0,
+        _ => glyph + node.style.gap,
+    }
+    val width = if node.button_content == UiButtonContent.IconOnly {
+        side
+    } else {
+        text.w + 2.0 * pad + extra
+    }
+    return UiSize { w: fmax(side, width), h: side }
+}
+
 def estimate_leaf_size_in(tree: UiTree, node: UiNode) -> UiSize effect alloc {
     val txt_sz = estimate_text_size(node.text, node.style)
     val ph_sz = estimate_text_size(node.placeholder, node.style)
@@ -654,9 +750,14 @@ def estimate_leaf_size_in(tree: UiTree, node: UiNode) -> UiSize effect alloc {
             w: fmax(8.0, node.style.min_w),
             h: fmax(8.0, node.style.min_h),
         },
-        WidgetKind.Label => UiSize { w: txt_sz.w + pad_x2, h: txt_sz.h + pad_y2 },
+        WidgetKind.Label => if node.data_idx >= 0 && node.data_idx < list_len(tree.text_layouts) {
+            val size = list_get(tree.text_layouts, node.data_idx).size
+            UiSize { w: size.w + pad_x2, h: size.h + pad_y2 }
+        } else {
+            UiSize { w: txt_sz.w + pad_x2, h: txt_sz.h + pad_y2 }
+        },
         WidgetKind.Badge => UiSize { w: txt_sz.w + 18.0, h: fmax(22.0, txt_sz.h + 4.0) },
-        WidgetKind.Button => UiSize { w: txt_sz.w + 28.0, h: fmax(34.0, txt_sz.h + 14.0) },
+        WidgetKind.Button => button_size(node, txt_sz),
         WidgetKind.TextInput => UiSize {
             w: fmax(180.0, fmax(txt_sz.w, ph_sz.w) + 24.0),
             h: fmax(36.0, txt_sz.h + 14.0),
@@ -855,8 +956,11 @@ def measure_split_like(tree: UiTree, node: UiNode) -> UiSize effect alloc {
     var max_h = 120.0
     for j in 0..cc {
         val cm = list_get(tree.nodes, list_get(node.children, j)).measured
-        sum_w = sum_w + cm.w
-        max_h = fmax(max_h, cm.h)
+        sum_w = sum_w + if node.vertical { cm.h } else { cm.w }
+        max_h = fmax(max_h, if node.vertical { cm.w } else { cm.h })
+    }
+    if node.vertical {
+        return UiSize { w: max_h + px2, h: sum_w + py2 }
     }
     return UiSize { w: sum_w + px2, h: max_h + py2 }
 }
@@ -1157,6 +1261,18 @@ def arrange_stack_children(tree: UiTree, node: UiNode, work: list<i64>) -> i64 e
         val c = list_get(tree.nodes, cid)
         if is_overlay_container(c.kind) {
             list_push(work, cid)
+        } else if c.position.w > 0.0 && c.position.h > 0.0 {
+            val r = c.position
+            val w = fmin(iw, r.w)
+            val h = fmin(ih, r.h)
+            val placed = UiRect {
+                x: ix + fmax(0.0, fmin(r.x, iw - w)),
+                y: iy + fmax(0.0, fmin(r.y, ih - h)),
+                w: w,
+                h: h,
+            }
+            val _placed = update_node_layout(tree, cid, placed)
+            list_push(work, cid)
         } else {
             val cw = child_span_on_cross(iw, c.measured.w, c.style)
             val ch = child_span_on_cross(ih, c.measured.h, c.style)
@@ -1235,6 +1351,14 @@ def arrange_grid_children(tree: UiTree, node: UiNode, work: list<i64>) -> i64 ef
     return 0
 }
 
+def pane_divider(r: UiRect, ratio: f64, vertical: bool) -> UiRect {
+    if !vertical {
+        return split_divider_rect(r, ratio)
+    }
+    val dr = split_divider_rect(UiRect { x: r.y, y: r.x, w: r.h, h: r.w }, ratio)
+    return UiRect { x: dr.y, y: dr.x, w: dr.h, h: dr.w }
+}
+
 def arrange_split_pane_children(tree: UiTree, node: UiNode, work: list<i64>) -> i64 effect alloc {
     val cc = list_len(node.children)
     if cc == 0 {
@@ -1247,16 +1371,22 @@ def arrange_split_pane_children(tree: UiTree, node: UiNode, work: list<i64>) -> 
     val iw = fmax(0.0, node.layout.w - px * 2.0)
     val ih = fmax(0.0, node.layout.h - py * 2.0)
     val ratio = tree_split_ratio(tree, node)
-    val div = split_divider_rect(UiRect { x: ix, y: iy, w: iw, h: ih }, ratio)
+    val div = pane_divider(UiRect { x: ix, y: iy, w: iw, h: ih }, ratio, node.vertical)
     val c0 = list_get(node.children, 0)
-    val lw = fmax(0.0, div.x - ix)
-    val _u0 = update_node_layout(tree, c0, UiRect { x: ix, y: iy, w: lw, h: ih })
+    val lw = if node.vertical { iw } else { fmax(0.0, div.x - ix) }
+    val lh = if node.vertical { fmax(0.0, div.y - iy) } else { ih }
+    val _u0 = update_node_layout(tree, c0, UiRect { x: ix, y: iy, w: lw, h: lh })
     list_push(work, c0)
     if cc >= 2 {
         val c1 = list_get(node.children, 1)
-        val rx = div.x + div.w
+        val rx = if node.vertical { ix } else { div.x + div.w }
+        val ry = if node.vertical { div.y + div.h } else { iy }
         val rw = fmax(0.0, ix + iw - rx)
-        val _u1 = update_node_layout(tree, c1, UiRect { x: rx, y: iy, w: rw, h: ih })
+        val _u1 = update_node_layout(
+            tree,
+            c1,
+            UiRect { x: rx, y: ry, w: rw, h: fmax(0.0, iy + ih - ry) },
+        )
         list_push(work, c1)
     }
     return 0
@@ -1393,10 +1523,12 @@ pub def ui_layout_with_state(
         images: tree.images,
         stats: tree.stats,
         menus: tree.menus,
+        documents: tree.documents,
         scroll_keys: state.extras.scroll_keys,
         scroll_offsets: state.extras.scroll_offsets,
         split_keys: state.extras.split_keys,
         split_ratios: state.extras.split_ratios,
+        text_layouts: tree.text_layouts,
     }
     return ui_layout(prepared, viewport_w, viewport_h)
 }
@@ -1472,11 +1604,17 @@ def node_hit_matches(tree: UiTree, node: UiNode, px: f64, py: f64) -> bool effec
             val iy = node.layout.y + style_pad_y(node.style)
             val iw = fmax(0.0, node.layout.w - style_pad_x(node.style) * 2.0)
             val ih = fmax(0.0, node.layout.h - style_pad_y(node.style) * 2.0)
-            val dr = split_divider_rect(
+            val dr = pane_divider(
                 UiRect { x: ix, y: iy, w: iw, h: ih },
                 tree_split_ratio(tree, node),
+                node.vertical,
             )
-            rect_contains(UiRect { x: dr.x - 4.0, y: dr.y, w: dr.w + 8.0, h: dr.h }, px, py)
+            val hit = if node.vertical {
+                UiRect { x: dr.x, y: dr.y - 4.0, w: dr.w, h: dr.h + 8.0 }
+            } else {
+                UiRect { x: dr.x - 4.0, y: dr.y, w: dr.w + 8.0, h: dr.h }
+            }
+            rect_contains(hit, px, py)
         },
         WidgetKind.Accordion => rect_contains(
             UiRect {
@@ -1510,7 +1648,7 @@ def collect_subtree_ids(tree: UiTree, root_idx: i64) -> list<i64> effect alloc {
 }
 
 /// Find the topmost interactive (or visible leaf) widget under logical `(px, py)`.
-pub def ui_hit_test(tree: UiTree, px: f64, py: f64) -> option<i64> effect alloc {
+pub def ui_hit_test(tree: &UiTree, px: f64, py: f64) -> option<i64> effect alloc {
     val n = list_len(tree.nodes)
     // Open Modal / Drawer intercepts pointer hits across the viewport.
     var ov = n - 1
@@ -1557,7 +1695,7 @@ pub def ui_hit_test(tree: UiTree, px: f64, py: f64) -> option<i64> effect alloc 
 /// Look up the laid-out rectangle of a widget by its stable key.
 /// Returns an empty rect when the key is absent (before layout or after a
 /// tree rebuild). Useful for overlay painters in `std.ui_widgets`.
-pub def ui_node_rect(tree: UiTree, key: str) -> UiRect effect alloc {
+pub def ui_node_rect(tree: &UiTree, key: &str) -> UiRect effect alloc {
     var i = 0
     while i < list_len(tree.nodes) {
         val node = list_get(tree.nodes, i)
@@ -1570,7 +1708,7 @@ pub def ui_node_rect(tree: UiTree, key: str) -> UiRect effect alloc {
 }
 
 /// True when a key is present in the laid-out tree.
-pub def ui_has_node(tree: UiTree, key: str) -> bool effect alloc {
+pub def ui_has_node(tree: &UiTree, key: &str) -> bool effect alloc {
     var i = 0
     while i < list_len(tree.nodes) {
         if list_get(tree.nodes, i).key == key {
@@ -1643,7 +1781,7 @@ def text_len_chars(s: str) -> i64 effect alloc {
 
 /// `(line, column)` of a caret positioned at UTF-8 character index `caret`
 /// (`-1` means end of text).
-pub def text_line_col_at(text: str, caret: i64) -> UiSize effect alloc {
+pub def text_line_col_at(text: &str, caret: i64) -> UiSize effect alloc {
     val chars = str_chars(text)
     val n = list_len(chars)
     val limit = if caret < 0 || caret > n { n } else { caret }
@@ -1727,15 +1865,65 @@ def slider_value_at_x(node: UiNode, px: f64) -> f64 {
     return node.min_val + t * (node.max_val - node.min_val)
 }
 
-def collect_focusable_keys(tree: UiTree) -> list<str> effect alloc {
-    val keys: list<str> = list()
-    for i in 0..list_len(tree.nodes) {
-        val n = list_get(tree.nodes, i)
-        if is_interactive_node(n) && len(n.key) > 0 {
-            list_push(keys, n.key)
+def walk_keyboard_scope(
+    tree: UiTree,
+    start: i64,
+    keys: list<str>,
+    inside_overlay: bool,
+) -> i64 effect alloc {
+    if start < 0 || start >= list_len(tree.nodes) {
+        return -1
+    }
+    var overlay = -1
+    val stack: list<i64> = list(start)
+    while list_len(stack) > 0 {
+        val id = list_pop(stack)
+        val node = list_get(tree.nodes, id)
+        val is_overlay = is_overlay_container(node.kind)
+        if is_overlay && (!inside_overlay || id != start) {
+            if node.open && !inside_overlay {
+                overlay = id
+            }
+            continue
+        }
+        if node.disabled {
+            continue
+        }
+        if !is_overlay && is_interactive_node(node) && len(node.key) > 0 {
+            list_push(keys, node.key)
+        }
+        if node.kind != WidgetKind.Accordion || node.open {
+            var child = list_len(node.children) - 1
+            while child >= 0 {
+                list_push(stack, list_get(node.children, child))
+                child = child - 1
+            }
         }
     }
-    return keys
+    return overlay
+}
+
+def collect_focusable_keys(tree: UiTree) -> list<str> effect alloc {
+    val keys: list<str> = list()
+    val overlay = walk_keyboard_scope(tree, tree.root, keys, false)
+    if overlay < 0 {
+        return keys
+    }
+    val dialog_keys: list<str> = list()
+    val _nested = walk_keyboard_scope(tree, overlay, dialog_keys, true)
+    return dialog_keys
+}
+
+def key_in_keyboard_scope(tree: UiTree, key: str) -> bool effect alloc {
+    if len(key) == 0 {
+        return false
+    }
+    for candidate in collect_focusable_keys(tree) {
+        if candidate == key {
+            return true
+        }
+    }
+    return false
 }
 
 def cycle_focus_key(tree: UiTree, cur_key: str, reverse: bool) -> str effect alloc {
@@ -2045,7 +2233,7 @@ pub def ui_clear_events(state: UiState) -> UiState {
 }
 
 /// Synchronize the tracked text value for widget `key` (for app-driven clear/reset).
-pub def ui_state_set_text(state: UiState, key: str, val_str: str) -> UiState effect alloc {
+pub def ui_state_set_text(state: UiState, key: &str, val_str: &str) -> UiState effect alloc {
     return with_text_value(state, key, val_str, -1)
 }
 
@@ -2157,7 +2345,7 @@ pub def ui_state_tick_next(state: UiState) -> UiState effect alloc {
 /// Start or retarget a named widget transition held by `state`.
 pub def ui_state_animate(
     state: UiState,
-    key: str,
+    key: &str,
     target: f64,
     duration: f64,
     curve: UiEase,
@@ -2171,7 +2359,7 @@ pub def ui_state_animate(
 /// Start or retarget a damped spring animation owned by `state`.
 pub def ui_state_spring(
     state: UiState,
-    key: str,
+    key: &str,
     target: f64,
     cfg: SpringConfig,
 ) -> UiState effect alloc {
@@ -2181,7 +2369,7 @@ pub def ui_state_spring(
 /// Start a spring animation at explicit `initial` value toward `target`.
 pub def ui_state_spring_from(
     state: UiState,
-    key: str,
+    key: &str,
     initial: f64,
     target: f64,
     cfg: SpringConfig,
@@ -2190,34 +2378,34 @@ pub def ui_state_spring_from(
 }
 
 /// Read the current eased or spring-simulated value of `key` inside `state`.
-pub def ui_state_animated_value(state: UiState, key: str, fallback: f64) -> f64 effect alloc {
+pub def ui_state_animated_value(state: &UiState, key: &str, fallback: f64) -> f64 effect alloc {
     return ui_motion_value(state.motion, key, fallback)
 }
 
 /// Read the current value of spring `key` inside `state`.
-pub def ui_state_spring_value(state: UiState, key: str, fallback: f64) -> f64 effect alloc {
+pub def ui_state_spring_value(state: &UiState, key: &str, fallback: f64) -> f64 effect alloc {
     return ui_motion_value(state.motion, key, fallback)
 }
 
 /// The frame clock retained inside `state`, suitable for immediate-mode painters.
-pub def ui_state_clock(state: UiState) -> UiClock {
+pub def ui_state_clock(state: &UiState) -> UiClock {
     return state.motion.clock
 }
 
 /// True while any widget tween, spring, or timed toast is still active (drives redraw scheduling).
-pub def ui_state_has_active_transitions(state: UiState) -> bool effect alloc {
+pub def ui_state_has_active_transitions(state: &UiState) -> bool effect alloc {
     return ui_motion_has_active(state.motion) || list_len(state.extras.toasts) > 0
 }
 
-pub def ui_state_hover_progress(state: UiState, key: str) -> f64 effect alloc {
+pub def ui_state_hover_progress(state: &UiState, key: &str) -> f64 effect alloc {
     return ui_motion_value(state.motion, "hover:" + key, 0.0)
 }
 
-pub def ui_state_press_progress(state: UiState, key: str) -> f64 effect alloc {
+pub def ui_state_press_progress(state: &UiState, key: &str) -> f64 effect alloc {
     return ui_motion_value(state.motion, "press:" + key, 0.0)
 }
 
-pub def ui_state_focus_progress(state: UiState, key: str) -> f64 effect alloc {
+pub def ui_state_focus_progress(state: &UiState, key: &str) -> f64 effect alloc {
     return ui_motion_value(state.motion, "focus:" + key, 0.0)
 }
 
@@ -2227,7 +2415,7 @@ pub def ui_state_cursor(state: UiState) -> UiCursor {
 }
 
 /// Look up the vertical scroll offset stored for container `key` (or `state.scroll_offset`).
-pub def ui_state_scroll_of(state: UiState, key: str) -> f64 effect alloc {
+pub def ui_state_scroll_of(state: &UiState, key: &str) -> f64 effect alloc {
     if len(key) > 0 {
         for i in 0..list_len(state.extras.scroll_keys) {
             if list_get(state.extras.scroll_keys, i) == key {
@@ -2239,7 +2427,7 @@ pub def ui_state_scroll_of(state: UiState, key: str) -> f64 effect alloc {
 }
 
 /// Look up the interactive split ratio stored for `SplitPane` `key`, or `fallback`.
-pub def ui_state_split_ratio(state: UiState, key: str, fallback: f64) -> f64 effect alloc {
+pub def ui_state_split_ratio(state: &UiState, key: &str, fallback: f64) -> f64 effect alloc {
     if len(key) > 0 {
         for i in 0..list_len(state.extras.split_keys) {
             if list_get(state.extras.split_keys, i) == key {
@@ -2253,8 +2441,8 @@ pub def ui_state_split_ratio(state: UiState, key: str, fallback: f64) -> f64 eff
 /// Push a floating toast notification that auto-expires after `duration_secs`.
 pub def ui_state_push_toast(
     state: UiState,
-    title: str,
-    message: str,
+    title: &str,
+    message: &str,
     tone: UiTone,
     duration_secs: f64,
 ) -> UiState effect alloc {
@@ -2304,7 +2492,7 @@ pub def ui_state_push_toast(
 }
 
 /// Programmatically open a `Select` or `Menu` popup anchored at `anchor`.
-pub def ui_state_open_popup(state: UiState, key: str, anchor: UiRect) -> UiState {
+pub def ui_state_open_popup(state: UiState, key: &str, anchor: UiRect) -> UiState {
     val ex = state.extras
     return with_extras(
         state,
@@ -2341,17 +2529,17 @@ pub def ui_state_close_popup(state: UiState) -> UiState {
 }
 
 /// True if a `Select` or `Menu` choice changed in this event batch.
-pub def ui_state_select_changed(state: UiState, key: str) -> bool {
+pub def ui_state_select_changed(state: &UiState, key: &str) -> bool {
     return state.extras.has_select_change && state.extras.last_select_key == key
 }
 
 /// True if a `Tabs`, `Segmented`, or `Breadcrumb` item changed in this event batch.
-pub def ui_state_tab_changed(state: UiState, key: str) -> bool {
+pub def ui_state_tab_changed(state: &UiState, key: &str) -> bool {
     return state.extras.has_tab_change && state.extras.last_tab_key == key
 }
 
 /// True if the user dropped a file onto the window during this event batch.
-pub def ui_state_dropped_file(state: UiState) -> option<str> effect alloc {
+pub def ui_state_dropped_file(state: &UiState) -> option<str> effect alloc {
     if state.extras.has_file_drop && len(state.extras.last_dropped_file) > 0 {
         return some(state.extras.last_dropped_file)
     }
@@ -2366,7 +2554,7 @@ def animate_key(state: UiState, key: str, target: f64) -> UiState effect alloc {
 }
 
 /// Retarget the built-in hover/press/focus transitions when interaction edges change.
-pub def ui_state_sync_transitions(before: UiState, after: UiState) -> UiState effect alloc {
+pub def ui_state_sync_transitions(before: &UiState, after: UiState) -> UiState effect alloc {
     var s = after
     if before.hovered_key != after.hovered_key {
         s = animate_key(s, "hover:" + before.hovered_key, 0.0)
@@ -2385,7 +2573,7 @@ pub def ui_state_sync_transitions(before: UiState, after: UiState) -> UiState ef
 
 // --- Multi-select / drag & drop / clipboard / multi-line editing ------------
 
-pub def ui_state_is_selected(state: UiState, key: str) -> bool effect alloc {
+pub def ui_state_is_selected(state: &UiState, key: &str) -> bool effect alloc {
     for i in 0..list_len(state.interaction.selected_keys) {
         if list_get(state.interaction.selected_keys, i) == key {
             return true
@@ -2394,7 +2582,7 @@ pub def ui_state_is_selected(state: UiState, key: str) -> bool effect alloc {
     return false
 }
 
-pub def ui_state_selected_count(state: UiState) -> i64 effect alloc {
+pub def ui_state_selected_count(state: &UiState) -> i64 effect alloc {
     return list_len(state.interaction.selected_keys)
 }
 
@@ -2427,7 +2615,7 @@ pub def ui_state_set_selection(state: UiState, keys: list<str>) -> UiState effec
 }
 
 /// Ctrl-click style toggle: add `key` when absent, remove it when present.
-pub def ui_state_toggle_selection(state: UiState, key: str) -> UiState effect alloc {
+pub def ui_state_toggle_selection(state: UiState, key: &str) -> UiState effect alloc {
     val next: list<str> = list()
     for k in state.interaction.selected_keys {
         if k != key {
@@ -2441,7 +2629,7 @@ pub def ui_state_toggle_selection(state: UiState, key: str) -> UiState effect al
 }
 
 /// Select a contiguous range of selectable widgets in `tree` from anchor to `key`.
-pub def ui_state_select_range(tree: UiTree, state: UiState, key: str) -> UiState effect alloc {
+pub def ui_state_select_range(tree: &UiTree, state: UiState, key: &str) -> UiState effect alloc {
     val keys: list<str> = list()
     var start = -1
     var end = -1
@@ -2473,13 +2661,7 @@ pub def ui_state_clear_selection(state: UiState) -> UiState effect alloc {
     return selection_with(state, list(), "")
 }
 
-pub def ui_state_begin_drag(
-    state: UiState,
-    key: str,
-    payload: str,
-    x: f64,
-    y: f64,
-) -> UiState {
+pub def ui_state_begin_drag(state: UiState, key: &str, payload: &str, x: f64, y: f64) -> UiState {
     val i = state.interaction
     return with_interaction(
         state,
@@ -2501,7 +2683,7 @@ pub def ui_state_begin_drag(
     )
 }
 
-pub def ui_state_is_dragging(state: UiState) -> bool {
+pub def ui_state_is_dragging(state: &UiState) -> bool {
     return len(state.interaction.drag_key) > 0
 }
 
@@ -2527,7 +2709,7 @@ pub def ui_state_move_drag(state: UiState, x: f64, y: f64) -> UiState {
     )
 }
 
-pub def ui_state_end_drag(state: UiState, drop_key: str) -> UiState {
+pub def ui_state_end_drag(state: UiState, drop_key: &str) -> UiState {
     val i = state.interaction
     return with_interaction(
         state,
@@ -2549,11 +2731,11 @@ pub def ui_state_end_drag(state: UiState, drop_key: str) -> UiState {
     )
 }
 
-pub def ui_state_clipboard(state: UiState) -> str {
+pub def ui_state_clipboard(state: &UiState) -> str {
     return state.interaction.clipboard
 }
 
-pub def ui_state_set_clipboard(state: UiState, text: str) -> UiState {
+pub def ui_state_set_clipboard(state: UiState, text: &str) -> UiState {
     val i = state.interaction
     return with_interaction(
         state,
@@ -2605,7 +2787,7 @@ def focused_text_input(tree: UiTree, state: UiState) -> bool effect alloc {
 }
 
 /// Copy the current selection (or focused text value) into the retained clipboard.
-pub def ui_state_copy(tree: UiTree, state: UiState) -> UiState effect alloc {
+pub def ui_state_copy(tree: &UiTree, state: UiState) -> UiState effect alloc {
     val text = if focused_text_input(tree, state) {
         state.last_text_val
     } else if ui_state_selected_count(state) > 0 {
@@ -2617,7 +2799,7 @@ pub def ui_state_copy(tree: UiTree, state: UiState) -> UiState effect alloc {
 }
 
 /// Copy then clear the focused text value.
-pub def ui_state_cut(tree: UiTree, state: UiState) -> UiState effect alloc {
+pub def ui_state_cut(tree: &UiTree, state: UiState) -> UiState effect alloc {
     val copied = ui_state_copy(tree, state)
     if len(copied.last_text_key) == 0 || !focused_text_input(tree, copied) {
         return copied
@@ -2659,7 +2841,7 @@ pub def ui_state_set_multiline(state: UiState, enabled: bool) -> UiState {
 }
 
 /// Current `(line, column)` of the text caret, derived from `last_text_val`.
-pub def ui_state_text_position(state: UiState) -> UiSize {
+pub def ui_state_text_position(state: &UiState) -> UiSize {
     return UiSize {
         w: to_f64(state.interaction.text_line),
         h: to_f64(state.interaction.text_col),
@@ -2767,7 +2949,7 @@ def ui_apply_interaction_extras(
                 return ui_state_set_selection(s, keys)
             }
         }
-        if s.interaction.multiline && len(s.focused_key) > 0 {
+        if s.interaction.multiline && len(s.focused_key) > 0 && s.focused_key == s.last_text_key {
             if ev.key_code == 7 {
                 return multiline_caret(s, -1)
             }
@@ -2890,6 +3072,9 @@ def is_text_edit_kind(kind: WidgetKind) -> bool {
 }
 
 def cursor_for_node(node: UiNode, is_dragging: bool) -> UiCursor {
+    if node.busy {
+        return UiCursor.Wait
+    }
     if node.disabled {
         return UiCursor.NotAllowed
     }
@@ -2903,14 +3088,14 @@ def cursor_for_node(node: UiNode, is_dragging: bool) -> UiCursor {
     return when node.kind {
         WidgetKind.TextInput => UiCursor.Text,
         WidgetKind.TextArea => UiCursor.Text,
-        WidgetKind.SplitPane => UiCursor.ResizeEw,
+        WidgetKind.SplitPane => if node.vertical { UiCursor.ResizeNs } else { UiCursor.ResizeEw },
         WidgetKind.Slider => if is_dragging { UiCursor.Grabbing } else { UiCursor.Hand },
         _ => if is_interactive_node(node) { UiCursor.Hand } else { UiCursor.Default },
     }
 }
 
 /// Compute screen bounds of an open `Select` or `Menu` popup panel.
-pub def popup_panel_rect(tree: UiTree, node: UiNode, anchor: UiRect) -> UiRect effect alloc {
+pub def popup_panel_rect(tree: &UiTree, node: &UiNode, anchor: UiRect) -> UiRect effect alloc {
     var count = 0
     if node.kind == WidgetKind.Select
         && node.data_idx >= 0
@@ -2930,7 +3115,13 @@ pub def popup_panel_rect(tree: UiTree, node: UiNode, anchor: UiRect) -> UiRect e
     return UiRect { x: px, y: py, w: pop_w, h: pop_h }
 }
 
-def popup_item_index(tree: UiTree, node: UiNode, anchor: UiRect, px: f64, py: f64) -> i64 effect alloc {
+def popup_item_index(
+    tree: UiTree,
+    node: UiNode,
+    anchor: UiRect,
+    px: f64,
+    py: f64,
+) -> i64 effect alloc {
     val pr = popup_panel_rect(tree, node, anchor)
     if !rect_contains(pr, px, py) {
         return -1
@@ -3002,12 +3193,14 @@ def apply_pointer_move(tree: UiTree, state: UiState, ev: HostEvent) -> UiState e
             some(didx) => {
                 val dnode = list_get(tree.nodes, didx)
                 if dnode.kind == WidgetKind.SplitPane {
-                    val ratio = fmin(
-                        0.85,
-                        fmax(0.15, (ev.x - dnode.layout.x) / fmax(1.0, dnode.layout.w)),
-                    )
+                    val fraction = if dnode.vertical {
+                        (ev.y - dnode.layout.y) / fmax(1.0, dnode.layout.h)
+                    } else {
+                        (ev.x - dnode.layout.x) / fmax(1.0, dnode.layout.w)
+                    }
+                    val ratio = fmin(0.85, fmax(0.15, fraction))
                     next_ex = upsert_split_ratio(next_ex, state.dragging_key, ratio)
-                    next_cursor = UiCursor.ResizeEw
+                    next_cursor = if dnode.vertical { UiCursor.ResizeNs } else { UiCursor.ResizeEw }
                     slider_moved = true
                 } else {
                     slider_key = state.dragging_key
@@ -3268,7 +3461,11 @@ def apply_pointer_down(tree: UiTree, state: UiState, ev: HostEvent) -> UiState e
     val is_slider = node.kind == WidgetKind.Slider
     val is_split = node.kind == WidgetKind.SplitPane
     val is_text = is_text_edit_kind(node.kind)
-    val is_multiline = base_state.interaction.multiline || node.kind == WidgetKind.TextArea
+    val is_multiline = node.kind == WidgetKind.TextArea
+        || (
+            base_state.interaction.multiline
+                && (len(base_state.last_text_key) == 0 || base_state.last_text_key == node.key)
+        )
     val text_now = if is_text {
         if base_state.last_text_key == node.key { base_state.last_text_val } else { node.text }
     } else {
@@ -3623,7 +3820,7 @@ def apply_pointer_up(tree: UiTree, state: UiState, ev: HostEvent) -> UiState eff
 }
 
 def apply_text_input(tree: UiTree, state: UiState, ev: HostEvent) -> UiState effect alloc {
-    if len(state.focused_key) == 0 || len(ev.text) == 0 {
+    if len(ev.text) == 0 || !key_in_keyboard_scope(tree, state.focused_key) {
         return state
     }
     val found_idx = when ui_find_node_key(tree, state.focused_key) {
@@ -3652,14 +3849,12 @@ def apply_key_down(tree: UiTree, state: UiState, ev: HostEvent) -> UiState effec
         if len(state.extras.open_popup_key) > 0 {
             return ui_state_close_popup(state)
         }
-        var ov = list_len(tree.nodes) - 1
-        while ov >= 0 {
+        val keys: list<str> = list()
+        val ov = walk_keyboard_scope(tree, tree.root, keys, false)
+        if ov >= 0 {
             val cand = list_get(tree.nodes, ov)
-            if is_overlay_container(cand.kind) && cand.open {
-                val close_act = if len(cand.action) > 0 { cand.action } else { "close:" + cand.key }
-                return dispatch_action_state(state, close_act)
-            }
-            ov = ov - 1
+            val close_act = if len(cand.action) > 0 { cand.action } else { "close:" + cand.key }
+            return dispatch_action_state(state, close_act)
         }
         return with_state_copy(state, "", state.active_key, "", state.dragging_key)
     }
@@ -3673,7 +3868,7 @@ def apply_key_down(tree: UiTree, state: UiState, ev: HostEvent) -> UiState effec
             state.dragging_key,
         )
     }
-    if len(state.focused_key) == 0 {
+    if !key_in_keyboard_scope(tree, state.focused_key) {
         return state
     }
     val found_idx = when ui_find_node_key(tree, state.focused_key) {
@@ -3904,8 +4099,73 @@ def apply_wheel(tree: UiTree, state: UiState, ev: HostEvent) -> UiState effect a
     }
 }
 
+def document_target(tree: UiTree, s: UiState, ev: HostEvent) -> i64 effect alloc {
+    if list_len(tree.documents) == 0 {
+        return -1
+    }
+    var key = s.focused_key
+    if ev.kind == UiEventKind.Wheel {
+        val hit = ui_hit_test(tree, s.pointer_x, s.pointer_y) ?? -1
+        if hit < 0 {
+            return -1
+        }
+        key = list_get(tree.nodes, hit).key
+    } else if ev.kind == UiEventKind.PointerMove {
+        if !s.pointer_down || s.active_key != key {
+            return -1
+        }
+    } else if ev.kind == UiEventKind.KeyDown {
+        if ev.key_code == 3 || ev.key_code == 4 {
+            return -1
+        }
+    } else if ev.kind != UiEventKind.TextInput && ev.kind != UiEventKind.PointerDown {
+        return -1
+    }
+    if !key_in_keyboard_scope(tree, key) {
+        return -1
+    }
+    val id = ui_find_node_key(tree, key) ?? -1
+    if id < 0 {
+        return -1
+    }
+    val node = list_get(tree.nodes, id)
+    if node.kind != WidgetKind.TextArea
+        || node.data_idx < 0
+        || node.data_idx >= list_len(tree.documents) {
+        return -1
+    }
+    return id
+}
+
+def document_input(tree: UiTree, s: UiState, ev: HostEvent, id: i64) -> UiState effect alloc {
+    val node = list_get(tree.nodes, id)
+    val doc = list_get(tree.documents, node.data_idx)
+    var next = s
+    if ev.kind == UiEventKind.KeyDown
+        && ev.modifiers % 4 >= 2
+        && (ev.key_code == 99 || ev.key_code == 120) {
+        val selection = ui_editor_selection(doc)
+        if len(selection) > 0 {
+            next = ui_state_set_clipboard(next, selection)
+        }
+    }
+    val caret = ui_document_event(doc, node.layout, ev, next.interaction.clipboard)
+    if ev.kind == UiEventKind.Wheel {
+        return set_state_dirty(s, true)
+    }
+    return with_text_value(next, node.key, ui_revision(doc).text, caret)
+}
+
 /// Apply one `HostEvent` to `state` against the laid-out `tree`.
-pub def ui_apply_event(tree: UiTree, state: UiState, ev: HostEvent) -> UiState effect alloc {
+pub def ui_apply_event(tree: UiTree, state: UiState, ev: &HostEvent) -> UiState effect alloc {
+    if ev.kind == UiEventKind.KeyDown
+        || ev.kind == UiEventKind.TextInput
+        || ev.kind == UiEventKind.Wheel {
+        val target = document_target(tree, state, ev)
+        if target >= 0 {
+            return document_input(tree, state, ev, target)
+        }
+    }
     val next = when ev.kind {
         UiEventKind.CloseRequested => set_close_requested(state),
         UiEventKind.PointerMove => apply_pointer_move(tree, state, ev),
@@ -3923,7 +4183,14 @@ pub def ui_apply_event(tree: UiTree, state: UiState, ev: HostEvent) -> UiState e
         UiEventKind.ScaleChanged => set_state_dirty(state, true),
         UiEventKind.Unknown => state,
     }
-    return ui_apply_interaction_extras(tree, state, next, ev)
+    val after = ui_apply_interaction_extras(tree, state, next, ev)
+    if ev.kind == UiEventKind.PointerDown || ev.kind == UiEventKind.PointerMove {
+        val target = document_target(tree, after, ev)
+        if target >= 0 {
+            return document_input(tree, after, ev, target)
+        }
+    }
+    return after
 }
 
 /// Map a `WidgetKind` to its `AccessKit` integer role code understood by `iris_ui_host`.
@@ -3989,16 +4256,26 @@ pub def ui_thermal_color(t: f64) -> UiColor {
     return ui_thermal_color_for(obsidian_theme(), t)
 }
 
+/// Resolve a button or other widget's accessible name, including progress feedback.
+pub def ui_accessible_label(node: &UiNode) -> str effect alloc {
+    val label = if len(node.text) > 0 {
+        node.text
+    } else if len(node.placeholder) > 0 {
+        node.placeholder
+    } else if len(node.tooltip) > 0 {
+        node.tooltip
+    } else {
+        node.key
+    }
+    return if node.busy { concat(label, " (busy)") } else { label }
+}
+
 def emit_node_a11y_with_state(
     buf: DrawBuffer,
     state: UiState,
     node: UiNode,
 ) -> DrawBuffer effect ffi, alloc {
-    val lbl = if len(node.text) > 0 {
-        node.text
-    } else {
-        if len(node.placeholder) > 0 { node.placeholder } else { node.key }
-    }
+    val lbl = ui_accessible_label(node)
     if len(lbl) == 0 && !is_interactive_node(node) {
         return buf
     }
@@ -4024,11 +4301,7 @@ def emit_node_a11y_with_state(
 }
 
 def emit_node_a11y(buf: DrawBuffer, node: UiNode) -> DrawBuffer effect ffi, alloc {
-    val lbl = if len(node.text) > 0 {
-        node.text
-    } else {
-        if len(node.placeholder) > 0 { node.placeholder } else { node.key }
-    }
+    val lbl = ui_accessible_label(node)
     if len(lbl) == 0 && !is_interactive_node(node) {
         return buf
     }
@@ -4145,12 +4418,103 @@ def paint_badge(theme: UiTheme, node: UiNode, buf: DrawBuffer) -> DrawBuffer eff
     return emit_node_a11y(b, node)
 }
 
-def paint_button(
-    theme: UiTheme,
+/// Measured content boxes shared by native painting and SVG export. A zero width hides that part.
+pub copy record UiButtonLayout {
+    glyph: UiRect = UiRect {},
+    label: UiRect = UiRect {},
+    /// Where the label sits in its box: against the icon for leading and
+    /// trailing icons, centred for text-only buttons. The label box comes
+    /// from an estimated text width, so centring a label next to an icon
+    /// would move it away from the icon by a different amount per label.
+    label_align: UiAlign = UiAlign.Center,
+}
+
+/// Fit button content to its arranged bounds, collapsing to the glyph when space runs out.
+pub def ui_button_layout(node: &UiNode) -> UiButtonLayout {
+    val r = node.layout
+    val fs = if node.style.font_size > 0.0 { node.style.font_size } else { 14.0 }
+    val has_icon = node.button_content != UiButtonContent.Text
+    val size = if has_icon || node.busy {
+        fmax(0.0, fmin(fs + 4.0, fmin(r.h, r.w) - 4.0))
+    } else {
+        0.0
+    }
+    val gap = if has_icon { node.style.gap } else { 0.0 }
+    val inset = if node.style.pad_x >= 0.0 { node.style.pad_x } else { 12.0 }
+    val pad = fmin(inset, r.w * 0.2)
+    val available = r.w - size - gap - 2.0 * pad
+    val hide = node.button_content == UiButtonContent.IconOnly
+        || (node.busy && !has_icon)
+        || available < fs
+    val trailing = node.button_content == UiButtonContent.Trailing
+    val gx = if hide {
+        (r.w - size) * 0.5
+    } else if trailing {
+        r.w - pad - size
+    } else {
+        pad
+    }
+    val tx = if trailing { pad } else { pad + size + gap }
+    return UiButtonLayout {
+        glyph: UiRect { x: r.x + gx, y: r.y + (r.h - size) * 0.5, w: size, h: size },
+        label: UiRect {
+            x: r.x + tx,
+            y: r.y + fmax(0.0, (r.h - fs * 1.35) * 0.5),
+            w: if hide { 0.0 } else { available },
+            h: r.h,
+        },
+        label_align: when node.button_content {
+            UiButtonContent.Leading => UiAlign.Start,
+            UiButtonContent.Trailing => UiAlign.End,
+            _ => UiAlign.Center,
+        },
+    }
+}
+
+def paint_button_content(
     node: UiNode,
     state: UiState,
     buf: DrawBuffer,
+    fg: UiColor,
 ) -> DrawBuffer effect ffi, alloc {
+    val boxes = ui_button_layout(node)
+    val r = boxes.glyph
+    var b = buf
+    if r.w > 0.0 {
+        if node.busy {
+            val cx = r.x + r.w * 0.5
+            val cy = r.y + r.h * 0.5
+            b = draw_cmd_arc(
+                b,
+                cx,
+                cy,
+                r.w * 0.4,
+                ui_state_clock(state).now * 4.8,
+                4.3,
+                fg,
+                2.0,
+                true,
+            )
+        } else {
+            b = draw_icon(b, node.icon, r, fg)
+        }
+    }
+    if boxes.label.w > 0.0 {
+        val fs = if node.style.font_size > 0.0 { node.style.font_size } else { 14.0 }
+        b = draw_cmd_text(
+            b,
+            boxes.label,
+            node.text,
+            UiStyle { fg: fg, font_size: fs, bold: true, align: boxes.label_align, ellipsis: true },
+        )
+    }
+    return emit_node_a11y_with_state(b, state, node)
+}
+
+def button_fill(theme: UiTheme, node: UiNode, state: UiState, fg: UiColor) -> UiColor effect alloc {
+    if node.disabled {
+        return mix_color(theme.surface, theme.panel, 0.5)
+    }
     val accent = tone_color(theme, node.tone)
     val clear = UiColor { r: 0, g: 0, b: 0, a: 0 }
     var fill = if node.style.bg.a > 0 {
@@ -4163,40 +4527,42 @@ def paint_button(
             UiButtonVariant.Ghost => clear,
         }
     }
-    var txt_fg = when node.style.variant {
-        UiButtonVariant.Solid => theme.fg,
-        UiButtonVariant.Soft => accent,
-        UiButtonVariant.Outline => accent,
-        UiButtonVariant.Ghost => if node.style.fg.a > 0 { node.style.fg } else { theme.fg },
-    }
-    val is_hov = !node.disabled && len(node.key) > 0 && state.hovered_key == node.key
-    val is_act = !node.disabled && len(node.key) > 0 && state.active_key == node.key
-    val is_foc = !node.disabled && len(node.key) > 0 && state.focused_key == node.key
-    val hov = if node.disabled {
-        0.0
-    } else {
-        fmax(ui_state_hover_progress(state, node.key), if is_hov { 1.0 } else { 0.0 })
-    }
-    val act = if node.disabled {
-        0.0
-    } else {
-        fmax(ui_state_press_progress(state, node.key), if is_act { 1.0 } else { 0.0 })
-    }
+    val is_hov = len(node.key) > 0 && state.hovered_key == node.key
+    val is_act = len(node.key) > 0 && state.active_key == node.key
+    val hov = fmax(ui_state_hover_progress(state, node.key), if is_hov { 1.0 } else { 0.0 })
+    val act = fmax(ui_state_press_progress(state, node.key), if is_act { 1.0 } else { 0.0 })
     if hov > 0.0 {
         val base_h = if fill.a > 0 { fill } else { theme.panel }
         fill = mix_color(base_h, theme.fg, 0.10 * hov)
     }
     if act > 0.0 {
         val base_a = if fill.a > 0 { fill } else { theme.panel }
-        fill = mix_color(base_a, accent, 0.28 * act)
+        val target = if node.style.variant == UiButtonVariant.Solid && node.style.bg.a > 0 {
+            fg
+        } else {
+            accent
+        }
+        fill = mix_color(base_a, target, 0.28 * act)
     }
     if ui_state_is_selected(state, node.key) {
         fill = mix_color(if fill.a > 0 { fill } else { theme.panel }, theme.cyan, 0.22)
     }
-    if node.disabled {
-        fill = mix_color(theme.surface, theme.panel, 0.5)
-        txt_fg = theme.fg_muted
+    return fill
+}
+
+/// Resolve button colors and focus outline for native and exported renderers.
+pub def ui_button_style(theme: UiTheme, node: &UiNode, state: &UiState) -> UiStyle effect alloc {
+    val accent = tone_color(theme, node.tone)
+    val clear = rgba(0, 0, 0, 0)
+    val is_hov = len(node.key) > 0 && state.hovered_key == node.key
+    val is_foc = !node.disabled && len(node.key) > 0 && state.focused_key == node.key
+    val normal = when node.style.variant {
+        UiButtonVariant.Solid => if node.style.bg.a > 0 { node.style.fg } else { theme.fg },
+        UiButtonVariant.Soft => accent,
+        UiButtonVariant.Outline => accent,
+        UiButtonVariant.Ghost => if node.style.fg.a > 0 { node.style.fg } else { theme.fg },
     }
+    val fg = if node.disabled { theme.fg_muted } else { normal }
     val default_br = when node.style.variant {
         UiButtonVariant.Ghost => if is_hov { theme.border } else { clear },
         UiButtonVariant.Soft => with_alpha(accent, 90),
@@ -4218,26 +4584,18 @@ def paint_button(
     } else {
         0.0
     }
-    var b = draw_cmd_round_rect(
-        buf,
-        node.layout,
-        node.style.radius,
-        UiStyle { bg: fill, border: br, border_width: bw },
-    )
-    val fs = if node.style.font_size > 0.0 { node.style.font_size } else { 14.0 }
-    val txt_r = UiRect {
-        x: node.layout.x + 12.0,
-        y: node.layout.y + fmax(4.0, (node.layout.h - fs * 1.35) * 0.5),
-        w: fmax(0.0, node.layout.w - 24.0),
-        h: node.layout.h,
-    }
-    b = draw_cmd_text(
-        b,
-        txt_r,
-        node.text,
-        UiStyle { fg: txt_fg, font_size: fs, bold: true, align: UiAlign.Center, ellipsis: true },
-    )
-    return emit_node_a11y_with_state(b, state, node)
+    return UiStyle { bg: button_fill(theme, node, state, fg), fg: fg, border: br, border_width: bw }
+}
+
+def paint_button(
+    theme: UiTheme,
+    node: UiNode,
+    state: UiState,
+    buf: DrawBuffer,
+) -> DrawBuffer effect ffi, alloc {
+    val style = ui_button_style(theme, node, state)
+    val b = draw_cmd_round_rect(buf, node.layout, node.style.radius, style)
+    return paint_button_content(node, state, b, style.fg)
 }
 
 def paint_text_input(
@@ -4273,7 +4631,8 @@ def paint_text_input(
     } else {
         node.text
     }
-    val is_multi = state.interaction.multiline || node.kind == WidgetKind.TextArea
+    val is_multi = node.kind == WidgetKind.TextArea
+        || (state.interaction.multiline && state.last_text_key == node.key)
     val has_text = len(active_txt) > 0
     val fg = if node.disabled {
         theme.fg_muted
@@ -4320,6 +4679,14 @@ def paint_text_input(
     }
     b = draw_cmd_pop_clip(b)
     return emit_node_a11y_with_state(b, state, node)
+}
+
+/// A stepper's value: a whole number when its step and value are whole
+/// (`4`, not `4.0`), otherwise one decimal like a slider.
+def fmt_stepper_value(v: f64, step: f64) -> str effect alloc {
+    val whole_step = step == to_f64(step to i64)
+    val whole_val = v > -1.0e15 && v < 1.0e15 && v == to_f64(v to i64)
+    return if whole_step && whole_val { to_str(v to i64) } else { fmt_slider_f1(v) }
 }
 
 def fmt_slider_f1(v: f64) -> str effect alloc {
@@ -4501,13 +4868,71 @@ def normalize_series_points(
     }
     val yspan = if ymax - ymin < 0.0001 { 1.0 } else { ymax - ymin }
     val denom = if n > 1 { to_f64(n - 1) } else { 1.0 }
+    // Place points by `xs` when it gives one value per point; otherwise
+    // (no xs, a different length, or every x equal) space them evenly.
+    var use_xs = list_len(series.xs) == n && n > 1
+    var xmin = 0.0
+    var xmax = 0.0
+    if use_xs {
+        xmin = list_get(series.xs, 0)
+        xmax = xmin
+        for i in 1..n {
+            val x = list_get(series.xs, i)
+            xmin = fmin(xmin, x)
+            xmax = fmax(xmax, x)
+        }
+        use_xs = xmax - xmin > 0.0
+    }
     for i in 0..n {
-        val tx = to_f64(i) / denom
+        val tx = if use_xs { (list_get(series.xs, i) - xmin) / (xmax - xmin) } else { to_f64(i) / denom }
         val ty = (list_get(series.ys, i) - ymin) / yspan
         list_push(pxs, plot_r.x + tx * plot_r.w)
         list_push(pys, plot_r.y + plot_r.h - ty * plot_r.h)
     }
     return (pxs, pys)
+}
+
+/// Label the top and bottom of a line chart's value range, so a change that
+/// fills the plot is not read as a fall to zero.
+def paint_chart_y_range(
+    theme: UiTheme,
+    series: ChartSeries,
+    plot_r: UiRect,
+    buf: DrawBuffer,
+) -> DrawBuffer effect ffi, alloc {
+    var ymin = list_get(series.ys, 0)
+    var ymax = ymin
+    for i in 1..list_len(series.ys) {
+        val v = list_get(series.ys, i)
+        ymin = fmin(ymin, v)
+        ymax = fmax(ymax, v)
+    }
+    val st = UiStyle { fg: theme.fg_muted, font_size: 10.0 }
+    var b = buf
+    if ymax - ymin >= 0.0001 {
+        b = draw_cmd_text(b, UiRect { x: plot_r.x + 4.0, y: plot_r.y + 1.0, w: 80.0, h: 13.0 }, fmt_axis_value(ymax), st)
+    }
+    return draw_cmd_text(b, UiRect { x: plot_r.x + 4.0, y: plot_r.y + plot_r.h - 14.0, w: 80.0, h: 13.0 }, fmt_axis_value(ymin), st)
+}
+
+/// A chart axis value: whole numbers as integers, others to a precision that
+/// suits their size.
+def fmt_axis_value(v: f64) -> str effect alloc {
+    if v > -1.0e15 && v < 1.0e15 && v == to_f64(v to i64) {
+        return to_str(v to i64)
+    }
+    val sign = if v < 0.0 { "-" } else { "" }
+    val av = if v < 0.0 { 0.0 - v } else { v }
+    if av >= 100.0 {
+        return sign + to_str((av + 0.5) to i64)
+    }
+    if av >= 1.0 {
+        return sign + fmt_slider_f1(av)
+    }
+    val scaled = (av * 1000.0 + 0.5) to i64
+    val frac = to_str(scaled)
+    val pad = if scaled < 10 { "00" } else if scaled < 100 { "0" } else { "" }
+    return if scaled >= 1000 { sign + "1.000" } else { sign + "0." + pad + frac }
 }
 
 def paint_chart(
@@ -4561,6 +4986,9 @@ def paint_chart(
     b = draw_cmd_push_clip(b, plot_r)
     b = draw_cmd_polyline(b, pts.0, pts.1, accent, fill_c)
     b = draw_cmd_pop_clip(b)
+    if !is_spark && list_len(series.ys) > 0 {
+        b = paint_chart_y_range(theme, series, plot_r, b)
+    }
     return emit_node_a11y(b, node)
 }
 
@@ -4612,7 +5040,7 @@ def radar_blip_xy(layout: UiRect, max_r: f64, blip: RadarBlip) -> UiSize {
 }
 
 /// Find the index of the closest radar blip within 18 logical pixels of `(px, py)`.
-pub def ui_radar_pick_blip(tree: UiTree, key: str, px: f64, py: f64) -> option<i64> effect alloc {
+pub def ui_radar_pick_blip(tree: &UiTree, key: &str, px: f64, py: f64) -> option<i64> effect alloc {
     val idx = when ui_find_node_key(tree, key) {
         some(i) => i,
         none => {
@@ -4864,10 +5292,26 @@ def paint_split_pane(
     val iw = fmax(0.0, node.layout.w - style_pad_x(node.style) * 2.0)
     val ih = fmax(0.0, node.layout.h - style_pad_y(node.style) * 2.0)
     val ratio = tree_split_ratio(tree, node)
-    val div = split_divider_rect(UiRect { x: ix, y: iy, w: iw, h: ih }, ratio)
+    val div = pane_divider(UiRect { x: ix, y: iy, w: iw, h: ih }, ratio, node.vertical)
     val active = len(node.key) > 0
         && (state.hovered_key == node.key || state.dragging_key == node.key)
     val line_col = if active { tree.theme.cyan } else { tree.theme.border }
+    if node.vertical {
+        val ly = div.y + div.h * 0.5
+        b = draw_cmd_line(
+            b,
+            UiRect { x: div.x, y: ly, w: div.x + div.w, h: ly },
+            line_col,
+            1.0,
+            false,
+        )
+        return draw_cmd_round_rect(
+            b,
+            UiRect { x: div.x + div.w * 0.5 - 16.0, y: ly - 2.0, w: 32.0, h: 4.0 },
+            2.0,
+            UiStyle { bg: line_col },
+        )
+    }
     val lx = div.x + div.w * 0.5
     b = draw_cmd_line(
         b,
@@ -4888,30 +5332,27 @@ def paint_split_pane(
 def paint_divider(theme: UiTheme, node: UiNode, buf: DrawBuffer) -> DrawBuffer effect ffi, alloc {
     val cy = node.layout.y + node.layout.h * 0.5
     val col = if node.style.border.a > 0 { node.style.border } else { theme.border }
-    var b = draw_cmd_line(
-        buf,
-        UiRect { x: node.layout.x, y: cy, w: node.layout.x + node.layout.w, h: cy },
-        col,
-        1.0,
-        false,
-    )
-    if len(node.text) > 0 {
-        val tw = fmin(node.layout.w * 0.6, to_f64(len(node.text)) * 7.5 + 16.0)
-        val pill = UiRect {
-            x: node.layout.x + (node.layout.w - tw) * 0.5,
-            y: cy - 9.0,
-            w: tw,
-            h: 18.0,
-        }
-        b = draw_cmd_round_rect(b, pill, 4.0, UiStyle { bg: theme.bg })
-        b = draw_cmd_text(
-            b,
-            pill,
-            node.text,
-            UiStyle { fg: theme.fg_muted, font_size: 11.0, align: UiAlign.Center },
-        )
+    val x_end = node.layout.x + node.layout.w
+    if len(node.text) == 0 {
+        return draw_cmd_line(buf, UiRect { x: node.layout.x, y: cy, w: x_end, h: cy }, col, 1.0, false)
     }
-    return b
+    // A labelled rule breaks around its label instead of painting a box behind
+    // it, so it reads the same on any surface (window, card or panel).
+    val tw = fmin(node.layout.w * 0.6, to_f64(len(node.text)) * 7.5 + 16.0)
+    val pill = UiRect {
+        x: node.layout.x + (node.layout.w - tw) * 0.5,
+        y: cy - 9.0,
+        w: tw,
+        h: 18.0,
+    }
+    var b = draw_cmd_line(buf, UiRect { x: node.layout.x, y: cy, w: pill.x, h: cy }, col, 1.0, false)
+    b = draw_cmd_line(b, UiRect { x: pill.x + pill.w, y: cy, w: x_end, h: cy }, col, 1.0, false)
+    return draw_cmd_text(
+        b,
+        pill,
+        node.text,
+        UiStyle { fg: theme.fg_muted, font_size: 11.0, align: UiAlign.Center },
+    )
 }
 
 def paint_icon_widget(
@@ -5282,7 +5723,7 @@ def paint_stepper(
         UiRect { x: div2 + (btn_w - 14.0) * 0.5, y: iy, w: 14.0, h: 14.0 },
         theme.fg,
     )
-    val val_txt = if len(node.text) > 0 { node.text } else { fmt_slider_f1(node.value) }
+    val val_txt = if len(node.text) > 0 { node.text } else { fmt_stepper_value(node.value, node.step) }
     b = draw_cmd_text(
         b,
         UiRect {
@@ -5886,6 +6327,58 @@ def paint_menu_trigger(
     return emit_node_a11y_with_state(b, state, node)
 }
 
+/// Locate the aligned text block inside the label, in viewport coordinates.
+pub def ui_text_bounds(node: &UiNode, content: &UiTextLayout) -> UiRect {
+    val r = node.layout
+    val px = style_pad_x(node.style)
+    val x = align_pos(r.x + px, r.w - 2.0 * px, content.size.w, node.style.align)
+    return UiRect {
+        x: x,
+        y: r.y + style_pad_y(node.style),
+        w: content.size.w,
+        h: content.size.h,
+    }
+}
+
+def paint_label(tree: UiTree, node: UiNode, buf: DrawBuffer) -> DrawBuffer effect ffi, alloc {
+    if node.data_idx < 0 || node.data_idx >= list_len(tree.text_layouts) {
+        return emit_node_a11y(draw_cmd_text(buf, node.layout, node.text, node.style), node)
+    }
+    val content = list_get(tree.text_layouts, node.data_idx)
+    val pos = ui_text_bounds(node, content)
+    var b = buf
+    for i in 0..list_len(content.runs) {
+        val run = list_get(content.runs, i)
+        val r = run.rect
+        val x = pos.x + r.x
+        val y = pos.y + r.y
+        if len(run.text) == 0 {
+            b = draw_cmd_round_rect(
+                b,
+                UiRect { x: x, y: y, w: r.w, h: r.h },
+                0.0,
+                UiStyle { bg: node.style.fg },
+            )
+        } else {
+            // Disable host word wrapping. The typesetter has already placed this run.
+            b = draw_cmd_text(
+                b,
+                UiRect { x: x, y: y, w: 0.0, h: r.h },
+                run.text,
+                UiStyle {
+                    fg: node.style.fg,
+                    font_size: run.font_size,
+                    line_height: r.h,
+                    bold: run.bold,
+                    italic: run.italic,
+                    monospace: run.monospace,
+                },
+            )
+        }
+    }
+    return emit_node_a11y(b, node)
+}
+
 def paint_node(
     tree: UiTree,
     node: UiNode,
@@ -5902,14 +6395,17 @@ def paint_node(
         WidgetKind.Grid => paint_card_or_box(theme, node, buf),
         WidgetKind.SplitPane => paint_split_pane(tree, node, state, buf),
         WidgetKind.Spacer => buf,
-        WidgetKind.Label => emit_node_a11y(
-            draw_cmd_text(buf, node.layout, node.text, node.style),
-            node,
-        ),
+        WidgetKind.Label => paint_label(tree, node, buf),
         WidgetKind.Badge => paint_badge(theme, node, buf),
         WidgetKind.Button => paint_button(theme, node, state, buf),
         WidgetKind.TextInput => paint_text_input(theme, node, state, buf),
-        WidgetKind.TextArea => paint_text_input(theme, node, state, buf),
+        WidgetKind.TextArea => if node.data_idx >= 0 && node.data_idx < list_len(tree.documents) {
+            val doc = list_get(tree.documents, node.data_idx)
+            val b = ui_paint_document(doc, theme, node.layout, state.focused_key == node.key, buf)
+            emit_node_a11y_with_state(b, state, node)
+        } else {
+            paint_text_input(theme, node, state, buf)
+        },
         WidgetKind.Checkbox => paint_checkbox(theme, node, state, buf),
         WidgetKind.Toggle => paint_toggle(theme, node, state, buf),
         WidgetKind.Slider => paint_slider(theme, node, state, buf),
@@ -6276,7 +6772,7 @@ def paint_tooltip_and_toasts(
 }
 
 /// Encode the entire laid-out `tree` into `buf` using iterative traversal, shadows, opacity layers, scrollbars, and overlays.
-pub def ui_paint(tree: UiTree, state: UiState, buf: DrawBuffer) -> DrawBuffer effect ffi, alloc {
+pub def ui_paint(tree: &UiTree, state: &UiState, buf: DrawBuffer) -> DrawBuffer effect ffi, alloc {
     var b = draw_buf_begin(buf, tree.theme.bg)
     val overlays: list<i64> = list()
     if tree.root >= 0 && tree.root < list_len(tree.nodes) {

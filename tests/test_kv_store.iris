@@ -1,0 +1,59 @@
+// The store of std.kv that adds every change to its file: any text as key and
+// value, a file cut anywhere, damage, and a file that stays small.
+bring std.kv
+bring std.fs
+def must[T](r: result<T, str>) -> T { when r { ok(v) => v, err(e) => panic(e) } }
+def main() -> i64 {
+    // Two test programs may run this file at the same time.
+    val p = f"test_kv_store_{pid()}.log"
+    val q = f"test_kv_store_{pid()}.cut"
+    remove_file(p)
+    var s = must(kv_open(p))
+    must(kv_put(&mut s, "plain", "one"))
+    must(kv_put(&mut s, "a=b\\e\nline", "x=y\\n\nsecond\\"))
+    must(kv_put(&mut s, "", ""))
+    must(kv_put(&mut s, "ключ", "значение 🎉\r"))
+    must(kv_put(&mut s, "plain", "two"))
+    assert(must(kv_remove(&mut s, "")) && !must(kv_remove(&mut s, "")))
+    must(kv_put(&mut s, "x=\\e", "gone"))
+    assert(must(kv_remove(&mut s, "x=\\e")))
+    val again = must(kv_open(p))
+    assert(kv_count(again) == 3 && kv_lookup(again, "plain") == some("two"))
+    assert(kv_lookup(again, "a=b\\e\nline") == some("x=y\\n\nsecond\\"))
+    assert(kv_lookup(again, "ключ") == some("значение 🎉\r") && !is_some(kv_lookup(again, "none")))
+    // A program that stops while it writes leaves a part of the last line: what
+    // was complete before it is there.
+    val whole = must(read_text(p))
+    var changes = 0
+    for n in 0..len(whole) + 1 {
+        if n % 3 == 0 || n + 12 > len(whole) {
+            write_text(q, slice(whole, 0, n))
+            val c = must(kv_open(q))
+            assert(c.lines >= changes)
+            changes = c.lines
+        }
+    }
+    assert(changes == 8)
+    write_text(q, slice(whole, 0, len(whole) - 5))
+    var c = must(kv_open(q))
+    must(kv_put(&mut c, "after", "cut"))
+    assert(kv_lookup(must(kv_open(q)), "after") == some("cut"))
+    // Damage in the middle is an error, not another value.
+    write_text(q, whole.replace("two", "tvo"))
+    assert(is_err(kv_open(q)))
+    val (left, lost) = must(kv_salvage(q))
+    assert(lost == 1 && kv_lookup(left, "plain") == some("one"))
+    write_text(q, "name=value\nother=1")
+    assert(is_err(kv_open(q)))
+    assert(is_err(kv_put(&mut must(kv_open("no_folder/x.log")), "a", "b")))
+    // Many changes to few keys.
+    for i in 0..1100 { must(kv_put(&mut s, "k" + to_str(i % 5), to_str(i))) }
+    assert(s.lines < 1050, to_str(s.lines))
+    assert(kv_lookup(must(kv_open(p)), "k4") == some("1099"))
+    must(kv_compact(&mut s))
+    assert(s.lines == kv_count(s) && len(kv_all_keys(must(kv_open(p)))) == kv_count(s))
+    remove_file(p)
+    remove_file(q)
+    println("the store kept everything")
+    0
+}

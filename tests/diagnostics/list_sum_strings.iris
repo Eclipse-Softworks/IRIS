@@ -1,0 +1,10 @@
+// expect: E0110 at 8:26
+// message: `list_sum` cannot add `str` values
+
+def main() -> i64 {
+    val names: list<str> = list()
+    list_push(names, "a")
+    list_push(names, "b")
+    val total = list_sum(names)
+    return 0
+}

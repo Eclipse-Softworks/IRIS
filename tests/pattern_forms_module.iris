@@ -1,0 +1,16 @@
+// Brought by test_pattern_forms.iris: a choice, a constant and a record whose
+// patterns are written with the module's name, and a function that matches on
+// them from inside the module.
+pub choice Level { Low, High(i64) }
+
+pub record Reading { level: Level, value: i64 }
+
+pub const LIMIT: i64 = 40
+
+pub def describe(reading: Reading) -> str {
+    return when reading {
+        Reading { level: Low, value: LIMIT } => "low at the limit",
+        Reading { level: Low, value } => "low " + to_str(value),
+        Reading { level: High(n), value: _ } => "high " + to_str(n),
+    }
+}

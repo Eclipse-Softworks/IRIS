@@ -53,11 +53,21 @@ type StructLitBody = (
     Option<Box<AstExpr>>,
     Span,
 );
+use crate::parser::hints::END_OF_STATEMENT;
 use crate::parser::lexer::{Span, Spanned, Token};
+
+#[path = "patterns.rs"]
+mod patterns;
+pub(crate) use patterns::names_a_value;
 
 /// Maximum recursion depth allowed during parsing (expressions, blocks, types, patterns).
 /// Prevents stack overflow crashes when parsing deeply nested code (e.g. during fuzzing).
 const MAX_PARSER_DEPTH: usize = 32;
+
+/// The local a call of a call's result is bound to: `f(1)(2)` is
+/// `{ val __callee_N = f(1); __callee_N(2) }` (see `parse_postfix_call`).
+/// Diagnostics about such a callee describe the value, not this name.
+pub(crate) const POSTFIX_CALLEE_PREFIX: &str = "__callee_";
 
 /// Words that introduce one construct each and are ordinary names everywhere
 /// else: `record Name {` and `model Name {` at item level, `loop {`,
@@ -176,9 +186,14 @@ pub struct Parser<'t> {
     depth: usize,
     /// Nesting depth of `(...)` / `[...]` expression groups (reset inside `{ ... }` blocks).
     expr_group_depth: usize,
+    /// Where the expression starts that a block comes after, as the condition
+    /// of an `if`, while that is parsed.
+    head: Option<usize>,
     /// Next stable scope id for a parsed `{ ... }` block. `0` is reserved for
     /// compiler-synthesized blocks that have no source-level scope.
     next_block_scope_id: u32,
+    /// Patterns written inside payload patterns.
+    nested: super::nested_patterns::NestedPatterns,
 }
 
 fn skip_balanced_tokens(
@@ -296,6 +311,42 @@ pub(crate) fn stops_before_line_start_op(
     matches!(op, Token::Star) && looks_like_deref_assign_at(tokens, pos)
 }
 
+/// Whether the `{ }` at `pos` is the block that the expression from `head` on
+/// stands in front of, as in `if done { }`, and not a record with its default
+/// values. After such a record comes the block, or more of the expression.
+pub(crate) fn is_empty_block(tokens: &[Spanned<Token>], head: Option<usize>, pos: usize) -> bool {
+    let Some(before) = head.and_then(|head| tokens.get(head..pos)) else {
+        return false;
+    };
+    let depth: i32 = before
+        .iter()
+        .map(|t| match t.node {
+            Token::LParen | Token::LBracket | Token::LBrace => 1,
+            Token::RParen | Token::RBracket | Token::RBrace => -1,
+            _ => 0,
+        })
+        .sum();
+    let goes_on = tokens.get(pos + 2).is_some_and(|t| {
+        !t.newline_before
+            && matches!(
+                t.node,
+                Token::LBrace
+                    | Token::Dot
+                    | Token::Question
+                    | Token::EqEq
+                    | Token::NotEq
+                    | Token::LtGt
+                    | Token::AmpAmp
+                    | Token::PipePipe
+                    | Token::Plus
+                    | Token::Minus
+                    | Token::Star
+                    | Token::Slash
+            )
+    });
+    depth == 0 && !goes_on
+}
+
 impl<'t> Parser<'t> {
     pub fn new(tokens: &'t [Spanned<Token>]) -> Self {
         Self {
@@ -306,7 +357,9 @@ impl<'t> Parser<'t> {
             max_errors: 50,
             depth: 0,
             expr_group_depth: 0,
+            head: None,
             next_block_scope_id: 1,
+            nested: Default::default(),
         }
     }
 
@@ -450,6 +503,27 @@ impl<'t> Parser<'t> {
         }
     }
 
+    /// `static_assert(..)` as an item of its own.
+    fn starts_static_assert(&self) -> bool {
+        matches!(self.peek_tok(), Token::Ident(s) if s == "static_assert" || s == "const_assert")
+            && matches!(self.peek_next_tok(), Token::LParen)
+    }
+
+    /// It becomes a function that nothing calls: an assertion in one is
+    /// checked all the same.
+    fn parse_static_assert(&mut self) -> Result<AstFunction, ParseError> {
+        let at = self.current_span().start.0;
+        let call = self.parse_expr()?;
+        if matches!(self.peek_tok(), Token::Semi) {
+            self.advance();
+        }
+        Ok(AstFunction::giving(
+            format!("__static_assert_at_{at}"),
+            AstType::Named("unit".to_owned(), Span::at(at)),
+            call,
+        ))
+    }
+
     fn starts_copy_record(&self) -> bool {
         matches!(self.peek_tok(), Token::Ident(s) if s == "copy")
             && matches!(self.peek_next_tok(), Token::Record)
@@ -563,6 +637,9 @@ impl<'t> Parser<'t> {
         }
     }
 
+    /// A name bound by a payload pattern such as `some(x)` or `Op.Bin(k, a, b)`,
+    /// or the name given to a pattern written there (`some((a, b))`,
+    /// `Op.Bin(Kind.Add, a, _)`).
     fn expect_ident_or_keyword(&mut self) -> Result<Ident, ParseError> {
         let span = self.current_span();
         let name = match self.peek_tok() {
@@ -754,6 +831,13 @@ impl<'t> Parser<'t> {
                         self.record_error(e);
                     }
                 },
+                Token::Ident(_) if self.starts_static_assert() => {
+                    pending_doc.take();
+                    match self.parse_static_assert() {
+                        Ok(f) => functions.push(f),
+                        Err(e) => self.record_error(e),
+                    }
+                }
                 Token::Def | Token::Async | Token::At => match self.parse_fn() {
                     Ok(mut f) => {
                         f.doc_comment = pending_doc.take();
@@ -1164,7 +1248,11 @@ impl<'t> Parser<'t> {
             }
         }
         AstModule {
+            source_lines: None,
+            is_trial: false,
             private_items: std::collections::HashSet::new(),
+            private_uses: Vec::new(),
+            module_brings: std::collections::HashMap::new(),
             enums,
             structs,
             functions,
@@ -1287,6 +1375,13 @@ impl<'t> Parser<'t> {
                         self.record_error(e);
                     }
                 },
+                Token::Ident(_) if self.starts_static_assert() => {
+                    pending_doc.take();
+                    match self.parse_static_assert() {
+                        Ok(f) => functions.push(f),
+                        Err(e) => self.record_error(e),
+                    }
+                }
                 Token::Def | Token::Async | Token::At => match self.parse_fn() {
                     Ok(mut f) => {
                         f.is_pub = is_pub;
@@ -1751,6 +1846,11 @@ impl<'t> Parser<'t> {
         let mut assoc_types = Vec::new();
         let mut methods = Vec::new();
         while !matches!(self.peek_tok(), Token::RBrace | Token::Eof) {
+            // Doc comments on trait methods are allowed and not kept.
+            if matches!(self.peek_tok(), Token::DocComment(_)) {
+                self.advance();
+                continue;
+            }
             if matches!(self.peek_tok(), Token::Type) {
                 self.advance(); // consume 'type'
                 let aname = self.expect_ident()?;
@@ -1926,8 +2026,22 @@ impl<'t> Parser<'t> {
         self.expect(&Token::LBrace)?;
         let mut assoc_type_bindings = Vec::new();
         let mut methods = Vec::new();
+        let mut pending_doc: Option<String> = None;
         while !matches!(self.peek_tok(), Token::RBrace | Token::Eof) {
+            // `/// ...` before a method documents it, as at the top level.
+            if let Token::DocComment(text) = self.peek_tok().clone() {
+                self.advance();
+                match &mut pending_doc {
+                    Some(existing) => {
+                        existing.push('\n');
+                        existing.push_str(&text);
+                    }
+                    None => pending_doc = Some(text),
+                }
+                continue;
+            }
             if matches!(self.peek_tok(), Token::Type) {
+                pending_doc = None;
                 self.advance(); // consume 'type'
                 let aname = self.expect_ident()?.name;
                 self.expect(&Token::Eq)?;
@@ -1935,7 +2049,11 @@ impl<'t> Parser<'t> {
                 assoc_type_bindings.push((aname, ty));
                 continue;
             }
-            methods.push(self.parse_fn()?);
+            let mut method = self.parse_fn()?;
+            if let Some(doc) = pending_doc.take() {
+                method.doc_comment = Some(doc);
+            }
+            methods.push(method);
         }
         let end = self.expect(&Token::RBrace)?;
         Ok(AstImplDef {
@@ -1956,16 +2074,51 @@ impl<'t> Parser<'t> {
         let start = self.current_span();
         self.expect(&Token::Type)?;
         let name = self.expect_ident()?.name;
+        let params = match self.peek_tok() {
+            Token::LBracket => self.parse_alias_params()?,
+            _ => Vec::new(),
+        };
         self.expect(&Token::Eq)?;
         let ty = self.parse_type()?;
         let end = start; // span is approximate — just use the keyword span
         Ok(AstTypeAlias {
             name,
+            params,
             ty,
             span: start.merge(end),
             is_pub: false,
             doc_comment: None,
         })
+    }
+
+    /// `[A, B]` of `type Either[A, B] = result<A, B>`: plain names.
+    fn parse_alias_params(&mut self) -> Result<Vec<String>, ParseError> {
+        self.expect(&Token::LBracket)?;
+        let mut params = Vec::new();
+        while !matches!(self.peek_tok(), Token::RBracket) {
+            let param = self.expect_ident()?;
+            if params.contains(&param.name) {
+                return Err(ParseError::rich(
+                    "E0106",
+                    crate::diagnostics::Diagnostic::error(format!(
+                        "`{}` is already a parameter of this alias",
+                        param.name
+                    ))
+                    .with_primary_span(
+                        param.span.start.0,
+                        param.span.end.0,
+                        None,
+                    ),
+                ));
+            }
+            params.push(param.name);
+            if !matches!(self.peek_tok(), Token::Comma) {
+                break;
+            }
+            self.advance();
+        }
+        self.expect(&Token::RBracket)?;
+        Ok(params)
     }
 
     /// Parses `const NAME [: type] = expr`.
@@ -1992,13 +2145,24 @@ impl<'t> Parser<'t> {
         })
     }
 
+    fn skip_doc_comments(&mut self) {
+        while matches!(self.peek_tok(), Token::DocComment(_)) {
+            self.advance();
+        }
+    }
+
     fn parse_enum_def(&mut self) -> Result<AstEnumDef, ParseError> {
         let start = self.current_span();
         self.expect(&Token::Choice)?;
         let name = self.expect_ident()?;
         self.expect(&Token::LBrace)?;
         let mut variants = Vec::new();
-        while !matches!(self.peek_tok(), Token::RBrace | Token::Eof) {
+        loop {
+            // `///` above a variant documents it; variants keep no doc text.
+            self.skip_doc_comments();
+            if matches!(self.peek_tok(), Token::RBrace | Token::Eof) {
+                break;
+            }
             let v_start = self.current_span();
             let v_name = self.expect_ident()?;
             // Optionally parse payload types: `Variant(T1, T2, ...)`.
@@ -2066,7 +2230,12 @@ impl<'t> Parser<'t> {
         };
         self.expect(&Token::LBrace)?;
         let mut fields = Vec::new();
-        while !matches!(self.peek_tok(), Token::RBrace | Token::Eof) {
+        loop {
+            // `///` above a field documents it; fields keep no doc text.
+            self.skip_doc_comments();
+            if matches!(self.peek_tok(), Token::RBrace | Token::Eof) {
+                break;
+            }
             let field_name = self.expect_ident()?;
             self.expect(&Token::Colon)?;
             let ty = self.parse_type()?;
@@ -2582,8 +2751,14 @@ impl<'t> Parser<'t> {
     #[inline(never)]
     fn parse_dyn_type(&mut self, span: Span) -> Result<AstType, ParseError> {
         self.advance();
-        let trait_name = self.expect_ident()?.name;
-        let end = self.current_span();
+        let first = self.expect_ident()?;
+        let (trait_name, end) = if matches!(self.peek_tok(), Token::Dot) {
+            self.advance();
+            let item = self.expect_ident()?;
+            (format!("{}.{}", first.name, item.name), item.span)
+        } else {
+            (first.name, first.span)
+        };
         Ok(AstType::DynTrait {
             trait_name,
             span: span.merge(end),
@@ -2859,6 +3034,15 @@ impl<'t> Parser<'t> {
     // Blocks and statements
     // -----------------------------------------------------------------------
 
+    /// The body of a loop. It gives no value, whatever its last expression
+    /// is: `for i in 0..3 { if i > 0 { f(i) } else { g(i) } }`, where `f` and
+    /// `g` return different types.
+    fn parse_loop_body(&mut self) -> Result<AstBlock, ParseError> {
+        let mut body = self.parse_block()?;
+        body.stmts.extend(body.tail.take().map(AstStmt::Expr));
+        Ok(body)
+    }
+
     fn parse_block(&mut self) -> Result<AstBlock, ParseError> {
         if self.depth >= MAX_PARSER_DEPTH {
             return Err(ParseError::RecursionLimitExceeded {
@@ -2980,9 +3164,7 @@ impl<'t> Parser<'t> {
                 let start_span = self.advance().span;
                 let expr = self.parse_expr()?;
                 let end_span = expr.span();
-                if matches!(self.peek_tok(), Token::Semi) {
-                    self.advance();
-                }
+                self.end_statement()?;
                 stmts.push(AstStmt::Defer {
                     expr: Box::new(expr),
                     span: start_span.merge(end_span),
@@ -3013,9 +3195,7 @@ impl<'t> Parser<'t> {
                 let start = self.advance().span;
                 let expr = self.parse_expr()?;
                 let span = start.merge(expr.span());
-                if matches!(self.peek_tok(), Token::Semi) {
-                    self.advance();
-                }
+                self.end_statement()?;
                 stmts.push(AstStmt::Yield {
                     expr: Box::new(expr),
                     span,
@@ -3032,9 +3212,7 @@ impl<'t> Parser<'t> {
                 } else {
                     None
                 };
-                if matches!(self.peek_tok(), Token::Semi) {
-                    self.advance();
-                }
+                self.end_statement()?;
                 stmts.push(AstStmt::Break { label, span });
                 continue;
             }
@@ -3047,9 +3225,7 @@ impl<'t> Parser<'t> {
                 } else {
                     None
                 };
-                if matches!(self.peek_tok(), Token::Semi) {
-                    self.advance();
-                }
+                self.end_statement()?;
                 stmts.push(AstStmt::Continue { label, span });
                 continue;
             }
@@ -3064,9 +3240,7 @@ impl<'t> Parser<'t> {
                     Some(Box::new(self.parse_expr()?))
                 };
                 let end_span = value.as_ref().map_or(start_span, |v| v.span());
-                if matches!(self.peek_tok(), Token::Semi) {
-                    self.advance();
-                }
+                self.end_statement()?;
                 stmts.push(AstStmt::Return {
                     value,
                     span: start_span.merge(end_span),
@@ -3102,9 +3276,7 @@ impl<'t> Parser<'t> {
                 self.advance(); // consume '=' or '+=', etc.
                 let value = self.parse_expr()?;
                 let end_span = value.span();
-                if matches!(self.peek_tok(), Token::Semi) {
-                    self.advance();
-                }
+                self.end_statement()?;
                 stmts.push(AstStmt::Assign {
                     target: Box::new(expr),
                     op: assign_op,
@@ -3130,6 +3302,8 @@ impl<'t> Parser<'t> {
                 // A line break ends the statement, as `;` would: `push(xs, 1)`
                 // followed by `push(xs, 2)` on the next line is two statements.
                 stmts.push(AstStmt::Expr(Box::new(expr)));
+            } else if matches!(self.peek_tok(), Token::Amp) {
+                return Err(self.unfinished_statement());
             } else {
                 // No `;` → this is the tail expression.
                 tail = Some(Box::new(expr));
@@ -3146,10 +3320,41 @@ impl<'t> Parser<'t> {
         })
     }
 
+    /// Ends a statement: at a `;`, whose span this gives, at a line break or at
+    /// the end of the block.
+    ///
+    /// Anything else would start a second statement on the same line. Read as
+    /// one, `val b = a & 3` would set `b` to `a` and drop the rest.
+    pub(super) fn end_statement(&mut self) -> Result<Option<Span>, ParseError> {
+        if matches!(self.peek_tok(), Token::Semi) {
+            return Ok(Some(self.advance().span));
+        }
+        let at_end = matches!(
+            self.peek_tok(),
+            Token::RBrace | Token::Eof | Token::DocComment(_)
+        );
+        if at_end || self.at_line_start() {
+            return Ok(None);
+        }
+        Err(self.unfinished_statement())
+    }
+
+    fn unfinished_statement(&self) -> ParseError {
+        ParseError::UnexpectedToken {
+            expected: END_OF_STATEMENT.to_string(),
+            found: format!("{}", self.peek_tok()),
+            span: self.current_span(),
+        }
+    }
+
     fn parse_let_stmt(&mut self) -> Result<AstStmt, ParseError> {
         let start = self.current_span();
         let is_var = matches!(self.peek_tok(), Token::Var);
         self.advance(); // consume 'val', 'var', or 'let' (caller already checked)
+
+        if self.at_binding_pattern() {
+            return self.parse_binding_pattern(start, is_var);
+        }
 
         // Destructuring: val (a, b, ...) = expr
         if matches!(self.peek_tok(), Token::LParen) {
@@ -3168,220 +3373,13 @@ impl<'t> Parser<'t> {
             self.expect(&Token::RParen)?;
             self.expect(&Token::Eq)?;
             let init = self.parse_expr()?;
-            let end = if matches!(self.peek_tok(), Token::Semi) {
-                self.advance().span
-            } else {
-                init.span()
-            };
+            let end = self.end_statement()?.unwrap_or(init.span());
             return Ok(AstStmt::LetTuple {
                 names,
                 init: Box::new(init),
                 is_var,
                 span: start.merge(end),
             });
-        }
-
-        // Refutable pattern binding: let some(x) = expr, let none = expr,
-        // let ok(x) = expr, let err(e) = expr, let Enum.Variant(x) = expr.
-        // Note: `let _ = expr` is irrefutable and parses as a normal `AstStmt::Let`
-        // so it never synthesizes a unreachable `panic(...)` arm or spurious `throw` effect.
-        let is_refutable = match self.peek_tok() {
-            Token::Ident(ref name) if name == "_" => false,
-            Token::Ident(ref name) if name == "none" => !self
-                .tokens
-                .get(self.pos + 1)
-                .is_some_and(|s| matches!(s.node, Token::Dot)),
-            Token::Ident(ref name) if name == "some" || name == "ok" || name == "err" => self
-                .tokens
-                .get(self.pos + 1)
-                .is_some_and(|s| matches!(s.node, Token::LParen)),
-            Token::Ident(_) => self
-                .tokens
-                .get(self.pos + 1)
-                .is_some_and(|s| matches!(s.node, Token::Dot)),
-            _ => false,
-        };
-
-        if is_refutable {
-            if is_var {
-                return Err(ParseError::UnexpectedToken {
-                    expected: "val (mutable refutable bindings are not supported)".to_owned(),
-                    found: "var".to_owned(),
-                    span: self.current_span(),
-                });
-            }
-            let pat_start = self.current_span();
-            let pattern = self.parse_when_sub_pattern()?;
-            let pat_end = self.current_span();
-            let pat_span = pat_start.merge(pat_end);
-            self.expect(&Token::Eq)?;
-            let scrutinee = self.parse_expr()?;
-            let end = if matches!(self.peek_tok(), Token::Semi) {
-                self.advance().span
-            } else {
-                scrutinee.span()
-            };
-            let span = start.merge(end);
-
-            // Build panic call: panic("let pattern mismatch: expected <description>")
-            let desc = match &pattern {
-                AstWhenPattern::OptionSome { .. } => "some".to_string(),
-                AstWhenPattern::OptionNone => "none".to_string(),
-                AstWhenPattern::ResultOk { .. } => "ok".to_string(),
-                AstWhenPattern::ResultErr { .. } => "err".to_string(),
-                AstWhenPattern::Wildcard => "_".to_string(),
-                AstWhenPattern::EnumVariant {
-                    enum_name,
-                    variant_name,
-                    ..
-                } => {
-                    if enum_name.is_empty() {
-                        variant_name.clone()
-                    } else {
-                        format!("{}.{}", enum_name.replace("__", "."), variant_name)
-                    }
-                }
-                _ => "pattern".to_string(),
-            };
-            let panic_msg = format!("let pattern mismatch: expected {}", desc);
-            let panic_expr = AstExpr::Call {
-                callee: Ident {
-                    name: "panic".to_string(),
-                    span,
-                },
-                args: vec![AstExpr::StringLit {
-                    value: panic_msg,
-                    span,
-                }],
-                named_args: vec![],
-                span,
-            };
-
-            // Determine the binding name from the pattern (before moving pattern into arms)
-            let binding_name = match &pattern {
-                AstWhenPattern::Binding { name, .. } if name != "_" => Some(name.clone()),
-                AstWhenPattern::OptionSome {
-                    binding: Some(name),
-                } if name != "_" => Some(name.clone()),
-                AstWhenPattern::ResultOk {
-                    binding: Some(name),
-                } if name != "_" => Some(name.clone()),
-                AstWhenPattern::ResultErr {
-                    binding: Some(name),
-                } if name != "_" => Some(name.clone()),
-                AstWhenPattern::EnumVariant { bindings, .. } if !bindings.is_empty() => {
-                    Some(bindings[0].clone())
-                }
-                _ => None,
-            };
-
-            // Build success body: extract the bound value
-            let success_body = match &pattern {
-                AstWhenPattern::Binding { name, .. } => AstExpr::Ident(Ident {
-                    name: name.clone(),
-                    span: pat_span,
-                }),
-                AstWhenPattern::OptionSome {
-                    binding: Some(name),
-                }
-                | AstWhenPattern::ResultOk {
-                    binding: Some(name),
-                }
-                | AstWhenPattern::ResultErr {
-                    binding: Some(name),
-                } if name == "_" => AstExpr::IntLit { value: 0, span },
-                AstWhenPattern::OptionSome {
-                    binding: Some(name),
-                }
-                | AstWhenPattern::ResultOk {
-                    binding: Some(name),
-                }
-                | AstWhenPattern::ResultErr {
-                    binding: Some(name),
-                } => AstExpr::Ident(Ident {
-                    name: name.clone(),
-                    span: pat_span,
-                }),
-                AstWhenPattern::EnumVariant { bindings, .. } if !bindings.is_empty() => {
-                    if bindings.len() == 1 {
-                        AstExpr::Ident(Ident {
-                            name: bindings[0].clone(),
-                            span: pat_span,
-                        })
-                    } else {
-                        let elements: Vec<AstExpr> = bindings
-                            .iter()
-                            .map(|b| {
-                                AstExpr::Ident(Ident {
-                                    name: b.clone(),
-                                    span: pat_span,
-                                })
-                            })
-                            .collect();
-                        AstExpr::Tuple {
-                            elements,
-                            span: pat_span,
-                        }
-                    }
-                }
-                _ => AstExpr::IntLit { value: 0, span },
-            };
-
-            // Build matching complement pattern for option/result to avoid
-            // 'partial' mode in lowerer (which discards the arm body value)
-            let failure_pattern = match &pattern {
-                AstWhenPattern::OptionSome { .. } => AstWhenPattern::OptionNone,
-                AstWhenPattern::OptionNone => AstWhenPattern::OptionSome { binding: None },
-                AstWhenPattern::ResultOk { .. } => AstWhenPattern::ResultErr { binding: None },
-                AstWhenPattern::ResultErr { .. } => AstWhenPattern::ResultOk { binding: None },
-                _ => AstWhenPattern::Wildcard,
-            };
-            let failure_name = match &failure_pattern {
-                AstWhenPattern::OptionNone => "none",
-                AstWhenPattern::OptionSome { .. } => "some",
-                AstWhenPattern::ResultOk { .. } => "ok",
-                AstWhenPattern::ResultErr { .. } => "err",
-                _ => "_",
-            };
-
-            let arms = vec![
-                AstWhenArm {
-                    pattern,
-                    guard: None,
-                    body: Box::new(success_body),
-                    span: pat_span,
-                    enum_name: String::new(),
-                    variant_name: String::new(),
-                },
-                AstWhenArm {
-                    pattern: failure_pattern,
-                    guard: None,
-                    body: Box::new(panic_expr),
-                    span,
-                    enum_name: failure_name.to_string(),
-                    variant_name: failure_name.to_string(),
-                },
-            ];
-
-            let when_expr = AstExpr::When {
-                scrutinee: Box::new(scrutinee),
-                arms,
-                span,
-            };
-
-            return match binding_name {
-                Some(name) => Ok(AstStmt::Let {
-                    name: Ident {
-                        name,
-                        span: pat_span,
-                    },
-                    ty: None,
-                    init: Box::new(when_expr),
-                    is_var: false,
-                    span,
-                }),
-                None => Ok(AstStmt::Expr(Box::new(when_expr))),
-            };
         }
 
         let name = self.expect_ident()?;
@@ -3393,14 +3391,7 @@ impl<'t> Parser<'t> {
         };
         self.expect(&Token::Eq)?;
         let init = self.parse_expr()?;
-        // Semicolon is optional after `val` to support both styles:
-        //   val x = expr;   (explicit terminator)
-        //   val x = expr    (newline-terminated, block-expression style)
-        let end = if matches!(self.peek_tok(), Token::Semi) {
-            self.advance().span
-        } else {
-            init.span()
-        };
+        let end = self.end_statement()?.unwrap_or(init.span());
         Ok(AstStmt::Let {
             name,
             ty,
@@ -3561,10 +3552,32 @@ impl<'t> Parser<'t> {
         Ok(lhs)
     }
 
+    /// A decimal number that only a `u64` can hold is one.
+    fn u64_literal(&mut self, n: u64, span: Span) -> AstExpr {
+        self.advance();
+        AstExpr::Cast {
+            expr: Box::new(AstExpr::IntLit {
+                value: n as i64,
+                // Types are kept by span: the number inside has one of its own.
+                span: Span::at(span.start.0),
+            }),
+            ty: AstType::Scalar(AstScalarKind::U64, span),
+            span,
+        }
+    }
+
     fn parse_unary(&mut self) -> Result<AstExpr, ParseError> {
         let span = self.current_span();
         if matches!(self.peek_tok(), Token::Minus) {
             self.advance();
+            if matches!(self.peek_tok(), Token::TwoTo63) {
+                let span = span.merge(self.current_span());
+                self.advance();
+                return Ok(AstExpr::IntLit {
+                    value: i64::MIN,
+                    span,
+                });
+            }
             let expr = self.parse_unary()?;
             let end = expr.span();
             return Ok(AstExpr::UnaryOp {
@@ -3661,6 +3674,8 @@ impl<'t> Parser<'t> {
                 self.advance();
                 AstExpr::IntLit { value: n, span }
             }
+            Token::TwoTo63 => self.u64_literal(1 << 63, span),
+            Token::BigInt(n) => self.u64_literal(n, span),
             Token::FloatLit(v) => {
                 self.advance();
                 AstExpr::FloatLit { value: v, span }
@@ -3818,9 +3833,18 @@ impl<'t> Parser<'t> {
         }
     }
 
+    /// An expression with a block after it.
+    fn parse_head(&mut self) -> Result<AstExpr, ParseError> {
+        let outer = self.head.replace(self.pos);
+        let expr = self.parse_expr();
+        self.head = outer;
+        expr
+    }
+
     fn is_struct_lit_start(&self) -> bool {
         matches!(self.peek_tok(), Token::LBrace)
-            && (matches!(self.peek_next_tok(), Token::RBrace)
+            && ((matches!(self.peek_next_tok(), Token::RBrace)
+                && !is_empty_block(self.tokens, self.head, self.pos))
                 || matches!(self.peek_next_tok(), Token::DotDot)
                 || ((matches!(self.peek_next_tok(), Token::Ident(_))
                     || soft_keyword_name(self.peek_next_tok()).is_some())
@@ -3948,7 +3972,7 @@ impl<'t> Parser<'t> {
         if matches!(self.peek_tok(), Token::Let) {
             self.parse_if_let_expr(span)
         } else {
-            let cond = self.parse_expr()?;
+            let cond = self.parse_head()?;
             let then_block = self.parse_block()?;
             let (else_block, end_span) = self.parse_else_branch(then_block.span)?;
             Ok(AstExpr::If {
@@ -3963,58 +3987,22 @@ impl<'t> Parser<'t> {
     #[inline(never)]
     fn parse_if_let_expr(&mut self, span: Span) -> Result<AstExpr, ParseError> {
         self.advance(); // consume 'let'
-        let pattern_start = self.current_span();
-        let first_name = self.expect_ident()?.name;
-        let first_name_span = self.current_span();
-        let pattern = if first_name == "_" {
-            AstWhenPattern::Wildcard
-        } else if matches!(self.peek_tok(), Token::At) {
-            self.advance();
-            let sub_pattern = self.parse_when_pattern()?;
-            let pspan = first_name_span.merge(self.current_span());
-            AstWhenPattern::Binding {
-                name: first_name,
-                pattern: Box::new(sub_pattern),
-                span: pspan,
-            }
-        } else if (first_name == "some" || first_name == "ok" || first_name == "err")
-            && matches!(self.peek_tok(), Token::LParen)
-        {
-            self.advance();
-            let binding = if matches!(self.peek_tok(), Token::RParen) {
-                None
-            } else {
-                Some(self.expect_ident()?.name)
-            };
-            self.expect(&Token::RParen)?;
-            if first_name == "some" {
-                AstWhenPattern::OptionSome { binding }
-            } else if first_name == "ok" {
-                AstWhenPattern::ResultOk { binding }
-            } else {
-                AstWhenPattern::ResultErr { binding }
-            }
-        } else if first_name == "none" && !matches!(self.peek_tok(), Token::Dot) {
-            AstWhenPattern::OptionNone
-        } else {
-            return Err(ParseError::UnexpectedToken {
-                expected: "pattern (some(x), none, ok(x), err(e), or _)".to_owned(),
-                found: first_name,
-                span: self.current_span(),
-            });
-        };
-        let pattern_end = self.current_span();
-        let pat_span = pattern_start.merge(pattern_end);
+        let (pattern, pat_span) = self.parse_pattern_at()?;
         self.expect(&Token::Eq)?;
-        let scrutinee = self.parse_expr()?;
+        let scrutinee = self.parse_head()?;
         let mut then_block = self.parse_block()?;
-        if then_block.tail.is_none() {
-            then_block.tail = Some(Box::new(AstExpr::IntLit {
-                value: 0,
-                span: then_block.span,
-            }));
-        }
         let (else_block, end_span) = self.parse_else_branch(then_block.span)?;
+        // With no `else` there is no value, whatever the last expression is.
+        let else_block = else_block.unwrap_or_else(|| {
+            let last = then_block.tail.take().map(AstStmt::Expr);
+            then_block.stmts.extend(last);
+            AstBlock {
+                scope_id: 0,
+                stmts: vec![],
+                tail: None,
+                span: then_block.span,
+            }
+        });
         let when_span = span.merge(end_span);
         let mut arms = Vec::new();
         let then_tail = AstExpr::Block(AstBlock {
@@ -4023,39 +4011,16 @@ impl<'t> Parser<'t> {
             tail: Some(Box::new(AstExpr::Block(then_block))),
             span: when_span,
         });
-        arms.push(AstWhenArm {
-            pattern,
-            guard: None,
-            body: Box::new(then_tail),
-            span: pat_span,
-            enum_name: String::new(),
-            variant_name: String::new(),
-        });
-        let else_body = if let Some(mut eb) = else_block {
-            if eb.tail.is_none() {
-                eb.tail = Some(Box::new(AstExpr::IntLit {
-                    value: 0,
-                    span: eb.span,
-                }));
-            }
-            AstExpr::Block(eb)
-        } else {
-            AstExpr::IntLit {
-                value: 0,
-                span: when_span,
-            }
-        };
-        arms.push(AstWhenArm {
-            pattern: AstWhenPattern::Wildcard,
-            guard: None,
-            body: Box::new(else_body),
-            span: when_span,
-            enum_name: "_".to_string(),
-            variant_name: "_".to_string(),
-        });
+        arms.push(AstWhenArm::new(pattern, then_tail, pat_span, pat_span));
+        arms.push(AstWhenArm::new(
+            AstWhenPattern::Wildcard,
+            AstExpr::Block(else_block),
+            when_span,
+            when_span,
+        ));
         Ok(AstExpr::When {
             scrutinee: Box::new(scrutinee),
-            arms,
+            arms: self.nested.settle(arms),
             span: when_span,
         })
     }
@@ -4209,6 +4174,19 @@ impl<'t> Parser<'t> {
             let end = p.expect(&Token::RBracket)?;
             Ok::<_, ParseError>((elems, end))
         })?;
+        // `[]` is an empty list: an array of no elements has no type.
+        if elems.is_empty() {
+            let span = span.merge(end);
+            return Ok(AstExpr::Call {
+                callee: Ident {
+                    name: "list".to_owned(),
+                    span,
+                },
+                args: Vec::new(),
+                named_args: Vec::new(),
+                span,
+            });
+        }
         Ok(AstExpr::ArrayLit {
             elems,
             span: span.merge(end),
@@ -4257,23 +4235,12 @@ impl<'t> Parser<'t> {
     #[inline(never)]
     fn parse_when_expr(&mut self, span: Span) -> Result<AstExpr, ParseError> {
         self.advance();
-        let scrutinee = self.parse_expr()?;
+        let scrutinee = self.parse_head()?;
         self.expect(&Token::LBrace)?;
         let mut arms = Vec::new();
         while !matches!(self.peek_tok(), Token::RBrace | Token::Eof) {
             let arm_start = self.current_span();
-            let (pattern, enum_name_leg, variant_name_leg) = self.parse_when_arm_pattern()?;
-            let mut patterns = vec![pattern];
-            while matches!(self.peek_tok(), Token::Pipe) {
-                self.advance();
-                let next_pat = self.parse_when_pattern()?;
-                patterns.push(next_pat);
-            }
-            let pattern = if patterns.len() == 1 {
-                patterns.pop().unwrap()
-            } else {
-                AstWhenPattern::Or(patterns)
-            };
+            let (pattern, pattern_span) = self.parse_pattern_at()?;
             let guard = if matches!(self.peek_tok(), Token::If) {
                 self.advance();
                 Some(Box::new(self.parse_expr()?))
@@ -4287,246 +4254,24 @@ impl<'t> Parser<'t> {
                 self.advance();
             }
             arms.push(AstWhenArm {
-                pattern,
                 guard,
-                enum_name: enum_name_leg,
-                variant_name: variant_name_leg,
-                body: Box::new(body),
-                span: arm_start.merge(arm_end),
+                ..AstWhenArm::new(pattern, body, pattern_span, arm_start.merge(arm_end))
             });
         }
         let end = self.expect(&Token::RBrace)?;
         Ok(AstExpr::When {
             scrutinee: Box::new(scrutinee),
-            arms,
+            arms: self.nested.settle(arms),
             span: span.merge(end),
         })
-    }
-
-    #[inline(never)]
-    fn parse_when_arm_pattern(&mut self) -> Result<(AstWhenPattern, String, String), ParseError> {
-        match self.peek_tok() {
-            Token::IntLit(n) => {
-                let n = *n;
-                self.advance();
-                if matches!(self.peek_tok(), Token::DotDotEq) {
-                    self.advance();
-                    let hi = match self.peek_tok().clone() {
-                        Token::IntLit(h) => {
-                            self.advance();
-                            h
-                        }
-                        _ => {
-                            return Err(ParseError::UnexpectedToken {
-                                expected: "integer for range upper bound".to_owned(),
-                                found: format!("{}", self.peek_tok()),
-                                span: self.current_span(),
-                            })
-                        }
-                    };
-                    Ok((
-                        AstWhenPattern::Range { lo: n, hi },
-                        "_range".to_string(),
-                        format!("{}..={}", n, hi),
-                    ))
-                } else {
-                    Ok((AstWhenPattern::IntLit(n), "_lit".to_string(), n.to_string()))
-                }
-            }
-            Token::FloatLit(f) => {
-                let f = *f;
-                self.advance();
-                Ok((
-                    AstWhenPattern::FloatLit(f),
-                    "_lit".to_string(),
-                    f.to_string(),
-                ))
-            }
-            Token::BoolLit(b) => {
-                let b = *b;
-                self.advance();
-                Ok((
-                    AstWhenPattern::BoolLit(b),
-                    "_lit".to_string(),
-                    b.to_string(),
-                ))
-            }
-            Token::StringLit(_) => {
-                let s = if let Token::StringLit(s) = self.peek_tok() {
-                    s.clone()
-                } else {
-                    unreachable!()
-                };
-                self.advance();
-                Ok((AstWhenPattern::StringLit(s.clone()), "_lit".to_string(), s))
-            }
-            Token::LParen => {
-                self.advance();
-                let mut subs = Vec::new();
-                while !matches!(self.peek_tok(), Token::RParen | Token::Eof) {
-                    let sub = self.parse_when_sub_pattern()?;
-                    subs.push(sub);
-                    if matches!(self.peek_tok(), Token::Comma) {
-                        self.advance();
-                    }
-                }
-                self.expect(&Token::RParen)?;
-                Ok((
-                    AstWhenPattern::Tuple(subs),
-                    "_tuple".to_string(),
-                    "_tuple".to_string(),
-                ))
-            }
-            Token::LBracket => {
-                self.advance();
-                let mut prefix = Vec::new();
-                let mut rest = None;
-                while !matches!(self.peek_tok(), Token::RBracket | Token::Eof) {
-                    if matches!(self.peek_tok(), Token::DotDot) {
-                        self.advance();
-                        if matches!(self.peek_tok(), Token::Ident(_)) {
-                            rest = Some(self.expect_ident()?.name);
-                        }
-                        break;
-                    }
-                    let sub = self.parse_when_sub_pattern()?;
-                    prefix.push(sub);
-                    if matches!(self.peek_tok(), Token::Comma) {
-                        self.advance();
-                    }
-                }
-                self.expect(&Token::RBracket)?;
-                Ok((
-                    AstWhenPattern::Slice { prefix, rest },
-                    "_slice".to_string(),
-                    "_slice".to_string(),
-                ))
-            }
-            _ => {
-                let first_name = self.expect_ident()?.name;
-                let first_name_span = self.current_span();
-                if first_name == "_" {
-                    Ok((AstWhenPattern::Wildcard, "_".to_string(), "_".to_string()))
-                } else if matches!(self.peek_tok(), Token::At) {
-                    self.advance();
-                    let sub_pattern = self.parse_when_pattern()?;
-                    let pat_span = first_name_span.merge(self.current_span());
-                    Ok((
-                        AstWhenPattern::Binding {
-                            name: first_name.clone(),
-                            pattern: Box::new(sub_pattern),
-                            span: pat_span,
-                        },
-                        String::new(),
-                        first_name,
-                    ))
-                } else if (first_name == "some" || first_name == "ok" || first_name == "err")
-                    && matches!(self.peek_tok(), Token::LParen)
-                {
-                    self.advance();
-                    let binding = if matches!(self.peek_tok(), Token::RParen) {
-                        None
-                    } else {
-                        Some(self.expect_ident()?.name)
-                    };
-                    self.expect(&Token::RParen)?;
-                    let pat = if first_name == "some" {
-                        AstWhenPattern::OptionSome {
-                            binding: binding.clone(),
-                        }
-                    } else if first_name == "ok" {
-                        AstWhenPattern::ResultOk {
-                            binding: binding.clone(),
-                        }
-                    } else {
-                        AstWhenPattern::ResultErr {
-                            binding: binding.clone(),
-                        }
-                    };
-                    Ok((pat, first_name.clone(), binding.unwrap_or_default()))
-                } else if first_name == "none" && !matches!(self.peek_tok(), Token::Dot) {
-                    Ok((
-                        AstWhenPattern::OptionNone,
-                        "none".to_string(),
-                        "none".to_string(),
-                    ))
-                } else if matches!(self.peek_tok(), Token::LBrace) {
-                    self.advance();
-                    let mut fields = Vec::new();
-                    while !matches!(self.peek_tok(), Token::RBrace | Token::Eof) {
-                        let field_name_token = self.expect_ident()?;
-                        let field_name = field_name_token.name;
-                        let field_pat = if matches!(self.peek_tok(), Token::Colon) {
-                            self.advance();
-                            self.parse_when_pattern()?
-                        } else {
-                            AstWhenPattern::Binding {
-                                name: field_name.clone(),
-                                pattern: Box::new(AstWhenPattern::Wildcard),
-                                span: field_name_token.span,
-                            }
-                        };
-                        fields.push((field_name, field_pat));
-                        if matches!(self.peek_tok(), Token::Comma) {
-                            self.advance();
-                        }
-                    }
-                    self.expect(&Token::RBrace)?;
-                    let span = first_name_span.merge(self.current_span());
-                    Ok((
-                        AstWhenPattern::Struct {
-                            struct_name: first_name.clone(),
-                            fields,
-                            span,
-                        },
-                        first_name.clone(),
-                        first_name,
-                    ))
-                } else {
-                    let mut parts = vec![first_name];
-                    while matches!(self.peek_tok(), Token::Dot) {
-                        self.advance();
-                        let sub = self.expect_ident()?.name;
-                        parts.push(sub);
-                    }
-                    if parts.len() < 2 {
-                        return Err(ParseError::UnexpectedToken {
-                            expected: "enum variant name pattern (e.g. Enum.Variant)".to_owned(),
-                            found: format!("{}", self.peek_tok()),
-                            span: self.current_span(),
-                        });
-                    }
-                    let variant_name = parts.pop().unwrap();
-                    let enum_name = parts.join("__");
-                    let bindings = if matches!(self.peek_tok(), Token::LParen) {
-                        self.advance();
-                        let mut names = Vec::new();
-                        while !matches!(self.peek_tok(), Token::RParen | Token::Eof) {
-                            names.push(self.expect_ident()?.name);
-                            if matches!(self.peek_tok(), Token::Comma) {
-                                self.advance();
-                            }
-                        }
-                        self.expect(&Token::RParen)?;
-                        names
-                    } else {
-                        Vec::new()
-                    };
-                    let pat = AstWhenPattern::EnumVariant {
-                        enum_name: enum_name.clone(),
-                        variant_name: variant_name.clone(),
-                        bindings,
-                    };
-                    Ok((pat, enum_name, variant_name))
-                }
-            }
-        }
     }
 
     fn parse_postfix_expr(&mut self, mut expr: AstExpr) -> Result<AstExpr, ParseError> {
         loop {
             if matches!(self.peek_tok(), Token::LBracket) && !self.at_line_start() {
                 expr = self.parse_postfix_index(expr)?;
+            } else if matches!(self.peek_tok(), Token::LParen) && !self.at_line_start() {
+                expr = self.parse_postfix_call(expr)?;
             } else if matches!(self.peek_tok(), Token::Dot) {
                 expr = self.parse_postfix_dot(expr)?;
             } else if matches!(self.peek_tok(), Token::QuestionQuestion) {
@@ -4543,6 +4288,66 @@ impl<'t> Parser<'t> {
             }
         }
         Ok(expr)
+    }
+
+    /// `make(3)(4)`, `fs[0](x)`, `(|x: i64| x * 2)(21)`: call the value an
+    /// expression produces (#146).
+    ///
+    /// A call names its callee, a function or a closure held in a local, so
+    /// the value is bound to a fresh local and called by that name:
+    /// `{ val __callee_N = make(3); __callee_N(4) }`. Before this the `(4)`
+    /// was left over and parsed as the next statement, so
+    /// `val r = make(3)(4)` bound the closure and dropped the call.
+    ///
+    /// A `(` that starts a line still begins a new expression, as with `[`.
+    #[inline(never)]
+    fn parse_postfix_call(&mut self, callee: AstExpr) -> Result<AstExpr, ParseError> {
+        let start = callee.span();
+        let open = self.advance().span;
+        let (args, named_args) = self.parse_call_args()?;
+        let end = self.expect(&Token::RParen)?;
+        let span = start.merge(end);
+        let callee = match callee {
+            // `(f)(x)`.
+            AstExpr::Ident(callee) => {
+                return Ok(AstExpr::Call {
+                    callee,
+                    args,
+                    named_args,
+                    span,
+                });
+            }
+            // Calling a closure that a record or a list holds leaves it there.
+            place @ (AstExpr::FieldAccess { .. }
+            | AstExpr::TupleIndex { .. }
+            | AstExpr::Index { .. }
+            | AstExpr::Deref { .. }) => AstExpr::Ref {
+                expr: Box::new(place),
+                span: start,
+            },
+            made => made,
+        };
+        let name = Ident {
+            name: format!("{POSTFIX_CALLEE_PREFIX}{}", open.start.0),
+            span: start,
+        };
+        Ok(AstExpr::Block(AstBlock {
+            scope_id: 0,
+            stmts: vec![AstStmt::Let {
+                name: name.clone(),
+                ty: None,
+                init: Box::new(callee),
+                is_var: false,
+                span: start,
+            }],
+            tail: Some(Box::new(AstExpr::Call {
+                callee: name,
+                args,
+                named_args,
+                span,
+            })),
+            span,
+        }))
     }
 
     #[inline(never)]
@@ -4584,14 +4389,20 @@ impl<'t> Parser<'t> {
             });
         }
         let field = self.expect_ident()?;
-        if matches!(self.peek_tok(), Token::LParen) {
+        // A `(` that starts a line begins a new expression here too, as after
+        // a name: `x = r.field` followed by a line `(a, b)` is an assignment
+        // and then a tuple, not the method call `r.field(a, b)`.
+        if matches!(self.peek_tok(), Token::LParen) && !self.at_line_start() {
             self.advance();
-            let (args, _named_args) = self.parse_call_args()?;
+            let (mut args, named_args) = self.parse_call_args()?;
             let end = self.expect(&Token::RParen)?;
+            let (names, named): (Vec<_>, Vec<_>) = named_args.into_iter().unzip();
+            args.extend(named);
             return Ok(AstExpr::MethodCall {
                 base: Box::new(base),
                 method: field.name,
                 args,
+                names,
                 span: start.merge(end),
             });
         }
@@ -4645,59 +4456,12 @@ impl<'t> Parser<'t> {
         // Check for `while let pattern = expr { body }`
         if matches!(self.peek_tok(), Token::Let) {
             self.advance(); // consume 'let'
-                            // Parse the pattern
-            let first_name = self.expect_ident()?.name;
-            let first_name_span = self.current_span();
-            let pattern = if first_name == "_" {
-                AstWhenPattern::Wildcard
-            } else if matches!(self.peek_tok(), Token::At) {
-                // Binding pattern: name @ sub_pattern
-                self.advance(); // consume '@'
-                let sub_pattern = self.parse_when_pattern()?;
-                let span = first_name_span.merge(self.current_span());
-                AstWhenPattern::Binding {
-                    name: first_name,
-                    pattern: Box::new(sub_pattern),
-                    span,
-                }
-            } else if (first_name == "some" || first_name == "ok" || first_name == "err")
-                && matches!(self.peek_tok(), Token::LParen)
-            {
-                self.advance(); // consume '('
-                let binding = if matches!(self.peek_tok(), Token::RParen) {
-                    None
-                } else {
-                    Some(self.expect_ident()?.name)
-                };
-                self.expect(&Token::RParen)?;
-                if first_name == "some" {
-                    AstWhenPattern::OptionSome { binding }
-                } else if first_name == "ok" {
-                    AstWhenPattern::ResultOk { binding }
-                } else {
-                    AstWhenPattern::ResultErr { binding }
-                }
-            } else if first_name == "none" && !matches!(self.peek_tok(), Token::Dot) {
-                AstWhenPattern::OptionNone
-            } else {
-                return Err(ParseError::UnexpectedToken {
-                    expected: "pattern (some(x), none, ok(x), err(e), or _)".to_owned(),
-                    found: first_name.clone(),
-                    span: self.current_span(),
-                });
-            };
+            let (pattern, pat_span) = self.parse_pattern_at()?;
             self.expect(&Token::Eq)?; // consume '='
-            let scrutinee = self.parse_expr()?;
-            let mut body = self.parse_block()?;
-            // Ensure body has a tail expression for the block expression wrapping.
-            if body.tail.is_none() {
-                body.tail = Some(Box::new(AstExpr::IntLit {
-                    value: 0,
-                    span: body.span,
-                }));
-            }
+            let scrutinee = self.parse_head()?;
+            let body = self.parse_loop_body()?;
             let span = start.merge(body.span);
-            // Desugar to `loop { when scrutinee { pattern => body, _ => { break; 0 } } }`
+            // Desugar to `loop { when scrutinee { pattern => body, _ => { break } } }`
             let break_stmt = AstStmt::Break {
                 label: label.clone(),
                 span,
@@ -4705,35 +4469,27 @@ impl<'t> Parser<'t> {
             let break_block = AstBlock {
                 scope_id: 0,
                 stmts: vec![break_stmt],
-                tail: Some(Box::new(AstExpr::IntLit { value: 0, span })),
+                tail: None,
                 span,
             };
+            let body = AstExpr::Block(AstBlock {
+                scope_id: 0,
+                stmts: vec![],
+                tail: Some(Box::new(AstExpr::Block(body))),
+                span,
+            });
             let when_arms = vec![
-                AstWhenArm {
-                    pattern,
-                    guard: None,
-                    body: Box::new(AstExpr::Block(AstBlock {
-                        scope_id: 0,
-                        stmts: vec![],
-                        tail: Some(Box::new(AstExpr::Block(body))),
-                        span,
-                    })),
+                AstWhenArm::new(pattern, body, pat_span, span),
+                AstWhenArm::new(
+                    AstWhenPattern::Wildcard,
+                    AstExpr::Block(break_block),
                     span,
-                    enum_name: String::new(),
-                    variant_name: String::new(),
-                },
-                AstWhenArm {
-                    pattern: AstWhenPattern::Wildcard,
-                    guard: None,
-                    body: Box::new(AstExpr::Block(break_block)),
                     span,
-                    enum_name: "_".to_string(),
-                    variant_name: "_".to_string(),
-                },
+                ),
             ];
             let when_expr = AstExpr::When {
                 scrutinee: Box::new(scrutinee),
-                arms: when_arms,
+                arms: self.nested.settle(when_arms),
                 span,
             };
             let loop_body = AstBlock {
@@ -4748,8 +4504,8 @@ impl<'t> Parser<'t> {
                 span,
             })
         } else {
-            let cond = self.parse_expr()?;
-            let body = self.parse_block()?;
+            let cond = self.parse_head()?;
+            let body = self.parse_loop_body()?;
             let span = start.merge(body.span);
             Ok(AstStmt::While {
                 label,
@@ -4775,116 +4531,54 @@ impl<'t> Parser<'t> {
         } else {
             None
         };
-        // Check for destructuring: `for (a, b) in ...`
-        if matches!(self.peek_tok(), Token::LParen) {
-            self.advance(); // consume '('
-            let mut names = Vec::new();
-            if !matches!(self.peek_tok(), Token::RParen) {
-                names.push(self.expect_ident()?);
-                while matches!(self.peek_tok(), Token::Comma) {
-                    self.advance();
-                    if matches!(self.peek_tok(), Token::RParen) {
-                        break;
-                    }
-                    names.push(self.expect_ident()?);
-                }
-            }
-            self.expect(&Token::RParen)?;
+        // `for (a, b) in xs { .. }` is
+        // `for item in xs { when item { (a, b) => { .. } } }`: the names stand
+        // for the parts of the element, which stays where it is.
+        if matches!(self.peek_tok(), Token::LParen) || self.at_binding_pattern() {
+            let names_only = matches!(self.peek_tok(), Token::LParen) && !self.at_binding_pattern();
+            let (pattern, pattern_span) = match names_only {
+                true => self.parse_names_pattern()?,
+                false => self.parse_pattern_at()?,
+            };
             self.expect(&Token::In)?;
-            let iter_expr = self.parse_expr()?;
-            let body = self.parse_block()?;
+            let iter = Box::new(self.parse_head()?);
+            let body = self.parse_loop_body()?;
             let span = start.merge(body.span);
-            // Desugar to: { var __iter = expr; var __i = 0; while __i < list_len(__iter) { val (a,b) = list_get(__iter, __i); body; __i = __i + 1 } }
-            let iter_name = format!("__iter_{}", start.start.0);
-            let idx_name = format!("__idx_{}", start.start.0);
-            let iter_ident = Ident {
-                name: iter_name.clone(),
-                span,
+            let body_span = body.span;
+            let item = Ident {
+                name: format!("__item_{}", start.start.0),
+                span: pattern_span,
             };
-            let idx_ident = Ident {
-                name: idx_name.clone(),
-                span,
-            };
-            let mut stmts = Vec::new();
-            stmts.push(AstStmt::Let {
-                name: iter_ident.clone(),
-                ty: None,
-                init: Box::new(iter_expr),
-                is_var: true,
-                span,
-            });
-            stmts.push(AstStmt::Let {
-                name: idx_ident.clone(),
-                ty: None,
-                init: Box::new(AstExpr::IntLit { value: 0, span }),
-                is_var: true,
-                span,
-            });
-            let len_call = AstExpr::Call {
-                callee: Ident {
-                    name: "list_len".into(),
-                    span,
-                },
-                args: vec![AstExpr::Ident(iter_ident.clone())],
-                named_args: vec![],
-                span,
-            };
-            let get_call = AstExpr::Call {
-                callee: Ident {
-                    name: "list_get".into(),
-                    span,
-                },
-                args: vec![
-                    AstExpr::Ident(iter_ident),
-                    AstExpr::Ident(idx_ident.clone()),
-                ],
-                named_args: vec![],
-                span,
-            };
-            let mut inner_stmts = vec![AstStmt::LetTuple {
-                names,
-                init: Box::new(get_call),
-                is_var: false,
-                span,
-            }];
-            inner_stmts.extend(body.stmts);
-            if let Some(tail) = body.tail {
-                inner_stmts.push(AstStmt::Expr(tail));
+            let mut arms = Vec::new();
+            let otherwise = (!self.nested.always_fits(&pattern))
+                .then(|| self.unfitting_pattern(&pattern, "for", pattern_span));
+            let body = AstExpr::Block(body);
+            arms.push(AstWhenArm::new(pattern, body, pattern_span, body_span));
+            arms.extend(otherwise);
+            if !names_only {
+                arms = self.nested.settle(arms);
             }
-            inner_stmts.push(AstStmt::Assign {
-                target: Box::new(AstExpr::Ident(idx_ident.clone())),
-                op: Some(crate::ir::instr::BinOp::Add),
-                value: Box::new(AstExpr::IntLit { value: 1, span }),
+            let parts_of_item = AstExpr::When {
+                scrutinee: Box::new(AstExpr::Ident(item.clone())),
+                arms,
+                span: pattern_span.merge(body_span),
+            };
+            return Ok(AstStmt::ForEach {
+                label,
+                var: item,
+                iter,
+                body: AstBlock {
+                    scope_id: self.fresh_block_scope_id(),
+                    stmts: vec![AstStmt::Expr(Box::new(parts_of_item))],
+                    tail: None,
+                    span: body_span,
+                },
                 span,
             });
-            let inner_body = AstBlock {
-                scope_id: 0,
-                stmts: inner_stmts,
-                tail: None,
-                span: body.span,
-            };
-            let cond = AstExpr::BinOp {
-                op: crate::parser::ast::AstBinOp::CmpLt,
-                lhs: Box::new(AstExpr::Ident(idx_ident)),
-                rhs: Box::new(len_call),
-                span,
-            };
-            stmts.push(AstStmt::While {
-                label: None,
-                cond: Box::new(cond),
-                body: inner_body,
-                span,
-            });
-            return Ok(AstStmt::Expr(Box::new(AstExpr::Block(AstBlock {
-                scope_id: 0,
-                stmts,
-                tail: None,
-                span,
-            }))));
         }
         let var = self.expect_ident()?;
         self.expect(&Token::In)?;
-        let iter_expr = self.parse_expr()?;
+        let iter_expr = self.parse_head()?;
         // If the next token is `..` or `..=`, it's a range loop; otherwise it's a foreach loop.
         let range_inclusive = matches!(self.peek_tok(), Token::DotDotEq);
         if matches!(self.peek_tok(), Token::DotDot) || range_inclusive {
@@ -4893,15 +4587,15 @@ impl<'t> Parser<'t> {
             } else {
                 self.expect(&Token::DotDot)?;
             }
-            let range_end = self.parse_expr()?;
+            let range_end = self.parse_head()?;
             // Optional `by step`
             let step = if matches!(self.peek_tok(), Token::By) {
                 self.advance(); // consume 'by'
-                Some(Box::new(self.parse_expr()?))
+                Some(Box::new(self.parse_head()?))
             } else {
                 None
             };
-            let body = self.parse_block()?;
+            let body = self.parse_loop_body()?;
             let span = start.merge(body.span);
             Ok(AstStmt::ForRange {
                 label,
@@ -4914,7 +4608,7 @@ impl<'t> Parser<'t> {
                 span,
             })
         } else {
-            let body = self.parse_block()?;
+            let body = self.parse_loop_body()?;
             let span = start.merge(body.span);
             Ok(AstStmt::ForEach {
                 label,
@@ -4924,6 +4618,32 @@ impl<'t> Parser<'t> {
                 span,
             })
         }
+    }
+
+    /// `(a, b)`, where each name is new.
+    fn parse_names_pattern(&mut self) -> Result<(AstWhenPattern, Span), ParseError> {
+        let start = self.current_span();
+        self.expect(&Token::LParen)?;
+        let mut parts = Vec::new();
+        while !matches!(self.peek_tok(), Token::RParen) {
+            let name = self.expect_ident()?;
+            // `name @ _` is always a new name, also where a variant has it.
+            parts.push(match name.name.as_str() {
+                "_" => AstWhenPattern::Wildcard,
+                _ => AstWhenPattern::Binding {
+                    name: name.name,
+                    pattern: Box::new(AstWhenPattern::Wildcard),
+                    span: name.span,
+                },
+            });
+            if !matches!(self.peek_tok(), Token::Comma) {
+                break;
+            }
+            self.advance();
+        }
+        let span = start.merge(self.current_span());
+        self.expect(&Token::RParen)?;
+        Ok((AstWhenPattern::Tuple(parts), span))
     }
 
     fn parse_loop_stmt(&mut self) -> Result<AstStmt, ParseError> {
@@ -4937,7 +4657,7 @@ impl<'t> Parser<'t> {
         } else {
             None
         };
-        let body = self.parse_block()?;
+        let body = self.parse_loop_body()?;
         let span = start.merge(body.span);
         Ok(AstStmt::Loop { label, body, span })
     }
@@ -5081,8 +4801,8 @@ impl<'t> Parser<'t> {
         } else {
             self.expect(&Token::DotDot)?;
         }
-        let range_end = self.parse_expr()?;
-        let body = self.parse_block()?;
+        let range_end = self.parse_head()?;
+        let body = self.parse_loop_body()?;
         let span = start.merge(body.span);
         Ok(AstStmt::ParFor {
             label: None,
@@ -5161,15 +4881,16 @@ impl<'t> Parser<'t> {
             });
             return Ok(());
         }
-        // Named argument: `name = expr`
-        if let Token::Ident(name) = self.peek_tok().clone() {
-            if self.peek_at(1) == &Token::Eq && self.peek_at(2) != &Token::Eq {
-                self.advance(); // consume name
-                self.advance(); // consume '='
-                let val = self.parse_expr()?;
-                named_args.push((name, val));
-                return Ok(());
-            }
+        // Named argument: `name = expr`, the name being any a parameter can
+        // have (`by = 2`).
+        let named = matches!(self.peek_tok(), Token::Ident(_))
+            || soft_keyword_name(self.peek_tok()).is_some();
+        if named && self.peek_at(1) == &Token::Eq && self.peek_at(2) != &Token::Eq {
+            let name = self.expect_ident()?.name;
+            self.advance(); // consume '='
+            let val = self.parse_expr()?;
+            named_args.push((name, val));
+            return Ok(());
         }
         // Regular expression
         args.push(self.parse_expr()?);
@@ -5177,305 +4898,158 @@ impl<'t> Parser<'t> {
     }
 
     /// Parse a sub-pattern inside a tuple pattern: wildcard, int/bool literal, or ident binding.
-    fn parse_when_sub_pattern(&mut self) -> Result<AstWhenPattern, ParseError> {
-        if self.depth >= MAX_PARSER_DEPTH {
-            return Err(ParseError::RecursionLimitExceeded {
-                context: "pattern".to_string(),
-                span: self.current_span(),
-            });
-        }
-        self.depth += 1;
-        let res = self.parse_when_sub_pattern_inner();
-        self.depth = self.depth.saturating_sub(1);
-        res
-    }
-
-    fn parse_when_sub_pattern_inner(&mut self) -> Result<AstWhenPattern, ParseError> {
-        match self.peek_tok().clone() {
-            Token::Ident(ref name) if name == "_" => {
-                self.advance();
-                Ok(AstWhenPattern::Wildcard)
-            }
-            Token::Ident(name) => {
-                let name = name.clone();
-                let name_span = self.current_span();
-                self.advance();
-                // Check for binding pattern: name @ sub_pattern
-                if matches!(self.peek_tok(), Token::At) {
-                    self.advance(); // consume '@'
-                    let sub_pattern = self.parse_when_sub_pattern()?;
-                    let span = name_span.merge(self.current_span());
-                    return Ok(AstWhenPattern::Binding {
-                        name,
-                        pattern: Box::new(sub_pattern),
-                        span,
-                    });
-                }
-                // Check for some(x) / ok(x) / err(e)
-                if (name == "some" || name == "ok" || name == "err")
-                    && matches!(self.peek_tok(), Token::LParen)
-                {
-                    self.advance(); // consume '('
-                    let binding = if matches!(self.peek_tok(), Token::RParen) {
-                        None
-                    } else {
-                        Some(self.expect_ident()?.name)
-                    };
-                    self.expect(&Token::RParen)?;
-                    return if name == "some" {
-                        Ok(AstWhenPattern::OptionSome { binding })
-                    } else if name == "ok" {
-                        Ok(AstWhenPattern::ResultOk { binding })
-                    } else {
-                        Ok(AstWhenPattern::ResultErr { binding })
-                    };
-                }
-                if name == "none" && !matches!(self.peek_tok(), Token::Dot) {
-                    return Ok(AstWhenPattern::OptionNone);
-                }
-                // Check for struct pattern: Name { field: pat, ... }
-                if matches!(self.peek_tok(), Token::LBrace) {
-                    self.advance(); // consume '{'
-                    let mut fields = Vec::new();
-                    while !matches!(self.peek_tok(), Token::RBrace | Token::Eof) {
-                        let field_name_token = self.expect_ident()?;
-                        let field_name = field_name_token.name;
-                        let field_pat = if matches!(self.peek_tok(), Token::Colon) {
-                            self.advance(); // consume ':'
-                            self.parse_when_pattern()?
-                        } else {
-                            AstWhenPattern::Binding {
-                                name: field_name.clone(),
-                                pattern: Box::new(AstWhenPattern::Wildcard),
-                                span: field_name_token.span,
-                            }
-                        };
-                        fields.push((field_name, field_pat));
-                        if matches!(self.peek_tok(), Token::Comma) {
-                            self.advance();
-                        }
-                    }
-                    self.expect(&Token::RBrace)?;
-                    return Ok(AstWhenPattern::Struct {
-                        struct_name: name,
-                        fields,
-                        span: name_span.merge(self.current_span()),
-                    });
-                }
-                // EnumName.Variant or binding: collect dot-separated parts
-                let mut parts = vec![name.clone()];
-                while matches!(self.peek_tok(), Token::Dot) {
-                    self.advance();
-                    let sub = self.expect_ident()?.name;
-                    parts.push(sub);
-                }
-                if parts.len() >= 2 {
-                    // Enum variant pattern: EnumName.VariantName
-                    let variant_name = parts.pop().unwrap();
-                    let enum_name = parts.join("__");
-                    // Parse optional bindings: Variant(a, b, ...)
-                    let bindings = if matches!(self.peek_tok(), Token::LParen) {
-                        self.advance(); // consume '('
-                        let mut names = Vec::new();
-                        while !matches!(self.peek_tok(), Token::RParen | Token::Eof) {
-                            names.push(self.expect_ident()?.name);
-                            if matches!(self.peek_tok(), Token::Comma) {
-                                self.advance();
-                            }
-                        }
-                        self.expect(&Token::RParen)?;
-                        names
-                    } else {
-                        Vec::new()
-                    };
-                    Ok(AstWhenPattern::EnumVariant {
-                        enum_name,
-                        variant_name,
-                        bindings,
-                    })
-                } else {
-                    // Plain identifier binding
-                    Ok(AstWhenPattern::EnumVariant {
-                        enum_name: String::new(),
-                        variant_name: name,
-                        bindings: vec![],
-                    })
-                }
-            }
-            Token::IntLit(n) => {
-                self.advance();
-                // Check for inclusive range pattern: lo..=hi
-                if matches!(self.peek_tok(), Token::DotDotEq) {
-                    self.advance(); // consume '..='
-                    let hi = match self.peek_tok().clone() {
-                        Token::IntLit(h) => {
-                            self.advance();
-                            h
-                        }
-                        _ => {
-                            return Err(ParseError::UnexpectedToken {
-                                expected: "integer for range upper bound".to_owned(),
-                                found: format!("{}", self.peek_tok()),
-                                span: self.current_span(),
-                            })
-                        }
-                    };
-                    Ok(AstWhenPattern::Range { lo: n, hi })
-                } else {
-                    Ok(AstWhenPattern::IntLit(n))
-                }
-            }
-            Token::FloatLit(f) => {
-                self.advance();
-                // Check for inclusive range pattern: lo..=hi
-                if matches!(self.peek_tok(), Token::DotDotEq) {
-                    self.advance(); // consume '..='
-                    let hi = match self.peek_tok().clone() {
-                        Token::FloatLit(h) => {
-                            self.advance();
-                            h
-                        }
-                        _ => {
-                            return Err(ParseError::UnexpectedToken {
-                                expected: "float for range upper bound".to_owned(),
-                                found: format!("{}", self.peek_tok()),
-                                span: self.current_span(),
-                            })
-                        }
-                    };
-                    Ok(AstWhenPattern::Range { lo: f as i64, hi: hi as i64 })
-                } else {
-                    Ok(AstWhenPattern::FloatLit(f))
-                }
-            }
-            Token::BoolLit(b) => {
-                self.advance();
-                Ok(AstWhenPattern::BoolLit(b))
-            }
-            Token::StringLit(ref s) => {
-                let s = s.clone();
-                self.advance();
-                Ok(AstWhenPattern::StringLit(s))
-            }
-            Token::LParen => {
-                // Tuple pattern: (sub, sub, ...)
-                self.advance();
-                let mut subs = Vec::new();
-                while !matches!(self.peek_tok(), Token::RParen | Token::Eof) {
-                    let sub = self.parse_when_sub_pattern()?;
-                    subs.push(sub);
-                    if matches!(self.peek_tok(), Token::Comma) {
-                        self.advance();
-                    }
-                }
-                self.expect(&Token::RParen)?;
-                Ok(AstWhenPattern::Tuple(subs))
-            }
-            Token::LBracket => {
-                // Slice pattern: [a, b, ..rest]
-                self.advance();
-                let mut prefix = Vec::new();
-                let mut rest = None;
-                while !matches!(self.peek_tok(), Token::RBracket | Token::Eof) {
-                    if matches!(self.peek_tok(), Token::DotDot) {
-                        self.advance();
-                        if matches!(self.peek_tok(), Token::Ident(_)) {
-                            rest = Some(self.expect_ident()?.name);
-                        }
-                        break;
-                    }
-                    let sub = self.parse_when_sub_pattern()?;
-                    prefix.push(sub);
-                    if matches!(self.peek_tok(), Token::Comma) {
-                        self.advance();
-                    }
-                }
-                self.expect(&Token::RBracket)?;
-                Ok(AstWhenPattern::Slice { prefix, rest })
-            }
-            _ => Err(ParseError::UnexpectedToken {
-                expected: "sub-pattern (wildcard, literal, range, identifier, enum variant, tuple, or slice)".to_owned(),
-                found: format!("{}", self.peek_tok()),
-                span: self.current_span(),
-            }),
-        }
-    }
-
-    /// Parse a complete when pattern (handles or-patterns at top level).
-    fn parse_when_pattern(&mut self) -> Result<AstWhenPattern, ParseError> {
-        let mut patterns = vec![self.parse_when_sub_pattern()?];
-        while matches!(self.peek_tok(), Token::Pipe) {
-            self.advance(); // consume '|'
-            let next_pat = self.parse_when_sub_pattern()?;
-            patterns.push(next_pat);
-        }
-        if patterns.len() == 1 {
-            Ok(patterns.pop().unwrap())
-        } else {
-            Ok(AstWhenPattern::Or(patterns))
-        }
-    }
-
     /// Desugar `f"Hello {name}! You are {age} years old."` into nested `concat` calls.
     /// Supports full expressions inside `{...}` with optional type ascription `{expr: Type}`.
     /// Each placeholder is wrapped with `to_str(expr)` so any type can be interpolated.
-    fn desugar_fstring(&self, raw: &str, span: Span) -> AstExpr {
+    ///
+    /// `raw` is the literal's text as written, escapes included (`lex_fstring`):
+    /// each part is unescaped here, and each expression is lexed at its own
+    /// position in the file, so an error inside `{...}` points there.
+    fn desugar_fstring(&mut self, raw: &str, span: Span) -> AstExpr {
         // Split raw into alternating text/expr parts.
         #[derive(Debug)]
         enum Part {
             Text(String),
             Expr {
                 expr_str: String,
+                /// Where the expression starts in the file.
+                at: u32,
+                /// `{..}`, braces included: the `to_str` call's span, so it
+                /// is not the expression's own (they have different types).
+                braces: Span,
+                /// The expression and its type ascription: the cast's span.
+                ascribed: Span,
                 ty_annotation: Option<AstType>,
+                spec: Option<FormatSpec>,
             },
         }
+        fn unescape(s: &str) -> String {
+            let mut out = String::with_capacity(s.len());
+            let mut chars = s.chars();
+            while let Some(c) = chars.next() {
+                if c != '\\' {
+                    out.push(c);
+                    continue;
+                }
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    // `\u{e9}`, which the lexer has checked.
+                    Some('u') => {
+                        let digits: String = chars.by_ref().take_while(|c| *c != '}').collect();
+                        let number = u32::from_str_radix(digits.trim_start_matches('{'), 16);
+                        out.extend(number.ok().and_then(char::from_u32));
+                    }
+                    Some(other) => out.push(other),
+                    None => out.push('\\'),
+                }
+            }
+            out
+        }
+        // The content starts after `f"`.
+        let content_start = span.start.0 + 2;
         let mut parts: Vec<Part> = Vec::new();
         let mut cur = String::new();
-        let mut chars = raw.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '{' {
+        let mut chars = raw.char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
+            if c == '\\' {
+                // The braces of `\u{e9}` hold no expression.
+                cur.push(c);
+                let escaped = chars.next().map(|(_, c)| c);
+                cur.extend(escaped);
+                if escaped == Some('u') {
+                    for (_, c) in chars.by_ref() {
+                        cur.push(c);
+                        if c == '}' {
+                            break;
+                        }
+                    }
+                }
+            } else if c == '{' {
                 if !cur.is_empty() {
-                    parts.push(Part::Text(cur.clone()));
+                    parts.push(Part::Text(unescape(&cur)));
                     cur.clear();
                 }
-                let mut expr_content = String::new();
-                for ic in chars.by_ref() {
+                let open = i + 1;
+                let mut close = raw.len();
+                for (j, ic) in chars.by_ref() {
                     if ic == '}' {
+                        close = j;
                         break;
                     }
-                    expr_content.push(ic);
                 }
-                let expr_content = expr_content.trim();
+                let verbatim = &raw[open..close];
+                let leading = verbatim.len() - verbatim.trim_start().len();
+                let at = content_start + (open + leading) as u32;
+                let braces = Span::new(
+                    content_start + i as u32,
+                    content_start + (close + 1).min(raw.len()) as u32,
+                );
+                let ascribed = Span::new(
+                    at,
+                    content_start + (open + leading + verbatim.trim().len()) as u32,
+                );
+                let expr_content = unescape(verbatim.trim());
+                let expr_content = expr_content.as_str();
                 if !expr_content.is_empty() {
-                    // Check for type ascription: expr:Type
-                    let (expr_str, ty_annotation) = if let Some(colon_pos) = expr_content.rfind(':')
-                    {
-                        // Check if this is a type ascription (not a ternary or similar)
-                        let before_colon = &expr_content[..colon_pos].trim();
-                        let after_colon = &expr_content[colon_pos + 1..].trim();
-                        // Simple heuristic: if after colon looks like a type, treat as annotation
-                        if !after_colon.is_empty()
-                            && (after_colon.chars().next().unwrap().is_uppercase()
-                                || after_colon.starts_with("list<")
-                                || after_colon.starts_with("map<")
-                                || after_colon.starts_with("option<")
-                                || after_colon.starts_with("result<")
-                                || after_colon.starts_with("tensor<")
-                                || after_colon.starts_with("chan<")
-                                || after_colon.starts_with("atomic<")
-                                || after_colon.starts_with("mutex<"))
-                        {
-                            let ty = self.parse_type_annotation(after_colon, span);
-                            (before_colon.to_string(), Some(ty))
-                        } else {
-                            (expr_content.to_string(), None)
+                    // What follows a `:` outside any bracket or string: a type
+                    // (`{xs: list<i64>}`) or a format (`{x:.2f}`).
+                    let mut spec = None;
+                    let (expr_str, ty_annotation) = match top_level_colon(expr_content) {
+                        None => (expr_content.to_string(), None),
+                        Some(colon_pos) => {
+                            let before_colon = expr_content[..colon_pos].trim();
+                            let after_raw = &expr_content[colon_pos + 1..];
+                            let after_colon = after_raw.trim();
+                            // Where it starts in the file (exact when the
+                            // expression before it has no escapes).
+                            let type_at = at
+                                + (colon_pos + 1 + after_raw.len() - after_raw.trim_start().len())
+                                    as u32;
+                            let is_type = after_colon.starts_with(char::is_uppercase)
+                                || [
+                                    "list<", "map<", "option<", "result<", "tensor<", "chan<",
+                                    "atomic<", "mutex<",
+                                ]
+                                .iter()
+                                .any(|t| after_colon.starts_with(t))
+                                || matches!(
+                                    after_colon,
+                                    "i8" | "u8"
+                                        | "i32"
+                                        | "u32"
+                                        | "i64"
+                                        | "u64"
+                                        | "usize"
+                                        | "f32"
+                                        | "f64"
+                                        | "bool"
+                                        | "str"
+                                );
+                            if is_type {
+                                let ty = self.parse_type_annotation(after_colon, type_at);
+                                (before_colon.to_string(), Some(ty))
+                            } else {
+                                match FormatSpec::parse(after_raw) {
+                                    Ok(f) => spec = Some(f),
+                                    Err(why) => self.errors.push(bad_format(
+                                        after_colon,
+                                        why,
+                                        Span::new(type_at, type_at + after_colon.len() as u32),
+                                    )),
+                                }
+                                (before_colon.to_string(), None)
+                            }
                         }
-                    } else {
-                        (expr_content.to_string(), None)
                     };
                     parts.push(Part::Expr {
                         expr_str,
+                        at,
+                        braces,
+                        ascribed,
                         ty_annotation,
+                        spec,
                     });
                 }
             } else {
@@ -5483,11 +5057,12 @@ impl<'t> Parser<'t> {
             }
         }
         if !cur.is_empty() {
-            parts.push(Part::Text(cur));
+            parts.push(Part::Text(unescape(&cur)));
         }
 
         // Helper: build an AstExpr for a single part.
-        let make_part = |p: &Part| -> AstExpr {
+        let mut problems: Vec<ParseError> = Vec::new();
+        let mut make_part = |p: &Part| -> AstExpr {
             match p {
                 Part::Text(s) => AstExpr::StringLit {
                     value: s.clone(),
@@ -5495,37 +5070,52 @@ impl<'t> Parser<'t> {
                 },
                 Part::Expr {
                     expr_str,
+                    at,
+                    braces,
+                    ascribed,
                     ty_annotation,
+                    spec,
                 } => {
-                    // Parse the expression string
-                    let expr_tokens = crate::parser::lexer::Lexer::new(expr_str)
+                    let expr_span = Span::new(*at, *at + expr_str.len() as u32);
+                    // Parse the expression string, its tokens placed where
+                    // the expression is in the file.
+                    let mut expr_tokens = crate::parser::lexer::Lexer::new(expr_str)
                         .tokenize()
                         .unwrap_or_default();
+                    for tok in &mut expr_tokens {
+                        tok.span = Span::new(tok.span.start.0 + *at, tok.span.end.0 + *at);
+                    }
                     let mut expr_parser = Parser::new(&expr_tokens);
-                    let mut expr = expr_parser.parse_expr().unwrap_or_else(|_| {
-                        // Fallback to identifier if parsing fails
-                        AstExpr::Ident(crate::parser::ast::Ident {
+                    let mut expr = match expr_parser.parse_expr() {
+                        Ok(e) => {
+                            // `{a b}` showed `a` and dropped the rest.
+                            if !matches!(expr_parser.peek_tok(), Token::Eof) {
+                                problems.push(ParseError::UnexpectedToken {
+                                    expected: "`}` after the expression".to_owned(),
+                                    found: format!("{}", expr_parser.peek_tok()),
+                                    span: expr_parser.current_span(),
+                                });
+                            }
+                            e
+                        }
+                        // The name lookup reports it.
+                        Err(_) => AstExpr::Ident(crate::parser::ast::Ident {
                             name: expr_str.clone(),
-                            span,
-                        })
-                    });
+                            span: expr_span,
+                        }),
+                    };
                     // Apply type annotation if present (via `to` cast)
                     if let Some(ty) = ty_annotation {
                         expr = AstExpr::Cast {
                             expr: Box::new(expr),
                             ty: ty.clone(),
-                            span,
+                            span: *ascribed,
                         };
                     }
                     // Wrap with to_str for interpolation
-                    AstExpr::Call {
-                        callee: Ident {
-                            name: "to_str".into(),
-                            span,
-                        },
-                        args: vec![expr],
-                        named_args: vec![],
-                        span,
+                    match spec {
+                        Some(f) => f.apply(expr, *braces),
+                        None => call_builtin("to_str", vec![expr], *braces),
                     }
                 }
             }
@@ -5552,19 +5142,153 @@ impl<'t> Parser<'t> {
                 span,
             };
         }
+        self.errors.append(&mut problems);
         expr
     }
 
-    /// Parse a type annotation string (e.g., "i64", "list<f64>") into an AstType.
-    fn parse_type_annotation(&self, type_str: &str, span: Span) -> AstType {
-        let tokens = crate::parser::lexer::Lexer::new(type_str)
+    /// Parse a type annotation string (e.g., "i64", "list<f64>") into an AstType,
+    /// placed at `at` in the file.
+    fn parse_type_annotation(&self, type_str: &str, at: u32) -> AstType {
+        let mut tokens = crate::parser::lexer::Lexer::new(type_str)
             .tokenize()
             .unwrap_or_default();
+        for tok in &mut tokens {
+            tok.span = Span::new(tok.span.start.0 + at, tok.span.end.0 + at);
+        }
         let mut ty_parser = Parser::new(&tokens);
-        ty_parser
-            .parse_type()
-            .unwrap_or(AstType::Named(type_str.to_string(), span))
+        ty_parser.parse_type().unwrap_or(AstType::Named(
+            type_str.to_string(),
+            Span::new(at, at + type_str.len() as u32),
+        ))
     }
+}
+
+// ---------------------------------------------------------------------------
+// f-string formats
+// ---------------------------------------------------------------------------
+
+/// `name(args)`, a call the parser writes.
+fn call_builtin(name: &str, args: Vec<AstExpr>, span: Span) -> AstExpr {
+    AstExpr::Call {
+        callee: Ident {
+            name: name.to_owned(),
+            span,
+        },
+        args,
+        named_args: vec![],
+        span,
+    }
+}
+
+/// The last `:` of `s` outside brackets and string literals.
+fn top_level_colon(s: &str) -> Option<usize> {
+    let (mut depth, mut quoted, mut escaped) = (0i32, false, false);
+    let mut found = None;
+    for (i, c) in s.char_indices() {
+        if quoted {
+            quoted = escaped || c != '"';
+            escaped = !escaped && c == '\\';
+            continue;
+        }
+        match c {
+            '"' => quoted = true,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ':' if depth == 0 => found = Some(i),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// What follows the colon in `{x:>8.2f}`: `[< ^ >][0][width][.digits][f]`.
+#[derive(Clone, Debug, PartialEq)]
+struct FormatSpec {
+    align: Option<char>,
+    zeros: bool,
+    width: usize,
+    digits: Option<usize>,
+}
+
+impl FormatSpec {
+    fn parse(text: &str) -> Result<Self, &'static str> {
+        let mut rest = text.trim();
+        let take_number = |rest: &mut &str| {
+            let n = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            let (digits, after) = rest.split_at(n);
+            *rest = after;
+            digits.parse::<usize>().ok()
+        };
+        let align = rest.chars().next().filter(|c| "<^>".contains(*c));
+        if align.is_some() {
+            rest = &rest[1..];
+        }
+        let zeros = rest.starts_with('0') && rest[1..].starts_with(|c: char| c.is_ascii_digit());
+        let width = take_number(&mut rest).unwrap_or(0);
+        let digits = match rest.strip_prefix('.') {
+            None => None,
+            Some(after) => {
+                rest = after;
+                Some(take_number(&mut rest).ok_or("the `.` needs a number of decimals after it")?)
+            }
+        };
+        rest = match rest.strip_prefix('f') {
+            Some(_) if digits.is_none() => {
+                return Err("`f` needs the number of decimals, as in `.2f`")
+            }
+            Some(after) => after,
+            // `{n:3d}`: a whole number.
+            None if digits.is_none() => rest.strip_prefix('d').unwrap_or(rest),
+            None => rest,
+        };
+        if !rest.is_empty() {
+            return Err("only an alignment (`<`, `^`, `>`), a width and `.2f` are understood");
+        }
+        if align.is_none() && width == 0 && digits.is_none() {
+            return Err("it says nothing");
+        }
+        Ok(FormatSpec {
+            align,
+            zeros,
+            width,
+            digits,
+        })
+    }
+
+    /// `x` as text in this format.
+    fn apply(&self, x: AstExpr, span: Span) -> AstExpr {
+        let int = |n: usize| AstExpr::IntLit {
+            value: n as i64,
+            span: Span::at(span.start.0),
+        };
+        let text = match self.digits {
+            Some(d) => call_builtin("iris_fmt_fixed", vec![x, int(d)], span),
+            None => call_builtin("to_str", vec![x], span),
+        };
+        if self.width == 0 {
+            return text;
+        }
+        let side = match self.align {
+            Some('<') => 0,
+            Some('^') => 1,
+            _ if self.zeros => 3,
+            Some(_) => 2,
+            None if self.digits.is_some() => 2,
+            // Decided by the value's type when the call is lowered.
+            None => 4,
+        };
+        let at = Span::at(span.start.0);
+        call_builtin("iris_fmt_pad", vec![text, int(self.width), int(side)], at)
+    }
+}
+
+fn bad_format(text: &str, why: &str, span: Span) -> ParseError {
+    ParseError::rich(
+        "E0005",
+        crate::diagnostics::Diagnostic::error(format!("`{text}` is not a format: {why}"))
+            .with_primary_span(span.start.0, span.end.0, None)
+            .with_help("formats look like `{x:.2f}`, `{n:>6}`, `{n:06}` or `{name:<12}`"),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -5592,6 +5316,67 @@ mod tests {
         let (_module, errors) = parser.parse_module_recovering();
         assert!(!errors.is_empty(), "expected parse errors but got none");
         errors
+    }
+
+    // -- Where a statement ends -------------------------------------------
+
+    #[test]
+    fn a_statement_ends_at_a_semicolon_a_line_break_or_the_end_of_its_block() {
+        for body in [
+            "val a = 6; val b = a; b",
+            "val a = 6\n val b = a\n b",
+            "var a = 6; a = 7; a += 1; a",
+            "val (a, b) = (1, 2); val [c, ..rest] = [a, b]; c",
+            "if true { return 1 } return 2",
+            "for i in 0..3 { if i > 1 { break } continue } 0",
+            "val a = 6 // the rest is a comment\n a",
+            "val a = 6 /// so is this\n a",
+            "val a = 6\n // one\n /// two\n a",
+            "val a = 6\n    + 1\n a",
+        ] {
+            parse_ok(&format!("def f() -> i64 {{ {body} }}"));
+        }
+    }
+
+    #[test]
+    fn a_second_statement_on_a_line_needs_a_semicolon() {
+        for body in [
+            "val b = 6 & 3\n b",
+            "val b = 6 3\n b",
+            "val b = 6 println(b)\n b",
+            "val (a, b) = (1, 2) 3\n b",
+            "val [a, ..rest] = [1, 2] 3\n a",
+            "var b = 6\n b = b & 3\n b",
+            "var b = 6\n b += 1 & 3\n b",
+            "return 6 & 3",
+            "6 & 3",
+            "defer println(1) println(2)\n 0",
+        ] {
+            parse_err(&format!("def f() -> i64 {{ {body} }}"));
+        }
+    }
+
+    // -- Doc comments inside declarations ---------------------------------
+
+    #[test]
+    fn parse_doc_comments_on_fields_and_variants() {
+        let m = parse_ok(
+            "record R {\n    /// the x\n    x: i64 = 1,\n    /// the y\n    y: f64,\n    /// trailing\n}\n\
+             choice C {\n    /// first\n    A,\n    /// with a payload\n    B(i64, str),\n    /// trailing\n}\n",
+        );
+        let fields: Vec<&str> = m.structs[0]
+            .fields
+            .iter()
+            .map(|f| f.name.name.as_str())
+            .collect();
+        assert_eq!(fields, ["x", "y"]);
+        let variants: Vec<&str> = m.enums[0]
+            .variants
+            .iter()
+            .map(|v| v.name.name.as_str())
+            .collect();
+        assert_eq!(variants, ["A", "B"]);
+        assert_eq!(m.enums[0].variants[1].fields.len(), 2);
     }
 
     // -- Structured block scopes -------------------------------------------
@@ -5935,6 +5720,29 @@ mod tests {
             },
             ref other => panic!("expected AstType::RefMut, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn line_start_paren_after_field_access_is_a_new_expression() {
+        // `x = r.action` then a line `(7, 2)`: an assignment, then the block's
+        // tuple. It used to parse as the method call `r.action(7, 2)`.
+        let m = parse_ok(
+            "def f(r: Step) -> (i64, i64) {\n    var x = 0\n    x = r.action\n    (7, 2)\n}",
+        );
+        let body = &m.functions[0].body;
+        assert_eq!(body.stmts.len(), 2);
+        assert!(matches!(
+            &body.stmts[1],
+            AstStmt::Assign { value, .. } if matches!(value.as_ref(), AstExpr::FieldAccess { .. })
+        ));
+        assert!(matches!(body.tail.as_deref(), Some(AstExpr::Tuple { .. })));
+        // On the same line it is still a method call, and a `.` that starts
+        // a line still continues the expression before it.
+        let m2 = parse_ok("def g(r: Step) -> i64 {\n    val y = r\n        .scaled(2)\n    y\n}");
+        assert!(matches!(
+            &m2.functions[0].body.stmts[0],
+            AstStmt::Let { init, .. } if matches!(init.as_ref(), AstExpr::MethodCall { .. })
+        ));
     }
 
     #[test]

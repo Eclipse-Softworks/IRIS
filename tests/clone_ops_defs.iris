@@ -1,0 +1,14 @@
+// A choice brought by clone_ops_mid.iris (support module for
+// test_clone_across_brings.iris).
+
+pub choice Op {
+    Inc(i64),
+    Dec(i64),
+}
+
+pub def op_value(o: &Op) -> i64 {
+    when o {
+        Op.Inc(n) => n,
+        Op.Dec(n) => 0 - n,
+    }
+}

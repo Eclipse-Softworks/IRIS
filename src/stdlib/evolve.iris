@@ -1,0 +1,148 @@
+/// First-class governed self-evolution API (`std.evolve`).
+///
+/// Exposes the IRIS 7-gate evolution coordinator, SHA-256-pinned constitution
+/// enforcement, state-carrying rollback, and tamper-evident audit chain
+/// verification to host IRIS programs.
+///
+/// Standalone native binaries without a compiler/evolution host fail closed.
+/// Evolution candidates attempting to import `std.evolve` are rejected at Gate 2.
+
+pub record EvolveHost {
+    handle: i64,
+}
+
+extern def iris_evolve_open(manifest_json: str, baseline_source: str, constitution_text: str, scenarios_json: str, audit_path: str) -> i64 effect io, alloc
+extern def iris_evolve_call(handle: i64, gateway: str, input_json: str) -> str effect io, alloc
+extern def iris_evolve_propose(handle: i64, candidate_source: str) -> str effect io, alloc
+extern def iris_evolve_rollback(handle: i64) -> str effect io, alloc
+extern def iris_evolve_generation(handle: i64) -> i64 effect io
+extern def iris_evolve_audit_verify(audit_path: str) -> str effect io, alloc
+extern def iris_evolve_close(handle: i64) -> i64 effect io
+
+/// Open a governed evolution host with a pinned manifest, baseline program,
+/// constitution text, canary scenarios, and tamper-evident JSONL audit log path.
+pub def evolve_open(
+    manifest_json: &str,
+    baseline_source: &str,
+    constitution_text: &str,
+    scenarios_json: &str,
+    audit_path: &str,
+) -> result<EvolveHost, str> effect io, alloc {
+    val h = iris_evolve_open(manifest_json, baseline_source, constitution_text, scenarios_json, audit_path);
+    if h == -2 {
+        return err("the library iris_evolve_host was not found: put it beside the program, or give its path in IRIS_EVOLVE_LIB")
+    }
+    if h < 0 {
+        return err("the evolution host refused the manifest, baseline, scenarios or audit path; stderr says why")
+    }
+    ok(EvolveHost { handle: h })
+}
+
+/// Invoke an exported gateway on the currently active generation, returning JSON.
+pub def evolve_call(host: &EvolveHost, gateway: &str, input_json: &str) -> str effect io, alloc {
+    iris_evolve_call(host.handle, gateway, input_json)
+}
+
+/// Submit a candidate IRIS source string through the 7-gate pipeline. Returns JSON receipt.
+pub def evolve_propose(host: &EvolveHost, candidate_source: &str) -> str effect io, alloc {
+    iris_evolve_propose(host.handle, candidate_source)
+}
+
+/// Roll back to the prior generation carrying live state backward. Returns JSON receipt.
+pub def evolve_rollback(host: &EvolveHost) -> str effect io, alloc {
+    iris_evolve_rollback(host.handle)
+}
+
+/// Return the currently active generation number (1-indexed), or -1 on error.
+pub def evolve_generation(host: &EvolveHost) -> i64 effect io {
+    iris_evolve_generation(host.handle)
+}
+
+/// Verify the SHA-256 hash chain of an evolution audit JSONL file. Returns JSON report.
+pub def evolve_audit_verify(audit_path: &str) -> str effect io, alloc {
+    iris_evolve_audit_verify(audit_path)
+}
+
+/// Close the evolution host and release all generation resources.
+pub def evolve_close(host: &EvolveHost) -> i64 effect io {
+    iris_evolve_close(host.handle)
+}
+
+// ---------------------------------------------------------------------------
+// The receipts as values
+// ---------------------------------------------------------------------------
+
+extern def iris_json_query(json: str, path: str) -> str effect alloc
+
+/// What became of a candidate. When it was not accepted, `gate` names the test
+/// that it failed and `detail` says why; the running program is unchanged.
+pub record EvolveOutcome {
+    accepted: bool,
+    /// The generation now running.
+    generation: i64,
+    gate: str,
+    detail: str,
+}
+
+/// `evolve_propose`, with the receipt as a value.
+pub def evolve_try(host: &EvolveHost, candidate_source: &str) -> EvolveOutcome effect io, alloc {
+    val receipt = iris_evolve_propose(host.handle, candidate_source)
+    EvolveOutcome {
+        accepted: iris_json_query(receipt, "promoted") == "true",
+        generation: iris_evolve_generation(host.handle),
+        gate: iris_json_query(receipt, "gate"),
+        detail: iris_json_query(receipt, "detail"),
+    }
+}
+
+/// `evolve_call`, with the answer of the program (JSON), or why there is none.
+pub def evolve_ask(host: &EvolveHost, gateway: &str, input_json: &str) -> result<str, str> effect io, alloc {
+    val receipt = iris_evolve_call(host.handle, gateway, input_json)
+    if iris_json_query(receipt, "ok") == "true" { ok(iris_json_query(receipt, "output")) } else { err(iris_json_query(receipt, "error")) }
+}
+
+/// `evolve_rollback`, with the generation that runs again.
+pub def evolve_undo(host: &EvolveHost) -> result<i64, str> effect io, alloc {
+    val receipt = iris_evolve_rollback(host.handle)
+    if iris_json_query(receipt, "rolled_back") == "true" { ok(iris_evolve_generation(host.handle)) } else { err(iris_json_query(receipt, "error")) }
+}
+
+/// Checks an audit file and gives how many records it holds; 0 when there is no
+/// such file. Records taken away at the end are noticed only by comparing the
+/// number, or the `head_hash` of `evolve_audit_verify`, with what you noted.
+pub def evolve_audit_count(audit_path: &str) -> result<i64, str> effect io, alloc {
+    val report = iris_evolve_audit_verify(audit_path)
+    if iris_json_query(report, "ok") != "true" { return err(iris_json_query(report, "error")) }
+    when parse_i64(iris_json_query(report, "count")) { some(n) => ok(n), none => err("the report has no count") }
+}
+
+/// Tries candidates until one is accepted, at most `tries`. `next` gets the
+/// number of the attempt and the outcome of the one before, whose `gate` and
+/// `detail` tell what to change; a source of "" ends the search. It gives all
+/// outcomes, so the last tells whether there was success.
+pub def evolve_search(host: &EvolveHost, tries: i64, next: |i64, EvolveOutcome| -> str) -> list<EvolveOutcome> effect io, alloc {
+    val outcomes: list<EvolveOutcome> = list()
+    var last = EvolveOutcome { accepted: false, generation: iris_evolve_generation(host.handle), gate: "", detail: "" }
+    for attempt in 0..tries {
+        val source = next(attempt, last.clone())
+        if source == "" { break }
+        last = evolve_try(host, source)
+        list_push(outcomes, last.clone());
+        if last.accepted { break }
+    }
+    outcomes
+}
+
+/// A source with numbers in the places marked `{0}`, `{1}` and so on: a
+/// candidate from the numbers that a search such as `cma_search` of std.ml
+/// found. Each number is written with all its digits, in brackets.
+pub def evolve_fill(template: &str, numbers: &list<f64>) -> str effect alloc {
+    var out = template.clone()
+    for i in 0..len(numbers) {
+        val digits = to_str(numbers[i])
+        // 2.0 is written "2", which would be a whole number in the program.
+        val number = if is_some(find(digits, ".")) { digits } else { digits + ".0" }
+        out = out.replace("{" + to_str(i) + "}", "(" + number + ")")
+    }
+    out
+}

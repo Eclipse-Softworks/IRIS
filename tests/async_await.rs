@@ -6,6 +6,22 @@
 
 use iris::{compile, EmitKind};
 
+#[test]
+fn workers_cannot_take_tasks_from_another_scheduler() {
+    for (binding, worker) in [
+        ("leaf(8)", "spawn { println(await t) }"),
+        ("leaf(8)", "par for i in 0..2 { println(await t) }"),
+        ("[leaf(8)]", "spawn { println(await t[0]) }"),
+    ] {
+        let src = format!(
+            "async def leaf(x: i64) -> i64 {{ x + 1 }}\n\
+             def main() -> unit {{ val t = {binding}; {worker}; }}"
+        );
+        let err = compile(&src, "test", EmitKind::Ir).expect_err("cross-thread task capture");
+        assert!(err.to_string().contains("thread-local task"), "{err}");
+    }
+}
+
 // 1. async def compiles to IR (a constructor plus a state-machine poll function)
 #[test]
 fn test_async_def_compiles_to_ir() {

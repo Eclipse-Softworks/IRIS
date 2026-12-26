@@ -164,6 +164,8 @@ fn idle_config(upstream: &str) -> iris::evolution::DaemonConfig {
         serve: Some(0),
         ready: None,
         tls: None,
+        upstream_ca_pem: None,
+        cache_ttl_ms: 30_000,
     }
 }
 

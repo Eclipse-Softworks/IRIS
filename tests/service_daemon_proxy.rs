@@ -10,7 +10,15 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use iris::evolution::daemon::DaemonTlsConfig;
+use iris::evolution::tls::ensure_crypto_provider;
 use iris::evolution::{run_service_daemon, DaemonConfig};
+use rcgen::{BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{
+    ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
+};
 
 /// A service answering `hello` -- or, while `failing` is set, a 500 after a
 /// short delay.
@@ -96,6 +104,8 @@ fn the_daemon_rides_out_a_failing_service_and_recovers() {
         serve: Some(0),
         ready: Some(tx),
         tls: None,
+        upstream_ca_pem: None,
+        cache_ttl_ms: 30_000,
     };
     let daemon = std::thread::spawn(move || run_service_daemon(config));
     let (proxy, dashboard) = rx
@@ -148,4 +158,270 @@ fn the_daemon_rides_out_a_failing_service_and_recovers() {
     let written = std::fs::read_to_string(&ledger_path).expect("the ledger was written");
     assert!(written.contains("\"total_hot_swaps\""));
     let _ = std::fs::remove_file(&ledger_path);
+}
+
+#[test]
+fn service_daemon_mtls_keepalive_https_upstream_and_cache_ttl() {
+    ensure_crypto_provider();
+    let dir = std::env::temp_dir().join(format!(
+        "iris_daemon_mtls_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Generate CA + proxy/upstream server cert + client cert
+    let mut ca_params = CertificateParams::new(vec!["iris-daemon-ca".to_owned()]);
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = Certificate::from_params(ca_params).unwrap();
+
+    let mut srv_params =
+        CertificateParams::new(vec!["127.0.0.1".to_owned(), "localhost".to_owned()]);
+    srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let srv = Certificate::from_params(srv_params).unwrap();
+
+    let mut cli_params = CertificateParams::new(vec!["edge-ops-client".to_owned()]);
+    cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let cli = Certificate::from_params(cli_params).unwrap();
+
+    let ca_pem = ca.serialize_pem().unwrap();
+    let srv_pem = srv.serialize_pem_with_signer(&ca).unwrap();
+    let srv_key = srv.serialize_private_key_pem();
+    let cli_pem = cli.serialize_pem_with_signer(&ca).unwrap();
+    let cli_key = cli.serialize_private_key_pem();
+
+    let ca_path = dir.join("ca.pem");
+    let srv_path = dir.join("srv.pem");
+    let key_path = dir.join("srv.key");
+    std::fs::write(&ca_path, &ca_pem).unwrap();
+    std::fs::write(&srv_path, &srv_pem).unwrap();
+    std::fs::write(&key_path, &srv_key).unwrap();
+
+    // Start HTTPS upstream server
+    let up_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(srv_pem.as_bytes())
+        .map(|r| r.unwrap())
+        .collect();
+    let up_key = PrivateKeyDer::from_pem_slice(srv_key.as_bytes()).unwrap();
+    let up_tls_cfg = Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(up_certs, up_key)
+            .unwrap(),
+    );
+    let up_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up_port = up_listener.local_addr().unwrap().port();
+    let failing = Arc::new(AtomicU8::new(0));
+    let failing_srv = Arc::clone(&failing);
+    let stop_up = Arc::new(AtomicU8::new(0));
+    let stop_srv = Arc::clone(&stop_up);
+    up_listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        while stop_srv.load(Ordering::Relaxed) == 0 {
+            let Ok((tcp, _)) = up_listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = tcp.set_nonblocking(false);
+            let cfg = Arc::clone(&up_tls_cfg);
+            let f = Arc::clone(&failing_srv);
+            std::thread::spawn(move || {
+                let conn = ServerConnection::new(cfg).unwrap();
+                let mut tls = StreamOwned::new(conn, tcp);
+                let mut req = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match tls.read(&mut tmp) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => req.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&req);
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|l| l.split_once(':'))
+                    .filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse().ok())
+                    .unwrap_or(0);
+                let head_end = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                let mut body = req[head_end + 4..].to_vec();
+                while body.len() < content_len {
+                    let n = tls.read(&mut tmp).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&tmp[..n]);
+                }
+                let resp = if f.load(Ordering::Relaxed) == 1 {
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom".to_vec()
+                } else if head.starts_with("POST ") {
+                    let s = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let mut out = s.into_bytes();
+                    out.extend_from_slice(&body);
+                    out
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nhttps_ok!"
+                        .to_vec()
+                };
+                let _ = tls.write_all(&resp);
+                let _ = tls.flush();
+            });
+        }
+    });
+
+    // Start mTLS + HTTPS-upstream daemon with 250ms cache TTL
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cfg = DaemonConfig {
+        upstream: format!("https://127.0.0.1:{up_port}"),
+        listen: 0,
+        ticks: 25,
+        tick_ms: 120,
+        target_p99: 20.0,
+        error_budget: 0.05,
+        max_inflight: 32,
+        headless: true,
+        audit: None,
+        serve: None,
+        ready: Some(tx),
+        tls: Some(DaemonTlsConfig {
+            cert_path: srv_path,
+            key_path,
+            min_protocol: "TLS1.2".to_owned(),
+            client_ca_path: Some(ca_path.clone()),
+            require_client_cert: true,
+        }),
+        upstream_ca_pem: Some(ca_path),
+        cache_ttl_ms: 400,
+    };
+    let daemon = std::thread::spawn(move || run_service_daemon(cfg));
+    let (proxy_port, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Build mTLS Keep-Alive client and keep ONE TLS connection open across multiple requests
+    let mut roots = RootCertStore::empty();
+    for c in CertificateDer::pem_slice_iter(ca_pem.as_bytes()).map(|r| r.unwrap()) {
+        roots.add(c).unwrap();
+    }
+    let cli_certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(cli_pem.as_bytes())
+            .map(|r| r.unwrap())
+            .collect();
+    let cli_key = PrivateKeyDer::from_pem_slice(cli_key.as_bytes()).unwrap();
+    let client_cfg = Arc::new(
+        ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(cli_certs, cli_key)
+            .unwrap(),
+    );
+
+    let tcp = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+    let conn = ClientConnection::new(
+        client_cfg,
+        ServerName::try_from("localhost").unwrap().to_owned(),
+    )
+    .unwrap();
+    let mut tls_cli = StreamOwned::new(conn, tcp);
+    let mut rx_buf = Vec::new();
+
+    let send_recv = |s: &mut StreamOwned<ClientConnection, TcpStream>,
+                     buf: &mut Vec<u8>,
+                     raw_req: &[u8]|
+     -> (u16, String, Vec<u8>) {
+        s.write_all(raw_req).unwrap();
+        s.flush().unwrap();
+        let mut tmp = [0u8; 4096];
+        let end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            let n = s.read(&mut tmp).unwrap();
+            assert!(n > 0, "Keep-Alive mTLS socket closed prematurely");
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+        let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let cl: usize = head
+            .lines()
+            .find_map(|l| l.split_once(':'))
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.trim().parse().ok())
+            .unwrap_or(0);
+        let mut rest = buf.split_off(end + 4);
+        buf.clear();
+        while rest.len() < cl {
+            let n = s.read(&mut tmp).unwrap();
+            rest.extend_from_slice(&tmp[..n]);
+        }
+        let body = rest[..cl].to_vec();
+        rest.drain(..cl);
+        *buf = rest;
+        (status, head, body)
+    };
+
+    // 1. Healthy GET via HTTPS upstream + chunked POST on the SAME mTLS Keep-Alive socket!
+    let (st, head, body) = send_recv(
+        &mut tls_cli,
+        &mut rx_buf,
+        b"GET /ttl-test HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(body, b"https_ok!");
+    assert!(
+        head.to_ascii_lowercase().contains("connection: keep-alive"),
+        "{head}"
+    );
+
+    let (st, _, body) = send_recv(
+        &mut tls_cli,
+        &mut rx_buf,
+        b"POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nCHUNK\r\n0\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(body, b"CHUNK");
+
+    // 2. Induce upstream failure -> wait until daemon enters cache policy & serves X-Iris-Cache: hit
+    failing.store(1, Ordering::Relaxed);
+    let mut saw_cache_hit = false;
+    let dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl {
+        // Re-warm with short GET only if not yet failing? Trigger brownout on `/err` so `/ttl-test` isn't re-inserted, OR probe `/err`
+        let _ = send_recv(
+            &mut tls_cli,
+            &mut rx_buf,
+            b"GET /trigger-err HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        let (st, h, b) = send_recv(
+            &mut tls_cli,
+            &mut rx_buf,
+            b"GET /ttl-test HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        if st == 200 && h.contains("X-Iris-Cache: hit") && b == b"https_ok!" {
+            saw_cache_hit = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw_cache_hit, "expected mTLS cache hit from HTTPS upstream");
+
+    // 3. Sleep past cache_ttl_ms (400ms) -> stale cache entry expires and forwards to failing upstream (500)
+    std::thread::sleep(Duration::from_millis(480));
+    let (st, h, _) = send_recv(
+        &mut tls_cli,
+        &mut rx_buf,
+        b"GET /ttl-test HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(
+        st, 500,
+        "expected expired cache to fall back to upstream error, got headers:\n{h}"
+    );
+
+    drop(tls_cli);
+    stop_up.store(1, Ordering::Relaxed);
+    let ledger = daemon.join().unwrap().unwrap();
+    assert_eq!(ledger.total_ticks, 25);
+    let _ = std::fs::remove_dir_all(&dir);
 }

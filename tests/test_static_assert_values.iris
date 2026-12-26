@@ -1,0 +1,106 @@
+// A `static_assert` condition has the value it has in the program: in its
+// declared types, with records, choices, `when`, lists, maps and methods.
+static_assert(SIZES[1] == 64, "at the top of the file")
+
+const SIZES: [i64; 3] = [32, 64, 128]
+const LOW: u8 = 200
+const NEAR: f32 = 0.1
+const BIG: u64 = 18446744073709551615
+const ORIGIN: Point = Point { x: 3, y: 4 }
+const NAMES: list<str> = ["ab", "cde"]
+
+record Point {
+    x: i64,
+    y: i64,
+}
+
+choice Shape {
+    Circle(i64),
+    Square(i64),
+    Empty,
+}
+
+const def area(s: Shape) -> i64 {
+    return when s {
+        Shape.Circle(r) => r * r * 3,
+        Shape.Square(a) => a * a,
+        Shape.Empty => 0,
+    }
+}
+
+const def first_over(xs: list<i64>, limit: i64) -> i64 {
+    var found = -1
+    for x in xs {
+        if x <= limit {
+            continue
+        }
+        found = x
+        break
+    }
+    return found
+}
+
+const def norm2(p: Point) -> i64 {
+    return p.x * p.x + p.y * p.y
+}
+
+const def lengths(names: list<str>) -> map<str, i64> {
+    val m: map<str, i64> = map()
+    for n in names {
+        map_set(m, n, len(n))
+    }
+    return m
+}
+
+// Judged for each length it is used with.
+def total[T, const N: usize](xs: [T; N]) -> i64 {
+    static_assert(N > 0 && N <= 4, "between 1 and 4 elements")
+    static_assert(N * 8 < 40)
+    return N
+}
+
+def main() -> i64 {
+    // `u8` arithmetic, not `i64`.
+    static_assert(LOW - 100 == 100)
+    static_assert(band(LOW, 15) == 8)
+    static_assert((LOW to i8) == -56)
+    static_assert((300 to u8) == 44)
+    // `f32`: 0.1 is not the `f64` 0.1.
+    static_assert((NEAR to f64) != 0.1)
+    static_assert(NEAR + 0.2 == 0.3)
+    static_assert(BIG > 9223372036854775807)
+    static_assert(BIG % 10 == 5)
+
+    static_assert(area(Shape.Square(5)) == 25 && area(Shape.Empty) == 0)
+    static_assert(norm2(ORIGIN) == 25)
+    static_assert(ORIGIN.y == 4)
+    static_assert(first_over([3, 9, 12], 5) == 9)
+    static_assert(len(NAMES) == 2 && NAMES[1].to_upper() == "CDE")
+    static_assert(map_get(lengths(NAMES), "cde") == some(3))
+    static_assert([1, 2, 3].map(|x: i64| x * x).fold(0, |a: i64, b: i64| a + b) == 14)
+    static_assert(max(abs(-7), 3) == 7 && pow(2, 10) == 1024)
+    static_assert(SIZES[2] / SIZES[0] == 4)
+    const_assert(match_all(3))
+
+    // The program computes the same.
+    assert(LOW - 100 == 100)
+    assert(NEAR + 0.2 == 0.3)
+    assert(BIG % 10 == 5)
+    assert(area(Shape.Circle(2)) == 12)
+    assert(first_over([3, 9, 12], 5) == 9)
+    assert(total([1, 2, 3]) == 3)
+    assert(total(["a"]) == 1)
+    println("static assert values ok")
+    return 0
+}
+
+const def match_all(n: i64) -> bool {
+    var i = 0
+    while true {
+        i += 1
+        if i == n {
+            break
+        }
+    }
+    return i == n
+}

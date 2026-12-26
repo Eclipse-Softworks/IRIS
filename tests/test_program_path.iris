@@ -1,0 +1,12 @@
+// `args()[0]` names the program the same way on both backends: `iris run` and
+// `--emit eval` run a temporary executable natively, and it used to be that
+// file's path there and the source path in the interpreter (known-issues #171).
+
+def main() -> i64 {
+    val given = args()
+    assert(list_len(given) >= 1)
+    val program = given[0]
+    assert(ends_with(program, "test_program_path.iris"), "args()[0] = " + program)
+    println("program path ok")
+    return 0
+}

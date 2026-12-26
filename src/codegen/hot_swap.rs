@@ -170,6 +170,18 @@ impl ProgramLease {
             .call_str_1(self.symbol(gateway)?, value)
     }
 
+    pub fn call_bytes_1(&self, gateway: &str, input: &[u8]) -> Result<Vec<u8>, CodegenError> {
+        self.generation
+            .module
+            .call_bytes_1(self.symbol(gateway)?, input)
+    }
+
+    pub fn call_f64_list_1(&self, gateway: &str, input: &[f64]) -> Result<Vec<f64>, CodegenError> {
+        self.generation
+            .module
+            .call_f64_list_1(self.symbol(gateway)?, input)
+    }
+
     /// The program state of this generation, for handoff to the next.
     pub fn read_state(
         &self,

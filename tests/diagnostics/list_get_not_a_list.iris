@@ -1,0 +1,8 @@
+// expect: E0110 at 6:26
+// message: `list_get` takes a list, but this argument is `i64`
+
+def main() -> i64 {
+    val count = 3
+    val first = list_get(count, 0)
+    return first
+}

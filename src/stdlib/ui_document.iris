@@ -1,0 +1,621 @@
+// Retained documents shared by the declarative tree and editor commands.
+pub bring std.ui_protocol
+
+/// A revision indexes text by Unicode scalar, including newlines.
+pub record UiRevision {
+    text: str = "",
+    marks: list<i64> = list(),
+    anchor: i64 = 0,
+    caret: i64 = 0,
+    typing: i64 = 0,
+    top: i64 = 0,
+    left: i64 = 0,
+}
+
+/// Keep one document per editor outside the render loop. Commands mutate its history.
+pub record UiDocument {
+    code: bool,
+    history: list<UiRevision>,
+    future: list<UiRevision>,
+}
+
+/// Create a rich text or IRIS code document. CRLF becomes LF and tabs use four spaces.
+pub def ui_document(text: &str, code: bool) -> UiDocument effect alloc {
+    val clean = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    val marks: list<i64> = list()
+    for _i in 0..list_len(str_chars(clean)) { list_push(marks, 0) }
+    return UiDocument {
+        code: code,
+        history: list(UiRevision { text: clean, marks: marks }),
+        future: list(),
+    }
+}
+
+/// Read the current text, selection, scroll position and per-character style mask.
+pub def ui_revision(doc: UiDocument) -> UiRevision effect alloc {
+    return list_get(doc.history, list_len(doc.history) - 1)
+}
+
+def edit_bound(n: i64, limit: i64) -> i64 {
+    return if n < 0 {
+        0
+    } else if n > limit {
+        limit
+    } else {
+        n
+    }
+}
+
+def edit_commit(doc: UiDocument, item: UiRevision, checkpoint: bool) -> i64 effect alloc {
+    if checkpoint {
+        if list_len(doc.history) >= 101 {
+            val _old = list_remove(doc.history, 0)
+        }
+        list_push(doc.history, item)
+        while list_len(doc.future) > 0 {
+            val _discard = list_pop(doc.future)
+        }
+    } else {
+        list_set(doc.history, list_len(doc.history) - 1, item)
+    }
+    return item.caret
+}
+
+/// Select [anchor, caret), allowing a backward selection.
+pub def ui_editor_select(doc: UiDocument, anchor: i64, caret: i64) -> i64 effect alloc {
+    val r = ui_revision(doc)
+    val n = list_len(r.marks)
+    val at = edit_bound(caret, n)
+    val mark = if at > 0 { list_get(r.marks, at - 1) } else { 0 }
+    return edit_commit(
+        doc,
+        UiRevision {
+            text: r.text,
+            marks: r.marks,
+            anchor: edit_bound(anchor, n),
+            caret: at,
+            typing: mark,
+            top: r.top,
+            left: r.left,
+        },
+        false,
+    )
+}
+
+def edit_start(r: UiRevision) -> i64 {
+    return if r.anchor < r.caret { r.anchor } else { r.caret }
+}
+
+def edit_end(r: UiRevision) -> i64 {
+    return if r.anchor > r.caret { r.anchor } else { r.caret }
+}
+
+def edit_part(chars: list<str>, start: i64, end: i64) -> str effect alloc {
+    val part: list<str> = list()
+    for i in start..end { list_push(part, list_get(chars, i)) }
+    return join(part, "")
+}
+
+/// Extract the selected plain text.
+pub def ui_editor_selection(doc: &UiDocument) -> str effect alloc {
+    val r = ui_revision(doc)
+    return edit_part(str_chars(r.text), edit_start(r), edit_end(r))
+}
+
+def edit_replace(doc: UiDocument, start: i64, end: i64, insert: str) -> i64 effect alloc {
+    val r = ui_revision(doc)
+    val chars = str_chars(r.text)
+    val clean = insert.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    if start == end && len(clean) == 0 {
+        return r.caret
+    }
+    val marks: list<i64> = list()
+    for i in 0..start { list_push(marks, list_get(r.marks, i)) }
+    for _i in 0..list_len(str_chars(clean)) { list_push(marks, r.typing) }
+    val caret = list_len(marks)
+    for i in end..list_len(chars) { list_push(marks, list_get(r.marks, i)) }
+    val text = edit_part(chars, 0, start) + clean + edit_part(chars, end, list_len(chars))
+    return edit_commit(
+        doc,
+        UiRevision {
+            text: text,
+            marks: marks,
+            anchor: caret,
+            caret: caret,
+            typing: r.typing,
+            top: r.top,
+            left: r.left,
+        },
+        true,
+    )
+}
+
+/// Replace the current selection and preserve surrounding formatting.
+pub def ui_editor_insert(doc: UiDocument, text: &str) -> i64 effect alloc {
+    val r = ui_revision(doc)
+    return edit_replace(doc, edit_start(r), edit_end(r), text)
+}
+
+def edit_mark(mask: i64, bit: i64, enabled: bool) -> i64 {
+    if ((mask / bit) % 2 == 1) == enabled {
+        return mask
+    }
+    return if enabled { mask + bit } else { mask - bit }
+}
+
+def edit_style_bit(command: &str) -> i64 {
+    if command == "bold" {
+        return 1
+    }
+    if command == "italic" {
+        return 2
+    }
+    if command == "underline" {
+        return 4
+    }
+    if command == "strikethrough" {
+        return 8
+    }
+    if command == "superscript" {
+        return 16
+    }
+    if command == "subscript" {
+        return 32
+    }
+    if command == "clear-format" {
+        return 0
+    }
+    return -1
+}
+
+def edit_style(mask: i64, bit: i64, enable: bool) -> i64 {
+    if bit == 0 {
+        return 0
+    }
+    val changed = edit_mark(mask, bit, enable)
+    if enable && bit == 16 {
+        return edit_mark(changed, 32, false)
+    }
+    if enable && bit == 32 {
+        return edit_mark(changed, 16, false)
+    }
+    return changed
+}
+
+/// Toggle bold, italic, underline, strikethrough, superscript or subscript.
+/// Also accepts clear-format, undo, redo and select-all. Code ignores style commands.
+pub def ui_editor_command(doc: UiDocument, command: &str) -> i64 effect alloc {
+    if command == "undo" && list_len(doc.history) > 1 {
+        list_push(doc.future, list_pop(doc.history))
+        return ui_revision(doc).caret
+    }
+    if command == "redo" && list_len(doc.future) > 0 {
+        list_push(doc.history, list_pop(doc.future))
+        return ui_revision(doc).caret
+    }
+    val r = ui_revision(doc)
+    if command == "select-all" {
+        return ui_editor_select(doc, 0, list_len(r.marks))
+    }
+    val bit = edit_style_bit(command)
+    if bit < 0 || doc.code {
+        return r.caret
+    }
+    val a = edit_start(r)
+    val b = edit_end(r)
+    val first = if a == b { r.typing } else { list_get(r.marks, a) }
+    val enable = if bit > 0 { (first / bit) % 2 == 0 } else { false }
+    val marks: list<i64> = list()
+    for i in 0..list_len(r.marks) {
+        val old = list_get(r.marks, i)
+        list_push(marks, if i >= a && i < b { edit_style(old, bit, enable) } else { old })
+    }
+    return edit_commit(
+        doc,
+        UiRevision {
+            text: r.text,
+            marks: marks,
+            caret: r.caret,
+            anchor: r.anchor,
+            typing: edit_style(r.typing, bit, enable),
+            top: r.top,
+            left: r.left,
+        },
+        true,
+    )
+}
+
+def edit_at(chars: list<str>, line: i64, column: i64) -> i64 effect alloc {
+    var row = 0
+    var col = 0
+    for i in 0..list_len(chars) {
+        val newline = list_get(chars, i) == "\n"
+        if row >= line && (newline || col >= column) {
+            return i
+        }
+        if newline {
+            row = row + 1
+        }
+        col = if newline { 0 } else { col + 1 }
+    }
+    return list_len(chars)
+}
+
+def edit_pos(chars: list<str>, caret: i64) -> UiSize effect alloc {
+    var row = 0
+    var col = 0
+    for i in 0..caret {
+        if list_get(chars, i) == "\n" {
+            row = row + 1
+            col = 0
+        } else {
+            col = col + 1
+        }
+    }
+    return UiSize { w: to_f64(col), h: to_f64(row) }
+}
+
+def edit_gutter(doc: UiDocument) -> f64 {
+    return if doc.code { 56.0 } else { 12.0 }
+}
+
+def edit_scroll(doc: UiDocument, box: UiRect, delta: i64, follow: bool) -> i64 effect alloc {
+    val r = ui_revision(doc)
+    val chars = str_chars(r.text)
+    val pos = edit_pos(chars, r.caret)
+    val rows = edit_bound(((box.h - 18.0) / 20.0) to i64, 100000) + 1
+    val cols = edit_bound(((box.w - edit_gutter(doc) - 16.0) / 8.0) to i64, 100000)
+    val last = edit_pos(chars, list_len(chars)).h to i64
+    val row = pos.h to i64
+    val col = pos.w to i64
+    var top = edit_bound(r.top + delta, edit_bound(last - rows + 2, last))
+    var left = r.left
+    if follow {
+        if row < top {
+            top = row
+        }
+        if row >= top + rows - 1 {
+            top = edit_bound(row - rows + 2, row)
+        }
+        if col < left {
+            left = col
+        }
+        if col > left + cols {
+            left = col - cols
+        }
+    }
+    return edit_commit(
+        doc,
+        UiRevision {
+            text: r.text,
+            marks: r.marks,
+            caret: r.caret,
+            anchor: r.anchor,
+            typing: r.typing,
+            top: top,
+            left: left,
+        },
+        false,
+    )
+}
+
+def edit_key(doc: UiDocument, ev: HostEvent, clipboard: str) -> i64 effect alloc {
+    val r = ui_revision(doc)
+    val k = ev.key_code
+    val n = list_len(r.marks)
+    if ev.modifiers % 4 >= 2 {
+        if k == 97 {
+            return ui_editor_command(doc, "select-all")
+        }
+        if k == 98 {
+            return ui_editor_command(doc, "bold")
+        }
+        if k == 105 {
+            return ui_editor_command(doc, "italic")
+        }
+        if k == 117 {
+            return ui_editor_command(doc, "underline")
+        }
+        if k == 122 {
+            return ui_editor_command(doc, "undo")
+        }
+        if k == 121 {
+            return ui_editor_command(doc, "redo")
+        }
+        if k == 120 {
+            return ui_editor_insert(doc, "")
+        }
+        if k == 118 && len(clipboard) > 0 {
+            return ui_editor_insert(doc, clipboard)
+        }
+        return r.caret
+    }
+    if k == 1 {
+        return ui_editor_insert(doc, "\n")
+    }
+    if k == 2 || k == 11 {
+        if r.anchor != r.caret {
+            return ui_editor_insert(doc, "")
+        }
+        if k == 2 && r.caret > 0 {
+            return edit_replace(doc, r.caret - 1, r.caret, "")
+        }
+        if k == 11 && r.caret < n {
+            return edit_replace(doc, r.caret, r.caret + 1, "")
+        }
+    }
+    if k < 5 || k > 10 {
+        return r.caret
+    }
+    val chars = str_chars(r.text)
+    val pos = edit_pos(chars, r.caret)
+    val row = pos.h to i64
+    val col = pos.w to i64
+    val shift = ev.modifiers % 2 == 1
+    var at = r.caret
+    if k == 5 {
+        at = if !shift && r.anchor != r.caret { edit_start(r) } else { at - 1 }
+    }
+    if k == 6 {
+        at = if !shift && r.anchor != r.caret { edit_end(r) } else { at + 1 }
+    }
+    if k == 7 && row > 0 {
+        at = edit_at(chars, row - 1, col)
+    }
+    if k == 8 {
+        at = edit_at(chars, row + 1, col)
+    }
+    if k == 9 {
+        at = edit_at(chars, row, 0)
+    }
+    if k == 10 {
+        at = edit_at(chars, row, n)
+    }
+    return ui_editor_select(doc, if shift { r.anchor } else { at }, at)
+}
+
+/// Handle one focused editor event. The standard UI dispatcher invokes this automatically.
+pub def ui_document_event(
+    doc: UiDocument,
+    box: UiRect,
+    ev: &HostEvent,
+    clipboard: &str,
+) -> i64 effect alloc {
+    val r = ui_revision(doc)
+    if ev.kind == UiEventKind.Wheel {
+        val delta = if ev.y < 0.0 {
+            3
+        } else if ev.y > 0.0 {
+            -3
+        } else {
+            0
+        }
+        return edit_scroll(doc, box, delta, false)
+    }
+    if ev.kind == UiEventKind.TextInput {
+        val _typed = ui_editor_insert(doc, ev.text)
+    } else if ev.kind == UiEventKind.KeyDown {
+        val _key = edit_key(doc, ev, clipboard)
+    } else if ev.kind == UiEventKind.PointerDown || ev.kind == UiEventKind.PointerMove {
+        val line = r.top + (((ev.y - box.y - 9.0) / 20.0) to i64)
+        val col = r.left + (((ev.x - box.x - edit_gutter(doc) + 4.0) / 8.0) to i64)
+        val at = edit_at(str_chars(r.text), line, col)
+        val extend = ev.kind == UiEventKind.PointerMove || ev.modifiers % 2 == 1
+        val _sel = ui_editor_select(doc, if extend { r.anchor } else { at }, at)
+    }
+    return edit_scroll(doc, box, 0, true)
+}
+
+def edit_word(ch: str) -> bool {
+    return contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", ch)
+}
+
+def edit_tokens(chars: list<str>) -> list<i64> effect alloc {
+    val tokens: list<i64> = list()
+    val keywords = " pub def val var return if else for in while when bring record choice true false assert effect fn i64 f64 str bool "
+    val n = list_len(chars)
+    var i = 0
+    while i < n {
+        val ch = list_get(chars, i)
+        val start = i
+        i = i + 1
+        var token = 0
+        if ch == "/" && i < n && list_get(chars, i) == "/" {
+            token = 1
+            while i < n && list_get(chars, i) != "\n" {
+                i = i + 1
+            }
+        } else if ch == "\"" {
+            token = 2
+            while i < n && list_get(chars, i) != "\n" {
+                val c = list_get(chars, i)
+                i = i + 1
+                if c == "\"" {
+                    break
+                }
+                if c == "\\" && i < n {
+                    i = i + 1
+                }
+            }
+        } else if edit_word(ch) {
+            while i < n && edit_word(list_get(chars, i)) {
+                i = i + 1
+            }
+            if contains(keywords, " " + edit_part(chars, start, i) + " ") {
+                token = 3
+            }
+            if contains("0123456789", ch) {
+                token = 4
+            }
+        }
+        for _j in start..i { list_push(tokens, token) }
+    }
+    return tokens
+}
+
+record EditPaint {
+    theme: UiTheme,
+    box: UiRect,
+    doc: UiDocument,
+    rev: UiRevision,
+    chars: list<str>,
+    tokens: list<i64>,
+}
+
+def edit_rule(buf: DrawBuffer, r: UiRect, y: f64, color: UiColor) -> DrawBuffer effect ffi, alloc {
+    return draw_cmd_line(buf, UiRect { x: r.x, y: y, w: r.x + r.w, h: y }, color, 1.0, false)
+}
+
+def edit_run(
+    p: EditPaint,
+    b: DrawBuffer,
+    r: UiRect,
+    start: i64,
+    end: i64,
+) -> DrawBuffer effect ffi, alloc {
+    val t = p.theme
+    val token = list_get(p.tokens, start)
+    val mark = if p.doc.code { 0 } else { token }
+    val color = if !p.doc.code {
+        t.fg
+    } else if token == 1 {
+        t.fg_muted
+    } else if token == 2 {
+        t.teal
+    } else if token == 3 {
+        t.cyan
+    } else if token == 4 {
+        t.amber
+    } else {
+        t.fg
+    }
+    var buf = b
+    if start >= edit_start(p.rev) && start < edit_end(p.rev) {
+        buf = draw_cmd_round_rect(
+            buf,
+            r,
+            1.0,
+            UiStyle { bg: mix_color(t.panel_alt, t.azure, 0.45) },
+        )
+    }
+    val script = (mark / 16) % 4
+    val height = if script == 0 { 20.0 } else { 13.0 }
+    val y = if script == 2 { r.y + 7.0 } else { r.y }
+    buf = draw_cmd_text(
+        buf,
+        UiRect { x: r.x, y: y, w: r.w + 4.0, h: height },
+        edit_part(p.chars, start, end),
+        UiStyle {
+            fg: color,
+            font_size: if script == 0 { 13.3 } else { 10.5 },
+            line_height: height,
+            monospace: true,
+            bold: mark % 2 == 1,
+            italic: (mark / 2) % 2 == 1,
+        },
+    )
+    if (mark / 4) % 2 == 1 {
+        buf = edit_rule(buf, r, y + height - 2.0, color)
+    }
+    if (mark / 8) % 2 == 1 {
+        buf = edit_rule(buf, r, y + height * 0.5, color)
+    }
+    return buf
+}
+
+def edit_line(
+    p: EditPaint,
+    b: DrawBuffer,
+    start: i64,
+    end: i64,
+    line: i64,
+) -> DrawBuffer effect ffi, alloc {
+    val r = p.rev
+    val y = p.box.y + 9.0 + to_f64(line - r.top) * 20.0
+    var buf = b
+    if p.doc.code {
+        buf = draw_cmd_text(
+            buf,
+            UiRect { x: p.box.x + 8.0, y: y, w: 36.0, h: 20.0 },
+            to_str(line + 1),
+            UiStyle { fg: p.theme.fg_muted, monospace: true, font_size: 12.0, align: UiAlign.End },
+        )
+    }
+    val base = p.box.x + edit_gutter(p.doc)
+    var i = start + r.left
+    while i < end {
+        val first = i
+        val token = list_get(p.tokens, i)
+        i = i + 1
+        // A small script glyph still occupies one editor column for hit testing.
+        while token < 16
+            && i < end
+            && i != r.anchor
+            && i != r.caret
+            && list_get(p.tokens, i) == token {
+            i = i + 1
+        }
+        val x = base + to_f64(first - start - r.left) * 8.0
+        buf = edit_run(p, buf, UiRect { x: x, y: y, w: to_f64(i - first) * 8.0, h: 20.0 }, first, i)
+    }
+    return buf
+}
+
+/// Draw clipped editor content, selection, line numbers and caret.
+pub def ui_paint_document(
+    doc: &UiDocument,
+    t: UiTheme,
+    box: UiRect,
+    focused: bool,
+    b: DrawBuffer,
+) -> DrawBuffer effect ffi, alloc {
+    val r = ui_revision(doc)
+    val chars = str_chars(r.text)
+    val p = EditPaint {
+        theme: t,
+        box: box,
+        doc: doc,
+        rev: r,
+        chars: chars,
+        tokens: if doc.code { edit_tokens(chars) } else { r.marks },
+    }
+    var buf = draw_cmd_round_rect(
+        b,
+        box,
+        t.radius,
+        UiStyle {
+            bg: t.surface,
+            border: if focused { t.focus_ring } else { t.border },
+            border_width: if focused { 2.0 } else { 1.0 },
+        },
+    )
+    if box.w < 20.0 || box.h < 20.0 {
+        return buf
+    }
+    buf = draw_cmd_push_clip(
+        buf,
+        UiRect { x: box.x + 5.0, y: box.y + 5.0, w: box.w - 10.0, h: box.h - 10.0 },
+    )
+    var line = 0
+    var start = 0
+    val n = list_len(chars)
+    for i in 0..(n + 1) {
+        if i == n || list_get(chars, i) == "\n" {
+            if line >= r.top {
+                if to_f64(line - r.top) * 20.0 >= box.h {
+                    break
+                }
+                buf = edit_line(p, buf, start, i, line)
+            }
+            line = line + 1
+            start = i + 1
+        }
+    }
+    if focused {
+        val pos = edit_pos(chars, r.caret)
+        val x = box.x + edit_gutter(doc) + (pos.w - to_f64(r.left)) * 8.0
+        val y = box.y + 10.0 + (pos.h - to_f64(r.top)) * 20.0
+        buf = draw_cmd_line(buf, UiRect { x: x, y: y, w: x, h: y + 18.0 }, t.cyan, 1.5, false)
+    }
+    return draw_cmd_pop_clip(buf)
+}

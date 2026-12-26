@@ -1,0 +1,61 @@
+bring std.llm
+bring std.ml
+bring std.meta
+
+def main() -> i64 {
+    val emitted = meta_emit_ir(meta_program("def main() -> i64 { 42 }"))
+    if meta_available() {
+        assert(is_ok(emitted) && len(unwrap(emitted)) > 0)
+    } else {
+        assert(is_err(emitted))
+    }
+    val msg = llm_message("user", "Hi")
+    val encoded = llm_message_json(msg)
+    assert(encoded == "{\"role\":\"user\",\"content\":\"Hi\"}")
+    val messages: list<LlmMessage> = list()
+    push(messages, msg)
+    assert(llm_messages_json(messages) == "[" + encoded + "]")
+    val tool = LlmTool { name: "count", description: "Count items", parameters_json: "{}" }
+    val tools: list<LlmTool> = list()
+    val definition = llm_tool_json(tool)
+    push(tools, tool)
+    assert(starts_with(definition, "{\"type\":\"function\""))
+    assert(llm_tools_json(tools) == "[" + definition + "]")
+    val response = LlmResponse { status: 200, content: "OK", tool_calls_json: "", raw_json: "{}" }
+    assert(len(llm_tool_calls(response)) == 0)
+    val guest = llm_client("", "", "offline", "", 100)
+    assert(unwrap(llm_authorization_headers(guest)) == "Accept: application/json\r\n")
+    val calls = "[{\"id\":\"a\",\"function\":{\"name\":\"count\",\"arguments\":\"{}\"}},{\"id\":\"b\",\"function\":{\"name\":\"read\",\"arguments\":\"[]\"}}]"
+    val parsed = llm_tool_calls(LlmResponse { status: 200, content: "", tool_calls_json: calls, raw_json: "{}" })
+    assert(len(parsed) == 2)
+    assert(list_get(parsed, 0).id == "a" && list_get(parsed, 0).name == "count")
+    assert(list_get(parsed, 1).id == "b" && list_get(parsed, 1).arguments_json == "[]")
+    assert(contains(definition, "\"description\":\"Count items\""))
+    assert(contains(definition, "\"parameters\":{}"))
+    val client = llm_client("", "", "offline", "IRIS_TEST_MISSING_LLM_KEY", 100)
+    assert(unwrap_err(llm_authorization_headers(client)) == "missing LLM API key environment variable: IRIS_TEST_MISSING_LLM_KEY")
+    assert(is_err(llm_chat_with_tools(client, messages, 0.0, 1, "[]")))
+    assert(is_err(llm_embed(client, "text")))
+
+    val data: list<f64> = list()
+    val dims: list<i64> = list()
+    val input = tensor_pair(data, dims)
+    val batch: list<MLTensor> = list()
+    val model = LocalModel { handle: 0, backend: "unsupported" }
+    assert(is_err(local_model_run(model, input)))
+    assert(is_err(local_pytorch_train_step(model, batch, batch, 0.1)))
+    assert(is_err(model_session_open("", "unsupported", "test", "1")))
+    val session = ModelSession {
+        handle: 0,
+        backend: "unsupported",
+        model_name: "test",
+        version: "1",
+        input_count: 0,
+        output_count: 0,
+    }
+    assert(is_err(model_session_run(session, input)))
+    assert(is_err(model_session_run_batch(session, batch)))
+    assert(is_err(model_session_train_step(session, batch, batch, 0.1)))
+    assert(model_session_close(session) == -1)
+    return 0
+}

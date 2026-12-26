@@ -375,8 +375,37 @@ pub(crate) fn probe_native_debugger() -> Result<String, (String, &'static str)> 
     }
 }
 
-/// The native DAP adapter to run: `IRIS_NATIVE_DAP` (a whitespace-separated
-/// command line) if set, else GDB's built-in DAP mode, else LLDB's adapter.
+/// Split quoted arguments without treating Windows path separators as escapes.
+/// Commands are passed directly to Command::new and never evaluated by a shell.
+fn adapter_args(command: &str) -> Result<Vec<String>, String> {
+    let command = command.trim();
+    if Path::new(command).is_file() {
+        return Ok(vec![command.to_owned()]);
+    }
+    let mut args = Vec::new();
+    let mut arg = String::new();
+    let mut quoted = false;
+    for ch in command.chars() {
+        if ch == '"' {
+            quoted = !quoted;
+        } else if ch.is_whitespace() && !quoted {
+            if !arg.is_empty() {
+                args.push(std::mem::take(&mut arg));
+            }
+        } else {
+            arg.push(ch);
+        }
+    }
+    if quoted {
+        return Err("unclosed quote in IRIS_NATIVE_DAP (iris.debug.nativeAdapter)".into());
+    }
+    if !arg.is_empty() {
+        args.push(arg);
+    }
+    Ok(args)
+}
+
+/// Use IRIS_NATIVE_DAP if configured, then GDB or LLDB.
 ///
 /// When `program` is provided and GDB is selected, the executable path is
 /// passed on the GDB command line (`gdb -i dap <exe>`) so GDB loads the symbol
@@ -387,15 +416,20 @@ pub(crate) fn probe_native_debugger() -> Result<String, (String, &'static str)> 
 /// `configurationDone`.
 fn native_adapter_command(program: Option<&Path>) -> Result<Vec<String>, String> {
     if let Ok(command) = std::env::var("IRIS_NATIVE_DAP") {
-        let mut parts: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
+        let mut parts = adapter_args(&command)?;
         if !parts.is_empty() {
-            if let Some(exe) = program {
-                let is_gdb_dap = Path::new(&parts[0])
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case("gdb"))
-                    && parts.iter().any(|p| p == "dap");
-                if is_gdb_dap {
+            if Path::new(&parts[0])
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("gdb"))
+            {
+                if !parts
+                    .iter()
+                    .any(|arg| arg == "dap" || arg == "--interpreter=dap" || arg == "-i=dap")
+                {
+                    parts.extend(["-i".into(), "dap".into()]);
+                }
+                if let Some(exe) = program {
                     parts.push(exe.to_string_lossy().into_owned());
                 }
             }
@@ -573,5 +607,17 @@ fn show_iris_names(message: &mut serde_json::Value) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn quoted_adapter_paths_preserve_windows_separators() {
+        assert_eq!(
+            super::adapter_args(r#""C:\Program Files\GDB\gdb.exe" -i dap"#).unwrap(),
+            [r"C:\Program Files\GDB\gdb.exe", "-i", "dap"]
+        );
+        assert!(super::adapter_args("\"unterminated").is_err());
     }
 }

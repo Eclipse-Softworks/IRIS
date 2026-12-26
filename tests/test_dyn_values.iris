@@ -1,0 +1,164 @@
+// Values behind `dyn`: calls whose result is unused, storing into a `dyn`
+// place, branches that give different records, and containers of `dyn`
+// (known-issues #222). Before, a `dyn` call whose result nobody used was
+// deleted, so its effects never happened.
+trait Shape {
+    def name(self: &Self) -> str
+    def log(self: &Self, n: i64) -> i64
+}
+
+record Dot { id: i64 }
+
+record Box2 { label: str }
+
+var trace: list<str> = list()
+
+impl Shape for Dot {
+    def name(self: &Dot) -> str { return "dot" + to_str(self.id) }
+    def log(self: &Dot, n: i64) -> i64 {
+        push(trace, f"dot{self.id}:{n}")
+        return n
+    }
+}
+
+impl Shape for Box2 {
+    def name(self: &Box2) -> str { return "box" + self.label }
+    def log(self: &Box2, n: i64) -> i64 {
+        push(trace, f"box{self.label}:{n}")
+        return n
+    }
+}
+
+record Scene { main: dyn Shape, others: list<dyn Shape> }
+
+var current: dyn Shape = Dot { id: 0 }
+
+def expect(want: str) {
+    val got = join(trace, " ")
+    assert(got == want, f"expected `{want}`, got `{got}`")
+    trace = list()
+}
+
+def log_twice(shape: &dyn Shape) {
+    shape.log(1)
+    val _unused = shape.log(2)
+    shape.log(3);
+}
+
+// ---- a call whose result is unused still runs ----
+def unused_calls() {
+    val shape: dyn Shape = Dot { id: 5 }
+    shape.log(0);
+    log_twice(&shape)
+    for _ in 0..2 { shape.log(7) }
+    val a = shape.log(8)
+    val b = shape.log(8)
+    assert(a + b == 16)
+    expect("dot5:0 dot5:1 dot5:2 dot5:3 dot5:7 dot5:7 dot5:8 dot5:8")
+}
+
+// ---- a different record can be stored in a `dyn` place ----
+def stores() {
+    var shape: dyn Shape = Dot { id: 1 }
+    shape = Box2 { label: "a" }
+    assert(shape.name() == "boxa")
+
+    var scene = Scene { main: Dot { id: 2 }, others: [Dot { id: 3 }, Box2 { label: "b" }] }
+    scene.main = Box2 { label: "c" }
+    scene.others[0] = Box2 { label: "d" }
+    push(scene.others, Dot { id: 4 })
+    assert(scene.main.name() == "boxc")
+    assert(scene.others[0].name() + scene.others[1].name() + scene.others[2].name() == "boxdboxbdot4")
+
+    var pair: (dyn Shape, list<i64>) = (Box2 { label: "u" }, [1, 2, 3])
+    pair = (Dot { id: 5 }, [4])
+    assert(pair.0.name() == "dot5" && len(pair.1) == 1)
+
+    current = Box2 { label: "now" }
+    assert(current.name() == "boxnow")
+    current.log(1)
+    expect("boxnow:1")
+}
+
+// ---- branches giving different records ----
+def by_if(first: bool) -> str {
+    val shape = if first { Dot { id: 1 } } else { Box2 { label: "z" } }
+    return shape.name()
+}
+
+def by_when(k: i64) -> str {
+    val shape: dyn Shape = when k {
+        1 => Dot { id: 1 },
+        2 => if k > 0 { Box2 { label: "two" } } else { Dot { id: 2 } },
+        _ => { val id = k * 10; Dot { id: id } },
+    }
+    return shape.name()
+}
+
+def attempt(good: bool) -> result<Dot, str> {
+    return if good { ok(Dot { id: 1 }) } else { err("four") }
+}
+
+def by_try(good: bool) -> str {
+    val shape: dyn Shape = try { attempt(good)? } catch e { Box2 { label: e } }
+    return shape.name()
+}
+
+def maybe(there: bool) -> option<Dot> {
+    return if there { some(Dot { id: 1 }) } else { none }
+}
+
+def by_default(there: bool) -> str {
+    val shape: dyn Shape = maybe(there) ?? Box2 { label: "none" }
+    return shape.name()
+}
+
+def one_given(first: bool, given: dyn Shape) -> str {
+    val shape = if first { Dot { id: 1 } } else { given }
+    return shape.name()
+}
+
+def branches() {
+    assert(by_if(true) + by_if(false) == "dot1boxz")
+    assert(by_when(1) + by_when(2) + by_when(3) == "dot1boxtwodot30")
+    assert(by_try(true) + by_try(false) == "dot1boxfour")
+    assert(by_default(true) + by_default(false) == "dot1boxnone")
+    assert(one_given(true, Box2 { label: "g" }) + one_given(false, Box2 { label: "g" }) == "dot1boxg")
+}
+
+// ---- containers of `dyn` ----
+def containers(first: bool) -> str {
+    val shapes: list<dyn Shape> = if first {
+        list(Dot { id: 1 }, Box2 { label: "a" })
+    } else {
+        [Box2 { label: "b" }, Dot { id: 2 }]
+    }
+    var out = ""
+    for shape in shapes { out = out + shape.name() + " " }
+    val chosen: option<dyn Shape> = if first { some(Dot { id: 3 }) } else { some(Box2 { label: "c" }) }
+    out = out + (chosen ?? Dot { id: 9 }).name()
+    val tried: result<dyn Shape, str> = when first { true => ok(Dot { id: 4 }), false => err("no") }
+    when tried { ok(shape) => { out = out + " " + shape.name() }, err(e) => { out = out + " " + e } }
+    val by_key: map<str, dyn Shape> = {"a": Dot { id: 5 }, "b": Box2 { label: "m" }}
+    return out + " " + (map_get(by_key, "b") ?? Dot { id: 0 }).name()
+}
+
+def first_of[T](items: list<T>, other: T) -> T {
+    return if len(items) > 0 { items[0] } else { other }
+}
+
+def main() -> i64 {
+    unused_calls()
+    stores()
+    branches()
+    assert(containers(true) == "dot1 boxa dot3 dot4 boxm")
+    assert(containers(false) == "boxb dot2 boxc no boxm")
+
+    // a generic call where one argument is `dyn` and the other a record
+    val shapes: list<dyn Shape> = [Dot { id: 7 }]
+    assert(first_of(shapes, Box2 { label: "q" }).name() == "dot7")
+    val empty: list<dyn Shape> = list()
+    assert(first_of(empty, Box2 { label: "q" }).name() == "boxq")
+    println("dyn values: all checks passed")
+    return 0
+}

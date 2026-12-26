@@ -1,0 +1,9 @@
+// expect: E0005 at 7:17
+// message: IRIS has no `&` operator
+
+def main() -> i64 {
+    val a = 6
+    // Read as `val low = a`, this gave 6 without a word.
+    val low = a & 3
+    return low
+}

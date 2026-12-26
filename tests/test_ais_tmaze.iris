@@ -18,17 +18,17 @@ bring std.ais
 // Observations: 0 centre, 1 cue says left, 2 cue says right, 3 left win,
 // 4 left loss, 5 right win, 6 right loss.
 def tmaze(reward_prob: f64) -> Pomdp {
-    val m = pomdp_new(8, 7, 4)
+    var m = pomdp_new(8, 7, 4)
     val p = reward_prob
     val q = 1.0 - reward_prob
     for ctx in 0..2 {
         val c = to_f64(ctx)
-        pomdp_set_likelihood(m, 0 * 2 + ctx, list(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 100.0)
-        pomdp_set_likelihood(m, 1 * 2 + ctx, list(0.0, 1.0 - c, c, 0.0, 0.0, 0.0, 0.0), 100.0)
+        m = pomdp_set_likelihood(m, 0 * 2 + ctx, list(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 100.0)
+        m = pomdp_set_likelihood(m, 1 * 2 + ctx, list(0.0, 1.0 - c, c, 0.0, 0.0, 0.0, 0.0), 100.0)
         val left_win = if ctx == 0 { p } else { q }
-        pomdp_set_likelihood(m, 2 * 2 + ctx, list(0.0, 0.0, 0.0, left_win, 1.0 - left_win, 0.0, 0.0), 100.0)
+        m = pomdp_set_likelihood(m, 2 * 2 + ctx, list(0.0, 0.0, 0.0, left_win, 1.0 - left_win, 0.0, 0.0), 100.0)
         val right_win = if ctx == 1 { p } else { q }
-        pomdp_set_likelihood(m, 3 * 2 + ctx, list(0.0, 0.0, 0.0, 0.0, 0.0, right_win, 1.0 - right_win), 100.0)
+        m = pomdp_set_likelihood(m, 3 * 2 + ctx, list(0.0, 0.0, 0.0, 0.0, 0.0, right_win, 1.0 - right_win), 100.0)
         for act in 0..4 {
             for loc in 0..4 {
                 // From the centre or the cue an action goes where it says;
@@ -36,17 +36,17 @@ def tmaze(reward_prob: f64) -> Pomdp {
                 val dest = if loc >= 2 { loc } else { act }
                 val probs: list<f64> = list()
                 for s2 in 0..8 { list_push(probs, if s2 == dest * 2 + ctx { 1.0 } else { 0.0 }) }
-                pomdp_set_transition(m, act, loc * 2 + ctx, probs, 100.0)
+                m = pomdp_set_transition(m, act, loc * 2 + ctx, probs, 100.0)
             }
         }
     }
-    pomdp_set_preferences(m, list(0.0, 0.0, 0.0, 3.0, 0.0 - 3.0, 3.0, 0.0 - 3.0))
-    pomdp_set_prior(m, list(0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+    m = pomdp_set_preferences(m, list(0.0, 0.0, 0.0, 3.0, 0.0 - 3.0, 3.0, 0.0 - 3.0))
+    m = pomdp_set_prior(m, list(0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
     m
 }
 
 // An observation of state s, drawn from the model's likelihood.
-def emit(m: Pomdp, s: i64) -> i64 effect random {
+def emit(m: &Pomdp, s: i64) -> i64 effect random {
     val col: list<f64> = list()
     for o in 0..m.n_obs { list_push(col, list_get(m.a, o * m.n_states + s)) }
     probs_sample(col)
@@ -79,7 +79,7 @@ def run(agent: AifAgent, world: Pomdp, trials: i64) -> (i64, i64, i64) effect ra
     var rewarded = 0
     var cue_first = 0
     for i in 0..trials {
-        val r = trial(agent, world, i % 2)
+        val r = trial(agent.clone(), world.clone(), i % 2)
         if r.0 { correct = correct + 1 }
         if r.1 { rewarded = rewarded + 1 }
         if r.2 == 1 { cue_first = cue_first + 1 }
@@ -91,9 +91,9 @@ def main() -> i64 {
     val world = tmaze(0.8)
     seed(20261020)
     val curious = aif_with_sampling(aif_agent_new(tmaze(0.8), 2, 16.0), true)
-    val greedy = aif_with_drives(curious, 0.0, 0.0)
+    val greedy = aif_with_drives(curious.clone(), 0.0, 0.0)
     val trials = 100
-    val c = run(curious, world, trials)
+    val c = run(curious.clone(), world.clone(), trials)
     val g = run(greedy, world, trials)
     println("epistemic:   rewarded arm " + to_str(c.0) + "/100, rewards " + to_str(c.1) + ", cue first " + to_str(c.2))
     println("reward only: rewarded arm " + to_str(g.0) + "/100, rewards " + to_str(g.1) + ", cue first " + to_str(g.2))

@@ -86,6 +86,23 @@ pub(crate) fn foreign_name(name: &str, called: bool) -> Option<(&'static str, &'
     })
 }
 
+/// The type a call such as `to_i64(x)` or `float(x)` would convert to.
+pub(crate) fn conversion(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "to_i64" | "to_int" | "int" | "i64" => "i64",
+        "to_i32" | "i32" => "i32",
+        "to_i8" | "i8" => "i8",
+        "to_u8" | "u8" => "u8",
+        "to_u32" | "u32" => "u32",
+        "to_u64" | "u64" => "u64",
+        "to_usize" | "usize" => "usize",
+        "to_f32" | "f32" => "f32",
+        "to_float" | "float" | "double" | "f64" => "f64",
+        "to_bool" | "bool" => "bool",
+        _ => return None,
+    })
+}
+
 fn foreign_function(name: &str) -> Option<(&'static str, &'static str)> {
     Some(match name {
         "printf" | "puts" | "console" | "echo" | "print_line" => {
@@ -107,6 +124,9 @@ pub(crate) fn type_alias(name: &str) -> Option<&'static str> {
     Some(match name {
         "int" | "integer" | "Int" | "Integer" | "long" | "Long" | "isize" | "i128" => "i64",
         "uint" | "UInt" | "u128" => "u64",
+        "i16" | "short" => "i32",
+        "u16" => "u32",
+        "byte" => "u8",
         "float" | "double" | "Float" | "Double" | "number" | "Number" | "real" => "f64",
         "string" | "String" | "Str" | "char" | "Char" | "text" => "str",
         "boolean" | "Boolean" | "Bool" => "bool",
@@ -121,8 +141,8 @@ pub(crate) fn type_alias(name: &str) -> Option<&'static str> {
 
 /// Built-in type names, for suggesting the one meant by a misspelling.
 pub(crate) const BUILTIN_TYPES: &[&str] = &[
-    "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "f32", "f64", "bool", "str",
-    "unit", "list", "map", "option", "result", "chan", "task", "tensor", "array",
+    "i8", "i32", "i64", "u8", "u32", "u64", "usize", "f32", "f64", "bool", "str", "unit", "list",
+    "map", "option", "result", "chan", "task", "tensor", "array",
 ];
 
 /// The standard-library module that exports `pub def name`, if one does.
@@ -201,10 +221,93 @@ pub(crate) fn incompatible(
     }
 }
 
-/// How a type is written in source, for messages (`list<i64>`, not `List(I64)`).
+/// How a type is written in source, for messages: `list<Box<i64>>`, `Shape`
+/// and `dyn Named`, whatever the compiler calls them.
 pub(crate) fn type_name(ty: &crate::ir::types::IrType) -> String {
-    let text = ty.to_string();
-    text.trim_start_matches('%').to_string()
+    written(ty, &super::is_generic_record, false)
+}
+
+/// `ty` as a program would declare it, for use after lowering: `generic`
+/// holds the names of the generic records and choices. A type that cannot be
+/// written (a private one of another file) gives text that does not name it.
+pub(crate) fn source_type(
+    ty: &crate::ir::types::IrType,
+    generic: &std::collections::HashSet<String>,
+) -> String {
+    written(ty, &|base| generic.contains(base), true)
+}
+
+fn written(
+    ty: &crate::ir::types::IrType,
+    is_generic: &dyn Fn(&str) -> bool,
+    source: bool,
+) -> String {
+    use crate::ir::types::IrType as T;
+    let type_name = |ty: &T| written(ty, is_generic, source);
+    let all = |types: &[T]| types.iter().map(type_name).collect::<Vec<_>>().join(", ");
+    match ty {
+        T::Struct { name, .. } | T::Enum { name, .. } => named(name, is_generic, source),
+        T::TraitObject { name, .. } => format!("dyn {}", own_name(name)),
+        T::Tuple(parts) => format!("({})", all(parts)),
+        T::Fn { params, ret } if source => format!("|{}| -> {}", all(params), type_name(ret)),
+        T::Fn { params, ret } => format!("({}) -> {}", all(params), type_name(ret)),
+        T::Array { elem, len } => format!("[{}; {len}]", type_name(elem)),
+        T::Slice { elem, is_mut: true } => format!("&mut [{}]", type_name(elem)),
+        T::Slice { elem, .. } => format!("&[{}]", type_name(elem)),
+        T::MutRef(inner) => format!("&mut {}", type_name(inner)),
+        T::Option(inner) => format!("option<{}>", type_name(inner)),
+        T::ResultType(ok, err) => format!("result<{}, {}>", type_name(ok), type_name(err)),
+        T::List(elem) => format!("list<{}>", type_name(elem)),
+        T::Map(key, value) => format!("map<{}, {}>", type_name(key), type_name(value)),
+        T::Chan(elem) => format!("chan<{}>", type_name(elem)),
+        T::Task(elem) => format!("task<{}>", type_name(elem)),
+        T::Atomic(inner) => format!("atomic<{}>", type_name(inner)),
+        T::Mutex(inner) => format!("mutex<{}>", type_name(inner)),
+        T::Grad(inner) => format!("grad<{}>", type_name(inner)),
+        T::Sparse(inner) => format!("sparse<{}>", type_name(inner)),
+        T::WeakRef(inner) => format!("weak_ref<{}>", type_name(inner)),
+        other => other.to_string(),
+    }
+}
+
+/// `Kind` for `shapes__Kind`.
+pub(crate) fn own_name(full: &str) -> &str {
+    full.rsplit("__").next().unwrap_or(full)
+}
+
+/// `Box` for `shapes__Box__i64` and for `shapes__Box`.
+pub(crate) fn record_name(full: &str) -> String {
+    let mut shown = named_type(full);
+    if let Some(arguments) = shown.find('<') {
+        shown.truncate(arguments);
+    }
+    shown
+}
+
+/// `Box<i64>` for the record `shapes__Box__i64`, where `shapes__Box` is
+/// generic; `Kind` for `shapes__Kind`.
+pub(crate) fn named_type(full: &str) -> String {
+    named(full, &super::is_generic_record, false)
+}
+
+fn named(full: &str, is_generic: &dyn Fn(&str) -> bool, source: bool) -> String {
+    let generic = full
+        .match_indices("__")
+        .map(|(i, _)| (&full[..i], &full[i + 2..]))
+        .find(|(base, _)| is_generic(base));
+    let Some((base, mut rest)) = generic else {
+        return own_name(full).to_owned();
+    };
+    let mut args = Vec::new();
+    while !rest.is_empty() {
+        // A brought type's name has the separator in it too.
+        let file = super::declaring_module(rest).map_or(0, |file| file.len() + 2);
+        let end = rest[file..].find("__").map_or(rest.len(), |i| file + i);
+        let argument = super::types::parse_mangled_type(&rest[..end]).0;
+        args.push(written(&argument, is_generic, source));
+        rest = rest[end..].trim_start_matches('_');
+    }
+    format!("{}<{}>", own_name(base), args.join(", "))
 }
 
 #[cfg(test)]

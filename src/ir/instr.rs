@@ -48,6 +48,16 @@ pub enum BinOp {
     CmpGe,
 }
 
+impl BinOp {
+    /// Whether the result is a truth value about the operands.
+    pub fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            BinOp::CmpEq | BinOp::CmpNe | BinOp::CmpLt | BinOp::CmpLe | BinOp::CmpGt | BinOp::CmpGe
+        )
+    }
+}
+
 impl std::fmt::Display for BinOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
@@ -139,7 +149,7 @@ impl std::fmt::Display for ScalarUnaryOp {
 /// Tensor-level operations. These are high-level and subject to lowering passes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TensorOp {
-    /// Einstein summation: einsum("mk,kn->mn", [inputs])
+    /// Einstein summation: `einsum("mk,kn->mn", [inputs])`
     Einsum { notation: String },
     /// Element-wise unary: relu, sigmoid, tanh, etc.
     Unary { op: String },
@@ -386,6 +396,14 @@ pub enum IrInstr {
         elem_ty: IrType,
         size: usize,
         init: Vec<ValueId>,
+    },
+    /// Give `result` storage of its own holding a copy of `array`, whose type
+    /// is `ty`. A fixed array is a value, but `ArrayStore` writes in place:
+    /// two names for one array need an array each.
+    ArrayCopy {
+        result: ValueId,
+        array: ValueId,
+        ty: IrType,
     },
     /// Load one element from an array by index.
     ArrayLoad {
@@ -670,7 +688,7 @@ pub enum IrInstr {
     /// Produces a dense collection, matching the name, the documented signature
     /// (`densify(s: sparse<T, S>) -> tensor<T, S>`) and the runtime's
     /// `iris_densify`. It previously produced the count of non-zero elements as
-    /// an i64, which is what [`SparseNnz`] is for.
+    /// an i64, which is what [`Self::SparseNnz`] is for.
     Densify {
         result: ValueId,
         operand: ValueId,
@@ -781,12 +799,12 @@ pub enum IrInstr {
     },
 
     // ---- String parsing ----
-    /// Parse a str as i64. Returns option<i64>: some(n) on success, none on failure.
+    /// Parse a str as i64. Returns `option<i64>`: some(n) on success, none on failure.
     ParseI64 {
         result: ValueId,
         operand: ValueId,
     },
-    /// Parse a str as f64. Returns option<f64>: some(x) on success, none on failure.
+    /// Parse a str as f64. Returns `option<f64>`: some(x) on success, none on failure.
     ParseF64 {
         result: ValueId,
         operand: ValueId,
@@ -806,7 +824,7 @@ pub enum IrInstr {
         start: ValueId,
         end: ValueId,
     },
-    /// `find(s, sub)` → option<i64>: index of first occurrence of sub in s, or none.
+    /// `find(s, sub)` → `option<i64>`: index of first occurrence of sub in s, or none.
     StrFind {
         result: ValueId,
         haystack: ValueId,
@@ -910,7 +928,7 @@ pub enum IrInstr {
         result: ValueId,
         path: ValueId,
     },
-    /// Read file as a list of lines. Returns list<str>.
+    /// Read file as a list of lines. Returns `list<str>`.
     FileLines {
         result: ValueId,
         path: ValueId,
@@ -935,13 +953,13 @@ pub enum IrInstr {
         sql: ValueId,
         params: ValueId,
     },
-    /// Query SQL (SELECT). Returns list<list<str>>.
+    /// Query SQL (SELECT). Returns `list<list<str>>`.
     DbQuery {
         result: ValueId,
         db: ValueId,
         sql: ValueId,
     },
-    /// Query SQL with bound parameters. Returns list<list<str>>.
+    /// Query SQL with bound parameters. Returns `list<list<str>>`.
     DbQueryParams {
         result: ValueId,
         db: ValueId,
@@ -965,7 +983,7 @@ pub enum IrInstr {
     ListSort {
         list: ValueId,
     },
-    /// Get all keys of a map as list<str>.
+    /// Get all keys of a map as `list<str>`.
     MapKeys {
         result: ValueId,
         map: ValueId,
@@ -994,11 +1012,11 @@ pub enum IrInstr {
     ProcessExit {
         code: ValueId,
     },
-    /// Get command-line arguments as list<str>.
+    /// Get command-line arguments as `list<str>`.
     ProcessArgs {
         result: ValueId,
     },
-    /// Get an environment variable by name. Returns option<str>.
+    /// Get an environment variable by name. Returns `option<str>`.
     EnvVar {
         result: ValueId,
         name: ValueId,
@@ -1050,13 +1068,13 @@ pub enum IrInstr {
     },
 
     // ---- Phase 95: String split/join ----
-    /// Split a string by a delimiter. Returns list<str>.
+    /// Split a string by a delimiter. Returns `list<str>`.
     StrSplit {
         result: ValueId,
         str_val: ValueId,
         delim: ValueId,
     },
-    /// Join a list<str> with a delimiter string. Returns str.
+    /// Join a `list<str>` with a delimiter string. Returns str.
     StrJoin {
         result: ValueId,
         list_val: ValueId,
@@ -1091,7 +1109,10 @@ pub enum IrInstr {
         arms: Vec<HandlerArm>,
     },
     /// Pop the top handler frame from the handler stack.
-    PopHandler,
+    PopHandler {
+        /// What the arms of that frame captured: in use until here.
+        closures: Vec<ValueId>,
+    },
     /// Resume a captured continuation with `value`.
     /// Sets the resume cell in the corresponding `Continuation` value,
     /// then returns from the handler body with `value` as the result.
@@ -1136,6 +1157,9 @@ pub struct HandlerArm {
     pub num_args: usize,
     /// Whether this arm accepts a `resume(val)` continuation.
     pub has_resume: bool,
+    /// For an arm that uses variables around the `handle`: its body as a
+    /// closure over them, which `func_name` gets as its last argument.
+    pub closure: Option<ValueId>,
 }
 
 impl IrInstr {
@@ -1168,6 +1192,7 @@ impl IrInstr {
             IrInstr::MakeClosure { result, .. } => Some(*result),
             IrInstr::CallClosure { result, .. } => *result,
             IrInstr::AllocArray { result, .. } => Some(*result),
+            IrInstr::ArrayCopy { result, .. } => Some(*result),
             IrInstr::ArrayLoad { result, .. } => Some(*result),
             IrInstr::ArrayStore { .. } => None,
             IrInstr::ParFor { .. } => None,
@@ -1289,7 +1314,7 @@ impl IrInstr {
             IrInstr::SleepMs { result, .. } => Some(*result),
             IrInstr::BuiltinCall { result, .. } => Some(*result),
             IrInstr::PushHandler { .. } => None,
-            IrInstr::PopHandler => None,
+            IrInstr::PopHandler { .. } => None,
             IrInstr::ResumeCont { result, .. } => Some(*result),
         }
     }
@@ -1302,8 +1327,12 @@ impl IrInstr {
                 | IrInstr::CondBr { .. }
                 | IrInstr::Return { .. }
                 | IrInstr::SwitchVariant { .. }
-                | IrInstr::Panic { .. }
-        )
+        ) || self.ends_program()
+    }
+
+    /// Whether the program stops here: nothing after this instruction runs.
+    pub fn ends_program(&self) -> bool {
+        matches!(self, IrInstr::Panic { .. } | IrInstr::ProcessExit { .. })
     }
 
     /// Returns all `ValueId`s consumed by this instruction (operands).
@@ -1366,6 +1395,7 @@ impl IrInstr {
                 ops
             }
             IrInstr::AllocArray { init, .. } => init.clone(),
+            IrInstr::ArrayCopy { array, .. } => vec![*array],
             IrInstr::ArrayLoad { array, index, .. } => vec![*array, *index],
             IrInstr::ArrayStore {
                 array,
@@ -1525,8 +1555,8 @@ impl IrInstr {
             IrInstr::NowMs { .. } => vec![],
             IrInstr::SleepMs { ms, .. } => vec![*ms],
             IrInstr::BuiltinCall { args, .. } => args.clone(),
-            IrInstr::PushHandler { .. } => vec![],
-            IrInstr::PopHandler => vec![],
+            IrInstr::PushHandler { arms } => arms.iter().filter_map(|a| a.closure).collect(),
+            IrInstr::PopHandler { closures } => closures.clone(),
             IrInstr::ResumeCont { cont, value, .. } => vec![*cont, *value],
         }
     }

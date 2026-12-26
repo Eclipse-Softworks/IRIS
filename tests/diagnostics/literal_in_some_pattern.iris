@@ -1,0 +1,15 @@
+// expect: ok
+// A literal inside `some(...)` (#189).
+def describe(n: option<i64>) -> str {
+    when n {
+        some(0) => "zero",
+        some(_) => "some",
+        none => "none",
+    }
+}
+
+def main() -> i64 {
+    assert(describe(some(0)) == "zero" && describe(some(1)) == "some")
+    assert(describe(none) == "none")
+    return 0
+}

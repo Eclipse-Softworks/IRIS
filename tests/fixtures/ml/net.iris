@@ -1,0 +1,9 @@
+model Net {
+    input x: tensor<f32, [N, 4]>
+    layer h Dense(units=3)
+    layer a ReLU(h)
+    layer g GELU(a)
+    layer o Dense(units=2)
+    layer p Softmax(o)
+    output p
+}

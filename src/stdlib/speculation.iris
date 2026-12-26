@@ -20,7 +20,7 @@ pub record SpeculationOutcome[T] {
 
 /// Execute a candidate function. If the validator passes on the result, returns some(value).
 /// If the validator fails, returns none(), discarding the candidate value.
-pub def speculate[T](candidate: || -> T, validator: |T| -> bool) -> option<T> effect alloc {
+pub def speculate[T](candidate: &|| -> T, validator: &|T| -> bool) -> option<T> effect alloc {
     val res = candidate()
     if validator(res) {
         some(res)
@@ -47,7 +47,7 @@ pub def speculate_transactional[T](validator: |T| -> bool, candidate: || -> T ef
 }
 
 /// Execute a candidate function with an automatic fallback if validation fails.
-pub def speculate_with_fallback[T](candidate: || -> T, fallback: || -> T, validator: |T| -> bool) -> T {
+pub def speculate_with_fallback[T](candidate: &|| -> T, fallback: &|| -> T, validator: &|T| -> bool) -> T {
     val res = candidate()
     if validator(res) {
         res

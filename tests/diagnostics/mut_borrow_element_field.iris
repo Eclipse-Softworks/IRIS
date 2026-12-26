@@ -1,0 +1,21 @@
+// expect: ok
+// A field of a list element is assigned and lent; an index with effects runs
+// once (#213). Both were refused as "it must belong to a variable" before.
+record Counter { n: i64 }
+
+var calls: i64 = 0
+
+def next_index() -> i64 {
+    calls = calls + 1
+    return 0
+}
+def bump(n: &mut i64) -> unit { *n += 1 }
+
+def main() -> i64 {
+    var rows: list<Counter> = list(Counter { n: 0 })
+    bump(&mut rows[0].n)
+    rows[next_index()].n += 10
+    bump(&mut rows[next_index()].n)
+    assert(rows[0].n == 12 && calls == 2)
+    return 0
+}

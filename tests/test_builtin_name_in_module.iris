@@ -1,0 +1,40 @@
+// A program may define a function with a builtin's name (known-issues #15)
+// without changing what the builtin means inside a brought module (#199):
+// std.json's own `split(text, ",")` must still split text, and
+// std.string's `capitalize` must still call the builtin `to_upper`.
+bring std.json
+bring std.string
+bring "fixtures/module_effects.iris"
+
+def split(a: i64, b: i64, c: i64) -> i64 {
+    a * 100 + b * 10 + c
+}
+
+def len(xs: &list<i64>) -> i64 {
+    list_len(xs) + 1000
+}
+
+/// The builtin's own signature: before #199 std.string called this one
+/// silently, and `capitalize("meadow")` gave "#eadow".
+def to_upper(s: str) -> str {
+    "#"
+}
+
+def main() -> i64 {
+    // The program's own definitions win in the program's own code.
+    assert(split(1, 2, 3) == 123)
+    assert(len(&list(4, 5)) == 1002)
+    assert(to_upper("a") == "#")
+    // std.json calls the builtins `split` and `len`, not the program's.
+    val pairs = json_parse("{\"a\":\"1\",\"b\":\"two\"}")
+    assert(list_len(pairs) == 4, to_str(list_len(pairs)))
+    assert(json_get(&pairs, "b") == "two", json_get(&pairs, "b"))
+    assert(json_query("{\"a\": 1, \"b\": 2}", "b") == "2")
+    // std.string calls the builtin `to_upper`, not the program's.
+    assert(capitalize("meadow") == "Meadow", capitalize("meadow"))
+    // Handler and worker bodies keep the names in scope in their own file.
+    assert(by_handler("abc") == "ABC")
+    assert(by_spawn("a,b,c") == 3)
+    println("builtin names keep their meaning inside std.json and std.string")
+    return 0
+}

@@ -15,45 +15,46 @@ extern def iris_json_query(json: str, path: str) -> str effect alloc
 
 /// Query nested JSON through a dot-separated object/array path, for example
 /// `choices.0.message.content`. Strings are returned without JSON quotes;
-/// structured values remain JSON encoded. Missing paths return an empty string.
-pub def json_query(json: str, path: str) -> str effect alloc {
+/// structured values remain JSON encoded, and an empty path is the whole
+/// document. Missing paths and text that is not JSON return an empty string.
+pub def json_query(json: &str, path: &str) -> str effect alloc {
     return iris_json_query(json, path)
 }
-/// Encode a flat-pair list<str> as a JSON object string.
-/// E.g. ["name","Alice","age","30"] → {"name":"Alice","age":"30"}
 
-/// Encode a flat-pair list<str> as a JSON object string.
+/// Encode a flat-pair list<str> as a JSON object string, escaping what JSON
+/// needs escaped. Every value is written as a string.
 /// E.g. ["name","Alice","age","30"] → {"name":"Alice","age":"30"}
-pub def json_encode(pairs: list<str>) -> str effect alloc {
+pub def json_encode(pairs: &list<str>) -> str effect alloc {
     val n = list_len(pairs)
     var parts: list<str> = list()
     var i = 0
     while (i + 1) < n {
-        val k = json_str(list_get(pairs, i))
-        val v = json_str(list_get(pairs, i + 1))
+        val k = json_str(json_escape(list_get(pairs, i)))
+        val v = json_str(json_escape(list_get(pairs, i + 1)))
         push(parts, concat(concat(k, ":"), v));
         i = i + 2
     }
     concat(concat("{", join(parts, ",")), "}")
 }
 
-/// Wrap a string in JSON double-quotes.
-pub def json_str(s: str) -> str effect alloc {
+/// Wrap a string in JSON double-quotes. It escapes nothing: use
+/// `json_str(json_escape(s))` for text that may hold quotes or line ends.
+pub def json_str(s: &str) -> str effect alloc {
     concat(concat("\"", s), "\"")
 }
 
 /// Build a JSON array from a list<str> of already-encoded values.
-pub def json_arr(items: list<str>) -> str effect alloc {
+pub def json_arr(items: &list<str>) -> str effect alloc {
     concat(concat("[", join(items, ",")), "]")
 }
 
 /// Build a JSON object from parallel key/value lists (values already encoded).
-pub def json_obj(keys: list<str>, vals: list<str>) -> str effect alloc {
+pub def json_obj(keys: &list<str>, vals: &list<str>) -> str effect alloc {
     var parts: list<str> = list()
     var i = 0
     val n = list_len(keys)
     while i < n {
-        val k = json_str(list_get(keys, i))
+        val k = json_str(json_escape(list_get(keys, i)))
         val v = list_get(vals, i)
         push(parts, concat(concat(k, ":"), v));
         i = i + 1
@@ -68,7 +69,7 @@ pub def json_new() -> list<str> effect alloc {
 }
 
 /// Returns the value for key, or "" if not found.
-pub def json_get(pairs: list<str>, key: str) -> str effect alloc {
+pub def json_get(pairs: &list<str>, key: &str) -> str effect alloc {
     val n = list_len(pairs)
     var result = ""
     var i = 0
@@ -81,7 +82,7 @@ pub def json_get(pairs: list<str>, key: str) -> str effect alloc {
 }
 
 /// Adds or updates a key/value pair (string value). Returns new pairs list.
-pub def json_set(pairs: list<str>, key: str, val_str: str) -> list<str> effect alloc {
+pub def json_set(pairs: &list<str>, key: &str, val_str: &str) -> list<str> effect alloc {
     var new_pairs: list<str> = list()
     var found = 0
     var i = 0
@@ -100,7 +101,7 @@ pub def json_set(pairs: list<str>, key: str, val_str: str) -> list<str> effect a
 }
 
 /// Strip surrounding double-quotes from a JSON string token.
-pub def strip_json_quotes(s: str) -> str effect alloc {
+pub def strip_json_quotes(s: &str) -> str effect alloc {
     val n = len(s)
     if n >= 2 {
         slice(s, 1, n - 1)
@@ -110,11 +111,16 @@ pub def strip_json_quotes(s: str) -> str effect alloc {
 }
 
 /// Escapes a string for safe embedding in JSON according to RFC 8259.
-pub def json_escape(s: str) -> str effect alloc {
+pub def json_escape(s: &str) -> str effect alloc {
     val n = len(s);
+    val bytes: list<i64> = str_bytes(s);
     val parts: list<str> = list();
+    // Only ASCII bytes require escaping. Copy the text between them intact.
+    var start = 0;
     for i in 0 .. n {
-        val b = str_index(s, i);
+        val b = list_get(bytes, i);
+        if b >= 32 && b != 34 && b != 92 { continue };
+        if start < i { push(parts, slice(s, start, i)) };
         if b == 34 { // double quote "
             push(parts, "\\\"");
         } else if b == 92 { // backslash \
@@ -126,9 +132,15 @@ pub def json_escape(s: str) -> str effect alloc {
         } else if b == 9 { // tab \t
             push(parts, "\\t");
         } else {
-            push(parts, slice(s, i, i + 1));
+            val digits = "0123456789abcdef";
+            val hi = b / 16;
+            val lo = b % 16;
+            push(parts, concat("\\u00", concat(slice(digits, hi, hi + 1), slice(digits, lo, lo + 1))));
         };
+        start = i + 1;
     };
+    if start == 0 { return s };
+    if start < n { push(parts, slice(s, start, n)) };
     join(parts, "")
 }
 
@@ -153,49 +165,70 @@ pub def json_null() -> str {
 }
 
 /// Adds or updates a boolean field.
-pub def json_set_bool(pairs: list<str>, key: str, val_b: bool) -> list<str> effect alloc {
+pub def json_set_bool(pairs: &list<str>, key: &str, val_b: bool) -> list<str> effect alloc {
     json_set(pairs, key, json_bool(val_b))
 }
 
 /// Adds or updates an integer field.
-pub def json_set_i64(pairs: list<str>, key: str, val_i: i64) -> list<str> effect alloc {
+pub def json_set_i64(pairs: &list<str>, key: &str, val_i: i64) -> list<str> effect alloc {
     json_set(pairs, key, to_str(val_i))
 }
 
 /// Adds or updates a float field.
-pub def json_set_f64(pairs: list<str>, key: str, val_f: f64) -> list<str> effect alloc {
+pub def json_set_f64(pairs: &list<str>, key: &str, val_f: f64) -> list<str> effect alloc {
     json_set(pairs, key, to_str(val_f))
 }
 
 /// Gets boolean field, returning default_val if missing or invalid.
-pub def json_get_bool(pairs: list<str>, key: str, default_val: bool) -> bool effect alloc {
+pub def json_get_bool(pairs: &list<str>, key: &str, default_val: bool) -> bool effect alloc {
     val s = json_get(pairs, key);
     if s == "true" { true }
     else if s == "false" { false }
     else { default_val }
 }
 
-/// Parse {"k":"v",...} into flat pairs list<str>.
-/// Supports simple flat JSON objects with string keys and values.
-pub def json_parse(text: str) -> list<str> effect alloc {
-    val n = len(text)
-    // Remove outer braces: { ... }
-    val inner = if n >= 2 { slice(text, 1, n - 1) } else { text }
-    // Split by "," to get "key":"value" tokens
-    val tokens = split(inner, ",")
-    var pairs: list<str> = list()
-    var i = 0
-    val nt = list_len(tokens)
-    while i < nt {
-        val token = list_get(tokens, i)
-        val parts = split(token, ":")
-        val np = list_len(parts)
-        val _ = if np >= 2 {
-            push(pairs, strip_json_quotes(list_get(parts, 0)));
-            push(pairs, strip_json_quotes(list_get(parts, 1)));
-            0
-        } else { 0 }
+/// Where the key or value that starts at `start` ends: the place of the `:`,
+/// `,` or closing bracket after it, in the bytes of valid JSON.
+def json_token_end(bytes: &list<i64>, start: i64) -> i64 effect alloc {
+    var depth = 0
+    var in_string = false
+    var i = start
+    while i < list_len(bytes) {
+        val b = list_get(bytes, i)
+        if in_string {
+            if b == 92 { i = i + 1 } else if b == 34 { in_string = false }
+        } else if b == 34 {
+            in_string = true
+        } else if b == 123 || b == 91 {
+            depth = depth + 1
+        } else if depth == 0 && (b == 44 || b == 58 || b == 125 || b == 93) {
+            return i
+        } else if b == 125 || b == 93 {
+            depth = depth - 1
+        }
         i = i + 1
+    }
+    i
+}
+
+/// Parse a JSON object into flat pairs list<str>, in the order of the text.
+/// Text values are decoded; numbers, `true`, `null`, lists and objects are
+/// kept as JSON. Text that is not a JSON object gives no pairs.
+pub def json_parse(text: &str) -> list<str> effect alloc {
+    val pairs: list<str> = list()
+    if !starts_with(trim(text), "{") || json_query(text, "") == "" { return pairs }
+    val bytes: list<i64> = str_bytes(text)
+    // `at` is the `{` or `,` before each key.
+    var at = 0
+    while list_get(bytes, at) != 123 { at = at + 1 }
+    while true {
+        val colon = json_token_end(bytes, at + 1)
+        if list_get(bytes, colon) != 58 { break }
+        val stop = json_token_end(bytes, colon + 1)
+        push(pairs, json_query(slice(text, at + 1, colon), ""))
+        push(pairs, json_query(slice(text, colon + 1, stop), ""))
+        if list_get(bytes, stop) != 44 { break }
+        at = stop
     }
     pairs
 }

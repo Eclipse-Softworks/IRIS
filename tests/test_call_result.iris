@@ -1,0 +1,64 @@
+// Calling the value a call returns: `pick(true)(7)`. The `(7)` used to be
+// left over and parsed as the next statement, so `val r = pick(true)(7)`
+// bound the closure and dropped the call (#146).
+record Scaler { factor: i64 }
+
+impl Scaler {
+    def by(self) -> |i64| -> i64 {
+        val k = self.factor
+        return |x: i64| x * k
+    }
+}
+
+def adder(n: i64) -> |i64| -> i64 {
+    return |x: i64| x + n
+}
+
+def pick(double: bool) -> |i64| -> i64 {
+    if double {
+        return |x: i64| x * 2
+    }
+    return |x: i64| x + 100
+}
+
+def greeter(prefix: str) -> |str| -> str {
+    return |name: str| prefix + name
+}
+
+def twice(f: |i64| -> i64) -> |i64| -> i64 {
+    return |x: i64| f(f(x))
+}
+
+def main() -> i64 {
+    val a = pick(true)(7)
+    assert(a == 14, "pick(true)(7) = " + to_str(a))
+    assert(pick(false)(7) == 107)
+    assert(adder(3)(4) == 7)
+    assert(greeter("hi ")("iris") == "hi iris")
+    assert(twice(adder(5))(1) == 11)
+
+    // Inside larger expressions and as an argument.
+    assert(1 + adder(1)(2) * 2 == 7)
+    assert(to_str(adder(40)(2)) == "42")
+    assert(adder(adder(1)(2))(3) == 6)
+
+    // A parenthesised closure, and a method's result.
+    assert((|x: i64| x * 3)(14) == 42)
+    val s = Scaler { factor: 6 }
+    assert(s.by()(7) == 42)
+
+    // One per loop iteration.
+    var total = 0
+    for i in 0..5 {
+        total = total + adder(i)(10)
+    }
+    assert(total == 60, "total = " + to_str(total))
+
+    // A `(` that starts a line still begins a new expression.
+    val n = adder(1)
+    (n, 2)
+    assert(n(1) == 2)
+
+    println("call results ok")
+    return 0
+}

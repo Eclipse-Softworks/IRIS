@@ -1,8 +1,12 @@
 // src/stdlib/http.iris -- IRIS HTTP client and message parsing/building.
 //
 // HTTP client functions (http_get, http_post, http_request) call the
-// built-in C runtime over TCP.  The message helpers below build/parse
-// raw HTTP/1.1 strings for use with tcp_connect/tcp_read/tcp_write.
+// built-in C runtime over TCP, and http_send_async / http_fetch_async /
+// http_post_async provide single-threaded non-blocking HTTP/1.1 I/O via
+// std.net async sockets.  The message helpers below build/parse raw HTTP/1.1
+// strings for use with tcp_connect/tcp_read/tcp_write.
+
+bring std.net
 
 // -- HTTP Client --------------------------------------------------------------
 
@@ -22,6 +26,11 @@ pub record HttpResponse {
 extern def iris_http_request_headers(method: str, url: str, body: str, headers: str, timeout_ms: i64) -> str effect net, alloc
 extern def iris_http_last_status() -> i64 effect net
 extern def iris_http_tls_available() -> i64 effect pure
+extern def iris_http_request_text(method: str, url: str, body: str, headers: str) -> str effect alloc
+extern def iris_http_url_host(url: str) -> str effect alloc
+extern def iris_http_url_port(url: str) -> i64 effect pure
+extern def iris_http_receive(handle: i64, is_head: i64, late: i64) -> i64 effect net, alloc
+extern def iris_http_response(handle: i64) -> str effect net, alloc
 
 pub def http_tls_available() -> bool {
     return iris_http_tls_available() == 1
@@ -29,19 +38,33 @@ pub def http_tls_available() -> bool {
 
 /// Send an HTTP request with caller-supplied headers, a bounded timeout and an
 /// explicit status-bearing response. Header lines must end in `\r\n`.
-pub def http_send(request: HttpRequest) -> result<HttpResponse, str> effect net, alloc {
+pub def http_send(request: &HttpRequest) -> result<HttpResponse, str> effect net, alloc {
     if request.timeout_ms <= 0 {
         return err("HTTP timeout must be positive")
     }
     if starts_with(request.url, "https://") && http_tls_available() == false {
         return err("HTTPS is unavailable on this runtime")
     }
+    if iris_http_request_text(request.method, request.url, "", "") == "" {
+        return err(not_a_request(request))
+    }
     val body = iris_http_request_headers(request.method, request.url, request.body, request.headers, request.timeout_ms)
-    val status = iris_http_last_status()
-    if status <= 0 {
+    http_result(iris_http_last_status(), body)
+}
+
+def not_a_request(request: &HttpRequest) -> str effect alloc {
+    concat("not an HTTP method and URL: ", concat(request.method, concat(" ", request.url)))
+}
+
+// A response, or what kept it from arriving.
+def http_result(status: i64, body: str) -> result<HttpResponse, str> effect alloc {
+    if status < 0 {
+        return err("the connection ended before the whole HTTP response arrived")
+    }
+    if status == 0 {
         return err("HTTP transport failed before a response status was received")
     }
-    return ok(HttpResponse { status: status, body: body })
+    ok(HttpResponse { status: status, body: body })
 }
 //
 // `http_get`, `http_post`, `http_request` and `http_post_json` are **builtins**,
@@ -61,12 +84,12 @@ pub def http_send(request: HttpRequest) -> result<HttpResponse, str> effect net,
 // ── HTTP Request building ────────────────────────────────────────────────────
 
 /// Build a minimal GET request string for raw TCP usage.
-pub def http_get_request(host: str, path: str) -> str effect alloc {
+pub def http_get_request(host: &str, path: &str) -> str effect alloc {
     concat(concat(concat(concat("GET ", path), " HTTP/1.1\r\nHost: "), host), "\r\n\r\n")
 }
 
 /// Build a minimal POST request string for raw TCP usage.
-pub def http_post_request(host: str, path: str, body: str) -> str effect alloc {
+pub def http_post_request(host: &str, path: &str, body: &str) -> str effect alloc {
     val body_len = to_str(len(body))
     concat(concat(concat(concat(concat(concat(concat(
         "POST ", path), " HTTP/1.1\r\nHost: "), host),
@@ -74,7 +97,7 @@ pub def http_post_request(host: str, path: str, body: str) -> str effect alloc {
 }
 
 /// Build an HTTP/1.1 response string with status, status text, and body.
-pub def http_response(status: i64, status_text: str, body: str) -> str effect alloc {
+pub def http_response(status: i64, status_text: &str, body: &str) -> str effect alloc {
     val body_len = to_str(len(body))
     val line1 = concat(concat(concat(concat("HTTP/1.1 ", to_str(status)), " "), status_text), "\r\n")
     val headers = concat("Content-Length: ", concat(body_len, "\r\n"))
@@ -84,7 +107,7 @@ pub def http_response(status: i64, status_text: str, body: str) -> str effect al
 // ── HTTP Request parsing ────────────────────────────────────────────────────
 
 /// Extract the HTTP method from a raw request ("GET", "POST", etc.).
-pub def http_request_method(raw: str) -> str effect alloc, throw {
+pub def http_request_method(raw: &str) -> str effect alloc, throw {
     val first_space = find(raw, " ")
     if is_some(first_space) {
         slice(raw, 0, unwrap(first_space))
@@ -94,7 +117,7 @@ pub def http_request_method(raw: str) -> str effect alloc, throw {
 }
 
 /// Extract the request path from a raw HTTP request.
-pub def http_request_path(raw: str) -> str effect alloc, throw {
+pub def http_request_path(raw: &str) -> str effect alloc, throw {
     val first_space = find(raw, " ")
     if is_some(first_space) {
         val after_method = slice(raw, unwrap(first_space) + 1, len(raw))
@@ -110,7 +133,7 @@ pub def http_request_path(raw: str) -> str effect alloc, throw {
 }
 
 /// Extract the body from a raw HTTP message (after "\r\n\r\n").
-pub def http_body(raw: str) -> str effect alloc, throw {
+pub def http_body(raw: &str) -> str effect alloc, throw {
     val sep = find(raw, "\r\n\r\n")
     if is_some(sep) {
         slice(raw, unwrap(sep) + 4, len(raw))
@@ -123,7 +146,7 @@ pub def http_body(raw: str) -> str effect alloc, throw {
 
 /// Extract the status code (as i64) from a raw HTTP response.
 /// Format: "HTTP/1.1 200 OK\r\n..."
-pub def http_status_code(raw: str) -> i64 effect alloc, throw {
+pub def http_status_code(raw: &str) -> i64 effect alloc, throw {
     val space1 = find(raw, " ")
     if is_some(space1) {
         val after_version = slice(raw, unwrap(space1) + 1, len(raw))
@@ -140,22 +163,87 @@ pub def http_status_code(raw: str) -> i64 effect alloc, throw {
     }
 }
 
-/// Extract a named header value from a raw HTTP message.
-/// Returns empty string if header not found.
-pub def http_header(raw: str, name: str) -> str effect alloc, throw {
-    val header_search = concat(name, ": ")
-    // Split headers section (before \r\n\r\n)
+/// Extract a named header value from a raw HTTP message, whatever the case of
+/// the header's name. Returns empty string if header not found.
+pub def http_header(raw: &str, name: &str) -> str effect alloc, throw {
+    val wanted = to_lower(name)
     val body_sep = find(raw, "\r\n\r\n")
-    val headers_section = if is_some(body_sep) { slice(raw, 0, unwrap(body_sep)) } else { raw }
-    // Find the header by looking for "\r\n<name>: "
-    val line_search = concat("\r\n", header_search)
-    val pos = find(headers_section, line_search)
-    if is_some(pos) {
-        val value_start = unwrap(pos) + len(line_search)
-        val rest = slice(headers_section, value_start, len(headers_section))
-        val end = find(rest, "\r\n")
-        if is_some(end) { slice(rest, 0, unwrap(end)) } else { rest }
-    } else {
-        ""
+    val lines = split(if is_some(body_sep) { slice(raw, 0, unwrap(body_sep)) } else { raw }, "\r\n")
+    // The first line is the request or the status.
+    for i in 1 .. list_len(lines) {
+        val line = list_get(lines, i)
+        val colon = find(line, ":")
+        if is_some(colon) && to_lower(slice(line, 0, unwrap(colon))) == wanted {
+            return trim(slice(line, unwrap(colon) + 1, len(line)))
+        }
     }
+    ""
+}
+
+// ── Non-blocking Single-Threaded Async HTTP/1.1 Client ──────────────────────
+
+/// Non-blocking single-threaded async HTTP/1.1 request over `std.net` async
+/// sockets: what `http_send` does for an `http://` URL. Connecting, and each
+/// wait for more of the response, may take `timeout_ms`.
+pub async def http_send_async(request: HttpRequest) -> result<HttpResponse, str> effect net, alloc, throw, thread, time {
+    if request.timeout_ms <= 0 {
+        return err("HTTP timeout must be positive")
+    }
+    if starts_with(request.url, "http://") == false {
+        return err("http_send_async supports http:// URLs; use std.net tls_* for HTTPS")
+    }
+    val wire = iris_http_request_text(request.method, request.url, request.body, request.headers)
+    if wire == "" {
+        return err(not_a_request(request))
+    }
+    val connected = await tcp_connect_async(iris_http_url_host(request.url), iris_http_url_port(request.url), request.timeout_ms, request.timeout_ms)
+    if is_err(connected) { return err(unwrap_err(connected)) }
+    val stream = unwrap(connected)
+
+    val sent = await tcp_write_async(stream.clone(), wire)
+    if is_err(sent) {
+        tcp_close_checked(stream);
+        return err(unwrap_err(sent))
+    }
+    val is_head = if request.method == "HEAD" { 1 } else { 0 }
+    loop {
+        val ready = await timeout_ready(stream.handle, request.timeout_ms)
+        if iris_http_receive(stream.handle, is_head, if ready { 0 } else { 1 }) != 0 { break }
+    }
+    val body = iris_http_response(stream.handle)
+    tcp_close_checked(stream);
+    http_result(iris_http_last_status(), body)
+}
+
+// Whether a socket has something to read within `ms` milliseconds.
+async def timeout_ready(handle: i64, ms: i64) -> bool effect net, alloc, thread, time {
+    val ready = async_readable(handle)
+    val limit = async_sleep(ms)
+    val first = await async_any(ready, limit)
+    task_cancel(limit);
+    task_cancel(ready);
+    first == 0
+}
+
+/// Perform a non-blocking single-threaded async HTTP GET request.
+pub async def http_fetch_async(url: str) -> result<HttpResponse, str> effect net, alloc, throw, thread, time {
+    await http_send_async(HttpRequest {
+        method: "GET",
+        url: url,
+        headers: "",
+        body: "",
+        timeout_ms: 10000,
+    })
+}
+
+/// Perform a non-blocking single-threaded async HTTP POST request.
+pub async def http_post_async(url: str, body: str, content_type: str) -> result<HttpResponse, str> effect net, alloc, throw, thread, time {
+    val ct = concat("Content-Type: ", concat(content_type, "\r\n"));
+    await http_send_async(HttpRequest {
+        method: "POST",
+        url: url,
+        headers: ct,
+        body: body,
+        timeout_ms: 10000,
+    })
 }

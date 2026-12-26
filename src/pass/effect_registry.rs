@@ -136,6 +136,12 @@ impl EffectRegistry {
 
     /// Look up the effect row for a function name. Returns None if not a known builtin.
     pub fn lookup(&self, name: &str) -> Option<&EffectRow> {
+        // What the parser writes for `{x:.2f}`: text made like `to_str`'s.
+        let name = if name.starts_with("iris_fmt_") {
+            "to_str"
+        } else {
+            name
+        };
         self.builtins.get(name)
     }
 
@@ -151,7 +157,6 @@ impl EffectRegistry {
             &[
                 "println",
                 "print",
-                "eprint",
                 "eprintln",
                 "std.fmt.println",
                 "std.fmt.print",
@@ -224,6 +229,13 @@ impl EffectRegistry {
                 "hex_encode",
                 "hex_decode",
                 "sha256",
+                "hmac_sha256",
+                "hmac_sha256_verify",
+                "hkdf_sha256",
+                "chacha20_poly1305_seal",
+                "chacha20_poly1305_open",
+                "ed25519_sign",
+                "ed25519_verify",
                 "regex_find_all",
                 "regex_replace",
                 "regex_replace_all",
@@ -520,6 +532,8 @@ impl EffectRegistry {
                 "ffi_close",
                 "ffi_call",
                 "ffi_call_args",
+                "ffi_has",
+                "ffi_call_cell",
                 "ffi_call_i64",
                 "ffi_call_f64",
                 "ffi_call_void",
@@ -555,6 +569,7 @@ impl EffectRegistry {
                 "now_ms",
                 "now_us",
                 "time_now_ms",
+                "clock_us",
                 "datetime_timestamp",
                 "monotonic",
                 "sleep",
@@ -595,6 +610,10 @@ impl EffectRegistry {
         );
 
         self.reg(&["seed"], EffectRow::from_strs(&["random"]));
+        self.reg(
+            &["ed25519_keypair", "csprng_hex"],
+            EffectRow::from_strs(&["random", "alloc"]),
+        );
         self.reg(
             &["uuid"],
             EffectRow::from_strs(&["random", "time", "alloc"]),

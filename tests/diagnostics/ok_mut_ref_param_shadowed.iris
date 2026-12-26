@@ -1,0 +1,16 @@
+// expect: ok
+// The callee declares its own `c` and assigns that, not the parameter:
+// passing `&mut c` is not the lost write of known-issues #176.
+
+record Counter { n: i64 }
+
+def peek(c: Counter) -> i64 {
+    var c = Counter { n: c.n }
+    c.n = 9
+    c.n
+}
+
+def main() -> i64 {
+    var c = Counter { n: 1 }
+    return peek(&mut c)
+}

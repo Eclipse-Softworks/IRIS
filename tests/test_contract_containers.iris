@@ -1,0 +1,61 @@
+bring std.heap
+bring std.set
+bring std.queue
+bring std.deque
+bring std.collections
+bring std.container
+bring std.iter
+
+def reverse_three(values: &mut [i64]) -> i64 {
+    slice_reverse(values, 3)
+}
+
+def main() -> i64 {
+    var values: [i64; 3] = [1, 2, 3]
+    assert(slice_find(&values, 3, 2) == 1)
+    assert(slice_find(&values, 3, 4) == -1)
+    assert(reverse_three(&mut values) == 0)
+    assert(values[0] == 3 && values[2] == 1)
+    assert(slice_reverse(&mut values, 3) == 0)
+    assert(values[0] == 1 && values[2] == 3)
+    assert(heap_is_empty(heap_clear(heap_of(7))))
+    assert(set_is_empty(set_clear(set_of(7))))
+    assert(list_get(set_to_list(set_of(7)), 0) == 7)
+    val a = list_repeat(4, 2)
+    val b = list_repeat(4, 2)
+    assert(list_all_equal(a, b))
+    push(a, 9)
+    list_swap(&mut a, 0, 2)
+    assert(list_get(a, 0) == 9 && list_get(a, 2) == 4)
+    assert(!list_all_equal(a, b))
+    assert(total_size(a, b) == 5)
+    val rows: list<list<i64>> = list()
+    push(rows, a.clone())
+    push(rows, b.clone())
+    assert(len(flatten_i64(rows)) == 5)
+    val q = queue_compact(dequeue_queue(queue_from_list(a)))
+    assert(queue_len(q) == 2 && queue_peek(q) == 4)
+    val dq = deque_from_list(a)
+    assert(pop_front(dq) == 9)
+    assert(pop_back(dq) == 4)
+    assert(deque_is_empty(deque_clear(dq)))
+    val m: map<str, i64> = map()
+    map_set(m, "k", 7)
+    val copy = map_clone(m)
+    assert(map_has_key(copy, "k") && !map_has_key(copy, "missing"))
+    assert(list_get(map_values_list(copy), 0) == 7)
+    assert(!heap_is_empty(heap_of(0)) && !set_is_empty(set_of(0)))
+    assert(!deque_is_empty(deque_from_list(b)))
+    assert(slice_find(&values, 0, 1) == -1)
+    assert(slice_reverse(&mut values, 2) == 0)
+    assert(values[0] == 2 && values[1] == 1 && values[2] == 3)
+    val flat = flatten_i64(rows)
+    assert(list_get(flat, 0) == 9 && list_get(flat, 4) == 4)
+    map_set(m, "k", 99)
+    assert(list_get(map_values_list(copy), 0) == 7)
+    val other = list_repeat(4, 2)
+    assert(list_all_equal(b, other))
+    list_set(other, 1, 5)
+    assert(!list_all_equal(b, other))
+    return 0
+}

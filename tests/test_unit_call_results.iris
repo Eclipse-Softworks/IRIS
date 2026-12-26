@@ -1,0 +1,38 @@
+// A statement-only body has no return operand. Forwarding its unit result
+// must still execute the body exactly once.
+def record_step(steps: list<i64>, n: i64) -> unit {
+    push(steps, n)
+    val _count = len(steps)
+}
+
+def forward_step(steps: list<i64>) -> unit {
+    record_step(&mut steps, 11)
+}
+
+def return_step(steps: list<i64>) -> unit {
+    // Keep this wrapper multi-block so the interpreter executes its return.
+    assert(len(steps) == 1)
+    return record_step(&mut steps, 22)
+}
+
+def branch_step(steps: list<i64>, first: bool) -> unit {
+    if first {
+        record_step(&mut steps, 33)
+    } else {
+        record_step(&mut steps, 44)
+    }
+}
+
+def main() -> i64 {
+    val steps: list<i64> = list()
+    forward_step(&mut steps)
+    return_step(&mut steps)
+    branch_step(&mut steps, true)
+    branch_step(&mut steps, false)
+    assert(len(steps) == 4)
+    assert(list_get(steps, 0) == 11)
+    assert(list_get(steps, 1) == 22)
+    assert(list_get(steps, 2) == 33)
+    assert(list_get(steps, 3) == 44)
+    return 0
+}

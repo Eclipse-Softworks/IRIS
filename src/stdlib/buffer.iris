@@ -22,15 +22,16 @@ pub def byte_buffer_zeros(capacity: i64) -> ByteBuffer effect alloc {
     for i in 0 .. capacity {
         list_push(d, 0);
     }
+    val count = list_len(d);
     ByteBuffer {
         data: d,
-        len: capacity,
+        len: count,
     }
 }
 
 /// Push a single raw byte (0..255) to the buffer.
 pub def byte_buffer_push(buf: ByteBuffer, byte_val: i64) -> ByteBuffer effect alloc {
-    val b = byte_val % 256;
+    val b = band(byte_val, 255);
     list_push(buf.data, b);
     ByteBuffer {
         data: buf.data,
@@ -39,7 +40,7 @@ pub def byte_buffer_push(buf: ByteBuffer, byte_val: i64) -> ByteBuffer effect al
 }
 
 /// Get a byte at 0-indexed position. Returns -1 if out of bounds.
-pub def byte_buffer_get(buf: ByteBuffer, index: i64) -> i64 effect alloc {
+pub def byte_buffer_get(buf: &ByteBuffer, index: i64) -> i64 effect alloc {
     if index < 0 || index >= buf.len {
         return -1
     }
@@ -51,13 +52,13 @@ pub def byte_buffer_set(buf: ByteBuffer, index: i64, byte_val: i64) -> bool effe
     if index < 0 || index >= buf.len {
         return false
     }
-    val b = byte_val % 256;
+    val b = band(byte_val, 255);
     list_set(buf.data, index, b);
     true
 }
 
 /// Create a ByteBuffer by copying the bytes of an ASCII/UTF-8 string.
-pub def byte_buffer_from_str(s: str) -> ByteBuffer effect alloc {
+pub def byte_buffer_from_str(s: &str) -> ByteBuffer effect alloc {
     val bytes = str_bytes(s);
     val count = list_len(bytes);
     ByteBuffer {
@@ -67,19 +68,19 @@ pub def byte_buffer_from_str(s: str) -> ByteBuffer effect alloc {
 }
 
 /// Convert ByteBuffer to an ASCII lossy string, replacing non-printable bytes with '.'.
-pub def byte_buffer_to_ascii_lossy(buf: ByteBuffer) -> str effect alloc {
-    var out = "";
+pub def byte_buffer_to_ascii_lossy(buf: &ByteBuffer) -> str effect alloc {
+    val out: list<str> = list();
     val ascii_chars = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
     for i in 0 .. buf.len {
         val b = list_get(buf.data, i);
         if b >= 32 && b <= 126 {
             val idx = b - 32;
-            out = out + slice(ascii_chars, idx, idx + 1);
+            push(out, slice(ascii_chars, idx, idx + 1));
         } else {
-            out = out + ".";
+            push(out, ".");
         }
     }
-    out
+    join(out, "")
 }
 
 def hex_nibble(ch: i64) -> i64 {
@@ -91,7 +92,7 @@ def hex_nibble(ch: i64) -> i64 {
 
 /// Decode a hexadecimal string into a ByteBuffer.
 /// Automatically handles optional "0x" prefix, spaces, and colons.
-pub def byte_buffer_from_hex(hex_str: str) -> ByteBuffer effect alloc {
+pub def byte_buffer_from_hex(hex_str: &str) -> ByteBuffer effect alloc {
     val bytes: list<i64> = str_bytes(hex_str);
     val n = list_len(bytes);
     var buf = byte_buffer_new();
@@ -133,20 +134,20 @@ pub def byte_buffer_from_hex(hex_str: str) -> ByteBuffer effect alloc {
 }
 
 /// Convert ByteBuffer to a hexadecimal string.
-pub def byte_buffer_to_hex(buf: ByteBuffer) -> str effect alloc {
-    var out = "";
+pub def byte_buffer_to_hex(buf: &ByteBuffer) -> str effect alloc {
+    val out: list<str> = list();
     val hex_chars = "0123456789abcdef";
     for i in 0 .. buf.len {
         val b = list_get(buf.data, i);
         val hi = (b / 16) % 16;
         val lo = b % 16;
-        out = out + slice(hex_chars, hi, hi + 1) + slice(hex_chars, lo, lo + 1);
+        push(out, slice(hex_chars, hi, hi + 1) + slice(hex_chars, lo, lo + 1));
     }
-    out
+    join(out, "")
 }
 
 /// Extract a sub-slice of a ByteBuffer from [start, end).
-pub def byte_buffer_slice(buf: ByteBuffer, start: i64, end: i64) -> ByteBuffer effect alloc {
+pub def byte_buffer_slice(buf: &ByteBuffer, start: i64, end: i64) -> ByteBuffer effect alloc {
     val s = if start < 0 { 0 } else { start };
     val e = if end > buf.len { buf.len } else { end };
     var out = byte_buffer_new();
@@ -161,7 +162,7 @@ pub def byte_buffer_slice(buf: ByteBuffer, start: i64, end: i64) -> ByteBuffer e
 }
 
 /// Concatenate two ByteBuffers into a new ByteBuffer.
-pub def byte_buffer_concat(a: ByteBuffer, b: ByteBuffer) -> ByteBuffer effect alloc {
+pub def byte_buffer_concat(a: &ByteBuffer, b: &ByteBuffer) -> ByteBuffer effect alloc {
     val out_data: list<i64> = list();
     for i in 0 .. a.len {
         list_push(out_data, list_get(a.data, i));
@@ -176,7 +177,7 @@ pub def byte_buffer_concat(a: ByteBuffer, b: ByteBuffer) -> ByteBuffer effect al
 }
 
 /// Find the first offset of needle inside haystack, or -1 if not found.
-pub def byte_buffer_find(haystack: ByteBuffer, needle: ByteBuffer) -> i64 effect alloc {
+pub def byte_buffer_find(haystack: &ByteBuffer, needle: &ByteBuffer) -> i64 effect alloc {
     if needle.len == 0 { return 0 }
     if needle.len > haystack.len { return -1 }
     val max_i = haystack.len - needle.len + 1;
@@ -196,12 +197,12 @@ pub def byte_buffer_find(haystack: ByteBuffer, needle: ByteBuffer) -> i64 effect
 }
 
 /// Check if haystack contains needle as a sub-sequence.
-pub def byte_buffer_contains(haystack: ByteBuffer, needle: ByteBuffer) -> bool effect alloc {
+pub def byte_buffer_contains(haystack: &ByteBuffer, needle: &ByteBuffer) -> bool effect alloc {
     byte_buffer_find(haystack, needle) >= 0
 }
 
 /// Read a big-endian 16-bit unsigned integer (network byte order).
-pub def byte_buffer_read_u16_be(buf: ByteBuffer, offset: i64) -> i64 effect alloc {
+pub def byte_buffer_read_u16_be(buf: &ByteBuffer, offset: i64) -> i64 effect alloc {
     if offset < 0 || offset + 1 >= buf.len { return -1 }
     val hi = list_get(buf.data, offset);
     val lo = list_get(buf.data, offset + 1);
@@ -209,7 +210,7 @@ pub def byte_buffer_read_u16_be(buf: ByteBuffer, offset: i64) -> i64 effect allo
 }
 
 /// Read a big-endian 32-bit unsigned integer (network byte order).
-pub def byte_buffer_read_u32_be(buf: ByteBuffer, offset: i64) -> i64 effect alloc {
+pub def byte_buffer_read_u32_be(buf: &ByteBuffer, offset: i64) -> i64 effect alloc {
     if offset < 0 || offset + 3 >= buf.len { return -1 }
     val b0 = list_get(buf.data, offset);
     val b1 = list_get(buf.data, offset + 1);
@@ -220,22 +221,22 @@ pub def byte_buffer_read_u32_be(buf: ByteBuffer, offset: i64) -> i64 effect allo
 
 /// Write a big-endian 16-bit unsigned integer (network byte order).
 pub def byte_buffer_write_u16_be(buf: ByteBuffer, val16: i64) -> ByteBuffer effect alloc {
-    val hi = (val16 / 256) % 256;
-    val lo = val16 % 256;
+    val hi = band(shr(val16, 8), 255);
+    val lo = band(val16, 255);
     byte_buffer_push(byte_buffer_push(buf, hi), lo)
 }
 
 /// Write a big-endian 32-bit unsigned integer (network byte order).
 pub def byte_buffer_write_u32_be(buf: ByteBuffer, val32: i64) -> ByteBuffer effect alloc {
-    val b0 = (val32 / 16777216) % 256;
-    val b1 = (val32 / 65536) % 256;
-    val b2 = (val32 / 256) % 256;
-    val b3 = val32 % 256;
+    val b0 = band(shr(val32, 24), 255);
+    val b1 = band(shr(val32, 16), 255);
+    val b2 = band(shr(val32, 8), 255);
+    val b3 = band(val32, 255);
     byte_buffer_push(byte_buffer_push(byte_buffer_push(byte_buffer_push(buf, b0), b1), b2), b3)
 }
 
 /// Read a little-endian 16-bit unsigned integer.
-pub def byte_buffer_read_u16_le(buf: ByteBuffer, offset: i64) -> i64 effect alloc {
+pub def byte_buffer_read_u16_le(buf: &ByteBuffer, offset: i64) -> i64 effect alloc {
     if offset < 0 || offset + 1 >= buf.len { return -1 }
     val lo = list_get(buf.data, offset);
     val hi = list_get(buf.data, offset + 1);
@@ -243,7 +244,7 @@ pub def byte_buffer_read_u16_le(buf: ByteBuffer, offset: i64) -> i64 effect allo
 }
 
 /// Read a little-endian 32-bit unsigned integer.
-pub def byte_buffer_read_u32_le(buf: ByteBuffer, offset: i64) -> i64 effect alloc {
+pub def byte_buffer_read_u32_le(buf: &ByteBuffer, offset: i64) -> i64 effect alloc {
     if offset < 0 || offset + 3 >= buf.len { return -1 }
     val b0 = list_get(buf.data, offset);
     val b1 = list_get(buf.data, offset + 1);
@@ -254,22 +255,22 @@ pub def byte_buffer_read_u32_le(buf: ByteBuffer, offset: i64) -> i64 effect allo
 
 /// Write a little-endian 16-bit unsigned integer.
 pub def byte_buffer_write_u16_le(buf: ByteBuffer, val16: i64) -> ByteBuffer effect alloc {
-    val lo = val16 % 256;
-    val hi = (val16 / 256) % 256;
+    val lo = band(val16, 255);
+    val hi = band(shr(val16, 8), 255);
     byte_buffer_push(byte_buffer_push(buf, lo), hi)
 }
 
 /// Write a little-endian 32-bit unsigned integer.
 pub def byte_buffer_write_u32_le(buf: ByteBuffer, val32: i64) -> ByteBuffer effect alloc {
-    val b0 = val32 % 256;
-    val b1 = (val32 / 256) % 256;
-    val b2 = (val32 / 65536) % 256;
-    val b3 = (val32 / 16777216) % 256;
+    val b0 = band(val32, 255);
+    val b1 = band(shr(val32, 8), 255);
+    val b2 = band(shr(val32, 16), 255);
+    val b3 = band(shr(val32, 24), 255);
     byte_buffer_push(byte_buffer_push(byte_buffer_push(byte_buffer_push(buf, b0), b1), b2), b3)
 }
 
 /// Check if buffer contains null bytes (0x00).
-pub def byte_buffer_has_null(buf: ByteBuffer) -> bool effect alloc {
+pub def byte_buffer_has_null(buf: &ByteBuffer) -> bool effect alloc {
     for i in 0 .. buf.len {
         if list_get(buf.data, i) == 0 {
             return true

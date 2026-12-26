@@ -1,0 +1,133 @@
+// Student's t, conformal ranges, calibration, the Kalman filter and Gaussian
+// processes (std.uncertainty), against numbers from a separate program: exact
+// fractions for the filter, integration for the t distribution.
+bring std.uncertainty
+def kf_z() -> list<f64> { list(-0.188, 1.067, 0.586, 1.405, 0.855, 0.8, 0.907, 0.467, 0.711, 0.096, 1.184, -0.021, 0.846, -0.731, 0.705, -0.864, 0.465, -0.744, -0.312, -1.017, -0.481, -1.26, -0.748, -0.534) }
+def kf_want() -> list<f64> { list(0.15724096935032056, -0.48560895281489436, -1.0095697268605075, 0.008348767380750554, 0.004030498031913594, -0.004035388778291853, 0.004030498031913594, 0.012565900486399469, -0.000793532899905303, -0.004035388778291853, -0.000793532899905303, 0.06185407176079542, 33.610597390962326) }
+def gp_x() -> list<f64> { list(-1.59, -0.84, 0.7, 0.9, -0.31, -1.65, -0.93, -1.16, -0.88, 1.24, -1.2, 1.55, 1.52, -1.78, -0.48, -0.03, -1.91, -0.3, 1.63, -1.55, 0.39, -1.52, 0.31, 1.58, -1.19, -1.97, -1.67, 0.16) }
+def gp_y() -> list<f64> { list(-0.765, 0.914, 0.602, -0.353, -0.258, -0.131, 2.055, -0.461, -0.913, 1.799, 1.15, 1.137, 0.365, -0.987) }
+def gp_new() -> list<f64> { list(0.3, -0.7, 5.0, 5.0, -1.59, -0.84) }
+def gp_want() -> list<f64> { list(0.4281003979227966, 0.543013764072187, 0.2967142867809011, 1.6900000000000002, -0.7658623101087536, 0.033053050768129255, -13.184892154657641) }
+def gaps(a: &list<f64>, b: &list<f64>) -> f64 {
+    var g = if len(a) == len(b) { 0.0 } else { 1.0e9 }
+    for i in 0..min(len(a), len(b)) { g = max(g, abs(a[i] - b[i])) }
+    g
+}
+def noise() -> f64 { sqrt(-2.0 * log(1.0 - random())) * cos(6.283185307179586 * random()) }
+def distributions() -> i64 {
+    var gap = 0.0
+    var wide = 0.0
+    gap = max(gap, abs(student_t_below(0.3, 1.0) - 0.5927735790777423))
+    gap = max(gap, abs(student_t_below(1.7, 1.0) - 0.8307469726696672))
+    gap = max(gap, abs(student_t_below(4.2, 1.0) - 0.9255972347013828))
+    wide = max(wide, abs(student_t_quantile(0.9, 1.0) - 3.0776835371752735))
+    wide = max(wide, abs(student_t_quantile(0.975, 1.0) - 12.706204736174861))
+    gap = max(gap, abs(student_t_below(0.3, 2.5) - 0.6063288142524014))
+    gap = max(gap, abs(student_t_below(1.7, 2.5) - 0.8971938914200579))
+    gap = max(gap, abs(student_t_below(4.2, 2.5) - 0.982517845637159))
+    wide = max(wide, abs(student_t_quantile(0.9, 2.5) - 1.7302509288071821))
+    wide = max(wide, abs(student_t_quantile(0.975, 2.5) - 3.5746548420037483))
+    gap = max(gap, abs(student_t_below(0.3, 10.0) - 0.6148396962171008))
+    gap = max(gap, abs(student_t_below(1.7, 10.0) - 0.9400153270454903))
+    gap = max(gap, abs(student_t_below(4.2, 10.0) - 0.9990856517598666))
+    wide = max(wide, abs(student_t_quantile(0.9, 10.0) - 1.372183641110332))
+    wide = max(wide, abs(student_t_quantile(0.975, 10.0) - 2.228138851986288))
+    gap = max(gap, abs(student_t_below(0.3, 200.0) - 0.6177556349053369))
+    gap = max(gap, abs(student_t_below(1.7, 200.0) - 0.9546572602542625))
+    gap = max(gap, abs(student_t_below(4.2, 200.0) - 0.9999799122425517))
+    wide = max(wide, abs(student_t_quantile(0.9, 200.0) - 1.285798793994783))
+    wide = max(wide, abs(student_t_quantile(0.975, 200.0) - 1.971896223633855))
+    assert(gap < 1.0e-12 && wide < 1.0e-9, to_str(gap) + " " + to_str(wide))
+    // The score of a normal forecast is the integral of (F - step) squared.
+    var area = 0.0
+    for i in 0..3500 {
+        val x = -15.0 + (to_f64(i) + 0.5) * 0.01
+        val d = 1.0 - prob_exceeds_threshold(1.0, 4.0, x) - (if x >= 2.5 { 1.0 } else { 0.0 })
+        area = area + d * d * 0.01
+    }
+    assert(abs(crps_normal(1.0, 4.0, 2.5) - area) < 1.0e-3 && crps_normal(1.0, 0.0, 2.5) == 1.5)
+    0
+}
+def surprise_at(logits: &list<list<f64>>, labels: &list<i64>, t: f64) -> f64 {
+    var sum = 0.0
+    for i in 0..len(labels) { sum = sum - log(softmax(list(logits[i][0] / t, logits[i][1] / t, logits[i][2] / t))[labels[i]]) }
+    sum
+}
+def ranges() -> i64 {
+    // The width that 9 of 10 errors keep: the 18th of 19, and no width for too few.
+    val errors: list<f64> = list()
+    for i in 0..19 { list_push(errors, to_f64((i * 7) % 19)) }
+    assert(conformal_width(errors, 0.9) == 17.0)
+    assert(conformal_width(list(1.0, 2.0), 0.9) > 1.0e300)
+    val sure: list<bool> = list(true, true, true, true, false, true, false)
+    assert(abs(calibration_error(list(0.9, 0.9, 0.9, 0.9, 0.9, 0.6, 0.6), sure, 10) - 0.1) < 1.0e-12)
+    assert(abs(brier_score(list(0.9, 0.3), list(true, false)) - 0.05) < 1.0e-12)
+    // Errors that grow: the level follows, and 9 of 10 ranges hold.
+    var level = adaptive_level_new(0.9, 0.05)
+    val recent: list<f64> = list()
+    for _ in 0..50 { list_push(recent, noise()) }
+    var held = 0
+    for t in 0..400 {
+        val e = noise() * (1.0 + to_f64(t) / 100.0)
+        val holds = abs(e) <= conformal_width(recent, adaptive_level(level))
+        if holds { held = held + 1 }
+        adaptive_level_update(&mut level, holds)
+        list_set(recent, t % 50, e)
+    }
+    assert(held > 345 && held < 375, to_str(held))
+    // Outputs made 2.5 times too sure.
+    val logits: list<list<f64>> = list()
+    val labels: list<i64> = list()
+    for _ in 0..150 {
+        val z = list(noise(), noise(), noise())
+        val q = softmax(z)
+        val u = random()
+        list_push(labels, if u < q[0] { 0 } else if u < q[0] + q[1] { 1 } else { 2 })
+        list_push(logits, list(z[0] * 2.5, z[1] * 2.5, z[2] * 2.5))
+    }
+    val t = temperature_fit(logits, labels)
+    val best = surprise_at(logits, labels, t)
+    assert(t > 1.4 && t < 4.5, to_str(t))
+    assert(best < surprise_at(logits, labels, t * 1.05) && best < surprise_at(logits, labels, t / 1.05))
+    0
+}
+def filter() -> i64 {
+    var k = kalman_new(list(0.0, 0.0, 0.0), list(10.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0))
+    val z = kf_z()
+    var surprise = 0.0
+    for i in 0..len(z) / 2 {
+        kalman_predict(&mut k, list(1.0, 0.1, 0.005, 0.0, 1.0, 0.1, 0.0, 0.0, 0.98), list(0.001, 0.0, 0.0, 0.0, 0.002, 0.0, 0.0, 0.0, 0.01))
+        surprise = unwrap(kalman_update(&mut k, list(1.0, 0.0, 0.0, 0.0, 1.0, 0.5), list(0.04, 0.01, 0.01, 0.09), list(z[2 * i], z[2 * i + 1])))
+    }
+    val got = k.state.clone()
+    for v in k.covariance { list_push(got, v) }
+    list_push(got, surprise)
+    assert(gaps(got, kf_want()) < 1.0e-11, to_str(gaps(got, kf_want())))
+    // A measurement far from everything expected is refused and changes nothing.
+    val before = to_str(k.state)
+    assert(is_err(kalman_correct(&mut k, list(1.0, 0.0, 0.0), list(0.04), list(50.0), 9.0)) && to_str(k.state) == before)
+    0
+}
+def processes() -> i64 {
+    val g = unwrap(gp_fit(gp_x(), gp_y(), 2, 0.9, 1.3, 0.2))
+    val said: list<f64> = list()
+    for i in 0..3 {
+        val (m, s) = gp_predict(g, list(gp_new()[2 * i], gp_new()[2 * i + 1]))
+        list_push(said, m)
+        list_push(said, s)
+    }
+    list_push(said, g.log_evidence)
+    assert(gaps(said, gp_want()) < 1.0e-12, to_str(gaps(said, gp_want())))
+    // The same place with two values, and a sensor without noise.
+    assert(is_err(gp_fit(list(1.0, 1.0), list(1.0, 2.0), 1, 1.0, 1.0, 0.0)))
+    0
+}
+def main() -> i64 {
+    seed(12)
+    distributions()
+    ranges()
+    filter()
+    processes()
+    println("uncertainty agrees with the reference")
+    0
+}

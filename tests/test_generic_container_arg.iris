@@ -25,18 +25,19 @@ def unbox[T](b: Box<T>) -> T { b.item }
 def list_arg() -> i64 {
     val inner: list<i64> = list();
     val bl: Box<list<i64>> = box_of(inner);
-    list_push(unbox(bl), 5);
-    list_push(unbox(bl), 6);
-    assert(list_len(unbox(bl)) == 2);
-    assert(list_get(unbox(bl), 0) == 5);
-    list_len(unbox(bl))
+    val items = unbox(bl);
+    list_push(items, 5);
+    list_push(items, 6);
+    assert(list_len(items) == 2);
+    assert(list_get(items, 0) == 5);
+    list_len(items)
 }
 
 // An option argument mangles to `opt_i64` -- two tokens, same defect.
 def option_arg() -> i64 {
     val o: option<i64> = some(41);
     val bo: Box<option<i64>> = box_of(o);
-    assert(is_some(unbox(bo)));
+    assert(is_some(unbox(bo.clone())));
     assert(unwrap(unbox(bo)) == 41);
     1
 }

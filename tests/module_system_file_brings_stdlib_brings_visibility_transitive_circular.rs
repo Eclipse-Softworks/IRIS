@@ -225,3 +225,93 @@ def f() -> i64 {
     .unwrap();
     assert_eq!(result.trim(), "0");
 }
+
+// ── A builtin's name keeps its meaning in modules that do not see a
+//    definition of it (known-issues #199) ──────────────────────────────────
+
+#[test]
+fn test_builtin_name_defined_in_a_module_does_not_reach_other_modules() {
+    // `textlib` defines `split`; `user` brings it and gets it; `other` does
+    // not bring it and gets the builtin; std.json's own `split` is the
+    // builtin too. Before #199 every module's `split(...)` called textlib's.
+    let textlib_src = r#"pub def split(s: str) -> i64 { len(s) + 700 }"#;
+    let user_src = r#"
+bring "textlib.iris"
+pub def through_bring() -> i64 { split("ab") }
+"#;
+    let other_src = r#"pub def parts() -> i64 { list_len(split("a,b,c", ",")) }"#;
+    let main_src = r#"
+bring std.json
+bring "textlib.iris"
+bring "user.iris"
+bring "other.iris"
+def f() -> i64 {
+    assert(split("abc") == 703);
+    assert(through_bring() == 702);
+    assert(parts() == 3);
+    val pairs = json_parse("{\"a\":\"1\",\"b\":\"two\"}");
+    assert(json_get(&pairs, "b") == "two");
+    0
+}
+"#;
+    let result = compile_multi(
+        &[
+            ("textlib", textlib_src),
+            ("user", user_src),
+            ("other", other_src),
+            ("main", main_src),
+        ],
+        "main",
+        EmitKind::Eval,
+    )
+    .unwrap();
+    assert_eq!(result.trim(), "0");
+}
+
+#[test]
+fn test_builtin_name_inside_a_module_closure_means_the_builtin() {
+    // The program defines `split`. Code lifted out of a module's functions
+    // (closures, closures inside closures, `par for` bodies) belongs to that
+    // module and calls the builtin; the program's own closures still call
+    // its `split`. Before the fix the closures called the program's.
+    let fields_src = r#"
+pub def by_closure(s: str) -> i64 {
+    val count = |t: str| list_len(split(t, ","))
+    count(s)
+}
+pub def by_nested(s: str) -> i64 {
+    val outer = |t: str| {
+        val inner = |u: str| list_len(split(u, ";"))
+        inner(t) * 10
+    }
+    outer(s)
+}
+pub def by_par_for(s: str) -> i64 {
+    val total = atomic(0)
+    par for i in 0..4 {
+        atomic_add(total, list_len(split(s, ",")))
+    }
+    barrier()
+    atomic_load(total)
+}
+"#;
+    let main_src = r#"
+bring "fields.iris"
+def split(a: i64, b: i64, c: i64) -> i64 { a + b + c }
+def f() -> i64 {
+    assert(by_closure("a,b,c") == 3);
+    assert(by_nested("a;b") == 20);
+    assert(by_par_for("a,b,c") == 12);
+    val mine = |x: i64| split(x, x, x);
+    assert(mine(2) == 6);
+    0
+}
+"#;
+    let result = compile_multi(
+        &[("fields", fields_src), ("main", main_src)],
+        "main",
+        EmitKind::Eval,
+    )
+    .unwrap();
+    assert_eq!(result.trim(), "0");
+}

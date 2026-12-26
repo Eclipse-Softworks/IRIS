@@ -1,0 +1,36 @@
+bring std.string
+bring std.json
+bring std.path
+
+def main() -> i64 {
+    assert(slice("abc", -2, 2) == "ab")
+    assert(slice("abc", 1, 99) == "bc")
+    assert(slice("abc", 0, -1) == "")
+    assert(slice("abc", 2, 1) == "")
+    assert(slice("aé界z", 0, 2) == "a")
+    assert(slice("aé界z", 2, 6) == "界")
+    assert(slice("aé界z", 1, 6) == "é界")
+    assert(slice("界", 1, 2) == "")
+    assert(reverse_str("Aé界🙂") == "🙂界éA")
+    assert(capitalize("éclair") == "Éclair")
+    assert(capitalize("abc") == "Abc")
+    assert(truncate_with("a界def", 4, "..") == "a..")
+    assert(truncate_with("abcdef", 2, "...") == "..")
+    assert(truncate_with("hello", -1, "...") == "")
+    assert(truncate_with("hi", 2, "...") == "hi")
+    assert(repeat("", 9223372036854775807) == "")
+    assert(repeat("é", 2) == "éé")
+    assert(json_escape("é\t界\"🙂\\z") == "é\\t界\\\"🙂\\\\z")
+    assert(json_escape("🙂é") == "🙂é")
+    assert(strip_json_quotes("\"é界\"") == "é界")
+    assert(strip_json_quotes("\"\"") == "")
+    assert(json_null() == "null")
+    assert(path_to_posix("C:\\café\\界🙂") == "C:/café/界🙂")
+    assert(path_to_posix("\\\\host\\dir\\") == "//host/dir/")
+    assert(path_find_char("é/界/🙂", "/") == 2)
+    assert(path_find_char("é/界/🙂", "界") == 3)
+    assert(path_find_char("é/界/🙂", "🙂") == 7)
+    assert(path_find_char("é", "") == -1)
+    assert(path_find_char("é", "x") == -1)
+    return 0
+}

@@ -1,0 +1,57 @@
+// Global constants initialised by calls (#145). Each function's prologue
+// lowers the constants, so a function an initialiser calls must not lower
+// one that leads back to it.
+
+const def nine() -> i64 {
+    return 9
+}
+
+const def square(x: i64) -> i64 {
+    return x * x
+}
+
+def helper(x: i64) -> i64 {
+    return x + 1
+}
+
+def via(x: i64) -> i64 {
+    return helper(x) * 2
+}
+
+def greet(name: str) -> str {
+    return "hi " + name
+}
+
+def scale(x: i64) -> i64 {
+    return x * FACTOR
+}
+
+def label() -> str {
+    return "n=" + to_str(BASE)
+}
+
+const NINE: i64 = nine()
+const EIGHTY_ONE: i64 = square(9)
+const VIA: i64 = via(4)
+const GREETING: str = greet("iris")
+const FACTOR: i64 = 3
+const BASE: i64 = scale(2)
+const TAG: str = label()
+
+def uses_all() -> i64 {
+    return NINE + EIGHTY_ONE + VIA
+}
+
+def main() -> i64 {
+    assert(NINE == 9)
+    assert(EIGHTY_ONE == 81)
+    assert(VIA == 10)
+    assert(GREETING == "hi iris")
+    assert(BASE == 6)
+    assert(TAG == "n=6")
+    assert(uses_all() == 100)
+    assert(helper(1) == 2)
+    assert(scale(5) == 15)
+    println("const initialisers ok")
+    return 0
+}

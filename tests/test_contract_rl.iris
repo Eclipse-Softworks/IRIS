@@ -1,0 +1,29 @@
+bring std.rl
+
+def main() -> i64 {
+    val values: list<f64> = list()
+    push(values, 1.0)
+    assert(sarsa_update(&mut values, 0, 0, 3.0, 0, 0, 1, 0.5, 0.0) == 2.0)
+    val goal = grid_step(1, 1, 3)
+    assert(goal.0 == 2 && goal.1 == 1.0 && goal.2)
+    val reward = bandit_pull(0, 1)
+    assert(reward >= 0.39 && reward <= 0.61)
+    val w = contextual_bandit_new(2, 1)
+    assert(len(w) == 2)
+    val updated = contextual_bandit_update(w, values, 1, 1.0, 1, 0.2)
+    val scores = contextual_bandit_values(updated, values, 2, 1)
+    assert(list_get(scores, 1) > list_get(scores, 0))
+    assert(contextual_bandit_select(updated, values, 2, 1, 0.0) == 1)
+    assert(abs(log_prob_softmax(values, 0)) < 0.00001)
+    assert(policy_gradient_loss(values, values) < 0.0)
+    assert(list_get(values, 0) == 2.0)
+    assert(sarsa_update(&mut values, 1, 0, 4.0, 0, 0, 1, 1.0, 1.0) == 0.0)
+    assert(list_get(values, 0) == 2.0)
+    val wall = grid_step(0, 0, 3)
+    assert(wall.0 == 0 && wall.1 == -0.01 && !wall.2)
+    assert(abs(list_get(scores, 1) - 0.8) < 0.000001 && list_get(scores, 0) == 0.0)
+    assert(policy_gradient_loss(values, values) == -4.0)
+    push(values, 2.0)
+    assert(abs(log_prob_softmax(values, 1) + 0.69314718) < 0.000001)
+    return 0
+}

@@ -1,0 +1,45 @@
+Text: characters of more than one byte stay whole.
+
+=== split with an empty separator gives the characters
+--- main.iris
+def main() -> i64 {
+    println(split("aéz", ""))
+    println(split("日本🙂", ""))
+    println(len(split("", "")))
+    println(join(split("héllo", ""), "-"))
+    0
+}
+--- prints
+["a", "é", "z"]
+["日", "本", "🙂"]
+0
+h-é-l-l-o
+
+=== str_reverse reverses the characters
+--- main.iris
+bring std.string
+def main() -> i64 {
+    println(str_reverse("héllo"))
+    println(str_reverse("日本🙂"))
+    println(str_reverse(""))
+    println(str_reverse("aéz") == reverse_str("aéz"))
+    println(len(str_reverse("é")))
+    0
+}
+--- prints
+olléh
+🙂本日
+
+true
+2
+
+=== hex and base64 text that is not valid decodes to nothing
+--- main.iris
+def main() -> i64 {
+    println([hex_decode("c3A9"), hex_decode(""), base64_decode("w6k="), base64_decode("aGk"), base64_decode("aG\nk="), base64_decode(base64_encode("日本🙂"))])
+    for text in ["a", "abc", "6z", "68 69", "0x68", "éé", "日本🙂"] { assert(hex_decode(text) == "", text) }
+    for text in ["a", "aGk==", "aGk=aGk=", "a-_b", "====", "aG=k", "é"] { assert(base64_decode(text) == "", text) }
+    0
+}
+--- prints
+["é", "", "é", "hi", "hi", "日本🙂"]

@@ -1,12 +1,16 @@
 // src/stdlib/path.iris -- IRIS standard path manipulation (pure IRIS, no OS calls)
 
-// Joins two path components with "/" separator.
-pub def join_path(a: str, b: str) -> str effect alloc {
-    concat(concat(a, "/"), b)
+// Joins two path components with one "/" between them. An empty component adds
+// nothing.
+pub def join_path(a: &str, b: &str) -> str effect alloc {
+    if len(a) == 0 { return b }
+    if len(b) == 0 { return a }
+    val tail = if starts_with(b, "/") { slice(b, 1, len(b)) } else { b }
+    if ends_with(a, "/") { concat(a, tail) } else { concat(concat(a, "/"), tail) }
 }
 
 // Returns the final component of a path (after the last "/").
-pub def basename(p: str) -> str effect alloc {
+pub def basename(p: &str) -> str effect alloc {
     val n = len(p)
     var last_slash = -1
     var i = 0
@@ -22,58 +26,51 @@ pub def basename(p: str) -> str effect alloc {
     }
 }
 
-// Returns the directory part of a path (everything before the last "/").
-pub def dirname(p: str) -> str effect alloc {
-    val n = len(p)
+// Returns the directory part of a path: everything before the last "/", or
+// "." without one. "a//b" is in "a", and "/b" in "/".
+pub def dirname(p: &str) -> str effect alloc {
     var last_slash = -1
-    var i = 0
-    while i < n {
-        val ch = slice(p, i, i + 1)
-        last_slash = if ch == "/" { i } else { last_slash }
-        i = i + 1
+    for i in 0 .. len(p) {
+        if str_index(p, i) == 47 { last_slash = i }
     }
-    if last_slash < 0 {
-        "."
-    } else {
-        if last_slash == 0 { "/" } else { slice(p, 0, last_slash) }
+    if last_slash < 0 { return "." }
+    var end = last_slash
+    while end > 0 && str_index(p, end - 1) == 47 { end = end - 1 }
+    if end == 0 { slice(p, 0, last_slash + 1) } else { slice(p, 0, end) }
+}
+
+// The place of the "." that starts the extension of a file name, or -1. A
+// leading dot is part of the name: ".env" has no extension, nor has "..".
+def extension_dot(name: &str) -> i64 {
+    if name == ".." { return -1 }
+    var dot = -1
+    for i in 1 .. len(name) {
+        if str_index(name, i) == 46 { dot = i }
     }
+    dot
 }
 
 // Returns the file extension (part after the last "."), or "" if none.
-pub def extension(p: str) -> str effect alloc {
+pub def extension(p: &str) -> str effect alloc {
     val b = basename(p)
-    val n = len(b)
-    var last_dot = -1
-    var i = 0
-    while i < n {
-        val ch = slice(b, i, i + 1)
-        last_dot = if ch == "." { i } else { last_dot }
-        i = i + 1
-    }
-    if last_dot < 0 { "" } else { slice(b, last_dot + 1, n) }
+    val dot = extension_dot(b)
+    if dot < 0 { "" } else { slice(b, dot + 1, len(b)) }
 }
 
 // Returns the basename without its extension.
-pub def stem(p: str) -> str effect alloc {
+pub def stem(p: &str) -> str effect alloc {
     val b = basename(p)
-    val n = len(b)
-    var last_dot = -1
-    var i = 0
-    while i < n {
-        val ch = slice(b, i, i + 1)
-        last_dot = if ch == "." { i } else { last_dot }
-        i = i + 1
-    }
-    if last_dot < 0 { b } else { slice(b, 0, last_dot) }
+    val dot = extension_dot(b)
+    if dot < 0 { b } else { slice(b, 0, dot) }
 }
 
 // POSIX-style lexical helpers: slash is the only separator. No filesystem I/O.
-pub def path_is_absolute(p: str) -> bool {
+pub def path_is_absolute(p: &str) -> bool {
     starts_with(p, "/")
 }
 
 // Nonempty components, retaining '.' and '..' for callers to interpret.
-pub def path_components(p: str) -> list<str> effect alloc {
+pub def path_components(p: &str) -> list<str> effect alloc {
     val out: list<str> = list()
     val parts = split(p, "/")
     var i = 0
@@ -88,7 +85,7 @@ pub def path_components(p: str) -> list<str> effect alloc {
 // Collapse repeated slashes, '.' and cancellable '..' components.
 // Relative leading '..' are retained; absolute paths cannot climb above '/'.
 // Empty relative results become '.'. Does not resolve symlinks.
-pub def normalize_path(p: str) -> str effect alloc {
+pub def normalize_path(p: &str) -> str effect alloc {
     val rooted = path_is_absolute(p)
     val parts = path_components(p)
     val stack: list<str> = list()
@@ -119,7 +116,7 @@ pub def normalize_path(p: str) -> str effect alloc {
 // Replace the final filename extension; empty ext removes it.
 // ext is supplied without a leading dot. A leading filename dot is preserved.
 // Empty paths, directory paths, '.' and '..' are returned unchanged.
-pub def with_extension(p: str, ext: str) -> str effect alloc {
+pub def with_extension(p: &str, ext: &str) -> str effect alloc {
     val b = basename(p)
     if len(b) == 0 || b == "." || b == ".." { return p }
     var dot = -1
@@ -134,64 +131,48 @@ pub def with_extension(p: str, ext: str) -> str effect alloc {
 }
 
 // Convert backslashes to forward slashes for cross-platform POSIX path consistency.
-pub def path_to_posix(p: str) -> str effect alloc {
-    val n = len(p)
-    var out = ""
-    var i = 0
-    while i < n {
-        val ch = slice(p, i, i + 1)
-        out = if ch == "\\" { concat(out, "/") } else { concat(out, ch) }
-        i = i + 1
-    }
-    out
+pub def path_to_posix(p: &str) -> str effect alloc {
+    join(split(p, "\\"), "/")
 }
 
 // Join a list of path segments together sequentially.
-pub def path_join_all(parts: list<str>) -> str effect alloc {
-    val n = list_len(parts)
-    if n == 0 { return "" }
-    var res = list_get(parts, 0)
-    var i = 1
-    while i < n {
-        val part = list_get(parts, i)
-        res = if len(part) == 0 { res } else {
-            if ends_with(res, "/") {
-                concat(res, part)
-            } else {
-                concat(concat(res, "/"), part)
-            }
-        }
-        i = i + 1
-    }
+pub def path_join_all(parts: &list<str>) -> str effect alloc {
+    var res = ""
+    for i in 0 .. list_len(parts) { res = join_path(res, list_get(parts, i)) }
     res
 }
 
 // Test whether a path has the specified file extension (with or without leading dot).
-pub def path_has_extension(p: str, ext: str) -> bool effect alloc {
+pub def path_has_extension(p: &str, ext: &str) -> bool effect alloc {
     val clean_ext = if starts_with(ext, ".") { slice(ext, 1, len(ext)) } else { ext }
     extension(p) == clean_ext
 }
 
 // Return the parent directory of a path (alias for dirname).
-pub def path_parent(p: str) -> str effect alloc {
+pub def path_parent(p: &str) -> str effect alloc {
     dirname(p)
 }
 
-// Find first offset of a character in string or -1 if not found.
-pub def path_find_char(s: str, target: str) -> i64 effect alloc {
+// Find the first byte offset of a UTF-8 code point or -1 if not found.
+pub def path_find_char(s: &str, target: &str) -> i64 effect alloc {
+    if len(target) == 0 { return -1 }
     val n = len(s)
     var i = 0
     while i < n {
-        if slice(s, i, i + 1) == target {
-            return i
-        }
+        val start = i
         i = i + 1
+        while i < n {
+            val b = str_index(s, i)
+            if b < 128 || b >= 192 { break }
+            i = i + 1
+        }
+        if slice(s, start, i) == target { return start }
     }
     -1
 }
 
 // Match a filename or path against a wildcard glob pattern containing '*'.
-pub def path_matches_glob(p: str, pattern: str) -> bool effect alloc {
+pub def path_matches_glob(p: &str, pattern: &str) -> bool effect alloc {
     if pattern == "*" { return true }
     val star_idx = path_find_char(pattern, "*")
     if star_idx < 0 { return p == pattern }

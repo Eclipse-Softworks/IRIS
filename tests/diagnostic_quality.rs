@@ -79,6 +79,8 @@ const INTERNAL: &[&str] = &[
     "Some('",
     "variant indices",
     "This construct is not yet supported",
+    // The local `f(1)(2)` binds `f(1)` to (parse_postfix_call).
+    "__callee_",
 ];
 
 fn leaks(text: &str) -> Vec<String> {
@@ -296,6 +298,146 @@ fn common_mistakes_get_located_explained_fixable_diagnostics() {
         "{} of {} cases fail:\n{report}",
         failing.len(),
         outcomes.len()
+    );
+}
+
+/// A brought module's function shadows a builtin of the same name for the
+/// type checker as it does for lowering (known-issues #154). The checker
+/// tested the name as written (`try_recv`) where the module registers it
+/// mangled (`radio__try_recv`), so it typed the call by the builtin's rule
+/// (any channel) while lowering called the module's `chan<i64>` function:
+/// a `chan<str>` argument got no error, and the result was typed
+/// `option<i64>`. Two files, so it is not a `tests/diagnostics` case.
+#[test]
+fn a_brought_function_shadows_a_builtin_for_the_checker_too() {
+    let dir = std::env::temp_dir().join(format!("iris_diag_shadow_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("radio.iris"),
+        "pub def try_recv(ch: chan<i64>) -> option<i64> effect alloc, thread {\n    \
+         chan_try_recv(ch)\n}\n",
+    )
+    .unwrap();
+    let main = dir.join("main.iris");
+    std::fs::write(
+        &main,
+        "bring \"radio.iris\"\n\
+         \n\
+         def main() -> i64 {\n    \
+         val names: chan<str> = channel()\n    \
+         val got = try_recv(names)\n    \
+         return 0\n\
+         }\n",
+    )
+    .unwrap();
+    let out = iris()
+        .args(["--emit", "ir", "--error-format", "json"])
+        .arg(&main)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!out.status.success(), "accepted; it should be an error");
+    let first: serde_json::Value = stderr
+        .lines()
+        .filter(|l| l.starts_with('{'))
+        .find_map(|l| serde_json::from_str(l).ok())
+        .unwrap_or_else(|| panic!("no JSON diagnostic printed:\n{stderr}"));
+    assert_eq!(first["code"], "E0110", "{stderr}");
+    let message = first["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("`chan<str>`") && message.contains("`chan<i64>`"),
+        "{message}"
+    );
+    let primary = first["spans"]
+        .as_array()
+        .and_then(|s| s.iter().find(|s| s["is_primary"] == true))
+        .unwrap_or_else(|| panic!("no primary span: {stderr}"));
+    assert_eq!(
+        (
+            primary["line_start"].as_u64(),
+            primary["column_start"].as_u64()
+        ),
+        (Some(5), Some(24)),
+        "{stderr}"
+    );
+    // The parameter is declared in radio.iris: a label there would be
+    // drawn against main.iris (spans are offsets into one file), so the
+    // declaration is named in a note instead.
+    let spans = first["spans"].as_array().map_or(0, |s| s.len());
+    assert_eq!(
+        spans, 1,
+        "a span from another file was drawn here: {stderr}"
+    );
+    let notes: Vec<&str> = first["children"]
+        .as_array()
+        .map(|c| c.iter().filter_map(|n| n["message"].as_str()).collect())
+        .unwrap_or_default();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("parameter `ch` of `try_recv` is declared in module `radio`")),
+        "{stderr}"
+    );
+}
+
+/// A choice's payload may be a type from a brought module, and a payload of
+/// the wrong type is still an error (known issue #184). The checker resolved
+/// the payload's name as written (`Kind`) while the brought type is
+/// registered as `defs__Kind`, so even a correct `Op.Un(Kind.Neg, 1)` was
+/// "this argument is `Kind`, but the parameter is `Kind`".
+#[test]
+fn a_choice_payload_from_a_brought_module_is_checked_by_its_real_type() {
+    let dir = std::env::temp_dir().join(format!("iris_diag_payload_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("defs.iris"),
+        "pub choice Kind { Add, Neg }\npub choice Other { One }\n",
+    )
+    .unwrap();
+    let run = |name: &str, body: &str| {
+        let main = dir.join(name);
+        std::fs::write(
+            &main,
+            format!(
+                "bring \"defs.iris\"\n\
+                 choice Op {{ Un(Kind, i64), Leaf }}\n\
+                 def main() -> i64 {{\n    \
+                 {body}\n    \
+                 return 0\n\
+                 }}\n"
+            ),
+        )
+        .unwrap();
+        iris()
+            .args(["--emit", "ir", "--error-format", "json"])
+            .arg(&main)
+            .output()
+            .unwrap()
+    };
+    let good = run("good.iris", "val o = Op.Un(Kind.Neg, 1)");
+    let bad = run("bad.iris", "val o = Op.Un(Other.One, 1)");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        good.status.success(),
+        "a payload of the declared type was rejected:\n{}",
+        String::from_utf8_lossy(&good.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&bad.stderr).into_owned();
+    assert!(
+        !bad.status.success(),
+        "a payload of another type was accepted"
+    );
+    let first: serde_json::Value = stderr
+        .lines()
+        .filter(|l| l.starts_with('{'))
+        .find_map(|l| serde_json::from_str(l).ok())
+        .unwrap_or_else(|| panic!("no JSON diagnostic printed:\n{stderr}"));
+    assert_eq!(first["code"], "E0110", "{stderr}");
+    let message = first["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("`Other`") && message.contains("`Kind`"),
+        "{message}"
     );
 }
 

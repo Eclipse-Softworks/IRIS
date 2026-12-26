@@ -1,6 +1,6 @@
 use iris::codegen::llvm_orc::is_orc_jit_available;
 use iris::evolution::manifest::{
-    HostAbi, ProgramEntrypoint, ProgramManifest, PROGRAM_MANIFEST_SCHEMA,
+    GatewayConcurrency, HostAbi, ProgramEntrypoint, ProgramManifest, PROGRAM_MANIFEST_SCHEMA,
 };
 use iris::evolution::unrestricted::{
     acknowledge_unrestricted, UnrestrictedEvolutionAuthority, UNRESTRICTED_ACKNOWLEDGEMENT,
@@ -17,6 +17,7 @@ fn manifest() -> ProgramManifest {
             gateway: "step".to_owned(),
             symbol: "step".to_owned(),
             abi: HostAbi::ScalarI64V1,
+            concurrency: GatewayConcurrency::Exclusive,
         }],
         state: None,
     }

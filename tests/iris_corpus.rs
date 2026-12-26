@@ -10,61 +10,94 @@
 //! `test_pattern_guards`), plus a file that passes natively while failing
 //! interpreted. These tests drive the real CLI, so codegen is exercised.
 //!
-//! **Most files assert nothing.** 0 of 155 print results without
-//! checking them, so they pass whenever the program compiles and exits 0,
+//! **Print-only examples can hide wrong results.** Without assertions,
+//! they pass whenever the program compiles and exits 0,
 //! regardless of whether the output is right (known-issues #4). Converting them
 //! is mechanical but has to be done by *running* each file and reading its real
 //! values, so it happens in batches. `NEEDS_ASSERTIONS` is the shrinking record
 //! of what is left, and `the_needs_assertions_list_is_accurate` fails once a
 //! listed file gains assertions, so the list cannot quietly drift.
 
+#[path = "support/parallel.rs"]
+mod parallel;
+
+use std::collections::HashMap;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::OnceLock;
 
 static FFI_FIXTURE_DIR: OnceLock<Result<std::path::PathBuf, String>> = OnceLock::new();
 
 /// Files the compiler is *supposed* to reject. Here, passing is the failure.
-const MUST_FAIL: &[(&str, &str)] = &[
+const MUST_FAIL: &[(&str, &str, &str)] = &[
+    (
+        "test_resume_result_error.iris",
+        "E0103",
+        "using the result of resume must be rejected, not miscompiled",
+    ),
+    (
+        "test_const_cycle_error.iris",
+        "E0103",
+        "a constant whose initialiser leads back to itself must be rejected",
+    ),
     (
         "test_borrow_error.iris",
+        "E0382",
         "the borrow checker must reject it",
     ),
     (
         "test_branch_arm_borrow.iris",
+        "E0382",
         "arms of the same `if` borrowing a place with incompatible mutability must be rejected",
     ),
     (
         "test_exhaustiveness.iris",
+        "E0210",
         "a non-exhaustive match must be rejected",
     ),
     (
         "test_exhaustiveness_simple.iris",
+        "E0210",
         "a non-exhaustive match must be rejected",
     ),
     (
+        "test_option_non_exhaustive.iris",
+        "E0210",
+        "a `when` on an option without `none` must be rejected",
+    ),
+    (
         "test_move_borrow_error.iris",
+        "E0382",
         "borrow of a moved value must be rejected",
     ),
-    ("test_move_error.iris", "use after move must be rejected"),
+    (
+        "test_move_error.iris",
+        "E0382",
+        "use after move must be rejected",
+    ),
     (
         "test_partial_field_move_error.iris",
+        "E0382",
         "reading a moved-out record field must be rejected",
     ),
     (
         "test_record_call_move_error.iris",
+        "E0382",
         "using a record after passing it by value must be rejected",
     ),
     (
         "test_record_binding_move_error.iris",
+        "E0382",
         "using a record after moving it into another binding must be rejected",
     ),
     (
         "test_dyn_requires_impl.iris",
+        "E0108",
         "a record that does not implement the trait must not become dyn",
     ),
     (
         "test_infer_annotation_needed.iris",
+        "E0207",
         "a used value of undetermined type must not default to i64",
     ),
 ];
@@ -73,12 +106,40 @@ const MUST_FAIL: &[(&str, &str)] = &[
 /// modules, but intentionally have no entry point and are not tests themselves.
 const SUPPORT_MODULES: &[(&str, &str)] = &[
     (
+        "choice_payload_defs.iris",
+        "payload types used by a choice in test_choice_payload_across_files.iris",
+    ),
+    (
+        "clone_ops_defs.iris",
+        "choice brought through clone_ops_mid.iris by test_clone_across_brings.iris",
+    ),
+    (
+        "clone_ops_mid.iris",
+        "record and impls brought by test_clone_across_brings.iris",
+    ),
+    (
         "issue9_mid.iris",
         "re-export layer imported by test_issue9_pub_bring_types.iris",
     ),
     (
         "issue9_types.iris",
         "type-definition module imported through issue9_mid.iris",
+    ),
+    (
+        "dyn_shapes_module.iris",
+        "trait and impls brought by test_dyn_trait_across_files.iris",
+    ),
+    (
+        "pattern_forms_module.iris",
+        "constants and a choice brought by test_pattern_forms.iris",
+    ),
+    (
+        "own_definition_module.iris",
+        "definitions that test_own_definition_wins.iris also has, of its own",
+    ),
+    (
+        "static_assert_geom.iris",
+        "constants and const defs brought by test_static_assert.iris",
     ),
 ];
 
@@ -114,21 +175,19 @@ fn asserts(name: &str) -> bool {
         .contains("assert(")
 }
 
+/// The execution and backend agreement tests both need the same native run.
+/// Share its output for this process only. Each file has its own cell, so
+/// unrelated files can run concurrently and either test can run alone.
+fn native_output(name: &str) -> &'static Output {
+    static RUNS: OnceLock<HashMap<String, OnceLock<Output>>> = OnceLock::new();
+    let runs = RUNS.get_or_init(|| corpus().into_iter().map(|f| (f, OnceLock::new())).collect());
+    runs[name].get_or_init(|| evaluate(name, false))
+}
+
 /// Runs a corpus file through the real CLI. The exit code is `None` when the
 /// process was killed by a signal, which is how a crash shows up.
 fn run(name: &str) -> (Option<i32>, String) {
-    run_with(name, false)
-}
-
-/// Runs a corpus file, optionally forcing the interpreter.
-fn run_with(name: &str, force_interp: bool) -> (Option<i32>, String) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_iris"));
-    cmd.args(["--emit", "eval"]).arg(corpus_path(name));
-    configure_fixture_environment(&mut cmd, name);
-    if force_interp {
-        cmd.env("IRIS_FORCE_INTERP", "1");
-    }
-    let out = cmd.output().expect("failed to launch the iris binary");
+    let out = native_output(name);
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -137,23 +196,35 @@ fn run_with(name: &str, force_interp: bool) -> (Option<i32>, String) {
     (out.status.code(), text)
 }
 
-/// The program exit status and stdout, with compiler diagnostics excluded.
-///
-/// The divergence check must compare what the *program* printed. The native
-/// path legitimately writes build notices to stderr that the interpreter never
-/// emits, so comparing combined output reports every file as divergent.
-fn outcome_of(name: &str, force_interp: bool) -> (Option<i32>, String) {
+fn evaluate(name: &str, force_interp: bool) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_iris"));
     cmd.args(["--emit", "eval"]).arg(corpus_path(name));
     configure_fixture_environment(&mut cmd, name);
     if force_interp {
         cmd.env("IRIS_FORCE_INTERP", "1");
+    } else {
+        // A developer's shell must never turn this into interpreter vs interpreter.
+        cmd.env_remove("IRIS_FORCE_INTERP");
     }
-    let out = cmd.output().expect("failed to launch the iris binary");
-    (
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-    )
+    cmd.output().expect("failed to launch the iris binary")
+}
+
+/// Compare stdout on success. Include diagnostics when a backend fails.
+fn outcome_of(out: &Output) -> (Option<i32>, String) {
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !out.status.success() {
+        let diagnostic = String::from_utf8_lossy(&out.stderr);
+        // The comparison prints the last line. Prefer the diagnostic to
+        // the source underline, which gives no clue what failed.
+        text.push('\n');
+        text.push_str(
+            diagnostic
+                .lines()
+                .find(|line| line.contains("error["))
+                .unwrap_or(&diagnostic),
+        );
+    }
+    (out.status.code(), text)
 }
 
 fn corpus_path(name: &str) -> std::path::PathBuf {
@@ -245,7 +316,7 @@ fn every_iris_test_asserts_or_is_listed() {
     // with its own accuracy check.
     let never_runs: Vec<&str> = MUST_FAIL
         .iter()
-        .map(|(f, _)| *f)
+        .map(|(f, ..)| *f)
         .chain(KNOWN_BROKEN.iter().map(|(f, _)| *f))
         .chain(SUPPORT_MODULES.iter().map(|(f, _)| *f))
         .collect();
@@ -321,31 +392,30 @@ fn the_support_module_list_is_accurate() {
 #[test]
 fn every_iris_test_runs() {
     let broken: Vec<&str> = KNOWN_BROKEN.iter().map(|(f, _)| *f).collect();
-    let must_fail: Vec<&str> = MUST_FAIL.iter().map(|(f, _)| *f).collect();
+    let must_fail: Vec<&str> = MUST_FAIL.iter().map(|(f, ..)| *f).collect();
     let support: Vec<&str> = SUPPORT_MODULES.iter().map(|(f, _)| *f).collect();
 
-    let mut failures = Vec::new();
-    for f in corpus() {
-        if broken.contains(&f.as_str())
-            || must_fail.contains(&f.as_str())
-            || support.contains(&f.as_str())
-        {
-            continue;
-        }
-        match run(&f) {
-            (Some(0), _) => {}
-            (Some(c), out) => failures.push(format!(
-                "{} exited {}: {}",
-                f,
-                c,
-                out.lines()
-                    .find(|l| l.contains("error"))
-                    .unwrap_or("")
-                    .trim()
-            )),
-            (None, _) => failures.push(format!("{} was killed by a signal (crash)", f)),
-        }
-    }
+    let mut files = corpus();
+    files.retain(|f| {
+        let f = f.as_str();
+        !broken.contains(&f) && !must_fail.contains(&f) && !support.contains(&f)
+    });
+    let failures: Vec<String> = parallel::each(&files, |f| match run(f) {
+        (Some(0), _) => None,
+        (Some(c), out) => Some(format!(
+            "{} exited {}: {}",
+            f,
+            c,
+            out.lines()
+                .find(|l| l.contains("error"))
+                .unwrap_or("")
+                .trim()
+        )),
+        (None, _) => Some(format!("{} was killed by a signal (crash)", f)),
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     assert!(
         failures.is_empty(),
         "corpus files that should run but did not:\n  {}",
@@ -358,13 +428,25 @@ fn every_iris_test_runs() {
 #[test]
 fn negative_tests_still_fail() {
     let mut wrong = Vec::new();
-    for (f, why) in MUST_FAIL {
+    for (f, code, why) in MUST_FAIL {
         if !Path::new("tests").join(f).exists() {
             wrong.push(format!("{} is listed in MUST_FAIL but does not exist", f));
             continue;
         }
-        if let (Some(0), _) = run(f) {
-            wrong.push(format!("{} compiled and ran, but {}", f, why));
+        let out = Command::new(env!("CARGO_BIN_EXE_iris"))
+            .arg("check")
+            .arg(corpus_path(f))
+            .output()
+            .expect("failed to launch iris check");
+        let diagnostic = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() != Some(1)
+            || !diagnostic.contains(&format!("error[{code}]"))
+            || diagnostic.contains("E0900")
+        {
+            wrong.push(format!(
+                "{f}: expected {code} ({why}), got {}: {diagnostic}",
+                out.status
+            ));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n  "));
@@ -386,21 +468,19 @@ fn negative_tests_still_fail() {
 fn the_two_backends_agree() {
     let exempt: Vec<&str> = MUST_FAIL
         .iter()
-        .map(|(f, _)| *f)
+        .map(|(f, ..)| *f)
         .chain(KNOWN_BROKEN.iter().map(|(f, _)| *f))
         .chain(KNOWN_DIVERGENT.iter().map(|(f, _)| *f))
         .chain(SUPPORT_MODULES.iter().map(|(f, _)| *f))
         .collect();
 
-    let mut disagree = Vec::new();
-    for f in corpus() {
-        if exempt.contains(&f.as_str()) {
-            continue;
-        }
-        let native = outcome_of(&f, false);
-        let interp = outcome_of(&f, true);
-        if native != interp {
-            disagree.push(format!(
+    let mut files = corpus();
+    files.retain(|f| !exempt.contains(&f.as_str()));
+    let disagree: Vec<String> = parallel::each(&files, |f| {
+        let native = outcome_of(native_output(f));
+        let interp = outcome_of(&evaluate(f, true));
+        (native.0 != Some(0) || interp.0 != Some(0) || native != interp).then(|| {
+            format!(
                 "{}
       native (exit {:?}): {}
       interp (exit {:?}): {}",
@@ -409,12 +489,15 @@ fn the_two_backends_agree() {
                 native.1.lines().last().unwrap_or("(no output)"),
                 interp.0,
                 interp.1.lines().last().unwrap_or("(no output)")
-            ));
-        }
-    }
+            )
+        })
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     assert!(
         disagree.is_empty(),
-        "these files produce different output on the two backends:
+        "these files failed or produced different output on the two backends:
   {}",
         disagree.join(
             "
@@ -432,8 +515,8 @@ fn the_known_divergent_list_is_accurate() {
             wrong.push(format!("{} is listed as divergent but does not exist", f));
             continue;
         }
-        let native = outcome_of(f, false);
-        let interp = outcome_of(f, true);
+        let native = outcome_of(native_output(f));
+        let interp = outcome_of(&evaluate(f, true));
         if native == interp {
             wrong.push(format!(
                 "{} now agrees and must come off KNOWN_DIVERGENT",

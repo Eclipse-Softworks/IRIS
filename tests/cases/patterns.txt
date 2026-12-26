@@ -1,0 +1,2514 @@
+`when`, `if let`, `while let` and `val` patterns: what matches, what is bound, and which cases must be covered.
+
+=== `f(some(4))`
+--- main.iris
+choice C { Red, Green, Blue(i64) }
+
+def f(o: option<i64>) -> i64 {
+    return when o {
+        some(5) => 1,
+        none => 0
+    }
+}
+
+def main() -> i64 {
+    println(f(some(4)));
+    return 0
+}
+--- refused
+E0210 at 5:14: this `when` does not handle `some(0)`, for example
+
+=== `f(some(4))` (2)
+--- main.iris
+def f(o: option<i64>) -> i64 {
+    return when o {
+        some(5) => 1,
+        x @ _ => 2
+    }
+}
+
+def main() -> i64 {
+    println(f(some(4)));
+    return 0
+}
+--- prints
+2
+
+=== `f(some(4))` (3)
+--- main.iris
+choice C { Red, Green, Blue(i64) }
+
+def f(o: option<i64>) -> i64 {
+    return when o {
+        some(n) if n > 5 => 1,
+        none => 0
+    }
+}
+
+def main() -> i64 {
+    println(f(some(4)));
+    return 0
+}
+--- refused
+E0210 at 4:12: this `when` does not handle `some(_)`
+
+=== `f(none)`
+--- main.iris
+choice C { Red, Green, Blue(i64) }
+
+def f(o: option<i64>) -> i64 {
+    return when o {
+        some(n) => 1,
+        _ if false => 2
+    }
+}
+
+def main() -> i64 {
+    println(f(none));
+    return 0
+}
+--- refused
+E0210 at 4:12: this `when` does not handle `none`
+
+=== `f(some(4))` (4)
+--- main.iris
+def f(o: option<i64>) -> i64 {
+    return when o {
+        some(1) | none => 1,
+        some(_) => 3
+    }
+}
+
+def main() -> i64 {
+    println(f(some(4)));
+    return 0
+}
+--- prints
+3
+
+=== `f(some(4))` (5)
+--- main.iris
+def f(o: option<i64>) -> i64 {
+    return when o {
+        w @ some(_) => 1,
+        none => 0
+    }
+}
+
+def main() -> i64 {
+    println(f(some(4)));
+    return 0
+}
+--- prints
+1
+
+=== `f(some(4))` (6)
+--- main.iris
+def f(o: option<i64>) -> i64 {
+    return when o {
+        some(_) | none => 1
+    }
+}
+
+def main() -> i64 {
+    println(f(some(4)));
+    return 0
+}
+--- prints
+1
+
+=== `f(ok(4))`
+--- main.iris
+choice C { Red, Green, Blue(i64) }
+
+def f(o: result<i64, str>) -> i64 {
+    return when o {
+        ok(1) => 1,
+        err(_) => 0
+    }
+}
+
+def main() -> i64 {
+    println(f(ok(4)));
+    return 0
+}
+--- refused
+E0210 at 5:12: this `when` does not handle `ok(0)`, for example
+
+=== `f(err("e"))`
+--- main.iris
+def f(o: result<i64, str>) -> i64 {
+    return when o {
+        ok(n) => n,
+        x @ _ => 7
+    }
+}
+
+def main() -> i64 {
+    println(f(err("e")));
+    return 0
+}
+--- prints
+7
+
+=== `f(err("e"))` (2)
+--- main.iris
+choice C { Red, Green, Blue(i64) }
+
+def f(o: result<i64, str>) -> i64 {
+    return when o {
+        ok(n) => n,
+        err("a") => 7
+    }
+}
+
+def main() -> i64 {
+    println(f(err("e")));
+    return 0
+}
+--- refused
+E0210 at 6:13: this `when` does not handle `err("")`, for example
+
+=== `f(C.Blue(4))`
+--- main.iris
+choice C { Red, Green, Blue(i64) }
+
+def f(o: C) -> i64 {
+    return when o {
+        C.Red => 1,
+        C.Blue(5) => 2,
+        C.Green => 3
+    }
+}
+
+def main() -> i64 {
+    println(f(C.Blue(4)));
+    return 0
+}
+--- refused
+E0210 at 6:16: this `when` does not handle `C.Blue(0)`, for example
+
+=== `f(C.Blue(4))` (2)
+--- main.iris
+choice C { Red, Green, Blue(i64) }
+
+def f(o: C) -> i64 {
+    return when o {
+        C.Red => 1,
+        x @ _ => 2
+    }
+}
+
+def main() -> i64 {
+    println(f(C.Blue(4)));
+    return 0
+}
+--- prints
+2
+
+=== `f(C.Blue(4))` (3)
+--- main.iris
+choice C { Red, Green, Blue(i64) }
+
+def f(o: C) -> i64 {
+    return when o {
+        C.Red | C.Green => 1,
+        C.Blue(_) => 2
+    }
+}
+
+def main() -> i64 {
+    println(f(C.Blue(4)));
+    return 0
+}
+--- prints
+2
+
+=== `f(C.Blue(4))` (4)
+--- main.iris
+choice C { Red, Green, Blue(i64) }
+
+def f(o: C) -> i64 {
+    return when o {
+        C.Red => 1,
+        _ if false => 2
+    }
+}
+
+def main() -> i64 {
+    println(f(C.Blue(4)));
+    return 0
+}
+--- refused
+E0210 at 4:12: this `when` does not handle `C.Green`, `C.Blue`
+
+=== `f(C.Green)`
+--- main.iris
+choice C { Red, Green, Blue(i64) }
+
+def f(o: C) -> i64 {
+    return when o {
+        C.Red => 1,
+        C.Green if false => 2,
+        C.Blue(_) => 3
+    }
+}
+
+def main() -> i64 {
+    println(f(C.Green));
+    return 0
+}
+--- refused
+E0210 at 4:12: this `when` does not handle `C.Green`
+
+=== `f(4)`
+--- main.iris
+choice C { Red, Green, Blue(i64) }
+
+def f(o: i64) -> i64 {
+    return when o {
+        1 => 1,
+        2 => 2
+    }
+}
+
+def main() -> i64 {
+    println(f(4));
+    return 0
+}
+--- refused
+E0210 at 4:12: this `when` does not handle `0`, for example
+
+=== `f(14)`
+--- main.iris
+choice C { Red, Green, Blue(i64) }
+
+def f(o: i64) -> i64 {
+    return when o {
+        1 => 1,
+        n @ 2..=9 => n
+    }
+}
+
+def main() -> i64 {
+    println(f(14));
+    return 0
+}
+--- refused
+E0210 at 4:12: this `when` does not handle `0`, for example
+
+=== `f(14)` (2)
+--- main.iris
+def f(o: i64) -> i64 {
+    return when o {
+        1 => 1,
+        n @ _ => n
+    }
+}
+
+def main() -> i64 {
+    println(f(14));
+    return 0
+}
+--- prints
+14
+
+=== `f(true)`
+--- main.iris
+def f(o: bool) -> i64 {
+    return when o {
+        true => 1,
+        false => 0
+    }
+}
+
+def main() -> i64 {
+    println(f(true));
+    return 0
+}
+--- prints
+1
+
+=== `f(false)`
+--- main.iris
+choice C { Red, Green, Blue(i64) }
+
+def f(o: bool) -> i64 {
+    return when o {
+        true => 1
+    }
+}
+
+def main() -> i64 {
+    println(f(false));
+    return 0
+}
+--- refused
+E0210 at 4:12: this `when` does not handle `false`
+
+=== `f("b")`
+--- main.iris
+choice C { Red, Green, Blue(i64) }
+
+def f(o: str) -> i64 {
+    return when o {
+        "a" => 1
+    }
+}
+
+def main() -> i64 {
+    println(f("b"));
+    return 0
+}
+--- refused
+E0210 at 4:12: this `when` does not handle `""`, for example
+
+=== `f((4, true))`
+--- main.iris
+choice C { Red, Green, Blue(i64) }
+
+def f(o: (i64, bool)) -> i64 {
+    return when o {
+        (1, true) => 1,
+        (_, false) => 2
+    }
+}
+
+def main() -> i64 {
+    println(f((4, true)));
+    return 0
+}
+--- refused
+E0210 at 4:12: this `when` does not handle `(0, true)`, for example
+
+=== `f((4, true))` (2)
+--- main.iris
+def f(o: (i64, bool)) -> i64 {
+    return when o {
+        (_, true) => 1,
+        (_, false) => 2
+    }
+}
+
+def main() -> i64 {
+    println(f((4, true)));
+    return 0
+}
+--- prints
+1
+
+=== `f((none, false))`
+--- main.iris
+choice C { Red, Green, Blue(i64) }
+
+def f(o: (option<i64>, bool)) -> i64 {
+    return when o {
+        (some(n), _) => n,
+        (none, true) => 2
+    }
+}
+
+def main() -> i64 {
+    println(f((none, false)));
+    return 0
+}
+--- refused
+E0210 at 4:12: this `when` does not handle `(none, false)`
+
+=== `f([7])`
+--- main.iris
+def f(o: list<i64>) -> i64 {
+    return when o {
+        [] => 0,
+        [a, ..r] => a
+    }
+}
+
+def main() -> i64 {
+    println(f([7]));
+    return 0
+}
+--- prints
+7
+
+=== `f([7, 8])`
+--- main.iris
+choice C { Red, Green, Blue(i64) }
+
+def f(o: list<i64>) -> i64 {
+    return when o {
+        [] => 0,
+        [a] => a
+    }
+}
+
+def main() -> i64 {
+    println(f([7, 8]));
+    return 0
+}
+--- refused
+E0210 at 4:12: this `when` does not handle `[_, _, ..]`
+
+=== `f(some(none))`
+--- main.iris
+choice C { Red, Green, Blue(i64) }
+
+def f(o: option<option<i64>>) -> i64 {
+    return when o {
+        some(some(n)) => n,
+        none => 0
+    }
+}
+
+def main() -> i64 {
+    println(f(some(none)));
+    return 0
+}
+--- refused
+E0210 at 5:14: this `when` does not handle `some(none)`
+
+=== `f(some(none))` (2)
+--- main.iris
+def f(o: option<option<i64>>) -> i64 {
+    return when o {
+        some(some(n)) => n,
+        some(none) => 5,
+        none => 0
+    }
+}
+
+def main() -> i64 {
+    println(f(some(none)));
+    return 0
+}
+--- prints
+5
+
+=== wrong number of patterns
+--- main.iris
+def main() -> i64 {
+    val s = when (1, 2) {
+        (1, 2, 3) => 1,
+        _ => 2
+    }
+    println(to_str(s));
+    0
+}
+--- refused
+E0125 at 3:9: this pattern has 3 parts, but `(i64, i64)` has 2
+
+=== bare variant
+--- main.iris
+choice C { Red, Blue }
+
+def f(c: C) -> str {
+    when c {
+        Red => "red",
+        Blue => "blue"
+    }
+}
+
+def g(c: (C, i64)) -> str {
+    when c {
+        (Red, _) => "red",
+        (Blue, _) => "blue"
+    }
+}
+
+def main() -> i64 {
+    println(f(C.Red) + " " + f(C.Blue) + " " + g((C.Red, 1)) + " " + g((C.Blue, 1)));
+    0
+}
+--- prints
+red blue red blue
+
+=== characters
+--- main.iris
+def f(x: i64) -> str {
+    when x {
+        'a'..='z' => "low",
+        'A' => "A",
+        _ => "other"
+    }
+}
+
+def main() -> i64 {
+    println(f('q') + " " + f('A') + " " + f('0'));
+    0
+}
+--- prints
+low A other
+
+=== f32 literals
+--- main.iris
+def f(x: f32) -> str {
+    when x {
+        0.5 => "half",
+        0.1 => "tenth",
+        _ => "other"
+    }
+}
+
+def main() -> i64 {
+    println(f(0.5) + " " + f(0.1) + " " + f(2.0));
+    0
+}
+--- prints
+half tenth other
+
+=== float ranges
+--- main.iris
+def f(x: f64) -> str {
+    when x {
+        1.5..=3.7 => "in",
+        _ => "out"
+    }
+}
+
+def main() -> i64 {
+    println(f(1.2) + " " + f(1.5) + " " + f(3.5) + " " + f(3.7) + " " + f(3.9));
+    0
+}
+--- prints
+out in in in out
+
+=== if let
+--- main.iris
+record P { x: i64, y: i64 }
+choice Op { Leaf(i64), Bin(i64, i64) }
+
+def main() -> i64 {
+    val op = Op.Bin(5, 6)
+    if let Op.Bin(a, b) = op { println(to_str(a + b)) } else { println("no") }
+    if let P { x: 0, y } = P { x: 0, y: 4 } { println(to_str(y)) } else { println("no") }
+    if let (1, z) = (1, 9) { println(to_str(z)) } else { println("no") }
+    var i = 0
+    while let Op.Leaf(n) = next(i) {
+        i = i + n
+    }
+    println(to_str(i));
+    0
+}
+
+def next(i: i64) -> Op { if i < 6 { Op.Leaf(2) } else { Op.Bin(0, 0) } }
+--- prints
+11
+4
+9
+6
+
+=== integer types
+--- main.iris
+def f(x: i32) -> i64 {
+    when x {
+        5000000000 => 1,
+        _ => 2
+    }
+}
+
+def main() -> i64 {
+    println(to_str(f(705032704 to i32)));
+    0
+}
+--- refused
+E0124 at 3:9: `5000000000` is not a value of `i32`
+
+=== constants
+--- main.iris
+const LIMIT: i64 = 5
+
+def f(x: i64) -> str {
+    when x {
+        LIMIT => "limit",
+        _ => "other"
+    }
+}
+
+def main() -> i64 {
+    println(f(5) + " " + f(6));
+    0
+}
+--- prints
+limit other
+
+=== tuple in val
+--- main.iris
+choice Op { Leaf(i64), Bin(i64, i64) }
+
+def main() -> i64 {
+    val some((a, b)) = some((1, 2))
+    val ok(some(c)) = some_ok()
+    val Op.Bin(d, e) = Op.Bin(5, 6)
+    println(to_str(a) + to_str(b) + to_str(c) + to_str(d) + to_str(e));
+    0
+}
+
+def some_ok() -> result<option<i64>, str> { ok(some(3)) }
+--- prints
+12356
+
+=== mismatched type
+--- main.iris
+def main() -> i64 {
+    val n = 4
+    val s = when n {
+        "a" => 1,
+        _ => 2
+    }
+    println(to_str(s));
+    0
+}
+--- refused
+E0124 at 4:9: a text pattern cannot match `i64`
+
+=== mismatched payload
+--- main.iris
+def main() -> i64 {
+    val n = 4
+    val s = when n {
+        some(x) => 1,
+        _ => 2
+    }
+    println(to_str(s));
+    0
+}
+--- refused
+E0124 at 4:9: `some(..)` cannot match `i64`
+
+=== mismatched literal
+--- main.iris
+choice A { X, Y }
+choice B { X, Z }
+
+def main() -> i64 {
+    val n = A.X
+    val s = when (n, 1) {
+        (B.X, _) => 1,
+        _ => 2
+    }
+    println(to_str(s));
+    0
+}
+--- refused
+E0124 at 7:9: `B.X` cannot match `A`
+
+=== negative numbers
+--- main.iris
+def f(x: i64) -> str {
+    when x {
+        -1 => "m1",
+        -9..=-5 => "low",
+        _ => "other"
+    }
+}
+
+def main() -> i64 {
+    println(f(-1) + " " + f(-7) + " " + f(0));
+    0
+}
+--- prints
+m1 low other
+
+=== negative floats
+--- main.iris
+def f(x: f64) -> str {
+    when x {
+        -1.5 => "m",
+        _ => "other"
+    }
+}
+
+def main() -> i64 {
+    println(f(-1.5) + " " + f(1.5));
+    0
+}
+--- prints
+m other
+
+=== names in or patterns
+--- main.iris
+def f(o: option<i64>) -> i64 {
+    when o {
+        some(1) | some(2) => 12,
+        some(n) => n,
+        none => 0
+    }
+}
+
+def g(p: (i64, i64)) -> i64 {
+    when p {
+        (0, x) | (x, 0) => x,
+        _ => -1
+    }
+}
+
+def main() -> i64 {
+    println(
+        to_str(f(some(1)))
+            + " "
+            + to_str(f(some(2)))
+            + " "
+            + to_str(f(some(7)))
+            + " "
+            + to_str(f(none))
+            + " "
+            + to_str(g((0, 4)))
+            + " "
+            + to_str(g((5, 0)))
+            + " "
+            + to_str(g((5, 5))),
+    );
+    0
+}
+--- prints
+12 12 7 0 4 5 -1
+
+=== bare variant in a field
+--- main.iris
+choice C { Red, Blue }
+record S { c: C, n: i64 }
+
+def f(s: S) -> str {
+    when s {
+        S { c: C.Red, n } => "red",
+        _ => "other"
+    }
+}
+
+def g(s: S) -> str {
+    when s {
+        S { c: Red, n } => "red",
+        _ => "other"
+    }
+}
+
+def main() -> i64 {
+    println(
+        f(S { c: C.Red, n: 1 })
+            + " "
+            + f(S { c: C.Blue, n: 1 })
+            + " "
+            + g(S { c: C.Red, n: 1 })
+            + " "
+            + g(S { c: C.Blue, n: 1 }),
+    );
+    0
+}
+--- prints
+red other red other
+
+=== array elements
+--- main.iris
+def f(xs: [i64; 3]) -> i64 {
+    when xs {
+        [1, b, c] => b + c,
+        [a, ..rest] => a + len(rest),
+    }
+}
+
+def main() -> i64 {
+    println(to_str(f([1, 2, 3])) + " " + to_str(f([7, 2, 3])));
+    0
+}
+--- prints
+5 9
+
+=== rest of a list
+--- main.iris
+def f(xs: list<i64>) -> str {
+    when xs {
+        [a, ..] => "h" + to_str(a),
+        _ => "e"
+    }
+}
+
+def main() -> i64 {
+    println(f(list(4)) + " " + f(list(5, 6)) + " " + f(list()));
+    0
+}
+--- prints
+h4 h5 e
+
+=== the specification example
+--- main.iris
+def f(x: i64) -> str {
+    when x {
+        n if n > 0 => "positive",
+        n if n < 0 => "negative",
+        _ => "zero",
+    }
+}
+
+def main() -> i64 {
+    println(f(3) + " " + f(-3) + " " + f(0));
+    0
+}
+--- prints
+positive negative zero
+
+=== u8 patterns
+--- main.iris
+def f(x: u8) -> str {
+    when x {
+        200 => "a",
+        250..=255 => "b",
+        _ => "other"
+    }
+}
+
+def main() -> i64 {
+    println(f(200 to u8) + " " + f(251 to u8) + " " + f(3 to u8));
+    0
+}
+--- prints
+a b other
+
+=== bare variant with a payload
+--- main.iris
+choice Op { Bin(i64, i64), Leaf(option<i64>), Nil }
+
+def f(o: Op) -> i64 {
+    when o {
+        Bin(a, b) => a * b,
+        Leaf(some(n)) => n,
+        x @ Leaf(none) => h(x),
+        Nil => 0
+    }
+}
+
+def h(o: Op) -> i64 {
+    when o {
+        Leaf(none) => 77,
+        _ => 0
+    }
+}
+
+def main() -> i64 {
+    println(
+        to_str(f(Op.Bin(3, 4)))
+            + " "
+            + to_str(f(Op.Leaf(some(9))))
+            + " "
+            + to_str(f(Op.Leaf(none)))
+            + " "
+            + to_str(f(Op.Nil)),
+    );
+    0
+}
+--- prints
+12 9 77 0
+
+=== constant inside a pattern
+--- main.iris
+const LOW: i64 = 2
+const NAME: str = "bo"
+const HALF: f64 = 0.5
+
+def f(o: option<i64>) -> str {
+    when o {
+        some(LOW) => "low",
+        some(n) => "n" + to_str(n),
+        none => "none"
+    }
+}
+
+def g(p: (str, i64)) -> str {
+    when p {
+        (NAME, LOW | 9) => "both",
+        (NAME, n) if n > 100 => "big",
+        (s, _) => s
+    }
+}
+
+def h(x: f64) -> str {
+    when x {
+        HALF => "half",
+        0.75 => "3q",
+        _ => "x"
+    }
+}
+
+def main() -> i64 {
+    println(
+        f(some(2))
+            + " "
+            + f(some(3))
+            + " "
+            + f(none)
+            + " "
+            + g(("bo", 2))
+            + " "
+            + g(("bo", 9))
+            + " "
+            + g(("bo", 101))
+            + " "
+            + g(("bo", 3))
+            + " "
+            + g(("al", 2))
+            + " "
+            + h(0.5)
+            + h(0.75)
+            + h(0.1),
+    );
+    0
+}
+--- prints
+low n3 none both both big bo al half3qx
+
+=== `n`
+--- main.iris
+record Box[T] { item: T }
+
+def main() -> i64 {
+    val b: Box<i64> = Box { item: 3 }
+    val n: str = b
+    println(n);
+    0
+}
+--- refused
+E0202 at 5:18: mismatched types: expected `str`, found `Box<i64>`
+
+=== generic record pattern
+--- main.iris
+record Box[T] { item: T, n: i64 }
+
+def f(b: Box<option<i64>>) -> i64 {
+    when b {
+        Box { item: some(x), n: 1 } => x,
+        Box { item: none, n } => n,
+        Box { item: some(_), n } => -n
+    }
+}
+
+def main() -> i64 {
+    println(
+        to_str(f(Box { item: some(4), n: 1 }))
+            + " "
+            + to_str(f(Box { item: none, n: 7 }))
+            + " "
+            + to_str(f(Box { item: some(4), n: 9 })),
+    );
+    0
+}
+--- prints
+4 7 -9
+
+=== `+ to_str(g(list())),`
+--- main.iris
+def f(xs: list<i64>) -> i64 {
+    when xs {
+        [] => 0,
+        [x] => x,
+        [first, _, ..rest] => first + 10 * len(rest)
+    }
+}
+
+def g(xs: list<option<i64>>) -> i64 {
+    when xs {
+        [some(a), ..] => a,
+        [none, ..] => -1,
+        [] => -2
+    }
+}
+
+def main() -> i64 {
+    println(
+        to_str(f(list()))
+            + " "
+            + to_str(f(list(5)))
+            + " "
+            + to_str(f(list(5, 6, 7, 8)))
+            + " "
+            + to_str(g(list(some(3))))
+            + " "
+            + to_str(g(list(none, some(1))))
+            + " "
+            + to_str(g(list())),
+    );
+    0
+}
+--- prints
+0 5 25 3 -1 -2
+
+=== text moved out
+--- main.iris
+record N { s: str }
+
+def f(o: option<N>) -> str {
+    when o {
+        some(N { s: "a" }) => "A",
+        some(N { s }) => s + "!",
+        none => "-"
+    }
+}
+
+def main() -> i64 {
+    println(f(some(N { s: "a" })) + f(some(N { s: "bb" })) + f(none));
+    0
+}
+--- prints
+Abb!-
+
+=== `to_str(f(ok(Op.Leaf)))`
+--- main.iris
+choice Op { Bin(option<i64>, option<i64>), Leaf }
+
+def f(o: result<Op, str>) -> i64 {
+    when o {
+        ok(Op.Bin(some(a), some(b))) => a + b,
+        ok(Op.Bin(none, _)) => 1,
+        ok(Op.Leaf) => 0,
+        err(_) => 2
+    }
+}
+
+def main() -> i64 {
+    println(to_str(f(ok(Op.Leaf))));
+    0
+}
+--- refused
+E0210 at 5:41: this `when` does not handle `ok(Op.Bin(some(_), none))`
+
+=== two ok patterns
+--- main.iris
+choice Op { Bin(option<i64>, option<i64>), Leaf }
+
+def f(o: result<Op, str>) -> i64 {
+    when o {
+        ok(Op.Bin(some(a), some(b))) => a + b,
+        ok(Op.Bin(none, _)) => 1,
+        whole @ ok(Op.Bin(_, none)) => g(whole),
+        ok(Op.Leaf) => 0,
+        err(_) => 2
+    }
+}
+
+def g(o: result<Op, str>) -> i64 {
+    when o {
+        ok(Op.Bin(some(a), _)) => 100 + a,
+        _ => -1
+    }
+}
+
+def main() -> i64 {
+    println(
+        to_str(f(ok(Op.Leaf)))
+            + " "
+            + to_str(f(ok(Op.Bin(some(1), some(2)))))
+            + " "
+            + to_str(f(ok(Op.Bin(none, some(2)))))
+            + " "
+            + to_str(f(ok(Op.Bin(some(5), none))))
+            + " "
+            + to_str(f(err("e"))),
+    );
+    0
+}
+--- prints
+0 3 1 105 2
+
+=== `_ => "b"`
+--- main.iris
+choice C { Red, Blue }
+
+def main() -> i64 {
+    println(when C.Red {
+        Rde => "a",
+        _ => "b"
+    });
+    0
+}
+--- refused
+E0122 at 5:9: `C` has no variant `Rde`
+
+=== `return "no"`
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+pub choice Lv { Low, High(i64) }
+pub record R { l: Lv, v: i64 }
+
+pub def f(x: i64) -> str {
+    return when x {
+        LIMIT => "limit",
+        HID => "hid",
+        _ => "other"
+    }
+}
+
+pub def g(r: R) -> str {
+    return when r {
+        R { l: Low, v: LIMIT } => "limit",
+        R { l: Low, v } => "low" + to_str(v),
+        R { l: High(n), v: _ } => "high" + to_str(n)
+    }
+}
+
+pub def h(o: option<i64>) -> str {
+    return when o {
+        some(LIMIT) => "limit",
+        some(HID | 7) => "hid",
+        some(n) => to_str(n),
+        none => "none"
+    }
+}
+
+pub def k(p: (i64, i64)) -> str {
+    if let (LIMIT, z) = p {
+        return to_str(z)
+    } else {
+        return "no"
+    }
+}
+--- main.iris
+bring "lib1.iris"
+
+const LIMIT: i64 = 5
+
+def main() -> i64 {
+    println(
+        lib1.f(40)
+            + " "
+            + lib1.f(41)
+            + " "
+            + lib1.f(5)
+            + " | "
+            + lib1.g(lib1.R { l: lib1.Lv.Low, v: 40 })
+            + " "
+            + lib1.g(lib1.R { l: lib1.Lv.Low, v: 5 })
+            + " | "
+            + lib1.h(some(40))
+            + " "
+            + lib1.h(some(41))
+            + " "
+            + lib1.h(some(5))
+            + " | "
+            + lib1.k((40, 1))
+            + lib1.k((5, 1)),
+    );
+    0
+}
+--- prints
+limit hid other | limit low5 | limit hid 5 | 1no
+
+=== `return "no"` (2)
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+pub choice Lv { Low, High(i64) }
+pub record R { l: Lv, v: i64 }
+
+pub def f(x: i64) -> str {
+    return when x {
+        LIMIT => "limit",
+        HID => "hid",
+        _ => "other"
+    }
+}
+
+pub def g(r: R) -> str {
+    return when r {
+        R { l: Low, v: LIMIT } => "limit",
+        R { l: Low, v } => "low" + to_str(v),
+        R { l: High(n), v: _ } => "high" + to_str(n)
+    }
+}
+
+pub def h(o: option<i64>) -> str {
+    return when o {
+        some(LIMIT) => "limit",
+        some(HID | 7) => "hid",
+        some(n) => to_str(n),
+        none => "none"
+    }
+}
+
+pub def k(p: (i64, i64)) -> str {
+    if let (LIMIT, z) = p {
+        return to_str(z)
+    } else {
+        return "no"
+    }
+}
+--- main.iris
+bring "lib1.iris"
+
+def main() -> i64 {
+    println(
+        lib1.f(40)
+            + " "
+            + lib1.f(41)
+            + " "
+            + lib1.f(5)
+            + " | "
+            + lib1.g(lib1.R { l: lib1.Lv.Low, v: 40 })
+            + " "
+            + lib1.g(lib1.R { l: lib1.Lv.Low, v: 5 })
+            + " | "
+            + lib1.h(some(40))
+            + " "
+            + lib1.h(some(41))
+            + " "
+            + lib1.h(some(5))
+            + " | "
+            + lib1.k((40, 1))
+            + lib1.k((5, 1)),
+    );
+    0
+}
+--- prints
+limit hid other | limit low5 | limit hid 5 | 1no
+
+=== `return x * x`
+--- lib2.iris
+pub record Circle { r: i64 }
+pub choice Kind { Circle, Square, Other(i64) }
+
+pub def f(k: Kind) -> str {
+    return when k {
+        Circle => "circle",
+        Square => "square",
+        Other(n) => to_str(n)
+    }
+}
+
+pub def Square(x: i64) -> i64 {
+    return x * x
+}
+--- main.iris
+bring "lib2.iris"
+
+def main() -> i64 {
+    println(
+        lib2.f(lib2.Kind.Circle)
+            + " "
+            + lib2.f(lib2.Kind.Square)
+            + " "
+            + lib2.f(lib2.Kind.Other(3)),
+    );
+    0
+}
+--- prints
+circle square 3
+
+=== `_ => 0`
+--- main.iris
+defmacro twice(x) => x * 2
+def f(a: i64 = 3) -> i64 { a }
+
+def main() -> i64 {
+    val xs = [twice!(1), twice!(2)]
+    val s = f"{twice!(4)}"
+    println(s
+        + to_str(xs[1])
+        + to_str(when 3 {
+            n if n == twice!(1) + 1 => twice!(9),
+            _ => 0
+        }));
+    0
+}
+--- prints
+8418
+
+=== `+ shapes.g(shapes.Lv.High(4)),`
+--- main.iris
+mod shapes {
+    pub const LIMIT: i64 = 40
+    pub choice Lv { Low, High(i64) }
+
+    pub def f(x: i64) -> str {
+        return when x {
+            LIMIT => "limit",
+            _ => "other"
+        }
+    }
+
+    pub def g(l: Lv) -> str {
+        return when l {
+            Low => "low",
+            High(LIMIT) => "hl",
+            High(n) => to_str(n)
+        }
+    }
+}
+
+def main() -> i64 {
+    println(
+        shapes.f(40)
+            + " "
+            + shapes.f(5)
+            + " "
+            + shapes.g(shapes.Lv.Low)
+            + " "
+            + shapes.g(shapes.Lv.High(40))
+            + " "
+            + shapes.g(shapes.Lv.High(4)),
+    );
+    0
+}
+--- prints
+limit other low hl 4
+
+=== `_ => "other"`
+--- lib3.iris
+bring "lib1.iris"
+
+pub choice Mine { LIMIT, B }
+
+pub def f(m: Mine) -> str {
+    return when m {
+        LIMIT => "variant",
+        B => "b"
+    }
+}
+
+pub def g(x: i64) -> str {
+    return when x {
+        lib1.LIMIT => "limit",
+        _ => "other"
+    }
+}
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+pub choice Lv { Low, High(i64) }
+pub record R { l: Lv, v: i64 }
+
+pub def f(x: i64) -> str {
+    return when x {
+        LIMIT => "limit",
+        HID => "hid",
+        _ => "other"
+    }
+}
+
+pub def g(r: R) -> str {
+    return when r {
+        R { l: Low, v: LIMIT } => "limit",
+        R { l: Low, v } => "low" + to_str(v),
+        R { l: High(n), v: _ } => "high" + to_str(n)
+    }
+}
+
+pub def h(o: option<i64>) -> str {
+    return when o {
+        some(LIMIT) => "limit",
+        some(HID | 7) => "hid",
+        some(n) => to_str(n),
+        none => "none"
+    }
+}
+
+pub def k(p: (i64, i64)) -> str {
+    if let (LIMIT, z) = p {
+        return to_str(z)
+    } else {
+        return "no"
+    }
+}
+--- main.iris
+bring "lib3.iris"
+
+const LIMIT: i64 = 6
+
+def main() -> i64 {
+    println(
+        lib3.f(lib3.Mine.LIMIT) + " " + lib3.f(lib3.Mine.B) + " " + lib3.g(40) + " " + lib3.g(6),
+    );
+    0
+}
+--- prints
+variant b limit other
+
+=== brought
+--- lib4.iris
+bring "lib1.iris"
+
+pub def g(x: i64) -> str {
+    return when x {
+        LIMIT => "limit",
+        _ => "other"
+    }
+}
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+pub choice Lv { Low, High(i64) }
+pub record R { l: Lv, v: i64 }
+
+pub def f(x: i64) -> str {
+    return when x {
+        LIMIT => "limit",
+        HID => "hid",
+        _ => "other"
+    }
+}
+
+pub def g(r: R) -> str {
+    return when r {
+        R { l: Low, v: LIMIT } => "limit",
+        R { l: Low, v } => "low" + to_str(v),
+        R { l: High(n), v: _ } => "high" + to_str(n)
+    }
+}
+
+pub def h(o: option<i64>) -> str {
+    return when o {
+        some(LIMIT) => "limit",
+        some(HID | 7) => "hid",
+        some(n) => to_str(n),
+        none => "none"
+    }
+}
+
+pub def k(p: (i64, i64)) -> str {
+    if let (LIMIT, z) = p {
+        return to_str(z)
+    } else {
+        return "no"
+    }
+}
+--- main.iris
+bring "lib4.iris"
+
+const LIMIT: i64 = 6
+
+def main() -> i64 {
+    println(lib4.g(40) + " " + lib4.g(6));
+    0
+}
+--- prints
+limit other
+
+=== `_ => -1`
+--- lib5.iris
+pub def g(p: (i64, i64)) -> i64 {
+    return when p {
+        (LIMIT, 1) => LIMIT,
+        _ => -1
+    }
+}
+--- main.iris
+bring "lib5.iris"
+
+const LIMIT: i64 = 6
+
+def main() -> i64 {
+    println(lib5.g((40, 1)));
+    0
+}
+--- prints
+40
+
+=== `_ => "other"` (2)
+--- main.iris
+choice Kind { Red, Blue }
+
+def main() -> i64 {
+    val n = 4
+    println(when n {
+        Red => "red",
+        _ => "other"
+    });
+    0
+}
+--- refused
+E0124 at 6:9: the variant `Red` cannot match `i64`
+
+=== `to_str(b.t())`
+--- main.iris
+defmacro twice(x) => x * 2
+record B { n: i64 }
+
+trait T {
+    def t(self: &Self) -> i64
+}
+
+impl T for B {
+    def t(self: &B) -> i64 { twice!(self.n) }
+}
+
+def main() -> i64 {
+    val b = B { n: 4 }
+    println(to_str(b.t()));
+    0
+}
+--- prints
+8
+
+=== `return "no"` (3)
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+pub choice Lv { Low, High(i64) }
+pub record R { l: Lv, v: i64 }
+
+pub def f(x: i64) -> str {
+    return when x {
+        LIMIT => "limit",
+        HID => "hid",
+        _ => "other"
+    }
+}
+
+pub def g(r: R) -> str {
+    return when r {
+        R { l: Low, v: LIMIT } => "limit",
+        R { l: Low, v } => "low" + to_str(v),
+        R { l: High(n), v: _ } => "high" + to_str(n)
+    }
+}
+
+pub def h(o: option<i64>) -> str {
+    return when o {
+        some(LIMIT) => "limit",
+        some(HID | 7) => "hid",
+        some(n) => to_str(n),
+        none => "none"
+    }
+}
+
+pub def k(p: (i64, i64)) -> str {
+    if let (LIMIT, z) = p {
+        return to_str(z)
+    } else {
+        return "no"
+    }
+}
+--- main.iris
+bring "lib1.iris"
+
+def main() -> i64 {
+    println(when 41 {
+        HID => "hid",
+        _ => "other"
+    });
+    0
+}
+--- refused
+E0100 at 5:9: cannot use `lib1.HID` here
+E0100 at 5:9: cannot find `HID` in this scope
+
+=== `return "no"` (4)
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+pub choice Lv { Low, High(i64) }
+pub record R { l: Lv, v: i64 }
+
+pub def f(x: i64) -> str {
+    return when x {
+        LIMIT => "limit",
+        HID => "hid",
+        _ => "other"
+    }
+}
+
+pub def g(r: R) -> str {
+    return when r {
+        R { l: Low, v: LIMIT } => "limit",
+        R { l: Low, v } => "low" + to_str(v),
+        R { l: High(n), v: _ } => "high" + to_str(n)
+    }
+}
+
+pub def h(o: option<i64>) -> str {
+    return when o {
+        some(LIMIT) => "limit",
+        some(HID | 7) => "hid",
+        some(n) => to_str(n),
+        none => "none"
+    }
+}
+
+pub def k(p: (i64, i64)) -> str {
+    if let (LIMIT, z) = p {
+        return to_str(z)
+    } else {
+        return "no"
+    }
+}
+--- main.iris
+bring "lib1.iris"
+
+choice Mine { LIMIT, B }
+
+def main() -> i64 {
+    println(when Mine.B {
+        LIMIT => "limit",
+        B => "b"
+    })
+    println(when 40 {
+        LIMIT => "limit",
+        _ => "other"
+    });
+    0
+}
+--- refused
+E0124 at 11:9: the variant `LIMIT` cannot match `i64`
+
+=== `return "no"` (5)
+--- lib1.iris
+pub const LIMIT: i64 = 40
+const HID: i64 = 41
+pub choice Lv { Low, High(i64) }
+pub record R { l: Lv, v: i64 }
+
+pub def f(x: i64) -> str {
+    return when x {
+        LIMIT => "limit",
+        HID => "hid",
+        _ => "other"
+    }
+}
+
+pub def g(r: R) -> str {
+    return when r {
+        R { l: Low, v: LIMIT } => "limit",
+        R { l: Low, v } => "low" + to_str(v),
+        R { l: High(n), v: _ } => "high" + to_str(n)
+    }
+}
+
+pub def h(o: option<i64>) -> str {
+    return when o {
+        some(LIMIT) => "limit",
+        some(HID | 7) => "hid",
+        some(n) => to_str(n),
+        none => "none"
+    }
+}
+
+pub def k(p: (i64, i64)) -> str {
+    if let (LIMIT, z) = p {
+        return to_str(z)
+    } else {
+        return "no"
+    }
+}
+--- main.iris
+bring "lib1.iris"
+
+defmacro lim(x) => when x {
+    LIMIT => "limit",
+    lib1.LIMIT => "full",
+    _ => "other"
+}
+
+def main() -> i64 {
+    println(lim!(40));
+    println((
+        |x: i64| when x {
+            LIMIT => 1,
+            _ => 2
+        }
+    )(40));
+    0
+}
+--- prints
+limit
+1
+
+=== a macro in an arm of a `select`
+--- main.iris
+defmacro twice(x) => x * 2
+
+def main() -> i64 {
+    val c: chan<i64> = channel()
+    send(c, 5)
+    select {
+        v = c => { println(to_str(twice!(v))) }
+    }
+    0
+}
+--- prints
+10
+
+=== `_ => "o"`
+--- main.iris
+def main() -> i64 {
+    println(when 3 {
+        LIMIT => "l",
+        _ => "o"
+    });
+    0
+}
+--- refused
+E0100 at 3:9: cannot find `LIMIT` in this scope
+
+=== `(A, B) => A * 10 + B,`
+--- main.iris
+def main() -> i64 {
+    println(when (3, 4) {
+        (A, B) => A * 10 + B,
+    });
+    0
+}
+--- prints
+34
+
+=== `P { x: X } => X`
+--- main.iris
+record P { x: i64 }
+
+def main() -> i64 {
+    println(when P { x: 3 } {
+        P { x: X } => X
+    });
+    0
+}
+--- prints
+3
+
+=== `Q + R`
+--- main.iris
+def main() -> i64 {
+    println(when some(3) {
+        some(N) => N,
+        none => 0
+    });
+    if let some(M) = some(4) { println(M) };
+    val (Q, R) = (5, 6);
+    println(Q + R);
+    0
+}
+--- prints
+3
+4
+11
+
+=== `Bleu => "b"`
+--- main.iris
+choice C { Red, Blue }
+
+def main() -> i64 {
+    val c = C.Blue;
+    println(when c {
+        Red => "r",
+        Bleu => "b"
+    });
+    0
+}
+--- refused
+E0122 at 7:9: `C` has no variant `Bleu`
+
+=== `S => S + "!"`
+--- main.iris
+def main() -> i64 {
+    println(when list(1, 2) {
+        [H, ..T] => H + len(T),
+        _ => 0
+    });
+    println(when "a" {
+        S => S + "!"
+    });
+    0
+}
+--- refused
+E0100 at 7:9: cannot find `S` in this scope
+
+=== `return len(xs)`
+--- pilib.iris
+pub def tau() -> f64 {
+    return PI * 2.0
+}
+
+pub def many(xs: list<i64>) -> i64 {
+    return len(xs)
+}
+--- main.iris
+bring "pilib.iris"
+
+const PI: f64 = 3.0
+const len: i64 = 9
+
+def main() -> i64 {
+    println(pilib.tau());
+    println(pilib.many([1, 2]));
+    0
+}
+--- prints
+6
+2
+
+=== trait object with drop
+--- main.iris
+trait N {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+record Q { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop G{self.id}")
+        0
+    }
+}
+
+impl Drop for Q {
+    def drop(self: Q) -> i64 {
+        println(f"drop Q{self.id}")
+        0
+    }
+}
+
+impl N for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+impl N for Q {
+    def nm(self: &Q) -> i64 { self.id * 10 }
+}
+
+def pick(b: bool) -> i64 {
+    val o: dyn N = if b { G { id: 1 } } else { Q { id: 2 } }
+    o.nm()
+}
+
+def pick2(b: bool) -> i64 {
+    val o = if b { G { id: 3 } } else { Q { id: 4 } }
+    println("mid")
+    o.nm()
+}
+
+def many() -> i64 {
+    val xs: list<dyn N> = list(G { id: 5 }, Q { id: 6 })
+    var t = 0
+    for x in xs {
+        t = t + x.nm()
+    }
+    t
+}
+
+def main() -> i64 {
+    println(pick(true));
+    println(pick(false));
+    println(pick2(true));
+    println(pick2(false));
+    println(many());
+    println("exit")
+    0
+}
+--- prints
+drop G1
+1
+drop Q2
+20
+mid
+drop G3
+3
+mid
+drop Q4
+40
+drop G5
+drop Q6
+65
+exit
+
+=== parallel loop
+--- main.iris
+def main() -> i64 {
+    val a = atomic(0)
+    val base = 7
+    par for i in 0..8 {
+        val t = (i, base)
+        when t {
+            (0, _) => atomic_add(a, 100),
+            (n, b) if n % 2 == 0 => atomic_add(a, b),
+            (n, _) => atomic_add(a, n)
+        }
+    }
+    barrier()
+    println(atomic_load(a))
+    assert(atomic_load(a) == 100 + 7 * 3 + 1 + 3 + 5 + 7)
+    0
+}
+--- prints
+137
+
+=== qualified name
+--- ../zm/shapes_mod.iris
+pub const BIG: i64 = 100
+pub record P { x: i64, y: i64 }
+pub choice Kind { Dot, Line(i64), Pair(P) }
+pub def mk(a: i64, b: i64) -> P { P { x: a, y: b } }
+--- main.iris
+bring "../zm/shapes_mod.iris"
+
+def w(p: P) -> str {
+    when p {
+        P { x: 0, y } => f"axis {y}",
+        P { x: BIG } => "big",
+        P { x, y } if x == y => "diag",
+        _ => "other"
+    }
+}
+
+def k(v: Kind) -> str {
+    when v {
+        Kind.Dot => "dot",
+        Kind.Line(BIG) => "longline",
+        Kind.Line(n) => f"line {n}",
+        Kind.Pair(P { x: 1, y }) => f"pair1 {y}",
+        Kind.Pair(_) => "pair"
+    }
+}
+
+def main() -> i64 {
+    println(w(mk(0, 4)));
+    println(w(mk(100, 4)));
+    println(w(mk(3, 3)));
+    println(w(mk(3, 4)))
+    println(k(Kind.Dot));
+    println(k(Kind.Line(100)));
+    println(k(Kind.Line(7)));
+    println(k(Kind.Pair(mk(1, 9))));
+    println(k(Kind.Pair(mk(2, 9))))
+    0
+}
+--- prints
+axis 4
+big
+diag
+other
+dot
+longline
+line 7
+pair1 9
+pair
+
+=== qualified variant
+--- ../zm/shapes_mod.iris
+pub const BIG: i64 = 100
+pub record P { x: i64, y: i64 }
+pub choice Kind { Dot, Line(i64), Pair(P) }
+pub def mk(a: i64, b: i64) -> P { P { x: a, y: b } }
+--- main.iris
+bring "../zm/shapes_mod.iris"
+
+def w(p: shapes_mod.P) -> str {
+    when p {
+        shapes_mod.P { x: 0, y } => f"axis {y}",
+        shapes_mod.P { x: shapes_mod.BIG } => "big",
+        _ => "other"
+    }
+}
+
+def main() -> i64 {
+    println(w(shapes_mod.mk(0, 4)));
+    println(w(shapes_mod.mk(100, 4)));
+    println(w(shapes_mod.mk(1, 4)))
+    0
+}
+--- prints
+axis 4
+big
+other
+
+=== macro in select
+--- main.iris
+defmacro twice(x) => x * 2
+
+def main() -> i64 {
+    val ch: chan<i64> = channel()
+    send(ch, 21)
+    var got = 0
+    select! {
+        msg = ch => {
+            got = twice!(msg)
+        },
+        default => {
+            got = twice!(-1)
+        }
+    }
+    println(got)
+    select! {
+        msg = ch => {
+            got = twice!(msg)
+        },
+        default => {
+            got = twice!(-1)
+        }
+    }
+    println(got)
+    assert(got == -2)
+    0
+}
+--- prints
+42
+-2
+
+=== guard from the standard library
+--- main.iris
+bring std.async
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+def main() -> i64 {
+    val xs = list(G { id: 1 }, G { id: 2 }, G { id: 3 })
+    val n = list_len(xs)
+    println(n)
+    val m: map<str, G> = map()
+    map_set(m, "a", G { id: 7 })
+    map_set(m, "a", G { id: 8 })
+    println(map_len(m))
+    val o = some(G { id: 9 })
+    println(is_some(o))
+    println("end")
+    0
+}
+--- prints
+3
+drop 7
+1
+true
+end
+drop 9
+drop 8
+drop 1
+drop 2
+drop 3
+
+=== taped loop
+--- main.iris
+def main() -> i64 {
+    val w = tape(3.0)
+    var acc = tape(0.0)
+    for i in 0..10 {
+        if i == 4 {
+            break
+        }
+        acc = acc + w * 2.0
+    }
+    val _a = backward(acc)
+    println(grad(w))
+    val v = tape(5.0)
+    var s = tape(0.0)
+    for i in 0..6 {
+        if i % 2 == 0 {
+            continue
+        }
+        s = s + v * 1.0
+    }
+    val _b = backward(s)
+    println(grad(v))
+    val u = tape(2.0)
+    var r = tape(0.0)
+    for i in 0..5 {
+        if i == 3 {
+            r = tape(0.0)
+        }
+        r = r + u * 1.0
+    }
+    val _c = backward(r)
+    println(grad(u))
+    0
+}
+--- prints
+8
+3
+2
+
+=== `f(list(9, 2))`
+--- main.iris
+const LIMIT: i64 = 9
+
+def f(xs: list<i64>) -> i64 {
+    when xs {
+        [] => 0,
+        [-1, ..] => 1,
+        [a, b, c, ..r] => a + b + c + list_len(r),
+        [LIMIT, ..r] => 2,
+        _ => 3
+    }
+}
+
+def main() -> i64 {
+    println(f(list(1, 2, 3, 4, 5)));
+    println(f(list(-1, 2)));
+    println(f(list(9, 2)))
+    0
+}
+--- prints
+8
+1
+2
+
+=== `f(list(1, 2, 3))`
+--- main.iris
+def f(xs: list<i64>) -> i64 {
+    when xs {
+        [] => 0,
+        [1, ..] => 1,
+        _ => 3
+    }
+}
+
+def main() -> i64 {
+    println(f(list(1, 2, 3)));
+    0
+}
+--- prints
+1
+
+=== `f(list(1, 2, 3))` (2)
+--- main.iris
+def f(xs: list<i64>) -> i64 {
+    when xs {
+        [] => 0,
+        [a, b, c, ..r] => a + b + c + list_len(r),
+        _ => 3
+    }
+}
+
+def main() -> i64 {
+    println(f(list(1, 2, 3)));
+    0
+}
+--- prints
+6
+
+=== `f(list(1, 2, 3))` (3)
+--- main.iris
+def f(xs: list<i64>) -> i64 {
+    val b = if len(xs) > 0 { xs[0] == 1 } else { false }
+    if b { 1 } else { 0 }
+}
+
+def main() -> i64 {
+    println(f(list(1, 2, 3)));
+    0
+}
+--- prints
+1
+
+=== `f(list(1, 2, 3))` (4)
+--- main.iris
+def f(xs: list<i64>) -> i64 {
+    when xs {
+        [1, ..] => 1,
+        _ => 3
+    }
+}
+
+def main() -> i64 {
+    println(f(list(1, 2, 3)));
+    0
+}
+--- prints
+1
+
+=== `g(5)`
+--- main.iris
+def g(c: i64) -> str {
+    when c {
+        'a'..='z' => "lower",
+        -5..=-1 => "neg",
+        (0 | 1) => "bit",
+        _ => "other"
+    }
+}
+
+def main() -> i64 {
+    println(g(1));
+    println(g(98));
+    println(g(5));
+    0
+}
+--- prints
+bit
+lower
+other
+
+=== `h((none(),))`
+--- main.iris
+def h(t: (option<i64>,)) -> i64 {
+    when t {
+        (some(x),) => x,
+        (none,) => -1
+    }
+}
+
+def main() -> i64 {
+    println(h((some(3),)));
+    println(h((none(),)));
+    0
+}
+--- prints
+3
+-1
+
+=== `if let Op.Bin(some(z), none) = Op.Bin(some(9), none()) { println(z) }`
+--- main.iris
+choice Op { Bin(option<i64>, option<i64>), Leaf }
+
+def main() -> i64 {
+    if let Op.Bin(some(z), none) = Op.Bin(some(9), none()) { println(z) }
+    0
+}
+--- prints
+9
+
+=== if let on a tuple
+--- main.iris
+def note(s: str) { println(s) }
+def f(o: option<i64>) { if let some(t) = o { note(f"{t}") } }
+def g(o: option<i64>) { if let some(t) = o { note(f"{t}") } else { note("none") } }
+
+def h(o: option<i64>) -> i64 {
+    if let some(t) = o {
+        return t
+    }
+    -1
+}
+
+def w() -> i64 {
+    val xs = list(1, 2, 3)
+    var n = 0
+    while let some(t) = if list_len(xs) > 0 { some(list_pop(xs)) } else { none() } {
+        if t == 2 {
+            return 40 + n
+        }
+        n = n + 1
+    }
+    n
+}
+
+def v() -> i64 {
+    val xs = list(1, 2, 3)
+    while let some(t) = if list_len(xs) > 0 { some(list_pop(xs)) } else { none() } { t + 1 }
+    list_len(xs)
+}
+
+def main() -> i64 {
+    f(some(3));
+    f(none());
+    g(some(4));
+    g(none())
+    println(h(some(8)) + h(none()));
+    println(w());
+    println(v())
+    0
+}
+--- prints
+3
+4
+none
+7
+41
+0
+
+=== `e(list(some(1), some(3), some(5), none(), some(100)))`
+--- main.iris
+def a(o: option<i64>) -> str {
+    if let some(t) = o {
+        return f"v{t}"
+    } else {
+        "none"
+    }
+}
+
+def b(o: option<i64>) -> str {
+    if let some(t) = o {
+        f"v{t}"
+    } else {
+        return "none"
+    }
+}
+
+def c(o: option<i64>) -> i64 {
+    val n = if let some(t) = o {
+        t
+    } else if len("a") == 2 {
+        7
+    } else {
+        9
+    }
+    n
+}
+
+def d(o: option<i64>) -> i64 {
+    var n = 0
+    if let some(t) = o {
+        n = t
+    } else {
+        n = -1
+    }
+    n
+}
+
+def e(xs: list<option<i64>>) -> i64 {
+    var n = 0
+    for o in xs {
+        if let some(t) = o {
+            if t == 3 {
+                continue
+            }
+            n += t
+        } else {
+            break
+        }
+    }
+    n
+}
+
+def main() -> i64 {
+    println(a(some(1)) + a(none()) + b(some(2)) + b(none()))
+    println(f"{c(some(4))}{c(none())}{d(some(5))}{d(none())}")
+    println(e(list(some(1), some(3), some(5), none(), some(100))))
+    0
+}
+--- prints
+v1nonev2none
+495-1
+6
+
+=== `x`
+--- main.iris
+def main() -> i64 {
+    val o: option<i64> = none()
+    val x = if let some(t) = o { t }
+    println(x)
+    0
+}
+--- refused
+E0119 at 3:13: this `if` has no `else`, so it has no value when its condition is false
+
+=== `f(none())`
+--- main.iris
+def f(o: option<i64>) -> i64 { if let some(t) = o { t } }
+
+def main() -> i64 {
+    println(f(none()))
+    0
+}
+--- refused
+E0119 at 1:32: this `if` has no `else`, so it has no value when its condition is false
+
+=== if let without a value
+--- main.iris
+def f(c: bool) -> i64 { if c { 5 } }
+
+def main() -> i64 {
+    println(f(false))
+    0
+}
+--- refused
+E0116 at 1:5: `f` may end without returning a value: it returns `i64`
+
+=== `f(none())` (2)
+--- main.iris
+def f(o: option<i64>) -> i64 {
+    when o {
+        some(t) => {
+            val _x = t
+        },
+        none => {}
+    }
+}
+
+def main() -> i64 {
+    println(f(none()))
+    0
+}
+--- refused
+E0119 at 3:20: this block gives no value, but its value is used
+E0119 at 6:17: this block gives no value, but its value is used
+
+=== `f(none())` (3)
+--- main.iris
+def f(o: option<i64>) -> str {
+    when o {
+        some(t) => {
+            val _x = t
+        },
+        none => {}
+    }
+}
+
+def main() -> i64 {
+    println(f(none()))
+    0
+}
+--- refused
+E0119 at 3:20: this block gives no value, but its value is used
+E0119 at 6:17: this block gives no value, but its value is used
+
+=== `f(none())` (4)
+--- main.iris
+def f(o: option<i64>) -> i64 {
+    val x = {
+        val _y = 1
+    }
+    x
+}
+
+def main() -> i64 {
+    println(f(none()))
+    0
+}
+--- refused
+E0119 at 2:13: this block gives no value, but its value is used
+
+=== `f(none())` (5)
+--- main.iris
+def f(o: option<i64>) -> i64 {
+    val _y = 1
+}
+
+def main() -> i64 {
+    println(f(none()))
+    0
+}
+--- refused
+E0116 at 1:5: `f` may end without returning a value: it returns `i64`
+
+=== `f"{u}{v}{w}{m}{n}"`
+--- main.iris
+def main() -> i64 {
+    val ((u, v), w) = ((1, 2), 3)
+    val [m, n, ..] = list(6, 7, 8)
+    println(f"{u}{v}{w}{m}{n}")
+    0
+}
+--- prints
+12367
+
+=== while let
+--- main.iris
+def note(s: str) { println(s) }
+
+def main() -> i64 {
+    val xs = list(1, 2)
+    while let some(t) = if list_len(xs) > 0 { some(list_pop(xs)) } else { none() } { note(f"{t}") }
+    0
+}
+--- prints
+2
+1
+
+=== `f()`
+--- main.iris
+def note(s: str) { println(s) }
+
+def f() {
+    val xs = list(1, 2)
+    while let some(t) = if list_len(xs) > 0 { some(list_pop(xs)) } else { none() } { note(f"{t}") }
+}
+
+def main() -> i64 {
+    f()
+    0
+}
+--- prints
+2
+1

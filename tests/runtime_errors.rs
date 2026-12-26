@@ -5,6 +5,7 @@
 //! ```text
 //! // expect: E0403 at 7:20     code and the position of the failing expression
 //! // message: index 5 ...      a substring of the message
+//! // then: and more            a substring of a later line of the message
 //! // output: before            a line the program printed first, which is kept
 //! ```
 //!
@@ -12,6 +13,9 @@
 //! the same code, message and position, as a full diagnostic. Natively the
 //! runtime reports `error[E0403]: ...` with a position, and the driver turns
 //! that into the same diagnostic the interpreter renders.
+
+#[path = "support/parallel.rs"]
+mod parallel;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,6 +26,7 @@ struct Expect {
     line: u32,
     col: u32,
     messages: Vec<String>,
+    later: Vec<String>,
     output: Vec<String>,
 }
 
@@ -39,6 +44,8 @@ fn expectations(source: &str) -> Expect {
             e.col = c.parse().unwrap();
         } else if let Some(v) = rest.strip_prefix("message: ") {
             e.messages.push(v.trim().to_string());
+        } else if let Some(v) = rest.strip_prefix("then: ") {
+            e.later.push(v.trim().to_string());
         } else if let Some(v) = rest.strip_prefix("output: ") {
             e.output.push(v.trim().to_string());
         }
@@ -96,8 +103,8 @@ fn runtime_errors_are_coded_located_and_the_same_on_both_backends() {
         "runtime error corpus: {} files",
         files.len()
     );
-    let mut failures = Vec::new();
-    for path in &files {
+    let failures = parallel::each(&files, |path| {
+        let mut failures = Vec::new();
         let source = std::fs::read_to_string(path).unwrap();
         let e = expectations(&source);
         let name = path.file_name().unwrap().to_string_lossy().to_string();
@@ -134,6 +141,12 @@ fn runtime_errors_are_coded_located_and_the_same_on_both_backends() {
                     problems.push(format!("output lost `{line}`"));
                 }
             }
+            let report = text.split(" --> ").next().unwrap_or("");
+            for m in &e.later {
+                if !report.contains(m.as_str()) {
+                    problems.push(format!("message lost `{m}`"));
+                }
+            }
             if !text.contains(" |") {
                 problems.push("no source excerpt".into());
             }
@@ -151,7 +164,9 @@ fn runtime_errors_are_coded_located_and_the_same_on_both_backends() {
                 reports[0], reports[1]
             ));
         }
-    }
+        failures
+    })
+    .concat();
     assert!(
         failures.is_empty(),
         "{} problem(s):\n\n{}",

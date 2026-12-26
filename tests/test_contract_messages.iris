@@ -1,0 +1,38 @@
+bring std.net
+bring std.buffer
+bring std.kv
+bring std.testing
+
+def main() -> i64 {
+    assert(kv_pair("answer", "42") == "answer=42")
+    val header = "Sec-WebSocket-Key: abc\r\n"
+    assert((ws_extract_key(header) ?? "") == "abc")
+    assert(!is_ok(ws_server_handshake("GET / HTTP/1.1\r\n\r\n")))
+    val mask: list<i64> = list()
+    push(mask, 1)
+    push(mask, 2)
+    push(mask, 3)
+    push(mask, 4)
+    val decoded = ws_unmask_payload(byte_buffer_zeros(5), mask)
+    assert(byte_buffer_read_u32_be(decoded, 0) == 16909060)
+    assert(assert_approx_eq(1.01, 1.0, 0.1, "precision"))
+    val present: option<i64> = some(3)
+    val absent: option<i64> = none
+    assert(assert_some(present, "present") == 3)
+    assert(assert_none(absent, "missing"))
+    val good: result<i64, str> = ok(5)
+    val bad: result<i64, str> = err("broken")
+    assert(assert_ok(good, "result") == 5)
+    assert(assert_err(bad, "failure"))
+    assert(!is_some(ws_extract_key("Host: localhost\r\n")))
+    val request = "GET /chat HTTP/1.1\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    val reply = unwrap(ws_server_handshake(request))
+    assert(contains(reply, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"))
+    assert(byte_buffer_get(decoded, 4) == 1)
+    assert(byte_buffer_read_u32_be(ws_unmask_payload(decoded, mask), 0) == 0)
+    assert(assert_approx_eq(0.75, 1.0, 0.25, "inclusive tolerance"))
+    val fields: map<str, str> = map()
+    map_set(fields, "a\n\"b", "tab\treturn\rslash\\")
+    assert(json_stringify(fields) == "{\"a\\n\\\"b\":\"tab\\treturn\\rslash\\\\\"}")
+    return 0
+}

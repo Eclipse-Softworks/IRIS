@@ -1,0 +1,5 @@
+// expect: E0110 at 4:41
+// message: this argument is `list<i64>`, but the parameter is `number, bool or str`
+def main() -> i64 {
+    ffi_call_i64(ffi_open("x"), "f", 1, list(1))
+}

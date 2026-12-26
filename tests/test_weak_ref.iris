@@ -11,7 +11,29 @@
 // LIMIT: the referent's type must be known. `val t = list()` leaves it `Infer`,
 // and the payload comes back as an integer -- the same inference gap as #14.
 // The annotations below are load-bearing.
+// Returning just the weak handle leaves no owner in the caller.
+def make_weak_list() -> weak_ref<list<i64>> {
+    val values: list<i64> = list(7, 8)
+    val handle = weak_ref(values)
+    assert(list_get(unwrap(weak_upgrade(handle)), 1) == 8)
+    assert(list_get(values, 0) == 7)
+    handle
+}
+
+def make_weak_map() -> weak_ref<map<str, i64>> {
+    val ages: map<str, i64> = map()
+    map_set(ages, "a", 5)
+    val handle = weak_ref(ages)
+    val live = unwrap(weak_upgrade(handle))
+    assert(unwrap(map_get(live, "a")) == 5 && map_len(ages) == 1)
+    handle
+}
+
 def main() -> i64 {
+    val expired_list = make_weak_list()
+    val expired_map = make_weak_map()
+    assert(!weak_alive(expired_list) && !is_some(weak_upgrade(expired_list)))
+    assert(!weak_alive(expired_map) && !is_some(weak_upgrade(expired_map)))
     val target: list<i64> = list();
     list_push(target, 42);
     list_push(target, 100);
@@ -34,6 +56,8 @@ def main() -> i64 {
     list_push(target, 7);
     assert(list_len(target) == 3);
     assert(weak_alive(w));
+    // Keep a strong owner live through the final weak observation.
+    assert(list_get(target, 2) == 7);
 
     val stats = gc_stats();
     println("gc stats entries = " + to_str(map_len(stats)));

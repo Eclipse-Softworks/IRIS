@@ -24,11 +24,11 @@ pub def heap_push[T](h: MinHeap<T>, v: T) -> MinHeap<T> {
     MinHeap { data: new_data }
 }
 
-pub def heap_len[T](h: MinHeap<T>) -> i64 {
+pub def heap_len[T](h: &MinHeap<T>) -> i64 {
     list_len(h.data)
 }
 
-pub def heap_peek[T](h: MinHeap<T>) -> T {
+pub def heap_peek[T](h: &MinHeap<T>) -> T {
     list_get(h.data, 0)
 }
 

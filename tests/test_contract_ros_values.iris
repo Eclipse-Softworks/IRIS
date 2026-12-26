@@ -1,0 +1,31 @@
+bring std.ros2
+
+def main() -> i64 {
+    val p = make_pose(1.0, 2.0, 3.0, 0.0, 0.0, 2.0, 0.0)
+    assert(p.position.y == 2.0)
+    val rotation = quaternion_normalize(p.orientation)
+    assert(rotation.z == 1.0)
+    val product = quaternion_multiply(rotation, quaternion_conjugate(rotation))
+    assert(product.w == identity_pose().orientation.w && product.z == 0.0)
+    val v = quaternion_rotate(rotation, make_vector3(1.0, 0.0, 3.0))
+    assert(v.x == -1.0 && v.z == 3.0)
+    val stopped = zero_twist()
+    assert(stopped.linear.x == 0.0 && stopped.angular.y == 0.0)
+    assert(qos_default().depth == 10)
+    assert(qos_keep_last(4).depth == 4 && qos_best_effort(4).reliability == 2)
+    assert(p.position.x == 1.0 && p.position.z == 3.0)
+    assert(v.y == 0.0)
+    val conjugate = quaternion_conjugate(rotation)
+    assert(conjugate.z == -1.0 && conjugate.w == 0.0)
+    assert(product.x == 0.0 && product.y == 0.0)
+    assert(stopped.linear.y == 0.0 && stopped.linear.z == 0.0)
+    assert(stopped.angular.x == 0.0 && stopped.angular.z == 0.0)
+    assert(qos_keep_last(1).reliability == 1 && qos_best_effort(7).depth == 7)
+    assert(qos_default().history == 1 && qos_default().durability == 2)
+    val changed = ROS2Event {
+        kind: EVENT_PARAMETER, source: 7, message: ROS2Msg { handle: 0 }, id: 0, aux: 0, node: 7,
+    }
+    assert(is_parameter_change(changed, ROS2Node { handle: 7, ctx: 1 }))
+    assert(!is_parameter_change(changed, ROS2Node { handle: 8, ctx: 1 }))
+    return 0
+}

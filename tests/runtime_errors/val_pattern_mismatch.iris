@@ -1,0 +1,11 @@
+// expect: E0406 at 9:5
+// message: let pattern mismatch: expected some
+// output: before
+def nothing() -> option<i64> { return none }
+
+def main() -> i64 {
+    val some(a) = some(4)
+    println(if a == 4 { "before" } else { "wrong" })
+    val some(b) = nothing()
+    return b
+}

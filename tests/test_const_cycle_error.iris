@@ -1,0 +1,14 @@
+// A constant whose initialiser calls a function that uses the constant is
+// circular. It used to hang natively and overflow the interpreter's stack
+// (#145); it must be a compile error.
+
+def next_value() -> i64 {
+    return START + 1
+}
+
+const START: i64 = next_value()
+
+def main() -> i64 {
+    assert(START > 0)
+    return 0
+}

@@ -68,6 +68,13 @@ impl<'a> Formatter<'a> {
                 }
             }
             Token::Async | Token::Def => self.fmt_fn_def()?,
+            Token::Ident(s) if s == "static_assert" || s == "const_assert" => {
+                let call = self.fmt_expr()?;
+                match self.tok() {
+                    Token::Semi => Doc::concat(vec![call, self.emit_tight_tok()]),
+                    _ => call,
+                }
+            }
             other => {
                 return Err(format!(
                     "formatter unexpected top-level token `{other}` at token {}",

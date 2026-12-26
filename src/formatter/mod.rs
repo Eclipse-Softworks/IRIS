@@ -32,6 +32,7 @@ impl Default for FormatOptions {
 /// Invalid input is never rewritten: lexing or parsing errors are returned to
 /// the caller so editors can leave the document untouched.
 pub fn format_source(source: &str, options: &FormatOptions) -> Result<String, String> {
+    let source = source.trim_start_matches(crate::parser::lexer::BYTE_ORDER_MARK);
     let normalized = if source.contains('\r') {
         source.replace("\r\n", "\n").replace('\r', "\n")
     } else {
@@ -138,6 +139,40 @@ def main() -> i64 {
         let once = format_source(source, &FormatOptions::default()).unwrap();
         let twice = format_source(&once, &FormatOptions::default()).unwrap();
         assert_eq!(once, twice);
+    }
+
+    /// Forms the formatter refused although the compiler takes them.
+    #[test]
+    fn every_pattern_and_soft_keyword_argument_is_formatted() {
+        let source = "record P { a: i64, by: i64 }\nconst LOW: i64 = 1\n\
+                      def f(a: i64, by: i64 = 2) -> i64 { a * by }\n\
+                      def k(n: i64) -> i64 { when n { -1 => 0, LOW | 7 => 1, 2..=9 => 2, _ => 3 } }\n\
+                      def g(x: f64, c: i64) -> i64 { when x { 0.5..=1.5 => 1, _ => c } }\n\
+                      def h(xs: list<i64>) -> i64 { when xs { [] => 0, [a, ..r] => a + len(r) } }\n\
+                      def main() -> i64 { val some((a, b)) = some((1, 2))\n\
+                      val P { a: q, by: _ } = P { a: 3, by: 4 }\n\
+                      println(f(a, by = b) + (q) + k(-1) + g(1.0, 4) + h([1])); 0 }\n";
+        let once = format_source(source, &FormatOptions::default()).unwrap();
+        for kept in [
+            "-1 => 0",
+            "LOW | 7 => 1",
+            "0.5..=1.5 => 1",
+            "[a, ..r] =>",
+            "by = b",
+            "+ (q) +",
+        ] {
+            assert!(once.contains(kept), "`{kept}` is not in:\n{once}");
+        }
+        let twice = format_source(&once, &FormatOptions::default()).unwrap();
+        assert_eq!(once, twice);
+    }
+
+    /// Editors on Windows put a byte order mark at the start of a file.
+    #[test]
+    fn a_byte_order_mark_is_no_error() {
+        let source = "\u{feff}def main() -> i64 { 0 }\n";
+        let formatted = format_source(source, &FormatOptions::default()).unwrap();
+        assert!(formatted.contains("def main() -> i64"), "{formatted}");
     }
 
     #[test]
@@ -335,6 +370,61 @@ def main() -> i64 {
     }
 
     #[test]
+    fn a_long_arm_body_breaks_before_its_short_pattern_does() {
+        // The pattern must be measured only up to the body's first possible
+        // break; measuring the whole body flat broke `err(v)` over three
+        // lines, which the next run joined again (not idempotent).
+        let source = "def f(r: result<i64, i64>) -> Decision {\n    when r {\n        err(v) => Decision { step: step, proposed: proposal, dispatched: proposal + step * 2 + 1000, veto: some(v) },\n        ok(a) => a,\n    }\n}\n";
+        let formatted = format_source(source, &FormatOptions::default()).unwrap();
+        assert!(
+            formatted.contains("        err(v) => Decision {\n            step: step,\n"),
+            "got:\n{formatted}"
+        );
+        assert_eq!(
+            formatted,
+            format_source(&formatted, &FormatOptions::default()).unwrap()
+        );
+        let handler = "def main() -> i64 {\n    val r = handle { echo(\"hello\") } with {\n        echo(s) -> resume(v) => v(s + \" and a rather long piece of text to push the arm over the line width\"),\n    }\n    0\n}\n";
+        let formatted = format_source(handler, &FormatOptions::default()).unwrap();
+        assert!(
+            formatted.contains("        echo(s) -> resume(v) => v(\n"),
+            "got:\n{formatted}"
+        );
+        assert_eq!(
+            formatted,
+            format_source(&formatted, &FormatOptions::default()).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_short_type_annotation_stays_whole_before_a_long_initializer() {
+        let source = "def f() -> i64 {\n    val fixed: list<Emitter> = list(Emitter { source: \"wifi\", id: \"sim:ap\", label: \"Office AP\", x: 1.0, y: 2.0 })\n    0\n}\n";
+        let formatted = format_source(source, &FormatOptions::default()).unwrap();
+        assert!(
+            formatted.contains("    val fixed: list<Emitter> = list(\n"),
+            "got:\n{formatted}"
+        );
+        assert_eq!(
+            formatted,
+            format_source(&formatted, &FormatOptions::default()).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_comment_after_an_or_pattern_bar_stays_there() {
+        let source = "def pick(k: i64) -> i64 {\n    when k {\n        1 | // one\n        2 => long_function_name(k, k + 1, k + 2, k + 3, k + 4, k + 5, k + 6, k + 7, k + 8),\n        _ => 0,\n    }\n}\n";
+        let formatted = format_source(source, &FormatOptions::default()).unwrap();
+        assert!(
+            formatted.contains("        1 | // one\n        2 => long_function_name("),
+            "got:\n{formatted}"
+        );
+        assert_eq!(
+            formatted,
+            format_source(&formatted, &FormatOptions::default()).unwrap()
+        );
+    }
+
+    #[test]
     fn leading_and_eol_comments_do_not_force_compact_constructs_to_break() {
         let source = "// header comment\nrecord Cat { name: str }\nrecord Dog { name: str } // inline\ndef id(x: i64) -> i64 { x } // keep flat\n";
         let formatted = format_source(source, &FormatOptions::default()).unwrap();
@@ -381,6 +471,24 @@ def main() -> i64 {
                     files.push(path);
                 }
             }
+        }
+        // Projects and benchmarks span folders; a project's `.iris` folder
+        // holds build state, not source.
+        fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, files);
+                } else if path.extension().is_some_and(|e| e == "iris") {
+                    files.push(path);
+                }
+            }
+        }
+        for sub in ["projects", "benchmarks"] {
+            walk(&manifest_dir.join(sub), &mut files);
         }
         files.sort();
         assert!(!files.is_empty(), "expected repo .iris files to test");

@@ -1,0 +1,12 @@
+// expect: ok
+
+bring std.async
+
+def main() -> i64 {
+    val names: chan<str> = channel()
+    send(names, "radio")
+    val got = try_recv(names)
+    val text = if is_some(got) { "got " + unwrap(got) } else { "nothing" }
+    println(text)
+    return 0
+}

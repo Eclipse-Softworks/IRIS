@@ -48,6 +48,18 @@ def list_of_arrays() -> i64 {
     e[0] + e[1]
 }
 
+// Read while the list is still live. A write to the copy must not mutate
+// the list's boxed storage, even if the allocator preserves freed bytes.
+def array_read_is_a_copy() -> i64 {
+    val arrays: list<[i64; 2]> = list();
+    push(arrays, [4, 5]);
+    var copy = list_get(arrays, 0);
+    copy[1] = 99;
+    val original = list_get(arrays, 0);
+    assert(copy[1] == 99);
+    original[1]
+}
+
 def main() -> i64 {
     assert(scalar_array_capture() == 11);
     assert(index_expression_capture() == 11);
@@ -55,6 +67,7 @@ def main() -> i64 {
     assert(capture_is_a_copy() == 3.5);
     assert(string_array_capture() == 4);
     assert(list_of_arrays() == 13);
+    assert(array_read_is_a_copy() == 5);
     println("closure capture arrays ok");
     return 0
 }

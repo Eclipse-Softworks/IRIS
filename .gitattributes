@@ -4,6 +4,7 @@
 # also normalises line endings, so this is belt and braces. See known-issues #50.
 src/runtime/*.c  text eol=lf
 src/runtime/*.h  text eol=lf
+src/runtime/*.inc text eol=lf
 
 # Prebuilt object files must never be line-ending converted.
 src/runtime/prebuilt/**  binary

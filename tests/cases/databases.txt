@@ -1,0 +1,157 @@
+SQLite: `db_open`, `db_exec`, `db_query`, the two with parameters, `db_close`.
+
+=== each kind of value is stored as itself
+--- main.iris
+def main() -> i64 {
+    val db = db_open(":memory:")
+    println(db_exec(db, "create table t (a, b)"))
+    val small: list<u8> = [200, 3]
+    val ints: list<i32> = [-1, 2]
+    val floats: list<f32> = [1.5, 0.25]
+    val doubles: list<f64> = [0.1 + 0.2, 1.0e20]
+    val flags: list<bool> = [true, false]
+    val texts: list<str> = ["it's", ""]
+    println(db_exec_params(db, "insert into t values (?, ?)", small))
+    println(db_exec_params(db, "insert into t values (?, ?)", ints))
+    println(db_exec_params(db, "insert into t values (?, ?)", floats))
+    println(db_exec_params(db, "insert into t values (?, ?)", doubles))
+    println(db_exec_params(db, "insert into t values (?, ?)", flags))
+    println(db_exec_params(db, "insert into t values (?, ?)", texts))
+    for row in db_query(db, "select typeof(a), a, typeof(b), b from t") { println(join(row, "|")) }
+    println(db_close(db))
+    0
+}
+--- prints
+0
+0
+0
+0
+0
+0
+0
+integer|200|integer|3
+integer|-1|integer|2
+real|1.5|real|0.25
+real|0.30000000000000004|real|100000000000000000000.0
+integer|1|integer|0
+text|it's|text|
+0
+
+=== a number read back is the number stored
+--- main.iris
+def main() -> i64 {
+    val db = db_open(":memory:")
+    val third: list<f64> = [1.0 / 3.0]
+    val rows = db_query_params(db, "select ?", third)
+    println(rows[0][0])
+    println(unwrap(parse_f64(rows[0][0])) == 1.0 / 3.0)
+    println(db_query(db, "select 5.0, 7, null, x'4142'"))
+    println(db_close(db))
+    0
+}
+--- prints
+0.3333333333333333
+true
+[["5.0", "7", "", "AB"]]
+0
+
+=== there is one value for each question mark
+--- main.iris
+def main() -> i64 {
+    val db = db_open(":memory:")
+    println(db_exec(db, "create table t (a, b)"))
+    val one: list<i64> = [1]
+    val two: list<i64> = [1, 2]
+    val three: list<i64> = [1, 2, 3]
+    println(db_exec_params(db, "insert into t values (?, ?)", one))
+    println(db_exec_params(db, "insert into t values (?, ?)", three))
+    println(db_exec_params(db, "insert into t values (?, ?)", two))
+    println(db_query(db, "select * from t"))
+    println(len(db_query_params(db, "select * from t where a = ?", two)))
+    println(db_close(db))
+    0
+}
+--- prints
+0
+-1
+-1
+0
+[["1", "2"]]
+0
+0
+
+=== a second statement is a failure, not left out
+--- main.iris
+def main() -> i64 {
+    val db = db_open(":memory:")
+    println(db_exec(db, "create table t (a); insert into t values (1)"))
+    val two: list<i64> = [2]
+    println(db_exec_params(db, "insert into t values (?); insert into t values (3)", two))
+    println(db_exec_params(db, "insert into t values (?); -- the end", two))
+    println(len(db_query(db, "select 1; select 2")))
+    println(db_query(db, "select a from t"))
+    println(db_close(db))
+    0
+}
+--- prints
+0
+-1
+0
+0
+[["1"], ["2"]]
+0
+
+=== a closed database and an invented handle fail
+--- main.iris
+def main() -> i64 {
+    val db = db_open(":memory:")
+    println(db_close(db))
+    println(db_exec(db, "create table t (a)"))
+    println(len(db_query(db, "select 1")))
+    println(db_close(db))
+    println(db_exec(12345, "create table t (a)"))
+    println(db_close(-1))
+    0
+}
+--- prints
+0
+-1
+0
+-1
+-1
+-1
+
+=== a database that cannot be opened
+--- main.iris
+def main() -> i64 { println(db_open("no/such/folder/x.db")); 0 }
+--- prints
+0
+
+=== several threads use one database
+--- main.iris
+def main() -> i64 {
+    val db = db_open(":memory:")
+    println(db_exec(db, "create table t (a)"))
+    val done = channel()
+    for t in 0..4 {
+        spawn {
+            var bad = 0
+            for i in 0..50 {
+                val one: list<i64> = [t * 100 + i]
+                if db_exec_params(db, "insert into t values (?)", one) != 0 { bad += 1 }
+            }
+            send(done, bad)
+        }
+    }
+    var bad = 0
+    for _ in 0..4 { bad += recv(done) }
+    println(bad)
+    println(db_query(db, "select count(*), sum(a) from t"))
+    println(db_close(db))
+    0
+}
+--- prints
+0
+0
+[["200", "34900"]]
+0

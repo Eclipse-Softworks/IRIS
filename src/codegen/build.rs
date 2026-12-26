@@ -77,6 +77,13 @@ pub const PYTORCH_SHIM_CPP_SRC: &str = include_str!("../runtime/pytorch_shim.cpp
 /// SDK installed — the shared libraries are resolved via dlopen on first use.
 pub const ML_DYNLOAD_H_SRC: &str = include_str!("../runtime/iris_ml_dynload.h");
 
+/// Modular C runtime extensions included by `iris_runtime.c`.
+pub const EXT_RUNTIME_H_SRC: &str = include_str!("../runtime/iris_ext_runtime.h");
+/// Modular native cryptography primitives included by `iris_ext_runtime.h`.
+pub const CRYPTO_ED25519_H_SRC: &str = include_str!("../runtime/iris_crypto_ed25519.h");
+/// Unicode letter case, included by `iris_runtime.c`.
+const CASE_INC_SRC: &str = include_str!("../runtime/iris_case.inc");
+
 // Prebuilt runtime objects embedded by the top-level build script. Defines
 // `PrebuiltRuntime`, `RUNTIME_SOURCES_HASH` and `PREBUILT_RUNTIMES`. When a set
 // is present for the target triple we skip the C compiler entirely.
@@ -118,6 +125,20 @@ pub struct NativeBuildOptions {
     pub extra_objects: Vec<PathBuf>,
     /// Shared-library runtime search paths (`-rpath` on Linux/macOS).
     pub rpaths: Vec<String>,
+    pub code: ProgramCode,
+}
+
+/// How much of a module becomes machine code, and at what cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProgramCode {
+    /// Every function: others may call them by name.
+    #[default]
+    All,
+    /// What `main` can reach.
+    Reached,
+    /// The same, in parts that are compiled at the same time and kept for
+    /// the next build. For a program that is started right away.
+    InParts,
 }
 
 /// Requires at least one zero-argument function (preferably named `main`) as the entry point.
@@ -217,6 +238,777 @@ pub fn build_harness_binary(
     )
 }
 
+/// Build an out-of-process self-contained live execution worker binary for
+/// `module` + `manifest`. The worker reads length-framed JSON requests on
+/// binary `stdin`, runs gateways via `iris_call_trapped`, and writes replies on
+/// binary `stdout`.
+pub fn build_live_worker_binary(
+    module: &IrModule,
+    manifest: &crate::evolution::manifest::ProgramManifest,
+    output_path: &Path,
+) -> Result<PathBuf, CodegenError> {
+    let worker_c = generate_live_worker_c(module, manifest)?;
+    let llvm_ir = crate::codegen::llvm_ir::emit_llvm_ir_for_live_worker(module)?;
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!(
+        "iris_live_worker_{}_{}",
+        std::process::id(),
+        now_nanos
+    ));
+    std::fs::create_dir_all(&tmp).map_err(CodegenError::Io)?;
+    let _guard = BuildDirGuard(tmp.clone());
+
+    let c_path = tmp.join("iris_live_worker.c");
+    std::fs::write(tmp.join("iris_runtime.h"), RUNTIME_H_SRC).map_err(CodegenError::Io)?;
+    std::fs::write(&c_path, &worker_c).map_err(CodegenError::Io)?;
+
+    let resolved_target = resolve_target_triple(None);
+    let clang = find_clang();
+    let worker_obj = tmp.join("iris_live_worker.o");
+    let mut cmd = Command::new(&clang);
+    configure_bundled_llvm_env(&mut cmd, &clang);
+    cmd.args(["-target", &resolved_target]);
+    if resolved_target.contains("apple") {
+        if let Some(sdk) = macos_sdk_path() {
+            cmd.args(["-isysroot", &sdk]);
+        }
+    }
+    cmd.args([
+        "-O2",
+        "-c",
+        path_str(&c_path)?,
+        "-o",
+        path_str(&worker_obj)?,
+        "-I",
+        path_str(&tmp)?,
+        "-Wno-pragma-pack",
+        "-Wno-deprecated-declarations",
+    ]);
+    if !resolved_target.contains("msvc") {
+        cmd.args(["-ffunction-sections", "-fdata-sections"]);
+    }
+    if resolved_target.contains("windows") && !resolved_target.contains("msvc") {
+        if let Some(inc) = msys2_ucrt64_include() {
+            cmd.arg("-I").arg(inc);
+        }
+    }
+    let out = cmd.output().map_err(|e| CodegenError::ToolchainMissing {
+        detail: format!("clang '{clang}' could not compile live worker C shim: {e}"),
+    })?;
+    if !out.status.success() {
+        return Err(CodegenError::Unsupported {
+            backend: "live-worker".into(),
+            detail: format!(
+                "compiling iris_live_worker.c failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        });
+    }
+
+    let link_libs: Vec<String> = module
+        .extern_fns
+        .iter()
+        .filter_map(|e| e.link_lib.clone())
+        .collect();
+    let opts = NativeBuildOptions {
+        extra_objects: vec![worker_obj],
+        ..Default::default()
+    };
+    build_binary_impl_with_options(llvm_ir, output_path, None, link_libs, false, true, &opts)
+}
+
+fn generate_live_worker_c(
+    module: &IrModule,
+    manifest: &crate::evolution::manifest::ProgramManifest,
+) -> Result<String, CodegenError> {
+    use crate::evolution::manifest::HostAbi;
+    use crate::ir::types::{DType, IrType};
+    use std::fmt::Write as _;
+
+    let mut c = String::from(
+        r#"#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+#include "iris_runtime.h"
+
+#define LIVE_MAX_FRAME (1024 * 1024)
+#define IRIS_RC_STR 1
+#define IRIS_RC_LIST 2
+
+typedef struct {
+    char* data;
+    size_t len;
+    size_t cap;
+} WBuf;
+
+static void wbuf_reserve(WBuf* b, size_t extra) {
+    if (b->len + extra + 1 <= b->cap) return;
+    size_t ncap = b->cap ? b->cap * 2 : 256;
+    while (ncap < b->len + extra + 1) ncap *= 2;
+    b->data = (char*)realloc(b->data, ncap);
+    b->cap = ncap;
+}
+
+static void wbuf_append(WBuf* b, const char* s, size_t n) {
+    wbuf_reserve(b, n);
+    if (n > 0) memcpy(b->data + b->len, s, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+}
+
+static void wbuf_cstr(WBuf* b, const char* s) {
+    if (s) wbuf_append(b, s, strlen(s));
+}
+
+static void wbuf_json_str(WBuf* b, const char* s, size_t n) {
+    static const char HEX[] = "0123456789abcdef";
+    wbuf_append(b, "\"", 1);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch == '"') wbuf_append(b, "\\\"", 2);
+        else if (ch == '\\') wbuf_append(b, "\\\\", 2);
+        else if (ch == '\n') wbuf_append(b, "\\n", 2);
+        else if (ch == '\r') wbuf_append(b, "\\r", 2);
+        else if (ch == '\t') wbuf_append(b, "\\t", 2);
+        else if (ch < 0x20) {
+            char esc[7];
+            esc[0] = '\\'; esc[1] = 'u'; esc[2] = '0'; esc[3] = '0';
+            esc[4] = HEX[(ch >> 4) & 0xF];
+            esc[5] = HEX[ch & 0xF];
+            esc[6] = '\0';
+            wbuf_append(b, esc, 6);
+        } else {
+            wbuf_append(b, (const char*)&ch, 1);
+        }
+    }
+    wbuf_append(b, "\"", 1);
+}
+
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static uint8_t* hex_decode_bytes(const char* hex, size_t hex_len, size_t* out_len) {
+    if (hex_len % 2 != 0) return NULL;
+    size_t n = hex_len / 2;
+    uint8_t* buf = (uint8_t*)malloc(n + 1);
+    for (size_t i = 0; i < n; i++) {
+        int hi = hex_nibble(hex[i * 2]);
+        int lo = hex_nibble(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) { free(buf); return NULL; }
+        buf[i] = (uint8_t)((hi << 4) | lo);
+    }
+    buf[n] = '\0';
+    *out_len = n;
+    return buf;
+}
+
+static void wbuf_hex(WBuf* b, const uint8_t* bytes, size_t n) {
+    static const char HEX[] = "0123456789abcdef";
+    wbuf_reserve(b, n * 2);
+    for (size_t i = 0; i < n; i++) {
+        char pair[2] = { HEX[(bytes[i] >> 4) & 0xF], HEX[bytes[i] & 0xF] };
+        wbuf_append(b, pair, 2);
+    }
+}
+
+static const char* skip_ws(const char* p) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    return p;
+}
+
+static char* json_parse_string(const char** pp, size_t* out_len) {
+    const char* p = *pp;
+    if (*p != '"') return NULL;
+    p++;
+    WBuf b = {0};
+    wbuf_reserve(&b, 32);
+    while (*p && *p != '"') {
+        if (*p == '\\') {
+            p++;
+            if (!*p) { free(b.data); return NULL; }
+            switch (*p) {
+                case '"': wbuf_append(&b, "\"", 1); p++; break;
+                case '\\': wbuf_append(&b, "\\", 1); p++; break;
+                case '/': wbuf_append(&b, "/", 1); p++; break;
+                case 'n': wbuf_append(&b, "\n", 1); p++; break;
+                case 'r': wbuf_append(&b, "\r", 1); p++; break;
+                case 't': wbuf_append(&b, "\t", 1); p++; break;
+                case 'b': wbuf_append(&b, "\b", 1); p++; break;
+                case 'f': wbuf_append(&b, "\f", 1); p++; break;
+                case 'u': {
+                    unsigned int cp = 0;
+                    for (int k = 1; k <= 4; k++) {
+                        int nib = hex_nibble(p[k]);
+                        if (nib < 0) { free(b.data); return NULL; }
+                        cp = (cp << 4) | (unsigned int)nib;
+                    }
+                    p += 5;
+                    if (cp < 0x80) {
+                        char ch = (char)cp;
+                        wbuf_append(&b, &ch, 1);
+                    } else if (cp < 0x800) {
+                        char utf[2] = { (char)(0xC0 | (cp >> 6)), (char)(0x80 | (cp & 0x3F)) };
+                        wbuf_append(&b, utf, 2);
+                    } else {
+                        char utf[3] = { (char)(0xE0 | (cp >> 12)), (char)(0x80 | ((cp >> 6) & 0x3F)), (char)(0x80 | (cp & 0x3F)) };
+                        wbuf_append(&b, utf, 3);
+                    }
+                    break;
+                }
+                default: wbuf_append(&b, p, 1); p++; break;
+            }
+        } else {
+            wbuf_append(&b, p, 1);
+            p++;
+        }
+    }
+    if (*p != '"') { free(b.data); return NULL; }
+    *pp = p + 1;
+    if (out_len) *out_len = b.len;
+    return b.data ? b.data : strdup("");
+}
+
+static char* json_get_field_str(const char* json, const char* key, size_t* out_len) {
+    const char* p = json;
+    while (*p) {
+        if (*p == '"') {
+            const char* after = p;
+            size_t klen = 0;
+            char* k = json_parse_string(&after, &klen);
+            if (!k) return NULL;
+            const char* q = skip_ws(after);
+            int is_key = (*q == ':');
+            if (is_key && strcmp(k, key) == 0) {
+                free(k);
+                q = skip_ws(q + 1);
+                if (*q != '"') return NULL;
+                return json_parse_string(&q, out_len);
+            }
+            free(k);
+            p = after;
+        } else {
+            p++;
+        }
+    }
+    return NULL;
+}
+
+static int read_exact(FILE* f, uint8_t* dst, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        size_t r = fread(dst + got, 1, n - got, f);
+        if (r == 0) return 0;
+        got += r;
+    }
+    return 1;
+}
+
+static void write_frame_json(const char* s, size_t len) {
+    uint8_t hdr[4];
+    uint32_t u = (uint32_t)len;
+    hdr[0] = (uint8_t)((u >> 24) & 0xFF);
+    hdr[1] = (uint8_t)((u >> 16) & 0xFF);
+    hdr[2] = (uint8_t)((u >> 8) & 0xFF);
+    hdr[3] = (uint8_t)(u & 0xFF);
+    fwrite(hdr, 1, 4, stdout);
+    if (len > 0) fwrite(s, 1, len, stdout);
+    fflush(stdout);
+}
+
+static void reply_ok_str(const char* res, size_t res_len) {
+    WBuf b = {0};
+    wbuf_cstr(&b, "{\"ok\":true,\"result\":");
+    wbuf_json_str(&b, res ? res : "", res_len);
+    wbuf_cstr(&b, "}");
+    write_frame_json(b.data, b.len);
+    free(b.data);
+}
+
+static void reply_err(const char* msg, int trapped) {
+    WBuf b = {0};
+    wbuf_cstr(&b, trapped ? "{\"ok\":false,\"trapped\":true,\"error\":" : "{\"ok\":false,\"trapped\":false,\"error\":");
+    wbuf_json_str(&b, msg ? msg : "unknown error", msg ? strlen(msg) : 13);
+    wbuf_cstr(&b, "}");
+    write_frame_json(b.data, b.len);
+    free(b.data);
+}
+
+typedef struct { void* fn; const char* a; const char* ret; } CtxStr1;
+static void tramp_str1(void* raw) {
+    CtxStr1* ctx = (CtxStr1*)raw;
+    typedef const char* (*Fn)(const char*);
+    ctx->ret = ((Fn)ctx->fn)(ctx->a);
+}
+
+typedef struct { void* fn; const char* ret; } CtxStr0;
+static void tramp_str0(void* raw) {
+    CtxStr0* ctx = (CtxStr0*)raw;
+    typedef const char* (*Fn)(void);
+    ctx->ret = ((Fn)ctx->fn)();
+}
+
+typedef struct { void* fn; int64_t ret; } CtxI64_0;
+static void tramp_i64_0(void* raw) {
+    CtxI64_0* ctx = (CtxI64_0*)raw;
+    typedef int64_t (*Fn)(void);
+    ctx->ret = ((Fn)ctx->fn)();
+}
+
+typedef struct { void* fn; int64_t arg; int64_t ret; } CtxI64_1;
+static void tramp_i64_1(void* raw) {
+    CtxI64_1* ctx = (CtxI64_1*)raw;
+    typedef int64_t (*Fn)(int64_t);
+    ctx->ret = ((Fn)ctx->fn)(ctx->arg);
+}
+
+typedef struct { void* fn; const char* arg; int64_t ret; } CtxStrI64;
+static void tramp_str_i64(void* raw) {
+    CtxStrI64* ctx = (CtxStrI64*)raw;
+    typedef int64_t (*Fn)(const char*);
+    ctx->ret = ((Fn)ctx->fn)(ctx->arg);
+}
+
+typedef struct { void* fn; void* arg; void* ret; } CtxPtr1;
+static void tramp_ptr1(void* raw) {
+    CtxPtr1* ctx = (CtxPtr1*)raw;
+    typedef void* (*Fn)(void*);
+    ctx->ret = ((Fn)ctx->fn)(ctx->arg);
+}
+"#,
+    );
+
+    // Extern declarations for gateways
+    for ep in &manifest.entrypoints {
+        match ep.abi {
+            HostAbi::JsonV1 => {
+                writeln!(c, "extern const char* {}(const char*);", ep.symbol).unwrap()
+            }
+            HostAbi::CommandV1 => writeln!(c, "extern int64_t {}(void);", ep.symbol).unwrap(),
+            HostAbi::ScalarI64V1 => writeln!(c, "extern int64_t {}(int64_t);", ep.symbol).unwrap(),
+            HostAbi::BytesV1 | HostAbi::BatchF64V1 => {
+                writeln!(c, "extern void* {}(void*);", ep.symbol).unwrap()
+            }
+        }
+    }
+    if let Some(state) = &manifest.state {
+        writeln!(c, "extern const char* {}(void);", state.snapshot_symbol).unwrap();
+        writeln!(c, "extern int64_t {}(const char*);", state.import_symbol).unwrap();
+    }
+    for (name, ty) in module.state_vars() {
+        let cname = format!("__iris_state_{name}");
+        match ty {
+            IrType::Scalar(DType::I64) => writeln!(c, "extern int64_t {cname};").unwrap(),
+            IrType::Scalar(DType::F64) => writeln!(c, "extern double {cname};").unwrap(),
+            IrType::Scalar(DType::Bool) => writeln!(c, "extern uint8_t {cname};").unwrap(),
+            IrType::Str => writeln!(c, "extern char* {cname};").unwrap(),
+            IrType::List(_) => writeln!(c, "extern void* {cname};").unwrap(),
+            _ => {}
+        }
+    }
+
+    c.push_str(
+        r#"
+static void handle_call(const char* gateway, const char* payload, size_t payload_len) {
+    char err_buf[512];
+    err_buf[0] = '\0';
+"#,
+    );
+    for ep in &manifest.entrypoints {
+        writeln!(c, "    if (strcmp(gateway, \"{}\") == 0) {{", ep.gateway).unwrap();
+        match ep.abi {
+            HostAbi::JsonV1 => {
+                writeln!(
+                    c,
+                    "        CtxStr1 ctx = {{ (void*)&{}, payload ? payload : \"\", NULL }};\n\
+                     \x20       if (iris_call_trapped(tramp_str1, &ctx, err_buf, sizeof(err_buf)) != 0) {{ reply_err(err_buf, 1); return; }}\n\
+                     \x20       const char* out = ctx.ret ? ctx.ret : \"\";\n\
+                     \x20       reply_ok_str(out, strlen(out));\n\
+                     \x20       return;",
+                    ep.symbol
+                )
+                .unwrap();
+            }
+            HostAbi::CommandV1 => {
+                writeln!(
+                    c,
+                    "        CtxI64_0 ctx = {{ (void*)&{}, 0 }};\n\
+                     \x20       if (iris_call_trapped(tramp_i64_0, &ctx, err_buf, sizeof(err_buf)) != 0) {{ reply_err(err_buf, 1); return; }}\n\
+                     \x20       char buf[64]; snprintf(buf, sizeof(buf), \"%lld\", (long long)ctx.ret);\n\
+                     \x20       reply_ok_str(buf, strlen(buf));\n\
+                     \x20       return;",
+                    ep.symbol
+                )
+                .unwrap();
+            }
+            HostAbi::ScalarI64V1 => {
+                writeln!(
+                    c,
+                    "        int64_t arg = payload ? strtoll(payload, NULL, 10) : 0;\n\
+                     \x20       CtxI64_1 ctx = {{ (void*)&{}, arg, 0 }};\n\
+                     \x20       if (iris_call_trapped(tramp_i64_1, &ctx, err_buf, sizeof(err_buf)) != 0) {{ reply_err(err_buf, 1); return; }}\n\
+                     \x20       char buf[64]; snprintf(buf, sizeof(buf), \"%lld\", (long long)ctx.ret);\n\
+                     \x20       reply_ok_str(buf, strlen(buf));\n\
+                     \x20       return;",
+                    ep.symbol
+                )
+                .unwrap();
+            }
+            HostAbi::BytesV1 => {
+                writeln!(
+                    c,
+                    "        size_t nbytes = 0;\n\
+                     \x20       uint8_t* raw = hex_decode_bytes(payload ? payload : \"\", payload ? payload_len : 0, &nbytes);\n\
+                     \x20       if (!raw) {{ reply_err(\"invalid hex bytes payload\", 0); return; }}\n\
+                     \x20       IrisList* in_list = iris_list_new();\n\
+                     \x20       for (size_t i = 0; i < nbytes; i++) iris_list_push_i64(in_list, (int64_t)raw[i]);\n\
+                     \x20       free(raw);\n\
+                     \x20       iris_retain_kind(in_list, IRIS_RC_LIST);\n\
+                     \x20       CtxPtr1 ctx = {{ (void*)&{}, in_list, NULL }};\n\
+                     \x20       int trapped = iris_call_trapped(tramp_ptr1, &ctx, err_buf, sizeof(err_buf));\n\
+                     \x20       iris_release_kind(in_list, IRIS_RC_LIST);\n\
+                     \x20       if (trapped != 0) {{ reply_err(err_buf, 1); return; }}\n\
+                     \x20       IrisList* out_list = (IrisList*)ctx.ret;\n\
+                     \x20       int64_t olen = out_list ? iris_list_len(out_list) : 0;\n\
+                     \x20       WBuf hex = {{0}};\n\
+                     \x20       for (int64_t i = 0; i < olen; i++) {{\n\
+                     \x20           int64_t v = iris_list_get_i64(out_list, i);\n\
+                     \x20           if (v < 0 || v > 255) {{ free(hex.data); if (out_list) iris_release_kind(out_list, IRIS_RC_LIST); reply_err(\"bytes_v1 byte out of range\", 0); return; }}\n\
+                     \x20           uint8_t b = (uint8_t)v;\n\
+                     \x20           wbuf_hex(&hex, &b, 1);\n\
+                     \x20       }}\n\
+                     \x20       if (out_list) iris_release_kind(out_list, IRIS_RC_LIST);\n\
+                     \x20       reply_ok_str(hex.data ? hex.data : \"\", hex.len);\n\
+                     \x20       free(hex.data);\n\
+                     \x20       return;",
+                    ep.symbol
+                )
+                .unwrap();
+            }
+            HostAbi::BatchF64V1 => {
+                writeln!(
+                    c,
+                    "        size_t nbytes = 0;\n\
+                     \x20       uint8_t* raw = hex_decode_bytes(payload ? payload : \"\", payload ? payload_len : 0, &nbytes);\n\
+                     \x20       if (!raw || (nbytes % 8) != 0) {{ free(raw); reply_err(\"invalid f64 batch payload\", 0); return; }}\n\
+                     \x20       IrisList* in_list = iris_list_new();\n\
+                     \x20       for (size_t i = 0; i + 8 <= nbytes; i += 8) {{\n\
+                     \x20           double v = 0.0; memcpy(&v, raw + i, 8);\n\
+                     \x20           iris_list_push_f64(in_list, v);\n\
+                     \x20       }}\n\
+                     \x20       free(raw);\n\
+                     \x20       iris_retain_kind(in_list, IRIS_RC_LIST);\n\
+                     \x20       CtxPtr1 ctx = {{ (void*)&{}, in_list, NULL }};\n\
+                     \x20       int trapped = iris_call_trapped(tramp_ptr1, &ctx, err_buf, sizeof(err_buf));\n\
+                     \x20       iris_release_kind(in_list, IRIS_RC_LIST);\n\
+                     \x20       if (trapped != 0) {{ reply_err(err_buf, 1); return; }}\n\
+                     \x20       IrisList* out_list = (IrisList*)ctx.ret;\n\
+                     \x20       int64_t olen = out_list ? iris_list_len(out_list) : 0;\n\
+                     \x20       WBuf hex = {{0}};\n\
+                     \x20       for (int64_t i = 0; i < olen; i++) {{\n\
+                     \x20           double v = iris_list_get_f64(out_list, i);\n\
+                     \x20           uint8_t le[8]; memcpy(le, &v, 8);\n\
+                     \x20           wbuf_hex(&hex, le, 8);\n\
+                     \x20       }}\n\
+                     \x20       if (out_list) iris_release_kind(out_list, IRIS_RC_LIST);\n\
+                     \x20       reply_ok_str(hex.data ? hex.data : \"\", hex.len);\n\
+                     \x20       free(hex.data);\n\
+                     \x20       return;",
+                    ep.symbol
+                )
+                .unwrap();
+            }
+        }
+        c.push_str("    }\n");
+    }
+    c.push_str("    reply_err(\"unknown gateway\", 0);\n}\n\n");
+
+    // Contract snapshot / import
+    c.push_str("static void handle_snapshot_contract(void) {\n");
+    if let Some(state) = &manifest.state {
+        writeln!(
+            c,
+            "    char err_buf[512]; err_buf[0] = '\\0';\n\
+             \x20   CtxStr0 ctx = {{ (void*)&{}, NULL }};\n\
+             \x20   if (iris_call_trapped(tramp_str0, &ctx, err_buf, sizeof(err_buf)) != 0) {{ reply_err(err_buf, 1); return; }}\n\
+             \x20   const char* out = ctx.ret ? ctx.ret : \"\";\n\
+             \x20   reply_ok_str(out, strlen(out));",
+            state.snapshot_symbol
+        )
+        .unwrap();
+    } else {
+        c.push_str("    reply_err(\"no state contract\", 0);\n");
+    }
+    c.push_str("}\n\nstatic void handle_import_contract(const char* payload) {\n");
+    if let Some(state) = &manifest.state {
+        writeln!(
+            c,
+            "    char err_buf[512]; err_buf[0] = '\\0';\n\
+             \x20   CtxStrI64 ctx = {{ (void*)&{}, payload ? payload : \"\", -1 }};\n\
+             \x20   if (iris_call_trapped(tramp_str_i64, &ctx, err_buf, sizeof(err_buf)) != 0) {{ reply_err(err_buf, 1); return; }}\n\
+             \x20   if (ctx.ret != 0) {{ reply_err(\"state import rejected\", 0); return; }}\n\
+             \x20   reply_ok_str(\"0\", 1);",
+            state.import_symbol
+        )
+        .unwrap();
+    } else {
+        c.push_str("    (void)payload;\n    reply_err(\"no state contract\", 0);\n");
+    }
+    c.push_str("}\n\n");
+
+    // get_var / set_var for top-level state_vars
+    c.push_str("static void handle_get_var(const char* name) {\n");
+    for (name, ty) in module.state_vars() {
+        let cname = format!("__iris_state_{name}");
+        writeln!(c, "    if (strcmp(name, \"{name}\") == 0) {{").unwrap();
+        match ty {
+            IrType::Scalar(DType::I64) => writeln!(
+                c,
+                "        char buf[64]; snprintf(buf, sizeof(buf), \"%lld\", (long long){cname}); reply_ok_str(buf, strlen(buf)); return;"
+            )
+            .unwrap(),
+            IrType::Scalar(DType::F64) => writeln!(
+                c,
+                "        uint8_t le[8]; memcpy(le, &{cname}, 8); WBuf hex = {{0}}; wbuf_hex(&hex, le, 8); reply_ok_str(hex.data ? hex.data : \"\", hex.len); free(hex.data); return;"
+            )
+            .unwrap(),
+            IrType::Scalar(DType::Bool) => writeln!(
+                c,
+                "        reply_ok_str(({cname} & 1) ? \"1\" : \"0\", 1); return;"
+            )
+            .unwrap(),
+            IrType::Str => writeln!(
+                c,
+                "        const char* s = {cname} ? {cname} : \"\"; WBuf hex = {{0}}; wbuf_hex(&hex, (const uint8_t*)s, strlen(s)); reply_ok_str(hex.data ? hex.data : \"\", hex.len); free(hex.data); return;"
+            )
+            .unwrap(),
+            IrType::List(elem) => match elem.as_ref() {
+                IrType::Scalar(DType::I64) => writeln!(
+                    c,
+                    "        IrisList* lst = (IrisList*){cname}; int64_t n = lst ? iris_list_len(lst) : 0; WBuf b = {{0}};\n\
+                     \x20       for (int64_t i = 0; i < n; i++) {{ if (i) wbuf_cstr(&b, \",\"); char tmp[64]; snprintf(tmp, sizeof(tmp), \"%lld\", (long long)iris_list_get_i64(lst, i)); wbuf_cstr(&b, tmp); }}\n\
+                     \x20       reply_ok_str(b.data ? b.data : \"\", b.len); free(b.data); return;"
+                )
+                .unwrap(),
+                IrType::Scalar(DType::F64) => writeln!(
+                    c,
+                    "        IrisList* lst = (IrisList*){cname}; int64_t n = lst ? iris_list_len(lst) : 0; WBuf hex = {{0}};\n\
+                     \x20       for (int64_t i = 0; i < n; i++) {{ double v = iris_list_get_f64(lst, i); uint8_t le[8]; memcpy(le, &v, 8); wbuf_hex(&hex, le, 8); }}\n\
+                     \x20       reply_ok_str(hex.data ? hex.data : \"\", hex.len); free(hex.data); return;"
+                )
+                .unwrap(),
+                IrType::Scalar(DType::Bool) => writeln!(
+                    c,
+                    "        IrisList* lst = (IrisList*){cname}; int64_t n = lst ? iris_list_len(lst) : 0; WBuf b = {{0}};\n\
+                     \x20       for (int64_t i = 0; i < n; i++) {{ wbuf_cstr(&b, iris_list_get_i64(lst, i) ? \"1\" : \"0\"); }}\n\
+                     \x20       reply_ok_str(b.data ? b.data : \"\", b.len); free(b.data); return;"
+                )
+                .unwrap(),
+                IrType::Str => writeln!(
+                    c,
+                    "        IrisList* lst = (IrisList*){cname}; int64_t n = lst ? iris_list_len(lst) : 0; WBuf b = {{0}};\n\
+                     \x20       for (int64_t i = 0; i < n; i++) {{ if (i) wbuf_cstr(&b, \",\"); IrisVal* box = iris_list_get(lst, i); char* s = iris_unbox_str(box); if (!s) s = \"\"; wbuf_hex(&b, (const uint8_t*)s, strlen(s)); }}\n\
+                     \x20       reply_ok_str(b.data ? b.data : \"\", b.len); free(b.data); return;"
+                )
+                .unwrap(),
+                _ => writeln!(c, "        reply_err(\"unsupported state list element\", 0); return;").unwrap(),
+            },
+            _ => writeln!(c, "        reply_err(\"unsupported state var type\", 0); return;").unwrap(),
+        }
+        c.push_str("    }\n");
+    }
+    c.push_str("    reply_err(\"unknown state var\", 0);\n}\n\nstatic void handle_set_var(const char* name, const char* payload, size_t payload_len) {\n");
+    for (name, ty) in module.state_vars() {
+        let cname = format!("__iris_state_{name}");
+        writeln!(c, "    if (strcmp(name, \"{name}\") == 0) {{").unwrap();
+        match ty {
+            IrType::Scalar(DType::I64) => writeln!(
+                c,
+                "        {cname} = payload ? strtoll(payload, NULL, 10) : 0; reply_ok_str(\"1\", 1); return;"
+            )
+            .unwrap(),
+            IrType::Scalar(DType::F64) => writeln!(
+                c,
+                "        size_t nb = 0; uint8_t* raw = hex_decode_bytes(payload ? payload : \"\", payload ? payload_len : 0, &nb);\n\
+                 \x20       if (!raw || nb != 8) {{ free(raw); reply_err(\"invalid f64 state\", 0); return; }}\n\
+                 \x20       memcpy(&{cname}, raw, 8); free(raw); reply_ok_str(\"1\", 1); return;"
+            )
+            .unwrap(),
+            IrType::Scalar(DType::Bool) => writeln!(
+                c,
+                "        {cname} = (payload && payload[0] == '1') ? 1 : 0; reply_ok_str(\"1\", 1); return;"
+            )
+            .unwrap(),
+            IrType::Str => writeln!(
+                c,
+                "        size_t nb = 0; uint8_t* raw = hex_decode_bytes(payload ? payload : \"\", payload ? payload_len : 0, &nb);\n\
+                 \x20       if (!raw) {{ reply_err(\"invalid str state\", 0); return; }}\n\
+                 \x20       IrisVal* boxed = iris_box_str((const char*)raw); free(raw);\n\
+                 \x20       char* copy = iris_unbox_str(boxed);\n\
+                 \x20       iris_retain_kind(copy, IRIS_RC_STR); iris_drop_box(boxed);\n\
+                 \x20       char* old = {cname}; {cname} = copy; if (old) iris_release_kind(old, IRIS_RC_STR);\n\
+                 \x20       reply_ok_str(\"1\", 1); return;"
+            )
+            .unwrap(),
+            IrType::List(elem) => match elem.as_ref() {
+                IrType::Scalar(DType::I64) => writeln!(
+                    c,
+                    "        IrisList* lst = iris_list_new();\n\
+                     \x20       if (payload && payload[0]) {{\n\
+                     \x20           const char* p = payload;\n\
+                     \x20           while (*p) {{ char* end = NULL; int64_t v = strtoll(p, &end, 10); iris_list_push_i64(lst, v); if (!end || *end != ',') break; p = end + 1; }}\n\
+                     \x20       }}\n\
+                     \x20       iris_retain_kind(lst, IRIS_RC_LIST); void* old = {cname}; {cname} = lst; if (old) iris_release_kind(old, IRIS_RC_LIST);\n\
+                     \x20       reply_ok_str(\"1\", 1); return;"
+                )
+                .unwrap(),
+                IrType::Scalar(DType::F64) => writeln!(
+                    c,
+                    "        size_t nb = 0; uint8_t* raw = hex_decode_bytes(payload ? payload : \"\", payload ? payload_len : 0, &nb);\n\
+                     \x20       if (!raw || (nb % 8) != 0) {{ free(raw); reply_err(\"invalid list<f64>\", 0); return; }}\n\
+                     \x20       IrisList* lst = iris_list_new();\n\
+                     \x20       for (size_t i = 0; i + 8 <= nb; i += 8) {{ double v = 0; memcpy(&v, raw + i, 8); iris_list_push_f64(lst, v); }}\n\
+                     \x20       free(raw); iris_retain_kind(lst, IRIS_RC_LIST); void* old = {cname}; {cname} = lst; if (old) iris_release_kind(old, IRIS_RC_LIST);\n\
+                     \x20       reply_ok_str(\"1\", 1); return;"
+                )
+                .unwrap(),
+                IrType::Scalar(DType::Bool) => writeln!(
+                    c,
+                    "        IrisList* lst = iris_list_new();\n\
+                     \x20       if (payload) {{ for (size_t i = 0; i < payload_len; i++) iris_list_push_i64(lst, payload[i] == '1' ? 1 : 0); }}\n\
+                     \x20       iris_retain_kind(lst, IRIS_RC_LIST); void* old = {cname}; {cname} = lst; if (old) iris_release_kind(old, IRIS_RC_LIST);\n\
+                     \x20       reply_ok_str(\"1\", 1); return;"
+                )
+                .unwrap(),
+                IrType::Str => writeln!(
+                    c,
+                    "        IrisList* lst = iris_list_new();\n\
+                     \x20       if (payload && payload_len > 0) {{\n\
+                     \x20           const char* seg = payload;\n\
+                     \x20           while (1) {{\n\
+                     \x20               const char* comma = strchr(seg, ',');\n\
+                     \x20               size_t slen = comma ? (size_t)(comma - seg) : strlen(seg);\n\
+                     \x20               size_t nb = 0; uint8_t* raw = hex_decode_bytes(seg, slen, &nb);\n\
+                     \x20               if (!raw) {{ iris_release_kind(lst, IRIS_RC_LIST); reply_err(\"invalid list<str>\", 0); return; }}\n\
+                     \x20               IrisVal* box = iris_box_str((const char*)raw); free(raw);\n\
+                     \x20               iris_list_push(lst, box); iris_drop_box(box);\n\
+                     \x20               if (!comma) break; seg = comma + 1;\n\
+                     \x20           }}\n\
+                     \x20       }}\n\
+                     \x20       iris_retain_kind(lst, IRIS_RC_LIST); void* old = {cname}; {cname} = lst; if (old) iris_release_kind(old, IRIS_RC_LIST);\n\
+                     \x20       reply_ok_str(\"1\", 1); return;"
+                )
+                .unwrap(),
+                _ => writeln!(c, "        reply_err(\"unsupported state list element\", 0); return;").unwrap(),
+            },
+            _ => writeln!(c, "        reply_err(\"unsupported state var type\", 0); return;").unwrap(),
+        }
+        c.push_str("    }\n");
+    }
+    c.push_str(
+        r#"    (void)payload; (void)payload_len;
+    reply_err("unknown state var", 0);
+}
+
+int iris_worker_loop(void) {
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    for (;;) {
+        uint8_t hdr[4];
+        if (!read_exact(stdin, hdr, 4)) break;
+        uint32_t len = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16) | ((uint32_t)hdr[2] << 8) | (uint32_t)hdr[3];
+        if (len == 0 || len > LIVE_MAX_FRAME) {
+            reply_err("invalid request frame length", 0);
+            break;
+        }
+        char* req = (char*)malloc((size_t)len + 1);
+        if (!req || !read_exact(stdin, (uint8_t*)req, (size_t)len)) {
+            free(req);
+            break;
+        }
+        req[len] = '\0';
+
+        char* op = json_get_field_str(req, "op", NULL);
+        if (!op) {
+            free(req);
+            reply_err("missing op", 0);
+            continue;
+        }
+        if (strcmp(op, "shutdown") == 0) {
+            free(op);
+            free(req);
+            reply_ok_str("bye", 3);
+            break;
+        }
+        if (strcmp(op, "snapshot_state") == 0) {
+            free(op);
+            free(req);
+            handle_snapshot_contract();
+            continue;
+        }
+        if (strcmp(op, "import_state") == 0) {
+            char* payload = json_get_field_str(req, "payload", NULL);
+            free(op);
+            free(req);
+            handle_import_contract(payload);
+            free(payload);
+            continue;
+        }
+        if (strcmp(op, "get_var") == 0) {
+            char* name = json_get_field_str(req, "gateway", NULL);
+            free(op);
+            free(req);
+            handle_get_var(name ? name : "");
+            free(name);
+            continue;
+        }
+        if (strcmp(op, "set_var") == 0) {
+            size_t plen = 0;
+            char* name = json_get_field_str(req, "gateway", NULL);
+            char* payload = json_get_field_str(req, "payload", &plen);
+            free(op);
+            free(req);
+            handle_set_var(name ? name : "", payload, plen);
+            free(name);
+            free(payload);
+            continue;
+        }
+        if (strcmp(op, "call") == 0) {
+            size_t plen = 0;
+            char* gateway = json_get_field_str(req, "gateway", NULL);
+            char* payload = json_get_field_str(req, "payload", &plen);
+            free(op);
+            free(req);
+            handle_call(gateway ? gateway : "", payload, plen);
+            free(gateway);
+            free(payload);
+            continue;
+        }
+        free(op);
+        free(req);
+        reply_err("unknown op", 0);
+    }
+    return 0;
+}
+"#,
+    );
+
+    Ok(c)
+}
+
 /// Like `build_binary` but uses the eval wrapper: the entry function's return
 /// value is printed to stdout instead of being used as the process exit code.
 /// Used by `EmitKind::Eval` so that tests get the same output as the interpreter.
@@ -247,7 +1039,12 @@ pub fn build_binary_for_eval_with_target(
             link_libs,
         )
     } else {
-        build_binary_impl(emit_llvm_ir_for_eval(module)?, output_path, None, link_libs)
+        let opts = NativeBuildOptions {
+            code: ProgramCode::InParts,
+            ..Default::default()
+        };
+        let llvm_ir = emit_llvm_ir_for_eval(module)?;
+        build_binary_impl_with_options(llvm_ir, output_path, None, link_libs, false, false, &opts)
     }
 }
 
@@ -265,6 +1062,30 @@ pub fn execute_binary_for_eval_with_target(
     target: Option<&str>,
 ) -> Result<String, CodegenError> {
     let output = run_binary_for_eval_entry_capture(module, None, target)?;
+    eval_output(module, output)
+}
+
+/// A program built for evaluation, to run any number of times. The file goes
+/// when this does.
+pub(crate) struct EvalProgram(TempExeGuard);
+
+impl EvalProgram {
+    pub(crate) fn build(module: &IrModule) -> Result<Self, CodegenError> {
+        let binary = build_binary_for_eval_with_target(module, &temp_eval_binary_path(), None)?;
+        Ok(EvalProgram(TempExeGuard(runnable_path(&binary))))
+    }
+
+    /// Runs it, and gives the time from its start to its end.
+    pub(crate) fn run(&self, module: &IrModule) -> Result<std::time::Duration, CodegenError> {
+        let started = std::time::Instant::now();
+        let output = run_eval_binary(&self.0 .0)?;
+        let time = started.elapsed();
+        eval_output(module, output).map(|_| time)
+    }
+}
+
+/// What the program printed, or the error it ended with.
+fn eval_output(module: &IrModule, output: std::process::Output) -> Result<String, CodegenError> {
     // Undo the Windows CRT's text-mode translation so eval output matches the
     // interpreter: a program's `\n` reaches us as `\r\n`, and genuine `\r\n`
     // data reaches us as `\r\r\n`, which this collapses back correctly.
@@ -298,7 +1119,17 @@ pub fn execute_binary_for_eval_with_target(
             }
             text => format!("{text} ({})", describe_exit(&output.status)),
         };
-        return Err(CodegenError::NativeRun { detail, stdout });
+        // 101 is a runtime error's, and a crash has a code beyond a byte.
+        let code = output
+            .status
+            .code()
+            .filter(|c| (1..=255).contains(c) && *c != 101);
+        let wrote = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
+        return Err(CodegenError::NativeRun {
+            detail,
+            stdout,
+            chosen: code.map(|code| (code, wrote)),
+        });
     }
     Ok(stdout)
 }
@@ -350,24 +1181,27 @@ pub fn split_runtime_report(text: &str) -> Option<(&str, RuntimeReport)> {
         .map(|(i, _)| i)
         .filter(|&i| i == 0 || text[..i].ends_with('\n'))
         .last()?;
-    let mut lines = text[start..].lines();
-    let (code, message) = lines.next()?.strip_prefix("error[")?.split_once("]: ")?;
+    let (code, rest) = text[start..].strip_prefix("error[")?.split_once("]: ")?;
     let parse_location = |loc: &str| -> Option<(String, u32, u32)> {
         let mut parts = loc.trim_end().rsplitn(3, ':');
         let col = parts.next()?.parse().ok()?;
         let line = parts.next()?.parse().ok()?;
         Some((parts.next()?.to_string(), line, col))
     };
-    // An assert's message carries its own position (`... at file:4:5`).
-    let position = lines
-        .next()
-        .and_then(|l| l.trim_start().strip_prefix("--> "))
-        .and_then(parse_location)
-        .or_else(|| {
-            message
-                .rsplit_once(" at ")
-                .and_then(|(_, loc)| parse_location(loc))
-        });
+    // The message ends where the position starts: it can have several lines.
+    let located = rest.match_indices('\n').find_map(|(end, _)| {
+        let line = rest[end + 1..].lines().next()?;
+        let position = parse_location(line.trim_start().strip_prefix("--> ")?)?;
+        Some((&rest[..end], position))
+    });
+    let (message, position) = match located {
+        Some((message, position)) => (message, Some(position)),
+        // An assert's message carries its own position (`... at file:4:5`).
+        None => {
+            let own = rest.trim_end().rsplit_once(" at ");
+            (rest, own.and_then(|(_, loc)| parse_location(loc)))
+        }
+    };
     let report = RuntimeReport {
         code: crate::error::runtime_code(code),
         message: message.trim_end().to_string(),
@@ -400,9 +1234,13 @@ pub(crate) fn run_binary_for_eval_entry_capture(
     } else {
         build_binary_for_eval_with_target(module, &temp_eval_binary_path(), target)?
     };
-    let run_path = std::fs::canonicalize(&bin_path).unwrap_or(bin_path.clone());
-    // Removed on every exit path, including the timeout below.
-    let _exe_guard = TempExeGuard(run_path.clone());
+    // Removed on every exit path, including a timeout.
+    let program = TempExeGuard(runnable_path(&bin_path));
+    run_eval_binary(&program.0)
+}
+
+/// Runs a program built for evaluation.
+fn run_eval_binary(run_path: &Path) -> Result<std::process::Output, CodegenError> {
     // Run the native binary with a timeout. Programs that use spawn/TCP may hang
     // indefinitely in the native runtime, so we fall back to the interpreter.
     //
@@ -410,14 +1248,18 @@ pub(crate) fn run_binary_for_eval_entry_capture(
     // loaded machine a correct program can exceed a fixed budget and be reported
     // as a failure, which is a false negative rather than a real defect.
     let timeout_secs = native_timeout_secs();
-    let output = run_with_timeout(&run_path, std::time::Duration::from_secs(timeout_secs))
-        .map_err(|_| CodegenError::NativeRun {
-            detail: format!(
-                "no result after {}s; raise IRIS_NATIVE_TIMEOUT if it needs longer",
-                timeout_secs
-            ),
+    let output = run_with_timeout(run_path, std::time::Duration::from_secs(timeout_secs)).map_err(
+        |failure| CodegenError::NativeRun {
+            detail: match failure {
+                RunFailure::TooLong => format!(
+                    "no result after {timeout_secs}s; raise IRIS_NATIVE_TIMEOUT if it needs longer"
+                ),
+                RunFailure::System(e) => format!("the program could not be started: {e}"),
+            },
             stdout: String::new(),
-        })?;
+            chosen: None,
+        },
+    )?;
     Ok(output)
 }
 
@@ -450,10 +1292,10 @@ fn prebuilt_object_dir(pre: &'static PrebuiltRuntime) -> Option<PathBuf> {
     std::fs::create_dir_all(&dir).ok()?;
     for (name, bytes) in pre.objects {
         let path = dir.join(name);
-        let current = std::fs::metadata(&path)
-            .map(|m| m.len() == bytes.len() as u64)
-            .unwrap_or(false);
-        if current {
+        // Of the right size is not enough: one written just before the
+        // computer went down holds zeros.
+        let current = || std::fs::read(&path).is_ok_and(|there| there == *bytes);
+        if current() {
             continue;
         }
         // Written beside, then renamed, so a concurrent build never links a
@@ -471,10 +1313,7 @@ fn prebuilt_object_dir(pre: &'static PrebuiltRuntime) -> Option<PathBuf> {
         std::fs::write(&pending, bytes).ok()?;
         if std::fs::rename(&pending, &path).is_err() {
             let _ = std::fs::remove_file(&pending);
-            let done = std::fs::metadata(&path)
-                .map(|m| m.len() == bytes.len() as u64)
-                .unwrap_or(false);
-            if !done {
+            if !current() {
                 return None;
             }
         }
@@ -553,7 +1392,7 @@ pub fn toolchain_report() -> ToolchainReport {
         sysroot_include: msys2_ucrt64_include(),
         sysroot_lib: msys2_ucrt64_lib(),
         sysroot_gcc: msys2_gcc_lib(),
-        ui_host: crate::codegen::app_bundle::find_installed_ui_host(),
+        ui_host: crate::codegen::helpers::UI.installed(),
     }
 }
 
@@ -561,6 +1400,13 @@ pub fn toolchain_report() -> ToolchainReport {
 /// which linker). Off by default, so `iris run` prints only the program.
 pub fn verbose() -> bool {
     std::env::var_os("IRIS_VERBOSE").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// With `IRIS_VERBOSE=1`, prints how long a step of the build took.
+pub(crate) fn report_step(step: &str, started: std::time::Instant) {
+    if verbose() {
+        eprintln!("iris: {step} in {} ms", started.elapsed().as_millis());
+    }
 }
 
 /// `text` without ANSI colour sequences, for embedding in a diagnostic.
@@ -633,11 +1479,28 @@ pub fn force_interpreter() -> bool {
     )
 }
 
+/// Why a built program gave no result.
+enum RunFailure {
+    TooLong,
+    /// The system did not start it, or lost track of it.
+    System(std::io::Error),
+}
+
+/// Tells a program that this compiler starts where the libraries that come
+/// with the compiler are: `iris_net_tls`, `iris_evolve_host`, `iris_ui_host`.
+pub fn share_helper_folder(program: &mut std::process::Command) {
+    let compiler = std::env::current_exe().ok();
+    let folder = compiler.as_deref().and_then(Path::parent);
+    if let (None, Some(folder)) = (std::env::var_os("IRIS_HOST_DIR"), folder) {
+        program.env("IRIS_HOST_DIR", folder);
+    }
+}
+
 /// Run a child process and wait for it to finish, with a timeout.
 fn run_with_timeout(
     bin: &std::path::Path,
     timeout: std::time::Duration,
-) -> Result<std::process::Output, ()> {
+) -> Result<std::process::Output, RunFailure> {
     let program_args = crate::program_args().unwrap_or_default();
     let mut cmd = std::process::Command::new(bin);
     cmd.args(program_args.iter().skip(1))
@@ -645,12 +1508,13 @@ fn run_with_timeout(
         .env_remove("IRIS_ERROR_FILE")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    share_helper_folder(&mut cmd);
     let policy = crate::security::get_security_policy();
     if !policy.is_default_permissive() {
         cmd.env("IRIS_SANDBOX", "1")
             .env("IRIS_SECURITY_POLICY", policy.to_runtime_spec());
     }
-    let mut child = cmd.spawn().map_err(|_| ())?;
+    let mut child = cmd.spawn().map_err(RunFailure::System)?;
     // Drain both pipes while waiting: a program that prints more than a pipe
     // holds would otherwise block on write until the timeout, and `--emit eval`
     // would then fall back to the interpreter.
@@ -675,7 +1539,7 @@ fn run_with_timeout(
             .take()
             .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
     );
-    let deadline = std::time::Instant::now() + timeout;
+    let started = std::time::Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -686,17 +1550,23 @@ fn run_with_timeout(
                 });
             }
             Ok(None) => {
-                if std::time::Instant::now() >= deadline {
+                let waited = started.elapsed();
+                if waited >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(());
+                    return Err(RunFailure::TooLong);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                // Look again after a twentieth of the time so far: soon for a
+                // short program, seldom for a long one.
+                std::thread::sleep((waited / 20).clamp(
+                    std::time::Duration::from_millis(1),
+                    std::time::Duration::from_millis(50),
+                ));
             }
-            Err(_) => {
+            Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(());
+                return Err(RunFailure::System(e));
             }
         }
     }
@@ -720,18 +1590,56 @@ pub(crate) fn run_native_test_capture(
         target,
         link_libs,
     )?;
-    let run_path = std::fs::canonicalize(&bin_path).unwrap_or(bin_path.clone());
+    let run_path = runnable_path(&bin_path);
     let _exe_guard = TempExeGuard(run_path.clone());
     let timeout_secs = native_timeout_secs();
     let output = run_with_timeout(&run_path, std::time::Duration::from_secs(timeout_secs)).map_err(
-        |_| CodegenError::Unsupported {
+        |failure| CodegenError::Unsupported {
             backend: "native-test".into(),
-            detail: format!(
-                "native test timed out after {timeout_secs}s; raise IRIS_NATIVE_TIMEOUT to allow a longer test"
-            ),
+            detail: match failure {
+                RunFailure::TooLong => format!(
+                    "native test timed out after {timeout_secs}s; raise IRIS_NATIVE_TIMEOUT to allow a longer test"
+                ),
+                RunFailure::System(e) => format!("the test could not be started: {e}"),
+            },
         },
     )?;
     Ok(output)
+}
+
+/// The absolute path to start a built program from. `canonicalize` gives a
+/// Windows verbatim path (`\\?\C:\...`), which the program then sees as
+/// `args()[0]`: a folder made from it (`//?/C:/...` once its separators are
+/// turned around) is a device-namespace path the runtime sandbox refuses, so
+/// a program reading a file beside its own executable failed natively only
+/// (known-issues #171). The prefix is dropped where the path has an ordinary
+/// form (`C:\...`, or `\\server\share\...` for `\\?\UNC\...`).
+///
+/// The program is about to be started for a source file: it is told which
+/// (`IRIS_PROGRAM_PATH`), so its `args()[0]` is that file and not the
+/// temporary executable, the same as interpreted (#171).
+pub fn runnable_path(path: &Path) -> PathBuf {
+    if let Some(program) = crate::program_args().and_then(|a| a.into_iter().next()) {
+        std::env::set_var("IRIS_PROGRAM_PATH", program);
+    }
+    let full = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_verbatim_prefix(full)
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            return PathBuf::from(rest);
+        }
+    }
+    path
 }
 
 fn temp_eval_binary_path() -> PathBuf {
@@ -903,6 +1811,25 @@ fn build_binary_impl_with_options(
         _ => llvm_ir,
     };
 
+    // Another function than `main` could be called by what is linked in.
+    let code = match opts.code {
+        _ if debug || sanitize.is_some() || !opts.extra_objects.is_empty() => ProgramCode::All,
+        code => code,
+    };
+    let part_lines = match code {
+        ProgramCode::InParts => part_lines(),
+        _ => usize::MAX,
+    };
+    let mut parts = match code {
+        ProgramCode::All => None,
+        _ => crate::codegen::parts::split(&llvm_ir, part_lines),
+    };
+    let llvm_ir = match &mut parts {
+        Some(parts) if parts.len() == 1 => parts.remove(0),
+        _ => llvm_ir,
+    };
+    let parts = parts.filter(|parts| !parts.is_empty());
+
     // 3. Write LLVM IR.
     let ll_path = tmp_dir.join("module.ll");
     std::fs::write(&ll_path, &llvm_ir).map_err(|e| CodegenError::Unsupported {
@@ -945,11 +1872,31 @@ fn build_binary_impl_with_options(
     // the shims: they are included by onnx_shim.c / tf_shim.c and resolved via
     // the `-I <tmp_dir>` already passed to every compile step below.
     let ml_dynload_h_path = tmp_dir.join("iris_ml_dynload.h");
+    let ext_rt_h_path = tmp_dir.join("iris_ext_runtime.h");
+    let crypto_h_path = tmp_dir.join("iris_crypto_ed25519.h");
     let ort_api_h_path = tmp_dir.join("onnxruntime_c_api.h");
     write_source(write_sources, &ml_dynload_h_path, ML_DYNLOAD_H_SRC).map_err(|e| {
         CodegenError::Unsupported {
             backend: "binary".into(),
             detail: format!("failed to write ML dynamic-loader header: {}", e),
+        }
+    })?;
+    write_source(write_sources, &ext_rt_h_path, EXT_RUNTIME_H_SRC).map_err(|e| {
+        CodegenError::Unsupported {
+            backend: "binary".into(),
+            detail: format!("failed to write extended runtime header: {}", e),
+        }
+    })?;
+    write_source(write_sources, &crypto_h_path, CRYPTO_ED25519_H_SRC).map_err(|e| {
+        CodegenError::Unsupported {
+            backend: "binary".into(),
+            detail: format!("failed to write crypto runtime header: {}", e),
+        }
+    })?;
+    write_source(write_sources, &tmp_dir.join("iris_case.inc"), CASE_INC_SRC).map_err(|e| {
+        CodegenError::Unsupported {
+            backend: "binary".into(),
+            detail: format!("failed to write the letter case table: {}", e),
         }
     })?;
     write_source(write_sources, &ort_api_h_path, ONNXRUNTIME_C_API_H_SRC).map_err(|e| {
@@ -1085,6 +2032,9 @@ fn build_binary_impl_with_options(
             path_str(&tmp_dir)?,
             "-Wno-pragma-pack",
         ]);
+        if !resolved_target.contains("msvc") {
+            cmd.args(["-ffunction-sections", "-fdata-sections"]);
+        }
         if let Some(ref s) = sanitize {
             cmd.arg(format!("-fsanitize={s}"));
             cmd.args(["-fno-omit-frame-pointer", "-g", "-DIRIS_SANITIZED"]);
@@ -1144,29 +2094,15 @@ fn build_binary_impl_with_options(
         let cached_rt = cache_dir.join(runtime_cache_object_name(&resolved_target));
         if sanitize.is_some() {
             compile_rt(&c_path, &rt_obj)?;
-        } else if cached_rt.is_file() {
-            std::fs::copy(&cached_rt, &rt_obj).map_err(|e| CodegenError::Unsupported {
-                backend: "binary".into(),
-                detail: format!("failed to copy cached iris_runtime.o: {}", e),
-            })?;
-        } else {
+        } else if !take_cached_object(Some(&cached_rt), &rt_obj) {
             compile_rt(&c_path, &rt_obj)?;
             // Populate the content-addressed cache atomically (best-effort).
             // An interrupted copy must not leave an object that a later
             // compiler invocation mistakes for valid.
-            if std::fs::create_dir_all(&cache_dir).is_ok() {
-                let pending = cache_dir.join(format!(
-                    ".iris_runtime_{}_{}.tmp",
-                    std::process::id(),
-                    now_nanos
-                ));
-                if std::fs::copy(&rt_obj, &pending).is_ok()
-                    && std::fs::rename(&pending, &cached_rt).is_err()
-                    && !cached_rt.is_file()
-                {
-                    let _ = std::fs::copy(&pending, &cached_rt);
-                }
-                let _ = std::fs::remove_file(pending);
+            if let (Ok(()), Ok(bytes)) =
+                (std::fs::create_dir_all(&cache_dir), std::fs::read(&rt_obj))
+            {
+                let _ = crate::run_cache::write_checked(&cached_rt, &bytes);
             }
         }
     }
@@ -1205,6 +2141,9 @@ fn build_binary_impl_with_options(
             path_str(&tmp_dir)?,
             "-Wno-pragma-pack",
         ]);
+        if !resolved_target.contains("msvc") {
+            shim_cmd.args(["-ffunction-sections", "-fdata-sections"]);
+        }
         if resolved_target.contains("windows") && !resolved_target.contains("msvc") {
             if let Some(ref inc) = msys2_inc {
                 shim_cmd.arg("-I").arg(inc);
@@ -1288,6 +2227,17 @@ fn build_binary_impl_with_options(
         Ok("2") => 2,
         _ => 3,
     };
+    let mut part_objs = Vec::new();
+    if let Some(parts) = &parts {
+        match compile_parts(parts, &tmp_dir, &resolved_target, opt_level) {
+            Ok(objs) => part_objs = objs,
+            Err(e) if verbose() => {
+                eprintln!("iris_codegen: compiling the program whole, not in parts ({e})");
+            }
+            Err(_) => {}
+        }
+    }
+    let in_parts = !part_objs.is_empty();
     let obj_cache_path = module_obj_cache_path(
         &llvm_ir,
         &resolved_target,
@@ -1295,13 +2245,16 @@ fn build_binary_impl_with_options(
         debug,
         sanitize.as_deref(),
     );
-    let obj_cache_hit = obj_cache_path.as_ref().is_some_and(|p| {
-        p.exists()
-            && std::fs::metadata(p).is_ok_and(|m| m.len() > 0)
-            && std::fs::copy(p, &mod_obj).is_ok()
-    });
-    if obj_cache_hit {
-        if verbose() {
+    if in_parts {
+        // The first one stands for the module below.
+        std::fs::rename(part_objs.remove(0), &mod_obj).map_err(|e| CodegenError::Unsupported {
+            backend: "binary".into(),
+            detail: format!("failed to move an object file: {e}"),
+        })?;
+    }
+    support_objs.append(&mut part_objs);
+    if in_parts || take_cached_object(obj_cache_path.as_deref(), &mod_obj) {
+        if verbose() && !in_parts {
             eprintln!("iris_codegen: reused cached module.o");
         }
     } else {
@@ -1407,12 +2360,7 @@ fn build_binary_impl_with_options(
                 }
             }
         }
-        if let Some(ref cache_p) = obj_cache_path {
-            if let Some(parent) = cache_p.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::copy(&mod_obj, cache_p);
-        }
+        keep_object(&mod_obj, obj_cache_path.as_deref());
     }
 
     // 6. Link module.o + iris_runtime.o → native binary.
@@ -1503,7 +2451,7 @@ fn build_binary_impl_with_options(
             configure_bundled_llvm_env(&mut link_cmd, &clang);
             link_cmd.args(&target_args);
             if cfg!(target_os = "macos") || resolved_target.contains("apple") {
-                link_cmd.args(["-O2", path_str(&mod_obj)?]);
+                link_cmd.args(["-O2", "-Wl,-dead_strip", path_str(&mod_obj)?]);
             } else {
                 let lld_flag = if !resolved_target.contains("msvc") {
                     crate::codegen::build::find_lld()
@@ -1513,7 +2461,11 @@ fn build_binary_impl_with_options(
                 } else {
                     "-fuse-ld=lld".to_owned()
                 };
-                link_cmd.args([lld_flag.as_str(), "-O2", path_str(&mod_obj)?]);
+                link_cmd.args([lld_flag.as_str(), "-O2"]);
+                if !resolved_target.contains("msvc") {
+                    link_cmd.arg("-Wl,--gc-sections");
+                }
+                link_cmd.arg(path_str(&mod_obj)?);
             }
             for obj in &support_objs {
                 link_cmd.arg(path_str(obj)?);
@@ -1538,10 +2490,12 @@ fn build_binary_impl_with_options(
                 link_cmd.arg(format!("-fsanitize={s}"));
             }
             if !resolved_target.contains("msvc") && !resolved_target.contains("apple") {
-                link_cmd.args(["-lm", "-lpthread"]);
-            }
-            if resolved_target.contains("windows") {
-                link_cmd.args(["-lws2_32", "-lwinhttp"]);
+                link_cmd.arg("-lm");
+                if direct_mingw {
+                    link_cmd.arg(format!("-l{}", mingw_pthread(msys2_lib.as_deref())));
+                } else {
+                    link_cmd.arg("-lpthread");
+                }
             }
             if resolved_target.contains("windows") && !resolved_target.contains("msvc") {
                 if let Some(ref lib) = msys2_lib {
@@ -1707,12 +2661,26 @@ impl Drop for TempExeGuard {
     }
 }
 
-/// The network calls a program built from `llvm_ir` can reach from `main`
-/// (or a global constructor): `(function, runtime call)` pairs. WASI
-/// preview 1 has no sockets, so on `wasm32-wasip1` these are build errors
-/// rather than calls that always fail. Code nothing reaches -- a standard
-/// library's unused HTTP helpers -- is not counted.
+/// The network calls that a program can reach. WASI preview 1 has no sockets,
+/// so on `wasm32-wasip1` these are build errors rather than calls that always
+/// fail.
 pub(crate) fn reachable_network_calls(llvm_ir: &str) -> Vec<(String, String)> {
+    reachable_calls(llvm_ir, |name| {
+        (name.starts_with("iris_tcp_") || name.starts_with("iris_udp_") || name.starts_with("iris_http_"))
+            // Report-only: no socket is touched (they answer "no TLS", 0).
+            && name != "iris_http_tls_available"
+            && name != "iris_http_last_status"
+    })
+}
+
+/// The calls of functions that `wanted` accepts, where a program built from
+/// `llvm_ir` can reach them from `main` (or a global constructor):
+/// `(function, called)` pairs. Code nothing reaches -- a standard library's
+/// unused HTTP helpers -- is not counted.
+pub(crate) fn reachable_calls(
+    llvm_ir: &str,
+    wanted: impl Fn(&str) -> bool,
+) -> Vec<(String, String)> {
     use std::collections::{HashMap, HashSet, VecDeque};
 
     /// Every `@name` an LLVM line refers to.
@@ -1746,13 +2714,6 @@ pub(crate) fn reachable_network_calls(llvm_ir: &str) -> Vec<(String, String)> {
         }
         out
     }
-
-    let is_network = |name: &str| {
-        (name.starts_with("iris_tcp_") || name.starts_with("iris_udp_") || name.starts_with("iris_http_"))
-            // Report-only: no socket is touched (they answer "no TLS", 0).
-            && name != "iris_http_tls_available"
-            && name != "iris_http_last_status"
-    };
 
     // Functions and globals, and what each refers to.
     let mut edges: HashMap<String, Vec<String>> = HashMap::new();
@@ -1792,7 +2753,7 @@ pub(crate) fn reachable_network_calls(llvm_ir: &str) -> Vec<(String, String)> {
             continue;
         }
         for callee in edges.get(&name).into_iter().flatten() {
-            if is_network(callee) {
+            if wanted(callee) {
                 let pair = (name.clone(), callee.clone());
                 if !found.contains(&pair) {
                     found.push(pair);
@@ -1882,10 +2843,28 @@ fn build_wasm_binary_impl(
 
     // Write embedded runtime sources
     let h_path = tmp_dir.join("iris_runtime.h");
+    let ext_h_path = tmp_dir.join("iris_ext_runtime.h");
+    let crypto_h_path = tmp_dir.join("iris_crypto_ed25519.h");
     let c_path = tmp_dir.join("iris_runtime.c");
     std::fs::write(&h_path, RUNTIME_H_SRC).map_err(|e| CodegenError::Unsupported {
         backend: "wasm".into(),
         detail: format!("failed to write runtime header: {}", e),
+    })?;
+    std::fs::write(&ext_h_path, EXT_RUNTIME_H_SRC).map_err(|e| CodegenError::Unsupported {
+        backend: "wasm".into(),
+        detail: format!("failed to write extended runtime header: {}", e),
+    })?;
+    std::fs::write(&crypto_h_path, CRYPTO_ED25519_H_SRC).map_err(|e| {
+        CodegenError::Unsupported {
+            backend: "wasm".into(),
+            detail: format!("failed to write crypto runtime header: {}", e),
+        }
+    })?;
+    std::fs::write(tmp_dir.join("iris_case.inc"), CASE_INC_SRC).map_err(|e| {
+        CodegenError::Unsupported {
+            backend: "wasm".into(),
+            detail: format!("failed to write the letter case table: {}", e),
+        }
     })?;
     std::fs::write(&c_path, RUNTIME_C_SRC).map_err(|e| CodegenError::Unsupported {
         backend: "wasm".into(),
@@ -2390,7 +3369,13 @@ pub(crate) fn find_lld() -> Option<String> {
             return Some(p.clone());
         }
     }
-    None
+    // A standalone LLVM install can be available only through PATH.
+    // Ignore empty and relative entries when looking for a build tool.
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(exe_name))
+        .find(|path| path.is_file())
+        .map(|path| path.to_string_lossy().into_owned())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2459,7 +3444,7 @@ fn link_with_lld(
     if target_triple.contains("windows") && !target_triple.contains("msvc") {
         // MinGW uses GNU-driver syntax. Startup and termination objects are
         // order-sensitive: crt2/crtbegin precede user objects and crtend is last.
-        cmd.args(["-m", "i386pep", "-Bdynamic"]);
+        cmd.args(["-m", "i386pep", "-Bdynamic", "--gc-sections"]);
         if opts.gui_subsystem {
             cmd.args(["--subsystem", "windows", "-e", "mainCRTStartup"]);
         }
@@ -2565,6 +3550,9 @@ fn link_with_lld(
             cmd.args(["-rpath", rpath]);
         }
         // Linux/macOS: standard system libraries
+        if !target_triple.contains("apple") {
+            cmd.arg("--gc-sections");
+        }
         cmd.arg("-lm");
         cmd.arg("-lpthread");
         append_optional_lld_libraries(&mut cmd, openblas_dir, use_blas, link_libs);
@@ -2635,31 +3623,29 @@ fn append_optional_lld_libraries(
     }
 }
 
+// Both the Clang driver and direct LLD must prefer the archive. An
+// AppContainer cannot load a DLL from the host's MSYS2 installation.
+fn mingw_pthread(lib: Option<&str>) -> &'static str {
+    if lib.is_some_and(|path| Path::new(path).join("libwinpthread.a").is_file()) {
+        ":libwinpthread.a"
+    } else {
+        "pthread"
+    }
+}
+
 fn append_mingw_default_libraries(cmd: &mut std::process::Command, msys2_lib: &Option<String>) {
     let has_ucrt = msys2_lib
         .as_ref()
         .map(|lib| Path::new(lib).join("libucrt.a").is_file())
         .unwrap_or(false);
     let crt_lib = if has_ucrt { "ucrt" } else { "msvcrt" };
-    // Link winpthread statically when its archive is present. A dynamic
-    // `libwinpthread-1.dll` dependency means the binary only starts where
-    // MSYS2 is on PATH -- and never inside a zero-capability AppContainer,
-    // which cannot read that directory (STATUS_DLL_NOT_FOUND).
-    let static_pthread = msys2_lib
-        .as_ref()
-        .map(|lib| Path::new(lib).join("libwinpthread.a").is_file())
-        .unwrap_or(false);
-    let pthread = if static_pthread {
-        ":libwinpthread.a"
-    } else {
-        "pthread"
-    };
+    let pthread = mingw_pthread(msys2_lib.as_deref());
     // The second MinGW/GCC group resolves dependencies introduced by the
     // Windows import libraries in the first group, matching clang's driver.
     for lib in [
         "mingw32", "gcc", "gcc_eh", "moldname", "mingwex", crt_lib, "advapi32", "shell32",
-        "user32", "kernel32", "ws2_32", "winhttp", pthread, "m", "mingw32", "gcc", "gcc_eh",
-        "moldname", "mingwex", crt_lib, "kernel32",
+        "user32", "kernel32", pthread, "m", "mingw32", "gcc", "gcc_eh", "moldname", "mingwex",
+        crt_lib, "kernel32",
     ] {
         cmd.arg(format!("-l{}", lib));
     }
@@ -2893,38 +3879,63 @@ pub fn build_torch_plugin(
     };
     let out = output_dir.join(lib_name);
 
-    let clang = find_clang();
-    let mut cmd = Command::new(&clang);
-    cmd.args(["-shared", "-O2", "-x", "c++", "-std=c++17"]);
-    cmd.arg("-DLIBTORCH_ENABLED");
-    cmd.arg(path_str(&src)?);
-    cmd.args(["-o", path_str(&out)?]);
-    cmd.arg("-I").arg(output_dir);
-    cmd.arg("-I").arg(sdk.join("include"));
-    cmd.arg("-I")
-        .arg(sdk.join("include/torch/csrc/api/include"));
-    cmd.arg(format!("-L{}", sdk.join("lib").display()));
-    cmd.args(["-ltorch", "-ltorch_cpu", "-lc10"]);
-    if !cfg!(target_os = "windows") {
-        cmd.arg("-lstdc++");
-    }
-
-    let output = cmd.output().map_err(|e| CodegenError::Unsupported {
-        backend: "torch-plugin".into(),
-        detail: format!("'{}' could not start: {}", clang, e),
-    })?;
-    if !output.status.success() {
-        return Err(CodegenError::Unsupported {
-            backend: "torch-plugin".into(),
-            detail: format!(
-                "failed to build LibTorch plugin (exit {:?})\n{}",
-                output.status.code(),
-                String::from_utf8_lossy(&output.stderr)
-            ),
-        });
-    }
-
+    let include = format!("-I{}", path_str(output_dir)?);
+    compile_with_libtorch(
+        &sdk,
+        &src,
+        &out,
+        &["-shared", "-DLIBTORCH_ENABLED", &include],
+    )?;
     Ok(out)
+}
+
+/// Compile one C++ file against the LibTorch in `sdk` and link it to `out`: a
+/// program, or a library with `-shared` among the `extra` arguments.
+#[doc(hidden)]
+pub fn compile_with_libtorch(
+    sdk: &Path,
+    src: &Path,
+    out: &Path,
+    extra: &[&str],
+) -> Result<(), CodegenError> {
+    let clang = find_clang();
+    let failed = |detail: String| CodegenError::Unsupported {
+        backend: "torch-plugin".into(),
+        detail,
+    };
+    // Older releases do not promise to compile as C++20, newer ones demand it.
+    for standard in ["-std=c++17", "-std=c++20"] {
+        let mut cmd = Command::new(&clang);
+        cmd.args(["-O2", "-x", "c++", standard]).args(extra);
+        if cfg!(target_env = "msvc") {
+            // The Windows LibTorch SDK uses the shared MSVC runtime (/MD).
+            cmd.arg("-fms-runtime-lib=dll");
+        }
+        cmd.arg(path_str(src)?).args(["-o", path_str(out)?]);
+        cmd.arg("-I").arg(sdk.join("include"));
+        cmd.arg("-I")
+            .arg(sdk.join("include/torch/csrc/api/include"));
+        cmd.arg(format!("-L{}", sdk.join("lib").display()));
+        cmd.args(["-ltorch", "-ltorch_cpu", "-lc10"]);
+        if !cfg!(target_os = "windows") {
+            cmd.arg("-lstdc++");
+        }
+
+        let output = cmd
+            .output()
+            .map_err(|e| failed(format!("'{clang}' could not start: {e}")))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let errors = String::from_utf8_lossy(&output.stderr);
+        if standard == "-std=c++20" || !errors.contains("C++20") {
+            return Err(failed(format!(
+                "failed to build LibTorch plugin (exit {:?})\n{errors}",
+                output.status.code(),
+            )));
+        }
+    }
+    unreachable!("the last standard returns")
 }
 
 /// Emit LLVM IR text suitable for native binary compilation.
@@ -3006,6 +4017,9 @@ pub(crate) fn build_native_artifact(
 
     let mut files: Vec<(&str, &str)> = vec![
         ("iris_runtime.h", RUNTIME_H_SRC),
+        ("iris_ext_runtime.h", EXT_RUNTIME_H_SRC),
+        ("iris_crypto_ed25519.h", CRYPTO_ED25519_H_SRC),
+        ("iris_case.inc", CASE_INC_SRC),
         ("iris_runtime.c", RUNTIME_C_SRC),
         ("iris_ml_dynload.h", ML_DYNLOAD_H_SRC),
         ("onnxruntime_c_api.h", ONNXRUNTIME_C_API_H_SRC),
@@ -3052,7 +4066,7 @@ pub(crate) fn build_native_artifact(
         let mut cmd = Command::new(&clang);
         cmd.args(&target_args)
             .args([
-                "-O2",
+                "-O3",
                 "-c",
                 "-Wno-pragma-pack",
                 "-Wno-deprecated-declarations",
@@ -3070,7 +4084,7 @@ pub(crate) fn build_native_artifact(
                 cmd.arg("-I").arg(inc);
             }
         }
-        if *name == "iris_ml_kernels.c" && x86 {
+        if (*name == "iris_ml_kernels.c" || *name == "iris_shared_exports.c") && x86 {
             cmd.args(["-mavx2", "-mfma"]);
         }
         for dir in include_dirs {
@@ -3083,10 +4097,13 @@ pub(crate) fn build_native_artifact(
     let module_obj = tmp.join("module.o");
     let mut cmd = Command::new(&clang);
     cmd.args(&target_args)
-        .args(["-O2", "-c", "-Wno-override-module"])
+        .args(["-O3", "-c", "-Wno-override-module"])
         .arg(&ll)
         .arg("-o")
         .arg(&module_obj);
+    if x86 {
+        cmd.args(["-mavx2", "-mfma"]);
+    }
     if pic {
         cmd.arg("-fPIC");
     }
@@ -3160,6 +4177,107 @@ pub(crate) fn build_native_artifact(
     Ok(output)
 }
 
+/// The space that compiled programs may take in `~/.iris/cache/objs`.
+const OBJECT_CACHE_BYTES: u64 = 512 << 20;
+
+/// Copies the object kept at `cached` to `object`, if there is one.
+fn take_cached_object(cached: Option<&Path>, object: &Path) -> bool {
+    let Some(cached) = cached else {
+        return false;
+    };
+    let found = crate::run_cache::read_checked(cached)
+        .is_some_and(|bytes| std::fs::write(object, bytes).is_ok());
+    if found {
+        crate::run_cache::touch(cached);
+    }
+    found
+}
+
+/// Keeps `object` at `cached` for later builds, if it can.
+fn keep_object(object: &Path, cached: Option<&Path>) {
+    let Some((cached, folder)) = cached.and_then(|path| Some((path, path.parent()?))) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(folder);
+    if let Ok(bytes) = std::fs::read(object) {
+        let _ = crate::run_cache::write_checked(cached, &bytes);
+    }
+    crate::run_cache::limit_folder(folder, OBJECT_CACHE_BYTES, 2000);
+}
+
+/// The size of the parts that a program is compiled in, in lines of LLVM IR.
+/// `IRIS_PART_LINES` sets another one, to test the parts themselves.
+fn part_lines() -> usize {
+    let set = std::env::var("IRIS_PART_LINES").ok();
+    set.and_then(|lines| lines.parse().ok()).unwrap_or(5000)
+}
+
+/// Compiles the parts of a program to object files in `folder`, as many at a
+/// time as there are cores, except for those that were compiled before.
+fn compile_parts(
+    parts: &[String],
+    folder: &Path,
+    target: &str,
+    opt_level: u8,
+) -> Result<Vec<PathBuf>, CodegenError> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if std::env::var_os("IRIS_USE_CLANG").is_some()
+        || !crate::codegen::llvm_c_api::is_llvm_c_api_available()
+    {
+        return Err(CodegenError::Unsupported {
+            backend: "binary".into(),
+            detail: "only LLVM-C compiles parts".into(),
+        });
+    }
+    let objects: Vec<PathBuf> = (0..parts.len())
+        .map(|index| folder.join(format!("part{index}.o")))
+        .collect();
+    // The largest first, so that none is left over at the end.
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    order.sort_by_key(|index| std::cmp::Reverse(parts[*index].len()));
+    let (next, reused) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let work = || -> Result<(), CodegenError> {
+        while let Some(&index) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let (part, object) = (&parts[index], &objects[index]);
+            let cached = module_obj_cache_path(part, target, opt_level, false, None);
+            if take_cached_object(cached.as_deref(), object) {
+                reused.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            crate::codegen::llvm_c_api::compile_llvm_ir_to_executable_object(
+                part, object, target, opt_level,
+            )?;
+            keep_object(object, cached.as_deref());
+        }
+        Ok(())
+    };
+    let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+    let failed = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..cores.min(parts.len()))
+            .map(|_| {
+                std::thread::Builder::new()
+                    // As much as the compiler itself runs on.
+                    .stack_size(64 * 1024 * 1024)
+                    .spawn_scoped(scope, work)
+            })
+            .collect();
+        let ends = workers.into_iter().map(|worker| match worker {
+            Ok(worker) => worker.join().unwrap_or_else(|panic| {
+                std::panic::resume_unwind(panic);
+            }),
+            // The others do its share, unless none was started.
+            Err(_) if next.load(Ordering::Relaxed) > 0 => Ok(()),
+            Err(_) => work(),
+        });
+        ends.collect::<Vec<_>>().into_iter().find_map(Result::err)
+    });
+    if verbose() {
+        let (all, reused) = (parts.len(), reused.into_inner());
+        eprintln!("iris_codegen: compiled {all} parts, {reused} of them reused");
+    }
+    failed.map_or(Ok(objects), Err)
+}
+
 fn module_obj_cache_key(
     llvm_ir: &str,
     target: &str,
@@ -3167,8 +4285,21 @@ fn module_obj_cache_key(
     debug: bool,
     sanitize: Option<&str>,
 ) -> String {
+    // What else changes the object for the same IR.
+    let settings = [
+        "IRIS_NO_AVX2",
+        "IRIS_TARGET_CPU",
+        "IRIS_TARGET_FEATURES",
+        "IRIS_PASS_PIPELINE",
+        "IRIS_USE_CLANG",
+        "IRIS_NO_CLANG",
+        "IRIS_CLANG",
+        "IRIS_LLVM_C_API",
+    ]
+    .map(|name| std::env::var(name).ok());
     let input = format!(
-        "target={target};opt={opt_level};debug={debug};san={};\n{llvm_ir}",
+        "iris={};target={target};opt={opt_level};debug={debug};san={};{settings:?}\n{llvm_ir}",
+        env!("CARGO_PKG_VERSION"),
         sanitize.unwrap_or("")
     );
     crate::cache::sha256_hex(input.as_bytes())
@@ -3191,7 +4322,7 @@ fn module_obj_cache_path(
             .join(".iris")
             .join("cache")
             .join("objs")
-            .join(format!("{key}.o")),
+            .join(format!("{key}.obj")),
     )
 }
 
@@ -3199,6 +4330,19 @@ fn module_obj_cache_path(
 mod direct_link_tests {
     use super::{mingw_gcc_version_key, runtime_cache_object_name, RUNTIME_SOURCES_HASH};
     use std::path::Path;
+
+    #[test]
+    fn mingw_uses_static_threads_when_the_archive_is_available() {
+        let dir = std::env::temp_dir().join(format!("iris-pthread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("libwinpthread.a");
+        std::fs::write(&archive, []).unwrap();
+        assert_eq!(super::mingw_pthread(dir.to_str()), ":libwinpthread.a");
+        std::fs::remove_file(archive).unwrap();
+        assert_eq!(super::mingw_pthread(dir.to_str()), "pthread");
+        assert_eq!(super::mingw_pthread(None), "pthread");
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn gcc_version_discovery_uses_numeric_order() {
@@ -3276,6 +4420,28 @@ mod direct_link_tests {
                 false,
                 None
             )
+        );
+    }
+
+    #[test]
+    fn verbatim_prefix_is_dropped_where_an_ordinary_path_exists() {
+        use std::path::PathBuf;
+        assert_eq!(
+            super::strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\a\prog.exe")),
+            PathBuf::from(r"C:\Users\a\prog.exe")
+        );
+        assert_eq!(
+            super::strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\srv\share\prog.exe")),
+            PathBuf::from(r"\\srv\share\prog.exe")
+        );
+        // A verbatim path with no drive form, and ordinary paths, are kept.
+        assert_eq!(
+            super::strip_verbatim_prefix(PathBuf::from(r"\\?\Volume{1}\prog.exe")),
+            PathBuf::from(r"\\?\Volume{1}\prog.exe")
+        );
+        assert_eq!(
+            super::strip_verbatim_prefix(PathBuf::from("/tmp/prog")),
+            PathBuf::from("/tmp/prog")
         );
     }
 }

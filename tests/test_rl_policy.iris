@@ -1,0 +1,50 @@
+// std.rl proximal policy optimisation: advantages by hand, derivatives against
+// numerical ones, and learning which of three actions fits a state.
+bring std.rl
+bring std.nn
+bring std.ml
+def loss_at(z: &list<f64>, action: i64, old: f64, adv: f64) -> f64 {
+    val p = softmax(z)
+    val r = exp(log(list_get(p, action)) - old)
+    var h = 0.0
+    for q in p { h = h - q * log(q) }
+    0.0 - min(r * adv, min(max(r, 0.8), 1.2) * adv) - 0.05 * h
+}
+def main() -> i64 {
+    // gamma 0.5, lambda 0.5, an episode ends at step 1. Step 2: 3 + 0.5*4 - 1;
+    // step 1: 2 - 1; step 0: 1 + 0.5*1 - 2 + 0.25*1.
+    assert(gae_advantages(list(1.0, 2.0, 3.0), list(2.0, 1.0, 1.0), list(false, true, false), 4.0, 0.5, 0.5) == list(-0.25, 1.0, 4.0))
+    for a in 0..3 { for adv in list(1.7, -1.7) { for old in list(-0.4, -1.0, -2.5) {
+        val z = list(0.3, -0.8, 1.1)
+        val e = ppo_policy_error(softmax(z), a, old, adv, 0.2, 0.05)
+        for i in 0..3 {
+            val h = 0.000001
+            val x = list_get(z, i)
+            list_set(z, i, x + h);
+            val up = loss_at(z, a, old, adv)
+            list_set(z, i, x - h);
+            val down = loss_at(z, a, old, adv)
+            list_set(z, i, x);
+            assert(abs((up - down) / (2.0 * h) - list_get(e, i)) < 0.0000001)
+        }
+    } } }
+    // Action s pays 1 in state s, any other nothing.
+    seed(2)
+    var agent = ppo_new(3, list(12), 3, 0.01)
+    val state_of = |s: i64| list(if s == 0 { 1.0 } else { 0.0 }, if s == 1 { 1.0 } else { 0.0 }, if s == 2 { 1.0 } else { 0.0 })
+    for _ in 0..12 {
+        var steps = rollout_new()
+        for i in 0..192 {
+            val c = ppo_choose(agent, state_of(i % 3))
+            rollout_add(&mut steps, state_of(i % 3), c, if c.action == i % 3 { 1.0 } else { 0.0 }, true)
+        }
+        ppo_learn(&mut agent, steps, state_of(0));
+    }
+    for s in 0..3 {
+        val p = net_predict(agent.policy, state_of(s))
+        assert(list_get(p, s) > 0.9, "state " + to_str(s) + ": " + to_str(p))
+        assert(abs(ppo_value(agent, state_of(s)) - 1.0) < 0.3, "value " + to_str(ppo_value(agent, state_of(s))))
+    }
+    println("policy optimisation: advantages, derivatives and learning are right")
+    0
+}

@@ -179,7 +179,7 @@ def check_tournament() -> i64 {
     // With a tournament as large as the population, the winner is very likely
     // the best; with k = 1 it is a uniform draw. Both must return a real
     // member of the population, which is the contract being pinned here.
-    val champ = tournament_select(scored, 8);
+    val champ = tournament_select(scored.clone(), 8);
     assert(champ.fitness >= 0.0);
     assert(champ.fitness <= 7.0);
     val any = tournament_select(scored, 1);
@@ -196,7 +196,7 @@ def check_metacognition() -> i64 {
     assert(list_get(mc.performance_history, 1) == 0.7);
 
     // Self-efficacy must stay a probability, whatever it is fed.
-    val high = meta_update_efficacy(mc, 1.0);
+    val high = meta_update_efficacy(mc.clone(), 1.0);
     assert(high.self_efficacy >= 0.0);
     assert(high.self_efficacy <= 1.0);
     val low = meta_update_efficacy(mc, 0.0);
@@ -211,7 +211,7 @@ def check_knowledge_base() -> i64 {
     val obs: list<f64> = list();
     list_push(obs, 1.0);
     list_push(obs, 2.0);
-    kb = kb_record(kb, obs, 1, 0.9);
+    kb = kb_record(kb, obs.clone(), 1, 0.9);
     assert(list_len(kb.actions_taken) == 1);
     assert(list_get(kb.actions_taken, 0) == 1);
     assert(list_get(kb.rewards_received, 0) == 0.9);

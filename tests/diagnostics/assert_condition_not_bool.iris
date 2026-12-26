@@ -1,0 +1,8 @@
+// expect: E0202 at 6:12
+// message: a condition must be `bool`, but this is `str`
+
+def main() -> i64 {
+    val name = "ready"
+    assert(name, "name is set")
+    return 0
+}

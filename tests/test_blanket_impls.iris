@@ -4,7 +4,7 @@ trait Show {
     def show(self: Self) -> str
 }
 
-record Point { x: i64, y: i64 }
+copy record Point { x: i64, y: i64 }
 
 impl Show for Point {
     def show(self: Self) -> str {

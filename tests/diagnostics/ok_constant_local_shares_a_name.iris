@@ -1,0 +1,18 @@
+// expect: ok
+
+const Y: i64 = X + 1
+const X: i64 = {
+    val Y = 2
+    Y * 2
+}
+const A: i64 = {
+    val A = 3
+    A + 1
+}
+
+def main() -> i64 {
+    assert(X == 4)
+    assert(Y == 5)
+    assert(A == 4)
+    return 0
+}

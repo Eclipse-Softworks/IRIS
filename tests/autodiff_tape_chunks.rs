@@ -474,3 +474,113 @@ def f() -> i64 { add3(1, 2, 3) * add3(10, 20, 30) }
     let result = compile(src, "test", EmitKind::Eval).unwrap();
     assert_eq!(result.trim(), "360");
 }
+
+/// A value used twice per step is one node with two uses. The interpreter
+/// copied a node's whole history into each node that used it, so this graph
+/// doubled every step and passed 2.5 GB at 20 steps (known-issues #173).
+#[test]
+fn interpreted_shared_values_are_not_copied() {
+    let source = r#"
+def main() -> f64 {
+    val x0 = tape(1.0);
+    var x = x0;
+    for _i in 0..40 {
+        x = x * 0.5 + x * 0.5
+    };
+    val _ = backward(x);
+    grad(x0)
+}
+"#;
+    assert_eq!(eval_interpreted_f64(source, "main"), 1.0);
+}
+
+/// 100,000 steps record 200,000 nodes, past the 131,072 the native tape held:
+/// the graph wrapped onto itself and the gradient came back wrong (32768 for
+/// 200,000 steps). Before that, each step reserved stack space it never gave
+/// back, and backward walked the graph recursively, so a chain this long
+/// overflowed the stack (known-issues #173).
+#[test]
+fn a_long_loop_carried_chain_gets_its_gradient() {
+    let src = r#"
+def f() -> f64 {
+    val w = tape(2.0);
+    var acc = tape(0.0);
+    for _i in 0..100000 {
+        acc = acc + w * 0.5
+    };
+    val _ = backward(acc);
+    grad(w)
+}
+"#;
+    let result = compile(src, "test", EmitKind::Eval).unwrap();
+    assert_eq!(result.trim(), "50000");
+}
+
+/// One leaf per step, 600,000 in all. Past 131,072, `tape(...)` used to give
+/// back nothing and every later gradient was zero, with no error (#173); then
+/// it stopped at 524,288. Each pass gives its leaves back now (#263).
+#[test]
+fn more_leaves_than_the_ceiling_keep_their_gradients() {
+    let src = r#"
+def f() -> f64 {
+    var total = 0.0;
+    for _i in 0..600000 {
+        val w = tape(2.0);
+        val y = w * w;
+        val _ = backward(y);
+        total = total + grad(w)
+    };
+    total
+}
+"#;
+    let result = compile(src, "test", EmitKind::Eval).unwrap();
+    assert_eq!(result.trim(), "2400000");
+}
+
+/// Natively the tape still has a ceiling (524,288 nodes between backward
+/// passes, and as many leaves in use per thread). Past it the program must stop with
+/// an error, not report a gradient computed from overwritten nodes or zero.
+/// The interpreter has no ceiling, so these are native only. (The CLI reports
+/// these as E0405; the library error carries the message without the code.)
+#[test]
+fn a_graph_larger_than_the_tape_is_an_error_not_a_wrong_gradient() {
+    let src = r#"
+def f() -> f64 {
+    val w = tape(2.0);
+    var acc = tape(0.0);
+    for _i in 0..300000 {
+        acc = acc + w * 0.5
+    };
+    val _ = backward(acc);
+    grad(w)
+}
+"#;
+    let err =
+        compile(src, "test", EmitKind::Eval).expect_err("a wrapped graph must not give a gradient");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("overwritten") && msg.contains("524288"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn running_out_of_leaves_is_an_error_not_a_zero_gradient() {
+    let src = r#"
+def f() -> f64 {
+    var acc = tape(0.0);
+    for _i in 0..600000 {
+        val w = tape(2.0);
+        acc = acc + w
+    };
+    val _ = backward(acc);
+    grad(acc)
+}
+"#;
+    let err = compile(src, "test", EmitKind::Eval).expect_err("leaf exhaustion must not give zero");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("more than 524288 values were made with tape(...)"),
+        "{msg}"
+    );
+}

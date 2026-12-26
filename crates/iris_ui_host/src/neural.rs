@@ -22,6 +22,7 @@ const ORT_ARENA_ALLOCATOR: c_int = 1;
 const ORT_MEM_TYPE_DEFAULT: c_int = 0;
 const ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT: c_int = 1;
 const MIN_ORT_MINOR_FOR_V1: u32 = 12;
+const NEWEST_ORT_API: u32 = 24;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NeuralKeypoint {
@@ -214,16 +215,22 @@ struct OrtApi {
 }
 
 pub fn is_modern_ort_version(version: &str) -> bool {
-    let mut parts = version.trim().split('.');
-    let major = parts
-        .next()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
-    let minor = parts
-        .next()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
+    let (major, minor) = ort_version(version);
     major > 1 || (major == 1 && minor >= MIN_ORT_MINOR_FOR_V1)
+}
+
+fn ort_version(version: &str) -> (u32, u32) {
+    let mut parts = version.trim().split('.').map(|s| s.parse().unwrap_or(0));
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
+}
+
+/// The newest API version to ask a library for. ONNX Runtime 1.N knows the
+/// versions up to N and prints an error for each newer one that is asked for.
+fn newest_ort_api(version: &str) -> u32 {
+    match ort_version(version) {
+        (1, minor) => minor.min(NEWEST_ORT_API),
+        _ => NEWEST_ORT_API,
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -262,6 +269,85 @@ mod dynlib {
         pub fn symbol(&self, name: &CStr) -> *const c_void {
             // SAFETY: `self.0` is a loaded HMODULE and `name` is NUL-terminated ASCII.
             unsafe { GetProcAddress(self.0, name.as_ptr().cast::<u8>()) }
+        }
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetNamedSecurityInfoW(
+            name: *const u16,
+            object_type: i32,
+            info: u32,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn IsWellKnownSid(sid: *mut c_void, kind: i32) -> i32;
+        fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+        fn GetTokenInformation(
+            token: *mut c_void,
+            class: i32,
+            out: *mut c_void,
+            len: u32,
+            needed: *mut u32,
+        ) -> i32;
+        fn EqualSid(a: *mut c_void, b: *mut c_void) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    /// Whether the current user or an administrator owns the file, as
+    /// `iris_dl_trusted_owner` in `src/runtime/iris_ml_dynload.h` decides it.
+    pub fn has_trusted_owner(path: &Path) -> bool {
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null_mut;
+        const SE_FILE_OBJECT: i32 = 1;
+        const OWNER_SECURITY_INFORMATION: u32 = 1;
+        const WIN_LOCAL_SYSTEM_SID: i32 = 22;
+        const WIN_BUILTIN_ADMINISTRATORS_SID: i32 = 26;
+        const TOKEN_QUERY: u32 = 8;
+        const TOKEN_USER: i32 = 1;
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let (mut owner, mut descriptor) = (null_mut(), null_mut());
+        // SAFETY: `wide` ends with NUL, and the call fills in `owner` and
+        // `descriptor`, or fails. `owner` points into `descriptor`, which is
+        // freed once, after the last use. `me` is aligned and large enough for a
+        // TOKEN_USER with the longest SID, and begins with a pointer to the SID.
+        unsafe {
+            let failed = GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor,
+            );
+            if failed != 0 {
+                return false;
+            }
+            let mut trusted = IsWellKnownSid(owner, WIN_BUILTIN_ADMINISTRATORS_SID) != 0
+                || IsWellKnownSid(owner, WIN_LOCAL_SYSTEM_SID) != 0;
+            let mut token = null_mut();
+            if !trusted && OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0 {
+                let mut me = [null_mut::<c_void>(); 16];
+                let size = std::mem::size_of_val(&me) as u32;
+                let mut needed = 0;
+                let out = me.as_mut_ptr().cast();
+                trusted = GetTokenInformation(token, TOKEN_USER, out, size, &mut needed) != 0
+                    && EqualSid(owner, me[0]) != 0;
+                CloseHandle(token);
+            }
+            LocalFree(descriptor);
+            trusted
         }
     }
 
@@ -370,6 +456,13 @@ fn push_python_ort_candidates(out: &mut Vec<PathBuf>, root: &Path) {
     }
 }
 
+/// Whether `dir` is `parent` or inside it, in upper or lower case.
+#[cfg(target_os = "windows")]
+fn within(dir: &Path, parent: &Path) -> bool {
+    let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    lower(dir).starts_with(lower(parent))
+}
+
 fn collect_ort_dll_candidates() -> Vec<PathBuf> {
     let mut cands = Vec::new();
     let lib_name = if cfg!(target_os = "windows") {
@@ -399,7 +492,9 @@ fn collect_ort_dll_candidates() -> Vec<PathBuf> {
             cands.push(root.join("sdks").join("onnxruntime").join(lib_name));
         }
     }
-    cands.push(PathBuf::from(lib_name));
+    if !cfg!(target_os = "windows") {
+        cands.push(PathBuf::from(lib_name));
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             cands.push(dir.join(lib_name));
@@ -407,6 +502,17 @@ fn collect_ort_dll_candidates() -> Vec<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
+        // Any user of the computer may create a folder in C:\\, so its place alone proves nothing.
+        let windows = std::env::var_os("SystemRoot").map(PathBuf::from);
+        let on_path = std::env::var_os("PATH").unwrap_or_default();
+        cands.extend(
+            std::env::split_paths(&on_path)
+                .filter(|dir| dir.is_absolute())
+                .filter(|dir| windows.as_ref().is_none_or(|w| !within(dir, w)))
+                .chain([PathBuf::from(r"C:\onnxruntime\lib")])
+                .map(|dir| dir.join(lib_name))
+                .filter(|file| file.is_file() && dynlib::has_trusted_owner(file)),
+        );
         if let Some(local_app) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
             push_python_ort_candidates(
                 &mut cands,
@@ -426,7 +532,8 @@ fn collect_ort_dll_candidates() -> Vec<PathBuf> {
                     .join(lib_name),
             );
         }
-        cands.push(PathBuf::from(r"C:\onnxruntime\lib\onnxruntime.dll"));
+        // By name alone, Windows finds the old copy that it brings itself.
+        cands.push(PathBuf::from(lib_name));
     }
     #[cfg(target_os = "macos")]
     {
@@ -505,7 +612,7 @@ fn load_modern_ort_library() -> Result<(dynlib::SharedLib, &'static OrtApi, Stri
         if !is_modern_ort_version(&ver) {
             continue;
         }
-        for api_ver in (12..=24).rev() {
+        for api_ver in (MIN_ORT_MINOR_FOR_V1..=newest_ort_api(&ver)).rev() {
             // SAFETY: `get_api` returns either NULL or a valid static `OrtApi` table for `api_ver`.
             let api_ptr = unsafe { (base.get_api)(api_ver) };
             if !api_ptr.is_null() {
@@ -1454,6 +1561,33 @@ mod tests {
         assert!(!is_modern_ort_version("1.10.0"));
         assert!(is_modern_ort_version("1.12.0"));
         assert!(is_modern_ort_version("1.24.4"));
+    }
+
+    #[test]
+    fn asks_a_library_only_for_versions_that_it_knows() {
+        assert_eq!(newest_ort_api("1.17.1"), 17);
+        assert_eq!(newest_ort_api("1.24.4"), 24);
+        assert_eq!(newest_ort_api("1.26.0"), NEWEST_ORT_API);
+        assert_eq!(newest_ort_api("2.0.0"), NEWEST_ORT_API);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn tries_the_copy_that_comes_with_windows_last() {
+        let cands = collect_ort_dll_candidates();
+        let by_name = Path::new("onnxruntime.dll");
+        assert_eq!(
+            cands.iter().position(|c| c == by_name),
+            Some(cands.len() - 1)
+        );
+        assert!(within(
+            Path::new(r"c:\windows\System32"),
+            Path::new(r"C:\Windows")
+        ));
+        assert!(!within(
+            Path::new(r"C:\Windows Kits"),
+            Path::new(r"C:\Windows")
+        ));
     }
 
     #[test]

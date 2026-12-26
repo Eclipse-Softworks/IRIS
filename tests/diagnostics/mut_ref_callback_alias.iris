@@ -1,0 +1,10 @@
+// expect: E0101 at 9:23
+// message: `relay` passes `c` on to `update`, which changes it
+record Counter { n: i64 }
+def set(c: Counter) -> i64 { c.n = 5; 0 }
+def relay(c: Counter, f: |Counter| -> i64) -> i64 { f(c) }
+def main() -> i64 {
+    var c = Counter { n: 1 }
+    val update = set
+    relay(f=update, c=&mut c)
+}

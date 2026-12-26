@@ -4,7 +4,7 @@ use crate::ir::value::ValueId;
 use crate::pass::opt::apply_replacements;
 use crate::pass::PassError;
 /// Phase 84: Function inlining pass.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub struct InlinePass {
     pub max_instrs: usize,
@@ -12,7 +12,7 @@ pub struct InlinePass {
 
 impl Default for InlinePass {
     fn default() -> Self {
-        Self { max_instrs: 10 }
+        Self { max_instrs: 20 }
     }
 }
 
@@ -23,7 +23,7 @@ impl super::Pass for InlinePass {
 
     fn run(&mut self, module: &mut IrModule) -> Result<(), PassError> {
         let threshold = self.max_instrs;
-        let inlineable: HashMap<String, usize> = module
+        let inlineable: HashMap<String, (usize, bool)> = module
             .functions
             .iter()
             .enumerate()
@@ -46,7 +46,7 @@ impl super::Pass for InlinePass {
                         matches!(
                             i,
                             IrInstr::PushHandler { .. }
-                                | IrInstr::PopHandler
+                                | IrInstr::PopHandler { .. }
                                 | IrInstr::ResumeCont { .. }
                         )
                     })
@@ -64,7 +64,14 @@ impl super::Pass for InlinePass {
                     non_term <= threshold
                 }
             })
-            .map(|(idx, f)| (f.name.clone(), idx))
+            .filter_map(|(idx, f)| {
+                // Only a return can be replaced by fallthrough in the caller.
+                // In particular, dropping a panic would change control flow.
+                match f.blocks[0].instrs.last()? {
+                    IrInstr::Return { values } => Some((f.name.clone(), (idx, !values.is_empty()))),
+                    _ => None,
+                }
+            })
             .collect();
         if inlineable.is_empty() {
             return Ok(());
@@ -72,6 +79,7 @@ impl super::Pass for InlinePass {
 
         let num_functions = module.functions.len();
         for caller_idx in 0..num_functions {
+            let mut used: Option<HashSet<ValueId>> = None;
             let num_blocks = module.functions[caller_idx].blocks.len();
             for block_idx in 0..num_blocks {
                 let instrs: Vec<IrInstr> = module.functions[caller_idx].blocks[block_idx]
@@ -92,8 +100,23 @@ impl super::Pass for InlinePass {
                         ..
                     } = &instr
                     {
-                        if let Some(&callee_idx) = inlineable.get(callee) {
-                            if callee_idx != caller_idx {
+                        if let Some(&(callee_idx, has_value)) = inlineable.get(callee) {
+                            // A unit call can still feed a return or a branch in
+                            // another block. With no return operand to alias,
+                            // keep that call. Discarded calls remain eligible.
+                            let needs_result = !has_value
+                                && call_result.is_some_and(|id| {
+                                    used.get_or_insert_with(|| {
+                                        module.functions[caller_idx]
+                                            .blocks
+                                            .iter()
+                                            .flat_map(|b| &b.instrs)
+                                            .flat_map(IrInstr::operands)
+                                            .collect()
+                                    })
+                                    .contains(&id)
+                                });
+                            if callee_idx != caller_idx && !needs_result {
                                 Some(inline_call(
                                     module,
                                     caller_idx,
@@ -197,7 +220,7 @@ fn inline_call(
         module
             .source
             .as_deref()
-            .map_or(true, |src| src.locate(*byte).is_some())
+            .is_none_or(|src| src.locate(*byte).is_some())
     };
     let positions: Vec<Option<u32>> = callee_instrs
         .iter()
@@ -264,6 +287,7 @@ pub(crate) fn set_result(instr: &mut IrInstr, v: ValueId) {
         IrInstr::GetElement { result, .. } => *result = v,
         IrInstr::MakeClosure { result, .. } => *result = v,
         IrInstr::AllocArray { result, .. } => *result = v,
+        IrInstr::ArrayCopy { result, .. } => *result = v,
         IrInstr::ArrayLoad { result, .. } => *result = v,
         IrInstr::Borrow { result, .. } => *result = v,
         IrInstr::Move { result, .. } => *result = v,
@@ -402,6 +426,6 @@ pub(crate) fn set_result(instr: &mut IrInstr, v: ValueId) {
         | IrInstr::TcpWrite { .. }
         | IrInstr::TcpClose { .. }
         | IrInstr::PushHandler { .. }
-        | IrInstr::PopHandler => {}
+        | IrInstr::PopHandler { .. } => {}
     }
 }

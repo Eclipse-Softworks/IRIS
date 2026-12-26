@@ -6,6 +6,8 @@
 use std::path::Path;
 use std::time::Instant;
 
+use crate::codegen::build::EvalProgram;
+
 /// Number of warm-up iterations before measurement.
 const WARMUP_ITERS: usize = 3;
 /// Default number of measured iterations.
@@ -18,8 +20,10 @@ struct Sample {
     parse_us: u64,
     /// Lower + pass pipeline time in microseconds.
     compile_us: u64,
-    /// Native execution time in microseconds.
-    eval_us: u64,
+    /// Time to write the native code and link it, in microseconds.
+    build_us: u64,
+    /// Time of the program itself, from its start to its end, in microseconds.
+    run_us: u64,
     /// Total wall-clock time in microseconds.
     total_us: u64,
 }
@@ -41,7 +45,7 @@ fn compute_stats(values: &[f64]) -> Stats {
     let min = sorted[0];
     let max = *sorted.last().expect("values is non-empty");
     let mean = sorted.iter().sum::<f64>() / n;
-    let median = if sorted.len() % 2 == 0 {
+    let median = if sorted.len().is_multiple_of(2) {
         (sorted[sorted.len() / 2 - 1] + sorted[sorted.len() / 2]) / 2.0
     } else {
         sorted[sorted.len() / 2]
@@ -71,7 +75,14 @@ fn format_us(us: f64) -> String {
 fn bench_file(path: &Path, iterations: usize) -> Result<(), String> {
     let source = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
-    let module_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("bench");
+    let failed = |error: crate::Error| {
+        let shown = crate::diagnostics::render_error_with_file(
+            &source,
+            &error,
+            &path.display().to_string(),
+        );
+        format!("benchmark failed\n{}", shown.trim_end())
+    };
 
     eprintln!("\x1b[1;36mBenchmarking\x1b[0m {}", path.display());
     eprintln!(
@@ -80,112 +91,91 @@ fn bench_file(path: &Path, iterations: usize) -> Result<(), String> {
     );
 
     // Warm-up
+    let mut program = None;
     for _ in 0..WARMUP_ITERS {
-        let _ = run_single(&source, module_name);
+        run_single(path, &mut program).map_err(failed)?;
     }
 
     // Measured iterations
     let mut samples = Vec::with_capacity(iterations);
     for _ in 0..iterations {
-        match run_single(&source, module_name) {
-            Ok(s) => samples.push(s),
-            Err(e) => return Err(format!("benchmark failed: {}", e)),
-        }
+        samples.push(run_single(path, &mut program).map_err(failed)?);
     }
 
     // Report
-    let parse_vals: Vec<f64> = samples.iter().map(|s| s.parse_us as f64).collect();
-    let compile_vals: Vec<f64> = samples.iter().map(|s| s.compile_us as f64).collect();
-    let eval_vals: Vec<f64> = samples.iter().map(|s| s.eval_us as f64).collect();
-    let total_vals: Vec<f64> = samples.iter().map(|s| s.total_us as f64).collect();
-
-    let parse = compute_stats(&parse_vals);
-    let compile = compute_stats(&compile_vals);
-    let eval = compute_stats(&eval_vals);
-    let total = compute_stats(&total_vals);
-
+    let stats = |time: fn(&Sample) -> u64| {
+        compute_stats(&samples.iter().map(|s| time(s) as f64).collect::<Vec<_>>())
+    };
+    let run = stats(|s| s.run_us);
     eprintln!(
         "  \x1b[1mPhase          Min          Mean         Median       Max          StdDev\x1b[0m"
     );
-    eprintln!(
-        "  {:<14} {:<12} {:<12} {:<12} {:<12} {}",
-        "Parse",
-        format_us(parse.min),
-        format_us(parse.mean),
-        format_us(parse.median),
-        format_us(parse.max),
-        format_us(parse.std_dev)
-    );
-    eprintln!(
-        "  {:<14} {:<12} {:<12} {:<12} {:<12} {}",
-        "Compile",
-        format_us(compile.min),
-        format_us(compile.mean),
-        format_us(compile.median),
-        format_us(compile.max),
-        format_us(compile.std_dev)
-    );
-    eprintln!(
-        "  {:<14} {:<12} {:<12} {:<12} {:<12} {}",
-        "Eval",
-        format_us(eval.min),
-        format_us(eval.mean),
-        format_us(eval.median),
-        format_us(eval.max),
-        format_us(eval.std_dev)
-    );
-    eprintln!(
-        "  \x1b[1m{:<14} {:<12} {:<12} {:<12} {:<12} {}\x1b[0m",
-        "Total",
-        format_us(total.min),
-        format_us(total.mean),
-        format_us(total.median),
-        format_us(total.max),
-        format_us(total.std_dev)
-    );
+    for (name, phase) in [
+        ("Parse", &stats(|s| s.parse_us)),
+        ("Compile", &stats(|s| s.compile_us)),
+        ("Build", &stats(|s| s.build_us)),
+        ("Run", &run),
+        ("Total", &stats(|s| s.total_us)),
+    ] {
+        let line = format!(
+            "{:<14} {:<12} {:<12} {:<12} {:<12} {}",
+            name,
+            format_us(phase.min),
+            format_us(phase.mean),
+            format_us(phase.median),
+            format_us(phase.max),
+            format_us(phase.std_dev)
+        );
+        match name {
+            "Total" => eprintln!("  \x1b[1m{line}\x1b[0m"),
+            _ => eprintln!("  {line}"),
+        }
+    }
 
     eprintln!(
-        "\n  throughput: \x1b[1;32m{:.0}\x1b[0m iterations/sec",
-        1_000_000.0 / total.mean
+        "\n  throughput: \x1b[1;32m{:.1}\x1b[0m runs/sec",
+        1_000_000.0 / run.mean.max(1.0)
     );
 
     Ok(())
 }
 
-/// Execute one full pipeline iteration (lex → parse → lower → passes → native run).
-fn run_single(source: &str, module_name: &str) -> Result<Sample, String> {
-    use crate::parser::lexer::Lexer;
-    use crate::parser::parse::Parser;
+/// One full iteration: parse the file and what it brings, compile to IR,
+/// build the native program and run it. What runs is the first program built,
+/// kept in `program`: the system's virus scanner looks at a new program before
+/// its first start, which can take far longer than the program.
+fn run_single(path: &Path, program: &mut Option<EvalProgram>) -> Result<Sample, crate::Error> {
+    let started = Instant::now();
+    let mut files = crate::compiler::FileCompiler::new();
+    // Every iteration does the same work.
+    files.disable_cache();
+    let mut ast = files.compile_file_to_ast(path, &[])?;
+    let parse = started.elapsed();
 
-    let t0 = Instant::now();
+    let module_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("bench");
+    let compile_started = Instant::now();
+    let ir = crate::compile_ast_to_module(&mut ast, module_name, None)?;
+    let compile = compile_started.elapsed();
 
-    // Parse
-    let tokens = Lexer::new(source)
-        .tokenize()
-        .map_err(|e| format!("{}", e))?;
-    let mut ast = Parser::new(&tokens)
-        .parse_module()
-        .map_err(|e| format!("{}", e))?;
-    let t_parse = t0.elapsed();
-
-    // Compile (lower + passes)
-    let t1 = Instant::now();
-    let ir =
-        crate::compile_ast_to_module(&mut ast, module_name, None).map_err(|e| format!("{}", e))?;
-    let t_compile = t1.elapsed();
-
-    // Execute natively through the LLVM pipeline.
-    let t2 = Instant::now();
-    crate::eval_ir_module(&ir).map_err(|e| format!("{}", e))?;
-    let t_eval = t2.elapsed();
-
-    let t_total = t0.elapsed();
+    let (build, run) = if crate::codegen::build::force_interpreter() {
+        let run_started = Instant::now();
+        crate::eval_ir_module(&ir)?;
+        (std::time::Duration::ZERO, run_started.elapsed())
+    } else {
+        crate::security::validate_module_ffi(&ir.extern_fns)
+            .map_err(|e| crate::Error::Interp(crate::error::InterpError::SecurityViolation(e)))?;
+        let build_started = Instant::now();
+        let built = EvalProgram::build(&ir)?;
+        let build = build_started.elapsed();
+        (build, program.get_or_insert(built).run(&ir)?)
+    };
 
     Ok(Sample {
-        parse_us: t_parse.as_micros() as u64,
-        compile_us: t_compile.as_micros() as u64,
-        eval_us: t_eval.as_micros() as u64,
-        total_us: t_total.as_micros() as u64,
+        parse_us: parse.as_micros() as u64,
+        compile_us: compile.as_micros() as u64,
+        build_us: build.as_micros() as u64,
+        run_us: run.as_micros() as u64,
+        total_us: (parse + compile + build + run).as_micros() as u64,
     })
 }
 

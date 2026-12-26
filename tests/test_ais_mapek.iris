@@ -130,14 +130,15 @@ def check_exhausted_agent_is_inert() -> i64 {
 
     // Past max_steps the agent must not monitor, act, or accrue reward. An
     // exhausted controller that still executes is worse than one that stops.
+    val prior_reward = first.0.total_reward;
     val beyond = mapek_step(first.0);
     assert(beyond.1 == 0.0);
     assert(beyond.0.step == 1);
-    assert(beyond.0.total_reward == first.0.total_reward);
+    assert(beyond.0.total_reward == prior_reward);
     assert(list_get(calls, 0) == 1.0);
 
     // And running an already-finished agent does nothing at all.
-    val rerun = mapek_run(first.0);
+    val rerun = mapek_run(beyond.0);
     assert(rerun.1 == 0);
     0
 }

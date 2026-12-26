@@ -52,12 +52,12 @@ def check_json_result() -> i64 {
 def check_json_struct() -> i64 {
     val p = Point { x: 1.5, y: 2.5 };
     val sj = json_stringify(p);
-    // Struct fields serialized as numeric indices: {"0":1.5,"1":2.5}
-    if len(sj) > 0 {
+    // Each field is written with its own name.
+    if sj == "{\"x\":1.5,\"y\":2.5}" {
         print(concat("PASS: json_stringify(Point) = ", sj));
         1
     } else {
-        print("FAIL: json_stringify(Point) empty");
+        print(concat("FAIL: json_stringify(Point) = ", sj));
         0
     }
 }

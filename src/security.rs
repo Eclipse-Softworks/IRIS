@@ -4,6 +4,7 @@
 //! All potentially dangerous operations (filesystem, network, FFI) are routed
 //! through these checks before execution.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -415,18 +416,15 @@ pub fn validate_path(raw: &str) -> Result<PathBuf, SecurityError> {
     // On Windows, reject device paths.
     #[cfg(windows)]
     {
-        let upper = normalized.to_uppercase();
-        if upper.starts_with("\\\\.\\") || upper.starts_with("\\\\?\\") {
+        if normalized.starts_with("//./") || normalized.starts_with("//?/") {
             return Err(SecurityError::PathTraversal {
                 path: raw.to_string(),
             });
         }
         // Reject Windows device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9).
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_uppercase();
+        // `NUL.a.b` is a device too.
+        let name = normalized.rsplit('/').next().unwrap_or("");
+        let stem = name.split('.').next().unwrap_or("").to_uppercase();
         let devices = [
             "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
             "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -441,86 +439,89 @@ pub fn validate_path(raw: &str) -> Result<PathBuf, SecurityError> {
     Ok(path.to_path_buf())
 }
 
+/// The name that a new file gets: Windows leaves out dots and spaces at its end.
+fn stored_name(name: &OsStr) -> OsString {
+    match name.to_str() {
+        Some(text) if cfg!(windows) => text.trim_end_matches(['.', ' ']).into(),
+        _ => name.to_owned(),
+    }
+}
+
+/// The path with every link on the way followed, as the native runtime does it
+/// (`sb_resolve_path`). What does not exist yet is named after the folder that
+/// does.
+fn resolved(path: &Path) -> PathBuf {
+    let here = std::env::current_dir().unwrap_or_default();
+    let full = here.join(path);
+    let mut missing = Vec::new();
+    let mut at = full.as_path();
+    let real = loop {
+        if let Ok(real) = at.canonicalize() {
+            break real.join(missing.iter().rev().collect::<PathBuf>());
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(stored_name(name));
+                at = parent;
+            }
+            _ => break full.clone(),
+        }
+    };
+    // Windows does not tell capitals from small letters in a path.
+    if cfg!(windows) {
+        real.to_string_lossy().to_lowercase().into()
+    } else {
+        real
+    }
+}
+
+/// Whether the rules let the program use a path: `..` and the names of devices
+/// are refused as soon as a policy is in force.
+fn path_allowed(
+    policy: &SecurityPolicy,
+    path: &str,
+    allowlist: &[PathBuf],
+) -> Result<bool, SecurityError> {
+    if policy.is_default_permissive() {
+        return Ok(true);
+    }
+    let path = validate_path(path)?;
+    if allowlist.is_empty() && policy.fs_blocklist.is_empty() {
+        return Ok(true);
+    }
+    let real = resolved(&path);
+    let within = |rules: &[PathBuf]| rules.iter().any(|rule| real.starts_with(resolved(rule)));
+    let blocked =
+        within(&policy.fs_blocklist) || policy.fs_blocklist.iter().any(|b| path.starts_with(b));
+    Ok(!blocked && (allowlist.is_empty() || within(allowlist)))
+}
+
 /// Check if a filesystem read is allowed by the current policy.
 pub fn check_fs_read(path: &str) -> Result<(), SecurityError> {
     let policy = get_security_policy();
-
-    if !policy.allow_fs_read {
-        log_audit(AuditOp::FsRead, false, path.to_string());
-        return Err(SecurityError::FsReadDenied {
+    let allowed = policy.allow_fs_read && path_allowed(&policy, path, &policy.fs_read_allowlist)?;
+    log_audit(AuditOp::FsRead, allowed, path.to_string());
+    if allowed {
+        Ok(())
+    } else {
+        Err(SecurityError::FsReadDenied {
             path: path.to_string(),
-        });
+        })
     }
-
-    let validated = validate_path(path)?;
-
-    // Check blocklist.
-    for blocked in &policy.fs_blocklist {
-        if validated.starts_with(blocked) {
-            log_audit(AuditOp::FsRead, false, path.to_string());
-            return Err(SecurityError::FsReadDenied {
-                path: path.to_string(),
-            });
-        }
-    }
-
-    // Check allowlist (if non-empty).
-    if !policy.fs_read_allowlist.is_empty() {
-        let allowed = policy
-            .fs_read_allowlist
-            .iter()
-            .any(|a| validated.starts_with(a));
-        if !allowed {
-            log_audit(AuditOp::FsRead, false, path.to_string());
-            return Err(SecurityError::FsReadDenied {
-                path: path.to_string(),
-            });
-        }
-    }
-
-    log_audit(AuditOp::FsRead, true, path.to_string());
-    Ok(())
 }
 
 /// Check if a filesystem write is allowed by the current policy.
 pub fn check_fs_write(path: &str) -> Result<(), SecurityError> {
     let policy = get_security_policy();
-
-    if !policy.allow_fs_write {
-        log_audit(AuditOp::FsWrite, false, path.to_string());
-        return Err(SecurityError::FsWriteDenied {
+    let allowed = policy.allow_fs_write && path_allowed(&policy, path, &policy.fs_write_allowlist)?;
+    log_audit(AuditOp::FsWrite, allowed, path.to_string());
+    if allowed {
+        Ok(())
+    } else {
+        Err(SecurityError::FsWriteDenied {
             path: path.to_string(),
-        });
+        })
     }
-
-    let validated = validate_path(path)?;
-
-    // Check blocklist.
-    for blocked in &policy.fs_blocklist {
-        if validated.starts_with(blocked) {
-            log_audit(AuditOp::FsWrite, false, path.to_string());
-            return Err(SecurityError::FsWriteDenied {
-                path: path.to_string(),
-            });
-        }
-    }
-
-    // Check allowlist (if non-empty).
-    if !policy.fs_write_allowlist.is_empty() {
-        let allowed = policy
-            .fs_write_allowlist
-            .iter()
-            .any(|a| validated.starts_with(a));
-        if !allowed {
-            log_audit(AuditOp::FsWrite, false, path.to_string());
-            return Err(SecurityError::FsWriteDenied {
-                path: path.to_string(),
-            });
-        }
-    }
-
-    log_audit(AuditOp::FsWrite, true, path.to_string());
-    Ok(())
 }
 
 /// Check if writing `bytes` to `path` is allowed by the current policy.
@@ -534,43 +535,62 @@ pub fn check_fs_write_bytes(path: &str, bytes: u64) -> Result<(), SecurityError>
     Ok(())
 }
 
-/// Check if a network operation is allowed by the current policy.
-pub fn check_network(host: &str) -> Result<(), SecurityError> {
+/// The host in `raw`, a host name or a URL: without the scheme, the user name,
+/// the port, the path and the brackets of an IPv6 address.
+fn host_of(raw: &str) -> &str {
+    let rest = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"))
+        .unwrap_or(raw);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(v6),
+        // `host.` is `host`.
+        None => authority
+            .split(':')
+            .next()
+            .unwrap_or(authority)
+            .trim_end_matches('.'),
+    }
+}
+
+/// Whether a rule names `host` or a domain that it is in; one that starts
+/// with a dot names only what is in the domain. The native runtime has the
+/// same rule (`sb_host_matches_list`).
+fn host_matches(host: &str, rule: &str) -> bool {
+    let (host, rule) = (host.as_bytes(), rule.as_bytes());
+    if rule.is_empty() || host.len() < rule.len() {
+        return false;
+    }
+    let (before, tail) = host.split_at(host.len() - rule.len());
+    tail.eq_ignore_ascii_case(rule)
+        && (before.is_empty() || before.ends_with(b".") || rule.starts_with(b"."))
+}
+
+/// Whether the current policy allows some hosts and not others.
+pub fn has_host_rules() -> bool {
     let policy = get_security_policy();
+    !policy.network_allowlist.is_empty() || !policy.network_blocklist.is_empty()
+}
 
-    if !policy.allow_network {
-        log_audit(AuditOp::Network, false, host.to_string());
-        return Err(SecurityError::NetworkDenied {
-            host: host.to_string(),
-        });
+/// Check if a network operation is allowed by the current policy: `target` is
+/// a host name or a URL.
+pub fn check_network(target: &str) -> Result<(), SecurityError> {
+    let policy = get_security_policy();
+    let host = host_of(target);
+    let listed = |rules: &[String]| rules.iter().any(|rule| host_matches(host, rule));
+    let allowed = policy.allow_network
+        && !listed(&policy.network_blocklist)
+        && (policy.network_allowlist.is_empty() || listed(&policy.network_allowlist));
+    log_audit(AuditOp::Network, allowed, target.to_string());
+    if allowed {
+        Ok(())
+    } else {
+        Err(SecurityError::NetworkDenied {
+            host: target.to_string(),
+        })
     }
-
-    // Check blocklist.
-    for blocked in &policy.network_blocklist {
-        if host == blocked || host.ends_with(blocked) {
-            log_audit(AuditOp::Network, false, host.to_string());
-            return Err(SecurityError::NetworkDenied {
-                host: host.to_string(),
-            });
-        }
-    }
-
-    // Check allowlist (if non-empty).
-    if !policy.network_allowlist.is_empty() {
-        let allowed = policy
-            .network_allowlist
-            .iter()
-            .any(|a| host == a || host.ends_with(a.as_str()));
-        if !allowed {
-            log_audit(AuditOp::Network, false, host.to_string());
-            return Err(SecurityError::NetworkDenied {
-                host: host.to_string(),
-            });
-        }
-    }
-
-    log_audit(AuditOp::Network, true, host.to_string());
-    Ok(())
 }
 
 /// Check if FFI library loading is allowed by the current policy.
@@ -690,5 +710,27 @@ mod tests {
         assert!(policy.allow_network);
         assert!(policy.allow_ffi);
         assert!(policy.allow_process);
+    }
+    #[test]
+    fn host_rules_look_at_the_host_only() {
+        for (target, host) in [
+            ("example.com", "example.com"),
+            ("http://example.com:8080/a?b", "example.com"),
+            ("https://example.com@evil.net/", "evil.net"),
+            ("http://evil.net/?x=example.com", "evil.net"),
+            ("http://evil.net#example.com", "evil.net"),
+            ("http://[::1]:80/", "::1"),
+            ("example.com.", "example.com"),
+        ] {
+            assert_eq!(host_of(target), host, "{target}");
+        }
+        assert!(host_matches("example.com", "Example.com"));
+        assert!(host_matches("api.example.com", "example.com"));
+        assert!(host_matches("api.example.com", ".example.com"));
+        assert!(!host_matches("example.com", ".example.com"));
+        assert!(!host_matches("badexample.com", "example.com"));
+        assert!(!host_matches("com", "example.com"));
+        assert!(!host_matches("é.net", "x.net"));
+        assert!(!host_matches("example.com", ""));
     }
 }

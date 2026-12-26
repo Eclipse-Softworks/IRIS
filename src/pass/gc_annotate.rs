@@ -11,7 +11,7 @@
 /// 2. Every instruction producing a heap value receives a `Retain` right after
 ///    the instruction UNLESS that instruction already returns a `+1` owned
 ///    reference (`Call` to a module function, `CallClosure`, `DynCall`,
-///    `ListPop`, `ChanRecv`, `map_entries`, async constructors, `ConstStr`).
+///    `ListPop`, `ChanRecv`, `AtomicLoad`, `map_entries`, async constructors, `ConstStr`).
 /// 3. Raw-pointer container stores (`MakeStruct`, `MakeTraitObject`) retain
 ///    each stored heap field (`CellNew`/`CellStore` maintain RC atomically in
 ///    codegen).
@@ -34,6 +34,40 @@ use crate::ir::value::{ValueDef, ValueId};
 use crate::pass::Pass;
 
 pub struct GcAnnotatePass;
+
+/// Source variables remain inspectable through their defining basic block
+/// in debug builds. Keep releases on the same control-flow path and before
+/// its terminator. Temporary values retain their normal last-use lifetime.
+pub(crate) struct DebugLocalLifetimes;
+
+impl Pass for DebugLocalLifetimes {
+    fn name(&self) -> &'static str {
+        "DebugLocalLifetimes"
+    }
+
+    fn run(&mut self, module: &mut IrModule) -> Result<(), PassError> {
+        for func in &mut module.functions {
+            for block in &mut func.blocks {
+                if !block.instrs.last().is_some_and(IrInstr::is_terminator) {
+                    continue;
+                }
+                let mut deferred = Vec::new();
+                block.instrs.retain(|instr| {
+                    if let IrInstr::Release { ptr, .. } = instr {
+                        if func.value_names.contains_key(ptr) {
+                            deferred.push(instr.clone());
+                            return false;
+                        }
+                    }
+                    true
+                });
+                let end = block.instrs.len() - 1;
+                block.instrs.splice(end..end, deferred);
+            }
+        }
+        Ok(())
+    }
+}
 
 pub type EnumDefMap = HashMap<String, (Vec<String>, Vec<Vec<IrType>>)>;
 
@@ -100,7 +134,14 @@ impl Pass for GcAnnotatePass {
                 .stack_struct_values
                 .get(&func.name)
                 .unwrap_or(&empty_stack);
-            annotate_function(func, &module_fns, &enum_defs, fn_borrowed, fn_stack);
+            annotate_function(
+                func,
+                &module_fns,
+                &enum_defs,
+                fn_borrowed,
+                &borrowed_params,
+                fn_stack,
+            );
         }
         Ok(())
     }
@@ -142,6 +183,7 @@ fn is_readonly_borrowed_use(
     instr: &IrInstr,
     val: ValueId,
     borrowed_params: &HashMap<String, Vec<bool>>,
+    value_types: &HashMap<ValueId, IrType>,
 ) -> bool {
     match instr {
         IrInstr::GetField { base, .. } => *base == val,
@@ -161,6 +203,13 @@ fn is_readonly_borrowed_use(
         | IrInstr::ListGet { list, .. }
         | IrInstr::ListContains { list, .. } => {
             *list == val || matches!(instr, IrInstr::ListContains { value, .. } if *value == val)
+        }
+        IrInstr::ListSet { list, value, .. } => {
+            *list == val
+                && *value != val
+                && value_types
+                    .get(value)
+                    .is_some_and(|ty| matches!(ty, IrType::Scalar(_)))
         }
         IrInstr::MapLen { map, .. }
         | IrInstr::MapGet { map, .. }
@@ -250,7 +299,8 @@ pub(crate) fn compute_borrowed_params(
                 let still_borrowed = func.blocks.iter().all(|b| {
                     b.instrs.iter().all(|instr| {
                         let ops = instr.operands();
-                        !ops.contains(&p_id) || is_readonly_borrowed_use(instr, p_id, &borrowed)
+                        !ops.contains(&p_id)
+                            || is_readonly_borrowed_use(instr, p_id, &borrowed, &func.value_types)
                     })
                 });
                 if !still_borrowed {
@@ -332,6 +382,7 @@ fn returns_owned_ref(instr: &IrInstr, module_fns: &HashSet<String>) -> bool {
         IrInstr::CallClosure { .. }
         | IrInstr::DynCall { .. }
         | IrInstr::ListPop { .. }
+        | IrInstr::AtomicLoad { .. }
         | IrInstr::ChanRecv { .. } => true,
         IrInstr::BuiltinCall { name, .. } => {
             name == "map_entries"
@@ -344,6 +395,9 @@ fn returns_owned_ref(instr: &IrInstr, module_fns: &HashSet<String>) -> bool {
                         | "async_any"
                         | "async_readable"
                         | "async_writable"
+                        | "tcp_connect_async"
+                        | "tcp_write_async"
+                        | "http_get_async"
                 )
         }
         _ => false,
@@ -490,11 +544,95 @@ fn compute_edge_actions(
     retains
 }
 
+fn compute_borrowed_extracted(
+    func: &IrFunction,
+    reachable: &[bool],
+    enum_defs: &EnumDefMap,
+    borrowed_params: &[bool],
+    all_borrowed_params: &HashMap<String, Vec<bool>>,
+) -> HashSet<ValueId> {
+    if func.name.starts_with("__poll_") || has_async_or_effect_suspend(func) {
+        return HashSet::new();
+    }
+    let mut borrowed_roots: HashSet<ValueId> = HashSet::new();
+    for (pi, param) in func.blocks[0].params.iter().enumerate() {
+        if borrowed_params.get(pi).copied().unwrap_or(false)
+            && is_heap_ty_with_enums(&param.ty, Some(enum_defs))
+        {
+            borrowed_roots.insert(param.id);
+        }
+    }
+    if borrowed_roots.is_empty() {
+        return HashSet::new();
+    }
+
+    let mut extracted_candidates: Vec<(ValueId, ValueId)> = Vec::new();
+    for (bi, block) in func.blocks.iter().enumerate() {
+        if !reachable[bi] {
+            continue;
+        }
+        for instr in &block.instrs {
+            if let IrInstr::ExtractVariantField {
+                result, operand, ..
+            } = instr
+            {
+                if func
+                    .value_types
+                    .get(result)
+                    .is_some_and(|ty| is_heap_ty_with_enums(ty, Some(enum_defs)))
+                {
+                    extracted_candidates.push((*result, *operand));
+                }
+            }
+        }
+    }
+    if extracted_candidates.is_empty() {
+        return HashSet::new();
+    }
+
+    let mut candidate_readonly: HashSet<ValueId> = HashSet::new();
+    for &(res, _) in &extracted_candidates {
+        let ok = func.blocks.iter().enumerate().all(|(bi, b)| {
+            !reachable[bi]
+                || b.instrs.iter().all(|instr| {
+                    let ops = instr.operands();
+                    !ops.contains(&res)
+                        || is_readonly_borrowed_use(
+                            instr,
+                            res,
+                            all_borrowed_params,
+                            &func.value_types,
+                        )
+                })
+        });
+        if ok {
+            candidate_readonly.insert(res);
+        }
+    }
+
+    let mut borrowed_extracted: HashSet<ValueId> = HashSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(res, op) in &extracted_candidates {
+            if candidate_readonly.contains(&res)
+                && !borrowed_extracted.contains(&res)
+                && (borrowed_roots.contains(&op) || borrowed_extracted.contains(&op))
+            {
+                borrowed_extracted.insert(res);
+                changed = true;
+            }
+        }
+    }
+    borrowed_extracted
+}
+
 fn annotate_function(
     func: &mut IrFunction,
     module_fns: &HashSet<String>,
     enum_defs: &EnumDefMap,
     borrowed_params: &[bool],
+    all_borrowed_params: &HashMap<String, Vec<bool>>,
     stack_structs: &HashSet<ValueId>,
 ) {
     let n = func.blocks.len();
@@ -526,6 +664,13 @@ fn annotate_function(
 
     // 2. Collect tracked heap SSA values H, their types, and their unique def blocks.
     let is_poll = func.name.starts_with("__poll_");
+    let borrowed_extracted = compute_borrowed_extracted(
+        func,
+        &reachable,
+        enum_defs,
+        borrowed_params,
+        all_borrowed_params,
+    );
     let mut tracked: HashSet<ValueId> = HashSet::new();
     let mut val_ty: HashMap<ValueId, IrType> = HashMap::new();
     let mut def_block: HashMap<ValueId, usize> = HashMap::new();
@@ -552,7 +697,10 @@ fn annotate_function(
         }
         for instr in &block.instrs {
             if let Some(r) = instr.result() {
-                if matches!(instr, IrInstr::ConstStr { .. }) || stack_structs.contains(&r) {
+                if matches!(instr, IrInstr::ConstStr { .. })
+                    || stack_structs.contains(&r)
+                    || borrowed_extracted.contains(&r)
+                {
                     continue;
                 }
                 if let Some(ty) = func.value_types.get(&r) {
@@ -831,7 +979,7 @@ fn annotate_function(
                     }
                     new_instrs.push(term);
                 }
-                IrInstr::Panic { .. } => {
+                IrInstr::Panic { .. } | IrInstr::ProcessExit { .. } => {
                     new_instrs.push(term);
                 }
                 IrInstr::Br { target, args } => {
@@ -1114,9 +1262,9 @@ mod tests {
     fn returned_struct_owns_its_heap_field_cleanly() {
         let src = r#"
             record Boxed { xs: list<i64>, }
-            def build() -> Boxed {
+            def build(n: i64) -> Boxed {
                 val xs: list<i64> = list()
-                val _ = list_push(xs, 1)
+                val _ = list_push(xs, n)
                 Boxed { xs: xs }
             }
         "#;
@@ -1166,7 +1314,7 @@ mod tests {
     #[test]
     fn borrowed_list_element_survives_caller() {
         let src = r#"
-            def first(xs: list<i64>) -> i64 {
+            def first(xs: &list<i64>) -> i64 {
                 list_get(xs, 0)
             }
             def main() -> i64 {

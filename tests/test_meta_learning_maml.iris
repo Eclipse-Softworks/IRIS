@@ -1,0 +1,85 @@
+// std.meta_learning: MAML directions against numerical ones, and how the three
+// methods relate.
+bring std.meta_learning
+bring std.nn
+def after(net: &Network, task: &FewShotTask, rate: f64, steps: i64) -> f64 {
+    val (_, _, loss) = net_mean_gradients(adapt_network(net, task.0, task.1, rate, steps), task.2, task.3)
+    loss
+}
+def gap(hidden: HiddenLayer, output: OutputLayer, y1: list<f64>, y2: list<f64>, steps: i64) -> f64 {
+    var net = net_new(list(2, 5, 4, 2), hidden, output)
+    val task = (list(0.4, -1.1, 0.9, 0.3), y1, list(-0.5, 0.8, 1.2, -0.2), y2)
+    val (gw, gb, _) = meta_gradient(net, task, 0.3, steps, MetaMethod.Maml)
+    val h = 0.00001
+    var worst = 0.0
+    for i in 0..list_len(net.weights) {
+        val old = list_get(net.weights, i)
+        list_set(net.weights, i, old + h);
+        val up = after(net, task, 0.3, steps)
+        list_set(net.weights, i, old - h);
+        val down = after(net, task, 0.3, steps)
+        list_set(net.weights, i, old);
+        worst = max(worst, abs((up - down) / (2.0 * h) - list_get(gw, i)))
+    }
+    for i in 0..list_len(net.biases) {
+        val old = list_get(net.biases, i)
+        list_set(net.biases, i, old + h);
+        val up = after(net, task, 0.3, steps)
+        list_set(net.biases, i, old - h);
+        val down = after(net, task, 0.3, steps)
+        list_set(net.biases, i, old);
+        worst = max(worst, abs((up - down) / (2.0 * h) - list_get(gb, i)))
+    }
+    worst
+}
+def far(xs: &list<f64>, ys: &list<f64>) -> f64 {
+    var worst = 0.0
+    for i in 0..list_len(xs) { worst = max(worst, abs(list_get(xs, i) - list_get(ys, i))) }
+    worst
+}
+def main() -> i64 {
+    seed(9)
+    for steps in 1..4 {
+        val gaps = list(
+            gap(HiddenLayer.Tanh, OutputLayer.Linear, list(1.0, -2.0, 0.5, 0.3), list(0.2, 0.7, -1.0, 0.4), steps),
+            gap(HiddenLayer.Relu, OutputLayer.Linear, list(1.0, -2.0, 0.5, 0.3), list(0.2, 0.7, -1.0, 0.4), steps),
+            gap(HiddenLayer.Sigmoid, OutputLayer.Softmax, list(1.0, 0.0, 0.0, 1.0), list(0.0, 1.0, 0.0, 1.0), steps),
+            gap(HiddenLayer.Tanh, OutputLayer.Logistic, list(1.0, 0.0, 0.0, 1.0), list(0.0, 1.0, 1.0, 1.0), steps))
+        for g in gaps { assert(g < 0.00000001, "gap " + to_str(g)) }
+    }
+    val net = net_new(list(1, 6, 1), HiddenLayer.Tanh, OutputLayer.Linear)
+    val task = (list(0.5, -1.0), list(1.0, -0.5), list(0.2, 0.9), list(0.3, 1.1))
+    // One Reptile step is the ordinary gradient on the support samples.
+    val (rw, rb, _) = meta_gradient(net, task, 0.1, 1, MetaMethod.Reptile)
+    val (gw, gb, _) = net_mean_gradients(net, task.0, task.1)
+    assert(far(rw, gw) < 0.000000001 && far(rb, gb) < 0.000000001)
+    // The first-order direction is the query gradient at the adapted weights;
+    // MAML's differs from it, but hardly with a tiny step.
+    val (fw, _, _) = meta_gradient(net, task, 0.1, 1, MetaMethod.FirstOrder)
+    val (qw, _, _) = net_mean_gradients(adapt_network(net, task.0, task.1, 0.1, 1), task.2, task.3)
+    assert(far(fw, qw) == 0.0)
+    val (mw, _, _) = meta_gradient(net, task, 0.1, 1, MetaMethod.Maml)
+    assert(far(mw, fw) > 0.0001)
+    val (tw, _, _) = meta_gradient(net, task, 0.000001, 1, MetaMethod.Maml)
+    val (uw, _, _) = meta_gradient(net, task, 0.000001, 1, MetaMethod.FirstOrder)
+    assert(far(tw, uw) < 0.0001)
+    // Learning the starting point lowers the loss after adaptation: lines
+    // through the origin with slopes from -2 to 2, two samples each.
+    var start = net_new(list(1, 8, 1), HiddenLayer.Tanh, OutputLayer.Linear)
+    var opt = adamw_new(start, 0.01, 0.0)
+    var first = 0.0
+    var last = 0.0
+    for round in 0..300 {
+        val tasks: list<FewShotTask> = list()
+        for _ in 0..4 {
+            val slope = random() * 4.0 - 2.0
+            list_push(tasks, (list(0.7, -0.9), list(0.7 * slope, -0.9 * slope), list(0.4, -0.5), list(0.4 * slope, -0.5 * slope)));
+        }
+        val loss = meta_learn(&mut start, &mut opt, tasks, 0.2, 1, MetaMethod.Maml)
+        if round < 30 { first = first + loss / 30.0 }
+        if round >= 270 { last = last + loss / 30.0 }
+    }
+    assert(last < first * 0.2, "loss after adapting went from " + to_str(first) + " to " + to_str(last))
+    println("meta-learning: directions and learning are right")
+    0
+}

@@ -1,0 +1,15 @@
+// expect: E0108 at 13:42
+// message: does not implement trait 'Shape'
+
+trait Shape {
+    def area(self) -> f64
+}
+record Sq { s: f64 = 1.0 }
+record Circle { r: f64 = 1.0 }
+impl Shape for Sq {
+    def area(self) -> f64 { self.s }
+}
+def main() -> i64 {
+    val a: list<dyn Shape> = list(Sq {}, Circle {})
+    return 0
+}

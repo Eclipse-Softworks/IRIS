@@ -1,0 +1,188 @@
+The value before the dot is evaluated once.
+
+=== `look(&mk(4))`
+--- main.iris
+record G { n: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.n}");
+        return 0
+    }
+}
+
+def mk(n: i64) -> G {
+    println(f"mk {n}");
+    return G { n: n }
+}
+
+def look(g: &G) -> i64 {
+    return g.n
+}
+
+def take(g: G) -> i64 {
+    return g.n + 1
+}
+
+def pick[T](g: &G, x: T) -> T {
+    println(f"pick {g.n}");
+    return x
+}
+
+def main() -> i64 {
+    println(mk(1).look());
+    println("--");
+    println(mk(2).take());
+    println("--");
+    println(mk(3).pick("x"));
+    println("--");
+    println(look(&mk(4)));
+    0
+}
+--- prints
+mk 1
+drop 1
+1
+--
+mk 2
+drop 2
+3
+--
+mk 3
+pick 3
+drop 3
+x
+--
+mk 4
+drop 4
+4
+
+=== `c`
+--- main.iris
+def next(c: &mut i64) -> i64 {
+    *c += 1;
+    return *c
+}
+
+def dbl(x: i64) -> i64 {
+    return x * 2
+}
+
+def both[T](x: i64, t: T) -> T {
+    println(x);
+    return t
+}
+
+def main() -> i64 {
+    var c = 0;
+    println(next(&mut c).dbl());
+    println(c);
+    println(next(&mut c).both("q"));
+    println(c);
+    0
+}
+--- prints
+2
+1
+2
+q
+2
+
+=== `p.n`
+--- main.iris
+record P { n: i64 }
+
+def bump(p: &mut P, by: i64) -> i64 {
+    p.n += by;
+    return p.n
+}
+
+def swapin[T](p: &mut P, x: T) -> T {
+    p.n += 100;
+    return x
+}
+
+def main() -> i64 {
+    var p = P { n: 1 };
+    println((&mut p).bump(3));
+    println(p.n);
+    println((&mut p).swapin("s"));
+    println(p.n);
+    0
+}
+--- prints
+4
+4
+s
+104
+
+=== mutext2
+--- main.iris
+record P { n: i64 }
+
+def bump(p: &mut P, by: i64) -> i64 {
+    p.n += by;
+    return p.n
+}
+
+def main() -> i64 {
+    var p = P { n: 1 };
+    println(p.bump(3));
+    println(p.n);
+    0
+}
+--- refused
+E0101 at 10:13: expected `&mut P`, found `P`
+
+=== `1.one().one().one()`
+--- main.iris
+def one(x: i64) -> i64 {
+    println(f"one {x}");
+    return x + 1
+}
+
+def main() -> i64 {
+    println(1.one().one().one());
+    0
+}
+--- prints
+one 1
+one 2
+one 3
+4
+
+=== `return f"s{*c}"`
+--- main.iris
+def nx(c: &mut i64) -> i64 {
+    *c += 1;
+    return *c
+}
+
+def dbl(x: i64) -> i64 {
+    return x * 2
+}
+
+def up(s: str) -> str {
+    return s + "!"
+}
+
+def main() -> i64 {
+    var c = 0;
+    val xs = [10, 20, 30, 40];
+    println(xs[nx(&mut c)].dbl());
+    println(c);
+    val p = pop_front(&mut c).up();
+    println(p);
+    println(c);
+    0
+}
+
+def pop_front(c: &mut i64) -> str {
+    *c += 1;
+    return f"s{*c}"
+}
+--- prints
+40
+1
+s2!
+2

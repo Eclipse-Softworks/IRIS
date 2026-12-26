@@ -31,6 +31,7 @@ extern def iris_adaptive_adapt_threshold(handle : i64, observed_error : f64) -> 
 extern def iris_adaptive_current_threshold(handle : i64) -> f64 effect ffi
 extern def iris_adaptive_observation_count(handle : i64) -> i64 effect ffi
 extern def iris_adaptive_mean_error(handle : i64) -> f64 effect ffi
+extern def iris_adaptive_squared_error(handle : i64) -> f64 effect ffi
 extern def iris_adaptive_max_error(handle : i64) -> f64 effect ffi
 extern def iris_adaptive_error_count(handle : i64) -> i64 effect ffi
 extern def iris_adaptive_last_risk(handle : i64) -> f64 effect ffi
@@ -67,7 +68,7 @@ pub def unc_confidence(u : Uncertainty) -> f64 { u.4 }
 // Adaptive state lifecycle
 // ---------------------------------------------------------------------------
 
-pub def adaptive_new(name : str, n_params : i64, learning_rate : f64, risk_threshold : f64) -> i64 effect ffi {
+pub def adaptive_new(name : &str, n_params : i64, learning_rate : f64, risk_threshold : f64) -> i64 effect ffi {
     iris_adaptive_new(name, n_params, learning_rate, risk_threshold)
 }
 
@@ -108,7 +109,7 @@ pub def adaptive_set_learning_rate(handle : i64, lr : f64) -> i64 effect ffi {
 // ---------------------------------------------------------------------------
 
 /// Predict output for given inputs using current weights.
-pub def adaptive_predict(handle : i64, inputs : list<f64>) -> f64 effect ffi, alloc {
+pub def adaptive_predict(handle : i64, inputs : &list<f64>) -> f64 effect ffi, alloc {
     val n = list_len(inputs)
     var pred = 0.0
     for i in 0 .. n {
@@ -118,7 +119,7 @@ pub def adaptive_predict(handle : i64, inputs : list<f64>) -> f64 effect ffi, al
 }
 
 /// Observe an (input, target) pair and update weights via SGD.
-pub def adaptive_observe(handle : i64, inputs : list<f64>, target : f64) -> i64 effect ffi, alloc {
+pub def adaptive_observe(handle : i64, inputs : &list<f64>, target : f64) -> i64 effect ffi, alloc {
     val pred = adaptive_predict(handle, inputs)
     val error = pred - target
     val lr = adaptive_learning_rate(handle)
@@ -133,7 +134,7 @@ pub def adaptive_observe(handle : i64, inputs : list<f64>, target : f64) -> i64 
 
 /// Train on a batch of (inputs, target) pairs.
 /// `inputs` is a flat list of shape (n_samples * n_features).
-pub def adaptive_train_batch(handle : i64, inputs : list<f64>, n_samples : i64, n_features : i64, targets : list<f64>) -> f64 effect ffi, alloc {
+pub def adaptive_train_batch(handle : i64, inputs : &list<f64>, n_samples : i64, n_features : i64, targets : &list<f64>) -> f64 effect ffi, alloc {
     var total_loss = 0.0
     for s in 0 .. n_samples {
         val row_start = s * n_features
@@ -189,10 +190,13 @@ pub def adaptive_set_risk_threshold(handle : i64, threshold : f64) -> i64 effect
 // Uncertainty estimation (pure IRIS)
 // ---------------------------------------------------------------------------
 
-/// Predict with uncertainty: returns (mean, variance, lower_95, upper_95, confidence)
-pub def adaptive_predict_with_uncertainty(handle : i64, inputs : list<f64>) -> Uncertainty effect ffi, alloc {
+/// Predict with uncertainty: returns (mean, variance, lower_95, upper_95, confidence).
+/// The variance is the mean squared error of the predictions recorded so far
+/// (`adaptive_observe`, `adaptive_train_batch`, `adaptive_record_error`). Until
+/// two are recorded it is infinite and the confidence 0: nothing is known yet.
+pub def adaptive_predict_with_uncertainty(handle : i64, inputs : &list<f64>) -> Uncertainty effect ffi, alloc {
     val mean = adaptive_predict(handle, inputs)
-    val variance = abs(mean) * 0.1 + 0.01
+    val variance = iris_adaptive_squared_error(handle)
     val std_dev = sqrt(variance)
     (mean, variance, mean - 1.96 * std_dev, mean + 1.96 * std_dev, 1.0 / (1.0 + variance))
 }

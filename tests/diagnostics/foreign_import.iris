@@ -1,0 +1,7 @@
+// expect: E0005 at 3:1
+// message: IRIS brings in modules with `bring`, not `import`
+import math
+
+def main() -> i64 {
+    0
+}

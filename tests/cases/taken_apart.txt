@@ -1,0 +1,539 @@
+Tuples and records taken apart by `val (a, b)`, and by a `for` on each pass.
+
+=== the fields of a record, in their order
+--- main.iris
+record Q {
+    a: i64,
+    b: str,
+    c: f64,
+}
+
+def main() -> i64 {
+    val q = Q { a: 1, b: "x", c: 2.5 }
+    val (a, b, c) = q
+    println(f"{a}{b}{c}")
+    println("end")
+    0
+}
+--- prints
+1x2.5
+end
+
+=== a record with a part that needs `drop`
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+record H { g: G, n: i64 }
+
+def main() -> i64 {
+    val h = H { g: G { id: 1 }, n: 2 }
+    val (g, n) = h
+    println(g.id + n)
+    println("end")
+    0
+}
+--- prints
+3
+end
+drop 1
+
+=== fewer names than fields
+--- main.iris
+record Q {
+    a: i64,
+    b: str,
+    c: f64,
+}
+
+def main() -> i64 {
+    val q = Q { a: 1, b: "x", c: 2.5 }
+    val (a, b) = q
+    println(f"{a}{b}")
+    println("end")
+    0
+}
+--- refused
+E0125 at 9:18: `Q` has 3 parts, but 2 names are given for them
+
+=== more names than fields
+--- main.iris
+record Q {
+    a: i64,
+    b: str,
+    c: f64,
+}
+
+def main() -> i64 {
+    val q = Q { a: 1, b: "x", c: 2.5 }
+    val (a, b, c, d) = q
+    println(f"{a}{b}")
+    println("end")
+    0
+}
+--- refused
+E0125 at 9:24: `Q` has 3 parts, but 4 names are given for them
+
+=== fewer names than parts
+--- main.iris
+def main() -> i64 {
+    val (a, b) = (1, 2, 3)
+    println(a + b)
+    println("end")
+    0
+}
+--- refused
+E0125 at 2:18: `(integer, integer, integer)` has 3 parts, but 2 names are given for them
+
+=== more names than parts
+--- main.iris
+def main() -> i64 {
+    val (a, b, c) = (1, 2)
+    println(a + b)
+    println("end")
+    0
+}
+--- refused
+E0125 at 2:21: `(integer, integer)` has 2 parts, but 3 names are given for them
+
+=== a list
+--- main.iris
+def main() -> i64 {
+    val xs: list<i64> = [1, 2]
+    val (a, b) = xs
+    println(a + b)
+    println("end")
+    0
+}
+--- refused
+E0124 at 3:18: only a tuple or a record can be taken apart, but this is `list<i64>`
+
+=== a fixed array
+--- main.iris
+def main() -> i64 {
+    val (a, b) = [1, 2]
+    println(a + b)
+    println("end")
+    0
+}
+--- refused
+E0124 at 2:18: only a tuple or a record can be taken apart, but this is `[integer; 2]`
+
+=== a number
+--- main.iris
+def main() -> i64 {
+    val (a) = 5
+    println(a)
+    println("end")
+    0
+}
+--- refused
+E0124 at 2:15: only a tuple or a record can be taken apart, but this is `i64`
+
+=== a generic function, for one of its types
+--- main.iris
+def firsts[T](x: T) -> i64 {
+    val (a, b) = x
+    println(a)
+    0
+}
+
+def main() -> i64 {
+    firsts((1, 2));
+    firsts((1, 2, 3))
+}
+--- refused
+E0125 at 2:18: `(i64, i64, i64)` has 3 parts, but 2 names are given for them
+
+=== a `for` leaves the list as it is
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+def mk() -> list<(G, i64)> { [(G { id: 1 }, 2), (G { id: 3 }, 4)] }
+
+def main() -> i64 {
+    val gs = mk()
+    for (g, n) in gs { println(g.id + n) }
+    println(gs[1].0.id)
+    println("end")
+    0
+}
+--- prints
+3
+7
+3
+end
+drop 1
+drop 3
+
+=== a list that is made for the loop
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+def mk() -> list<(G, i64)> { [(G { id: 1 }, 2), (G { id: 3 }, 4)] }
+
+def main() -> i64 {
+    for (g, n) in mk() { println(g.id + n) }
+    println("end")
+    0
+}
+--- prints
+3
+7
+drop 1
+drop 3
+end
+
+=== records as elements
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+record H { g: G, n: i64 }
+
+def main() -> i64 {
+    val hs: list<H> = [H { g: G { id: 1 }, n: 2 }]
+    for (g, n) in hs { println(g.id + n) }
+    println("end")
+    0
+}
+--- prints
+3
+end
+drop 1
+
+=== an array, `continue` and a lent part
+--- main.iris
+def inc(n: &mut i64) {
+    *n = *n + 1
+}
+
+def main() -> i64 {
+    for (a, b) in [(1, 2), (3, 4), (5, 6)] {
+        if a == 3 {
+            continue
+        }
+        inc(&mut b)
+        println(a * b)
+    }
+    println("end")
+    0
+}
+--- prints
+3
+35
+end
+
+=== labels
+--- main.iris
+def main() -> i64 {
+    val xs = [(1, "x"), (2, "y"), (3, "z")]
+    for outer (n, s) in xs {
+        for (m, t) in xs {
+            if m == 2 {
+                continue outer
+            }
+            if n == 3 {
+                break outer
+            }
+            println(f"{n}{s}{m}{t}")
+        }
+    }
+    println("end")
+    0
+}
+--- prints
+1x1x
+2y1x
+end
+
+=== a list that grows
+--- main.iris
+def main() -> i64 {
+    val xs: list<(i64, i64)> = [(1, 2)]
+    for (a, b) in xs {
+        if a < 4 { list_push(xs, (a + 1, b * 2)) }
+        println(a + b)
+    }
+    println("end")
+    0
+}
+--- prints
+3
+end
+
+=== parts that are lists
+--- main.iris
+def main() -> i64 {
+    val ps: list<(str, list<i64>)> = [("a", [1, 2]), ("b", [3])]
+    var t = 0
+    for (name, vs) in ps {
+        for v in vs {
+            t += v
+        }
+        list_push(vs, 9)
+        println(f"{name} {t} {len(vs)}")
+    }
+    println(len(ps[0].1))
+    println("end")
+    0
+}
+--- prints
+a 3 3
+b 6 2
+3
+end
+
+=== a part without a name
+--- main.iris
+def main() -> i64 {
+    for (_, b) in [(1, 2), (3, 4)] { println(b) }
+    println("end")
+    0
+}
+--- prints
+2
+4
+end
+
+=== functions as parts
+--- main.iris
+def main() -> i64 {
+    val fs: list<(i64, |i64| -> i64)> = [(1, |x: i64| x + 1), (2, |x: i64| x * 5)]
+    for (n, f) in fs { println(f(n + 2)) }
+    println("end")
+    0
+}
+--- prints
+4
+20
+end
+
+=== a tuple in a tuple
+--- main.iris
+def main() -> i64 {
+    for (a, b) in [((1, 2), 3)] {
+        val (x, y) = a
+        println(x + y + b)
+    }
+    println("end")
+    0
+}
+--- prints
+6
+end
+
+=== a part that is assigned
+--- main.iris
+def main() -> i64 {
+    var i = 0
+    for (a, b) in [(1, 2), (3, 4)] {
+        i += a
+        a = 5
+        println(a + b + i)
+    }
+    println("end")
+    0
+}
+--- prints
+8
+13
+end
+
+=== a generic function
+--- main.iris
+def firsts[A, B](xs: &list<(A, B)>) -> i64 {
+    for (a, b) in xs { println(f"{a} {b}") }
+    0
+}
+
+def main() -> i64 {
+    val xs: list<(i64, str)> = [(1, "x")]
+    val ys: list<(f64, bool)> = [(2.5, true)]
+    firsts(&xs) + firsts(&ys)
+}
+--- prints
+1 x
+2.5 true
+
+=== a part given away that needs `drop`
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+def eat(g: G) { println(f"eat {g.id}") }
+def mk() -> list<(G, i64)> { [(G { id: 1 }, 2), (G { id: 3 }, 4)] }
+
+def main() -> i64 {
+    val gs = mk()
+    for (g, n) in gs { eat(g) }
+    println("end")
+    0
+}
+--- refused
+E0507 at 12:28: cannot move `G` out of a list, which still owns it
+
+=== a part changed that needs `drop`
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+def mk() -> list<(G, i64)> { [(G { id: 1 }, 2), (G { id: 3 }, 4)] }
+
+def main() -> i64 {
+    val gs = mk()
+    for (g, n) in gs {
+        g.id = 9
+        println(g.id)
+    }
+    println("end")
+    0
+}
+--- refused
+E0507 at 11:9: cannot move `G` out of a list, which still owns it
+
+=== a part given away, then read
+--- main.iris
+record P { id: i64, xs: list<i64> }
+def eat(p: P) { println(f"eat {p.id}") }
+def mk() -> list<(P, i64)> { [(P { id: 1, xs: [1] }, 2), (P { id: 3, xs: [1, 2] }, 4)] }
+
+def main() -> i64 {
+    for (p, n) in mk() {
+        eat(p)
+        println(p.id)
+    }
+    println("end")
+    0
+}
+--- refused
+E0382 at 8:17: use of moved value `p`
+
+=== a part given away on every pass
+--- main.iris
+record P { id: i64, xs: list<i64> }
+def eat(p: P) { println(f"eat {p.id}") }
+def mk() -> list<(P, i64)> { [(P { id: 1, xs: [1] }, 2), (P { id: 3, xs: [1, 2] }, 4)] }
+
+def main() -> i64 {
+    for (p, n) in mk() { eat(p) }
+    println("end")
+    0
+}
+--- prints
+eat 1
+eat 3
+end
+
+=== more names than parts in a `for`
+--- main.iris
+def main() -> i64 {
+    for (a, b, c) in [(1, 2), (3, 4)] { println(a) }
+    println("end")
+    0
+}
+--- refused
+E0125 at 2:9: this pattern has 3 parts, but `(i64, i64)` has 2
+
+=== fewer names than parts in a `for`
+--- main.iris
+def main() -> i64 {
+    val xs: list<(i64, i64, i64)> = [(1, 2, 3)]
+    for (a, b) in xs { println(a + b) }
+    println("end")
+    0
+}
+--- refused
+E0125 at 3:9: this pattern has 2 parts, but `(i64, i64, i64)` has 3
+
+=== elements that have no parts
+--- main.iris
+def main() -> i64 {
+    for (a, b) in [1, 2] { println(a) }
+    println("end")
+    0
+}
+--- refused
+E0124 at 2:9: a tuple pattern cannot match `i64`
+
+=== the bytes of a text
+--- main.iris
+def main() -> i64 {
+    for (a, b) in "xy" { println(a) }
+    println("end")
+    0
+}
+--- refused
+E0124 at 2:9: a tuple pattern cannot match `i64`
+
+=== a map
+--- main.iris
+def main() -> i64 {
+    val m: map<str, i64> = { "a": 1 }
+    for (k, v) in m { println(k) }
+    println("end")
+    0
+}
+--- refused
+E0124 at 3:19: `for` cannot iterate `map<str, i64>`: it needs a list, a range or a str
+
+=== a map with one name
+--- main.iris
+def main() -> i64 {
+    val m: map<str, i64> = { "a": 1 }
+    for k in m { println(k) }
+    println("end")
+    0
+}
+--- refused
+E0124 at 3:14: `for` cannot iterate `map<str, i64>`: it needs a list, a range or a str
+
+=== the entries and the keys of a map
+--- main.iris
+def main() -> i64 {
+    val m: map<str, i64> = { "a": 1 }
+    for (k, v) in map_entries(m) { println(f"{k}{v}") }
+    for k in map_keys(m) { println(k) }
+    println("end")
+    0
+}
+--- prints
+a1
+a
+end
+
+=== what a `for` cannot go through
+--- main.iris
+record P { x: i64 }
+
+def main() -> i64 {
+    for v in P { x: 1 } { println(v) }
+    for v in some(1) { println(v) }
+    for v in (1, 2) { println(v) }
+    for v in 1.5 { println(v) }
+    0
+}
+--- refused
+E0124 at 4:14: `for` cannot iterate `P`: it needs a list, a range or a str
+E0124 at 5:14: `for` cannot iterate `option<integer>`: it needs a list, a range or a str
+E0124 at 6:14: `for` cannot iterate `(integer, integer)`: it needs a list, a range or a str

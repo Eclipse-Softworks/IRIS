@@ -1,0 +1,11 @@
+// expect: E0111 at 5:13
+// message: unknown type `i16`
+// fix: def half(n: i32)
+// fix-compiles
+def half(n: i16) -> i64 {
+    0
+}
+
+def main() -> i64 {
+    0
+}

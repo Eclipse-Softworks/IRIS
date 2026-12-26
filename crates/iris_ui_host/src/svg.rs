@@ -337,7 +337,7 @@ fn arc_samples(
     } else if sweep && delta < 0.0 {
         delta += std::f32::consts::TAU;
     }
-    let step_angle = std::f32::consts::PI / 6.0;
+    let step_angle = std::f32::consts::PI / 18.0;
     let steps = ((delta.abs() / step_angle).ceil() as usize).clamp(4, 128);
     let mut out = Vec::with_capacity(steps);
     for i in 1..=steps {
@@ -347,8 +347,10 @@ fn arc_samples(
         }
         let t = delta * (i as f32) / (steps as f32);
         let (st, ct) = t.sin_cos();
-        let px = rx * (ux * ct - uy * st) + cxp;
-        let py = ry * (ux * st + uy * ct) + cyp;
+        // Rotate center-relative coordinates. The final translation by
+        // (cx, cy) already includes the rotated center offset (cxp, cyp).
+        let px = rx * (ux * ct - uy * st);
+        let py = ry * (ux * st + uy * ct);
         out.push((
             cos_phi * px - sin_phi * py + cx,
             sin_phi * px + cos_phi * py + cy,
@@ -393,6 +395,18 @@ mod tests {
             lines >= 4,
             "arc should be sampled into several line segments"
         );
+    }
+
+    #[test]
+    fn quarter_ellipse_stays_on_its_translated_outline() {
+        // The center of this arc is (12, 10), away from the chord midpoint.
+        let samples = arc_samples(20.0, 10.0, 8.0, 5.0, 0.0, false, true, 12.0, 15.0);
+        assert!(samples.len() >= 4);
+        for (x, y) in samples {
+            let radius = ((x - 12.0) / 8.0).hypot((y - 10.0) / 5.0);
+            assert!((radius - 1.0).abs() < 1e-5, "off ellipse at ({x}, {y})");
+            assert!(x >= 12.0 && y >= 10.0);
+        }
     }
 
     #[test]

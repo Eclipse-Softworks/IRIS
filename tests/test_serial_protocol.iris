@@ -133,6 +133,18 @@ def check_port_validation() -> i64 {
     assert(is_ok(zero_baud) == false);
     val neg_baud = serial_configure("/dev/ttyACM0", -1);
     assert(is_ok(neg_baud) == false);
+    // A port that does not exist is an error that names it, not a crash.
+    for port in list("no such/port", "a & echo b") {
+        val expected = "could not open serial port " + port
+        when serial_configure(port, 9600) {
+            ok(_) => panic("configured " + port),
+            err(why) => assert(why == expected, why),
+        }
+        when serial_open(port, 9600) {
+            ok(_) => panic("opened " + port),
+            err(why) => assert(why == expected, why),
+        }
+    }
     0
 }
 

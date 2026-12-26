@@ -1,0 +1,7 @@
+// expect: E0109 at 5:5
+// message: `term_set_color` takes 2 arguments but 1 was given
+
+def main() -> i64 {
+    term_set_color(196)
+    return 0
+}

@@ -1,0 +1,8 @@
+// expect: E0110 at 6:15
+// message: `list_sort` takes a list, but this argument is `i64`
+
+def main() -> i64 {
+    val count = 5
+    list_sort(count)
+    return count
+}

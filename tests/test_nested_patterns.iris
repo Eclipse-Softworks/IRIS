@@ -1,0 +1,133 @@
+// Patterns inside a payload (known-issues #189): variants, options, results,
+// tuples, records, lists, literals and alternatives, at any depth, in `when`,
+// `if let` and `while let`. The first arm that fits wins, a false guard falls
+// through, and a borrowed value stays borrowed.
+
+choice Kind { Add, Mul }
+choice Op { Leaf(i64), Bin(Kind, i64, i64), Opt(option<i64>), Pair(option<i64>, Kind), Text(str) }
+record P { x: i64, o: option<i64> }
+
+def eval(o: Op) -> i64 {
+    when o {
+        Op.Bin(Kind.Add, a, b) => a + b,
+        Op.Bin(_, a, b) => a * b,
+        Op.Leaf(v) => v,
+        _ => 0,
+    }
+}
+def guarded(o: Op) -> i64 {
+    when o {
+        Op.Opt(some(x)) if x > 9 => 9,
+        Op.Opt(some(x)) => x,
+        Op.Opt(none) => 2,
+        _ => 3,
+    }
+}
+def deep(r: result<option<i64>, str>) -> i64 {
+    when r {
+        ok(some(7)) => 7,
+        ok(some(_)) => 4,
+        ok(none) => 1,
+        err("x") => 5,
+        err(e) => len(e),
+    }
+}
+def both(o: Op) -> i64 {
+    when o {
+        Op.Pair(some(1), Kind.Add) => 4,
+        Op.Pair(some(_), Kind.Mul) => 3,
+        Op.Pair(none, _) => 2,
+        Op.Pair(_, _) => 1,
+        _ => 0,
+    }
+}
+def in_tuple(t: (option<option<i64>>, i64)) -> i64 {
+    when t {
+        (some(some(x)), y) if x > y => x,
+        (some(some(_)), _) => 2,
+        (some(none), _) => 7,
+        _ => 1,
+    }
+}
+def size(o: Op) -> i64 {
+    when o {
+        Op.Opt(_) => 1,
+        _ => 0,
+    }
+}
+def whole(o: Op) -> i64 {
+    when o {
+        Op.Opt(some(9)) => 9,
+        other @ _ => size(other),
+    }
+}
+def either(o: option<Op>) -> i64 {
+    when o {
+        some(Op.Leaf(1)) | some(Op.Leaf(2)) => 5,
+        some(_) => 1,
+        none => 0,
+    }
+}
+def record_inside(r: option<P>) -> i64 {
+    when r {
+        some(P { x, o: some(4) }) => x + 1,
+        some(P { x, o: _ }) => x,
+        none => 0,
+    }
+}
+def list_inside(r: result<list<i64>, str>) -> i64 {
+    when r {
+        ok([]) => 0,
+        ok([a, ..rest]) => a * 10 + list_len(rest),
+        err(_) => 9,
+    }
+}
+def borrowed(o: &Op) -> i64 {
+    when o {
+        Op.Pair(some(x), Kind.Mul) => x,
+        Op.Text("k") => 8,
+        Op.Text(s) => len(s),
+        _ => 0,
+    }
+}
+
+def main() -> i64 {
+    assert(eval(Op.Bin(Kind.Add, 3, 4)) == 7)
+    assert(eval(Op.Bin(Kind.Mul, 3, 4)) == 12)
+    assert(eval(Op.Leaf(5)) == 5 && eval(Op.Text("")) == 0)
+    assert(guarded(Op.Opt(some(50))) == 9 && guarded(Op.Opt(some(5))) == 5)
+    assert(guarded(Op.Opt(none)) == 2 && guarded(Op.Leaf(1)) == 3)
+    assert(deep(ok(some(7))) == 7 && deep(ok(some(1))) == 4 && deep(ok(none)) == 1)
+    assert(deep(err("x")) == 5 && deep(err("abc")) == 3)
+    assert(both(Op.Pair(some(1), Kind.Add)) == 4 && both(Op.Pair(some(8), Kind.Mul)) == 3)
+    assert(both(Op.Pair(none, Kind.Add)) == 2 && both(Op.Pair(some(2), Kind.Add)) == 1)
+    assert(in_tuple((some(some(5)), 1)) == 5 && in_tuple((some(some(5)), 9)) == 2)
+    assert(in_tuple((some(none), 9)) == 7 && in_tuple((none, 9)) == 1)
+    assert(whole(Op.Opt(some(9))) == 9 && whole(Op.Opt(some(2))) == 1 && whole(Op.Leaf(1)) == 0)
+    assert(either(some(Op.Leaf(1))) == 5 && either(some(Op.Leaf(2))) == 5)
+    assert(either(some(Op.Leaf(3))) == 1 && either(none) == 0)
+    assert(record_inside(some(P { x: 3, o: some(4) })) == 4)
+    assert(record_inside(some(P { x: 3, o: none })) == 3)
+    assert(list_inside(ok(list(2, 5))) == 21 && list_inside(ok(list())) == 0)
+    val text = Op.Text("abc")
+    assert(borrowed(&text) == 3 && borrowed(&text) == 3)
+    assert(borrowed(&Op.Pair(some(6), Kind.Mul)) == 6 && borrowed(&Op.Text("k")) == 8)
+
+    val r: result<option<i64>, str> = ok(some(6))
+    var z = 0
+    if let ok(some(x)) = r { z = x * 10 }
+    val s: result<option<i64>, str> = ok(none)
+    if let ok(some(x)) = s { z += x } else { z += 4 }
+    assert(z == 64)
+    var o: option<option<i64>> = some(some(3))
+    var digits = 0
+    while let some(some(n)) = o {
+        digits = digits * 10 + n
+        o = if n > 1 { some(some(n - 1)) } else { some(none) }
+    }
+    assert(digits == 321)
+    val pair: result<(i64, i64), str> = ok((1, 2))
+    assert((when pair { ok((a, b)) => a * 10 + b, err(_) => 0 }) == 12)
+    println("nested patterns ok")
+    0
+}

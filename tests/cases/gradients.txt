@@ -1,0 +1,1034 @@
+`tape`, `backward` and `grad`: what a gradient follows, and where it is refused.
+
+=== a helper whose parameter has the name of a lent variable
+--- main.iris
+def bump(k: &mut f64) {
+    *k += 1.0
+}
+
+def scaled(x: f64, k: f64) -> f64 {
+    return x * k
+}
+
+def main() -> i64 {
+    var k = 100.0
+    bump(&mut k)
+    val x = tape(3.0)
+    val y = scaled(x, 2.0)
+    val _ = backward(y)
+    println(to_str(grad(x)))
+    println(k)
+    0
+}
+--- prints
+2
+101
+
+=== a helper that reads program state which the caller hides
+--- main.iris
+var rate: f64 = 2.0
+
+def scaled(x: f64) -> f64 {
+    return x * rate
+}
+
+def main() -> i64 {
+    val rate = 50.0
+    val x = tape(3.0)
+    val y = scaled(x)
+    val _ = backward(y)
+    println(grad(x))
+    println(rate)
+    0
+}
+--- prints
+2
+50
+
+=== a helper that reads a constant which the caller hides
+--- main.iris
+const K: f64 = 2.0
+
+def scaled(x: f64) -> f64 {
+    return x * K
+}
+
+def run(K2: f64) -> f64 {
+    val K = K2
+    val x = tape(3.0)
+    val y = scaled(x)
+    val _ = backward(y)
+    grad(x)
+}
+
+def main() -> i64 {
+    println(run(50.0))
+    0
+}
+--- prints
+2
+
+=== a helper with a variable of the same name
+--- main.iris
+def twice(x: f64) -> f64 {
+    var acc = x
+    acc = acc + x
+    acc
+}
+
+def bump(k: &mut i64) {
+    *k += 1
+}
+
+def main() -> i64 {
+    var acc = 7
+    bump(&mut acc)
+    val x = tape(3.0)
+    val y = twice(x)
+    val _ = backward(y)
+    println(grad(x))
+    println(acc)
+    0
+}
+--- prints
+2
+8
+
+=== a helper that calls a function which the caller hides
+--- main.iris
+def half(v: f64) -> f64 { v / 2.0 }
+
+def f(x: f64) -> f64 {
+    return x * half(8.0)
+}
+
+def main() -> i64 {
+    val half = |v: f64| v * 100.0
+    val x = tape(3.0)
+    val y = f(x)
+    val _ = backward(y)
+    println(grad(x))
+    println(half(1.0))
+    0
+}
+--- prints
+4
+100
+
+=== a helper with a branch, called in a loop
+--- main.iris
+def pick(x: f64, k: f64) -> f64 {
+    val t = k + 1.0
+    if t > 2.0 { x * t } else { x }
+}
+
+def main() -> i64 {
+    var t = 9.0
+    for i in 0..2 {
+        val x = tape(3.0)
+        val y = pick(x, 1.0 + to_f64(i))
+        val _ = backward(y)
+        println(grad(x))
+        t = t + 1.0
+    }
+    println(t)
+    0
+}
+--- prints
+1
+3
+11
+
+=== what a helper makes is dropped when it returns
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+def f(x: f64, n: i64) -> f64 {
+    val g = G { id: n }
+    x * to_f64(g.id)
+}
+
+def main() -> i64 {
+    val g = G { id: 1 }
+    val x = tape(3.0)
+    val y = f(x, 5)
+    println("called")
+    val _ = backward(y)
+    println(grad(x))
+    println(g.id)
+    0
+}
+--- prints
+drop 5
+called
+5
+1
+drop 1
+
+=== what a helper is given is dropped when it returns
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+def f(x: f64, g: G) -> f64 {
+    val r = x * to_f64(g.id)
+    println("in f")
+    return r
+}
+
+def main() -> i64 {
+    val x = tape(3.0)
+    val y = f(x, G { id: 4 })
+    println("called")
+    val _ = backward(y)
+    println(grad(x))
+    0
+}
+--- prints
+in f
+drop 4
+called
+4
+
+=== a helper with a loop
+--- main.iris
+def cube(x: f64) -> f64 {
+    var acc = 1.0
+    for i in 0..3 {
+        acc = acc * x
+    }
+    acc
+}
+
+def main() -> i64 {
+    val x = tape(2.0)
+    val y = cube(x) + x
+    val _ = backward(y)
+    println(grad(x))
+    0
+}
+--- prints
+13
+
+=== a helper that returns early
+--- main.iris
+def early(x: f64) -> f64 {
+    if x > 1.0 {
+        return x * 5.0
+    }
+    x
+}
+
+def main() -> i64 {
+    val x = tape(2.0)
+    val y = early(x) + x
+    val _ = backward(y)
+    println(grad(x))
+    0
+}
+--- prints
+6
+
+=== a loop with `continue` and `break`, a `&mut` parameter, a closure that captures
+--- main.iris
+def norm(xs: &list<f64>, w: f64) -> f64 {
+    var s = 0.0
+    for x in xs {
+        if *x < 0.0 {
+            continue
+        }
+        if *x > 50.0 {
+            break
+        }
+        s += pow(w * *x, 2.0)
+    }
+    sqrt(s)
+}
+
+def bump(t: &mut f64, by: f64) {
+    *t = *t * by
+}
+
+def main() -> i64 {
+    val w = tape(2.0)
+    val xs = [3.0, -1.0, 4.0, 60.0, 7.0]
+    backward(norm(&xs, w))
+    println(grad(w))
+    var acc = w
+    for i in 0..3 { bump(&mut acc, w) }
+    backward(acc)
+    println(grad(w))
+    val f = |a: f64| a * w
+    backward(f(f(w)))
+    println(grad(w))
+    0
+}
+--- prints
+5
+32
+12
+
+=== a branch that takes one of two numbers
+--- main.iris
+def main() -> i64 {
+    val x = tape(2.0)
+    val y = if x > 1.0 { x * 2.0 } else { x }
+    val z = y + x
+    val _ = backward(z)
+    println(grad(x))
+    0
+}
+--- prints
+3
+
+=== a closure with a parameter of the same name
+--- main.iris
+def main() -> i64 {
+    val x = tape(2.0)
+    val y = x * 2.0
+    val z = y + x
+    val _ = backward(z)
+    println(grad(x))
+    val g = |x: f64| x * 3.0
+    println(g(1.0))
+    0
+}
+--- prints
+3
+3
+
+=== a second pass over part of the first
+--- main.iris
+def main() -> i64 {
+    seed(1)
+    val n = 3.0 + random() * 0.0
+    val x = tape(n)
+    val a = x * 2.0
+    val l1 = a * a
+    backward(l1)
+    println(grad(x))
+    val l2 = a * x
+    backward(l2)
+    println(grad(x))
+    0
+}
+--- prints
+24
+12
+
+=== the same pass twice
+--- main.iris
+def main() -> i64 {
+    seed(1)
+    val n = 3.0 + random() * 0.0
+    val x = tape(n)
+    val a = x * 2.0
+    val b = a * a
+    backward(b)
+    println(grad(x))
+    backward(b)
+    println(grad(x))
+    backward(a)
+    println(grad(x))
+    0
+}
+--- prints
+24
+24
+2
+
+=== the number given to `tape` stays plain
+--- main.iris
+def main() -> i64 {
+    seed(1)
+    val n = 3.0 + random() * 0.0
+    val x = tape(n)
+    val y = x * n
+    backward(y)
+    println(grad(x))
+    0
+}
+--- prints
+3
+
+=== a plain number on one way of a branch
+--- main.iris
+def main() -> i64 {
+    seed(1)
+    val n = 3.0 + random() * 0.0
+    val x = tape(n)
+    val pen = if n > 1.0 { x * 2.0 } else { 0.0 }
+    val y = pen + x
+    backward(y)
+    println(grad(x))
+    var extra = 0.0
+    if n > 1.0 {
+        extra = x * x
+    }
+    val z = extra + x
+    backward(z)
+    println(grad(x))
+    0
+}
+--- prints
+3
+7
+
+=== a loop variable that starts as a plain number
+--- main.iris
+def main() -> i64 {
+    seed(1)
+    val n = 3.0 + random() * 0.0
+    val x = tape(n)
+    var reg = 0.0
+    for i in 0..3 {
+        reg = reg + x * x
+    }
+    val y = reg + x
+    backward(y)
+    println(grad(x))
+    0
+}
+--- prints
+19
+
+=== through a lent variable
+--- main.iris
+def add(t: &mut f64, v: f64) {
+    *t += v
+}
+
+def main() -> i64 {
+    seed(1)
+    val n = 3.0 + random() * 0.0
+    val x = tape(n)
+    var t = tape(0.0)
+    add(&mut t, x * 2.0)
+    val y = t + x
+    backward(y)
+    println(grad(x))
+    0
+}
+--- prints
+3
+
+=== a helper with a pass of its own
+--- main.iris
+def slope(v: f64) -> f64 {
+    val t = tape(v)
+    val l = t * t
+    backward(l)
+    return grad(t)
+}
+
+def main() -> i64 {
+    seed(1)
+    val n = 3.0 + random() * 0.0
+    val w = tape(n)
+    val a = w * w
+    val s = slope(n + 1.0)
+    val l = a * s
+    backward(l)
+    println(s)
+    println(grad(w))
+    0
+}
+--- prints
+8
+48
+
+=== a closure called with a plain number
+--- main.iris
+def main() -> i64 {
+    val w = tape(3.0)
+    val a = w * w
+    val f = |k: f64| a * k
+    println(f(2.0))
+    val y = a * 2.0
+    backward(y)
+    println(grad(w))
+    0
+}
+--- prints
+18
+12
+
+=== two passes on every step of a loop
+--- main.iris
+def main() -> i64 {
+    seed(1)
+    val n = 3.0 + random() * 0.0
+    var total = 0.0
+    for i in 0..3 {
+        val w = tape(n)
+        val h = w * w
+        val a = h * 2.0
+        val b = h * h
+        backward(a)
+        val ga = grad(w)
+        backward(b)
+        total = total + ga + grad(w)
+    }
+    println(total)
+    0
+}
+--- prints
+360
+
+=== `backward` in a helper, `grad` after it
+--- main.iris
+def learn(w: f64) -> f64 {
+    val l = w * w
+    backward(l)
+    return l
+}
+
+def main() -> i64 {
+    val w = tape(3.0)
+    println(learn(w))
+    println(grad(w))
+    0
+}
+--- prints
+9
+6
+
+=== `backward` and `grad` in a helper
+--- main.iris
+def step(w: f64) -> f64 {
+    backward(w * w)
+    grad(w)
+}
+
+def main() -> i64 {
+    println(step(tape(3.0)))
+    var w = 1.0
+    for i in 0..50 {
+        w -= 0.1 * step(tape(w))
+    }
+    println(w)
+    0
+}
+--- prints
+6
+0.000014272476927059604
+
+=== recursion, and two functions that call each other
+--- main.iris
+def f(x: f64, n: i64) -> f64 {
+    if n == 0 {
+        return x
+    }
+    f(x * 2.0, n - 1)
+}
+
+def even(x: f64, n: i64) -> f64 { if n == 0 { x } else { odd(x * 3.0, n - 1) } }
+def odd(x: f64, n: i64) -> f64 { if n == 0 { x } else { even(x + 1.0, n - 1) } }
+
+def main() -> i64 {
+    val x = tape(2.0)
+    backward(f(x, 10))
+    println(grad(x))
+    backward(even(x, 4))
+    println(grad(x))
+    val y = x * x
+    backward(y * y)
+    println(grad(y))
+    println(grad(x))
+    0
+}
+--- prints
+1024
+9
+8
+32
+
+=== two leaves with the same value, and a leaf made from another
+--- main.iris
+def main() -> i64 {
+    val x = tape(2.0)
+    val y = tape(2.0)
+    backward(x * 3.0 + y * 5.0)
+    println(grad(x))
+    println(grad(y))
+    val z = tape(x)
+    backward(z * z)
+    println(grad(z))
+    println(grad(x))
+    0
+}
+--- prints
+3
+5
+4
+0
+
+=== loops that carry a taped number over
+--- main.iris
+def main() -> i64 {
+    // a value made on one pass is used on the next
+    val w = tape(2.0)
+    var h = tape(1.0)
+    for t in 0..5 {
+        h = h * w + 1.0
+    }
+    backward(h)
+    println(grad(w))
+    var prev = 0.0
+    var total = 0.0
+    for t in 0..4 {
+        val x = tape(to_f64(t))
+        val loss = x * x + prev * x
+        backward(loss)
+        total += grad(x)
+        prev = loss
+    }
+    println(total)
+    // leaves in a loop used after it
+    var sum = 0.0
+    var last = tape(0.0)
+    for t in 0..4 {
+        val x = tape(1.0)
+        sum += x * x
+        last = x
+    }
+    backward(sum)
+    println(grad(last))
+    0
+}
+--- prints
+129
+19
+2
+
+=== every operation, against a numerical derivative
+--- main.iris
+def check(name: str, g: f64, up: f64, down: f64) {
+    val d = (up - down) / 0.000002
+    if abs(g - d) > 0.0001 * (1.0 + abs(d)) { println(f"{name}: {g}, not {d}") }
+}
+
+def main() -> i64 {
+    seed(1)
+    val n = 2.3 + random() * 0.0
+    val h = 0.000001
+    {
+        val f = |x: f64| sin(x)
+        val x = tape(n)
+        backward(f(x))
+        check("sin", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| cos(x)
+        val x = tape(n)
+        backward(f(x))
+        check("cos", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| tan(x)
+        val x = tape(n)
+        backward(f(x))
+        check("tan", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| exp(x)
+        val x = tape(n)
+        backward(f(x))
+        check("exp", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| log(x)
+        val x = tape(n)
+        backward(f(x))
+        check("log", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| log2(x)
+        val x = tape(n)
+        backward(f(x))
+        check("log2", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| sqrt(x)
+        val x = tape(n)
+        backward(f(x))
+        check("sqrt", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| abs(0.0 - x)
+        val x = tape(n)
+        backward(f(x))
+        check("abs", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| pow(x, 3.0)
+        val x = tape(n)
+        backward(f(x))
+        check("pow", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| pow(3.0, x)
+        val x = tape(n)
+        backward(f(x))
+        check("power of x", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| pow(x, x)
+        val x = tape(n)
+        backward(f(x))
+        check("x to the x", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| min(x, 5.0)
+        val x = tape(n)
+        backward(f(x))
+        check("min", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| min(x, 1.0)
+        val x = tape(n)
+        backward(f(x))
+        check("min, other", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| max(x * x, 3.0)
+        val x = tape(n)
+        backward(f(x))
+        check("max", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| clamp(x * 1.5, 0.0, 10.0)
+        val x = tape(n)
+        backward(f(x))
+        check("clamp", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| (x * 4.0) % 3.0
+        val x = tape(n)
+        backward(f(x))
+        check("remainder", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| 7.5 % x
+        val x = tape(n)
+        backward(f(x))
+        check("remainder by x", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| x / (x + 1.0)
+        val x = tape(n)
+        backward(f(x))
+        check("quotient", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| 3.0 / x
+        val x = tape(n)
+        backward(f(x))
+        check("divided by x", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| -x * x
+        val x = tape(n)
+        backward(f(x))
+        check("negative", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| floor(x) + x
+        val x = tape(n)
+        backward(f(x))
+        check("floor", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| round(x) * x
+        val x = tape(n)
+        backward(f(x))
+        check("round", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| (if x > 1.0 { x * x } else { 3.0 })
+        val x = tape(n)
+        backward(f(x))
+        check("if", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| (
+            when x to i64 {
+                2 => x * 5.0,
+                _ => x
+            }
+        )
+        val x = tape(n)
+        backward(f(x))
+        check("when", grad(x), f(n + h), f(n - h))
+    }
+    {
+        val f = |x: f64| x - x
+        val x = tape(n)
+        backward(f(x))
+        check("nothing", grad(x), f(n + h), f(n - h))
+    }
+    println("checked")
+    0
+}
+--- prints
+checked
+
+=== a graph used after an `await`
+--- main.iris
+bring std.async
+
+async def f() -> f64 {
+    val x = tape(3.0)
+    val y = x * x
+    await async_sleep(2)
+    val z = y * 2.0
+    backward(z)
+    grad(x)
+}
+
+def main() -> i64 {
+    println(to_str(await f()))
+    0
+}
+--- prints
+12
+
+=== a task that waits while others make passes
+--- main.iris
+bring std.async
+
+async def waits() -> f64 {
+    val x = tape(3.0)
+    val y = x * x
+    await async_sleep(20)
+    val z = y * x
+    backward(z)
+    grad(x)
+}
+
+def other(n: f64) -> f64 {
+    val t = tape(n);
+    val l = t * t;
+    backward(l);
+    grad(t)
+}
+
+async def busy() -> f64 {
+    var s = 0.0
+    for i in 0..50 {
+        s += other(to_f64(i));
+        await async_yield()
+    }
+    s
+}
+
+def main() -> i64 {
+    val a = waits()
+    val b = waits()
+    val c = busy()
+    println(to_str(other(5.0)))
+    println(to_str(await c))
+    println(to_str(await a + await b))
+    println(to_str(other(6.0)))
+    0
+}
+--- prints
+10
+2450
+54
+12
+
+=== a generic helper
+--- main.iris
+def half[T](a: T, b: T) -> T { a * b }
+
+def main() -> i64 {
+    val x = tape(1.5)
+    val y = half(x, x)
+    backward(y)
+    println(grad(x))
+    0
+}
+--- prints
+3
+
+=== a dual number
+--- main.iris
+def main() -> i64 {
+    val x = grad(2.0)
+    val y = x * x + x
+    println(y.value)
+    println(y.grad)
+    0
+}
+--- prints
+6
+5
+
+=== nothing taped went in
+--- main.iris
+def main() -> i64 {
+    val w = 3.0
+    val y = w * 2.0
+    backward(y)
+    0
+}
+--- refused
+E0132 at 4:5: `backward` needs a number computed from `tape(..)`, and this one is not
+
+=== a helper with a pass, given a plain number
+--- main.iris
+def step(w: f64) -> f64 {
+    backward(w * w)
+    grad(w)
+}
+
+def main() -> i64 {
+    println(step(3.0))
+    0
+}
+--- refused
+E0132 at 2:5: `backward` needs a number computed from `tape(..)`, and this one is not
+
+=== through a list
+--- main.iris
+def main() -> i64 {
+    val ws = [tape(1.0), tape(2.0)]
+    var l = 0.0
+    for w in ws {
+        l += w * w
+    }
+    backward(l)
+    0
+}
+--- refused
+E0132 at 7:5: `backward` cannot follow the gradient of this number: it went through an array or a list
+
+=== through program state
+--- main.iris
+var rate: f64 = 0.0
+
+def main() -> i64 {
+    val x = tape(1.5)
+    rate = x * 2.0
+    backward(rate)
+    0
+}
+--- refused
+E0132 at 6:5: `backward` cannot follow the gradient of this number: it went through program state
+
+=== through a list of closures
+--- main.iris
+def main() -> i64 {
+    val fs = [|x: f64| x * 2.0, |x: f64| x * 3.0]
+    val x = tape(1.5)
+    val y = fs[1](x)
+    backward(y)
+    0
+}
+--- refused
+E0132 at 5:5: `backward` cannot follow the gradient of this number: it went through a closure
+
+=== through a `dyn` value
+--- main.iris
+trait Layer {
+    def run(self: &Self, x: f64) -> f64
+}
+
+record Scale { by: f64 }
+
+impl Layer for Scale {
+    def run(self: &Scale, x: f64) -> f64 { x * self.by }
+}
+
+impl Scale {
+    def twice(self: &Scale, x: f64) -> f64 { self.run(self.run(x)) }
+}
+
+def main() -> i64 {
+    val s = Scale { by: 3.0 }
+    val x = tape(2.0)
+    backward(s.twice(x))
+    println(grad(x))
+    val d: dyn Layer = Scale { by: 5.0 }
+    backward(d.run(x))
+    0
+}
+--- refused
+E0132 at 21:5: `backward` cannot follow the gradient of this number: it went through a `dyn` value
+
+=== through a result
+--- main.iris
+def f(x: f64) -> result<f64, str> { if x > 0.0 { ok(x * x) } else { err("neg") } }
+
+def g(x: f64) -> result<f64, str> {
+    val y = f(x)?
+    backward(y)
+    ok(grad(x))
+}
+
+def main() -> i64 {
+    when g(tape(2.0)) {
+        ok(v) => println(v),
+        err(e) => println(e)
+    }
+    0
+}
+--- refused
+E0132 at 5:5: `backward` cannot follow the gradient of this number: it went through a result
+
+=== a rounded number
+--- main.iris
+def main() -> i64 {
+    val x = tape(1.5)
+    val y = round(x * 3.0)
+    backward(y)
+    0
+}
+--- refused
+E0132 at 4:5: `backward` needs a number that changes with the `tape(..)` values, and a rounded one does not
+
+=== a whole number
+--- main.iris
+def main() -> i64 {
+    val x = tape(1.5)
+    backward((x * 3.0) to i64)
+    0
+}
+--- refused
+E0132 at 3:5: `backward` needs a number that changes with the `tape(..)` values, and a rounded one does not
+
+=== `pow` of a dual number
+--- main.iris
+def main() -> i64 {
+    seed(1)
+    val n = 2.0 + random() * 0.0
+    val x = grad(n)
+    val y = pow(x, 3.0)
+    println(y.grad)
+    println("want 12")
+    0
+}
+--- refused
+E0202 at 5:13: `grad<f64>` has no `pow`
+
+=== `sin` of a dual number
+--- main.iris
+def main() -> i64 {
+    seed(1)
+    val n = 2.0 + random() * 0.0
+    val x = grad(n)
+    val y = sin(x)
+    println(y.grad)
+    println("want -0.4161468365471424")
+    0
+}
+--- refused
+E0202 at 5:13: `grad<f64>` has no `sin`

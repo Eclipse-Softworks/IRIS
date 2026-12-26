@@ -8,10 +8,10 @@
 //!
 //! | Layer                          | ONNX                                     | Parameters (`--weights` keys)         |
 //! |--------------------------------|------------------------------------------|---------------------------------------|
-//! | `Dense` / `Linear(units)`      | `MatMul` + `Add`                         | `.weight` [in, units], `.bias` [units] |
-//! | `Conv2D(filters, kernel_size, stride, padding)` | `Conv`                  | `.weight` [filters, c, k, k], `.bias` [filters] |
-//! | `BatchNorm`                    | `BatchNormalization` (channel axis 1)    | `.scale` `.bias` `.mean` `.var` [c]   |
-//! | `LayerNorm`                    | `LayerNormalization` (last axis)         | `.scale` `.bias` [d]                  |
+//! | `Dense` / `Linear(units)`      | `MatMul` + `Add`                         | `.weight` `[in, units]`, `.bias` `[units]` |
+//! | `Conv2D(filters, kernel_size, stride, padding)` | `Conv`                  | `.weight` `[filters, c, k, k]`, `.bias` `[filters]` |
+//! | `BatchNorm`                    | `BatchNormalization` (channel axis 1)    | `.scale` `.bias` `.mean` `.var` `[c]`   |
+//! | `LayerNorm`                    | `LayerNormalization` (last axis)         | `.scale` `.bias` `[d]`                  |
 //! | `Embedding(vocab, embed_dim)`  | `Gather`                                 | `.weight` [vocab, embed_dim]          |
 //! | `ReLU` `Sigmoid` `Tanh`        | `Relu` `Sigmoid` `Tanh`                  |                                       |
 //! | `GELU`                         | `0.5 x (1 + erf(x / sqrt 2))` (opset 17) |                                       |

@@ -1,41 +1,56 @@
 // src/stdlib/ffi.iris -- IRIS standard FFI (Foreign Function Interface) library
 //
 // Supports C, Python, and Rust interop for dynamic library calls and scripting.
+// A call into another library is only as safe as what it is told: a wrong type or
+// a too small cell can end the program.
 
 // ── C / Native FFI ──
 
 /// Open a dynamic library (.dll / .so / .dylib).
-/// Returns a handle (i64), or -1 on error.
-// Open a shared library. Returns a handle, or a non-positive sentinel on
-// failure.
-//
-// The two backends disagree on which sentinel: the interpreter returns -1 and
-// native returns 0. Every guard in this module therefore rejects both. Testing
-// only `== -1` meant a failed `lib_open` passed the guard natively, and each
-// subsequent call failed separately against a null handle -- the failure
-// surfaced far from its cause. See known-issues #41.
-pub def lib_open(path: str) -> i64 effect ffi {
+/// Returns a handle, or 0 when the library cannot be loaded.
+// Until 2026-12-25 the interpreter returned -1 here and native code 0
+// (known-issues #41). The guards in this module still refuse both.
+pub def lib_open(path: &str) -> i64 effect ffi {
     ffi_open(path)
+}
+
+/// Open the first of these libraries that can be loaded, for a library that has
+/// another name on each system.
+pub def lib_open_any(paths: &list<str>) -> result<i64, str> effect ffi, alloc {
+    for path in paths {
+        val handle = ffi_open(path)
+        if handle != 0 && handle != -1 {
+            return ok(handle)
+        }
+    }
+    return err("none of these libraries can be loaded: " + join(paths, ", "))
+}
+
+/// Whether a loaded library has a function of this name. `lib_call`, `call_i64`
+/// and the others below give -1, 0.0 or "" for a missing function, just as a real
+/// one may; the `c_call_*` functions give an error.
+pub def lib_has(handle: i64, func_name: &str) -> bool effect ffi {
+    ffi_has(handle, func_name)
 }
 
 /// Call a zero-argument function in a loaded library.
 /// Returns i64 result.
-pub def lib_call(handle: i64, func_name: str) -> i64 effect ffi {
+pub def lib_call(handle: i64, func_name: &str) -> i64 effect ffi {
     ffi_call(handle, func_name)
 }
 
 /// Call a function with an i64 argument, returning i64.
-pub def call_i64(handle: i64, func_name: str, a1: i64) -> i64 effect ffi {
+pub def call_i64(handle: i64, func_name: &str, a1: i64) -> i64 effect ffi {
     ffi_call_i64(handle, func_name, a1)
 }
 
 /// Call a function returning f64.
-pub def call_f64(handle: i64, func_name: str, a1: i64) -> f64 effect ffi {
+pub def call_f64(handle: i64, func_name: &str, a1: i64) -> f64 effect ffi {
     ffi_call_f64(handle, func_name, a1)
 }
 
 /// Call a function returning a string.
-pub def call_str(handle: i64, func_name: str) -> str effect ffi, alloc {
+pub def call_str(handle: i64, func_name: &str) -> str effect ffi, alloc {
     ffi_call_str(handle, func_name)
 }
 
@@ -141,7 +156,7 @@ pub def out_set_f32(cell: i64, index: i64, v: f64) -> i64 effect ffi {
 }
 
 /// Copy raw UTF-8 bytes of `data` into `cell` at `byte_offset`. Returns bytes copied.
-pub def out_write_bytes(cell: i64, byte_offset: i64, data: str) -> i64 effect ffi {
+pub def out_write_bytes(cell: i64, byte_offset: i64, data: &str) -> i64 effect ffi {
     ffi_out_write_bytes(cell, byte_offset, data)
 }
 
@@ -150,22 +165,261 @@ pub def out_str_range(cell: i64, byte_offset: i64, byte_len: i64) -> str effect 
     ffi_out_get_str_range(cell, byte_offset, byte_len)
 }
 
+/// Read `n` f64 values from the start of a cell.
+pub def out_f64s(cell: i64, n: i64) -> list<f64> effect ffi, alloc {
+    val out: list<f64> = list()
+    for i in 0..min(n, ffi_out_len(cell) / 8) {
+        list_push(out, ffi_out_get_f64(cell, i));
+    }
+    return out
+}
+
+/// Read `n` i64 values from the start of a cell.
+pub def out_i64s(cell: i64, n: i64) -> list<i64> effect ffi, alloc {
+    val out: list<i64> = list()
+    for i in 0..min(n, ffi_out_len(cell) / 8) {
+        list_push(out, ffi_out_get_i64(cell, i));
+    }
+    return out
+}
+
+/// Allocate a cell that holds these f64 values, for a `const double*`.
+/// The caller must `out_free` it.
+pub def out_from_f64s(values: &list<f64>) -> i64 effect ffi, alloc {
+    val cell = ffi_out_new(max(len(values), 1) * 8)
+    for i in 0..len(values) {
+        ffi_out_set_f64(cell, i, values[i]);
+    }
+    return cell
+}
+
+/// Allocate a cell that holds these i64 values, for a `const int64_t*`.
+/// The caller must `out_free` it.
+pub def out_from_i64s(values: &list<i64>) -> i64 effect ffi, alloc {
+    val cell = ffi_out_new(max(len(values), 1) * 8)
+    for i in 0..len(values) {
+        ffi_out_set_i64(cell, i, values[i]);
+    }
+    return cell
+}
+
+// ── Calls with every kind of argument ────────────────────────────────────────
+//
+// C passes a `double` in another register than a whole number, and leaves half of
+// the register undefined when it returns an `int`. `call_i64` and `call_f64` know
+// nothing of this: they pass whole numbers and pointers only, and read all of the
+// register. These functions are told the types:
+//
+//     val m = lib_open_any(&list("msvcrt.dll", "libm.so.6", "libSystem.dylib"))?
+//     val p = c_call_f64(m, "pow", &list(CArg.Real(2.0), CArg.Real(10.0)))?   // 1024.0
+
+/// An argument of a C function.
+pub choice CArg {
+    /// `int64_t`, `int`, `size_t`, `bool`, or a pointer such as a cell.
+    Int(i64),
+    /// `double`
+    Real(f64),
+    /// `float`
+    Real32(f64),
+    /// `const char*`. It is valid during the call only.
+    Text(str),
+}
+
+// Calls with the arguments in a cell, and gives that cell back with the result in
+// its first slot. `gives`: 0 nothing, 1 i64, 2 int, 3 double, 4 float, 5 bool.
+def c_call(
+    handle: i64,
+    func_name: &str,
+    args: &list<CArg>,
+    gives: i64,
+) -> result<i64, str> effect ffi, alloc {
+    if handle == 0 || handle == -1 {
+        return err("cannot call " + func_name + ": the library is not loaded")
+    }
+    if len(args) > 24 {
+        return err("cannot call " + func_name + ": at most 24 arguments can be passed")
+    }
+    val cell = ffi_out_new(max(len(args), 1) * 8)
+    val texts: list<i64> = list()
+    var reals = 0
+    var bit = 1
+    for i in 0..len(args) {
+        when args[i] {
+            CArg.Int(v) => {
+                ffi_out_set_i64(cell, i, v);
+            },
+            CArg.Real(v) => {
+                ffi_out_set_f64(cell, i, v);
+                reals = reals + bit
+            },
+            CArg.Real32(v) => {
+                ffi_out_set_f32(cell, i * 2, v);
+                reals = reals + bit
+            },
+            CArg.Text(v) => {
+                // A character takes four bytes at most, and a zero ends the text.
+                val text = ffi_out_new(len(v) * 4 + 1)
+                ffi_out_write_bytes(text, 0, v);
+                ffi_out_set_i64(cell, i, text);
+                list_push(texts, text);
+            },
+        }
+        bit = bit * 2
+    }
+    val code = ffi_call_cell(handle, func_name, cell, len(args), reals, gives)
+    for text in texts {
+        ffi_out_free(text);
+    }
+    if code == 0 {
+        return ok(cell)
+    }
+    ffi_out_free(cell);
+    return err(
+        if code == 1 {
+            "the library has no function " + func_name
+        } else {
+            "cannot call " + func_name + ": these arguments do not fit into registers on this system"
+        },
+    )
+}
+
+/// Call a C function that returns `int64_t`, `size_t` or a pointer.
+pub def c_call_i64(
+    handle: i64,
+    func_name: &str,
+    args: &list<CArg>,
+) -> result<i64, str> effect ffi, alloc {
+    val cell = c_call(handle, func_name, args, 1)?
+    val got = ffi_out_get_i64(cell, 0)
+    ffi_out_free(cell);
+    return ok(got)
+}
+
+/// Call a C function that returns `int` or `int32_t`.
+pub def c_call_i32(
+    handle: i64,
+    func_name: &str,
+    args: &list<CArg>,
+) -> result<i64, str> effect ffi, alloc {
+    val cell = c_call(handle, func_name, args, 2)?
+    val got = ffi_out_get_i64(cell, 0)
+    ffi_out_free(cell);
+    return ok(got)
+}
+
+/// Call a C function that returns `double`.
+pub def c_call_f64(
+    handle: i64,
+    func_name: &str,
+    args: &list<CArg>,
+) -> result<f64, str> effect ffi, alloc {
+    val cell = c_call(handle, func_name, args, 3)?
+    val got = ffi_out_get_f64(cell, 0)
+    ffi_out_free(cell);
+    return ok(got)
+}
+
+/// Call a C function that returns `float`.
+pub def c_call_f32(
+    handle: i64,
+    func_name: &str,
+    args: &list<CArg>,
+) -> result<f64, str> effect ffi, alloc {
+    val cell = c_call(handle, func_name, args, 4)?
+    val got = ffi_out_get_f64(cell, 0)
+    ffi_out_free(cell);
+    return ok(got)
+}
+
+/// Call a C function that returns `bool`.
+pub def c_call_bool(
+    handle: i64,
+    func_name: &str,
+    args: &list<CArg>,
+) -> result<bool, str> effect ffi, alloc {
+    val cell = c_call(handle, func_name, args, 5)?
+    val got = ffi_out_get_i64(cell, 0)
+    ffi_out_free(cell);
+    return ok(got != 0)
+}
+
+/// Call a C function that returns nothing. Gives `ok(true)` when it was called.
+pub def c_call_void(
+    handle: i64,
+    func_name: &str,
+    args: &list<CArg>,
+) -> result<bool, str> effect ffi, alloc {
+    val cell = c_call(handle, func_name, args, 0)?
+    ffi_out_free(cell);
+    return ok(true)
+}
+
+// ── Owned libraries and cells ────────────────────────────────────────────────
+
+/// A library that is closed when its owner goes out of scope.
+pub record OwnedLib { handle: i64 = 0 }
+
+impl Drop for OwnedLib {
+    def drop(self: OwnedLib) -> i64 effect ffi {
+        if self.handle != 0 {
+            ffi_close(self.handle);
+        }
+        return 0
+    }
+}
+
+/// A cell that is freed when its owner goes out of scope, also on an early
+/// return: `val c = OwnedCell { cell: out_new(64) }`.
+pub record OwnedCell { cell: i64 = 0 }
+
+impl Drop for OwnedCell {
+    def drop(self: OwnedCell) -> i64 effect ffi {
+        return ffi_out_free(self.cell)
+    }
+}
+
 // ── Python FFI ──
 
 /// Evaluate a Python expression and return the result as a string.
-pub def py_eval(code: str) -> str effect ffi, alloc {
+pub def py_eval(code: &str) -> str effect ffi, alloc {
     python_eval(code)
 }
 
 /// Execute a Python script file or inline code.
 /// Returns exit code (0 on success).
-pub def py_exec(code_or_path: str) -> i64 effect ffi, alloc {
+pub def py_exec(code_or_path: &str) -> i64 effect ffi, alloc {
     python_exec(code_or_path)
 }
 
-/// Call a Python function: `py_call("math", "sqrt", "16")` => "4.0".
-pub def py_call(module: str, func: str, args: str) -> str effect ffi, alloc {
+/// Call a function of a Python module, or of a Python file, with one string:
+/// `py_call("os.path", "basename", "/a/b.txt")` => "b.txt". An exception gives
+/// "error: " and its traceback. For other arguments use `py_call_json`.
+pub def py_call(module: &str, func: &str, args: &str) -> str effect ffi, alloc {
     python_call(module, func, args)
+}
+
+// `text` as Python writes it.
+def py_text(text: &str) -> str effect alloc {
+    val bare = str_replace(str_replace(text, "\\", "\\\\"), "'", "\\'")
+    return "'" + str_replace(str_replace(bare, "\n", "\\n"), "\r", "\\r") + "'"
+}
+
+/// Call a function of a Python module, or of a Python file, with any arguments,
+/// as JSON: a list gives them in order (`"[2, 0.5]"`), an object by name
+/// (`"{\"x\": 2}"`). The answer is JSON too: `py_call_json("math", "pow", "[2, 10]")`
+/// => "1024.0". An exception gives "error: " and its traceback.
+pub def py_call_json(module: &str, func: &str, args: &str) -> str effect ffi, alloc {
+    val m = py_text(module)
+    val f = py_text(func)
+    val given = py_text(args)
+    val file = "i('types').SimpleNamespace(**i('runpy').run_path(" + m + "))"
+    val found = file + " if i('os').path.isfile(" + m + ") else i(" + m + ")"
+    val call = "i('functools').reduce(getattr, " + f + ".split('.'), " + found + ")"
+    val answer = "f(**g) if isinstance(g, dict) else f(*g)"
+    val dumped = "(lambda f, g: i('json').dumps(" + answer + ", ensure_ascii=False))"
+    val run = dumped + "(" + call + ", i('json').loads(" + given + "))"
+    // Through `python_call`, which gives an exception back as text.
+    python_call("builtins", "eval", "(lambda i: " + run + ")(__import__('importlib').import_module)")
 }
 
 /// Get the Python version string.
@@ -177,17 +431,17 @@ pub def py_version() -> str effect ffi, alloc {
 
 /// Open a Rust cdylib (.dll / .so / .dylib).
 /// Uses same mechanism as C FFI.
-pub def rust_open(path: str) -> i64 effect ffi {
+pub def rust_open(path: &str) -> i64 effect ffi {
     rust_lib_open(path)
 }
 
 /// Call a Rust extern "C" function returning i64.
-pub def rust_i64(handle: i64, func_name: str, a1: i64) -> i64 effect ffi {
+pub def rust_i64(handle: i64, func_name: &str, a1: i64) -> i64 effect ffi {
     rust_call_i64(handle, func_name, a1)
 }
 
 /// Call a Rust extern "C" function returning f64.
-pub def rust_f64(handle: i64, func_name: str, a1: i64) -> f64 effect ffi {
+pub def rust_f64(handle: i64, func_name: &str, a1: i64) -> f64 effect ffi {
     rust_call_f64(handle, func_name, a1)
 }
 
@@ -195,19 +449,19 @@ pub def rust_f64(handle: i64, func_name: str, a1: i64) -> f64 effect ffi {
 // These cover the most common BLAS / LAPACK calling patterns.
 
 /// Call a C function with two i64 arguments, returning i64.
-pub def call_i64_2(handle: i64, func_name: str, a1: i64, a2: i64) -> i64 effect ffi {
+pub def call_i64_2(handle: i64, func_name: &str, a1: i64, a2: i64) -> i64 effect ffi {
     ffi_call_i64(handle, func_name, a1, a2)
 }
 
 /// Call a C function with three i64 arguments, returning i64.
-pub def call_i64_3(handle: i64, func_name: str, a1: i64, a2: i64, a3: i64) -> i64 effect ffi {
+pub def call_i64_3(handle: i64, func_name: &str, a1: i64, a2: i64, a3: i64) -> i64 effect ffi {
     ffi_call_i64(handle, func_name, a1, a2, a3)
 }
 
 /// Call a C function with seven i64 arguments, returning i64.
 pub def call_i64_7(
     handle: i64,
-    func_name: str,
+    func_name: &str,
     a1: i64,
     a2: i64,
     a3: i64,
@@ -222,7 +476,7 @@ pub def call_i64_7(
 /// Call a C function with eight i64 arguments, returning i64.
 pub def call_i64_8(
     handle: i64,
-    func_name: str,
+    func_name: &str,
     a1: i64,
     a2: i64,
     a3: i64,
@@ -236,16 +490,16 @@ pub def call_i64_8(
 }
 
 /// Call a C function with two i64 arguments, returning f64.
-pub def call_f64_2(handle: i64, func_name: str, a1: i64, a2: i64) -> f64 effect ffi {
+pub def call_f64_2(handle: i64, func_name: &str, a1: i64, a2: i64) -> f64 effect ffi {
     ffi_call_f64(handle, func_name, a1, a2)
 }
 
 /// Execute a shell command, returning its stdout as a string.
-pub def shell(cmd: str) -> str effect sys, alloc {
+pub def shell(cmd: &str) -> str effect sys, alloc {
     exec_cmd(cmd)
 }
 
 /// Convenience: call a Python module function with a single string argument.
-pub def py_call1(module: str, func: str, arg: str) -> str effect ffi, alloc {
+pub def py_call1(module: &str, func: &str, arg: &str) -> str effect ffi, alloc {
     python_call(module, func, arg)
 }

@@ -46,7 +46,7 @@ pub def nig_update(prior : NormalInvGamma, x : f64) -> NormalInvGamma {
 
 /// Update a Normal-Inverse-Gamma posterior with multiple observations.
 /// Returns the updated posterior.
-pub def nig_update_batch(prior : NormalInvGamma, xs : list<f64>) -> NormalInvGamma effect alloc {
+pub def nig_update_batch(prior : NormalInvGamma, xs : &list<f64>) -> NormalInvGamma effect alloc {
     var post = prior
     for i in 0 .. list_len(xs) {
         post = nig_update(post, list_get(xs, i))
@@ -82,7 +82,8 @@ pub def nig_std_of_mean(post : NormalInvGamma) -> f64 {
     sqrt(beta_n / (lambda_n * (alpha_n - 1.0)))
 }
 
-/// Get the degrees of freedom (posterior alpha)
+/// The posterior alpha, which is half the degrees of freedom: the Student t of
+/// `nig_predictive_interval` has 2 * alpha.
 pub def nig_dof(post : NormalInvGamma) -> f64 {
     post.2
 }
@@ -129,8 +130,9 @@ pub def error_confidence(error : f64, scale : f64) -> f64 {
 }
 
 /// Normalize a list of values into a probability distribution (sum to 1).
-pub def softmax(vals : list<f64>) -> list<f64> effect alloc {
+pub def softmax(vals : &list<f64>) -> list<f64> effect alloc {
     val n = list_len(vals)
+    if n == 0 { return list() }
     var max_val = list_get(vals, 0)
     for i in 1 .. n {
         val v = list_get(vals, i)
@@ -153,7 +155,7 @@ pub def softmax(vals : list<f64>) -> list<f64> effect alloc {
 
 /// Compute the entropy of a categorical distribution given by a list of
 /// probabilities (assumed to sum to approximately 1).
-pub def categorical_entropy(probs : list<f64>) -> f64 effect alloc {
+pub def categorical_entropy(probs : &list<f64>) -> f64 effect alloc {
     var h : f64 = 0.0
     for i in 0 .. list_len(probs) {
         val p = list_get(probs, i)
@@ -174,7 +176,7 @@ pub def categorical_entropy(probs : list<f64>) -> f64 effect alloc {
 /// data — list of observations
 /// data_precision — observation noise precision (1/sigma^2)
 /// Returns posterior mean of mu.
-pub def gaussian_posterior_mean(prior_mean : f64, prior_precision : f64, data : list<f64>, data_precision : f64) -> f64 effect alloc {
+pub def gaussian_posterior_mean(prior_mean : f64, prior_precision : f64, data : &list<f64>, data_precision : f64) -> f64 effect alloc {
     val n = list_len(data)
     if n <= 0 { return prior_mean }
 
@@ -213,18 +215,37 @@ pub def risk_adjusted_predict(prediction : f64, variance : f64, max_tolerable_st
     }
 }
 
+// The share of a standard normal distribution below `z` (Marsaglia's series,
+// right to about 1e-15).
+def normal_below(z : f64) -> f64 {
+    if z < -38.0 { return 0.0 }
+    if z > 38.0 { return 1.0 }
+    var term = z
+    var total = z
+    var before = 0.0
+    var odd = 1.0
+    while total != before {
+        before = total
+        odd = odd + 2.0
+        term = term * z * z / odd
+        total = total + term
+    }
+    val share = 0.5 + total * exp(-0.5 * z * z - 0.9189385332046728)
+    if share < 0.0 { 0.0 } else if share > 1.0 { 1.0 } else { share }
+}
+
 /// Compute the probability that a prediction exceeds a threshold,
 /// assuming Gaussian predictive distribution.
 pub def prob_exceeds_threshold(mean : f64, variance : f64, threshold : f64) -> f64 {
     if variance <= 0.0 {
         if mean > threshold { 1.0 } else { 0.0 }
     } else {
-        if mean > threshold { 0.5 } else { 0.5 }
+        normal_below((mean - threshold) / sqrt(variance))
     }
 }
 
 /// Maximum likelihood estimate of variance from a list of values.
-pub def mle_variance(vals : list<f64>) -> f64 effect alloc {
+pub def mle_variance(vals : &list<f64>) -> f64 effect alloc {
     val n = list_len(vals)
     if n < 2 { return 0.0 }
 
@@ -241,7 +262,7 @@ pub def mle_variance(vals : list<f64>) -> f64 effect alloc {
 }
 
 /// Unbiased (Bessel-corrected) sample variance.
-pub def sample_variance(vals : list<f64>) -> f64 effect alloc {
+pub def sample_variance(vals : &list<f64>) -> f64 effect alloc {
     val n = list_len(vals)
     if n < 2 { return 0.0 }
 
@@ -255,4 +276,432 @@ pub def sample_variance(vals : list<f64>) -> f64 effect alloc {
         sq_sum = sq_sum + diff * diff
     }
     sq_sum / ((n - 1) to f64)
+}
+
+// The logarithm of the gamma function for x > 0 (Lanczos, right to about 1e-14).
+def log_gamma(x: f64) -> f64 effect alloc {
+    val z = x - 1.0
+    val parts = list(676.5203681218851, -1259.1392167224028, 771.3234287776531, -176.6150291621406, 12.507343278686905, -0.13857109526572012, 0.000009984369578019572, 0.00000015056327351493116)
+    var sum = 0.9999999999998099
+    for i in 0..8 { sum = sum + list_get(parts, i) / (z + to_f64(i) + 1.0) }
+    val t = z + 7.5
+    0.9189385332046728 + (z + 0.5) * log(t) - t + log(sum)
+}
+
+// The regularised incomplete beta function by its continued fraction.
+def beta_share(a: f64, b: f64, x: f64) -> f64 effect alloc {
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    if x > (a + 1.0) / (a + b + 2.0) { return 1.0 - beta_share(b, a, 1.0 - x) }
+    val front = exp(log_gamma(a + b) - log_gamma(a) - log_gamma(b) + a * log(x) + b * log(1.0 - x)) / a
+    val tiny = 1.0e-300
+    var c = 1.0
+    var d = 1.0 - (a + b) * x / (a + 1.0)
+    d = 1.0 / (if abs(d) < tiny { tiny } else { d })
+    var f = d
+    for m in 1..500 {
+        val k = to_f64(m)
+        val even = k * (b - k) * x / ((a + 2.0 * k - 1.0) * (a + 2.0 * k))
+        d = 1.0 + even * d
+        d = 1.0 / (if abs(d) < tiny { tiny } else { d })
+        c = 1.0 + even / c
+        c = if abs(c) < tiny { tiny } else { c }
+        f = f * d * c
+        val odd = 0.0 - (a + k) * (a + b + k) * x / ((a + 2.0 * k) * (a + 2.0 * k + 1.0))
+        d = 1.0 + odd * d
+        d = 1.0 / (if abs(d) < tiny { tiny } else { d })
+        c = 1.0 + odd / c
+        c = if abs(c) < tiny { tiny } else { c }
+        val change = d * c
+        f = f * change
+        if abs(change - 1.0) < 0.0000000000000003 { break }
+    }
+    front * f
+}
+
+/// The share of a Student t distribution below `t`.
+pub def student_t_below(t: f64, dof: f64) -> f64 effect throw, alloc {
+    assert(dof > 0.0, "a t distribution needs more than 0 degrees of freedom")
+    val tail = 0.5 * beta_share(0.5 * dof, 0.5, dof / (dof + t * t))
+    if t > 0.0 { 1.0 - tail } else { tail }
+}
+
+/// The value with the share `p` of a Student t distribution below it.
+pub def student_t_quantile(p: f64, dof: f64) -> f64 effect throw, alloc {
+    assert(p > 0.0 && p < 1.0, "a share lies between 0 and 1")
+    if p == 0.5 { return 0.0 }
+    // By symmetry the search runs over positive values only.
+    val upper = if p > 0.5 { p } else { 1.0 - p }
+    var high = 1.0
+    while student_t_below(high, dof) < upper && high < 1.0e300 { high = high * 2.0 }
+    var low = 0.0
+    for _ in 0..200 {
+        val mid = 0.5 * (low + high)
+        if student_t_below(mid, dof) < upper { low = mid } else { high = mid }
+    }
+    val t = 0.5 * (low + high)
+    if p > 0.5 { t } else { 0.0 - t }
+}
+
+/// The range that holds the next observation with probability `level`: the
+/// posterior predictive distribution is a Student t with 2 * alpha degrees of
+/// freedom, so few observations give a wide range.
+pub def nig_predictive_interval(post: NormalInvGamma, level: f64) -> (f64, f64) effect throw, alloc {
+    val (mean, lambda, alpha, beta) = post
+    val half = student_t_quantile(0.5 + 0.5 * level, 2.0 * alpha) * sqrt(beta * (lambda + 1.0) / (lambda * alpha))
+    (mean - half, mean + half)
+}
+
+/// The half width that makes `prediction - width .. prediction + width` hold
+/// the truth with probability at least `level`, whatever the model and the
+/// distribution (split conformal prediction). `errors` are the model's errors
+/// on samples it was not trained on, exchangeable with the ones to come. With
+/// too few of them for that level the width is infinite.
+pub def conformal_width(errors: &list<f64>, level: f64) -> f64 effect alloc, throw {
+    assert(level >= 0.0 && level <= 1.0, "a level lies between 0 and 1")
+    if level == 0.0 { return 0.0 }
+    val sizes: list<f64> = list()
+    for e in errors { list_push(sizes, abs(e)); }
+    val n = list_len(sizes)
+    val rank = ceil(to_f64(n + 1) * level - 0.000000001) to i64
+    if rank > n { return 1.0 / 0.0 }
+    list_sort(sizes);
+    list_get(sizes, rank - 1)
+}
+
+/// How far stated probabilities are from what happens (Guo et al. 2017): the
+/// predictions are grouped into `bins` by confidence, and the gaps between
+/// mean confidence and share of right answers are averaged by group size.
+pub def calibration_error(confidences: &list<f64>, right: &list<bool>, bins: i64) -> f64 effect alloc, throw {
+    val n = list_len(confidences)
+    assert(list_len(right) == n && bins > 0, "every prediction needs a confidence and an outcome")
+    if n == 0 { return 0.0 }
+    val sums: list<f64> = list()
+    for _ in 0..bins { list_push(sums, 0.0); }
+    for i in 0..n {
+        val c = list_get(confidences, i)
+        assert(c >= 0.0 && c <= 1.0, "a confidence lies between 0 and 1")
+        // Groups run from just above their lower edge to their upper edge.
+        val at = max(0, min(bins - 1, (ceil(c * to_f64(bins)) to i64) - 1))
+        list_set(sums, at, list_get(sums, at) + c - (if list_get(right, i) { 1.0 } else { 0.0 }));
+    }
+    var total = 0.0
+    for s in sums { total = total + abs(s) / to_f64(n) }
+    total
+}
+
+/// The mean squared gap between stated probabilities and outcomes (Brier
+/// 1950): 0 is perfect, 0.25 is what always saying 0.5 gives.
+pub def brier_score(probabilities: &list<f64>, happened: &list<bool>) -> f64 effect throw, alloc {
+    val n = list_len(probabilities)
+    assert(list_len(happened) == n, "every probability needs an outcome")
+    var total = 0.0
+    for i in 0..n {
+        val gap = list_get(probabilities, i) - (if list_get(happened, i) { 1.0 } else { 0.0 })
+        total = total + gap * gap / to_f64(n)
+    }
+    total
+}
+
+/// A level that corrects itself when the data drifts (Gibbs and Candes 2021):
+/// ask `conformal_width` for the level this gives, and report after each step
+/// whether the range held the truth.
+pub record AdaptiveLevel { wanted: f64, miss: f64, rate: f64 }
+
+/// Starts at `wanted`, such as 0.9. A larger `rate` follows faster and swings more.
+pub def adaptive_level_new(wanted: f64, rate: f64) -> AdaptiveLevel effect throw {
+    assert(wanted > 0.0 && wanted < 1.0 && rate > 0.0, "a level lies between 0 and 1, and the rate is positive")
+    AdaptiveLevel { wanted: wanted, miss: 1.0 - wanted, rate: rate }
+}
+
+/// The level to use now. It may reach 0 (an empty range) or 1 (an endless one).
+pub def adaptive_level(state: &AdaptiveLevel) -> f64 { max(0.0, min(1.0, 1.0 - state.miss)) }
+
+/// Reports whether the last range held the truth.
+pub def adaptive_level_update(state: &mut AdaptiveLevel, held: bool) -> unit {
+    state.miss = state.miss + state.rate * ((1.0 - state.wanted) - (if held { 0.0 } else { 1.0 }))
+}
+
+// ---------------------------------------------------------------------------
+// Forecasts and scores of classifiers
+// ---------------------------------------------------------------------------
+
+/// How far a normal forecast was from what came, in the units of `x`: 0 for a
+/// certain and right one, and the plain distance for a certain and wrong one
+/// (the CRPS of Gneiting and Raftery 2007). Lower is better, on average only
+/// for a forecast that is both near and honest about its spread.
+pub def crps_normal(mean: f64, variance: f64, x: f64) -> f64 {
+    if variance <= 0.0 { return abs(x - mean) }
+    val std = sqrt(variance)
+    val z = (x - mean) / std
+    std * (z * (2.0 * normal_below(z) - 1.0) + 2.0 * exp(-0.5 * z * z) / 2.5066282746310002 - 0.5641895835477563)
+}
+
+/// The number by which to divide the outputs of a classifier, before softmax, so
+/// that its confidence fits how often it is right (Guo and others 2017). Use rows
+/// it was not trained on. The predicted classes stay the same.
+pub def temperature_fit(logits: &list<list<f64>>, labels: &list<i64>) -> f64 effect alloc, throw {
+    assert(len(logits) == len(labels) && len(labels) > 0, "a list of outputs for each label")
+    // The loss is convex in 1 / temperature: halve the range around its lowest point.
+    var low = 0.001
+    var high = 1000.0
+    for _ in 0..80 {
+        val b = sqrt(low * high)
+        var slope = 0.0
+        for i in 0..len(labels) {
+            val scaled: list<f64> = list()
+            for z in logits[i] { list_push(scaled, z * b); }
+            val p = softmax(scaled)
+            for c in 0..len(p) { slope = slope + p[c] * logits[i][c] }
+            slope = slope - logits[i][labels[i]]
+        }
+        if slope > 0.0 { high = b } else { low = b }
+    }
+    1.0 / sqrt(low * high)
+}
+
+// ---------------------------------------------------------------------------
+// Matrices, row after row in one list
+// ---------------------------------------------------------------------------
+
+// a (n by m) times b (m by p).
+def times(a: &list<f64>, b: &list<f64>, n: i64, m: i64, p: i64) -> list<f64> effect alloc {
+    val out: list<f64> = list()
+    for i in 0..n {
+        for j in 0..p {
+            var s = 0.0
+            for k in 0..m { s = s + a[i * m + k] * b[k * p + j] }
+            list_push(out, s);
+        }
+    }
+    out
+}
+
+def turned(a: &list<f64>, n: i64, m: i64) -> list<f64> effect alloc {
+    val out: list<f64> = list()
+    for j in 0..m { for i in 0..n { list_push(out, a[i * m + j]); } }
+    out
+}
+
+// The lower L with L times L turned = a, or none when a is not positive definite.
+def cholesky(a: &list<f64>, n: i64) -> option<list<f64>> effect alloc {
+    val l: list<f64> = list()
+    for i in 0..n {
+        for j in 0..n {
+            var s = a[i * n + j]
+            if j > i { list_push(l, 0.0); } else {
+                for k in 0..j { s = s - l[i * n + k] * l[j * n + k] }
+                if i == j {
+                    if !(s > 0.0) { return none() }
+                    list_push(l, sqrt(s));
+                } else { list_push(l, s / l[j * n + j]); }
+            }
+        }
+    }
+    some(l)
+}
+
+def solve_lower(l: &list<f64>, n: i64, b: &list<f64>) -> list<f64> effect alloc {
+    val x: list<f64> = list()
+    for i in 0..n {
+        var s = b[i]
+        for k in 0..i { s = s - l[i * n + k] * x[k] }
+        list_push(x, s / l[i * n + i]);
+    }
+    x
+}
+
+// The x with L times L turned times x = b.
+def solve_both(l: &list<f64>, n: i64, b: &list<f64>) -> list<f64> effect alloc {
+    val x = solve_lower(l, n, b)
+    for back in 0..n {
+        val i = n - 1 - back
+        var s = x[i]
+        for k in i + 1..n { s = s - l[k * n + i] * x[k] }
+        list_set(x, i, s / l[i * n + i]);
+    }
+    x
+}
+
+// ---------------------------------------------------------------------------
+// Kalman filter (Kalman 1960)
+// ---------------------------------------------------------------------------
+
+/// What is known of a state of `n` numbers: the best guess, and the covariance
+/// of its error, `n` by `n`, row after row.
+pub record Kalman { state: list<f64>, covariance: list<f64> }
+
+pub def kalman_new(state: list<f64>, covariance: list<f64>) -> Kalman effect throw {
+    assert(len(covariance) == len(state) * len(state), "the covariance has a row and a column for each number")
+    Kalman { state: state, covariance: covariance }
+}
+
+/// Moves on by one step: the state becomes `motion` (n by n) times itself, plus
+/// noise with the covariance `noise` (n by n).
+pub def kalman_predict(filter: &mut Kalman, motion: &list<f64>, noise: &list<f64>) -> unit effect alloc, throw {
+    val moved = times(motion, filter.state, len(filter.state), len(filter.state), 1)
+    kalman_moved(filter, moved, motion, noise)
+}
+
+/// The same for a motion that is not linear: give the state it leads to, and
+/// its derivatives by the old state as `motion` (the extended Kalman filter).
+pub def kalman_moved(filter: &mut Kalman, state: list<f64>, motion: &list<f64>, noise: &list<f64>) -> unit effect alloc, throw {
+    val n = len(filter.state)
+    assert(len(state) == n && len(motion) == n * n && len(noise) == n * n, "a matrix of the motion has the wrong size")
+    val p = times(times(motion, filter.covariance, n, n, n), turned(motion, n, n), n, n, n)
+    for i in 0..n * n { list_set(p, i, p[i] + noise[i]); }
+    filter.state = state
+    filter.covariance = p
+}
+
+/// Takes in a measurement of `m` numbers, which are `sees` (m by n) times the
+/// state plus noise with the covariance `noise` (m by m). It gives the squared
+/// size of the surprise: about `m` on average when the filter is honest, and
+/// much more for a wrong measurement. After an error the filter is unchanged.
+pub def kalman_update(filter: &mut Kalman, sees: &list<f64>, noise: &list<f64>, measured: &list<f64>) -> result<f64, str> effect alloc, throw {
+    val m = len(measured)
+    val n = len(filter.state)
+    assert(len(sees) == m * n, "`sees` has a row for each measured number and a column for each of the state")
+    val expected = times(sees, filter.state, m, n, 1)
+    val gap: list<f64> = list()
+    for i in 0..m { list_push(gap, measured[i] - expected[i]); }
+    kalman_correct(filter, sees, noise, gap, 1.0 / 0.0)
+}
+
+/// As `kalman_update`, with the difference between what was measured and what
+/// was expected. It serves for angles, whose difference must be brought between
+/// -pi and pi, and for measurements that are not linear, with their derivatives
+/// as `sees`. A surprise above `limit` gives an error and changes nothing.
+pub def kalman_correct(filter: &mut Kalman, sees: &list<f64>, noise: &list<f64>, gap: &list<f64>, limit: f64) -> result<f64, str> effect alloc, throw {
+    val m = len(gap)
+    val n = len(filter.state)
+    assert(len(sees) == m * n && len(noise) == m * m, "a matrix of the measurement has the wrong size")
+    val across = times(filter.covariance, turned(sees, m, n), n, n, m)
+    val spread = times(sees, across, m, n, m)
+    for i in 0..m * m { list_set(spread, i, spread[i] + noise[i]); }
+    val l = when cholesky(spread, m) {
+        some(l) => l,
+        none => { return err("the covariance of the measurement is not positive definite") }
+    }
+    val part = solve_lower(l, m, gap)
+    var surprise = 0.0
+    for v in part { surprise = surprise + v * v }
+    if !(surprise <= limit) { return err("the measurement is too far from what was expected: " + to_str(surprise)) }
+    val gain: list<f64> = list()
+    for i in 0..n {
+        val row: list<f64> = list()
+        for j in 0..m { list_push(row, across[i * m + j]); }
+        for v in solve_both(l, m, row) { list_push(gain, v); }
+    }
+    val change = times(gain, gap, n, m, 1)
+    val state: list<f64> = list()
+    for i in 0..n { list_push(state, filter.state[i] + change[i]); }
+    // Joseph's form: rounding cannot make this covariance lose its meaning.
+    val keep = times(gain, sees, n, m, n)
+    for i in 0..n { for j in 0..n { list_set(keep, i * n + j, (if i == j { 1.0 } else { 0.0 }) - keep[i * n + j]); } }
+    val kept = times(times(keep, filter.covariance, n, n, n), turned(keep, n, n), n, n, n)
+    val added = times(times(gain, noise, n, m, m), turned(gain, n, m), n, m, n)
+    val p: list<f64> = list()
+    for i in 0..n { for j in 0..n { list_push(p, 0.5 * (kept[i * n + j] + kept[j * n + i] + added[i * n + j] + added[j * n + i])); } }
+    filter.state = state
+    filter.covariance = p
+    ok(surprise)
+}
+
+// ---------------------------------------------------------------------------
+// Gaussian processes (Rasmussen and Williams 2006, algorithm 2.1)
+// ---------------------------------------------------------------------------
+
+/// A smooth function learned from few rows, which knows where it is unsure. The
+/// work grows with the third power of the rows: for up to some hundreds.
+pub record GaussianProcess {
+    x: list<f64>,
+    n_features: i64,
+    /// How far apart two rows must be to say little about each other.
+    length: f64,
+    /// The standard deviation of the function, and that of the noise on it.
+    spread: f64,
+    noise: f64,
+    mean: f64,
+    /// The logarithm of how likely these three numbers make the data.
+    log_evidence: f64,
+    lower: list<f64>,
+    weights: list<f64>,
+}
+
+def alike(x: &list<f64>, a: i64, y: &list<f64>, b: i64, d: i64, length: f64, spread: f64) -> f64 {
+    var s = 0.0
+    for j in 0..d {
+        val e = (x[a * d + j] - y[b * d + j]) / length
+        s = s + e * e
+    }
+    spread * spread * exp(-0.5 * s)
+}
+
+/// Learns from the rows of `x` (row after row, `n_features` numbers each) and a
+/// value for each. The columns should have similar sizes.
+pub def gp_fit(x: &list<f64>, y: &list<f64>, n_features: i64, length: f64, spread: f64, noise: f64) -> result<GaussianProcess, str> effect alloc, throw {
+    val n = len(y)
+    assert(n > 0 && len(x) == n * n_features, "a value for each row")
+    if !(length > 0.0 && spread > 0.0 && noise >= 0.0) { return err("length and spread must be above 0, and noise not below") }
+    var mean = 0.0
+    for v in y { mean = mean + v / to_f64(n) }
+    val k: list<f64> = list()
+    for i in 0..n { for j in 0..n { list_push(k, alike(x, i, x, j, n_features, length, spread) + (if i == j { noise * noise } else { 0.0 })); } }
+    val l = when cholesky(k, n) {
+        some(l) => l,
+        none => { return err("two rows are too alike: use more noise or a shorter length") }
+    }
+    val t: list<f64> = list()
+    for v in y { list_push(t, v - mean); }
+    val weights = solve_both(l, n, t)
+    var evidence = -0.9189385332046728 * to_f64(n)
+    for i in 0..n { evidence = evidence - 0.5 * t[i] * weights[i] - log(l[i * n + i]) }
+    ok(GaussianProcess {
+        x: x.clone(), n_features: n_features, length: length, spread: spread, noise: noise,
+        mean: mean, log_evidence: evidence, lower: l, weights: weights,
+    })
+}
+
+/// The same, with the length, spread and noise that make the data most likely,
+/// as a search in steps finds them.
+pub def gp_tune(x: &list<f64>, y: &list<f64>, n_features: i64) -> result<GaussianProcess, str> effect alloc, throw {
+    val x_std = max(1.0e-9, sqrt(mle_variance(x)))
+    val y_std = max(1.0e-9, sqrt(mle_variance(y)))
+    var best = gp_fit(x, y, n_features, x_std, y_std, 0.1 * y_std)?
+    var step = 1.0
+    while step > 0.03 {
+        var better = false
+        for way in 0..6 {
+            val f = exp(if way % 2 == 0 { step } else { -step })
+            val length = if way / 2 == 0 { best.length * f } else { best.length }
+            val spread = if way / 2 == 1 { best.spread * f } else { best.spread }
+            val noise = if way / 2 == 2 { max(best.noise * f, 1.0e-6 * y_std) } else { best.noise }
+            if let ok(next) = gp_fit(x, y, n_features, length, spread, noise) {
+                if next.log_evidence > best.log_evidence + 1.0e-6 {
+                    best = next
+                    better = true
+                }
+            }
+        }
+        if !better { step = step / 2.0 }
+    }
+    ok(best)
+}
+
+/// The value expected at a row, and the variance of the error of that. (A new
+/// measurement there varies by `noise` squared more.)
+pub def gp_predict(gp: &GaussianProcess, row: &list<f64>) -> (f64, f64) effect alloc, throw {
+    assert(len(row) == gp.n_features, "the row has another size than those learned")
+    val n = len(gp.weights)
+    val k: list<f64> = list()
+    var mean = gp.mean
+    for i in 0..n {
+        val v = alike(gp.x, i, row, 0, gp.n_features, gp.length, gp.spread)
+        mean = mean + v * gp.weights[i]
+        list_push(k, v);
+    }
+    var variance = gp.spread * gp.spread
+    for v in solve_lower(gp.lower, n, k) { variance = variance - v * v }
+    (mean, max(0.0, variance))
 }

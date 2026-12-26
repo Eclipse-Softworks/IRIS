@@ -9,6 +9,9 @@ use crate::diagnostics::{Diagnostic, Edit, Fix};
 use crate::error::ParseError;
 use crate::parser::lexer::{Span, Spanned, Token};
 
+/// What the parser expects after a statement.
+pub(super) const END_OF_STATEMENT: &str = "a `;` or a new line";
+
 pub fn improve(
     source: &str,
     tokens: &[Spanned<Token>],
@@ -19,6 +22,55 @@ pub fn improve(
         out.push(improve_one(source, tokens, e, i == 0));
     }
     out
+}
+
+/// What a word that starts a definition in other languages means here: the
+/// message, the word to write instead if that is all, and an example.
+fn foreign_definition(word: &str) -> Option<(String, Option<&'static str>, &'static str)> {
+    let (what, instead, help) = match word {
+        "import" | "use" | "using" | "include" | "require" | "from" => (
+            "brings in modules with `bring`",
+            None,
+            "`bring std.math` brings a standard module, `bring \"shapes.iris\"` a file beside this one",
+        ),
+        "struct" => (
+            "declares records with `record`",
+            Some("record"),
+            "`record Point { x: i64, y: i64 }`",
+        ),
+        "enum" | "union" => (
+            "declares variants with `choice`",
+            Some("choice"),
+            "`choice Shape { Circle(f64), Empty }`",
+        ),
+        "class" => (
+            "has records with `impl` blocks",
+            None,
+            "`record Counter { n: i64 }`, then `impl Counter { def next(self) -> i64 { self.n + 1 } }`",
+        ),
+        "interface" | "protocol" => (
+            "declares interfaces with `trait`",
+            Some("trait"),
+            "`trait Shape { def area(self) -> f64 }`",
+        ),
+        "module" | "namespace" | "package" => (
+            "makes each file a module by itself",
+            None,
+            "a part of a file can be one too: `mod shapes { pub def area(..) .. }`",
+        ),
+        "public" | "export" => (
+            "exports with `pub`",
+            Some("pub"),
+            "`pub def area(r: f64) -> f64 { .. }`",
+        ),
+        "let" | "static" | "final" => (
+            "declares constants with `const`",
+            Some("const"),
+            "`const LIMIT: i64 = 5` is a constant, `var count: i64 = 0` a variable that every function shares",
+        ),
+        _ => return None,
+    };
+    Some((format!("IRIS {what}, not `{word}`"), instead, help))
 }
 
 fn improve_one(
@@ -61,6 +113,35 @@ fn improve_one(
                 Diagnostic::error(format!("IRIS declares functions with `def`, not `{word}`"))
                     .with_primary_span(span.start.0, span.end.0, None)
                     .with_fix(Fix::replace("use `def`", span.start.0, span.end.0, "def")),
+            );
+        }
+    }
+
+    // `import x`, `struct P { .. }`: a definition as other languages write it.
+    let names_something = tokens.get(idx + 1).is_some_and(|next| {
+        !next.newline_before && matches!(next.node, Token::Ident(_) | Token::StringLit(_))
+            || matches!(next.node, Token::Def | Token::Record | Token::Choice)
+    });
+    let word = match tok {
+        Token::Ident(word) => word.as_str(),
+        Token::Let => "let",
+        _ => "",
+    };
+    if expects_item && names_something {
+        if let Some((says, instead, help)) = foreign_definition(word) {
+            let found = Diagnostic::error(says).with_primary_span(span.start.0, span.end.0, None);
+            return rich(
+                "E0005",
+                match instead {
+                    Some(instead) => found.with_fix(Fix::replace(
+                        format!("use `{instead}`"),
+                        span.start.0,
+                        span.end.0,
+                        instead,
+                    )),
+                    None => found,
+                }
+                .with_help(help),
             );
         }
     }
@@ -130,6 +211,22 @@ fn improve_one(
                     span.end.0,
                     "==",
                 )),
+        );
+    }
+
+    // `a & b`: there is no such operator, and `&b` alone is a borrow.
+    if matches!(tok, Token::Amp)
+        && matches!(
+            expected.as_str(),
+            END_OF_STATEMENT | "')'" | "']'" | "'{'" | "'}'"
+        )
+        && prev(1).is_some_and(|p| ends_a_value(&p.node))
+    {
+        return rich(
+            "E0005",
+            Diagnostic::error("IRIS has no `&` operator between two values")
+                .with_primary_span(span.start.0, span.end.0, None)
+                .with_help("the bits that two numbers share are `band(a, b)`; two conditions are joined by `a && b`"),
         );
     }
 
@@ -211,6 +308,18 @@ fn improve_one(
 
 fn rich(code: &'static str, diag: Diagnostic) -> ParseError {
     ParseError::rich(code, diag)
+}
+
+fn ends_a_value(tok: &Token) -> bool {
+    matches!(
+        tok,
+        Token::Ident(_)
+            | Token::IntLit(_)
+            | Token::FloatLit(_)
+            | Token::BoolLit(_)
+            | Token::RParen
+            | Token::RBracket
+    )
 }
 
 fn starts_statement(tok: &Token) -> bool {

@@ -1,0 +1,686 @@
+// Portable typesetting for std.ui. All coordinates are logical pixels.
+pub bring std.ui_theme
+
+/// Select a small, non-executing markup language for a label.
+pub choice UiTextFormat {
+    Latex,
+    Markdown,
+    RichText,
+}
+
+/// A positioned glyph run, or a solid rule when text is empty.
+pub record UiTextRun {
+    text: str = "",
+    rect: UiRect,
+    font_size: f64 = 0.0,
+    bold: bool = false,
+    italic: bool = false,
+    monospace: bool = false,
+}
+
+/// Reusable text and geometry, relative to the content area before padding.
+pub record UiTextLayout {
+    text: str,
+    size: UiSize,
+    runs: list<UiTextRun>,
+    style: UiStyle,
+}
+
+// Boxes compose around an axis at y=0. Only the final block has a top-left origin.
+record TypeBox {
+    text: str = "",
+    w: f64 = 0.0,
+    up: f64 = 0.0,
+    down: f64 = 0.0,
+    runs: list<UiTextRun> = list(),
+}
+
+copy record TypeFace {
+    size: f64,
+    bold: bool = false,
+    italic: bool = false,
+    mono: bool = false,
+    underline: bool = false,
+    strike: bool = false,
+    shift: f64 = 0.0,
+}
+
+def type_max(a: f64, b: f64) -> f64 {
+    return if a > b { a } else { b }
+}
+
+def type_move(out: list<UiTextRun>, item: &TypeBox, x: f64, y: f64) -> unit effect alloc {
+    for i in 0..list_len(item.runs) {
+        val run = list_get(item.runs, i)
+        val r = run.rect
+        list_push(
+            out,
+            UiTextRun {
+                rect: UiRect { x: x + r.x, y: y + r.y, w: r.w, h: r.h },
+                text: run.text,
+                font_size: run.font_size,
+                bold: run.bold,
+                italic: run.italic,
+                monospace: run.monospace,
+            },
+        )
+    }
+}
+
+def type_rule(x: f64, y: f64, w: f64, size: f64) -> UiTextRun {
+    val h = type_max(1.0, size * 0.055)
+    return UiTextRun { rect: UiRect { x: x, y: y - h * 0.5, w: w, h: h } }
+}
+
+// No host or font database is required for measurement. Count Unicode scalars,
+// distinguish narrow and wide letters, and keep native shaping within each run.
+def type_advance(ch: &str, mono: bool) -> f64 {
+    if len(ch) >= 3 && !contains("−∑∞∫≈≠≤≥√→←↔±×÷∂∇∈∉∏∪∩∀∃•", ch) {
+        return 1.0
+    }
+    if mono {
+        return 0.61
+    }
+    if contains(" ilI.,:;!'|", ch) {
+        return 0.29
+    }
+    if contains("fjrt()[]{}", ch) {
+        return 0.4
+    }
+    if contains("MWmw@%∑∞∏→←↔", ch) {
+        return 0.91
+    }
+    if contains("ABCDEFGHJKLMNOPQRSTUVWXYZ=<>+−→←↔≤≥≈≠", ch) {
+        return 0.69
+    }
+    return 0.55
+}
+
+def type_word(text: &str, face: TypeFace) -> TypeBox effect alloc {
+    val chars = str_chars(text)
+    var units = 0.0
+    for i in 0..list_len(chars) {
+        units = units + type_advance(list_get(chars, i), face.mono)
+    }
+    val w = units * face.size * if face.bold && !face.mono { 1.06 } else { 1.0 }
+    val h = face.size * 1.32
+    val y = face.shift
+    val runs: list<UiTextRun> = list()
+    if len(text) > 0 {
+        list_push(
+            runs,
+            UiTextRun {
+                text: text.clone(),
+                rect: UiRect { y: y - h * 0.5, w: w, h: h },
+                font_size: face.size,
+                bold: face.bold,
+                italic: face.italic,
+                monospace: face.mono,
+            },
+        )
+        if face.underline { list_push(runs, type_rule(0.0, y + face.size * 0.47, w, face.size)) }
+        if face.strike { list_push(runs, type_rule(0.0, y, w, face.size)) }
+    }
+    return TypeBox { text: text.clone(), runs: runs, w: w, up: h * 0.5 - y, down: h * 0.5 + y }
+}
+
+def type_row(items: &list<TypeBox>, minimum: f64) -> TypeBox effect alloc {
+    val runs: list<UiTextRun> = list()
+    val parts: list<str> = list()
+    var w = 0.0
+    var up = minimum * 0.5
+    var down = up
+    for i in 0..list_len(items) {
+        val item = list_get(items, i)
+        type_move(&mut runs, item, w, 0.0)
+        list_push(parts, item.text)
+        w = w + item.w
+        up = type_max(up, item.up)
+        down = type_max(down, item.down)
+    }
+    return TypeBox { text: join(parts, ""), runs: runs, w: w, up: up, down: down }
+}
+
+def type_fraction(a: TypeBox, b: TypeBox, size: f64) -> TypeBox effect alloc {
+    val w = type_max(a.w, b.w) + size * 0.34
+    val gap = size * 0.12
+    val runs = list(type_rule(0.0, 0.0, w, size))
+    type_move(&mut runs, a, (w - a.w) * 0.5, -gap - a.down)
+    type_move(&mut runs, b, (w - b.w) * 0.5, gap + b.up)
+    return TypeBox {
+        text: "(" + a.text + ")/(" + b.text + ")",
+        runs: runs,
+        w: w,
+        up: gap + a.up + a.down,
+        down: gap + b.up + b.down,
+    }
+}
+
+def type_root(body: TypeBox, size: f64) -> TypeBox effect alloc {
+    val sign = type_word("√", TypeFace { size: type_max(size, (body.up + body.down) * 0.88) })
+    val runs = list(type_rule(sign.w * 0.88, -body.up, body.w + sign.w * 0.2, size))
+    type_move(&mut runs, sign, 0.0, sign.up * 0.67 - body.up)
+    type_move(&mut runs, body, sign.w, 0.0)
+    val pad = type_max(0.0, (sign.up + sign.down - body.up - body.down) * 0.5)
+    return TypeBox {
+        text: "√(" + body.text + ")",
+        runs: runs,
+        w: sign.w + body.w + size * 0.12,
+        up: body.up + sign.up * 0.33,
+        down: body.down + pad,
+    }
+}
+
+def type_scripts(base: TypeBox, hi: TypeBox, lo: TypeBox, size: f64) -> TypeBox effect alloc {
+    val runs: list<UiTextRun> = list()
+    type_move(&mut runs, base, 0.0, 0.0)
+    val top = type_max(base.up * 0.74, hi.down + size * 0.06)
+    val bottom = type_max(base.down * 0.74, lo.up + size * 0.06)
+    type_move(&mut runs, hi, base.w, -top)
+    type_move(&mut runs, lo, base.w, bottom)
+    val high = if len(hi.text) > 0 { "^(" + hi.text + ")" } else { "" }
+    val low = if len(lo.text) > 0 { "_(" + lo.text + ")" } else { "" }
+    return TypeBox {
+        text: base.text + low + high,
+        runs: runs,
+        w: base.w + type_max(hi.w, lo.w) + size * 0.08,
+        up: type_max(base.up, top + hi.up),
+        down: type_max(base.down, bottom + lo.down),
+    }
+}
+
+def type_slice(chars: &list<str>, start: i64, end: i64) -> str effect alloc {
+    val parts: list<str> = list()
+    for i in start..end { list_push(parts, list_get(chars, i)) }
+    return join(parts, "")
+}
+
+def type_at(chars: &list<str>, i: i64) -> str effect alloc {
+    return if i >= 0 && i < list_len(chars) { list_get(chars, i) } else { "" }
+}
+
+record MathAtom {
+    item: TypeBox,
+    next: i64,
+}
+
+def math_symbol(name: &str) -> str effect alloc {
+    val greek = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega"
+    val upper = "Gamma Delta Theta Lambda Xi Pi Sigma Upsilon Phi Psi Omega"
+    val symbols = "sum prod int infty pm times cdot div neq ne le leq ge geq approx equiv to rightarrow leftarrow leftrightarrow partial nabla in notin cup cap forall exists ldots cdots"
+    val names = split(greek + " " + upper + " " + symbols, " ")
+    val glyphs = str_chars("αβγδεζηθικλμνξοπρστυφχψωΓΔΘΛΞΠΣΥΦΨΩ∑∏∫∞±×·÷≠≠≤≤≥≥≈≡→→←↔∂∇∈∉∪∩∀∃…⋯")
+    for i in 0..list_len(names) {
+        if list_get(names, i) == name {
+            return list_get(glyphs, i)
+        }
+    }
+    if len(name) == 1 && contains("#$%&_{}\\", name) {
+        return name.clone()
+    }
+    if name == "," || name == ";" || name == " " {
+        return " "
+    }
+    if name == "quad" {
+        return "    "
+    }
+    if name == "left" || name == "right" {
+        return ""
+    }
+    if contains(" sin cos tan log ln lim min max exp ", " " + name + " ") {
+        return name.clone()
+    }
+    return "\\" + name
+}
+
+def math_skip(chars: &list<str>, start: i64) -> i64 effect alloc {
+    var i = start
+    while type_at(chars, i) == " " {
+        i = i + 1
+    }
+    return i
+}
+
+def math_face(face: TypeFace, name: &str, frac: bool) -> TypeFace {
+    var inner = face
+    if frac {
+        inner.size = type_max(8.0, face.size * 0.86)
+    }
+    if name == "mathbf" || name == "textbf" {
+        inner.bold = true
+    }
+    if name == "mathit" || name == "textit" {
+        inner.italic = true
+    }
+    if name == "mathrm" || name == "text" {
+        inner.italic = false
+    }
+    if name == "texttt" {
+        inner.mono = true
+    }
+    if name == "underline" {
+        inner.underline = true
+    }
+    return inner
+}
+
+def math_command(
+    chars: &list<str>,
+    start: i64,
+    face: TypeFace,
+    depth: i64,
+) -> MathAtom effect alloc {
+    var i = start + 1
+    while i < list_len(chars)
+        && contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", list_get(chars, i)) {
+        i = i + 1
+    }
+    if i == start + 1 && i < list_len(chars) {
+        i = i + 1
+    }
+    val name = type_slice(chars, start + 1, i)
+    val arg = math_skip(chars, i)
+    val frac = name == "frac" || name == "dfrac" || name == "tfrac"
+    val styled = contains(
+        " text mathbf mathrm mathit textbf textit underline texttt ",
+        " " + name + " ",
+    )
+    if type_at(chars, arg) == "{" && (frac || name == "sqrt" || styled) {
+        val inner = math_face(face, name, frac)
+        val a = math_row(chars, arg + 1, inner, depth + 1)
+        if a.next < 0 {
+            return a
+        }
+        if frac {
+            val second = math_skip(chars, a.next)
+            if type_at(chars, second) != "{" {
+                return MathAtom { item: TypeBox {}, next: -1 }
+            }
+            val b = math_row(chars, second + 1, inner, depth + 1)
+            return MathAtom { item: type_fraction(a.item, b.item, face.size), next: b.next }
+        }
+        if name == "sqrt" {
+            return MathAtom { item: type_root(a.item, face.size), next: a.next }
+        }
+        return a
+    }
+    val symbol = math_symbol(name)
+    return MathAtom { item: type_word(symbol, face), next: i }
+}
+
+def math_atom(chars: &list<str>, start: i64, face: TypeFace, depth: i64) -> MathAtom effect alloc {
+    val ch = type_at(chars, start)
+    if ch == "" || ch == "}" {
+        return MathAtom { item: TypeBox {}, next: -1 }
+    }
+    if ch == "{" {
+        return math_row(chars, start + 1, face, depth + 1)
+    }
+    if ch == "\\" {
+        return math_command(chars, start, face, depth)
+    }
+    return MathAtom { item: type_word(ch, face), next: start + 1 }
+}
+
+// Returning -1 preserves incomplete input literally in a live preview.
+def math_row(chars: &list<str>, start: i64, face: TypeFace, depth: i64) -> MathAtom effect alloc {
+    if depth > 12 {
+        return MathAtom { item: TypeBox {}, next: -1 }
+    }
+    val items: list<TypeBox> = list()
+    var i = start
+    while i < list_len(chars) {
+        if list_get(chars, i) == "}" {
+            if depth == 0 {
+                return MathAtom { item: TypeBox {}, next: -1 }
+            }
+            return MathAtom { item: type_row(items, 0.0), next: i + 1 }
+        }
+        val base = math_atom(chars, i, face, depth)
+        if base.next < 0 {
+            return base
+        }
+        i = base.next
+        var hi = TypeBox {}
+        var lo = TypeBox {}
+        var scripted = false
+        while type_at(chars, i) == "^" || type_at(chars, i) == "_" {
+            val high = list_get(chars, i) == "^"
+            var small = face
+            small.size = type_max(8.0, face.size * 0.7)
+            val script = math_atom(chars, math_skip(chars, i + 1), small, depth)
+            if script.next < 0 {
+                return script
+            }
+            if (high && len(hi.text) > 0) || (!high && len(lo.text) > 0) {
+                return MathAtom { item: TypeBox {}, next: -1 }
+            }
+            if high {
+                hi = script.item
+            } else {
+                lo = script.item
+            }
+            scripted = true
+            i = script.next
+        }
+        if scripted {
+            list_push(items, type_scripts(base.item, hi, lo, face.size))
+        } else {
+            list_push(items, base.item)
+        }
+    }
+    return MathAtom { item: type_row(items, 0.0), next: if depth == 0 { i } else { -1 } }
+}
+
+def type_math(source: &str, face: TypeFace) -> TypeBox effect alloc {
+    val n = len(source)
+    val delimited = n >= 4
+        && (
+            (starts_with(source, r"\(") && ends_with(source, r"\)"))
+                || (starts_with(source, r"\[") && ends_with(source, r"\]"))
+                || (starts_with(source, "$$") && ends_with(source, "$$"))
+        )
+    val body = if delimited {
+        slice(source, 2, n - 2)
+    } else if n >= 2 && starts_with(source, "$") && ends_with(source, "$") {
+        slice(source, 1, n - 1)
+    } else {
+        source.clone()
+    }
+    val parsed = math_row(str_chars(body), 0, face, 0)
+    if parsed.next < 0 {
+        return type_word(source, face)
+    }
+    return parsed.item
+}
+
+// Inline formatting is deliberately bounded. Unknown tags and missing closing
+// delimiters stay visible, and code spans bypass the markup and math parsers.
+def type_matches(chars: &list<str>, i: i64, token: &str) -> bool effect alloc {
+    if len(token) == 0 || i + len(token) > list_len(chars) {
+        return false
+    }
+    for k in 0..len(token) {
+        if list_get(chars, i + k) != slice(token, k, k + 1) {
+            return false
+        }
+    }
+    return true
+}
+
+def type_token(chars: &list<str>, i: i64, markdown: bool) -> str effect alloc {
+    val ch = list_get(chars, i)
+    if ch == "\\" && (type_at(chars, i + 1) == "(" || type_at(chars, i + 1) == "[") {
+        return ch + list_get(chars, i + 1)
+    }
+    if ch == "$" {
+        return if type_at(chars, i + 1) == "$" { "$$" } else { "$" }
+    }
+    if markdown {
+        if ch == "_"
+            && i > 0
+            && contains(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+                list_get(chars, i - 1),
+            ) {
+            return ""
+        }
+        if ch == "*" || ch == "_" || ch == "~" || ch == "`" {
+            if type_at(chars, i + 1) == ch {
+                return ch + ch
+            }
+            if ch != "~" {
+                return ch
+            }
+        }
+    } else if ch == "<" {
+        val tags = list(
+            "<b>",
+            "<i>",
+            "<s>",
+            "<u>",
+            "<code>",
+            "<sup>",
+            "<sub>",
+            "<br>",
+            "<strong>",
+            "<em>",
+        )
+        for k in 0..list_len(tags) {
+            val tag = list_get(tags, k)
+            if type_matches(chars, i, tag) {
+                return tag
+            }
+        }
+    }
+    return ""
+}
+
+def type_face(face: TypeFace, token: &str) -> TypeFace {
+    var next = face
+    if token == "**" || token == "__" || token == "<b>" || token == "<strong>" {
+        next.bold = true
+    }
+    if token == "*" || token == "_" || token == "<i>" || token == "<em>" {
+        next.italic = true
+    }
+    if token == "~~" || token == "<s>" {
+        next.strike = true
+    }
+    if token == "<u>" {
+        next.underline = true
+    }
+    if token == "<sub>" || token == "<sup>" {
+        next.shift = if token == "<sup>" { -face.size * 0.38 } else { face.size * 0.26 }
+        next.size = type_max(8.0, face.size * 0.72)
+    }
+    return next
+}
+
+def type_close(chars: &list<str>, start: i64, token: &str) -> i64 effect alloc {
+    val end = if token == r"\(" {
+        r"\)"
+    } else if token == r"\[" {
+        r"\]"
+    } else if starts_with(token, "<") {
+        "</" + slice(token, 1, len(token))
+    } else {
+        token.clone()
+    }
+    var i = start
+    while i < list_len(chars) {
+        if type_matches(chars, i, end) && (token != "$" || type_at(chars, i - 1) != " ") {
+            return i
+        }
+        i = i + if list_get(chars, i) == "\\" && token != "`" && token != "<code>" { 2 } else { 1 }
+    }
+    return -1
+}
+
+record TypeSpan {
+    chars: list<str>,
+    face: TypeFace,
+    markdown: bool,
+    depth: i64 = 0,
+}
+
+def type_inline(span: TypeSpan, out: list<TypeBox>) -> i64 effect alloc {
+    val chars = span.chars
+    // Repeated incomplete tags during editing need only one unsuccessful scan per tag.
+    val unmatched: map<str, i64> = map()
+    var i = 0
+    while i < list_len(chars) {
+        val ch = list_get(chars, i)
+        val token = type_token(chars, i, span.markdown)
+        val start = i + len(token)
+        if ch == "\\" && i + 1 < list_len(chars) && contains("\\*_~`$<>", list_get(chars, i + 1)) {
+            list_push(out, type_word(list_get(chars, i + 1), span.face))
+            i = i + 2
+        } else if token == "<br>" {
+            list_push(out, TypeBox { text: "\n" })
+            i = start
+        } else if token != "" && span.depth < 10 && !is_some(map_get(unmatched, token)) {
+            val stop = type_close(chars, start, token)
+            if stop < 0 { map_set(unmatched, token.clone(), 1) }
+            if stop <= start {
+                list_push(out, type_word(token, span.face))
+                i = start
+                continue
+            }
+            val body = type_slice(chars, start, stop)
+            if token == "$" || token == "$$" || token == r"\(" || token == r"\[" {
+                list_push(out, type_math(body, span.face))
+            } else if token == "`" || token == "``" || token == "<code>" {
+                var code = span.face
+                code.mono = true
+                list_push(out, type_word(body, code))
+            } else {
+                type_inline(
+                    TypeSpan {
+                        chars: str_chars(body),
+                        face: type_face(span.face, token),
+                        markdown: span.markdown,
+                        depth: span.depth + 1,
+                    },
+                    &mut out,
+                )
+            }
+            i = stop + len(token) + if starts_with(token, "<") { 1 } else { 0 }
+        } else {
+            val first = i
+            i = i + 1
+            while ch != " " && i < list_len(chars) && !contains(" \\$<*_`~", list_get(chars, i)) {
+                i = i + 1
+            }
+            list_push(out, type_word(type_slice(chars, first, i), span.face))
+        }
+    }
+    return 0
+}
+
+def type_paragraph(
+    parts: list<TypeBox>,
+    lines: list<TypeBox>,
+    width: f64,
+    height: f64,
+) -> i64 effect alloc {
+    var row: list<TypeBox> = list()
+    var used = 0.0
+    var spaces = 0
+    var gap = 0.0
+    for i in 0..list_len(parts) {
+        val item = list_get(parts, i)
+        if item.text == " " {
+            spaces = spaces + 1
+            gap = gap + item.w
+            continue
+        }
+        if item.text == "\n" || (width > 0.0 && used > 0.0 && used + gap + item.w > width) {
+            list_push(lines, type_row(row, height))
+            row = list()
+            used = 0.0
+            spaces = 0
+            gap = 0.0
+            if item.text == "\n" {
+                continue
+            }
+        }
+        if gap > 0.0 { list_push(row, TypeBox { text: repeat(" ", spaces), w: gap }) }
+        used = used + gap + item.w
+        list_push(row, item)
+        spaces = 0
+        gap = 0.0
+    }
+    list_push(lines, type_row(row, height))
+    return 0
+}
+
+def type_block(
+    source: &str,
+    format: UiTextFormat,
+    style: UiStyle,
+    face: TypeFace,
+) -> list<TypeBox> effect alloc {
+    val lines: list<TypeBox> = list()
+    val raw = split(source.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    "), "\n")
+    val markdown = format == UiTextFormat.Markdown
+    val pad = if style.pad_x >= 0.0 { style.pad_x } else { style.padding }
+    val width = if style.max_w > 0.0 { type_max(1.0, style.max_w - 2.0 * pad) } else { 0.0 }
+    val height = type_max(style.line_height, face.size * 1.4)
+    var fenced = false
+    for i in 0..list_len(raw) {
+        var line = list_get(raw, i)
+        var font = face
+        if markdown && starts_with(line, "```") {
+            fenced = !fenced
+            continue
+        }
+        if fenced {
+            font.mono = true
+            list_push(lines, type_row(list(type_word(line, font)), height))
+        } else if format == UiTextFormat.Latex {
+            list_push(lines, type_row(list(type_math(line, font)), height))
+        } else {
+            if markdown {
+                var level = 0
+                while level < 6 && level < len(line) && str_index(line, level) == 35 {
+                    level = level + 1
+                }
+                if level > 0 && level < len(line) && str_index(line, level) == 32 {
+                    font.size = face.size * type_max(1.0, 1.8 - to_f64(level) * 0.16)
+                    font.bold = true
+                    line = slice(line, level + 1, len(line))
+                } else if starts_with(line, "- ") || starts_with(line, "* ") {
+                    line = "• " + slice(line, 2, len(line))
+                }
+            }
+            val parts: list<TypeBox> = list()
+            type_inline(
+                TypeSpan { chars: str_chars(line), face: font, markdown: markdown },
+                &mut parts,
+            )
+            type_paragraph(parts, &mut lines, width, height)
+        }
+    }
+    return lines
+}
+
+/// Typeset once and reuse the layout across frames. Set max_w to wrap prose.
+/// Math and code spans are indivisible. Unknown commands render literally.
+pub def ui_typeset(
+    source: &str,
+    format: UiTextFormat,
+    style: UiStyle,
+) -> UiTextLayout effect alloc {
+    val face = TypeFace {
+        size: if style.font_size > 0.0 { style.font_size } else { 14.0 },
+        bold: style.bold,
+        italic: style.italic,
+        mono: style.monospace,
+    }
+    val lines = type_block(source, format, style, face)
+    var w = 0.0
+    for i in 0..list_len(lines) {
+        w = type_max(w, list_get(lines, i).w)
+    }
+    val runs: list<UiTextRun> = list()
+    val parts: list<str> = list()
+    var y = 0.0
+    for i in 0..list_len(lines) {
+        val line = list_get(lines, i)
+        val dx = when style.align {
+            UiAlign.Center => (w - line.w) * 0.5,
+            UiAlign.End => w - line.w,
+            _ => 0.0,
+        }
+        type_move(&mut runs, line, dx, y + line.up)
+        list_push(parts, line.text)
+        y = y + line.up + line.down
+    }
+    return UiTextLayout {
+        text: join(parts, "\n"),
+        runs: runs,
+        size: UiSize { w: w, h: y },
+        style: style,
+    }
+}

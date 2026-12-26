@@ -32,7 +32,7 @@ fn test_version_byte() {
     let src = "def f() -> i64 { 42 }";
     let module = compile_to_module(src, "test").unwrap();
     let bytes = serialize_module(&module);
-    assert_eq!(bytes[4], 1, "version byte must be 1");
+    assert_eq!(bytes[4], 2, "version byte must be 2");
 }
 
 // ---------------------------------------------------------------------------
@@ -142,5 +142,65 @@ def f() -> i64 {
         "larger module ({} bytes) should produce more bytes than small ({} bytes)",
         large_bytes,
         small_bytes
+    );
+}
+
+// ---------------------------------------------------------------------------
+// What a module defines besides its functions
+// ---------------------------------------------------------------------------
+
+/// The module read back prints the same and gives the same bytes again.
+fn same_after_round_trip(src: &str) {
+    let module = compile_to_module(src, "test").unwrap();
+    let bytes = serialize_module(&module);
+    let again = deserialize_module(&bytes).expect("deserialization failed");
+    assert_eq!(bytes, serialize_module(&again));
+    let expected = eval_ir_module(&module).unwrap();
+    assert_eq!(eval_ir_module(&again).unwrap(), expected);
+}
+
+#[test]
+fn test_definitions_round_trip() {
+    same_after_round_trip(
+        r#"
+copy record At { x: i64, y: i64 }
+record Named { name: str, at: At }
+choice Shape { Dot, Circle(f64), Box(i64, i64) }
+trait Area { def area(self: &Self) -> i64 }
+impl Area for Named { def area(self: &Named) -> i64 { return self.at.x * self.at.y } }
+impl Area for At { def area(self: &At) -> i64 { return self.x + self.y } }
+var calls: i64 = 0
+def size(s: Shape) -> i64 {
+    calls += 1
+    return when s { Shape.Dot => 1, Shape.Circle(r) => r to i64, Shape.Box(w, h) => w * h }
+}
+def adder(n: i64) -> |i64| -> i64 { return |x: i64| x + n }
+def main() -> i64 {
+    val all: list<dyn Area> = list(Named { name: "a", at: At { x: 3, y: 4 } }, At { x: 5, y: 6 })
+    var sum = 0
+    for a in all { sum += a.area() }
+    println(f"{sum} {size(Shape.Box(2, 5))} {size(Shape.Circle(7.0))} {size(Shape.Dot)}")
+    println(f"{adder(10)(5)} {calls}")
+    return sum + calls
+}
+"#,
+    );
+}
+
+#[test]
+fn test_recursive_record_round_trip() {
+    same_after_round_trip(
+        r#"
+record Node { value: i64, next: option<Node>, kids: list<Node> }
+def total(n: &Node) -> i64 {
+    var sum = n.value
+    for kid in n.kids { sum += total(&kid) }
+    return sum
+}
+def f() -> i64 {
+    val leaf = Node { value: 4, next: none, kids: list() }
+    return total(&Node { value: 3, next: none, kids: list(leaf) })
+}
+"#,
     );
 }

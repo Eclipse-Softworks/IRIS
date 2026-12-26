@@ -1,0 +1,294 @@
+Parts of an element given away in a loop: each pass has another element.
+
+=== a part of a tuple
+--- main.iris
+record P { id: i64, xs: list<i64> }
+def eat(p: P) { println(f"eat {p.id}") }
+def mk() -> list<(P, i64)> { [(P { id: 1, xs: [1] }, 2), (P { id: 3, xs: [1, 2] }, 4)] }
+
+def main() -> i64 {
+    val ps = mk()
+    for t in ps {
+        when t {
+            (p, n) => eat(p)
+        }
+    }
+    println("end")
+    0
+}
+--- prints
+eat 1
+eat 3
+end
+
+=== an option
+--- main.iris
+record P { id: i64, xs: list<i64> }
+def eat(p: P) { println(f"eat {p.id}") }
+
+def main() -> i64 {
+    val ps: list<option<P>> = [some(P { id: 1, xs: [1] }), none, some(P { id: 2, xs: [1] })]
+    for o in ps { if let some(p) = o { eat(p) } }
+    println("end")
+    0
+}
+--- prints
+eat 1
+eat 2
+end
+
+=== a result
+--- main.iris
+record P { id: i64, xs: list<i64> }
+def eat(p: P) { println(f"eat {p.id}") }
+def mkp(n: i64) -> P { P { id: n, xs: [n] } }
+
+def main() -> i64 {
+    val rs: list<result<P, str>> = [ok(mkp(1)), err("x")]
+    for r in rs {
+        when r {
+            ok(p) => eat(p),
+            err(e) => println(e)
+        }
+    }
+    println("end")
+    0
+}
+--- prints
+eat 1
+x
+end
+
+=== a choice
+--- main.iris
+record P { id: i64, xs: list<i64> }
+choice C { One(P), Nil }
+def eat(p: P) { println(f"eat {p.id}") }
+def mkp(n: i64) -> P { P { id: n, xs: [n] } }
+
+def main() -> i64 {
+    val cs: list<C> = [C.One(mkp(1)), C.Nil]
+    for c in cs {
+        when c {
+            C.One(p) => eat(p),
+            C.Nil => println("nil")
+        }
+    }
+    println("end")
+    0
+}
+--- prints
+eat 1
+nil
+end
+
+=== a field that is an option
+--- main.iris
+record P { id: i64, xs: list<i64> }
+record B { p: P, o: option<P> }
+def eat(p: P) { println(f"eat {p.id}") }
+def mkp(n: i64) -> P { P { id: n, xs: [n] } }
+
+def main() -> i64 {
+    val bs: list<B> = [B { p: mkp(1), o: some(mkp(2)) }]
+    for b in bs { if let some(p) = b.o { eat(p) } }
+    println("end")
+    0
+}
+--- prints
+eat 2
+end
+
+=== an element by its index
+--- main.iris
+record P { id: i64, xs: list<i64> }
+def eat(p: P) { println(f"eat {p.id}") }
+def mkp(n: i64) -> P { P { id: n, xs: [n] } }
+
+def main() -> i64 {
+    val ps: list<option<P>> = [some(mkp(1)), none, some(mkp(2))]
+    for i in 0..3 { if let some(p) = ps[i] { eat(p) } }
+    println("end")
+    0
+}
+--- prints
+eat 1
+eat 2
+end
+
+=== a choice by its index
+--- main.iris
+record P { id: i64, xs: list<i64> }
+choice C { One(P), Nil }
+def eat(p: P) { println(f"eat {p.id}") }
+def mkp(n: i64) -> P { P { id: n, xs: [n] } }
+
+def main() -> i64 {
+    val cs: list<C> = [C.One(mkp(1)), C.Nil]
+    for i in 0..2 {
+        when cs[i] {
+            C.One(p) => eat(p),
+            C.Nil => println("nil")
+        }
+    }
+    println("end")
+    0
+}
+--- prints
+eat 1
+nil
+end
+
+=== the elements of an array
+--- main.iris
+record P { id: i64, xs: list<i64> }
+def eat(p: P) { println(f"eat {p.id}") }
+def mkp(n: i64) -> P { P { id: n, xs: [n] } }
+
+def main() -> i64 {
+    val a = [some(mkp(1)), some(mkp(2))]
+    for o in a { if let some(p) = o { eat(p) } }
+    println("end")
+    0
+}
+--- prints
+eat 1
+eat 2
+end
+
+=== the values of a map
+--- main.iris
+record P { id: i64, xs: list<i64> }
+def eat(p: P) { println(f"eat {p.id}") }
+def mkp(n: i64) -> P { P { id: n, xs: [n] } }
+
+def main() -> i64 {
+    val m: map<str, option<P>> = map()
+    map_set(m, "a", some(mkp(1)))
+    for k in map_keys(m) { if let some(p) = map_get(m, k) { if let some(q) = p { eat(q) } } }
+    println("end")
+    0
+}
+--- prints
+eat 1
+end
+
+=== the same element in an inner loop
+--- main.iris
+record P { id: i64, xs: list<i64> }
+def eat(p: P) { println(f"eat {p.id}") }
+def mkp(n: i64) -> P { P { id: n, xs: [n] } }
+
+def main() -> i64 {
+    val ps: list<option<P>> = [some(mkp(1))]
+    for o in ps {
+        for i in 0..2 { if let some(p) = o { eat(p) } }
+    }
+    println("end")
+    0
+}
+--- refused
+E0382 at 8:50: cannot move `p` because it has already been moved
+
+=== a variable from outside the loop
+--- main.iris
+record P { id: i64, xs: list<i64> }
+def eat(p: P) { println(f"eat {p.id}") }
+def mkp(n: i64) -> P { P { id: n, xs: [n] } }
+
+def main() -> i64 {
+    val o = some(mkp(1))
+    for i in 0..2 { if let some(p) = o { eat(p) } }
+    println("end")
+    0
+}
+--- refused
+E0382 at 7:46: cannot move `p` because it has already been moved
+
+=== twice on one pass
+--- main.iris
+record P { id: i64, xs: list<i64> }
+def eat(p: P) { println(f"eat {p.id}") }
+def mkp(n: i64) -> P { P { id: n, xs: [n] } }
+
+def main() -> i64 {
+    val ps: list<option<P>> = [some(mkp(1)), some(mkp(2))]
+    for o in ps {
+        if let some(p) = o {
+            eat(p)
+            eat(p)
+        }
+    }
+    println("end")
+    0
+}
+--- refused
+E0382 at 10:17: cannot move `p` because it has already been moved
+
+=== a part that needs `drop`
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+def eat(g: G) { println(f"eat {g.id}") }
+def mk() -> list<(G, i64)> { [(G { id: 1 }, 2), (G { id: 3 }, 4)] }
+
+def main() -> i64 {
+    val gs = mk()
+    for t in gs {
+        when t {
+            (g, n) => eat(g)
+        }
+    }
+    println("end")
+    0
+}
+--- refused
+E0507 at 14:27: cannot move `G` out of a list, which still owns it
+
+=== an option of what needs `drop`
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+def eat(g: G) { println(f"eat {g.id}") }
+
+def main() -> i64 {
+    val gs: list<option<G>> = [some(G { id: 1 })]
+    for o in gs { if let some(g) = o { eat(g) } }
+    println("end")
+    0
+}
+--- refused
+E0507 at 11:44: cannot move `G` out of a list, which still owns it
+
+=== a part changed that needs `drop`
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+def mk() -> list<(G, i64)> { [(G { id: 1 }, 2), (G { id: 3 }, 4)] }
+
+def main() -> i64 {
+    val gs = mk()
+    for t in gs {
+        when t {
+            (g, n) => {
+                g.id = 9
+            }
+        }
+    }
+    println("end")
+    0
+}
+--- refused
+E0507 at 12:14: cannot move `G` out of a list, which still owns it

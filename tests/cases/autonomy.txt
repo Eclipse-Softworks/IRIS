@@ -1,0 +1,227 @@
+std.ais, std.rl, std.ml and std.tensor: a missing or broken reading is never
+taken for a good one, and every action can be chosen.
+
+=== a reading that is missing or not a number is critical
+--- main.iris
+bring std.ais
+def main() -> i64 {
+    val bounds = list(
+        viability_bound_new("temp", 10.0, 30.0, 0.0, 50.0, 1.0, 3),
+        viability_bound_new("level", 1.0, 2.0, 0.0, 3.0, 1.0, 4),
+    )
+    val nan = 0.0 / 0.0
+    val readings: list<list<f64>> = [[20.0, 1.5], [nan, 1.5], [20.0, nan], [20.0]]
+    for values in readings {
+        val v = viability_assess(&bounds, values)
+        println(f"safe {v.safe} critical {v.critical} risk {v.risk} action {v.corrective_action}")
+    }
+    println(to_str(viability_predict([1.0, 2.0], [0.5], 2.0)))
+    0
+}
+--- prints
+safe true critical false risk 0 action -1
+safe false critical true risk 1 action 3
+safe false critical true risk 1 action 4
+safe false critical true risk 1 action 4
+[2, 2]
+
+=== a sensor that fails does not switch a safety rule off
+--- main.iris
+bring std.ais
+def main() -> i64 {
+    var p = safety_policy_new()
+    p = safety_forbid_when(p, "hot", 0, ">", 90.0, 1, 1)
+    p = safety_require_when(p, "too hot", 0, ">", 95.0, 2, 5)
+    for value in [20.0, 92.0, 99.0, 0.0 / 0.0] {
+        println(to_str(safety_permitted_now(&p, [value], 3)) + " " + to_str(safety_required(&p, [value])))
+    }
+    var q = safety_policy_new()
+    q = safety_keep_within(q, "band", 0, 0.0, 10.0, 1)
+    val m = wm_new(1, 1, 1.0)
+    println(to_str(safety_permitted(&q, [5.0], &m, [[0.0], [1.0]])) + " " + to_str(safety_permitted(&q, [0.0 / 0.0], &m, [[0.0], [1.0]])))
+    0
+}
+--- prints
+[true, true, true] -1
+[true, false, true] -1
+[true, false, true] 2
+[true, false, true] 2
+[true, true] [false, false]
+
+=== a rule on a variable the state does not have
+--- main.iris
+bring std.ais
+def main() -> i64 {
+    val p = safety_forbid_when(safety_policy_new(), "typo", 7, ">", 1.0, 0, 1)
+    println(to_str(safety_permitted_now(&p, [1.0], 1)))
+    0
+}
+--- stops
+exit 101
+E0406 at 4:20: program panicked: safety rule 'typo': the state has no variable 7
+
+=== one bad sample does not spoil a learned model
+--- main.iris
+bring std.ais
+def main() -> i64 {
+    var m = linear_model_new(1, 1, 1.0, 1.0e6)
+    for i in 1..20 { m = linear_model_update(m, [i to f64], [2.0 * (i to f64)]) }
+    m = linear_model_update(m, [0.0 / 0.0], [1.0])
+    m = linear_model_update(m, [1.0], [1.0 / 0.0])
+    val y = linear_model_predict(&m, [10.0])
+    println(f"{abs(y[0] - 20.0) < 0.001} {m.updates}")
+    0
+}
+--- prints
+true 19
+
+=== a homeostat recovers when its sensor does
+--- main.iris
+bring std.ais
+def main() -> i64 {
+    var h = homeostat_add_var(homeostat_new(), homeovar_new(10.0, 1.0, 0.5))
+    for reading in [10.5, 0.0 / 0.0, 10.0] {
+        val (next, fix) = homeostat_update(&h, [reading], 1.0)
+        h = next
+        println(f"{homeostat_is_safe(&h)} {round(fix[0] * 1000.0)}")
+    }
+    0
+}
+--- prints
+true -275
+false -25
+true -25
+
+=== saved weights come back whole or not at all
+--- main.iris
+bring std.ais
+bring std.fs
+def main() -> i64 {
+    println(to_str(model_save([0.1, -2.5, 1.0e-9], "w.txt")) + " " + to_str(model_load("w.txt")))
+    unwrap(write_text("w.txt", "0.1\noops\n3\n"))
+    println(to_str(len(model_load("w.txt"))) + " " + to_str(len(model_load("not_there.txt"))))
+    var m = linear_model_new(2, 1, 0.5, 10.0)
+    m = linear_model_update(m, [1.0, 2.0], [3.0])
+    println(to_str(linear_model_save(&m, "m.txt")))
+    val back = unwrap(linear_model_load("m.txt"))
+    println(to_str(back.w == m.w && back.p == m.p && back.updates == 1))
+    val text = unwrap(read_text("m.txt"))
+    unwrap(write_text("m.txt", text.replace("0.5", "half")))
+    println(to_str(is_some(linear_model_load("m.txt"))))
+    unwrap(write_text("m.txt", "iris-linear-model 1\n-1\n1\n1\n1\n0\n0\n"))
+    println(to_str(is_some(linear_model_load("m.txt"))))
+    val pm = pomdp_new(2, 2, 1)
+    println(to_str(pomdp_save(&pm, "p.txt")) + " " + to_str(is_some(pomdp_load("p.txt"))))
+    unwrap(write_text("p.txt", unwrap(read_text("p.txt")) + "1\n"))
+    println(to_str(is_some(pomdp_load("p.txt"))))
+    0
+}
+--- prints
+true [0.1, -2.5, 0.000000001]
+0 0
+true
+true
+false
+false
+true true
+false
+
+=== a genome without a fitness ranks last
+--- main.iris
+bring std.ais
+def main() -> i64 {
+    seed(1)
+    var pop = population_new(3, 1, 0.1)
+    pop = population_score(pop, [0.0 / 0.0, -1.0e40, 2.0])
+    val ranked = population_ranked(pop.clone())
+    println(f"{len(ranked)} {ranked[0].fitness} {ranked[1].fitness < -1.0e39}")
+    println(to_str(len(population_evolve(pop, 3, 0.1).genomes)))
+    0
+}
+--- prints
+3 2 true
+3
+
+=== every action is explored
+--- main.iris
+bring std.rl
+def main() -> i64 {
+    seed(3)
+    val w = contextual_bandit_new(3, 1)
+    var counts = [0, 0, 0]
+    for i in 0..3000 {
+        val a = contextual_bandit_select(&w, [1.0], 3, 1, 1.0)
+        counts[a] = counts[a] + 1
+    }
+    println(to_str(counts[0] > 800 && counts[1] > 800 && counts[2] > 800))
+    var b = replay_buffer_new(2)
+    for n in 1..=2 {
+        b = replay_buffer_push(b, Experience { state: [1.0], action: n, reward: 1.0, next_state: [2.0], done: false })
+    }
+    var seen = [0, 0]
+    for i in replay_buffer_sample_indices(&b, 200) { seen[i] = seen[i] + 1 }
+    println(to_str(seen[0] > 50 && seen[1] > 50))
+    var q = q_table_new(2, 2)
+    q_set(&mut q, 0, 2, 2, 9.0)
+    q_set(&mut q, 1, 1, 2, 4.0)
+    println(to_str(q) + " " + to_str(q_get(&q, 0, 5, 2)))
+    0
+}
+--- prints
+true
+true
+[0, 0, 0, 4] 0
+
+=== scores and scales
+--- main.iris
+bring std.ml
+def main() -> i64 {
+    println(f"{r2_score([1.0, 2.0], [5.0, 5.0])} {r2_score([5.0, 5.0], [5.0, 5.0])} {r2_score([0.0002, 0.0001], [0.0001, 0.0002])}")
+    println(f"{min_max_normalize([0.0000001, 0.0000003])} {min_max_normalize([2.0, 2.0])}")
+    println(f"{standardize([1.0e-9, 3.0e-9])} {standardize([0.1, 0.1, 0.1])}")
+    println(f"{tanh_act(1000.0)} {tanh_act(-1000.0)} {tanh_act(0.0)}")
+    println(f"{knn_predict([0.0, 1.0, 9.0], [1, 0, 0], 1, [0.0], 1)} {knn_predict([0.0, 1.0, 9.0], [1, 0, 0], 1, [0.0], 9)}")
+    println(to_str(linreg_train(list(), list(), 1, 0.1, 5)))
+    0
+}
+--- prints
+0 1 -3
+[0, 1] [0, 0]
+[-1.0000000000000002, 1] [0, 0, 0]
+1 -1 0
+1 0
+[0, 0]
+
+=== a tensor has no element outside its shape
+--- main.iris
+bring std.tensor
+def main() -> i64 {
+    val t = tensor_from_data([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])
+    println(f"{tensor_get(&t, [1, 2])} {tensor_offset([2, 3], [0, 5])} {tensor_offset([2, 3], [1])}")
+    println(to_str(tensor_data(tensor_tanh(&tensor_from_data([500.0, -500.0, 0.0], [3])))))
+    val q = tensor_from_data([1.0, 0.0], [2])
+    val k = tensor_from_data([1.0, 0.0, 1.0, 0.0], [2, 2])
+    val v = tensor_from_data([1.0, 2.0, 3.0, 6.0], [2, 2])
+    println(to_str(tensor_data(tensor_attention(&q, &k, &v))) + " " + to_str(tensor_data(tensor_attention(&q, &q, &q))))
+    println(to_str(tensor_get(&t, [0, 5])))
+    0
+}
+--- stops
+6 -1 -1
+[1, -1, 0]
+[2, 4] [1, 0]
+exit 101
+E0403 at 10:20: index -1 is out of bounds for length 6
+
+=== tensors of different sizes are not added
+--- main.iris
+bring std.tensor
+def main() -> i64 {
+    val a = tensor_from_data([1.0, 2.0], [2])
+    val b = tensor_from_data([1.0, 2.0, 3.0], [3])
+    println(to_str(tensor_data(tensor_add(&a, &b))))
+    0
+}
+--- stops
+exit 101
+E0403 at 5:32: index 2 is out of bounds for length 2

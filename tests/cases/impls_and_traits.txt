@@ -1,0 +1,1937 @@
+An `impl` compared with its trait, impls for generic types, methods with type parameters, `Self`.
+
+=== `d.n(2)`
+--- main.iris
+trait N {
+    def n(self, k: i64) -> i64
+}
+
+impl N for A {
+    def n(self, k: str) -> i64 {
+        return len(k)
+    }
+}
+
+record A { id: i64 }
+
+def main() -> i64 {
+    val d: dyn N = A { id: 1 };
+    println(d.n(2));
+    0
+}
+--- refused
+E0101 at 6:17: `k` of `n` in `impl N for A` is `str`, but the trait's is `i64`
+
+=== returned
+--- main.iris
+trait N {
+    def n(self, k: i64) -> i64
+}
+
+impl N for A {
+    def n(self, k: i64) -> str {
+        return "a"
+    }
+}
+
+record A { id: i64 }
+
+def main() -> i64 {
+    val d: dyn N = A { id: 1 };
+    println(d.n(2));
+    0
+}
+--- refused
+E0101 at 6:28: `n` of `impl N for A` returns `str`, but the trait's returns `i64`
+
+=== `d.n(2)` (2)
+--- main.iris
+trait N {
+    def n(self, k: i64) -> i64
+}
+
+impl N for A {
+    def n(self, k: i64, j: i64) -> i64 {
+        return k * 10 + j
+    }
+}
+
+record A { id: i64 }
+
+def main() -> i64 {
+    val d: dyn N = A { id: 1 };
+    println(d.n(2));
+    0
+}
+--- refused
+E0109 at 6:9: `n` of `impl N for A` has 3 parameters, but the trait's has 2 parameters
+
+=== `d.n(2)` (3)
+--- main.iris
+trait N {
+    def n(self, k: i64) -> i64
+}
+
+impl N for A {
+    def n(self) -> i64 {
+        return 5
+    }
+}
+
+record A { id: i64 }
+
+def main() -> i64 {
+    val d: dyn N = A { id: 1 };
+    println(d.n(2));
+    0
+}
+--- refused
+E0109 at 6:9: `n` of `impl N for A` has 1 parameter, but the trait's has 2 parameters
+
+=== missing
+--- main.iris
+trait N {
+    def n(self, k: i64) -> i64
+    def z(self) -> i64
+}
+
+impl N for A {
+    def n(self, k: i64) -> i64 {
+        return 5
+    }
+}
+
+record A { id: i64 }
+
+def main() -> i64 {
+    val d: dyn N = A { id: 1 };
+    println(d.n(2));
+    0
+}
+--- refused
+E0108 at 6:1: `impl N for A` has no method `z`, which the trait asks for
+
+=== `d.n(2)` (4)
+--- main.iris
+trait N {
+    def n(self, k: i64) -> i64
+}
+
+impl N for A {
+    def n(self, k: i64) -> i64 {
+        return 5
+    }
+    def z(self) -> i64 {
+        return 1
+    }
+}
+
+record A { id: i64 }
+
+def main() -> i64 {
+    val d: dyn N = A { id: 1 };
+    println(d.n(2));
+    0
+}
+--- prints
+5
+
+=== mutimpl
+--- main.iris
+trait N {
+    def n(self, k: i64) -> i64
+}
+
+impl N for A {
+    def n(self: &mut A, k: i64) -> i64 {
+        self.id = self.id + k;
+        return self.id
+    }
+}
+
+record A { id: i64 }
+
+def main() -> i64 {
+    val d: dyn N = A { id: 1 };
+    println(d.n(2));
+    0
+}
+--- refused
+E0101 at 6:11: `self` of `n` in `impl N for A` is `&mut A`, but the trait's is `self`
+
+=== muttrait
+--- main.iris
+trait N {
+    def n(self: &mut Self, k: i64) -> i64
+}
+
+impl N for A {
+    def n(self, k: i64) -> i64 {
+        return self.id + k
+    }
+}
+
+record A { id: i64 }
+
+def main() -> i64 {
+    val d: dyn N = A { id: 1 };
+    println(d.n(2));
+    0
+}
+--- refused
+E0101 at 6:11: `self` of `n` in `impl N for A` is `self`, but the trait's is `&mut Self`
+
+=== refimpl
+--- main.iris
+trait N {
+    def n(self, k: i64) -> i64
+}
+
+impl N for A {
+    def n(self: &A, k: i64) -> i64 {
+        return self.id + k
+    }
+}
+
+record A { id: i64 }
+
+def main() -> i64 {
+    val d: dyn N = A { id: 1 };
+    println(d.n(2));
+    0
+}
+--- prints
+3
+
+=== `d.n(2)` (5)
+--- main.iris
+trait N {
+    def n(self, k: f64) -> i64
+}
+
+impl N for A {
+    def n(self, k: i64) -> i64 {
+        return k
+    }
+}
+
+record A { id: i64 }
+
+def main() -> i64 {
+    val d: dyn N = A { id: 1 };
+    println(d.n(2));
+    0
+}
+--- refused
+E0101 at 6:17: `k` of `n` in `impl N for A` is `i64`, but the trait's is `f64`
+E0202 at 15:17: expected `f64`, found an integer
+
+=== `d.n(2)` (6)
+--- main.iris
+trait N {
+    def n(self, k: i64) -> i64
+}
+
+impl N for A {
+    def n(self, zz: i64) -> i64 {
+        return zz
+    }
+}
+
+record A { id: i64 }
+
+def main() -> i64 {
+    val d: dyn N = A { id: 1 };
+    println(d.n(2));
+    0
+}
+--- prints
+2
+
+=== selfret
+--- main.iris
+trait N {
+    def n(self, k: i64) -> i64
+    def twin(self) -> Self
+}
+
+impl N for A {
+    def n(self, k: i64) -> i64 {
+        return k
+    }
+    def twin(self) -> A {
+        return A { id: self.id }
+    }
+}
+
+record A { id: i64 }
+
+def main() -> i64 {
+    val d: dyn N = A { id: 1 };
+    println(d.n(2));
+    0
+}
+--- prints
+2
+
+=== `d.n(2)` (7)
+--- main.iris
+trait N {
+    def n(self, k: i64) -> i64
+}
+
+impl Nn for A {
+    def n(self, k: i64) -> i64 {
+        return k
+    }
+}
+
+record A { id: i64 }
+
+def main() -> i64 {
+    val d: dyn N = A { id: 1 };
+    println(d.n(2));
+    0
+}
+--- refused
+E0111 at 5:1: there is no trait `Nn`
+E0108 at 14:12: 'A' does not implement trait 'N', so it cannot be used as dyn N; add `impl N for A`
+
+=== `d.n(2)` (8)
+--- main.iris
+trait N {
+    def n(self, k: i64) -> i64
+}
+
+impl N for A {
+    def n(self, k: i64) -> unit { println(k) }
+}
+
+record A { id: i64 }
+
+def main() -> i64 {
+    val d: dyn N = A { id: 1 };
+    println(d.n(2));
+    0
+}
+--- refused
+E0101 at 6:28: `n` of `impl N for A` returns `unit`, but the trait's returns `i64`
+
+=== `sz(&b)`
+--- main.iris
+trait Sz {
+    def sz(self: &Self) -> i64
+}
+
+impl[T] Sz for list<T> {
+    def sz(self: &list<T>) -> i64 {
+        return len(self) * 10
+    }
+}
+
+impl[T] Sz for option<T> {
+    def sz(self: &option<T>) -> i64 {
+        return if is_some(self) { 1 } else { 0 }
+    }
+}
+
+def main() -> i64 {
+    val a = list(1, 2);
+    println(a.sz());
+    val b = list("x");
+    println(b.sz());
+    println(some("q").sz());
+    println(sz(&b));
+    0
+}
+--- prints
+20
+10
+1
+10
+
+=== listfirst
+--- main.iris
+trait Fst {
+    def fst(self: &Self, d: i64) -> i64
+}
+
+impl[T] Fst for list<T> {
+    def fst(self: &list<T>, d: i64) -> i64 {
+        val c: list<T> = self.clone();
+        return len(c) + d
+    }
+}
+
+def main() -> i64 {
+    val a = list(1, 2);
+    println(a.fst(5));
+    val b = list("x");
+    println(b.fst(5));
+    0
+}
+--- prints
+7
+6
+
+=== `c.first() + 1`
+--- main.iris
+record Bx[T] { v: T, n: i64 }
+
+def g[T](b: &Bx<T>, j: i64) -> i64 {
+    return b.n * j
+}
+
+def first[T](b: Bx<T>) -> T {
+    return b.v
+}
+
+def main() -> i64 {
+    val b = Bx { v: "s", n: 4 };
+    println(b.g(3));
+    println(b.first() + "!");
+    val c = Bx { v: 7, n: 4 };
+    println(c.g(2));
+    println(c.first() + 1);
+    0
+}
+--- prints
+12
+s!
+8
+8
+
+=== `b.n`
+--- main.iris
+record Bx[T] { v: T, n: i64 }
+
+impl[T] Drop for Bx<T> {
+    def drop(self: Bx<T>) -> i64 {
+        println("drop");
+        return 0
+    }
+}
+
+def main() -> i64 {
+    val b = Bx { v: "s", n: 4 };
+    println(b.n);
+    0
+}
+--- prints
+4
+drop
+
+=== `f()`
+--- main.iris
+record Bx[T] { v: T, n: i64 }
+
+impl Drop for Bx<str> {
+    def drop(self: Bx<str>) -> i64 {
+        println("drop");
+        return 0
+    }
+}
+
+def f() -> i64 {
+    val b: Bx<str> = Bx { v: "s", n: 4 };
+    println(b.n);
+    0
+}
+
+def main() -> i64 {
+    f();
+    0
+}
+--- prints
+4
+drop
+
+=== `b.n` (2)
+--- main.iris
+record Bx[T] { v: T, n: i64 }
+
+impl Drop for Bx<str> {
+    def drop(self: Bx<str>) -> i64 {
+        println("drop");
+        return 0
+    }
+}
+
+def main() -> i64 {
+    val b = Bx { v: "s", n: 4 };
+    println(b.n);
+    0
+}
+--- prints
+4
+drop
+
+=== `b.x`
+--- main.iris
+record V[T] { x: T }
+
+impl[T] Add for V<T> {
+    def add(self: V<T>, o: V<T>) -> V<T> {
+        return V { x: self.x }
+    }
+}
+
+def main() -> i64 {
+    val b = V { x: 4 } + V { x: 5 };
+    println(b.x);
+    0
+}
+--- prints
+4
+
+=== trait object
+--- main.iris
+record Bx[T] { v: T, n: i64 }
+
+trait Gt {
+    def g(self: &Self, j: i64) -> i64
+}
+
+impl[T] Gt for Bx<T> {
+    def g(self: &Bx<T>, j: i64) -> i64 {
+        return self.n * j
+    }
+}
+
+def main() -> i64 {
+    val d: dyn Gt = Bx { v: "s", n: 4 };
+    println(d.g(3));
+    0
+}
+--- prints
+12
+
+=== dynlist
+--- main.iris
+trait Sz {
+    def sz(self: &Self) -> i64
+}
+
+impl[T] Sz for list<T> {
+    def sz(self: &list<T>) -> i64 {
+        return len(self) * 10
+    }
+}
+
+def main() -> i64 {
+    val d: dyn Sz = list(1, 2);
+    println(d.sz());
+    0
+}
+--- refused
+E0202 at 12:21: mismatched types: expected `dyn Sz`, found `list<integer>`
+
+=== `twice(&list("a"))`
+--- main.iris
+trait Sz {
+    def sz(self: &Self) -> i64
+}
+
+impl[T] Sz for list<T> {
+    def sz(self: &list<T>) -> i64 {
+        return len(self) * 10
+    }
+}
+
+def twice[U where U: Sz](u: &U) -> i64 {
+    return u.sz() * 2
+}
+
+def main() -> i64 {
+    println(twice(&list(1, 2)));
+    println(twice(&list("a")));
+    0
+}
+--- prints
+40
+20
+
+=== `c.g(3)`
+--- main.iris
+record Bx[T] { v: T, n: i64 }
+
+impl Bx[T] {
+    def g(self: &Bx<T>, j: i64 = 2) -> i64 {
+        return self.n * j
+    }
+    def get(self: &Bx<T>) -> T {
+        return self.v.clone()
+    }
+    def set(self: &mut Bx<T>, v: T) -> unit {
+        self.v = v
+    }
+}
+
+def main() -> i64 {
+    var b = Bx { v: "s", n: 4 };
+    println(b.g());
+    println(b.g(j = 9));
+    b.set("new");
+    println(b.get() + "!");
+    val c = Bx { v: 7, n: 1 };
+    println(c.get() + 1);
+    println(c.g(3));
+    0
+}
+--- prints
+8
+36
+s!
+8
+3
+
+=== `Bx { v: "hey", n: 1 }.shout()`
+--- main.iris
+record Bx[T] { v: T, n: i64 }
+
+trait Gt {
+    def g(self: &Self, j: i64) -> i64
+}
+
+impl Gt for Bx<i64> {
+    def g(self: &Self, j: i64) -> i64 {
+        return self.v * j
+    }
+}
+
+impl Bx[str] {
+    def shout(self: &Bx<str>) -> str {
+        return self.v + "!"
+    }
+}
+
+def main() -> i64 {
+    val c = Bx { v: 3, n: 5 };
+    println(c.g(3));
+    val d: dyn Gt = Bx { v: 5, n: 1 };
+    println(d.g(2));
+    println(Bx { v: "hey", n: 1 }.shout());
+    0
+}
+--- prints
+9
+10
+hey!
+
+=== `d.g(2)`
+--- main.iris
+record Bx[T] { v: T, n: i64 }
+
+trait Gt {
+    def g(self: &Self, j: i64) -> i64
+}
+
+impl Gt for Bx<i64> {
+    def g(self: &Self, j: i64) -> i64 {
+        return self.v * j
+    }
+}
+
+def main() -> i64 {
+    val d: dyn Gt = Bx { v: "a", n: 1 };
+    println(d.g(2));
+    0
+}
+--- refused
+E0108 at 14:12: 'Bx<str>' does not implement trait 'Gt', so it cannot be used as dyn Gt; add `impl Gt for Bx<str>`
+
+=== `b.n + c.n + h.a.n + len(xs)`
+--- main.iris
+record Bx[T] { v: T, n: i64 }
+
+impl[T] Drop for Bx<T> {
+    def drop(self: Bx<T>) -> i64 {
+        println(f"drop {self.n}");
+        return 0
+    }
+}
+
+record Holder { a: Bx<str>, k: i64 }
+
+def mk[T](v: T, n: i64) -> Bx<T> {
+    return Bx { v: v, n: n }
+}
+
+def main() -> i64 {
+    val b = mk("s", 1)
+    val c = mk(2.5, 2)
+    val h = Holder { a: mk("z", 3), k: 9 }
+    val xs = list(mk(true, 4), mk(false, 5))
+    println(b.n + c.n + h.a.n + len(xs))
+    0
+}
+--- prints
+8
+drop 4
+drop 5
+drop 3
+drop 2
+drop 1
+
+=== `c.v`
+--- main.iris
+record Bx[T] { v: T, n: i64 }
+
+impl[T] Clone for Bx<T> {
+    def clone(self: &Bx<T>) -> Bx<T> {
+        return Bx { v: self.v.clone(), n: self.n + 100 }
+    }
+}
+
+def main() -> i64 {
+    val b = Bx { v: "s", n: 1 };
+    val c = b.clone();
+    println(c.n);
+    println(b.n);
+    println(c.v);
+    0
+}
+--- prints
+101
+1
+s
+
+=== `d.show()`
+--- main.iris
+record Bx[T] { v: T, n: i64 }
+
+trait Show {
+    def show(self: &Self) -> str
+}
+
+impl Show for i64 {
+    def show(self: &i64) -> str {
+        return f"<{self}>"
+    }
+}
+
+impl Show for str {
+    def show(self: &str) -> str {
+        return "'" + self + "'"
+    }
+}
+
+impl[T where T: Show] Show for Bx<T> {
+    def show(self: &Bx<T>) -> str {
+        return "Bx(" + self.v.show() + ")"
+    }
+}
+
+impl[T where T: Show] Show for list<T> {
+    def show(self: &list<T>) -> str {
+        var s = "[";
+        for x in self {
+            s = s + x.show()
+        };
+        return s + "]"
+    }
+}
+
+def pr[U where U: Show](u: &U) -> str {
+    return u.show()
+}
+
+def main() -> i64 {
+    println(Bx { v: 4, n: 1 }.show());
+    println(Bx { v: Bx { v: "q", n: 1 }, n: 1 }.show());
+    println(list(1, 2).show());
+    println(pr(&list("a", "b")));
+    println(show(&Bx { v: "w", n: 0 }));
+    val d: dyn Show = Bx { v: 9, n: 0 };
+    println(d.show());
+    0
+}
+--- prints
+Bx(<4>)
+Bx(Bx('q'))
+[<1><2>]
+['a''b']
+Bx('w')
+Bx(<9>)
+
+=== `q.b + 1`
+--- main.iris
+record Pair2[A, B] { a: A, b: B }
+
+trait Sw {
+    def desc(self: &Self) -> str
+}
+
+impl[A, B] Sw for Pair2<A, B> {
+    def desc(self: &Pair2<A, B>) -> str {
+        return f"{self.a} {self.b}"
+    }
+}
+
+impl Pair2[A, B] {
+    def swap(self: Pair2<A, B>) -> Pair2<B, A> {
+        return Pair2 { a: self.b, b: self.a }
+    }
+}
+
+def main() -> i64 {
+    val p = Pair2 { a: 1, b: "x" };
+    println(p.desc());
+    val q = p.swap();
+    println(q.desc());
+    println(q.a + "!");
+    println(q.b + 1);
+    0
+}
+--- prints
+1 x
+x 1
+x!
+2
+
+=== `list("a").sz()`
+--- main.iris
+trait Sz {
+    def sz(self: &Self) -> i64
+}
+
+impl[K, V] Sz for map<K, V> {
+    def sz(self: &map<K, V>) -> i64 {
+        return len(self)
+    }
+}
+
+impl Sz for list<i64> {
+    def sz(self: &list<i64>) -> i64 {
+        return 1000 + len(self)
+    }
+}
+
+impl[T] Sz for list<T> {
+    def sz(self: &list<T>) -> i64 {
+        return len(self)
+    }
+}
+
+def main() -> i64 {
+    val m: map<str, i64> = map();
+    map_set(m, "a", 1);
+    println(m.sz());
+    println(list(1, 2).sz());
+    println(list("a").sz());
+    0
+}
+--- prints
+1
+1002
+1
+
+=== `b.g(j = 9)`
+--- main.iris
+record Bx[T] { v: T, n: i64 }
+
+impl Bx[T] {
+    def g(self: &Bx<T>, j: i64 = 2) -> i64 {
+        return self.n * j
+    }
+}
+
+def main() -> i64 {
+    val b = Bx { v: "s", n: 4 };
+    println(b.g());
+    println(b.g(j = 9));
+    0
+}
+--- prints
+8
+36
+
+=== `g(&c, 4)`
+--- main.iris
+record Bx[T] { v: T, n: i64 }
+
+trait Gt {
+    def g(self: &Self, j: i64) -> i64
+}
+
+impl[T] Gt for Bx<T> {
+    def g(self: &Bx<T>, j: i64) -> i64 {
+        return self.n * j
+    }
+}
+
+def main() -> i64 {
+    val b = Bx { v: "s", n: 4 };
+    println(b.g(3));
+    val c = Bx { v: 3, n: 5 };
+    println(c.g(3));
+    println(g(&c, 4));
+    0
+}
+--- prints
+12
+15
+20
+
+=== `d.g(2)` (2)
+--- main.iris
+record Bx[T] { v: T, n: i64 }
+
+trait Gt {
+    def g(self: &Self, j: i64) -> i64
+}
+
+impl Gt for Bx<i64> {
+    def g(self: &Bx<i64>, j: i64) -> i64 {
+        return self.v * j
+    }
+}
+
+def main() -> i64 {
+    val c = Bx { v: 3, n: 5 };
+    println(c.g(3));
+    val d: dyn Gt = c;
+    println(d.g(2));
+    0
+}
+--- prints
+9
+6
+
+=== `g(&b, 5)`
+--- main.iris
+record Bx[T] { v: T, n: i64 }
+
+def g[T](b: &Bx<T>, j: i64) -> i64 {
+    return b.n * j
+}
+
+def main() -> i64 {
+    val b = Bx { v: "s", n: 4 };
+    println(b.g(3));
+    println(g(&b, 5));
+    0
+}
+--- prints
+12
+20
+
+=== `d.cmp(&A { id: 9 })`
+--- main.iris
+trait N {
+    def n(self: &Self) -> i64
+    def cmp(self: &Self, o: &Self) -> i64
+}
+
+record A { id: i64 }
+record B { s: str, id: i64 }
+
+impl N for A {
+    def n(self: &A) -> i64 {
+        return self.id
+    }
+    def cmp(self: &A, o: &A) -> i64 {
+        return self.id - o.id
+    }
+}
+
+impl N for B {
+    def n(self: &B) -> i64 {
+        return self.id
+    }
+    def cmp(self: &B, o: &B) -> i64 {
+        return self.id - o.id
+    }
+}
+
+def main() -> i64 {
+    val d: dyn N = A { id: 1 };
+    val e: dyn N = B { s: "q", id: 4 };
+    println(d.cmp(&e));
+    println(d.cmp(&A { id: 9 }));
+    0
+}
+--- refused
+E0117 at 30:13: `cmp` of `N` takes or returns a type that only an impl knows (`Self` or an associated type), so it cannot be called through `dyn N`
+
+=== `const SECRET: i64 = 9`
+--- plib.iris
+def hidden(k: i64) -> i64 {
+    return k + 1
+}
+
+pub def shown(k: i64) -> i64 {
+    return hidden(k) * 2
+}
+
+record Priv { n: i64 }
+const SECRET: i64 = 9
+--- main.iris
+bring "plib.iris"
+
+def main() -> i64 {
+    println(plib.shown(1));
+    println(plib.hidden(1));
+    0
+}
+--- refused
+E0100 at 5:13: cannot use `plib.hidden` here
+
+=== `const SECRET: i64 = 9` (2)
+--- plib.iris
+def hidden(k: i64) -> i64 {
+    return k + 1
+}
+
+pub def shown(k: i64) -> i64 {
+    return hidden(k) * 2
+}
+
+record Priv { n: i64 }
+const SECRET: i64 = 9
+--- main.iris
+bring "plib.iris"
+
+def main() -> i64 {
+    println(plib.SECRET);
+    0
+}
+--- refused
+E0100 at 4:13: cannot use `plib.SECRET` here
+
+=== `const SECRET: i64 = 9` (3)
+--- plib.iris
+def hidden(k: i64) -> i64 {
+    return k + 1
+}
+
+pub def shown(k: i64) -> i64 {
+    return hidden(k) * 2
+}
+
+record Priv { n: i64 }
+const SECRET: i64 = 9
+--- main.iris
+bring "plib.iris"
+
+def main() -> i64 {
+    val p = plib.Priv { n: 4 };
+    println(p.n);
+    0
+}
+--- refused
+E0100 at 4:13: cannot use `plib.Priv` here
+
+=== `const SECRET: i64 = 9` (4)
+--- plib.iris
+def hidden(k: i64) -> i64 {
+    return k + 1
+}
+
+pub def shown(k: i64) -> i64 {
+    return hidden(k) * 2
+}
+
+record Priv { n: i64 }
+const SECRET: i64 = 9
+--- main.iris
+bring "plib.iris"
+
+def main() -> i64 {
+    println(hidden(1));
+    0
+}
+--- refused
+E0100 at 4:13: cannot find `hidden` in this scope
+
+=== `d`
+--- main.iris
+record P { n: i64 }
+
+impl P {
+    def pair[U](self: &P, x: U) -> (i64, U) {
+        return (self.n, x)
+    }
+}
+
+def main() -> i64 {
+    val p = P { n: 3 };
+    val (a, b) = p.pair("x");
+    println(a);
+    println(b + "!");
+    val (c, d) = p.pair(2.5);
+    println(c);
+    println(d);
+    0
+}
+--- prints
+3
+x!
+3
+2.5
+
+=== `p.n`
+--- main.iris
+record P { n: i64 }
+
+impl P {
+    def make(n: i64) -> P {
+        return P { n: n }
+    }
+}
+
+def main() -> i64 {
+    val p = P.make(5);
+    println(p.n);
+    0
+}
+--- prints
+5
+
+=== staticg
+--- main.iris
+record Bx[T] { v: T }
+
+impl Bx[T] {
+    def make(v: T) -> Bx<T> {
+        return Bx { v: v }
+    }
+}
+
+def main() -> i64 {
+    val p = Bx.make(5);
+    println(p.v);
+    0
+}
+--- prints
+5
+
+=== `ys[0].area()`
+--- main.iris
+trait Sh {
+    def area(self: &Self) -> i64
+}
+
+record Sq[T] { v: T, n: i64 }
+record Ci { r: i64 }
+
+impl[T] Sh for Sq<T> {
+    def area(self: &Sq<T>) -> i64 {
+        return self.n * self.n
+    }
+}
+
+impl Sh for Ci {
+    def area(self: &Ci) -> i64 {
+        return self.r * 3
+    }
+}
+
+def pick(k: bool) -> dyn Sh {
+    return if k { Sq { v: "s", n: 4 } } else { Ci { r: 2 } }
+}
+
+def main() -> i64 {
+    println(pick(true).area());
+    println(pick(false).area());
+    val xs: list<dyn Sh> = [Sq { v: 1, n: 3 }, Sq { v: "a", n: 5 }, Ci { r: 1 }];
+    for x in xs { println(x.area()) };
+    val ys = [Sq { v: 1, n: 2 }, Ci { r: 1 }];
+    println(ys[0].area());
+    0
+}
+--- refused
+E0202 at 29:15: this value is `Sq<i64>`, but a `Ci` is needed here
+
+=== modbare
+--- main.iris
+mod math {
+    pub def twice(x: i64) -> i64 {
+        return half(x) * 4
+    }
+
+    def half(x: i64) -> i64 {
+        return x / 2
+    }
+}
+
+bring math
+
+def main() -> i64 {
+    println(twice(4));
+    println(half(16));
+    0
+}
+--- refused
+E0100 at 15:13: cannot find `half` in this scope
+
+=== modbare ok
+--- main.iris
+mod math {
+    pub def twice(x: i64) -> i64 {
+        return half(x) * 4
+    }
+
+    def half(x: i64) -> i64 {
+        return x / 2
+    }
+}
+
+bring math
+
+def half(x: i64) -> i64 {
+    return 1000 + x
+}
+
+def main() -> i64 {
+    println(twice(4));
+    println(half(16));
+    println(math.twice(6));
+    0
+}
+--- prints
+8
+1016
+12
+
+=== barerec
+--- plib.iris
+record Priv { n: i64 }
+pub record Open { n: i64 }
+
+pub def mk(n: i64) -> Open {
+    return Open { n: n }
+}
+
+def hidden(x: i64) -> i64 {
+    return x * 2
+}
+--- main.iris
+bring "plib.iris"
+
+def f(p: Priv) -> i64 {
+    return p.n
+}
+
+def main() -> i64 {
+    println(mk(3).n);
+    0
+}
+--- refused
+E0111 at 3:10: unknown type `Priv`
+
+=== barelit
+--- plib.iris
+record Priv { n: i64 }
+pub record Open { n: i64 }
+
+pub def mk(n: i64) -> Open {
+    return Open { n: n }
+}
+
+def hidden(x: i64) -> i64 {
+    return x * 2
+}
+--- main.iris
+bring "plib.iris"
+
+def main() -> i64 {
+    val p = Priv { n: 3 };
+    println(p.n);
+    0
+}
+--- refused
+E0100 at 4:13: cannot find 'Priv' — this variable or function is not defined in the current scope. Check for typos or make sure it is declared before use
+
+=== `return x * 2`
+--- plib.iris
+record Priv { n: i64 }
+pub record Open { n: i64 }
+
+pub def mk(n: i64) -> Open {
+    return Open { n: n }
+}
+
+def hidden(x: i64) -> i64 {
+    return x * 2
+}
+--- main.iris
+bring "plib.iris"
+
+record Priv { k: str }
+
+def f(p: &Priv) -> str {
+    return p.k.clone()
+}
+
+def main() -> i64 {
+    println(f(&Priv { k: "own" }));
+    println(mk(3).n);
+    0
+}
+--- prints
+own
+3
+
+=== `t.cnt()`
+--- main.iris
+record Node[T] { v: T, kids: list<Node<T>> }
+
+trait Cnt {
+    def cnt(self: &Self) -> i64
+}
+
+impl[T] Cnt for Node<T> {
+    def cnt(self: &Node<T>) -> i64 {
+        var s = 1;
+        for k in self.kids {
+            s = s + k.cnt()
+        };
+        return s
+    }
+}
+
+def main() -> i64 {
+    val t = Node {
+        v: "a",
+        kids: list(
+            Node { v: "b", kids: list() },
+            Node { v: "c", kids: list(Node { v: "d", kids: list() }) },
+        ),
+    };
+    println(t.cnt());
+    0
+}
+--- prints
+4
+
+=== `p.n` (2)
+--- main.iris
+record P { n: i64 }
+
+impl P {
+    def pair[U](self: &P, x: U) -> (i64, U) {
+        return (self.n, x)
+    }
+    def plain(self: &P) -> i64 {
+        return self.n * 2
+    }
+    def bump[U](self: &mut P, x: U, by: i64 = 5) -> U {
+        self.n += by;
+        return x
+    }
+}
+
+def main() -> i64 {
+    var p = P { n: 3 };
+    val (a, b) = p.pair("x");
+    println(a);
+    println(b + "!");
+    val (c, d) = p.pair(2.5);
+    println(c);
+    println(d);
+    println(p.plain());
+    println(p.bump("s"));
+    println(p.bump(true, by = 2));
+    println(p.n);
+    0
+}
+--- prints
+3
+x!
+3
+2.5
+6
+s
+true
+3
+
+=== `b.map(|x: i64| x + 1).map(|x: i64| x * 10).get()`
+--- main.iris
+record Bx[T] { v: T }
+
+impl Bx[T] {
+    def map[U](self: &Bx<T>, f: &|T| -> U) -> Bx<U> {
+        return Bx { v: f(self.v.clone()) }
+    }
+    def get(self: &Bx<T>) -> T {
+        return self.v
+    }
+}
+
+def main() -> i64 {
+    val b = Bx { v: 4 };
+    val s = b.map(|x: i64| f"n{x}");
+    println(s.v);
+    val l = s.map(|t: str| len(t));
+    println(l.v + 1);
+    println(b.map(|x: i64| x + 1).map(|x: i64| x * 10).get());
+    0
+}
+--- prints
+n4
+3
+50
+
+=== `q`
+--- main.iris
+choice Shape { Dot, Circle(i64) }
+
+impl Shape {
+    def with_tag[T](self: &Shape, t: T) -> (T, i64) {
+        return (
+            t,
+            when self {
+                Shape.Dot => 0,
+                Shape.Circle(r) => r
+            },
+        )
+    }
+}
+
+def main() -> i64 {
+    val (t, r) = Shape.Circle(7).with_tag("c");
+    println(t);
+    println(r);
+    val s = Shape.Dot;
+    val (u, q) = s.with_tag(1.5);
+    println(u);
+    println(q);
+    0
+}
+--- prints
+c
+7
+1.5
+0
+
+=== `"end"`
+--- main.iris
+record G { n: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.n}");
+        return 0
+    }
+}
+
+impl G {
+    def keep[T](self: G, x: T) -> T {
+        println(f"in {self.n}");
+        return x
+    }
+    def look[T](self: &G, x: T) -> T {
+        println(f"look {self.n}");
+        return x
+    }
+}
+
+def main() -> i64 {
+    val a = G { n: 1 };
+    println(a.look("l"));
+    println(a.keep(4));
+    println("end");
+    0
+}
+--- prints
+look 1
+l
+in 1
+drop 1
+4
+end
+
+=== `r.n`
+--- main.iris
+record P { n: i64 }
+
+impl P {
+    def same[U](self: &Self, x: U, o: &Self) -> (U, Self) {
+        return (x, P { n: self.n + o.n })
+    }
+}
+
+def main() -> i64 {
+    val p = P { n: 1 };
+    val q = P { n: 2 };
+    val (a, r) = p.same("k", &q);
+    println(a);
+    println(r.n);
+    0
+}
+--- prints
+k
+3
+
+=== `p.pair("x")`
+--- main.iris
+record P { n: i64 }
+
+impl P {
+    def pair[U](self: &P, x: U, n: i64) -> U {
+        return x
+    }
+}
+
+def main() -> i64 {
+    val p = P { n: 3 };
+    println(p.pair("x"));
+    0
+}
+--- refused
+E0109 at 11:13: `P.pair` takes 3 arguments but 2 were given
+
+=== `p.pair("x", "y")`
+--- main.iris
+record P { n: i64 }
+
+impl P {
+    def pair[U](self: &P, x: U, n: i64) -> U {
+        return x
+    }
+}
+
+def main() -> i64 {
+    val p = P { n: 3 };
+    println(p.pair("x", "y"));
+    0
+}
+--- refused
+E0110 at 11:25: this argument is `str`, but the parameter is `i64`
+
+=== `p.tot(5)`
+--- main.iris
+trait Sz {
+    def sz(self: &Self) -> i64
+}
+
+impl Sz for i64 {
+    def sz(self: &i64) -> i64 {
+        return 8
+    }
+}
+
+record P { n: i64 }
+
+impl P {
+    def tot[U where U: Sz](self: &P, x: U) -> i64 {
+        return self.n + x.sz()
+    }
+}
+
+def main() -> i64 {
+    val p = P { n: 3 };
+    println(p.tot(5));
+    0
+}
+--- prints
+11
+
+=== `b`
+--- main.iris
+record P { n: i64 }
+
+impl P {
+    def pair[U](self: &P, x: U) -> (i64, U) {
+        return (self.n, x)
+    }
+}
+
+def main() -> i64 {
+    val p = P { n: 3 };
+    val (a, b) = pair(&p, "x");
+    println(a);
+    println(b);
+    0
+}
+--- prints
+3
+x
+
+=== `d` (2)
+--- main.iris
+record Bx[T] { v: T }
+
+impl Bx[str] {
+    def tag[U](self: &Bx<str>, x: U) -> (str, U) {
+        return (self.v + "!", x)
+    }
+}
+
+impl Bx[i64] {
+    def tag[U](self: &Bx<i64>, x: U) -> (i64, U) {
+        return (self.v + 1, x)
+    }
+}
+
+def main() -> i64 {
+    val (a, b) = Bx { v: "s" }.tag(1);
+    println(a);
+    println(b);
+    val (c, d) = Bx { v: 4 }.tag("z");
+    println(c);
+    println(d);
+    0
+}
+--- prints
+s!
+1
+5
+z
+
+=== `return 100`
+--- lib.iris
+pub record Q { n: i64 }
+
+impl Q {
+    def pair[U](self: &Q, x: U) -> (i64, U) {
+        return (self.n + helper(), x)
+    }
+}
+
+def helper() -> i64 {
+    return 100
+}
+--- main.iris
+bring "lib.iris"
+
+def main() -> i64 {
+    val q = Q { n: 1 };
+    val (a, b) = q.pair("x");
+    println(a);
+    println(b);
+    0
+}
+--- prints
+101
+x
+
+=== `Bx { v: 4.0 }.inc()`
+--- main.iris
+record Bx[T] { v: T }
+
+impl Bx[i64] {
+    def inc(self: &Bx<i64>) -> i64 {
+        return self.v + 1
+    }
+}
+
+impl Bx[f64] {
+    def inc(self: &Bx<f64>) -> f64 {
+        return self.v + 0.5
+    }
+}
+
+def main() -> i64 {
+    println(Bx { v: 4 }.inc());
+    println(Bx { v: 4.0 }.inc());
+    0
+}
+--- prints
+5
+4.5
+
+=== `Bx { v: "s" }.inc()`
+--- main.iris
+record Bx[T] { v: T }
+
+impl Bx[i64] {
+    def inc(self: &Bx<i64>) -> i64 {
+        return self.v + 1
+    }
+}
+
+def main() -> i64 {
+    println(Bx { v: "s" }.inc());
+    0
+}
+--- refused
+E0117 at 10:27: `Bx<str>` has no method `inc`
+
+=== returned (2)
+--- main.iris
+record P { n: i64 }
+
+impl P {
+    def dup(self: &Self) -> Self {
+        return P { n: self.n }
+    }
+    def plus(self: &Self, o: &Self) -> Self {
+        return Self { n: self.n + o.n }
+    }
+    def pairof(self: &Self) -> (Self, i64) {
+        return (P { n: self.n }, 1)
+    }
+    def all(self: &Self) -> list<Self> {
+        return [P { n: self.n }]
+    }
+}
+
+def main() -> i64 {
+    val p = P { n: 1 };
+    println(p.dup().n);
+    println(p.plus(&p).n);
+    println(p.pairof().0.n);
+    println(p.all()[0].n);
+    0
+}
+--- prints
+1
+2
+1
+1
+
+=== `5.twice()`
+--- main.iris
+trait Add2 {
+    def plus(self: &Self, o: &Self) -> Self
+    def twice(self: &Self) -> Self {
+        return self.plus(self)
+    }
+}
+
+record P { n: i64 }
+
+impl Add2 for P {
+    def plus(self: &Self, o: &Self) -> Self {
+        return Self { n: self.n + o.n }
+    }
+}
+
+impl Add2 for i64 {
+    def plus(self: &Self, o: &Self) -> Self {
+        return *self + *o
+    }
+}
+
+def main() -> i64 {
+    val p = P { n: 4 };
+    println(p.plus(&p).n);
+    println(p.twice().n);
+    println(5.plus(&6));
+    println(5.twice());
+    0
+}
+--- prints
+8
+8
+11
+10
+
+=== generic
+--- main.iris
+record Bx[T] { v: T }
+
+impl Bx[T] {
+    def wrap(self: Self, k: i64) -> (Self, i64) {
+        return (self, k)
+    }
+}
+
+def main() -> i64 {
+    val (b, k) = Bx { v: "a" }.wrap(3);
+    println(b.v);
+    println(k);
+    0
+}
+--- prints
+a
+3
+
+=== bare variant
+--- main.iris
+record P { n: i64 }
+
+impl P {
+    def get(self) -> i64 {
+        return self.n
+    }
+    def add(self, k: i64) -> Self {
+        return Self { n: self.n + k }
+    }
+}
+
+def main() -> i64 {
+    val p = P { n: 1 };
+    println(p.add(4).get());
+    0
+}
+--- prints
+5
+
+=== `L.Green.isred()`
+--- main.iris
+choice L { Red, Green, Blue }
+
+impl L {
+    def next(self: &Self) -> Self {
+        return when self {
+            L.Red => L.Green,
+            L.Green => L.Blue,
+            L.Blue => L.Red
+        }
+    }
+    def isred(self: &Self) -> bool {
+        return when self {
+            Self.Red => true,
+            _ => false
+        }
+    }
+}
+
+def main() -> i64 {
+    println(L.Red.next().next().next().isred());
+    println(L.Green.isred());
+    0
+}
+--- prints
+true
+false
+
+=== `C.start().val_()`
+--- main.iris
+record P { n: i64 }
+record Q { s: str }
+
+impl P {
+    def make(n: i64, k: i64 = 1) -> P {
+        return P { n: n * k }
+    }
+    def get(self: &P) -> i64 {
+        return self.n
+    }
+}
+
+impl Q {
+    def make(n: i64) -> Self {
+        return Self { s: f"q{n}" }
+    }
+}
+
+record Bx[T] { v: T }
+
+impl Bx[T] {
+    def of(v: T) -> Bx<T> {
+        return Bx { v: v }
+    }
+    def empty() -> i64 {
+        return 0
+    }
+}
+
+choice C { A, B(i64) }
+
+impl C {
+    def start() -> Self {
+        return Self.B(3)
+    }
+    def val_(self: &Self) -> i64 {
+        return when self {
+            Self.A => 0,
+            Self.B(x) => x
+        }
+    }
+}
+
+def main() -> i64 {
+    println(P.make(5).get());
+    println(P.make(5, k = 2).get());
+    println(Q.make(7).s);
+    println(Bx.of("z").v);
+    println(Bx.of(4).v + 1);
+    println(C.start().val_());
+    0
+}
+--- prints
+5
+10
+q7
+z
+5
+3
+
+=== makebad
+--- main.iris
+record P { n: i64 }
+
+impl P {
+    def make(n: i64) -> P {
+        return P { n: n }
+    }
+    def get(self: &P) -> i64 {
+        return self.n
+    }
+}
+
+def main() -> i64 {
+    println(P.make("x").n);
+    println(P.make().n);
+    println(P.get().n);
+    println(P.nope(1));
+    0
+}
+--- refused
+E0110 at 13:20: this argument is `str`, but the parameter is `i64`
+E0109 at 14:13: `P.make` takes 1 argument but 0 were given
+E0100 at 15:13: cannot find `P` in this scope
+E0100 at 16:13: cannot find `P` in this scope
+
+=== `P { a: 9, b: 1 }.conv().unwrap().a`
+--- main.iris
+record P { a: i64, b: i64 }
+
+impl P {
+    def kind(self: &Self) -> str {
+        return when self {
+            Self { a: 0, b } => f"zero {b}",
+            Self { a, b: _ } => f"a {a}"
+        }
+    }
+    def conv(self: Self) -> option<Self> {
+        val x: option<Self> = some(self);
+        return x
+    }
+}
+
+def main() -> i64 {
+    println(P { a: 0, b: 2 }.kind());
+    println(P { a: 3, b: 2 }.kind());
+    println(P { a: 9, b: 1 }.conv().unwrap().a);
+    0
+}
+--- prints
+zero 2
+a 3
+9
+
+=== trait object (2)
+--- main.iris
+trait Sh {
+    def area(self: &Self) -> i64
+    def grow(self: &mut Self, k: i64) -> i64
+}
+
+record Sq { s: i64 }
+
+impl Sh for Sq {
+    def area(self: &Self) -> i64 {
+        return self.s * self.s
+    }
+    def grow(self: &mut Self, k: i64) -> i64 {
+        self.s += k;
+        return self.s
+    }
+}
+
+def main() -> i64 {
+    val xs: list<dyn Sh> = [Sq { s: 2 }];
+    println(xs[0].area());
+    var d: dyn Sh = Sq { s: 3 };
+    d.grow(1);
+    println(d.area());
+    0
+}
+--- prints
+4
+16

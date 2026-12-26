@@ -1,0 +1,69 @@
+// model.pt is a linear projection with a 3x2 matrix of ones.
+// [1,0,0] updates just row 0. With a zero target, d(MSE)/dw is 1
+// per output. The loss sequence distinguishes SGD from a no-op.
+bring std.ml
+bring std.llm
+
+def check_pair(output: MLTensor, value: f64) -> bool {
+    assert(len(output.0) == 2 && len(output.1) == 2)
+    assert(list_get(output.1, 0) == 1 && list_get(output.1, 1) == 2)
+    assert(list_get(output.0, 0) == value && list_get(output.0, 1) == value)
+    return true
+}
+
+def main() -> i64 {
+    val vector: list<f64> = list()
+    push(vector, 1.0)
+    push(vector, 0.0)
+    push(vector, 0.0)
+    val dims: list<i64> = list()
+    push(dims, 1)
+    push(dims, 3)
+    val input = tensor_pair(vector, dims)
+    val inputs: list<MLTensor> = list()
+    push(inputs, input.clone())
+    val zeros: list<f64> = list()
+    push(zeros, 0.0)
+    push(zeros, 0.0)
+    val out_shape: list<i64> = list()
+    push(out_shape, 1)
+    push(out_shape, 2)
+    val targets: list<MLTensor> = list()
+    push(targets, tensor_pair(zeros, out_shape))
+    val model = pytorch_load("model.pt")
+    val alias = torch_load("model.pt")
+    assert(model != 0 && alias != 0)
+    assert(check_pair(pytorch_run(model, input), 1.0))
+    val batch = pytorch_run_multi(model, inputs)
+    assert(len(batch) == 1 && check_pair(list_get(batch, 0), 1.0))
+    assert(pytorch_train_step(model, inputs, targets, 0.25) == 1.0)
+    assert(check_pair(pytorch_run(model, input), 0.75))
+    val local = LocalModel { handle: model, backend: "pytorch" }
+    assert(unwrap(local_pytorch_train_step(local, inputs, targets, 0.5)) == 0.5625)
+    assert(check_pair(unwrap(local_model_run(local, input)), 0.375))
+    assert(check_pair(torch_run(alias, input), 1.0))
+    // A tensor whose shape does not match its data is refused for inference,
+    // batches and training, and leaves the weights unchanged.
+    val long_shape: list<i64> = list()
+    push(long_shape, 1)
+    push(long_shape, 4)
+    val broken = tensor_pair(input.0.clone(), long_shape)
+    val bad_batch: list<MLTensor> = list()
+    push(bad_batch, broken.clone())
+    for round in 0..5 {
+        assert(
+            len(torch_run(alias, broken).0) == 0 && len(pytorch_run_multi(alias, bad_batch)) == 0,
+        )
+        val first = pytorch_train_step(alias, bad_batch, targets, 0.25)
+        val second = pytorch_train_step(alias, inputs, bad_batch, 0.25)
+        assert(first != first && second != second, "a step that failed has no loss")
+        assert(check_pair(torch_run(alias, input), 1.0), "round " + to_str(round))
+    }
+    assert(torch_free(alias) == 0 && pytorch_free(model) == 0)
+    val session = unwrap(model_session_open("model.pt", "pytorch", "linear", "1"))
+    assert(unwrap(model_session_train_step(session, inputs, targets, 0.5)) == 1.0)
+    assert(check_pair(unwrap(model_session_run(session, input)), 0.5))
+    assert(model_session_close(session) == 0)
+    println("TorchScript inference and SGD passed")
+    return 0
+}

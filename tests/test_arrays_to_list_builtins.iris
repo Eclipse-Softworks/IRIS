@@ -1,0 +1,52 @@
+// A fixed array goes wherever a built-in function reads a list, `[]` is an
+// empty list, and sums and divisions follow the type of the numbers.
+bring std.tensor
+
+def average(xs: list<f64>) -> f64 {
+    if len(xs) == 0 {
+        return 0.0
+    }
+    return list_sum(xs) / (len(xs) to f64)
+}
+
+def main() -> i64 {
+    val nums = [3, 1, 2]
+    assert(list_sum(nums) == 6.0)
+    assert(list_max([1.5, 0.5]) == 1.5)
+    assert(list_contains(nums, 2) && !list_contains(["a", "b"], "c"))
+    assert(list_index_of(["a", "b"], "b") == 1)
+    assert(join(["x", "y"], "-") == "x-y")
+    assert(list_reverse(nums) == list_reverse(array_to_list(nums)))
+    val doubled = nums.map(|x: i64| x * 2)
+    assert(doubled == [6, 2, 4])
+    assert(nums.filter(|x: i64| x > 1).fold(0, |a: i64, b: i64| a + b) == 5)
+    // The array is not changed by what reads it.
+    assert(nums[0] == 3 && nums[2] == 2)
+
+    val none_yet: list<i64> = []
+    assert(len(none_yet) == 0)
+    push(none_yet, 4)
+    assert(none_yet == [4])
+    assert(average([]) == 0.0)
+    assert(average([1.0, 2.0]) == 1.5)
+
+    // Every number type has a sum of its own type.
+    val small: list<u8> = [100, 55, 100]
+    assert(list_sum(small) == 255.0)
+    val signed: list<i8> = [-100, 28]
+    assert(list_sum(signed) == -72.0)
+    val wide: list<u32> = [4000000000, 294967295]
+    assert(list_sum(wide) == 4294967295.0)
+    val widest: list<u64> = [18446744073709551614, 1]
+    assert(list_sum(widest) == (18446744073709551615 to f64))
+    val single: list<f32> = [0.5, 0.25]
+    assert(list_sum(single) == 0.75)
+
+    // A tensor divides as its numbers do: by zero is infinite.
+    val a = tensor_from_data(list(1.0, -1.0, 0.0), list(3))
+    val z = tensor_from_data(list(0.0, 0.0, 0.0), list(3))
+    val q = to_str(tensor_data(tensor_div(a, z)))
+    assert(contains(q, "inf") && contains(q, "-inf") && contains(q, "NaN"), q)
+    println("arrays to list builtins ok")
+    return 0
+}

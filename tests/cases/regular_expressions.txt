@@ -1,0 +1,170 @@
+Regular expressions: what each part of a pattern matches, and what is refused.
+
+=== regex_match looks anywhere in the text
+--- main.iris
+def main() -> i64 {
+    println(regex_match("b+", "abbc"))
+    println(regex_match("^b", "abbc"))
+    println(regex_match("c$", "abbc"))
+    println(regex_match("^abbc$", "abbc\n"))
+    println(regex_match("", "abc"))
+    0
+}
+--- prints
+true
+false
+true
+false
+true
+
+=== groups, alternatives and repetition
+--- main.iris
+def all(pattern: str, text: str) { println(to_str(regex_find_all(pattern, text))) }
+def main() -> i64 {
+    all("(ab)+", "xababx ab")
+    all("a|ab", "ab")
+    all("(a|ab)(c|bcd)", "abcd")
+    all("ab?c", "ac abc abbc")
+    all("a+?", "aaa")
+    all("(?:x|y)z", "xz yz z")
+    all("^(foo|foobar)$", "foobar")
+    all("(\\d+)(px|em)", "12px 3em 4pt")
+    0
+}
+--- prints
+["abab", "ab"]
+["a"]
+["abcd"]
+["ac", "abc"]
+["a", "a", "a"]
+["xz", "yz"]
+["foobar"]
+["12px", "3em"]
+
+=== counted repetition
+--- main.iris
+def all(pattern: str, text: str) { println(to_str(regex_find_all(pattern, text))) }
+def main() -> i64 {
+    all("a{2}", "aaaaa")
+    all("a{2,}", "a aa aaaa")
+    all("a{1,2}b", "aab ab b")
+    all("\\d{3}-\\d{4}", "555-0199 and 55-0199")
+    all("a{x}", "a{x}")
+    0
+}
+--- prints
+["aa", "aa"]
+["aa", "aaaa"]
+["aab", "ab"]
+["555-0199"]
+["a{x}"]
+
+=== sets of characters
+--- main.iris
+def all(pattern: str, text: str) { println(to_str(regex_find_all(pattern, text))) }
+def main() -> i64 {
+    all("[a-c]+", "abcxbz")
+    all("[^a-c ]+", "abc xyz")
+    all("[]a]+", "a]b")
+    all("[\\d.]+", "v1.25")
+    all("[-a]+", "a-b")
+    all("\\w+@\\w+\\.com", "to bob@site.com, now")
+    all("\\D+", "12ab34")
+    all("\\S+", "a b  c")
+    all("\\bcat\\b", "cat scat cat")
+    0
+}
+--- prints
+["abc", "b"]
+["xyz"]
+["a]"]
+["1.25"]
+["a-"]
+["bob@site.com"]
+["ab"]
+["a", "b", "c"]
+["cat", "cat"]
+
+=== a match is made of whole characters
+--- main.iris
+def main() -> i64 {
+    println(to_str(regex_find_all("h.t", "hét hat h\nt")))
+    println(to_str(regex_find_all("[é-ü]+", "aéüb")))
+    println(regex_replace_all("é", "été", "e"))
+    0
+}
+--- prints
+["hét", "hat", "h
+t"]
+["éü"]
+ete
+
+=== an empty match is not listed or replaced
+--- main.iris
+def main() -> i64 {
+    println(to_str(regex_find_all("x*", "axxb")))
+    println(regex_replace_all("x*", "axxb", "-"))
+    println(regex_match("x*", "ab"))
+    0
+}
+--- prints
+["xx"]
+a-b
+true
+
+=== replacing the first match, or all
+--- main.iris
+def main() -> i64 {
+    println(regex_replace("\\d+", "a1 b22", "#"))
+    println(regex_replace_all("\\d+", "a1 b22", "#"))
+    println(regex_replace_all("(\\w)", "ab", "$1\\1"))
+    println(regex_replace_all("z", "ab", "#"))
+    0
+}
+--- prints
+a# b22
+a# b#
+$1\1$1\1
+ab
+
+=== a pattern that takes older engines for ever
+--- main.iris
+def main() -> i64 {
+    val text = repeat("a", 5000)
+    println(regex_match("^(a+)+$", text + "!"))
+    println(regex_match("(a|a)*b", text))
+    println(regex_match("\\d*x", "12"))
+    0
+}
+--- prints
+false
+false
+false
+
+=== a group that is not closed
+--- main.iris
+def main() -> i64 { println(regex_match("(ab", "ab")); 0 }
+--- stops
+exit 101
+E0406 at 1:29: program panicked: the regular expression `(ab` is not valid: a `(` is not closed
+
+=== nothing to repeat
+--- main.iris
+def main() -> i64 { println(to_str(regex_find_all("*a", "a"))); 0 }
+--- stops
+exit 101
+E0406 at 1:36: program panicked: the regular expression `*a` is not valid: `*`, `+`, `?` or `{..}` has nothing to repeat
+
+=== a set whose ends are the wrong way round
+--- main.iris
+def main() -> i64 { println(regex_replace("[z-a]", "a", "b")); 0 }
+--- stops
+exit 101
+E0406 at 1:29: program panicked: the regular expression `[z-a]` is not valid: a range in `[..]` runs backwards
+
+=== a pattern that ends in a backslash
+--- main.iris
+def main() -> i64 { println(regex_replace_all("a\\", "a", "b")); 0 }
+--- stops
+exit 101
+E0406 at 1:29: program panicked: the regular expression `a\` is not valid: it ends in a `\`

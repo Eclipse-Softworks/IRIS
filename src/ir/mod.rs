@@ -2,6 +2,7 @@ pub mod block;
 pub mod function;
 pub mod graph;
 pub mod instr;
+pub mod ints;
 pub mod module;
 pub mod types;
 pub mod value;

@@ -87,8 +87,9 @@ fn the_report_accounts_for_every_expression() {
         .find(|l| l.contains(" expressions ("))
         .unwrap_or_else(|| panic!("no THIR expression report in:\n{stderr}"));
     let (total, known, partial, open, source) = parse_expression_counts(line);
+    // Library functions that the program does not reach are left out before.
     assert!(
-        total > 5_000,
+        total > 4_000,
         "only {total} THIR expressions built:\n{stderr}"
     );
     assert_eq!(
@@ -100,7 +101,10 @@ fn the_report_accounts_for_every_expression() {
         known > total / 2,
         "the checker should type most expressions: {line}"
     );
-    assert!(source > 5_000, "the report lost source expressions: {line}");
+    assert!(
+        source > total / 10 * 9,
+        "the report lost source expressions: {line}"
+    );
     assert!(
         source <= total,
         "synthetic nodes must not reduce the source count: {line}"

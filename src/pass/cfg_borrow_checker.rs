@@ -5,6 +5,8 @@
 //! `live_after`). This replaces lexical scope boundaries with true Non-Lexical Lifetimes (NLL),
 //! allowing loans to terminate immediately after their last active use.
 
+mod origins;
+
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::diagnostics::{Diagnostic, DiagnosticLevel, DiagnosticSpan};
@@ -16,6 +18,7 @@ use crate::ir::module::IrModule;
 use crate::ir::types::IrType;
 use crate::ir::value::ValueId;
 use crate::pass::opt::apply_replacements;
+use crate::pass::owned_drops::OwnedDrops;
 use crate::pass::Pass;
 
 /// Computed liveness information for a single basic block in an IR function.
@@ -219,16 +222,41 @@ impl Pass for CfgBorrowCheckerPass {
     }
 
     fn run(&mut self, module: &mut IrModule) -> Result<(), PassError> {
-        let mut drop_plans: Vec<Option<DropElabPlan>> = Vec::with_capacity(module.functions.len());
+        let summaries = origins::summaries(module);
+        let parallel_bodies: HashSet<_> = module
+            .functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.instrs)
+            .filter_map(|instr| match instr {
+                IrInstr::ParFor { body_fn, .. } => Some(body_fn.as_str()),
+                _ => None,
+            })
+            .collect();
         for func in &module.functions {
             let liveness = FunctionLiveness::compute(func);
             Self::check_use_before_def(func, &liveness)?;
-            drop_plans.push(Self::check_nll_borrows_and_moves(func, &liveness)?);
+            let flow = origins::Flow::build(func, &summaries, module);
+            flow.check(func, &summaries, module)?;
+            check_shared_access(
+                func,
+                module,
+                &flow,
+                &summaries,
+                parallel_bodies.contains(func.name.as_str()),
+            )?;
+            Self::check_nll_borrows_and_moves(func, &liveness, &flow)?;
         }
-        for (func, plan) in module.functions.iter_mut().zip(drop_plans.into_iter()) {
-            if let Some(plan) = plan {
-                Self::apply_drop_elaboration(func, plan);
-            }
+        if let Some(drops) = OwnedDrops::new(module) {
+            let mut functions = std::mem::take(&mut module.functions);
+            let done = functions
+                .iter_mut()
+                .try_for_each(|func| drops.elaborate(func, module));
+            module.functions = functions;
+            done?;
+            drops.add_functions(module);
+        }
+        for func in &mut module.functions {
             Self::strip_borrow_move_markers(func);
         }
         Ok(())
@@ -322,6 +350,20 @@ impl NllState {
             .map(|(_, status)| *status)
     }
 
+    /// Status of a moved place that strictly contains `place` (the whole
+    /// binding or a parent field). Moves of `place` itself or of its own
+    /// fields are not reported: writing `place` re-initialises them.
+    fn moved_container_status(&self, place: &Place) -> Option<MoveStatus> {
+        self.moved
+            .iter()
+            .find(|(moved, _)| {
+                moved.root == place.root
+                    && moved.projections.len() < place.projections.len()
+                    && place.projections.starts_with(&moved.projections)
+            })
+            .map(|(_, status)| *status)
+    }
+
     /// Restores a place after reassignment. Writing a whole binding clears
     /// every moved field of it; writing `p.a` clears only that field and its
     /// descendants.
@@ -331,6 +373,32 @@ impl NllState {
                 || !(place.projections.is_empty()
                     || moved.projections.starts_with(&place.projections))
         });
+    }
+
+    /// `instr` is reached: in a loop its result is a new value on each pass.
+    fn defined(&mut self, instr: &IrInstr) {
+        if let Some(result) = instr.result().filter(|_| !self.moved.is_empty()) {
+            self.clear_moved(&Place::whole(PlaceRoot::Value(result)));
+        }
+    }
+
+    /// The variable `slot`, or the part `projections` of it, has a new value.
+    /// With a whole new value, so has what is taken out of it again (`b` in
+    /// `for .. { val t = next(); when t { One(b) => eat(b) } }`).
+    fn written(&mut self, func: &IrFunction, slot: PlaceSlot, projections: &[usize]) {
+        let from = &func.place_meta.taken_from;
+        let mut new = vec![slot];
+        let mut at = 0;
+        while let Some(&source) = new.get(at).filter(|_| projections.is_empty()) {
+            new.extend(from.iter().filter(|(_, s)| **s == source).map(|(t, _)| *t));
+            at += 1;
+        }
+        for slot in new {
+            self.clear_moved(&Place {
+                root: PlaceRoot::Slot(slot),
+                projections: projections.to_vec(),
+            });
+        }
     }
 
     fn join_from(&mut self, incoming: &Self) -> bool {
@@ -401,7 +469,7 @@ struct NllAnalysis<'a> {
     liveness_pts: HashMap<BlockId, BlockLivenessPoints>,
     def_map: HashMap<ValueId, (BlockId, usize)>,
     loans: Vec<Loan>,
-    loan_by_holder: HashMap<ValueId, usize>,
+    loans_by_holder: HashMap<ValueId, std::ops::Range<usize>>,
     loans_of: HashMap<ValueId, BTreeSet<usize>>,
 }
 
@@ -431,40 +499,36 @@ impl CfgBorrowCheckerPass {
         Ok(())
     }
 
-    /// Runs full IR-level NLL borrow, move, mutation, cross-arm checking,
-    /// and collects static/conditional drop-elaboration actions.
+    /// Runs full IR-level NLL borrow, move, mutation and cross-arm checking.
     fn check_nll_borrows_and_moves(
         func: &IrFunction,
         liveness: &FunctionLiveness,
-    ) -> Result<Option<DropElabPlan>, PassError> {
+        flow: &origins::Flow,
+    ) -> Result<(), PassError> {
         if func.blocks.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
         let has_nll_work = func.blocks.iter().any(|b| {
-            b.instrs.iter().any(|i| {
-                matches!(
-                    i,
-                    IrInstr::Borrow { .. } | IrInstr::Move { .. } | IrInstr::Drop { .. }
-                )
-            })
+            b.instrs
+                .iter()
+                .any(|i| matches!(i, IrInstr::Borrow { .. } | IrInstr::Move { .. }))
         });
-        if !has_nll_work {
-            return Ok(None);
+        if !has_nll_work && flow.reborrows.is_empty() {
+            return Ok(());
         }
 
-        let analysis = Self::build_analysis(func, liveness);
+        let analysis = Self::build_analysis(func, liveness, flow);
         Self::check_cross_arm_block_params(&analysis)?;
         let converged_in = Self::solve_forward_dataflow(&analysis);
-        let plan = Self::verify_blocks(&analysis, &converged_in)?;
-        if plan.removed_drops.is_empty() && plan.conditional_drops.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(plan))
-        }
+        Self::verify_blocks(&analysis, &converged_in)
     }
 
     /// Builds CFG topology, per-instruction liveness, loans, and provenance.
-    fn build_analysis<'a>(func: &'a IrFunction, liveness: &'a FunctionLiveness) -> NllAnalysis<'a> {
+    fn build_analysis<'a>(
+        func: &'a IrFunction,
+        liveness: &'a FunctionLiveness,
+        flow: &origins::Flow,
+    ) -> NllAnalysis<'a> {
         let block_map: HashMap<BlockId, &'a IrBlock> =
             func.blocks.iter().map(|b| (b.id, b)).collect();
         let (rpo_order, rpo_pos, preds) = compute_cfg_rpo(func, &block_map);
@@ -482,7 +546,7 @@ impl CfgBorrowCheckerPass {
         }
 
         let mut loans = Vec::new();
-        let mut loan_by_holder = HashMap::new();
+        let mut loans_by_holder = HashMap::new();
         for &bid in &rpo_order {
             let block = block_map[&bid];
             for (ii, instr) in block.instrs.iter().enumerate() {
@@ -507,12 +571,32 @@ impl CfgBorrowCheckerPass {
                         kind,
                         span,
                     });
-                    loan_by_holder.insert(*result, id);
+                    loans_by_holder.insert(*result, id..id + 1);
+                } else if let IrInstr::Call {
+                    result: Some(result),
+                    ..
+                } = instr
+                {
+                    // A helper may return one of several inputs. Suspend each
+                    // possible parent only while the derived value is live.
+                    if let Some(parents) = flow.reborrows.get(result) {
+                        let first = loans.len();
+                        for &parent in parents {
+                            loans.push(Loan {
+                                id: loans.len(),
+                                holder: *result,
+                                place: Place::whole(resolve_root(func, parent)),
+                                kind: BorrowKind::Mutable,
+                                span: value_or_instr_span(func, bid, ii, *result),
+                            });
+                        }
+                        loans_by_holder.insert(*result, first..loans.len());
+                    }
                 }
             }
         }
 
-        let loans_of = compute_loan_provenance(&rpo_order, &block_map, &loans);
+        let loans_of = flow.propagate(loans.iter().map(|loan| (loan.holder, loan.id)));
         let has_place_meta =
             !func.place_meta.events.is_empty() || !func.place_meta.slot_names.is_empty();
 
@@ -527,7 +611,7 @@ impl CfgBorrowCheckerPass {
             liveness_pts,
             def_map,
             loans,
-            loan_by_holder,
+            loans_by_holder,
             loans_of,
         }
     }
@@ -649,283 +733,15 @@ impl CfgBorrowCheckerPass {
     fn verify_blocks(
         analysis: &NllAnalysis<'_>,
         converged_in: &HashMap<BlockId, NllState>,
-    ) -> Result<DropElabPlan, PassError> {
-        let mut plan = DropElabPlan::default();
+    ) -> Result<(), PassError> {
         for &bid in &analysis.rpo_order {
             let Some(mut state) = converged_in.get(&bid).cloned() else {
                 continue;
             };
             let block = analysis.block_map[&bid];
-            check_block_instructions(analysis, block, &mut state, &mut plan)?;
+            check_block_instructions(analysis, block, &mut state)?;
         }
-        Ok(plan)
-    }
-
-    /// Applies NLL-computed drop pruning (`Moved`) and conditional stack drop-flags (`MaybeMoved`).
-    fn apply_drop_elaboration(func: &mut IrFunction, plan: DropElabPlan) {
-        use crate::ir::instr::InstrId;
-        use crate::ir::types::{DType, IrType};
-        use crate::ir::value::ValueDef;
-
-        let bool_ty = IrType::Scalar(DType::Bool);
-        let bool_tid = func.type_arena.intern_ref(&bool_ty);
-        let flag_cell_ty = IrType::MutRef(Box::new(bool_ty.clone()));
-        let flag_cell_tid = func.type_arena.intern_ref(&flag_cell_ty);
-
-        let mut flag_for_place: HashMap<Place, ValueId> = HashMap::new();
-        let mut places: Vec<Place> = Vec::new();
-        for (_, _, place) in &plan.conditional_drops {
-            if !flag_for_place.contains_key(place) {
-                let cell_id = func.fresh_value();
-                func.value_types.insert(cell_id, flag_cell_ty.clone());
-                func.value_type_ids.insert(cell_id, flag_cell_tid);
-                flag_for_place.insert(place.clone(), cell_id);
-                places.push(place.clone());
-            }
-        }
-
-        // Precompute move targets for conditional-drop places BEFORE modifying blocks.
-        let mut move_updates: HashMap<(BlockId, usize), Vec<ValueId>> = HashMap::new();
-        if !places.is_empty() {
-            let mut def_map = HashMap::new();
-            for block in &func.blocks {
-                for (ii, instr) in block.instrs.iter().enumerate() {
-                    if let Some(res) = instr.result() {
-                        def_map.insert(res, (block.id, ii));
-                    }
-                }
-            }
-            for block in &func.blocks {
-                for (ii, instr) in block.instrs.iter().enumerate() {
-                    if let IrInstr::Move { place: mv_val, .. } = instr {
-                        let resolved =
-                            if let Some(events) = func.place_meta.events.get(&(block.id.0, ii)) {
-                                events
-                                    .iter()
-                                    .find_map(|e| match &e.kind {
-                                        PlaceEventKind::Move { slot, projections } => Some(Place {
-                                            root: PlaceRoot::Slot(*slot),
-                                            projections: projections.clone(),
-                                        }),
-                                        _ => None,
-                                    })
-                                    .unwrap_or_else(|| {
-                                        Place::whole(
-                                            resolve_place_from_val(func, &def_map, *mv_val).root,
-                                        )
-                                    })
-                            } else {
-                                Place::whole(resolve_place_from_val(func, &def_map, *mv_val).root)
-                            };
-                        for p in &places {
-                            if resolved.overlaps(p) {
-                                move_updates
-                                    .entry((block.id, ii))
-                                    .or_default()
-                                    .push(flag_for_place[p]);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Initialize all drop-flag cells at the start of entry block 0.
-        if !places.is_empty() && !func.blocks.is_empty() {
-            let entry_roots: HashSet<PlaceRoot> = func.blocks[0]
-                .params
-                .iter()
-                .map(|p| resolve_root(func, p.id))
-                .collect();
-            let mut init_instrs = Vec::with_capacity(places.len() * 2);
-            for p in &places {
-                let c = func.fresh_value();
-                func.value_types.insert(c, bool_ty.clone());
-                func.value_type_ids.insert(c, bool_tid);
-                init_instrs.push(IrInstr::ConstBool {
-                    result: c,
-                    value: entry_roots.contains(&p.root),
-                });
-                init_instrs.push(IrInstr::CellNew {
-                    result: flag_for_place[p],
-                    init: c,
-                    elem_ty: bool_ty.clone(),
-                });
-            }
-            func.blocks[0].instrs.splice(0..0, init_instrs);
-        }
-
-        let init_offset = if places.is_empty() {
-            0
-        } else {
-            places.len() * 2
-        };
-
-        // Map original (BlockId, ii) of conditional drops to new indices after edits.
-        let cond_map: HashMap<(BlockId, usize), ValueId> = plan
-            .conditional_drops
-            .iter()
-            .map(|(b, i, p)| ((*b, *i), flag_for_place[p]))
-            .collect();
-        let mut split_sites: Vec<(usize, usize, ValueId)> = Vec::new();
-
-        for bi in 0..func.blocks.len() {
-            let bid = func.blocks[bi].id;
-            let orig_shift = if bi == 0 { init_offset } else { 0 };
-            let head_prefix = if orig_shift > 0 {
-                func.blocks[bi]
-                    .instrs
-                    .drain(..orig_shift)
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-            let body = std::mem::take(&mut func.blocks[bi].instrs);
-            let mut rewritten = Vec::with_capacity(body.len() + head_prefix.len());
-            rewritten.extend(head_prefix);
-
-            for (ii, instr) in body.into_iter().enumerate() {
-                if plan.removed_drops.contains(&(bid, ii)) {
-                    continue;
-                }
-                if !places.is_empty() {
-                    let write_roots: Vec<PlaceRoot> = func
-                        .place_meta
-                        .events
-                        .get(&(bid.0, ii))
-                        .into_iter()
-                        .flat_map(|events| events.iter())
-                        .filter_map(|ev| match &ev.kind {
-                            PlaceEventKind::Write {
-                                slot,
-                                field_index: None,
-                            } => Some(PlaceRoot::Slot(*slot)),
-                            _ => None,
-                        })
-                        .collect();
-                    for write_root in write_roots {
-                        for p in &places {
-                            if p.root == write_root {
-                                let c = func.fresh_value();
-                                func.value_types.insert(c, bool_ty.clone());
-                                func.value_type_ids.insert(c, bool_tid);
-                                rewritten.push(IrInstr::ConstBool {
-                                    result: c,
-                                    value: true,
-                                });
-                                rewritten.push(IrInstr::CellStore {
-                                    cell: flag_for_place[p],
-                                    value: c,
-                                });
-                            }
-                        }
-                    }
-                    if let Some(cells) = move_updates.get(&(bid, ii)) {
-                        for &cell in cells {
-                            let c = func.fresh_value();
-                            func.value_types.insert(c, bool_ty.clone());
-                            func.value_type_ids.insert(c, bool_tid);
-                            rewritten.push(IrInstr::ConstBool {
-                                result: c,
-                                value: false,
-                            });
-                            rewritten.push(IrInstr::CellStore { cell, value: c });
-                        }
-                    }
-                }
-                if let Some(&cell) = cond_map.get(&(bid, ii)) {
-                    split_sites.push((bi, rewritten.len(), cell));
-                }
-                let def_res = instr.result();
-                rewritten.push(instr);
-                if let Some(r) = def_res {
-                    let r_root = resolve_root(func, r);
-                    for p in &places {
-                        if p.root == r_root
-                            && !matches!(
-                                rewritten.last(),
-                                Some(IrInstr::Move { .. } | IrInstr::Borrow { .. })
-                            )
-                        {
-                            let c = func.fresh_value();
-                            func.value_types.insert(c, bool_ty.clone());
-                            func.value_type_ids.insert(c, bool_tid);
-                            rewritten.push(IrInstr::ConstBool {
-                                result: c,
-                                value: true,
-                            });
-                            rewritten.push(IrInstr::CellStore {
-                                cell: flag_for_place[p],
-                                value: c,
-                            });
-                        }
-                    }
-                }
-            }
-            func.blocks[bi].instrs = rewritten;
-        }
-
-        // Split conditional drop sites in reverse order so earlier indices stay valid.
-        split_sites.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        for (bi, drop_idx, flag_cell) in split_sites {
-            let mut tail = func.blocks[bi].instrs.split_off(drop_idx);
-            let drop_instr = tail.remove(0);
-            let drop_bb_id = BlockId(func.blocks.len() as u32);
-            let cont_bb_id = BlockId(drop_bb_id.0 + 1);
-            let loaded = func.fresh_value();
-            func.value_types.insert(loaded, bool_ty.clone());
-            func.value_type_ids.insert(loaded, bool_tid);
-            func.blocks[bi].instrs.push(IrInstr::CellLoad {
-                result: loaded,
-                cell: flag_cell,
-                result_ty: bool_ty.clone(),
-            });
-            func.blocks[bi].instrs.push(IrInstr::CondBr {
-                cond: loaded,
-                then_block: drop_bb_id,
-                then_args: Vec::new(),
-                else_block: cont_bb_id,
-                else_args: Vec::new(),
-            });
-            func.blocks.push(IrBlock {
-                id: drop_bb_id,
-                name: Some(format!("drop_flag_then_{}", drop_bb_id.0)),
-                params: Vec::new(),
-                instrs: vec![
-                    drop_instr,
-                    IrInstr::Br {
-                        target: cont_bb_id,
-                        args: Vec::new(),
-                    },
-                ],
-            });
-            func.blocks.push(IrBlock {
-                id: cont_bb_id,
-                name: Some(format!("drop_flag_cont_{}", cont_bb_id.0)),
-                params: Vec::new(),
-                instrs: tail,
-            });
-        }
-
-        // Rebuild value_defs so all newly inserted/moved instructions match.
-        let mut defs: HashMap<ValueId, ValueDef> = HashMap::new();
-        for block in &func.blocks {
-            for param in &block.params {
-                defs.insert(param.id, ValueDef::BlockParam { block: block.id });
-            }
-            for (ii, instr) in block.instrs.iter().enumerate() {
-                if let Some(res) = instr.result() {
-                    defs.insert(
-                        res,
-                        ValueDef::InstrResult {
-                            block: block.id,
-                            instr: InstrId(ii as u32),
-                        },
-                    );
-                }
-            }
-        }
-        func.value_defs = defs;
+        Ok(())
     }
 
     /// Replaces `IrInstr::Borrow` and `IrInstr::Move` results with their root
@@ -1172,54 +988,6 @@ fn compute_block_liveness_points(
     }
 }
 
-/// Propagates `LoanId` provenance through `Move` instructions and CFG block parameters.
-fn compute_loan_provenance(
-    rpo_order: &[BlockId],
-    block_map: &HashMap<BlockId, &IrBlock>,
-    loans: &[Loan],
-) -> HashMap<ValueId, BTreeSet<usize>> {
-    let mut loans_of: HashMap<ValueId, BTreeSet<usize>> = HashMap::new();
-    for loan in loans {
-        loans_of.entry(loan.holder).or_default().insert(loan.id);
-    }
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &bid in rpo_order {
-            let block = block_map[&bid];
-            for instr in &block.instrs {
-                if let IrInstr::Move { result, place } = instr {
-                    if let Some(src_loans) = loans_of.get(place).cloned() {
-                        let dst = loans_of.entry(*result).or_default();
-                        for lid in src_loans {
-                            if dst.insert(lid) {
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-            }
-            for (succ_id, edge_args) in outgoing_edges(block) {
-                let Some(succ_block) = block_map.get(&succ_id) else {
-                    continue;
-                };
-                for (param, arg) in succ_block.params.iter().zip(edge_args.iter()) {
-                    if let Some(arg_loans) = loans_of.get(arg).cloned() {
-                        let dst = loans_of.entry(param.id).or_default();
-                        for lid in arg_loans {
-                            if dst.insert(lid) {
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    loans_of
-}
-
 /// Returns outgoing `(target_block, edge_args)` pairs for a block's terminator.
 fn outgoing_edges(block: &IrBlock) -> Vec<(BlockId, &[ValueId])> {
     let Some(term) = block.instrs.last() else {
@@ -1309,19 +1077,21 @@ fn simulate_block_transfer(analysis: &NllAnalysis<'_>, block: &IrBlock, state: &
 
         if let Some(events) = analysis.func.place_meta.events.get(&(block.id.0, ii)) {
             for event in events {
-                if let PlaceEventKind::Write { slot, field_index } = &event.kind {
-                    state.clear_moved(&Place {
-                        root: PlaceRoot::Slot(*slot),
-                        projections: field_index.iter().copied().collect(),
-                    });
+                if let PlaceEventKind::Write { slot, projections } = &event.kind {
+                    state.written(analysis.func, *slot, projections);
                 }
             }
         }
 
+        state.defined(instr);
         match instr {
-            IrInstr::Borrow { result, .. } => {
-                if let Some(&loan_id) = analysis.loan_by_holder.get(result) {
-                    state.active_loans.insert(loan_id);
+            IrInstr::Borrow { result, .. }
+            | IrInstr::Call {
+                result: Some(result),
+                ..
+            } => {
+                if let Some(ids) = analysis.loans_by_holder.get(result) {
+                    state.active_loans.extend(ids.clone());
                 }
             }
             IrInstr::Move { place, .. } => {
@@ -1340,20 +1110,11 @@ fn simulate_block_transfer(analysis: &NllAnalysis<'_>, block: &IrBlock, state: &
         .get(&(block.id.0, block.instrs.len()))
     {
         for event in events {
-            if let PlaceEventKind::Write { slot, field_index } = &event.kind {
-                state.clear_moved(&Place {
-                    root: PlaceRoot::Slot(*slot),
-                    projections: field_index.iter().copied().collect(),
-                });
+            if let PlaceEventKind::Write { slot, projections } = &event.kind {
+                state.written(analysis.func, *slot, projections);
             }
         }
     }
-}
-
-#[derive(Default)]
-struct DropElabPlan {
-    removed_drops: HashSet<(BlockId, usize)>,
-    conditional_drops: Vec<(BlockId, usize, Place)>,
 }
 
 /// Checks every instruction and boundary event in `block` against converged `NllState`.
@@ -1361,7 +1122,6 @@ fn check_block_instructions(
     analysis: &NllAnalysis<'_>,
     block: &IrBlock,
     state: &mut NllState,
-    plan: &mut DropElabPlan,
 ) -> Result<(), PassError> {
     let pts = &analysis.liveness_pts[&block.id];
     for (ii, instr) in block.instrs.iter().enumerate() {
@@ -1375,29 +1135,29 @@ fn check_block_instructions(
             process_boundary_events(analysis, instr, events, state)?;
         }
 
+        state.defined(instr);
         match instr {
-            IrInstr::Borrow { result, .. } => {
-                if let Some(&loan_id) = analysis.loan_by_holder.get(result) {
-                    check_borrow_instr(analysis, loan_id, state)?;
-                    state.active_loans.insert(loan_id);
+            IrInstr::Borrow { result, .. }
+            | IrInstr::Call {
+                result: Some(result),
+                ..
+            } => {
+                if let Some(ids) = analysis.loans_by_holder.get(result) {
+                    for loan_id in ids.clone() {
+                        if matches!(instr, IrInstr::Borrow { .. }) {
+                            check_borrow_instr(analysis, loan_id, state)?;
+                        }
+                        state.active_loans.insert(loan_id);
+                    }
+                }
+                if !analysis.has_place_meta && matches!(instr, IrInstr::Call { .. }) {
+                    check_raw_operand_moves(analysis, block.id, ii, instr, state)?;
                 }
             }
             IrInstr::Move { place, .. } => {
                 let (target, span) = resolve_move_target(analysis, block.id, ii, *place);
                 check_move_instr(analysis, &target, span, state)?;
                 state.moved.insert(target, MoveStatus::Moved(span));
-            }
-            IrInstr::Drop { value, .. } => {
-                let drop_place = Place::whole(resolve_root(analysis.func, *value));
-                match state.moved_status(&drop_place) {
-                    Some(MoveStatus::Moved(_)) => {
-                        plan.removed_drops.insert((block.id, ii));
-                    }
-                    Some(MoveStatus::MaybeMoved(_)) => {
-                        plan.conditional_drops.push((block.id, ii, drop_place));
-                    }
-                    None => {}
-                }
             }
             _ => {
                 if let Some(target_val) = mutating_container_operand(instr) {
@@ -1484,11 +1244,11 @@ fn check_single_event(
                 }
             }
         }
-        PlaceEventKind::Write { slot, field_index } => {
+        PlaceEventKind::Write { slot, projections } => {
             let root = PlaceRoot::Slot(*slot);
             let write_place = Place {
                 root,
-                projections: field_index.iter().copied().collect(),
+                projections: projections.clone(),
             };
             for &loan_id in &state.active_loans {
                 let loan = &analysis.loans[loan_id];
@@ -1502,9 +1262,11 @@ fn check_single_event(
                 }
             }
             // Reassigning the whole binding is always allowed and restores
-            // initialization. Writing one field of a moved binding is not.
-            if field_index.is_some() {
-                if let Some(status) = state.moved_status(&write_place) {
+            // initialization. Writing a field restores that field (so
+            // `s.f = step(s.f)` is fine), but only if what contains it is
+            // still there: a field of a moved binding cannot be written.
+            if !projections.is_empty() {
+                if let Some(status) = state.moved_container_status(&write_place) {
                     return Err(diag_use_after_move(
                         analysis.func,
                         root,
@@ -1513,7 +1275,7 @@ fn check_single_event(
                     ));
                 }
             }
-            state.clear_moved(&write_place);
+            state.written(analysis.func, *slot, projections);
         }
         PlaceEventKind::Borrow { .. } | PlaceEventKind::Move { .. } => {}
     }
@@ -1631,6 +1393,134 @@ fn check_raw_operand_moves(
                 status.span(),
                 use_span,
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Reference parameters are represented by their payload in IR. Preserve
+/// read-only access through projections and control-flow joins before erasing
+/// borrow markers. Track only aliasing operations, never arithmetic or clones.
+fn check_shared_access(
+    func: &IrFunction,
+    module: &IrModule,
+    flow: &origins::Flow,
+    summaries: &origins::Summaries,
+    is_parallel_body: bool,
+) -> Result<(), PassError> {
+    if func.place_meta.shared_refs.is_empty() {
+        return Ok(());
+    }
+    let is_copy = |id| {
+        func.value_type(id).is_some_and(|ty| {
+            ty.is_copy_type_with_defs(Some(&module.enum_defs), Some(&module.copy_structs))
+        })
+    };
+    // Reuse the same projections and call results as the lifetime analysis.
+    // Loading a heap payload copies its handle but preserves read-only access.
+    let mut aliases = flow.edges.clone();
+    for block in &func.blocks {
+        for instr in &block.instrs {
+            match instr {
+                IrInstr::CellNew { result, init, .. } if !is_copy(*init) => {
+                    aliases.entry(*init).or_default().push(*result);
+                }
+                IrInstr::CellLoad { result, cell, .. } if !is_copy(*result) => {
+                    aliases.entry(*cell).or_default().push(*result);
+                }
+                _ => {}
+            }
+        }
+    }
+    // Stable order keeps the reported origin deterministic at joins.
+    let mut origins = func.place_meta.shared_refs.clone();
+    let mut queue: Vec<_> = origins.keys().copied().collect();
+    queue.sort_unstable();
+    let mut queue = VecDeque::from(queue);
+    while let Some(src) = queue.pop_front() {
+        if let Some(children) = aliases.get(&src) {
+            for &child in children {
+                if !origins.contains_key(&child) {
+                    origins.insert(child, origins[&src].clone());
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+    for block in &func.blocks {
+        for (ii, instr) in block.instrs.iter().enumerate() {
+            let (value, moving) = match instr {
+                IrInstr::Move { place, .. } if !is_copy(*place) => (*place, true),
+                IrInstr::Borrow {
+                    is_mut: true,
+                    place,
+                    ..
+                } => (*place, false),
+                // Parallel captures are marked shared in strict mode. Only
+                // exempt the worker's proven disjoint tensor stores. An
+                // explicit &tensor in the caller remains read-only below.
+                IrInstr::Store { tensor, .. }
+                    if is_parallel_body
+                        && func.blocks[0]
+                            .params
+                            .iter()
+                            .position(|p| p.id == *tensor)
+                            .is_some_and(|i| i > 0 && origins::partitioned_tensor(func, i)) =>
+                {
+                    continue
+                }
+                IrInstr::Call { callee, args, .. }
+                | IrInstr::ParFor {
+                    body_fn: callee,
+                    args,
+                    ..
+                } => {
+                    let offset = usize::from(matches!(instr, IrInstr::ParFor { .. }));
+                    let Some(target) = origins::written_arguments(summaries, callee, args, offset)
+                        .find(|id| origins.contains_key(id))
+                    else {
+                        continue;
+                    };
+                    (target, false)
+                }
+                // Synchronization handles provide their own interior mutability.
+                IrInstr::AtomicAdd { .. } | IrInstr::AtomicStore { .. } => continue,
+                _ => match mutating_container_operand(instr) {
+                    Some(target) => (target, false),
+                    None => continue,
+                },
+            };
+            let Some(name) = origins.get(&value) else {
+                continue;
+            };
+            let (code, action, help) = if moving {
+                (
+                    "E0507",
+                    "move out of",
+                    "clone the borrowed value to obtain an owned copy",
+                )
+            } else {
+                (
+                    "E0596",
+                    "mutate through",
+                    "borrow an owned value with `&mut` or make an owned copy",
+                )
+            };
+            let mut diag = Diagnostic::error(format!("cannot {action} shared borrow `{name}`"))
+                .with_help(help);
+            if let Some(start) = func
+                .get_instr_span(block.id.0, ii)
+                .or_else(|| func.debug_span(block.id.0, ii))
+            {
+                diag = diag.with_primary_span(
+                    start,
+                    start + 1,
+                    Some(format!("cannot {action} this borrow")),
+                );
+            } else if let Some(span) = func.place_meta.value_spans.get(&value) {
+                diag = diag.with_primary_span(span.start, span.end, None);
+            }
+            return Err(PassError::rich(code, diag));
         }
     }
     Ok(())
@@ -1757,15 +1647,20 @@ fn value_or_instr_span(
     ii: usize,
     val: ValueId,
 ) -> Option<PlaceSpan> {
-    if let Some(&span) = func.place_meta.value_spans.get(&val) {
-        return Some(span);
-    }
-    func.get_instr_span(bid.0, ii)
+    let instr = func
+        .get_instr_span(bid.0, ii)
         .or_else(|| func.debug_span(bid.0, ii))
         .map(|b| PlaceSpan {
             start: b,
             end: b + 1,
-        })
+        });
+    // The value keeps the position of one read, the first. A later call that
+    // starts after it is the one meant: `println(r)`, then `r.finish()`.
+    match (func.place_meta.value_spans.get(&val), instr) {
+        (Some(read), Some(call)) if call.start > read.end => Some(call),
+        (Some(read), _) => Some(*read),
+        (None, call) => call,
+    }
 }
 
 fn earlier_span(a: PlaceSpan, b: PlaceSpan) -> PlaceSpan {
@@ -1795,7 +1690,7 @@ fn build_e0382_diag(
     let mut spans = Vec::new();
     if let Some(sec) = secondary_span {
         if sec.end > sec.start
-            && primary_span.map_or(true, |pri| pri.start != sec.start || pri.end != sec.end)
+            && primary_span.is_none_or(|pri| pri.start != sec.start || pri.end != sec.end)
         {
             spans.push(DiagnosticSpan {
                 start: sec.start,
@@ -2271,7 +2166,7 @@ mod tests {
         builder.record_place_event(
             PlaceEventKind::Write {
                 slot: slot_x,
-                field_index: None,
+                projections: Vec::new(),
             },
             30,
             36,
@@ -2566,7 +2461,7 @@ mod tests {
                 builder.record_place_event(
                     PlaceEventKind::Write {
                         slot: slot_x,
-                        field_index: None,
+                        projections: Vec::new(),
                     },
                     20,
                     25,
@@ -2619,7 +2514,7 @@ mod tests {
         let i64_ty = IrType::Scalar(DType::I64);
         let pair_ty = IrType::Struct {
             name: "Pair".into(),
-            fields: vec![("a".into(), i64_ty.clone()), ("b".into(), i64_ty.clone())],
+            fields: vec![("a".into(), i64_ty.clone()), ("b".into(), i64_ty.clone())].into(),
         };
 
         let build_field_test = |conflict_whole: bool| {
@@ -2747,7 +2642,7 @@ mod tests {
         let i64_ty = IrType::Scalar(DType::I64);
         let pair_ty = IrType::Struct {
             name: "Pair".into(),
-            fields: vec![("a".into(), i64_ty.clone()), ("b".into(), i64_ty.clone())],
+            fields: vec![("a".into(), i64_ty.clone()), ("b".into(), i64_ty.clone())].into(),
         };
 
         let build_moves = |move_whole: bool| {
@@ -3022,7 +2917,7 @@ mod tests {
             builder.record_place_event(
                 PlaceEventKind::Write {
                     slot: slot_x,
-                    field_index: None,
+                    projections: Vec::new(),
                 },
                 25,
                 30,

@@ -1,0 +1,462 @@
+`handle { .. } with { .. }`: what an arm may give, how long its handlers are in force, and who owns what an operation passes.
+
+=== an arm answers with the operation's type
+--- main.iris
+extern def echo(s: str) -> str
+def main() -> i64 {
+    println(handle { echo("hello") } with { echo(s) => 7 })
+    return 0
+}
+--- refused
+E0209 at 3:56: `echo` gives `str`, but this handler answers it with `integer`
+
+=== an arm resumes with the operation's type
+--- main.iris
+extern def echo(s: str) -> str
+def main() -> i64 {
+    println(handle { echo("hello") } with { echo(s) -> resume(k) => k(5) })
+    return 0
+}
+--- refused
+E0110 at 3:71: this argument is `integer`, but the parameter is `str`
+
+=== an arm returns the operation's type
+--- main.iris
+extern def ask(n: i64) -> i64
+def main() -> i64 {
+    println(handle { ask(1) } with { ask(n) => { if n > 0 { return "x" } 0 } })
+    return 0
+}
+--- refused
+E0209 at 3:68: `ask` gives `i64`, but this handler answers it with `str`
+
+=== an arm's parameters have the operation's types
+--- main.iris
+extern def echo(s: str) -> str
+def main() -> i64 {
+    println(handle { echo("hello") } with { echo(s) => { val n: i64 = s; "a" } })
+    return 0
+}
+--- refused
+E0202 at 3:71: mismatched types: expected `i64`, found `str`
+
+=== an arm resumes with one value
+--- main.iris
+extern def ask(n: i64) -> i64
+def main() -> i64 {
+    println(handle { ask(1) } with { ask(n) -> resume(k) => k(n, 2) })
+    return 0
+}
+--- refused
+E0109 at 3:61: `k` takes 1 argument but 2 were given
+
+=== a handled block gives what the block does
+--- main.iris
+extern def ask(n: i64) -> i64
+def main() -> i64 {
+    val r: str = handle { ask(1) } with { ask(n) => n }
+    println(r)
+    return 0
+}
+--- refused
+E0202 at 3:18: mismatched types: expected `str`, found `i64`
+
+=== an arm sees the variables around it
+--- main.iris
+extern def ask(n: i64) -> i64
+def main() -> i64 {
+    val k = 3
+    println(handle { ask(1) } with { ask(n) => n + k })
+    return 0
+}
+--- prints
+4
+
+=== an arm sees constants, program state and functions
+--- main.iris
+extern def ask(n: i64) -> i64
+var seen: i64 = 0
+const STEP: i64 = 7
+def twice(n: i64) -> i64 { n * 2 }
+def main() -> i64 {
+    println(handle { ask(1) + ask(2) } with { ask(n) => { seen = seen + 1; twice(n) + STEP + seen } })
+    println(seen)
+    println(handle { ask(5) } with { ask(n) => { val f = |x: i64| x + n; if n > 3 { return f(1) } ; f(2) } })
+    return 0
+}
+--- prints
+23
+2
+6
+
+=== an arm's value takes its type from the operation
+--- main.iris
+extern def find(n: i64) -> option<i64>
+extern def all(n: i64) -> list<str>
+def main() -> i64 {
+    println(handle { find(1) } with { find(n) => if n > 0 { some(n * 2) } else { none() } })
+    println(handle { find(-1) } with { find(n) -> resume(k) => if n > 0 { k(some(n)) } else { k(none()) } })
+    println(len(handle { all(3) } with { all(n) => list() }))
+    println(len(handle { all(3) } with { all(n) -> resume(k) => k(list()) }))
+    println(len(handle { all(3) } with { all(n) => ["a", "b"] }))
+    return 0
+}
+--- prints
+some(2)
+none
+0
+0
+2
+
+=== an operation that gives nothing
+--- main.iris
+extern def note(s: str) -> unit
+def size(s: str) -> i64 { println("noted " + s); len(s) }
+def main() -> i64 {
+    handle { note("a"); note("b") } with { note(s) => println("got " + s) }
+    handle { note("c") } with { note(s) => size(s) }
+    handle { note("d") } with { note(s) => { if s == "d" { size(s + s) } else { 0 } } }
+    return 0
+}
+--- prints
+got a
+got b
+noted c
+noted dd
+
+=== more than seven arguments
+--- main.iris
+extern def many(a: i64, b: f64, c: str, d: bool, e: i64, f: f64, g: i64, h: str, i: i64) -> str
+def main() -> i64 {
+    val r = handle { many(1, 2.5, "c", true, 5, 6.25, 7, "h", 9) } with {
+        many(a, b, c, d, e, f, g, h, i) => f"{a} {b} {c} {d} {e} {f} {g} {h} {i}"
+    }
+    println(r)
+    return 0
+}
+--- prints
+1 2.5 c true 5 6.25 7 h 9
+
+=== returning out of a handled block
+--- main.iris
+extern def ask(n: i64) -> i64
+def f(n: i64) -> i64 {
+    val r = handle {
+        if n > 0 { return ask(n) }
+        ask(0)
+    } with { ask(n) => n * 10 }
+    r + 1
+}
+def main() -> i64 {
+    handle {
+        println(f(3))
+        println(ask(7))
+        println(f(0))
+        println(ask(7))
+    } with { ask(n) => n + 1 }
+    return 0
+}
+--- prints
+30
+8
+1
+8
+
+=== leaving a loop from a handled block
+--- main.iris
+extern def ask(n: i64) -> i64
+def main() -> i64 {
+    var total = 0
+    handle {
+        for i in 0..5 {
+            val got = handle {
+                if i == 1 { continue }
+                if i == 4 { break }
+                defer { total = total + ask(0) }
+                ask(i)
+            } with { ask(n) => n * 10 + 1 }
+            total = total + got
+        }
+        println(total)
+        println(ask(7))
+    } with { ask(n) => 0 - n }
+    return 0
+}
+--- prints
+56
+-7
+
+=== an error leaves a handled block
+--- main.iris
+extern def ask(n: i64) -> i64
+def small(n: i64) -> result<i64, str> { if n > 5 { err("big") } else { ok(n) } }
+def f(n: i64) -> result<i64, str> {
+    val r = handle { small(ask(n))? + 1 } with { ask(n) => n * 2 }
+    ok(r)
+}
+def main() -> i64 {
+    handle {
+        println(f(1))
+        println(f(9))
+        println(ask(7))
+        val r = try { handle { small(ask(3))? } with { ask(n) => n * 5 } } catch e { ask(100) }
+        println(r)
+        println(ask(7))
+    } with { ask(n) => 0 - n }
+    return 0
+}
+--- prints
+ok(3)
+err("big")
+-7
+-100
+-7
+
+=== an operation in an arm goes to the handler outside
+--- main.iris
+extern def ask(n: i64) -> i64
+def main() -> i64 {
+    val r = handle {
+        val x = handle { ask(1) } with { ask(n) => ask(n + 1) * 2 }
+        x + ask(5)
+    } with { ask(n) => n * 100 }
+    println(r)
+    return 0
+}
+--- prints
+900
+
+=== handlers nested deeply
+--- main.iris
+extern def ask(n: i64) -> i64
+def deep(n: i64) -> i64 {
+    if n == 0 { ask(1) } else { handle { deep(n - 1) } with { ask(k) => ask(k + 1) } }
+}
+def main() -> i64 {
+    println(handle { deep(100) } with { ask(n) => n * 1000 })
+    println(handle { ask(3) } with { ask(n) => n * 1000 })
+    return 0
+}
+--- prints
+101000
+3000
+
+=== a function the block calls
+--- main.iris
+extern def ask(n: i64) -> i64
+def inner(n: i64) -> i64 { ask(n) + 1 }
+def twice(f: |i64| -> i64) -> i64 { f(1) + f(2) }
+def main() -> i64 {
+    println(handle { inner(3) } with { ask(n) => n * 10 })
+    println(handle { twice(|x: i64| ask(x) + 1) } with { ask(n) => n * 10 })
+    val g = handle { |x: i64| ask(x) } with { ask(n) => n * 3 }
+    println(handle { g(4) } with { ask(n) => n * 7 })
+    return 0
+}
+--- prints
+31
+32
+28
+
+=== two operations and two blocks
+--- main.iris
+extern def ask(n: i64) -> i64
+extern def shout(s: str) -> str
+def main() -> i64 {
+    println(handle { shout("a") + to_str(ask(1)) } with { ask(n) => n + 100, shout(s) => s.to_upper() })
+    println(handle {
+        handle { ask(1) + len(shout("abc")) } with { shout(s) => s + to_str(ask(5)) }
+    } with { ask(n) => n * 10 })
+    return 0
+}
+--- prints
+A101
+15
+
+=== threads take the handlers over
+--- main.iris
+extern def ask(n: i64) -> i64
+def main() -> i64 {
+    val c = channel()
+    val d = channel()
+    handle {
+        spawn { send(c, ask(4)) }
+        par for i in 0..4 { send(d, ask(i)) }
+        println(recv(c))
+        println(recv(d) + recv(d) + recv(d) + recv(d))
+    } with { ask(n) => n * 10 }
+    return 0
+}
+--- prints
+40
+60
+
+=== tasks keep their own handlers
+--- main.iris
+bring std.async
+extern def ask(n: i64) -> i64
+async def fetch(n: i64) -> i64 { ask(n) + 1 }
+async def a() -> i64 {
+    handle { await async_sleep(20); ask(1) } with { ask(n) => n * 10 }
+}
+async def b() -> i64 {
+    val x = handle {
+        await async_sleep(5)
+        val x = ask(1)
+        await async_sleep(30)
+        x + ask(2)
+    } with { ask(n) => n * 1000 }
+    await async_sleep(1)
+    x + ask(3)
+}
+async def c() -> i64 {
+    var t = 0
+    for i in 0..3 {
+        val r = handle {
+            await async_sleep(8)
+            if ask(i) == 14 { return t + 100 }
+            ask(i)
+        } with { ask(n) => n * 7 }
+        t = t + r
+    }
+    0
+}
+def main() -> i64 {
+    val r = handle {
+        val x = a()
+        val y = b()
+        val z = c()
+        println(await x)
+        println(await y)
+        println(await z)
+        handle { await fetch(1) } with { ask(n) => n * 2 }
+    } with { ask(n) => 0 - n }
+    println(r)
+    val t = fetch(5)
+    println(handle { await t } with { ask(n) => n * 100 })
+    return 0
+}
+--- prints
+10
+2997
+107
+3
+501
+
+=== an operation named as a built-in
+--- main.iris
+extern def pow(x: f64, y: f64) -> f64
+def main() -> i64 {
+    println(handle { pow(2.0, 10.0) } with { pow(x, y) => x + y })
+    return 0
+}
+--- prints
+12
+
+=== the caller keeps what it passes
+--- main.iris
+record Guard { id: i64 }
+impl Drop for Guard { def drop(self: Guard) -> i64 { println("drop " + to_str(self.id)); 0 } }
+extern def take(g: Guard) -> i64
+extern def look(g: &Guard) -> i64
+extern def make(n: i64) -> Guard
+def main() -> i64 {
+    println(handle { take(Guard { id: 1 }) } with { take(g) => g.id * 10 })
+    val a = Guard { id: 2 }
+    println(handle { look(&a) } with { look(g) => g.id * 10 })
+    val m = handle { make(3) } with { make(n) => Guard { id: n } }
+    println(m.id)
+    val w = handle { make(4) } with { make(n) -> resume(k) => k(Guard { id: n }) }
+    println(w.id)
+    return 0
+}
+--- prints
+drop 1
+10
+20
+3
+4
+drop 4
+drop 3
+drop 2
+
+=== an arm cannot keep what its caller drops
+--- main.iris
+record Guard { id: i64 }
+impl Drop for Guard { def drop(self: Guard) -> i64 { println("drop " + to_str(self.id)); 0 } }
+extern def keep(g: Guard) -> Guard
+def main() -> i64 {
+    val s = handle { keep(Guard { id: 2 }) } with { keep(g) => g }
+    println(s.id)
+    return 0
+}
+--- refused
+E0507 at 5:64: cannot move a borrowed `Guard`: its owner still has to drop it
+
+=== what is made in a handled block
+--- main.iris
+extern def ask(n: i64) -> i64
+extern def same(s: str) -> str
+record Guard { id: i64 }
+impl Drop for Guard { def drop(self: Guard) -> i64 { println("drop " + to_str(ask(self.id))); 0 } }
+record P { name: str, xs: list<i64> }
+extern def swap(p: P) -> P
+def main() -> i64 {
+    println(handle { val g = Guard { id: 3 }; g.id + 1 } with { ask(n) => n * 10 })
+    val names = handle { val xs = list("a", "b"); push(xs, to_str(ask(2))); xs } with { ask(n) => n * 5 }
+    println(join(names, ","))
+    println(handle { some("x" + to_str(ask(1))) } with { ask(n) -> resume(k) => k(n) })
+    val s = "keep"
+    println(handle { same(s) } with { same(x) => x } + s)
+    val p = P { name: "n", xs: list(1, 2) }
+    val q = handle { swap(p) } with { swap(p) -> resume(k) => k(p) }
+    println(q.name + to_str(len(q.xs)))
+    var t = ""
+    for i in 0..3 {
+        t = t + handle { same("a" + to_str(i)) } with { same(s) => s + "!" }
+        t = t + handle { same("b" + to_str(i)) } with { same(s) -> resume(k) => k(s + "?") }
+        t = t + handle { same("c" + to_str(i)) } with { same(s) => "lit" }
+    }
+    println(t)
+    return 0
+}
+--- prints
+drop 30
+4
+a,b,10
+some("x1")
+keepkeep
+n2
+a0!b0?lita1!b1?lita2!b2?lit
+
+=== a block that waits, in an async function
+--- main.iris
+bring std.async
+async def c() -> i64 {
+    val x = { await async_sleep(1); 5 }
+    var t = 0
+    for i in 0..3 {
+        val y = { val z = i * x; await async_sleep(1); z + 1 }
+        t = t + y
+    }
+    t
+}
+def main() -> i64 {
+    println(await c())
+    return 0
+}
+--- prints
+18
+
+=== names that nothing implements
+--- main.iris
+def main() -> i64 {
+    println(time_ms())
+    println(random_f64())
+    assert_eq(1, 1)
+    return 0
+}
+--- refused
+E0100 at 2:13: cannot find `time_ms` in this scope
+E0100 at 3:13: cannot find `random_f64` in this scope
+E0100 at 4:5: cannot find `assert_eq` in this scope

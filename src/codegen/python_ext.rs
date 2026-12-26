@@ -649,8 +649,8 @@ static IrisTensor* iris_py_tensor_from(PyObject* o) {
     int ok = iris_py_tensor_walk(o, 0, shape, data);
     Py_XDECREF(owned);
     if (!ok) return NULL;
-    IrisTensor* t = iris_tensor_from_lists(data, shape);
-    if (!t) PyErr_SetString(PyExc_ValueError, "an empty tensor");
+    IrisTensor* t = iris_tensor_try_from_lists(data, shape);
+    if (!t) PyErr_SetString(PyExc_ValueError, "invalid tensor shape for input data");
     return t;
 }
 "#;
