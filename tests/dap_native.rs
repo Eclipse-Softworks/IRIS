@@ -259,6 +259,137 @@ fn native_launch_breaks_on_iris_lines_through_the_iris_adapter() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+const COUNTS: &str = "def control(error: f64, rate: f64) -> f64 {
+    val p = 2.0 * error;
+    val d = 0.5 * rate;
+    p - d
+}
+
+def main() -> i64 {
+    var total = 0.0;
+    for i in 0..5 {
+        val step = control(1.0, 0.5);
+        total = total + step;
+        println(f\"step {i}: {total}\");
+    };
+    println(\"done\");
+    0
+}
+";
+
+/// The debugger cannot run a program in reverse, so the session runs it again
+/// up to the line before. It must look like going back: the lines, the
+/// variables as they were, and nothing printed twice.
+#[test]
+fn a_native_session_steps_backwards() {
+    if !gdb_with_dap() || std::env::var_os("IRIS_NATIVE_DAP").is_some() {
+        eprintln!("no GDB 14+; stepping backwards in native programs is not tested");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("iris_dap_back_test_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("counts.iris");
+    std::fs::write(&source, COUNTS).unwrap();
+    let source = source.to_string_lossy().into_owned();
+    let (mut adapter, mut client) = spawn_iris_dap();
+    let initialize = client.send("initialize", json!({ "adapterID": "iris" }));
+    client.response(initialize);
+    let launch = client.send("launch", json!({ "program": source, "native": true }));
+    let set = |client: &mut Client, breakpoints: Value| {
+        let request = client.send(
+            "setBreakpoints",
+            json!({ "source": { "path": source }, "breakpoints": breakpoints }),
+        );
+        client.response(request)["body"]["breakpoints"].clone()
+    };
+    let first = set(&mut client, json!([{ "line": 4 }]));
+    let done = client.send("configurationDone", json!({}));
+    client.response(done);
+    client.response(launch);
+    let caps = client.wait("capabilities", |m| m["event"] == "capabilities");
+    assert_eq!(caps["body"]["capabilities"]["supportsStepBack"], true);
+
+    /// Where the program stops next: the function, the line and `total`.
+    fn stop(client: &mut Client) -> (String, i64, String) {
+        let stopped = client.wait("stopped", |m| m["event"] == "stopped");
+        let request = client.send(
+            "stackTrace",
+            json!({ "threadId": stopped["body"]["threadId"] }),
+        );
+        let frames = client.response(request)["body"]["stackFrames"].clone();
+        let mut total = String::new();
+        for frame in frames.as_array().unwrap() {
+            if frame["name"].as_str().unwrap().contains("main") && total.is_empty() {
+                let request = client.send(
+                    "evaluate",
+                    json!({ "expression": "total", "frameId": frame["id"], "context": "watch" }),
+                );
+                let value = client.response(request);
+                total = value["body"]["result"].as_str().unwrap().to_owned();
+            }
+        }
+        let top = &frames[0];
+        let name = top["name"].as_str().unwrap().replace("iris_main", "main");
+        (name, top["line"].as_i64().unwrap(), total)
+    }
+    let go = |client: &mut Client, command: &str| {
+        let request = client.send(command, json!({ "threadId": 1 }));
+        client.response(request);
+        stop(client)
+    };
+    let at = |name: &str, line: i64, total: &str| (name.to_owned(), line, total.to_owned());
+
+    assert_eq!(stop(&mut client), at("control", 4, "0"));
+    assert_eq!(go(&mut client, "continue"), at("control", 4, "1.75"));
+    // Back through the function, to its call and past an earlier one.
+    assert_eq!(go(&mut client, "stepBack"), at("control", 3, "1.75"));
+    assert_eq!(go(&mut client, "stepBack"), at("control", 2, "1.75"));
+    assert_eq!(go(&mut client, "stepBack"), at("main", 10, "1.75"));
+    while go(&mut client, "stepBack").1 != 10 {}
+    // And on again from there.
+    assert_eq!(go(&mut client, "continue"), at("control", 4, "0"));
+    for total in ["1.75", "3.5"] {
+        assert_eq!(go(&mut client, "continue"), at("control", 4, total));
+    }
+    for total in ["1.75", "0"] {
+        assert_eq!(go(&mut client, "reverseContinue"), at("control", 4, total));
+    }
+    // No breakpoint before this one: the beginning of the program.
+    assert_eq!(go(&mut client, "reverseContinue").0, "main");
+    let request = client.send("stepBack", json!({ "threadId": 1 }));
+    client.response(request);
+    let stopped = client.wait("stopped", |m| m["event"] == "stopped");
+    assert_eq!(stopped["body"]["reason"], "entry", "{stopped}");
+
+    // A breakpoint set later has an id of its own.
+    let second = set(
+        &mut client,
+        json!([{ "line": 11, "condition": "total > 1.0 && total < 6.0" }, { "line": 14 }]),
+    );
+    assert_ne!(first[0]["id"], second[0]["id"]);
+    for (line, total) in [(11, "1.75"), (11, "3.5"), (11, "5.25"), (14, "8.75")] {
+        assert_eq!(go(&mut client, "continue"), at("main", line, total));
+    }
+    for total in ["5.25", "3.5"] {
+        assert_eq!(go(&mut client, "reverseContinue"), at("main", 11, total));
+    }
+    set(&mut client, json!([]));
+    let request = client.send("continue", json!({ "threadId": 1 }));
+    client.response(request);
+    client.wait("the end", |m| m["event"] == "terminated");
+    client.send("disconnect", json!({ "terminateDebuggee": true }));
+    assert!(adapter.wait().unwrap().success());
+    client.events.extend(client.inbox.try_iter());
+    let mut printed = String::new();
+    for event in client.events.iter().filter(|m| m["event"] == "output") {
+        printed.push_str(event["body"]["output"].as_str().unwrap_or_default());
+    }
+    for line in ["step 0: 1.75", "step 3: 7", "step 4: 8.75", "done"] {
+        assert_eq!(printed.matches(line).count(), 1, "{line}: {printed}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn native_attach_by_pid_connects_and_reads_threads() {
     if !native_adapter_available() {

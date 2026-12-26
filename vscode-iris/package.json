@@ -96,7 +96,7 @@
               },
               "native": {
                 "type": "boolean",
-                "description": "Debug the compiled native binary instead of replaying the interpreter: builds with debug info (iris build -g) and runs it under GDB 14+ (or the adapter named by IRIS_NATIVE_DAP). Supports line breakpoints, stepping, call stacks, scalar and composite DWARF locals (str, record, enum, arrays, option, result, tuple, list, map), native attach, and reverse stepping when the adapter reports supportsStepBack.",
+                "description": "Debug the compiled native binary instead of replaying the interpreter: builds with debug info (iris build -g) and runs it under GDB 14+ (or the adapter named by IRIS_NATIVE_DAP). Supports line breakpoints, stepping, call stacks, scalar and composite DWARF locals (str, record, enum, arrays, option, result, tuple, list, map), native attach, and stepping back by running the program again.",
                 "default": false
               },
               "args": {
@@ -913,7 +913,7 @@
         "iris.debug.native": {
           "type": "boolean",
           "default": false,
-          "markdownDescription": "Make **IRIS: Debug File** debug the compiled native binary (built with `iris build -g`, run under GDB 14+) instead of replaying the interpreter. Native sessions support line breakpoints, stepping, call stacks, local `val`/`var` inspection (scalars, `str`, `record`, `enum`, arrays, `option`, `result`, `tuple`, `list`, `map`), native `attach`, and reverse stepping when the underlying adapter reports `supportsStepBack`.",
+          "markdownDescription": "Make **IRIS: Debug File** debug the compiled native binary (built with `iris build -g`, run under GDB 14+) instead of replaying the interpreter. Native sessions support line breakpoints, stepping, call stacks, local `val`/`var` inspection (scalars, `str`, `record`, `enum`, arrays, `option`, `result`, `tuple`, `list`, `map`), native `attach`, and stepping back by running the program again.",
           "scope": "resource"
         },
         "iris.debug.runWithoutBreakpoints": {

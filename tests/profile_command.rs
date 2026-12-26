@@ -158,6 +158,67 @@ fn a_program_that_does_not_return_is_reported_too() {
     }
 }
 
+const THREADS: &str = r#"def work(n: i64) -> i64 {
+    var total = 0
+    for i in 0..n { total = total + i % 7 }
+    total
+}
+
+def main() -> i64 {
+    par for i in 0..4 { work(2000 + i) }
+    val done: chan<i64> = channel(1)
+    spawn { send(done, work(3000)) }
+    assert(recv(done) > 0)
+    val doubled = par_map([10, 20, 30], |n: i64| work(n) * 2)
+    assert(len(doubled) == 3)
+    assert(work(10) > 0)
+    0
+}
+"#;
+
+#[test]
+fn threads_of_the_program_are_measured() {
+    let leaves = THREADS
+        .replace("send(done, work(3000))", "work(3000); exit(3)")
+        .replace("par for i in 0..4 { work(2000 + i) }", "");
+    let dir = TestDir::new(&[("threads.iris", THREADS), ("leaves.iris", &leaves)]);
+    let (out, report) = profile(
+        &dir.0,
+        &[
+            "threads.iris",
+            "--svg",
+            "flame.svg",
+            "--folded",
+            "stacks.txt",
+        ],
+    );
+    assert!(out.status.success(), "{report}");
+    assert_eq!(row(&report, "main").0, 1);
+    // Four of `par for`, one of `spawn`, three of `par_map` and one of `main`.
+    let (calls, instructions) = row(&report, "work");
+    assert_eq!(calls, 9, "{report}");
+    assert!(instructions > 11_000, "{report}");
+    assert!(report.contains("Threads started: "), "{report}");
+    // `main` has its own path of calls, and those of the threads are apart.
+    let folded = dir.read("stacks.txt");
+    let has = |from: &str, to: &str| {
+        folded.lines().any(|line| {
+            let path = line.rsplit_once(' ').map_or("", |(path, _)| path);
+            path.starts_with(from) && path.ends_with(to)
+        })
+    };
+    assert!(has("main;work", "main;work"), "{folded}");
+    assert!(has("[threads];", ";work"), "{folded}");
+    assert!(dir.read("flame.svg").contains("<title>[threads] ("));
+
+    // A thread ends the program: what the others did so far counts too.
+    let (out, report) = profile(&dir.0, &["leaves.iris"]);
+    assert_eq!(out.status.code(), Some(3), "{report}");
+    assert_eq!(row(&report, "main").0, 1);
+    assert_eq!(row(&report, "work").0, 1);
+    assert!(report.contains("Threads started:    1, for "), "{report}");
+}
+
 #[test]
 fn a_program_that_cannot_run_has_no_report() {
     let dir = TestDir::new(&[("bad.iris", "def main() -> i64 {\n    \"text\"\n}\n")]);

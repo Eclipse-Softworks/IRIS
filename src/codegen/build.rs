@@ -1687,13 +1687,32 @@ pub fn build_binary_debug(
     source_map: &crate::compiler::SourceMap,
     output_path: &Path,
 ) -> Result<PathBuf, CodegenError> {
+    build_debug(module, source_map, output_path, false)
+}
+
+/// [`build_binary_debug`] for a session of `iris dap`: the program also counts
+/// its lines, so that the session can step backwards.
+pub(crate) fn build_binary_for_session(
+    module: &IrModule,
+    source_map: &crate::compiler::SourceMap,
+    output_path: &Path,
+) -> Result<PathBuf, CodegenError> {
+    build_debug(module, source_map, output_path, true)
+}
+
+fn build_debug(
+    module: &IrModule,
+    source_map: &crate::compiler::SourceMap,
+    output_path: &Path,
+    count_lines: bool,
+) -> Result<PathBuf, CodegenError> {
     let link_libs: Vec<String> = module
         .extern_fns
         .iter()
         .filter_map(|e| e.link_lib.clone())
         .collect();
     let built = build_binary_impl_with(
-        crate::codegen::llvm_ir::emit_llvm_ir_for_binary_debug(module, source_map)?,
+        crate::codegen::llvm_ir::emit_llvm_ir_for_binary_debug(module, source_map, count_lines)?,
         output_path,
         None,
         link_libs,

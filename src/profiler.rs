@@ -1,10 +1,14 @@
 //! `iris profile`: runs a program in the interpreter and measures each
 //! function: calls, time with and without the functions it calls, and
 //! instructions. Gives a table, folded stacks and a flame graph.
+//!
+//! Each thread of the program has a profiler of its own; the report adds them
+//! up.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use crate::error::Error;
@@ -31,12 +35,56 @@ pub struct ProfileResult {
     /// Per-function profiles, keyed by function name.
     pub functions: HashMap<String, FunctionProfile>,
     /// For each path of calls, as in `main;run;step`, the nanoseconds spent in
-    /// its last function itself.
+    /// its last function itself. The calls of a thread that the program started
+    /// are under `[threads]`.
     pub folded_stacks: HashMap<String, u64>,
     /// Total program wall-clock time in microseconds.
     pub total_program_us: u64,
     /// Total number of IR instructions executed.
     pub total_instructions: u64,
+    /// How many threads the program started.
+    pub threads: u64,
+    /// How long those ran, added up, in microseconds.
+    pub threads_us: u64,
+}
+
+/// The box and the path of calls that all threads the program starts are under.
+const THREADS: &str = "[threads]";
+
+impl ProfileResult {
+    /// Adds what was measured in a thread that the program started.
+    fn add_thread(&mut self, thread: ProfileResult) {
+        self.threads += 1;
+        self.threads_us += thread.total_program_us;
+        self.add(thread, |stack| format!("{THREADS};{stack}"));
+    }
+
+    /// Adds what was measured in the program's first thread, whose time is the
+    /// program's.
+    fn add_first(&mut self, first: ProfileResult) {
+        self.total_program_us = first.total_program_us;
+        self.add(first, |stack| stack);
+    }
+
+    fn add(&mut self, measured: ProfileResult, under: impl Fn(String) -> String) {
+        for (name, more) in measured.functions {
+            let f = self
+                .functions
+                .entry(name)
+                .or_insert_with(|| FunctionProfile {
+                    name: more.name,
+                    ..Default::default()
+                });
+            f.call_count += more.call_count;
+            f.total_us += more.total_us;
+            f.self_us += more.self_us;
+            f.instr_count += more.instr_count;
+        }
+        for (stack, ns) in measured.folded_stacks {
+            *self.folded_stacks.entry(under(stack)).or_default() += ns;
+        }
+        self.total_instructions += measured.total_instructions;
+    }
 }
 
 #[derive(Debug, Default)]
@@ -195,6 +243,7 @@ impl Profiler {
             folded_stacks,
             total_program_us: self.started.elapsed().as_micros() as u64,
             total_instructions: self.total_instructions,
+            ..Default::default()
         }
     }
 }
@@ -289,10 +338,17 @@ impl ProfileResult {
             let percent = us as f64 / self.total_program_us.max(1) as f64 * 100.0;
             format!("{} {percent:>5.1}%", format_time(us))
         };
+        let threads = match self.threads {
+            0 => String::new(),
+            n => format!(
+                "Threads started:    {n}, for {} together; their times are added to those below\n",
+                format_time(self.threads_us)
+            ),
+        };
         let mut out = format!(
             "IRIS Profile Report (interpreter)\n\n\
              Total time:         {}\n\
-             Total instructions: {}\n\n\
+             Total instructions: {}\n{threads}\n\
              {:<names$} {:>9} {:>17} {:>17} {:>9}\n{line}\n",
             format_time(self.total_program_us),
             self.total_instructions,
@@ -389,14 +445,57 @@ pub struct ProfileOptions {
 }
 
 /// A run being measured, with where its results go.
-struct Session {
-    profiler: Profiler,
+struct Run {
     options: ProfileOptions,
+    threads: Mutex<Threads>,
+}
+
+#[derive(Default)]
+struct Threads {
+    /// The profilers of the threads that still run, and which is the first's.
+    running: Vec<(bool, Arc<Mutex<Profiler>>)>,
+    /// What the others measured, added up.
+    ended: ProfileResult,
+    reported: bool,
+}
+
+/// One thread's part in a run.
+struct Session {
+    run: Arc<Run>,
+    profiler: Arc<Mutex<Profiler>>,
 }
 
 thread_local! {
-    /// Of the program's own thread. The threads that it starts have none.
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Session {
+    fn new(run: Arc<Run>, first: bool) -> Self {
+        let profiler = Arc::new(Mutex::new(Profiler::new()));
+        let its_own = Arc::clone(&profiler);
+        lock(&run.threads).running.push((first, its_own));
+        Session { run, profiler }
+    }
+}
+
+/// The thread ends.
+impl Drop for Session {
+    fn drop(&mut self) {
+        let mut threads = lock(&self.run.threads);
+        let at = threads
+            .running
+            .iter()
+            .position(|(first, profiler)| !first && Arc::ptr_eq(profiler, &self.profiler));
+        if let Some(at) = at.filter(|_| !threads.reported) {
+            threads.running.swap_remove(at);
+            let measured = lock(&self.profiler).finalize();
+            threads.ended.add_thread(measured);
+        }
+    }
 }
 
 pub(crate) fn active() -> bool {
@@ -404,20 +503,47 @@ pub(crate) fn active() -> bool {
 }
 
 pub(crate) fn measure(event: impl FnOnce(&mut Profiler)) {
-    SESSION.with_borrow_mut(|session| {
+    SESSION.with_borrow(|session| {
         if let Some(session) = session {
-            event(&mut session.profiler);
+            event(&mut lock(&session.profiler));
         }
     });
 }
 
+/// The run that this thread is part of, for a thread that it starts.
+#[derive(Clone, Default)]
+pub(crate) struct Joined(Option<Arc<Run>>);
+
+pub(crate) fn here() -> Joined {
+    Joined(SESSION.with_borrow(|session| session.as_ref().map(|s| Arc::clone(&s.run))))
+}
+
+impl Joined {
+    /// Measures the thread that this is called in, until it ends.
+    pub(crate) fn enter(self) {
+        SESSION.set(self.0.map(|run| Session::new(run, false)));
+    }
+}
+
 /// Reports the run being measured, if there is one. A program that calls
-/// `exit` ends here, without a return from `main`.
+/// `exit` ends here, without a return from `main`, and maybe in another thread.
 pub(crate) fn finish() -> std::io::Result<()> {
-    let Some(mut session) = SESSION.take() else {
+    let Some(run) = here().0 else {
         return Ok(());
     };
-    let result = session.profiler.finalize();
+    // Held to the end: a second thread that calls `exit` waits for the report.
+    let mut threads = lock(&run.threads);
+    if std::mem::replace(&mut threads.reported, true) {
+        return Ok(());
+    }
+    let mut result = std::mem::take(&mut threads.ended);
+    for (first, profiler) in std::mem::take(&mut threads.running) {
+        let measured = lock(&profiler).finalize();
+        match first {
+            true => result.add_first(measured),
+            false => result.add_thread(measured),
+        }
+    }
     eprintln!("\n{}", result.summary());
     let write = |path: &PathBuf, what: &str, text: String| {
         std::fs::write(path, text).map_err(|e| {
@@ -426,10 +552,10 @@ pub(crate) fn finish() -> std::io::Result<()> {
         eprintln!("wrote {what}: {}", path.display());
         Ok::<(), std::io::Error>(())
     };
-    if let Some(path) = &session.options.svg {
+    if let Some(path) = &run.options.svg {
         write(path, "flame graph", result.to_flame_svg())?;
     }
-    if let Some(path) = &session.options.folded {
+    if let Some(path) = &run.options.folded {
         write(path, "folded stacks", result.to_folded_stacks())?;
     }
     Ok(())
@@ -452,13 +578,16 @@ pub fn run_profile_command(options: ProfileOptions) -> Result<i32, Error> {
     })?;
     crate::interp::print_at_once();
     crate::with_compiler_stack(module.source.clone(), || {
-        SESSION.set(Some(Session {
-            profiler: Profiler::new(),
+        let run = Arc::new(Run {
             options,
-        }));
+            threads: Mutex::default(),
+        });
+        SESSION.set(Some(Session::new(run, true)));
         let mut interp = crate::interp::Interpreter::new(Some(&module), limits, 0);
         let result = interp.run_program(func, &[]);
-        finish().map_err(Error::Io)?;
+        let reported = finish();
+        SESSION.set(None);
+        reported.map_err(Error::Io)?;
         Ok(match result.map_err(Error::Interp)?.first() {
             Some(crate::interp::IrValue::I64(code)) if *code != 0 => {
                 (code.rem_euclid(256) as i32).max(1)

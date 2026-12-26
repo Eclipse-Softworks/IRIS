@@ -66,7 +66,7 @@ builds the program with DWARF debug information (`iris build -g`, `-O0`) and
 runs it under GDB 14+'s DAP mode through the same `iris` adapter:
 
 - Breakpoints on `.iris` lines, including in brought modules
-- Step In / Over / Out, Continue, Pause (plus `stepBack` / `reverseContinue` when supported by the native adapter)
+- Step In / Over / Out, Continue, Pause and backwards: Step Back and Reverse
 - Call stacks with IRIS function names and lines
 - Function arguments, `val`/`var` locals, and loop-carried `var`s with DWARF types for scalars, `str`, `record`, `enum`, fixed scalar arrays, `option`, `result`, `tuple`, `list`, `map`, and `ptr` fallback
 - Native `attach` (`"request": "attach"` with `"processId"` / `"pid"` or `"target"`, e.g. `"localhost:3333"`) to binaries built with `iris -g build` (or the **iris: build-debug** task)
@@ -262,9 +262,10 @@ multi-module projects, and a broad standard library.
   of a constitution file that you pin yourself, so run them in a terminal or a
   task.
 - Native debug sessions need GDB 14+ (tested on Windows with GDB 17.1) or
-  another adapter via `iris.debug.nativeAdapter`. Reverse stepping natively
-  requires an adapter/target that advertises `supportsStepBack` (e.g. `gdb`
-  record mode). On Windows, LLVM `lldb-dap` requires its Python DLL on `PATH`.
+  another adapter via `iris.debug.nativeAdapter`. Stepping back runs the program
+  again up to the line before: files, sockets and processes are used once more,
+  and only the first thread of a program that the session launched under GDB can
+  go back. On Windows, LLVM `lldb-dap` requires its Python DLL on `PATH`.
 - Native toolchain requirements depend on the target. Supported Windows MinGW
   builds link directly with `ld.lld`; consult the repository requirements and
   portability documentation for other targets.

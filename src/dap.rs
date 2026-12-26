@@ -139,6 +139,40 @@ pub fn run_dap_server_with_io<R: Read, W: Write>(reader: R, writer: W) -> std::i
                     }))?;
                     seq += 1;
                 }
+                "stepBack" | "reverseContinue"
+                    if !bridge.supports_step_back() && bridge.can_go_back() =>
+                {
+                    let gone = bridge.go_back(command, &arguments);
+                    let message = gone.as_ref().err();
+                    send(serde_json::json!({
+                        "seq": seq, "type": "response", "request_seq": request_seq,
+                        "success": gone.is_ok(), "command": command, "message": message
+                    }))?;
+                    seq += 1;
+                    let (stopped, note) = match gone {
+                        Ok(gone) => gone,
+                        // It stayed, but the frames that the client has are void.
+                        Err(_) if bridge.asked => {
+                            let thread = arguments["threadId"].as_i64().unwrap_or(1);
+                            let here = serde_json::json!({
+                                "reason": "pause", "threadId": thread, "allThreadsStopped": true
+                            });
+                            (here, None)
+                        }
+                        Err(_) => continue,
+                    };
+                    if let Some(note) = note {
+                        send(serde_json::json!({
+                            "seq": seq, "type": "event", "event": "output",
+                            "body": { "category": "console", "output": format!("{note}\n") }
+                        }))?;
+                        seq += 1;
+                    }
+                    send(serde_json::json!({
+                        "seq": seq, "type": "event", "event": "stopped", "body": stopped
+                    }))?;
+                    seq += 1;
+                }
                 "stepBack" | "reverseContinue" if !bridge.supports_step_back() => {
                     send(serde_json::json!({
                         "seq": seq,

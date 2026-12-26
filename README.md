@@ -59,7 +59,7 @@ IRIS unifies those layers around one frontend, one SSA IR, and explicit safety b
 - **IDE & Dual-Mode DAP** ([vscode-iris/README.md](vscode-iris/README.md)):
   - Built-in **LSP server** (`iris lsp`) for diagnostics, completions, hover, definitions, references, rename, code actions, formatting, and semantic tokens.
   - **Trace-based interpreter DAP** (`iris dap`, `native: false`) with conditional breakpoints, hit conditions, logpoints, variable/stack inspection, and time-travel reverse stepping (`stepBack`, `reverseContinue`).
-  - **Native DWARF DAP** (`native: true`) supporting both `launch` and `attach` (`processId`/`pid`/`target`), DWARF metadata for scalars, `str`, `record`, `enum`, fixed scalar arrays, `option`, `result`, `tuple`, `list`, `map`, and pointer fallbacks, forwarding to GNU GDB (`gdb -i dap`, verified with GDB 17.1 on Windows) or LLDB (`IRIS_NATIVE_DAP` / `lldb-dap`), and passing through `supportsStepBack` when supported by the native backend.
+  - **Native DWARF DAP** (`native: true`) supporting both `launch` and `attach` (`processId`/`pid`/`target`), DWARF metadata for scalars, `str`, `record`, `enum`, fixed scalar arrays, `option`, `result`, `tuple`, `list`, `map`, and pointer fallbacks, forwarding to GNU GDB (`gdb -i dap`, verified with GDB 17.1 on Windows) or LLDB (`IRIS_NATIVE_DAP` / `lldb-dap`), with `stepBack` and `reverseContinue` for programs launched under GDB (the program is run again up to the line before; [limits](docs/known-issues.md)).
 
 ---
 

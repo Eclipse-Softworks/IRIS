@@ -16,6 +16,7 @@ Use it with a compiler built on 25 December 2026 or later. Older ones still work
 - Errors of a program started with F5 appear in the Problems view.
 - A getting-started guide on the Welcome page. New files indent with four spaces, as the formatter does.
 - `iris.strictOwnership` is out of date: the compiler always checks ownership.
+- **Step Back and Reverse in native sessions** (GDB 14 or later, with a compiler built on 27 December 2026 or later).
 
 ## 1.2.0
 

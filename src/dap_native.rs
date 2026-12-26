@@ -13,12 +13,24 @@
 //! have sent breakpoints) before `launch` reveals that the session is native,
 //! so the bridge replays that state to the native adapter under private
 //! sequence numbers and hides the replies.
+//!
+//! Stepping backwards: hardly any native debugger can run a program in
+//! reverse, so the bridge runs it again. A program built for a session numbers
+//! its source lines as they begin (`iris_debug_line` in the runtime). Going
+//! back asks it for the number of the line before, starts it a second time in
+//! another adapter up to that number, and puts that adapter in the place of
+//! the first. What the program did outside itself is done twice, and it must
+//! do the same again: a program that depends on the time, on a network or on
+//! the order of its threads may take another way, which is reported.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -26,21 +38,315 @@ use serde_json::{json, Value};
 /// them are swallowed rather than relayed to the client.
 const BRIDGE_SEQ_BASE: i64 = 1_000_000_000;
 
-pub(crate) struct NativeBridge {
-    child: Option<Child>,
+/// The breakpoint ids of a second adapter begin here, so that none is that of
+/// an earlier one; the next adapter's begin as far on again.
+const ID_STEP: i64 = 1_000_000;
+
+/// How long an adapter may take to answer, and a program to come back to a
+/// line it has been at.
+const ANSWER: Duration = Duration::from_secs(20);
+const RETURN: Duration = Duration::from_secs(120);
+
+/// How often a condition may be met before the search for the last time ends.
+const MOST_STOPS: usize = 2000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Listener {
+    /// The client; replies to the bridge's requests go to the bridge.
+    Client,
+    /// The bridge, for an adapter that takes the program back to a line.
+    Bridge,
+    Nobody,
+}
+
+/// What the bridge and the thread that reads an adapter's messages share.
+struct Relay {
+    listener: Mutex<Listener>,
+    inbox: Sender<Value>,
+    /// The adapter can run the program in reverse.
+    reverses: AtomicBool,
+    /// The bridge can take the program back.
+    replays: bool,
+    /// How often the program has stopped.
+    stops: AtomicU64,
+    breakpoints: Mutex<Breakpoints>,
+}
+
+#[derive(Default)]
+struct Breakpoints {
+    /// Added to the ids of this adapter.
+    base: i64,
+    /// Those set again, with the ids the client knows them by.
+    known: HashMap<i64, i64>,
+    /// The file of each `setBreakpoints` request that has no answer yet.
+    asked: HashMap<i64, String>,
+    /// The breakpoints of each file: their ids and the lines they are at.
+    placed: HashMap<String, Vec<(i64, Option<i64>)>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Breakpoints {
+    fn id(&self, id: i64) -> i64 {
+        self.known.get(&id).copied().unwrap_or(self.base + id)
+    }
+
+    /// Gives the breakpoints in a message the ids the client knows, and notes
+    /// where they are.
+    fn rename(&mut self, message: &mut Value) {
+        let asked = message["request_seq"].as_i64();
+        let file = asked.and_then(|seq| self.asked.remove(&seq));
+        let body = &mut message["body"];
+        if let Some(id) = body.pointer_mut("/breakpoint/id") {
+            *id = json!(self.id(id.as_i64().unwrap_or(0)));
+        }
+        if let Some(hit) = body["hitBreakpointIds"].as_array_mut() {
+            for id in hit {
+                *id = json!(self.id(id.as_i64().unwrap_or(0)));
+            }
+        }
+        let Some(all) = body["breakpoints"].as_array_mut() else {
+            return;
+        };
+        let mut placed = Vec::new();
+        for one in all {
+            if let Some(id) = one["id"].as_i64() {
+                one["id"] = json!(self.id(id));
+            }
+            placed.push((one["id"].as_i64().unwrap_or(-1), one["line"].as_i64()));
+        }
+        if let Some(file) = file {
+            self.placed.insert(file, placed);
+        }
+    }
+}
+
+/// A native debug adapter, and the program in it.
+struct Adapter {
+    child: Child,
     stdin: Option<ChildStdin>,
+    relay: Arc<Relay>,
+    inbox: Receiver<Value>,
+    reader: Option<std::thread::JoinHandle<()>>,
     next_seq: i64,
+}
+
+impl Adapter {
+    fn spawn(
+        command: &[String],
+        listener: Listener,
+        replays: bool,
+        base: i64,
+        stop_at: Option<i64>,
+    ) -> Result<Self, String> {
+        let mut process = Command::new(&command[0]);
+        if let Some(line) = stop_at {
+            process.env("IRIS_DEBUG_STOP_AT", line.to_string());
+        }
+        let mut child = process
+            .args(&command[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| {
+                let command = command.join(" ");
+                format!("cannot start native debug adapter '{command}': {error}")
+            })?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (sender, inbox) = channel();
+        let relay = Arc::new(Relay {
+            listener: Mutex::new(listener),
+            inbox: sender,
+            reverses: AtomicBool::new(false),
+            replays,
+            stops: AtomicU64::new(0),
+            breakpoints: Mutex::new(Breakpoints {
+                base,
+                ..Default::default()
+            }),
+        });
+        let shared = Arc::clone(&relay);
+        let reader = std::thread::spawn(move || relay_messages(stdout, &shared));
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            relay,
+            inbox,
+            reader: Some(reader),
+            next_seq: BRIDGE_SEQ_BASE,
+        })
+    }
+
+    fn write(&mut self, message: &Value) -> Result<(), String> {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err("native adapter stdin is closed".into());
+        };
+        write_frame(stdin, message).map_err(|error| format!("native adapter: {error}"))
+    }
+
+    /// Sends a request of the bridge's own. Gives its number.
+    fn inject(&mut self, command: &str, mut arguments: Value) -> Result<i64, String> {
+        normalize_dap_arguments(command, &mut arguments);
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.note_request(seq, command, &arguments);
+        self.write(&json!({
+            "seq": seq, "type": "request", "command": command, "arguments": arguments
+        }))?;
+        Ok(seq)
+    }
+
+    /// Remembers the file that a `setBreakpoints` request is about.
+    fn note_request(&self, seq: i64, command: &str, arguments: &Value) {
+        if command == "setBreakpoints" {
+            if let Some(file) = arguments.pointer("/source/path").and_then(Value::as_str) {
+                let mut breakpoints = lock(&self.relay.breakpoints);
+                breakpoints.asked.insert(seq, file.to_owned());
+            }
+        }
+    }
+
+    /// The next message to the bridge that `wanted` takes.
+    fn wait(
+        &self,
+        what: &str,
+        limit: Duration,
+        wanted: impl Fn(&Value) -> bool,
+    ) -> Result<Value, String> {
+        let end = Instant::now() + limit;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match self.inbox.recv_timeout(left) {
+                Ok(message) if wanted(&message) => return Ok(message),
+                Ok(_) => {}
+                Err(_) => return Err(format!("the native debugger gave no {what}")),
+            }
+        }
+    }
+
+    /// Sends a request and waits for what it gives.
+    fn ask(&mut self, command: &str, arguments: Value) -> Result<Value, String> {
+        let seq = self.inject(command, arguments)?;
+        let mut reply = self.wait(&format!("answer to {command}"), ANSWER, |m| {
+            m["type"] == "response" && m["request_seq"].as_i64() == Some(seq)
+        })?;
+        if reply["success"] == true {
+            return Ok(reply["body"].take());
+        }
+        let why = reply.pointer("/body/error/format").and_then(Value::as_str);
+        let why = why.or(reply["message"].as_str()).unwrap_or("failed");
+        Err(format!("{command}: {why}"))
+    }
+
+    fn top_frame(&mut self, thread: &Value) -> Result<Value, String> {
+        let mut trace = self.ask("stackTrace", json!({ "threadId": thread, "levels": 1 }))?;
+        match trace.pointer_mut("/stackFrames/0") {
+            Some(frame) => Ok(frame.take()),
+            None => Err("the program has no stack here".into()),
+        }
+    }
+
+    /// The value of a call of one of the runtime's `iris_debug_*` functions,
+    /// made where `thread` is stopped. GDB forgets its frames with each call,
+    /// also those that the client has.
+    fn call(&mut self, thread: &Value, name: &str, args: &[&str]) -> Result<i64, String> {
+        let frame = self.top_frame(thread)?;
+        const TYPES: [&str; 3] = ["void", "long long", "long long, long long"];
+        let called = format!(
+            "((long long (*)({})){name})({})",
+            TYPES[args.len()],
+            args.join(", ")
+        );
+        let context = json!({
+            "expression": called, "frameId": frame["id"], "context": "watch"
+        });
+        let value = self.ask("evaluate", context)?;
+        let text = value["result"].as_str().unwrap_or_default().trim();
+        text.parse()
+            .map_err(|_| format!("the program does not say where it is: {text}"))
+    }
+
+    /// Waits until the program stops; an error when it ends first.
+    fn stop(&mut self) -> Result<Value, String> {
+        let over = |m: &Value| m["event"] == "terminated" || m["event"] == "exited";
+        let mut event = self.wait("stop", RETURN, |m| m["event"] == "stopped" || over(m))?;
+        if over(&event) {
+            return Err("the program ended before it came back to that line".into());
+        }
+        Ok(event["body"].take())
+    }
+
+    /// Ends the adapter and its program.
+    fn end(&mut self, wait_gracefully: bool) {
+        drop(self.stdin.take());
+        let end = Instant::now() + Duration::from_secs(10);
+        while wait_gracefully && Instant::now() < end {
+            match self.child.try_wait() {
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                _ => break,
+            }
+        }
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+impl Drop for Adapter {
+    fn drop(&mut self) {
+        self.end(false);
+    }
+}
+
+/// What the program needs to be started again.
+struct Again {
+    initialize_args: Value,
+    launch_args: Value,
+    exe: PathBuf,
+    /// The files of the program, by the numbers its lines have.
+    files: Vec<PathBuf>,
+}
+
+pub(crate) struct NativeBridge {
+    adapter: Adapter,
     work_dir: PathBuf,
-    relay: Option<std::thread::JoinHandle<()>>,
-    supports_step_back: Arc<AtomicBool>,
     is_gdb: bool,
     pending_launch_args: Option<Value>,
+    /// None for a program that was running already.
+    again: Option<Again>,
+    /// How many adapters there have been.
+    adapters: i64,
+    /// The breakpoints the client has set last, by command and file.
+    settings: Vec<(String, Value)>,
+    /// How often the program had stopped when the bridge took it back: the
+    /// line it is at has begun while that is still so.
+    taken_back: Option<u64>,
+    /// [`Self::go_back`] has called into the program.
+    pub(crate) asked: bool,
 }
 
 impl Drop for NativeBridge {
     fn drop(&mut self) {
-        self.shutdown_child(false);
+        self.adapter.end(false);
+        let _ = std::fs::remove_dir_all(&self.work_dir);
     }
+}
+
+/// Where the program is to go back to.
+struct Goal {
+    /// The number of the line.
+    tick: i64,
+    /// `file << 32 | line`; 0 when it is not known.
+    line: i64,
+    reason: &'static str,
 }
 
 impl NativeBridge {
@@ -48,39 +354,30 @@ impl NativeBridge {
         work_dir: PathBuf,
         initialize_args: &Value,
         program: Option<&Path>,
+        again: Option<Again>,
     ) -> Result<(Self, String), String> {
         let command = native_adapter_command(program)?;
         let description = command.join(" ");
-        let mut child = Command::new(&command[0])
-            .args(&command[1..])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| {
-                format!("cannot start native debug adapter '{description}': {error}")
-            })?;
-        let stdin = child.stdin.take().expect("piped stdin");
-        let stdout = child.stdout.take().expect("piped stdout");
-        let supports_step_back = Arc::new(AtomicBool::new(false));
-        let relay_step_back = Arc::clone(&supports_step_back);
-        let relay = std::thread::spawn(move || relay_to_client(stdout, relay_step_back));
-
         let is_gdb = Path::new(&command[0])
             .file_stem()
             .and_then(|s| s.to_str())
             .is_some_and(|s| s.eq_ignore_ascii_case("gdb"));
+        let again = again.filter(|_| is_gdb);
+        let adapter = Adapter::spawn(&command, Listener::Client, again.is_some(), 0, None)?;
         let mut bridge = Self {
-            child: Some(child),
-            stdin: Some(stdin),
-            next_seq: BRIDGE_SEQ_BASE,
+            adapter,
             work_dir,
-            relay: Some(relay),
-            supports_step_back,
             is_gdb,
             pending_launch_args: None,
+            again,
+            adapters: 1,
+            settings: Vec::new(),
+            taken_back: None,
+            asked: false,
         };
-        bridge.inject("initialize", initialize_args.clone())?;
+        bridge
+            .adapter
+            .inject("initialize", initialize_args.clone())?;
         Ok((bridge, description))
     }
 
@@ -113,12 +410,26 @@ impl NativeBridge {
         std::fs::create_dir_all(&work_dir)
             .map_err(|error| format!("cannot create build directory: {error}"))?;
         let exe = work_dir.join(format!("{stem}{}", std::env::consts::EXE_SUFFIX));
-        let (module, source_map) = crate::compile_file_to_module_debug(&source_path)
-            .map_err(|error| format!("compile failed: {error}"))?;
-        let exe = crate::codegen::build::build_binary_debug(&module, &source_map, &exe)
-            .map_err(|error| format!("native debug build failed: {error}"))?;
+        let built = crate::compile_file_to_module_debug(&source_path)
+            .map_err(|error| format!("compile failed: {error}"))
+            .and_then(|(module, map)| {
+                crate::codegen::build::build_binary_for_session(&module, &map, &exe)
+                    .map(|exe| (exe, map))
+                    .map_err(|error| format!("native debug build failed: {error}"))
+            });
+        let (exe, source_map) = built.inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(&work_dir);
+        })?;
 
-        let (mut bridge, description) = Self::spawn(work_dir, initialize_args, Some(&exe))?;
+        let files = source_map.files().iter();
+        let again = Again {
+            initialize_args: initialize_args.clone(),
+            launch_args: Value::Null,
+            exe: exe.clone(),
+            files: files.map(|f| canonicalize_source_path(&f.path)).collect(),
+        };
+        let (mut bridge, description) =
+            Self::spawn(work_dir, initialize_args, Some(&exe), Some(again))?;
 
         let mut native_args = json!({
             "cwd": arguments["cwd"].as_str().map(str::to_owned).unwrap_or_else(|| {
@@ -134,6 +445,9 @@ impl NativeBridge {
         if let Some(args) = arguments.get("args") {
             native_args["args"] = args.clone();
         }
+        if let Some(again) = &mut bridge.again {
+            again.launch_args = native_args.clone();
+        }
         if arguments["stopOnEntry"].as_bool().unwrap_or(false) {
             // GDB's spelling; other adapters ignore unknown launch fields.
             native_args["stopAtBeginningOfMainSubprogram"] = json!(true);
@@ -141,7 +455,7 @@ impl NativeBridge {
         }
 
         for (command, arguments) in recorded {
-            bridge.inject(command, arguments.clone())?;
+            bridge.set(command, arguments.clone())?;
         }
 
         if bridge.is_gdb {
@@ -214,93 +528,292 @@ impl NativeBridge {
         let _ = std::fs::create_dir_all(&work_dir);
 
         let attach_program = arguments["program"].as_str().map(Path::new);
-        let (mut bridge, description) = Self::spawn(work_dir, initialize_args, attach_program)?;
+        let (mut bridge, description) =
+            Self::spawn(work_dir, initialize_args, attach_program, None)?;
 
         let mut attach = attach_request.clone();
         attach["arguments"] = native_args;
         bridge.forward(&attach)?;
 
         for (command, arguments) in recorded {
-            bridge.inject(command, arguments.clone())?;
+            bridge.set(command, arguments.clone())?;
         }
         Ok((bridge, format!("{description} (attach)")))
     }
 
-    /// Whether the underlying native adapter reported `supportsStepBack: true`.
+    /// Whether the native adapter runs programs in reverse itself.
     pub(crate) fn supports_step_back(&self) -> bool {
-        self.supports_step_back.load(Ordering::Relaxed)
+        self.adapter.relay.reverses.load(Ordering::Relaxed)
+    }
+
+    /// Whether [`Self::go_back`] can take the program back.
+    pub(crate) fn can_go_back(&self) -> bool {
+        self.again.is_some()
     }
 
     /// Relay a client message, normalizing breakpoint source paths to match DWARF `!DIFile`.
     pub(crate) fn forward(&mut self, message: &Value) -> Result<(), String> {
-        if message["type"].as_str() == Some("request")
-            && message["command"].as_str() == Some("configurationDone")
-        {
+        let command = match message["type"].as_str() {
+            Some("request") => message["command"].as_str().unwrap_or_default(),
+            _ => "",
+        };
+        if command == "configurationDone" {
             if let Some(launch_args) = self.pending_launch_args.take() {
-                self.inject("launch", launch_args)?;
+                self.adapter.inject("launch", launch_args)?;
             }
         }
-        let Some(stdin) = self.stdin.as_mut() else {
-            return Err("native adapter stdin is closed".into());
-        };
-        if message["type"].as_str() == Some("request")
-            && message["command"].as_str() == Some("setBreakpoints")
-        {
-            let mut normalized = message.clone();
-            normalize_dap_arguments("setBreakpoints", &mut normalized["arguments"]);
-            return write_frame(stdin, &normalized)
-                .map_err(|error| format!("native adapter: {error}"));
+        if !command.ends_with("Breakpoints") {
+            return self.adapter.write(message);
         }
-        write_frame(stdin, message).map_err(|error| format!("native adapter: {error}"))
+        let mut message = message.clone();
+        normalize_dap_arguments(command, &mut message["arguments"]);
+        let seq = message["seq"].as_i64().unwrap_or(0);
+        self.adapter
+            .note_request(seq, command, &message["arguments"]);
+        self.remember(command, &message["arguments"]);
+        self.adapter.write(&message)
     }
 
-    fn inject(&mut self, command: &str, mut arguments: Value) -> Result<(), String> {
+    /// Sends a setting that the client made before there was an adapter.
+    fn set(&mut self, command: &str, mut arguments: Value) -> Result<(), String> {
         normalize_dap_arguments(command, &mut arguments);
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        self.forward(&json!({
-            "seq": seq, "type": "request", "command": command, "arguments": arguments
-        }))
+        self.remember(command, &arguments);
+        self.adapter.inject(command, arguments).map(|_| ())
+    }
+
+    /// Keeps the breakpoints of a file, in the place of those it had.
+    fn remember(&mut self, command: &str, arguments: &Value) {
+        let file = |of: &Value| of.pointer("/source/path").cloned();
+        self.settings
+            .retain(|(c, a)| c != command || file(a) != file(arguments));
+        self.settings.push((command.to_owned(), arguments.clone()));
+    }
+
+    /// Takes the stopped program back to the line before (`stepBack`), or to
+    /// the breakpoint before (`reverseContinue`), which is the program's first
+    /// line when there is none. Gives the body of the `stopped` event, and
+    /// what the user should know about it.
+    pub(crate) fn go_back(
+        &mut self,
+        command: &str,
+        arguments: &Value,
+    ) -> Result<(Value, Option<String>), String> {
+        let relay = Arc::clone(&self.adapter.relay);
+        // GDB says that the program goes on and stops for each call into it.
+        *lock(&relay.listener) = Listener::Bridge;
+        let begun = self.taken_back == Some(relay.stops.load(Ordering::SeqCst));
+        let gone = self.find_and_go(command, arguments, begun);
+        if Arc::ptr_eq(&relay, &self.adapter.relay) {
+            // It is where it was. The client gets what else came meanwhile.
+            let mut listener = lock(&relay.listener);
+            while let Ok(message) = self.adapter.inbox.try_recv() {
+                let of_calls = ["stopped", "continued"].map(Value::from);
+                if message["type"] == "event" && !of_calls.contains(&message["event"]) {
+                    let _ = write_frame(&mut std::io::stdout().lock(), &message);
+                }
+            }
+            *listener = Listener::Client;
+            if begun {
+                self.taken_back = Some(relay.stops.load(Ordering::SeqCst));
+            }
+        }
+        gone
+    }
+
+    fn find_and_go(
+        &mut self,
+        command: &str,
+        arguments: &Value,
+        begun: bool,
+    ) -> Result<(Value, Option<String>), String> {
+        let thread = match &arguments["threadId"] {
+            Value::Null => json!(1),
+            given => given.clone(),
+        };
+        self.asked = false;
+        self.adapter.top_frame(&thread)?;
+        self.asked = true;
+        let begun_text = if begun { "1" } else { "0" };
+        let before = ["(long long)$sp", begun_text];
+        let tick = self.adapter.call(&thread, "iris_debug_back", &before)?;
+        if tick < 0 {
+            return Err("only the first thread of a program can go backwards".into());
+        }
+        let stay =
+            |thread| json!({ "reason": "entry", "threadId": thread, "allThreadsStopped": true });
+        if tick == 0 {
+            return Ok((stay(thread), None));
+        }
+        let goal = match command {
+            "stepBack" => Goal {
+                tick,
+                line: self.adapter.call(&thread, "iris_debug_found", &[])?,
+                reason: "step",
+            },
+            _ => self.breakpoint_before(&thread, begun)?,
+        };
+
+        // The adapter that the client has stays until the other one is there.
+        let mut adapter = self.start_again(goal.tick, &[])?;
+        let stopped = adapter.stop()?;
+        let thread = stopped["threadId"].clone();
+        // Out of the runtime, into the line that called it.
+        let mut frame = adapter.top_frame(&thread)?;
+        for _ in 0..3 {
+            let name = frame["name"].as_str().unwrap_or_default();
+            if !name.starts_with("iris_debug_") {
+                break;
+            }
+            adapter.ask("stepOut", json!({ "threadId": thread }))?;
+            adapter.stop()?;
+            frame = adapter.top_frame(&thread)?;
+        }
+        let here = frame["line"].as_i64() == Some(goal.line & 0xffff_ffff);
+        let note = (goal.line != 0 && !here).then(|| {
+            "The program took another way this time: it depends on something outside it, \
+             such as the time or the order of its threads."
+                .to_owned()
+        });
+
+        adapter.ask("setFunctionBreakpoints", json!({ "breakpoints": [] }))?;
+        for (command, arguments) in &self.settings {
+            let set = adapter.ask(command, arguments.clone());
+            let Some(file) = arguments.pointer("/source/path").and_then(Value::as_str) else {
+                continue;
+            };
+            // The client goes on with the ids it has been told.
+            let told = lock(&self.adapter.relay.breakpoints)
+                .placed
+                .get(file)
+                .cloned();
+            let mut breakpoints = lock(&adapter.relay.breakpoints);
+            let base = breakpoints.base;
+            let mut placed = breakpoints.placed.get(file).cloned().unwrap_or_default();
+            if set.is_ok() {
+                for (new, old) in placed.iter_mut().zip(told.unwrap_or_default()) {
+                    breakpoints.known.insert(new.0 - base, old.0);
+                    new.0 = old.0;
+                }
+            }
+            breakpoints.placed.insert(file.to_owned(), placed);
+        }
+        while adapter.inbox.try_recv().is_ok() {}
+        *lock(&self.adapter.relay.listener) = Listener::Nobody;
+        *lock(&adapter.relay.listener) = Listener::Client;
+        self.taken_back = Some(adapter.relay.stops.load(Ordering::SeqCst));
+        self.adapter = adapter;
+        let mut event = stay(thread);
+        event["reason"] = json!(goal.reason);
+        Ok((event, note))
+    }
+
+    /// Starts the program again in a new adapter, to stop when the line with
+    /// number `tick` begins, or at one of `breakpoints` before that.
+    fn start_again(&mut self, tick: i64, breakpoints: &[Value]) -> Result<Adapter, String> {
+        let again = self
+            .again
+            .as_ref()
+            .ok_or("the program cannot be started again")?;
+        let command = native_adapter_command(Some(&again.exe))?;
+        let base = self.adapters * ID_STEP;
+        self.adapters += 1;
+        let mut adapter = Adapter::spawn(&command, Listener::Bridge, true, base, Some(tick))?;
+        adapter.ask("initialize", again.initialize_args.clone())?;
+        let stop = json!({ "breakpoints": [{ "name": "iris_debug_stop" }] });
+        adapter.ask("setFunctionBreakpoints", stop)?;
+        for arguments in breakpoints {
+            adapter.ask("setBreakpoints", arguments.clone())?;
+        }
+        adapter.inject("launch", again.launch_args.clone())?;
+        adapter.inject("configurationDone", json!({}))?;
+        Ok(adapter)
+    }
+
+    /// The last time that a breakpoint was reached before now, or the first
+    /// line of the program.
+    fn breakpoint_before(&mut self, thread: &Value, begun: bool) -> Result<Goal, String> {
+        let begun_text = if begun { "1" } else { "0" };
+        let files = self.again.as_ref().map(|again| again.files.clone());
+        let files = files.unwrap_or_default();
+        let placed = lock(&self.adapter.relay.breakpoints).placed.clone();
+        let mut best = Goal {
+            tick: 1,
+            line: 0,
+            reason: "entry",
+        };
+        let mut conditional = Vec::new();
+        for (command, arguments) in &self.settings {
+            let path = arguments.pointer("/source/path").and_then(Value::as_str);
+            let (Some(path), "setBreakpoints") = (path, command.as_str()) else {
+                continue;
+            };
+            let Some(file) = files.iter().position(|f| f.as_path() == Path::new(path)) else {
+                continue;
+            };
+            let set = arguments["breakpoints"].as_array();
+            let mut with_condition = Vec::new();
+            for (i, one) in set.into_iter().flatten().enumerate() {
+                if one["logMessage"].is_string() {
+                    continue;
+                }
+                let at = placed.get(path).and_then(|all| all.get(i)?.1);
+                let Some(at) = at.or(one["line"].as_i64()) else {
+                    continue;
+                };
+                let line = (file as i64) << 32 | at;
+                let last = [&*line.to_string(), begun_text];
+                let tick = self.adapter.call(thread, "iris_debug_last", &last)?;
+                let when = |name: &str| one[name].as_str().is_some_and(|c| !c.is_empty());
+                if tick > 0 && (when("condition") || when("hitCondition")) {
+                    with_condition.push(one.clone());
+                } else if tick >= best.tick {
+                    best = Goal {
+                        tick,
+                        line,
+                        reason: "breakpoint",
+                    };
+                }
+            }
+            if !with_condition.is_empty() {
+                let mut arguments = arguments.clone();
+                arguments["breakpoints"] = json!(with_condition);
+                conditional.push(arguments);
+            }
+        }
+        // Whether a condition held can only be asked while the program is
+        // there: run it once more with those breakpoints.
+        let now = self.adapter.call(thread, "iris_debug_count", &[])? - i64::from(begun);
+        if conditional.is_empty() || now <= best.tick {
+            return Ok(best);
+        }
+        let mut adapter = self.start_again(now, &conditional)?;
+        for _ in 0..MOST_STOPS {
+            let stopped = adapter.stop()?;
+            let thread = &stopped["threadId"];
+            let frame = adapter.top_frame(thread)?;
+            if frame["name"] == "iris_debug_stop" {
+                return Ok(best);
+            }
+            // The line begins once the breakpoint is behind.
+            let tick = adapter.call(thread, "iris_debug_count", &[])? + 1;
+            if tick >= best.tick {
+                best = Goal {
+                    tick,
+                    line: 0,
+                    reason: "breakpoint",
+                };
+            }
+            adapter.ask("continue", json!({ "threadId": thread }))?;
+        }
+        Err(format!(
+            "a breakpoint's condition was met more than {MOST_STOPS} times before this"
+        ))
     }
 
     /// After forwarding `disconnect`: wait for the adapter to finish its
     /// replies, then clean up.
     pub(crate) fn finish(mut self) {
-        self.shutdown_child(true);
-    }
-
-    fn shutdown_child(&mut self, wait_gracefully: bool) {
-        drop(self.stdin.take());
-        if let Some(mut child) = self.child.take() {
-            if wait_gracefully {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(_)) => break,
-                        Ok(None) if std::time::Instant::now() < deadline => {
-                            std::thread::sleep(std::time::Duration::from_millis(20))
-                        }
-                        _ => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break;
-                        }
-                    }
-                }
-            } else {
-                match child.try_wait() {
-                    Ok(Some(_)) => {}
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
-                }
-            }
-        }
-        if let Some(relay) = self.relay.take() {
-            let _ = relay.join();
-        }
-        let _ = std::fs::remove_dir_all(&self.work_dir);
+        self.adapter.end(true);
     }
 }
 
@@ -538,40 +1051,49 @@ fn read_frame(reader: &mut impl BufRead) -> Option<Value> {
 /// Copy the adapter's messages to our stdout, minus replies to injected
 /// requests and its own `initialized` event (the client already received
 /// ours and must not configure the session twice).
-fn relay_to_client(stdout: impl Read, supports_step_back: Arc<AtomicBool>) {
+fn relay_messages(stdout: impl Read, relay: &Relay) {
     let mut reader = BufReader::new(stdout);
-    while let Some(message) = read_frame(&mut reader) {
-        let injected_reply = message["type"] == "response"
+    while let Some(mut message) = read_frame(&mut reader) {
+        lock(&relay.breakpoints).rename(&mut message);
+        if message["event"] == "stopped" {
+            relay.stops.fetch_add(1, Ordering::SeqCst);
+        }
+        show_iris_names(&mut message);
+        let own = message["type"] == "response"
             && message["request_seq"].as_i64().unwrap_or(0) >= BRIDGE_SEQ_BASE;
-        if injected_reply {
+        // Held while the message is written, so that nothing more comes to the
+        // client from an adapter that has been replaced.
+        let listener = lock(&relay.listener);
+        match *listener {
+            Listener::Nobody => continue,
+            Listener::Bridge => {
+                let _ = relay.inbox.send(message);
+                continue;
+            }
+            Listener::Client => {}
+        }
+        if own {
             if message["command"] == "initialize" && message["success"] == true {
-                let can_step_back = message["body"]["supportsStepBack"]
-                    .as_bool()
-                    .unwrap_or(false);
-                supports_step_back.store(can_step_back, Ordering::Relaxed);
-                let cap_event = json!({
+                let reverses = message["body"]["supportsStepBack"] == true;
+                relay.reverses.store(reverses, Ordering::Relaxed);
+                message = json!({
                     "seq": message["seq"],
                     "type": "event",
                     "event": "capabilities",
                     "body": {
                         "capabilities": {
-                            "supportsStepBack": can_step_back,
+                            "supportsStepBack": reverses || relay.replays,
                         }
                     }
                 });
-                let out = std::io::stdout();
-                let mut lock = out.lock();
-                if write_frame(&mut lock, &cap_event).is_err() {
-                    return;
-                }
+            } else {
+                let _ = relay.inbox.send(message);
+                continue;
             }
+        }
+        if message["type"] == "event" && message["event"] == "initialized" {
             continue;
         }
-        let duplicate_initialized = message["type"] == "event" && message["event"] == "initialized";
-        if duplicate_initialized {
-            continue;
-        }
-        let mut message = message;
         if message["type"] == "response"
             && message["command"] == "configurationDone"
             && message["message"] == "notStopped"
@@ -581,7 +1103,6 @@ fn relay_to_client(stdout: impl Read, supports_step_back: Arc<AtomicBool>) {
                 obj.remove("message");
             }
         }
-        show_iris_names(&mut message);
         let out = std::io::stdout();
         let mut lock = out.lock();
         if write_frame(&mut lock, &message).is_err() {
