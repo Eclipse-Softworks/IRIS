@@ -1,6 +1,10 @@
 // The rclcpp-backed entities shared by the bridge's translation units.
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
+#include <thread>
+#include <unordered_map>
 #include <chrono>
 #include <deque>
 #include <memory>
@@ -28,6 +32,22 @@ struct ContextEntity : Entity, EventQueue
   // Held while a thread runs the executor; rclcpp executors are not reentrant.
   std::timed_mutex spin_mutex;
 
+  // Lets a thread of the bridge run the executor from now on, so that what
+  // arrives is taken in at once whatever the program is doing.
+  void serve_in_background();
+  bool in_background() const {return background_.joinable();}
+
+  // Waits until an event is queued, a group becomes free or a moment passes;
+  // `seen` is what `changes()` gave before the program looked last.
+  uint64_t changes();
+  void wait_for_change(uint64_t seen, std::chrono::steady_clock::time_point until);
+
+  // Events of the sources in one group are given to one thread at a time. The
+  // thread has the group until it asks for its next event, or lets go of it.
+  int64_t add_group();
+  void join_group(int64_t group, int64_t source);
+  void release_groups();
+
   static constexpr size_t MAX_QUEUED_EVENTS = 10000;
 
   void push(Event event) override;
@@ -37,14 +57,16 @@ struct ContextEntity : Entity, EventQueue
   // Events discarded because the queue was full.
   uint64_t dropped();
 
-  // Registers `message` as a handle that lives until the next
+  // Registers `message` as a handle that lives until this thread's next
   // `iris_ros2_spin_once` on this context, or until `scope` is released.
   int64_t keep_scoped(MessagePtr message, int64_t scope);
-  // Releases scoped handles: all of them (scope 0) or one scope's.
+  // Releases this thread's scoped handles (scope 0), or one scope's.
   void release_scope(int64_t scope);
 
-  // The last event `iris_ros2_spin_once` delivered (for its text).
-  Event current;
+  // The text of the event that `iris_ros2_spin_once` gave this thread last;
+  // in a thread that has asked for none, of the last one given to any.
+  void set_text(std::string text);
+  std::string text();
 
   ~ContextEntity() override;
 
@@ -52,7 +74,27 @@ private:
   std::mutex queue_mutex_;
   std::deque<Event> queue_;
   uint64_t dropped_ = 0;
-  std::vector<std::pair<int64_t, int64_t>> scoped_;  // (scope, handle)
+  struct Scoped
+  {
+    int64_t scope;
+    int64_t handle;
+    std::thread::id thread;
+  };
+  std::vector<Scoped> scoped_;
+  std::unordered_map<std::thread::id, std::string> texts_;
+  std::string last_text_;
+  // Signalled with `queue_mutex_`, together with `changes_`.
+  std::condition_variable changed_;
+  uint64_t changes_ = 0;
+  struct Group
+  {
+    bool taken = false;
+    std::thread::id by;
+  };
+  std::vector<Group> groups_;                         // group n is at n - 1
+  std::unordered_map<int64_t, int64_t> group_of_;     // source handle -> group
+  std::thread background_;
+  std::shared_ptr<std::atomic<bool>> stopping_ = std::make_shared<std::atomic<bool>>(false);
 };
 
 // An rclcpp::Node or an rclcpp_lifecycle::LifecycleNode; everything the

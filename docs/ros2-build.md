@@ -28,12 +28,13 @@ against the `ros2` CLI and the C++ demo nodes (16 checks, all passing).
 |---|---|---|
 | Publish/subscribe, any message type | Verified | Live (Twist, LaserScan, Imu); interop: `ros2 topic echo` hears IRIS, IRIS hears `demo_nodes_cpp talker`. Exact f64s both ways. |
 | Field paths, sequences, JSON, schema | Verified | Live: `ranges[3]` append, bulk `msg_f64s`, `msg_from_json` (unknown fields rejected), `msg_schema`. |
-| QoS | Verified | History, depth, reliability and durability only; deadline, lifespan and liveliness are not exposed. |
+| QoS | Verified | History, depth, reliability, durability, deadline, lifespan and liveliness, and an event when one is missed or does not match (Live, Windows with Cyclone DDS, 2026-12-27). Topics only; services and actions keep ROS 2's defaults. |
+| Several threads | Verified | Live (2026-12-27): `context_serve` takes in a 20 ms timer while the program is busy; three threads take the events of one context, several at once, and one at a time for the sources of a group. |
 | Services and clients | Verified | Live (in-process); interop: `ros2 service call` answered by IRIS, IRIS calls `add_two_ints_server`. Replies may be deferred to a later spin. |
 | Parameters | Verified | Live; interop: `ros2 param get/set/describe`, a descriptor's range rejects an out-of-range `ros2 param set`, and IRIS sees EVENT_PARAMETER for external changes. |
-| Timers and clock | Verified | Live (wall timer); node clock is ROS time. `use_sim_time` is the standard parameter; **sim time is not exercised with a /clock publisher.** |
+| Timers and clock | Verified | Live (wall timer); node clock is ROS time. `use_sim_time` is the standard parameter; live, a node follows a /clock publisher and its timer fires by that clock (2026-12-27). |
 | Lifecycle nodes | Verified | Live; interop: `ros2 lifecycle get/set configure` drives an IRIS node, which sees EVENT_TRANSITION. Publishers on an inactive lifecycle node drop messages, as rclcpp_lifecycle's do. |
-| tf2 | Verified | Live: chained and inverse lookups in a local buffer, `/tf_static` broadcaster to listener; interop: `tf2_echo` sees IRIS's frames, IRIS sees `static_transform_publisher`. Lookups do not block. |
+| tf2 | Verified | Live: chained and inverse lookups in a local buffer, `/tf_static` broadcaster to listener; interop: `tf2_echo` sees IRIS's frames, IRIS sees `static_transform_publisher`. A lookup answers at once; `tf_wait` waits for the transform (live, 2026-12-27). |
 | Actions | Verified | Live: goal, feedback, result, cancel; interop: `ros2 action send_goal --feedback` against IRIS, IRIS against `action_tutorials_cpp fibonacci_action_server`. |
 | Original `iris_rcl_*` API and `std.ros2` functions | Verified | `examples/10_integration/ros2_topics.iris` and the bridge smoke test. |
 | Linux | Verified | Built and run on ROS 2 Humble, Ubuntu 22.04 (2026-10-20, `tools/ros2/linux_check.sh` in Docker): the bridge builds with `build_ros2_bridge.py`, `tests/ros2_live.rs` passes native and through ORC, and `tools/ros2/interop_check.py` passes all 16 checks. **macOS is not built.** |
@@ -51,9 +52,10 @@ The script runs CMake in a sourced ROS 2 environment (it sources
 2022 on Windows), and copies the library to the repository root. Overrides:
 
 - `ROS2_DIR` -- the ROS 2 install (default: the sourced one, else
-  `C:\dev\ros2_humble\ros2-windows` or `/opt/ros/humble`);
-- `ROS2_PYTHON` -- the Python the Windows SDK's CMake config needs (Humble:
-  3.8, default `C:\Python38`);
+  `C:\dev\ros2_humble\ros2-windows`,
+  `%LOCALAPPDATA%\Programs\ROS2-Humble\ros2-windows` or `/opt/ros/humble`);
+- `ROS2_PYTHON` -- the Python the Windows SDK's CMake config needs (default:
+  the one that the SDK brings since 2026, else `C:\Python38`);
 - `CMAKE_GENERATOR`.
 
 `--clean` rebuilds from scratch.
@@ -115,6 +117,7 @@ def main() -> i64 {
 | `EVENT_TRANSITION` | node | `id`: `ON_*` callback, `aux`: what it returned |
 | `EVENT_GOAL`, `EVENT_CANCEL` | action server | `id`: goal, `message`: its request |
 | `EVENT_GOAL_RESPONSE`, `EVENT_FEEDBACK`, `EVENT_GOAL_STATUS`, `EVENT_RESULT`, `EVENT_CANCEL_RESPONSE` | action client | `id`: goal token |
+| `EVENT_QOS` | publisher or subscription | `id`: a `QOS_` constant, `aux`: how often so far; `event_text(ctx)`: the policy that does not match |
 
 Because the program answers after the callback has returned, decisions rclcpp
 wants inside a callback are **policies set in advance**:
@@ -132,6 +135,41 @@ Waiting helpers (`wait_for_message`, `client_call`, `action_wait_result`,
 `executor_spin_once`) run the same executor; events they do not consume stay
 queued for `spin_once`. The queue holds at most 10,000 events; older ones are
 dropped (`iris_ros2_dropped_events` counts them).
+
+### Long calculations and several threads
+
+Without more, a context is served only while the program is in `spin_once` or a
+waiting helper. After `context_serve(ctx)` a thread of the bridge does it all the
+time, and what arrives waits for the program. Any number of threads may then ask
+for events, each in a loop of its own:
+
+```iris
+assert(context_serve(ctx))
+val arm = group_create(ctx)
+assert(group_add(arm, joint_states.handle))
+assert(group_add(arm, arm_commands.handle))
+par for worker in 0..4 { handle_events(ctx) }
+```
+
+An event goes to one thread, and its message is that thread's until it asks for
+the next event or calls `event_done`. The sources of one group are handled one at
+a time, whichever thread does it, as in a mutually exclusive callback group of
+rclcpp. A source that is in no group is given to any thread, also to several at
+once. In rclcpp the sources of a node are in one group unless said otherwise;
+here they are in none.
+
+### Deadlines, lifespan and liveliness
+
+```iris
+val steady = qos_with_deadline(qos_control(), 50)
+val speed = subscription_create_qos(node, "/cmd_vel", "geometry_msgs/msg/Twist", steady)
+```
+
+This subscription gives an `EVENT_QOS` with `id == QOS_DEADLINE_MISSED` when no
+command has come for 50 ms. Both sides need fitting profiles:
+`qos_conflict(offered, wanted)` says why two do not. `qos_with_lifespan` and
+`qos_with_liveliness` set the other times, and `events: true` in a profile asks
+for the events alone.
 
 ## Messages
 

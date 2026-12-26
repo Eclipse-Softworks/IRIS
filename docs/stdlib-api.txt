@@ -1072,6 +1072,7 @@ std.ros2 pub const EVENT_GOAL_STATUS : i64 = 13
 std.ros2 pub const EVENT_MESSAGE : i64 = 1
 std.ros2 pub const EVENT_NONE : i64 = 0
 std.ros2 pub const EVENT_PARAMETER : i64 = 5
+std.ros2 pub const EVENT_QOS : i64 = 14
 std.ros2 pub const EVENT_REQUEST : i64 = 3
 std.ros2 pub const EVENT_RESPONSE : i64 = 4
 std.ros2 pub const EVENT_RESULT : i64 = 11
@@ -1088,6 +1089,8 @@ std.ros2 pub const LIFECYCLE_ACTIVE : i64 = 3
 std.ros2 pub const LIFECYCLE_FINALIZED : i64 = 4
 std.ros2 pub const LIFECYCLE_INACTIVE : i64 = 2
 std.ros2 pub const LIFECYCLE_UNCONFIGURED : i64 = 1
+std.ros2 pub const LIVELINESS_AUTOMATIC : i64 = 1
+std.ros2 pub const LIVELINESS_BY_TOPIC : i64 = 3
 std.ros2 pub const LOG_DEBUG : i64 = 10
 std.ros2 pub const LOG_ERROR : i64 = 40
 std.ros2 pub const LOG_FATAL : i64 = 50
@@ -1114,6 +1117,11 @@ std.ros2 pub const PARAM_INTEGER_ARRAY : i64 = 7
 std.ros2 pub const PARAM_NOT_SET : i64 = 0
 std.ros2 pub const PARAM_STRING : i64 = 4
 std.ros2 pub const PARAM_STRING_ARRAY : i64 = 9
+std.ros2 pub const QOS_DEADLINE_MISSED : i64 = 1
+std.ros2 pub const QOS_INCOMPATIBLE : i64 = 4
+std.ros2 pub const QOS_LIVELINESS_CHANGED : i64 = 3
+std.ros2 pub const QOS_LIVELINESS_LOST : i64 = 2
+std.ros2 pub const QOS_MESSAGE_LOST : i64 = 5
 std.ros2 pub const TRANSITION_ACTIVATE : i64 = 3
 std.ros2 pub const TRANSITION_ACTIVE_SHUTDOWN : i64 = 7
 std.ros2 pub const TRANSITION_CLEANUP : i64 = 2
@@ -1146,6 +1154,7 @@ std.ros2 pub def context_create ( ) -> ROS2Context effect alloc , env , ffi
 std.ros2 pub def context_create_with ( args : & str , domain_id : i64 ) -> ROS2Context effect alloc , env , ffi
 std.ros2 pub def context_destroy ( ctx : & ROS2Context ) -> bool effect alloc , env , ffi
 std.ros2 pub def context_ok ( ctx : & ROS2Context ) -> bool effect alloc , env , ffi , throw
+std.ros2 pub def context_serve ( ctx : & ROS2Context ) -> bool effect alloc , env , ffi , throw
 std.ros2 pub def count_publishers ( node : & ROS2Node , topic : & str ) -> i64 effect alloc , env , ffi , throw
 std.ros2 pub def count_subscribers ( node : & ROS2Node , topic : & str ) -> i64 effect alloc , env , ffi , throw
 std.ros2 pub def create_node ( name : & str , namespace : & str ) -> i64 effect alloc , env , ffi
@@ -1153,6 +1162,7 @@ std.ros2 pub def create_publisher ( node : i64 , topic : & str , msg_type : & st
 std.ros2 pub def drive_command ( guard : & mut DriveGuard , command : & Twist , now_ns : i64 ) -> unit
 std.ros2 pub def drive_guard ( max_speed : f64 , max_turn : f64 , max_speed_change : f64 , max_turn_change : f64 , timeout_ns : i64 ) -> DriveGuard effect throw
 std.ros2 pub def drive_step ( guard : & mut DriveGuard , now_ns : i64 ) -> Twist
+std.ros2 pub def event_done ( ctx : & ROS2Context ) -> bool effect alloc , env , ffi , throw
 std.ros2 pub def event_text ( ctx : & ROS2Context ) -> str effect alloc , env , ffi , throw
 std.ros2 pub def executor_add ( exec : ROS2Executor , sub : ROS2Sub ) -> ROS2Executor effect alloc
 std.ros2 pub def executor_new ( ) -> ROS2Executor effect alloc
@@ -1174,6 +1184,8 @@ std.ros2 pub def goal_uuid ( goal : & ROS2Goal ) -> str effect alloc , env , ffi
 std.ros2 pub def graph_nodes ( node : & ROS2Node ) -> str effect alloc , env , ffi , throw
 std.ros2 pub def graph_services ( node : & ROS2Node ) -> str effect alloc , env , ffi , throw
 std.ros2 pub def graph_topics ( node : & ROS2Node ) -> str effect alloc , env , ffi , throw
+std.ros2 pub def group_add ( group : & ROS2Group , source : i64 ) -> bool effect alloc , env , ffi , throw
+std.ros2 pub def group_create ( ctx : & ROS2Context ) -> ROS2Group effect alloc , env , ffi , throw
 std.ros2 pub def identity_pose ( ) -> Pose
 std.ros2 pub def init ( ) -> i64 effect alloc , env , ffi
 std.ros2 pub def is_cancel ( ev : & ROS2Event , srv : & ROS2ActionServer ) -> bool
@@ -1266,6 +1278,7 @@ std.ros2 pub def publish_pose ( pub_obj : & ROS2Publisher , p : & Pose ) -> bool
 std.ros2 pub def publish_string ( pub_obj : & ROS2Publisher , value : & str ) -> bool effect alloc , env , ffi
 std.ros2 pub def publish_twist ( pub_obj : & ROS2Publisher , t : & Twist ) -> bool effect alloc , env , ffi
 std.ros2 pub def publish_vector3 ( pub_obj : & ROS2Publisher , v : & Vector3 ) -> bool effect alloc , env , ffi
+std.ros2 pub def publisher_assert_liveliness ( pub_obj : & ROS2Publisher ) -> bool effect alloc , env , ffi , throw
 std.ros2 pub def publisher_create ( node : & ROS2Node , topic : & str , msg_type : & str ) -> ROS2Publisher effect alloc , env , ffi
 std.ros2 pub def publisher_create_qos ( node : & ROS2Node , topic : & str , msg_type : & str , qos : & QoSProfile ) -> ROS2Publisher effect alloc , env , ffi
 std.ros2 pub def publisher_destroy ( pub_obj : & ROS2Publisher ) -> bool effect alloc , env , ffi
@@ -1278,6 +1291,9 @@ std.ros2 pub def qos_default ( ) -> QoSProfile
 std.ros2 pub def qos_keep_last ( depth : i64 ) -> QoSProfile
 std.ros2 pub def qos_latched ( depth : i64 ) -> QoSProfile
 std.ros2 pub def qos_sensor_data ( ) -> QoSProfile
+std.ros2 pub def qos_with_deadline ( qos : & QoSProfile , ms : i64 ) -> QoSProfile
+std.ros2 pub def qos_with_lifespan ( qos : & QoSProfile , ms : i64 ) -> QoSProfile
+std.ros2 pub def qos_with_liveliness ( qos : & QoSProfile , liveliness : i64 , ms : i64 ) -> QoSProfile
 std.ros2 pub def quaternion_angle ( a : & Quaternion , b : & Quaternion ) -> f64
 std.ros2 pub def quaternion_conjugate ( q : & Quaternion ) -> Quaternion
 std.ros2 pub def quaternion_from_rpy ( roll : f64 , pitch : f64 , yaw : f64 ) -> Quaternion
@@ -1326,6 +1342,8 @@ std.ros2 pub def tf_send_at ( bc : & TfBroadcaster , parent : & str , child : & 
 std.ros2 pub def tf_set ( buffer : & TfBuffer , parent : & str , child : & str , stamp_ns : i64 , t : & Transform ) -> bool effect alloc , env , ffi , throw
 std.ros2 pub def tf_set_static ( buffer : & TfBuffer , parent : & str , child : & str , t : & Transform ) -> bool effect alloc , env , ffi , throw
 std.ros2 pub def tf_static_broadcaster_create ( node : & ROS2Node ) -> TfBroadcaster effect alloc , env , ffi , throw
+std.ros2 pub def tf_wait ( buffer : & TfBuffer , target : & str , source : & str , timeout_ms : i64 ) -> option < Transform > effect alloc , env , ffi , throw
+std.ros2 pub def tf_wait_at ( buffer : & TfBuffer , target : & str , source : & str , time_ns : i64 , timeout_ms : i64 ) -> option < StampedTransform > effect alloc , env , ffi , throw
 std.ros2 pub def timer_cancel ( timer : & ROS2Timer ) -> bool effect alloc , env , ffi , throw
 std.ros2 pub def timer_create ( node : & ROS2Node , period_ms : i64 ) -> ROS2Timer effect alloc , env , ffi , throw
 std.ros2 pub def timer_create_ns ( node : & ROS2Node , period_ns : i64 , wall : bool ) -> ROS2Timer effect alloc , env , ffi , throw
@@ -1345,7 +1363,7 @@ std.ros2 pub def zero_twist ( ) -> Twist
 std.ros2 pub record DriveGuard { max_speed : f64 , max_turn : f64 , max_speed_change : f64 , max_turn_change : f64 , timeout_ns : i64 , wanted : Twist , wanted_at_ns : i64 , now : Twist , now_at_ns : i64 , commanded : bool , stepped : bool , }
 std.ros2 pub record Point { x : f64 , y : f64 , z : f64 }
 std.ros2 pub record Pose { position : Point , orientation : Quaternion }
-std.ros2 pub record QoSProfile { history : i64 , depth : i64 , reliability : i64 , durability : i64 }
+std.ros2 pub record QoSProfile { history : i64 , depth : i64 , reliability : i64 , durability : i64 , deadline_ns : i64 = 0 , lifespan_ns : i64 = 0 , liveliness : i64 = 0 , lease_ns : i64 = 0 , events : bool = false }
 std.ros2 pub record Quaternion { x : f64 , y : f64 , z : f64 , w : f64 }
 std.ros2 pub record ROS2ActionClient { handle : i64 , node : i64 , action_type : str }
 std.ros2 pub record ROS2ActionServer { handle : i64 , node : i64 , action_type : str }
@@ -1354,6 +1372,7 @@ std.ros2 pub record ROS2Context { handle : i64 }
 std.ros2 pub record ROS2Event { kind : i64 , source : i64 , message : ROS2Msg , id : i64 , aux : i64 , node : i64 }
 std.ros2 pub record ROS2Executor { subscriptions : list < ROS2Sub > , cursor : i64 }
 std.ros2 pub record ROS2Goal { handle : i64 }
+std.ros2 pub record ROS2Group { handle : i64 , ctx : i64 }
 std.ros2 pub record ROS2Msg { handle : i64 }
 std.ros2 pub record ROS2Node { handle : i64 , ctx : i64 }
 std.ros2 pub record ROS2Publisher { handle : i64 , node : i64 , msg_type : str }
@@ -1926,7 +1945,7 @@ std.ui_layout pub def ui_thermal_color ( t : f64 ) -> UiColor
 std.ui_layout pub def ui_thermal_color_for ( theme : UiTheme , t : f64 ) -> UiColor
 std.ui_layout pub def ui_tree_new ( theme : UiTheme ) -> UiTree effect alloc
 std.ui_layout pub record BarChartSpec { title : str = "" , labels : list < str > , values : list < f64 > , tone : UiTone = UiTone . Secondary , }
-std.ui_layout pub record ChartSeries { label : str = "" , xs : list < f64 > , ys : list < f64 > , tone : UiTone = UiTone . Primary , fill : bool = false , }
+std.ui_layout pub record ChartSeries { label : str = "" , xs : list < f64 > , ys : list < f64 > , tone : UiTone = UiTone . Primary , fill : bool = false , x_label : str = "" , }
 std.ui_layout pub record ImageSpec { width : i64 = 0 , height : i64 = 0 , pixels : list < i64 > , alt : str = "" , }
 std.ui_layout pub record MenuSpec { items : list < str > , actions : list < str > , }
 std.ui_layout pub record RadarBlip { label : str = "" , bearing_deg : f64 = 0.0 , range_nm : f64 = 1.0 , course_deg : f64 = 0.0 , speed_kn : f64 = 0.0 , tone : UiTone = UiTone . Accent , }

@@ -1,6 +1,8 @@
 // Per-thread status and result string, and the handle registry.
 #include <algorithm>
 
+#include <rcutils/error_handling.h>
+
 #include "bridge.hpp"
 
 namespace iris_ros2
@@ -26,6 +28,9 @@ ThreadState & thread_state()
 
 void clear_status()
 {
+  // Looking a type up leaves an error behind even when it is found, and the next
+  // error in ROS 2 would complain about that one.
+  rcutils_reset_error();
   thread_state().status = 0;
 }
 

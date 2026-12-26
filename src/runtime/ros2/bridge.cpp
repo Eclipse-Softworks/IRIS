@@ -152,6 +152,42 @@ rclcpp::QoS make_qos(int64_t history, int64_t depth, int64_t reliability, int64_
   return rclcpp::QoS(rclcpp::QoSInitialization::from_rmw(profile), profile);
 }
 
+rmw_time_t qos_time(int64_t ns, const char * what)
+{
+  if (ns < 0) {
+    throw std::runtime_error(std::string("invalid QoS ") + what + " " + std::to_string(ns) + " ns");
+  }
+  return rmw_time_t{static_cast<uint64_t>(ns / 1000000000LL),
+    static_cast<uint64_t>(ns % 1000000000LL)};
+}
+
+// QoS from text: the four numbers above, then the deadline, the lifespan, the
+// liveliness (1 automatic, 3 by topic) and its lease, all in ns; 0 leaves one
+// to the system.
+rclcpp::QoS parse_qos(const char * text)
+{
+  const std::string given = text ? text : "";
+  long long v[8];
+  if (std::sscanf(
+      given.c_str(), "%lld %lld %lld %lld %lld %lld %lld %lld", &v[0], &v[1], &v[2], &v[3],
+      &v[4], &v[5], &v[6], &v[7]) != 8)
+  {
+    throw std::runtime_error("invalid QoS '" + given + "'");
+  }
+  if (v[6] != RMW_QOS_POLICY_LIVELINESS_SYSTEM_DEFAULT &&
+    v[6] != RMW_QOS_POLICY_LIVELINESS_AUTOMATIC &&
+    v[6] != RMW_QOS_POLICY_LIVELINESS_MANUAL_BY_TOPIC)
+  {
+    throw std::runtime_error("invalid QoS liveliness " + std::to_string(v[6]));
+  }
+  auto profile = make_qos(v[0], v[1], v[2], v[3]).get_rmw_qos_profile();
+  profile.deadline = qos_time(v[4], "deadline");
+  profile.lifespan = qos_time(v[5], "lifespan");
+  profile.liveliness = static_cast<rmw_qos_liveliness_policy_t>(v[6]);
+  profile.liveliness_lease_duration = qos_time(v[7], "liveliness lease");
+  return rclcpp::QoS(rclcpp::QoSInitialization::from_rmw(profile), profile);
+}
+
 rclcpp::QoS default_qos()
 {
   return make_qos(RMW_QOS_POLICY_HISTORY_KEEP_LAST, 10, RMW_QOS_POLICY_RELIABILITY_RELIABLE,
@@ -201,6 +237,83 @@ void ContextEntity::push(Event event)
     queue_.pop_front();
     ++dropped_;
   }
+  ++changes_;
+  changed_.notify_all();
+}
+
+uint64_t ContextEntity::changes()
+{
+  std::lock_guard<std::mutex> lock(queue_mutex_);
+  return changes_;
+}
+
+void ContextEntity::wait_for_change(uint64_t seen, std::chrono::steady_clock::time_point until)
+{
+  std::unique_lock<std::mutex> lock(queue_mutex_);
+  changed_.wait_until(lock, until, [&]() {return changes_ != seen;});
+}
+
+void ContextEntity::serve_in_background()
+{
+  // Whoever runs the executor now goes first.
+  std::lock_guard<std::timed_mutex> lock(spin_mutex);
+  if (background_.joinable()) {
+    return;
+  }
+  // The thread has its own hold on what it uses: a callback can be the last to
+  // hold the context, which is then destroyed in this very thread.
+  background_ = std::thread(
+    [executor = executor, context = context, stopping = stopping_]() {
+      while (!*stopping && context->is_valid()) {
+        try {
+          executor->spin_once(std::chrono::milliseconds(100));
+        } catch (const std::exception & e) {
+          RCLCPP_ERROR(rclcpp::get_logger("iris_ros2"), "while serving a context: %s", e.what());
+        }
+      }
+    });
+}
+
+int64_t ContextEntity::add_group()
+{
+  std::lock_guard<std::mutex> lock(queue_mutex_);
+  groups_.emplace_back();
+  return static_cast<int64_t>(groups_.size());
+}
+
+void ContextEntity::join_group(int64_t group, int64_t source)
+{
+  std::lock_guard<std::mutex> lock(queue_mutex_);
+  if (group < 1 || group > static_cast<int64_t>(groups_.size())) {
+    throw std::runtime_error("invalid group " + std::to_string(group));
+  }
+  group_of_[source] = group;
+}
+
+void ContextEntity::release_groups()
+{
+  std::lock_guard<std::mutex> lock(queue_mutex_);
+  for (auto & group : groups_) {
+    if (group.taken && group.by == std::this_thread::get_id()) {
+      group.taken = false;
+      ++changes_;
+      changed_.notify_all();
+    }
+  }
+}
+
+void ContextEntity::set_text(std::string text)
+{
+  std::lock_guard<std::mutex> lock(queue_mutex_);
+  texts_[std::this_thread::get_id()] = text;
+  last_text_ = std::move(text);
+}
+
+std::string ContextEntity::text()
+{
+  std::lock_guard<std::mutex> lock(queue_mutex_);
+  auto own = texts_.find(std::this_thread::get_id());
+  return own != texts_.end() ? own->second : last_text_;
 }
 
 uint64_t ContextEntity::dropped()
@@ -214,11 +327,27 @@ bool ContextEntity::pop(Event & out)
   while (true) {
     {
       std::lock_guard<std::mutex> lock(queue_mutex_);
-      if (queue_.empty()) {
+      // The first event that no other thread's group holds back.
+      const auto me = std::this_thread::get_id();
+      auto next = std::find_if(
+        queue_.begin(), queue_.end(), [&](const Event & event) {
+          auto found = group_of_.find(event.source);
+          if (found == group_of_.end()) {
+            return true;
+          }
+          Group & group = groups_[found->second - 1];
+          if (group.taken && group.by != me) {
+            return false;
+          }
+          group.taken = true;
+          group.by = me;
+          return true;
+        });
+      if (next == queue_.end()) {
         return false;
       }
-      out = std::move(queue_.front());
-      queue_.pop_front();
+      out = std::move(*next);
+      queue_.erase(next);
     }
     // Resolved outside the queue lock: `take` locks the source's own inbox,
     // which its callback holds while queueing.
@@ -243,7 +372,7 @@ int64_t ContextEntity::keep_scoped(MessagePtr message, int64_t scope)
 {
   int64_t handle = register_message(std::move(message), this->handle);
   std::lock_guard<std::mutex> lock(queue_mutex_);
-  scoped_.emplace_back(scope, handle);
+  scoped_.push_back(Scoped{scope, handle, std::this_thread::get_id()});
   return handle;
 }
 
@@ -252,11 +381,12 @@ void ContextEntity::release_scope(int64_t scope)
   std::vector<int64_t> doomed;
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
+    const auto me = std::this_thread::get_id();
     auto keep = std::stable_partition(
       scoped_.begin(), scoped_.end(),
-      [scope](const std::pair<int64_t, int64_t> & s) {return scope != 0 && s.first != scope;});
+      [scope, me](const Scoped & s) {return scope != 0 ? s.scope != scope : s.thread != me;});
     for (auto it = keep; it != scoped_.end(); ++it) {
-      doomed.push_back(it->second);
+      doomed.push_back(it->handle);
     }
     scoped_.erase(keep, scoped_.end());
   }
@@ -268,6 +398,15 @@ void ContextEntity::release_scope(int64_t scope)
 ContextEntity::~ContextEntity()
 {
   try {
+    if (background_.joinable()) {
+      *stopping_ = true;
+      executor->cancel();
+      if (background_.get_id() == std::this_thread::get_id()) {
+        background_.detach();
+      } else {
+        background_.join();
+      }
+    }
     executor.reset();
     if (context && context->is_valid()) {
       context->shutdown("iris_ros2: context destroyed");
@@ -392,6 +531,22 @@ bool spin_until(ContextEntity & ctx, int64_t timeout_ms, const std::function<boo
     return true;
   }
   const auto deadline = Clock::now() + std::chrono::milliseconds(std::max<int64_t>(timeout_ms, 0));
+  while (ctx.in_background()) {
+    const uint64_t seen = ctx.changes();
+    if (ready()) {
+      return true;
+    }
+    if (!ctx.context->is_valid()) {
+      throw std::runtime_error("the ROS 2 context has been shut down");
+    }
+    const auto now = Clock::now();
+    if (timeout_ms >= 0 && now >= deadline) {
+      return false;
+    }
+    // Not all that is waited for is an event: a service that appears is not.
+    const auto look = now + std::chrono::milliseconds(10);
+    ctx.wait_for_change(seen, timeout_ms >= 0 ? std::min(look, deadline) : look);
+  }
   std::unique_lock<std::timed_mutex> lock(ctx.spin_mutex, std::defer_lock);
   if (timeout_ms < 0) {
     lock.lock();
@@ -424,6 +579,9 @@ bool spin_until(ContextEntity & ctx, int64_t timeout_ms, const std::function<boo
 
 void spin_ready(ContextEntity & ctx)
 {
+  if (ctx.in_background()) {
+    return;
+  }
   std::unique_lock<std::timed_mutex> lock(ctx.spin_mutex, std::try_to_lock);
   if (lock.owns_lock() && ctx.context->is_valid()) {
     ctx.executor->spin_some(std::chrono::nanoseconds(0));
@@ -504,8 +662,54 @@ private:
   std::deque<MessagePtr> inbox_;
 };
 
+// Tells the program about an event of a publisher's or a subscription's QoS.
+template<class T>
+void push_qos_event(const std::weak_ptr<T> & source, int64_t what, int64_t count, std::string text = "")
+{
+  if (auto entity = source.lock()) {
+    Event event;
+    event.kind = EVENT_QOS;
+    event.source = entity->handle;
+    event.node = entity->node->handle;
+    event.id = what;
+    event.aux = count;
+    event.text = std::move(text);
+    entity->node->ctx->push(std::move(event));
+  }
+}
+
+std::string policy_name(rmw_qos_policy_kind_t kind)
+{
+  switch (kind) {
+    case RMW_QOS_POLICY_DURABILITY: return "durability";
+    case RMW_QOS_POLICY_DEADLINE: return "deadline";
+    case RMW_QOS_POLICY_LIVELINESS: return "liveliness";
+    case RMW_QOS_POLICY_RELIABILITY: return "reliability";
+    case RMW_QOS_POLICY_HISTORY: return "history";
+    case RMW_QOS_POLICY_LIFESPAN: return "lifespan";
+    default: return "unknown";
+  }
+}
+
+// Runs `make` with as many of the QoS events as the middleware knows:
+// 2 all of them, 1 without lost messages, 0 none.
+template<class F>
+auto with_known_events(bool wanted, F && make)
+{
+  for (int events = wanted ? 2 : 0; ; --events) {
+    try {
+      return make(events);
+    } catch (const rclcpp::UnsupportedEventTypeException &) {
+      if (events == 0) {
+        throw;
+      }
+    }
+  }
+}
+
 int64_t create_publisher(
-  int64_t node_handle, const char * topic, const char * type, const rclcpp::QoS & qos)
+  int64_t node_handle, const char * topic, const char * type, const rclcpp::QoS & qos,
+  bool events = false)
 {
   auto node = node_of(node_handle);
   auto entity = std::make_shared<PublisherEntity>();
@@ -514,13 +718,33 @@ int64_t create_publisher(
   entity->topic = str(topic);
   return create_under(node, entity, [&](PublisherEntity & e) {
              e.serializer = std::make_shared<rclcpp::SerializationBase>(e.type->cpp);
-             e.publisher = rclcpp::create_generic_publisher(
-               node->topics(), e.topic, e.type->name, qos);
+             std::weak_ptr<PublisherEntity> weak = entity;
+             e.publisher = with_known_events(events, [&](int known) {
+               rclcpp::PublisherOptions options;
+               if (known > 0) {
+                 options.event_callbacks.deadline_callback =
+                 [weak](rclcpp::QOSDeadlineOfferedInfo & info) {
+                   push_qos_event(weak, QOS_DEADLINE_MISSED, info.total_count);
+                 };
+                 options.event_callbacks.liveliness_callback =
+                 [weak](rclcpp::QOSLivelinessLostInfo & info) {
+                   push_qos_event(weak, QOS_LIVELINESS_LOST, info.total_count);
+                 };
+                 options.event_callbacks.incompatible_qos_callback =
+                 [weak](rclcpp::QOSOfferedIncompatibleQoSInfo & info) {
+                   push_qos_event(
+                     weak, QOS_INCOMPATIBLE, info.total_count, policy_name(info.last_policy_kind));
+                 };
+               }
+               return rclcpp::create_generic_publisher(
+                 node->topics(), e.topic, e.type->name, qos, options);
+             });
            });
 }
 
 int64_t create_subscription(
-  int64_t node_handle, const char * topic, const char * type, const rclcpp::QoS & qos)
+  int64_t node_handle, const char * topic, const char * type, const rclcpp::QoS & qos,
+  bool events = false)
 {
   auto node = node_of(node_handle);
   auto entity = std::make_shared<SubscriptionEntity>();
@@ -558,8 +782,33 @@ int64_t create_subscription(
                    };
                  sub->node->ctx->push(std::move(event));
                };
-             e.subscription = rclcpp::create_generic_subscription(
-               node->topics(), e.topic, e.type->name, qos, callback);
+             e.subscription = with_known_events(events, [&](int known) {
+               rclcpp::SubscriptionOptions options;
+               if (known > 0) {
+                 options.event_callbacks.deadline_callback =
+                 [weak](rclcpp::QOSDeadlineRequestedInfo & info) {
+                   push_qos_event(weak, QOS_DEADLINE_MISSED, info.total_count);
+                 };
+                 options.event_callbacks.liveliness_callback =
+                 [weak](rclcpp::QOSLivelinessChangedInfo & info) {
+                   push_qos_event(weak, QOS_LIVELINESS_CHANGED, info.alive_count);
+                 };
+                 options.event_callbacks.incompatible_qos_callback =
+                 [weak](rclcpp::QOSRequestedIncompatibleQoSInfo & info) {
+                   push_qos_event(
+                     weak, QOS_INCOMPATIBLE, info.total_count, policy_name(info.last_policy_kind));
+                 };
+               }
+               if (known > 1) {
+                 options.event_callbacks.message_lost_callback =
+                 [weak](rclcpp::QOSMessageLostInfo & info) {
+                   push_qos_event(
+                     weak, QOS_MESSAGE_LOST, static_cast<int64_t>(info.total_count));
+                 };
+               }
+               return rclcpp::create_generic_subscription(
+                 node->topics(), e.topic, e.type->name, qos, callback, options);
+             });
            });
 }
 
@@ -1315,6 +1564,7 @@ IRIS_ROS2_API int64_t iris_ros2_spin_once(int64_t ctx_handle, int64_t timeout_ms
   return guarded([&]() -> int64_t {
              auto ctx = context_of(ctx_handle);
              ctx->release_scope(0);
+             ctx->release_groups();
              Event event;
              bool got = false;
              spin_until(*ctx, timeout_ms, [&]() {
@@ -1324,7 +1574,7 @@ IRIS_ROS2_API int64_t iris_ros2_spin_once(int64_t ctx_handle, int64_t timeout_ms
                return got;
              });
              if (!got) {
-               ctx->current = Event();
+               ctx->set_text("");
                if (cell) {
                  std::fill(cell_i64(cell), cell_i64(cell) + 6, 0);
                }
@@ -1343,10 +1593,45 @@ IRIS_ROS2_API int64_t iris_ros2_spin_once(int64_t ctx_handle, int64_t timeout_ms
                out[4] = event.aux;
                out[5] = event.node;
              }
-             event.payload.reset();
-             event.message = message;
-             ctx->current = std::move(event);
-             return ctx->current.kind;
+             ctx->set_text(std::move(event.text));
+             return event.kind;
+           });
+}
+
+// Serves the context from a thread of the bridge from now on.
+IRIS_ROS2_API int64_t iris_ros2_context_serve(int64_t ctx_handle)
+{
+  return guarded([&]() -> int64_t {
+             context_of(ctx_handle)->serve_in_background();
+             return 0;
+           });
+}
+
+IRIS_ROS2_API int64_t iris_ros2_group_create(int64_t ctx_handle)
+{
+  return guarded<int64_t>(0, [&]() -> int64_t {return context_of(ctx_handle)->add_group();});
+}
+
+// `source`: a subscription, timer, service, client, action or node.
+IRIS_ROS2_API int64_t iris_ros2_group_add(int64_t ctx_handle, int64_t group, int64_t source)
+{
+  return guarded([&]() -> int64_t {
+             if (!registry().find(source)) {
+               throw std::runtime_error("invalid handle " + std::to_string(source));
+             }
+             context_of(ctx_handle)->join_group(group, source);
+             return 0;
+           });
+}
+
+// The thread is done with the event it was given last.
+IRIS_ROS2_API int64_t iris_ros2_event_done(int64_t ctx_handle)
+{
+  return guarded([&]() -> int64_t {
+             auto ctx = context_of(ctx_handle);
+             ctx->release_scope(0);
+             ctx->release_groups();
+             return 0;
            });
 }
 
@@ -1357,7 +1642,7 @@ IRIS_ROS2_API int64_t iris_ros2_spin_some(int64_t ctx_handle, int64_t max_ms)
   return guarded([&]() -> int64_t {
              auto ctx = context_of(ctx_handle);
              std::unique_lock<std::timed_mutex> lock(ctx->spin_mutex, std::try_to_lock);
-             if (lock.owns_lock()) {
+             if (lock.owns_lock() && !ctx->in_background()) {
                ctx->executor->spin_some(std::chrono::milliseconds(std::max<int64_t>(max_ms, 0)));
              }
              return static_cast<int64_t>(ctx->pending());
@@ -1378,7 +1663,7 @@ IRIS_ROS2_API int64_t iris_ros2_dropped_events(int64_t ctx_handle)
 // label.
 IRIS_ROS2_API int64_t iris_ros2_event_text(int64_t ctx_handle)
 {
-  return guarded([&]() -> int64_t {return set_result(context_of(ctx_handle)->current.text);});
+  return guarded([&]() -> int64_t {return set_result(context_of(ctx_handle)->text());});
 }
 
 // ===========================================================================
@@ -1645,6 +1930,21 @@ IRIS_ROS2_API int64_t iris_ros2_publisher_create(
            });
 }
 
+// `qos`: see parse_qos. The publisher gives EVENT_QOS.
+IRIS_ROS2_API int64_t iris_ros2_publisher_create_timed(
+  int64_t node, const char * topic, const char * type, const char * qos)
+{
+  return guarded<int64_t>(0, [&]() -> int64_t {
+             return create_publisher(node, topic, type, parse_qos(qos), true);
+           });
+}
+
+// Shows that the publisher is alive, as a published message does.
+IRIS_ROS2_API int64_t iris_ros2_publisher_assert_liveliness(int64_t pub)
+{
+  return guarded([&]() -> int64_t {return publisher_of(pub)->publisher->assert_liveliness() ? 1 : 0;});
+}
+
 IRIS_ROS2_API int64_t iris_ros2_publisher_destroy(int64_t pub)
 {
   return guarded([&]() -> int64_t {
@@ -1691,6 +1991,15 @@ IRIS_ROS2_API int64_t iris_ros2_subscription_create(
 {
   return guarded<int64_t>(0, [&]() -> int64_t {
              return create_subscription(node, topic, type, make_qos(history, depth, reliability, durability));
+           });
+}
+
+// `qos`: see parse_qos. The subscription gives EVENT_QOS.
+IRIS_ROS2_API int64_t iris_ros2_subscription_create_timed(
+  int64_t node, const char * topic, const char * type, const char * qos)
+{
+  return guarded<int64_t>(0, [&]() -> int64_t {
+             return create_subscription(node, topic, type, parse_qos(qos), true);
            });
 }
 
@@ -2380,6 +2689,38 @@ IRIS_ROS2_API int64_t iris_ros2_tf_can_transform(
              std::string why;
              bool ok = e->core->canTransform(
                str(target), str(source), tf2::TimePoint(std::chrono::nanoseconds(time_ns)), &why);
+             if (!ok) {
+               record_error(why);
+             }
+             return ok ? 1 : 0;
+           });
+}
+
+// Waits up to `timeout_ms` (negative: as long as it takes) for a transform.
+IRIS_ROS2_API int64_t iris_ros2_tf_wait(
+  int64_t buf, const char * target, const char * source, int64_t time_ns, int64_t timeout_ms)
+{
+  return guarded([&]() -> int64_t {
+             auto e = registry().get<TfBufferEntity>(buf, "tf buffer");
+             const tf2::TimePoint time{std::chrono::nanoseconds(time_ns)};
+             std::string why;
+             auto ready = [&]() {
+                 why.clear();
+                 return e->core->canTransform(str(target), str(source), time, &why);
+               };
+             bool ok;
+             if (e->node) {
+               ok = spin_until(*e->node->ctx, timeout_ms, ready);
+             } else {
+               // A local buffer: another thread of the program fills it.
+               const auto end = std::chrono::steady_clock::now() +
+               std::chrono::milliseconds(std::max<int64_t>(timeout_ms, 0));
+               while (!(ok = ready()) &&
+               (timeout_ms < 0 || std::chrono::steady_clock::now() < end))
+               {
+                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
+               }
+             }
              if (!ok) {
                record_error(why);
              }

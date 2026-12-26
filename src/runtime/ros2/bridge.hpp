@@ -269,6 +269,17 @@ enum EventKind : int64_t
   EVENT_RESULT = 11,          // source: action client, id: goal token, aux: status, message: result
   EVENT_CANCEL_RESPONSE = 12, // source: action client, id: goal token, aux: return code
   EVENT_GOAL_STATUS = 13,     // source: action client, id: goal token, aux: status
+  EVENT_QOS = 14,             // source: publisher or subscription, id: QosEvent, aux: how often so far
+};
+
+// What an EVENT_QOS is about.
+enum QosEvent : int64_t
+{
+  QOS_DEADLINE_MISSED = 1,    // nothing was published or received within the deadline
+  QOS_LIVELINESS_LOST = 2,    // publisher: it did not show in time that it is alive
+  QOS_LIVELINESS_CHANGED = 3, // subscription, aux: how many publishers are alive now
+  QOS_INCOMPATIBLE = 4,       // text: the policy that does not match the other side's
+  QOS_MESSAGE_LOST = 5,       // subscription
 };
 
 struct Event

@@ -11,9 +11,11 @@ copies the library to the repository root, where `std.ros2` loads it.
 
 Environment overrides:
     ROS2_DIR      ROS 2 install root (default: the sourced one, else
-                  C:\\dev\\ros2_humble\\ros2-windows or /opt/ros/humble)
-    ROS2_PYTHON   directory of the Python the SDK was built against (Windows
-                  Humble: Python 3.8, default C:\\Python38)
+                  C:\\dev\\ros2_humble\\ros2-windows, then
+                  %LOCALAPPDATA%\\Programs\\ROS2-Humble\\ros2-windows, or
+                  /opt/ros/humble)
+    ROS2_PYTHON   directory of the Python the SDK was built against (default
+                  on Windows: the one in the SDK, else C:\\Python38)
     CMAKE_GENERATOR  CMake generator (Windows default: Visual Studio 17 2022)
 """
 
@@ -33,8 +35,24 @@ CONFIG = "RelWithDebInfo"
 def ros2_dir() -> Path:
     if os.environ.get("ROS2_DIR"):
         return Path(os.environ["ROS2_DIR"])
-    default = r"C:\dev\ros2_humble\ros2-windows" if os.name == "nt" else "/opt/ros/humble"
-    return Path(default)
+    if sourced():
+        return Path(os.environ["AMENT_PREFIX_PATH"].split(os.pathsep)[0])
+    if os.name != "nt":
+        return Path("/opt/ros/humble")
+    usual = [
+        Path(r"C:\dev\ros2_humble\ros2-windows"),
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "ROS2-Humble" / "ros2-windows",
+    ]
+    return next((path for path in usual if path.exists()), usual[0])
+
+
+def ros2_python() -> Path:
+    """The directory of the Python that the Windows SDK's CMake config calls."""
+    if os.environ.get("ROS2_PYTHON"):
+        return Path(os.environ["ROS2_PYTHON"])
+    # The releases since 2026 bring their own.
+    own = ros2_dir() / ".pixi" / "envs" / "default"
+    return own if (own / "python.exe").exists() else Path(r"C:\Python38")
 
 
 def sourced() -> bool:
@@ -47,13 +65,16 @@ def in_ros_env(command: str) -> list:
         # A batch file, because `cmd /c` cannot parse the quoting Python
         # generates for a compound command line.
         lines = ["@echo off"]
+        packages = ros2_dir() / "Lib" / "site-packages"
+        if packages.exists():
+            # An environment can be sourced without its Python packages.
+            lines.append(f'set "PYTHONPATH={packages};%PYTHONPATH%"')
         if not sourced():
             setup = ros2_dir() / "local_setup.bat"
             if not setup.exists():
                 sys.exit(f"ROS 2 not found: {setup} does not exist (set ROS2_DIR)")
-            python = Path(os.environ.get("ROS2_PYTHON", r"C:\Python38"))
+            python = ros2_python()
             if python.exists():
-                # The Humble SDK's CMake config calls the Python it was built with.
                 lines.append(f'set "PATH={python};{python / "Scripts"};%PATH%"')
             lines.append(f'call "{setup}"')
         lines += [command, "exit /b %errorlevel%"]
@@ -89,6 +110,10 @@ def main() -> None:
     configure = f'cmake -S "{SOURCE}" -B "{BUILD}"'
     if os.name == "nt":
         configure += f' -G "{generator or "Visual Studio 17 2022"}" -A x64'
+        python = ros2_python() / "python.exe"
+        if python.exists():
+            # Without this CMake takes the newest Python in the registry.
+            configure += f' -DPython3_EXECUTABLE="{python}"'
     else:
         if generator:
             configure += f' -G "{generator}"'

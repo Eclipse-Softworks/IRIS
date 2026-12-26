@@ -496,6 +496,228 @@ def spin_zero_contract() -> i64 {
 def main() -> i64 { spin_zero_contract() }
 "#;
 
+// A context served by a thread of the bridge, events for several threads and
+// groups; QoS times and their events; simulated time and waiting for a
+// transform.
+const SERVED: &str = r#"
+bring std.ros2
+bring std.time
+
+/// Takes events for `ms` milliseconds as a handler would that needs `work_ms`
+/// for each. `inside` is how many handlers are at work, `most` the most so far.
+def handle_events(ctx: &ROS2Context, ms: i64, work_ms: i64, inside: atomic<i64>, most: atomic<i64>, handled: atomic<i64>) -> unit {
+    val start = now_ms()
+    while now_ms() - start < ms {
+        val ev = spin_once(ctx, 20)
+        if ev.kind == EVENT_MESSAGE {
+            val n = atomic_add(inside, 1)
+            if n > atomic_load(most) { atomic_store(most, n) }
+            // The message is still this thread's after the work.
+            val before = msg_i64(ev.message, "data")
+            sleep_ms(work_ms);
+            assert(msg_i64(ev.message, "data") == before)
+            atomic_add(inside, -1)
+            atomic_add(handled, 1)
+        }
+    }
+    event_done(ctx);
+}
+
+def matched(publisher: &ROS2Publisher, ctx: &ROS2Context) -> bool {
+    var tries = 0
+    while publisher_matches(publisher) < 1 && tries < 300 {
+        spin_some(ctx, 10);
+        sleep_ms(10);
+        tries = tries + 1
+    }
+    publisher_matches(publisher) > 0
+}
+
+/// Three threads handle twelve messages; how many at once?
+def at_once(ctx: &ROS2Context, publisher: &ROS2Publisher) -> i64 {
+    val inside: atomic<i64> = atomic(0)
+    val most: atomic<i64> = atomic(0)
+    val handled: atomic<i64> = atomic(0)
+    for i in 0..12 { assert(publish_int64(publisher, i)) }
+    par for t in 0..3 { handle_events(ctx, 900, 30, inside, most, handled) }
+    assert(atomic_load(handled) == 12, f"{atomic_load(handled)} of 12 messages were handled")
+    atomic_load(most)
+}
+
+def threads_contract() -> i64 {
+    val ctx = context_create()
+    assert(ctx.handle != 0)
+    val node = node_create(ctx, "iris_live_threads", "")
+    val timer = wall_timer_create(node, 20)
+    // Served by the program: a long calculation keeps the timer waiting.
+    sleep_ms(300);
+    assert(spin_some(ctx, 0) <= 2)
+    // Served by a thread of the bridge: the timer goes on.
+    assert(context_serve(ctx))
+    assert(context_serve(ctx))
+    sleep_ms(400);
+    val ticks = spin_some(ctx, 0)
+    assert(ticks >= 10, f"{ticks} ticks of 20 ms in 400 ms")
+    assert(timer_destroy(timer))
+    while spin_once(ctx, 0).kind != EVENT_NONE {}
+
+    val numbers = publisher_create_qos(node, "/iris_live/threads", "std_msgs/msg/Int64", qos_keep_last(20))
+    val sub = subscription_create_qos(node, "/iris_live/threads", "std_msgs/msg/Int64", qos_keep_last(20))
+    assert(matched(numbers, ctx))
+    val free = at_once(ctx, numbers)
+    assert(free >= 2, f"without a group, {free} handler(s) at once")
+    val group = group_create(ctx)
+    assert(group_add(group, sub.handle))
+    val grouped = at_once(ctx, numbers)
+    assert(grouped == 1, f"in a group, {grouped} handlers at once")
+    assert(context_destroy(ctx))
+    0
+}
+
+/// The next event of kind `id` about the QoS of `source`, within three seconds.
+def qos_event(ctx: &ROS2Context, source: i64, id: i64) -> ROS2Event {
+    val start = now_ms()
+    while now_ms() - start < 3000 {
+        val ev = spin_once(ctx, 100)
+        if ev.kind == EVENT_QOS && ev.source == source && ev.id == id { return ev }
+    }
+    panic("no event about QoS came")
+    spin_once(ctx, 0)
+}
+
+def qos_contract() -> i64 {
+    val ctx = context_create()
+    val node = node_create(ctx, "iris_live_qos", "")
+
+    // A deadline: a subscription hears that nothing came in time.
+    val quick = qos_with_deadline(qos_default(), 100)
+    val beat = publisher_create_qos(node, "/iris_live/beat", "std_msgs/msg/Int64", quick)
+    val heard = subscription_create_qos(node, "/iris_live/beat", "std_msgs/msg/Int64", quick)
+    assert(beat.handle != 0 && heard.handle != 0, ros2_error())
+    assert(matched(beat, ctx))
+    assert(publish_int64(beat, 1))
+    assert(qos_event(ctx, heard.handle, QOS_DEADLINE_MISSED).aux >= 1)
+    assert(qos_event(ctx, beat.handle, QOS_DEADLINE_MISSED).aux >= 1)
+    assert(publisher_destroy(beat) && subscription_destroy(heard))
+
+    // Liveliness: the publisher shows that it is alive, and then stops.
+    val alive = qos_with_liveliness(qos_default(), LIVELINESS_BY_TOPIC, 200)
+    val robot = publisher_create_qos(node, "/iris_live/robot", "std_msgs/msg/Int64", alive)
+    val watch = subscription_create_qos(node, "/iris_live/robot", "std_msgs/msg/Int64", alive)
+    assert(robot.handle != 0 && watch.handle != 0, ros2_error())
+    assert(matched(robot, ctx))
+    assert(publisher_assert_liveliness(robot))
+    assert(qos_event(ctx, watch.handle, QOS_LIVELINESS_CHANGED).aux == 1)
+    assert(qos_event(ctx, robot.handle, QOS_LIVELINESS_LOST).aux >= 1)
+    assert(qos_event(ctx, watch.handle, QOS_LIVELINESS_CHANGED).aux == 0)
+    assert(publisher_destroy(robot) && subscription_destroy(watch))
+
+    // Policies that do not match: both sides are told which.
+    val loose = QoSProfile { history: 1, depth: 5, reliability: 2, durability: 2, events: true }
+    val strict = QoSProfile { history: 1, depth: 5, reliability: 1, durability: 2, events: true }
+    assert(len(qos_conflict(loose, strict)) > 0)
+    val offers = publisher_create_qos(node, "/iris_live/mismatch", "std_msgs/msg/Int64", loose)
+    val wants = subscription_create_qos(node, "/iris_live/mismatch", "std_msgs/msg/Int64", strict)
+    qos_event(ctx, wants.handle, QOS_INCOMPATIBLE);
+    assert(event_text(ctx) == "reliability", event_text(ctx))
+    assert(publisher_destroy(offers) && subscription_destroy(wants))
+
+    // A lifespan: a message kept for those that come later goes out of date.
+    for keep_ms in list(100, 60000) {
+        val topic = f"/iris_live/kept_{keep_ms}"
+        val kept = publisher_create_qos(node, topic, "std_msgs/msg/Int64", qos_with_lifespan(qos_latched(1), keep_ms))
+        assert(publish_int64(kept, 7))
+        sleep_ms(400);
+        val late = subscription_create_qos(node, topic, "std_msgs/msg/Int64", qos_latched(1))
+        assert(wait_for_message(late, 700) == (keep_ms > 1000), topic)
+        assert(publisher_destroy(kept) && subscription_destroy(late))
+    }
+    val wrong = QoSProfile { history: 1, depth: 1, reliability: 1, durability: 2, liveliness: 2 }
+    assert(publisher_create_qos(node, "/iris_live/wrong", "std_msgs/msg/Int64", wrong).handle == 0)
+    assert(contains(ros2_error(), "liveliness"), ros2_error())
+    assert(context_destroy(ctx))
+    0
+}
+
+def time_and_frames_contract() -> i64 {
+    val ctx = context_create()
+    val world = node_create(ctx, "iris_live_world", "")
+    // The robot's clock is the one that is published on /clock.
+    val robot = node_create_with(ctx, "iris_live_sim", "", "--ros-args -p use_sim_time:=true", 0)
+    assert(node_uses_sim_time(robot) && !node_uses_sim_time(world))
+    val clock = publisher_create_qos(world, "/clock", "rosgraph_msgs/msg/Clock", qos_best_effort(1))
+    assert(matched(clock, ctx))
+    val timer = timer_create(robot, 1000)
+    var fired = 0
+    for second in 100..104 {
+        val now = msg_set_stamp(msg_new("rosgraph_msgs/msg/Clock"), "clock", second * 1000000000)
+        // Published until the robot's clock is there.
+        var tries = 0
+        while node_now_ns(robot) != second * 1000000000 && tries < 200 {
+            assert(publish_msg(clock, now))
+            if is_timer(spin_once(ctx, 10), timer) { fired = fired + 1 }
+            tries = tries + 1
+        }
+        assert(node_now_ns(robot) == second * 1000000000, f"the clock says {node_now_ns(robot)}")
+        val until = now_ms() + 100
+        while now_ms() < until { if is_timer(spin_once(ctx, 10), timer) { fired = fired + 1 } }
+        msg_free(now);
+        // The clock began at 0, so its first time is a jump.
+        if second == 100 { fired = 0 }
+    }
+    // Three seconds went by for the robot, and hardly one for the world.
+    assert(fired == 3, f"a timer of one second fired {fired} times in three")
+
+    // A transform that is not known yet: tf_wait waits for it.
+    val buffer = tf_buffer_create(world)
+    assert(is_none(tf_wait(buffer, "map", "arm", 50)))
+    assert(len(ros2_error()) > 0)
+    val local = tf_buffer_local()
+    assert(is_none(tf_wait(local, "map", "arm", 20)))
+    val arm = Transform { translation: make_vector3(1.0, 2.0, 3.0), rotation: Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+    val (theirs, pose) = (local.clone(), arm.clone())
+    spawn {
+        sleep_ms(150);
+        tf_set(theirs, "map", "arm", 5, pose);
+    }
+    val found = tf_wait(local, "map", "arm", 5000)
+    assert(is_some(found) && unwrap(found).translation.y == 2.0)
+    assert(is_some(tf_wait_at(local, "map", "arm", 5, 1000)))
+    assert(context_serve(ctx))
+    val sends = tf_static_broadcaster_create(world)
+    spawn {
+        sleep_ms(150);
+        tf_send(sends, "map", "base", arm);
+    }
+    val seen = tf_wait(buffer, "map", "base", 5000)
+    assert(is_some(seen) && unwrap(seen).translation.z == 3.0, ros2_error())
+    assert(context_destroy(ctx))
+    0
+}
+"#;
+
+fn run_served(name: &str, function: &str) {
+    if ros2_ready(&format!("ros2_live_{name}")) {
+        let source = format!("{SERVED}\ndef main() -> i64 {{ {function}() }}\n");
+        run_backends(&source, name, function);
+    }
+}
+
+#[test]
+fn ros2_live_several_threads_and_groups() {
+    run_served("threads", "threads_contract");
+}
+
+#[test]
+fn ros2_live_deadline_liveliness_and_lifespan() {
+    run_served("qos", "qos_contract");
+}
+
+#[test]
+fn ros2_live_simulated_time_and_waiting_for_a_transform() {
+    run_served("time_and_frames", "time_and_frames_contract");
+}
+
 #[test]
 fn ros2_live_topics_any_type_json_and_timers() {
     if ros2_ready("ros2_live_topics") {

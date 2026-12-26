@@ -1342,14 +1342,18 @@ intervals.
 ROS 2 on rclcpp, rclcpp_action, rclcpp_lifecycle and tf2_ros, through the
 IRIS ROS 2 bridge (build it with `python build_ros2_bridge.py`; run in a
 sourced ROS 2 environment). Verified on Humble, on Windows with Cyclone DDS and
-on Linux with Fast DDS; macOS is not built, no robot hardware has been driven, and
-each context has one single-threaded executor.
+on Linux with Fast DDS (what is new since 2026-12-27 on Windows only); macOS is not
+built, and no robot hardware has been driven.
 Build, model and limits: [ros2-build.md](ros2-build.md).
 
 Callbacks become events: `spin_once(ctx, timeout_ms)` runs the context's
 executor and returns a `ROS2Event` (`kind`, `source`, `message`, `id`, `aux`).
 Messages are handles to real ROS 2 messages of any installed type, read and
-written by field path.
+written by field path. `context_serve` takes in what arrives while the program is
+busy, and lets several threads ask for events; `group_create` and `group_add` keep
+the events of some sources to one thread at a time. `qos_with_deadline`,
+`qos_with_lifespan` and `qos_with_liveliness` set times, and an `EVENT_QOS` tells
+when one is missed. `tf_wait` waits for a transform.
 
 ```iris
 bring std.ros2

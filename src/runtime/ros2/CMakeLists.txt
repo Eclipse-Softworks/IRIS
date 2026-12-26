@@ -31,6 +31,30 @@ find_package(action_msgs REQUIRED)
 find_package(lifecycle_msgs REQUIRED)
 find_package(rcl_interfaces REQUIRED)
 
+# The Windows releases since 2026 name folders of the machine they were built on
+# (C:/pixi_ws/.pixi/...) in their targets. What is there is in the install's
+# own .pixi folder; an include folder that is nowhere is left out.
+if(WIN32)
+  get_filename_component(ros2_root "${rclcpp_DIR}/../../.." ABSOLUTE)
+  get_property(ros2_targets DIRECTORY PROPERTY IMPORTED_TARGETS)
+  foreach(target IN LISTS ros2_targets)
+    foreach(property INTERFACE_INCLUDE_DIRECTORIES INTERFACE_LINK_LIBRARIES)
+      get_target_property(entries ${target} ${property})
+      if(NOT entries MATCHES "pixi_ws")
+        continue()
+      endif()
+      set(kept "")
+      foreach(entry IN LISTS entries)
+        string(REGEX REPLACE "^[A-Za-z]:[/\\\\]pixi_ws[/\\\\]" "${ros2_root}/" here "${entry}")
+        if(property STREQUAL "INTERFACE_LINK_LIBRARIES" OR here STREQUAL entry OR EXISTS "${here}")
+          list(APPEND kept "${here}")
+        endif()
+      endforeach()
+      set_target_properties(${target} PROPERTIES ${property} "${kept}")
+    endforeach()
+  endforeach()
+endif()
+
 set(BRIDGE_SOURCES
   core.cpp
   json.cpp
