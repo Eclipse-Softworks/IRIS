@@ -26,6 +26,21 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 - **Text follows Unicode 17.** `to_upper`, `to_lower`, `trim` and the functions of `std.string` built on them know every letter and every kind of white space, not only ASCII. `levenshtein_distance` and `hamming_distance` count characters. Padding and truncating still count bytes.
 - **Less to write around:** `"\u{e9}"` escapes, decimal literals up to the largest `u64`, `type Pair[T] = (T, T)`, patterns in `for`, `[]` for an empty list, arrays passed to list functions that only read, a kept `val r = &mut h.n`, variables around a `handle` in its arms, and fixed arrays after an `await`.
 - **More for calls into C and Python:** up to 24 arguments on both backends, and `py_call_json`, which passes and returns JSON. `datetime_format` knows 18 more codes, and `%%` gives one percent sign.
+- **Threads can read the same list or map safely.** `list_slice`, `==` and others could give wrong elements, crash or hang when several passes of a `par for` used them on one list ([#328](known-issues.md)).
+- **Program state changed by one thread while another may use it is refused (E0108);** it crashed. Use an `atomic`, a `mutex` or a channel.
+- **A `par for` may write its own element of a number list:** `out[i] = input[i] * 2.0`.
+- **`db_error()` and `sql_error()`** tell why a database call failed, and so an error from an empty result.
+- **Lists and branches may mix generic records with other types** that share a trait, without a type written.
+- **A closure ending in `println(..)` or another call fits where `|T| -> unit` is wanted.**
+- **Gradients of longer programs:** native code records 33 million steps, 64 times as many as before. `grad_of` gives about 12 correct digits instead of 6.
+- **Threads that still run when `main` ends** get one second on both backends, with jobs that have not started. Native code dropped those.
+- **A brought file no longer sees the program's items (E0100).** It could use the program's functions, constants and types by their bare names, and then failed in every other program. Bring the item's file, or pass the item as an argument ([#226](known-issues.md)).
+- **A name that two brought files export is pointed out (W0006).** It still means the one of the file brought first; `a.area` or `b.area` says which one you want.
+- **`for some(x) in xs`** and other patterns in a `for` stop the program at an element that does not fit, as `val some(x) = ..` does; `some` was taken for a loop label.
+- **A downloaded package can name only folders inside itself** as `path` dependencies.
+- **`iris evolve-serve --min-improved-steps 0`** accepts an upgrade that does as well as the version it replaces, such as a rewrite. `iris evolve --manifest` has the option too.
+- **`std.ais` world models stay stable:** the update keeps their variances positive by construction, not by repair afterwards.
+- **Files that work alone also work when brought:** extension calls such as `4.twice()`, and methods using a built-in whose name the program has too ([#327](known-issues.md)).
 - **A write to a captured copy is pointed out (W0005)** in closures, `spawn` blocks and `par for` ([#323](known-issues.md)).
 - **Writing a record field is 2 to 14 times faster** in native code ([measurements](known-issues.md), #325).
 - **Fixed, and silent before:** lost writes to a fixed array in a record, a closure that saw later writes to a captured array, `==` on changed lists giving the earlier answer, and a negative literal for a `u64`, which is now E0124.

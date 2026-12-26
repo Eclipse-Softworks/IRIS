@@ -1780,7 +1780,11 @@ val rows = sql_query(db, "SELECT * FROM log;")
 sql_close(db);
 ```
 
-**Functions:** `sql_open`, `sql_exec`, `sql_query`, `sql_query_params`, `sql_exec_params`, `sql_close`, `sql_query_xy_params`, `sql_parse_f64_or_zero`, `sql_rows_to_f64_column`, `sql_query_f64_column`, `sql_rows_to_xy`, `sql_query_xy`
+`sql_exec` gives -1 on a failure and `sql_query` no rows. `sql_error()` says why the
+last call of the thread failed, and is empty if it did not, so it tells an empty
+result from a failure.
+
+**Functions:** `sql_open`, `sql_exec`, `sql_query`, `sql_query_params`, `sql_exec_params`, `sql_error`, `sql_close`, `sql_query_xy_params`, `sql_parse_f64_or_zero`, `sql_rows_to_f64_column`, `sql_query_f64_column`, `sql_rows_to_xy`, `sql_query_xy`
 
 ---
 

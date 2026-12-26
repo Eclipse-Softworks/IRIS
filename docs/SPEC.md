@@ -388,6 +388,10 @@ val nums: list<i64> = list()
 push(nums, 42)
 ```
 
+A list and a map are held by reference. A change is seen under every name that
+the value has: `val row = rows[0]; push(row, 1)` changes the list in `rows`.
+`xs.clone()` makes a list of its own.
+
 ### 3.16 Map Type
 
 ```
@@ -400,6 +404,11 @@ A hash map from keys of type `K` to values of type `V`:
 val ages: map<str, i64> = map()
 map_set(ages, "alice", 30)
 ```
+
+A key may be of any type that has `==`. `map_keys`, `map_values` and
+`map_entries` list the entries in a fixed order that does not depend on when
+they were added: keys that are numbers by size, others by their text. Keys whose
+type has a `drop` cannot be listed.
 
 ### 3.17 Function Type
 
@@ -551,8 +560,12 @@ The `pub` keyword makes a declaration visible to importing modules. Without
 
 Using a private declaration of another module is a compile-time error, also
 when the module is named, as in `math.helper()`: E0111 for a type and E0100
-for anything else. In a module, its own declarations take precedence over
-those of the module that brings it.
+for anything else.
+
+A module sees its own declarations, then those of the modules it brings, the
+first brought first, then what these bring. It does not see those of a module
+that brings it, or of one it does not bring (E0100). When two of the modules it
+brings declare a name, the compiler warns where the bare name is used (W0006).
 
 ---
 
@@ -600,10 +613,11 @@ E0202:
 | `+` | `str` and `list<T>` (join) |
 | `*` | `str` with an `i64` (repeat) |
 | `==` `!=` | every type except functions, handles such as channels, tensors, and types that hold one of these |
-| `<` `<=` `>` `>=` | numbers, `bool`, `str`, `grad<T>`, and choices whose variants hold nothing, in the order they are declared |
+| `<` `<=` `>` `>=` | numbers, `bool`, `str`, `grad<T>`, choices whose variants hold nothing, in the order they are declared, and tuples of these, compared from the first element on |
 
 A record or choice can implement more operators with a trait, such as `impl Add
-for V`.
+for V`. `list_sort`, `list_sorted`, `list_min` and `list_max` order by `<`, that of
+an `impl Ord` too, and equal elements keep their order.
 
 ### 5.4 Unary Operations
 
@@ -774,7 +788,13 @@ val double = |x: i64| x * 2
 val add = |a: i64, b: i64| a + b
 ```
 
-Closures capture variables from the enclosing scope by value (lambda-lifted).
+A closure works on copies of the variables around it, so assigning to one of
+them changes only the copy; the compiler warns about it (W0005). Lists, maps and
+`&mut` parameters are references, and a change made through them is seen outside.
+The same goes for the body of a `spawn` and a `par for`.
+
+Where a closure that returns `unit` is wanted, one may end with a call:
+`|x: f64| { println(x) }`.
 
 ### 5.18 Try Expression
 
@@ -1172,6 +1192,9 @@ def main() -> i64 {
 }
 ```
 
+The module name may be left out: `gcd(24, 36)`. If two of the modules brought
+have the name, it is that of the first one, and the compiler warns (W0006).
+
 ### 10.4 Public Exports
 
 Only declarations marked `pub` are visible to importing modules:
@@ -1241,8 +1264,10 @@ par for i in 0..n {
 }
 ```
 
-Iterations execute concurrently. Each iteration must be independent (no shared
-mutable state within the loop body).
+Iterations execute concurrently, so each must be independent. One may write the
+element of a tensor, or of a list of numbers, at its own index, or its own row of
+a list of such lists. Any other change of what the iterations share is a
+compile-time error (E0108).
 
 ### 11.4 Atomics
 
@@ -1251,6 +1276,21 @@ val counter = atomic(0)
 atomic_store(counter, 10)
 val v = atomic_load(counter)
 atomic_add(counter, 1)
+```
+
+A `var` at the top level is program state. It gets its first value before `main`
+and has no lock. State that one thread changes while another may use it is a
+compile-time error (E0108): make it an `atomic`, or keep it in a `mutex`, which
+gives the value to one thread at a time.
+
+```iris
+var log: mutex<list<str>> = mutex_new(list())
+
+def note(line: str) {
+    val lines = mutex_lock(log)
+    push(lines, line)
+    mutex_unlock(log)
+}
 ```
 
 ### 11.5 Select
@@ -1533,6 +1573,9 @@ compiler. They are grouped by category:
 `to_lower`, `trim`, `repeat`, `to_str`, `format`, `split`, `join`, `find`,
 `slice`, `str_index`, `str_replace`, `str_reverse`, `char_at`,
 `str_pad_left`, `str_pad_right`, `str_chars`, `str_bytes`, `str_count`
+
+`to_upper`, `to_lower` and `trim` follow Unicode 17: `to_upper("é")` is `É`, and a
+no-break space is white space. `len` and `slice` count bytes.
 
 ### 17.3 I/O
 
