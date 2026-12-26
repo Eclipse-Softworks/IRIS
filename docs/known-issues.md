@@ -3,77 +3,63 @@
 Defects found by writing new IRIS programs against v1.0.0-rc1 and verifying
 their output. Each entry has a minimal reproduction.
 
-## Current open limitations (2026-11-12)
+## Current open limitations (2026-12-26)
 
 The numbered entries below are a chronological engineering log and mostly mark
-resolved defects. The release-relevant open limits are:
+resolved defects. An entry's own limits stand at its end. They were gone through on
+2026-12-26. Many were lifted, and those say so. The larger ones that remain are listed
+here, the small ones only in their entries. Not every one of those was run again.
 
-- Native security policies now propagate from IRIS (`--sandbox` /
-  `set_security_policy` / `IRIS_SECURITY_POLICY`) into compiled LLVM binaries
-  and the C runtime (`iris_sandbox_set_policy_spec`), mediating C-runtime
-  filesystem, SQLite, ML model loaders, TCP/UDP/HTTP/TLS/async sockets,
-  process/env, Python, and dynamic FFI entry points (with path-traversal,
-  allowlist/blocklist, byte-size, and open-handle checks), while unmediated
-  `extern def` declarations and external native libraries fail closed unless
-  explicitly permitted by `allow_ffi` / `ffi_allowlist`. Arbitrary pre-linked
-  third-party native code outside IRIS runtime/codegen mediation still
-  requires the OS worker sandbox.
-- The Windows LPAC worker sandbox (memory, CPU, process, stdout/stderr limits)
-  runs locally on Windows. Linux (Landlock kernel 5.13+ + seccomp-bpf + rlimits,
-  verified in Linux containers) and macOS (Seatbelt `sandbox-exec` + rlimits +
-  sub-second `mach_timebase_info` CPU sampling, verified in macOS CI) remain
-  OS-specific and fail closed when their kernel mechanism is unavailable.
-  `iris evolve` now defaults to `--validate sandbox` (covering `i64`, `f64`,
-  and `record` ABIs).
-- Multi-file `transaction_commit` (interpreter and C runtime) uses a synced
-  two-phase WAL (`PREPARED` -> `COMMITTING` -> `COMMITTED`) with per-file
-  `.new`/`.bak` staging, automatic rollback on mid-commit failure, and
-  explicit crash recovery (`recover_incomplete_transactions` /
-  `iris_transaction_recover`). Single-file rename replacement remains OS-atomic
-  per mount/volume rather than a single cross-volume kernel syscall.
-- Function and whole-program hot swap retain 8 generations by default and now
-  support configurable limits and durable external generation archiving
-  (`--max-generations` / `IRIS_HOT_SWAP_RETENTION`, `--generation-archive` /
-  `IRIS_HOT_SWAP_ARCHIVE_DIR`). `--audit-head` supports atomic checkpoint writes,
-  keyed HMAC-SHA256 authentication (`iris-evolution-audit-head/2` via
-  `--audit-hmac-key` / `--audit-hmac-key-file` / `IRIS_AUDIT_HMAC_KEY`),
-  secondary mirrors (`--audit-head-mirror`), and fail-closed separate-directory
-  checks (`--require-separate-audit-domain` /
-  `IRIS_AUDIT_REQUIRE_SEPARATE_DOMAIN`); production deployments must still hold
-  checkpoints and keys in an independent trust domain.
-- The v2 whole-program manifest, reviewed JSON/command/scalar gateways, explicit
-  JSON state contract, atomic gateway switch, and artifact store are available
-  as library APIs. The public seven-gate `iris evolve` command promotes scalar,
-  `f64` control and record policies, and whole stateful programs through
-  `--manifest`/`--scenarios` (since 2026-10-18; see #73 for state limits).
-- The DAP debugger supports both trace-based interpreter sessions (source
-  breakpoints, conditions, logpoints, watches, variable inspection, named test
-  entry points, `stepBack`, and `reverseContinue`) and native DWARF sessions
-  (`"native": true`, or `"attach"` with `processId`/`pid`/`target`, relayed to
-  GDB 14+'s DAP mode, `lldb-dap`, or `IRIS_NATIVE_DAP`). Native builds emit
-  DWARF types for scalars, `str`, `record` structs (with field names/offsets),
-  `enum` variants, fixed scalar arrays, `option`, `result`, `tuple`, `list`,
-  and `map` locals/parameters across brought modules. Native reverse stepping
-  (`stepBack`/`reverseContinue`) forwards only when the underlying adapter
-  advertises `supportsStepBack: true` (for example `rr`); adapters without
-  reverse execution (including GDB on Windows) emit `capabilities` with
-  `supportsStepBack: false` and return an explicit error on reverse requests.
-  Lines after a `#define`/`#if` directive are offset by the dropped directive
-  lines. On Windows with LLVM 23 (`clang`/`llvm-config` archives without
-  `lldb-dap`, or `lldb-dap` builds missing Python DLL `0xC0000135` on `PATH`),
-  GDB 14+ (tested with GDB 17.1) is the tested native adapter.
-- Arduino Uno physical validation covers the documented scalar/control-flow
-  profile. AVR cyclic CFGs/fixed arrays are rejected under the current LLVM
-  backend, and Cortex-M/ESP32 physical board validation remains outstanding.
-- ROS 2 runs on rclcpp (topics of any message type, services, actions,
-  parameters, lifecycle nodes, tf2, timers), verified on Windows Humble (Cyclone DDS)
-  and Linux Humble with Fast DDS on 2026-10-20 (#74); macOS remains unbuilt, and
-  the executor is single-threaded per context.
-- Native reverse-mode autodiff (`tape`/`backward`/`grad`) holds at most 524,288
-  operations between `backward` calls and 524,288 `tape(...)` values in use per
-  thread; past either a program stops with E0405 rather than returning a wrong
-  gradient. The interpreter has no such ceiling (#173). #263 says when values are
-  given back.
+**Needs hardware or a system that was not at hand**
+
+- **macOS and Linux:** the last checks there were made before this release candidate's
+  final changes. ROS 2 has never been built on macOS (#74).
+- **Boards:** the Arduino Uno profile (numbers and control flow without loops) was
+  tested on a board. Loops and fixed arrays are refused for it, because of LLVM's AVR
+  back end (#70). Cortex-M and ESP32 images are built and simulated, not run on a board.
+- **GPU:** the code made for `--gpu cuda` is compiled and run on the CPU in tests. No
+  kernel has run on an NVIDIA GPU. TensorRT is the same.
+- **Robots:** a simulated robot has been driven over ROS 2, no real one (#74).
+
+**Deliberate**
+
+- **Program state** has no lock. Two threads that could get in each other's way are
+  refused (#73, #328).
+- **`drop`** is placed when the program is compiled. It does not run for a value left in a
+  channel or a mutex, for one given to a task that never runs, or for program state at
+  the end of the program (#218). Their memory is given back.
+- **Async tasks** are cooperative and stay on their thread (#72).
+- **Regular expressions** have no back-references and no look-around, which keeps their
+  running time in proportion to the text (#249).
+- **Generic functions** are checked for each type they are used with (#211), and a
+  generic record that only a result mentions needs an annotation (#14).
+- **`iris evolve-unrestricted`** leaves out every safety gate, as its name says.
+
+**Tools**
+
+- **The interpreter** is the reference, not the fast way to run a program: see the
+  measurements further down. `iris repl` and `iris profile` use it (#303, #304).
+- **Debugger:** stepping back works in interpreted sessions. In native ones it needs an
+  adapter that can (`rr`), and GDB on Windows cannot. With LLVM 23 on Windows, GDB 14 or
+  later is the adapter that was tested.
+- **`std.meta`** needs the compiler, so a native program reports that it is unavailable.
+- **`iris evolve-serve`:** the set of gateways is fixed when the service starts, and
+  state of some types needs a contract to be carried over (#76, #73).
+- **The first start** of a new program takes longest. Windows checks every new program,
+  about 0.7 s here, and far longer when its online check is slow: 24 s was seen on
+  2026-12-26 (#319).
+
+**Security**
+
+- `--sandbox` and the security policy cover what goes through the IRIS runtime: files,
+  databases, sockets, processes, Python and calls into C. Native code that is linked in
+  from elsewhere needs the operating system's worker sandbox. That is LPAC on Windows,
+  Landlock and seccomp on Linux, and Seatbelt on macOS. Where it is missing, `iris evolve`
+  refuses to run.
+- An audit head and its key protect the log only if they are kept where the program
+  cannot write.
+- `transaction_commit` over several files uses a write-ahead log and recovers after a
+  crash. It is not one atomic step for a reader that looks in between.
 
 These limits are release-candidate scope, not hidden implementation promises.
 
@@ -715,8 +701,10 @@ Previously it produced the struct name `%set__Set__set__Set__T`, which is
 defined nowhere, and surfaced much later as an opaque pass failure.
 
 This mirrors Rust's "type annotations needed" for `let s = HashSet::new();`.
-The difference is that Rust can recover the parameter from *later* use and IRIS
-cannot, so the annotation is required rather than merely usual.
+The difference is that Rust can recover the parameter from *later* use. IRIS does
+so for a list, a channel, an option and other built-in types (`val s = new_list()`
+and then `push(s, 5)`), and where the result is an argument. For a generic record
+the annotation is required. Checked on 2026-12-26.
 
 ---
 
@@ -1462,14 +1450,12 @@ A new `LowerError::Rejected` variant carries it. `Unsupported` was wrong: its
 message promises the construct may arrive later, and a concurrency violation is
 not a missing feature.
 
-**Limit, stated plainly:** the check catches a mutating builtin applied directly
-to a captured name. Mutation reached through a user-defined function is not
-detected — that needs interprocedural analysis. False negatives, never false
-positives.
-
-**Still open:** `list_sort`, `list_concat`, `list_slice`, `map_keys` and
-`map_values` are not yet locked. They are read-mostly and not reachable from the
-rejected pattern, but they are not proven safe either.
+**Both limits lifted.** A change reached through a function, a method or a
+closure is found by the borrow checker (E0108 or E0596). The functions that only
+read did turn out to be unsafe: see #328, fixed on 2026-12-26. Since then a pass
+may also write its own element, `out[i] = input[i] * 2.0`, or its own row of a
+list of number lists, as SPEC §11.3 shows. Of an element that is not a number,
+or of another pass's element, a write is still E0108.
 
 ---
 
@@ -3712,47 +3698,28 @@ run by a per-thread cooperative executor. The boundaries:
 - **Tasks run while their thread waits** -- on `await`, or on a blocking
   `recv`. A program that creates a task and never waits on anything does not
   run it.
-- **A fixed-size array (`[T; N]`) cannot be used after an `await` in the same
-  `async def`** (a compile error): it lives on the native stack, which does not
-  survive suspension. Use a list.
-- **Freeing tasks (native):** a task is freed once the program and the
-  executor are both done with it. The compiler releases the program's handle
-  only when the task was created in that function and used exactly once -- by
-  an `await` or as an `async_any` argument -- which covers `await f(x)`,
-  `await async_sleep(ms)` and `await ch`. A handle stored in a list or record,
-  passed to a function, or awaited twice keeps its task (about 200 bytes)
-  alive until the program exits. Measured: a loop of 200,000 iterations with
-  three awaits each runs in constant memory (5.7 MB).
-- **Values created inside a loop are not released until exit** (a GC
-  limitation that predates async and affects all code): a string built in
-  each iteration stays allocated. It no longer slows programs down: the
-  refcount table now grows, and the allocation registry is a hash set (the
-  flat array made a loop building 200,000 strings spend 25 s in exit cleanup).
-- **Awaiting a channel nothing will ever send to waits forever**, like a
-  blocking `recv`; the executor sleeps rather than spins while it waits.
-- **Socket accepts, reads, connects, writes, and HTTP client I/O are
-  awaitable; channel sends wake socket polls immediately** (updated 2026-12-07).
-  `await tcp_accept_async(..)`, `await tcp_read_async(..)`,
-  `await tcp_connect_async(..)`, and `await tcp_write_async(..)` wait
-  non-blockingly on socket readiness (`poll`, or `WSAPoll` on Windows) through
-  `async_readable(handle)` and `async_writable(handle)`, and `std.http` provides
-  `http_send_async`, `http_fetch_async`, and `http_post_async` over non-blocking
-  sockets (`tests/test_async_sockets.iris`, `tests/test_async_sockets_full.iris`,
-  and `tests/test_async_http_client.iris` pass on both native binaries and
-  `IRIS_FORCE_INTERP=1`). Channel sends (`send`) immediately interrupt pending
-  `poll`/`WSAPoll` waits via an internal non-blocking loopback wakeup socketpair
-  / pipe on both native C (`iris_runtime.c` + `iris_ext_runtime.h`) and the Rust
-  interpreter (`src/interp/async_exec.rs`), eliminating the old 50 ms wakeup
-  delay (`tests/test_async_wakeup_latency.iris`). Note: `http_send_async`
-  supports `http://` (use `std.net` `tls_*` for HTTPS).
+- **A `&mut` argument** cannot be given to an `async def` (E0373): the task may run
+  after the variable is gone.
+- **A task that never runs**, because nothing awaits it, stays until the program
+  ends, about 200 bytes and what it was given. Tasks kept in a list or a record are
+  freed with it.
+- **Awaiting a channel nothing will ever send to waits forever**, like a blocking
+  `recv`; the executor sleeps while it waits.
+- **`http_send_async` speaks `http://` only.** Use the `tls_*` functions of `std.net`
+  for HTTPS. Accepting, connecting, reading and writing on sockets can be awaited, and
+  a `send` wakes such a wait at once.
+
+Checked on 2026-12-26 on both backends, and no longer limits: a fixed-size array after
+an `await`, and the memory of values made in a loop.
 
 ## 73. Program state: what it does not do yet — **OPEN (by design)**
 
 `var` at the top level (program state) is new; its boundaries:
 
-- **No synchronisation.** Natively, state variables are plain globals: two
-  threads (`spawn`, `par for`) writing one without a `mutex` or `atomic` race.
-  Keep shared counters in an `atomic`, or update state from one thread.
+- **No lock, and no unsafe use** (since 2026-12-26, #328). State that one thread
+  changes while another may use it is E0108. An `atomic`, a `mutex` and a
+  channel may be used from everywhere. Two threads that only store a number, as
+  in `stop = true`, are accepted.
 - **State is per program, not per brought module.** A brought module's `var`
   declarations merge into the program by name; two with the same name are a
   compile error.
@@ -3818,26 +3785,20 @@ unchanged. Covered by `tests/native_symbol_namespace.rs` (`send`, `connect`,
 
 ## 76. `iris evolve-serve`: what the service host does not do — **OPEN (by design)**
 
-- **A gateway that panics stops the host.** Native calls are not trapped, so
-  an input the scenarios never exercised can end the process. Validate input
-  in the gateway and answer with an error instead.
-- **Gateway calls are serialised.** One call runs at a time, which is what
-  keeps every update in exactly one generation; throughput is bounded by a
-  single gateway's latency.
-- **Only operators roll back.** A promoted version is judged by the
-  scenarios and constitution at the gate; live replies are not re-checked,
-  and nothing rolls back automatically (unlike `iris evolve-live`).
-- **The gateways are fixed at start.** An upgrade keeps the manifest's
-  gateways and ABIs; it cannot add an endpoint.
-- **The canary demands improvement.** A candidate must beat the running
-  version on at least one scenario step, so a behaviour-preserving refactor is
-  refused; add a scenario step it improves, or promote it offline.
-- **HTTP is minimal:** one request per connection, `Content-Length` bodies,
-  127.0.0.1 only, no TLS or authentication. Anyone who can reach the port can
-  offer upgrades (which still pass through the gates) and roll back.
-- **Rollback keeps one direction of state.** Variables both versions declare
-  go back with the live values; a variable only the newer version had (here
-  `refused`) is lost, and starts fresh if that version is promoted again.
+Checked against the source on 2026-12-26. A gateway that panics, calls one at a time,
+rollback by hand only, and HTTP without TLS were limits of the first version. The
+service now catches traps and rolls back by itself, runs gateways marked `parallel`
+together, and serves HTTP/1.1 and HTTP/2 with TLS, client certificates and signed
+upgrades: see [governed evolution](governed-evolution.md) and its tests. What is left:
+
+- **The gateways are fixed at start.** An upgrade keeps the manifest's gateways and
+  ABIs; it cannot add an endpoint.
+- **An upgrade must do better** on at least one scenario step. `--min-improved-steps 0`
+  accepts one that does as well, such as a rewrite (since 2026-12-26).
+- **Rollback keeps one direction of state.** A variable that only the newer version
+  had is lost, and starts afresh if that version is promoted again.
+- **State that is carried over** is a number, a `bool`, text, a list of those, or a
+  record of numbers and `bool`s. For another type write a state contract (#73).
 
 ## 77. Embedded objects referenced the hosted runtime's abort — **FIXED**
 
@@ -5077,12 +5038,9 @@ through `&mut`). Diagnostics: `tests/diagnostics/list_sort_not_a_list.iris`,
 `list_sort_generic_instance.iris`. All four are also rejected with the
 checker off (`IRIS_TYPECK=off`), by lowering alone.
 
-**Limits:** a `choice` is rejected, though the native backend had ordered one
-by declaration. To order records or choices, sort a list of keys. Lists of
-`u8`, `i8`, `u32`, `u64` and `usize` are accepted; reading their elements
-back natively failed to compile until #159, and `tests/test_extended_int_lists.iris`
-now sorts `u8` and `u64` lists on both backends. `list_sorted`, the copying
-sort, was typed `list<i64>` whatever it was given; that is #156.
+**Limits:** a `choice` is ordered by declaration if its variants hold nothing.
+One with a payload is refused: sort a list of keys, or give it an `impl Ord`.
+Tuples and records with `impl Ord` are ordered since 2026-12-26.
 
 ## 156. The list builtins typed every list as `list<i64>` — **FIXED**
 
@@ -5143,8 +5101,9 @@ the checker off, lowering gives the first three the same message.
 **Limits:** `list_min` and `list_max` of an empty list give the element
 type's zero (`0`, `0.0`, `false`, `""`), the same as a list holding that
 value: check `list_len` first when the difference matters (tested for
-`i64`, `f64` and `str`). `list_unique` checks each element against those it
-has kept, so its time is quadratic in the number of distinct elements.
+`i64`, `f64` and `str`). `list_unique` looks numbers, `bool` and text up in a
+map (since 2026-12-26); other elements are compared with each one kept, so the
+time is quadratic in the number of distinct ones.
 
 ## 157. `false < true` was false natively — **FIXED**
 
@@ -5200,18 +5159,10 @@ lowering with the checker off. `tests/test_map_entries.iris`,
 `test_mature_stdlibs.iris` and `test_quick_wins.iris` pass unchanged on both
 backends.
 
-**Limits:**
-
-- `map_keys` and `map_entries` come in the keys' text order, on both
-  backends: `10`, `2`, `7`. `sorted_keys` gives the key type's order.
-- Keys of another type (a record, `choice`, tuple or list) are E0110 for
-  these three builtins. Such a map still works with `map_get` and
-  `map_set`, but its keys cannot be listed.
-- `map_entries` changed type, from `list<str>` to `list<(K, V)>`. A program
-  that used its entries as strings no longer compiles. The uses in the
-  tests only count entries: `tests/test_map_entries.iris` passes unchanged,
-  and `plateau_maps_keys_and_entries` in `tests/memory_leaks.rs` passes
-  under `IRIS_LEAK_CHECK=1`.
+**Limits:** a key with a `drop` cannot be listed (E0110). Since 2026-12-26 keys of
+every other type can be, and number keys come by size: 2 before 10.
+`map_entries` changed type here, from `list<str>` to `list<(K, V)>`, so a program
+that used its entries as text no longer compiles.
 
 ## 159. Natively, an element of a `list<u8>` could not be compared — **FIXED**
 
@@ -5428,9 +5379,8 @@ the value of its last expression, as with a `;` after it (`generics.rs`).
 clean natively under `IRIS_LEAK_CHECK=1`, and a mutated assert failed on both.
 The 2026-12-14 binary rejects that file.
 
-**Limits:** the dropped value is not judged, so `def f() -> unit { 5 }` also
-compiles now. A record implementing `Drop` that ends a `unit` function is not
-dropped (#163).
+**Limits:** none left. `def f() -> unit { 5 }` is an error again (#204), and a
+record with `Drop` that ends a `unit` function is dropped (#163).
 
 ## 163. A `Drop` record that is never bound is never dropped — **FIXED**
 
@@ -5683,14 +5633,10 @@ identical output on both backends. Number spellings where C's `strtod` and
 Rust could differ (`infinity`, `INF`, `-nan`, `1e`, `1e400`, `1e-400`, `+.5`,
 `--5`, `007`) already agreed.
 
-**Limits:** there is no Unicode case conversion or Unicode whitespace
-trimming in IRIS now; a program that relied on the interpreter's Unicode
-results gets the ASCII-only ones, and a number with a no-break space around
-it does not parse. std.string's `levenshtein_distance` counts bytes, so
-`héllo` and `hello` are 2 apart. `len` and `slice` count bytes; a `slice`
-bound inside a multi-byte character moves to its edge, the start forward and
-the end back, on both backends: `slice("héllo", 0, 2)` is `h`,
-`slice("héllo", 1, 2)` is empty and `slice("héllo", 2, 4)` is `l`.
+**Limits:** `len` and `slice` count bytes. A `slice` bound inside a character moves
+to its edge, the start forward and the end back, on both backends:
+`slice("héllo", 0, 2)` is `h` and `slice("héllo", 2, 4)` is `l`. Upper and lower
+case, white space and `levenshtein_distance` follow Unicode since 2026-12-26.
 
 ## 168. An array where a list was expected stayed an array — **FIXED**
 
@@ -5735,17 +5681,10 @@ assert fails on both, and it runs with no leak report under
 `IRIS_LEAK_CHECK=1` natively. The 2026-12-19 binary rejects that test with
 E0207 at the `for` loop.
 
-**Limits:** only places that state a list type convert. An array given
-directly to a list builtin (`list_sum([1.0, 2.0])`, or `list_map(xs, f)` after
-`val xs = [1, 2]`) is E0110 "`list_sum` takes a list, but this argument is
-`[f64; 2]`", which names `array_to_list`; the four fuzz seeds are rejected
-this way. Inside `some(...)`, `ok(...)`, a tuple or a channel the array is not
-converted: `val o: option<list<i64>> = some([1, 2])` compiles, and a list
-operation on `unwrap(o)` is then E0202 "`list_len` takes a list, but this
-argument is `[i64; 2]`"; `return ok([1, 2, 3])` for a declared
-`result<list<i64>, str>` is E0202. Arrays of different lengths are different
-types, so `if c { [1] } else { [2, 3] }` is E0208 even where a list is
-expected. The conversion copies: the list and the array are separate values.
+**Limits:** the conversion copies: the list and the array are separate values.
+Two limits went later (checked on 2026-12-26): `list_sum([1.0, 2.0])`, `some([1, 2])`
+for an `option<list<i64>>`, `return ok([1, 2, 3])` and `if c { [1] } else { [2, 3] }`
+where a list is wanted all work.
 
 ## 169. A fixed array read out of a container pointed into freed memory — **FIXED**
 
@@ -5850,8 +5789,9 @@ runs with no error until the 15 s limit stops it. Without arguments it is a
 desktop app that waits for input, so that limit is expected; the window was
 not observed.
 
-**Limits:** the sandbox still refuses a `\\?\` path a program builds itself.
-Only Windows produces such paths.
+**Limits:** a sandbox refuses a path that starts with `\\?\`, whatever it names:
+write `C:\...` instead. That is deliberate, as Windows does not normalise such paths.
+
 
 **Fixed properly** 2026-12-23: `args()[0]` is now the source path on both
 backends under `iris run` and `--emit eval` (`runnable_path` in
@@ -5989,17 +5929,11 @@ The runtime's prebuilt objects were regenerated (sources hash
 
 **Limits:**
 
-- **Native ceilings:** native code still has a ceiling of 524,288 nodes per
-  graph and 524,288 `tape(...)` values per thread, and past it the program
-  stops. The interpreter has no ceiling, so such a program runs interpreted
-  and stops natively.
-- **Leaf reuse (changed on 2026-12-24, see #263):** `tape(...)` values were never
-  reused natively. A program that runs for long enough and makes new ones reaches the limit. Read
-  from source, not measured: `grav_forge` makes 12 per frame while its solver
-  runs.
-- **Overwritten handles:** the generation check covers the links inside a
-  graph. A `backward(y)` on a handle whose own slot was overwritten is not
-  detected; this was read from the design and is not tested.
+- **Native ceilings:** 33,554,432 nodes per graph and as many `tape(...)` values
+  per thread, about 3 GB each (524,288 until 2026-12-26). `IRIS_TAPE_NODES` sets
+  lower ones. Past it, or when memory
+  runs out, the program stops with E0405. A graph of 1,200,000 nodes gives the
+  right gradient, measured.
 - **Interpreter memory:** the interpreter keeps about 0.9 KB per node; a
   600,000-node graph peaked at 561 MB.
 
@@ -6416,13 +6350,10 @@ to a wrong value fails on both backends.
   way would see the difference, which the borrow checker refuses for locals.
 - **A field of an element**, `&mut rows[i].n`, and **an index with effects**,
   `&mut xs[next()]`, were E0128 here; both work since #213.
-- **A reference kept:** `val r = &mut h.n` is E0128; only an argument of a
-  call is copied back. A whole variable (`val q = &mut x`) still works.
-- **Two fields in nested calls:** `add(&mut e.n, add(&mut e.hits, 5))` is
-  refused with E0382; written as two statements it works.
-- **A by-value parameter:** passing `&mut p.f` where the parameter is not
-  `&mut` copies nothing back; when the callee changes it, that is E0101
-  (#176).
+- **A reference that goes further:** `val r = &mut h.n` is another name for the
+  field since 2026-12-26. Returning it, or putting it in a list, is E0128.
+
+`add(&mut e.n, add(&mut e.hits, 5))` was refused here and works now.
 
 ## 194. Calling a `self: &mut T` method crashed — **FIXED**
 
@@ -6538,11 +6469,12 @@ for the next request, which only the spawning thread could send.
   So do the 15 `.iris` concurrency tests run natively.
 
 **Limits:**
-- Workers started this way are not stopped, so a program that once had 200
-  jobs waiting keeps 200 threads.
-- `task_group_join` still runs queued jobs while it waits. A job that needs
-  the joining thread to continue first can still deadlock there; no test
-  covers that case.
+- With 256 workers waiting, a thread that waits still runs a queued job itself.
+
+**Two limits lifted on 2026-12-26** (`tests/cases/ending_early.txt`): a worker
+that is one too many ends after two seconds without a job, and
+`task_group_join` no longer runs a queued job, which could wait for the joining
+thread itself.
 
 ## 198. The interpreter called a failed `unwrap_err` an unsupported feature — **FIXED**
 
@@ -6725,8 +6657,10 @@ the old module swapped in and rebuilt, it counts 2802 negative variances,
 83670 asymmetric entries and 69 steps without an action, and fails. All 12
 `tests/test_ais_*.iris` pass on both backends with the same output.
 
-**Limits:** symmetrising does not keep P positive definite in general, and a
-variance clamped to 0 hides an indefinite P rather than repairing it.
+**Limit lifted on 2026-12-26:** symmetrising did not keep P positive. The update is
+made to a root of P now (Potter's method), so P stays a covariance, and only the
+rounding of one sum can still leave a variance below 0, which counts as 0.
+
 
 **The silent fallback is fixed** 2026-12-23: when no action can be chosen,
 `autopilot_step`'s `reason` starts "undecided: " and names why (there are no
@@ -6807,8 +6741,9 @@ interpreter. The `iris check` sweep above found no newly rejected file.
 `deref_writeback` passes 8 of 8, and the borrow, ownership and mutable
 binding suites pass.
 
-**Limits:** `g(&mut x)` with `x: &mut i64` is an error, not an implicit
-reborrow: pass `x`.
+**Limit lifted on 2026-12-26:** `g(&mut x)` with `x: &mut i64` passes `x` on
+where `g` takes a `&mut i64`, a mutable slice or a generic `&mut T`. Everywhere
+else `&mut x` is a `&mut &mut i64`, as above.
 
 ## 206. A record's method lost to a free function of the same name — **FIXED**
 
@@ -7055,8 +6990,8 @@ the same code instead of a plain mismatch.
 (E0202) and `ok_mut_ref_relay_shapes.iris`, with 11 probes covering reads,
 arguments, assignments and scalars through `&mut` and `&`.
 
-**Limits:** judged where the checker knows the type; a `&mut` to a type
-parameter inside a generic body is still lowering's to judge.
+**Limit:** a generic function is judged for each type that the program uses it
+with, also through `&mut T`. One that is never called is not judged.
 
 ## 212. A fixed array was shared rather than copied, and one returned from a function pointed into its dead frame — **FIXED**
 
@@ -7232,7 +7167,9 @@ and the 209 programs of `tests/cases/drop_order.txt` and `borrows_and_moves.txt`
 
 **Limits:** `drop` does not run for a value left in a channel, a mutex or a
 task that is never awaited or is cancelled, nor for program state when the
-program ends.
+program ends. That is by design: `drop` is placed when the program is compiled,
+and who lets go of a channel last is only known while it runs. The memory is
+given back. Take out what must be dropped, `while chan_len(ch) > 0 { recv(ch) }`.
 
 ## 219. A name declared in a block replaced the outer one for good — **FIXED**
 
@@ -7314,8 +7251,9 @@ container of records is not a container of trait objects (E0110); a literal is
 converted. Branches whose value is not used may differ in type.
 
 **Verified** on both backends: 47 programs in `tests/cases/branches.txt`.
-**Limit:** a list or branch that mixes a *generic* record with another type
-needs its type written, `list<dyn Trait>`; without it, it is E0202.
+**Limit lifted on 2026-12-26:** a list or branch may mix a *generic* record with
+another type, or two instances of one, without a type written. An element taken
+out of a list of such records still needs it: `[boxes[0], Dot { n: 1 }]`.
 
 ## 225. Calls written with a dot misplaced or dropped arguments — **FIXED**
 
@@ -7345,9 +7283,16 @@ E0100 (E0111 for a type) however it is written, in an inline `mod` too.
 `pub`. `DataFrame`, `MinHeap`, `Table` and `Set` in the standard library were
 private although their functions return them, and are now `pub`.
 
-**Verified** on both backends: 63 programs in `tests/cases/names_across_files.txt`.
-**Limits:** when two brought files export one name, the bare name is the first
-file's. A brought file can still use the program's items by their bare name.
+**Verified** on both backends: 67 programs in `tests/cases/names_across_files.txt`.
+
+**Two limits lifted on 2026-12-26** (`tests/names_of_two_files.rs`):
+
+- When two brought files export one name, the bare name is still the first
+  file's, and the compiler says so once per name (**W0006**). Write `a.area` or
+  `b.area` to choose.
+- A brought file could use the program's items, and those of files it does not
+  bring, by their bare names. That is E0100 now. **This refuses programs** that
+  relied on it: bring the item's file, or pass the item as an argument.
 
 ## 227. An `impl` was not compared with its trait — **FIXED**
 
@@ -7491,8 +7436,7 @@ at its arguments, as a C function does, so the caller runs their `drop`; an arm
 that gives such a value away is E0507.
 **Verified** on both backends: `tests/cases/handlers.txt`, 25 of its 26 cases
 (the other is #236).
-**Limits:** an arm does not see the variables of the function around it (E0100,
-with a note). A C function that a handler also names is looked up in the C
+**Limits:** a C function that a handler also names is looked up in the C
 library when the program runs; this was run on Windows only, and one that is in
 a static library is not found.
 
@@ -7526,9 +7470,10 @@ Found 2026-12-24.
   is E0102 now.
 
 **Verified** on both backends: `tests/cases/ending_early.txt`.
-**Limit:** when `main` ends, native code stops the threads that still run and
-drops queued jobs; the interpreter gives them one second first. Join or `recv`
-what must be finished.
+**Limit:** when `main` ends, threads that still run, and jobs that no thread has
+taken yet, get one second. Then the program ends with them. Join or `recv` what
+must be finished. Both backends do the same since 2026-12-26; native code dropped
+queued jobs before.
 
 ## 238. An annotation on a built-in's result was not compared — **FIXED**
 
@@ -7642,7 +7587,9 @@ or no rows. Whole numbers and `bool` are stored as INTEGER, floats as REAL. Ther
 must be one value for each `?`, and one statement.
 **Verified** on both backends, also with four threads on one database:
 `tests/cases/databases.txt`.
-**Limit:** `db_query` gives no rows both for an error and for an empty result.
+**Limit lifted on 2026-12-26:** `db_query` gives no rows both for an error and for
+an empty result, and `db_error()` tells which: it gives the reason why the last
+`db_*` call of the thread failed, or an empty text.
 
 ## 246. Embedded bundles needed functions that nothing defined — **FIXED**
 
@@ -7797,8 +7744,8 @@ and each call starts from the copy.
 Found 2026-12-24. Such a program was refused with E0202, or printed the value from
 before the change. The variable now moves with the task.
 **Verified** on both backends: `tests/cases/lent_variables.txt`.
-**Limit:** a fixed-size array and a `&mut` borrow cannot be used after an `await`
-(E0202). Use a list, or borrow again. The error now shows where.
+**Limit lifted** (checked on 2026-12-26 on both backends): a fixed-size array and
+a `&mut` borrow can be used after an `await`.
 
 ## 262. `select` arms that receive nothing — **FIXED**
 
@@ -7825,10 +7772,10 @@ of variables in the source.
 
 **Verified** on both backends: `tests/cases/gradients.txt`. Each operation is compared
 there with a numerical derivative.
-**Limits:** natively, more than 524,288 `tape(..)` values in use on one thread stop with
+**Limits:** natively, more than 33,554,432 `tape(..)` values in use on one thread stop with
 E0405. A loop gives back the values of each pass, unless a variable outside the loop
-keeps one of them or a number computed from one. `grad_of` is numerical, with a step
-of 0.001.
+keeps one of them or a number computed from one. `grad_of` is numerical: about 12
+correct digits for a smooth function of an `f64` since 2026-12-26, and 6 before.
 
 ## 264. Changing an element with `drop` ran `drop` twice — **FIXED**
 
@@ -8311,8 +8258,8 @@ book says. It refused dependencies in braces, wrote no lock, checked no names, a
 its `authors` and any section that `iris pkg` does not use. They change the one dependency now.
 
 **Verified** on Windows with git 2 and local repositories: `tests/pkg_git.rs`.
-**Limit:** a `path` dependency of a downloaded package can still name any folder that the user can
-read. Its files are copied or linked into `.iris/deps`, not changed.
+**Limit lifted on 2026-12-26:** a `path` dependency of a downloaded package could name
+any folder that the user can read. It has to be inside that package now.
 
 ## 298. `iris bundle` deleted the folder it was given — **FIXED**
 
@@ -8639,8 +8586,8 @@ the argument decides now, and `CArg` in `std.ffi` names it where IRIS has no suc
 A C function that relied on the old way, and took the bits of an `f64` as an `int64_t`, has to be changed. In this
 repository only the ROS 2 bridge did; `std.ros2` sends it the bits itself now.
 
-**Limits:** `call_i64` still reads the whole register, because it cannot know that the function returns an `int`. The
-code for Linux, macOS and 64-bit ARM is written but has not run.
+**Limits:** `call_i64` still reads the whole register, because it cannot know that the function returns an `int`:
+use `c_call_i32` for one that does. The code for Linux, macOS and 64-bit ARM is written but has not run.
 
 **Verified** on Windows on both backends: `tests/test_ffi_full.iris`, `tests/test_ffi_out_cells.iris`, and with ROS 2
 Humble `tests/ros2_live.rs`.
@@ -8704,6 +8651,34 @@ Found 2026-12-26 while working on #323, #325 and the limits below. All of them c
 - A closure that captured a `[str; N]` saw later writes to the variable outside.
 - `xs == ys`, evaluated twice for lists that changed in between, gave the first answer again.
 - The interpreter lost writes through a slice.
+
+## 327. Files that work alone but not when another file brings them — **FIXED**
+
+Found 2026-12-26 with a stress test: for each library module, a program that declares every name the module uses.
+
+- **Extension calls.** A file with `def twice(x: i64)` that calls `4.twice()` ran on its own. Brought by another file it was refused (E0117).
+- **Built-ins in methods.** A program with a function called `list_len`, `replace` or `clone` broke every brought file whose methods, or `x.replace(..)` calls, use the built-in of that name. #199 had fixed this for functions only.
+- **Types of files further down.** A brought file that uses a type which one of its own files brings got the program's type of the same name.
+- **Methods for a brought trait.** In the program's `impl Shape for Box`, a bare name meant the brought file's function, not the program's.
+
+All four follow the file the code is written in now.
+
+**Verified** on both backends with four programs in `tests/cases/names_across_files.txt`.
+
+## 328. Threads that share a list or program state crashed — **FIXED**
+
+Found 2026-12-26 while checking the limits of #24 and #73. All of these programs were accepted without a word:
+
+- **Reading one list in a `par for`.** `list_slice`, `list_concat`, `==` and others turn a list of numbers into another form on their first use. Several threads did so at the same time. Of 8 runs of two small programs, 5 gave wrong elements, crashed or hung. Maps of whole numbers leaked in the same way.
+- **Changing program state from threads.** A `par for`, or a function that a `spawn` calls, that pushes to a top-level list crashed or hung in 10 of 10 runs.
+- **Waiting for program state.** `while !stop {}` never saw another thread's `stop = true`: native code read it once.
+- **`list_insert` and `list_remove` through a `&` borrow** were not seen as changes, in a `par for` either.
+- **The interpreter gave state its first value at the first use,** which two threads could do together. It does so before `main` now, as native code does.
+
+**Fixed:** one thread makes the other form of a list, and the numbers stay where they are until the list goes. Program state that one thread changes while another may use it is E0108. "While" is all code after the start of the thread, up to a `task_group_join`, or a `recv` if the thread sends something. **This refuses programs** that did it. An `atomic`, a `mutex` or a channel is what to use, and `mutex_new(list())` takes its type from the annotation now.
+
+**Verified** on both backends: `tests/test_shared_reads.iris`, `tests/cases/thread_state.txt` and `tests/cases/parallel_writes.txt`. No program in this repository is newly refused.
+**Limits:** a change made in a `drop` is not seen, nor one by a closure that reaches the thread through a list, a record or a channel. `n = n + 1` for a number of the state is found; `if n < 5 { n = 5 }` in two threads is not.
 
 ## RC1 capability boundaries (2026-09-01)
 

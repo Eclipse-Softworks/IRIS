@@ -774,6 +774,8 @@ Inside a library module (for instance `math_helpers.iris`), **definitions are pr
 
 Attempting to call a private helper in another file fails at compile time with `E0100`, naming the module and instructing you to add `pub`. Writing the file's name first, `math_helpers.clamp(x)`, does not get around this, and a private type is reported as `E0111`.
 
+A brought file cannot use what the program declares; pass it as an argument, or move it to a file that both bring. If two brought files export the same name, `area(3)` calls the one of the file brought first, and the compiler warns about it (`W0006`). Write `left.area(3)` or `right.area(3)` to choose.
+
 > **Choosing an imported trait**
 >
 > If `left.iris` and `right.iris` both declare `Measure`, write `dyn left.Measure` or `dyn right.Measure`. A local `Measure` takes precedence. Without a local declaration, an unqualified `dyn Measure` is ambiguous (`E0108`) in either import order.
@@ -2104,6 +2106,43 @@ def main() -> i64 {
 
 When coordinating shared multi-field state or serialized resource access across threads, use `mutex<T>` (`mutex_new`, `mutex_lock`, `mutex_unlock`) or communicate exclusively over typed `chan<T>` queues.
 
+A `var` at the top level of a file is program state, which every function can use. It has no lock, so the compiler refuses a change of it that another thread could run into (`E0108`). Keep such state in a `mutex` or an `atomic`:
+
+```iris
+var seen: mutex<list<i64>> = mutex_new(list())
+var calls: atomic<i64> = atomic(0)
+
+def note(n: i64) {
+    val numbers = mutex_lock(seen)
+    push(numbers, n)
+    mutex_unlock(seen)
+    atomic_add(calls, 1)
+}
+
+def main() -> i64 {
+    par for i in 0..100 { note(i) }
+    assert(atomic_load(calls) == 100)
+    val numbers = mutex_lock(seen)
+    assert(len(numbers) == 100)
+    mutex_unlock(seen)
+    println("program state: ok")
+    return 0
+}
+```
+
+A pass of a `par for` may also write its own element of a list of numbers, without a lock:
+
+```iris
+def main() -> i64 {
+    val input: list<f64> = [1.0, 2.0, 3.0]
+    val doubled: list<f64> = [0.0, 0.0, 0.0]
+    par for i in 0..len(input) { doubled[i] = input[i] * 2.0 }
+    assert(doubled[2] == 6.0)
+    println("own element: ok")
+    return 0
+}
+```
+
 #### Common Mistakes
 
 - **Calling `recv(ch)` on the main thread when nobody calls `send(ch, ...)`**: deadlocks execution until interrupted. Ensure a producer runs inside `spawn` or check non-blockingly with `std.async.try_recv`.
@@ -2202,13 +2241,16 @@ def main() -> i64 {
     assert(list_len(pending) == 1)
     assert(list_get(list_get(pending, 0), 0) == "write docs")
 
+    assert(list_len(sql_query(db, "SELECT title FROM task")) == 0)
+    assert(sql_error() == "no such table: task")
+
     sql_close(db)
     println("sqlite: ok")
     return 0
 }
 ```
 
-Always keep values out of raw SQL strings using `sql_exec_params` and `sql_query_params`. Parameter binding avoids SQL injection cleanly and prevents quote-escaping bugs. Give one value for each `?`, and one statement for each call; anything else fails with -1, or with no rows for a query.
+Always keep values out of raw SQL strings using `sql_exec_params` and `sql_query_params`. Parameter binding avoids SQL injection cleanly and prevents quote-escaping bugs. Give one value for each `?`, and one statement for each call; anything else fails with -1, or with no rows for a query. A query without a match gives no rows either: `sql_error()` is empty then, and otherwise says what went wrong.
 
 ---
 
