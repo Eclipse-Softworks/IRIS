@@ -129,7 +129,7 @@
       "patterns": [
         {
           "name": "constant.character.escape.iris",
-          "match": "\\\\(n|t|r|\\\\|\")"
+          "match": "\\\\(n|t|r|0|\\\\|\"|u\\{[0-9A-Fa-f]{1,6}\\})"
         }
       ]
     },
@@ -150,7 +150,7 @@
         },
         {
           "name": "constant.character.escape.iris",
-          "match": "\\\\(n|t|r|\\\\|\")"
+          "match": "\\\\(n|t|r|0|\\\\|\"|u\\{[0-9A-Fa-f]{1,6}\\})"
         }
       ]
     },
@@ -459,7 +459,7 @@
         {
           "comment": "System, Filesystem, SQLite, FFI, Networking & Reflection builtins (1/2)",
           "name": "support.function.builtin.iris",
-          "match": "\\b(iris_reflection_available|ffi_out_get_str_range|ffi_out_write_bytes|datetime_timestamp|reflect_available|tcp_connect_async|reflect_eval_i64|reflect_validate|tcp_accept_async|term_show_cursor|datetime_format|db_query_params|ffi_out_get_f32|ffi_out_get_f64|ffi_out_get_i32|ffi_out_get_i64|ffi_out_get_str|ffi_out_set_f32|ffi_out_set_f64|ffi_out_set_i32|ffi_out_set_i64|file_read_bytes|tcp_write_async|db_exec_params|ffi_out_get_u8|ffi_out_set_u8|file_write_all|http_get_async|http_post_json|python_version|rust_call_void|tcp_read_async|term_set_color|base64_decode|base64_encode|ffi_call_args|ffi_call_cell|ffi_call_void|file_read_all|iris_eval_i64|iris_validate|read_password|rust_call_f64|rust_call_i64|rust_lib_open|datetime_now|ffi_call_f64|ffi_call_i64|ffi_call_str|ffi_out_free|http_request|random_range|reflect_eval|ffi_out_len|ffi_out_new|file_exists|python_call|python_eval|python_exec|random_seed|remove_file|tcp_connect|term_cursor|time_now_ms|file_close|file_lines|file_write|hex_decode|hex_encode|tcp_accept|tcp_listen|term_clear|term_reset|ffi_close|file_open|file_read|http_post|iris_eval|path_join|tcp_close|tcp_write|term_cols|term_rows|udp_close|clock_us|db_close|db_query|ffi_has)\\b"
+          "match": "\\b(iris_reflection_available|ffi_out_get_str_range|ffi_out_write_bytes|datetime_timestamp|reflect_available|tcp_connect_async|reflect_eval_i64|reflect_validate|tcp_accept_async|term_show_cursor|datetime_format|db_query_params|db_error|ffi_out_get_f32|ffi_out_get_f64|ffi_out_get_i32|ffi_out_get_i64|ffi_out_get_str|ffi_out_set_f32|ffi_out_set_f64|ffi_out_set_i32|ffi_out_set_i64|file_read_bytes|tcp_write_async|db_exec_params|ffi_out_get_u8|ffi_out_set_u8|file_write_all|http_get_async|http_post_json|python_version|rust_call_void|tcp_read_async|term_set_color|base64_decode|base64_encode|ffi_call_args|ffi_call_cell|ffi_call_void|file_read_all|iris_eval_i64|iris_validate|read_password|rust_call_f64|rust_call_i64|rust_lib_open|datetime_now|ffi_call_f64|ffi_call_i64|ffi_call_str|ffi_out_free|http_request|random_range|reflect_eval|ffi_out_len|ffi_out_new|file_exists|python_call|python_eval|python_exec|random_seed|remove_file|tcp_connect|term_cursor|time_now_ms|file_close|file_lines|file_write|hex_decode|hex_encode|tcp_accept|tcp_listen|term_clear|term_reset|ffi_close|file_open|file_read|http_post|iris_eval|path_join|tcp_close|tcp_write|term_cols|term_rows|udp_close|clock_us|db_close|db_query|ffi_has)\\b"
         },
         {
           "comment": "System, Filesystem, SQLite, FFI, Networking & Reflection builtins (2/2)",
