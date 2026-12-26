@@ -147,12 +147,17 @@ pub record RadarBlip {
 }
 
 /// Numeric series plotted by `Sparkline` and `LineChart`.
+///
+/// `xs` gives each point's place along the x axis when it has one value per
+/// point; otherwise they are spaced evenly and numbered from 0. A line chart
+/// has round values on both axes and shows `x_label` under them ("Time (s)").
 pub record ChartSeries {
     label: str = "",
     xs: list<f64>,
     ys: list<f64>,
     tone: UiTone = UiTone.Primary,
     fill: bool = false,
+    x_label: str = "",
 }
 
 /// Polar radar scope display configuration and contacts.
@@ -4849,90 +4854,243 @@ def paint_slider(
     return emit_node_a11y(b, node)
 }
 
+/// The smallest and the largest number of `values`, leaving out NaN and the
+/// infinities; 0 and 1 when there is none.
+def number_range(values: &list<f64>) -> (f64, f64) {
+    var lo = 0.0
+    var hi = 1.0
+    var found = false
+    for i in 0..list_len(values) {
+        val v = list_get(values, i)
+        if is_plain_number(v) {
+            lo = if found { fmin(lo, v) } else { v }
+            hi = if found { fmax(hi, v) } else { v }
+            found = true
+        }
+    }
+    return (lo, hi)
+}
+
+def is_plain_number(v: f64) -> bool {
+    return v > -1.7e308 && v < 1.7e308
+}
+
+def all_whole(values: &list<f64>) -> bool {
+    for i in 0..list_len(values) {
+        val v = list_get(values, i)
+        if is_plain_number(v) && v != floor(v) { return false }
+    }
+    return true
+}
+
+/// The x values at both ends of a chart, and whether `xs` places the points.
+/// It does when it has one value per point and they are not all equal;
+/// otherwise the points are spaced evenly and numbered from 0.
+def series_x_range(series: &ChartSeries) -> (bool, f64, f64) {
+    val n = list_len(series.ys)
+    if list_len(series.xs) == n && n > 1 {
+        val (lo, hi) = number_range(series.xs)
+        if hi > lo { return (true, lo, hi) }
+    }
+    return (false, 0.0, to_f64(if n > 1 { n - 1 } else { 1 }))
+}
+
+/// The points of a series in the plot, whose bottom stands for `lo` and whose
+/// top for `hi`. A point with a value that is not a number is left out.
 def normalize_series_points(
-    series: ChartSeries,
+    series: &ChartSeries,
     plot_r: UiRect,
+    lo: f64,
+    hi: f64,
 ) -> (list<f64>, list<f64>) effect alloc {
     val pxs: list<f64> = list()
     val pys: list<f64> = list()
-    val n = list_len(series.ys)
-    if n == 0 {
-        return (pxs, pys)
-    }
-    var ymin = list_get(series.ys, 0)
-    var ymax = ymin
-    for i in 1..n {
-        val v = list_get(series.ys, i)
-        ymin = fmin(ymin, v)
-        ymax = fmax(ymax, v)
-    }
-    val yspan = if ymax - ymin < 0.0001 { 1.0 } else { ymax - ymin }
-    val denom = if n > 1 { to_f64(n - 1) } else { 1.0 }
-    // Place points by `xs` when it gives one value per point; otherwise
-    // (no xs, a different length, or every x equal) space them evenly.
-    var use_xs = list_len(series.xs) == n && n > 1
-    var xmin = 0.0
-    var xmax = 0.0
-    if use_xs {
-        xmin = list_get(series.xs, 0)
-        xmax = xmin
-        for i in 1..n {
-            val x = list_get(series.xs, i)
-            xmin = fmin(xmin, x)
-            xmax = fmax(xmax, x)
+    val yspan = if hi > lo { hi - lo } else { 1.0 }
+    val (use_xs, xmin, xmax) = series_x_range(series)
+    for i in 0..list_len(series.ys) {
+        val x = if use_xs { list_get(series.xs, i) } else { to_f64(i) }
+        val y = list_get(series.ys, i)
+        if is_plain_number(x) && is_plain_number(y) {
+            list_push(pxs, plot_r.x + (x - xmin) / (xmax - xmin) * plot_r.w)
+            list_push(pys, plot_r.y + plot_r.h - (y - lo) / yspan * plot_r.h)
         }
-        use_xs = xmax - xmin > 0.0
-    }
-    for i in 0..n {
-        val tx = if use_xs { (list_get(series.xs, i) - xmin) / (xmax - xmin) } else { to_f64(i) / denom }
-        val ty = (list_get(series.ys, i) - ymin) / yspan
-        list_push(pxs, plot_r.x + tx * plot_r.w)
-        list_push(pys, plot_r.y + plot_r.h - ty * plot_r.h)
     }
     return (pxs, pys)
 }
 
-/// Label the top and bottom of a line chart's value range, so a change that
-/// fills the plot is not read as a fall to zero.
-def paint_chart_y_range(
-    theme: UiTheme,
-    series: ChartSeries,
-    plot_r: UiRect,
-    buf: DrawBuffer,
-) -> DrawBuffer effect ffi, alloc {
-    var ymin = list_get(series.ys, 0)
-    var ymax = ymin
-    for i in 1..list_len(series.ys) {
-        val v = list_get(series.ys, i)
-        ymin = fmin(ymin, v)
-        ymax = fmax(ymax, v)
-    }
-    val st = UiStyle { fg: theme.fg_muted, font_size: 10.0 }
-    var b = buf
-    if ymax - ymin >= 0.0001 {
-        b = draw_cmd_text(b, UiRect { x: plot_r.x + 4.0, y: plot_r.y + 1.0, w: 80.0, h: 13.0 }, fmt_axis_value(ymax), st)
-    }
-    return draw_cmd_text(b, UiRect { x: plot_r.x + 4.0, y: plot_r.y + plot_r.h - 14.0, w: 80.0, h: 13.0 }, fmt_axis_value(ymin), st)
+/// The ticks of an axis: `count` values from `first` on, `step` apart.
+copy record AxisTicks {
+    first: f64 = 0.0,
+    step: f64 = 1.0,
+    count: i64 = 0,
 }
 
-/// A chart axis value: whole numbers as integers, others to a precision that
-/// suits their size.
-def fmt_axis_value(v: f64) -> str effect alloc {
-    if v > -1.0e15 && v < 1.0e15 && v == to_f64(v to i64) {
-        return to_str(v to i64)
+/// Ticks at round values (1, 2, 2.5 or 5 times a power of ten) that divide
+/// `lo..hi` into about `want` steps. `around` takes in the tick below `lo` and
+/// the one above `hi`; `whole` keeps to whole numbers.
+def axis_ticks(lo: f64, hi: f64, want: i64, around: bool, whole: bool) -> AxisTicks {
+    var a = lo
+    var b = hi
+    if b - a <= abs(a) * 1.0e-9 {
+        // One value: give it some room, but not below zero for nothing.
+        val room = if a == 0.0 { 1.0 } else { abs(a) * 0.1 }
+        a = if lo == 0.0 { 0.0 } else { lo - room }
+        b = lo + room
     }
-    val sign = if v < 0.0 { "-" } else { "" }
-    val av = if v < 0.0 { 0.0 - v } else { v }
-    if av >= 100.0 {
-        return sign + to_str((av + 0.5) to i64)
+    val raw = (b - a) / to_f64(want)
+    if !is_plain_number(raw) { return AxisTicks { count: 0 } }
+    val power = pow(10.0, floor(log(raw) / log(10.0) + 1.0e-9))
+    val m = raw / power
+    var step = power * (if m < 1.0001 { 1.0 } else if m < 2.0001 { 2.0 } else if m < 2.5001 { 2.5 } else if m < 5.0001 { 5.0 } else { 10.0 })
+    if whole && step != floor(step) { step = if step < 1.0 { 1.0 } else { 5.0 } }
+    // A value that is a tick but for rounding counts as one.
+    val from = if around { floor(a / step + 1.0e-6) } else { ceil(a / step - 1.0e-6) }
+    val to_last = if around { ceil(b / step - 1.0e-6) } else { floor(b / step + 1.0e-6) }
+    return AxisTicks { first: from * step, step: step, count: (to_last - from) to i64 + 1 }
+}
+
+def axis_tick(t: &AxisTicks, i: i64) -> f64 {
+    return t.first + t.step * to_f64(i)
+}
+
+/// How many decimals show a multiple of `step` exactly; 9 when none up to 8 do.
+def step_decimals(step: f64) -> i64 {
+    var scaled = step
+    for d in 0..9 {
+        if scaled > 0.5 && abs(scaled - floor(scaled + 0.5)) < scaled * 1.0e-6 { return d }
+        scaled = scaled * 10.0
     }
-    if av >= 1.0 {
-        return sign + fmt_slider_f1(av)
+    return 9
+}
+
+/// Tick `i` as text, every tick of an axis in the same form: 250, 0.05, 20K,
+/// 1.5M or 3e-9.
+def axis_text(t: &AxisTicks, i: i64) -> str effect alloc {
+    val v = axis_tick(t, i)
+    if abs(v) < t.step * 1.0e-6 { return "0" }
+    val top = fmax(abs(t.first), abs(axis_tick(t, t.count - 1)))
+    if top >= 1.0e4 && top < 1.0e15 {
+        val size = if top >= 1.0e12 { 1.0e12 } else if top >= 1.0e9 { 1.0e9 } else if top >= 1.0e6 { 1.0e6 } else { 1.0e3 }
+        val name = if top >= 1.0e12 { "T" } else if top >= 1.0e9 { "B" } else if top >= 1.0e6 { "M" } else { "K" }
+        val short = step_decimals(t.step / size)
+        if short <= 2 { return iris_fmt_fixed(v / size, short) + name }
     }
-    val scaled = (av * 1000.0 + 0.5) to i64
-    val frac = to_str(scaled)
-    val pad = if scaled < 10 { "00" } else if scaled < 100 { "0" } else { "" }
-    return if scaled >= 1000 { sign + "1.000" } else { sign + "0." + pad + frac }
+    val decimals = step_decimals(t.step)
+    if decimals <= 6 && top < 1.0e15 { return iris_fmt_fixed(v, decimals) }
+    var power = floor(log(t.step) / log(10.0) + 1.0e-9)
+    if step_decimals(t.step / pow(10.0, power)) > 0 { power = power - 1.0 }
+    return iris_fmt_fixed(v / pow(10.0, power), 0) + "e" + to_str(power to i64)
+}
+
+/// The room the texts of an axis need, at the size they are drawn.
+def axis_text_width(t: &AxisTicks) -> f64 effect alloc {
+    var longest = 0
+    for i in 0..t.count {
+        val n = len(axis_text(t, i))
+        if n > longest { longest = n }
+    }
+    return to_f64(longest) * 6.0
+}
+
+/// A line chart's plot and the ticks of its two axes. An axis whose texts have
+/// no room has no ticks.
+record ChartAxes {
+    plot: UiRect,
+    x: AxisTicks,
+    y: AxisTicks,
+    lo: f64,
+    hi: f64,
+}
+
+/// Divides `area`, the part of a line chart under its title.
+def chart_axes(series: &ChartSeries, area: UiRect) -> ChartAxes effect alloc {
+    val (ymin, ymax) = number_range(series.ys)
+    val shows_y = area.w >= 110.0 && area.h >= 36.0
+    val shows_x = shows_y && area.h >= 62.0
+    val below = if !shows_x { 4.0 } else if len(series.x_label) > 0 { 31.0 } else { 17.0 }
+    // Half a text above the highest tick and below the lowest.
+    val above = if shows_y { 7.0 } else { 0.0 }
+    val h = fmax(12.0, area.h - below - above)
+    val rows = fmax(1.0, fmin(6.0, floor(h / 28.0))) to i64
+    val y = axis_ticks(ymin, ymax, rows, true, all_whole(series.ys))
+    if !shows_y || y.count == 0 {
+        val plot = UiRect { x: area.x, y: area.y, w: area.w, h: h }
+        return ChartAxes { plot: plot, x: AxisTicks {}, y: AxisTicks {}, lo: ymin, hi: ymax }
+    }
+    val left = axis_text_width(y) + 8.0
+    val plot = UiRect {
+        x: area.x + left,
+        y: area.y + above,
+        w: fmax(16.0, area.w - left - 6.0),
+        h: h,
+    }
+    var x = AxisTicks {}
+    if shows_x {
+        val (use_xs, xmin, xmax) = series_x_range(series)
+        val whole = !use_xs || all_whole(series.xs)
+        // Fewer ticks until their texts fit side by side.
+        var want = fmax(1.0, fmin(8.0, floor(plot.w / 48.0))) to i64
+        x = axis_ticks(xmin, xmax, want, false, whole)
+        while want > 1 && to_f64(x.count) * (axis_text_width(x) + 14.0) > plot.w {
+            want = want - 1
+            x = axis_ticks(xmin, xmax, want, false, whole)
+        }
+    }
+    return ChartAxes { plot: plot, x: x, y: y, lo: y.first, hi: axis_tick(y, y.count - 1) }
+}
+
+/// Where value `v` of the x axis is in the plot.
+def chart_x_at(series: &ChartSeries, plot: UiRect, v: f64) -> f64 {
+    val (_, xmin, xmax) = series_x_range(series)
+    return plot.x + (v - xmin) / (xmax - xmin) * plot.w
+}
+
+/// The grid lines of the y ticks, the marks of the x ticks, and their texts.
+def paint_chart_axes(
+    theme: UiTheme,
+    series: &ChartSeries,
+    area: UiRect,
+    axes: ChartAxes,
+    buf: DrawBuffer,
+) -> DrawBuffer effect ffi, alloc {
+    val plot = axes.plot
+    val at_end = UiStyle { fg: theme.fg_muted, font_size: 10.0, align: UiAlign.End }
+    val centred = UiStyle { fg: theme.fg_muted, font_size: 10.0, align: UiAlign.Center }
+    val right = plot.x + plot.w
+    val base = plot.y + plot.h
+    var b = buf
+    for i in 0..axes.y.count {
+        val y = base - to_f64(i) / to_f64(axes.y.count - 1) * plot.h
+        b = draw_cmd_line(b, UiRect { x: plot.x, y: y, w: right, h: y }, theme.border, 1.0, false)
+        b = draw_cmd_text(
+            b,
+            UiRect { x: area.x, y: y - 6.75, w: plot.x - area.x - 6.0, h: 13.5 },
+            axis_text(axes.y, i),
+            at_end,
+        )
+    }
+    val w = axis_text_width(axes.x) + 8.0
+    for i in 0..axes.x.count {
+        val x = chart_x_at(series, plot, axis_tick(axes.x, i))
+        b = draw_cmd_line(b, UiRect { x: x, y: base, w: x, h: base + 3.0 }, theme.border, 1.0, false)
+        // The last text stays inside the chart.
+        val at = fmin(x - w * 0.5, area.x + area.w - w)
+        b = draw_cmd_text(
+            b,
+            UiRect { x: at, y: base + 4.0, w: w, h: 13.5 },
+            axis_text(axes.x, i),
+            centred,
+        )
+    }
+    if axes.x.count > 0 && len(series.x_label) > 0 {
+        b = draw_cmd_text(
+            b,
+            UiRect { x: plot.x, y: base + 18.0, w: plot.w, h: 13.5 },
+            series.x_label,
+            centred,
+        )
+    }
+    return b
 }
 
 def paint_chart(
@@ -4954,12 +5112,16 @@ def paint_chart(
     val series = list_get(tree.charts, node.data_idx)
     val accent = tone_color(theme, series.tone)
     val top_pad = if is_spark { 6.0 } else { 26.0 }
-    val plot_r = UiRect {
+    val area = UiRect {
         x: node.layout.x + 8.0,
         y: node.layout.y + top_pad,
         w: fmax(16.0, node.layout.w - 16.0),
-        h: fmax(12.0, node.layout.h - top_pad - 8.0),
+        h: fmax(12.0, node.layout.h - top_pad - (if is_spark { 8.0 } else { 4.0 })),
     }
+    var plot_r = area
+    val ends = number_range(series.ys)
+    var lo = ends.0
+    var hi = ends.1
     if !is_spark {
         b = draw_cmd_text(
             b,
@@ -4972,23 +5134,32 @@ def paint_chart(
             series.label,
             UiStyle { fg: theme.fg_muted, font_size: 12.0, bold: true },
         )
-        val mid_y = plot_r.y + plot_r.h * 0.5
-        b = draw_cmd_line(
-            b,
-            UiRect { x: plot_r.x, y: mid_y, w: plot_r.x + plot_r.w, h: mid_y },
-            theme.border,
-            1.0,
-            true,
-        )
+        val axes = chart_axes(series, area)
+        plot_r = axes.plot
+        lo = axes.lo
+        hi = axes.hi
+        b = paint_chart_axes(theme, series, area, axes, b)
     }
-    val pts = normalize_series_points(series, plot_r)
-    val fill_c = if series.fill { with_alpha(accent, 42) } else { rgba(0, 0, 0, 0) }
-    b = draw_cmd_push_clip(b, plot_r)
-    b = draw_cmd_polyline(b, pts.0, pts.1, accent, fill_c)
+    val (pxs, pys) = normalize_series_points(series, plot_r, lo, hi)
+    val none_c = rgba(0, 0, 0, 0)
+    // A pixel more on each side keeps the line whole at the highest value.
+    b = draw_cmd_push_clip(b, UiRect { x: plot_r.x - 1.0, y: plot_r.y - 1.0, w: plot_r.w + 2.0, h: plot_r.h + 2.0 })
+    val n = list_len(pxs)
+    if series.fill && n > 1 {
+        // Down to the bottom of the plot, not to the lowest point.
+        val base = plot_r.y + plot_r.h
+        val fxs = list(list_get(pxs, 0))
+        val fys = list(base)
+        for i in 0..n {
+            list_push(fxs, list_get(pxs, i))
+            list_push(fys, list_get(pys, i))
+        }
+        list_push(fxs, list_get(pxs, n - 1))
+        list_push(fys, base)
+        b = draw_cmd_polyline(b, fxs, fys, none_c, with_alpha(accent, 42))
+    }
+    b = draw_cmd_polyline(b, pxs, pys, accent, none_c)
     b = draw_cmd_pop_clip(b)
-    if !is_spark && list_len(series.ys) > 0 {
-        b = paint_chart_y_range(theme, series, plot_r, b)
-    }
     return emit_node_a11y(b, node)
 }
 

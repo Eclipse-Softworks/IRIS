@@ -1707,7 +1707,11 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
-            let (val, inner_ty) = self.lower_expr(&args[0])?;
+            let wanted = match self.wanted() {
+                Some(IrType::Atomic(inner)) => Some((**inner).clone()),
+                _ => None,
+            };
+            let (val, inner_ty) = self.lower_expr_for_expected_ty(&args[0], wanted.as_ref())?;
             let result_ty = IrType::Atomic(Box::new(inner_ty));
             let result = self.builder.fresh_value();
             self.builder.push_instr(
@@ -1776,7 +1780,7 @@ impl<'m> Lowerer<'m> {
                     span,
                 });
             };
-            let (value, value_ty) = self.lower_expr(&args[1])?;
+            let (value, value_ty) = self.lower_expr_for_expected_ty(&args[1], Some(&inner))?;
             if *inner != value_ty {
                 return Err(LowerError::TypeMismatch {
                     expected: hints::type_name(&inner),
@@ -1785,12 +1789,9 @@ impl<'m> Lowerer<'m> {
                 });
             }
             if adding {
-                if !matches!(
-                    *inner,
-                    IrType::Scalar(DType::I64 | DType::I32 | DType::F64 | DType::F32)
-                ) {
+                if !matches!(*inner, IrType::Scalar(kind) if kind != DType::Bool) {
                     return Err(LowerError::TypeMismatch {
-                        expected: "atomic<i64>, atomic<i32>, atomic<f64> or atomic<f32>".into(),
+                        expected: "an atomic number".into(),
                         found: format!("atomic<{}>", hints::type_name(&inner)),
                         span,
                     });

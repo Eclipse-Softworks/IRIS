@@ -1276,7 +1276,14 @@ val counter = atomic(0)
 atomic_store(counter, 10)
 val v = atomic_load(counter)
 atomic_add(counter, 1)
+
+val level: atomic<u8> = atomic(250)
+atomic_add(level, 6)              // stops the program: 256 is no u8 (E0409)
 ```
+
+An `atomic` holds a number of any type, a `bool` or another value; without an
+annotation it is an `atomic<i64>` or `atomic<f64>`. `atomic_add` takes and gives
+numbers and returns the sum.
 
 A `var` at the top level is program state. It gets its first value before `main`
 and has no lock. State that one thread changes while another may use it is a

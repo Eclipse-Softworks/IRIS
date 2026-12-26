@@ -39,12 +39,14 @@ here, the small ones only in their entries. Not every one of those was run again
 
 - **The interpreter** is the reference, not the fast way to run a program: see the
   measurements further down. `iris repl` and `iris profile` use it (#303, #304).
-- **Debugger:** stepping back works in interpreted sessions. In native ones it needs an
-  adapter that can (`rr`), and GDB on Windows cannot. With LLVM 23 on Windows, GDB 14 or
-  later is the adapter that was tested.
+- **Debugger:** stepping back works in interpreted and in native sessions. A native one
+  runs the program again up to the line before, so what the program did outside itself is
+  done twice, and it has to do the same again. It needs GDB 14 or later and a program
+  that the session started; only the first thread can go back (#304).
 - **`std.meta`** needs the compiler, so a native program reports that it is unavailable.
 - **`iris evolve-serve`:** the set of gateways is fixed when the service starts, and
-  state of some types needs a contract to be carried over (#76, #73).
+  state that holds a function, a channel, a task or a tensor needs a contract to be
+  carried over (#76, #73).
 - **The first start** of a new program takes longest. Windows checks every new program,
   about 0.7 s here, and far longer when its online check is slow: 24 s was seen on
   2026-12-26 (#319).
@@ -3723,11 +3725,16 @@ an `await`, and the memory of values made in a loop.
 - **State is per program, not per brought module.** A brought module's `var`
   declarations merge into the program by name; two with the same name are a
   compile error.
-- **Handoff types.** Evolution carries `i64`, `f64`, `bool`, `str`, lists of
-  those, and records of `f64`/`i64`/`bool` fields between generations. A
-  variable of another type (a map, a list of records, an option) is
-  re-initialised in the new generation, and the promotion says so; write a
-  manifest `state` contract (snapshot/import functions) to carry it yourself.
+- **Handoff types.** Evolution carries state of nearly every type from one
+  generation to the next (since 2026-12-27): numbers, text, lists, maps,
+  options, results, tuples, fixed arrays of up to 256 elements, records and
+  choices, generic and recursive ones too, and what an `atomic` or a `mutex`
+  holds. Not carried: a function, a `dyn`, a channel, a task, a tensor, and a
+  record that has `Drop`, because what those hold cannot be written down. Such a
+  variable is re-initialised in the new generation, and the promotion says so;
+  a manifest `state` contract (snapshot/import functions) carries it by hand. A
+  version in which such a type is made of something else, as when a variant
+  holds another type, is refused.
 - **Microcontrollers keep scalar state only.** `iris embedded` accepts `var`s
   of type `i64`, `f64` and `bool` (globals in `.bss`, initialised on the
   entry's first call); any other type is rejected because it needs the heap.
@@ -3748,20 +3755,20 @@ an `await`, and the memory of values made in a loop.
   the CMake project and the `dladdr` install discovery have not been compiled
   or run. On Windows only Cyclone DDS was exercised: `rmw_fastrtps_cpp.dll`
   does not load on the validation machine.
-- **One single-threaded executor per context.** No callback groups and no
-  multi-threaded executor; a long computation between `spin_once` calls delays
-  every callback of that context (rclcpp's /clock thread excepted).
+- **A context is served by the program unless told otherwise.** Then a long
+  calculation between two `spin_once` calls delays what arrives. Since
+  2026-12-27 `context_serve` gives the context a thread of its own, several
+  threads can take its events, and `group_create` makes sure that the events of
+  some sources are handled one at a time. That is one thread for each context:
+  it only takes messages in, and does not wait for the program's work.
 - **Decisions are policies, not callbacks.** IRIS code cannot run inside an
   rclcpp callback, so goal acceptance, cancel acceptance, lifecycle callback
   results and parameter validation are configured in advance
   (`action_server_create_with`, `lifecycle_set_result`, parameter
   descriptors). A program cannot, say, accept a goal by inspecting it.
-- **QoS** exposes history, depth, reliability and durability; deadline,
-  lifespan, liveliness and QoS events are absent.
-- **tf2 lookups do not block**, and there is no `waitForTransform`: spin and
-  retry (`tf_can_transform`).
-- **Sim time** is the standard `use_sim_time` parameter, but no test drives a
-  node from a /clock publisher.
+- **QoS** of topics is complete since 2026-12-27: history, depth, reliability,
+  durability, deadline, lifespan and liveliness, with `EVENT_QOS` for what the
+  middleware reports. Services and actions keep the defaults of ROS 2.
 - **Per-call cost** is unmeasured: each `std.ros2` call opens the bridge
   (an OS-cached load) and resolves its symbol.
 
@@ -6271,8 +6278,12 @@ backends for uneven, unordered, missing and single-point x values; with the
 `test_std_ui_host.iris` and `test_std_ui_components.iris` pass on both
 backends.
 
-**Limits:** the y labels are the series' minimum and maximum, not a
-gridded axis; there are no x-axis labels.
+**Since 2026-12-27** a line chart has axes: grid lines at round values (0, 20,
+40, or 0.75M, 1.00M), x values under the plot, and `x_label` for their name.
+Whole numbers get no ticks between them, fewer ticks are drawn where there is
+less room, and a very small chart has none. The area under a line reaches the
+bottom of the plot. A NaN is left out. `tests/ui_chart_points.rs` checks the
+values for 400 random ranges on both backends.
 
 ## 189. Nested patterns inside payloads — **FIXED**
 
@@ -7522,8 +7533,10 @@ nearest end, and NaN becomes 0.
 for each type and operation, gave the same output natively and interpreted. 100
 `par for` programs gave the same output with `--simd`. CUDA code is only
 generated and tested on the CPU.
+**Since 2026-12-27** an `atomic` holds any type of number, and `atomic_add`
+stops with E0409 when the sum does not fit: `tests/cases/atomics.txt`.
 **Limits:** `static_assert` computes in `i64` and `f64` whatever the declared
-type. Atomics are `i64`, `i32`, `f64` or `f32`. A tensor divided by zero element
+type. A tensor divided by zero element
 by element gives 0. `list_sum` takes `i64`, `i32` and floats.
 
 ## 242. A number that its type cannot hold, and the type of a constant — **FIXED**
@@ -8352,10 +8365,25 @@ Found 2026-12-25.
 
 All of these are measured now, and the report comes after the program ends, however it ends.
 
+**Since 2026-12-27** the threads that a program starts are measured too. The table adds their times
+to those of `main`, so a share can be above 100%, and says how many threads there were. The flame
+graph and the folded stacks show them under `[threads]`.
+
 **Verified** on Windows: `tests/profile_command.rs`.
-**Limits:** it measures the interpreter, so the proportions can differ in native code. Threads that
-the program starts are not measured. A function whose last act is to call itself runs as a loop and
-counts as one call.
+**Limits:** it measures the interpreter, so the proportions can differ in native code. A function
+whose last act is to call itself runs as a loop and counts as one call.
+
+**Stepping backwards in a native program** (2026-12-27). GDB on Windows cannot run a program in
+reverse. A program built for a debugging session now numbers its source lines as they begin, and
+`iris dap` goes back by running it again, in a second GDB, up to the line before. That took 0.4 to
+0.5 s a step for a small program. `stepBack` goes to the line before in the same function or its
+caller, `reverseContinue` to the breakpoint before, also a conditional one. Variables are as they
+were then, and nothing is printed twice: `tests/dap_native.rs`.
+**Limits:** what the program does outside itself (files, sockets, processes) is done once more. If
+it then takes another way, because of the time, a network or the order of its threads, the session
+says so. A value that was changed in the debugger is not changed again, and hit counts begin anew.
+Only the first thread can go back, and not in a process that the session was attached to. Tested
+with GDB on Windows; `lldb-dap` still depends on its own support for reverse execution.
 
 ## 305. A closed output stopped `iris` with an internal error — **FIXED**
 

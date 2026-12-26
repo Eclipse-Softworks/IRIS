@@ -528,9 +528,11 @@ fn state_name_of(func: &IrFunction, instr: &IrInstr) -> Option<String> {
 
 /// `emit_llvm_ir_for_binary` plus DWARF debug information mapping the code
 /// back to the files in `source_map` (see `compile_file_to_module_debug`).
+/// `count_lines`: for `iris dap`, whose sessions can step backwards.
 pub fn emit_llvm_ir_for_binary_debug(
     module: &IrModule,
     source_map: &crate::compiler::SourceMap,
+    count_lines: bool,
 ) -> Result<String, CodegenError> {
     struct Reset;
     impl Drop for Reset {
@@ -553,7 +555,10 @@ pub fn emit_llvm_ir_for_binary_debug(
         &policy,
     );
     Ok(crate::codegen::debug_info::attach_debug_info(
-        &ir, module, source_map,
+        &ir,
+        module,
+        source_map,
+        count_lines,
     ))
 }
 
@@ -3496,6 +3501,7 @@ fn emit_function_body(
         // The statement whose position the slot holds, if any; unknown at
         // a block's start, and again after any call.
         let mut loc_stored: Option<u32> = None;
+        let error_spans = func.error_spans(block);
         let mut call_loc_checked = false;
         let mut skip_instrs = borrowed_reads.get(&block.id).cloned().unwrap_or_default();
         skip_instrs.extend(field_writes.skip.get(&block.id).into_iter().flatten());
@@ -3529,8 +3535,7 @@ fn emit_function_body(
             };
 
             let at = module.source.as_deref().and_then(|src| {
-                func.error_span(block.id.0, instr_idx)
-                    .and_then(|byte| src.locate(byte).map(|loc| (byte, loc)))
+                error_spans[instr_idx].and_then(|byte| src.locate(byte).map(|loc| (byte, loc)))
             });
             let instr_loc = at
                 .map(|(_, (file, line, col))| pack_location(file, line, col))
@@ -11521,11 +11526,10 @@ fn needs_loc_slot(
         return false;
     };
     func.blocks().iter().any(|block| {
-        block.instrs.iter().enumerate().any(|(i, instr)| {
+        let spans = func.error_spans(block);
+        block.instrs.iter().zip(spans).any(|(instr, span)| {
             instr_can_fail_or_call(module, func, scalar_arrays, unboxed_map_gets, instr)
-                && func
-                    .error_span(block.id.0, i)
-                    .is_some_and(|byte| src.locate(byte).is_some())
+                && span.is_some_and(|byte| src.locate(byte).is_some())
         })
     })
 }
