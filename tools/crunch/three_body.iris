@@ -172,6 +172,20 @@ def main() -> i64 {
     val final_e = final_ke + final_pe;
     val total_drift = (final_e - e0) / e0;
 
+    // Invariants of the integration. Momentum starts at zero and the forces
+    // are pairwise equal and opposite, so it stays zero (to rounding), and
+    // the centre of mass stays at (0, 1/3). Energy is not asserted: this
+    // step size does not resolve the closest pass, and the drift printed
+    // above is large (-213% in a Python run of the same steps).
+    val px_total = m1 * vx1 + m2 * vx2 + m3 * vx3
+    val py_total = m1 * vy1 + m2 * vy2 + m3 * vy3
+    assert(abs(px_total) < 0.000000001 && abs(py_total) < 0.000000001, "momentum not conserved")
+    assert(abs((x1 + x2 + x3) / 3.0) < 0.000000001)
+    assert(abs((y1 + y2 + y3) / 3.0 - 1.0 / 3.0) < 0.000000001)
+    // The same steps in Python give these encounter statistics.
+    assert(close_encounters == 50)
+    assert(abs(min_separation - 0.011516507140313945) < 0.000000001)
+
     // Slingshot Identification: Which star has highest velocity?
     val v1_mag = sqrt(vx1*vx1 + vy1*vy1);
     val v2_mag = sqrt(vx2*vx2 + vy2*vy2);
@@ -186,14 +200,31 @@ def main() -> i64 {
     println(f"Symplectic Energy Conservation: Initial E = {e0:.4f}, Final E = {final_e:.4f} (Drift: {total_drift * 100.0:.3f}%)");
     println(f"Final Speeds: Star 1 = {v1_mag:.3f} | Star 2 = {v2_mag:.3f} | Star 3 = {v3_mag:.3f}");
 
-    val ejected_star = if v1_mag > v2_mag {
+    // Whether a star is leaving is a question about energy, not speed: a star
+    // is bound to the other two while its kinetic energy in the centre-of-mass
+    // frame is below what holds it. Printed as computed, with the caveat the
+    // drift above earns (known-issues #210).
+    val fastest = if v1_mag > v2_mag {
         if v1_mag > v3_mag { 1 } else { 3 }
     } else {
         if v2_mag > v3_mag { 2 } else { 3 }
     };
-    println(f"Chaos Outcome: Star {ejected_star} achieved gravitational slingshot escape velocity!");
-    println("Remaining stars formed an eccentric bound binary pair.");
+    val e1 = 0.5 * m1 * v1_mag * v1_mag - m1 * m2 / final_d12 - m1 * m3 / final_d13
+    val e2 = 0.5 * m2 * v2_mag * v2_mag - m1 * m2 / final_d12 - m2 * m3 / final_d23
+    val e3 = 0.5 * m3 * v3_mag * v3_mag - m1 * m3 / final_d13 - m2 * m3 / final_d23
+    val leaving = (if e1 > 0.0 { 1 } else { 0 }) + (if e2 > 0.0 { 1 } else { 0 })
+        + (if e3 > 0.0 { 1 } else { 0 })
+    println(f"Fastest star: {fastest} at {max(max(v1_mag, v2_mag), v3_mag):.3f} distance units per time unit")
+    println(f"Per-star energy (kinetic minus what binds it): {e1:.3f}, {e2:.3f}, {e3:.3f}")
+    println(f"Stars with energy above zero at the final step: {leaving} of 3")
+    println(f"Total energy drifted by {total_drift * 100.0:.1f}% over the run, so this")
+    println("classification is what the integration produced, not the physical outcome:")
+    println("at dt = 0.001 the closest pass (0.0115 apart) is not resolved.")
     println("===============================================================================");
+    // The classification follows from the three energies, whatever they are.
+    assert(leaving == (if e1 > 0.0 { 1 } else { 0 }) + (if e2 > 0.0 { 1 } else { 0 })
+        + (if e3 > 0.0 { 1 } else { 0 }))
+    assert(abs(total_drift) > 1.0, "the drift is no longer large; revisit the text above")
 
     0
 }

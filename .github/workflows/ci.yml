@@ -40,6 +40,30 @@ jobs:
   language-checks:
     uses: ./.github/workflows/v1-ci.yml
 
+  runtime-tsan:
+    name: Runtime ThreadSanitizer
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: bash scripts/check_runtime_tsan.sh
+
+  onnx-shim:
+    name: ONNX shim failures and leaks
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    env:
+      ORT_VERSION: 1.32.0
+      ORT_SHA256: bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Fetch ONNX Runtime
+        run: |
+          curl -fsSL -o ort.tgz "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz"
+          echo "${ORT_SHA256}  ort.tgz" | sha256sum -c -
+          tar xzf ort.tgz
+      - run: python3 scripts/check_onnx_shim.py --require --ort-lib "onnxruntime-linux-x64-${ORT_VERSION}/lib/libonnxruntime.so.${ORT_VERSION}"
+
   fmt:
     name: Formatting
     runs-on: ubuntu-latest
@@ -50,6 +74,8 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
+      - name: Test benchmark collection and regression alerts
+        run: python3 .github/scripts/test_benchmarks.py
 
   clippy:
     name: Clippy
@@ -68,6 +94,10 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-clippy-${{ hashFiles('**/Cargo.lock') }}
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Build compiler documentation with warnings denied
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --workspace --no-deps
 
   test:
     name: Test (${{ matrix.os }} ${{ matrix.arch }}${{ matrix.part && format(' {0}/{1}', matrix.part, matrix.total) || '' }})
@@ -180,19 +210,34 @@ jobs:
           shared-key: platform-${{ matrix.target }}
           cache-on-failure: true
 
+      # The TLS, evolution and UI tests load these libraries from the build folder.
       - name: Build
         if: ${{ !matrix.cross }}
-        run: cargo build --locked --target ${{ matrix.target }}
+        run: cargo build --locked -p iris -p iris_net_tls -p iris_evolve_host -p iris_ui_host --target ${{ matrix.target }}
 
       - name: Build (cross-compile)
         if: ${{ matrix.cross }}
         run: cargo build --locked --target ${{ matrix.target }}
 
-      - name: Run tests
+      - name: Run tests including the RC6 language freeze
         if: ${{ !matrix.cross }}
         shell: bash
         run: |
           python3 .github/scripts/platform_tests.py "${{ matrix.target }}" ${{ matrix.part || 1 }} ${{ matrix.total || 1 }} 2>&1 | tee platform-tests.log
+
+      # TensorFlow and LibTorch are run by hand before a release: docs/ml-backends.md.
+      - name: Run models with ONNX Runtime
+        if: ${{ matrix.target == 'x86_64-unknown-linux-gnu' }}
+        env:
+          ORT_VERSION: 1.32.0
+          ORT_SHA256: bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/ort.tgz" "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz"
+          echo "${ORT_SHA256}  $RUNNER_TEMP/ort.tgz" | sha256sum -c -
+          export IRIS_HOME="$RUNNER_TEMP/iris-home"
+          mkdir -p "$IRIS_HOME/sdks/onnxruntime"
+          tar xzf "$RUNNER_TEMP/ort.tgz" --strip-components=1 -C "$IRIS_HOME/sdks/onnxruntime"
+          cargo test --locked --target ${{ matrix.target }} --test ml_libraries -- --ignored onnx
 
       - name: Summarize failing Cargo targets including aborted processes
         if: failure() && !matrix.cross
@@ -218,6 +263,33 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+      - name: Verify interpreter and standalone native execution
+        if: ${{ !matrix.cross }}
+        shell: bash
+        run: |
+          compiler="target/${{ matrix.target }}/debug/iris"
+          python_bin=python3
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            compiler="$compiler.exe"
+            python_bin=python
+          fi
+          flags=()
+          if [[ "${{ matrix.target }}" == "x86_64-unknown-linux-gnu" ]]; then flags+=(--objects); fi
+          "$python_bin" scripts/check_portability.py "$compiler" "${flags[@]}"
+
+      - name: Check native memory balance during concurrent work
+        if: ${{ !matrix.cross && matrix.os != 'Windows' }}
+        run: python3 scripts/check_native_runtime.py --cycles 1000 --samples 3
+
+      - name: Check offline installer replacement on Windows
+        if: ${{ matrix.os == 'Windows' && !matrix.cross }}
+        shell: pwsh
+        run: ./installer/tests/download.ps1 -Compiler target/${{ matrix.target }}/debug/iris.exe
+
+      - name: Check offline installer replacement on Linux
+        if: ${{ matrix.os == 'Linux' && matrix.arch == 'x86_64' }}
+        run: bash installer/tests/download.sh
+
       - name: Run tests (cross — build only)
         if: ${{ matrix.cross }}
         run: echo "Cross-compiled target — tests run on native runners only"
@@ -236,6 +308,8 @@ jobs:
           package-manager-cache: false
           node-version: '22'
       - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
       - run: npm run compile
       - name: Package VSIX
         run: npx @vscode/vsce package --no-dependencies
@@ -365,7 +439,7 @@ jobs:
   pupil:
     name: Pupil gate
     if: always()
-    needs: [automation, native-checks, installation-checks, language-checks, fmt, clippy, test, extension, sanitize]
+    needs: [automation, native-checks, installation-checks, language-checks, runtime-tsan, onnx-shim, fmt, clippy, test, extension, sanitize]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}

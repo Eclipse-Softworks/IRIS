@@ -1,0 +1,1 @@
+def f(a: &mut i64,b: &mut i64) -> i64 { *a + *b } def bad(c: bool) -> i64 { var a = 1; var b = 2; val p = &mut a; val q = if c {p} else {&mut b}; f(p,q) }

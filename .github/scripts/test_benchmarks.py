@@ -11,7 +11,7 @@ from collect_benchmarks import mean_ms
 
 class BenchmarkChecks(unittest.TestCase):
     def test_units_and_ansi(self):
-        for mean, expected in [("20.0\u00b5s", 0.02), ("2.1ms", 2.1), ("2.066s", 2066)]:
+        for mean, expected in [("20.0\u00b5s", 0.02), ("20us", 0.02), ("2.1ms", 2.1), ("2.066s", 2066)]:
             with self.subTest(mean=mean):
                 row = f"  \x1b[1mTotal   1.0\u00b5s  {mean}  1ms  2.3s  0ms\x1b[0m"
                 self.assertAlmostEqual(mean_ms(row), expected)

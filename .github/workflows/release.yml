@@ -29,7 +29,7 @@ jobs:
       contents: read
 
   verify:
-    name: Verify release tag
+    name: Verify version and language behaviour
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -51,6 +51,29 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print(f"tag=v{version}", file=output)
               print(f"prerelease={str(prerelease).lower()}", file=output)
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install native build dependencies
+        run: |
+          bash .github/scripts/apt_install.sh build-essential pkg-config clang lld libx11-dev libxkbcommon-dev libwayland-dev
+      - name: Check the frozen RC6 language and standard library contracts
+        env:
+          IRIS_CLANG: /usr/bin/clang
+        run: |
+          cargo test --locked -p iris --test language_freeze --test stdlib_api --test ownership_lifetimes --test strict_record_ownership --test transactional_effects --test pkg_registry --test upgrade_logic
+      - name: Exercise repeated compilation after diagnostic errors
+        env:
+          IRIS_RELIABILITY_ROUNDS: '2500'
+        run: cargo test --locked -p iris --test compiler_reliability -- --nocapture
+      - name: Check compiler and run native and interpreter tests
+        env:
+          IRIS_CLANG: /usr/bin/clang
+        run: |
+          cargo check --locked --all-targets
+          cargo test --locked --lib --test iris_corpus --test assert_location --test differential
+          cargo test --locked --test diagnostic_quality --test runtime_errors --test stdlib_coverage --test stdlib_text_contracts --test stdlib_strict_effects
+          cargo test --locked --test native_sandbox_security
+          cargo test --locked --test ros2_live ros2_live_stdlib_contract -- --nocapture
 
   # ───────────────────────────── build matrix ─────────────────────────────
   build:
@@ -266,7 +289,7 @@ jobs:
                 done
 
                 # GCC CRT support files (crtbegin.o, libgcc.a, etc.)
-                GCC_LIB_DIR=$(find "$MSYS2_UCRT/lib/gcc/x86_64-w64-mingw32" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -rV | head -1)
+                GCC_LIB_DIR=$(find "$MSYS2_UCRT/lib/gcc/x86_64-w64-mingw32" -mindepth 1 -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -rV | head -1)
                 if [[ -n "$GCC_LIB_DIR" ]]; then
                   GCC_VER=$(basename "$GCC_LIB_DIR")
                   mkdir -p "toolchain/ucrt64/lib/gcc/x86_64-w64-mingw32/$GCC_VER"
@@ -322,7 +345,15 @@ jobs:
       - name: Build release binary and UI host
         shell: bash
         run: |
-          IRIS_WATCH_GIT=1 cargo build --locked --release --target ${{ matrix.target }}
+          if [[ "${{ matrix.target }}" == "x86_64-pc-windows-msvc" ]]; then
+            export IRIS_CLANG="$PWD/toolchain/llvm/bin/clang.exe"
+            export IRIS_MSYS2_INCLUDE="$PWD/toolchain/ucrt64/include"
+            IRIS_WATCH_GIT=1 IRIS_GENERATE_PREBUILT=1 cargo build --locked --release \
+              -p iris -p iris_ui_host -p iris_net_tls -p iris_ffi -p iris_evolve_host --target ${{ matrix.target }}
+            exit 0
+          fi
+          IRIS_WATCH_GIT=1 cargo build --locked --release \
+            -p iris -p iris_net_tls -p iris_evolve_host --target ${{ matrix.target }}
           if [[ "${{ matrix.target }}" == "aarch64-unknown-linux-gnu" ]]; then
             cargo build --locked --release -p iris_ui_host --target ${{ matrix.target }} || \
               echo "Skipping iris_ui_host on cross ARM64 Linux target without ARM64 X11/Wayland dev sysroot"
@@ -344,9 +375,12 @@ jobs:
           WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
-          & installer\windows\sign_windows.ps1 -Files `
-            "target\${{ matrix.target }}\release\iris.exe", `
-            "target\${{ matrix.target }}\release\iris_ui_host.dll"
+          $bin = "target\${{ matrix.target }}\release"
+          $files = @("$bin\iris.exe", "$bin\iris_ui_host.dll", "$bin\iris_net_tls.dll", "$bin\iris_evolve_host.dll")
+          if ('${{ matrix.target }}' -eq 'x86_64-pc-windows-msvc') {
+            $files += @("$bin\iris_evolution.dll")
+          }
+          & installer\windows\sign_windows.ps1 -Files $files
 
       - name: Sign macOS binaries (optional)
         if: github.event_name == 'push' && runner.os == 'macOS'
@@ -358,9 +392,7 @@ jobs:
         run: |
           mkdir -p macos-sign-stage
           cp -a "target/${{ matrix.target }}/release/iris" macos-sign-stage/
-          if [[ -f "target/${{ matrix.target }}/release/libiris_ui_host.dylib" ]]; then
-            cp -a "target/${{ matrix.target }}/release/libiris_ui_host.dylib" macos-sign-stage/
-          fi
+          cp -a "target/${{ matrix.target }}/release/"libiris_{ui_host,net_tls,evolve_host}.dylib macos-sign-stage/
           chmod +x installer/macos/sign_and_notarize.sh
           bash installer/macos/sign_and_notarize.sh sign-binaries macos-sign-stage
           cp -a macos-sign-stage/* "target/${{ matrix.target }}/release/"
@@ -379,11 +411,16 @@ jobs:
           # 1. Stage lightweight assets (relocatable bin/ + share/iris/ layout)
           mkdir -p staging-light/bin staging-light/share/iris
           cp "target/${{ matrix.target }}/release/${BIN}" staging-light/bin/
-          for ui_lib in iris_ui_host.dll libiris_ui_host.so libiris_ui_host.dylib; do
-            if [[ -f "target/${{ matrix.target }}/release/${ui_lib}" ]]; then
-              cp "target/${{ matrix.target }}/release/${ui_lib}" staging-light/bin/
-            fi
-          done
+          case "${{ matrix.target }}" in
+            *windows*) PREFIX=iris_ SUFFIX=dll ;;
+            *darwin*) PREFIX=libiris_ SUFFIX=dylib ;;
+            *) PREFIX=libiris_ SUFFIX=so ;;
+          esac
+          cp "target/${{ matrix.target }}/release/${PREFIX}"{net_tls,evolve_host}".${SUFFIX}" staging-light/bin/
+          # The cross-built ARM64 Linux archive may lack the UI library.
+          if [[ -f "target/${{ matrix.target }}/release/${PREFIX}ui_host.${SUFFIX}" ]]; then
+            cp "target/${{ matrix.target }}/release/${PREFIX}ui_host.${SUFFIX}" staging-light/bin/
+          fi
           if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
             for vc in VCRUNTIME140.dll VCRUNTIME140_1.dll MSVCP140.dll; do
               if [[ -f "C:/Windows/System32/$vc" ]]; then
@@ -392,6 +429,10 @@ jobs:
             done
           fi
           cp -r examples staging-light/ 2>/dev/null || true
+          if [[ "${{ matrix.target }}" == "x86_64-pc-windows-msvc" ]]; then
+            cp installer/install.ps1 staging-light/
+            cp "target/${{ matrix.target }}/release/iris_evolution.dll" staging-light/bin/
+          fi
           cp LICENSE staging-light/
           cp LLVM_VERSION staging-light/
           cp LLVM_VERSION staging-light/share/iris/
@@ -418,6 +459,15 @@ jobs:
             echo "ASSET=${ARCHIVE}.tar.gz" >> "$GITHUB_ENV"
             echo "LIGHT_ASSET=${LIGHT_ARCHIVE}.tar.gz" >> "$GITHUB_ENV"
           fi
+
+      - name: Verify both packaged Windows x64 compilers
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          python installer/tests/installed_cli.py $env:LIGHT_ASSET --version $version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python installer/tests/installed_cli.py $env:ASSET --version $version --bundled
 
       - name: Upload full artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -555,14 +605,16 @@ jobs:
           cp "$BIN" "target/release/"
           chmod +x "target/release/iris" 2>/dev/null || true
 
-          # Copy bundled UI host library if present
-          for ui_name in iris_ui_host.dll libiris_ui_host.so libiris_ui_host.dylib; do
-            UI_FOUND=$(find extracted -name "$ui_name" -type f | head -1 || true)
-            if [ -n "$UI_FOUND" ]; then
-              cp "$UI_FOUND" "target/release/"
-              chmod 755 "target/release/$ui_name" 2>/dev/null || true
-              echo "  Copied $ui_name -> target/release/"
-            fi
+          # Copy the bundled libraries that programs load
+          for helper in ui_host net_tls evolve_host; do
+            for lib in "iris_$helper.dll" "libiris_$helper.so" "libiris_$helper.dylib"; do
+              FOUND=$(find extracted -name "$lib" -type f | head -1 || true)
+              if [ -n "$FOUND" ]; then
+                cp "$FOUND" "target/release/"
+                chmod 755 "target/release/$lib" 2>/dev/null || true
+                echo "  Copied $lib -> target/release/"
+              fi
+            done
           done
 
           # Extract the bundled LLVM toolchain so installer scripts can package it.
@@ -788,9 +840,9 @@ jobs:
       id-token: write
       attestations: write
     name: Create GitHub Release
+    needs: [verify, qualification, build, installers, extension]
     outputs:
       prerelease: ${{ needs.verify.outputs.prerelease }}
-    needs: [verify, qualification, build, installers, extension]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

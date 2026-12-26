@@ -9,7 +9,7 @@
 # ──────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
-VERSION="1.1.0-rc3"
+VERSION="1.1.0-rc6"
 ARCH="amd64"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -58,10 +58,13 @@ if [[ ! -f "$IRIS_BIN" ]]; then
 else
     echo "[1/5] Using existing release binary."
 fi
-UI_HOST_LIB="$ROOT/target/release/libiris_ui_host.so"
-if [[ ! -f "$UI_HOST_LIB" && "$ARCH" == "$(uname -m)" ]]; then
-    (cd "$ROOT" && cargo build --release -p iris_ui_host) || true
-fi
+# Libraries that IRIS programs load when they need them.
+HELPERS=(ui_host net_tls evolve_host)
+for helper in "${HELPERS[@]}"; do
+    if [[ ! -f "$ROOT/target/release/libiris_$helper.so" && "$ARCH" == "$(uname -m)" ]]; then
+        (cd "$ROOT" && cargo build --release -p "iris_$helper") || true
+    fi
+done
 
 # ── Stage files ───────────────────────────────────────────────────────────
 echo "[2/5] Staging files..."
@@ -71,12 +74,15 @@ cp "$IRIS_BIN" "$PKG_DIR/usr/bin/iris"
 chmod 755 "$PKG_DIR/usr/bin/iris"
 strip "$PKG_DIR/usr/bin/iris" 2>/dev/null || true
 
-# UI host shared library (if available)
-if [[ -f "$UI_HOST_LIB" ]]; then
-    cp "$UI_HOST_LIB" "$PKG_DIR/usr/share/iris/libiris_ui_host.so"
-    chmod 755 "$PKG_DIR/usr/share/iris/libiris_ui_host.so"
-    echo "  Bundled libiris_ui_host.so"
-fi
+for helper in "${HELPERS[@]}"; do
+    lib="libiris_$helper.so"
+    if [[ -f "$ROOT/target/release/$lib" ]]; then
+        cp "$ROOT/target/release/$lib" "$PKG_DIR/usr/share/iris/$lib"
+        echo "  Bundled $lib"
+    else
+        echo "  Warning: $lib was not built, so the package leaves it out" >&2
+    fi
+done
 
 # Get installed size in KB
 INSTALLED_SIZE=$(du -sk "$PKG_DIR" | awk '{print $1}')
@@ -117,7 +123,7 @@ fi
 # ── Generate man page ────────────────────────────────────────────────────
 echo "[3/5] Generating man page..."
 cat > "$PKG_DIR/usr/share/man/man1/iris.1" << 'MANEOF'
-.TH IRIS 1 "2026" "iris 1.1.0-rc3" "IRIS Language"
+.TH IRIS 1 "2026" "iris 1.1.0-rc6" "IRIS Language"
 .SH NAME
 iris \- IRIS programming language compiler and toolchain
 .SH SYNOPSIS
@@ -224,9 +230,7 @@ echo "[5/5] Building .deb package..."
 find "$PKG_DIR" -type d -exec chmod 755 {} \;
 find "$PKG_DIR" -type f -exec chmod 644 {} \;
 chmod 755 "$PKG_DIR/usr/bin/iris"
-if [[ -f "$PKG_DIR/usr/share/iris/libiris_ui_host.so" ]]; then
-    chmod 755 "$PKG_DIR/usr/share/iris/libiris_ui_host.so"
-fi
+find "$PKG_DIR/usr/share/iris" -maxdepth 1 -name 'libiris_*.so' -exec chmod 755 {} \;
 if [[ -d "$PKG_DIR/usr/share/iris/toolchain/llvm/bin" ]]; then
     find "$PKG_DIR/usr/share/iris/toolchain/llvm/bin" -type f -exec chmod 755 {} \;
 fi

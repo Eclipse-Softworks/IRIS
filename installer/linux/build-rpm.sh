@@ -14,7 +14,7 @@
 # ──────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
-VERSION="1.1.0-rc3"
+VERSION="1.1.0-rc6"
 ARCH="x86_64"
 RELEASE="1"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -70,11 +70,17 @@ mkdir -p "$BUILDROOT/usr/share/doc/iris"
 
 cp "$IRIS_BIN" "$BUILDROOT/usr/bin/iris"
 chmod 755 "$BUILDROOT/usr/bin/iris"
-UI_HOST_LIB="$ROOT/target/release/libiris_ui_host.so"
-if [[ -f "$UI_HOST_LIB" ]]; then
-    cp "$UI_HOST_LIB" "$BUILDROOT/usr/share/iris/libiris_ui_host.so"
-    chmod 755 "$BUILDROOT/usr/share/iris/libiris_ui_host.so"
-fi
+# Libraries that IRIS programs load when they need them.
+HELPERS=(ui_host net_tls evolve_host)
+for helper in "${HELPERS[@]}"; do
+    lib="libiris_$helper.so"
+    if [[ -f "$ROOT/target/release/$lib" ]]; then
+        cp "$ROOT/target/release/$lib" "$BUILDROOT/usr/share/iris/$lib"
+        chmod 755 "$BUILDROOT/usr/share/iris/$lib"
+    else
+        echo "  Warning: $lib was not built, so the package leaves it out" >&2
+    fi
+done
 cp -r "$ROOT/examples/"* "$BUILDROOT/usr/share/iris/examples/" 2>/dev/null || true
 if [[ -d "$ROOT/toolchain" ]]; then
     cp -a "$ROOT/toolchain/"* "$BUILDROOT/usr/share/iris/toolchain/" 2>/dev/null || true
@@ -90,10 +96,14 @@ STAGED_DATA="$DIST_DIR/staged-data"
 mkdir -p "$STAGED_BIN" "$STAGED_DATA/examples" "$STAGED_DATA/toolchain"
 cp "$IRIS_BIN" "$STAGED_BIN/iris"
 chmod 755 "$STAGED_BIN/iris"
-if [[ -f "$UI_HOST_LIB" ]]; then
-    cp "$UI_HOST_LIB" "$STAGED_DATA/libiris_ui_host.so"
-    chmod 755 "$STAGED_DATA/libiris_ui_host.so"
-fi
+for helper in "${HELPERS[@]}"; do
+    lib="libiris_$helper.so"
+    # A copy from an earlier build must not end up in this package.
+    rm -f "$STAGED_DATA/$lib"
+    if [[ -f "$ROOT/target/release/$lib" ]]; then
+        cp "$ROOT/target/release/$lib" "$STAGED_DATA/$lib"
+    fi
+done
 cp -r "$ROOT/examples/"* "$STAGED_DATA/examples/" 2>/dev/null || true
 if [[ -d "$ROOT/toolchain" ]]; then
     cp -a "$ROOT/toolchain/"* "$STAGED_DATA/toolchain/" 2>/dev/null || true
@@ -166,10 +176,12 @@ mkdir -p %{buildroot}/usr/share/iris/toolchain
 mkdir -p %{buildroot}/usr/share/doc/iris
 cp %{_topdir}/../staged-bin/iris %{buildroot}/usr/bin/iris
 chmod 755 %{buildroot}/usr/bin/iris
-if [ -f "%{_topdir}/../staged-data/libiris_ui_host.so" ]; then
-    cp "%{_topdir}/../staged-data/libiris_ui_host.so" %{buildroot}/usr/share/iris/libiris_ui_host.so
-    chmod 755 %{buildroot}/usr/share/iris/libiris_ui_host.so
-fi
+for lib in libiris_ui_host.so libiris_net_tls.so libiris_evolve_host.so; do
+    if [ -f "%{_topdir}/../staged-data/\$lib" ]; then
+        cp "%{_topdir}/../staged-data/\$lib" "%{buildroot}/usr/share/iris/\$lib"
+        chmod 755 "%{buildroot}/usr/share/iris/\$lib"
+    fi
+done
 cp -r %{_topdir}/../staged-data/examples/* %{buildroot}/usr/share/iris/examples/ 2>/dev/null || true
 cp -a %{_topdir}/../staged-data/toolchain/* %{buildroot}/usr/share/iris/toolchain/ 2>/dev/null || true
 cp %{_topdir}/../staged-data/LLVM_VERSION %{buildroot}/usr/share/iris/ 2>/dev/null || true

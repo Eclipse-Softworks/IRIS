@@ -94,6 +94,33 @@ jobs:
       - name: Build debug compiler
         run: cargo build --locked --verbose
 
+      - name: Check interpreter and standalone runtime on this host
+        shell: bash
+        run: |
+          compiler=target/debug/iris
+          python_bin=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            compiler+=.exe
+            python_bin=python
+          fi
+          "$python_bin" scripts/check_portability.py "$compiler" 2>&1 | tee portability.log
+
+      - name: Verify installed Unix compiler, replacement and standalone execution
+        if: matrix.shell_family == 'unix'
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
+          test -n "$version"
+          bash installer/tests/installed_unix.sh target/debug/iris "$version" tests/fixtures/portable_runtime.iris 2>&1 | tee -a portability.log
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: portability-${{ matrix.label }}
+          path: portability.log
+          if-no-files-found: warn
+          retention-days: 14
+
       - name: Native regression tests (Unix)
         if: matrix.shell_family == 'unix'
         run: |
@@ -126,10 +153,10 @@ jobs:
       - name: Native example smoke (Unix)
         if: matrix.shell_family == 'unix'
         run: |
-          ${{ matrix.timeout_cmd }} 120s ./target/debug/iris run examples/01_basics/control_flow.iris
-          ${{ matrix.timeout_cmd }} 120s ./target/debug/iris run examples/02_functions/closures.iris
-          ${{ matrix.timeout_cmd }} 120s ./target/debug/iris run examples/07_ml/neural_layer.iris
-          ${{ matrix.timeout_cmd }} 120s ./target/debug/iris run examples/05_concurrency/task_groups.iris
+          ${{ matrix.timeout_cmd }} 120s ./target/debug/iris run examples/01_basics/control_flow.iris < /dev/null
+          ${{ matrix.timeout_cmd }} 120s ./target/debug/iris run examples/02_functions/closures.iris < /dev/null
+          ${{ matrix.timeout_cmd }} 120s ./target/debug/iris run examples/07_ml/neural_layer.iris < /dev/null
+          ${{ matrix.timeout_cmd }} 120s ./target/debug/iris run examples/05_concurrency/task_groups.iris < /dev/null
           ${{ matrix.timeout_cmd }} 120s ./target/debug/iris run projects/job_pipeline/main.iris
           IRIS_SOAK_DURATION_MS=5000 IRIS_SOAK_REPORT_MS=1000 ${{ matrix.timeout_cmd }} 60s ./target/debug/iris run examples/05_concurrency/runtime_soak.iris
 
@@ -151,6 +178,7 @@ jobs:
             $psi.RedirectStandardOutput = $true
             $psi.RedirectStandardError = $true
             $psi.RedirectStandardInput = $true
+            # Examples ask for input; a closed stdin selects their defaults.
 
             foreach ($key in $ExtraEnv.Keys) {
               $psi.EnvironmentVariables[$key] = [string]$ExtraEnv[$key]

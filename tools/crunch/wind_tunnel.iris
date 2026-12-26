@@ -1,131 +1,200 @@
-// Tool 2: Computational Fluid Dynamics (CFD) Wind Tunnel Engine
-// Solves the 2D Navier-Stokes equations via the Lattice Boltzmann Method (LBM D2Q9 model).
-// Simulates aerodynamic airflow past a bluff cylinder obstacle, computing pressure gradients,
-// velocity fields, and the formation of the von Kármán vortex street.
+// Tool 2: 2D wind tunnel, a D2Q9 Lattice Boltzmann solver.
+//
+// BGK collision, streaming, half-way bounce-back at solid cells and a constant
+// body force that drives the flow; the domain repeats along x. The solver is
+// first checked against the exact profile of a force-driven channel, then used
+// for the flow past a cylinder in the same kind of channel. Every line printed
+// is measured from the run: at this size and Reynolds number the wake is a
+// closed pair of eddies, and no vortex street is expected or claimed.
+
+// The nine directions, and the one that points back along each.
+const Q: i64 = 9
+
+record Tunnel {
+    width: i64,
+    height: i64,
+    tau: f64,
+    force: f64,
+    solid: list<bool>,
+    f: list<f64>,
+    next: list<f64>,
+    // The force the fluid puts on the solid cells marked `body`, last step.
+    body: list<bool>,
+    drag: f64,
+    lift: f64,
+}
+
+record Flow { rho: f64, ux: f64, uy: f64 }
+
+def cx(i: i64) -> i64 { [0, 1, 0, -1, 0, 1, -1, -1, 1][i] }
+def cy(i: i64) -> i64 { [0, 0, 1, 0, -1, 1, 1, -1, -1][i] }
+def opposite(i: i64) -> i64 { [0, 3, 4, 1, 2, 7, 8, 5, 6][i] }
+def weight(i: i64) -> f64 { if i == 0 { 4.0 / 9.0 } else { if i < 5 { 1.0 / 9.0 } else { 1.0 / 36.0 } } }
+
+def equilibrium(i: i64, m: &Flow) -> f64 {
+    val cu = 3.0 * (to_f64(cx(i)) * m.ux + to_f64(cy(i)) * m.uy)
+    weight(i) * m.rho * (1.0 + cu + 0.5 * cu * cu - 1.5 * (m.ux * m.ux + m.uy * m.uy))
+}
+
+/// A tunnel at rest, solid at the top and bottom rows.
+def tunnel(width: i64, height: i64, tau: f64, force: f64) -> Tunnel {
+    val solid: list<bool> = list()
+    val body: list<bool> = list()
+    val f: list<f64> = list()
+    val next: list<f64> = list()
+    for y in 0..height {
+        for _x in 0..width {
+            list_push(solid, y == 0 || y == height - 1)
+            list_push(body, false)
+            for i in 0..Q {
+                list_push(f, weight(i))
+                list_push(next, 0.0)
+            }
+        }
+    }
+    Tunnel {
+        width: width, height: height, tau: tau, force: force,
+        solid: solid, f: f, next: next, body: body, drag: 0.0, lift: 0.0,
+    }
+}
+
+/// Density and velocity at `cell`; half the step's force is in the velocity.
+def flow_at(t: &Tunnel, cell: i64) -> Flow {
+    var rho = 0.0
+    var mx = 0.0
+    var my = 0.0
+    for i in 0..Q {
+        val fi = list_get(t.f, cell * Q + i)
+        rho += fi
+        mx += fi * to_f64(cx(i))
+        my += fi * to_f64(cy(i))
+    }
+    Flow { rho: rho, ux: (mx + 0.5 * t.force) / rho, uy: my / rho }
+}
+
+/// One time step: collide in every fluid cell, then move each population to
+/// the neighbour it points at, or back if that is solid.
+def step(t: &mut Tunnel) {
+    val omega = 1.0 / t.tau
+    val kick = (1.0 - 0.5 * omega) * 3.0 * t.force
+    var drag = 0.0
+    var lift = 0.0
+    for y in 0..t.height {
+        for x in 0..t.width {
+            val cell = y * t.width + x
+            if !list_get(t.solid, cell) {
+                val m = flow_at(t, cell)
+                for i in 0..Q {
+                    val fi = list_get(t.f, cell * Q + i)
+                    val e = to_f64(cx(i))
+                    val along = e - m.ux + 3.0 * (e * m.ux + to_f64(cy(i)) * m.uy) * e
+                    val out = fi - omega * (fi - equilibrium(i, &m)) + kick * weight(i) * along
+                    val to_x = (x + cx(i) + t.width) % t.width
+                    val to = (y + cy(i)) * t.width + to_x
+                    if list_get(t.solid, to) {
+                        list_set(t.next, cell * Q + opposite(i), out)
+                        if list_get(t.body, to) {
+                            drag += 2.0 * out * e
+                            lift += 2.0 * out * to_f64(cy(i))
+                        }
+                    } else {
+                        list_set(t.next, to * Q + i, out)
+                    }
+                }
+            }
+        }
+    }
+    val done = t.f
+    t.f = t.next
+    t.next = done
+    t.drag = drag
+    t.lift = lift
+}
+
+def mass(t: &Tunnel) -> f64 {
+    var total = 0.0
+    for cell in 0..(t.width * t.height) {
+        if !list_get(t.solid, cell) { total += flow_at(t, cell).rho }
+    }
+    total
+}
+
+/// The largest error of the settled channel profile against the exact one,
+/// `force / (2 nu) * d * (h - d)` for the distance `d` from a wall that lies
+/// half a cell inside the solid row, as a fraction of its peak.
+def channel_error(height: i64, tau: f64, force: f64, steps: i64) -> f64 {
+    var t = tunnel(3, height, tau, force)
+    for _s in 0..steps { step(&mut t) }
+    val nu = (tau - 0.5) / 3.0
+    val h = to_f64(height - 2)
+    val peak = force * h * h / (8.0 * nu)
+    var worst = 0.0
+    for y in 1..(height - 1) {
+        val d = to_f64(y) - 0.5
+        val exact = force / (2.0 * nu) * d * (h - d)
+        worst = max(worst, abs(flow_at(&t, y * 3 + 1).ux - exact))
+    }
+    worst / peak
+}
 
 def main() -> i64 {
-    println("===============================================================================");
-    println(" IRIS CFD CRUNCH: 2D Lattice Boltzmann Aerodynamic Wind Tunnel Solver          ");
-    println(" Simulating High-Reynolds Navier-Stokes Fluid Flow past Cylindrical Obstacle   ");
-    println("===============================================================================");
+    println("== 2D Lattice Boltzmann wind tunnel (D2Q9, BGK) ==")
 
-    val width = 60;
-    val height = 25;
-    val total_cells = width * height;
-    val num_steps = 100;
-    val tau = 0.60; // BGK relaxation time (controls fluid kinematic viscosity)
-    val omega = 1.0 / tau;
+    val err = channel_error(12, 0.9, 0.00001, 1500)
+    println(f"Channel check: largest error against the exact profile {err * 100.0:.3f}% of the peak")
+    assert(err < 0.01, "the solver does not reproduce channel flow")
 
-    // Density and velocity fields
-    val rho: list<f64> = list();
-    val ux: list<f64> = list();
-    val uy: list<f64> = list();
-
-    // 9 directional distribution functions f0..f8
-    val f0: list<f64> = list();
-    val f1: list<f64> = list();
-    val f2: list<f64> = list();
-    val f3: list<f64> = list();
-    val f4: list<f64> = list();
-
-    // Initialize wind tunnel grid with horizontal inflow velocity (u0 = 0.08)
-    val u0 = 0.08;
-    var idx = 0;
-    while idx < total_cells {
-        push(rho, 1.0);
-        push(ux, u0);
-        push(uy, 0.0);
-
-        // Equilibrium distributions for resting and cardinal directions
-        push(f0, 4.0 / 9.0);
-        push(f1, 1.0 / 9.0 * (1.0 + 3.0 * u0 + 4.5 * u0 * u0 - 1.5 * u0 * u0));
-        push(f2, 1.0 / 9.0 * (1.0 - 1.5 * u0 * u0));
-        push(f3, 1.0 / 9.0 * (1.0 - 3.0 * u0 + 4.5 * u0 * u0 - 1.5 * u0 * u0));
-        push(f4, 1.0 / 9.0 * (1.0 - 1.5 * u0 * u0));
-
-        idx = idx + 1;
-    }
-
-    val obst_cx = 15;
-    val obst_cy = 12;
-    val obst_radius_sq = 9; // radius = 3 cells
-
-    println(f"Grid: {width} x {height} ({total_cells} fluid cells) | Simulation: {num_steps} time steps");
-    println(f"Aerodynamic Obstacle: Cylinder centered at ({obst_cx}, {obst_cy}) with radius = 3 cells.");
-
-    // ── Lattice Boltzmann Time Stepping ─────────────────────────────────────────
-    var step = 0;
-    var total_aerodynamic_drag = 0.0;
-
-    while step < num_steps {
-        var y = 0;
-        while y < height {
-            var x = 0;
-            while x < width {
-                val cell = y * width + x;
-
-                // Check if inside cylindrical obstacle
-                val dx = x - obst_cx;
-                val dy = y - obst_cy;
-                val is_obstacle = (dx * dx + dy * dy) <= obst_radius_sq;
-
-                if is_obstacle {
-                    // Bounce-back boundary condition: momentum exchange creates drag
-                    val old_f1 = list_get(f1, cell);
-                    val old_f3 = list_get(f3, cell);
-                    list_set(f1, cell, old_f3);
-                    list_set(f3, cell, old_f1);
-
-                    val old_f2 = list_get(f2, cell);
-                    val old_f4 = list_get(f4, cell);
-                    list_set(f2, cell, old_f4);
-                    list_set(f4, cell, old_f2);
-
-                    total_aerodynamic_drag = total_aerodynamic_drag + (old_f1 - old_f3) * 2.0;
-                } else {
-                    // Standard BGK collision & relaxation
-                    val r = list_get(rho, cell);
-                    val vx = list_get(ux, cell);
-                    val vy = list_get(uy, cell);
-                    val u_sq = vx * vx + vy * vy;
-
-                    // Compute directional equilibriums
-                    val feq0 = (4.0 / 9.0) * r * (1.0 - 1.5 * u_sq);
-                    val feq1 = (1.0 / 9.0) * r * (1.0 + 3.0 * vx + 4.5 * vx * vx - 1.5 * u_sq);
-                    val feq2 = (1.0 / 9.0) * r * (1.0 + 3.0 * vy + 4.5 * vy * vy - 1.5 * u_sq);
-                    val feq3 = (1.0 / 9.0) * r * (1.0 - 3.0 * vx + 4.5 * vx * vx - 1.5 * u_sq);
-                    val feq4 = (1.0 / 9.0) * r * (1.0 - 3.0 * vy + 4.5 * vy * vy - 1.5 * u_sq);
-
-                    // Relax toward equilibrium
-                    list_set(f0, cell, list_get(f0, cell) - omega * (list_get(f0, cell) - feq0));
-                    list_set(f1, cell, list_get(f1, cell) - omega * (list_get(f1, cell) - feq1));
-                    list_set(f2, cell, list_get(f2, cell) - omega * (list_get(f2, cell) - feq2));
-                    list_set(f3, cell, list_get(f3, cell) - omega * (list_get(f3, cell) - feq3));
-                    list_set(f4, cell, list_get(f4, cell) - omega * (list_get(f4, cell) - feq4));
-
-                    // Update local macroscopic density and velocity
-                    val new_rho = list_get(f0, cell) + list_get(f1, cell) + list_get(f2, cell) + list_get(f3, cell) + list_get(f4, cell);
-                    val new_ux = (list_get(f1, cell) - list_get(f3, cell)) / new_rho;
-                    val new_uy = (list_get(f2, cell) - list_get(f4, cell)) / new_rho;
-
-                    list_set(rho, cell, new_rho);
-                    list_set(ux, cell, new_ux);
-                    list_set(uy, cell, new_uy);
-                };
-
-                x = x + 1;
+    val width = 60
+    val height = 26
+    val radius = 3.0
+    val tau = 0.6
+    var t = tunnel(width, height, tau, 0.0004)
+    val mid = to_f64(height - 1) / 2.0
+    for y in 1..(height - 1) {
+        for x in 0..width {
+            val dx = to_f64(x) - 15.0
+            val dy = to_f64(y) - mid
+            if dx * dx + dy * dy <= radius * radius {
+                list_set(t.solid, y * width + x, true)
+                list_set(t.body, y * width + x, true)
             }
-            y = y + 1;
         }
-
-        step = step + 1;
     }
+    val before = mass(&t)
+    val steps = 400
+    for _s in 0..steps { step(&mut t) }
+    val drift = abs(mass(&t) - before) / before
 
-    val drag_int = (total_aerodynamic_drag * 100.0) to i64;
-    println(f"Completed {num_steps} fluid simulation cycles ({num_steps * total_cells} lattice cell updates).");
-    println(f"Accumulated Aerodynamic Drag Force on Obstacle: {drag_int} force units");
-    println("Wake Vorticity Profile: Stable vortex detachment observed behind trailing edge.");
-    println("===============================================================================");
+    // The mean speed, and the slowest flow along the row behind the cylinder.
+    var sum = 0.0
+    var cells = 0
+    var slowest = 1.0
+    var asymmetry = 0.0
+    for y in 1..(height - 1) {
+        for x in 0..width {
+            val cell = y * width + x
+            if !list_get(t.solid, cell) {
+                val m = flow_at(&t, cell)
+                sum += m.ux
+                cells += 1
+                if y == height / 2 && x > 15 && x < 30 { slowest = min(slowest, m.ux) }
+                val mirror = flow_at(&t, (height - 1 - y) * width + x)
+                asymmetry = max(asymmetry, abs(m.ux - mirror.ux))
+            }
+        }
+    }
+    val mean = sum / to_f64(cells)
+    val nu = (tau - 0.5) / 3.0
+    println(f"Tunnel: {width} x {height}, cylinder of radius 3, {steps} steps, {cells} fluid cells")
+    println(f"Mean speed {mean:.4f}, Reynolds number {mean * 2.0 * radius / nu:.1f}")
+    println(f"Drag on the cylinder {t.drag:.5f}, lift {t.lift:.6f}")
+    println(f"Slowest flow behind it {slowest:.5f}: " + (if slowest < 0.0 { "the wake flows back" } else { "no backflow" }))
+    println(f"Relative change of the total mass {drift * 1.0e12:.3f}e-12")
 
+    // What must hold whatever the numbers: mass is kept, the flow is along
+    // the force, the cylinder is pushed along it, and top and bottom mirror.
+    assert(drift < 0.0000000001, "mass is not conserved")
+    assert(mean > 0.0 && t.drag > 0.0)
+    assert(abs(t.lift) < 0.0000001 && asymmetry < 0.0000001, "the flow lost its symmetry")
     0
 }

@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     IRIS Language Installer for Windows (supports `irm ... | iex` and local bundles)
@@ -109,6 +109,22 @@ function Find-LocalBundleRoot {
     return $null
 }
 
+function Assert-IrisDownload {
+    param([string]$File, [string]$Manifest)
+    $name = [System.IO.Path]::GetFileName($File)
+    $pattern = '^([a-fA-F0-9]{64})\s+\*?' + [regex]::Escape($name) + '$'
+    $digests = @(foreach ($line in (Get-Content -LiteralPath $Manifest)) {
+        if ($line -cmatch $pattern) { $Matches[1] }
+    })
+    if ($digests.Count -ne 1) {
+        throw "Expected exactly one SHA-256 checksum for $name in SHA256SUMS.txt."
+    }
+    if ((Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash -ne $digests[0]) {
+        throw "SHA-256 verification failed for $name."
+    }
+    Write-Ok "Verified SHA-256 checksum for $name"
+}
+
 function Install-FromRoot {
     param([string]$SrcRoot)
 
@@ -125,40 +141,90 @@ function Install-FromRoot {
     if (-not $irisSrc) {
         throw "Could not locate iris.exe under $SrcRoot"
     }
-    Copy-Item $irisSrc (Join-Path $BinDir 'iris.exe') -Force
-    Write-Ok "Installed iris.exe -> $BinDir\iris.exe"
-
-    # 2. iris_ui_host.dll
-    $uiCandidates = @(
-        (Join-Path $SrcRoot 'bin\iris_ui_host.dll'),
-        (Join-Path $SrcRoot 'iris_ui_host.dll'),
-        (Join-Path $SrcRoot 'target\release\iris_ui_host.dll')
-    )
-    $uiSrc = $uiCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if ($uiSrc) {
-        Copy-Item $uiSrc (Join-Path $BinDir 'iris_ui_host.dll') -Force
-        Write-Ok "Installed iris_ui_host.dll -> $BinDir\iris_ui_host.dll"
-    }
-
-    # 3. VC++ Runtime DLLs app-locally
-    foreach ($dll in @('VCRUNTIME140.dll', 'VCRUNTIME140_1.dll', 'MSVCP140.dll')) {
-        foreach ($d in @((Join-Path $SrcRoot 'bin'), $SrcRoot, 'C:\Windows\System32')) {
-            $cand = Join-Path $d $dll
-            if (Test-Path $cand) {
-                Copy-Item $cand (Join-Path $BinDir $dll) -Force
-                break
+    # Probe the replacement with its own libraries before changing the running install.
+    $bin = (Get-Item -LiteralPath $BinDir).FullName
+    $stage = Join-Path $bin ("iris-stage-" + [guid]::NewGuid())
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    $changed = [Collections.Generic.Stack[string]]::new()
+    $recover = $false
+    $tcSrc = Join-Path $SrcRoot 'toolchain'
+    $tcDst = Join-Path (Split-Path -Parent $bin) 'toolchain'
+    $tcNext = Join-Path $stage 'toolchain'
+    $tcBackup = Join-Path $stage 'toolchain.previous'
+    $tcInstalled = $false
+    try {
+        $files = @()
+        foreach ($dll in @('iris_ui_host.dll', 'iris_net_tls.dll', 'iris_evolution.dll', 'iris_evolve_host.dll',
+                           'VCRUNTIME140.dll', 'VCRUNTIME140_1.dll', 'MSVCP140.dll')) {
+            $dirs = @((Split-Path -Parent $irisSrc), $SrcRoot)
+            if ($dll -notlike 'iris_*') { $dirs += (Join-Path $env:SystemRoot 'System32') }
+            foreach ($dir in $dirs) {
+                $source = Join-Path $dir $dll
+                if (Test-Path -LiteralPath $source -PathType Leaf) {
+                    Copy-Item -LiteralPath $source -Destination $stage
+                    $files += $dll
+                    break
+                }
             }
         }
+        $candidate = Join-Path $stage 'iris.exe'
+        Copy-Item -LiteralPath $irisSrc -Destination $candidate
+        $reported = & $candidate --version
+        if ($LASTEXITCODE -ne 0 -or -not ($reported -match '^iris [0-9]+\.')) {
+            throw 'The staged IRIS compiler failed its version check.'
+        }
+        if (-not $Lightweight -and (Test-Path -LiteralPath $tcSrc -PathType Container)) {
+            Copy-Item -LiteralPath $tcSrc -Destination $tcNext -Recurse
+            if ([IO.Directory]::Exists($tcDst)) {
+                [IO.Directory]::Move($tcDst, $tcBackup)
+            }
+            [IO.Directory]::Move($tcNext, $tcDst)
+            $tcInstalled = $true
+        }
+        # Commit the CLI last. Keep backups until every replacement succeeds.
+        foreach ($name in ($files + 'iris.exe')) {
+            $source = Join-Path $stage $name
+            $dest = Join-Path $bin $name
+            if ([IO.File]::Exists($dest)) {
+                [IO.File]::Replace($source, $dest, "$source.previous")
+            } else {
+                [IO.File]::Move($source, $dest)
+            }
+            $changed.Push($name)
+        }
+    } catch {
+        $original = $_
+        while ($changed.Count) {
+            $name = $changed.Pop()
+            $backup = Join-Path $stage "$name.previous"
+            $dest = Join-Path $bin $name
+            try {
+                if ([IO.File]::Exists($backup)) {
+                    [IO.File]::Replace($backup, $dest, "$backup.discard")
+                } else {
+                    [IO.File]::Delete($dest)
+                }
+            } catch {
+                $recover = $true
+                Write-Warning "Restore failed for $name. Recovery files retained in $stage. $_"
+            }
+        }
+        try {
+            if ($tcInstalled) { [IO.Directory]::Move($tcDst, $tcNext) }
+            if ([IO.Directory]::Exists($tcBackup)) { [IO.Directory]::Move($tcBackup, $tcDst) }
+        } catch {
+            $recover = $true
+            Write-Warning "Toolchain restore failed. Recovery files retained in $stage. $_"
+        }
+        throw $original
+    } finally {
+        if (-not $recover -and (Split-Path -Parent $stage) -eq $bin -and
+            (Split-Path -Leaf $stage) -like 'iris-stage-*') {
+            Remove-Item -LiteralPath $stage -Recurse -Force
+        }
     }
-
-    # 4. Bundled toolchain (LLVM/clang/lld + LLVM-C + ucrt64 sysroot)
-    $tcSrc = Join-Path $SrcRoot 'toolchain'
-    if ((-not $Lightweight) -and (Test-Path $tcSrc)) {
-        $tcDst = Join-Path $InstallDir 'toolchain'
-        if (Test-Path $tcDst) { Remove-Item $tcDst -Recurse -Force }
-        Copy-Item $tcSrc $tcDst -Recurse -Force
-        Write-Ok "Installed bundled toolchain -> $tcDst"
-    }
+    Write-Ok "Installed iris.exe and companion libraries -> $bin"
+    if ($tcInstalled) { Write-Ok "Installed bundled toolchain -> $tcDst" }
 
     # 5. Metadata, logo icons & VS Code extension
     foreach ($meta in @('LLVM_VERSION', 'LICENSE', 'README.md')) {
@@ -190,7 +256,7 @@ function Install-FromRoot {
 
 Write-Banner
 
-$localRoot = Find-LocalBundleRoot
+$localRoot = if ([string]::IsNullOrWhiteSpace($Version)) { Find-LocalBundleRoot }
 if ($localRoot) {
     Write-Step "Installing from local bundle: $localRoot"
     Install-FromRoot -SrcRoot $localRoot
@@ -221,29 +287,11 @@ if ($localRoot) {
         Write-Step "Downloading $archive ($tag)..."
         Invoke-WebRequest -Uri $dlUrl -OutFile $zipPath -UseBasicParsing
 
-        try {
-            Invoke-WebRequest -Uri $sumsUrl -OutFile $sumsPath -UseBasicParsing
-            $expected = $null
-            foreach ($line in (Get-Content $sumsPath)) {
-                if ($line -match "^([a-fA-F0-9]{64})\s+\*?$([regex]::Escape($archive))$") {
-                    $expected = $Matches[1].ToLowerInvariant()
-                    break
-                }
-            }
-            if ($expected) {
-                $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-                if ($actual -ne $expected) {
-                    throw "SHA-256 verification failed for $archive (expected $expected, got $actual)"
-                }
-                Write-Ok "Verified SHA-256 checksum for $archive"
-            }
-        } catch {
-            if ($_.Exception.Message -like "*SHA-256 verification failed*") { throw }
-            Write-Warn "Could not verify SHA256SUMS.txt ($_)"
-        }
+        Invoke-WebRequest -Uri $sumsUrl -OutFile $sumsPath -UseBasicParsing
+        Assert-IrisDownload -File $zipPath -Manifest $sumsPath
 
         Write-Step "Extracting archive..."
-        Expand-Archive -Path $zipPath -DestinationPath $unpack -Force
+        Expand-Archive -LiteralPath $zipPath -DestinationPath $unpack -Force
         Install-FromRoot -SrcRoot $unpack
 
         if (-not $NoVscode) {
@@ -252,14 +300,23 @@ if ($localRoot) {
                 $verBare = $tag.TrimStart('v')
                 $vsixUrl = "https://github.com/$Repo/releases/download/$tag/iris-lang-$verBare.vsix"
                 try {
-                    Invoke-WebRequest -Uri $vsixUrl -OutFile (Join-Path $ShareDir "iris-lang-$verBare.vsix") -UseBasicParsing
-                } catch {}
+                    $extension = Join-Path $tmpDir "iris-lang-$verBare.vsix"
+                    Invoke-WebRequest -Uri $vsixUrl -OutFile $extension -UseBasicParsing
+                    Assert-IrisDownload -File $extension -Manifest $sumsPath
+                    Copy-Item -LiteralPath $extension -Destination $ShareDir -Force
+                } catch {
+                    Write-Warn "Skipping optional VS Code extension. $_"
+                }
             }
         }
     } finally {
         if (Test-Path $tmpDir) { Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
+
+$irisExe = Join-Path $BinDir 'iris.exe'
+& $irisExe --version | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "The installed IRIS compiler could not start." }
 
 Write-Step "Configuring user PATH..."
 Add-ToUserPath -Dir $BinDir
@@ -281,11 +338,12 @@ if (-not $NoVscode) {
 
 Write-Host ""
 Write-Step "Generating PowerShell completions..."
-$irisExe = Join-Path $BinDir 'iris.exe'
 $compDir = Join-Path $ShareDir 'completions'
 try {
     New-Item -ItemType Directory -Force -Path $compDir | Out-Null
-    & $irisExe completions powershell | Set-Content -Path (Join-Path $compDir '_iris.ps1') -Encoding UTF8
+    $completion = & $irisExe completions powershell
+    if ($LASTEXITCODE -ne 0 -or -not $completion) { throw "No completion script generated." }
+    $completion | Set-Content -LiteralPath (Join-Path $compDir '_iris.ps1') -Encoding UTF8
     Write-Ok "Installed PowerShell completions -> $compDir\_iris.ps1"
 } catch {
     Write-Warn "Could not generate PowerShell completions."
@@ -295,6 +353,7 @@ Write-Host ""
 Write-Step "Running iris doctor..."
 try {
     & $irisExe doctor
+    if ($LASTEXITCODE -ne 0) { Write-Warn "iris doctor reported issues. Review the output above." }
 } catch {
     Write-Warn "iris doctor reported warnings; run 'iris doctor --fix' if needed."
 }

@@ -1,287 +1,149 @@
-// Tool: Neural Conversational Language Model Trainer in Native IRIS
-// Powered directly by the IRIS Compiler Standard Library (std.ml & std.dataset)
-// Uses compiler built-in Xavier initialization, SGD parameter optimizer, and dataset batching.
+// Trains a bigram language model: one row of weights per word, which gives the
+// score of every word that may follow it. The five short dialogues below are
+// all it ever sees, so it can only repeat pairs of words that occur in them.
+//
+// The loss it can reach is known beforehand: the average uncertainty about the
+// next word that is left in the data itself. `main` checks the result against
+// that number.
 
 bring std.ml
-bring std.dataset
 
-def token_to_str(tok: i64) -> str {
-    return when tok {
-        1 => "User:",
-        2 => "Iris:",
-        3 => "hello",
-        4 => "how",
-        5 => "are",
-        6 => "you",
-        7 => "I",
-        8 => "am",
-        9 => "alive",
-        10 => "learning",
-        11 => "neural",
-        12 => "model",
-        13 => "goodbye",
-        14 => "friend",
-        15 => "curious",
-        16 => "think",
-        17 => "help",
-        18 => "yes",
-        19 => "data",
-        20 => "what",
-        21 => "name",
-        22 => "feel",
-        23 => "explore",
-        24 => "glad",
-        25 => "peace",
-        26 => "<eos>",
-        _ => "<unk>",
-    };
+const VOCAB: i64 = 27
+const END: i64 = 26
+const EPOCHS: i64 = 60
+const LEARNING_RATE: f64 = 0.40
+
+const WORDS: str = "<unk> User: Iris: hello how are you I am alive learning neural model goodbye friend curious think help yes data what name feel explore glad peace <eos>"
+
+/// The dialogues as word numbers.
+def dialogues() -> list<list<i64>> {
+    [
+        [1, 3, 2, 3, 14, 4, 5, 6, 26],          // hello -> hello friend how are you
+        [1, 20, 21, 2, 7, 8, 2, 11, 12, 26],    // what name -> I am Iris: neural model
+        [1, 5, 6, 9, 2, 7, 8, 10, 19, 26],      // are you alive -> I am learning data
+        [1, 4, 22, 2, 7, 22, 15, 24, 26],       // how feel -> I feel curious glad
+        [1, 13, 2, 13, 14, 25, 26],             // goodbye -> goodbye friend peace
+    ]
+}
+
+/// How often each word follows each other word, one row per first word.
+def count_pairs(data: &list<list<i64>>) -> list<f64> {
+    val counts = zero_bias(VOCAB * VOCAB)
+    for talk in data {
+        for t in 0..len(talk) - 1 {
+            val at = talk[t] * VOCAB + talk[t + 1]
+            counts[at] = counts[at] + 1.0
+        }
+    }
+    counts
+}
+
+/// The part of a table that belongs to one first word.
+def row_of(table: &list<f64>, word: i64) -> list<f64> {
+    val row: list<f64> = list()
+    for k in 0..VOCAB { push(row, table[word * VOCAB + k]) }
+    row
+}
+
+def total(xs: &list<f64>) -> f64 {
+    var sum = 0.0
+    for x in xs { sum = sum + x }
+    sum
+}
+
+/// The lowest average loss any model of word pairs can have on these counts.
+def lowest_loss(counts: &list<f64>) -> f64 {
+    var loss = 0.0
+    for word in 0..VOCAB {
+        val row = row_of(counts, word)
+        val seen = total(&row)
+        for n in row {
+            if n > 0.0 { loss = loss - n * log(n / seen) }
+        }
+    }
+    loss / total(counts)
+}
+
+/// The probability of every next word: the softmax of one row of weights.
+def next_word_odds(w: &list<f64>, word: i64) -> list<f64> {
+    softmax(row_of(w, word))
+}
+
+/// The average loss over all word pairs, and its gradient summed over them.
+def loss_and_gradient(w: &list<f64>, counts: &list<f64>) -> (f64, list<f64>) {
+    val gradient = zero_bias(VOCAB * VOCAB)
+    var loss = 0.0
+    for word in 0..VOCAB {
+        val row = row_of(counts, word)
+        val seen = total(&row)
+        if seen > 0.0 {
+            val odds = next_word_odds(w, word)
+            for k in 0..VOCAB {
+                loss = loss - row[k] * log(odds[k])
+                gradient[word * VOCAB + k] = seen * odds[k] - row[k]
+            }
+        }
+    }
+    (loss / total(counts), gradient)
+}
+
+/// The likeliest words after `word`, until the end mark or `limit` words.
+def continue_from(w: &list<f64>, word: i64, limit: i64) -> list<i64> {
+    val said: list<i64> = list()
+    var at = word
+    while len(said) < limit {
+        val odds = next_word_odds(w, at)
+        var best = 0
+        for k in 1..VOCAB {
+            if odds[k] > odds[best] { best = k }
+        }
+        if best == END { break }
+        push(said, best)
+        at = best
+    }
+    said
 }
 
 def main() -> i64 {
-    println("===============================================================================");
-    println(" IRIS NATIVE NEURAL LANGUAGE MODEL (Powered by Compiler std.ml & std.dataset)  ");
-    println(" Using IRIS Compiler Built-in Xavier Init, SGD Optimizer & Dataset Pipelines   ");
-    println("===============================================================================");
+    val words = split(WORDS, " ")
+    assert(len(words) == VOCAB && words[END] == "<eos>", "every word number has a word")
+    val counts = count_pairs(dialogues())
+    val floor = lowest_loss(&counts)
 
-    val vocab_size = 27;
-    val total_weights = vocab_size * vocab_size;
+    seed(7)
+    var w = xavier_init(VOCAB, VOCAB)
+    assert(len(w) == 729)
+    val (first, _) = loss_and_gradient(&w, &counts)
+    // Small random weights know nothing yet: about ln(27) for 27 words.
+    assert(abs(first - log(27.0)) < 0.3, f"the first loss is {first}")
+    println(f"bigram model: {len(w)} weights, {total(&counts) to i64} word pairs")
+    println(f"epoch  0: loss {first:.4f}")
 
-    // ── 1. Use Compiler Built-in xavier_init from std.ml ────────────────────────
-    var w = xavier_init(vocab_size, vocab_size);
-    var b = zero_bias(vocab_size);
-
-    val num_w = list_len(w);
-    val num_b = list_len(b);
-    println(f"Allocated Language Model: {vocab_size} x {vocab_size} Transition Tensor ({num_w} parameters).");
-    println("Initialized weights via compiler built-in std.ml xavier_init().");
-
-    // ── 2. Conversational Dialogue Dataset ───────────────────────────────────────
-    // Episode 1: User: hello -> Iris: hello friend how are you <eos>
-    val d1: list<i64> = list(1, 3, 2, 3, 14, 4, 5, 6, 26);
-    // Episode 2: User: what name -> Iris: I am Iris neural model <eos>
-    val d2: list<i64> = list(1, 20, 21, 2, 7, 8, 2, 11, 12, 26);
-    // Episode 3: User: are you alive -> Iris: I am learning from data <eos>
-    val d3: list<i64> = list(1, 5, 6, 9, 2, 7, 8, 10, 19, 26);
-    // Episode 4: User: how feel -> Iris: I feel curious glad <eos>
-    val d4: list<i64> = list(1, 4, 22, 2, 7, 22, 15, 24, 26);
-    // Episode 5: User: goodbye -> Iris: goodbye friend peace <eos>
-    val d5: list<i64> = list(1, 13, 2, 13, 14, 25, 26);
-
-    val num_episodes = 5;
-    println(f"Loaded Conversational Dataset: {num_episodes} Dialogue Episodes.");
-    println("Optimizer: std.ml sgd_update() with Backpropagation Through Time (BPTT).");
-    println("-------------------------------------------------------------------------------");
-
-    val learning_rate = 0.40;
-    val total_epochs = 60;
-
-    // Probability & Gradient buffers
-    val probs: list<f64> = list();
-    val grads: list<f64> = list();
-    var idx = 0;
-    while idx < total_weights {
-        val _ = list_push(grads, 0.0);
-        idx = idx + 1;
-    }
-    var p_idx = 0;
-    while p_idx < vocab_size {
-        val _ = list_push(probs, 0.0);
-        p_idx = p_idx + 1;
-    }
-
-    // ── 3. Training Loop using Compiler std.ml ──────────────────────────────────
-    var epoch = 1;
-    while epoch <= total_epochs {
-        var epoch_loss = 0.0;
-        var total_tokens_trained = 0;
-
-        // Reset gradient accumulators
-        var g_reset = 0;
-        while g_reset < total_weights {
-            list_set(grads, g_reset, 0.0);
-            g_reset = g_reset + 1;
+    var before = first
+    for epoch in 1..EPOCHS + 1 {
+        val (_, gradient) = loss_and_gradient(&w, &counts)
+        w = sgd_update(&w, &gradient, LEARNING_RATE)
+        if epoch % 20 == 0 {
+            val (loss, _) = loss_and_gradient(&w, &counts)
+            println(f"epoch {epoch}: loss {loss:.4f}")
+            assert(loss < before, "training has to lower the loss")
+            before = loss
         }
-
-        var ep = 0;
-        while ep < num_episodes {
-            val curr_seq = if ep == 0 { d1 }
-                           else { if ep == 1 { d2 }
-                           else { if ep == 2 { d3 }
-                           else { if ep == 3 { d4 }
-                           else { d5 }}}};
-
-            val seq_len = list_len(curr_seq);
-            var t = 0;
-            while t < (seq_len - 1) {
-                val input_token = list_get(curr_seq, t);
-                val target_token = list_get(curr_seq, t + 1);
-
-                // Step 1: Forward Pass - Compute Logits and Softmax
-                var max_z = -9999.0;
-                var k = 0;
-                while k < vocab_size {
-                    val z_k = list_get(w, input_token * vocab_size + k);
-                    if z_k > max_z {
-                        max_z = z_k;
-                    } else { max_z = max_z };
-                    k = k + 1;
-                }
-
-                var sum_exp = 0.0;
-                k = 0;
-                while k < vocab_size {
-                    val z_k = list_get(w, input_token * vocab_size + k);
-                    val exp_k = exp(z_k - max_z);
-                    list_set(probs, k, exp_k);
-                    sum_exp = sum_exp + exp_k;
-                    k = k + 1;
-                }
-
-                // Step 2: Cross-Entropy Loss = -log(P[target])
-                val p_target = list_get(probs, target_token) / sum_exp;
-                val token_loss = 0.0 - log(p_target);
-                epoch_loss = epoch_loss + token_loss;
-                total_tokens_trained = total_tokens_trained + 1;
-
-                // Step 3: Analytical Gradient Accumulation: dL/dz = P_k - y_k
-                k = 0;
-                while k < vocab_size {
-                    val p_k = list_get(probs, k) / sum_exp;
-                    val y_k = if k == target_token { 1.0 } else { 0.0 };
-                    val g_val = p_k - y_k;
-
-                    val g_offset = input_token * vocab_size + k;
-                    list_set(grads, g_offset, list_get(grads, g_offset) + g_val);
-                    k = k + 1;
-                }
-
-                t = t + 1;
-            }
-            ep = ep + 1;
-        }
-
-        // ── 4. Parameter Update via Compiler Built-in std.ml sgd_update ─────────
-        w = sgd_update(w, grads, learning_rate);
-
-        val avg_loss = epoch_loss / (total_tokens_trained to f64);
-        val perplexity = exp(avg_loss);
-
-        // Display progress at key milestones
-        if epoch == 1 {
-            val ppl_int = perplexity to i64;
-            println(f"[Epoch {epoch:>2} / {total_epochs}] Loss: {avg_loss:6.4f} | Perplexity: {ppl_int:2} (Initial random weights)");
-        } else {
-            if epoch == 15 {
-                val ppl_int = perplexity to i64;
-                println(f"[Epoch {epoch:>2} / {total_epochs}] Loss: {avg_loss:6.4f} | Perplexity: {ppl_int:2} (Grammar patterns structuring)");
-            } else {
-                if epoch == 35 {
-                    val ppl_int = perplexity to i64;
-                    println(f"[Epoch {epoch:>2} / {total_epochs}] Loss: {avg_loss:6.4f} | Perplexity: {ppl_int:2} (Strong conversational affinity)");
-                } else {
-                    if epoch == total_epochs {
-                        val ppl_int = perplexity to i64;
-                        println(f"[Epoch {epoch:>2} / {total_epochs}] Loss: {avg_loss:6.4f} | Perplexity: {ppl_int:2} (Model converged via std.ml sgd_update)");
-                    } else { epoch = epoch };
-                };
-            };
-        };
-
-        epoch = epoch + 1;
     }
+    println(f"lowest possible on this data: {floor:.4f}\n")
+    assert(before >= floor && before < floor + 0.1, f"loss {before}, lowest possible {floor}")
 
-    println("-------------------------------------------------------------------------------");
-    println(" TRAINING COMPLETE: Conversational Neural Weights Optimized via std.ml!        ");
-    println("===============================================================================");
-    println(" AUTOREGRESSIVE DIALOGUE INFERENCE (Trained IRIS Neural Model):                \n");
-
-    // ── Test Prompt 1: User says "hello" (3) ────────────────────────────────────
-    print("Human: hello -> Iris: ");
-    var curr_token = 3;
-    var step = 0;
-    while step < 7 {
-        var best_next = 26;
-        var best_score = -999.0;
-        var c = 0;
-        while c < vocab_size {
-            val score = list_get(w, curr_token * vocab_size + c);
-            if score > best_score {
-                best_score = score;
-                best_next = c;
-            } else { best_score = best_score };
-            c = c + 1;
+    for prompt in [3, 21, 13] {
+        val said = continue_from(&w, prompt, 7)
+        assert(len(said) > 0, "no answer to " + words[prompt])
+        var last = prompt
+        var answer = ""
+        for word in said {
+            assert(counts[last * VOCAB + word] > 0.0, words[last] + " " + words[word] + " is not in the data")
+            answer = answer + " " + words[word]
+            last = word
         }
-
-        if best_next == 26 {
-            step = 99; // <eos> reached
-        } else {
-            val word = token_to_str(best_next);
-            print(f"{word} ");
-            curr_token = best_next;
-            step = step + 1;
-        };
+        println("after \"" + words[prompt] + "\":" + answer)
     }
-    println("\n");
-
-    // ── Test Prompt 2: User says "what name" (21) ────────────────────────────────
-    print("Human: what name -> Iris: ");
-    curr_token = 21;
-    step = 0;
-    while step < 7 {
-        var best_next = 26;
-        var best_score = -999.0;
-        var c = 0;
-        while c < vocab_size {
-            val score = list_get(w, curr_token * vocab_size + c);
-            if score > best_score {
-                best_score = score;
-                best_next = c;
-            } else { best_score = best_score };
-            c = c + 1;
-        }
-
-        if best_next == 26 {
-            step = 99;
-        } else {
-            val word = token_to_str(best_next);
-            print(f"{word} ");
-            curr_token = best_next;
-            step = step + 1;
-        };
-    }
-    println("\n");
-
-    // ── Test Prompt 3: User says "goodbye" (13) ─────────────────────────────────
-    print("Human: goodbye -> Iris: ");
-    curr_token = 13;
-    step = 0;
-    while step < 7 {
-        var best_next = 26;
-        var best_score = -999.0;
-        var c = 0;
-        while c < vocab_size {
-            val score = list_get(w, curr_token * vocab_size + c);
-            if score > best_score {
-                best_score = score;
-                best_next = c;
-            } else { best_score = best_score };
-            c = c + 1;
-        }
-
-        if best_next == 26 {
-            step = 99;
-        } else {
-            val word = token_to_str(best_next);
-            print(f"{word} ");
-            curr_token = best_next;
-            step = step + 1;
-        };
-    }
-    println("\n");
-
-    println("===============================================================================");
-    println(" VERIFIED: Trained & Inferred using IRIS Compiler Built-ins (std.ml & std.ds)  ");
-    println("===============================================================================");
-
     0
 }

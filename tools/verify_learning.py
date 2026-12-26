@@ -47,8 +47,9 @@ def main():
             start = time.monotonic()
             try:
                 # Each program gets a scratch working directory for its own files.
+                # Examples ask for input; an empty stdin selects their defaults.
                 with tempfile.TemporaryDirectory(prefix="iris-learning-") as work:
-                    result = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=args.timeout)
+                    result = subprocess.run(command, cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=args.timeout)
                 expected = entry.get("expected", "")
                 if result.returncode or (expected and expected not in result.stdout):
                     failures.append(f"{entry['path']} [{mode}]\n{result.stdout}\n{result.stderr}")

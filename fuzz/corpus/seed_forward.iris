@@ -1,0 +1,12 @@
+def forward(a: &mut i64) -> &mut i64 { a }
+def update(a: &mut i64, b: &mut i64) -> i64 {
+    *a = *a + 1;
+    *b = *b + 2;
+    *a + *b
+}
+def main() -> i64 {
+    var a = 17;
+    var b = 22;
+    val p = forward(&mut a);
+    update(p, &mut b)
+}

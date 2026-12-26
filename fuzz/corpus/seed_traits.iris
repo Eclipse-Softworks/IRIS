@@ -2,12 +2,11 @@ record Dog {
     name : str, age : i64
 }
 trait Show {
-    def show(d : Dog) -> str
+    def show(d : &Dog) -> str
 }
 impl Show for Dog {
-    def show(d : Dog) -> str {
-        val n = d.name;
-        f"Dog: {n}"
+    def show(d : &Dog) -> str {
+        f"Dog: {d.name}"
     }
     
 }

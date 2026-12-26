@@ -1,0 +1,1 @@
+def edit(x: list<i64>) -> i64 { push(x, 1); 0 } def main() -> i64 { val xs = list(1); par for i in 0..4 { edit(xs) }; len(xs) }

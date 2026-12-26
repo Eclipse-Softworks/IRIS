@@ -69,8 +69,8 @@ class Iris < Formula
 
   def install
     bin.install "bin/iris"
-    ui_libs = Dir["bin/libiris_ui_host.*"]
-    lib.install ui_libs unless ui_libs.empty?
+    helpers = Dir["bin/libiris_*"]
+    lib.install helpers unless helpers.empty?
     if Dir.exist?("toolchain")
       (prefix/"toolchain").install Dir["toolchain/*"]
     end
@@ -230,9 +230,12 @@ sha256sums_aarch64=('{sha_arm}')
 
 package() {{
   install -Dm755 "${{srcdir}}/bin/iris" "${{pkgdir}}/usr/bin/iris"
-  if [[ -f "${{srcdir}}/bin/libiris_ui_host.so" ]]; then
-    install -Dm755 "${{srcdir}}/bin/libiris_ui_host.so" "${{pkgdir}}/usr/share/iris/libiris_ui_host.so"
-  fi
+  local lib
+  for lib in libiris_ui_host.so libiris_net_tls.so libiris_evolve_host.so; do
+    if [[ -f "${{srcdir}}/bin/$lib" ]]; then
+      install -Dm755 "${{srcdir}}/bin/$lib" "${{pkgdir}}/usr/share/iris/$lib"
+    fi
+  done
   if [[ -d "${{srcdir}}/toolchain" ]]; then
     mkdir -p "${{pkgdir}}/usr/share/iris/toolchain"
     cp -a "${{srcdir}}/toolchain/." "${{pkgdir}}/usr/share/iris/toolchain/"
@@ -312,7 +315,7 @@ def verify_generated(out_dir: Path, expected_ver: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate package manager manifests for IRIS")
-    parser.add_argument("--version", required=True, help="Release version (e.g. 1.1.0-rc3)")
+    parser.add_argument("--version", required=True, help="Release version (e.g. 1.1.0-rc6)")
     parser.add_argument("--sums", type=Path, help="Path to SHA256SUMS.txt")
     parser.add_argument("--placeholder", action="store_true", help="Allow zero placeholder SHA-256 hashes")
     parser.add_argument("--out", type=Path, default=Path("packaging"), help="Output directory")

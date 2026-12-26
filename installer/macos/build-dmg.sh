@@ -9,7 +9,7 @@
 # ──────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
-VERSION="1.1.0-rc3"
+VERSION="1.1.0-rc6"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
@@ -47,10 +47,13 @@ if [[ ! -f "$IRIS_BIN" ]]; then
 else
     echo "[1/4] Using existing release binary."
 fi
-UI_HOST_LIB="$ROOT/target/release/libiris_ui_host.dylib"
-if [[ ! -f "$UI_HOST_LIB" ]]; then
-    (cd "$ROOT" && cargo build --release -p iris_ui_host)
-fi
+# Libraries that IRIS programs load when they need them.
+HELPERS=(ui_host net_tls evolve_host)
+for helper in "${HELPERS[@]}"; do
+    if [[ ! -f "$ROOT/target/release/libiris_$helper.dylib" ]]; then
+        (cd "$ROOT" && cargo build --release -p "iris_$helper")
+    fi
+done
 
 # ── Stage files ───────────────────────────────────────────────────────────
 echo "[2/4] Staging files..."
@@ -61,11 +64,12 @@ if ! codesign -dv "$DMG_DIR/iris" 2>&1 | grep -q 'Authority='; then
     strip "$DMG_DIR/iris" 2>/dev/null || true
 fi
 xattr -cr "$DMG_DIR/iris" 2>/dev/null || true
-if [[ -f "$UI_HOST_LIB" ]]; then
-    cp "$UI_HOST_LIB" "$DMG_DIR/libiris_ui_host.dylib"
-    chmod 755 "$DMG_DIR/libiris_ui_host.dylib"
-    xattr -cr "$DMG_DIR/libiris_ui_host.dylib" 2>/dev/null || true
-fi
+for helper in "${HELPERS[@]}"; do
+    lib="libiris_$helper.dylib"
+    cp "$ROOT/target/release/$lib" "$DMG_DIR/$lib"
+    chmod 755 "$DMG_DIR/$lib"
+    xattr -cr "$DMG_DIR/$lib" 2>/dev/null || true
+done
 
 # Copy install script
 cp "$SCRIPT_DIR/install.sh" "$DMG_DIR/install.sh"

@@ -4,7 +4,7 @@
 # ──────────────────────────────────────────────────────────────────────────
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/main/installer/install.sh | bash
-#   bash install.sh [--version v1.1.0-rc3] [--dir ~/.iris] [--lightweight] [--no-modify-path] [--no-vscode] [-y]
+#   bash install.sh [--version v1.1.0-rc6] [--dir ~/.iris] [--lightweight] [--no-modify-path] [--no-vscode] [-y]
 # ──────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
@@ -97,22 +97,26 @@ http_api() {
 verify_sha256() {
     local file="$1" sums="$2" name="$3"
     local expected actual
-    expected="$(grep -F "  ${name}" "$sums" 2>/dev/null | awk '{print $1}' | head -1 || true)"
-    if [[ -z "$expected" ]]; then
-        expected="$(grep -F "${name}" "$sums" 2>/dev/null | awk '{print $1}' | head -1 || true)"
+    # Match exactly one GNU checksum entry, including binary-mode manifests.
+    expected="$(awk -v name="$name" '
+        { sub(/\r$/, "") }
+        NF == 2 && ($2 == name || $2 == "*" name) { print tolower($1) }
+    ' "$sums")" || return 1
+    if [[ ! "$expected" =~ ^[a-f0-9]{64}$ ]]; then
+        err "Expected exactly one SHA-256 checksum for $name in SHA256SUMS.txt."
+        return 1
     fi
-    [[ -n "$expected" ]] || return 0
     if command -v sha256sum &>/dev/null; then
         actual="$(sha256sum "$file" | awk '{print $1}')"
     elif command -v shasum &>/dev/null; then
         actual="$(shasum -a 256 "$file" | awk '{print $1}')"
     else
-        warn "No sha256sum/shasum tool found — skipping digest verification."
-        return 0
+        err "Install sha256sum or shasum to verify $name."
+        return 1
     fi
     if [[ "$actual" != "$expected" ]]; then
         err "SHA-256 verification failed for $name (expected $expected, got $actual)"
-        exit 1
+        return 1
     fi
     ok "Verified SHA-256 checksum for $name"
 }
@@ -137,32 +141,45 @@ stage_tree() {
     local src="$1"
     mkdir -p "$BIN_DIR" "$SHARE_DIR"
 
-    # Binary
+    local compiler candidate reported
     if [[ -f "$src/bin/iris" ]]; then
-        cp "$src/bin/iris" "$BIN_DIR/iris"
+        compiler="$src/bin/iris"
     elif [[ -f "$src/iris" ]]; then
-        cp "$src/iris" "$BIN_DIR/iris"
+        compiler="$src/iris"
     elif [[ -f "$src/target/release/iris" ]]; then
-        cp "$src/target/release/iris" "$BIN_DIR/iris"
+        compiler="$src/target/release/iris"
     else
         err "Could not find iris binary in $src"
         exit 1
     fi
-    chmod 755 "$BIN_DIR/iris"
+    # Probe on the destination filesystem, then rename over the old executable.
+    candidate="$(mktemp "$BIN_DIR/.iris-stage.XXXXXXXX")"
+    if ! cp "$compiler" "$candidate" || ! chmod 755 "$candidate" ||
+       ! reported="$("$candidate" --version)" || [[ -z "$reported" ]] ||
+       ! mv -f "$candidate" "$BIN_DIR/iris"; then
+        rm -f -- "$candidate"
+        err "The staged IRIS compiler could not be installed."
+        return 1
+    fi
     ok "Installed iris -> $BIN_DIR/iris"
 
-    # UI Host library
-    local ui_name="libiris_ui_host.so"
+    # Libraries that IRIS programs load when they need them
+    local suffix=so stem lib cand
     if [[ "$(uname -s)" == "Darwin" ]]; then
-        ui_name="libiris_ui_host.dylib"
+        suffix=dylib
     fi
-    for cand in "$src/bin/$ui_name" "$src/$ui_name" "$src/lib/$ui_name" "$src/target/release/$ui_name"; do
-        if [[ -f "$cand" ]]; then
-            cp "$cand" "$BIN_DIR/$ui_name"
-            chmod 755 "$BIN_DIR/$ui_name"
-            ok "Installed $ui_name -> $BIN_DIR/$ui_name"
-            break
-        fi
+    for stem in ui_host net_tls evolve_host; do
+        lib="libiris_$stem.$suffix"
+        for cand in "$src/bin/$lib" "$src/$lib" "$src/lib/$lib" "$src/target/release/$lib"; do
+            if [[ -f "$cand" ]]; then
+                # Rename over the old file, which a running program may have open.
+                cp "$cand" "$BIN_DIR/.$lib.new"
+                chmod 755 "$BIN_DIR/.$lib.new"
+                mv -f "$BIN_DIR/.$lib.new" "$BIN_DIR/$lib"
+                ok "Installed $lib -> $BIN_DIR/$lib"
+                break
+            fi
+        done
     done
 
     # Bundled LLVM/lld toolchain (optional if --lightweight)
@@ -258,11 +275,11 @@ install_editor_extension() {
 main() {
     banner
     local local_src=""
-    if local_src="$(find_local_root)"; then
+    if [[ -z "$REQUESTED_VERSION" ]] && local_src="$(find_local_root)"; then
         step "Installing from local bundle ($local_src)..."
         stage_tree "$local_src"
     else
-        local target tag archive url sums_url tmp
+        local target tag archive url sums_url
         target="$(detect_target)"
         if [[ -n "$REQUESTED_VERSION" ]]; then
             tag="$REQUESTED_VERSION"
@@ -283,17 +300,15 @@ main() {
         url="https://github.com/${REPO}/releases/download/${tag}/${archive}"
         sums_url="https://github.com/${REPO}/releases/download/${tag}/SHA256SUMS.txt"
 
+        # The EXIT trap runs after main's locals have gone out of scope.
         tmp="$(mktemp -d)"
-        trap 'rm -rf "$tmp"' EXIT
+        trap 'rm -rf -- "${tmp:?}"' EXIT
 
         step "Downloading ${archive} (${tag})..."
         http_get "$url" "$tmp/$archive"
 
-        if http_get "$sums_url" "$tmp/SHA256SUMS.txt" 2>/dev/null; then
-            verify_sha256 "$tmp/$archive" "$tmp/SHA256SUMS.txt" "$archive"
-        else
-            warn "SHA256SUMS.txt not found — continuing without checksum check."
-        fi
+        http_get "$sums_url" "$tmp/SHA256SUMS.txt"
+        verify_sha256 "$tmp/$archive" "$tmp/SHA256SUMS.txt" "$archive"
 
         mkdir -p "$tmp/unpack"
         tar xzf "$tmp/$archive" -C "$tmp/unpack"
@@ -301,10 +316,17 @@ main() {
 
         if [[ "$INSTALL_VSCODE" == "true" ]] && ! find "$SHARE_DIR" -maxdepth 1 -name 'iris-lang-*.vsix' | grep -q .; then
             local vsix_url="https://github.com/${REPO}/releases/download/${tag}/iris-lang-${tag#v}.vsix"
-            http_get "$vsix_url" "$SHARE_DIR/iris-lang-${tag#v}.vsix" 2>/dev/null || true
+            local vsix_name="iris-lang-${tag#v}.vsix"
+            if http_get "$vsix_url" "$tmp/$vsix_name" 2>/dev/null &&
+                verify_sha256 "$tmp/$vsix_name" "$tmp/SHA256SUMS.txt" "$vsix_name"; then
+                cp "$tmp/$vsix_name" "$SHARE_DIR/"
+            else
+                warn "Skipping optional VS Code extension."
+            fi
         fi
     fi
 
+    "$BIN_DIR/iris" --version >/dev/null
     configure_path
     install_editor_extension
 

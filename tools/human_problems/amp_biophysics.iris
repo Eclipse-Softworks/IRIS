@@ -44,11 +44,36 @@ def main() -> i64 {
     }
 
     val mean_h = sum_h / (len to f64);
+    // Four arginines and one lysine; the hydrophobicity values summed by
+    // hand: 4 * -1.76 + 9 * 0.73 + 0.53 - 1.10 = -1.04.
+    assert(positive_charges == 5)
+    assert(abs(sum_h - (0.0 - 1.04)) < 0.000000001)
+    assert(abs(mean_h - (0.0 - 1.04) / 15.0) < 0.000000001)
     println(f"Sequence Length: {len} amino acids");
     println(f"Total Cationic Charge: +{positive_charges} (Target: +3 to +6 for bacterial outer membrane)");
-    println(f"Mean Hydrophobicity: {(mean_h * 100.0) to i64} / 100 (Safe mammalian range)");
-    println("Structure: Perfect 3.6-residue cationic stripe (R-I-I-R-L-I-I-R)");
-    println("Therapeutic Status: VERIFIED VIABLE LEAD");
+    // The amphipathicity, computed rather than asserted in prose: the
+    // hydrophobic moment on an ideal helix, 100 degrees per residue
+    // (Eisenberg 1982). The charged residues sit at 0, 20, 300, 320 and 340
+    // degrees, which is the stripe the old text claimed without computing it
+    // (known-issues #210).
+    var mx = 0.0
+    var my = 0.0
+    var j = 0
+    while j < len {
+        val angle = 100.0 * to_f64(j) * 3.14159265358979 / 180.0
+        val hj = eval_peptide_char(list_get(seq, j))
+        mx = mx + hj * cos(angle)
+        my = my + hj * sin(angle)
+        j = j + 1
+    }
+    val moment = sqrt(mx * mx + my * my) / to_f64(len)
+    assert(abs(moment - 0.6737084036226775) < 0.000000001)
+    println(f"Mean Hydrophobicity: {(mean_h * 100.0) to i64} / 100")
+    println(f"Hydrophobic moment on an ideal helix (100 deg/residue): {moment:.3f}")
+    println(f"Charge +{positive_charges} is within the +3 to +6 of known membrane-active peptides,")
+    println("and the moment shows the charges fall on one face.")
+    println("No membrane, toxicity or activity model was run: this is a sequence")
+    println("calculation, not a therapeutic assessment.")
     println("=======================================================================");
 
     0

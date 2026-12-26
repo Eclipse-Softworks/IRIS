@@ -79,10 +79,10 @@ pub def hunt_pcap_buffer(pcap_data: ByteBuffer) -> result<HuntReport, str> {
                                         if tcp.syn && !tcp.ack_flag && tcp.payload.len == 0 {
                                             val inc = ThreatIncident {
                                                 packet_num: packet_count,
-                                                timestamp: ts_str,
-                                                src_ip: ip.src_ip,
+                                                timestamp: ts_str.clone(),
+                                                src_ip: ip.src_ip.clone(),
                                                 src_port: tcp.src_port,
-                                                dst_ip: ip.dst_ip,
+                                                dst_ip: ip.dst_ip.clone(),
                                                 dst_port: tcp.dst_port,
                                                 technique_id: "T1046",
                                                 technique_name: "Network Service Discovery",
@@ -102,10 +102,10 @@ pub def hunt_pcap_buffer(pcap_data: ByteBuffer) -> result<HuntReport, str> {
                                             if contains(payload_str, "${jndi:") {
                                                 val inc = ThreatIncident {
                                                     packet_num: packet_count,
-                                                    timestamp: ts_str,
-                                                    src_ip: ip.src_ip,
+                                                    timestamp: ts_str.clone(),
+                                                    src_ip: ip.src_ip.clone(),
                                                     src_port: tcp.src_port,
-                                                    dst_ip: ip.dst_ip,
+                                                    dst_ip: ip.dst_ip.clone(),
                                                     dst_port: tcp.dst_port,
                                                     technique_id: "T1190",
                                                     technique_name: "Exploit Public-Facing Application",
@@ -121,10 +121,10 @@ pub def hunt_pcap_buffer(pcap_data: ByteBuffer) -> result<HuntReport, str> {
                                             if contains(payload_str, "#_memberAccess") || contains(payload_str, "ognl:") {
                                                 val inc = ThreatIncident {
                                                     packet_num: packet_count,
-                                                    timestamp: ts_str,
-                                                    src_ip: ip.src_ip,
+                                                    timestamp: ts_str.clone(),
+                                                    src_ip: ip.src_ip.clone(),
                                                     src_port: tcp.src_port,
-                                                    dst_ip: ip.dst_ip,
+                                                    dst_ip: ip.dst_ip.clone(),
                                                     dst_port: tcp.dst_port,
                                                     technique_id: "T1190",
                                                     technique_name: "Exploit Public-Facing Application",
@@ -140,10 +140,10 @@ pub def hunt_pcap_buffer(pcap_data: ByteBuffer) -> result<HuntReport, str> {
                                             if contains(payload_str, "() { :; };") {
                                                 val inc = ThreatIncident {
                                                     packet_num: packet_count,
-                                                    timestamp: ts_str,
-                                                    src_ip: ip.src_ip,
+                                                    timestamp: ts_str.clone(),
+                                                    src_ip: ip.src_ip.clone(),
                                                     src_port: tcp.src_port,
-                                                    dst_ip: ip.dst_ip,
+                                                    dst_ip: ip.dst_ip.clone(),
                                                     dst_port: tcp.dst_port,
                                                     technique_id: "T1059",
                                                     technique_name: "Command and Scripting Interpreter",
@@ -159,10 +159,10 @@ pub def hunt_pcap_buffer(pcap_data: ByteBuffer) -> result<HuntReport, str> {
                                             if contains(payload_str, "class.module.classLoader") {
                                                 val inc = ThreatIncident {
                                                     packet_num: packet_count,
-                                                    timestamp: ts_str,
-                                                    src_ip: ip.src_ip,
+                                                    timestamp: ts_str.clone(),
+                                                    src_ip: ip.src_ip.clone(),
                                                     src_port: tcp.src_port,
-                                                    dst_ip: ip.dst_ip,
+                                                    dst_ip: ip.dst_ip.clone(),
                                                     dst_port: tcp.dst_port,
                                                     technique_id: "T1190",
                                                     technique_name: "Exploit Public-Facing Application",
@@ -178,10 +178,10 @@ pub def hunt_pcap_buffer(pcap_data: ByteBuffer) -> result<HuntReport, str> {
                                             if contains(payload_str, "../../../..") {
                                                 val inc = ThreatIncident {
                                                     packet_num: packet_count,
-                                                    timestamp: ts_str,
-                                                    src_ip: ip.src_ip,
+                                                    timestamp: ts_str.clone(),
+                                                    src_ip: ip.src_ip.clone(),
                                                     src_port: tcp.src_port,
-                                                    dst_ip: ip.dst_ip,
+                                                    dst_ip: ip.dst_ip.clone(),
                                                     dst_port: tcp.dst_port,
                                                     technique_id: "T1083",
                                                     technique_name: "File and Directory Discovery",
@@ -205,17 +205,18 @@ pub def hunt_pcap_buffer(pcap_data: ByteBuffer) -> result<HuntReport, str> {
         offset = offset + 16 + incl_len;
     }
 
+    val threats_detected = list_len(incidents);
     ok(HuntReport {
         total_packets: packet_count,
         total_bytes: total_wire_bytes,
         tcp_packets: tcp_count,
         incidents: incidents,
-        threats_detected: list_len(incidents),
+        threats_detected: threats_detected,
     })
 }
 
 /// Print formatted incident forensics audit report
-pub def print_hunt_report(report: HuntReport) -> i64 {
+pub def print_hunt_report(report: &HuntReport) -> i64 {
     print("================================================================================");
     print("               AEGIS-IRIS OFFLINE PCAP THREAT HUNTER REPORT                     ");
     print("================================================================================");
@@ -356,9 +357,26 @@ pub def main() -> i64 {
         ok(report) => {
             print_hunt_report(report);
             print("[FORENSIC SUMMARY] Ingested: " + to_str(report.total_packets) + " packets | Threat Incidents Flagged: " + to_str(report.threats_detected));
+            // Six frames of 54 header bytes (Ethernet, IPv4, TCP) plus their
+            // payloads come to 760 bytes (counted outside IRIS). Packet 1 is
+            // benign; packets 2 to 6 each carry one of the five attacks.
+            assert(report.total_packets == 6)
+            assert(report.total_bytes == 760)
+            assert(report.tcp_packets == 6)
+            assert(report.threats_detected == 5)
+            assert(list_len(report.incidents) == 5)
+            val want_ids: list<str> = ["T1046", "T1190", "T1190", "T1059", "T1083"]
+            val want_cves: list<str> = ["N/A: Port Scan", "CVE-2021-44228", "CVE-2017-5638", "CVE-2014-6271", "CVE-2021-41773"]
+            for k in 0 .. 5 {
+                val inc = list_get(report.incidents, k)
+                assert(inc.packet_num == k + 2)
+                assert(inc.technique_id == list_get(want_ids, k))
+                assert(inc.cve_id == list_get(want_cves, k))
+            }
         },
         err(e) => {
             print("[ERROR] hunt_pcap_buffer failed: " + e);
+            assert(false, "hunt_pcap_buffer failed: " + e)
         },
     };
 

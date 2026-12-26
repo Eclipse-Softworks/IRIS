@@ -1,0 +1,1 @@
+def main() -> i64 { var x = 1; val p = &mut x; val f = |i:i64| *p + i; spawn { println(f(2)) }; 0 }

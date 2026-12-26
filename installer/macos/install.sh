@@ -7,7 +7,7 @@
 #   # or
 #   bash install.sh
 #
-# Installs iris, libiris_ui_host.dylib, and bundled LLVM toolchain into ~/.iris.
+# Installs iris, the libraries its programs load, and bundled LLVM toolchain into ~/.iris.
 # ──────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
@@ -76,7 +76,7 @@ find_iris_bundle_root() {
             | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
     fi
     if [[ -z "$VERSION" ]]; then
-        err "Could not resolve latest release tag from GitHub (set IRIS_VERSION=v1.1.0-rc3)."
+        err "Could not resolve latest release tag from GitHub (set IRIS_VERSION=v1.1.0-rc6)."
         exit 1
     fi
     tag="v${VERSION#v}"
@@ -252,7 +252,7 @@ step "Creating install directory: $BIN_DIR"
 mkdir -p "$BIN_DIR" "$SHARE_DIR"
 ok "Directory ready."
 
-# Step 3: Install iris + libiris_ui_host.dylib
+# Step 3: Install iris and the libraries its programs load
 IRIS_BIN=""
 for cand in "$SRC_ROOT/bin/iris" "$SRC_ROOT/iris" "$SRC_ROOT/target/release/iris"; do
     if [[ -f "$cand" ]]; then IRIS_BIN="$cand"; break; fi
@@ -266,13 +266,15 @@ cp "$IRIS_BIN" "$BIN_DIR/iris"
 chmod 755 "$BIN_DIR/iris"
 ok "Binary installed."
 
-for cand in "$SRC_ROOT/bin/libiris_ui_host.dylib" "$SRC_ROOT/libiris_ui_host.dylib" "$SRC_ROOT/target/release/libiris_ui_host.dylib"; do
-    if [[ -f "$cand" ]]; then
-        cp "$cand" "$BIN_DIR/libiris_ui_host.dylib"
-        chmod 755 "$BIN_DIR/libiris_ui_host.dylib"
-        ok "UI host installed -> $BIN_DIR/libiris_ui_host.dylib"
-        break
-    fi
+for lib in libiris_ui_host.dylib libiris_net_tls.dylib libiris_evolve_host.dylib; do
+    for cand in "$SRC_ROOT/bin/$lib" "$SRC_ROOT/$lib" "$SRC_ROOT/target/release/$lib"; do
+        if [[ -f "$cand" ]]; then
+            cp "$cand" "$BIN_DIR/$lib"
+            chmod 755 "$BIN_DIR/$lib"
+            ok "Installed $lib -> $BIN_DIR/$lib"
+            break
+        fi
+    done
 done
 
 if [[ -d "$SRC_ROOT/toolchain" ]]; then

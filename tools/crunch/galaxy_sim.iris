@@ -68,6 +68,21 @@ def main() -> i64 {
         j = j + 1;
     }
 
+    // Total momentum at the start: the forces are pairwise equal and
+    // opposite, so it must not change.
+    var p0x = 0.0;
+    var p0y = 0.0;
+    var q = 0;
+    while q < n_total {
+        p0x = p0x + list_get(mass, q) * list_get(vx, q);
+        p0y = p0y + list_get(mass, q) * list_get(vy, q);
+        q = q + 1;
+    }
+    // Core distance and kinetic energy at steps 0, 20, 40 and 60, from the
+    // same model run in Python.
+    val expect_dist: list<i64> = [33, 16, 44, 129]
+    val expect_ke: list<i64> = [5116, 23733, 82353, 72493]
+
     val total_evaluations = total_steps * n_total * n_total;
     println(f"Initialized {n_total} celestial bodies (2 Core Supermassive Black Holes + {n_total - 2} Stars).");
     println(f"Running {total_steps} integration steps ({total_evaluations} pairwise gravitational vector evaluations)...");
@@ -142,6 +157,8 @@ def main() -> i64 {
 
             val dist_int = core_separation to i64;
             val ke_int = kinetic_energy to i64;
+            assert(dist_int == list_get(expect_dist, step / 20))
+            assert(ke_int == list_get(expect_ke, step / 20))
             println(f"[Epoch Step {step} / {total_steps}] Core Distance: {dist_int} kpc | Kinetic Energy T: {ke_int}");
         } else {
             step = step;
@@ -150,10 +167,36 @@ def main() -> i64 {
         step = step + 1;
     }
 
-    println("===============================================================================");
-    println(" GALAXY MERGER SIMULATION COMPLETE: Gravitational Equilibrium Reached         ");
-    println(" All celestial trajectories integrated successfully with 0 divergences.       ");
-    println("===============================================================================");
+    var p1x = 0.0;
+    var p1y = 0.0;
+    var r = 0;
+    while r < n_total {
+        p1x = p1x + list_get(mass, r) * list_get(vx, r);
+        p1y = p1y + list_get(mass, r) * list_get(vy, r);
+        r = r + 1;
+    }
+    assert(abs(p1x - p0x) < 0.000001 && abs(p1y - p0y) < 0.000001, "momentum not conserved")
+
+    // What the run actually shows, rather than a fixed verdict: the cores
+    // move apart and the kinetic energy grows, so this is a passage, not a
+    // merger, and nothing has settled (known-issues #210).
+    val core_dx = list_get(px, 0) - list_get(px, n_stars_per_galaxy)
+    val core_dy = list_get(py, 0) - list_get(py, n_stars_per_galaxy)
+    val core_end = sqrt(core_dx * core_dx + core_dy * core_dy)
+    val core_start = list_get(expect_dist, 0)
+    val ke_start = list_get(expect_ke, 0)
+    val ke_end = list_get(expect_ke, list_len(expect_ke) - 1)
+    println("===============================================================================")
+    println(" GALAXY PASSAGE COMPLETE")
+    println("===============================================================================")
+    println(f"Core separation: {core_start} kpc at the start, {core_end to i64} kpc at the end")
+    println(f"Kinetic energy: {ke_start} at the start, {ke_end} at the end")
+    println("Momentum is conserved to 1e-6. Energy is not tracked, the softening")
+    println("length is fixed, and no relaxation criterion is evaluated: neither a")
+    println("merger nor an equilibrium is established by this run.")
+    println("===============================================================================")
+    assert((core_end to i64) == list_get(expect_dist, list_len(expect_dist) - 1))
+    assert(core_end > to_f64(core_start) && ke_end > ke_start)
 
     0
 }

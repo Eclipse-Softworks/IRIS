@@ -50,6 +50,9 @@ def simulate_one(intervention_day: i64, beta_reduction_pct: i64) -> i64 {
         day = day + 1;
     }
 
+    // People move between compartments and none are lost.
+    assert(abs(s + e + i + h + r + d - total_pop) < 0.000001, "population not conserved")
+
     d to i64
 }
 
@@ -87,6 +90,12 @@ def main() -> i64 {
     println(f"Optimal Policy: Intervene on Day {best_day} with {best_reduction}% contact reduction.");
     println(f"Maximum Human Lives Saved: {best_saved}");
     println(f"Average Lives Saved across all policies: {total_lives_saved_sum / num_simulations}");
+
+    // The same sweep in Python (operation for operation) gives these.
+    assert(baseline_deaths == 29754)
+    assert(best_day == 17 && best_reduction == 69)
+    assert(best_saved == 20311)
+    assert(total_lives_saved_sum == 47284800)
 
     0
 }

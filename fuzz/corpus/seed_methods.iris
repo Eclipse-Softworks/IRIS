@@ -1,4 +1,4 @@
-record Vec2 { x: f64, y: f64 }
+copy record Vec2 { x: f64, y: f64 }
 
 impl Vec2 {
     def length(self: Vec2) -> f64 {
