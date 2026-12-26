@@ -1,84 +1,177 @@
 #!/usr/bin/env python3
-"""
-IRIS Adaptive Computational Substrate - Master Benchmark Suite Runner
-Executes the three iconic adaptive & scientific intelligence benchmarks:
-  1. The Damaged Plant Experiment (Real-time viability recovery & 7-gate hot-swap)
-  2. Symbolic Conservation Discovery (Automated physical law discovery via AST evolution)
-  3. Non-Stationary Generalization (Out-of-distribution drift, MAP-Elites repertoire, zero forgetting)
+"""Runs the adaptive benchmarks and writes down what they printed.
+
+Each experiment is an IRIS program that checks itself and prints lines such as
+`RESULT spring archive found=10 of=10`. This script builds and runs them, sends
+the repaired controller through the gates of `iris evolve`, and writes
+results.json and the results in README.md. It contains no results of its own.
 """
 
-import importlib.util
+import argparse
+import hashlib
 import json
+import os
+import platform
+import re
+import subprocess
 import sys
+import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-def load_module(file_path: Path):
-    if str(file_path.parent) not in sys.path:
-        sys.path.insert(0, str(file_path.parent))
-    spec = importlib.util.spec_from_file_location(f"{file_path.parent.name}_{file_path.stem}", file_path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+EXPERIMENTS = {
+    "damaged_plant": "01_damaged_plant/plant.iris",
+    "conserved_quantities": "02_symbolic_discovery/discover.iris",
+    "changing_conditions": "03_nonstationary_generalization/queue.iris",
+}
+
+
+def find_iris(given):
+    name = "iris.exe" if os.name == "nt" else "iris"
+    path = Path(given) if given else ROOT / "target" / "release" / name
+    if not path.exists():
+        sys.exit(f"no compiler at {path}: build it with `cargo build --release` or pass --iris")
+    return path.resolve()
+
+
+def run(command, **more):
+    done = subprocess.run([str(c) for c in command], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=600, **more)
+    if done.returncode:
+        sys.exit(f"{' '.join(map(str, command))} failed ({done.returncode}):\n{done.stdout}{done.stderr}")
+    return done.stdout + done.stderr
+
+
+def number(text):
+    try:
+        return int(text)
+    except ValueError:
+        try:
+            return float(text)
+        except ValueError:
+            return text
+
+
+def read_results(output):
+    """`RESULT a b x=1 y=2` becomes {"a b": {"x": 1, "y": 2}}."""
+    found = {}
+    for line in output.splitlines():
+        if line.startswith("RESULT "):
+            head, _, formula = line[7:].partition(" formula=")
+            words = head.split()
+            values = dict(w.split("=", 1) for w in words if "=" in w)
+            row = {k: number(v) for k, v in values.items()}
+            if formula:
+                row["formula"] = formula
+            found[" ".join(w for w in words if "=" not in w)] = row
+    if not found:
+        sys.exit(f"the program printed no results:\n{output}")
+    return found
+
+
+def gates(iris, work):
+    """The repaired controller goes through `iris evolve`; the log says what passed."""
+    where = HERE / "01_damaged_plant"
+    rules = where / "constitution.txt"
+    log = work / "audit.jsonl"
+    run([iris, "evolve", "--baseline", where / "baseline.iris", "--candidate", where / "candidate.iris",
+         "--cases", where / "cases.json", "--constitution", rules,
+         "--constitution-sha256", hashlib.sha256(rules.read_bytes()).hexdigest(),
+         "--audit", log, "--audit-head", work / "head.json", "--min-output=-1000", "--max-output=1000"])
+    events = [json.loads(line)["event"] for line in log.read_text(encoding="utf-8").splitlines()]
+    return [e["gate"] for e in events if e["kind"] == "gate_passed"]
+
+
+def play(iris, work, source):
+    program = work / (Path(source).stem + (".exe" if os.name == "nt" else ""))
+    run([iris, "build", HERE / source, "-o", program])
+    return run([program])
+
+
+def table(head, rows):
+    lines = ["| " + " | ".join(head) + " |", "|" + "|".join([" --- "] + [" ---: "] * (len(head) - 1)) + "|"]
+    return "\n".join(lines + ["| " + " | ".join(str(c) for c in row) + " |" for row in rows])
+
+
+def report(r):
+    plant, laws, queue = (r["results"][k] for k in EXPERIMENTS)
+    cases = [("Pulls the wrong way", "reversed"), ("Wrong way at half strength", "reversed_half"),
+             ("Right way at 30% strength", "weak"), ("Stays healthy", "healthy")]
+    rows = []
+    for text, key in cases:
+        fixed, adapting = plant[f"{key} fixed"], plant[f"{key} adapting"]
+        rows.append([text, f"{fixed['held']} of {fixed['trials']}", f"{adapting['held']} of {adapting['trials']}",
+                     f"{adapting['noticed_ms']} ms" if adapting["noticed_ms"] else "-", f"{adapting['worst']:.3f} rad"])
+    out = [f"Measured on {r['date']} with IRIS {r['iris']} ({r['processor']}, {r['system']}).", "",
+           "**1. Damaged plant**: how often the weight stayed up.", "",
+           table(["What the motor does", "Fixed controller", "Adapting controller", "Fault noticed after (median)",
+                  "Largest angle when adapting"], rows), "",
+           f"The repaired policy also passed {len(r['gates'])} of 7 gates of `iris evolve`: "
+           + ", ".join(f"`{g}`" for g in r["gates"]) + ".", "",
+           "**2. Conserved quantities**: runs that found a formula which also stays constant on orbits the search never saw.", ""]
+    rows = []
+    for text, key in [("Weight on a spring", "spring"), ("Planet around a star", "planet")]:
+        for way, name in [("archive", "archive"), ("luck", "plain luck")]:
+            x = laws[f"{key} {way}"]
+            rows.append([text, name, f"{x['found']} of {x['of']}", f"{x['tries']:,}" if x["found"] else "-",
+                         f"`{x['formula']}`" if x["found"] else "-"])
+    out += [table(["System", "Search", "Found", "Formulas tried (median)", "First formula found"], rows), "",
+            "**3. Changing conditions**: windows needed to settle on a good batch size.", ""]
+    rows = []
+    for text, key in [("Never changes", "fixed"), ("Learns, no memory", "without_memory"), ("Learns and remembers", "with_memory")]:
+        x = queue[key]
+        rows.append([text, x["first"] if x["first"] >= 0 else "never", x["again"] if x["again"] >= 0 else "never",
+                     f"{x['missed']} of {x['of']}", f"{x['share']:.1f}%"])
+    out += [table(["Server", "New condition (median)", "Condition returns (median)", "Visits that never got good",
+                   "Points, of the best possible"], rows)]
+    return "\n".join(out)
+
 
 def main():
-    start_time = time.time()
-    suite_dir = Path(__file__).resolve().parent
+    cli = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    cli.add_argument("--iris", help="the compiler to use (default: target/release)")
+    cli.add_argument("--dry-run", action="store_true", help="print the results without writing any file")
+    args = cli.parse_args()
+    iris = find_iris(args.iris)
+    results = {}
+    with tempfile.TemporaryDirectory(prefix="iris-adaptive-") as temp:
+        work = Path(temp)
+        # No experiment measures time, so they can run side by side.
+        with ThreadPoolExecutor() as pool:
+            for name, output in zip(EXPERIMENTS, pool.map(lambda s: play(iris, work, s), EXPERIMENTS.values())):
+                results[name] = read_results(output)
+        passed = gates(iris, work)
+    version = run([iris, "--version"]).split()[1]
+    record = {
+        "date": time.strftime("%Y-%m-%d"), "iris": version,
+        "iris_sha256": hashlib.sha256(iris.read_bytes()).hexdigest(),
+        "system": f"{platform.system()} {platform.release()}", "processor": processor(),
+        "gates": passed, "results": results,
+    }
+    text = report(record)
+    print("\n" + text)
+    if args.dry_run:
+        return
+    (HERE / "results.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8", newline="\n")
+    page = HERE / "README.md"
+    old = page.read_text(encoding="utf-8")
+    new, count = re.subn(r"(<!-- results -->\n).*?(<!-- end of results -->)",
+                         lambda m: m.group(1) + "\n" + text + "\n\n" + m.group(2), old, flags=re.S)
+    if count != 1:
+        sys.exit("README.md has no place for the results")
+    page.write_text(new, encoding="utf-8", newline="\n")
 
-    print("\n" + "#"*78)
-    print("  IRIS ADAPTIVE COMPUTATIONAL SUBSTRATE -- RESEARCH BENCHMARK SUITE")
-    print("  Investigating Adaptive Computation vs Fixed Programs")
-    print("#"*78)
 
-    all_results = {}
-    passes = 0
+def processor():
+    if os.name == "nt":
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+            return winreg.QueryValueEx(key, "ProcessorNameString")[0].strip()
+    return platform.processor() or platform.machine()
 
-    # Benchmark 1: Damaged Plant
-    b1_path = suite_dir / "01_damaged_plant" / "run.py"
-    b1_mod = load_module(b1_path)
-    t0 = time.time()
-    b1_success, b1_metrics = b1_mod.run_benchmark()
-    b1_metrics["elapsed_seconds"] = round(time.time() - t0, 3)
-    all_results["01_damaged_plant"] = b1_metrics
-    if b1_success: passes += 1
-
-    # Benchmark 2: Symbolic Discovery
-    b2_path = suite_dir / "02_symbolic_discovery" / "run.py"
-    b2_mod = load_module(b2_path)
-    t0 = time.time()
-    b2_success, b2_metrics = b2_mod.run_benchmark()
-    b2_metrics["elapsed_seconds"] = round(time.time() - t0, 3)
-    all_results["02_symbolic_discovery"] = b2_metrics
-    if b2_success: passes += 1
-
-    # Benchmark 3: Non-Stationary Generalization
-    b3_path = suite_dir / "03_nonstationary_generalization" / "run.py"
-    b3_mod = load_module(b3_path)
-    t0 = time.time()
-    b3_success, b3_metrics = b3_mod.run_benchmark()
-    b3_metrics["elapsed_seconds"] = round(time.time() - t0, 3)
-    all_results["03_nonstationary_generalization"] = b3_metrics
-    if b3_success: passes += 1
-
-    total_time = round(time.time() - start_time, 2)
-    all_results["total_elapsed_seconds"] = total_time
-    all_results["all_passed"] = (passes == 3)
-
-    # Write results JSON
-    results_path = suite_dir / "results.json"
-    with open(results_path, "w", encoding="utf-8") as f:
-        json.dump(all_results, f, indent=2)
-
-    print("\n" + "="*78)
-    print(f"  MASTER SUITE SUMMARY: {passes}/3 BENCHMARKS PASSED in {total_time}s")
-    print("="*78)
-    print(f"  [1] Damaged Plant Recovery:       {'PASS' if b1_success else 'FAIL'} (Latency: {b1_metrics.get('adaptation_latency_ticks')} ticks, Viability: 100%, 7-Gates: PASS)")
-    print(f"  [2] Symbolic Scientific Discovery:{'PASS' if b2_success else 'FAIL'} (Hamiltonian: {b2_metrics.get('discovered_hamiltonian')}, Kepler: {b2_metrics.get('discovered_kepler_law')})")
-    print(f"  [3] Non-Stationary Generalization:{'PASS' if b3_success else 'FAIL'} (Repertoire Retention: {b3_metrics.get('iris_map_elites_retention_pct')}%, Catastrophic Forgetting: 0%)")
-    print(f"\n  Full results written to: {results_path}")
-    print("="*78 + "\n")
-
-    sys.exit(0 if passes == 3 else 1)
 
 if __name__ == "__main__":
     main()

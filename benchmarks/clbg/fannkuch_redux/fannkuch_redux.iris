@@ -1,0 +1,75 @@
+// Benchmark Game: Fannkuch-Redux (N = 10, 3,628,800 permutations)
+
+def main() -> i64 {
+    val n = 10
+    var p = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    var perm = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var count = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+    var r = n
+    var perm_count = 0
+    var max_flips = 0
+    var checksum = 0
+
+    loop {
+        while r != 1 {
+            count[r - 1] = r
+            r = wrapping_sub(r, 1)
+        }
+
+        var idx = 0
+        while idx < n {
+            perm[idx] = p[idx]
+            idx = wrapping_add(idx, 1)
+        }
+
+        var flips = 0
+        var k = perm[0]
+        while k != 0 {
+            var lo = 0
+            var hi = k
+            while lo < hi {
+                val t = perm[lo]
+                perm[lo] = perm[hi]
+                perm[hi] = t
+                lo = wrapping_add(lo, 1)
+                hi = wrapping_sub(hi, 1)
+            }
+            flips = wrapping_add(flips, 1)
+            k = perm[0]
+        }
+
+        if flips > max_flips {
+            max_flips = flips
+        }
+        if perm_count % 2 == 0 {
+            checksum = wrapping_add(checksum, flips)
+        } else {
+            checksum = wrapping_sub(checksum, flips)
+        }
+
+        loop {
+            if r == n {
+                println(checksum)
+                println(max_flips)
+                assert(checksum == 73196)
+                assert(max_flips == 38)
+                return 0
+            }
+            val p0 = p[0]
+            var i = 0
+            while i < r {
+                p[i] = p[wrapping_add(i, 1)]
+                i = wrapping_add(i, 1)
+            }
+            p[r] = p0
+            count[r] = wrapping_sub(count[r], 1)
+            if count[r] > 0 {
+                break
+            }
+            r = wrapping_add(r, 1)
+        }
+        perm_count = wrapping_add(perm_count, 1)
+    }
+    return 0
+}

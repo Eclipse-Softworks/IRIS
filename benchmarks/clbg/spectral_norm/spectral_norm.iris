@@ -1,0 +1,65 @@
+// Benchmark Game: Spectral Norm (N = 2000, 10 power iterations) using idiomatic list<f64>
+
+def eval_a(i: i64, j: i64) -> f64 {
+    val ij = i + j
+    return 1.0 / to_f64((ij * (ij + 1)) / 2 + i + 1)
+}
+
+def mul_av(n: i64, v: &list<f64>, av: &mut list<f64>) -> unit {
+    var i = 0
+    while i < n {
+        var sum = 0.0
+        var j = 0
+        while j < n {
+            sum = sum + eval_a(i, j) * list_get(v, j)
+            j = wrapping_add(j, 1)
+        }
+        list_set(av, i, sum)
+        i = wrapping_add(i, 1)
+    }
+}
+
+def mul_atv(n: i64, v: &list<f64>, atv: &mut list<f64>) -> unit {
+    var i = 0
+    while i < n {
+        var sum = 0.0
+        var j = 0
+        while j < n {
+            sum = sum + eval_a(j, i) * list_get(v, j)
+            j = wrapping_add(j, 1)
+        }
+        list_set(atv, i, sum)
+        i = wrapping_add(i, 1)
+    }
+}
+
+def main() -> i64 {
+    val n = 2000
+    var u: list<f64> = list()
+    var v: list<f64> = list()
+    var tmp: list<f64> = list()
+    for _i in 0..n {
+        list_push(u, 1.0)
+        list_push(v, 0.0)
+        list_push(tmp, 0.0)
+    }
+    for _it in 0..10 {
+        mul_av(n, &u, &mut tmp)
+        mul_atv(n, &tmp, &mut v)
+        mul_av(n, &v, &mut tmp)
+        mul_atv(n, &tmp, &mut u)
+    }
+    var vbv = 0.0
+    var vv = 0.0
+    for i in 0..n {
+        val ui = list_get(u, i)
+        val vi = list_get(v, i)
+        vbv = vbv + ui * vi
+        vv = vv + vi * vi
+    }
+    val norm = sqrt(vbv / vv)
+    val scaled = (norm * 1000000000.0) to i64
+    println(scaled)
+    assert(scaled == 1274224152)
+    return 0
+}

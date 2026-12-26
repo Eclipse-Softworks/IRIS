@@ -11,7 +11,7 @@ def test_policy() -> i64 effect throw {
 }
 
 def test_transaction_rollback() -> i64 effect alloc, transaction, throw {
-    val state : list<i64> = list(10);
+    val state: list<i64> = list(10);
     transaction_begin();
     list_push(state, 99);
     transaction_rollback();

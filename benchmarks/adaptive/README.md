@@ -1,133 +1,103 @@
-# IRIS Adaptive Computational Substrate: Research Benchmarks
+# Adaptive benchmarks
 
-> **"IRIS could be used to investigate how computation can become adaptive rather than remaining fixed."**
+Three small experiments on programs that change themselves while they run. Each one compares a program that adapts with
+one that does not, under the same conditions and with the same number of tries. All of them are simulations: they show
+what the methods do, not how a real motor, planet or server behaves.
 
-This benchmark suite establishes IRIS as an experimental computational substrate for investigating self-modifying, adaptive, and scientific machine intelligence. Instead of treating intelligence as static parameter weights fitted inside rigid compute graphs, IRIS investigates the continuous synthesis, verification, and live promotion of computational structures under environmental selection.
+Every number below was printed by an IRIS program in this folder. `runner.py` runs the programs and writes the tables; it
+holds no results of its own.
 
----
+## Results
 
-## The Paradigm: Fixed Software vs Adaptive Organisms
+<!-- results -->
 
-Traditional software follows:
-$$\text{Program} + \text{Input} \longrightarrow \text{Output}$$
+Measured on 2026-12-26 with IRIS 1.1.0-rc6 (AMD Ryzen 7 5800HS with Radeon Graphics, Windows 11).
 
-Modern Deep Learning mostly follows:
-$$\text{Fixed Architecture} + \text{Static Weights} + \text{Input} \longrightarrow \text{Inference}$$
+**1. Damaged plant**: how often the weight stayed up.
 
-When the physical plant breaks or the data distribution shifts, fixed systems fail catastrophically.
+| What the motor does | Fixed controller | Adapting controller | Fault noticed after (median) | Largest angle when adapting |
+| --- | ---: | ---: | ---: | ---: |
+| Pulls the wrong way | 0 of 500 | 500 of 500 | 40 ms | 0.081 rad |
+| Wrong way at half strength | 0 of 500 | 500 of 500 | 40 ms | 0.074 rad |
+| Right way at 30% strength | 500 of 500 | 500 of 500 | 40 ms | 0.058 rad |
+| Stays healthy | 500 of 500 | 500 of 500 | - | 0.045 rad |
 
-IRIS drives toward:
-$$\text{Program} + \text{Environment} \longrightarrow \text{Viability Detection} \longrightarrow \text{AST Synthesis} \longrightarrow \text{7-Gate Verification} \longrightarrow \text{New Program (Zero-Downtime Hot-Swap)}$$
+The repaired policy also passed 7 of 7 gates of `iris evolve`: `language_safety`, `resource_and_abi`, `deterministic_tests`, `transaction_rollback`, `safety_constitution`, `shadow_canary`, `verified_activation`.
 
----
+**2. Conserved quantities**: runs that found a formula which also stays constant on orbits the search never saw.
 
-## The Three Iconic Benchmarks
+| System | Search | Found | Formulas tried (median) | First formula found |
+| --- | ---: | ---: | ---: | ---: |
+| Weight on a spring | archive | 10 of 10 | 8,331 | `((v * v) + (4 * (x * x)))` |
+| Weight on a spring | plain luck | 0 of 10 | - | - |
+| Planet around a star | archive | 7 of 10 | 4,518 | `(((x * vy) + vx) - ((vx * y) + vx))` |
+| Planet around a star | plain luck | 7 of 10 | 12,080 | `(((y * vx) - (vy * x)) - ((x - x) * (x - vx)))` |
 
-### 1. The Damaged Plant Experiment (`01_damaged_plant/`)
-* **Problem:** Physical plant failure under continuous control (actuator inversion / broken gearbox).
-* **Failure of Fixed Code:** The nominal controller assumes negative feedback ($u = -3\theta$). When the plant's actuator gain flips from $+1 \rightarrow -1$, the fixed controller induces explosive positive feedback runaway, crashing the plant at tick $t = 57$ ($|\theta| > 9 \times 10^7$).
-* **The IRIS Solution:**
-  1. Homeostatic viability monitor detects error divergence at $t = 52$.
-  2. Candidate policy $u = 4\theta$ is synthesized and submitted to the **Seven Evolution Gates**:
-     - `LanguageSafety`: Valid lexical and effect typing.
-     - `ResourceAndAbi`: Conforms to `(i64) -> i64` without heap leaks.
-     - `DeterministicTests`: Evaluates assertions.
-     - `TransactionRollback`: Proves rollback safety.
-     - `SafetyConstitution`: Enforces $|u| \le 1000$ torque bounds.
-     - `ShadowCanary`: Validates on canary distribution.
-     - `VerifiedActivation`: Atomically installs LLVM ORC JIT generation lease.
-  3. Live zero-downtime hot-swap occurs at $t = 54$ ($\tau_{\text{adapt}} = 4$ ticks).
-  4. The plant instantly restabilizes to $\theta = 7$ mrad. Viability is preserved ($0\%$ crashes).
+**3. Changing conditions**: windows needed to settle on a good batch size.
 
-### 2. Symbolic Conservation Discovery (`02_symbolic_discovery/`)
-* **Problem:** Automated scientific discovery of physical laws from raw observations rather than black-box curve fitting.
-* **The Challenges:**
-  1. **Harmonic Oscillator Hamiltonian:** Given trajectory states $(x(t), v(t))$ of an unknown physical system ($\ddot{x} = -4x$), discover the invariant Hamiltonian $H(x, v)$ where $\frac{dH}{dt} \approx 0$ along orbits without human prompting.
-     $$H(x, v) = v^2 + 4x^2$$
-  2. **Kepler Planetary Orbit Invariant (Angular Momentum):** Given 4D state telemetry $(x, y, v_x, v_y)$ of a planet in an eccentric gravitational orbit ($\ddot{\vec{r}} = -\mu \vec{r}/r^3$), autonomously discover Kepler's Second Law:
-     $$\mathcal{L}(x, y, v_x, v_y) = (x \times v_y) - (y \times v_x)$$
-* **The IRIS Solution:**
-  - Uses typed `GeneNode` ASTs over state variables and algebraic operators $\{+, -, \times, \text{const}\}$.
-  - Employs **MAP-Elites** quality-diversity search across structural complexity niches ($0$: Micro, $1$: Compact, $2$: Moderate, $3$: Complex).
-  - Rewards orbit energy separation while penalizing intra-orbit variance and code bloat (Occam's razor).
-  - Automatically discovers both exact analytical invariants.
-  - Emits pure IRIS source code ([verify_law.iris](verify_law.iris) and [verify_kepler.iris](verify_kepler.iris)), compiles natively with LLVM, and verifies $< 1\%$ drift over full orbits.
+| Server | New condition (median) | Condition returns (median) | Visits that never got good | Points, of the best possible |
+| --- | ---: | ---: | ---: | ---: |
+| Never changes | never | never | 360 of 360 | 60.5% |
+| Learns, no memory | 24 | 24 | 137 of 360 | 71.0% |
+| Learns and remembers | 24 | 12 | 65 of 360 | 88.6% |
 
-### 3. Non-Stationary Generalization (`03_nonstationary_generalization/`)
-* **Problem:** Out-of-distribution environmental drift across distinct regimes ($A \rightarrow B \rightarrow C \rightarrow A$) and the catastrophic forgetting of continual gradient descent.
-* **The Challenge:** Routing queue workload cycling between:
-  - *Regime A:* High-throughput batching.
-  - *Regime B:* Low-latency deadline critical ($\le 2$ ticks).
-  - *Regime C:* Severe thermal / resource throttling.
-  - *Regime A (Return):* Testing retention of previously learned capability.
-* **Empirical Comparison:**
-  | Contender | Regime A | Regime B | Regime C | Regime A (Return) | Retention Ratio ($\rho$) | Re-adaptation Latency |
-  | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-  | **Fixed Baseline** | 95.0 | 10.0 (FAIL) | 25.0 (FAIL) | 95.0 | N/A | $\infty$ (Cannot adapt) |
-  | **Continual Gradient** | 95.0 | 95.0 | 90.0 | 10.0 $\rightarrow$ 95.0 | **10.5%** (Severe forgetting) | 25 ticks (Slow re-training) |
-  | **IRIS MAP-Elites** | **95.0** | **95.0** | **90.0** | **95.0** | **100.0%** (Zero forgetting) | **0 ticks** (Zero-shot swap) |
+<!-- end of results -->
 
----
+## What the experiments do
 
-## Running the Benchmarks
+### 1. Damaged plant
 
-### 1. Master Suite Execution (Python Polyglot Runner)
-Run all three benchmarks with end-to-end execution, native IRIS compilation, and JSON reporting:
+[`plant.iris`](01_damaged_plant/plant.iris) holds a falling weight upright with a motor. At a random moment the motor
+starts to pull the wrong way or loses strength, and the weight gets a push. The program is not told. It compares what
+each command should have done with what it did. After three wrong answers in a row it measures the motor from its last
+commands and carries on with the measured value.
 
-```powershell
+- 500 trials for each case, with random starts, pushes and moments of failure. The fixed controller plays the same ones.
+- The healthy case checks for false alarms.
+- The weight, motor and sensor noise are simulated, and the program knows how strongly the weight tends to fall.
+
+The gates are a separate check. A small policy written by hand (`candidate.iris`) replaces another (`baseline.iris`) through
+`iris evolve`, and the runner reads from the audit log which gates it passed. The simulation does not load it.
+
+### 2. Conserved quantities
+
+[`discover.iris`](02_symbolic_discovery/discover.iris) gets measured points of four orbits, with noise, and looks for a
+formula whose value stays the same along each orbit but differs between orbits. It builds formulas from the measured
+variables, the numbers 1, 2 and 4, and `+ - *`. A formula counts as found if it drifts by less than 0.1% on three other
+orbits.
+
+- The search is never given the known law, and no first candidate is written by hand.
+- Plain luck gets the same number of formulas, 20,000 a run, as the archive search.
+- There are ten runs of each. A difference of one or two runs means nothing.
+- The set of numbers and operators is small and contains what these two laws need. Laws that need a division or a root,
+  such as the energy of the planet, cannot be found.
+
+### 3. Changing conditions
+
+[`queue.iris`](03_nonstationary_generalization/queue.iris) simulates a server that works on requests in batches. Three
+conditions take turns, three times each, and each needs another batch size. The program sees only the score of the size it
+just used. Two learners search in the same way when the score falls, and one of them first tries the sizes that worked
+before.
+
+- 40 runs with random arrivals. One window is 2,000 ticks, and a condition lasts 60 windows.
+- "Good" means at least 92% of the best score possible under that condition.
+- The learner is simple and often gets stuck on a size that is not good enough, as the table shows.
+
+## Running them
+
+```sh
+cargo build --release
 python benchmarks/adaptive/runner.py
 ```
 
-Results are saved to [results.json](results.json).
+`--iris PATH` picks another compiler, and `--dry-run` prints the results without changing any file. The programs also run
+on their own, for example `iris run benchmarks/adaptive/01_damaged_plant/plant.iris`. They were run as native programs
+only; the interpreter's step limit is too low for them.
 
-### 2. Native Rust Integration Test Suite
-Run the benchmarks directly against the IRIS compiler, MAP-Elites archive, and LLVM ORC JIT hot-swap engine:
+`cargo test --test adaptive_benchmarks` checks the gates and the archive in the compiler itself.
 
-```powershell
-cargo test --test adaptive_benchmarks
-```
+## Earlier results
 
-### 3. Running Individual Benchmarks
-Each benchmark can also be executed independently:
-
-```powershell
-# Benchmark 1: Damaged Plant
-python benchmarks/adaptive/01_damaged_plant/run.py
-.\target\release\iris.exe run benchmarks/adaptive/01_damaged_plant/sim.iris
-.\target\release\iris.exe run projects/native_adaptive_plant/main.iris
-
-# Benchmark 2: Symbolic Discovery (Harmonic + Kepler)
-python benchmarks/adaptive/02_symbolic_discovery/run.py
-.\target\release\iris.exe run benchmarks/adaptive/02_symbolic_discovery/verify_law.iris
-.\target\release\iris.exe run benchmarks/adaptive/02_symbolic_discovery/verify_kepler.iris
-
-# Benchmark 3: Non-Stationary Generalization
-python benchmarks/adaptive/03_nonstationary_generalization/run.py
-.\target\release\iris.exe run benchmarks/adaptive/03_nonstationary_generalization/workload.iris
-```
-
----
-
-## Repository Structure
-
-```
-benchmarks/adaptive/
-├── README.md                                 # This document
-├── runner.py                                 # Master test runner
-├── results.json                              # Machine-readable evaluation results
-├── 01_damaged_plant/
-│   ├── baseline.iris                         # Nominal policy: negative feedback
-│   ├── candidate.iris                        # Adapted policy with 7-gate test harness
-│   ├── cases.json                            # Canary cases for shadow evaluation
-│   ├── constitution.txt                      # Inviolable actuator safety constitution
-│   ├── sim.iris                              # Native IRIS physical dynamical simulation
-│   └── run.py                                # End-to-end simulation & 7-gate hot-swap runner
-├── 02_symbolic_discovery/
-│   ├── discovery.py                          # MAP-Elites AST search for conserved Hamiltonian
-│   ├── verify_law.iris                       # Native IRIS symplectic verification of discovered law
-│   └── run.py                                # Discovery + native verification runner
-└── 03_nonstationary_generalization/
-    ├── bench.py                              # 4-Regime drift simulation comparing 3 paradigms
-    ├── workload.iris                         # Native IRIS workload validation
-    └── run.py                                # Generalization runner & retention reporter
-```
+Until December 2026 this page reported numbers that the programs had not measured: the learner in the third experiment
+never learned, the search in the second one started from the known law, and several figures were constants in the
+scripts. Please do not quote them.

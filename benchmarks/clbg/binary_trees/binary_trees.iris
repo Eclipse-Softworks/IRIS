@@ -1,0 +1,64 @@
+// Benchmark Game: Binary Trees (min_depth = 4, max_depth = 15)
+
+choice Tree {
+    Leaf,
+    Node(Tree, Tree),
+}
+
+def make_tree(depth: i64) -> Tree {
+    if depth <= 0 {
+        return Tree.Leaf
+    }
+    return Tree.Node(make_tree(depth - 1), make_tree(depth - 1))
+}
+
+def check_tree(t: &Tree) -> i64 {
+    return when t {
+        Tree.Leaf => 1,
+        Tree.Node(l, r) => 1 + check_tree(l) + check_tree(r),
+    }
+}
+
+def pow2_i64(exp: i64) -> i64 {
+    var r = 1
+    var k = 0
+    while k < exp {
+        r = r * 2
+        k = k + 1
+    }
+    return r
+}
+
+def main() -> i64 {
+    val min_depth = 4
+    val max_depth = 15
+    val stretch_depth = max_depth + 1
+
+    val stretch = make_tree(stretch_depth)
+    val stretch_chk = check_tree(&stretch)
+
+    val long_lived = make_tree(max_depth)
+    var total_chk = 0
+
+    var depth = min_depth
+    while depth <= max_depth {
+        val iterations = pow2_i64(max_depth - depth + min_depth)
+        var check = 0
+        var i = 0
+        while i < iterations {
+            val t = make_tree(depth)
+            check = check + check_tree(&t)
+            i = wrapping_add(i, 1)
+        }
+        total_chk = total_chk + check
+        depth = depth + 2
+    }
+
+    val long_chk = check_tree(&long_lived)
+    println(stretch_chk)
+    println(total_chk)
+    println(long_chk)
+    assert(stretch_chk == 131071)
+    assert(long_chk == 65535)
+    return 0
+}

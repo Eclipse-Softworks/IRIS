@@ -1,0 +1,261 @@
+// queue.iris -- does remembering old solutions help when conditions return?
+//
+// Requests arrive at a server that works on them in batches. A large batch
+// saves set-up time, a small one keeps people from waiting. Three conditions
+// take turns, and each wants another batch size:
+//
+//   busy   many requests, and only the number served counts
+//   quick  few requests, and every tick of waiting costs
+//   lean   few requests, and starting a batch costs energy
+//
+// The program does not know which condition holds. It only sees the score of
+// the batch size it just used, with the noise of random arrivals. Two learners
+// look for a better size in exactly the same way whenever the score falls. One
+// of them also remembers the sizes that worked before and tries those first.
+// A third never changes. How long each takes to get back to a good score is
+// counted, for conditions it sees for the first time and for those that return.
+
+const WINDOW: i64 = 2000 // ticks for one measurement of a batch size
+const SETUP: i64 = 6 // ticks before a batch starts
+const LARGEST: i64 = 32
+const STAY: i64 = 60 // windows before the conditions change
+const VISITS: i64 = 9 // each of the three conditions three times
+const RUNS: i64 = 40
+const GOOD: f64 = 0.92 // of the best score possible under this condition
+
+/// Dice for a run that can be repeated. The state is in a list because that is
+/// changed in place; writing a field of a record makes a new record each time.
+def dice(seed: i64) -> list<i64> effect alloc {
+    return list(seed)
+}
+
+def roll(d: &mut list<i64>, n: i64) -> i64 {
+    val next = (d[0] * 1103515245 + 12345) % 2147483648
+    d[0] = next
+    return (next / 65536) % n
+}
+
+copy record Condition {
+    arrivals: i64 = 0, // out of 1000 ticks
+    waiting: f64 = 0.0, // cost of one request waiting one tick
+    starting: f64 = 0.0, // cost of starting a batch
+}
+
+def condition(which: i64) -> Condition {
+    return if which == 0 {
+        Condition { arrivals: 850, waiting: 0.0, starting: 0.0 }
+    } else if which == 1 {
+        Condition { arrivals: 100, waiting: 0.02, starting: 0.0 }
+    } else {
+        Condition { arrivals: 250, waiting: 0.001, starting: 2.5 }
+    }
+}
+
+/// Points per tick when the server waits until `size` requests are there. A
+/// request served brings one point.
+def serve(c: Condition, size: i64, ticks: i64, d: &mut list<i64>) -> f64 {
+    var queue = 0
+    var busy = 0 // ticks until the batch is done
+    var batch = 0
+    var points = 0.0
+    for _ in 0..ticks {
+        if roll(d, 1000) < c.arrivals {
+            queue = queue + 1
+        }
+        if busy > 0 {
+            busy = busy - 1
+            if busy == 0 {
+                points = points + to_f64(batch)
+            }
+        }
+        if busy == 0 && queue >= size {
+            batch = size
+            queue = queue - size
+            busy = SETUP + size
+            points = points - c.starting
+        }
+        points = points - c.waiting * to_f64(queue)
+    }
+    return points / to_f64(ticks)
+}
+
+copy record Way {
+    learns: bool = false,
+    remembers: bool = false,
+}
+
+record Learner {
+    size: i64 = 8,
+    usual: f64 = -1000.0, // the score that `size` normally gets
+    low: i64 = 0, // bad windows in a row
+    searching: bool = false,
+    to_try: list<i64> = list(),
+    best: i64 = 0,
+    best_score: f64 = -1000.0,
+    memory: list<i64> = list(),
+}
+
+/// The next batch size to use.
+def choose(l: &mut Learner) -> i64 {
+    if l.searching && len(l.to_try) > 0 {
+        return l.to_try[0]
+    }
+    return l.size
+}
+
+/// Learns from the score of the size that `choose` gave.
+def learn(l: &mut Learner, way: Way, score: f64, d: &mut list<i64>) -> unit effect alloc {
+    if !way.learns {
+        return
+    }
+    if !l.searching {
+        if l.usual < -999.0 {
+            l.usual = score
+        }
+        // Noise moves a score by a few hundredths; a change of condition by more.
+        val off = abs(score - l.usual) > 0.12 * (abs(l.usual) + 0.2)
+        l.low = if off { l.low + 1 } else { 0 }
+        if !off {
+            l.usual = 0.9 * l.usual + 0.1 * score
+        }
+        if l.low >= 2 {
+            l.searching = true
+            l.low = 0
+            l.best = l.size
+            l.best_score = score
+            l.to_try = list()
+            if way.remembers {
+                for m in l.memory { if m != l.size { push(l.to_try, m) } }
+            }
+            add_steps(l)
+        }
+        return
+    }
+    val tried = l.to_try[0]
+    val _ = list_remove(l.to_try, 0)
+    if score > l.best_score {
+        l.best = tried
+        l.best_score = score
+        // Better: look on from here.
+        l.to_try = list()
+        add_steps(l)
+    }
+    if len(l.to_try) == 0 {
+        l.searching = false
+        l.size = l.best
+        l.usual = l.best_score
+        var known = false
+        for m in l.memory {
+            if m == l.best {
+                known = true
+            }
+        }
+        if !known { push(l.memory, l.best) }
+    }
+}
+
+/// The sizes to look at from the best one so far: near and far, both ways.
+def add_steps(l: &mut Learner) -> unit effect alloc {
+    for step in list(1, 2, 4, 8) {
+        if l.best + step <= LARGEST { push(l.to_try, l.best + step) }
+        if l.best - step >= 1 { push(l.to_try, l.best - step) }
+    }
+}
+
+record Score {
+    first: list<f64> = list(), // windows until good, for each new condition
+    again: list<f64> = list(), // the same for conditions that return
+    missed: i64 = 0, // visits that never got good
+    points: f64 = 0.0, // all scores, as a share of the best possible
+    windows: i64 = 0,
+}
+
+def play(
+    way: Way,
+    best: &list<f64>,
+    truth: &list<f64>,
+    seed: i64,
+    s: &mut Score,
+) -> unit effect alloc {
+    var d = dice(seed)
+    var l = Learner {}
+    for visit in 0..VISITS {
+        val which = visit % 3
+        val c = condition(which)
+        var good_at = -1
+        for w in 0..STAY {
+            val size = choose(&mut l)
+            val score = serve(c, size, WINDOW, &mut d)
+            // Judged by the long-run score of this size, not by the lucky one.
+            val share = truth[which * (LARGEST + 1) + size] / best[which]
+            s.points = s.points + if share > 0.0 { share } else { 0.0 }
+            s.windows = s.windows + 1
+            learn(&mut l, way, score, &mut d)
+            // It counts from where the learner settles on a good size.
+            val settled = truth[which * (LARGEST + 1) + l.size] / best[which]
+            if good_at < 0 && !l.searching && settled >= GOOD {
+                good_at = w
+            }
+        }
+        if good_at < 0 {
+            s.missed = s.missed + 1
+        } else if visit < 3 {
+            push(s.first, to_f64(good_at))
+        } else {
+            push(s.again, to_f64(good_at))
+        }
+    }
+}
+
+def middle(xs: &list<f64>) -> f64 effect alloc {
+    val sorted = xs.clone()
+    list_sort(sorted)
+    return if len(sorted) == 0 { -1.0 } else { sorted[len(sorted) / 2] }
+}
+
+def show(name: &str, s: &Score) -> unit effect io, alloc {
+    val share = 100.0 * s.points / to_f64(s.windows)
+    println(
+        f"RESULT {name} first={middle(&s.first):.0} again={middle(&s.again):.0} missed={s.missed} of={RUNS * VISITS} share={share:.1}",
+    )
+}
+
+def main() -> i64 {
+    // The score of every size under every condition, from a long run.
+    var d = dice(99)
+    val truth: list<f64> = list()
+    val best: list<f64> = list()
+    for which in 0..3 {
+        push(truth, 0.0)
+        var top = -1000.0
+        var at = 0
+        for size in 1..LARGEST + 1 {
+            val score = serve(condition(which), size, 100000, &mut d)
+            push(truth, score)
+            if score > top {
+                top = score
+                at = size
+            }
+        }
+        push(best, top)
+        println(
+            f"BEST condition={which} size={at} score={top:.3} of_size_8={truth[which * (LARGEST + 1) + 8]:.3}",
+        )
+    }
+
+    var fixed = Score {}
+    var forgetful = Score {}
+    var remembering = Score {}
+    for run in 0..RUNS {
+        val seed = 500 + run * 7919
+        play(Way {}, &best, &truth, seed, &mut fixed)
+        play(Way { learns: true }, &best, &truth, seed, &mut forgetful)
+        play(Way { learns: true, remembers: true }, &best, &truth, seed, &mut remembering)
+    }
+    show("fixed", &fixed)
+    show("without_memory", &forgetful)
+    show("with_memory", &remembering)
+    assert(fixed.windows == RUNS * VISITS * STAY)
+    assert(remembering.points > fixed.points, "learning must beat a size that never changes")
+    return 0
+}
