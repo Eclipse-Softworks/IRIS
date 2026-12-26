@@ -58,7 +58,7 @@ def pad_4digits(frac: i64) -> str effect alloc {
     }
     s
 }
-pub def print_pipeline_report(r: PipelineReport) -> i64 effect io, alloc {
+pub def print_pipeline_report(r: &PipelineReport) -> i64 effect io, alloc {
     println("=== IRIS NEURAL CIPHER ENGINE ===")
     val src_mode = if r.offline { "offline-reference" } else { "live-https" }
     println(
@@ -71,7 +71,7 @@ pub def print_pipeline_report(r: PipelineReport) -> i64 effect io, alloc {
     0
 }
 
-def print_classifier_section(r: PipelineReport) -> i64 effect io, alloc {
+def print_classifier_section(r: &PipelineReport) -> i64 effect io, alloc {
     println(
         f"[part-a: classifier] winner={r.winner.arch_name} val_acc={fmt_pct(r.winner.val_acc)} val_loss={fmt_f4(r.winner.val_loss)} simd_rms={fmt_f4(r.simd_rms)}",
     )
@@ -94,7 +94,7 @@ def print_classifier_section(r: PipelineReport) -> i64 effect io, alloc {
     0
 }
 
-def print_forge_section(r: PipelineReport) -> i64 effect io, alloc {
+def print_forge_section(r: &PipelineReport) -> i64 effect io, alloc {
     println(
         f"[part-b: adversarial neural forge] bob={fmt_pct(r.forge.bob_init_acc)}->{fmt_pct(r.forge.bob_final_acc)} eve={fmt_pct(r.forge.eve_init_acc)}->{fmt_pct(r.forge.eve_final_acc)}",
     )
@@ -112,7 +112,7 @@ def print_forge_section(r: PipelineReport) -> i64 effect io, alloc {
     0
 }
 
-def encode_candidates_json(cands: list<TrainedClassifier>) -> str effect alloc {
+def encode_candidates_json(cands: &list<TrainedClassifier>) -> str effect alloc {
     val items: list<str> = list()
     var i = 0
     while i < list_len(cands) {
@@ -131,7 +131,7 @@ def encode_candidates_json(cands: list<TrainedClassifier>) -> str effect alloc {
     json_arr(items)
 }
 
-def encode_str_array(xs: list<str>) -> str effect alloc {
+def encode_str_array(xs: &list<str>) -> str effect alloc {
     val items: list<str> = list()
     var i = 0
     while i < list_len(xs) {
@@ -141,7 +141,7 @@ def encode_str_array(xs: list<str>) -> str effect alloc {
     json_arr(items)
 }
 
-def encode_f64_array(xs: list<f64>) -> str effect alloc {
+def encode_f64_array(xs: &list<f64>) -> str effect alloc {
     val items: list<str> = list()
     var i = 0
     while i < list_len(xs) {
@@ -151,7 +151,7 @@ def encode_f64_array(xs: list<f64>) -> str effect alloc {
     json_arr(items)
 }
 
-def encode_forge_json(r: PipelineReport) -> str effect alloc {
+def encode_forge_json(r: &PipelineReport) -> str effect alloc {
     val keys = list(
         "cipher_name",
         "bob_init_acc",
@@ -185,7 +185,7 @@ def encode_forge_json(r: PipelineReport) -> str effect alloc {
     json_obj(keys, vals)
 }
 
-def encode_demo_json(r: PipelineReport) -> str effect alloc {
+def encode_demo_json(r: &PipelineReport) -> str effect alloc {
     val keys = list("plaintext", "ciphertext_hex", "decrypted", "exact_roundtrip")
     val vals = list(
         json_str(r.demo_plain),
@@ -198,8 +198,8 @@ def encode_demo_json(r: PipelineReport) -> str effect alloc {
 
 /// Build and write deterministic RFC-8259 JSON pipeline telemetry to a file path.
 pub def write_report_json(
-    path: str,
-    r: PipelineReport,
+    path: &str,
+    r: &PipelineReport,
 ) -> result<str, StageError> effect fs, alloc {
     val clf_keys = list(
         "winner_arch",

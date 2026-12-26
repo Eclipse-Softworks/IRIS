@@ -1,11 +1,18 @@
+// Flies the autopilot against turtlesim's kinematics, offline.
 bring std.math
-bring "autopilot.iris" /// Flies the autopilot against turtlesim's kinematics, offline.
+bring "autopilot.iris"
 
 // The same square and pursuit as main.iris, on a simulated turtlesim
 // (62.5 Hz updates, as turtlesim_node runs), so the controller is checked
 // without ROS 2.
 def main() -> i64 {
     val gains = Gains { linear: 1.5, angular: 6.0, max_speed: 2.0, max_turn: 4.0 }
+    // Whole turns are taken away at once, so any angle has an answer at once.
+    assert(abs_f64(wrap_angle(3.0 * PI / 2.0) + PI / 2.0) < 1.0e-12);
+    assert(abs_f64(wrap_angle(1.0e300)) <= PI);
+    // A pose that is not finite stops the turtle.
+    val lost = steer(Pose2 { x: 1.0 / 0.0, y: 0.0, theta: 1.0 / 0.0 }, 2.0, 2.0, gains)
+    assert(lost.linear == 0.0 && lost.angular == 0.0);
     val route = square_route(2.0, 2.0, 7.0)
     val tolerance = 0.1
     val dt = 0.016

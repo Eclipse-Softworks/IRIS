@@ -1,0 +1,144 @@
+// Planar quadrotor: rigid-body dynamics in the vertical x-y plane (y is altitude),
+// two rotor pairs, aerodynamic drag against the air mass, and pluggable wind.
+
+pub const GRAVITY: f64 = 9.81
+
+/// A 2-D vector in metres (or metres per second). Small and plain, so it is a
+/// `copy record`: passing it never moves it.
+pub copy record Vec2 {
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+}
+
+impl Add for Vec2 {
+    def add(self, o: Vec2) -> Vec2 { Vec2 { x: self.x + o.x, y: self.y + o.y } }
+}
+
+impl Sub for Vec2 {
+    def sub(self, o: Vec2) -> Vec2 { Vec2 { x: self.x - o.x, y: self.y - o.y } }
+}
+
+impl Vec2 {
+    def scale(self, k: f64) -> Vec2 { Vec2 { x: self.x * k, y: self.y * k } }
+    def norm(self) -> f64 { sqrt(self.x * self.x + self.y * self.y) }
+    def dist(self, o: Vec2) -> f64 { (self - o).norm() }
+}
+
+/// Mass and geometry of the airframe.
+pub copy record Airframe {
+    mass: f64 = 1.2,
+    arm: f64 = 0.25,
+    inertia: f64 = 0.03,
+    max_thrust: f64 = 24.0,
+    drag: f64 = 0.35,
+}
+
+/// Thrust of the left and right rotor pairs, in newtons.
+pub copy record Thrust {
+    left: f64 = 0.0,
+    right: f64 = 0.0,
+}
+
+impl Thrust {
+    def total(self) -> f64 { self.left + self.right }
+    def limited(self, af: &Airframe) -> Thrust {
+        val half = af.max_thrust * 0.5
+        Thrust { left: clampf(self.left, 0.0, half), right: clampf(self.right, 0.0, half) }
+    }
+}
+
+/// True state of the vehicle. `theta` is the pitch angle in radians,
+/// positive counter-clockwise, which tilts the thrust towards -x.
+pub copy record QuadState {
+    pos: Vec2 = Vec2 {},
+    vel: Vec2 = Vec2 {},
+    theta: f64 = 0.0,
+    omega: f64 = 0.0,
+}
+
+pub def clampf(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+/// Acceleration the vehicle gets from `u` at attitude `theta`, without drag or
+/// wind. The estimator uses this as its process model.
+pub def thrust_accel(u: Thrust, theta: f64, af: &Airframe) -> Vec2 {
+    val total = u.total()
+    Vec2 { x: (0.0 - total * sin(theta)) / af.mass, y: total * cos(theta) / af.mass - GRAVITY }
+}
+
+/// Advance the true state by `dt` seconds with semi-implicit Euler, then
+/// resolve ground contact.
+pub def step_dynamics(s: QuadState, cmd: Thrust, wind: Vec2, af: &Airframe, dt: f64) -> QuadState {
+    val u = cmd.limited(af)
+    val air = s.vel - wind
+    val a = thrust_accel(u, s.theta, af) - air.scale(af.drag / af.mass)
+    val alpha = (u.right - u.left) * af.arm / af.inertia
+    val vel = s.vel + a.scale(dt)
+    val omega = s.omega + alpha * dt
+    val pos = s.pos + vel.scale(dt)
+    if pos.y > 0.0 {
+        return QuadState { pos: pos, vel: vel, theta: s.theta + omega * dt, omega: omega }
+    }
+    // On the ground: no sinking, sliding is damped, and the skids level the frame.
+    QuadState {
+        pos: Vec2 { x: pos.x, y: 0.0 },
+        vel: Vec2 { x: vel.x * 0.6, y: 0.0 },
+        theta: s.theta * 0.5,
+        omega: 0.0,
+    }
+}
+
+/// A source of wind, sampled each step. Implementations are swapped at run
+/// time through `dyn WindModel`.
+pub trait WindModel {
+    def wind_at(self, t: f64, alt: f64) -> Vec2
+    def label(self) -> str
+}
+
+pub record CalmAir {}
+
+/// Wind that strengthens with height up to `speed` at 6 m.
+pub record SteadyBreeze {
+    speed: f64 = 2.0,
+}
+
+/// A steady base wind with gusts that rise and fall over `period` seconds.
+pub record GustFront {
+    base: f64 = 1.0,
+    gust: f64 = 2.5,
+    period: f64 = 5.0,
+}
+
+impl WindModel for CalmAir {
+    def wind_at(self, t: f64, alt: f64) -> Vec2 { Vec2 {} }
+    def label(self) -> str { "Calm" }
+}
+
+impl WindModel for SteadyBreeze {
+    def wind_at(self, t: f64, alt: f64) -> Vec2 {
+        Vec2 { x: self.speed * clampf(alt / 6.0, 0.0, 1.0), y: 0.0 }
+    }
+    def label(self) -> str { "Breeze" }
+}
+
+impl WindModel for GustFront {
+    def wind_at(self, t: f64, alt: f64) -> Vec2 {
+        val phase = sin(6.283185307179586 * t / self.period)
+        val gust = if phase > 0.0 { phase * phase * self.gust } else { 0.0 }
+        Vec2 { x: self.base + gust, y: 0.0 - 0.3 * gust }
+    }
+    def label(self) -> str { "Gusts" }
+}
+
+/// The wind model for a preset index (0 calm, 1 breeze, 2 gusts) scaled by
+/// `strength` in metres per second.
+pub def wind_preset(idx: i64, strength: f64) -> dyn WindModel {
+    if idx == 1 {
+        SteadyBreeze { speed: strength }
+    } else if idx == 2 {
+        GustFront { base: strength * 0.4, gust: strength, period: 5.0 }
+    } else {
+        CalmAir {}
+    }
+}

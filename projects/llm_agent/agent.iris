@@ -21,7 +21,7 @@ pub record AgentRun {
     trace: list<str>,
 }
 
-def chat(client: LlmClient, messages: list<LlmMessage>) -> result<LlmResponse, str> {
+def chat(client: &LlmClient, messages: &list<LlmMessage>) -> result<LlmResponse, str> {
     if starts_with(client.chat_url, "script:") {
         val request = llm_request_json(client, messages, 0.0, 512, tools_json());
         return llm_response_from_json(200, scripted_reply(request))
@@ -29,14 +29,14 @@ def chat(client: LlmClient, messages: list<LlmMessage>) -> result<LlmResponse, s
     llm_chat_with_tools(client, messages, 0.0, 512, tools_json())
 }
 
-pub def run_agent(client: LlmClient, question: str, max_steps: i64) -> AgentRun {
+pub def run_agent(client: &LlmClient, question: &str, max_steps: i64) -> AgentRun {
     run_agent_with(client, SYSTEM_PROMPT, question, max_steps)
 }
 
 /// As run_agent, with the system prompt given ("" sends none: some small
 /// models, Mistral 7B v0.3 among them, answer in prose instead of calling
 /// tools when a system message is present).
-pub def run_agent_with(client: LlmClient, system: str, question: str, max_steps: i64) -> AgentRun {
+pub def run_agent_with(client: &LlmClient, system: &str, question: &str, max_steps: i64) -> AgentRun {
     val messages: list<LlmMessage> = list();
     if len(system) > 0 {
         push(messages, llm_message("system", system))
@@ -68,7 +68,7 @@ pub def run_agent_with(client: LlmClient, system: str, question: str, max_steps:
     AgentRun { answer: "", stopped: "step limit", steps: step, trace: trace }
 }
 
-pub def print_run(run: AgentRun) -> i64 {
+pub def print_run(run: &AgentRun) -> i64 {
     var i = 0;
     while i < list_len(run.trace) {
         println("  tool " + list_get(run.trace, i));

@@ -148,7 +148,7 @@ def mc_make_dots(per_cluster: i64) -> list<McDot> effect alloc {
 
 def mc_paint_brain(
     buf: DrawBuffer,
-    dots: list<McDot>,
+    dots: &list<McDot>,
     w: i64,
     h: i64,
     clock: UiClock,
@@ -266,7 +266,7 @@ def mc_paint_menu(
     buf: DrawBuffer,
     w: i64,
     h: i64,
-    state: UiState,
+    state: &UiState,
 ) -> DrawBuffer effect ffi, alloc {
     val p = ui_state_animated_value(state, "mc.menu", 0.0)
     if p < 0.002 {
@@ -307,7 +307,7 @@ def mc_paint_section(
     buf: DrawBuffer,
     w: i64,
     h: i64,
-    state: UiState,
+    state: &UiState,
     section: i64,
 ) -> DrawBuffer effect ffi, alloc {
     if section < 0 {
@@ -360,7 +360,7 @@ def mc_paint_chrome(
     buf: DrawBuffer,
     w: i64,
     h: i64,
-    state: UiState,
+    state: &UiState,
     intro: bool,
     chapter: i64,
 ) -> DrawBuffer effect ffi, alloc {
@@ -472,6 +472,39 @@ def mc_scroll_rect(w: i64, h: i64) -> UiRect {
     return UiRect { x: to_f64(w) * 0.5 - 16.0, y: to_f64(h) - 54.0, w: 32.0, h: 50.0 }
 }
 
+// Exercise the same geometry and draw commands as the desktop loop without
+// opening a window. Run with `iris test projects/ui_gallery/main.iris`.
+def test_gallery_particles() -> i64 effect ffi, alloc {
+    val dots = mc_make_dots(2)
+    // Nine clusters, followed by the background sparks.
+    assert(list_len(dots) == 9 * 2 + 110)
+    val spark = list_get(dots, 18)
+    assert(spark.r == 220 && spark.g == 232 && spark.b == 255)
+    val buf = draw_buf_new(65536)
+    defer { val _f = draw_buf_free(buf) }
+    val painted = mc_paint_brain(buf, &dots, 1200, 680, UiClock { now: 1.0 }, 600.0, 340.0)
+    // Each fibre takes one line command and each dot takes one circle.
+    assert(draw_buf_cmd_count(painted) == 64 + 128)
+    return 0
+}
+
+def test_gallery_navigation() -> i64 effect alloc {
+    val lines = mc_wrap("one two three four", 7)
+    assert(list_len(lines) == 3)
+    assert(lines[0] == "one two" && lines[1] == "three" && lines[2] == "four")
+    assert(list_len(mc_wrap("", 7)) == 0)
+    assert(mc_headline(0)[0] == "Future" && mc_headline(2)[2] == "record.")
+    for i in 0..11 {
+        val row = mc_item_rect(1200, i)
+        val y = 87.0 + to_f64(i) * 36.0
+        assert(rect_contains(row, 1060.0, y))
+        assert(!rect_contains(row, 1060.0, y + 18.0))
+        assert(len(mc_title(i)) > 0 && len(mc_body(i)) > 0)
+    }
+    assert(rect_contains(mc_scroll_rect(1200, 680), 600.0, 650.0))
+    return 0
+}
+
 pub def main() -> i64 effect ffi, alloc, io {
     val opened = ui_open_native_host(UiHostMode.Desktop, "mindcorpus", 1200, 680, "")
     val lib = when opened {
@@ -508,7 +541,7 @@ pub def main() -> i64 effect ffi, alloc, io {
 
         var tree = ui_new()
         val root = ui_card(
-            tree,
+            &mut tree,
             "root",
             UiStyle { bg: rgba(0, 0, 0, 255), padding: 0.0, gap: 0.0 },
             list(),

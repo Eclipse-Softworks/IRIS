@@ -1,0 +1,545 @@
+// The flight console: application state, the std.ui_studio view, the flight
+// canvas and event handling. `main.iris` runs the frame loop.
+
+pub bring std.ui_studio
+bring "vehicle.iris"
+bring "estimator.iris"
+bring "autopilot.iris"
+
+pub const DT: f64 = 0.04
+const HISTORY: i64 = 240
+const DEG: f64 = 57.29577951308232
+
+pub record App {
+    flight: Flight,
+    plan_tree: UiOutline,
+    wind_idx: i64 = 2,
+    wind_speed: f64 = 2.5,
+    steps_per_frame: f64 = 2.0,
+    running: bool = true,
+    page: str = "flight",
+    light: bool = false,
+    about: bool = false,
+    show_estimate: bool = true,
+    show_trail: bool = true,
+    seed: i64 = 11,
+    hist_t: list<f64> = list(),
+    hist_alt: list<f64> = list(),
+    hist_err: list<f64> = list(),
+    hist_tilt: list<f64> = list(),
+    log_view: UiViewport = UiViewport { rows: 16 },
+    plan_view: UiViewport = UiViewport { rows: 7 },
+    toast: str = "",
+    toast_danger: bool = false,
+}
+
+/// Format `x` with `places` decimals (`fixed(2.345, 1)` is `"2.3"`).
+pub def fixed(x: f64, places: i64) -> str {
+    val scale = pow(10.0, to_f64(places))
+    val n = floor(abs(x) * scale + 0.5) to i64
+    val unit = scale to i64
+    var frac = to_str(n % unit)
+    while len(frac) < places { frac = "0" + frac }
+    val sign = if x < 0.0 && n > 0 { "-" } else { "" }
+    if places == 0 { sign + to_str(n / unit) } else { sign + to_str(n / unit) + "." + frac }
+}
+
+def plan_outline(plan: &list<Waypoint>) -> UiOutline {
+    val items: list<UiBranch> = list()
+    list_push(items, UiBranch { label: "Survey mission", depth: 0, expanded: true })
+    list_push(items, UiBranch { label: "Take-off to " + fixed(TAKEOFF_ALT, 1) + " m", depth: 1 })
+    for i in 0..list_len(plan) {
+        val wp = plan[i]
+        list_push(items, UiBranch { label: "Waypoint " + to_str(i + 1), depth: 1, expanded: false })
+        list_push(items, UiBranch { label: "x " + fixed(wp.pos.x, 1) + " m, alt " + fixed(wp.pos.y, 1) + " m", depth: 2 })
+        list_push(items, UiBranch { label: "hold " + fixed(wp.hold, 1) + " s", depth: 2 })
+    }
+    list_push(items, UiBranch { label: "Land below last waypoint", depth: 1 })
+    ui_outline(items)
+}
+
+/// A fresh flight of the survey plan.
+pub def app_new(seed: i64) -> App {
+    val plan = survey_plan()
+    val mission = unwrap(plan_mission(&plan, Geofence {}, 9.0))
+    App { flight: flight_new(mission, seed), plan_tree: plan_outline(&plan), seed: seed }
+}
+
+def record_history(app: App) -> App {
+    var a = app
+    val t = a.flight.t
+    val alt = a.flight.truth.pos.y
+    val err = a.flight.est_error()
+    val tilt = a.flight.truth.theta * DEG
+    list_push(a.hist_t, t)
+    list_push(a.hist_alt, alt)
+    list_push(a.hist_err, err)
+    list_push(a.hist_tilt, tilt)
+    if list_len(a.hist_t) > HISTORY {
+        val _a = list_remove(a.hist_t, 0)
+        val _b = list_remove(a.hist_alt, 0)
+        val _c = list_remove(a.hist_err, 0)
+        val _d = list_remove(a.hist_tilt, 0)
+    }
+    a
+}
+
+/// Advance the simulation by one step and note a phase change for a toast.
+pub def app_step(app: App) -> App {
+    var a = app
+    if phase_is_final(&a.flight.phase) {
+        return a
+    }
+    val before = phase_label(&a.flight.phase)
+    val wind = wind_preset(a.wind_idx, a.wind_speed)
+    a.flight = flight_step(a.flight, &wind, DT)
+    val after = phase_label(&a.flight.phase)
+    if after != before && phase_is_final(&a.flight.phase) {
+        a.toast = after + " at " + fixed(a.flight.t, 1) + " s"
+        a.toast_danger = when a.flight.phase {
+            Phase.Aborted(_) => true,
+            _ => false,
+        }
+    }
+    if a.flight.tick % 3 == 0 {
+        a = record_history(a)
+    }
+    a
+}
+
+/// One frame of simulation: several steps while running.
+pub def app_tick(app: App) -> App {
+    var a = app
+    if !a.running {
+        return a
+    }
+    val n = a.steps_per_frame to i64
+    for _i in 0..n {
+        a = app_step(a)
+    }
+    a
+}
+
+// ------------------------------------------------------------------ view --
+
+def tool(t: UiTree, key: &str, label: &str, icon: UiIcon, tone: UiTone) -> i64 effect alloc {
+    ui_action_button(
+        &mut t,
+        key,
+        UiButtonSpec {
+            label: label.clone(),
+            action: key.clone(),
+            size: UiButtonSize.Compact,
+            icon: icon,
+            content: UiButtonContent.Leading,
+            variant: UiButtonVariant.Soft,
+            tone: tone,
+        },
+    )
+}
+
+def phase_tone(p: &Phase) -> UiTone {
+    when p {
+        Phase.Landed => UiTone.Success,
+        Phase.Aborted(_) => UiTone.Danger,
+        Phase.Hold(_, _) => UiTone.Accent,
+        _ => UiTone.Primary,
+    }
+}
+
+def header(t: UiTree, app: &App) -> i64 effect alloc {
+    val f = &app.flight
+    val battery_tone = if f.battery > 40.0 { UiTone.Success } else { UiTone.Warning }
+    ui_row(
+        &mut t,
+        "header",
+        UiStyle { gap: 10.0, padding: 4.0 },
+        list(
+            ui_icon(&mut t, "brand", UiIcon.Navigation, 26.0, UiTone.Accent),
+            ui_label(&mut t, "title", "Quadrotor Autopilot", UiStyle { font_size: 21.0, bold: true, fg: t.theme.fg }),
+            ui_badge(&mut t, "phase_badge", phase_label(&f.phase), phase_tone(&f.phase)),
+            ui_badge(&mut t, "battery_badge", "Battery " + to_str(floor(f.battery) to i64) + "%", battery_tone),
+            ui_spacer(&mut t, 1.0, 8.0, 0.0),
+            ui_breadcrumb(&mut t, "crumb", list("Missions", "Survey", "Seed " + to_str(app.seed)), "crumb"),
+            tool(&mut t, "theme", if app.light { "Midnight" } else { "Daylight" }, if app.light { UiIcon.Moon } else { UiIcon.Sun }, UiTone.Neutral),
+            tool(&mut t, "about", "About", UiIcon.Info, UiTone.Neutral),
+        ),
+    )
+}
+
+def toolbar(t: UiTree, app: &App) -> i64 effect alloc {
+    val run_label = if app.running { "Pause" } else { "Run" }
+    val run_icon = if app.running { UiIcon.Pause } else { UiIcon.Play }
+    ui_toolbar(
+        &mut t,
+        "tools",
+        list(
+            tool(&mut t, "run", run_label, run_icon, UiTone.Success),
+            tool(&mut t, "step", "Step", UiIcon.SkipForward, UiTone.Primary),
+            tool(&mut t, "reset", "Reset", UiIcon.RotateCcw, UiTone.Neutral),
+            tool(&mut t, "reseed", "New noise", UiIcon.Refresh, UiTone.Neutral),
+            tool(&mut t, "abort", "Abort", UiIcon.AlertCircle, UiTone.Danger),
+            ui_spacer(&mut t, 1.0, 8.0, 0.0),
+            ui_label(&mut t, "wind_lbl", "Wind", UiStyle { fg: t.theme.fg_muted }),
+            ui_segmented(&mut t, "wind", list("Calm", "Breeze", "Gusts"), app.wind_idx, UiTone.Accent, "wind"),
+        ),
+    )
+}
+
+def sidebar(t: UiTree, app: &App) -> i64 effect alloc {
+    val f = &app.flight
+    val events = to_str(list_len(f.events))
+    ui_card(
+        &mut t,
+        "sidebar",
+        UiStyle { padding: 12.0, gap: 10.0, scrollable: true, overflow_clip: true },
+        list(
+            ui_label(&mut t, "nav_cap", "Console", UiStyle { font_size: 12.0, fg: t.theme.fg_muted }),
+            ui_nav_item(&mut t, "nav_flight", UiIcon.Map, "Flight", app.page == "flight", "Live", "page.flight"),
+            ui_nav_item(&mut t, "nav_est", UiIcon.Activity, "Estimator", app.page == "estimator", "KF", "page.estimator"),
+            ui_nav_item(&mut t, "nav_log", UiIcon.List, "Flight log", app.page == "log", events, "page.log"),
+            ui_divider(&mut t, "Tuning"),
+            ui_slider(&mut t, "wind_speed", "Wind strength (m/s)", app.wind_speed, 12.0),
+            ui_label(&mut t, "speed_lbl", "Steps per frame", UiStyle { fg: t.theme.fg_muted, font_size: 12.0 }),
+            ui_stepper(&mut t, "sim_speed", app.steps_per_frame, 1.0, 8.0, 1.0, "sim_speed"),
+            ui_toggle(&mut t, "show_est", "Show estimate", app.show_estimate, UiTone.Accent),
+            ui_toggle(&mut t, "show_trail", "Show trail", app.show_trail, UiTone.Accent),
+            ui_divider(&mut t, "Mission plan"),
+            ui_tree_view(&mut t, "plan", &app.plan_tree, app.plan_view),
+        ),
+    )
+}
+
+def stat_row(t: UiTree, app: &App, vw: f64) -> i64 effect alloc {
+    val f = &app.flight
+    val speed = f.truth.vel.norm()
+    val tilt = abs(f.truth.theta) * DEG
+    ui_grid(
+        &mut t,
+        "stats",
+        ui_responsive_cols(vw, 2, 2, 4),
+        10.0,
+        list(
+            ui_stat_card(&mut t, "s_alt", StatSpec { title: "Altitude", value: fixed(f.truth.pos.y, 2) + " m", delta: "target " + fixed(f.target.y, 1), icon: UiIcon.ArrowUp, tone: UiTone.Accent }),
+            ui_stat_card(&mut t, "s_speed", StatSpec { title: "Ground speed", value: fixed(speed, 2) + " m/s", delta: "wind " + fixed(f.wind.x, 1), icon: UiIcon.Gauge, tone: UiTone.Primary }),
+            ui_stat_card(&mut t, "s_tilt", StatSpec { title: "Pitch", value: fixed(tilt, 1) + " deg", delta: "max " + fixed(f.max_tilt * DEG, 0), positive: tilt < 25.0, icon: UiIcon.Compass, tone: UiTone.Secondary }),
+            ui_stat_card(&mut t, "s_err", StatSpec { title: "Estimate error", value: fixed(f.est_error() * 100.0, 0) + " cm", delta: "rms " + fixed(f.rms_error() * 100.0, 0) + " cm", positive: f.rms_error() < 0.3, icon: UiIcon.Eye, tone: UiTone.Accent }),
+        ),
+    )
+}
+
+def flight_page(t: UiTree, app: &App, vw: f64) -> i64 effect alloc {
+    val f = &app.flight
+    val canvas = ui_card(&mut t, "world", UiStyle { min_h: 300.0, flex: 1.0, radius: 12.0, border_width: 1.0, border: t.theme.border }, list())
+    val legs = to_str(f.reached) + " of " + to_str(list_len(f.mission.legs)) + " waypoints"
+    val progress = ui_progress_bar(&mut t, "progress", "Mission progress: " + legs, f.progress() * 100.0, 100.0, UiTone.Success)
+    ui_col(&mut t, "page_flight", UiStyle { gap: 10.0, flex: 1.0 }, list(stat_row(&mut t, app, vw), canvas, progress))
+}
+
+/// A progress ring showing a percentage, captioned underneath.
+def ring(t: UiTree, key: &str, caption: &str, fraction: f64, tone: UiTone) -> i64 effect alloc {
+    val pct = to_str(floor(clampf(fraction, 0.0, 1.0) * 100.0 + 0.5) to i64) + "%"
+    ui_col(
+        &mut t,
+        key + ".box",
+        UiStyle { gap: 6.0, align: UiAlign.Center },
+        list(
+            ui_progress_ring(&mut t, key, pct, fraction, 1.0, tone),
+            ui_label(&mut t, key + ".cap", caption, UiStyle { font_size: 12.0, fg: t.theme.fg_muted }),
+        ),
+    )
+}
+
+def estimator_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val f = &app.flight
+    val charts = ui_row(
+        &mut t,
+        "charts",
+        UiStyle { gap: 10.0, flex: 1.0 },
+        list(
+            ui_line_chart(&mut t, "c_alt", ChartSeries { label: "Altitude (m)", xs: app.hist_t.clone(), ys: app.hist_alt.clone(), tone: UiTone.Accent, fill: true }, UiStyle { min_h: 170.0, flex: 1.0 }),
+            ui_line_chart(&mut t, "c_err", ChartSeries { label: "Position estimate error (m)", xs: app.hist_t.clone(), ys: app.hist_err.clone(), tone: UiTone.Warning, fill: true }, UiStyle { min_h: 170.0, flex: 1.0 }),
+        ),
+    )
+    val tilt = ui_line_chart(&mut t, "c_tilt", ChartSeries { label: "Pitch (deg)", xs: app.hist_t.clone(), ys: app.hist_tilt.clone(), tone: UiTone.Primary }, UiStyle { min_h: 150.0, flex: 1.0 })
+    val fix_rate = if f.tick > 0 { to_f64(f.est.fixes * f.sensors.gps_every) / to_f64(f.tick) } else { 0.0 }
+    val rings = ui_row(
+        &mut t,
+        "rings",
+        UiStyle { gap: 16.0 },
+        list(
+            ring(&mut t, "ring_gps", "GPS fixes", fix_rate, UiTone.Accent),
+            ring(&mut t, "ring_batt", "Battery", f.battery / 100.0, UiTone.Success),
+            ui_bar_chart(
+                &mut t,
+                "bars",
+                BarChartSpec {
+                    title: "Filter state (cm, mrad)",
+                    labels: list("sigma x", "sigma alt", "gyro bias"),
+                    values: list(sqrt(f.est.x.p00) * 100.0, sqrt(f.est.y.p00) * 100.0, abs(f.est.bias) * 1000.0),
+                    tone: UiTone.Secondary,
+                },
+            ),
+        ),
+    )
+    ui_col(&mut t, "page_est", UiStyle { gap: 10.0, flex: 1.0 }, list(charts, tilt, rings))
+}
+
+def log_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val f = &app.flight
+    val times: list<str> = list()
+    val texts: list<str> = list()
+    for e in f.events {
+        list_push(times, fixed(e.t, 2) + " s")
+        list_push(texts, e.text.clone())
+    }
+    val total = list_len(times)
+    val grid = ui_data_grid(
+        &mut t,
+        "log",
+        &UiGridModel { columns: list("Time", "Event"), total: total, view: ui_viewport(app.log_view, total) },
+        |i: i64| list(times[i], texts[i]),
+    )
+    val summary = if phase_is_final(&f.phase) {
+        phase_label(&f.phase) + " after " + fixed(f.t, 1) + " s, estimate rms " + fixed(f.rms_error() * 100.0, 0) + " cm"
+    } else {
+        "Flying: " + phase_label(&f.phase) + " at " + fixed(f.t, 1) + " s"
+    }
+    val tone = when f.phase {
+        Phase.Aborted(_) => UiTone.Danger,
+        Phase.Landed => UiTone.Success,
+        _ => UiTone.Accent,
+    }
+    val no_actions: list<i64> = list()
+    ui_col(
+        &mut t,
+        "page_log",
+        UiStyle { gap: 10.0, flex: 1.0 },
+        list(ui_banner(&mut t, "log_banner", summary, tone, &no_actions), grid),
+    )
+}
+
+/// The whole window.
+pub def app_view(t: UiTree, app: &App, vw: f64) -> i64 effect alloc {
+    val page = if app.page == "estimator" {
+        estimator_page(&mut t, app)
+    } else if app.page == "log" {
+        log_page(&mut t, app)
+    } else {
+        flight_page(&mut t, app, vw)
+    }
+    val body = ui_split_pane(&mut t, "split", 0.25, sidebar(&mut t, app), page)
+    val about = ui_modal(
+        &mut t,
+        "about_modal",
+        "About this console",
+        app.about,
+        "about.close",
+        list(
+            ui_label(&mut t, "about_1", "A planar quadrotor flies a validated survey mission. The autopilot sees", UiStyle {}),
+            ui_label(&mut t, "about_2", "only the Kalman-filtered estimate; a separate monitor checks the true", UiStyle {}),
+            ui_label(&mut t, "about_3", "state against the geofence, the battery reserve and the tilt limit.", UiStyle {}),
+            tool(&mut t, "about.close", "Close", UiIcon.Check, UiTone.Accent),
+        ),
+    )
+    ui_col(
+        &mut t,
+        "root",
+        UiStyle { padding: 14.0, gap: 10.0, flex: 1.0 },
+        list(header(&mut t, app), toolbar(&mut t, app), body, about),
+    )
+}
+
+// ---------------------------------------------------------------- canvas --
+
+copy record Frame {
+    x0: f64 = 0.0,
+    y0: f64 = 0.0,
+    scale: f64 = 1.0,
+}
+
+impl Frame {
+    def sx(self, x: f64) -> f64 { self.x0 + (x + 1.5) * self.scale }
+    def sy(self, y: f64) -> f64 { self.y0 - (y + 0.5) * self.scale }
+}
+
+def seg(x1: f64, y1: f64, x2: f64, y2: f64) -> UiRect { UiRect { x: x1, y: y1, w: x2, h: y2 } }
+
+def text_at(buf: DrawBuffer, x: f64, y: f64, text: &str, color: UiColor, size: f64) -> DrawBuffer effect ffi, alloc {
+    draw_cmd_text(buf, UiRect { x: x, y: y, w: 160.0, h: size * 1.4 }, text, UiStyle { fg: color, font_size: size })
+}
+
+/// Draw the side view of the flight into `r`, over the card `ui_paint` drew.
+pub def paint_world(buf: DrawBuffer, r: UiRect, app: &App) -> DrawBuffer effect ffi, alloc {
+    if r.w < 40.0 || r.h < 40.0 || app.page != "flight" || app.about {
+        return buf
+    }
+    val f = &app.flight
+    val fence = f.mission.fence
+    val world_w = fence.max_x - fence.min_x + 1.0
+    val world_h = fence.max_alt + 1.5
+    val scale = min((r.w - 24.0) / world_w, (r.h - 24.0) / world_h)
+    val fr = Frame { x0: r.x + 12.0, y0: r.y + r.h - 12.0, scale: scale }
+    val grid = if app.light { rgba(15, 23, 42, 28) } else { rgba(148, 163, 184, 30) }
+    val muted = if app.light { rgba(71, 85, 105, 255) } else { rgba(148, 163, 184, 255) }
+    var b = draw_cmd_push_clip(buf, r)
+
+    var gx = 0.0
+    while gx <= fence.max_x {
+        b = draw_cmd_line(b, seg(fr.sx(gx), fr.sy(0.0), fr.sx(gx), fr.sy(fence.max_alt)), grid, 1.0, false)
+        gx = gx + 2.0
+    }
+    var gy = 2.0
+    while gy <= fence.max_alt {
+        b = draw_cmd_line(b, seg(fr.sx(fence.min_x), fr.sy(gy), fr.sx(fence.max_x), fr.sy(gy)), grid, 1.0, false)
+        b = text_at(b, fr.sx(fence.min_x) + 4.0, fr.sy(gy) - 14.0, to_str(gy to i64) + " m", muted, 10.0)
+        gy = gy + 2.0
+    }
+
+    val ground = UiRect { x: r.x, y: fr.sy(0.0), w: r.w, h: r.y + r.h - fr.sy(0.0) }
+    b = draw_cmd_round_rect(b, ground, 0.0, UiStyle { bg: rgba(34, 197, 94, 40) })
+    b = draw_cmd_line(b, seg(r.x, fr.sy(0.0), r.x + r.w, fr.sy(0.0)), rgba(34, 197, 94, 200), 2.0, false)
+
+    val amber = rgba(245, 158, 11, 200)
+    b = draw_cmd_line(b, seg(fr.sx(fence.min_x), fr.sy(0.0), fr.sx(fence.min_x), fr.sy(fence.max_alt)), amber, 1.5, true)
+    b = draw_cmd_line(b, seg(fr.sx(fence.max_x), fr.sy(0.0), fr.sx(fence.max_x), fr.sy(fence.max_alt)), amber, 1.5, true)
+    b = draw_cmd_line(b, seg(fr.sx(fence.min_x), fr.sy(fence.max_alt), fr.sx(fence.max_x), fr.sy(fence.max_alt)), amber, 1.5, true)
+    b = text_at(b, fr.sx(fence.max_x) - 70.0, fr.sy(fence.max_alt) + 4.0, "geofence", amber, 11.0)
+
+    var prev = Vec2 { x: 0.0, y: TAKEOFF_ALT }
+    val legs = &f.mission.legs
+    val plan_color = if app.light { rgba(79, 70, 229, 150) } else { rgba(129, 140, 248, 150) }
+    for i in 0..list_len(legs) {
+        val p = legs[i].pos
+        b = draw_cmd_line(b, seg(fr.sx(prev.x), fr.sy(prev.y), fr.sx(p.x), fr.sy(p.y)), plan_color, 1.5, true)
+        prev = p
+    }
+    for i in 0..list_len(legs) {
+        val p = legs[i].pos
+        val done = i < f.reached
+        val fill = if done { rgba(34, 197, 94, 230) } else { rgba(99, 102, 241, 230) }
+        b = draw_cmd_circle(b, fr.sx(p.x), fr.sy(p.y), 8.0, UiStyle { bg: fill, border: rgba(255, 255, 255, 220), border_width: 1.5 })
+        b = text_at(b, fr.sx(p.x) - 3.5, fr.sy(p.y) - 8.0, to_str(i + 1), rgba(255, 255, 255, 255), 11.0)
+    }
+
+    if app.show_trail && list_len(f.trail) > 1 {
+        val xs: list<f64> = list()
+        val ys: list<f64> = list()
+        for p in f.trail {
+            list_push(xs, fr.sx(p.x))
+            list_push(ys, fr.sy(p.y))
+        }
+        b = draw_cmd_polyline(b, &xs, &ys, rgba(56, 189, 248, 220), rgba(0, 0, 0, 0))
+    }
+
+    val tgt = f.target
+    b = draw_cmd_line(b, seg(fr.sx(tgt.x) - 6.0, fr.sy(tgt.y), fr.sx(tgt.x) + 6.0, fr.sy(tgt.y)), rgba(244, 114, 182, 230), 1.5, false)
+    b = draw_cmd_line(b, seg(fr.sx(tgt.x), fr.sy(tgt.y) - 6.0, fr.sx(tgt.x), fr.sy(tgt.y) + 6.0), rgba(244, 114, 182, 230), 1.5, false)
+
+    if app.show_estimate {
+        val e = f.est.pos()
+        b = draw_cmd_circle(b, fr.sx(e.x), fr.sy(e.y), 11.0, UiStyle { bg: rgba(0, 0, 0, 0), border: rgba(250, 204, 21, 220), border_width: 1.5 })
+    }
+
+    // The airframe: a beam between the rotors, rotors, and thrust arrows.
+    val s = f.truth
+    val cx = fr.sx(s.pos.x)
+    val cy = fr.sy(s.pos.y)
+    val half = max(20.0, f.af.arm * scale * 2.4)
+    val dx = cos(s.theta) * half
+    val dy = 0.0 - sin(s.theta) * half
+    val body = if app.light { rgba(15, 23, 42, 255) } else { rgba(226, 232, 240, 255) }
+    b = draw_cmd_line(b, seg(cx - dx, cy - dy, cx + dx, cy + dy), body, 4.0, false)
+    b = draw_cmd_circle(b, cx, cy, 6.0, UiStyle { bg: body })
+    val up_x = 0.0 - sin(s.theta)
+    val up_y = 0.0 - cos(s.theta)
+    val lt = f.cmd.thrust.left / (f.af.max_thrust * 0.5) * 34.0
+    val rt = f.cmd.thrust.right / (f.af.max_thrust * 0.5) * 34.0
+    val thrust_color = rgba(251, 146, 60, 230)
+    b = draw_cmd_line(b, seg(cx - dx, cy - dy, cx - dx + up_x * lt, cy - dy + up_y * lt), thrust_color, 2.0, false)
+    b = draw_cmd_line(b, seg(cx + dx, cy + dy, cx + dx + up_x * rt, cy + dy + up_y * rt), thrust_color, 2.0, false)
+    val rotor = UiStyle { bg: rgba(56, 189, 248, 60), border: body, border_width: 2.0 }
+    b = draw_cmd_circle(b, cx - dx, cy - dy, 9.0, rotor)
+    b = draw_cmd_circle(b, cx + dx, cy + dy, 9.0, rotor)
+
+    // Wind gauge in the top-left corner: an arrow 14 px per m/s.
+    val wind_color = rgba(56, 189, 248, 230)
+    val wx = r.x + 70.0
+    val wy = r.y + 24.0
+    val wl = clampf(f.wind.x * 14.0, -60.0, 60.0)
+    val tip = wx + wl
+    val back = if wl >= 0.0 { -7.0 } else { 7.0 }
+    b = draw_cmd_line(b, seg(wx, wy, tip, wy), wind_color, 3.0, false)
+    if abs(wl) > 4.0 {
+        b = draw_cmd_line(b, seg(tip, wy, tip + back, wy - 5.0), wind_color, 3.0, false)
+        b = draw_cmd_line(b, seg(tip, wy, tip + back, wy + 5.0), wind_color, 3.0, false)
+    }
+    b = text_at(b, r.x + 14.0, wy + 10.0, "wind " + fixed(f.wind.x, 1) + " m/s", muted, 11.0)
+    b = text_at(b, r.x + r.w - 120.0, r.y + 10.0, "t = " + fixed(f.t, 1) + " s", muted, 12.0)
+
+    draw_cmd_pop_clip(b)
+}
+
+// ---------------------------------------------------------------- events --
+
+/// Apply what the last event did to the application state.
+pub def app_update(app: App, st: &UiState) -> App {
+    var a = app
+    val act = st.dispatched_action.clone()
+    if act == "run" {
+        a.running = !a.running
+    } else if act == "step" {
+        a.running = false
+        a = app_step(a)
+    } else if act == "reset" || act == "reseed" {
+        val seed = if act == "reseed" { a.seed * 7 + 3 } else { a.seed }
+        var fresh = app_new(seed)
+        fresh.wind_idx = a.wind_idx
+        fresh.wind_speed = a.wind_speed
+        fresh.steps_per_frame = a.steps_per_frame
+        fresh.page = a.page.clone()
+        fresh.light = a.light
+        fresh.show_estimate = a.show_estimate
+        fresh.show_trail = a.show_trail
+        return fresh
+    } else if act == "abort" {
+        if !phase_is_final(&a.flight.phase) {
+            a.flight.phase = Phase.Landing
+            a.flight.landing_x = a.flight.est.x.pos
+            a.toast = "Operator abort: landing"
+            a.toast_danger = true
+        }
+    } else if act == "theme" {
+        a.light = !a.light
+    } else if act == "about" {
+        a.about = true
+    } else if act == "about.close" {
+        a.about = false
+    } else if act.starts_with("page.") {
+        a.page = act.slice(5, len(act))
+    }
+    if ui_state_tab_changed(st, "wind") && st.extras.last_tab_idx >= 0 {
+        a.wind_idx = st.extras.last_tab_idx % 3
+    }
+    if st.has_slider_change {
+        if st.last_slider_key == "wind_speed" {
+            a.wind_speed = st.last_slider_val
+        } else if st.last_slider_key == "sim_speed" {
+            a.steps_per_frame = clampf(floor(st.last_slider_val + 0.5), 1.0, 8.0)
+        }
+    }
+    if st.has_toggle_change {
+        if st.last_toggle_key == "show_est" {
+            a.show_estimate = st.last_toggle_val
+        } else if st.last_toggle_key == "show_trail" {
+            a.show_trail = st.last_toggle_val
+        }
+    }
+    val branch = ui_action_index(act, "plan.branch.")
+    if branch >= 0 {
+        a.plan_tree = ui_outline_toggle(a.plan_tree, branch)
+    }
+    a.plan_view = ui_view_action("plan", a.plan_view, list_len(a.plan_tree.visible), act)
+    a.log_view = ui_view_action("log", a.log_view, list_len(a.flight.events), act)
+    a
+}

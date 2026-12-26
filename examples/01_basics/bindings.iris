@@ -1,16 +1,30 @@
-const LIMIT : i64 = 4 /// val is immutable; var can be rebound. An annotation is optional here.
+// val binds a name once; var can be reassigned. Types are inferred, and you
+// can write them where it helps the reader.
+//   iris run examples/01_basics/bindings.iris
+
+const UNIT_PRICE: i64 = 12
+const BULK_FROM: i64 = 4
+
+// A whole number from lo to hi. Enter, the end of input or anything else
+// keeps the default.
+def ask_i64(question: str, fallback: i64, lo: i64, hi: i64) -> i64 {
+    println(f"{question} [{fallback}]")
+    val answer = parse_i64(read_line().trim()).unwrap_or(fallback)
+    return if answer >= lo && answer <= hi { answer } else { fallback }
+}
+
 def main() -> i64 {
-    val price = 12;
-    var quantity : i64 = 1;
-    quantity = quantity + 2;
-    val total = price * quantity;
-    val discounted = if quantity<LIMIT {
-        total - 3
-    } else {
-        total - 6
-    };
-    assert(total == 36);
-    assert(discounted == 33);
-    println("bindings: ok");
+    val quantity = ask_i64("How many items, 1 to 1000?", 3, 1, 1000)
+    var total: i64 = 0
+    for item in 0..quantity {
+        total = total + UNIT_PRICE
+    }
+    // An if is an expression: each branch gives a value.
+    val discount = if quantity < BULK_FROM { 3 } else { 6 }
+    val due = total - discount
+    println(f"{quantity} items at {UNIT_PRICE} each: total {total}, discount {discount}, due {due}")
+    assert(total == UNIT_PRICE * quantity)
+    assert(due == total - discount && due > 0)
+    println("bindings: ok")
     return 0
 }

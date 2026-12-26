@@ -94,7 +94,7 @@ pub def frame_queue_new() -> FrameQueue effect alloc {
 
 /// Record a newly produced camera frame sequence and enforce bounded queue depth.
 pub def frame_queue_ingest(
-    fq: FrameQueue,
+    fq: &FrameQueue,
     producer_seq: i64,
     host_overwritten: i64,
 ) -> FrameQueue effect thread, alloc {
@@ -138,7 +138,7 @@ pub def frame_queue_ingest(
 }
 
 /// Consume the next queued frame token or record a coasted tick when no new frame arrived.
-pub def frame_queue_consume(fq: FrameQueue) -> (FrameQueue, option<i64>) effect thread, alloc {
+pub def frame_queue_consume(fq: &FrameQueue) -> (FrameQueue, option<i64>) effect thread, alloc {
     val item = try_recv(fq.ch)
     val got = when item {
         some(_) => true,
@@ -273,7 +273,7 @@ pub def event_bus_new() -> EventBus effect alloc {
 }
 
 /// Idempotently register or refresh a subscriber by `sub_id` without duplicating callbacks.
-pub def event_bus_subscribe(bus: EventBus, sub_id: str) -> EventBus effect alloc {
+pub def event_bus_subscribe(bus: EventBus, sub_id: &str) -> EventBus effect alloc {
     val subs: list<Subscriber> = list()
     var found = false
     for i in 0..list_len(bus.subscribers) {
@@ -284,7 +284,7 @@ pub def event_bus_subscribe(bus: EventBus, sub_id: str) -> EventBus effect alloc
         list_push(subs, s)
     }
     if !found {
-        list_push(subs, Subscriber { sub_id: sub_id, delivered: 0 })
+        list_push(subs, Subscriber { sub_id: sub_id.clone(), delivered: 0 })
     }
     val deduped = if found { bus.deduped_upserts + 1 } else { bus.deduped_upserts }
     return EventBus {
@@ -296,7 +296,7 @@ pub def event_bus_subscribe(bus: EventBus, sub_id: str) -> EventBus effect alloc
 }
 
 /// Remove a subscriber by `sub_id`.
-pub def event_bus_unsubscribe(bus: EventBus, sub_id: str) -> EventBus effect alloc {
+pub def event_bus_unsubscribe(bus: EventBus, sub_id: &str) -> EventBus effect alloc {
     val subs: list<Subscriber> = list()
     for i in 0..list_len(bus.subscribers) {
         val s = list_get(bus.subscribers, i)

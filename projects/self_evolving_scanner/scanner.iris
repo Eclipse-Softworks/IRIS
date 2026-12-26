@@ -1,0 +1,215 @@
+// AUTHORISED USE ONLY: this tool defaults to 127.0.0.1. Only scan hosts you
+// own or have written permission to assess.
+//
+// An adaptive TCP connect scanner with banner grabs. Every probe feeds the
+// observed round-trip time and banner-hit ratio into `policy.iris`; the next
+// probe uses the timeout that policy returns. The evolution harness rewrites
+// policy.iris from live telemetry, through IRIS's seven evolution gates.
+//
+// Reconnaissance is a second phase that runs only on ports the scan found open:
+// version fingerprinting, heuristic OS detection, an NSE-inspired script pass,
+// and optional DNS enumeration. It uses its own fixed timeout, so its extra
+// round-trips never feed the policy loop and never distort `elapsed_ms`.
+//
+// Opt-in environment variables:
+//   SCAN_HOST=127.0.0.1        target (loopback by default)
+//   SCAN_FROM=1 SCAN_TO=1024   port range
+//   SCAN_TELEMETRY=path        write a JSON report
+//   SCAN_RECON=0               disable the whole recon phase
+//   SCAN_RECON_TIMEOUT=400     recon probe timeout, clamped to 50..1000 ms
+//   SCAN_SCRIPTS=scripts.conf  declarative probe scripts
+//   SCAN_DNS=example.com       enumerate public DNS records (off by default)
+//   SCAN_DNS_WORDS_FILE=path   one label per line; capped by SCAN_DNS_MAX
+//   SCAN_OS_PING=0             skip the ICMP TTL hint
+
+bring std.net
+bring std.time
+bring std.fs
+bring std.os
+bring std.json
+bring "policy.iris"
+bring "recon.iris"
+
+def setting(name: str, fallback: i64) -> i64 {
+    val parsed = parse_i64(getenv(name));
+    if is_some(parsed) { unwrap(parsed) } else { fallback }
+}
+
+def clamp_i64(value: i64, low: i64, high: i64) -> i64 {
+    if value < low { low } else if value > high { high } else { value }
+}
+
+pub def main() -> i64 effect net, fs, time, env, sys, alloc {
+    val host_env = getenv("SCAN_HOST");
+    val host = if len(host_env) == 0 { "127.0.0.1" } else { host_env };
+    val first = setting("SCAN_FROM", 1);
+    val last = setting("SCAN_TO", 1024);
+    val telemetry = getenv("SCAN_TELEMETRY");
+
+    var rtt_sum: i64 = 0;
+    var probes: i64 = 0;
+    var opened: i64 = 0;
+    var banners: i64 = 0;
+    var timeout: f64 = 200.0;
+    var open_ports = "";
+    val open_list: list<i64> = list();
+
+    val started = now_ms();
+
+    for port in first..last {
+        val t0 = now_ms();
+        val handle = tcp_connect(host, port);
+        val dt = now_ms() - t0;
+        rtt_sum += dt;
+        probes += 1;
+
+        if handle >= 0 {
+            opened += 1;
+            val banner = tcp_read_with_timeout(TcpStream { handle: handle }, timeout to i64, 512);
+            if is_ok(banner) && len(unwrap(banner)) > 0 {
+                banners += 1;
+            }
+            tcp_close(handle);
+            open_ports = open_ports + to_str(port) + ",";
+            push(open_list, port);
+        }
+
+        val hit = if opened == 0 { 0.0 } else { to_f64(banners) / to_f64(opened) };
+        timeout = policy(to_f64(dt), hit);
+        // The trusted host enforces the constitution at the point of use,
+        // whatever the (evolved) policy returns.
+        if timeout < 0.0 { timeout = 0.0 }
+        if timeout > 1000.0 { timeout = 1000.0 }
+    }
+
+    val elapsed = now_ms() - started;
+    val mean_rtt = if probes == 0 { 0.0 } else { to_f64(rtt_sum) / to_f64(probes) };
+    val hit_final = if opened == 0 { 0.0 } else { to_f64(banners) / to_f64(opened) };
+
+    // The report is built from these counters and the evolution harness learns
+    // from it, so they have to agree.
+    assert(opened == list_len(open_list) && opened <= probes && banners <= opened, "the scan counters disagree");
+    assert(hit_final >= 0.0 && hit_final <= 1.0 && timeout >= 0.0 && timeout <= 1000.0);
+
+    // ---- reconnaissance phase (never feeds the policy loop) ----------------
+    val recon_started = now_ms();
+    val recon_enabled = getenv("SCAN_RECON") != "0";
+    val recon_timeout = clamp_i64(setting("SCAN_RECON_TIMEOUT", 400), 50, 1000);
+
+    val fingerprints: list<Fingerprint> = list();
+    var findings: list<ScriptFinding> = list();
+    var os_guess = OsGuess {
+        family: "unknown",
+        confidence: "low",
+        evidence: "not run",
+    };
+    val no_dns: list<DnsRecord> = list();
+    var dns_report = DnsReport {
+        domain: "",
+        queries: 0,
+        errors: 0,
+        wildcard: false,
+        records: no_dns,
+    };
+    val dns_subdomains: list<DnsRecord> = list();
+
+    if recon_enabled && list_len(open_list) > 0 {
+        val evidence: list<str> = list();
+        for i in 0..list_len(open_list) {
+            val port = list_get(open_list, i);
+            val fp = fingerprint_port(host, port, recon_timeout);
+            push(evidence, fp.evidence.clone());
+            push(fingerprints, fp);
+        };
+
+        assert(list_len(fingerprints) == opened, "every open port has a fingerprint");
+
+        os_guess = detect_os(host, evidence, open_list);
+
+        val scripts_path = getenv("SCAN_SCRIPTS");
+        if len(scripts_path) > 0 {
+            val text = read_text(scripts_path);
+            if is_ok(text) {
+                findings = run_scripts(host, open_list, recon_timeout, load_scripts(unwrap(text)))
+            } else {
+                print("scripts: could not read " + scripts_path)
+            }
+        }
+    };
+
+    val dns_domain = getenv("SCAN_DNS");
+    if recon_enabled && len(dns_domain) > 0 {
+        dns_report = enumerate_dns(dns_domain);
+
+        val words_path = getenv("SCAN_DNS_WORDS_FILE");
+        if len(words_path) > 0 {
+            val text = read_text(words_path);
+            if is_ok(text) {
+                val labels = split(str_replace(unwrap(text), "\r\n", "\n"), "\n");
+                val extra = enumerate_subdomains(
+                    dns_domain,
+                    labels,
+                    dns_report.wildcard,
+                    setting("SCAN_DNS_MAX", 25),
+                );
+                for i in 0..list_len(extra) {
+                    push(dns_subdomains, list_get(extra, i))
+                }
+            }
+        }
+    };
+
+    val recon_elapsed = now_ms() - recon_started;
+
+    val json = "{\"host\":\"" + json_escape(host) + "\",\"scanned\":" + to_str(probes) +
+        ",\"open\":" + to_str(opened) + ",\"banners\":" + to_str(banners) +
+        ",\"mean_rtt_ms\":" + to_str(mean_rtt) + ",\"hit_ratio\":" + to_str(hit_final) +
+        ",\"elapsed_ms\":" + to_str(elapsed) + ",\"timeout_ms\":" + to_str(timeout) +
+        ",\"open_ports\":\"" + open_ports + "\"" +
+        ",\"recon_ms\":" + to_str(recon_elapsed) +
+        ",\"fingerprints\":" + fingerprints_json(fingerprints) +
+        ",\"os\":" + os_json(os_guess) +
+        ",\"dns\":" + dns_json(dns_report) +
+        ",\"dns_subdomains\":" + dns_records_json(dns_subdomains) +
+        ",\"findings\":" + findings_json(findings) + "}";
+
+    if len(telemetry) > 0 {
+        val written = write_text(telemetry, json);
+        if is_err(written) { print("telemetry write failed") }
+    }
+
+    print("scanned " + to_str(probes) + " ports on " + host + ": " + to_str(opened) +
+        " open, " + to_str(banners) + " banners, " + to_str(elapsed) + " ms; policy timeout " +
+        to_str(timeout) + " ms");
+
+    for i in 0..list_len(fingerprints) {
+        val fp = list_get(fingerprints, i);
+        var label = fp.service;
+        if len(fp.product) > 0 { label = label + " " + fp.product };
+        if len(fp.version) > 0 { label = label + " " + fp.version };
+        print("  " + to_str(fp.port) + "/tcp " + label + " (" + fp.confidence + ")");
+    };
+
+    if recon_enabled && list_len(open_list) > 0 {
+        print("os guess: " + os_guess.family + " (" + os_guess.confidence + ") -- " + os_guess.evidence)
+    };
+
+    if dns_report.queries > 0 {
+        print("dns " + dns_report.domain + ": " + to_str(list_len(dns_report.records)) +
+            " records, " + to_str(dns_report.errors) + " errors, wildcard=" +
+            to_str(if dns_report.wildcard { 1 } else { 0 }));
+    };
+    for i in 0..list_len(dns_subdomains) {
+        val rec = list_get(dns_subdomains, i);
+        print("  dns " + rec.kind + " " + rec.name + " -> " + rec.value)
+    };
+
+    if list_len(findings) > 0 {
+        print("script findings: " + to_str(list_len(findings)));
+        for i in 0..list_len(findings) {
+            val f = list_get(findings, i);
+            print("  [" + f.severity + "] " + f.name + " on " + to_str(f.port) + ": " + f.detail)
+        }
+    };
+    return 0
+}

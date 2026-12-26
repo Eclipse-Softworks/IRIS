@@ -28,7 +28,7 @@ pub def vessel_cache_new() -> VesselMetaCache effect alloc {
     return VesselMetaCache { mmsis: ms, names: ns }
 }
 
-def cache_lookup_name(cache: VesselMetaCache, mmsi: i64) -> option<str> effect alloc {
+def cache_lookup_name(cache: &VesselMetaCache, mmsi: i64) -> option<str> effect alloc {
     for i in 0..list_len(cache.mmsis) {
         if list_get(cache.mmsis, i) == mmsi {
             return some(list_get(cache.names, i))
@@ -37,9 +37,9 @@ def cache_lookup_name(cache: VesselMetaCache, mmsi: i64) -> option<str> effect a
     return none()
 }
 
-def cache_store_name(cache: VesselMetaCache, mmsi: i64, name: str) -> VesselMetaCache effect alloc {
+def cache_store_name(cache: VesselMetaCache, mmsi: i64, name: &str) -> VesselMetaCache effect alloc {
     val _1 = list_push(cache.mmsis, mmsi)
-    val _2 = list_push(cache.names, name)
+    val _2 = list_push(cache.names, name.clone())
     return cache
 }
 
@@ -68,11 +68,11 @@ pub def sector_station_contact(
     kind: CorridorKind,
     c_lat: f64,
     c_lon: f64,
-    label: str,
+    label: &str,
 ) -> VesselContact {
     val safe_lat = if c_lat >= -89.0 && c_lat <= 89.0 { c_lat } else { 60.05 }
     val safe_lon = if c_lon >= -179.0 && c_lon <= 179.0 { c_lon } else { 24.95 }
-    val custom_lbl = if len(label) > 0 { label } else { "SENTINEL_CUSTOM" }
+    val custom_lbl = if len(label) > 0 { label.clone() } else { "SENTINEL_CUSTOM" }
     return when kind {
         CorridorKind.GulfOfFinland => make_station(
             "SENTINEL_GOF",
@@ -112,14 +112,14 @@ pub def sector_station_contact(
     }
 }
 
-def parse_f64_or(raw: str, fallback: f64) -> f64 effect alloc {
+def parse_f64_or(raw: &str, fallback: f64) -> f64 effect alloc {
     return when safe_parse_float(raw) {
         some(v) => v,
         none => fallback,
     }
 }
 
-def parse_i64_or(raw: str, fallback: i64) -> i64 effect alloc {
+def parse_i64_or(raw: &str, fallback: i64) -> i64 effect alloc {
     val s = trim(raw)
     if len(s) == 0 || s == "null" {
         return fallback
@@ -155,14 +155,14 @@ def clamp_hdg(hdg: i64, cog: f64) -> i64 {
     return hdg
 }
 
-def contact_sort_score(own: VesselContact, target: VesselContact) -> f64 {
+def contact_sort_score(own: &VesselContact, target: &VesselContact) -> f64 {
     val enc = compute_encounter_cpa(own, target)
     val moving_bonus = if target.sog.value >= 0.4 { 0.0 } else { 50.0 }
     return enc.range_nm + moving_bonus
 }
 
 def select_top_ranked_contacts(
-    own: VesselContact,
+    own: &VesselContact,
     candidates: list<VesselContact>,
     max_targets: i64,
 ) -> list<VesselContact> effect alloc {
@@ -240,7 +240,7 @@ def build_validated_contact(
     )
 }
 
-def decode_digitraffic_feature(feat_json: str) -> option<VesselContact> effect alloc {
+def decode_digitraffic_feature(feat_json: &str) -> option<VesselContact> effect alloc {
     var mmsi_raw = parse_i64_or(json_query(feat_json, "properties.mmsi"), -1)
     if mmsi_raw < 200000000 {
         mmsi_raw = parse_i64_or(json_query(feat_json, "mmsi"), -1)
@@ -266,7 +266,7 @@ def decode_digitraffic_feature(feat_json: str) -> option<VesselContact> effect a
     )
 }
 
-def extract_digitraffic_obs_iso(json_body: str) -> str effect alloc {
+def extract_digitraffic_obs_iso(json_body: &str) -> str effect alloc {
     val parts = split(json_body, "\"features\"")
     val header_json = if list_len(parts) > 1 {
         concat(list_get(parts, 0), "\"features\":[]}")
@@ -277,7 +277,7 @@ def extract_digitraffic_obs_iso(json_body: str) -> str effect alloc {
     return if len(obs_raw) > 0 { obs_raw } else { "live-utc" }
 }
 
-def clean_digitraffic_feature_chunk(chunk: str) -> str effect alloc {
+def clean_digitraffic_feature_chunk(chunk: &str) -> str effect alloc {
     val braces = split(chunk, "}")
     if list_len(braces) < 2 {
         return ""
@@ -289,8 +289,8 @@ def clean_digitraffic_feature_chunk(chunk: str) -> str effect alloc {
 
 /// Parse Fintraffic Digitraffic `/api/ais/v1/locations` GeoJSON and rank active contacts.
 pub def parse_digitraffic_locations_json(
-    json_body: str,
-    own_ship: VesselContact,
+    json_body: &str,
+    own_ship: &VesselContact,
     max_targets: i64,
 ) -> (str, list<VesselContact>) effect alloc {
     val obs_iso = extract_digitraffic_obs_iso(json_body)
@@ -305,7 +305,7 @@ pub def parse_digitraffic_locations_json(
         val _added = if len(feat) > 0 {
             when decode_digitraffic_feature(feat) {
                 some(c) => {
-                    val _p = list_push(all_candidates, c)
+                    val _p = list_push(all_candidates, c.clone())
                     0
                 },
                 none => 0,
@@ -317,7 +317,7 @@ pub def parse_digitraffic_locations_json(
     return (obs_iso, select_top_ranked_contacts(own_ship, all_candidates, max_targets))
 }
 
-def sanitize_vessel_label(raw: str, mmsi: i64) -> str effect alloc {
+def sanitize_vessel_label(raw: &str, mmsi: i64) -> str effect alloc {
     val clean = trim(raw)
     if len(clean) == 0 || clean == "null" {
         return f"MV-{mmsi}"
@@ -343,8 +343,8 @@ def lookup_digitraffic_vessel_meta(mmsi: i64) -> str effect net, alloc {
 }
 
 def collect_uncached_mmsis(
-    targets: list<VesselContact>,
-    cache: VesselMetaCache,
+    targets: &list<VesselContact>,
+    cache: &VesselMetaCache,
 ) -> list<i64> effect alloc {
     val missing: list<i64> = list()
     for i in 0..list_len(targets) {
@@ -409,7 +409,7 @@ def enrich_digitraffic_names(
     return (out, next_cache)
 }
 
-def clean_kyst_feature_chunk(chunk: str) -> str effect alloc {
+def clean_kyst_feature_chunk(chunk: &str) -> str effect alloc {
     var body = trim(chunk)
     if ends_with(body, ",") {
         body = trim(slice(body, 0, len(body) - 1))
@@ -425,11 +425,11 @@ def clean_kyst_feature_chunk(chunk: str) -> str effect alloc {
     return concat("{\"type\": \"Feature\",", body)
 }
 
-def kyst_chunk_in_skagerrak_hint(chunk: str) -> bool {
+def kyst_chunk_in_skagerrak_hint(chunk: &str) -> bool {
     return contains(chunk, "57.") || contains(chunk, "58.") || contains(chunk, "59.")
 }
 
-def decode_kyst_feature(feat_json: str) -> option<(str, VesselContact)> effect alloc {
+def decode_kyst_feature(feat_json: &str) -> option<(str, VesselContact)> effect alloc {
     val mmsi_raw = parse_i64_or(json_query(feat_json, "properties.mmsi"), -1)
     if mmsi_raw < 200000000 {
         return none()
@@ -471,8 +471,8 @@ def decode_kyst_feature(feat_json: str) -> option<(str, VesselContact)> effect a
 
 /// Parse Kystdatahuset `/api/ais/realtime/geojson` and select live Skagerrak contacts.
 pub def parse_kystdatahuset_skagerrak_json(
-    json_body: str,
-    own_ship: VesselContact,
+    json_body: &str,
+    own_ship: &VesselContact,
     max_targets: i64,
 ) -> (str, list<VesselContact>) effect alloc {
     var chunks = split(json_body, "{\"type\": \"Feature\",")
@@ -489,9 +489,9 @@ pub def parse_kystdatahuset_skagerrak_json(
                 when decode_kyst_feature(feat) {
                     some(pair) => {
                         if len(pair.0) > 0 && (len(latest_iso) == 0 || pair.0 > latest_iso) {
-                            latest_iso = pair.0
+                            latest_iso = pair.0.clone()
                         }
-                        val _p = list_push(candidates, pair.1)
+                        val _p = list_push(candidates, pair.1.clone())
                         0
                     },
                     none => 0,
@@ -506,27 +506,27 @@ pub def parse_kystdatahuset_skagerrak_json(
 }
 
 def live_fetch_error(
-    name: str,
+    name: &str,
     own: VesselContact,
-    source: str,
-    note: str,
+    source: &str,
+    note: &str,
     cache: VesselMetaCache,
 ) -> LiveCorridorFetch effect alloc {
     val empty: list<VesselContact> = list()
     return LiveCorridorFetch {
-        corridor_name: name,
+        corridor_name: name.clone(),
         own_ship: own,
         targets: empty,
         observed_iso: "live-error",
-        feed_source: source,
+        feed_source: source.clone(),
         feed_ok: false,
-        status_note: note,
+        status_note: note.clone(),
         cache: cache,
     }
 }
 
 def fetch_digitraffic_live_corridor(
-    name: str,
+    name: &str,
     own: VesselContact,
     radius_km: i64,
     cache: VesselMetaCache,
@@ -551,7 +551,7 @@ def fetch_digitraffic_live_corridor(
             val named = enrich_digitraffic_names(parsed.1, cache)
             val cnt = list_len(named.0)
             LiveCorridorFetch {
-                corridor_name: name,
+                corridor_name: name.clone(),
                 own_ship: own,
                 targets: named.0,
                 observed_iso: parsed.0,
@@ -612,7 +612,7 @@ def fetch_kystdatahuset_skagerrak(
     own: VesselContact,
     cache: VesselMetaCache,
 ) -> LiveCorridorFetch effect net, alloc {
-    val tankers = fetch_kystdatahuset_type(own, 80, cache)
+    val tankers = fetch_kystdatahuset_type(own.clone(), 80, cache.clone())
     if !tankers.feed_ok || list_len(tankers.targets) >= 4 {
         return tankers
     }
@@ -625,7 +625,7 @@ def fetch_kystdatahuset_skagerrak(
 }
 
 /// Query UK Environment Agency real-time Dover Harbour tide level station `E70124`.
-pub def parse_uk_ea_tide_json(body: str) -> (str, str) effect alloc {
+pub def parse_uk_ea_tide_json(body: &str) -> (str, str) effect alloc {
     val dt = trim(json_query(body, "items.0.dateTime"))
     val val_s = trim(json_query(body, "items.0.value"))
     val note = if len(val_s) > 0 {
@@ -688,7 +688,7 @@ pub def fetch_live_ais_corridor(
     kind: CorridorKind,
     lat: f64,
     lon: f64,
-    label: str,
+    label: &str,
     cache: VesselMetaCache,
 ) -> LiveCorridorFetch effect net, alloc, thread {
     val own = sector_station_contact(kind, lat, lon, label)

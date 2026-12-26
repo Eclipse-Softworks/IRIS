@@ -1,4 +1,7 @@
-bring "model.iris" bring std.ml bring std.ais /// Software-only learning, evaluation, registration, and degraded-state tracking.
+// Software-only learning, evaluation, registration, and degraded-state tracking.
+bring "model.iris"
+bring std.ml
+bring std.ais
 def main() -> i64 {
     val initial = predict(list(0.0), list(0.0), 1.0);
     val trained = train_weights(300);

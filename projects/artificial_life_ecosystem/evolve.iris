@@ -1,0 +1,147 @@
+// Sixteen seeds, each run for 2000 ticks with hunters and without. Seeds 1
+// to 8 are the ones the constants in world.iris were tuned on; seeds 9 to
+// 16 were not used for tuning. Prints the outcome of each pair and asserts
+// the counts the README reports, for each group of seeds.
+
+bring "world.iris"
+
+const TICKS: i64 = 2000
+
+/// How a world with hunters ended.
+choice Outcome {
+    Both,
+    /// The hunters ate every grazer (and then starved, or soon will).
+    EatenOut,
+    /// The hunters died out and the grazers lived on.
+    HuntersGone,
+}
+
+/// What a group of seeds came to.
+copy record Tally {
+    both: i64 = 0,
+    eaten_out: i64 = 0,
+    hunters_gone: i64 = 0,
+    /// Of the worlds that kept both species: those where the grazers ended
+    /// with a longer mean sensing range, or a higher mean top speed, than
+    /// the same seed without hunters.
+    sharper: i64 = 0,
+    faster: i64 = 0,
+}
+
+def outcome(grazers: i64, hunters: i64) -> Outcome {
+    if grazers == 0 {
+        Outcome.EatenOut
+    } else if hunters == 0 {
+        Outcome.HuntersGone
+    } else {
+        Outcome.Both
+    }
+}
+
+/// The share of ticks, in percent, that the hunters spent at their limit.
+def capped_share(w: &World) -> f64 {
+    var capped = 0
+    for n in w.census.hunters {
+        if n >= to_f64(MAX_HUNTERS) {
+            capped = capped + 1
+        }
+    }
+    100.0 * to_f64(capped) / to_f64(list_len(w.census.hunters))
+}
+
+/// Run seeds `first` to `last` and print one line for each.
+def run_seeds(first: i64, last: i64) -> Tally {
+    var t = Tally {}
+    for seed in first..last + 1 {
+        val hunted = world_run(world_new(Settings { hunters: true, seed: seed }), TICKS)
+        val alone = world_run(world_new(Settings { hunters: false, seed: seed }), TICKS)
+        val (hg, hh) = counts(&hunted)
+        val (ag, _) = counts(&alone)
+        val gh = mean_genome(&hunted, false)
+        val ga = mean_genome(&alone, false)
+        val hm = mean_genome(&hunted, true)
+        // Without hunters the meadow always keeps its grazers.
+        assert(ag > 100, "seed " + to_str(seed) + ": " + to_str(ag) + " grazers alone")
+        val ended = outcome(hg, hh)
+        val how = when ended {
+            Outcome.Both => "both kept",
+            Outcome.EatenOut => "grazers eaten out",
+            Outcome.HuntersGone => "hunters died out",
+        }
+        println(
+            "seed "
+                + to_str(seed)
+                + ", "
+                + how
+                + ": "
+                + to_str(hg)
+                + " grazers, "
+                + to_str(hh)
+                + " hunters (speed "
+                + fixed(hm.speed, 2)
+                + ", at the limit "
+                + fixed(capped_share(&hunted), 0)
+                + "% of ticks); grazer speed / sense "
+                + fixed(gh.speed, 2)
+                + " / "
+                + fixed(gh.sense, 2)
+                + ", without hunters "
+                + fixed(ga.speed, 2)
+                + " / "
+                + fixed(ga.sense, 2),
+        )
+        when ended {
+            Outcome.Both => {
+                t.both = t.both + 1
+                // Hunters start at speed 1.0; where they survive they are faster.
+                assert(
+                    hm.speed > 1.05,
+                    "seed " + to_str(seed) + ": hunter speed " + fixed(hm.speed, 3),
+                )
+                if gh.sense > ga.sense {
+                    t.sharper = t.sharper + 1
+                }
+                if gh.speed > ga.speed {
+                    t.faster = t.faster + 1
+                }
+            },
+            Outcome.EatenOut => {
+                t.eaten_out = t.eaten_out + 1
+            },
+            Outcome.HuntersGone => {
+                t.hunters_gone = t.hunters_gone + 1
+            },
+        }
+    }
+    t
+}
+
+def summary(label: &str, t: &Tally) -> str {
+    label.clone()
+        + ": both species kept in "
+        + to_str(t.both)
+        + ", grazers eaten out in "
+        + to_str(t.eaten_out)
+        + ", hunters died out in "
+        + to_str(t.hunters_gone)
+        + "; where both were kept, grazers sensed further in "
+        + to_str(t.sharper)
+        + " and were faster in "
+        + to_str(t.faster)
+}
+
+def main() -> i64 {
+    val tuned = run_seeds(1, 8)
+    val fresh = run_seeds(9, 16)
+    println(summary("seeds 1-8, tuned on", &tuned))
+    println(summary("seeds 9-16, not tuned on", &fresh))
+    // Measured 2026-12-25. Hunters got faster in every world that kept both
+    // species (asserted above); the grazers' genes moved less consistently.
+    // A world is chaotic: a change in the last digit of one `atan2` gives
+    // each seed another history, and these counts have to be measured again.
+    assert(tuned.both == 7 && tuned.eaten_out == 1 && tuned.hunters_gone == 0)
+    assert(tuned.sharper == 6 && tuned.faster == 6)
+    assert(fresh.both == 5 && fresh.eaten_out == 0 && fresh.hunters_gone == 3)
+    assert(fresh.sharper == 4 && fresh.faster == 4)
+    return 0
+}

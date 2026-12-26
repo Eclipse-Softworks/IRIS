@@ -1,0 +1,457 @@
+// main.iris -- the round tracker: finds round things, keeps a number for each
+// and follows one of them by itself.
+//
+//   iris run main.iris                      the demonstration: twenty balls
+//   iris run main.iris -- --balls           a room with four bouncing balls
+//   iris run main.iris -- --camera 0        the first camera of this computer
+//   iris run main.iris -- --first 1         numbers from OBJ-0001 on
+//   iris run main.iris -- --bench 60 [--json out.json]
+//                                           measures for so many seconds, prints
+//                                           the figures and closes the window
+//   iris run main.iris -- --snapshot out.png [--seconds 6]
+//                                           saves one picture of the window
+//
+// Space pauses. A click on a ball, or on its line in the list, selects it.
+
+bring std.ui
+bring std.telemetry
+bring std.os
+bring std.fs
+bring "view.iris"
+bring "camera.iris"
+
+def has(argv: &list<str>, name: &str) -> bool {
+    for a in argv {
+        if a == name {
+            return true
+        }
+    }
+    return false
+}
+
+def option_of(argv: &list<str>, name: &str) -> option<str> {
+    for i in 0..len(argv) - 1 {
+        if argv[i] == name {
+            return some(argv[i + 1].clone())
+        }
+    }
+    return none()
+}
+
+// Starts or leaves the camera. Without one the reason is shown.
+def use_camera(app: App, lib: NativeUiLib, on: bool, index: i64) -> App effect ffi, alloc {
+    var a = app
+    if camera_of(&a) > 0 {
+        val _ = ui_native_camera_close(lib, camera_of(&a))
+    }
+    if !on {
+        return app_source(a, Source.Show)
+    }
+    return when camera_open(lib, index) {
+        some(id) => app_camera(a, id),
+        none => {
+            a = app_source(a, Source.Show)
+            a.notice = "The camera could not be opened."
+            a
+        },
+    }
+}
+
+// What the widgets ask for.
+def apply(app: App, st: &UiState, lib: NativeUiLib) -> App effect ffi, alloc {
+    var a = app
+    if st.dispatched_action == "pause" {
+        a.paused = !a.paused
+    }
+    if st.has_toggle_change {
+        a = app_toggle(a, st.last_toggle_key, st.last_toggle_val)
+    }
+    if st.has_slider_change {
+        a = app_slider(a, st.last_slider_key, st.last_slider_val)
+    }
+    if ui_state_tab_changed(st, "source") {
+        val tab = st.extras.last_tab_idx
+        if tab != source_tab(&a) {
+            a = use_camera(a, lib, tab == 2, 0)
+            if tab == 1 {
+                a = app_source(a, Source.Balls)
+            }
+        }
+    }
+    return a
+}
+
+record Eyes {
+    now: Picture,
+    work: Picture,
+    last: i64 = -1,
+    shape: (i64, i64) = (GRID_W, GRID_H),
+    at: f64 = 0.0,
+}
+
+// Finds the round things in a picture, gives them to the tracks, and measures the
+// time that it takes. `wait` and `take` are what the picture took to get here.
+def find(
+    app: App,
+    p: &Picture,
+    lib: NativeUiLib,
+    dt: f64,
+    wait: f64,
+    take: f64,
+) -> App effect ffi, alloc, throw {
+    val t0 = ui_native_clock_secs(lib)
+    val found = find_round_near(p, app.s.finder, &app_expects(&app, dt))
+    val t1 = ui_native_clock_secs(lib)
+    val a = app_see(app, &found, dt)
+    val t2 = ui_native_clock_secs(lib)
+    return app_took(
+        a,
+        Timing { wait: wait, take: take, find: (t1 - t0) * 1000.0, track: (t2 - t1) * 1000.0 },
+    )
+}
+
+// Looks once: at the next step of the room, or at a new picture of the camera.
+def look(
+    app: App,
+    eyes: Eyes,
+    lib: NativeUiLib,
+    now: f64,
+    dt: f64,
+) -> (App, Eyes) effect ffi, alloc, throw {
+    var a = app
+    var e = eyes
+    if a.paused {
+        return (a, e)
+    }
+    val id = camera_of(&a)
+    if id == 0 {
+        a = find(app_room(a, &e.now, dt), &e.now, lib, dt, 0.0, 0.0)
+        return (a, e)
+    }
+    val info = ui_native_camera_info(lib, id)
+    if !camera_is_real(&info) {
+        if let Source.Starting(_, since) = a.source {
+            if a.clock - since > CAMERA_PATIENCE {
+                a = use_camera(a, lib, false, 0)
+                a.notice = "The camera gave no picture. It may be in use, or not allowed for this app."
+            }
+        }
+        return (a, e)
+    }
+    if is_starting(&a) {
+        a = app_source(a, Source.Live(id))
+        e.last = -1
+        e.at = now
+    }
+    if info.seq != e.last {
+        e.shape = fitted(info.width, info.height)
+        val wait = when ui_native_camera_timing(lib, id) {
+            some(c) => c.age_ms,
+            none => 0.0
+        }
+        val t0 = ui_native_clock_secs(lib)
+        if is_some(camera_picture(lib, id, &info, a.s.mirror, &e.now, &e.work)) {
+            val take = (ui_native_clock_secs(lib) - t0) * 1000.0
+            a = find(a, &e.now, lib, now - e.at, wait, take)
+            e.last = info.seq
+            e.at = now
+        }
+    }
+    return (a, e)
+}
+
+// One event: the widgets first, then the picture and the space key.
+def on_event(
+    app: App,
+    tree: UiTree,
+    state: UiState,
+    ev: &HostEvent,
+    lib: NativeUiLib,
+) -> (App, UiState) effect ffi, alloc {
+    var t = tree
+    val st = ui_apply_event(&mut t, ui_clear_events(state), ev.clone())
+    var a = apply(app, &st, lib)
+    if ev.kind == UiEventKind.TextInput && ev.text == " " {
+        a.paused = !a.paused
+    }
+    if ev.kind == UiEventKind.PointerDown {
+        val l = stage_lens(place_of(&t, STAGE))
+        if rect_contains(l.r, ev.x, ev.y) {
+            val (x, y) = picture_point(l, ev.x, ev.y)
+            a = app_pick(a, x, y)
+        }
+        val line = row_at(&a, place_of(&t, LIST), ev.x, ev.y)
+        a = app_choose(a, line)
+    }
+    return (a, st)
+}
+
+def page(a: &App, state: &UiState, w: f64, h: f64) -> UiTree effect alloc {
+    val t = ui_with_theme(page_theme())
+    val root = view(&mut t, a)
+    return ui_layout_with_state(ui_set_root(t, root), state.clone(), w, h)
+}
+
+def source_name(a: &App) -> str {
+    return when a.source {
+        Source.Show => "demonstration",
+        Source.Balls => "four balls",
+        _ => "camera",
+    }
+}
+
+def main() -> i64 effect ffi, alloc, env, throw, io {
+    val argv = args()
+    val snapshot = option_of(&argv, "--snapshot")
+    val seconds = when option_of(&argv, "--seconds") {
+        some(s) => parse_f64(s) ?? 6.0,
+        none => 6.0
+    }
+    val mode = if is_some(snapshot) { UiHostMode.Headless } else { UiHostMode.Desktop }
+    val host = when ui_open_native_host(mode, "Round tracker", 1280, 740, "") {
+        ok(lib) => OwnedUiHost { lib: lib },
+        err(why) => {
+            println(why)
+            assert(false, why)
+            return 1
+        },
+    }
+    val lib = host.lib
+    val _ = ui_native_set_size_constraints(lib, 1040, 720, 0, 0)
+    val owned = OwnedDrawBuffer { buf: draw_buf_new(262144) }
+    var eyes = Eyes { now: picture_new(), work: picture_new() }
+    val first = when option_of(&argv, "--first") {
+        some(s) => max(parse_i64(s) ?? FIRST, 1),
+        none => FIRST
+    }
+    var a = app_new(first)
+    if has(&argv, "--balls") {
+        a = app_source(a, Source.Balls)
+    }
+    if let some(which) = option_of(&argv, "--camera") {
+        a = use_camera(a, lib, true, parse_i64(which) ?? 0)
+    }
+
+    var used = process_usage() ?? ProcessUsage {}
+
+    if let some(path) = snapshot {
+        // Steps of the same length, so that each run gives the same picture.
+        for _ in 0..(seconds * 30.0) to i64 {
+            a = app_ease(
+                find(app_room(a, &eyes.now, 1.0 / 30.0), &eyes.now, lib, 1.0 / 30.0, 0.0, 0.0),
+                1.0 / 30.0,
+            )
+        }
+        a.usage = usage_between(used, process_usage() ?? used)
+        val m = ui_native_metrics(lib)
+        val still = ui_state_new()
+        assert(
+            ui_native_submit(
+                lib,
+                draw_page(&page(&a, &still, m.width, m.height), &still, owned.buf, &a, eyes.shape),
+            )
+                == 0,
+        )
+        assert(ui_native_save_png(lib, path) == 0, "cannot write " + path)
+        println(
+            "saved "
+                + path
+                + ": "
+                + to_str(in_view(&a))
+                + " in view, "
+                + to_str(things_seen(&a.tracker))
+                + " seen, "
+                + to_str(a.tracker.completed)
+                + " completed",
+        )
+        return 0
+    }
+
+    var state = ui_state_new()
+    // The first two seconds of a measured run are left out: the window opens and
+    // the camera adjusts itself.
+    val bench = when option_of(&argv, "--bench") {
+        some(s) => max(parse_f64(s) ?? 30.0, 1.0),
+        none => 0.0
+    }
+    var report = report_from(used)
+    var counted_from = 0.0
+    var pictures = 0
+    var before = ui_native_clock_secs(lib)
+    var looked = before
+    while !state.close_requested {
+        val m = ui_native_metrics(lib)
+        if !m.is_open {
+            break
+        }
+        val now = ui_native_clock_secs(lib)
+        val gone = if now - before > 0.05 {
+            0.05
+        } else if now > before {
+            now - before
+        } else {
+            0.001
+        }
+        before = now
+        val (seen, next_eyes) = look(a, eyes, lib, now, gone)
+        a = app_ease(seen, gone)
+        eyes = next_eyes
+        if now - looked >= 1.0 {
+            val usage = process_usage() ?? used
+            a.usage = usage_between(used, usage)
+            used = usage
+            looked = now
+            if counted_from > 0.0 {
+                report_usage(&mut report, usage);
+            }
+        }
+        if bench > 0.0 && !is_starting(&a) {
+            if counted_from == 0.0 && a.now - a.began > 2.0 {
+                counted_from = now
+                looked = now
+                used = process_usage() ?? used
+                report = report_from(used)
+                pictures = a.pictures
+            }
+            if counted_from > 0.0 && a.pictures > pictures {
+                pictures = a.pictures
+                report_picture(&mut report, a.last);
+            }
+            if counted_from > 0.0 && now - counted_from >= bench {
+                val f = figures(&report, source_name(&a), now - counted_from)
+                println(figures_text(&f))
+                if let some(path) = option_of(&argv, "--json") {
+                    assert(is_ok(write_text(path, json_stringify(f))), "cannot write " + path)
+                }
+                break
+            }
+        }
+        state = ui_state_tick(state, now)
+        val tree = page(&a, &state, m.width, m.height)
+        assert(ui_native_submit(lib, draw_page(&tree, &state, owned.buf, &a, eyes.shape)) == 0)
+        // Wait only for what is left of a sixtieth of a second.
+        val worked = (ui_native_clock_secs(lib) - now) * 1000.0
+        if counted_from > 0.0 {
+            meter_add(&mut report.frame, worked);
+        }
+        val left = 16.0 - worked
+        for ev in ui_native_poll(lib, if left > 1.0 { left to i64 } else { 1 }) {
+            val (a2, s2) = on_event(a, tree.clone(), state, ev, lib)
+            a = a2
+            state = s2
+        }
+        val _c = ui_native_set_cursor(lib, ui_state_cursor(state.clone()))
+    }
+    if camera_of(&a) > 0 {
+        val _ = ui_native_camera_close(lib, camera_of(&a))
+    }
+    return 0
+}
+
+// ----- tests -----
+
+def click(
+    app: App,
+    state: UiState,
+    x: f64,
+    y: f64,
+    lib: NativeUiLib,
+) -> (App, UiState) effect ffi, alloc {
+    var a = app
+    var st = state
+    for kind in list(UiEventKind.PointerMove, UiEventKind.PointerDown, UiEventKind.PointerUp) {
+        val tree = page(&a, &st, 1280.0, 820.0)
+        val (a2, s2) = on_event(a, tree, st, &HostEvent { kind: kind, x: x, y: y }, lib)
+        a = a2
+        st = s2
+    }
+    return (a, st)
+}
+
+def test_the_mouse_and_the_keys_work() -> i64 effect ffi, alloc, throw {
+    val host = OwnedUiHost {
+        lib: ui_open_native_host(UiHostMode.Headless, "round tracker", 1280, 820, "").unwrap(),
+    }
+    val p = picture_new()
+    var a = app_source(app_new(1), Source.Balls)
+    for _ in 0..45 {
+        a = app_ease(app_demo_step(a, &p, 1.0 / 30.0), 1.0 / 30.0)
+    }
+    val start = page(&a, &ui_state_new(), 1280.0, 820.0)
+
+    val r = place_of(&start, "pause")
+    val (a1, s1) = click(a, ui_state_new(), r.x + r.w * 0.5, r.y + r.h * 0.5, host.lib)
+    assert(a1.paused, "the button pauses")
+    val (
+        a2,
+        s2,
+    ) = on_event(
+        a1,
+        start.clone(),
+        s1,
+        &HostEvent { kind: UiEventKind.TextInput, text: " " },
+        host.lib,
+    )
+    assert(!a2.paused, "the space key goes on")
+
+    val q = place_of(&start, "trails")
+    val (a3, s3) = click(a2, s2, q.x + 20.0, q.y + q.h * 0.5, host.lib)
+    assert(!a3.s.trails, "the trails are off")
+
+    // A click on another ball in the picture follows it.
+    val l = stage_lens(place_of(&start, STAGE))
+    var other = 0
+    var at = (0.0, 0.0)
+    for t in a3.tracker.tracks {
+        if is_steady(t) && t.id != followed(&a3.pilot) {
+            other = t.id
+            at = (l.r.x + (track_x(t) + 0.5) * l.scale, l.r.y + (track_y(t) + 0.5) * l.scale)
+        }
+    }
+    val (x, y) = at
+    val (a4, _) = click(a3, s3, x, y, host.lib)
+    assert(other > 0 && followed(&a4.pilot) == other && !a4.pilot.by_itself, a4.pilot.reason)
+
+    // So does a click on the first line of the list.
+    val list_place = place_of(&start, LIST)
+    val (a5, _) = click(a4, ui_state_new(), list_place.x + 60.0, list_place.y + 10.0, host.lib)
+    assert(followed(&a5.pilot) == a5.rows[0].id, a5.pilot.reason)
+    return 0
+}
+
+def test_the_page_is_drawn() -> i64 effect ffi, alloc, throw {
+    val host = OwnedUiHost {
+        lib: ui_open_native_host(UiHostMode.Headless, "round tracker", 1280, 820, "").unwrap(),
+    }
+    val owned = OwnedDrawBuffer { buf: draw_buf_new(262144) }
+    val p = picture_new()
+    var a = app_source(app_new(1), Source.Balls)
+    for _ in 0..90 {
+        a = app_ease(app_demo_step(a, &p, 1.0 / 30.0), 1.0 / 30.0)
+    }
+    val still = ui_state_new()
+    val tree = page(&a, &still, 1280.0, 820.0)
+    assert(
+        ui_native_submit(host.lib, draw_page(&tree, &still, owned.buf, &a, (GRID_W, GRID_H))) == 0,
+    )
+    // Each ball in the open has its colour in the window.
+    val l = stage_lens(place_of(&tree, STAGE))
+    var looked = 0
+    for t in a.room.things {
+        if t.shape == Shape.Ball && abs(t.x - PILLAR_X) > PILLAR_W + t.size {
+            val c = ui_native_sample_pixel(
+                host.lib,
+                (l.r.x + (t.x - 0.4 * t.size + 0.5) * l.scale) to i64,
+                (l.r.y + (t.y + 0.1 * t.size + 0.5) * l.scale) to i64,
+            )
+            val gap = tint_gap(
+                Tint { r: to_f64(c.r) / 255.0, g: to_f64(c.g) / 255.0, b: to_f64(c.b) / 255.0 },
+                t.tint,
+            )
+            assert(gap < 0.25, to_str(gap))
+            looked = looked + 1
+        }
+    }
+    assert(looked >= 2)
+    return 0
+}

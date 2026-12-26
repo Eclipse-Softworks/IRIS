@@ -29,7 +29,7 @@ pub async def async_preflight_tls() -> bool effect alloc, thread {
     return http_tls_available()
 }
 
-record RunTimings {
+copy record RunTimings {
     stage1_ms: i64,
     stage2_ms: i64,
     svg_bytes: i64,
@@ -37,10 +37,10 @@ record RunTimings {
 }
 
 def require_flag_arg(
-    argv: list<str>,
+    argv: &list<str>,
     i: i64,
     n: i64,
-    flag: str,
+    flag: &str,
 ) -> result<str, TelemetryError> effect io, alloc {
     if (i + 1) >= n {
         return err(TelemetryError.MalformedPayload(concat(flag, " requires an argument")))
@@ -48,7 +48,7 @@ def require_flag_arg(
     return ok(list_get(argv, i + 1))
 }
 
-def with_cli_string_flag(cfg: CliConfig, flag: str, v: str) -> CliConfig {
+def with_cli_string_flag(cfg: CliConfig, flag: &str, v: str) -> CliConfig {
     val feed = if flag == "--feed" { v } else { cfg.feed_slug }
     val db_path = if flag == "--db" { v } else { cfg.db_path }
     val svg_path = if flag == "--svg" { v } else { cfg.svg_path }
@@ -85,7 +85,7 @@ def with_cli_flags(
 }
 
 def parse_serve_port(
-    argv: list<str>,
+    argv: &list<str>,
     i: i64,
     n: i64,
 ) -> result<(i64, i64), TelemetryError> effect io, alloc {
@@ -110,17 +110,17 @@ def parse_cli_step(
 ) -> result<(i64, CliConfig), TelemetryError> effect io, alloc {
     val flag = list_get(argv, i)
     if flag == "--help" || flag == "-h" {
-        return ok((i + 1, with_cli_flags(cfg, cfg.serve_port, cfg.enable_db, true, cfg.run_gui)))
+        return ok((i + 1, with_cli_flags(cfg.clone(), cfg.serve_port, cfg.enable_db, true, cfg.run_gui)))
     }
     if flag == "--no-db" {
-        return ok((i + 1, with_cli_flags(cfg, cfg.serve_port, false, cfg.show_help, cfg.run_gui)))
+        return ok((i + 1, with_cli_flags(cfg.clone(), cfg.serve_port, false, cfg.show_help, cfg.run_gui)))
     }
     if flag == "--gui" {
-        return ok((i + 1, with_cli_flags(cfg, cfg.serve_port, cfg.enable_db, cfg.show_help, true)))
+        return ok((i + 1, with_cli_flags(cfg.clone(), cfg.serve_port, cfg.enable_db, cfg.show_help, true)))
     }
     if flag == "--serve" {
         val (next_i, port) = parse_serve_port(argv, i, n)?
-        return ok((next_i, with_cli_flags(cfg, port, cfg.enable_db, cfg.show_help, cfg.run_gui)))
+        return ok((next_i, with_cli_flags(cfg.clone(), port, cfg.enable_db, cfg.show_help, cfg.run_gui)))
     }
     if flag == "--feed" || flag == "--db" || flag == "--svg" || flag == "--json" {
         val v = require_flag_arg(argv, i, n, flag)?
@@ -143,7 +143,7 @@ pub def parse_cli_args(argv: list<str>) -> result<CliConfig, TelemetryError> eff
     val n = list_len(argv)
     var i = 1
     while i < n {
-        val step = parse_cli_step(argv, i, n, cfg)?
+        val step = parse_cli_step(argv.clone(), i, n, cfg)?
         i = step.0
         cfg = step.1
     }
@@ -174,9 +174,9 @@ def format_signed_delta(cur: f64, prev: f64) -> str effect io, alloc {
 }
 
 def print_seismic_and_orbital_section(
-    cfg: CliConfig,
+    cfg: &CliConfig,
     snap: ObservatorySnapshot,
-    timings: RunTimings,
+    timings: &RunTimings,
 ) -> i64 effect io, alloc {
     val a = snap.analytics
     val top_place = if list_len(snap.events) > 0 {
@@ -225,11 +225,11 @@ def print_ad_and_bayes_section(a: RunAnalytics) -> i64 effect io, alloc {
 }
 
 def print_dispatch_and_sqlite_section(
-    cfg: CliConfig,
-    snap: ObservatorySnapshot,
-    delta: HistoryDelta,
-    dispatches: list<str>,
-    timings: RunTimings,
+    cfg: &CliConfig,
+    snap: &ObservatorySnapshot,
+    delta: &HistoryDelta,
+    dispatches: &list<str>,
+    timings: &RunTimings,
 ) -> i64 effect io, alloc {
     println("--------------------------------------------------------------------------------")
     println("  UNIFIED TELEMETRY DISPATCHES (dyn TelemetryPrintable):")
@@ -271,8 +271,8 @@ def print_observatory_report(
     dispatches: list<str>,
     timings: RunTimings,
 ) -> i64 effect io, alloc {
-    val _ = print_seismic_and_orbital_section(cfg, snap, timings)
-    val _ = print_ad_and_bayes_section(snap.analytics)
+    val _ = print_seismic_and_orbital_section(cfg, snap.clone(), timings)
+    val _ = print_ad_and_bayes_section(snap.analytics.clone())
     return print_dispatch_and_sqlite_section(cfg, snap, delta, dispatches, timings)
 }
 
@@ -309,7 +309,7 @@ pub def run_live_pipeline(
     val usgs_url = resolve_usgs_feed_url(cfg.feed_slug)?
     val (events, kps, iss, ms_stage1) = fetch_stage1_feeds(usgs_url)?
     val analytics = analyze_observatory_feeds(events, kps, iss)
-    val (weather, ms_stage2) = fetch_stage2_weather(events, iss, analytics)
+    val (weather, ms_stage2) = fetch_stage2_weather(events.clone(), iss.clone(), analytics.clone())
     val snap = ObservatorySnapshot {
         events: events,
         kps: kps,
@@ -317,8 +317,8 @@ pub def run_live_pipeline(
         weather: weather,
         analytics: analytics,
     }
-    val dispatches = format_priority_dispatches(snap)
-    val delta = compute_run_history_delta(cfg, snap)?
+    val dispatches = format_priority_dispatches(snap.clone())
+    val delta = compute_run_history_delta(cfg.clone(), snap.clone())?
     val svg_xml = build_observatory_svg(snap)
     val svg_bytes = write_text_checked(cfg.svg_path, svg_xml)?
     val summary_json = build_summary_json(snap, delta)
@@ -329,7 +329,7 @@ pub def run_live_pipeline(
         svg_bytes: svg_bytes,
         json_bytes: json_bytes,
     }
-    val _ = print_observatory_report(cfg, snap, delta, dispatches, timings)
+    val _ = print_observatory_report(cfg.clone(), snap.clone(), delta, dispatches, timings)
     if cfg.serve_port > 0 {
         val recent = if cfg.enable_db { fetch_recent_runs(cfg.db_path, 12)? } else { list() }
         val html = build_dashboard_html(snap, delta, recent, summary_json)

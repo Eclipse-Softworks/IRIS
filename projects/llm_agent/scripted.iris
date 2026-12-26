@@ -7,11 +7,11 @@
 
 bring std.json
 
-def message_field(request: str, i: i64, field: str) -> str {
+def message_field(request: &str, i: i64, field: &str) -> str {
     json_query(request, "messages." + to_str(i) + "." + field)
 }
 
-def message_count(request: str) -> i64 {
+def message_count(request: &str) -> i64 {
     var n = 0;
     while len(message_field(request, n, "role")) > 0 {
         n = n + 1
@@ -20,7 +20,7 @@ def message_count(request: str) -> i64 {
 }
 
 // Tool results so far, oldest first.
-def tool_results(request: str) -> list<str> {
+def tool_results(request: &str) -> list<str> {
     val results: list<str> = list();
     val n = message_count(request);
     var i = 0;
@@ -34,7 +34,7 @@ def tool_results(request: str) -> list<str> {
 }
 
 // A turn of tool calls: names and their arguments (JSON text), ids from `first`.
-def calls_response(names: list<str>, args: list<str>, first: i64) -> str {
+def calls_response(names: &list<str>, args: &list<str>, first: i64) -> str {
     val parts: list<str> = list();
     var i = 0;
     while i < list_len(names) {
@@ -45,15 +45,15 @@ def calls_response(names: list<str>, args: list<str>, first: i64) -> str {
     "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[" + join(parts, ",") + "]},\"finish_reason\":\"tool_calls\"}]}"
 }
 
-def one_call(name: str, args: str, first: i64) -> str {
+def one_call(name: &str, args: &str, first: i64) -> str {
     val names: list<str> = list();
     val all: list<str> = list();
-    push(names, name);
-    push(all, args);
+    push(names, name.clone());
+    push(all, args.clone());
     calls_response(names, all, first)
 }
 
-def answer(text: str) -> str {
+def answer(text: &str) -> str {
     "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":" + json_stringify(text) + "},\"finish_reason\":\"stop\"}]}"
 }
 
@@ -63,7 +63,7 @@ def money(cents: i64) -> str {
 }
 
 /// The scripted model's reply (OpenAI response JSON) to a request.
-pub def scripted_reply(request: str) -> str {
+pub def scripted_reply(request: &str) -> str {
     var first_user = 0;
     while message_field(request, first_user, "role") != "user" && first_user < 64 {
         first_user = first_user + 1

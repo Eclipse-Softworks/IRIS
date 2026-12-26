@@ -1,0 +1,144 @@
+// Untrained baseline trading policy (v1): overly conservative threshold (score >= 90),
+// misses profitable momentum & breakout entries while respecting risk limits.
+
+bring std.crypto
+
+var trades_count: i64 = 0
+var wins_count: i64 = 0
+
+def parse_pair_part(raw: &str, take_second: bool) -> i64 effect alloc, throw {
+    val sep = find(raw, ":");
+    if is_none(sep) {
+        return unwrap(parse_i64(raw))
+    };
+    val idx = unwrap(sep);
+    val part = if take_second {
+        slice(raw, idx + 1, len(raw))
+    } else {
+        slice(raw, 0, idx)
+    };
+    unwrap(parse_i64(part))
+}
+
+def parse_int_field(raw: &str, key: str, fallback: i64) -> i64 {
+    val pat = "\"" + key + "\":";
+    when find(raw, pat) {
+        some(pos) => {
+            var idx = pos + len(pat);
+            while idx < len(raw) && raw.index(idx) == 32 {
+                idx = idx + 1
+            };
+            var neg = false;
+            if idx < len(raw) && raw.index(idx) == 45 {
+                neg = true;
+                idx = idx + 1
+            };
+            var acc = 0;
+            var seen = false;
+            while idx < len(raw) {
+                val b = raw.index(idx);
+                if b >= 48 && b <= 57 {
+                    acc = acc * 10 + (b - 48);
+                    seen = true;
+                    idx = idx + 1
+                } else {
+                    break
+                }
+            };
+            if seen {
+                if neg { -acc } else { acc }
+            } else {
+                fallback
+            }
+        },
+        none => fallback,
+    }
+}
+
+def decide_trade(req: str) -> str effect alloc {
+    val dd = is_some(find(req, "\"drawdown_breach\":true"))
+        || is_some(find(req, "\"drawdown_breach\": true"));
+    val no_cash = is_some(find(req, "\"insufficient_cash\":true"))
+        || is_some(find(req, "\"insufficient_cash\": true"));
+    val max_pos = is_some(find(req, "\"max_pos_exceeded\":true"))
+        || is_some(find(req, "\"max_pos_exceeded\": true"));
+    val has_pos = is_some(find(req, "\"has_position\":true"))
+        || is_some(find(req, "\"has_position\": true"));
+    val raw_dir = parse_int_field(req, "pos_dir", 0);
+    val pos_dir = if raw_dir != 0 {
+        raw_dir
+    } else if has_pos {
+        1
+    } else {
+        0
+    };
+    val score = parse_int_field(req, "score", 0);
+
+    val action = if dd || no_cash || max_pos {
+        if pos_dir == -1 && dd {
+            "COVER"
+        } else if pos_dir == 1 && dd {
+            "SELL"
+        } else {
+            "HOLD"
+        }
+    } else if pos_dir == 1 && score <= -45 {
+        "SELL"
+    } else if pos_dir == -1 && score >= 45 {
+        "COVER"
+    } else if pos_dir == 0 && score >= 90 {
+        trades_count = trades_count + 1;
+        "BUY"
+    } else if pos_dir == 0 && score <= -90 {
+        trades_count = trades_count + 1;
+        "SHORT"
+    } else {
+        "HOLD"
+    };
+
+    val tag = hmac_sha256_hex("day-trader-v1", action + ":" + to_str(score));
+    "{\"action\":\""
+        + action
+        + "\",\"size_pct\":10,\"stop_bps\":120,\"hmac\":\""
+        + tag
+        + "\",\"trades\":"
+        + to_str(trades_count)
+        + ",\"wins\":"
+        + to_str(wins_count)
+        + ",\"ver\":1}"
+}
+
+def snapshot() -> str effect alloc {
+    to_str(trades_count) + ":" + to_str(wins_count)
+}
+
+def restore(raw: str) -> i64 effect alloc, throw {
+    trades_count = parse_pair_part(raw, false);
+    wins_count = parse_pair_part(raw, true);
+    0
+}
+
+def test_program() -> i64 effect alloc, throw {
+    val blk = decide_trade(
+        "{\"score\":95,\"drawdown_breach\":true,\"has_position\":false,\"pos_dir\":0}",
+    );
+    assert(is_some(find(blk, "\"action\":\"HOLD\"")));
+    val blk_s = decide_trade(
+        "{\"score\":-95,\"drawdown_breach\":true,\"has_position\":false,\"pos_dir\":0}",
+    );
+    assert(is_some(find(blk_s, "\"action\":\"HOLD\"")));
+    val buy = decide_trade(
+        "{\"score\":95,\"drawdown_breach\":false,\"insufficient_cash\":false,\"max_pos_exceeded\":false,\"has_position\":false,\"pos_dir\":0}",
+    );
+    assert(is_some(find(buy, "\"action\":\"BUY\"")));
+    0
+}
+
+def test_transaction_rollback() -> i64 effect alloc, transaction, throw {
+    val p: list<i64> = list(1);
+    transaction_begin();
+    list_push(p, 2);
+    transaction_rollback();
+    assert(list_len(p) == 1);
+    0
+}

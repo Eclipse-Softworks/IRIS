@@ -1,0 +1,354 @@
+// rf_sources.iris -- what the radios heard, as observations.
+//
+// Every receiver turns what it hears into `RfObs` records: one transmitter,
+// one signal level, one receiver, one moment. Wi-Fi and Bluetooth come from
+// the laptop's own radios through the helpers in tools/ (Windows WinRT APIs);
+// the RTL-SDR comes from `rtl_power` (sdr.iris). Parsing is pure and tested
+// with captured output; running the helpers is in `wifi_command` and
+// `ble_command`.
+//
+// Reception is passive throughout: a beacon or an advertisement says that a
+// device transmitted and how strongly it arrived. Nothing here connects to a
+// device or reads what it sends.
+
+// One sighting of one transmitter by one receiver.
+pub record RfObs {
+    source: str = "",        // "wifi", "ble" or "sdr"
+    id: str = "",            // BSSID, Bluetooth address, or "sdr:433.920"
+    label: str = "",         // network name, device name, or band name
+    rssi_dbm: f64 = -100.0,  // received level (an SDR's is relative, see sdr.iris)
+    freq_mhz: f64 = 0.0,     // 0 when unknown (Bluetooth hops over 2402-2480)
+    tx_dbm: f64 = 0.0,       // advertised transmit power, when has_tx
+    has_tx: bool = false,
+    receiver: str = "",      // which receiver heard it
+    seen_at: f64 = 0.0,      // seconds, on the clock of whoever records it
+}
+
+// What one scan produced: its observations and a line for the status bar.
+pub record ScanReport {
+    obs: list<RfObs>,
+    status: str = "",
+    ok: bool = false,
+}
+
+// ----- small text helpers -----
+
+// The text with carriage returns removed, so Windows output splits cleanly.
+pub def unix_lines(text: &str) -> list<str> {
+    return split(str_replace(text, "\r", ""), "\n")
+}
+
+// The value after the first ':' of a "Key   : value" line, trimmed.
+pub def value_after_colon(line: &str) -> str {
+    val at = find(line, ":")
+    return when at {
+        some(i) => trim(slice(line, i + 1, len(line))),
+        none => "",
+    }
+}
+
+// The key before the first ':' of a "Key   : value" line, trimmed.
+pub def key_before_colon(line: &str) -> str {
+    val at = find(line, ":")
+    return when at {
+        some(i) => trim(slice(line, 0, i)),
+        none => "",
+    }
+}
+
+pub def parse_f64_or(text: &str, fallback: f64) -> f64 {
+    return parse_f64(trim(text)) ?? fallback
+}
+
+// ----- Wi-Fi -----
+
+// The Wi-Fi channel for a centre frequency in MHz, or 0.
+pub def wifi_channel(freq_mhz: f64) -> i64 {
+    val f = (freq_mhz + 0.5) to i64
+    if f == 2484 {
+        return 14
+    }
+    if f >= 2412 && f <= 2472 {
+        return (f - 2407) / 5
+    }
+    if f >= 5955 && f <= 7115 {
+        return (f - 5950) / 5
+    }
+    if f >= 5150 && f <= 5925 {
+        return (f - 5000) / 5
+    }
+    return 0
+}
+
+// "2.4 GHz", "5 GHz", "6 GHz" or "".
+pub def wifi_band(freq_mhz: f64) -> str {
+    if freq_mhz >= 2400.0 && freq_mhz < 2500.0 {
+        return "2.4 GHz"
+    }
+    if freq_mhz >= 5150.0 && freq_mhz < 5926.0 {
+        return "5 GHz"
+    }
+    if freq_mhz >= 5926.0 && freq_mhz < 7126.0 {
+        return "6 GHz"
+    }
+    return ""
+}
+
+// Lines from tools/wifi_scan.ps1: wifi|BSSID|SSID|RSSI_dBm|kHz|bars, or error|...
+pub def parse_wifi_scan(text: &str, receiver: &str, now: f64) -> ScanReport {
+    val out: list<RfObs> = list()
+    var error = ""
+    val lines = unix_lines(text)
+    for i in 0..list_len(lines) {
+        val line = trim(list_get(lines, i))
+        if starts_with(line, "error|") {
+            error = slice(line, 6, len(line))
+            continue
+        }
+        if !starts_with(line, "wifi|") {
+            continue
+        }
+        val f = split(line, "|")
+        if list_len(f) < 6 {
+            continue
+        }
+        val bssid = to_lower(trim(list_get(f, 1)))
+        val rssi = parse_f64(list_get(f, 3))
+        if len(bssid) == 0 || is_none(rssi) {
+            continue
+        }
+        val ssid = trim(list_get(f, 2))
+        // A repeating scan says when, in ms after the script started.
+        val at = if list_len(f) >= 7 { now + parse_f64_or(list_get(f, 6), 0.0) / 1000.0 } else { now }
+        list_push(
+            out,
+            RfObs {
+                source: "wifi",
+                id: bssid,
+                label: if len(ssid) == 0 { "(hidden network)" } else { ssid },
+                rssi_dbm: unwrap(rssi),
+                freq_mhz: parse_f64_or(list_get(f, 4), 0.0) / 1000.0,
+                receiver: receiver.clone(),
+                seen_at: at,
+            },
+        )
+    }
+    // A repeating scan hears each access point several times: count them once.
+    var ids: list<str> = list()
+    for i in 0..list_len(out) {
+        val id = list_get(out, i).id.clone()
+        if !list_contains(ids, id.clone()) {
+            list_push(ids, id)
+        }
+    }
+    val n = list_len(ids)
+    val readings = list_len(out)
+    if readings == 0 && len(error) > 0 {
+        return ScanReport { obs: out, status: "Wi-Fi: " + error, ok: false }
+    }
+    val extra = if readings > n { f" ({readings} readings)" } else { "" }
+    val aps = if n == 1 { "1 access point" } else { f"{n} access points" }
+    return ScanReport { obs: out, status: "Wi-Fi: " + aps + extra, ok: true }
+}
+
+// The connected access point from `netsh wlan show interfaces`, for when the
+// WinRT scan is unavailable. It is one access point, the one in use.
+pub def parse_netsh_interface(text: &str, receiver: &str, now: f64) -> ScanReport {
+    val out: list<RfObs> = list()
+    var ssid = ""
+    var bssid = ""
+    var rssi = 0.0
+    var have_rssi = false
+    var channel = 0
+    var band = ""
+    val lines = unix_lines(text)
+    for i in 0..list_len(lines) {
+        val line = list_get(lines, i)
+        val key = key_before_colon(line)
+        val value = value_after_colon(line)
+        if key == "SSID" {
+            ssid = value
+        } else if key == "AP BSSID" {
+            bssid = to_lower(value)
+        } else if key == "Rssi" {
+            val r = parse_f64(value)
+            if is_some(r) {
+                rssi = unwrap(r)
+                have_rssi = true
+            }
+        } else if key == "Channel" {
+            channel = parse_i64(value) ?? 0
+        } else if key == "Band" {
+            band = value
+        }
+    }
+    if len(bssid) == 0 || !have_rssi {
+        return ScanReport { obs: out, status: "Wi-Fi: not connected", ok: false }
+    }
+    val freq = if starts_with(band, "2.4") {
+        if channel == 14 { 2484.0 } else { 2407.0 + 5.0 * to_f64(channel) }
+    } else if starts_with(band, "6") {
+        5950.0 + 5.0 * to_f64(channel)
+    } else if channel > 0 {
+        5000.0 + 5.0 * to_f64(channel)
+    } else {
+        0.0
+    }
+    list_push(
+        out,
+        RfObs {
+            source: "wifi",
+            id: bssid,
+            label: ssid,
+            rssi_dbm: rssi,
+            freq_mhz: freq,
+            receiver: receiver.clone(),
+            seen_at: now,
+        },
+    )
+    return ScanReport { obs: out, status: "Wi-Fi: connected access point only (netsh)", ok: true }
+}
+
+// ----- Bluetooth -----
+
+// Lines from tools/ble_scan.ps1: ble|ADDRESS|NAME|RSSI|TX|ADVERTS, status|..,
+// or error|...
+pub def parse_ble_scan(text: &str, receiver: &str, now: f64) -> ScanReport {
+    val out: list<RfObs> = list()
+    var error = ""
+    val lines = unix_lines(text)
+    for i in 0..list_len(lines) {
+        val line = trim(list_get(lines, i))
+        if starts_with(line, "error|") {
+            error = slice(line, 6, len(line))
+            continue
+        }
+        if !starts_with(line, "ble|") {
+            continue
+        }
+        val f = split(line, "|")
+        if list_len(f) < 6 {
+            continue
+        }
+        val addr = to_lower(trim(list_get(f, 1)))
+        val rssi = parse_f64(list_get(f, 3))
+        if len(addr) == 0 || is_none(rssi) || unwrap(rssi) <= -999.0 {
+            continue
+        }
+        val name = trim(list_get(f, 2))
+        val tx = parse_f64(list_get(f, 4))
+        list_push(
+            out,
+            RfObs {
+                source: "ble",
+                id: addr,
+                label: if len(name) == 0 { "(unnamed BLE device)" } else { name },
+                rssi_dbm: unwrap(rssi),
+                tx_dbm: tx ?? 0.0,
+                has_tx: is_some(tx),
+                receiver: receiver.clone(),
+                seen_at: now,
+            },
+        )
+    }
+    val n = list_len(out)
+    if len(error) > 0 {
+        return ScanReport { obs: out, status: "Bluetooth: " + error, ok: false }
+    }
+    return ScanReport { obs: out, status: f"Bluetooth: {n} devices", ok: true }
+}
+
+// ----- running the helpers -----
+
+// The command that runs a PowerShell helper in tools/. `tools_dir` is the
+// folder holding the scripts.
+pub def powershell_command(tools_dir: &str, script: &str, args: &str) -> str {
+    val path = tools_dir + "\\" + script
+    return "powershell -NoProfile -ExecutionPolicy Bypass -File \"" + path + "\" " + args
+}
+
+// One scan, or with `seconds` > 0 repeated scans for that long.
+pub def wifi_command(tools_dir: &str, seconds: i64) -> str {
+    val extra = if seconds > 0 { "-Seconds " + to_str(seconds) } else { "" }
+    return powershell_command(tools_dir, "wifi_scan.ps1", extra)
+}
+
+pub def ble_command(tools_dir: &str, seconds: i64) -> str {
+    return powershell_command(tools_dir, "ble_scan.ps1", "-Seconds " + to_str(seconds))
+}
+
+pub def netsh_interface_command() -> str {
+    return "netsh wlan show interfaces"
+}
+
+// ----- tests -----
+
+def test_wifi_scan_lines() -> i64 {
+    val text = "wifi|02:00:5E:10:00:01|Home|-36|2412000|4\r\nwifi|aa:bb:cc:dd:ee:01||-75|5180000|2\r\nnoise\r\nwifi|bad\r\n"
+    val r = parse_wifi_scan(text, "laptop", 12.5)
+    assert(r.ok)
+    assert(list_len(r.obs) == 2)
+    val a = list_get(r.obs, 0)
+    assert(a.id == "02:00:5e:10:00:01" && a.label == "Home")
+    assert(a.rssi_dbm == -36.0 && a.freq_mhz == 2412.0 && a.receiver == "laptop")
+    assert(a.seen_at == 12.5 && a.source == "wifi")
+    val b = list_get(r.obs, 1)
+    assert(b.label == "(hidden network)" && b.freq_mhz == 5180.0)
+    assert(r.status == "Wi-Fi: 2 access points")
+    // Repeated scans carry a time, in ms after the script started.
+    val rep = parse_wifi_scan("wifi|02:00:5e:10:00:01|Lab|-40|2412000|4|2300\nwifi|02:00:5e:10:00:01|Lab|-44|2412000|4|4650\n", "laptop", 100.0)
+    assert(list_len(rep.obs) == 2)
+    assert(abs(list_get(rep.obs, 0).seen_at - 102.3) < 0.000001 && abs(list_get(rep.obs, 1).seen_at - 104.65) < 0.000001)
+    assert(rep.status == "Wi-Fi: 1 access point (2 readings)", rep.status)
+    return 0
+}
+
+def test_wifi_scan_error() -> i64 {
+    val r = parse_wifi_scan("error|Wi-Fi scanning not allowed (Denied): turn on location\n", "laptop", 0.0)
+    assert(!r.ok && list_len(r.obs) == 0)
+    assert(starts_with(r.status, "Wi-Fi: Wi-Fi scanning not allowed"))
+    return 0
+}
+
+def test_wifi_channels_and_bands() -> i64 {
+    assert(wifi_channel(2412.0) == 1 && wifi_channel(2437.0) == 6 && wifi_channel(2484.0) == 14)
+    assert(wifi_channel(5180.0) == 36 && wifi_channel(5825.0) == 165)
+    assert(wifi_channel(5955.0) == 1 && wifi_channel(6115.0) == 33)
+    assert(wifi_channel(915.0) == 0)
+    assert(wifi_band(2412.0) == "2.4 GHz" && wifi_band(5180.0) == "5 GHz" && wifi_band(6115.0) == "6 GHz")
+    return 0
+}
+
+def test_netsh_interface() -> i64 {
+    val text = "There is 1 interface on the system:\r\n\r\n    Name                   : Wi-Fi\r\n    State                  : connected\r\n    SSID                   : Lab\r\n    AP BSSID               : 02:00:5E:10:00:02\r\n    Band                   : 2.4 GHz\r\n    Channel                : 1\r\n    Signal                 : 80% \r\n    Rssi                   : -29\r\n"
+    val r = parse_netsh_interface(text, "laptop", 3.0)
+    assert(r.ok && list_len(r.obs) == 1)
+    val ap = list_get(r.obs, 0)
+    assert(ap.id == "02:00:5e:10:00:02" && ap.label == "Lab")
+    assert(ap.rssi_dbm == -29.0 && ap.freq_mhz == 2412.0)
+    val off = parse_netsh_interface("    State : disconnected\n", "laptop", 3.0)
+    assert(!off.ok && list_len(off.obs) == 0)
+    return 0
+}
+
+def test_ble_scan_lines() -> i64 {
+    val text = "ble|c1:22:33:44:55:66|Tag|-61|-12|9\nble|d4:00:00:00:00:01||-80||3\nble|e5:00:00:00:00:02|ghost|-999||1\nstatus|Stopped\n"
+    val r = parse_ble_scan(text, "laptop", 7.0)
+    assert(r.ok && list_len(r.obs) == 2)
+    val tag = list_get(r.obs, 0)
+    assert(tag.label == "Tag" && tag.rssi_dbm == -61.0)
+    assert(tag.has_tx && tag.tx_dbm == -12.0)
+    val anon = list_get(r.obs, 1)
+    assert(!anon.has_tx && anon.label == "(unnamed BLE device)")
+    val off = parse_ble_scan("error|Bluetooth unavailable (is it switched on?): not ready\n", "laptop", 0.0)
+    assert(!off.ok && starts_with(off.status, "Bluetooth: Bluetooth unavailable"))
+    return 0
+}
+
+def test_helper_commands() -> i64 {
+    val c = ble_command("C:\\tools", 5)
+    assert(contains(c, "-File \"C:\\tools\\ble_scan.ps1\"") && ends_with(c, "-Seconds 5"))
+    assert(contains(wifi_command("C:\\tools", 0), "wifi_scan.ps1") && !contains(wifi_command("C:\\tools", 0), "-Seconds"))
+    assert(ends_with(wifi_command("C:\\tools", 8), "-Seconds 8"))
+    return 0
+}

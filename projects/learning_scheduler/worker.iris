@@ -33,11 +33,11 @@ def execute_wave(jobs: list<Job>, plan: Report, wave: i64) -> i64 {
     return checksum
 }
 
-pub def execute(jobs: list<Job>, plan: Report) -> i64 {
+pub def execute(jobs: &list<Job>, plan: &Report) -> i64 {
     var checksum = 0;
     val started = now_ms();
     for wave in 0 .. ((list_len(jobs) + 1) / 2) {
-        checksum = checksum + execute_wave(jobs, plan, wave);
+        checksum = checksum + execute_wave(jobs.clone(), plan.clone(), wave);
     };
     val elapsed = now_ms() - started;
     println(f"CPU jobs complete: count={list_len(jobs)} wall_ms={elapsed} checksum={checksum}");

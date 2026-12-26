@@ -1,0 +1,78 @@
+// scanner.iris -- running a scan helper without stopping the GUI.
+//
+// A Wi-Fi scan takes about 3 s, a Bluetooth listen 4 s, an rtl_power sweep a
+// few seconds more; run on the GUI thread they would freeze the window. A Job
+// runs one command on a worker thread and hands its output back through a
+// channel, which the GUI loop checks once a frame without waiting.
+//
+// (`chan_try_recv` is the builtin, generic over the element type. std.async's
+// `try_recv` is too since known-issues #154; the builtin needs no `bring`.)
+
+bring std.os
+
+// One command in flight, or none (busy false).
+pub record Job {
+    busy: bool = false,
+    started: f64 = 0.0,
+    ch: chan<str>,
+}
+
+pub def idle_job() -> Job {
+    val ch: chan<str> = channel()
+    return Job { ch: ch }
+}
+
+// Starts `cmd` on a worker; its standard output arrives through the job.
+pub def start_job(cmd: str, now: f64) -> Job effect alloc {
+    val ch: chan<str> = channel()
+    val reply = ch
+    spawn { send(reply, shell(cmd)) }
+    return Job { busy: true, started: now, ch: ch }
+}
+
+// The command's output once it has finished, or none. The caller marks the
+// job idle (busy = false) when output arrives.
+pub def poll_job(j: &Job) -> option<str> effect alloc {
+    if !j.busy {
+        return none()
+    }
+    return chan_try_recv(j.ch)
+}
+
+// The path of rtl_power: $RTL_POWER if set, else the first `where` finds,
+// else "".
+pub def find_rtl_power() -> str effect env, sys, alloc {
+    val set = getenv("RTL_POWER")
+    if len(set) > 0 {
+        return set
+    }
+    val found = split(str_replace(shell("where rtl_power 2>nul"), "\r", ""), "\n")
+    for i in 0..list_len(found) {
+        val p = trim(list_get(found, i))
+        if len(p) > 0 {
+            return p
+        }
+    }
+    return ""
+}
+
+// ----- tests -----
+
+def test_job_round_trip() -> i64 {
+    var j = start_job("echo scan-output", 1.0)
+    assert(j.busy && j.started == 1.0)
+    var out = ""
+    var polls = 0
+    while j.busy && polls < 1000 {
+        val got = poll_job(&j)
+        if is_some(got) {
+            out = unwrap(got)
+            j.busy = false
+        }
+        sleep_ms(5)
+        polls = polls + 1
+    }
+    assert(!j.busy && trim(out) == "scan-output", out)
+    assert(is_none(poll_job(&idle_job())))
+    return 0
+}

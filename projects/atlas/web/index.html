@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Atlas · IRIS retention engine</title>
+<link rel="stylesheet" href="/atlas.css"><script defer src="/atlas.js"></script>
+</head>
+<body>
+<header><div class="bar frame">
+  <div class="wordmark">
+    <svg viewBox="0 0 40 40" width="37" height="37" fill="none" aria-hidden="true">
+      <path d="M4 32 19 5q1-2 2 0l15 27H4Z" stroke="currentColor" stroke-width="3.4" stroke-linejoin="round"/>
+      <path d="m12 32 8-15 8 15M17 24l-6-3m12 3 6-3" stroke="currentColor" stroke-width="3.1"/>
+    </svg>Atlas <small>IRIS</small>
+  </div>
+  <nav><button data-tab="overview" class="selected">Overview</button><button data-tab="objects">Objects</button><button data-tab="activity">Activity</button></nav>
+  <div class="connection"><span id="pulse"></span><span id="status">Connecting</span></div>
+</div></header>
+<main class="frame">
+  <div class="line"><div><h1 id="title">Retention overview</h1><p id="context" class="muted"></p></div>
+    <div class="actions">
+      <div id="switch" class="toggle" hidden><button id="live">Live cache</button><button id="replay">Replay</button></div>
+      <button id="upload" class="primary"><b>＋</b> Add image</button>
+    </div>
+  </div>
+  <label id="picker" hidden>Replay dataset <select id="dataset"></select></label>
+  <div id="error" role="alert" hidden></div>
+  <div id="notice" role="status" hidden></div>
+  <article id="preview" hidden>
+    <img id="result" alt="Rendered JPEG thumbnail">
+    <div><h2 id="response"></h2><p id="diagnostics"></p>
+      <div class="actions"><a id="download" class="primary" download="atlas.jpg">Save JPEG</a>
+      <button class="light" id="again">Request again</button>
+      <button class="light" id="dismiss">Close</button></div>
+    </div>
+  </article>
+  <section id="overview">
+    <div id="kpis"></div>
+    <article id="impact" hidden></article>
+    <article id="timeline" hidden>
+      <div class="row">
+        <div><span class="eyebrow">REVIEW PLAYBACK</span><h2 id="moment"></h2></div>
+        <div class="actions">
+          <button id="play" class="light">▶ Play</button>
+          <input type="range" min="1" id="cursor" aria-label="Review number">
+          <span id="step"></span>
+        </div>
+      </div>
+      <p class="muted" id="evidence"></p>
+    </article>
+    <div class="panels">
+      <article class="trend">
+        <div class="row"><h2>Storage over time</h2><span class="eyebrow" id="interval"></span></div>
+        <div id="chart"></div>
+        <div class="legend"><i></i>Controller<i class="baseline"></i>90 days<i class="lean"></i>Lean<i class="reserve"></i>Reserve</div>
+      </article>
+      <article id="controller">
+        <svg aria-hidden="true" id="contour" viewBox="0 0 300 240"></svg>
+        <div class="row"><span class="eyebrow">IRIS CONTROLLER</span><span id="generation"></span></div>
+        <strong id="stage"></strong>
+        <p id="desc"></p>
+        <div id="progress"></div>
+        <div id="detail"></div>
+        <button id="hold">Pin to 90 days</button>
+      </article>
+    </div>
+    <article>
+      <div class="row"><h2>Policy comparison</h2><button id="export" class="light">↓ Export JSON</button></div>
+      <p class="muted">The same requests evaluated under each policy. Storage savings are relative to 90 days.</p>
+      <div class="scroll"><table><thead><tr><th>Policy</th><th>Mean storage</th><th>Savings</th><th>Fills</th><th>Hit rate</th><th>Refill work</th><th>Objects now</th></tr></thead><tbody id="scores"></tbody></table></div>
+      <p class="foot">Mean storage uses time-weighted bytes. Work estimates use the supplied render cost. Grace storage and metadata are excluded.</p>
+    </article>
+  </section>
+  <section id="objects" hidden>
+    <article><div class="row"><h2>Object inventory</h2><input type="search" id="filter" placeholder="Filter by key prefix" aria-label="Key prefix"></div>
+      <div class="scroll"><table><thead><tr><th>Key</th><th>Size</th><th>Requests</th><th>Lease</th><th>Expires</th><th>State</th></tr></thead><tbody id="inventory"></tbody></table></div>
+      <div class="row" id="paging"><button class="light" id="prev">← Previous</button><button class="light" id="next">Next →</button></div>
+    </article>
+  </section>
+  <section id="activity" hidden><article><h2>Decision history</h2><p class="muted">Latest 100 reviews, operator changes and sweeps, newest first.</p><div id="events"></div></article></section>
+  <footer><span>Atlas 0.2 · Native IRIS engine</span><span id="stamp"></span></footer>
+</main>
+<dialog id="add">
+  <form id="form">
+    <h2>Cache a thumbnail</h2>
+    <label id="mode" hidden>Renderer <select id="renderer"><option value="atlas">Local Atlas service</option><option value="browser">Browser</option></select></label>
+    <p class="muted" id="privacy"></p>
+    <input type="file" id="image" required accept="image/jpeg,image/png,image/webp">
+    <label>Maximum width <select id="width"><option>160</option><option>320</option><option selected>640</option><option>1280</option></select></label>
+    <p id="message" role="alert"></p>
+    <div class="actions"><button class="light" type="button" id="cancel">Cancel</button><button class="primary" id="save">Cache thumbnail</button></div>
+  </form>
+</dialog>
+</body></html>

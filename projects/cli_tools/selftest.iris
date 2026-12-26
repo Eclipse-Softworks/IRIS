@@ -12,7 +12,7 @@ def samples() -> str {
     if len(dir) > 0 { dir } else { "projects/cli_tools/samples" }
 }
 
-def read(name: str) -> str {
+def read(name: &str) -> str {
     val text = file_read_all(samples() + "/" + name);
     if is_ok(text) == false {
         println("cannot read " + samples() + "/" + name);
@@ -21,7 +21,7 @@ def read(name: str) -> str {
     unwrap(text)
 }
 
-def check_csv(expected: str) -> i64 {
+def check_csv(expected: &str) -> i64 {
     val rows = csv_records(read("orders.csv"));
     assert(list_len(rows) - 1 == unwrap(parse_i64(json_query(expected, "orders.rows"))));
     // A quoted field with doubled quotes, and one holding a line break.
@@ -35,7 +35,7 @@ def check_csv(expected: str) -> i64 {
     };
     val conditions: list<str> = list();
     push(conditions, "region=EU");
-    val eu = filter_rows(rows, conditions);
+    val eu = filter_rows(rows.clone(), conditions);
     assert(list_len(eu) - 1 == unwrap(parse_i64(json_query(expected, "orders.eu_rows"))));
     val picked = select_columns(eu, split("order_id,amount", ","));
     assert(csv_line(list_get(picked, 1)) == json_query(expected, "orders.eu_first"));
@@ -63,7 +63,7 @@ def check_csv(expected: str) -> i64 {
     0
 }
 
-def number(expected: str, path: str) -> i64 {
+def number(expected: &str, path: &str) -> i64 {
     unwrap(parse_i64(json_query(expected, path)))
 }
 
@@ -126,7 +126,7 @@ def check_capture(expected: str) -> i64 {
 def main() -> i64 {
     val expected = read("expected.json");
     check_csv(expected);
-    check_log(expected);
+    check_log(expected.clone());
     check_capture(expected);
     println("cli tools: csv, json lines, logs, pcap and TLS fingerprints match the reference");
     return 0

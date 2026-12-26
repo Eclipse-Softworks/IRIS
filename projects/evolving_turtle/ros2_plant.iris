@@ -36,7 +36,7 @@ def cmd_pub() -> ROS2Publisher {
 }
 
 // Calls a turtlesim service with an empty or prepared request.
-def call(cli: ROS2Client, req: ROS2Msg, what: str) -> i64 {
+def call(cli: &ROS2Client, req: ROS2Msg, what: str) -> i64 {
     val reply = client_call(cli, req, 5000);
     msg_free(req);
     if is_none(reply) { panic("turtlesim did not answer " + what); };
@@ -57,21 +57,21 @@ def connect() -> i64 {
     val pen = client_create(node, "/turtle1/set_pen", "turtlesim/srv/SetPen");
     val clear = client_create(node, "/clear", "std_srvs/srv/Empty");
     assert(client_wait_service(pen, 5000) && client_wait_service(clear, 5000));
-    val up = client_request(pen);
-    msg_set_i64(up, "off", 1);
+    var up = client_request(pen);
+    up = msg_set_i64(up, "off", 1);
     call(pen, up, "set_pen");
-    val jump = client_request(teleport);
-    msg_set_f64(jump, "x", START_X);
-    msg_set_f64(jump, "y", TRACK_Y);
-    msg_set_f64(jump, "theta", 0.0);
+    var jump = client_request(teleport);
+    jump = msg_set_f64(jump, "x", START_X);
+    jump = msg_set_f64(jump, "y", TRACK_Y);
+    jump = msg_set_f64(jump, "theta", 0.0);
     call(teleport, jump, "teleport_absolute");
     call(clear, client_request(clear), "clear");
-    val down = client_request(pen);
-    msg_set_i64(down, "r", 40);
-    msg_set_i64(down, "g", 200);
-    msg_set_i64(down, "b", 255);
-    msg_set_i64(down, "width", 3);
-    msg_set_i64(down, "off", 0);
+    var down = client_request(pen);
+    down = msg_set_i64(down, "r", 40);
+    down = msg_set_i64(down, "g", 200);
+    down = msg_set_i64(down, "b", 255);
+    down = msg_set_i64(down, "width", 3);
+    down = msg_set_i64(down, "off", 0);
     call(pen, down, "set_pen");
     val sub = subscription_create(node, "/turtle1/pose", "turtlesim/msg/Pose");
     val cmd = publisher_create(node, "/turtle1/cmd_vel", "geometry_msgs/msg/Twist");

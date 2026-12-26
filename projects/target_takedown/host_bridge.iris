@@ -62,7 +62,7 @@ pub copy record SimActorSpec {
 /// Open `iris_ui_host`, preferring the workspace-built DLL that exposes `iris_ui_aegis_abi` (`>= 2`).
 pub def open_aegis_host(
     mode: UiHostMode,
-    title: str,
+    title: &str,
     w: i64,
     h: i64,
 ) -> result<NativeUiLib, str> effect ffi, alloc, env {

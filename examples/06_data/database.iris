@@ -1,14 +1,29 @@
-bring std.sql /// SQLite database in memory; parameters stay separate from SQL syntax.
+// SQLite, in memory. Values typed by a user go in as parameters, separate
+// from the SQL text, so quotes and semicolons in them are just data.
+//   iris run examples/06_data/database.iris
+// Try: Robert'); DROP TABLE tasks; --
+bring std.sql
+
 def main() -> i64 {
-    val db = sql_open(":memory:");
-    assert(db != 0);
-    assert(sql_exec(db, "CREATE TABLE tasks (title TEXT, done INTEGER)") >= 0);
-    assert(sql_exec_params(db, "INSERT INTO tasks VALUES (?, ?)", list("learn IRIS", "0")) >= 0);
-    assert(sql_exec_params(db, "INSERT INTO tasks VALUES (?, ?)", list("ship docs", "1")) >= 0);
-    val rows = sql_query_params(db, "SELECT title FROM tasks WHERE done = ?", list("0"));
-    assert(list_len(rows) == 1);
-    assert(list_get(list_get(rows, 0), 0) == "learn IRIS");
-    sql_close(db);
-    println("database: ok");
+    println("A task to add? [learn IRIS]")
+    val typed = read_line().trim()
+    val title = if typed.is_empty() { "learn IRIS" } else { typed }
+
+    val db = sql_open(":memory:")
+    assert(db != 0)
+    assert(sql_exec(db, "CREATE TABLE tasks (title TEXT, done INTEGER)") >= 0)
+    assert(sql_exec_params(db, "INSERT INTO tasks VALUES (?, ?)", list(title.clone(), "0")) >= 0)
+    assert(sql_exec_params(db, "INSERT INTO tasks VALUES (?, ?)", list("ship docs", "1")) >= 0)
+
+    val open = sql_query_params(db, "SELECT title FROM tasks WHERE done = ?", list("0"))
+    val all = sql_query(db, "SELECT title FROM tasks")
+    sql_close(db)
+    val stored = list_get(list_get(open, 0), 0)
+    println(f"open task: {stored}")
+
+    assert(list_len(open) == 1)
+    assert(stored == title)
+    assert(list_len(all) == 2)
+    println("database: ok")
     return 0
 }

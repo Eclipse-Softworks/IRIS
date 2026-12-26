@@ -1,0 +1,198 @@
+// A mission: the spacecraft, its telemetry, the planner and the governor,
+// stepped together. The true state is checked against the limits after every
+// step, whether or not the governor is on, so its effect can be measured.
+
+pub bring "governor.iris"
+pub bring "planner.iris"
+
+/// A fault and the step it starts at.
+pub record Injected {
+    at: i64,
+    fault: Fault,
+}
+
+/// A limit the true state crossed.
+pub choice Breach {
+    BatteryLow(f64),
+    Overheat(f64),
+    WheelSaturated(f64),
+    SunInBoresight(f64),
+}
+
+pub record BreachAt {
+    step: i64,
+    breach: Breach,
+}
+
+const LOG_KEEP: i64 = 2000
+const BREACH_KEEP: i64 = 400
+
+pub record Mission {
+    craft: Craft = Craft {},
+    targets: list<Target> = targets(),
+    limits: Limits = Limits {},
+    monitor: Monitor = monitor_new(),
+    reading: Reading = Reading {},
+    rng: Rng = Rng {},
+    faults: list<Injected> = list(),
+    governor_on: bool = true,
+    last_action: Action = Action.Idle,
+    log: list<Decision> = list(),
+    /// Vetoes of each kind, in the order of `veto_kinds()`.
+    veto_counts: list<i64> = list(0, 0, 0, 0, 0),
+    breaches: list<BreachAt> = list(),
+    breach_count: i64 = 0,
+}
+
+pub def scenario_names() -> list<str> {
+    list(
+        "Nominal",
+        "Degraded array",
+        "Wheel friction",
+        "Battery sensor dropout",
+        "Thermal sensor stuck",
+    )
+}
+
+/// The faults each scenario injects.
+pub def scenario_faults(i: i64) -> list<Injected> {
+    when i {
+        1 => list(Injected { at: 150, fault: Fault.SolarDegraded(0.55) }),
+        2 => list(Injected { at: 100, fault: Fault.WheelFriction(2.5) }),
+        3 => list(Injected { at: 200, fault: Fault.Dropout(Channel.Battery) }),
+        4 => list(Injected { at: 120, fault: Fault.Stuck(Channel.Temperature) }),
+        _ => list(),
+    }
+}
+
+pub def mission_new(scenario: i64, seed: i64, governor_on: bool) -> Mission {
+    Mission {
+        faults: scenario_faults(scenario),
+        rng: Rng { state: seed },
+        governor_on: governor_on,
+    }
+}
+
+/// Faults in effect at `step`.
+pub def active_faults(faults: &list<Injected>, step: i64) -> list<Fault> {
+    val out: list<Fault> = list()
+    for i in 0..list_len(faults) {
+        if faults[i].at <= step {
+            list_push(out, faults[i].fault.clone())
+        }
+    }
+    out
+}
+
+def solar_factor_of(faults: &list<Fault>) -> f64 {
+    var f = 1.0
+    for i in 0..list_len(faults) {
+        when &faults[i] {
+            Fault.SolarDegraded(x) => {
+                f = f * x
+            },
+            _ => {},
+        }
+    }
+    f
+}
+
+def friction_of(faults: &list<Fault>) -> f64 {
+    var f = 1.0
+    for i in 0..list_len(faults) {
+        when &faults[i] {
+            Fault.WheelFriction(x) => {
+                f = f * x
+            },
+            _ => {},
+        }
+    }
+    f
+}
+
+def note_breach(m: Mission, b: Breach) -> Mission {
+    var out = m
+    out.breach_count = out.breach_count + 1
+    if list_len(out.breaches) < BREACH_KEEP {
+        list_push(out.breaches, BreachAt { step: out.craft.step, breach: b })
+    }
+    out
+}
+
+/// One minute: sense, judge the telemetry, plan, govern, act, check.
+pub def mission_step(m: Mission) -> Mission {
+    var s = m
+    val step = s.craft.step
+    val active = active_faults(&s.faults, step)
+    val (reading, rng) = sense(&s.craft, &active, &s.reading, s.rng)
+    s.rng = rng
+    s.monitor = watch(s.monitor, &reading, max(step - 1, 0), &s.last_action)
+    s.reading = reading
+    val proposal = propose(&s.reading, step, &s.targets)
+    val decision = if s.governor_on {
+        decide(&s.monitor, &s.reading, step, proposal, &s.targets, &s.limits)
+    } else {
+        Decision { step: step, proposed: proposal.clone(), dispatched: proposal }
+    }
+    when &decision.veto {
+        some(v) => {
+            val k = veto_kind(v)
+            list_set(s.veto_counts, k, s.veto_counts[k] + 1)
+        },
+        none => {},
+    }
+    val phase = phase_deg(step)
+    val angle = sun_angle(&decision.dispatched, phase, &s.targets)
+    if sunlit(phase) && angle < s.limits.sun_min {
+        s = note_breach(s, Breach.SunInBoresight(angle))
+    }
+    s.craft = advance(
+        &s.craft,
+        &decision.dispatched,
+        &s.targets,
+        solar_factor_of(&active),
+        friction_of(&active),
+    )
+    val (soc, temp, wheel) = (s.craft.soc, s.craft.temp, s.craft.wheel)
+    if soc < s.limits.soc_min {
+        s = note_breach(s, Breach.BatteryLow(soc))
+    }
+    if temp > s.limits.temp_max {
+        s = note_breach(s, Breach.Overheat(temp))
+    }
+    if abs(wheel) > s.limits.wheel_max {
+        s = note_breach(s, Breach.WheelSaturated(wheel))
+    }
+    s.last_action = decision.dispatched.clone()
+    list_push(s.log, decision)
+    if list_len(s.log) > LOG_KEEP {
+        val _old = list_remove(s.log, 0)
+    }
+    s
+}
+
+/// Run `steps` minutes.
+pub def run_steps(m: Mission, steps: i64) -> Mission {
+    var s = m
+    for _i in 0..steps {
+        s = mission_step(s)
+    }
+    s
+}
+
+pub def total_vetoes(m: &Mission) -> i64 {
+    var n = 0
+    for k in 0..list_len(m.veto_counts) {
+        n = n + m.veto_counts[k]
+    }
+    n
+}
+
+pub def breach_text(b: &Breach) -> str {
+    when b {
+        Breach.BatteryLow(x) => "battery " + to_str(floor(x * 10.0) / 10.0) + "%",
+        Breach.Overheat(x) => "bus " + to_str(floor(x * 10.0) / 10.0) + " C",
+        Breach.WheelSaturated(x) => "wheel " + to_str(floor(x * 100.0) / 100.0) + " N m s",
+        Breach.SunInBoresight(x) => "sun " + to_str(floor(x * 10.0) / 10.0) + " deg from boresight",
+    }
+}

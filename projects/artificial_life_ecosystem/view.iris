@@ -1,0 +1,832 @@
+// The ecosystem console: application state, the std.ui_studio view, the
+// meadow canvas, and event handling. `main.iris` runs the frame loop.
+
+pub bring std.ui_studio
+pub bring "world.iris"
+
+/// Ticks in one run; the charts keep all of them.
+pub const RUN_TICKS: i64 = 3000
+
+/// The pages of the main panel.
+pub choice Page { Meadow, Populations, Genes }
+
+pub def scenario_names() -> list<str> {
+    list("Hunters and grazers", "Grazers alone", "Lean meadow", "Fast mutation")
+}
+
+/// The settings each scenario starts from; the seed is the app's.
+pub def scenario_settings(i: i64, seed: i64) -> Settings {
+    when i {
+        1 => Settings { hunters: false, seed: seed },
+        2 => Settings { regrowth: 0.01, seed: seed },
+        3 => Settings { mutation: 0.15, seed: seed },
+        _ => Settings { seed: seed },
+    }
+}
+
+/// Everything the window shows and the user has chosen.
+pub record App {
+    scenario: i64 = 0,
+    seed: i64 = 1,
+    /// Whether hunters are released; a change starts a new world.
+    hunters: bool = true,
+    world: World,
+    running: bool = false,
+    /// Ticks simulated per frame while running.
+    speed: i64 = 4,
+    page: Page = Page.Meadow,
+    light: bool = false,
+    about: bool = false,
+    table_view: UiViewport = UiViewport { rows: 12 },
+    toast: str = "",
+}
+
+pub def settings_of(app: &App) -> Settings {
+    var s = scenario_settings(app.scenario, app.seed)
+    s.hunters = s.hunters && app.hunters
+    s
+}
+
+/// The console as it opens: hunters and grazers, seed 1, tick 0.
+pub def app_new() -> App {
+    App { world: world_new(Settings {}) }
+}
+
+/// A new world with the app's scenario, seed and hunter switch.
+pub def reset(app: App) -> App {
+    var a = app
+    a.world = world_new(settings_of(&a))
+    a.running = false
+    a.table_view = UiViewport { rows: 12 }
+    a
+}
+
+/// Simulate `n` ticks, stopping at the end of the run.
+pub def step_ticks(app: App, n: i64) -> App {
+    var a = app
+    val before = a.world.tick
+    for _i in 0..n {
+        if a.world.tick >= RUN_TICKS {
+            break
+        }
+        a.world = world_step(a.world)
+    }
+    if a.world.tick >= RUN_TICKS {
+        a.running = false
+        if before < RUN_TICKS {
+            a.toast = run_summary(&a.world)
+        }
+    }
+    a
+}
+
+/// One frame: while running, simulate `speed` ticks.
+pub def app_tick(app: App) -> App {
+    if !app.running {
+        return app
+    }
+    val n = app.speed
+    step_ticks(app, n)
+}
+
+/// "3000 ticks: 105 grazers, 24 hunters; 4,512 births".
+pub def run_summary(w: &World) -> str {
+    val (g, h) = counts(w)
+    to_str(w.tick)
+        + " ticks: "
+        + to_str(g)
+        + " grazers, "
+        + to_str(h)
+        + " hunters, "
+        + to_str(w.births)
+        + " births"
+}
+
+def page_index(p: &Page) -> i64 {
+    when p {
+        Page.Meadow => 0,
+        Page.Populations => 1,
+        Page.Genes => 2,
+    }
+}
+
+def page_of(i: i64) -> Page {
+    when i {
+        1 => Page.Populations,
+        2 => Page.Genes,
+        _ => Page.Meadow,
+    }
+}
+
+// ------------------------------------------------------------------ view --
+
+def tool(t: UiTree, key: &str, label: &str, icon: UiIcon, tone: UiTone) -> i64 effect alloc {
+    ui_action_button(
+        &mut t,
+        key,
+        UiButtonSpec {
+            label: label.clone(),
+            action: key.clone(),
+            size: UiButtonSize.Compact,
+            icon: icon,
+            content: UiButtonContent.Leading,
+            variant: UiButtonVariant.Soft,
+            tone: tone,
+        },
+    )
+}
+
+def header(t: UiTree, app: &App) -> i64 effect alloc {
+    val w = &app.world
+    val (g, h) = counts(w)
+    val gone = g == 0 && h == 0
+    ui_row(
+        &mut t,
+        "header",
+        UiStyle { gap: 10.0, padding: 4.0 },
+        list(
+            ui_icon(&mut t, "brand", UiIcon.Globe, 26.0, UiTone.Success),
+            ui_label(
+                &mut t,
+                "title",
+                "Meadow Ecosystem",
+                UiStyle { font_size: 21.0, bold: true, fg: t.theme.fg },
+            ),
+            ui_badge(&mut t, "tick_badge", "Tick " + to_str(w.tick), UiTone.Primary),
+            ui_badge(
+                &mut t,
+                "grazer_badge",
+                to_str(g) + " grazers",
+                if g > 0 { UiTone.Success } else { UiTone.Danger },
+            ),
+            ui_badge(
+                &mut t,
+                "hunter_badge",
+                to_str(h) + " hunters",
+                if h > 0 { UiTone.Warning } else { UiTone.Neutral },
+            ),
+            ui_badge(
+                &mut t,
+                "state_badge",
+                if gone {
+                    "Collapsed"
+                } else if w.settings.hunters && h == 0 {
+                    "Hunters gone"
+                } else {
+                    "Living"
+                },
+                if gone { UiTone.Danger } else { UiTone.Accent },
+            ),
+            ui_spacer(&mut t, 1.0, 8.0, 0.0),
+            tool(
+                &mut t,
+                "theme",
+                if app.light { "Midnight" } else { "Daylight" },
+                if app.light { UiIcon.Moon } else { UiIcon.Sun },
+                UiTone.Neutral,
+            ),
+            tool(&mut t, "about", "About", UiIcon.Info, UiTone.Neutral),
+        ),
+    )
+}
+
+def toolbar(t: UiTree, app: &App) -> i64 effect alloc {
+    val muted = UiStyle { fg: t.theme.fg_muted, font_size: 12.0 }
+    ui_toolbar(
+        &mut t,
+        "tools",
+        list(
+            tool(
+                &mut t,
+                "run",
+                if app.running { "Pause" } else { "Run" },
+                if app.running { UiIcon.Pause } else { UiIcon.Play },
+                UiTone.Success,
+            ),
+            tool(&mut t, "step", "1 tick", UiIcon.SkipForward, UiTone.Primary),
+            tool(&mut t, "hundred", "100 ticks", UiIcon.Clock, UiTone.Primary),
+            tool(&mut t, "reset", "Reset", UiIcon.RotateCcw, UiTone.Neutral),
+            ui_spacer(&mut t, 1.0, 8.0, 0.0),
+            ui_toggle(&mut t, "hunters", "Hunters", app.hunters, UiTone.Warning),
+            ui_label(&mut t, "seed_lbl", "Seed", muted),
+            ui_stepper(&mut t, "seed", to_f64(app.seed), 1.0, 99.0, 1.0, "seed"),
+            ui_label(&mut t, "speed_lbl", "Ticks per frame", muted),
+            ui_stepper(&mut t, "speed", to_f64(app.speed), 1.0, 20.0, 1.0, "speed"),
+        ),
+    )
+}
+
+def sidebar(t: UiTree, app: &App) -> i64 effect alloc {
+    val w = &app.world
+    val muted = UiStyle { fg: t.theme.fg_muted, font_size: 12.0 }
+    val items: list<i64> = list()
+    list_push(items, ui_label(&mut t, "scen_cap", "Scenarios", muted))
+    val names = scenario_names()
+    val icons = list(UiIcon.Eye, UiIcon.Sun, UiIcon.Cloud, UiIcon.Layers)
+    for i in 0..list_len(names) {
+        list_push(
+            items,
+            ui_nav_item(
+                &mut t,
+                "scenario_" + to_str(i),
+                icons[i],
+                names[i],
+                i == app.scenario,
+                "",
+                "scenario." + to_str(i),
+            ),
+        )
+    }
+    val (g, h) = counts(w)
+    val gm = mean_genome(w, false)
+    val hm = mean_genome(w, true)
+    list_push(items, ui_divider(&mut t, "Living now"))
+    list_push(
+        items,
+        ui_label(
+            &mut t,
+            "now_grazers",
+            to_str(g)
+                + " grazers: speed "
+                + fixed(gm.speed, 2)
+                + ", sense "
+                + fixed(gm.sense, 1)
+                + " m",
+            muted,
+        ),
+    )
+    list_push(
+        items,
+        ui_label(
+            &mut t,
+            "now_hunters",
+            to_str(h)
+                + " hunters: speed "
+                + fixed(hm.speed, 2)
+                + ", sense "
+                + fixed(hm.sense, 1)
+                + " m",
+            muted,
+        ),
+    )
+    list_push(
+        items,
+        ui_label(
+            &mut t,
+            "now_grass",
+            "Grass " + fixed(total_grass(w), 1) + " of " + to_str(COLS * ROWS),
+            muted,
+        ),
+    )
+    list_push(items, ui_divider(&mut t, "Since tick 0"))
+    list_push(
+        items,
+        ui_label(
+            &mut t,
+            "grazer_deaths",
+            "Grazers: "
+                + to_str(w.grazer_deaths[0])
+                + " starved, "
+                + to_str(w.grazer_deaths[1])
+                + " eaten, "
+                + to_str(w.grazer_deaths[2])
+                + " old",
+            muted,
+        ),
+    )
+    list_push(
+        items,
+        ui_label(
+            &mut t,
+            "hunter_deaths",
+            "Hunters: "
+                + to_str(w.hunter_deaths[0])
+                + " starved, "
+                + to_str(w.hunter_deaths[2])
+                + " old",
+            muted,
+        ),
+    )
+    list_push(
+        items,
+        ui_label(
+            &mut t,
+            "births",
+            to_str(w.births) + " births, " + to_str(w.refused) + " split attempts refused",
+            muted,
+        ),
+    )
+    list_push(items, ui_label(&mut t, "misses", to_str(w.misses) + " lunges missed", muted))
+    list_push(items, ui_divider(&mut t, "This world"))
+    val s = &w.settings
+    list_push(
+        items,
+        ui_label(
+            &mut t,
+            "settings",
+            "Seed "
+                + to_str(s.seed)
+                + ", regrowth "
+                + fixed(s.regrowth, 2)
+                + ", mutation "
+                + fixed(s.mutation, 2),
+            muted,
+        ),
+    )
+    ui_card(
+        &mut t,
+        "sidebar",
+        UiStyle { padding: 12.0, gap: 8.0, scrollable: true, overflow_clip: true },
+        items,
+    )
+}
+
+def stat_row(t: UiTree, app: &App) -> i64 effect alloc {
+    val w = &app.world
+    val (g, h) = counts(w)
+    val gm = mean_genome(w, false)
+    val hm = mean_genome(w, true)
+    ui_grid(
+        &mut t,
+        "stats",
+        4,
+        10.0,
+        list(
+            ui_stat_card(
+                &mut t,
+                "s_grazers",
+                StatSpec {
+                    title: "Grazers",
+                    value: to_str(g),
+                    delta: "sense " + fixed(gm.sense, 2) + " m",
+                    positive: g > 0,
+                    icon: UiIcon.Eye,
+                    tone: UiTone.Success,
+                },
+            ),
+            ui_stat_card(
+                &mut t,
+                "s_hunters",
+                StatSpec {
+                    title: "Hunters",
+                    value: to_str(h),
+                    delta: "speed " + fixed(hm.speed, 2) + " m/tick",
+                    positive: h > 0,
+                    icon: UiIcon.Bolt,
+                    tone: UiTone.Warning,
+                },
+            ),
+            ui_stat_card(
+                &mut t,
+                "s_grass",
+                StatSpec {
+                    title: "Grass",
+                    value: fixed(total_grass(w), 1),
+                    delta: "of " + to_str(COLS * ROWS) + " patches",
+                    positive: total_grass(w) > 7.0,
+                    icon: UiIcon.Sun,
+                    tone: UiTone.Primary,
+                },
+            ),
+            ui_stat_card(
+                &mut t,
+                "s_births",
+                StatSpec {
+                    title: "Births",
+                    value: to_str(w.births),
+                    delta: to_str(w.refused) + " split attempts refused",
+                    positive: true,
+                    icon: UiIcon.Activity,
+                    tone: UiTone.Accent,
+                },
+            ),
+        ),
+    )
+}
+
+def meadow_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val w = &app.world
+    val canvas = ui_card(
+        &mut t,
+        "meadow",
+        UiStyle {
+            min_h: 320.0,
+            flex: 1.0,
+            radius: 12.0,
+            border_width: 1.0,
+            border: t.theme.border,
+        },
+        list(),
+    )
+    ui_col(
+        &mut t,
+        "page_meadow",
+        UiStyle { gap: 10.0, flex: 1.0 },
+        list(
+            stat_row(&mut t, app),
+            canvas,
+            ui_progress_bar(
+                &mut t,
+                "progress",
+                "Tick " + to_str(w.tick) + " of " + to_str(RUN_TICKS),
+                to_f64(min(w.tick, RUN_TICKS)),
+                to_f64(RUN_TICKS),
+                if app.running { UiTone.Accent } else { UiTone.Primary },
+            ),
+        ),
+    )
+}
+
+def series(
+    t: UiTree,
+    key: &str,
+    label: &str,
+    ys: &list<f64>,
+    xs: &list<f64>,
+    tone: UiTone,
+) -> i64 effect alloc {
+    ui_line_chart(
+        &mut t,
+        key,
+        ChartSeries {
+            label: label.clone(),
+            xs: xs.clone(),
+            ys: ys.clone(),
+            tone: tone,
+            fill: false,
+        },
+        UiStyle { min_h: 150.0, flex: 1.0 },
+    )
+}
+
+def populations_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val c = &app.world.census
+    ui_grid(
+        &mut t,
+        "page_populations",
+        2,
+        10.0,
+        list(
+            series(&mut t, "pop_grazers", "Grazers", &c.grazers, &c.ticks, UiTone.Success),
+            series(&mut t, "pop_hunters", "Hunters", &c.hunters, &c.ticks, UiTone.Warning),
+            series(
+                &mut t,
+                "pop_grass",
+                "Grass, total of 70 patches",
+                &c.grass,
+                &c.ticks,
+                UiTone.Primary,
+            ),
+            series(
+                &mut t,
+                "trait_hunter_speed",
+                "Hunters' mean top speed, m per tick",
+                &c.hunter_speed,
+                &c.ticks,
+                UiTone.Danger,
+            ),
+            series(
+                &mut t,
+                "trait_grazer_sense",
+                "Grazers' mean sensing range, m",
+                &c.grazer_sense,
+                &c.ticks,
+                UiTone.Accent,
+            ),
+            series(
+                &mut t,
+                "trait_grazer_speed",
+                "Grazers' mean top speed, m per tick",
+                &c.grazer_speed,
+                &c.ticks,
+                UiTone.Secondary,
+            ),
+        ),
+    )
+}
+
+/// How many living members of a species fall in each of `bins` equal bins
+/// of a gene between `lo` and `hi`.
+def histogram(w: &World, hunter: bool, sense: bool, lo: f64, hi: f64, bins: i64) -> list<f64> {
+    val out: list<f64> = list()
+    for _b in 0..bins {
+        list_push(out, 0.0)
+    }
+    for c in w.creatures {
+        if is_hunter(&c) == hunter {
+            val v = if sense { c.genome.sense } else { c.genome.speed }
+            val b = max(0, min(bins - 1, floor((v - lo) / (hi - lo) * to_f64(bins)) to i64))
+            list_set(out, b, out[b] + 1.0)
+        }
+    }
+    out
+}
+
+def bin_labels(lo: f64, hi: f64, bins: i64, places: i64) -> list<str> {
+    val out: list<str> = list()
+    for b in 0..bins {
+        list_push(out, fixed(lo + (hi - lo) * to_f64(b) / to_f64(bins), places))
+    }
+    out
+}
+
+/// The living creatures, oldest first.
+def by_age(w: &World) -> list<i64> {
+    val order: list<i64> = list()
+    for i in 0..list_len(w.creatures) {
+        list_push(order, i)
+    }
+    // Insertion sort: a few hundred creatures at most.
+    for i in 1..list_len(order) {
+        var j = i
+        while j > 0 && w.creatures[order[j - 1]].age < w.creatures[order[j]].age {
+            val keep = order[j]
+            list_set(order, j, order[j - 1])
+            list_set(order, j - 1, keep)
+            j = j - 1
+        }
+    }
+    order
+}
+
+def genes_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val no_actions: list<i64> = list()
+    val w = &app.world
+    val sense = ui_bar_chart(
+        &mut t,
+        "sense_hist",
+        BarChartSpec {
+            title: "Grazers by sensing range, m",
+            labels: bin_labels(SENSE_MIN, SENSE_MAX, 8, 0),
+            values: histogram(w, false, true, SENSE_MIN, SENSE_MAX, 8),
+            tone: UiTone.Accent,
+        },
+    )
+    val speed = ui_bar_chart(
+        &mut t,
+        "speed_hist",
+        BarChartSpec {
+            title: "Hunters by top speed, m per tick",
+            labels: bin_labels(0.5, 2.0, 6, 2),
+            values: histogram(w, true, false, 0.5, 2.0, 6),
+            tone: UiTone.Danger,
+        },
+    )
+    val deaths: list<f64> = list()
+    for k in 0..3 {
+        list_push(deaths, to_f64(w.grazer_deaths[k]))
+    }
+    val death_chart = ui_bar_chart(
+        &mut t,
+        "death_chart",
+        BarChartSpec {
+            title: "Grazer deaths, by cause",
+            labels: death_kinds(),
+            values: deaths,
+            tone: UiTone.Warning,
+        },
+    )
+    val n = list_len(w.creatures)
+    val view = ui_viewport(app.table_view, n)
+    val order = by_age(w)
+    val rows: list<list<str>> = list()
+    for i in view.first..min(n, view.first + view.rows) {
+        val c = &w.creatures[order[i]]
+        list_push(
+            rows,
+            list(
+                to_str(c.id),
+                if is_hunter(c) { "Hunter" } else { "Grazer" },
+                to_str(c.age),
+                to_str(c.generation),
+                fixed(c.energy, 1),
+                fixed(c.genome.speed, 2),
+                fixed(c.genome.sense, 1),
+            ),
+        )
+    }
+    val first = view.first
+    val table = if n == 0 {
+        ui_banner(&mut t, "no_creatures", "Nothing is alive.", UiTone.Danger, &no_actions)
+    } else {
+        ui_data_grid(
+            &mut t,
+            "creatures",
+            &UiGridModel {
+                columns: list("Id", "Species", "Age", "Generation", "Energy", "Speed", "Sense"),
+                total: n,
+                view: view,
+            },
+            |i: i64| rows[i - first].clone(),
+        )
+    }
+    val charts = ui_grid(&mut t, "gene_charts", 3, 10.0, list(sense, speed, death_chart))
+    ui_col(
+        &mut t,
+        "page_genes",
+        UiStyle { gap: 10.0, flex: 1.0, scrollable: true, overflow_clip: true },
+        list(
+            charts,
+            ui_label(
+                &mut t,
+                "table_cap",
+                "Living creatures, oldest first",
+                UiStyle { font_size: 13.0, bold: true, fg: t.theme.fg },
+            ),
+            table,
+        ),
+    )
+}
+
+/// The whole window.
+pub def app_view(t: UiTree, app: &App) -> i64 effect alloc {
+    val page = when &app.page {
+        Page.Meadow => meadow_page(&mut t, app),
+        Page.Populations => populations_page(&mut t, app),
+        Page.Genes => genes_page(&mut t, app),
+    }
+    val tabs = ui_tabs(
+        &mut t,
+        "pages",
+        list("Meadow", "Populations", "Genes"),
+        page_index(&app.page),
+        UiTone.Accent,
+        "pages",
+    )
+    val main = ui_col(&mut t, "main", UiStyle { gap: 10.0, flex: 1.0 }, list(tabs, page))
+    val body = ui_split_pane(&mut t, "split", 0.25, sidebar(&mut t, app), main)
+    val about = ui_modal(
+        &mut t,
+        "about_modal",
+        "About the meadow",
+        app.about,
+        "about.close",
+        list(
+            ui_label(
+                &mut t,
+                "about_1",
+                "Grazers eat grass; hunters eat grazers. Each creature inherits its",
+                UiStyle {},
+            ),
+            ui_label(
+                &mut t,
+                "about_2",
+                "parent's top speed and sensing range, slightly changed. Fast or",
+                UiStyle {},
+            ),
+            ui_label(
+                &mut t,
+                "about_3",
+                "far-sighted creatures pay more energy to live, so a gene spreads",
+                UiStyle {},
+            ),
+            ui_label(
+                &mut t,
+                "about_4",
+                "only where the world rewards it more than it costs.",
+                UiStyle {},
+            ),
+            tool(&mut t, "about.close", "Close", UiIcon.Check, UiTone.Accent),
+        ),
+    )
+    ui_col(
+        &mut t,
+        "root",
+        UiStyle { padding: 14.0, gap: 10.0, flex: 1.0 },
+        list(header(&mut t, app), toolbar(&mut t, app), body, about),
+    )
+}
+
+// ---------------------------------------------------------------- canvas --
+
+def mix(a: i64, b: i64, f: f64) -> i64 {
+    a + floor((to_f64(b - a)) * f + 0.5) to i64
+}
+
+/// The meadow from above: each patch shaded by its grass, grazers as small
+/// discs, hunters as larger discs pointing where they head. A resting hunter
+/// is drawn hollow.
+pub def paint_meadow(buf: DrawBuffer, r: UiRect, app: &App) -> DrawBuffer effect ffi, alloc {
+    if r.w < 160.0 || r.h < 120.0 || app.about {
+        return buf
+    }
+    val on_meadow = when &app.page {
+        Page.Meadow => true,
+        _ => false,
+    }
+    if !on_meadow {
+        return buf
+    }
+    val w = &app.world
+    val scale = min((r.w - 24.0) / WIDTH, (r.h - 24.0) / HEIGHT)
+    val ox = r.x + (r.w - WIDTH * scale) / 2.0
+    val oy = r.y + (r.h - HEIGHT * scale) / 2.0
+    var b = draw_cmd_push_clip(buf, r)
+    val (bare, lush) = if app.light {
+        (rgba(214, 196, 160, 255), rgba(96, 170, 86, 255))
+    } else {
+        (rgba(66, 52, 40, 255), rgba(34, 120, 62, 255))
+    }
+    for k in 0..COLS * ROWS {
+        val f = w.grass[k]
+        val px = ox + to_f64(k % COLS) * CELL * scale
+        val py = oy + to_f64(k / COLS) * CELL * scale
+        b = draw_cmd_round_rect(
+            b,
+            UiRect { x: px + 1.0, y: py + 1.0, w: CELL * scale - 2.0, h: CELL * scale - 2.0 },
+            3.0,
+            UiStyle {
+                bg: rgba(
+                    mix(bare.r, lush.r, f),
+                    mix(bare.g, lush.g, f),
+                    mix(bare.b, lush.b, f),
+                    255,
+                ),
+            },
+        )
+    }
+    val grazer_color = if app.light { rgba(30, 64, 175, 255) } else { rgba(224, 242, 254, 255) }
+    val hunter_color = rgba(239, 68, 68, 255)
+    for c in w.creatures {
+        val cx = ox + c.x * scale
+        val cy = oy + c.y * scale
+        if is_hunter(&c) {
+            val tip_x = cx + 9.0 * cos(c.heading)
+            val tip_y = cy + 9.0 * sin(c.heading)
+            b = draw_cmd_line(
+                b,
+                UiRect { x: cx, y: cy, w: tip_x, h: tip_y },
+                hunter_color,
+                2.0,
+                false,
+            )
+            val style = if c.resting > 0 {
+                UiStyle { border: hunter_color, border_width: 2.0 }
+            } else {
+                UiStyle { bg: hunter_color, border: rgba(0, 0, 0, 120), border_width: 1.0 }
+            }
+            b = draw_cmd_circle(b, cx, cy, 5.0, style)
+        } else {
+            b = draw_cmd_circle(b, cx, cy, 2.6, UiStyle { bg: grazer_color })
+        }
+    }
+    draw_cmd_pop_clip(b)
+}
+
+// ---------------------------------------------------------------- events --
+
+/// Apply what the last event did to the application state.
+pub def app_update(app: App, st: &UiState) -> App {
+    var a = app
+    val act = st.dispatched_action.clone()
+    if act == "run" {
+        if a.world.tick >= RUN_TICKS {
+            a = reset(a)
+        }
+        a.running = !a.running
+        a.toast = ""
+    } else if act == "step" {
+        a.running = false
+        a = step_ticks(a, 1)
+    } else if act == "hundred" {
+        a.running = false
+        a = step_ticks(a, 100)
+    } else if act == "reset" {
+        a = reset(a)
+        a.toast = ""
+    } else if act == "theme" {
+        a.light = !a.light
+    } else if act == "about" {
+        a.about = true
+    } else if act == "about.close" {
+        a.about = false
+    }
+    val scenario = ui_action_index(act, "scenario.")
+    if scenario >= 0 && scenario < list_len(scenario_names()) && scenario != a.scenario {
+        a.scenario = scenario
+        a = reset(a)
+        a.toast = ""
+    }
+    // Releasing or removing hunters starts a new world.
+    if st.has_toggle_change && st.last_toggle_key == "hunters" {
+        a.hunters = st.last_toggle_val
+        a = reset(a)
+        a.toast = ""
+    }
+    if ui_state_tab_changed(st, "pages") && st.extras.last_tab_idx >= 0 {
+        a.page = page_of(st.extras.last_tab_idx)
+    }
+    if st.has_slider_change && st.last_slider_key == "speed" {
+        a.speed = max(1, min(20, floor(st.last_slider_val + 0.5) to i64))
+    }
+    if st.has_slider_change && st.last_slider_key == "seed" {
+        val seed = max(1, min(99, floor(st.last_slider_val + 0.5) to i64))
+        if seed != a.seed {
+            a.seed = seed
+            a = reset(a)
+            a.toast = ""
+        }
+    }
+    a.table_view = ui_view_action("creatures", a.table_view, list_len(a.world.creatures), act)
+    a
+}

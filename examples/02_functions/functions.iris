@@ -1,20 +1,47 @@
-/// Named arguments can be reordered; an extension method uses its first argument.
-def difference(left : i64, right : i64) -> i64 {
+// Functions: named arguments, extension methods and recursion.
+//   iris run examples/02_functions/functions.iris
+
+def ask_i64(question: str, fallback: i64, lo: i64, hi: i64) -> i64 {
+    println(f"{question} [{fallback}]")
+    val answer = parse_i64(read_line().trim()).unwrap_or(fallback)
+    return if answer >= lo && answer <= hi { answer } else { fallback }
+}
+
+def difference(left: i64, right: i64) -> i64 {
     return left - right
 }
-def doubled(value : i64) -> i64 {
+
+// A function whose first parameter is an i64 can be called as a method on one.
+def doubled(value: i64) -> i64 {
     return value * 2
 }
-def factorial(n : i64) -> i64 {
+
+def factorial(n: i64) -> i64 {
     if n <= 1 {
         return 1
-    };
+    }
     return n * factorial(n - 1)
 }
+
+def factorial_by_loop(n: i64) -> i64 {
+    var product = 1
+    for k in 2..n + 1 {
+        product = product * k
+    }
+    return product
+}
+
 def main() -> i64 {
-    assert(difference(right = 3, left = 10) == 7);
-    assert(21.doubled() == 42);
-    assert(factorial(6) == 720);
-    println("functions: ok");
+    // 20! is the largest factorial that fits in an i64.
+    val n = ask_i64("Factorial of (0 to 20)?", 6, 0, 20)
+    val result = factorial(n)
+    val twice = n.doubled()
+    println(f"{n}! = {result}; doubled, {n} is {twice}")
+
+    assert(result == factorial_by_loop(n))
+    assert(twice == n + n)
+    // Named arguments can come in any order.
+    assert(difference(right = n, left = twice) == n)
+    println("functions: ok")
     return 0
 }

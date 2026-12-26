@@ -1,0 +1,17 @@
+{
+  "schema": "iris-evolution-program/2",
+  "program_id": "iris_day_trader_strategy",
+  "entrypoints": [
+    {
+      "gateway": "decide_trade",
+      "symbol": "decide_trade",
+      "abi": "json_v1",
+      "concurrency": "exclusive"
+    }
+  ],
+  "state": {
+    "schema": "trader_state/1",
+    "snapshot_symbol": "snapshot",
+    "import_symbol": "restore"
+  }
+}

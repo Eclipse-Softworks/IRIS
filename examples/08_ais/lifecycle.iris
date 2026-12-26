@@ -1,17 +1,33 @@
-bring std.ml bring std.ais
+// Running a model in production: track request health, register versions,
+// and let an agent degrade itself after repeated bad outcomes.
+//   iris run examples/08_ais/lifecycle.iris
+bring std.ml
+bring std.ais
+
 def main() -> i64 {
-    var health = model_health_new();
-    health = model_health_observe(health, true, 12, "", 3);
-    health = model_health_observe(health, false, 20, "timeout", 3);
-    assert(health.requests == 2);
-    assert(model_health_error_rate(health) == 0.5);
-    var registry = model_registry_new();
-    registry = model_registry_add(registry, "classifier", "1.0.0", "iris", "local-weights");
-    assert(model_registry_find(registry, "classifier", "1.0.0") == 0);
-    var agent = agent_runtime_new(2);
-    agent = agent_record_outcome(agent, 1.0, - 1.0, false);
-    agent = agent_record_outcome(agent, 1.0, - 1.0, false);
-    assert(agent.state == "degraded");
-    println("lifecycle: ok");
+    println("Of 10 requests, how many fail (0 to 10)? [5]")
+    val typed = parse_i64(read_line().trim()).unwrap_or(5)
+    val failures = if typed >= 0 && typed <= 10 { typed } else { 5 }
+
+    var health = model_health_new()
+    for request in 0..10 {
+        val failed = request < failures
+        val reason = if failed { "timeout" } else { "" }
+        health = model_health_observe(health, !failed, 12 + request, reason, 3)
+    }
+    val rate = model_health_error_rate(health)
+    println(f"error rate {rate} over 10 requests")
+    assert(health.requests == 10)
+    assert(rate == to_f64(failures) / 10.0)
+
+    var registry = model_registry_new()
+    registry = model_registry_add(registry, "classifier", "1.0.0", "iris", "local-weights")
+    assert(model_registry_find(registry, "classifier", "1.0.0") == 0)
+
+    var agent = agent_runtime_new(2)
+    agent = agent_record_outcome(agent, 1.0, -1.0, false)
+    agent = agent_record_outcome(agent, 1.0, -1.0, false)
+    assert(agent.state == "degraded")
+    println("lifecycle: ok")
     return 0
 }

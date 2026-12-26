@@ -62,7 +62,7 @@ pub choice TelemetryError {
 }
 
 /// Validated WGS-84 geographic coordinate with optional focal depth or altitude offset.
-pub record GeoCoord {
+pub copy record GeoCoord {
     lat_deg: f64,
     lon_deg: f64,
     depth_km: f64 = 0.0,
@@ -116,7 +116,7 @@ pub record SurfaceWeather {
 }
 
 /// Gutenberg-Richter empirical frequency-magnitude fit parameters trained by reverse-mode AD.
-pub record GutenbergRichterFit {
+pub copy record GutenbergRichterFit {
     a_value: f64,
     b_value: f64,
     r2_score: f64,
@@ -286,14 +286,14 @@ impl TelemetryPrintable for SurfaceWeather {
 }
 
 /// Shared banner builder from resolved code, severity index, and headline text.
-def assemble_banner(code: str, score_f: f64, desc: str) -> str effect io, alloc {
+def assemble_banner(code: &str, score_f: f64, desc: &str) -> str effect io, alloc {
     val score = format_fixed_1(score_f)
     return concat("[", concat(code, concat(" | idx=", concat(score, concat("] ", desc)))))
 }
 
 /// Format any `TelemetryPrintable` value through bounded generic dispatch.
 pub def format_feed_banner[T where T: TelemetryPrintable](item: T) -> str effect io, alloc {
-    return assemble_banner(item.feed_code(), item.severity_score(), item.headline())
+    return assemble_banner(item.clone().feed_code(), item.clone().severity_score(), item.headline())
 }
 
 /// Format a dynamic `dyn TelemetryPrintable` trait-object dispatch record.
@@ -435,7 +435,7 @@ pub def source_name(src: TelemetrySource) -> str {
 }
 
 /// Format any `TelemetryError` into a diagnostic string.
-pub def format_telemetry_error(e: TelemetryError) -> str effect io, alloc {
+pub def format_telemetry_error(e: &TelemetryError) -> str effect io, alloc {
     return when e {
         TelemetryError.Transport(msg) => concat("transport error: ", msg),
         TelemetryError.HttpCode(
@@ -523,7 +523,7 @@ def test_domain_traits_and_generics() -> i64 effect io, alloc, throw {
         gap_deg: 28.0,
         rms_sec: 0.41,
     }
-    val banner = format_feed_banner(eq)
+    val banner = format_feed_banner(eq.clone())
     assert(contains(banner, "USGS-EQ"))
     assert(contains(banner, "M5.50"))
     assert(contains(banner, "Near Tokyo, Japan"))

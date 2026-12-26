@@ -1,4 +1,5 @@
-bring "checkpoint.iris" bring "uno_control.iris"
+bring "checkpoint.iris"
+bring "uno_control.iris"
 
 // Round nonnegative model coefficients to scale 1000 with bounded integer search.
 def quantize(value: f64) -> i64 {

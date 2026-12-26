@@ -48,20 +48,20 @@ def main() -> i64 {
     // 4. End-to-end transaction routing + dynamic quarantine escalation
     val quarantine: list<str> = list();
 
-    val (v1, ip1, resp1) = handle_transaction("GET /health HTTP/1.1\r\nX-Forwarded-For: 10.0.0.5\r\n\r\n", quarantine, rules);
+    val (v1, ip1, resp1) = handle_transaction("GET /health HTTP/1.1\r\nX-Forwarded-For: 10.0.0.5\r\n\r\n", &mut quarantine, rules);
     assert(v1 == "BENIGN_SERVED");
     assert(ip1 == "10.0.0.5");
     assert(contains(resp1, "HTTP/1.1 200 OK"));
     assert(contains(resp1, "\"status\":\"HEALTHY\""));
     assert(list_len(quarantine) == 0);
 
-    val (v2, ip2, resp2) = handle_transaction("GET /search?q=ok HTTP/1.1\r\nX-Forwarded-For: 10.0.0.5\r\n\r\n", quarantine, rules);
+    val (v2, ip2, resp2) = handle_transaction("GET /search?q=ok HTTP/1.1\r\nX-Forwarded-For: 10.0.0.5\r\n\r\n", &mut quarantine, rules);
     assert(v2 == "BENIGN_SERVED");
     assert(ip2 == "10.0.0.5");
     assert(contains(resp2, "HTTP/1.1 200 OK"));
     assert(contains(resp2, "asset_report.json"));
 
-    val (v3, ip3, resp3) = handle_transaction("GET /../../secret HTTP/1.1\r\nX-Forwarded-For: 192.0.2.99\r\n\r\n", quarantine, rules);
+    val (v3, ip3, resp3) = handle_transaction("GET /../../secret HTTP/1.1\r\nX-Forwarded-For: 192.0.2.99\r\n\r\n", &mut quarantine, rules);
     assert(v3 == "ATTACK_BLOCKED:CWE-22");
     assert(ip3 == "192.0.2.99");
     assert(contains(resp3, "HTTP/1.1 403 Forbidden"));

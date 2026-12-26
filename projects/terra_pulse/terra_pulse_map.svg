@@ -2,7 +2,7 @@
   <rect x="0.00" y="0.00" width="1280.00" height="760.00" fill="#070d16" />
   <rect x="40.00" y="70.00" width="1200.00" height="490.00" fill="#0c1624" />
   <text x="40.00" y="36.00" fill="#e2e8f0" font-size="19" font-family="sans-serif">TERRA PULSE LIVE PLANETARY OBSERVATORY | ALERT: CRITICAL</text>
-  <text x="40.00" y="56.00" fill="#94a3b8" font-size="13" font-family="sans-serif">USGS M=5.50 peak (46 quakes) | NOAA Kp=1.00 | ISS alt=421.9 km</text>
+  <text x="40.00" y="56.00" fill="#94a3b8" font-size="13" font-family="sans-serif">USGS M=5.40 peak (51 quakes) | NOAA Kp=4.67 | ISS alt=431.7 km</text>
   <line x1="140.00" y1="70.00" x2="140.00" y2="560.00" stroke="#152232" stroke-width="1.00" />
   <line x1="240.00" y1="70.00" x2="240.00" y2="560.00" stroke="#152232" stroke-width="1.00" />
   <line x1="340.00" y1="70.00" x2="340.00" y2="560.00" stroke="#152232" stroke-width="1.00" />
@@ -97,92 +97,97 @@
   <line x1="993.33" y1="331.33" x2="1040.00" y2="336.78" stroke="#345474" stroke-width="1.40" />
   <line x1="1040.00" y1="336.78" x2="1090.00" y2="325.89" stroke="#345474" stroke-width="1.40" />
   <line x1="1090.00" y1="325.89" x2="1133.33" y2="339.50" stroke="#345474" stroke-width="1.40" />
-  <circle cx="416.89" cy="264.36" r="4.93" fill="#f43f5e" />
-  <circle cx="242.24" cy="201.88" r="5.15" fill="#f43f5e" />
-  <circle cx="427.82" cy="375.53" r="11.52" fill="#22d3ee" />
-  <circle cx="1227.87" cy="423.98" r="10.08" fill="#f43f5e" />
-  <circle cx="1062.03" cy="299.76" r="11.16" fill="#f43f5e" />
-  <circle cx="416.99" cy="380.47" r="11.16" fill="#f59e0b" />
-  <circle cx="415.41" cy="266.02" r="3.74" fill="#f43f5e" />
-  <circle cx="1060.70" cy="292.13" r="12.24" fill="#f59e0b" />
-  <circle cx="255.12" cy="225.66" r="4.43" fill="#f43f5e" />
-  <circle cx="255.12" cy="225.65" r="6.08" fill="#f43f5e" />
-  <circle cx="75.87" cy="173.33" r="8.64" fill="#f43f5e" />
-  <circle cx="45.53" cy="404.84" r="12.24" fill="#f43f5e" />
-  <circle cx="1174.33" cy="172.46" r="10.80" fill="#f43f5e" />
-  <circle cx="122.05" cy="263.31" r="4.18" fill="#f43f5e" />
-  <circle cx="255.12" cy="225.66" r="4.18" fill="#f43f5e" />
-  <circle cx="255.16" cy="225.71" r="5.40" fill="#f43f5e" />
-  <circle cx="255.12" cy="225.67" r="4.14" fill="#f43f5e" />
-  <circle cx="255.11" cy="225.68" r="6.34" fill="#f43f5e" />
-  <circle cx="255.12" cy="225.67" r="5.72" fill="#f43f5e" />
-  <circle cx="255.14" cy="225.68" r="5.44" fill="#f43f5e" />
-  <circle cx="497.88" cy="233.00" r="14.40" fill="#f43f5e" />
-  <circle cx="417.40" cy="263.96" r="4.43" fill="#f43f5e" />
-  <circle cx="240.27" cy="183.01" r="6.91" fill="#f43f5e" />
-  <circle cx="415.78" cy="261.89" r="7.38" fill="#f43f5e" />
-  <circle cx="1096.49" cy="233.12" r="9.36" fill="#22d3ee" />
-  <circle cx="144.89" cy="152.07" r="4.32" fill="#f43f5e" />
-  <circle cx="173.72" cy="150.33" r="4.32" fill="#f43f5e" />
-  <circle cx="61.85" cy="356.07" r="11.16" fill="#f43f5e" />
-  <circle cx="134.21" cy="142.59" r="4.68" fill="#f43f5e" />
-  <circle cx="1131.21" cy="288.59" r="13.32" fill="#f43f5e" />
-  <circle cx="313.48" cy="414.26" r="11.88" fill="#f43f5e" />
-  <circle cx="128.88" cy="164.42" r="6.12" fill="#f59e0b" />
-  <circle cx="894.64" cy="221.46" r="9.00" fill="#f43f5e" />
-  <circle cx="1105.55" cy="452.13" r="10.80" fill="#f43f5e" />
-  <circle cx="134.91" cy="146.52" r="3.60" fill="#f59e0b" />
-  <circle cx="417.45" cy="380.18" r="11.52" fill="#f59e0b" />
-  <circle cx="949.42" cy="306.01" r="13.32" fill="#f43f5e" />
-  <circle cx="47.54" cy="368.30" r="10.80" fill="#22d3ee" />
-  <circle cx="312.05" cy="237.35" r="3.96" fill="#f43f5e" />
-  <circle cx="291.89" cy="228.83" r="4.32" fill="#f43f5e" />
-  <circle cx="390.92" cy="418.23" r="11.16" fill="#f43f5e" />
-  <circle cx="1139.73" cy="319.09" r="12.96" fill="#f43f5e" />
-  <circle cx="136.48" cy="156.12" r="9.36" fill="#f43f5e" />
-  <circle cx="1074.94" cy="234.53" r="11.16" fill="#f43f5e" />
-  <circle cx="117.77" cy="161.30" r="3.96" fill="#f43f5e" />
-  <circle cx="44.55" cy="404.14" r="12.24" fill="#f43f5e" />
-  <circle cx="497.88" cy="233.00" r="3.50" fill="#ffffff" />
-  <text x="509.88" y="223.00" fill="#fda4af" font-size="12" font-family="sans-serif">M5.5 northern Mid-Atlantic Ridge</text>
-  <circle cx="819.79" cy="255.54" r="7.00" fill="#38bdf8" />
-  <circle cx="1240.00" cy="365.00" r="5.00" fill="#fde047" />
-  <text x="829.79" y="269.54" fill="#7dd3fc" font-size="12" font-family="sans-serif">ISS (21.8, 53.9)</text>
-  <rect x="1127.21" y="284.59" width="8.00" height="8.00" fill="#34d399" />
-  <rect x="493.88" y="229.00" width="8.00" height="8.00" fill="#34d399" />
-  <rect x="815.79" y="251.54" width="8.00" height="8.00" fill="#34d399" />
+  <circle cx="140.69" cy="142.78" r="3.96" fill="#f59e0b" />
+  <circle cx="118.73" cy="156.76" r="3.96" fill="#f43f5e" />
+  <circle cx="406.07" cy="367.49" r="9.36" fill="#f43f5e" />
+  <circle cx="394.46" cy="344.24" r="10.80" fill="#f59e0b" />
+  <circle cx="142.78" cy="146.45" r="3.60" fill="#f43f5e" />
+  <circle cx="191.26" cy="155.24" r="8.64" fill="#f43f5e" />
+  <circle cx="311.66" cy="270.82" r="11.52" fill="#f43f5e" />
+  <circle cx="122.54" cy="166.63" r="6.48" fill="#f43f5e" />
+  <circle cx="167.37" cy="469.18" r="14.04" fill="#f43f5e" />
+  <circle cx="942.50" cy="246.91" r="11.88" fill="#f43f5e" />
+  <circle cx="1110.26" cy="220.66" r="12.96" fill="#f43f5e" />
+  <circle cx="929.05" cy="221.31" r="9.72" fill="#f43f5e" />
+  <circle cx="115.57" cy="161.33" r="6.12" fill="#f43f5e" />
+  <circle cx="312.21" cy="269.48" r="9.72" fill="#f43f5e" />
+  <circle cx="243.09" cy="208.02" r="6.01" fill="#f43f5e" />
+  <circle cx="1072.55" cy="329.93" r="11.16" fill="#f59e0b" />
+  <circle cx="1081.54" cy="223.68" r="10.80" fill="#f43f5e" />
+  <circle cx="362.08" cy="208.11" r="5.40" fill="#f43f5e" />
+  <circle cx="113.02" cy="165.68" r="3.96" fill="#f43f5e" />
+  <circle cx="113.44" cy="165.55" r="4.68" fill="#f43f5e" />
+  <circle cx="231.22" cy="212.10" r="3.85" fill="#f43f5e" />
+  <circle cx="239.99" cy="209.20" r="4.80" fill="#f43f5e" />
+  <circle cx="233.47" cy="212.11" r="4.25" fill="#f43f5e" />
+  <circle cx="413.54" cy="265.51" r="6.62" fill="#f59e0b" />
+  <circle cx="1196.87" cy="355.18" r="12.60" fill="#f59e0b" />
+  <circle cx="45.26" cy="396.98" r="11.88" fill="#f43f5e" />
+  <circle cx="52.06" cy="176.14" r="10.08" fill="#f43f5e" />
+  <circle cx="140.63" cy="145.90" r="4.32" fill="#f43f5e" />
+  <circle cx="254.87" cy="225.24" r="4.32" fill="#f43f5e" />
+  <circle cx="1147.54" cy="329.88" r="12.96" fill="#f43f5e" />
+  <circle cx="879.05" cy="201.25" r="10.44" fill="#f43f5e" />
+  <circle cx="84.07" cy="171.96" r="5.40" fill="#f43f5e" />
+  <circle cx="254.87" cy="225.23" r="3.53" fill="#f43f5e" />
+  <circle cx="121.66" cy="262.70" r="4.39" fill="#f43f5e" />
+  <circle cx="109.69" cy="164.67" r="3.60" fill="#f43f5e" />
+  <circle cx="102.65" cy="166.35" r="5.04" fill="#f43f5e" />
+  <circle cx="970.48" cy="310.38" r="10.44" fill="#f43f5e" />
+  <circle cx="555.93" cy="472.28" r="13.68" fill="#f43f5e" />
+  <circle cx="406.58" cy="391.00" r="12.24" fill="#f59e0b" />
+  <circle cx="834.85" cy="400.00" r="12.60" fill="#f43f5e" />
+  <circle cx="138.17" cy="143.42" r="5.04" fill="#f59e0b" />
+  <circle cx="276.21" cy="261.73" r="10.08" fill="#f43f5e" />
+  <circle cx="1235.29" cy="386.13" r="10.80" fill="#22d3ee" />
+  <circle cx="737.88" cy="80.86" r="12.60" fill="#f43f5e" />
+  <circle cx="141.24" cy="143.98" r="3.60" fill="#f59e0b" />
+  <circle cx="1228.17" cy="174.17" r="10.08" fill="#f43f5e" />
+  <circle cx="122.66" cy="160.73" r="3.60" fill="#f43f5e" />
+  <circle cx="1238.34" cy="175.15" r="6.84" fill="#f43f5e" />
+  <circle cx="148.97" cy="146.91" r="4.32" fill="#f43f5e" />
+  <circle cx="1118.96" cy="152.91" r="10.80" fill="#f43f5e" />
+  <circle cx="137.88" cy="149.52" r="4.32" fill="#f43f5e" />
+  <circle cx="167.37" cy="469.18" r="3.50" fill="#ffffff" />
+  <text x="179.37" y="459.18" fill="#fda4af" font-size="12" font-family="sans-serif">M5.4 Pacific-Antarctic Ridge</text>
+  <circle cx="823.99" cy="440.02" r="7.00" fill="#38bdf8" />
+  <circle cx="691.06" cy="378.73" r="5.00" fill="#fde047" />
+  <text x="833.99" y="454.02" fill="#7dd3fc" font-size="12" font-family="sans-serif">ISS (-45.9, 55.2)</text>
+  <rect x="163.37" y="465.18" width="8.00" height="8.00" fill="#34d399" />
+  <rect x="551.93" y="468.28" width="8.00" height="8.00" fill="#34d399" />
+  <rect x="819.99" y="436.02" width="8.00" height="8.00" fill="#34d399" />
   <rect x="40.00" y="585.00" width="680.00" height="150.00" fill="#0c1624" />
   <text x="56.00" y="608.00" fill="#e2e8f0" font-size="13" font-family="sans-serif">NOAA SWPC Planetary Kp Index (Recent 3h Intervals)</text>
   <line x1="56.00" y1="666.89" x2="700.00" y2="666.89" stroke="#ef4444" stroke-width="1.00" />
   <text x="646.00" y="662.89" fill="#f87171" font-size="10" font-family="sans-serif">G1 Kp=5</text>
-  <rect x="57.00" y="704.40" width="22.83" height="13.50" fill="#22c55e" />
-  <rect x="82.83" y="707.78" width="22.83" height="10.22" fill="#22c55e" />
-  <rect x="108.67" y="700.93" width="22.83" height="17.07" fill="#22c55e" />
+  <rect x="57.00" y="707.78" width="22.83" height="10.22" fill="#22c55e" />
+  <rect x="82.83" y="694.18" width="22.83" height="23.82" fill="#22c55e" />
+  <rect x="108.67" y="704.40" width="22.83" height="13.50" fill="#22c55e" />
   <rect x="134.50" y="700.93" width="22.83" height="17.07" fill="#22c55e" />
-  <rect x="160.33" y="711.15" width="22.83" height="6.85" fill="#22c55e" />
-  <rect x="186.17" y="711.15" width="22.83" height="6.85" fill="#22c55e" />
+  <rect x="160.33" y="697.56" width="22.83" height="20.44" fill="#22c55e" />
+  <rect x="186.17" y="704.40" width="22.83" height="13.50" fill="#22c55e" />
   <rect x="212.00" y="714.63" width="22.83" height="3.37" fill="#22c55e" />
-  <rect x="237.83" y="704.40" width="22.83" height="13.50" fill="#22c55e" />
-  <rect x="263.67" y="700.93" width="22.83" height="17.07" fill="#22c55e" />
-  <rect x="289.50" y="704.40" width="22.83" height="13.50" fill="#22c55e" />
+  <rect x="237.83" y="707.78" width="22.83" height="10.22" fill="#22c55e" />
+  <rect x="263.67" y="707.78" width="22.83" height="10.22" fill="#22c55e" />
+  <rect x="289.50" y="711.15" width="22.83" height="6.85" fill="#22c55e" />
   <rect x="315.33" y="714.63" width="22.83" height="3.37" fill="#22c55e" />
-  <rect x="341.17" y="704.40" width="22.83" height="13.50" fill="#22c55e" />
-  <rect x="367.00" y="707.78" width="22.83" height="10.22" fill="#22c55e" />
+  <rect x="341.17" y="714.63" width="22.83" height="3.37" fill="#22c55e" />
+  <rect x="367.00" y="711.15" width="22.83" height="6.85" fill="#22c55e" />
   <rect x="392.83" y="711.15" width="22.83" height="6.85" fill="#22c55e" />
   <rect x="418.67" y="711.15" width="22.83" height="6.85" fill="#22c55e" />
   <rect x="444.50" y="711.15" width="22.83" height="6.85" fill="#22c55e" />
-  <rect x="470.33" y="711.15" width="22.83" height="6.85" fill="#22c55e" />
-  <rect x="496.17" y="714.63" width="22.83" height="3.37" fill="#22c55e" />
-  <rect x="522.00" y="711.15" width="22.83" height="6.85" fill="#22c55e" />
-  <rect x="547.83" y="707.78" width="22.83" height="10.22" fill="#22c55e" />
-  <rect x="573.67" y="704.40" width="22.83" height="13.50" fill="#22c55e" />
-  <rect x="599.50" y="700.93" width="22.83" height="17.07" fill="#22c55e" />
-  <rect x="625.33" y="707.78" width="22.83" height="10.22" fill="#22c55e" />
-  <rect x="651.17" y="707.78" width="22.83" height="10.22" fill="#22c55e" />
+  <rect x="470.33" y="704.40" width="22.83" height="13.50" fill="#22c55e" />
+  <rect x="496.17" y="700.93" width="22.83" height="17.07" fill="#22c55e" />
+  <rect x="522.00" y="683.96" width="22.83" height="34.04" fill="#22c55e" />
+  <rect x="547.83" y="670.26" width="22.83" height="47.74" fill="#f59e0b" />
+  <rect x="573.67" y="680.48" width="22.83" height="37.52" fill="#22c55e" />
+  <rect x="599.50" y="673.74" width="22.83" height="44.26" fill="#f59e0b" />
+  <rect x="625.33" y="660.04" width="22.83" height="57.96" fill="#ef4444" />
+  <rect x="651.17" y="670.26" width="22.83" height="47.74" fill="#f59e0b" />
   <rect x="745.00" y="585.00" width="495.00" height="150.00" fill="#0c1624" />
   <text x="762.00" y="608.00" fill="#e2e8f0" font-size="13" font-family="sans-serif">IRIS AD Gutenberg-Richter &amp; Bayesian Credible Bounds</text>
-  <text x="762.00" y="636.00" fill="#38bdf8" font-size="12" font-family="sans-serif">AD Fit log10(N&gt;=M) = 2.85 - 0.43 * M   (R^2=0.76)</text>
-  <text x="762.00" y="662.00" fill="#cbd5e1" font-size="12" font-family="sans-serif">Depth Regimes: Shallow=38 | Mid=5 | Deep=3</text>
-  <text x="762.00" y="688.00" fill="#cbd5e1" font-size="12" font-family="sans-serif">Magnitude Mean=3.75  95% CI [3.48, 4.02]</text>
-  <text x="762.00" y="714.00" fill="#34d399" font-size="12" font-family="sans-serif">Planetary Kp Peak=5.33  95% CI [1.79, 2.35]</text>
+  <text x="762.00" y="636.00" fill="#38bdf8" font-size="12" font-family="sans-serif">AD Fit log10(N&gt;=M) = 2.96 - 0.45 * M   (R^2=0.78)</text>
+  <text x="762.00" y="662.00" fill="#cbd5e1" font-size="12" font-family="sans-serif">Depth Regimes: Shallow=42 | Mid=8 | Deep=1</text>
+  <text x="762.00" y="688.00" fill="#cbd5e1" font-size="12" font-family="sans-serif">Magnitude Mean=3.69  95% CI [3.43, 3.96]</text>
+  <text x="762.00" y="714.00" fill="#34d399" font-size="12" font-family="sans-serif">Planetary Kp Peak=5.67  95% CI [1.23, 1.83]</text>
 </svg>

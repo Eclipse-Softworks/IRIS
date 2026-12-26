@@ -1,0 +1,24 @@
+/// Evolved by `iris evolve-search --abi f64:2`.
+pub def policy(x0: f64, x1: f64) -> f64 {
+    (((-199.99905955644084088) * (if x0 > 0.0 { (-3.75002023038718812) } else { x1 })) + 249.99949289825610776)
+}
+
+def test_policy() -> i64 effect throw {
+    // Deterministic, and finite (NaN is unequal to itself).
+    val zero = policy(0.0, 0.0);
+    assert(policy(0.0, 0.0) == zero);
+    val one = policy(1.0, 1.0);
+    assert(policy(1.0, 1.0) == one);
+    0
+}
+
+def test_transaction_rollback() -> i64 effect alloc, transaction, throw {
+    val state: list<i64> = list(10);
+    transaction_begin();
+    list_push(state, 99);
+    transaction_rollback();
+    assert(transaction_depth() == 0);
+    assert(list_len(state) == 1);
+    assert(list_get(state, 0) == 10);
+    0
+}

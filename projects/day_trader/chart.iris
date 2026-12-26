@@ -1,0 +1,613 @@
+// Native Candlestick & Equity Curve Chart Painter (`std.ui` DrawBuffer).
+// Renders OHLC bars, fast/slow EMAs, entry/stop/TP lines, buy/sell execution markers,
+// live equity curve vs starting fake balance, and Risk Constitution assurance badges.
+
+bring std.ui
+bring "market.iris"
+bring "review.iris"
+
+/// Rendering metadata passed to `paint_trading_chart`.
+pub record ChartConfig {
+    view: Review = Review {},
+    mouse_x: f64 = -1.0,
+    mouse_y: f64 = -1.0,
+    symbol: str = "BTCZAR",
+    raw_symbol: str = "BTCZAR",
+    asset_class: i64 = 0,
+    is_live_feed: bool = false,
+    feed_source: str = "VALR",
+    starting_cash: f64 = 10000.0,
+    equity: f64 = 10000.0,
+    last_price: f64 = 100.0,
+    bid: f64 = 0.0,
+    ask: f64 = 0.0,
+    spread_bps: f64 = 0.0,
+    vwap: f64 = 0.0,
+    atr_bps: f64 = 0.0,
+    eff_ratio: f64 = 0.0,
+    profit_factor: f64 = 0.0,
+    pos_qty: f64 = 0.0,
+    avg_entry: f64 = 0.0,
+    stop_price: f64 = 0.0,
+    take_profit: f64 = 0.0,
+    regime: i64 = 0,
+    gov_active: bool = false,
+    strat_gen: i64 = 1,
+    const_sha_short: str = "",
+    audit_ok: bool = false,
+    audit_count: i64 = 0,
+    risk_blocks: i64 = 0,
+    vdb_count: i64 = 0,
+    last_action: str = "HOLD",
+    ed25519_short: str = "",
+    theme: UiTheme = obsidian_theme(),
+}
+
+def fmt_f2(v: f64) -> str effect alloc {
+    val neg = v < 0.0
+    val av = if neg { -v } else { v }
+    val cents = (av * 100.0 + 0.5) to i64
+    val whole = cents / 100
+    val rem = cents % 100
+    val r_str = if rem < 10 { "0" + to_str(rem) } else { to_str(rem) }
+    val sign = if neg { "-" } else { "" }
+    return sign + to_str(whole) + "." + r_str
+}
+
+def price_to_y(p: f64, lo: f64, span: f64, y0: f64, h: f64) -> f64 {
+    val norm = (p - lo) / span
+    return y0 + h - norm * h
+}
+
+/// Resolve only occupied candle slots, including short histories.
+pub def candle_index(x: f64, left: f64, step: f64, count: i64) -> i64 {
+    if step <= 0.0 || x < left || x >= left + step * to_f64(count) {
+        return -1
+    }
+    return ((x - left) / step) to i64
+}
+
+def bar_caption(f: Bar, symbol: &str, compact: bool) -> str effect alloc {
+    val caption = "#"
+        + to_str(f.idx)
+        + "    O "
+        + fmt_asset_price(symbol, f.open)
+        + "    H "
+        + fmt_asset_price(symbol, f.high)
+        + "    L "
+        + fmt_asset_price(symbol, f.low)
+        + "    C "
+        + fmt_asset_price(symbol, f.close)
+    if compact {
+        return caption
+    }
+    return caption + "    Vol " + fmt_f2(f.volume)
+}
+
+def draw_candle_series(
+    buf: DrawBuffer,
+    vp: UiRect,
+    bars: &list<Bar>,
+    ema_f: &list<f64>,
+    ema_s: &list<f64>,
+    fills: &list<TradeFill>,
+    cfg: &ChartConfig,
+    y_top: f64,
+    h_can: f64,
+) -> DrawBuffer effect ffi, alloc {
+    val n = list_len(bars)
+    if n == 0 {
+        return buf
+    }
+    val start_i = if n > cfg.view.span { n - cfg.view.span } else { 0 }
+    val count = n - start_i
+
+    var p_lo = list_get(bars, start_i).low
+    var p_hi = list_get(bars, start_i).high
+    var max_vol = 0.0000001
+    for i in start_i..n {
+        val br = list_get(bars, i)
+        if br.low < p_lo {
+            p_lo = br.low
+        }
+        if br.high > p_hi {
+            p_hi = br.high
+        }
+        if br.volume > max_vol {
+            max_vol = br.volume
+        }
+    }
+    if abs(cfg.pos_qty) > 0.00000001 {
+        val levels = list(cfg.avg_entry, cfg.stop_price, cfg.take_profit)
+        for j in 0..3 {
+            val price = list_get(levels, j)
+            if price > 0.0 && price < p_lo {
+                p_lo = price
+            }
+            if price > p_hi {
+                p_hi = price
+            }
+        }
+    }
+    val raw_span = p_hi - p_lo
+    val pad = if raw_span > 0.001 { raw_span * 0.12 } else { p_hi * 0.02 }
+    val lo = p_lo - pad
+    val hi = p_hi + pad
+    val span = if hi - lo > 0.0001 { hi - lo } else { 1.0 }
+
+    var b = buf
+    val x_pad = 16.0
+    val usable_w = vp.w - x_pad * 2.0 - 90.0
+    val step_w = usable_w / to_f64(if count < 12 { 12 } else { count })
+    val body_w = if step_w > 22.0 { 14.0 } else { step_w * 0.67 }
+    val left = vp.x + x_pad
+    val right = left + usable_w
+    val hover = if cfg.mouse_y >= y_top && cfg.mouse_y < y_top + h_can {
+        candle_index(cfg.mouse_x, left, step_w, count)
+    } else {
+        -1
+    }
+    val read = list_get(bars, if hover >= 0 { start_i + hover } else { n - 1 })
+    val text = bar_caption(read, cfg.raw_symbol.clone(), vp.w < 620.0)
+    b = draw_cmd_text(
+        b,
+        UiRect { x: left, y: y_top - 21.0, w: vp.w - 32.0, h: 18.0 },
+        text,
+        UiStyle {
+            fg: cfg.theme.fg_muted,
+            monospace: true,
+            font_size: if vp.w < 550.0 { 10.0 } else { 12.0 },
+            ellipsis: true,
+        },
+    )
+    val last_y = price_to_y(cfg.last_price, lo, span, y_top, h_can)
+    for g in 1..6 {
+        val frac = to_f64(g) / 6.0
+        val gy = y_top + frac * h_can
+        b = draw_cmd_line(
+            b,
+            UiRect { x: left, y: gy, w: right, h: gy },
+            with_alpha(cfg.theme.fg_muted, 47),
+            1.0,
+            false,
+        )
+        if abs(gy - last_y) >= 19.0 && (h_can >= 150.0 || g % 2 == 0) {
+            val tick = fmt_asset_price(cfg.raw_symbol.clone(), hi - frac * span)
+            b = draw_cmd_text(
+                b,
+                UiRect { x: right + 8.0, y: gy - 8.0, w: 94.0, h: 18.0 },
+                tick,
+                UiStyle { fg: cfg.theme.fg_muted, font_size: 11.0, monospace: true },
+            )
+        }
+    }
+    val accent = cfg.theme.cyan
+    b = draw_cmd_round_rect(
+        b,
+        UiRect { x: right + 3.0, y: last_y - 11.0, w: 96.0, h: 22.0 },
+        4.0,
+        UiStyle { bg: with_alpha(accent, 33) },
+    )
+    b = draw_cmd_text(
+        b,
+        UiRect { x: right + 8.0, y: last_y - 8.0, w: 92.0, h: 18.0 },
+        fmt_asset_price(cfg.raw_symbol.clone(), cfg.last_price),
+        UiStyle { fg: accent, font_size: 11.0, monospace: true, bold: true },
+    )
+    b = draw_cmd_push_clip(b, UiRect { x: left, y: y_top, w: usable_w, h: h_can })
+
+    // Institutional rolling VWAP reference line
+    if cfg.vwap > p_lo && cfg.vwap < p_hi {
+        val vy = price_to_y(cfg.vwap, lo, span, y_top, h_can)
+        b = draw_cmd_line(
+            b,
+            UiRect { x: vp.x + x_pad, y: vy, w: vp.x + vp.w - x_pad, h: vy },
+            rgba(192, 132, 252, 185),
+            1.3,
+            true,
+        )
+    }
+
+    // Active position (LONG or SHORT) entry / trailing stop / take-profit lines
+    if abs(cfg.pos_qty) > 0.00000001 {
+        val ey = price_to_y(cfg.avg_entry, lo, span, y_top, h_can)
+        val sy = price_to_y(cfg.stop_price, lo, span, y_top, h_can)
+        val ty = price_to_y(cfg.take_profit, lo, span, y_top, h_can)
+        b = draw_cmd_line(
+            b,
+            UiRect { x: vp.x + x_pad, y: ey, w: vp.x + vp.w - x_pad, h: ey },
+            rgba(56, 189, 248, 190),
+            1.2,
+            true,
+        )
+        b = draw_cmd_line(
+            b,
+            UiRect { x: vp.x + x_pad, y: sy, w: vp.x + vp.w - x_pad, h: sy },
+            rgba(248, 113, 113, 190),
+            1.2,
+            true,
+        )
+        b = draw_cmd_line(
+            b,
+            UiRect { x: vp.x + x_pad, y: ty, w: vp.x + vp.w - x_pad, h: ty },
+            rgba(52, 211, 153, 190),
+            1.2,
+            true,
+        )
+    }
+
+    // OHLC candles
+    for i in start_i..n {
+        val br = list_get(bars, i)
+        val slot = to_f64(i - start_i)
+        val cx = vp.x + x_pad + slot * step_w + step_w * 0.5
+        val up = br.close >= br.open
+        val col = if up { rgba(52, 211, 153, 235) } else { rgba(248, 113, 113, 235) }
+        if cfg.view.volume && br.volume > 0.0 {
+            val vh = (br.volume / max_vol) * h_can * 0.14
+            b = draw_cmd_round_rect(
+                b,
+                UiRect { x: cx - body_w * 0.5, y: y_top + h_can - vh, w: body_w, h: vh },
+                0.5,
+                UiStyle { bg: with_alpha(col, 90) },
+            )
+        }
+        val y_hi = price_to_y(br.high, lo, span, y_top, h_can)
+        val y_lo = price_to_y(br.low, lo, span, y_top, h_can)
+        val y_o = price_to_y(br.open, lo, span, y_top, h_can)
+        val y_c = price_to_y(br.close, lo, span, y_top, h_can)
+        val top_b = if y_o < y_c { y_o } else { y_c }
+        val bot_b = if y_o > y_c { y_o } else { y_c }
+        val bh = if bot_b - top_b < 2.0 { 2.0 } else { bot_b - top_b }
+        b = draw_cmd_line(b, UiRect { x: cx, y: y_hi, w: cx, h: y_lo }, col, 1.3, false)
+        b = draw_cmd_round_rect(
+            b,
+            UiRect { x: cx - body_w * 0.5, y: top_b, w: body_w, h: bh },
+            1.5,
+            UiStyle { bg: col },
+        )
+    }
+
+    // EMA fast & slow overlays
+    val nf = list_len(ema_f)
+    val ns = list_len(ema_s)
+    if cfg.view.averages && nf == n && ns == n && count >= 2 {
+        for i in (start_i + 1)..n {
+            val x0 = vp.x + x_pad + to_f64(i - 1 - start_i) * step_w + step_w * 0.5
+            val x1 = vp.x + x_pad + to_f64(i - start_i) * step_w + step_w * 0.5
+            val yf0 = price_to_y(list_get(ema_f, i - 1), lo, span, y_top, h_can)
+            val yf1 = price_to_y(list_get(ema_f, i), lo, span, y_top, h_can)
+            b = draw_cmd_line(
+                b,
+                UiRect { x: x0, y: yf0, w: x1, h: yf1 },
+                rgba(56, 189, 248, 220),
+                1.6,
+                false,
+            )
+            val ys0 = price_to_y(list_get(ema_s, i - 1), lo, span, y_top, h_can)
+            val ys1 = price_to_y(list_get(ema_s, i), lo, span, y_top, h_can)
+            b = draw_cmd_line(
+                b,
+                UiRect { x: x0, y: ys0, w: x1, h: ys1 },
+                rgba(251, 191, 36, 200),
+                1.5,
+                false,
+            )
+        }
+    }
+
+    // Plot recent fill markers on visible bars
+    val first_vis_bar = list_get(bars, start_i).idx
+    for k in 0..list_len(fills) {
+        val fl = list_get(fills, k)
+        if fl.bar_idx >= first_vis_bar {
+            val off = fl.bar_idx - first_vis_bar
+            if off >= 0 && off < count {
+                val fx = vp.x + x_pad + to_f64(off) * step_w + step_w * 0.5
+                val fy = price_to_y(fl.price, lo, span, y_top, h_can)
+                val mc = if fl.side == "BUY" {
+                    rgba(52, 211, 153, 255)
+                } else if fl.side == "SHORT" {
+                    rgba(244, 63, 94, 255)
+                } else if fl.side == "COVER" {
+                    rgba(34, 211, 238, 255)
+                } else {
+                    rgba(251, 191, 36, 255)
+                }
+                b = draw_cmd_circle(
+                    b,
+                    fx,
+                    fy,
+                    4.5,
+                    UiStyle { bg: mc, border: rgba(15, 23, 42, 240), border_width: 1.5 },
+                )
+            }
+        }
+    }
+    if hover >= 0 {
+        val x = left + (to_f64(hover) + 0.5) * step_w
+        val y = price_to_y(read.close, lo, span, y_top, h_can)
+        val cursor = with_alpha(cfg.theme.fg, 163)
+        b = draw_cmd_line(b, UiRect { x: x, y: y_top, w: x, h: y_top + h_can }, cursor, 1.0, true)
+        b = draw_cmd_line(b, UiRect { x: left, y: y, w: right, h: y }, cursor, 1.0, true)
+        b = draw_cmd_circle(
+            b,
+            x,
+            y,
+            4.0,
+            UiStyle { bg: cfg.theme.fg, border: cfg.theme.panel, border_width: 1.5 },
+        )
+    }
+    return draw_cmd_pop_clip(b)
+}
+
+/// Peak is measured over retained equity samples before zooming the view.
+pub def lower_series(history: &list<f64>, drawdown: bool) -> list<f64> effect alloc {
+    val result: list<f64> = list()
+    var peak = 0.0
+    for i in 0..list_len(history) {
+        val eq = list_get(history, i)
+        if eq > peak {
+            peak = eq
+        }
+        val dd = if peak > 0.0 { 100.0 * (eq - peak) / peak } else { 0.0 }
+        list_push(result, if drawdown { dd } else { eq })
+    }
+    return result
+}
+
+def draw_equity_pane(
+    buf: DrawBuffer,
+    vp: UiRect,
+    eq_hist: &list<f64>,
+    cfg: &ChartConfig,
+    y_eq: f64,
+    h_eq: f64,
+) -> DrawBuffer effect ffi, alloc {
+    var b = buf
+    val x_pad = 16.0
+    val usable_w = vp.w - x_pad * 2.0 - 90.0
+    b = draw_cmd_line(
+        b,
+        UiRect { x: vp.x + x_pad, y: y_eq - 6.0, w: vp.x + vp.w - x_pad, h: y_eq - 6.0 },
+        rgba(71, 85, 105, 180),
+        1.0,
+        false,
+    )
+
+    val n = list_len(eq_hist)
+    if n < 2 {
+        return b
+    }
+    val start_i = if n > cfg.view.span { n - cfg.view.span } else { 0 }
+    val values = lower_series(eq_hist, cfg.view.drawdown)
+    val base = if cfg.view.drawdown { 0.0 } else { cfg.starting_cash }
+    val latest = list_get(values, n - 1)
+    val caption = if cfg.view.drawdown {
+        "Drawdown from retained peak   " + fmt_f2(latest) + "%"
+    } else {
+        "Paper equity   " + fmt_zar(latest)
+    }
+    b = draw_cmd_text(
+        b,
+        UiRect { x: vp.x + x_pad, y: y_eq, w: vp.w - 34.0, h: 18.0 },
+        caption,
+        UiStyle { fg: cfg.theme.fg_muted, font_size: 12.0, bold: true },
+    )
+    var e_lo = base
+    var e_hi = base
+    for i in start_i..n {
+        val v = list_get(values, i)
+        if v < e_lo {
+            e_lo = v
+        }
+        if v > e_hi {
+            e_hi = v
+        }
+    }
+    val span_raw = e_hi - e_lo
+    val pad = if span_raw > 0.0001 {
+        span_raw * 0.14
+    } else if cfg.view.drawdown {
+        0.1
+    } else {
+        cfg.starting_cash * 0.005
+    }
+    val lo = e_lo - pad
+    val hi = e_hi + pad
+    val span = if hi - lo > 0.00001 { hi - lo } else { 1.0 }
+
+    val base_y = price_to_y(base, lo, span, y_eq + 19.0, h_eq - 19.0)
+    b = draw_cmd_line(
+        b,
+        UiRect { x: vp.x + x_pad, y: base_y, w: vp.x + vp.w - x_pad, h: base_y },
+        rgba(148, 163, 184, 150),
+        1.0,
+        true,
+    )
+
+    val cnt = n - start_i
+    val eq_col = if !cfg.view.drawdown && latest >= base {
+        rgba(52, 211, 153, 240)
+    } else {
+        rgba(248, 113, 113, 240)
+    }
+    for i in (start_i + 1)..n {
+        val x0 = vp.x + x_pad + (to_f64(i - 1 - start_i) / to_f64(cnt - 1)) * usable_w
+        val x1 = vp.x + x_pad + (to_f64(i - start_i) / to_f64(cnt - 1)) * usable_w
+        val y0 = price_to_y(list_get(values, i - 1), lo, span, y_eq + 19.0, h_eq - 19.0)
+        val y1 = price_to_y(list_get(values, i), lo, span, y_eq + 19.0, h_eq - 19.0)
+        b = draw_cmd_line(b, UiRect { x: x0, y: y0, w: x1, h: y1 }, eq_col, 2.0, false)
+    }
+    val tick = if cfg.view.drawdown { fmt_f2(latest) + "%" } else { fmt_zar(latest) }
+    val y = price_to_y(latest, lo, span, y_eq + 19.0, h_eq - 19.0)
+    return draw_cmd_text(
+        b,
+        UiRect { x: vp.x + x_pad + usable_w + 6.0, y: y - 8.0, w: 95.0, h: 18.0 },
+        tick,
+        UiStyle { fg: eq_col, font_size: 11.0, monospace: true },
+    )
+}
+
+/// Paint candlesticks, EMAs, fill markers, live equity curve, and governed risk HUD badges.
+pub def paint_trading_chart(
+    buf: DrawBuffer,
+    vp: UiRect,
+    bars: &list<Bar>,
+    ema_f: &list<f64>,
+    ema_s: &list<f64>,
+    eq_hist: &list<f64>,
+    fills: &list<TradeFill>,
+    cfg: &ChartConfig,
+) -> DrawBuffer effect ffi, alloc {
+    if vp.w < 185.0 || vp.h < 210.0 {
+        return draw_buf_finish(buf)
+    }
+    var b = draw_cmd_push_clip(buf, vp)
+    b = draw_cmd_round_rect(b, vp, 10.0, UiStyle { bg: cfg.theme.panel })
+
+    val y_can = vp.y + 67.0
+    val h_can = (vp.h - 125.0) * 0.72
+    val y_eq = y_can + h_can + 16.0
+    val h_eq = (vp.h - 125.0) * 0.28
+
+    b = draw_candle_series(b, vp, bars, ema_f, ema_s, fills, cfg, y_can, h_can)
+    b = draw_equity_pane(b, vp, eq_hist, cfg, y_eq, h_eq)
+
+    // Top-left feed, native asset price, bid/ask & regime pill
+    val dir_tag = if cfg.pos_qty > 0.00000001 {
+        "LONG"
+    } else if cfg.pos_qty < -0.00000001 {
+        "SHORT"
+    } else {
+        "FLAT"
+    }
+    val book_tag = if cfg.bid > 0.0 && cfg.ask > 0.0 {
+        " · "
+            + cfg.feed_source
+            + " "
+            + fmt_asset_price(cfg.raw_symbol.clone(), cfg.bid)
+            + "/"
+            + fmt_asset_price(cfg.raw_symbol.clone(), cfg.ask)
+            + " · "
+            + dir_tag
+    } else {
+        " · " + regime_name(cfg.regime) + " · " + dir_tag
+    }
+    val feed_txt = cfg.symbol
+        + " "
+        + fmt_asset_price(cfg.raw_symbol.clone(), cfg.last_price)
+        + book_tag
+        + " · ER="
+        + fmt_f2(cfg.eff_ratio)
+    val feed_col = if cfg.is_live_feed {
+        rgba(52, 211, 153, 240)
+    } else {
+        rgba(56, 189, 248, 240)
+    }
+    val left_pw = if vp.w > 760.0 { 470.0 } else { vp.w * 0.56 }
+    b = draw_cmd_round_rect(
+        b,
+        UiRect { x: vp.x + 12.0, y: vp.y + 10.0, w: left_pw, h: 24.0 },
+        6.0,
+        UiStyle { bg: rgba(15, 23, 42, 215), border: feed_col, border_width: 1.0 },
+    )
+    b = draw_cmd_text(
+        b,
+        UiRect { x: vp.x + 20.0, y: vp.y + 14.0, w: left_pw - 16.0, h: 16.0 },
+        feed_txt,
+        UiStyle { fg: feed_col, font_size: 11.0, bold: true, monospace: true, ellipsis: true },
+    )
+
+    // Top-right Equity & Net ZAR PnL pill
+    val net_pnl = cfg.equity - cfg.starting_cash
+    val pnl_prefix = if net_pnl >= 0.0 { "+" } else { "" }
+    val eq_txt = "PAPER " + fmt_zar(cfg.equity) + " (" + pnl_prefix + fmt_zar(net_pnl) + ")"
+    val eq_col = if net_pnl >= 0.0 {
+        rgba(52, 211, 153, 245)
+    } else {
+        rgba(248, 113, 113, 245)
+    }
+    val right_pw = if vp.w > 760.0 { 290.0 } else { vp.w * 0.40 }
+    b = draw_cmd_round_rect(
+        b,
+        UiRect { x: vp.x + vp.w - right_pw - 12.0, y: vp.y + 10.0, w: right_pw, h: 24.0 },
+        6.0,
+        UiStyle { bg: rgba(15, 23, 42, 215), border: eq_col, border_width: 1.0 },
+    )
+    b = draw_cmd_text(
+        b,
+        UiRect { x: vp.x + vp.w - right_pw - 4.0, y: vp.y + 14.0, w: right_pw - 16.0, h: 16.0 },
+        eq_txt,
+        UiStyle { fg: eq_col, font_size: 11.0, bold: true, monospace: true, ellipsis: true },
+    )
+
+    // Bottom Governed Risk Constitution bars
+    if vp.w >= 380.0 {
+        val yb = vp.y + vp.h - 32.0
+        val const_tag = if len(cfg.const_sha_short) > 0 { cfg.const_sha_short } else { "UNPINNED" }
+        val aud_tag = if !cfg.gov_active {
+            "FAIL-CLOSED"
+        } else if cfg.audit_ok {
+            "AUDIT OK (" + to_str(cfg.audit_count) + ")"
+        } else {
+            "AUDIT CHECK"
+        }
+        val gov_txt = "STRAT v"
+            + to_str(cfg.strat_gen)
+            + " · VDB:"
+            + to_str(cfg.vdb_count)
+            + " · "
+            + aud_tag
+        val gov_col = if cfg.gov_active && cfg.audit_ok {
+            rgba(52, 211, 153, 235)
+        } else if cfg.gov_active {
+            rgba(251, 191, 36, 235)
+        } else {
+            rgba(248, 113, 113, 235)
+        }
+        val lw = if vp.w > 700.0 { 350.0 } else { vp.w * 0.48 }
+        b = draw_cmd_round_rect(
+            b,
+            UiRect { x: vp.x + 12.0, y: yb, w: lw, h: 22.0 },
+            6.0,
+            UiStyle { bg: rgba(15, 23, 42, 215), border: gov_col, border_width: 1.0 },
+        )
+        b = draw_cmd_text(
+            b,
+            UiRect { x: vp.x + 20.0, y: yb + 3.0, w: lw - 16.0, h: 16.0 },
+            gov_txt,
+            UiStyle { fg: gov_col, font_size: 10.5, bold: true, monospace: true, ellipsis: true },
+        )
+
+        val act_txt = "ED25519:"
+            + cfg.ed25519_short
+            + " · ACT:"
+            + cfg.last_action
+            + " · BLOCKS:"
+            + to_str(cfg.risk_blocks)
+        val act_col = rgba(165, 180, 252, 235)
+        val rw = if vp.w > 700.0 { 300.0 } else { vp.w * 0.44 }
+        b = draw_cmd_round_rect(
+            b,
+            UiRect { x: vp.x + vp.w - rw - 12.0, y: yb, w: rw, h: 22.0 },
+            6.0,
+            UiStyle { bg: rgba(15, 23, 42, 215), border: act_col, border_width: 1.0 },
+        )
+        b = draw_cmd_text(
+            b,
+            UiRect { x: vp.x + vp.w - rw - 4.0, y: yb + 3.0, w: rw - 16.0, h: 16.0 },
+            act_txt,
+            UiStyle { fg: act_col, font_size: 10.5, bold: true, monospace: true, ellipsis: true },
+        )
+    }
+
+    b = draw_cmd_pop_clip(b)
+    b = draw_cmd_round_rect(
+        b,
+        vp,
+        10.0,
+        UiStyle { border: rgba(51, 65, 85, 190), border_width: 1.5 },
+    )
+    return draw_buf_finish(b)
+}

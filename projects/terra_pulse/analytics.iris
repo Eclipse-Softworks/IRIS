@@ -6,7 +6,7 @@ bring "domain.iris"
 
 /// Partition earthquake counts across Shallow, Intermediate, and Deep focal regimes
 /// using `&mut` pointers and dereference write-back (`*ptr += 1`).
-pub def tally_depth_regimes(events: list<SeismicEvent>) -> (i64, i64, i64) effect alloc {
+pub def tally_depth_regimes(events: &list<SeismicEvent>) -> (i64, i64, i64) effect alloc {
     var shallow = 0
     var intermediate = 0
     var deep = 0
@@ -27,7 +27,7 @@ pub def tally_depth_regimes(events: list<SeismicEvent>) -> (i64, i64, i64) effec
 
 /// Pack seismic event latitudes, longitudes, and magnitudes into SIMD `DiffTensor` buffers.
 def pack_seismic_tensors(
-    events: list<SeismicEvent>,
+    events: &list<SeismicEvent>,
 ) -> (DiffTensor, DiffTensor, DiffTensor) effect alloc {
     val n = list_len(events)
     val lats: list<f64> = list()
@@ -58,7 +58,7 @@ def zero_tensor_1d(n: i64) -> DiffTensor effect alloc {
 /// Vectorized `par for` SIMD kernel evaluating seismic energy exponent (`log10(E_J)`)
 /// and fast radial separation (km) from a live reference coordinate across all events.
 pub def run_simd_geophysical_kernels(
-    events: list<SeismicEvent>,
+    events: &list<SeismicEvent>,
     ref_lat: f64,
     ref_lon: f64,
 ) -> (DiffTensor, DiffTensor, i64) effect alloc, thread {
@@ -102,7 +102,7 @@ pub def run_simd_geophysical_kernels(
 
 /// Build cumulative magnitude-frequency bins `(thresholds, log10_counts)` from live events.
 def build_gr_cumulative_bins(
-    events: list<SeismicEvent>,
+    events: &list<SeismicEvent>,
 ) -> (list<f64>, list<f64>, f64) effect alloc {
     val n = list_len(events)
     var min_mag = list_get(events, 0).magnitude
@@ -137,7 +137,7 @@ def build_gr_cumulative_bins(
 }
 
 /// Build cumulative magnitude-frequency bins `(thresholds, log10_counts)` from live events.
-pub def compute_gr_curve(events: list<SeismicEvent>) -> (list<f64>, list<f64>) effect alloc {
+pub def compute_gr_curve(events: &list<SeismicEvent>) -> (list<f64>, list<f64>) effect alloc {
     if list_len(events) < 2 {
         val empty_x: list<f64> = list()
         val empty_y: list<f64> = list()
@@ -149,8 +149,8 @@ pub def compute_gr_curve(events: list<SeismicEvent>) -> (list<f64>, list<f64>) e
 
 /// Fit centered linear Gutenberg-Richter law `log10(N) = alpha - b * (M - m_bar)` via IRIS AD.
 def fit_gr_via_autodiff(
-    ms: list<f64>,
-    log_counts: list<f64>,
+    ms: &list<f64>,
+    log_counts: &list<f64>,
     m_bar: f64,
     y_bar: f64,
 ) -> (f64, f64) effect alloc {
@@ -178,7 +178,7 @@ def fit_gr_via_autodiff(
 /// Calibrate the Gutenberg-Richter law `log10(N >= M) = a - b * M` directly from live
 /// USGS earthquake observations via IRIS reverse-mode automatic differentiation (`tape`/`backward`/`grad`).
 pub def calibrate_gutenberg_richter(
-    events: list<SeismicEvent>,
+    events: &list<SeismicEvent>,
 ) -> GutenbergRichterFit effect alloc {
     val n = list_len(events)
     if n < 2 {
@@ -223,7 +223,7 @@ pub def calibrate_gutenberg_richter(
 
 /// Select a strong distant (> 500 km) secondary epicenter index for weather correlation.
 def find_secondary_epicenter_idx(
-    events: list<SeismicEvent>,
+    events: &list<SeismicEvent>,
     strongest_idx: i64,
 ) -> i64 effect alloc {
     val n = list_len(events)
@@ -253,7 +253,7 @@ def find_secondary_epicenter_idx(
 }
 
 /// Summarize geomagnetic Kp samples (latest, peak, 95% Bayesian CI low/high).
-def summarize_kp_bayesian(kps: list<GeomagneticSample>) -> (f64, f64, f64, f64) effect alloc {
+def summarize_kp_bayesian(kps: &list<GeomagneticSample>) -> (f64, f64, f64, f64) effect alloc {
     val kp_vals: list<f64> = list()
     var kp_peak = 0.0
     var kp_latest = 0.0
@@ -270,8 +270,8 @@ def summarize_kp_bayesian(kps: list<GeomagneticSample>) -> (f64, f64, f64, f64) 
 
 /// Scan seismic catalog for extremum event, total energy, and closest event to ISS.
 def scan_seismic_extrema(
-    events: list<SeismicEvent>,
-    iss: OrbitalState,
+    events: &list<SeismicEvent>,
+    iss: &OrbitalState,
 ) -> (f64, i64, f64, f64, i64, list<f64>) effect alloc {
     var max_mag = -10.0
     var strongest_idx = 0
@@ -303,9 +303,9 @@ def scan_seismic_extrema(
 
 /// Analyze live seismic, geomagnetic, and orbital feeds into a `RunAnalytics` summary.
 pub def analyze_observatory_feeds(
-    events: list<SeismicEvent>,
-    kps: list<GeomagneticSample>,
-    iss: OrbitalState,
+    events: &list<SeismicEvent>,
+    kps: &list<GeomagneticSample>,
+    iss: &OrbitalState,
 ) -> RunAnalytics effect alloc, thread {
     val n_eq = list_len(events)
     val regimes = tally_depth_regimes(events)

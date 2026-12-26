@@ -1,0 +1,16 @@
+[package]
+name = "search_rescue_drone"
+version = "0.1.0"
+entry = "main.iris"
+
+[dependencies]
+
+[app]
+title = "Search and Rescue Drone"
+identifier = "io.iris.search_rescue_drone"
+gui = true
+bundle_ui_host = true
+window_width = 1280
+window_height = 820
+min_width = 1100
+min_height = 720

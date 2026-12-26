@@ -1,33 +1,85 @@
+// Records hold named fields; a choice is one of several variants. when
+// matches on both, with literal, binding, guard and range patterns.
+//   iris run examples/03_types/records_patterns.iris
+// Try: move 3 3, move 0 5, move 0 0, stop
+
 record Point {
-    x : i64, y : i64
+    x: i64,
+    y: i64,
 }
 
 choice Command {
-    Move(Point), Stop
+    Move(Point),
+    Stop,
 }
 
-def describe(command : Command) -> str {
-    return when command {
-        Command.Move(point) => if point.x == point.y {
-            "diagonal"
-        } else {
-            "move"
-        }
-       , Command.Stop => "stop",
+def describe_move(target: Point) -> str {
+    return when target {
+        Point { x: 0, y: 0 } => "stay",
+        Point { x, y } if x == y => "diagonal",
+        Point { x: 0, y } => "vertical",
+        Point { x, y: 0 } => "horizontal",
+        _ => "move",
     }
 }
+
+def describe(command: Command) -> str {
+    return when command {
+        Command.Move(target) => describe_move(target),
+        Command.Stop => "stop",
+    }
+}
+
+def parse_command(line: &str) -> result<Command, str> {
+    val words = split(line.trim(), " ")
+    val verb = list_get(words, 0)
+    if verb == "stop" {
+        return ok(Command.Stop)
+    }
+    if verb != "move" || list_len(words) != 3 {
+        return err(f"expected 'move X Y' or 'stop', got '{line}'")
+    }
+    val x = parse_i64(list_get(words, 1))
+    val y = parse_i64(list_get(words, 2))
+    if is_none(x) || is_none(y) {
+        return err("X and Y must be whole numbers")
+    }
+    return ok(Command.Move(Point { x: unwrap(x), y: unwrap(y) }))
+}
+
 def main() -> i64 {
-    val point = Point {
-        x : 3, y : 3
-    };
+    println("Command? [move 3 3]")
+    val typed = read_line().trim()
+    val line = if typed.is_empty() { "move 3 3" } else { typed }
 
-    assert(describe(Command.Move(point)) == "diagonal");
-    assert(describe(Command.Stop) == "stop");
-    val label = when 7 {
-        0 => "zero", 1 ..= 9 => "single digit", _ => "large"
-    };
+    val command = when parse_command(line) {
+        ok(parsed) => parsed,
+        err(reason) => {
+            println(reason)
+            Command.Stop
+        },
+    }
+    val meaning = describe(command.clone())
+    println(f"'{line}' means: {meaning}")
 
-    assert(label == "single digit");
-    println("records and patterns: ok");
+    assert(describe(unwrap(parse_command("move 3 3"))) == "diagonal")
+    assert(describe(unwrap(parse_command("move 0 5"))) == "vertical")
+    assert(describe(unwrap(parse_command("move 4 0"))) == "horizontal")
+    assert(describe(unwrap(parse_command("move 0 0"))) == "stay")
+    assert(describe(Command.Stop) == "stop")
+    assert(is_err(parse_command("jump")))
+
+    val steps = when command {
+        Command.Move(target) => abs(target.x) + abs(target.y),
+        Command.Stop => 0,
+    }
+    val distance = when steps {
+        0 => "none",
+        1..=9 => "short",
+        _ => "long",
+    }
+    println(f"distance {steps}: {distance}")
+    assert((steps == 0) == (distance == "none"))
+    println("records and patterns: ok")
     return 0
 }

@@ -1,12 +1,34 @@
+// Parse a CSV row, then encode its fields as a JSON object and read them back.
+// csv_parse_row splits on commas only: quoted fields are not supported, so a
+// field may contain quotes but not a comma. json_escape makes any text safe
+// to embed in JSON; json_query decodes it again.
+//   iris run examples/06_data/json_csv.iris
 bring std.json
 bring std.csv
+
 def main() -> i64 {
-    val row = csv_parse_row("sensor,21,ready");
-    assert(list_get(row, 0) == "sensor");
-    assert(list_get(row, 1) == "21");
-    val encoded = json_obj(list("name", "count"), list(json_str("IRIS"), "3"));
-    assert(json_query(encoded, "name") == "IRIS");
-    assert(json_query(encoded, "count") == "3");
-    println("json and csv: ok");
+    println("A CSV row of name,count,status? [sensor,21,ready]")
+    val typed = read_line().trim()
+    val line = if typed.is_empty() { "sensor,21,ready" } else { typed }
+
+    val row = csv_parse_row(line)
+    if list_len(row) != 3 {
+        println("expected three fields; using sensor,21,ready")
+    }
+    val fields = if list_len(row) == 3 { row } else { csv_parse_row("sensor,21,ready") }
+    val name = list_get(fields, 0)
+    val count = parse_i64(list_get(fields, 1).trim()).unwrap_or(0)
+    val status = list_get(fields, 2)
+
+    val encoded = json_obj(
+        list("name", "count", "status"),
+        list(json_str(json_escape(name)), to_str(count), json_str(json_escape(status))),
+    )
+    println(encoded)
+
+    assert(json_query(encoded, "name") == name)
+    assert(json_query(encoded, "count") == to_str(count))
+    assert(json_query(encoded, "status") == status)
+    println("json and csv: ok")
     return 0
 }

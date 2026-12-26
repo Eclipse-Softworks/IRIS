@@ -8,7 +8,7 @@ bring "adaptation.iris"
 /// Demonstrates high-fidelity cybernetic homeostasis, multi-physics coupling,
 /// 7-Gate Safety Verification, and zero-downtime autonomous policy adaptation.
 
-def alert_to_str(alert : AlertSeverity) -> str {
+def alert_to_str(alert : &AlertSeverity) -> str {
     when alert {
         AlertSeverity.GreenNominal => "NOMINAL",
         AlertSeverity.YellowAdvisory(msg) => f"ADVISORY: {msg}",
@@ -34,7 +34,7 @@ def dispatch_actuators(
     return k2.compute_actuators(vessel, lease);
 }
 
-def print_telemetry_row(vessel : VesselState, cmd : ActuatorCommand, lease : GenerationLease, alert : AlertSeverity) -> i64 {
+def print_telemetry_row(vessel : &VesselState, cmd : &ActuatorCommand, lease : &GenerationLease, alert : AlertSeverity) -> i64 {
     val att_p = vessel.pitch_deg;
     val att_y = vessel.yaw_deg;
     val temp = vessel.bus_temp_c;
@@ -79,8 +79,8 @@ def main() -> i64 {
 
     var last_torque = 0.0;
 
-    while vessel.cycle < 100 {
-        val cmd = dispatch_actuators(active_kernel_id, k0, k1, k2, vessel, current_lease);
+    while vessel.cycle.clone() < 100 {
+        val cmd = dispatch_actuators(active_kernel_id, k0, k1, k2, vessel.clone(), current_lease.clone());
         last_torque = cmd.pitch_torque_nm;
 
         vessel = step_vessel(vessel, cmd, 0.15);
@@ -98,7 +98,7 @@ def main() -> i64 {
         val alert = assess_homeostasis(vessel, envelope);
 
         if (vessel.cycle % 10 == 0) || (vessel.cycle >= 25 && vessel.cycle <= 32) || (vessel.cycle >= 65 && vessel.cycle <= 68) {
-            print_telemetry_row(vessel, cmd, current_lease, alert);
+            print_telemetry_row(vessel, cmd, current_lease, alert.clone());
         };
 
         if vessel.cycle == 25 {
@@ -129,7 +129,7 @@ def main() -> i64 {
             println(f"Current Pitch Error: {vessel.pitch_deg} deg (Safety Threshold: 20.0 deg)");
             println("Initiating In-Language Autonomous Adaptation and 7-Gate Safety Verification...");
 
-            val diagnosis = diagnose_actuator_anomaly(vessel, last_torque);
+            val diagnosis = diagnose_actuator_anomaly(vessel.clone(), last_torque);
             println(f"Diagnostic Engine: Actuator Health = InvertedPolarity detected!");
 
             val candidate_pool = create_candidate_pool(vessel);

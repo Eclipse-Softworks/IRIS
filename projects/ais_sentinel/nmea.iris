@@ -22,7 +22,7 @@ def xor_u8(a: i64, b: i64) -> i64 {
 }
 
 /// Compute standard 2-character uppercase hex NMEA-0183 XOR checksum for payload `body`.
-pub def compute_nmea_checksum(body: str) -> str {
+pub def compute_nmea_checksum(body: &str) -> str {
     var acc = 0
     for i in 0..len(body) {
         acc = xor_u8(acc, str_index(body, i))
@@ -42,7 +42,7 @@ def armor_code_value(code: i64) -> result<i64, AisError> {
     return ok(six)
 }
 
-def decode_payload_bits(payload: str) -> result<list<i64>, AisError> effect alloc {
+def decode_payload_bits(payload: &str) -> result<list<i64>, AisError> effect alloc {
     val bits: list<i64> = list()
     for i in 0..len(payload) {
         val six = armor_code_value(str_index(payload, i))?
@@ -56,7 +56,7 @@ def decode_payload_bits(payload: str) -> result<list<i64>, AisError> effect allo
     return ok(bits)
 }
 
-def read_uint_bits(bits: list<i64>, start: i64, width: i64) -> i64 effect alloc {
+def read_uint_bits(bits: &list<i64>, start: i64, width: i64) -> i64 effect alloc {
     var acc = 0
     for i in 0..width {
         acc = (acc * 2) + list_get(bits, start + i)
@@ -64,7 +64,7 @@ def read_uint_bits(bits: list<i64>, start: i64, width: i64) -> i64 effect alloc 
     return acc
 }
 
-def read_sint_bits(bits: list<i64>, start: i64, width: i64) -> i64 effect alloc {
+def read_sint_bits(bits: &list<i64>, start: i64, width: i64) -> i64 effect alloc {
     val unsigned_v = read_uint_bits(bits, start, width)
     if list_get(bits, start) == 0 {
         return unsigned_v
@@ -90,7 +90,7 @@ def push_uint_bits(bits: list<i64>, value: i64, width: i64) -> i64 effect alloc 
     return 0
 }
 
-def validate_nmea_frame(raw_line: str) -> result<CheckedNmeaFrame, AisError> effect alloc {
+def validate_nmea_frame(raw_line: &str) -> result<CheckedNmeaFrame, AisError> effect alloc {
     val line = trim(raw_line)
     if !starts_with(line, "!AIVDM,") && !starts_with(line, "!AIVDO,") {
         return err(AisError.ParseFailed("NMEA line must start with !AIVDM or !AIVDO"))
@@ -127,8 +127,8 @@ def validate_nmea_frame(raw_line: str) -> result<CheckedNmeaFrame, AisError> eff
 
 /// Decode and verify an ITU-R M.1371 Type 1/2/3 `!AIVDM` / `!AIVDO` NMEA sentence.
 pub def decode_nmea_aivdm(
-    raw_line: str,
-    label: str,
+    raw_line: &str,
+    label: &str,
 ) -> result<(CheckedNmeaFrame, VesselContact), AisError> effect alloc {
     val frame = validate_nmea_frame(raw_line)?
     val bits = decode_payload_bits(frame.payload)?
@@ -149,7 +149,7 @@ pub def decode_nmea_aivdm(
     val cog_deg = if cog_raw >= 3600 { 0.0 } else { to_f64(cog_raw) / 10.0 }
     val hdg = read_uint_bits(bits, 128, 9)
     val contact = VesselContact {
-        label: label,
+        label: label.clone(),
         mmsi: mmsi,
         msg_type: msg_type,
         lat: parse_geo_lat(lat_deg)?,
@@ -163,21 +163,21 @@ pub def decode_nmea_aivdm(
 }
 
 /// Encode a `VesselContact` into a valid checksummed ITU-R M.1371 Type 1 `!AIVDM` sentence.
-pub def encode_type1_aivdm(contact: VesselContact) -> str effect alloc {
+pub def encode_type1_aivdm(contact: &VesselContact) -> str effect alloc {
     val bits: list<i64> = list()
-    val _1 = push_uint_bits(bits, 1, 6)
-    val _2 = push_uint_bits(bits, 0, 2)
-    val _3 = push_uint_bits(bits, contact.mmsi.raw, 30)
-    val _4 = push_uint_bits(bits, nav_status_code(contact.nav_status), 4)
-    val _5 = push_uint_bits(bits, 128, 8)
-    val _6 = push_uint_bits(bits, (contact.sog.value * 10.0) to i64, 10)
-    val _7 = push_uint_bits(bits, 1, 1)
-    val _8 = push_uint_bits(bits, (contact.lon.deg * 600000.0) to i64, 28)
-    val _9 = push_uint_bits(bits, (contact.lat.deg * 600000.0) to i64, 27)
-    val _10 = push_uint_bits(bits, (contact.cog_deg * 10.0) to i64, 12)
-    val _11 = push_uint_bits(bits, contact.heading_deg, 9)
-    val _12 = push_uint_bits(bits, 15, 6)
-    val _13 = push_uint_bits(bits, 0, 25)
+    val _1 = push_uint_bits(&mut bits, 1, 6)
+    val _2 = push_uint_bits(&mut bits, 0, 2)
+    val _3 = push_uint_bits(&mut bits, contact.mmsi.raw, 30)
+    val _4 = push_uint_bits(&mut bits, nav_status_code(contact.nav_status), 4)
+    val _5 = push_uint_bits(&mut bits, 128, 8)
+    val _6 = push_uint_bits(&mut bits, (contact.sog.value * 10.0) to i64, 10)
+    val _7 = push_uint_bits(&mut bits, 1, 1)
+    val _8 = push_uint_bits(&mut bits, (contact.lon.deg * 600000.0) to i64, 28)
+    val _9 = push_uint_bits(&mut bits, (contact.lat.deg * 600000.0) to i64, 27)
+    val _10 = push_uint_bits(&mut bits, (contact.cog_deg * 10.0) to i64, 12)
+    val _11 = push_uint_bits(&mut bits, contact.heading_deg, 9)
+    val _12 = push_uint_bits(&mut bits, 15, 6)
+    val _13 = push_uint_bits(&mut bits, 0, 25)
     val chars: list<str> = list()
     val tbl = ais_armor_alphabet()
     for i in 0..28 {

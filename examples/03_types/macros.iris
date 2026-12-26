@@ -1,11 +1,28 @@
+// A macro rewrites code before it is checked: twice!(x) becomes x * 2. A
+// const def is a function restricted to what compile-time evaluation allows;
+// it is called like any other function, and can initialise a constant.
+//   iris run examples/03_types/macros.iris
+
 defmacro twice(value) => value * 2
 
-const def square(value : i64) -> i64 {
+const def square(value: i64) -> i64 {
     return value * value
 }
+
+const NINE_SQUARED: i64 = square(9)
+
 def main() -> i64 {
-    assert(twice !(21) == 42);
-    assert(square(9) == 81);
-    println("macros: ok");
+    println("Which whole number (-1000000 to 1000000)? [21]")
+    val typed = parse_i64(read_line().trim()).unwrap_or(21)
+    val n = if typed >= -1000000 && typed <= 1000000 { typed } else { 21 }
+    val doubled = twice!(n)
+    val squared = square(n)
+    println(f"twice {n} is {doubled}; {n} squared is {squared}")
+
+    assert(doubled == n + n)
+    assert(squared == n * n)
+    assert(twice!(21) == 42)
+    assert(NINE_SQUARED == 81)
+    println("macros: ok")
     return 0
 }

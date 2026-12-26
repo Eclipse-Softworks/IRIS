@@ -1,0 +1,11 @@
+[package]
+name = "iris_py_ctypes"
+version = "0.1.0"
+entry = "iris_core/lib.iris"
+description = "Type-safe HKT + const-generic IRIS shared library integrated into Python via ctypes"
+
+[build]
+opt = 2
+simd = true
+strict_ownership = true
+strict_effects = true

@@ -1,0 +1,143 @@
+// End-to-end checks of the simulator. Deterministic; run on both backends:
+//   iris run selftest.iris
+//   IRIS_FORCE_INTERP=1 iris --emit eval selftest.iris
+
+bring "circuit.iris"
+
+def close(a: f64, b: f64) -> bool { abs(a - b) < 1e-9 }
+
+def check_algebra() -> i64 {
+    val z = Complex { re: 1.0, im: 2.0 } * Complex { re: 3.0, im: -1.0 }
+    assert(z.re == 5.0 && z.im == 5.0)
+    assert(close(cis(PI / 2.0).im, 1.0) && close(Complex { re: -1.0 }.phase(), PI))
+    // T*T = S, S*S = Z, H*H = I, X*Y = iZ.
+    assert(phase_gate(PI / 4.0).times(phase_gate(PI / 4.0)).near(phase_gate(PI / 2.0)))
+    assert(phase_gate(PI / 2.0).times(phase_gate(PI / 2.0)).near(pauli_z()))
+    assert(hadamard().times(hadamard()).near(Mat2 {}))
+    val xy = pauli_x().times(pauli_y())
+    assert(xy.a.near(Complex { im: 1.0 }) && xy.d.near(Complex { im: -1.0 }))
+    return 0
+}
+
+def check_validation() -> i64 {
+    val bad = list(
+        Circuit { qubits: 0 },
+        Circuit { qubits: 9 },
+        Circuit { qubits: 2, gates: list(Gate.H(0), Gate.Cnot(0, 2)) },
+        Circuit { qubits: 3, gates: list(Gate.Ccz(0, 1, 1)) },
+    )
+    val want = list(
+        "a circuit needs at least one qubit",
+        "9 qubits is more than the 8 this simulator holds",
+        "gate 2 acts on q2, which the circuit does not have",
+        "gate 1 names q1 twice",
+    )
+    for i in 0..list_len(bad) {
+        val got = when check_circuit(bad[i].clone()) {
+            ok(_) => "accepted",
+            err(e) => describe_circuit_error(&e),
+        }
+        assert(got == want[i], got)
+    }
+    return 0
+}
+
+def check_library() -> i64 {
+    val lib = algorithm_library(4, 5)
+    assert(list_len(lib) == 4)
+    var names = ""
+    for a in lib {
+        val c = unwrap(check_circuit(a.circuit()))
+        val r = run_circuit(&c)
+        assert(close(total_probability(&r), 1.0), a.name())
+        names = names + a.name() + "; "
+    }
+    assert(names == "Bell pair; GHZ 4; Grover |101>; Interference; ", names)
+
+    val bell = run_circuit(&lib[0].circuit())
+    val pb = probabilities(&bell)
+    assert(close(pb[0], 0.5) && close(pb[3], 0.5) && close(pb[1] + pb[2], 0.0))
+    assert(close(qubit_purity(&bell, 0), 0.5) && close(qubit_purity(&bell, 1), 0.5))
+
+    val ghz = run_circuit(&lib[1].circuit())
+    val pg = probabilities(&ghz)
+    assert(list_len(pg) == 16 && close(pg[0], 0.5) && close(pg[15], 0.5))
+
+    // Two Grover rounds on three qubits find the marked state with
+    // probability 121/128 = 0.9453.
+    for marked in 0..8 {
+        val g = Grover { marked: marked }
+        val r = run_circuit(&g.circuit())
+        val p = probabilities(&r)
+        assert(abs(p[marked] - 0.9453125) < 1e-9, "marked " + to_str(marked))
+    }
+    // One round is exact on two qubits.
+    val g2 = run_circuit(&Grover { qubits: 2, marked: 2, rounds: 1 }.circuit())
+    assert(close(probabilities(&g2)[2], 1.0))
+
+    val inter = run_circuit(&lib[3].circuit())
+    assert(close(prob_one(&inter, 0), 1.0) && close(qubit_purity(&inter, 0), 1.0))
+    return 0
+}
+
+def check_gates_keep_norm() -> i64 {
+    // A long pseudo-random circuit on four qubits.
+    var rng = Rng { state: 7 }
+    val gates: list<Gate> = list()
+    for _i in 0..60 {
+        val (u, r1) = rng.next()
+        val (v, r2) = r1.next()
+        rng = r2
+        val q = floor(u * 4.0) to i64
+        val other = (q + 1 + floor(v * 3.0) to i64) % 4
+        val k = floor(v * 6.0) to i64
+        val g = when k {
+            0 => Gate.Ry(q, u * 6.0),
+            1 => Gate.Rz(q, v * 6.0),
+            2 => Gate.Cnot(q, other),
+            3 => Gate.H(q),
+            4 => Gate.Swap(q, other),
+            _ => Gate.T(q),
+        }
+        list_push(gates, g)
+    }
+    val c = unwrap(check_circuit(Circuit { qubits: 4, gates: gates }))
+    val r = run_circuit(&c)
+    assert(abs(total_probability(&r) - 1.0) < 1e-12)
+    // Swap moves a set bit.
+    val s = run_circuit(&Circuit { qubits: 3, gates: list(Gate.X(0), Gate.Swap(0, 2)) })
+    assert(close(probabilities(&s)[4], 1.0))
+    return 0
+}
+
+def check_measurement() -> i64 {
+    val bell = run_circuit(&BellPair {}.circuit())
+    val (counts, _) = sample_counts(&bell, 2000, Rng { state: 3 })
+    assert(counts[1] == 0 && counts[2] == 0)
+    assert(counts[0] + counts[3] == 2000)
+    assert(counts[0] > 900 && counts[0] < 1100, "count " + to_str(counts[0]))
+    // Measuring one qubit of a Bell pair fixes the other.
+    var seen_zero = false
+    var seen_one = false
+    var rng = Rng { state: 11 }
+    for _i in 0..20 {
+        val (m, after, next) = measure_qubit(bell.clone(), 0, rng)
+        rng = next
+        assert(close(prob_one(&after, 1), to_f64(m)))
+        assert(close(total_probability(&after), 1.0))
+        if m == 0 { seen_zero = true } else { seen_one = true }
+    }
+    assert(seen_zero && seen_one)
+    println("bell counts: " + to_str(counts[0]) + " x |00>, " + to_str(counts[3]) + " x |11>")
+    return 0
+}
+
+def main() -> i64 {
+    assert(check_algebra() == 0)
+    assert(check_validation() == 0)
+    assert(check_library() == 0)
+    assert(check_gates_keep_norm() == 0)
+    assert(check_measurement() == 0)
+    println("quantum simulator: gates, validation, Bell, GHZ, Grover and measurement checked")
+    return 0
+}

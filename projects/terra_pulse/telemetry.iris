@@ -22,13 +22,13 @@ pub extern def eff_record_trace(msg: str) -> str effect io, alloc
 
 /// Composite effectful fetch routed through algebraic effect operations so tests
 /// can intercept `eff_fetch_resource` / `eff_record_trace` with `handle ... with`.
-pub def probe_via_effects(url: str) -> str effect net, io, alloc {
+pub def probe_via_effects(url: &str) -> str effect net, io, alloc {
     val _ = eff_record_trace(concat("probe:", url))
     return eff_fetch_resource(url)
 }
 
 /// Resolve USGS feed name (`all_day`, `2.5_day`, `2.5_week`, `4.5_week`) to its HTTPS URL.
-pub def resolve_usgs_feed_url(feed_slug: str) -> result<str, TelemetryError> effect io, alloc {
+pub def resolve_usgs_feed_url(feed_slug: &str) -> result<str, TelemetryError> effect io, alloc {
     if feed_slug == "all_day" {
         return ok("https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_day.csv")
     }
@@ -76,10 +76,10 @@ pub def build_open_meteo_url(lat: f64, lon: f64) -> str effect io, alloc {
 }
 
 /// Execute a live HTTPS GET request with strict status-code and body validation.
-pub def live_http_get(url: str) -> result<str, TelemetryError> effect net, io, alloc {
+pub def live_http_get(url: &str) -> result<str, TelemetryError> effect net, io, alloc {
     val req = HttpRequest {
         method: "GET",
-        url: url,
+        url: url.clone(),
         headers: "User-Agent: IRIS-TerraPulse/0.1\r\nAccept: application/json,text/csv\r\n",
         body: "",
         timeout_ms: default_http_timeout_ms(),
@@ -100,7 +100,7 @@ pub def live_http_get(url: str) -> result<str, TelemetryError> effect net, io, a
 }
 
 /// Pack a worker fetch `result` into a tagged channel envelope (`<TAG>::OK::<payload>`).
-def encode_worker_envelope(tag: str, res: result<str, TelemetryError>) -> str effect io, alloc {
+def encode_worker_envelope(tag: &str, res: &result<str, TelemetryError>) -> str effect io, alloc {
     return when res {
         ok(body) => concat(tag, concat("::OK::", body)),
         err(e) => concat(tag, concat("::ERR::", format_telemetry_error(e))),
@@ -109,9 +109,9 @@ def encode_worker_envelope(tag: str, res: result<str, TelemetryError>) -> str ef
 
 /// Strip `<TAG>::OK::` or `<TAG>::ERR::` prefix from a channel envelope.
 def decode_worker_envelope(
-    env: str,
-    prefix_ok: str,
-    prefix_err: str,
+    env: &str,
+    prefix_ok: &str,
+    prefix_err: &str,
 ) -> result<str, TelemetryError> effect io, alloc {
     if starts_with(env, prefix_ok) {
         return ok(slice(env, len(prefix_ok), len(env)))
@@ -137,29 +137,29 @@ record WeatherTarget {
 }
 
 def apply_stage1_result(
-    acc: Stage1Bodies,
-    tag: str,
-    res: result<str, TelemetryError>,
+    acc: &Stage1Bodies,
+    tag: &str,
+    res: &result<str, TelemetryError>,
 ) -> Stage1Bodies effect io, alloc {
     return when res {
         ok(b) => Stage1Bodies {
             usgs: if tag == "USGS" { b } else { acc.usgs },
             noaa: if tag == "NOAA" { b } else { acc.noaa },
             iss: if tag == "ISS" { b } else { acc.iss },
-            first_err: acc.first_err,
+            first_err: acc.first_err.clone(),
             have_err: acc.have_err,
         },
         err(e) => Stage1Bodies {
-            usgs: acc.usgs,
-            noaa: acc.noaa,
-            iss: acc.iss,
+            usgs: acc.usgs.clone(),
+            noaa: acc.noaa.clone(),
+            iss: acc.iss.clone(),
             first_err: if !acc.have_err { format_telemetry_error(e) } else { acc.first_err },
             have_err: true,
         },
     }
 }
 
-def dispatch_stage1_message(acc: Stage1Bodies, msg: str) -> Stage1Bodies effect io, alloc, throw {
+def dispatch_stage1_message(acc: Stage1Bodies, msg: &str) -> Stage1Bodies effect io, alloc, throw {
     val sep = find(msg, "::")
     if is_none(sep) {
         return acc
@@ -208,12 +208,12 @@ pub def fetch_stage1_raw(
 /// Stage 1 concurrent acquisition: fetch USGS earthquakes, NOAA Kp index, and ISS orbital
 /// telemetry in parallel using OS worker threads (`spawn` + `channel`).
 pub def fetch_stage1_feeds(
-    usgs_url: str,
+    usgs_url: &str,
 ) -> result<
     (list<SeismicEvent>, list<GeomagneticSample>, OrbitalState, i64),
     TelemetryError
 > effect net, alloc, thread, time, throw {
-    val (usgs_body, noaa_body, iss_body, elapsed) = fetch_stage1_raw(usgs_url)?
+    val (usgs_body, noaa_body, iss_body, elapsed) = fetch_stage1_raw(usgs_url.clone())?
     val events = parse_usgs_csv(usgs_body)?
     val kps = parse_noaa_kp_json(noaa_body)?
     val iss = parse_iss_json(iss_body)?
@@ -221,9 +221,9 @@ pub def fetch_stage1_feeds(
 }
 
 def build_weather_targets(
-    events: list<SeismicEvent>,
-    iss: OrbitalState,
-    analytics: RunAnalytics,
+    events: &list<SeismicEvent>,
+    iss: &OrbitalState,
+    analytics: &RunAnalytics,
 ) -> list<WeatherTarget> effect io, alloc {
     val targets: list<WeatherTarget> = list()
     if list_len(events) > 0 {
@@ -260,8 +260,8 @@ def build_weather_targets(
 }
 
 def decode_weather_message(
-    targets: list<WeatherTarget>,
-    msg: str,
+    targets: &list<WeatherTarget>,
+    msg: &str,
     out: list<SurfaceWeather>,
 ) -> i64 effect io, alloc, throw {
     val sep = find(msg, "::")
@@ -312,7 +312,7 @@ pub def fetch_stage2_weather(
 
     val weather_list: list<SurfaceWeather> = list()
     for _ in 0..count {
-        val _ = decode_weather_message(targets, recv(ch), weather_list)
+        val _ = decode_weather_message(targets, recv(ch), &mut weather_list)
     }
     return (weather_list, stopwatch_stop(t0))
 }

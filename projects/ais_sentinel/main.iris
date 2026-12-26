@@ -218,7 +218,7 @@ pub def filter_list_gen[T](xs: list<T>, pred: |T| -> bool) -> list<T> effect all
     val out: list<T> = list()
     for i in 0..list_len(xs) {
         val item = list_get(xs, i)
-        if pred(item) {
+        if pred(item.clone()) {
             list_push(out, item)
         }
     }
@@ -271,11 +271,11 @@ def insert_hazard4(
     return HazardWindow { slots: slots, len: len }
 }
 
-def make_initial_hazard4(seed: SentinelDecision) -> HazardWindow<SentinelDecision, 4> {
+def make_initial_hazard4(seed: &SentinelDecision) -> HazardWindow<SentinelDecision, 4> {
     return HazardWindow { slots: [seed, seed, seed, seed], len: 0 }
 }
 
-def resolve_corridor_kind(name: str) -> result<CorridorKind, AisError> effect alloc {
+def resolve_corridor_kind(name: &str) -> result<CorridorKind, AisError> effect alloc {
     val norm = to_lower(trim(name))
     if norm == "gulf_of_finland" || norm == "finland" || norm == "helsinki" {
         return ok(CorridorKind.GulfOfFinland)
@@ -298,7 +298,7 @@ def resolve_corridor_kind(name: str) -> result<CorridorKind, AisError> effect al
 
 def apply_flag_pair(
     cfg: CliConfig,
-    flag: str,
+    flag: &str,
     next_val: str,
 ) -> result<CliConfig, AisError> effect alloc {
     var c = cfg
@@ -343,7 +343,7 @@ def apply_flag_pair(
 
 def apply_coord_flag(
     cfg: CliConfig,
-    flag: str,
+    flag: &str,
     next_val: str,
 ) -> result<CliConfig, AisError> effect alloc {
     var c = cfg
@@ -411,7 +411,7 @@ def print_usage() -> i64 effect io {
     return 0
 }
 
-def load_nmea_file_contacts(path: str) -> result<CorridorScenario, AisError> effect alloc, fs, io {
+def load_nmea_file_contacts(path: &str) -> result<CorridorScenario, AisError> effect alloc, fs, io {
     val lines = when read_lines(path) {
         ok(ls) => ls,
         err(msg) => {
@@ -483,7 +483,7 @@ def wx_cell_key(lat: f64, lon: f64) -> str effect alloc {
 
 def wx_cache_find_fresh(
     cache: WeatherGridCache,
-    key: str,
+    key: &str,
     now: i64,
 ) -> option<(MarineWeather, str, i64)> effect alloc {
     for i in 0..list_len(cache.keys) {
@@ -534,11 +534,11 @@ def fetch_weather_step_cached(
     }
     val key = wx_cell_key(lat, lon)
     val now = now_ms()
-    return when wx_cache_find_fresh(cache, key, now) {
+    return when wx_cache_find_fresh(cache.clone(), key, now) {
         some(hit) => hit,
         none => {
             val fetched = fetch_weather_step(lat, lon, false)
-            val _s = wx_cache_store(cache, key, fetched, now_ms())
+            val _s = wx_cache_store(cache, key, fetched.clone(), now_ms())
             fetched
         },
     }
@@ -546,14 +546,14 @@ def fetch_weather_step_cached(
 
 def collect_missing_wx_cells(
     cache: WeatherGridCache,
-    targets: list<VesselContact>,
+    targets: &list<VesselContact>,
     now: i64,
 ) -> list<(str, f64, f64)> effect alloc {
     val missing: list<(str, f64, f64)> = list()
     for i in 0..list_len(targets) {
         val tgt = list_get(targets, i)
         val key = wx_cell_key(tgt.lat.deg, tgt.lon.deg)
-        if is_none(wx_cache_find_fresh(cache, key, now)) {
+        if is_none(wx_cache_find_fresh(cache.clone(), key, now)) {
             var seen = false
             for j in 0..list_len(missing) {
                 if list_get(missing, j).0 == key {
@@ -576,7 +576,7 @@ def prewarm_target_weather_cells(
     if offline || list_len(targets) == 0 {
         return 0
     }
-    val missing = collect_missing_wx_cells(cache, targets, now_ms())
+    val missing = collect_missing_wx_cells(cache.clone(), targets, now_ms())
     val pending = list_len(missing)
     if pending <= 1 {
         return 0
@@ -594,7 +594,7 @@ def prewarm_target_weather_cells(
     for _k in 0..pending {
         val item = recv(wx_ch)
         val key = wx_cell_key(item.0, item.1)
-        val _s = wx_cache_store(cache, key, (item.2, item.3, item.4), now_ms())
+        val _s = wx_cache_store(cache.clone(), key, (item.2, item.3, item.4), now_ms())
     }
     return pending
 }
@@ -652,7 +652,7 @@ def acquire_corridor_with_meta(
         cfg.custom_label,
         cache_in,
     )
-    val env = wrap_batch_env(live.corridor_name, live.own_ship, live.feed_source, live.targets)
+    val env = wrap_batch_env(live.corridor_name, live.own_ship, live.feed_source.clone(), live.targets)
     return ok(
         AcquireBatchResult {
             env: env,
@@ -707,11 +707,11 @@ def stage_sense_and_pilot_cached(
     var live_cnt = 0
     var last_iso = "offline"
     val targets = env.container.items
-    val _warmed = prewarm_target_weather_cells(wx_cache, targets, offline)
+    val _warmed = prewarm_target_weather_cells(wx_cache.clone(), targets.clone(), offline)
     for i in 0..list_len(targets) {
         val tgt = list_get(targets, i)
         val enc = compute_encounter_cpa(env.witness.own_ship, tgt)
-        val wx_t = fetch_weather_step_cached(wx_cache, tgt.lat.deg, tgt.lon.deg, offline)
+        val wx_t = fetch_weather_step_cached(wx_cache.clone(), tgt.lat.deg, tgt.lon.deg, offline)
         live_cnt = live_cnt + wx_t.2
         last_iso = wx_t.1
         val step = evaluate_contact(eng, tgt, enc, wx_t.0)
@@ -746,14 +746,14 @@ def build_fleet_summary(
 ) -> FleetSummary effect alloc {
     val decs = env.container.items
     val n = list_len(decs)
-    val overrides = filter_list_gen(decs, |d: SentinelDecision| d.verdict.overridden)
+    val overrides = filter_list_gen(decs.clone(), |d: SentinelDecision| d.verdict.overridden)
     val min_cpa = fold_list_gen(
-        decs,
+        decs.clone(),
         999.0,
         |m: f64, d: SentinelDecision| if d.encounter.cpa_nm < m { d.encounter.cpa_nm } else { m },
     )
     val max_wave = fold_list_gen(
-        decs,
+        decs.clone(),
         0.0,
         |
             m: f64,
@@ -761,7 +761,7 @@ def build_fleet_summary(
         | if d.weather.wave_height_m > m { d.weather.wave_height_m } else { m },
     )
     val max_gust = fold_list_gen(
-        decs,
+        decs.clone(),
         0.0,
         |
             m: f64,
@@ -793,19 +793,19 @@ def emit_batch_report(
     src_env: StageEnvelope<DecodedNmeaWitness, ListBox, VesselContact>,
     cert: StageBox<AisGovernedWitness, ListBox<SentinelDecision>>,
 ) -> result<i64, AisError> effect fs, io, alloc {
-    val decs = cert.payload.items
-    println(render_bounded(SingleBox { value: cert.witness.summary }))
+    val decs = cert.payload.items.clone()
+    println(render_bounded(SingleBox { value: cert.witness.summary.clone() }))
     println(
-        f"HKT Container : {src_env.container.container_kind()} -> {cert.payload.container_kind()} | {render_bounded(decs)} (populated={cert.payload.is_populated()})",
+        f"HKT Container : {src_env.container.container_kind()} -> {cert.payload.clone().container_kind()} | {render_bounded(decs.clone())} (populated={cert.payload.clone().is_populated()})",
     )
     if list_len(decs) > 0 {
         var top_haz = make_initial_hazard4(list_get(decs, 0))
         for i in 0..list_len(decs) {
             val d = list_get(decs, i)
-            top_haz = insert_hazard4(top_haz, d)
+            top_haz = insert_hazard4(top_haz, d.clone())
             println(render_bounded(SingleBox { value: d }))
         }
-        val names = map_list_gen(decs, |d: SentinelDecision| d.contact.label)
+        val names = map_list_gen(decs.clone(), |d: SentinelDecision| d.contact.label)
         println(
             f"Top Hazard (#{top_haz.slots[0].risk_score}/100): {top_haz.slots[0].contact.label} across {list_len(names)} contacts",
         )
@@ -820,14 +820,14 @@ def emit_batch_report(
 def run_batch_pipeline(
     cfg: CliConfig,
 ) -> result<i64, AisError> effect net, fs, io, alloc, thread, time {
-    val acq = stage_acquire_batch(cfg)?
+    val acq = stage_acquire_batch(cfg.clone())?
     val eng0 = init_pilot_engine(cfg.state_dir)
     if eng0.loaded_from_disk {
         println(f"Loaded persisted POMDP priors: {eng0.state_path}")
     }
-    val sensed = stage_sense_and_pilot_batch(acq, eng0, cfg.offline)
+    val sensed = stage_sense_and_pilot_batch(acq.clone(), eng0, cfg.offline)
     val saved_path = save_pilot_engine(sensed.1, cfg.state_dir)?
-    val summary = build_fleet_summary(acq.witness.corridor, cfg.corridor, sensed.0, saved_path)
+    val summary = build_fleet_summary(acq.witness.corridor.clone(), cfg.corridor, sensed.0.clone(), saved_path)
     val witness = AisGovernedWitness { summary: summary }
     val cert = seal_stage(witness, sensed.0.container)
     return emit_batch_report(cfg, acq, cert)
@@ -873,14 +873,14 @@ def acquire_singleton_contact(
 def run_singleton_pipeline(
     cfg: CliConfig,
 ) -> result<i64, AisError> effect net, fs, io, alloc, thread {
-    val pair = acquire_singleton_contact(cfg)?
+    val pair = acquire_singleton_contact(cfg.clone())?
     val env_raw: StageEnvelope<
         DecodedNmeaWitness,
         OptionBox,
         VesselContact
     > = StageEnvelope { witness: pair.0, container: pair.1 }
-    val target_opt = map_option_gen(env_raw.container.maybe, |c: VesselContact| c)
-    val opt_label = render_bounded(target_opt)
+    val target_opt = map_option_gen(env_raw.container.maybe.clone(), |c: VesselContact| c)
+    val opt_label = render_bounded(target_opt.clone())
     val tgt = when target_opt {
         some(v) => v,
         none => {
@@ -890,11 +890,11 @@ def run_singleton_pipeline(
     val eng0 = init_pilot_engine(cfg.state_dir)
     val enc = compute_encounter_cpa(env_raw.witness.own_ship, tgt)
     val wx_t = fetch_weather_step(tgt.lat.deg, tgt.lon.deg, cfg.offline)
-    val step = evaluate_contact(eng0, tgt, enc, wx_t.0)
+    val step = evaluate_contact(eng0, tgt, enc.clone(), wx_t.0.clone())
     val saved_path = save_pilot_engine(step.engine, cfg.state_dir)?
     val dec_box = map_single_gen(SingleBox { value: step.decision }, |d: SentinelDecision| d)
     val d_list: list<SentinelDecision> = list()
-    list_push(d_list, dec_box.value)
+    list_push(d_list, dec_box.value.clone())
     val summary = FleetSummary {
         corridor: env_raw.witness.corridor,
         corridor_kind: CorridorKind.CustomCoord,
@@ -907,12 +907,12 @@ def run_singleton_pipeline(
         pomdp_saved_path: saved_path,
         observed_at_iso: wx_t.1,
     }
-    val cert = seal_stage(AisGovernedWitness { summary: summary }, dec_box)
-    println(render_bounded(SingleBox { value: cert.witness.summary }))
+    val cert = seal_stage(AisGovernedWitness { summary: summary.clone() }, dec_box)
+    println(render_bounded(SingleBox { value: cert.witness.summary.clone() }))
     println(
-        f"HKT Container : {env_raw.container.container_kind()} -> {cert.payload.container_kind()} | {opt_label} (n={cert.payload.cardinality()})",
+        f"HKT Container : {env_raw.container.container_kind()} -> {cert.payload.clone().container_kind()} | {opt_label} (n={cert.payload.clone().cardinality()})",
     )
-    println(render_bounded(cert.payload))
+    println(render_bounded(cert.payload.clone()))
     if len(cfg.json_path) > 0 {
         val written = write_sentinel_json(summary, d_list, cfg.json_path)?
         println(f"Wrote JSON report: {written}")
@@ -1010,13 +1010,13 @@ def evaluate_empty_live_weather(
     engine_in: PilotEngine,
     wx_cache: WeatherGridCache,
 ) -> ConsoleEvalResult effect net, alloc, io, thread, time {
-    val own = acq.env.witness.own_ship
+    val own = acq.env.witness.own_ship.clone()
     val empty_decs: list<SentinelDecision> = list()
     val wx_t = fetch_weather_step_cached(wx_cache, own.lat.deg, own.lon.deg, cfg.offline)
     val wx = wx_t.0
-    val obs = fmt_obs_line(acq, wx_t.1)
+    val obs = fmt_obs_line(acq.clone(), wx_t.1)
     val summary = FleetSummary {
-        corridor: acq.env.witness.corridor,
+        corridor: acq.env.witness.corridor.clone(),
         corridor_kind: cfg.corridor,
         waypoint_count: 0,
         override_count: 0,
@@ -1041,7 +1041,7 @@ def evaluate_empty_live_weather(
     }
 }
 
-def to_i64_tenths_str(scaled: str) -> str effect alloc {
+def to_i64_tenths_str(scaled: &str) -> str effect alloc {
     val n = len(scaled)
     if n <= 1 {
         return f"0.{scaled}"
@@ -1069,7 +1069,7 @@ def assemble_fleet_summary(
         max_gust_kn: base_sum.max_gust_kn,
         avg_health: base_sum.avg_health,
         pomdp_saved_path: base_sum.pomdp_saved_path,
-        observed_at_iso: fmt_obs_line(acq, base_sum.observed_at_iso),
+        observed_at_iso: fmt_obs_line(acq.clone(), base_sum.observed_at_iso),
         feed_source: acq.feed_source,
         feed_ok: acq.feed_ok,
     }
@@ -1089,7 +1089,7 @@ def acquire_with_anchor_prewarm(
         cfg.custom_label,
     )
     val key = wx_cell_key(anchor.lat.deg, anchor.lon.deg)
-    val has_fresh = is_some(wx_cache_find_fresh(caches.weather, key, now_ms()))
+    val has_fresh = is_some(wx_cache_find_fresh(caches.weather.clone(), key, now_ms()))
     if has_fresh {
         return acquire_corridor_with_meta(cfg, caches.vessels)
     }
@@ -1113,19 +1113,19 @@ def evaluate_console_cached(
     tick_num: i64,
     caches: LiveCaches,
 ) -> (result<ConsoleEvalResult, AisError>, LiveCaches) effect net, fs, io, alloc, thread, time {
-    val acq = when acquire_with_anchor_prewarm(cfg, caches) {
+    val acq = when acquire_with_anchor_prewarm(cfg.clone(), caches.clone()) {
         ok(r) => r,
         err(e) => {
             return (err(e), caches)
         },
     }
-    val next_caches = LiveCaches { vessels: acq.cache, weather: caches.weather }
+    val next_caches = LiveCaches { vessels: acq.cache.clone(), weather: caches.weather.clone() }
     if !cfg.offline && list_len(acq.env.container.items) == 0 {
         return (ok(evaluate_empty_live_weather(acq, cfg, engine_in, caches.weather)), next_caches)
     }
-    val env_step = if cfg.offline { advance_corridor_env(acq.env, tick_num) } else { acq.env }
-    val sea_pair = stage_sense_and_pilot_cached(env_step, engine_in, caches.weather, cfg.offline)
-    val summary = assemble_fleet_summary(cfg, env_step.witness.corridor, acq, sea_pair.0)
+    val env_step = if cfg.offline { advance_corridor_env(acq.env.clone(), tick_num) } else { acq.env }
+    val sea_pair = stage_sense_and_pilot_cached(env_step.clone(), engine_in, caches.weather, cfg.offline)
+    val summary = assemble_fleet_summary(cfg, env_step.witness.corridor, acq.clone(), sea_pair.0.clone())
     return (
         ok(
             ConsoleEvalResult {
@@ -1162,7 +1162,7 @@ def run_gui_headless(
     cfg: CliConfig,
 ) -> result<i64, AisError> effect net, fs, io, ffi, alloc, random, thread, time {
     val eng = init_pilot_engine(cfg.state_dir)
-    val snap = evaluate_console_full(cfg, eng, 0, vessel_cache_new()).0?
+    val snap = evaluate_console_full(cfg.clone(), eng, 0, vessel_cache_new()).0?
     val base_st = init_console_state(snap.summary, snap.own_ship, snap.decisions, cfg.offline)
     val st = ConsoleState {
         corridor: base_st.corridor,
@@ -1174,7 +1174,7 @@ def run_gui_headless(
         alerts_only: base_st.alerts_only,
         paused: base_st.paused,
         loading: false,
-        feed_status: snap.status_note,
+        feed_status: snap.status_note.clone(),
         summary: base_st.summary,
         own_ship: base_st.own_ship,
         decisions: base_st.decisions,
@@ -1182,7 +1182,7 @@ def run_gui_headless(
         cpa_history: base_st.cpa_history,
     }
     var tree = ui_new()
-    val root = build_ais_console_tree(st, tree)
+    val root = build_ais_console_tree(st, &mut tree)
     tree = ui_layout(ui_set_root(tree, root), 1280.0, 800.0)
     val out_path = if len(cfg.gui_snapshot_path) > 0 {
         cfg.gui_snapshot_path
@@ -1210,8 +1210,8 @@ def run_web_mirror(
     cfg: CliConfig,
 ) -> result<i64, AisError> effect net, fs, io, alloc, random, thread, time {
     val eng = init_pilot_engine(cfg.state_dir)
-    val snap = evaluate_console_full(cfg, eng, 0, vessel_cache_new()).0?
-    val base_st = init_console_state(snap.summary, snap.own_ship, snap.decisions, cfg.offline)
+    val snap = evaluate_console_full(cfg.clone(), eng, 0, vessel_cache_new()).0?
+    val base_st = init_console_state(snap.summary.clone(), snap.own_ship, snap.decisions.clone(), cfg.offline)
     val st = ConsoleState {
         corridor: base_st.corridor,
         offline: base_st.offline,
@@ -1230,7 +1230,7 @@ def run_web_mirror(
         cpa_history: base_st.cpa_history,
     }
     var tree = ui_new()
-    val root = build_ais_console_tree(st, tree)
+    val root = build_ais_console_tree(st, &mut tree)
     tree = ui_layout(ui_set_root(tree, root), 1280.0, 800.0)
     val html_resp = ui_http_mirror_response(tree, "AIS Sentinel - Maritime Radar Console")
     val json_resp = http_response(200, "OK", render_sentinel_json(snap.summary, snap.decisions))
@@ -1278,7 +1278,7 @@ def drain_worker_cmds(cmd_ch: chan<WorkerCmd>, ws_in: WorkerState) -> WorkerStat
     while keep_draining {
         when chan_try_recv(cmd_ch) {
             some(cmd) => {
-                ws = apply_worker_cmd(ws, cmd)
+                ws = apply_worker_cmd(ws, cmd.clone())
             },
             none => {
                 keep_draining = false
@@ -1308,7 +1308,7 @@ def wait_worker_interval(
     return ws
 }
 
-def clone_str_detached(s: str) -> str effect alloc {
+def clone_str_detached(s: &str) -> str effect alloc {
     if len(s) == 0 {
         return ""
     }
@@ -1325,7 +1325,7 @@ def clone_corridor_detached(k: CorridorKind) -> CorridorKind {
     }
 }
 
-def clone_nav_status_detached(ns: NavStatus) -> NavStatus {
+def clone_nav_status_detached(ns: &NavStatus) -> NavStatus {
     return when ns {
         NavStatus.UnderWayEngine => NavStatus.UnderWayEngine,
         NavStatus.AtAnchor => NavStatus.AtAnchor,
@@ -1449,7 +1449,7 @@ def clone_summary_detached(s: FleetSummary) -> FleetSummary effect alloc {
 
 def clone_tick_detached(
     tick_num: i64,
-    cfg: CliConfig,
+    cfg: &CliConfig,
     res: ConsoleEvalResult,
 ) -> TelemetryTick effect alloc {
     val decs: list<SentinelDecision> = list()
@@ -1498,7 +1498,7 @@ def clone_caches_shallow(src: LiveCaches) -> LiveCaches effect alloc {
     }
 }
 
-def sync_vessels_detached(dst: VesselMetaCache, src: VesselMetaCache) -> i64 effect alloc {
+def sync_vessels_detached(dst: VesselMetaCache, src: &VesselMetaCache) -> i64 effect alloc {
     val start = list_len(dst.mmsis)
     for i in start..list_len(src.mmsis) {
         if list_len(dst.mmsis) >= 512 {
@@ -1510,7 +1510,7 @@ def sync_vessels_detached(dst: VesselMetaCache, src: VesselMetaCache) -> i64 eff
     return 0
 }
 
-def sync_weather_detached(dst: WeatherGridCache, src: WeatherGridCache) -> i64 effect alloc {
+def sync_weather_detached(dst: WeatherGridCache, src: &WeatherGridCache) -> i64 effect alloc {
     val orig = list_len(dst.keys)
     val total = list_len(src.keys)
     for i in 0..total {
@@ -1559,9 +1559,9 @@ def eval_worker_tick_in_pool(
     caches: LiveCaches,
     tick_ch: chan<TelemetryTick>,
 ) -> WorkerState effect net, fs, io, alloc, thread, time {
-    val scratch = clone_caches_shallow(caches)
+    val scratch = clone_caches_shallow(caches.clone())
     val eng = pilot_engine_from_weights(ws.cfg.state_dir, weights)
-    val pair = evaluate_console_cached(ws.cfg, eng, ws.tick, scratch)
+    val pair = evaluate_console_cached(ws.cfg.clone(), eng, ws.tick, scratch)
     return when pair.0 {
         ok(res) => {
             val _ps = ui_frame_pool_pause()
@@ -1597,7 +1597,7 @@ def run_worker_tick(
     return next_ws
 }
 
-def worker_poll_ms(cfg: CliConfig) -> i64 {
+def worker_poll_ms(cfg: &CliConfig) -> i64 {
     if cfg.offline {
         return 800
     }
@@ -1631,11 +1631,11 @@ def spawn_telemetry_worker(
                 ws = drain_worker_cmds(cmd_ch, ws)
             }
             if !ws.stop && (ws.force_now || !ws.paused) {
-                ws = run_worker_tick(ws, weights, caches, tick_ch)
+                ws = run_worker_tick(ws, weights, &mut caches, tick_ch)
             }
             ws = drain_worker_cmds(cmd_ch, ws)
             if !ws.stop && !ws.force_now {
-                ws = wait_worker_interval(cmd_ch, stop_ch, ws, worker_poll_ms(ws.cfg))
+                ws = wait_worker_interval(cmd_ch, stop_ch, ws.clone(), worker_poll_ms(ws.cfg))
             }
         }
     }
@@ -1650,7 +1650,7 @@ def build_initial_desktop_console(
     AisError
 > effect net, fs, io, alloc, random, thread, throw, time {
     if cfg.offline || len(cfg.nmea_file) > 0 {
-        val snap = evaluate_console_full(cfg, eng_in, 0, vessel_cache_new()).0?
+        val snap = evaluate_console_full(cfg.clone(), eng_in, 0, vessel_cache_new()).0?
         val st0 = init_console_state(snap.summary, snap.own_ship, snap.decisions, cfg.offline)
         return ok(
             (
@@ -1696,7 +1696,7 @@ def build_initial_desktop_console(
         feed_source: "connecting",
         feed_ok: true,
     }
-    val st0 = init_console_state(init_sum, anchor, empty_decs, false)
+    val st0 = init_console_state(init_sum, anchor.clone(), empty_decs.clone(), false)
     return ok(
         (
             ConsoleState {
@@ -1741,7 +1741,7 @@ record DesktopGuiCtx {
 def drain_pending_ticks(
     tick_ch: chan<TelemetryTick>,
     console_in: ConsoleState,
-    cfg: CliConfig,
+    cfg: &CliConfig,
 ) -> (ConsoleState, bool) effect alloc {
     var st = console_in
     var received = false
@@ -1750,7 +1750,7 @@ def drain_pending_ticks(
         when chan_try_recv(tick_ch) {
             some(t) => {
                 if corridor_eq_cfg(t.corridor, cfg.corridor) && t.offline == cfg.offline {
-                    st = console_with_tick(st, t)
+                    st = console_with_tick(st, t.clone())
                     received = true
                 }
             },
@@ -1764,30 +1764,30 @@ def drain_pending_ticks(
 
 def paint_console_in_pool(
     console: ConsoleState,
-    ui_st: UiState,
+    ui_st: &UiState,
     buf: DrawBuffer,
     size: UiSize,
 ) -> i64 effect ffi, alloc {
     var tree = ui_new()
-    val root = build_ais_console_tree(console, tree)
+    val root = build_ais_console_tree(console, &mut tree)
     tree = ui_layout(ui_set_root(tree, root), size.w, size.h)
     val _painted = ui_paint(tree, ui_st, buf)
     return 0
 }
 
 def render_desktop_pooled(
-    env: DesktopGuiEnv,
+    env: &DesktopGuiEnv,
     ctx: DesktopGuiCtx,
     size: UiSize,
 ) -> DesktopGuiCtx effect ffi, alloc {
     val pool = ui_frame_pool_begin()
-    val _ok = paint_console_in_pool(ctx.console, ctx.ui_st, ctx.buf, size)
+    val _ok = paint_console_in_pool(ctx.console.clone(), ctx.ui_st, ctx.buf, size)
     val _freed = ui_frame_pool_destroy(pool)
     val _sub = ui_native_submit(env.lib, ctx.buf)
     val clean_ui = ui_state_mark_clean(ctx.ui_st)
     return DesktopGuiCtx {
         console: ctx.console,
-        ui_st: clean_ui,
+        ui_st: clean_ui.clone(),
         cfg: ctx.cfg,
         buf: ctx.buf,
         last_w: size.w,
@@ -1800,14 +1800,14 @@ def render_desktop_pooled(
 def eval_events_in_pool(
     pool: i64,
     ctx: DesktopGuiCtx,
-    events: list<HostEvent>,
+    events: &list<HostEvent>,
     size: UiSize,
     out_ui: list<UiState>,
 ) -> i64 effect ffi, alloc {
     var tree = ui_new()
-    val root = build_ais_console_tree(ctx.console, tree)
+    val root = build_ais_console_tree(ctx.console.clone(), &mut tree)
     tree = ui_layout(ui_set_root(tree, root), size.w, size.h)
-    val next_ui = ui_process_events(tree, ui_clear_events(ctx.ui_st), events)
+    val next_ui = ui_process_events(tree.clone(), ui_clear_events(ctx.ui_st), events)
     val picked = pick_radar_mmsi(ctx.console, next_ui, tree)
     val _p = ui_frame_pool_pause()
     val clean_ui = ui_state_detach(next_ui)
@@ -1817,7 +1817,7 @@ def eval_events_in_pool(
 }
 
 def handle_desktop_events(
-    env: DesktopGuiEnv,
+    env: &DesktopGuiEnv,
     ctx: DesktopGuiCtx,
     size: UiSize,
     poll_ms: i64,
@@ -1829,17 +1829,17 @@ def handle_desktop_events(
         return ctx
     }
     val out_ui: list<UiState> = list()
-    val picked = eval_events_in_pool(pool, ctx, events, size, out_ui)
+    val picked = eval_events_in_pool(pool, ctx.clone(), events, size, &mut out_ui)
     val next_ui = if list_len(out_ui) > 0 { list_get(out_ui, 0) } else { ctx.ui_st }
     // The UiState pushed into out_ui was detached onto the main heap; the
     // event list, HostEvent records and transient trees die with the pool.
     val _d = ui_frame_pool_destroy(pool)
-    val next_console = apply_console_ui_with_pick(ctx.console, next_ui, picked)
-    val sync = dispatch_ui_to_worker(ctx.console, next_console, next_ui, ctx.cfg, env.cmd_ch)
+    val next_console = apply_console_ui_with_pick(ctx.console.clone(), next_ui, picked)
+    val sync = dispatch_ui_to_worker(ctx.console, next_console.clone(), next_ui, ctx.cfg, env.cmd_ch)
     val settled_ui = ui_clear_events(sync.1)
     return DesktopGuiCtx {
         console: next_console,
-        ui_st: settled_ui,
+        ui_st: settled_ui.clone(),
         cfg: sync.0,
         buf: ctx.buf,
         last_w: ctx.last_w,
@@ -1849,7 +1849,7 @@ def handle_desktop_events(
     }
 }
 
-def desktop_gui_step(env: DesktopGuiEnv, ctx: DesktopGuiCtx) -> DesktopGuiCtx effect ffi, alloc {
+def desktop_gui_step(env: &DesktopGuiEnv, ctx: DesktopGuiCtx) -> DesktopGuiCtx effect ffi, alloc {
     val metrics = ui_native_metrics(env.lib)
     if !metrics.is_open || ctx.ui_st.close_requested {
         return DesktopGuiCtx {
@@ -1863,7 +1863,7 @@ def desktop_gui_step(env: DesktopGuiEnv, ctx: DesktopGuiCtx) -> DesktopGuiCtx ef
             running: false,
         }
     }
-    val drained = drain_pending_ticks(env.tick_ch, ctx.console, ctx.cfg)
+    val drained = drain_pending_ticks(env.tick_ch, ctx.console.clone(), ctx.cfg)
     val vw = if metrics.width > 100.0 { metrics.width } else { 1280.0 }
     val vh = if metrics.height > 100.0 { metrics.height } else { 800.0 }
     val size = UiSize { w: vw, h: vh }
@@ -1898,14 +1898,14 @@ def desktop_gui_step(env: DesktopGuiEnv, ctx: DesktopGuiCtx) -> DesktopGuiCtx ef
 }
 
 def dispatch_ui_to_worker(
-    prev_st: ConsoleState,
+    prev_st: &ConsoleState,
     next_st: ConsoleState,
     ui_st: UiState,
     cfg_in: CliConfig,
     cmd_ch: chan<WorkerCmd>,
 ) -> (CliConfig, UiState) effect alloc {
     val next_ui = if ui_st.dispatched_action == "clear_filter" {
-        ui_state_set_text(ui_st, "inp_filter", "")
+        ui_state_set_text(&mut ui_st, "inp_filter", "")
     } else {
         ui_st
     }
@@ -1949,7 +1949,7 @@ def dispatch_ui_to_worker(
 def run_desktop_gui(
     cfg: CliConfig,
 ) -> result<i64, AisError> effect net, fs, io, ffi, alloc, thread, time {
-    val init_pair = build_initial_desktop_console(cfg, init_pilot_engine(cfg.state_dir))?
+    val init_pair = build_initial_desktop_console(cfg.clone(), init_pilot_engine(cfg.state_dir))?
     var console = init_pair.0
     val eng = init_pair.1
     val opened = ui_open_native_host(
@@ -1968,12 +1968,12 @@ def run_desktop_gui(
     val tick_ch: chan<TelemetryTick> = channel(-1)
     val cmd_ch: chan<WorkerCmd> = channel(32)
     val stop_ch: chan<i64> = channel(1)
-    val _w = spawn_telemetry_worker(cfg, eng, tick_ch, cmd_ch, stop_ch)
+    val _w = spawn_telemetry_worker(cfg.clone(), eng.clone(), tick_ch, cmd_ch, stop_ch)
     val env = DesktopGuiEnv { lib: lib, tick_ch: tick_ch, cmd_ch: cmd_ch }
     var ctx = DesktopGuiCtx {
         console: console,
         ui_st: ui_state_new(),
-        cfg: cfg,
+        cfg: cfg.clone(),
         buf: draw_buf_new(32768),
     }
     while ctx.running {
@@ -2038,19 +2038,19 @@ def test_cli_gui_flags() -> i64 effect alloc, throw {
 def test_hkt_and_typestate_ais() -> i64 effect net, fs, io, alloc, thread, throw, time {
     val cfg = CliConfig { corridor: CorridorKind.DoverStrait, offline: true }
     val acq = unwrap(stage_acquire_batch(cfg))
-    assert(acq.container.is_populated())
+    assert(acq.container.clone().is_populated())
     val eng0 = init_pilot_engine("")
-    val sensed = stage_sense_and_pilot_batch(acq, eng0, true)
+    val sensed = stage_sense_and_pilot_batch(acq.clone(), eng0, true)
     assert(sensed.1.eval_count == 3)
     val summary = build_fleet_summary(
         acq.witness.corridor,
         CorridorKind.DoverStrait,
-        sensed.0,
+        sensed.0.clone(),
         "mem",
     )
     val cert = seal_stage(AisGovernedWitness { summary: summary }, sensed.0.container)
-    assert(cert.payload.cardinality() == 3)
-    assert(contains(render_bounded(SingleBox { value: cert.witness.summary }), "dover_strait"))
+    assert(cert.payload.clone().cardinality() == 3)
+    assert(contains(render_bounded(SingleBox { value: cert.witness.summary.clone() }), "dover_strait"))
     return 0
 }
 

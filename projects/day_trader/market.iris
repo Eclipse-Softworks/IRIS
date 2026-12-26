@@ -1,0 +1,1753 @@
+// Real Multi-Asset Market Data:
+// - Crypto (BTCZAR, ETHZAR, SOLZAR): VALR live bid/ask + Luno fallback + Binance historical klines * VALR USDTZAR
+// - Forex (USDZAR, EURUSD, GBPUSD, GBPZAR) & Stocks (NVDA, SPY, AAPL, NPN.JO, FSR.JO): Yahoo Finance v8 live + OHLCV
+// All portfolios accounted in South African Rands (`R`) with asset-class realistic fees, spreads, SHORTs, & ATR trailing stops.
+
+bring std.math
+bring std.http
+bring std.crypto
+
+pub const FEE_BPS: f64 = 10.0
+pub const SLIPPAGE_BPS: f64 = 4.0
+pub const MAX_DD_LIMIT_PCT: f64 = 5.0
+pub const MAX_POS_FRAC: f64 = 0.40
+
+/// Live top-of-book quote from VALR, Luno, Yahoo Finance Forex/Equities, or simulated fallback.
+pub copy record MarketQuote {
+    ok: bool = false,
+    bid: f64 = 0.0,
+    ask: f64 = 0.0,
+    last: f64 = 0.0,
+    volume: f64 = 0.0,
+    spread_bps: f64 = 10.0,
+    source_id: i64 = 0,
+    quote_time: i64 = 0,
+    session_start: i64 = 0,
+    session_end: i64 = 0,
+}
+
+/// Return the live mark price for bar formation: orderbook midpoint `(bid + ask) / 2` for live
+/// crypto orderbooks (VALR/Luno) so ticks track orderbook moves even when `lastTradedPrice` is quiet,
+/// and `last` for Yahoo Forex/Equity quotes.
+pub def quote_mark_price(q: MarketQuote) -> f64 {
+    if (q.source_id == 1 || q.source_id == 2) && q.bid > 0.0 && q.ask > 0.0 {
+        return (q.bid + q.ask) * 0.5
+    }
+    return q.last
+}
+
+/// Check whether `q`'s exchange regular trading session is currently open at Unix epoch `now_sec`.
+/// 24/7 crypto feeds and minimal test payloads without session bounds always return `true`.
+pub def is_quote_market_open(q: MarketQuote, now_sec: i64) -> bool {
+    if q.session_start > 0 && q.session_end > 0 && now_sec > 1000000000 {
+        return now_sec >= q.session_start && now_sec < q.session_end
+    }
+    return true
+}
+
+/// Single OHLCV candlestick bar with regime tag.
+pub copy record Bar {
+    idx: i64 = 0,
+    open: f64 = 830000.0,
+    high: f64 = 830000.0,
+    low: f64 = 830000.0,
+    close: f64 = 830000.0,
+    volume: f64 = 100.0,
+    regime: i64 = 1,
+}
+
+/// Paper trading account state in South African Rands (`R`), supporting LONG (`pos_qty > 0`)
+/// and SHORT (`pos_qty < 0` with `short_collateral`), trailing stops, and Profit Factor stats.
+pub copy record Account {
+    starting_cash: f64 = 10000.0,
+    cash: f64 = 10000.0,
+    pos_qty: f64 = 0.0,
+    short_collateral: f64 = 0.0,
+    avg_entry: f64 = 0.0,
+    stop_price: f64 = 0.0,
+    take_profit: f64 = 0.0,
+    trail_dist_bps: f64 = 0.0,
+    peak_equity: f64 = 10000.0,
+    max_drawdown_pct: f64 = 0.0,
+    realized_pnl: f64 = 0.0,
+    gross_profit: f64 = 0.0,
+    gross_loss: f64 = 0.0,
+    fees_paid: f64 = 0.0,
+    total_trades: i64 = 0,
+    winning_trades: i64 = 0,
+    losing_trades: i64 = 0,
+    consecutive_losses: i64 = 0,
+    fee_bps: f64 = FEE_BPS,
+    slip_bps: f64 = SLIPPAGE_BPS,
+}
+
+/// Cryptographically signed execution record for one filled buy or sell order.
+pub record TradeFill {
+    bar_idx: i64 = 0,
+    side: str = "BUY",
+    price: f64 = 0.0,
+    qty: f64 = 0.0,
+    fee: f64 = 0.0,
+    pnl: f64 = 0.0,
+    gen: i64 = 1,
+    reason: str = "",
+    sig_short: str = "",
+}
+
+/// Multi-regime geometric + mean-reverting bar generator (offline fallback).
+pub copy record SimMarket {
+    seed: i64 = 133742,
+    price: f64 = 830000.0,
+    anchor: f64 = 830000.0,
+    regime: i64 = 1,
+    regime_left: i64 = 18,
+    bar_idx: i64 = 0,
+}
+
+def fmt_dec(prefix: &str, v: f64, places: i64) -> str effect alloc {
+    val neg = v < 0.0
+    val av = if neg { -v } else { v }
+    val mul = if places == 4 { 10000.0 } else { 100.0 }
+    val idiv = if places == 4 { 10000 } else { 100 }
+    val units = (av * mul + 0.5) to i64
+    val whole = units / idiv
+    val rem = units % idiv
+    var r_str = to_str(rem)
+    while len(r_str) < places {
+        r_str = "0" + r_str
+    }
+    val sign = if neg { "-" + prefix } else { prefix }
+    return sign + to_str(whole) + "." + r_str
+}
+
+/// Format an amount cleanly in South African Rands (`R10000.00` / `-R42.50`).
+pub def fmt_zar(v: f64) -> str effect alloc {
+    return fmt_dec("R", v, 2)
+}
+
+/// Return asset class code: `0` = Crypto, `1` = Forex, `2` = Stocks (US & JSE).
+pub def asset_class_of(symbol: &str) -> i64 {
+    if symbol == "BTCZAR" || symbol == "ETHZAR" || symbol == "SOLZAR" {
+        return 0
+    }
+    if symbol == "USDZAR"
+        || symbol == "EURUSD"
+        || symbol == "GBPUSD"
+        || symbol == "GBPZAR"
+        || is_some(find(symbol, "=X")) {
+        return 1
+    }
+    return 2
+}
+
+/// Return readable asset class name (`"CRYPTO"`, `"FOREX"`, `"STOCK"`).
+pub def asset_class_name(cls: i64) -> str {
+    if cls == 0 {
+        return "CRYPTO"
+    }
+    if cls == 1 {
+        return "FOREX"
+    }
+    return "STOCK"
+}
+
+/// Return realistic `(fee_bps, half_spread_slip_bps)` for a market symbol.
+pub def asset_cost_bps(symbol: &str) -> (f64, f64) {
+    val cls = asset_class_of(symbol)
+    if cls == 0 {
+        return (10.0, 4.0)
+    }
+    if cls == 1 {
+        if symbol == "USDZAR" || symbol == "GBPZAR" || symbol == "USDZAR=X" {
+            return (1.0, 5.0)
+        }
+        return (0.5, 1.5)
+    }
+    if is_some(find(symbol, ".JO")) {
+        return (10.0, 4.0)
+    }
+    return (2.0, 2.5)
+}
+
+/// Map friendly ticker symbol to Yahoo Finance v8 chart identifier.
+pub def to_yahoo_symbol(symbol: str) -> str {
+    if symbol == "USDZAR" {
+        return "USDZAR=X"
+    }
+    if symbol == "EURUSD" {
+        return "EURUSD=X"
+    }
+    if symbol == "GBPUSD" {
+        return "GBPUSD=X"
+    }
+    if symbol == "GBPZAR" {
+        return "GBPZAR=X"
+    }
+    return symbol
+}
+
+/// Format an asset's native market price accurately (`R` for ZAR/JSE, 4dp for FX, `$` for US stocks).
+pub def fmt_asset_price(symbol: &str, px: f64) -> str effect alloc {
+    val cls = asset_class_of(symbol)
+    if cls == 0 {
+        return fmt_zar(px)
+    }
+    if cls == 1 {
+        if symbol == "USDZAR" || symbol == "GBPZAR" || symbol == "USDZAR=X" {
+            return fmt_dec("R", px, 4)
+        }
+        return fmt_dec("", px, 4)
+    }
+    if is_some(find(symbol, ".JO")) {
+        return fmt_zar(px)
+    }
+    return fmt_dec("$", px, 2)
+}
+
+/// Return short venue badge (`"VALR"`, `"LUNO"`, `"YAHOO-FX"`, `"YAHOO-EQ"`, `"JSE-LIVE"`, `"SIM"`).
+pub def quote_source_name(source_id: i64) -> str {
+    if source_id == 1 {
+        return "VALR"
+    }
+    if source_id == 2 {
+        return "LUNO"
+    }
+    if source_id == 3 {
+        return "YAHOO-FX"
+    }
+    if source_id == 4 {
+        return "YAHOO-EQ"
+    }
+    if source_id == 5 {
+        return "JSE-LIVE"
+    }
+    return "SIM"
+}
+
+/// Advance deterministic LCG RNG safely using wrapping integer arithmetic.
+pub def lcg_next(seed: i64) -> (i64, f64) {
+    val a = wrapping_mul(seed, 6364136223846793005)
+    val next = wrapping_add(a, 1442695040888963407)
+    val bits = band(shr(next, 16), 0x7fffffff)
+    val u = (to_f64(bits) + 0.5) / 2147483648.0
+    return (next, u)
+}
+
+/// Return a human-readable label for a market regime (`0..3`).
+pub def regime_name(regime: i64) -> str {
+    if regime == 0 {
+        return "BULL TREND"
+    }
+    if regime == 1 {
+        return "CHOP RANGE"
+    }
+    if regime == 2 {
+        return "BEAR VOL"
+    }
+    return "BREAKOUT"
+}
+
+/// Initialize a multi-regime market simulator in ZAR.
+pub def sim_market_new(seed: i64, start_price: f64) -> SimMarket {
+    return SimMarket {
+        seed: if seed == 0 { 133742 } else { seed },
+        price: start_price,
+        anchor: start_price,
+        regime: 0,
+        regime_left: 24,
+        bar_idx: 0,
+    }
+}
+
+/// Generate the next OHLCV bar cleanly across trending bull, chop, bear pullback, and breakout regimes.
+pub def sim_market_next_bar(m: SimMarket) -> (SimMarket, Bar) {
+    var seed = m.seed
+    var reg = m.regime
+    var left = m.regime_left - 1
+    var anchor = m.anchor
+    if left <= 0 {
+        val (s0, u_reg) = lcg_next(seed)
+        seed = s0
+        val pick = ((u_reg * 100.0) to i64) % 10
+        reg = if pick < 3 {
+            0
+        } else if pick < 6 {
+            1
+        } else if pick < 8 {
+            2
+        } else {
+            3
+        }
+        val (s1, u_len) = lcg_next(seed)
+        seed = s1
+        left = 18 + ((u_len * 24.0) to i64)
+        anchor = m.price
+    }
+
+    val (s2, u1) = lcg_next(seed)
+    val (s3, u2) = lcg_next(s2)
+    val (s4, u3) = lcg_next(s3)
+    seed = s4
+
+    val n = (u1 + u2 - 1.0) * 1.25
+    val vol = if reg == 0 {
+        0.0042
+    } else if reg == 1 {
+        0.0032
+    } else if reg == 2 {
+        0.0068
+    } else {
+        0.0052
+    }
+    val drift = if reg == 0 {
+        0.0024
+    } else if reg == 1 {
+        ((anchor - m.price) / anchor) * 0.14
+    } else if reg == 2 {
+        -0.0022
+    } else {
+        0.0036
+    }
+
+    val open = m.price
+    val ret = drift + vol * n
+    val close_raw = open * (1.0 + ret)
+    val close = if close_raw < 10.0 { 10.0 } else { close_raw }
+
+    val wick_up = open * vol * (0.30 + u3 * 0.70)
+    val wick_dn = open * vol * (0.30 + (1.0 - u3) * 0.70)
+    val hi_body = if open > close { open } else { close }
+    val lo_body = if open < close { open } else { close }
+    val high = hi_body + wick_up
+    val low = if lo_body - wick_dn < 1.0 { 1.0 } else { lo_body - wick_dn }
+    val volume = 800.0 + abs(ret) * 120000.0 + u3 * 300.0
+
+    val idx = m.bar_idx + 1
+    val next_m = SimMarket {
+        seed: seed,
+        price: close,
+        anchor: anchor,
+        regime: reg,
+        regime_left: left,
+        bar_idx: idx,
+    }
+    val bar = Bar {
+        idx: idx,
+        open: open,
+        high: high,
+        low: low,
+        close: close,
+        volume: volume,
+        regime: reg,
+    }
+    return (next_m, bar)
+}
+
+def parse_f64_or_neg(s: &str) -> f64 {
+    var int_part = 0
+    var frac_part = 0
+    var frac_div = 1.0
+    var in_frac = false
+    var seen = false
+    for i in 0..len(s) {
+        val b = s.index(i)
+        if b == 46 {
+            in_frac = true
+        } else if b >= 48 && b <= 57 {
+            seen = true
+            val d = b - 48
+            if in_frac && frac_div < 100000000.0 {
+                frac_part = frac_part * 10 + d
+                frac_div = frac_div * 10.0
+            } else if !in_frac {
+                int_part = int_part * 10 + d
+            }
+        }
+    }
+    if seen {
+        return to_f64(int_part) + to_f64(frac_part) / frac_div
+    }
+    return -1.0
+}
+
+def extract_json_num_or_neg(raw: &str, key: &str) -> f64 effect alloc {
+    val pat_str = "\"" + key + "\":\""
+    val p1 = find(raw, pat_str)
+    if is_some(p1) {
+        val start = when p1 {
+            some(idx) => idx + len(pat_str),
+            none => 0,
+        }
+        val tail = slice(raw, start, len(raw))
+        return when find(tail, "\"") {
+            some(q) => parse_f64_or_neg(slice(tail, 0, q)),
+            none => -1.0,
+        }
+    }
+    val pat_num = "\"" + key + "\":"
+    val p2 = find(raw, pat_num)
+    if is_some(p2) {
+        val start = when p2 {
+            some(idx) => idx + len(pat_num),
+            none => 0,
+        }
+        var end_i = start
+        while end_i < len(raw) {
+            val ch = raw.index(end_i)
+            if (ch >= 48 && ch <= 57) || ch == 46 {
+                end_i = end_i + 1
+            } else {
+                break
+            }
+        }
+        if end_i > start {
+            return parse_f64_or_neg(slice(raw, start, end_i))
+        }
+    }
+    return -1.0
+}
+
+/// Parse a VALR `/marketsummary` JSON payload into a [`MarketQuote`].
+pub def parse_valr_quote_json(body: &str) -> MarketQuote effect alloc {
+    val bid = extract_json_num_or_neg(body, "bidPrice")
+    val ask = extract_json_num_or_neg(body, "askPrice")
+    val last = extract_json_num_or_neg(body, "lastTradedPrice")
+    val vol = extract_json_num_or_neg(body, "baseVolume")
+    if bid <= 0.0 || ask <= 0.0 || last <= 0.0 {
+        return MarketQuote {}
+    }
+    val spr = ((ask - bid) / last) * 10000.0
+    return MarketQuote {
+        ok: true,
+        bid: bid,
+        ask: ask,
+        last: last,
+        volume: if vol > 0.0 { vol } else { 0.0 },
+        spread_bps: if spr > 0.0 { spr } else { 1.0 },
+        source_id: 1,
+    }
+}
+
+/// Parse a Luno `/api/1/ticker` JSON payload into a [`MarketQuote`].
+pub def parse_luno_quote_json(body: &str) -> MarketQuote effect alloc {
+    val bid = extract_json_num_or_neg(body, "bid")
+    val ask = extract_json_num_or_neg(body, "ask")
+    val last = extract_json_num_or_neg(body, "last_trade")
+    val vol = extract_json_num_or_neg(body, "rolling_24_hour_volume")
+    if bid <= 0.0 || ask <= 0.0 || last <= 0.0 {
+        return MarketQuote {}
+    }
+    val spr = ((ask - bid) / last) * 10000.0
+    return MarketQuote {
+        ok: true,
+        bid: bid,
+        ask: ask,
+        last: last,
+        volume: if vol > 0.0 { vol } else { 0.0 },
+        spread_bps: if spr > 0.0 { spr } else { 1.0 },
+        source_id: 2,
+    }
+}
+
+/// Map ZAR pair (`"BTCZAR"`, `"ETHZAR"`, `"SOLZAR"`) to Luno ticker symbol.
+pub def to_luno_pair(pair: &str) -> str {
+    if pair == "BTCZAR" {
+        return "XBTZAR"
+    }
+    if pair == "ETHZAR" {
+        return "ETHZAR"
+    }
+    if pair == "SOLZAR" {
+        return "SOLZAR"
+    }
+    return "XBTZAR"
+}
+
+/// Map ZAR pair to Binance USDT spot symbol (`"BTCUSDT"`, `"ETHUSDT"`, `"SOLUSDT"`).
+pub def to_binance_usdt_pair(pair: &str) -> str {
+    if pair == "ETHZAR" {
+        return "ETHUSDT"
+    }
+    if pair == "SOLZAR" {
+        return "SOLUSDT"
+    }
+    return "BTCUSDT"
+}
+
+/// Fetch live South African Rand top-of-book quote from VALR public HTTPS API.
+pub def fetch_valr_quote(pair: &str) -> MarketQuote effect net, alloc {
+    val url = "https://api.valr.com/v1/public/" + pair + "/marketsummary"
+    val res = http_send(
+        HttpRequest {
+            method: "GET",
+            url: url,
+            headers: "User-Agent: iris-day-trader/1.0\r\n",
+            body: "",
+            timeout_ms: 3500,
+        },
+    )
+    return when res {
+        ok(r) => if r.status == 200 { parse_valr_quote_json(r.body) } else { MarketQuote {} },
+        err(_) => MarketQuote {},
+    }
+}
+
+/// Fetch live South African Rand top-of-book quote from Luno public HTTPS API.
+pub def fetch_luno_quote(pair: &str) -> MarketQuote effect net, alloc {
+    val lpair = to_luno_pair(pair)
+    val url = "https://api.luno.com/api/1/ticker?pair=" + lpair
+    val res = http_send(
+        HttpRequest {
+            method: "GET",
+            url: url,
+            headers: "User-Agent: iris-day-trader/1.0\r\n",
+            body: "",
+            timeout_ms: 3500,
+        },
+    )
+    return when res {
+        ok(r) => if r.status == 200 { parse_luno_quote_json(r.body) } else { MarketQuote {} },
+        err(_) => MarketQuote {},
+    }
+}
+
+/// Fetch live ZAR bid/ask/last quote from VALR, falling back automatically to Luno.
+pub def fetch_live_zar_quote(pair: &str) -> MarketQuote effect net, alloc {
+    val vq = fetch_valr_quote(pair.clone())
+    if vq.ok {
+        return vq
+    }
+    return fetch_luno_quote(pair)
+}
+
+/// Parse Binance `/api/v3/klines` JSON arrays into ZAR [`Bar`] candlesticks scaled by `fx_zar`.
+pub def parse_binance_klines_zar(body: &str, fx_zar: f64) -> list<Bar> effect alloc {
+    val bars: list<Bar> = list()
+    val scale = if fx_zar > 0.1 { fx_zar } else { 17.6 }
+    val n = len(body)
+    var depth = 0
+    var col = 0
+    var tok_start = -1
+    var open_v = -1.0
+    var high_v = -1.0
+    var low_v = -1.0
+    var close_v = -1.0
+    var vol_v = 0.0
+    var bar_idx = 0
+
+    for i in 0..n {
+        val ch = body.index(i)
+        if ch == 91 {
+            depth = depth + 1
+            if depth == 2 {
+                col = 0
+                tok_start = i + 1
+                open_v = -1.0
+                high_v = -1.0
+                low_v = -1.0
+                close_v = -1.0
+                vol_v = 0.0
+            }
+        } else if depth == 2 && (ch == 44 || ch == 93) {
+            if tok_start >= 0 && i > tok_start {
+                val raw_tok = slice(body, tok_start, i)
+                val parsed = parse_f64_or_neg(raw_tok)
+                if col == 1 {
+                    open_v = parsed * scale
+                } else if col == 2 {
+                    high_v = parsed * scale
+                } else if col == 3 {
+                    low_v = parsed * scale
+                } else if col == 4 {
+                    close_v = parsed * scale
+                } else if col == 5 {
+                    vol_v = if parsed > 0.0 { parsed } else { 0.0 }
+                }
+            }
+            if ch == 44 {
+                col = col + 1
+                tok_start = i + 1
+            } else {
+                // Closing `]` of this kline row
+                if open_v > 0.0 && high_v > 0.0 && low_v > 0.0 && close_v > 0.0 {
+                    bar_idx = bar_idx + 1
+                    val ret_bps = ((close_v - open_v) / open_v) * 10000.0
+                    val range_bps = ((high_v - low_v) / open_v) * 10000.0
+                    val reg = if ret_bps > 45.0 {
+                        3
+                    } else if ret_bps > 8.0 {
+                        0
+                    } else if ret_bps < -12.0 || range_bps > 75.0 {
+                        2
+                    } else {
+                        1
+                    }
+                    list_push(
+                        bars,
+                        Bar {
+                            idx: bar_idx,
+                            open: open_v,
+                            high: high_v,
+                            low: low_v,
+                            close: close_v,
+                            volume: vol_v,
+                            regime: reg,
+                        },
+                    )
+                }
+                depth = depth - 1
+                tok_start = -1
+            }
+        } else if ch == 93 {
+            if depth > 0 {
+                depth = depth - 1
+            }
+        }
+    }
+    return bars
+}
+
+/// Fetch real historical OHLCV candles from Binance (`interval`: `"5m"`, `"15m"`, `"1h"`),
+/// converted to South African Rands via live VALR `USDTZAR` FX & aligned to live VALR spot.
+pub def fetch_real_zar_candles(
+    pair: &str,
+    interval: &str,
+    limit: i64,
+) -> (list<Bar>, f64, MarketQuote) effect net, alloc {
+    val live_q = fetch_live_zar_quote(pair.clone())
+    val fx_q = fetch_valr_quote("USDTZAR")
+    val fx = if fx_q.ok && fx_q.last > 1.0 { fx_q.last } else { 17.6 }
+
+    val lim = if limit < 50 {
+        50
+    } else if limit > 1000 {
+        1000
+    } else {
+        limit
+    }
+    val b_pair = to_binance_usdt_pair(pair)
+    val url = "https://api.binance.com/api/v3/klines?symbol="
+        + b_pair
+        + "&interval="
+        + interval
+        + "&limit="
+        + to_str(lim)
+    val res = http_send(
+        HttpRequest {
+            method: "GET",
+            url: url,
+            headers: "User-Agent: iris-day-trader/1.0\r\n",
+            body: "",
+            timeout_ms: 8000,
+        },
+    )
+    val raw_bars = when res {
+        ok(r) => if r.status == 200 { parse_binance_klines_zar(r.body, fx) } else { list() },
+        err(_) => list(),
+    }
+
+    val nb = list_len(raw_bars)
+    if nb == 0 || !live_q.ok {
+        return (raw_bars, fx, live_q)
+    }
+
+    // Rebase historical USDT*FX candles smoothly to exact live VALR/Luno ZAR mark price
+    // (preserves true percentage returns & volatility while reflecting RSA local premium/discount).
+    val last_c = list_get(raw_bars, nb - 1).close
+    val mark_px = quote_mark_price(live_q)
+    val basis = if last_c > 0.0 && mark_px > 0.0 { mark_px / last_c } else { 1.0 }
+    if abs(basis - 1.0) < 0.0002 {
+        return (raw_bars, fx, live_q)
+    }
+    val aligned: list<Bar> = list()
+    for i in 0..nb {
+        val br = list_get(raw_bars, i)
+        list_push(
+            aligned,
+            Bar {
+                idx: br.idx,
+                open: br.open * basis,
+                high: br.high * basis,
+                low: br.low * basis,
+                close: br.close * basis,
+                volume: br.volume,
+                regime: br.regime,
+            },
+        )
+    }
+    return (aligned, fx, live_q)
+}
+
+def parse_json_f64_array(raw: &str, start_after: i64, key: &str) -> list<f64> effect alloc {
+    val out: list<f64> = list()
+    val tail = if start_after > 0 && start_after < len(raw) {
+        slice(raw, start_after, len(raw))
+    } else {
+        raw
+    }
+    val pat = "\"" + key + "\":["
+    val pos_opt = find(tail, pat)
+    if is_none(pos_opt) {
+        return out
+    }
+    val arr_start = when pos_opt {
+        some(p) => p + len(pat),
+        none => 0,
+    }
+    val n = len(tail)
+    var tok_start = arr_start
+    for i in arr_start..n {
+        val ch = tail.index(i)
+        if ch == 44 || ch == 93 {
+            val raw_tok = if i > tok_start { slice(tail, tok_start, i) } else { "" }
+            val v = if is_some(find(raw_tok, "null")) {
+                -1.0
+            } else {
+                parse_f64_or_neg(raw_tok)
+            }
+            list_push(out, v)
+            if ch == 93 {
+                break
+            }
+            tok_start = i + 1
+        }
+    }
+    return out
+}
+
+def extract_json_i64_or_zero(raw: &str, key: &str) -> i64 effect alloc {
+    val pat = "\"" + key + "\":"
+    val pos_opt = find(raw, pat)
+    if is_none(pos_opt) {
+        return 0
+    }
+    var idx = when pos_opt {
+        some(p) => p + len(pat),
+        none => 0,
+    }
+    while idx < len(raw) && raw.index(idx) == 32 {
+        idx = idx + 1
+    }
+    var acc = 0
+    var seen = false
+    while idx < len(raw) {
+        val ch = raw.index(idx)
+        if ch >= 48 && ch <= 57 {
+            acc = acc * 10 + (ch - 48)
+            seen = true
+            idx = idx + 1
+        } else {
+            break
+        }
+    }
+    return if seen { acc } else { 0 }
+}
+
+/// Parse Yahoo Finance `/v8/finance/chart` JSON into historical [`Bar`]s & live [`MarketQuote`].
+/// Automatically scales JSE South African cents (`"currency":"ZAc"`) by `0.01` into Rands
+/// and extracts `regularMarketTime` + `currentTradingPeriod.regular` open/close timestamps.
+pub def parse_yahoo_chart_json(body: &str, symbol: &str) -> (list<Bar>, MarketQuote) effect alloc {
+    val is_zac = is_some(find(body, "\"currency\":\"ZAc\""))
+        || is_some(find(body, "\"currency\": \"ZAc\""))
+    val px_scale = if is_zac { 0.01 } else { 1.0 }
+    val raw_reg = extract_json_num_or_neg(body, "regularMarketPrice")
+    val reg_px = if raw_reg > 0.0 { raw_reg * px_scale } else { -1.0 }
+    val q_time = extract_json_i64_or_zero(body, "regularMarketTime")
+    var sess_start = 0
+    var sess_end = 0
+    val ctp_opt = find(body, "\"currentTradingPeriod\":")
+    if is_some(ctp_opt) {
+        val ctp_pos = when ctp_opt {
+            some(p) => p,
+            none => 0,
+        }
+        val ctp_tail = slice(body, ctp_pos, len(body))
+        val reg_opt = find(ctp_tail, "\"regular\":")
+        if is_some(reg_opt) {
+            val r_pos = when reg_opt {
+                some(p) => p,
+                none => 0,
+            }
+            val r_end = if r_pos + 180 < len(ctp_tail) { r_pos + 180 } else { len(ctp_tail) }
+            val reg_win = slice(ctp_tail, r_pos, r_end)
+            sess_start = extract_json_i64_or_zero(reg_win, "start")
+            sess_end = extract_json_i64_or_zero(reg_win, "end")
+        }
+    }
+
+    val q_anchor = when find(body, "\"quote\":[") {
+        some(pos) => pos,
+        none => 0,
+    }
+    val opens = parse_json_f64_array(body, q_anchor, "open")
+    val highs = parse_json_f64_array(body, q_anchor, "high")
+    val lows = parse_json_f64_array(body, q_anchor, "low")
+    val closes = parse_json_f64_array(body, q_anchor, "close")
+    val vols = parse_json_f64_array(body, q_anchor, "volume")
+
+    var n_arr = list_len(opens)
+    if list_len(highs) < n_arr {
+        n_arr = list_len(highs)
+    }
+    if list_len(lows) < n_arr {
+        n_arr = list_len(lows)
+    }
+    if list_len(closes) < n_arr {
+        n_arr = list_len(closes)
+    }
+
+    val bars: list<Bar> = list()
+    var bar_idx = 0
+    for i in 0..n_arr {
+        val ov = list_get(opens, i)
+        val hv = list_get(highs, i)
+        val lv = list_get(lows, i)
+        val cv = list_get(closes, i)
+        if ov > 0.0 && hv > 0.0 && lv > 0.0 && cv > 0.0 {
+            val o = ov * px_scale
+            val h = hv * px_scale
+            val l = lv * px_scale
+            val c = cv * px_scale
+            val vv = if i < list_len(vols) {
+                val raw_v = list_get(vols, i)
+                if raw_v > 0.0 { raw_v } else { 0.0 }
+            } else {
+                0.0
+            }
+            bar_idx = bar_idx + 1
+            val ret_bps = ((c - o) / o) * 10000.0
+            val rng_bps = ((h - l) / o) * 10000.0
+            val reg = if ret_bps > 22.0 {
+                3
+            } else if ret_bps > 4.0 {
+                0
+            } else if ret_bps < -6.0 || rng_bps > 45.0 {
+                2
+            } else {
+                1
+            }
+            list_push(
+                bars,
+                Bar { idx: bar_idx, open: o, high: h, low: l, close: c, volume: vv, regime: reg },
+            )
+        }
+    }
+
+    val nb = list_len(bars)
+    val last_px = if reg_px > 0.0 {
+        reg_px
+    } else if nb > 0 {
+        list_get(bars, nb - 1).close
+    } else {
+        -1.0
+    }
+    if last_px <= 0.0 {
+        return (bars, MarketQuote {})
+    }
+
+    val (_fee, slip) = asset_cost_bps(symbol)
+    val spread_bps = slip * 2.0
+    val bid = last_px * (1.0 - slip / 10000.0)
+    val ask = last_px * (1.0 + slip / 10000.0)
+    val cls = asset_class_of(symbol)
+    val src_id = if cls == 1 {
+        3
+    } else if is_some(find(symbol, ".JO")) {
+        5
+    } else {
+        4
+    }
+    val q_vol = if nb > 0 { list_get(bars, nb - 1).volume } else { 0.0 }
+    return (
+        bars,
+        MarketQuote {
+            ok: true,
+            bid: bid,
+            ask: ask,
+            last: last_px,
+            volume: q_vol,
+            spread_bps: spread_bps,
+            source_id: src_id,
+            quote_time: q_time,
+            session_start: sess_start,
+            session_end: sess_end,
+        },
+    )
+}
+
+/// Fetch real Forex or Stock OHLCV candles from Yahoo Finance v8 (`query1` + `query2` fallback).
+pub def fetch_yahoo_candles(
+    symbol: &str,
+    interval: &str,
+    range_str: &str,
+) -> (list<Bar>, MarketQuote) effect net, alloc {
+    val ysym = to_yahoo_symbol(symbol.clone())
+    val path = "/v8/finance/chart/" + ysym + "?interval=" + interval + "&range=" + range_str
+    val hdr = "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) IRIS-Trader/1.0\r\n"
+    val res1 = http_send(
+        HttpRequest {
+            method: "GET",
+            url: "https://query1.finance.yahoo.com" + path,
+            headers: hdr.clone(),
+            body: "",
+            timeout_ms: 8000,
+        },
+    )
+    val ok1 = when res1 {
+        ok(r) => if r.status == 200 {
+            parse_yahoo_chart_json(r.body, symbol.clone())
+        } else {
+            (list(), MarketQuote {})
+        },
+        err(_) => (list(), MarketQuote {}),
+    }
+    val (b1, q1) = ok1
+    if q1.ok && list_len(b1) > 0 {
+        return (b1, q1)
+    }
+
+    val res2 = http_send(
+        HttpRequest {
+            method: "GET",
+            url: "https://query2.finance.yahoo.com" + path,
+            headers: hdr,
+            body: "",
+            timeout_ms: 8000,
+        },
+    )
+    return when res2 {
+        ok(r) => if r.status == 200 {
+            parse_yahoo_chart_json(r.body, symbol)
+        } else {
+            (list(), MarketQuote {})
+        },
+        err(_) => (list(), MarketQuote {}),
+    }
+}
+
+/// Unified live quote fetcher for Crypto (VALR/Luno), Forex (Yahoo FX), and Stocks (US & JSE).
+pub def fetch_live_market_quote(symbol: &str) -> MarketQuote effect net, alloc {
+    if asset_class_of(symbol) == 0 {
+        return fetch_live_zar_quote(symbol)
+    }
+    val (_b1, q1) = fetch_yahoo_candles(symbol.clone(), "1m", "1d")
+    if q1.ok {
+        return q1
+    }
+    val (_b5, q5) = fetch_yahoo_candles(symbol, "5m", "5d")
+    return q5
+}
+
+/// Unified multi-asset historical loader (`360` bars by default):
+/// Crypto uses VALR + Binance ZAR; Forex/Stocks use Yahoo Finance v8 (`5d`/`1mo` history).
+pub def fetch_real_market_candles(
+    symbol: &str,
+    interval: &str,
+    limit: i64,
+) -> (list<Bar>, f64, MarketQuote) effect net, alloc {
+    if asset_class_of(symbol) == 0 {
+        return fetch_real_zar_candles(symbol, interval, limit)
+    }
+    val cls = asset_class_of(symbol)
+    val range_str = if cls == 1 {
+        if interval == "1h" { "3mo" } else { "1mo" }
+    } else if interval == "5m" {
+        "1mo"
+    } else if interval == "1h" {
+        "6mo"
+    } else {
+        "60d"
+    }
+    val (raw_bars, live_q) = fetch_yahoo_candles(symbol, interval, range_str)
+    val fx_q = fetch_valr_quote("USDTZAR")
+    val fx = if fx_q.ok && fx_q.last > 1.0 { fx_q.last } else { 17.5 }
+
+    val lim = if limit < 50 {
+        50
+    } else if limit > 1000 {
+        1000
+    } else {
+        limit
+    }
+    val n = list_len(raw_bars)
+    if n <= lim {
+        return (raw_bars, fx, live_q)
+    }
+    val trimmed: list<Bar> = list()
+    val start = n - lim
+    for i in start..n {
+        val br = list_get(raw_bars, i)
+        list_push(
+            trimmed,
+            Bar {
+                idx: i - start + 1,
+                open: br.open,
+                high: br.high,
+                low: br.low,
+                close: br.close,
+                volume: br.volume,
+                regime: br.regime,
+            },
+        )
+    }
+    return (trimmed, fx, live_q)
+}
+
+/// Create a fresh paper trading account with `starting_cash` in Rands.
+pub def account_new(starting_cash: f64) -> Account {
+    val cash = if starting_cash < 5.0 { 10000.0 } else { starting_cash }
+    return Account {
+        starting_cash: cash,
+        cash: cash,
+        peak_equity: cash,
+    }
+}
+
+/// Create a fresh paper trading account configured with realistic costs for `symbol`.
+pub def account_new_for_asset(starting_cash: f64, symbol: &str) -> Account {
+    val cash = if starting_cash < 5.0 { 10000.0 } else { starting_cash }
+    val (fee, slip) = asset_cost_bps(symbol)
+    return Account {
+        starting_cash: cash,
+        cash: cash,
+        peak_equity: cash,
+        fee_bps: fee,
+        slip_bps: slip,
+    }
+}
+
+/// Create a stress-tested account multiplying fees & slippage by `cost_mult` (e.g. `1.25x`)
+/// to ensure strategies stay profitable under worse-than-quoted real-cash execution friction.
+pub def account_new_for_asset_stressed(
+    starting_cash: f64,
+    symbol: &str,
+    cost_mult: f64,
+) -> Account {
+    return account_new_for_asset_mode(starting_cash, symbol, cost_mult, false)
+}
+
+/// Create a configured account with optional post-only Maker limit fee schedule (`maker_mode`)
+/// and friction stress multiplier (`cost_mult`). On RSA VALR spot, maker fees (~2 bps) are 5x
+/// lower than taker fees (~10 bps), materially improving real-cash net expectancy.
+pub def account_new_for_asset_mode(
+    starting_cash: f64,
+    symbol: &str,
+    cost_mult: f64,
+    maker_mode: bool,
+) -> Account {
+    val cash = if starting_cash < 5.0 { 10000.0 } else { starting_cash }
+    val (raw_fee, raw_slip) = asset_cost_bps(symbol.clone())
+    val cls = asset_class_of(symbol)
+    val fee = if maker_mode {
+        if cls == 0 { 2.0 } else { raw_fee * 0.5 }
+    } else {
+        raw_fee
+    }
+    val slip = if maker_mode {
+        if cls == 0 { 1.0 } else { raw_slip * 0.5 }
+    } else {
+        raw_slip
+    }
+    val m = if cost_mult < 1.0 { 1.0 } else { cost_mult }
+    return Account {
+        starting_cash: cash,
+        cash: cash,
+        peak_equity: cash,
+        fee_bps: fee * m,
+        slip_bps: slip * m,
+    }
+}
+
+/// Deduct realistic per-bar margin funding / short stock borrow carry cost on open SHORTs.
+/// Crypto margin ~0.12 bps/hr, Equities borrow ~0.08 bps/hr, FX swap ~0.05 bps/hr.
+pub def apply_short_carry_fee(a: Account, asset_class: i64, bar_minutes: f64) -> Account {
+    if a.pos_qty >= -0.00000001 || a.short_collateral <= 0.0 || bar_minutes <= 0.0 {
+        return a
+    }
+    val rate_per_hr_bps = if asset_class == 0 {
+        0.12
+    } else if asset_class == 1 {
+        0.05
+    } else {
+        0.08
+    }
+    val carry_zar = a.short_collateral * (rate_per_hr_bps * (bar_minutes / 60.0)) / 10000.0
+    if carry_zar <= 0.0 {
+        return a
+    }
+    val next_cash = if a.cash > carry_zar { a.cash - carry_zar } else { 0.0 }
+    return Account {
+        starting_cash: a.starting_cash,
+        cash: next_cash,
+        pos_qty: a.pos_qty,
+        short_collateral: a.short_collateral,
+        avg_entry: a.avg_entry,
+        stop_price: a.stop_price,
+        take_profit: a.take_profit,
+        trail_dist_bps: a.trail_dist_bps,
+        peak_equity: a.peak_equity,
+        max_drawdown_pct: a.max_drawdown_pct,
+        realized_pnl: a.realized_pnl - carry_zar,
+        gross_profit: a.gross_profit,
+        gross_loss: a.gross_loss,
+        fees_paid: a.fees_paid + carry_zar,
+        total_trades: a.total_trades,
+        winning_trades: a.winning_trades,
+        losing_trades: a.losing_trades,
+        consecutive_losses: a.consecutive_losses,
+        fee_bps: a.fee_bps,
+        slip_bps: a.slip_bps,
+    }
+}
+
+/// Hard daily loss kill-switch check: returns `true` when session loss reaches `max_daily_loss_pct`.
+pub def daily_loss_tripped(eq_now: f64, session_start_eq: f64, max_daily_loss_pct: f64) -> bool {
+    if session_start_eq <= 0.0 || max_daily_loss_pct <= 0.0 {
+        return false
+    }
+    val loss_pct = ((session_start_eq - eq_now) / session_start_eq) * 100.0
+    return loss_pct >= max_daily_loss_pct
+}
+
+/// Reset consecutive loss counter after a strategy promotion or defensive rollback.
+pub def account_reset_loss_streak(a: Account) -> Account {
+    return Account {
+        starting_cash: a.starting_cash,
+        cash: a.cash,
+        pos_qty: a.pos_qty,
+        short_collateral: a.short_collateral,
+        avg_entry: a.avg_entry,
+        stop_price: a.stop_price,
+        take_profit: a.take_profit,
+        trail_dist_bps: a.trail_dist_bps,
+        peak_equity: a.peak_equity,
+        max_drawdown_pct: a.max_drawdown_pct,
+        realized_pnl: a.realized_pnl,
+        gross_profit: a.gross_profit,
+        gross_loss: a.gross_loss,
+        fees_paid: a.fees_paid,
+        total_trades: a.total_trades,
+        winning_trades: a.winning_trades,
+        losing_trades: a.losing_trades,
+        consecutive_losses: 0,
+        fee_bps: a.fee_bps,
+        slip_bps: a.slip_bps,
+    }
+}
+
+/// Compute realized Profit Factor (`gross_profit / gross_loss`).
+pub def account_profit_factor(a: Account) -> f64 {
+    if a.gross_loss > 0.01 {
+        return a.gross_profit / a.gross_loss
+    }
+    if a.gross_profit > 0.0 {
+        return 9.9
+    }
+    return 0.0
+}
+
+/// Compute total mark-to-market equity in Rands at `price` (supports LONG & SHORT positions).
+pub def account_equity(a: Account, price: f64) -> f64 {
+    if a.pos_qty > 0.00000001 {
+        return a.cash + a.pos_qty * price
+    }
+    if a.pos_qty < -0.00000001 {
+        val sq = -a.pos_qty
+        return a.cash + a.short_collateral + sq * (a.avg_entry - price)
+    }
+    return a.cash
+}
+
+/// Compute current drawdown percentage below peak equity `[0.0, 100.0]`.
+pub def account_drawdown_pct(a: Account, price: f64) -> f64 {
+    val eq = account_equity(a, price)
+    val pk = if eq > a.peak_equity { eq } else { a.peak_equity }
+    if pk <= 0.0 {
+        return 0.0
+    }
+    val dd = ((pk - eq) / pk) * 100.0
+    return if dd < 0.0 { 0.0 } else { dd }
+}
+
+/// Update trailing peak equity and max observed drawdown on a new bar price.
+pub def account_mark_bar(a: Account, price: f64) -> Account {
+    val eq = account_equity(a, price)
+    val pk = if eq > a.peak_equity { eq } else { a.peak_equity }
+    val dd = if pk > 0.0 { ((pk - eq) / pk) * 100.0 } else { 0.0 }
+    val max_dd = if dd > a.max_drawdown_pct { dd } else { a.max_drawdown_pct }
+    return Account {
+        starting_cash: a.starting_cash,
+        cash: a.cash,
+        pos_qty: a.pos_qty,
+        short_collateral: a.short_collateral,
+        avg_entry: a.avg_entry,
+        stop_price: a.stop_price,
+        take_profit: a.take_profit,
+        trail_dist_bps: a.trail_dist_bps,
+        peak_equity: pk,
+        max_drawdown_pct: max_dd,
+        realized_pnl: a.realized_pnl,
+        gross_profit: a.gross_profit,
+        gross_loss: a.gross_loss,
+        fees_paid: a.fees_paid,
+        total_trades: a.total_trades,
+        winning_trades: a.winning_trades,
+        losing_trades: a.losing_trades,
+        consecutive_losses: a.consecutive_losses,
+        fee_bps: a.fee_bps,
+        slip_bps: a.slip_bps,
+    }
+}
+
+def sign_fill_prefix(ed_seed: &str, side: &str, bar_idx: i64, px: f64, pnl: f64) -> str effect alloc {
+    if len(ed_seed) != 64 {
+        return "NOSIG"
+    }
+    val msg = side
+        + "|"
+        + to_str(bar_idx)
+        + "|"
+        + to_str((px * 100.0) to i64)
+        + "|"
+        + to_str((pnl * 100.0) to i64)
+    val sig = ed25519_sign_msg(ed_seed, msg)
+    if len(sig) >= 12 {
+        return slice(sig, 0, 12)
+    }
+    return sig
+}
+
+/// Execute a market BUY order at `exec_px` with optional ATR trailing stop (`trail_bps`).
+pub def execute_buy_exact_trail(
+    a: Account,
+    bar_idx: i64,
+    exec_px: f64,
+    size_frac: f64,
+    stop_bps: f64,
+    tp_bps: f64,
+    trail_bps: f64,
+    gen: i64,
+    reason: &str,
+    ed_seed: &str,
+) -> (Account, option<TradeFill>) effect alloc {
+    val clamped_frac = if size_frac < 0.05 {
+        0.05
+    } else if size_frac > MAX_POS_FRAC {
+        MAX_POS_FRAC
+    } else {
+        size_frac
+    }
+    val budget = a.cash * clamped_frac
+    if budget < 5.0 || exec_px <= 0.0 || abs(a.pos_qty) > 0.00000001 {
+        return (a, none)
+    }
+    val fee_rate = a.fee_bps / 10000.0
+    val notional = budget / (1.0 + fee_rate)
+    val fee = notional * fee_rate
+    val qty = notional / exec_px
+    val cash_after = a.cash - notional - fee
+    val eff_stop = if stop_bps < 15.0 { 15.0 } else { stop_bps }
+    val eff_tp = if tp_bps < 25.0 { 25.0 } else { tp_bps }
+    val st_px = exec_px * (1.0 - eff_stop / 10000.0)
+    val tp_px = exec_px * (1.0 + eff_tp / 10000.0)
+    val next_a = Account {
+        starting_cash: a.starting_cash,
+        cash: cash_after,
+        pos_qty: qty,
+        short_collateral: 0.0,
+        avg_entry: exec_px,
+        stop_price: st_px,
+        take_profit: tp_px,
+        trail_dist_bps: if trail_bps > 10.0 { trail_bps } else { 0.0 },
+        peak_equity: a.peak_equity,
+        max_drawdown_pct: a.max_drawdown_pct,
+        realized_pnl: a.realized_pnl - fee,
+        gross_profit: a.gross_profit,
+        gross_loss: a.gross_loss,
+        fees_paid: a.fees_paid + fee,
+        total_trades: a.total_trades,
+        winning_trades: a.winning_trades,
+        losing_trades: a.losing_trades,
+        consecutive_losses: a.consecutive_losses,
+        fee_bps: a.fee_bps,
+        slip_bps: a.slip_bps,
+    }
+    val fill = TradeFill {
+        bar_idx: bar_idx,
+        side: "BUY",
+        price: exec_px,
+        qty: qty,
+        fee: fee,
+        pnl: 0.0,
+        gen: gen,
+        reason: reason.clone(),
+        sig_short: sign_fill_prefix(ed_seed, "BUY", bar_idx, exec_px, 0.0),
+    }
+    return (next_a, some(fill))
+}
+
+/// Execute a market BUY order directly at `exec_px` (live Ask) plus asset taker fee.
+pub def execute_buy_exact(
+    a: Account,
+    bar_idx: i64,
+    exec_px: f64,
+    size_frac: f64,
+    stop_bps: f64,
+    tp_bps: f64,
+    gen: i64,
+    reason: &str,
+    ed_seed: &str,
+) -> (Account, option<TradeFill>) effect alloc {
+    return execute_buy_exact_trail(
+        a,
+        bar_idx,
+        exec_px,
+        size_frac,
+        stop_bps,
+        tp_bps,
+        0.0,
+        gen,
+        reason,
+        ed_seed,
+    )
+}
+
+/// Execute a bar-based BUY order with slippage & optional ATR trailing stop.
+pub def execute_buy_trail(
+    a: Account,
+    bar: Bar,
+    size_frac: f64,
+    stop_bps: f64,
+    tp_bps: f64,
+    trail_bps: f64,
+    gen: i64,
+    reason: &str,
+    ed_seed: &str,
+) -> (Account, option<TradeFill>) effect alloc {
+    val fill_px = bar.close * (1.0 + a.slip_bps / 10000.0)
+    return execute_buy_exact_trail(
+        a,
+        bar.idx,
+        fill_px,
+        size_frac,
+        stop_bps,
+        tp_bps,
+        trail_bps,
+        gen,
+        reason,
+        ed_seed,
+    )
+}
+
+/// Execute a bar-based BUY order applying simulated half-spread slippage (`a.slip_bps`) + taker fee.
+pub def execute_buy(
+    a: Account,
+    bar: Bar,
+    size_frac: f64,
+    stop_bps: f64,
+    tp_bps: f64,
+    gen: i64,
+    reason: &str,
+    ed_seed: &str,
+) -> (Account, option<TradeFill>) effect alloc {
+    return execute_buy_trail(a, bar, size_frac, stop_bps, tp_bps, 0.0, gen, reason, ed_seed)
+}
+
+/// Close open long position directly at `exec_px` (live Bid) minus taker fee.
+pub def execute_sell_exact(
+    a: Account,
+    bar_idx: i64,
+    exec_px: f64,
+    gen: i64,
+    reason: &str,
+    ed_seed: &str,
+) -> (Account, option<TradeFill>) effect alloc {
+    if a.pos_qty <= 0.00000001 || exec_px <= 0.0 {
+        return (a, none)
+    }
+    val fee_rate = a.fee_bps / 10000.0
+    val proceeds = a.pos_qty * exec_px
+    val fee = proceeds * fee_rate
+    val net_proceeds = proceeds - fee
+    val entry_cost = a.pos_qty * a.avg_entry * (1.0 + fee_rate)
+    val trade_pnl = net_proceeds - entry_cost
+    val is_win = trade_pnl > 0.0
+    val eq = a.cash + net_proceeds
+    val pk = if eq > a.peak_equity { eq } else { a.peak_equity }
+    val dd = if pk > 0.0 { ((pk - eq) / pk) * 100.0 } else { 0.0 }
+    val max_dd = if dd > a.max_drawdown_pct { dd } else { a.max_drawdown_pct }
+
+    val next_a = Account {
+        starting_cash: a.starting_cash,
+        cash: a.cash + net_proceeds,
+        pos_qty: 0.0,
+        short_collateral: 0.0,
+        avg_entry: 0.0,
+        stop_price: 0.0,
+        take_profit: 0.0,
+        trail_dist_bps: 0.0,
+        peak_equity: pk,
+        max_drawdown_pct: max_dd,
+        realized_pnl: a.realized_pnl + (proceeds - a.pos_qty * a.avg_entry) - fee,
+        gross_profit: if trade_pnl > 0.0 { a.gross_profit + trade_pnl } else { a.gross_profit },
+        gross_loss: if trade_pnl < 0.0 { a.gross_loss + (-trade_pnl) } else { a.gross_loss },
+        fees_paid: a.fees_paid + fee,
+        total_trades: a.total_trades + 1,
+        winning_trades: if is_win { a.winning_trades + 1 } else { a.winning_trades },
+        losing_trades: if is_win { a.losing_trades } else { a.losing_trades + 1 },
+        consecutive_losses: if is_win { 0 } else { a.consecutive_losses + 1 },
+        fee_bps: a.fee_bps,
+        slip_bps: a.slip_bps,
+    }
+    val fill = TradeFill {
+        bar_idx: bar_idx,
+        side: "SELL",
+        price: exec_px,
+        qty: a.pos_qty,
+        fee: fee,
+        pnl: trade_pnl,
+        gen: gen,
+        reason: reason.clone(),
+        sig_short: sign_fill_prefix(ed_seed, "SELL", bar_idx, exec_px, trade_pnl),
+    }
+    return (next_a, some(fill))
+}
+
+/// Close open long position at bar price minus simulated half-spread slippage (`a.slip_bps`) + taker fee.
+pub def execute_sell_at(
+    a: Account,
+    bar_idx: i64,
+    exec_base_px: f64,
+    gen: i64,
+    reason: &str,
+    ed_seed: &str,
+) -> (Account, option<TradeFill>) effect alloc {
+    val fill_px = exec_base_px * (1.0 - a.slip_bps / 10000.0)
+    return execute_sell_exact(a, bar_idx, fill_px, gen, reason, ed_seed)
+}
+
+/// Open a SHORT position directly at `exec_px` (live Bid) locking `short_collateral` from cash.
+pub def execute_short_exact(
+    a: Account,
+    bar_idx: i64,
+    exec_px: f64,
+    size_frac: f64,
+    stop_bps: f64,
+    tp_bps: f64,
+    trail_bps: f64,
+    gen: i64,
+    reason: &str,
+    ed_seed: &str,
+) -> (Account, option<TradeFill>) effect alloc {
+    val clamped_frac = if size_frac < 0.05 {
+        0.05
+    } else if size_frac > MAX_POS_FRAC {
+        MAX_POS_FRAC
+    } else {
+        size_frac
+    }
+    val budget = a.cash * clamped_frac
+    if budget < 5.0 || exec_px <= 0.0 || abs(a.pos_qty) > 0.00000001 {
+        return (a, none)
+    }
+    val fee_rate = a.fee_bps / 10000.0
+    val notional = budget / (1.0 + fee_rate)
+    val fee = notional * fee_rate
+    val qty = notional / exec_px
+    val cash_after = a.cash - notional - fee
+    val eff_stop = if stop_bps < 15.0 { 15.0 } else { stop_bps }
+    val eff_tp = if tp_bps < 25.0 { 25.0 } else { tp_bps }
+    val st_px = exec_px * (1.0 + eff_stop / 10000.0)
+    val tp_px = exec_px * (1.0 - eff_tp / 10000.0)
+    val next_a = Account {
+        starting_cash: a.starting_cash,
+        cash: cash_after,
+        pos_qty: -qty,
+        short_collateral: notional,
+        avg_entry: exec_px,
+        stop_price: st_px,
+        take_profit: tp_px,
+        trail_dist_bps: if trail_bps > 10.0 { trail_bps } else { 0.0 },
+        peak_equity: a.peak_equity,
+        max_drawdown_pct: a.max_drawdown_pct,
+        realized_pnl: a.realized_pnl - fee,
+        gross_profit: a.gross_profit,
+        gross_loss: a.gross_loss,
+        fees_paid: a.fees_paid + fee,
+        total_trades: a.total_trades,
+        winning_trades: a.winning_trades,
+        losing_trades: a.losing_trades,
+        consecutive_losses: a.consecutive_losses,
+        fee_bps: a.fee_bps,
+        slip_bps: a.slip_bps,
+    }
+    val fill = TradeFill {
+        bar_idx: bar_idx,
+        side: "SHORT",
+        price: exec_px,
+        qty: qty,
+        fee: fee,
+        pnl: 0.0,
+        gen: gen,
+        reason: reason.clone(),
+        sig_short: sign_fill_prefix(ed_seed, "SHORT", bar_idx, exec_px, 0.0),
+    }
+    return (next_a, some(fill))
+}
+
+/// Open a bar-based SHORT position applying simulated half-spread slippage (`a.slip_bps`) + fee.
+pub def execute_short(
+    a: Account,
+    bar: Bar,
+    size_frac: f64,
+    stop_bps: f64,
+    tp_bps: f64,
+    trail_bps: f64,
+    gen: i64,
+    reason: &str,
+    ed_seed: &str,
+) -> (Account, option<TradeFill>) effect alloc {
+    val fill_px = bar.close * (1.0 - a.slip_bps / 10000.0)
+    return execute_short_exact(
+        a,
+        bar.idx,
+        fill_px,
+        size_frac,
+        stop_bps,
+        tp_bps,
+        trail_bps,
+        gen,
+        reason,
+        ed_seed,
+    )
+}
+
+/// Close open SHORT position at `exec_px` (live Ask) and release collateral +/- PnL.
+pub def execute_cover_exact(
+    a: Account,
+    bar_idx: i64,
+    exec_px: f64,
+    gen: i64,
+    reason: &str,
+    ed_seed: &str,
+) -> (Account, option<TradeFill>) effect alloc {
+    if a.pos_qty >= -0.00000001 || exec_px <= 0.0 {
+        return (a, none)
+    }
+    val sq = -a.pos_qty
+    val fee_rate = a.fee_bps / 10000.0
+    val gross_pnl = sq * (a.avg_entry - exec_px)
+    val exit_fee = (sq * exec_px) * fee_rate
+    val entry_fee = a.short_collateral * fee_rate
+    val trade_pnl = gross_pnl - exit_fee - entry_fee
+    val returned_raw = a.short_collateral + gross_pnl - exit_fee
+    val returned = if returned_raw > 0.0 { returned_raw } else { 0.0 }
+    val is_win = trade_pnl > 0.0
+    val eq = a.cash + returned
+    val pk = if eq > a.peak_equity { eq } else { a.peak_equity }
+    val dd = if pk > 0.0 { ((pk - eq) / pk) * 100.0 } else { 0.0 }
+    val max_dd = if dd > a.max_drawdown_pct { dd } else { a.max_drawdown_pct }
+
+    val next_a = Account {
+        starting_cash: a.starting_cash,
+        cash: eq,
+        pos_qty: 0.0,
+        short_collateral: 0.0,
+        avg_entry: 0.0,
+        stop_price: 0.0,
+        take_profit: 0.0,
+        trail_dist_bps: 0.0,
+        peak_equity: pk,
+        max_drawdown_pct: max_dd,
+        realized_pnl: a.realized_pnl + gross_pnl - exit_fee,
+        gross_profit: if trade_pnl > 0.0 { a.gross_profit + trade_pnl } else { a.gross_profit },
+        gross_loss: if trade_pnl < 0.0 { a.gross_loss + (-trade_pnl) } else { a.gross_loss },
+        fees_paid: a.fees_paid + exit_fee,
+        total_trades: a.total_trades + 1,
+        winning_trades: if is_win { a.winning_trades + 1 } else { a.winning_trades },
+        losing_trades: if is_win { a.losing_trades } else { a.losing_trades + 1 },
+        consecutive_losses: if is_win { 0 } else { a.consecutive_losses + 1 },
+        fee_bps: a.fee_bps,
+        slip_bps: a.slip_bps,
+    }
+    val fill = TradeFill {
+        bar_idx: bar_idx,
+        side: "COVER",
+        price: exec_px,
+        qty: sq,
+        fee: exit_fee,
+        pnl: trade_pnl,
+        gen: gen,
+        reason: reason.clone(),
+        sig_short: sign_fill_prefix(ed_seed, "COVER", bar_idx, exec_px, trade_pnl),
+    }
+    return (next_a, some(fill))
+}
+
+/// Cover open SHORT position at bar price plus adverse half-spread slippage (`a.slip_bps`) + fee.
+pub def execute_cover_at(
+    a: Account,
+    bar_idx: i64,
+    exec_base_px: f64,
+    gen: i64,
+    reason: &str,
+    ed_seed: &str,
+) -> (Account, option<TradeFill>) effect alloc {
+    val fill_px = exec_base_px * (1.0 + a.slip_bps / 10000.0)
+    return execute_cover_exact(a, bar_idx, fill_px, gen, reason, ed_seed)
+}
+
+/// Ratchet ATR Chandelier trailing stop monotonically and lock in small net profits
+/// above round-trip fees + slippage once price reaches 55% of target take-profit.
+pub def update_trailing_stop(a: Account, bar: Bar) -> Account {
+    if abs(a.pos_qty) <= 0.00000001 {
+        return a
+    }
+    var new_stop = a.stop_price
+    val rt_bps = 2.0 * (a.fee_bps + a.slip_bps)
+    val lock_bps = rt_bps + 6.0
+    if a.pos_qty > 0.00000001 {
+        if a.trail_dist_bps > 10.0 {
+            val cand = bar.high * (1.0 - a.trail_dist_bps / 10000.0)
+            if cand > new_stop {
+                new_stop = cand
+            }
+            // For Chandelier trend riders, move stop to fee-covered breakeven only after
+            // +1.6R favorable excursion so normal 1-ATR pullbacks do not choke runners.
+            if a.avg_entry > 0.0 && a.stop_price > 0.0 && a.stop_price < a.avg_entry {
+                val init_risk = a.avg_entry - a.stop_price
+                val be_floor = a.avg_entry * (rt_bps + 6.0) / 10000.0
+                if init_risk > be_floor && bar.high >= a.avg_entry + 1.6 * init_risk {
+                    val be_px = a.avg_entry * (1.0 + (rt_bps + 4.0) / 10000.0)
+                    if be_px > new_stop {
+                        new_stop = be_px
+                    }
+                }
+            }
+        } else {
+            // Fixed-TP scalp mode (no Chandelier trail): lock small net profit at +1.0R or 55% TP
+            if a.avg_entry > 0.0 && a.stop_price > 0.0 && a.stop_price < a.avg_entry {
+                val init_risk = a.avg_entry - a.stop_price
+                val be_floor = a.avg_entry * (rt_bps + 6.0) / 10000.0
+                if init_risk > be_floor && bar.high >= a.avg_entry + init_risk {
+                    val be_px = a.avg_entry * (1.0 + (rt_bps + 4.0) / 10000.0)
+                    if be_px > new_stop {
+                        new_stop = be_px
+                    }
+                }
+            }
+            if a.avg_entry > 0.0 && a.take_profit > a.avg_entry {
+                val tp_gain = a.take_profit - a.avg_entry
+                val min_trig = a.avg_entry * (rt_bps + 8.0) / 10000.0
+                if 0.55 * tp_gain > min_trig && bar.high >= a.avg_entry + 0.55 * tp_gain {
+                    val lock_px = a.avg_entry * (1.0 + lock_bps / 10000.0)
+                    if lock_px > new_stop {
+                        new_stop = lock_px
+                    }
+                }
+            }
+        }
+    } else if a.pos_qty < -0.00000001 {
+        if a.trail_dist_bps > 10.0 {
+            val cand = bar.low * (1.0 + a.trail_dist_bps / 10000.0)
+            if new_stop <= 0.0 || cand < new_stop {
+                new_stop = cand
+            }
+            if a.avg_entry > 0.0 && a.stop_price > a.avg_entry {
+                val init_risk = a.stop_price - a.avg_entry
+                val be_floor = a.avg_entry * (rt_bps + 6.0) / 10000.0
+                if init_risk > be_floor && bar.low <= a.avg_entry - 1.6 * init_risk {
+                    val be_px = a.avg_entry * (1.0 - (rt_bps + 4.0) / 10000.0)
+                    if new_stop <= 0.0 || be_px < new_stop {
+                        new_stop = be_px
+                    }
+                }
+            }
+        } else {
+            if a.avg_entry > 0.0 && a.stop_price > a.avg_entry {
+                val init_risk = a.stop_price - a.avg_entry
+                val be_floor = a.avg_entry * (rt_bps + 6.0) / 10000.0
+                if init_risk > be_floor && bar.low <= a.avg_entry - init_risk {
+                    val be_px = a.avg_entry * (1.0 - (rt_bps + 4.0) / 10000.0)
+                    if new_stop <= 0.0 || be_px < new_stop {
+                        new_stop = be_px
+                    }
+                }
+            }
+            if a.avg_entry > 0.0 && a.take_profit > 0.0 && a.take_profit < a.avg_entry {
+                val tp_gain = a.avg_entry - a.take_profit
+                val min_trig = a.avg_entry * (rt_bps + 8.0) / 10000.0
+                if 0.55 * tp_gain > min_trig && bar.low <= a.avg_entry - 0.55 * tp_gain {
+                    val lock_px = a.avg_entry * (1.0 - lock_bps / 10000.0)
+                    if new_stop <= 0.0 || lock_px < new_stop {
+                        new_stop = lock_px
+                    }
+                }
+            }
+        }
+    }
+    return Account {
+        starting_cash: a.starting_cash,
+        cash: a.cash,
+        pos_qty: a.pos_qty,
+        short_collateral: a.short_collateral,
+        avg_entry: a.avg_entry,
+        stop_price: new_stop,
+        take_profit: a.take_profit,
+        trail_dist_bps: a.trail_dist_bps,
+        peak_equity: a.peak_equity,
+        max_drawdown_pct: a.max_drawdown_pct,
+        realized_pnl: a.realized_pnl,
+        gross_profit: a.gross_profit,
+        gross_loss: a.gross_loss,
+        fees_paid: a.fees_paid,
+        total_trades: a.total_trades,
+        winning_trades: a.winning_trades,
+        losing_trades: a.losing_trades,
+        consecutive_losses: a.consecutive_losses,
+        fee_bps: a.fee_bps,
+        slip_bps: a.slip_bps,
+    }
+}
+
+/// Trigger intrabar stop-loss or take-profit on LONG/SHORT positions with realistic overnight
+/// gap-through fills (`min(bar.open, stop)` for LONG, `max(bar.open, stop)` for SHORT),
+/// and ratchet trailing stops.
+pub def check_stops(
+    a: Account,
+    bar: Bar,
+    gen: i64,
+    ed_seed: &str,
+) -> (Account, option<TradeFill>) effect alloc {
+    if a.pos_qty > 0.00000001 {
+        if a.stop_price > 0.0 && bar.low <= a.stop_price {
+            val gapped = bar.open > 0.0 && bar.open < a.stop_price
+            val stop_px = if gapped { bar.open } else { a.stop_price }
+            val rsn = if gapped { "GAP-STOP" } else { "STOP-LOSS" }
+            return execute_sell_at(a, bar.idx, stop_px, gen, rsn, ed_seed)
+        }
+        if a.take_profit > 0.0 && bar.high >= a.take_profit {
+            val tp_px = if bar.open > a.take_profit { bar.open } else { a.take_profit }
+            return execute_sell_at(a, bar.idx, tp_px, gen, "TAKE-PROFIT", ed_seed)
+        }
+        return (update_trailing_stop(a, bar), none)
+    }
+    if a.pos_qty < -0.00000001 {
+        if a.stop_price > 0.0 && bar.high >= a.stop_price {
+            val gapped = bar.open > a.stop_price
+            val stop_px = if gapped { bar.open } else { a.stop_price }
+            val rsn = if gapped { "SHORT-GAP" } else { "SHORT-STOP" }
+            return execute_cover_at(a, bar.idx, stop_px, gen, rsn, ed_seed)
+        }
+        if a.take_profit > 0.0 && bar.low <= a.take_profit {
+            val tp_px = if bar.open > 0.0 && bar.open < a.take_profit {
+                bar.open
+            } else {
+                a.take_profit
+            }
+            return execute_cover_at(a, bar.idx, tp_px, gen, "SHORT-TP", ed_seed)
+        }
+        return (update_trailing_stop(a, bar), none)
+    }
+    return (a, none)
+}

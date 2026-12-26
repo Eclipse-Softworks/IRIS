@@ -1,0 +1,277 @@
+// The test rig: the controller tracking a reference with the active model,
+// the plant, the sensors, and the learner thread, with the gate deciding
+// when a learned model replaces the active one.
+
+pub bring "learner.iris"
+
+/// Samples per batch sent to the learner, and per gate review: 0.25 s.
+pub const BATCH: i64 = 25
+
+/// Batches of history the charts keep: 60 s.
+pub const HISTORY_KEEP: i64 = 240
+
+/// Standard deviation of the rate sensor's noise, rad/s.
+pub const RATE_NOISE: f64 = 0.002
+
+/// Closed-loop natural frequency (rad/s) and damping ratio.
+pub const NATURAL: f64 = 12.0
+pub const ZETA: f64 = 0.9
+
+/// Time along the sweep: it stands still during a pause.
+pub def sweep_time(motion: &Motion, t: f64) -> f64 {
+    when motion {
+        Motion.Sweep => t,
+        Motion.Pause(from, to) => if t < from {
+            t
+        } else if t < to {
+            from
+        } else {
+            t - (to - from)
+        },
+    }
+}
+
+pub def paused(motion: &Motion, t: f64) -> bool {
+    when motion {
+        Motion.Sweep => false,
+        Motion.Pause(from, to) => t >= from && t < to,
+    }
+}
+
+/// The reference angle, rate and acceleration at `t`: two sinusoids, so the
+/// motion keeps exciting every parameter, except while paused.
+pub def reference(motion: &Motion, t: f64) -> (f64, f64, f64) {
+    val (a, v, acc) = sweep(sweep_time(motion, t))
+    if paused(motion, t) { (a, 0.0, 0.0) } else { (a, v, acc) }
+}
+
+def sweep(t: f64) -> (f64, f64, f64) {
+    val a = 0.8 * sin(1.5 * t) + 0.4 * sin(0.55 * t)
+    val v = 1.2 * cos(1.5 * t) + 0.22 * cos(0.55 * t)
+    val acc = -1.8 * sin(1.5 * t) - 0.121 * sin(0.55 * t)
+    (a, v, acc)
+}
+
+/// Computed torque: cancel the dynamics `m` predicts and add PD feedback on
+/// the error. Saturated at the motor's limit.
+pub def control(m: Model, motion: &Motion, angle: f64, rate: f64, t: f64) -> f64 {
+    val (ra, rv, racc) = reference(motion, t)
+    val wanted = racc + NATURAL * NATURAL * (ra - angle) + 2.0 * ZETA * NATURAL * (rv - rate)
+    val u = m.inertia * wanted + m.damping * rate + m.load
+    max(-TORQUE_LIMIT, min(TORQUE_LIMIT, u))
+}
+
+/// A gate decision.
+pub record Verdict {
+    time: f64,
+    candidate: Model,
+    outcome: result<Model, Refusal>,
+}
+
+/// One point per batch, for the charts.
+pub record History {
+    times: list<f64> = list(),
+    error: list<f64> = list(),
+    true_inertia: list<f64> = list(),
+    est_inertia: list<f64> = list(),
+    active_inertia: list<f64> = list(),
+    true_damping: list<f64> = list(),
+    est_damping: list<f64> = list(),
+    active_damping: list<f64> = list(),
+    true_load: list<f64> = list(),
+    est_load: list<f64> = list(),
+    active_load: list<f64> = list(),
+    /// The learner's covariance trace: how unsure it is.
+    trace: list<f64> = list(),
+}
+
+pub record Rig {
+    plant: Plant = Plant {},
+    state: State = State {},
+    time: f64 = 0.0,
+    ticks: i64 = 0,
+    events: list<Event> = list(),
+    motion: Motion = Motion.Sweep,
+    /// Events already applied.
+    applied: i64 = 0,
+    active: Model = Model {},
+    /// The learner's latest estimate.
+    latest: Candidate = Candidate {},
+    link: Link,
+    learning: bool = true,
+    gate_on: bool = true,
+    rng: Rng = Rng {},
+    /// Measured rate and commanded torque at the last step.
+    measured: f64 = 0.0,
+    torque: f64 = 0.0,
+    pending: list<Sample> = list(),
+    sq_error: f64 = 0.0,
+    /// RMS tracking error over the last batch, rad.
+    error: f64 = 0.0,
+    verdicts: list<Verdict> = list(),
+    swaps: i64 = 0,
+    refusals: list<i64> = list(0, 0, 0),
+    history: History = History {},
+    /// The latest hardware changes and swaps, for the log.
+    notes: list<str> = list(),
+}
+
+/// A rig at time 0, the arm already moving with the reference.
+pub def rig_new(scenario: i64, learning: bool, gate_on: bool) -> Rig {
+    val prior = Model {}
+    val motion = scenario_motion(scenario)
+    val (angle, rate, _) = reference(&motion, 0.0)
+    Rig {
+        state: State { angle: angle, rate: rate },
+        measured: rate,
+        events: scenario_events(scenario),
+        motion: motion,
+        link: link_start(prior),
+        active: prior,
+        learning: learning,
+        gate_on: gate_on,
+    }
+}
+
+/// Stop the learner thread; the rig must not be stepped afterwards.
+pub def rig_stop(r: Rig) -> i64 {
+    val (l, _late) = link_collect(r.link)
+    link_stop(l)
+}
+
+/// Notes the log keeps.
+const NOTES_KEEP: i64 = 40
+
+def note(notes: list<str>, text: str) -> list<str> {
+    list_push(notes, text)
+    if list_len(notes) > NOTES_KEEP {
+        val _old = list_remove(notes, 0)
+    }
+    notes
+}
+
+def sensed(r: Rig, rate: f64) -> (f64, Rig) {
+    var out = r
+    val (z, rng) = out.rng.gauss()
+    out.rng = rng
+    (rate + RATE_NOISE * z, out)
+}
+
+def trim(xs: list<f64>) -> list<f64> {
+    if list_len(xs) > HISTORY_KEEP {
+        val _old = list_remove(xs, 0)
+    }
+    xs
+}
+
+def push_point(xs: list<f64>, x: f64) -> list<f64> {
+    list_push(xs, x)
+    trim(xs)
+}
+
+def record_point(h: History, r: &Rig) -> History {
+    var out = h
+    val est = r.latest.model
+    out.times = push_point(out.times, r.time)
+    out.error = push_point(out.error, r.error)
+    out.true_inertia = push_point(out.true_inertia, r.plant.inertia)
+    out.est_inertia = push_point(out.est_inertia, est.inertia)
+    out.active_inertia = push_point(out.active_inertia, r.active.inertia)
+    out.true_damping = push_point(out.true_damping, r.plant.damping)
+    out.est_damping = push_point(out.est_damping, est.damping)
+    out.active_damping = push_point(out.active_damping, r.active.damping)
+    out.true_load = push_point(out.true_load, r.plant.load)
+    out.est_load = push_point(out.est_load, est.load)
+    out.active_load = push_point(out.active_load, r.active.load)
+    out.trace = push_point(out.trace, r.latest.trace)
+    out
+}
+
+/// A full batch: read the learner's answer to the previous batch, let the
+/// gate judge it on this batch (which the learner has not seen), then send
+/// this batch to be learned from while the rig carries on.
+def end_batch(r: Rig) -> Rig {
+    var out = r
+    out.error = sqrt(out.sq_error / to_f64(BATCH))
+    out.sq_error = 0.0
+    val batch = out.pending.clone()
+    out.pending = list()
+    val (l, answer) = link_collect(out.link)
+    out.link = l
+    when answer {
+        some(c) => {
+            out.latest = c
+            val outcome = if out.gate_on {
+                review(&out.active, &c, &batch)
+            } else {
+                var next = c.model
+                next.generation = out.active.generation + 1
+                ok(next)
+            }
+            when &outcome {
+                ok(m) => {
+                    out.active = m.clone()
+                    out.swaps = out.swaps + 1
+                    out.notes = note(
+                        out.notes,
+                        fixed(out.time, 2) + " s: model " + to_str(m.generation) + " swapped in",
+                    )
+                },
+                err(why) => {
+                    val k = refusal_kind(why)
+                    list_set(out.refusals, k, out.refusals[k] + 1)
+                },
+            }
+            list_push(
+                out.verdicts,
+                Verdict { time: out.time, candidate: c.model, outcome: outcome },
+            )
+            if list_len(out.verdicts) > 2000 {
+                val _old = list_remove(out.verdicts, 0)
+            }
+        },
+        none => {},
+    }
+    if out.learning {
+        out.link = link_submit(out.link, batch)
+    }
+    out.history = record_point(out.history.clone(), &out)
+    out
+}
+
+/// One control step.
+pub def rig_tick(r: Rig) -> Rig {
+    var out = r
+    while out.applied < list_len(out.events) && out.events[out.applied].at <= out.time {
+        val change = out.events[out.applied].change.clone()
+        out.plant = apply_change(out.plant, &change)
+        out.notes = note(out.notes, fixed(out.time, 2) + " s: " + change_text(&change))
+        out.applied = out.applied + 1
+    }
+    val u = control(out.active, &out.motion, out.state.angle, out.measured, out.time)
+    val before = out.measured
+    out.torque = u
+    out.state = plant_step(out.plant, out.state, u)
+    val true_rate = out.state.rate
+    val (m, sensed_rig) = sensed(out, true_rate)
+    out = sensed_rig
+    out.measured = m
+    list_push(out.pending, Sample { rate: before, torque: u, next_rate: m })
+    out.ticks = out.ticks + 1
+    out.time = to_f64(out.ticks) * DT
+    val (ra, _, _) = reference(&out.motion, out.time)
+    val e = ra - out.state.angle
+    out.sq_error = out.sq_error + e * e
+    if list_len(out.pending) >= BATCH {
+        out = end_batch(out)
+    }
+    out
+}
+
+pub def rig_run(r: Rig, ticks: i64) -> Rig {
+    var out = r
+    for _i in 0..ticks {
+        out = rig_tick(out)
+    }
+    out
+}

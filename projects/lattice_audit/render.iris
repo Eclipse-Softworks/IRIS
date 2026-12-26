@@ -2,7 +2,7 @@ bring std.fs
 bring std.json
 bring "domain.iris"
 
-def format_advisory_json(hit: AdvisoryHit) -> str effect alloc, io {
+def format_advisory_json(hit: &AdvisoryHit) -> str effect alloc, io {
     val keys = list("id", "alias", "summary")
     val vals = list(
         json_str(json_escape(hit.id)),
@@ -12,14 +12,14 @@ def format_advisory_json(hit: AdvisoryHit) -> str effect alloc, io {
     return json_obj(keys, vals)
 }
 
-def format_package_json(item: AuditedPackage) -> str effect alloc, io {
+def format_package_json(item: &AuditedPackage) -> str effect alloc, io {
     val adv_strs: list<str> = list()
     for i in 0..list_len(item.telemetry.advisories) {
         val h = list_get(item.telemetry.advisories, i)
         val _ = list_push(adv_strs, format_advisory_json(h))
     }
     val lock_hex = when item.pkg.checksum {
-        some(d) => d.hex,
+        some(d) => d.hex.clone(),
         none => "",
     }
     val keys = list(
@@ -55,8 +55,8 @@ def format_package_json(item: AuditedPackage) -> str effect alloc, io {
 
 /// Serialize full `AttestationSummary` and per-package verdicts to RFC-8259 JSON.
 pub def render_attestation_json(
-    summary: AttestationSummary,
-    items: list<AuditedPackage>,
+    summary: &AttestationSummary,
+    items: &list<AuditedPackage>,
 ) -> str effect alloc, io {
     val pkg_strs: list<str> = list()
     for i in 0..list_len(items) {
@@ -96,7 +96,7 @@ pub def render_attestation_json(
 }
 
 /// Render one concise single-line terminal finding for an `AuditedPackage`.
-pub def format_package_row(item: AuditedPackage) -> str effect alloc {
+pub def format_package_row(item: &AuditedPackage) -> str effect alloc {
     val sev = severity_label(item.severity)
     val dig = digest_label(item.digest_verdict)
     val adv = advisory_label(item.advisory_verdict)
@@ -105,7 +105,7 @@ pub def format_package_row(item: AuditedPackage) -> str effect alloc {
 }
 
 /// Render human-readable attestation certificate banner.
-pub def format_summary_banner(s: AttestationSummary) -> str effect alloc {
+pub def format_summary_banner(s: &AttestationSummary) -> str effect alloc {
     val lines = list(
         "=== LATTICE AUDIT ATTESTATION CERTIFICATE ===",
         f"Lockfile     : {s.lockfile_path} (sha256={slice(s.lockfile_sha256.hex, 0, 16)}...)",
@@ -118,7 +118,7 @@ pub def format_summary_banner(s: AttestationSummary) -> str effect alloc {
 }
 
 /// Persist serialized attestation JSON to `path` via strict filesystem effects.
-pub def write_json_certificate(path: str, content: str) -> result<bool, AuditError> effect fs, io {
+pub def write_json_certificate(path: &str, content: &str) -> result<bool, AuditError> effect fs, io {
     val res = write_text(path, content)
     return when res {
         ok(written) => ok(written),
@@ -131,7 +131,7 @@ def sample_render_audited(sha: Sha256Digest) -> AuditedPackage effect alloc, thr
         name: unwrap(parse_package_name("serde")),
         version: unwrap(parse_semver("1.0.228")),
         origin: PackageOrigin.CratesIo,
-        checksum: some(sha),
+        checksum: some(sha.clone()),
         dep_count: 1,
         deps: list("serde_core"),
     }
@@ -140,7 +140,7 @@ def sample_render_audited(sha: Sha256Digest) -> AuditedPackage effect alloc, thr
         locked_ver: "1.0.228",
         yanked: false,
         upstream_checksum: some(sha),
-        max_stable: some(pkg.version),
+        max_stable: some(pkg.version.clone()),
         license: "MIT",
         crate_size_bytes: 1000,
         downloads: 500,
@@ -163,10 +163,10 @@ def test_render_json_shape() -> i64 effect alloc, io, throw {
     val sha = unwrap(
         parse_sha256("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
     )
-    val item = sample_render_audited(sha)
+    val item = sample_render_audited(sha.clone())
     val summary = AttestationSummary {
         lockfile_path: "Cargo.lock",
-        lockfile_sha256: sha,
+        lockfile_sha256: sha.clone(),
         audited_count: 1,
         yanked_count: 0,
         mismatch_count: 0,

@@ -128,11 +128,11 @@ def list_f3(a: f64, b: f64, c: f64) -> list<f64> effect alloc {
     return xs
 }
 
-def list_s3(a: str, b: str, c: str) -> list<str> effect alloc {
+def list_s3(a: &str, b: &str, c: &str) -> list<str> effect alloc {
     val xs: list<str> = list()
-    list_push(xs, a)
-    list_push(xs, b)
-    list_push(xs, c)
+    list_push(xs, a.clone())
+    list_push(xs, b.clone())
+    list_push(xs, c.clone())
     return xs
 }
 
@@ -154,7 +154,7 @@ def build_seeded_autopilot() -> Autopilot effect alloc {
         0.94,
     )
     var m = wm_learn(
-        ap.model,
+        ap.model.clone(),
         list_f4(1.0, 14.0, 3.0, 4.0),
         list_f2(0.0, 0.0),
         list_f4(1.0, 14.0, 2.9, 4.0),
@@ -201,7 +201,7 @@ def build_initial_ewc() -> EWCState effect alloc {
 }
 
 /// Initialize a `PilotEngine`, loading persisted POMDP weights from `state_dir` if present.
-pub def init_pilot_engine(state_dir: str) -> PilotEngine effect fs, io, alloc {
+pub def init_pilot_engine(state_dir: &str) -> PilotEngine effect fs, io, alloc {
     val model_path = if len(state_dir) > 0 { f"{state_dir}/ais_pomdp.model" } else { "" }
     var loaded = false
     var pomdp = build_marine_pomdp()
@@ -229,8 +229,8 @@ pub def init_pilot_engine(state_dir: str) -> PilotEngine effect fs, io, alloc {
 
 /// Persist learned Active Inference `Pomdp` weights to `dir_path` (`ais_pomdp.model`).
 pub def save_pilot_engine(
-    engine: PilotEngine,
-    dir_path: str,
+    engine: &PilotEngine,
+    dir_path: &str,
 ) -> result<str, AisError> effect fs, io, alloc {
     if len(dir_path) == 0 {
         return ok("ephemeral-memory")
@@ -245,7 +245,7 @@ pub def save_pilot_engine(
 }
 
 /// Bin live weather, CPA encounter, and nav status into a discrete observation index `0..3`.
-pub def classify_observation(w: MarineWeather, enc: EncounterMetrics, nav: NavStatus) -> i64 {
+pub def classify_observation(w: &MarineWeather, enc: &EncounterMetrics, nav: &NavStatus) -> i64 {
     val nav_pen = when nav {
         NavStatus.NotUnderCommand => 2,
         NavStatus.Aground => 2,
@@ -265,12 +265,12 @@ pub def classify_observation(w: MarineWeather, enc: EncounterMetrics, nav: NavSt
     return 0
 }
 
-def build_state_vector(w: MarineWeather, enc: EncounterMetrics) -> list<f64> effect alloc {
+def build_state_vector(w: &MarineWeather, enc: &EncounterMetrics) -> list<f64> effect alloc {
     val baro_drop = if w.pressure_hpa < 1013.25 { 1013.25 - w.pressure_hpa } else { 0.0 }
     return list_f4(w.wave_height_m, w.gust_knots, enc.cpa_nm, baro_drop)
 }
 
-def regime_from_belief(belief: list<f64>) -> RegimeConf {
+def regime_from_belief(belief: &list<f64>) -> RegimeConf {
     var best_idx = 0
     var best_prob = 0.0
     for i in 0..list_len(belief) {
@@ -303,8 +303,8 @@ def clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
 }
 
 def compute_risk_score(
-    w: MarineWeather,
-    enc: EncounterMetrics,
+    w: &MarineWeather,
+    enc: &EncounterMetrics,
     regime: SeaRegime,
     overridden: bool,
 ) -> i64 {
@@ -329,7 +329,7 @@ def compute_risk_score(
     return clamp_i64(wave_pts + gust_pts + cpa_pts + reg_pts + ov_pts, 0, 100)
 }
 
-def norm_feature_weights(w: MarineWeather, enc: EncounterMetrics) -> list<f64> effect alloc {
+def norm_feature_weights(w: &MarineWeather, enc: &EncounterMetrics) -> list<f64> effect alloc {
     val baro_drop = if w.pressure_hpa < 1013.25 { 1013.25 - w.pressure_hpa } else { 0.0 }
     val inv_cpa = 1.0 / (enc.cpa_nm + 0.5)
     return list_f4(
@@ -342,14 +342,14 @@ def norm_feature_weights(w: MarineWeather, enc: EncounterMetrics) -> list<f64> e
 
 def resolve_approved_action(
     aif_action: i64,
-    ap_step: AutopilotStep,
-    gov_step: GovernorStep,
+    ap_step: &AutopilotStep,
+    gov_step: &GovernorStep,
 ) -> ResolvedHelm {
     if ap_step.overridden {
         return ResolvedHelm {
             action_idx: ap_step.action,
             overridden: true,
-            rule_name: ap_step.reason,
+            rule_name: ap_step.reason.clone(),
         }
     }
     if gov_step.action > aif_action {
@@ -359,19 +359,19 @@ def resolve_approved_action(
             rule_name: f"governor: {gov_step.reason}",
         }
     }
-    return ResolvedHelm { action_idx: aif_action, overridden: false, rule_name: ap_step.reason }
+    return ResolvedHelm { action_idx: aif_action, overridden: false, rule_name: ap_step.reason.clone() }
 }
 
 def assemble_verdict(
     reg: RegimeConf,
-    aif_dec: AifDecision,
-    ap_step: AutopilotStep,
-    gov_step: GovernorStep,
-    inputs: VerdictInputs,
+    aif_dec: &AifDecision,
+    ap_step: &AutopilotStep,
+    gov_step: &GovernorStep,
+    inputs: &VerdictInputs,
 ) -> AisPilotVerdict effect alloc {
-    val pred = inputs.pred
-    val wx = inputs.weather
-    val enc = inputs.encounter
+    val pred = inputs.pred.clone()
+    val wx = inputs.weather.clone()
+    val enc = inputs.encounter.clone()
     val resolved = resolve_approved_action(aif_dec.action, ap_step, gov_step)
     val act_p = if aif_dec.action >= 0 && aif_dec.action < list_len(aif_dec.action_probs) {
         list_get(aif_dec.action_probs, aif_dec.action)
@@ -388,13 +388,13 @@ def assemble_verdict(
         wm_predicted_wave_m: if list_len(pred) > 0 { list_get(pred, 0) } else { wx.wave_height_m },
         wm_predicted_cpa_nm: if list_len(pred) > 2 { list_get(pred, 2) } else { enc.cpa_nm },
         homeostat_health: gov_step.health,
-        governor_action: gov_step.action_name,
+        governor_action: gov_step.action_name.clone(),
         ewc_penalty_val: inputs.ewc_pen,
         audit_notes: f"obs={inputs.obs} act_p={to_str(act_p)} ap_risk={to_str(ap_step.risk)}",
     }
 }
 
-def step_ewc_weights(ewc: EWCState, obs: i64, feat_w: list<f64>) -> EWCState effect alloc {
+def step_ewc_weights(ewc: EWCState, obs: i64, feat_w: &list<f64>) -> EWCState effect alloc {
     val grad_box: list<list<f64>> = list()
     list_push(grad_box, list_f4(0.35, 0.40, 0.45, 0.25))
     return if obs >= 2 { ewc_consolidate(ewc, feat_w, grad_box) } else { ewc }
@@ -421,8 +421,8 @@ def next_pilot_state(
 
 def step_governor_metrics(
     gov: SoftwareGovernor,
-    weather: MarineWeather,
-    enc: EncounterMetrics,
+    weather: &MarineWeather,
+    enc: &EncounterMetrics,
 ) -> GovernorStep effect alloc {
     val names = list_s3("wave_m", "gust_kn", "cpa_nm")
     val vals = list_f3(weather.wave_height_m, weather.gust_knots, enc.cpa_nm)
@@ -438,36 +438,36 @@ pub def evaluate_contact(
 ) -> EvalStep effect alloc {
     val obs = classify_observation(weather, enc, contact.nav_status)
     val state = build_state_vector(weather, enc)
-    val ap = engine.autopilot
+    val ap = engine.autopilot.clone()
     val permitted = safety_permitted(ap.safety, state, ap.model, ap.actions)
-    val aif_pair = aif_decide_permitted(aif_observe(engine.aif, obs), permitted)
+    val aif_pair = aif_decide_permitted(aif_observe(engine.aif.clone(), obs), permitted)
     val ap_step = autopilot_step(ap, state)
     val pred = wm_predict(
         ap_step.pilot.model,
         state,
         list_get(ap_step.pilot.actions, ap_step.action),
     )
-    val gov_step = step_governor_metrics(engine.governor, weather, enc)
+    val gov_step = step_governor_metrics(engine.governor.clone(), weather, enc)
     val reg = regime_from_belief(aif_pair.0.belief)
     val resolved = resolve_approved_action(aif_pair.1.action, ap_step, gov_step)
     val feat_w = norm_feature_weights(weather, enc)
     val ewc_pen = ewc_penalty(engine.ewc, feat_w)
-    val next_ewc = step_ewc_weights(engine.ewc, obs, feat_w)
+    val next_ewc = step_ewc_weights(engine.ewc.clone(), obs, feat_w)
     val next_eng = next_pilot_state(
         engine,
         aif_pair.0,
-        ap_step.pilot,
-        gov_step.governor,
+        ap_step.pilot.clone(),
+        gov_step.governor.clone(),
         (next_ewc, feat_w),
     )
     val v_in = VerdictInputs {
         pred: pred,
-        weather: weather,
-        encounter: enc,
+        weather: weather.clone(),
+        encounter: enc.clone(),
         ewc_pen: ewc_pen,
         obs: obs,
     }
-    val verdict = assemble_verdict(reg, aif_pair.1, ap_step, gov_step, v_in)
+    val verdict = assemble_verdict(reg.clone(), aif_pair.1, ap_step, gov_step, v_in)
     val risk = compute_risk_score(weather, enc, reg.regime, resolved.overridden)
     return EvalStep {
         engine: next_eng,
@@ -481,7 +481,7 @@ pub def evaluate_contact(
     }
 }
 
-def put_f64_slice(buf: list<f64>, off: i64, src: list<f64>) -> i64 {
+def put_f64_slice(buf: list<f64>, off: i64, src: &list<f64>) -> i64 {
     val n = list_len(src)
     for i in 0..n {
         list_set(buf, off + i, list_get(src, i))
@@ -489,7 +489,7 @@ def put_f64_slice(buf: list<f64>, off: i64, src: list<f64>) -> i64 {
     return off + n
 }
 
-def read_f64_slice(buf: list<f64>, off: i64, dst: list<f64>, n: i64) -> i64 {
+def read_f64_slice(buf: &list<f64>, off: i64, dst: list<f64>, n: i64) -> i64 {
     val lim = if n < list_len(dst) { n } else { list_len(dst) }
     for i in 0..lim {
         list_set(dst, i, list_get(buf, off + i))
@@ -497,23 +497,23 @@ def read_f64_slice(buf: list<f64>, off: i64, dst: list<f64>, n: i64) -> i64 {
     return off + n
 }
 
-def save_aif_and_wm_weights(eng: PilotEngine, buf: list<f64>) -> i64 {
-    var off = put_f64_slice(buf, 0, eng.aif.model.a)
-    off = put_f64_slice(buf, off, eng.aif.model.pa)
-    off = put_f64_slice(buf, off, eng.aif.model.b)
-    off = put_f64_slice(buf, off, eng.aif.model.pb)
-    off = put_f64_slice(buf, off, eng.aif.belief)
+def save_aif_and_wm_weights(eng: &PilotEngine, buf: list<f64>) -> i64 {
+    var off = put_f64_slice(&mut buf, 0, eng.aif.model.a)
+    off = put_f64_slice(&mut buf, off, eng.aif.model.pa)
+    off = put_f64_slice(&mut buf, off, eng.aif.model.b)
+    off = put_f64_slice(&mut buf, off, eng.aif.model.pb)
+    off = put_f64_slice(&mut buf, off, eng.aif.belief)
     list_set(buf, off, to_f64(eng.aif.last_action))
     list_set(buf, off + 1, to_f64(eng.aif.t))
     off = off + 2
-    off = put_f64_slice(buf, off, eng.autopilot.model.w)
-    off = put_f64_slice(buf, off, eng.autopilot.model.p)
+    off = put_f64_slice(&mut buf, off, eng.autopilot.model.w)
+    off = put_f64_slice(&mut buf, off, eng.autopilot.model.p)
     list_set(buf, off, to_f64(eng.autopilot.model.updates))
     list_set(buf, off + 1, eng.autopilot.model.mse)
     return off + 2
 }
 
-def save_gov_ewc_scalars(eng: PilotEngine, buf: list<f64>, off_in: i64) -> i64 {
+def save_gov_ewc_scalars(eng: &PilotEngine, buf: list<f64>, off_in: i64) -> i64 {
     var off = off_in
     val prev_n = list_len(eng.autopilot.prev_state)
     list_set(buf, off, to_f64(prev_n))
@@ -540,9 +540,9 @@ def save_gov_ewc_scalars(eng: PilotEngine, buf: list<f64>, off_in: i64) -> i64 {
     list_set(buf, off + 1, eng.governor.homeostat.allostatic_load)
     list_set(buf, off + 2, to_f64(eng.governor.last_action))
     off = off + 3
-    off = put_f64_slice(buf, off, eng.ewc.importance_weights)
-    off = put_f64_slice(buf, off, eng.ewc.old_params)
-    off = put_f64_slice(buf, off, eng.anchor_weights)
+    off = put_f64_slice(&mut buf, off, eng.ewc.importance_weights)
+    off = put_f64_slice(&mut buf, off, eng.ewc.old_params)
+    off = put_f64_slice(&mut buf, off, eng.anchor_weights)
     list_set(buf, off, to_f64(eng.ewc.n_tasks))
     list_set(buf, off + 1, to_f64(eng.eval_count))
     list_set(buf, off + 2, if eng.loaded_from_disk { 1.0 } else { 0.0 })
@@ -550,28 +550,28 @@ def save_gov_ewc_scalars(eng: PilotEngine, buf: list<f64>, off_in: i64) -> i64 {
 }
 
 /// Snapshot learned weights and counters from `eng` in-place into preallocated `buf`.
-pub def pilot_weights_save(eng: PilotEngine, buf: list<f64>) -> i64 {
-    val mid = save_aif_and_wm_weights(eng, buf)
+pub def pilot_weights_save(eng: &PilotEngine, buf: list<f64>) -> i64 {
+    val mid = save_aif_and_wm_weights(eng, &mut buf)
     return save_gov_ewc_scalars(eng, buf, mid)
 }
 
 /// Allocate a flat reusable checkpoint vector initialized from `eng`.
-pub def pilot_weights_new(eng: PilotEngine) -> list<f64> effect alloc {
+pub def pilot_weights_new(eng: &PilotEngine) -> list<f64> effect alloc {
     val buf: list<f64> = list()
     for _i in 0..256 {
         list_push(buf, 0.0)
     }
-    val _n = pilot_weights_save(eng, buf)
+    val _n = pilot_weights_save(eng, &mut buf)
     return buf
 }
 
-def restore_aif_state(aif_in: AifAgent, buf: list<f64>) -> (AifAgent, i64) {
+def restore_aif_state(aif_in: AifAgent, buf: &list<f64>) -> (AifAgent, i64) {
     var ag = aif_in
-    var off = read_f64_slice(buf, 0, ag.model.a, list_len(ag.model.a))
-    off = read_f64_slice(buf, off, ag.model.pa, list_len(ag.model.pa))
-    off = read_f64_slice(buf, off, ag.model.b, list_len(ag.model.b))
-    off = read_f64_slice(buf, off, ag.model.pb, list_len(ag.model.pb))
-    off = read_f64_slice(buf, off, ag.belief, list_len(ag.belief))
+    var off = read_f64_slice(buf, 0, &mut ag.model.a, list_len(ag.model.a))
+    off = read_f64_slice(buf, off, &mut ag.model.pa, list_len(ag.model.pa))
+    off = read_f64_slice(buf, off, &mut ag.model.b, list_len(ag.model.b))
+    off = read_f64_slice(buf, off, &mut ag.model.pb, list_len(ag.model.pb))
+    off = read_f64_slice(buf, off, &mut ag.belief, list_len(ag.belief))
     ag.last_action = list_get(buf, off) to i64
     ag.t = list_get(buf, off + 1) to i64
     return (ag, off + 2)
@@ -579,13 +579,13 @@ def restore_aif_state(aif_in: AifAgent, buf: list<f64>) -> (AifAgent, i64) {
 
 def restore_autopilot_state(
     ap_in: Autopilot,
-    buf: list<f64>,
+    buf: &list<f64>,
     off_in: i64,
 ) -> (Autopilot, i64) effect alloc {
     var ap = ap_in
-    var lm = ap.model
-    var off = read_f64_slice(buf, off_in, lm.w, list_len(lm.w))
-    off = read_f64_slice(buf, off, lm.p, list_len(lm.p))
+    var lm = ap.model.clone()
+    var off = read_f64_slice(buf, off_in, &mut lm.w, list_len(lm.w))
+    off = read_f64_slice(buf, off, &mut lm.p, list_len(lm.p))
     lm.updates = list_get(buf, off) to i64
     lm.mse = list_get(buf, off + 1)
     ap.model = lm
@@ -599,10 +599,10 @@ def restore_autopilot_state(
     ap.prev_state = prev_st
     off = off + 4
     ap.prev_action = list_get(buf, off) to i64
-    var sf = ap.safety
+    var sf = ap.safety.clone()
     sf.interventions = list_get(buf, off + 1) to i64
     ap.safety = sf
-    var rt = ap.runtime
+    var rt = ap.runtime.clone()
     rt.cycle = list_get(buf, off + 2) to i64
     rt.last_action = list_get(buf, off + 3) to i64
     rt.state = if list_get(buf, off + 4) > 0.5 { "protecting" } else { "active" }
@@ -612,12 +612,12 @@ def restore_autopilot_state(
 
 def restore_gov_ewc_state(
     eng: PilotEngine,
-    buf: list<f64>,
+    buf: &list<f64>,
     off_in: i64,
 ) -> (SoftwareGovernor, EWCState, i64) {
     var off = off_in
     var gov = eng.governor
-    var hom = gov.homeostat
+    var hom = gov.homeostat.clone()
     for i in 0..3 {
         var hv = list_get(hom.variables, i)
         hv.current_value = list_get(buf, off)
@@ -632,22 +632,22 @@ def restore_gov_ewc_state(
     gov.last_action = list_get(buf, off + 2) to i64
     off = off + 3
     var ewc = eng.ewc
-    off = read_f64_slice(buf, off, ewc.importance_weights, list_len(ewc.importance_weights))
-    off = read_f64_slice(buf, off, ewc.old_params, list_len(ewc.old_params))
-    off = read_f64_slice(buf, off, eng.anchor_weights, list_len(eng.anchor_weights))
+    off = read_f64_slice(buf, off, &mut ewc.importance_weights, list_len(ewc.importance_weights))
+    off = read_f64_slice(buf, off, &mut ewc.old_params, list_len(ewc.old_params))
+    off = read_f64_slice(buf, off, &mut eng.anchor_weights, list_len(eng.anchor_weights))
     ewc.n_tasks = list_get(buf, off) to i64
     return (gov, ewc, off + 1)
 }
 
 /// Construct a fresh `PilotEngine` seeded from weight checkpoint `buf` without disk I/O.
 pub def pilot_engine_from_weights(
-    state_dir: str,
-    buf: list<f64>,
+    state_dir: &str,
+    buf: &list<f64>,
 ) -> PilotEngine effect fs, io, alloc {
     val base = init_pilot_engine("")
-    val aif_pair = restore_aif_state(base.aif, buf)
-    val ap_pair = restore_autopilot_state(base.autopilot, buf, aif_pair.1)
-    val ge_tri = restore_gov_ewc_state(base, buf, ap_pair.1)
+    val aif_pair = restore_aif_state(base.aif.clone(), buf)
+    val ap_pair = restore_autopilot_state(base.autopilot.clone(), buf, aif_pair.1)
+    val ge_tri = restore_gov_ewc_state(base.clone(), buf, ap_pair.1)
     val evals = list_get(buf, ge_tri.2) to i64
     val loaded = list_get(buf, ge_tri.2 + 1) > 0.5
     val path = if len(state_dir) > 0 { f"{state_dir}/ais_pomdp.model" } else { "" }

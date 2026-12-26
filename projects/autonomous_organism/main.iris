@@ -1,189 +1,483 @@
-// projects/autonomous_organism/main.iris
-// Autonomous living organism: cybernetic homeostasis and real-time adaptation in IRIS.
+// The organism's window. Run with `iris run main.iris`, or render one frame
+// without a window:
+//   iris run main.iris -- --headless-snapshot shot.png [--seed N] [--hours H]
+//                         [--frozen | --reflex] [--no-safety-rules]
+//                         [--trials N] [--trial-first F]
+//                         [--page organism|vitals|learning|trials] [--light]
+// `iris test main.iris` runs the test_ functions below.
 
-record OrganismState {
-    health: f64,
-    energy: f64,
-    core_temp: f64,
-    age: i64,
-    generation: i64
-}
+bring "view.iris"
 
-record WorldState {
-    era_name: str,
-    ambient_temp: f64,
-    resource_density: f64,
-    hazard_intensity: f64
-}
-
-def policy_forage(temp_delta: i64) -> i64 {
-    return 0 // Forage
-}
-
-def policy_heatwave(temp_delta: i64) -> i64 {
-    return 2 // Cool Down
-}
-
-def policy_cryo(temp_delta: i64) -> i64 {
-    return 3 // Heat Up
-}
-
-def policy_storm(temp_delta: i64) -> i64 {
-    return 1 // Shelter
-}
-
-def step_organism(org: OrganismState, world: WorldState, action: i64) -> OrganismState {
-    // Thermal coupling with homeostatic limits
-    var new_temp = org.core_temp + (world.ambient_temp - org.core_temp) * 0.08;
-    if action == 2 {
-        if new_temp > 23.0 {
-            new_temp = new_temp - 2.5; // Cool down
+def arg_value(argv: &list<str>, flag: &str) -> str {
+    for i in 1..list_len(argv) {
+        if argv[i] == flag && i + 1 < list_len(argv) {
+            return argv[i + 1]
         }
-    } else {
-        if action == 3 {
-            if new_temp < 27.0 {
-                new_temp = new_temp + 3.5; // Heat up
-            }
-        }
-    };
-
-    // Energy dynamics
-    var energy_change = 0.0 - 0.6; // Basal cost
-    if action == 0 {
-        energy_change = energy_change - 2.0 + (world.resource_density * 9.0);
-    } else {
-        if action == 1 {
-            energy_change = energy_change - 0.2; // Low shelter cost
-        } else {
-            energy_change = energy_change - 1.2; // Thermal control cost
-        }
-    };
-    var new_energy = org.energy + energy_change;
-    if new_energy > 100.0 { new_energy = 100.0 };
-    if new_energy < 0.0 { new_energy = 0.0 };
-
-    // Health damage from stress
-    var damage = 0.0;
-    if action == 1 {
-        damage = damage + (world.hazard_intensity * 1.5); // Sheltered
-    } else {
-        damage = damage + (world.hazard_intensity * 12.0); // Exposed
-    };
-
-    if new_temp < 15.0 {
-        damage = damage + (15.0 - new_temp) * 1.2;
-    } else {
-        if new_temp > 35.0 {
-            damage = damage + (new_temp - 35.0) * 1.5;
-        }
-    };
-
-    var new_health = org.health - damage;
-    if new_health < 0.0 { new_health = 0.0 };
-
-    return OrganismState {
-        health: new_health,
-        energy: new_energy,
-        core_temp: new_temp,
-        age: org.age + 1,
-        generation: org.generation
     }
+    ""
 }
 
-def main() -> i64 {
-    println("== IRIS Autonomous Organism Simulation ==");
-    var org = OrganismState {
-        health: 100.0,
-        energy: 80.0,
-        core_temp: 25.0,
-        age: 0,
-        generation: 1
-    };
+def has_flag(argv: &list<str>, flag: &str) -> bool {
+    for i in 1..list_len(argv) {
+        if argv[i] == flag {
+            return true
+        }
+    }
+    false
+}
 
-    // Era 1: Temperate Glade (Spring)
-    println("--- Entering Era 1: Temperate Glade (T=22°C) ---");
-    val world1 = WorldState {
-        era_name: "Temperate Glade",
-        ambient_temp: 22.0,
-        resource_density: 0.9,
-        hazard_intensity: 0.05
-    };
-    for i in 0..15 {
-        val action = policy_forage(0);
-        org = step_organism(org, world1, action);
-    };
-    println(f"Era 1 Complete: Health={org.health}, Energy={org.energy}, Temp={org.core_temp}");
-    assert(org.health > 80.0);
-    assert(org.energy > 60.0);
+def layout(app: &App, state: UiState, w: f64, h: f64) -> UiTree effect alloc {
+    val t = ui_with_theme(if app.light { daylight_theme() } else { midnight_theme() })
+    val root = app_view(&mut t, app)
+    ui_layout_with_state(ui_set_root(t, root), state, w, h)
+}
 
-    // Era 2: Solar Heatwave (Requires adaptation -> Cool Down)
-    println("--- Entering Era 2: Solar Heatwave (T=46°C) -> Hot-swapping Gen 2 ---");
-    org = OrganismState {
-        health: org.health,
-        energy: org.energy,
-        core_temp: org.core_temp,
-        age: org.age,
-        generation: 2
-    };
-    val world2 = WorldState {
-        era_name: "Solar Heatwave",
-        ambient_temp: 46.0,
-        resource_density: 0.2,
-        hazard_intensity: 0.1
-    };
-    for i in 0..15 {
-        val action = policy_heatwave(21);
-        org = step_organism(org, world2, action);
-    };
-    println(f"Era 2 Complete: Health={org.health}, Energy={org.energy}, Temp={org.core_temp}");
-    assert(org.health > 60.0);
-    assert(org.core_temp < 36.0); // Prevented deadly heat stroke
+def flush_toast(state: UiState, app: App) -> (UiState, App) {
+    if len(app.toast) == 0 {
+        return (state, app)
+    }
+    var a = app
+    val tone = if is_alive(&a.life) { UiTone.Success } else { UiTone.Danger }
+    val next = ui_state_push_toast(state, a.toast_title.clone(), a.toast, tone, 4.0)
+    a.toast = ""
+    (next, a)
+}
 
-    // Era 3: Cryo Freeze (Requires adaptation -> Heat Up)
-    println("--- Entering Era 3: Cryo Freeze (T=-18°C) -> Hot-swapping Gen 3 ---");
-    org = OrganismState {
-        health: org.health,
-        energy: org.energy,
-        core_temp: org.core_temp,
-        age: org.age,
-        generation: 3
-    };
-    val world3 = WorldState {
-        era_name: "Cryo Freeze",
-        ambient_temp: -18.0,
-        resource_density: 0.1,
-        hazard_intensity: 0.15
-    };
-    for i in 0..15 {
-        val action = policy_cryo(-43);
-        org = step_organism(org, world3, action);
-    };
-    println(f"Era 3 Complete: Health={org.health}, Energy={org.energy}, Temp={org.core_temp}");
-    assert(org.health > 40.0);
-    assert(org.core_temp > 14.0); // Prevented deadly hypothermia
+/// Apply the command-line choices before a snapshot.
+def prepare(app: App, argv: &list<str>) -> App {
+    var a = app
+    a.light = has_flag(argv, "--light")
+    val seed = parse_i64(arg_value(argv, "--seed")) ?? 21
+    a.seed = max(1, min(99, seed))
+    a.controller = if has_flag(argv, "--frozen") {
+        Controller.Frozen
+    } else if has_flag(argv, "--reflex") {
+        Controller.Reflex
+    } else {
+        Controller.Learner
+    }
+    a.safety_rules = !has_flag(argv, "--no-safety-rules")
+    a = reset(a)
+    val hours = parse_i64(arg_value(argv, "--hours")) ?? 0
+    a = step_ticks(a, max(0, min(hours, LIFESPAN)))
+    val seeds = parse_i64(arg_value(argv, "--trials")) ?? 0
+    if seeds > 0 {
+        a.trial_seeds = min(seeds, 40)
+        a.trial_first = max(1, min(99, parse_i64(arg_value(argv, "--trial-first")) ?? 21))
+        a.trials = run_trials(a.trial_first, a.trial_seeds, &setup_of(&a))
+    }
+    val page = arg_value(argv, "--page")
+    a.page = if page == "vitals" {
+        Page.Vitals
+    } else if page == "learning" {
+        Page.Learning
+    } else if page == "trials" {
+        Page.Trials
+    } else {
+        Page.Organism
+    }
+    a.toast = ""
+    a
+}
 
-    // Era 4: Toxic Radiation Storm (Requires adaptation -> Shelter)
-    println("--- Entering Era 4: Toxic Storm (Hazard=80%) -> Hot-swapping Gen 4 ---");
-    org = OrganismState {
-        health: org.health,
-        energy: org.energy,
-        core_temp: org.core_temp,
-        age: org.age,
-        generation: 4
-    };
-    val world4 = WorldState {
-        era_name: "Toxic Storm",
-        ambient_temp: 18.0,
-        resource_density: 0.05,
-        hazard_intensity: 0.8
-    };
-    for i in 0..15 {
-        val action = policy_storm(0);
-        org = step_organism(org, world4, action);
-    };
-    println(f"Era 4 Complete: Health={org.health}, Energy={org.energy}, Temp={org.core_temp}");
-    assert(org.health > 20.0);
+def main() -> i64 effect ffi, alloc, env, fs {
+    val argv = args()
+    val snap = arg_value(&argv, "--headless-snapshot")
+    val mode = if len(snap) > 0 { UiHostMode.Headless } else { UiHostMode.Desktop }
+    val opened = ui_open_native_host(mode, "Autonomous Organism", 1280, 820, "")
+    val host = when opened {
+        ok(lib) => OwnedUiHost { lib: lib },
+        err(msg) => {
+            println(msg)
+            assert(false, msg)
+            return 1
+        },
+    }
+    val lib = host.lib
+    val _min = ui_native_set_size_constraints(lib, 1100, 720, 0, 0)
+    val owned = OwnedDrawBuffer { buf: draw_buf_new(65536) }
+    var app = app_new()
+    if len(snap) > 0 {
+        app = prepare(app, &argv)
+    } else {
+        app.light = has_flag(&argv, "--light")
+    }
+    var state = ui_state_new()
+    while !state.close_requested.clone() {
+        val metrics = ui_native_metrics(lib)
+        if !metrics.is_open {
+            break
+        }
+        app = app_tick(app)
+        val (
+            ticked,
+            flushed,
+        ) = flush_toast(ui_state_tick(ui_clear_events(state), ui_native_clock_secs(lib)), app)
+        app = flushed
+        val tree = layout(&app, ticked.clone(), metrics.width, metrics.height)
+        val painted = ui_paint(&tree, &ticked, owned.buf)
+        val framed = paint_world(painted, ui_node_rect(&tree, "world"), &app)
+        assert(ui_native_submit(lib, framed) == 0)
+        if len(snap) > 0 {
+            assert(ui_native_save_png(lib, snap) == 0)
+            break
+        }
+        val events = ui_native_poll(lib, 16)
+        state = ticked
+        for i in 0..list_len(events) {
+            val ev = events[i]
+            state = ui_clear_events(state)
+            state = ui_apply_event(&mut tree, state, ev)
+            app = app_update(app, &state)
+        }
+        val _cur = ui_native_set_cursor(lib, ui_state_cursor(state.clone()))
+    }
+    return 0
+}
 
-    println("SUCCESS: Organism survived all 4 extreme environmental shifts via adaptive homeostatic regulation!");
+// ----------------------------------------------------------------- tests --
+
+/// Click node `key` at fraction `fx` of its width.
+def press_at(tree: UiTree, key: &str, fx: f64) -> UiState {
+    val id = ui_find_node_key(&tree, key) ?? -1
+    assert(id >= 0, key)
+    val r = list_get(tree.nodes, id).layout
+    val x = r.x + r.w * fx
+    val y = r.y + r.h * 0.5
+    ui_process_events(
+        tree,
+        ui_state_new(),
+        list(
+            HostEvent { kind: UiEventKind.PointerMove, x: x, y: y },
+            HostEvent { kind: UiEventKind.PointerDown, x: x, y: y },
+            HostEvent { kind: UiEventKind.PointerUp, x: x, y: y },
+        ),
+    )
+}
+
+def click_at(app: App, key: &str, fx: f64) -> App {
+    val tree = layout(&app, ui_state_new(), 1280.0, 820.0)
+    val st = press_at(&mut tree, key, fx)
+    app_update(app, &st)
+}
+
+def click(app: App, key: &str) -> App {
+    click_at(app, key, 0.5)
+}
+
+def has_key(tree: &UiTree, key: &str) -> bool {
+    is_some(ui_find_node_key(tree, key))
+}
+
+def ctl(app: &App) -> i64 {
+    controller_index(&app.controller)
+}
+
+def test_pages_lay_out() -> i64 {
+    var app = app_new()
+    assert(app.life.tick == 0 && app.seed == 21 && ctl(&app) == 0 && app.safety_rules)
+    assert(list_len(app.life.log) == 0 && list_len(app.life.history.ticks) == 1)
+    val tree = layout(&app, ui_state_new(), 1280.0, 820.0)
+    val world = ui_node_rect(&tree, "world")
+    assert(
+        world.w > 400.0 && world.h > 280.0,
+        "world " + fixed(world.w, 0) + "x" + fixed(world.h, 0),
+    )
+    for key in list(
+        "header",
+        "hour_badge",
+        "era_badge",
+        "fate_badge",
+        "tools",
+        "seed",
+        "pace",
+        "sidebar",
+        "controller_0",
+        "controller_2",
+        "safety_rules",
+        "fate",
+        "comfort",
+        "overrides",
+        "taken",
+        "log_empty",
+        "stats",
+        "s_era",
+        "s_energy",
+        "s_temp",
+        "s_integrity",
+        "comfort_bar",
+        "pages",
+    ) {
+        assert(has_key(&tree, key), key)
+    }
+    app.page = Page.Vitals
+    val vitals = layout(&app, ui_state_new(), 1280.0, 820.0)
+    for key in list("chart_energy", "chart_temp", "chart_integrity", "chart_ambient") {
+        assert(has_key(&vitals, key), key)
+    }
+    assert(ui_node_rect(&vitals, "chart_ambient").h >= 120.0)
+    assert(!has_key(&vitals, "world"))
+    app.page = Page.Learning
+    val learning = layout(&app, ui_state_new(), 1280.0, 820.0)
+    for key in list("chart_surprise", "chart_risk", "beliefs", "beliefs_cap") {
+        assert(has_key(&learning, key), key)
+    }
+    // The reflex rules have no model to show.
+    app.controller = Controller.Reflex
+    app = reset(app)
+    val no_model = layout(&app, ui_state_new(), 1280.0, 820.0)
+    assert(has_key(&no_model, "no_model") && !has_key(&no_model, "beliefs"))
+    // The Trials page before any trials, then with three made-up ones.
+    app.page = Page.Trials
+    val empty = layout(&app, ui_state_new(), 1280.0, 820.0)
+    for key in list("trials.run", "trial_first", "trial_seeds", "no_trials") {
+        assert(has_key(&empty, key), key)
+    }
+    assert(!has_key(&empty, "chart_alive"))
+    app.trials = list(
+        Trial {
+            seed: 5,
+            controller: Controller.Learner,
+            death: none(),
+            ticks: 2000,
+            comfortable: 800,
+            overrides: 2,
+        },
+        Trial {
+            seed: 5,
+            controller: Controller.Frozen,
+            death: some(Death.WornOut(500)),
+            ticks: 500,
+            comfortable: 250,
+            overrides: 0,
+        },
+        Trial {
+            seed: 5,
+            controller: Controller.Reflex,
+            death: none(),
+            ticks: 2000,
+            comfortable: 600,
+            overrides: 0,
+        },
+    )
+    val full = layout(&app, ui_state_new(), 1280.0, 820.0)
+    for key in list("chart_alive", "chart_hours", "chart_comfort", "trials_cap", "trials") {
+        assert(has_key(&full, key), key)
+    }
+    assert(!has_key(&full, "no_trials"))
+    assert(alive_count(&app.trials, 0) == 1 && alive_count(&app.trials, 1) == 0)
+    assert(mean_hours(&app.trials, 1) == 500.0 && comfort_percent(&app.trials, 0) == 40.0)
+    assert(comfort_percent(&app.trials, 1) == 50.0 && comfort_percent(&app.trials, 2) == 30.0)
+    val summary = trials_summary(&app.trials)
+    assert(summary == "1 seed from 5: alive 1, 0 and 1 of 1", summary)
+    assert(signed(1.254) == "+1.25" && signed(-0.4) == "-0.40" && signed(0.0) == "+0.00")
+    // The 24-hour means leave out the first day.
+    val ramp: list<f64> = list()
+    for i in 0..50 {
+        list_push(ramp, to_f64(i))
+    }
+    val (hours, means) = daily_mean(&ramp)
+    // Hours 47, 48 and 49: the means of 24..47, 25..48 and 26..49.
+    assert(list_len(hours) == 3 && hours[0] == 47.0 && hours[2] == 49.0)
+    assert(means[0] == 35.5 && means[1] == 36.5 && means[2] == 37.5)
+    val (short_hours, short_means) = daily_mean(&list(5.0, 6.0))
+    assert(list_len(short_hours) == 1 && short_hours[0] == 0.0 && short_means[0] == 0.0)
+    // Blue when cold, green at 37 °C, red when hot.
+    val cold = temp_color(33.0)
+    val fine = temp_color(37.0)
+    val hot = temp_color(41.0)
+    assert(cold.b == 246 && fine.g == 197 && hot.r == 239)
+    return 0
+}
+
+def test_controls_drive_the_app() -> i64 {
+    var app = app_new()
+    app = click(app, "controller_1")
+    assert(ctl(&app) == 1 && ctl_of_life(&app) == 1 && app.life.tick == 0)
+    app = click(app, "step")
+    assert(app.life.tick == 1 && list_len(app.life.history.ticks) == 2)
+    app = click(app, "day")
+    assert(app.life.tick == 1 + DAY && !app.running)
+    // Switching the safety rules off starts a new life.
+    app = click(app, "safety_rules")
+    assert(!app.safety_rules && app.life.tick == 0 && ctl(&app) == 1)
+    // A new seed lays out a new world, and keeps the other choices.
+    val world = app.life.spells[1].ticks
+    app = click_at(app, "seed", 0.9)
+    assert(app.seed == 22 && app.life.tick == 0, "seed " + to_str(app.seed))
+    assert(!app.safety_rules && ctl(&app) == 1 && app.life.seed == 22)
+    assert(app.life.spells[1].ticks != world)
+    app = click_at(app, "pace", 0.9)
+    assert(app.pace == 3, "pace " + to_str(app.pace))
+    app = click(app, "run")
+    assert(app.running)
+    for _i in 0..2 {
+        app = app_tick(app)
+    }
+    assert(app.life.tick == 0)
+    app = app_tick(app)
+    assert(app.life.tick == 1)
+    app = click(app, "run")
+    assert(!app.running)
+    app = click(app, "reset")
+    assert(app.life.tick == 0 && app.seed == 22 && ctl(&app) == 1 && !app.safety_rules)
+    // Four page tabs.
+    app = click_at(app, "pages", 0.375)
+    assert(page_index(&app.page) == 1)
+    app = click_at(app, "pages", 0.625)
+    assert(page_index(&app.page) == 2)
+    app = click_at(app, "pages", 0.875)
+    assert(page_index(&app.page) == 3)
+    app = click_at(app, "trial_first", 0.1)
+    assert(app.trial_first == 20, to_str(app.trial_first))
+    app = click(app, "controller_2")
+    assert(ctl(&app) == 2)
+    app = click(app, "about")
+    assert(app.about)
+    app = click(app, "about.close")
+    assert(!app.about)
+    app = click(app, "theme")
+    assert(app.light)
+    return 0
+}
+
+def ctl_of_life(app: &App) -> i64 {
+    controller_index(&app.life.controller)
+}
+
+def test_a_whole_life() -> i64 {
+    // Seed 21: the learner lives all 2000 hours; the frozen autopilot is worn
+    // out in the second storm (see trials.iris).
+    var app = app_new()
+    app.pace = 1
+    app = click(app, "run")
+    var frames = 0
+    while app.running && frames < 3000 {
+        app = app_tick(app)
+        frames = frames + 1
+    }
+    assert(!app.running && frames == LIFESPAN, to_str(frames))
+    assert(app.toast == "Learner: alive at hour 2000", app.toast)
+    assert(list_len(app.life.history.ticks) == LIFESPAN + 1)
+    val (st, flushed) = flush_toast(ui_state_new(), app)
+    assert(len(flushed.toast) == 0 && list_len(st.extras.toasts) == 1)
+    // Living again starts a new life.
+    val again = click(flushed, "run")
+    assert(again.running && again.life.tick == 0 && again.seed == 21)
+
+    var frozen = click(app_new(), "controller_1")
+    frozen = step_ticks(frozen, LIFESPAN)
+    assert(frozen.toast == "Frozen after era 1: worn out at hour 590", frozen.toast)
+    val log = &frozen.life.log
+    assert(
+        log[list_len(log) - 1] == "hour 590: died: worn out in the Storm",
+        log[list_len(log) - 1],
+    )
+    // Nothing more happens to the dead, and no second toast.
+    frozen.toast = ""
+    val after = step_ticks(frozen, DAY)
+    assert(after.life.tick == 590 && after.toast == "")
+    return 0
+}
+
+def test_learning_shows_beliefs() -> i64 {
+    // After 400 hours the learner knows what its actions do, near enough.
+    var app = step_ticks(app_new(), 400)
+    val rest = believed_change(&app.life, &Action.Rest)
+    val forage = believed_change(&app.life, &Action.Forage)
+    val truth = true_change(&app.life, &Action.Forage)
+    assert(forage[0] > rest[0] + 1.0)
+    assert(abs(forage[0] - truth[0]) < 1.0, signed(forage[0]) + " vs " + signed(truth[0]))
+    app.page = Page.Learning
+    val tree = layout(&app, ui_state_new(), 1280.0, 820.0)
+    assert(has_key(&tree, "beliefs") && has_key(&tree, "chart_surprise"))
+    // The frozen autopilot's model stops at hour 150, and the page says so.
+    var frozen = step_ticks(click(app_new(), "controller_1"), 200)
+    assert(!frozen.life.pilot.learning)
+    frozen.page = Page.Learning
+    val frozen_tree = layout(&frozen, ui_state_new(), 1280.0, 820.0)
+    assert(has_key(&frozen_tree, "beliefs_cap"))
+    return 0
+}
+
+def test_trials_compare_the_controllers() -> i64 {
+    var app = click_at(app_new(), "pages", 0.875)
+    assert(page_index(&app.page) == 3)
+    app.trial_seeds = 2
+    app = click_at(app, "trial_seeds", 0.1)
+    assert(app.trial_seeds == 1, to_str(app.trial_seeds))
+    app = click(app, "trials.run")
+    assert(list_len(app.trials) == 3)
+    // Measured on seed 21 (trials.iris): the learner and the reflex rules
+    // live 2000 hours, the frozen autopilot 590.
+    assert(app.trials[0].ticks == 2000 && app.trials[1].ticks == 590 && app.trials[2].ticks == 2000)
+    for c in 0..3 {
+        assert(controller_index(&app.trials[c].controller) == c && app.trials[c].seed == 21)
+    }
+    assert(app.toast == "1 seed from 21: alive 1, 0 and 1 of 1", app.toast)
+    // The first trial is the life the Organism page lives with the defaults.
+    val lived = step_ticks(app_new(), LIFESPAN)
+    assert(lived.life.comfortable == app.trials[0].comfortable)
+    assert(lived.life.overrides == app.trials[0].overrides)
+    val tree = layout(&app, ui_state_new(), 1280.0, 820.0)
+    for key in list("chart_alive", "chart_hours", "chart_comfort", "trials") {
+        assert(has_key(&tree, key), key)
+    }
+    // Trials were run with the safety rules on: switching them clears them.
+    app = click(app, "safety_rules")
+    assert(list_len(app.trials) == 0 && !app.safety_rules)
+    return 0
+}
+
+def test_frames_paint_headless() -> i64 {
+    val opened = ui_open_native_host(UiHostMode.Headless, "Organism test", 1280, 820, "")
+    val host = when opened {
+        ok(lib) => OwnedUiHost { lib: lib },
+        err(msg) => {
+            println(msg)
+            return 1
+        },
+    }
+    val owned = OwnedDrawBuffer { buf: draw_buf_new(65536) }
+    // Seed 21's first four eras: temperate, storm, heatwave, storm; the
+    // fifth is a freeze.
+    var app = app_new()
+    val spells = app.life.spells.clone()
+    val stops = list(
+        0,
+        spells[1].start + 5,
+        spells[2].start + 5,
+        spells[4].start + 5,
+        spells[4].start + 10,
+    )
+    var state = ui_state_new()
+    for i in 0..5 {
+        val more = stops[i] - app.life.tick
+        app = step_ticks(app, more)
+        assert(app.life.tick == stops[i], to_str(app.life.tick) + " at stop " + to_str(i))
+        // The last frame is the Vitals page, which has no canvas.
+        app.page = if i == 4 { Page.Vitals } else { Page.Organism }
+        val ticked = ui_state_tick(state, to_f64(i) * 0.05)
+        val tree = layout(&app, ticked.clone(), 1280.0, 820.0)
+        val base = ui_paint(&tree, &ticked, owned.buf)
+        val base_count = draw_buf_cmd_count(base)
+        val framed = paint_world(base, ui_node_rect(&tree, "world"), &app)
+        val added = draw_buf_cmd_count(framed) - base_count
+        // A clip, a bar per era and the cursor, the sky, the ground and its
+        // label, a swatch and a name per era for the legend, the weather, a
+        // dome while sheltering, the body, its ring, the caption, and the
+        // clip's end.
+        val era = era_now(&app.life)
+        val dome = if action_index(&app.life.last_action) == 2 { 1 } else { 0 }
+        val want = if i == 4 {
+            0
+        } else {
+            1 + list_len(spells) + 1 + 3 + 8 + weather_marks(&era) + dome + 3 + 1
+        }
+        assert(added == want, to_str(added) + " drawn, " + to_str(want) + " expected")
+        assert(ui_native_submit(host.lib, framed) == 0)
+        state = ui_clear_events(ticked)
+    }
+    assert(era_index(&era_at(&spells, stops[3])) == 2)
     return 0
 }

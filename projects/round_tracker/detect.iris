@@ -1,0 +1,772 @@
+// detect.iris -- finds round things in a small picture.
+//
+// The edge of a circle points at the middle from every side. So each edge pixel
+// votes for the middles that it could belong to (the Hough transform with
+// gradients), once for each range of sizes. Around the places with the most votes
+// a circle is fitted to the edge, and it is kept if there is edge nearly all the
+// way round that runs along it. Squares and triangles get votes too, but their
+// edge follows the circle for less than half of the turn.
+
+bring std.ffi
+bring std.math
+
+pub const GRID_W: i64 = 192
+pub const GRID_H: i64 = 108
+
+/// A find with this score is round without much doubt.
+pub const CLEAR: f64 = 0.7
+
+/// One with less than this is not reported. In between it may be a ball that is
+/// partly covered: good enough to go on with, but not to begin with.
+pub const WEAK: f64 = 0.5
+
+// An edge is a change of brightness of about 28 of 255 at normal sensitivity.
+const EDGE: f64 = 110.0
+
+// In a picture with more edges than this only the strongest count.
+const MOST_EDGES: i64 = 3600
+
+// How many middles are looked at for each range of sizes.
+const CANDIDATES: i64 = 12
+
+/// GRID_W by GRID_H pixels of four bytes: red, green, blue and one unused.
+pub record Picture { cell: i64 }
+
+impl Drop for Picture {
+    def drop(self: Picture) -> i64 effect ffi {
+        return out_free(self.cell)
+    }
+}
+
+pub def picture_new() -> Picture effect ffi, alloc {
+    return Picture { cell: out_new(GRID_W * GRID_H * 4) }
+}
+
+/// A colour with parts from 0 to 1.
+pub copy record Tint {
+    r: f64 = 0.0,
+    g: f64 = 0.0,
+    b: f64 = 0.0,
+}
+
+/// How different two colours are: 0 for the same, 1 for black and white.
+pub def tint_gap(a: Tint, b: Tint) -> f64 {
+    val r = a.r - b.r
+    val g = a.g - b.g
+    val k = a.b - b.b
+    return sqrt((r * r + g * g + k * k) / 3.0)
+}
+
+/// Something round: its middle and radius in pixels of the picture, how sure it is
+/// (0 to 1: the part of its edge that was seen, less what does not fit), and its
+/// colour.
+pub copy record Round {
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    r: f64 = 0.0,
+    score: f64 = 0.0,
+    tint: Tint = Tint {},
+    blur: f64 = 0.35, // how far the middle may be off, in pixels
+}
+
+/// What to look for. A higher sensitivity finds weaker edges.
+pub copy record Finder {
+    min_r: f64 = 4.0,
+    max_r: f64 = 26.0,
+    sensitivity: f64 = 1.0,
+}
+
+/// The edge pixels: place (between the pixels), direction of the change (length 1)
+/// and strength.
+record Edges {
+    x: list<f64>,
+    y: list<f64>,
+    dx: list<f64>,
+    dy: list<f64>,
+    weight: list<f64>,
+}
+
+record Channels {
+    r: list<f64>,
+    g: list<f64>,
+    b: list<f64>,
+}
+
+def channels(p: &Picture) -> Channels effect ffi, alloc {
+    val c = Channels { r: list(), g: list(), b: list() }
+    for i in 0..GRID_W * GRID_H {
+        list_push(c.r, to_f64(out_u8(p.cell, i * 4)));
+        list_push(c.g, to_f64(out_u8(p.cell, i * 4 + 1)));
+        list_push(c.b, to_f64(out_u8(p.cell, i * 4 + 2)));
+    }
+    return c
+}
+
+// The change of one channel around pixel `i` to the right and downwards, by
+// Sobel's 3 by 3 weights.
+def across(c: &list<f64>, i: i64) -> f64 {
+    return c[i - GRID_W + 1]
+        + 2.0 * c[i + 1]
+        + c[i + GRID_W + 1]
+        - c[i - GRID_W - 1]
+        - 2.0 * c[i - 1]
+        - c[i + GRID_W - 1]
+}
+
+def down(c: &list<f64>, i: i64) -> f64 {
+    return c[i + GRID_W - 1]
+        + 2.0 * c[i + GRID_W]
+        + c[i + GRID_W + 1]
+        - c[i - GRID_W - 1]
+        - 2.0 * c[i - GRID_W]
+        - c[i - GRID_W + 1]
+}
+
+// How strongly and in which direction each pixel changes.
+record Slopes {
+    gx: list<f64>,
+    gy: list<f64>,
+    size: list<f64>,
+}
+
+def slopes(c: &Channels) -> Slopes effect alloc {
+    val s = Slopes { gx: list(), gy: list(), size: list() }
+    for i in 0..GRID_W * GRID_H {
+        val x = i % GRID_W
+        if x == 0 || x == GRID_W - 1 || i < GRID_W || i >= GRID_W * (GRID_H - 1) {
+            list_push(s.gx, 0.0);
+            list_push(s.gy, 0.0);
+            list_push(s.size, 0.0);
+        } else {
+            // The channel with the strongest change: a red ball on a green wall
+            // of the same brightness has an edge too.
+            var gx = across(&c.r, i)
+            var gy = down(&c.r, i)
+            var size = gx * gx + gy * gy
+            val hx = across(&c.g, i)
+            val hy = down(&c.g, i)
+            if hx * hx + hy * hy > size {
+                gx = hx
+                gy = hy
+                size = hx * hx + hy * hy
+            }
+            val kx = across(&c.b, i)
+            val ky = down(&c.b, i)
+            if kx * kx + ky * ky > size {
+                gx = kx
+                gy = ky
+                size = kx * kx + ky * ky
+            }
+            list_push(s.gx, gx);
+            list_push(s.gy, gy);
+            list_push(s.size, sqrt(size));
+        }
+    }
+    return s
+}
+
+// The value between four pixels.
+def between(v: &list<f64>, x: f64, y: f64) -> f64 {
+    val x0 = min(x to i64, GRID_W - 2)
+    val y0 = min(y to i64, GRID_H - 2)
+    val fx = x - to_f64(x0)
+    val fy = y - to_f64(y0)
+    val i = y0 * GRID_W + x0
+    return (v[i] * (1.0 - fx) + v[i + 1] * fx) * (1.0 - fy)
+        + (v[i + GRID_W] * (1.0 - fx) + v[i + GRID_W + 1] * fx) * fy
+}
+
+// The ridge of each edge (Canny 1986): a pixel counts if the change is weaker
+// on both sides of it, and a parabola through the three says where the top is.
+def edges(s: &Slopes, enough: f64) -> Edges effect alloc {
+    val e = Edges { x: list(), y: list(), dx: list(), dy: list(), weight: list() }
+    for y in 1..GRID_H - 1 {
+        for x in 1..GRID_W - 1 {
+            val i = y * GRID_W + x
+            val m = s.size[i]
+            if m > enough {
+                val dx = s.gx[i] / m
+                val dy = s.gy[i] / m
+                val px = to_f64(x)
+                val py = to_f64(y)
+                val back = between(&s.size, px - dx, py - dy)
+                val on = between(&s.size, px + dx, py + dy)
+                if m >= back && m > on {
+                    val bend = back - 2.0 * m + on
+                    val top = if bend < -0.001 { 0.5 * (back - on) / bend } else { 0.0 }
+                    list_push(e.x, px + dx * top);
+                    list_push(e.y, py + dy * top);
+                    list_push(e.dx, dx);
+                    list_push(e.dy, dy);
+                    list_push(e.weight, m);
+                }
+            }
+        }
+    }
+    return if len(e.x) > MOST_EDGES { strongest(&e) } else { e }
+}
+
+// The strongest edges only, so that a wild pattern costs no more time.
+def strongest(e: &Edges) -> Edges effect alloc {
+    val steps: list<i64> = list()
+    for _ in 0..200 {
+        list_push(steps, 0);
+    }
+    for w in e.weight {
+        val k = min(w * 0.125, 199.0) to i64
+        list_set(steps, k, steps[k] + 1);
+    }
+    var from = 199
+    var many = steps[199]
+    while from > 0 && many + steps[from - 1] <= MOST_EDGES {
+        from = from - 1
+        many = many + steps[from]
+    }
+    val out = Edges { x: list(), y: list(), dx: list(), dy: list(), weight: list() }
+    for i in 0..len(e.x) {
+        if e.weight[i] >= to_f64(from) * 8.0 {
+            list_push(out.x, e.x[i]);
+            list_push(out.y, e.y[i]);
+            list_push(out.dx, e.dx[i]);
+            list_push(out.dy, e.dy[i]);
+            list_push(out.weight, e.weight[i]);
+        }
+    }
+    return out
+}
+
+// A range of radii that vote together.
+copy record Band {
+    lo: f64 = 0.0,
+    hi: f64 = 0.0,
+}
+
+def bands(f: Finder) -> list<Band> effect alloc {
+    val out: list<Band> = list()
+    var lo = f.min_r
+    while lo < f.max_r {
+        val hi = min(max(lo * 1.45, lo + 2.0), f.max_r)
+        list_push(out, Band { lo: lo, hi: hi });
+        lo = hi
+    }
+    return out
+}
+
+// The number of votes for each pixel as a middle.
+def votes(e: &Edges, b: Band) -> list<i64> effect alloc {
+    val v: list<i64> = list()
+    for _ in 0..GRID_W * GRID_H {
+        list_push(v, 0);
+    }
+    val steps = (b.hi - b.lo) to i64 + 1
+    for i in 0..len(e.x) {
+        for side in 0..2 {
+            val sign = if side == 0 { 1.0 } else { -1.0 }
+            for s in 0..steps {
+                val r = (b.lo + to_f64(s)) * sign
+                val x = (e.x[i] + e.dx[i] * r + 0.5) to i64
+                val y = (e.y[i] + e.dy[i] * r + 0.5) to i64
+                if x > 0 && y > 0 && x < GRID_W - 1 && y < GRID_H - 1 {
+                    val at = y * GRID_W + x
+                    list_set(v, at, v[at] + 1);
+                }
+            }
+        }
+    }
+    return v
+}
+
+copy record Middle {
+    x: i64 = 0,
+    y: i64 = 0,
+    votes: i64 = 0,
+}
+
+def around(v: &list<i64>, i: i64) -> i64 {
+    return v[i]
+        + v[i - 1]
+        + v[i + 1]
+        + v[i - GRID_W]
+        + v[i + GRID_W]
+        + v[i - GRID_W - 1]
+        + v[i - GRID_W + 1]
+        + v[i + GRID_W - 1]
+        + v[i + GRID_W + 1]
+}
+
+// The places with more votes than those around them, best first.
+def middles(e: &Edges, b: Band) -> list<Middle> effect alloc {
+    val v = votes(e, b)
+    // A middle has a third of the votes of a whole circle, and clearly more than
+    // the same place gets by chance in a picture with so many edges.
+    val chance = 18.0 * to_f64(len(e.x)) * ((b.hi - b.lo) + 1.0) / to_f64(GRID_W * GRID_H)
+    val enough = max(2.0 * b.lo, chance + 2.0 * sqrt(chance))
+    val gate = (enough / 9.0) to i64 + 1
+    val best: list<Middle> = list()
+    for y in 3..GRID_H - 3 {
+        for x in 3..GRID_W - 3 {
+            val i = y * GRID_W + x
+            if v[i] >= gate {
+                val s = around(&v, i)
+                val last = len(best)
+                if to_f64(s) >= enough && (last < CANDIDATES || s > best[last - 1].votes) {
+                    var top = true
+                    for dy in -2..3 {
+                        for dx in -2..3 {
+                            if top && (dx != 0 || dy != 0) {
+                                val n = around(&v, i + dy * GRID_W + dx)
+                                // Of equal neighbours the first one counts.
+                                if n > s || (n == s && dy * GRID_W + dx < 0) {
+                                    top = false
+                                }
+                            }
+                        }
+                    }
+                    if top {
+                        list_push(best, Middle { x: x, y: y, votes: s });
+                        var at = len(best) - 1
+                        while at > 0 && best[at - 1].votes < s {
+                            list_set(best, at, best[at - 1]);
+                            at = at - 1
+                        }
+                        list_set(best, at, Middle { x: x, y: y, votes: s });
+                        if len(best) > CANDIDATES {
+                            val _ = list_pop(best)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return best
+}
+
+// The edges near a place, so that the steps after this one look at few.
+def edges_near(e: &Edges, x0: f64, y0: f64, far: f64) -> Edges effect alloc {
+    val out = Edges { x: list(), y: list(), dx: list(), dy: list(), weight: list() }
+    for i in 0..len(e.x) {
+        val x = e.x[i] - x0
+        val y = e.y[i] - y0
+        if x * x + y * y < far * far {
+            list_push(out.x, e.x[i]);
+            list_push(out.y, e.y[i]);
+            list_push(out.dx, e.dx[i]);
+            list_push(out.dy, e.dy[i]);
+            list_push(out.weight, e.weight[i]);
+        }
+    }
+    return out
+}
+
+// The radius with the most edge for its length around a middle, or 0.
+def likely_radius(e: &Edges, x0: f64, y0: f64, b: Band) -> f64 effect alloc {
+    val top = b.hi to i64 + 4
+    val seen: list<f64> = list()
+    for _ in 0..top + 1 {
+        list_push(seen, 0.0);
+    }
+    for i in 0..len(e.x) {
+        val x = e.x[i] - x0
+        val y = e.y[i] - y0
+        val d2 = x * x + y * y
+        val along = x * e.dx[i] + y * e.dy[i]
+        // The change points along the line to the middle, within 20 degrees.
+        if d2 > 4.0 && along * along > 0.88 * d2 {
+            val r = (sqrt(d2) + 0.5) to i64
+            if r <= top {
+                list_set(seen, r, seen[r] + 1.0);
+            }
+        }
+    }
+    var best = 0.0
+    var radius = 0.0
+    for r in 2..top {
+        val part = (seen[r - 1] + seen[r] + seen[r + 1]) / to_f64(r)
+        if part > best && to_f64(r) > b.lo - 1.5 {
+            best = part
+            radius = to_f64(r)
+        }
+    }
+    return if best > 2.0 { radius } else { 0.0 }
+}
+
+// One step towards the circle with the least distance to the edges near it. The
+// farther an edge is from the circle, the less it says, and nothing beyond
+// `slack` (Tukey's weights): what is around a ball does not pull at it.
+def closer(e: &Edges, c: Round, slack: f64) -> option<Round> {
+    var n = 0.0
+    var x1 = 0.0
+    var y1 = 0.0
+    var xx = 0.0
+    var xy = 0.0
+    var yy = 0.0
+    var e1 = 0.0
+    var ex = 0.0
+    var ey = 0.0
+    for i in 0..len(e.x) {
+        val x = e.x[i] - c.x
+        val y = e.y[i] - c.y
+        val d = sqrt(x * x + y * y)
+        val off = (d - c.r) / slack
+        if d > 1.0 && off > -1.0 && off < 1.0 {
+            val ux = x / d
+            val uy = y / d
+            val along = ux * e.dx[i] + uy * e.dy[i]
+            if along * along > 0.85 {
+                val w = (1.0 - off * off) * (1.0 - off * off)
+                val gap = d - c.r
+                n = n + w
+                x1 = x1 + w * ux
+                y1 = y1 + w * uy
+                xx = xx + w * ux * ux
+                xy = xy + w * ux * uy
+                yy = yy + w * uy * uy
+                e1 = e1 + w * gap
+                ex = ex + w * ux * gap
+                ey = ey + w * uy * gap
+            }
+        }
+    }
+    if n < 4.0 {
+        return none()
+    }
+    // Three equations for the way of the middle and the change of the radius. The
+    // radius is taken out first.
+    val a = xx - x1 * x1 / n
+    val b = xy - x1 * y1 / n
+    val d = yy - y1 * y1 / n
+    val p = ex - x1 * e1 / n
+    val q = ey - y1 * e1 / n
+    val det = a * d - b * b
+    if det < 0.0004 * n * n {
+        return none()
+    }
+    val mx = (p * d - q * b) / det
+    val my = (q * a - p * b) / det
+    val r = c.r + (e1 - mx * x1 - my * y1) / n
+    if r < 1.0 || mx * mx + my * my > c.r * c.r {
+        return none()
+    }
+    return some(Round { x: c.x + mx, y: c.y + my, r: r })
+}
+
+// Which part of the turn around a middle a place lies in.
+def sector(x: f64, y: f64, parts: i64) -> i64 {
+    return ((atan2(y, x) / 6.283185307179586 + 0.5) * to_f64(parts)) to i64 % parts
+}
+
+// What is known of the edge along a circle.
+record Rim {
+    seen: list<bool>, // the parts of the turn with an edge on the circle
+    score: f64,
+    blur: f64,
+}
+
+def rim(e: &Edges, c: Round) -> Rim effect alloc {
+    // A part of the turn is at least one and a half pixels long.
+    val parts = min(max(4.2 * c.r, 14.0), 36.0) to i64
+    val slack = max(c.r * 0.06, 0.9)
+    val seen: list<bool> = list()
+    for _ in 0..parts {
+        list_push(seen, false);
+    }
+    var along_it = 0.0
+    var across_it = 0.0
+    var off = 0.0
+    for i in 0..len(e.x) {
+        val x = e.x[i] - c.x
+        val y = e.y[i] - c.y
+        val d2 = x * x + y * y
+        if d2 < (c.r + slack) * (c.r + slack) && d2 > (c.r - slack) * (c.r - slack) {
+            val along = x * e.dx[i] + y * e.dy[i]
+            if along * along > 0.88 * d2 {
+                list_set(seen, sector(x, y, parts), true);
+                along_it = along_it + 1.0
+                off = off + (sqrt(d2) - c.r) * (sqrt(d2) - c.r)
+            } else {
+                across_it = across_it + 1.0
+            }
+        }
+    }
+    // Only what is inside the picture can be seen.
+    var inside = 0
+    var found = 0
+    for k in 0..parts {
+        val turn = ((to_f64(k) + 0.5) / to_f64(parts) - 0.5) * 6.283185307179586
+        val x = c.x + c.r * cos(turn)
+        val y = c.y + c.r * sin(turn)
+        if x > 0.8 && y > 0.8 && x < to_f64(GRID_W) - 1.8 && y < to_f64(GRID_H) - 1.8 {
+            inside = inside + 1
+            if seen[k] {
+                found = found + 1
+            }
+        }
+    }
+    val whole = to_f64(inside) / to_f64(parts)
+    if whole < 0.5 || along_it == 0.0 {
+        return Rim { seen: seen, score: 0.0, blur: 1.0 }
+    }
+    // A pattern has edges that run across the circle, a ball has nearly none. And
+    // those along it are on it exactly, not somewhere near by chance.
+    val clean = min(along_it / (along_it + across_it) / 0.8, 1.0)
+    val rough = sqrt(off / along_it) / slack
+    val exact = min(max((0.48 - rough) / 0.2, 0.0), 1.0)
+    return Rim {
+        seen: seen,
+        score: to_f64(found) / to_f64(inside) * clean * exact * (0.6 + 0.4 * whole),
+        // The error of a mean of so many edges, with a little for their being
+        // on the raster.
+        blur: 0.012 + 0.7 * sqrt(off * 2.0) / along_it / whole,
+    }
+}
+
+// The colour just inside the rim, where the rim is in sight. Where it is
+// missing, the picture shows what is in front of the ball, and that may also
+// cover the middle.
+def rim_tint(c: &Channels, at: Round, seen: &list<bool>) -> Tint {
+    val reach = if at.r > 4.0 { at.r - 1.5 } else { at.r * 0.6 }
+    val inner = at.r * 0.55
+    var n = 0.0
+    var r = 0.0
+    var g = 0.0
+    var b = 0.0
+    for y in (at.y - reach) to i64..(at.y + reach) to i64 + 1 {
+        for x in (at.x - reach) to i64..(at.x + reach) to i64 + 1 {
+            val dx = to_f64(x) - at.x
+            val dy = to_f64(y) - at.y
+            val d2 = dx * dx + dy * dy
+            if x >= 0
+                && y >= 0
+                && x < GRID_W
+                && y < GRID_H
+                && d2 < reach * reach
+                && d2 > inner * inner
+                && seen[sector(dx, dy, len(seen))] {
+                val i = y * GRID_W + x
+                n = n + 1.0
+                r = r + c.r[i]
+                g = g + c.g[i]
+                b = b + c.b[i]
+            }
+        }
+    }
+    if n == 0.0 {
+        return Tint {}
+    }
+    return Tint { r: r / n / 255.0, g: g / n / 255.0, b: b / n / 255.0 }
+}
+
+// The circle of the edge near a guess, if there is one.
+def settled(e: &Edges, c: &Channels, guess: Round, f: Finder) -> option<Round> effect alloc {
+    val near = edges_near(e, guess.x, guess.y, guess.r * 1.35 + 2.0)
+    var at = guess
+    for part in list(0.2, 0.14, 0.1, 0.07) {
+        at = when closer(&near, at, max(at.r * part, 1.2)) {
+            some(better) => better,
+            none => {
+                return none()
+            },
+        }
+    }
+    if at.r < f.min_r - 0.5 || at.r > f.max_r + 0.5 {
+        return none()
+    }
+    val edge = rim(&near, at)
+    if edge.score < WEAK {
+        return none()
+    }
+    return some(
+        Round {
+            x: at.x,
+            y: at.y,
+            r: at.r,
+            score: edge.score,
+            tint: rim_tint(c, at, &edge.seen),
+            blur: edge.blur,
+        },
+    )
+}
+
+/// The round things in a picture, the clearest first.
+pub def find_round(p: &Picture, f: Finder) -> list<Round> effect ffi, alloc {
+    return find_round_near(p, f, &list())
+}
+
+/// The same, with a second look at places where something round is expected. They
+/// must pass the same test in this picture: an expectation alone finds nothing.
+pub def find_round_near(
+    p: &Picture,
+    f: Finder,
+    expected: &list<Round>,
+) -> list<Round> effect ffi, alloc {
+    val c = channels(p)
+    val e = edges(&slopes(&c), EDGE / max(f.sensitivity, 0.1))
+    val found: list<Round> = list()
+    for b in bands(f) {
+        for m in middles(&e, b) {
+            val x = to_f64(m.x)
+            val y = to_f64(m.y)
+            val r = likely_radius(&edges_near(&e, x, y, b.hi + 3.0), x, y, b)
+            if r > 0.0 {
+                if let some(good) = settled(&e, &c, Round { x: x, y: y, r: r }, f) {
+                    list_push(found, good);
+                }
+            }
+        }
+    }
+    for guess in expected {
+        if let some(good) = settled(&e, &c, guess, f) {
+            list_push(found, good);
+        }
+    }
+    return distinct(&found)
+}
+
+/// True if there is hardly a doubt that it is round.
+pub def is_clear(c: Round) -> bool {
+    return c.score >= CLEAR
+}
+
+// Of circles that lie over each other only the clearest; a larger one wins if
+// they are about equal, so that the rim of a plate beats the ring inside it.
+def distinct(all: &list<Round>) -> list<Round> effect alloc {
+    val kept: list<Round> = list()
+    val used: list<bool> = list()
+    for _ in all {
+        list_push(used, false);
+    }
+    loop pick {
+        var best = -1
+        var worth = 0.0
+        for i in 0..len(all) {
+            val w = all[i].score + all[i].r * 0.004
+            if !used[i] && w > worth {
+                best = i
+                worth = w
+            }
+        }
+        if best < 0 {
+            break pick
+        }
+        list_set(used, best, true);
+        val c = all[best]
+        var free = true
+        for k in kept {
+            val gap = sqrt((k.x - c.x) * (k.x - c.x) + (k.y - c.y) * (k.y - c.y))
+            val wide = if k.r > c.r { k.r } else { c.r }
+            if gap < wide * 0.8 {
+                free = false
+            }
+        }
+        if free {
+            list_push(kept, c);
+        }
+    }
+    return kept
+}
+
+// ----- tests -----
+
+def paint(p: &Picture, inside: |f64, f64| -> bool, r: i64, g: i64, b: i64) -> i64 effect ffi {
+    for i in 0..GRID_W * GRID_H {
+        // Four samples for each pixel, for a soft edge.
+        var hits = 0
+        for s in 0..4 {
+            val x = to_f64(i % GRID_W) - 0.25 + 0.5 * to_f64(s % 2)
+            val y = to_f64(i / GRID_W) - 0.25 + 0.5 * to_f64(s / 2)
+            if inside(x, y) {
+                hits = hits + 1
+            }
+        }
+        if hits > 0 {
+            val old = list(
+                out_u8(p.cell, i * 4),
+                out_u8(p.cell, i * 4 + 1),
+                out_u8(p.cell, i * 4 + 2),
+            )
+            val new = list(r, g, b)
+            for k in 0..3 {
+                val _ = out_set_u8(p.cell, i * 4 + k, (new[k] * hits + old[k] * (4 - hits)) / 4)
+            }
+        }
+    }
+    return 0
+}
+
+def grey(v: i64) -> Picture effect ffi, alloc {
+    val p = picture_new()
+    val _ = paint(&p, |x: f64, y: f64| true, v, v, v)
+    return p
+}
+
+def test_finds_circles_of_many_sizes() -> i64 {
+    val p = grey(40)
+    val want = list((30.3, 30.6, 5.0), (80.0, 40.5, 12.0), (150.2, 60.1, 24.0), (40.5, 85.0, 9.0))
+    for w in want {
+        val (cx, cy, cr) = w
+        val _ = paint(
+            &p,
+            |x: f64, y: f64| (x - cx) * (x - cx) + (y - cy) * (y - cy) < cr * cr,
+            230,
+            120,
+            60,
+        )
+    }
+    val got = find_round(&p, Finder {})
+    assert(len(got) == 4, to_str(got))
+    for w in want {
+        val (cx, cy, cr) = w
+        var near = false
+        for g in got {
+            if abs(g.x - cx) < 0.35 && abs(g.y - cy) < 0.35 && abs(g.r - cr) < 0.5 {
+                near = true
+                assert(tint_gap(g.tint, Tint { r: 0.9, g: 0.47, b: 0.235 }) < 0.02, to_str(g.tint))
+            }
+        }
+        assert(near, "missing " + to_str(w) + " in " + to_str(got))
+    }
+    return 0
+}
+
+def test_leaves_out_other_shapes() -> i64 {
+    val p = grey(40)
+    for w in list((40.0, 40.0, 9.0), (90.0, 60.0, 16.0), (150.0, 40.0, 22.0)) {
+        val (cx, cy, half) = w
+        val _ = paint(&p, |x: f64, y: f64| abs(x - cx) < half && abs(y - cy) < half, 90, 200, 240)
+    }
+    // A square on its corner, and a triangle.
+    val _ = paint(&p, |x: f64, y: f64| abs(x - 40.0) + abs(y - 85.0) < 14.0, 240, 220, 80)
+    val _ = paint(
+        &p,
+        |x: f64, y: f64| y < 100.0 && y > 78.0 && abs(x - 130.0) < (y - 78.0) * 0.6,
+        240,
+        90,
+        200,
+    )
+    val got = find_round(&p, Finder {})
+    assert(len(got) == 0, to_str(got))
+    return 0
+}
+
+def test_finds_a_ball_by_colour_and_when_partly_hidden() -> i64 {
+    // Red and green of the same brightness, and a quarter of the ball covered.
+    val p = grey(0)
+    val _ = paint(&p, |x: f64, y: f64| true, 60, 110, 60)
+    val _ = paint(
+        &p,
+        |x: f64, y: f64| (x - 90.0) * (x - 90.0) + (y - 50.0) * (y - 50.0) < 196.0,
+        180,
+        50,
+        60,
+    )
+    val _ = paint(&p, |x: f64, y: f64| x > 99.0, 60, 110, 60)
+    val got = find_round(&p, Finder {})
+    assert(len(got) == 1, to_str(got))
+    assert(
+        abs(got[0].x - 90.0) < 0.6 && abs(got[0].y - 50.0) < 0.6 && abs(got[0].r - 14.0) < 0.7,
+        to_str(got),
+    )
+    // An empty wall has nothing round.
+    assert(len(find_round(&grey(120), Finder {})) == 0)
+    return 0
+}

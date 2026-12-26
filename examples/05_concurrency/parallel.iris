@@ -1,11 +1,26 @@
-def main() -> i64 {
-    val total = atomic(0);
-    par
-    for index in 1 .. 101 {
-        atomic_add(total, index);
-    };
+// par for spreads a range across threads. Shared counters are atomics, so
+// concurrent additions are not lost.
+//   iris run examples/05_concurrency/parallel.iris
 
-    assert(atomic_load(total) == 5050);
-    println("parallel: ok");
+def main() -> i64 {
+    println("Add the numbers from 1 to (1 to 1000000)? [100]")
+    val typed = parse_i64(read_line().trim()).unwrap_or(100)
+    val n = if typed >= 1 && typed <= 1000000 { typed } else { 100 }
+
+    val total = atomic(0)
+    val evens = atomic(0)
+    par for index in 1..n + 1 {
+        atomic_add(total, index)
+        if index % 2 == 0 {
+            atomic_add(evens, 1)
+        }
+    }
+    val sum = atomic_load(total)
+    val even_count = atomic_load(evens)
+    println(f"1 + ... + {n} = {sum}, with {even_count} even terms")
+
+    assert(sum == n * (n + 1) / 2)
+    assert(even_count == n / 2)
+    println("parallel: ok")
     return 0
 }

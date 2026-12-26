@@ -1,25 +1,46 @@
-bring std.ros2 /// Pure geometry and QoS values; DDS/ROS installation is not needed here.
-def main() -> i64 {
-    val transform = Transform {
-        translation : Vector3 {
-            x : 1.0, y : 2.0, z : 3.0
-        },
-        rotation : Quaternion {
-            x : 0.0, y : 0.0, z : 0.0, w : 1.0
-        },
-    };
-    val point = transform_point(transform, Point {
-        x : 1.0, y : 1.0, z : 1.0
-    }
-   );
+// ROS 2 geometry and QoS values in plain IRIS; no ROS installation is needed.
+// A transform moves a point, and its inverse moves it back.
+//   iris run examples/10_integration/ros2_geometry.iris
+bring std.ros2
 
-    val recovered = transform_point(transform_inverse(transform), point);
-    assert(point.x == 2.0);
-    assert(point.y == 3.0);
-    assert(point.z == 4.0);
-    assert(recovered.x == 1.0);
-    assert(qos_sensor_data().depth == 5);
-    assert(qos_control().reliability == 1);
-    println("ros2 geometry: ok");
+def main() -> i64 {
+    println("A point as x y z? [1 1 1]")
+    val words = split(read_line().trim(), " ")
+    val parsed: list<f64> = list()
+    for word in words {
+        if let some(value) = parse_f64(word) {
+            list_push(parsed, value)
+        }
+    }
+    val coords = if list_len(parsed) == 3 { parsed } else { list(1.0, 1.0, 1.0) }
+    val x = list_get(coords, 0)
+    val y = list_get(coords, 1)
+    val z = list_get(coords, 2)
+
+    val transform = Transform {
+        translation: Vector3 { x: 1.0, y: 2.0, z: 3.0 },
+        rotation: Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+    }
+    val moved = transform_point(transform, Point { x: x, y: y, z: z })
+    val back = transform_point(transform_inverse(transform), moved)
+    val mx = moved.x
+    val my = moved.y
+    val mz = moved.z
+    println(f"({x}, {y}, {z}) moves to ({mx}, {my}, {mz})")
+
+    val tolerance = 1.0e-9 * max(1.0, abs(x) + abs(y) + abs(z))
+    assert(
+        abs(mx - (x + 1.0)) <= tolerance
+            && abs(my - (y + 2.0)) <= tolerance
+            && abs(mz - (z + 3.0)) <= tolerance,
+    )
+    assert(
+        abs(back.x - x) <= tolerance
+            && abs(back.y - y) <= tolerance
+            && abs(back.z - z) <= tolerance,
+    )
+    assert(qos_sensor_data().depth == 5)
+    assert(qos_control().reliability == 1)
+    println("ros2 geometry: ok")
     return 0
 }

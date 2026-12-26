@@ -1,0 +1,92 @@
+// A longer check than selftest.iris: every fault, alone and in two pairs,
+// starting at four different minutes, with ten noise seeds, for eight
+// orbits, with the governor on and off. About 8 s natively; too slow for
+// the interpreter's default step limit.
+
+bring "mission.iris"
+
+const SETS: i64 = 7
+const MINUTES: i64 = 960
+
+def set_name(set: i64) -> str {
+    when set {
+        0 => "no fault",
+        1 => "degraded array",
+        2 => "wheel friction",
+        3 => "battery dropout",
+        4 => "thermal sensor stuck",
+        5 => "degraded array and wheel friction",
+        _ => "battery dropout and thermal sensor stuck",
+    }
+}
+
+/// The faults of `set`, the first starting at minute `at`.
+def fault_set(set: i64, at: i64) -> list<Injected> {
+    val out: list<Injected> = list()
+    if set == 1 || set == 5 {
+        list_push(out, Injected { at: at, fault: Fault.SolarDegraded(0.55) })
+    }
+    if set == 2 || set == 5 {
+        list_push(out, Injected { at: at + 20, fault: Fault.WheelFriction(2.5) })
+    }
+    if set == 3 || set == 6 {
+        list_push(out, Injected { at: at, fault: Fault.Dropout(Channel.Battery) })
+    }
+    if set == 4 || set == 6 {
+        list_push(out, Injected { at: at + 10, fault: Fault.Stuck(Channel.Temperature) })
+    }
+    out
+}
+
+def fly(set: i64, at: i64, seed: i64, governor_on: bool) -> Mission {
+    var m = mission_new(0, seed * 7919, governor_on)
+    m.faults = fault_set(set, at)
+    run_steps(m, MINUTES)
+}
+
+def main() -> i64 {
+    var runs = 0
+    var off_breached = 0
+    val breached: list<i64> = list(0, 0, 0, 0, 0, 0, 0)
+    var earliest = MINUTES
+    for set in 0..SETS {
+        for at in list(30, 75, 150, 200) {
+            for seed in 1..11 {
+                val on = fly(set, at, seed, true)
+                val off = fly(set, at, seed, false)
+                runs = runs + 1
+                if on.breach_count > 0 {
+                    list_set(breached, set, breached[set] + 1)
+                    earliest = min(earliest, on.breaches[0].step)
+                }
+                if off.breach_count > 0 {
+                    off_breached = off_breached + 1
+                }
+            }
+        }
+    }
+    for set in 0..SETS {
+        println(
+            set_name(set)
+                + ": "
+                + to_str(breached[set])
+                + " of 40 runs crossed a limit with the governor",
+        )
+    }
+    println(
+        "without the governor: "
+            + to_str(off_breached)
+            + " of "
+            + to_str(runs)
+            + " runs crossed a limit",
+    )
+    assert(runs == 280 && off_breached == runs)
+    // Every single fault, and the two sensor faults together: no breach.
+    for set in list(0, 1, 2, 3, 4, 6) {
+        assert(breached[set] == 0, set_name(set))
+    }
+    // The documented limit (README): the power and wheel faults together
+    // defeat the governor's one-minute look-ahead in every run.
+    assert(breached[5] == 40 && earliest >= 300, "earliest " + to_str(earliest))
+    return 0
+}

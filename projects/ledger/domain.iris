@@ -2,7 +2,7 @@ pub
 record Entry {
     label : str, cents : i64
 }
-pub def balance(entries : list<Entry>) -> i64 {
+pub def balance(entries : &list<Entry>) -> i64 {
     var total = 0;
     for index in 0 .. list_len(entries) {
         total = total + list_get(entries, index).cents;
@@ -11,7 +11,7 @@ pub def balance(entries : list<Entry>) -> i64 {
     ;
     return total
 }
-pub def debit(entries : list<Entry>, label : str, cents : i64) -> result<i64,
+pub def debit(entries : list<Entry>, label : &str, cents : i64) -> result<i64,
 str> {
     if cents <= 0 {
         return err("amount must be positive")
@@ -22,7 +22,7 @@ str> {
     }
     ;
     list_push(entries, Entry {
-        label : label, cents : - cents
+        label : label.clone(), cents : - cents
     }
    );
     return ok(balance(entries))

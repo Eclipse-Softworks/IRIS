@@ -1,0 +1,202 @@
+// The safety governor. The planner proposes whatever earns the most science;
+// the governor predicts the next minute from telemetry and refuses anything
+// that would cross a limit, or that it cannot check because a sensor it
+// needs is not trusted. A refused proposal is replaced by the first safe
+// fallback: desaturate, charge, idle.
+
+pub bring "monitor.iris"
+
+/// Why the governor refused an action.
+pub choice Veto {
+    /// The boresight would come this close to the sun, degrees.
+    SunExclusion(f64),
+    /// Predicted state of charge, percent, would leave too little for the eclipse.
+    LowBattery(f64),
+    /// Predicted bus temperature, degrees C.
+    OverTemp(f64),
+    /// Predicted wheel momentum, N m s.
+    WheelLimit(f64),
+    /// A channel the check needs is not trusted.
+    Untrusted(Channel),
+}
+
+/// A planner proposal and what the governor did with it.
+pub record Decision {
+    step: i64,
+    proposed: Action,
+    dispatched: Action,
+    veto: option<Veto> = none(),
+}
+
+/// Battery percent kept back for the coming eclipse's desaturations.
+pub const DESAT_RESERVE: f64 = 2.0
+const SOC_MARGIN: f64 = 0.6
+
+/// Share of the estimated solar output counted on when planning ahead.
+const CHARGE_TRUST: f64 = 0.9
+const TEMP_MARGIN: f64 = 0.9
+
+/// Everything but desaturation is refused within this much of the wheel limit.
+pub const WHEEL_GUARD: f64 = 2.0
+
+pub def veto_kinds() -> list<str> {
+    list("Sun", "Battery", "Thermal", "Wheel", "Sensor")
+}
+
+pub def veto_kind(v: &Veto) -> i64 {
+    when v {
+        Veto.SunExclusion(_) => 0,
+        Veto.LowBattery(_) => 1,
+        Veto.OverTemp(_) => 2,
+        Veto.WheelLimit(_) => 3,
+        Veto.Untrusted(_) => 4,
+    }
+}
+
+def one_place(x: f64) -> str {
+    val n = floor(abs(x) * 10.0 + 0.5) to i64
+    val sign = if x < 0.0 && n > 0 { "-" } else { "" }
+    sign + to_str(n / 10) + "." + to_str(n % 10)
+}
+
+pub def describe_veto(v: &Veto) -> str {
+    when v {
+        Veto.SunExclusion(a) => "boresight " + one_place(a) + " deg from the sun",
+        Veto.LowBattery(s) => "battery would be "
+            + one_place(s)
+            + "%, short of the eclipse reserve",
+        Veto.OverTemp(t) => "bus would reach " + one_place(t) + " C",
+        Veto.WheelLimit(h) => "wheel would hold " + one_place(h) + " N m s",
+        Veto.Untrusted(ch) => channel_name(ch) + " telemetry is not trusted",
+    }
+}
+
+/// Channels the governor must trust before allowing `action`.
+pub def needs(action: &Action) -> list<Channel> {
+    when action {
+        Action.Observe(_) => list(Channel.Battery, Channel.Temperature, Channel.Wheel),
+        Action.Downlink => list(Channel.Battery, Channel.Temperature, Channel.Wheel),
+        Action.Desaturate => list(Channel.Wheel),
+        _ => list(),
+    }
+}
+
+/// Battery percent needed to get through the current or next eclipse on
+/// base load alone, from `step`.
+pub def eclipse_reserve(step: i64) -> f64 {
+    BASE_W * eclipse_minutes_ahead(step) / 60.0 / CAPACITY_WH * 100.0
+}
+
+/// Allow `action` at `step`, or say why not.
+pub def review(
+    m: &Monitor,
+    r: &Reading,
+    step: i64,
+    action: &Action,
+    tg: &list<Target>,
+    limits: &Limits,
+) -> result<Action, Veto> {
+    for ch in needs(action) {
+        if !trusted(m, ch) {
+            return err(Veto.Untrusted(ch))
+        }
+    }
+    val phase = phase_deg(step)
+    val lit = sunlit(phase)
+    val angle = sun_angle(action, phase, tg)
+    if lit && angle < limits.sun_min {
+        return err(Veto.SunExclusion(angle))
+    }
+    // Idling and charging draw the least power, heat the least and add no
+    // momentum of their own, so they are never refused for any of the three.
+    val discretionary = when action {
+        Action.Idle => false,
+        Action.Charge => false,
+        _ => true,
+    }
+    val is_desat = when action {
+        Action.Desaturate => true,
+        _ => false,
+    }
+    val load = BASE_W + extra_load(action)
+    if discretionary && trusted(m, Channel.Battery) {
+        val factor = min(m.solar_factor, 1.0)
+        val solar = if lit { SOLAR_W * factor * pointing(action) } else { 0.0 }
+        val soc_next = r.soc + soc_change(solar, load)
+        // Could the spacecraft still reach the eclipse with its reserve if
+        // it charged from the next step on? Charging is the fallback in
+        // sunlight, so asking this every step keeps the answer yes.
+        val charge_rate = max(soc_change(SOLAR_W * factor * CHARGE_TRUST, BASE_W), 0.0)
+        val at_eclipse = min(soc_next + charge_rate * to_f64(sunlit_steps_ahead(step + 1)), 100.0)
+        val keep = if is_desat { 0.0 } else { DESAT_RESERVE }
+        val floor_now = limits.soc_min + SOC_MARGIN
+        if soc_next < floor_now || at_eclipse < floor_now + eclipse_reserve(step + 1) + keep {
+            return err(Veto.LowBattery(soc_next))
+        }
+    }
+    if discretionary && trusted(m, Channel.Temperature) {
+        val temp_next = r.temp + (settle_temp(load, lit) - r.temp) * 0.08
+        if temp_next > limits.temp_max - TEMP_MARGIN {
+            return err(Veto.OverTemp(temp_next))
+        }
+    }
+    // Idling or charging adds no momentum beyond what the environment adds,
+    // so only the actions that slew or draw power are refused near the
+    // limit; the fallback then desaturates.
+    if discretionary && !is_desat && trusted(m, Channel.Wheel) {
+        val extra = when action {
+            Action.Observe(_) => 0.05,
+            _ => 0.0,
+        }
+        val h_next = r.wheel + max(m.wheel_rate, disturbance(phase)) + extra
+        if abs(h_next) > limits.wheel_max - WHEEL_GUARD {
+            return err(Veto.WheelLimit(h_next))
+        }
+    }
+    ok(action.clone())
+}
+
+/// The first safe action: desaturate a loaded wheel, else charge in
+/// sunlight, else idle. Idle is dispatched even if it too is refused,
+/// because doing nothing is the last resort.
+pub def fallback(
+    m: &Monitor,
+    r: &Reading,
+    step: i64,
+    tg: &list<Target>,
+    limits: &Limits,
+) -> Action {
+    val options: list<Action> = list()
+    if trusted(m, Channel.Wheel) && abs(r.wheel) > 4.0 {
+        list_push(options, Action.Desaturate)
+    }
+    if sunlit(phase_deg(step)) {
+        list_push(options, Action.Charge)
+    }
+    for i in 0..list_len(options) {
+        if is_ok(review(m, r, step, &options[i], tg, limits)) {
+            return options[i].clone()
+        }
+    }
+    Action.Idle
+}
+
+/// Review the planner's proposal and decide what actually runs.
+pub def decide(
+    m: &Monitor,
+    r: &Reading,
+    step: i64,
+    proposal: Action,
+    tg: &list<Target>,
+    limits: &Limits,
+) -> Decision {
+    when review(m, r, step, &proposal, tg, limits) {
+        ok(a) => Decision { step: step, proposed: proposal, dispatched: a },
+        err(v) => Decision {
+            step: step,
+            proposed: proposal,
+            dispatched: fallback(m, r, step, tg, limits),
+            veto: some(v),
+        },
+    }
+}

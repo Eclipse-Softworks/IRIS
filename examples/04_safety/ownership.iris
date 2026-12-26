@@ -1,15 +1,60 @@
-/// References are compile-time annotations in RC1; this returns a new value.
-def increment(value : &i64) -> i64 {
-    return * value + 1
+// Every heap value has one owner. Passing it moves it; & borrows it for
+// reading; .clone() makes an independent copy; a copy record is copied
+// instead of moved.
+//   iris run examples/04_safety/ownership.iris
+
+copy record Point {
+    x: i64,
+    y: i64,
 }
+
+// A borrow reads the list without taking it from the caller.
+def total_length(words: &list<str>) -> i64 {
+    var total = 0
+    for i in 0..list_len(words) {
+        total = total + len(list_get(words, i))
+    }
+    return total
+}
+
+// Taking a list by value moves it in; the function now owns it.
+def longest(words: list<str>) -> str {
+    var best = ""
+    for word in words {
+        if len(word) > len(best) {
+            best = word
+        }
+    }
+    return best
+}
+
 def main() -> i64 {
-    val original = 41;
-    val borrowed : &i64 = &original;
-    assert(increment(borrowed) == 42);
-    val items : list<i64> = list(3, 5, 8);
-    val owned = move items;
-    assert(list_get(owned, 2) == 8);
-    // Using items here would be a compile-time use-after-move error.
-    print("ownership: ok");
+    println("Some words, separated by spaces? [borrow move clone]")
+    val typed = read_line().trim()
+    val text = if typed.is_empty() { "borrow move clone" } else { typed }
+    val words: list<str> = list()
+    for word in split(text, " ") {
+        if !word.is_empty() {
+            list_push(words, word)
+        }
+    }
+
+    val letters = total_length(&words)
+    val backup = words.clone()
+    val winner = longest(move words)
+    // Using `words` here is a compile-time error: it was moved into longest.
+    println(f"{letters} letters; the longest word is '{winner}'")
+
+    assert(letters == total_length(&backup))
+    assert(len(winner) <= letters)
+    for i in 0..list_len(backup) {
+        assert(len(list_get(backup, i)) <= len(winner))
+    }
+
+    val start = Point { x: 1, y: 2 }
+    var moved = start
+    moved.x = 10
+    assert(start.x == 1 && moved.x == 10)
+    print("ownership: ok")
     return 0
 }

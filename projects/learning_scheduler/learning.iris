@@ -1,6 +1,6 @@
 bring "domain.iris"
 
-pub def prediction_mse(jobs: list<Job>, weights: CostModel) -> f64 {
+pub def prediction_mse(jobs: &list<Job>, weights: &CostModel) -> f64 {
     var sum = 0.0;
     for index in 0 .. list_len(jobs) {
         val job = list_get(jobs, index);
@@ -10,7 +10,7 @@ pub def prediction_mse(jobs: list<Job>, weights: CostModel) -> f64 {
     return sum / to_f64(list_len(jobs))
 }
 
-def batch_update(jobs: list<Job>, start: i64, weights: CostModel) -> CostModel {
+def batch_update(jobs: &list<Job>, start: i64, weights: &CostModel) -> CostModel {
     val a = tape(weights.first);
     val b = tape(weights.second);
     val bias = tape(weights.bias);
@@ -30,7 +30,7 @@ def batch_update(jobs: list<Job>, start: i64, weights: CostModel) -> CostModel {
     }
 }
 
-pub def fit(jobs: list<Job>, initial: CostModel) -> CostModel {
+pub def fit(jobs: &list<Job>, initial: CostModel) -> CostModel {
     assert(list_len(jobs) >= 8 && list_len(jobs) % 4 == 0);
     var weights = initial;
     for epoch in 0 .. 50 {
@@ -39,7 +39,7 @@ pub def fit(jobs: list<Job>, initial: CostModel) -> CostModel {
     return weights
 }
 
-pub def promote(selection: list<Job>, active: CostModel, candidate: CostModel) -> result<CostModel, str> {
+pub def promote(selection: &list<Job>, active: &CostModel, candidate: CostModel) -> result<CostModel, str> {
     if !valid_model(candidate) { return err("candidate parameters outside bounds") };
     if prediction_mse(selection, candidate) >= prediction_mse(selection, active) * 0.9 {
         return err("prediction improvement below 10%")
@@ -52,7 +52,7 @@ pub def promote(selection: list<Job>, active: CostModel, candidate: CostModel) -
     return ok(candidate)
 }
 
-pub def restore_if_worse(recent: list<Job>, active: CostModel, previous: CostModel) -> CostModel {
+pub def restore_if_worse(recent: &list<Job>, active: CostModel, previous: CostModel) -> CostModel {
     if !valid_model(active) || prediction_mse(recent, active) > prediction_mse(recent, previous) + 25.0 {
         return previous
     };

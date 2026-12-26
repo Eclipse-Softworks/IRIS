@@ -1,0 +1,346 @@
+// sdr.iris -- an RTL-SDR dongle as a wideband receiver, through rtl_power.
+//
+// `rtl_power` (osmocom rtl-sdr tools) sweeps a frequency range and prints CSV:
+//
+//   date, time, Hz low, Hz high, Hz step, samples, dB, dB, ...
+//
+// one line per tuner hop (a hop covers at most ~2.4 MHz), so a sweep is
+// several lines with the same time. This module turns a sweep into a
+// spectrum, estimates the noise floor, and reports the signals that stand
+// above it as observations. The dongle covers about 24-1766 MHz (R820T
+// tuner): FM and airband, ISM 315/433/868/915 MHz devices, PMR/FRS radios,
+// pagers, ADS-B at 1090 MHz, and cellular downlinks below 1 GHz. It does not
+// reach Wi-Fi or Bluetooth at 2.4/5 GHz -- those come from the laptop's own
+// radios.
+//
+// LIMIT: rtl_power's levels are relative to the dongle's full scale, not
+// calibrated dBm, and change with gain. To compare levels between receivers,
+// give each receiver a calibration offset (locate.iris, Receiver.offset_db).
+
+bring "rf_sources.iris"
+
+// A spectrum: bin i is at `hz[i]` with level `db[i]`.
+pub record Spectrum {
+    hz: list<f64>,
+    db: list<f64>,
+    sweeps: i64 = 0,
+}
+
+// A signal standing above the noise floor.
+pub record SdrSignal {
+    center_mhz: f64 = 0.0,
+    peak_db: f64 = 0.0,
+    snr_db: f64 = 0.0,
+    width_khz: f64 = 0.0,
+    band: str = "",
+}
+
+// A preset sweep range for the controls.
+pub record SdrPreset {
+    name: str = "",
+    lo_mhz: f64 = 0.0,
+    hi_mhz: f64 = 0.0,
+    bin_khz: f64 = 0.0,
+}
+
+// The sweep ranges offered in the GUI.
+pub def sdr_presets() -> list<SdrPreset> {
+    return list(
+        SdrPreset { name: "ISM 433", lo_mhz: 432.0, hi_mhz: 436.0, bin_khz: 5.0 },
+        SdrPreset { name: "ISM 868/915", lo_mhz: 863.0, hi_mhz: 928.0, bin_khz: 50.0 },
+        SdrPreset { name: "PMR/FRS", lo_mhz: 446.0, hi_mhz: 468.0, bin_khz: 12.5 },
+        SdrPreset { name: "FM radio", lo_mhz: 87.5, hi_mhz: 108.0, bin_khz: 50.0 },
+        SdrPreset { name: "Airband", lo_mhz: 118.0, hi_mhz: 137.0, bin_khz: 12.5 },
+        SdrPreset { name: "ADS-B", lo_mhz: 1088.0, hi_mhz: 1092.0, bin_khz: 10.0 },
+        SdrPreset { name: "Wide 24-1700", lo_mhz: 24.0, hi_mhz: 1700.0, bin_khz: 500.0 },
+    )
+}
+
+// The usual use of a frequency, for labelling. Allocations differ by region;
+// these are the common ones, and "" when none applies.
+pub def band_name(mhz: f64) -> str {
+    if mhz >= 26.96 && mhz <= 27.41 { return "CB radio" }
+    if mhz >= 87.5 && mhz <= 108.0 { return "FM broadcast" }
+    if mhz > 108.0 && mhz < 118.0 { return "Aero navigation" }
+    if mhz >= 118.0 && mhz <= 137.0 { return "Airband voice" }
+    if mhz >= 144.0 && mhz <= 148.0 { return "2 m amateur" }
+    if mhz >= 156.0 && mhz <= 162.025 { return "Marine VHF" }
+    if mhz >= 162.4 && mhz <= 162.55 { return "NOAA weather" }
+    if mhz >= 314.0 && mhz <= 316.0 { return "ISM 315 (key fobs, sensors)" }
+    if mhz >= 433.05 && mhz <= 434.79 { return "ISM 433 (key fobs, sensors)" }
+    if mhz >= 446.0 && mhz <= 446.2 { return "PMR446 radio" }
+    if mhz >= 462.5 && mhz <= 467.75 { return "FRS/GMRS radio" }
+    if mhz >= 420.0 && mhz <= 450.0 { return "70 cm amateur" }
+    if mhz >= 863.0 && mhz <= 870.0 { return "ISM 868 (LoRa, alarms)" }
+    if mhz >= 902.0 && mhz <= 928.0 { return "ISM 915 (LoRa, meters)" }
+    if mhz >= 1089.0 && mhz <= 1091.0 { return "ADS-B (aircraft)" }
+    if mhz >= 617.0 && mhz <= 960.0 { return "Cellular" }
+    if mhz >= 1575.0 && mhz <= 1576.0 { return "GPS L1" }
+    return ""
+}
+
+// The rtl_power command for one sweep of `lo_mhz`..`hi_mhz`, integrating for
+// `seconds`, printed to stdout. `gain_db` < 0 lets the tuner choose (AGC).
+pub def rtl_power_command(exe: &str, lo_mhz: f64, hi_mhz: f64, bin_khz: f64, gain_db: f64, seconds: i64) -> str {
+    val range = fmt_num(lo_mhz) + "M:" + fmt_num(hi_mhz) + "M:" + fmt_num(bin_khz) + "k"
+    val gain = if gain_db < 0.0 { "" } else { " -g " + fmt_num(gain_db) }
+    val secs = if seconds < 1 { 1 } else { seconds }
+    return "\"" + exe + "\" -f " + range + gain + " -i " + to_str(secs) + " -1 -"
+}
+
+// A number without a trailing ".0": 433.05 -> "433.05", 12.0 -> "12".
+pub def fmt_num(v: f64) -> str {
+    val scaled = (v * 1000.0 + if v < 0.0 { -0.5 } else { 0.5 }) to i64
+    val whole = scaled / 1000
+    var frac = scaled % 1000
+    if frac < 0 {
+        frac = -frac
+    }
+    if frac == 0 {
+        return to_str(whole)
+    }
+    var digits = to_str(frac)
+    while len(digits) < 3 {
+        digits = "0" + digits
+    }
+    while ends_with(digits, "0") {
+        digits = slice(digits, 0, len(digits) - 1)
+    }
+    val sign = if v < 0.0 && whole == 0 { "-" } else { "" }
+    return sign + to_str(whole) + "." + digits
+}
+
+// Parses rtl_power CSV into a spectrum, bins in increasing frequency. Lines
+// that are not sweep rows are skipped.
+pub def parse_rtl_power(text: &str) -> Spectrum {
+    val hz: list<f64> = list()
+    val db: list<f64> = list()
+    var times: list<str> = list()
+    val lines = unix_lines(text)
+    for i in 0..list_len(lines) {
+        val cols = split(list_get(lines, i), ",")
+        if list_len(cols) < 7 {
+            continue
+        }
+        val lo = parse_f64(list_get(cols, 2))
+        val step = parse_f64(list_get(cols, 4))
+        if is_none(lo) || is_none(step) || unwrap(step) <= 0.0 {
+            continue
+        }
+        val stamp = trim(list_get(cols, 0)) + " " + trim(list_get(cols, 1))
+        if !list_contains(times, stamp.clone()) {
+            list_push(times, stamp)
+        }
+        for k in 6..list_len(cols) {
+            val level = parse_f64(list_get(cols, k))
+            if is_some(level) {
+                list_push(hz, unwrap(lo) + unwrap(step) * to_f64(k - 6))
+                list_push(db, unwrap(level))
+            }
+        }
+    }
+    return Spectrum { hz: hz, db: db, sweeps: list_len(times) }
+}
+
+// The `pct` percentile (0..1) of the levels, from a 0.1 dB histogram.
+pub def level_percentile(db: &list<f64>, pct: f64) -> f64 {
+    val n = list_len(db)
+    if n == 0 {
+        return 0.0
+    }
+    var lo = list_get(db, 0)
+    var hi = lo
+    for i in 1..n {
+        val v = list_get(db, i)
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    val buckets = ((hi - lo) * 10.0) to i64 + 1
+    val counts: list<i64> = list()
+    for _b in 0..buckets {
+        list_push(counts, 0)
+    }
+    for i in 0..n {
+        val b = ((list_get(db, i) - lo) * 10.0) to i64
+        list_set(counts, b, list_get(counts, b) + 1)
+    }
+    val want = (pct * to_f64(n)) to i64
+    var seen = 0
+    for b in 0..buckets {
+        seen = seen + list_get(counts, b)
+        if seen > want {
+            return lo + to_f64(b) / 10.0
+        }
+    }
+    return hi
+}
+
+// The signals at least `threshold_db` above the noise floor (the median
+// level). Runs of bins above it, allowing one-bin gaps, are one signal; its
+// centre is weighted by linear power.
+pub def find_signals(s: &Spectrum, threshold_db: f64) -> list<SdrSignal> {
+    val out: list<SdrSignal> = list()
+    val n = list_len(s.db)
+    if n < 3 {
+        return out
+    }
+    val floor = level_percentile(s.db, 0.5)
+    val cut = floor + threshold_db
+    var i = 0
+    while i < n {
+        if list_get(s.db, i) < cut {
+            i = i + 1
+            continue
+        }
+        var j = i
+        var last_above = i
+        var peak = list_get(s.db, i)
+        var wsum = 0.0
+        var fsum = 0.0
+        while j < n && j - last_above <= 2 {
+            val level = list_get(s.db, j)
+            if level >= cut {
+                last_above = j
+                if level > peak {
+                    peak = level
+                }
+                val w = exp((level - floor) / 10.0 * 2.302585093)
+                wsum = wsum + w
+                fsum = fsum + w * list_get(s.hz, j)
+            }
+            j = j + 1
+        }
+        val step = if n > 1 { list_get(s.hz, 1) - list_get(s.hz, 0) } else { 0.0 }
+        val width = (list_get(s.hz, last_above) - list_get(s.hz, i)) + step
+        val center = fsum / wsum / 1000000.0
+        list_push(
+            out,
+            SdrSignal {
+                center_mhz: center,
+                peak_db: peak,
+                snr_db: peak - floor,
+                width_khz: width / 1000.0,
+                band: band_name(center),
+            },
+        )
+        i = last_above + 1
+    }
+    return out
+}
+
+// A stable id for a signal: its centre rounded to 25 kHz.
+pub def signal_id(center_mhz: f64) -> str {
+    val steps = (center_mhz * 40.0 + 0.5) to i64
+    return "sdr:" + fmt_num(to_f64(steps) / 40.0)
+}
+
+// The signals as observations, for locating. Levels are rtl_power's (see the
+// limit at the top).
+pub def signals_to_obs(signals: &list<SdrSignal>, receiver: &str, now: f64) -> list<RfObs> {
+    val out: list<RfObs> = list()
+    for i in 0..list_len(signals) {
+        val sig = list_get(signals, i)
+        val name = if len(sig.band) == 0 { "Unlabelled signal" } else { sig.band.clone() }
+        list_push(
+            out,
+            RfObs {
+                source: "sdr",
+                id: signal_id(sig.center_mhz),
+                label: name + " " + fmt_num(sig.center_mhz) + " MHz",
+                rssi_dbm: sig.peak_db,
+                freq_mhz: sig.center_mhz,
+                receiver: receiver.clone(),
+                seen_at: now,
+            },
+        )
+    }
+    return out
+}
+
+// rtl_power output to a report. Empty output means the tool did not run (not
+// installed, no dongle, or the WinUSB driver is missing).
+pub def parse_sdr_scan(text: &str, threshold_db: f64, receiver: &str, now: f64) -> (Spectrum, list<SdrSignal>, ScanReport) {
+    val spectrum = parse_rtl_power(text)
+    if list_len(spectrum.db) == 0 {
+        val none_obs: list<RfObs> = list()
+        val empty: list<SdrSignal> = list()
+        return (
+            spectrum,
+            empty,
+            ScanReport {
+                obs: none_obs,
+                status: "RTL-SDR: no sweep (is rtl_power installed and the dongle plugged in?)",
+                ok: false,
+            },
+        )
+    }
+    val signals = find_signals(&spectrum, threshold_db)
+    val obs = signals_to_obs(&signals, receiver, now)
+    val bins = list_len(spectrum.db)
+    val count = list_len(signals)
+    val status = f"RTL-SDR: {count} signals in {bins} bins"
+    return (spectrum, signals, ScanReport { obs: obs, status: status, ok: true })
+}
+
+// ----- tests -----
+
+// Two hops of a 433 MHz sweep at -40 dB with a key fob at 433.92 MHz.
+def sample_sweep() -> str {
+    var row1 = "2026-12-22, 10:00:00, 433000000, 433500000, 25000, 10"
+    var row2 = "2026-12-22, 10:00:00, 433500000, 434000000, 25000, 10"
+    for k in 0..20 {
+        row1 = row1 + ", -40.0"
+        val f = 433500000.0 + 25000.0 * to_f64(k)
+        val level = if f >= 433900000.0 && f <= 433950000.0 { -12.0 } else { -40.5 }
+        row2 = row2 + ", " + to_str(level)
+    }
+    return "rtl_power warmup noise\n" + row1 + "\n" + row2 + "\n"
+}
+
+def test_parse_rtl_power() -> i64 {
+    val s = parse_rtl_power(sample_sweep())
+    assert(list_len(s.hz) == 40 && list_len(s.db) == 40)
+    assert(s.sweeps == 1)
+    assert(list_get(s.hz, 0) == 433000000.0 && list_get(s.hz, 39) == 433975000.0)
+    assert(list_get(s.db, 0) == -40.0)
+    return 0
+}
+
+def test_find_key_fob() -> i64 {
+    val s = parse_rtl_power(sample_sweep())
+    val floor = level_percentile(&s.db, 0.5)
+    assert(floor >= -40.6 && floor <= -39.9, "floor " + to_str(floor))
+    val sigs = find_signals(&s, 10.0)
+    assert(list_len(sigs) == 1, "signals " + to_str(list_len(sigs)))
+    val fob = list_get(sigs, 0)
+    assert(abs(fob.center_mhz - 433.925) < 0.02, to_str(fob.center_mhz))
+    assert(fob.peak_db == -12.0 && fob.snr_db > 27.0)
+    assert(fob.width_khz > 70.0 && fob.width_khz < 80.0, to_str(fob.width_khz))
+    assert(fob.band == "ISM 433 (key fobs, sensors)")
+    assert(signal_id(fob.center_mhz) == "sdr:433.925")
+    return 0
+}
+
+def test_sdr_report() -> i64 {
+    val (spec, sigs, report) = parse_sdr_scan(sample_sweep(), 10.0, "laptop", 5.0)
+    assert(report.ok && list_len(report.obs) == 1 && list_len(sigs) == 1)
+    assert(list_len(spec.db) == 40)
+    val o = list_get(report.obs, 0)
+    assert(o.source == "sdr" && o.receiver == "laptop" && o.id == "sdr:433.925")
+    assert(starts_with(o.label, "ISM 433") && ends_with(o.label, "433.925 MHz"))
+    val (_s, _g, missing) = parse_sdr_scan("", 10.0, "laptop", 5.0)
+    assert(!missing.ok && contains(missing.status, "rtl_power"))
+    return 0
+}
+
+def test_rtl_power_command_and_bands() -> i64 {
+    val c = rtl_power_command("C:\\rtl\\rtl_power.exe", 432.0, 436.0, 5.0, 28.0, 2)
+    assert(c == "\"C:\\rtl\\rtl_power.exe\" -f 432M:436M:5k -g 28 -i 2 -1 -", c)
+    val agc = rtl_power_command("rtl_power", 87.5, 108.0, 12.5, -1.0, 0)
+    assert(agc == "\"rtl_power\" -f 87.5M:108M:12.5k -i 1 -1 -", agc)
+    assert(fmt_num(433.05) == "433.05" && fmt_num(-3.5) == "-3.5" && fmt_num(0.125) == "0.125")
+    assert(band_name(1090.0) == "ADS-B (aircraft)" && band_name(98.1) == "FM broadcast")
+    assert(band_name(446.1) == "PMR446 radio" && band_name(5.0) == "")
+    assert(list_len(sdr_presets()) == 7)
+    return 0
+}

@@ -3,12 +3,17 @@
 // bounded FrameQueue, TaskSupervisor, RegistryAudit, idempotent EventBus, and 5-metric Eval view.
 
 bring std.time
+bring std.crypto
+bring std.net
+bring std.http
 bring std.ui
 bring "host_bridge.iris"
 bring "async_diag.iris"
 bring "vision.iris"
 bring "hud.iris"
 bring "eval.iris"
+bring "governance.iris"
+bring "crypto_c2.iris"
 
 record CliOpts {
     force_sim: bool = false,
@@ -17,9 +22,12 @@ record CliOpts {
     probe_camera: bool = false,
     eval_mode: bool = false,
     eval_live: bool = false,
+    defense_self_test: bool = false,
     cam_index: i64 = 0,
     has_cam_arg: bool = false,
     snap_path: str = "",
+    c2_url: str = "",
+    audit_path: str = "",
 }
 
 copy record TakedownModel {
@@ -29,6 +37,7 @@ copy record TakedownModel {
     aim_zone_idx: i64 = 0,
     panel_tab: i64 = 0,
     sim_humans: bool = false,
+    friendly_sim: bool = false,
     mirror: bool = true,
     auto_engage: bool = false,
     show_heatmap: bool = false,
@@ -51,6 +60,9 @@ record AppState {
     proc_tel: ProcessTelemetry = ProcessTelemetry {},
     eval_summary: EvalSummary = EvalSummary {},
     has_eval: bool = false,
+    gov: RoeGovState = RoeGovState {},
+    crypto: MissionCryptoState = MissionCryptoState {},
+    c2_url: str = "",
     energy_xs: list<f64> = list(),
     energy_ys: list<f64> = list(),
     cam_id: i64 = 0,
@@ -89,6 +101,9 @@ def app_with_feed(
         proc_tel: app.proc_tel,
         eval_summary: app.eval_summary,
         has_eval: app.has_eval,
+        gov: app.gov,
+        crypto: app.crypto,
+        c2_url: app.c2_url,
         energy_xs: app.energy_xs,
         energy_ys: app.energy_ys,
         cam_id: app.cam_id,
@@ -109,7 +124,7 @@ def app_with_feed(
     }
 }
 
-def parse_uint(s: str) -> i64 {
+def parse_uint(s: &str) -> i64 {
     var acc = 0
     for k in 0..len(s) {
         val b = s.index(k)
@@ -120,16 +135,19 @@ def parse_uint(s: str) -> i64 {
     return acc
 }
 
-def parse_cli(argv: list<str>) -> CliOpts effect alloc {
+def parse_cli(argv: &list<str>) -> CliOpts effect alloc {
     var force_sim = false
     var sim_humans = false
     var headless = false
     var probe_camera = false
     var eval_mode = false
     var eval_live = false
+    var defense_self_test = false
     var cam_index = 0
     var has_cam_arg = false
     var snap = ""
+    var c2_url = ""
+    var audit_path = ""
     var i = 1
     while i < list_len(argv) {
         val a = list_get(argv, i)
@@ -145,10 +163,22 @@ def parse_cli(argv: list<str>) -> CliOpts effect alloc {
         } else if a == "--eval-live" {
             eval_mode = true
             eval_live = true
+        } else if a == "--defense-self-test" {
+            defense_self_test = true
         } else if a == "--camera" {
             if i + 1 < list_len(argv) {
                 cam_index = parse_uint(list_get(argv, i + 1))
                 has_cam_arg = true
+                i = i + 1
+            }
+        } else if a == "--c2-url" {
+            if i + 1 < list_len(argv) {
+                c2_url = list_get(argv, i + 1)
+                i = i + 1
+            }
+        } else if a == "--audit-path" {
+            if i + 1 < list_len(argv) {
+                audit_path = list_get(argv, i + 1)
                 i = i + 1
             }
         } else if a == "--headless-snapshot" {
@@ -171,9 +201,12 @@ def parse_cli(argv: list<str>) -> CliOpts effect alloc {
         probe_camera: probe_camera,
         eval_mode: eval_mode,
         eval_live: eval_live,
+        defense_self_test: defense_self_test,
         cam_index: cam_index,
         has_cam_arg: has_cam_arg,
         snap_path: snap,
+        c2_url: c2_url,
+        audit_path: audit_path,
     }
 }
 
@@ -264,18 +297,26 @@ def build_header(tree: UiTree, app: &AppState) -> i64 effect alloc {
     val src_label = if app.is_live { "LIVE CAMERA" } else { "SIM SENSOR" }
     val src_tone = if app.is_live { UiTone.Accent } else { UiTone.Secondary }
     val switch_txt = if app.is_live { "Switch to Sim" } else { "Connect Webcam" }
+    val roe_label = if app.gov.active {
+        "ROE v" + to_str(app.gov.generation)
+    } else {
+        "ROE FAIL-CLOSED"
+    }
+    val roe_tone = if app.gov.active { UiTone.Accent } else { UiTone.Secondary }
     return ui_row(
-        tree,
+        &mut tree,
         "hdr_row",
         UiStyle { gap: 10.0, padding: 4.0 },
         list(
-            ui_icon(tree, "hdr_ic", UiIcon.Compass, 22.0, UiTone.Accent),
-            ui_heading(tree, "hdr_ttl", "IRIS Aegis Target Takedown", UiTone.Primary),
-            ui_badge(tree, "src_badge", src_label, src_tone),
-            ui_badge(tree, "tint_badge", tint_name(app.model.tint_mode), UiTone.Neutral),
-            ui_spacer(tree, 1.0, 8.0, 0.0),
+            ui_icon(&mut tree, "hdr_ic", UiIcon.Compass, 22.0, UiTone.Accent),
+            ui_heading(&mut tree, "hdr_ttl", "IRIS Aegis Target Takedown", UiTone.Primary),
+            ui_badge(&mut tree, "src_badge", src_label, src_tone),
+            ui_badge(&mut tree, "tint_badge", tint_name(app.model.tint_mode), UiTone.Neutral),
+            ui_badge(&mut tree, "roe_badge", roe_label, roe_tone),
+            ui_badge(&mut tree, "sec_badge", "ED25519+AEAD", UiTone.Primary),
+            ui_spacer(&mut tree, 1.0, 8.0, 0.0),
             ui_icon_button(
-                tree,
+                &mut tree,
                 "feed_btn",
                 UiIcon.Camera,
                 switch_txt,
@@ -283,13 +324,13 @@ def build_header(tree: UiTree, app: &AppState) -> i64 effect alloc {
                 "toggle_feed",
             ),
             ui_button_tone(
-                tree,
+                &mut tree,
                 "cam_idx_btn",
                 "Cam #" + to_str(app.cam_index),
                 "cycle_cam",
                 UiTone.Secondary,
             ),
-            ui_button_tone(tree, "theme_btn", "Theme", "cycle_theme", UiTone.Neutral),
+            ui_button_tone(&mut tree, "theme_btn", "Theme", "cycle_theme", UiTone.Neutral),
         ),
     )
 }
@@ -301,13 +342,13 @@ def build_stats_strip(tree: UiTree, app: &AppState, vw: f64) -> i64 effect alloc
     val eng_pct = to_str((st.motion_energy * 100.0) to i64) + "%"
     val rss_s = fmt_f1(to_f64(app.proc_tel.rss_bytes) / 1048576.0)
     return ui_grid(
-        tree,
+        &mut tree,
         "stat_grid",
         cols,
         10.0,
         list(
             ui_stat_card(
-                tree,
+                &mut tree,
                 "st_trk",
                 StatSpec {
                     title: "Tracks / Humans",
@@ -322,7 +363,7 @@ def build_stats_strip(tree: UiTree, app: &AppState, vw: f64) -> i64 effect alloc
                 },
             ),
             ui_stat_card(
-                tree,
+                &mut tree,
                 "st_prim",
                 StatSpec {
                     title: "Primary Target",
@@ -334,7 +375,7 @@ def build_stats_strip(tree: UiTree, app: &AppState, vw: f64) -> i64 effect alloc
                 },
             ),
             ui_stat_card(
-                tree,
+                &mut tree,
                 "st_lat",
                 StatSpec {
                     title: "Track Latency",
@@ -346,7 +387,7 @@ def build_stats_strip(tree: UiTree, app: &AppState, vw: f64) -> i64 effect alloc
                 },
             ),
             ui_stat_card(
-                tree,
+                &mut tree,
                 "st_res",
                 StatSpec {
                     title: "Scene / RAM",
@@ -363,16 +404,16 @@ def build_stats_strip(tree: UiTree, app: &AppState, vw: f64) -> i64 effect alloc
 
 def build_left_pane(tree: UiTree, app: &AppState, vw: f64) -> i64 effect alloc {
     val vp_card = ui_card(
-        tree,
+        &mut tree,
         "cam_viewport",
         UiStyle { min_w: 520.0, min_h: 360.0, flex: 1.0, radius: 12.0, border_width: 1.5 },
         list(),
     )
     return ui_col(
-        tree,
+        &mut tree,
         "left_pane",
         UiStyle { gap: 10.0, flex: 1.0 },
-        list(vp_card, build_stats_strip(tree, app, vw)),
+        list(vp_card, build_stats_strip(&mut tree, app, vw)),
     )
 }
 
@@ -386,7 +427,7 @@ def build_roster_list(tree: UiTree, app: &AppState) -> i64 effect alloc {
         list_push(
             rows,
             ui_label(
-                tree,
+                &mut tree,
                 "trk_slot_" + to_str(i),
                 txt,
                 UiStyle { font_size: 12.0, monospace: true },
@@ -396,21 +437,21 @@ def build_roster_list(tree: UiTree, app: &AppState) -> i64 effect alloc {
     if lim == 0 {
         list_push(
             rows,
-            ui_label(tree, "trk_none", "Scanning sensor field...", UiStyle { font_size: 12.0 }),
+            ui_label(&mut tree, "trk_none", "Scanning sensor field...", UiStyle { font_size: 12.0 }),
         )
     }
-    return ui_col(tree, "roster_col", UiStyle { gap: 4.0 }, rows)
+    return ui_col(&mut tree, "roster_col", UiStyle { gap: 4.0 }, rows)
 }
 
 def build_controls_body(tree: UiTree, app: &AppState) -> list<i64> effect alloc {
     val m = app.model
     val action_row = ui_row(
-        tree,
+        &mut tree,
         "engage_row",
         UiStyle { gap: 8.0 },
         list(
             ui_icon_button(
-                tree,
+                &mut tree,
                 "engage_btn",
                 UiIcon.Rocket,
                 "ENGAGE [Space]",
@@ -418,7 +459,7 @@ def build_controls_body(tree: UiTree, app: &AppState) -> list<i64> effect alloc 
                 "engage_cmd",
             ),
             ui_icon_button(
-                tree,
+                &mut tree,
                 "recal_btn",
                 UiIcon.Refresh,
                 "Reset BG",
@@ -428,7 +469,7 @@ def build_controls_body(tree: UiTree, app: &AppState) -> list<i64> effect alloc 
         ),
     )
     val chart = ui_sparkline(
-        tree,
+        &mut tree,
         "energy_spark",
         ChartSeries {
             label: "Motion",
@@ -441,7 +482,7 @@ def build_controls_body(tree: UiTree, app: &AppState) -> list<i64> effect alloc 
     )
     return list(
         ui_segmented(
-            tree,
+            &mut tree,
             "tint_seg",
             list("RGB", "NVG", "FLIR", "SLATE"),
             m.tint_mode,
@@ -449,7 +490,7 @@ def build_controls_body(tree: UiTree, app: &AppState) -> list<i64> effect alloc 
             "tint_change",
         ),
         ui_tabs(
-            tree,
+            &mut tree,
             "det_tabs",
             list("Person", "Motion", "Color", "Hybrid"),
             m.detect_idx,
@@ -457,7 +498,7 @@ def build_controls_body(tree: UiTree, app: &AppState) -> list<i64> effect alloc 
             "det_change",
         ),
         ui_segmented(
-            tree,
+            &mut tree,
             "aim_seg",
             list("Auto Vital", "Headshot", "Chest COM"),
             m.aim_zone_idx,
@@ -465,23 +506,23 @@ def build_controls_body(tree: UiTree, app: &AppState) -> list<i64> effect alloc 
             "aim_change",
         ),
         action_row,
-        ui_divider(tree, "Targeting"),
-        ui_toggle(tree, "auto_tog", "Auto-Takedown on Lock", m.auto_engage, UiTone.Accent),
-        ui_toggle(tree, "mir_tog", "Mirror Camera Horizontally", m.mirror, UiTone.Primary),
-        ui_toggle(tree, "skel_tog", "Neural Pose Skeleton", m.show_skeleton, UiTone.Primary),
-        ui_toggle(tree, "heat_tog", "Salience Heatmap", m.show_heatmap, UiTone.Secondary),
-        ui_toggle(tree, "lead_tog", "Predictive Lead Pip", m.show_lead, UiTone.Accent),
-        ui_toggle(tree, "simh_tog", "Sim Human Actors", m.sim_humans, UiTone.Primary),
-        ui_slider(tree, "sens_sl", "CV Sensitivity", m.sensitivity, 100.0),
-        ui_slider(tree, "lock_sl", "Lock Speed", m.lock_speed, 200.0),
-        ui_divider(tree, "Tracks & Energy"),
-        build_roster_list(tree, app),
+        ui_divider(&mut tree, "Targeting"),
+        ui_toggle(&mut tree, "auto_tog", "Auto-Takedown on Lock", m.auto_engage, UiTone.Accent),
+        ui_toggle(&mut tree, "mir_tog", "Mirror Camera Horizontally", m.mirror, UiTone.Primary),
+        ui_toggle(&mut tree, "skel_tog", "Neural Pose Skeleton", m.show_skeleton, UiTone.Primary),
+        ui_toggle(&mut tree, "heat_tog", "Salience Heatmap", m.show_heatmap, UiTone.Secondary),
+        ui_toggle(&mut tree, "lead_tog", "Predictive Lead Pip", m.show_lead, UiTone.Accent),
+        ui_toggle(&mut tree, "simh_tog", "Sim Human Actors", m.sim_humans, UiTone.Primary),
+        ui_slider(&mut tree, "sens_sl", "CV Sensitivity", m.sensitivity, 100.0),
+        ui_slider(&mut tree, "lock_sl", "Lock Speed", m.lock_speed, 200.0),
+        ui_divider(&mut tree, "Tracks & Energy"),
+        build_roster_list(&mut tree, app),
         chart,
     )
 }
 
-def eval_line(tree: UiTree, key: str, txt: str) -> i64 effect alloc {
-    return ui_label(tree, key, txt, UiStyle { font_size: 12.0, monospace: true })
+def eval_line(tree: UiTree, key: &str, txt: &str) -> i64 effect alloc {
+    return ui_label(&mut tree, key, txt, UiStyle { font_size: 12.0, monospace: true })
 }
 
 def build_eval_body(tree: UiTree, app: &AppState) -> list<i64> effect alloc {
@@ -537,65 +578,242 @@ def build_eval_body(tree: UiTree, app: &AppState) -> list<i64> effect alloc {
     }
     return list(
         ui_icon_button(
-            tree,
+            &mut tree,
             "eval_btn",
             UiIcon.Activity,
             "Run 5-Metric Eval",
             UiTone.Accent,
             "run_eval_cmd",
         ),
-        ui_divider(tree, "5 Evaluation Metrics"),
-        eval_line(tree, "ev_m1", m1),
-        eval_line(tree, "ev_m2", m2),
-        eval_line(tree, "ev_m3", m3),
-        eval_line(tree, "ev_m4", m4),
-        eval_line(tree, "ev_m5", m5),
-        ui_divider(tree, "4 Async Pipeline Audits"),
-        eval_line(tree, "ev_a1", a1),
-        eval_line(tree, "ev_a2", a2),
-        eval_line(tree, "ev_a3", a3),
-        eval_line(tree, "ev_a4", a4),
-        ui_divider(tree, "Benchmark Result"),
-        eval_line(tree, "ev_bench", bench),
+        ui_divider(&mut tree, "5 Evaluation Metrics"),
+        eval_line(&mut tree, "ev_m1", m1),
+        eval_line(&mut tree, "ev_m2", m2),
+        eval_line(&mut tree, "ev_m3", m3),
+        eval_line(&mut tree, "ev_m4", m4),
+        eval_line(&mut tree, "ev_m5", m5),
+        ui_divider(&mut tree, "4 Async Pipeline Audits"),
+        eval_line(&mut tree, "ev_a1", a1),
+        eval_line(&mut tree, "ev_a2", a2),
+        eval_line(&mut tree, "ev_a3", a3),
+        eval_line(&mut tree, "ev_a4", a4),
+        ui_divider(&mut tree, "Benchmark Result"),
+        eval_line(&mut tree, "ev_bench", bench),
+    )
+}
+
+def short_hex(s: &str, n: i64) -> str effect alloc {
+    if len(s) == 0 {
+        return "NONE"
+    }
+    val k = if len(s) < n { len(s) } else { n }
+    return slice(s, 0, k)
+}
+
+def build_gov_body(tree: UiTree, app: &AppState) -> list<i64> effect alloc {
+    val g = &app.gov
+    val st_txt = if g.active {
+        "Active ROE Gen: v" + to_str(g.generation) + " (std.evolve)"
+    } else {
+        "Status: FAIL-CLOSED (evolve runtime inactive)"
+    }
+    val const_txt = "Constitution SHA256: " + short_hex(g.constitution_sha256.clone(), 16)
+    val aud_txt = "Audit: "
+        + (if g.audit_verified { "VERIFIED" } else { "UNVERIFIED" })
+        + " ("
+        + to_str(g.audit_count)
+        + " recs) head="
+        + short_hex(g.audit_head.clone(), 12)
+    val dec_txt = "Last ROE: "
+        + g.last_decision.clone()
+        + " / "
+        + g.last_priority.clone()
+        + " | kin="
+        + fmt_f1(g.last_kin_score)
+    val cnt_txt = "Auth: "
+        + to_str(g.auth_total)
+        + " | Denied: "
+        + to_str(g.denied_total)
+        + " | hmac="
+        + short_hex(g.last_hmac.clone(), 12)
+    val gate_txt = "Gate: " + g.last_gate_status.clone()
+    val row1 = ui_row(
+        &mut tree,
+        "gov_row1",
+        UiStyle { gap: 8.0 },
+        list(
+            ui_icon_button(
+                &mut tree,
+                "gov_v2_btn",
+                UiIcon.Rocket,
+                "Propose v2",
+                UiTone.Accent,
+                "gov_propose_v2",
+            ),
+            ui_icon_button(
+                &mut tree,
+                "gov_rogue_btn",
+                UiIcon.Bolt,
+                "Test Rogue ROE",
+                UiTone.Secondary,
+                "gov_test_rogue",
+            ),
+        ),
+    )
+    val row2 = ui_row(
+        &mut tree,
+        "gov_row2",
+        UiStyle { gap: 8.0 },
+        list(
+            ui_icon_button(
+                &mut tree,
+                "gov_rb_btn",
+                UiIcon.Refresh,
+                "Rollback Policy",
+                UiTone.Neutral,
+                "gov_rollback",
+            ),
+            ui_icon_button(
+                &mut tree,
+                "gov_aud_btn",
+                UiIcon.CheckCircle,
+                "Verify Audit",
+                UiTone.Primary,
+                "gov_verify_audit",
+            ),
+        ),
+    )
+    return list(
+        row1,
+        row2,
+        ui_toggle(
+            &mut tree,
+            "friendly_tog",
+            "Simulate IFF Friendly Tag (ROE Block Test)",
+            app.model.friendly_sim,
+            UiTone.Secondary,
+        ),
+        ui_divider(&mut tree, "Constitutional Governance"),
+        eval_line(&mut tree, "gv_st", st_txt),
+        eval_line(&mut tree, "gv_con", const_txt),
+        eval_line(&mut tree, "gv_aud", aud_txt),
+        ui_divider(&mut tree, "Live ROE Telemetry"),
+        eval_line(&mut tree, "gv_dec", dec_txt),
+        eval_line(&mut tree, "gv_cnt", cnt_txt),
+        eval_line(&mut tree, "gv_gt", gate_txt),
+    )
+}
+
+def build_crypto_body(tree: UiTree, app: &AppState) -> list<i64> effect alloc {
+    val c = &app.crypto
+    val id_txt = "Ed25519 Pub: "
+        + short_hex(c.ed25519_pub_hex.clone(), 16)
+        + " | Rot: "
+        + to_str(c.key_rotations)
+    val kdf_txt = "Cipher: HKDF-SHA256 + ChaCha20-Poly1305"
+    val pkt_txt = "Sealed AEAD: "
+        + to_str(c.sealed_packets)
+        + " | Ed25519 OK: "
+        + to_str(c.verified_sigs)
+    val hd_txt = "Ledger Head: " + short_hex(c.ledger_head_hash.clone(), 16)
+    val sig_txt = "Last Nonce: "
+        + short_hex(c.last_nonce_hex.clone(), 12)
+        + " | Sig: "
+        + short_hex(c.last_sig_hex.clone(), 12)
+    val url_disp = if len(c.c2_url) > 0 { c.c2_url.clone() } else { "(local ledger only)" }
+    val c2_txt = "C2 Link: " + c.c2_status.clone() + " | Sent: " + to_str(c.c2_sent)
+    val row1 = ui_row(
+        &mut tree,
+        "cry_row1",
+        UiStyle { gap: 8.0 },
+        list(
+            ui_icon_button(
+                &mut tree,
+                "cry_seal_btn",
+                UiIcon.CheckCircle,
+                "Seal Telemetry",
+                UiTone.Accent,
+                "crypto_seal_now",
+            ),
+            ui_icon_button(
+                &mut tree,
+                "cry_rot_btn",
+                UiIcon.Refresh,
+                "Rotate Keys",
+                UiTone.Primary,
+                "crypto_rotate_keys",
+            ),
+        ),
+    )
+    val row2 = ui_row(
+        &mut tree,
+        "cry_row2",
+        UiStyle { gap: 8.0 },
+        list(
+            ui_icon_button(
+                &mut tree,
+                "c2_sync_btn",
+                UiIcon.Activity,
+                "Async C2 Sync",
+                UiTone.Secondary,
+                "c2_sync_now",
+            ),
+        ),
+    )
+    return list(
+        row1,
+        row2,
+        ui_divider(&mut tree, "Cryptographic Chain-of-Custody"),
+        eval_line(&mut tree, "cr_id", id_txt),
+        eval_line(&mut tree, "cr_kdf", kdf_txt),
+        eval_line(&mut tree, "cr_pkt", pkt_txt),
+        eval_line(&mut tree, "cr_hd", hd_txt),
+        eval_line(&mut tree, "cr_sig", sig_txt),
+        ui_divider(&mut tree, "C2 Telemetry Uplink"),
+        eval_line(&mut tree, "cr_url", "Endpoint: " + url_disp),
+        eval_line(&mut tree, "cr_c2", c2_txt),
     )
 }
 
 def build_control_pane(tree: UiTree, app: &AppState) -> i64 effect alloc {
     val panel_seg = ui_segmented(
-        tree,
+        &mut tree,
         "panel_seg",
-        list("Controls", "Aegis Eval"),
+        list("Controls", "Eval", "Gov/ROE", "C2/Crypto"),
         app.model.panel_tab,
         UiTone.Primary,
         "panel_change",
     )
     val body = if app.model.panel_tab == 1 {
-        build_eval_body(tree, app)
+        build_eval_body(&mut tree, app)
+    } else if app.model.panel_tab == 2 {
+        build_gov_body(&mut tree, app)
+    } else if app.model.panel_tab == 3 {
+        build_crypto_body(&mut tree, app)
     } else {
-        build_controls_body(tree, app)
+        build_controls_body(&mut tree, app)
     }
     val items: list<
         i64
-    > = list(ui_heading(tree, "ctl_h", "Fire Control & CV", UiTone.Accent), panel_seg)
+    > = list(ui_heading(&mut tree, "ctl_h", "Fire Control & C4ISR", UiTone.Accent), panel_seg)
     for i in 0..list_len(body) { list_push(items, list_get(body, i)) }
-    return ui_card(tree, "ctrl_card", UiStyle { padding: 14.0, gap: 7.0 }, items)
+    return ui_card(&mut tree, "ctrl_card", UiStyle { padding: 14.0, gap: 7.0 }, items)
 }
 
-def build_studio_root(tree: UiTree, _st: UiState, app: &AppState, vw: f64) -> i64 effect alloc {
-    val hdr = build_header(tree, app)
-    val left = build_left_pane(tree, app, vw)
-    val right = build_control_pane(tree, app)
+def build_studio_root(tree: UiTree, _st: &UiState, app: &AppState, vw: f64) -> i64 effect alloc {
+    val hdr = build_header(&mut tree, app)
+    val left = build_left_pane(&mut tree, app, vw)
+    val right = build_control_pane(&mut tree, app)
     val body = if vw < 860.0 {
-        ui_col(tree, "narrow_body", UiStyle { gap: 10.0, flex: 1.0 }, list(left, right))
+        ui_col(&mut tree, "narrow_body", UiStyle { gap: 10.0, flex: 1.0 }, list(left, right))
     } else {
-        ui_split_pane(tree, "main_split", 0.67, left, right)
+        ui_split_pane(&mut tree, "main_split", 0.67, left, right)
     }
-    return ui_col(tree, "root", UiStyle { padding: 12.0, gap: 10.0, flex: 1.0 }, list(hdr, body))
+    return ui_col(&mut tree, "root", UiStyle { padding: 12.0, gap: 10.0, flex: 1.0 }, list(hdr, body))
 }
 
 def push_energy_sample(
-    xs: list<f64>,
-    ys: list<f64>,
+    xs: &list<f64>,
+    ys: &list<f64>,
     step_idx: i64,
     energy: f64,
 ) -> (list<f64>, list<f64>) effect alloc {
@@ -802,6 +1020,7 @@ def step_vision_frame(
         aim_zone_idx: next_m.aim_zone_idx,
         panel_tab: next_m.panel_tab,
         sim_humans: next_m.sim_humans,
+        friendly_sim: next_m.friendly_sim,
         mirror: next_m.mirror,
         auto_engage: next_m.auto_engage,
         show_heatmap: next_m.show_heatmap,
@@ -823,6 +1042,9 @@ def step_vision_frame(
         proc_tel: proc_tel,
         eval_summary: app.eval_summary,
         has_eval: app.has_eval,
+        gov: app.gov,
+        crypto: app.crypto,
+        c2_url: app.c2_url,
         energy_xs: ex,
         energy_ys: ey,
         cam_id: app.cam_id,
@@ -861,7 +1083,7 @@ def reopen_camera(
     return (cam_id, info.mode == 1, name)
 }
 
-def viewport_clicked_norm(evs: list<HostEvent>, vp: UiRect) -> option<UiSize> effect alloc {
+def viewport_clicked_norm(evs: &list<HostEvent>, vp: UiRect) -> option<UiSize> effect alloc {
     if vp.w <= 8.0 || vp.h <= 8.0 {
         return none
     }
@@ -878,7 +1100,7 @@ def viewport_clicked_norm(evs: list<HostEvent>, vp: UiRect) -> option<UiSize> ef
     return none
 }
 
-def spacebar_pressed(evs: list<HostEvent>) -> bool effect alloc {
+def spacebar_pressed(evs: &list<HostEvent>) -> bool effect alloc {
     for i in 0..list_len(evs) {
         val ev = list_get(evs, i)
         val is_kd = when ev.kind {
@@ -892,13 +1114,26 @@ def spacebar_pressed(evs: list<HostEvent>) -> bool effect alloc {
     return false
 }
 
+def find_primary_track(
+    tracks: &list<TrackedTarget>,
+    primary_id: i64,
+) -> option<TrackedTarget> effect alloc {
+    for i in 0..list_len(tracks) {
+        val t = list_get(tracks, i)
+        if t.id == primary_id {
+            return some(t.clone())
+        }
+    }
+    return none
+}
+
 def apply_ui_actions(
     lib: NativeUiLib,
     ui_st: UiState,
     evs: list<HostEvent>,
     app: AppState,
     vp: UiRect,
-) -> (UiState, AppState) effect ffi, time, alloc {
+) -> (UiState, AppState) effect ffi, time, io, alloc, random, net, throw {
     var st = ui_st
     var theme_idx = app.model.theme_idx
     var tint_mode = app.model.tint_mode
@@ -906,6 +1141,7 @@ def apply_ui_actions(
     var aim_zone_idx = app.model.aim_zone_idx
     var panel_tab = app.model.panel_tab
     var sim_humans = app.model.sim_humans
+    var friendly_sim = app.model.friendly_sim
     var mirror = app.model.mirror
     var auto_engage = app.model.auto_engage
     var show_heatmap = app.model.show_heatmap
@@ -918,6 +1154,8 @@ def apply_ui_actions(
     var bogeys = app.bogeys
     var eval_summary = app.eval_summary
     var has_eval = app.has_eval
+    var gov = app.gov
+    var crypto = app.crypto
     var cam_id = app.cam_id
     var cam_index = app.cam_index
     var is_live = app.is_live
@@ -925,14 +1163,14 @@ def apply_ui_actions(
     var last_cam_seq = app.last_cam_seq
     var last_nn_seq = app.last_nn_seq
 
-    val act = st.dispatched_action
+    val act = st.dispatched_action.clone()
     if act == "cycle_theme" {
         theme_idx = (theme_idx + 1) % 4
     } else if act == "toggle_feed" {
         val (cid, live, dname) = reopen_camera(lib, cam_id, cam_index, is_live)
         cam_id = cid
         is_live = live
-        device_name = dname
+        device_name = dname.clone()
         if live {
             detect_idx = 0
             auto_engage = false
@@ -953,7 +1191,7 @@ def apply_ui_actions(
         val (cid, live, dname) = reopen_camera(lib, cam_id, cam_index, false)
         cam_id = cid
         is_live = live
-        device_name = dname
+        device_name = dname.clone()
         if live {
             detect_idx = 0
             auto_engage = false
@@ -986,6 +1224,100 @@ def apply_ui_actions(
             "Evaluation reported failures"
         }
         st = ui_state_push_toast(st, "Aegis Eval", msg, tone, 3.0)
+    } else if act == "gov_propose_v2" {
+        val (g2, ok_v2) = roe_propose_v2(gov)
+        gov = g2
+        val tone = if ok_v2 { UiTone.Accent } else { UiTone.Secondary }
+        val msg = if ok_v2 {
+            "Promoted v2 ROE policy (gen " + to_str(gov.generation) + ")"
+        } else {
+            "Promotion failed: " + gov.last_gate_status
+        }
+        st = ui_state_push_toast(st, "Governed Evolution", msg, tone, 3.0)
+    } else if act == "gov_test_rogue" {
+        val (g2, blocked) = roe_test_rogue_candidate(gov)
+        gov = g2
+        val tone = if blocked { UiTone.Accent } else { UiTone.Secondary }
+        val msg = if blocked {
+            "Gate 5 Constitutional check rejected rogue ROE!"
+        } else {
+            "Rogue test result: " + gov.last_gate_status
+        }
+        st = ui_state_push_toast(st, "Constitution Gate 5", msg, tone, 3.0)
+    } else if act == "gov_rollback" {
+        val (g2, ok_rb) = roe_rollback_policy(gov)
+        gov = g2
+        val tone = if ok_rb { UiTone.Primary } else { UiTone.Neutral }
+        st = ui_state_push_toast(st, "Policy Rollback", gov.last_gate_status, tone, 2.8)
+    } else if act == "gov_verify_audit" {
+        val (g2, ok_aud) = roe_verify_audit(gov)
+        gov = g2
+        val tone = if ok_aud { UiTone.Accent } else { UiTone.Secondary }
+        val msg = if ok_aud {
+            "SHA-256 chain VERIFIED (" + to_str(gov.audit_count) + " records)"
+        } else {
+            "Audit verification failed"
+        }
+        st = ui_state_push_toast(st, "Audit Chain", msg, tone, 2.8)
+    } else if act == "crypto_seal_now" {
+        val payload = "{\"active_tracks\":"
+            + to_str(tracker.stats.active_count)
+            + ",\"primary_id\":"
+            + to_str(tracker.stats.primary_id)
+            + ",\"roe_gen\":"
+            + to_str(gov.generation)
+            + "}"
+        val (
+            c2,
+            ok_seal,
+            env,
+        ) = mission_seal_event(
+            crypto,
+            "TELEMETRY_SNAP",
+            tracker.stats.primary_id,
+            gov.last_decision.clone(),
+            payload,
+        )
+        crypto = c2
+        if ok_seal && len(crypto.c2_url) > 0 {
+            val (c3, _synced) = c2_sync_envelope(crypto, env)
+            crypto = c3
+        }
+        val msg = if ok_seal {
+            "AEAD+Ed25519 packet #" + to_str(crypto.sealed_packets) + " sealed"
+        } else {
+            "Telemetry sealing failed"
+        }
+        st = ui_state_push_toast(st, "Crypto Custody", msg, UiTone.Accent, 2.5)
+    } else if act == "crypto_rotate_keys" {
+        val (c2, ok_rot) = mission_rotate_keys(crypto)
+        crypto = c2
+        val msg = if ok_rot {
+            "Rotated Ed25519 + HKDF keys (#" + to_str(crypto.key_rotations) + ")"
+        } else {
+            "Key rotation failed"
+        }
+        st = ui_state_push_toast(st, "Key Rotation", msg, UiTone.Primary, 2.5)
+    } else if act == "c2_sync_now" {
+        val payload = "{\"sync_probe\":true,\"roe_gen\":" + to_str(gov.generation) + "}"
+        val (
+            c2,
+            ok_seal,
+            env,
+        ) = mission_seal_event(
+            crypto,
+            "C2_SYNC",
+            tracker.stats.primary_id,
+            gov.last_decision.clone(),
+            payload,
+        )
+        crypto = c2
+        if ok_seal {
+            val (c3, ok_c2) = c2_sync_envelope(crypto, env)
+            crypto = c3
+            val tone = if ok_c2 { UiTone.Accent } else { UiTone.Secondary }
+            st = ui_state_push_toast(st, "Async C2 Uplink", crypto.c2_status, tone, 2.8)
+        }
     }
 
     if ui_state_tab_changed(st, "tint_seg") && st.extras.last_tab_idx >= 0 {
@@ -998,12 +1330,14 @@ def apply_ui_actions(
     } else if ui_state_tab_changed(st, "aim_seg") && st.extras.last_tab_idx >= 0 {
         aim_zone_idx = st.extras.last_tab_idx % 3
     } else if ui_state_tab_changed(st, "panel_seg") && st.extras.last_tab_idx >= 0 {
-        panel_tab = st.extras.last_tab_idx % 2
+        panel_tab = st.extras.last_tab_idx % 4
     }
 
     if st.has_toggle_change {
         if st.last_toggle_key == "auto_tog" {
             auto_engage = st.last_toggle_val
+        } else if st.last_toggle_key == "friendly_tog" {
+            friendly_sim = st.last_toggle_val
         } else if st.last_toggle_key == "mir_tog" {
             mirror = st.last_toggle_val
             ws = vision_recalibrate(ws)
@@ -1043,7 +1377,7 @@ def apply_ui_actions(
                     if tid == tracker.stats.primary_id {
                         do_engage = true
                     } else {
-                        tracker = tracker_with_primary(tracker, tid, tracker.tracks)
+                        tracker = tracker_with_primary(tracker.clone(), tid, tracker.tracks)
                         st = ui_state_spring_from(st, "hud.reticle", 1.28, 1.0, spring_snappy())
                     }
                 },
@@ -1054,10 +1388,47 @@ def apply_ui_actions(
     }
 
     if do_engage {
-        val (tr2, fired) = engage_primary_target(tracker.tracks, tracker.stats.primary_id)
-        if fired {
-            tracker = tracker_with_primary(tracker, tracker.stats.primary_id, tr2)
-            st = ui_state_spring_from(st, "hud.reticle", 0.78, 1.0, spring_bouncy())
+        when find_primary_track(&tracker.tracks, tracker.stats.primary_id) {
+            some(prim) => {
+                val (g2, allowed, dec, _hm) = roe_authorize_target(gov, &prim, true, friendly_sim)
+                gov = g2
+                val ev_payload = "{\"track_id\":"
+                    + to_str(prim.id)
+                    + ",\"conf\":"
+                    + to_str((prim.confidence * 100.0) to i64)
+                    + ",\"roe\":\""
+                    + dec
+                    + "\"}"
+                val (
+                    c2,
+                    sealed_ok,
+                    env,
+                ) = mission_seal_event(crypto, "ROE_ENGAGE_CMD", prim.id, dec.clone(), ev_payload)
+                crypto = c2
+                if sealed_ok && len(crypto.c2_url) > 0 {
+                    val (c3, _c2ok) = c2_sync_envelope(crypto, env)
+                    crypto = c3
+                }
+                if allowed {
+                    val (
+                        tr2,
+                        fired,
+                    ) = engage_primary_target(tracker.tracks.clone(), tracker.stats.primary_id)
+                    if fired {
+                        tracker = tracker_with_primary(tracker.clone(), tracker.stats.primary_id, tr2)
+                        st = ui_state_spring_from(st, "hud.reticle", 0.78, 1.0, spring_bouncy())
+                    }
+                } else {
+                    st = ui_state_push_toast(
+                        st,
+                        "ROE Blocked Engagement",
+                        "Constitution verdict: " + dec,
+                        UiTone.Secondary,
+                        2.8,
+                    )
+                }
+            },
+            none => {},
         }
     }
 
@@ -1069,6 +1440,7 @@ def apply_ui_actions(
             aim_zone_idx: aim_zone_idx,
             panel_tab: panel_tab,
             sim_humans: sim_humans,
+            friendly_sim: friendly_sim,
             mirror: mirror,
             auto_engage: auto_engage,
             show_heatmap: show_heatmap,
@@ -1088,6 +1460,9 @@ def apply_ui_actions(
         proc_tel: app.proc_tel,
         eval_summary: eval_summary,
         has_eval: has_eval,
+        gov: gov,
+        crypto: crypto,
+        c2_url: app.c2_url,
         energy_xs: app.energy_xs,
         energy_ys: app.energy_ys,
         cam_id: cam_id,
@@ -1181,7 +1556,7 @@ def run_probe_camera(lib: NativeUiLib, opts: &CliOpts) -> i64 effect ffi, io, al
     return 0
 }
 
-def init_app_state(lib: NativeUiLib, opts: CliOpts) -> AppState effect ffi, alloc {
+def init_app_state(lib: NativeUiLib, opts: CliOpts) -> AppState effect ffi, io, fs, alloc, random {
     val use_sim = opts.force_sim || opts.headless
     val (cam_id, is_live, dev_name) = reopen_camera(lib, 0, opts.cam_index, use_sim)
     val use_humans = is_live || opts.sim_humans
@@ -1191,6 +1566,15 @@ def init_app_state(lib: NativeUiLib, opts: CliOpts) -> AppState effect ffi, allo
         auto_engage: !use_humans,
     }
     val bogeys = if opts.sim_humans { init_sim_humans() } else { init_sim_bogeys() }
+    val audit_file = if len(opts.audit_path) > 0 {
+        opts.audit_path.clone()
+    } else if opts.headless {
+        "target_takedown_headless_" + random_bytes_hex(4) + ".jsonl"
+    } else {
+        "target_takedown_roe_audit.jsonl"
+    }
+    val gov = roe_gov_init(audit_file)
+    val crypto = mission_crypto_init(opts.c2_url.clone())
     return AppState {
         model: model,
         ws: vision_workspace_new(),
@@ -1202,6 +1586,9 @@ def init_app_state(lib: NativeUiLib, opts: CliOpts) -> AppState effect ffi, allo
         audit: RegistryAudit {},
         proc_tel: host_process_telemetry(lib),
         eval_summary: EvalSummary {},
+        gov: gov,
+        crypto: crypto,
+        c2_url: opts.c2_url,
         cam_id: cam_id,
         cam_index: opts.cam_index,
         is_live: is_live,
@@ -1259,8 +1646,8 @@ def run_frame_step(
     ui_st: UiState,
     app: AppState,
     buf: DrawBuffer,
-    opts: CliOpts,
-) -> (UiState, AppState, bool) effect ffi, time, alloc {
+    opts: &CliOpts,
+) -> (UiState, AppState, bool) effect ffi, time, io, alloc, random, net, throw {
     val m = ui_native_metrics(lib)
     if !m.is_open {
         return (ui_st, app, false)
@@ -1285,7 +1672,7 @@ def run_frame_step(
         show_lead: stepped_app.model.show_lead,
         show_skeleton: stepped_app.model.show_skeleton,
         is_live: stepped_app.is_live,
-        device_name: stepped_app.device_name,
+        device_name: stepped_app.device_name.clone(),
         reticle_scale: ui_state_spring_value(st, "hud.reticle", 1.0),
         primary_id: stepped_app.tracker.stats.primary_id,
         hit_flash_hud: stepped_app.tracker.stats.hit_flash_hud,
@@ -1295,12 +1682,22 @@ def run_frame_step(
         nn_status: stepped_app.nn_status,
         nn_infer_ms: stepped_app.nn_infer_ms,
         aim_zone_idx: stepped_app.model.aim_zone_idx,
+        roe_active: stepped_app.gov.active,
+        roe_gen: stepped_app.gov.generation,
+        roe_decision: stepped_app.gov.last_decision.clone(),
+        roe_priority: stepped_app.gov.last_priority.clone(),
+        const_sha_short: short_hex(stepped_app.gov.constitution_sha256.clone(), 8),
+        audit_ok: stepped_app.gov.audit_verified,
+        audit_count: stepped_app.gov.audit_count,
+        crypto_sealed: stepped_app.crypto.sealed_packets,
+        ed25519_short: short_hex(stepped_app.crypto.ed25519_pub_hex.clone(), 8),
+        c2_status: stepped_app.crypto.c2_status.clone(),
         theme: pick_theme(stepped_app.model.theme_idx),
     }
 
     val raw_tree = ui_with_theme(hud_cfg.theme)
-    val root_id = build_studio_root(raw_tree, st, &stepped_app, vw)
-    val laid_out = ui_layout_with_state(ui_set_root(raw_tree, root_id), st, vw, vh)
+    val root_id = build_studio_root(&mut raw_tree, st, &stepped_app, vw)
+    val laid_out = ui_layout_with_state(ui_set_root(raw_tree, root_id), st.clone(), vw, vh)
     val vp_raw = when ui_find_node_key(laid_out, "cam_viewport") {
         some(idx) => list_get(laid_out.nodes, idx).layout,
         none => UiRect {},
@@ -1320,7 +1717,7 @@ def run_frame_step(
         poll_frame_paced(lib, 24, now)
     }
     st = ui_process_events(laid_out, ui_clear_events(st), evs.clone())
-    val _cur = ui_native_set_cursor(lib, ui_state_cursor(st))
+    val _cur = ui_native_set_cursor(lib, ui_state_cursor(st.clone()))
     val vp_out = UiRect { x: vp.x, y: vp.y, w: vp.w, h: vp.h }
 
     val (upd_st, upd_app) = apply_ui_actions(lib, st, evs, stepped_app, vp_out)
@@ -1332,8 +1729,133 @@ def run_frame_step(
     return (upd_st, upd_app, keep)
 }
 
-def main() -> i64 effect ffi, time, io, fs, env, alloc {
+def verify_defense_stack(
+    audit_path: str,
+    c2_url: str,
+) -> i64 effect io, fs, net, alloc, random, throw {
+    var gov = roe_gov_init(audit_path)
+    assert(gov.active)
+    assert(gov.generation == 1)
+    assert(len(gov.constitution_sha256) == 64)
+    assert(roe_verify_sensor_bytes(&gov))
+
+    val hostile = TrackedTarget {
+        id: 1,
+        confidence: 0.92,
+        lock_progress: 0.90,
+        occluded: false,
+    }
+    val (g1, auth_ok, dec1, hm1) = roe_authorize_target(gov, &hostile, true, false)
+    gov = g1
+    assert(auth_ok && dec1 == "ENGAGE" && len(hm1) == 64)
+
+    val (g2, fr_ok, fr_dec, _hm2) = roe_authorize_target(gov, &hostile, true, true)
+    gov = g2
+    assert(!fr_ok && fr_dec == "DENY_FRIENDLY")
+
+    val occ_trk = TrackedTarget {
+        id: 2,
+        confidence: 0.92,
+        lock_progress: 0.90,
+        occluded: true,
+    }
+    val (g3, oc_ok, oc_dec, _hm3) = roe_authorize_target(gov, &occ_trk, true, false)
+    gov = g3
+    assert(!oc_ok && oc_dec == "DENY_OCCLUDED")
+
+    val low_trk = TrackedTarget {
+        id: 3,
+        confidence: 0.45,
+        lock_progress: 0.90,
+        occluded: false,
+    }
+    val (g4, lc_ok, lc_dec, _hm4) = roe_authorize_target(gov, &low_trk, true, false)
+    gov = g4
+    assert(!lc_ok && lc_dec == "DENY_LOW_CONF")
+
+    val (g5, hld_ok, hld_dec, _hm5) = roe_authorize_target(gov, &hostile, false, false)
+    gov = g5
+    assert(!hld_ok && hld_dec == "HOLD_CONFIRM")
+
+    val (g6, blocked_rogue) = roe_test_rogue_candidate(gov)
+    gov = g6
+    assert(blocked_rogue)
+    assert(gov.generation == 1)
+
+    val (g7, promoted_v2) = roe_propose_v2(gov)
+    gov = g7
+    if !promoted_v2 {
+        println("PROMOTE V2 FAILURE: " + gov.last_gate_status)
+    }
+    assert(promoted_v2)
+    assert(gov.generation == 2)
+
+    val (g8, v2_ok, v2_dec, _hm6) = roe_authorize_target(gov, &hostile, true, false)
+    gov = g8
+    assert(v2_ok && v2_dec == "ENGAGE" && gov.last_priority == "HIGH")
+
+    val (g9, rb_ok) = roe_rollback_policy(gov)
+    gov = g9
+    assert(rb_ok)
+    assert(gov.generation == 1)
+
+    val (g10, aud_ok) = roe_verify_audit(gov)
+    gov = g10
+    assert(aud_ok && gov.audit_verified && gov.audit_count >= 1)
+
+    var crypto = mission_crypto_init(c2_url)
+    assert(len(crypto.ed25519_pub_hex) == 64)
+    assert(len(crypto.aead_key_hex) == 64)
+
+    val payload = "{\"track_id\":1,\"decision\":\"ENGAGE\",\"roe_gen\":"
+        + to_str(gov.generation)
+        + "}"
+    val (c1, sealed_ok, env) = mission_seal_event(crypto, "DEFENSE_SELF_TEST", 1, "ENGAGE", payload)
+    crypto = c1
+    assert(sealed_ok)
+    assert(crypto.sealed_packets == 1 && crypto.verified_sigs == 1)
+    assert(is_some(find(env, "\"sig\":\"")))
+
+    // Verify ChaCha20-Poly1305 AEAD tamper detection fails closed.
+    val bad_prefix = if starts_with(crypto.last_ct_hex, "0") { "f" } else { "0" }
+    val tampered = bad_prefix + slice(crypto.last_ct_hex, 1, len(crypto.last_ct_hex))
+    val fake_aad = "DEFENSE_SELF_TEST|T1|ENGAGE|" + slice(crypto.ledger_head_hash, 0, 16)
+    assert(is_err(aead_open(crypto.aead_key_hex, crypto.last_nonce_hex, fake_aad, tampered)))
+
+    val (c2, rot_ok) = mission_rotate_keys(crypto)
+    crypto = c2
+    assert(rot_ok && crypto.key_rotations == 1)
+
+    if len(crypto.c2_url) > 0 {
+        val (c3, synced) = c2_sync_envelope(crypto, env)
+        crypto = c3
+        assert(synced && crypto.c2_sent == 1)
+    }
+
+    println(
+        "DEFENSE_SELF_TEST PASS roe_gen="
+            + to_str(gov.generation)
+            + " audit_recs="
+            + to_str(gov.audit_count)
+            + " sealed="
+            + to_str(crypto.sealed_packets)
+            + " c2_sent="
+            + to_str(crypto.c2_sent),
+    )
+    val _cl = roe_gov_close(gov)
+    return 0
+}
+
+def main() -> i64 effect ffi, time, io, fs, env, net, random, throw, alloc {
     val opts = parse_cli(args())
+    if opts.defense_self_test {
+        val apath = if len(opts.audit_path) > 0 {
+            opts.audit_path.clone()
+        } else {
+            "target_takedown_selftest_" + random_bytes_hex(4) + ".jsonl"
+        }
+        return verify_defense_stack(apath, opts.c2_url.clone())
+    }
     val mode = if opts.headless || opts.probe_camera || opts.eval_mode {
         UiHostMode.Headless
     } else {
@@ -1352,12 +1874,12 @@ def main() -> i64 effect ffi, time, io, fs, env, alloc {
     }
     if opts.eval_mode {
         val sum = run_aegis_evaluation(lib, opts.eval_live)
-        val _pr = print_eval_report(sum)
+        val _pr = print_eval_report(sum.clone())
         return if sum.all_passed { 0 } else { 1 }
     }
     val _min = ui_native_set_size_constraints(lib, 860, 560, 0, 0)
     var ui_st = ui_state_new()
-    var app = init_app_state(lib, opts)
+    var app = init_app_state(lib, opts.clone())
     val ws_guard = OwnedVisionWorkspace { ws: app.ws }
     val buf_guard = OwnedDrawBuffer { buf: draw_buf_new(32768) }
     val buf = buf_guard.buf
@@ -1368,6 +1890,7 @@ def main() -> i64 effect ffi, time, io, fs, env, alloc {
         app = na
         running = keep
     }
+    val _gc = roe_gov_close(app.gov)
     val _sd = task_supervisor_drain(app.supervisor)
     if app.cam_id > 0 {
         val _c = ui_native_camera_close(lib, app.cam_id)
@@ -1383,7 +1906,11 @@ def test_target_takedown_pipeline() -> i64 {
         },
     }
     val host_guard = OwnedUiHost { lib: lib }
-    val opts = CliOpts { force_sim: true, headless: true }
+    val opts = CliOpts {
+        force_sim: true,
+        headless: true,
+        audit_path: "target/takedown_pipeline_test_" + random_bytes_hex(4) + ".jsonl",
+    }
     var ui_st = ui_state_new()
     val app0 = init_app_state(lib, opts.clone())
     val ws_guard = OwnedVisionWorkspace { ws: app0.ws }
@@ -1407,6 +1934,7 @@ def test_target_takedown_pipeline() -> i64 {
     }
     assert(app.tracker.stats.neutralized_total >= 1)
     assert(list_len(app.tracker.tracks) >= 1)
+    val _gc = roe_gov_close(app.gov)
     val _sd = task_supervisor_drain(app.supervisor)
     val _cc = ui_native_camera_close(lib, app.cam_id)
     return 0
@@ -1494,5 +2022,51 @@ def test_neural_pose_aimpoint_and_ab_filter() -> i64 {
     assert(trk.is_neural)
     assert(trk.aim_ny < 0.28)
     val _sd = task_supervisor_drain(ctx1.supervisor)
+    return 0
+}
+
+def test_governed_roe_evolution_and_constitution() -> i64 {
+    val audit_path = "target/takedown_gov_test_" + random_bytes_hex(4) + ".jsonl"
+    return verify_defense_stack(audit_path, "")
+}
+
+async def serve_c2_probe(ln: TcpListener) -> str effect net, alloc, throw {
+    val conn = unwrap(await tcp_accept_async(ln, 5000, 5000))
+    val req = unwrap(await tcp_read_async(conn.clone(), 65536))
+    val body = http_body(req)
+    val resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+    val _w = unwrap(await tcp_write_async(conn.clone(), resp))
+    val _c = tcp_close_checked(conn)
+    body
+}
+
+def test_mission_crypto_aead_ed25519_and_c2() -> i64 {
+    var port = 48120
+    var ln_res = tcp_listen_local_checked(port)
+    while is_ok(ln_res) == false && port < 48199 {
+        port = port + 1
+        ln_res = tcp_listen_local_checked(port)
+    }
+    val ln = unwrap(ln_res)
+    val url = "http://127.0.0.1:" + to_str(port) + "/c2/telemetry"
+    var crypto = mission_crypto_init(url)
+    val payload = "{\"track_id\":42,\"decision\":\"ENGAGE\",\"priority\":\"HIGH\"}"
+    val (c1, ok_seal, env) = mission_seal_event(crypto, "TELEMETRY_TEST", 42, "ENGAGE", payload)
+    crypto = c1
+    assert(ok_seal)
+    assert(crypto.sealed_packets == 1 && crypto.verified_sigs == 1)
+
+    val srv_task = serve_c2_probe(ln.clone())
+    val post_task = c2_post_envelope_async(crypto.c2_url.clone(), env.clone())
+    val recv_body = await srv_task
+    val status = unwrap(await post_task)
+    assert(status == 200)
+    assert(is_some(find(recv_body, "\"sig\":\"")))
+    assert(is_some(find(recv_body, "\"ledger_head\":\"")))
+
+    val (c2, rot_ok) = mission_rotate_keys(crypto)
+    crypto = c2
+    assert(rot_ok && crypto.key_rotations == 1)
+    val _cl = tcp_close_listener(ln)
     return 0
 }

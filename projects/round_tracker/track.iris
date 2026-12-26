@@ -1,0 +1,702 @@
+// track.iris -- keeps the identity of each round thing from picture to picture.
+//
+// Each track has a Kalman filter over its place and speed (std.uncertainty). It
+// says where to look next, so a ball keeps its number when it passes behind
+// something or crosses another ball. What is clearly round comes first; what is
+// left may go on with a less certain find, but none begins with one (ByteTrack,
+// Zhang et al. 2022). A ball that left is known again by its colour and size.
+
+bring std.uncertainty
+bring std.math
+bring "detect.iris"
+
+/// How well a track is known.
+pub choice Phase {
+    New(i64), // seen in so many pictures; it may still be a mistake
+    Steady,
+    Hidden(f64), // out of sight since this time
+}
+
+pub record Track {
+    id: i64 = 0, // 0 while it is new
+    filter: Kalman, // x, y and their speeds, in pixels and pixels a second
+    r: f64 = 0.0,
+    tint: Tint = Tint {},
+    phase: Phase = Phase.New(1),
+    born: f64 = 0.0, // when it became steady
+    path: list<f64> = list(), // the last places: x, y, x, y ..
+    score: f64 = 0.0, // how sure the finds were lately
+    push: f64 = PUSH, // how much its speed changes in a second
+    at_edge: bool = false, // it was partly out of the picture when last seen
+    sure: f64 = 0.0, // when it was last seen clearly
+    flow_x: f64 = 0.0, // its speed over the last clear finds
+    flow_y: f64 = 0.0,
+}
+
+/// A thing that left, by its looks.
+pub copy record Gone {
+    id: i64 = 0,
+    r: f64 = 0.0,
+    tint: Tint = Tint {},
+    at: f64 = 0.0, // when
+}
+
+pub record Tracker {
+    tracks: list<Track> = list(),
+    counted: i64 = 0, // the last number that was given
+    now: f64 = 0.0,
+    first: i64 = 1, // the first number
+    completed: i64 = 0, // tracks that ended
+    again: i64 = 0, // things that were known again after they had left
+    gone: list<Gone> = list(),
+}
+
+const STEADY_AFTER: i64 = 4
+const PATH_POINTS: i64 = 75
+
+// Without a clear find for so many seconds the less certain ones do not count.
+const DOUBT: f64 = 1.2
+
+/// Seconds that a hidden track is kept.
+pub const PATIENCE: f64 = 2.4
+
+// What left is remembered for so many seconds, and so many things at most.
+const MEMORY: f64 = 300.0
+const MEMORIES: i64 = 64
+
+// Speeds change by about this much a second when something falls or is pushed.
+// Each track learns its own value between these, so that what lies still does not
+// shake and what bounces is not lost.
+const PUSH: f64 = 220.0
+const CALM: f64 = 12.0
+const WILD: f64 = 420.0
+
+/// A tracker whose first number is `first`.
+pub def tracker_from(first: i64) -> Tracker {
+    return Tracker { counted: first - 1, first: first }
+}
+
+/// How many different things had a number until now.
+pub def things_seen(tr: &Tracker) -> i64 {
+    return tr.counted - tr.first + 1
+}
+
+/// The name of a number: OBJ-0007.
+pub def label(id: i64) -> str effect alloc {
+    var digits = to_str(id)
+    while len(digits) < 4 {
+        digits = "0" + digits
+    }
+    return "OBJ-" + digits
+}
+
+pub def track_x(t: &Track) -> f64 {
+    return t.filter.state[0]
+}
+
+pub def track_y(t: &Track) -> f64 {
+    return t.filter.state[1]
+}
+
+pub def track_vx(t: &Track) -> f64 {
+    return t.filter.state[2]
+}
+
+pub def track_vy(t: &Track) -> f64 {
+    return t.filter.state[3]
+}
+
+pub def is_steady(t: &Track) -> bool {
+    return when t.phase {
+        Phase.Steady => true,
+        _ => false
+    }
+}
+
+pub def is_hidden(t: &Track) -> bool {
+    return when t.phase {
+        Phase.Hidden(_) => true,
+        _ => false
+    }
+}
+
+/// The tracks with a number: in sight, or expected to come out again.
+pub def active(tr: &Tracker) -> i64 {
+    var n = 0
+    for t in tr.tracks {
+        if t.id > 0 {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+/// Where a track will be in `ahead` seconds if it keeps its speed.
+pub def track_ahead(t: &Track, ahead: f64) -> (f64, f64) {
+    return (track_x(t) + track_vx(t) * ahead, track_y(t) + track_vy(t) * ahead)
+}
+
+/// Where the finder should look for the tracks at `now`.
+pub def expected(tr: &Tracker, now: f64) -> list<Round> effect alloc {
+    val out: list<Round> = list()
+    for t in tr.tracks {
+        if t.id > 0 {
+            val (x, y) = track_ahead(t, now - tr.now)
+            list_push(out, Round { x: x, y: y, r: t.r });
+        }
+    }
+    return out
+}
+
+def new_track(d: Round) -> Track effect alloc, throw {
+    val speed = 60.0 * 60.0
+    val near = d.blur * d.blur
+    val know = list(
+        near,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        near,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        speed,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        speed,
+    )
+    return Track {
+        filter: kalman_new(list(d.x, d.y, 0.0, 0.0), know),
+        r: d.r,
+        tint: d.tint,
+        score: d.score,
+    }
+}
+
+// One step of `dt` seconds with a speed that changes at random.
+def moved(k: Kalman, dt: f64, push: f64) -> Kalman effect alloc, throw {
+    var f = k
+    val a = push * push
+    val pp = a * dt * dt * dt * dt * 0.25
+    val pv = a * dt * dt * dt * 0.5
+    val vv = a * dt * dt
+    kalman_predict(
+        &mut f,
+        &list(1.0, 0.0, dt, 0.0, 0.0, 1.0, 0.0, dt, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0),
+        &list(pp, 0.0, pv, 0.0, 0.0, pp, 0.0, pv, pv, 0.0, vv, 0.0, 0.0, pv, 0.0, vv),
+    )
+    return f
+}
+
+def distance(t: &Track, d: Round) -> f64 {
+    val x = d.x - track_x(t)
+    val y = d.y - track_y(t)
+    return sqrt(x * x + y * y)
+}
+
+// How far from the expected place it may be, by what the filter knows.
+def near_enough(t: &Track, d: Round) -> f64 {
+    return min(3.0 * sqrt(t.filter.covariance[0] + d.blur * d.blur) + 0.5 * t.r, 34.0)
+}
+
+// How different two things look. One may be in a darker place than the other: that
+// counts less than another colour.
+def look_gap(a: Tint, b: Tint) -> f64 {
+    val along = (a.r * b.r + a.g * b.g + a.b * b.b) / (b.r * b.r + b.g * b.g + b.b * b.b + 0.0001)
+    val light = min(max(along, 0.6), 1.7)
+    return tint_gap(a, Tint { r: b.r * light, g: b.g * light, b: b.b * light })
+        + 0.08 * abs(log(light))
+}
+
+// How badly a round thing fits a track: 0 is perfect, and none is impossible.
+def misfit(t: &Track, d: Round, now: f64) -> option<f64> {
+    val away = distance(t, d)
+    val reach = near_enough(t, d)
+    val size = abs(log(d.r / t.r))
+    val colour = tint_gap(t.tint, d.tint)
+    // What has a number comes before what may be a mistake.
+    val late = if t.id > 0 { 0.0 } else { 6.0 }
+    // The place says nearly everything while it is in sight. An uncertain find, or
+    // one where something hidden may come out, must also look like it.
+    val look = look_gap(t.tint, d.tint)
+    val alike = if is_clear(d) && !is_hidden(t) {
+        size <= 0.45 && colour <= 0.3
+    } else {
+        size <= 0.22 && look <= 0.1
+    }
+    if away <= reach && alike {
+        return some(away / reach + size + colour * 2.0 + late)
+    }
+    // It may have bounced, just now or while it was hidden. It is known again by
+    // its colour and size, anywhere that it could have reached.
+    val since = when t.phase {
+        Phase.Hidden(s) => s,
+        _ => now
+    }
+    val far = 14.0 + 110.0 * (now - since)
+    if t.id > 0 && is_clear(d) && away <= far && size <= 0.2 && look <= 0.07 {
+        return some(4.0 + away / far + size + look * 2.0)
+    }
+    return none()
+}
+
+copy record Pair {
+    track: i64 = 0,
+    seen: i64 = 0,
+    cost: f64 = 0.0,
+}
+
+// Which round thing belongs to which track. The clear ones are given out first,
+// the best fit before the others, and then the less certain ones to tracks that
+// have a number and got nothing.
+def matches(tracks: &list<Track>, found: &list<Round>, now: f64) -> list<i64> effect alloc {
+    val of: list<i64> = list()
+    for _ in tracks {
+        list_push(of, -1);
+    }
+    val taken: list<bool> = list()
+    for _ in found {
+        list_push(taken, false);
+    }
+    for clear in list(true, false) {
+        val pairs: list<Pair> = list()
+        for i in 0..len(tracks) {
+            for j in 0..len(found) {
+                val may = clear || tracks[i].id > 0 && now - tracks[i].sure < DOUBT
+                if is_clear(found[j]) == clear && may {
+                    if let some(cost) = misfit(&tracks[i], found[j], now) {
+                        list_push(pairs, Pair { track: i, seen: j, cost: cost });
+                    }
+                }
+            }
+        }
+        for _ in 0..len(pairs) {
+            var best = -1
+            for i in 0..len(pairs) {
+                val p = pairs[i]
+                if of[p.track] < 0 && !taken[p.seen] && (best < 0 || p.cost < pairs[best].cost) {
+                    best = i
+                }
+            }
+            if best >= 0 {
+                list_set(of, pairs[best].track, pairs[best].seen);
+                list_set(taken, pairs[best].seen, true);
+            }
+        }
+    }
+    return of
+}
+
+// The path with one more place, without the oldest.
+def longer(path: &list<f64>, x: f64, y: f64) -> list<f64> effect alloc {
+    val out: list<f64> = list()
+    val from = if len(path) >= PATH_POINTS * 2 { 2 } else { 0 }
+    for i in from..len(path) {
+        list_push(out, path[i]);
+    }
+    list_push(out, x);
+    list_push(out, y);
+    return out
+}
+
+def mixed(a: f64, b: f64, part: f64) -> f64 {
+    return a + (b - a) * part
+}
+
+def seen_again(t: &Track, d: Round, now: f64) -> Track effect alloc, throw {
+    // Far from the expected place it bounced: its old speed says nothing.
+    val bounced = distance(t, d) > near_enough(t, d)
+    var f = if bounced { new_track(d).filter.clone() } else { t.filter.clone() }
+    val surprise = kalman_update(
+        &mut f,
+        &list(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+        &list(d.blur * d.blur, 0.0, 0.0, d.blur * d.blur),
+        &list(d.x, d.y),
+    )
+        ?? 2.0
+    // The surprise is 2 on average when the filter is honest about what it knows.
+    // More means that the thing is livelier than was thought, and less calmer.
+    val push = if bounced {
+        PUSH
+    } else {
+        min(max(t.push * exp(0.2 * (min(surprise, 14.0) * 0.5 - 1.0)), CALM), WILD)
+    }
+    val seen = when t.phase {
+        Phase.New(n) => n + 1,
+        _ => STEADY_AFTER,
+    }
+    // What is partly hidden says less about its colour and size. A small change of
+    // the size is mostly noise.
+    val clear = d.score > 0.85
+    val learn = if t.id == 0 {
+        1.0 / to_f64(seen)
+    } else if clear {
+        0.12
+    } else {
+        0.02
+    }
+    val change = abs(d.r - t.r) / (abs(d.r - t.r) + 0.08 * t.r)
+    val path = longer(&t.path, f.state[0], f.state[1])
+    // The edge of what covers it pulls at a ball that is partly hidden, so only
+    // clear finds tell its speed. A new one is known best by its filter.
+    val vx = f.state[2]
+    val vy = f.state[3]
+    val steer = if bounced || t.id == 0 {
+        1.0
+    } else if clear {
+        0.25
+    } else {
+        0.0
+    }
+    val grow = max(change, if t.id == 0 { 0.5 } else { 0.08 }) * (if clear { 1.0 } else { 0.3 })
+    return Track {
+        id: t.id,
+        filter: f,
+        r: mixed(t.r, d.r, grow),
+        tint: Tint {
+            r: mixed(t.tint.r, d.tint.r, learn),
+            g: mixed(t.tint.g, d.tint.g, learn),
+            b: mixed(t.tint.b, d.tint.b, learn),
+        },
+        phase: if seen >= STEADY_AFTER { Phase.Steady } else { Phase.New(seen) },
+        born: t.born,
+        path: path,
+        score: mixed(t.score, d.score, 0.15),
+        push: push,
+        at_edge: crosses_edge(d.x, d.y, d.r),
+        sure: if is_clear(d) { now } else { t.sure },
+        flow_x: mixed(t.flow_x, vx, steer),
+        flow_y: mixed(t.flow_y, vy, steer),
+    }
+}
+
+/// The thing that left and looks like this one, if there is no doubt which.
+pub def known_again(gone: &list<Gone>, r: f64, tint: Tint) -> option<i64> {
+    var best = -1
+    var least = 1.0
+    var second = 1.0
+    for i in 0..len(gone) {
+        val size = abs(log(gone[i].r / r))
+        if size < 0.35 {
+            val gap = look_gap(gone[i].tint, tint) + 0.1 * size
+            if gap < least {
+                second = least
+                least = gap
+                best = i
+            } else if gap < second {
+                second = gap
+            }
+        }
+    }
+    return if best >= 0 && least < 0.06 && second - least > 0.025 { some(best) } else { none() }
+}
+
+// Part of it is beyond the edge of the picture.
+def crosses_edge(x: f64, y: f64, r: f64) -> bool {
+    return x < r * 0.8
+        || y < r * 0.8
+        || x > to_f64(GRID_W) - 1.0 - r * 0.8
+        || y > to_f64(GRID_H) - 1.0 - r * 0.8
+}
+
+// It went out of the picture: it was at the edge when last seen, and its motion
+// has taken its middle out.
+def is_outside(t: &Track) -> bool {
+    val x = track_x(t)
+    val y = track_y(t)
+    return t.at_edge && (x < 0.0 || y < 0.0 || x > to_f64(GRID_W) - 1.0 || y > to_f64(GRID_H) - 1.0)
+}
+
+// What was not at the edge has not gone out. It stopped somewhere, or turned.
+def kept_inside(k: Kalman) -> Kalman effect alloc {
+    val s = k.state.clone()
+    val top = list(to_f64(GRID_W) - 1.0, to_f64(GRID_H) - 1.0)
+    for i in 0..2 {
+        if s[i] < 0.0 || s[i] > top[i] {
+            list_set(s, i, if s[i] < 0.0 { 0.0 } else { top[i] });
+            list_set(s, i + 2, 0.0);
+        }
+    }
+    return Kalman { state: s, covariance: k.covariance.clone() }
+}
+
+// It went out of sight, and goes on with the speed that it had before.
+def covered(t: &Track, now: f64) -> Track effect alloc {
+    var h = t.clone()
+    val s = t.filter.state.clone()
+    list_set(s, 2, t.flow_x);
+    list_set(s, 3, t.flow_y);
+    h.filter = Kalman { state: s, covariance: t.filter.covariance.clone() }
+    h.phase = Phase.Hidden(now)
+    return h
+}
+
+// Which hidden track is expected right where this one is, with the same size. Its
+// colour may be mixed with that of the ball in front of it.
+def expected_here(tracks: &list<Track>, n: &Track) -> option<i64> {
+    for i in 0..len(tracks) {
+        val h = tracks[i]
+        val x = track_x(&h) - track_x(n)
+        val y = track_y(&h) - track_y(n)
+        if is_hidden(&h) && abs(log(h.r / n.r)) < 0.06 && x * x + y * y < 0.2 * n.r * n.r {
+            return some(i)
+        }
+    }
+    return none()
+}
+
+// A new track that is no mistake gets its number: that of something hidden or
+// gone if it is the same thing, or else the next one.
+def named(tr: &mut Tracker, new: Track) -> Track effect alloc {
+    var n = new
+    n.born = tr.now
+    if let some(i) = expected_here(&tr.tracks, &n) {
+        val h = list_remove(tr.tracks, i)
+        n.id = h.id
+        n.tint = h.tint
+        n.born = h.born
+        n.path = h.path.clone()
+        return n
+    }
+    if let some(k) = known_again(&tr.gone, n.r, n.tint) {
+        val g = list_remove(tr.gone, k)
+        n.id = g.id
+        tr.again = tr.again + 1
+        return n
+    }
+    tr.counted = tr.counted + 1
+    n.id = tr.counted
+    return n
+}
+
+// The tracks in the order of their numbers, and those without one last.
+def by_number(tracks: &list<Track>) -> list<Track> effect alloc {
+    val out: list<Track> = list()
+    var after = 0
+    for _ in tracks {
+        var next = 0
+        for t in tracks {
+            if t.id > after && (next == 0 || t.id < next) {
+                next = t.id
+            }
+        }
+        for t in tracks {
+            if next > 0 && t.id == next {
+                list_push(out, t.clone());
+            }
+        }
+        if next > 0 {
+            after = next
+        }
+    }
+    for t in tracks {
+        if t.id == 0 {
+            list_push(out, t.clone());
+        }
+    }
+    return out
+}
+
+/// Takes in the round things of the picture at `now` seconds.
+pub def track_step(tr: Tracker, found: &list<Round>, now: f64) -> Tracker effect alloc, throw {
+    val dt = min(max(now - tr.now, 0.001), 0.25)
+    val ahead: list<Track> = list()
+    for t in tr.tracks {
+        var n = t.clone()
+        n.filter = moved(t.filter.clone(), dt, t.push)
+        if is_hidden(t) && !t.at_edge {
+            n.filter = kept_inside(n.filter.clone())
+        }
+        list_push(ahead, n);
+    }
+    val of = matches(&ahead, found, now)
+    var out = Tracker {
+        counted: tr.counted,
+        now: now,
+        first: tr.first,
+        completed: tr.completed,
+        again: tr.again,
+    }
+    for g in tr.gone {
+        if now - g.at < MEMORY {
+            list_push(out.gone, g);
+        }
+    }
+    // First those that are gone, so that a new one can be one of them.
+    for i in 0..len(ahead) {
+        val t = ahead[i].clone()
+        if of[i] < 0 && t.id > 0 {
+            val since = when t.phase {
+                Phase.Hidden(s) => s,
+                _ => now
+            }
+            if now - since > PATIENCE || is_outside(&t) {
+                out.completed = out.completed + 1
+                list_push(out.gone, Gone { id: t.id, r: t.r, tint: t.tint, at: now });
+                if len(out.gone) > MEMORIES {
+                    val _ = list_remove(out.gone, 0)
+                }
+            }
+        }
+    }
+    for i in 0..len(ahead) {
+        val t = ahead[i].clone()
+        if of[i] < 0 {
+            when t.phase {
+                // One missed picture is forgiven for each one that it was seen in.
+                Phase.New(n) => {
+                    if n > 1 {
+                        var h = t.clone()
+                        h.phase = Phase.New(n - 1)
+                        list_push(out.tracks, h);
+                    }
+                },
+                Phase.Steady => {
+                    if !is_outside(&t) {
+                        list_push(out.tracks, covered(&t, now));
+                    }
+                },
+                Phase.Hidden(since) => {
+                    if now - since <= PATIENCE && !is_outside(&t) {
+                        list_push(out.tracks, t.clone());
+                    }
+                },
+            }
+        }
+    }
+    for i in 0..len(ahead) {
+        if of[i] >= 0 {
+            var n = seen_again(&ahead[i], found[of[i]], now)
+            if n.id == 0 && is_steady(&n) {
+                n = named(&mut out, n)
+            }
+            list_push(out.tracks, n);
+        }
+    }
+    for j in 0..len(found) {
+        var free = is_clear(found[j])
+        for k in of {
+            if k == j {
+                free = false
+            }
+        }
+        if free {
+            list_push(out.tracks, new_track(found[j]));
+        }
+    }
+    out.tracks = by_number(&out.tracks)
+    return out
+}
+
+/// The track with this number.
+pub def track_of(tr: &Tracker, id: i64) -> option<Track> effect alloc {
+    for t in tr.tracks {
+        if t.id == id && id > 0 {
+            return some(t.clone())
+        }
+    }
+    return none()
+}
+
+// ----- tests -----
+
+def ball(x: f64, y: f64, r: f64, tint: Tint) -> Round {
+    return Round { x: x, y: y, r: r, score: 1.0, tint: tint }
+}
+
+def test_two_balls_cross_and_keep_their_numbers() -> i64 {
+    val red = Tint { r: 0.9, g: 0.2, b: 0.2 }
+    val blue = Tint { r: 0.2, g: 0.4, b: 0.9 }
+    var tr = Tracker {}
+    for f in 0..90 {
+        val t = to_f64(f) / 30.0
+        tr = track_step(
+            tr,
+            &list(ball(20.0 + 50.0 * t, 50.0, 8.0, red), ball(170.0 - 50.0 * t, 52.0, 8.0, blue)),
+            t,
+        )
+    }
+    assert(tr.counted == 2 && len(tr.tracks) == 2, to_str(tr.counted))
+    val left = unwrap(track_of(&tr, 2))
+    val right = unwrap(track_of(&tr, 1))
+    assert(tint_gap(right.tint, red) < 0.01 && track_x(&right) > 165.0, to_str(track_x(&right)))
+    assert(tint_gap(left.tint, blue) < 0.01 && track_x(&left) < 25.0)
+    assert(
+        abs(track_vx(&right) - 50.0) < 1.0 && abs(track_vx(&left) + 50.0) < 1.0,
+        to_str(track_vx(&right)),
+    )
+    return 0
+}
+
+def test_a_hidden_ball_comes_back_with_its_number() -> i64 {
+    val red = Tint { r: 0.9, g: 0.2, b: 0.2 }
+    var tr = Tracker {}
+    for f in 0..75 {
+        val t = to_f64(f) / 30.0
+        val x = 20.0 + 50.0 * t
+        // Nothing is seen between 80 and 115: 0.7 seconds.
+        val found = if x > 80.0 && x < 115.0 { list() } else { list(ball(x, 50.0, 8.0, red)) }
+        tr = track_step(tr, &found, t)
+        if x > 90.0 && x < 110.0 {
+            val hidden = unwrap(track_of(&tr, 1))
+            assert(
+                is_hidden(&hidden) && abs(track_x(&hidden) - x) < 1.5,
+                to_str(track_x(&hidden)) + " for " + to_str(x),
+            )
+        }
+    }
+    assert(tr.counted == 1 && len(tr.tracks) == 1 && is_steady(&tr.tracks[0]))
+    // It is given up when it stays away.
+    for f in 75..150 {
+        tr = track_step(tr, &list(), to_f64(f) / 30.0)
+    }
+    assert(len(tr.tracks) == 0 && tr.counted == 1)
+    return 0
+}
+
+def test_a_ball_that_bounced_while_hidden_is_known_again() -> i64 {
+    val red = Tint { r: 0.9, g: 0.2, b: 0.2 }
+    var tr = Tracker {}
+    for f in 0..60 {
+        val t = to_f64(f) / 30.0
+        // It turns round behind something, one second in.
+        val x = if t < 1.0 { 40.0 + 60.0 * t } else { 100.0 - 60.0 * (t - 1.0) }
+        val away = t > 0.8 && t < 1.4
+        tr = track_step(tr, &(if away { list() } else { list(ball(x, 50.0, 8.0, red)) }), t)
+    }
+    assert(tr.counted == 1, to_str(tr.counted))
+    assert(abs(track_vx(&tr.tracks[0]) + 60.0) < 3.0, to_str(track_vx(&tr.tracks[0])))
+    // Another colour in the same place is another ball.
+    var other = Tracker {}
+    for f in 0..60 {
+        val t = to_f64(f) / 30.0
+        val d = if t < 0.8 {
+            list(ball(40.0, 50.0, 8.0, red))
+        } else if t < 1.2 {
+            list()
+        } else {
+            list(ball(75.0, 50.0, 8.0, Tint { r: 0.2, g: 0.3, b: 0.9 }))
+        }
+        other = track_step(other, &d, t)
+    }
+    assert(other.counted == 2, to_str(other.counted))
+    return 0
+}
+
+def test_a_flicker_gets_no_number() -> i64 {
+    var tr = Tracker {}
+    for f in 0..30 {
+        val found = if f % 5 < 2 {
+            list(ball(60.0, 40.0, 6.0, Tint { r: 0.5, g: 0.5, b: 0.5 }))
+        } else {
+            list()
+        }
+        tr = track_step(tr, &found, to_f64(f) / 30.0)
+    }
+    assert(tr.counted == 0)
+    return 0
+}

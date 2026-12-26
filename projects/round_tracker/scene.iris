@@ -1,0 +1,425 @@
+// scene.iris -- a room with bouncing balls, for use without a camera.
+//
+// Blocks and wedges move among the balls, and a pillar hides whatever passes
+// behind it. The room is drawn into the same small picture that a camera gives,
+// so the finder cannot tell the difference. The picture can be as bad as that of
+// a webcam: a busy wall, a strong grain and uneven light. Lengths are pixels of
+// the picture.
+
+bring "detect.iris"
+
+pub choice Shape { Ball, Block, Wedge }
+
+pub copy record Thing {
+    key: i64 = 0, // which ball it is, for the scores and never for the finder
+    shape: Shape = Shape.Ball,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    vx: f64 = 0.0,
+    vy: f64 = 0.0,
+    size: f64 = 8.0,
+    tint: Tint = Tint {},
+}
+
+/// How bad the picture is. The defaults are those of a good camera.
+pub copy record Eye {
+    grain: f64 = 0.0101, // the standard deviation of each pixel, from 0 to 1
+    coloured: bool = false, // each colour has a grain of its own
+    shade: f64 = 0.0, // how much darker the right side is
+    flicker: f64 = 0.0, // how much the light goes up and down
+}
+
+/// A picture as from a cheap webcam in the evening.
+pub def webcam_eye() -> Eye {
+    return Eye { grain: 0.03, coloured: true, shade: 0.35, flicker: 0.08 }
+}
+
+pub record Room {
+    things: list<Thing>,
+    noise: i64 = 1,
+    dark: Tint = Tint { r: 0.10, g: 0.10, b: 0.13 },
+    wall: list<Tint> = list(), // what is behind everything, or nothing for `dark`
+    pillar_x: f64 = PILLAR_X,
+    pillar_w: f64 = PILLAR_W,
+    eye: Eye = Eye {},
+    time: f64 = 0.0,
+}
+
+pub const PILLAR_X: f64 = 112.0
+pub const PILLAR_W: f64 = 13.0
+const FALL: f64 = 42.0
+
+pub def room_new() -> Room effect alloc {
+    return Room {
+        things: list(
+            Thing {
+                x: 40.0,
+                y: 30.0,
+                vx: 34.0,
+                vy: 6.0,
+                size: 11.0,
+                tint: Tint { r: 1.0, g: 0.35, b: 0.37 },
+            },
+            Thing {
+                x: 150.0,
+                y: 24.0,
+                vx: -27.0,
+                vy: 0.0,
+                size: 8.0,
+                tint: Tint { r: 0.30, g: 0.64, b: 1.0 },
+            },
+            Thing {
+                x: 82.0,
+                y: 60.0,
+                vx: 21.0,
+                vy: -20.0,
+                size: 6.0,
+                tint: Tint { r: 1.0, g: 0.88, b: 0.30 },
+            },
+            Thing {
+                x: 170.0,
+                y: 70.0,
+                vx: -40.0,
+                vy: 12.0,
+                size: 13.5,
+                tint: Tint { r: 0.18, g: 0.90, b: 0.84 },
+            },
+            Thing {
+                shape: Shape.Block,
+                x: 20.0,
+                y: 70.0,
+                vx: 18.0,
+                vy: 0.0,
+                size: 9.0,
+                tint: Tint { r: 0.61, g: 0.48, b: 1.0 },
+            },
+            Thing {
+                shape: Shape.Wedge,
+                x: 140.0,
+                y: 50.0,
+                vx: -16.0,
+                vy: 9.0,
+                size: 10.0,
+                tint: Tint { r: 0.49, g: 1.0, b: 0.42 },
+            },
+        ),
+    }
+}
+
+/// Moves everything on by `dt` seconds. Things bounce off the walls and the floor.
+pub def room_step(room: Room, dt: f64) -> Room effect alloc {
+    val next: list<Thing> = list()
+    for t in room.things {
+        var n = t
+        n.vy = t.vy + FALL * dt
+        n.x = t.x + t.vx * dt
+        n.y = t.y + (t.vy + n.vy) * 0.5 * dt
+        if n.x < t.size && n.vx < 0.0 || n.x > to_f64(GRID_W) - 1.0 - t.size && n.vx > 0.0 {
+            n.vx = -n.vx
+        }
+        if n.y < t.size && n.vy < 0.0 {
+            n.vy = -n.vy
+        }
+        val floor_y = to_f64(GRID_H) - 1.0 - t.size
+        if n.y > floor_y && n.vy > 0.0 {
+            // As fast up as it came down at the floor itself, so that it neither
+            // gains nor loses height over time.
+            val v2 = n.vy * n.vy - 2.0 * FALL * (n.y - floor_y)
+            n.vy = -sqrt(if v2 > 0.0 { v2 } else { 0.0 })
+            n.y = floor_y
+        }
+        list_push(next, n);
+    }
+    var n = room.clone()
+    n.things = next
+    n.time = room.time + dt
+    return n
+}
+
+/// True for a point of the picture inside a thing.
+pub def covers(t: Thing, x: f64, y: f64) -> bool {
+    val dx = x - t.x
+    val dy = y - t.y
+    return when t.shape {
+        Shape.Ball => dx * dx + dy * dy < t.size * t.size,
+        Shape.Block => abs(dx) < t.size && abs(dy) < t.size,
+        Shape.Wedge => dy < t.size && dy > -t.size && abs(dx) < (dy + t.size) * 0.55,
+    }
+}
+
+def byte(v: f64) -> i64 {
+    val n = (v * 255.0 + 0.5) to i64
+    return if n < 0 {
+        0
+    } else if n > 255 {
+        255
+    } else {
+        n
+    }
+}
+
+def put(p: &Picture, i: i64, c: Tint) -> i64 effect ffi {
+    val _r = out_set_u8(p.cell, i * 4, byte(c.r))
+    val _g = out_set_u8(p.cell, i * 4 + 1, byte(c.g))
+    return out_set_u8(p.cell, i * 4 + 2, byte(c.b))
+}
+
+def mixed(a: Tint, b: Tint, t: f64) -> Tint {
+    return Tint { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t }
+}
+
+// The next number of a small generator (Park and Miller 1988): the grain of the
+// picture is the same in each run.
+def next_random(seed: i64) -> i64 {
+    return seed * 48271 % 2147483647
+}
+
+record Dice { seed: i64 }
+
+// A number from 0 to `hi`.
+def part(d: &mut Dice, hi: f64) -> f64 {
+    d.seed = next_random(d.seed)
+    return hi * to_f64(d.seed % 10000) / 10000.0
+}
+
+/// A wall full of shelves, stripes, leaves and lettering, with some heads. None of
+/// them is round, but together they have edges in every direction.
+pub def busy_wall(seed: i64) -> list<Tint> effect alloc {
+    val wall: list<Tint> = list()
+    for i in 0..GRID_W * GRID_H {
+        list_push(wall, Tint { r: 0.34, g: 0.31, b: 0.28 });
+    }
+    var dice = Dice { seed: seed }
+    for k in 0..150 {
+        val x = part(&mut dice, to_f64(GRID_W))
+        val y = part(&mut dice, to_f64(GRID_H))
+        // Shelves and stripes first, then leaves and heads, and small letters last.
+        val egg = k >= 60 && k < 100
+        val w = if k < 60 {
+            2.0 + part(&mut dice, 16.0)
+        } else if egg {
+            3.0 + part(&mut dice, 9.0)
+        } else {
+            0.6 + part(&mut dice, 1.6)
+        }
+        val h = if egg {
+            w * (1.4 + part(&mut dice, 0.8))
+        } else {
+            0.8 + part(&mut dice, if k < 60 { 12.0 } else { 3.0 })
+        }
+        val lean = part(&mut dice, 2.0) - 1.0
+        val paint = Tint {
+            r: 0.08 + part(&mut dice, 0.8),
+            g: 0.08 + part(&mut dice, 0.8),
+            b: 0.08 + part(&mut dice, 0.8),
+        }
+        val stripes = k % 3 == 0 && k < 60
+        for yy in (y - h) to i64..(y + h) to i64 + 1 {
+            for xx in (x - w - h) to i64..(x + w + h) to i64 + 1 {
+                val dy = to_f64(yy) - y
+                val dx = to_f64(xx) - x - (if egg { 0.3 } else { 1.0 }) * lean * dy
+                val within = if egg {
+                    dx * dx / (w * w) + dy * dy / (h * h) < 1.0
+                } else {
+                    abs(dx) < w && abs(dy) < h
+                }
+                if xx >= 0
+                    && yy >= 0
+                    && xx < GRID_W
+                    && yy < GRID_H
+                    && within
+                    && (!stripes || (yy / 2) % 2 == 0) {
+                    list_set(wall, yy * GRID_W + xx, paint);
+                }
+            }
+        }
+    }
+    return wall
+}
+
+/// Cloth, hair, plants and shadows: soft light and dark spots of all sizes, from
+/// waves in every direction, the longer the stronger, as in natural pictures
+/// (Field 1987). `contrast` is their standard deviation.
+pub def soft_wall(seed: i64, contrast: f64) -> list<Tint> effect alloc {
+    var dice = Dice { seed: seed }
+    val waves: list<(f64, f64, f64, f64)> = list()
+    var power = 0.0
+    for _ in 0..70 {
+        val length = 5.0 * exp(part(&mut dice, 2.6))
+        val way = part(&mut dice, 6.2831853)
+        val high = sqrt(length)
+        power = power + high * high * 0.5
+        list_push(
+            waves,
+            (
+                cos(way) * 6.2831853 / length,
+                sin(way) * 6.2831853 / length,
+                part(&mut dice, 6.2831853),
+                high,
+            ),
+        );
+    }
+    val scale = contrast / sqrt(power)
+    val wall: list<Tint> = list()
+    for i in 0..GRID_W * GRID_H {
+        val x = to_f64(i % GRID_W)
+        val y = to_f64(i / GRID_W)
+        var v = 0.0
+        for w in waves {
+            val (kx, ky, start, high) = w
+            v = v + high * sin(kx * x + ky * y + start)
+        }
+        val g = v * scale
+        list_push(wall, Tint { r: 0.45 + g, g: 0.40 + g * 0.95, b: 0.36 + g * 0.85 });
+    }
+    return wall
+}
+
+/// Draws the room as a camera would see it. Gives the room with its next grain.
+pub def room_picture(room: Room, p: &Picture) -> Room effect ffi, alloc {
+    var seed = room.noise
+    val plain: list<Tint> = list()
+    val papered = len(room.wall) == GRID_W * GRID_H
+    for i in 0..GRID_W * GRID_H {
+        list_push(plain, if papered { room.wall[i] } else { room.dark });
+    }
+    for t in room.things {
+        for y in (t.y - t.size) to i64 - 1..(t.y + t.size) to i64 + 3 {
+            for x in (t.x - t.size) to i64 - 1..(t.x + t.size) to i64 + 3 {
+                if x >= 0 && y >= 0 && x < GRID_W && y < GRID_H {
+                    var hits = 0
+                    for s in 0..4 {
+                        if covers(
+                            t,
+                            to_f64(x) - 0.25 + 0.5 * to_f64(s % 2),
+                            to_f64(y) - 0.25 + 0.5 * to_f64(s / 2),
+                        ) {
+                            hits = hits + 1
+                        }
+                    }
+                    val i = y * GRID_W + x
+                    if hits > 0 {
+                        list_set(plain, i, mixed(plain[i], t.tint, to_f64(hits) * 0.25));
+                    }
+                }
+            }
+        }
+    }
+    // An even spread of this width has the wanted standard deviation.
+    val wide = room.eye.grain * 3.4641016
+    val light = 1.0 + room.eye.flicker * sin(room.time * 9.0)
+    for i in 0..GRID_W * GRID_H {
+        val x = to_f64(i % GRID_W)
+        val c = if abs(x - room.pillar_x) < room.pillar_w * 0.5 {
+            Tint { r: 0.17, g: 0.17, b: 0.21 }
+        } else {
+            plain[i]
+        }
+        val lit = light * (1.0 - room.eye.shade * x / to_f64(GRID_W))
+        seed = next_random(seed)
+        val a = (to_f64(seed % 1000) / 1000.0 - 0.5) * wide
+        var b = a
+        var d = a
+        if room.eye.coloured {
+            seed = next_random(seed)
+            b = (to_f64(seed % 1000) / 1000.0 - 0.5) * wide
+            seed = next_random(seed)
+            d = (to_f64(seed % 1000) / 1000.0 - 0.5) * wide
+        }
+        val _ = put(p, i, Tint { r: c.r * lit + a, g: c.g * lit + b, b: c.b * lit + d })
+    }
+    var n = room.clone()
+    n.noise = seed
+    return n
+}
+
+/// The share of a thing that is inside the picture and that nothing covers.
+pub def open_part(room: &Room, k: i64) -> f64 {
+    val t = room.things[k]
+    var all = 0
+    var free = 0
+    for i in -8..9 {
+        for j in -8..9 {
+            val x = t.x + to_f64(i) * 0.125 * t.size
+            val y = t.y + to_f64(j) * 0.125 * t.size
+            if covers(t, x, y) {
+                all = all + 1
+                if x > -0.5
+                    && y > -0.5
+                    && x < to_f64(GRID_W) - 0.5
+                    && y < to_f64(GRID_H) - 0.5
+                    && abs(x - room.pillar_x) >= room.pillar_w * 0.5 {
+                    var seen = true
+                    for n in k + 1..len(room.things) {
+                        if covers(room.things[n], x, y) {
+                            seen = false
+                        }
+                    }
+                    if seen {
+                        free = free + 1
+                    }
+                }
+            }
+        }
+    }
+    return if all == 0 { 0.0 } else { to_f64(free) / to_f64(all) }
+}
+
+// ----- tests -----
+
+def test_the_walls_are_full() -> i64 effect alloc {
+    // Neighbours differ in many places of the busy wall, and by little nearly
+    // everywhere on the soft one.
+    val busy = busy_wall(7)
+    val soft = soft_wall(7, 0.12)
+    var steps = 0
+    var slopes = 0.0
+    var most = 0.0
+    for i in 0..GRID_W * GRID_H - 1 {
+        if tint_gap(busy[i], busy[i + 1]) > 0.1 {
+            steps = steps + 1
+        }
+        val g = tint_gap(soft[i], soft[i + 1])
+        slopes = slopes + g
+        most = max(most, g)
+    }
+    assert(steps > 1500, to_str(steps))
+    assert(slopes / to_f64(GRID_W * GRID_H) > 0.01 && most < 0.4, to_str(most))
+    return 0
+}
+
+def test_balls_keep_their_height() -> i64 {
+    var room = room_new()
+    for _ in 0..30 * 60 {
+        room = room_step(room, 1.0 / 30.0)
+    }
+    for t in room.things {
+        assert(
+            t.x > 0.0 && t.x < to_f64(GRID_W) && t.y > 0.0 && t.y < to_f64(GRID_H),
+            to_str(t.x) + ", " + to_str(t.y),
+        )
+        assert(abs(t.vx) > 10.0, "it keeps moving")
+    }
+    return 0
+}
+
+def test_the_finder_sees_the_balls_and_nothing_else() -> i64 {
+    val p = picture_new()
+    val room = room_picture(room_new(), &p)
+    val got = find_round(&p, Finder {})
+    assert(len(got) == 4, to_str(got))
+    for g in got {
+        var owner = -1
+        for i in 0..len(room.things) {
+            val t = room.things[i]
+            if t.shape == Shape.Ball
+                && abs(t.x - g.x) < 0.5
+                && abs(t.y - g.y) < 0.5
+                && abs(t.size - g.r) < 0.6 {
+                owner = i
+            }
+        }
+        assert(owner >= 0, to_str(g))
+    }
+    return 0
+}

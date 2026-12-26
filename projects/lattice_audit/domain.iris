@@ -150,7 +150,7 @@ def hex_char_lower(code: i64) -> option<str> {
 }
 
 /// Parse and validate a decimal non-negative integer string strictly.
-pub def parse_uint_digits(raw: str) -> result<i64, AuditError> {
+pub def parse_uint_digits(raw: &str) -> result<i64, AuditError> {
     val s = trim(raw)
     val n = len(s)
     if n == 0 || n > 16 {
@@ -168,7 +168,7 @@ pub def parse_uint_digits(raw: str) -> result<i64, AuditError> {
 }
 
 /// Smart constructor enforcing non-empty valid Rust crate identifiers.
-pub def parse_package_name(raw: str) -> result<PackageName, AuditError> {
+pub def parse_package_name(raw: &str) -> result<PackageName, AuditError> {
     val s = trim(raw)
     val n = len(s)
     if n == 0 || n > 64 {
@@ -183,7 +183,7 @@ pub def parse_package_name(raw: str) -> result<PackageName, AuditError> {
 }
 
 /// Smart constructor validating exact 64-character SHA-256 hex digests.
-pub def parse_sha256(raw: str) -> result<Sha256Digest, AuditError> effect alloc {
+pub def parse_sha256(raw: &str) -> result<Sha256Digest, AuditError> effect alloc {
     val s = trim(raw)
     if len(s) != 64 {
         return err(AuditError.ValidationFailed(concat("SHA-256 must be 64 hex chars: ", s)))
@@ -193,7 +193,7 @@ pub def parse_sha256(raw: str) -> result<Sha256Digest, AuditError> effect alloc 
         val mapped = hex_char_lower(str_index(s, i))
         when mapped {
             some(ch) => {
-                val _ = list_push(parts, ch)
+                val _ = list_push(parts, ch.clone())
             },
             none => {
                 return err(AuditError.ValidationFailed(concat("non-hex char in SHA-256: ", s)))
@@ -203,7 +203,7 @@ pub def parse_sha256(raw: str) -> result<Sha256Digest, AuditError> effect alloc 
     return ok(Sha256Digest { hex: join(parts, "") })
 }
 
-def split_pre_tag(raw: str) -> (str, str) {
+def split_pre_tag(raw: &str) -> (str, str) {
     val no_build = split_first_char(raw, "+")
     val n = len(no_build)
     var cut = n
@@ -216,7 +216,7 @@ def split_pre_tag(raw: str) -> (str, str) {
     return (core, pre)
 }
 
-def split_first_char(raw: str, sep: str) -> str {
+def split_first_char(raw: &str, sep: &str) -> str {
     val target = str_index(sep, 0)
     val n = len(raw)
     var cut = n
@@ -228,7 +228,7 @@ def split_first_char(raw: str, sep: str) -> str {
 }
 
 /// Parse strict `major.minor.patch[-prerelease]` into a validated `SemVer`.
-pub def parse_semver(raw: str) -> result<SemVer, AuditError> effect alloc {
+pub def parse_semver(raw: &str) -> result<SemVer, AuditError> effect alloc {
     val s = trim(raw)
     val split_pair = split_pre_tag(s)
     val parts = split(split_pair.0, ".")
@@ -242,7 +242,7 @@ pub def parse_semver(raw: str) -> result<SemVer, AuditError> effect alloc {
 }
 
 /// Total ordering comparator between two `SemVer` values (`-1`, `0`, `+1`).
-pub def semver_cmp(a: SemVer, b: SemVer) -> i64 {
+pub def semver_cmp(a: &SemVer, b: &SemVer) -> i64 {
     if a.major != b.major {
         return if a.major < b.major { -1 } else { 1 }
     }
@@ -265,7 +265,7 @@ pub def semver_cmp(a: SemVer, b: SemVer) -> i64 {
 }
 
 /// Classify version drift of `locked` relative to upstream `latest`.
-pub def semver_drift_kind(locked: SemVer, latest: SemVer) -> str {
+pub def semver_drift_kind(locked: &SemVer, latest: &SemVer) -> str {
     if semver_cmp(locked, latest) >= 0 {
         return "current"
     }
@@ -311,7 +311,7 @@ pub def digest_label(v: DigestVerdict) -> str {
 }
 
 /// Human-readable label for `AdvisoryVerdict`.
-pub def advisory_label(v: AdvisoryVerdict) -> str effect alloc {
+pub def advisory_label(v: &AdvisoryVerdict) -> str effect alloc {
     return when v {
         AdvisoryVerdict.NoKnownCves => "0_CVES",
         AdvisoryVerdict.AdvisoriesFound(n) => f"{n}_CVES",
@@ -320,7 +320,7 @@ pub def advisory_label(v: AdvisoryVerdict) -> str effect alloc {
 }
 
 /// Human-readable message extracted exhaustively from `AuditError`.
-pub def audit_error_message(e: AuditError) -> str {
+pub def audit_error_message(e: &AuditError) -> str {
     return when e {
         AuditError.LockfileReadFailed(msg) => concat("lockfile read error: ", msg),
         AuditError.ValidationFailed(msg) => concat("validation error: ", msg),

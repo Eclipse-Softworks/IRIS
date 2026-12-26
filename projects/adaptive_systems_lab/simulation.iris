@@ -1,0 +1,126 @@
+bring "../evolving_cart_controller/plant.iris"
+bring "../lifecycle_sensor_fusion/fusion.iris"
+bring std.math
+
+/// Cart position before a step, applied force, and a baseline-only comparison.
+pub copy record CartSample {
+    goal: f64,
+    x: f64,
+    force: f64,
+    baseline: f64,
+}
+
+/// Paired readings with the ground truth and the filter's decision on sensor B.
+pub copy record Reading {
+    truth_m: f64,
+    a: f64,
+    b: f64,
+    fused: f64,
+    spike: bool,
+    accepted: bool,
+}
+
+/// Reconstruct the fixed schedule checked against evolve-live during packaging.
+pub def cart_trace(export_rows: bool) -> list<CartSample> effect alloc, io, throw {
+    val rows: list<CartSample> = list()
+    var x = 0.0
+    var v = 0.0
+    var base_x = 0.0
+    var base_v = 0.0
+    for i in 0..1600 {
+        val goal = if i < 400 {
+            1.0
+        } else {
+            if i < 800 { 5.0 } else { if i < 1200 { -2.0 } else { 3.0 } }
+        }
+        val e = goal - x
+        val requested = 4.340176623413436 * e - 3.4653432951749576 * v
+        if i == 400 {
+            assert(requested > 10.0)
+            if export_rows { println("proposal," + to_str(requested)) }
+        }
+        // Generation 2 was rolled back before the plant moved.
+        val force = if i < 600 { 0.5 * e } else { max(-10.0, min(10.0, requested)) }
+        assert(abs(force) <= 10.0)
+        push(rows, CartSample { goal: goal, x: x, force: force, baseline: base_x })
+        if export_rows {
+            println(
+                "cart,"
+                    + to_str(goal)
+                    + ","
+                    + to_str(x)
+                    + ","
+                    + to_str(force)
+                    + ","
+                    + to_str(base_x),
+            )
+        }
+        val next = plant(PlantInput { position: x, velocity: v, force: force, dt: 0.02 })
+        x = next.position
+        v = next.velocity
+        val baseline = plant(
+            PlantInput {
+                position: base_x,
+                velocity: base_v,
+                force: 0.5 * (goal - base_x),
+                dt: 0.02,
+            },
+        )
+        base_x = baseline.position
+        base_v = baseline.velocity
+        if export_rows && (i + 1) % 400 == 0 {
+            println("error," + to_str(goal - x))
+        }
+    }
+    assert(abs(x - 3.0) < 0.001)
+    if export_rows { println("end," + to_str(x) + "," + to_str(base_x)) }
+    push(rows, CartSample { goal: 3.0, x: x, force: list_get(rows, 1599).force, baseline: base_x })
+    return rows
+}
+
+/// Match the fixed seed and noise model in lifecycle_sensor_fusion/simulate.iris.
+pub def sensor_trace(export_rows: bool) -> list<Reading> effect alloc, io, throw {
+    val rows: list<Reading> = list()
+    var rng = Rng { state: 20261018 }
+    var kf = kf_new(2.0)
+    var spikes = 0
+    var caught = 0
+    for i in 1..601 {
+        val d = truth((i to f64) * 0.05)
+        val ga = gaussian(rng)
+        val gb = gaussian(ga.0)
+        rng = rng_next(gb.0)
+        val spike = rng_unit(rng) < 0.05
+        val a = d + 0.10 * ga.1
+        val b = d + 0.03 * gb.1 + (if spike { 0.8 } else { 0.0 })
+        kf = kf_predict(kf, 0.05, 0.5)
+        if kf_plausible(kf.clone(), a, 0.10, 3.0) {
+            kf = kf_update(kf, a, 0.10)
+        }
+        val accept = kf_plausible(kf.clone(), b, 0.03, 3.0)
+        if accept {
+            kf = kf_update(kf, b, 0.03)
+        }
+        spikes = if spike { spikes + 1 } else { spikes }
+        caught = if spike && !accept { caught + 1 } else { caught }
+        push(rows, Reading { truth_m: d, a: a, b: b, fused: kf.d, spike: spike, accepted: accept })
+        if export_rows {
+            println(
+                "sensor,"
+                    + to_str(d)
+                    + ","
+                    + to_str(a)
+                    + ","
+                    + to_str(b)
+                    + ","
+                    + to_str(kf.d)
+                    + ","
+                    + to_str(spike)
+                    + ","
+                    + to_str(accept),
+            )
+        }
+    }
+    assert(spikes == 32 && caught == spikes)
+    return rows
+}

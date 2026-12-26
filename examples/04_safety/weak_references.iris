@@ -1,11 +1,30 @@
+// A weak reference observes a value without keeping it alive. Upgrade it to
+// use the value while the owner still exists.
+//   iris run examples/04_safety/weak_references.iris
+
 def main() -> i64 {
-    val owner : list<i64> = list(42, 100);
-    val observer = weak_ref(owner);
-    assert(weak_alive(observer));
-    val upgraded : list<i64> = unwrap(weak_upgrade(observer));
-    assert(list_get(upgraded, 0) == 42);
-    assert(list_get(upgraded, 1) == 100);
-    assert(list_len(owner) == 2);
-    println("weak references: ok");
+    println("How many readings (1 to 1000)? [2]")
+    val typed = parse_i64(read_line().trim()).unwrap_or(2)
+    val count = if typed >= 1 && typed <= 1000 { typed } else { 2 }
+
+    val owner: list<i64> = list()
+    for i in 0..count {
+        list_push(owner, 42 + i * 58)
+    }
+    val observer = weak_ref(owner)
+    assert(weak_alive(observer))
+
+    when weak_upgrade(observer) {
+        some(readings) => {
+            val first = list_get(readings, 0)
+            val n = list_len(readings)
+            println(f"{n} readings, starting at {first}")
+            assert(n == count)
+            assert(first == 42)
+        },
+        none => assert(false, "the owner is still alive"),
+    }
+    assert(list_len(owner) == count)
+    println("weak references: ok")
     return 0
 }

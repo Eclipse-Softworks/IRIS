@@ -317,8 +317,8 @@ def run_real_world_defense_evaluation() -> i64 {
         elliptic_curves: "29-23-24"
     };
 
-    val cs_ja3 = compute_ja3_hash(cs_client_hello);
-    val cs_match = inspect_tls_handshake(cs_client_hello, malware_db);
+    val cs_ja3 = compute_ja3_hash(cs_client_hello.clone());
+    val cs_match = inspect_tls_handshake(cs_client_hello.clone(), malware_db);
 
     println("  * TLS Session Metadata:");
     println("    - SNI Hostname:   " + cs_client_hello.sni_hostname);
@@ -411,7 +411,7 @@ def run_real_world_defense_evaluation() -> i64 {
 
     for f in 0 .. list_len(cic_flows) {
         val fl = list_get(cic_flows, f);
-        val verdict = evaluate_cic_ids_flow(fl);
+        val verdict = evaluate_cic_ids_flow(fl.clone());
         println("  * " + fl.flow_id + " (" + fl.src_ip + " -> :" + to_str(fl.dst_port) + "): "
             + "Duration " + to_str(fl.flow_duration_sec) + "s, " + to_str(fl.fwd_packets) + " pkts | "
             + "Verdict: [" + verdict + "]");
@@ -430,7 +430,7 @@ def run_real_world_defense_evaluation() -> i64 {
     list_push(attack_campaign_events, MitreAttackEvent {
         tactic_id: "TA0043",
         technique_name: "Active Scanning: Port Sweep (T1595.001)",
-        src_ip: adversary,
+        src_ip: adversary.clone(),
         target_asset: "10.0.0.1 (Perimeter Gateway)",
         timestamp: 1000.0,
         evidence: "Probed ports 21, 22, 80, 443, 3389 within 200ms",
@@ -439,7 +439,7 @@ def run_real_world_defense_evaluation() -> i64 {
     list_push(attack_campaign_events, MitreAttackEvent {
         tactic_id: "TA0001",
         technique_name: "Initial Access: Exploit Public-Facing Application (T1190)",
-        src_ip: adversary,
+        src_ip: adversary.clone(),
         target_asset: "10.0.0.10 (Public Web Server)",
         timestamp: 1045.0,
         evidence: "Injected SQLi and RCE command payloads",
@@ -448,7 +448,7 @@ def run_real_world_defense_evaluation() -> i64 {
     list_push(attack_campaign_events, MitreAttackEvent {
         tactic_id: "TA0011",
         technique_name: "Command and Control: Application Layer Protocol (T1071.001)",
-        src_ip: adversary,
+        src_ip: adversary.clone(),
         target_asset: "10.0.0.10 -> 203.0.113.88",
         timestamp: 1120.0,
         evidence: "JA3 Cobalt Strike TLS Beacon session established",
@@ -457,7 +457,7 @@ def run_real_world_defense_evaluation() -> i64 {
     list_push(attack_campaign_events, MitreAttackEvent {
         tactic_id: "TA0010",
         technique_name: "Exfiltration: Exfiltration Over C2 Channel (T1041)",
-        src_ip: adversary,
+        src_ip: adversary.clone(),
         target_asset: "Internal SQL Cluster -> C2",
         timestamp: 1200.0,
         evidence: "Encrypted stream transfer of 920 KB sensitive database",

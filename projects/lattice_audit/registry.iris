@@ -10,7 +10,7 @@ def json_headers() -> str {
     return "User-Agent: lattice-audit/0.1 (iris-lang)\r\nContent-Type: application/json\r\nAccept: application/json\r\n"
 }
 
-def parse_optional_i64(raw: str) -> i64 {
+def parse_optional_i64(raw: &str) -> i64 {
     val parsed = parse_uint_digits(raw)
     return when parsed {
         ok(n) => n,
@@ -20,9 +20,9 @@ def parse_optional_i64(raw: str) -> i64 {
 
 /// Parse `GET /api/v1/crates/<name>/<version>` JSON body into validated `RegistryTelemetry`.
 pub def parse_crates_version_json(
-    pkg_name: str,
-    locked_ver: str,
-    body: str,
+    pkg_name: &str,
+    locked_ver: &str,
+    body: &str,
 ) -> result<RegistryTelemetry, AuditError> effect alloc {
     val ver_num = trim(json_query(body, "version.num"))
     if len(ver_num) == 0 {
@@ -41,8 +41,8 @@ pub def parse_crates_version_json(
     val empty_hits: list<AdvisoryHit> = list()
     return ok(
         RegistryTelemetry {
-            pkg_name: pkg_name,
-            locked_ver: locked_ver,
+            pkg_name: pkg_name.clone(),
+            locked_ver: locked_ver.clone(),
             yanked: yanked,
             upstream_checksum: up_csum,
             max_stable: none(),
@@ -57,7 +57,7 @@ pub def parse_crates_version_json(
 }
 
 /// Parse `GET /api/v1/crates/<name>` JSON to extract latest stable `SemVer`.
-pub def parse_crates_max_stable(body: str) -> option<SemVer> effect alloc {
+pub def parse_crates_max_stable(body: &str) -> option<SemVer> effect alloc {
     val raw_stable = trim(json_query(body, "crate.max_stable_version"))
     val candidate = if len(raw_stable) > 0 {
         raw_stable
@@ -74,7 +74,7 @@ pub def parse_crates_max_stable(body: str) -> option<SemVer> effect alloc {
     }
 }
 
-def extract_osv_at(body: str, idx: i64) -> option<AdvisoryHit> effect alloc {
+def extract_osv_at(body: &str, idx: i64) -> option<AdvisoryHit> effect alloc {
     val adv_id = trim(json_query(body, f"vulns.{idx}.id"))
     if len(adv_id) == 0 {
         return none()
@@ -85,13 +85,13 @@ def extract_osv_at(body: str, idx: i64) -> option<AdvisoryHit> effect alloc {
 }
 
 /// Parse `POST https://api.osv.dev/v1/query` JSON response into typed `AdvisoryHit` entries.
-pub def parse_osv_vulns(body: str) -> list<AdvisoryHit> effect alloc {
+pub def parse_osv_vulns(body: &str) -> list<AdvisoryHit> effect alloc {
     val hits: list<AdvisoryHit> = list()
     for idx in 0..5 {
         val hit = extract_osv_at(body, idx)
         when hit {
             some(h) => {
-                val _ = list_push(hits, h)
+                val _ = list_push(hits, h.clone())
             },
             none => {},
         }
@@ -100,11 +100,11 @@ pub def parse_osv_vulns(body: str) -> list<AdvisoryHit> effect alloc {
 }
 
 /// Construct explicit unverified telemetry record for offline auditing.
-pub def build_offline_telemetry(pkg: LockedPackage, note: str) -> RegistryTelemetry effect alloc {
+pub def build_offline_telemetry(pkg: &LockedPackage, note: &str) -> RegistryTelemetry effect alloc {
     val hits: list<AdvisoryHit> = list()
     return RegistryTelemetry {
-        pkg_name: pkg.name.value,
-        locked_ver: pkg.version.raw,
+        pkg_name: pkg.name.value.clone(),
+        locked_ver: pkg.version.raw.clone(),
         yanked: false,
         upstream_checksum: none(),
         max_stable: none(),
@@ -113,7 +113,7 @@ pub def build_offline_telemetry(pkg: LockedPackage, note: str) -> RegistryTeleme
         downloads: 0,
         advisories: hits,
         lookup_ok: false,
-        error_note: note,
+        error_note: note.clone(),
     }
 }
 
@@ -137,10 +137,10 @@ def with_osv_and_stable(
     }
 }
 
-def http_get_json(url: str) -> result<str, str> effect net, alloc {
+def http_get_json(url: &str) -> result<str, str> effect net, alloc {
     val req = HttpRequest {
         method: "GET",
-        url: url,
+        url: url.clone(),
         headers: registry_headers(),
         body: "",
         timeout_ms: 8000,
@@ -158,7 +158,7 @@ def http_get_json(url: str) -> result<str, str> effect net, alloc {
     }
 }
 
-def fetch_osv_advisories(name: str, ver: str) -> list<AdvisoryHit> effect net, alloc, io {
+def fetch_osv_advisories(name: &str, ver: &str) -> list<AdvisoryHit> effect net, alloc, io {
     val pkg_keys = list("name", "ecosystem")
     val pkg_vals = list(json_str(json_escape(name)), json_str("crates.io"))
     val pkg_json = json_obj(pkg_keys, pkg_vals)
@@ -180,7 +180,7 @@ def fetch_osv_advisories(name: str, ver: str) -> list<AdvisoryHit> effect net, a
 }
 
 /// Query live crates.io and OSV.dev HTTPS telemetry for a locked package.
-pub def fetch_registry_live(pkg: LockedPackage) -> RegistryTelemetry effect net, alloc, io {
+pub def fetch_registry_live(pkg: &LockedPackage) -> RegistryTelemetry effect net, alloc, io {
     val is_crates_io = when pkg.origin {
         PackageOrigin.CratesIo => true,
         _ => false,

@@ -1,0 +1,16 @@
+[package]
+name = "round_tracker"
+version = "0.1.0"
+entry = "main.iris"
+
+[dependencies]
+
+[app]
+title = "Round tracker"
+identifier = "io.iris.round_tracker"
+gui = true
+bundle_ui_host = true
+window_width = 1280
+window_height = 740
+min_width = 1040
+min_height = 720

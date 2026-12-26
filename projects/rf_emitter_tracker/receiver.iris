@@ -1,0 +1,201 @@
+// receiver.iris -- a remote receiver: another laptop or PC that scans with
+// its own radios and publishes what it hears to the tracker over ROS 2
+// (/rf_tracker/observations). Two or more receivers at known places are
+// what turn distances into positions.
+//
+//   iris run receiver.iris -- --name "Receiver B" --x 4.5 --y 3.0
+//        [--offset 0] [--interval 8] [--ble] [--sdr] [--no-wifi]
+//        [--tools DIR] [--once] [--print]
+//
+// --x/--y: where this machine stands on the tracker's map, in metres.
+// --offset: dB added to every level, to match this machine's radio to the
+//   tracker's (stand both at the same spot and compare one access point).
+// --once: one scan, then exit. --print: print the message instead of
+//   publishing it (no ROS 2 needed).
+//
+// Each Wi-Fi scan repeats for the interval (about one reading every 2.5 s),
+// so the tracker's Wi-Fi sensing gets a series from this machine too.
+
+bring std.os
+bring std.time
+bring "rf_sources.iris"
+bring "sdr.iris"
+bring "scanner.iris"
+bring "ros_link.iris"
+
+pub record ReceiverArgs {
+    name: str = "Receiver",
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    offset: f64 = 0.0,
+    interval: f64 = 8.0,
+    wifi: bool = true,
+    ble: bool = false,
+    sdr: bool = false,
+    tools: str = "tools",
+    once: bool = false,
+    print_only: bool = false,
+    sdr_threshold: f64 = 10.0,
+}
+
+def arg_value(argv: &list<str>, flag: &str) -> str {
+    for i in 0..list_len(argv) - 1 {
+        if list_get(argv, i) == flag {
+            return list_get(argv, i + 1).clone()
+        }
+    }
+    return ""
+}
+
+def arg_flag(argv: &list<str>, flag: &str) -> bool {
+    for i in 0..list_len(argv) {
+        if list_get(argv, i) == flag {
+            return true
+        }
+    }
+    return false
+}
+
+def arg_f64(argv: &list<str>, flag: &str, fallback: f64) -> f64 {
+    val v = parse_f64(arg_value(argv, flag))
+    return if is_some(v) { unwrap(v) } else { fallback }
+}
+
+pub def parse_receiver_args(argv: &list<str>) -> ReceiverArgs {
+    val name = arg_value(argv, "--name")
+    val tools = arg_value(argv, "--tools")
+    val interval = arg_f64(argv, "--interval", 8.0)
+    return ReceiverArgs {
+        name: if len(name) > 0 { name } else { "Receiver" },
+        x: arg_f64(argv, "--x", 0.0),
+        y: arg_f64(argv, "--y", 0.0),
+        offset: arg_f64(argv, "--offset", 0.0),
+        interval: if interval < 3.0 { 3.0 } else { interval },
+        wifi: !arg_flag(argv, "--no-wifi"),
+        ble: arg_flag(argv, "--ble"),
+        sdr: arg_flag(argv, "--sdr"),
+        tools: if len(tools) > 0 { tools } else { "tools" },
+        once: arg_flag(argv, "--once"),
+        print_only: arg_flag(argv, "--print"),
+    }
+}
+
+// The readings in the scanners' output: Wi-Fi and Bluetooth lines in the
+// helpers' format, rtl_power CSV, each "" when that scanner did not run.
+// `started` is when the scans began, `now` when they ended, both on this
+// machine's clock.
+pub def receiver_obs(rx: &Receiver, wifi: &str, ble: &str, sdr: &str, sdr_threshold: f64, started: f64, now: f64) -> list<RfObs> {
+    val all: list<RfObs> = list()
+    if len(wifi) > 0 {
+        val r = parse_wifi_scan(wifi, rx.name, started)
+        for i in 0..list_len(r.obs) {
+            list_push(all, list_get(r.obs, i).clone())
+        }
+    }
+    if len(ble) > 0 {
+        val r = parse_ble_scan(ble, rx.name, now)
+        for i in 0..list_len(r.obs) {
+            list_push(all, list_get(r.obs, i).clone())
+        }
+    }
+    if len(sdr) > 0 {
+        val (_sp, _sigs, r) = parse_sdr_scan(sdr, sdr_threshold, rx.name, now)
+        for i in 0..list_len(r.obs) {
+            list_push(all, list_get(r.obs, i).clone())
+        }
+    }
+    return all
+}
+
+// The message for those readings, and how many it holds.
+pub def receiver_batch(rx: &Receiver, wifi: &str, ble: &str, sdr: &str, sdr_threshold: f64, started: f64, now: f64) -> (str, i64) {
+    val obs = receiver_obs(rx, wifi, ble, sdr, sdr_threshold, started, now)
+    return (encode_obs_batch(rx, &obs, now), list_len(obs))
+}
+
+def clock_s() -> f64 effect time {
+    return to_f64(time_now_ms()) / 1000.0
+}
+
+def main() -> i64 effect ffi, alloc, env, fs, time, sys, throw {
+    val argv = args()
+    val cfg = parse_receiver_args(&argv)
+    val rx = Receiver { name: cfg.name.clone(), x: cfg.x, y: cfg.y, offset_db: cfg.offset }
+    val rtl = if cfg.sdr { find_rtl_power() } else { "" }
+    if cfg.sdr && len(rtl) == 0 {
+        println("RTL-SDR: rtl_power not found (install the rtl-sdr tools or set RTL_POWER); scanning without it")
+    }
+    val link = if cfg.print_only { closed_link("printing only") } else { ros_link_open("rf_receiver", "", OBS_TOPIC, false, true) }
+    if !cfg.print_only && !link.ok {
+        println("ROS 2: " + link.error)
+        assert(false, link.error)
+        return 1
+    }
+    val secs = (cfg.interval + 0.5) to i64
+    println(cfg.name + " at (" + fmt_num(cfg.x) + ", " + fmt_num(cfg.y) + ") m, scanning every " + to_str(secs) + " s")
+    var batches = 0
+    loop {
+        val started = clock_s()
+        // The scans run side by side, like the tracker's.
+        val wifi_job = if cfg.wifi { start_job(wifi_command(cfg.tools, secs), started) } else { idle_job() }
+        val ble_job = if cfg.ble { start_job(ble_command(cfg.tools, 4), started) } else { idle_job() }
+        val p = list_get(sdr_presets(), 0)
+        val sdr_job = if len(rtl) > 0 { start_job(rtl_power_command(rtl, p.lo_mhz, p.hi_mhz, p.bin_khz, -1.0, 1), started) } else { idle_job() }
+        val wifi = if cfg.wifi { recv(wifi_job.ch) } else { "" }
+        val ble = if cfg.ble { recv(ble_job.ch) } else { "" }
+        val sdr = if len(rtl) > 0 { recv(sdr_job.ch) } else { "" }
+        val now = clock_s()
+        val obs = receiver_obs(&rx, wifi, ble, sdr, cfg.sdr_threshold, started, now)
+        if cfg.print_only {
+            println(encode_obs_batch(&rx, &obs, now))
+        } else {
+            val sent = ros_link_publish(&link, &rx, &obs, now)
+            val n = list_len(obs)
+            println(if sent { f"sent {n} readings" } else { "publish failed" })
+        }
+        batches = batches + 1
+        if cfg.once {
+            break
+        }
+        // A Wi-Fi scan already took the interval; without one, wait it out.
+        if !cfg.wifi {
+            val _z = sleep(secs * 1000)
+        }
+    }
+    if !cfg.print_only {
+        val _c = ros_link_close(&link)
+    }
+    assert(batches >= 1)
+    return 0
+}
+
+// ----- tests -----
+
+def test_arguments() -> i64 {
+    val a = parse_receiver_args(&list("receiver.iris", "--name", "Receiver B", "--x", "4.5", "--y", "-3", "--offset", "2.5", "--ble", "--interval", "1", "--once"))
+    assert(a.name == "Receiver B" && a.x == 4.5 && a.y == -3.0 && a.offset == 2.5)
+    assert(a.wifi && a.ble && !a.sdr && a.once && !a.print_only)
+    assert(a.interval == 3.0, "the interval is at least 3 s")
+    val d = parse_receiver_args(&list("receiver.iris", "--no-wifi", "--print"))
+    assert(d.name == "Receiver" && !d.wifi && d.print_only && d.tools == "tools" && d.interval == 8.0)
+    return 0
+}
+
+// A batch from canned scanner output decodes on the tracker as this
+// receiver, at its place, with the Wi-Fi readings' times kept as ages.
+def test_batch_round_trip() -> i64 {
+    val rx = Receiver { name: "Receiver B", x: 4.5, y: 3.0, offset_db: 1.5 }
+    val wifi = "wifi|02:00:5e:10:00:01|Lab|-40|2412000|4|0\nwifi|02:00:5e:10:00:01|Lab|-44|2412000|4|2500\nwifi|02:00:5e:10:00:02|Lab 5G|-61|5180000|3|2500\n"
+    val sdr = "2026-01-01, 00:00:00, 433900000, 433950000, 5000, 4096, -48, -48, -48, -47, -30, -28, -31, -48, -48, -48\n"
+    val (msg, n) = receiver_batch(&rx, wifi, "", sdr, 10.0, 1000.0, 1008.0)
+    assert(n == 4, "readings " + to_str(n))
+    val (who, obs) = decode_obs_batch(msg, 50.0)
+    assert(who.name == "Receiver B" && who.x == 4.5 && who.y == 3.0 && who.offset_db == 1.5)
+    assert(list_len(obs) == 4)
+    // Read 8 s and 5.5 s before sending: on the tracker's clock, 42 and 44.5.
+    assert(abs(list_get(obs, 0).seen_at - 42.0) < 0.01 && abs(list_get(obs, 1).seen_at - 44.5) < 0.01)
+    assert(list_get(obs, 0).receiver == "Receiver B" && list_get(obs, 2).rssi_dbm == -61.0)
+    val fob = list_get(obs, 3)
+    assert(fob.source == "sdr" && abs(fob.freq_mhz - 433.925) < 0.01, fob.id)
+    return 0
+}

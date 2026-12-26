@@ -1,0 +1,595 @@
+// Run with iris run projects/ui_components/main.iris or pass --headless-snapshot preview.png.
+bring "workbench.iris"
+
+record Gallery {
+    name: str = "layers",
+    light: bool = false,
+    more: bool = false,
+    notice: str = "Select an icon to preview it, then copy its name or SVG path.",
+    until: f64 = 0.0,
+}
+
+def header(t: UiTree, m: &Gallery) -> i64 {
+    val logo = ui_icon(&mut t, "brand", UiIcon.Layers, 38.0, UiTone.Success)
+    val title = ui_label(
+        &mut t,
+        "title",
+        "IRIS   /   Component lab",
+        UiStyle {
+            font_size: 23.0,
+            bold: true,
+            fg: t.theme.fg,
+        },
+    )
+    val theme = ui_action_button(
+        &mut t,
+        "theme",
+        UiButtonSpec {
+            label: if m.light { "Midnight" } else { "Daylight" },
+            action: "theme",
+            variant: UiButtonVariant.Outline,
+            tone: UiTone.Neutral,
+            icon: if m.light { UiIcon.Moon } else { UiIcon.Sun },
+            content: UiButtonContent.Leading,
+        },
+    )
+    return ui_row(
+        &mut t,
+        "top",
+        UiStyle { gap: 12.0 },
+        list(logo, title, ui_spacer(&mut t, 1.0, 0.0, 0.0), theme),
+    )
+}
+
+def examples(t: UiTree, busy: bool) -> i64 {
+    val run = ui_action_button(
+        &mut t,
+        "run",
+        UiButtonSpec {
+            label: "Run preview",
+            action: "run",
+            icon: UiIcon.Play,
+            content: UiButtonContent.Leading,
+            tone: UiTone.Success,
+            size: UiButtonSize.Large,
+            busy: busy,
+        },
+    )
+    val next = ui_action_button(
+        &mut t,
+        "next",
+        UiButtonSpec {
+            label: "Next icon",
+            action: "next",
+            icon: UiIcon.ArrowRight,
+            content: UiButtonContent.Trailing,
+            variant: UiButtonVariant.Soft,
+            tone: UiTone.Accent,
+        },
+    )
+    val reset = ui_action_button(
+        &mut t,
+        "reset",
+        UiButtonSpec {
+            label: "Reset",
+            action: "reset",
+            variant: UiButtonVariant.Outline,
+            content: UiButtonContent.Leading,
+            icon: UiIcon.RotateCcw,
+            tone: UiTone.Neutral,
+        },
+    )
+    val clear = ui_action_button(
+        &mut t,
+        "clear",
+        UiButtonSpec {
+            label: "Clear filter",
+            action: "clear",
+            variant: UiButtonVariant.Ghost,
+            tone: UiTone.Danger,
+        },
+    )
+    val locked = ui_action_button(
+        &mut t,
+        "locked",
+        UiButtonSpec {
+            label: "Locked",
+            action: "locked",
+            icon: UiIcon.Lock,
+            content: UiButtonContent.Leading,
+            size: UiButtonSize.Compact,
+            disabled: true,
+            tooltip: "Example of a disabled button",
+        },
+    )
+    return ui_row(&mut t, "buttons", UiStyle { gap: 12.0 }, list(run, next, reset, clear, locked))
+}
+
+def preview(t: UiTree, m: &Gallery) -> i64 {
+    val sample = ui_icon(&mut t, "sample", ui_icon_from_name(m.name), 72.0, UiTone.Success)
+    val tile = ui_col(
+        &mut t,
+        "tile",
+        UiStyle {
+            align: UiAlign.Center,
+            bg: t.theme.panel_alt,
+            radius: 18.0,
+            padding: 24.0,
+        },
+        list(sample),
+    )
+    val name = ui_label(
+        &mut t,
+        "name",
+        m.name,
+        UiStyle {
+            align: UiAlign.Center,
+            fg: t.theme.fg,
+            font_size: 18.0,
+            bold: true,
+        },
+    )
+    val copy = ui_split_button(
+        &mut t,
+        "copy",
+        UiButtonSpec {
+            label: "Copy name",
+            action: "copy-name",
+            content: UiButtonContent.Leading,
+            icon: UiIcon.Copy,
+            tone: UiTone.Success,
+        },
+        "more",
+    )
+    val children = list(tile, name, copy)
+    if m.more {
+        list_push(
+            children,
+            ui_action_button(
+                &mut t,
+                "path",
+                UiButtonSpec {
+                    label: "Copy SVG path",
+                    action: "path",
+                    variant: UiButtonVariant.Outline,
+                    content: UiButtonContent.Leading,
+                    icon: UiIcon.Code,
+                    tone: UiTone.Accent,
+                },
+            ),
+        )
+    }
+    return ui_col(
+        &mut t,
+        "preview",
+        UiStyle {
+            min_w: 222.0,
+            gap: 18.0,
+            padding: 14.0,
+            justify: UiJustify.Center,
+            align: UiAlign.Stretch,
+            bg: t.theme.surface,
+            radius: 12.0,
+        },
+        children,
+    )
+}
+
+def catalog(t: UiTree, m: &Gallery, query: &str, names: &list<str>) -> i64 {
+    val items: list<i64> = list()
+    val results = if len(query) == 0 { names } else { ui_search_icons(query) }
+    for i in 0..list_len(results) {
+        val name = list_get(results, i)
+        val picked = m.name == name
+        val spec = UiButtonSpec {
+            label: name.clone(),
+            action: name.clone(),
+            icon: ui_icon_from_name(name),
+            content: UiButtonContent.IconOnly,
+            variant: if picked { UiButtonVariant.Solid } else { UiButtonVariant.Ghost },
+            tone: if picked { UiTone.Success } else { UiTone.Neutral },
+        }
+        list_push(items, ui_action_button(&mut t, "icon." + name, spec))
+    }
+    val n = list_len(items)
+    val grid = if n > 0 {
+        ui_grid(&mut t, "grid", 24, 3.0, items)
+    } else {
+        ui_label(
+            &mut t,
+            "empty",
+            "No matching icons. Try a shorter name.",
+            UiStyle { fg: t.theme.fg_muted },
+        )
+    }
+    val count = ui_label(
+        &mut t,
+        "count",
+        f"Vector icons   /   {n}",
+        UiStyle {
+            fg: t.theme.fg,
+            font_size: 17.0,
+            bold: true,
+            align: UiAlign.Center,
+        },
+    )
+    val input = ui_text_input(&mut t, "filter", query, "Filter by name", UiStyle { flex: 1.0 })
+    val find = ui_row(
+        &mut t,
+        "search",
+        UiStyle { gap: 12.0 },
+        list(
+            count,
+            input,
+            ui_tool_button(&mut t, "clear_tool", UiIcon.Close, "Clear filter", "clear"),
+        ),
+    )
+    return ui_col(&mut t, "catalog", UiStyle { flex: 1.0, gap: 16.0 }, list(find, grid))
+}
+
+def view(t: UiTree, m: Gallery, state: UiState, names: list<str>) -> i64 {
+    return gallery_view(&mut t, m, state, names, state.last_text_val)
+}
+
+def gallery_view(t: UiTree, m: Gallery, state: &UiState, names: list<str>, filter: str) -> i64 {
+    val busy = m.until > ui_state_clock(state).now
+    val banner = ui_banner(
+        &mut t,
+        "notice",
+        m.notice,
+        if busy { UiTone.Warning } else { UiTone.Accent },
+        list(),
+    )
+    val controls = ui_card(
+        &mut t,
+        "controls",
+        UiStyle { padding: 20.0, gap: 16.0 },
+        list(
+            ui_heading(&mut t, "controls_title", "Button styles", UiTone.Neutral),
+            examples(&mut t, busy),
+            banner,
+        ),
+    )
+    val icons = ui_row(
+        &mut t,
+        "icons",
+        UiStyle {
+            gap: 24.0,
+            padding: 20.0,
+            bg: t.theme.panel,
+            radius: 12.0,
+            border: t.theme.border,
+            border_width: 1.0,
+            min_h: 428.0,
+        },
+        list(catalog(&mut t, m, filter, names), preview(&mut t, m)),
+    )
+    return ui_col(
+        &mut t,
+        "root",
+        UiStyle { padding: 26.0, gap: 18.0, scrollable: true },
+        list(header(&mut t, m), workbench_tabs(&mut t, "icons"), controls, icons),
+    )
+}
+
+def update(
+    m: Gallery,
+    st: UiState,
+    names: &list<str>,
+    lib: NativeUiLib,
+) -> Gallery effect ffi, alloc {
+    val act = st.dispatched_action.clone()
+    var model = m.clone()
+    val now = ui_state_clock(st).now
+    if m.until > 0.0 && now >= m.until {
+        model.until = 0.0
+        model.notice = "Preview complete. The busy button is ready again."
+    }
+    if len(act) == 0 {
+        return model
+    }
+    if act == "reset" {
+        return Gallery {}
+    }
+    if act == "theme" {
+        model.light = !m.light
+    } else if act == "run" {
+        model.until = now + 1.5
+        model.notice = "Preview running. The button ignores repeat clicks for 1.5 seconds."
+    } else if act == "more" {
+        model.more = !m.more
+    } else if act == "copy-name" || act == "path" {
+        val path = icon_svg_path(ui_icon_from_name(m.name))
+        val content = if act == "path" { path } else { m.name }
+        val rc = ui_native_clipboard_set(lib, content)
+        model.notice = if rc == 0 {
+            "Copied " + act_label(act) + " for " + m.name
+        } else {
+            "Clipboard unavailable"
+        }
+        model.more = false
+    } else if act == "next" {
+        for i in 0..list_len(names) {
+            if list_get(names, i) == m.name {
+                model.name = list_get(names, (i + 1) % list_len(names))
+                break
+            }
+        }
+    } else if ui_lookup_icon(act).found {
+        model.name = act
+    }
+    return model
+}
+
+def act_label(action: &str) -> str {
+    return if action == "path" { "SVG path" } else { "name" }
+}
+
+def test_gallery() -> i64 {
+    val names = ui_icon_names()
+    val lib = NativeUiLib {}
+    val chosen = update(Gallery {}, UiState { dispatched_action: "copy" }, names, lib)
+    assert(chosen.name == "copy")
+    val model = update(chosen, UiState { dispatched_action: "more" }, names, lib)
+    assert(model.more)
+    val filtered = ui_state_set_text(ui_state_new(), "filter", "  COPY ")
+    val t = ui_with_theme(daylight_theme())
+    val root = view(&mut t, model.clone(), filtered.clone(), names.clone())
+    val tree = ui_layout_with_state(ui_set_root(t, root), filtered, 880.0, 520.0)
+    assert(is_some(ui_find_node_key(tree, "icon.copy")))
+    assert(!is_some(ui_find_node_key(tree, "icon.layers")))
+    assert(is_some(ui_find_node_key(tree, "path")))
+    val running = update(model, UiState { dispatched_action: "run" }, names, lib)
+    assert(running.until > 0.0)
+    val done = update(running, ui_state_tick(ui_state_new(), 2.0), names, lib)
+    assert(done.until == 0.0)
+    return 0
+}
+
+def press(tree: UiTree, state: UiState, key: &str) -> UiState {
+    val id = ui_find_node_key(tree, key) ?? -1
+    assert(id >= 0, key)
+    val r = list_get(tree.nodes, id).layout
+    val x = r.x + r.w * 0.5
+    val y = r.y + r.h * 0.5
+    return ui_process_events(
+        tree,
+        ui_clear_events(state),
+        list(
+            HostEvent { kind: UiEventKind.PointerMove, x: x, y: y },
+            HostEvent { kind: UiEventKind.PointerDown, x: x, y: y },
+            HostEvent { kind: UiEventKind.PointerUp, x: x, y: y },
+        ),
+    )
+}
+
+def test_gallery_interactions() -> i64 {
+    val opened = ui_open_native_host(UiHostMode.Headless, "Component test", 1060, 740, "")
+    val host = when opened {
+        ok(lib) => OwnedUiHost { lib: lib },
+        err(msg) => {
+            println(msg)
+            return 1
+        },
+    }
+    val names = ui_icon_names()
+    val owned = OwnedDrawBuffer { buf: draw_buf_new(2048) }
+    val keys = list("icon.copy", "copy.more", "theme", "run", "run", "locked")
+    var model = Gallery {}
+    var state = ui_state_new()
+    for i in 0..24 {
+        val ticked = ui_state_tick(state, to_f64(i) * 0.1)
+        model = update(model, ticked.clone(), names, host.lib)
+        val t = ui_with_theme(if model.light { daylight_theme() } else { midnight_theme() })
+        val root = view(&mut t, model.clone(), ticked.clone(), names.clone())
+        val tree = ui_layout_with_state(ui_set_root(t, root), ticked.clone(), 1060.0, 740.0)
+        val buf = ui_paint(tree, ticked, owned.buf)
+        assert(draw_buf_cmd_count(buf) > 256)
+        assert(ui_native_submit(host.lib, buf) == 0)
+        state = if i < list_len(keys) {
+            press(&mut tree, ticked, list_get(keys, i))
+        } else {
+            ui_clear_events(ticked)
+        }
+        if i == 4 || i == 5 {
+            assert(ui_needs_animation(tree) && state.dispatched_action == "")
+        }
+    }
+    assert(model.name == "copy" && model.more && model.light)
+    assert(model.until == 0.0 && contains(model.notice, "complete"))
+    val copied = update(model.clone(), UiState { dispatched_action: "copy-name" }, names, host.lib)
+    assert(!copied.more && ui_native_clipboard_get(host.lib) == "copy")
+    val path = update(model, UiState { dispatched_action: "path" }, names, host.lib)
+    assert(!path.more && ui_native_clipboard_get(host.lib) == icon_svg_path(UiIcon.Copy))
+    return 0
+}
+
+def snapshot_path(argv: &list<str>) -> str {
+    for i in 1..list_len(argv) {
+        if list_get(argv, i) == "--headless-snapshot" {
+            if i + 1 < list_len(argv) {
+                return list_get(argv, i + 1)
+            }
+            return "components.png"
+        }
+    }
+    return ""
+}
+
+def lab_view(t: UiTree, m: Gallery, w: Workbench, state: UiState, names: list<str>) -> i64 {
+    if w.page == "icons" {
+        return gallery_view(&mut t, m, state, names, w.filter)
+    }
+    return ui_col(
+        &mut t,
+        "lab",
+        UiStyle { padding: 26.0, gap: 18.0 },
+        list(header(&mut t, m), workbench_tabs(&mut t, w.page), workbench_view(&mut t, w)),
+    )
+}
+
+def test_formula_preview() -> i64 effect alloc, fs {
+    val w = workbench_new(list("lab", "--page", "editors"))
+    val t = ui_new()
+    val root = workbench_view(&mut t, &mut w)
+    val tree = ui_layout(ui_set_root(t, root), 1040.0, 600.0)
+    val state = press(&mut tree, ui_state_new(), "formula")
+    assert(state.focused_key == "formula")
+    val ev = HostEvent { kind: UiEventKind.TextInput, text: "z" }
+    val typed = ui_apply_event(&mut tree, state, ev.clone())
+    val next = workbench_event(w, tree, typed, ev)
+    assert(contains(next.formula, "z"))
+    val fresh = ui_new()
+    val updated = workbench_view(&mut fresh, &mut next)
+    val id = ui_find_node_key(fresh, "formula.preview") ?? -1
+    assert(id >= 0 && contains(list_get(fresh.nodes, id).text, "z"))
+    val view = ui_layout(ui_set_root(fresh, updated), 1040.0, 600.0)
+    val selected = press(&mut view, ui_state_new(), "rich")
+    val inserted = HostEvent { kind: UiEventKind.TextInput, text: "@" }
+    val edited = ui_apply_event(&mut view, selected, inserted.clone())
+    val retained = workbench_event(next, view, edited, inserted)
+    assert(contains(ui_revision(retained.rich).text, "@"))
+    return 0
+}
+
+def test_workbench() -> i64 effect alloc, fs {
+    val names = ui_icon_names()
+    var w = workbench_new(list("lab"))
+    var state = ui_state_new()
+    val keys = list(
+        "page.editors",
+        "rich.select-all",
+        "rich.italic",
+        "rich.strikethrough",
+        "rich.superscript",
+        "rich.subscript",
+        "rich.clear-format",
+        "page.data",
+        "samples.sort.1",
+        "samples.last",
+        "files.branch.0",
+        "dock.top",
+        "dock.bottom",
+        "dock.right",
+        "dock.hide",
+        "page.pickers",
+        "date.next",
+        "page.designer",
+        "board.add.Button",
+        "back",
+        "forward",
+        "duplicate",
+        "delete",
+        "preview",
+        "page.icons",
+    )
+    for i in 0..list_len(keys) {
+        val key = list_get(keys, i)
+        val t = ui_with_theme(midnight_theme())
+        w = workbench_fit(w, state, 740.0)
+        val root = lab_view(&mut t, Gallery {}, &mut w, state.clone(), names.clone())
+        val tree = ui_layout_with_state(ui_set_root(t, root), state.clone(), 1060.0, 740.0)
+        if w.dock == UiDock.Top || w.dock == UiDock.Bottom {
+            assert(w.branches.rows < 4 && w.table.rows < 8)
+        }
+        state = press(&mut tree, state, key)
+        assert(state.dispatched_action == key, key)
+        w = workbench_event(w, tree, state, HostEvent { kind: UiEventKind.PointerUp })
+        if key == "rich.italic" { assert(list_get(ui_revision(&mut w.rich).marks, 0) == 3) }
+        if key == "rich.strikethrough" { assert(list_get(ui_revision(&mut w.rich).marks, 0) == 11) }
+        if key == "rich.superscript" { assert(list_get(ui_revision(&mut w.rich).marks, 0) == 27) }
+        if key == "rich.subscript" { assert(list_get(ui_revision(&mut w.rich).marks, 0) == 43) }
+        if key == "rich.clear-format" { assert(list_get(ui_revision(&mut w.rich).marks, 0) == 0) }
+        if key == "back" { assert(list_len(w.design.items) == 5) }
+        if key == "duplicate" { assert(list_len(w.design.items) == 7) }
+        if key == "samples.last" { assert(w.table.first + w.table.rows == 1000000) }
+        state = ui_clear_events(state)
+    }
+    assert(w.page == "icons" && w.dock == UiDock.Hidden && w.table.sort == 1)
+    assert(w.date.year == 2027 && w.date.month == 1)
+    assert(w.preview && list_len(w.design.items) == 6)
+    return 0
+}
+
+def main() -> i64 effect ffi, alloc, env, fs {
+    val argv = args()
+    val snap = snapshot_path(argv)
+    val mode = if len(snap) > 0 { UiHostMode.Headless } else { UiHostMode.Desktop }
+    val opened = ui_open_native_host(mode, "IRIS Component Lab", 1180, 840, "")
+    val host = when opened {
+        ok(lib) => OwnedUiHost { lib: lib },
+        err(msg) => {
+            println(msg)
+            assert(false, msg)
+            return 1
+        },
+    }
+    val lib = host.lib
+    val _min = ui_native_set_size_constraints(lib, 1020, 710, 0, 0)
+    val owned = OwnedDrawBuffer { buf: draw_buf_new(65536) }
+    val names = ui_icon_names()
+    assert(list_len(names) == 192 && ui_lookup_icon("layers").found)
+    var work = workbench_new(argv)
+    var model = Gallery { light: list_len(argv) > 1 && list_get(argv, 1) == "--light" }
+    var state = ui_state_new()
+    while !state.close_requested.clone() {
+        val metrics = ui_native_metrics(lib)
+        if !metrics.is_open {
+            break
+        }
+        val ticked = ui_state_tick(ui_clear_events(state), ui_native_clock_secs(lib))
+        model = update(model, ticked.clone(), names.clone(), lib)
+        val t = ui_with_theme(if model.light { daylight_theme() } else { midnight_theme() })
+        work = workbench_fit(work, ticked, metrics.height)
+        val root = lab_view(&mut t, model.clone(), &mut work, ticked.clone(), names.clone())
+        val tree = ui_layout_with_state(
+            ui_set_root(t, root),
+            ticked.clone(),
+            metrics.width,
+            metrics.height,
+        )
+        val painted = ui_paint(tree, ticked, owned.buf)
+        assert(ui_native_submit(lib, painted) == 0)
+        if len(snap) > 0 {
+            assert(ui_native_save_png(lib, snap) == 0)
+            break
+        }
+        val animating = ui_needs_animation(tree) || ui_state_has_active_transitions(ticked)
+        var events = ui_native_poll(lib, if animating { 16 } else { 33 })
+        while !animating && list_len(events) == 0 && ui_native_metrics(lib).is_open {
+            events = ui_native_poll(lib, 33)
+        }
+        state = ticked
+        for i in 0..list_len(events) {
+            val ev = list_get(events, i)
+            state = ui_clear_events(state)
+            val ctrl = ev.kind == UiEventKind.KeyDown && ev.modifiers % 4 >= 2
+            if ctrl && ev.key_code == 118 {
+                state = ui_state_set_clipboard(state, ui_native_clipboard_get(lib))
+            }
+            val old_clip = state.interaction.clipboard.clone()
+            if work.page != "data" || ev.kind != UiEventKind.Wheel {
+                state = ui_apply_event(&mut tree, state, ev)
+            }
+            if ctrl
+                && (ev.key_code == 99 || ev.key_code == 120)
+                && state.interaction.clipboard != old_clip {
+                val _copied = ui_native_clipboard_set(lib, state.interaction.clipboard)
+            }
+            val act = state.dispatched_action.clone()
+            if work.page == "icons" || act == "theme" {
+                model = update(model, state.clone(), names, lib)
+            }
+            work = workbench_event(work, tree, state, ev)
+            if act == "clear" || act == "reset" {
+                work.filter = ""
+                state = ui_state_set_text(state, "filter", "")
+            }
+            if act == "back" || act == "forward" || act == "load-design" || act == "delete" {
+                state = ui_state_set_text(state, "", "")
+            }
+        }
+        val _cur = ui_native_set_cursor(lib, ui_state_cursor(state.clone()))
+    }
+    return 0
+}

@@ -1,0 +1,934 @@
+// view.iris -- the window: the picture with a box on each round thing, the
+// close-up, the list, the figures with their graphs, and the controls. The
+// buttons and sliders are widgets of std.ui; the rest is drawn over empty panels
+// after them.
+//
+// Colour means one thing: white is in sight, amber is out of sight and only
+// expected, and red is the one that is selected.
+
+bring std.ui
+bring "app.iris"
+
+pub const STAGE: str = "stage"
+pub const CLOSE_UP: str = "close_up"
+pub const LIST: str = "list"
+pub const FIGURES: str = "figures"
+const SIDE_W: f64 = 344.0
+const ROW_H: f64 = 34.0
+const FIGURES_H: f64 = 122.0
+
+// The kinds of UiPathVerb.
+const MOVE: i64 = 1
+const LINE: i64 = 2
+const CLOSE: i64 = 5
+
+const WHITE: UiColor = UiColor { r: 255, g: 255, b: 255, a: 255 }
+const GREY: UiColor = UiColor { r: 150, g: 150, b: 158, a: 255 }
+const RULE: UiColor = UiColor { r: 58, g: 58, b: 64, a: 255 }
+const RED: UiColor = UiColor { r: 255, g: 59, b: 48, a: 255 }
+const AMBER: UiColor = UiColor { r: 255, g: 176, b: 32, a: 255 }
+const TEAL: UiColor = UiColor { r: 25, g: 179, b: 166, a: 255 }
+const OCHRE: UiColor = UiColor { r: 201, g: 133, b: 0, a: 255 }
+
+/// Black, white and thin lines.
+pub def page_theme() -> UiTheme {
+    val base = high_contrast_theme()
+    return UiTheme {
+        bg: rgb(0, 0, 0),
+        surface: rgb(0, 0, 0),
+        panel: rgb(12, 12, 14),
+        panel_alt: rgb(24, 24, 28),
+        fg: rgb(255, 255, 255),
+        fg_muted: GREY,
+        border: RULE,
+        primary: rgb(255, 255, 255),
+        azure: rgb(77, 163, 255),
+        teal: TEAL,
+        cyan: TEAL,
+        amber: AMBER,
+        coral: RED,
+        emerald: rgb(46, 200, 120),
+        radius: 3.0,
+        radius_sm: 2.0,
+        radius_lg: 4.0,
+        shadow: rgba(0, 0, 0, 0),
+        focus_ring: rgba(255, 255, 255, 170),
+        is_dark: base.is_dark,
+    }
+}
+
+def faded(c: UiColor, by: f64) -> UiColor {
+    return with_alpha(c, (to_f64(c.a) * motion_clamp01(by)) to i64)
+}
+
+def filled(c: UiColor) -> UiStyle {
+    return UiStyle { bg: c, radius: 0.0 }
+}
+
+def color_of(t: Tint) -> UiColor {
+    return rgb((t.r * 255.0) to i64, (t.g * 255.0) to i64, (t.b * 255.0) to i64)
+}
+
+// ----- the widgets -----
+
+/// Which of the three sources is shown.
+pub def source_tab(a: &App) -> i64 {
+    return when a.source {
+        Source.Show => 0,
+        Source.Balls => 1,
+        _ => 2,
+    }
+}
+
+pub def view(t: UiTree, a: &App) -> i64 {
+    val title = ui_label(
+        &mut t,
+        "title",
+        "round tracker",
+        UiStyle { fg: WHITE, font_size: 24.0, bold: true },
+    )
+    val gap = ui_spacer(&mut t, 1.0, 0.0, 0.0)
+    val source = ui_segmented(
+        &mut t,
+        "source",
+        list("Demonstration", "Four balls", "Camera"),
+        source_tab(a),
+        UiTone.Primary,
+        "source",
+    )
+    val pause = ui_button_tone(
+        &mut t,
+        "pause",
+        if a.paused { "Continue" } else { "Pause" },
+        "pause",
+        UiTone.Neutral,
+    )
+    val head = ui_row(
+        &mut t,
+        "head",
+        UiStyle { gap: 12.0, align: UiAlign.Stretch },
+        list(title, gap, source, pause),
+    )
+
+    val stage = ui_col(&mut t, STAGE, UiStyle { flex: 1.0 }, list())
+    val figures = ui_col(&mut t, FIGURES, UiStyle { min_h: FIGURES_H }, list())
+    val left = ui_col(
+        &mut t,
+        "left",
+        UiStyle { flex: 1.0, gap: 14.0, align: UiAlign.Stretch },
+        list(stage, figures),
+    )
+
+    val close_up = ui_col(&mut t, CLOSE_UP, UiStyle { min_h: SIDE_W * 0.5625 }, list())
+    val reason = ui_label(
+        &mut t,
+        "reason",
+        a.pilot.reason,
+        UiStyle { fg: WHITE, font_size: 14.0, ellipsis: true },
+    )
+    val rows = ui_col(&mut t, LIST, UiStyle { min_h: ROW_H * to_f64(LIST_ROWS) }, list())
+    val auto = ui_toggle(
+        &mut t,
+        "auto",
+        "Choose what to follow by itself",
+        a.pilot.by_itself,
+        UiTone.Success,
+    )
+    val trails = ui_toggle(
+        &mut t,
+        "trails",
+        "Show where things came from",
+        a.s.trails,
+        UiTone.Success,
+    )
+    val f = a.s.finder
+    val low = ui_slider_range(
+        &mut t,
+        "min_r",
+        "Smallest radius",
+        f.min_r,
+        UiSize { w: 3.0, h: 20.0 },
+    )
+    val high = ui_slider_range(
+        &mut t,
+        "max_r",
+        "Largest radius",
+        f.max_r,
+        UiSize { w: 6.0, h: 40.0 },
+    )
+    val sense = ui_slider_range(
+        &mut t,
+        "sensitivity",
+        "Sensitivity",
+        f.sensitivity,
+        UiSize { w: 0.3, h: 3.0 },
+    )
+    val kids = list(close_up, reason, rows, auto, trails)
+    if camera_of(a) > 0 {
+        list_push(
+            kids,
+            ui_toggle(&mut t, "mirror", "Mirror the camera", a.s.mirror, UiTone.Success),
+        );
+    }
+    list_push(kids, low);
+    list_push(kids, high);
+    list_push(kids, sense);
+    val side = ui_col(
+        &mut t,
+        "side",
+        UiStyle {
+            min_w: SIDE_W,
+            max_w: SIDE_W,
+            gap: 7.0,
+            align: UiAlign.Stretch,
+            scrollable: true,
+        },
+        kids,
+    )
+
+    val body = ui_row(
+        &mut t,
+        "body",
+        UiStyle { flex: 1.0, gap: 22.0, align: UiAlign.Stretch },
+        list(left, side),
+    )
+    val all = list(head)
+    if len(a.notice) > 0 {
+        list_push(all, ui_banner(&mut t, "notice", a.notice, UiTone.Warning, &list()));
+    }
+    list_push(all, body);
+    return ui_col(
+        &mut t,
+        "root",
+        UiStyle { padding: 22.0, gap: 14.0, flex: 1.0, align: UiAlign.Stretch },
+        all,
+    )
+}
+
+/// Where a widget is in the window.
+pub def place_of(tree: &UiTree, key: &str) -> UiRect {
+    return when ui_find_node_key(tree, key) {
+        some(id) => tree.nodes[id].layout,
+        none => UiRect {},
+    }
+}
+
+// ----- from the picture to the window -----
+
+/// Shows the point (x, y) of the picture in the middle of `r`, enlarged.
+pub copy record Lens {
+    r: UiRect = UiRect {},
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    scale: f64 = 1.0,
+}
+
+pub def stage_lens(r: UiRect) -> Lens {
+    val across = r.w / to_f64(GRID_W)
+    val down = r.h / to_f64(GRID_H)
+    val scale = if across < down { across } else { down }
+    val w = to_f64(GRID_W) * scale
+    val h = to_f64(GRID_H) * scale
+    // Left and at the top of its panel, in line with the title.
+    return Lens {
+        r: UiRect { x: r.x, y: r.y, w: w, h: h },
+        x: to_f64(GRID_W) * 0.5 - 0.5,
+        y: to_f64(GRID_H) * 0.5 - 0.5,
+        scale: scale,
+    }
+}
+
+def close_lens(r: UiRect, k: Look) -> Lens {
+    return Lens { r: r, x: k.x - 0.5, y: k.y - 0.5, scale: r.w / to_f64(GRID_W) * k.zoom }
+}
+
+def sx(l: Lens, x: f64) -> f64 {
+    return l.r.x + l.r.w * 0.5 + (x - l.x) * l.scale
+}
+
+def sy(l: Lens, y: f64) -> f64 {
+    return l.r.y + l.r.h * 0.5 + (y - l.y) * l.scale
+}
+
+/// The point of the picture under a point of the window.
+pub def picture_point(l: Lens, x: f64, y: f64) -> (f64, f64) {
+    return ((x - l.r.x - l.r.w * 0.5) / l.scale + l.x, (y - l.r.y - l.r.h * 0.5) / l.scale + l.y)
+}
+
+def text(
+    b: DrawBuffer,
+    x: f64,
+    y: f64,
+    w: f64,
+    s: &str,
+    c: UiColor,
+    size: f64,
+    bold: bool,
+) -> DrawBuffer effect ffi, alloc {
+    return draw_cmd_text(
+        b,
+        UiRect { x: x, y: y, w: w, h: size * 1.4 },
+        s,
+        UiStyle { fg: c, font_size: size, bold: bold, ellipsis: true },
+    )
+}
+
+def frame(b: DrawBuffer, r: UiRect, c: UiColor) -> DrawBuffer effect ffi, alloc {
+    return draw_cmd_round_rect(b, r, 0.0, UiStyle { border: c, border_width: 1.0 })
+}
+
+def ring(
+    b: DrawBuffer,
+    x: f64,
+    y: f64,
+    r: f64,
+    c: UiColor,
+    width: f64,
+) -> DrawBuffer effect ffi, alloc {
+    return draw_cmd_circle(b, x, y, r, UiStyle { border: c, border_width: width })
+}
+
+// ----- the scene -----
+
+def draw_thing(b0: DrawBuffer, l: Lens, t: Thing) -> DrawBuffer effect ffi, alloc {
+    val x = sx(l, t.x)
+    val y = sy(l, t.y)
+    val r = t.size * l.scale
+    val c = color_of(t.tint)
+    return when t.shape {
+        Shape.Ball => {
+            var b = draw_cmd_circle(b0, x, y, r, UiStyle { bg: c })
+            // A little shade below and light above.
+            b = draw_cmd_radial_gradient(
+                b,
+                UiRect { x: x - r, y: y - r, w: r * 2.0, h: r * 2.0 },
+                UiRadii { tl: r, tr: r, br: r, bl: r },
+                x - r * 0.3,
+                y - r * 0.4,
+                r * 1.5,
+                0,
+                &list(
+                    UiGradientStop { offset: 0.0, color: rgba(255, 255, 255, 80) },
+                    UiGradientStop { offset: 0.5, color: rgba(255, 255, 255, 0) },
+                    UiGradientStop { offset: 1.0, color: rgba(0, 0, 0, 120) },
+                ),
+            )
+            b
+        },
+        Shape.Block => draw_cmd_round_rect(
+            b0,
+            UiRect { x: x - r, y: y - r, w: r * 2.0, h: r * 2.0 },
+            0.0,
+            filled(c),
+        ),
+        Shape.Wedge => {
+            val w = r * 1.1
+            draw_cmd_path(
+                b0,
+                ui_transform_translate(0.0, 0.0),
+                &list(
+                    UiPathVerb { kind: MOVE, x1: x, y1: y - r },
+                    UiPathVerb { kind: LINE, x1: x + w, y1: y + r },
+                    UiPathVerb { kind: LINE, x1: x - w, y1: y + r },
+                    UiPathVerb { kind: CLOSE },
+                ),
+                c,
+                rgba(0, 0, 0, 0),
+                0.0,
+                0,
+            )
+        },
+    }
+}
+
+// What the camera sees or the simulated room, through a lens.
+def draw_scene(
+    b0: DrawBuffer,
+    l: Lens,
+    a: &App,
+    shape: (i64, i64),
+) -> DrawBuffer effect ffi, alloc {
+    var b = draw_cmd_push_clip(b0, l.r)
+    b = when a.source {
+        Source.Show | Source.Balls => {
+            var d = draw_cmd_round_rect(b, l.r, 0.0, filled(color_of(a.room.dark)))
+            for t in a.room.things {
+                d = draw_thing(d, l, t)
+            }
+            draw_cmd_round_rect(
+                d,
+                UiRect {
+                    x: sx(l, a.room.pillar_x - a.room.pillar_w * 0.5),
+                    y: l.r.y,
+                    w: a.room.pillar_w * l.scale,
+                    h: l.r.h,
+                },
+                0.0,
+                filled(rgb(43, 43, 54)),
+            )
+        },
+        Source.Starting(_, _) => draw_cmd_round_rect(b, l.r, 0.0, filled(rgb(0, 0, 0))),
+        Source.Live(id) => {
+            val (w, h) = shape
+            val r = UiRect {
+                x: sx(l, to_f64((GRID_W - w) / 2) - 0.5),
+                y: sy(l, to_f64((GRID_H - h) / 2) - 0.5),
+                w: to_f64(w) * l.scale,
+                h: to_f64(h) * l.scale,
+            }
+            draw_cmd_camera_frame(b, r, id, a.s.mirror, 0)
+        },
+    }
+    return draw_cmd_pop_clip(b)
+}
+
+// ----- the boxes -----
+
+// The way that a thing came: a line that gets stronger towards now.
+def draw_path(
+    b0: DrawBuffer,
+    l: Lens,
+    path: &list<f64>,
+    c: UiColor,
+    width: f64,
+) -> DrawBuffer effect ffi, alloc {
+    var b = b0
+    val n = len(path) / 2
+    for i in 1..n {
+        val seg = UiRect {
+            x: sx(l, path[i * 2 - 2]),
+            y: sy(l, path[i * 2 - 1]),
+            w: sx(l, path[i * 2]),
+            h: sy(l, path[i * 2 + 1]),
+        }
+        // Where it was out of sight the way is only guessed.
+        val x = path[i * 2] - path[i * 2 - 2]
+        val y = path[i * 2 + 1] - path[i * 2 - 1]
+        val guessed = x * x + y * y > 64.0
+        val part = 0.12 + 0.88 * to_f64(i) / to_f64(n)
+        b = draw_cmd_line(b, seg, faded(c, part), if guessed { 1.0 } else { width }, guessed)
+    }
+    return b
+}
+
+// A box of four corners, or of dashes for a thing that is only expected.
+def draw_box(
+    b0: DrawBuffer,
+    r: UiRect,
+    c: UiColor,
+    width: f64,
+    dashed: bool,
+) -> DrawBuffer effect ffi, alloc {
+    var b = b0
+    val x2 = r.x + r.w
+    val y2 = r.y + r.h
+    if dashed {
+        for seg in list(
+            UiRect { x: r.x, y: r.y, w: x2, h: r.y },
+            UiRect { x: x2, y: r.y, w: x2, h: y2 },
+            UiRect { x: x2, y: y2, w: r.x, h: y2 },
+            UiRect { x: r.x, y: y2, w: r.x, h: r.y },
+        ) {
+            b = draw_cmd_line(b, seg, c, width, true)
+        }
+        return b
+    }
+    val arm = min(r.w * 0.28, 16.0)
+    for corner in list(
+        (r.x, r.y, 1.0, 1.0),
+        (x2, r.y, -1.0, 1.0),
+        (x2, y2, -1.0, -1.0),
+        (r.x, y2, 1.0, -1.0),
+    ) {
+        val (x, y, dx, dy) = corner
+        b = draw_cmd_line(b, UiRect { x: x, y: y, w: x + dx * arm, h: y }, c, width, false)
+        b = draw_cmd_line(b, UiRect { x: x, y: y, w: x, h: y + dy * arm }, c, width, false)
+    }
+    return b
+}
+
+def draw_track(
+    b0: DrawBuffer,
+    l: Lens,
+    t: &Track,
+    a: &App,
+    chosen: bool,
+) -> DrawBuffer effect ffi, alloc {
+    var b = b0
+    val hidden = is_hidden(t)
+    // The selected one shows where it came from, also when the others do not.
+    if chosen {
+        b = draw_path(b, l, &t.path, RED, 3.0)
+    } else if a.s.trails {
+        b = draw_path(b, l, &t.path, rgba(255, 255, 255, 90), 1.0)
+    }
+    val x = sx(l, track_x(t))
+    val y = sy(l, track_y(t))
+    // A new box closes in on its ball.
+    val come = motion_ease(motion_clamp01((a.now - t.born) / 0.35), UiEase.OutCubic)
+    val r = t.r * l.scale * (1.0 + 0.8 * (1.0 - come)) + 5.0
+    val c = faded(
+        if chosen {
+            RED
+        } else if hidden {
+            AMBER
+        } else {
+            WHITE
+        },
+        come,
+    )
+    b = draw_box(
+        b,
+        UiRect { x: x - r, y: y - r, w: r * 2.0, h: r * 2.0 },
+        c,
+        if chosen { 2.5 } else { 1.5 },
+        hidden,
+    )
+    if !hidden {
+        // Where it will be in 0.4 seconds.
+        val (px, py) = track_ahead(t, 0.4)
+        val gx = sx(l, px)
+        val gy = sy(l, py)
+        if (gx - x) * (gx - x) + (gy - y) * (gy - y) > 64.0 {
+            b = draw_cmd_line(
+                b,
+                UiRect { x: x, y: y, w: gx, h: gy },
+                faded(WHITE, come * 0.45),
+                1.0,
+                true,
+            )
+            b = ring(b, gx, gy, 4.0, faded(WHITE, come * 0.8), 1.5)
+        }
+    }
+    // The name and how sure it is, on a dark plate so that it can be read on any
+    // picture. Under the box where there is no room above it.
+    val name = label(t.id)
+    val note = if hidden { "expected" } else { to_str((t.score * 100.0 + 0.5) to i64) + "%" }
+    val w = 124.0
+    val left = min(max(x - r, l.r.x + 2.0), l.r.x + l.r.w - w - 2.0)
+    val top = if y - r - 23.0 > l.r.y { y - r - 23.0 } else { y + r + 4.0 }
+    b = draw_cmd_round_rect(
+        b,
+        UiRect { x: left, y: top, w: if hidden { w + 14.0 } else { w - 14.0 }, h: 19.0 },
+        2.0,
+        UiStyle { bg: rgba(0, 0, 0, (170.0 * come) to i64), radius: 2.0 },
+    )
+    b = text(b, left + 6.0, top + 1.0, 74.0, name, faded(WHITE, come), 12.5, true)
+    return text(b, left + 76.0, top + 1.0, 62.0, note, faded(rgb(190, 190, 198), come), 12.5, false)
+}
+
+def draw_loader(b0: DrawBuffer, r: UiRect, clock: f64, note: &str) -> DrawBuffer effect ffi, alloc {
+    var b = b0
+    val x = r.x + r.w * 0.5
+    val y = r.y + r.h * 0.5
+    for i in 0..3 {
+        val beat = 0.5 + 0.5 * sin(clock * 5.0 - to_f64(i) * 0.9)
+        b = draw_cmd_circle(
+            b,
+            x + to_f64(i - 1) * 22.0,
+            y - 6.0 * beat,
+            4.0 + 1.5 * beat,
+            UiStyle { bg: faded(WHITE, 0.25 + 0.75 * beat) },
+        )
+    }
+    val w = 260.0
+    return draw_cmd_text(
+        b,
+        UiRect { x: x - w * 0.5, y: y + 26.0, w: w, h: 22.0 },
+        note,
+        UiStyle { fg: GREY, font_size: 14.0, align: UiAlign.Center },
+    )
+}
+
+// A grey bar with a light that passes over it, for text that is not there yet.
+def draw_bone(b0: DrawBuffer, r: UiRect, clock: f64, shown: f64) -> DrawBuffer effect ffi, alloc {
+    var b = draw_cmd_round_rect(
+        b0,
+        r,
+        3.0,
+        UiStyle { bg: faded(rgb(30, 30, 35), shown), radius: 3.0 },
+    )
+    val turn = clock * 0.75
+    val x = r.x - 120.0 + (turn - floor(turn)) * (r.w + 240.0)
+    b = draw_cmd_push_clip(b, r)
+    b = draw_cmd_linear_gradient(
+        b,
+        UiRect { x: x, y: r.y, w: 120.0, h: r.h },
+        UiRadii {},
+        x,
+        r.y,
+        x + 120.0,
+        r.y,
+        0,
+        &list(
+            UiGradientStop { offset: 0.0, color: rgba(255, 255, 255, 0) },
+            UiGradientStop { offset: 0.5, color: faded(rgba(255, 255, 255, 34), shown) },
+            UiGradientStop { offset: 1.0, color: rgba(255, 255, 255, 0) },
+        ),
+    )
+    return draw_cmd_pop_clip(b)
+}
+
+/// The thing in the line of the list at a height of the window, or 0.
+pub def row_at(a: &App, place: UiRect, x: f64, y: f64) -> i64 {
+    if !rect_contains(place, x, y) {
+        return 0
+    }
+    for row in a.rows {
+        val top = place.y + row.at * ROW_H
+        if row.there && y >= top && y < top + ROW_H {
+            return row.id
+        }
+    }
+    return 0
+}
+
+def draw_list(b0: DrawBuffer, place: UiRect, a: &App) -> DrawBuffer effect ffi, alloc {
+    // In a low window there is a scrollbar at the right.
+    val r = UiRect { x: place.x, y: place.y, w: place.w - 10.0, h: place.h }
+    var b = draw_cmd_push_clip(b0, r)
+    if a.empty > 0.02 {
+        for i in 0..3 {
+            val y = r.y + to_f64(i) * ROW_H
+            b = draw_bone(b, UiRect { x: r.x, y: y + 9.0, w: 16.0, h: 16.0 }, a.clock, a.empty)
+            b = draw_bone(
+                b,
+                UiRect { x: r.x + 30.0, y: y + 11.0, w: 120.0 - to_f64(i) * 22.0, h: 12.0 },
+                a.clock,
+                a.empty,
+            )
+            b = draw_bone(
+                b,
+                UiRect { x: r.x + r.w - 70.0, y: y + 11.0, w: 70.0, h: 12.0 },
+                a.clock,
+                a.empty,
+            )
+        }
+    }
+    for row in a.rows {
+        val y = r.y + row.at * ROW_H
+        if row.shown > 0.02 && y < r.y + r.h {
+            val chosen = row.id == followed(&a.pilot)
+            // It comes in from the right.
+            val x = r.x + 18.0 * (1.0 - row.shown)
+            if chosen {
+                b = draw_cmd_round_rect(
+                    b,
+                    UiRect { x: r.x, y: y + 6.0, w: 3.0, h: ROW_H - 13.0 },
+                    0.0,
+                    filled(faded(RED, row.shown)),
+                )
+            }
+            b = draw_cmd_circle(
+                b,
+                x + 18.0,
+                y + ROW_H * 0.5,
+                7.0,
+                UiStyle { bg: faded(color_of(row.tint), row.shown) },
+            )
+            b = text(
+                b,
+                x + 36.0,
+                y + 8.0,
+                100.0,
+                label(row.id),
+                faded(if chosen { WHITE } else { rgb(205, 205, 212) }, row.shown),
+                14.0,
+                chosen,
+            )
+            b = text(
+                b,
+                x + 142.0,
+                y + 8.0,
+                100.0,
+                row.text,
+                faded(if row.hidden { AMBER } else { GREY }, row.shown),
+                13.0,
+                false,
+            )
+            b = draw_cmd_text(
+                b,
+                UiRect { x: x + r.w - 60.0, y: y + 8.0, w: 60.0, h: 20.0 },
+                if row.hidden { "-" } else { to_str((row.score * 100.0 + 0.5) to i64) + "%" },
+                UiStyle { fg: faded(GREY, row.shown), font_size: 13.0, align: UiAlign.End },
+            )
+            b = draw_cmd_line(
+                b,
+                UiRect { x: r.x, y: y + ROW_H - 1.0, w: r.x + r.w, h: y + ROW_H - 1.0 },
+                faded(rgb(40, 40, 46), row.shown),
+                1.0,
+                false,
+            )
+        }
+    }
+    return draw_cmd_pop_clip(b)
+}
+
+def draw_figure(
+    b0: DrawBuffer,
+    x: f64,
+    y: f64,
+    value: &str,
+    name: &str,
+) -> DrawBuffer effect ffi, alloc {
+    val b = text(b0, x, y, 130.0, value, WHITE, 34.0, true)
+    return text(b, x, y + 48.0, 130.0, name, GREY, 13.0, false)
+}
+
+def small_figure(
+    b0: DrawBuffer,
+    x: f64,
+    y: f64,
+    value: &str,
+    name: &str,
+) -> DrawBuffer effect ffi, alloc {
+    val b = text(b0, x, y, 120.0, value, WHITE, 15.0, true)
+    return text(b, x, y + 20.0, 130.0, name, GREY, 12.0, false)
+}
+
+// One quantity over the last 30 seconds, from the right. The end of its line has
+// a dot, and its value stands in the title.
+def draw_graph(
+    b0: DrawBuffer,
+    r: UiRect,
+    values: &list<f64>,
+    top: f64,
+    slide: f64,
+    c: UiColor,
+    title: &str,
+    value: &str,
+) -> DrawBuffer effect ffi, alloc {
+    var b = text(b0, r.x, r.y, r.w - 60.0, title, GREY, 12.0, false)
+    b = draw_cmd_text(
+        b,
+        UiRect { x: r.x + r.w - 110.0, y: r.y, w: 80.0, h: 16.0 },
+        value,
+        UiStyle { fg: WHITE, font_size: 12.0, bold: true, align: UiAlign.End },
+    )
+    val low = r.y + r.h
+    val high = r.y + 24.0
+    val right = r.x + r.w - 30.0
+    for k in 0..2 {
+        val y = if k == 0 { low } else { high }
+        b = draw_cmd_line(b, UiRect { x: r.x, y: y, w: right, h: y }, rgb(44, 44, 50), 1.0, false)
+        b = text(
+            b,
+            right + 6.0,
+            y - 8.0,
+            26.0,
+            if k == 0 { "0" } else { rounded(top, 0) },
+            GREY,
+            11.0,
+            false,
+        )
+    }
+    val n = len(values)
+    if n > 1 {
+        val xs: list<f64> = list()
+        val ys: list<f64> = list()
+        val step = (right - r.x) / to_f64(HISTORY - 1)
+        for i in 0..n {
+            // Between two points the line moves on, so that it flows.
+            list_push(xs, right - (to_f64(n - 1 - i) + slide) * step);
+            list_push(ys, low - min(values[i] / top, 1.0) * (low - high));
+        }
+        b = draw_cmd_push_clip(
+            b,
+            UiRect { x: r.x, y: high - 4.0, w: right - r.x + 6.0, h: low - high + 8.0 },
+        )
+        b = draw_cmd_polyline(b, &xs, &ys, c, rgba(0, 0, 0, 0))
+        b = draw_cmd_circle(
+            b,
+            xs[n - 1],
+            ys[n - 1],
+            4.0,
+            UiStyle { bg: c, border: rgb(0, 0, 0), border_width: 1.5 },
+        )
+        b = draw_cmd_pop_clip(b)
+    }
+    return b
+}
+
+// A round number above all values, for the top of a graph.
+def round_top(values: &list<f64>, least: f64) -> f64 {
+    var most = least
+    for v in values {
+        most = max(most, v)
+    }
+    for t in list(1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0) {
+        if most <= t && t >= least {
+            return t
+        }
+    }
+    return 1000.0
+}
+
+def draw_figures(b0: DrawBuffer, r: UiRect, a: &App) -> DrawBuffer effect ffi, alloc {
+    var b = draw_figure(b0, r.x, r.y, to_str(active(&a.tracker)), "active tracks")
+    b = draw_figure(b, r.x + 118.0, r.y, to_str(a.tracker.completed), "completed")
+    b = draw_figure(b, r.x + 226.0, r.y, to_str(things_seen(&a.tracker)), "different things")
+    val dash = "-"
+    val ms = latency(a.timing)
+    b = small_figure(
+        b,
+        r.x,
+        r.y + 84.0,
+        if a.rate > 0.0 { rounded(a.rate, 0) } else { dash },
+        "pictures a second",
+    )
+    b = small_figure(
+        b,
+        r.x + 118.0,
+        r.y + 84.0,
+        if a.usage.mb > 0.0 { rounded(a.usage.cpu, 1) + "%" } else { dash },
+        "of the processor",
+    )
+    b = small_figure(
+        b,
+        r.x + 226.0,
+        r.y + 84.0,
+        if a.usage.mb > 0.0 { rounded(a.usage.mb, 0) + " MB" } else { dash },
+        "memory",
+    )
+    val x0 = r.x + 362.0
+    val w = (r.w - 362.0 - 24.0) * 0.5
+    if w > 90.0 {
+        val tracks: list<f64> = list()
+        val times: list<f64> = list()
+        for s in a.history {
+            list_push(tracks, s.active);
+            list_push(times, s.latency);
+        }
+        val slide = min(max((a.clock - a.sampled) * 10.0, 0.0), 1.0)
+        b = draw_graph(
+            b,
+            UiRect { x: x0, y: r.y + 4.0, w: w, h: 110.0 },
+            &tracks,
+            round_top(&tracks, 5.0),
+            slide,
+            TEAL,
+            "Active tracks, 30 s",
+            to_str(active(&a.tracker)),
+        )
+        b = draw_graph(
+            b,
+            UiRect { x: x0 + w + 24.0, y: r.y + 4.0, w: w, h: 110.0 },
+            &times,
+            round_top(&times, 5.0),
+            slide,
+            OCHRE,
+            if camera_of(a) > 0 { "Camera to place, 30 s" } else { "Picture to place, 30 s" },
+            if ms > 0.0 { rounded(ms, 1) + " ms" } else { dash },
+        )
+    }
+    return b
+}
+
+/// Draws the whole window. `shape` is the part of the picture that the camera fills.
+pub def draw_page(
+    tree: &UiTree,
+    state: &UiState,
+    buf: DrawBuffer,
+    a: &App,
+    shape: (i64, i64),
+) -> DrawBuffer effect ffi, alloc {
+    var b = ui_paint(tree, state, buf)
+    val stage = stage_lens(place_of(tree, STAGE))
+    b = draw_scene(b, stage, a, shape)
+    b = draw_cmd_push_clip(b, stage.r)
+    // The selected one last, over the others.
+    val chosen = followed(&a.pilot)
+    for last in list(false, true) {
+        for t in a.tracker.tracks {
+            if t.id > 0 && (t.id == chosen) == last {
+                b = draw_track(b, stage, t, a, last)
+            }
+        }
+    }
+    // The part that the close-up shows.
+    val k = a.pilot.look
+    val w = to_f64(GRID_W) / k.zoom * stage.scale
+    val h = to_f64(GRID_H) / k.zoom * stage.scale
+    b = frame(
+        b,
+        UiRect { x: sx(stage, k.x - 0.5) - w * 0.5, y: sy(stage, k.y - 0.5) - h * 0.5, w: w, h: h },
+        rgba(255, 255, 255, 34),
+    )
+    if a.veil > 0.01 {
+        b = draw_cmd_round_rect(b, stage.r, 0.0, filled(faded(rgb(0, 0, 0), a.veil)))
+    }
+    b = draw_cmd_pop_clip(b)
+    b = frame(b, stage.r, RULE)
+    if is_starting(a) {
+        b = draw_loader(b, stage.r, a.clock, "Starting the camera")
+    }
+
+    val close = close_lens(place_of(tree, CLOSE_UP), k)
+    b = draw_scene(b, close, a, shape)
+    if a.veil > 0.01 {
+        b = draw_cmd_round_rect(b, close.r, 0.0, filled(faded(rgb(0, 0, 0), a.veil)))
+    }
+    b = frame(b, close.r, if chosen > 0 { RED } else { RULE })
+    b = draw_list(b, place_of(tree, LIST), a)
+    // Right below the picture, also in a tall window.
+    val f = place_of(tree, FIGURES)
+    b = draw_figures(b, UiRect { x: f.x, y: stage.r.y + stage.r.h + 16.0, w: stage.r.w, h: f.h }, a)
+    return draw_buf_finish(b)
+}
+
+// ----- tests -----
+
+def laid_out(a: &App, w: f64, h: f64) -> UiTree effect alloc {
+    val t = ui_with_theme(page_theme())
+    val root = view(&mut t, a)
+    return ui_layout_with_state(ui_set_root(t, root), ui_state_new(), w, h)
+}
+
+def test_everything_fits_in_the_window() -> i64 effect alloc {
+    val a = app_new(1)
+    for size in list((1280.0, 820.0), (1040.0, 720.0), (1900.0, 1000.0)) {
+        val (w, h) = size
+        val tree = laid_out(&a, w, h)
+        for key in list(
+            STAGE,
+            CLOSE_UP,
+            LIST,
+            FIGURES,
+            "source",
+            "pause",
+            "auto",
+            "trails",
+            "min_r",
+            "max_r",
+            "sensitivity",
+            "reason",
+        ) {
+            val r = place_of(&tree, key)
+            assert(
+                r.w > 40.0 && r.h > 10.0 && r.x >= 0.0 && r.x + r.w <= w + 0.5,
+                key + " " + to_str(r.x) + " " + to_str(r.w),
+            )
+        }
+        val stage = stage_lens(place_of(&tree, STAGE))
+        assert(
+            stage.r.w > 560.0 && abs(stage.r.w / stage.r.h - 192.0 / 108.0) < 0.001,
+            to_str(stage.r.w),
+        )
+        assert(
+            place_of(&tree, FIGURES).y + FIGURES_H <= h
+                && stage.r.y + stage.r.h <= place_of(&tree, FIGURES).y,
+            "the figures are below the picture",
+        )
+    }
+    return 0
+}
+
+def test_a_click_reaches_the_picture() -> i64 {
+    val l = stage_lens(UiRect { x: 20.0, y: 80.0, w: 900.0, h: 700.0 })
+    for p in list((0.0, 0.0), (96.0, 54.0), (180.5, 20.25)) {
+        val (x, y) = p
+        val (bx, by) = picture_point(l, sx(l, x), sy(l, y))
+        assert(abs(bx - x) < 0.000001 && abs(by - y) < 0.000001)
+    }
+    return 0
+}

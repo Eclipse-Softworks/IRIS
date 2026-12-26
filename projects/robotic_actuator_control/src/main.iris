@@ -1,11 +1,13 @@
-bring "policy.iris" bring std.ros2 /// A simulated controller: no GPIO writes or ROS transport are started.
+// A simulated controller: no GPIO writes or ROS transport are started.
+bring "policy.iris"
+bring std.ros2
 def main() -> i64 {
     var state = State {
         position : 0.0, target : 4.0
     }
     ;
     for tick in 0 .. 12 {
-        val action = command(state);
+        val action = command(state.clone());
         assert(action >= - 1.0 && action <= 1.0);
         state = advance(state, action);
 

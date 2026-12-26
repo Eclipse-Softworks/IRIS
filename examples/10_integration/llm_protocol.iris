@@ -1,16 +1,33 @@
-bring std.llm /// Offline protocol example: no network, credentials, or model required.
+// Build a chat request and parse a response, offline: no network,
+// credentials or model are needed.
+//   IRIS_FORCE_INTERP=1 iris --emit eval examples/10_integration/llm_protocol.iris
+bring std.llm
+bring std.json
+
 def main() -> i64 {
-    val messages : list<LlmMessage> = list(llm_message("user", "Say \"hello\""));
-    val client = llm_client("http://127.0.0.1:8080/v1/chat/completions",
-    "http://127.0.0.1:8080/v1/embeddings", "local-model", "", 5000);
-    val request = llm_request_json(client, messages, 0.0, 64, "");
-    assert(contains(request, "\"model\":\"local-model\""));
-    assert(contains(request, "Say \\\"hello\\\""));
-    val response = llm_response_from_json(200,
-    "{\"choices\":[{\"message\":{\"content\":\"hello\"}}]}");
-    assert(is_ok(response));
-    assert(unwrap(response).content == "hello");
-    assert(is_err(llm_response_from_json(503, "unavailable")));
-    println("llm protocol: ok");
+    println("Your prompt? [Say \"hello\"]")
+    val typed = read_line().trim()
+    val prompt = if typed.is_empty() { "Say \"hello\"" } else { typed }
+
+    val messages: list<LlmMessage> = list(llm_message("user", prompt.clone()))
+    val client = llm_client(
+        "http://127.0.0.1:8080/v1/chat/completions",
+        "http://127.0.0.1:8080/v1/embeddings",
+        "local-model",
+        "",
+        5000,
+    )
+    val request = llm_request_json(client, messages, 0.0, 64, "")
+    println(request)
+
+    assert(contains(request, "\"model\":\"local-model\""))
+    assert(json_query(request, "messages.0.content") == prompt)
+    val response = llm_response_from_json(
+        200,
+        "{\"choices\":[{\"message\":{\"content\":\"hello\"}}]}",
+    )
+    assert(unwrap(response).content == "hello")
+    assert(is_err(llm_response_from_json(503, "unavailable")))
+    println("llm protocol: ok")
     return 0
 }

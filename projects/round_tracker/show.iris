@@ -1,0 +1,201 @@
+// show.iris -- the demonstration: twenty balls that cross the room one after the
+// other, two or three at a time.
+//
+// They bounce, pass behind a pillar and in front of each other, and four of them
+// come back after they left. Only their motion is written down here. The room is
+// drawn into the small picture, and everything that the window says about it comes
+// from the finder and the tracker, which know nothing of this file.
+
+bring std.math
+bring "scene.iris"
+
+pub const SHOW_BALLS: i64 = 20
+
+/// After this many seconds the same balls come again.
+pub const SHOW_SECONDS: f64 = 67.0
+
+/// One ball crossing the room.
+copy record Visit {
+    ball: i64 = 0,
+    at: f64 = 0.0, // when its middle is at the edge
+    takes: f64 = 7.0, // seconds from edge to edge
+    ground: f64 = 90.0, // where it bounces
+    hop: f64 = 20.0, // how high
+}
+
+const PULL: f64 = 42.0
+
+// Balls 3, 8, 12 and 17 come twice.
+def visits() -> list<Visit> effect alloc {
+    return list(
+        Visit { ball: 1, at: 0.0, takes: 6.5, ground: 92.0, hop: 30.0 },
+        Visit { ball: 2, at: 0.8, takes: 7.9, ground: 60.0, hop: 14.0 },
+        Visit { ball: 3, at: 3.5, takes: 8.2, ground: 98.0, hop: 40.0 },
+        Visit { ball: 4, at: 6.8, takes: 7.2, ground: 70.0, hop: 24.0 },
+        Visit { ball: 5, at: 9.2, takes: 6.3, ground: 100.0, hop: 18.0 },
+        Visit { ball: 6, at: 12.2, takes: 7.3, ground: 56.0, hop: 20.0 },
+        Visit { ball: 3, at: 15.2, takes: 7.5, ground: 94.0, hop: 34.0 },
+        Visit { ball: 7, at: 17.8, takes: 8.0, ground: 64.0, hop: 12.0 },
+        Visit { ball: 8, at: 21.0, takes: 6.8, ground: 98.0, hop: 44.0 },
+        Visit { ball: 9, at: 23.5, takes: 7.1, ground: 74.0, hop: 26.0 },
+        Visit { ball: 10, at: 26.7, takes: 6.3, ground: 100.0, hop: 22.0 },
+        Visit { ball: 11, at: 29.8, takes: 6.4, ground: 58.0, hop: 18.0 },
+        Visit { ball: 8, at: 32.5, takes: 6.5, ground: 92.0, hop: 36.0 },
+        Visit { ball: 12, at: 35.1, takes: 6.3, ground: 66.0, hop: 28.0 },
+        Visit { ball: 13, at: 37.6, takes: 7.3, ground: 100.0, hop: 30.0 },
+        Visit { ball: 14, at: 40.5, takes: 6.6, ground: 54.0, hop: 10.0 },
+        Visit { ball: 15, at: 42.9, takes: 7.9, ground: 88.0, hop: 24.0 },
+        Visit { ball: 16, at: 46.0, takes: 7.2, ground: 62.0, hop: 22.0 },
+        Visit { ball: 12, at: 48.4, takes: 7.8, ground: 98.0, hop: 40.0 },
+        Visit { ball: 17, at: 51.1, takes: 6.7, ground: 70.0, hop: 18.0 },
+        Visit { ball: 18, at: 54.1, takes: 6.7, ground: 100.0, hop: 28.0 },
+        Visit { ball: 19, at: 56.8, takes: 6.4, ground: 56.0, hop: 16.0 },
+        Visit { ball: 20, at: 60.2, takes: 7.2, ground: 94.0, hop: 38.0 },
+        Visit { ball: 17, at: 62.6, takes: 7.2, ground: 66.0, hop: 20.0 },
+    )
+}
+
+// The colour and radius of each ball.
+def looks() -> list<(Tint, f64)> effect alloc {
+    return list(
+        (Tint { r: 0.95, g: 0.22, b: 0.18 }, 11.0),
+        (Tint { r: 0.15, g: 0.50, b: 0.95 }, 8.0),
+        (Tint { r: 0.95, g: 0.88, b: 0.20 }, 9.5),
+        (Tint { r: 0.15, g: 0.80, b: 0.30 }, 12.0),
+        (Tint { r: 0.96, g: 0.96, b: 0.96 }, 7.5),
+        (Tint { r: 0.62, g: 0.22, b: 0.92 }, 10.0),
+        (Tint { r: 0.95, g: 0.55, b: 0.10 }, 13.0),
+        (Tint { r: 0.12, g: 0.85, b: 0.88 }, 8.5),
+        (Tint { r: 0.95, g: 0.45, b: 0.78 }, 11.5),
+        (Tint { r: 0.60, g: 0.92, b: 0.12 }, 7.0),
+        (Tint { r: 0.12, g: 0.18, b: 0.80 }, 10.5),
+        (Tint { r: 0.62, g: 0.62, b: 0.64 }, 12.5),
+        (Tint { r: 0.95, g: 0.72, b: 0.55 }, 9.0),
+        (Tint { r: 0.08, g: 0.48, b: 0.40 }, 8.0),
+        (Tint { r: 0.62, g: 0.12, b: 0.30 }, 11.0),
+        (Tint { r: 0.60, g: 0.78, b: 0.98 }, 13.0),
+        (Tint { r: 0.95, g: 0.10, b: 0.70 }, 7.5),
+        (Tint { r: 0.52, g: 0.40, b: 0.08 }, 10.0),
+        (Tint { r: 0.62, g: 0.95, b: 0.62 }, 9.0),
+        (Tint { r: 0.42, g: 0.42, b: 0.80 }, 12.0),
+    )
+}
+
+// The height above the ground after `t` seconds, for a ball that starts at the
+// top of a hop and bounces without loss.
+def height(t: f64, hop: f64) -> f64 {
+    val fall = sqrt(2.0 * hop / PULL)
+    val turn = (t + fall) / (2.0 * fall)
+    val u = (turn - floor(turn)) * 2.0 - 1.0
+    return hop * (1.0 - u * u)
+}
+
+/// Everything that is in the room after `t` seconds of the demonstration.
+pub def show_things(t: f64) -> list<Thing> effect alloc {
+    val out: list<Thing> = list()
+    // Two things that are not round go to and fro behind the balls.
+    list_push(
+        out,
+        Thing {
+            shape: Shape.Block,
+            x: 60.0 + 34.0 * sin(t * 0.31),
+            y: 78.0,
+            size: 8.0,
+            tint: Tint { r: 0.30, g: 0.28, b: 0.36 },
+        },
+    );
+    list_push(
+        out,
+        Thing {
+            shape: Shape.Wedge,
+            x: 150.0 + 24.0 * sin(t * 0.23 + 1.0),
+            y: 26.0,
+            size: 9.0,
+            tint: Tint { r: 0.27, g: 0.34, b: 0.33 },
+        },
+    );
+    val all = visits()
+    val balls = looks()
+    // This round, and those of the last one that are still in the room.
+    val round = floor(t / SHOW_SECONDS)
+    for back in 0..2 {
+        val since = t - (round - to_f64(back)) * SHOW_SECONDS
+        if since >= 0.0 && since <= t + 0.001 {
+            for k in 0..len(all) {
+                val v = all[k]
+                val (tint, size) = balls[v.ball - 1]
+                val speed = to_f64(GRID_W) / v.takes
+                val gone = (since - v.at) * speed
+                if gone > -size - 2.0 && gone < to_f64(GRID_W) + size + 2.0 {
+                    // Every other one comes from the right.
+                    val from_left = k % 2 == 0
+                    list_push(
+                        out,
+                        Thing {
+                            key: v.ball,
+                            x: if from_left { gone } else { to_f64(GRID_W) - 1.0 - gone },
+                            y: v.ground - size - height(since - v.at + 4.0, v.hop),
+                            vx: if from_left { speed } else { -speed },
+                            size: size,
+                            tint: tint,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    return out
+}
+
+/// The room of the demonstration. `last` gives the light, the wall and the grain.
+pub def show_room(last: Room, t: f64) -> Room effect alloc {
+    var n = last.clone()
+    n.things = show_things(t)
+    n.time = t
+    n.pillar_x = 104.0
+    n.pillar_w = 22.0
+    return n
+}
+
+// ----- tests -----
+
+def test_twenty_balls_two_or_three_at_a_time() -> i64 effect alloc {
+    val met: list<bool> = list()
+    for _ in 0..SHOW_BALLS + 1 {
+        list_push(met, false);
+    }
+    // Two rounds, and a second at the start for the first two to come in.
+    for k in 10..(SHOW_SECONDS * 20.0) to i64 {
+        var inside = 0
+        for t in show_things(to_f64(k) * 0.1) {
+            if t.shape == Shape.Ball {
+                list_set(met, t.key, true);
+                if t.x >= 0.0 && t.x <= to_f64(GRID_W) - 1.0 {
+                    inside = inside + 1
+                }
+                assert(t.y > t.size && t.y < to_f64(GRID_H) - t.size, to_str(t.y))
+            }
+        }
+        assert(
+            inside == 2 || inside == 3,
+            to_str(inside) + " after " + to_str(to_f64(k) * 0.1) + " s",
+        )
+    }
+    for b in 1..SHOW_BALLS + 1 {
+        assert(met[b], "ball " + to_str(b) + " never comes")
+    }
+    return 0
+}
+
+def test_the_balls_differ() -> i64 effect alloc {
+    val all = looks()
+    assert(len(all) == SHOW_BALLS)
+    for i in 0..len(all) {
+        for j in 0..i {
+            val (a, _) = all[i]
+            val (b, _) = all[j]
+            assert(tint_gap(a, b) > 0.17, to_str(i) + " and " + to_str(j))
+        }
+    }
+    return 0
+}

@@ -20,7 +20,7 @@ pub def diagnose_actuator_anomaly(vessel : VesselState, last_commanded_pitch_tor
     return vessel.pitch_actuator_health;
 }
 
-pub def create_candidate_pool(vessel : VesselState) -> list<GenerationLease> {
+pub def create_candidate_pool(vessel : &VesselState) -> list<GenerationLease> {
     val pool : list<GenerationLease> = list();
 
     // Candidate 1: Naive Gain Scaling (amplifies Gen 0 without polarity compensation)
@@ -112,7 +112,7 @@ pub def create_storm_survival_lease() -> GenerationLease {
     }
 }
 
-pub def evaluate_and_select_policy(vessel : VesselState, pool : list<GenerationLease>) -> result<GenerationLease, str> {
+pub def evaluate_and_select_policy(vessel : &VesselState, pool : list<GenerationLease>) -> result<GenerationLease, str> {
     println("----------------------------------------------------------------------");
     println("   AUTONOMIC ADAPTATION: 7-GATE SAFETY VERIFICATION PIPELINE");
     println("----------------------------------------------------------------------");

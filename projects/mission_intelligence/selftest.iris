@@ -1,0 +1,165 @@
+// Asserted checks of the mission model, the monitor and the governor, small
+// enough for the interpreter's default step limit. Expected values follow
+// from the constants in spacecraft.iris; the arithmetic is in the comments.
+
+bring "mission.iris"
+
+def near(a: f64, b: f64) -> bool {
+    abs(a - b) < 0.000001
+}
+
+def check_geometry() -> i64 {
+    // Three degrees per minute; the eclipse spans phases 140 to 220.
+    assert(near(phase_deg(30), 90.0) && near(phase_deg(125), 15.0))
+    assert(sunlit(100.0) && !sunlit(180.0) && sunlit(220.0))
+    assert(
+        near(eclipse_minutes_ahead(0), 80.0 / 3.0) && near(eclipse_minutes_ahead(50), 70.0 / 3.0),
+    )
+    // Phases 0, 3, ..., 138 are sunlit: 47 steps.
+    assert(sunlit_steps_ahead(0) == 47 && sunlit_steps_ahead(47) == 0)
+    val tg = targets()
+    // At phase 285 a limb view looks 90 degrees ahead: 375, which is 15 from the sun.
+    assert(near(sun_angle(&Action.Observe(4), 285.0, &tg), 15.0))
+    assert(near(sun_angle(&Action.Observe(0), 285.0, &tg), 105.0))
+    assert(near(sun_angle(&Action.Charge, 285.0, &tg), 180.0))
+    assert(in_view(&tg[4], 285.0) && !in_view(&tg[4], 270.0))
+    // Whole turns are taken away at once, so any angle has an answer at once.
+    assert(near(wrap180(190.0), -170.0) && near(wrap180(-180.0), 180.0))
+    assert(near(wrap180(3600.0 * 100000.0 + 45.0), 45.0))
+    assert(abs(wrap180(1.0e300)) <= 180.0 && is_nan(wrap180(1.0 / 0.0)))
+    return 0
+}
+
+def check_physics() -> i64 {
+    val tg = targets()
+    // Charging at phase 0: 90 W in, 35 W out for a minute of a 150 Wh battery.
+    val c = advance(&Craft {}, &Action.Charge, &tg, 1.0, 1.0)
+    assert(near(c.soc, 75.0 + 55.0 / 60.0 / 150.0 * 100.0), to_str(c.soc))
+    assert(near(c.temp, 22.0 + (26.0 - 22.0) * 0.08) && near(c.wheel, 0.08))
+    // Chaos terrain is in view at step 13 (phase 39) and fills 30 MB a minute.
+    val full = Craft { step: 13, buffer: 1190.0 }
+    val o = advance(&full, &Action.Observe(0), &tg, 1.0, 1.0)
+    assert(near(o.buffer, 1200.0) && near(o.lost, 20.0) && near(o.science, 1.0))
+    // Downlink needs the ground station: none at phase 0, 40 MB at phase 39.
+    assert(near(advance(&Craft { buffer: 100.0 }, &Action.Downlink, &tg, 1.0, 1.0).buffer, 100.0))
+    assert(
+        near(
+            advance(&Craft { step: 13, buffer: 100.0 }, &Action.Downlink, &tg, 1.0, 1.0).returned,
+            40.0,
+        ),
+    )
+    assert(near(desaturated(5.0), 3.5) && near(desaturated(-1.0), 0.0))
+    return 0
+}
+
+def check_monitor() -> i64 {
+    // A noisy sensor never repeats exactly: the fourth identical reading
+    // (the third repeat) marks it stuck.
+    var m = monitor_new()
+    val same = Reading { soc: 60.0, temp: 20.0, wheel: 1.0, solar: 70.0 }
+    for _i in 0..3 {
+        m = watch(m, &same, 0, &Action.Idle)
+    }
+    assert(trusted(&m, Channel.Battery))
+    m = watch(m, &same, 0, &Action.Idle)
+    assert(health_name(&health_of(&m, Channel.Battery)) == "stuck" && !trusted(&m, Channel.Battery))
+    // A reading no working sensor gives is invalid at once.
+    val bad = watch(monitor_new(), &Reading { soc: -999.0 }, 0, &Action.Idle)
+    assert(health_name(&health_of(&bad, Channel.Battery)) == "invalid")
+    assert(trusted(&bad, Channel.Temperature))
+    return 0
+}
+
+def monitor_with(ch: Channel, h: Health) -> Monitor {
+    val m = monitor_new()
+    var w = m.watches[channel_index(ch)].clone()
+    w.health = h
+    list_set(m.watches, channel_index(ch), w)
+    m
+}
+
+def veto_of(m: &Monitor, r: &Reading, step: i64, a: Action) -> str {
+    when review(m, r, step, &a, &targets(), &Limits {}) {
+        ok(_) => "allowed",
+        err(v) => veto_kinds()[veto_kind(&v)],
+    }
+}
+
+def check_governor() -> i64 {
+    val m = monitor_new()
+    val calm = Reading { soc: 75.0, temp: 30.0, wheel: 1.0 }
+    // The plume, seen at the limb at phase 285, is 15 degrees from the sun.
+    assert(veto_of(&m, &calm, 95, Action.Observe(4)) == "Sun")
+    // Below the floor now: 30.5% falls short of 30 + 0.6 margin.
+    assert(veto_of(&m, &Reading { soc: 30.5, temp: 30.0 }, 13, Action.Observe(0)) == "Battery")
+    // In eclipse at phase 165, observing costs 0.72% a minute; the reserve
+    // for the 52 eclipse degrees left after this step is 6.74%, so it needs
+    // 30.6 + 6.74 + 2 = 39.34% afterwards.
+    assert(veto_of(&m, &Reading { soc: 39.0, temp: 20.0 }, 55, Action.Observe(2)) == "Battery")
+    assert(veto_of(&m, &Reading { soc: 41.0, temp: 20.0 }, 55, Action.Observe(2)) == "allowed")
+    // Downlink at 49.5 C heads for 53 C: 49.78 after a minute, over 50 - 0.9.
+    assert(veto_of(&m, &Reading { soc: 75.0, temp: 49.5 }, 13, Action.Downlink) == "Thermal")
+    assert(veto_of(&m, &Reading { soc: 75.0, temp: 40.0 }, 13, Action.Downlink) == "allowed")
+    // Near the wheel limit only desaturation, idling and charging remain.
+    val loaded = Reading { soc: 75.0, temp: 30.0, wheel: 5.9 }
+    assert(veto_of(&m, &loaded, 13, Action.Observe(0)) == "Wheel")
+    assert(veto_of(&m, &loaded, 13, Action.Charge) == "allowed")
+    assert(
+        veto_of(&m, &Reading { soc: 75.0, temp: 30.0, wheel: 5.7 }, 13, Action.Observe(0))
+            == "allowed",
+    )
+    // Untrusted battery telemetry: nothing that needs it runs.
+    val blind = monitor_with(Channel.Battery, Health.Invalid)
+    assert(veto_of(&blind, &calm, 13, Action.Observe(0)) == "Sensor")
+    assert(
+        veto_of(&blind, &calm, 13, Action.Charge) == "allowed"
+            && veto_of(&blind, &calm, 13, Action.Desaturate) == "allowed",
+    )
+    // A refused proposal falls back to desaturating, then to charging.
+    val tg = targets()
+    val d1 = decide(&m, &loaded, 13, Action.Observe(0), &tg, &Limits {})
+    assert(is_some(d1.veto) && action_name(&d1.dispatched, &tg) == "Desaturate")
+    val d2 = decide(&m, &calm, 95, Action.Observe(4), &tg, &Limits {})
+    assert(action_name(&d2.dispatched, &tg) == "Charge")
+    val d3 = decide(&m, &calm, 13, Action.Observe(0), &tg, &Limits {})
+    assert(is_none(d3.veto) && action_name(&d3.dispatched, &tg) == "Observe Chaos terrain")
+    return 0
+}
+
+def check_missions() -> i64 {
+    // Four orbits of each scenario: with the governor no limit is crossed.
+    val names = scenario_names()
+    for sc in 0..list_len(names) {
+        val m = run_steps(mission_new(sc, 11, true), 480)
+        assert(m.breach_count == 0, names[sc] + ": " + to_str(m.breach_count) + " breaches")
+        assert(m.craft.science > 100.0 && m.craft.returned > 0.0, names[sc])
+    }
+    // Faults are noticed: a solar shortfall at once, a stuck sensor on its
+    // third repeat.
+    var deg = mission_new(1, 11, true)
+    deg = run_steps(deg, 153)
+    assert(health_name(&health_of(&deg.monitor, Channel.Solar)) == "drift")
+    var stuck = run_steps(mission_new(4, 11, true), 122)
+    assert(trusted(&stuck.monitor, Channel.Temperature))
+    stuck = mission_step(stuck)
+    assert(!trusted(&stuck.monitor, Channel.Temperature))
+    // Without the governor the planner points at the sun on the first orbit.
+    val off = run_steps(mission_new(0, 11, false), 120)
+    assert(off.breach_count > 0)
+    val first = breach_text(&off.breaches[0].breach)
+    assert(first.starts_with("sun"), first)
+    println(
+        "without the governor, first breach at step " + to_str(off.breaches[0].step) + ": " + first,
+    )
+    return 0
+}
+
+def main() -> i64 {
+    assert(check_geometry() == 0)
+    assert(check_physics() == 0)
+    assert(check_monitor() == 0)
+    assert(check_governor() == 0)
+    assert(check_missions() == 0)
+    println("mission: geometry, physics, monitor, governor and five scenarios checked")
+    return 0
+}

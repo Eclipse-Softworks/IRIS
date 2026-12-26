@@ -1,0 +1,603 @@
+// The organism and its world. The organism has three vital signs: energy,
+// core temperature and integrity. Each tick (one hour) it takes one action.
+// The climate changes from era to era without warning, and with it what each
+// action does: foraging yields less in a freeze, and exposure wears it down
+// in a storm. A controller chooses the actions. The learner is the std.ais
+// autopilot: an online world model with forgetting, and the action whose
+// predicted path keeps the vital signs most viable.
+
+pub bring std.ais
+
+/// The longest life simulated, in ticks (hours).
+pub const LIFESPAN: i64 = 2000
+
+/// The first era is always temperate, for this many ticks.
+pub const FIRST_ERA: i64 = 150
+
+/// Core temperature the body holds at rest in a 22 °C climate: metabolism
+/// keeps it this far above the ambient temperature.
+pub const METABOLIC_OFFSET: f64 = 15.0
+
+/// Heat exchange with the climate per tick, exposed and sheltered.
+pub const EXCHANGE: f64 = 0.06
+pub const SHELTERED_EXCHANGE: f64 = 0.03
+
+/// Core temperatures outside these are fatal at once.
+pub const TEMP_FATAL_LOW: f64 = 30.0
+pub const TEMP_FATAL_HIGH: f64 = 44.0
+
+/// Inside this band the body takes no thermal damage.
+pub const TEMP_SAFE_LOW: f64 = 35.0
+pub const TEMP_SAFE_HIGH: f64 = 39.0
+
+/// Ticks of history the charts keep.
+pub const HISTORY_KEEP: i64 = 2000
+
+/// What the organism can do in a tick.
+pub choice Action {
+    Rest,
+    Forage,
+    Shelter,
+    Cool,
+    Warm,
+}
+
+pub def actions() -> list<Action> {
+    list(Action.Rest, Action.Forage, Action.Shelter, Action.Cool, Action.Warm)
+}
+
+pub def action_index(a: &Action) -> i64 {
+    when a {
+        Action.Rest => 0,
+        Action.Forage => 1,
+        Action.Shelter => 2,
+        Action.Cool => 3,
+        Action.Warm => 4,
+    }
+}
+
+pub def action_of(i: i64) -> Action {
+    when i {
+        1 => Action.Forage,
+        2 => Action.Shelter,
+        3 => Action.Cool,
+        4 => Action.Warm,
+        _ => Action.Rest,
+    }
+}
+
+pub def action_name(a: &Action) -> str {
+    when a {
+        Action.Rest => "Rest",
+        Action.Forage => "Forage",
+        Action.Shelter => "Shelter",
+        Action.Cool => "Cool",
+        Action.Warm => "Warm",
+    }
+}
+
+/// The control vectors the autopilot's world model sees: one input per
+/// action other than resting.
+pub def controls() -> list<list<f64>> {
+    list(
+        list(0.0, 0.0, 0.0, 0.0),
+        list(1.0, 0.0, 0.0, 0.0),
+        list(0.0, 1.0, 0.0, 0.0),
+        list(0.0, 0.0, 1.0, 0.0),
+        list(0.0, 0.0, 0.0, 1.0),
+    )
+}
+
+/// Energy an action costs, on top of the basal 0.3 a tick.
+pub def action_cost(a: &Action) -> f64 {
+    when a {
+        Action.Rest => 0.0,
+        Action.Forage => 0.5,
+        Action.Shelter => 0.1,
+        Action.Cool => 0.4,
+        Action.Warm => 0.5,
+    }
+}
+
+// ----------------------------------------------------------------- world --
+
+pub choice Era {
+    Temperate,
+    Heatwave,
+    Freeze,
+    Storm,
+}
+
+pub def era_index(e: &Era) -> i64 {
+    when e {
+        Era.Temperate => 0,
+        Era.Heatwave => 1,
+        Era.Freeze => 2,
+        Era.Storm => 3,
+    }
+}
+
+pub def era_of(i: i64) -> Era {
+    when i {
+        1 => Era.Heatwave,
+        2 => Era.Freeze,
+        3 => Era.Storm,
+        _ => Era.Temperate,
+    }
+}
+
+pub def era_name(e: &Era) -> str {
+    when e {
+        Era.Temperate => "Temperate",
+        Era.Heatwave => "Heatwave",
+        Era.Freeze => "Freeze",
+        Era.Storm => "Storm",
+    }
+}
+
+/// What an era is like: the mean ambient temperature, °C; the food found
+/// by a tick of foraging, as energy per tick; and the hazard, the integrity
+/// an exposed tick costs.
+pub copy record Climate {
+    ambient: f64,
+    food: f64,
+    hazard: f64,
+}
+
+pub def climate(e: &Era) -> Climate {
+    when e {
+        Era.Temperate => Climate { ambient: 22.0, food: 4.8, hazard: 0.1 },
+        Era.Heatwave => Climate { ambient: 40.0, food: 2.4, hazard: 0.1 },
+        Era.Freeze => Climate { ambient: 2.0, food: 2.6, hazard: 0.1 },
+        Era.Storm => Climate { ambient: 18.0, food: 2.4, hazard: 1.6 },
+    }
+}
+
+/// A run of ticks in one era.
+pub record Spell {
+    era: Era,
+    start: i64,
+    ticks: i64,
+}
+
+/// A small deterministic random number generator (64-bit LCG, upper bits).
+pub copy record Rng {
+    state: i64 = 1,
+}
+
+impl Rng {
+    /// A number in [0, 1) and the next generator.
+    def next(self) -> (f64, Rng) {
+        val s = wrapping_add(wrapping_mul(self.state, 6364136223846793005), 1442695040888963407)
+        (to_f64(band(shr(s, 33), 2147483647)) / 2147483648.0, Rng { state: s })
+    }
+
+    /// A whole number in [0, n).
+    def below(self, n: i64) -> (i64, Rng) {
+        val (u, r) = self.next()
+        (min(n - 1, floor(u * to_f64(n)) to i64), r)
+    }
+}
+
+pub def rng_new(seed: i64) -> Rng {
+    Rng { state: wrapping_add(wrapping_mul(seed, 7919), 104729) }
+}
+
+/// `x` with `places` decimals.
+pub def fixed(x: f64, places: i64) -> str {
+    val scale = pow(10.0, to_f64(places))
+    val n = floor(abs(x) * scale + 0.5) to i64
+    val unit = scale to i64
+    var frac = to_str(n % unit)
+    while len(frac) < places {
+        frac = "0" + frac
+    }
+    val sign = if x < 0.0 && n > 0 { "-" } else { "" }
+    if places == 0 { sign + to_str(n / unit) } else { sign + to_str(n / unit) + "." + frac }
+}
+
+/// The eras of a life from `seed`: temperate first, then eras of 100 to 249
+/// ticks, never the same twice running, until `LIFESPAN`.
+pub def schedule(seed: i64) -> list<Spell> {
+    var rng = rng_new(seed)
+    val out: list<Spell> = list()
+    list_push(out, Spell { era: Era.Temperate, start: 0, ticks: FIRST_ERA })
+    var start = FIRST_ERA
+    var last = 0
+    while start < LIFESPAN {
+        val (step, r1) = rng.below(3)
+        val (len, r2) = r1.below(150)
+        rng = r2
+        // One of the three other eras.
+        val next = (last + 1 + step) % 4
+        val ticks = min(100 + len, LIFESPAN - start)
+        list_push(out, Spell { era: era_of(next), start: start, ticks: ticks })
+        start = start + ticks
+        last = next
+    }
+    out
+}
+
+/// The era at `tick`.
+pub def era_at(spells: &list<Spell>, tick: i64) -> Era {
+    for s in spells {
+        if tick >= s.start && tick < s.start + s.ticks {
+            return s.era.clone()
+        }
+    }
+    Era.Temperate
+}
+
+// ------------------------------------------------------------------ body --
+
+pub copy record Body {
+    energy: f64 = 80.0,
+    temp: f64 = 37.0,
+    integrity: f64 = 100.0,
+}
+
+pub def vitals(b: Body) -> list<f64> {
+    list(b.energy, b.temp, b.integrity)
+}
+
+/// How a life ended; each carries the tick.
+pub choice Death {
+    Overheated(i64),
+    Froze(i64),
+    WornOut(i64),
+}
+
+pub def death_tick(d: &Death) -> i64 {
+    when d {
+        Death.Overheated(t) => t,
+        Death.Froze(t) => t,
+        Death.WornOut(t) => t,
+    }
+}
+
+pub def death_name(d: &Death) -> str {
+    when d {
+        Death.Overheated(_) => "overheated",
+        Death.Froze(_) => "froze",
+        Death.WornOut(_) => "worn out",
+    }
+}
+
+/// One tick of the body in a climate whose temperature this tick is
+/// `ambient`. Pure: the same inputs always give the same body.
+pub def body_step(b: Body, c: Climate, ambient: f64, a: &Action) -> Body {
+    val sheltered = action_index(a) == 2
+    val k = if sheltered { SHELTERED_EXCHANGE } else { EXCHANGE }
+    val effort = when a {
+        Action.Cool => -1.5,
+        Action.Warm => 1.5,
+        Action.Forage => 0.3,
+        _ => 0.0,
+    }
+    val temp = b.temp + k * (ambient + METABOLIC_OFFSET - b.temp) + effort
+    val food = if action_index(a) == 1 { c.food } else { 0.0 }
+    val energy = clamp(b.energy - 0.3 - action_cost(a) + food, 0.0, 100.0)
+    // Wear: exposure to the era's hazard (an eighth of it in shelter), heat
+    // or cold outside the safe band, and starving. Resting with food in
+    // hand repairs.
+    val exposure = if sheltered { c.hazard / 8.0 } else { c.hazard }
+    val thermal = max(0.0, TEMP_SAFE_LOW - temp) + max(0.0, temp - TEMP_SAFE_HIGH)
+    val starving = if energy <= 0.0 { 3.0 } else { 0.0 }
+    val repair = if energy <= 30.0 {
+        0.0
+    } else {
+        when a {
+            Action.Rest => 1.0,
+            Action.Shelter => 0.6,
+            _ => 0.3,
+        }
+    }
+    val integrity = clamp(b.integrity - exposure - thermal - starving + repair, 0.0, 100.0)
+    Body { energy: energy, temp: temp, integrity: integrity }
+}
+
+/// Whether the body has died, and how, at `tick`.
+pub def death_of(b: Body, tick: i64) -> option<Death> {
+    if b.temp >= TEMP_FATAL_HIGH {
+        some(Death.Overheated(tick))
+    } else if b.temp <= TEMP_FATAL_LOW {
+        some(Death.Froze(tick))
+    } else if b.integrity <= 0.0 {
+        some(Death.WornOut(tick))
+    } else {
+        none()
+    }
+}
+
+// ----------------------------------------------------------- controllers --
+
+/// Who chooses the actions.
+pub choice Controller {
+    /// The std.ais autopilot, learning all its life.
+    Learner,
+    /// The same autopilot, but it stops learning when the first era ends.
+    Frozen,
+    /// Fixed rules written for this body.
+    Reflex,
+}
+
+pub def controller_index(c: &Controller) -> i64 {
+    when c {
+        Controller.Learner => 0,
+        Controller.Frozen => 1,
+        Controller.Reflex => 2,
+    }
+}
+
+pub def controller_of(i: i64) -> Controller {
+    when i {
+        1 => Controller.Frozen,
+        2 => Controller.Reflex,
+        _ => Controller.Learner,
+    }
+}
+
+pub def controller_name(c: &Controller) -> str {
+    when c {
+        Controller.Learner => "Learner",
+        Controller.Frozen => "Frozen after era 1",
+        Controller.Reflex => "Reflex rules",
+    }
+}
+
+/// The autopilot's viability bounds, in the order of `vitals`: preferred
+/// and critical ranges for energy, core temperature and integrity.
+pub def bounds() -> list<ViabilityBound> {
+    list(
+        viability_bound_new("energy", 50.0, 101.0, 5.0, 1000.0, 6.0, 1),
+        viability_bound_new("temperature", 36.0, 38.0, 31.0, 43.0, 1.0, 2),
+        viability_bound_new("integrity", 80.0, 1000.0, 10.0, 2000.0, 1.0, 2),
+    )
+}
+
+/// The autopilot looks one tick ahead: it holds an action constant over its
+/// horizon, and over 5 ticks no single action kept every vital sign viable,
+/// so it stopped foraging in a heatwave. Forgetting 0.95 weighs a sample 20
+/// ticks old by about a third (0.95^20 = 0.36).
+pub const HORIZON: i64 = 1
+pub const FORGETTING: f64 = 0.95
+
+/// Four facts about the body the autopilot may not overrule, whatever its
+/// model predicts: never warm above 38 °C or cool below 36 °C; cool above
+/// 40.5 °C and warm below 33.5 °C.
+pub def body_rules() -> SafetyPolicy {
+    var p = safety_policy_new()
+    p = safety_forbid_when(p, "no warming above 38", 1, ">", 38.0, 4, 5)
+    p = safety_forbid_when(p, "no cooling below 36", 1, "<", 36.0, 3, 5)
+    p = safety_require_when(p, "cool above 40.5", 1, ">", 40.5, 3, 10)
+    p = safety_require_when(p, "warm below 33.5", 1, "<", 33.5, 4, 10)
+    p
+}
+
+/// How the autopilot is set up; the defaults are the tuned ones, and the
+/// trials change one at a time.
+pub record Setup {
+    /// 1.0 never forgets.
+    forgetting: f64 = FORGETTING,
+    /// Whether `body_rules` bind it.
+    safety_rules: bool = true,
+}
+
+pub def pilot_new(setup: &Setup) -> Autopilot {
+    val rules = if setup.safety_rules { body_rules() } else { safety_policy_new() }
+    autopilot_new(3, controls(), bounds(), rules, HORIZON, setup.forgetting)
+}
+
+/// The reflex rules: cool when hot, warm when cold, shelter while being
+/// worn down, forage when hungry, otherwise rest.
+pub def reflex(b: Body, worn: f64) -> Action {
+    if b.temp > 38.0 {
+        Action.Cool
+    } else if b.temp < 36.0 {
+        Action.Warm
+    } else if worn > 0.25 {
+        Action.Shelter
+    } else if b.energy < 60.0 {
+        Action.Forage
+    } else {
+        Action.Rest
+    }
+}
+
+// ------------------------------------------------------------------ life --
+
+/// Per-tick records for the charts.
+pub record History {
+    ticks: list<f64> = list(),
+    energy: list<f64> = list(),
+    temp: list<f64> = list(),
+    integrity: list<f64> = list(),
+    ambient: list<f64> = list(),
+    /// The viability risk the autopilot predicted for the action it took;
+    /// 0 for the reflex rules.
+    risk: list<f64> = list(),
+    /// How wrong the autopilot's model was about the tick just lived: the
+    /// mean absolute error of its prediction over the three vital signs. 0
+    /// for the reflex rules, which use no model.
+    surprise: list<f64> = list(),
+}
+
+pub record Life {
+    controller: Controller,
+    seed: i64,
+    spells: list<Spell>,
+    body: Body = Body {},
+    tick: i64 = 0,
+    pilot: Autopilot,
+    /// Draws the ambient temperature's tick-to-tick wobble.
+    rng: Rng,
+    /// Integrity lost in the last tick, which the reflex rules read.
+    worn: f64 = 0.0,
+    last_action: Action = Action.Rest,
+    death: option<Death> = none(),
+    /// Ticks with every vital sign inside the preferred ranges.
+    comfortable: i64 = 0,
+    /// Ticks on which a safety rule overruled the autopilot.
+    overrides: i64 = 0,
+    /// How often each action was taken.
+    taken: list<i64>,
+    history: History = History {},
+    log: list<str> = list(),
+}
+
+def zeros(n: i64) -> list<i64> {
+    val out: list<i64> = list()
+    for _i in 0..n {
+        list_push(out, 0)
+    }
+    out
+}
+
+/// A newborn with `controller`, in the world `seed` lays out.
+pub def life_new(controller: Controller, seed: i64) -> Life {
+    life_new_setup(controller, seed, &Setup {})
+}
+
+/// The same, with the autopilot set up as `setup` says.
+pub def life_new_setup(controller: Controller, seed: i64, setup: &Setup) -> Life {
+    var l = Life {
+        controller: controller,
+        seed: seed,
+        spells: schedule(seed),
+        pilot: pilot_new(setup),
+        rng: rng_new(wrapping_add(seed, 500009)),
+        taken: zeros(5),
+    }
+    l = record_history(l, 0.0, climate(&Era.Temperate).ambient, 0.0)
+    l
+}
+
+pub def is_alive(l: &Life) -> bool {
+    when &l.death {
+        some(_) => false,
+        none => true,
+    }
+}
+
+pub def comfortable(b: Body) -> bool {
+    b.energy >= 50.0 && b.temp >= 36.0 && b.temp <= 38.0 && b.integrity >= 80.0
+}
+
+def record_history(l: Life, risk: f64, ambient: f64, surprise: f64) -> Life {
+    var out = l
+    list_push(out.history.ticks, to_f64(out.tick))
+    list_push(out.history.energy, out.body.energy)
+    list_push(out.history.temp, out.body.temp)
+    list_push(out.history.integrity, out.body.integrity)
+    list_push(out.history.ambient, ambient)
+    list_push(out.history.risk, risk)
+    list_push(out.history.surprise, surprise)
+    out
+}
+
+def note(l: Life, text: str) -> Life {
+    var out = l
+    list_push(out.log, "hour " + to_str(out.tick) + ": " + text)
+    out
+}
+
+/// One tick: the controller chooses, the body responds to this tick's
+/// climate, and death is checked.
+pub def life_step(l: Life) -> Life {
+    if !is_alive(&l) || l.tick >= LIFESPAN {
+        return l
+    }
+    var out = l
+    val era = era_at(&out.spells, out.tick)
+    if out.tick > 0 && era_index(&era) != era_index(&era_at(&out.spells, out.tick - 1)) {
+        out = note(out, era_name(&era) + " begins")
+    }
+    // The learner stops learning when the first era ends, if it is frozen.
+    if out.tick == FIRST_ERA && controller_index(&out.controller) == 1 {
+        out.pilot = autopilot_with_learning(out.pilot, false)
+    }
+    val (action, risk, overridden) = when &out.controller {
+        Controller.Reflex => (reflex(out.body, out.worn), 0.0, false),
+        _ => {
+            val step = autopilot_step(out.pilot, &vitals(out.body))
+            val picked = (action_of(step.action), step.risk, step.overridden)
+            out.pilot = step.pilot
+            picked
+        },
+    }
+    if overridden {
+        out.overrides = out.overrides + 1
+    }
+    val c = climate(&era)
+    val (u, rng) = out.rng.next()
+    out.rng = rng
+    // The ambient temperature wobbles by up to 2 °C either way.
+    val ambient = c.ambient + 4.0 * u - 2.0
+    val before = out.body.integrity
+    // What the model expected this action to do, from what it knew when it
+    // chose it.
+    val now = vitals(out.body)
+    val expected = wm_predict(&out.pilot.model, &now, &controls()[action_index(&action)])
+    out.body = body_step(out.body, c, ambient, &action)
+    val after = vitals(out.body)
+    var miss = 0.0
+    for i in 0..3 {
+        miss = miss + abs(expected[i] - after[i])
+    }
+    val surprise = when &out.controller {
+        Controller.Reflex => 0.0,
+        _ => miss / 3.0,
+    }
+    out.worn = before - out.body.integrity
+    val k = action_index(&action)
+    list_set(out.taken, k, out.taken[k] + 1)
+    out.last_action = action
+    out.tick = out.tick + 1
+    if comfortable(out.body) {
+        out.comfortable = out.comfortable + 1
+    }
+    out.death = death_of(out.body, out.tick)
+    val died = when &out.death {
+        some(d) => "died: " + death_name(d) + " in the " + era_name(&era),
+        none => "",
+    }
+    if len(died) > 0 {
+        out = note(out, died)
+    }
+    record_history(out, risk, ambient, surprise)
+}
+
+/// What the autopilot's world model predicts `a` would do to each vital sign
+/// now: the predicted next value minus the present one, in the order of
+/// `vitals`. The reflex rules never train it, so for them it stays at its
+/// untrained guess.
+pub def believed_change(l: &Life, a: &Action) -> list<f64> {
+    val now = vitals(l.body)
+    val next = wm_predict(&l.pilot.model, &now, &controls()[action_index(a)])
+    list(next[0] - now[0], next[1] - now[1], next[2] - now[2])
+}
+
+/// What `a` would really do now, at this era's mean temperature (without
+/// the hour's wobble of up to 2 °C).
+pub def true_change(l: &Life, a: &Action) -> list<f64> {
+    val c = climate(&era_at(&l.spells, l.tick))
+    val next = body_step(l.body, c, c.ambient, a)
+    list(next.energy - l.body.energy, next.temp - l.body.temp, next.integrity - l.body.integrity)
+}
+
+/// Live until death or `LIFESPAN`.
+pub def life_run(l: Life) -> Life {
+    var out = l
+    while is_alive(&out) && out.tick < LIFESPAN {
+        out = life_step(out)
+    }
+    out
+}
+
+/// "lived 2000 hours" or "froze at hour 812".
+pub def fate_text(l: &Life) -> str {
+    when &l.death {
+        some(d) => death_name(d) + " at hour " + to_str(death_tick(d)),
+        none => "alive at hour " + to_str(l.tick),
+    }
+}

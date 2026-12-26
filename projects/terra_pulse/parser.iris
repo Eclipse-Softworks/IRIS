@@ -14,7 +14,7 @@ pub def strip_cr(line: str) -> str effect alloc {
 /// Parse a single RFC-4180 CSV line, supporting quoted fields with embedded commas
 /// and doubled quote escapes (`""`).
 def append_csv_span(
-    clean: str,
+    clean: &str,
     buf: str,
     span_start: i64,
     end_idx: i64,
@@ -27,8 +27,8 @@ def append_csv_span(
 }
 
 /// RFC 4180 CSV line splitter handling quoted commas and escaped `""` quotes.
-pub def parse_csv_row(line: str) -> list<str> effect alloc {
-    val clean = strip_cr(line)
+pub def parse_csv_row(line: &str) -> list<str> effect alloc {
+    val clean = strip_cr(line.clone())
     val n = len(clean)
     val fields: list<str> = list()
     var buf = ""
@@ -67,8 +67,8 @@ pub def parse_csv_row(line: str) -> list<str> effect alloc {
 
 /// Parse an ASCII decimal float into a typed `result<f64, TelemetryError>`.
 pub def parse_required_f64(
-    raw: str,
-    field_name: str,
+    raw: &str,
+    field_name: &str,
 ) -> result<f64, TelemetryError> effect alloc {
     val s = trim(raw)
     return when parse_f64(s) {
@@ -83,8 +83,8 @@ pub def parse_required_f64(
 
 /// Parse an ASCII decimal integer into a typed `result<i64, TelemetryError>`.
 pub def parse_required_i64(
-    raw: str,
-    field_name: str,
+    raw: &str,
+    field_name: &str,
 ) -> result<i64, TelemetryError> effect alloc {
     val s = trim(raw)
     return when parse_i64(s) {
@@ -98,7 +98,7 @@ pub def parse_required_i64(
 }
 
 /// Resolve a named CSV header column index, returning `-1` when absent.
-def find_col(headers: list<str>, name: str) -> i64 effect alloc {
+def find_col(headers: &list<str>, name: &str) -> i64 effect alloc {
     val n = list_len(headers)
     for i in 0..n {
         if trim(list_get(headers, i)) == name {
@@ -109,7 +109,7 @@ def find_col(headers: list<str>, name: str) -> i64 effect alloc {
 }
 
 /// Extract column value by resolved index, returning `""` when out of bounds.
-def safe_col(cols: list<str>, idx: i64) -> str effect alloc {
+def safe_col(cols: &list<str>, idx: i64) -> str effect alloc {
     if idx >= 0 && idx < list_len(cols) {
         return list_get(cols, idx)
     }
@@ -117,7 +117,7 @@ def safe_col(cols: list<str>, idx: i64) -> str effect alloc {
 }
 
 /// Resolved header column positions inside a USGS CSV earthquake feed.
-record UsgsColumns {
+copy record UsgsColumns {
     idx_time: i64,
     idx_lat: i64,
     idx_lon: i64,
@@ -132,7 +132,7 @@ record UsgsColumns {
 }
 
 /// Resolve and validate mandatory column positions from USGS CSV header line.
-def resolve_usgs_columns(header_line: str) -> result<UsgsColumns, TelemetryError> effect alloc {
+def resolve_usgs_columns(header_line: &str) -> result<UsgsColumns, TelemetryError> effect alloc {
     val headers = parse_csv_row(header_line)
     val cols = UsgsColumns {
         idx_time: find_col(headers, "time"),
@@ -157,8 +157,8 @@ def resolve_usgs_columns(header_line: str) -> result<UsgsColumns, TelemetryError
 
 /// Parse one non-empty USGS CSV data row into `some(SeismicEvent)` or `none` if blank.
 def parse_usgs_row(
-    raw_line: str,
-    schema: UsgsColumns,
+    raw_line: &str,
+    schema: &UsgsColumns,
 ) -> result<option<SeismicEvent>, TelemetryError> effect alloc {
     val cols = parse_csv_row(raw_line)
     val id_val = trim(safe_col(cols, schema.idx_id))
@@ -189,7 +189,7 @@ def parse_usgs_row(
 
 /// Parse USGS CSV earthquake feed into validated `SeismicEvent` records.
 pub def parse_usgs_csv(
-    raw_csv: str,
+    raw_csv: &str,
 ) -> result<list<SeismicEvent>, TelemetryError> effect alloc {
     val lines = split(raw_csv, "\n")
     val n_lines = list_len(lines)
@@ -205,7 +205,7 @@ pub def parse_usgs_csv(
         }
         when parse_usgs_row(raw_line, schema)? {
             some(ev) => {
-                val _ = list_push(events, ev)
+                val _ = list_push(events, ev.clone())
             }
             none => {}
         }
@@ -218,7 +218,7 @@ pub def parse_usgs_csv(
 
 /// Parse NOAA SWPC planetary K-index JSON array into `GeomagneticSample` entries.
 pub def parse_noaa_kp_json(
-    raw_json: str,
+    raw_json: &str,
 ) -> result<list<GeomagneticSample>, TelemetryError> effect alloc {
     val samples: list<GeomagneticSample> = list()
     var i = 0
@@ -256,7 +256,7 @@ pub def parse_noaa_kp_json(
 
 /// Parse WhereTheISS JSON state vector into a validated `OrbitalState`.
 pub def parse_iss_json(
-    raw_json: str,
+    raw_json: &str,
 ) -> result<OrbitalState, TelemetryError> effect alloc {
     val name_raw = json_query(raw_json, "name")
     if len(name_raw) == 0 {
@@ -292,10 +292,10 @@ pub def parse_iss_json(
 
 /// Parse Open-Meteo current atmospheric telemetry for a tagged coordinate.
 pub def parse_open_meteo_json(
-    label: str,
+    label: &str,
     lat: f64,
     lon: f64,
-    raw_json: str,
+    raw_json: &str,
 ) -> result<SurfaceWeather, TelemetryError> effect alloc {
     val temp_raw = json_query(raw_json, "current.temperature_2m")
     val press_raw = json_query(raw_json, "current.surface_pressure")
@@ -308,7 +308,7 @@ pub def parse_open_meteo_json(
 
     return ok(
         SurfaceWeather {
-            label: label,
+            label: label.clone(),
             lat: lat,
             lon: lon,
             temp_c: temp_c,

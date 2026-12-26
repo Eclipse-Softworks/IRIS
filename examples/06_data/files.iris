@@ -1,10 +1,26 @@
-bring std.fs /// Run in a scratch working directory: writes only iris-example-note.txt.
+// Write, append and read a text file. Each call returns a result, so a
+// missing folder or a permission problem is an error value, not a crash.
+// Writes iris-example-note.txt in the current folder; run it in a scratch folder.
+//   iris run examples/06_data/files.iris
+bring std.fs
+
 def main() -> i64 {
-    val path = "iris-example-note.txt";
-    assert(is_ok(write_text(path, "IRIS\n")));
-    assert(is_ok(append_text(path, "checked\n")));
-    assert(unwrap(read_text(path)) == "IRIS\nchecked\n");
-    assert(path_exists(path));
-    println("files: ok");
+    println("A note to save? [checked]")
+    val typed = read_line().trim()
+    val note = if typed.is_empty() { "checked" } else { typed }
+
+    val path = "iris-example-note.txt"
+    val expected = "IRIS\n" + note + "\n"
+    assert(is_ok(write_text(path, "IRIS\n")))
+    assert(is_ok(append_text(path, note + "\n")))
+    when read_text(path) {
+        ok(text) => {
+            print(text)
+            assert(text == expected)
+        },
+        err(reason) => assert(false, "could not read the note back: " + reason),
+    }
+    assert(path_exists(path))
+    println("files: ok")
     return 0
 }

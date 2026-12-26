@@ -107,16 +107,16 @@ pub def learn(agent: Agent, s: i64, a: i64, next: i64) -> i64 {
     0
 }
 
-pub def novelty(agent: Agent, s: i64, a: i64) -> f64 {
+pub def novelty(agent: &Agent, s: i64, a: i64) -> f64 {
     0.5 * (list_get(agent.outcomes, s) - 1.0) / list_get(agent.totals, s * ACTIONS + a)
 }
 
-pub def predicted(agent: Agent, s: i64, a: i64, slot: i64) -> f64 {
+pub def predicted(agent: &Agent, s: i64, a: i64, slot: i64) -> f64 {
     list_get(agent.counts, (s * ACTIONS + a) * SLOTS + slot) / list_get(agent.totals, s * ACTIONS + a)
 }
 
 /// Expected free energy of action a from s, under the agent's current G*.
-pub def efe(agent: Agent, s: i64, a: i64, eta: f64) -> f64 {
+pub def efe(agent: &Agent, s: i64, a: i64, eta: f64) -> f64 {
     val base = (s * ACTIONS + a) * SLOTS;
     val a0 = list_get(agent.totals, s * ACTIONS + a);
     var g = 0.0 - eta * novelty(agent, s, a);
@@ -134,7 +134,7 @@ pub def efe(agent: Agent, s: i64, a: i64, eta: f64) -> f64 {
     g
 }
 
-def best(agent: Agent, s: i64, eta: f64) -> (i64, f64) {
+def best(agent: &Agent, s: i64, eta: f64) -> (i64, f64) {
     var best_a = 0;
     var best_g = 1.0e30;
     var a = 0;
@@ -168,14 +168,14 @@ pub def refine(agent: Agent, eta: f64, sweeps: i64) -> i64 {
 
 /// Plan a little further, then the action to take from s.
 pub def choose(agent: Agent, s: i64, eta: f64) -> i64 {
-    refine(agent, eta, SWEEPS);
+    refine(&mut agent, eta, SWEEPS);
     best(agent, s, eta).0
 }
 
 // For reporting only (it consults the world to know which moves are
 // possible): the learned chance that a move from s fails, from the counts
 // alone (prior removed), over the actions that can move; -1 if s was never left.
-pub def learned_slip(agent: Agent, s: i64) -> f64 {
+pub def learned_slip(agent: &Agent, s: i64) -> f64 {
     var stays = 0.0;
     var tries = 0.0;
     var a = 0;
@@ -190,7 +190,7 @@ pub def learned_slip(agent: Agent, s: i64) -> f64 {
     if tries < 0.5 { -1.0 } else { stays / tries }
 }
 
-def prior_total(agent: Agent, s: i64, a: i64) -> f64 {
+def prior_total(agent: &Agent, s: i64, a: i64) -> f64 {
     var total = 0.0;
     var k = 0;
     while k < SLOTS {
@@ -201,7 +201,7 @@ def prior_total(agent: Agent, s: i64, a: i64) -> f64 {
 }
 
 // For reporting: the evidence (decayed moves) the agent holds about s.
-pub def tries_from(agent: Agent, s: i64) -> f64 {
+pub def tries_from(agent: &Agent, s: i64) -> f64 {
     var tries = 0.0;
     var a = 0;
     while a < ACTIONS {

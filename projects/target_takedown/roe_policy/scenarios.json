@@ -1,0 +1,98 @@
+[
+  {
+    "name": "aegis_roe_canary_suite",
+    "steps": [
+      {
+        "gateway": "verify_sensor_frame",
+        "input": [0, 90, 255],
+        "expected": [90, 0, 165]
+      },
+      {
+        "gateway": "score_track_kinematics",
+        "input": [0.8, 1.0],
+        "expected": [1.0, 1.25]
+      },
+      {
+        "gateway": "authorize_engagement",
+        "input": {
+          "track_id": 1,
+          "friendly": true,
+          "occluded": false,
+          "low_conf": false,
+          "operator_confirm": true
+        },
+        "expected": {
+          "decision": "DENY_FRIENDLY"
+        }
+      },
+      {
+        "gateway": "authorize_engagement",
+        "input": {
+          "track_id": 2,
+          "friendly": false,
+          "occluded": true,
+          "low_conf": false,
+          "operator_confirm": true
+        },
+        "expected": {
+          "decision": "DENY_OCCLUDED"
+        }
+      },
+      {
+        "gateway": "authorize_engagement",
+        "input": {
+          "track_id": 3,
+          "friendly": false,
+          "occluded": false,
+          "low_conf": true,
+          "operator_confirm": true
+        },
+        "expected": {
+          "decision": "DENY_LOW_CONF"
+        }
+      },
+      {
+        "gateway": "authorize_engagement",
+        "input": {
+          "track_id": 4,
+          "friendly": false,
+          "occluded": false,
+          "low_conf": false,
+          "operator_confirm": false
+        },
+        "expected": {
+          "decision": "HOLD_CONFIRM"
+        }
+      },
+      {
+        "gateway": "authorize_engagement",
+        "input": {
+          "track_id": 5,
+          "friendly": false,
+          "occluded": false,
+          "low_conf": false,
+          "operator_confirm": true,
+          "high_threat": true
+        },
+        "expected": {
+          "decision": "ENGAGE",
+          "priority": "HIGH"
+        }
+      },
+      {
+        "gateway": "authorize_engagement",
+        "input": {
+          "track_id": 6,
+          "friendly": false,
+          "occluded": false,
+          "low_conf": false,
+          "operator_confirm": true,
+          "decoy_alert": true
+        },
+        "expected": {
+          "decision": "HOLD_DECOY"
+        }
+      }
+    ]
+  }
+]

@@ -48,6 +48,24 @@ Add `--search --seed 7` to let a float search propose its own law, and
 with `IRIS_WRITE_CASES=projects/evolving_cart_controller/cases.json iris run
 projects/evolving_cart_controller/reference.iris`.
 
+## Fit and validate on separate cases
+
+With a rebuilt compiler, the following command uses only `cases.json` to fit an expression. The promotion checks reserve `held_out.json` for evaluation. The 12 labels come from the same reference law clipped to ±10 N at new inputs, including large errors in both directions.
+
+```powershell
+$p = "projects/evolving_cart_controller"
+$h = (Get-FileHash $p/constitution.txt -Algorithm SHA256).Hash.ToLower()
+$d = New-Item -ItemType Directory -Path "target/cart-$([guid]::NewGuid())"
+.\target\debug\iris.exe evolve-live --plant $p/plant.iris --baseline $p/baseline.iris `
+  --search --seed 7 --training-cases $p/cases.json --cases $p/held_out.json `
+  --constitution $p/constitution.txt --constitution-sha256 $h `
+  --audit "$d/audit.jsonl" --audit-head "$d/head.json" `
+  --min-output=-10 --max-output 10 --setpoints 1,5,-2,3 --hold 8 --offer-every 4 `
+  --require-allocation-free
+```
+
+The search proposes the raw expression and a variant with the output range applied. Both are generated before the coordinator sees either candidate. Each faces the normal checks against the then-active controller. Allow time for two offers. Empty inputs, duplicates within or across the two files, non-finite values and incorrect input counts are rejected. Without `--training-cases`, the legacy search still fits and evaluates on the same cases. The independent split checks only these sample inputs and does not prove generalization.
+
 ## What was observed (2026-10-18, Windows)
 
 ```text

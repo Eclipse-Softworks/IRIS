@@ -39,25 +39,25 @@ pub record HelloSeen {
 }
 
 // The whole file; an error if it is missing or empty.
-pub def load_capture(path: str) -> result<ByteBuffer, str> {
+pub def load_capture(path: &str) -> result<ByteBuffer, str> {
     val bytes = file_read_bytes(path);
     if list_len(bytes) == 0 {
         return err("cannot read " + path + " (missing or empty)")
     };
-    ok(ByteBuffer { data: bytes, len: list_len(bytes) })
+    ok(ByteBuffer { data: bytes.clone(), len: list_len(bytes) })
 }
 
-def add_to(counts: map<str, i64>, order: list<str>, key: str, amount: i64) -> i64 {
+def add_to(counts: map<str, i64>, order: list<str>, key: &str, amount: i64) -> i64 {
     val now = map_get(counts, key).unwrap_or(0);
     if now == 0 && map_contains(counts, key) == false {
-        push(order, key)
+        push(order, key.clone())
     };
-    map_set(counts, key, now + amount);
+    map_set(counts, key.clone(), now + amount);
     now + amount
 }
 
 // A ClientHello at the start of a TCP payload, fingerprinted.
-def hello_in(payload: ByteBuffer) -> option<TlsClientHello> {
+def hello_in(payload: &ByteBuffer) -> option<TlsClientHello> {
     if payload.len < 6 || byte_buffer_get(payload, 0) != 22 || byte_buffer_get(payload, 5) != 1 {
         return none()
     };
@@ -69,7 +69,7 @@ def hello_in(payload: ByteBuffer) -> option<TlsClientHello> {
     if is_ok(hello) { some(unwrap(hello)) } else { none() }
 }
 
-pub def summarize(buf: ByteBuffer, scan_threshold: i64) -> result<CaptureSummary, str> {
+pub def summarize(buf: &ByteBuffer, scan_threshold: i64) -> result<CaptureSummary, str> {
     val parsed_header = pcap_parse_global_header(buf);
     if is_ok(parsed_header) == false {
         return err(unwrap_err(parsed_header))
@@ -114,19 +114,19 @@ pub def summarize(buf: ByteBuffer, scan_threshold: i64) -> result<CaptureSummary
             } else {
                 val p = unwrap(ip);
                 ipv4 = ipv4 + 1;
-                add_to(talkers, talker_order, p.src_ip, packet.incl_len);
+                add_to(&mut talkers, &mut talker_order, p.src_ip, packet.incl_len);
                 if p.protocol == 6 {
                     tcp = tcp + 1;
                     val seg = dissect_tcp(p.payload);
                     if is_ok(seg) {
                         val s = unwrap(seg);
-                        add_to(flows, flow_order, "tcp " + p.src_ip + ":" + to_str(s.src_port) + " " + p.dst_ip + ":" + to_str(s.dst_port), 1);
+                        add_to(&mut flows, &mut flow_order, "tcp " + p.src_ip + ":" + to_str(s.src_port) + " " + p.dst_ip + ":" + to_str(s.dst_port), 1);
                         if s.syn && s.ack_flag == false {
                             val pair = p.src_ip + " -> " + p.dst_ip;
                             val seen = pair + " " + to_str(s.dst_port);
                             if map_contains(syn_seen, seen) == false {
                                 map_set(syn_seen, seen, 1);
-                                add_to(scan_ports, scan_order, pair, 1)
+                                add_to(&mut scan_ports, &mut scan_order, pair, 1)
                             }
                         };
                         val hello = hello_in(s.payload);
@@ -153,7 +153,7 @@ pub def summarize(buf: ByteBuffer, scan_threshold: i64) -> result<CaptureSummary
                     val d = dissect_udp(p.payload);
                     if is_ok(d) {
                         val u = unwrap(d);
-                        add_to(flows, flow_order, "udp " + p.src_ip + ":" + to_str(u.src_port) + " " + p.dst_ip + ":" + to_str(u.dst_port), 1)
+                        add_to(&mut flows, &mut flow_order, "udp " + p.src_ip + ":" + to_str(u.src_port) + " " + p.dst_ip + ":" + to_str(u.dst_port), 1)
                     }
                 } else if p.protocol == 1 {
                     icmp = icmp + 1
@@ -204,7 +204,7 @@ pub def summarize(buf: ByteBuffer, scan_threshold: i64) -> result<CaptureSummary
 }
 
 // The report pcapinspect prints.
-pub def capture_report(s: CaptureSummary) -> str {
+pub def capture_report(s: &CaptureSummary) -> str {
     var out = "packets " + to_str(s.packets) + ", bytes " + to_str(s.bytes) + "\n";
     out = out + "ipv4 " + to_str(s.ipv4) + ": tcp " + to_str(s.tcp) + ", udp " + to_str(s.udp) + ", icmp " + to_str(s.icmp) + "; other " + to_str(s.other) + "\n";
     out = out + "flows " + to_str(s.flows) + "\n";

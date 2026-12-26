@@ -25,6 +25,16 @@ pub record HudConfig {
     nn_status: i64 = 0,
     nn_infer_ms: f64 = 0.0,
     aim_zone_idx: i64 = 0,
+    roe_active: bool = false,
+    roe_gen: i64 = 1,
+    roe_decision: str = "STANDBY",
+    roe_priority: str = "STD",
+    const_sha_short: str = "",
+    audit_ok: bool = false,
+    audit_count: i64 = 0,
+    crypto_sealed: i64 = 0,
+    ed25519_short: str = "",
+    c2_status: str = "LOCAL",
     theme: UiTheme = obsidian_theme(),
 }
 
@@ -425,6 +435,78 @@ def fmt_hud_f1(v: f64) -> str effect alloc {
     return to_str(s / 10) + "." + to_str(s % 10)
 }
 
+def paint_defense_assurance_bar(
+    buf: DrawBuffer,
+    vp: UiRect,
+    cfg: &HudConfig,
+) -> DrawBuffer effect ffi, alloc {
+    if vp.w < 360.0 || vp.h < 120.0 {
+        return buf
+    }
+    var b = buf
+    val const_tag = if len(cfg.const_sha_short) > 0 { cfg.const_sha_short } else { "UNPINNED" }
+    val audit_tag = if !cfg.roe_active {
+        "FAIL-CLOSED"
+    } else if cfg.audit_ok {
+        "AUDIT OK (" + to_str(cfg.audit_count) + ")"
+    } else {
+        "AUDIT CHECK"
+    }
+    val roe_txt = "ROE v" + to_str(cfg.roe_gen) + " · CONST:" + const_tag + " · " + audit_tag
+    val roe_col = if !cfg.roe_active {
+        rgba(248, 113, 113, 240)
+    } else if cfg.audit_ok {
+        rgba(52, 211, 153, 240)
+    } else {
+        rgba(251, 191, 36, 235)
+    }
+    val y_bot = vp.y + vp.h - 36.0
+    val left_w = if vp.w > 720.0 { 336.0 } else { vp.w * 0.46 }
+    b = draw_cmd_round_rect(
+        b,
+        UiRect { x: vp.x + 12.0, y: y_bot, w: left_w, h: 24.0 },
+        6.0,
+        UiStyle { bg: rgba(15, 23, 42, 210), border: roe_col, border_width: 1.0 },
+    )
+    b = draw_cmd_text(
+        b,
+        UiRect { x: vp.x + 20.0, y: y_bot + 4.0, w: left_w - 16.0, h: 16.0 },
+        roe_txt,
+        UiStyle { fg: roe_col, font_size: 10.5, bold: true, monospace: true, ellipsis: true },
+    )
+
+    val ed_tag = if len(cfg.ed25519_short) > 0 { cfg.ed25519_short } else { "NOKEY" }
+    val sec_txt = "ED25519:"
+        + ed_tag
+        + " · AEAD:"
+        + to_str(cfg.crypto_sealed)
+        + " · "
+        + cfg.roe_decision
+        + "/"
+        + cfg.roe_priority
+    val sec_col = if starts_with(cfg.roe_decision, "DENY") || cfg.roe_decision == "FAIL_CLOSED" {
+        rgba(248, 113, 113, 240)
+    } else if cfg.roe_decision == "ENGAGE" {
+        rgba(251, 191, 36, 245)
+    } else {
+        rgba(56, 189, 248, 240)
+    }
+    val right_w = if vp.w > 720.0 { 330.0 } else { vp.w * 0.46 }
+    b = draw_cmd_round_rect(
+        b,
+        UiRect { x: vp.x + vp.w - right_w - 12.0, y: y_bot, w: right_w, h: 24.0 },
+        6.0,
+        UiStyle { bg: rgba(15, 23, 42, 210), border: sec_col, border_width: 1.0 },
+    )
+    b = draw_cmd_text(
+        b,
+        UiRect { x: vp.x + vp.w - right_w - 4.0, y: y_bot + 4.0, w: right_w - 16.0, h: 16.0 },
+        sec_txt,
+        UiStyle { fg: sec_col, font_size: 10.5, bold: true, monospace: true, ellipsis: true },
+    )
+    return b
+}
+
 /// Render the clipped camera frame, optional salience heatmap, boresight reticle, target overlays, and live telemetry.
 pub def paint_takedown_hud(
     buf: DrawBuffer,
@@ -526,6 +608,7 @@ pub def paint_takedown_hud(
         val fa = (cfg.hit_flash_hud * 68.0) to i64
         b = draw_cmd_round_rect(b, vp, 10.0, UiStyle { bg: rgba(248, 113, 113, fa) })
     }
+    b = paint_defense_assurance_bar(b, vp, cfg)
     b = draw_cmd_pop_clip(b)
     b = draw_cmd_round_rect(
         b,

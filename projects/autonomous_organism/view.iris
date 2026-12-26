@@ -1,0 +1,1280 @@
+// The organism's window: application state, the std.ui_studio view, the
+// world canvas, and event handling. `main.iris` runs the frame loop.
+
+pub bring std.ui_studio
+pub bring "body.iris"
+
+/// How many of the latest log lines the sidebar shows.
+pub const LOG_SHOWN: i64 = 8
+
+/// Hours in the "1 day" step.
+pub const DAY: i64 = 24
+
+/// The pages of the main panel.
+pub choice Page {
+    Organism,
+    Vitals,
+    Learning,
+    Trials,
+}
+
+pub def page_index(p: &Page) -> i64 {
+    when p {
+        Page.Organism => 0,
+        Page.Vitals => 1,
+        Page.Learning => 2,
+        Page.Trials => 3,
+    }
+}
+
+pub def page_of(i: i64) -> Page {
+    when i {
+        1 => Page.Vitals,
+        2 => Page.Learning,
+        3 => Page.Trials,
+        _ => Page.Organism,
+    }
+}
+
+/// How one life on the Trials page ended.
+pub record Trial {
+    seed: i64,
+    controller: Controller,
+    death: option<Death>,
+    ticks: i64,
+    comfortable: i64,
+    overrides: i64,
+}
+
+/// Every controller lives each world from seed `first` to `first + seeds - 1`.
+pub def run_trials(first: i64, seeds: i64, setup: &Setup) -> list<Trial> {
+    val out: list<Trial> = list()
+    for seed in first..first + seeds {
+        for c in 0..3 {
+            val l = life_run(life_new_setup(controller_of(c), seed, setup))
+            list_push(
+                out,
+                Trial {
+                    seed: seed,
+                    controller: controller_of(c),
+                    death: l.death.clone(),
+                    ticks: l.tick,
+                    comfortable: l.comfortable,
+                    overrides: l.overrides,
+                },
+            )
+        }
+    }
+    out
+}
+
+pub def survived(t: &Trial) -> bool {
+    when &t.death {
+        some(_) => false,
+        none => true,
+    }
+}
+
+/// How many of controller `c`'s lives lasted the whole lifespan.
+pub def alive_count(trials: &list<Trial>, c: i64) -> i64 {
+    var n = 0
+    for t in trials {
+        if controller_index(&t.controller) == c && survived(t) {
+            n = n + 1
+        }
+    }
+    n
+}
+
+/// The mean hours controller `c`'s lives lasted.
+pub def mean_hours(trials: &list<Trial>, c: i64) -> f64 {
+    var n = 0
+    var total = 0
+    for t in trials {
+        if controller_index(&t.controller) == c {
+            n = n + 1
+            total = total + t.ticks
+        }
+    }
+    if n == 0 { 0.0 } else { to_f64(total) / to_f64(n) }
+}
+
+/// The share of the hours controller `c`'s lives lasted that were
+/// comfortable, percent.
+pub def comfort_percent(trials: &list<Trial>, c: i64) -> f64 {
+    var comfy = 0
+    var total = 0
+    for t in trials {
+        if controller_index(&t.controller) == c {
+            comfy = comfy + t.comfortable
+            total = total + t.ticks
+        }
+    }
+    if total == 0 { 0.0 } else { 100.0 * to_f64(comfy) / to_f64(total) }
+}
+
+/// "10 seeds from 21: alive 10, 2 and 9 of 10".
+pub def trials_summary(trials: &list<Trial>) -> str {
+    val seeds = list_len(trials) / 3
+    if seeds == 0 {
+        return "no trials"
+    }
+    val first = trials[0].seed
+    val unit = if seeds == 1 { " seed" } else { " seeds" }
+    to_str(seeds)
+        + unit
+        + " from "
+        + to_str(first)
+        + ": alive "
+        + to_str(alive_count(trials, 0))
+        + ", "
+        + to_str(alive_count(trials, 1))
+        + " and "
+        + to_str(alive_count(trials, 2))
+        + " of "
+        + to_str(seeds)
+}
+
+/// Everything the window shows and the user has chosen.
+pub record App {
+    controller: Controller = Controller.Learner,
+    /// Lays out the world's eras. The app opens on seed 21, the first of the
+    /// seeds that were not used for tuning.
+    seed: i64 = 21,
+    safety_rules: bool = true,
+    life: Life,
+    running: bool = false,
+    /// Frames per tick while running.
+    pace: i64 = 2,
+    frame: i64 = 0,
+    page: Page = Page.Organism,
+    light: bool = false,
+    about: bool = false,
+    trial_first: i64 = 21,
+    trial_seeds: i64 = 10,
+    trials: list<Trial> = list(),
+    trials_view: UiViewport = UiViewport { rows: 12 },
+    toast_title: str = "",
+    toast: str = "",
+}
+
+pub def setup_of(app: &App) -> Setup {
+    Setup { safety_rules: app.safety_rules }
+}
+
+/// A newborn with the app's controller, seed and safety switch.
+pub def life_for(app: &App) -> Life {
+    life_new_setup(app.controller.clone(), app.seed, &setup_of(app))
+}
+
+/// The window as it opens: the learner, seed 21, safety rules on.
+pub def app_new() -> App {
+    App { life: life_new(Controller.Learner, 21) }
+}
+
+/// A newborn, not yet living.
+pub def reset(app: App) -> App {
+    var a = app
+    a.life = life_for(&a)
+    a.running = false
+    a.frame = 0
+    a.toast = ""
+    a
+}
+
+pub def life_done(l: &Life) -> bool {
+    !is_alive(l) || l.tick >= LIFESPAN
+}
+
+/// Live `n` ticks, stopping when the life ends.
+pub def step_ticks(app: App, n: i64) -> App {
+    var a = app
+    val was_done = life_done(&a.life)
+    for _i in 0..n {
+        if life_done(&a.life) {
+            break
+        }
+        a.life = life_step(a.life)
+    }
+    if life_done(&a.life) {
+        a.running = false
+        if !was_done {
+            a.toast_title = "Life over"
+            a.toast = controller_name(&a.life.controller) + ": " + fate_text(&a.life)
+        }
+    }
+    a
+}
+
+/// One frame: while running, a tick every `pace` frames.
+pub def app_tick(app: App) -> App {
+    if !app.running {
+        return app
+    }
+    var a = app
+    a.frame = a.frame + 1
+    if a.frame < a.pace {
+        return a
+    }
+    a.frame = 0
+    step_ticks(a, 1)
+}
+
+def era_tone(e: &Era) -> UiTone {
+    when e {
+        Era.Temperate => UiTone.Success,
+        Era.Heatwave => UiTone.Warning,
+        Era.Freeze => UiTone.Primary,
+        Era.Storm => UiTone.Neutral,
+    }
+}
+
+def controller_icon(c: &Controller) -> UiIcon {
+    when c {
+        Controller.Learner => UiIcon.Brain,
+        Controller.Frozen => UiIcon.Lock,
+        Controller.Reflex => UiIcon.Bolt,
+    }
+}
+
+/// The era the organism lives in now.
+pub def era_now(l: &Life) -> Era {
+    era_at(&l.spells, min(l.tick, LIFESPAN - 1))
+}
+
+/// "+1.25" or "-0.40".
+pub def signed(x: f64) -> str {
+    (if x >= 0.0 { "+" } else { "" }) + fixed(x, 2)
+}
+
+def percent_of(n: i64, of: i64) -> str {
+    if of == 0 { "0%" } else { fixed(100.0 * to_f64(n) / to_f64(of), 0) + "%" }
+}
+
+// ------------------------------------------------------------------ view --
+
+def tool(t: UiTree, key: &str, label: &str, icon: UiIcon, tone: UiTone) -> i64 effect alloc {
+    ui_action_button(
+        &mut t,
+        key,
+        UiButtonSpec {
+            label: label.clone(),
+            action: key.clone(),
+            size: UiButtonSize.Compact,
+            icon: icon,
+            content: UiButtonContent.Leading,
+            variant: UiButtonVariant.Soft,
+            tone: tone,
+        },
+    )
+}
+
+def header(t: UiTree, app: &App) -> i64 effect alloc {
+    val l = &app.life
+    val era = era_now(l)
+    val alive = is_alive(l)
+    ui_row(
+        &mut t,
+        "header",
+        UiStyle { gap: 10.0, padding: 4.0 },
+        list(
+            ui_icon(&mut t, "brand", UiIcon.Heart, 26.0, UiTone.Accent),
+            ui_label(
+                &mut t,
+                "title",
+                "Autonomous Organism",
+                UiStyle { font_size: 21.0, bold: true, fg: t.theme.fg },
+            ),
+            ui_badge(&mut t, "hour_badge", "hour " + to_str(l.tick), UiTone.Primary),
+            ui_badge(&mut t, "era_badge", era_name(&era), era_tone(&era)),
+            ui_badge(
+                &mut t,
+                "fate_badge",
+                if alive { "Alive" } else { "Dead" },
+                if alive { UiTone.Success } else { UiTone.Danger },
+            ),
+            ui_spacer(&mut t, 1.0, 8.0, 0.0),
+            tool(
+                &mut t,
+                "theme",
+                if app.light { "Midnight" } else { "Daylight" },
+                if app.light { UiIcon.Moon } else { UiIcon.Sun },
+                UiTone.Neutral,
+            ),
+            tool(&mut t, "about", "About", UiIcon.Info, UiTone.Neutral),
+        ),
+    )
+}
+
+def toolbar(t: UiTree, app: &App) -> i64 effect alloc {
+    val muted = UiStyle { fg: t.theme.fg_muted, font_size: 12.0 }
+    ui_toolbar(
+        &mut t,
+        "tools",
+        list(
+            tool(
+                &mut t,
+                "run",
+                if app.running { "Pause" } else { "Live" },
+                if app.running { UiIcon.Pause } else { UiIcon.Play },
+                UiTone.Success,
+            ),
+            tool(&mut t, "step", "1 hour", UiIcon.ChevronRight, UiTone.Primary),
+            tool(&mut t, "day", "1 day", UiIcon.Clock, UiTone.Primary),
+            tool(&mut t, "reset", "Reset", UiIcon.RotateCcw, UiTone.Neutral),
+            ui_spacer(&mut t, 1.0, 8.0, 0.0),
+            ui_label(&mut t, "seed_lbl", "World seed", muted),
+            ui_stepper(&mut t, "seed", to_f64(app.seed), 1.0, 99.0, 1.0, "seed"),
+            ui_label(&mut t, "pace_lbl", "Frames per hour", muted),
+            ui_stepper(&mut t, "pace", to_f64(app.pace), 1.0, 30.0, 1.0, "pace"),
+        ),
+    )
+}
+
+def taken_text(l: &Life) -> str {
+    var out = ""
+    for a in actions() {
+        val sep = if len(out) > 0 { ", " } else { "" }
+        out = out + sep + to_lower(action_name(&a)) + " " + to_str(l.taken[action_index(&a)])
+    }
+    out
+}
+
+def sidebar(t: UiTree, app: &App) -> i64 effect alloc {
+    val l = &app.life
+    val muted = UiStyle { fg: t.theme.fg_muted, font_size: 12.0 }
+    val items: list<i64> = list()
+    list_push(items, ui_label(&mut t, "ctl_cap", "Who chooses the actions", muted))
+    for i in 0..3 {
+        val c = controller_of(i)
+        list_push(
+            items,
+            ui_nav_item(
+                &mut t,
+                "controller_" + to_str(i),
+                controller_icon(&c),
+                controller_name(&c),
+                i == controller_index(&app.controller),
+                "",
+                "controller." + to_str(i),
+            ),
+        )
+    }
+    list_push(
+        items,
+        ui_toggle(
+            &mut t,
+            "safety_rules",
+            "Autopilot safety rules",
+            app.safety_rules,
+            UiTone.Success,
+        ),
+    )
+    list_push(items, ui_divider(&mut t, "This life"))
+    list_push(items, ui_label(&mut t, "fate", fate_text(l), muted))
+    list_push(
+        items,
+        ui_label(
+            &mut t,
+            "comfort",
+            "Comfortable " + to_str(l.comfortable) + " of " + to_str(l.tick) + " hours",
+            muted,
+        ),
+    )
+    list_push(
+        items,
+        ui_label(&mut t, "overrides", to_str(l.overrides) + " safety-rule overrides", muted),
+    )
+    list_push(items, ui_label(&mut t, "taken", taken_text(l), muted))
+    list_push(items, ui_divider(&mut t, "Log"))
+    val n = list_len(l.log)
+    if n == 0 {
+        list_push(items, ui_label(&mut t, "log_empty", "Nothing yet.", muted))
+    }
+    for i in max(0, n - LOG_SHOWN)..n {
+        list_push(items, ui_label(&mut t, "log_" + to_str(i), l.log[i], muted))
+    }
+    ui_card(
+        &mut t,
+        "sidebar",
+        UiStyle { padding: 12.0, gap: 8.0, scrollable: true, overflow_clip: true },
+        items,
+    )
+}
+
+def stat_row(t: UiTree, app: &App) -> i64 effect alloc {
+    val l = &app.life
+    val b = l.body
+    val era = era_now(l)
+    val c = climate(&era)
+    val n = list_len(l.history.ambient)
+    val ambient = l.history.ambient[n - 1]
+    ui_grid(
+        &mut t,
+        "stats",
+        4,
+        10.0,
+        list(
+            ui_stat_card(
+                &mut t,
+                "s_era",
+                StatSpec {
+                    title: "Climate",
+                    value: fixed(ambient, 1) + " °C",
+                    delta: era_name(&era)
+                        + ": food "
+                        + fixed(c.food, 1)
+                        + ", hazard "
+                        + fixed(c.hazard, 1),
+                    positive: era_index(&era) == 0,
+                    icon: UiIcon.Globe,
+                    tone: era_tone(&era),
+                },
+            ),
+            ui_stat_card(
+                &mut t,
+                "s_energy",
+                StatSpec {
+                    title: "Energy",
+                    value: fixed(b.energy, 1),
+                    delta: "preferred 50 or more",
+                    positive: b.energy >= 50.0,
+                    icon: UiIcon.Bolt,
+                    tone: UiTone.Warning,
+                },
+            ),
+            ui_stat_card(
+                &mut t,
+                "s_temp",
+                StatSpec {
+                    title: "Core temperature",
+                    value: fixed(b.temp, 2) + " °C",
+                    delta: "preferred 36 to 38 °C",
+                    positive: b.temp >= 36.0 && b.temp <= 38.0,
+                    icon: UiIcon.Activity,
+                    tone: UiTone.Danger,
+                },
+            ),
+            ui_stat_card(
+                &mut t,
+                "s_integrity",
+                StatSpec {
+                    title: "Integrity",
+                    value: fixed(b.integrity, 1),
+                    delta: "preferred 80 or more",
+                    positive: b.integrity >= 80.0,
+                    icon: UiIcon.Shield,
+                    tone: UiTone.Success,
+                },
+            ),
+        ),
+    )
+}
+
+def organism_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val l = &app.life
+    val canvas = ui_card(
+        &mut t,
+        "world",
+        UiStyle {
+            min_h: 300.0,
+            flex: 1.0,
+            radius: 12.0,
+            border_width: 1.0,
+            border: t.theme.border,
+        },
+        list(),
+    )
+    val share = if l.tick == 0 { 0.0 } else { 100.0 * to_f64(l.comfortable) / to_f64(l.tick) }
+    ui_col(
+        &mut t,
+        "page_organism",
+        UiStyle { gap: 10.0, flex: 1.0 },
+        list(
+            stat_row(&mut t, app),
+            canvas,
+            ui_progress_bar(
+                &mut t,
+                "comfort_bar",
+                "Comfortable for " + fixed(share, 1) + "% of the hours lived",
+                share,
+                100.0,
+                UiTone.Success,
+            ),
+        ),
+    )
+}
+
+def series(
+    t: UiTree,
+    key: &str,
+    label: &str,
+    ys: &list<f64>,
+    xs: &list<f64>,
+    tone: UiTone,
+    min_h: f64,
+) -> i64 effect alloc {
+    ui_line_chart(
+        &mut t,
+        key,
+        ChartSeries {
+            label: label.clone(),
+            xs: xs.clone(),
+            ys: ys.clone(),
+            tone: tone,
+            fill: false,
+        },
+        UiStyle { min_h: min_h, flex: 1.0 },
+    )
+}
+
+/// `xs`, one value per hour, averaged over the 24 hours up to each hour,
+/// leaving out the first day, when the newborn model's first guesses dwarf
+/// everything after: the hours (from 47) and the means. Before hour 47
+/// there is only a flat point at hour 0.
+pub def daily_mean(xs: &list<f64>) -> (list<f64>, list<f64>) {
+    val hours: list<f64> = list()
+    val means: list<f64> = list()
+    var sum = 0.0
+    for i in 0..list_len(xs) {
+        if i >= DAY {
+            sum = sum + xs[i]
+        }
+        if i >= 2 * DAY {
+            sum = sum - xs[i - DAY]
+        }
+        if i >= 2 * DAY - 1 {
+            list_push(hours, to_f64(i))
+            list_push(means, sum / to_f64(DAY))
+        }
+    }
+    if list_len(hours) == 0 {
+        return (list(0.0), list(0.0))
+    }
+    (hours, means)
+}
+
+def vitals_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val h = &app.life.history
+    ui_grid(
+        &mut t,
+        "page_vitals",
+        2,
+        10.0,
+        list(
+            series(
+                &mut t,
+                "chart_energy",
+                "Energy, by hour",
+                &h.energy,
+                &h.ticks,
+                UiTone.Warning,
+                290.0,
+            ),
+            series(
+                &mut t,
+                "chart_temp",
+                "Core temperature, °C",
+                &h.temp,
+                &h.ticks,
+                UiTone.Danger,
+                290.0,
+            ),
+            series(
+                &mut t,
+                "chart_integrity",
+                "Integrity",
+                &h.integrity,
+                &h.ticks,
+                UiTone.Success,
+                290.0,
+            ),
+            series(
+                &mut t,
+                "chart_ambient",
+                "Climate temperature, °C",
+                &h.ambient,
+                &h.ticks,
+                UiTone.Primary,
+                290.0,
+            ),
+        ),
+    )
+}
+
+def learning_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val l = &app.life
+    val no_actions: list<i64> = list()
+    if controller_index(&l.controller) == 2 {
+        val banner = ui_banner(
+            &mut t,
+            "no_model",
+            "The reflex rules use no model: choose the learner or the frozen autopilot.",
+            UiTone.Primary,
+            &no_actions,
+        )
+        return ui_col(&mut t, "page_learning", UiStyle { gap: 10.0, flex: 1.0 }, list(banner))
+    }
+    val h = &l.history
+    val (s_hours, surprise) = daily_mean(&h.surprise)
+    val (r_hours, risk) = daily_mean(&h.risk)
+    val charts = ui_grid(
+        &mut t,
+        "learning_charts",
+        2,
+        10.0,
+        list(
+            series(
+                &mut t,
+                "chart_surprise",
+                "How wrong the model was about each hour, mean of 24",
+                &surprise,
+                &s_hours,
+                UiTone.Accent,
+                250.0,
+            ),
+            series(
+                &mut t,
+                "chart_risk",
+                "Predicted risk of the actions taken, mean of 24",
+                &risk,
+                &r_hours,
+                UiTone.Warning,
+                250.0,
+            ),
+        ),
+    )
+    val rows: list<list<str>> = list()
+    for a in actions() {
+        val believed = believed_change(l, &a)
+        val truth = true_change(l, &a)
+        list_push(
+            rows,
+            list(
+                action_name(&a),
+                signed(believed[0]),
+                signed(truth[0]),
+                signed(believed[1]),
+                signed(truth[1]),
+                signed(believed[2]),
+                signed(truth[2]),
+            ),
+        )
+    }
+    val table = ui_data_grid(
+        &mut t,
+        "beliefs",
+        &UiGridModel {
+            columns: list(
+                "Action",
+                "Energy: model",
+                "true",
+                "Temp °C: model",
+                "true",
+                "Integrity: model",
+                "true",
+            ),
+            total: 5,
+            view: ui_viewport(UiViewport { rows: 5 }, 5),
+        },
+        |i: i64| rows[i].clone(),
+    )
+    val frozen = controller_index(&l.controller) == 1 && !l.pilot.learning
+    val caption = if frozen {
+        "What each action would do in the next hour: the model stopped learning at hour 150."
+    } else {
+        "What each action would do in the next hour, as the model believes and in truth."
+    }
+    ui_col(
+        &mut t,
+        "page_learning",
+        UiStyle { gap: 10.0, flex: 1.0, scrollable: true, overflow_clip: true },
+        list(
+            charts,
+            ui_label(
+                &mut t,
+                "beliefs_cap",
+                caption,
+                UiStyle { font_size: 13.0, bold: true, fg: t.theme.fg },
+            ),
+            table,
+        ),
+    )
+}
+
+def trials_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val no_actions: list<i64> = list()
+    val muted = UiStyle { fg: t.theme.fg_muted, font_size: 12.0 }
+    val controls = ui_row(
+        &mut t,
+        "trial_controls",
+        UiStyle { gap: 10.0 },
+        list(
+            tool(&mut t, "trials.run", "Run trials", UiIcon.Play, UiTone.Success),
+            ui_label(&mut t, "trial_first_lbl", "First seed", muted),
+            ui_stepper(
+                &mut t,
+                "trial_first",
+                to_f64(app.trial_first),
+                1.0,
+                99.0,
+                1.0,
+                "trial_first",
+            ),
+            ui_label(&mut t, "trial_seeds_lbl", "Seeds", muted),
+            ui_stepper(
+                &mut t,
+                "trial_seeds",
+                to_f64(app.trial_seeds),
+                1.0,
+                40.0,
+                1.0,
+                "trial_seeds",
+            ),
+            ui_label(
+                &mut t,
+                "trial_note",
+                "Seeds 1 to 20 were used for tuning; 21 to 40 were not.",
+                muted,
+            ),
+        ),
+    )
+    val trials = &app.trials
+    val n = list_len(trials)
+    if n == 0 {
+        val banner = ui_banner(
+            &mut t,
+            "no_trials",
+            "No trials yet: press Run trials to live each world with every controller.",
+            UiTone.Primary,
+            &no_actions,
+        )
+        return ui_col(
+            &mut t,
+            "page_trials",
+            UiStyle { gap: 10.0, flex: 1.0 },
+            list(controls, banner),
+        )
+    }
+    val labels = list("Learner", "Frozen", "Reflex")
+    val alive: list<f64> = list()
+    val hours: list<f64> = list()
+    val comfort: list<f64> = list()
+    for c in 0..3 {
+        list_push(alive, to_f64(alive_count(trials, c)))
+        list_push(hours, mean_hours(trials, c))
+        list_push(comfort, comfort_percent(trials, c))
+    }
+    val charts = ui_grid(
+        &mut t,
+        "trial_charts",
+        3,
+        10.0,
+        list(
+            ui_bar_chart(
+                &mut t,
+                "chart_alive",
+                BarChartSpec {
+                    title: "Alive at hour 2000",
+                    labels: labels.clone(),
+                    values: alive,
+                    tone: UiTone.Success,
+                },
+            ),
+            ui_bar_chart(
+                &mut t,
+                "chart_hours",
+                BarChartSpec {
+                    title: "Mean hours lived",
+                    labels: labels.clone(),
+                    values: hours,
+                    tone: UiTone.Primary,
+                },
+            ),
+            ui_bar_chart(
+                &mut t,
+                "chart_comfort",
+                BarChartSpec {
+                    title: "Comfortable, % of hours lived",
+                    labels: labels,
+                    values: comfort,
+                    tone: UiTone.Accent,
+                },
+            ),
+        ),
+    )
+    val view = ui_viewport(app.trials_view, n)
+    val rows: list<list<str>> = list()
+    for i in view.first..min(n, view.first + view.rows) {
+        val tr = &trials[i]
+        val fate = when &tr.death {
+            some(d) => death_name(d)
+                + " in the "
+                + to_lower(era_name(&era_at(&schedule(tr.seed), tr.ticks - 1))),
+            none => "alive",
+        }
+        list_push(
+            rows,
+            list(
+                to_str(tr.seed),
+                controller_name(&tr.controller),
+                fate,
+                to_str(tr.ticks),
+                percent_of(tr.comfortable, tr.ticks),
+                to_str(tr.overrides),
+            ),
+        )
+    }
+    val first = view.first
+    val table = ui_data_grid(
+        &mut t,
+        "trials",
+        &UiGridModel {
+            columns: list("Seed", "Controller", "Fate", "Hours", "Comfortable", "Overrides"),
+            total: n,
+            view: view,
+        },
+        |i: i64| rows[i - first].clone(),
+    )
+    ui_col(
+        &mut t,
+        "page_trials",
+        UiStyle { gap: 10.0, flex: 1.0, scrollable: true, overflow_clip: true },
+        list(
+            controls,
+            charts,
+            ui_label(
+                &mut t,
+                "trials_cap",
+                trials_summary(trials),
+                UiStyle { font_size: 13.0, bold: true, fg: t.theme.fg },
+            ),
+            table,
+        ),
+    )
+}
+
+/// The whole window.
+pub def app_view(t: UiTree, app: &App) -> i64 effect alloc {
+    val page = when &app.page {
+        Page.Organism => organism_page(&mut t, app),
+        Page.Vitals => vitals_page(&mut t, app),
+        Page.Learning => learning_page(&mut t, app),
+        Page.Trials => trials_page(&mut t, app),
+    }
+    val tabs = ui_tabs(
+        &mut t,
+        "pages",
+        list("Organism", "Vitals", "Learning", "Trials"),
+        page_index(&app.page),
+        UiTone.Accent,
+        "pages",
+    )
+    val main = ui_col(&mut t, "main", UiStyle { gap: 10.0, flex: 1.0 }, list(tabs, page))
+    val body = ui_split_pane(&mut t, "split", 0.25, sidebar(&mut t, app), main)
+    val about = ui_modal(
+        &mut t,
+        "about_modal",
+        "About the organism",
+        app.about,
+        "about.close",
+        list(
+            ui_label(
+                &mut t,
+                "about_1",
+                "A simulated organism must keep its energy, core temperature and",
+                UiStyle {},
+            ),
+            ui_label(
+                &mut t,
+                "about_2",
+                "integrity in range while the climate changes without warning, and",
+                UiStyle {},
+            ),
+            ui_label(
+                &mut t,
+                "about_3",
+                "with it what each action does. The learner is the std.ais autopilot:",
+                UiStyle {},
+            ),
+            ui_label(
+                &mut t,
+                "about_4",
+                "it learns what its actions do as it lives. The frozen autopilot stops",
+                UiStyle {},
+            ),
+            ui_label(
+                &mut t,
+                "about_5",
+                "learning after the first era; the reflex rules were written by hand.",
+                UiStyle {},
+            ),
+            ui_label(
+                &mut t,
+                "about_6",
+                "Four safety rules bind both autopilots unless switched off.",
+                UiStyle {},
+            ),
+            tool(&mut t, "about.close", "Close", UiIcon.Check, UiTone.Accent),
+        ),
+    )
+    ui_col(
+        &mut t,
+        "root",
+        UiStyle { padding: 14.0, gap: 10.0, flex: 1.0 },
+        list(header(&mut t, app), toolbar(&mut t, app), body, about),
+    )
+}
+
+// ---------------------------------------------------------------- canvas --
+
+def mix(a: i64, b: i64, f: f64) -> i64 {
+    a + floor(to_f64(b - a) * clamp(f, 0.0, 1.0) + 0.5) to i64
+}
+
+def blend(a: UiColor, b: UiColor, f: f64) -> UiColor {
+    rgba(mix(a.r, b.r, f), mix(a.g, b.g, f), mix(a.b, b.b, f), mix(a.a, b.a, f))
+}
+
+/// An era's colour on the timeline.
+def era_color(e: &Era) -> UiColor {
+    when e {
+        Era.Temperate => rgba(34, 197, 94, 255),
+        Era.Heatwave => rgba(249, 115, 22, 255),
+        Era.Freeze => rgba(125, 211, 252, 255),
+        Era.Storm => rgba(100, 116, 139, 255),
+    }
+}
+
+/// The sky at the top and at the horizon.
+def sky_colors(e: &Era, light: bool) -> (UiColor, UiColor) {
+    when e {
+        Era.Temperate => if light {
+            (rgba(125, 190, 255, 255), rgba(225, 240, 255, 255))
+        } else {
+            (rgba(15, 30, 60, 255), rgba(40, 70, 110, 255))
+        },
+        Era.Heatwave => if light {
+            (rgba(255, 160, 80, 255), rgba(255, 230, 170, 255))
+        } else {
+            (rgba(60, 20, 10, 255), rgba(140, 60, 20, 255))
+        },
+        Era.Freeze => if light {
+            (rgba(190, 215, 240, 255), rgba(245, 250, 255, 255))
+        } else {
+            (rgba(20, 30, 50, 255), rgba(60, 80, 110, 255))
+        },
+        Era.Storm => if light {
+            (rgba(90, 100, 115, 255), rgba(160, 170, 180, 255))
+        } else {
+            (rgba(12, 14, 20, 255), rgba(45, 50, 62, 255))
+        },
+    }
+}
+
+def ground_color(e: &Era, light: bool) -> UiColor {
+    when e {
+        Era.Temperate => if light { rgba(120, 180, 90, 255) } else { rgba(30, 70, 40, 255) },
+        Era.Heatwave => if light { rgba(220, 180, 110, 255) } else { rgba(90, 64, 30, 255) },
+        Era.Freeze => if light { rgba(235, 242, 250, 255) } else { rgba(150, 165, 185, 255) },
+        Era.Storm => if light { rgba(80, 110, 80, 255) } else { rgba(25, 40, 30, 255) },
+    }
+}
+
+/// The body's colour: blue when cold, green at 37 °C, red when hot.
+pub def temp_color(temp: f64) -> UiColor {
+    val cold = rgba(59, 130, 246, 255)
+    val fine = rgba(34, 197, 94, 255)
+    val hot = rgba(239, 68, 68, 255)
+    if temp < 37.0 {
+        blend(fine, cold, (37.0 - temp) / 4.0)
+    } else {
+        blend(fine, hot, (temp - 37.0) / 4.0)
+    }
+}
+
+/// Where weather mark `k` is, as fractions of the sky's width and height,
+/// after falling `drop` hundredths of the sky: spread out, the same each
+/// time for the same hour.
+def scatter(k: i64, drop: i64) -> (f64, f64) {
+    val fx = to_f64((k * 37 + 11) % 97) / 97.0
+    val fall = to_f64((k * k * 13 + k * 7 + 29 + drop) % 89) / 89.0
+    (fx, fall)
+}
+
+/// Weather marks the canvas draws for an era: the sun, the sun and 8 rays,
+/// 16 snowflakes, or 16 streaks of rain.
+pub def weather_marks(e: &Era) -> i64 {
+    when e {
+        Era.Temperate => 1,
+        Era.Heatwave => 9,
+        Era.Freeze => 16,
+        Era.Storm => 16,
+    }
+}
+
+/// The organism in its world. Along the top, the life's eras, past and to
+/// come, and a cursor at the present hour. Below, the sky and ground of the
+/// present era with its temperature this hour, the eras' legend, its
+/// weather, and the
+/// organism: its size is its energy, its colour its core temperature, and
+/// the ring around it its integrity. A dome covers it while it shelters.
+/// Under it, the action it took or how it died.
+pub def paint_world(buf: DrawBuffer, r: UiRect, app: &App) -> DrawBuffer effect ffi, alloc {
+    if r.w < 200.0 || r.h < 160.0 || app.about || page_index(&app.page) != 0 {
+        return buf
+    }
+    val l = &app.life
+    val ink = if app.light { rgba(15, 23, 42, 255) } else { rgba(241, 245, 249, 255) }
+    var b = draw_cmd_push_clip(buf, r)
+    // The eras of the whole life.
+    val tx = r.x + 16.0
+    val tw = r.w - 32.0
+    val ty = r.y + 12.0
+    val th = 12.0
+    val span = to_f64(LIFESPAN)
+    for s in l.spells {
+        b = draw_cmd_round_rect(
+            b,
+            UiRect {
+                x: tx + tw * to_f64(s.start) / span,
+                y: ty,
+                w: tw * to_f64(s.ticks) / span,
+                h: th,
+            },
+            0.0,
+            UiStyle { bg: era_color(&s.era) },
+        )
+    }
+    val nx = tx + tw * to_f64(l.tick) / span
+    b = draw_cmd_line(b, UiRect { x: nx, y: ty - 4.0, w: nx, h: ty + th + 4.0 }, ink, 2.0, false)
+    // Sky and ground.
+    val era = era_now(l)
+    val sx = tx
+    val sy = ty + th + 12.0
+    val sw = tw
+    val sh = r.y + r.h - 12.0 - sy
+    val horizon = sy + sh * 0.68
+    val (top, low) = sky_colors(&era, app.light)
+    b = draw_cmd_linear_gradient(
+        b,
+        UiRect { x: sx, y: sy, w: sw, h: horizon - sy },
+        UiRadii { tl: 10.0, tr: 10.0 },
+        sx,
+        sy,
+        sx,
+        horizon,
+        0,
+        &list(
+            UiGradientStop { offset: 0.0, color: top },
+            UiGradientStop { offset: 1.0, color: low },
+        ),
+    )
+    b = draw_cmd_round_rect(
+        b,
+        UiRect { x: sx, y: horizon, w: sw, h: sy + sh - horizon },
+        0.0,
+        UiStyle { bg: ground_color(&era, app.light) },
+    )
+    val n = list_len(l.history.ambient)
+    val label = era_name(&era) + ", " + fixed(l.history.ambient[n - 1], 1) + " °C"
+    b = draw_cmd_text(
+        b,
+        UiRect { x: sx + 12.0, y: sy + 10.0, w: sw * 0.5, h: 22.0 },
+        &label,
+        UiStyle { fg: ink, font_size: 15.0, bold: true },
+    )
+    // The timeline's legend, at the foot of the ground.
+    for e in 0..4 {
+        val lx = sx + 12.0 + to_f64(e) * 104.0
+        val ly = sy + sh - 24.0
+        b = draw_cmd_round_rect(
+            b,
+            UiRect { x: lx, y: ly + 3.0, w: 12.0, h: 12.0 },
+            2.0,
+            UiStyle { bg: era_color(&era_of(e)) },
+        )
+        val name = era_name(&era_of(e))
+        b = draw_cmd_text(
+            b,
+            UiRect { x: lx + 18.0, y: ly, w: 84.0, h: 18.0 },
+            &name,
+            UiStyle { fg: ink, font_size: 12.0 },
+        )
+    }
+    // Weather, moving with the hour.
+    val tick = to_f64(l.tick)
+    val sun_x = sx + sw - 70.0
+    val sun_y = sy + 52.0
+    when era {
+        Era.Temperate => {
+            b = draw_cmd_circle(b, sun_x, sun_y, 22.0, UiStyle { bg: rgba(250, 204, 21, 255) })
+        },
+        Era.Heatwave => {
+            b = draw_cmd_circle(b, sun_x, sun_y, 30.0, UiStyle { bg: rgba(254, 240, 138, 255) })
+            for k in 0..8 {
+                val a = to_f64(k) * 0.7853981634 + tick * 0.05
+                b = draw_cmd_line(
+                    b,
+                    UiRect {
+                        x: sun_x + 38.0 * cos(a),
+                        y: sun_y + 38.0 * sin(a),
+                        w: sun_x + 54.0 * cos(a),
+                        h: sun_y + 54.0 * sin(a),
+                    },
+                    rgba(254, 240, 138, 255),
+                    3.0,
+                    false,
+                )
+            }
+        },
+        Era.Freeze => {
+            for k in 0..16 {
+                val (fx, fall) = scatter(k, l.tick * 5)
+                b = draw_cmd_circle(
+                    b,
+                    sx + 10.0 + (sw - 20.0) * fx,
+                    sy + 8.0 + (horizon - sy - 16.0) * fall,
+                    3.0,
+                    UiStyle { bg: rgba(255, 255, 255, 230) },
+                )
+            }
+        },
+        Era.Storm => {
+            for k in 0..16 {
+                val (fx, fall) = scatter(k, l.tick * 9)
+                val x = sx + 20.0 + (sw - 40.0) * fx
+                val y = sy + 8.0 + (horizon - sy - 40.0) * fall
+                b = draw_cmd_line(
+                    b,
+                    UiRect { x: x, y: y, w: x - 8.0, h: y + 22.0 },
+                    rgba(147, 197, 253, 200),
+                    2.0,
+                    false,
+                )
+            }
+        },
+    }
+    // The organism.
+    val body = l.body
+    val fit = min(1.0, sh / 320.0)
+    val rad = (22.0 + 0.4 * body.energy) * fit
+    val cx = sx + sw / 2.0
+    val cy = horizon - rad * 0.4
+    if action_index(&l.last_action) == 2 && is_alive(l) {
+        b = draw_cmd_arc(
+            b,
+            cx,
+            cy,
+            rad + 20.0,
+            3.1415926536,
+            3.1415926536,
+            rgba(161, 98, 7, 255),
+            8.0,
+            true,
+        )
+    }
+    val skin = if is_alive(l) { temp_color(body.temp) } else { rgba(120, 120, 120, 255) }
+    val core = blend(skin, rgba(255, 255, 255, 255), 0.55)
+    b = draw_cmd_radial_gradient(
+        b,
+        UiRect { x: cx - rad, y: cy - rad, w: rad * 2.0, h: rad * 2.0 },
+        UiRadii { tl: rad, tr: rad, br: rad, bl: rad },
+        cx - rad * 0.3,
+        cy - rad * 0.3,
+        rad * 1.3,
+        0,
+        &list(
+            UiGradientStop { offset: 0.0, color: core },
+            UiGradientStop { offset: 1.0, color: skin },
+        ),
+    )
+    b = draw_cmd_arc(
+        b,
+        cx,
+        cy,
+        rad + 6.0,
+        -1.5707963268,
+        6.2831853072 * body.integrity / 100.0,
+        ink,
+        4.0,
+        true,
+    )
+    val caption = when &l.death {
+        some(d) => "died: " + death_name(d) + " at hour " + to_str(death_tick(d)),
+        none => if l.tick == 0 { "newborn" } else { action_name(&l.last_action) },
+    }
+    b = draw_cmd_text(
+        b,
+        UiRect { x: cx - 160.0, y: cy + rad + 12.0, w: 320.0, h: 22.0 },
+        &caption,
+        UiStyle { fg: ink, font_size: 15.0, bold: true, align: UiAlign.Center },
+    )
+    draw_cmd_pop_clip(b)
+}
+
+// ---------------------------------------------------------------- events --
+
+/// Apply what the last event did to the application state.
+pub def app_update(app: App, st: &UiState) -> App {
+    var a = app
+    val act = st.dispatched_action.clone()
+    if act == "run" {
+        if life_done(&a.life) {
+            a = reset(a)
+        }
+        a.running = !a.running
+        a.toast = ""
+    } else if act == "step" {
+        a.running = false
+        a = step_ticks(a, 1)
+    } else if act == "day" {
+        a.running = false
+        a = step_ticks(a, DAY)
+    } else if act == "reset" {
+        a = reset(a)
+    } else if act == "theme" {
+        a.light = !a.light
+    } else if act == "about" {
+        a.about = true
+    } else if act == "about.close" {
+        a.about = false
+    } else if act == "trials.run" {
+        a.trials = run_trials(a.trial_first, a.trial_seeds, &setup_of(&a))
+        a.trials_view = UiViewport { rows: 12 }
+        a.toast_title = "Trials done"
+        a.toast = trials_summary(&a.trials)
+    }
+    val picked = ui_action_index(act, "controller.")
+    if picked >= 0 && picked < 3 && picked != controller_index(&a.controller) {
+        a.controller = controller_of(picked)
+        a = reset(a)
+    }
+    if st.has_toggle_change && st.last_toggle_key == "safety_rules" {
+        a.safety_rules = st.last_toggle_val
+        // The trials were run with the other setting.
+        a.trials = list()
+        a = reset(a)
+    }
+    if ui_state_tab_changed(st, "pages") && st.extras.last_tab_idx >= 0 {
+        a.page = page_of(st.extras.last_tab_idx)
+    }
+    if st.has_slider_change && st.last_slider_key == "pace" {
+        a.pace = max(1, min(30, floor(st.last_slider_val + 0.5) to i64))
+    }
+    if st.has_slider_change && st.last_slider_key == "trial_seeds" {
+        a.trial_seeds = max(1, min(40, floor(st.last_slider_val + 0.5) to i64))
+    }
+    if st.has_slider_change && st.last_slider_key == "trial_first" {
+        a.trial_first = max(1, min(99, floor(st.last_slider_val + 0.5) to i64))
+    }
+    if st.has_slider_change && st.last_slider_key == "seed" {
+        val seed = max(1, min(99, floor(st.last_slider_val + 0.5) to i64))
+        if seed != a.seed {
+            a.seed = seed
+            a = reset(a)
+        }
+    }
+    a.trials_view = ui_view_action("trials", a.trials_view, list_len(a.trials), act)
+    a
+}

@@ -6,7 +6,7 @@
 //   - Bounded fixed-point scalar arithmetic
 //   - Deterministic single-cycle execution bounds
 
-pub def clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+pub const def clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
     if v < lo {
         return lo;
     };
@@ -22,12 +22,18 @@ pub def clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
 /// kp_scaled: proportional gain * 256
 /// kd_scaled: derivative gain * 256
 /// u_min, u_max: physical actuator effort limits
-pub def actuator_step(e: i64, de: i64, kp_scaled: i64, kd_scaled: i64, u_min: i64, u_max: i64) -> i64 {
+pub const def actuator_step(e: i64, de: i64, kp_scaled: i64, kd_scaled: i64, u_min: i64, u_max: i64) -> i64 {
     val raw_effort = (e * kp_scaled + de * kd_scaled) / 256;
     return clamp_i64(raw_effort, u_min, u_max);
 }
 
 def main() -> i64 {
+    // The four steps of the loop below, checked while compiling.
+    static_assert(actuator_step(120, -40, 384, 192, -100, 100) == 100, "150 is held at the limit")
+    static_assert(actuator_step(85, -35, 384, 192, -100, 100) == 100, "101 is held at the limit")
+    static_assert(actuator_step(42, -43, 384, 192, -100, 100) == 30)
+    static_assert(actuator_step(10, -32, 384, 192, -100, 100) == -9, "close to the target it brakes")
+
     var error_samples = [120, 85, 42, 10];
     var prev_error = 160;
     var accumulated_effort = 0;
@@ -41,8 +47,8 @@ def main() -> i64 {
         accumulated_effort = accumulated_effort + effort;
     };
 
-    // Component success: verified non-zero bounded control effort delivered
-    if accumulated_effort > 0 {
+    // 0 tells the board that the efforts add up to 100 + 100 + 30 - 9.
+    if accumulated_effort == 221 {
         return 0;
     } else {
         return 1;

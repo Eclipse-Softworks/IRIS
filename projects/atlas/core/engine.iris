@@ -1,0 +1,454 @@
+// Atlas native ABI. Times are real-valued days, costs are milliseconds.
+// The host owns persistence. All forecasting, assignment, and scorekeeping
+// happen here. State transitions are pure so a failed write can be retried.
+const TRACKS: i64 = 8
+const BASE: i64 = 2
+const LIVE: i64 = 7
+const FAST: i64 = 5
+const CAREFUL: i64 = 6
+
+copy record Observation {
+    day: f64,
+    bytes: f64,
+    work: f64,
+    count: f64,
+    selected: i64,
+    pressure: f64,
+}
+
+copy record History {
+    last: f64,
+    recent: f64,
+    long_term: f64,
+    gap: f64,
+    requests: f64,
+}
+
+def clip(x: f64, low: f64, high: f64) -> f64 {
+    if x < low {
+        return low
+    }
+    if x > high {
+        return high
+    }
+    return x
+}
+
+def read_event(v: &list<f64>) -> Observation effect alloc {
+    return Observation {
+        day: list_get(v, 0),
+        bytes: list_get(v, 1),
+        work: list_get(v, 2),
+        count: list_get(v, 3),
+        selected: list_get(v, 4) to i64,
+        pressure: list_get(v, 5),
+    }
+}
+
+def read_history(v: &list<f64>) -> History effect alloc {
+    return History {
+        last: list_get(v, 0),
+        recent: list_get(v, 1),
+        long_term: list_get(v, 2),
+        gap: list_get(v, 3),
+        requests: list_get(v, 4),
+    }
+}
+
+// Estimate two exponentially decayed request counts. A batch count is
+// incorporated AFTER admission. Future demand cannot affect the first miss.
+def learn(h: History, x: Observation) -> History {
+    val dt = x.day - h.last
+    val interval = dt / x.count
+    val avg = if h.requests <= 1.0 { interval } else { 0.7 * h.gap + 0.3 * interval }
+    return History {
+        last: x.day,
+        recent: h.recent * pow(0.5, dt / 7.0) + x.count,
+        long_term: h.long_term * pow(0.5, dt / 60.0) + x.count,
+        gap: if h.requests == 0.0 { 0.0 } else { avg },
+        requests: h.requests + x.count,
+    }
+}
+
+// Price a refill relative to the cost of occupying space. Jump to a longer
+// lease on demonstrated reuse. Keep costly renders through a quiet interval.
+def predict(h: History, x: Observation, careful: bool) -> f64 {
+    val dt = x.day - h.last
+    val recent = h.recent * pow(0.5, dt / 7.0)
+    val history = h.long_term * pow(0.5, dt / 60.0)
+    val density = clip(x.work / (1.0 + x.bytes / 65536.0), 0.0, 250.0)
+    val demand = clip(0.65 * recent + 0.35 * history, 0.0, 16.0)
+    val cost = 5.0 * sqrt(density)
+    val cold = if careful { 40.0 } else { 15.0 }
+    val reuse = clip(2.0 * h.gap, 0.0, 120.0)
+    val warm = if careful { 120.0 } else { 75.0 }
+    val floor_days = if history >= 0.25 { warm + reuse } else { cold }
+    val estimate = floor_days + cost + 8.0 * demand
+    val strain = clip((x.pressure - 0.75) * 2.0, 0.0, 0.5)
+    val days = clip(estimate * (1.0 - strain), 7.0, 365.0)
+    return to_f64(days to i64)
+}
+
+def lease(track: i64, lean: f64, reserve: f64) -> f64 {
+    if track == 0 {
+        return 30.0
+    }
+    if track == 1 {
+        return 60.0
+    }
+    if track == 3 {
+        return 180.0
+    }
+    if track == 4 {
+        return 365.0
+    }
+    if track == FAST {
+        return lean
+    }
+    if track == CAREFUL {
+        return reserve
+    }
+    return 90.0
+}
+
+def valid(h: History, x: Observation) -> bool {
+    return x.day >= h.last
+        && x.day >= 0.0
+        && x.day <= 10000000.0
+        && x.bytes >= 1.0
+        && x.bytes <= 1099511627776.0
+        && x.work > 0.0
+        && x.work <= 3600000.0
+        && x.count >= 1.0
+        && x.count <= 1000000000.0
+        && x.pressure >= 0.0
+        && x.pressure <= 1.0
+        && (x.selected == BASE || x.selected == FAST || x.selected == CAREFUL)
+}
+
+// A second visit on a later day is evidence of reuse, even on a cache hit.
+// Extend only when the gain justifies a metadata write. Never revoke a lease.
+def next_deadline(prior: f64, mode: i64, days: f64, elapsed: f64, now: f64) -> f64 {
+    val target = now + days
+    if prior <= now {
+        return target
+    }
+    if (mode == FAST || mode == CAREFUL) && elapsed >= 1.0 && target >= prior + 30.0 {
+        return target
+    }
+    return prior
+}
+
+/// The first five fields are per-object history. Next come eight deadlines,
+/// then eight rows of cumulative fills, work, byte-days and object-days.
+/// The final two fields are the proposed lifetimes for a fill now.
+pub def atlas_step(
+    event: &list<f64>,
+    state: &list<f64>,
+    totals: &list<f64>,
+) -> list<f64> effect alloc {
+    val out: list<f64> = list()
+    if list_len(event) != 6 || list_len(state) != 13 || list_len(totals) != 32 {
+        return out
+    }
+    val x = read_event(event)
+    val old = read_history(state)
+    if !valid(old, x) {
+        return out
+    }
+    val h = learn(old, x)
+    val lean = predict(old, x, false)
+    val reserve = predict(old, x, true)
+    list_push(out, h.last)
+    list_push(out, h.recent)
+    list_push(out, h.long_term)
+    list_push(out, h.gap)
+    list_push(out, h.requests)
+    for i in 0..TRACKS {
+        val prior = list_get(state, 5 + i)
+        val mode = if i == LIVE { x.selected } else { i }
+        val deadline = next_deadline(
+            prior,
+            mode,
+            lease(mode, lean, reserve),
+            x.day - old.last,
+            x.day,
+        )
+        list_push(out, deadline)
+    }
+    for i in 0..TRACKS {
+        val fill = if list_get(state, 5 + i) <= x.day { 1.0 } else { 0.0 }
+        val start = if fill == 1.0 { x.day } else { list_get(state, 5 + i) }
+        val duration = list_get(out, 5 + i) - start
+        list_push(out, list_get(totals, 4 * i) + fill)
+        list_push(out, list_get(totals, 4 * i + 1) + x.work * fill)
+        list_push(out, list_get(totals, 4 * i + 2) + x.bytes * duration)
+        list_push(out, list_get(totals, 4 * i + 3) + duration)
+    }
+    list_push(out, lean)
+    list_push(out, reserve)
+    return out
+}
+
+copy record Score {
+    fills: f64,
+    work: f64,
+    space: f64,
+    objects: f64,
+}
+
+def score(v: &list<f64>, track: i64) -> Score effect alloc {
+    val j = track * 4
+    return Score {
+        fills: list_get(v, j),
+        work: list_get(v, j + 1),
+        space: list_get(v, j + 2),
+        objects: list_get(v, j + 3),
+    }
+}
+
+def within_budget(a: Score, b: Score) -> bool {
+    return a.fills <= b.fills && a.work <= b.work && a.space <= b.space && a.objects <= b.objects
+}
+
+def qualifies(a: Score, b: Score) -> bool {
+    return b.space > 0.0
+        && b.objects > 0.0
+        && within_budget(a, b)
+        && (a.space <= b.space * 0.95 || a.objects <= b.objects * 0.95)
+}
+
+def over_budget(a: Score, b: Score) -> bool {
+    return a.fills > b.fills * 1.05
+        || a.work > b.work * 1.05
+        || a.space > b.space * 1.05
+        || a.objects > b.objects * 1.05
+}
+
+def challenger(delta: &list<f64>, base: Score) -> i64 effect alloc {
+    val lean = score(delta, FAST)
+    val reserve = score(delta, CAREFUL)
+    if qualifies(lean, base) && (!qualifies(reserve, base) || lean.space <= reserve.space) {
+        return FAST
+    }
+    if qualifies(reserve, base) {
+        return CAREFUL
+    }
+    return BASE
+}
+
+// Require independent cohorts to agree on a material gain. Both must have
+// observed a full 90-day cycle and at least 30 days of subsequent requests.
+pub def atlas_calibrate(a: &list<f64>, b: &list<f64>) -> i64 effect alloc {
+    if list_len(a) != 33 || list_len(b) != 33 {
+        return BASE
+    }
+    val left = score(a, BASE)
+    val right = score(b, BASE)
+    if left.fills < 1000.0
+        || right.fills < 1000.0
+        || list_get(a, 32) < 120.0
+        || list_get(b, 32) < 120.0 {
+        return BASE
+    }
+    val candidate = challenger(a, left)
+    if challenger(b, right) != candidate {
+        return BASE
+    }
+    return candidate
+}
+
+// A cold 90-day cache cannot incur any repeat misses until day 90.
+// Monitor the absolute extra burden each week, then also check relative
+// costs across a complete retention cycle once the cache has warmed.
+pub def atlas_guard(week: &list<f64>, cycle: &list<f64>) -> i64 effect alloc {
+    if list_len(week) != 34 || list_len(cycle) != 33 {
+        return -3
+    }
+    val a = score(week, LIVE)
+    val b = score(week, BASE)
+    if a.fills - b.fills > list_get(week, 32) * 0.05
+        || a.work - b.work > list_get(week, 33) * 0.05
+        || a.space > b.space * 1.05
+        || a.objects > b.objects * 1.05 {
+        return -4
+    }
+    if list_get(cycle, 32) >= 120.0 && over_budget(score(cycle, LIVE), score(cycle, BASE)) {
+        return -5
+    }
+    return 7
+}
+
+// GreedyDual-Size with a capped frequency boost. Inflation advances when
+// an item leaves, so a formerly popular object cannot stay forever.
+pub def atlas_priority(inflation: f64, work: f64, bytes: f64, recent: f64) -> f64 {
+    return inflation + work * clip(recent, 1.0, 16.0) / (bytes + 1024.0)
+}
+
+// Stages 0 = shadow, 1 = 10% canary, 2 = active. A winner needs two
+// different windows, then a further window of canary evidence. The live
+// stream has its own deadlines, so old leases count even after a switch.
+def decision(
+    stage: i64,
+    track: i64,
+    streak: i64,
+    cooldown: i64,
+    reason: i64,
+) -> list<f64> effect alloc {
+    return list(to_f64(stage), to_f64(track), to_f64(streak), to_f64(cooldown), to_f64(reason))
+}
+
+/// Choose the next stage from observed interval totals. A negative reason
+/// rolls back. A cooldown prevents retrying a bad policy immediately.
+pub def atlas_review(control: &list<f64>, delta: &list<f64>) -> list<f64> effect alloc {
+    if list_len(control) != 6 || list_len(delta) != 32 {
+        return decision(0, BASE, 0, 2, -3)
+    }
+    val stage = list_get(control, 0) to i64
+    val track = list_get(control, 1) to i64
+    val streak = list_get(control, 2) to i64
+    val cooldown = list_get(control, 3) to i64
+    val eligible = list_get(control, 4) > 0.0
+    val matured = list_get(control, 5)
+    val base = score(delta, BASE)
+    val actual = score(delta, LIVE)
+    if stage < 0 || stage > 2 || (track != FAST && track != CAREFUL && track != BASE) {
+        return decision(0, BASE, 0, 2, -3)
+    }
+    if stage > 0 {
+        val current = score(delta, track)
+        if over_budget(actual, base) {
+            return decision(0, BASE, 0, 2, -1)
+        }
+        if over_budget(current, base) {
+            return decision(0, BASE, 0, 2, -2)
+        }
+        if stage == 1
+            && eligible
+            && matured >= 3.0
+            && qualifies(current, base)
+            && within_budget(actual, base) {
+            return decision(2, track, 0, 0, 3)
+        }
+        return decision(stage, track, 0, 0, 4)
+    }
+    if cooldown > 0 {
+        return decision(0, BASE, 0, cooldown - 1, 5)
+    }
+    if !eligible {
+        return decision(0, BASE, 0, 0, 6)
+    }
+    val winner = challenger(delta, base)
+    if winner == BASE {
+        return decision(0, BASE, 0, 0, 0)
+    }
+    if winner == track && streak == 1 {
+        return decision(1, winner, 0, 0, 2)
+    }
+    return decision(0, winner, 1, 0, 1)
+}
+
+/// Bucket assignment is stable per object. Manual pause always selects 90 days.
+pub def atlas_assign(stage: i64, track: i64, bucket: i64, paused: i64) -> i64 {
+    if paused != 0 || bucket < 0 || bucket >= 100 {
+        return BASE
+    }
+    if track != FAST && track != CAREFUL {
+        return BASE
+    }
+    if stage == 2 || (stage == 1 && bucket < 10) {
+        return track
+    }
+    return BASE
+}
+
+/// Version of the host and state layout, checked before every session.
+pub def atlas_version() -> i64 {
+    return 2
+}
+
+def test_calibration() -> i64 effect alloc, throw {
+    val sample: list<f64> = list()
+    for _i in 0..8 {
+        list_push(sample, 1500.0)
+        list_push(sample, 1500.0)
+        list_push(sample, 100.0)
+        list_push(sample, 100.0)
+    }
+    list_push(sample, 140.0)
+    list_set(sample, 26, 90.0)
+    assert(atlas_calibrate(sample, sample) == CAREFUL)
+    list_set(sample, 32, 90.0)
+    assert(atlas_calibrate(sample, sample) == BASE)
+    list_push(sample, 3000.0)
+    list_set(sample, 28, 1506.0)
+    val cycle: list<f64> = list()
+    for i in 0..33 { list_push(cycle, list_get(sample, i)) }
+    assert(atlas_guard(sample, cycle) == -4)
+    list_set(sample, 28, 1500.0)
+    assert(atlas_guard(sample, cycle) == 7)
+    list_set(cycle, 32, 140.0)
+    list_set(cycle, 28, 1600.0)
+    assert(atlas_guard(sample, cycle) == -5)
+    assert(atlas_priority(0.0, 2.0, 128.0, 4.0) > atlas_priority(0.0, 1.0, 128.0, 1.0))
+    return 0
+}
+
+def test_learning() -> i64 effect alloc, throw {
+    val state: list<f64> = list()
+    for _i in 0..13 { list_push(state, 0.0) }
+    val totals: list<f64> = list()
+    for _i in 0..32 { list_push(totals, 0.0) }
+    val first = atlas_step(list(0.0, 100.0, 1.0, 1.0, 5.0, 0.0), state, totals)
+    assert(list_len(first) == 47)
+    assert(list_get(first, 7) == 90.0)
+    assert(list_get(first, 12) == 19.0)
+    assert(list_get(first, 41) == 1.0 && list_get(first, 43) == 1900.0)
+    val second_state: list<f64> = list()
+    for i in 0..13 { list_push(second_state, list_get(first, i)) }
+    val second = atlas_step(list(19.0, 100.0, 1.0, 1.0, 5.0, 0.0), second_state, totals)
+    assert(list_get(second, 12) > 90.0)
+    assert(list_get(second, 7) == 90.0)
+    assert(list_get(second, 21) == 0.0 && list_get(second, 41) == 1.0)
+    val hit = atlas_step(list(2.0, 100.0, 1.0, 1.0, 5.0, 0.0), second_state, totals)
+    assert(list_get(hit, 41) == 0.0)
+    assert(list_get(hit, 12) > 19.0 && list_get(hit, 7) == 90.0)
+    assert(list_get(hit, 43) == (list_get(hit, 12) - 19.0) * 100.0)
+    assert(list_len(atlas_step(list(1.0), state, totals)) == 0)
+    return 0
+}
+
+def test_safety() -> i64 effect alloc, throw {
+    assert(atlas_assign(1, FAST, 9, 0) == FAST)
+    assert(atlas_assign(1, FAST, 10, 0) == BASE)
+    assert(atlas_assign(2, FAST, 0, 1) == BASE)
+    val delta: list<f64> = list()
+    for _i in 0..8 {
+        list_push(delta, 10.0)
+        list_push(delta, 10.0)
+        list_push(delta, 100.0)
+        list_push(delta, 10.0)
+    }
+    list_set(delta, 22, 80.0)
+    val candidate = atlas_review(list(0.0, 2.0, 0.0, 0.0, 1.0, 0.0), delta)
+    assert(list_get(candidate, 2) == 1.0)
+    val pilot = atlas_review(list(0.0, 5.0, 1.0, 0.0, 1.0, 0.0), delta)
+    assert(list_get(pilot, 0) == 1.0)
+    val waiting = atlas_review(list(1.0, 5.0, 0.0, 0.0, 1.0, 2.0), delta)
+    assert(list_get(waiting, 0) == 1.0)
+    val live = atlas_review(list(1.0, 5.0, 0.0, 0.0, 1.0, 3.0), delta)
+    assert(list_get(live, 0) == 2.0)
+    list_set(delta, 29, 11.0)
+    val reverted = atlas_review(list(2.0, 5.0, 0.0, 0.0, 1.0, 0.0), delta)
+    assert(list_get(reverted, 4) == -1.0)
+    return 0
+}
+
+def main() -> i64 effect io, alloc, throw {
+    assert(atlas_version() == 2)
+    assert(test_calibration() == 0)
+    assert(test_learning() == 0)
+    assert(test_safety() == 0)
+    println("Atlas verified learning, expiry, canary, activation and rollback")
+    return 0
+}

@@ -1,0 +1,2 @@
+# Required for source-folder and POST thumbnail rendering.
+Pillow==13.0.0

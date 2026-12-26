@@ -1,0 +1,29 @@
+{
+  "schema": "iris-evolution-program/2",
+  "program_id": "palantir_defense_edge_agent",
+  "entrypoints": [
+    {
+      "gateway": "inspect_frame",
+      "symbol": "inspect_frame",
+      "abi": "bytes_v1",
+      "concurrency": "parallel"
+    },
+    {
+      "gateway": "score_telemetry",
+      "symbol": "score_telemetry",
+      "abi": "batch_f64_v1",
+      "concurrency": "parallel"
+    },
+    {
+      "gateway": "classify_packet",
+      "symbol": "classify_packet",
+      "abi": "json_v1",
+      "concurrency": "exclusive"
+    }
+  ],
+  "state": {
+    "schema": "edge_state/1",
+    "snapshot_symbol": "snapshot",
+    "import_symbol": "restore"
+  }
+}

@@ -1,4 +1,5 @@
-bring std.llm /// Treat model output as data. Only the application selects an allowed action.
+// Treat model output as data. Only the application selects an allowed action.
+bring std.llm
 pub def allowed_action(response : LlmResponse) -> result<str,
 str> {
     if response.content == "status" {

@@ -1,0 +1,362 @@
+// pilot.iris -- decides by itself what to follow, and steers the close-up.
+//
+// It searches until something round is steady, follows the most interesting one,
+// waits where it should come out when it is hidden, and looks for another when it
+// stays away. Each decision comes with its reason, which the window shows.
+
+bring std.math
+bring "track.iris"
+
+pub choice Mode {
+    Searching,
+    Following(i64),
+    Waiting(i64, f64), // for this track, since this time
+}
+
+/// The part of the picture in the close-up: its middle, how many times it is
+/// enlarged, and how fast these change.
+pub copy record Look {
+    x: f64 = 96.0,
+    y: f64 = 54.0,
+    zoom: f64 = 1.0,
+    vx: f64 = 0.0,
+    vy: f64 = 0.0,
+    vz: f64 = 0.0,
+}
+
+pub record Pilot {
+    mode: Mode = Mode.Searching,
+    by_itself: bool = true, // it may change to something more interesting
+    since: f64 = 0.0, // when it chose this one
+    look: Look = Look {},
+    reason: str = "Looking for something round",
+    choices: i64 = 0, // how often it chose
+}
+
+// It stays with its choice this long, unless it is lost.
+const LOYAL: f64 = 3.0
+
+// Something else must be this much more interesting.
+const BETTER: f64 = 1.2
+pub const MAX_ZOOM: f64 = 5.0
+
+/// How much a track is worth following, from its size, its age, its speed and its
+/// distance from the edge of the picture.
+pub def interest(t: &Track, now: f64) -> f64 {
+    if !is_steady(t) {
+        return 0.0
+    }
+    val size = t.r / 26.0
+    val age = if now - t.born > 2.0 { 1.0 } else { (now - t.born) / 2.0 }
+    val speed = sqrt(track_vx(t) * track_vx(t) + track_vy(t) * track_vy(t))
+    val lively = if speed > 60.0 { 1.0 } else { speed / 60.0 }
+    val side = track_x(t) / to_f64(GRID_W)
+    val margin = if side < 0.5 { side } else { 1.0 - side }
+    val central = if margin > 0.15 {
+        1.0
+    } else if margin < 0.0 {
+        0.0
+    } else {
+        margin / 0.15
+    }
+    return size + 0.5 * age + 0.25 * lively + 0.25 * central
+}
+
+def best_track(tr: &Tracker, not: i64) -> option<Track> effect alloc {
+    var best: option<Track> = none()
+    var worth = 0.0
+    for t in tr.tracks {
+        val w = interest(t, tr.now)
+        if w > worth && t.id != not {
+            best = some(t.clone())
+            worth = w
+        }
+    }
+    return best
+}
+
+// Why this one: what stands out about it.
+def because(t: &Track, tr: &Tracker) -> str effect alloc {
+    var largest = true
+    var fastest = true
+    var others = 0
+    val speed = sqrt(track_vx(t) * track_vx(t) + track_vy(t) * track_vy(t))
+    for o in tr.tracks {
+        if o.id != t.id && is_steady(o) {
+            others = others + 1
+            if o.r > t.r {
+                largest = false
+            }
+            if sqrt(track_vx(o) * track_vx(o) + track_vy(o) * track_vy(o)) > speed {
+                fastest = false
+            }
+        }
+    }
+    val why = if others == 0 {
+        "the only one in view"
+    } else if largest && fastest {
+        "the largest and the fastest"
+    } else if largest {
+        "the largest"
+    } else if fastest {
+        "the fastest"
+    } else {
+        "steady and well in view"
+    }
+    return "Following " + label(t.id) + ": " + why
+}
+
+def chosen(p: Pilot, t: &Track, tr: &Tracker) -> Pilot effect alloc {
+    return Pilot {
+        mode: Mode.Following(t.id),
+        by_itself: p.by_itself,
+        since: tr.now,
+        look: p.look,
+        reason: because(t, tr),
+        choices: p.choices + 1,
+    }
+}
+
+def in_mode(p: Pilot, mode: Mode, reason: str) -> Pilot {
+    return Pilot {
+        mode: mode,
+        by_itself: p.by_itself,
+        since: p.since,
+        look: p.look,
+        reason: reason,
+        choices: p.choices,
+    }
+}
+
+/// Follows the track that the user picked, until it is lost.
+pub def pilot_pick(p: Pilot, id: i64, now: f64) -> Pilot {
+    return Pilot {
+        mode: Mode.Following(id),
+        by_itself: false,
+        since: now,
+        look: p.look,
+        reason: "Following " + label(id) + ": your choice",
+        choices: p.choices,
+    }
+}
+
+pub def pilot_by_itself(p: Pilot, on: bool) -> Pilot {
+    return Pilot {
+        mode: p.mode,
+        by_itself: on,
+        since: p.since,
+        look: p.look,
+        reason: p.reason,
+        choices: p.choices,
+    }
+}
+
+/// The track that it follows or waits for, or 0.
+pub def followed(p: &Pilot) -> i64 {
+    return when p.mode {
+        Mode.Searching => 0,
+        Mode.Following(id) => id,
+        Mode.Waiting(id, _) => id,
+    }
+}
+
+def decide(p: Pilot, tr: &Tracker) -> Pilot effect alloc {
+    val id = followed(&p)
+    if id == 0 {
+        return when best_track(tr, 0) {
+            some(t) => chosen(p, &t, tr),
+            none => in_mode(p, Mode.Searching, "Looking for something round"),
+        }
+    }
+    return when track_of(tr, id) {
+        none => {
+            // Lost: it is free to choose again, also after a choice of the user.
+            var free = pilot_by_itself(p, true)
+            free.mode = Mode.Searching
+            when best_track(tr, 0) {
+                some(t) => chosen(free, &t, tr),
+                none => in_mode(
+                    free,
+                    Mode.Searching,
+                    "Lost " + label(id) + ", looking for another",
+                ),
+            }
+        },
+        some(t) => when t.phase {
+            Phase.Hidden(since) => in_mode(
+                p,
+                Mode.Waiting(id, since),
+                label(id) + " is hidden, waiting where it should come out",
+            ),
+            _ => {
+                val back = when p.mode {
+                    Mode.Waiting(_, _) => true,
+                    _ => false
+                }
+                val why = if back {
+                    "Following " + label(id) + ": back in sight"
+                } else {
+                    p.reason.clone()
+                }
+                val now = in_mode(p, Mode.Following(id), why)
+                if now.by_itself && tr.now - now.since > LOYAL {
+                    if let some(o) = best_track(tr, id) {
+                        if interest(&o, tr.now) > BETTER * interest(&t, tr.now) {
+                            return chosen(now, &o, tr)
+                        }
+                    }
+                }
+                now
+            },
+        },
+    }
+}
+
+// One step of a spring without overshoot: the new place and speed.
+def spring(at: f64, speed: f64, goal: f64, stiff: f64, dt: f64) -> (f64, f64) {
+    val v = (speed + stiff * stiff * (goal - at) * dt)
+        / (1.0 + 2.0 * stiff * dt + stiff * stiff * dt * dt)
+    return (at + v * dt, v)
+}
+
+def clamped(v: f64, lo: f64, hi: f64) -> f64 {
+    return if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+def steer(k: Look, goal: (f64, f64, f64), dt: f64) -> Look {
+    val (gx, gy, gz) = goal
+    val (z, vz) = spring(k.zoom, k.vz, clamped(gz, 1.0, MAX_ZOOM), 3.5, dt)
+    val (x, vx) = spring(k.x, k.vx, gx, 9.0, dt)
+    val (y, vy) = spring(k.y, k.vy, gy, 9.0, dt)
+    // The close-up never shows more than the picture.
+    val zoom = clamped(z, 1.0, MAX_ZOOM)
+    val half_w = to_f64(GRID_W) * 0.5 / zoom
+    val half_h = to_f64(GRID_H) * 0.5 / zoom
+    return Look {
+        x: clamped(x, half_w, to_f64(GRID_W) - half_w),
+        y: clamped(y, half_h, to_f64(GRID_H) - half_h),
+        zoom: zoom,
+        vx: vx,
+        vy: vy,
+        vz: vz,
+    }
+}
+
+/// Decides and steers for the tracks of now, `dt` seconds after the last time.
+pub def pilot_step(p: Pilot, tr: &Tracker, dt: f64) -> Pilot effect alloc {
+    val d = decide(p, tr)
+    val goal = when track_of(tr, followed(&d)) {
+        some(t) => {
+            // A little ahead of it, because the spring lags behind.
+            val (x, y) = track_ahead(&t, 0.2)
+            (x, y, to_f64(GRID_H) * 0.28 / t.r)
+        },
+        none => {
+            // A slow sweep over the picture.
+            (96.0 + 40.0 * sin(tr.now * 0.7), 54.0 + 16.0 * sin(tr.now * 1.1), 1.7)
+        },
+    }
+    return Pilot {
+        mode: d.mode.clone(),
+        by_itself: d.by_itself,
+        since: d.since,
+        look: steer(d.look, goal, dt),
+        reason: d.reason.clone(),
+        choices: d.choices,
+    }
+}
+
+// ----- tests -----
+
+def ball(x: f64, r: f64) -> Round {
+    return Round { x: x, y: 50.0, r: r, score: 1.0, tint: Tint { r: r / 30.0, g: 0.5, b: 0.5 } }
+}
+
+def run(
+    p0: Pilot,
+    tr0: Tracker,
+    from: i64,
+    to: i64,
+    seen: |f64| -> list<Round>,
+) -> (Pilot, Tracker) effect alloc, throw {
+    var p = p0
+    var tr = tr0
+    for f in from..to {
+        val t = to_f64(f) / 30.0
+        tr = track_step(tr, &seen(t), t)
+        p = pilot_step(p, &tr, 1.0 / 30.0)
+    }
+    return (p, tr)
+}
+
+def test_it_searches_follows_and_waits() -> i64 {
+    val (p0, tr0) = run(Pilot {}, Tracker {}, 0, 15, |t: f64| list())
+    assert(followed(&p0) == 0 && p0.choices == 0)
+    // The larger of two is chosen, and the close-up reaches it.
+    val (p1, tr1) = run(p0, tr0, 15, 90, |t: f64| list(ball(50.0, 7.0), ball(110.0, 14.0)))
+    val big = unwrap(track_of(&tr1, followed(&p1)))
+    assert(big.r > 13.0, to_str(big.r))
+    assert(
+        abs(p1.look.x - 110.0) < 1.0 && abs(p1.look.y - 50.0) < 6.0 && p1.look.zoom > 1.2,
+        to_str(p1.look.x),
+    )
+    // Covered for a moment: it waits, and goes on with the same one.
+    val (p2, tr2) = run(p1.clone(), tr1.clone(), 90, 105, |t: f64| list(ball(50.0, 7.0)))
+    assert(
+        followed(&p2) == big.id
+            && (
+                when p2.mode {
+                    Mode.Waiting(_, _) => true,
+                    _ => false
+                }
+            ),
+        p2.reason,
+    )
+    val (p3, tr3) = run(p2, tr2, 105, 115, |t: f64| list(ball(50.0, 7.0), ball(110.0, 14.0)))
+    assert(
+        followed(&p3) == big.id && p3.reason == "Following " + label(big.id) + ": back in sight",
+        p3.reason,
+    )
+    // Gone for good: it takes the other one.
+    val wait = (PATIENCE * 30.0) to i64 + 5
+    val (p4, tr4) = run(p3, tr3, 115, 115 + wait, |t: f64| list(ball(50.0, 7.0)))
+    assert(followed(&p4) != big.id && followed(&p4) > 0, p4.reason)
+    assert(p4.reason == "Following " + label(followed(&p4)) + ": the only one in view", p4.reason)
+    // And nothing at all: it searches again.
+    val (p5, _) = run(p4, tr4, 115 + wait, 115 + 2 * wait, |t: f64| list())
+    assert(followed(&p5) == 0)
+    return 0
+}
+
+def both(t: f64) -> list<Round> {
+    return list(ball(50.0, 7.0), ball(130.0, 14.0))
+}
+
+def test_the_user_can_choose() -> i64 {
+    val (p1, tr1) = run(Pilot {}, Tracker {}, 0, 60, both)
+    val other = 3 - followed(&p1)
+    val (p2, tr2) = run(pilot_pick(p1, other, tr1.now), tr1, 60, 240, both)
+    assert(followed(&p2) == other && !p2.by_itself, p2.reason)
+    // By itself again it goes back to the larger one.
+    val (p3, _) = run(pilot_by_itself(p2, true), tr2, 240, 260, both)
+    assert(followed(&p3) == 3 - other, p3.reason)
+    return 0
+}
+
+def test_the_close_up_stays_in_the_picture() -> i64 {
+    var k = Look {}
+    for _ in 0..300 {
+        k = steer(k, (0.0, 0.0, 9.0), 1.0 / 30.0)
+    }
+    assert(
+        abs(k.zoom - MAX_ZOOM) < 0.01 && abs(k.x - 19.2) < 0.1 && abs(k.y - 10.8) < 0.1,
+        to_str(k.x) + " " + to_str(k.zoom),
+    )
+    return 0
+}

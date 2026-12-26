@@ -47,7 +47,7 @@ pub record TopModelsWindow[T, const N: usize] {
 }
 
 /// Type-state witness certifying corpus acquisition and block splitting.
-pub record CorpusReadyWitness {
+pub copy record CorpusReadyWitness {
     sources_count: i64,
     train_blocks: i64,
     val_blocks: i64,
@@ -275,7 +275,7 @@ def collect_top4_window(
 // CLI parsing
 // ---------------------------------------------------------------------------
 
-def with_string_flag(cfg: CliConfig, flag: str, v: str) -> CliConfig {
+def with_string_flag(cfg: &CliConfig, flag: &str, v: &str) -> CliConfig {
     return CliConfig {
         mode: if flag == "--mode" { v } else { cfg.mode },
         workers: cfg.workers,
@@ -291,7 +291,7 @@ def with_string_flag(cfg: CliConfig, flag: str, v: str) -> CliConfig {
     }
 }
 
-def with_num_flag(cfg: CliConfig, flag: str, n: i64) -> CliConfig {
+def with_num_flag(cfg: CliConfig, flag: &str, n: i64) -> CliConfig {
     return CliConfig {
         mode: cfg.mode,
         workers: if flag == "--workers" { n } else { cfg.workers },
@@ -328,7 +328,7 @@ def with_bool_flags(
     }
 }
 
-def require_flag_value(argv: list<str>, i: i64, flag: str) -> result<str, StageError> effect alloc {
+def require_flag_value(argv: &list<str>, i: i64, flag: &str) -> result<str, StageError> effect alloc {
     if i + 1 >= list_len(argv) {
         return err(StageError.InvalidArgs(concat(flag, " requires a value")))
     }
@@ -342,13 +342,13 @@ def step_cli_arg(
 ) -> result<(i64, CliConfig), StageError> effect alloc {
     val flag = list_get(argv, i)
     if flag == "--help" || flag == "-h" {
-        return ok((i + 1, with_bool_flags(cfg, cfg.offline, true, cfg.gui_mode)))
+        return ok((i + 1, with_bool_flags(cfg.clone(), cfg.offline, true, cfg.gui_mode)))
     }
     if flag == "--offline" {
-        return ok((i + 1, with_bool_flags(cfg, true, cfg.show_help, cfg.gui_mode)))
+        return ok((i + 1, with_bool_flags(cfg.clone(), true, cfg.show_help, cfg.gui_mode)))
     }
     if flag == "--gui" {
-        return ok((i + 1, with_bool_flags(cfg, cfg.offline, cfg.show_help, true)))
+        return ok((i + 1, with_bool_flags(cfg.clone(), cfg.offline, cfg.show_help, true)))
     }
     if flag == "--workers" || flag == "--epochs" || flag == "--steps" {
         val raw = require_flag_value(argv, i, flag)?
@@ -398,8 +398,8 @@ def validate_cli_config(cfg: CliConfig) -> result<CliConfig, StageError> {
 pub def parse_cli_args(argv: list<str>) -> result<CliConfig, StageError> effect alloc, throw {
     var cfg = CliConfig {}
     var i = 1
-    while i < list_len(argv) {
-        val step = step_cli_arg(argv, i, cfg)?
+    while i < list_len(argv.clone()) {
+        val step = step_cli_arg(argv.clone(), i, cfg)?
         i = step.0
         cfg = step.1
     }
@@ -428,7 +428,7 @@ def print_usage() -> i64 effect io {
 // ---------------------------------------------------------------------------
 
 def acquire_corpus_stage(
-    cfg: CliConfig,
+    cfg: &CliConfig,
 ) -> result<
     StageBox<CorpusReadyWitness, (list<str>, list<PlainBlock>, list<PlainBlock>)>,
     StageError
@@ -477,22 +477,22 @@ def acquire_classifier_stage(
         }
         val loaded = load_classifier_state(cfg.state_dir)?
         val cands: list<TrainedClassifier> = list()
-        list_push(cands, loaded)
+        list_push(cands, loaded.clone())
         val witness = ClassifierTrainedWitness {
-            winner_arch: loaded.arch_name,
+            winner_arch: loaded.arch_name.clone(),
             val_acc: loaded.val_acc,
             workers_used: 1,
         }
         return ok((seal_stage(witness, (loaded, cands)), ds))
     }
-    val trained = train_classifier_tournament(ds, cfg.workers, cfg.epochs)
+    val trained = train_classifier_tournament(ds.clone(), cfg.workers, cfg.epochs)
     val winner = trained.0
     val cands = trained.1
     if len(cfg.state_dir) > 0 {
         val _saved = save_classifier_state(cfg.state_dir, winner)?
     }
     val witness = ClassifierTrainedWitness {
-        winner_arch: winner.arch_name,
+        winner_arch: winner.arch_name.clone(),
         val_acc: winner.val_acc,
         workers_used: list_len(cands),
     }
@@ -565,9 +565,9 @@ def acquire_forge_stage(
     winner: TrainedClassifier,
 ) -> result<StageBox<ForgedCipherWitness, NeuralForgeArtifact>, StageError> effect fs, alloc, random, thread, throw, time {
     var art = if cfg.mode == "eval" {
-        build_loaded_forge_artifact(cfg, key)?
+        build_loaded_forge_artifact(cfg.clone(), key.clone())?
     } else {
-        train_neural_forge(train_blocks, key, default_forge_config(cfg.forge_steps), cfg.workers)
+        train_neural_forge(train_blocks, key.clone(), default_forge_config(cfg.forge_steps), cfg.workers)
     }
     if cfg.mode != "eval" && len(cfg.state_dir) > 0 {
         val _saved = save_forge_kernel(cfg.state_dir, art.kernel)?
@@ -588,8 +588,8 @@ def build_hkt_diagnostics(
     forge: NeuralForgeArtifact,
     witness: ForgedCipherWitness,
 ) -> str effect alloc, io {
-    val win4 = collect_top4_window(cands)
-    val cand_box = passthrough_hkt(ListBox { items: cands })
+    val win4 = collect_top4_window(cands.clone())
+    val cand_box = passthrough_hkt(ListBox { items: cands.clone() })
     val single = map_single_gen(
         SingleBox { value: winner },
         |c: TrainedClassifier| c.arch_name,
@@ -599,7 +599,7 @@ def build_hkt_diagnostics(
     val opt_box = OptionBox { maybe: some(witness) }
     val top_arch = if win4.len > 0 { win4.slots[0].arch_name } else { "none" }
     val forge_summary = render_bounded(SingleBox { value: forge })
-    return f"top4={win4.len} best={top_arch} kind={cand_box.container_kind()} n={cand_box.cardinality()} live={cand_box.is_populated()} opt={opt_box.cardinality()} winner={single.value} forge={forge_summary} rt={rt_count} cands={render_bounded(cands)}"
+    return f"top4={win4.len} best={top_arch} kind={cand_box.clone().container_kind()} n={cand_box.clone().cardinality()} live={cand_box.is_populated()} opt={opt_box.cardinality()} winner={single.value} forge={forge_summary} rt={rt_count} cands={render_bounded(cands)}"
 }
 
 def assemble_final_report(
@@ -616,7 +616,7 @@ def assemble_final_report(
     val ct_bytes = neural_forge_encrypt_bytes(msg_bytes, key, forge.kernel, 101)
     val dec_bytes = neural_forge_decrypt_bytes(ct_bytes, key, forge.kernel, 101)?
     val dec_str = u8_to_ascii_preview(dec_bytes)
-    val hkt_summary = build_hkt_diagnostics(winner, cands, forge, forge_box.witness)
+    val hkt_summary = build_hkt_diagnostics(winner.clone(), cands.clone(), forge.clone(), forge_box.witness)
     return ok(
         PipelineReport {
             mode: cfg.mode,
@@ -624,13 +624,13 @@ def assemble_final_report(
             source_names: meta.0,
             n_train: meta.1,
             n_val: meta.2,
-            winner: winner,
+            winner: winner.clone(),
             candidates: cands,
             simd_rms: simd_weight_energy(winner.model.weights),
             forge: forge,
-            demo_plain: cfg.message,
+            demo_plain: cfg.message.clone(),
             demo_ct_hex: u8_to_hex(ct_bytes),
-            demo_dec: dec_str,
+            demo_dec: dec_str.clone(),
             demo_ok: dec_str == cfg.message,
             hkt_summary: hkt_summary,
         },
@@ -645,13 +645,13 @@ pub def execute_pipeline(
     val sources = corpus_box.payload.0
     val train_blocks = corpus_box.payload.1
     val val_blocks = corpus_box.payload.2
-    val clf_pair = acquire_classifier_stage(cfg, train_blocks, val_blocks)?
+    val clf_pair = acquire_classifier_stage(cfg.clone(), train_blocks.clone(), val_blocks)?
     val clf_box = clf_pair.0
     val ds = clf_pair.1
     val winner = clf_box.payload.0
     val cands = clf_box.payload.1
     val key = make_key_schedule("cli-key", str_to_u8(cfg.key_text))?
-    val forge_box = acquire_forge_stage(cfg, train_blocks, key, winner)?
+    val forge_box = acquire_forge_stage(cfg.clone(), train_blocks, key.clone(), winner.clone())?
     return assemble_final_report(
         cfg,
         (sources, ds.n_train, ds.n_val),
@@ -682,7 +682,7 @@ def main() -> i64 effect net, ffi, fs, io, alloc, random, env, thread, throw, ti
             },
         }
     }
-    val report = when execute_pipeline(cfg) {
+    val report = when execute_pipeline(cfg.clone()) {
         ok(r) => r,
         err(e) => {
             println(stage_error_text(e))
@@ -722,7 +722,7 @@ def test_hkt_generics_and_cli_parsing() -> i64 effect alloc, io, throw {
     assert(cfg.offline)
     assert(cfg.workers == 2)
     val items = list(1, 2, 3)
-    val mapped = map_list_gen(items, |x: i64| x * 2)
+    val mapped = map_list_gen(items.clone(), |x: i64| x * 2)
     val kept = filter_list_gen(mapped, |x: i64| x > 2)
     val total = fold_list_gen(kept, 0, |acc: i64, x: i64| acc + x)
     assert(total == 10)
@@ -748,9 +748,9 @@ def test_end_to_end_offline_sweep_and_state_reload() -> i64 effect alloc, fs, io
                 "--message",
                 "Secret!",
                 "--state-dir",
-                state_dir,
+                state_dir.clone(),
                 "--json",
-                json_file,
+                json_file.clone(),
                 "--offline",
             ),
         ),
@@ -1037,7 +1037,7 @@ def nc_gui_push_log(s: NcGuiState, line: str) -> NcGuiState effect alloc {
 }
 
 def nc_gui_cfg_with_offline(cfg: CliConfig, v: bool) -> CliConfig {
-    return with_bool_flags(cfg, v, cfg.show_help, cfg.gui_mode)
+    return with_bool_flags(cfg.clone(), v, cfg.show_help, cfg.gui_mode)
 }
 
 def nc_gui_cfg_with_mode(cfg: CliConfig) -> CliConfig {
@@ -1064,7 +1064,7 @@ def nc_gui_cfg_with_mode(cfg: CliConfig) -> CliConfig {
 }
 
 def nc_gui_apply_msg(s: NcGuiState, m: NcGuiMsg) -> NcGuiState effect alloc {
-    var out = nc_gui_set_progress(s, m.progress)
+    var out = nc_gui_set_progress(s, m.progress.clone())
     if m.progress.done {
         out = nc_gui_set_running(out, false)
         if len(m.progress.error) > 0 {
@@ -1087,7 +1087,7 @@ def nc_gui_apply_msg(s: NcGuiState, m: NcGuiMsg) -> NcGuiState effect alloc {
 
 def nc_gui_apply_action(
     s: NcGuiState,
-    action: str,
+    action: &str,
     job_ch: chan<CliConfig>,
 ) -> NcGuiState effect alloc, thread {
     if len(action) == 0 {
@@ -1097,7 +1097,7 @@ def nc_gui_apply_action(
         if s.running {
             return s
         }
-        send(job_ch, s.cfg)
+        send(job_ch, s.cfg.clone())
         var out = nc_gui_set_running(s, true)
         out = nc_gui_set_progress(
             out,
@@ -1115,19 +1115,19 @@ def nc_gui_apply_action(
         return out
     }
     if action == "cycle_mode" {
-        return nc_gui_set_cfg(s, nc_gui_cfg_with_mode(s.cfg))
+        return nc_gui_set_cfg(s.clone(), nc_gui_cfg_with_mode(s.cfg))
     }
     if action == "toggle_offline" {
-        return nc_gui_set_cfg(s, nc_gui_cfg_with_offline(s.cfg, !s.cfg.offline))
+        return nc_gui_set_cfg(s.clone(), nc_gui_cfg_with_offline(s.cfg.clone(), !s.cfg.offline))
     }
     if action == "toggle_forge" {
-        return nc_gui_set_flags(s, !s.show_forge, s.show_classifier, s.show_network)
+        return nc_gui_set_flags(s.clone(), !s.show_forge, s.show_classifier, s.show_network)
     }
     if action == "toggle_classifier" {
-        return nc_gui_set_flags(s, s.show_forge, !s.show_classifier, s.show_network)
+        return nc_gui_set_flags(s.clone(), s.show_forge, !s.show_classifier, s.show_network)
     }
     if action == "toggle_network" {
-        return nc_gui_set_flags(s, s.show_forge, s.show_classifier, !s.show_network)
+        return nc_gui_set_flags(s.clone(), s.show_forge, s.show_classifier, !s.show_network)
     }
     return s
 }
@@ -1167,7 +1167,7 @@ def nc_gui_worker_loop(
                             done: true,
                             error: "",
                         },
-                        report: some(rep),
+                        report: some(rep.clone()),
                     },
                 )
             },
@@ -1178,7 +1178,7 @@ def nc_gui_worker_loop(
                     NcGuiMsg {
                         progress: NcGuiProgress {
                             stage: "error",
-                            detail: msg,
+                            detail: msg.clone(),
                             val_acc: 0.0,
                             bob_acc: 0.0,
                             eve_acc: 0.0,
@@ -1225,7 +1225,7 @@ def nc_gui_series(
     }
 }
 
-def nc_gui_header(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
+def nc_gui_header(s: &NcGuiState, tree: UiTree) -> i64 effect alloc {
     val status = if s.running {
         "TRAINING"
     } else if len(s.progress.error) > 0 {
@@ -1245,7 +1245,7 @@ def nc_gui_header(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
         UiTone.Neutral
     }
     return ui_row(
-        tree,
+        &mut tree,
         "nc_hdr",
         UiStyle {
             gap: 8.0,
@@ -1253,27 +1253,27 @@ def nc_gui_header(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
             align: UiAlign.Center,
         },
         list(
-            ui_heading(tree, "nc_title", "NEURAL CIPHER - LIVE WORKSTATION", UiTone.Accent),
-            ui_badge(tree, "nc_status", status, tone),
-            ui_button_tone(tree, "nc_run", "RUN PIPELINE", "run", UiTone.Primary),
-            ui_button(tree, "nc_mode", f"mode: {s.cfg.mode}", "cycle_mode"),
-            ui_toggle(tree, "nc_off", "offline", s.cfg.offline, UiTone.Secondary),
-            ui_toggle(tree, "nc_forge", "forge", s.show_forge, UiTone.Secondary),
-            ui_toggle(tree, "nc_clf", "classifier", s.show_classifier, UiTone.Secondary),
-            ui_toggle(tree, "nc_net", "network", s.show_network, UiTone.Secondary),
+            ui_heading(&mut tree, "nc_title", "NEURAL CIPHER - LIVE WORKSTATION", UiTone.Accent),
+            ui_badge(&mut tree, "nc_status", status, tone),
+            ui_button_tone(&mut tree, "nc_run", "RUN PIPELINE", "run", UiTone.Primary),
+            ui_button(&mut tree, "nc_mode", f"mode: {s.cfg.mode}", "cycle_mode"),
+            ui_toggle(&mut tree, "nc_off", "offline", s.cfg.offline, UiTone.Secondary),
+            ui_toggle(&mut tree, "nc_forge", "forge", s.show_forge, UiTone.Secondary),
+            ui_toggle(&mut tree, "nc_clf", "classifier", s.show_classifier, UiTone.Secondary),
+            ui_toggle(&mut tree, "nc_net", "network", s.show_network, UiTone.Secondary),
         ),
     )
 }
 
-def nc_gui_classifier_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
+def nc_gui_classifier_card(s: &NcGuiState, tree: UiTree) -> i64 effect alloc {
     val items: list<i64> = list()
-    list_push(items, ui_heading(tree, "nc_clf_h", "CLASSIFIER TOURNAMENT", UiTone.Primary))
+    list_push(items, ui_heading(&mut tree, "nc_clf_h", "CLASSIFIER TOURNAMENT", UiTone.Primary))
     if is_some(s.report) {
         val rep = unwrap(s.report)
         list_push(
             items,
             ui_label(
-                tree,
+                &mut tree,
                 "nc_clf_win",
                 f"winner {rep.winner.arch_name} | val_acc {fmt_pct(rep.winner.val_acc)} | loss {fmt_f4(rep.winner.val_loss)} | simd_rms {fmt_f4(rep.simd_rms)}",
                 UiStyle { font_size: 12.0 },
@@ -1289,7 +1289,7 @@ def nc_gui_classifier_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
             list_push(
                 items,
                 ui_sparkline(
-                    tree,
+                    &mut tree,
                     "nc_clf_chart",
                     nc_gui_series("validation accuracy by candidate", ys, UiTone.Accent, true),
                     UiStyle { min_h: 96.0, flex: 1.0 },
@@ -1302,7 +1302,7 @@ def nc_gui_classifier_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
             list_push(
                 items,
                 ui_label(
-                    tree,
+                    &mut tree,
                     f"nc_clf_row_{j}",
                     f"#{j + 1} {c.arch_name} acc {fmt_pct(c.val_acc)} loss {fmt_f4(c.val_loss)}",
                     UiStyle { font_size: 11.0, monospace: true },
@@ -1314,7 +1314,7 @@ def nc_gui_classifier_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
         list_push(
             items,
             ui_label(
-                tree,
+                &mut tree,
                 "nc_clf_empty",
                 "Awaiting first run. The tournament trains up to four MLP candidates.",
                 UiStyle { font_size: 12.0 },
@@ -1322,7 +1322,7 @@ def nc_gui_classifier_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
         )
     }
     return ui_card(
-        tree,
+        &mut tree,
         "nc_clf_card",
         UiStyle { padding: 12.0, gap: 7.0, flex: 1.0 },
         items,
@@ -1331,27 +1331,27 @@ def nc_gui_classifier_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
 
 def nc_gui_forge_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
     val items: list<i64> = list()
-    list_push(items, ui_heading(tree, "nc_forge_h", "NEURAL FORGE", UiTone.Accent))
+    list_push(items, ui_heading(&mut tree, "nc_forge_h", "NEURAL FORGE", UiTone.Accent))
     if is_some(s.report) {
         val forge = unwrap(s.report).forge
         list_push(
             items,
             ui_row(
-                tree,
+                &mut tree,
                 "nc_forge_badges",
                 UiStyle { gap: 6.0 },
                 list(
-                    ui_badge(tree, "nc_bob", f"bob {fmt_pct(forge.bob_final_acc)}", UiTone.Success),
-                    ui_badge(tree, "nc_eve", f"eve {fmt_pct(forge.eve_final_acc)}", UiTone.Danger),
-                    ui_badge(tree, "nc_sac", f"sac {fmt_f4(forge.sac_score)}", UiTone.Warning),
+                    ui_badge(&mut tree, "nc_bob", f"bob {fmt_pct(forge.bob_final_acc)}", UiTone.Success),
+                    ui_badge(&mut tree, "nc_eve", f"eve {fmt_pct(forge.eve_final_acc)}", UiTone.Danger),
+                    ui_badge(&mut tree, "nc_sac", f"sac {fmt_f4(forge.sac_score)}", UiTone.Warning),
                     ui_badge(
-                        tree,
+                        &mut tree,
                         "nc_rt",
                         f"rt {forge.roundtrip_passed}/{forge.roundtrip_total}",
                         UiTone.Neutral,
                     ),
                     ui_badge(
-                        tree,
+                        &mut tree,
                         "nc_attack",
                         f"attack {forge.classifier_label} {fmt_pct(forge.classifier_conf)}",
                         UiTone.Warning,
@@ -1363,7 +1363,7 @@ def nc_gui_forge_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
             list_push(
                 items,
                 ui_line_chart(
-                    tree,
+                    &mut tree,
                     "nc_bob_chart",
                     nc_gui_series("Bob decryption accuracy", forge.epoch_bob_acc, UiTone.Success, true),
                     UiStyle { min_h: 92.0, flex: 1.0 },
@@ -1374,7 +1374,7 @@ def nc_gui_forge_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
             list_push(
                 items,
                 ui_line_chart(
-                    tree,
+                    &mut tree,
                     "nc_eve_chart",
                     nc_gui_series("Eve adversarial accuracy", forge.epoch_eve_acc, UiTone.Danger, true),
                     UiStyle { min_h: 92.0, flex: 1.0 },
@@ -1384,7 +1384,7 @@ def nc_gui_forge_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
         list_push(
             items,
             ui_label(
-                tree,
+                &mut tree,
                 "nc_forge_meta",
                 f"entropy {fmt_f4(forge.entropy_norm)} | key {forge.key_label} | arch {forge.kernel.hidden} hidden",
                 UiStyle { font_size: 11.0, monospace: true },
@@ -1394,7 +1394,7 @@ def nc_gui_forge_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
         list_push(
             items,
             ui_label(
-                tree,
+                &mut tree,
                 "nc_forge_empty",
                 "Neural-Feistel forge statistics appear here after training.",
                 UiStyle { font_size: 12.0 },
@@ -1402,28 +1402,28 @@ def nc_gui_forge_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
         )
     }
     return ui_card(
-        tree,
+        &mut tree,
         "nc_forge_card",
         UiStyle { padding: 12.0, gap: 7.0, flex: 1.0 },
         items,
     )
 }
 
-def nc_gui_network_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
+def nc_gui_network_card(s: &NcGuiState, tree: UiTree) -> i64 effect alloc {
     val items: list<i64> = list()
-    list_push(items, ui_heading(tree, "nc_net_h", "NEURAL ACTIVATION LATTICE", UiTone.Secondary))
+    list_push(items, ui_heading(&mut tree, "nc_net_h", "NEURAL ACTIVATION LATTICE", UiTone.Secondary))
     list_push(
         items,
         ui_row(
-            tree,
+            &mut tree,
             "nc_net_badges",
             UiStyle { gap: 6.0 },
             list(
-                ui_badge(tree, "nc_l_in", "input 16", UiTone.Accent),
-                ui_badge(tree, "nc_l_h1", "hidden 24", UiTone.Primary),
-                ui_badge(tree, "nc_l_alice", "alice 24", UiTone.Success),
-                ui_badge(tree, "nc_l_eve", "eve 24", UiTone.Danger),
-                ui_badge(tree, "nc_l_out", "classes 6", UiTone.Warning),
+                ui_badge(&mut tree, "nc_l_in", "input 16", UiTone.Accent),
+                ui_badge(&mut tree, "nc_l_h1", "hidden 24", UiTone.Primary),
+                ui_badge(&mut tree, "nc_l_alice", "alice 24", UiTone.Success),
+                ui_badge(&mut tree, "nc_l_eve", "eve 24", UiTone.Danger),
+                ui_badge(&mut tree, "nc_l_out", "classes 6", UiTone.Warning),
             ),
         ),
     )
@@ -1437,7 +1437,7 @@ def nc_gui_network_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
     list_push(
         items,
         ui_sparkline(
-            tree,
+            &mut tree,
             "nc_net_chart",
             nc_gui_series("live per-neuron activation wave", ys, UiTone.Primary, true),
             UiStyle { min_h: 104.0, flex: 1.0 },
@@ -1447,14 +1447,14 @@ def nc_gui_network_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
     list_push(
         items,
         ui_label(
-            tree,
+            &mut tree,
             "nc_net_caption",
             f"phase {fmt_f4(s.phase)} | frame {s.frame} | {motion}",
             UiStyle { font_size: 11.0, monospace: true },
         ),
     )
     return ui_card(
-        tree,
+        &mut tree,
         "nc_net_card",
         UiStyle { padding: 12.0, gap: 7.0, flex: 1.0 },
         items,
@@ -1464,19 +1464,19 @@ def nc_gui_network_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
 def nc_gui_left_column(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
     val panels: list<i64> = list()
     if s.show_classifier {
-        list_push(panels, nc_gui_classifier_card(s, tree))
+        list_push(panels, nc_gui_classifier_card(s, &mut tree))
     }
     if s.show_forge {
-        list_push(panels, nc_gui_forge_card(s, tree))
+        list_push(panels, nc_gui_forge_card(s.clone(), &mut tree))
     }
     if s.show_network {
-        list_push(panels, nc_gui_network_card(s, tree))
+        list_push(panels, nc_gui_network_card(s, &mut tree))
     }
     if list_len(panels) == 0 {
         list_push(
             panels,
             ui_label(
-                tree,
+                &mut tree,
                 "nc_all_hidden",
                 "All analysis panels are hidden. Re-enable one in the header.",
                 UiStyle { font_size: 12.0 },
@@ -1484,7 +1484,7 @@ def nc_gui_left_column(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
         )
     }
     return ui_col(
-        tree,
+        &mut tree,
         "nc_left_col",
         UiStyle {
             gap: 10.0,
@@ -1495,9 +1495,9 @@ def nc_gui_left_column(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
     )
 }
 
-def nc_gui_progress_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
+def nc_gui_progress_card(s: &NcGuiState, tree: UiTree) -> i64 effect alloc {
     val items: list<i64> = list()
-    list_push(items, ui_heading(tree, "nc_prog_h", "PIPELINE PROGRESS", UiTone.Warning))
+    list_push(items, ui_heading(&mut tree, "nc_prog_h", "PIPELINE PROGRESS", UiTone.Warning))
     val stage_tone = if len(s.progress.error) > 0 {
         UiTone.Danger
     } else if s.running {
@@ -1510,13 +1510,13 @@ def nc_gui_progress_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
     list_push(
         items,
         ui_row(
-            tree,
+            &mut tree,
             "nc_prog_row",
             UiStyle { gap: 8.0, align: UiAlign.Center },
             list(
-                ui_badge(tree, "nc_prog_stage", s.progress.stage, stage_tone),
+                ui_badge(&mut tree, "nc_prog_stage", s.progress.stage, stage_tone),
                 ui_label(
-                    tree,
+                    &mut tree,
                     "nc_prog_detail",
                     s.progress.detail,
                     UiStyle { font_size: 12.0 },
@@ -1540,7 +1540,7 @@ def nc_gui_progress_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
     list_push(
         items,
         ui_col(
-            tree,
+            &mut tree,
             "nc_bar_track",
             UiStyle {
                 bg: rgba(30, 34, 46, 255),
@@ -1552,7 +1552,7 @@ def nc_gui_progress_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
             },
             list(
                 ui_col(
-                    tree,
+                    &mut tree,
                     "nc_bar_fill",
                     UiStyle {
                         bg: if s.running { rgba(255, 176, 64, 255) } else { rgba(80, 220, 160, 255) },
@@ -1570,27 +1570,27 @@ def nc_gui_progress_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
     list_push(
         items,
         ui_label(
-            tree,
+            &mut tree,
             "nc_prog_stats",
             f"val_acc {fmt_pct(s.progress.val_acc)} | bob {fmt_pct(s.progress.bob_acc)} | eve {fmt_pct(s.progress.eve_acc)}",
             UiStyle { font_size: 12.0, monospace: true },
         ),
     )
     return ui_card(
-        tree,
+        &mut tree,
         "nc_prog_card",
         UiStyle { padding: 12.0, gap: 8.0, flex: 0.0 },
         items,
     )
 }
 
-def nc_gui_log_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
+def nc_gui_log_card(s: &NcGuiState, tree: UiTree) -> i64 effect alloc {
     val items: list<i64> = list()
-    list_push(items, ui_heading(tree, "nc_log_h", "EVENT LOG", UiTone.Secondary))
+    list_push(items, ui_heading(&mut tree, "nc_log_h", "EVENT LOG", UiTone.Secondary))
     if list_len(s.log) == 0 {
         list_push(
             items,
-            ui_label(tree, "nc_log_empty", "(quiet)", UiStyle { font_size: 11.0, monospace: true }),
+            ui_label(&mut tree, "nc_log_empty", "(quiet)", UiStyle { font_size: 11.0, monospace: true }),
         )
     }
     var i = 0
@@ -1598,7 +1598,7 @@ def nc_gui_log_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
         list_push(
             items,
             ui_label(
-                tree,
+                &mut tree,
                 f"nc_log_{i}",
                 list_get(s.log, i),
                 UiStyle { font_size: 11.0, monospace: true },
@@ -1607,33 +1607,33 @@ def nc_gui_log_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
         i = i + 1
     }
     return ui_card(
-        tree,
+        &mut tree,
         "nc_log_card",
         UiStyle { padding: 12.0, gap: 6.0, flex: 1.0 },
         items,
     )
 }
 
-def nc_gui_demo_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
+def nc_gui_demo_card(s: &NcGuiState, tree: UiTree) -> i64 effect alloc {
     val items: list<i64> = list()
-    list_push(items, ui_heading(tree, "nc_demo_h", "ROUNDTRIP DEMO", UiTone.Success))
+    list_push(items, ui_heading(&mut tree, "nc_demo_h", "ROUNDTRIP DEMO", UiTone.Success))
     if is_some(s.report) {
         val rep = unwrap(s.report)
         list_push(
             items,
             ui_row(
-                tree,
+                &mut tree,
                 "nc_demo_row",
                 UiStyle { gap: 8.0, align: UiAlign.Center },
                 list(
                     ui_badge(
-                        tree,
+                        &mut tree,
                         "nc_demo_ok",
                         if rep.demo_ok { "ROUNDTRIP OK" } else { "ROUNDTRIP FAILED" },
                         if rep.demo_ok { UiTone.Success } else { UiTone.Danger },
                     ),
                     ui_label(
-                        tree,
+                        &mut tree,
                         "nc_demo_plain",
                         concat("plain: ", rep.demo_plain),
                         UiStyle { font_size: 11.0, monospace: true },
@@ -1644,7 +1644,7 @@ def nc_gui_demo_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
         list_push(
             items,
             ui_label(
-                tree,
+                &mut tree,
                 "nc_demo_ct",
                 concat("ct:    ", rep.demo_ct_hex),
                 UiStyle { font_size: 10.0, monospace: true },
@@ -1653,7 +1653,7 @@ def nc_gui_demo_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
         list_push(
             items,
             ui_label(
-                tree,
+                &mut tree,
                 "nc_demo_dec",
                 concat("dec:   ", rep.demo_dec),
                 UiStyle { font_size: 11.0, monospace: true },
@@ -1662,7 +1662,7 @@ def nc_gui_demo_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
         list_push(
             items,
             ui_label(
-                tree,
+                &mut tree,
                 "nc_demo_hkt",
                 concat("hkt:   ", rep.hkt_summary),
                 UiStyle { font_size: 10.0, monospace: true },
@@ -1672,7 +1672,7 @@ def nc_gui_demo_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
         list_push(
             items,
             ui_label(
-                tree,
+                &mut tree,
                 "nc_demo_empty",
                 "Encrypt/decrypt demo and HKT diagnostics appear after a run.",
                 UiStyle { font_size: 12.0 },
@@ -1680,7 +1680,7 @@ def nc_gui_demo_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
         )
     }
     return ui_card(
-        tree,
+        &mut tree,
         "nc_demo_card",
         UiStyle { padding: 12.0, gap: 6.0, flex: 0.0 },
         items,
@@ -1689,7 +1689,7 @@ def nc_gui_demo_card(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
 
 def nc_gui_right_column(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
     return ui_col(
-        tree,
+        &mut tree,
         "nc_right_col",
         UiStyle {
             gap: 10.0,
@@ -1697,9 +1697,9 @@ def nc_gui_right_column(s: NcGuiState, tree: UiTree) -> i64 effect alloc {
             align: UiAlign.Stretch,
         },
         list(
-            nc_gui_progress_card(s, tree),
-            nc_gui_log_card(s, tree),
-            nc_gui_demo_card(s, tree),
+            nc_gui_progress_card(s, &mut tree),
+            nc_gui_log_card(s, &mut tree),
+            nc_gui_demo_card(s, &mut tree),
         ),
     )
 }
@@ -1712,39 +1712,39 @@ def nc_gui_build_tree_window(s: NcGuiState, w: i64, tree: UiTree) -> i64 effect 
     }
     if w == 0 {
         val panels: list<i64> = list()
-        list_push(panels, nc_gui_header(s, tree))
-        list_push(panels, nc_gui_progress_card(s, tree))
+        list_push(panels, nc_gui_header(s, &mut tree))
+        list_push(panels, nc_gui_progress_card(s, &mut tree))
         if s.show_network {
-            list_push(panels, nc_gui_network_card(s, tree))
+            list_push(panels, nc_gui_network_card(s, &mut tree))
         }
-        return ui_col(tree, "nc_root", root_style, panels)
+        return ui_col(&mut tree, "nc_root", root_style, panels)
     }
     if w == 1 {
         val panels: list<i64> = list()
         if s.show_classifier {
-            list_push(panels, nc_gui_classifier_card(s, tree))
+            list_push(panels, nc_gui_classifier_card(s, &mut tree))
         }
         if s.show_forge {
-            list_push(panels, nc_gui_forge_card(s, tree))
+            list_push(panels, nc_gui_forge_card(s, &mut tree))
         }
         if list_len(panels) == 0 {
             list_push(
                 panels,
                 ui_label(
-                    tree,
+                    &mut tree,
                     "nc_analysis_empty",
                     "Analysis panels are hidden. Re-enable them in the main window.",
                     UiStyle { font_size: 12.0 },
                 ),
             )
         }
-        return ui_col(tree, "nc_root", root_style, panels)
+        return ui_col(&mut tree, "nc_root", root_style, panels)
     }
     return ui_col(
-        tree,
+        &mut tree,
         "nc_root",
         root_style,
-        list(nc_gui_demo_card(s, tree), nc_gui_log_card(s, tree)),
+        list(nc_gui_demo_card(s, &mut tree), nc_gui_log_card(s, &mut tree)),
     )
 }
 
@@ -1825,7 +1825,7 @@ pub def launch_neural_cipher_gui(
                     val buf = list_get(bufs, w)
                     val pool = ui_frame_pool_begin()
                     var tree = ui_with_theme(obsidian_theme())
-                    val root = nc_gui_build_tree_window(app, w, tree)
+                    val root = nc_gui_build_tree_window(app.clone(), w, &mut tree)
                     tree = ui_layout(ui_set_root(tree, root), vw, vh)
                     val painted = ui_paint(tree, ui_st, buf)
                     val _submitted = ui_native_submit_window(lib, wid, painted)
@@ -1836,7 +1836,7 @@ pub def launch_neural_cipher_gui(
                     // heap while the pool is paused, then reclaim the widgets.
                     val _paused = ui_frame_pool_pause()
                     app = nc_gui_apply_action(app, next_ui.dispatched_action, job_ch)
-                    app = nc_gui_set_ui_state(app, w, ui_state_detach(ui_clear_events(next_ui)))
+                    app = nc_gui_set_ui_state(app, w, ui_state_detach(ui_clear_events(next_ui.clone())))
                     if next_ui.close_requested {
                         app = nc_gui_set_window_open(app, w, false)
                         val _closed = ui_native_window_close(lib, wid)

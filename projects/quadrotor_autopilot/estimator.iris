@@ -1,0 +1,140 @@
+// State estimation: simulated noisy sensors, one Kalman filter per axis for
+// position and velocity, and a complementary filter for pitch.
+
+bring "vehicle.iris"
+
+/// A seeded linear congruential generator. It is a `copy record`, so every
+/// draw returns the next generator explicitly and runs repeat exactly.
+pub copy record Rng {
+    state: i64 = 20261222,
+}
+
+impl Rng {
+    def next(self) -> (f64, Rng) {
+        val s = wrapping_add(wrapping_mul(self.state, 6364136223846793005), 1442695040888963407)
+        (to_f64(band(shr(s, 11), 9007199254740991)) / 9007199254740992.0, Rng { state: s })
+    }
+
+    /// An approximately normal sample (mean 0, standard deviation 1): the sum
+    /// of four uniform draws, rescaled.
+    def gauss(self) -> (f64, Rng) {
+        val (a, r1) = self.next()
+        val (b, r2) = r1.next()
+        val (c, r3) = r2.next()
+        val (d, r4) = r3.next()
+        ((a + b + c + d - 2.0) * 1.7320508075688772, r4)
+    }
+}
+
+/// Sensor noise levels (standard deviations) and the GPS rate.
+pub copy record SensorSpec {
+    gps_sigma: f64 = 0.35,
+    baro_sigma: f64 = 0.12,
+    gyro_sigma: f64 = 0.02,
+    gyro_bias: f64 = 0.015,
+    att_sigma: f64 = 0.03,
+    gps_every: i64 = 5,
+}
+
+/// One tick of sensor readings. `has_gps` is false between GPS fixes.
+pub copy record SensorFrame {
+    gps: Vec2 = Vec2 {},
+    has_gps: bool = false,
+    baro: f64 = 0.0,
+    gyro: f64 = 0.0,
+    att: f64 = 0.0,
+}
+
+/// Read every sensor once from the true state.
+pub def sample_sensors(truth: &QuadState, spec: &SensorSpec, rng: Rng, tick: i64) -> (SensorFrame, Rng) {
+    val (n1, r1) = rng.gauss()
+    val (n2, r2) = r1.gauss()
+    val (n3, r3) = r2.gauss()
+    val (n4, r4) = r3.gauss()
+    val (n5, r5) = r4.gauss()
+    val frame = SensorFrame {
+        gps: Vec2 { x: truth.pos.x + n1 * spec.gps_sigma, y: truth.pos.y + n2 * spec.gps_sigma },
+        has_gps: tick % spec.gps_every == 0,
+        baro: truth.pos.y + n3 * spec.baro_sigma,
+        gyro: truth.omega + spec.gyro_bias + n4 * spec.gyro_sigma,
+        att: truth.theta + n5 * spec.att_sigma,
+    }
+    (frame, r5)
+}
+
+/// A constant-acceleration Kalman filter for one axis: state (pos, vel) and
+/// the symmetric covariance [[p00, p01], [p01, p11]].
+pub copy record AxisKf {
+    pos: f64 = 0.0,
+    vel: f64 = 0.0,
+    p00: f64 = 1.0,
+    p01: f64 = 0.0,
+    p11: f64 = 1.0,
+}
+
+impl AxisKf {
+    /// Propagate with a known acceleration `acc`; `q` is the process noise
+    /// density of the unmodelled acceleration.
+    def predict(self, acc: f64, dt: f64, q: f64) -> AxisKf {
+        val dt2 = dt * dt
+        AxisKf {
+            pos: self.pos + self.vel * dt + 0.5 * acc * dt2,
+            vel: self.vel + acc * dt,
+            p00: self.p00 + dt * (2.0 * self.p01 + dt * self.p11) + q * dt2 * dt / 3.0,
+            p01: self.p01 + dt * self.p11 + q * dt2 / 2.0,
+            p11: self.p11 + q * dt,
+        }
+    }
+
+    /// Fuse a position measurement `z` with variance `r`.
+    def update(self, z: f64, r: f64) -> AxisKf {
+        val s = self.p00 + r
+        val k0 = self.p00 / s
+        val k1 = self.p01 / s
+        val innovation = z - self.pos
+        AxisKf {
+            pos: self.pos + k0 * innovation,
+            vel: self.vel + k1 * innovation,
+            p00: (1.0 - k0) * self.p00,
+            p01: (1.0 - k0) * self.p01,
+            p11: self.p11 - k1 * self.p01,
+        }
+    }
+}
+
+/// The navigation solution the autopilot flies on. It never sees the truth.
+pub copy record Estimator {
+    x: AxisKf = AxisKf {},
+    y: AxisKf = AxisKf {},
+    theta: f64 = 0.0,
+    omega: f64 = 0.0,
+    bias: f64 = 0.0,
+    fixes: i64 = 0,
+}
+
+impl Estimator {
+    def pos(self) -> Vec2 { Vec2 { x: self.x.pos, y: self.y.pos } }
+    def vel(self) -> Vec2 { Vec2 { x: self.x.vel, y: self.y.vel } }
+}
+
+/// One estimator cycle: predict with the modelled acceleration, then fuse
+/// whatever measurements arrived. The gyro bias is learned slowly from the
+/// disagreement between integrated gyro and the attitude reference.
+pub def estimate(est: Estimator, frame: &SensorFrame, cmd_acc: Vec2, spec: &SensorSpec, dt: f64) -> Estimator {
+    var x = est.x.predict(cmd_acc.x, dt, 1.5)
+    var y = est.y.predict(cmd_acc.y, dt, 1.5)
+    y = y.update(frame.baro, spec.baro_sigma * spec.baro_sigma)
+    var fixes = est.fixes
+    if frame.has_gps {
+        val r = spec.gps_sigma * spec.gps_sigma
+        x = x.update(frame.gps.x, r)
+        y = y.update(frame.gps.y, r * 4.0)
+        fixes = fixes + 1
+    }
+    val rate = frame.gyro - est.bias
+    val predicted = est.theta + rate * dt
+    val blend = 0.06
+    val theta = predicted + blend * (frame.att - predicted)
+    val bias = est.bias + 0.02 * (predicted - frame.att)
+    Estimator { x: x, y: y, theta: theta, omega: rate, bias: bias, fixes: fixes }
+}

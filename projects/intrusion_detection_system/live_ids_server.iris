@@ -42,7 +42,7 @@ record InspectionResult {
     reason: str
 }
 
-record ServerMetrics {
+copy record ServerMetrics {
     total_requests: i64,
     benign_served: i64,
     attacks_blocked: i64,
@@ -266,7 +266,7 @@ def handle_server_transaction(
     for q in 0 .. q_len {
         val bad_ip = list_get(firewall_quarantine, q);
         if bad_ip == client_ip {
-            val resp = build_http_403_quarantine_drop(client_ip);
+            val resp = build_http_403_quarantine_drop(client_ip.clone());
             return ("QUARANTINE_DROP", client_ip, resp);
         }
     }
@@ -283,7 +283,7 @@ def handle_server_transaction(
                 val ja3 = tls_calculate_ja3(ch);
                 val ja4 = tls_calculate_ja4(ch, false);
                 if contains(ja3.matched_threat, "ATTACK_SCANNER") || contains(ja3.matched_threat, "EXPLOIT_TOOL") || contains(ja4.matched_threat, "ATTACK_SCANNER") {
-                    list_push(firewall_quarantine, client_ip);
+                    list_push(firewall_quarantine, client_ip.clone());
                     val resp = build_http_403_blocked("JA3_ATTACK_TOOL", ja3.matched_threat, 98.0);
                     return ("ATTACK_BLOCKED:JA3_METASPLOIT", client_ip, resp);
                 }
@@ -292,12 +292,12 @@ def handle_server_transaction(
     }
 
     // Stage 1 to 3: Inline Aegis-IRIS IDS Inspection
-    val result = inspect_http_request(raw_request, client_ip, rules);
+    val result = inspect_http_request(raw_request.clone(), client_ip.clone(), rules);
 
     if result.is_blocked {
         // Threat detected! Quaratine the attacker IP dynamically
-        list_push(firewall_quarantine, client_ip);
-        val resp = build_http_403_blocked(result.rule_id, result.reason, result.threat_score);
+        list_push(firewall_quarantine, client_ip.clone());
+        val resp = build_http_403_blocked(result.rule_id.clone(), result.reason, result.threat_score);
         return ("ATTACK_BLOCKED:" + result.rule_id, client_ip, resp);
     }
 
@@ -533,7 +533,7 @@ def run_live_ids_server_testbench() -> i64 {
         var raw_req = "";
         var timed_out = false;
         when read_res {
-            ok(data) => { raw_req = data; }
+            ok(data) => { raw_req = data.clone(); }
             err(msg) => { timed_out = true; }
         }
 
@@ -547,7 +547,7 @@ def run_live_ids_server_testbench() -> i64 {
             http_response = "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
         } else {
             // 5. Embedded Aegis-IRIS IDS intercepts and filters request
-            val (v, ip, resp) = handle_server_transaction(raw_req, firewall_quarantine, rules);
+            val (v, ip, resp) = handle_server_transaction(raw_req.clone(), &mut firewall_quarantine, rules.clone());
             verdict = v;
             client_ip = ip;
             http_response = resp;

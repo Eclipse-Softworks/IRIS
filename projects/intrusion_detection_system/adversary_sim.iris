@@ -425,9 +425,9 @@ def run_real_world_adversary_suite() -> i64 {
         query_type: "TXT"
     };
 
-    val benign_status = inspect_dns_query(benign_dns);
-    val exfil_status = inspect_dns_query(exfil_dns);
-    val exfil_entropy = compute_entropy(exfil_dns.domain_name);
+    val benign_status = inspect_dns_query(benign_dns.clone());
+    val exfil_status = inspect_dns_query(exfil_dns.clone());
+    val exfil_entropy = compute_entropy(exfil_dns.domain_name.clone());
 
     println("  * Normal DNS Query:         \"" + benign_dns.domain_name + "\" -> [" + benign_status + "]");
     println("  * Tunneling Query:          \"" + exfil_dns.domain_name + "\"");
@@ -462,7 +462,7 @@ def run_real_world_adversary_suite() -> i64 {
         down_up_ratio: 0.1
     };
 
-    val flow_verdict = evaluate_flow_metrics(slowloris_flow);
+    val flow_verdict = evaluate_flow_metrics(slowloris_flow.clone());
     println("  * Evaluated Flow:           Duration " + to_str(slowloris_flow.flow_duration_sec) + "s, Rate " + to_str(slowloris_flow.flow_bytes_per_sec) + " B/s");
     println("  * Multivariate Verdict:     [" + flow_verdict + "]");
     if flow_verdict == "SLOWLORIS_STARVATION_ATTACK" {
@@ -486,7 +486,7 @@ def run_real_world_adversary_suite() -> i64 {
     list_push(campaign_events, MitreAttackEvent {
         tactic_id: "TA0043",
         technique_name: "Active Scanning: Port Sweep (T1595.001)",
-        src_ip: adversary,
+        src_ip: adversary.clone(),
         target_asset: "Perimeter Gateway",
         evidence: "Probed ports 21, 22, 80, 443, 3389 within 200ms",
         severity_weight: 15.0
@@ -494,7 +494,7 @@ def run_real_world_adversary_suite() -> i64 {
     list_push(campaign_events, MitreAttackEvent {
         tactic_id: "TA0001",
         technique_name: "Initial Access: Exploit Public-Facing App (T1190)",
-        src_ip: adversary,
+        src_ip: adversary.clone(),
         target_asset: "Public Web Server",
         evidence: "Injected SQLi and RCE command payloads",
         severity_weight: 35.0
@@ -502,7 +502,7 @@ def run_real_world_adversary_suite() -> i64 {
     list_push(campaign_events, MitreAttackEvent {
         tactic_id: "TA0011",
         technique_name: "Command and Control: Encrypted TLS Channel (T1071.001)",
-        src_ip: adversary,
+        src_ip: adversary.clone(),
         target_asset: "Internal Host -> C2",
         evidence: "Cobalt Strike JA3 Beacon Handshake",
         severity_weight: 25.0
@@ -510,7 +510,7 @@ def run_real_world_adversary_suite() -> i64 {
     list_push(campaign_events, MitreAttackEvent {
         tactic_id: "TA0010",
         technique_name: "Exfiltration: DNS Tunneling Channel (T1041 / T1071.004)",
-        src_ip: adversary,
+        src_ip: adversary.clone(),
         target_asset: "Internal SQL Cluster -> C2",
         evidence: "High-entropy DNS exfiltration of financial records",
         severity_weight: 30.0

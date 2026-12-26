@@ -1,0 +1,295 @@
+// Telemetry and its health. Every sensor adds noise, and a fault can make
+// one read far out of range or repeat itself. `watch` judges each channel
+// before anything trusts it, and estimates what the onboard model gets wrong.
+
+pub bring "spacecraft.iris"
+
+/// A small deterministic random number generator (64-bit LCG, upper bits).
+pub copy record Rng {
+    state: i64 = 20261222,
+}
+
+impl Rng {
+    /// A number in [0, 1) and the next generator.
+    def next(self) -> (f64, Rng) {
+        val s = wrapping_add(wrapping_mul(self.state, 6364136223846793005), 1442695040888963407)
+        (to_f64(band(shr(s, 33), 2147483647)) / 2147483648.0, Rng { state: s })
+    }
+
+    /// Roughly normal: mean 0, standard deviation 1 (sum of four uniforms).
+    def gauss(self) -> (f64, Rng) {
+        var r = self
+        var sum = 0.0
+        for _i in 0..4 {
+            val (u, n) = r.next()
+            sum = sum + u
+            r = n
+        }
+        ((sum - 2.0) * 1.7320508075688772, r)
+    }
+}
+
+/// One minute's telemetry.
+pub record Reading {
+    soc: f64 = 75.0,
+    temp: f64 = 22.0,
+    wheel: f64 = 0.0,
+    solar: f64 = 0.0,
+    /// Data stored, MB: an exact count kept by the computer, not a sensor.
+    buffer: f64 = 0.0,
+}
+
+pub def all_channels() -> list<Channel> {
+    list(Channel.Battery, Channel.Temperature, Channel.Wheel, Channel.Solar)
+}
+
+pub def channel_index(ch: Channel) -> i64 {
+    when ch {
+        Channel.Battery => 0,
+        Channel.Temperature => 1,
+        Channel.Wheel => 2,
+        Channel.Solar => 3,
+    }
+}
+
+pub def value_of(r: &Reading, ch: Channel) -> f64 {
+    when ch {
+        Channel.Battery => r.soc,
+        Channel.Temperature => r.temp,
+        Channel.Wheel => r.wheel,
+        Channel.Solar => r.solar,
+    }
+}
+
+def with_value(r: Reading, ch: Channel, v: f64) -> Reading {
+    var out = r
+    when ch {
+        Channel.Battery => {
+            out.soc = v
+        },
+        Channel.Temperature => {
+            out.temp = v
+        },
+        Channel.Wheel => {
+            out.wheel = v
+        },
+        Channel.Solar => {
+            out.solar = v
+        },
+    }
+    out
+}
+
+/// Standard deviation of a channel's sensor noise.
+pub def noise(ch: Channel) -> f64 {
+    when ch {
+        Channel.Battery => 0.2,
+        Channel.Temperature => 0.3,
+        Channel.Wheel => 0.03,
+        Channel.Solar => 1.0,
+    }
+}
+
+/// Readings a working sensor can give, noise included.
+pub def valid_range(ch: Channel) -> (f64, f64) {
+    when ch {
+        Channel.Battery => (-5.0, 105.0),
+        Channel.Temperature => (-80.0, 150.0),
+        Channel.Wheel => (-30.0, 30.0),
+        Channel.Solar => (-10.0, 150.0),
+    }
+}
+
+def truth(c: &Craft, ch: Channel) -> f64 {
+    when ch {
+        Channel.Battery => c.soc,
+        Channel.Temperature => c.temp,
+        Channel.Wheel => c.wheel,
+        Channel.Solar => c.solar,
+    }
+}
+
+/// What the sensors report about `c`, with `faults` applied. `last` is the
+/// previous reading, which a stuck sensor repeats.
+pub def sense(c: &Craft, faults: &list<Fault>, last: &Reading, rng: Rng) -> (Reading, Rng) {
+    var r = Reading { buffer: c.buffer }
+    var g = rng
+    for ch in all_channels() {
+        val (z, next) = g.gauss()
+        g = next
+        var v = truth(c, ch) + noise(ch) * z
+        for k in 0..list_len(faults) {
+            when &faults[k] {
+                Fault.Dropout(x) => {
+                    if x == ch {
+                        v = -999.0
+                    }
+                },
+                Fault.Stuck(x) => {
+                    if x == ch {
+                        v = value_of(last, ch)
+                    }
+                },
+                _ => {},
+            }
+        }
+        r = with_value(r, ch, v)
+    }
+    (r, g)
+}
+
+/// What the monitor makes of a channel.
+pub choice Health {
+    Nominal,
+    /// Believable readings that disagree with the model by about this much
+    /// per step: the spacecraft has changed, not the sensor.
+    Drift(f64),
+    /// The same reading several times running: a noisy sensor never repeats.
+    Stuck,
+    /// A reading no working sensor could give.
+    Invalid,
+}
+
+/// A channel's history, as the monitor keeps it.
+pub record Watch {
+    last: f64 = 0.0,
+    repeats: i64 = 0,
+    cusum: f64 = 0.0,
+    drift: f64 = 0.0,
+    drifted: bool = false,
+    health: Health = Health.Nominal,
+}
+
+pub record Monitor {
+    watches: list<Watch>,
+    /// Solar output as a fraction of nominal, estimated from readings.
+    solar_factor: f64 = 1.0,
+    /// Wheel momentum the environment adds per step, estimated from readings.
+    wheel_rate: f64 = 0.08,
+    samples: i64 = 0,
+}
+
+pub def monitor_new() -> Monitor {
+    Monitor { watches: list(Watch {}, Watch {}, Watch {}, Watch {}) }
+}
+
+pub def health_of(m: &Monitor, ch: Channel) -> Health {
+    m.watches[channel_index(ch)].health.clone()
+}
+
+/// Whether the governor may act on a channel's readings.
+pub def trusted(m: &Monitor, ch: Channel) -> bool {
+    when health_of(m, ch) {
+        Health.Stuck => false,
+        Health.Invalid => false,
+        _ => true,
+    }
+}
+
+/// Momentum change the model expects over a step that started at `h`.
+pub def expected_wheel_change(h: f64, phase: f64, action: &Action) -> f64 {
+    val drifted = h + disturbance(phase)
+    when action {
+        Action.Desaturate => desaturated(drifted) - h,
+        Action.Observe(_) => disturbance(phase) + 0.05,
+        _ => disturbance(phase),
+    }
+}
+
+// Drift detection: a one-sided CUSUM per channel. Each step adds how far the
+// reading departs from the model beyond `slack`; crossing `alarm` latches
+// Drift. Only solar output and wheel momentum have a model to compare with.
+def slack(ch: Channel) -> f64 {
+    when ch {
+        Channel.Solar => 3.0,
+        Channel.Wheel => 0.06,
+        _ => 0.0,
+    }
+}
+
+def alarm(ch: Channel) -> f64 {
+    when ch {
+        Channel.Solar => 20.0,
+        Channel.Wheel => 0.5,
+        _ => 0.0,
+    }
+}
+
+/// Update the monitor with `r`, the reading taken after `action` ran during
+/// `step`.
+pub def watch(m: Monitor, r: &Reading, step: i64, action: &Action) -> Monitor {
+    var out = m
+    val phase = phase_deg(step)
+    val lit = sunlit(phase)
+    val first = out.samples == 0
+    for ch in all_channels() {
+        val i = channel_index(ch)
+        var w = out.watches[i].clone()
+        val v = value_of(r, ch)
+        val (lo, hi) = valid_range(ch)
+        val in_range = v >= lo && v <= hi
+        w.repeats = if !first && v == w.last { w.repeats + 1 } else { 0 }
+        if !first && in_range && w.repeats == 0 {
+            val residual = when ch {
+                Channel.Solar => if lit { SOLAR_W * pointing(action) - v } else { 0.0 },
+                Channel.Wheel => (v - w.last) - expected_wheel_change(w.last, phase, action),
+                _ => 0.0,
+            }
+            if alarm(ch) > 0.0 {
+                w.cusum = max(0.0, w.cusum + residual - slack(ch))
+                if !w.drifted && w.cusum > alarm(ch) {
+                    w.drifted = true
+                    w.drift = residual
+                }
+            }
+        }
+        w.health = if !in_range {
+            Health.Invalid
+        } else if w.repeats >= 3 {
+            Health.Stuck
+        } else if w.drifted {
+            Health.Drift(w.drift)
+        } else {
+            Health.Nominal
+        }
+        val prev = w.last
+        w.last = v
+        list_set(out.watches, i, w)
+        // Estimates the governor predicts with.
+        if !first && in_range && trusted(&out, ch) {
+            when ch {
+                Channel.Solar => {
+                    if lit {
+                        out.solar_factor = 0.7 * out.solar_factor
+                            + 0.3 * v / (SOLAR_W * pointing(action))
+                    }
+                },
+                Channel.Wheel => {
+                    val is_desat = when action {
+                        Action.Desaturate => true,
+                        _ => false
+                    }
+                    if !is_desat {
+                        val extra = when action {
+                            Action.Observe(_) => 0.05,
+                            _ => 0.0
+                        }
+                        out.wheel_rate = 0.8 * out.wheel_rate + 0.2 * (v - prev - extra)
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    out.samples = out.samples + 1
+    out
+}
+
+pub def health_name(h: &Health) -> str {
+    when h {
+        Health.Nominal => "nominal",
+        Health.Drift(_) => "drift",
+        Health.Stuck => "stuck",
+        Health.Invalid => "invalid",
+    }
+}

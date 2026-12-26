@@ -35,7 +35,7 @@ pub record VesselState {
     radiator_health : SubsystemState
 }
 
-pub record ActuatorCommand {
+pub copy record ActuatorCommand {
     pitch_torque_nm : f64,
     yaw_torque_nm : f64,
     radiator_louver_pos : f64,
@@ -43,7 +43,7 @@ pub record ActuatorCommand {
     survival_heater_watts : f64
 }
 
-pub record ViabilityEnvelope {
+pub copy record ViabilityEnvelope {
     max_attitude_error_deg : f64,
     min_temp_c : f64,
     max_temp_c : f64,

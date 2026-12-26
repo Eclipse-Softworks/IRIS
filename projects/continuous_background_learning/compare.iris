@@ -1,0 +1,96 @@
+// Every scenario for 40 s in three modes: learning with the gate, learning
+// without it, and no learning. Prints one line per run and asserts what the
+// README states, including what the gate costs.
+
+bring "rig.iris"
+
+/// Run to 40 s; the worst batch error in (from, to].
+def worst_in(r: Rig, from: f64, to: f64) -> (Rig, f64) {
+    var out = r
+    var worst = 0.0
+    while out.time < 40.0 - 1e-9 {
+        out = rig_run(out, BATCH)
+        if out.time > from + 1e-9 && out.time <= to + 1e-9 {
+            worst = max(worst, out.error)
+        }
+    }
+    (out, worst)
+}
+
+copy record Outcome {
+    swaps: i64,
+    refused: i64,
+    worst: f64,
+}
+
+def mode_name(mode: i64) -> str {
+    when mode {
+        0 => "learning, gate",
+        1 => "learning, no gate",
+        _ => "no learning",
+    }
+}
+
+def measure(scenario: i64, mode: i64) -> Outcome {
+    // Scenario 4 is judged on the restart after the pause, the others once
+    // the changes have settled.
+    val (from, to) = if scenario == 4 { (25.0, 30.0) } else { (30.0, 40.0) }
+    val (r, worst) = worst_in(rig_new(scenario, mode != 2, mode != 1), from, to)
+    println(
+        scenario_names()[scenario]
+            + ", "
+            + mode_name(mode)
+            + ": "
+            + to_str(r.swaps)
+            + " swapped in, refused "
+            + to_str(r.refusals[0])
+            + "/"
+            + to_str(r.refusals[1])
+            + "/"
+            + to_str(r.refusals[2])
+            + ", worst error "
+            + fixed(worst * 1000.0, 2)
+            + " mrad over "
+            + fixed(from, 0)
+            + "-"
+            + fixed(to, 0)
+            + " s",
+    )
+    val out = Outcome {
+        swaps: r.swaps,
+        refused: r.refusals[0] + r.refusals[1] + r.refusals[2],
+        worst: worst,
+    }
+    assert(rig_stop(r) >= 0)
+    out
+}
+
+def main() -> i64 {
+    for s in 0..6 {
+        val gated = measure(s, 0)
+        val ungated = measure(s, 1)
+        val stale = measure(s, 2)
+        // Without the gate every candidate is swapped in: 159 of them.
+        assert(ungated.swaps == 159 && ungated.refused == 0)
+        assert(stale.swaps == 0)
+        if s <= 3 {
+            // The hardware changed: learning recovers, the old model does not.
+            assert(gated.swaps > 0 && gated.worst < 0.002, to_str(gated.worst))
+            assert(stale.worst > 0.013, to_str(stale.worst))
+            // What the gate costs: an older model in use, slightly worse
+            // tracking than swapping in every candidate.
+            assert(ungated.worst < gated.worst, to_str(ungated.worst) + " " + to_str(gated.worst))
+        } else if s == 4 {
+            // The arm held still: the gate keeps the drifted models out, so
+            // the restart is exactly as without learning; without the gate
+            // it is more than twice as bad.
+            assert(gated.swaps == 0 && gated.worst == stale.worst)
+            assert(ungated.worst > 2.0 * gated.worst, to_str(ungated.worst))
+        } else {
+            // Nothing changed: the gate swaps nothing in.
+            assert(gated.swaps == 0 && gated.worst == stale.worst)
+        }
+    }
+    println("compared: 6 scenarios x 3 modes")
+    return 0
+}

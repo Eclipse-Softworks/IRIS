@@ -1,0 +1,9 @@
+[package]
+name = "atlas"
+version = "0.2.0"
+entry = "core/engine.iris"
+description = "Adaptive retention for regenerable media"
+
+[build]
+strict_ownership = true
+strict_effects = true

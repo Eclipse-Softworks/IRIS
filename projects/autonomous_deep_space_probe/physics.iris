@@ -40,7 +40,7 @@ pub def min_f(a : f64, b : f64) -> f64 {
     }
 }
 
-pub def step_vessel(state : VesselState, cmd : ActuatorCommand, disturbance_pitch : f64) -> VesselState {
+pub def step_vessel(state : VesselState, cmd : &ActuatorCommand, disturbance_pitch : f64) -> VesselState {
     val dt = 0.5;
 
     // 1. Actuator health mapping & torque delivery (via pattern matching)
@@ -116,7 +116,7 @@ pub def step_vessel(state : VesselState, cmd : ActuatorCommand, disturbance_pitc
     }
 }
 
-pub def inject_meteoroid_strike(state : VesselState) -> VesselState {
+pub def inject_meteoroid_strike(state : &VesselState) -> VesselState {
     VesselState {
         cycle : state.cycle,
         pitch_deg : state.pitch_deg + 6.5, // physical impulse nudge

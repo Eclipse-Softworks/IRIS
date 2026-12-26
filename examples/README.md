@@ -5,6 +5,29 @@ Programs use current `def`/`val`/`var`/`record`/`choice` syntax, explicit functi
 returns, and assertions. Expression tails remain useful inside closures and
 control-flow expressions.
 
+## Answering prompts
+
+Most programs ask for a value or two. The default is shown in brackets:
+
+```text
+How many items, 1 to 1000? [3]
+```
+
+Type an answer and press Enter, or just press Enter to use the default. An
+answer that cannot be read, or is out of range, also selects the default, and
+so does the end of input, which is how the test runners use them. Answers can
+be piped in:
+
+```text
+printf '7\n' | iris run examples/01_basics/bindings.iris
+```
+
+Input is read with `read_line()` and converted with `parse_i64` or
+`parse_f64`, which return an `option`. The assertions check properties that
+hold for every accepted answer. Two programs take settings from the
+environment instead: `05_concurrency/runtime_soak.iris` and
+`06_data/stdlib_pipeline.iris`. The embedded programs read a push button.
+
 | Folder | Level | Coverage |
 | --- | --- | --- |
 | [01_basics](01_basics/) | Beginner | Bindings, control flow, collections, and strings |

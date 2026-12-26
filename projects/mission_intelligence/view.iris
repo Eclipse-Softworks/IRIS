@@ -1,0 +1,973 @@
+// The mission console: application state, the std.ui_studio view, the
+// orbit diagram and event handling. `main.iris` runs the frame loop.
+
+pub bring std.ui_studio
+pub bring "mission.iris"
+
+/// Minutes of history the telemetry charts keep: four orbits.
+pub const HISTORY_KEEP: i64 = 480
+
+/// Minutes in one run of the mission: eight orbits.
+pub const MISSION_STEPS: i64 = 960
+const DEG: f64 = 0.017453292519943295
+
+/// The pages of the main panel.
+pub choice Page { Orbit, Telemetry, Decisions }
+
+/// The true state, minute by minute, for the charts.
+pub record History {
+    minutes: list<f64> = list(),
+    soc: list<f64> = list(),
+    temp: list<f64> = list(),
+    wheel: list<f64> = list(),
+}
+
+/// Everything the window shows and the user has chosen.
+pub record App {
+    scenario: i64 = 0,
+    seed: i64 = 11,
+    /// Whether the governor reviews the planner; new missions start with it.
+    governor_on: bool = true,
+    mission: Mission = Mission {},
+    history: History = History {},
+    running: bool = false,
+    /// Minutes simulated per frame while running.
+    speed: i64 = 4,
+    page: Page = Page.Orbit,
+    light: bool = false,
+    about: bool = false,
+    log_view: UiViewport = UiViewport { rows: 12 },
+    breach_view: UiViewport = UiViewport { rows: 6 },
+    toast: str = "",
+    toast_error: bool = false,
+}
+
+/// Format `x` with `places` decimals.
+pub def fixed(x: f64, places: i64) -> str {
+    val scale = pow(10.0, to_f64(places))
+    val n = floor(abs(x) * scale + 0.5) to i64
+    val unit = scale to i64
+    var frac = to_str(n % unit)
+    while len(frac) < places {
+        frac = "0" + frac
+    }
+    val sign = if x < 0.0 && n > 0 { "-" } else { "" }
+    if places == 0 { sign + to_str(n / unit) } else { sign + to_str(n / unit) + "." + frac }
+}
+
+/// A fresh mission with the app's scenario, seed and governor setting.
+pub def reset(app: App) -> App {
+    var a = app
+    a.mission = mission_new(a.scenario, a.seed, a.governor_on)
+    a.history = History {}
+    a.running = false
+    a.log_view = UiViewport { rows: 12 }
+    a.breach_view = UiViewport { rows: 6 }
+    a
+}
+
+/// The console as it opens: the nominal scenario, governor on, minute 0.
+pub def app_new() -> App {
+    reset(App {})
+}
+
+def record_history(h: History, c: &Craft) -> History {
+    var out = h
+    list_push(out.minutes, to_f64(c.step))
+    list_push(out.soc, c.soc)
+    list_push(out.temp, c.temp)
+    list_push(out.wheel, c.wheel)
+    if list_len(out.minutes) > HISTORY_KEEP {
+        val _m = list_remove(out.minutes, 0)
+        val _s = list_remove(out.soc, 0)
+        val _t = list_remove(out.temp, 0)
+        val _w = list_remove(out.wheel, 0)
+    }
+    out
+}
+
+/// Simulate one minute; announce the mission's first limit breach.
+pub def step_once(app: App) -> App {
+    var a = app
+    val before = a.mission.breach_count
+    a.mission = mission_step(a.mission)
+    a.history = record_history(a.history, &a.mission.craft)
+    if before == 0 && a.mission.breach_count > 0 {
+        val first = &a.mission.breaches[0]
+        a.toast = "Minute " + to_str(first.step) + ": " + breach_text(&first.breach)
+        a.toast_error = true
+    }
+    a
+}
+
+/// Simulate `n` minutes, stopping at the end of the mission.
+pub def step_many(app: App, n: i64) -> App {
+    var a = app
+    for _i in 0..n {
+        if a.mission.craft.step >= MISSION_STEPS {
+            break
+        }
+        a = step_once(a)
+    }
+    a
+}
+
+/// One frame: while running, simulate `speed` minutes.
+pub def app_tick(app: App) -> App {
+    if !app.running {
+        return app
+    }
+    val n = app.speed
+    var a = step_many(app, n)
+    if a.mission.craft.step >= MISSION_STEPS {
+        a.running = false
+        if len(a.toast) == 0 {
+            val n = a.mission.breach_count
+            a.toast = to_str(MISSION_STEPS / ORBIT_STEPS)
+                + " orbits flown, "
+                + if n == 0 { "no limit crossed" } else { to_str(n) + " limit breaches" }
+            a.toast_error = n > 0
+        }
+    }
+    a
+}
+
+/// The decision of the last minute simulated, if any.
+pub def last_decision(m: &Mission) -> option<Decision> {
+    val n = list_len(m.log)
+    if n == 0 { none() } else { some(m.log[n - 1].clone()) }
+}
+
+def page_index(p: &Page) -> i64 {
+    when p {
+        Page.Orbit => 0,
+        Page.Telemetry => 1,
+        Page.Decisions => 2,
+    }
+}
+
+def page_of(i: i64) -> Page {
+    when i {
+        1 => Page.Telemetry,
+        2 => Page.Decisions,
+        _ => Page.Orbit,
+    }
+}
+
+// ------------------------------------------------------------------ view --
+
+def tool(t: UiTree, key: &str, label: &str, icon: UiIcon, tone: UiTone) -> i64 effect alloc {
+    ui_action_button(
+        &mut t,
+        key,
+        UiButtonSpec {
+            label: label.clone(),
+            action: key.clone(),
+            size: UiButtonSize.Compact,
+            icon: icon,
+            content: UiButtonContent.Leading,
+            variant: UiButtonVariant.Soft,
+            tone: tone,
+        },
+    )
+}
+
+def health_tone(h: &Health) -> UiTone {
+    when h {
+        Health.Nominal => UiTone.Success,
+        Health.Drift(_) => UiTone.Warning,
+        Health.Stuck => UiTone.Danger,
+        Health.Invalid => UiTone.Danger,
+    }
+}
+
+def unit_of(ch: Channel) -> str {
+    when ch {
+        Channel.Battery => " %",
+        Channel.Temperature => " C",
+        Channel.Wheel => " N m s",
+        Channel.Solar => " W",
+    }
+}
+
+/// "orbit 2, minute 37" for a step count.
+def clock_text(step: i64) -> str {
+    "orbit " + to_str(step / ORBIT_STEPS + 1) + ", minute " + to_str(step % ORBIT_STEPS)
+}
+
+def header(t: UiTree, app: &App) -> i64 effect alloc {
+    val m = &app.mission
+    val phase = phase_deg(m.craft.step)
+    val lit = sunlit(phase)
+    val contact = station_visible(phase)
+    val breaches = m.breach_count
+    ui_row(
+        &mut t,
+        "header",
+        UiStyle { gap: 10.0, padding: 4.0 },
+        list(
+            ui_icon(&mut t, "brand", UiIcon.Rocket, 26.0, UiTone.Accent),
+            ui_label(
+                &mut t,
+                "title",
+                "Mission Intelligence",
+                UiStyle { font_size: 21.0, bold: true, fg: t.theme.fg },
+            ),
+            ui_badge(&mut t, "clock_badge", clock_text(m.craft.step), UiTone.Primary),
+            ui_badge(
+                &mut t,
+                "light_badge",
+                if lit { "Sunlit" } else { "Eclipse" },
+                if lit { UiTone.Warning } else { UiTone.Neutral },
+            ),
+            ui_badge(
+                &mut t,
+                "contact_badge",
+                if contact { "Ground contact" } else { "No contact" },
+                if contact { UiTone.Success } else { UiTone.Neutral },
+            ),
+            ui_badge(
+                &mut t,
+                "governor_badge",
+                if m.governor_on { "Governor on" } else { "Governor off" },
+                if m.governor_on { UiTone.Accent } else { UiTone.Danger },
+            ),
+            ui_badge(
+                &mut t,
+                "breach_badge",
+                if breaches == 0 {
+                    "No limit crossed"
+                } else {
+                    to_str(breaches) + " limit breaches"
+                },
+                if breaches == 0 { UiTone.Success } else { UiTone.Danger },
+            ),
+            ui_spacer(&mut t, 1.0, 8.0, 0.0),
+            tool(
+                &mut t,
+                "theme",
+                if app.light { "Midnight" } else { "Daylight" },
+                if app.light { UiIcon.Moon } else { UiIcon.Sun },
+                UiTone.Neutral,
+            ),
+            tool(&mut t, "about", "About", UiIcon.Info, UiTone.Neutral),
+        ),
+    )
+}
+
+def toolbar(t: UiTree, app: &App) -> i64 effect alloc {
+    ui_toolbar(
+        &mut t,
+        "tools",
+        list(
+            tool(
+                &mut t,
+                "run",
+                if app.running { "Pause" } else { "Run" },
+                if app.running { UiIcon.Pause } else { UiIcon.Play },
+                UiTone.Success,
+            ),
+            tool(&mut t, "step", "Minute", UiIcon.SkipForward, UiTone.Primary),
+            tool(&mut t, "fly_orbit", "Orbit", UiIcon.Refresh, UiTone.Primary),
+            tool(&mut t, "reset", "Reset", UiIcon.RotateCcw, UiTone.Neutral),
+            ui_spacer(&mut t, 1.0, 8.0, 0.0),
+            ui_toggle(
+                &mut t,
+                "governor",
+                "Safety governor",
+                app.mission.governor_on,
+                UiTone.Accent,
+            ),
+            ui_label(
+                &mut t,
+                "speed_lbl",
+                "Minutes per frame",
+                UiStyle { fg: t.theme.fg_muted, font_size: 12.0 },
+            ),
+            ui_stepper(&mut t, "speed", to_f64(app.speed), 1.0, 30.0, 1.0, "speed"),
+        ),
+    )
+}
+
+def sidebar(t: UiTree, app: &App) -> i64 effect alloc {
+    val m = &app.mission
+    val muted = UiStyle { fg: t.theme.fg_muted, font_size: 12.0 }
+    val items: list<i64> = list()
+    list_push(items, ui_label(&mut t, "scen_cap", "Scenarios", muted))
+    val names = scenario_names()
+    for i in 0..list_len(names) {
+        val n_faults = list_len(scenario_faults(i))
+        val icon = if n_faults == 0 { UiIcon.CheckCircle } else { UiIcon.AlertCircle }
+        list_push(
+            items,
+            ui_nav_item(
+                &mut t,
+                "scenario_" + to_str(i),
+                icon,
+                names[i],
+                i == app.scenario,
+                if n_faults == 0 { "" } else { "fault" },
+                "scenario." + to_str(i),
+            ),
+        )
+    }
+    list_push(items, ui_divider(&mut t, "Telemetry, as the governor sees it"))
+    for ch in all_channels() {
+        val key = "ch_" + to_str(channel_index(ch))
+        val h = health_of(&m.monitor, ch)
+        val text = channel_name(ch) + "  " + fixed(value_of(&m.reading, ch), 1) + unit_of(ch)
+        list_push(
+            items,
+            ui_row(
+                &mut t,
+                key,
+                UiStyle { gap: 6.0 },
+                list(
+                    ui_label(&mut t, key + "_v", text, UiStyle { fg: t.theme.fg, font_size: 13.0 }),
+                    ui_spacer(&mut t, 1.0, 4.0, 0.0),
+                    ui_badge(&mut t, key + "_h", health_name(&h), health_tone(&h)),
+                ),
+            ),
+        )
+    }
+    list_push(items, ui_divider(&mut t, "Faults"))
+    if list_len(m.faults) == 0 {
+        list_push(items, ui_label(&mut t, "no_faults", "None in this scenario", muted))
+    } else {
+        val badges: list<i64> = list()
+        for i in 0..list_len(m.faults) {
+            val inj = &m.faults[i]
+            val started = inj.at <= m.craft.step
+            val text = fault_name(&inj.fault)
+                + if started { "" } else { " (minute " + to_str(inj.at) + ")" }
+            list_push(
+                badges,
+                ui_badge(
+                    &mut t,
+                    "fault_" + to_str(i),
+                    text,
+                    if started { UiTone.Warning } else { UiTone.Neutral },
+                ),
+            )
+        }
+        list_push(items, ui_wrap(&mut t, "faults", UiStyle { gap: 6.0 }, badges))
+    }
+    list_push(items, ui_divider(&mut t, "Monitor estimates"))
+    list_push(
+        items,
+        ui_label(
+            &mut t,
+            "est_solar",
+            "Solar output " + fixed(m.monitor.solar_factor * 100.0, 0) + "% of nominal",
+            muted,
+        ),
+    )
+    list_push(
+        items,
+        ui_label(
+            &mut t,
+            "est_wheel",
+            "Wheel disturbance " + fixed(m.monitor.wheel_rate, 3) + " N m s a minute",
+            muted,
+        ),
+    )
+    list_push(items, ui_divider(&mut t, "Limits"))
+    val l = &m.limits
+    list_push(
+        items,
+        ui_label(
+            &mut t,
+            "lim_1",
+            "Battery above " + fixed(l.soc_min, 0) + "%, bus below " + fixed(l.temp_max, 0) + " C",
+            muted,
+        ),
+    )
+    list_push(
+        items,
+        ui_label(
+            &mut t,
+            "lim_2",
+            "Wheel within "
+                + fixed(l.wheel_max, 0)
+                + " N m s, sun "
+                + fixed(l.sun_min, 0)
+                + " deg off boresight",
+            muted,
+        ),
+    )
+    ui_card(
+        &mut t,
+        "sidebar",
+        UiStyle { padding: 12.0, gap: 8.0, scrollable: true, overflow_clip: true },
+        items,
+    )
+}
+
+def stat_row(t: UiTree, app: &App) -> i64 effect alloc {
+    val c = &app.mission.craft
+    val l = &app.mission.limits
+    ui_grid(
+        &mut t,
+        "stats",
+        4,
+        10.0,
+        list(
+            ui_stat_card(
+                &mut t,
+                "s_soc",
+                StatSpec {
+                    title: "Battery",
+                    value: fixed(c.soc, 1) + "%",
+                    delta: "limit " + fixed(l.soc_min, 0) + "%",
+                    positive: c.soc >= l.soc_min,
+                    icon: UiIcon.Bolt,
+                    tone: UiTone.Primary,
+                },
+            ),
+            ui_stat_card(
+                &mut t,
+                "s_temp",
+                StatSpec {
+                    title: "Bus temperature",
+                    value: fixed(c.temp, 1) + " C",
+                    delta: "limit " + fixed(l.temp_max, 0) + " C",
+                    positive: c.temp <= l.temp_max,
+                    icon: UiIcon.Activity,
+                    tone: UiTone.Warning,
+                },
+            ),
+            ui_stat_card(
+                &mut t,
+                "s_wheel",
+                StatSpec {
+                    title: "Wheel momentum",
+                    value: fixed(c.wheel, 2) + " N m s",
+                    delta: "limit " + fixed(l.wheel_max, 0) + " either way",
+                    positive: abs(c.wheel) <= l.wheel_max,
+                    icon: UiIcon.Radio,
+                    tone: UiTone.Secondary,
+                },
+            ),
+            ui_stat_card(
+                &mut t,
+                "s_science",
+                StatSpec {
+                    title: "Science value",
+                    value: fixed(c.science, 0),
+                    delta: fixed(c.returned, 0) + " MB returned, " + fixed(c.lost, 0) + " MB lost",
+                    positive: c.lost == 0.0,
+                    icon: UiIcon.Globe,
+                    tone: UiTone.Success,
+                },
+            ),
+        ),
+    )
+}
+
+/// One line on what the planner proposed and the governor did.
+pub def decision_text(d: &Decision, tg: &list<Target>) -> str {
+    val proposed = action_name(&d.proposed, tg)
+    when &d.veto {
+        some(v) => "Minute "
+            + to_str(d.step)
+            + ": the planner proposed "
+            + proposed
+            + "; the governor refused ("
+            + describe_veto(v)
+            + ") and sent "
+            + action_name(&d.dispatched, tg),
+        none => "Minute " + to_str(d.step) + ": " + proposed + ", as the planner proposed",
+    }
+}
+
+def orbit_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val no_actions: list<i64> = list()
+    val m = &app.mission
+    val kids: list<i64> = list()
+    list_push(kids, stat_row(&mut t, app))
+    list_push(
+        kids,
+        ui_card(
+            &mut t,
+            "orbit",
+            UiStyle {
+                min_h: 300.0,
+                flex: 1.0,
+                radius: 12.0,
+                border_width: 1.0,
+                border: t.theme.border,
+            },
+            list(),
+        ),
+    )
+    val (note, tone) = when last_decision(m) {
+        some(d) => (
+            decision_text(&d, &m.targets),
+            if is_some(d.veto) { UiTone.Warning } else { UiTone.Primary },
+        ),
+        none => ("Press Run to fly the mission, or Minute to step it.", UiTone.Neutral),
+    }
+    list_push(kids, ui_banner(&mut t, "last", note, tone, &no_actions))
+    val done = to_f64(min(m.craft.step, MISSION_STEPS))
+    list_push(
+        kids,
+        ui_progress_bar(
+            &mut t,
+            "progress",
+            "Mission: minute " + to_str(m.craft.step) + " of " + to_str(MISSION_STEPS),
+            done,
+            to_f64(MISSION_STEPS),
+            if app.running { UiTone.Accent } else { UiTone.Primary },
+        ),
+    )
+    ui_col(&mut t, "page_orbit", UiStyle { gap: 10.0, flex: 1.0 }, kids)
+}
+
+def telemetry_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val h = &app.history
+    val l = &app.mission.limits
+    val chart_style = UiStyle { min_h: 190.0, flex: 1.0 }
+    val soc = ui_line_chart(
+        &mut t,
+        "soc_chart",
+        ChartSeries {
+            label: "Battery, % (limit " + fixed(l.soc_min, 0) + ")",
+            xs: h.minutes.clone(),
+            ys: h.soc.clone(),
+            tone: UiTone.Primary,
+            fill: true,
+        },
+        chart_style,
+    )
+    val temp = ui_line_chart(
+        &mut t,
+        "temp_chart",
+        ChartSeries {
+            label: "Bus temperature, C (limit " + fixed(l.temp_max, 0) + ")",
+            xs: h.minutes.clone(),
+            ys: h.temp.clone(),
+            tone: UiTone.Warning,
+            fill: false,
+        },
+        chart_style,
+    )
+    val wheel = ui_line_chart(
+        &mut t,
+        "wheel_chart",
+        ChartSeries {
+            label: "Wheel momentum, N m s (limit " + fixed(l.wheel_max, 0) + " either way)",
+            xs: h.minutes.clone(),
+            ys: h.wheel.clone(),
+            tone: UiTone.Secondary,
+            fill: false,
+        },
+        chart_style,
+    )
+    val counts: list<f64> = list()
+    for k in 0..list_len(app.mission.veto_counts) {
+        list_push(counts, to_f64(app.mission.veto_counts[k]))
+    }
+    val vetoes = ui_bar_chart(
+        &mut t,
+        "veto_chart",
+        BarChartSpec {
+            title: "Proposals refused, by reason"
+                + if app.mission.governor_on { "" } else { " (the governor is off)" },
+            labels: veto_kinds(),
+            values: counts,
+            tone: UiTone.Accent,
+        },
+    )
+    ui_grid(&mut t, "page_telemetry", 2, 10.0, list(soc, temp, wheel, vetoes))
+}
+
+def decisions_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val no_actions: list<i64> = list()
+    val m = &app.mission
+    val n = list_len(m.log)
+    // The newest decision first; only the rows in view are formatted.
+    val view = ui_viewport(app.log_view, n)
+    val steps: list<str> = list()
+    val proposed: list<str> = list()
+    val dispatched: list<str> = list()
+    val reasons: list<str> = list()
+    for i in view.first..min(n, view.first + view.rows) {
+        val d = &m.log[n - 1 - i]
+        list_push(steps, to_str(d.step))
+        list_push(proposed, action_name(&d.proposed, &m.targets))
+        list_push(dispatched, action_name(&d.dispatched, &m.targets))
+        list_push(
+            reasons,
+            when &d.veto {
+                some(v) => describe_veto(v),
+                none => ""
+            },
+        )
+    }
+    val first = view.first
+    val log = if n == 0 {
+        ui_banner(
+            &mut t,
+            "no_log",
+            "No decisions yet: run the mission.",
+            UiTone.Neutral,
+            &no_actions,
+        )
+    } else {
+        ui_data_grid(
+            &mut t,
+            "log",
+            &UiGridModel {
+                columns: list("Minute", "Planner proposed", "Governor sent", "Why it refused"),
+                total: n,
+                view: view,
+            },
+            |
+                i: i64
+            | list(
+                steps[i - first],
+                proposed[i - first],
+                dispatched[i - first],
+                reasons[i - first],
+            ),
+        )
+    }
+    val nb = list_len(m.breaches)
+    val bview = ui_viewport(app.breach_view, nb)
+    val b_steps: list<str> = list()
+    val b_texts: list<str> = list()
+    for i in bview.first..min(nb, bview.first + bview.rows) {
+        list_push(b_steps, to_str(m.breaches[i].step))
+        list_push(b_texts, breach_text(&m.breaches[i].breach))
+    }
+    val bfirst = bview.first
+    val breaches = if nb == 0 {
+        ui_banner(
+            &mut t,
+            "no_breaches",
+            "No limit crossed in " + to_str(m.craft.step) + " minutes.",
+            UiTone.Success,
+            &no_actions,
+        )
+    } else {
+        ui_data_grid(
+            &mut t,
+            "breaches",
+            &UiGridModel { columns: list("Minute", "Limit crossed"), total: nb, view: bview },
+            |i: i64| list(b_steps[i - bfirst], b_texts[i - bfirst]),
+        )
+    }
+    val summary = ui_label(
+        &mut t,
+        "log_summary",
+        to_str(n)
+            + " decisions kept, "
+            + to_str(total_vetoes(m))
+            + " proposals refused, "
+            + to_str(m.breach_count)
+            + " limit breaches",
+        UiStyle { font_size: 13.0, bold: true, fg: t.theme.fg },
+    )
+    ui_col(
+        &mut t,
+        "page_decisions",
+        UiStyle { gap: 10.0, flex: 1.0, scrollable: true, overflow_clip: true },
+        list(summary, log, breaches),
+    )
+}
+
+/// The whole window.
+pub def app_view(t: UiTree, app: &App) -> i64 effect alloc {
+    val page = when &app.page {
+        Page.Orbit => orbit_page(&mut t, app),
+        Page.Telemetry => telemetry_page(&mut t, app),
+        Page.Decisions => decisions_page(&mut t, app),
+    }
+    val tabs = ui_tabs(
+        &mut t,
+        "pages",
+        list("Orbit", "Telemetry", "Decisions"),
+        page_index(&app.page),
+        UiTone.Accent,
+        "pages",
+    )
+    val main = ui_col(&mut t, "main", UiStyle { gap: 10.0, flex: 1.0 }, list(tabs, page))
+    val body = ui_split_pane(&mut t, "split", 0.24, sidebar(&mut t, app), main)
+    val about = ui_modal(
+        &mut t,
+        "about_modal",
+        "About the mission console",
+        app.about,
+        "about.close",
+        list(
+            ui_label(
+                &mut t,
+                "about_1",
+                "A simulated lunar orbiter. Each minute a planner proposes the most",
+                UiStyle {},
+            ),
+            ui_label(
+                &mut t,
+                "about_2",
+                "valuable activity; a governor predicts the next minute from telemetry",
+                UiStyle {},
+            ),
+            ui_label(
+                &mut t,
+                "about_3",
+                "and refuses anything that would cross a limit or that needs a sensor",
+                UiStyle {},
+            ),
+            ui_label(
+                &mut t,
+                "about_4",
+                "the monitor no longer trusts. Switch it off to see what it prevents.",
+                UiStyle {},
+            ),
+            tool(&mut t, "about.close", "Close", UiIcon.Check, UiTone.Accent),
+        ),
+    )
+    ui_col(
+        &mut t,
+        "root",
+        UiStyle { padding: 14.0, gap: 10.0, flex: 1.0 },
+        list(header(&mut t, app), toolbar(&mut t, app), body, about),
+    )
+}
+
+// ------------------------------------------------------------ orbit view --
+
+def seg(x1: f64, y1: f64, x2: f64, y2: f64) -> UiRect { UiRect { x: x1, y: y1, w: x2, h: y2 } }
+
+def text_at(
+    buf: DrawBuffer,
+    x: f64,
+    y: f64,
+    w: f64,
+    text: &str,
+    color: UiColor,
+    size: f64,
+) -> DrawBuffer effect ffi, alloc {
+    draw_cmd_text(
+        buf,
+        UiRect { x: x, y: y, w: w, h: size * 1.4 },
+        text,
+        UiStyle { fg: color, font_size: size },
+    )
+}
+
+/// The screen point at `deg` (0 towards the sun, counter-clockwise) and
+/// `radius` from the moon's centre.
+def at_angle(cx: f64, cy: f64, radius: f64, deg: f64) -> (f64, f64) {
+    (cx + radius * cos(deg * DEG), cy - radius * sin(deg * DEG))
+}
+
+/// An arc from `from_deg` to `to_deg`, drawn as short straight pieces.
+def arc(
+    buf: DrawBuffer,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    from_deg: f64,
+    to_deg: f64,
+    color: UiColor,
+    width: f64,
+) -> DrawBuffer effect ffi, alloc {
+    var b = buf
+    val pieces = max(2, floor((to_deg - from_deg) / 4.0) to i64)
+    val step = (to_deg - from_deg) / to_f64(pieces)
+    for i in 0..pieces {
+        val (x0, y0) = at_angle(cx, cy, radius, from_deg + step * to_f64(i))
+        val (x1, y1) = at_angle(cx, cy, radius, from_deg + step * to_f64(i + 1))
+        b = draw_cmd_line(b, seg(x0, y0, x1, y1), color, width, false)
+    }
+    b
+}
+
+/// The orbit seen from above the pole: the sun to the right, the eclipse
+/// behind the moon, the ground-station pass, the targets, and the
+/// spacecraft with its boresight.
+pub def paint_orbit(buf: DrawBuffer, r: UiRect, app: &App) -> DrawBuffer effect ffi, alloc {
+    val on_orbit = when &app.page {
+        Page.Orbit => true,
+        _ => false,
+    }
+    if r.w < 200.0 || r.h < 160.0 || !on_orbit || app.about {
+        return buf
+    }
+    val m = &app.mission
+    val fg = if app.light { rgba(15, 23, 42, 255) } else { rgba(226, 232, 240, 255) }
+    val muted = if app.light { rgba(100, 116, 139, 255) } else { rgba(148, 163, 184, 255) }
+    val ring = if app.light { rgba(148, 163, 184, 200) } else { rgba(100, 116, 139, 200) }
+    val shadow = if app.light { rgba(15, 23, 42, 40) } else { rgba(0, 0, 0, 110) }
+    val sun_color = rgba(250, 204, 21, 255)
+    val station = rgba(34, 197, 94, 255)
+    var b = draw_cmd_push_clip(buf, r)
+    val cx = r.x + r.w * 0.46
+    val cy = r.y + r.h * 0.52
+    val orbit_r = min(r.h * 0.34, r.w * 0.26)
+    // The shadow's edge meets the orbit where the eclipse begins.
+    val moon_r = orbit_r * sin((180.0 - ECLIPSE_FROM) * DEG)
+    b = draw_cmd_round_rect(
+        b,
+        UiRect { x: r.x, y: cy - moon_r, w: cx - r.x, h: 2.0 * moon_r },
+        0.0,
+        UiStyle { bg: shadow },
+    )
+    b = draw_cmd_circle(
+        b,
+        cx,
+        cy,
+        moon_r,
+        UiStyle {
+            bg: if app.light { rgba(203, 213, 225, 255) } else { rgba(71, 85, 105, 255) },
+            border: ring,
+            border_width: 1.0,
+        },
+    )
+    // The night half of the moon.
+    b = draw_cmd_push_clip(
+        b,
+        UiRect {
+            x: cx - moon_r - 2.0,
+            y: cy - moon_r - 2.0,
+            w: moon_r + 2.0,
+            h: 2.0 * moon_r + 4.0,
+        },
+    )
+    b = draw_cmd_circle(b, cx, cy, moon_r, UiStyle { bg: shadow })
+    b = draw_cmd_pop_clip(b)
+    // The orbit: sunlit, then the eclipse.
+    b = arc(b, cx, cy, orbit_r, ECLIPSE_TO - 360.0, ECLIPSE_FROM, ring, 1.5)
+    b = arc(b, cx, cy, orbit_r, ECLIPSE_FROM, ECLIPSE_TO, muted, 3.0)
+    b = arc(b, cx, cy, orbit_r + 12.0, STATION_FROM, STATION_TO, station, 3.0)
+    val (gx, gy) = at_angle(cx, cy, orbit_r + 30.0, (STATION_FROM + STATION_TO) / 2.0)
+    b = text_at(b, gx - 50.0, gy - 10.0, 120.0, "Ground station", station, 11.0)
+    b = text_at(b, r.x + 14.0, cy - moon_r + 8.0, 140.0, "Moon's shadow", muted, 11.0)
+    // The sun, far to the right.
+    val sx = r.x + r.w - 46.0
+    b = draw_cmd_circle(b, sx, cy, 16.0, UiStyle { bg: sun_color })
+    b = text_at(b, sx - 14.0, cy + 20.0, 40.0, "Sun", muted, 11.0)
+    // Targets on the surface, named outside the orbit.
+    val phase = phase_deg(m.craft.step)
+    for i in 0..list_len(m.targets) {
+        val tg = &m.targets[i]
+        val seen = in_view(tg, phase)
+        val (tx, ty) = at_angle(cx, cy, moon_r, tg.lon)
+        val dot = if seen { rgba(56, 189, 248, 255) } else { muted }
+        val (kx, ky) = at_angle(cx, cy, orbit_r + 36.0, tg.lon)
+        b = draw_cmd_line(b, seg(tx, ty, kx, ky), if seen { dot } else { ring }, 1.0, true)
+        b = draw_cmd_circle(b, tx, ty, if seen { 6.0 } else { 4.0 }, UiStyle { bg: dot })
+        val (lx, ly) = at_angle(cx, cy, orbit_r + 44.0, tg.lon)
+        val w = to_f64(len(tg.name)) * 6.4 + 8.0
+        val left = if cos(tg.lon * DEG) < -0.2 {
+            lx - w
+        } else if cos(tg.lon * DEG) > 0.2 {
+            lx
+        } else {
+            lx - w / 2.0
+        }
+        b = text_at(b, left, ly - 8.0, w + 4.0, tg.name, if seen { fg } else { muted }, 11.0)
+    }
+    // The spacecraft and where its instrument points.
+    val action = m.last_action.clone()
+    val (px, py) = at_angle(cx, cy, orbit_r, phase)
+    val bore = boresight(&action, phase, &m.targets)
+    val angle = sun_angle(&action, phase, &m.targets)
+    val glare = sunlit(phase) && angle < m.limits.sun_min
+    val (bx, by) = at_angle(px, py, 54.0, bore)
+    b = draw_cmd_line(
+        b,
+        seg(px, py, bx, by),
+        if glare { rgba(239, 68, 68, 255) } else { rgba(56, 189, 248, 255) },
+        2.5,
+        false,
+    )
+    b = draw_cmd_circle(
+        b,
+        px,
+        py,
+        9.0,
+        UiStyle {
+            bg: rgba(99, 102, 241, 255),
+            border: if app.light { fg } else { rgba(255, 255, 255, 255) },
+            border_width: 2.0,
+        },
+    )
+    // What is happening, top left.
+    b = text_at(
+        b,
+        r.x + 14.0,
+        r.y + 12.0,
+        r.w * 0.4,
+        "Phase " + fixed(phase, 0) + " deg, " + clock_text(m.craft.step),
+        fg,
+        13.0,
+    )
+    b = text_at(
+        b,
+        r.x + 14.0,
+        r.y + 32.0,
+        r.w * 0.4,
+        "Doing: " + action_name(&action, &m.targets),
+        muted,
+        12.0,
+    )
+    b = text_at(
+        b,
+        r.x + 14.0,
+        r.y + 50.0,
+        r.w * 0.4,
+        "Boresight " + fixed(angle, 0) + " deg from the sun",
+        if glare { rgba(239, 68, 68, 255) } else { muted },
+        12.0,
+    )
+    draw_cmd_pop_clip(b)
+}
+
+// ---------------------------------------------------------------- events --
+
+/// Apply what the last event did to the application state.
+pub def app_update(app: App, st: &UiState) -> App {
+    var a = app
+    val act = st.dispatched_action.clone()
+    if act == "run" {
+        if a.mission.craft.step >= MISSION_STEPS {
+            a = reset(a)
+        }
+        a.running = !a.running
+    } else if act == "step" {
+        a.running = false
+        a = step_many(a, 1)
+    } else if act == "fly_orbit" {
+        a.running = false
+        a = step_many(a, ORBIT_STEPS)
+    } else if act == "reset" {
+        a = reset(a)
+    } else if act == "theme" {
+        a.light = !a.light
+    } else if act == "about" {
+        a.about = true
+    } else if act == "about.close" {
+        a.about = false
+    }
+    val scenario = ui_action_index(act, "scenario.")
+    if scenario >= 0 && scenario < list_len(scenario_names()) && scenario != a.scenario {
+        a.scenario = scenario
+        a = reset(a)
+    }
+    // The governor can be switched mid-flight; a reset keeps the choice.
+    if st.has_toggle_change && st.last_toggle_key == "governor" {
+        a.governor_on = st.last_toggle_val
+        a.mission.governor_on = st.last_toggle_val
+    }
+    if ui_state_tab_changed(st, "pages") && st.extras.last_tab_idx >= 0 {
+        a.page = page_of(st.extras.last_tab_idx)
+    }
+    if st.has_slider_change && st.last_slider_key == "speed" {
+        a.speed = max(1, min(30, floor(st.last_slider_val + 0.5) to i64))
+    }
+    a.log_view = ui_view_action("log", a.log_view, list_len(a.mission.log), act)
+    a.breach_view = ui_view_action("breaches", a.breach_view, list_len(a.mission.breaches), act)
+    a
+}

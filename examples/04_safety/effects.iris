@@ -1,16 +1,32 @@
-/// Pass --strict-effects to check the declared effect rows.
-def apply(value : i64, operation : |i64 | -> i64 effect E) -> i64 effect E {
+// Effect rows say what a function may do. A function without one is pure. A
+// higher-order function can pass its argument's effects through with a row
+// variable such as E. Check them with:
+//   iris --strict-effects check examples/04_safety/effects.iris
+
+def apply(value: i64, operation: |i64| -> i64 effect E) -> i64 effect E {
     return operation(value)
 }
-def increment(value : i64) -> i64 {
+
+def increment(value: i64) -> i64 {
     return value + 1
 }
-def main() -> i64 effect io, alloc,
-throw {
-    val operation = |value : i64 |value + 1;
-    assert(apply(41, operation) == 42);
-    assert(apply(41, increment) == 42);
-    assert(increment(41) == 42);
-    println("effects: ok");
+
+// Reading input is I/O, and the answer is a new string, so this declares both.
+def ask_i64(question: str, fallback: i64) -> i64 effect io, alloc {
+    println(f"{question} [{fallback}]")
+    return parse_i64(read_line().trim()).unwrap_or(fallback)
+}
+
+def main() -> i64 effect io, alloc, throw {
+    val typed = ask_i64("Increment which whole number?", 41)
+    val start = if typed > -1000000 && typed < 1000000 { typed } else { 41 }
+    val by_closure = apply(start, |value: i64| value + 1)
+    val by_function = apply(start, increment)
+    println(f"{start} + 1 = {by_function}")
+
+    assert(by_closure == start + 1)
+    assert(by_function == by_closure)
+    assert(increment(41) == 42)
+    println("effects: ok")
     return 0
 }

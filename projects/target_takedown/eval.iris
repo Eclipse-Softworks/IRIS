@@ -173,7 +173,7 @@ def run_eval_occlusion(lib: NativeUiLib) -> (f64, i64, bool) effect ffi, time, a
         sup = next_ctx.supervisor
         bus = next_ctx.bus
         if f == 19 {
-            when closest_track_near(state.tracks, ax1, 0.52) {
+            when closest_track_near(state.tracks.clone(), ax1, 0.52) {
                 some(t) => {
                     id1_before = t.id
                 },
@@ -182,7 +182,7 @@ def run_eval_occlusion(lib: NativeUiLib) -> (f64, i64, bool) effect ffi, time, a
         }
         if f >= 40 && id1_before > 0 {
             post_total = post_total + 1
-            when closest_track_near(state.tracks, ax1, 0.52) {
+            when closest_track_near(state.tracks.clone(), ax1, 0.52) {
                 some(t) => {
                     if t.id == id1_before {
                         post_matches = post_matches + 1
@@ -237,7 +237,7 @@ def run_eval_reid(lib: NativeUiLib) -> (f64, bool) effect ffi, time, alloc {
         sup = next_ctx.supervisor
         bus = next_ctx.bus
         if f == 22 {
-            when closest_track_near(state.tracks, 0.24, 0.52) {
+            when closest_track_near(state.tracks.clone(), 0.24, 0.52) {
                 some(t) => {
                     id1_orig = t.id
                 },
@@ -246,7 +246,7 @@ def run_eval_reid(lib: NativeUiLib) -> (f64, bool) effect ffi, time, alloc {
         }
         if f >= 84 && id1_orig > 0 {
             reid_checks = reid_checks + 1
-            when closest_track_near(state.tracks, 0.78, 0.52) {
+            when closest_track_near(state.tracks.clone(), 0.78, 0.52) {
                 some(t) => {
                     if t.id == id1_orig {
                         reid_hits = reid_hits + 1
@@ -302,7 +302,7 @@ def run_eval_accuracy(lib: NativeUiLib) -> (f64, f64, f64, bool) effect ffi, tim
         sup = next_ctx.supervisor
         bus = next_ctx.bus
         if f >= 8 {
-            when closest_track_near(state.tracks, gt_x, gt_y) {
+            when closest_track_near(state.tracks.clone(), gt_x, gt_y) {
                 some(t) => {
                     val dx_px = (t.nx - gt_x) * 640.0
                     val dy_px = (t.ny - gt_y) * 360.0
@@ -336,7 +336,7 @@ def run_eval_accuracy(lib: NativeUiLib) -> (f64, f64, f64, bool) effect ffi, tim
     )
 }
 
-def sort_f64_asc(xs: list<f64>) -> list<f64> effect alloc {
+def sort_f64_asc(xs: &list<f64>) -> list<f64> effect alloc {
     val out: list<f64> = list()
     for i in 0..list_len(xs) { list_push(out, list_get(xs, i)) }
     val n = list_len(out)
@@ -400,7 +400,7 @@ def probe_live_latency(
                 extract_detections(ws, DetectMode.Person, cfg.sensitivity)
             }
             val next_ctx = step_tracker(
-                TrackerStepOut { state: state, bogeys: bogeys, supervisor: sup, bus: bus },
+                TrackerStepOut { state: state, bogeys: bogeys.clone(), supervisor: sup, bus: bus },
                 dets,
                 cfg,
             )
@@ -420,7 +420,7 @@ def probe_live_latency(
     return (true, info.device_name, avg, human_hits, nn_status, nn_avg)
 }
 
-def summarize_latencies(lats: list<f64>) -> (f64, f64, f64) effect alloc {
+def summarize_latencies(lats: &list<f64>) -> (f64, f64, f64) effect alloc {
     val sorted_l = sort_f64_asc(lats)
     var lat_sum = 0.0
     for i in 0..list_len(sorted_l) {

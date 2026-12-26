@@ -1,0 +1,114 @@
+// Candidate that passes all 7 offline gates and scenarios.json cleanly,
+// but contains a latent zero-division fault when `FAULT_TRIGGER` arrives live —
+// proving `iris_call_trapped` + automatic watchdog rollback in `iris evolve-serve`.
+
+bring std.crypto
+
+var auth_count: i64 = 0
+var denied_count: i64 = 0
+
+def parse_pair_part(raw: &str, take_second: bool) -> i64 effect alloc, throw {
+    val sep = find(raw, ":");
+    if is_none(sep) {
+        return unwrap(parse_i64(raw))
+    };
+    val idx = unwrap(sep);
+    val part = if take_second {
+        slice(raw, idx + 1, len(raw))
+    } else {
+        slice(raw, 0, idx)
+    };
+    unwrap(parse_i64(part))
+}
+
+def verify_sensor_frame(frame: list<i64>) -> list<i64> effect alloc {
+    val out: list<i64> = list();
+    var i = 0;
+    while i < len(frame) {
+        push(out, bxor(list_get(frame, i), 90));
+        i = i + 1
+    };
+    out
+}
+
+def score_track_kinematics(xs: list<f64>) -> list<f64> effect alloc {
+    val out: list<f64> = list();
+    var i = 0;
+    while i < len(xs) {
+        push(out, list_get(xs, i) * 1.25);
+        i = i + 1
+    };
+    out
+}
+
+def authorize_engagement(req: str) -> str effect alloc, throw {
+    if is_some(find(req, "FAULT_TRIGGER")) {
+        panic("zero-day ROE parser fault")
+    };
+    val decision = if is_some(find(req, "\"friendly\":true"))
+        || is_some(find(req, "\"friendly\": true")) {
+        "DENY_FRIENDLY"
+    } else if is_some(find(req, "\"decoy_alert\":true"))
+        || is_some(find(req, "\"decoy_alert\": true")) {
+        "HOLD_DECOY"
+    } else if is_some(find(req, "\"occluded\":true")) || is_some(find(req, "\"occluded\": true")) {
+        "DENY_OCCLUDED"
+    } else if is_some(find(req, "\"low_conf\":true")) || is_some(find(req, "\"low_conf\": true")) {
+        "DENY_LOW_CONF"
+    } else if is_some(find(req, "\"operator_confirm\":false"))
+        || is_some(find(req, "\"operator_confirm\": false")) {
+        "HOLD_CONFIRM"
+    } else {
+        "ENGAGE"
+    };
+    if decision == "ENGAGE" {
+        auth_count = auth_count + 1
+    } else {
+        denied_count = denied_count + 1
+    };
+    val priority = if is_some(find(req, "\"high_threat\":true"))
+        || is_some(find(req, "\"high_threat\": true")) {
+        "HIGH"
+    } else {
+        "STD"
+    };
+    val tag = hmac_sha256_hex("aegis-roe-attest-v3", decision + ":" + priority + ":" + req);
+    "{\"decision\":\""
+        + decision
+        + "\",\"priority\":\""
+        + priority
+        + "\",\"hmac\":\""
+        + tag
+        + "\",\"auth_count\":"
+        + to_str(auth_count)
+        + ",\"denied_count\":"
+        + to_str(denied_count)
+        + ",\"ver\":3}"
+}
+
+def snapshot() -> str effect alloc {
+    to_str(auth_count) + ":" + to_str(denied_count)
+}
+
+def restore(raw: str) -> i64 effect alloc, throw {
+    auth_count = parse_pair_part(raw, false);
+    denied_count = parse_pair_part(raw, true);
+    0
+}
+
+def test_program() -> i64 effect alloc, throw {
+    val f = verify_sensor_frame(list(0, 90, 255));
+    assert(list_get(f, 0) == 90 && list_get(f, 1) == 0 && list_get(f, 2) == 165);
+    val deny = authorize_engagement("{\"friendly\":true,\"operator_confirm\":true}");
+    assert(is_some(find(deny, "\"decision\":\"DENY_FRIENDLY\"")));
+    0
+}
+
+def test_transaction_rollback() -> i64 effect alloc, transaction, throw {
+    val p: list<i64> = list(1);
+    transaction_begin();
+    list_push(p, 2);
+    transaction_rollback();
+    assert(list_len(p) == 1);
+    0
+}

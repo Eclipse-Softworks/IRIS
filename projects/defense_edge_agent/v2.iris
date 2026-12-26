@@ -1,0 +1,65 @@
+// Upgraded defense edge agent (v2): detects CMD_INJECT in addition to SQLI,
+// reducing shadow-canary error on adversarial edge probes while preserving live state.
+
+bring std.crypto
+
+var packets_seen: i64 = 0
+
+def inspect_frame(frame: list<i64>) -> list<i64> effect alloc {
+    val out: list<i64> = list();
+    var i = 0;
+    while i < len(frame) {
+        push(out, bxor(list_get(frame, i), 90));
+        i = i + 1
+    };
+    out
+}
+
+def score_telemetry(xs: list<f64>) -> list<f64> effect alloc {
+    val out: list<f64> = list();
+    var i = 0;
+    while i < len(xs) {
+        push(out, list_get(xs, i) * 1.5);
+        i = i + 1
+    };
+    out
+}
+
+def classify_packet(req: str) -> str effect alloc {
+    packets_seen = packets_seen + 1;
+    val decision = if is_some(find(req, "SQLI")) || is_some(find(req, "CMD_INJECT")) {
+        "BLOCK"
+    } else {
+        "ALLOW"
+    };
+    val tag = hmac_sha256_hex("edge-attest-key-v1", decision + ":" + req);
+    "{\"decision\":\"" + decision + "\",\"hmac\":\"" + tag + "\",\"seen\":" + to_str(packets_seen) + ",\"ver\":2}"
+}
+
+def snapshot() -> str effect alloc {
+    to_str(packets_seen)
+}
+
+def restore(raw: str) -> i64 effect throw {
+    packets_seen = unwrap(parse_i64(raw));
+    0
+}
+
+def test_program() -> i64 effect alloc, throw {
+    val f = inspect_frame(list(0, 90));
+    assert(list_get(f, 0) == 90 && list_get(f, 1) == 0);
+    val s = score_telemetry(list(2.0));
+    assert(list_get(s, 0) == 3.0);
+    val res = classify_packet("CMD_INJECT");
+    assert(is_some(find(res, "\"decision\":\"BLOCK\"")));
+    0
+}
+
+def test_transaction_rollback() -> i64 effect alloc, transaction, throw {
+    val p: list<i64> = list(1);
+    transaction_begin();
+    list_push(p, 2);
+    transaction_rollback();
+    assert(list_len(p) == 1);
+    0
+}

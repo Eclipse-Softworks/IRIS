@@ -10,12 +10,17 @@ var toggle_last: i64 = 0
 var toggle_led: i64 = 0
 var toggle_presses: i64 = 0
 
+// The LED after a step. Only a press changes it: the button is down now and
+// was up before.
+pub const def toggled(led: i64, last: i64, pressed: i64) -> i64 {
+    if pressed == 1 && last == 0 { 1 - led } else { led }
+}
+
 // One step: the button level in, the LED level out.
 pub def toggle_step(pressed: i64) -> i64 {
-    if pressed == 1 && toggle_last == 0 {
-        toggle_led = 1 - toggle_led;
-        toggle_presses = toggle_presses + 1
-    };
+    val led = toggled(toggle_led, toggle_last, pressed);
+    if led != toggle_led { toggle_presses = toggle_presses + 1 };
+    toggle_led = led;
     toggle_last = pressed;
     toggle_led
 }

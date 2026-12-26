@@ -1,24 +1,48 @@
-bring std.ros2 /// Requires a running ROS 2 environment and the IRIS ROS bridge on PATH.
+// Publish a geometry_msgs/Vector3 and read it back on the same node. Needs a
+// ROS 2 environment and the IRIS ROS 2 bridge on PATH.
+//   iris run examples/10_integration/ros2_topics.iris
+bring std.ros2
+
 def main() -> i64 {
-    val context = context_create();
-    assert(context.handle != 0);
-    val node = node_create(context, "iris_learning_topics", "");
-    assert(node.handle != 0);
-    val publisher = publisher_create_qos(node, "/iris_learning_vector",
-    "geometry_msgs/msg/Vector3", qos_control());
-    val subscriber = subscription_create_qos(node, "/iris_learning_vector",
-    "geometry_msgs/msg/Vector3", qos_control());
-    assert(publisher.handle != 0 && subscriber.handle != 0);
-    assert(publish_vector3(publisher, make_vector3(1.25, - 2.5, 3.75)));
-    assert(wait_for_message(subscriber, 2000));
-    val received = take_vector3(subscriber);
-    assert(is_some(received));
-    val vector = unwrap(received);
-    assert(vector.x == 1.25 && vector.y == - 2.5 && vector.z == 3.75);
-    subscription_destroy(subscriber);
-    publisher_destroy(publisher);
-    node_destroy(node);
-    context_destroy(context);
-    println("ros2 topics: vector payload verified");
+    println("A vector to publish, as x y z? [1.25 -2.5 3.75]")
+    val parsed: list<f64> = list()
+    for word in split(read_line().trim(), " ") {
+        if let some(value) = parse_f64(word) {
+            list_push(parsed, value)
+        }
+    }
+    val v = if list_len(parsed) == 3 { parsed } else { list(1.25, -2.5, 3.75) }
+    val x = list_get(v, 0)
+    val y = list_get(v, 1)
+    val z = list_get(v, 2)
+
+    val context = context_create()
+    assert(context.handle != 0)
+    val node = node_create(context, "iris_learning_topics", "")
+    assert(node.handle != 0)
+    val publisher = publisher_create_qos(
+        node,
+        "/iris_learning_vector",
+        "geometry_msgs/msg/Vector3",
+        qos_control(),
+    )
+    val subscriber = subscription_create_qos(
+        node,
+        "/iris_learning_vector",
+        "geometry_msgs/msg/Vector3",
+        qos_control(),
+    )
+    assert(publisher.handle != 0 && subscriber.handle != 0)
+
+    assert(publish_vector3(publisher, make_vector3(x, y, z)))
+    assert(wait_for_message(subscriber, 2000))
+    val received = unwrap(take_vector3(subscriber))
+    assert(received.x == x && received.y == y && received.z == z)
+
+    subscription_destroy(subscriber)
+    publisher_destroy(publisher)
+    node_destroy(node)
+    context_destroy(context)
+    println("ros2 topics: vector payload verified")
     return 0
 }

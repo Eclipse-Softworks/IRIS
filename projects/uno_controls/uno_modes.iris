@@ -14,6 +14,19 @@ extern "C" def iris_embedded_gpio_read(pin: i64) -> i64 effect io
 extern "C" def iris_embedded_gpio_write(pin: i64, value: i64) -> i64 effect io
 
 def main() -> i64 effect io {
+    // Checked while compiling; the board runs none of this.
+    static_assert(
+        next_mode(next_mode(next_mode(next_mode(MODE_OFF)))) == MODE_OFF,
+        "four presses go through every mode and back",
+    )
+    static_assert(DEBOUNCE_STEPS < LONG_PRESS_STEPS, "a press is accepted before it counts as long")
+    static_assert(
+        SLOW_HALF_PERIOD % FAST_HALF_PERIOD == 0,
+        "the counter wraps at the slow period, so the fast one has to fit into it",
+    )
+    static_assert(lamp_output(MODE_OFF, 0) == 0 && lamp_output(MODE_ON, SLOW_HALF_PERIOD) == 1)
+    static_assert(lamp_output(MODE_SLOW, 0) == 1 && lamp_output(MODE_SLOW, SLOW_HALF_PERIOD) == 0)
+    static_assert(lamp_output(MODE_FAST, 0) == 1 && lamp_output(MODE_FAST, FAST_HALF_PERIOD) == 0)
     iris_embedded_adc_read(0);
     iris_embedded_gpio_write(13, modes_step(iris_embedded_gpio_read(2)));
     return 0

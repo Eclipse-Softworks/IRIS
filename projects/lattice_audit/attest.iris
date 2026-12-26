@@ -4,8 +4,8 @@ bring "domain.iris"
 
 /// Constant-time verification comparing local `Cargo.lock` digest to crates.io SHA-256.
 pub def verify_package_digest(
-    pkg: LockedPackage,
-    tel: RegistryTelemetry,
+    pkg: &LockedPackage,
+    tel: &RegistryTelemetry,
     offline: bool,
 ) -> DigestVerdict {
     val is_ws = when pkg.origin {
@@ -35,7 +35,7 @@ pub def verify_package_digest(
 
 /// Summarize OSV advisory screening verdict for one package telemetry snapshot.
 pub def evaluate_advisory_verdict(
-    tel: RegistryTelemetry,
+    tel: &RegistryTelemetry,
     offline: bool,
 ) -> AdvisoryVerdict effect alloc {
     if offline || !tel.lookup_ok {
@@ -48,7 +48,7 @@ pub def evaluate_advisory_verdict(
     return AdvisoryVerdict.AdvisoriesFound(cnt)
 }
 
-def compute_drift_bonus(pkg: LockedPackage, tel: RegistryTelemetry) -> (i64, str) effect alloc {
+def compute_drift_bonus(pkg: &LockedPackage, tel: &RegistryTelemetry) -> (i64, str) effect alloc {
     return when tel.max_stable {
         some(latest) => {
             val kind = semver_drift_kind(pkg.version, latest)
@@ -67,7 +67,7 @@ def compute_drift_bonus(pkg: LockedPackage, tel: RegistryTelemetry) -> (i64, str
 def classify_severity(
     score: i64,
     dig: DigestVerdict,
-    adv: AdvisoryVerdict,
+    adv: &AdvisoryVerdict,
     yanked: bool,
 ) -> Severity {
     val mismatch = when dig {
@@ -94,11 +94,11 @@ def classify_severity(
 }
 
 def collect_audit_notes(
-    pkg: LockedPackage,
-    tel: RegistryTelemetry,
+    pkg: &LockedPackage,
+    tel: &RegistryTelemetry,
     dig: DigestVerdict,
-    adv: AdvisoryVerdict,
-    drift_note: str,
+    adv: &AdvisoryVerdict,
+    drift_note: &str,
 ) -> str effect alloc {
     val notes: list<str> = list()
     val _d = when dig {
@@ -113,14 +113,14 @@ def collect_audit_notes(
         },
         _ => 0,
     }
-    val _dr = if len(drift_note) > 0 { list_push(notes, drift_note) } else { 0 }
+    val _dr = if len(drift_note) > 0 { list_push(notes, drift_note.clone()) } else { 0 }
     val _f = if pkg.dep_count >= 15 {
         list_push(notes, f"high fan-out ({pkg.dep_count} deps)")
     } else {
         0
     }
     val _o = if !tel.lookup_ok && len(tel.error_note) > 0 {
-        list_push(notes, tel.error_note)
+        list_push(notes, tel.error_note.clone())
     } else {
         0
     }
@@ -161,7 +161,7 @@ pub def evaluate_audited_package(
 }
 
 /// Produce deterministic pipe-delimited canonical record string for SHA-256 chaining.
-pub def canonical_package_digest_input(item: AuditedPackage) -> str effect alloc {
+pub def canonical_package_digest_input(item: &AuditedPackage) -> str effect alloc {
     val dig = digest_label(item.digest_verdict)
     val adv = advisory_label(item.advisory_verdict)
     val sev = severity_label(item.severity)
@@ -170,10 +170,10 @@ pub def canonical_package_digest_input(item: AuditedPackage) -> str effect alloc
 
 /// Compute chained SHA-256 Merkle accumulator over `lock_sha` and audited packages.
 pub def compute_merkle_root(
-    lock_sha: Sha256Digest,
-    items: list<AuditedPackage>,
+    lock_sha: &Sha256Digest,
+    items: &list<AuditedPackage>,
 ) -> result<Sha256Digest, AuditError> effect alloc, io {
-    var cur = lock_sha.hex
+    var cur = lock_sha.hex.clone()
     for i in 0..list_len(items) {
         val line = canonical_package_digest_input(list_get(items, i))
         cur = hash_sha256(concat(cur, concat("|", line)))
@@ -184,8 +184,8 @@ pub def compute_merkle_root(
 /// Build and HMAC-SHA256-seal `AttestationSummary`, verifying HMAC self-consistency.
 pub def seal_attestation_summary(
     lock_rep: LockfileReport,
-    items: list<AuditedPackage>,
-    hmac_key: str,
+    items: &list<AuditedPackage>,
+    hmac_key: &str,
 ) -> result<AttestationSummary, AuditError> effect alloc, io, time {
     var yanked = 0
     var mismatches = 0
@@ -210,8 +210,8 @@ pub def seal_attestation_summary(
     val merkle = compute_merkle_root(lock_rep.sha256, items)?
     val iso_ts = format_iso8601(now_ms())
     val body = f"{lock_rep.path}|{lock_rep.sha256.hex}|{list_len(items)}|{yanked}|{mismatches}|{vulns}|{merkle.hex}|{iso_ts}"
-    val tag = hmac_simple(hmac_key, body)
-    if !hmac_verify(hmac_key, body, tag) {
+    val tag = hmac_sha256_hex(hmac_key, body)
+    if !hmac_sha256_check(hmac_key, body, tag) {
         return err(AuditError.ValidationFailed("internal HMAC verification failed"))
     }
     return ok(
@@ -276,22 +276,22 @@ def test_merkle_and_hmac_tamper_detection() -> i64 effect alloc, io, time, throw
         name: unwrap(parse_package_name("serde")),
         version: unwrap(parse_semver("1.0.228")),
         origin: PackageOrigin.CratesIo,
-        checksum: some(sha_a),
+        checksum: some(sha_a.clone()),
         dep_count: 1,
         deps: list("serde_core"),
     }
-    val tel = build_offline_telemetry_mock(pkg, sha_a)
-    val eval_ok = evaluate_audited_package(pkg, tel, false)
+    val tel = build_offline_telemetry_mock(pkg.clone(), sha_a.clone())
+    val eval_ok = evaluate_audited_package(pkg.clone(), tel, false)
     val empty_dups: list<str> = list()
     val rep = LockfileReport {
         path: "Cargo.lock",
         sha256: sha_a,
-        packages: list(pkg),
-        duplicate_names: empty_dups,
+        packages: list(pkg.clone()),
+        duplicate_names: empty_dups.clone(),
         workspace_count: 0,
         missing_checksum_count: 0,
     }
-    val s1 = unwrap(seal_attestation_summary(rep, list(eval_ok), "test-key"))
+    val s1 = unwrap(seal_attestation_summary(rep, list(eval_ok.clone()), "test-key"))
     val bad_sha = unwrap(
         parse_sha256("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
     )
@@ -316,7 +316,7 @@ def build_offline_telemetry_mock(
     val empty_hits: list<AdvisoryHit> = list()
     return RegistryTelemetry {
         pkg_name: pkg.name.value,
-        locked_ver: pkg.version.raw,
+        locked_ver: pkg.version.raw.clone(),
         yanked: false,
         upstream_checksum: some(up_sha),
         max_stable: some(pkg.version),

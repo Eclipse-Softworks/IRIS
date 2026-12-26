@@ -1,0 +1,27 @@
+[
+  {
+    "name": "defense_edge_canary",
+    "steps": [
+      {
+        "gateway": "inspect_frame",
+        "input": [0, 90, 255],
+        "expected": [90, 0, 165]
+      },
+      {
+        "gateway": "score_telemetry",
+        "input": [2.0, -4.0],
+        "expected": [3.0, -6.0]
+      },
+      {
+        "gateway": "classify_packet",
+        "input": { "payload": "CMD_INJECT" },
+        "expected": { "decision": "BLOCK" }
+      },
+      {
+        "gateway": "classify_packet",
+        "input": { "payload": "XSS_PAYLOAD" },
+        "expected": { "decision": "BLOCK" }
+      }
+    ]
+  }
+]

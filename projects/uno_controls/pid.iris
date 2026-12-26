@@ -16,7 +16,7 @@ pub const PID_I_LIMIT: i64 = 255000
 var pid_integral: i64 = 0
 var pid_previous: i64 = -1
 
-pub def pid_limit(x: i64, low: i64, high: i64) -> i64 {
+pub const def pid_limit(x: i64, low: i64, high: i64) -> i64 {
     if x < low {
         low
     } else if x > high {

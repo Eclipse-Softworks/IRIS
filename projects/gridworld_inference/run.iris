@@ -82,11 +82,11 @@ def episode(agent: Agent, eta: f64, rng: list<i64>, learning: bool) -> i64 {
     var s = START;
     var n = 0;
     while s != GOAL && n < STEP_CAP {
-        val a = choose(agent, s, eta);
+        val a = choose(&mut agent, s, eta);
         val moved = world_step(s, a, list_get(rng, 0));
         list_set(rng, 0, moved.1);
         if learning {
-            learn(agent, s, a, moved.0)
+            learn(&mut agent, s, a, moved.0)
         };
         s = moved.0;
         n = n + 1
@@ -94,7 +94,7 @@ def episode(agent: Agent, eta: f64, rng: list<i64>, learning: bool) -> i64 {
     n
 }
 
-def mean(values: list<i64>, lo: i64, hi: i64) -> f64 {
+def mean(values: &list<i64>, lo: i64, hi: i64) -> f64 {
     var sum = 0;
     var i = lo;
     while i < hi {
@@ -110,7 +110,7 @@ def tenths(x: f64) -> str {
     to_str(t / 10) + "." + to_str(t % 10)
 }
 
-def curve(steps: list<i64>) -> str {
+def curve(steps: &list<i64>) -> str {
     var out = "";
     var k = 0;
     while k < list_len(steps) {
@@ -125,7 +125,7 @@ def learn_for(agent: Agent, episodes: i64, rng: list<i64>) -> list<i64> {
     val steps: list<i64> = list();
     var e = 0;
     while e < episodes {
-        push(steps, episode(agent, ETA, rng, true));
+        push(steps, episode(&mut agent, ETA, &mut rng, true));
         e = e + 1
     };
     steps
@@ -138,7 +138,7 @@ def exploit(agent: Agent, seed: i64) -> f64 {
     push(rng, seed);
     var t = 0;
     while t < 20 {
-        push(steps, episode(agent, 0.0, rng, false));
+        push(steps, episode(&mut agent, 0.0, &mut rng, false));
         t = t + 1
     };
     mean(steps, 0, 20)
@@ -154,9 +154,9 @@ def main() -> i64 {
     val agent = agent_new();
     val rng: list<i64> = list();
     push(rng, 2024);
-    val phase1 = learn_for(agent, EPISODES, rng);
+    val phase1 = learn_for(&mut agent, EPISODES, &mut rng);
     println("learning, steps per episode: " + curve(phase1));
-    val exploit1 = exploit(agent, 777);
+    val exploit1 = exploit(&mut agent, 777);
     println("then exploiting: " + tenths(exploit1) + " steps on average over 20 episodes");
     assert(oracle > 7.99 && oracle < 8.01);
     assert(walk_mean > 50.0);
@@ -168,9 +168,9 @@ def main() -> i64 {
     close_cell(15);
     val oracle2 = list_get(oracle_steps(), START);
     println("cell 15 walled off; best possible now: " + tenths(oracle2) + " expected steps");
-    val phase2 = learn_for(agent, 15, rng);
+    val phase2 = learn_for(&mut agent, 15, &mut rng);
     println("relearning, steps per episode: " + curve(phase2));
-    val exploit2 = exploit(agent, 778);
+    val exploit2 = exploit(&mut agent, 778);
     println("then exploiting: " + tenths(exploit2) + " steps on average over 20 episodes");
     assert(oracle2 > oracle);
     assert(list_get(phase2, 0) > list_get(phase1, EPISODES - 1));

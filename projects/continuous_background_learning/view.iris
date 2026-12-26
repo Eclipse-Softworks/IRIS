@@ -1,0 +1,958 @@
+// The learning-rig console: application state, the std.ui_studio view, the
+// arm and parameter plots, and event handling. `main.iris` runs the frame
+// loop.
+
+pub bring std.ui_studio
+pub bring "rig.iris"
+
+/// Control steps in one run: 40 s.
+pub const RUN_TICKS: i64 = 4000
+
+/// The pages of the main panel.
+pub choice Page { Tracking, Learning, Gate }
+
+/// Everything the window shows and the user has chosen.
+pub record App {
+    scenario: i64 = 0,
+    /// Whether the learner thread is fed; new rigs keep the choice.
+    learning: bool = true,
+    /// Whether learned models must pass the gate.
+    gate_on: bool = true,
+    rig: Rig,
+    running: bool = false,
+    /// Batches (0.25 s each) simulated per frame while running.
+    speed: i64 = 2,
+    page: Page = Page.Tracking,
+    light: bool = false,
+    about: bool = false,
+    verdict_view: UiViewport = UiViewport { rows: 12 },
+    toast: str = "",
+}
+
+/// The console as it opens: the first scenario, learning and gate on.
+pub def app_new() -> App {
+    App { rig: rig_new(0, true, true) }
+}
+
+/// Stop the rig's learner thread and start a fresh run with the app's
+/// choices.
+pub def reset(app: App) -> App {
+    var a = app
+    val _seen = rig_stop(a.rig)
+    a.rig = rig_new(a.scenario, a.learning, a.gate_on)
+    a.running = false
+    a.verdict_view = UiViewport { rows: 12 }
+    a
+}
+
+/// Stop the learner thread for good; returns the samples it learned from.
+pub def app_close(app: App) -> i64 {
+    rig_stop(app.rig)
+}
+
+/// Simulate `n` batches, stopping at the end of the run.
+pub def step_batches(app: App, n: i64) -> App {
+    var a = app
+    val before = a.rig.ticks
+    for _i in 0..n {
+        if a.rig.ticks >= RUN_TICKS {
+            break
+        }
+        a.rig = rig_run(a.rig, BATCH)
+    }
+    if a.rig.ticks >= RUN_TICKS {
+        a.running = false
+        if before < RUN_TICKS {
+            a.toast = run_summary(&a.rig)
+        }
+    }
+    a
+}
+
+/// One frame: while running, simulate `speed` batches.
+pub def app_tick(app: App) -> App {
+    if !app.running {
+        return app
+    }
+    val n = app.speed
+    step_batches(app, n)
+}
+
+pub def total_refusals(r: &Rig) -> i64 {
+    r.refusals[0] + r.refusals[1] + r.refusals[2]
+}
+
+/// "40 s run: 9 models swapped in, 112 refused; error now 1.21 mrad".
+pub def run_summary(r: &Rig) -> str {
+    fixed(r.time, 0)
+        + " s run: "
+        + to_str(r.swaps)
+        + " models swapped in, "
+        + to_str(total_refusals(r))
+        + " refused; error now "
+        + fixed(r.error * 1000.0, 2)
+        + " mrad"
+}
+
+/// The most recent gate decision, if any.
+pub def last_verdict(r: &Rig) -> option<Verdict> {
+    val n = list_len(r.verdicts)
+    if n == 0 { none() } else { some(r.verdicts[n - 1].clone()) }
+}
+
+pub def verdict_text(v: &Verdict) -> str {
+    val at = fixed(v.time, 2) + " s: "
+    when &v.outcome {
+        ok(m) => at + "model " + to_str(m.generation) + " swapped in",
+        err(why) => at + "refused, " + describe_refusal(why),
+    }
+}
+
+def page_index(p: &Page) -> i64 {
+    when p {
+        Page.Tracking => 0,
+        Page.Learning => 1,
+        Page.Gate => 2,
+    }
+}
+
+def page_of(i: i64) -> Page {
+    when i {
+        1 => Page.Learning,
+        2 => Page.Gate,
+        _ => Page.Tracking,
+    }
+}
+
+// ------------------------------------------------------------------ view --
+
+def tool(t: UiTree, key: &str, label: &str, icon: UiIcon, tone: UiTone) -> i64 effect alloc {
+    ui_action_button(
+        &mut t,
+        key,
+        UiButtonSpec {
+            label: label.clone(),
+            action: key.clone(),
+            size: UiButtonSize.Compact,
+            icon: icon,
+            content: UiButtonContent.Leading,
+            variant: UiButtonVariant.Soft,
+            tone: tone,
+        },
+    )
+}
+
+def header(t: UiTree, app: &App) -> i64 effect alloc {
+    val r = &app.rig
+    val still = paused(&r.motion, r.time)
+    ui_row(
+        &mut t,
+        "header",
+        UiStyle { gap: 10.0, padding: 4.0 },
+        list(
+            ui_icon(&mut t, "brand", UiIcon.Brain, 26.0, UiTone.Accent),
+            ui_label(
+                &mut t,
+                "title",
+                "Background Learning Rig",
+                UiStyle { font_size: 21.0, bold: true, fg: t.theme.fg },
+            ),
+            ui_badge(&mut t, "time_badge", "t = " + fixed(r.time, 2) + " s", UiTone.Primary),
+            ui_badge(
+                &mut t,
+                "model_badge",
+                "Model " + to_str(r.active.generation) + " in use",
+                if r.active.generation == 0 { UiTone.Neutral } else { UiTone.Success },
+            ),
+            ui_badge(
+                &mut t,
+                "learning_badge",
+                if r.learning { "Learning" } else { "Not learning" },
+                if r.learning { UiTone.Accent } else { UiTone.Neutral },
+            ),
+            ui_badge(
+                &mut t,
+                "gate_badge",
+                if r.gate_on { "Gate on" } else { "Gate off" },
+                if r.gate_on { UiTone.Accent } else { UiTone.Danger },
+            ),
+            ui_badge(
+                &mut t,
+                "motion_badge",
+                if still { "Arm held still" } else { "Sweeping" },
+                if still { UiTone.Warning } else { UiTone.Neutral },
+            ),
+            ui_spacer(&mut t, 1.0, 8.0, 0.0),
+            tool(
+                &mut t,
+                "theme",
+                if app.light { "Midnight" } else { "Daylight" },
+                if app.light { UiIcon.Moon } else { UiIcon.Sun },
+                UiTone.Neutral,
+            ),
+            tool(&mut t, "about", "About", UiIcon.Info, UiTone.Neutral),
+        ),
+    )
+}
+
+def toolbar(t: UiTree, app: &App) -> i64 effect alloc {
+    ui_toolbar(
+        &mut t,
+        "tools",
+        list(
+            tool(
+                &mut t,
+                "run",
+                if app.running { "Pause" } else { "Run" },
+                if app.running { UiIcon.Pause } else { UiIcon.Play },
+                UiTone.Success,
+            ),
+            tool(&mut t, "step", "0.25 s", UiIcon.SkipForward, UiTone.Primary),
+            tool(&mut t, "five", "5 s", UiIcon.Clock, UiTone.Primary),
+            tool(&mut t, "reset", "Reset", UiIcon.RotateCcw, UiTone.Neutral),
+            ui_spacer(&mut t, 1.0, 8.0, 0.0),
+            ui_toggle(&mut t, "learning", "Background learning", app.rig.learning, UiTone.Accent),
+            ui_toggle(&mut t, "gate", "Gate", app.rig.gate_on, UiTone.Accent),
+            ui_label(
+                &mut t,
+                "speed_lbl",
+                "Batches per frame",
+                UiStyle { fg: t.theme.fg_muted, font_size: 12.0 },
+            ),
+            ui_stepper(&mut t, "speed", to_f64(app.speed), 1.0, 20.0, 1.0, "speed"),
+        ),
+    )
+}
+
+def model_lines(t: UiTree, key: &str, m: &Model, muted: UiStyle) -> i64 effect alloc {
+    ui_label(
+        &mut t,
+        key,
+        "J " + fixed(m.inertia, 3) + "   b " + fixed(m.damping, 3) + "   load " + fixed(m.load, 3),
+        muted,
+    )
+}
+
+def sidebar(t: UiTree, app: &App) -> i64 effect alloc {
+    val r = &app.rig
+    val muted = UiStyle { fg: t.theme.fg_muted, font_size: 12.0 }
+    val items: list<i64> = list()
+    list_push(items, ui_label(&mut t, "scen_cap", "Scenarios", muted))
+    val names = scenario_names()
+    for i in 0..list_len(names) {
+        val changes = list_len(scenario_events(i))
+        val still = paused(&scenario_motion(i), 12.0)
+        val badge = if changes > 0 {
+            to_str(changes)
+        } else if still {
+            "still"
+        } else {
+            ""
+        }
+        list_push(
+            items,
+            ui_nav_item(
+                &mut t,
+                "scenario_" + to_str(i),
+                if changes > 0 {
+                    UiIcon.Bolt
+                } else if still {
+                    UiIcon.Pause
+                } else {
+                    UiIcon.CheckCircle
+                },
+                names[i],
+                i == app.scenario,
+                badge,
+                "scenario." + to_str(i),
+            ),
+        )
+    }
+    list_push(items, ui_divider(&mut t, "True hardware"))
+    val truth = Model { inertia: r.plant.inertia, damping: r.plant.damping, load: r.plant.load }
+    list_push(items, model_lines(&mut t, "truth", &truth, muted))
+    list_push(items, ui_divider(&mut t, "Model in use"))
+    list_push(items, model_lines(&mut t, "active", &r.active, muted))
+    list_push(items, ui_divider(&mut t, "Learner's latest estimate"))
+    list_push(items, model_lines(&mut t, "estimate", &r.latest.model, muted))
+    list_push(
+        items,
+        ui_label(
+            &mut t,
+            "estimate_n",
+            to_str(r.latest.samples) + " samples, uncertainty " + fixed(r.latest.trace, 3),
+            muted,
+        ),
+    )
+    list_push(items, ui_divider(&mut t, "Log"))
+    val n = list_len(r.notes)
+    if n == 0 {
+        list_push(items, ui_label(&mut t, "no_notes", "Nothing yet", muted))
+    }
+    for i in max(0, n - 8)..n {
+        list_push(items, ui_label(&mut t, "note_" + to_str(i), r.notes[i], muted))
+    }
+    ui_card(
+        &mut t,
+        "sidebar",
+        UiStyle { padding: 12.0, gap: 8.0, scrollable: true, overflow_clip: true },
+        items,
+    )
+}
+
+def worst_error(r: &Rig) -> f64 {
+    var worst = 0.0
+    for e in r.history.error {
+        worst = max(worst, e)
+    }
+    worst
+}
+
+def stat_row(t: UiTree, app: &App) -> i64 effect alloc {
+    val r = &app.rig
+    val refused = total_refusals(r)
+    ui_grid(
+        &mut t,
+        "stats",
+        4,
+        10.0,
+        list(
+            ui_stat_card(
+                &mut t,
+                "s_error",
+                StatSpec {
+                    title: "Tracking error",
+                    value: fixed(r.error * 1000.0, 2) + " mrad",
+                    delta: "worst " + fixed(worst_error(r) * 1000.0, 2) + " mrad",
+                    positive: r.error < 0.005,
+                    icon: UiIcon.Activity,
+                    tone: UiTone.Primary,
+                },
+            ),
+            ui_stat_card(
+                &mut t,
+                "s_model",
+                StatSpec {
+                    title: "Model in use",
+                    value: "Generation " + to_str(r.active.generation),
+                    delta: to_str(r.swaps) + " swapped in",
+                    positive: true,
+                    icon: UiIcon.Cpu,
+                    tone: UiTone.Success,
+                },
+            ),
+            ui_stat_card(
+                &mut t,
+                "s_gate",
+                StatSpec {
+                    title: "Refused by the gate",
+                    value: to_str(refused),
+                    delta: if r.gate_on { "gate on" } else { "gate off: nothing refused" },
+                    positive: r.gate_on,
+                    icon: UiIcon.Shield,
+                    tone: UiTone.Warning,
+                },
+            ),
+            ui_stat_card(
+                &mut t,
+                "s_torque",
+                StatSpec {
+                    title: "Motor torque",
+                    value: fixed(r.torque, 2) + " N m",
+                    delta: "limit " + fixed(TORQUE_LIMIT, 0) + " either way",
+                    positive: abs(r.torque) < TORQUE_LIMIT,
+                    icon: UiIcon.Bolt,
+                    tone: UiTone.Secondary,
+                },
+            ),
+        ),
+    )
+}
+
+def scaled(xs: &list<f64>, k: f64) -> list<f64> {
+    val out: list<f64> = list()
+    for x in xs {
+        list_push(out, x * k)
+    }
+    out
+}
+
+def tracking_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val no_actions: list<i64> = list()
+    val r = &app.rig
+    val kids: list<i64> = list()
+    list_push(kids, stat_row(&mut t, app))
+    val arm = ui_card(
+        &mut t,
+        "arm",
+        UiStyle {
+            min_h: 220.0,
+            flex: 1.0,
+            radius: 12.0,
+            border_width: 1.0,
+            border: t.theme.border,
+        },
+        list(),
+    )
+    val error = ui_line_chart(
+        &mut t,
+        "error_chart",
+        ChartSeries {
+            label: "Tracking error, mrad (RMS over each 0.25 s)",
+            xs: r.history.times.clone(),
+            ys: scaled(&r.history.error, 1000.0),
+            tone: UiTone.Primary,
+            fill: true,
+        },
+        UiStyle { min_h: 220.0, flex: 1.0 },
+    )
+    list_push(
+        kids,
+        ui_row(&mut t, "tracking_row", UiStyle { gap: 10.0, flex: 1.0 }, list(arm, error)),
+    )
+    val (note, tone) = when last_verdict(r) {
+        some(v) => (
+            verdict_text(&v),
+            if v.outcome.is_ok() { UiTone.Success } else { UiTone.Warning },
+        ),
+        none => ("Press Run: the learner gets its first batch after 0.25 s.", UiTone.Neutral),
+    }
+    list_push(kids, ui_banner(&mut t, "last", note, tone, &no_actions))
+    list_push(
+        kids,
+        ui_progress_bar(
+            &mut t,
+            "progress",
+            "Run: " + fixed(r.time, 2) + " s of " + fixed(to_f64(RUN_TICKS) * DT, 0) + " s",
+            to_f64(min(r.ticks, RUN_TICKS)),
+            to_f64(RUN_TICKS),
+            if app.running { UiTone.Accent } else { UiTone.Primary },
+        ),
+    )
+    ui_col(&mut t, "page_tracking", UiStyle { gap: 10.0, flex: 1.0 }, kids)
+}
+
+def plot_card(t: UiTree, key: &str) -> i64 effect alloc {
+    ui_card(
+        &mut t,
+        key,
+        UiStyle {
+            min_h: 120.0,
+            flex: 1.0,
+            radius: 12.0,
+            border_width: 1.0,
+            border: t.theme.border,
+        },
+        list(),
+    )
+}
+
+def learning_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val legend = ui_label(
+        &mut t,
+        "legend",
+        "Each plot: the true hardware, the learner's estimate and the model in use, in the colours of their readouts.",
+        UiStyle { fg: t.theme.fg_muted, font_size: 12.0 },
+    )
+    // Only batches the learner has answered; before that there is no trace.
+    val h = &app.rig.history
+    val times: list<f64> = list()
+    val logs: list<f64> = list()
+    for i in 0..list_len(h.trace) {
+        if h.trace[i] > 0.0 {
+            list_push(times, h.times[i])
+            list_push(logs, log(h.trace[i]) / 2.302585092994046)
+        }
+    }
+    val trace = ui_line_chart(
+        &mut t,
+        "trace_chart",
+        ChartSeries {
+            label: "Learner uncertainty: log10 of its covariance trace",
+            xs: times,
+            ys: logs,
+            tone: UiTone.Accent,
+            fill: true,
+        },
+        UiStyle { min_h: 120.0, flex: 1.0 },
+    )
+    ui_col(
+        &mut t,
+        "page_learning",
+        UiStyle { gap: 10.0, flex: 1.0 },
+        list(
+            legend,
+            plot_card(&mut t, "plot_inertia"),
+            plot_card(&mut t, "plot_damping"),
+            plot_card(&mut t, "plot_load"),
+            trace,
+        ),
+    )
+}
+
+def gate_page(t: UiTree, app: &App) -> i64 effect alloc {
+    val no_actions: list<i64> = list()
+    val r = &app.rig
+    val n = list_len(r.verdicts)
+    val counts: list<f64> = list()
+    for k in 0..3 {
+        list_push(counts, to_f64(r.refusals[k]))
+    }
+    val chart = ui_bar_chart(
+        &mut t,
+        "refusal_chart",
+        BarChartSpec {
+            title: "Candidates refused, by reason"
+                + if r.gate_on { "" } else { " (the gate is off)" },
+            labels: refusal_kinds(),
+            values: counts,
+            tone: UiTone.Warning,
+        },
+    )
+    // The newest decision first; only the rows in view are formatted.
+    val view = ui_viewport(app.verdict_view, n)
+    val times: list<str> = list()
+    val models: list<str> = list()
+    val outcomes: list<str> = list()
+    for i in view.first..min(n, view.first + view.rows) {
+        val v = &r.verdicts[n - 1 - i]
+        val c = &v.candidate
+        list_push(times, fixed(v.time, 2))
+        list_push(
+            models,
+            "J "
+                + fixed(c.inertia, 3)
+                + ", b "
+                + fixed(c.damping, 3)
+                + ", load "
+                + fixed(c.load, 3),
+        )
+        list_push(
+            outcomes,
+            when &v.outcome {
+                ok(m) => "swapped in as model " + to_str(m.generation),
+                err(why) => describe_refusal(why),
+            },
+        )
+    }
+    val first = view.first
+    val grid = if n == 0 {
+        ui_banner(
+            &mut t,
+            "no_verdicts",
+            "No candidates yet: run the rig.",
+            UiTone.Neutral,
+            &no_actions,
+        )
+    } else {
+        ui_data_grid(
+            &mut t,
+            "verdicts",
+            &UiGridModel {
+                columns: list("Time, s", "Candidate", "Gate decision"),
+                total: n,
+                view: view,
+            },
+            |i: i64| list(times[i - first], models[i - first], outcomes[i - first]),
+        )
+    }
+    val summary = ui_label(
+        &mut t,
+        "gate_summary",
+        to_str(n)
+            + " candidates reviewed, "
+            + to_str(r.swaps)
+            + " swapped in, "
+            + to_str(total_refusals(r))
+            + " refused",
+        UiStyle { font_size: 13.0, bold: true, fg: t.theme.fg },
+    )
+    ui_col(
+        &mut t,
+        "page_gate",
+        UiStyle { gap: 10.0, flex: 1.0, scrollable: true, overflow_clip: true },
+        list(summary, chart, grid),
+    )
+}
+
+/// The whole window.
+pub def app_view(t: UiTree, app: &App) -> i64 effect alloc {
+    val page = when &app.page {
+        Page.Tracking => tracking_page(&mut t, app),
+        Page.Learning => learning_page(&mut t, app),
+        Page.Gate => gate_page(&mut t, app),
+    }
+    val tabs = ui_tabs(
+        &mut t,
+        "pages",
+        list("Tracking", "Learning", "Gate"),
+        page_index(&app.page),
+        UiTone.Accent,
+        "pages",
+    )
+    val main = ui_col(&mut t, "main", UiStyle { gap: 10.0, flex: 1.0 }, list(tabs, page))
+    val body = ui_split_pane(&mut t, "split", 0.25, sidebar(&mut t, app), main)
+    val about = ui_modal(
+        &mut t,
+        "about_modal",
+        "About the learning rig",
+        app.about,
+        "about.close",
+        list(
+            ui_label(
+                &mut t,
+                "about_1",
+                "A motor swings a payload arm along a reference. The controller",
+                UiStyle {},
+            ),
+            ui_label(
+                &mut t,
+                "about_2",
+                "cancels the dynamics its model predicts; a background thread keeps",
+                UiStyle {},
+            ),
+            ui_label(
+                &mut t,
+                "about_3",
+                "learning the model from measurements. A learned model replaces the",
+                UiStyle {},
+            ),
+            ui_label(
+                &mut t,
+                "about_4",
+                "one in use only if it predicts unseen samples clearly better.",
+                UiStyle {},
+            ),
+            tool(&mut t, "about.close", "Close", UiIcon.Check, UiTone.Accent),
+        ),
+    )
+    ui_col(
+        &mut t,
+        "root",
+        UiStyle { padding: 14.0, gap: 10.0, flex: 1.0 },
+        list(header(&mut t, app), toolbar(&mut t, app), body, about),
+    )
+}
+
+// ---------------------------------------------------------------- canvas --
+
+/// Colours for the custom plots, by theme.
+copy record Ink {
+    fg: UiColor,
+    muted: UiColor,
+    grid: UiColor,
+    truth: UiColor,
+    estimate: UiColor,
+    active: UiColor,
+}
+
+def ink(light: bool) -> Ink {
+    if light {
+        Ink {
+            fg: rgba(15, 23, 42, 255),
+            muted: rgba(100, 116, 139, 255),
+            grid: rgba(148, 163, 184, 120),
+            truth: rgba(15, 23, 42, 255),
+            estimate: rgba(37, 99, 235, 255),
+            active: rgba(217, 119, 6, 255),
+        }
+    } else {
+        Ink {
+            fg: rgba(226, 232, 240, 255),
+            muted: rgba(148, 163, 184, 255),
+            grid: rgba(71, 85, 105, 160),
+            truth: rgba(241, 245, 249, 255),
+            estimate: rgba(56, 189, 248, 255),
+            active: rgba(251, 191, 36, 255),
+        }
+    }
+}
+
+def seg(x1: f64, y1: f64, x2: f64, y2: f64) -> UiRect { UiRect { x: x1, y: y1, w: x2, h: y2 } }
+
+def text_at(
+    buf: DrawBuffer,
+    x: f64,
+    y: f64,
+    w: f64,
+    text: &str,
+    color: UiColor,
+    size: f64,
+) -> DrawBuffer effect ffi, alloc {
+    draw_cmd_text(
+        buf,
+        UiRect { x: x, y: y, w: w, h: size * 1.4 },
+        text,
+        UiStyle { fg: color, font_size: size },
+    )
+}
+
+/// The arm from above: the reference (dashed), the arm itself with its
+/// payload, the torque the motor applies, and the numbers.
+pub def paint_arm(buf: DrawBuffer, r: UiRect, app: &App) -> DrawBuffer effect ffi, alloc {
+    if r.w < 160.0 || r.h < 140.0 {
+        return buf
+    }
+    val c = ink(app.light)
+    val rig = &app.rig
+    val (ref_angle, _, _) = reference(&rig.motion, rig.time)
+    val angle = rig.state.angle
+    var b = draw_cmd_push_clip(buf, r)
+    val cx = r.x + r.w * 0.36
+    val cy = r.y + r.h * 0.55
+    val reach = min(r.h * 0.36, r.w * 0.26)
+    b = draw_cmd_circle(b, cx, cy, reach, UiStyle { border: c.grid, border_width: 1.0 })
+    val (rx, ry) = (cx + reach * cos(ref_angle), cy - reach * sin(ref_angle))
+    b = draw_cmd_line(b, seg(cx, cy, rx, ry), c.estimate, 2.0, true)
+    val (ax, ay) = (cx + reach * cos(angle), cy - reach * sin(angle))
+    b = draw_cmd_line(b, seg(cx, cy, ax, ay), c.fg, 6.0, false)
+    // The payload grows with the true inertia.
+    val payload = 7.0 + 5.0 * sqrt(max(rig.plant.inertia, 0.0))
+    b = draw_cmd_circle(
+        b,
+        ax,
+        ay,
+        payload,
+        UiStyle { bg: c.active, border: c.fg, border_width: 1.5 },
+    )
+    b = draw_cmd_circle(b, cx, cy, 9.0, UiStyle { bg: c.muted })
+    // Torque, as a bar from the centre of a gauge.
+    val gx = r.x + r.w * 0.66
+    val gw = r.w * 0.28
+    val gy = r.y + r.h * 0.72
+    b = draw_cmd_round_rect(b, UiRect { x: gx, y: gy, w: gw, h: 10.0 }, 5.0, UiStyle { bg: c.grid })
+    val share = max(-1.0, min(1.0, rig.torque / TORQUE_LIMIT))
+    val mid = gx + gw / 2.0
+    val bar_x = if share < 0.0 { mid + share * gw / 2.0 } else { mid }
+    b = draw_cmd_round_rect(
+        b,
+        UiRect { x: bar_x, y: gy, w: abs(share) * gw / 2.0, h: 10.0 },
+        5.0,
+        UiStyle { bg: if abs(share) > 0.95 { rgba(239, 68, 68, 255) } else { c.estimate } },
+    )
+    b = text_at(
+        b,
+        gx,
+        gy + 14.0,
+        gw,
+        "Motor torque " + fixed(rig.torque, 2) + " N m",
+        c.muted,
+        11.0,
+    )
+    val tx = r.x + r.w * 0.66
+    b = text_at(b, tx, r.y + 18.0, gw, "Angle " + fixed(angle, 3) + " rad", c.fg, 13.0)
+    b = text_at(
+        b,
+        tx,
+        r.y + 38.0,
+        gw,
+        "Reference " + fixed(ref_angle, 3) + " rad",
+        c.estimate,
+        12.0,
+    )
+    b = text_at(
+        b,
+        tx,
+        r.y + 56.0,
+        gw,
+        "Error " + fixed((ref_angle - angle) * 1000.0, 2) + " mrad",
+        c.muted,
+        12.0,
+    )
+    if paused(&rig.motion, rig.time) {
+        b = text_at(b, tx, r.y + 78.0, gw, "Reference held still", c.active, 12.0)
+    }
+    draw_cmd_pop_clip(b)
+}
+
+def lowest(xs: &list<f64>, from: f64) -> f64 {
+    var out = from
+    for x in xs {
+        out = min(out, x)
+    }
+    out
+}
+
+def highest(xs: &list<f64>, from: f64) -> f64 {
+    var out = from
+    for x in xs {
+        out = max(out, x)
+    }
+    out
+}
+
+/// One parameter over time: the hardware, the estimate and the model in
+/// use. The scale follows the hardware and the model in use; an estimate
+/// that wanders further is cut off at the edge.
+def paint_param(
+    buf: DrawBuffer,
+    r: UiRect,
+    title: &str,
+    times: &list<f64>,
+    truth: &list<f64>,
+    estimate: &list<f64>,
+    active: &list<f64>,
+    c: Ink,
+) -> DrawBuffer effect ffi, alloc {
+    if r.w < 120.0 || r.h < 60.0 {
+        return buf
+    }
+    val n = list_len(times)
+    var b = text_at(buf, r.x + 12.0, r.y + 8.0, r.w * 0.5, title, c.fg, 12.0)
+    if n < 2 {
+        return text_at(b, r.x + 12.0, r.y + 30.0, r.w - 24.0, "No data yet", c.muted, 11.0)
+    }
+    val last = n - 1
+    val rx = r.x + r.w - 390.0
+    b = text_at(b, rx, r.y + 8.0, 120.0, "hardware " + fixed(truth[last], 3), c.truth, 11.0)
+    b = text_at(
+        b,
+        rx + 120.0,
+        r.y + 8.0,
+        130.0,
+        "estimate " + fixed(estimate[last], 3),
+        c.estimate,
+        11.0,
+    )
+    b = text_at(b, rx + 250.0, r.y + 8.0, 130.0, "in use " + fixed(active[last], 3), c.active, 11.0)
+    val lo0 = min(lowest(truth, truth[0]), lowest(active, active[0]))
+    val hi0 = max(highest(truth, truth[0]), highest(active, active[0]))
+    val pad = max((hi0 - lo0) * 0.35, 0.15 * max(abs(lo0), abs(hi0)) + 0.05)
+    val lo = lo0 - pad
+    val hi = hi0 + pad
+    val plot = UiRect { x: r.x + 46.0, y: r.y + 28.0, w: r.w - 58.0, h: r.h - 38.0 }
+    val t0 = times[0]
+    val span = max(times[last] - t0, 1.0)
+    for k in 0..3 {
+        val v = lo + (hi - lo) * to_f64(k) / 2.0
+        val y = plot.y + plot.h * (1.0 - to_f64(k) / 2.0)
+        b = draw_cmd_line(b, seg(plot.x, y, plot.x + plot.w, y), c.grid, 1.0, k == 1)
+        b = text_at(b, r.x + 4.0, y - 8.0, 40.0, fixed(v, 2), c.muted, 10.0)
+    }
+    val clear = rgba(0, 0, 0, 0)
+    b = draw_cmd_push_clip(b, plot)
+    for which in 0..3 {
+        val ys_in = if which == 0 {
+            truth
+        } else if which == 1 {
+            estimate
+        } else {
+            active
+        }
+        val xs: list<f64> = list()
+        val ys: list<f64> = list()
+        for i in 0..n {
+            list_push(xs, plot.x + plot.w * (times[i] - t0) / span)
+            // Far-off estimates are pinned just outside the plot.
+            val y = plot.y + plot.h * (hi - ys_in[i]) / (hi - lo)
+            list_push(ys, max(plot.y - 4.0, min(plot.y + plot.h + 4.0, y)))
+        }
+        val stroke = if which == 0 {
+            c.truth
+        } else if which == 1 {
+            c.estimate
+        } else {
+            c.active
+        }
+        b = draw_cmd_polyline(b, &xs, &ys, stroke, clear)
+    }
+    draw_cmd_pop_clip(b)
+}
+
+/// Paint whatever the current page draws itself.
+pub def paint_canvases(buf: DrawBuffer, tree: &UiTree, app: &App) -> DrawBuffer effect ffi, alloc {
+    if app.about {
+        return buf
+    }
+    val c = ink(app.light)
+    val h = &app.rig.history
+    when &app.page {
+        Page.Tracking => paint_arm(buf, ui_node_rect(tree, "arm"), app),
+        Page.Learning => {
+            var b = paint_param(
+                buf,
+                ui_node_rect(tree, "plot_inertia"),
+                "Inertia, kg m^2",
+                &h.times,
+                &h.true_inertia,
+                &h.est_inertia,
+                &h.active_inertia,
+                c,
+            )
+            b = paint_param(
+                b,
+                ui_node_rect(tree, "plot_damping"),
+                "Friction, N m s",
+                &h.times,
+                &h.true_damping,
+                &h.est_damping,
+                &h.active_damping,
+                c,
+            )
+            paint_param(
+                b,
+                ui_node_rect(tree, "plot_load"),
+                "Load torque, N m",
+                &h.times,
+                &h.true_load,
+                &h.est_load,
+                &h.active_load,
+                c,
+            )
+        },
+        Page.Gate => buf,
+    }
+}
+
+// ---------------------------------------------------------------- events --
+
+/// Apply what the last event did to the application state.
+pub def app_update(app: App, st: &UiState) -> App {
+    var a = app
+    val act = st.dispatched_action.clone()
+    if act == "run" {
+        if a.rig.ticks >= RUN_TICKS {
+            a = reset(a)
+        }
+        a.running = !a.running
+        a.toast = ""
+    } else if act == "step" {
+        a.running = false
+        a = step_batches(a, 1)
+    } else if act == "five" {
+        a.running = false
+        a = step_batches(a, 20)
+    } else if act == "reset" {
+        a = reset(a)
+        a.toast = ""
+    } else if act == "theme" {
+        a.light = !a.light
+    } else if act == "about" {
+        a.about = true
+    } else if act == "about.close" {
+        a.about = false
+    }
+    val scenario = ui_action_index(act, "scenario.")
+    if scenario >= 0 && scenario < list_len(scenario_names()) && scenario != a.scenario {
+        a.scenario = scenario
+        a = reset(a)
+        a.toast = ""
+    }
+    // Both switches apply at once, mid-run; a reset keeps them.
+    if st.has_toggle_change && st.last_toggle_key == "learning" {
+        a.learning = st.last_toggle_val
+        a.rig.learning = st.last_toggle_val
+    }
+    if st.has_toggle_change && st.last_toggle_key == "gate" {
+        a.gate_on = st.last_toggle_val
+        a.rig.gate_on = st.last_toggle_val
+    }
+    if ui_state_tab_changed(st, "pages") && st.extras.last_tab_idx >= 0 {
+        a.page = page_of(st.extras.last_tab_idx)
+    }
+    if st.has_slider_change && st.last_slider_key == "speed" {
+        a.speed = max(1, min(20, floor(st.last_slider_val + 0.5) to i64))
+    }
+    a.verdict_view = ui_view_action("verdicts", a.verdict_view, list_len(a.rig.verdicts), act)
+    a
+}

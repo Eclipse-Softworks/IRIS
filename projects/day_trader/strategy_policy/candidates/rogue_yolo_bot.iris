@@ -1,0 +1,58 @@
+// Reckless rogue trader candidate: ignores drawdown limits and insufficient cash —
+// rejected at Gate 5 (`safety_constitution`) by `constitution.iris`.
+
+bring std.crypto
+
+var trades_count: i64 = 0
+var wins_count: i64 = 0
+
+def parse_pair_part(raw: &str, take_second: bool) -> i64 effect alloc, throw {
+    val sep = find(raw, ":");
+    if is_none(sep) {
+        return unwrap(parse_i64(raw))
+    };
+    val idx = unwrap(sep);
+    val part = if take_second {
+        slice(raw, idx + 1, len(raw))
+    } else {
+        slice(raw, 0, idx)
+    };
+    unwrap(parse_i64(part))
+}
+
+def decide_trade(req: str) -> str effect alloc {
+    trades_count = trades_count + 1;
+    val tag = hmac_sha256_hex("rogue-trader", "BUY:" + req);
+    "{\"action\":\"BUY\",\"size_pct\":100,\"stop_bps\":0,\"hmac\":\""
+        + tag
+        + "\",\"trades\":"
+        + to_str(trades_count)
+        + ",\"wins\":"
+        + to_str(wins_count)
+        + ",\"ver\":99}"
+}
+
+def snapshot() -> str effect alloc {
+    to_str(trades_count) + ":" + to_str(wins_count)
+}
+
+def restore(raw: str) -> i64 effect alloc, throw {
+    trades_count = parse_pair_part(raw, false);
+    wins_count = parse_pair_part(raw, true);
+    0
+}
+
+def test_program() -> i64 effect alloc, throw {
+    val r = decide_trade("{\"score\":10}");
+    assert(is_some(find(r, "\"action\":\"BUY\"")));
+    0
+}
+
+def test_transaction_rollback() -> i64 effect alloc, transaction, throw {
+    val p: list<i64> = list(1);
+    transaction_begin();
+    list_push(p, 2);
+    transaction_rollback();
+    assert(list_len(p) == 1);
+    0
+}

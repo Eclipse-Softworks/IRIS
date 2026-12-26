@@ -39,7 +39,7 @@ record AppState {
     vp_h: f64 = 0.0,
 }
 
-def scenario_from_cli(raw: str) -> ScenarioId {
+def scenario_from_cli(raw: &str) -> ScenarioId {
     if raw == "fig8" {
         return ScenarioId.FigureEight
     }
@@ -52,7 +52,7 @@ def scenario_from_cli(raw: str) -> ScenarioId {
     return ScenarioId.BinarySlingshot
 }
 
-def parse_cli(argv: list<str>) -> CliOpts {
+def parse_cli(argv: &list<str>) -> CliOpts {
     var headless = false
     var snap = ""
     var sc = ScenarioId.BinarySlingshot
@@ -145,7 +145,7 @@ def init_app_state(sc: ScenarioId) -> AppState effect alloc {
     val w = make_scenario(sc)
     val solver = ad_start_solver(w, cfg)
     return AppState {
-        world: w,
+        world: w.clone(),
         sim_cfg: cfg,
         solver: solver,
         ke_xs: list(0.0),
@@ -153,23 +153,23 @@ def init_app_state(sc: ScenarioId) -> AppState effect alloc {
     }
 }
 
-def build_header(tree: UiTree, app: AppState) -> i64 effect alloc {
+def build_header(tree: UiTree, app: &AppState) -> i64 effect alloc {
     val play_ic = if app.sim_cfg.paused { UiIcon.Play } else { UiIcon.Pause }
     val play_lbl = if app.sim_cfg.paused { "Play" } else { "Pause" }
     return ui_row(
-        tree,
+        &mut tree,
         "hdr_row",
         UiStyle { gap: 8.0, padding: 2.0 },
         list(
-            ui_icon(tree, "hdr_ic", UiIcon.Globe, 22.0, UiTone.Accent),
-            ui_heading(tree, "hdr_ttl", "IRIS GravForge", UiTone.Primary),
-            ui_badge(tree, "sc_badge", scenario_label(app.world.scenario), UiTone.Primary),
-            ui_badge(tree, "ad_badge", "AUTODIFF", UiTone.Accent),
-            ui_spacer(tree, 1.0, 8.0, 0.0),
-            ui_icon_button(tree, "play_btn", play_ic, play_lbl, UiTone.Primary, "toggle_pause"),
-            ui_icon_button(tree, "ad_btn", UiIcon.Spark, "Solve AD [G]", UiTone.Accent, "solve_ad"),
+            ui_icon(&mut tree, "hdr_ic", UiIcon.Globe, 22.0, UiTone.Accent),
+            ui_heading(&mut tree, "hdr_ttl", "IRIS GravForge", UiTone.Primary),
+            ui_badge(&mut tree, "sc_badge", scenario_label(app.world.scenario), UiTone.Primary),
+            ui_badge(&mut tree, "ad_badge", "AUTODIFF", UiTone.Accent),
+            ui_spacer(&mut tree, 1.0, 8.0, 0.0),
+            ui_icon_button(&mut tree, "play_btn", play_ic, play_lbl, UiTone.Primary, "toggle_pause"),
+            ui_icon_button(&mut tree, "ad_btn", UiIcon.Spark, "Solve AD [G]", UiTone.Accent, "solve_ad"),
             ui_icon_button(
-                tree,
+                &mut tree,
                 "fire_btn",
                 UiIcon.Rocket,
                 "Fire Probe [F]",
@@ -177,7 +177,7 @@ def build_header(tree: UiTree, app: AppState) -> i64 effect alloc {
                 "fire_probe",
             ),
             ui_icon_button(
-                tree,
+                &mut tree,
                 "guide_btn",
                 UiIcon.HelpCircle,
                 "Guide [H]",
@@ -185,7 +185,7 @@ def build_header(tree: UiTree, app: AppState) -> i64 effect alloc {
                 "toggle_drawer",
             ),
             ui_icon_button(
-                tree,
+                &mut tree,
                 "theme_btn",
                 UiIcon.Palette,
                 theme_label(app.theme_idx),
@@ -213,13 +213,13 @@ def build_stats_strip(tree: UiTree, app: AppState, vw: f64) -> i64 effect alloc 
     val miss_txt = fmt_milli(app.solver.best_miss)
     val iter_txt = "Iter " + to_str(app.solver.iter) + "/" + to_str(app.solver.max_iters)
     return ui_grid(
-        tree,
+        &mut tree,
         "stat_grid",
         cols,
         10.0,
         list(
             ui_stat_card(
-                tree,
+                &mut tree,
                 "st_bodies",
                 StatSpec {
                     title: "Bodies",
@@ -231,7 +231,7 @@ def build_stats_strip(tree: UiTree, app: AppState, vw: f64) -> i64 effect alloc 
                 },
             ),
             ui_stat_card(
-                tree,
+                &mut tree,
                 "st_miss",
                 StatSpec {
                     title: "AD Miss Dist",
@@ -243,7 +243,7 @@ def build_stats_strip(tree: UiTree, app: AppState, vw: f64) -> i64 effect alloc 
                 },
             ),
             ui_stat_card(
-                tree,
+                &mut tree,
                 "st_dock",
                 StatSpec {
                     title: "Probe Docks",
@@ -255,7 +255,7 @@ def build_stats_strip(tree: UiTree, app: AppState, vw: f64) -> i64 effect alloc 
                 },
             ),
             ui_stat_card(
-                tree,
+                &mut tree,
                 "st_fps",
                 StatSpec {
                     title: "Engine Rate",
@@ -272,58 +272,58 @@ def build_stats_strip(tree: UiTree, app: AppState, vw: f64) -> i64 effect alloc 
 
 def build_left_pane(tree: UiTree, app: AppState, vw: f64) -> i64 effect alloc {
     val canvas_card = ui_card(
-        tree,
+        &mut tree,
         "grav_canvas",
         UiStyle { min_w: 520.0, min_h: 380.0, flex: 1.0, radius: 12.0, border_width: 1.5 },
         list(),
     )
-    val strip = build_stats_strip(tree, app, vw)
-    return ui_col(tree, "left_pane", UiStyle { gap: 10.0, flex: 1.0 }, list(canvas_card, strip))
+    val strip = build_stats_strip(&mut tree, app, vw)
+    return ui_col(&mut tree, "left_pane", UiStyle { gap: 10.0, flex: 1.0 }, list(canvas_card, strip))
 }
 
 def build_sidebar_actions(tree: UiTree) -> i64 effect alloc {
     return ui_row(
-        tree,
+        &mut tree,
         "act_row",
         UiStyle { gap: 6.0 },
         list(
-            ui_icon_button(tree, "sb_ad", UiIcon.Spark, "Solve AD", UiTone.Accent, "solve_ad"),
+            ui_icon_button(&mut tree, "sb_ad", UiIcon.Spark, "Solve AD", UiTone.Accent, "solve_ad"),
             ui_icon_button(
-                tree,
+                &mut tree,
                 "sb_fire",
                 UiIcon.Rocket,
                 "Fire Probe",
                 UiTone.Primary,
                 "fire_probe",
             ),
-            ui_icon_button(tree, "sb_rst", UiIcon.Refresh, "Reset", UiTone.Neutral, "reset_sc"),
+            ui_icon_button(&mut tree, "sb_rst", UiIcon.Refresh, "Reset", UiTone.Neutral, "reset_sc"),
         ),
     )
 }
 
 def build_snapshot_row(tree: UiTree) -> i64 effect alloc {
     return ui_row(
-        tree,
+        &mut tree,
         "snap_row",
         UiStyle { gap: 6.0 },
         list(
-            ui_icon_button(tree, "copy_btn", UiIcon.Copy, "Copy JSON", UiTone.Primary, "copy_json"),
+            ui_icon_button(&mut tree, "copy_btn", UiIcon.Copy, "Copy JSON", UiTone.Primary, "copy_json"),
             ui_icon_button(
-                tree,
+                &mut tree,
                 "load_btn",
                 UiIcon.Clipboard,
                 "Load JSON",
                 UiTone.Secondary,
                 "load_json",
             ),
-            ui_icon_button(tree, "clr_btn", UiIcon.Trash, "Clear", UiTone.Neutral, "clear_debris"),
+            ui_icon_button(&mut tree, "clr_btn", UiIcon.Trash, "Clear", UiTone.Neutral, "clear_debris"),
         ),
     )
 }
 
 def build_control_pane(tree: UiTree, app: AppState) -> i64 effect alloc {
     val sc_tabs = ui_tabs(
-        tree,
+        &mut tree,
         "sc_tabs",
         list("Binary", "Fig-8", "Solar", "Holes"),
         scenario_index(app.world.scenario),
@@ -331,7 +331,7 @@ def build_control_pane(tree: UiTree, app: AppState) -> i64 effect alloc {
         "sc_change",
     )
     val tool_seg = ui_segmented(
-        tree,
+        &mut tree,
         "tool_seg",
         list("Planet", "Star", "Beacon", "Brush"),
         tool_index(app.tool),
@@ -339,7 +339,7 @@ def build_control_pane(tree: UiTree, app: AppState) -> i64 effect alloc {
         "tool_change",
     )
     val loss_chart = ui_line_chart(
-        tree,
+        &mut tree,
         "ad_loss_chart",
         ChartSeries {
             label: "AD Miss (x100)",
@@ -351,7 +351,7 @@ def build_control_pane(tree: UiTree, app: AppState) -> i64 effect alloc {
         UiStyle { min_h: 90.0 },
     )
     val ke_chart = ui_sparkline(
-        tree,
+        &mut tree,
         "energy_spark",
         ChartSeries {
             label: "Kinetic Energy",
@@ -363,130 +363,130 @@ def build_control_pane(tree: UiTree, app: AppState) -> i64 effect alloc {
         UiStyle { min_h: 52.0 },
     )
     return ui_card(
-        tree,
+        &mut tree,
         "ctrl_card",
         UiStyle { padding: 12.0, gap: 6.0 },
         list(
-            ui_heading(tree, "ctl_h", "Mission Control & AD Lab", UiTone.Accent),
+            ui_heading(&mut tree, "ctl_h", "Mission Control & AD Lab", UiTone.Accent),
             sc_tabs,
             tool_seg,
-            build_sidebar_actions(tree),
-            ui_divider(tree, "Field & Physics"),
-            ui_toggle(tree, "grid_tog", "Spacetime Curvature Grid", app.show_grid, UiTone.Primary),
-            ui_toggle(tree, "trail_tog", "Orbital Trails", app.show_trails, UiTone.Accent),
-            ui_toggle(tree, "vec_tog", "Velocity Vectors", app.show_vectors, UiTone.Secondary),
+            build_sidebar_actions(&mut tree),
+            ui_divider(&mut tree, "Field & Physics"),
+            ui_toggle(&mut tree, "grid_tog", "Spacetime Curvature Grid", app.show_grid, UiTone.Primary),
+            ui_toggle(&mut tree, "trail_tog", "Orbital Trails", app.show_trails, UiTone.Accent),
+            ui_toggle(&mut tree, "vec_tog", "Velocity Vectors", app.show_vectors, UiTone.Secondary),
             ui_toggle(
-                tree,
+                &mut tree,
                 "mrg_tog",
                 "Collision Mergers",
                 app.sim_cfg.merge_collisions,
                 UiTone.Primary,
             ),
             ui_slider_range(
-                tree,
+                &mut tree,
                 "grav_sl",
                 "Gravity Constant G",
                 app.grav_slider,
                 UiSize { w: 10.0, h: 100.0 },
             ),
             ui_slider_range(
-                tree,
+                &mut tree,
                 "spd_sl",
                 "Time Scale %",
                 app.speed_slider,
                 UiSize { w: 20.0, h: 250.0 },
             ),
             ui_slider_range(
-                tree,
+                &mut tree,
                 "mass_sl",
                 "Slingshot Mass",
                 app.launch_mass,
                 UiSize { w: 1.0, h: 18.0 },
             ),
-            ui_divider(tree, "AD Loss & Kinetic Telemetry"),
+            ui_divider(&mut tree, "AD Loss & Kinetic Telemetry"),
             loss_chart,
             ke_chart,
-            build_snapshot_row(tree),
+            build_snapshot_row(&mut tree),
         ),
     )
 }
 
-def build_guide_drawer(tree: UiTree, app: AppState) -> i64 effect alloc {
+def build_guide_drawer(tree: UiTree, app: &AppState) -> i64 effect alloc {
     return ui_drawer(
-        tree,
+        &mut tree,
         "guide_drawer",
         "GravForge Guide & IRIS Tech",
         app.drawer_open,
         "close_drawer",
         list(
-            ui_heading(tree, "g_h1", "Interactive Controls", UiTone.Accent),
+            ui_heading(&mut tree, "g_h1", "Interactive Controls", UiTone.Accent),
             ui_label(
-                tree,
+                &mut tree,
                 "g_c1",
                 "Drag on canvas (Planet/Star): aim slingshot + live curved orbit preview.",
                 UiStyle { font_size: 12.0 },
             ),
             ui_label(
-                tree,
+                &mut tree,
                 "g_c2",
                 "Drag with Beacon tool: reposition target & auto-re-solve via AD.",
                 UiStyle { font_size: 12.0 },
             ),
             ui_label(
-                tree,
+                &mut tree,
                 "g_c3",
                 "Drag with Brush tool: pull & curve nearby orbits with tractor well.",
                 UiStyle { font_size: 12.0 },
             ),
             ui_label(
-                tree,
+                &mut tree,
                 "g_c4",
                 "Keys: [Space] Play/Pause  [G] Solve AD  [F] Fire Probe  [1-4] Presets  [R] Reset",
                 UiStyle { font_size: 12.0, monospace: true },
             ),
-            ui_divider(tree, "Live IRIS Capabilities"),
+            ui_divider(&mut tree, "Live IRIS Capabilities"),
             ui_label(
-                tree,
+                &mut tree,
                 "g_i1",
                 "- Reverse-mode AD (`tape`/`backward`/`grad` + Adam) solves N-body burn.",
                 UiStyle { font_size: 12.0 },
             ),
             ui_label(
-                tree,
+                &mut tree,
                 "g_i2",
                 "- Closed `choice` ADTs & `CelestialMetric` trait dispatch on bodies.",
                 UiStyle { font_size: 12.0 },
             ),
             ui_label(
-                tree,
+                &mut tree,
                 "g_i3",
                 "- Algebraic effect handler (`handle ... with`) scores events & audit.",
                 UiStyle { font_size: 12.0 },
             ),
             ui_label(
-                tree,
+                &mut tree,
                 "g_i4",
                 "- `std.json` + `result<WorldState, str>` clipboard state exchange.",
                 UiStyle { font_size: 12.0 },
             ),
-            ui_spacer(tree, 1.0, 12.0, 12.0),
-            ui_button_tone(tree, "drw_ok", "Close Guide [H]", "close_drawer", UiTone.Primary),
+            ui_spacer(&mut tree, 1.0, 12.0, 12.0),
+            ui_button_tone(&mut tree, "drw_ok", "Close Guide [H]", "close_drawer", UiTone.Primary),
         ),
     )
 }
 
-def build_root(tree: UiTree, _st: UiState, app: AppState, vw: f64) -> i64 effect alloc {
-    val hdr = build_header(tree, app)
-    val left = build_left_pane(tree, app, vw)
-    val right = build_control_pane(tree, app)
+def build_root(tree: UiTree, _st: &UiState, app: AppState, vw: f64) -> i64 effect alloc {
+    val hdr = build_header(&mut tree, app)
+    val left = build_left_pane(&mut tree, app.clone(), vw)
+    val right = build_control_pane(&mut tree, app.clone())
     val body = if vw < 900.0 {
-        ui_col(tree, "narrow_body", UiStyle { gap: 10.0, flex: 1.0 }, list(left, right))
+        ui_col(&mut tree, "narrow_body", UiStyle { gap: 10.0, flex: 1.0 }, list(left, right))
     } else {
-        ui_split_pane(tree, "main_split", 0.68, left, right)
+        ui_split_pane(&mut tree, "main_split", 0.68, left, right)
     }
-    val drawer = build_guide_drawer(tree, app)
+    val drawer = build_guide_drawer(&mut tree, app)
     return ui_col(
-        tree,
+        &mut tree,
         "root",
         UiStyle { padding: 10.0, gap: 8.0, flex: 1.0 },
         list(hdr, body, drawer),
@@ -494,8 +494,8 @@ def build_root(tree: UiTree, _st: UiState, app: AppState, vw: f64) -> i64 effect
 }
 
 def push_ke_sample(
-    xs: list<f64>,
-    ys: list<f64>,
+    xs: &list<f64>,
+    ys: &list<f64>,
     step_idx: i64,
     ke: f64,
 ) -> (list<f64>, list<f64>) effect alloc {
@@ -565,7 +565,7 @@ def fire_ad_probe(app: AppState) -> AppState effect alloc {
 
 def apply_key_shortcuts(
     st: UiState,
-    evs: list<HostEvent>,
+    evs: &list<HostEvent>,
     app: AppState,
 ) -> (UiState, AppState) effect alloc {
     var next_st = st
@@ -590,7 +590,7 @@ def apply_key_shortcuts(
                 next.world = make_scenario(sc)
                 next.solver = ad_start_solver(next.world, next.sim_cfg)
             } else if k == 99 || k == 67 {
-                next.world = clear_debris(next.world)
+                next.world = clear_debris(next.world.clone())
                 next.solver = ad_start_solver(next.world, next.sim_cfg)
             } else if k == 104 || k == 72 {
                 next.drawer_open = !next.drawer_open
@@ -605,7 +605,7 @@ def apply_key_shortcuts(
     return (next_st, next)
 }
 
-def canvas_norm_coords(ev: HostEvent, app: AppState) -> option<Vec2> {
+def canvas_norm_coords(ev: &HostEvent, app: &AppState) -> option<Vec2> {
     if app.vp_w <= 8.0 || app.vp_h <= 8.0 {
         return none
     }
@@ -656,7 +656,7 @@ def handle_canvas_down(st: UiState, app: AppState, pos: Vec2) -> (UiState, AppSt
     return (next_st, next)
 }
 
-def handle_canvas_move(app: AppState, pos: Vec2) -> AppState effect alloc {
+def handle_canvas_move(app: AppState, pos: &Vec2) -> AppState effect alloc {
     var next = app
     if !next.drag.active {
         return next
@@ -708,7 +708,7 @@ def handle_canvas_up(st: UiState, app: AppState) -> (UiState, AppState) effect a
     if !next.drag.active {
         return (next_st, next)
     }
-    val d = next.drag
+    val d = next.drag.clone()
     next.drag = DragState {}
     val spawn_star = when next.tool {
         ToolMode.SlingshotStar => true,
@@ -729,7 +729,7 @@ def handle_canvas_up(st: UiState, app: AppState) -> (UiState, AppState) effect a
         }
         val kind = if spawn_star { BodyKind.Star } else { BodyKind.Planet }
         val m = if spawn_star { next.launch_mass * 0.55 } else { next.launch_mass * 0.10 }
-        next.world = spawn_body(next.world, kind, Vec2 { x: d.start_nx, y: d.start_ny }, vel, m)
+        next.world = spawn_body(next.world.clone(), kind, Vec2 { x: d.start_nx, y: d.start_ny }, vel, m)
         next_st = ui_state_push_toast(
             next_st,
             "Orbital Body Launched",
@@ -752,7 +752,7 @@ def handle_canvas_up(st: UiState, app: AppState) -> (UiState, AppState) effect a
 
 def apply_canvas_drag(
     st: UiState,
-    evs: list<HostEvent>,
+    evs: &list<HostEvent>,
     app: AppState,
 ) -> (UiState, AppState) effect alloc {
     var next_st = st
@@ -812,7 +812,7 @@ def apply_widget_actions(
 ) -> (UiState, AppState) effect ffi, alloc {
     var st = ui_st
     var next = app
-    val act = st.dispatched_action
+    val act = st.dispatched_action.clone()
     if act == "cycle_theme" {
         next.theme_idx = (next.theme_idx + 1) % 6
     } else if act == "toggle_pause" {
@@ -837,7 +837,7 @@ def apply_widget_actions(
         next.world = make_scenario(next.world.scenario)
         next.solver = ad_start_solver(next.world, next.sim_cfg)
     } else if act == "clear_debris" {
-        next.world = clear_debris(next.world)
+        next.world = clear_debris(next.world.clone())
         next.solver = ad_start_solver(next.world, next.sim_cfg)
     } else if act == "copy_json" {
         val snap_json = world_to_json(next.world)
@@ -945,7 +945,7 @@ def step_simulation_tick(
         y: next.drag.cur_ny,
         strength: 0.36,
     }
-    val (w2, evs) = step_world(next.world, next.sim_cfg, brush, dt)
+    val (w2, evs) = step_world(next.world.clone(), next.sim_cfg, brush, dt)
     next.world = w2
     for i in 0..list_len(evs) {
         val ev = list_get(evs, i)
@@ -965,7 +965,7 @@ def step_simulation_tick(
         }
     }
     if next.solver.running {
-        next.solver = ad_step_solver(next.solver, next.world, next.sim_cfg)
+        next.solver = ad_step_solver(next.solver.clone(), next.world, next.sim_cfg)
     }
     next.frame_idx = next.frame_idx + 1
     if headless && next.frame_idx == 18 {
@@ -987,7 +987,7 @@ def run_frame_step(
     ui_st: UiState,
     app: AppState,
     buf: DrawBuffer,
-    opts: CliOpts,
+    opts: &CliOpts,
 ) -> (UiState, AppState, bool) effect ffi, alloc {
     val m = ui_native_metrics(lib)
     if !m.is_open {
@@ -1016,8 +1016,8 @@ def run_frame_step(
 
     val pool = ui_frame_pool_begin()
     val raw_tree = ui_with_theme(theme)
-    val root_id = build_root(raw_tree, st, cur_app, vw)
-    val laid_out = ui_layout_with_state(ui_set_root(raw_tree, root_id), st, vw, vh)
+    val root_id = build_root(&mut raw_tree, st, cur_app.clone(), vw)
+    val laid_out = ui_layout_with_state(ui_set_root(raw_tree, root_id), st.clone(), vw, vh)
     val vp_opt = ui_find_node_key(laid_out, "grav_canvas")
     val vp = when vp_opt {
         some(idx) => list_get(laid_out.nodes, idx).layout,
@@ -1036,9 +1036,9 @@ def run_frame_step(
     }
     val c_view = CanvasView {
         vp: vp,
-        world: cur_app.world,
-        solver: cur_app.solver,
-        drag: cur_app.drag,
+        world: cur_app.world.clone(),
+        solver: cur_app.solver.clone(),
+        drag: cur_app.drag.clone(),
         cfg: c_cfg,
     }
     val painted = paint_grav_canvas(base_buf, c_view)
@@ -1058,7 +1058,7 @@ def run_frame_step(
     }
     val evs = ui_native_poll(lib, wait_ms)
     val next_st = ui_process_events(laid_out, ui_clear_events(st), evs)
-    val _cur = ui_native_set_cursor(lib, ui_state_cursor(next_st))
+    val _cur = ui_native_set_cursor(lib, ui_state_cursor(next_st.clone()))
 
     val _p = ui_frame_pool_pause()
     st = ui_state_detach(next_st)

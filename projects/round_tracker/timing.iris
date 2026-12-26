@@ -1,0 +1,225 @@
+// timing.iris -- how long a picture takes on its way to coordinates, and what the
+// program uses of the computer meanwhile. Every number here is measured.
+
+bring std.telemetry
+bring std.math
+
+/// The way of one picture, in milliseconds.
+pub copy record Timing {
+    wait: f64 = 0.0, // from the camera's hand-over until it was taken in
+    take: f64 = 0.0, // copying and shrinking it
+    find: f64 = 0.0, // finding the round things
+    track: f64 = 0.0, // giving them to the tracks; after it the places are known
+}
+
+/// From the camera's hand-over to the new coordinates.
+pub def latency(t: Timing) -> f64 {
+    return t.wait + t.take + t.find + t.track
+}
+
+/// The part of the whole processor (all cores are 100) and the memory in use.
+pub copy record Usage { cpu: f64 = 0.0, mb: f64 = 0.0 }
+
+pub def usage_between(before: ProcessUsage, after: ProcessUsage) -> Usage {
+    return Usage {
+        cpu: cpu_percent(before, after),
+        mb: to_f64(after.memory_bytes) / 1048576.0,
+    }
+}
+
+def long_meter(name: &str) -> Meter effect alloc {
+    return Meter { name: name.clone(), unit: "ms", keep: 1000000 }
+}
+
+/// What a run of the window took: one value for each picture in the first five
+/// meters, one for each step of the window in `frame`, one a second in the rest.
+pub record Report {
+    wait: Meter,
+    take: Meter,
+    find: Meter,
+    track: Meter,
+    whole: Meter,
+    frame: Meter,
+    cpu: Meter,
+    mb: Meter,
+    start: ProcessUsage,
+    last: ProcessUsage,
+}
+
+pub def report_from(start: ProcessUsage) -> Report effect alloc {
+    return Report {
+        wait: long_meter("wait"),
+        take: long_meter("take"),
+        find: long_meter("find"),
+        track: long_meter("track"),
+        whole: long_meter("whole"),
+        frame: long_meter("frame"),
+        cpu: long_meter("cpu"),
+        mb: long_meter("memory"),
+        start: start,
+        last: start,
+    }
+}
+
+pub def report_picture(r: &mut Report, t: Timing) -> unit effect alloc {
+    meter_add(&mut r.wait, t.wait);
+    meter_add(&mut r.take, t.take);
+    meter_add(&mut r.find, t.find);
+    meter_add(&mut r.track, t.track);
+    meter_add(&mut r.whole, latency(t));
+}
+
+pub def report_usage(r: &mut Report, now: ProcessUsage) -> unit effect alloc {
+    val u = usage_between(r.last, now)
+    meter_add(&mut r.cpu, u.cpu);
+    meter_add(&mut r.mb, u.mb);
+    r.last = now
+}
+
+/// The figures of a run, for people and for programs.
+pub record Figures {
+    source: str,
+    seconds: f64,
+    pictures: i64,
+    pictures_a_second: f64,
+    steps_a_second: f64,
+    wait_ms: f64,
+    take_ms: f64,
+    find_ms: f64,
+    track_ms: f64,
+    latency_ms: f64,
+    latency_p95_ms: f64,
+    latency_max_ms: f64,
+    frame_ms: f64,
+    frame_p95_ms: f64,
+    cpu_percent: f64,
+    cpu_peak_percent: f64,
+    memory_mb: f64,
+    memory_peak_mb: f64,
+}
+
+pub def figures(r: &Report, source: str, seconds: f64) -> Figures effect alloc {
+    return Figures {
+        source: source,
+        seconds: seconds,
+        pictures: r.whole.count,
+        pictures_a_second: to_f64(r.whole.count) / seconds,
+        steps_a_second: to_f64(r.frame.count) / seconds,
+        wait_ms: r.wait.mean,
+        take_ms: r.take.mean,
+        find_ms: r.find.mean,
+        track_ms: r.track.mean,
+        latency_ms: r.whole.mean,
+        latency_p95_ms: meter_percentile(&r.whole, 0.95),
+        latency_max_ms: r.whole.most,
+        frame_ms: r.frame.mean,
+        frame_p95_ms: meter_percentile(&r.frame, 0.95),
+        // Over the whole run, not the mean of the seconds.
+        cpu_percent: cpu_percent(r.start, r.last),
+        cpu_peak_percent: r.cpu.most,
+        memory_mb: r.mb.mean,
+        memory_peak_mb: to_f64(r.last.peak_memory_bytes) / 1048576.0,
+    }
+}
+
+pub def figures_text(f: &Figures) -> str effect alloc {
+    return f.source
+        + ", "
+        + rounded(f.seconds, 0)
+        + " s, "
+        + to_str(f.pictures)
+        + " pictures"
+        + "\n  latency from the camera's hand-over to the new places"
+        + "\n    waiting "
+        + rounded(f.wait_ms, 2)
+        + " ms, taking in "
+        + rounded(f.take_ms, 2)
+        + " ms, finding "
+        + rounded(f.find_ms, 2)
+        + " ms, tracking "
+        + rounded(f.track_ms, 2)
+        + " ms"
+        + "\n    together "
+        + rounded(f.latency_ms, 2)
+        + " ms, 95% below "
+        + rounded(f.latency_p95_ms, 2)
+        + " ms, longest "
+        + rounded(f.latency_max_ms, 2)
+        + " ms"
+        + "\n  speed: "
+        + rounded(f.pictures_a_second, 1)
+        + " pictures and "
+        + rounded(f.steps_a_second, 1)
+        + " steps of the window a second"
+        + "\n    a step takes "
+        + rounded(f.frame_ms, 2)
+        + " ms with drawing and showing, 95% below "
+        + rounded(f.frame_p95_ms, 2)
+        + " ms"
+        + "\n  processor (all cores are 100%): "
+        + rounded(f.cpu_percent, 1)
+        + "% on average, "
+        + rounded(f.cpu_peak_percent, 1)
+        + "% in the busiest second"
+        + "\n  memory: "
+        + rounded(f.memory_mb, 1)
+        + " MB on average, "
+        + rounded(f.memory_peak_mb, 1)
+        + " MB at most"
+}
+
+/// A number with so many digits after the point.
+pub def rounded(v: f64, digits: i64) -> str effect alloc {
+    var scale = 1
+    for _ in 0..digits {
+        scale = scale * 10
+    }
+    val n = (abs(v) * to_f64(scale) + 0.5) to i64
+    var tail = to_str(n % scale)
+    while len(tail) < digits {
+        tail = "0" + tail
+    }
+    val sign = if v < 0.0 && n > 0 { "-" } else { "" }
+    return sign + to_str(n / scale) + (if digits > 0 { "." + tail } else { "" })
+}
+
+// ----- tests -----
+
+def test_a_report_adds_up() -> i64 effect alloc {
+    // 8 cores, busy for 800 ms of processor time in the first second and for
+    // 1600 ms in the second.
+    val start = ProcessUsage { at_ms: 1000.0, cpu_ms: 500.0, cores: 8, memory_bytes: 1048576 }
+    var r = report_from(start)
+    for i in 1..101 {
+        report_picture(&mut r, Timing { wait: 2.0, take: 1.0, find: to_f64(i) * 0.1, track: 0.5 });
+    }
+    report_usage(
+        &mut r,
+        ProcessUsage { at_ms: 2000.0, cpu_ms: 1300.0, cores: 8, memory_bytes: 52428800 },
+    );
+    report_usage(
+        &mut r,
+        ProcessUsage {
+            at_ms: 3000.0,
+            cpu_ms: 2900.0,
+            cores: 8,
+            memory_bytes: 73400320,
+            peak_memory_bytes: 83886080,
+        },
+    );
+    meter_add(&mut r.frame, 8.0);
+    val f = figures(&r, "test", 4.0)
+    assert(f.pictures == 100 && f.pictures_a_second == 25.0 && f.wait_ms == 2.0)
+    assert(abs(f.latency_ms - 8.55) < 0.000001 && abs(f.latency_p95_ms - 13.0) < 0.000001)
+    assert(abs(f.cpu_percent - 15.0) < 0.000001 && abs(f.cpu_peak_percent - 20.0) < 0.000001)
+    assert(f.memory_mb == 60.0 && f.memory_peak_mb == 80.0)
+    assert(len(figures_text(&f)) > 200)
+    return 0
+}
+
+def test_rounded() -> i64 effect alloc {
+    assert(rounded(3.14159, 2) == "3.14" && rounded(2.0, 1) == "2.0" && rounded(9.96, 1) == "10.0")
+    assert(rounded(0.05, 2) == "0.05" && rounded(-1.25, 1) == "-1.3" && rounded(41.6, 0) == "42")
+    assert(rounded(-0.01, 1) == "0.0")
+    return 0
+}

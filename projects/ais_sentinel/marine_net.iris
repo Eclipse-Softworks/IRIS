@@ -41,7 +41,7 @@ pub record ContactSpec {
     nav_status: NavStatus,
 }
 
-def extract_json_metric(body: str, path: str) -> option<f64> effect alloc {
+def extract_json_metric(body: &str, path: &str) -> option<f64> effect alloc {
     val raw = trim(json_query(body, path))
     if len(raw) == 0 || raw == "null" {
         return none()
@@ -49,7 +49,7 @@ def extract_json_metric(body: str, path: str) -> option<f64> effect alloc {
     return safe_parse_float(raw)
 }
 
-def check_api_error(body: str) -> result<bool, AisError> effect alloc {
+def check_api_error(body: &str) -> result<bool, AisError> effect alloc {
     val err_flag = trim(json_query(body, "error"))
     if err_flag == "true" {
         val reason = trim(json_query(body, "reason"))
@@ -59,7 +59,7 @@ def check_api_error(body: str) -> result<bool, AisError> effect alloc {
 }
 
 /// Parse an Open-Meteo Marine `/v1/marine` JSON response into `MarineReading`.
-pub def parse_open_meteo_marine(body: str) -> result<MarineReading, AisError> effect alloc {
+pub def parse_open_meteo_marine(body: &str) -> result<MarineReading, AisError> effect alloc {
     val _ok = check_api_error(body)?
     val wh = extract_json_metric(body, "current.wave_height")
     val wd = extract_json_metric(body, "current.wave_direction")
@@ -97,7 +97,7 @@ pub def parse_open_meteo_marine(body: str) -> result<MarineReading, AisError> ef
 }
 
 /// Parse an Open-Meteo Forecast `/v1/forecast` JSON response into `WindReading`.
-pub def parse_open_meteo_wind(body: str) -> result<WindReading, AisError> effect alloc {
+pub def parse_open_meteo_wind(body: &str) -> result<WindReading, AisError> effect alloc {
     val _ok = check_api_error(body)?
     val spd = extract_json_metric(body, "current.wind_speed_10m")
     if is_none(spd) {
@@ -133,10 +133,10 @@ pub def build_wind_url(lat: f64, lon: f64) -> str effect alloc {
     return f"https://api.open-meteo.com/v1/forecast?latitude={slat}&longitude={slon}&current=wind_speed_10m,wind_direction_10m,wind_gusts_10m,surface_pressure&wind_speed_unit=kn"
 }
 
-def fetch_http_body(url: str) -> result<str, AisError> effect net, alloc {
+def fetch_http_body(url: &str) -> result<str, AisError> effect net, alloc {
     val req = HttpRequest {
         method: "GET",
-        url: url,
+        url: url.clone(),
         headers: "Accept: application/json",
         body: "",
         timeout_ms: 8000,
@@ -154,8 +154,8 @@ def fetch_http_body(url: str) -> result<str, AisError> effect net, alloc {
 def combine_marine_and_wind(
     lat: f64,
     lon: f64,
-    marine_body: str,
-    wind_body: str,
+    marine_body: &str,
+    wind_body: &str,
 ) -> result<(MarineWeather, str), AisError> effect alloc {
     val m = parse_open_meteo_marine(marine_body)?
     val w = parse_open_meteo_wind(wind_body)?
@@ -179,7 +179,7 @@ def combine_marine_and_wind(
         pressure_hpa: w.pressure_hpa,
         current_knots: m.current_knots,
         sea_temp_c: m.sea_temp_c,
-        observed_iso: obs_iso,
+        observed_iso: obs_iso.clone(),
         live_ok: true,
         note: note_text,
     }
@@ -305,28 +305,28 @@ def gulf_of_finland_scenario() -> result<CorridorScenario, AisError> effect allo
     )?
     val targets: list<VesselContact> = list()
     val _1 = push_wp(
-        targets,
+        &mut targets,
         "M/V Finnmaid",
         230992750,
         (60.012, 24.835),
         (16.5, 62.0, NavStatus.UnderWayEngine),
     )?
     val _2 = push_wp(
-        targets,
+        &mut targets,
         "M/T Nordic Sky",
         230645000,
         (59.935, 24.48),
         (12.8, 258.0, NavStatus.ConstrainedDraught),
     )?
     val _3 = push_wp(
-        targets,
+        &mut targets,
         "M/V Kotka Star",
         265541000,
         (60.195, 26.82),
         (11.2, 210.0, NavStatus.UnderWayEngine),
     )?
     val _4 = push_wp(
-        targets,
+        &mut targets,
         "R/V Aranda",
         230120000,
         (59.972, 25.61),
@@ -346,21 +346,21 @@ def dover_strait_scenario() -> result<CorridorScenario, AisError> effect alloc {
     )?
     val targets: list<VesselContact> = list()
     val _1 = push_wp(
-        targets,
+        &mut targets,
         "M/V Kent Crossing",
         235092100,
         (51.022, 1.425),
         (18.2, 38.0, NavStatus.UnderWayEngine),
     )?
     val _2 = push_wp(
-        targets,
+        &mut targets,
         "M/T Rhine Carrier",
         244710000,
         (51.185, 1.72),
         (13.5, 215.0, NavStatus.ConstrainedDraught),
     )?
     val _3 = push_wp(
-        targets,
+        &mut targets,
         "M/V Elbe Express",
         211342000,
         (50.945, 1.31),
@@ -378,21 +378,21 @@ def skagerrak_scenario() -> result<CorridorScenario, AisError> effect alloc {
     )?
     val targets: list<VesselContact> = list()
     val _1 = push_wp(
-        targets,
+        &mut targets,
         "M/V Oslo Viking",
         258742000,
         (57.792, 10.69),
         (17.5, 192.0, NavStatus.UnderWayEngine),
     )?
     val _2 = push_wp(
-        targets,
+        &mut targets,
         "M/T Bohus Trader",
         266118000,
         (57.92, 11.18),
         (12.0, 245.0, NavStatus.ConstrainedDraught),
     )?
     val _3 = push_wp(
-        targets,
+        &mut targets,
         "M/V Jutland Link",
         219442000,
         (57.48, 9.45),
@@ -410,21 +410,21 @@ def aland_sea_scenario() -> result<CorridorScenario, AisError> effect alloc {
     )?
     val targets: list<VesselContact> = list()
     val _1 = push_wp(
-        targets,
+        &mut targets,
         "M/S Viking Grace",
         230629000,
         (59.985, 19.62),
         (19.2, 165.0, NavStatus.UnderWayEngine),
     )?
     val _2 = push_wp(
-        targets,
+        &mut targets,
         "M/T Mariehamn Spirit",
         230645000,
         (59.89, 19.38),
         (12.4, 24.0, NavStatus.ConstrainedDraught),
     )?
     val _3 = push_wp(
-        targets,
+        &mut targets,
         "M/V Bothnia Trader",
         265712000,
         (60.03, 19.44),
@@ -446,8 +446,8 @@ pub def corridor_scenario(kind: CorridorKind) -> result<CorridorScenario, AisErr
 
 /// Synthesize a nearby patrol own-ship contact relative to a custom target `(lat, lon)`.
 pub def custom_own_ship(
-    target_lat: GeoLat,
-    target_lon: GeoLon,
+    target_lat: &GeoLat,
+    target_lon: &GeoLon,
 ) -> result<VesselContact, AisError> effect alloc {
     val own_lat = if target_lat.deg + 0.04 <= 90.0 {
         target_lat.deg + 0.04

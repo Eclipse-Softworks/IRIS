@@ -16,7 +16,7 @@ pub record MapProj {
 }
 
 /// Build an equirectangular `MapProj` bounded inside `rect` from `MapViewport` pan/zoom settings.
-pub def build_map_projection(rect: UiRect, vp: MapViewport) -> MapProj {
+pub def build_map_projection(rect: UiRect, vp: &MapViewport) -> MapProj {
     val pad_r = UiRect {
         x: rect.x + 8.0,
         y: rect.y + 8.0,
@@ -46,7 +46,7 @@ pub def build_map_projection(rect: UiRect, vp: MapViewport) -> MapProj {
 }
 
 /// Project WGS-84 `(lon, lat)` degrees onto screen `(x, y)` coordinates inside `proj.rect`.
-pub def map_to_screen(proj: MapProj, lon_deg: f64, lat_deg: f64) -> (f64, f64) {
+pub def map_to_screen(proj: &MapProj, lon_deg: f64, lat_deg: f64) -> (f64, f64) {
     val lon_span = max_f64(1.0, proj.lon_max - proj.lon_min)
     val lat_span = max_f64(1.0, proj.lat_max - proj.lat_min)
     val tx = (lon_deg - proj.lon_min) / lon_span
@@ -55,7 +55,7 @@ pub def map_to_screen(proj: MapProj, lon_deg: f64, lat_deg: f64) -> (f64, f64) {
 }
 
 /// Invert screen `(px, py)` coordinates back to WGS-84 `(lon, lat)` degrees.
-pub def screen_to_map(proj: MapProj, px: f64, py: f64) -> (f64, f64) {
+pub def screen_to_map(proj: &MapProj, px: f64, py: f64) -> (f64, f64) {
     val tx = clamp_f64((px - proj.rect.x) / max_f64(1.0, proj.rect.w), 0.0, 1.0)
     val ty = clamp_f64((py - proj.rect.y) / max_f64(1.0, proj.rect.h), 0.0, 1.0)
     val lon = proj.lon_min + tx * (proj.lon_max - proj.lon_min)
@@ -65,7 +65,7 @@ pub def screen_to_map(proj: MapProj, px: f64, py: f64) -> (f64, f64) {
 
 /// Hit-test filtered seismic markers inside `map_r`, returning the closest `event_id` within `16 px`.
 pub def hit_test_map_quake(
-    st: TelemetryGuiState,
+    st: &TelemetryGuiState,
     map_r: UiRect,
     px: f64,
     py: f64,
@@ -98,7 +98,7 @@ pub def hit_test_map_quake(
 
 def paint_map_lon_grid(
     buf: DrawBuffer,
-    proj: MapProj,
+    proj: &MapProj,
     step: f64,
 ) -> DrawBuffer effect ffi, io, alloc {
     val grid_col = rgb(28, 36, 48)
@@ -133,7 +133,7 @@ def paint_map_lon_grid(
 def paint_map_lat_grid(
     buf: DrawBuffer,
     theme: UiTheme,
-    proj: MapProj,
+    proj: &MapProj,
     step: f64,
 ) -> DrawBuffer effect ffi, io, alloc {
     val grid_col = rgb(28, 36, 48)
@@ -166,7 +166,7 @@ def paint_map_lat_grid(
 def paint_map_graticule(
     buf: DrawBuffer,
     theme: UiTheme,
-    proj: MapProj,
+    proj: &MapProj,
     zoom: f64,
 ) -> DrawBuffer effect ffi, io, alloc {
     val step = if zoom >= 2.2 { 15.0 } else { 30.0 }
@@ -202,20 +202,20 @@ def paint_map_ring_segments(
 
 def paint_map_coastlines(
     buf: DrawBuffer,
-    proj: MapProj,
+    proj: &MapProj,
     show_arcs: bool,
 ) -> DrawBuffer effect ffi, alloc {
     var b = buf
     val coasts = world_coastline_polylines()
     val land_col = rgb(66, 84, 108)
     for i in 0..list_len(coasts) {
-        b = paint_map_ring_segments(b, proj, list_get(coasts, i), (land_col, 1.25, false))
+        b = paint_map_ring_segments(b, proj.clone(), list_get(coasts, i), (land_col, 1.25, false))
     }
     if show_arcs {
         val arcs = pacific_arc_polylines()
         val arc_col = rgb(90, 118, 150)
         for j in 0..list_len(arcs) {
-            b = paint_map_ring_segments(b, proj, list_get(arcs, j), (arc_col, 1.4, true))
+            b = paint_map_ring_segments(b, proj.clone(), list_get(arcs, j), (arc_col, 1.4, true))
         }
     }
     return b
@@ -258,13 +258,13 @@ def paint_reticle_crosshair(
 def paint_selected_quake_reticle(
     buf: DrawBuffer,
     theme: UiTheme,
-    proj: MapProj,
-    ev: SeismicEvent,
+    proj: &MapProj,
+    ev: &SeismicEvent,
     r: f64,
 ) -> DrawBuffer effect ffi, io, alloc {
     val pt = map_to_screen(proj, ev.coord.lon_deg, ev.coord.lat_deg)
     var b = paint_reticle_crosshair(buf, theme, pt, r)
-    val lbl = f"M{format_fixed_1(ev.magnitude)} {tp_fit_width(ev.place, 28)}"
+    val lbl = f"M{format_fixed_1(ev.magnitude)} {tp_fit_width(ev.place.clone(), 28)}"
     val lx = clamp_f64(pt.0 + r + 8.0, proj.rect.x + 6.0, proj.rect.x + proj.rect.w - 220.0)
     val ly = clamp_f64(pt.1 - 18.0, proj.rect.y + 24.0, proj.rect.y + proj.rect.h - 24.0)
     b = draw_cmd_round_rect(
@@ -284,9 +284,9 @@ def paint_selected_quake_reticle(
 def paint_single_quake_dot(
     buf: DrawBuffer,
     theme: UiTheme,
-    st: TelemetryGuiState,
-    proj: MapProj,
-    ev: SeismicEvent,
+    st: &TelemetryGuiState,
+    proj: &MapProj,
+    ev: &SeismicEvent,
 ) -> DrawBuffer effect ffi, alloc {
     val pt = map_to_screen(proj, ev.coord.lon_deg, ev.coord.lat_deg)
     val r = quake_marker_radius(ev.magnitude, st.map.zoom)
@@ -315,8 +315,8 @@ def paint_single_quake_dot(
 def paint_map_earthquakes(
     buf: DrawBuffer,
     theme: UiTheme,
-    st: TelemetryGuiState,
-    proj: MapProj,
+    st: &TelemetryGuiState,
+    proj: &MapProj,
 ) -> DrawBuffer effect ffi, io, alloc {
     var b = buf
     val idxs = filtered_event_indices(st)
@@ -326,7 +326,7 @@ def paint_map_earthquakes(
         val ev = list_get(st.snap.events, list_get(idxs, i))
         b = paint_single_quake_dot(b, theme, st, proj, ev)
         if ev.event_id == st.selected_event_id {
-            sel_ev_opt = some(ev)
+            sel_ev_opt = some(ev.clone())
         }
         i = i - 1
     }
@@ -345,8 +345,8 @@ def paint_map_earthquakes(
 def paint_map_weather_pins(
     buf: DrawBuffer,
     theme: UiTheme,
-    stations: list<SurfaceWeather>,
-    proj: MapProj,
+    stations: &list<SurfaceWeather>,
+    proj: &MapProj,
     show_labels: bool,
 ) -> DrawBuffer effect ffi, io, alloc {
     var b = buf
@@ -417,15 +417,15 @@ def paint_iss_footprint_and_tether(
 def paint_map_iss_overlay(
     buf: DrawBuffer,
     theme: UiTheme,
-    st: TelemetryGuiState,
-    proj: MapProj,
+    st: &TelemetryGuiState,
+    proj: &MapProj,
 ) -> DrawBuffer effect ffi, io, alloc {
-    val iss = st.snap.iss
+    val iss = st.snap.iss.clone()
     if iss.timestamp_s <= 0 {
         return buf
     }
     val ipt = map_to_screen(proj, iss.longitude, iss.latitude)
-    var b = paint_iss_footprint_and_tether(buf, theme, st, proj, ipt)
+    var b = paint_iss_footprint_and_tether(buf, theme, st.clone(), proj.clone(), ipt)
     val spt = map_to_screen(proj, iss.solar_lon, iss.solar_lat)
     b = draw_cmd_circle(
         b,
@@ -474,7 +474,7 @@ def paint_legend_chip(
 def paint_map_hud_badges(
     buf: DrawBuffer,
     theme: UiTheme,
-    st: TelemetryGuiState,
+    st: &TelemetryGuiState,
     rect: UiRect,
 ) -> DrawBuffer effect ffi, io, alloc {
     val cy = rect.y + 23.0
@@ -517,7 +517,7 @@ def paint_map_hud_badges(
 def paint_global_map_viewport(
     buf: DrawBuffer,
     theme: UiTheme,
-    st: TelemetryGuiState,
+    st: &TelemetryGuiState,
     rect: UiRect,
 ) -> DrawBuffer effect ffi, io, alloc {
     val proj = build_map_projection(rect, st.map)
@@ -602,7 +602,7 @@ def paint_ad_series_and_fit(
 def paint_ad_plot_area(
     buf: DrawBuffer,
     theme: UiTheme,
-    st: TelemetryGuiState,
+    st: &TelemetryGuiState,
     plot_r: UiRect,
 ) -> DrawBuffer effect ffi, io, alloc {
     val bins = compute_gr_curve(st.snap.events)
@@ -679,7 +679,7 @@ def paint_depth_regime_row(
 def paint_depth_regime_bars(
     buf: DrawBuffer,
     theme: UiTheme,
-    a: RunAnalytics,
+    a: &RunAnalytics,
     bar_r: UiRect,
 ) -> DrawBuffer effect ffi, io, alloc {
     var b = draw_cmd_round_rect(
@@ -710,7 +710,7 @@ def paint_depth_regime_bars(
 def paint_ad_fit_viewport(
     buf: DrawBuffer,
     theme: UiTheme,
-    st: TelemetryGuiState,
+    st: &TelemetryGuiState,
     rect: UiRect,
 ) -> DrawBuffer effect ffi, io, alloc {
     val split_h = max_f64(140.0, rect.h - 134.0)
@@ -723,7 +723,7 @@ def paint_ad_fit_viewport(
 def paint_kp_bars(
     buf: DrawBuffer,
     theme: UiTheme,
-    kps: list<GeomagneticSample>,
+    kps: &list<GeomagneticSample>,
     inner: UiRect,
 ) -> DrawBuffer effect ffi, alloc {
     val n = list_len(kps)
@@ -798,7 +798,7 @@ def paint_kp_y_grid(
 def paint_kp_chart_panel(
     buf: DrawBuffer,
     theme: UiTheme,
-    st: TelemetryGuiState,
+    st: &TelemetryGuiState,
     chart_r: UiRect,
 ) -> DrawBuffer effect ffi, io, alloc {
     var b = draw_cmd_round_rect(
@@ -833,7 +833,7 @@ def paint_kp_chart_panel(
 def paint_sqlite_runs_panel(
     buf: DrawBuffer,
     theme: UiTheme,
-    st: TelemetryGuiState,
+    st: &TelemetryGuiState,
     runs_r: UiRect,
 ) -> DrawBuffer effect ffi, io, alloc {
     var b = draw_cmd_round_rect(
@@ -883,7 +883,7 @@ def paint_sqlite_runs_panel(
 def paint_kp_viewport(
     buf: DrawBuffer,
     theme: UiTheme,
-    st: TelemetryGuiState,
+    st: &TelemetryGuiState,
     rect: UiRect,
 ) -> DrawBuffer effect ffi, io, alloc {
     val split_h = max_f64(140.0, rect.h - 134.0)
@@ -896,7 +896,7 @@ def paint_kp_viewport(
 def paint_weather_station_row(
     buf: DrawBuffer,
     theme: UiTheme,
-    wx: SurfaceWeather,
+    wx: &SurfaceWeather,
     row_r: UiRect,
 ) -> DrawBuffer effect ffi, io, alloc {
     var b = draw_cmd_round_rect(
@@ -908,7 +908,7 @@ def paint_weather_station_row(
     b = draw_cmd_text(
         b,
         UiRect { x: row_r.x + 12.0, y: row_r.y + 8.0, w: row_r.w - 24.0, h: 16.0 },
-        f"{tp_fit_width(wx.label, 38)}  ({format_fixed_2(wx.lat)}, {format_fixed_2(wx.lon)})",
+        f"{tp_fit_width(wx.label.clone(), 38)}  ({format_fixed_2(wx.lat)}, {format_fixed_2(wx.lon)})",
         UiStyle { fg: theme.fg, font_size: 12.0, bold: true, monospace: true },
     )
     val metrics = f"Temp {format_fixed_1(wx.temp_c)} C   |   Wind {format_fixed_1(wx.wind_kmh)} km/h   |   Pressure {format_fixed_1(wx.pressure_hpa)} hPa   |   RH {format_fixed_0(wx.humidity_pct)}%"
@@ -971,7 +971,7 @@ def paint_weather_viewport(
 /// into `buf` bounded to the laid-out `"map_viewport"` slot and finalize command count.
 pub def paint_active_viewport_overlay(
     buf: DrawBuffer,
-    tree: UiTree,
+    tree: &UiTree,
     st: TelemetryGuiState,
 ) -> DrawBuffer effect ffi, io, alloc {
     val slot_opt = ui_find_node_key(tree, "map_viewport")
@@ -1020,7 +1020,7 @@ def test_map_projection_and_hittest() -> i64 effect alloc, thread, throw {
         solar_lat: -18.0,
         solar_lon: 110.0,
     }
-    val an = analyze_observatory_feeds(list(ev), list(), iss0)
+    val an = analyze_observatory_feeds(list(ev.clone()), list(), iss0)
     val snap = ObservatorySnapshot {
         events: list(ev),
         kps: list(),
@@ -1029,7 +1029,7 @@ def test_map_projection_and_hittest() -> i64 effect alloc, thread, throw {
         analytics: an,
     }
     val base = gui_state_init(GuiLaunchOpts {})
-    val st = apply_live_snapshot(base, snap, base.delta, list(), (50, 20, "ok"))
+    val st = apply_live_snapshot(base.clone(), snap, base.delta, list(), (50, 20, "ok"))
     val pt = map_to_screen(proj, 140.0, 35.0)
     val hit = hit_test_map_quake(st, rect, pt.0 + 2.0, pt.1 - 2.0)
     assert(is_some(hit) && unwrap(hit) == "map_hit_1")
