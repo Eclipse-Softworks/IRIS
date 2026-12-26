@@ -1314,6 +1314,9 @@ pub struct AstModule {
     /// If this does not compile, something else is compiled in its place, so
     /// its warnings are printed only if it does.
     pub(crate) is_trial: bool,
+    /// Another version of the program may take over its state while it runs
+    /// (`compiler::state_codec`).
+    pub(crate) carries_state: bool,
     /// Mangled names (`module__item`) of non-`pub` items brought in from other
     /// modules. Brought modules are merged into one flat AST, so the module
     /// boundary is gone by the time anything is resolved; this is what is left

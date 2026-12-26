@@ -1250,6 +1250,7 @@ impl<'t> Parser<'t> {
         AstModule {
             source_lines: None,
             is_trial: false,
+            carries_state: false,
             private_items: std::collections::HashSet::new(),
             name_uses: crate::compiler::which_file::NameUses::default(),
             module_brings: std::collections::HashMap::new(),

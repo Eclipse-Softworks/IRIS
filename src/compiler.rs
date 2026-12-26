@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 pub(crate) mod aliases;
 pub(crate) mod kept_parts;
 mod library;
+pub(crate) mod state_codec;
 pub(crate) mod which_file;
 
 use crate::cache::BuildCache;
@@ -3894,6 +3895,7 @@ fn flatten_inline_modules_for(m: &mut AstModuleDef) {
     let mut mod_ast = AstModule {
         source_lines: None,
         is_trial: false,
+        carries_state: false,
         private_items: std::collections::HashSet::new(),
         name_uses: which_file::NameUses::default(),
         module_brings: std::collections::HashMap::new(),
