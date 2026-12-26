@@ -449,22 +449,22 @@
         {
           "comment": "Autodiff, Tensors & ML compiler builtins",
           "name": "support.function.builtin.iris",
-          "match": "\\b(dtensor_backward|dtensor_sigmoid|dtensor_to_list|dtensor_matmul|cross_entropy|dtensor_grad|dtensor_item|dtensor_relu|dtensor_tanh|dtensor_tape|dtensor_add|dtensor_div|dtensor_mul|dtensor_sub|dtensor_sum|backward|linspace|mse_loss|sgd_step|sparsify|densify|dtensor|grad_of|tangent|arange|einsum|matmul|zeros|fill|grad|ones|tape|nnz)\\b"
+          "match": "\\b(tensor_from_lists|tensor_tanh_act|tensor_backward|tensor_sum_all|tensor_to_list|tensor_matmul|tensor_grad|tensor_item|tensor_tape|dtensor_backward|dtensor_sigmoid|dtensor_to_list|dtensor_matmul|cross_entropy|dtensor_grad|dtensor_item|dtensor_relu|dtensor_tanh|dtensor_tape|dtensor_add|dtensor_div|dtensor_mul|dtensor_sub|dtensor_sum|backward|linspace|mse_loss|sgd_step|sparsify|densify|dtensor|grad_of|tangent|arange|einsum|matmul|zeros|fill|grad|ones|tape|nnz)\\b"
         },
         {
           "comment": "Concurrency, Async, Atomics & Transactional Speculation builtins",
           "name": "support.function.builtin.iris",
-          "match": "\\b(transaction_rollback|transaction_commit|task_group_cancel|transaction_begin|transaction_depth|task_group_join|async_readable|async_writable|task_cancelled|chan_try_recv|atomic_store|mutex_unlock|recv_timeout|thread_count|async_sleep|async_yield|atomic_load|task_cancel|async_recv|atomic_add|atomic_new|mutex_lock|task_group|async_any|chan_send|mutex_new|task_done|chan_len|barrier|channel|par_map|timeout|atomic|select|recv|send)\\b"
+          "match": "\\b(async_is_cancelled|async_is_done|async_cancel|transaction_rollback|transaction_commit|task_group_cancel|transaction_begin|transaction_depth|task_group_join|async_readable|async_writable|task_cancelled|chan_try_recv|atomic_store|mutex_unlock|recv_timeout|thread_count|async_sleep|async_yield|atomic_load|task_cancel|async_recv|atomic_add|atomic_new|mutex_lock|task_group|async_any|chan_send|mutex_new|task_done|chan_len|barrier|channel|par_map|timeout|atomic|select|recv|send)\\b"
         },
         {
           "comment": "System, Filesystem, SQLite, FFI, Networking & Reflection builtins (1/2)",
           "name": "support.function.builtin.iris",
-          "match": "\\b(iris_reflection_available|ffi_out_get_str_range|ffi_out_write_bytes|datetime_timestamp|reflect_available|tcp_connect_async|reflect_eval_i64|reflect_validate|tcp_accept_async|term_show_cursor|datetime_format|db_query_params|ffi_out_get_f32|ffi_out_get_f64|ffi_out_get_i32|ffi_out_get_i64|ffi_out_get_str|ffi_out_set_f32|ffi_out_set_f64|ffi_out_set_i32|ffi_out_set_i64|file_read_bytes|tcp_write_async|db_exec_params|ffi_out_get_u8|ffi_out_set_u8|file_write_all|http_get_async|http_post_json|python_version|rust_call_void|tcp_read_async|term_set_color|base64_decode|base64_encode|ffi_call_args|ffi_call_void|file_read_all|iris_eval_i64|iris_validate|read_password|rust_call_f64|rust_call_i64|rust_lib_open|datetime_now|ffi_call_f64|ffi_call_i64|ffi_call_str|ffi_out_free|http_request|random_range|reflect_eval|ffi_out_len|ffi_out_new|file_exists|python_call|python_eval|python_exec|random_seed|remove_file|tcp_connect|term_cursor|time_now_ms|file_close|file_lines|file_write|hex_decode|hex_encode|tcp_accept|tcp_listen|term_clear|term_reset|ffi_close|file_open|file_read|http_post|iris_eval|path_join|tcp_close|tcp_write|term_cols|term_rows|udp_close|db_close|db_query)\\b"
+          "match": "\\b(iris_reflection_available|ffi_out_get_str_range|ffi_out_write_bytes|datetime_timestamp|reflect_available|tcp_connect_async|reflect_eval_i64|reflect_validate|tcp_accept_async|term_show_cursor|datetime_format|db_query_params|ffi_out_get_f32|ffi_out_get_f64|ffi_out_get_i32|ffi_out_get_i64|ffi_out_get_str|ffi_out_set_f32|ffi_out_set_f64|ffi_out_set_i32|ffi_out_set_i64|file_read_bytes|tcp_write_async|db_exec_params|ffi_out_get_u8|ffi_out_set_u8|file_write_all|http_get_async|http_post_json|python_version|rust_call_void|tcp_read_async|term_set_color|base64_decode|base64_encode|ffi_call_args|ffi_call_cell|ffi_call_void|file_read_all|iris_eval_i64|iris_validate|read_password|rust_call_f64|rust_call_i64|rust_lib_open|datetime_now|ffi_call_f64|ffi_call_i64|ffi_call_str|ffi_out_free|http_request|random_range|reflect_eval|ffi_out_len|ffi_out_new|file_exists|python_call|python_eval|python_exec|random_seed|remove_file|tcp_connect|term_cursor|time_now_ms|file_close|file_lines|file_write|hex_decode|hex_encode|tcp_accept|tcp_listen|term_clear|term_reset|ffi_close|file_open|file_read|http_post|iris_eval|path_join|tcp_close|tcp_write|term_cols|term_rows|udp_close|clock_us|db_close|db_query|ffi_has)\\b"
         },
         {
           "comment": "System, Filesystem, SQLite, FFI, Networking & Reflection builtins (2/2)",
           "name": "support.function.builtin.iris",
-          "match": "\\b(exec_cmd|ffi_call|ffi_open|http_get|list_dir|read_key|sleep_ms|tcp_read|udp_open|udp_recv|udp_send|db_exec|db_open|env_get|env_set|env_var|random|sha256|mkdir|hash|seed|uuid|cwd|pid)\\b"
+          "match": "\\b(chacha20_poly1305_seal|chacha20_poly1305_open|hmac_sha256_verify|ed25519_keypair|ed25519_verify|ed25519_sign|hkdf_sha256|hmac_sha256|csprng_hex|exec_cmd|ffi_call|ffi_open|http_get|list_dir|read_key|sleep_ms|tcp_read|udp_open|udp_recv|udp_send|db_exec|db_open|env_get|env_set|env_var|random|sha256|mkdir|hash|seed|uuid|cwd|pid)\\b"
         },
         {
           "comment": "Native Desktop UI & Camera stdlib (std.ui*) (1/4)",
@@ -564,7 +564,7 @@
         {
           "comment": "Embedded Standard Library functions (59 modules) (16/16)",
           "name": "support.function.stdlib.iris",
-          "match": "\\b(argmax|df_col|df_len|df_new|exists|getcwd|getenv|is_odd|kb_new|kv_get|kv_set|log_at|log_kv|normal|now_ms|out_u8|printf|recall|rotl32|set_of|setenv|tf_run|tf_set|to_hex|wm_new|atan2|count|debug|delay|error|frame|hypot|lines|now_s|q_get|q_set|range|remap|shell|sleep|words|cosh|drop|fail|info|init|lerp|mean|norm|relu|sinh|stem|take|tanh|warn|dot|gae|gcd|lcm|mae|mse|now|sum|tau|pi)\\b"
+          "match": "\\b(ed25519_generate_keypair|tls_peer_cert_sha256|http_serve_keepalive|evolve_audit_verify|ed25519_verify_sig|tls_close_listener|tls_listener_port|evolve_generation|random_bytes_hex|hmac_sha256_check|http_fetch_async|http_send_async|http_post_async|ed25519_sign_msg|tls_close_stream|hmac_sha256_hex|hkdf_sha256_hex|http_serve_tls|evolve_rollback|evolve_propose|evolve_close|evolve_open|evolve_call|tls_connect|tls_listen|tls_accept|tls_write|aead_seal|aead_open|tls_read|argmax|df_col|df_len|df_new|exists|getcwd|getenv|is_odd|kb_new|kv_get|kv_set|log_at|log_kv|normal|now_ms|out_u8|printf|recall|rotl32|set_of|setenv|tf_run|tf_set|to_hex|wm_new|atan2|count|debug|delay|error|frame|hypot|lines|now_s|q_get|q_set|range|remap|shell|sleep|words|cosh|drop|fail|info|init|lerp|mean|norm|relu|sinh|stem|take|tanh|warn|dot|gae|gcd|lcm|mae|mse|now|sum|tau|pi)\\b"
         }
       ]
     },
@@ -637,7 +637,7 @@
       "patterns": [
         {
           "name": "constant.numeric.float.iris",
-          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*([eE][+-]?[0-9_]+)?\\b"
+          "match": "\\b[0-9][0-9_]*(?:\\.[0-9][0-9_]*([eE][+-]?[0-9_]+)?|[eE][+-]?[0-9][0-9_]*)\\b"
         },
         {
           "name": "constant.numeric.hex.iris",

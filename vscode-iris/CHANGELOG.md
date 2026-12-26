@@ -1,5 +1,30 @@
 # IRIS Language Extension Changelog
 
+## 1.3.0
+
+Use it with a compiler built on 25 December 2026 or later. Older ones still work, without the parts marked with *.
+
+- **F5 without a breakpoint runs the program at full speed*** and shows its output as it is printed. Before, the debugger recorded the whole run first. `iris.debug.runWithoutBreakpoints` turns this off. Breakpoints in other programs do not count.
+- **Stop and restart.** The play button becomes a stop button while a program runs, `Shift+F5` ends it with everything it started, and running again restarts it.
+- **Arguments.** **IRIS: Run File with Arguments…**, the `iris.run.args` setting, and `args` for launches without breakpoints and for `run` tasks.
+- **Completion for the standard library*.** Functions, records and choices appear with signature and docs while the file does not compile yet, also from modules you have not brought: choosing one adds the `bring` line.
+- **Go to Definition opens the standard library*.** Its address could not be opened before.
+- **Profile File** shows a table and a flame graph. **Generate Documentation** shows a page; it used to print HTML in a terminal. New: **Build for a Recorded Run…**, **Show Typed Analysis**, **Set Up Toolchain…** and **Check for Compiler Updates**.
+- All `iris pkg` commands, with descriptions. New tasks `watch`, `watch-test` and `watch-check` report problems on every save.
+- **Snippets.** 61 of the 129 are rewritten. Many could not compile where you insert them, because a `bring` line landed inside a function, a library function had changed or the ownership rules had. All 138 now compile in the compiler's test suite, which also compares the list of modules. New: `kvstore`, `serial`, `neuralnet`, `boost`, `kalman`, `dqn`, `args`, `ccall`, `meter`.
+- Running saves every changed `.iris` file, not only the open one, so brought files are never out of date.
+- Errors of a program started with F5 appear in the Problems view.
+- A getting-started guide on the Welcome page. New files indent with four spaces, as the formatter does.
+- `iris.strictOwnership` is out of date: the compiler always checks ownership.
+
+## 1.2.0
+
+- Debug the current file with F5, stop at entry on demand or pick a zero-argument function. Launch and attach configurations validate paths, process IDs, working directories and incompatible options.
+- Use the matching IRIS compiler for first-line breakpoints, file-specific breakpoints across imports, frame-aware watches, recorded stdout, stop-on-exception and test exit codes.
+- Test Explorer scans in batches, uses exact test names on supported compilers and waits for the debugged test to finish. Cancelled sessions do not count as passes.
+- Check one file from Explorer, explain an error from Quick Fix, run interactive programs in a terminal and cancel compiler commands. Compiler previews refresh independently for each file.
+- Fixed invalid language-server quick-fix diagnostics in the matching compiler. The extension serializes language-server restarts and preserves global compiler settings when selecting workspace auto-detection.
+
 ## 1.1.0
 
 ### Compiler Auto-Detection & Stability

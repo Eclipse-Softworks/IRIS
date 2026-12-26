@@ -1,35 +1,56 @@
 {
   "Function": {
     "prefix": "def",
-    "body": ["def ${1:name}(${2:params}) -> ${3:type} {", "\t$0", "}"],
+    "body": [
+      "def ${1:name}(${2:x: i64}) -> ${3:i64} {",
+      "\t${0:0}",
+      "}"
+    ],
     "description": "Define a function"
   },
   "Public Function": {
     "prefix": "pub def",
-    "body": ["pub def ${1:name}(${2:params}) -> ${3:type} {", "\t$0", "}"],
+    "body": [
+      "pub def ${1:name}(${2:x: i64}) -> ${3:i64} {",
+      "\t${0:0}",
+      "}"
+    ],
     "description": "Define a public function"
   },
   "Record": {
     "prefix": "record",
-    "body": ["record ${1:Name} {", "\t${2:field}: ${3:type}", "}"],
+    "body": [
+      "record ${1:Name} {",
+      "\t${2:field}: ${3:i64},$0",
+      "}"
+    ],
     "description": "Define a record type"
   },
   "Choice": {
     "prefix": "choice",
-    "body": ["choice ${1:Name} {", "\t${2:Variant1},", "\t${3:Variant2}", "}"],
+    "body": [
+      "choice ${1:Name} {",
+      "\t${2:Variant1},",
+      "\t${3:Variant2}",
+      "}"
+    ],
     "description": "Define a choice (enum) type"
   },
   "Trait": {
     "prefix": "trait",
-    "body": ["trait ${1:Name} { def ${2:method}(${3:self}) -> ${4:type} }"],
+    "body": [
+      "trait ${1:Name} {",
+      "\tdef ${2:method}(self) -> ${3:i64}",
+      "}$0"
+    ],
     "description": "Declare a trait"
   },
   "Impl block": {
     "prefix": "impl",
     "body": [
       "impl ${1:Trait} for ${2:Type} {",
-      "\tdef ${3:method}(self${4:, other: ${2:Type}}) -> ${5:type} {",
-      "\t\t$0",
+      "\tdef ${3:method}(self: &${2:Type}) -> ${4:i64} {",
+      "\t\t${0:0}",
       "\t}",
       "}"
     ],
@@ -46,8 +67,8 @@
       "val ${1:result} = handle {",
       "\t${2:op}(${3:arg})",
       "} with {",
-      "\t${2:op}(${4:x}) => $0",
-      "};"
+      "\t${2:op}(${4:x}) => ${0:\"handled\"}",
+      "}"
     ],
     "description": "Handle an effect operation, replacing its result"
   },
@@ -57,15 +78,15 @@
       "val ${1:result} = handle {",
       "\t${2:op}(${3:arg})",
       "} with {",
-      "\t${2:op}(${4:x}) -> resume(${5:k}) => ${5:k}($0)",
-      "};"
+      "\t${2:op}(${4:x}) -> resume(${5:k}) => ${5:k}(${0:\"answer\"})",
+      "}"
     ],
     "description": "Handle an effect operation and resume the continuation"
   },
   "Defer": {
     "prefix": "defer",
     "body": ["defer ${1:cleanup()};"],
-    "description": "Run an expression when the function exits (in reverse order, on every exit path)"
+    "description": "Run an expression when its block ends (in reverse order, on every way out)"
   },
   "Select": {
     "prefix": "select",
@@ -108,64 +129,83 @@
   },
   "Val binding": {
     "prefix": "val",
-    "body": ["val ${1:name} = $0"],
+    "body": ["val ${1:name} = ${0:0}"],
     "description": "Inferred immutable binding"
   },
   "Var binding": {
     "prefix": "var",
-    "body": ["var ${1:name} = $0"],
+    "body": ["var ${1:name} = ${0:0}"],
     "description": "Inferred mutable binding"
   },
   "If-else": {
     "prefix": "if",
-    "body": ["if ${1:cond} {", "\t$2", "} else {", "\t$3", "}"],
+    "body": [
+      "if ${1:cond} {",
+      "\t$2",
+      "} else {",
+      "\t$3",
+      "}"
+    ],
     "description": "If-else expression"
   },
   "While loop": {
     "prefix": "while",
-    "body": ["while ${1:cond} {", "\t$0", "}"],
+    "body": [
+      "while ${1:cond} {",
+      "\t$0",
+      "}"
+    ],
     "description": "While loop"
   },
   "For loop": {
     "prefix": "for",
-    "body": ["for ${1:i} in ${2:0}..${3:n} {", "\t$0", "}"],
+    "body": [
+      "for ${1:i} in ${2:0}..${3:n} {",
+      "\t$0",
+      "}"
+    ],
     "description": "For loop over range"
   },
   "When expression": {
     "prefix": "when",
     "body": [
       "when ${1:expr} {",
-      "\tsome(${2:v}) => $3,",
-      "\tnone => $4",
+      "\tsome(${2:v}) => ${3:v},",
+      "\tnone => ${0:0},",
       "}"
     ],
     "description": "Pattern match with when"
   },
   "Main function": {
     "prefix": "main",
-    "body": ["def main() -> i64 {", "\t$0", "\treturn 0", "}"],
+    "body": [
+      "def main() -> i64 {",
+      "\t$0",
+      "\treturn 0",
+      "}"
+    ],
     "description": "Main entry point"
   },
   "Bring stdlib": {
     "prefix": "bring",
-    "body": ["bring std.${1|adaptive,ais,async,bitset,buffer,collections,container,crypto,csv,dataframe,dataset,deque,ffi,fmt,fs,heap,http,http_server,iter,json,kv,llm,log,math,meta,meta_learning,ml,net,nn,os,path,pcap,queue,reflect,rl,ros2,serial,set,speculation,sql,stochastic,string,svg,table,tensor,tensorx,termplot,testing,time,tls,ui,ui_icons,ui_layout,ui_motion,ui_protocol,ui_theme,ui_widgets,uncertainty,unicode|}"],
+    "body": ["bring std.${1|adaptive,ais,async,bitset,buffer,collections,container,crypto,csv,dataframe,dataset,deque,evolve,ffi,fmt,fs,heap,http,http_server,iter,json,kv,llm,log,math,meta,meta_learning,ml,net,nn,os,path,pcap,queue,reflect,rl,ros2,serial,set,speculation,sql,stochastic,string,svg,table,telemetry,tensor,tensorx,termplot,testing,time,tls,ui,ui_designer,ui_document,ui_icons,ui_layout,ui_motion,ui_pickers,ui_protocol,ui_studio,ui_text,ui_theme,ui_views,ui_widgets,uncertainty,unicode|}"],
     "description": "Import a stdlib module"
   },
   "List operations": {
     "prefix": "list",
     "body": [
-      "var ${1:lst} = list()",
-      "push(${1:lst}, ${2:value})"
+      "var ${1:items}: list<${2:i64}> = list()",
+      "push(${1:items}, ${3:value})$0"
     ],
     "description": "Create and populate a list"
   },
   "Option handling": {
     "prefix": "option",
     "body": [
-      "val ${1:opt} = ${2:some(value)}",
+      "val ${1:opt} = some(${2:value})",
       "when ${1:opt} {",
-      "\tsome(${3:v}) => $0,",
-      "\tnone => ${4:0},",
+      "\tsome(${3:v}) => ${4:v},",
+      "\tnone => ${0:0},",
       "}"
     ],
     "description": "Handle an option<T> value with pattern matching"
@@ -173,11 +213,11 @@
   "Result handling": {
     "prefix": "result",
     "body": [
-      "val ${1:res} = ${2:ok(value)}",
+      "val ${1:res}: result<${2:i64}, str> = ok(${3:value})",
       "when ${1:res} {",
-      "\tok(${3:v}) => $0,",
-      "\terr(${4:msg}) => panic(${4:msg}),",
-      "}"
+      "\tok(${4:v}) => ${5:v},",
+      "\terr(${6:message}) => panic(${6:message}),",
+      "}$0"
     ],
     "description": "Handle a result<T> value with pattern matching"
   },
@@ -188,13 +228,16 @@
   },
   "Generic function": {
     "prefix": "defg",
-    "body": ["def ${1:name}[${2:T}](${3:a}: ${2:T}) -> ${2:T} {", "\t$0", "}"],
+    "body": [
+      "def ${1:name}[T](${2:a}: T) -> T {",
+      "\t${0:a}",
+      "}"
+    ],
     "description": "Define a generic function"
   },
   "FFI C call": {
     "prefix": "ffi",
     "body": [
-      "bring std.ffi",
       "val ${1:lib} = ffi_open(\"${2:libname}\")",
       "val ${3:result} = ffi_call_i64(${1:lib}, \"${4:function}\", ${5:arg})",
       "ffi_close(${1:lib});"
@@ -215,8 +258,8 @@
     "prefix": "chan",
     "body": [
       "val ${1:ch} = channel()",
-      "send(${1:ch}, ${2:value});",
-      "val ${3:received} = recv(${1:ch})"
+      "send(${1:ch}, ${2:value})",
+      "val ${3:received} = recv(${1:ch})$0"
     ],
     "description": "Create a channel and send/receive a value"
   },
@@ -232,18 +275,20 @@
   "List map/filter": {
     "prefix": "listmap",
     "body": [
-      "val ${1:mapped} = list_map(${2:lst}, |${3:x}| { ${4:x * 2} })",
-      "val ${5:filtered} = list_filter(${2:lst}, |${3:x}| { ${6:x > 0} })"
+      "val ${1:mapped} = list_map(${2:items}, |${3:x}: ${4:i64}| ${5:x * 2})",
+      "val ${6:kept} = list_filter(${1:mapped}, |${3:x}: ${4:i64}| ${7:x > 0})$0"
     ],
     "description": "Map and filter a list with closures"
   },
   "Error handling": {
     "prefix": "trycatch",
     "body": [
-      "val ${1:res} = ${2:ok(value)}",
       "when ${1:res} {",
-      "\tok(${3:v}) => $4,",
-      "\terr(${5:e}) => panic(to_str(${5:e}))",
+      "\tok(${2:v}) => ${3:v},",
+      "\terr(${4:e}) => {",
+      "\t\tprintln(${4:e})",
+      "\t\t${0:0}",
+      "\t},",
       "}"
     ],
     "description": "Pattern-match on a result value"
@@ -251,7 +296,6 @@
   "HTTP GET": {
     "prefix": "httpget",
     "body": [
-      "bring std.http",
       "val ${1:response} = http_get(\"${2:https://api.example.com/data}\")",
       "print(${1:response});"
     ],
@@ -259,7 +303,7 @@
   },
   "Constant": {
     "prefix": "const",
-    "body": ["const ${1:NAME}: ${2:i64} = ${3:value}"],
+    "body": ["const ${1:NAME}: ${2:i64} = ${0:0}"],
     "description": "Define a constant"
   },
   "Deque operations": {
@@ -274,10 +318,8 @@
   "Test function": {
     "prefix": "test",
     "body": [
-      "def test_${1:name}() -> i64 {",
-      "\tval ${2:result} = ${3:1 + 1};",
-      "\tassert(${2:result} == ${4:2});",
-      "\t0",
+      "def test_${1:name}() {",
+      "\tassert(${2:1 + 1} == ${3:2})$0",
       "}"
     ],
     "description": "Test function discovered by `iris test` (returns 0; fails on a failed assert)"
@@ -295,95 +337,73 @@
   "MLP create and train": {
     "prefix": "mlp",
     "body": [
-      "// Create MLP: [n_in, hidden, n_out]",
-      "val ${1:model} = mlp_create(${2:2}, [${3:8}], ${4:1})",
-      "val ${5:trained} = mlp_train(${1:model}, ${6:x_train}, ${7:y_train}, ${8:100}, ${9:0.01})",
-      "val ${10:pred} = mlp_predict(${5:trained}, ${11:x_test})"
+      "// ${1:2} inputs, ${2:8} hidden units, ${3:1} output",
+      "val (weights, biases, shapes) = mlp_create(list(${1:2}, ${2:8}, ${3:1}))",
+      "val (trained_w, trained_b) = mlp_train(weights, biases, shapes, ${4:x_train}, ${5:y_train}, ${6:rows}, ${1:2}, ${3:1}, ${7:0.01}, ${8:100}, ${9:1})",
+      "val ${10:prediction} = mlp_predict(trained_w, trained_b, shapes, ${11:x_new}, ${9:1})$0"
     ],
-    "description": "Create, train, and use a multi-layer perceptron"
+    "description": "Train a small neural network and predict (std.nn)"
   },
   "Linear regression": {
     "prefix": "linreg",
     "body": [
-      "val ${1:model} = linreg_train(${2:x_train}, ${3:y_train}, ${4:0.01}, ${5:100})",
-      "val ${6:pred} = linreg_predict(${1:model}, ${7:x_test})",
-      "val ${8:score} = r2_score(${3:y_train}, ${6:pred})",
-      "print(concat(\"R2: \", to_str(${8:score})));"
+      "val ${1:weights} = linreg_train(${2:x_train}, ${3:y_train}, ${4:1}, ${5:0.01}, ${6:100})",
+      "val ${7:prediction} = linreg_predict(${1:weights}, ${8:x_new})$0"
     ],
-    "description": "Train and evaluate a linear regression model"
+    "description": "Linear regression: rows, targets, columns, learning rate, epochs (std.ml)"
   },
   "Logistic regression": {
     "prefix": "logreg",
     "body": [
-      "val ${1:model} = logreg_train(${2:x_train}, ${3:y_train}, ${4:0.01}, ${5:100})",
-      "val ${6:pred} = logreg_predict(${1:model}, ${7:x_test})",
-      "val ${8:acc} = accuracy(${3:y_train}, ${6:pred})",
-      "print(concat(\"Accuracy: \", to_str(${8:acc})));"
+      "val ${1:weights} = logreg_train(${2:x_train}, ${3:y_train}, ${4:1}, ${5:0.01}, ${6:100})",
+      "val ${7:label} = logreg_predict(${1:weights}, ${8:x_new}, ${9:0.5})$0"
     ],
-    "description": "Train and evaluate a logistic regression model"
+    "description": "Logistic regression: rows, targets, columns, learning rate, epochs (std.ml)"
   },
   "KNN predict": {
     "prefix": "knn",
-    "body": [
-      "val ${1:label} = knn_predict(${2:x_train}, ${3:y_train}, ${4:x_test}, ${5:3})"
-    ],
-    "description": "K-nearest neighbors prediction"
+    "body": ["val ${1:label} = knn_predict(${2:x_train}, ${3:labels}, ${4:1}, ${5:x_new}, ${6:3})$0"],
+    "description": "Nearest neighbours: rows, labels, columns, query, k (std.ml)"
   },
   "K-means clustering": {
     "prefix": "kmeans",
     "body": [
-      "val ${1:centroids} = kmeans_train(${2:data}, ${3:k}, ${4:100})"
+      "val ${1:groups} = kmeans_fit(${2:x_train}, ${3:1}, ${4:2}, ${5:5})",
+      "val ${6:group} = kmeans_group(${1:groups}, ${7:x_new})$0"
     ],
-    "description": "Train a K-means clustering model"
+    "description": "K-means: rows, columns, groups, starts (std.ml)"
   },
   "Confusion matrix": {
     "prefix": "confusion",
     "body": [
-      "val ${1:cm} = confusion_matrix_binary(${2:y_true}, ${3:y_pred})",
-      "val ${4:p} = precision(${2:y_true}, ${3:y_pred})",
-      "val ${5:r} = recall(${2:y_true}, ${3:y_pred})",
-      "val ${6:f1} = f1_score(${2:y_true}, ${3:y_pred})",
-      "print(concat(\"F1: \", to_str(${6:f1})));"
+      "val (${1:tp}, ${2:fp}, ${3:fn_}, ${4:tn}) = confusion_matrix_binary(${5:predicted}, ${6:actual})",
+      "println(\"F1: \" + to_str(f1_score(${1:tp}, ${2:fp}, ${3:fn_})))$0"
     ],
     "description": "Compute classification metrics"
   },
   "SGD update": {
     "prefix": "sgd",
-    "body": [
-      "val ${1:new_weights} = sgd_update(${2:weights}, ${3:grads}, ${4:0.01})"
-    ],
+    "body": ["val ${1:new_weights} = sgd_update(${2:weights}, ${3:grads}, ${4:0.01})"],
     "description": "Stochastic gradient descent weight update"
   },
   "Adam update": {
     "prefix": "adam",
-    "body": [
-      "val ${1:result} = adam_update(${2:weights}, ${3:grads}, ${4:m1}, ${5:m2}, ${6:t}, ${7:0.001})"
-    ],
-    "description": "Adam optimizer weight update"
+    "body": ["val (${1:weights}, ${2:m1}, ${3:m2}) = adam_update(${4:params}, ${5:grads}, ${6:m1_old}, ${7:m2_old}, ${8:0.001}, 0.9, 0.999, 0.00000001, ${9:1})$0"],
+    "description": "Adam step: returns the new parameters and both moments (std.nn)"
   },
   "Dense forward pass": {
     "prefix": "dense",
-    "body": [
-      "val ${1:out} = dense_forward(${2:input}, ${3:weights}, ${4:bias})"
-    ],
-    "description": "Dense (fully-connected) layer forward pass"
+    "body": ["val ${1:out} = dense_forward(${2:weights}, ${3:biases}, ${4:inputs}, ${5:1}, ${6:1})$0"],
+    "description": "Dense layer: weights, biases, inputs, columns in and out (std.nn)"
   },
   "Train/test split": {
     "prefix": "ttsplit",
-    "body": [
-      "val ${1:split} = train_test_split(${2:data}, ${3:labels}, ${4:0.8})",
-      "val ${5:x_train} = list_get(${1:split}, 0)",
-      "val ${6:x_test}  = list_get(${1:split}, 1)",
-      "val ${7:y_train} = list_get(${1:split}, 2)",
-      "val ${8:y_test}  = list_get(${1:split}, 3)"
-    ],
-    "description": "Split data into train and test sets"
+    "body": ["val (${1:train}, ${2:test}) = dataset_split(${3:rows}, ${4:0.8})$0"],
+    "description": "Split a list of numbers into a training and a test part (std.dataset)"
   },
   "Normalize data": {
     "prefix": "normalize",
-    "body": [
-      "val ${1:normed} = min_max_normalize(${2:data})"
-    ],
+    "body": ["val ${1:normed} = min_max_normalize(${2:data})"],
     "description": "Min-max normalize a list of values"
   },
   "TCP connect": {
@@ -414,10 +434,8 @@
   "HTTP POST JSON": {
     "prefix": "httppost",
     "body": [
-      "bring std.http",
-      "val ${1:body} = json_stringify(${2:data})",
-      "val ${3:resp} = http_post_json(\"${4:https://api.example.com/endpoint}\", ${1:body})",
-      "print(${3:resp});"
+      "val ${1:response} = http_post_json(\"${2:https://api.example.com/items}\", json_stringify(${3:data}))",
+      "println(${1:response})$0"
     ],
     "description": "POST JSON to an HTTP endpoint"
   },
@@ -433,8 +451,8 @@
   "Async function": {
     "prefix": "async def",
     "body": [
-      "async def ${1:name}(${2:params}) -> ${3:type} {",
-      "\t$0",
+      "async def ${1:name}(${2:x: i64}) -> ${3:i64} {",
+      "\t${0:0}",
       "}"
     ],
     "description": "Define an async function (a call returns a task<T>; await it for the result)"
@@ -442,9 +460,9 @@
   "Concurrent tasks": {
     "prefix": "tasks",
     "body": [
-      "val ${1:a} = ${2:work}(${3:1});",
-      "val ${4:b} = ${2:work}(${5:2});",
-      "val ${6:total} = await ${1:a} + await ${4:b};$0"
+      "val ${1:a} = ${2:work}(1)",
+      "val ${3:b} = ${2:work}(2)",
+      "val ${4:total} = await ${1:a} + await ${3:b}$0"
     ],
     "description": "Start async tasks first, then await them, so they run concurrently"
   },
@@ -455,11 +473,7 @@
   },
   "Tuple destructure": {
     "prefix": "tuple",
-    "body": [
-      "val ${1:t} = (${2:a}, ${3:b})",
-      "val ${4:x} = ${1:t}.0",
-      "val ${5:y} = ${1:t}.1"
-    ],
+    "body": ["val (${1:x}, ${2:y}) = (${3:1}, ${4:\"one\"})$0"],
     "description": "Create and destructure a tuple"
   },
   "Trait Object (dyn Trait)": {
@@ -477,12 +491,12 @@
   },
   "Borrow Reference": {
     "prefix": "ref",
-    "body": ["val ${1:r}: &${2:T} = &${3:val};"],
+    "body": ["val ${1:r}: &${2:i64} = &${3:value}$0"],
     "description": "Borrow an immutable reference"
   },
   "Mutable Reference": {
     "prefix": "refmut",
-    "body": ["val ${1:r}: &mut ${2:T} = &mut ${3:val};"],
+    "body": ["val ${1:r}: &mut ${2:i64} = &mut ${3:value}$0"],
     "description": "Borrow a mutable reference"
   },
   "Reverse-mode Autodiff": {
@@ -498,18 +512,22 @@
   "Forward-mode Dual Number": {
     "prefix": "dual",
     "body": [
-      "val ${1:x} = Dual { primal: ${2:2.0}, tangent: 1.0 };",
-      "val ${3:y} = ${4:x * x};"
+      "@differentiable",
+      "def ${1:loss}(${2:x}: grad<f64>) -> grad<f64> {",
+      "\t${0:x * x}",
+      "}"
     ],
-    "description": "Forward-mode automatic differentiation with Dual numbers"
+    "description": "Function on numbers that carry their derivative (forward-mode autodiff)"
   },
   "Model declaration": {
     "prefix": "model",
     "body": [
       "model ${1:Classifier} {",
-      "\tlayer dense(${2:64}, relu)",
-      "\tlayer dense(${3:10}, softmax)",
-      "}"
+      "\tinput ${2:features}: tensor<f32, [1, ${3:4}]>",
+      "\tlayer ${4:hidden} Dense(units = ${5:8})",
+      "\tlayer ${6:activated} ReLU(${4:hidden})",
+      "\toutput ${6:activated}",
+      "}$0"
     ],
     "description": "Declare a deep learning neural network model architecture"
   },
@@ -528,8 +546,7 @@
       "\twhile context_ok(ctx) {",
       "\t\tval ev = spin_once(ctx, 100)",
       "\t\tif is_timer(ev, timer) {",
-      "\t\t\tval m = publisher_msg(pub_obj)",
-      "\t\t\tmsg_set_str(m, \"data\", \"${7:hello}\");",
+      "\t\t\tval m = msg_set_str(publisher_msg(pub_obj), \"data\", \"${7:hello}\")",
       "\t\t\tpublish_msg(pub_obj, m);",
       "\t\t\tmsg_free(m);",
       "\t\t};",
@@ -548,7 +565,7 @@
       "val ${1:srv} = service_create(${2:node}, \"${3:/add_two_ints}\", \"${4:example_interfaces/srv/AddTwoInts}\")",
       "// in the spin_once loop:",
       "if is_request(ev, ${1:srv}) {",
-      "\tval req = request_of(ev)",
+      "\tval req = request_of(ev.clone())",
       "\tmsg_set_i64(response_of(ev), \"${5:sum}\", msg_i64(req, \"a\") + msg_i64(req, \"b\"));",
       "\tservice_reply(${1:srv}, ev);",
       "};"
@@ -605,10 +622,9 @@
   "IRIS Test Suite Function": {
     "prefix": "testsuite",
     "body": [
-      "def test_${1:feature}() -> i64 {",
-      "\tval ${2:actual} = ${3:expr};",
-      "\tassert(${2:actual} == ${4:expected});",
-      "\treturn 0",
+      "def test_${1:feature}() {",
+      "\tval ${2:actual} = ${3:expr}",
+      "\tassert(${2:actual} == ${4:expected}, \"got \" + to_str(${2:actual}))$0",
       "}"
     ],
     "description": "Define a zero-argument test function returning 0 for iris test runner"
@@ -616,7 +632,6 @@
   "Structured task group": {
     "prefix": "taskgroup",
     "body": [
-      "bring std.async",
       "val ${1:group} = new_task_group()",
       "spawn(${1:group}) {",
       "\tif !cancellation_requested() {",
@@ -630,7 +645,6 @@
   "Differentiable tensor": {
     "prefix": "tensorad",
     "body": [
-      "bring std.tensor",
       "val ${1:parameter} = tensor_ad_parameter(tensor_ad_from_data(${2:data}, ${3:shape}))",
       "val ${4:loss} = tensor_ad_sum(tensor_ad_mul(${1:parameter}, ${1:parameter}))",
       "val _ = tensor_ad_backward(${4:loss})",
@@ -641,7 +655,6 @@
   "LLM client": {
     "prefix": "llmclient",
     "body": [
-      "bring std.llm",
       "val ${1:client} = llm_client(${2:endpoint}, ${2:endpoint}, \"${3:model}\", \"${4:IRIS_LLM_API_KEY}\", ${5:30000})",
       "val ${6:messages}: list<LlmMessage> = list()",
       "list_push(${6:messages}, llm_message(\"user\", ${7:prompt}));",
@@ -652,7 +665,6 @@
   "Typed metaprogram edit": {
     "prefix": "metaedit",
     "body": [
-      "bring std.meta",
       "val ${1:program} = meta_program(${2:source})",
       "val ${3:analysis} = meta_analyze(${1:program})",
       "val ${4:edited} = meta_apply(${1:program}, MetaEdit { start_byte: ${5:0}, end_byte: ${6:0}, replacement: ${7:\"\"} })"
@@ -662,7 +674,6 @@
   "Checked TCP client": {
     "prefix": "tcpchecked",
     "body": [
-      "bring std.net",
       "val ${1:connection} = tcp_connect_checked(${2:\"127.0.0.1\"}, ${3:8080}, ${4:5000}, ${5:5000})",
       "if is_err(${1:connection}) { return ${6:1} }",
       "val ${7:stream} = unwrap(${1:connection})",
@@ -675,7 +686,6 @@
   "AIS production step": {
     "prefix": "aisstep",
     "body": [
-      "bring std.ais",
       "val ${1:runtime} = agent_runtime_new(${2:3})",
       "val ${3:next_runtime} = agent_record_outcome(${1:runtime}, ${4:observation}, ${5:reward}, ${6:true})"
     ],
@@ -697,7 +707,6 @@
   "Autonomy v2 step": {
     "prefix": "autonomyv2",
     "body": [
-      "bring std.ais",
       "val ${1:bounds}: list<ViabilityBound> = list()",
       "push(${1:bounds}, viability_bound_new(\"${2:metric}\", ${3:0.4}, ${4:0.8}, ${5:0.2}, ${6:0.9}, ${7:1.0}, ${8:0}));",
       "val ${9:decision} = autonomy_v2_step(",
@@ -710,7 +719,6 @@
   "ROS 2 Transform Buffer": {
     "prefix": "tfbuffer",
     "body": [
-      "bring std.ros2",
       "var ${1:buffer} = transform_buffer_new()",
       "${1:buffer} = transform_buffer_set(${1:buffer}, StampedTransform {",
       "  parent_frame: \"${2:map}\",",
@@ -728,19 +736,16 @@
   "Set operations": {
     "prefix": "setops",
     "body": [
-      "var ${1:s} = set_new()",
-      "${1:s} = set_add(${1:s}, ${2:item});",
-      "if set_contains(${1:s}, ${2:item}) {",
-      "  val ${3:items} = set_to_list(${1:s})",
+      "var ${1:seen}: Set<${2:i64}> = set_new()",
+      "${1:seen} = set_add(${1:seen}, ${3:item})",
+      "if set_contains(${1:seen}, ${3:item}) {",
+      "\t$0",
       "}"
     ],
     "description": "Create a set, add items, check membership, and convert to a list"
   },
   "Try / catch with ?": {
-    "prefix": [
-      "try",
-      "trycatch?"
-    ],
+    "prefix": ["try", "trycatch?"],
     "body": [
       "val ${1:value} = try {",
       "\tval ${2:v} = ${3:fallible()}?;",
@@ -794,10 +799,7 @@
     "description": "A def whose first parameter is T can be called as a method: `21.double()`"
   },
   "Pure control function": {
-    "prefix": [
-      "pure",
-      "effectpure"
-    ],
+    "prefix": ["pure", "effectpure"],
     "body": [
       "def ${1:control}(${2:error}: f64, ${3:rate}: f64) -> f64 effect pure {",
       "\t${0:2.0 * error - 0.5 * rate}",
@@ -816,9 +818,7 @@
   },
   "F-string": {
     "prefix": "fstr",
-    "body": [
-      "f\"${1:value} = {${2:value}}\""
-    ],
+    "body": ["f\"${1:value} = {${2:value}}\""],
     "description": "Interpolated string"
   },
   "Generator with yield": {
@@ -836,23 +836,17 @@
   },
   "Const function": {
     "prefix": "constdef",
-    "body": [
-      "const def ${1:square}(${2:x}: i64) -> i64 { ${0:x * x} }"
-    ],
+    "body": ["const def ${1:square}(${2:x}: i64) -> i64 { ${0:x * x} }"],
     "description": "Function that can be evaluated at compile time"
   },
   "Type alias": {
     "prefix": "type",
-    "body": [
-      "type ${1:Meters} = ${0:f64}"
-    ],
+    "body": ["type ${1:Meters} = ${0:f64}"],
     "description": "Type alias"
   },
   "Macro": {
     "prefix": "defmacro",
-    "body": [
-      "defmacro ${1:double}(${2:x}) => ${0:x * 2}"
-    ],
+    "body": ["defmacro ${1:double}(${2:x}) => ${0:x * 2}"],
     "description": "Syntactic macro, invoked as `double!(21)`"
   },
   "Inline module": {
@@ -917,10 +911,7 @@
     "description": "Block exempt from safety lints (keep it small)"
   },
   "When as value": {
-    "prefix": [
-      "whenval",
-      "matchval"
-    ],
+    "prefix": ["whenval", "matchval"],
     "body": [
       "val ${1:result} = when ${2:value} {",
       "\t${3:0} => ${4:\"zero\"},",
@@ -957,21 +948,20 @@
       "\t\t\tval vh = if m.height > 64.0 { m.height } else { ${3:640}.0 }",
       "\t\t\tval pool = ui_frame_pool_begin()",
       "\t\t\tval tree = ui_new()",
-      "\t\t\tval hdr = ui_heading(tree, \"hdr\", \"${1:IRIS App}\", UiTone.Accent)",
-      "\t\t\tval btn = ui_button(tree, \"btn_inc\", f\"Count: {count}\", \"act:inc\")",
-      "\t\t\tval root = ui_card(tree, \"root\", UiStyle { padding: 16.0, gap: 10.0 }, list(hdr, btn))",
-      "\t\t\tval laid = ui_layout_with_state(ui_set_root(tree, root), ui_st, vw, vh)",
+      "\t\t\tval hdr = ui_heading(&mut tree, \"hdr\", \"${1:IRIS App}\", UiTone.Accent)",
+      "\t\t\tval btn = ui_button(&mut tree, \"btn_inc\", f\"Count: {count}\", \"act:inc\")",
+      "\t\t\tval root = ui_card(&mut tree, \"root\", UiStyle { padding: 16.0, gap: 10.0 }, list(hdr, btn))",
+      "\t\t\tval laid = ui_layout_with_state(ui_set_root(tree, root), &mut ui_st, vw, vh)",
       "\t\t\tbuf = ui_paint(laid, ui_st, buf)",
       "\t\t\tval _sub = ui_native_submit(lib, buf)",
       "\t\t\tval events = ui_native_poll(lib, 16)",
       "\t\t\tval next_st = ui_process_events(laid, ui_clear_events(ui_st), events)",
-      "\t\t\tval _cur = ui_native_set_cursor(lib, ui_state_cursor(next_st))",
+      "\t\t\tval _cur = ui_native_set_cursor(lib, ui_state_cursor(&mut next_st))",
       "\t\t\tval _p = ui_frame_pool_pause()",
       "\t\t\tui_st = ui_state_detach(next_st)",
       "\t\t\tval _r = ui_frame_pool_resume(pool)",
       "\t\t\tval _d = ui_frame_pool_destroy(pool)",
-      "\t\t\tval action = ui_st.dispatched_action",
-      "\t\t\tif action == \"act:inc\" {",
+      "\t\t\tif ui_st.dispatched_action == \"act:inc\" {",
       "\t\t\t\tcount = count + 1",
       "\t\t\t}",
       "\t\t\tif ui_st.close_requested {",
@@ -994,9 +984,9 @@
       "",
       "def main() -> i64 {",
       "\tval tree = ui_new()",
-      "\tval hdr = ui_heading(tree, \"hdr\", \"${1:Dashboard}\", UiTone.Accent)",
-      "\tval btn = ui_button(tree, \"btn\", \"${2:Action}\", \"act:run\")",
-      "\tval card = ui_card(tree, \"card\", UiStyle { gap: 8.0 }, list(hdr, btn))",
+      "\tval hdr = ui_heading(&mut tree, \"hdr\", \"${1:Dashboard}\", UiTone.Accent)",
+      "\tval btn = ui_button(&mut tree, \"btn\", \"${2:Action}\", \"act:run\")",
+      "\tval card = ui_card(&mut tree, \"card\", UiStyle { gap: 8.0 }, list(hdr, btn))",
       "\tval laid = ui_layout(ui_set_root(tree, card), 640.0, 360.0)",
       "\tval svg = ui_render_svg(laid)",
       "\tassert(contains(svg, \"<svg\"))",
@@ -1010,13 +1000,13 @@
     "body": [
       "val ${1:cols} = ui_responsive_cols(${2:width}, 1, 2, 3)",
       "val ${3:card} = ui_card(",
-      "\t${4:tree},",
+      "\t&mut ${4:tree},",
       "\t\"${5:panel}\",",
       "\tUiStyle { padding: 12.0, gap: 8.0 },",
       "\tlist(",
-      "\t\tui_icon(${4:tree}, \"${5:panel}_ico\", UiIcon.${6:Spark}, 20.0, UiTone.Accent),",
-      "\t\tui_heading(${4:tree}, \"${5:panel}_hdr\", \"${7:Title}\", UiTone.Accent),",
-      "\t\tui_button(${4:tree}, \"${5:panel}_btn\", \"${8:Trigger}\", \"act:${9:run}\"),",
+      "\t\tui_icon(&mut ${4:tree}, \"${5:panel}_ico\", UiIcon.${6:Spark}, 20.0, UiTone.Accent),",
+      "\t\tui_heading(&mut ${4:tree}, \"${5:panel}_hdr\", \"${7:Title}\", UiTone.Accent),",
+      "\t\tui_button(&mut ${4:tree}, \"${5:panel}_btn\", \"${8:Trigger}\", \"act:${9:run}\"),",
       "\t),",
       ")"
     ],
@@ -1026,7 +1016,7 @@
     "prefix": "uimodal",
     "body": [
       "ui_modal(",
-      "\t${1:tree},",
+      "\t&mut ${1:tree},",
       "\t\"${2:confirm_modal}\",",
       "\t\"${3:Confirm Action}\",",
       "\t${4:is_open},",
@@ -1066,8 +1056,6 @@
   "SQLite Parameterized Query": {
     "prefix": "sql",
     "body": [
-      "bring std.sql",
-      "",
       "val ${1:db} = sql_open(\"${2::memory:}\")",
       "assert(${1:db} != 0)",
       "val _rc = sql_exec(${1:db}, \"CREATE TABLE IF NOT EXISTS ${3:items} (id INTEGER, name TEXT)\")",
@@ -1080,8 +1068,6 @@
   "JSON Encode and Query": {
     "prefix": "json",
     "body": [
-      "bring std.json",
-      "",
       "val ${1:payload} = json_obj(",
       "\tlist(\"${2:name}\", \"${3:count}\"),",
       "\tlist(json_str(\"${4:iris}\"), json_num_i64(${5:1})),",
@@ -1093,8 +1079,6 @@
   "Speculative Execution": {
     "prefix": "speculate",
     "body": [
-      "bring std.speculation",
-      "",
       "val ${1:chosen} = speculate_with_fallback(",
       "\t|| ${2:candidate_expr},",
       "\t|| ${3:fallback_expr},",
@@ -1131,8 +1115,6 @@
   "GC & Memory Inspection": {
     "prefix": "gcstats",
     "body": [
-      "bring std.async",
-      "",
       "gc_collect_sweep()",
       "val ${1:stats} = gc_get_stats()",
       "val ${2:live_bytes} = map_get(${1:stats}, \"raw_bytes_live\") ?? 0"
@@ -1183,8 +1165,6 @@
   "Bayesian Uncertainty Update": {
     "prefix": "uncertainty",
     "body": [
-      "bring std.uncertainty",
-      "",
       "var ${1:post} = nig_default()",
       "${1:post} = nig_update_batch(${1:post}, list(${2:10.0, 10.2, 9.8}))",
       "val (${3:lo}, ${4:hi}) = nig_credible_interval(${1:post})"
@@ -1226,7 +1206,7 @@
     "body": [
       "impl Clone for ${1:Type} {",
       "\tdef clone(self: &${1:Type}) -> ${1:Type} {",
-      "\t\treturn ${1:Type} { $0 }",
+      "\t\treturn ${1:Type} { ${0:id: self.id} }",
       "\t}",
       "}"
     ],
@@ -1243,30 +1223,22 @@
   },
   "Option Coalesce": {
     "prefix": "coalesce",
-    "body": [
-      "val ${1:value} = ${2:opt} ?? ${0:fallback}"
-    ],
+    "body": ["val ${1:value} = ${2:opt} ?? ${0:fallback}"],
     "description": "Unwrap an option/nullable value with a default fallback using ??"
   },
   "Raw String": {
     "prefix": "rstr",
-    "body": [
-      "r\"${0:C:\\path\\to\\file}\""
-    ],
+    "body": ["r\"${0:C:\\path\\to\\file}\""],
     "description": "Raw string literal r\"...\" with no escape interpretation"
   },
   "Static Assert": {
     "prefix": "staticassert",
-    "body": [
-      "static_assert(${1:condition})"
-    ],
+    "body": ["static_assert(${1:condition})"],
     "description": "Assert a constant expression condition at compile time"
   },
   "UI Owned RAII Host": {
     "prefix": "uiowned",
     "body": [
-      "bring std.ui",
-      "",
       "val lib = when ui_open_native_host(UiHostMode.Desktop, \"${1:IRIS App}\", ${2:1024}, ${3:640}, \"\") {",
       "\tok(l) => l,",
       "\terr(msg) => panic(msg),",
@@ -1275,5 +1247,108 @@
       "val buf_guard = OwnedDrawBuffer { buf: draw_buf_new(${4:131072}) }"
     ],
     "description": "Wrap NativeUiLib and DrawBuffer in std.ui RAII Drop guards for automatic scope-exit cleanup"
+  },
+  "Key-value store": {
+    "prefix": "kvstore",
+    "body": [
+      "var ${1:store} = when kv_open(\"${2:state.log}\") {",
+      "\tok(opened) => opened,",
+      "\terr(message) => panic(message),",
+      "}",
+      "val _ = kv_put(&mut ${1:store}, \"${3:name}\", ${4:value})",
+      "val ${5:found} = kv_lookup(${1:store}, \"${3:name}\")$0"
+    ],
+    "description": "A small store in one file that survives a crash (std.kv)"
+  },
+  "Serial port": {
+    "prefix": "serial",
+    "body": [
+      "when serial_open(\"${1:COM3}\", ${2:115200}) {",
+      "\tok(port) => {",
+      "\t\tserial_write_line(port, \"${3:PING}\")",
+      "\t\twhen serial_read_line(port) {",
+      "\t\t\tok(line) => println(line),",
+      "\t\t\terr(message) => println(\"read failed: \" + message),",
+      "\t\t}",
+      "\t\tserial_close(port)",
+      "\t},",
+      "\terr(message) => println(\"could not open the port: \" + message),",
+      "}$0"
+    ],
+    "description": "Send a line to a serial device and read its answer (std.serial)"
+  },
+  "Neural network (AdamW)": {
+    "prefix": "neuralnet",
+    "body": [
+      "val ${1:net} = net_new(list(${2:1}, ${3:32}, ${4:1}), HiddenLayer.${5|Tanh,Relu,Sigmoid|}, OutputLayer.${6|Linear,Logistic,Softmax|})",
+      "val ${7:opt} = adamw_new(${1:net}, ${8:0.01}, ${9:0.0})",
+      "val loss = net_fit(&mut ${1:net}, &mut ${7:opt}, ${10:x_train}, ${11:y_train}, ${12:200}, ${13:16})",
+      "val ${14:prediction} = net_predict(${1:net}, ${15:x_new})$0"
+    ],
+    "description": "Train a small network in batches and predict (std.nn)"
+  },
+  "Boosted trees": {
+    "prefix": "boost",
+    "body": [
+      "val ${1:model} = boost_values(${2:x_train}, ${3:y_train}, ${4:1}, ${5:100}, ${6:0.1}, TreeOptions { depth: ${7:3} })",
+      "val ${8:prediction} = trees_predict(${1:model}, ${9:x_new})[0]$0"
+    ],
+    "description": "Gradient-boosted trees: rows, targets, columns, trees, rate (std.ml)"
+  },
+  "Kalman filter": {
+    "prefix": "kalman",
+    "body": [
+      "val ${1:filter} = kalman_new(list(${2:0.0}, 0.0), list(1.0, 0.0, 0.0, 1.0))",
+      "for ${3:m} in ${4:measured} {",
+      "\tkalman_predict(&mut ${1:filter}, list(1.0, ${5:0.1}, 0.0, 1.0), list(${6:0.0001}, 0.0, 0.0, ${7:0.01}))",
+      "\tkalman_update(&mut ${1:filter}, list(1.0, 0.0), list(${8:0.25}), list(${3:m}))",
+      "}$0"
+    ],
+    "description": "Follow a position and its speed from noisy measurements (std.uncertainty)"
+  },
+  "Q-learning agent": {
+    "prefix": "dqn",
+    "body": [
+      "val ${1:agent} = dqn_new(list(${2:1}, ${3:16}, ${4:2}), ${5:0.01}, ${6:0.9}, ${7:50})",
+      "val ${8:memory} = prioritized_new(${9:500}, 0.6)",
+      "val ${10:action} = dqn_act(${1:agent}, ${11:state}, ${12:0.2})",
+      "prioritized_push(&mut ${8:memory}, Experience { state: ${11:state}.clone(), action: ${10:action}, reward: ${13:1.0}, next_state: ${11:state}.clone(), done: ${14:false} })",
+      "dqn_learn(&mut ${1:agent}, &mut ${8:memory}, ${15:16}, 0.5)$0"
+    ],
+    "description": "Learn which action to take from rewards (std.rl)"
+  },
+  "Program arguments": {
+    "prefix": "args",
+    "body": [
+      "val ${1:argv} = args()",
+      "if len(${1:argv}) < ${2:2} {",
+      "\tprintln(\"usage: ${3:program} <${4:file}>\")",
+      "\treturn 1",
+      "}",
+      "val ${4:file} = ${1:argv}[1]$0"
+    ],
+    "description": "The arguments the program was started with"
+  },
+  "C function with typed arguments": {
+    "prefix": "ccall",
+    "body": [
+      "val ${1:lib} = lib_open_any(&list(\"${2:ucrtbase.dll}\", \"${3:libm.so.6}\")).unwrap()",
+      "val ${4:value} = c_call_f64(${1:lib}, \"${5:pow}\", &list(CArg.Real(${6:2.0}), CArg.Real(${7:10.0}))).unwrap()",
+      "lib_close(${1:lib});$0"
+    ],
+    "description": "Call a C function with int, double, float and text arguments (std.ffi)"
+  },
+  "Measure times": {
+    "prefix": "meter",
+    "body": [
+      "var ${1:step} = meter_new(\"${2:step}\", \"ms\")",
+      "for _ in 0..${3:100} {",
+      "\tval ${4:started} = clock_ms()",
+      "\t${0:// the work to measure}",
+      "\tmeter_add(&mut ${1:step}, clock_ms() - ${4:started})",
+      "}",
+      "println(meter_text(&${1:step}))"
+    ],
+    "description": "Mean, spread and percentiles of a repeated step (std.telemetry)"
   }
 }

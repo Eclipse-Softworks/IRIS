@@ -1,275 +1,251 @@
 import * as vscode from 'vscode';
 import * as childProcess from 'child_process';
 import * as path from 'path';
-import { buildGlobalFlags } from './commands';
+import { randomUUID } from 'crypto';
+import { buildGlobalFlags, namedTestArgs } from './commands';
+import { functionLaunch } from './debugAdapter';
+import { discoverFunctions } from './discovery';
+import { savedIrisFile } from './targets';
 
-const TEST_FUNCTION = /^\s*(?:@[A-Za-z_]\w*(?:\([^)]*\))?\s+)*(?:pub\s+)?(?:async\s+)?def\s+(test_[A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)/gm;
-
-/** Replace comments and quoted literals with spaces while preserving offsets. */
-function codeOnly(source: string): string {
-    // split('') intentionally keeps UTF-16 code units so RegExp indices match
-    // VS Code's TextDocument.positionAt offsets even before non-BMP text.
-    const chars = source.split('');
-    let i = 0;
-    while (i < chars.length) {
-        if (chars[i] === '/' && chars[i + 1] === '/') {
-            while (i < chars.length && chars[i] !== '\n') {
-                chars[i++] = ' ';
-            }
-        } else if (chars[i] === '/' && chars[i + 1] === '*') {
-            let depth = 0;
-            while (i < chars.length) {
-                if (chars[i] === '/' && chars[i + 1] === '*') {
-                    chars[i++] = ' ';
-                    chars[i++] = ' ';
-                    depth++;
-                } else if (chars[i] === '*' && chars[i + 1] === '/') {
-                    chars[i++] = ' ';
-                    chars[i++] = ' ';
-                    depth--;
-                    if (depth === 0) { break; }
-                } else {
-                    if (chars[i] !== '\n') { chars[i] = ' '; }
-                    i++;
-                }
-            }
-        } else if (chars[i] === '"' || chars[i] === "'") {
-            const quote = chars[i];
-            chars[i++] = ' ';
-            while (i < chars.length) {
-                if (chars[i] === '\\') {
-                    chars[i++] = ' ';
-                    if (i < chars.length && chars[i] !== '\n') { chars[i] = ' '; }
-                    i++;
-                } else if (chars[i] === quote) {
-                    chars[i++] = ' ';
-                    break;
-                } else {
-                    if (chars[i] !== '\n') { chars[i] = ' '; }
-                    i++;
-                }
-            }
-        } else {
-            i++;
-        }
-    }
-    return chars.join('');
+interface TestResult {
+    code?: number;
+    error?: string;
+    cancelled?: boolean;
 }
 
-/** Native VS Code Test Explorer integration for zero-argument `test_*` functions. */
+const excluded = /\/(?:target(?:[-_][^/]*)?|node_modules|iris_packages|\.git)\//;
+const skipFolders = '**/{target,target-*,target_*,node_modules,iris_packages,.git}/**';
+
 export class IrisTestController implements vscode.Disposable {
     private readonly controller = vscode.tests.createTestController('irisTests', 'IRIS Tests');
     private readonly subscriptions: vscode.Disposable[] = [];
+    private readonly reads = new Map<string, symbol>();
+    private scan?: Promise<void>;
+    private disposed = false;
 
     constructor(
         private readonly getIrisExe: () => string,
         private readonly output: vscode.OutputChannel,
     ) {
-        this.controller.resolveHandler = async item => {
-            if (item?.uri) {
-                await this.discoverUri(item.uri);
-            } else {
-                await this.discoverWorkspace();
-            }
-        };
+        this.controller.resolveHandler = item => item?.uri ? this.discoverUri(item.uri) : this.discoverWorkspace();
         this.controller.refreshHandler = () => this.discoverWorkspace();
-
-        this.subscriptions.push(
-            this.controller,
-            this.controller.createRunProfile(
-                'Run',
-                vscode.TestRunProfileKind.Run,
-                (request, token) => this.run(request, token),
-                true,
-            ),
-            this.controller.createRunProfile(
-                'Debug',
-                vscode.TestRunProfileKind.Debug,
-                (request, token) => this.debug(request, token),
-                true,
-            ),
-        );
 
         const watcher = vscode.workspace.createFileSystemWatcher('**/*.iris');
         this.subscriptions.push(
+            this.controller,
+            this.controller.createRunProfile('Run', vscode.TestRunProfileKind.Run,
+                (request, token) => this.execute(request, token, 'run'), true),
+            this.controller.createRunProfile('Debug', vscode.TestRunProfileKind.Debug,
+                (request, token) => this.execute(request, token, 'debug'), true),
             watcher,
             watcher.onDidCreate(uri => this.discoverUri(uri)),
             watcher.onDidChange(uri => this.discoverUri(uri)),
-            watcher.onDidDelete(uri => this.controller.items.delete(this.fileId(uri))),
-            vscode.workspace.onDidSaveTextDocument(document => {
-                if (document.languageId === 'iris') {
-                    void this.discoverDocument(document);
-                }
+            watcher.onDidDelete(uri => {
+                this.reads.delete(uri.toString());
+                this.controller.items.delete(this.fileId(uri));
+            }),
+            vscode.workspace.onDidSaveTextDocument(doc => {
+                if (doc.languageId === 'iris') { this.update(doc.uri, doc.getText()); }
             }),
         );
-
-        void this.discoverWorkspace();
+        // VS Code resolves the whole tree on demand. Opening a single IRIS
+        // editor must not load the rest of the workspace into the LSP.
     }
 
     dispose(): void {
-        for (const subscription of this.subscriptions) {
-            subscription.dispose();
+        this.disposed = true;
+        this.reads.clear();
+        for (const sub of this.subscriptions) { sub.dispose(); }
+    }
+
+    private fileId(uri: vscode.Uri): string { return 'file:' + uri.toString(); }
+
+    private discoverWorkspace(): Promise<void> {
+        return this.scan ??= this.scanFiles().finally(() => { this.scan = undefined; });
+    }
+
+    private async scanFiles(): Promise<void> {
+        const uris = await vscode.workspace.findFiles('**/*.iris', skipFolders);
+        if (this.disposed) { return; }
+        const live = new Set(uris.map(uri => this.fileId(uri)));
+        this.controller.items.forEach(item => {
+            if (!live.has(item.id)) { this.controller.items.delete(item.id); }
+        });
+        // Bound IO and memory on large workspaces. No document-open events.
+        for (let i = 0; i < uris.length && !this.disposed; i += 8) {
+            await Promise.all(uris.slice(i, i + 8).map(uri => this.discoverUri(uri)));
         }
-    }
-
-    private fileId(uri: vscode.Uri): string {
-        return `file:${uri.toString()}`;
-    }
-
-    private testId(uri: vscode.Uri, name: string): string {
-        return `${this.fileId(uri)}::${name}`;
-    }
-
-    private async discoverWorkspace(): Promise<void> {
-        const uris = await vscode.workspace.findFiles('**/*.iris', '**/{target,node_modules,iris_packages}/**');
-        await Promise.all(uris.map(uri => this.discoverUri(uri)));
     }
 
     private async discoverUri(uri: vscode.Uri): Promise<void> {
+        if (this.disposed || excluded.test(uri.path)) { return; }
+        const key = uri.toString();
+        const read = Symbol();
+        this.reads.set(key, read);
         try {
-            const document = await vscode.workspace.openTextDocument(uri);
-            await this.discoverDocument(document);
+            const bytes = await vscode.workspace.fs.readFile(uri);
+            if (this.reads.get(key) === read) { this.update(uri, Buffer.from(bytes).toString('utf8')); }
         } catch (error) {
-            this.output.appendLine(`IRIS test discovery failed for ${uri.fsPath}: ${String(error)}`);
+            if (this.reads.get(key) === read) {
+                this.output.appendLine('IRIS test discovery failed for ' + uri.fsPath + ' — ' + String(error));
+            }
+        } finally {
+            if (this.reads.get(key) === read) { this.reads.delete(key); }
         }
     }
 
-    private async discoverDocument(document: vscode.TextDocument): Promise<void> {
-        const uri = document.uri;
-        const fileId = this.fileId(uri);
-        const found: Array<{ name: string; range: vscode.Range }> = [];
-        TEST_FUNCTION.lastIndex = 0;
-        const source = document.getText();
-        const searchable = codeOnly(source);
-        let match: RegExpExecArray | null;
-        while ((match = TEST_FUNCTION.exec(searchable)) !== null) {
-            const start = document.positionAt(match.index);
-            const end = document.positionAt(match.index + match[0].length);
-            found.push({ name: match[1], range: new vscode.Range(start, end) });
-        }
-
-        if (found.length === 0) {
-            this.controller.items.delete(fileId);
+    private update(uri: vscode.Uri, source: string): void {
+        this.reads.delete(uri.toString());
+        if (this.disposed || excluded.test(uri.path)) { return; }
+        const id = this.fileId(uri);
+        const functions = source.includes('test_') ? discoverFunctions(source).filter(fn => fn.isTest) : [];
+        if (!functions.length) {
+            this.controller.items.delete(id);
             return;
         }
-
-        let fileItem = this.controller.items.get(fileId);
-        if (!fileItem) {
-            fileItem = this.controller.createTestItem(fileId, path.basename(uri.fsPath), uri);
-            fileItem.canResolveChildren = false;
-            this.controller.items.add(fileItem);
+        let file = this.controller.items.get(id);
+        if (!file) {
+            file = this.controller.createTestItem(id, path.basename(uri.fsPath), uri);
+            file.description = vscode.workspace.asRelativePath(uri);
+            this.controller.items.add(file);
         }
-
-        const liveIds = new Set<string>();
-        for (const test of found) {
-            const id = this.testId(uri, test.name);
-            liveIds.add(id);
-            let item = fileItem.children.get(id);
-            if (!item) {
-                item = this.controller.createTestItem(id, test.name, uri);
-                fileItem.children.add(item);
+        const live = new Set<string>();
+        for (const fn of functions) {
+            const key = id + '::' + fn.name;
+            live.add(key);
+            let child = file.children.get(key);
+            if (!child) {
+                child = this.controller.createTestItem(key, fn.name, uri);
+                file.children.add(child);
             }
-            item.range = test.range;
+            child.range = new vscode.Range(fn.line, fn.column, fn.line, fn.column + fn.name.length);
         }
-        for (const [id] of fileItem.children) {
-            if (!liveIds.has(id)) {
-                fileItem.children.delete(id);
-            }
+        for (const [key] of file.children) {
+            if (!live.has(key)) { file.children.delete(key); }
         }
     }
 
     private selectedTests(request: vscode.TestRunRequest): vscode.TestItem[] {
-        const excluded = new Set(request.exclude?.map(item => item.id) ?? []);
-        const selected: vscode.TestItem[] = [];
+        const skip = new Set(request.exclude?.map(item => item.id));
+        const selected = new Set<vscode.TestItem>();
         const visit = (item: vscode.TestItem): void => {
-            if (excluded.has(item.id)) {
-                return;
-            }
-            if (item.id.includes('::')) {
-                selected.push(item);
-            } else {
-                item.children.forEach(visit);
-            }
+            if (skip.has(item.id) || (item.parent && skip.has(item.parent.id))) { return; }
+            if (item.parent) { selected.add(item); }
+            else { item.children.forEach(visit); }
         };
-        if (request.include?.length) {
-            request.include.forEach(visit);
-        } else {
-            this.controller.items.forEach(visit);
-        }
-        return selected;
+        (request.include ?? this.controller.items).forEach(visit);
+        return [...selected];
     }
 
-    private async run(request: vscode.TestRunRequest, token: vscode.CancellationToken): Promise<void> {
+    private async execute(request: vscode.TestRunRequest, token: vscode.CancellationToken, mode: 'run' | 'debug'): Promise<void> {
+        if (!request.include) { await this.discoverWorkspace(); }
         const run = this.controller.createTestRun(request);
-        for (const item of this.selectedTests(request)) {
-            if (token.isCancellationRequested || !item.uri) {
-                run.skipped(item);
-                continue;
+        try {
+            for (const item of this.selectedTests(request)) {
+                if (token.isCancellationRequested || !item.uri) {
+                    run.skipped(item);
+                    continue;
+                }
+                const started = Date.now();
+                run.started(item);
+                try {
+                    const uri = await savedIrisFile(item.uri);
+                    if (!uri || token.isCancellationRequested) { run.skipped(item); continue; }
+                    const write = (text: string) => run.appendOutput(text.replace(/\r?\n/g, '\r\n'), undefined, item);
+                    const result = mode === 'debug'
+                        ? await debugTest(uri, item.label, token, run, write)
+                        : await this.runTest(uri, item.label, token, write);
+                    const elapsed = Date.now() - started;
+                    if (token.isCancellationRequested || result.cancelled) { run.skipped(item); }
+                    else if (result.code === 0) { run.passed(item, elapsed); }
+                    else {
+                        const message = new vscode.TestMessage(result.error || 'IRIS exited with code ' + result.code);
+                        if (item.range) { message.location = new vscode.Location(uri, item.range); }
+                        if (result.code === undefined) { run.errored(item, message, elapsed); }
+                        else { run.failed(item, message, elapsed); }
+                    }
+                } catch (error) {
+                    run.errored(item, new vscode.TestMessage(String(error)));
+                }
             }
-            run.started(item);
-            const started = Date.now();
-            const flags = buildGlobalFlags(vscode.workspace.getConfiguration('iris'));
-            const result = await this.runProcess(
-                [...flags, 'test', item.uri.fsPath, '--filter', item.label, '--no-color'],
-                path.dirname(item.uri.fsPath),
-                token,
-            );
-            run.appendOutput(result.output.replace(/\r?\n/g, '\r\n'), undefined, item);
-            if (result.cancelled) {
-                run.skipped(item);
-            } else if (result.code === 0) {
-                run.passed(item, Date.now() - started);
-            } else {
-                run.failed(item, new vscode.TestMessage(result.output || `iris test exited ${result.code}`), Date.now() - started);
-            }
+        } finally {
+            run.end();
         }
-        run.end();
     }
 
-    private async debug(request: vscode.TestRunRequest, token: vscode.CancellationToken): Promise<void> {
-        const run = this.controller.createTestRun(request);
-        for (const item of this.selectedTests(request)) {
-            if (token.isCancellationRequested || !item.uri) {
-                run.skipped(item);
-                continue;
-            }
-            run.started(item);
-            const started = await vscode.debug.startDebugging(vscode.workspace.getWorkspaceFolder(item.uri), {
-                type: 'iris',
-                request: 'launch',
-                name: `Debug ${item.label}`,
-                program: item.uri.fsPath,
-                entryFunction: item.label,
-                stopOnEntry: true,
-            });
-            if (started) {
-                run.passed(item);
-            } else {
-                run.errored(item, new vscode.TestMessage('The IRIS debug adapter did not start.'));
-            }
-        }
-        run.end();
-    }
-
-    private runProcess(
-        args: string[],
-        cwd: string,
-        token: vscode.CancellationToken,
-    ): Promise<{ code: number | null; output: string; cancelled: boolean }> {
+    private async runTest(uri: vscode.Uri, name: string, token: vscode.CancellationToken, write: (text: string) => void): Promise<TestResult> {
+        const flags = buildGlobalFlags(vscode.workspace.getConfiguration('iris', uri));
+        const exe = this.getIrisExe();
+        const args = await namedTestArgs(exe, uri.fsPath, name);
+        if (token.isCancellationRequested) { return { cancelled: true }; }
         return new Promise(resolve => {
-            const proc = childProcess.spawn(this.getIrisExe(), args, { cwd, shell: false, windowsHide: true });
+            const proc = childProcess.spawn(exe, [...flags, ...args, '--no-color'],
+                { cwd: path.dirname(uri.fsPath), shell: false, windowsHide: true });
             let output = '';
-            proc.stdout.on('data', data => { output += data.toString(); });
-            proc.stderr.on('data', data => { output += data.toString(); });
-            const cancellation = token.onCancellationRequested(() => proc.kill());
-            proc.on('error', error => {
-                cancellation.dispose();
-                resolve({ code: -1, output: `${output}${error.message}\n`, cancelled: token.isCancellationRequested });
-            });
+            for (const stream of [proc.stdout, proc.stderr]) {
+                stream.setEncoding('utf8').on('data', (text: string) => { output += text; write(text); });
+            }
+            const cancel = token.onCancellationRequested(() => proc.kill());
+            proc.on('error', error => resolve({ error: error.message }));
             proc.on('close', code => {
-                cancellation.dispose();
-                resolve({ code, output, cancelled: token.isCancellationRequested });
+                cancel.dispose();
+                // The CLI filter is a substring. A run of test_ab alone cannot
+                // establish the result of a renamed or deleted test_a.
+                const exact = output.split(/\r?\n/).find(line => line.trimStart().startsWith('test ' + name + ' ... '));
+                if (!exact) { resolve({ error: output || 'No result for ' + name }); }
+                else if (exact.includes(' ... PASS ')) { resolve({ code: 0 }); }
+                else { resolve({ code: code || 1, error: output }); }
             });
         });
+    }
+}
+
+/** Keep one debug run open until its own adapter reports termination. */
+export async function debugTest(uri: vscode.Uri, name: string, token: vscode.CancellationToken,
+    run: vscode.TestRun, write: (text: string) => void): Promise<TestResult> {
+    const id = randomUUID();
+    let session: vscode.DebugSession | undefined;
+    let code: number | undefined;
+    let stderr = '';
+    let finish!: (result: TestResult) => void;
+    const completed = new Promise<TestResult>(resolve => { finish = resolve; });
+    const tracker = vscode.debug.registerDebugAdapterTrackerFactory('iris', {
+        createDebugAdapterTracker(candidate) {
+            if (candidate.configuration.irisTestId !== id) { return; }
+            session = candidate;
+            return {
+                onDidSendMessage(message) {
+                    if (message.type !== 'event') { return; }
+                    if (message.event === 'exited') { code = message.body?.exitCode; }
+                    if (message.event === 'output' && typeof message.body?.output === 'string') {
+                        write(message.body.output);
+                        if (message.body.category === 'stderr') { stderr += message.body.output; }
+                    }
+                },
+                onError(error) { finish({ error: error.message }); },
+            };
+        },
+    });
+    const terminated = vscode.debug.onDidTerminateDebugSession(ended => {
+        if (ended.configuration.irisTestId !== id) { return; }
+        if (code === undefined && !stderr) {
+            write('Session ended without an exit status. Continue to completion with an updated IRIS compiler.\n');
+            finish({ cancelled: true });
+        } else { finish({ code, error: stderr }); }
+    });
+    const cancel = token.onCancellationRequested(() => {
+        if (session) { void vscode.debug.stopDebugging(session); }
+        finish({ cancelled: true });
+    });
+    try {
+        const config = { ...functionLaunch(uri, name), irisTestId: id };
+        const started = await vscode.debug.startDebugging(vscode.workspace.getWorkspaceFolder(uri), config, { testRun: run });
+        if (!started) { return { error: 'IRIS could not start the test debugger.' }; }
+        if (token.isCancellationRequested && session) { await vscode.debug.stopDebugging(session); }
+        return await completed;
+    } finally {
+        cancel.dispose();
+        terminated.dispose();
+        tracker.dispose();
     }
 }

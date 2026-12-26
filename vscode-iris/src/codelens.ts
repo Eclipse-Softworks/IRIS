@@ -1,51 +1,29 @@
 import * as vscode from 'vscode';
+import { discoverFunctions } from './discovery';
 
 export class IrisCodeLensProvider implements vscode.CodeLensProvider {
-    // Find all zero-argument function definitions: `[attr] [pub] [async|const] def name()`
-    private readonly zeroArgFn = /^\s*(?:@[A-Za-z_]\w*(?:\([^)]*\))?\s+)*(?:pub\s+)?(?:async\s+|const\s+)?def\s+(\w+)\s*\(\s*\)/gm;
+    private readonly changed = new vscode.EventEmitter<void>();
+    readonly onDidChangeCodeLenses = this.changed.event;
+
+    refresh(): void { this.changed.fire(); }
+    dispose(): void { this.changed.dispose(); }
 
     provideCodeLenses(document: vscode.TextDocument): vscode.CodeLens[] {
+        const config = vscode.workspace.getConfiguration('iris', document.uri);
+        if (!config.get('codeLens.enabled', true)) { return []; }
         const lenses: vscode.CodeLens[] = [];
-        const text = document.getText();
-        let match: RegExpExecArray | null;
-        this.zeroArgFn.lastIndex = 0;
-
-        while ((match = this.zeroArgFn.exec(text)) !== null) {
-            const fnName = match[1];
-            if (fnName.startsWith('__')) { continue; } // skip internal fns
-            const pos = document.positionAt(match.index);
-            const range = new vscode.Range(pos, pos);
-            const uri = document.uri.toString();
-
-            if (fnName.startsWith('test_')) {
-                lenses.push(
-                    new vscode.CodeLens(range, {
-                        title: '▷ Run Test',
-                        command: 'iris.runTest',
-                        arguments: [uri, fnName],
-                        tooltip: `Run Test ${fnName}()`,
-                    }),
-                    new vscode.CodeLens(range, {
-                        title: '⬡ Debug Test',
-                        command: 'iris.debugTest',
-                        arguments: [uri, fnName],
-                        tooltip: `Debug Test ${fnName}()`,
-                    }),
-                );
-            } else {
-                lenses.push(
-                    new vscode.CodeLens(range, {
-                        title: '▷ Run File',
-                        command: 'iris.runFile',
-                        tooltip: `Run the file containing ${fnName}()`,
-                    }),
-                    new vscode.CodeLens(range, {
-                        title: '⬡ Debug File',
-                        command: 'iris.debugFile',
-                        arguments: [document.uri],
-                        tooltip: `Debug the file containing ${fnName}()`,
-                    }),
-                );
+        for (const fn of discoverFunctions(document.getText())) {
+            const range = new vscode.Range(fn.line, fn.column, fn.line, fn.column + fn.name.length);
+            const add = (title: string, command: string, tooltip: string) =>
+                lenses.push(new vscode.CodeLens(range, { title, command, arguments: [document.uri, fn.name], tooltip }));
+            if (fn.isTest) {
+                add('$(beaker) Run Test', 'iris.runTest', `Run ${fn.name}()`);
+                add('$(debug-alt) Debug Test', 'iris.debugTest', `Stop at entry to ${fn.name}()`);
+            } else if (fn.name === 'main') {
+                add('$(play) Run File', 'iris.runFile', 'Run this IRIS program');
+                add('$(debug-alt) Debug File', 'iris.debugFile', 'Debug this IRIS program');
+            } else if (config.get('codeLens.functions', true)) {
+                add('$(debug-alt) Debug Function', 'iris.debugFunction', `Trace ${fn.name}() from its first line`);
             }
         }
         return lenses;
