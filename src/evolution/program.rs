@@ -25,8 +25,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::state_text;
 use crate::codegen::hot_swap::{HotSwapEngine, ProgramLease, ProgramSwapReceipt};
-use crate::codegen::llvm_orc::{RecordField, StateValue};
+use crate::codegen::llvm_orc::{state_carried, RecordField, StateValue};
 use crate::interp::{InterpOptions, IrValue};
 use crate::ir::module::{IrModule, STATE_INIT_FN};
 use crate::ir::types::{DType, IrType};
@@ -121,7 +122,8 @@ pub struct StateHandoff {
     /// New in the candidate: initial value.
     pub initialised: Vec<String>,
     /// Declared by both with the same type, but of a type handoff does not
-    /// carry (a map, an option, ...): initial value.
+    /// carry (a function, a channel, a record with a `drop`, ...): initial
+    /// value.
     pub reinitialised: Vec<String>,
     /// Declared only by the replaced generation.
     pub dropped: Vec<String>,
@@ -374,18 +376,31 @@ impl ProgramCoordinator {
     pub fn snapshot_state(&self) -> Result<(u64, serde_json::Map<String, Value>), EvolutionError> {
         let _calls = self.calls.write().unwrap_or_else(|p| p.into_inner());
         let lease = self.lease()?;
+        let module = self.module_of(lease.generation());
+        let carried = |name: &str, ty: &IrType| match &module {
+            Some(module) => state_carried(module, name, ty),
+            None => crate::codegen::llvm_orc::state_type_carried(ty),
+        };
         let vars: Vec<(String, IrType)> = lease
             .state_vars()
             .iter()
-            .filter(|(_, ty)| crate::codegen::llvm_orc::state_type_carried(ty))
+            .filter(|(name, ty)| carried(name, ty))
             .cloned()
             .collect();
         let names: Vec<String> = vars.iter().map(|(name, _)| name.clone()).collect();
         let mut state = serde_json::Map::new();
         for (name, value) in lease.read_state_of(&names)? {
-            if let Some((_, ty)) = vars.iter().find(|(var, _)| *var == name) {
-                state.insert(name, state_to_json(ty, &value));
-            }
+            let Some((_, ty)) = vars.iter().find(|(var, _)| *var == name) else {
+                continue;
+            };
+            let shown = match (&value, &module) {
+                (StateValue::Text(text), Some(module)) => state_text::to_json(module, ty, text)
+                    .map_err(|error| {
+                        EvolutionError::Runtime(format!("state variable '{name}': {error}"))
+                    })?,
+                _ => state_to_json(ty, &value),
+            };
+            state.insert(name, shown);
         }
         Ok((lease.generation(), state))
     }
@@ -1004,6 +1019,18 @@ fn plan_handoff(
     candidate: &IrModule,
 ) -> Result<StateHandoff, EvolutionError> {
     let mut handoff = StateHandoff::default();
+    // A choice may keep its name and change what it holds.
+    let same = |name: &str, ty: &IrType, old_ty: &IrType| {
+        *old_ty == *ty
+            && active.is_some_and(|active| {
+                state_text::shape(active, old_ty) == state_text::shape(candidate, ty)
+            })
+            && candidate.state_slot(name).is_some()
+    };
+    let carried = |name: &str, ty: &IrType| {
+        state_carried(candidate, name, ty)
+            && active.is_some_and(|active| state_carried(active, name, ty))
+    };
     let old: BTreeMap<&str, &IrType> = active
         .map(|module| {
             module
@@ -1020,17 +1047,21 @@ fn plan_handoff(
         .collect();
     for (name, ty) in candidate.state_vars() {
         match old.get(name.as_str()) {
-            Some(old_ty) if *old_ty == ty && crate::codegen::llvm_orc::state_type_carried(ty) => {
+            Some(old_ty) if same(name, ty, old_ty) && carried(name, ty) => {
                 handoff.carried.push(name.clone())
             }
-            Some(old_ty) if *old_ty == ty => handoff.reinitialised.push(name.clone()),
+            Some(old_ty) if same(name, ty, old_ty) => handoff.reinitialised.push(name.clone()),
             Some(old_ty) => {
+                let how = match *old_ty == ty {
+                    true => format!("keeps its type {ty}, but what that is made of changes"),
+                    false => format!("changes type from {old_ty} to {ty}"),
+                };
                 return Err(gate(
                     EvolutionGate::ResourceAndAbi,
                     format!(
-                        "state '{name}' changes type from {old_ty} to {ty}; give the new variable a new name so it starts fresh"
+                        "state '{name}' {how}; give the new variable a new name so it starts fresh"
                     ),
-                ))
+                ));
             }
             None => handoff.initialised.push(name.clone()),
         }
@@ -1065,6 +1096,27 @@ fn run_probe(module: &IrModule, name: &str, options: InterpOptions) -> Result<i6
     }
 }
 
+/// Has the program read its state variable `name` from `text`.
+fn read_text_state(
+    module: &IrModule,
+    name: &str,
+    text: String,
+    options: InterpOptions,
+) -> Result<(), EvolutionError> {
+    let reader = format!("{}{name}", crate::compiler::state_codec::READER);
+    let function = module
+        .function_by_name(&reader)
+        .ok_or_else(|| EvolutionError::Runtime(format!("function '{reader}' is missing")))?;
+    let said = crate::interp::eval_untrusted(module, function, &[IrValue::Str(text)], options)
+        .map_err(|error| interp_error("setting scenario state", error))?;
+    match said.as_slice() {
+        [IrValue::Str(wrong)] if wrong.is_empty() => Ok(()),
+        other => Err(EvolutionError::Runtime(format!(
+            "setting scenario state '{name}': {other:?}"
+        ))),
+    }
+}
+
 /// Every scenario's step results, each scenario from its own starting state.
 fn run_scenarios(
     module: &IrModule,
@@ -1083,12 +1135,19 @@ fn run_scenarios(
                     scenario.name
                 ))
             })?;
-            let value = state_from_json(ty, value).map_err(|error| {
+            let wrong = |error: String| {
                 EvolutionError::InvalidPolicy(format!(
                     "scenario '{}' state '{name}': {error}",
                     scenario.name
                 ))
-            })?;
+            };
+            let by_host = crate::codegen::llvm_orc::state_type_carried(ty);
+            if !by_host && state_carried(module, name, ty) {
+                let text = state_text::from_json(module, ty, value).map_err(wrong)?;
+                read_text_state(module, name, text, options)?;
+                continue;
+            }
+            let value = state_from_json(ty, value).map_err(wrong)?;
             crate::interp::set_program_state(module, name, ir_from_state(&value), options)
                 .map_err(|error| interp_error("setting scenario state", error))?;
         }
@@ -1287,7 +1346,9 @@ pub fn state_from_json(ty: &IrType, value: &Value) -> Result<StateValue, String>
     let wrong = || format!("expected {ty}, found {value}");
     Ok(match ty {
         IrType::Scalar(DType::I64) => StateValue::I64(value.as_i64().ok_or_else(wrong)?),
-        IrType::Scalar(DType::F64) => StateValue::F64(value.as_f64().ok_or_else(wrong)?),
+        IrType::Scalar(DType::F64) => {
+            StateValue::F64(state_text::float_of(value).ok_or_else(wrong)?)
+        }
         IrType::Scalar(DType::Bool) => StateValue::Bool(value.as_bool().ok_or_else(wrong)?),
         IrType::Str => StateValue::Str(value.as_str().ok_or_else(wrong)?.to_owned()),
         IrType::List(elem) => StateValue::List(
@@ -1313,7 +1374,9 @@ pub fn state_from_json(ty: &IrType, value: &Value) -> Result<StateValue, String>
                             .get(field)
                             .ok_or_else(|| format!("field '{field}' of {name} is missing"))?;
                         match field_ty {
-                            IrType::Scalar(DType::F64) => item.as_f64().map(RecordField::F64),
+                            IrType::Scalar(DType::F64) => {
+                                state_text::float_of(item).map(RecordField::F64)
+                            }
                             IrType::Scalar(DType::I64) => item.as_i64().map(RecordField::I64),
                             IrType::Scalar(DType::Bool) => item.as_bool().map(RecordField::Bool),
                             _ => None,
@@ -1339,7 +1402,7 @@ pub fn state_to_json(ty: &IrType, value: &StateValue) -> Value {
 fn json_of_state(ty: Option<&IrType>, value: &StateValue) -> Value {
     match value {
         StateValue::I64(v) => Value::from(*v),
-        StateValue::F64(v) => Value::from(*v),
+        StateValue::F64(v) => state_text::json_float(*v),
         StateValue::Bool(v) => Value::from(*v),
         StateValue::Str(v) => Value::from(v.clone()),
         StateValue::List(items) => {
@@ -1349,6 +1412,8 @@ fn json_of_state(ty: Option<&IrType>, value: &StateValue) -> Value {
             };
             Value::Array(items.iter().map(|item| json_of_state(elem, item)).collect())
         }
+        // Only the module says what the words mean.
+        StateValue::Text(text) => Value::from(text.clone()),
         StateValue::Record(fields) => {
             let names: Vec<String> = match ty {
                 Some(IrType::Struct { fields, .. }) => {
@@ -1362,7 +1427,7 @@ fn json_of_state(ty: Option<&IrType>, value: &StateValue) -> Value {
                     .zip(fields)
                     .map(|(name, field)| {
                         let value = match field {
-                            RecordField::F64(v) => Value::from(*v),
+                            RecordField::F64(v) => state_text::json_float(*v),
                             RecordField::I64(v) => Value::from(*v),
                             RecordField::Bool(v) => Value::from(*v),
                         };
@@ -1384,6 +1449,7 @@ fn ir_from_state(value: &StateValue) -> IrValue {
         StateValue::List(items) => IrValue::List(Arc::new(std::sync::Mutex::new(
             items.iter().map(ir_from_state).collect(),
         ))),
+        StateValue::Text(text) => IrValue::Str(text.clone()),
         StateValue::Record(fields) => IrValue::Struct(
             fields
                 .iter()

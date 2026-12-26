@@ -498,6 +498,7 @@ impl Program<'_> {
         AstModule {
             source_lines: None,
             is_trial: false,
+            carries_state: false,
             private_items: ast.private_items.clone(),
             name_uses: crate::compiler::which_file::NameUses::default(),
             module_brings: ast.module_brings.clone(),

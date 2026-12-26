@@ -311,16 +311,18 @@ fn a_state_type_handoff_does_not_carry_is_reinitialised() {
     if !is_orc_jit_available() {
         return;
     }
-    let with_map = |body: &str| program(&format!("var seen: map<str, i64> = map()\n{body}"));
+    // A closure: what it holds cannot be written down.
+    let with_closure =
+        |body: &str| program(&format!("var seen: |i64| -> i64 = |x: i64| x + 1\n{body}"));
     let coordinator = ProgramCoordinator::new(ProgramPolicy::default(), manifest()).unwrap();
     coordinator
-        .install_baseline(compile_candidate(&with_map(BASELINE), "map_baseline").unwrap())
+        .install_baseline(compile_candidate(&with_closure(BASELINE), "closure_baseline").unwrap())
         .unwrap();
-    let source = with_map(CANDIDATE);
+    let source = with_closure(CANDIDATE);
     let receipt = coordinator
         .evaluate_and_promote(
             &source,
-            compile_candidate(&source, "map_candidate").unwrap(),
+            compile_candidate(&source, "closure_candidate").unwrap(),
             &scenarios(),
             &TrustedConstitution::pinned(b"|result| <= 1000".to_vec()),
             bounded,

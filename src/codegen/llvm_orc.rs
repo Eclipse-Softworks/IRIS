@@ -660,6 +660,9 @@ pub enum StateValue {
     List(Vec<StateValue>),
     /// A record of `f64`, `i64` and `bool` fields, in declaration order.
     Record(Vec<RecordField>),
+    /// A value of another type, in the text form that the program's own
+    /// functions write and read (`compiler::state_codec`).
+    Text(String),
 }
 
 /// Runtime functions for reading and building state values. They are the
@@ -691,7 +694,19 @@ mod state_ffi {
     }
 }
 
-/// Whether state handoff can carry a variable of type `ty`.
+/// Whether state handoff can carry the variable `name`, a `ty`, of `module`:
+/// the host copies it, or the program has functions that do.
+pub fn state_carried(module: &IrModule, name: &str, ty: &IrType) -> bool {
+    use crate::compiler::state_codec::{READER, WRITER};
+    let has = |prefix: &str| {
+        module
+            .function_by_name(&format!("{prefix}{name}"))
+            .is_some()
+    };
+    state_type_carried(ty) || has(WRITER) && has(READER)
+}
+
+/// Whether the host copies a state variable of type `ty` itself.
 pub fn state_type_carried(ty: &IrType) -> bool {
     match ty {
         IrType::Scalar(DType::I64 | DType::F64 | DType::Bool) | IrType::Str => true,
@@ -713,8 +728,8 @@ fn unsupported_state(name: &str, ty: &IrType) -> CodegenError {
     CodegenError::Unsupported {
         backend: "jit".into(),
         detail: format!(
-            "state variable '{name}' has type {ty}; state handoff carries i64, f64, bool, str, \
-             lists of those, and records of f64/i64/bool fields"
+            "state variable '{name}' has type {ty}, which state handoff does not carry: it holds \
+             a function, a `dyn` value, a channel, a task, a tensor or a record with a `drop`"
         ),
     }
 }
@@ -1655,6 +1670,14 @@ impl OrcJitModule {
             .iter()
             .filter(|(name, _)| names.contains(name))
             .map(|(name, ty)| {
+                if !state_type_carried(ty) {
+                    let writer = format!("{}{name}", crate::compiler::state_codec::WRITER);
+                    if !self.signatures.contains_key(&writer) {
+                        return Err(unsupported_state(name, ty));
+                    }
+                    let text = self.call_str_1(&writer, "")?;
+                    return Ok((name.clone(), StateValue::Text(text)));
+                }
                 let at = self.state_address(name)?;
                 // SAFETY: `at` is this generation's global for `name`, of `ty`.
                 let value = unsafe { read_state_value(at, ty, name)? };
@@ -1674,6 +1697,20 @@ impl OrcJitModule {
                 backend: "jit".into(),
                 detail: format!("the program has no state variable '{name}'"),
             })?;
+        if let StateValue::Text(text) = value {
+            let reader = format!("{}{name}", crate::compiler::state_codec::READER);
+            if !self.signatures.contains_key(&reader) {
+                return Err(unsupported_state(name, ty));
+            }
+            let wrong = self.call_str_1(&reader, text)?;
+            return match wrong.as_str() {
+                "" => Ok(()),
+                _ => Err(CodegenError::Unsupported {
+                    backend: "jit".into(),
+                    detail: format!("state variable '{name}': {wrong}"),
+                }),
+            };
+        }
         let at = self.state_address(name)?;
         // SAFETY: as in `read_state`.
         unsafe { write_state_value(at, ty, name, value) }

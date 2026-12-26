@@ -132,6 +132,7 @@ pub fn compile_with_recovery(
                 crate::parser::ast::AstModule {
                     source_lines: None,
                     is_trial: false,
+                    carries_state: false,
                     private_items: std::collections::HashSet::new(),
                     name_uses: crate::compiler::which_file::NameUses::default(),
                     module_brings: std::collections::HashMap::new(),
@@ -506,6 +507,9 @@ fn run_stages(
     // clauses on effectful functions AND that each clause covers what the body
     // actually does — and makes a violation fail the build.
     check_effects(ast_module, strict_effects, warnings)?;
+    if ast_module.carries_state {
+        crate::compiler::state_codec::add(ast_module);
+    }
     codegen::build::report_step("checked the program", started);
 
     let started = std::time::Instant::now();
@@ -790,6 +794,7 @@ pub fn compile_to_module(source: &str, module_name: &str) -> Result<IrModule, Er
 pub fn compile_to_module_strict(source: &str, module_name: &str) -> Result<IrModule, Error> {
     let mut ast_module =
         compiler::FileCompiler::new().compile_source_stdlib_only_to_ast(source, module_name)?;
+    ast_module.carries_state = true;
     compile_ast_to_module_with_effect_mode(&mut ast_module, module_name, None, true)
 }
 
@@ -1266,6 +1271,25 @@ fn take_pending_source() -> Option<std::sync::Arc<crate::ir::module::SourceLines
     PENDING_SOURCE.with(|p| p.borrow_mut().take())
 }
 
+/// Adds a text that the compiler wrote itself to the files of the compile in
+/// progress, and gives the offset of its first byte. A failure in it is
+/// reported as one in the standard library is.
+pub(crate) fn note_generated_source(name: &str, text: &str) -> u32 {
+    use crate::ir::module::{SourceFileLines, SourceLines};
+    PENDING_SOURCE.with(|p| {
+        let mut pending = p.borrow_mut();
+        let mut files = match pending.as_ref() {
+            Some(lines) => lines.files.clone(),
+            None => Vec::new(),
+        };
+        let after = files.iter().map(|f| f.base + f.len + 1).max();
+        let base = after.unwrap_or(1 << 28);
+        files.push(SourceFileLines::new(name, base, text, false));
+        *pending = Some(std::sync::Arc::new(SourceLines::from_files(files)));
+        base
+    })
+}
+
 /// True if `byte` falls inside an un-reported (`<stdlib>`) source file of the
 /// compile currently in progress.
 pub(crate) fn is_pending_source_stdlib(byte: u32) -> bool {
@@ -1293,6 +1317,7 @@ pub fn compile_file_to_module(path: &std::path::Path) -> Result<IrModule, Error>
 /// evolution so imported AIS/ML code is checked under the same policy.
 pub fn compile_file_to_module_strict(path: &std::path::Path) -> Result<IrModule, Error> {
     let mut main_ast = compiler::FileCompiler::new().compile_file_to_ast(path, &[])?;
+    main_ast.carries_state = true;
     let module_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
     compile_ast_to_module_with_effect_mode(&mut main_ast, module_name, None, true)
 }

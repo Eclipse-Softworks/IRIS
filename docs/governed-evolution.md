@@ -141,8 +141,14 @@ generation's state and writes every variable the candidate also declares, with
 the same type, into the new generation before the atomic switch; new variables
 start at their initial value and removed ones are dropped. Changing a
 variable's type is refused at the resource-and-ABI gate (rename it to start
-fresh). Handoff carries `i64`, `f64`, `bool`, `str`, lists of those, and
-records of `f64`/`i64`/`bool` fields. `ProgramCoordinator::rollback` returns
+fresh), and so is changing what that type is made of. Handoff carries numbers,
+text, lists, maps, options, results, tuples, fixed arrays, records and choices, in
+any combination, and what an `atomic` or a `mutex` holds. A variable with a
+function, a `dyn`, a channel, a task, a tensor or a record that has `Drop` in it
+starts afresh, and the receipt names it. A scenario can set state of these types
+as JSON, which is also how the service shows it: a record or a map with text keys is
+an object, a list or a tuple an array, `none` is `null`, and a choice is `"Name"`
+or `{"Name": [...]}`. `ProgramCoordinator::rollback` returns
 to the replaced generation with the state it had when it was replaced;
 `rollback_carrying_state` takes the live values back with it.
 
