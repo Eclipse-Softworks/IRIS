@@ -2,113 +2,119 @@ import * as vscode from 'vscode';
 import * as child_process from 'child_process';
 import * as path from 'path';
 import * as fs from 'fs';
+import { promisify } from 'util';
 import { getIrisVersionInfo, clearVersionCache } from './statusBar';
+import { FileTarget, savedIrisFile } from './targets';
+import { publishProblems, runDiagCollection } from './problems';
 
-export const runDiagCollection = vscode.languages.createDiagnosticCollection('iris-run');
-let lastEmitContent = '';
-let lastEmitLanguage = 'plaintext';
+const execFile = promisify(child_process.execFile);
+const testSupport = new Map<string, Promise<boolean>>();
 
-export class IrisEmitProvider implements vscode.TextDocumentContentProvider {
-    provideTextDocumentContent(_uri: vscode.Uri): string {
-        return lastEmitContent;
+/** Old compilers only support substring filters. Probe once per build. */
+export async function namedTestArgs(exe: string, file: string, name: string): Promise<string[]> {
+    const key = exe + ':' + (await fs.promises.stat(exe).catch(() => undefined))?.mtimeMs;
+    let exact = testSupport.get(key);
+    if (!exact) {
+        exact = execFile(exe, ['test', '--help'], { timeout: 5000, windowsHide: true })
+            .then(r => r.stdout.includes('--exact '), () => false);
+        testSupport.set(key, exact);
     }
+    return ['test', file, await exact ? '--exact' : '--filter', name];
 }
 
+class IrisEmitProvider implements vscode.TextDocumentContentProvider, vscode.Disposable {
+    private readonly documents = new Map<string, string>();
+    private readonly changed = new vscode.EventEmitter<vscode.Uri>();
+    readonly onDidChange = this.changed.event;
+
+    provideTextDocumentContent(uri: vscode.Uri): string { return this.documents.get(uri.toString()) ?? ''; }
+    update(uri: vscode.Uri, content: string): void {
+        this.documents.set(uri.toString(), content);
+        this.changed.fire(uri);
+    }
+    close(uri: vscode.Uri): void { this.documents.delete(uri.toString()); }
+    dispose(): void { this.changed.dispose(); this.documents.clear(); }
+}
+export const emitProvider = new IrisEmitProvider();
+
+/** Builds or checks a file. Running one is the work of `ProgramRunner`. */
 export async function runIrisFile(
-    _context: vscode.ExtensionContext,
-    subcommand: 'run' | 'build',
+    target: FileTarget,
+    subcommand: 'build' | 'check',
     getIrisExe: () => string,
-    outputChannel: vscode.OutputChannel,
+    output: vscode.OutputChannel,
     forceGui?: boolean,
 ): Promise<void> {
-    const editor = vscode.window.activeTextEditor;
-    if (!editor) {
-        vscode.window.showWarningMessage('No active .iris file.');
-        return;
-    }
-    if (!editor.document.fileName.endsWith('.iris')) {
-        vscode.window.showWarningMessage('Active file is not an .iris file.');
-        return;
-    }
-    // Await the save: otherwise the compiler can read the previous contents.
-    await editor.document.save();
-    runFileAtPath(editor.document.fileName, subcommand, getIrisExe, outputChannel, forceGui);
-}
-
-export async function runNamedFunction(
-    uriStr: string,
-    _fnName: string,
-    getIrisExe: () => string,
-    outputChannel: vscode.OutputChannel
-): Promise<void> {
-    const filePath = vscode.Uri.parse(uriStr).fsPath;
-    const doc = vscode.workspace.textDocuments.find(d => d.uri.fsPath === filePath);
-    if (doc) { await doc.save(); }
-    runFileAtPath(filePath, 'run', getIrisExe, outputChannel);
-}
-
-export function runFileAtPath(
-    filePath: string,
-    subcommand: 'run' | 'build',
-    getIrisExe: () => string,
-    outputChannel: vscode.OutputChannel,
-    forceGui?: boolean,
-): void {
+    const uri = await savedIrisFile(target);
+    if (!uri) { return; }
+    const file = uri.fsPath;
     const exe = getIrisExe();
-    const showTiming = vscode.workspace.getConfiguration('iris').get<boolean>('showTimingOnRun', true);
-    outputChannel.clear();
-    outputChannel.show(true);
-    outputChannel.appendLine(`$ iris ${subcommand} "${path.basename(filePath)}"`);
-    outputChannel.appendLine('');
-
-    const args = buildRunArgs(filePath, subcommand, vscode.workspace.getConfiguration('iris'), forceGui);
-
-    const startTime = Date.now();
-
-    // No shell: arguments are passed through verbatim, so paths containing
-    // spaces or shell metacharacters need no quoting and cannot be re-parsed.
-    const proc = child_process.spawn(exe, args, {
-        shell: false,
-        windowsHide: true,
-        cwd: path.dirname(filePath),
-    });
-
-    proc.stdout.on('data', (data: Buffer) => {
-        outputChannel.append(data.toString());
-    });
-    proc.stderr.on('data', (data: Buffer) => {
-        const text = data.toString();
-        outputChannel.append(text);
-        parseAndShowErrors(text, filePath);
-    });
-    proc.on('close', (code: number | null) => {
-        const elapsed = Date.now() - startTime;
-        outputChannel.appendLine('');
-        if (code === 0) {
-            const timingStr = showTiming ? ` in ${elapsed}ms` : '';
-            outputChannel.appendLine(`✓ Done (exit 0)${timingStr}`);
-            runDiagCollection.delete(vscode.Uri.file(filePath));
-        } else {
-            outputChannel.appendLine(`✗ Failed (exit ${code})`);
-            vscode.window.showErrorMessage(
-                `IRIS ${subcommand} failed — check the output panel for details.`,
-                'Show Output',
-            ).then(choice => {
-                if (choice === 'Show Output') { outputChannel.show(); }
-            });
-        }
-    });
-    proc.on('error', (err: Error) => {
-        outputChannel.appendLine(`Error: ${err.message}`);
-        vscode.window.showErrorMessage(
-            `IRIS: Cannot run '${exe}'. Is it installed? Set iris.executablePath in settings.`,
-            'Open Settings',
-        ).then(choice => {
-            if (choice === 'Open Settings') {
-                vscode.commands.executeCommand('workbench.action.openSettings', 'iris.executablePath');
-            }
+    const cfg = vscode.workspace.getConfiguration('iris', uri);
+    const args = subcommand === 'check'
+        ? [...buildGlobalFlags(cfg), '--error-format', 'json', 'check', file]
+        : buildRunArgs(file, subcommand, cfg, forceGui);
+    const title = 'iris ' + subcommand + ' ' + path.basename(file);
+    const start = Date.now();
+    runDiagCollection.clear();
+    output.clear();
+    output.show(true);
+    output.appendLine('$ ' + title + '\n');
+    await vscode.window.withProgress({
+        location: vscode.ProgressLocation.Notification, title, cancellable: true,
+    }, (_progress, token) => new Promise<void>(resolve => {
+        const proc = child_process.spawn(exe, args, {
+            shell: false, windowsHide: true, cwd: path.dirname(file), stdio: ['ignore', 'pipe', 'pipe'],
         });
-    });
+        const cancel = token.onCancellationRequested(() => proc.kill());
+        // Buffer until close so split UTF-8, partial lines and multiple
+        // diagnostics in separate chunks reach the Problems pane together.
+        let stderr = '';
+        let failedToStart = false;
+        proc.stdout.setEncoding('utf8').on('data', (data: string) => output.append(data));
+        proc.stderr.setEncoding('utf8').on('data', (data: string) => {
+            stderr += data;
+            if (subcommand !== 'check') { output.append(data); }
+        });
+        proc.on('error', err => {
+            failedToStart = true;
+            output.appendLine(err.message);
+            void vscode.window.showErrorMessage('IRIS could not launch ' + exe, 'Select Compiler')
+                .then(action => { if (action) { void vscode.commands.executeCommand('iris.selectExecutable'); } });
+        });
+        proc.on('close', code => {
+            cancel.dispose();
+            if (token.isCancellationRequested) {
+                output.appendLine('\nCancelled');
+            } else if (!failedToStart) {
+                if (subcommand === 'check') {
+                    for (const line of stderr.trimEnd().split(/\r?\n/)) {
+                        try { output.appendLine(JSON.parse(line).rendered ?? line); }
+                        catch { if (line) { output.appendLine(line); } }
+                    }
+                }
+                publishProblems(stderr, file);
+                const time = cfg.get('showTimingOnRun', true) ? ' in ' + (Date.now() - start) + 'ms' : '';
+                output.appendLine('\n' + (code === 0 ? '✓ Done' : '✗ Failed') + ' (exit ' + code + ')' + time);
+                if (code !== 0) {
+                    void vscode.window.showErrorMessage(title + ' failed', 'Show Problems', 'Show Output').then(action => {
+                        if (action === 'Show Problems') { void vscode.commands.executeCommand('workbench.actions.view.problems'); }
+                        if (action === 'Show Output') { output.show(); }
+                    });
+                }
+            }
+            resolve();
+        });
+    }));
+}
+
+export async function runInTerminalWithInput(target: FileTarget, getIrisExe: () => string): Promise<void> {
+    const uri = await savedIrisFile(target);
+    if (!uri) { return; }
+    const cfg = vscode.workspace.getConfiguration('iris', uri);
+    const args = buildRunArgs(uri.fsPath, 'run', cfg, undefined, configuredArgs(cfg));
+    vscode.window.createTerminal({
+        name: 'IRIS — ' + path.basename(uri.fsPath), shellPath: getIrisExe(), shellArgs: args, cwd: path.dirname(uri.fsPath),
+    }).show();
 }
 
 /**
@@ -152,20 +158,45 @@ export function buildGlobalFlags(
     return args;
 }
 
+/** Splits a line into arguments. Quotes keep spaces; a backslash is a plain character, as in Windows paths. */
+export function splitArgs(line: string): string[] {
+    const args: string[] = [];
+    let arg: string | undefined;
+    let quote = '';
+    for (const c of line) {
+        if (quote) {
+            if (c === quote) { quote = ''; } else { arg += c; }
+        } else if (c === '"' || c === "'") {
+            quote = c;
+            arg ??= '';
+        } else if (/\s/.test(c)) {
+            if (arg !== undefined) { args.push(arg); arg = undefined; }
+        } else {
+            arg = (arg ?? '') + c;
+        }
+    }
+    if (arg !== undefined) { args.push(arg); }
+    return args;
+}
+
+/** The `iris.run.args` setting, without anything that is not text. */
+export function configuredArgs(cfg: { get<T>(key: string, defaultValue: T): T }): string[] {
+    const args = cfg.get<unknown>('run.args', []);
+    return Array.isArray(args) ? args.filter((arg): arg is string => typeof arg === 'string') : [];
+}
+
 /**
  * Command line for `iris run` / `iris build`.
  *
- * Every option goes *before* the subcommand. The compiler's `--target` and
- * `-o` are top-level options only (subcommands such as `embedded` define
- * their own), and IRIS 1.0.0-rc2 and earlier accepted none of the
- * options after the subcommand -- placing them after `build` made the build
- * fail whenever `iris.target`, `iris.sandbox` or `iris.noCache` was set.
+ * Put compiler-wide flags before the subcommand. The output path and
+ * GUI option belong to build, and native debug info requires a host target.
  */
 export function buildRunArgs(
     filePath: string,
     subcommand: 'run' | 'build',
     cfg: { get<T>(key: string, defaultValue: T): T },
     forceGui?: boolean,
+    programArgs: string[] = [],
 ): string[] {
     const args = buildGlobalFlags(cfg);
     if (subcommand === 'build') {
@@ -187,46 +218,8 @@ export function buildRunArgs(
         return args;
     }
     args.push(subcommand, filePath);
+    if (programArgs.length) { args.push('--', ...programArgs); }
     return args;
-}
-
-export async function debugIrisFile(
-    target: vscode.Uri | string | undefined,
-    getIrisExe: () => string,
-    forceNative?: boolean,
-): Promise<void> {
-    let filePath: string | undefined;
-
-    if (target instanceof vscode.Uri) {
-        filePath = target.fsPath;
-    } else if (typeof target === 'string') {
-        filePath = vscode.Uri.parse(target).fsPath;
-    } else {
-        const editor = vscode.window.activeTextEditor;
-        filePath = editor?.document.fileName;
-    }
-
-    if (!filePath || !filePath.endsWith('.iris')) {
-        vscode.window.showWarningMessage('Open an .iris file first.');
-        return;
-    }
-
-    const doc = vscode.workspace.textDocuments.find(d => d.uri.fsPath === filePath);
-    if (doc) { await doc.save(); }
-
-    const cfg = vscode.workspace.getConfiguration('iris');
-    const stopOnEntry = cfg.get<boolean>('debug.stopOnEntry', false);
-    const native = forceNative ?? cfg.get<boolean>('debug.native', false);
-    const uri = vscode.Uri.file(filePath);
-
-    await vscode.debug.startDebugging(vscode.workspace.getWorkspaceFolder(uri), {
-        type: 'iris',
-        request: 'launch',
-        name: `Debug ${path.basename(filePath)}${native ? ' (native)' : ''}`,
-        program: filePath,
-        stopOnEntry,
-        native,
-    });
 }
 
 export function openRepl(
@@ -265,7 +258,7 @@ export const TEXT_EMIT_KINDS = [
 export type EmitKind = (typeof TEXT_EMIT_KINDS)[number];
 
 /** Syntax to display each emit kind with. */
-function emitLanguageId(kind: EmitKind): string {
+function emitLanguageId(kind: EmitKind | 'meta'): string {
     switch (kind) {
         case 'llvm':
         case 'llvm-complete':
@@ -274,6 +267,7 @@ function emitLanguageId(kind: EmitKind): string {
         case 'pgo-instrument':
         case 'pgo-optimize':
             return 'llvm';
+        case 'meta':
         case 'onnx':
         case 'graph':
             return 'json';
@@ -283,40 +277,38 @@ function emitLanguageId(kind: EmitKind): string {
 }
 
 export async function showEmit(
-    kind: EmitKind,
+    kind: EmitKind | 'meta',
     getIrisExe: () => string,
     outputChannel: vscode.OutputChannel
 ): Promise<void> {
-    const editor = vscode.window.activeTextEditor;
-    if (!editor || !editor.document.fileName.endsWith('.iris')) {
-        vscode.window.showWarningMessage('Open an .iris file first.');
-        return;
-    }
-    await editor.document.save();
-    const exe = getIrisExe();
-    const filePath = editor.document.fileName;
-    const emitArgs = [...buildGlobalFlags(vscode.workspace.getConfiguration('iris')), '--emit', kind, filePath];
+    const file = await savedIrisFile();
+    if (!file) { return; }
+    const filePath = file.fsPath;
+    const emitArgs = [...buildGlobalFlags(vscode.workspace.getConfiguration('iris', file)),
+        ...(kind === 'meta' ? ['meta'] : ['--emit', kind]), filePath];
     try {
-        const out = child_process.execFileSync(exe, emitArgs, {
-            encoding: 'utf8',
-            timeout: 60000,
-            windowsHide: true,
+        const result = await vscode.window.withProgress({
+            location: vscode.ProgressLocation.Notification, title: 'IRIS — Emit ' + kind, cancellable: true,
+        }, async (_progress, token) => {
+            const controller = new AbortController();
+            const cancel = token.onCancellationRequested(() => controller.abort());
+            try {
+                return await execFile(getIrisExe(), emitArgs, {
+                    timeout: 60000, windowsHide: true, maxBuffer: 64 * 1024 * 1024,
+                    cwd: path.dirname(filePath), signal: controller.signal,
+                });
+            } finally { cancel.dispose(); }
         });
-        lastEmitContent = out;
-        lastEmitLanguage = emitLanguageId(kind);
-        const uri = vscode.Uri.parse(`iris-emit://output/${path.basename(filePath)}.${kind}`);
+        const uri = file.with({ scheme: 'iris-emit', path: file.path + '.' + kind });
+        emitProvider.update(uri, result.stdout);
         const doc = await vscode.workspace.openTextDocument(uri);
-        await vscode.languages.setTextDocumentLanguage(doc, lastEmitLanguage);
-        await vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside, true);
+        const preview = await vscode.languages.setTextDocumentLanguage(doc, emitLanguageId(kind));
+        await vscode.window.showTextDocument(preview, vscode.ViewColumn.Beside, true);
     } catch (err: any) {
-        // The compiler writes diagnostics to stderr; surface them rather than
-        // just the spawn error, which on its own says nothing useful.
-        const stderr = err?.stderr?.toString?.() ?? '';
-        outputChannel.appendLine(`iris --emit ${kind} failed: ${err.message || err}`);
-        if (stderr) {
-            outputChannel.appendLine(stderr);
-            parseAndShowErrors(stderr, filePath);
-        }
+        if (err?.name === 'AbortError') { return; }
+        const stderr = err?.stderr?.toString() ?? '';
+        outputChannel.appendLine('iris --emit ' + kind + ' failed — ' + (stderr || err.message));
+        publishProblems(stderr, filePath);
         outputChannel.show();
     }
 }
@@ -366,13 +358,7 @@ function runInTerminal(name: string, exe: string, args: string[], cwd?: string):
 
 /** The active .iris file, saved, or undefined with a warning already shown. */
 async function activeIrisFile(): Promise<string | undefined> {
-    const editor = vscode.window.activeTextEditor;
-    if (!editor || !editor.document.fileName.endsWith('.iris')) {
-        vscode.window.showWarningMessage('Open an .iris file first.');
-        return undefined;
-    }
-    await editor.document.save();
-    return editor.document.fileName;
+    return (await savedIrisFile())?.fsPath;
 }
 
 /**
@@ -383,7 +369,8 @@ async function activeIrisFile(): Promise<string | undefined> {
  */
 export async function explainErrorCode(
     getIrisExe: () => string,
-    outputChannel: vscode.OutputChannel
+    outputChannel: vscode.OutputChannel,
+    requestedCode?: string,
 ): Promise<void> {
     const editor = vscode.window.activeTextEditor;
     let seed = '';
@@ -397,7 +384,7 @@ export async function explainErrorCode(
         }
     }
 
-    const code = await vscode.window.showInputBox({
+    const code = typeof requestedCode === 'string' ? requestedCode : await vscode.window.showInputBox({
         title: 'IRIS: Explain Error Code',
         prompt: 'Error code to explain (e.g. E0100)',
         value: seed,
@@ -409,7 +396,7 @@ export async function explainErrorCode(
 
     const exe = getIrisExe();
     try {
-        const out = child_process.execFileSync(exe, ['explain', code.trim().toUpperCase()], {
+        const { stdout: out } = await execFile(exe, ['explain', code.trim().toUpperCase()], {
             encoding: 'utf8',
             timeout: 10000,
             windowsHide: true,
@@ -434,7 +421,7 @@ export async function checkFormatting(
     }
     const exe = getIrisExe();
     try {
-        const out = child_process.execFileSync(exe, ['fmt', '--check', filePath], {
+        const { stdout: out } = await execFile(exe, ['fmt', '--check', filePath], {
             encoding: 'utf8',
             timeout: 30000,
             windowsHide: true,
@@ -489,27 +476,45 @@ export async function runBenchmarks(getIrisExe: () => string): Promise<void> {
     runInTerminal('IRIS Bench', getIrisExe(), ['bench', filePath], path.dirname(filePath));
 }
 
-/** Generate HTML documentation from doc comments. */
-export async function generateDocs(getIrisExe: () => string): Promise<void> {
-    const filePath = await activeIrisFile();
-    if (!filePath) {
-        return;
-    }
-    runInTerminal('IRIS Docs', getIrisExe(), ['docs', filePath], path.dirname(filePath));
-}
+/** What `iris pkg` can do, as its own help says it. */
+export const PKG_COMMANDS: Record<string, string> = {
+    init: 'Create iris.toml',
+    add: 'Add a dependency from a folder, Git or the registry',
+    remove: 'Remove a dependency',
+    install: 'Fetch all dependencies into .iris/deps',
+    update: 'Update dependencies to the latest matching version',
+    list: 'List dependencies and their locked versions',
+    tree: 'Show direct and indirect dependencies',
+    check: 'Check that all dependencies are installed',
+    verify: 'Compare the installed files with the checksums in iris.lock',
+    build: 'Install dependencies and build the project',
+    run: 'Install dependencies, build and run',
+    vendor: 'Copy all dependencies for use without a network',
+    clean: 'Remove the installed dependencies',
+    search: 'Find packages in the registry',
+    publish: 'Publish this package to a registry',
+    serve: 'Serve a registry folder over HTTP',
+};
 
 /** Drive the package manager: `iris pkg <cmd>`. */
 export async function pkgCommand(getIrisExe: () => string): Promise<void> {
-    const sub = await vscode.window.showQuickPick(
-        ['init', 'add', 'remove', 'install', 'update', 'list', 'check', 'build', 'run', 'vendor', 'search', 'publish'],
-        { title: 'IRIS: Package Manager', placeHolder: 'Select a pkg subcommand' },
+    const picked = await vscode.window.showQuickPick(
+        Object.entries(PKG_COMMANDS).map(([label, description]) => ({ label, description })),
+        { title: 'IRIS: Package Manager', placeHolder: 'Choose what to do', matchOnDescription: true },
     );
-    if (!sub) {
+    if (!picked) {
         return;
     }
+    const sub = picked.label;
 
     const args = ['pkg', sub];
-    if (sub === 'add' || sub === 'remove' || sub === 'search' || sub === 'update') {
+    if (sub === 'serve') {
+        const folder = await vscode.window.showOpenDialog({
+            canSelectFiles: false, canSelectFolders: true, title: 'Registry folder to serve over HTTP',
+        });
+        if (!folder?.length) { return; }
+        args.push(folder[0].fsPath);
+    } else if (sub === 'add' || sub === 'remove' || sub === 'search' || sub === 'update') {
         const promptMap: Record<string, string> = {
             add: 'Package name, --path <dir>, --git <url>, or --registry <name>',
             remove: 'Package name to remove',
@@ -524,7 +529,7 @@ export async function pkgCommand(getIrisExe: () => string): Promise<void> {
             return;
         }
         if (value.trim()) {
-            args.push(...value.trim().split(/\s+/));
+            args.push(...splitArgs(value));
         } else if (sub !== 'update') {
             return;
         }
@@ -648,13 +653,23 @@ export function runDoctor(getIrisExe: () => string): void {
     runInTerminal('IRIS Doctor', getIrisExe(), ['doctor'], cwd);
 }
 
-/** Run profiler instrumentation (`iris profile <file>`). */
-export async function profileFile(getIrisExe: () => string): Promise<void> {
-    const filePath = await activeIrisFile();
-    if (!filePath) {
-        return;
+/** Download optional parts of the toolchain (`iris setup`). It asks before it installs. */
+export async function setupToolchain(getIrisExe: () => string): Promise<void> {
+    const picked = await vscode.window.showQuickPick([
+        { label: 'toolchain', description: 'LLVM and the linker, to build programs without a system compiler' },
+        { label: 'ui', description: 'Native windows, TLS and evolution libraries' },
+        { label: 'ml', description: 'ONNX Runtime, to run trained models' },
+        { label: 'wasm', description: 'WebAssembly support' },
+        { label: 'base', description: 'The compiler and its runtime' },
+    ], { title: 'IRIS: Set Up Toolchain', placeHolder: 'Choose the parts to install', canPickMany: true });
+    if (picked?.length) {
+        runInTerminal('IRIS Setup', getIrisExe(), ['setup', ...picked.map(item => item.label)]);
     }
-    runInTerminal('IRIS Profile', getIrisExe(), ['profile', filePath], path.dirname(filePath));
+}
+
+/** Ask whether a newer compiler exists (`iris upgrade --check`). Nothing is installed. */
+export function checkForUpdates(getIrisExe: () => string): void {
+    runInTerminal('IRIS Updates', getIrisExe(), ['upgrade', '--check']);
 }
 
 /** Build an allocation-free microcontroller bundle (`iris embedded --target <target> <file>`). */
@@ -707,65 +722,4 @@ export async function collectBugReport(getIrisExe: () => string): Promise<void> 
         return;
     }
     runInTerminal('IRIS Bug Report', getIrisExe(), ['bug-report', '--run', filePath], path.dirname(filePath));
-}
-
-function parseAndShowErrors(stderr: string, filePath: string): void {
-    const uri = vscode.Uri.file(filePath);
-    const diags: vscode.Diagnostic[] = [];
-
-    const richErrorPattern = /error(?:\[(\w+)\])?\s*:\s*(.+)/g;
-    const locationPattern = /-->\s*[^:]+:(\d+):(\d+)/;
-
-    let match: RegExpExecArray | null;
-    richErrorPattern.lastIndex = 0;
-    const lines = stderr.split('\n');
-
-    for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        richErrorPattern.lastIndex = 0;
-        match = richErrorPattern.exec(line);
-        if (match) {
-            const errorCode = match[1] || undefined;
-            const message = match[2].trim();
-            let lineNum = 0;
-            let colNum = 0;
-            if (i + 1 < lines.length) {
-                const locMatch = lines[i + 1].match(locationPattern);
-                if (locMatch) {
-                    lineNum = Math.max(0, parseInt(locMatch[1]) - 1);
-                    colNum = Math.max(0, parseInt(locMatch[2]) - 1);
-                }
-            }
-            const range = new vscode.Range(lineNum, colNum, lineNum, colNum + 20);
-            const diag = new vscode.Diagnostic(range, message, vscode.DiagnosticSeverity.Error);
-            if (errorCode) {
-                diag.code = errorCode;
-            }
-            diag.source = 'iris';
-            diags.push(diag);
-        }
-    }
-
-    if (diags.length === 0) {
-        const simplePattern = /error:\s*(.+)/gi;
-        const lineMatch = /line (\d+)/i;
-        for (const line of lines) {
-            simplePattern.lastIndex = 0;
-            const m = simplePattern.exec(line);
-            if (m) {
-                const lm = line.match(lineMatch);
-                const lineNum = lm ? parseInt(lm[1]) - 1 : 0;
-                const range = new vscode.Range(lineNum, 0, lineNum, 999);
-                const diag = new vscode.Diagnostic(range, m[1].trim(), vscode.DiagnosticSeverity.Error);
-                diag.source = 'iris';
-                diags.push(diag);
-            }
-        }
-    }
-
-    if (diags.length > 0) {
-        runDiagCollection.set(uri, diags);
-    } else {
-        runDiagCollection.delete(uri);
-    }
 }

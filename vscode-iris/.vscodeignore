@@ -5,4 +5,6 @@ tsconfig.json
 esbuild.mjs
 **/*.map
 **/*.ts
-!out/**
+*.vsix
+test/**
+.vscode/**

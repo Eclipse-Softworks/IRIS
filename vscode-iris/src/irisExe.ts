@@ -600,13 +600,8 @@ export async function selectIrisExecutable(): Promise<boolean> {
         : vscode.ConfigurationTarget.Global;
 
     if (pick.action === 'auto') {
-        const inspected = cfg.inspect<string>('executablePath');
-        if (inspected?.workspaceValue !== undefined) {
-            await cfg.update('executablePath', undefined, vscode.ConfigurationTarget.Workspace);
-        }
-        if (inspected?.globalValue !== undefined) {
-            await cfg.update('executablePath', undefined, vscode.ConfigurationTarget.Global);
-        }
+        // Workspace auto-detection must preserve the user's global override.
+        await cfg.update('executablePath', target === vscode.ConfigurationTarget.Workspace ? 'auto' : undefined, target);
         resetIrisExeCache();
         const chosen = getIrisExe();
         vscode.window.showInformationMessage(`IRIS: Auto-detected compiler '${chosen}'.`);

@@ -69,16 +69,16 @@ export function updateStatusBar(state: 'starting' | 'running' | 'stopped' | 'err
         stopped:  '$(circle-outline)',
         error:    '$(error)',
     };
-    const colors: Record<string, string | undefined> = {
+    const colors: Record<string, vscode.ThemeColor | undefined> = {
         starting: undefined,
         running:  undefined,
-        stopped:  new vscode.ThemeColor('statusBarItem.warningBackground') as any,
-        error:    new vscode.ThemeColor('statusBarItem.errorBackground') as any,
+        stopped:  new vscode.ThemeColor('statusBarItem.warningBackground'),
+        error:    new vscode.ThemeColor('statusBarItem.errorBackground'),
     };
     const info = executablePathFinder ? getIrisVersionInfo(executablePathFinder) : { version: null, gitCommit: null, gitBranch: null, buildDate: null, target: null, rustc: null };
     const label = info.version ? `IRIS v${info.version}` : 'IRIS';
     statusBar.text = `${icons[state]} ${label}`;
-    statusBar.backgroundColor = colors[state] as any;
+    statusBar.backgroundColor = colors[state];
 
     const parts: string[] = [`IRIS Language Server: ${state}`];
     // The editor's diagnostics come from this compiler. If the workspace
@@ -88,7 +88,7 @@ export function updateStatusBar(state: 'starting' | 'running' | 'stopped' | 'err
     const stale = executablePathFinder ? newerWorkspaceBuild(executablePathFinder()) : undefined;
     if (stale && state === 'running') {
         statusBar.text = `$(warning) ${label} (older than workspace build)`;
-        statusBar.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground') as any;
+        statusBar.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
         parts.push(`Diagnostics may not match: ${stale} is newer than the compiler in use. Remove iris.executablePath, or point it at that build.`);
     }
     if (info.version) { parts.push(`Version: ${info.version}`); }
@@ -97,6 +97,7 @@ export function updateStatusBar(state: 'starting' | 'running' | 'stopped' | 'err
     if (info.buildDate) { parts.push(`Built: ${info.buildDate}`); }
     if (info.target) { parts.push(`Target: ${info.target}`); }
     if (info.rustc) { parts.push(`Rustc: ${info.rustc}`); }
+    if (executablePathFinder) { parts.push('Compiler  ' + executablePathFinder()); }
     parts.push('Click for server options');
     statusBar.tooltip = parts.join('\n');
 }
@@ -136,6 +137,8 @@ export async function showServerMenu(
         { label: '$(terminal) Open REPL', description: 'Open an interactive IRIS session' },
         { label: '$(check-all) Check Project', description: 'Run static type, borrow, and effect checks across workspace' },
         { label: '$(heart) Run Toolchain Doctor', description: 'Verify compiler, LLVM-C, linker, debugger, and optional stacks' },
+        { label: '$(tools) Set Up Toolchain...', description: 'Install the linker, UI, machine learning or WebAssembly parts' },
+        { label: '$(cloud-download) Check for Updates', description: 'Ask whether a newer IRIS compiler exists' },
         { label: '$(info) Show Version Info', description: 'Display full IRIS compiler version information' },
         { label: '$(gear) Open Settings', description: 'Configure IRIS extension settings' },
     ];
@@ -157,6 +160,10 @@ export async function showServerMenu(
         actions.openRepl();
     } else if (pick.label.includes('Check Project')) {
         vscode.commands.executeCommand('iris.checkWorkspace');
+    } else if (pick.label.includes('Set Up')) {
+        vscode.commands.executeCommand('iris.setup');
+    } else if (pick.label.includes('Updates')) {
+        vscode.commands.executeCommand('iris.checkForUpdates');
     } else if (pick.label.includes('Doctor')) {
         vscode.commands.executeCommand('iris.doctor');
     } else if (pick.label.includes('Version')) {

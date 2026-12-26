@@ -1,8 +1,8 @@
 {
   "name": "iris-lang",
   "displayName": "IRIS Language",
-  "description": "Complete IRIS 1.0 (RC3) developer experience — automatic compiler discovery, LSP, TextMate grammar, native DWARF & trace DAP debugging, strict ownership & std.ui tooling, REPL, snippets, and tasks",
-  "version": "1.1.0",
+  "description": "Language tools for IRIS: run and stop programs, trace and native debugging, Test Explorer, CodeLens, diagnostics, formatting, profiling, documentation, snippets and build tasks.",
+  "version": "1.3.0",
   "publisher": "iris-lang",
   "engines": {
     "vscode": "^1.85.0"
@@ -34,7 +34,11 @@
     "type": "git",
     "url": "https://github.com/Eclipse-Softworks/IRIS.git"
   },
-  "activationEvents": [],
+  "activationEvents": [
+    "onDebugResolve:iris",
+    "onDebugInitialConfigurations",
+    "onTaskType:iris"
+  ],
   "main": "./out/extension.js",
   "contributes": {
     "languages": [
@@ -77,7 +81,7 @@
             "properties": {
               "program": {
                 "type": "string",
-                "description": "Absolute path to the .iris file to debug.",
+                "description": "Absolute or workspace-relative path to the .iris file to debug.",
                 "default": "${file}"
               },
               "stopOnEntry": {
@@ -87,7 +91,8 @@
               },
               "entryFunction": {
                 "type": "string",
-                "description": "Optional zero-argument function to debug instead of main (used by Test Explorer)."
+                "description": "Zero-argument function to trace instead of main. Requires native to be false.",
+                "pattern": "^[A-Za-z_][A-Za-z_0-9]*$"
               },
               "native": {
                 "type": "boolean",
@@ -99,11 +104,15 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Command-line arguments for a native session."
+                "description": "Command-line arguments for the program, in a native session or a run without breakpoints. Defaults to the iris.run.args setting."
               },
               "cwd": {
                 "type": "string",
-                "description": "Working directory for a native session (defaults to the program's directory)."
+                "description": "Working directory for the adapter and program. Defaults to the program directory."
+              },
+              "noDebug": {
+                "type": "boolean",
+                "description": "true runs the program at full speed without the debugger. false always records the run, even without breakpoints. Leave it out to record only when the program has a breakpoint."
               }
             }
           },
@@ -119,14 +128,16 @@
                   "integer",
                   "string"
                 ],
-                "description": "Process ID of the running native IRIS binary to attach to."
+                "description": "Process ID of the running native IRIS binary to attach to.",
+                "minimum": 1
               },
               "pid": {
                 "type": [
                   "integer",
                   "string"
                 ],
-                "description": "Alias for processId."
+                "description": "Alias for processId.",
+                "minimum": 1
               },
               "target": {
                 "type": "string",
@@ -160,8 +171,33 @@
               "type": "iris",
               "request": "launch",
               "name": "Debug ${1:File}",
-              "program": "${file}",
+              "program": "^\"\\${file}\"",
               "stopOnEntry": false
+            }
+          },
+          {
+            "label": "IRIS: Run Without Debugging",
+            "description": "Run the open .iris file at full speed, with arguments",
+            "body": {
+              "type": "iris",
+              "request": "launch",
+              "name": "Run ${1:File}",
+              "program": "^\"\\${file}\"",
+              "noDebug": true,
+              "args": []
+            }
+          },
+          {
+            "label": "IRIS: Debug Function",
+            "description": "Stop on entry to a zero-argument function or test",
+            "body": {
+              "type": "iris",
+              "request": "launch",
+              "name": "Trace ${1:main}()",
+              "program": "^\"\\${file}\"",
+              "native": false,
+              "entryFunction": "${1:main}",
+              "stopOnEntry": true
             }
           },
           {
@@ -171,7 +207,7 @@
               "type": "iris",
               "request": "launch",
               "name": "Debug ${1:File} (native)",
-              "program": "${file}",
+              "program": "^\"\\${file}\"",
               "native": true
             }
           },
@@ -183,7 +219,18 @@
               "request": "attach",
               "name": "Attach ${1:IRIS Process}",
               "native": true,
-              "processId": "${2:0}"
+              "processId": "^\"\\${command:iris.pickProcessId}\""
+            }
+          },
+          {
+            "label": "IRIS: Attach Remote Target",
+            "description": "Attach to an existing remote native debug server",
+            "body": {
+              "type": "iris",
+              "request": "attach",
+              "name": "IRIS remote target",
+              "native": true,
+              "target": "${1:localhost:3333}"
             }
           }
         ]
@@ -212,6 +259,34 @@
             "column": 3
           }
         ]
+      },
+      {
+        "name": "iris-watch",
+        "owner": "iris",
+        "source": "iris",
+        "fileLocation": [
+          "autoDetect",
+          "${workspaceFolder}"
+        ],
+        "pattern": [
+          {
+            "regexp": "^(error|warning)(?:\\[([A-Z]\\d+)\\])?:\\s+(.*)$",
+            "severity": 1,
+            "code": 2,
+            "message": 3
+          },
+          {
+            "regexp": "^\\s*-->\\s+(.+):(\\d+):(\\d+)\\s*$",
+            "file": 1,
+            "line": 2,
+            "column": 3
+          }
+        ],
+        "background": {
+          "activeOnStart": true,
+          "beginsPattern": "^── \\d\\d:\\d\\d:\\d\\d UTC",
+          "endsPattern": "^── (done|failed) ── waiting for changes"
+        }
       }
     ],
     "taskDefinitions": [
@@ -230,13 +305,30 @@
               "build-gui",
               "bundle",
               "check",
+              "check-file",
               "check-strict",
               "test",
+              "test-file",
               "bench",
               "profile",
-              "doctor"
+              "doctor",
+              "watch",
+              "watch-test",
+              "watch-check"
             ],
-            "description": "The IRIS command to run: run, build, build-debug, build-gui, bundle, check, check-strict, test, bench, profile, or doctor."
+            "description": "Run an IRIS command. Use check-file or test-file to target the active file."
+          },
+          "testName": {
+            "type": "string",
+            "pattern": "^test_[A-Za-z0-9_]+$",
+            "description": "Optional exact test function for test-file tasks. Requires a compiler with iris test --exact."
+          },
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Arguments for the program, for the run task."
           }
         }
       }
@@ -256,9 +348,23 @@
         "icon": "$(play)"
       },
       {
+        "command": "iris.runWithArgs",
+        "title": "IRIS: Run File with Arguments…",
+        "icon": "$(play-circle)"
+      },
+      {
+        "command": "iris.stop",
+        "title": "IRIS: Stop Running Program",
+        "icon": "$(debug-stop)"
+      },
+      {
         "command": "iris.buildFile",
         "title": "IRIS: Build Binary",
         "icon": "$(package)"
+      },
+      {
+        "command": "iris.buildWithProfile",
+        "title": "IRIS: Build for a Recorded Run…"
       },
       {
         "command": "iris.debugFile",
@@ -319,6 +425,10 @@
         "command": "iris.showSimd",
         "title": "IRIS: Show SIMD Output",
         "icon": "$(symbol-array)"
+      },
+      {
+        "command": "iris.showMeta",
+        "title": "IRIS: Show Typed Analysis"
       },
       {
         "command": "iris.explainError",
@@ -396,6 +506,14 @@
         "icon": "$(heart)"
       },
       {
+        "command": "iris.setup",
+        "title": "IRIS: Set Up Toolchain…"
+      },
+      {
+        "command": "iris.checkForUpdates",
+        "title": "IRIS: Check for Compiler Updates"
+      },
+      {
         "command": "iris.profileFile",
         "title": "IRIS: Profile File",
         "icon": "$(flame)"
@@ -419,19 +537,59 @@
         "command": "iris.selectExecutable",
         "title": "IRIS: Select / Auto-Detect Compiler Executable",
         "icon": "$(search)"
+      },
+      {
+        "command": "iris.checkFile",
+        "title": "IRIS: Check File",
+        "icon": "$(check)"
+      },
+      {
+        "command": "iris.runInTerminal",
+        "title": "IRIS: Run File in Terminal",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "iris.debugEntry",
+        "title": "IRIS: Debug File and Stop on Entry",
+        "icon": "$(debug-start)"
+      },
+      {
+        "command": "iris.debugFunction",
+        "title": "IRIS: Debug Function…",
+        "icon": "$(symbol-function)"
       }
     ],
     "menus": {
       "editor/title/run": [
         {
           "command": "iris.runFile",
-          "when": "resourceExtname == .iris",
+          "when": "resourceExtname == .iris && !iris.running",
+          "group": "navigation"
+        },
+        {
+          "command": "iris.stop",
+          "when": "resourceExtname == .iris && iris.running",
           "group": "navigation"
         },
         {
           "command": "iris.debugFile",
           "when": "resourceExtname == .iris",
           "group": "navigation@2"
+        },
+        {
+          "command": "iris.runInTerminal",
+          "when": "resourceExtname == .iris",
+          "group": "navigation@3"
+        },
+        {
+          "command": "iris.runWithArgs",
+          "when": "resourceExtname == .iris",
+          "group": "navigation@3"
+        },
+        {
+          "command": "iris.debugEntry",
+          "when": "resourceExtname == .iris",
+          "group": "navigation@4"
         }
       ],
       "commandPalette": [
@@ -555,6 +713,124 @@
         },
         {
           "command": "iris.selectExecutable"
+        },
+        {
+          "command": "iris.checkFile",
+          "when": "resourceExtname == .iris"
+        },
+        {
+          "command": "iris.runInTerminal",
+          "when": "resourceExtname == .iris"
+        },
+        {
+          "command": "iris.debugEntry",
+          "when": "resourceExtname == .iris"
+        },
+        {
+          "command": "iris.debugFunction",
+          "when": "resourceExtname == .iris"
+        },
+        {
+          "command": "iris.runTest",
+          "when": "resourceExtname == .iris"
+        },
+        {
+          "command": "iris.debugTest",
+          "when": "resourceExtname == .iris"
+        },
+        {
+          "command": "iris.stop",
+          "when": "iris.running"
+        },
+        {
+          "command": "iris.runWithArgs",
+          "when": "resourceExtname == .iris"
+        },
+        {
+          "command": "iris.buildWithProfile",
+          "when": "resourceExtname == .iris"
+        },
+        {
+          "command": "iris.showMeta",
+          "when": "resourceExtname == .iris"
+        },
+        {
+          "command": "iris.setup"
+        },
+        {
+          "command": "iris.checkForUpdates"
+        }
+      ],
+      "editor/context": [
+        {
+          "submenu": "iris.fileActions",
+          "when": "resourceExtname == .iris && resourceScheme == file",
+          "group": "iris@1"
+        }
+      ],
+      "explorer/context": [
+        {
+          "submenu": "iris.fileActions",
+          "when": "resourceExtname == .iris && resourceScheme == file",
+          "group": "iris@1"
+        }
+      ],
+      "iris.fileActions": [
+        {
+          "command": "iris.runFile",
+          "group": "1_run@1"
+        },
+        {
+          "command": "iris.runWithArgs",
+          "group": "1_run@1"
+        },
+        {
+          "command": "iris.runInTerminal",
+          "group": "1_run@2"
+        },
+        {
+          "command": "iris.checkFile",
+          "group": "1_run@3"
+        },
+        {
+          "command": "iris.buildFile",
+          "group": "1_run@4"
+        },
+        {
+          "command": "iris.debugFile",
+          "group": "2_debug@1"
+        },
+        {
+          "command": "iris.debugEntry",
+          "group": "2_debug@2"
+        },
+        {
+          "command": "iris.debugFunction",
+          "group": "2_debug@3"
+        },
+        {
+          "command": "iris.debugFileNative",
+          "group": "2_debug@4"
+        },
+        {
+          "command": "iris.runTest",
+          "group": "3_test@1"
+        },
+        {
+          "command": "iris.debugTest",
+          "group": "3_test@2"
+        },
+        {
+          "command": "iris.profileFile",
+          "group": "4_inspect@1"
+        },
+        {
+          "command": "iris.generateDocs",
+          "group": "4_inspect@2"
+        },
+        {
+          "command": "iris.buildWithProfile",
+          "group": "4_inspect@3"
         }
       ]
     },
@@ -563,6 +839,11 @@
         "command": "iris.runFile",
         "key": "ctrl+f5",
         "when": "resourceExtname == .iris && !inDebugMode"
+      },
+      {
+        "command": "iris.stop",
+        "key": "shift+f5",
+        "when": "iris.running && !inDebugMode"
       }
     ],
     "configuration": {
@@ -626,17 +907,25 @@
         "iris.debug.stopOnEntry": {
           "type": "boolean",
           "default": false,
-          "description": "Stop at the first executable trace point when debugging an IRIS file."
+          "description": "Stop at the first executable trace point when debugging an IRIS file.",
+          "scope": "resource"
         },
         "iris.debug.native": {
           "type": "boolean",
           "default": false,
-          "markdownDescription": "Make **IRIS: Debug File** debug the compiled native binary (built with `iris build -g`, run under GDB 14+) instead of replaying the interpreter. Native sessions support line breakpoints, stepping, call stacks, local `val`/`var` inspection (scalars, `str`, `record`, `enum`, arrays, `option`, `result`, `tuple`, `list`, `map`), native `attach`, and reverse stepping when the underlying adapter reports `supportsStepBack`."
+          "markdownDescription": "Make **IRIS: Debug File** debug the compiled native binary (built with `iris build -g`, run under GDB 14+) instead of replaying the interpreter. Native sessions support line breakpoints, stepping, call stacks, local `val`/`var` inspection (scalars, `str`, `record`, `enum`, arrays, `option`, `result`, `tuple`, `list`, `map`), native `attach`, and reverse stepping when the underlying adapter reports `supportsStepBack`.",
+          "scope": "resource"
+        },
+        "iris.debug.runWithoutBreakpoints": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "markdownDescription": "Run a program at full speed when you start debugging without a breakpoint in it. The trace debugger records the whole run before it shows anything, which takes long for large programs. Turn this off to record every run, for example to stop at a runtime error and look at the variables."
         },
         "iris.debug.nativeAdapter": {
           "type": "string",
           "default": "",
-          "markdownDescription": "Command line of the native DAP adapter for native debug sessions (sets `IRIS_NATIVE_DAP`), e.g. `C:/msys64/ucrt64/bin/gdb.exe -i dap` or `lldb-dap`. Empty: use GDB 14+ from PATH or MSYS2, then `lldb-dap`.",
+          "markdownDescription": "Command line for the native adapter. Quote executable paths with spaces, for example `\"C:\\Program Files\\GDB\\gdb.exe\" -i dap`. Leave empty to discover GDB 14+ or LLDB.",
           "scope": "machine-overridable"
         },
         "iris.build.debugInfo": {
@@ -652,7 +941,8 @@
         "iris.strictOwnership": {
           "type": "boolean",
           "default": false,
-          "markdownDescription": "Pass `--strict-ownership` when running, building, checking, or testing: enforce Rust-like affine move semantics, `&T`/`&mut T` borrows, `copy record` value types, and explicit `.clone()`."
+          "markdownDescription": "No longer needed: the compiler always checks ownership. Passes `--strict-ownership`, which only older compilers look at.",
+          "deprecationMessage": "The compiler always checks ownership now, so this setting has no effect."
         },
         "iris.defines": {
           "type": "array",
@@ -666,6 +956,15 @@
           "type": "boolean",
           "default": true,
           "description": "Show elapsed compile+run time in the output channel."
+        },
+        "iris.run.args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "resource",
+          "markdownDescription": "Arguments for the program when you run or debug it without giving any, for example `[\"--camera\", \"0\"]`. The program reads them with `args()`."
         },
         "iris.sandbox": {
           "type": "boolean",
@@ -706,6 +1005,18 @@
           "type": "boolean",
           "default": true,
           "markdownDescription": "Prefer release-built `iris_ui_host` when running **IRIS: Bundle Standalone Application...**."
+        },
+        "iris.codeLens.enabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Show run and debug actions over IRIS functions and tests."
+        },
+        "iris.codeLens.functions": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Show Debug Function above zero-argument helpers as well as main and tests."
         }
       }
     },
@@ -714,13 +1025,101 @@
         "language": "iris",
         "path": "./snippets/iris.json"
       }
+    ],
+    "breakpoints": [
+      {
+        "language": "iris"
+      }
+    ],
+    "submenus": [
+      {
+        "id": "iris.fileActions",
+        "label": "IRIS",
+        "icon": "$(play)"
+      }
+    ],
+    "configurationDefaults": {
+      "[iris]": {
+        "editor.insertSpaces": true,
+        "editor.tabSize": 4
+      }
+    },
+    "walkthroughs": [
+      {
+        "id": "start",
+        "title": "Get started with IRIS",
+        "description": "Set up the compiler, then write, run and debug a program.",
+        "steps": [
+          {
+            "id": "compiler",
+            "title": "Find the compiler",
+            "description": "The extension looks for `iris` by itself and shows its version in the status bar.\n[Check the toolchain](command:iris.doctor)\n[Choose a compiler](command:iris.selectExecutable)",
+            "media": {
+              "markdown": "media/compiler.md"
+            },
+            "completionEvents": [
+              "onCommand:iris.doctor",
+              "onCommand:iris.selectExecutable"
+            ]
+          },
+          {
+            "id": "project",
+            "title": "Create a project",
+            "description": "Start from a template: a window, a command-line tool, a server, a ROS 2 node or a controller.\n[New project](command:iris.newProject)",
+            "media": {
+              "markdown": "media/project.md"
+            },
+            "completionEvents": [
+              "onCommand:iris.newProject"
+            ]
+          },
+          {
+            "id": "run",
+            "title": "Run it",
+            "description": "Press Ctrl+F5 or the play button. The stop button takes its place while the program runs.\n[Run the open file](command:iris.runFile)",
+            "media": {
+              "markdown": "media/run.md"
+            },
+            "completionEvents": [
+              "onCommand:iris.runFile",
+              "onCommand:iris.runWithArgs"
+            ]
+          },
+          {
+            "id": "debug",
+            "title": "Look inside",
+            "description": "Click beside a line number to set a breakpoint, then press F5.\n[Debug the open file](command:iris.debugFile)",
+            "media": {
+              "markdown": "media/debug.md"
+            },
+            "completionEvents": [
+              "onDebug"
+            ]
+          },
+          {
+            "id": "test",
+            "title": "Test it",
+            "description": "Functions named `test_…` appear in the Testing view and get buttons above them.\n[Run the tests in the open file](command:iris.runTests)",
+            "media": {
+              "markdown": "media/test.md"
+            },
+            "completionEvents": [
+              "onCommand:iris.runTests",
+              "onCommand:iris.runTest"
+            ]
+          }
+        ]
+      }
     ]
   },
   "scripts": {
     "compile": "node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
     "package": "npx @vscode/vsce package --no-dependencies",
-    "vscode:prepublish": "node esbuild.mjs --production"
+    "vscode:prepublish": "node esbuild.mjs --production",
+    "test": "node --test test/unit.cjs",
+    "typecheck": "tsc --noEmit",
+    "test:host": "npm run compile && node test/run-host.cjs"
   },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"

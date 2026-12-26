@@ -1,0 +1,306 @@
+{
+  "Impl block": {
+    "file": "trait Trait {\n    def method(self) -> i64\n}\nrecord Type { id: i64 }"
+  },
+  "Handle block": {
+    "file": "extern def op(s: str) -> str",
+    "main": "val arg = \"a\""
+  },
+  "Handle block with resume": {
+    "file": "extern def op(s: str) -> str",
+    "main": "val arg = \"a\""
+  },
+  "Defer": {
+    "file": "def cleanup() { println(\"clean\") }"
+  },
+  "Select": {
+    "file": "",
+    "main": "val ch = channel()\nsend(ch, 1)"
+  },
+  "Labeled for loop": {
+    "file": "",
+    "main": "val n = 3"
+  },
+  "Assert": {
+    "file": "",
+    "main": "val condition = true"
+  },
+  "If-else": {
+    "file": "",
+    "main": "val cond = true"
+  },
+  "While loop": {
+    "file": "",
+    "main": "val cond = false"
+  },
+  "For loop": {
+    "file": "",
+    "main": "val n = 3"
+  },
+  "Par for loop": {
+    "file": "",
+    "main": "val n = 3"
+  },
+  "When expression": {
+    "file": "",
+    "main": "val expr: option<i64> = some(1)"
+  },
+  "List operations": {
+    "file": "",
+    "main": "val value = 1"
+  },
+  "Option handling": {
+    "file": "",
+    "main": "val value = 1"
+  },
+  "Result handling": {
+    "file": "",
+    "main": "val value = 1"
+  },
+  "Print to_str": {
+    "file": "",
+    "main": "val value = 1"
+  },
+  "FFI C call": {
+    "file": "bring std.ffi",
+    "main": "val arg = 1"
+  },
+  "Channel send/recv": {
+    "file": "",
+    "main": "val value = 1"
+  },
+  "List map/filter": {
+    "file": "",
+    "main": "val items = list(1, 2)"
+  },
+  "Error handling": {
+    "file": "",
+    "main": "val res: result<i64, str> = err(\"no\")"
+  },
+  "Deque operations": {
+    "file": "bring std.deque",
+    "main": "val value = 1"
+  },
+  "MLP create and train": {
+    "file": "bring std.nn",
+    "main": "val x_train = list(0.0, 1.0)\nval y_train = list(1.0)\nval rows = 1\nval x_new = list(0.0, 1.0)"
+  },
+  "Linear regression": {
+    "file": "bring std.ml",
+    "main": "val x_train = list(0.0, 1.0)\nval y_train = list(1.0, 2.0)\nval x_new = list(3.0)"
+  },
+  "Logistic regression": {
+    "file": "bring std.ml",
+    "main": "val x_train = list(0.0, 1.0)\nval y_train = list(0.0, 1.0)\nval x_new = list(3.0)"
+  },
+  "KNN predict": {
+    "file": "bring std.ml",
+    "main": "val x_train = list(0.0, 1.0)\nval labels = list(0, 1)\nval x_new = list(3.0)"
+  },
+  "K-means clustering": {
+    "file": "bring std.ml",
+    "main": "val x_train = list(0.0, 1.0)\nval x_new = list(3.0)"
+  },
+  "Confusion matrix": {
+    "file": "bring std.ml",
+    "main": "val predicted = list(0, 1)\nval actual = list(0, 1)"
+  },
+  "SGD update": {
+    "file": "bring std.nn",
+    "main": "val weights = list(1.0)\nval grads = list(0.1)"
+  },
+  "Adam update": {
+    "file": "bring std.nn",
+    "main": "val params = list(1.0)\nval grads = list(0.1)\nval m1_old = list(0.0)\nval m2_old = list(0.0)"
+  },
+  "Dense forward pass": {
+    "file": "bring std.nn",
+    "main": "val weights = list(1.0)\nval biases = list(0.1)\nval inputs = list(2.0)"
+  },
+  "Train/test split": {
+    "file": "bring std.dataset",
+    "main": "val rows = list(1.0, 2.0, 3.0)"
+  },
+  "Normalize data": {
+    "file": "bring std.ml",
+    "main": "val data = list(1.0, 2.0)"
+  },
+  "HTTP POST JSON": {
+    "file": "",
+    "main": "val data = list(1, 2)"
+  },
+  "Concurrent tasks": {
+    "file": "async def work(n: i64) -> i64 { n }"
+  },
+  "Trait Object (dyn Trait)": {
+    "file": "trait Trait {\n    def method(self) -> i64\n}\nrecord Type { id: i64 }\nimpl Trait for Type {\n    def method(self) -> i64 { self.id }\n}",
+    "main": "val concrete_val = Type { id: 1 }"
+  },
+  "Move binding": {
+    "file": "",
+    "main": "val src = list(1)"
+  },
+  "Borrow Reference": {
+    "file": "",
+    "main": "val value = 1"
+  },
+  "Mutable Reference": {
+    "file": "",
+    "main": "var value = 1"
+  },
+  "ROS 2 Service": {
+    "file": "bring std.ros2",
+    "main": "val ctx = context_create()\nval node = node_create(ctx, \"n\", \"\")\nval ev = spin_once(ctx, 1)"
+  },
+  "ROS 2 Action Server": {
+    "file": "bring std.ros2",
+    "main": "val ctx = context_create()\nval node = node_create(ctx, \"n\", \"\")\nval ev = spin_once(ctx, 1)"
+  },
+  "ROS 2 tf2 Lookup": {
+    "file": "bring std.ros2",
+    "main": "val ctx = context_create()\nval node = node_create(ctx, \"n\", \"\")"
+  },
+  "IRIS Test Suite Function": {
+    "file": "const expr: i64 = 1\nconst expected: i64 = 1"
+  },
+  "Structured task group": {
+    "file": "bring std.async"
+  },
+  "Differentiable tensor": {
+    "file": "bring std.tensor",
+    "main": "val data = list(1.0, 2.0)\nval shape = list(2)"
+  },
+  "LLM client": {
+    "file": "bring std.llm",
+    "main": "val endpoint = \"http://localhost\"\nval prompt = \"hi\""
+  },
+  "Typed metaprogram edit": {
+    "file": "bring std.meta",
+    "main": "val source = \"def main() -> i64 { 0 }\""
+  },
+  "Checked TCP client": {
+    "file": "bring std.net"
+  },
+  "AIS production step": {
+    "file": "bring std.ais",
+    "main": "val observation = 0.1\nval reward = 1.0"
+  },
+  "Transactional effect block": {
+    "file": "",
+    "main": "val keep = true"
+  },
+  "Autonomy v2 step": {
+    "file": "bring std.ais",
+    "main": "val values = list(0.5)\nval drift = list(0.0)\nval policy_outcomes = list(list(0.5))\nval preferences = list(0.5)\nval ambiguities = list(0.0)\nval epistemic = list(0.0)"
+  },
+  "ROS 2 Transform Buffer": {
+    "file": "bring std.ros2"
+  },
+  "Set operations": {
+    "file": "bring std.set",
+    "main": "val item = 1"
+  },
+  "Try / catch with ?": {
+    "file": "def fallible() -> result<i64, str> { ok(1) }"
+  },
+  "If let": {
+    "file": "",
+    "main": "val maybe = some(1)"
+  },
+  "F-string": {
+    "file": "",
+    "main": "val value = 1"
+  },
+  "When as value": {
+    "file": "",
+    "main": "val value = 1"
+  },
+  "UI Responsive Card": {
+    "file": "bring std.ui",
+    "main": "val width = 900.0\nval tree = ui_new()"
+  },
+  "UI Modal Overlay": {
+    "file": "bring std.ui",
+    "main": "val tree = ui_new()\nval is_open = true\nval body_node = ui_heading(&mut tree, \"h\", \"Hi\", UiTone.Accent)"
+  },
+  "UI Spring Animation": {
+    "file": "bring std.ui",
+    "main": "var ui_st = ui_state_new()"
+  },
+  "UI Live Camera Capture": {
+    "file": "bring std.ui",
+    "main": "val lib = when ui_open_native_host(UiHostMode.Desktop, \"x\", 640, 480, \"\") {\n    ok(l) => l,\n    err(m) => panic(m),\n}\nvar buf = draw_buf_new(4096)\nval viewport = UiRect { x: 0.0, y: 0.0, w: 640.0, h: 360.0 }"
+  },
+  "UI Custom DrawBuffer Canvas": {
+    "file": "bring std.ui",
+    "main": "var buf = draw_buf_new(4096)\nval rect = UiRect { x: 0.0, y: 0.0, w: 64.0, h: 36.0 }\nval theme = obsidian_theme()"
+  },
+  "SQLite Parameterized Query": {
+    "file": "bring std.sql"
+  },
+  "JSON Encode and Query": {
+    "file": "bring std.json"
+  },
+  "Speculative Execution": {
+    "file": "bring std.speculation",
+    "main": "val candidate_expr = 1\nval fallback_expr = 0"
+  },
+  "Wrapping Arithmetic": {
+    "file": "",
+    "main": "val state = 1\nval delta = 2"
+  },
+  "GC & Memory Inspection": {
+    "file": "bring std.async"
+  },
+  "Bayesian Uncertainty Update": {
+    "file": "bring std.uncertainty"
+  },
+  "RAII Drop Guard": {
+    "file": "record Guard { id: i64 }"
+  },
+  "Clone Trait Implementation": {
+    "file": "record Type { id: i64 }"
+  },
+  "Zero-Cost Borrow Function": {
+    "file": "record Type { id: i64 }"
+  },
+  "Option Coalesce": {
+    "file": "",
+    "main": "val opt: option<i64> = none\nval fallback = 1"
+  },
+  "Static Assert": {
+    "file": "const condition: bool = true"
+  },
+  "UI Owned RAII Host": {
+    "file": "bring std.ui"
+  },
+  "Key-value store": {
+    "file": "bring std.kv",
+    "main": "val value = \"1\""
+  },
+  "Serial port": {
+    "file": "bring std.serial"
+  },
+  "Neural network (AdamW)": {
+    "file": "bring std.nn",
+    "main": "val x_train = list(0.0, 1.0)\nval y_train = list(0.0, 1.0)\nval x_new = list(0.5)"
+  },
+  "Boosted trees": {
+    "file": "bring std.ml",
+    "main": "val x_train = list(0.0, 1.0)\nval y_train = list(0.0, 1.0)\nval x_new = list(0.5)"
+  },
+  "Kalman filter": {
+    "file": "bring std.uncertainty",
+    "main": "val measured = list(0.0, 0.1)"
+  },
+  "Q-learning agent": {
+    "file": "bring std.rl",
+    "main": "val state = list(0.0)"
+  },
+  "C function with typed arguments": {
+    "file": "bring std.ffi"
+  },
+  "Measure times": {
+    "file": "bring std.telemetry"
+  }
+}

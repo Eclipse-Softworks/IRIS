@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import * as path from 'path';
 import {
     LanguageClient,
     LanguageClientOptions,
@@ -10,6 +11,39 @@ import { updateStatusBar, clearVersionCache } from './statusBar';
 import { probeIrisExe, diagnoseCandidates, resetIrisExeCache, serverBinaryFor, consumeFallbackNotice } from './irisExe';
 
 export let client: LanguageClient | undefined;
+let files: vscode.FileSystemWatcher | undefined;
+let lifecycle = Promise.resolve();
+let manuallyStopped = false;
+
+// Activation, saved settings and Cargo rebuilds can overlap. Never let an
+// older stop dispose a newer client, or leave two servers watching one tree.
+function enqueue(action: () => Promise<void>): Promise<void> {
+    const next = lifecycle.then(action);
+    lifecycle = next.catch(() => undefined);
+    return next;
+}
+
+async function disposeClient(): Promise<void> {
+    const previous = client;
+    client = undefined;
+    files?.dispose();
+    files = undefined;
+    await previous?.dispose();
+}
+
+/** Shows the source of a standard module, which exists only inside the compiler. */
+export const libraryProvider: vscode.TextDocumentContentProvider = {
+    async provideTextDocumentContent(uri, token) {
+        const module = path.posix.basename(uri.path, '.iris');
+        const answer = await client?.sendRequest<{ text?: string | null }>('iris/librarySource', { module }, token);
+        return answer?.text ?? '// The language server has no source for std.' + module + '.\n// Start it with "IRIS: Restart Language Server" and open the definition again.\n';
+    },
+};
+
+export function shutdownLsp(): Promise<void> {
+    manuallyStopped = true;
+    return enqueue(disposeClient);
+}
 
 /**
  * Report an executable that cannot launch.
@@ -51,8 +85,7 @@ async function reportBrokenExe(
     }
 }
 
-export async function startLspClient(
-    context: vscode.ExtensionContext,
+async function start(
     getIrisExe: () => string,
     serverOutputChannel: vscode.OutputChannel
 ): Promise<void> {
@@ -68,7 +101,7 @@ export async function startLspClient(
     const probe = probeIrisExe(exe);
     if (!probe.ok) {
         updateStatusBar('error', getIrisExe);
-        await reportBrokenExe(exe, probe.detail, serverOutputChannel);
+        void reportBrokenExe(exe, probe.detail, serverOutputChannel);
         return;
     }
     const serverExe = serverBinaryFor(exe);
@@ -84,10 +117,11 @@ export async function startLspClient(
         args: ['lsp'],
         transport: TransportKind.stdio,
     };
+    files = vscode.workspace.createFileSystemWatcher('**/*.iris');
     const clientOptions: LanguageClientOptions = {
         documentSelector: [{ scheme: 'file', language: 'iris' }],
         synchronize: {
-            fileEvents: vscode.workspace.createFileSystemWatcher('**/*.iris'),
+            fileEvents: files,
         },
         outputChannel: serverOutputChannel,
         initializationOptions: {
@@ -96,7 +130,6 @@ export async function startLspClient(
             formatIndentSize: cfg.get<number>('format.indentSize', 4),
             formatMaxLineWidth: cfg.get<number>('format.maxLineWidth', 100),
             maxNumberOfProblems: cfg.get<number>('maxNumberOfProblems', 100),
-            strictOwnership: cfg.get<boolean>('strictOwnership', false),
             strictEffects: cfg.get<boolean>('strictEffects', false),
         },
     };
@@ -115,65 +148,60 @@ export async function startLspClient(
 
     try {
         await client.start();
-        context.subscriptions.push(client);
     } catch (err) {
+        await disposeClient();
         updateStatusBar('error', getIrisExe);
         serverOutputChannel.appendLine(
             `IRIS: language server start failed using '${exe}': ${(err as Error)?.message ?? err}`
         );
-        const choice = await vscode.window.showErrorMessage(
+        void vscode.window.showErrorMessage(
             `IRIS: Could not start language server using '${exe}'.`,
             'Show Details',
             'Open Settings',
             'Retry',
-        );
-        if (choice === 'Show Details') {
-            serverOutputChannel.show();
-        } else if (choice === 'Open Settings') {
-            vscode.commands.executeCommand('workbench.action.openSettings', 'iris.executablePath');
-        } else if (choice === 'Retry') {
-            // Re-resolve first: the user may have just built or installed a
-            // working binary, and the cached choice would ignore it.
-            resetIrisExeCache();
-            await startLspClient(context, getIrisExe, serverOutputChannel);
-        }
+        ).then(choice => {
+            if (choice === 'Show Details') {
+                serverOutputChannel.show();
+            } else if (choice === 'Open Settings') {
+                void vscode.commands.executeCommand('workbench.action.openSettings', 'iris.executablePath');
+            } else if (choice === 'Retry') {
+                void restartLsp(getIrisExe, serverOutputChannel);
+            }
+        });
     }
 }
 
-export async function restartLsp(
-    context: vscode.ExtensionContext,
+export function startLspClient(getIrisExe: () => string, output: vscode.OutputChannel): Promise<void> {
+    manuallyStopped = false;
+    return enqueue(async () => {
+        if (!client) { await start(getIrisExe, output); }
+    });
+}
+
+export function restartLsp(
     getIrisExe: () => string,
-    serverOutputChannel: vscode.OutputChannel,
-    quiet = false
+    output: vscode.OutputChannel,
+    automatic = false,
 ): Promise<void> {
-    clearVersionCache();
-    // A restart is the natural moment to reconsider which binary to use — it is
-    // usually what the user just changed (built, installed, or reconfigured).
-    resetIrisExeCache();
-    if (client) {
+    if (!automatic) { manuallyStopped = false; }
+    return enqueue(async () => {
+        clearVersionCache();
+        resetIrisExeCache();
+        if (automatic && manuallyStopped) {
+            updateStatusBar('stopped', getIrisExe);
+            return;
+        }
         updateStatusBar('starting', getIrisExe);
-        try {
-            await client.stop();
-            client.dispose();
-        } catch { /* ignore stop errors */ }
-        client = undefined;
-    }
-    await startLspClient(context, getIrisExe, serverOutputChannel);
-    if (client && !quiet) {
-        vscode.window.showInformationMessage('IRIS: Language server restarted.');
-    }
+        await disposeClient();
+        await start(getIrisExe, output);
+        if (client && !automatic) {
+            void vscode.window.showInformationMessage('IRIS language server restarted.');
+        }
+    });
 }
 
 export async function stopLsp(getIrisExe: () => string): Promise<void> {
-    if (client) {
-        try {
-            await client.stop();
-            client.dispose();
-        } catch { /* ignore stop errors */ }
-        client = undefined;
-        updateStatusBar('stopped', getIrisExe);
-        vscode.window.showInformationMessage('IRIS: Language server stopped.');
-    } else {
-        vscode.window.showInformationMessage('IRIS: Language server is not running.');
-    }
+    await shutdownLsp();
+    updateStatusBar('stopped', getIrisExe);
+    void vscode.window.showInformationMessage('IRIS language server stopped.');
 }
