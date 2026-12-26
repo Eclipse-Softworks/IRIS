@@ -133,7 +133,7 @@ pub fn compile_with_recovery(
                     source_lines: None,
                     is_trial: false,
                     private_items: std::collections::HashSet::new(),
-                    private_uses: Vec::new(),
+                    name_uses: crate::compiler::which_file::NameUses::default(),
                     module_brings: std::collections::HashMap::new(),
                     enums: vec![],
                     structs: vec![],

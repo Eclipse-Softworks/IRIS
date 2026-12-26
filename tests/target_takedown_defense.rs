@@ -497,6 +497,7 @@ fn target_takedown_roe_http2_mtls_and_watchdog_rollback() {
             ]),
             keep_alive_timeout_ms: 30_000,
             max_keep_alive_requests: 1000,
+            min_improved_steps: 1,
             compiled_constitution: Some(compiled_const),
             watchdog: LiveWatchdogConfig {
                 enabled: true,

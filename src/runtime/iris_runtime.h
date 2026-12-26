@@ -597,6 +597,7 @@ int64_t  iris_db_exec_params(int64_t db, const char* sql, IrisList* params);
 // Process and environment
 // ---------------------------------------------------------------------------
 void     iris_set_argv(int argc, char** argv);  /* call from generated main before user main */
+void     iris_end_program(void (*last)(void));  /* and this one after it, where it started threads */
 IrisList* iris_process_args(void);
 IrisOption* iris_env_var(const char* key);
 
@@ -1029,6 +1030,8 @@ char*     iris_datetime_format(const char* fmt);
 // OS / Path
 // ---------------------------------------------------------------------------
 char*     iris_cwd(void);
+/** Why the last `db_*` call of this thread failed; empty if it did not. */
+char*     iris_db_error(void);
 IrisList* iris_listdir(const char* path);
 char*     iris_path_join(const char* a, const char* b);
 int       iris_path_exists(const char* path);

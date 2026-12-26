@@ -1,0 +1,69 @@
+A `par for` whose passes write to one list.
+
+=== each pass of a `par for` writes its own element
+--- main.iris
+def main() -> i64 {
+    val input: list<f64> = [1.0, 2.0, 3.0]
+    val out: list<f64> = [0.0, 0.0, 0.0]
+    par for i in 0..len(out) {
+        out[i] = input[i] * 2.0
+        out[i] += 1.0
+    }
+    println(out)
+    val many: list<i64> = list()
+    for i in 0..5000 { push(many, i) }
+    val flags: list<bool> = list()
+    for i in 0..5000 { push(flags, false) }
+    par for i in 0..5000 {
+        list_set(many, i, many[i] * 2)
+        flags[i] = i % 2 == 0
+    }
+    var bad = 0
+    for i in 0..5000 { if many[i] != i * 2 || flags[i] != (i % 2 == 0) { bad += 1 } }
+    println(bad)
+    0
+}
+--- prints
+[3, 5, 7]
+0
+
+=== or its own row
+--- main.iris
+def times(a: &list<list<f64>>, b: &list<list<f64>>, n: i64) -> list<list<f64>> {
+    val out: list<list<f64>> = list()
+    for i in 0..n {
+        val row: list<f64> = list()
+        for j in 0..n { push(row, 0.0) }
+        push(out, row)
+    }
+    par for i in 0..n {
+        for j in 0..n {
+            var sum = 0.0
+            for k in 0..n { sum += a[i][k] * b[k][j] }
+            out[i][j] = sum
+        }
+    }
+    return out
+}
+
+def main() -> i64 {
+    val a: list<list<f64>> = [[1.0, 2.0], [3.0, 4.0]]
+    val b: list<list<f64>> = [[0.0, 1.0], [1.0, 0.0]]
+    println(times(&a, &b, 2))
+    0
+}
+--- prints
+[[2, 1], [4, 3]]
+
+=== but not another one's
+--- main.iris
+def main() -> i64 {
+    val out: list<i64> = [0, 0, 0, 0]
+    par for i in 0..3 {
+        out[i] = out[i + 1]
+    }
+    println(out)
+    0
+}
+--- refused
+E0108 at 3:5: parallel iterations may alias captured storage `out`

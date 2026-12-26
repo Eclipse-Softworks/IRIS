@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 pub(crate) mod aliases;
 pub(crate) mod kept_parts;
 mod library;
+pub(crate) mod which_file;
 
 use crate::cache::BuildCache;
 use crate::error::Error;
@@ -703,7 +704,11 @@ struct Names {
     /// Those of constants. In a pattern `Circle` alone may be one, but not
     /// the record of that name.
     constants: HashSet<String>,
+    /// Those of items that have the name of a file, which `name.item` means.
+    also_files: HashMap<String, String>,
     kept: Option<std::rc::Rc<Kept>>,
+    /// Generic parameters in force that other files have items named like.
+    hidden: HashSet<String>,
     aliases: aliases::Aliases,
     /// Only where `val r = &mut h.n` is written out.
     kept_parts: Option<kept_parts::Kept>,
@@ -725,14 +730,16 @@ struct Kept {
     own: String,
     /// The files it brings, by what it calls them.
     files: HashMap<String, String>,
-    used: std::cell::RefCell<Vec<(String, Span)>>,
+    others: which_file::Others,
+    used: std::cell::RefCell<which_file::NameUses>,
 }
 
 impl Kept {
     fn note(&self, full: &str, at: Span) {
         let own = !self.own.is_empty() && full.starts_with(&self.own);
         if !own && self.private.contains(full) {
-            self.used.borrow_mut().push((full.to_owned(), at));
+            let mut used = self.used.borrow_mut();
+            used.private.push((full.to_owned(), at));
         }
     }
 }
@@ -740,10 +747,26 @@ impl Kept {
 impl Names {
     /// `name`, a type or a function written at `at`, in full.
     fn item(&self, name: &mut String, at: Span) {
-        self.rename(name);
+        self.note_bare(name, at);
+        self.rename_item(name);
         if let Some(kept) = &self.kept {
             kept.note(name, at);
         }
+    }
+
+    /// `name`, written at `at` without the file it is from.
+    fn note_bare(&self, name: &str, at: Span) {
+        if let Some(kept) = &self.kept {
+            if !self.hidden.contains(name) {
+                kept.used.borrow_mut().note(name, at, &kept.others);
+            }
+        }
+    }
+
+    fn is_file(&self, name: &str) -> bool {
+        self.kept
+            .as_ref()
+            .is_some_and(|kept| kept.files.contains_key(name))
     }
 
     /// `file.item`, written at `at`.
@@ -782,6 +805,14 @@ impl Names {
         }
     }
 
+    /// As `rename`, where `name` cannot be that of a file.
+    fn rename_item(&self, name: &mut String) {
+        let item = (self.full.get(name.as_str())).or_else(|| self.also_files.get(name.as_str()));
+        if let Some(full) = item {
+            *name = full.clone();
+        }
+    }
+
     /// For the code of the item `name`.
     fn in_item(&self, name: &str) -> std::borrow::Cow<'_, Self> {
         if !self.in_blocks.iter().any(|block| name.starts_with(block)) {
@@ -800,7 +831,9 @@ impl Names {
             AstGenericParam::Type(name, ..)
             | AstGenericParam::Hkt(name, ..)
             | AstGenericParam::Const { name, .. } => {
-                self.full.contains_key(name) || self.aliases.has(name)
+                self.full.contains_key(name)
+                    || self.aliases.has(name)
+                    || self.kept.as_ref().is_some_and(|k| k.others.has(name))
             }
         };
         if !params.iter().any(hides) {
@@ -814,6 +847,7 @@ impl Names {
             names.full.remove(name);
             names.constants.remove(name);
             names.aliases.hide(name);
+            names.hidden.insert(name.clone());
         }
         std::borrow::Cow::Owned(names)
     }
@@ -951,15 +985,21 @@ fn plain(name: &str) -> (String, bool) {
     (name.to_string(), false)
 }
 
-fn qualify(name: &mut String, names: &Names, bound: &BoundNames) {
-    if !is_bound(bound, name) {
-        names.rename(name);
+fn qualify(ident: &mut Ident, names: &Names, bound: &BoundNames) {
+    if !is_bound(bound, &ident.name) {
+        if !names.is_file(&ident.name) {
+            names.note_bare(&ident.name, ident.span);
+        }
+        names.rename(&mut ident.name);
     }
 }
 
-fn qualify_callee(name: &mut String, names: &Names, bound: &BoundNames) {
-    if !is_callable_binding(bound, name) {
-        names.rename(name);
+fn qualify_callee(callee: &mut Ident, names: &Names, bound: &BoundNames) {
+    if !is_bound(bound, &callee.name) {
+        names.note_bare(&callee.name, callee.span);
+    }
+    if !is_callable_binding(bound, &callee.name) {
+        names.rename_item(&mut callee.name);
     }
 }
 
@@ -1087,7 +1127,7 @@ fn rewrite_expr(expr: &mut AstExpr, names: &Names, bound: &mut BoundNames) {
     }
     match expr {
         AstExpr::Ident(ref mut ident) => {
-            qualify(&mut ident.name, names, bound);
+            qualify(ident, names, bound);
         }
         AstExpr::IntLit { .. }
         | AstExpr::FloatLit { .. }
@@ -1108,7 +1148,7 @@ fn rewrite_expr(expr: &mut AstExpr, names: &Names, bound: &mut BoundNames) {
             ..
         } => {
             // Only a local holding a closure shadows a module function here.
-            qualify_callee(&mut callee.name, names, bound);
+            qualify_callee(callee, names, bound);
             for arg in args {
                 rewrite_expr(arg, names, bound);
             }
@@ -1723,6 +1763,7 @@ fn rewrite_uses(ast: &mut AstModule, names: &Names) {
         for param in &a.params {
             names.aliases.hide(param);
             names.full.remove(param);
+            names.hidden.insert(param.clone());
         }
         rewrite_type(&mut a.ty, &names);
     }
@@ -1786,6 +1827,12 @@ impl Brought {
         file.private_items = private;
         mangle_module_symbols(&mut file, name, &blocks);
         record_module_brings(&mut file, name);
+        for imp in &mut file.impls {
+            imp.file = match imp.file.as_str() {
+                "" => name.to_owned(),
+                block => format!("{name}__{block}"),
+            };
+        }
         self.files.push((name.to_owned(), file));
     }
 
@@ -1820,7 +1867,9 @@ impl Brought {
     }
 
     /// What the files brought keep from the file `own`, which is `ast`.
-    fn kept_from(&self) -> impl Fn(&str, &AstModule, &[String]) -> std::rc::Rc<Kept> {
+    fn kept_from(
+        &self,
+    ) -> impl Fn(&str, &AstModule, &[String], which_file::Others) -> std::rc::Rc<Kept> {
         let private = self.files.iter().flat_map(|(_, f)| &f.private_items);
         let private: HashSet<String> = private.cloned().collect();
         let consts: Vec<(String, String, String)> = self
@@ -1834,7 +1883,7 @@ impl Brought {
                 (name.clone(), full[name.len() + 2..].to_owned(), full)
             })
             .collect();
-        move |own, ast, brings| {
+        move |own, ast, brings, others| {
             let values = ast.enums.iter().flat_map(|e| &e.variants);
             let own_values: HashSet<&str> = values
                 .map(|v| v.name.name.as_str())
@@ -1863,6 +1912,7 @@ impl Brought {
                     file => format!("{file}__"),
                 },
                 files,
+                others,
                 used: std::cell::RefCell::default(),
             })
         }
@@ -1871,11 +1921,16 @@ impl Brought {
     pub(crate) fn merge_into(mut self, main: &mut AstModule) {
         let exports = self.exports();
         let kept_from = self.kept_from();
+        let every_file = which_file::Files::new(main, &self.files);
+        let doubled = |file: &AstModule, brings: &[String]| {
+            let offers = brings.iter().filter_map(|b| exports.get_key_value(b));
+            which_file::doubled(offers, &which_file::declared_anywhere(file))
+        };
         // The names `file` may write for items of the files it brings, the
         // first brought first; its own have been renamed already.
-        let brought = |file: &AstModule, brings: &[String]| {
+        let brought = |file: &AstModule, brings: &[&str]| {
             let mut names = Names::default();
-            for from in brings.iter().filter_map(|b| exports.get(b)) {
+            for from in brings.iter().filter_map(|b| exports.get(*b)) {
                 for (bare, full) in &from.full {
                     if !names.full.contains_key(bare) {
                         names.full.insert(bare.clone(), full.clone());
@@ -1890,18 +1945,21 @@ impl Brought {
                 .chain(file.effects.iter().flat_map(|e| {
                     std::iter::once(&e.name.name).chain(e.operations.iter().map(|o| &o.name.name))
                 }))
-                .chain(file.macros.iter().map(|m| &m.name.name))
-                // `counter.step()` names the file, whatever it declares.
-                .chain(brings);
+                .chain(file.macros.iter().map(|m| &m.name.name));
             for name in hidden {
                 names.full.remove(name);
                 names.constants.remove(name);
             }
-            // The language's own names keep their rules (#15, #199).
-            names.full.retain(|name, _| {
-                !crate::lower::typeck::is_builtin_call_name(name)
-                    && !BUILTIN_TRAITS.contains(&name.as_str())
-            });
+            // `counter.step()` names the file, whatever it declares.
+            for name in brings {
+                if let Some(full) = names.full.remove(*name) {
+                    names.also_files.insert((*name).to_owned(), full);
+                }
+                names.constants.remove(*name);
+            }
+            names
+                .full
+                .retain(|name, _| !which_file::is_the_languages(name));
             // In a pattern, a variant of the file's own choices comes first.
             let own = file.enums.iter().flat_map(|e| &e.variants);
             let own: HashSet<&str> = own.map(|v| v.name.name.as_str()).collect();
@@ -1910,25 +1968,30 @@ impl Brought {
                 .retain(|c| names.full.contains_key(c) && !own.contains(c.as_str()));
             names
         };
-        let mut private_uses = Vec::new();
+        let mut name_uses = which_file::NameUses::default();
         for (name, file) in &mut self.files {
             let brings = file.module_brings.get(name).cloned().unwrap_or_default();
-            let mut names = brought(file, &brings);
-            let kept = kept_from(name, file, &brings);
+            // What a file brings may bring more, which the file sees too.
+            let mut names = brought(file, &every_file.reached_from(name));
+            let others = every_file.unseen_from(name).with(doubled(file, &brings));
+            let kept = kept_from(name, file, &brings, others);
             names.kept = Some(kept.clone());
             rewrite_uses(file, &names);
-            private_uses.extend(kept.used.take());
+            name_uses.append(kept.used.take());
         }
         let brings = crate::lower::bring_prefixes(&main.brings);
-        let kept = kept_from("", main, &brings);
+        let others = which_file::Others::default().with(doubled(main, &brings));
+        let kept = kept_from("", main, &brings, others);
         let names = Names {
             kept: Some(kept.clone()),
             ..Names::default()
         };
         rewrite_uses(main, &names);
-        private_uses.extend(kept.used.take());
-        main.private_uses = private_uses;
+        name_uses.append(kept.used.take());
+        name_uses.files = self.files.iter().map(|(name, _)| name.clone()).collect();
+        main.name_uses = name_uses;
         // The program's constants are ordered by the ones they name.
+        let brings: Vec<&str> = brings.iter().map(String::as_str).collect();
         let mut names = brought(main, &brings);
         for own in Names::declared(main, "").full.keys() {
             names.full.remove(own);
@@ -3679,6 +3742,18 @@ pub(crate) fn flatten_inline_modules(ast: &mut AstModule) {
     name_self(ast);
 }
 
+/// Takes the impls out of the block `m`, noting that they are from there.
+fn impls_of(m: &mut AstModuleDef) -> Vec<crate::parser::ast::AstImplDef> {
+    let mut impls = std::mem::take(&mut m.impls);
+    for imp in &mut impls {
+        imp.file = match imp.file.as_str() {
+            "" => m.name.name.clone(),
+            inner => format!("{}__{inner}", m.name.name),
+        };
+    }
+    impls
+}
+
 /// Makes the items of the `mod` blocks in `ast` its own, as `block__item`, and
 /// gives the names of the blocks, those in others too.
 fn flatten_blocks(ast: &mut AstModule) -> Vec<String> {
@@ -3699,7 +3774,7 @@ fn flatten_blocks(ast: &mut AstModule) -> Vec<String> {
         ast.consts.extend(std::mem::take(&mut m.consts));
         ast.type_aliases.extend(std::mem::take(&mut m.type_aliases));
         ast.traits.extend(std::mem::take(&mut m.traits));
-        ast.impls.extend(std::mem::take(&mut m.impls));
+        ast.impls.extend(impls_of(m));
         ast.effects.extend(std::mem::take(&mut m.effects));
         ast.extern_fns.extend(std::mem::take(&mut m.extern_fns));
         ast.macros.extend(std::mem::take(&mut m.macros));
@@ -3809,7 +3884,7 @@ fn flatten_inline_modules_for(m: &mut AstModuleDef) {
         m.consts.extend(std::mem::take(&mut sub.consts));
         m.type_aliases.extend(std::mem::take(&mut sub.type_aliases));
         m.traits.extend(std::mem::take(&mut sub.traits));
-        m.impls.extend(std::mem::take(&mut sub.impls));
+        m.impls.extend(impls_of(sub));
         m.effects.extend(std::mem::take(&mut sub.effects));
         m.extern_fns.extend(std::mem::take(&mut sub.extern_fns));
         m.macros.extend(std::mem::take(&mut sub.macros));
@@ -3820,7 +3895,7 @@ fn flatten_inline_modules_for(m: &mut AstModuleDef) {
         source_lines: None,
         is_trial: false,
         private_items: std::collections::HashSet::new(),
-        private_uses: Vec::new(),
+        name_uses: which_file::NameUses::default(),
         module_brings: std::collections::HashMap::new(),
         enums: std::mem::take(&mut m.enums),
         structs: std::mem::take(&mut m.structs),

@@ -499,7 +499,7 @@ impl Program<'_> {
             source_lines: None,
             is_trial: false,
             private_items: ast.private_items.clone(),
-            private_uses: Vec::new(),
+            name_uses: crate::compiler::which_file::NameUses::default(),
             module_brings: ast.module_brings.clone(),
             enums: ast.enums.clone(),
             structs: ast.structs.clone(),

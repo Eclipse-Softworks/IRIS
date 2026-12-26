@@ -52,7 +52,7 @@ def main() -> i64 {
     0
 }
 --- prints
-5.999999999999339
+6
 
 === `list_remove(c, "a")`
 --- main.iris

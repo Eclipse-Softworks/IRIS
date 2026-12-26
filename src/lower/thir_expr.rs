@@ -758,9 +758,7 @@ impl<'m> Lowerer<'m> {
                 if let Some(name) = unwrap_mut_borrow_target_thir(inner) {
                     let resolved = self.resolve_unqualified_name(name);
                     let cell = self.cell_vars.get(&resolved).cloned();
-                    if let Some((cell_val, elem_ty)) =
-                        cell.filter(|(_, ty)| !super::is_reference(ty))
-                    {
+                    if let Some((cell_val, elem_ty)) = cell.filter(|(_, ty)| !self.lends_on(ty)) {
                         let (_, _, slot_proj) = match self.resolve_thir_place(inner)? {
                             Ok(r) => r,
                             Err(err) => return Some(Err(err)),

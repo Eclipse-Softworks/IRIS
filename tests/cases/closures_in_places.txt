@@ -507,3 +507,39 @@ def main() -> i64 {
 8
 6
 3
+
+=== a closure whose last value nobody wants
+--- main.iris
+def each(xs: &list<f64>, f: |f64| -> unit) { for x in xs { f(x) } }
+
+def main() -> i64 {
+    val xs: list<f64> = [1.5, 2.5]
+    val seen: list<f64> = list()
+    each(&xs, |x: f64| { println(x) })
+    each(&xs, |x: f64| { push(seen, x) })
+    each(&xs, |x: f64| { if x > 2.0 { println("big") } })
+    each(&xs, |x: f64| { val y = x * 2.0; println(y); })
+    each(&xs, |x: f64| assert(x > 0.0))
+    println(len(seen))
+    0
+}
+--- prints
+1.5
+2.5
+big
+3
+5
+2
+
+=== a closure that is to return nothing and ends with a value
+--- main.iris
+def each(xs: &list<f64>, f: |f64| -> unit) { for x in xs { f(x) } }
+def twice(x: f64) -> f64 { return x * 2.0 }
+
+def main() -> i64 {
+    val xs: list<f64> = [1.5]
+    each(&xs, |x: f64| { twice(x) })
+    0
+}
+--- refused
+E0202 at 6:26: this closure is to return nothing, so the `f64` that `twice` gives back is lost

@@ -1494,24 +1494,37 @@ pub fn cmd_install_with_opts(offline: bool, locked: bool) -> Result<(), String> 
     let existing_lock = load_lock(&manifest_path);
     let mut lock = existing_lock.clone();
 
-    let mut queue: std::collections::VecDeque<(String, Dep, PathBuf, Option<String>)> = manifest
-        .deps
-        .iter()
-        .map(|(n, d)| {
-            (
-                n.clone(),
-                d.clone(),
-                project_dir.to_path_buf(),
-                manifest.registry.clone(),
-            )
-        })
-        .collect();
+    /// A dependency that a manifest names.
+    struct Named {
+        name: String,
+        dep: Dep,
+        /// The folder of that manifest.
+        from: PathBuf,
+        registry: Option<String>,
+        /// The downloaded package that the manifest is a part of.
+        package: Option<(String, PathBuf)>,
+    }
+    let direct = manifest.deps.iter().map(|(name, dep)| Named {
+        name: name.clone(),
+        dep: dep.clone(),
+        from: project_dir.to_path_buf(),
+        registry: manifest.registry.clone(),
+        package: None,
+    });
+    let mut queue: std::collections::VecDeque<Named> = direct.collect();
 
     let mut installed: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut resolved_versions: BTreeMap<String, (String, Version)> = BTreeMap::new();
     let mut resolved_git_urls: BTreeMap<String, String> = BTreeMap::new();
 
-    while let Some((name, dep, from_dir, inherited_reg)) = queue.pop_front() {
+    while let Some(named) = queue.pop_front() {
+        let Named {
+            name,
+            dep,
+            from: from_dir,
+            registry: inherited_reg,
+            package,
+        } = named;
         check_dep_conflict(&name, &dep, &resolved_versions, &resolved_git_urls)?;
         if installed.contains(&name) {
             continue;
@@ -1538,6 +1551,14 @@ pub fn cmd_install_with_opts(offline: bool, locked: bool) -> Result<(), String> 
                             name,
                             source.display()
                         ));
+                    }
+                    // What someone else wrote names only what came with it.
+                    if let Some((package, folder)) = &package {
+                        if !source.starts_with(folder) {
+                            return Err(format!(
+                                "dependency '{name}' of the package '{package}': path '{rel}' is outside that package"
+                            ));
+                        }
                     }
                     install_path_dep(&source, &target, &name)?;
                     let cs = dir_checksum(&target, "path");
@@ -1630,13 +1651,22 @@ pub fn cmd_install_with_opts(offline: bool, locked: bool) -> Result<(), String> 
             })?;
             let sub_manifest = Manifest::parse(&text)?;
             let next_reg = sub_manifest.registry.or(inherited_reg);
+            let package = match &dep {
+                Dep::Path(_) => package,
+                _ => {
+                    let folder = &transitive_from_dir;
+                    let folder = folder.canonicalize().unwrap_or_else(|_| folder.clone());
+                    Some((name.clone(), folder))
+                }
+            };
             for (sub_name, sub_dep) in sub_manifest.deps {
-                queue.push_back((
-                    sub_name,
-                    sub_dep,
-                    transitive_from_dir.clone(),
-                    next_reg.clone(),
-                ));
+                queue.push_back(Named {
+                    name: sub_name,
+                    dep: sub_dep,
+                    from: transitive_from_dir.clone(),
+                    registry: next_reg.clone(),
+                    package: package.clone(),
+                });
             }
         }
     }

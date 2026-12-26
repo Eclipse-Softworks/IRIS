@@ -1,0 +1,12 @@
+// expect: E0406 at 8:9
+// message: for pattern mismatch: expected some
+// output: 4
+def main() -> i64 {
+    val found: list<option<i64>> = [some(4), none(), some(5)]
+    // Written for a list in which every element is there. The one that is not
+    // stops the program; it is not left out.
+    for some(n) in found {
+        println(n)
+    }
+    return 0
+}

@@ -1,0 +1,68 @@
+// Several threads read one list or map at the same time. Reading can give the
+// numbers in it boxes of their own; that was done by every thread at once, and
+// gave wrong elements or ended the program.
+
+def lists() -> i64 {
+    val bad = atomic(0)
+    for round in 0..400 {
+        val xs: list<i64> = list()
+        val ys: list<i64> = list()
+        val fs: list<f64> = list()
+        for i in 0..200 {
+            push(xs, i);
+            push(ys, i);
+            push(fs, to_f64(i) / 2.0)
+        }
+        par for i in 0..8 {
+            val part = list_slice(xs, i, i + 5)
+            if len(part) != 5 || part[2] != i + 2 { atomic_add(bad, 1) }
+            if xs[i + 100] != i + 100 { atomic_add(bad, 1) }
+            if !(xs == ys) { atomic_add(bad, 1) }
+            if len(list_concat(xs, ys)) != 400 { atomic_add(bad, 1) }
+            if list_slice(fs, i, i + 2)[1] != to_f64(i + 1) / 2.0 { atomic_add(bad, 1) }
+            if fs[i] != to_f64(i) / 2.0 { atomic_add(bad, 1) }
+        }
+        // It is still a list to change once the loop is over.
+        push(xs, 7)
+        xs[0] = 5
+        if xs[200] != 7 || xs[0] != 5 || len(xs) != 201 { atomic_add(bad, 1) }
+    }
+    return atomic_load(bad)
+}
+
+def emptied() -> i64 {
+    val bad = atomic(0)
+    val xs: list<i64> = list()
+    for round in 0..50 {
+        for i in 0..20 { push(xs, round + i) }
+        par for i in 0..8 {
+            if list_slice(xs, i, i + 1)[0] != round + i { atomic_add(bad, 1) }
+        }
+        while len(xs) > 0 { pop(xs) }
+    }
+    return atomic_load(bad)
+}
+
+def maps() -> i64 {
+    val bad = atomic(0)
+    for round in 0..200 {
+        val m: map<i64, i64> = map()
+        for i in 0..50 { map_set(m, i, i * 2) }
+        par for i in 0..8 {
+            if unwrap(map_get(m, i)) != i * 2 { atomic_add(bad, 1) }
+            val values = map_values(m)
+            if len(values) != 50 || values[i] != i * 2 { atomic_add(bad, 1) }
+        }
+        map_set(m, 3, 1)
+        if unwrap(map_get(m, 3)) != 1 || map_len(m) != 50 { atomic_add(bad, 1) }
+    }
+    return atomic_load(bad)
+}
+
+def main() -> i64 {
+    assert(lists() == 0)
+    assert(emptied() == 0)
+    assert(maps() == 0)
+    println("shared reads ok")
+    return 0
+}

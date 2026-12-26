@@ -399,7 +399,7 @@ pub def py_call(module: &str, func: &str, args: &str) -> str effect ffi, alloc {
 }
 
 // `text` as Python writes it.
-def py_text(text: &str) -> str effect alloc {
+def py_text(text: &str) -> str {
     val bare = str_replace(str_replace(text, "\\", "\\\\"), "'", "\\'")
     return "'" + str_replace(str_replace(bare, "\n", "\\n"), "\r", "\\r") + "'"
 }

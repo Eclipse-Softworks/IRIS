@@ -67,6 +67,18 @@ impl<'a> Code<'a> {
         }
     }
 
+    /// Whether it runs for its effect where nothing takes its value.
+    fn runs_for_effect(self) -> bool {
+        use super::generics::{block_runs_for_effect, runs_for_effect};
+        use super::thir_bridge::{thir_block_to_ast, thir_to_ast};
+        match self {
+            Code::Ast(e) => runs_for_effect(e),
+            Code::AstBlock(b) => block_runs_for_effect(b),
+            Code::Thir(e) => runs_for_effect(&thir_to_ast(e)),
+            Code::ThirBlock(b) => block_runs_for_effect(&thir_block_to_ast(b)),
+        }
+    }
+
     pub(super) fn span(self) -> Span {
         match self {
             Code::Ast(e) => e.span(),
@@ -406,6 +418,18 @@ impl<'m> Lowerer<'m> {
         returns: Option<IrType>,
     ) -> Result<IrType, LowerError> {
         self.current_return_ty = returns.clone();
+        // `|x: f64| { println(x) }` where a `|f64| -> unit` is wanted: as at
+        // the end of a function, the last value is dropped.
+        let nothing = returns.clone().filter(super::types::is_unit_type);
+        if let Some(nothing) = nothing.filter(|_| body.runs_for_effect()) {
+            self.lower_code(body, false)?;
+            if !self.has_left() {
+                self.leave_function(&[])?;
+            }
+            self.builder
+                .push_instr(IrInstr::Return { values: vec![] }, None);
+            return Ok(nothing);
+        }
         let value = self.wanting(returns.as_ref(), |this| this.lower_value(body))?;
         let (value, ty) = self
             .give(Some(value), returns.as_ref(), body.span())?

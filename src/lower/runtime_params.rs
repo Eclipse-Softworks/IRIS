@@ -207,6 +207,7 @@ pub(crate) fn runtime_builtin_params(name: &str) -> Option<RtSig> {
         "datetime_now"
         | "datetime_timestamp"
         | "cwd"
+        | "db_error"
         | "random"
         | "random_seed"
         | "thread_count"

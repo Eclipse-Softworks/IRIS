@@ -521,6 +521,7 @@ impl EffectRegistry {
                 "db_query",
                 "db_query_params",
                 "db_exec_params",
+                "db_error",
             ],
             EffectRow::from_strs(&["ffi", "alloc"]),
         );

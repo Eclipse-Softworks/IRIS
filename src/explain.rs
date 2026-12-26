@@ -138,10 +138,10 @@ const ENTRIES: &[Entry] = &[
     Entry {
         code: "E0108",
         title: "Rejected Construct",
-        what: "The program is well-formed but breaks a rule the language enforces on purpose, such as sharing mutable state with a spawned task.",
-        wrong: "var n = 0\nspawn { n = n + 1 }",
-        right: "val c: chan<i64> = chan()\nspawn { send(c, 1) }",
-        fix: "Follow the rule in the message; for concurrency, communicate through channels.",
+        what: "The program is well-formed but breaks a rule the language enforces on purpose. Most often, one thread changes what another may be using: a `var` at the top level of the file, or a list around a `par for`.",
+        wrong: "var log: list<i64> = list()\n\npar for i in 0..9 { push(log, i) }",
+        right: "var log: mutex<list<i64>> = mutex_new(list())\n\npar for i in 0..9 {\n    val lines = mutex_lock(log)\n    push(lines, i)\n    mutex_unlock(log)\n}",
+        fix: "Follow the rule in the message. For threads, use an `atomic` for a number, a `mutex` for a list or a record, or send values over a channel. `task_group_join` ends the threads of a group, and after it their state is yours again.",
     },
     Entry {
         code: "E0109",
@@ -651,6 +651,14 @@ big + 1",
         wrong: "var sum = 0.0\nxs.each(|x: f64| { sum = sum + x })\nprintln(sum)   // 0",
         right: "var sum = 0.0\nfor x in xs { sum = sum + x }\nprintln(sum)",
         fix: "Use a loop, or give the closure a `&mut` parameter. From a `spawn` block, send the value over a channel; in a `par for`, use an `atomic`. If the copy is meant, name it inside the closure: `var n = n`.",
+    },
+    Entry {
+        code: "W0006",
+        title: "Name of Two Files",
+        what: "A warning, not an error: the program is built. Two of the files brought export the name used here. It means the item of the file that is brought first, so changing the order of the `bring` lines would change the program.",
+        wrong: "bring \"circle.iris\"\nbring \"square.iris\"   // both have an `area`\n\nval a = area(3)        // circle's",
+        right: "val a = square.area(3)",
+        fix: "Write the file's name before the item: `circle.area` or `square.area`.",
     },
     // ── host ───────────────────────────────────────────────────────────
     Entry {

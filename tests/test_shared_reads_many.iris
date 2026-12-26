@@ -1,0 +1,60 @@
+// Twelve passes of a `par for` read the same lists, maps and records with most of
+// the functions that only read, and each of them must see what is there.
+bring std.json
+bring std.set
+bring std.string
+
+record P { name: str, xs: list<i64>, tags: list<str>, m: map<str, i64>, o: option<i64> }
+choice Shape { Dot, Circle(f64), Rect(f64, f64) }
+
+def area(s: &Shape) -> f64 { return when s { Shape.Dot => 0.0, Shape.Circle(r) => r * r, Shape.Rect(a, b) => a * b } }
+
+def main() -> i64 {
+    val bad = atomic(0)
+    for round in 0..40 {
+        val ints: list<i64> = list()
+        val fs: list<f64> = list()
+        val words: list<str> = list()
+        val flags: list<bool> = list()
+        val pairs: list<(i64, str)> = list()
+        val shapes: list<Shape> = [Shape.Dot, Shape.Circle(2.0), Shape.Rect(2.0, 3.0)]
+        val m: map<i64, i64> = map()
+        val ms: map<str, list<i64>> = map()
+        for i in 0..60 {
+            push(ints, 59 - i); push(fs, to_f64(i) / 4.0); push(words, "w" + to_str(i % 7)); push(flags, i % 3 == 0)
+            push(pairs, (i, to_str(i))); map_set(m, i, i * 3); map_set(ms, "k" + to_str(i), [i, i + 1])
+        }
+        val p = P { name: "p", xs: ints.clone(), tags: words.clone(), m: map(), o: some(5) }
+        map_set(p.m, "a", 1)
+        val scale = 3
+        val times = |x: i64| x * scale
+        par for t in 0..12 {
+            var ok = true
+            ok = ok && list_sorted(ints)[t] == t
+            ok = ok && list_contains(ints, t) && !list_contains(ints, 100)
+            ok = ok && list_index_of(ints, 59 - t) == t
+            ok = ok && len(list_unique(words)) == 7
+            ok = ok && join(words, "").starts_with("w0w1")
+            ok = ok && len(to_str(fs)) > 100 && len(to_str(flags)) > 100
+            ok = ok && list_max(ints) == 59 && list_sum(fs) == 442.5
+            ok = ok && unwrap(map_get(m, t)) == t * 3 && len(map_entries(m)) == 60
+            ok = ok && unwrap(map_get(ms, "k" + to_str(t)))[1] == t + 1
+            ok = ok && pairs[t].1 == to_str(t) && len(list_reverse(pairs)) == 60
+            ok = ok && area(&shapes[t % 3]) == [0.0, 4.0, 6.0][t % 3]
+            ok = ok && len(p.xs) == 60 && p.xs[t] == 59 - t && p.tags[t] == words[t] && unwrap(p.o) == 5
+            ok = ok && map_len(p.m) == 1 && len(to_str(p)) > 50
+            ok = ok && times(t) == t * 3
+            ok = ok && list_map(ints, |x: i64| x + t)[0] == 59 + t
+            ok = ok && len(list_filter(ints, |x: i64| x < t)) == t
+            ok = ok && ints == p.xs && !(ints == list_slice(ints, 1, 60))
+            ok = ok && len(list_zip(ints, words)) == 60
+            for x in ints { if x < 0 { ok = false } }
+            if !ok { atomic_add(bad, 1) }
+        }
+        push(ints, 1); push(fs, 1.0); push(p.xs, 4)
+        if len(ints) != 61 || len(p.xs) != 61 { atomic_add(bad, 1) }
+    }
+    println(atomic_load(bad))
+    assert(atomic_load(bad) == 0)
+    return 0
+}

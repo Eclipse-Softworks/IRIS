@@ -108,6 +108,7 @@ completion datetime_format
 completion datetime_now
 completion datetime_timestamp
 completion db_close
+completion db_error
 completion db_exec
 completion db_exec_params
 completion db_open
@@ -436,6 +437,7 @@ effects datetime_format alloc, time
 effects datetime_now alloc, time
 effects datetime_timestamp time
 effects db_close ffi
+effects db_error alloc, ffi
 effects db_exec ffi
 effects db_exec_params alloc, ffi
 effects db_open ffi
@@ -882,7 +884,8 @@ explain E0900
 explain E0901
 explain E0902
 explain W0005
-stdlib-api sha256 2448e1da78ed979d7bd7a7254d73d608aa292e00c522abee82ee64ad50606fa5
+explain W0006
+stdlib-api sha256 6221933d071cae6fc513c0952522cd4e2bfd3ead8f61d8ac212dc59cdccfb1ee
 symbol ! Bang
 symbol != NotEq
 symbol % Percent

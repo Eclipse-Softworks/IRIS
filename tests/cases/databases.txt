@@ -155,3 +155,48 @@ def main() -> i64 {
 0
 [["200", "34900"]]
 0
+
+=== `db_error` tells a failure from an empty result
+--- main.iris
+def main() -> i64 {
+    val db = db_open(":memory:")
+    println("[" + db_error() + "]")
+    println(db_exec(db, "create table t (a integer primary key, b text not null)"))
+    println(len(db_query(db, "select * from t")))
+    println("[" + db_error() + "]")
+    println(len(db_query(db, "select * from missing")))
+    println(db_error())
+    println(db_exec(db, "insert into t values (1, null)"))
+    println(db_error())
+    val one: list<str> = ["x"]
+    println(len(db_query_params(db, "select ?, ?", one)))
+    println(db_error())
+    println(len(db_query(db, "select 1; select 2")))
+    println(db_error())
+    println(db_exec(99, "select 1"))
+    println(db_error())
+    println(db_close(db))
+    println("[" + db_error() + "]")
+    println(db_close(db))
+    println(db_error())
+    0
+}
+--- prints
+[]
+0
+0
+[]
+0
+no such table: missing
+-1
+NOT NULL constraint failed: t.b
+0
+there must be one value for each `?`
+0
+only one statement can run at a time
+-1
+no open database has this handle
+0
+[]
+-1
+no open database has this handle

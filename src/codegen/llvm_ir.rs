@@ -251,6 +251,10 @@ thread_local! {
     /// `find_array_views`.
     static ARRAY_VIEWS: std::cell::RefCell<HashSet<ValueId>> =
         std::cell::RefCell::new(HashSet::new());
+    /// The program starts threads, so another one may change a number of its
+    /// state: every read of it is a read of memory. `while !stop {}` read
+    /// `stop` once and never ended.
+    static STATE_IS_SHARED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A fixed array of scalars: held in stack storage, passed as a pointer to it.
@@ -265,18 +269,29 @@ pub(super) fn scalar_array_parts(ty: &IrType) -> Option<(&IrType, usize)> {
 /// at the top level is set before the program runs and released after it, so
 /// a state variable holding a record or a list does not outlive the program
 /// (known-issues #215).
+///
+/// Threads that still run when `main` ends get a moment to finish first.
 fn state_calls(module: &IrModule) -> (&'static str, &'static str) {
     let has_state = !module.state_vars().is_empty()
         && module
             .function_by_name(crate::ir::module::STATE_INIT_FN)
             .is_some();
-    if has_state {
-        (
+    let starts_threads =
+        |i: &IrInstr| matches!(i, IrInstr::Spawn { .. } | IrInstr::TaskGroupSpawn { .. });
+    let mut instrs = (module.functions().iter())
+        .flat_map(|f| f.blocks())
+        .flat_map(|b| &b.instrs);
+    match (has_state, instrs.any(starts_threads)) {
+        (true, true) => (
+            "  call void @__iris_state_ctor()\n",
+            "  call void @iris_end_program(ptr @__iris_state_dtor)\n",
+        ),
+        (true, false) => (
             "  call void @__iris_state_ctor()\n",
             "  call void @__iris_state_dtor()\n",
-        )
-    } else {
-        ("", "")
+        ),
+        (false, true) => ("", "  call void @iris_end_program(ptr null)\n"),
+        (false, false) => ("", ""),
     }
 }
 
@@ -748,10 +763,15 @@ pub(crate) fn emit_llvm_ir_for_named_eval_with_target(
 
     // Append the eval wrapper.
     let (state_ctor_call, state_dtor_call) = state_calls(module);
+    // What the threads still say comes before the result, as interpreted.
+    let threads_end = match state_dtor_call.contains("@iris_end_program") {
+        true => "  call void @iris_end_program(ptr null)\n",
+        false => "",
+    };
     use std::fmt::Write as _;
     let _ = writeln!(
         base,
-        "\ndefine i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}{call_line}\n{print_line}\n{state_dtor_call}  ret i32 0\n}}\n",
+        "\ndefine i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}{call_line}\n{threads_end}{print_line}\n{state_dtor_call}  ret i32 0\n}}\n",
     );
 
     Ok(embed_security_policy_in_ir(
@@ -1079,6 +1099,16 @@ fn emit_llvm_ir_impl(
     // handoff, and a constructor that runs the initializer before `main`.
     // (A JIT host calls the initializer itself; on a bare-metal target,
     // whose startup code runs no constructors, the embedded entry does.)
+    let starts_threads = |i: &IrInstr| {
+        matches!(
+            i,
+            IrInstr::Spawn { .. } | IrInstr::TaskGroupSpawn { .. } | IrInstr::ParFor { .. }
+        )
+    };
+    let mut instrs = (module.functions().iter())
+        .flat_map(|f| f.blocks())
+        .flat_map(|b| &b.instrs);
+    STATE_IS_SHARED.set(instrs.any(starts_threads));
     for (name, ty) in module.state_vars() {
         writeln!(
             out,
@@ -10924,7 +10954,20 @@ fn emit_state_builtin(
             .get(&result)
             .cloned()
             .unwrap_or_else(|| llvm_type_complete(result_ty).unwrap_or_else(|_| "i64".to_owned()));
-        writeln!(out, "  %v{r} = load {ty}, ptr {global}")?;
+        match shared_number(&ty) {
+            Some((held, align)) if held == ty => writeln!(
+                out,
+                "  %v{r} = load atomic {ty}, ptr {global} monotonic, align {align}"
+            )?,
+            Some((held, align)) => {
+                writeln!(
+                    out,
+                    "  %v{r}.held = load atomic {held}, ptr {global} monotonic, align {align}"
+                )?;
+                writeln!(out, "  %v{r} = trunc {held} %v{r}.held to {ty}")?;
+            }
+            None => writeln!(out, "  %v{r} = load {ty}, ptr {global}")?,
+        }
         return Ok(());
     }
     let value = *args.get(1).ok_or_else(|| CodegenError::Unsupported {
@@ -10957,10 +11000,39 @@ fn emit_state_builtin(
             writeln!(out, "  store ptr {stored}, ptr {global}")?;
             writeln!(out, "  call void @iris_release_kind(ptr {old}, i32 {kind})")?;
         }
-        _ => writeln!(out, "  store {llvm_ty} {stored}, ptr {global}")?,
+        _ => match shared_number(&llvm_ty) {
+            Some((held, align)) if held == llvm_ty => writeln!(
+                out,
+                "  store atomic {llvm_ty} {stored}, ptr {global} monotonic, align {align}"
+            )?,
+            Some((held, align)) => {
+                writeln!(out, "  %v{r}.held = zext {llvm_ty} {stored} to {held}")?;
+                writeln!(
+                    out,
+                    "  store atomic {held} %v{r}.held, ptr {global} monotonic, align {align}"
+                )?;
+            }
+            None => writeln!(out, "  store {llvm_ty} {stored}, ptr {global}")?,
+        },
     }
     writeln!(out, "  %v{r} = add i64 0, 0")?;
     Ok(())
+}
+
+/// How a number of type `ty` that several threads use is held in memory: the
+/// type and its alignment. `None` where one thread uses it.
+fn shared_number(ty: &str) -> Option<(&str, u32)> {
+    if !STATE_IS_SHARED.get() {
+        return None;
+    }
+    Some(match ty {
+        "i1" => ("i8", 1),
+        "i8" => ("i8", 1),
+        "i16" | "half" | "bfloat" => (ty, 2),
+        "i32" | "float" => (ty, 4),
+        "i64" | "double" => (ty, 8),
+        _ => return None,
+    })
 }
 
 /// How a value of `ty` travels through a task frame slot or task result.

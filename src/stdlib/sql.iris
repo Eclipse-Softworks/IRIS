@@ -18,7 +18,8 @@ pub def sql_exec(db : i64, sql : &str) -> i64 effect ffi {
 
 /// Execute a SQL query (SELECT) and return all rows.
 /// Each row is a `list<str>` of column values.
-/// Returns empty list on error or no rows.
+/// Returns an empty list if there are no rows, and also on an error:
+/// `sql_error()` tells which.
 pub def sql_query(db : i64, sql : &str) -> list<list<str>> effect ffi, alloc {
     db_query(db, sql)
 }
@@ -27,6 +28,11 @@ pub def sql_query(db : i64, sql : &str) -> list<list<str>> effect ffi, alloc {
 /// `params` are bound to `?` placeholders in the SQL string.
 pub def sql_query_params(db : i64, sql : &str, params : &list<str>) -> list<list<str>> effect ffi, alloc {
     db_query_params(db, sql, params)
+}
+
+/// Why the last database call of this thread failed; empty if it worked.
+pub def sql_error() -> str effect ffi, alloc {
+    db_error()
 }
 
 /// Close a database handle.

@@ -2,6 +2,7 @@
 //! parameters. `iris_db_open` and what follows it in `iris_runtime.c` do the
 //! same with the SQLite of the machine.
 
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::types::{Value as SqlValue, ValueRef};
@@ -25,9 +26,43 @@ fn place(handle: i64) -> Option<usize> {
     usize::try_from(handle).ok()?.checked_sub(1)
 }
 
-/// Runs `work` on an open database. `None` is any failure.
-fn with<T>(handle: i64, work: impl FnOnce(&Connection) -> Option<T>) -> Option<T> {
-    let shared = table().get(place(handle)?)?.clone()?;
+thread_local! {
+    /// Why the last call of this thread failed; empty if it did not.
+    static FAILURE: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+const NO_HANDLE: &str = "no open database has this handle";
+
+pub(super) fn error() -> String {
+    FAILURE.with(|f| f.borrow().clone())
+}
+
+/// What a call gives, and nothing of why it failed: that is kept.
+fn noted<T>(done: Result<T, String>) -> Option<T> {
+    let (value, why) = match done {
+        Ok(value) => (Some(value), String::new()),
+        Err(why) => (None, why),
+    };
+    FAILURE.with(|f| *f.borrow_mut() = why);
+    value
+}
+
+/// SQLite's own words, as `sqlite3_errmsg` has them.
+fn told(error: rusqlite::Error) -> String {
+    match error {
+        rusqlite::Error::SqliteFailure(_, Some(message)) => message,
+        rusqlite::Error::SqlInputError { msg, .. } => msg,
+        rusqlite::Error::InvalidParameterCount(..) => {
+            "there must be one value for each `?`".to_owned()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Runs `work` on an open database.
+fn with<T>(handle: i64, work: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+    let shared = place(handle).and_then(|at| table().get(at)?.clone());
+    let shared = shared.ok_or(NO_HANDLE)?;
     let conn = shared.lock().unwrap_or_else(|e| e.into_inner());
     work(&conn)
 }
@@ -38,7 +73,7 @@ pub(super) fn open(path: &str) -> Result<i64, SecurityError> {
         check_fs_read(path)?;
         check_fs_write(path)?;
     }
-    let Ok(conn) = Connection::open(path) else {
+    let Some(conn) = noted(Connection::open(path).map_err(told)) else {
         return Ok(0);
     };
     let mut open = table();
@@ -48,28 +83,29 @@ pub(super) fn open(path: &str) -> Result<i64, SecurityError> {
 
 pub(super) fn close(handle: i64) -> i64 {
     let taken = place(handle).and_then(|at| table().get_mut(at)?.take());
-    status(taken.map(|_| ()))
+    status(taken.map(|_| ()).ok_or_else(|| NO_HANDLE.to_owned()))
 }
 
-fn status(done: Option<()>) -> i64 {
-    match done {
+fn status(done: Result<(), String>) -> i64 {
+    match noted(done) {
         Some(()) => 0,
         None => -1,
     }
 }
 
 pub(super) fn exec(handle: i64, sql: &str) -> i64 {
-    status(with(handle, |conn| conn.execute_batch(sql).ok()))
+    status(with(handle, |conn| conn.execute_batch(sql).map_err(told)))
 }
 
 /// The one statement of `sql`. More than one is a failure: only the first
 /// would run.
-fn single<'c>(conn: &'c Connection, sql: &str) -> Option<Statement<'c>> {
+fn single<'c>(conn: &'c Connection, sql: &str) -> Result<Statement<'c>, String> {
     let mut batch = Batch::new(conn, sql);
-    let first = batch.next().ok()??;
-    match batch.next() {
-        Ok(None) => Some(first),
-        _ => None,
+    let first = batch.next().map_err(told)?;
+    let first = first.ok_or("there is no statement to run")?;
+    match batch.next().map_err(told)? {
+        None => Ok(first),
+        Some(_) => Err("only one statement can run at a time".to_owned()),
     }
 }
 
@@ -77,27 +113,29 @@ pub(super) fn exec_params(handle: i64, sql: &str, params: &IrValue) -> i64 {
     status(with(handle, |conn| {
         let mut statement = single(conn, sql)?;
         // `query` checks that there is one value for each `?`.
-        let mut rows = statement.query(params_from_iter(values(params))).ok()?;
-        rows.next().ok().map(|_| ())
+        let bound = params_from_iter(values(params));
+        let mut rows = statement.query(bound).map_err(told)?;
+        rows.next().map(|_| ()).map_err(told)
     }))
 }
 
 /// The rows, each a list with the text of its columns.
 pub(super) fn query(handle: i64, sql: &str, params: Option<&IrValue>) -> IrValue {
-    let rows = with(handle, |conn| {
+    let mut all = Vec::new();
+    let done = with(handle, |conn| {
         let mut statement = single(conn, sql)?;
         let columns = statement.column_count();
         let bound = params.map(values).unwrap_or_default();
-        let mut rows = statement.query(params_from_iter(bound)).ok()?;
-        let mut all = Vec::new();
-        while let Ok(Some(row)) = rows.next() {
+        let mut rows = statement.query(params_from_iter(bound)).map_err(told)?;
+        while let Some(row) = rows.next().map_err(told)? {
             let texts =
                 (0..columns).map(|i| IrValue::Str(row.get_ref(i).map_or(String::new(), text)));
             all.push(list(texts.collect()));
         }
-        Some(all)
+        Ok(())
     });
-    list(rows.unwrap_or_default())
+    noted(done);
+    list(all)
 }
 
 fn list(items: Vec<IrValue>) -> IrValue {

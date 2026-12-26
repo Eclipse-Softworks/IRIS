@@ -30,7 +30,7 @@ def main() -> i64 {
     assert(average([]) == 0.0)
     assert(average([1.0, 2.0]) == 1.5)
 
-    // Every number type has a sum of its own type.
+    // The sum of a list is an `f64`, whatever kind of number it holds.
     val small: list<u8> = [100, 55, 100]
     assert(list_sum(small) == 255.0)
     val signed: list<i8> = [-100, 28]

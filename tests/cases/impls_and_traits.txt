@@ -1140,8 +1140,13 @@ def main() -> i64 {
     println(ys[0].area());
     0
 }
---- refused
-E0202 at 29:15: this value is `Sq<i64>`, but a `Ci` is needed here
+--- prints
+16
+6
+9
+25
+3
+4
 
 === modbare
 --- main.iris

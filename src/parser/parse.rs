@@ -1251,7 +1251,7 @@ impl<'t> Parser<'t> {
             source_lines: None,
             is_trial: false,
             private_items: std::collections::HashSet::new(),
-            private_uses: Vec::new(),
+            name_uses: crate::compiler::which_file::NameUses::default(),
             module_brings: std::collections::HashMap::new(),
             enums,
             structs,
@@ -2066,6 +2066,7 @@ impl<'t> Parser<'t> {
             methods,
             span: start.merge(end),
             doc_comment: None,
+            file: String::new(),
         })
     }
 
@@ -4519,11 +4520,14 @@ impl<'t> Parser<'t> {
     fn parse_for_stmt(&mut self) -> Result<AstStmt, ParseError> {
         let start = self.current_span();
         self.expect(&Token::For)?;
-        // Optional label: `for label var in ...`
+        // Optional label: `for label var in ...`. `for some(x) in ...` has none.
+        let wraps = |name: &String| matches!(name.as_str(), "some" | "ok" | "err");
         let label = if matches!(self.peek_tok(), Token::Ident(_))
             && !matches!(self.peek_next_tok(), Token::In)
         {
-            if matches!(self.peek_next_tok(), Token::Ident(_) | Token::LParen) {
+            let wrapped = matches!(self.peek_next_tok(), Token::LParen)
+                && matches!(self.peek_tok(), Token::Ident(name) if wraps(name));
+            if !wrapped && matches!(self.peek_next_tok(), Token::Ident(_) | Token::LParen) {
                 Some(self.expect_ident()?.name)
             } else {
                 None

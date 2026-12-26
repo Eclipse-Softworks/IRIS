@@ -49,6 +49,7 @@ mod ranges;
 mod rebound;
 mod recursive;
 mod runtime_params;
+mod slope;
 mod static_asserts;
 mod taped;
 mod thir_bridge;
@@ -165,6 +166,7 @@ pub(crate) fn runtime_builtin(name: &str) -> Option<(&'static str, IrType)> {
         "datetime_format" => Some(("datetime_format", IrType::Str)),
         // OS / Path (path_exists is in stdlib fs.iris)
         "cwd" => Some(("cwd", IrType::Str)),
+        "db_error" => Some(("db_error", IrType::Str)),
         "list_dir" => Some(("listdir", IrType::List(Box::new(IrType::Str)))),
         "path_join" => Some(("path_join", IrType::Str)),
         "mkdir" => Some(("mkdir", IrType::Scalar(DType::Bool))),
@@ -628,6 +630,12 @@ thread_local! {
     /// `par for` body) was written in, so that its code counts as that
     /// function's module (#199).
     static LAMBDA_OWNERS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    /// The brought files, by the names their items' full names begin with. The
+    /// other modules of `CURRENT_MODULE_BRINGS` are `mod` blocks.
+    static CURRENT_FILES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// The file or block that has a method, where its full name begins with
+    /// another one's: `container__Sized__list__size` may be the program's.
+    static METHOD_FILES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
     /// Names of the methods some impl declares with `self: &mut T`: a call
     /// `x.m()` to one lends `x` mutably, as `&mut x` would (#194).
     static CURRENT_MUT_SELF_METHODS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
@@ -661,7 +669,7 @@ fn thir_effect_free(e: &crate::thir::ThirExpr) -> bool {
     }
 }
 
-/// What `&mut x` of such an `x` lends is what `x` refers to.
+/// Whether a variable of this type refers to another one, which it can change.
 fn is_reference(ty: &IrType) -> bool {
     matches!(ty, IrType::MutRef(_) | IrType::Slice { is_mut: true, .. })
 }
@@ -1033,6 +1041,53 @@ pub(crate) fn note_lambda_owner(lambda: &str, owner: &str) {
     });
 }
 
+/// Notes that the method with the full name `full` is written in `file`.
+pub(crate) fn note_method_file(full: &str, file: &str) {
+    if module_of_fn(full).unwrap_or_default() != file {
+        METHOD_FILES.with(|m| m.borrow_mut().insert(full.to_owned(), file.to_owned()));
+    }
+}
+
+/// The file noted for the method `full`, or for the one it is an instance of.
+fn method_file(full: &str) -> Option<String> {
+    METHOD_FILES.with(|m| {
+        let noted = m.borrow();
+        if let Some(file) = noted.get(full) {
+            return Some(file.clone());
+        }
+        let instance_of = |method: &str| {
+            let rest = full.strip_prefix(method);
+            rest.is_some_and(|rest| rest.starts_with("__"))
+        };
+        noted
+            .iter()
+            .filter(|(method, _)| instance_of(method))
+            .max_by_key(|(method, _)| method.len())
+            .map(|(_, file)| file.clone())
+    })
+}
+
+/// The functions that `x.method()` can mean in the code of `from_fn`, where
+/// no type has such a method: those of its own file, and of the `mod` block it
+/// is in. `twice` was looked for in the program alone, so a file that calls
+/// `4.twice()` for its own `twice` could be run, but not brought.
+pub(crate) fn extensions_in_sight(from_fn: &str, method: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut here = module_of_fn(from_fn);
+    while let Some(file) = here {
+        names.push(format!("{file}__{method}"));
+        if CURRENT_FILES.with(|f| f.borrow().contains(&file)) {
+            return names;
+        }
+        here = file.rsplit_once("__").map(|(outer, _)| outer.to_owned());
+    }
+    // In a block, the name of a built-in means that (#199).
+    if names.is_empty() || !typeck::is_builtin_call_name(method) {
+        names.push(method.to_owned());
+    }
+    names
+}
+
 thread_local! {
     /// The function being checked or lowered is a brought module's. A bare
     /// name there is something that module brings, not the program's.
@@ -1091,6 +1146,9 @@ pub(crate) fn module_of_fn(fn_name: &str) -> Option<String> {
         }
     }
     let fn_name = fn_name.as_str();
+    if let Some(file) = method_file(fn_name) {
+        return (!file.is_empty()).then_some(file);
+    }
     CURRENT_MODULE_BRINGS.with(|m| {
         m.borrow()
             .keys()
@@ -1423,6 +1481,7 @@ pub fn lower(ast: &AstModule, module_name: &str) -> Result<IrModule, LowerError>
     CURRENT_MODULE_BRINGS.with(|m| {
         *m.borrow_mut() = ast.module_brings.clone();
     });
+    CURRENT_FILES.with(|f| *f.borrow_mut() = ast.name_uses.files.clone());
     struct ScopeGuard;
     impl Drop for ScopeGuard {
         fn drop(&mut self) {
@@ -1441,6 +1500,8 @@ pub fn lower(ast: &AstModule, module_name: &str) -> Result<IrModule, LowerError>
                 m.borrow_mut().clear();
             });
             LAMBDA_OWNERS.with(|o| o.borrow_mut().clear());
+            METHOD_FILES.with(|m| m.borrow_mut().clear());
+            CURRENT_FILES.with(|f| f.borrow_mut().clear());
         }
     }
     let _guard = ScopeGuard;
@@ -2216,6 +2277,7 @@ pub fn lower(ast: &AstModule, module_name: &str) -> Result<IrModule, LowerError>
                     if let Some(types) = lowered_params {
                         impl_method_param_types.insert(template_name.clone(), types);
                     }
+                    note_method_file(&template_name, &impl_def.file);
                     CURRENT_METHOD_ASTS.with(|m| {
                         let ast = template_ast.clone();
                         m.borrow_mut().insert(template_name.clone(), ast);
@@ -2427,6 +2489,7 @@ pub fn lower(ast: &AstModule, module_name: &str) -> Result<IrModule, LowerError>
                     }
                 }
             }
+            note_method_file(&renamed.name.name, &impl_def.file);
             CURRENT_METHOD_ASTS.with(|m| {
                 let declared = crate::parser::ast::AstFunction {
                     params: renamed.params.clone(),
@@ -3740,15 +3803,17 @@ impl<'m> Lowerer<'m> {
         }
     }
 
-    /// E0128: `val r = &mut h.n` keeps a reference to a copy of the field;
-    /// only a call's argument is copied back (#193).
+    /// E0128: `return &mut h.n` would give a reference to a copy of the field.
+    /// A call's argument is copied back (#193), and `val r = &mut h.n` is
+    /// another name for the field (`compiler::kept_parts`).
     fn unlent_part_ref(span: Span) -> LowerError {
         LowerError::rich(
             "E0128",
             crate::diagnostics::Diagnostic::error(
-                "`&mut` of a field or element can only be passed straight to a call".to_string(),
+                "`&mut` of a field or element can only be kept in a `val` or passed to a call"
+                    .to_string(),
             )
-            .with_primary_span(span.start.0, span.end.0, Some("lent here, to no call".into()))
+            .with_primary_span(span.start.0, span.end.0, Some("this one would go further".into()))
             .with_help("change it in place (`h.n += 1`), or pass `&mut h.n` to the function that changes it"),
         )
     }
@@ -3950,15 +4015,40 @@ impl<'m> Lowerer<'m> {
         expected_ty: Option<&IrType>,
     ) -> Result<(ValueId, IrType), LowerError> {
         if let Some(expected @ IrType::MutRef(_)) = expected_ty {
-            let arg = self.lower_expr_keep_ref(expr)?;
+            let arg = self.wanting(expected_ty, |this| this.lower_expr_keep_ref(expr))?;
             Self::check_mut_argument(&arg.1, expected, expr.span())?;
             Ok(arg)
         } else if matches!(expected_ty, Some(IrType::Slice { is_mut: true, .. })) {
-            let (v, t) = self.lower_expr_keep_ref(expr)?;
+            let (v, t) = self.wanting(expected_ty, |this| this.lower_expr_keep_ref(expr))?;
             Ok(self.lend_as_slice(v, t))
         } else {
             let (v, t) = self.wanting(expected_ty, |this| this.lower_expr(expr))?;
             self.coerce_to_elem(expected_ty, v, t, expr.span())
+        }
+    }
+
+    /// Whether `&mut x`, for an `x` that holds a reference of the type `held`,
+    /// passes that reference on, as `bump(&mut x)` does for an `x: &mut i64`.
+    /// Only where one reference is asked for: `&mut x` is a `&mut &mut i64`
+    /// otherwise.
+    fn lends_on(&self, held: &IrType) -> bool {
+        is_reference(held)
+            && match self.wanted() {
+                Some(IrType::MutRef(inner)) => !is_reference(inner),
+                Some(IrType::Slice { is_mut, .. }) => *is_mut,
+                _ => false,
+            }
+    }
+
+    /// What `&mut x` should give where a generic function takes a `&mut T`:
+    /// one reference, to a type not known yet.
+    fn loan_for(param: Option<&crate::parser::ast::AstParam>) -> Option<IrType> {
+        use crate::parser::ast::AstType;
+        match param.map(|p| &p.ty) {
+            Some(AstType::RefMut(to, _)) if !matches!(**to, AstType::RefMut(..)) => {
+                Some(IrType::MutRef(Box::new(IrType::Infer)))
+            }
+            _ => None,
         }
     }
 
@@ -3997,11 +4087,12 @@ impl<'m> Lowerer<'m> {
         expected_ty: Option<&IrType>,
     ) -> Result<(ValueId, IrType), LowerError> {
         if let Some(expected @ IrType::MutRef(_)) = expected_ty {
-            let arg = self.lower_thir_expr_keep_ref_req(expr)?;
+            let arg = self.wanting(expected_ty, |this| this.lower_thir_expr_keep_ref_req(expr))?;
             Self::check_mut_argument(&arg.1, expected, expr.span)?;
             Ok(arg)
         } else if matches!(expected_ty, Some(IrType::Slice { is_mut: true, .. })) {
-            let (v, t) = self.lower_thir_expr_keep_ref_req(expr)?;
+            let (v, t) =
+                self.wanting(expected_ty, |this| this.lower_thir_expr_keep_ref_req(expr))?;
             Ok(self.lend_as_slice(v, t))
         } else {
             let (v, t) = self.wanting(expected_ty, |this| this.lower_thir_expr_req(expr))?;
@@ -9387,7 +9478,7 @@ impl<'m> Lowerer<'m> {
                 if let Some(name) = crate::lower::rebound::unwrap_mut_borrow_target_ast(expr) {
                     let resolved = self.resolve_unqualified_name(name);
                     let cell = self.cell_vars.get(&resolved).cloned();
-                    if let Some((cell_val, elem_ty)) = cell.filter(|(_, ty)| !is_reference(ty)) {
+                    if let Some((cell_val, elem_ty)) = cell.filter(|(_, ty)| !self.lends_on(ty)) {
                         let (_, _, slot_proj) = self.resolve_ast_place(expr)?;
                         let mut_ref_ty = IrType::MutRef(Box::new(elem_ty));
                         return Ok(
