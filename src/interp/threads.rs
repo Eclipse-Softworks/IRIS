@@ -168,6 +168,8 @@ pub(super) struct Inherited {
     output: Option<Kept>,
     handlers: Handlers,
     program: Arc<Program>,
+    measured: crate::profiler::Joined,
+    plans: Option<Arc<super::fast::Plans>>,
 }
 
 impl Inherited {
@@ -176,6 +178,8 @@ impl Inherited {
             output: KEPT_OUTPUT.with_borrow(Clone::clone),
             handlers: HANDLERS.with_borrow(Clone::clone),
             program: PROGRAM.with_borrow(Clone::clone),
+            measured: crate::profiler::here(),
+            plans: super::fast::here(),
         }
     }
 
@@ -183,5 +187,7 @@ impl Inherited {
         KEPT_OUTPUT.set(self.output);
         HANDLERS.set(self.handlers);
         PROGRAM.set(self.program);
+        self.measured.enter();
+        super::fast::enter(self.plans);
     }
 }

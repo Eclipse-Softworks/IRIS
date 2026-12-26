@@ -1,0 +1,243 @@
+Arithmetic in loops and calls, which the interpreter has a quick way through:
+the same values, and the same errors at the same places.
+
+=== whole numbers at their limits
+--- main.iris
+def least() -> i64 { return -9223372036854775807 - 1 }
+def rest(a: i64, b: i64) -> i64 { return a % b }
+def quotient(a: i64, b: i64) -> i64 { return a / b }
+def main() -> i64 {
+    println(rest(least(), -1))
+    println(quotient(-7, 2))
+    println(rest(-7, 2))
+    println(rest(7, -2))
+    println(wrapping_add(9223372036854775807, 1))
+    println(wrapping_mul(least(), -1) == least())
+    println(shl(1, 65))
+    println(shr(-8, 1))
+    println(pow(3, 5))
+    println(min(least(), 4) == least())
+    println(band(12, 10) + bor(12, 10) + bxor(12, 10))
+    println(abs(-5))
+    0
+}
+--- prints
+0
+-3
+-1
+1
+-9223372036854775808
+true
+2
+-4
+243
+true
+28
+5
+
+=== numbers with a point, and those that are none
+--- main.iris
+def ratio(a: f64, b: f64) -> f64 { return a / b }
+def main() -> i64 {
+    val nan = ratio(0.0, 0.0)
+    val inf = ratio(1.0, 0.0)
+    println(nan == nan)
+    println(nan != nan)
+    println(nan < 1.0 || nan > 1.0 || nan <= 1.0 || nan >= 1.0)
+    println(inf > 1.0e308)
+    println(ratio(-1.0, inf) == 0.0)
+    println(ratio(7.5, 2.0) % 1.0)
+    println(nan to i64)
+    println(1.0e300 to i64)
+    println(-2.9 to i64)
+    println(9007199254740993 to f64 == 9007199254740992.0)
+    println(floor(-0.5) == 0.0)
+    println(round(2.5))
+    println(min(nan, 1.0) == 1.0)
+    0
+}
+--- prints
+false
+true
+false
+true
+true
+0.75
+0
+9223372036854775807
+-2
+true
+false
+3
+true
+
+=== other kinds of number go the usual way
+--- main.iris
+def main() -> i64 {
+    var a: i32 = 0
+    var b: u8 = 0
+    var c: f32 = 0.0
+    var d: u64 = 9223372036854775807
+    for i in 0..5 {
+        a = a + 1
+        b = b + 50
+        c = c + 0.1
+        d = d + 1
+    }
+    println(f"{a} {b} {d}")
+    println(c == 0.5)
+    0
+}
+--- prints
+5 250 9223372036854775812
+true
+
+=== an overflow far down in calls
+--- main.iris
+def grow(n: i64, by: i64) -> i64 {
+    if n == 0 { return by }
+    return grow(n - 1, by) * 3
+}
+def main() -> i64 {
+    println(grow(30, 2))
+    println(grow(50, 2))
+    0
+}
+--- stops
+411782264189298
+exit 101
+E0409 at 3:12: integer overflow in multiplication (8105110306037952534 * 3)
+
+=== a division by zero in a function that a loop calls
+--- main.iris
+def share(total: i64, by: i64) -> i64 { return total / by }
+def main() -> i64 {
+    var sum = 0
+    for i in 0..10 { sum = sum + share(100, 5 - i) }
+    println(sum)
+    0
+}
+--- stops
+exit 101
+E0402 at 1:48: division by zero
+
+=== an assertion in a function of numbers
+--- main.iris
+def half(n: i64) -> i64 {
+    assert(n % 2 == 0, f"{n} is odd")
+    return n / 2
+}
+def main() -> i64 {
+    var sum = 0
+    for i in 0..4 { sum = sum + half(i * 2) }
+    println(sum)
+    println(half(7))
+    0
+}
+--- stops
+6
+exit 101
+E0406 at 2:5: program panicked: assertion failed: 7 is odd
+
+=== swaps in a loop, and one variable from another
+--- main.iris
+def main() -> i64 {
+    var a = 1
+    var b = 2
+    var c = 3.5
+    var d = true
+    for i in 0..7 {
+        val t = a
+        a = b
+        b = t + a
+        c = if d { c * 2.0 } else { c - 1.0 }
+        d = !d
+    }
+    println(f"{a} {b} {c} {d}")
+    0
+}
+--- prints
+34 55 42 false
+
+=== lists, records, cells and closures among the numbers
+--- main.iris
+record Dot { x: f64, n: i64 }
+def bump(at: &mut i64, by: i64) -> unit { *at = *at + by }
+def total(xs: &list<f64>) -> f64 {
+    var sum = 0.0
+    for i in 0..len(xs) { sum = sum + xs[i] }
+    return sum
+}
+def main() -> i64 {
+    val xs: list<f64> = list()
+    var count = 0
+    for i in 0..10 {
+        push(xs, to_f64(i) * 0.5)
+        bump(&mut count, i)
+    }
+    xs[3] = 100.0
+    val dot = Dot { x: total(&xs), n: count }
+    val add = |v: i64| v + dot.n
+    var all = 0
+    for i in 0..3 { all = all + add(i) }
+    val grid: [i64; 4] = [1, 2, 3, 4]
+    for i in 0..4 { all = all + grid[i] * 10 }
+    val pair = (all, dot.x)
+    println(f"{pair.0} {pair.1} {pop(xs)} {len(xs)}")
+    0
+}
+--- prints
+238 121 4.5 9
+
+=== an index past the end of a list
+--- main.iris
+def main() -> i64 {
+    val xs = [1, 2, 3]
+    var sum = 0
+    for i in 0..5 { sum = sum + xs[i] }
+    println(sum)
+    0
+}
+--- stops
+exit 101
+E0403 at 4:27: index 3 is out of bounds for length 3
+
+=== calls that call each other
+--- main.iris
+def even(n: i64) -> bool { return if n == 0 { true } else { odd(n - 1) } }
+def odd(n: i64) -> bool { return if n == 0 { false } else { even(n - 1) } }
+def ack(m: i64, n: i64) -> i64 {
+    if m == 0 { return n + 1 }
+    if n == 0 { return ack(m - 1, 1) }
+    return ack(m - 1, ack(m, n - 1))
+}
+def gcd(a: i64, b: i64) -> i64 { return if b == 0 { a } else { gcd(b, a % b) } }
+def main() -> i64 {
+    println(even(10001))
+    println(ack(2, 9))
+    println(gcd(1071, 462))
+    0
+}
+--- prints
+false
+21
+21
+
+=== threads that calculate
+--- main.iris
+def sum_to(n: i64) -> i64 {
+    var sum = 0
+    for i in 0..n { sum = sum + i }
+    return sum
+}
+def main() -> i64 {
+    val all: atomic<i64> = atomic(0)
+    par for i in 0..20 { atomic_add(all, sum_to(i * 100)) }
+    println(atomic_load(all))
+    val parts = par_map([10, 20, 30], |n: i64| sum_to(n))
+    println(parts)
+    0
+}
+--- prints
+12340500
+[45, 190, 435]

@@ -12,6 +12,7 @@ pub mod async_exec;
 mod console;
 mod database;
 mod dates;
+mod fast;
 mod files;
 mod foreign;
 mod http;
@@ -1271,6 +1272,9 @@ impl ValueStore {
 pub(crate) struct Interpreter<'m> {
     values: ValueStore,
     module: Option<&'m IrModule>,
+    /// The module's functions as `fast` has translated them; none for a
+    /// function that is run while its module is still being made.
+    plans: Option<Arc<fast::Plans>>,
     opts: InterpOptions,
     /// Current call-stack depth (0 = top-level).
     depth: usize,
@@ -1326,6 +1330,7 @@ impl<'m> Interpreter<'m> {
         Self {
             values: ValueStore::default(),
             module,
+            plans: fast::here(),
             opts,
             depth,
             trace_out: None,
@@ -1478,6 +1483,8 @@ impl<'m> Interpreter<'m> {
         let state = self
             .module
             .filter(|_| func.name != crate::ir::module::STATE_INIT_FN);
+        let _plans = fast::Running::new(self.module);
+        self.plans = fast::here();
         threads::run_program(|| {
             // First, as in native code. Later, several threads could be the
             // first to use it.
@@ -1513,13 +1520,28 @@ impl<'m> Interpreter<'m> {
         // Track the latest executed binding, including reassignments and
         // loop parameters. Value IDs alone do not indicate execution order.
         let mut bindings = std::collections::BTreeMap::new();
+        let mut quick = fast::Frame::new(self, func);
+        // The instruction of the block to go on with.
+        let mut at = 0;
         'blocks: loop {
+            if let Some(frame) = &mut quick {
+                match frame.run(self, &mut current, &mut at, &mut steps)? {
+                    fast::Back::Returned(value) => return Ok(vec![value]),
+                    fast::Back::Other => {}
+                    fast::Back::GaveUp => quick = None,
+                }
+            }
             threads::go_on()?;
             let block = func
                 .block(current)
                 .ok_or(InterpError::UndefinedValue { id: current.0 })?;
+            let first = std::mem::take(&mut at);
 
-            for (instr_idx, instr) in block.instrs.iter().enumerate() {
+            for (instr_idx, instr) in block.instrs.iter().enumerate().skip(first) {
+                if instr_idx > first && quick.is_some() {
+                    at = instr_idx;
+                    continue 'blocks;
+                }
                 steps += 1;
                 let left = STEPS_LEFT.get();
                 if left != usize::MAX {
@@ -1963,9 +1985,11 @@ impl<'m> Interpreter<'m> {
                                 }
                                 let mut sub =
                                     Interpreter::new(self.module, self.opts, self.depth + 1);
-                                sub.trace_out = self.trace_out.clone();
-                                sub.trace_func = callee.to_owned();
-                                sub.trace_source = self.trace_source.clone();
+                                if self.trace_out.is_some() {
+                                    sub.trace_out = self.trace_out.clone();
+                                    sub.trace_func = callee.to_owned();
+                                    sub.trace_source = self.trace_source.clone();
+                                }
                                 let ret = sub.run(callee_func, &call_args)?;
                                 for (param, arg) in
                                     callee_func.entry_block().params.iter().zip(args)
@@ -2014,7 +2038,7 @@ impl<'m> Interpreter<'m> {
                         field_index,
                         ..
                     } => {
-                        let sv = self.get(*base)?;
+                        let sv = self.look(*base)?;
                         if let IrValue::Struct(fields) = sv {
                             let val = fields.get(*field_index).cloned().ok_or_else(|| {
                                 InterpError::Unsupported {
@@ -2132,7 +2156,7 @@ impl<'m> Interpreter<'m> {
                         let callee_func = self
                             .module
                             .as_ref()
-                            .and_then(|m| m.function_by_name(&mangled).cloned())
+                            .and_then(|m| m.function_by_name(&mangled))
                             .ok_or_else(|| InterpError::Unsupported {
                                 detail: format!("undefined function '{}'", mangled),
                             })?;
@@ -2147,7 +2171,7 @@ impl<'m> Interpreter<'m> {
                         });
                         call_args.extend(arg_vals);
                         let mut sub = Interpreter::new(self.module, self.opts, self.depth + 1);
-                        let ret_vals = sub.run(&callee_func, &call_args)?;
+                        let ret_vals = sub.run(callee_func, &call_args)?;
                         if let Some(v) = ret_vals.into_iter().next() {
                             self.values.insert(*result, v);
                         } else {
@@ -2245,7 +2269,7 @@ impl<'m> Interpreter<'m> {
                         index,
                         ..
                     } => {
-                        let bv = self.get(*base)?;
+                        let bv = self.look(*base)?;
                         match bv {
                             IrValue::Tuple(elems) => {
                                 let val = elems.get(*index).cloned().ok_or_else(|| {
@@ -2319,7 +2343,7 @@ impl<'m> Interpreter<'m> {
                         index,
                         ..
                     } => {
-                        let arr = self.get(*array)?;
+                        let arr = self.look(*array)?;
                         let idx = match self.get(*index)? {
                             IrValue::I64(n) => n as usize,
                             IrValue::I32(n) => n as usize,
@@ -3497,8 +3521,7 @@ impl<'m> Interpreter<'m> {
                             .and_then(|m| m.function_by_name(&fn_name))
                             .ok_or_else(|| InterpError::Unsupported {
                                 detail: format!("undefined closure function: {}", fn_name),
-                            })?
-                            .clone();
+                            })?;
                         let mut call_args: Vec<IrValue> = captured;
                         for a in args {
                             call_args.push(self.get(*a)?);
@@ -3509,10 +3532,12 @@ impl<'m> Interpreter<'m> {
                             });
                         }
                         let mut sub = Interpreter::new(self.module, self.opts, self.depth + 1);
-                        sub.trace_out = self.trace_out.clone();
-                        sub.trace_func = fn_name.clone();
-                        sub.trace_source = self.trace_source.clone();
-                        let ret = sub.run(&callee, &call_args)?;
+                        if self.trace_out.is_some() {
+                            sub.trace_out = self.trace_out.clone();
+                            sub.trace_func = fn_name.clone();
+                            sub.trace_source = self.trace_source.clone();
+                        }
+                        let ret = sub.run(callee, &call_args)?;
                         if let Some(r) = result {
                             self.values
                                 .insert(*r, ret.into_iter().next().unwrap_or(IrValue::Unit));
@@ -4754,9 +4779,13 @@ impl<'m> Interpreter<'m> {
 
     /// Looks up a value by ID, returning a clone.
     fn get(&self, id: ValueId) -> Result<IrValue, InterpError> {
+        self.look(id).cloned()
+    }
+
+    /// The value itself. A record or an array is as long to copy as it is.
+    fn look(&self, id: ValueId) -> Result<&IrValue, InterpError> {
         self.values
             .get(&id)
-            .cloned()
             .ok_or(InterpError::UndefinedValue { id: id.0 })
     }
 
@@ -4910,8 +4939,7 @@ impl<'m> Interpreter<'m> {
             .and_then(|m| m.function_by_name(&fn_name))
             .ok_or_else(|| InterpError::Unsupported {
                 detail: format!("undefined closure function: {}", fn_name),
-            })?
-            .clone();
+            })?;
         let mut args_full: Vec<IrValue> = captured;
         args_full.extend_from_slice(call_args);
         if self.depth >= self.opts.max_depth {
@@ -4920,7 +4948,7 @@ impl<'m> Interpreter<'m> {
             });
         }
         let mut sub = Interpreter::new(self.module, self.opts, self.depth + 1);
-        let ret = sub.run(&callee, &args_full)?;
+        let ret = sub.run(callee, &args_full)?;
         Ok(ret.into_iter().next().unwrap_or(IrValue::Unit))
     }
 
