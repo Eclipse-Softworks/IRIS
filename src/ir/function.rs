@@ -407,6 +407,21 @@ impl IrFunction {
             .or_else(|| self.span_table.get_line(block_id, instr_idx))
     }
 
+    /// [`Self::error_span`] of every instruction of a block, or that of the
+    /// nearest one before it that has a position: optimisation can leave an
+    /// instruction without one of its own.
+    pub(crate) fn error_spans(&self, block: &IrBlock) -> Vec<Option<u32>> {
+        let id = block.id.0;
+        let mut near = None;
+        (0..block.instrs.len())
+            .map(|i| {
+                let own = self.error_span(id, i);
+                near = own.or_else(|| self.get_instr_span(id, i)).or(near);
+                near
+            })
+            .collect()
+    }
+
     /// Returns the type of a value, if known.
     /// The fixed arrays that something may write to. An array that is not
     /// among them never changes; one that is can differ from what it was read

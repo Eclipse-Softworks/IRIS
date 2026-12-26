@@ -1,0 +1,101 @@
+`atomic` of every kind of number, and of other values.
+
+=== each kind of number is added to from several threads
+--- main.iris
+def main() -> i64 {
+    val a: atomic<i64> = atomic(0)
+    val b: atomic<i32> = atomic(0)
+    val c: atomic<i8> = atomic(-100)
+    val d: atomic<u8> = atomic(0)
+    val e: atomic<u32> = atomic(4294967000)
+    val f: atomic<u64> = atomic(18446744073709551000)
+    val g: atomic<usize> = atomic(0)
+    val h: atomic<f64> = atomic(0.0)
+    val k: atomic<f32> = atomic(0.0)
+    par for i in 0..200 {
+        atomic_add(a, i)
+        atomic_add(b, 2)
+        atomic_add(c, 1)
+        atomic_add(d, 1)
+        atomic_add(e, 1)
+        atomic_add(f, 3)
+        atomic_add(g, 5)
+        atomic_add(h, 0.5)
+        atomic_add(k, 0.25)
+    }
+    println(atomic_load(a))
+    println(atomic_load(b))
+    println(atomic_load(c))
+    println(atomic_load(d))
+    println(atomic_load(e))
+    println(atomic_load(f))
+    println(atomic_load(g))
+    println(atomic_load(h))
+    println(atomic_load(k))
+    0
+}
+--- prints
+19900
+400
+100
+200
+4294967200
+18446744073709551600
+1000
+100
+50
+
+=== `atomic_add` gives the sum, and rounds an `f32` as `+` does
+--- main.iris
+def main() -> i64 {
+    val d: atomic<u8> = atomic(250)
+    println(atomic_add(d, 5) == 255)
+    val k: atomic<f32> = atomic(0.1)
+    val step: f32 = 0.2
+    var plain: f32 = 0.1
+    for i in 0..50 { atomic_add(k, step); plain = plain + step }
+    println(atomic_load(k) == plain)
+    val on: atomic<bool> = atomic(false)
+    atomic_store(on, true)
+    println(atomic_load(on))
+    val name: atomic<str> = atomic("a")
+    atomic_store(name, "b")
+    println(atomic_load(name))
+    0
+}
+--- prints
+true
+true
+true
+b
+
+=== a sum that does not fit
+--- main.iris
+def main() -> i64 {
+    val d: atomic<u8> = atomic(250)
+    println(atomic_add(d, 6))
+    0
+}
+--- stops
+exit 101
+E0409 at 3:13: integer overflow in addition (250 + 6)
+
+=== a value that the type does not hold
+--- main.iris
+def main() -> i64 {
+    val d: atomic<u8> = atomic(1)
+    atomic_add(d, 300)
+    0
+}
+--- refused
+E0124 at 3:19: `300` is not a value of `u8`
+
+=== `atomic_add` to what is no number
+--- main.iris
+def main() -> i64 {
+    val on: atomic<bool> = atomic(true)
+    atomic_add(on, false)
+    0
+}
+--- refused
+E0101 at 3:5: mismatched types: expected `an atomic number`, found `atomic<bool>`

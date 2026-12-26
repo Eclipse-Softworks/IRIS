@@ -3280,9 +3280,17 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            // `mutex_new(list())` for a `mutex<list<i64>>`.
-            AstExpr::Call { callee, args, .. } if callee.name == "mutex_new" => {
-                if let (Ty::Other(IrType::Mutex(inner)), [value]) = (&expected, args.as_slice()) {
+            // `mutex_new(list())` for a `mutex<list<i64>>`, and `atomic(5)` for
+            // an `atomic<u8>`.
+            AstExpr::Call { callee, args, .. }
+                if matches!(callee.name.as_str(), "mutex_new" | "atomic" | "atomic_new") =>
+            {
+                let inner = match &expected {
+                    Ty::Other(IrType::Mutex(t)) if callee.name == "mutex_new" => t,
+                    Ty::Other(IrType::Atomic(t)) if callee.name != "mutex_new" => t,
+                    _ => return,
+                };
+                if let [value] = args.as_slice() {
                     let inner = self.ty_from_ir(inner);
                     self.ask_for(value, &inner);
                     self.asked.insert(at, inner);
@@ -5084,7 +5092,38 @@ impl<'a> Checker<'a> {
                 let ch = self.infer_value(&args[0]);
                 Ty::Task(Box::new(self.chan_elem(&ch)))
             }
-            ("mutex_new", 1) => {
+            ("atomic_store" | "atomic_add", 2) => {
+                let atomic = self.infer_value(&args[0]);
+                let held = match self.resolve_value(&atomic) {
+                    Ty::Other(IrType::Atomic(inner)) => Some(self.ty_from_ir(&inner)),
+                    _ => None,
+                };
+                if let Some(held) = &held {
+                    self.ask_for(&args[1], held);
+                }
+                let given = self.infer_value(&args[1]);
+                match held {
+                    Some(held) => {
+                        self.unify(&given, &held, args[1].span(), Why::Argument);
+                        match name {
+                            "atomic_add" => held,
+                            _ => Ty::Unknown,
+                        }
+                    }
+                    None => {
+                        self.taint(&given);
+                        Ty::Unknown
+                    }
+                }
+            }
+            ("atomic_load", 1) => {
+                let atomic = self.infer_value(&args[0]);
+                match self.resolve_value(&atomic) {
+                    Ty::Other(IrType::Atomic(inner)) => self.ty_from_ir(&inner),
+                    _ => Ty::Unknown,
+                }
+            }
+            ("mutex_new" | "atomic" | "atomic_new", 1) => {
                 let wanted = self.asked_here.take();
                 let held = self.infer(&args[0]);
                 match wanted {

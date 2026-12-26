@@ -19,6 +19,17 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 - **`ui_native_camera_timing`** tells how old the newest camera picture is and how many were lost. The small picture from `ui_native_camera_sample_grid` has less noise.
 - **VS Code extension 1.3.0** completes and explains the standard library, starts programs without the debugger when there is no breakpoint, and has snippets that all compile.
 
+### Upgrades, ROS 2, debugging and a faster interpreter (2026-12-27)
+
+- **An upgrade keeps state of nearly every type:** maps, lists of records, options, choices, tuples, fixed arrays, and what an `atomic` or a `mutex` holds. Before, only plain numbers, text, lists of them and flat records were carried over, and the rest started afresh. Functions, channels, tasks, tensors and records with `Drop` still do. Scenarios can set such state as JSON. See [governed evolution](governed-evolution.md).
+- **ROS 2: long calculations no longer hold messages up.** `context_serve` gives a context a thread of its own, several threads can ask for events, and `group_create` keeps the events of some sources to one thread at a time. QoS has a deadline, a lifespan and liveliness, with `EVENT_QOS` when one is missed or does not match. `tf_wait` waits for a transform. `build_ros2_bridge.py` works with the 2026 Windows release of Humble. See [ROS 2 in IRIS](ros2-build.md).
+- **Native programs can be debugged backwards.** Step Back and Reverse work under GDB, which cannot do that itself on Windows: the program is run again up to the line before. [What to know first](known-issues.md).
+- **`iris profile` measures the threads of a program** too, in the table, the flame graph and the folded stacks.
+- **The interpreter is @SPEED@ times faster** in loops and calls that work with numbers. Its results and errors are the same.
+- **`atomic` holds every type of number,** and `atomic_add` stops with E0409 when a sum does not fit.
+- **Line charts have axes:** grid lines at round values, x values, and `x_label` for their name.
+- **Errors in short loops have a line again.** In native code, an index out of bounds in a loop that the compiler had unrolled was reported without its position.
+
 ### Limits lifted, and faster record fields (2026-12-26)
 
 - **Sorting follows `<`.** `list_sort`, `list_sorted`, `list_min` and `list_max` work on choices, tuples and records with `impl Ord`, and equal values keep their order. Tuples have `<`, `<=`, `>` and `>=`.
