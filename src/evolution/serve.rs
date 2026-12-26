@@ -78,6 +78,8 @@ pub struct ServeOptions {
     pub control_auth: ControlPlaneAuth,
     pub keep_alive_timeout_ms: u64,
     pub max_keep_alive_requests: usize,
+    /// Scenario steps on which an upgrade must do better.
+    pub min_improved_steps: usize,
     pub compiled_constitution: Option<Arc<CompiledConstitution>>,
     pub watchdog: LiveWatchdogConfig,
     pub live_sandbox: Option<crate::sandbox::ResourceLimits>,
@@ -95,6 +97,7 @@ impl Default for ServeOptions {
             control_auth: ControlPlaneAuth::Open,
             keep_alive_timeout_ms: 30_000,
             max_keep_alive_requests: 1000,
+            min_improved_steps: ProgramPolicy::default().min_improved_steps,
             compiled_constitution: None,
             watchdog: LiveWatchdogConfig::default(),
             live_sandbox: None,
@@ -374,7 +377,10 @@ pub fn serve_with_hot_swap(
         None => None,
     };
 
-    let mut policy = ProgramPolicy::default();
+    let mut policy = ProgramPolicy {
+        min_improved_steps: options.min_improved_steps,
+        ..ProgramPolicy::default()
+    };
     if !config.tests.is_empty() {
         policy.required_tests = config.tests;
     }

@@ -467,6 +467,7 @@ fn run() {
             manifest,
             scenarios,
             test,
+            min_improved_steps,
             constitution,
             constitution_sha256,
             audit,
@@ -494,6 +495,7 @@ fn run() {
                     manifest: &manifest,
                     scenarios: &scenarios,
                     tests: test,
+                    min_improved_steps,
                     constitution: &constitution,
                     constitution_sha256,
                     audit: &audit,
@@ -1763,6 +1765,7 @@ struct ProgramPromotion<'a> {
     manifest: &'a std::path::Path,
     scenarios: &'a std::path::Path,
     tests: Vec<String>,
+    min_improved_steps: usize,
     constitution: &'a std::path::Path,
     constitution_sha256: String,
     audit: &'a std::path::Path,
@@ -1808,7 +1811,10 @@ fn promote_program(request: ProgramPromotion) {
     let source = read(request.candidate, "candidate");
     let candidate = iris::evolution::compile_candidate_file(request.candidate)
         .unwrap_or_else(|error| fail(format!("candidate: {error}")));
-    let mut policy = ProgramPolicy::default();
+    let mut policy = ProgramPolicy {
+        min_improved_steps: request.min_improved_steps,
+        ..ProgramPolicy::default()
+    };
     if !request.tests.is_empty() {
         policy.required_tests = request.tests;
     }
@@ -2190,6 +2196,7 @@ fn run_evolve_serve(args: iris::cli::EvolveServeArgs) {
             control_auth,
             keep_alive_timeout_ms: args.keep_alive_timeout_ms,
             max_keep_alive_requests: 1000,
+            min_improved_steps: args.min_improved_steps,
             compiled_constitution,
             watchdog: LiveWatchdogConfig {
                 enabled: !args.no_watchdog,

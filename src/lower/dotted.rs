@@ -78,7 +78,7 @@ impl Lowerer<'_> {
         }
         // Decided before the receiver is evaluated, which the call does:
         // `next().double()` ran `next` twice.
-        if !self.is_function(method) && !instances::is_generic_method(method) {
+        if self.extension_named(method).is_none() && !instances::is_generic_method(method) {
             return Ok(None);
         }
         let Some(ty) = self.known_type(base) else {
@@ -103,7 +103,8 @@ impl Lowerer<'_> {
         let (function, changes) = generic_method(method, ty, self.module).or_else(|| {
             let own = self.receiver_has_own_method(ty, method)
                 || callable_field(ty, method, self.module).is_some();
-            (!own && self.is_function(method)).then(|| (method.to_owned(), false))
+            let function = self.extension_named(method).filter(|_| !own);
+            function.map(|function| (function, false))
         })?;
         let lend = changes && !base.is_mut_ref() && !matches!(ty, IrType::MutRef(_));
         let (args, named) = joined_names(args, names);
@@ -114,6 +115,13 @@ impl Lowerer<'_> {
         }];
         all.extend(args.iter().cloned());
         Some(E::call(self, &function, call, &all, &named, call))
+    }
+
+    /// The function of this file that `x.method()` calls where the type of `x`
+    /// has no such method: its full name.
+    fn extension_named(&self, method: &str) -> Option<String> {
+        let names = super::extensions_in_sight(self.builder.func_name(), method);
+        names.into_iter().find(|name| self.is_function(name))
     }
 
     /// Whether `name` is the full name of a function, built-in ones included.

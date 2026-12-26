@@ -608,7 +608,10 @@ pub(super) fn infer_generic_fn_subs(
         let shown = callee_name.rsplit("__").next().unwrap_or(callee_name);
         use crate::parser::ast::AstType;
         let annotation = match &generic_fn.return_ty {
-            AstType::Generic { name, .. } => format!("{name}<...>"),
+            AstType::Generic { name, .. } => {
+                // As written, without the file it is from.
+                format!("{}<...>", name.rsplit("__").next().unwrap_or(name))
+            }
             AstType::Chan(..) => "chan<...>".to_string(),
             AstType::List(..) => "list<...>".to_string(),
             AstType::Option(..) => "option<...>".to_string(),
@@ -1831,7 +1834,7 @@ pub(super) fn collect_generic_apps_in_thir_block(
 /// with no value. Its value is dropped, as with a `;` after it (#162). A plain value
 /// such as `x`, `5` or `a + b` is not: before #204 it was dropped as well,
 /// so `def f(x: f32) { x }` compiled.
-fn runs_for_effect(e: &AstExpr) -> bool {
+pub(super) fn runs_for_effect(e: &AstExpr) -> bool {
     match e {
         AstExpr::Call { .. }
         | AstExpr::MethodCall { .. }
@@ -1863,7 +1866,7 @@ fn runs_for_effect(e: &AstExpr) -> bool {
 }
 
 /// [`runs_for_effect`] for a block: one with no last expression has no value.
-fn block_runs_for_effect(b: &AstBlock) -> bool {
+pub(super) fn block_runs_for_effect(b: &AstBlock) -> bool {
     match &b.tail {
         Some(tail) => runs_for_effect(tail),
         None => true,

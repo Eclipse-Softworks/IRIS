@@ -1245,20 +1245,19 @@ pub(super) fn collect_rebound_vars_in_stmt(stmt: &AstStmt, names: &mut Vec<Strin
     }
 }
 
-/// Builtins that mutate a collection in place. First argument is the target.
+/// Builtins that change which elements a collection has. First argument is the
+/// target. A pass may set its own element of a list (`own_parts`).
 const MUTATING_COLLECTION_BUILTINS: &[&str] = &[
     "push",
     "pop",
     "list_push",
     "list_pop",
-    "list_set",
     "list_insert",
     "list_remove",
     "list_sort",
     "map_set",
     "map_insert",
     "map_remove",
-    "set",
 ];
 
 /// Find the first call of a mutating collection builtin whose target is one of

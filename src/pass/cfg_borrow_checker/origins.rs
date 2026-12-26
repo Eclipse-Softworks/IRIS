@@ -125,10 +125,78 @@ fn escaping_values(instr: &IrInstr, func: &IrFunction, summaries: &Summaries) ->
     }
 }
 
+/// The values that a pass of the `par for` with the body `body` may write to
+/// because no other pass uses them, where these are the capture at `position`
+/// or parts of it: `out[i] = ..` for the loop's own `i`.
+pub(super) fn own_parts(body: &IrFunction, position: usize) -> HashSet<ValueId> {
+    let param = body.blocks.first().and_then(|b| b.params.get(position));
+    let Some(param) = param.map(|p| p.id) else {
+        return HashSet::new();
+    };
+    match body.value_type(param) {
+        Some(IrType::List(elem)) => own_elements(body, param, elem),
+        _ if partitioned_tensor(body, position) => HashSet::from([param]),
+        _ => HashSet::new(),
+    }
+}
+
+/// `own_parts` of the list `list`: numbers, which are written in place, or
+/// rows of them. Every use in `body` has to be of the pass's own element.
+fn own_elements(body: &IrFunction, list: ValueId, elem: &IrType) -> HashSet<ValueId> {
+    use IrInstr::*;
+    let row_of_numbers = matches!(elem, IrType::List(e) if matches!(**e, IrType::Scalar(_)));
+    if !row_of_numbers && !matches!(elem, IrType::Scalar(_)) {
+        return HashSet::new();
+    }
+    let own = body.blocks[0].params[0].id;
+    let instrs = || body.blocks.iter().flat_map(|b| &b.instrs);
+    let mut rows = HashSet::new();
+    for instr in instrs() {
+        match instr {
+            ListGet {
+                list: l,
+                index,
+                result,
+                ..
+            } if *l == list && *index == own => {
+                if row_of_numbers {
+                    rows.insert(*result);
+                }
+            }
+            ListSet {
+                list: l,
+                index,
+                value,
+            } if *l == list && *index == own && *value != list && !row_of_numbers => {}
+            ListLen { list: l, .. } if *l == list => {}
+            Retain { .. } | Release { .. } => {}
+            _ if instr.operands().contains(&list) => return HashSet::new(),
+            _ => {}
+        }
+    }
+    let kept = |row: &ValueId| {
+        instrs().all(|instr| match instr {
+            ListGet { list, index, .. } | ListSet { list, index, .. } if list == row => {
+                index != row
+            }
+            ListLen { .. } | Retain { .. } | Release { .. } => true,
+            _ => !instr.operands().contains(row),
+        }) && !body
+            .blocks
+            .iter()
+            .any(|b| outgoing_edges(b).iter().any(|(_, args)| args.contains(row)))
+    };
+    if !rows.iter().all(kept) {
+        return HashSet::new();
+    }
+    rows.insert(list);
+    rows
+}
+
 /// Different iterations own different rows (or different flat elements).
 /// Require every access to this capture to use the same rank and the exact
 /// induction value in the first dimension. Reject indirect/whole-tensor uses.
-pub(super) fn partitioned_tensor(body: &IrFunction, position: usize) -> bool {
+fn partitioned_tensor(body: &IrFunction, position: usize) -> bool {
     use IrInstr::*;
     let Some(entry) = body.blocks.first() else {
         return false;
@@ -160,7 +228,7 @@ pub(super) fn partitioned_tensor(body: &IrFunction, position: usize) -> bool {
 }
 
 impl Flow {
-    fn link(&mut self, source: ValueId, dest: ValueId) {
+    pub(super) fn link(&mut self, source: ValueId, dest: ValueId) {
         self.edges.entry(source).or_default().push(dest);
     }
 
@@ -426,7 +494,7 @@ impl Flow {
                                 && (args.iter().filter(|&&a| a == arg).count() > 1
                                     || !module
                                         .function_by_name(body_fn)
-                                        .is_some_and(|body| partitioned_tensor(body, i + 1))))
+                                        .is_some_and(|body| !own_parts(body, i + 1).is_empty())))
                         {
                             let name = place_name(func, resolve_root(func, arg));
                             return Err(error(

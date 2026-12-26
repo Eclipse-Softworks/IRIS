@@ -537,11 +537,31 @@ def f() -> f64 {
     assert_eq!(result.trim(), "2400000");
 }
 
-/// Natively the tape still has a ceiling (524,288 nodes between backward
-/// passes, and as many leaves in use per thread). Past it the program must stop with
-/// an error, not report a gradient computed from overwritten nodes or zero.
-/// The interpreter has no ceiling, so these are native only. (The CLI reports
-/// these as E0405; the library error carries the message without the code.)
+/// Runs `src` natively with a tape of 524,288 nodes, and gives what it says as
+/// it stops.
+fn stopped_by_a_small_tape(name: &str, src: &str) -> String {
+    let file = std::env::temp_dir().join(format!("iris_{name}_{}.iris", std::process::id()));
+    std::fs::write(&file, src).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_iris"))
+        .args(["--emit", "eval"])
+        .arg(&file)
+        .env("IRIS_TAPE_NODES", "524288")
+        .env_remove("IRIS_FORCE_INTERP")
+        .output()
+        .expect("iris runs");
+    let _ = std::fs::remove_file(&file);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    let printed = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "it gave a gradient: {printed}");
+    assert!(said.contains("E0405"), "{said}");
+    said
+}
+
+/// Natively the tape has a ceiling (33,554,432 nodes between backward passes,
+/// and as many leaves in use per thread, or fewer with IRIS_TAPE_NODES). Past it
+/// the program must stop with an error, not report a gradient computed from
+/// overwritten nodes or zero. The interpreter has no ceiling, so these are
+/// native only.
 #[test]
 fn a_graph_larger_than_the_tape_is_an_error_not_a_wrong_gradient() {
     let src = r#"
@@ -555,9 +575,10 @@ def f() -> f64 {
     grad(w)
 }
 "#;
-    let err =
-        compile(src, "test", EmitKind::Eval).expect_err("a wrapped graph must not give a gradient");
-    let msg = err.to_string();
+    // With the usual ceiling it fits.
+    let result = compile(src, "test", EmitKind::Eval).unwrap();
+    assert_eq!(result.trim(), "150000");
+    let msg = stopped_by_a_small_tape("wrapped_graph", src);
     assert!(
         msg.contains("overwritten") && msg.contains("524288"),
         "{msg}"
@@ -577,8 +598,7 @@ def f() -> f64 {
     grad(acc)
 }
 "#;
-    let err = compile(src, "test", EmitKind::Eval).expect_err("leaf exhaustion must not give zero");
-    let msg = err.to_string();
+    let msg = stopped_by_a_small_tape("many_leaves", src);
     assert!(
         msg.contains("more than 524288 values were made with tape(...)"),
         "{msg}"

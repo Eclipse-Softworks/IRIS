@@ -462,3 +462,30 @@ fn add_and_remove_keep_the_rest_of_the_manifest() {
         assert_eq!(listed.contains("utils"), !rest.is_empty(), "{listed}");
     }
 }
+
+#[test]
+fn a_downloaded_package_names_only_its_own_folders() {
+    let dir = TestDir::new("pkg_inside");
+    package(&dir.0.join("secret"), "secret", "");
+    let installs = |name: &str, dependencies: &str| {
+        let repo = Repo::new(dir.0.join(format!("repo_{name}")));
+        package(&repo.0.join("part"), "part", "");
+        repo.commit(1);
+        package(&repo.0, "lib", dependencies);
+        repo.git(&["commit", "-q", "-am", "dependencies"]);
+        let app = dir.0.join(name);
+        package(
+            &app,
+            "app",
+            &format!("lib = {{ git = \"{}\" }}", repo.url()),
+        );
+        (pkg(&app, &["install"]), app)
+    };
+    let (out, app) = installs("inside", "part = { path = \"part\" }");
+    works(out);
+    assert!(app.join(".iris/deps/part/main.iris").exists());
+
+    let (out, app) = installs("outside", "secret = { path = \"../../../../secret\" }");
+    refused(out, "is outside that package");
+    assert!(!app.join(".iris/deps/secret").exists());
+}

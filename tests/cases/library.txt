@@ -243,3 +243,23 @@ def main() -> i64 {
   <text x="1.00" y="2.00" fill="red" font-size="8" font-family="sans-serif">a&lt;b &amp; &quot;c&quot;</text>
   <rect x="0.00" y="0.00" width="5.00" height="5.00" fill="blue" />
 </svg>
+
+=== `list_unique` of numbers, text and floats
+--- main.iris
+def main() -> i64 {
+    val xs: list<i64> = list()
+    for i in 0..60000 { push(xs, i % 30000) }
+    println(len(list_unique(xs)))
+    val words: list<str> = ["b", "a", "b", "", "a", ""]
+    println(list_unique(words))
+    val zero = 0.0
+    val fs: list<f64> = [0.5, zero, 0.0 - zero, 0.5, zero / zero, zero / zero, 2.0]
+    println(len(list_unique(fs)))
+    println(list_unique([true, false, true]))
+    0
+}
+--- prints
+30000
+["b", "a", ""]
+5
+[true, false]

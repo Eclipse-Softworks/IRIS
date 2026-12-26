@@ -790,8 +790,9 @@ def main() -> i64 {
     println(lib6.leak() + to_str(lib6.leakc()));
     0
 }
---- prints
-main6
+--- refused
+E0100 at 2:12: cannot find `helper` in module `lib6`
+E0100 at 6:12: cannot find `LIMIT` in module `lib6`
 
 === `pub const LOW: Lv = Lv.Low` (2)
 --- lib1.iris
@@ -2304,8 +2305,8 @@ def main() -> i64 {
     println(leaklib.callf(1));
     0
 }
---- prints
-101
+--- refused
+E0100 at 2:12: cannot find `helper` in module `leaklib`
 
 === `return r.n`
 --- leakty.iris
@@ -2322,8 +2323,8 @@ def main() -> i64 {
     println(leakty.callf(1));
     0
 }
---- prints
-1
+--- refused
+E0100 at 2:13: cannot find `Mine` in module `leakty`
 
 === `return total`
 --- leakst.iris
@@ -2340,8 +2341,8 @@ def main() -> i64 {
     println(leakst.callf(1));
     0
 }
---- prints
-6
+--- refused
+E0100 at 2:5: cannot find `total` in module `leakst`
 
 === `_ => "other"` (22)
 --- leakc.iris
@@ -2367,6 +2368,7 @@ def main() -> i64 {
     0
 }
 --- refused
+E0100 at 2:12: cannot find `LIMIT` in module `leakc`
 E0100 at 7:9: cannot find `LIMIT` in this scope
 
 === `return LIMIT + k`
@@ -2383,8 +2385,8 @@ def main() -> i64 {
     println(leakc2.callf(1));
     0
 }
---- prints
-6
+--- refused
+E0100 at 2:12: cannot find `LIMIT` in module `leakc2`
 
 === a built-in's name in a `mod` block means the built-in
 --- main.iris
@@ -2457,3 +2459,106 @@ mod tool {
 6
 4
 4
+
+=== a brought file calls its own functions as methods
+--- ext.iris
+def twice(x: i64) -> i64 { return x * 2 }
+pub record P { n: i64 }
+def moved(p: P, by: i64) -> P { return P { n: p.n + by } }
+pub def use_it() -> i64 {
+    val p = P { n: 4 }
+    return 4.twice() + p.moved(3).n
+}
+def main() -> i64 {
+    assert(use_it() == 15)
+    println(use_it())
+    return 0
+}
+--- main.iris
+bring "ext.iris"
+def main() -> i64 {
+    assert(use_it() == 15)
+    println(use_it())
+    return 0
+}
+--- prints
+15
+
+=== a program's function with a built-in's name is not what the methods of a brought file call
+--- lib4.iris
+pub trait Size { def size(self) -> i64 }
+impl[T] Size for list<T> { def size(self) -> i64 { return list_len(self) } }
+pub record Box { n: i64 }
+impl Size for Box { def size(self) -> i64 { return min(self.n, 100) } }
+pub def clean(t: str) -> str { return t.replace("a", "b") }
+pub def sized(xs: list<i64>) -> i64 { return xs.size() + Box { n: 7 }.size() }
+--- main.iris
+bring "lib4.iris"
+def list_len() -> i64 { return 50 }
+def replace() -> i64 { return 51 }
+def min(a: i64, b: i64) -> i64 { return 1000 }
+def main() -> i64 {
+    val xs: list<i64> = [1, 2, 3]
+    println(clean("aba"))
+    println(sized(xs))
+    assert(clean("aba") == "bbb")
+    assert(list_len() == 50 && min(1, 2) == 1000)
+    return 0
+}
+--- prints
+bbb
+10
+
+=== a brought file sees what the files it brings bring, not the type of the program with that name
+--- deep.iris
+pub record Rect { w: i64, h: i64 }
+pub def deep(r: Rect) -> i64 { return r.w * r.h }
+--- mid.iris
+pub bring "deep.iris"
+
+pub def mid() -> i64 { return deep(Rect { w: 2, h: 3 }) }
+--- top.iris
+bring "mid.iris"
+
+pub def top() -> i64 {
+    val r = Rect { w: 4, h: 5 }
+    return deep(r) + mid()
+}
+--- main.iris
+bring "top.iris"
+
+record Rect { name: str }
+def deep() -> i64 { return 0 }
+
+def main() -> i64 {
+    val r = Rect { name: "mine" }
+    assert(top() == 26 && deep() == 0)
+    println(r.name + to_str(top()))
+    return 0
+}
+--- prints
+mine26
+
+=== a program's method for a brought trait calls the program's functions
+--- shapes.iris
+pub trait Shape { def size(self) -> i64 }
+pub def area(n: i64) -> i64 { return n * 1000 }
+pub def sized(s: dyn Shape) -> i64 { return s.size() }
+--- main.iris
+bring "shapes.iris"
+
+record Box { n: i64 }
+def area(n: i64) -> i64 { return n + 1 }
+def twice(n: i64) -> i64 { return n * 2 }
+
+impl Shape for Box {
+    def size(self) -> i64 { return area(self.n).twice() }
+}
+
+def main() -> i64 {
+    assert(sized(Box { n: 4 }) == 10)
+    println(sized(Box { n: 4 }))
+    return 0
+}
+--- prints
+10

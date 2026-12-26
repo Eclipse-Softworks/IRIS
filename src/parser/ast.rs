@@ -1261,6 +1261,9 @@ pub struct AstImplDef {
     pub span: Span,
     /// Doc comment (`/// ...`) preceding this item, if any.
     pub doc_comment: Option<String>,
+    /// The brought file or `mod` block it is written in, as in `file__item`;
+    /// empty for the program's own.
+    pub(crate) file: String,
 }
 
 /// An extern function declaration: `extern "C" def name(params) -> ret_ty`.
@@ -1317,8 +1320,9 @@ pub struct AstModule {
     /// of it. Carried on the AST rather than in a global because compilation
     /// runs on a spawned thread and the merged AST is cached. See #13.
     pub private_items: std::collections::HashSet<String>,
-    /// Where a file names an item another file keeps to itself.
-    pub(crate) private_uses: Vec<(String, Span)>,
+    /// Where a file names an item of another one that it cannot use, or that
+    /// two files offer.
+    pub(crate) name_uses: crate::compiler::which_file::NameUses,
     /// For each brought module (`json`, `lib`), the prefixes of the modules
     /// it brings itself. A bare builtin name in a module's code resolves to
     /// an item only of the module or of one of these; without them a

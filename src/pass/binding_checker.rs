@@ -22,6 +22,7 @@ use crate::parser::lexer::{BytePos, Span};
 use crate::pass::lint::{expr_uses_name, walk_block_exprs};
 
 mod copied_writes;
+mod doubled_names;
 pub use copied_writes::{copied_writes, COPIED_WRITE};
 use copied_writes::{Copies, Copying, Holds};
 
@@ -144,6 +145,7 @@ impl BindingChecker {
                 }
             }
         }
+        self.doubled_names(module);
         for s in &module.structs {
             for f in &s.fields {
                 self.check_type(&f.ty);

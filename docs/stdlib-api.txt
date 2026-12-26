@@ -1433,6 +1433,7 @@ std.speculation pub def speculate_with_fallback [ T ] ( candidate : & || -> T , 
 std.speculation pub record SpeculationOutcome [ T ] { success : bool , value : option < T > , reason : str }
 std.sql
 std.sql pub def sql_close ( db : i64 ) -> i64 effect ffi
+std.sql pub def sql_error ( ) -> str effect ffi , alloc
 std.sql pub def sql_exec ( db : i64 , sql : & str ) -> i64 effect ffi
 std.sql pub def sql_exec_params ( db : i64 , sql : & str , params : & list < str > ) -> i64 effect ffi , alloc
 std.sql pub def sql_open ( path : & str ) -> i64 effect ffi
@@ -1456,7 +1457,7 @@ std.stochastic pub def normal_pair ( ) -> ( f64 , f64 ) effect random , time
 std.string
 std.string pub def capitalize ( s : & str ) -> str effect alloc
 std.string pub def count ( s : & str , sub : & str ) -> i64
-std.string pub def hamming_distance ( s1 : & str , s2 : & str ) -> i64
+std.string pub def hamming_distance ( s1 : & str , s2 : & str ) -> i64 effect alloc
 std.string pub def is_ascii_alphabetic ( b : i64 ) -> bool
 std.string pub def is_ascii_alphanumeric ( b : i64 ) -> bool
 std.string pub def is_ascii_digit ( b : i64 ) -> bool

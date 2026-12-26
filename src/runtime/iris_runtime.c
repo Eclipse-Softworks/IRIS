@@ -416,6 +416,20 @@ static inline int64_t iris_atom_add_i64(int64_t *p, int64_t d) {
 }
 #endif
 
+/* A small flag that says which of two fields is in use. Whoever reads it sees
+ * the field that was filled in before it was set. */
+#if defined(_MSC_VER)
+#define IRIS_READ_FLAG(p) (*(const volatile uint8_t *)(p))
+#define IRIS_SET_FLAG(p, v)                                                    \
+  do {                                                                         \
+    _ReadWriteBarrier();                                                       \
+    *(volatile uint8_t *)(p) = (uint8_t)(v);                                   \
+  } while (0)
+#else
+#define IRIS_READ_FLAG(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define IRIS_SET_FLAG(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#endif
+
 /* 16 bytes in front of every payload keep it aligned: with 32-bit pointers
  * (wasm32) the fields alone take 36. */
 #if defined(_MSC_VER)
@@ -4140,9 +4154,12 @@ static int iris_needs_arena_copy(const IrisVal *val) {
          (val->vflags & IRIS_VFLAG_ARENA) != 0;
 }
 
-static void iris_list_ensure_boxed(IrisList *l) {
-  if (!l || l->elem_kind == 0)
-    return;
+/* Reading a list or a map can give a number in it a box of its own, and
+ * several threads may read one list at the same time (`par for`). One of them
+ * makes the boxes. */
+static pthread_mutex_t boxing_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void iris_list_box_numbers(IrisList *l) {
   uint8_t kind = l->elem_kind;
   void *raw = l->raw_data;
   size_t len = l->len;
@@ -4159,11 +4176,37 @@ static void iris_list_ensure_boxed(IrisList *l) {
     }
     boxed[i] = slot;
   }
-  xfree(raw);
-  l->raw_data = NULL;
   l->data = boxed;
   l->cap = cap;
-  l->elem_kind = 0;
+  if (!iris_mt_active()) {
+    xfree(raw);
+    l->raw_data = NULL;
+  } /* else another thread may be reading the numbers: they go with the list */
+  IRIS_SET_FLAG(&l->elem_kind, 0);
+}
+
+static void iris_list_ensure_boxed(IrisList *l) {
+  if (!l || IRIS_READ_FLAG(&l->elem_kind) == 0)
+    return;
+  if (!iris_mt_active()) {
+    iris_list_box_numbers(l);
+    return;
+  }
+  pthread_mutex_lock(&boxing_mu);
+  if (l->elem_kind != 0)
+    iris_list_box_numbers(l);
+  pthread_mutex_unlock(&boxing_mu);
+}
+
+/* An empty list is about to hold plain numbers again. */
+static void iris_list_start_numbers(IrisList *l, uint8_t kind, size_t cap,
+                                    void *storage) {
+  xfree(l->data);
+  l->data = NULL;
+  xfree(l->raw_data);
+  l->raw_data = storage;
+  l->cap = cap;
+  l->elem_kind = kind;
 }
 
 void iris_list_push(IrisList *l, IrisVal *val) {
@@ -4217,13 +4260,8 @@ enum { IRIS_SMALL_LIST_CAP = 4 };
 static IRIS_LIST_SLOW void list_push_i64_slow(IrisList *l, int64_t val) {
   if (!iris_tx_top && l) {
     if (l->len == 0 && l->elem_kind == 0 && !l->chunks) {
-      if (l->data) {
-        xfree(l->data);
-        l->data = NULL;
-      }
-      l->elem_kind = 1;
-      l->cap = IRIS_SMALL_LIST_CAP;
-      l->raw_data = xmalloc(sizeof(int64_t) * l->cap);
+      iris_list_start_numbers(l, 1, IRIS_SMALL_LIST_CAP,
+                              xmalloc(sizeof(int64_t) * IRIS_SMALL_LIST_CAP));
     }
     if (l->elem_kind == 1) {
       if (l->len == l->cap) {
@@ -4255,13 +4293,8 @@ void iris_list_push_i64(IrisList *l, int64_t val) {
 static IRIS_LIST_SLOW void list_push_f64_slow(IrisList *l, double val) {
   if (!iris_tx_top && l) {
     if (l->len == 0 && l->elem_kind == 0 && !l->chunks) {
-      if (l->data) {
-        xfree(l->data);
-        l->data = NULL;
-      }
-      l->elem_kind = 2;
-      l->cap = IRIS_SMALL_LIST_CAP;
-      l->raw_data = xmalloc(sizeof(double) * l->cap);
+      iris_list_start_numbers(l, 2, IRIS_SMALL_LIST_CAP,
+                              xmalloc(sizeof(double) * IRIS_SMALL_LIST_CAP));
     }
     if (l->elem_kind == 2) {
       if (l->len == l->cap) {
@@ -4308,12 +4341,7 @@ void *iris_list_reserve_push_fast(IrisList *l, int64_t count,
   size_t old_len = l->len;
   size_t need = old_len + (size_t)count;
   if (!l->elem_kind) {
-    void *storage = xmalloc(need * 8);
-    xfree(l->data);
-    l->data = NULL;
-    l->elem_kind = (int8_t)elem_kind;
-    l->cap = need;
-    l->raw_data = storage;
+    iris_list_start_numbers(l, (uint8_t)elem_kind, need, xmalloc(need * 8));
   } else if (need > l->cap) {
     size_t cap = l->cap ? l->cap : 16;
     while (cap < need)
@@ -4363,9 +4391,10 @@ IrisVal *iris_list_get(IrisList *l, int64_t idx) {
 }
 int64_t iris_list_get_i64(IrisList *l, int64_t idx) {
   if (l && idx >= 0 && (size_t)idx < l->len) {
-    if (l->elem_kind == 1)
+    int kind = IRIS_READ_FLAG(&l->elem_kind);
+    if (kind == 1)
       return ((const int64_t *)l->raw_data)[idx];
-    if (l->elem_kind == 0) {
+    if (kind == 0) {
       IrisVal *v = l->data[idx];
       if (v && v->tag == IRIS_TAG_I64)
         return v->i64;
@@ -4375,9 +4404,10 @@ int64_t iris_list_get_i64(IrisList *l, int64_t idx) {
 }
 double iris_list_get_f64(IrisList *l, int64_t idx) {
   if (l && idx >= 0 && (size_t)idx < l->len) {
-    if (l->elem_kind == 2)
+    int kind = IRIS_READ_FLAG(&l->elem_kind);
+    if (kind == 2)
       return ((const double *)l->raw_data)[idx];
-    if (l->elem_kind == 0) {
+    if (kind == 0) {
       IrisVal *v = l->data[idx];
       if (v && v->tag == IRIS_TAG_F64)
         return v->f64;
@@ -4485,13 +4515,22 @@ static size_t hash_str(const char *s) {
   return (size_t)h;
 }
 
-static inline IrisVal *iris_map_entry_val(IrisMapEntry *e) {
+static void iris_map_box_entry(IrisMapEntry *e) {
+  int shared = iris_mt_active();
+  if (shared)
+    pthread_mutex_lock(&boxing_mu);
   if (e->is_inline_i64) {
     IrisVal *bv = iris_box_i64(e->inline_i64);
     iris_retain(bv);
     e->val = bv;
-    e->is_inline_i64 = 0;
+    IRIS_SET_FLAG(&e->is_inline_i64, 0);
   }
+  if (shared)
+    pthread_mutex_unlock(&boxing_mu);
+}
+static inline IrisVal *iris_map_entry_val(IrisMapEntry *e) {
+  if (IRIS_READ_FLAG(&e->is_inline_i64))
+    iris_map_box_entry(e);
   return e->val;
 }
 
@@ -4640,7 +4679,7 @@ int iris_map_get_str_i64(IrisMap *m, const char *key_in, int64_t *out_val) {
   size_t h = hash & (m->n_buckets - 1);
   for (IrisMapEntry *e = m->buckets[h]; e; e = e->next) {
     if (e->hash == hash && strcmp(e->key, key_in) == 0) {
-      if (e->is_inline_i64) {
+      if (IRIS_READ_FLAG(&e->is_inline_i64)) {
         *out_val = e->inline_i64;
         return 1;
       }
@@ -5784,6 +5823,7 @@ typedef int (*fn_sqlite3_column_type)(sqlite3_stmt *, int);
 typedef double (*fn_sqlite3_column_double)(sqlite3_stmt *, int);
 typedef int (*fn_sqlite3_bind_parameter_count)(sqlite3_stmt *);
 typedef void (*fn_sqlite3_free)(void *);
+typedef const char *(*fn_sqlite3_errmsg)(sqlite3 *);
 typedef int (*fn_sqlite3_bind_text)(sqlite3_stmt *, int, const char *, int,
                                     void (*)(void *));
 typedef int (*fn_sqlite3_bind_double)(sqlite3_stmt *, int, double);
@@ -5806,6 +5846,7 @@ static fn_sqlite3_column_type p_sqlite3_column_type = NULL;
 static fn_sqlite3_column_double p_sqlite3_column_double = NULL;
 static fn_sqlite3_bind_parameter_count p_sqlite3_bind_parameter_count = NULL;
 static fn_sqlite3_free p_sqlite3_free = NULL;
+static fn_sqlite3_errmsg p_sqlite3_errmsg = NULL;
 static fn_sqlite3_bind_text p_sqlite3_bind_text = NULL;
 static fn_sqlite3_bind_double p_sqlite3_bind_double = NULL;
 static fn_sqlite3_bind_int64 p_sqlite3_bind_int64 = NULL;
@@ -5876,6 +5917,7 @@ static int iris_load_sqlite3(void) {
   LOAD(sqlite3_bind_double);
   LOAD(sqlite3_bind_int64);
   LOAD(sqlite3_free);
+  LOAD(sqlite3_errmsg);
 #undef LOAD
   return p_sqlite3_open ? 1 : 0;
 }
@@ -5893,14 +5935,32 @@ static OpenDb *open_dbs = NULL;
 static int64_t open_dbs_len = 0, open_dbs_cap = 0;
 static pthread_mutex_t open_dbs_mu = PTHREAD_MUTEX_INITIALIZER;
 
+/* Why the last `db_*` call of this thread failed; empty if it did not. */
+static IRIS_THREAD_LOCAL char db_failure[512];
+static const char *const DB_NO_HANDLE = "no open database has this handle";
+static const char *const DB_ONE_STATEMENT = "only one statement can run at a time";
+static const char *const DB_VALUES = "there must be one value for each `?`";
+
+static void db_failed(const char *why) {
+  snprintf(db_failure, sizeof(db_failure), "%s", why ? why : "");
+}
+static void db_failed_with(sqlite3 *conn) {
+  const char *why = conn && p_sqlite3_errmsg ? p_sqlite3_errmsg(conn) : NULL;
+  db_failed(why ? why : "the database reported an error");
+}
+char *iris_db_error(void) { return xstrdup(db_failure); }
+
 static sqlite3 *db_acquire(int64_t handle) {
   sqlite3 *conn = NULL;
+  db_failed("");
   pthread_mutex_lock(&open_dbs_mu);
   if (handle > 0 && handle <= open_dbs_len && !open_dbs[handle - 1].closed) {
     conn = open_dbs[handle - 1].conn;
     open_dbs[handle - 1].users++;
   }
   pthread_mutex_unlock(&open_dbs_mu);
+  if (!conn)
+    db_failed(DB_NO_HANDLE);
   return conn;
 }
 
@@ -5923,10 +5983,14 @@ int64_t iris_db_open(const char *path) {
     iris_sandbox_require_fs_read(path);
     iris_sandbox_require_fs_write(path);
   }
-  if (!iris_load_sqlite3())
+  db_failed("");
+  if (!iris_load_sqlite3()) {
+    db_failed("SQLite was not found on this machine");
     return 0;
+  }
   sqlite3 *conn = NULL;
   if (p_sqlite3_open(path, &conn) != SQLITE_OK) {
+    db_failed_with(conn);
     if (conn)
       p_sqlite3_close(conn);
     return 0;
@@ -5949,8 +6013,10 @@ int64_t iris_db_open(const char *path) {
     handle = ++open_dbs_len;
   }
   pthread_mutex_unlock(&open_dbs_mu);
-  if (!handle)
+  if (!handle) {
+    db_failed("out of memory");
     p_sqlite3_close(conn);
+  }
   return handle;
 }
 
@@ -5960,6 +6026,8 @@ int64_t iris_db_exec(int64_t db, const char *sql) {
     return -1;
   char *err = NULL;
   int rc = p_sqlite3_exec(conn, sql, NULL, NULL, &err);
+  if (rc != SQLITE_OK)
+    db_failed_with(conn);
   if (err)
     p_sqlite3_free(err);
   db_release(db);
@@ -5971,13 +6039,23 @@ int64_t iris_db_exec(int64_t db, const char *sql) {
 static sqlite3_stmt *db_single(sqlite3 *conn, const char *sql) {
   sqlite3_stmt *stmt = NULL;
   const char *rest = NULL;
-  if (p_sqlite3_prepare_v2(conn, sql, -1, &stmt, &rest) != SQLITE_OK || !stmt)
+  if (p_sqlite3_prepare_v2(conn, sql, -1, &stmt, &rest) != SQLITE_OK) {
+    db_failed_with(conn);
     return NULL;
+  }
+  if (!stmt) {
+    db_failed("there is no statement to run");
+    return NULL;
+  }
   while (rest && *rest) {
     sqlite3_stmt *next = NULL;
     const char *from = rest;
     int rc = p_sqlite3_prepare_v2(conn, from, -1, &next, &rest);
     if (rc != SQLITE_OK || next) {
+      if (rc != SQLITE_OK)
+        db_failed_with(conn);
+      else
+        db_failed(DB_ONE_STATEMENT);
       if (next)
         p_sqlite3_finalize(next);
       p_sqlite3_finalize(stmt);
@@ -5993,8 +6071,10 @@ static sqlite3_stmt *db_single(sqlite3 *conn, const char *sql) {
  * `bool` as INTEGER, floats as REAL, anything else as its text. */
 static int db_bind(sqlite3_stmt *stmt, IrisList *params) {
   int count = params ? (int)iris_list_len(params) : 0;
-  if (count != p_sqlite3_bind_parameter_count(stmt))
+  if (count != p_sqlite3_bind_parameter_count(stmt)) {
+    db_failed(DB_VALUES);
     return 0;
+  }
   for (int i = 0; i < count; i++) {
     IrisVal *v = iris_list_get(params, i);
     int rc;
@@ -6020,8 +6100,10 @@ static int db_bind(sqlite3_stmt *stmt, IrisList *params) {
       if (shown)
         xfree(shown);
     }
-    if (rc != SQLITE_OK)
+    if (rc != SQLITE_OK) {
+      db_failed("a value could not be given to the statement");
       return 0;
+    }
   }
   return 1;
 }
@@ -6048,13 +6130,15 @@ static IrisList *db_rows(int64_t db, const char *sql, IrisList *params) {
     return rows;
   sqlite3_stmt *stmt = db_single(conn, sql);
   if (stmt && db_bind(stmt, params)) {
-    int ncols = p_sqlite3_column_count(stmt);
-    while (p_sqlite3_step(stmt) == SQLITE_ROW) {
+    int ncols = p_sqlite3_column_count(stmt), rc;
+    while ((rc = p_sqlite3_step(stmt)) == SQLITE_ROW) {
       IrisList *row = iris_list_new();
       for (int i = 0; i < ncols; i++)
         iris_list_push(row, db_column(stmt, i));
       iris_list_push(rows, iris_box_list(row));
     }
+    if (rc != SQLITE_DONE)
+      db_failed_with(conn);
   }
   if (stmt)
     p_sqlite3_finalize(stmt);
@@ -6079,6 +6163,8 @@ int64_t iris_db_exec_params(int64_t db, const char *sql, IrisList *params) {
   if (stmt && db_bind(stmt, params)) {
     int rc = p_sqlite3_step(stmt);
     done = rc == SQLITE_DONE || rc == SQLITE_ROW;
+    if (!done)
+      db_failed_with(conn);
   }
   if (stmt)
     p_sqlite3_finalize(stmt);
@@ -6099,6 +6185,7 @@ int64_t iris_db_close(int64_t db) {
     }
   }
   pthread_mutex_unlock(&open_dbs_mu);
+  db_failed(open ? "" : DB_NO_HANDLE);
   if (last)
     p_sqlite3_close(last);
   return open ? 0 : -1;
@@ -6218,6 +6305,11 @@ static int64_t iris_async_workers = 0;
 static int64_t iris_async_idle = 0;
 static int iris_async_started = 0;
 #define IRIS_ASYNC_MAX_WORKERS 256
+/* The workers that stay; one more than these goes when it has had nothing to
+ * do for a while. A burst of waiting jobs used to leave up to 256 threads. */
+static int64_t iris_async_base = 0;
+#define IRIS_ASYNC_IDLE_MS 2000
+static void iris_timespec_after_ms(struct timespec *ts, int64_t ms);
 static int64_t iris_hw_threads(void);
 
 static int iris_async_try_run_one(void) {
@@ -6240,6 +6332,9 @@ static int iris_async_try_run_one(void) {
   return 1;
 }
 
+/* `main` has ended, and threads had a moment to finish. */
+static int iris_program_ended = 0;
+
 #if defined(__MINGW32__)
 /* winpthreads tears down its thread-local state at process exit. Wake and
  * join the idle workers before that happens. Never wait indefinitely for
@@ -6248,6 +6343,18 @@ static pthread_t iris_async_threads[IRIS_ASYNC_MAX_WORKERS];
 static int iris_async_created;
 static int iris_async_stopping;
 
+/* A worker that stops early is not one to wait for at the end. Called with
+ * the lock held. */
+static void iris_async_forget_self(void) {
+  for (int i = 0; i < iris_async_created; i++) {
+    if (pthread_equal(iris_async_threads[i], pthread_self())) {
+      iris_async_threads[i] = iris_async_threads[--iris_async_created];
+      pthread_detach(pthread_self());
+      return;
+    }
+  }
+}
+
 static void iris_async_shutdown(void) {
   pthread_mutex_lock(&iris_async_mu);
   iris_async_stopping = 1;
@@ -6255,7 +6362,8 @@ static void iris_async_shutdown(void) {
   int count = iris_async_created;
   pthread_mutex_unlock(&iris_async_mu);
 
-  ULONGLONG deadline = GetTickCount64() + 1000;
+  /* `iris_end_program` has given them their time. */
+  ULONGLONG deadline = GetTickCount64() + (iris_program_ended ? 0 : 1000);
   for (int i = 0; i < count; ++i) {
     pthread_t thread = iris_async_threads[i];
     if (pthread_equal(thread, pthread_self()))
@@ -6269,6 +6377,7 @@ static void iris_async_shutdown(void) {
 }
 #else
 #define iris_async_stopping 0
+static void iris_async_forget_self(void) {}
 #endif
 
 static void *iris_async_worker(void *unused) {
@@ -6276,8 +6385,23 @@ static void *iris_async_worker(void *unused) {
   for (;;) {
     pthread_mutex_lock(&iris_async_mu);
     iris_async_idle++;
-    while (!iris_async_head && !iris_async_stopping)
-      pthread_cond_wait(&iris_async_ready, &iris_async_mu);
+    while (!iris_async_head && !iris_async_stopping) {
+      if (iris_async_workers <= iris_async_base) {
+        pthread_cond_wait(&iris_async_ready, &iris_async_mu);
+        continue;
+      }
+      struct timespec until;
+      iris_timespec_after_ms(&until, IRIS_ASYNC_IDLE_MS);
+      int rc = pthread_cond_timedwait(&iris_async_ready, &iris_async_mu, &until);
+      if (rc != 0 && !iris_async_head && !iris_async_stopping &&
+          iris_async_workers > iris_async_base) {
+        iris_async_idle--;
+        iris_async_workers--;
+        iris_async_forget_self();
+        pthread_mutex_unlock(&iris_async_mu);
+        return NULL;
+      }
+    }
     iris_async_idle--;
     if (iris_async_stopping) {
       pthread_mutex_unlock(&iris_async_mu);
@@ -6305,6 +6429,7 @@ static void iris_async_start(void) {
   iris_async_workers = iris_hw_threads();
   if (iris_async_workers > 32)
     iris_async_workers = 32;
+  iris_async_base = iris_async_workers;
 #if defined(__MINGW32__)
   atexit(iris_async_shutdown);
 #else
@@ -6325,10 +6450,9 @@ static void iris_async_start(void) {
 #endif
 }
 
-/* Called by a thread about to wait on a channel. If queued jobs outnumber
- * the idle workers, start one more worker for them; returns 1 only when the
- * pool is at its limit and this thread ran a queued job instead. */
-static int iris_async_keep_jobs_moving(void) {
+/* If queued jobs outnumber the idle workers, starts one more worker for them;
+ * returns 1 only when the pool is at its limit. */
+static int iris_async_add_worker(void) {
   int start = 0;
   int at_limit = 0;
   pthread_mutex_lock(&iris_async_mu);
@@ -6365,7 +6489,13 @@ static int iris_async_keep_jobs_moving(void) {
     at_limit = 1;
   }
 #endif
-  return at_limit ? iris_async_try_run_one() : 0;
+  return at_limit;
+}
+
+/* Called by a thread about to wait; returns 1 only when the pool is at its
+ * limit and this thread ran a queued job instead. */
+static int iris_async_keep_jobs_moving(void) {
+  return iris_async_add_worker() ? iris_async_try_run_one() : 0;
 }
 
 static void chan_grow(IrisChannel *c) {
@@ -6640,6 +6770,27 @@ void iris_spawn_fn(void *fn, void *arg) {
   pthread_cond_signal(&iris_async_ready);
   pthread_mutex_unlock(&iris_async_mu);
 #endif
+}
+
+/* Called when `main` has ended. The threads that it started, and jobs that no
+ * thread has taken yet, get up to a second to finish; then the program ends
+ * with them, as interpreted. `last` lets go of the program state, which a
+ * thread that still runs may be using: then it is left as it is. */
+void iris_end_program(void (*last)(void)) {
+  int busy = iris_atom_load_i64(&gc_parallel_work) != 0;
+#if !defined(__wasm__)
+  int64_t waited_ms = 0;
+  while (busy && waited_ms < 1000 && !iris_program_ended) {
+    iris_async_add_worker();
+    int64_t ms = waited_ms < 20 ? 1 : 5;
+    iris_sleep_ms(ms);
+    waited_ms += ms;
+    busy = iris_atom_load_i64(&gc_parallel_work) != 0;
+  }
+  iris_program_ended = 1;
+#endif
+  if (!busy && last)
+    last();
 }
 
 int64_t iris_async_worker_count(void) {
@@ -7028,7 +7179,9 @@ void iris_task_group_join(IrisTaskGroup *tg) {
   tg->closed = 1;
   while (tg->active > 0) {
     pthread_mutex_unlock(&tg->mu);
-    if (!iris_async_try_run_one()) {
+    /* As before a `recv`: a queued job may wait for something that this
+     * thread does after the join, so another thread runs it. */
+    if (!iris_async_keep_jobs_moving()) {
       pthread_mutex_lock(&tg->mu);
       if (tg->active > 0)
         pthread_cond_wait(&tg->done, &tg->mu);
@@ -7623,10 +7776,17 @@ IrisSparse *iris_sparse_mul_int(IrisSparse *a, int64_t s) {
 // The ceiling was 32 chunks (131,072 nodes). A graph larger than that wrapped
 // onto its own earlier nodes before backward ran, and a thread that made more
 // leaves than that got zero gradients, both without an error (known-issues
-// #173). It is now 128 chunks per region, still allocated only when used, and
-// both limits fail loudly: see iris_tape_new_node and iris_tape_collect_topo.
+// #173). It is now 8,192 chunks (33,554,432 nodes, 3 GB) per region, still
+// allocated only when used, and both limits fail loudly: see
+// iris_tape_new_node and iris_tape_collect_topo.
 #define IRIS_TAPE_CHUNK_NODES 4096
+#if UINTPTR_MAX > 0xFFFFFFFFu
+#define IRIS_TAPE_MAX_CHUNKS 8192
+#define IRIS_TAPE_SLOT_BITS 26
+#else
 #define IRIS_TAPE_MAX_CHUNKS 128
+#define IRIS_TAPE_SLOT_BITS 20
+#endif
 #define IRIS_TAPE_REGION_NODES (IRIS_TAPE_CHUNK_NODES * IRIS_TAPE_MAX_CHUNKS)
 
 // What compiled code holds for a taped value: the slot of its node, one bit
@@ -7635,7 +7795,6 @@ IrisSparse *iris_sparse_mul_int(IrisSparse *a, int64_t s) {
 // `backward` silently read whatever had taken its slot (known-issues #263).
 // 0 is "a plain number".
 typedef uintptr_t IrisTapeHandle;
-#define IRIS_TAPE_SLOT_BITS 20
 #define IRIS_TAPE_SLOT_MASK (((uintptr_t)1 << IRIS_TAPE_SLOT_BITS) - 1)
 #define IRIS_TAPE_LEAF_BIT ((uintptr_t)1 << IRIS_TAPE_SLOT_BITS)
 #define IRIS_TAPE_GEN_SHIFT (IRIS_TAPE_SLOT_BITS + 1)
@@ -7670,16 +7829,17 @@ typedef struct {
 // (src/codegen/tape_regions.rs decides that): this is what keeps a training
 // loop from growing without bound.
 typedef struct {
-  IrisTapeNode *chunks[IRIS_TAPE_MAX_CHUNKS];
+  IrisTapeNode **chunks; // room for chunk_cap of them
   size_t chunk_count;
+  size_t chunk_cap;
   size_t len;
   // Nodes below this are kept: see iris_tape_pin.
   size_t pinned;
   uint64_t gen;
 } IrisTapeRegion;
 
-// [0] holds what is computed, [1] the leaves. ~2 KB a thread; the chunks are
-// allocated when used.
+// [0] holds what is computed, [1] the leaves. The chunks are allocated when
+// used.
 static IRIS_THREAD_LOCAL IrisTapeRegion iris_tape_regions[2];
 static IRIS_THREAD_LOCAL IrisTapeNode **iris_topo_buffer = NULL;
 static IRIS_THREAD_LOCAL size_t iris_topo_buffer_cap = 0;
@@ -7697,9 +7857,11 @@ static void iris_tape_thread_free(void) {
     IrisTapeRegion *region = &iris_tape_regions[r];
     for (size_t i = 0; i < region->chunk_count; i++) {
       free(region->chunks[i]);
-      region->chunks[i] = NULL;
     }
+    free(region->chunks);
+    region->chunks = NULL;
     region->chunk_count = 0;
+    region->chunk_cap = 0;
     region->len = 0;
     region->pinned = 0;
   }
@@ -7756,10 +7918,25 @@ static IrisTapeNode *iris_tape_node(IrisTapeHandle handle) {
   return node->handle == handle ? node : NULL;
 }
 
+// How many nodes a region may hold. IRIS_TAPE_NODES sets a lower limit, for a
+// program that should stop before it takes gigabytes.
+static size_t iris_tape_limit(void) {
+  static int64_t limit = 0;
+  int64_t known = iris_atom_load_i64(&limit);
+  if (!known) {
+    const char *asked = getenv("IRIS_TAPE_NODES");
+    long long n = asked ? strtoll(asked, NULL, 10) : 0;
+    known = n > 0 && n < IRIS_TAPE_REGION_NODES ? (int64_t)n
+                                                : (int64_t)IRIS_TAPE_REGION_NODES;
+    iris_atom_store_i64(&limit, known);
+  }
+  return (size_t)known;
+}
+
 // The next free node of a region, with its handle set.
 static IrisTapeNode *iris_tape_new_node(int is_leaf) {
   IrisTapeRegion *region = &iris_tape_regions[is_leaf];
-  if (region->len == IRIS_TAPE_REGION_NODES) {
+  if (region->len >= iris_tape_limit()) {
     // What is computed starts again from the first slot, so that a loop that
     // records without ever calling backward stays bounded; a graph that needs
     // a node lost this way is reported. Leaves must not: their gradients are
@@ -7770,7 +7947,7 @@ static IrisTapeNode *iris_tape_new_node(int is_leaf) {
           "E0405",
           "autodiff: more than %d values were made with tape(...) on this "
           "thread; each is kept so its gradient can be read",
-          (int)IRIS_TAPE_REGION_NODES);
+          (int)iris_tape_limit());
     region->len = 0;
     region->pinned = 0;
     region->gen++;
@@ -7778,6 +7955,15 @@ static IrisTapeNode *iris_tape_new_node(int is_leaf) {
   size_t chunk = region->len / IRIS_TAPE_CHUNK_NODES;
   if (chunk >= region->chunk_count) {
     // Slots are taken in order, so this is always the next chunk.
+    if (chunk == region->chunk_cap) {
+      size_t cap = chunk ? chunk * 2 : 8;
+      IrisTapeNode **grown = (IrisTapeNode **)realloc(
+          region->chunks, cap * sizeof(IrisTapeNode *));
+      if (!grown)
+        iris_runtime_error("E0405", "autodiff: out of memory for the tape");
+      region->chunks = grown;
+      region->chunk_cap = cap;
+    }
     IrisTapeNode *made =
         (IrisTapeNode *)calloc(IRIS_TAPE_CHUNK_NODES, sizeof(IrisTapeNode));
     if (!made)
@@ -7879,7 +8065,7 @@ static int iris_tape_collect_topo(IrisTapeNode *node, uint64_t visit_epoch,
             "autodiff: part of this graph was overwritten before backward "
             "reached it; more than %d operations were recorded since it was "
             "made",
-            (int)IRIS_TAPE_REGION_NODES);
+            (int)iris_tape_limit());
       if (!iris_topo_stack_push(&len, (uintptr_t)parent))
         return 0;
     }
@@ -7922,7 +8108,7 @@ void iris_backward(void *loss) {
         "E0405",
         "autodiff: the value backward was called on is no longer recorded; "
         "more than %d operations were recorded since it was made",
-        (int)IRIS_TAPE_REGION_NODES);
+        (int)iris_tape_limit());
 
   // Size the topological buffer to the tape actually in use, not to the
   // ceiling. A thread that recorded 300 nodes needs one chunk's worth, not
@@ -8017,7 +8203,7 @@ double iris_tape_grad(void *handle) {
         "E0405",
         "autodiff: the value whose gradient is read is no longer recorded; "
         "more than %d operations were recorded since it was made",
-        (int)IRIS_TAPE_REGION_NODES);
+        (int)iris_tape_limit());
   return node->grad_epoch == iris_tape_grad_epoch ? node->grad : 0.0;
 }
 
@@ -15126,6 +15312,7 @@ static void rc_free_list_payload(IrisList *list) {
     c = next;
   }
   xfree(list->data);
+  xfree(list->raw_data);
   xfree(list);
 }
 

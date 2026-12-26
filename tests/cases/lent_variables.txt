@@ -1651,3 +1651,44 @@ def main() -> i64 {
 }
 --- refused
 E0202 at 6:26: mismatched types: expected `str`, found `i64`
+
+=== `&mut` of a reference: passed on where one is asked for, a double one otherwise
+--- main.iris
+record Bag { n: i64 }
+impl Bag {
+    def take(self: Bag, p: &mut i64) -> i64 { *p += self.n; return *p }
+}
+def set(p: &mut &mut i64) { **p = 5 }
+def bump(p: &mut i64) { *p += 1 }
+def twice(p: &mut i64) { bump(&mut p); bump(p) }
+def put[T](p: &mut T, v: T) { *p = v }
+def fill(xs: &mut [i64]) { xs[0] = 9 }
+def fills(a: &mut [i64; 3]) { fill(&mut a) }
+def main() -> i64 {
+    var deep: i64 = 1
+    val p1: &mut i64 = &mut deep
+    val pp: &mut &mut i64 = &mut p1
+    **pp = 99
+    assert(deep == 99)
+    set(&mut p1)
+    assert(deep == 5)
+    bump(&mut p1)
+    assert(deep == 6)
+    twice(&mut p1)
+    assert(deep == 8)
+    put(&mut p1, 20)
+    assert(deep == 20)
+    val q = &mut p1
+    **q = 30
+    assert(deep == 30)
+    val add = |p: &mut i64| { *p += 10; *p }
+    assert(add(&mut p1) == 40)
+    assert(Bag { n: 2 }.take(&mut p1) == 42)
+    var a: [i64; 3] = [1, 2, 3]
+    fills(&mut a)
+    assert(a[0] == 9)
+    println(deep)
+    return 0
+}
+--- prints
+42

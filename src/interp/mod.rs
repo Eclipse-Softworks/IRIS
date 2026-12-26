@@ -111,6 +111,16 @@ fn untrusted<T: Send>(
     }
 }
 
+/// Runs the module's state initializer if that has not been done.
+fn ready_state(module: &IrModule, opts: InterpOptions) -> Result<(), InterpError> {
+    let ready = module.state_vars().is_empty()
+        || lock_ignoring_poison(&PROGRAM_STATE_READY).contains(&module_key(module));
+    match ready {
+        true => Ok(()),
+        false => run_state_init(module, opts),
+    }
+}
+
 /// Run the module's state initializer. The module is marked ready first, so
 /// the initializer's own reads and writes do not start it again.
 fn run_state_init(module: &IrModule, opts: InterpOptions) -> Result<(), InterpError> {
@@ -165,11 +175,8 @@ pub fn set_program_state(
             detail: format!("the program has no state variable '{name}'"),
         });
     }
+    ready_state(module, opts)?;
     let key = module_key(module);
-    let ready = lock_ignoring_poison(&PROGRAM_STATE_READY).contains(&key);
-    if !ready {
-        run_state_init(module, opts)?;
-    }
     lock_ignoring_poison(&PROGRAM_STATE).insert((key, name.to_owned()), value);
     Ok(())
 }
@@ -1468,7 +1475,17 @@ impl<'m> Interpreter<'m> {
         func: &IrFunction,
         args: &[IrValue],
     ) -> Result<Vec<IrValue>, InterpError> {
-        threads::run_program(|| self.run(func, args))
+        let state = self
+            .module
+            .filter(|_| func.name != crate::ir::module::STATE_INIT_FN);
+        threads::run_program(|| {
+            // First, as in native code. Later, several threads could be the
+            // first to use it.
+            if let Some(module) = state {
+                ready_state(module, self.opts)?;
+            }
+            self.run(func, args)
+        })
     }
 
     pub(crate) fn run_inner(
@@ -4507,8 +4524,7 @@ impl<'m> Interpreter<'m> {
     }
 
     /// Program state (`var` at the top level): `state_get(name)` and
-    /// `state_set(name, value)`. The state is initialised on first use, as a
-    /// native program initialises it before `main`.
+    /// `state_set(name, value)`.
     fn builtin_state(&mut self, name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> {
         let module = self.module.ok_or_else(|| InterpError::Unsupported {
             detail: "program state needs module context".into(),
@@ -4522,10 +4538,6 @@ impl<'m> Interpreter<'m> {
             });
         };
         let key = module_key(module);
-        let ready = lock_ignoring_poison(&PROGRAM_STATE_READY).contains(&key);
-        if !ready {
-            run_state_init(module, self.opts)?;
-        }
         if name == "state_set" {
             let value = args.get(1).cloned().unwrap_or(IrValue::Unit);
             lock_ignoring_poison(&PROGRAM_STATE).insert((key, var.clone()), value);
@@ -8416,6 +8428,7 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
             Ok(IrValue::Str(dates::format(&str_arg(&args[0]), secs)))
         }
         // ---- OS / Path ----
+        "db_error" => Ok(IrValue::Str(database::error())),
         "cwd" => Ok(IrValue::Str(
             std::env::current_dir()
                 .map(|p| p.display().to_string())

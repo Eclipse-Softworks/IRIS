@@ -3,7 +3,7 @@
 // The number of bytes of the white space character at `i`, or 0 if there is
 // another character. White space is what Unicode calls so: space, tab, line
 // breaks, the no-break space, and the spaces of other widths and scripts.
-def space_at(bytes: &list<i64>, i: i64) -> i64 {
+def space_at(bytes: &list<i64>, i: i64) -> i64 effect alloc {
     val b = list_get(bytes, i)
     if b < 128 { return if b == 32 || (b >= 9 && b <= 13) { 1 } else { 0 } }
     val rest = list_len(bytes) - i
@@ -297,7 +297,7 @@ def edit_distance[T](left: &list<T>, right: &list<T>) -> i64 effect alloc {
 
 // Computes the Hamming distance between two strings of as many characters
 // (returns -1 if the numbers of characters differ).
-pub def hamming_distance(s1: &str, s2: &str) -> i64 {
+pub def hamming_distance(s1: &str, s2: &str) -> i64 effect alloc {
     val left = str_chars(s1);
     val right = str_chars(s2);
     if list_len(left) != list_len(right) { return 0 - 1 };

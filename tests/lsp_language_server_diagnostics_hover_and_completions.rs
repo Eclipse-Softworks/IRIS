@@ -34,6 +34,19 @@ fn test_lsp_lower_error_diagnostic() {
     assert_eq!(diags[0].severity, 1);
 }
 
+// ── 2b. Error inside an f-string → the place in the string ─────────────────
+
+#[test]
+fn an_error_in_an_f_string_is_shown_where_it_is() {
+    let mut lsp = LspState::new();
+    let src =
+        "def main() -> i64 {\n    val n = 1\n    println(f\"a {n} b {nope} c\")\n    return 0\n}\n";
+    let diags = lsp.open_document(URI, src);
+    let error = diags.iter().find(|d| d.severity == 1).expect("an error");
+    assert!(error.message.contains("nope"), "{}", error.message);
+    assert_eq!((error.line, error.character), (2, 23), "{}", error.message);
+}
+
 // ── 3. Valid source → empty diagnostics ─────────────────────────────────────
 
 #[test]

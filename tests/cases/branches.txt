@@ -1572,8 +1572,11 @@ def main() -> i64 {
     println(w.area());
     0
 }
---- refused
-E0202 at 21:15: this value is `Sq<i64>`, but a `Ci` is needed here
+--- prints
+4
+3
+25
+81
 
 === a condition or a list before an empty body
 --- main.iris

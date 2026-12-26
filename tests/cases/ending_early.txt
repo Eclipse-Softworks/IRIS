@@ -177,3 +177,52 @@ def main() -> i64 {
 }
 --- refused
 E0102 at 5:9: this handler already answers `ask`
+
+=== jobs that no thread has taken yet are finished when `main` ends
+--- main.iris
+def main() -> i64 {
+    val said = atomic(0)
+    for i in 0..40 {
+        spawn {
+            sleep_ms(2)
+            if atomic_add(said, 1) == 39 { println("all 40") }
+        }
+    }
+    println("main")
+    0
+}
+--- prints
+main
+all 40
+
+=== a thread that never ends is stopped with the program
+--- main.iris
+var turns: list<i64> = [0]
+
+def main() -> i64 {
+    spawn { while len(turns) > 0 { sleep_ms(1) } }
+    println("main")
+    0
+}
+--- prints
+main
+
+=== a job that waits for what follows the join of its group
+--- main.iris
+def main() -> i64 {
+    val asked: chan<i64> = channel()
+    val answers: chan<i64> = channel()
+    for i in 0..12 {
+        spawn { send(answers, recv(asked) * 2) }
+    }
+    val g = task_group()
+    spawn(g) { sleep_ms(5) }
+    task_group_join(g)
+    for i in 0..12 { send(asked, i) }
+    var sum = 0
+    for i in 0..12 { sum += recv(answers) }
+    println(sum)
+    0
+}
+--- prints
+132

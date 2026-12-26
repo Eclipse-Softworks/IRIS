@@ -1032,3 +1032,34 @@ def main() -> i64 {
 }
 --- refused
 E0202 at 5:13: `grad<f64>` has no `sin`
+
+=== the slope of a function, to about 12 digits
+--- main.iris
+def main() -> i64 {
+    val at = 1.3
+    val off = |f: |f64| -> f64, exact: f64| abs(grad_of(f, at) - exact) < 0.00000000001
+    println(off(|x: f64| sin(x), cos(at)))
+    println(off(|x: f64| exp(x), exp(at)))
+    println(off(|x: f64| 1.0 / x, 0.0 - 1.0 / (at * at)))
+    println(grad_of(|x: f64| x * x, 3.0))
+    val small = |x: f32| x * x * x
+    println(abs(grad_of(small, 2.0) - 12.0) < 0.001)
+    println(grad_of(|x: f64| x * x, 1000000.0))
+    0
+}
+--- prints
+true
+true
+true
+6
+true
+2000000
+
+=== the slope of a function of whole numbers
+--- main.iris
+def main() -> i64 {
+    println(grad_of(|x: i64| x * x, 3))
+    0
+}
+--- refused
+E0110 at 2:21: `grad_of` takes a function from a float to a float, but this one is `(i64) -> i64`

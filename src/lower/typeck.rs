@@ -271,6 +271,31 @@ enum Why {
     Field,
 }
 
+/// An instance of a generic record that the checker has no type for.
+struct OpenRecord {
+    name: String,
+    /// What its parameters are, for a literal: `T` is `i64` in `Box { v: 1 }`.
+    of: Vec<(String, Ty)>,
+}
+
+fn is_unit(ty: &Ty) -> bool {
+    match ty {
+        Ty::Tuple(parts) => parts.is_empty(),
+        Ty::Named(name) => name == "unit",
+        _ => false,
+    }
+}
+
+fn place_of(span: Span) -> (u32, u32) {
+    (span.start.0, span.end.0)
+}
+
+/// What all of `found` are, if they are one thing.
+fn same_for_all(mut found: impl Iterator<Item = Option<String>>) -> Option<String> {
+    let first = found.next()??;
+    found.all(|f| f.as_ref() == Some(&first)).then_some(first)
+}
+
 /// A name in scope.
 #[derive(Clone, Debug)]
 struct Local {
@@ -285,6 +310,9 @@ struct Local {
     alias: bool,
     /// Parameters of a known function or closure bound to this name.
     callable: Option<Vec<(Param, Takes)>>,
+    /// The generic record it is an instance of, where `ty` does not say
+    /// (`open_records`).
+    record: Option<String>,
 }
 
 impl From<Ty> for Local {
@@ -295,6 +323,7 @@ impl From<Ty> for Local {
             mut_ref: false,
             alias: false,
             callable: None,
+            record: None,
         }
     }
 }
@@ -372,6 +401,9 @@ struct Checker<'a> {
     const_types: HashMap<String, Ty>,
     /// Spans of expressions whose values are used (see `using`).
     used: HashSet<(u32, u32)>,
+    /// The expressions that are an instance of a generic record, with its
+    /// name, where the checker does not know which instance.
+    open_records: HashMap<(u32, u32), String>,
     /// Used expressions and their types, checked when the function is done.
     reads: Vec<(Span, Ty)>,
     /// Every whole number written in the program, with its sign.
@@ -416,6 +448,7 @@ pub(crate) fn check(hir: &crate::hir::HirModule<'_>, reg: &Registries) -> Typeck
         coercions: Vec::new(),
         const_types: HashMap::new(),
         used: HashSet::new(),
+        open_records: HashMap::new(),
         reads: Vec::new(),
         numbers: Vec::new(),
         try_errs: Vec::new(),
@@ -423,7 +456,34 @@ pub(crate) fn check(hir: &crate::hir::HirModule<'_>, reg: &Registries) -> Typeck
         solved_returns: Vec::new(),
         locals: keeps_locals().then(Vec::new),
     };
-    for (full, at) in &ast.private_uses {
+    for unseen in &ast.name_uses.unseen {
+        let (item, by) = (&unseen.item, &unseen.by);
+        let (whose, where_to) = match &unseen.of {
+            Some(of) => {
+                let bring = match crate::stdlib::stdlib_source(of) {
+                    Some(_) => format!("bring std.{of}"),
+                    None => format!("bring \"{of}.iris\""),
+                };
+                (
+                    format!("module `{of}` has a `{item}`, but `{by}` does not bring it"),
+                    format!("add `{bring}` to `{by}`, or pass it as an argument"),
+                )
+            }
+            None => (
+                format!("`{item}` is the program's, and `{by}` is a file that it brings"),
+                format!("move `{item}` to a file that both bring, or pass it as an argument"),
+            ),
+        };
+        let at = (unseen.at.start.0, unseen.at.end.0);
+        c.errors.push(
+            Diagnostic::error(format!("cannot find `{item}` in module `{by}`"))
+                .with_code("E0100")
+                .with_primary_span(at.0, at.1, Some("not known in this file".into()))
+                .with_note(whose)
+                .with_help(where_to),
+        );
+    }
+    for (full, at) in &ast.name_uses.private {
         let (file, item) = crate::compiler::file_and_item(full);
         c.errors.push(
             Diagnostic::error(format!("cannot use `{file}.{item}` here"))
@@ -438,7 +498,9 @@ pub(crate) fn check(hir: &crate::hir::HirModule<'_>, reg: &Registries) -> Typeck
     // the constants it uses, as prologues lower them.
     for name in super::const_prologue_order(reg.const_defs) {
         c.scopes.push(HashMap::new());
+        c.fn_full.clone_from(&name);
         let t = c.infer(&reg.const_defs[&name]);
+        c.fn_full.clear();
         c.scopes.pop();
         c.const_types.insert(name, t);
     }
@@ -454,38 +516,31 @@ pub(crate) fn check(hir: &crate::hir::HirModule<'_>, reg: &Registries) -> Typeck
         c.scopes.pop();
     }
     for f in &ast.functions {
-        c.check_function(f);
+        c.check_function(f, "");
     }
     for imp in &ast.impls {
         c.errors
             .extend(super::impls::judge(imp, &ast.traits, reg.module));
         for m in &imp.methods {
-            c.check_function(&with_self_typed(m, imp));
+            c.check_function(&with_self_typed(m, imp), &imp.file);
         }
     }
     c.report_lost_writes();
     // So are the defaults of parameters: `x: i64 = "a"` was never checked,
     // and `f()` gave the text.
-    let methods = ast
-        .impls
-        .iter()
-        .flat_map(|i| i.methods.iter().map(|m| (m, i.generic_params.as_slice())));
-    let functions = ast.functions.iter().map(|f| (f, &[][..]));
-    for (f, of_impl) in functions.chain(methods) {
+    let methods = ast.impls.iter().flat_map(|i| {
+        let of = (i.generic_params.as_slice(), i.file.as_str());
+        i.methods.iter().map(move |m| (m, of))
+    });
+    let functions = ast.functions.iter().map(|f| (f, (&[][..], "")));
+    for (f, (of_impl, file)) in functions.chain(methods) {
         c.type_params = type_param_names(&f.type_params);
         c.type_params.extend(type_param_names(of_impl));
         for param in &f.params {
             let Some(default) = &param.default else {
                 continue;
             };
-            c.fn_name = f
-                .name
-                .name
-                .rsplit("__")
-                .next()
-                .unwrap_or(&f.name.name)
-                .to_string();
-            c.fn_module = super::declaring_module(&f.name.name);
+            c.enter(&f.name.name, file);
             c.ret = None;
             c.scopes = vec![HashMap::new()];
             let want = c.ast_ty(&param.ty);
@@ -508,14 +563,7 @@ pub(crate) fn check(hir: &crate::hir::HirModule<'_>, reg: &Registries) -> Typeck
             let Some(default) = &field.default else {
                 continue;
             };
-            c.fn_name = st
-                .name
-                .name
-                .rsplit("__")
-                .next()
-                .unwrap_or(&st.name.name)
-                .to_string();
-            c.fn_module = super::declaring_module(&st.name.name);
+            c.enter(&st.name.name, "");
             c.ret = None;
             c.scopes = vec![HashMap::new()];
             let want = c.ast_ty(&field.ty);
@@ -2810,17 +2858,21 @@ impl<'a> Checker<'a> {
 
     // ── Functions ──────────────────────────────────────────────────────────
 
-    fn check_function(&mut self, f: &AstFunction) {
+    /// Starts on the code of the item with the full name `full`, or of the
+    /// method `full` of the brought file `file`.
+    fn enter(&mut self, full: &str, file: &str) {
+        let own = full.rsplit("__").next().unwrap_or(full);
+        self.fn_name = own.to_owned();
+        self.fn_full = match file {
+            "" => full.to_owned(),
+            file => format!("{file}__{full}"),
+        };
+        self.fn_module = super::declaring_module(&self.fn_full);
+    }
+
+    fn check_function(&mut self, f: &AstFunction, file: &str) {
         self.type_params = type_param_names(&f.type_params);
-        self.fn_name = f
-            .name
-            .name
-            .rsplit("__")
-            .next()
-            .unwrap_or(&f.name.name)
-            .to_string();
-        self.fn_module = super::declaring_module(&f.name.name);
-        self.fn_full = f.name.name.clone();
+        self.enter(&f.name.name, file);
         let _code = super::code_of(&self.fn_full);
         self.scopes = vec![HashMap::new()];
         for tp in &f.type_params {
@@ -2871,7 +2923,7 @@ impl<'a> Checker<'a> {
         // their effect.
         if !returns_value(&f.return_ty) && !inferred_return {
             if let Some(tail) = &f.body.tail {
-                self.unit_tail(tail, &f.return_ty);
+                self.unit_tail(tail, Some(&f.return_ty));
             }
         }
         if inferred_return {
@@ -2887,8 +2939,9 @@ impl<'a> Checker<'a> {
     }
 
     /// E0202 for each value a function that returns nothing ends with: a call
-    /// of a program function that returns one, on any branch.
-    fn unit_tail(&mut self, e: &AstExpr, ret: &AstType) {
+    /// of a program function that returns one, on any branch. `ret` is the
+    /// function's return type; a closure has none written.
+    fn unit_tail(&mut self, e: &AstExpr, ret: Option<&AstType>) {
         let (span, callee) = match e {
             AstExpr::If {
                 then_block,
@@ -2946,15 +2999,17 @@ impl<'a> Checker<'a> {
             return;
         };
         let t = self.resolve(&t, true);
-        let unit = matches!(&t, Ty::Tuple(ts) if ts.is_empty())
-            || matches!(&t, Ty::Named(n) if n == "unit" || n == "never");
+        let unit = is_unit(&t) || matches!(&t, Ty::Named(n) if n == "never");
         if unit || matches!(t, Ty::Unknown | Ty::Var(_) | Ty::Param(_)) {
             return;
         }
-        let name = self.fn_name.clone();
+        let who = match ret {
+            Some(_) => format!("`{}` returns", self.fn_name),
+            None => "this closure is to return".to_owned(),
+        };
         let shown = self.name(&t);
         let mut d = Diagnostic::error(format!(
-            "`{name}` returns nothing, so the `{shown}` that `{callee}` gives back is lost"
+            "{who} nothing, so the `{shown}` that `{callee}` gives back is lost"
         ))
         .with_code("E0202")
         .with_primary_span(
@@ -2962,7 +3017,7 @@ impl<'a> Checker<'a> {
             span.end.0,
             Some("this value is dropped".into()),
         );
-        let r = ret.span();
+        let r = ret.map_or(Span::at(0), AstType::span);
         if r.end.0 > r.start.0 {
             d = d.with_secondary_span(r.start.0, r.end.0, Some("the return type is `unit`".into()));
         }
@@ -3058,7 +3113,8 @@ impl<'a> Checker<'a> {
             .map(|(t, _)| t.clone())
             .filter(|t| !matches!(t, Ty::Unknown))
             .collect();
-        match self.common_trait(&types) {
+        let records = self.records_at(ways.iter().map(|(_, at)| *at));
+        match self.common_trait(&types, &records) {
             Ok(Some(object)) => return object,
             Ok(None) => {}
             Err(traits) => {
@@ -3224,6 +3280,14 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+            // `mutex_new(list())` for a `mutex<list<i64>>`.
+            AstExpr::Call { callee, args, .. } if callee.name == "mutex_new" => {
+                if let (Ty::Other(IrType::Mutex(inner)), [value]) = (&expected, args.as_slice()) {
+                    let inner = self.ty_from_ir(inner);
+                    self.ask_for(value, &inner);
+                    self.asked.insert(at, inner);
+                }
+            }
             // Through the value constructors to what they are given.
             AstExpr::Call { callee, args, .. } if args.len() == 1 => {
                 let inner = match (callee.name.as_str(), &expected) {
@@ -3263,7 +3327,7 @@ impl<'a> Checker<'a> {
             AstExpr::Lambda { body, .. } => {
                 if let Ty::Fn(_, ret) = expected {
                     self.ask_for(body, &ret);
-                    if converts {
+                    if converts || is_unit(&ret) {
                         self.asked.insert(at, *ret);
                     }
                 }
@@ -3303,6 +3367,10 @@ impl<'a> Checker<'a> {
                     self.ask_for(init, &a);
                 }
                 let t = self.infer(init);
+                let record = match ty {
+                    None => self.open_records.get(&place_of(init.span())).cloned(),
+                    Some(_) => None,
+                };
                 let bound = match ty {
                     Some(ann) => {
                         let a = self.ast_ty(ann);
@@ -3331,6 +3399,7 @@ impl<'a> Checker<'a> {
                         } else {
                             None
                         },
+                        record,
                         ty: bound,
                     },
                 );
@@ -3507,11 +3576,57 @@ impl<'a> Checker<'a> {
             self.ahead = Some((at, t));
         }
         let t = self.infer_inner(e);
+        if matches!(t, Ty::Unknown) {
+            if let Some(record) = self.open_record(e) {
+                self.open_records.insert(place_of(s), record);
+            }
+        }
         self.recorded.push(((s.start.0, s.end.0), t.clone()));
         if self.used.remove(&(s.start.0, s.end.0)) {
             self.reads.push((s, t.clone()));
         }
         t
+    }
+
+    /// The generic record that `e` makes an instance of. Which instance is
+    /// lowering's to find out, so the type of `e` is not known here.
+    fn open_record(&self, e: &AstExpr) -> Option<String> {
+        let module = self.reg.module;
+        let generic = |name: &str| {
+            let full = super::resolve_brought_name(name, module);
+            module.generic_struct_names.contains(&full).then_some(full)
+        };
+        let returned = |f: &AstFunction| match &f.return_ty {
+            AstType::Generic { name, .. } => generic(name),
+            _ => None,
+        };
+        let noted = |e: &AstExpr| self.open_records.get(&place_of(e.span())).cloned();
+        let end_of = |b: &AstBlock| b.tail.as_deref().and_then(noted);
+        match e {
+            AstExpr::StructLit { name, .. } => generic(name),
+            AstExpr::Ident(id) => {
+                let mut scopes = self.scopes.iter().rev();
+                scopes.find_map(|s| s.get(&id.name))?.record.clone()
+            }
+            AstExpr::Call { callee, .. } => {
+                returned(self.reg.generic_fns.get(&self.resolve_name(&callee.name))?)
+            }
+            AstExpr::MethodCall { base, method, .. } if method == "clone" => noted(base),
+            AstExpr::MethodCall { method, .. } => same_for_all(
+                dotted::methods_named(method)
+                    .iter()
+                    .map(|(_, f)| returned(f)),
+            ),
+            AstExpr::Block(b) => end_of(b),
+            AstExpr::If {
+                then_block,
+                else_block: Some(else_block),
+                ..
+            } => same_for_all([then_block, else_block].into_iter().map(end_of)),
+            AstExpr::When { arms, .. } => same_for_all(arms.iter().map(|a| noted(&a.body))),
+            AstExpr::Move { expr, .. } | AstExpr::Unsafe { body: expr, .. } => noted(expr),
+            _ => None,
+        }
     }
 
     /// Nothing uses the value of `e`: a statement, or the end of a function
@@ -3957,12 +4072,19 @@ impl<'a> Checker<'a> {
                     Some(asked) => asked,
                     None => self.fresh_opaque(),
                 };
+                let nothing = is_unit(&returns) && super::generics::runs_for_effect(body);
+                if nothing {
+                    self.discarding(body);
+                }
                 let outer = self.ret.replace(returns.clone());
                 let outer_span = self.ret_span.take();
                 let outer_try = std::mem::take(&mut self.try_errs);
                 let outer_arm = self.answering.take();
                 let r = self.infer(body);
-                self.unify(&r, &returns, body.span(), Why::Closure);
+                match nothing {
+                    true => self.unit_tail(body, None),
+                    false => self.unify(&r, &returns, body.span(), Why::Closure),
+                }
                 self.ret = outer;
                 self.ret_span = outer_span;
                 self.try_errs = outer_try;
@@ -4536,19 +4658,40 @@ impl<'a> Checker<'a> {
     /// The trait whose object can hold every one of `types`, when they are
     /// not all one type: the only one of the program's traits that each of
     /// them implements. `Err` with the names when there are several.
-    fn common_trait(&mut self, types: &[Ty]) -> Result<Option<Ty>, Vec<String>> {
+    /// `records` are the generic records of those whose type is not known.
+    fn common_trait(
+        &mut self,
+        types: &[Ty],
+        records: &[OpenRecord],
+    ) -> Result<Option<Ty>, Vec<String>> {
         let mut names: Vec<String> = Vec::new();
         let mut objects: Vec<String> = Vec::new();
+        let mut unknown = 0;
         for t in types {
             match self.resolve_value(t) {
                 Ty::Named(n) if !names.contains(&n) => names.push(n),
                 Ty::Named(_) => {}
                 Ty::Dyn(d) if !objects.contains(&d) => objects.push(d),
                 Ty::Dyn(_) => {}
+                Ty::Unknown => unknown += 1,
                 _ => return Ok(None),
             }
         }
-        if names.len() + objects.len() < 2 {
+        if unknown > records.len() {
+            return Ok(None);
+        }
+        let mut kinds: Vec<&OpenRecord> = Vec::new();
+        for record in records {
+            // One whose parameters are not known may be the same as another.
+            let same = |k: &&OpenRecord| {
+                let unknown = k.of.is_empty() || record.of.is_empty();
+                k.name == record.name && (unknown || k.of == record.of)
+            };
+            if !kinds.iter().any(same) {
+                kinds.push(record);
+            }
+        }
+        if names.len() + objects.len() + kinds.len() < 2 {
             return Ok(None);
         }
         let mut found: Vec<String> = Vec::new();
@@ -4556,13 +4699,37 @@ impl<'a> Checker<'a> {
             if matches!(name.as_str(), "Drop" | "Clone") || methods.is_empty() {
                 continue;
             }
-            let implements = |ty: &String| {
+            let given_by_an_impl = |is_meant: &dyn Fn(&str) -> bool| {
                 self.reg.trait_dispatch.values().flatten().any(|(t, mangled)| {
-                    matches!(t, IrType::Struct { name: n, .. } | IrType::Enum { name: n, .. } if n == ty)
+                    matches!(t, IrType::Struct { name: n, .. } | IrType::Enum { name: n, .. } if is_meant(n))
                         && mangled.starts_with(&format!("{name}__"))
                 })
             };
-            if names.iter().all(implements) && objects.iter().all(|o| o == name) {
+            let implements = |ty: &String| {
+                let generic = || {
+                    let fields = self.reg.module.struct_def(ty)?.clone();
+                    let ty = IrType::Struct {
+                        name: ty.clone(),
+                        fields: fields.into(),
+                    };
+                    let method = &methods.first()?.name;
+                    instances::method_of(Some(name), &ty, method, self.reg.module)
+                };
+                given_by_an_impl(&|n| n == ty) || generic().is_some()
+            };
+            // Whether this instance does is for lowering to say.
+            let may_implement = |record: &&OpenRecord| {
+                let instance = |n: &str| {
+                    let rest = n.strip_prefix(record.name.as_str());
+                    rest.is_some_and(|rest| rest.starts_with("__"))
+                };
+                given_by_an_impl(&instance)
+                    || instances::is_for(name, &record.name, self.reg.module)
+            };
+            if names.iter().all(implements)
+                && kinds.iter().all(may_implement)
+                && objects.iter().all(|o| o == name)
+            {
                 found.push(name.clone());
             }
         }
@@ -4572,6 +4739,26 @@ impl<'a> Checker<'a> {
             1 => Ok(found.pop().map(Ty::Dyn)),
             _ => Err(found),
         }
+    }
+
+    /// The generic records that the expressions at `places` are instances
+    /// of, those that the checker has no type for.
+    fn records_at(&mut self, places: impl Iterator<Item = Span>) -> Vec<OpenRecord> {
+        let mut records = Vec::new();
+        for at in places.map(place_of) {
+            let Some(name) = self.open_records.get(&at).cloned() else {
+                continue;
+            };
+            let mut literals = self.literal_params.iter().rev();
+            let given = literals.find(|(place, _)| *place == at);
+            let mut of: Vec<(String, Ty)> = given.map(|(_, of)| of.clone()).unwrap_or_default();
+            of.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, ty) in &mut of {
+                *ty = self.resolve(ty, true);
+            }
+            records.push(OpenRecord { name, of });
+        }
+        records
     }
 
     /// The element type of a list or array written out, `items` checked
@@ -4587,7 +4774,8 @@ impl<'a> Checker<'a> {
         // `[Square {..}, Circle {..}]` with nothing saying what it is for:
         // trait objects, when one trait fits them all (#208).
         if open {
-            match self.common_trait(&found) {
+            let records = self.records_at(items.iter().map(AstExpr::span));
+            match self.common_trait(&found, &records) {
                 Ok(Some(object)) => elem = object,
                 Ok(None) => {}
                 Err(traits) => {
@@ -4895,6 +5083,15 @@ impl<'a> Checker<'a> {
             ("async_recv", 1) => {
                 let ch = self.infer_value(&args[0]);
                 Ty::Task(Box::new(self.chan_elem(&ch)))
+            }
+            ("mutex_new", 1) => {
+                let wanted = self.asked_here.take();
+                let held = self.infer(&args[0]);
+                match wanted {
+                    Some(wanted) => self.unify(&held, &wanted, args[0].span(), Why::Argument),
+                    None => self.taint(&held),
+                }
+                Ty::Unknown
             }
             ("par_map", 2) => {
                 let l = self.infer_list(name, 0, &args[0]);
@@ -5661,11 +5858,12 @@ impl<'a> Checker<'a> {
             }
         }
         let builtin = builtin_type(b).and_then(|ty| dotted::builtin_method_arity(ty, method));
-        let extends = self.is_function(method)
-            && builtin.is_none()
+        let names = super::extensions_in_sight(&self.fn_full, method);
+        let function = names.into_iter().find(|name| self.is_function(name))?;
+        let extends = builtin.is_none()
             && self.reached(b, method).is_none()
             && self.closure_field(b, method).is_none();
-        extends.then(|| (method.to_owned(), false))
+        extends.then_some((function, false))
     }
 
     /// Whether `name` is the full name of a function.

@@ -313,6 +313,7 @@ fn palantir_defense_edge_mtls_keepalive_constitution_and_live_rollback() {
             ]),
             keep_alive_timeout_ms: 30_000,
             max_keep_alive_requests: 1000,
+            min_improved_steps: 1,
             compiled_constitution: Some(compiled_const),
             watchdog: LiveWatchdogConfig {
                 enabled: true,

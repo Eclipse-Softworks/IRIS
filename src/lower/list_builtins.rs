@@ -150,26 +150,71 @@ impl<'m> Lowerer<'m> {
                 Ok((copy, list_ty))
             }
             "list_unique" => {
-                // Each element the first time it occurs, in order.
+                // Each element the first time it occurs, in order. Those that
+                // are equal exactly when they are the same map key are looked
+                // up in a map, so a long list takes time by its length.
                 let out = self.list_new(&elem);
                 let len = self.list_len(list);
+                let by_key = matches!(elem, IrType::Scalar(_) | IrType::Str);
+                let bool_ty = IrType::Scalar(DType::Bool);
+                let known = by_key.then(|| {
+                    let known = self.builder.fresh_value();
+                    self.builder.push_instr(
+                        IrInstr::MapNew {
+                            result: known,
+                            key_ty: elem.clone(),
+                            val_ty: bool_ty.clone(),
+                        },
+                        Some(IrType::Map(
+                            Box::new(elem.clone()),
+                            Box::new(bool_ty.clone()),
+                        )),
+                    );
+                    known
+                });
                 self.counted_loop("unique", len, vec![], |s, i, _| {
                     let x = s.list_get(list, i, &elem);
-                    let seen = s.builder.fresh_value();
-                    s.builder.push_instr(
-                        IrInstr::ListContains {
-                            result: seen,
-                            list: out,
-                            value: x,
-                        },
-                        Some(IrType::Scalar(DType::Bool)),
-                    );
+                    let key = s.float_key(x, &elem)?;
+                    let seen = match known {
+                        Some(map) => s.known_float(x, &elem, |s| {
+                            let result = s.builder.fresh_value();
+                            s.builder.push_instr(
+                                IrInstr::MapContains { result, map, key },
+                                Some(IrType::Scalar(DType::Bool)),
+                            );
+                            result
+                        })?,
+                        None => {
+                            let result = s.builder.fresh_value();
+                            s.builder.push_instr(
+                                IrInstr::ListContains {
+                                    result,
+                                    list: out,
+                                    value: x,
+                                },
+                                Some(IrType::Scalar(DType::Bool)),
+                            );
+                            result
+                        }
+                    };
                     s.choose(
                         "unique_seen",
                         seen,
                         vec![],
                         |_| Ok(vec![]),
                         |s| {
+                            if let Some(map) = known {
+                                let value = s.builder.fresh_value();
+                                s.builder.push_instr(
+                                    IrInstr::ConstBool {
+                                        result: value,
+                                        value: true,
+                                    },
+                                    Some(IrType::Scalar(DType::Bool)),
+                                );
+                                s.builder
+                                    .push_instr(IrInstr::MapSet { map, key, value }, None);
+                            }
                             s.builder.push_instr(
                                 IrInstr::ListPush {
                                     list: out,
@@ -810,6 +855,55 @@ impl<'m> Lowerer<'m> {
 
     /// `if cond { then } else { otherwise }`, each giving values of `tys`;
     /// returns the values where the two meet.
+    /// `x` as the key of a map: 0.0 for -0.0, which is equal to it.
+    fn float_key(&mut self, x: ValueId, ty: &IrType) -> Result<ValueId, LowerError> {
+        if !matches!(ty, IrType::Scalar(DType::F64 | DType::F32)) {
+            return Ok(x);
+        }
+        let zero = self.zero_of(ty);
+        let is_zero = self.bin(BinOp::CmpEq, x, zero, ty);
+        let key = self.choose(
+            "zero_key",
+            is_zero,
+            vec![ty.clone()],
+            |_| Ok(vec![zero]),
+            |_| Ok(vec![x]),
+        )?;
+        Ok(key[0])
+    }
+
+    /// What `look` finds of `x`, but `false` for a NaN, which equals nothing.
+    fn known_float(
+        &mut self,
+        x: ValueId,
+        ty: &IrType,
+        look: impl FnOnce(&mut Self) -> ValueId,
+    ) -> Result<ValueId, LowerError> {
+        if !matches!(ty, IrType::Scalar(DType::F64 | DType::F32)) {
+            return Ok(look(self));
+        }
+        let is_number = self.bin(BinOp::CmpEq, x, x, ty);
+        let bool_ty = IrType::Scalar(DType::Bool);
+        let found = self.choose(
+            "nan_key",
+            is_number,
+            vec![bool_ty.clone()],
+            |s| Ok(vec![look(s)]),
+            |s| {
+                let result = s.builder.fresh_value();
+                s.builder.push_instr(
+                    IrInstr::ConstBool {
+                        result,
+                        value: false,
+                    },
+                    Some(bool_ty.clone()),
+                );
+                Ok(vec![result])
+            },
+        )?;
+        Ok(found[0])
+    }
+
     pub(super) fn choose<T, E>(
         &mut self,
         label: &str,

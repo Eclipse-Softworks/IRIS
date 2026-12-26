@@ -6,6 +6,7 @@
 //! allowing loans to terminate immediately after their last active use.
 
 mod origins;
+mod thread_state;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -223,6 +224,7 @@ impl Pass for CfgBorrowCheckerPass {
 
     fn run(&mut self, module: &mut IrModule) -> Result<(), PassError> {
         let summaries = origins::summaries(module);
+        thread_state::check(module, &summaries)?;
         let parallel_bodies: HashSet<_> = module
             .functions
             .iter()
@@ -1432,6 +1434,10 @@ fn check_shared_access(
             }
         }
     }
+    let captures = 1..func.blocks[0].params.len();
+    let own_parts: HashSet<ValueId> = (captures.filter(|_| is_parallel_body))
+        .flat_map(|i| origins::own_parts(func, i))
+        .collect();
     // Stable order keeps the reported origin deterministic at joins.
     let mut origins = func.place_meta.shared_refs.clone();
     let mut queue: Vec<_> = origins.keys().copied().collect();
@@ -1457,15 +1463,10 @@ fn check_shared_access(
                     ..
                 } => (*place, false),
                 // Parallel captures are marked shared in strict mode. Only
-                // exempt the worker's proven disjoint tensor stores. An
-                // explicit &tensor in the caller remains read-only below.
-                IrInstr::Store { tensor, .. }
-                    if is_parallel_body
-                        && func.blocks[0]
-                            .params
-                            .iter()
-                            .position(|p| p.id == *tensor)
-                            .is_some_and(|i| i > 0 && origins::partitioned_tensor(func, i)) =>
+                // exempt the worker's proven disjoint stores. An explicit
+                // &tensor in the caller remains read-only below.
+                IrInstr::Store { tensor: into, .. } | IrInstr::ListSet { list: into, .. }
+                    if own_parts.contains(into) =>
                 {
                     continue
                 }
@@ -1538,6 +1539,11 @@ fn mutating_container_operand(instr: &IrInstr) -> Option<ValueId> {
         IrInstr::Store { tensor, .. } => Some(*tensor),
         IrInstr::AtomicStore { atomic, .. } | IrInstr::AtomicAdd { atomic, .. } => Some(*atomic),
         IrInstr::CellStore { cell, .. } => Some(*cell),
+        IrInstr::BuiltinCall { name, args, .. }
+            if matches!(name.as_str(), "list_insert" | "list_remove") =>
+        {
+            args.first().copied()
+        }
         _ => None,
     }
 }

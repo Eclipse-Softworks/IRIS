@@ -1827,9 +1827,8 @@ def main() -> i64 {
     println(pilib.many([1, 2]));
     0
 }
---- prints
-6
-2
+--- refused
+E0100 at 2:12: cannot find `PI` in module `pilib`
 
 === trait object with drop
 --- main.iris

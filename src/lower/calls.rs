@@ -170,7 +170,10 @@ impl<'m> Lowerer<'m> {
                 let param_ast = generic_fn.params.get(i);
                 let is_shared = param_ast.is_some_and(|p| super::is_shared_ref_ast_ty(&p.ty));
                 let is_mut = param_ast.is_some_and(|p| super::is_mut_ref_ast_ty(&p.ty));
-                let (mut v, ty) = if is_mut {
+                let (mut v, ty) = if matches!(arg.kind, crate::thir::ThirExprKind::RefMut(_)) {
+                    let loan = Self::loan_for(param_ast);
+                    self.wanting(loan.as_ref(), |this| this.lower_thir_expr_keep_ref_req(arg))?
+                } else if is_mut {
                     self.lower_thir_expr_keep_ref_req(arg)?
                 } else {
                     self.lower_thir_expr_req(arg)?
@@ -1828,7 +1831,11 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
-            let (val, inner_ty) = self.lower_expr(&args[0])?;
+            let wanted = match self.wanted() {
+                Some(IrType::Mutex(inner)) => Some((**inner).clone()),
+                _ => None,
+            };
+            let (val, inner_ty) = self.lower_expr_for_expected_ty(&args[0], wanted.as_ref())?;
             let result_ty = IrType::Mutex(Box::new(inner_ty));
             let result = self.builder.fresh_value();
             self.builder.push_instr(
@@ -3957,197 +3964,16 @@ impl<'m> Lowerer<'m> {
             return Ok((dummy, ty));
         }
 
-        // Built-in: grad_of(closure, x) → numerical derivative via central finite differences
-        // Returns (f(x+h) - f(x-h)) / (2*h)  where h = 1e-7
+        // Built-in: grad_of(f, x), the slope of `f` at `x`
         if dispatch_name == "grad_of" {
-            if args.len() != 2 {
+            let [function, at] = args else {
                 return Err(builtin_arity_error(
                     "grad_of() requires exactly 2 arguments: grad_of(closure, x)",
                     args.len(),
                     span,
                 ));
-            }
-            let (closure_val, closure_ty) = self.lower_expr(&args[0])?;
-            let (mut x_val, mut x_ty) = self.lower_expr(&args[1])?;
-            let function = super::RtParam::Function;
-            super::operands::judge("grad_of", &closure_ty, function, args[0].span())?;
-            super::operands::judge("grad_of", &x_ty, super::RtParam::Num, args[1].span())?;
-            // Prefer the closure's param type for arithmetic and calls so
-            // CallClosure args/results match the closure signature.
-            let (param_ty, ret_ty): (IrType, IrType) = match &closure_ty {
-                IrType::Fn { params, ret } if !params.is_empty() => {
-                    (params[0].clone(), (*ret).as_ref().clone())
-                }
-                _ => (x_ty.clone(), x_ty.clone()),
             };
-            // If the provided x has a different type, cast it to the closure param type.
-            if x_ty != param_ty {
-                let cast = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::Cast {
-                        result: cast,
-                        operand: x_val,
-                        from_ty: x_ty.clone(),
-                        to_ty: param_ty.clone(),
-                    },
-                    Some(param_ty.clone()),
-                );
-                x_val = cast;
-                x_ty = param_ty.clone();
-            }
-            // h = 1e-3 (step for central finite difference; large enough for f32 precision)
-            let h_val = self.builder.fresh_value();
-            self.builder.push_instr(
-                IrInstr::ConstFloat {
-                    result: h_val,
-                    value: 1e-3,
-                    ty: x_ty.clone(),
-                },
-                Some(x_ty.clone()),
-            );
-            // x_plus = x + h
-            let x_plus = self.builder.fresh_value();
-            self.builder.push_instr(
-                IrInstr::BinOp {
-                    result: x_plus,
-                    op: BinOp::Add,
-                    lhs: x_val,
-                    rhs: h_val,
-                    ty: x_ty.clone(),
-                },
-                Some(x_ty.clone()),
-            );
-            // x_minus = x - h
-            let x_minus = self.builder.fresh_value();
-            self.builder.push_instr(
-                IrInstr::BinOp {
-                    result: x_minus,
-                    op: BinOp::Sub,
-                    lhs: x_val,
-                    rhs: h_val,
-                    ty: x_ty.clone(),
-                },
-                Some(x_ty.clone()),
-            );
-            // f_plus = closure(x_plus)
-            let f_plus = self.builder.fresh_value();
-            // Cast arg to closure param type if needed, call closure.
-            let f_plus_call_arg = if x_ty != param_ty {
-                let cast_arg = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::Cast {
-                        result: cast_arg,
-                        operand: x_plus,
-                        from_ty: x_ty.clone(),
-                        to_ty: param_ty.clone(),
-                    },
-                    Some(param_ty.clone()),
-                );
-                cast_arg
-            } else {
-                x_plus
-            };
-            self.builder.push_instr(
-                IrInstr::CallClosure {
-                    result: Some(f_plus),
-                    closure: closure_val,
-                    args: vec![f_plus_call_arg],
-                    result_ty: ret_ty.clone(),
-                    pass_env: true,
-                },
-                Some(ret_ty.clone()),
-            );
-            // f_minus = closure(x_minus)
-            let f_minus = self.builder.fresh_value();
-            let f_minus_call_arg = if x_ty != param_ty {
-                let cast_arg = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::Cast {
-                        result: cast_arg,
-                        operand: x_minus,
-                        from_ty: x_ty.clone(),
-                        to_ty: param_ty.clone(),
-                    },
-                    Some(param_ty.clone()),
-                );
-                cast_arg
-            } else {
-                x_minus
-            };
-            self.builder.push_instr(
-                IrInstr::CallClosure {
-                    result: Some(f_minus),
-                    closure: closure_val,
-                    args: vec![f_minus_call_arg],
-                    result_ty: ret_ty.clone(),
-                    pass_env: true,
-                },
-                Some(ret_ty.clone()),
-            );
-            // Perform arithmetic in the closure's return type (conservative fix).
-            // diff = f_plus - f_minus
-            let diff = self.builder.fresh_value();
-            self.builder.push_instr(
-                IrInstr::BinOp {
-                    result: diff,
-                    op: BinOp::Sub,
-                    lhs: f_plus,
-                    rhs: f_minus,
-                    ty: ret_ty.clone(),
-                },
-                Some(ret_ty.clone()),
-            );
-            // two_h = 2.0 * h (compute in return type)
-            let two = self.builder.fresh_value();
-            self.builder.push_instr(
-                IrInstr::ConstFloat {
-                    result: two,
-                    value: 2.0,
-                    ty: ret_ty.clone(),
-                },
-                Some(ret_ty.clone()),
-            );
-            // Cast h (which is in param type x_ty) to return type if needed
-            // so multiplication happens in the same type.
-            let h_val_ret = if x_ty != ret_ty {
-                let cf = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::Cast {
-                        result: cf,
-                        operand: h_val,
-                        from_ty: x_ty.clone(),
-                        to_ty: ret_ty.clone(),
-                    },
-                    Some(ret_ty.clone()),
-                );
-                cf
-            } else {
-                h_val
-            };
-            let two_h = self.builder.fresh_value();
-            self.builder.push_instr(
-                IrInstr::BinOp {
-                    result: two_h,
-                    op: BinOp::Mul,
-                    lhs: two,
-                    rhs: h_val_ret,
-                    ty: ret_ty.clone(),
-                },
-                Some(ret_ty.clone()),
-            );
-            // result = diff / two_h (in return type)
-            let result = self.builder.fresh_value();
-            self.builder.push_instr(
-                IrInstr::BinOp {
-                    result,
-                    op: BinOp::Div,
-                    lhs: diff,
-                    rhs: two_h,
-                    ty: ret_ty.clone(),
-                },
-                Some(ret_ty.clone()),
-            );
-            return Ok((result, ret_ty));
+            return self.lower_grad_of(function, at);
         }
 
         // Built-in: sparsify(arr) → Sparsify (convert dense array to sparse representation)
@@ -5106,7 +4932,10 @@ impl<'m> Lowerer<'m> {
                 let param_ast = generic_fn.params.get(i);
                 let is_shared = param_ast.is_some_and(|p| super::is_shared_ref_ast_ty(&p.ty));
                 let is_mut = param_ast.is_some_and(|p| super::is_mut_ref_ast_ty(&p.ty));
-                let (mut v, ty) = if is_mut {
+                let (mut v, ty) = if matches!(arg, AstExpr::RefMut { .. }) {
+                    let loan = Self::loan_for(param_ast);
+                    self.wanting(loan.as_ref(), |this| this.lower_expr_keep_ref(arg))?
+                } else if is_mut {
                     self.lower_expr_keep_ref(arg)?
                 } else {
                     self.lower_expr(arg)?

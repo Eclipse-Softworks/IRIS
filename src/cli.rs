@@ -262,6 +262,10 @@ pub enum Command {
         /// repeatable, default `test_program`
         #[arg(long = "test")]
         test: Vec<String>,
+        /// Scenario steps on which a program must do better than the one it
+        /// replaces; 0 accepts one that does as well
+        #[arg(long = "min-improved-steps", default_value_t = 1)]
+        min_improved_steps: usize,
         /// Trusted constitution text whose hash is pinned below
         #[arg(long)]
         constitution: PathBuf,
@@ -934,6 +938,10 @@ pub struct EvolveServeArgs {
     /// Required test function (repeatable); `test_program` when omitted
     #[arg(long = "test")]
     pub tests: Vec<String>,
+    /// Scenario steps on which an upgrade must do better than the version it
+    /// replaces; 0 accepts one that does as well
+    #[arg(long = "min-improved-steps", default_value_t = 1)]
+    pub min_improved_steps: usize,
     /// Trusted constitution text
     #[arg(long)]
     pub constitution: PathBuf,
@@ -1079,6 +1087,7 @@ pub enum ParseArgsResult {
         manifest: Option<PathBuf>,
         scenarios: Option<PathBuf>,
         test: Vec<String>,
+        min_improved_steps: usize,
         constitution: PathBuf,
         constitution_sha256: String,
         audit: PathBuf,
@@ -1409,6 +1418,7 @@ pub fn parse_args(args: &[String]) -> Result<ParseArgsResult, String> {
             manifest,
             scenarios,
             test,
+            min_improved_steps,
             constitution,
             constitution_sha256,
             audit,
@@ -1427,6 +1437,7 @@ pub fn parse_args(args: &[String]) -> Result<ParseArgsResult, String> {
             manifest,
             scenarios,
             test,
+            min_improved_steps,
             constitution,
             constitution_sha256,
             audit,

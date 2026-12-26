@@ -1,0 +1,239 @@
+Program state that several threads use: what is refused, and what goes on working.
+
+=== a list of the state grown in a `par for`
+--- main.iris
+var log: list<i64> = list()
+
+def main() -> i64 {
+    par for i in 0..1000 {
+        push(log, i)
+    }
+    println(len(log))
+    0
+}
+--- refused
+E0108 at 5:9: `log` is changed while another thread may be using it
+
+=== the same in a function that threads of a group call
+--- main.iris
+var log: list<str> = list()
+
+def note(i: i64) {
+    push(log, "line " + to_str(i))
+}
+
+def main() -> i64 {
+    val g = task_group()
+    for w in 0..4 {
+        spawn(g) { note(w) }
+    }
+    task_group_join(g)
+    println(len(log))
+    0
+}
+--- refused
+E0108 at 4:5: `log` is changed while another thread may be using it
+
+=== a map given a new value while a thread reads it
+--- main.iris
+var conf: map<str, i64> = map()
+
+def main() -> i64 {
+    map_set(conf, "a", 1)
+    val done: chan<i64> = channel()
+    spawn { send(done, map_len(conf)) }
+    conf = map()
+    println(recv(done))
+    0
+}
+--- refused
+E0108 at 7:5: `conf` is changed while another thread may be using it
+
+=== a number of the state counted in a `par for`
+--- main.iris
+var hits: i64 = 0
+
+def main() -> i64 {
+    par for i in 0..1000 {
+        hits = hits + 1
+    }
+    println(hits)
+    0
+}
+--- refused
+E0108 at 5:9: `hits` is changed while another thread may be using it
+
+=== a list of the state under another name, changed by the thread
+--- main.iris
+var log: list<i64> = list()
+
+def main() -> i64 {
+    val mine = log
+    val done: chan<i64> = channel()
+    spawn {
+        push(mine, 1)
+        send(done, 1)
+    }
+    push(log, 2)
+    println(recv(done))
+    0
+}
+--- refused
+E0108 at 6:5: `log` is changed while another thread may be using it
+
+=== a list of the state sent away and changed after that
+--- main.iris
+var log: list<i64> = list()
+
+def main() -> i64 {
+    val work: chan<list<i64>> = channel()
+    val done: chan<i64> = channel()
+    spawn { send(done, len(recv(work))) }
+    send(work, log)
+    push(log, 2)
+    println(recv(done))
+    0
+}
+--- refused
+E0108 at 8:5: `log` is changed while another thread may be using it
+
+=== state that threads read, set before they start and after they end
+--- main.iris
+var conf: list<str> = list()
+var steps: i64 = 0
+
+def main() -> i64 {
+    conf = ["a", "b", "c"]
+    val g = task_group()
+    val n = atomic(0)
+    for w in 0..4 {
+        spawn(g) {
+            for i in 0..300 { if conf[i % 3] == "b" { atomic_add(n, 1) } }
+        }
+    }
+    task_group_join(g)
+    push(conf, "done")
+    par for i in 0..8 { if len(conf) != 4 { atomic_add(n, 1000) } }
+    steps = steps + atomic_load(n)
+    println(steps)
+    println(conf[3])
+    0
+}
+--- prints
+400
+done
+
+=== one thread has the state to itself until it says so
+--- main.iris
+var log: list<i64> = list()
+
+def main() -> i64 {
+    val done: chan<i64> = channel()
+    spawn {
+        for i in 0..100 { push(log, i) }
+        send(done, 1)
+    }
+    val ok = recv(done)
+    push(log, 7)
+    println(len(log) + ok)
+    0
+}
+--- prints
+102
+
+=== an `atomic` and a `mutex` in the state
+--- main.iris
+var hits: atomic<i64> = atomic(0)
+var log: mutex<list<i64>> = mutex_new(list())
+
+def note(i: i64) {
+    val xs = mutex_lock(log)
+    push(xs, i)
+    mutex_unlock(log)
+    atomic_add(hits, 1)
+}
+
+def main() -> i64 {
+    par for i in 0..20000 { note(i) }
+    val xs = mutex_lock(log)
+    println(len(xs))
+    mutex_unlock(log)
+    println(atomic_load(hits))
+    0
+}
+--- prints
+20000
+20000
+
+=== a `bool` of the state ends the loop of a thread
+--- main.iris
+var stop: bool = false
+var steps: i64 = 0
+
+def main() -> i64 {
+    val done: chan<i64> = channel()
+    spawn {
+        while !stop { steps = steps + 1 }
+        send(done, 5)
+    }
+    sleep_ms(20)
+    stop = true
+    println(recv(done))
+    println(steps > 0)
+    0
+}
+--- prints
+5
+true
+
+=== what a `mutex` holds takes its type from the annotation
+--- main.iris
+record Log { lines: list<str> }
+
+def main() -> i64 {
+    val a: mutex<list<i64>> = mutex_new([1, 2])
+    val b: mutex<map<str, f64>> = mutex_new(map())
+    val c = mutex_new(Log { lines: ["x"] })
+    val xs = mutex_lock(a)
+    push(xs, 3)
+    mutex_unlock(a)
+    val m = mutex_lock(b)
+    map_set(m, "k", 0.5)
+    mutex_unlock(b)
+    println(len(mutex_lock(a)) + map_len(m) + len(mutex_lock(c).lines))
+    0
+}
+--- prints
+5
+
+=== a `mutex` of another type
+--- main.iris
+def main() -> i64 {
+    val a: mutex<i64> = mutex_new("text")
+    0
+}
+--- refused
+E0110 at 2:35: this argument is `str`, but the parameter is `i64`
+
+=== state gets its first value before `main`, in the order of the file
+--- main.iris
+def first(n: i64) -> i64 {
+    println("state " + to_str(n))
+    return n
+}
+
+var a: i64 = first(1)
+var b: i64 = first(2)
+
+def main() -> i64 {
+    println("main")
+    println(b)
+    println(a)
+    0
+}
+--- prints
+state 1
+state 2
+main
+2
+1

@@ -884,6 +884,7 @@ pub(super) fn emit_runtime_declares(out: &mut String, dso_local: bool) -> Result
         "declare ptr @iris_list_unique_record(ptr, i64)",
         "declare void @iris_trait_object_drop(ptr)",
         "declare void @iris_set_argv(i32, ptr)",
+        "declare void @iris_end_program(ptr)",
         "declare void @iris_sandbox_set_policy(i32, i32, i32)",
         "declare void @iris_sandbox_set_profile(i32, i32, i32, i32, i32, i32)",
         "declare void @iris_sandbox_set_policy_spec(ptr, i32)",
@@ -1210,6 +1211,7 @@ pub(super) fn emit_runtime_declares(out: &mut String, dso_local: bool) -> Result
         "declare ptr @iris_datetime_format(ptr)",
         // OS / Path
         "declare ptr @iris_cwd()",
+        "declare ptr @iris_db_error()",
         "declare ptr @iris_listdir(ptr)",
         "declare ptr @iris_path_join(ptr, ptr)",
         "declare i1 @iris_path_exists(ptr)",

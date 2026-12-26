@@ -103,6 +103,7 @@ pub(super) fn generic_methods(impls: &[AstImplDef]) -> Vec<AstFunction> {
                     methods: vec![(method.name.name.clone(), function.clone())],
                 }))
             });
+            super::note_method_file(&function.name.name, &imp.file);
             CURRENT_METHOD_ASTS.with(|m| {
                 let declared = AstFunction {
                     name: method.name.clone(),
@@ -223,6 +224,18 @@ pub(super) fn method_of(
         }
         let (_, f) = imp.methods.iter().find(|(name, _)| name == method)?;
         imp.fits(ty, module).map(|_| f.name.name.clone())
+    })
+}
+
+/// Whether an impl gives instances of the generic record `record`, or some of
+/// them, the trait `of_trait`.
+pub(super) fn is_for(of_trait: &str, record: &str, module: &IrModule) -> bool {
+    impls().iter().any(|imp| {
+        let target = match &imp.target {
+            AstType::Generic { name, .. } => super::resolve_brought_name(name, module),
+            _ => return false,
+        };
+        imp.trait_name == of_trait && target == record
     })
 }
 

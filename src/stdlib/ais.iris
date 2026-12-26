@@ -2289,27 +2289,57 @@ pub def linear_model_predict(m: &LinearModel, x: &list<f64>) -> list<f64> {
     out
 }
 
+/// The lower triangle L with L L' = P, for a P without negative variances. A
+/// direction that rounding has left with none gets 0.
+def variance_root(p: &list<f64>, n: i64) -> list<f64> {
+    val l: list<f64> = list()
+    for _i in 0..(n * n) { list_push(l, 0.0) }
+    for c in 0..n {
+        var d = p[c * n + c]
+        for k in 0..c { d = d - l[c * n + k] * l[c * n + k] }
+        if d > 1.0e-12 * p[c * n + c] {
+            val pivot = sqrt(d)
+            l[c * n + c] = pivot
+            for r in (c + 1)..n {
+                var s = p[r * n + c]
+                for k in 0..c { s = s - l[r * n + k] * l[c * n + k] }
+                l[r * n + c] = s / pivot
+            }
+        }
+    }
+    l
+}
+
 /// Fit one sample: the gain k = P x / (lambda + x'P x), each output's weights
 /// move by its prediction error times k, and P = (P - k x'P) / lambda. A
 /// sample with a value that is not a finite number is left out: it would turn
 /// every weight into one that is not a number, for good.
+///
+/// The update is made to a root S of P = S S' (Potter 1963), so that P stays
+/// the covariance of something. Made to P itself, rounding left negative
+/// variances when an input barely varied (a temperature held near 37 beside
+/// the constant 1), and `viability_choose` then took the root of one.
 pub def linear_model_update(m: LinearModel, x: &list<f64>, y: &list<f64>) -> LinearModel {
     val n = m.n_in
     if !all_finite(x) || !all_finite(y) {
         return m
     }
+    val root = variance_root(m.p, n)
+    // f = S'x, and so P x = S f and x'P x = f'f.
+    val f: list<f64> = list()
+    for c in 0..n {
+        var s = 0.0
+        for r in 0..n { s = s + root[r * n + c] * list_get(x, r) }
+        list_push(f, s)
+    }
     val px: list<f64> = list()
     for r in 0..n {
         var s = 0.0
-        for c in 0..n {
-            s = s + list_get(m.p, r * n + c) * list_get(x, c)
-        }
+        for c in 0..n { s = s + root[r * n + c] * f[c] }
         list_push(px, s)
     }
     var denom = m.forgetting
-    for i in 0..n {
-        denom = denom + list_get(x, i) * list_get(px, i)
-    }
+    for i in 0..n { denom = denom + f[i] * f[i] }
     val k: list<f64> = list()
     for i in 0..n { list_push(k, list_get(px, i) / denom) }
     val pred = linear_model_predict(m, x)
@@ -2319,14 +2349,19 @@ pub def linear_model_update(m: LinearModel, x: &list<f64>, y: &list<f64>) -> Lin
         sq = sq + e * e
         for i in 0..n { list_set(m.w, o * n + i, list_get(m.w, o * n + i) + e * list_get(k, i)) }
     }
+    // S becomes S (I - b f f') / sqrt(lambda).
+    val b = 1.0 / (denom * (1.0 + sqrt(m.forgetting / denom)))
+    for r in 0..n {
+        for c in 0..n { root[r * n + c] = root[r * n + c] - b * px[r] * f[c] }
+    }
     var top = 0.0
     for r in 0..n {
-        for c in 0..n {
-            list_set(
-                m.p,
-                r * n + c,
-                (list_get(m.p, r * n + c) - list_get(k, r) * list_get(px, c)) / m.forgetting,
-            )
+        for c in 0..(r + 1) {
+            var s = 0.0
+            for i in 0..n { s = s + root[r * n + i] * root[c * n + i] }
+            s = s / m.forgetting
+            list_set(m.p, r * n + c, s)
+            list_set(m.p, c * n + r, s)
         }
         if list_get(m.p, r * n + r) > top {
             top = list_get(m.p, r * n + r)
@@ -2335,18 +2370,6 @@ pub def linear_model_update(m: LinearModel, x: &list<f64>, y: &list<f64>) -> Lin
     if top > m.max_variance {
         val scale = m.max_variance / top
         for i in 0..(n * n) { list_set(m.p, i, list_get(m.p, i) * scale) }
-    }
-    // P is symmetric in exact arithmetic, but rounding in the update above
-    // breaks that, and with it x'P x >= 0: with forgetting, an input that
-    // barely varies (a temperature held near 37 beside the constant 1) gave
-    // negative variances, whose square root in viability_choose was NaN.
-    // Average P with its transpose.
-    for r in 0..n {
-        for c in (r + 1)..n {
-            val mean = 0.5 * (list_get(m.p, r * n + c) + list_get(m.p, c * n + r))
-            list_set(m.p, r * n + c, mean)
-            list_set(m.p, c * n + r, mean)
-        }
     }
     var mm = m
     val err = sq / to_f64(if m.n_out < 1 { 1 } else { m.n_out })
@@ -2367,7 +2390,8 @@ pub def linear_model_variance(m: &LinearModel, x: &list<f64>) -> f64 {
         }
         v = v + list_get(x, r) * s
     }
-    // A variance is never negative: what rounding in P leaves below 0 is 0.
+    // A variance is never negative: what rounding in this sum leaves below 0
+    // is 0.
     if v < 0.0 { 0.0 } else { v }
 }
 

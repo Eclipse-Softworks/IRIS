@@ -308,6 +308,7 @@ static STATIC_COMPLETIONS: &[&str] = &[
     "db_query",
     "db_query_params",
     "db_close",
+    "db_error",
     "file_read_all",
     "file_write_all",
     "file_exists",
@@ -4231,6 +4232,7 @@ fn builtin_hover(name: &str) -> Option<String> {
         "db_query" => "def db_query(db: i64, sql: str) -> list<list<str>>\nQuery SQL (SELECT), returns rows of string columns",
         "db_query_params" => "def db_query_params(db: i64, sql: str, params: list<str>) -> list<list<str>>\nQuery SQL with bound parameters",
         "db_close" => "def db_close(db: i64) -> i64\nClose a database handle",
+        "db_error" => "def db_error() -> str\nWhy the last `db_*` call of this thread failed; empty if it worked. Tells an empty result of `db_query` from a failure",
         // Control
         "panic"  => "def panic(msg: str) -> !\nAbort with error message",
         "assert" => "def assert(cond: bool) -> ()\nAssert condition (panics if false)",
