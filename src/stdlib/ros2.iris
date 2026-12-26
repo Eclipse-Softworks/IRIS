@@ -91,6 +91,14 @@ pub const EVENT_FEEDBACK: i64 = 10        // source: action client; id: goal tok
 pub const EVENT_RESULT: i64 = 11          // source: action client; id: goal token; aux: status; message: result
 pub const EVENT_CANCEL_RESPONSE: i64 = 12 // source: action client; id: goal token; aux: return code (0 accepted)
 pub const EVENT_GOAL_STATUS: i64 = 13     // source: action client; id: goal token; aux: status
+pub const EVENT_QOS: i64 = 14             // source: publisher or subscription; id: a QOS_ constant; aux: how often so far
+
+// What an EVENT_QOS is about.
+pub const QOS_DEADLINE_MISSED: i64 = 1    // nothing was published, or received, within the deadline
+pub const QOS_LIVELINESS_LOST: i64 = 2    // publisher: it did not show in time that it is alive
+pub const QOS_LIVELINESS_CHANGED: i64 = 3 // subscription; aux: how many publishers are alive now
+pub const QOS_INCOMPATIBLE: i64 = 4       // event_text: the policy that does not match the other side's
+pub const QOS_MESSAGE_LOST: i64 = 5       // subscription
 
 // node_create_with flags.
 pub const NODE_LIFECYCLE: i64 = 1
@@ -356,8 +364,47 @@ pub def spin_some(ctx: &ROS2Context, max_ms: i64) -> i64 effect alloc, env, ffi,
     ros2_check(ffi_call_i64(ros2_lib(), "iris_ros2_spin_some", ctx.handle, max_ms), "spin_some")
 }
 
-// The text of the event spin_once last returned: a parameter's name, a
-// lifecycle transition's label.
+/// Lets a thread of its own serve the context from now on: what arrives is
+/// taken in at once and waits for `spin_once`, whatever the program is doing.
+/// Without this, a context is served only while the program is in `spin_once`
+/// or another call that waits.
+///
+/// Several threads of the program can then ask for events, each with
+/// `spin_once` in a loop. A message belongs to the thread that was given it,
+/// until that thread asks again.
+pub def context_serve(ctx: &ROS2Context) -> bool effect alloc, env, ffi, throw {
+    ros2_check(ffi_call_i64(ros2_lib(), "iris_ros2_context_serve", ctx.handle), "context_serve") == 0
+}
+
+/// Sources whose events are given to one thread at a time.
+pub record ROS2Group { handle: i64, ctx: i64 }
+
+/// A callback group: while a thread handles an event of one of its sources, no
+/// other thread is given one. The thread is done when it asks for its next
+/// event, or calls `event_done`. A source that is in no group is given to any
+/// thread, also to several at once.
+pub def group_create(ctx: &ROS2Context) -> ROS2Group effect alloc, env, ffi, throw {
+    val group = ffi_call_i64(ros2_lib(), "iris_ros2_group_create", ctx.handle)
+    ros2_check(if group == 0 { 0 - 1 } else { group }, "group_create");
+    ROS2Group { handle: group, ctx: ctx.handle }
+}
+
+/// Puts a source in the group, by its handle: `group_add(group, sub.handle)`.
+/// It can be a subscription, a timer, a service, a client or an action, or a
+/// node for its parameter and transition events.
+pub def group_add(group: &ROS2Group, source: i64) -> bool effect alloc, env, ffi, throw {
+    ros2_check(ffi_call_i64(ros2_lib(), "iris_ros2_group_add", group.ctx, group.handle, source), "group_add") == 0
+}
+
+/// This thread is done with the event it was given last: its message is freed,
+/// and its group is open to the other threads. A thread that asks for no more
+/// events calls it at the end.
+pub def event_done(ctx: &ROS2Context) -> bool effect alloc, env, ffi, throw {
+    ros2_check(ffi_call_i64(ros2_lib(), "iris_ros2_event_done", ctx.handle), "event_done") == 0
+}
+
+// The text of the event spin_once last returned to this thread: a parameter's
+// name, a lifecycle transition's label, the policy of an EVENT_QOS.
 pub def event_text(ctx: &ROS2Context) -> str effect alloc, env, ffi, throw {
     val h = ros2_lib()
     ros2_string(h, ffi_call_i64(h, "iris_ros2_event_text", ctx.handle), "event_text")
@@ -561,7 +608,54 @@ pub record QoSProfile {
     history: i64,
     depth: i64,
     reliability: i64,
-    durability: i64
+    durability: i64,
+    /// The longest time between two messages: what a publisher keeps to, and
+    /// what a subscription asks for. 0 for all times: none.
+    deadline_ns: i64 = 0,
+    /// Publisher: how long a message may still be delivered.
+    lifespan_ns: i64 = 0,
+    /// How a publisher shows that it is alive: a LIVELINESS_ constant.
+    liveliness: i64 = 0,
+    /// How long it is taken to be alive after it has shown it.
+    lease_ns: i64 = 0,
+    /// Give an EVENT_QOS when the other side does not match, a deadline is
+    /// missed, a publisher is no longer alive or a message is lost. So does a
+    /// profile that sets any of the times.
+    events: bool = false
+}
+
+pub const LIVELINESS_AUTOMATIC: i64 = 1   // the publisher's process runs
+pub const LIVELINESS_BY_TOPIC: i64 = 3    // it publishes, or calls publisher_assert_liveliness
+
+/// `qos` with a longest time between two messages.
+pub def qos_with_deadline(qos: &QoSProfile, ms: i64) -> QoSProfile {
+    var q = qos.clone()
+    q.deadline_ns = ms * 1000000
+    q
+}
+
+/// `qos` with a time after which a message is no longer delivered.
+pub def qos_with_lifespan(qos: &QoSProfile, ms: i64) -> QoSProfile {
+    var q = qos.clone()
+    q.lifespan_ns = ms * 1000000
+    q
+}
+
+/// `qos` for a publisher that counts as gone when it has not shown for `ms`
+/// milliseconds that it is alive.
+pub def qos_with_liveliness(qos: &QoSProfile, liveliness: i64, ms: i64) -> QoSProfile {
+    var q = qos.clone()
+    q.liveliness = liveliness
+    q.lease_ns = ms * 1000000
+    q
+}
+
+def qos_goes_further(q: &QoSProfile) -> bool {
+    q.events || q.deadline_ns != 0 || q.lifespan_ns != 0 || q.liveliness != 0 || q.lease_ns != 0
+}
+
+def qos_text(q: &QoSProfile) -> str effect alloc {
+    f"{q.history} {q.depth} {q.reliability} {q.durability} {q.deadline_ns} {q.lifespan_ns} {q.liveliness} {q.lease_ns}"
 }
 
 pub def qos_default() -> QoSProfile {
@@ -605,11 +699,21 @@ pub def publisher_create_qos(
 ) -> ROS2Publisher effect alloc, env, ffi {
     val h = ros2_open()
     if h == -1 { return ROS2Publisher { handle: 0, node: 0, msg_type: "" } };
-    val pub_h = ffi_call_i64(
-        h, "iris_ros2_publisher_create", node.handle, topic, msg_type,
-        qos.history, qos.depth, qos.reliability, qos.durability
-    )
+    val pub_h = if qos_goes_further(qos) {
+        ffi_call_i64(h, "iris_ros2_publisher_create_timed", node.handle, topic, msg_type, qos_text(qos))
+    } else {
+        ffi_call_i64(
+            h, "iris_ros2_publisher_create", node.handle, topic, msg_type,
+            qos.history, qos.depth, qos.reliability, qos.durability
+        )
+    }
     ROS2Publisher { handle: pub_h, node: node.handle, msg_type: msg_type }
+}
+
+/// Shows that the publisher is alive without publishing anything
+/// (LIVELINESS_BY_TOPIC).
+pub def publisher_assert_liveliness(pub_obj: &ROS2Publisher) -> bool effect alloc, env, ffi, throw {
+    ros2_check(ffi_call_i64(ros2_lib(), "iris_ros2_publisher_assert_liveliness", pub_obj.handle), "publisher_assert_liveliness") == 1
 }
 
 pub def publisher_destroy(pub_obj: &ROS2Publisher) -> bool effect alloc, env, ffi {
@@ -731,10 +835,14 @@ pub def subscription_create_qos(
 ) -> ROS2Sub effect alloc, env, ffi {
     val h = ros2_open()
     if h == -1 { return ROS2Sub { handle: 0, node: 0, ctx: 0, msg_type: "" } };
-    val sub_h = ffi_call_i64(
-        h, "iris_ros2_subscription_create", node.handle, topic, msg_type,
-        qos.history, qos.depth, qos.reliability, qos.durability
-    )
+    val sub_h = if qos_goes_further(qos) {
+        ffi_call_i64(h, "iris_ros2_subscription_create_timed", node.handle, topic, msg_type, qos_text(qos))
+    } else {
+        ffi_call_i64(
+            h, "iris_ros2_subscription_create", node.handle, topic, msg_type,
+            qos.history, qos.depth, qos.reliability, qos.durability
+        )
+    }
     ROS2Sub { handle: sub_h, node: node.handle, ctx: node.ctx, msg_type: msg_type }
 }
 
@@ -1492,6 +1600,19 @@ pub def tf_can_transform(buffer: &TfBuffer, target: &str, source: &str) -> bool 
     ffi_call_i64(ros2_lib(), "iris_ros2_tf_can_transform", buffer.handle, target, source, 0) == 1
 }
 
+/// As tf_lookup, but waits up to `timeout_ms` (negative: as long as it takes)
+/// for the transform to be known.
+pub def tf_wait(buffer: &TfBuffer, target: &str, source: &str, timeout_ms: i64) -> option<Transform> effect alloc, env, ffi, throw {
+    val known = ffi_call_i64(ros2_lib(), "iris_ros2_tf_wait", buffer.handle, target, source, 0, timeout_ms)
+    if known == 1 { tf_lookup(buffer, target, source) } else { none() }
+}
+
+/// As tf_lookup_at, but waits up to `timeout_ms` for the transform at `time_ns`.
+pub def tf_wait_at(buffer: &TfBuffer, target: &str, source: &str, time_ns: i64, timeout_ms: i64) -> option<StampedTransform> effect alloc, env, ffi, throw {
+    val known = ffi_call_i64(ros2_lib(), "iris_ros2_tf_wait", buffer.handle, target, source, time_ns, timeout_ms)
+    if known == 1 { tf_lookup_at(buffer, target, source, time_ns) } else { none() }
+}
+
 // The frames the buffer knows, as a JSON array.
 pub def tf_frames(buffer: &TfBuffer) -> str effect alloc, env, ffi, throw {
     val h = ros2_lib()
@@ -1676,6 +1797,15 @@ pub def transform_between(a: &Transform, b: &Transform, t: f64) -> Transform {
 pub def qos_conflict(offered: &QoSProfile, wanted: &QoSProfile) -> str effect pure {
     if offered.reliability == 2 && wanted.reliability == 1 { return "the publisher is best-effort and the subscription wants reliable" }
     if offered.durability == 2 && wanted.durability == 1 { return "the publisher is volatile and the subscription wants transient-local" }
+    if wanted.deadline_ns > 0 && (offered.deadline_ns == 0 || offered.deadline_ns > wanted.deadline_ns) {
+        return "the publisher's deadline is longer than the subscription wants"
+    }
+    if offered.liveliness == LIVELINESS_AUTOMATIC && wanted.liveliness == LIVELINESS_BY_TOPIC {
+        return "the publisher's liveliness is automatic and the subscription wants it by topic"
+    }
+    if wanted.lease_ns > 0 && (offered.lease_ns == 0 || offered.lease_ns > wanted.lease_ns) {
+        return "the publisher's liveliness lease is longer than the subscription wants"
+    }
     ""
 }
 

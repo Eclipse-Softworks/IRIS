@@ -35,6 +35,19 @@ def main() -> i64 {
     val heading = quaternion_to_rpy(quarter.rotation)
     assert(close(quarter.translation.x, 1.0) && close(quarter.translation.y, 1.5) && close(heading.z, 0.25))
     assert(qos_conflict(qos_sensor_data(), qos_default()) != "" && qos_conflict(qos_default(), qos_sensor_data()) == "")
+    // Times that a subscription asks for: the publisher must offer as much.
+    val steady = qos_with_deadline(qos_default(), 50)
+    assert(steady.deadline_ns == 50000000 && steady.depth == qos_default().depth)
+    assert(qos_conflict(steady, steady) == "" && qos_conflict(steady, qos_default()) == "")
+    assert(contains(qos_conflict(qos_default(), steady), "deadline"))
+    assert(contains(qos_conflict(qos_with_deadline(qos_default(), 60), steady), "deadline"))
+    val alive = qos_with_liveliness(qos_default(), LIVELINESS_BY_TOPIC, 100)
+    val runs = qos_with_liveliness(qos_default(), LIVELINESS_AUTOMATIC, 100)
+    assert(contains(qos_conflict(runs, alive), "by topic") && qos_conflict(alive, runs) == "")
+    val rarely = qos_with_liveliness(qos_default(), LIVELINESS_BY_TOPIC, 500)
+    assert(contains(qos_conflict(rarely, alive), "lease") && qos_conflict(alive, rarely) == "")
+    assert(qos_with_lifespan(steady, 2000).lifespan_ns == 2000000000)
+    assert(qos_with_lifespan(steady, 2000).deadline_ns == 50000000)
     // At most 1 m/s, 2 rad/s, 0.5 m/s per second; commands stop after 4 s.
     val guard = drive_guard(1.0, 2.0, 0.5, 1.0, 200000000)
     var before = 0.0

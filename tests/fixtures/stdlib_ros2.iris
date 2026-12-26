@@ -13,6 +13,31 @@ def matched_locally(ctx: &ROS2Context, p: &ROS2Publisher, sub: &ROS2Sub) -> bool
     return false
 }
 
+/// The context has a thread of its own from here on.
+def check_served(ctx: ROS2Context, node: ROS2Node) -> i64 {
+    assert(context_serve(ctx))
+    val alive = qos_with_liveliness(qos_default(), LIVELINESS_BY_TOPIC, 10000)
+    val sends = publisher_create_qos(node, "/iris_contract/served", "std_msgs/msg/Int64", alive)
+    val hears = subscription_create_qos(node, "/iris_contract/served", "std_msgs/msg/Int64", alive)
+    assert(publisher_assert_liveliness(sends))
+    val group = group_create(ctx)
+    assert(group.handle > 0 && group_add(group, hears.handle))
+    assert(matched_locally(ctx, sends, hears))
+    assert(publish_int64(sends, 5))
+    var got = 0
+    for tries in 0..200 {
+        val ev = spin_once(ctx, 25)
+        if is_message(ev, hears) {
+            got = msg_i64(ev.message, "data")
+            break
+        }
+    }
+    assert(got == 5)
+    assert(event_done(ctx))
+    assert(subscription_destroy(hears) && publisher_destroy(sends))
+    return 0
+}
+
 def check_local_topics(ctx: ROS2Context, node: ROS2Node) -> i64 {
     val p0 = publisher_create(node, "/iris_contract/i64", "std_msgs/msg/Int64")
     val s0 = subscription_create(node, "/iris_contract/i64", "std_msgs/msg/Int64")
@@ -177,6 +202,10 @@ def bridge_contract() -> i64 {
     val inverse = tf_lookup_at(buffer, "b", "origin", 1000000000)
     assert(is_some(inverse) && unwrap(inverse).transform.translation.x == -2.0)
     assert(!is_some(tf_lookup_at(buffer, "unknown", "origin", 1000000000)))
+    assert(unwrap(tf_wait(buffer, "origin", "b", 100)).translation.x == 2.0)
+    assert(unwrap(tf_wait_at(buffer, "origin", "b", 1000000000, 100)).stamp_ns == 1000000000)
+    assert(is_none(tf_wait(buffer, "origin", "nowhere", 5)))
+    assert(is_none(tf_wait_at(buffer, "origin", "nowhere", 0, 5)))
     assert(tf_buffer_destroy(buffer))
     assert(check_local_topics(ctx.clone(), node.clone()) == 0)
     assert(contains(graph_nodes(node), "iris_contract"))
@@ -219,6 +248,7 @@ def bridge_contract() -> i64 {
     assert(lifecycle_state_label(managed) == "inactive")
     assert(node_destroy(managed))
     assert(check_actions(ctx.clone(), node.clone()) == 0)
+    assert(check_served(ctx.clone(), node.clone()) == 0)
     assert(node_destroy(node))
     assert(context_destroy(ctx))
     return 0
