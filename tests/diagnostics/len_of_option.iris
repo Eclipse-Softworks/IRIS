@@ -1,0 +1,7 @@
+// expect: E0110 at 6:16
+// message: `len` takes a string, list or map, but this argument is `option<str>`
+
+def main() -> i64 {
+    val name: option<str> = some("iris")
+    return len(name)
+}

@@ -1,0 +1,64 @@
+// Moving a record field out and assigning the field straight back, the usual
+// state-passing style (known issue #179): `s.f = step(s.f)`.
+
+record Log {
+    lines: list<str> = list(),
+    count: i64 = 0,
+}
+
+record Sim {
+    log: Log = Log {},
+    trail: list<i64> = list(),
+    tick: i64 = 0,
+    name: str = "sim",
+}
+
+def note(l: Log, text: str) -> Log {
+    var out = l
+    list_push(out.lines, text)
+    out.count = out.count + 1
+    out
+}
+
+def extend(xs: list<i64>, v: i64) -> list<i64> {
+    var ys = xs
+    list_push(ys, v)
+    ys
+}
+
+def step(s: Sim) -> Sim {
+    var n = s
+    n.tick = n.tick + 1
+    n.log = note(n.log, "tick " + to_str(n.tick))
+    n.trail = extend(n.trail, n.tick * 10)
+    n
+}
+
+def main() -> i64 {
+    var s = Sim { name: "probe" }
+    for _i in 0..5 {
+        s = step(s)
+    }
+    // Directly on a local, in a loop, in a branch and nested one level.
+    var k = 0
+    while k < 3 {
+        s.trail = extend(s.trail, -k)
+        k = k + 1
+    }
+    if s.tick == 5 {
+        s.log = note(s.log, "five")
+    }
+    s.log.lines = list()
+    s.log.count = 0
+    s.log = note(s.log, "reset")
+
+    assert(s.tick == 5)
+    assert(list_len(s.trail) == 8)
+    assert(s.trail[0] == 10 && s.trail[4] == 50 && s.trail[7] == -2)
+    assert(list_len(s.log.lines) == 1 && s.log.count == 1)
+    assert(s.log.lines[0] == "reset")
+    assert(s.name == "probe")
+    println("trail " + to_str(list_len(s.trail)) + ", log " + s.log.lines[0])
+    println("field move and reinit ok")
+    return 0
+}

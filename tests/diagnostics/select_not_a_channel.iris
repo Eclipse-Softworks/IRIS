@@ -1,0 +1,6 @@
+// expect: E0110 at 5:16
+// message: this argument is `integer`, but the parameter is `chan<_>`
+def main() -> i64 {
+    val ch: chan<i64> = channel()
+    select(ch, 3)
+}

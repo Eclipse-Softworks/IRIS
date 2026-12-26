@@ -1,0 +1,12 @@
+// expect: E0210 at 7:14
+// message: `some(Op.Text)`
+choice Op { Leaf(i64), Text(str) }
+
+def f(o: option<Op>) -> i64 {
+    when o {
+        some(Op.Leaf(x)) => x,
+        none => 0,
+    }
+}
+
+def main() -> i64 { f(none) }

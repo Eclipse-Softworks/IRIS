@@ -1,0 +1,116 @@
+// std.ais: the online world model's variance stays a variance.
+//
+// Recursive least squares with forgetting updates P = (P - k x'P) / lambda.
+// Rounding made P lose its symmetry, and with it x'P x >= 0, when one input
+// barely varies beside the constant feature: here a temperature held near
+// 37. A negative variance made viability_choose take the square root of a
+// negative number; every score was NaN, no action was chosen, and an
+// autopilot silently fell back to action 0.
+bring std.ais
+
+/// Energy, temperature and wear under rest (0), forage (1), shelter (2),
+/// cool (3) or warm (4).
+def plant(s: &list<f64>, a: i64) -> list<f64> {
+    val forage = if a == 1 { 3.0 } else { 0.0 }
+    val effort = if a == 3 {
+        -1.5
+    } else if a == 4 {
+        1.5
+    } else {
+        0.0
+    }
+    val k = if a == 2 { 0.03 } else { 0.06 }
+    val energy = s[0] - 0.4 + forage
+    val temp = s[1] + k * (37.0 - s[1]) + effort * 0.2
+    val wear = s[2] * 0.99 + (if a == 2 { 0.1 } else { 0.5 })
+    list(energy, temp, wear)
+}
+
+def controls() -> list<list<f64>> {
+    list(
+        list(0.0, 0.0, 0.0, 0.0),
+        list(1.0, 0.0, 0.0, 0.0),
+        list(0.0, 1.0, 0.0, 0.0),
+        list(0.0, 0.0, 1.0, 0.0),
+        list(0.0, 0.0, 0.0, 1.0),
+    )
+}
+
+/// How many of the actions get a negative variance at `state`.
+def negative_variances(wm: &LinearModel, state: &list<f64>, actions: &list<list<f64>>) -> i64 {
+    var n = 0
+    for b in 0..list_len(actions) {
+        if linear_model_variance(wm, &wm_features(state, &actions[b])) < 0.0 {
+            n = n + 1
+        }
+    }
+    n
+}
+
+/// How many entries of P differ from their transpose.
+def asymmetric_entries(wm: &LinearModel) -> i64 {
+    val n = wm.n_in
+    var count = 0
+    for r in 0..n {
+        for c in 0..n {
+            if wm.p[r * n + c] != wm.p[c * n + r] {
+                count = count + 1
+            }
+        }
+    }
+    count
+}
+
+def main() -> i64 {
+    val actions = controls()
+    var wm = wm_new(3, 4, 0.95)
+    var state = list(60.0, 37.0, 20.0)
+    var lcg = 12345
+    var negative = 0
+    var asymmetric = 0
+    var unchosen = 0
+    val bounds = list(
+        viability_bound_new("energy", 50.0, 101.0, 5.0, 1000.0, 1.0, 1),
+        viability_bound_new("temperature", 36.0, 38.0, 31.0, 43.0, 1.0, 2),
+        viability_bound_new("wear", 0.0, 60.0, -1000.0, 90.0, 1.0, 2),
+    )
+    for _step in 0..1500 {
+        lcg = wrapping_add(wrapping_mul(lcg, 6364136223846793005), 1442695040888963407)
+        val a = band(shr(lcg, 33), 2147483647) % 5
+        // Keep energy in range so the plant stays in one regime.
+        val act = if state[0] < 30.0 {
+            1
+        } else if state[0] > 90.0 {
+            0
+        } else {
+            a
+        }
+        val next = plant(&state, act)
+        wm = wm_learn(wm, &state, &actions[act], &next)
+        state = next
+        negative = negative + negative_variances(&wm, &state, &actions)
+        asymmetric = asymmetric + asymmetric_entries(&wm)
+        val pick = viability_choose(&bounds, &wm, &state, &actions, 1, &list(), 0.001)
+        if pick.action < 0 {
+            unchosen = unchosen + 1
+        }
+        assert(pick.action < 5)
+    }
+    println(
+        "1500 updates: "
+            + to_str(negative)
+            + " negative variances, "
+            + to_str(asymmetric)
+            + " asymmetric entries of P, "
+            + to_str(unchosen)
+            + " steps with no action chosen",
+    )
+    assert(negative == 0, to_str(negative) + " negative variances")
+    assert(asymmetric == 0, to_str(asymmetric) + " asymmetric entries")
+    assert(unchosen == 0, to_str(unchosen) + " steps with no action")
+    // The model still predicts the plant: one step of foraging.
+    val pred = wm_predict(&wm, &state, &actions[1])
+    val truth = plant(&state, 1)
+    assert(abs(pred[0] - truth[0]) < 0.05, to_str(pred[0]) + " vs " + to_str(truth[0]))
+    0
+}

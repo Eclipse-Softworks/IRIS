@@ -48,6 +48,14 @@ pub enum ArgKind {
 }
 
 impl<'a> Formatter<'a> {
+    /// An expression with a block after it.
+    pub(super) fn fmt_head(&mut self) -> Result<Doc, String> {
+        let outer = self.head.replace(self.pos);
+        let doc = self.fmt_expr();
+        self.head = outer;
+        doc
+    }
+
     pub fn fmt_expr(&mut self) -> Result<Doc, String> {
         let (doc, _) = self.fmt_expr_with_block_info()?;
         Ok(doc)
@@ -105,7 +113,7 @@ impl<'a> Formatter<'a> {
                 | Token::GtEq
                 | Token::AmpAmp
                 | Token::PipePipe
-        ) || (matches!(self.tok(), Token::LBracket)
+        ) || (matches!(self.tok(), Token::LBracket | Token::LParen)
             && !self.at_line_start());
 
         if !starts_postfix_or_bin {
@@ -258,6 +266,8 @@ impl<'a> Formatter<'a> {
             }
             Token::Ident(_) => self.fmt_ident_primary(),
             Token::IntLit(_)
+            | Token::TwoTo63
+            | Token::BigInt(_)
             | Token::FloatLit(_)
             | Token::BoolLit(_)
             | Token::StringLit(_)
@@ -318,7 +328,8 @@ impl<'a> Formatter<'a> {
 
     fn is_struct_lit_start(&self) -> bool {
         matches!(self.tok(), Token::LBrace)
-            && (matches!(self.peek(1), Token::RBrace)
+            && ((matches!(self.peek(1), Token::RBrace)
+                && !crate::parser::parse::is_empty_block(self.tokens, self.head, self.pos))
                 || matches!(self.peek(1), Token::DotDot)
                 || ((matches!(self.peek(1), Token::Ident(_)) || self.soft_keyword_at(1).is_some())
                     && matches!(self.peek(2), Token::Colon)))
@@ -377,6 +388,10 @@ impl<'a> Formatter<'a> {
                     Self::fmt_expr,
                 )?;
                 segs.push(SegKind::Tight(idx));
+            } else if matches!(self.tok(), Token::LParen) && !self.at_line_start() {
+                // A call of the value before it: `make(3)(4)`, `fs[0](x)`.
+                let (args, _) = self.fmt_call_args_wrapped()?;
+                segs.push(SegKind::Tight(args));
             } else if matches!(self.tok(), Token::Dot) {
                 let dot = self.emit_tight_tok();
                 if matches!(self.tok(), Token::IntLit(_)) {
@@ -485,7 +500,7 @@ impl<'a> Formatter<'a> {
             let e = self.fmt_expr()?;
             return Ok((Doc::concat(vec![dd, e]), ArgKind::Regular));
         }
-        if matches!(self.tok(), Token::Ident(_))
+        if Self::is_ident_tok(self.tok())
             && matches!(self.peek(1), Token::Eq)
             && !matches!(self.peek(2), Token::Eq)
         {
@@ -780,9 +795,9 @@ impl<'a> Formatter<'a> {
             parts.push(Doc::text(" "));
             parts.push(self.expect(&Token::Eq)?);
             parts.push(Doc::text(" "));
-            parts.push(self.fmt_expr()?);
+            parts.push(self.fmt_head()?);
         } else {
-            parts.push(self.fmt_expr()?);
+            parts.push(self.fmt_head()?);
         }
         parts.push(Doc::text(" "));
         parts.push(self.fmt_block_for_owner(Some(gid))?);
@@ -907,6 +922,7 @@ impl<'a> Formatter<'a> {
                     )?);
                 }
             }
+            let mut arm_parts = vec![self.inline_if_short(Doc::concat(arm_parts))];
             arm_parts.push(Doc::text(" "));
             arm_parts.push(self.expect(&Token::FatArrow)?);
             arm_parts.push(Doc::text(" "));
@@ -965,7 +981,7 @@ impl<'a> Formatter<'a> {
 
     fn fmt_when_expr(&mut self) -> Result<Doc, String> {
         let kw = self.emit_tok();
-        let scrutinee = self.fmt_expr()?;
+        let scrutinee = self.fmt_head()?;
         let lbrace = self.expect(&Token::LBrace)?;
 
         let mut arms = Vec::new();
@@ -989,8 +1005,7 @@ impl<'a> Formatter<'a> {
             arms.push((
                 had_blank,
                 Doc::group(Doc::concat(vec![
-                    pat,
-                    guard,
+                    self.inline_if_short(Doc::concat(vec![pat, guard])),
                     Doc::text(" "),
                     arrow,
                     Doc::text(" "),

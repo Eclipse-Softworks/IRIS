@@ -53,27 +53,27 @@ def breakpoint_label(vw: f64) -> str {
     return "Wide"
 }
 
-def build_view(tree: UiTree, st: UiState, model: AppModel, vw: f64) -> i64 effect alloc {
+def build_view(tree: UiTree, st: &UiState, model: &AppModel, vw: f64) -> UiTree effect alloc {
     val cols = ui_responsive_cols(vw, 1, 2, 3)
     val bp_name = breakpoint_label(vw)
     val scale = ui_state_spring_value(st, "boost", 1.0)
     val pct = to_f64((model.clicks % 10) * 10)
 
     val top_bar = ui_row(
-        tree,
+        &mut tree,
         "top_bar",
         UiStyle { gap: 10.0, padding: 4.0 },
         list(
-            ui_icon(tree, "logo_ic", UiIcon.Spark, 22.0, UiTone.Accent),
-            ui_heading(tree, "hdr", "{{name}}", UiTone.Primary),
-            ui_spacer(tree, 1.0, 8.0, 0.0),
-            ui_badge(tree, "bp_badge", bp_name, UiTone.Secondary),
-            ui_button_tone(tree, "theme_btn", "Switch Theme", "cycle_theme", UiTone.Neutral),
+            ui_icon(&mut tree, "logo_ic", UiIcon.Spark, 22.0, UiTone.Accent),
+            ui_heading(&mut tree, "hdr", "{{name}}", UiTone.Primary),
+            ui_spacer(&mut tree, 1.0, 8.0, 0.0),
+            ui_badge(&mut tree, "bp_badge", bp_name, UiTone.Secondary),
+            ui_button_tone(&mut tree, "theme_btn", "Switch Theme", "cycle_theme", UiTone.Neutral),
         ),
     )
 
     val tabs = ui_tabs(
-        tree,
+        &mut tree,
         "tabs",
         list("Overview", "Controls", "About"),
         model.tab,
@@ -82,13 +82,13 @@ def build_view(tree: UiTree, st: UiState, model: AppModel, vw: f64) -> i64 effec
     )
 
     val stats = ui_grid(
-        tree,
+        &mut tree,
         "stats",
         cols,
         12.0,
         list(
             ui_stat_card(
-                tree,
+                &mut tree,
                 "s_clicks",
                 StatSpec {
                     title: "Interactions",
@@ -100,7 +100,7 @@ def build_view(tree: UiTree, st: UiState, model: AppModel, vw: f64) -> i64 effec
                 },
             ),
             ui_stat_card(
-                tree,
+                &mut tree,
                 "s_bp",
                 StatSpec {
                     title: "Viewport",
@@ -112,7 +112,7 @@ def build_view(tree: UiTree, st: UiState, model: AppModel, vw: f64) -> i64 effec
                 },
             ),
             ui_stat_card(
-                tree,
+                &mut tree,
                 "s_spring",
                 StatSpec {
                     title: "Motion Scale",
@@ -128,61 +128,62 @@ def build_view(tree: UiTree, st: UiState, model: AppModel, vw: f64) -> i64 effec
 
     val body_card = if model.tab == 0 {
         ui_card(
-            tree,
+            &mut tree,
             "overview_card",
             UiStyle { padding: 14.0, gap: 10.0, flex: 1.0 },
             list(
-                ui_progress_bar(tree, "prog", "Batch Progress", pct, 100.0, UiTone.Accent),
+                ui_progress_bar(&mut tree, "prog", "Batch Progress", pct, 100.0, UiTone.Accent),
                 ui_row(
-                    tree,
+                    &mut tree,
                     "actions_row",
                     UiStyle { gap: 10.0 },
                     list(
-                        ui_button_tone(tree, "inc_btn", "Boost +1", "inc", UiTone.Accent),
-                        ui_button_tone(tree, "reset_btn", "Reset", "reset", UiTone.Neutral),
+                        ui_button_tone(&mut tree, "inc_btn", "Boost +1", "inc", UiTone.Accent),
+                        ui_button_tone(&mut tree, "reset_btn", "Reset", "reset", UiTone.Neutral),
                     ),
                 ),
             ),
         )
     } else if model.tab == 1 {
         ui_card(
-            tree,
+            &mut tree,
             "controls_card",
             UiStyle { padding: 14.0, gap: 10.0, flex: 1.0 },
             list(
                 ui_text_input(
-                    tree,
+                    &mut tree,
                     "note_input",
-                    model.note,
+                    model.note.clone(),
                     "Type notes...",
                     UiStyle { min_h: 36.0 },
                 ),
-                ui_label(tree, "note_lbl", "Saved note: " + model.note, UiStyle {}),
+                ui_label(&mut tree, "note_lbl", "Saved note: " + model.note.clone(), UiStyle {}),
             ),
         )
     } else {
         ui_card(
-            tree,
+            &mut tree,
             "about_card",
             UiStyle { padding: 14.0, gap: 10.0, flex: 1.0 },
             list(
                 ui_label(
-                    tree,
+                    &mut tree,
                     "about_lbl",
                     "{{name}} — compiled standalone IRIS std.ui desktop app.",
                     UiStyle {},
                 ),
-                ui_icon_button(tree, "toast_btn", UiIcon.Bell, "Notify", UiTone.Primary, "toast"),
+                ui_icon_button(&mut tree, "toast_btn", UiIcon.Bell, "Notify", UiTone.Primary, "toast"),
             ),
         )
     }
 
-    return ui_col(
-        tree,
+    val root = ui_col(
+        &mut tree,
         "root",
         UiStyle { padding: 16.0, gap: 12.0, flex: 1.0 },
         list(top_bar, tabs, stats, body_card),
     )
+    return ui_set_root(tree, root)
 }
 
 def main() -> i64 effect ffi, alloc {
@@ -223,8 +224,8 @@ def main() -> i64 effect ffi, alloc {
             val pool = ui_frame_pool_begin()
             val ticked = ui_state_tick(ui_st, now)
             val raw_tree = ui_with_theme(select_theme(model.theme_idx))
-            val root_id = build_view(raw_tree, ticked, model, vw)
-            val laid_out = ui_layout_with_state(ui_set_root(raw_tree, root_id), ticked, vw, vh)
+            val rooted = build_view(raw_tree, ticked, model, vw)
+            val laid_out = ui_layout_with_state(rooted, &mut ticked, vw, vh)
 
             val painted = ui_paint(laid_out, ticked, buf)
             val _sub = ui_native_submit(lib, painted)
@@ -238,7 +239,7 @@ def main() -> i64 effect ffi, alloc {
             val evs = ui_native_poll(lib, wait_ms)
             val next_st = ui_process_events(laid_out, ui_clear_events(ticked), evs)
 
-            val _cur = ui_native_set_cursor(lib, ui_state_cursor(next_st))
+            val _cur = ui_native_set_cursor(lib, ui_state_cursor(&mut next_st))
             val _p = ui_frame_pool_pause()
             ui_st = ui_state_detach(next_st)
             val _r = ui_frame_pool_resume(pool)
@@ -265,7 +266,7 @@ def main() -> i64 effect ffi, alloc {
                 model.tab = ui_st.extras.last_tab_idx
             }
             if ui_st.last_text_key == "note_input" {
-                model.note = ui_st.last_text_val
+                model.note = ui_st.last_text_val.clone()
             }
 
             if ui_st.close_requested {
@@ -288,8 +289,8 @@ def test_ui_template_layout() -> i64 {
     val st = ui_state_new()
     val model = AppModel { clicks: 4, tab: 0, theme_idx: 0, note: "hello" }
     val raw = ui_with_theme(select_theme(model.theme_idx))
-    val root = build_view(raw, st, model, 960.0)
-    val laid_out = ui_layout_with_state(ui_set_root(raw, root), st, 960.0, 640.0)
+    val rooted = build_view(raw, st, model, 960.0)
+    val laid_out = ui_layout_with_state(rooted, &mut st, 960.0, 640.0)
 
     val found = ui_find_node_key(laid_out, "inc_btn")
     assert(is_some(found))

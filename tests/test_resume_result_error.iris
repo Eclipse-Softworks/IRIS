@@ -1,0 +1,12 @@
+// `resume` answers the effect call and the block carries on; it does not
+// return the block's result. Using that result gave wrong answers that
+// differed between backends (#144), so it must be a compile error.
+extern def ask(value: i64) -> i64
+
+def main() -> i64 {
+    val r = handle { ask(1) + 10 } with {
+        ask(v) -> resume(k) => k(v * 2) * 100
+    }
+    assert(r == 1200)
+    return 0
+}

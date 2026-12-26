@@ -1,0 +1,71 @@
+// Call a second method so an empty table or a misplaced destructor slot
+// cannot pass as a valid implementation.
+trait Calc {
+    def bias(self: &Self) -> i64
+    def apply(self: &Self, n: i64) -> i64
+}
+
+record Add { n: i64 }
+
+impl Calc for Add {
+    def bias(self: &Add) -> i64 { self.n }
+    def apply(self: &Add, n: i64) -> i64 { self.n + n }
+}
+
+var trace: list<i64> = list()
+
+impl Drop for Add {
+    def drop(self: Add) -> i64 {
+        list_push(trace, self.n)
+        0
+    }
+}
+
+record Job { run: (dyn Calc) -> i64 }
+choice Work { Run(dyn Calc, list<i64>), Skip }
+
+trait Worker {
+    def total(self: &Self, op: dyn Calc, ns: list<i64>) -> i64
+    def bump(self: &Self, count: &mut i64) -> i64
+}
+
+record Runner { id: i64 }
+
+impl Worker for Runner {
+    def total(self: &Runner, op: dyn Calc, ns: list<i64>) -> i64 {
+        op.apply(self.id) + len(ns)
+    }
+    def bump(self: &Runner, count: &mut i64) -> i64 {
+        *count += self.id
+        return *count
+    }
+}
+
+def exercise() {
+    // Create the first Add trait object through a function field. The type
+    // stored in the field can carry just the trait name.
+    val extra = 3
+    val job = Job { run: |c: dyn Calc| c.apply(extra) }
+    assert(job.run(Add { n: 4 }) == 7)
+
+    val work = Work.Run(Add { n: 5 }, [11, 12])
+    val got = when work {
+        Run(c, ns) => c.apply(ns[0]) + c.bias() + len(ns),
+        Skip => 0,
+    }
+    assert(got == 23)
+
+    val runner: dyn Worker = Runner { id: 2 }
+    assert(runner.total(Add { n: 8 }, [1, 2, 3]) == 13)
+    var count = 4
+    runner.bump(&mut count)
+    assert(count == 6)
+}
+
+def main() -> i64 {
+    exercise()
+    // The callback and method consume their arguments immediately.
+    // The variant keeps its payload until the end of exercise.
+    assert(trace == list(4, 8, 5), to_str(trace))
+    0
+}

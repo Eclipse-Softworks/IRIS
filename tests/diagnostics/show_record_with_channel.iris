@@ -1,0 +1,7 @@
+// expect: E0202 at 5:13
+// message: this `Link` value cannot be shown as text: `chan<i64>` is a handle, which has no text form; show what it holds instead
+record Link { ch: chan<i64>, n: i64 }
+def main() -> i64 {
+    println(Link { ch: channel(), n: 1 })
+    0
+}

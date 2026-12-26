@@ -59,7 +59,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
     // Process each 64-byte block
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -246,7 +246,7 @@ impl BuildCache {
             return None;
         }
         let path = self.cache_dir.join(format!("{}.ir.bin", source_hash));
-        let data = fs::read(&path).ok()?;
+        let data = crate::run_cache::read_checked(&path)?;
         crate::codegen::ir_serial::deserialize_module(&data).ok()
     }
 
@@ -258,7 +258,7 @@ impl BuildCache {
         let _ = fs::create_dir_all(&self.cache_dir);
         let path = self.cache_dir.join(format!("{}.ir.bin", source_hash));
         let data = crate::codegen::ir_serial::serialize_module(module);
-        let _ = fs::write(&path, data);
+        let _ = crate::run_cache::write_checked(&path, &data);
     }
 
     /// Hash source text and return the hex digest for IR cache key.
@@ -294,7 +294,7 @@ impl BuildCache {
             out.push('\n');
         }
         out.push('}');
-        let _ = fs::write(&path, out);
+        let _ = crate::run_cache::write_whole(&path, out.as_bytes());
         self.dirty = false;
     }
 

@@ -1,0 +1,51 @@
+// Inference with LibTorch: several inputs and outputs, dropout switched off,
+// and results that are not stored as rows of 32-bit numbers.
+bring std.ml
+
+def same(got: &MLTensor, values: list<f64>, shape: list<i64>) -> bool {
+    if len(got.0) != len(values) || len(got.1) != len(shape) { return false }
+    for i in 0..len(values) {
+        if got.0[i] != values[i] { return false }
+    }
+    for i in 0..len(shape) {
+        if got.1[i] != shape[i] { return false }
+    }
+    true
+}
+
+def main() -> i64 {
+    val a = tensor_pair([1.0, 5.0, 3.0, 9.0, 2.0, 4.0], [2, 3])
+    val b = tensor_pair([1.0, 1.0, 1.0, 2.0, 2.0, 2.0], [2, 3])
+    val no_shape: list<i64> = list()
+    // A name outside ASCII has to reach the library unharmed.
+    for path in ["mixed.pt", "modèle_模型.pt"] {
+        val mixed = torch_load(path)
+        assert(ml_backend_ready(mixed), path + " did not load")
+        val out = pytorch_run_multi(mixed, [a.clone(), b.clone()])
+        assert(len(out) == 4)
+        assert(same(&out[0], [-1.0, 3.0, 1.0, 5.0, -2.0, 0.0], [2, 3]), f"a - 2b gave {out[0].0}")
+        assert(same(&out[1], [1.0, 0.0], [2]), f"argmax gave {out[1].0}")
+        assert(same(&out[2], [1.0, 9.0, 5.0, 2.0, 3.0, 4.0], [3, 2]), f"transposed gave {out[2].0}")
+        assert(same(&out[3], [24.0], no_shape.clone()), f"sum gave {out[3].0}")
+        assert(len(pytorch_run_multi(mixed, [a.clone()])) == 0, "one input for two")
+        assert(torch_free(mixed) == 0)
+    }
+
+    val drop = torch_load("dropout.pt")
+    val ones = tensor_pair([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], [2, 4])
+    val all = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    for _ in 0..5 { assert(same(torch_run(drop, &ones), all.clone(), [2, 4]), "inference dropped a value") }
+    // A training step does drop values, so its loss is not that of the whole
+    // input; afterwards inference is exact again. Learning rate 0 keeps w.
+    var different = false
+    for _ in 0..8 {
+        val loss = pytorch_train_step(drop, [ones.clone()], [ones.clone()], 0.0)
+        assert(!is_nan(loss))
+        if loss != 0.0 { different = true }
+    }
+    assert(different, "training ran without dropout")
+    assert(same(torch_run(drop, &ones), all, [2, 4]), "training mode stayed on")
+    assert(torch_free(drop) == 0)
+    println("LibTorch models passed")
+    0
+}

@@ -140,12 +140,128 @@ fn emits_real_arm_and_riscv_objects_without_allocator_symbols() {
     std::fs::remove_dir_all(output).expect("remove isolated Uno test output");
 }
 
+/// The names a 32-bit little-endian ELF object defines and the ones it needs.
+fn elf_symbols(object: &[u8]) -> (Vec<String>, Vec<String>) {
+    let half = |at: usize| u16::from_le_bytes([object[at], object[at + 1]]) as usize;
+    let word = |at: usize| {
+        u32::from_le_bytes([object[at], object[at + 1], object[at + 2], object[at + 3]]) as usize
+    };
+    let (sections, size, count) = (word(0x20), half(0x2e), half(0x30));
+    let (mut defined, mut needed) = (Vec::new(), Vec::new());
+    for section in (0..count).map(|i| sections + i * size) {
+        const SHT_SYMTAB: usize = 2;
+        if word(section + 4) != SHT_SYMTAB {
+            continue;
+        }
+        let strings = word(sections + word(section + 24) * size + 16);
+        let start = word(section + 16);
+        for symbol in (start..start + word(section + 20)).step_by(16) {
+            let name = &object[strings + word(symbol)..];
+            let end = name
+                .iter()
+                .position(|b| *b == 0)
+                .expect("a terminated name");
+            let name = String::from_utf8_lossy(&name[..end]).into_owned();
+            let is_global = object[symbol + 12] >> 4 != 0;
+            if is_global && !name.is_empty() {
+                if half(symbol + 14) == 0 {
+                    needed.push(name);
+                } else {
+                    defined.push(name);
+                }
+            }
+        }
+    }
+    (defined, needed)
+}
+
+/// A bundle used to need `iris_overflow_abort`, `iris_intern_lit` and others
+/// that only the hosted runtime has, so no firmware could link it.
+#[test]
+fn a_bundle_needs_only_the_board_and_the_compiler_library() {
+    if !is_llvm_c_api_available() {
+        eprintln!("LLVM-C unavailable; embedded object emission skipped");
+        return;
+    }
+    let module = compile_to_module(
+        r#"
+var total: i64 = 0
+var gain: f64 = 0.5
+var armed: bool = false
+
+def narrow(x: i32, y: u8) -> i64 {
+    val small = (abs(x) - pow(x, 2)) / (x + 1)
+    return (small to i64) + ((y * y % y) to i64)
+}
+
+def control(x: i64) -> i64 {
+    var recent = [1, 2, 3, x]
+    total = total + x * 3 + recent[x % 4] - (-x)
+    armed = !armed
+    gain = gain * -1.5 + abs(gain) + sign(gain)
+    if gain > 1000.0 { gain = 0.0 }
+    return abs(total / (x - 1)) - pow(2, x % 5) + min(x, 4) + max(x, 2) + total % x
+}
+
+def main() -> i64 { return control(20) + narrow(7 to i32, 3 to u8) }
+"#,
+        "embedded_links",
+    )
+    .expect("compile the arithmetic");
+    for target in [
+        EmbeddedTarget::CortexM4F,
+        EmbeddedTarget::CortexM33,
+        EmbeddedTarget::Esp32C3,
+    ] {
+        let output = std::env::temp_dir().join(format!(
+            "iris_embedded_links_{}_{}",
+            target.preset(),
+            std::process::id()
+        ));
+        let bundle =
+            build_embedded_bundle(&module, &output, target, "main").expect("emit embedded bundle");
+        let (mut defined, mut needed) = (Vec::new(), Vec::new());
+        for object in [
+            &bundle.module_object,
+            &bundle.runtime_object,
+            &bundle.harness_object,
+        ] {
+            let bytes = std::fs::read(object).expect("read embedded object");
+            let (has, wants) = elf_symbols(&bytes);
+            defined.extend(has);
+            needed.extend(wants);
+        }
+        assert!(defined.iter().any(|name| name == "iris_overflow_abort"));
+        needed.retain(|name| {
+            !defined.contains(name)
+                && name != "iris_board_validation_report"
+                // Compiler-rt and libgcc: `__divdi3`, `__aeabi_dmul`.
+                && !(name.starts_with("__") && !name.contains("unwind"))
+        });
+        assert!(needed.is_empty(), "{}: {needed:?}", target.preset());
+        std::fs::remove_dir_all(output).expect("remove isolated embedded test output");
+    }
+}
+
 #[test]
 fn uno_rejects_llvm17_loop_and_fixed_array_gap() {
-    let module = compile_to_module(SAFE_CONTROL, "embedded_uno_loop").expect("compile Uno loop");
-    let error = validate_embedded_module(&module, EmbeddedTarget::ArduinoUno, "main")
-        .expect_err("unsafe AVR loop must be rejected before LLVM codegen");
-    assert!(error.to_string().contains("contains a loop"), "{error}");
+    // Keep the cycle separate from the array. Optimization can unroll
+    // SAFE_CONTROL's four iterations before the AVR proof sees the graph.
+    for (source, expected) in [
+        (
+            "def main() -> i64 { var i = 0; while i < 10000 { i = i + 1 }; i }",
+            "contains a loop",
+        ),
+        (
+            "def main() -> i64 { var samples = [2, 4, 6, 8]; samples[1] }",
+            "uses a fixed array",
+        ),
+    ] {
+        let module = compile_to_module(source, "embedded_uno").expect("compile Uno fixture");
+        let error = validate_embedded_module(&module, EmbeddedTarget::ArduinoUno, "main")
+            .expect_err("unsupported AVR input must be rejected before LLVM codegen");
+        assert!(error.to_string().contains(expected), "{error}");
+    }
 }
 
 #[test]
@@ -155,7 +271,8 @@ fn uno_button_led_demo_is_a_proven_platform_hook_program() {
     let proof = validate_embedded_module(&module, EmbeddedTarget::ArduinoUno, "main")
         .expect("prove interactive Uno program");
     assert_eq!(proof.fixed_array_bytes, 0);
-    assert_eq!(proof.reachable_functions, ["main"]);
+    // The rule `main` checks while compiling is the one the board runs.
+    assert_eq!(proof.reachable_functions, ["led_level__", "main"]);
 }
 
 #[test]

@@ -119,6 +119,44 @@ fn assert_eval_and_orc(source: &str, module_name: &str, function: &str) {
     let _ = std::fs::remove_file(path);
 }
 
+/// A tensor used twice per step, and a 50,000-step chain. Natively, freeing the
+/// end of the chain released each link from inside the previous one's free
+/// and overflowed the stack; backward also walked the graph recursively and
+/// checked "already seen" by scanning everything seen so far. The interpreter
+/// copied shared parents instead of sharing them (known-issues #173).
+const LONG_GRAPH_PROGRAM: &str = r#"
+bring std.tensor
+
+def long_tensor_graphs() -> i64 effect alloc {
+    val half = tensor_ad_from_data(list(0.5), list(1))
+    val one = tensor_ad_from_data(list(1.0), list(1))
+    val x0 = tensor_ad_parameter(tensor_ad_from_data(list(1.0), list(1)))
+    var x = tensor_ad_mul(&x0, one)
+    for _i in 0..40 {
+        x = tensor_ad_add(tensor_ad_mul(x, half), tensor_ad_mul(x, half))
+    }
+    val _ = tensor_ad_backward(tensor_ad_sum(x))
+    val w = tensor_ad_parameter(tensor_ad_from_data(list(2.0), list(1)))
+    var acc = tensor_ad_from_data(list(0.0), list(1))
+    for _i in 0..50000 {
+        acc = tensor_ad_add(acc, tensor_ad_mul(w, half))
+    }
+    val _b = tensor_ad_backward(tensor_ad_sum(acc))
+    val shared_ok = tensor_ad_item(tensor_ad_grad(x0)) == 1.0
+    val long_ok = tensor_ad_item(tensor_ad_grad(w)) == 25000.0
+    if shared_ok && long_ok { 0 } else { 1 }
+}
+"#;
+
+#[test]
+fn shared_and_long_tensor_graphs_are_differentiated() {
+    assert_eval_and_orc(
+        LONG_GRAPH_PROGRAM,
+        "tensor_long_graphs",
+        "long_tensor_graphs",
+    );
+}
+
 #[test]
 fn gradients_cross_loops_closures_branches_and_traits() {
     assert_eval_and_orc(

@@ -1,0 +1,131 @@
+// The same run geometry drives native draw commands and the SVG mirror.
+bring std.ui
+
+def test_math_boxes() -> i64 {
+    val style = UiStyle { font_size: 20.0 }
+    val formula = ui_typeset(r"\frac{x_i^2 + \alpha}{\sqrt{1+y}}", UiTextFormat.Latex, style)
+    assert(formula.text == "(x_(i)^(2) + α)/(√(1+y))")
+    assert(formula.size.h > 40.0 && formula.size.w > 30.0)
+    var rules = 0
+    for i in 0..list_len(formula.runs) {
+        val run = list_get(formula.runs, i)
+        val r = run.rect
+        assert(r.x >= -0.001 && r.y >= -0.001)
+        assert(r.x + r.w <= formula.size.w + 0.001 && r.y + r.h <= formula.size.h + 0.001)
+        if run.text == "" {
+            assert(r.h >= 1.0 && r.w > r.h)
+            rules = rules + 1
+        }
+    }
+    assert(rules == 2)
+    val pair = ui_typeset("x^{12}_n", UiTextFormat.Latex, style)
+    val high = list_get(pair.runs, 1)
+    val low = list_get(pair.runs, 3)
+    assert(high.text == "1" && low.text == "n" && high.font_size < 20.0)
+    assert(high.rect.x == low.rect.x && high.rect.y + high.rect.h < low.rect.y)
+    val series = ui_typeset(r"\sum_{k=1}^{n} k \to \infty", UiTextFormat.Latex, style)
+    assert(series.text == "∑_(k=1)^(n) k → ∞")
+    assert(ui_typeset(r"\pi \pm \Delta \leq \omega", UiTextFormat.Latex, style).text == "π ± Δ ≤ ω")
+    assert(ui_typeset(r"\{漢字\} \unknown", UiTextFormat.Latex, style).text == r"{漢字} \unknown")
+    assert(ui_typeset("x^", UiTextFormat.Latex, style).text == "x^")
+    assert(ui_typeset(r"\frac{1}{", UiTextFormat.Latex, style).text == r"\frac{1}{")
+    val deep = repeat("{", 80) + "a" + repeat("}", 80)
+    assert(ui_typeset(deep, UiTextFormat.Latex, style).text == deep)
+    return 0
+}
+
+def test_inline_styles() -> i64 {
+    val md = ui_typeset(
+        "# Heading\r\n- **A** *B* ~~C~~ `$D$` $x^2$",
+        UiTextFormat.Markdown,
+        UiStyle {},
+    )
+    assert(md.text == "Heading\n• A B C $D$ x^(2)")
+    assert(list_get(md.runs, 0).bold && list_get(md.runs, 0).font_size > 14.0)
+    assert(list_get(md.runs, 2).bold && list_get(md.runs, 3).italic)
+    assert(list_get(md.runs, 5).text == "" && list_get(md.runs, 6).monospace)
+    val code = ui_typeset("```iris\n**hi** $x$ <b>\n```", UiTextFormat.Markdown, UiStyle {})
+    assert(code.text == "**hi** $x$ <b>" && list_get(code.runs, 0).monospace)
+    val literal = ui_typeset(r"\*word\* \$5 **unfinished", UiTextFormat.Markdown, UiStyle {})
+    assert(literal.text == "*word* $5 **unfinished")
+    val mixed = ui_typeset(r"my_var_name \(x^2\) and \[\pi\]", UiTextFormat.Markdown, UiStyle {})
+    assert(mixed.text == "my_var_name x^(2) and π")
+    assert(ui_typeset("$5 and $10", UiTextFormat.Markdown, UiStyle {}).text == "$5 and $10")
+    assert(ui_typeset(r"$$\alpha$$", UiTextFormat.Latex, UiStyle {}).text == "α")
+    val small = ui_typeset("one two three", UiTextFormat.Markdown, UiStyle { max_w: 42.0 })
+    assert(small.size.w <= 42.0 && small.size.h > 40.0)
+    val rich = ui_typeset(
+        "<b><i>é🙂</i></b><br>H<sub>2</sub>O x<sup>2</sup>",
+        UiTextFormat.RichText,
+        UiStyle {},
+    )
+    assert(rich.text == "é🙂\nH2O x2")
+    assert(list_get(rich.runs, 0).bold && list_get(rich.runs, 0).italic)
+    assert(list_get(rich.runs, 2).rect.y > list_get(rich.runs, 5).rect.y)
+    assert(ui_typeset("", UiTextFormat.RichText, UiStyle {}).text == "")
+    return 0
+}
+
+def test_text_widgets() -> i64 {
+    val t = ui_new()
+    val style = UiStyle { padding: 4.0, fg: t.theme.fg, align: UiAlign.Center }
+    val cache = ui_typeset(r"\frac{1}{2}", UiTextFormat.Latex, style)
+    val a = ui_formatted_label(&mut t, "cache", &mut cache)
+    val b = ui_latex(&mut t, "math", "E = mc^2", style)
+    val c = ui_markdown(&mut t, "heading", "**Hello** `code`", style)
+    val d = ui_rich_text(&mut t, "safe", "<u>3 & 4</u> <script>!</script>", style)
+    val e = ui_label(&mut t, "plain", "**plain**", style)
+    val root = ui_col(&mut t, "root", UiStyle {}, list(a, b, c, d, e))
+    val tree = ui_layout_with_state(ui_set_root(t, root), ui_state_new(), 400.0, 300.0)
+    assert(list_len(tree.text_layouts) == 4 && list_len(tree.nodes) == 6)
+    val node = list_get(tree.nodes, a)
+    assert(ui_accessible_label(node) == "(1)/(2)")
+    assert(node.measured.h == cache.size.h + 8.0)
+    val bounds = ui_text_bounds(node, cache)
+    assert(bounds.x > 100.0 && bounds.y == 4.0)
+    val svg = ui_render_svg(tree)
+    assert(contains(svg, "<title>E = mc^(2)</title>"))
+    assert(contains(svg, "font-weight=\"bold\"") && contains(svg, "**plain**"))
+    assert(
+        contains(svg, "&lt;script&gt;") && contains(svg, "3 &amp; 4") && !contains(svg, "<script>"),
+    )
+    val buf = ui_paint(tree, ui_state_new(), draw_buf_new(512))
+    assert(draw_buf_cmd_count(buf) > 20)
+    val _free = draw_buf_free(buf)
+    return 0
+}
+
+def test_edit_styles() -> i64 {
+    val doc = ui_document("xé2", false)
+    val _select = ui_editor_select(&mut doc, 3, 1)
+    val _bold = ui_editor_command(&mut doc, "bold")
+    val _strike = ui_editor_command(&mut doc, "strikethrough")
+    val _hi = ui_editor_command(&mut doc, "superscript")
+    assert(list_get(ui_revision(&mut doc).marks, 1) == 25)
+    val _lo = ui_editor_command(&mut doc, "subscript")
+    assert(list_get(ui_revision(&mut doc).marks, 2) == 41)
+    val _clear = ui_editor_command(&mut doc, "clear-format")
+    assert(list_get(ui_revision(&mut doc).marks, 1) == 0)
+    val _undo = ui_editor_command(&mut doc, "undo")
+    assert(list_get(ui_revision(&mut doc).marks, 1) == 41)
+    val _redo = ui_editor_command(&mut doc, "redo")
+    assert(ui_editor_selection(doc) == "é2")
+    val _end = ui_editor_select(&mut doc, 3, 3)
+    val _typing = ui_editor_command(&mut doc, "superscript")
+    val _insert = ui_editor_insert(&mut doc, "n")
+    assert(list_get(ui_revision(&mut doc).marks, 3) == 16)
+    val code = ui_document("x", true)
+    val _all = ui_editor_command(&mut code, "select-all")
+    val _no = ui_editor_command(&mut code, "strikethrough")
+    assert(list_get(ui_revision(&mut code).marks, 0) == 0)
+    return 0
+}
+
+def main() -> i64 {
+    assert(test_math_boxes() == 0)
+    assert(test_inline_styles() == 0)
+    assert(test_text_widgets() == 0)
+    assert(test_edit_styles() == 0)
+    println("UI text formatting passed")
+    return 0
+}

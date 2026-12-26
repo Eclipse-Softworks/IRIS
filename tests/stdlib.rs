@@ -518,7 +518,7 @@ fn set_union_intersection() {
             var b: Set<str> = set_new()
             b = set_add(b, "b")
             b = set_add(b, "c")
-            set_len(set_union(a, b)) + set_len(set_intersection(a, b))
+            set_len(set_union(a.clone(), b)) + set_len(set_intersection(a, b))
         }
     "#
         ),
@@ -1354,14 +1354,14 @@ fn rl_q_learning_and_sarsa() {
         bring std.rl
         def main() -> i64 {
             val q = q_table_new(3, 2)
-            val _ = q_set(q, 0, 1, 2, 5.0)
+            val _ = q_set(&mut q, 0, 1, 2, 5.0)
             val v0 = q_get(q, 0, 1, 2)
             
             // Q-learning update: state=0, action=0, reward=1.0, next_state=0
             // Q(0,0) starts at 0.0. Q(0,1) is 5.0.
             // td_target = 1.0 + 0.9 * 5.0 = 5.5
             // new_value = 0.0 + 0.1 * (5.5 - 0.0) = 0.55
-            val updated = q_learning_update(q, 0, 0, 1.0, 0, 2, 0.1, 0.9)
+            val updated = q_learning_update(&mut q, 0, 0, 1.0, 0, 2, 0.1, 0.9)
             
             // Best action at state 0 should be 1 (val 5.0)
             val best = q_best_action(q, 0, 2)
@@ -1389,7 +1389,7 @@ fn rl_replay_buffer() {
             val _ = list_push(s2, 2.0)
             val e1 = Experience { state: s1, action: 1, reward: 0.5, next_state: s2, done: false }
             
-            buf = replay_buffer_push(buf, e1)
+            buf = replay_buffer_push(buf, e1.clone())
             val sz1 = buf.size
             buf = replay_buffer_push(buf, e1)
             val sz2 = buf.size

@@ -1,0 +1,136 @@
+// Whole numbers up to the largest `u64`, characters by their number, aliases
+// that take types, and patterns in `for`.
+type Pair[T] = (T, T)
+type Either[A, B] = result<A, B>
+type Table[V] = map<str, list<V>>
+type Points = list<Pair<f64>>
+type Both[A] = Either<Pair<A>, str>
+type Wrapped[T] = Box<T>
+
+record Box[T] { item: T }
+record Point { x: i64, y: i64 }
+
+trait Named {
+    def name_of(self) -> str
+}
+
+impl Named for Wrapped<i64> {
+    def name_of(self) -> str {
+        return f"box of {self.item}"
+    }
+}
+
+def swap[T](p: Pair<T>) -> Pair<T> {
+    return (p.1, p.0)
+}
+
+def halves(n: i64) -> Both<i64> {
+    if n % 2 == 1 {
+        return err("odd")
+    }
+    return ok((n / 2, n / 2))
+}
+
+def numbered(xs: list<str>) -> list<Pair<str>> {
+    val out: list<Pair<str>> = list()
+    for x in xs { push(out, (to_str(len(out)), x)) }
+    return out
+}
+
+// Every `u64` is in one of the arms, so there is no `_`.
+def size_of(n: u64) -> str {
+    return when n {
+        18446744073709551615 => "most",
+        9223372036854775808..=0xfffffffffffffffe => "high",
+        1..=0x7fffffffffffffff => "low",
+        0 => "none",
+    }
+}
+
+def numbers() -> unit {
+    val most: u64 = 18446744073709551615
+    assert(most == 0xffffffffffffffff)
+    assert(to_str(most) == "18446744073709551615")
+    val half = 9223372036854775808
+    assert(half == 0x8000000000000000)
+    assert(most - half == 9223372036854775807)
+    assert(-9223372036854775808 < 0)
+    assert(size_of(most) == "most")
+    assert(size_of(half) == "high")
+    assert(size_of(half - 1) == "low")
+    assert(size_of(0) == "none")
+    val minus_one: i64 = 0xffffffffffffffff
+    assert(minus_one == -1)
+    assert(when minus_one {
+        0xffffffffffffffff => true,
+        _ => false
+    })
+}
+
+def characters() -> unit {
+    assert("\u{e9}" == "é")
+    assert("caf\u{E9}!" == "café!")
+    assert(len("\u{1F600}") == len("😀"))
+    val n = 7
+    assert(f"\u{7b}{n}\u{7d} \u{2192} {n + 1}" == "{7} → 8")
+    assert('\u{41}' == 'A')
+    assert('\u{0}' == '\0')
+    assert("\\u{e9}" == r"\u{e9}")
+}
+
+def aliases() -> unit {
+    val p: Pair<i64> = (1, 2)
+    assert(swap(p) == (2, 1))
+    val words: Pair<str> = ("a", "b")
+    assert(swap(words) == ("b", "a"))
+    val table: Table<i64> = map()
+    map_set(table, "a", [1, 2])
+    assert(len(unwrap(map_get(table, "a"))) == 2)
+    val line: Points = [(0.0, 1.0), (2.0, 3.0)]
+    assert(line[1].0 == 2.0)
+    assert(unwrap(halves(8)) == (4, 4))
+    assert(unwrap_err(halves(7)) == "odd")
+    assert(numbered(["x", "y"])[1].0 == "1")
+    val b: Wrapped<i64> = Box { item: 5 }
+    assert(b.name_of() == "box of 5")
+}
+
+def patterns() -> unit {
+    var total = 0
+    for ((a, b), c) in [((1, 2), 3), ((4, 5), 6)] {
+        total += a * 100 + b * 10 + c
+    }
+    assert(total == 579)
+    var area = 0
+    for Point { x, y } in [Point { x: 2, y: 3 }, Point { x: 4, y: 5 }] {
+        area += x * y
+    }
+    assert(area == 26)
+    var firsts = 0
+    val lists: list<(list<i64>, str)> = [([1, 2, 3], "a"), ([5], "b")]
+    for ([first, ..rest], _) in lists {
+        firsts += first * 10 + len(rest)
+    }
+    assert(firsts == 62)
+    for (_, Point { x }) in [("p", Point { x: 7, y: 0 })] { assert(x == 7) }
+    // `break` and `continue` belong to the loop.
+    var seen = 0
+    for ((a, _), stop) in [((1, 0), false), ((2, 0), false), ((3, 0), true), ((4, 0), false)] {
+        if a == 1 {
+            continue
+        }
+        if stop {
+            break
+        }
+        seen += a
+    }
+    assert(seen == 2)
+}
+
+def main() -> i64 {
+    numbers()
+    characters()
+    aliases()
+    patterns()
+    return 0
+}

@@ -11,17 +11,53 @@ pub def reflect_available() -> bool {
 
 /// Evaluate an IRIS source code string in-process and return the stringified result.
 /// Returns ok(output) on success or err(message) on compile/runtime failure.
-pub def reflect_eval(source: str) -> result<str, str> effect reflect, alloc {
+pub def reflect_eval(source: &str) -> result<str, str> effect reflect, alloc {
     iris_eval(source)
 }
 
 /// Evaluate an IRIS source code string in-process expecting an integer result.
 /// Returns ok(integer_value) on success or err(message) on failure.
-pub def reflect_eval_i64(source: str) -> result<i64, str> effect reflect, alloc {
+pub def reflect_eval_i64(source: &str) -> result<i64, str> effect reflect, alloc {
     iris_eval_i64(source)
 }
 
 /// Compile and verify a source fragment without executing its `main` function.
-pub def reflect_validate(source: str) -> bool effect reflect, alloc {
+pub def reflect_validate(source: &str) -> bool effect reflect, alloc {
     iris_validate(source)
+}
+
+extern def iris_reflect_compute(source: str, max_steps: i64) -> result<str, str> effect reflect, alloc
+
+/// Runs a program from text that may only compute, and gives what its `main`
+/// returns, as text. It is refused before it starts when any part of it that can
+/// run uses files, the network, the console, the clock, chance, threads,
+/// `extern` or `dyn`, and it is stopped after `max_steps` steps (a million are
+/// a second or so). The steps bound the time, not the memory. Use this, and not
+/// `reflect_eval`, for programs that you did not write, such as generated ones.
+pub def reflect_compute(source: &str, max_steps: i64) -> result<str, str> effect reflect, alloc {
+    iris_reflect_compute(source, max_steps)
+}
+
+/// The value of an expression, as text, given the functions in `source`: for
+/// `"def twice(x: i64) -> i64 { 2 * x }"` and `"twice(21)"`, `ok("42")`. It runs
+/// under the rules of `reflect_compute`.
+pub def reflect_call(source: &str, expression: &str, max_steps: i64) -> result<str, str> effect reflect, alloc {
+    iris_reflect_compute(source + "\ndef main() -> str { to_str(" + expression + ") }\n", max_steps)
+}
+
+/// The same for a number.
+pub def reflect_call_f64(source: &str, expression: &str, max_steps: i64) -> result<f64, str> effect reflect, alloc {
+    val text = reflect_call(source, expression, max_steps)?
+    when parse_f64(text) { some(v) => ok(v), none => err("not a number: " + text) }
+}
+
+/// The share of examples, each an expression and its value as text, that the
+/// functions in `source` get right: a score for generated programs. A program
+/// that does not compile gets 0.
+pub def reflect_score(source: &str, examples: &list<(str, str)>, max_steps: i64) -> f64 effect reflect, alloc {
+    var right = 0
+    for (expression, value) in examples {
+        if let ok(got) = reflect_call(source, expression, max_steps) { if got == value { right = right + 1 } }
+    }
+    if len(examples) == 0 { 0.0 } else { to_f64(right) / to_f64(len(examples)) }
 }

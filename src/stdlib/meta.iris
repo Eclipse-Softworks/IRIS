@@ -23,22 +23,132 @@ pub def meta_available() -> bool {
     return iris_reflection_available()
 }
 
-pub def meta_program(source: str) -> MetaProgram {
+pub def meta_program(source: &str) -> MetaProgram {
     return MetaProgram { source: source }
 }
 
 /// Return an `iris-meta-analysis/1` JSON document containing typed functions,
 /// effect rows, ABI hashes, CFG sizes, records and choices.
-pub def meta_analyze(program: MetaProgram) -> result<str, str> effect reflect, alloc {
+pub def meta_analyze(program: &MetaProgram) -> result<str, str> effect reflect, alloc {
     return iris_meta_analyze(program.source)
 }
 
-pub def meta_emit_ir(program: MetaProgram) -> result<str, str> effect reflect, alloc {
+pub def meta_emit_ir(program: &MetaProgram) -> result<str, str> effect reflect, alloc {
     return iris_meta_emit_ir(program.source)
 }
 
 /// Apply a byte-span edit transactionally. The host returns new source only
 /// after the complete compiler pipeline accepts it.
-pub def meta_apply(program: MetaProgram, edit: MetaEdit) -> result<str, str> effect reflect, alloc {
+pub def meta_apply(program: &MetaProgram, edit: &MetaEdit) -> result<str, str> effect reflect, alloc {
     return iris_meta_apply_edit(program.source, edit.start_byte, edit.end_byte, edit.replacement)
+}
+
+// ---------------------------------------------------------------------------
+// The analysis as values, and edits by name
+// ---------------------------------------------------------------------------
+
+extern def iris_json_query(json: str, path: str) -> str effect alloc
+
+/// A function of an analysed program.
+pub record MetaFunction {
+    name: str,
+    /// The name and type of each parameter.
+    parameters: list<(str, str)>,
+    returns: str,
+    /// The effects it declares.
+    effects: list<str>,
+    public: bool,
+    /// Where its text starts and ends in the source.
+    start_byte: i64,
+    end_byte: i64,
+}
+
+/// A record or choice: the fields with their types, or the variants with theirs.
+pub record MetaType { name: str, parts: list<(str, str)>, public: bool }
+
+/// What the compiler found in a program.
+pub record MetaReport {
+    valid: bool,
+    errors: list<str>,
+    functions: list<MetaFunction>,
+    records: list<MetaType>,
+    choices: list<MetaType>,
+}
+
+def json_items(json: &str, path: &str) -> list<str> effect alloc {
+    val out: list<str> = list()
+    loop {
+        val item = iris_json_query(json, path + "." + to_str(len(out)))
+        if item == "" { break }
+        list_push(out, item);
+    }
+    out
+}
+
+def json_whole(json: &str, path: &str) -> i64 effect alloc {
+    when parse_i64(iris_json_query(json, path)) { some(v) => v, none => 0 }
+}
+
+/// Analyses a program: also one with errors, which then has `valid` false.
+pub def meta_report(program: &MetaProgram) -> result<MetaReport, str> effect reflect, alloc {
+    val json = iris_meta_analyze(program.source)?
+    val errors: list<str> = list()
+    for e in json_items(json, "diagnostics") { list_push(errors, iris_json_query(e, "message")); }
+    val functions: list<MetaFunction> = list()
+    for f in json_items(json, "functions") {
+        val parameters: list<(str, str)> = list()
+        for p in json_items(f, "parameters") { list_push(parameters, (iris_json_query(p, "name"), iris_json_query(p, "ty"))); }
+        list_push(functions, MetaFunction {
+            name: iris_json_query(f, "name"),
+            parameters: parameters,
+            returns: iris_json_query(f, "return_type"),
+            effects: json_items(f, "effects"),
+            public: iris_json_query(f, "is_public") == "true",
+            start_byte: json_whole(f, "start_byte"),
+            end_byte: json_whole(f, "end_byte"),
+        });
+    }
+    val records: list<MetaType> = list()
+    for r in json_items(json, "records") {
+        val parts: list<(str, str)> = list()
+        for p in json_items(r, "fields") { list_push(parts, (iris_json_query(p, "name"), iris_json_query(p, "ty"))); }
+        list_push(records, MetaType { name: iris_json_query(r, "name"), parts: parts, public: iris_json_query(r, "is_public") == "true" });
+    }
+    val choices: list<MetaType> = list()
+    for c in json_items(json, "choices") {
+        val parts: list<(str, str)> = list()
+        for p in json_items(c, "variants") { list_push(parts, (iris_json_query(p, "name"), join(json_items(p, "payload"), ", "))); }
+        list_push(choices, MetaType { name: iris_json_query(c, "name"), parts: parts, public: iris_json_query(c, "is_public") == "true" });
+    }
+    ok(MetaReport { valid: iris_json_query(json, "valid") == "true", errors: errors, functions: functions, records: records, choices: choices })
+}
+
+/// The errors of a program, none for a valid one.
+pub def meta_errors(program: &MetaProgram) -> result<list<str>, str> effect reflect, alloc {
+    val report = meta_report(program)?
+    ok(report.errors)
+}
+
+def meta_place(program: &MetaProgram, name: &str) -> result<(i64, i64), str> effect reflect, alloc {
+    val report = meta_report(program)?
+    for f in report.functions { if f.name == name { return ok((f.start_byte, f.end_byte)) } }
+    err("the program has no function `" + name + "`")
+}
+
+/// The text of a function.
+pub def meta_function_source(program: &MetaProgram, name: &str) -> result<str, str> effect reflect, alloc {
+    val (from, to) = meta_place(program, name)?
+    ok(slice(program.source, from, to))
+}
+
+/// The program with other text for a function. The new program must compile.
+pub def meta_replace_function(program: &MetaProgram, name: &str, text: &str) -> result<MetaProgram, str> effect reflect, alloc {
+    val (from, to) = meta_place(program, name)?
+    ok(MetaProgram { source: iris_meta_apply_edit(program.source, from, to, text)? })
+}
+
+/// The program with more text at its end. The new program must compile.
+pub def meta_add(program: &MetaProgram, text: &str) -> result<MetaProgram, str> effect reflect, alloc {
+    val end = len(program.source)
+    ok(MetaProgram { source: iris_meta_apply_edit(program.source, end, end, "\n" + text + "\n")? })
 }

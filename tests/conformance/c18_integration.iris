@@ -21,7 +21,7 @@ record Event {
     value: f64,
 }
 
-record Summary {
+copy record Summary {
     total: i64,
     critical: i64,
     mean_value: f64,
@@ -45,7 +45,7 @@ def sev_eq(a: Severity, b: Severity) -> bool { sev_rank(a) == sev_rank(b) }
 def label_of[T where T: Describe](x: T) -> str { x.describe() }
 
 // result + `?` through a fallible aggregation.
-def summarise(events: list<Event>) -> result<Summary, str> effect alloc {
+def summarise(events: &list<Event>) -> result<Summary, str> effect alloc {
     val n = list_len(events)
     if n == 0 { return err("no events") };
 

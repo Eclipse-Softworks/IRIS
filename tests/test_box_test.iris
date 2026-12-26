@@ -25,7 +25,7 @@ def unwrap_box[T](b: Box<T>) -> T {
 def main() -> i64 {
     val b: Box<i64> = wrap_in(7);
     assert(b.item == 7);
-    assert(unwrap_box(b) == 7);
+    assert(unwrap_box(b.clone()) == 7);
 
     val bs: Box<str> = wrap_in("z");
     assert(bs.item == "z");

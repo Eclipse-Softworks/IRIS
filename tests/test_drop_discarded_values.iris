@@ -1,0 +1,105 @@
+// A value with a `Drop` impl that a statement makes and never binds is
+// dropped at once (known-issues #163). Before the fix, `Guard { .. }`,
+// `make(..)` and `m.build(..)` as statements, and a unit function ending in
+// `make(..)`, never ran `drop`; the unit-tail case did not even compile.
+// Each guard adds its id to a shared atomic total when dropped, so the
+// total read after each statement shows whether, and which, guards died.
+
+record Guard { id: i64, log: atomic<i64> }
+
+impl Drop for Guard {
+    def drop(self: Guard) -> i64 {
+        atomic_add(self.log, self.id)
+        return 0
+    }
+}
+
+record Maker { base: i64 }
+
+trait Source { def produce(self, n: i64, log: atomic<i64>) -> Guard }
+impl Source for Maker {
+    def produce(self, n: i64, log: atomic<i64>) -> Guard { Guard { id: n, log: log } }
+}
+
+def try_make(log: atomic<i64>) -> result<i64, str> {
+    val made: result<Guard, str> = ok(Guard { id: 6, log: log })
+    made?;
+    ok(1)
+}
+
+impl Maker {
+    def build(self: &Maker, k: i64, log: atomic<i64>) -> Guard {
+        Guard { id: self.base + k, log: log }
+    }
+}
+
+def make(id: i64, log: atomic<i64>) -> Guard {
+    Guard { id: id, log: log }
+}
+
+def unit_tail(log: atomic<i64>) {
+    atomic_add(log, 1000)
+    make(9, log);
+}
+
+def main() -> i64 {
+    val log = atomic(0)
+
+    Guard { id: 7, log: log }
+    assert(atomic_load(log) == 7, "literal statement was not dropped")
+
+    make(4, log)
+    assert(atomic_load(log) == 11, "call statement was not dropped")
+
+    val m = Maker { base: 100 }
+    m.build(5, log)
+    assert(atomic_load(log) == 116, "method-call statement was not dropped")
+
+    unit_tail(log)
+    assert(atomic_load(log) == 1125, "unit-tail value was not dropped")
+
+    // Reading an element out of a list must not drop the element itself:
+    // the list still owns it.
+    val gs: list<Guard> = list()
+    push(gs, Guard { id: 1, log: log })
+    list_get(gs, 0)
+    assert(atomic_load(log) == 1125, "list_get dropped an element the list owns")
+
+    // A bound value is dropped at the end of its scope, not before.
+    val kept = make(8, log)
+    assert(atomic_load(log) == 1125)
+    assert(kept.id == 8)
+    assert(list_len(gs) == 1)
+
+    // A discarded `if` or `when` drops the value of the branch that ran, and
+    // only that one.
+    if true { make(1, log) } else { make(1000, log) };
+    assert(atomic_load(log) == 1126, "a discarded `if` did not drop its value")
+    when 3 {
+        3 => make(2, log),
+        _ => make(1000, log),
+    };
+    assert(atomic_load(log) == 1128, "a discarded `when` did not drop its value")
+    if atomic_load(log) > 0 {
+        when 1 {
+            1 => { make(3, log) },
+            _ => Guard { id: 1000, log: log },
+        }
+    } else {
+        make(1000, log)
+    };
+    assert(atomic_load(log) == 1131)
+
+    // So do a closure's, a trait method's and an unwrapped result's.
+    val build = |n: i64| Guard { id: n, log: log }
+    build(4);
+    assert(atomic_load(log) == 1135, "a closure's result was not dropped")
+    val source: dyn Source = Maker { base: 0 }
+    source.produce(5, log);
+    assert(atomic_load(log) == 1140, "a trait method's result was not dropped")
+    assert(is_ok(try_make(log)))
+    assert(atomic_load(log) == 1146, "a value taken out with `?` was not dropped")
+
+    println("drop total " + to_str(atomic_load(log)))
+    0
+}

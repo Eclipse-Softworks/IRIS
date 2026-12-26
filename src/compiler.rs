@@ -11,12 +11,17 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
+pub(crate) mod aliases;
+pub(crate) mod kept_parts;
+mod library;
+
 use crate::cache::BuildCache;
 use crate::error::Error;
 use crate::lower::substitute_ast_type;
 use crate::parser::ast::{
-    AstBlock, AstExpr, AstFunction, AstHandlerArm, AstMacroDef, AstModule, AstModuleDef, AstStmt,
-    AstTraitDef, AstType, AstWhenPattern, BringPath, Ident,
+    AstBinOp, AstBlock, AstExpr, AstFunction, AstGenericParam, AstHandlerArm, AstMacroDef,
+    AstModule, AstModuleDef, AstParam, AstStmt, AstTraitDef, AstType, AstWhenArm, AstWhenPattern,
+    BringPath, Ident,
 };
 use crate::parser::lexer::Span;
 use crate::parser::parse::Parser;
@@ -141,6 +146,32 @@ pub struct FileCompiler {
     source_map: Option<std::cell::RefCell<SourceMap>>,
     /// Demand-driven incremental query engine for memoized compilation.
     query: std::cell::RefCell<crate::query::QueryEngine>,
+    /// What the files parsed so far name.
+    words: std::cell::RefCell<library::Words>,
+}
+
+/// The text of a source file. The error names the file.
+fn read_source(path: &Path) -> Result<String, Error> {
+    if path.is_dir() {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "`{}` is a folder; name a file in it, such as `{}`",
+                display_path(path),
+                display_path(&path.join("main.iris"))
+            ),
+        )));
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| cannot_read(path, e))?;
+    crate::run_cache::note_file(path, &text);
+    Ok(text)
+}
+
+fn cannot_read(path: &Path, e: std::io::Error) -> Error {
+    Error::Io(std::io::Error::new(
+        e.kind(),
+        format!("cannot read `{}`: {e}", display_path(path)),
+    ))
 }
 
 impl FileCompiler {
@@ -156,6 +187,7 @@ impl FileCompiler {
             cache,
             source_map: Some(std::cell::RefCell::new(SourceMap::default())),
             query: std::cell::RefCell::new(crate::query::QueryEngine::new()),
+            words: Default::default(),
         }
     }
 
@@ -166,6 +198,7 @@ impl FileCompiler {
             cache,
             source_map: Some(std::cell::RefCell::new(SourceMap::default())),
             query: std::cell::RefCell::new(crate::query::QueryEngine::new()),
+            words: Default::default(),
         }
     }
 
@@ -175,6 +208,7 @@ impl FileCompiler {
             cache: BuildCache::disabled(),
             source_map: Some(std::cell::RefCell::new(SourceMap::default())),
             query: std::cell::RefCell::new(crate::query::QueryEngine::new()),
+            words: Default::default(),
         }
     }
 
@@ -200,11 +234,11 @@ impl FileCompiler {
         path: &Path,
         extra_paths: &[&Path],
     ) -> Result<AstModule, Error> {
-        let src = std::fs::read_to_string(path)?;
+        let src = read_source(path)?;
         self.compile_file_to_ast_with_text(path, &src, extra_paths)
     }
 
-    /// Like [`compile_file_to_ast`] but uses the provided `source` text for the
+    /// Like [`Self::compile_file_to_ast`] but uses the provided `source` text for the
     /// main file instead of reading from disk.  Brings are still resolved from
     /// disk relative to `path`'s directory.
     pub fn compile_file_to_ast_with_text(
@@ -213,24 +247,113 @@ impl FileCompiler {
         source: &str,
         extra_paths: &[&Path],
     ) -> Result<AstModule, Error> {
-        let canonical = path.canonicalize().map_err(Error::Io)?;
+        let canonical = path.canonicalize().map_err(|e| cannot_read(path, e))?;
         let base_dir = canonical.parent().unwrap_or(Path::new(".")).to_path_buf();
 
         let mut search: Vec<PathBuf> = vec![base_dir.clone()];
         search.extend(extra_paths.iter().map(|p| p.to_path_buf()));
         search.extend(self.search_paths.iter().cloned());
 
+        *self.words.borrow_mut() = Default::default();
         // The main file first, at base 0, whatever this compiler parsed before.
         if let Some(map) = &self.source_map {
             *map.borrow_mut() = SourceMap::default();
         }
-        let result = self
+        let mut result = self
             .parse_source_from(source, &canonical)
             .and_then(|main_ast| self.resolve_brings(main_ast, &canonical, &base_dir, &search));
         if let Some(map) = &self.source_map {
+            if let Ok(ast) = &mut result {
+                ast.source_lines = Some(std::sync::Arc::new(map.borrow().lines()));
+            }
             register_source_map(&canonical, map.borrow().clone());
         }
         result
+    }
+
+    /// Parses what was typed at a prompt together with the text it needs
+    /// around it. `added` holds, in order, the texts and the byte of `input`
+    /// each is read before. In the text that spans refer to, returned with
+    /// the module, `input` comes first, so an error names the line and column
+    /// that were typed. Files are brought from `dir`.
+    pub(crate) fn compile_input_to_ast(
+        &self,
+        input: &str,
+        added: &[(usize, String)],
+        dir: &Path,
+    ) -> (String, Result<AstModule, Error>) {
+        let mut text = input.to_owned();
+        let mut starts = Vec::new();
+        for (_, more) in added {
+            text.push('\n');
+            starts.push(text.len());
+            text.push_str(more);
+        }
+        let path = dir.join("<repl>");
+        let module = self
+            .parse_input(&text, input.len(), added, &starts)
+            .and_then(|ast| self.resolve_brings(ast, &path, dir, &[dir.to_path_buf()]))
+            .map(|mut ast| {
+                ast.source_lines = self
+                    .source_map
+                    .as_ref()
+                    .map(|map| std::sync::Arc::new(map.borrow().lines()));
+                ast
+            });
+        (text, module)
+    }
+
+    fn parse_input(
+        &self,
+        text: &str,
+        input_len: usize,
+        added: &[(usize, String)],
+        starts: &[usize],
+    ) -> Result<AstModule, Error> {
+        const NAME: &str = "<repl>";
+        if let Some(map) = &self.source_map {
+            *map.borrow_mut() = SourceMap::default();
+            map.borrow_mut().add(PathBuf::from(NAME), text.to_owned());
+        }
+        let processed = crate::preprocessor::Preprocessor::new()
+            .process_full(text, NAME)
+            .map_err(Error::Preprocessor)?;
+        let mut tokens = processed.tokenize()?;
+        let end = tokens.pop();
+        // Where a token is read: the texts added at a byte of the input come
+        // before the token there, in the order given.
+        let place = |start: usize| match starts.iter().rposition(|&s| s <= start) {
+            Some(i) if start > input_len => (added[i].0, i),
+            _ => (start, usize::MAX),
+        };
+        tokens.sort_by_key(|token| place(token.span.start.0 as usize));
+        let mut previous = None;
+        for token in &mut tokens {
+            let (_, part) = place(token.span.start.0 as usize);
+            token.newline_before |= previous != Some(part);
+            previous = Some(part);
+        }
+        tokens.extend(end);
+        let mut parser = Parser::new(&tokens).with_source(NAME.to_owned(), text, 0);
+        let (module, errors) = parser.parse_module_recovering();
+        if errors.is_empty() {
+            return Ok(module);
+        }
+        let errors = crate::parser::hints::improve(text, &tokens, errors);
+        Err(Error::Parse(
+            crate::error::ParseError::collect(errors).expect("errors is non-empty, checked above"),
+        ))
+    }
+
+    /// Takes the functions of the library that the program cannot use out of
+    /// `ast`, which this compiler made last. Returns whether there were any.
+    pub(crate) fn leave_out_unused_library(&self, ast: &mut AstModule) -> bool {
+        let words = self.words.borrow();
+        let unused = words.unused();
+        let all = ast.functions.len();
+        ast.functions
+            .retain(|function| !unused.contains(function.name.name.as_str()));
+        ast.functions.len() < all
     }
 
     /// Disable the incremental cache for this compiler instance.
@@ -275,6 +398,7 @@ impl FileCompiler {
         search: &[PathBuf],
     ) -> Result<AstModule, Error> {
         let mut merged = main_ast;
+        let mut brought = Brought::default();
         let mut visited: HashSet<PathBuf> = HashSet::new();
         visited.insert(canonical.to_path_buf());
 
@@ -296,8 +420,8 @@ impl FileCompiler {
                     let resolved = self.resolve_file_path(rel_path, &from_dir, search)?;
                     if !visited.contains(&resolved) {
                         visited.insert(resolved.clone());
-                        let dep_src = std::fs::read_to_string(&resolved)?;
-                        let mut dep_ast = self.parse_source_from(&dep_src, &resolved)?;
+                        let dep_src = read_source(&resolved)?;
+                        let dep_ast = self.parse_source_from(&dep_src, &resolved)?;
                         let dep_dir = resolved.parent().unwrap_or(Path::new(".")).to_path_buf();
                         for dep_bring in &dep_ast.brings {
                             queue.push_back((dep_bring.path.clone(), dep_dir.clone()));
@@ -324,38 +448,106 @@ impl FileCompiler {
                                     .replace(['.', '-'], "_")
                             }
                         };
-                        mangle_module_symbols(&mut dep_ast, &stem);
-                        self.merge_dep(&mut merged, dep_ast);
+                        brought.add(dep_ast, &stem);
                     }
                 }
                 BringPath::Stdlib(name) => {
-                    let key = format!("__stdlib:{}", name);
-                    let key_path = PathBuf::from(&key);
-                    if !visited.contains(&key_path) {
-                        visited.insert(key_path);
-                        if let Some(src) = crate::stdlib::stdlib_source(name) {
-                            let mut dep_ast = self.parse_source_from(
-                                src,
-                                &PathBuf::from(format!("<stdlib>/{name}.iris")),
-                            )?;
-                            for dep_bring in &dep_ast.brings {
-                                queue.push_back((dep_bring.path.clone(), base_dir.to_path_buf()));
-                            }
-                            let mod_name = name.replace(['.', '-'], "_");
-                            mangle_module_symbols(&mut dep_ast, &mod_name);
-                            self.merge_dep(&mut merged, dep_ast);
-                        }
+                    let _ = self.merge_stdlib_bring(
+                        name,
+                        &mut visited,
+                        &mut brought,
+                        &mut queue,
+                        base_dir.to_path_buf(),
+                    )?;
+                }
+            }
+        }
+
+        brought.merge_into(&mut merged);
+        qualify_impl_trait_names(&mut merged);
+        Ok(merged)
+    }
+
+    /// Resolve an embedded `std.*` bring and add it to the files brought.
+    fn merge_stdlib_bring<T: Clone>(
+        &self,
+        name: &str,
+        visited: &mut HashSet<PathBuf>,
+        brought: &mut Brought,
+        queue: &mut VecDeque<(BringPath, T)>,
+        ctx: T,
+    ) -> Result<bool, Error> {
+        let key_path = PathBuf::from(format!("__stdlib:{name}"));
+        if !visited.insert(key_path) {
+            return Ok(true);
+        }
+        let Some(src) = crate::stdlib::stdlib_source(name) else {
+            return Ok(false);
+        };
+        let dep_ast =
+            self.parse_source_from(src, &PathBuf::from(format!("<stdlib>/{name}.iris")))?;
+        for dep_bring in &dep_ast.brings {
+            queue.push_back((dep_bring.path.clone(), ctx.clone()));
+        }
+        brought.add(dep_ast, &name.replace(['.', '-'], "_"));
+        Ok(true)
+    }
+
+    /// Compile an in-memory IRIS source string into a merged [`AstModule`],
+    /// resolving embedded `bring std.*` imports while failing closed on
+    /// arbitrary filesystem `bring` paths.
+    pub fn compile_source_stdlib_only_to_ast(
+        &self,
+        source: &str,
+        module_name: &str,
+    ) -> Result<AstModule, Error> {
+        let virtual_path = PathBuf::from(format!("<candidate>/{module_name}.iris"));
+        let mut merged = self.parse_source_from(source, &virtual_path)?;
+        let mut brought = Brought::default();
+        let mut visited: HashSet<PathBuf> = HashSet::new();
+        visited.insert(virtual_path);
+
+        let mut queue: VecDeque<(BringPath, ())> = VecDeque::new();
+        for bring in &merged.brings {
+            queue.push_back((bring.path.clone(), ()));
+        }
+
+        while let Some((bring_path, ())) = queue.pop_front() {
+            match &bring_path {
+                BringPath::File(rel_path) => {
+                    let stem = rel_path.trim_end_matches(".iris");
+                    if merged.modules.iter().any(|m| m.name.name == stem) {
+                        continue;
+                    }
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "local file bring \"{rel_path}\" is not permitted in in-memory candidate compilation"
+                        ),
+                    )));
+                }
+                BringPath::Stdlib(name) => {
+                    if !self.merge_stdlib_bring(name, &mut visited, &mut brought, &mut queue, ())? {
+                        return Err(Error::Io(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!("unknown standard library module `std.{name}`"),
+                        )));
                     }
                 }
             }
         }
 
+        brought.merge_into(&mut merged);
+        merged.source_lines = self
+            .source_map
+            .as_ref()
+            .map(|map| std::sync::Arc::new(map.borrow().lines()));
         Ok(merged)
     }
 
     /// Parse one file. With a source map enabled, its tokens are shifted to
     /// the file's base offset so its spans stay distinct after merging.
-    fn parse_source_from(&self, src: &str, path: &Path) -> Result<AstModule, Error> {
+    pub(crate) fn parse_source_from(&self, src: &str, path: &Path) -> Result<AstModule, Error> {
         // Run preprocessor to resolve #if/#ifdef/#define directives; its
         // tokens carry the macros' values.
         let pp = crate::preprocessor::Preprocessor::new();
@@ -375,6 +567,7 @@ impl FileCompiler {
         let mut parser = Parser::new(&tokens).with_source(display_path(path), &processed, base);
         let (module, errors) = parser.parse_module_recovering();
         if errors.is_empty() {
+            self.words.borrow_mut().note(path, &tokens, &module);
             return Ok(module);
         }
         // Every independent error travels in the result; the caller renders
@@ -399,181 +592,294 @@ impl FileCompiler {
         from_dir: &Path,
         search: &[PathBuf],
     ) -> Result<PathBuf, Error> {
-        let find_entry_point = |dir: &Path| -> Option<PathBuf> {
-            if dir.is_file() {
-                return Some(dir.to_path_buf());
-            }
-            if dir.is_dir() {
-                let lib = dir.join("lib.iris");
-                if lib.exists() {
-                    return Some(lib);
-                }
-                let main = dir.join("main.iris");
-                if main.exists() {
-                    return Some(main);
-                }
-                let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("lib");
-                let named = dir.join(format!("{}.iris", name));
-                if named.exists() {
-                    return Some(named);
-                }
-            }
-            if dir.extension().is_none() {
-                let with_ext = dir.with_extension("iris");
-                if with_ext.is_file() {
-                    return Some(with_ext);
-                }
-            }
-            None
+        let Some(found) = find_brought(rel_path, from_dir, search) else {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("cannot find brought module: {}", rel_path),
+            )));
         };
+        crate::run_cache::note_bring(rel_path, from_dir, search, &found);
+        Ok(found)
+    }
+}
 
-        if let Some(res) = find_entry_point(&from_dir.join(rel_path)) {
-            return res.canonicalize().map_err(Error::Io);
+/// The file that `bring "rel_path"` stands for in a file of `from_dir`.
+pub(crate) fn find_brought(rel_path: &str, from_dir: &Path, search: &[PathBuf]) -> Option<PathBuf> {
+    let find_entry_point = |dir: &Path| -> Option<PathBuf> {
+        if dir.is_file() {
+            return Some(dir.to_path_buf());
         }
+        if dir.is_dir() {
+            let lib = dir.join("lib.iris");
+            if lib.exists() {
+                return Some(lib);
+            }
+            let main = dir.join("main.iris");
+            if main.exists() {
+                return Some(main);
+            }
+            let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("lib");
+            let named = dir.join(format!("{}.iris", name));
+            if named.exists() {
+                return Some(named);
+            }
+        }
+        if dir.extension().is_none() {
+            let with_ext = dir.with_extension("iris");
+            if with_ext.is_file() {
+                return Some(with_ext);
+            }
+        }
+        None
+    };
 
+    if let Some(res) = find_entry_point(&from_dir.join(rel_path)) {
+        return res.canonicalize().ok();
+    }
+
+    let mut cur = Some(from_dir.to_path_buf());
+    while let Some(dir) = cur {
+        let dep_dir = dir.join(".iris").join("deps").join(rel_path);
+        if let Some(res) = find_entry_point(&dep_dir) {
+            return res.canonicalize().ok();
+        }
+        cur = dir.parent().map(|p| p.to_path_buf());
+    }
+
+    for dir in search {
+        if let Some(res) = find_entry_point(&dir.join(rel_path)) {
+            return res.canonicalize().ok();
+        }
+    }
+
+    // Check iris_packages/ directories (up to 3 parent levels).
+    {
+        // Try both the raw rel_path and with .iris stripped (for directory packages).
+        let stem = rel_path.trim_end_matches(".iris");
         let mut cur = Some(from_dir.to_path_buf());
+        let mut depth = 0;
         while let Some(dir) = cur {
-            let dep_dir = dir.join(".iris").join("deps").join(rel_path);
-            if let Some(res) = find_entry_point(&dep_dir) {
-                return res.canonicalize().map_err(Error::Io);
+            let pkg_dir = dir.join("iris_packages").join(stem);
+            if let Some(res) = find_entry_point(&pkg_dir) {
+                return res.canonicalize().ok();
             }
             cur = dir.parent().map(|p| p.to_path_buf());
-        }
-
-        for dir in search {
-            if let Some(res) = find_entry_point(&dir.join(rel_path)) {
-                return res.canonicalize().map_err(Error::Io);
+            depth += 1;
+            if depth >= 3 {
+                break;
             }
         }
-
-        // Check iris_packages/ directories (up to 3 parent levels).
-        {
-            // Try both the raw rel_path and with .iris stripped (for directory packages).
-            let stem = rel_path.trim_end_matches(".iris");
-            let mut cur = Some(from_dir.to_path_buf());
-            let mut depth = 0;
-            while let Some(dir) = cur {
-                let pkg_dir = dir.join("iris_packages").join(stem);
-                if let Some(res) = find_entry_point(&pkg_dir) {
-                    return res.canonicalize().map_err(Error::Io);
-                }
-                cur = dir.parent().map(|p| p.to_path_buf());
-                depth += 1;
-                if depth >= 3 {
-                    break;
-                }
-            }
-        }
-
-        Err(Error::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("cannot find brought module: {}", rel_path),
-        )))
     }
 
-    fn merge_dep(&self, main_ast: &mut AstModule, dep: AstModule) {
-        main_ast.private_items.extend(dep.private_items);
-        main_ast.extern_fns.extend(dep.extern_fns);
-        main_ast.functions.extend(dep.functions);
-        main_ast.structs.extend(dep.structs);
-        main_ast.enums.extend(dep.enums);
-        main_ast.consts.extend(dep.consts);
-        // Program state is merged by name; a clash is reported by the lowerer.
-        main_ast.state_vars.extend(dep.state_vars);
-        main_ast.type_aliases.extend(dep.type_aliases);
-        main_ast.traits.extend(dep.traits);
-        main_ast.impls.extend(dep.impls);
-        main_ast.models.extend(dep.models);
-    }
+    None
 }
 
 // ---------------------------------------------------------------------------
 // Module Namespace Mangling AST Rewriter
 // ---------------------------------------------------------------------------
 
-fn collect_local_symbols(ast: &AstModule) -> HashSet<String> {
-    let mut symbols = HashSet::new();
-    for f in &ast.functions {
-        symbols.insert(f.name.name.clone());
-    }
-    for s in &ast.structs {
-        symbols.insert(s.name.name.clone());
-    }
-    for e in &ast.enums {
-        symbols.insert(e.name.name.clone());
-    }
-    for c in &ast.consts {
-        symbols.insert(c.name.name.clone());
-    }
-    for ta in &ast.type_aliases {
-        symbols.insert(ta.name.clone());
-    }
-    for t in &ast.traits {
-        symbols.insert(t.name.name.clone());
-    }
-    for m in &ast.models {
-        symbols.insert(m.name.name.clone());
-    }
-    symbols
+/// The full names, under the prefix `$file`, of what `$items` does not make
+/// `pub`: the items of a file, or of a `mod` block.
+macro_rules! private_names {
+    ($items:expr, $file:expr) => {{
+        let items = &$items;
+        let functions = items.functions.iter().map(|f| (f.is_pub, &f.name.name));
+        functions
+            .chain(items.structs.iter().map(|s| (s.is_pub, &s.name.name)))
+            .chain(items.enums.iter().map(|e| (e.is_pub, &e.name.name)))
+            .chain(items.consts.iter().map(|c| (c.is_pub, &c.name.name)))
+            .chain(items.type_aliases.iter().map(|a| (a.is_pub, &a.name)))
+            .filter(|(is_pub, _)| !is_pub)
+            .map(|(_, name)| format!("{}__{name}", $file))
+            .collect::<Vec<String>>()
+    }};
 }
 
-fn rewrite_type(ty: &mut AstType, symbols: &HashSet<String>, prefix: &str) {
+/// The full names of items a file writes by a bare one: `LIMIT` stands for
+/// `shapes__LIMIT`.
+#[derive(Clone, Default)]
+struct Names {
+    full: HashMap<String, String>,
+    /// Those of constants. In a pattern `Circle` alone may be one, but not
+    /// the record of that name.
+    constants: HashSet<String>,
+    kept: Option<std::rc::Rc<Kept>>,
+    aliases: aliases::Aliases,
+    /// Only where `val r = &mut h.n` is written out.
+    kept_parts: Option<kept_parts::Kept>,
+    /// How the full names of the items of `mod` blocks begin. In their code a
+    /// built-in function's name means that function.
+    in_blocks: Vec<String>,
+    /// The `mod` blocks in others, as `outer__inner`, which is written
+    /// `outer.inner`.
+    inner_blocks: HashSet<String>,
+}
+
+/// What other files keep to themselves, and where this one names it.
+struct Kept {
+    /// The full names of all items that are not `pub`.
+    private: HashSet<String>,
+    /// Those of constants this file may mistake for its own in a pattern.
+    constants: HashMap<String, String>,
+    /// How this file's own full names begin; empty for the program's file.
+    own: String,
+    /// The files it brings, by what it calls them.
+    files: HashMap<String, String>,
+    used: std::cell::RefCell<Vec<(String, Span)>>,
+}
+
+impl Kept {
+    fn note(&self, full: &str, at: Span) {
+        let own = !self.own.is_empty() && full.starts_with(&self.own);
+        if !own && self.private.contains(full) {
+            self.used.borrow_mut().push((full.to_owned(), at));
+        }
+    }
+}
+
+impl Names {
+    /// `name`, a type or a function written at `at`, in full.
+    fn item(&self, name: &mut String, at: Span) {
+        self.rename(name);
+        if let Some(kept) = &self.kept {
+            kept.note(name, at);
+        }
+    }
+
+    /// `file.item`, written at `at`.
+    fn member(&self, file: &str, item: &str, at: Span) {
+        if let Some(kept) = &self.kept {
+            if let Some(file) = kept.files.get(file) {
+                kept.note(&format!("{file}__{item}"), at);
+            }
+        }
+    }
+
+    /// The items `ast` declares, under the prefix `file`.
+    fn declared(ast: &AstModule, file: &str) -> Self {
+        let items = ast
+            .functions
+            .iter()
+            .map(|f| &f.name.name)
+            .chain(ast.structs.iter().map(|s| &s.name.name))
+            .chain(ast.enums.iter().map(|e| &e.name.name))
+            .chain(ast.consts.iter().map(|c| &c.name.name))
+            .chain(ast.type_aliases.iter().map(|a| &a.name))
+            .chain(ast.traits.iter().map(|t| &t.name.name))
+            .chain(ast.models.iter().map(|m| &m.name.name));
+        Self {
+            full: items
+                .map(|name| (name.clone(), format!("{file}__{name}")))
+                .collect(),
+            constants: ast.consts.iter().map(|c| c.name.name.clone()).collect(),
+            ..Self::default()
+        }
+    }
+
+    fn rename(&self, name: &mut String) {
+        if let Some(full) = self.full.get(name.as_str()) {
+            *name = full.clone();
+        }
+    }
+
+    /// For the code of the item `name`.
+    fn in_item(&self, name: &str) -> std::borrow::Cow<'_, Self> {
+        if !self.in_blocks.iter().any(|block| name.starts_with(block)) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut names = self.clone();
+        names
+            .full
+            .retain(|name, _| !crate::lower::typeck::is_builtin_call_name(name));
+        std::borrow::Cow::Owned(names)
+    }
+
+    /// Without the names an item's own generic parameters hide.
+    fn outside(&self, params: &[AstGenericParam]) -> std::borrow::Cow<'_, Self> {
+        let hides = |p: &AstGenericParam| match p {
+            AstGenericParam::Type(name, ..)
+            | AstGenericParam::Hkt(name, ..)
+            | AstGenericParam::Const { name, .. } => {
+                self.full.contains_key(name) || self.aliases.has(name)
+            }
+        };
+        if !params.iter().any(hides) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut names = self.clone();
+        for p in params {
+            let (AstGenericParam::Type(name, ..)
+            | AstGenericParam::Hkt(name, ..)
+            | AstGenericParam::Const { name, .. }) = p;
+            names.full.remove(name);
+            names.constants.remove(name);
+            names.aliases.hide(name);
+        }
+        std::borrow::Cow::Owned(names)
+    }
+}
+
+fn rewrite_type(ty: &mut AstType, names: &Names) {
     match ty {
         AstType::Scalar(_, _) => {}
         AstType::Tensor { .. } => {}
-        AstType::Named(ref mut name, _) => {
-            if symbols.contains(name) {
-                *name = format!("{}__{}", prefix, name);
+        AstType::Named(ref mut name, at) => {
+            if let Some(of) = names.aliases.written(name, &[], *at) {
+                *ty = of;
+                return;
             }
+            names.item(name, *at);
         }
         AstType::Tuple(ref mut tys, _) => {
             for t in tys {
-                rewrite_type(t, symbols, prefix);
+                rewrite_type(t, names);
             }
         }
         AstType::Array { ref mut elem, .. } => {
-            rewrite_type(elem, symbols, prefix);
+            rewrite_type(elem, names);
         }
         AstType::Option(ref mut elem, _) => {
-            rewrite_type(elem, symbols, prefix);
+            rewrite_type(elem, names);
         }
         AstType::Result(ref mut ok, ref mut err, _) => {
-            rewrite_type(ok, symbols, prefix);
-            rewrite_type(err, symbols, prefix);
+            rewrite_type(ok, names);
+            rewrite_type(err, names);
         }
         AstType::Chan(ref mut elem, _) => {
-            rewrite_type(elem, symbols, prefix);
+            rewrite_type(elem, names);
         }
         AstType::Atomic(ref mut elem, _) => {
-            rewrite_type(elem, symbols, prefix);
+            rewrite_type(elem, names);
         }
         AstType::Mutex(ref mut elem, _) => {
-            rewrite_type(elem, symbols, prefix);
+            rewrite_type(elem, names);
         }
         AstType::Grad(ref mut elem, _) => {
-            rewrite_type(elem, symbols, prefix);
+            rewrite_type(elem, names);
         }
         AstType::Sparse(ref mut elem, _) => {
-            rewrite_type(elem, symbols, prefix);
+            rewrite_type(elem, names);
         }
         AstType::List(ref mut elem, _) => {
-            rewrite_type(elem, symbols, prefix);
+            rewrite_type(elem, names);
         }
         AstType::Map(ref mut k, ref mut v, _) => {
-            rewrite_type(k, symbols, prefix);
-            rewrite_type(v, symbols, prefix);
+            rewrite_type(k, names);
+            rewrite_type(v, names);
         }
         AstType::Generic {
             ref mut name,
             ref mut args,
-            ..
+            span,
         } => {
-            if symbols.contains(name) {
-                *name = format!("{}__{}", prefix, name);
+            for arg in args.iter_mut() {
+                rewrite_type(arg, names);
             }
-            for arg in args {
-                rewrite_type(arg, symbols, prefix);
+            if let Some(of) = names.aliases.written(name, args, *span) {
+                *ty = of;
+                return;
             }
+            names.item(name, *span);
         }
         AstType::Fn {
             ref mut params,
@@ -581,31 +887,29 @@ fn rewrite_type(ty: &mut AstType, symbols: &HashSet<String>, prefix: &str) {
             ..
         } => {
             for p in params {
-                rewrite_type(p, symbols, prefix);
+                rewrite_type(p, names);
             }
-            rewrite_type(ret, symbols, prefix);
+            rewrite_type(ret, names);
         }
         AstType::ConstInt(_, _) => {}
         AstType::AssocType { .. } => {}
         AstType::WeakRef(ref mut elem, _) => {
-            rewrite_type(elem, symbols, prefix);
+            rewrite_type(elem, names);
         }
         AstType::DynTrait {
             ref mut trait_name, ..
         } => {
-            if symbols.contains(trait_name) {
-                *trait_name = format!("{}__{}", prefix, trait_name);
-            }
+            names.rename(trait_name);
         }
         AstType::MaskEffectType { .. } => {}
         AstType::Ref(inner, _) => {
-            rewrite_type(inner, symbols, prefix);
+            rewrite_type(inner, names);
         }
         AstType::RefMut(inner, _) => {
-            rewrite_type(inner, symbols, prefix);
+            rewrite_type(inner, names);
         }
         AstType::Slice(inner, _) => {
-            rewrite_type(inner, symbols, prefix);
+            rewrite_type(inner, names);
         }
     }
 }
@@ -647,15 +951,15 @@ fn plain(name: &str) -> (String, bool) {
     (name.to_string(), false)
 }
 
-fn qualify(name: &mut String, symbols: &HashSet<String>, prefix: &str, bound: &BoundNames) {
-    if symbols.contains(name.as_str()) && !is_bound(bound, name) {
-        *name = format!("{}__{}", prefix, name);
+fn qualify(name: &mut String, names: &Names, bound: &BoundNames) {
+    if !is_bound(bound, name) {
+        names.rename(name);
     }
 }
 
-fn qualify_callee(name: &mut String, symbols: &HashSet<String>, prefix: &str, bound: &BoundNames) {
-    if symbols.contains(name.as_str()) && !is_callable_binding(bound, name) {
-        *name = format!("{}__{}", prefix, name);
+fn qualify_callee(name: &mut String, names: &Names, bound: &BoundNames) {
+    if !is_callable_binding(bound, name) {
+        names.rename(name);
     }
 }
 
@@ -668,9 +972,16 @@ fn param_bindings(params: &[crate::parser::ast::AstParam]) -> BoundNames {
 }
 
 /// The variables a `when` pattern binds.
-fn pattern_bindings(pat: &AstWhenPattern, out: &mut BoundNames) {
+pub(crate) fn pattern_bindings(pat: &AstWhenPattern, out: &mut BoundNames) {
     match pat {
-        AstWhenPattern::EnumVariant { bindings, .. } => {
+        AstWhenPattern::EnumVariant {
+            enum_name,
+            variant_name,
+            bindings,
+        } => {
+            if enum_name.is_empty() && bindings.is_empty() {
+                out.push(plain(variant_name));
+            }
             out.extend(bindings.iter().map(|b| plain(b)))
         }
         AstWhenPattern::OptionSome { binding }
@@ -708,16 +1019,12 @@ fn pattern_bindings(pat: &AstWhenPattern, out: &mut BoundNames) {
         | AstWhenPattern::FloatLit(_)
         | AstWhenPattern::BoolLit(_)
         | AstWhenPattern::StringLit(_)
-        | AstWhenPattern::Range { .. } => {}
+        | AstWhenPattern::Range { .. }
+        | AstWhenPattern::FloatRange { .. } => {}
     }
 }
 
-fn rewrite_handler_arms(
-    arms: &mut [AstHandlerArm],
-    symbols: &HashSet<String>,
-    prefix: &str,
-    bound: &mut BoundNames,
-) {
+fn rewrite_handler_arms(arms: &mut [AstHandlerArm], names: &Names, bound: &mut BoundNames) {
     for arm in arms {
         let mark = bound.len();
         bound.extend(arm.params.iter().map(|p| plain(&p.name)));
@@ -725,20 +1032,62 @@ fn rewrite_handler_arms(
             // `resume(v)` calls it, so it is callable.
             bound.push((resume.name.clone(), true));
         }
-        rewrite_expr(&mut arm.body, symbols, prefix, bound);
+        rewrite_expr(&mut arm.body, names, bound);
         bound.truncate(mark);
     }
 }
 
-fn rewrite_expr(
-    expr: &mut AstExpr,
-    symbols: &HashSet<String>,
-    prefix: &str,
-    bound: &mut BoundNames,
-) {
+/// The names in `symbols` that `expr` refers to, leaving out uses that a
+/// binding inside `expr` shadows (`val Y = 2; Y` does not refer to a constant
+/// `Y`). It uses the same scoping as merging a brought module, by renaming a
+/// copy of `expr` and collecting the renamed names.
+pub(crate) fn free_symbol_uses(expr: &AstExpr, symbols: &HashSet<String>) -> HashSet<String> {
+    // Not a name the lexer can produce, so nothing in `expr` starts with it.
+    const MARK: &str = "\u{0}free";
+    let mut copy = expr.clone();
+    let names = Names {
+        full: symbols
+            .iter()
+            .map(|name| (name.clone(), format!("{MARK}__{name}")))
+            .collect(),
+        constants: HashSet::new(),
+        ..Names::default()
+    };
+    rewrite_expr(&mut copy, &names, &mut Vec::new());
+    let prefix = format!("{MARK}__");
+    let mut found = HashSet::new();
+    crate::pass::lint::walk_expr_tree(&copy, &mut |e| {
+        let name = match e {
+            AstExpr::Ident(id) => &id.name,
+            AstExpr::Call { callee, .. } => &callee.name,
+            _ => return,
+        };
+        if let Some(n) = name.strip_prefix(&prefix) {
+            found.insert(n.to_owned());
+        }
+    });
+    found
+}
+
+fn rewrite_expr(expr: &mut AstExpr, names: &Names, bound: &mut BoundNames) {
+    if let Some(parts) = &names.kept_parts {
+        if parts.write(expr, bound) {
+            return;
+        }
+        match expr {
+            AstExpr::Call { args, .. } | AstExpr::MethodCall { args, .. } => {
+                parts.lend(args, bound);
+            }
+            AstExpr::Lambda { span, .. } => {
+                let at = *span;
+                parts.leaves(expr, at, bound);
+            }
+            _ => {}
+        }
+    }
     match expr {
         AstExpr::Ident(ref mut ident) => {
-            qualify(&mut ident.name, symbols, prefix, bound);
+            qualify(&mut ident.name, names, bound);
         }
         AstExpr::IntLit { .. }
         | AstExpr::FloatLit { .. }
@@ -749,22 +1098,26 @@ fn rewrite_expr(
             ref mut rhs,
             ..
         } => {
-            rewrite_expr(lhs, symbols, prefix, bound);
-            rewrite_expr(rhs, symbols, prefix, bound);
+            rewrite_expr(lhs, names, bound);
+            rewrite_expr(rhs, names, bound);
         }
         AstExpr::Call {
             ref mut callee,
             ref mut args,
+            ref mut named_args,
             ..
         } => {
             // Only a local holding a closure shadows a module function here.
-            qualify_callee(&mut callee.name, symbols, prefix, bound);
+            qualify_callee(&mut callee.name, names, bound);
             for arg in args {
-                rewrite_expr(arg, symbols, prefix, bound);
+                rewrite_expr(arg, names, bound);
+            }
+            for (_, arg) in named_args {
+                rewrite_expr(arg, names, bound);
             }
         }
         AstExpr::UnaryOp { ref mut expr, .. } => {
-            rewrite_expr(expr, symbols, prefix, bound);
+            rewrite_expr(expr, names, bound);
         }
         AstExpr::If {
             ref mut cond,
@@ -772,23 +1125,23 @@ fn rewrite_expr(
             ref mut else_block,
             ..
         } => {
-            rewrite_expr(cond, symbols, prefix, bound);
-            rewrite_block(then_block, symbols, prefix, bound);
+            rewrite_expr(cond, names, bound);
+            rewrite_block(then_block, names, bound);
             if let Some(ref mut else_b) = else_block {
-                rewrite_block(else_b, symbols, prefix, bound);
+                rewrite_block(else_b, names, bound);
             }
         }
         AstExpr::Block(ref mut block) => {
-            rewrite_block(block, symbols, prefix, bound);
+            rewrite_block(block, names, bound);
         }
         AstExpr::Index {
             ref mut base,
             ref mut indices,
             ..
         } => {
-            rewrite_expr(base, symbols, prefix, bound);
+            rewrite_expr(base, names, bound);
             for idx in indices {
-                rewrite_expr(idx, symbols, prefix, bound);
+                rewrite_expr(idx, names, bound);
             }
         }
         AstExpr::Cast {
@@ -796,43 +1149,61 @@ fn rewrite_expr(
             ref mut ty,
             ..
         } => {
-            rewrite_expr(expr, symbols, prefix, bound);
-            rewrite_type(ty, symbols, prefix);
+            rewrite_expr(expr, names, bound);
+            rewrite_type(ty, names);
         }
         AstExpr::StructLit {
             ref mut name,
             ref mut fields,
             ref mut spread,
+            span,
             ..
         } => {
             if let Some(ref mut s) = spread {
-                rewrite_expr(s, symbols, prefix, bound);
+                rewrite_expr(s, names, bound);
             }
             // A type name, which no local can shadow.
-            if symbols.contains(name) {
-                *name = format!("{}__{}", prefix, name);
-            }
+            names.item(name, *span);
+            names.aliases.made(name, *span);
             for (_, ref mut val) in fields {
-                rewrite_expr(val, symbols, prefix, bound);
+                rewrite_expr(val, names, bound);
             }
         }
-        AstExpr::FieldAccess { ref mut base, .. } => {
-            rewrite_expr(base, symbols, prefix, bound);
+        AstExpr::FieldAccess {
+            ref mut base,
+            field,
+            span,
+        } => {
+            if let AstExpr::Ident(outer) = &**base {
+                let block = format!("{}__{field}", outer.name);
+                if names.inner_blocks.contains(&block) && !is_bound(bound, &outer.name) {
+                    *expr = AstExpr::Ident(Ident {
+                        name: block,
+                        span: *span,
+                    });
+                    return;
+                }
+            }
+            note_member(base, field, *span, names, bound);
+            rewrite_expr(base, names, bound);
         }
         AstExpr::When {
             ref mut scrutinee,
             ref mut arms,
             ..
         } => {
-            rewrite_expr(scrutinee, symbols, prefix, bound);
+            rewrite_expr(scrutinee, names, bound);
             for arm in arms {
-                rewrite_when_pattern(&mut arm.pattern, symbols, prefix);
+                rewrite_when_pattern(&mut arm.pattern, arm.pattern_span, names);
+                for (_, nested) in &mut arm.nested {
+                    rewrite_when_pattern(nested, arm.pattern_span, names);
+                }
                 let mark = bound.len();
                 pattern_bindings(&arm.pattern, bound);
                 if let Some(ref mut guard) = arm.guard {
-                    rewrite_expr(guard, symbols, prefix, bound);
+                    rewrite_expr(guard, names, bound);
                 }
-                rewrite_expr(&mut arm.body, symbols, prefix, bound);
+                rewrite_expr(&mut arm.body, names, bound);
                 bound.truncate(mark);
             }
         }
@@ -840,15 +1211,15 @@ fn rewrite_expr(
             ref mut elements, ..
         } => {
             for elem in elements {
-                rewrite_expr(elem, symbols, prefix, bound);
+                rewrite_expr(elem, names, bound);
             }
         }
         AstExpr::TupleIndex { ref mut base, .. } => {
-            rewrite_expr(base, symbols, prefix, bound);
+            rewrite_expr(base, names, bound);
         }
         AstExpr::ArrayLit { ref mut elems, .. } => {
             for elem in elems {
-                rewrite_expr(elem, symbols, prefix, bound);
+                rewrite_expr(elem, names, bound);
             }
         }
         AstExpr::Lambda {
@@ -857,64 +1228,67 @@ fn rewrite_expr(
             ..
         } => {
             for param in params.iter_mut() {
-                rewrite_type(&mut param.ty, symbols, prefix);
+                rewrite_type(&mut param.ty, names);
                 if let Some(ref mut def_val) = param.default {
-                    rewrite_expr(def_val, symbols, prefix, bound);
+                    rewrite_expr(def_val, names, bound);
                 }
             }
             let mark = bound.len();
             bound.extend(param_bindings(params));
-            rewrite_expr(body, symbols, prefix, bound);
+            rewrite_expr(body, names, bound);
             bound.truncate(mark);
         }
         AstExpr::Await { ref mut expr, .. } => {
-            rewrite_expr(expr, symbols, prefix, bound);
+            rewrite_expr(expr, names, bound);
         }
         AstExpr::Try { ref mut expr, .. } => {
-            rewrite_expr(expr, symbols, prefix, bound);
+            rewrite_expr(expr, names, bound);
         }
         AstExpr::MethodCall {
             ref mut base,
+            method,
             ref mut args,
+            span,
             ..
         } => {
-            rewrite_expr(base, symbols, prefix, bound);
+            note_member(base, method, *span, names, bound);
+            rewrite_expr(base, names, bound);
             for arg in args {
-                rewrite_expr(arg, symbols, prefix, bound);
+                rewrite_expr(arg, names, bound);
             }
         }
         AstExpr::Mask { ref mut body, .. } => {
-            rewrite_block(body, symbols, prefix, bound);
+            rewrite_block(body, names, bound);
         }
         AstExpr::Handle {
             ref mut expr,
             ref mut arms,
             ..
         } => {
-            rewrite_expr(expr, symbols, prefix, bound);
-            rewrite_handler_arms(arms, symbols, prefix, bound);
+            rewrite_expr(expr, names, bound);
+            rewrite_handler_arms(arms, names, bound);
         }
         AstExpr::NullCoal {
             ref mut expr,
             ref mut default,
             ..
         } => {
-            rewrite_expr(expr, symbols, prefix, bound);
-            rewrite_expr(default, symbols, prefix, bound);
+            rewrite_expr(expr, names, bound);
+            rewrite_expr(default, names, bound);
         }
         AstExpr::MapLiteral {
             ref mut entries, ..
         } => {
             for (k, v) in entries {
-                rewrite_expr(k, symbols, prefix, bound);
-                rewrite_expr(v, symbols, prefix, bound);
+                rewrite_expr(k, names, bound);
+                rewrite_expr(v, names, bound);
             }
         }
         AstExpr::Ref { ref mut expr, .. } => {
-            rewrite_expr(expr, symbols, prefix, bound);
+            rewrite_expr(expr, names, bound);
         }
         AstExpr::RefMut { ref mut expr, .. } => {
-            rewrite_expr(expr, symbols, prefix, bound);
+            rewrite_expr(expr, names, bound);
         }
         AstExpr::TryCatch {
             ref mut body,
@@ -922,28 +1296,28 @@ fn rewrite_expr(
             ref mut catch_body,
             ..
         } => {
-            rewrite_expr(body, symbols, prefix, bound);
+            rewrite_expr(body, names, bound);
             let mark = bound.len();
             bound.push(plain(catch_param));
-            rewrite_expr(catch_body, symbols, prefix, bound);
+            rewrite_expr(catch_body, names, bound);
             bound.truncate(mark);
         }
         AstExpr::Raise { ref mut args, .. } => {
             for a in args {
-                rewrite_expr(a, symbols, prefix, bound);
+                rewrite_expr(a, names, bound);
             }
         }
         AstExpr::Deref { ref mut expr, .. } => {
-            rewrite_expr(expr, symbols, prefix, bound);
+            rewrite_expr(expr, names, bound);
         }
         AstExpr::Move { ref mut expr, .. } => {
-            rewrite_expr(expr, symbols, prefix, bound);
+            rewrite_expr(expr, names, bound);
         }
         AstExpr::Unsafe { ref mut body, .. } => {
-            rewrite_expr(body, symbols, prefix, bound);
+            rewrite_expr(body, names, bound);
         }
         AstExpr::Splat { ref mut expr, .. } => {
-            rewrite_expr(expr, symbols, prefix, bound);
+            rewrite_expr(expr, names, bound);
         }
         AstExpr::MacroCall { .. } => {
             // Macro calls should have been expanded before rewriting;
@@ -952,77 +1326,81 @@ fn rewrite_expr(
     }
 }
 
-fn rewrite_when_pattern(pat: &mut AstWhenPattern, symbols: &HashSet<String>, prefix: &str) {
+/// `base.item`, which may be an item of the file `base`.
+fn note_member(base: &AstExpr, item: &str, at: Span, names: &Names, bound: &BoundNames) {
+    if let AstExpr::Ident(file) = base {
+        if !is_bound(bound, &file.name) {
+            names.member(&file.name, item, at);
+        }
+    }
+}
+
+/// `pat`, written at `at`.
+fn rewrite_when_pattern(pat: &mut AstWhenPattern, at: Span, names: &Names) {
     match pat {
         AstWhenPattern::EnumVariant {
-            ref mut enum_name, ..
+            enum_name,
+            variant_name,
+            bindings,
         } => {
-            if symbols.contains(enum_name) {
-                *enum_name = format!("{}__{}", prefix, enum_name);
+            names.item(enum_name, at);
+            names.member(enum_name, variant_name, at);
+            // Keep the module qualifier separate, as in a written `m.LIMIT`.
+            // A lowercase prefix on `LIMIT` would turn it into a binding
+            // when compare_constants checks the initial letter.
+            if enum_name.is_empty()
+                && bindings.is_empty()
+                && crate::parser::names_a_value(variant_name)
+            {
+                if names.constants.contains(variant_name.as_str()) {
+                    *enum_name = file_of(&names.full[variant_name.as_str()]).to_owned();
+                } else if let Some(kept) = &names.kept {
+                    if let Some(full) = kept.constants.get(variant_name.as_str()) {
+                        kept.note(full, at);
+                    }
+                }
             }
         }
-        AstWhenPattern::OptionSome { .. } => {}
-        AstWhenPattern::OptionNone => {}
-        AstWhenPattern::ResultOk { .. } => {}
-        AstWhenPattern::ResultErr { .. } => {}
-        AstWhenPattern::Wildcard => {}
-        AstWhenPattern::IntLit(_) => {}
-        AstWhenPattern::FloatLit(_) => {}
-        AstWhenPattern::BoolLit(_) => {}
-        AstWhenPattern::StringLit(_) => {}
-        AstWhenPattern::Tuple(ref mut pats) => {
-            for p in pats {
-                rewrite_when_pattern(p, symbols, prefix);
-            }
-        }
-        AstWhenPattern::Range { .. } => {}
-        AstWhenPattern::Or(ref mut pats) => {
-            for p in pats {
-                rewrite_when_pattern(p, symbols, prefix);
-            }
-        }
-        AstWhenPattern::Slice {
-            prefix: ref mut prefix_pats,
-            ..
-        } => {
-            for p in prefix_pats {
-                rewrite_when_pattern(p, symbols, prefix);
-            }
-        }
-        AstWhenPattern::Binding {
-            ref mut pattern, ..
-        } => {
-            rewrite_when_pattern(pattern, symbols, prefix);
-        }
-        AstWhenPattern::Struct { .. } => {}
+        AstWhenPattern::Struct { struct_name, .. } => names.item(struct_name, at),
+        _ => {}
+    }
+    for part in pattern_parts_mut(pat) {
+        rewrite_when_pattern(part, at, names);
+    }
+}
+
+/// The patterns directly inside `pat`.
+fn pattern_parts_mut(pat: &mut AstWhenPattern) -> Vec<&mut AstWhenPattern> {
+    match pat {
+        AstWhenPattern::Tuple(parts) | AstWhenPattern::Or(parts) => parts.iter_mut().collect(),
+        AstWhenPattern::Slice { prefix, .. } => prefix.iter_mut().collect(),
+        AstWhenPattern::Struct { fields, .. } => fields.iter_mut().map(|(_, p)| p).collect(),
+        AstWhenPattern::Binding { pattern, .. } => vec![pattern],
+        _ => Vec::new(),
     }
 }
 
 /// A block is a scope: its `val`/`var` bindings end with it.
-fn rewrite_block(
-    block: &mut AstBlock,
-    symbols: &HashSet<String>,
-    prefix: &str,
-    bound: &mut BoundNames,
-) {
+fn rewrite_block(block: &mut AstBlock, names: &Names, bound: &mut BoundNames) {
+    if kept_parts::split_block(block, names, bound) {
+        return;
+    }
     let mark = bound.len();
     for stmt in &mut block.stmts {
-        rewrite_stmt(stmt, symbols, prefix, bound);
+        rewrite_stmt(stmt, names, bound);
     }
     if let Some(ref mut tail) = block.tail {
-        rewrite_expr(tail, symbols, prefix, bound);
+        rewrite_expr(tail, names, bound);
     }
     bound.truncate(mark);
 }
 
 /// Rewrites one statement; a binding it introduces stays in `bound` for the
 /// rest of the enclosing block.
-fn rewrite_stmt(
-    stmt: &mut AstStmt,
-    symbols: &HashSet<String>,
-    prefix: &str,
-    bound: &mut BoundNames,
-) {
+fn rewrite_stmt(stmt: &mut AstStmt, names: &Names, bound: &mut BoundNames) {
+    if let Some(parts) = &names.kept_parts {
+        parts.leave_in(stmt, bound);
+    }
     match stmt {
         AstStmt::Let {
             ref name,
@@ -1031,30 +1409,30 @@ fn rewrite_stmt(
             ..
         } => {
             if let Some(ref mut t) = ty {
-                rewrite_type(t, symbols, prefix);
+                rewrite_type(t, names);
             }
-            rewrite_expr(init, symbols, prefix, bound);
+            rewrite_expr(init, names, bound);
             let callable = ty.as_ref().is_some_and(is_fn_type)
                 || matches!(init.as_ref(), AstExpr::Lambda { .. });
             bound.push((name.name.clone(), callable));
         }
         AstStmt::Expr(ref mut expr) => {
-            rewrite_expr(expr, symbols, prefix, bound);
+            rewrite_expr(expr, names, bound);
         }
         AstStmt::While {
             ref mut cond,
             ref mut body,
             ..
         } => {
-            rewrite_expr(cond, symbols, prefix, bound);
-            rewrite_block(body, symbols, prefix, bound);
+            rewrite_expr(cond, names, bound);
+            rewrite_block(body, names, bound);
         }
         AstStmt::Loop { ref mut body, .. } => {
-            rewrite_block(body, symbols, prefix, bound);
+            rewrite_block(body, names, bound);
         }
         AstStmt::Break { .. } | AstStmt::Continue { .. } => {}
         AstStmt::Yield { ref mut expr, .. } => {
-            rewrite_expr(expr, symbols, prefix, bound);
+            rewrite_expr(expr, names, bound);
         }
         AstStmt::ForRange {
             ref var,
@@ -1064,14 +1442,14 @@ fn rewrite_stmt(
             ref mut body,
             ..
         } => {
-            rewrite_expr(start, symbols, prefix, bound);
-            rewrite_expr(end, symbols, prefix, bound);
+            rewrite_expr(start, names, bound);
+            rewrite_expr(end, names, bound);
             if let Some(ref mut s) = step {
-                rewrite_expr(s, symbols, prefix, bound);
+                rewrite_expr(s, names, bound);
             }
             let mark = bound.len();
             bound.push(plain(&var.name));
-            rewrite_block(body, symbols, prefix, bound);
+            rewrite_block(body, names, bound);
             bound.truncate(mark);
         }
         AstStmt::Assign {
@@ -1079,20 +1457,20 @@ fn rewrite_stmt(
             ref mut value,
             ..
         } => {
-            rewrite_expr(target, symbols, prefix, bound);
-            rewrite_expr(value, symbols, prefix, bound);
+            rewrite_expr(target, names, bound);
+            rewrite_expr(value, names, bound);
         }
         AstStmt::LetTuple {
-            ref names,
+            names: ref parts,
             ref mut init,
             ..
         } => {
-            rewrite_expr(init, symbols, prefix, bound);
-            bound.extend(names.iter().map(|n| plain(&n.name)));
+            rewrite_expr(init, names, bound);
+            bound.extend(parts.iter().map(|n| plain(&n.name)));
         }
         AstStmt::Return { ref mut value, .. } => {
             if let Some(ref mut val) = value {
-                rewrite_expr(val, symbols, prefix, bound);
+                rewrite_expr(val, names, bound);
             }
         }
         AstStmt::Spawn {
@@ -1101,11 +1479,11 @@ fn rewrite_stmt(
             ..
         } => {
             if let Some(ref mut g) = group {
-                rewrite_expr(g, symbols, prefix, bound);
+                rewrite_expr(g, names, bound);
             }
             let mark = bound.len();
             for s in body {
-                rewrite_stmt(s, symbols, prefix, bound);
+                rewrite_stmt(s, names, bound);
             }
             bound.truncate(mark);
         }
@@ -1116,11 +1494,11 @@ fn rewrite_stmt(
             ref mut body,
             ..
         } => {
-            rewrite_expr(start, symbols, prefix, bound);
-            rewrite_expr(end, symbols, prefix, bound);
+            rewrite_expr(start, names, bound);
+            rewrite_expr(end, names, bound);
             let mark = bound.len();
             bound.push(plain(&var.name));
-            rewrite_block(body, symbols, prefix, bound);
+            rewrite_block(body, names, bound);
             bound.truncate(mark);
         }
         AstStmt::ForEach {
@@ -1129,25 +1507,25 @@ fn rewrite_stmt(
             ref mut body,
             ..
         } => {
-            rewrite_expr(iter, symbols, prefix, bound);
+            rewrite_expr(iter, names, bound);
             let mark = bound.len();
             bound.push(plain(&var.name));
-            rewrite_block(body, symbols, prefix, bound);
+            rewrite_block(body, names, bound);
             bound.truncate(mark);
         }
         AstStmt::MaskStmt { ref mut body, .. } => {
-            rewrite_block(body, symbols, prefix, bound);
+            rewrite_block(body, names, bound);
         }
         AstStmt::HandleStmt {
             ref mut expr,
             ref mut arms,
             ..
         } => {
-            rewrite_expr(expr, symbols, prefix, bound);
-            rewrite_handler_arms(arms, symbols, prefix, bound);
+            rewrite_expr(expr, names, bound);
+            rewrite_handler_arms(arms, names, bound);
         }
         AstStmt::Defer { ref mut expr, .. } => {
-            rewrite_expr(expr, symbols, prefix, bound);
+            rewrite_expr(expr, names, bound);
         }
         AstStmt::Select {
             ref mut arms,
@@ -1155,14 +1533,14 @@ fn rewrite_stmt(
             ..
         } => {
             for arm in arms {
-                rewrite_expr(&mut arm.channel, symbols, prefix, bound);
+                rewrite_expr(&mut arm.channel, names, bound);
                 let mark = bound.len();
                 bound.push(plain(&arm.binding));
-                rewrite_block(&mut arm.body, symbols, prefix, bound);
+                rewrite_block(&mut arm.body, names, bound);
                 bound.truncate(mark);
             }
             if let Some(ref mut d) = default {
-                rewrite_block(d, symbols, prefix, bound);
+                rewrite_block(d, names, bound);
             }
         }
     }
@@ -1188,133 +1566,397 @@ fn rewrite_stmt(
 /// Traits are absent because `AstTraitDef` carries no `is_pub` — a trait cannot
 /// currently be declared private, so there is nothing to enforce.
 fn record_private_items(ast: &mut AstModule, mod_name: &str) {
-    let mut found: Vec<String> = Vec::new();
-    {
-        let mut note = |is_pub: bool, name: &str| {
-            if !is_pub {
-                found.push(format!("{}__{}", mod_name, name));
-            }
-        };
-        for f in &ast.functions {
-            note(f.is_pub, &f.name.name);
-        }
-        for st in &ast.structs {
-            note(st.is_pub, &st.name.name);
-        }
-        for e in &ast.enums {
-            note(e.is_pub, &e.name.name);
-        }
-        for c in &ast.consts {
-            note(c.is_pub, &c.name.name);
-        }
-        for ta in &ast.type_aliases {
-            note(ta.is_pub, &ta.name);
-        }
-    }
+    let found = private_names!(ast, mod_name);
     ast.private_items.extend(found);
 }
 
-pub(crate) fn mangle_module_symbols(ast: &mut AstModule, mod_name: &str) {
+/// The full names of the items of the program's `mod` blocks that are not
+/// `pub`.
+fn private_in_blocks(ast: &AstModule) -> Vec<String> {
+    let blocks = ast.modules.iter();
+    blocks
+        .flat_map(|m| private_names!(m, m.name.name))
+        .collect()
+}
+
+/// Records, on the brought module itself, the prefixes of the modules it
+/// brings, so they survive the merge into the flat AST as `private_items`
+/// does. See #199.
+pub(crate) fn record_module_brings(ast: &mut AstModule, mod_name: &str) {
+    let prefixes = crate::lower::bring_prefixes(&ast.brings);
+    // What it has so far are its own `mod` blocks.
+    let blocks = std::mem::take(&mut ast.module_brings);
+    let blocks = blocks.into_iter();
+    ast.module_brings
+        .extend(blocks.map(|(block, brings)| (format!("{mod_name}__{block}"), brings)));
+    ast.module_brings.insert(mod_name.to_string(), prefixes);
+}
+
+/// Operator and runtime traits the compiler itself knows by their bare name.
+const BUILTIN_TRAITS: &[&str] = &[
+    "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Eq", "Ord", "Drop", "Clone",
+];
+
+/// `impl Shape for Circle` in one file, for a trait declared in a brought
+/// file, names the trait as `Shape`, but the trait was renamed `shapes__Shape`
+/// when its file was merged (#175). Point such impls at the one merged trait
+/// whose name ends in `__Shape`. A trait declared under the bare name, a
+/// built-in trait, or an ambiguous name is left as written.
+fn qualify_impl_trait_names(merged: &mut AstModule) {
+    let declared: HashSet<String> = merged.traits.iter().map(|t| t.name.name.clone()).collect();
+    for imp in &mut merged.impls {
+        if imp.trait_name.is_empty()
+            || declared.contains(&imp.trait_name)
+            || BUILTIN_TRAITS.contains(&imp.trait_name.as_str())
+        {
+            continue;
+        }
+        let suffix = format!("__{}", imp.trait_name);
+        let mut found = declared.iter().filter(|name| name.ends_with(&suffix));
+        if let (Some(only), None) = (found.next(), found.next()) {
+            imp.trait_name = only.clone();
+        }
+    }
+}
+
+/// Gives the items of `ast` their full names, as `mod_name__item`. `blocks` are
+/// the `mod` blocks that were in it.
+fn mangle_module_symbols(ast: &mut AstModule, mod_name: &str, blocks: &[String]) {
     // Before renaming, while the original names are still in place.
     record_private_items(ast, mod_name);
-    let symbols = collect_local_symbols(ast);
-    if symbols.is_empty() {
+    let mut names = Names::declared(ast, mod_name);
+    for block in blocks {
+        let full = format!("{mod_name}__{block}");
+        names.in_blocks.push(format!("{full}__"));
+        names.full.entry(block.clone()).or_insert(full);
+    }
+    if names.full.is_empty() {
         return;
     }
-
-    // 1. Mangle the definitions themselves
     for f in &mut ast.functions {
-        if symbols.contains(&f.name.name) {
-            f.name.name = format!("{}__{}", mod_name, f.name.name);
-        }
-        let mut bound = param_bindings(&f.params);
-        rewrite_block(&mut f.body, &symbols, mod_name, &mut bound);
-        for p in &mut f.params {
-            rewrite_type(&mut p.ty, &symbols, mod_name);
-            if let Some(ref mut def_val) = p.default {
-                rewrite_expr(def_val, &symbols, mod_name, &mut BoundNames::new());
-            }
-        }
-        rewrite_type(&mut f.return_ty, &symbols, mod_name);
+        names.rename(&mut f.name.name);
     }
-
     for s in &mut ast.structs {
-        if symbols.contains(&s.name.name) {
-            s.name.name = format!("{}__{}", mod_name, s.name.name);
-        }
-        for f in &mut s.fields {
-            rewrite_type(&mut f.ty, &symbols, mod_name);
-        }
+        names.rename(&mut s.name.name);
     }
-
     for e in &mut ast.enums {
-        if symbols.contains(&e.name.name) {
-            e.name.name = format!("{}__{}", mod_name, e.name.name);
-        }
-        for v in &mut e.variants {
-            for f in &mut v.fields {
-                rewrite_type(f, &symbols, mod_name);
-            }
-        }
+        names.rename(&mut e.name.name);
     }
-
     for c in &mut ast.consts {
-        if symbols.contains(&c.name.name) {
-            c.name.name = format!("{}__{}", mod_name, c.name.name);
-        }
-        if let Some(ref mut t) = c.ty {
-            rewrite_type(t, &symbols, mod_name);
-        }
-        rewrite_expr(&mut c.value, &symbols, mod_name, &mut BoundNames::new());
+        names.rename(&mut c.name.name);
     }
-
-    for ta in &mut ast.type_aliases {
-        if symbols.contains(&ta.name) {
-            ta.name = format!("{}__{}", mod_name, ta.name);
-        }
-        rewrite_type(&mut ta.ty, &symbols, mod_name);
+    for a in &mut ast.type_aliases {
+        names.rename(&mut a.name);
     }
-
     for t in &mut ast.traits {
-        if symbols.contains(&t.name.name) {
-            t.name.name = format!("{}__{}", mod_name, t.name.name);
-        }
-        for m in &mut t.methods {
-            for p in &mut m.params {
-                rewrite_type(&mut p.ty, &symbols, mod_name);
-            }
-            rewrite_type(&mut m.return_ty, &symbols, mod_name);
-        }
+        names.rename(&mut t.name.name);
     }
-
     for m in &mut ast.models {
-        if symbols.contains(&m.name.name) {
-            m.name.name = format!("{}__{}", mod_name, m.name.name);
+        names.rename(&mut m.name.name);
+    }
+    for m in ast.impls.iter_mut().flat_map(|i| &mut i.methods) {
+        names.rename(&mut m.name.name);
+    }
+    rewrite_uses(ast, &names);
+}
+
+/// Writes the items `names` stands for by their full names, wherever the
+/// items of `ast` use them.
+fn rewrite_uses(ast: &mut AstModule, names: &Names) {
+    fn bounds(params: &mut [AstGenericParam], names: &Names) {
+        for p in params {
+            match p {
+                AstGenericParam::Type(_, bounds, _) | AstGenericParam::Hkt(_, _, bounds, _) => {
+                    bounds.iter_mut().for_each(|b| names.rename(b));
+                }
+                AstGenericParam::Const { kind, .. } => rewrite_type(kind, names),
+            }
         }
     }
-
-    for i in &mut ast.impls {
-        if symbols.contains(&i.trait_name) {
-            i.trait_name = format!("{}__{}", mod_name, i.trait_name);
+    fn params(params: &mut [AstParam], names: &Names) {
+        for p in params {
+            rewrite_type(&mut p.ty, names);
+            if let Some(default) = &mut p.default {
+                rewrite_expr(default, names, &mut BoundNames::new());
+            }
         }
-        if symbols.contains(&i.type_name) {
-            i.type_name = format!("{}__{}", mod_name, i.type_name);
+    }
+    fn function(f: &mut AstFunction, names: &Names) {
+        let names = names.in_item(&f.name.name);
+        let names = &*names.outside(&f.type_params);
+        bounds(&mut f.type_params, names);
+        rewrite_block(&mut f.body, names, &mut param_bindings(&f.params));
+        params(&mut f.params, names);
+        rewrite_type(&mut f.return_ty, names);
+    }
+
+    for f in &mut ast.functions {
+        function(f, names);
+    }
+    for s in &mut ast.structs {
+        let names = &*names.outside(&s.type_params);
+        bounds(&mut s.type_params, names);
+        for f in &mut s.fields {
+            rewrite_type(&mut f.ty, names);
+            if let Some(default) = &mut f.default {
+                rewrite_expr(default, names, &mut BoundNames::new());
+            }
+        }
+    }
+    for e in &mut ast.enums {
+        for ty in e.variants.iter_mut().flat_map(|v| &mut v.fields) {
+            rewrite_type(ty, names);
+        }
+    }
+    for c in &mut ast.consts {
+        if let Some(ty) = &mut c.ty {
+            rewrite_type(ty, names);
+        }
+        rewrite_expr(&mut c.value, names, &mut BoundNames::new());
+    }
+    for v in &mut ast.state_vars {
+        rewrite_type(&mut v.ty, names);
+        rewrite_expr(&mut v.init, names, &mut BoundNames::new());
+    }
+    for a in &mut ast.type_aliases {
+        let mut names = names.clone();
+        for param in &a.params {
+            names.aliases.hide(param);
+            names.full.remove(param);
+        }
+        rewrite_type(&mut a.ty, &names);
+    }
+    for t in &mut ast.traits {
+        let names = &*names.outside(&t.type_params);
+        bounds(&mut t.type_params, names);
+        for m in &mut t.methods {
+            if let Some(body) = &mut m.body {
+                rewrite_block(body, names, &mut param_bindings(&m.params));
+            }
+            params(&mut m.params, names);
+            rewrite_type(&mut m.return_ty, names);
+        }
+    }
+    for i in &mut ast.impls {
+        let names = &*names.outside(&i.generic_params);
+        bounds(&mut i.generic_params, names);
+        names.rename(&mut i.trait_name);
+        names.aliases.target(i);
+        if i.target_ty.is_none() {
+            names.item(&mut i.type_name, i.span);
+        } else {
+            names.rename(&mut i.type_name);
+        }
+        let bound = i.assoc_type_bindings.iter_mut().map(|(_, ty)| ty);
+        for ty in bound.chain(&mut i.trait_args).chain(&mut i.target_ty) {
+            rewrite_type(ty, names);
         }
         for f in &mut i.methods {
-            if symbols.contains(&f.name.name) {
-                f.name.name = format!("{}__{}", mod_name, f.name.name);
-            }
-            let mut bound = param_bindings(&f.params);
-            rewrite_block(&mut f.body, &symbols, mod_name, &mut bound);
-            for p in &mut f.params {
-                rewrite_type(&mut p.ty, &symbols, mod_name);
-                if let Some(ref mut def_val) = p.default {
-                    rewrite_expr(def_val, &symbols, mod_name, &mut BoundNames::new());
-                }
-            }
-            rewrite_type(&mut f.return_ty, &symbols, mod_name);
+            function(f, names);
         }
     }
+    for f in &mut ast.extern_fns {
+        params(&mut f.params, names);
+        rewrite_type(&mut f.ret_ty, names);
+    }
+    for op in ast.effects.iter_mut().flat_map(|e| &mut e.operations) {
+        params(&mut op.params, names);
+        rewrite_type(&mut op.ret_ty, names);
+    }
+}
+
+/// The files a program brings, each under its prefix, until they are merged
+/// into it.
+///
+/// Merging puts every item in one module, where a bare name no longer says
+/// which file wrote it. So first each file's names are given in full, for its
+/// own items and those of the files it brings itself: `helper()` in a library
+/// was the program's `helper` where it had one, and `LIMIT` its constant.
+#[derive(Default)]
+pub(crate) struct Brought {
+    files: Vec<(String, AstModule)>,
+}
+
+impl Brought {
+    pub(crate) fn add(&mut self, mut file: AstModule, name: &str) {
+        // Its own `mod` blocks become items of it first. What they keep to
+        // themselves is noted with the rest.
+        let private = std::mem::take(&mut file.private_items);
+        let blocks = flatten_blocks(&mut file);
+        file.private_items = private;
+        mangle_module_symbols(&mut file, name, &blocks);
+        record_module_brings(&mut file, name);
+        self.files.push((name.to_owned(), file));
+    }
+
+    /// What the file `name` offers to those that bring it, by bare name.
+    fn exports(&self) -> HashMap<String, Names> {
+        let public = |file: &AstModule, names: Names| {
+            let own = |full: &String| !file.private_items.contains(full);
+            Names {
+                full: names.full.into_iter().filter(|(_, f)| own(f)).collect(),
+                constants: names.constants,
+                ..Names::default()
+            }
+        };
+        let bare = |file: &AstModule, prefix: &str| {
+            let prefix = format!("{prefix}__");
+            let declared = Names::declared(file, "");
+            let own = |full: &String| full.strip_prefix(&prefix).map(str::to_owned);
+            Names {
+                full: declared
+                    .full
+                    .keys()
+                    .filter_map(|full| Some((own(full)?, full.clone())))
+                    .collect(),
+                constants: declared.constants.iter().filter_map(own).collect(),
+                ..Names::default()
+            }
+        };
+        self.files
+            .iter()
+            .map(|(name, file)| (name.clone(), public(file, bare(file, name))))
+            .collect()
+    }
+
+    /// What the files brought keep from the file `own`, which is `ast`.
+    fn kept_from(&self) -> impl Fn(&str, &AstModule, &[String]) -> std::rc::Rc<Kept> {
+        let private = self.files.iter().flat_map(|(_, f)| &f.private_items);
+        let private: HashSet<String> = private.cloned().collect();
+        let consts: Vec<(String, String, String)> = self
+            .files
+            .iter()
+            .filter(|(name, _)| crate::stdlib::stdlib_source(name).is_none())
+            .flat_map(|(name, f)| f.consts.iter().map(move |c| (name, c)))
+            .filter(|(_, c)| !c.is_pub)
+            .map(|(name, c)| {
+                let full = c.name.name.clone();
+                (name.clone(), full[name.len() + 2..].to_owned(), full)
+            })
+            .collect();
+        move |own, ast, brings| {
+            let values = ast.enums.iter().flat_map(|e| &e.variants);
+            let own_values: HashSet<&str> = values
+                .map(|v| v.name.name.as_str())
+                .chain(ast.consts.iter().map(|c| c.name.name.as_str()))
+                .collect();
+            let mut files = crate::lower::bring_qualifiers(&ast.brings);
+            let mut private = private.clone();
+            private.extend(private_in_blocks(ast));
+            let blocks = ast.modules.iter().map(|m| &m.name.name);
+            files.extend(blocks.map(|name| (name.clone(), name.clone())));
+            // `counter.n` is a field of the program's own `counter`.
+            for own in &ast.state_vars {
+                files.remove(&own.name.name);
+            }
+            std::rc::Rc::new(Kept {
+                private,
+                constants: consts
+                    .iter()
+                    .filter(|(file, bare, _)| {
+                        brings.contains(file) && !own_values.contains(bare.as_str())
+                    })
+                    .map(|(_, bare, full)| (bare.clone(), full.clone()))
+                    .collect(),
+                own: match own {
+                    "" => String::new(),
+                    file => format!("{file}__"),
+                },
+                files,
+                used: std::cell::RefCell::default(),
+            })
+        }
+    }
+
+    pub(crate) fn merge_into(mut self, main: &mut AstModule) {
+        let exports = self.exports();
+        let kept_from = self.kept_from();
+        // The names `file` may write for items of the files it brings, the
+        // first brought first; its own have been renamed already.
+        let brought = |file: &AstModule, brings: &[String]| {
+            let mut names = Names::default();
+            for from in brings.iter().filter_map(|b| exports.get(b)) {
+                for (bare, full) in &from.full {
+                    if !names.full.contains_key(bare) {
+                        names.full.insert(bare.clone(), full.clone());
+                        if from.constants.contains(bare) {
+                            names.constants.insert(bare.clone());
+                        }
+                    }
+                }
+            }
+            let hidden = (file.state_vars.iter().map(|v| &v.name.name))
+                .chain(file.extern_fns.iter().map(|f| &f.name.name))
+                .chain(file.effects.iter().flat_map(|e| {
+                    std::iter::once(&e.name.name).chain(e.operations.iter().map(|o| &o.name.name))
+                }))
+                .chain(file.macros.iter().map(|m| &m.name.name))
+                // `counter.step()` names the file, whatever it declares.
+                .chain(brings);
+            for name in hidden {
+                names.full.remove(name);
+                names.constants.remove(name);
+            }
+            // The language's own names keep their rules (#15, #199).
+            names.full.retain(|name, _| {
+                !crate::lower::typeck::is_builtin_call_name(name)
+                    && !BUILTIN_TRAITS.contains(&name.as_str())
+            });
+            // In a pattern, a variant of the file's own choices comes first.
+            let own = file.enums.iter().flat_map(|e| &e.variants);
+            let own: HashSet<&str> = own.map(|v| v.name.name.as_str()).collect();
+            names
+                .constants
+                .retain(|c| names.full.contains_key(c) && !own.contains(c.as_str()));
+            names
+        };
+        let mut private_uses = Vec::new();
+        for (name, file) in &mut self.files {
+            let brings = file.module_brings.get(name).cloned().unwrap_or_default();
+            let mut names = brought(file, &brings);
+            let kept = kept_from(name, file, &brings);
+            names.kept = Some(kept.clone());
+            rewrite_uses(file, &names);
+            private_uses.extend(kept.used.take());
+        }
+        let brings = crate::lower::bring_prefixes(&main.brings);
+        let kept = kept_from("", main, &brings);
+        let names = Names {
+            kept: Some(kept.clone()),
+            ..Names::default()
+        };
+        rewrite_uses(main, &names);
+        private_uses.extend(kept.used.take());
+        main.private_uses = private_uses;
+        // The program's constants are ordered by the ones they name.
+        let mut names = brought(main, &brings);
+        for own in Names::declared(main, "").full.keys() {
+            names.full.remove(own);
+            names.constants.remove(own);
+        }
+        for c in &mut main.consts {
+            rewrite_expr(&mut c.value, &names, &mut BoundNames::new());
+        }
+        for (_, file) in self.files {
+            merge_file(main, file);
+        }
+    }
+}
+
+fn merge_file(main: &mut AstModule, file: AstModule) {
+    main.private_items.extend(file.private_items);
+    main.module_brings.extend(file.module_brings);
+    main.extern_fns.extend(file.extern_fns);
+    main.functions.extend(file.functions);
+    main.structs.extend(file.structs);
+    main.enums.extend(file.enums);
+    main.consts.extend(file.consts);
+    // Program state is merged by name; a clash is reported by the lowerer.
+    main.state_vars.extend(file.state_vars);
+    main.type_aliases.extend(file.type_aliases);
+    main.traits.extend(file.traits);
+    main.impls.extend(file.impls);
+    main.models.extend(file.models);
 }
 
 /// Check if an AST block contains any `yield` statements (recursive).
@@ -1367,7 +2009,12 @@ fn expr_has_yield(expr: &AstExpr) -> bool {
         }
         AstExpr::When {
             scrutinee, arms, ..
-        } => expr_has_yield(scrutinee) || arms.iter().any(|arm| expr_has_yield(&arm.body)),
+        } => {
+            expr_has_yield(scrutinee)
+                || arms.iter().any(|arm| {
+                    arm.guard.as_deref().is_some_and(expr_has_yield) || expr_has_yield(&arm.body)
+                })
+        }
         AstExpr::BinOp { lhs, rhs, .. } => expr_has_yield(lhs) || expr_has_yield(rhs),
         AstExpr::Call { args, .. } => args.iter().any(expr_has_yield),
         AstExpr::MethodCall { args, .. } => args.iter().any(expr_has_yield),
@@ -1506,6 +2153,9 @@ fn replace_yield_in_expr(expr: &mut AstExpr, acc: &str) {
         } => {
             replace_yield_in_expr(scrutinee, acc);
             for arm in arms.iter_mut() {
+                if let Some(guard) = &mut arm.guard {
+                    replace_yield_in_expr(guard, acc);
+                }
                 replace_yield_in_expr(&mut arm.body, acc);
             }
         }
@@ -1664,18 +2314,16 @@ pub(crate) fn desugar_yield(ast: &mut AstModule) {
 }
 
 /// Walk every expression in a block, replacing `Self` type references with `concrete`.
-fn replace_self_in_block(block: &mut AstBlock, concrete: &str) {
-    let type_subs = [(
-        String::from("Self"),
-        AstType::Named(concrete.to_string(), Span::new(0, 0)),
-    )]
-    .into_iter()
-    .collect::<HashMap<_, _>>();
+fn replace_self_in_block(
+    block: &mut AstBlock,
+    type_subs: &HashMap<String, AstType>,
+    concrete: &str,
+) {
     for stmt in &mut block.stmts {
-        replace_self_in_stmt(stmt, &type_subs, concrete);
+        replace_self_in_stmt(stmt, type_subs, concrete);
     }
     if let Some(ref mut tail) = block.tail {
-        replace_self_in_expr(tail, &type_subs, concrete);
+        replace_self_in_expr(tail, type_subs, concrete);
     }
 }
 
@@ -1690,10 +2338,10 @@ fn replace_self_in_stmt(stmt: &mut AstStmt, type_subs: &HashMap<String, AstType>
         AstStmt::Expr(e) => replace_self_in_expr(e, type_subs, concrete),
         AstStmt::While { body, cond, .. } => {
             replace_self_in_expr(cond, type_subs, concrete);
-            replace_self_in_block(body, concrete);
+            replace_self_in_block(body, type_subs, concrete);
         }
         AstStmt::Loop { body, .. } => {
-            replace_self_in_block(body, concrete);
+            replace_self_in_block(body, type_subs, concrete);
         }
         AstStmt::ForRange {
             start,
@@ -1707,7 +2355,7 @@ fn replace_self_in_stmt(stmt: &mut AstStmt, type_subs: &HashMap<String, AstType>
             if let Some(ref mut s) = step {
                 replace_self_in_expr(s, type_subs, concrete);
             }
-            replace_self_in_block(body, concrete);
+            replace_self_in_block(body, type_subs, concrete);
         }
         AstStmt::Assign { target, value, .. } => {
             replace_self_in_expr(target, type_subs, concrete);
@@ -1732,18 +2380,18 @@ fn replace_self_in_stmt(stmt: &mut AstStmt, type_subs: &HashMap<String, AstType>
                 tail: None,
                 span: Span::new(0, 0),
             };
-            replace_self_in_block(&mut temp_block, concrete);
+            replace_self_in_block(&mut temp_block, type_subs, concrete);
             *body = temp_block.stmts;
         }
         AstStmt::ParFor { body, .. } => {
-            replace_self_in_block(body, concrete);
+            replace_self_in_block(body, type_subs, concrete);
         }
         AstStmt::ForEach { iter, body, .. } => {
             replace_self_in_expr(iter, type_subs, concrete);
-            replace_self_in_block(body, concrete);
+            replace_self_in_block(body, type_subs, concrete);
         }
         AstStmt::MaskStmt { body, .. } => {
-            replace_self_in_block(body, concrete);
+            replace_self_in_block(body, type_subs, concrete);
         }
         AstStmt::HandleStmt {
             expr,
@@ -1760,10 +2408,10 @@ fn replace_self_in_stmt(stmt: &mut AstStmt, type_subs: &HashMap<String, AstType>
         AstStmt::Select { arms, default, .. } => {
             for arm in arms.iter_mut() {
                 replace_self_in_expr(&mut arm.channel, type_subs, concrete);
-                replace_self_in_block(&mut arm.body, concrete);
+                replace_self_in_block(&mut arm.body, type_subs, concrete);
             }
             if let Some(ref mut d) = default {
-                replace_self_in_block(d, concrete);
+                replace_self_in_block(d, type_subs, concrete);
             }
         }
         AstStmt::Yield { expr, .. } => {
@@ -1813,12 +2461,12 @@ fn replace_self_in_expr(expr: &mut AstExpr, type_subs: &HashMap<String, AstType>
             ..
         } => {
             replace_self_in_expr(cond, type_subs, concrete);
-            replace_self_in_block(then_block, concrete);
+            replace_self_in_block(then_block, type_subs, concrete);
             if let Some(ref mut eb) = else_block {
-                replace_self_in_block(eb, concrete);
+                replace_self_in_block(eb, type_subs, concrete);
             }
         }
-        AstExpr::Block(b) => replace_self_in_block(b, concrete),
+        AstExpr::Block(b) => replace_self_in_block(b, type_subs, concrete),
         AstExpr::Index { base, indices, .. } => {
             replace_self_in_expr(base, type_subs, concrete);
             for i in indices.iter_mut() {
@@ -1830,11 +2478,14 @@ fn replace_self_in_expr(expr: &mut AstExpr, type_subs: &HashMap<String, AstType>
             *ty = substitute_ast_type(ty, type_subs, &HashMap::new());
         }
         AstExpr::FieldAccess { base, .. } => replace_self_in_expr(base, type_subs, concrete),
+        // `Self.Red`, `Self.make()`.
+        AstExpr::Ident(id) if id.name == "Self" => concrete.clone_into(&mut id.name),
         AstExpr::When {
             scrutinee, arms, ..
         } => {
             replace_self_in_expr(scrutinee, type_subs, concrete);
             for arm in arms.iter_mut() {
+                replace_self_in_pattern(&mut arm.pattern, concrete);
                 if let Some(ref mut g) = arm.guard {
                     replace_self_in_expr(g, type_subs, concrete);
                 }
@@ -1872,7 +2523,7 @@ fn replace_self_in_expr(expr: &mut AstExpr, type_subs: &HashMap<String, AstType>
                 replace_self_in_expr(a, type_subs, concrete);
             }
         }
-        AstExpr::Mask { body, .. } => replace_self_in_block(body, concrete),
+        AstExpr::Mask { body, .. } => replace_self_in_block(body, type_subs, concrete),
         AstExpr::Handle {
             expr: e,
             arms: _,
@@ -1915,6 +2566,35 @@ fn replace_self_in_expr(expr: &mut AstExpr, type_subs: &HashMap<String, AstType>
         | AstExpr::FloatLit { .. }
         | AstExpr::BoolLit { .. }
         | AstExpr::StringLit { .. } => {}
+    }
+}
+
+fn replace_self_in_pattern(pattern: &mut AstWhenPattern, concrete: &str) {
+    match pattern {
+        AstWhenPattern::EnumVariant { enum_name, .. } if enum_name == "Self" => {
+            concrete.clone_into(enum_name);
+        }
+        AstWhenPattern::Struct {
+            struct_name,
+            fields,
+            ..
+        } => {
+            if struct_name == "Self" {
+                concrete.clone_into(struct_name);
+            }
+            for (_, part) in fields {
+                replace_self_in_pattern(part, concrete);
+            }
+        }
+        AstWhenPattern::Binding { pattern, .. } => replace_self_in_pattern(pattern, concrete),
+        AstWhenPattern::Tuple(parts)
+        | AstWhenPattern::Or(parts)
+        | AstWhenPattern::Slice { prefix: parts, .. } => {
+            for part in parts {
+                replace_self_in_pattern(part, concrete);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1966,7 +2646,7 @@ pub(crate) fn inject_default_impl_methods(ast: &mut AstModule) {
             let return_ty =
                 substitute_ast_type(&trait_method.return_ty, &type_subs, &HashMap::new());
             let mut method_body = body.clone();
-            replace_self_in_block(&mut method_body, &concrete_ty_name);
+            replace_self_in_block(&mut method_body, &type_subs, &concrete_ty_name);
             impl_def.methods.push(AstFunction {
                 name: trait_method.name.clone(),
                 is_pub: false,
@@ -2090,15 +2770,12 @@ fn substitute_macro_args(body: &AstExpr, params: &[String], args: &[AstExpr]) ->
             arms: arms
                 .iter()
                 .map(|arm| crate::parser::ast::AstWhenArm {
-                    pattern: arm.pattern.clone(),
                     guard: arm
                         .guard
                         .as_ref()
                         .map(|g| Box::new(substitute_macro_args(g, params, args))),
                     body: Box::new(substitute_macro_args(&arm.body, params, args)),
-                    span: arm.span,
-                    enum_name: arm.enum_name.clone(),
-                    variant_name: arm.variant_name.clone(),
+                    ..arm.clone()
                 })
                 .collect(),
             span: *span,
@@ -2152,6 +2829,7 @@ fn substitute_macro_args(body: &AstExpr, params: &[String], args: &[AstExpr]) ->
             base,
             method,
             args: mc_args,
+            names,
             span,
         } => AstExpr::MethodCall {
             base: Box::new(substitute_macro_args(base, params, args)),
@@ -2160,6 +2838,7 @@ fn substitute_macro_args(body: &AstExpr, params: &[String], args: &[AstExpr]) ->
                 .iter()
                 .map(|a| substitute_macro_args(a, params, args))
                 .collect(),
+            names: names.clone(),
             span: *span,
         },
         AstExpr::Mask {
@@ -2453,24 +3132,27 @@ fn substitute_macro_stmt(
 /// Walk an expression tree and expand all `MacroCall` nodes using macro definitions.
 /// Keeps iterating until no more MacroCall nodes remain (handles nested macros).
 pub(crate) fn expand_macros(ast: &mut AstModule) {
-    // Build macro lookup table
-    let macros: std::collections::HashMap<String, &AstMacroDef> = ast
+    /// The macros, and the constants a pattern written here may name.
+    struct Sources<'a> {
+        macros: &'a HashMap<String, &'a AstMacroDef>,
+        consts: &'a HashSet<String>,
+    }
+
+    let constants = PatternConstants::of(ast);
+    let by_name: HashMap<String, &AstMacroDef> = ast
         .macros
         .iter()
         .map(|m| (m.name.name.clone(), m))
         .collect();
+    let written_in = |item: &str| Sources {
+        macros: &by_name,
+        consts: constants.seen_from(item),
+    };
 
-    if macros.is_empty() {
-        return;
-    }
-
-    fn expand_in_expr(
-        expr: &mut AstExpr,
-        macros: &std::collections::HashMap<String, &AstMacroDef>,
-    ) {
+    fn expand_in_expr(expr: &mut AstExpr, macros: &Sources) {
         match expr {
             AstExpr::MacroCall { name, args, .. } => {
-                if let Some(macro_def) = macros.get(&name.name) {
+                if let Some(macro_def) = macros.macros.get(&name.name) {
                     if macro_def.params.len() != args.len() {
                         return; // Skip malformed macro calls
                     }
@@ -2487,10 +3169,7 @@ pub(crate) fn expand_macros(ast: &mut AstModule) {
         }
     }
 
-    fn expand_in_expr_recurse(
-        expr: &mut AstExpr,
-        macros: &std::collections::HashMap<String, &AstMacroDef>,
-    ) {
+    fn expand_in_expr_recurse(expr: &mut AstExpr, macros: &Sources) {
         match expr {
             AstExpr::Ident(_)
             | AstExpr::IntLit { .. }
@@ -2569,6 +3248,7 @@ pub(crate) fn expand_macros(ast: &mut AstModule) {
                 scrutinee, arms, ..
             } => {
                 expand_in_expr(scrutinee, macros);
+                compare_constants(arms, macros.consts);
                 for arm in arms.iter_mut() {
                     if let Some(g) = &mut arm.guard {
                         expand_in_expr(g, macros);
@@ -2639,10 +3319,7 @@ pub(crate) fn expand_macros(ast: &mut AstModule) {
         }
     }
 
-    fn expand_in_stmt(
-        stmt: &mut crate::parser::ast::AstStmt,
-        macros: &std::collections::HashMap<String, &AstMacroDef>,
-    ) {
+    fn expand_in_stmt(stmt: &mut crate::parser::ast::AstStmt, macros: &Sources) {
         match stmt {
             crate::parser::ast::AstStmt::Let { init, .. } => expand_in_expr(init, macros),
             crate::parser::ast::AstStmt::Expr(expr) => expand_in_expr(expr, macros),
@@ -2734,6 +3411,12 @@ pub(crate) fn expand_macros(ast: &mut AstModule) {
             crate::parser::ast::AstStmt::Select { arms, default, .. } => {
                 for arm in arms.iter_mut() {
                     expand_in_expr(&mut arm.channel, macros);
+                    for s in arm.body.stmts.iter_mut() {
+                        expand_in_stmt(s, macros);
+                    }
+                    if let Some(t) = &mut arm.body.tail {
+                        expand_in_expr(t, macros);
+                    }
                 }
                 if let Some(d) = default {
                     for s in d.stmts.iter_mut() {
@@ -2750,47 +3433,257 @@ pub(crate) fn expand_macros(ast: &mut AstModule) {
 
     // Expand in all function bodies
     for func in &mut ast.functions {
+        let macros = &written_in(&func.name.name);
         for s in func.body.stmts.iter_mut() {
-            expand_in_stmt(s, &macros);
+            expand_in_stmt(s, macros);
         }
         if let Some(t) = &mut func.body.tail {
-            expand_in_expr(t, &macros);
+            expand_in_expr(t, macros);
         }
     }
     // Expand in all const initializers
     for c in &mut ast.consts {
-        expand_in_expr(&mut c.value, &macros);
+        expand_in_expr(&mut c.value, &written_in(&c.name.name));
     }
     // Expand in all trait method bodies (default implementations)
     for trait_def in &mut ast.traits {
+        let macros = &written_in(&trait_def.name.name);
         for method in &mut trait_def.methods {
             if let Some(body) = &mut method.body {
                 for s in body.stmts.iter_mut() {
-                    expand_in_stmt(s, &macros);
+                    expand_in_stmt(s, macros);
                 }
                 if let Some(t) = &mut body.tail {
-                    expand_in_expr(t, &macros);
+                    expand_in_expr(t, macros);
                 }
             }
         }
     }
     // Expand in all impl method bodies
     for impl_def in &mut ast.impls {
+        let macros = &written_in(&impl_def.type_name);
         for method in &mut impl_def.methods {
             for s in method.body.stmts.iter_mut() {
-                expand_in_stmt(s, &macros);
+                expand_in_stmt(s, macros);
             }
             if let Some(t) = &mut method.body.tail {
-                expand_in_expr(t, &macros);
+                expand_in_expr(t, macros);
             }
         }
     }
+}
+
+/// The file an item was declared in, by the prefix of its full name; `""`
+/// for the program's own file.
+fn file_of(full: &str) -> &str {
+    // The item's own name may begin with `_`: `plib___helper`.
+    full.rsplit_once("__")
+        .map_or("", |(file, _)| file.trim_end_matches('_'))
+}
+
+/// The two parts of an item's full name. An item of the program's own file
+/// has no file in its name: `("", "MyT")`.
+pub(crate) fn file_and_item(full: &str) -> (&str, &str) {
+    let file = file_of(full);
+    match full.get(file.len() + 2..) {
+        Some(item) if !file.is_empty() => (file, item),
+        _ => (file, full),
+    }
+}
+
+/// The names a pattern may write a constant by, for each file: its full name,
+/// and its own name where the file brings it. A variant of a choice of the
+/// same file comes before a constant of another.
+struct PatternConstants {
+    by_file: HashMap<String, HashSet<String>>,
+}
+
+impl PatternConstants {
+    fn of(ast: &AstModule) -> Self {
+        let items = ast
+            .functions
+            .iter()
+            .map(|f| f.name.name.as_str())
+            .chain(ast.consts.iter().map(|c| c.name.name.as_str()))
+            .chain(ast.traits.iter().map(|t| t.name.name.as_str()))
+            .chain(ast.impls.iter().map(|i| i.type_name.as_str()));
+        let files: HashSet<&str> = items.map(file_of).chain([""]).collect();
+        let seen = |file: &str| {
+            let brings = ast.module_brings.get(file);
+            let variants: HashSet<&str> = ast
+                .enums
+                .iter()
+                .filter(|e| file_of(&e.name.name) == file)
+                .flat_map(|e| e.variants.iter().map(|v| v.name.name.as_str()))
+                .collect();
+            let mut names = HashSet::new();
+            for c in &ast.consts {
+                let full = c.name.name.as_str();
+                let Some((_, own)) = full.rsplit_once("__") else {
+                    // The program's own file is never brought.
+                    if brings.is_none() {
+                        names.insert(full.to_string());
+                    }
+                    continue;
+                };
+                names.insert(full.to_string());
+                // A brought file's patterns name them in full by now.
+                if brings.is_none() && c.is_pub && !variants.contains(own) {
+                    names.insert(own.to_string());
+                }
+            }
+            names
+        };
+        Self {
+            by_file: files.iter().map(|f| (f.to_string(), seen(f))).collect(),
+        }
+    }
+
+    /// Those a pattern in the item named `item` may use.
+    fn seen_from(&self, item: &str) -> &HashSet<String> {
+        self.by_file
+            .get(file_of(item))
+            .unwrap_or_else(|| &self.by_file[""])
+    }
+}
+
+/// A constant in a pattern is compared with: `LIMIT => a` is
+/// `n @ _ if n == LIMIT => a`.
+fn compare_constants(arms: &mut Vec<AstWhenArm>, consts: &HashSet<String>) {
+    let constant = |p: &AstWhenPattern| match p {
+        AstWhenPattern::EnumVariant {
+            enum_name,
+            variant_name,
+            bindings,
+        } if bindings.is_empty() && crate::parser::names_a_value(variant_name) => {
+            let full = match enum_name.as_str() {
+                "" => variant_name.clone(),
+                module => format!("{module}__{variant_name}"),
+            };
+            consts.contains(&full)
+        }
+        _ => false,
+    };
+    fn mentions(p: &AstWhenPattern, constant: &dyn Fn(&AstWhenPattern) -> bool) -> bool {
+        constant(p)
+            || match p {
+                AstWhenPattern::Tuple(ps) | AstWhenPattern::Or(ps) => {
+                    ps.iter().any(|p| mentions(p, constant))
+                }
+                AstWhenPattern::Slice { prefix, .. } => {
+                    prefix.iter().any(|p| mentions(p, constant))
+                }
+                AstWhenPattern::Struct { fields, .. } => {
+                    fields.iter().any(|(_, p)| mentions(p, constant))
+                }
+                AstWhenPattern::Binding { pattern, .. } => mentions(pattern, constant),
+                _ => false,
+            }
+    }
+    /// Names each constant in `p`, and what the names must equal.
+    fn take(
+        p: &mut AstWhenPattern,
+        at: Span,
+        constant: &dyn Fn(&AstWhenPattern) -> bool,
+        tests: &mut Vec<AstExpr>,
+    ) {
+        if !constant(p) {
+            for part in pattern_parts_mut(p) {
+                take(part, at, constant, tests);
+            }
+            return;
+        }
+        let ident = |name: &str| {
+            AstExpr::Ident(Ident {
+                name: name.to_string(),
+                span: at,
+            })
+        };
+        let name = format!("__constant_{}", tests.len());
+        let named = AstWhenPattern::Binding {
+            name: name.clone(),
+            pattern: Box::new(AstWhenPattern::Wildcard),
+            span: at,
+        };
+        let AstWhenPattern::EnumVariant {
+            enum_name,
+            variant_name,
+            ..
+        } = std::mem::replace(p, named)
+        else {
+            return;
+        };
+        let value = match enum_name.as_str() {
+            "" => ident(&variant_name),
+            module => AstExpr::FieldAccess {
+                base: Box::new(ident(module)),
+                field: variant_name,
+                span: at,
+            },
+        };
+        tests.push(AstExpr::BinOp {
+            op: AstBinOp::CmpEq,
+            lhs: Box::new(ident(&name)),
+            rhs: Box::new(value),
+            span: at,
+        });
+    }
+
+    let mentioned = |p: &AstWhenPattern| mentions(p, &constant);
+    if !arms
+        .iter()
+        .any(|a| mentioned(&a.pattern) || a.nested.iter().any(|(_, p)| mentioned(p)))
+    {
+        return;
+    }
+    let mut out = Vec::with_capacity(arms.len());
+    for mut arm in std::mem::take(arms) {
+        // What fits a constant is not known here.
+        if arm.nested.iter().any(|(_, p)| mentioned(p)) {
+            arm.nested.clear();
+        }
+        // Types are kept by span: what is written here has a place, not one.
+        let at = Span::at(arm.pattern_span.start.0);
+        for mut pattern in crate::parser::alternatives(&arm.pattern, &mentioned) {
+            let mut tests = Vec::new();
+            take(&mut pattern, at, &constant, &mut tests);
+            let mut arm = AstWhenArm {
+                pattern,
+                ..arm.clone()
+            };
+            if !tests.is_empty() {
+                arm.nested.clear();
+                tests.extend(arm.guard.take().map(|g| *g));
+                arm.guard = tests
+                    .into_iter()
+                    .reduce(|lhs, rhs| AstExpr::BinOp {
+                        op: AstBinOp::And,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                        span: at,
+                    })
+                    .map(Box::new);
+            }
+            out.push(arm);
+        }
+    }
+    *arms = out;
 }
 
 /// Flatten all inline `mod name { ... }` blocks into the parent module.
 /// Each item is prefixed with `modname__` (same convention as `bring`).
 /// Also resolves `bring` declarations that reference inline modules.
 pub(crate) fn flatten_inline_modules(ast: &mut AstModule) {
+    flatten_blocks(ast);
+    name_impl_targets(ast);
+    name_self(ast);
+}
+
+/// Makes the items of the `mod` blocks in `ast` its own, as `block__item`, and
+/// gives the names of the blocks, those in others too.
+fn flatten_blocks(ast: &mut AstModule) -> Vec<String> {
+    let blocks = blocks_in(&ast.modules, "");
+    ast.private_items.extend(private_in_blocks(ast));
     // First, resolve `bring` declarations that reference inline modules.
     resolve_inline_module_bring(ast);
 
@@ -2809,12 +3702,103 @@ pub(crate) fn flatten_inline_modules(ast: &mut AstModule) {
         ast.impls.extend(std::mem::take(&mut m.impls));
         ast.effects.extend(std::mem::take(&mut m.effects));
         ast.extern_fns.extend(std::mem::take(&mut m.extern_fns));
+        ast.macros.extend(std::mem::take(&mut m.macros));
     }
+    for block in &blocks {
+        ast.module_brings.entry(block.clone()).or_default();
+    }
+    name_inner_blocks(ast);
+    blocks
+}
+
+/// Writes `outer.inner` for a `mod` block in another, or in a brought file, by
+/// its full name.
+fn name_inner_blocks(ast: &mut AstModule) {
+    let inner_blocks: HashSet<String> = ast
+        .module_brings
+        .keys()
+        .filter(|name| name.contains("__"))
+        .cloned()
+        .collect();
+    if !inner_blocks.is_empty() {
+        let names = Names {
+            inner_blocks,
+            ..Names::default()
+        };
+        rewrite_uses(ast, &names);
+    }
+}
+
+/// `impl Box[T] { .. }` is for every `Box<T>`, and `impl Box[i64]` for one of
+/// them: a name in the brackets that is no type is a parameter.
+fn name_impl_targets(ast: &mut AstModule) {
+    let types: HashSet<&str> = (ast.structs.iter().map(|s| s.name.name.as_str()))
+        .chain(ast.enums.iter().map(|e| e.name.name.as_str()))
+        .chain(ast.type_aliases.iter().map(|a| a.name.as_str()))
+        .collect();
+    let known = |name: &str| {
+        let brought = |full: &&str| file_and_item(full).1 == name;
+        let builtin = crate::lower::hints::BUILTIN_TYPES.contains(&name);
+        builtin || types.contains(name) || types.iter().any(brought)
+    };
+    for imp in &mut ast.impls {
+        if !imp.trait_name.is_empty() || imp.trait_args.is_empty() {
+            continue;
+        }
+        let args = std::mem::take(&mut imp.trait_args);
+        for arg in &args {
+            if let AstType::Named(name, _) = arg {
+                if !known(name) {
+                    let variance = crate::parser::ast::Variance::Invariant;
+                    let param = AstGenericParam::Type(name.clone(), Vec::new(), variance);
+                    imp.generic_params.push(param);
+                }
+            }
+        }
+        imp.target_ty = Some(AstType::Generic {
+            name: imp.type_name.clone(),
+            args,
+            span: imp.span,
+        });
+    }
+}
+
+/// `Self` in the methods of an impl is the type the impl is for. Of the
+/// receiver's type it always was: `-> Self` and `Self { .. }` were refused.
+fn name_self(ast: &mut AstModule) {
+    for imp in &mut ast.impls {
+        let target = imp
+            .target_ty
+            .clone()
+            .unwrap_or_else(|| AstType::Named(imp.type_name.clone(), imp.span));
+        let itself = HashMap::from([("Self".to_owned(), target)]);
+        for method in &mut imp.methods {
+            let params = method.params.iter_mut().filter(|p| p.name.name != "self");
+            for ty in params.map(|p| &mut p.ty).chain([&mut method.return_ty]) {
+                *ty = substitute_ast_type(ty, &itself, &HashMap::new());
+            }
+            replace_self_in_block(&mut method.body, &itself, &imp.type_name);
+        }
+    }
+}
+
+/// The names of `blocks` and of the blocks in them, after `within`.
+fn blocks_in(blocks: &[AstModuleDef], within: &str) -> Vec<String> {
+    blocks
+        .iter()
+        .flat_map(|m| {
+            let name = format!("{within}{}", m.name.name);
+            let mut names = blocks_in(&m.modules, &format!("{name}__"));
+            names.push(name);
+            names
+        })
+        .collect()
 }
 
 fn flatten_inline_modules_for(m: &mut AstModuleDef) {
     // Recurse into nested modules first.
     let mut sub_modules = std::mem::take(&mut m.modules);
+    let blocks = blocks_in(&sub_modules, "");
     for sub in &mut sub_modules {
         flatten_inline_modules_for(sub);
         // Merge sub-module items into this module.
@@ -2833,7 +3817,11 @@ fn flatten_inline_modules_for(m: &mut AstModuleDef) {
 
     // Build a module-level AstModule from this module's items for mangling.
     let mut mod_ast = AstModule {
+        source_lines: None,
+        is_trial: false,
         private_items: std::collections::HashSet::new(),
+        private_uses: Vec::new(),
+        module_brings: std::collections::HashMap::new(),
         enums: std::mem::take(&mut m.enums),
         structs: std::mem::take(&mut m.structs),
         functions: std::mem::take(&mut m.functions),
@@ -2850,7 +3838,7 @@ fn flatten_inline_modules_for(m: &mut AstModuleDef) {
         state_vars: vec![],
     };
 
-    mangle_module_symbols(&mut mod_ast, &m.name.name);
+    mangle_module_symbols(&mut mod_ast, &m.name.name, &blocks);
 
     // Move mangled items back.
     m.enums = mod_ast.enums;
@@ -2863,6 +3851,7 @@ fn flatten_inline_modules_for(m: &mut AstModuleDef) {
     m.impls = mod_ast.impls;
     m.effects = mod_ast.effects;
     m.extern_fns = mod_ast.extern_fns;
+    m.macros = mod_ast.macros;
     m.modules = sub_modules;
 }
 
@@ -2879,39 +3868,20 @@ fn resolve_inline_module_bring(ast: &mut AstModule) {
         };
         // Check if this bring references an inline module.
         if let Some(pos) = ast.modules.iter().position(|m| m.name.name == mod_name) {
-            let mut mod_def = ast.modules.remove(pos);
-            // Flatten nested modules inside this one.
-            flatten_inline_modules_for(&mut mod_def);
-            // Mangle symbols with module name.
-            let mut mod_ast = AstModule {
-                private_items: std::collections::HashSet::new(),
-                enums: std::mem::take(&mut mod_def.enums),
-                structs: std::mem::take(&mut mod_def.structs),
-                functions: std::mem::take(&mut mod_def.functions),
-                models: std::mem::take(&mut mod_def.models),
-                consts: std::mem::take(&mut mod_def.consts),
-                type_aliases: std::mem::take(&mut mod_def.type_aliases),
-                traits: std::mem::take(&mut mod_def.traits),
-                impls: std::mem::take(&mut mod_def.impls),
-                effects: std::mem::take(&mut mod_def.effects),
-                brings: vec![],
-                extern_fns: std::mem::take(&mut mod_def.extern_fns),
-                modules: vec![],
-                macros: std::mem::take(&mut mod_def.macros),
-                state_vars: vec![],
-            };
-            mangle_module_symbols(&mut mod_ast, &mod_name);
-            // Merge into parent.
-            ast.functions.extend(mod_ast.functions);
-            ast.structs.extend(mod_ast.structs);
-            ast.enums.extend(mod_ast.enums);
-            ast.consts.extend(mod_ast.consts);
-            ast.type_aliases.extend(mod_ast.type_aliases);
-            ast.traits.extend(mod_ast.traits);
-            ast.impls.extend(mod_ast.impls);
-            ast.models.extend(mod_ast.models);
-            ast.extern_fns.extend(mod_ast.extern_fns);
-            ast.macros.extend(mod_ast.macros);
+            let mut found = ast.modules.remove(pos);
+            // Names its items `math__item`, as for a brought file.
+            flatten_inline_modules_for(&mut found);
+            ast.functions.extend(found.functions);
+            ast.structs.extend(found.structs);
+            ast.enums.extend(found.enums);
+            ast.consts.extend(found.consts);
+            ast.type_aliases.extend(found.type_aliases);
+            ast.traits.extend(found.traits);
+            ast.impls.extend(found.impls);
+            ast.models.extend(found.models);
+            ast.effects.extend(found.effects);
+            ast.extern_fns.extend(found.extern_fns);
+            ast.macros.extend(found.macros);
         } else {
             // Not an inline module — put the bring back (handled elsewhere).
             ast.brings.push(bring);

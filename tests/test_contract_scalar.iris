@@ -1,0 +1,41 @@
+bring std.math
+bring std.time
+bring std.tls
+bring std.fmt
+
+def main() -> i64 {
+    assert(cosh(0.0) == 1.0 && sinh(0.0) == 0.0)
+    assert(is_close(hypot_3d(2.0, 3.0, 6.0), 7.0, 0.00001))
+    assert(sign_f64(-9.0) == -1.0 && sign_f64(0.0) == 0.0)
+    assert(pow_i64(2, 10) == 1024)
+    assert(normalize_angle(0.5) == 0.5)
+    assert(smoothstep(0.0, 1.0, 0.5) == 0.5)
+    val values: list<f64> = list()
+    push(values, 3.0)
+    push(values, 3.0)
+    assert(std_dev(values) == 0.0)
+    assert(duration_to_ms(duration_add(duration_from_secs(1), duration_from_secs(2))) == 3000)
+    assert(format_clock(3723000) == "01:02:03")
+    assert(format_date(0) == "1970-01-01")
+    assert(month_name(12) == "December")
+    assert(tls_is_grease(2570) && !tls_is_grease(2571))
+    assert(fmt_float_prec("1.234", 2) == "1.23")
+    assert(fmt_find_type("04d", 0) == 2)
+    assert(fmt_apply_spec("04", "d", "9") == "0009")
+    assert(sprintf_from("%s", split("a,b", ","), 1) == "b")
+    assert(is_close(cosh(1.0), 1.543080635, 0.000001))
+    assert(is_close(sinh(-1.0), -1.175201194, 0.000001))
+    assert(!is_close(0.0, 0.1, 0.01) && sign_f64(2.0) == 1.0)
+    assert(pow_i64(-3, 3) == -27 && pow_i64(0, 0) == 1)
+    assert(is_close(normalize_angle(-6.0), 0.283185307, 0.000001))
+    assert(is_close(normalize_angle(7.0), 0.716814693, 0.000001))
+    assert(smoothstep(0.0, 2.0, -1.0) == 0.0 && smoothstep(0.0, 2.0, 4.0) == 1.0)
+    assert(smoothstep(0.0, 2.0, 0.5) == 0.15625)
+    push(values, 0.0)
+    assert(is_close(std_dev(values), 1.732050808, 0.000001))
+    assert(format_date(951782400000) == "2000-02-29")
+    assert(format_clock(0) == "00:00:00" && month_name(1) == "January")
+    assert(fmt_float_prec("2", 3) == "2.000")
+    assert(tls_is_grease(64250) && !tls_is_grease(2586))
+    return 0
+}

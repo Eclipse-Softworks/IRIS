@@ -1,0 +1,204 @@
+What a `val` says its type is, compared with what it is given; and types of brought files in every place one can be written.
+
+=== a built-in's result and the annotation
+--- main.iris
+def main() -> i64 {
+    val a: bool = zeros(3)
+    return 0
+}
+--- refused
+E0202 at 2:19: mismatched types: expected `bool`, found `list<f64>`
+
+=== a list where a string is said
+--- main.iris
+def main() -> i64 {
+    val a: str = args()
+    println(a)
+    return 0
+}
+--- refused
+E0202 at 2:18: mismatched types: expected `str`, found `list<str>`
+
+=== a number where another kind is said
+--- main.iris
+def main() -> i64 {
+    val c: f64 = shl(1, 3)
+    println(c * 2.5)
+    return 0
+}
+--- refused
+E0202 at 2:18: expected `f64`, found an integer
+
+=== an assignment of a built-in's result
+--- main.iris
+def main() -> i64 {
+    var r = "x"
+    r = band(6, 3)
+    println(r)
+    return 0
+}
+--- refused
+E0202 at 3:9: cannot assign `integer` to a variable of type `str`
+
+=== what fits is accepted
+--- main.iris
+def main() -> i64 {
+    val a: list<f64> = zeros(3)
+    val b: list<str> = args()
+    val c: i64 = shl(1, 3)
+    val d: option<i64> = none()
+    val e: list<f64> = list()
+    val f: i64 = if c > 3 { c } else { panic("small") }
+    var g: |i64| -> i64 = |x: i64| x + c
+    g = |x: i64| x * 2
+    println(len(a) + c + f + g(4) + len(e))
+    println(is_none(d))
+    return 0
+}
+--- prints
+27
+true
+
+=== another instance of a brought generic record
+--- lib.iris
+pub record Pair[T] { a: T, b: T }
+pub def pair_of[T](a: T, b: T) -> Pair<T> { Pair { a: a, b: b } }
+--- main.iris
+bring "lib.iris"
+def main() -> i64 {
+    val p: Pair<str> = pair_of(1, 2)
+    return 0
+}
+--- refused
+E0202 at 3:24: mismatched types: expected `Pair<str>`, found `Pair<i64>`
+
+=== a function of the program returns a brought generic record
+--- lib.iris
+pub record Pair[T] { a: T, b: T }
+pub def pair_of[T](a: T, b: T) -> Pair<T> { Pair { a: a, b: b } }
+--- main.iris
+bring "lib.iris"
+def make(n: i64) -> Pair<i64> { Pair { a: n, b: n + 1 } }
+def main() -> i64 {
+    var p: Pair<i64> = make(3)
+    p = pair_of(7, 8)
+    p.b = 9
+    val l: list<Pair<i64>> = list()
+    push(l, p)
+    push(l, make(1))
+    val m: map<str, Pair<i64>> = map()
+    map_set(m, "k", make(6))
+    println(l[0].b + l[1].b + unwrap(map_get(m, "k")).a)
+    return 0
+}
+--- prints
+17
+
+=== a record holds brought generic records
+--- lib.iris
+pub record Pair[T] { a: T, b: T }
+pub record Two[A, B] { x: A, y: B }
+pub def two(a: i64, s: str) -> Two<i64, str> { Two { x: a, y: s } }
+--- main.iris
+bring "lib.iris"
+record Hold { p: Pair<i64>, t: Two<i64, str> }
+def swap(p: Pair<i64>) -> Pair<i64> { Pair { a: p.b, b: p.a } }
+def main() -> i64 {
+    val h = Hold { p: Pair { a: 1, b: 2 }, t: two(1, "z") }
+    println(h.t.y)
+    val s: Pair<i64> = swap(h.p)
+    println(s.a)
+    return 0
+}
+--- prints
+z
+2
+
+=== a choice holds generic records
+--- main.iris
+record Pair[T] { a: T, b: T }
+choice Shape { Dot, Many(list<Pair<i64>>), One(Pair<str>) }
+def first(s: Shape) -> str {
+    when s {
+        Shape.Many(xs) => to_str(xs[0].b),
+        Shape.One(Pair { a, b }) => a + b,
+        Shape.Dot => "dot",
+    }
+}
+def main() -> i64 {
+    println(first(Shape.Many([Pair { a: 1, b: 2 }])))
+    println(first(Shape.One(Pair { a: "k", b: "l" })))
+    println(first(Shape.Dot))
+    return 0
+}
+--- prints
+2
+kl
+dot
+
+=== a choice of a brought file holds its generic records
+--- lib.iris
+pub record Pair[T] { a: T, b: T }
+pub choice Shape { Dot, Many(list<Pair<i64>>), One(Pair<str>) }
+pub def many() -> Shape { Shape.Many([Pair { a: 1, b: 2 }]) }
+--- main.iris
+bring "lib.iris"
+def main() -> i64 {
+    when many() { Shape.Many(xs) => println(xs[0].b), Shape.One(p) => println(p.a), Shape.Dot => println("dot"), }
+    println(to_str(Shape.One(Pair { a: "k", b: "l" })))
+    return 0
+}
+--- prints
+2
+Shape.One(Pair { a: "k", b: "l" })
+
+=== a brought record prints its own name
+--- lib.iris
+pub record Pair[T] { a: T, b: T }
+pub record Conf { p: Pair<i64> = Pair { a: 1, b: 1 }, n: i64 = 7 }
+--- main.iris
+bring "lib.iris"
+def main() -> i64 {
+    val b = Pair { a: 1, b: 2 }
+    println(to_str(some(b)))
+    println(to_str(Conf { }))
+    return 0
+}
+--- prints
+some(Pair { a: 1, b: 2 })
+Conf { p: Pair { a: 1, b: 1 }, n: 7 }
+
+=== an error names a brought record by its own name
+--- lib.iris
+pub record Pair[T] { a: T, b: T }
+pub record Conf { n: i64 = 7 }
+--- main.iris
+bring "lib.iris"
+def main() -> i64 {
+    val c = Conf { m: 2 }
+    return 0
+}
+--- refused
+E0113 at 3:20: `Conf` has no field `m`
+
+=== and so for an instance
+--- lib.iris
+pub record Pair[T] { a: T, b: T }
+--- main.iris
+bring "lib.iris"
+def main() -> i64 {
+    var p: Pair<i64> = Pair { a: 1, b: 2 }
+    p.z = 3
+    return 0
+}
+--- refused
+E0113 at 4:7: `Pair` has no field `z`
+
+=== a record named like the end of a type parameter
+--- main.iris
+record MyT { n: i64 }
+record Bx[T] { v: T }
+impl Bx[T] { def get(self) -> T { self.v } }
+def main() -> i64 { println(Bx { v: "s" }.get()); return 0 }
+--- prints
+s

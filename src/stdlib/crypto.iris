@@ -4,7 +4,6 @@
 
 bring std.buffer
 
-
 /// Generate a UUID v4 string (random).
 pub def generate_uuid() -> str effect alloc, random, time {
     uuid()
@@ -17,72 +16,73 @@ pub def new_uuid() -> str effect alloc, random, time {
 
 /// Compute SHA-256 hash of a string.
 /// Returns a 64-character hexadecimal string.
-pub def hash_sha256(data: str) -> str effect alloc {
+pub def hash_sha256(data: &str) -> str effect alloc {
     sha256(data)
 }
 
 /// Encode a string to hexadecimal.
-pub def to_hex(data: str) -> str effect alloc {
+pub def to_hex(data: &str) -> str effect alloc {
     hex_encode(data)
 }
 
 /// Decode a hexadecimal string back to the original bytes.
-pub def from_hex(data: str) -> str effect alloc {
+pub def from_hex(data: &str) -> str effect alloc {
     hex_decode(data)
 }
 
 /// Compute a simple hash of a string (returns i64).
 /// Suitable for hash table keys or quick checksums.
-pub def hash_code(data: str) -> i64 {
+pub def hash_code(data: &str) -> i64 {
     hash(data)
 }
 
 /// Encode a string to base64.
-pub def to_base64(data: str) -> str effect alloc {
+pub def to_base64(data: &str) -> str effect alloc {
     base64_encode(data)
 }
 
 /// Decode a base64 string back to the original bytes.
-pub def from_base64(data: str) -> str effect alloc {
+pub def from_base64(data: &str) -> str effect alloc {
     base64_decode(data)
 }
 
-/// Compute a simple HMAC-like signature: `sha256(key + ":" + data)`.
-/// For a real HMAC use an external C library via FFI; this is a lightweight
-/// substitute for request signing in trusted internal services.
-pub def hmac_simple(key: str, data: str) -> str effect alloc {
+/// `sha256(key + ":" + data)`: not an HMAC, and kept for signatures made with
+/// it earlier. Sign with `hmac_sha256_hex`.
+pub def hmac_simple(key: &str, data: &str) -> str effect alloc {
     sha256(concat(concat(key, ":"), data))
 }
 
-/// Verify a simple signature produced by `hmac_simple`.
-pub def hmac_verify(key: str, data: str, signature: str) -> bool effect alloc {
-    hmac_simple(key, data) == signature
+/// Verify a signature produced by `hmac_simple`, in a time that does not tell
+/// where the two differ.
+pub def hmac_verify(key: &str, data: &str, signature: &str) -> bool effect alloc {
+    val expected = hmac_simple(key, data)
+    timing_safe_equal(expected, signature)
 }
 
 /// Build a Bearer-token Authorization header value.
-pub def bearer_token(token: str) -> str effect alloc {
+pub def bearer_token(token: &str) -> str effect alloc {
     concat("Bearer ", token)
 }
 
 /// Build a Basic-auth header value (base64(user:pass)).
-pub def basic_auth(user: str, pass: str) -> str effect alloc {
+pub def basic_auth(user: &str, pass: &str) -> str effect alloc {
     concat("Basic ", to_base64(concat(concat(user, ":"), pass)))
 }
 
 /// Constant-time byte list comparison to prevent side-channel timing attacks.
-pub def bytes_timing_safe_equal(a: list<i64>, b: list<i64>) -> bool effect alloc {
+pub def bytes_timing_safe_equal(a: &list<i64>, b: &list<i64>) -> bool effect alloc {
     if list_len(a) != list_len(b) {
         return false
     }
     var diff: i64 = 0;
-    for i in 0 .. list_len(a) {
+    for i in 0..list_len(a) {
         diff = bor(diff, bxor(list_get(a, i), list_get(b, i)));
     }
     diff == 0
 }
 
 /// Constant-time string comparison to prevent side-channel timing attacks.
-pub def timing_safe_equal(a: str, b: str) -> bool effect alloc {
+pub def timing_safe_equal(a: &str, b: &str) -> bool effect alloc {
     if len(a) != len(b) {
         return false
     }
@@ -94,19 +94,19 @@ pub def timing_safe_equal(a: str, b: str) -> bool effect alloc {
 /// RC4 Key Scheduling Algorithm (KSA) and Pseudo-Random Generation Algorithm (PRGA).
 /// Encrypts or decrypts a byte list using a symmetric key.
 /// Since RC4 is an involution under XOR, encrypting ciphertext with the same key restores plaintext.
-pub def rc4_crypt_bytes(key: list<i64>, data: list<i64>) -> list<i64> effect alloc {
+pub def rc4_crypt_bytes(key: &list<i64>, data: list<i64>) -> list<i64> effect alloc {
     val key_len = list_len(key);
     if key_len == 0 {
         return data
     }
     // S-box initialization 0..255
     val s: list<i64> = list();
-    for i in 0 .. 256 {
+    for i in 0..256 {
         list_push(s, i);
     }
     // Key-scheduling (KSA)
     var j: i64 = 0;
-    for i in 0 .. 256 {
+    for i in 0..256 {
         val k_byte = list_get(key, i % key_len);
         j = (j + list_get(s, i) + k_byte) % 256;
         val tmp = list_get(s, i);
@@ -118,7 +118,7 @@ pub def rc4_crypt_bytes(key: list<i64>, data: list<i64>) -> list<i64> effect all
     var pi: i64 = 0;
     var pj: i64 = 0;
     val data_len = list_len(data);
-    for k in 0 .. data_len {
+    for k in 0..data_len {
         pi = (pi + 1) % 256;
         pj = (pj + list_get(s, pi)) % 256;
         val tmp = list_get(s, pi);
@@ -133,7 +133,7 @@ pub def rc4_crypt_bytes(key: list<i64>, data: list<i64>) -> list<i64> effect all
 }
 
 /// Encrypt or decrypt a ByteBuffer using RC4 stream cipher.
-pub def rc4_crypt_buffer(key: ByteBuffer, data: ByteBuffer) -> ByteBuffer effect alloc {
+pub def rc4_crypt_buffer(key: &ByteBuffer, data: ByteBuffer) -> ByteBuffer effect alloc {
     val res_bytes = rc4_crypt_bytes(key.data, data.data);
     ByteBuffer {
         data: res_bytes,
@@ -142,7 +142,7 @@ pub def rc4_crypt_buffer(key: ByteBuffer, data: ByteBuffer) -> ByteBuffer effect
 }
 
 /// Encrypt or decrypt string using RC4 with a string key, returning a byte list.
-pub def rc4_crypt_str(key: str, data: str) -> list<i64> effect alloc {
+pub def rc4_crypt_str(key: &str, data: &str) -> list<i64> effect alloc {
     rc4_crypt_bytes(str_bytes(key), str_bytes(data))
 }
 
@@ -171,7 +171,7 @@ pub def chacha20_quarter_round(a: i64, b: i64, c: i64, d: i64) -> (i64, i64, i64
 }
 
 /// Encode arbitrary binary bytes (including embedded nulls) to Base64.
-pub def bytes_to_base64(bytes: list<i64>) -> str effect alloc {
+pub def bytes_to_base64(bytes: &list<i64>) -> str effect alloc {
     val b64_table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     val n = list_len(bytes);
     var out = "";
@@ -200,11 +200,11 @@ pub def bytes_to_base64(bytes: list<i64>) -> str effect alloc {
 }
 
 /// Compute SHA-1 digest of raw byte list, returning a 20-byte list.
-pub def sha1_bytes(data: list<i64>) -> list<i64> effect alloc {
+pub def sha1_bytes(data: &list<i64>) -> list<i64> effect alloc {
     val orig_len = list_len(data);
     val orig_bits = orig_len * 8;
     val padded: list<i64> = list();
-    for i in 0 .. orig_len {
+    for i in 0..orig_len {
         list_push(padded, list_get(data, i));
     }
     list_push(padded, 0x80);
@@ -231,10 +231,10 @@ pub def sha1_bytes(data: list<i64>) -> list<i64> effect alloc {
     val total_len = list_len(padded);
     val num_blocks = total_len / 64;
 
-    for blk in 0 .. num_blocks {
+    for blk in 0..num_blocks {
         val blk_offset = blk * 64;
         val w: list<i64> = list();
-        for t in 0 .. 16 {
+        for t in 0..16 {
             val b0 = list_get(padded, blk_offset + t * 4);
             val b1 = list_get(padded, blk_offset + t * 4 + 1);
             val b2 = list_get(padded, blk_offset + t * 4 + 2);
@@ -242,8 +242,11 @@ pub def sha1_bytes(data: list<i64>) -> list<i64> effect alloc {
             val word = bor(shl(b0, 24), bor(shl(b1, 16), bor(shl(b2, 8), b3)));
             list_push(w, band(word, mask32));
         }
-        for t in 16 .. 80 {
-            val x = bxor(bxor(bxor(list_get(w, t - 3), list_get(w, t - 8)), list_get(w, t - 14)), list_get(w, t - 16));
+        for t in 16..80 {
+            val x = bxor(
+                bxor(bxor(list_get(w, t - 3), list_get(w, t - 8)), list_get(w, t - 14)),
+                list_get(w, t - 16),
+            );
             list_push(w, rotl32(x, 1));
         }
 
@@ -253,7 +256,7 @@ pub def sha1_bytes(data: list<i64>) -> list<i64> effect alloc {
         var d = h3;
         var e = h4;
 
-        for t in 0 .. 80 {
+        for t in 0..80 {
             var f: i64 = 0;
             var k: i64 = 0;
             if t < 20 {
@@ -292,7 +295,7 @@ pub def sha1_bytes(data: list<i64>) -> list<i64> effect alloc {
     list_push(words, h2);
     list_push(words, h3);
     list_push(words, h4);
-    for i in 0 .. 5 {
+    for i in 0..5 {
         val word = list_get(words, i);
         list_push(out, band(shr(word, 24), 0xff));
         list_push(out, band(shr(word, 16), 0xff));
@@ -303,43 +306,91 @@ pub def sha1_bytes(data: list<i64>) -> list<i64> effect alloc {
 }
 
 /// Compute SHA-1 digest of ByteBuffer, returning 20-byte list.
-pub def sha1_buffer(buf: ByteBuffer) -> list<i64> effect alloc {
+pub def sha1_buffer(buf: &ByteBuffer) -> list<i64> effect alloc {
     sha1_bytes(buf.data)
 }
 
 /// Compute SHA-1 digest of a string, returning 40-character hex string.
-pub def sha1_str(data: str) -> str effect alloc {
+pub def sha1_str(data: &str) -> str effect alloc {
     val h = sha1_bytes(str_bytes(data));
     byte_buffer_to_hex(ByteBuffer { data: h, len: 20 })
 }
 
 /// MD5 (RFC 1321) of raw bytes: 16 bytes. MD5 is broken as a security hash;
 /// it is here for identifiers defined with it, such as JA3 TLS fingerprints.
-pub def md5_bytes(data: list<i64>) -> list<i64> effect alloc {
+pub def md5_bytes(data: &list<i64>) -> list<i64> effect alloc {
     val k = [
-        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee,
-        0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
-        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be,
-        0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
-        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
-        0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
-        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
-        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
-        0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05,
-        0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039,
-        0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
-        0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+        0xd76aa478,
+        0xe8c7b756,
+        0x242070db,
+        0xc1bdceee,
+        0xf57c0faf,
+        0x4787c62a,
+        0xa8304613,
+        0xfd469501,
+        0x698098d8,
+        0x8b44f7af,
+        0xffff5bb1,
+        0x895cd7be,
+        0x6b901122,
+        0xfd987193,
+        0xa679438e,
+        0x49b40821,
+        0xf61e2562,
+        0xc040b340,
+        0x265e5a51,
+        0xe9b6c7aa,
+        0xd62f105d,
+        0x02441453,
+        0xd8a1e681,
+        0xe7d3fbc8,
+        0x21e1cde6,
+        0xc33707d6,
+        0xf4d50d87,
+        0x455a14ed,
+        0xa9e3e905,
+        0xfcefa3f8,
+        0x676f02d9,
+        0x8d2a4c8a,
+        0xfffa3942,
+        0x8771f681,
+        0x6d9d6122,
+        0xfde5380c,
+        0xa4beea44,
+        0x4bdecfa9,
+        0xf6bb4b60,
+        0xbebfbc70,
+        0x289b7ec6,
+        0xeaa127fa,
+        0xd4ef3085,
+        0x04881d05,
+        0xd9d4d039,
+        0xe6db99e5,
+        0x1fa27cf8,
+        0xc4ac5665,
+        0xf4292244,
+        0x432aff97,
+        0xab9423a7,
+        0xfc93a039,
+        0x655b59c3,
+        0x8f0ccc92,
+        0xffeff47d,
+        0x85845dd1,
+        0x6fa87e4f,
+        0xfe2ce6e0,
+        0xa3014314,
+        0x4e0811a1,
+        0xf7537e82,
+        0xbd3af235,
+        0x2ad7d2bb,
+        0xeb86d391,
     ];
     val shifts = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
     val mask32 = 0xffff_ffff;
     val orig_len = list_len(data);
     val orig_bits = orig_len * 8;
     val padded: list<i64> = list();
-    for i in 0 .. orig_len {
+    for i in 0..orig_len {
         list_push(padded, list_get(data, i));
     }
     list_push(padded, 0x80);
@@ -347,7 +398,7 @@ pub def md5_bytes(data: list<i64>) -> list<i64> effect alloc {
         list_push(padded, 0);
     }
     // 64-bit length, little-endian
-    for i in 0 .. 8 {
+    for i in 0..8 {
         list_push(padded, band(shr(orig_bits, i * 8), 0xff));
     }
 
@@ -356,10 +407,10 @@ pub def md5_bytes(data: list<i64>) -> list<i64> effect alloc {
     var c0: i64 = 0x98badcfe;
     var d0: i64 = 0x10325476;
     val num_blocks = list_len(padded) / 64;
-    for blk in 0 .. num_blocks {
+    for blk in 0..num_blocks {
         val base = blk * 64;
         val m: list<i64> = list();
-        for t in 0 .. 16 {
+        for t in 0..16 {
             val o = base + t * 4;
             val lo = bor(list_get(padded, o), shl(list_get(padded, o + 1), 8));
             val hi = bor(shl(list_get(padded, o + 2), 16), shl(list_get(padded, o + 3), 24));
@@ -369,7 +420,7 @@ pub def md5_bytes(data: list<i64>) -> list<i64> effect alloc {
         var b = b0;
         var c = c0;
         var d = d0;
-        for i in 0 .. 64 {
+        for i in 0..64 {
             var f: i64 = 0;
             var g: i64 = 0;
             if i < 16 {
@@ -404,9 +455,9 @@ pub def md5_bytes(data: list<i64>) -> list<i64> effect alloc {
     list_push(words, b0);
     list_push(words, c0);
     list_push(words, d0);
-    for w in 0 .. 4 {
+    for w in 0..4 {
         val word = list_get(words, w);
-        for byte in 0 .. 4 {
+        for byte in 0..4 {
             list_push(out, band(shr(word, byte * 8), 0xff));
         }
     }
@@ -414,17 +465,17 @@ pub def md5_bytes(data: list<i64>) -> list<i64> effect alloc {
 }
 
 /// MD5 of a string's bytes, as 32 lowercase hex characters.
-pub def md5_str(data: str) -> str effect alloc {
+pub def md5_str(data: &str) -> str effect alloc {
     md5_hex(str_bytes(data))
 }
 
 /// MD5 of raw bytes, as 32 lowercase hex characters.
-pub def md5_hex(data: list<i64>) -> str effect alloc {
+pub def md5_hex(data: &list<i64>) -> str effect alloc {
     byte_buffer_to_hex(ByteBuffer { data: md5_bytes(data), len: 16 })
 }
 
 /// Calculate RFC 6455 Sec-WebSocket-Accept key from client key.
-pub def websocket_accept_key(sec_ws_key: str) -> str effect alloc {
+pub def websocket_accept_key(sec_ws_key: &str) -> str effect alloc {
     val guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     val combined = concat(sec_ws_key, guid);
     val hash20 = sha1_bytes(str_bytes(combined));
@@ -450,7 +501,7 @@ def aes_gf_mul(a: i64, b: i64) -> i64 {
     var res = 0;
     var temp_a = a;
     var temp_b = b;
-    for i in 0 .. 8 {
+    for i in 0..8 {
         if band(temp_b, 1) != 0 {
             res = bxor(res, temp_a);
         }
@@ -461,7 +512,7 @@ def aes_gf_mul(a: i64, b: i64) -> i64 {
 }
 
 /// AES-128 Key Expansion producing 44 32-bit words (176 bytes) of round keys.
-pub def aes128_key_expansion(key: list<i64>) -> list<i64> effect alloc {
+pub def aes128_key_expansion(key: &list<i64>) -> list<i64> effect alloc {
     val sbox = byte_buffer_from_hex(AES_SBOX_HEX);
     val rcon: list<i64> = list();
     list_push(rcon, 0x00);
@@ -477,11 +528,11 @@ pub def aes128_key_expansion(key: list<i64>) -> list<i64> effect alloc {
     list_push(rcon, 0x36);
 
     val w: list<i64> = list();
-    for i in 0 .. 16 {
+    for i in 0..16 {
         list_push(w, list_get(key, i));
     }
 
-    for i in 4 .. 44 {
+    for i in 4..44 {
         val t0 = list_get(w, (i - 1) * 4);
         val t1 = list_get(w, (i - 1) * 4 + 1);
         val t2 = list_get(w, (i - 1) * 4 + 2);
@@ -516,7 +567,7 @@ pub def aes128_key_expansion(key: list<i64>) -> list<i64> effect alloc {
 
 def aes_add_round_key(state: list<i64>, w: list<i64>, round_offset: i64) -> list<i64> effect alloc {
     val res: list<i64> = list();
-    for i in 0 .. 16 {
+    for i in 0..16 {
         list_push(res, bxor(list_get(state, i), list_get(w, round_offset + i)));
     }
     res
@@ -524,7 +575,7 @@ def aes_add_round_key(state: list<i64>, w: list<i64>, round_offset: i64) -> list
 
 def aes_sub_bytes(state: list<i64>, sbox: ByteBuffer) -> list<i64> effect alloc {
     val res: list<i64> = list();
-    for i in 0 .. 16 {
+    for i in 0..16 {
         list_push(res, byte_buffer_get(sbox, list_get(state, i)));
     }
     res
@@ -532,7 +583,7 @@ def aes_sub_bytes(state: list<i64>, sbox: ByteBuffer) -> list<i64> effect alloc 
 
 def aes_inv_sub_bytes(state: list<i64>, inv_sbox: ByteBuffer) -> list<i64> effect alloc {
     val res: list<i64> = list();
-    for i in 0 .. 16 {
+    for i in 0..16 {
         list_push(res, byte_buffer_get(inv_sbox, list_get(state, i)));
     }
     res
@@ -582,7 +633,7 @@ def aes_inv_shift_rows(s: list<i64>) -> list<i64> effect alloc {
 
 def aes_mix_columns(s: list<i64>) -> list<i64> effect alloc {
     val res: list<i64> = list();
-    for c in 0 .. 4 {
+    for c in 0..4 {
         val i = c * 4;
         val s0 = list_get(s, i);
         val s1 = list_get(s, i + 1);
@@ -598,25 +649,49 @@ def aes_mix_columns(s: list<i64>) -> list<i64> effect alloc {
 
 def aes_inv_mix_columns(s: list<i64>) -> list<i64> effect alloc {
     val res: list<i64> = list();
-    for c in 0 .. 4 {
+    for c in 0..4 {
         val i = c * 4;
         val s0 = list_get(s, i);
         val s1 = list_get(s, i + 1);
         val s2 = list_get(s, i + 2);
         val s3 = list_get(s, i + 3);
-        list_push(res, bxor(bxor(bxor(aes_gf_mul(s0, 0x0e), aes_gf_mul(s1, 0x0b)), aes_gf_mul(s2, 0x0d)), aes_gf_mul(s3, 0x09)));
-        list_push(res, bxor(bxor(bxor(aes_gf_mul(s0, 0x09), aes_gf_mul(s1, 0x0e)), aes_gf_mul(s2, 0x0b)), aes_gf_mul(s3, 0x0d)));
-        list_push(res, bxor(bxor(bxor(aes_gf_mul(s0, 0x0d), aes_gf_mul(s1, 0x09)), aes_gf_mul(s2, 0x0e)), aes_gf_mul(s3, 0x0b)));
-        list_push(res, bxor(bxor(bxor(aes_gf_mul(s0, 0x0b), aes_gf_mul(s1, 0x0d)), aes_gf_mul(s2, 0x09)), aes_gf_mul(s3, 0x0e)));
+        list_push(
+            res,
+            bxor(
+                bxor(bxor(aes_gf_mul(s0, 0x0e), aes_gf_mul(s1, 0x0b)), aes_gf_mul(s2, 0x0d)),
+                aes_gf_mul(s3, 0x09),
+            ),
+        );
+        list_push(
+            res,
+            bxor(
+                bxor(bxor(aes_gf_mul(s0, 0x09), aes_gf_mul(s1, 0x0e)), aes_gf_mul(s2, 0x0b)),
+                aes_gf_mul(s3, 0x0d),
+            ),
+        );
+        list_push(
+            res,
+            bxor(
+                bxor(bxor(aes_gf_mul(s0, 0x0d), aes_gf_mul(s1, 0x09)), aes_gf_mul(s2, 0x0e)),
+                aes_gf_mul(s3, 0x0b),
+            ),
+        );
+        list_push(
+            res,
+            bxor(
+                bxor(bxor(aes_gf_mul(s0, 0x0b), aes_gf_mul(s1, 0x0d)), aes_gf_mul(s2, 0x09)),
+                aes_gf_mul(s3, 0x0e),
+            ),
+        );
     }
     res
 }
 
 /// Encrypt a single 16-byte block using AES-128 and pre-expanded round keys.
-pub def aes128_encrypt_block(state: list<i64>, w: list<i64>) -> list<i64> effect alloc {
+pub def aes128_encrypt_block(state: &list<i64>, w: &list<i64>) -> list<i64> effect alloc {
     val sbox = byte_buffer_from_hex(AES_SBOX_HEX);
     var s = aes_add_round_key(state, w, 0);
-    for r in 1 .. 10 {
+    for r in 1..10 {
         s = aes_sub_bytes(s, sbox);
         s = aes_shift_rows(s);
         s = aes_mix_columns(s);
@@ -628,12 +703,12 @@ pub def aes128_encrypt_block(state: list<i64>, w: list<i64>) -> list<i64> effect
 }
 
 /// Decrypt a single 16-byte block using AES-128 and pre-expanded round keys.
-pub def aes128_decrypt_block(state: list<i64>, w: list<i64>) -> list<i64> effect alloc {
+pub def aes128_decrypt_block(state: &list<i64>, w: &list<i64>) -> list<i64> effect alloc {
     val inv_sbox = byte_buffer_from_hex(AES_INV_SBOX_HEX);
     var s = aes_add_round_key(state, w, 160);
     s = aes_inv_shift_rows(s);
     s = aes_inv_sub_bytes(s, inv_sbox);
-    for r in 0 .. 9 {
+    for r in 0..9 {
         val round_idx = 9 - r;
         s = aes_add_round_key(s, w, round_idx * 16);
         s = aes_inv_mix_columns(s);
@@ -644,14 +719,14 @@ pub def aes128_decrypt_block(state: list<i64>, w: list<i64>) -> list<i64> effect
 }
 
 /// Apply standard PKCS#7 padding to a ByteBuffer so its length is a multiple of 16.
-pub def aes_pad_pkcs7(buf: ByteBuffer) -> ByteBuffer effect alloc {
+pub def aes_pad_pkcs7(buf: &ByteBuffer) -> ByteBuffer effect alloc {
     val rem = buf.len % 16;
     val pad_len = 16 - rem;
     val out_bytes: list<i64> = list();
-    for i in 0 .. buf.len {
+    for i in 0..buf.len {
         list_push(out_bytes, list_get(buf.data, i));
     }
-    for j in 0 .. pad_len {
+    for j in 0..pad_len {
         list_push(out_bytes, pad_len);
     }
     ByteBuffer {
@@ -661,7 +736,7 @@ pub def aes_pad_pkcs7(buf: ByteBuffer) -> ByteBuffer effect alloc {
 }
 
 /// Validate and remove PKCS#7 padding from a decrypted buffer.
-pub def aes_unpad_pkcs7(buf: ByteBuffer) -> result<ByteBuffer, str> effect alloc {
+pub def aes_unpad_pkcs7(buf: &ByteBuffer) -> result<ByteBuffer, str> effect alloc {
     if buf.len == 0 || (buf.len % 16) != 0 {
         return err("invalid block size for pkcs7 unpad")
     }
@@ -669,7 +744,7 @@ pub def aes_unpad_pkcs7(buf: ByteBuffer) -> result<ByteBuffer, str> effect alloc
     if pad_val < 1 || pad_val > 16 {
         return err("invalid pkcs7 pad value")
     }
-    for i in 0 .. pad_val {
+    for i in 0..pad_val {
         val b = byte_buffer_get(buf, buf.len - 1 - i);
         if b != pad_val {
             return err("pkcs7 padding corrupted")
@@ -680,23 +755,27 @@ pub def aes_unpad_pkcs7(buf: ByteBuffer) -> result<ByteBuffer, str> effect alloc
 }
 
 /// Encrypt arbitrary-length buffer using AES-128 in CBC mode with PKCS#7 padding.
-pub def aes128_encrypt_cbc(key: ByteBuffer, iv: ByteBuffer, pt: ByteBuffer) -> ByteBuffer effect alloc {
+pub def aes128_encrypt_cbc(
+    key: &ByteBuffer,
+    iv: &ByteBuffer,
+    pt: &ByteBuffer,
+) -> ByteBuffer effect alloc {
     val w = aes128_key_expansion(key.data);
     val padded = aes_pad_pkcs7(pt);
     val num_blocks = padded.len / 16;
     val out_bytes: list<i64> = list();
     var prev = iv.data;
 
-    for b in 0 .. num_blocks {
+    for b in 0..num_blocks {
         val block_offset = b * 16;
         val block_in: list<i64> = list();
-        for i in 0 .. 16 {
+        for i in 0..16 {
             val pt_byte = list_get(padded.data, block_offset + i);
             val iv_byte = list_get(prev, i);
             list_push(block_in, bxor(pt_byte, iv_byte));
         }
         val ct_block = aes128_encrypt_block(block_in, w);
-        for j in 0 .. 16 {
+        for j in 0..16 {
             list_push(out_bytes, list_get(ct_block, j));
         }
         prev = ct_block;
@@ -709,7 +788,11 @@ pub def aes128_encrypt_cbc(key: ByteBuffer, iv: ByteBuffer, pt: ByteBuffer) -> B
 }
 
 /// Decrypt ciphertext using AES-128 in CBC mode and strip PKCS#7 padding.
-pub def aes128_decrypt_cbc(key: ByteBuffer, iv: ByteBuffer, ct: ByteBuffer) -> result<ByteBuffer, str> effect alloc {
+pub def aes128_decrypt_cbc(
+    key: &ByteBuffer,
+    iv: &ByteBuffer,
+    ct: &ByteBuffer,
+) -> result<ByteBuffer, str> effect alloc {
     if ct.len == 0 || (ct.len % 16) != 0 {
         return err("ciphertext length must be a multiple of 16")
     }
@@ -718,14 +801,14 @@ pub def aes128_decrypt_cbc(key: ByteBuffer, iv: ByteBuffer, ct: ByteBuffer) -> r
     val dec_bytes: list<i64> = list();
     var prev = iv.data;
 
-    for b in 0 .. num_blocks {
+    for b in 0..num_blocks {
         val block_offset = b * 16;
         val block_in: list<i64> = list();
-        for i in 0 .. 16 {
+        for i in 0..16 {
             list_push(block_in, list_get(ct.data, block_offset + i));
         }
         val dec_block = aes128_decrypt_block(block_in, w);
-        for j in 0 .. 16 {
+        for j in 0..16 {
             val pt_byte = bxor(list_get(dec_block, j), list_get(prev, j));
             list_push(dec_bytes, pt_byte);
         }
@@ -738,4 +821,77 @@ pub def aes128_decrypt_cbc(key: ByteBuffer, iv: ByteBuffer, ct: ByteBuffer) -> r
     };
     aes_unpad_pkcs7(padded_res)
 }
-
+
+// ── Modern Cryptographic Primitives (native C + interpreter) ────────────────
+
+/// Cryptographic HMAC-SHA256 (RFC 2104 / RFC 4231), returning 64 lowercase hex chars.
+pub def hmac_sha256_hex(key: &str, data: &str) -> str effect alloc {
+    hmac_sha256(key, data)
+}
+
+/// Constant-time HMAC-SHA256 verification against a 64-char lowercase hex signature.
+pub def hmac_sha256_check(key: &str, data: &str, sig_hex: &str) -> bool effect alloc {
+    hmac_sha256_verify(key, data, sig_hex)
+}
+
+/// HKDF-SHA256 key derivation (RFC 5869), returning `out_len` bytes encoded as lowercase hex.
+pub def hkdf_sha256_hex(ikm: &str, salt: &str, info: &str, out_len: i64) -> str effect alloc {
+    hkdf_sha256(ikm, salt, info, out_len)
+}
+
+/// ChaCha20-Poly1305 AEAD seal (RFC 8439). `key_hex` must be 64 hex chars (32 bytes),
+/// `nonce_hex` must be 24 hex chars (12 bytes). Returns ciphertext||tag hex or `err`.
+pub def aead_seal(
+    key_hex: &str,
+    nonce_hex: &str,
+    aad: &str,
+    plaintext: &str,
+) -> result<str, str> effect alloc {
+    if len(key_hex) != 64 || len(nonce_hex) != 24 {
+        return err(
+            "aead_seal requires 32-byte key_hex (64 hex chars) and 12-byte nonce_hex (24 hex chars)",
+        )
+    }
+    val out = chacha20_poly1305_seal(key_hex, nonce_hex, aad, plaintext);
+    if len(out) < 32 {
+        return err("aead_seal failed: invalid key or nonce")
+    }
+    ok(out)
+}
+
+/// ChaCha20-Poly1305 AEAD open (RFC 8439). Verifies tag in constant time before returning plaintext.
+pub def aead_open(
+    key_hex: &str,
+    nonce_hex: &str,
+    aad: &str,
+    ct_and_tag_hex: &str,
+) -> result<str, str> effect alloc {
+    val raw = chacha20_poly1305_open(key_hex, nonce_hex, aad, ct_and_tag_hex);
+    if starts_with(raw, "ok:") {
+        ok(slice(raw, 3, len(raw)))
+    } else if starts_with(raw, "err:") {
+        err(slice(raw, 4, len(raw)))
+    } else {
+        err("aead_open failed")
+    }
+}
+
+/// Generate a fresh Ed25519 keypair from OS CSPRNG, returned as `<pub_hex>:<seed_hex>`.
+pub def ed25519_generate_keypair() -> str effect alloc, random {
+    ed25519_keypair()
+}
+
+/// Sign `message` with a 32-byte Ed25519 seed (64 hex chars). Returns 128-char lowercase hex signature.
+pub def ed25519_sign_msg(seed_hex: &str, message: &str) -> str effect alloc {
+    ed25519_sign(seed_hex, message)
+}
+
+/// Verify an Ed25519 signature (`128` hex chars) under a public key (`64` hex chars).
+pub def ed25519_verify_sig(pub_hex: &str, message: &str, sig_hex: &str) -> bool effect alloc {
+    ed25519_verify(pub_hex, message, sig_hex)
+}
+
+/// Generate `num_bytes` cryptographically random bytes from the OS CSPRNG, hex-encoded.
+pub def random_bytes_hex(num_bytes: i64) -> str effect alloc, random {
+    csprng_hex(num_bytes)
+}

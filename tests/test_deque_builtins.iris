@@ -1,0 +1,23 @@
+// The built-in deque holds `i64` values (known-issues #160): pushing
+// anything else is now a compile error. It used to be accepted, and natively
+// a `str` was stored as its address and read back as a number.
+
+def total_len(ds: list<list<i64>>) -> i64 {
+    list_reduce(ds, 0, |acc: i64, d: list<i64>| acc + deque_len(d))
+}
+
+def main() -> i64 {
+    var d = deque_new()
+    d = deque_push_back(d, 5)
+    d = deque_push_back(d, 6)
+    d = deque_push_front(d, 4)
+    assert(deque_len(d) == 3 && deque_front(d) == 4 && deque_back(d) == 6)
+    assert(deque_pop_front(d) == 4 && deque_pop_back(d) == 6)
+    assert(deque_len(d) == 1 && deque_front(d) == 5)
+    val ds: list<list<i64>> = list()
+    list_push(ds, d)
+    list_push(ds, deque_push_back(deque_new(), 9))
+    assert(total_len(ds) == 2)
+    println("deque builtins ok")
+    return 0
+}

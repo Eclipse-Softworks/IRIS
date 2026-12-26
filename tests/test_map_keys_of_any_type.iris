@@ -1,0 +1,145 @@
+// A map lists number keys by size and gives back keys of every type: records,
+// choices, tuples and lists as well as text and numbers.
+
+copy record Cell { x: i64, y: i64 }
+
+record Name {
+    first: str,
+    last: str,
+}
+
+impl Ord for Name {
+    def lt(self: Name, other: Name) -> bool {
+        return self.last < other.last
+    }
+    def le(self: Name, other: Name) -> bool {
+        return self.last <= other.last
+    }
+    def gt(self: Name, other: Name) -> bool {
+        return self.last > other.last
+    }
+    def ge(self: Name, other: Name) -> bool {
+        return self.last >= other.last
+    }
+}
+
+choice Shape {
+    Dot,
+    Circle(f64),
+    Box(i64, i64),
+}
+
+choice Level { Low, Middle, High }
+
+def numbers() -> unit {
+    val m: map<i64, str> = map()
+    for k in [10, 2, -7, 0, 100, -30] {
+        map_set(m, k, "v" + to_str(k))
+    }
+    assert(map_keys(m) == [-30, -7, 0, 2, 10, 100])
+    assert(map_values(m) == ["v-30", "v-7", "v0", "v2", "v10", "v100"])
+    assert(map_entries(m)[3] == (2, "v2"))
+    assert(
+        to_str(m)
+            == "{\"-30\": \"v-30\", \"-7\": \"v-7\", \"0\": \"v0\", \"2\": \"v2\", \"10\": \"v10\", \"100\": \"v100\"}",
+    )
+    assert(
+        json_stringify(m)
+            == "{\"-30\":\"v-30\",\"-7\":\"v-7\",\"0\":\"v0\",\"2\":\"v2\",\"10\":\"v10\",\"100\":\"v100\"}",
+    )
+    val f: map<f64, i64> = map()
+    for k in [10.5, 9.25, -0.5, 1e10] {
+        map_set(f, k, 1)
+    }
+    assert(map_keys(f) == [-0.5, 9.25, 10.5, 1e10])
+    val s: map<str, i64> = map()
+    for k in ["10", "2", "b", "a"] {
+        map_set(s, k, len(k))
+    }
+    assert(map_keys(s) == ["10", "2", "a", "b"])
+    val big: map<u64, i64> = map()
+    map_set(big, 18446744073709551615, 1)
+    map_set(big, 9, 2)
+    assert(map_values(big) == [2, 1])
+}
+
+def records() -> unit {
+    val visits: map<Cell, i64> = map()
+    for step in 0..20 {
+        val at = Cell { x: step % 3, y: step % 2 }
+        val before = when map_get(visits, at) {
+            some(n) => n,
+            none => 0,
+        }
+        map_set(visits, at, before + 1)
+    }
+    assert(map_len(visits) == 6)
+    var total = 0
+    for at in map_keys(visits) {
+        assert(at.x < 3 && at.y < 2)
+        total = total + unwrap(map_get(visits, at))
+    }
+    assert(total == 20)
+    for (at, n) in map_entries(visits) {
+        assert(n == unwrap(map_get(visits, at)))
+    }
+    map_remove(visits, Cell { x: 0, y: 0 })
+    assert(len(map_keys(visits)) == 5)
+    assert(!map_contains(visits, Cell { x: 0, y: 0 }))
+    assert(to_str(map_keys(visits)[0]) == "Cell { x: 0, y: 1 }")
+}
+
+def ordered() -> unit {
+    val ages: map<Name, i64> = map()
+    map_set(ages, Name { first: "Ada", last: "Young" }, 36)
+    map_set(ages, Name { first: "Zoe", last: "Abel" }, 41)
+    map_set(ages, Name { first: "Max", last: "Moss" }, 5)
+    val names = sorted_keys(ages)
+    assert(names[0].last + names[1].last + names[2].last == "AbelMossYoung")
+    val levels: map<Level, i64> = map()
+    map_set(levels, Level.High, 3)
+    map_set(levels, Level.Low, 1)
+    map_set(levels, Level.Middle, 2)
+    assert(sorted_keys(levels) == [Level.Low, Level.Middle, Level.High])
+}
+
+def others() -> unit {
+    val shapes: map<Shape, str> = map()
+    map_set(shapes, Shape.Circle(1.5), "circle")
+    map_set(shapes, Shape.Dot, "dot")
+    map_set(shapes, Shape.Box(2, 3), "box")
+    map_set(shapes, Shape.Circle(1.5), "round")
+    assert(map_len(shapes) == 3)
+    assert(unwrap(map_get(shapes, Shape.Circle(1.5))) == "round")
+    var area = 0.0
+    for s in map_keys(shapes) {
+        area = area
+            + when s {
+                Shape.Dot => 0.0,
+                Shape.Circle(r) => 3.0 * r * r,
+                Shape.Box(w, h) => to_f64(w * h),
+            }
+    }
+    assert(area == 12.75)
+    val edges: map<(i64, i64), f64> = map()
+    map_set(edges, (1, 2), 0.5)
+    map_set(edges, (10, 2), 1.5)
+    map_set(edges, (2, 2), 2.5)
+    assert(sorted_keys(edges) == [(1, 2), (2, 2), (10, 2)])
+    val paths: map<list<str>, i64> = map()
+    map_set(paths, ["a", "b"], 1)
+    map_set(paths, ["a"], 2)
+    val found = map_keys(paths)
+    assert(
+        len(found) == 2 && unwrap(map_get(paths, found[1])) + unwrap(map_get(paths, found[0])) == 3,
+    )
+}
+
+def main() -> i64 {
+    numbers()
+    records()
+    ordered()
+    others()
+    println("maps give back keys of every type")
+    return 0
+}

@@ -1,6 +1,6 @@
 // expect: E0403 at 4:5
 // message: index 7 is out of bounds for length 3
-def pick(xs: list<i64>, i: i64) -> i64 {
+def pick(xs: &list<i64>, i: i64) -> i64 {
     list_get(xs, i)
 }
 def total(xs: list<i64>) -> i64 {

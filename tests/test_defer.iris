@@ -10,25 +10,25 @@ def cleanup(log: list<str>, name: str) -> i64 {
 }
 
 def test_return(log: list<str>) -> i64 {
-    defer cleanup(log, "first");
-    defer cleanup(log, "second");
+    defer cleanup(&mut log, "first");
+    defer cleanup(&mut log, "second");
     return 42
 }
 
 def test_tail(log: list<str>) -> i64 {
-    defer cleanup(log, "tail-cleanup");
+    defer cleanup(&mut log, "tail-cleanup");
     99
 }
 
 def main() -> i64 {
     val log: list<str> = list();
 
-    assert(test_return(log) == 42);
+    assert(test_return(&mut log) == 42);
     // Both deferred calls must have run by the time the function returned.
     assert(list_len(log) == 2);
 
     val log2: list<str> = list();
-    assert(test_tail(log2) == 99);
+    assert(test_tail(&mut log2) == 99);
     // The tail-expression path defers too.
     assert(list_len(log2) == 1);
     assert(list_get(log2, 0) == "tail-cleanup");

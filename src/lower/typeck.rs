@@ -41,13 +41,22 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::diagnostics::{Diagnostic, Edit, Fix};
+use crate::ir::instr::IrInstr;
 use crate::ir::module::IrModule;
 use crate::ir::types::{DType, IrType};
 use crate::parser::ast::{
-    AstBinOp, AstBlock, AstExpr, AstFunction, AstStmt, AstType, AstUnaryOp, AstWhenArm,
-    AstWhenPattern, Ident,
+    AstBinOp, AstBlock, AstExpr, AstFunction, AstHandlerArm, AstImplDef, AstParam, AstStmt,
+    AstType, AstUnaryOp, AstWhenArm, AstWhenPattern, Ident, PatternNumber,
 };
 use crate::parser::lexer::Span;
+
+use super::array_args;
+use super::coverage::{self, Pat, Shape};
+use super::dotted::{self, BuiltinType, Meant};
+use super::instances;
+use super::lost_writes::{Callback, Callee, Lent, Param, Slot, Takes, Writes};
+use super::placed::{self, joined, joined_names, Params};
+use super::types::is_unit_type;
 
 /// Names of built-ins lowering accepts in its call dispatch that
 /// `lsp::builtin_function_names` and `runtime_builtin` do not list: the
@@ -70,6 +79,7 @@ pub(crate) const LOWER_BUILTIN_FNS: &[&str] = &[
     "bor",
     "bxor",
     "chan_send",
+    "const_assert",
     "cross_entropy",
     "densify",
     "einsum",
@@ -119,7 +129,11 @@ pub(crate) const LOWER_BUILTIN_FNS: &[&str] = &[
     "sign",
     "slice",
     "sparsify",
+    "static_assert",
     "str_index",
+    // `len` of a `str` (#165): routed here, or THIR lowering called an
+    // undefined `str_len` because the name has a signature.
+    "str_len",
     "str_replace",
     "tape",
     "task_group",
@@ -154,13 +168,11 @@ pub(crate) struct Registries<'a> {
     /// Functions declared `-> Infer` (the REPL's): known by name though they
     /// have no signature until their bodies have been checked.
     pub inferred_fns: &'a HashSet<String>,
-    /// Inherent methods' parameter types / declared names / defaults, keyed
-    /// by the mangled name the registries give them (`Type__method`),
-    /// `self` included. Separate from the function maps so the checker
-    /// extends what it judges without changing how the lowerer types calls.
+    /// Methods' parameter types, `self` included, by the mangled name the
+    /// registries give them (`Type__method`). Separate from the function maps
+    /// so the checker extends what it judges without changing how the lowerer
+    /// types calls.
     pub method_param_types: &'a HashMap<String, Vec<IrType>>,
-    pub method_param_names: &'a HashMap<String, Vec<String>>,
-    pub method_param_defaults: &'a HashMap<String, Vec<Option<AstExpr>>>,
 }
 
 /// The checker's findings.
@@ -187,7 +199,13 @@ pub struct TypeckReport {
     /// The return types of functions declared `-> Infer`, as their bodies
     /// solve them.
     pub returns: HashMap<String, IrType>,
+    /// The types of local names, for an editor (`keep_local_types`).
+    pub(crate) locals: LocalTypes,
 }
+
+/// The type of each local name, by where the name is written -- for a name
+/// that a pattern binds, where the pattern starts.
+pub(crate) type LocalTypes = HashMap<(u32, String), IrType>;
 
 /// A type with holes.
 #[derive(Clone, Debug, PartialEq)]
@@ -242,6 +260,10 @@ enum Why {
     Argument,
     Return,
     Branch,
+    /// The value of a closure's body, and what its `return`s give.
+    Closure,
+    /// The same of a handler's arm.
+    Handler,
     Operand,
     Condition,
     Assignment,
@@ -249,18 +271,102 @@ enum Why {
     Field,
 }
 
+/// A name in scope.
+#[derive(Clone, Debug)]
+struct Local {
+    ty: Ty,
+    /// The parameter it is, or is a `&mut` to (#176).
+    slot: Option<Slot>,
+    /// It holds a mutable reference: a `&mut T` parameter, or
+    /// `val r = &mut x`.
+    mut_ref: bool,
+    /// It is a second name for what `slot` names, so assigning to the name
+    /// itself changes nothing else.
+    alias: bool,
+    /// Parameters of a known function or closure bound to this name.
+    callable: Option<Vec<(Param, Takes)>>,
+}
+
+impl From<Ty> for Local {
+    fn from(ty: Ty) -> Self {
+        Local {
+            ty,
+            slot: None,
+            mut_ref: false,
+            alias: false,
+            callable: None,
+        }
+    }
+}
+
+/// The local an assignable expression is part of (`c` for `c.pos.x`).
+struct Place {
+    root: Span,
+    local: Local,
+    /// The type of the expression itself.
+    ty: Ty,
+    /// The expression is the local, not a part of it.
+    whole: bool,
+}
+
+/// The payload a nested pattern is matched against (`parser::PAYLOAD_PREFIX`):
+/// part `at` of `width` of `case`, inside the payload `outer` if in one.
+struct Held {
+    case: String,
+    at: usize,
+    width: usize,
+    outer: Option<String>,
+}
+
+/// The type parameters of a generic record by name, as a use of it has them.
+type ParamTypes = Vec<(String, Ty)>;
+
 struct Checker<'a> {
     reg: &'a Registries<'a>,
     nodes: Vec<Node>,
-    scopes: Vec<HashMap<String, Ty>>,
+    scopes: Vec<HashMap<String, Local>>,
+    /// What every body does with its parameters (#176).
+    writes: Writes,
+    /// Uses of a parameter that are not reads of it: it is passed on, or
+    /// borrowed. By the name's span, within the current function.
+    not_reads: HashSet<(u32, u32)>,
+    /// Expressions nothing uses the value of (`discarding`), by span.
+    discarded: HashSet<(u32, u32)>,
+    /// The parameter an assignment being checked changes: `c.n = c.n + 1`
+    /// does not use `c` for anything else.
+    assigning: Option<Slot>,
     ret: Option<Ty>,
+    /// What the program asks the arguments of the `list(..)`, `some(..)`,
+    /// `ok(..)` or `err(..)` being inferred to be (`ask_for`).
+    asked_here: Option<Ty>,
+    /// What the program asks for at an expression made out of others, by its
+    /// span (`ask_for`): of a call, what it asks the arguments to be, of a
+    /// closure, the value of its body, of any other, its own type.
+    asked: HashMap<(u32, u32), Ty>,
+    /// Which part of what case a nested pattern's name stands for (`Held`).
+    held: HashMap<String, Held>,
+    /// What the program asks for at an array literal, by the literal's span
+    /// (`ask_for`): its element type, and whether a list is wanted
+    /// there (the literal is then a list).
+    expected_arrays: HashMap<(u32, u32), (Ty, bool)>,
     /// Where the current function's return type is written.
     ret_span: Option<Span>,
     fn_name: String,
+    /// The brought module whose file declares the current function; `None`
+    /// for the program's own. Spans are offsets into one file, so a label
+    /// on another file's declaration would be drawn in the wrong source.
+    fn_module: Option<String>,
+    /// The current function's full (mangled) name: what decides which
+    /// definitions its bare names can reach (#199).
+    fn_full: String,
     type_params: HashSet<String>,
     /// Every expression and its type, solved when the program is done:
     /// what lowering asks for (`TypeckReport::hints`).
     recorded: Vec<((u32, u32), Ty)>,
+    /// The type parameters of each literal of a generic record, by span.
+    literal_params: Vec<((u32, u32), ParamTypes)>,
+    /// The type of the expression at this span, inferred before its turn.
+    ahead: Option<((u32, u32), Ty)>,
     errors: Vec<Diagnostic>,
     coercions: Vec<Diagnostic>,
     const_types: HashMap<String, Ty>,
@@ -268,10 +374,17 @@ struct Checker<'a> {
     used: HashSet<(u32, u32)>,
     /// Used expressions and their types, checked when the function is done.
     reads: Vec<(Span, Ty)>,
+    /// Every whole number written in the program, with its sign.
+    numbers: Vec<(Span, PatternNumber, Ty)>,
     /// The error type each enclosing `try`'s catch receives, innermost last.
     try_errs: Vec<Ty>,
+    /// The operation the handler arm being checked answers; `None` in a
+    /// closure inside it, whose `return`s are its own.
+    answering: Option<String>,
     /// Functions declared `-> Infer` (the REPL's): their bodies' types.
     solved_returns: Vec<(String, Ty)>,
+    /// Local names and their types (`TypeckReport::locals`), if they are kept.
+    locals: Option<Vec<(u32, String, Ty)>>,
 }
 
 /// Check every function of `hir`. The checker runs on the HIR (stage 5):
@@ -282,36 +395,137 @@ pub(crate) fn check(hir: &crate::hir::HirModule<'_>, reg: &Registries) -> Typeck
         reg,
         nodes: Vec::new(),
         scopes: Vec::new(),
+        writes: Writes::default(),
+        not_reads: HashSet::new(),
+        discarded: HashSet::new(),
+        assigning: None,
         ret: None,
+        asked_here: None,
+        asked: HashMap::new(),
+        ahead: None,
+        held: HashMap::new(),
+        expected_arrays: HashMap::new(),
         ret_span: None,
         fn_name: String::new(),
+        fn_module: None,
+        fn_full: String::new(),
         type_params: HashSet::new(),
         recorded: Vec::new(),
+        literal_params: Vec::new(),
         errors: Vec::new(),
         coercions: Vec::new(),
         const_types: HashMap::new(),
         used: HashSet::new(),
         reads: Vec::new(),
+        numbers: Vec::new(),
         try_errs: Vec::new(),
+        answering: None,
         solved_returns: Vec::new(),
+        locals: keeps_locals().then(Vec::new),
     };
-    // Constants first, in an empty scope: functions read them.
-    let mut names: Vec<&String> = reg.const_defs.keys().collect();
-    names.sort();
-    for name in names {
+    for (full, at) in &ast.private_uses {
+        let (file, item) = crate::compiler::file_and_item(full);
+        c.errors.push(
+            Diagnostic::error(format!("cannot use `{file}.{item}` here"))
+                .with_code("E0100")
+                .with_primary_span(at.start.0, at.end.0, None)
+                .with_help(format!(
+                    "`{item}` is defined in module `{file}` but is not `pub`; add `pub` to its definition to use it here"
+                )),
+        );
+    }
+    // Constants first, in an empty scope: functions read them. Each after
+    // the constants it uses, as prologues lower them.
+    for name in super::const_prologue_order(reg.const_defs) {
         c.scopes.push(HashMap::new());
-        let t = c.infer(&reg.const_defs[name]);
+        let t = c.infer(&reg.const_defs[&name]);
         c.scopes.pop();
-        c.const_types.insert(name.clone(), t);
+        c.const_types.insert(name, t);
+    }
+    // Program state starts as its declared type: `var n: u8 = 255` was
+    // refused, since nothing gave the 255 its type.
+    for var in &ast.state_vars {
+        c.scopes.push(HashMap::new());
+        let want = c.ast_ty(&var.ty);
+        let found = c.infer_asked(&var.init, &want);
+        let because = "expected because of this annotation".to_string();
+        let because = Some((var.ty.span(), because));
+        c.expect(&var.init, &found, &want, Why::Annotation, because);
+        c.scopes.pop();
     }
     for f in &ast.functions {
         c.check_function(f);
     }
     for imp in &ast.impls {
+        c.errors
+            .extend(super::impls::judge(imp, &ast.traits, reg.module));
         for m in &imp.methods {
-            c.check_function(m);
+            c.check_function(&with_self_typed(m, imp));
         }
     }
+    c.report_lost_writes();
+    // So are the defaults of parameters: `x: i64 = "a"` was never checked,
+    // and `f()` gave the text.
+    let methods = ast
+        .impls
+        .iter()
+        .flat_map(|i| i.methods.iter().map(|m| (m, i.generic_params.as_slice())));
+    let functions = ast.functions.iter().map(|f| (f, &[][..]));
+    for (f, of_impl) in functions.chain(methods) {
+        c.type_params = type_param_names(&f.type_params);
+        c.type_params.extend(type_param_names(of_impl));
+        for param in &f.params {
+            let Some(default) = &param.default else {
+                continue;
+            };
+            c.fn_name = f
+                .name
+                .name
+                .rsplit("__")
+                .next()
+                .unwrap_or(&f.name.name)
+                .to_string();
+            c.fn_module = super::declaring_module(&f.name.name);
+            c.ret = None;
+            c.scopes = vec![HashMap::new()];
+            let want = c.ast_ty(&param.ty);
+            let found = c.infer_asked(default, &want);
+            c.expect(default, &found, &want, Why::Annotation, None);
+            c.scopes.clear();
+        }
+        c.type_params.clear();
+    }
+    // Record field defaults are expressions too: `items: list<T> =
+    // make(list())` needs its empty list typed from `make`'s parameter, as
+    // in a function body. They were never checked, so lowering reported
+    // E0207 for such a list.
+    for st in &ast.structs {
+        // In a generic record a default is checked against the declared type
+        // with its parameters as they are: `n: i64 = "x"` in `record Box[T]`
+        // was never checked and stored the text's address (#183).
+        c.type_params = type_param_names(&st.type_params);
+        for field in &st.fields {
+            let Some(default) = &field.default else {
+                continue;
+            };
+            c.fn_name = st
+                .name
+                .name
+                .rsplit("__")
+                .next()
+                .unwrap_or(&st.name.name)
+                .to_string();
+            c.fn_module = super::declaring_module(&st.name.name);
+            c.ret = None;
+            c.scopes = vec![HashMap::new()];
+            let want = c.ast_ty(&field.ty);
+            let found = c.infer_asked(default, &want);
+            c.unify(&found, &want, default.span(), Why::Field);
+            c.scopes.clear();
+        }
+        c.type_params.clear();
+    }
+    c.check_numbers();
     let mut report = TypeckReport {
         errors: std::mem::take(&mut c.errors),
         literal_coercions: std::mem::take(&mut c.coercions),
@@ -349,6 +563,16 @@ pub(crate) fn check(hir: &crate::hir::HirModule<'_>, reg: &Registries) -> Typeck
     for span in ambiguous {
         report.hints.remove(&span);
     }
+    for (span, params) in std::mem::take(&mut c.literal_params) {
+        let solved = params.into_iter().map(|(p, t)| (p, c.hint_of(&t)));
+        let solved = Hint::Record(solved.collect());
+        report.hints.entry(span).or_insert(solved);
+    }
+    for (at, name, t) in c.locals.take().unwrap_or_default() {
+        if let Some(ir) = c.hint_of(&t).known() {
+            report.locals.insert((at, name), ir);
+        }
+    }
     for (name, t) in std::mem::take(&mut c.solved_returns) {
         if let Some(ir) = c.hint_of(&t).known() {
             report.returns.insert(name, ir);
@@ -366,6 +590,51 @@ pub(crate) fn is_builtin_value_name(name: &str) -> bool {
         || matches!(name, "true" | "false" | "none")
 }
 
+/// The name that is the whole of the pattern `p`, or of one of its
+/// alternatives, and may stand for a variant or a constant.
+fn bare_value(p: &AstWhenPattern) -> Option<&str> {
+    match p {
+        AstWhenPattern::EnumVariant {
+            enum_name,
+            variant_name,
+            bindings,
+        } if enum_name.is_empty()
+            && bindings.is_empty()
+            && crate::parser::names_a_value(variant_name) =>
+        {
+            Some(variant_name)
+        }
+        AstWhenPattern::Or(any) => any.iter().find_map(bare_value),
+        AstWhenPattern::Binding { pattern, .. } => bare_value(pattern),
+        _ => None,
+    }
+}
+
+/// E0118: `name`, of type `ty`, is called. A call of a call's result,
+/// `f(1)(2)`, calls a local the parser made up (`parse_postfix_call`): that
+/// error points at the expression called, `f(1)`, rather than naming the local.
+pub(crate) fn not_a_function(
+    name: &str,
+    callee_span: Span,
+    call_span: Span,
+    ty: &str,
+) -> Diagnostic {
+    let (message, at) = if name.starts_with(crate::parser::parse::POSTFIX_CALLEE_PREFIX) {
+        (
+            format!("this value is not a function: it has type `{ty}`"),
+            callee_span,
+        )
+    } else {
+        (
+            format!("`{name}` is not a function: it has type `{ty}`"),
+            call_span,
+        )
+    };
+    Diagnostic::error(message)
+        .with_code("E0118")
+        .with_primary_span(at.start.0, at.end.0, Some("called here".into()))
+}
+
 /// Whether a call of `name` reaches lowering's built-in dispatch (its
 /// special cases before the general function path), which the checker does
 /// not model. Shared with HIR resolution.
@@ -376,16 +645,20 @@ pub(crate) fn is_builtin_call_name(name: &str) -> bool {
 }
 
 /// The name lowering resolves an unqualified function, constant or type
-/// name to (see `Lowerer::resolve_unqualified_name`). HIR records this
-/// resolution before the checker runs.
-pub(crate) fn resolve_known_name(reg: &Registries<'_>, name: &str) -> String {
+/// name to (see `Lowerer::resolve_unqualified_name`), from code in the
+/// function `from_fn`. HIR records this resolution before the checker runs.
+pub(crate) fn resolve_known_name(reg: &Registries<'_>, name: &str, from_fn: &str) -> String {
+    if super::names_own_item(from_fn, name, reg.module, reg.generic_fns, reg.const_defs) {
+        return name.to_string();
+    }
     let known = |n: &str| {
-        reg.fn_sigs.contains_key(n)
-            || reg.generic_fns.contains_key(n)
-            || reg.const_defs.contains_key(n)
-            || reg.module.struct_def(n).is_some()
-            || reg.module.enum_def(n).is_some()
-            || reg.module.type_alias(n).is_some()
+        !super::builtin_name_hidden(from_fn, name, n)
+            && (reg.fn_sigs.contains_key(n)
+                || reg.generic_fns.contains_key(n)
+                || reg.const_defs.contains_key(n)
+                || reg.module.struct_def(n).is_some()
+                || reg.module.enum_def(n).is_some()
+                || reg.module.type_alias(n).is_some())
     };
     let private = |n: &str| super::CURRENT_PRIVATE_ITEMS.with(|p| p.borrow().contains(n));
     let by_prefix = super::CURRENT_BRING_PREFIXES.with(|stack| {
@@ -403,7 +676,7 @@ pub(crate) fn resolve_known_name(reg: &Registries<'_>, name: &str) -> String {
         return name.to_string();
     }
     let suffix = format!("__{name}");
-    let mut candidates: Vec<String> = reg
+    let candidates: Vec<String> = reg
         .fn_sigs
         .keys()
         .chain(reg.generic_fns.keys())
@@ -412,14 +685,45 @@ pub(crate) fn resolve_known_name(reg: &Registries<'_>, name: &str) -> String {
         .chain(reg.module.enum_defs.keys())
         .chain(reg.module.type_aliases.keys())
         .filter(|k| k.ends_with(&suffix) && !private(k))
+        .filter(|k| !super::builtin_name_hidden(from_fn, name, k))
         .cloned()
         .collect();
-    candidates.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    candidates.dedup();
-    candidates
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| name.to_string())
+    super::the_item_meant(candidates).unwrap_or_else(|| name.to_string())
+}
+
+/// `m` with its `self` parameter given the impl's type, as lowering gives
+/// it: `self`, `&self` and `&mut self` all name the impl's target. The parser
+/// writes the placeholder type `self`, which named no type, so a method that
+/// copied `self` into a local and returned it was told it returned `self`
+/// rather than its own type (#190). A blanket impl (`impl[T] ... for T`)
+/// keeps the placeholder: its target is a type parameter.
+fn with_self_typed(m: &AstFunction, imp: &AstImplDef) -> AstFunction {
+    let mut out = m.clone();
+    if !imp.generic_params.is_empty() {
+        if imp.target_ty.is_none() {
+            return out;
+        }
+        // Checked once, its impl's parameters open, as a generic function is.
+        out.type_params = imp.generic_params.clone();
+        out.type_params.extend(m.type_params.clone());
+    }
+    let is_self = |t: &AstType| matches!(t, AstType::Named(n, _) if n == "self" || n == "Self");
+    for p in &mut out.params {
+        if p.name.name != "self" {
+            continue;
+        }
+        let target = imp
+            .target_ty
+            .clone()
+            .unwrap_or_else(|| AstType::Named(imp.type_name.clone(), p.ty.span()));
+        p.ty = match &p.ty {
+            AstType::Ref(inner, sp) if is_self(inner) => AstType::Ref(Box::new(target), *sp),
+            AstType::RefMut(inner, sp) if is_self(inner) => AstType::RefMut(Box::new(target), *sp),
+            t if is_self(t) => target,
+            t => t.clone(),
+        };
+    }
+    out
 }
 
 impl<'a> Checker<'a> {
@@ -551,6 +855,23 @@ impl<'a> Checker<'a> {
     /// type the checker does not model agrees.
     fn unify(&mut self, found: &Ty, expected: &Ty, span: Span, why: Why) {
         if let Err((f, e)) = self.unify_inner(found, expected) {
+            // What a `&mut T` parameter borrows must be a `T` exactly:
+            // lowering's judgment, with its code.
+            if matches!(why, Why::Argument)
+                && matches!(self.shallow(expected), Ty::Other(IrType::MutRef(_)))
+            {
+                let (f, e) = (self.name(&f), self.name(&e));
+                self.errors.push(
+                    Diagnostic::error(format!("expected `&mut {e}`, found `&mut {f}`"))
+                        .with_code("E0101")
+                        .with_primary_span(
+                            span.start.0,
+                            span.end.0,
+                            Some("the parameter changes this in place".into()),
+                        ),
+                );
+                return;
+            }
             self.mismatch(&f, &e, span, why);
         }
     }
@@ -637,9 +958,62 @@ impl<'a> Checker<'a> {
         self.errors.push(d);
     }
 
-    fn unify_inner(&mut self, a: &Ty, b: &Ty) -> Result<(), (Ty, Ty)> {
+    /// What a value of type `t` is read and written as: a `&mut T` is its
+    /// `T`. The checker compared the reference type loosely, so a field of a
+    /// `&mut` record took a value of any type (`c.n = "x"` for an `i64`
+    /// stored the text's address, #211).
+    fn behind_mut(&mut self, t: Ty) -> Ty {
+        match t {
+            Ty::Other(IrType::MutRef(inner)) => {
+                let inner = self.ty_from_ir(&inner);
+                self.behind_mut(inner)
+            }
+            t => t,
+        }
+    }
+
+    /// `infer` for a value being used (`behind_mut`).
+    fn infer_value(&mut self, e: &AstExpr) -> Ty {
+        let t = self.infer(e);
+        match self.shallow(&t) {
+            r @ Ty::Other(IrType::MutRef(_)) => self.behind_mut(r),
+            _ => t,
+        }
+    }
+
+    /// `resolve` for a value being used (`behind_mut`).
+    fn resolve_value(&mut self, t: &Ty) -> Ty {
+        let t = self.resolve(t, false);
+        self.behind_mut(t)
+    }
+
+    /// A value of type `found` used where an `expected` is asked for. A
+    /// record there becomes a trait object, and an array a list. One inside
+    /// another value does not: an `option<A>` used as an `option<dyn N>` was
+    /// read as if it held a trait object. What is written there out of its
+    /// parts, as `some(a)`, is judged by them (`ask_for`).
+    fn unify_inner(&mut self, found: &Ty, expected: &Ty) -> Result<(), (Ty, Ty)> {
+        let f = self.shallow(found);
+        let f = self.behind_mut(f);
+        let e = self.shallow(expected);
+        let e = self.behind_mut(e);
+        match (&f, &e) {
+            (Ty::Named(_), Ty::Dyn(_)) => Ok(()),
+            (Ty::Array(x, _), Ty::List(y)) => match (self.shallow(x), self.shallow(y)) {
+                (x @ Ty::Array(..), y @ Ty::List(_)) => self.unify_inner(&x, &y),
+                (x, y) => self.same(&x, &y),
+            }
+            .map_err(|_| (f.clone(), e.clone())),
+            _ => self.same(&f, &e),
+        }
+    }
+
+    /// Makes two types one, or gives what differs.
+    fn same(&mut self, a: &Ty, b: &Ty) -> Result<(), (Ty, Ty)> {
         let a = self.shallow(a);
+        let a = self.behind_mut(a);
         let b = self.shallow(b);
+        let b = self.behind_mut(b);
         match (&a, &b) {
             // Within a generic body a type parameter is one definite type:
             // a variable meeting it is that type (lowering substitutes it
@@ -703,14 +1077,12 @@ impl<'a> Checker<'a> {
             (Ty::Scalar(x), Ty::Scalar(y)) if x == y => Ok(()),
             (Ty::Str, Ty::Str) => Ok(()),
             (Ty::Named(x), Ty::Named(y)) => {
-                if x == y || loose_named(x, y) {
+                if x == y || loose_named(x, y, &self.reg.module.generic_struct_names) {
                     Ok(())
                 } else {
                     Err((a.clone(), b.clone()))
                 }
             }
-            // A record passed where a trait object is expected is coerced.
-            (Ty::Dyn(_), Ty::Named(_)) | (Ty::Named(_), Ty::Dyn(_)) => Ok(()),
             (Ty::Dyn(x), Ty::Dyn(y)) => {
                 if x == y {
                     Ok(())
@@ -721,30 +1093,23 @@ impl<'a> Checker<'a> {
             (Ty::List(x), Ty::List(y))
             | (Ty::Option(x), Ty::Option(y))
             | (Ty::Chan(x), Ty::Chan(y))
-            | (Ty::Task(x), Ty::Task(y)) => {
-                self.unify_inner(x, y).map_err(|_| (a.clone(), b.clone()))
-            }
-            // `val xs: list<i64> = [1, 2]`: an array literal becomes a list.
-            (Ty::Array(x, _), Ty::List(y)) | (Ty::List(y), Ty::Array(x, _)) => {
-                self.unify_inner(x, y).map_err(|_| (a.clone(), b.clone()))
-            }
+            | (Ty::Task(x), Ty::Task(y)) => self.same(x, y).map_err(|_| (a.clone(), b.clone())),
             (Ty::Array(x, n), Ty::Array(y, m)) => {
                 if n != m {
                     return Err((a.clone(), b.clone()));
                 }
-                self.unify_inner(x, y).map_err(|_| (a.clone(), b.clone()))
+                self.same(x, y).map_err(|_| (a.clone(), b.clone()))
             }
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) | (Ty::Result(k1, v1), Ty::Result(k2, v2)) => {
-                self.unify_inner(k1, k2)
-                    .map_err(|_| (a.clone(), b.clone()))?;
-                self.unify_inner(v1, v2).map_err(|_| (a.clone(), b.clone()))
+                self.same(k1, k2).map_err(|_| (a.clone(), b.clone()))?;
+                self.same(v1, v2).map_err(|_| (a.clone(), b.clone()))
             }
             (Ty::Tuple(xs), Ty::Tuple(ys)) => {
                 if xs.len() != ys.len() {
                     return Err((a.clone(), b.clone()));
                 }
                 for (x, y) in xs.iter().zip(ys.iter()) {
-                    self.unify_inner(x, y).map_err(|_| (a.clone(), b.clone()))?;
+                    self.same(x, y).map_err(|_| (a.clone(), b.clone()))?;
                 }
                 Ok(())
             }
@@ -753,10 +1118,10 @@ impl<'a> Checker<'a> {
                 // with any parameter list.
                 if p1.len() == p2.len() {
                     for (x, y) in p1.iter().zip(p2.iter()) {
-                        self.unify_inner(x, y).map_err(|_| (a.clone(), b.clone()))?;
+                        self.same(x, y).map_err(|_| (a.clone(), b.clone()))?;
                     }
                 }
-                self.unify_inner(r1, r2).map_err(|_| (a.clone(), b.clone()))
+                self.same(r1, r2).map_err(|_| (a.clone(), b.clone()))
             }
             _ => Err((a.clone(), b.clone())),
         }
@@ -785,6 +1150,17 @@ impl<'a> Checker<'a> {
                 format!(
                     "`{}` returns `{es}`, but this value is `{fs}`",
                     self.fn_name
+                ),
+            ),
+            Why::Closure => (
+                "E0209",
+                format!("this closure returns `{es}`, but this value is `{fs}`"),
+            ),
+            Why::Handler => (
+                "E0209",
+                format!(
+                    "`{}` gives `{es}`, but this handler answers it with `{fs}`",
+                    self.answering.as_deref().unwrap_or("this operation")
                 ),
             ),
             Why::Branch => (
@@ -835,9 +1211,9 @@ impl<'a> Checker<'a> {
             Ty::Unknown => "_".into(),
             Ty::Scalar(d) => d.to_string(),
             Ty::Str => "str".into(),
-            Ty::Named(n) | Ty::Dyn(n) | Ty::Param(n) => {
-                n.rsplit("__").next().unwrap_or(&n).to_string()
-            }
+            Ty::Named(n) => super::hints::named_type(&n),
+            Ty::Param(n) => n,
+            Ty::Dyn(n) => format!("dyn {}", n.rsplit("__").next().unwrap_or(&n)),
             Ty::List(e) => format!("list<{}>", self.name(&e)),
             Ty::Map(k, v) => format!("map<{}, {}>", self.name(&k), self.name(&v)),
             Ty::Option(e) => format!("option<{}>", self.name(&e)),
@@ -950,19 +1326,6 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Two different records: branches yielding them are coerced to the
-    /// trait object their context expects, which lowering judges.
-    fn different_records(&mut self, a: &Ty, b: &Ty) -> bool {
-        match (self.resolve(a, false), self.resolve(b, false)) {
-            (Ty::Named(x), Ty::Named(y)) => {
-                x != y
-                    && self.reg.module.struct_def(&x).is_some()
-                    && self.reg.module.struct_def(&y).is_some()
-            }
-            _ => false,
-        }
-    }
-
     // ── Between `IrType` and `Ty` ──────────────────────────────────────────
 
     fn ty_from_ir(&mut self, t: &IrType) -> Ty {
@@ -1005,6 +1368,44 @@ impl<'a> Checker<'a> {
         self.hint_of(t).known()
     }
 
+    /// `t` for a builtin's argument judgment (`map_keys_diag`,
+    /// `deque_arg_diag`): `Infer` while it is still a variable, which
+    /// `ty_to_ir` would default to `i64` (an unannotated closure parameter
+    /// is one until its uses are seen).
+    fn ir_for_judgment(&mut self, t: &Ty) -> IrType {
+        match self.shallow(t) {
+            Ty::Var(_) => IrType::Infer,
+            _ => self.ty_to_ir(t).unwrap_or(IrType::Infer),
+        }
+    }
+
+    /// The checker's type for a runtime builtin's parameter, or `None` for
+    /// one judged on the lowered type (`RtParam::fits`). A container's
+    /// element is left open: the builtin reads any.
+    fn runtime_param_ty(&mut self, p: super::RtParam) -> Option<Ty> {
+        use super::RtParam;
+        Some(match p {
+            RtParam::I64 => Ty::Scalar(DType::I64),
+            RtParam::F64 => Ty::Scalar(DType::F64),
+            RtParam::Str => Ty::Str,
+            RtParam::IntList => Ty::List(Box::new(Ty::Scalar(DType::I64))),
+            RtParam::List => Ty::List(Box::new(self.fresh(Kind::Any))),
+            RtParam::Chan => Ty::Chan(Box::new(self.fresh(Kind::Any))),
+            RtParam::Task => Ty::Task(Box::new(self.fresh(Kind::Any))),
+            RtParam::Any => self.fresh_opaque(),
+            RtParam::Weak
+            | RtParam::Tensor
+            | RtParam::Word
+            | RtParam::Num
+            | RtParam::Float
+            | RtParam::IntOrBool
+            | RtParam::Elements
+            | RtParam::Sparse
+            | RtParam::Group
+            | RtParam::Function => return None,
+        })
+    }
+
     /// What lowering learns of `t`: a part the checker could not type is
     /// `Open` (lowering's own typing decides it); a part nothing in the
     /// program constrains at all is `i64`, the documented default for parts
@@ -1036,7 +1437,7 @@ impl<'a> Checker<'a> {
                 } else if let Some(fields) = self.reg.module.struct_def(&n) {
                     Hint::Known(IrType::Struct {
                         name: n.clone(),
-                        fields: fields.clone(),
+                        fields: fields.clone().into(),
                     })
                 } else {
                     Hint::Open
@@ -1130,20 +1531,407 @@ impl<'a> Checker<'a> {
 
     // ── Names ──────────────────────────────────────────────────────────────
 
+    fn local(&self, name: &str) -> Option<&Local> {
+        self.scopes.iter().rev().find_map(|s| s.get(name))
+    }
+
     fn lookup_local(&self, name: &str) -> Option<Ty> {
-        self.scopes.iter().rev().find_map(|s| s.get(name).cloned())
+        self.local(name).map(|l| l.ty.clone())
     }
 
     fn bind(&mut self, name: &str, t: Ty) {
+        self.bind_local(name, t.into());
+    }
+
+    /// Bind `name`, written at `at`.
+    fn bind_at(&mut self, at: Span, name: &str, t: Ty) {
+        self.keep_local(at, name, &t);
+        self.bind(name, t);
+    }
+
+    fn keep_local(&mut self, at: Span, name: &str, t: &Ty) {
+        if let Some(locals) = &mut self.locals {
+            locals.push((at.start.0, name.to_string(), t.clone()));
+        }
+    }
+
+    fn bind_local(&mut self, name: &str, l: Local) {
         if let Some(s) = self.scopes.last_mut() {
-            s.insert(name.to_string(), t);
+            s.insert(name.to_string(), l);
+        }
+    }
+
+    /// Bind parameter `index` of `callee`.
+    fn bind_param(&mut self, callee: &Callee, index: usize, name: &str, ast: &AstType, ty: Ty) {
+        let takes = takes(ast);
+        self.bind_local(
+            name,
+            Local {
+                slot: (takes != Takes::Ref || is_callback(ast)).then(|| Slot {
+                    callee: callee.clone(),
+                    index,
+                }),
+                mut_ref: takes == Takes::MutRef,
+                ..ty.into()
+            },
+        );
+    }
+
+    // ── Changes to parameters (`lost_writes`) ───────────────────────────────
+
+    /// The local `e` is stored in. Not through a list or a map: those are
+    /// shared, so a change inside one is not a change of the local.
+    fn place(&mut self, e: &AstExpr) -> Option<Place> {
+        match e {
+            AstExpr::Ident(id) => {
+                let local = self.local(&id.name)?.clone();
+                Some(Place {
+                    root: id.span,
+                    ty: local.ty.clone(),
+                    local,
+                    whole: true,
+                })
+            }
+            AstExpr::FieldAccess { base, field, .. } => {
+                let p = self.place(base)?;
+                let ty = match self.resolve_value(&p.ty) {
+                    Ty::Named(n) if !self.reg.module.generic_struct_names.contains(&n) => self
+                        .reg
+                        .module
+                        .struct_def(&n)
+                        .and_then(|d| d.iter().find(|(f, _)| f == field))
+                        .map(|(_, t)| t.clone())
+                        .map(|t| self.ty_from_ir(&t))
+                        .unwrap_or(Ty::Unknown),
+                    _ => Ty::Unknown,
+                };
+                Some(Place {
+                    ty,
+                    whole: false,
+                    ..p
+                })
+            }
+            AstExpr::TupleIndex { base, index, .. } => {
+                let p = self.place(base)?;
+                let ty = match self.resolve_value(&p.ty) {
+                    Ty::Tuple(ts) => ts.get(*index).cloned().unwrap_or(Ty::Unknown),
+                    _ => Ty::Unknown,
+                };
+                Some(Place {
+                    ty,
+                    whole: false,
+                    ..p
+                })
+            }
+            AstExpr::Index { base, .. } => {
+                let p = self.place(base)?;
+                match self.resolve_value(&p.ty) {
+                    Ty::Array(elem, _) => Some(Place {
+                        ty: *elem,
+                        whole: false,
+                        ..p
+                    }),
+                    _ => None,
+                }
+            }
+            AstExpr::Deref { expr, .. } | AstExpr::Unsafe { body: expr, .. } => self.place(expr),
+            _ => None,
+        }
+    }
+
+    /// This use of a parameter's name is not a read of its value.
+    fn not_a_read(&mut self, p: &Place) {
+        self.not_reads.insert((p.root.start.0, p.root.end.0));
+    }
+
+    /// `target = value` changes the parameter `target` is part of.
+    fn note_assignment(&mut self, target: &AstExpr, value: &AstExpr) {
+        self.assigning = None;
+        let Some(p) = self.place(target) else {
+            return;
+        };
+        let Some(slot) = p.local.slot.clone() else {
+            return;
+        };
+        // `r = other` for `val r = &mut c` gives the name another value.
+        if p.local.alias && matches!(target, AstExpr::Ident(_)) {
+            return;
+        }
+        self.writes.assign(&slot);
+        // A call in the value may do anything with what it is given.
+        let mut calls = false;
+        crate::pass::lint::walk_expr_tree(value, &mut |e: &AstExpr| {
+            calls |= matches!(e, AstExpr::Call { .. } | AstExpr::MethodCall { .. })
+        });
+        if !calls {
+            self.assigning = Some(slot);
+        }
+    }
+
+    /// `e` is given to the parameters `to`: one, or for a `dyn Trait` method
+    /// each implementation's. `receiver` when it is a method's `self`, which
+    /// is borrowed without writing `&mut`.
+    fn note_argument(
+        &mut self,
+        e: &AstExpr,
+        to: &[(Param, Takes)],
+        receiver: bool,
+        callbacks: std::ops::Range<usize>,
+    ) {
+        if to.is_empty() {
+            return;
+        }
+        let by_value: Vec<Param> = to
+            .iter()
+            .filter(|(_, t)| *t == Takes::Value)
+            .map(|(p, _)| p.clone())
+            .collect();
+        let (place, written) = match e {
+            AstExpr::RefMut { expr, .. } => (self.place(expr), true),
+            _ => (self.place(e), false),
+        };
+        if written || place.as_ref().is_some_and(|p| p.whole && p.local.mut_ref) {
+            if !by_value.is_empty() {
+                self.writes.lend(Lent {
+                    to: by_value.clone(),
+                    at: e.span(),
+                    written,
+                    callbacks,
+                });
+            }
+            // The loss, if any, is this call's; the caller's own caller is
+            // not told again.
+            if !by_value.is_empty() {
+                return;
+            }
+        }
+        let Some(p) = place else {
+            return;
+        };
+        let Some(slot) = p.local.slot.clone() else {
+            return;
+        };
+        if !(p.whole || written || receiver && by_value.is_empty()) {
+            return;
+        }
+        self.not_a_read(&p);
+        for (param, takes) in to {
+            self.writes.pass(&slot, param, *takes);
+        }
+    }
+
+    /// Parameter `index` of `decl`, called as `shown`. `full` is its mangled
+    /// name, which says which file declares it.
+    fn param_at(
+        &self,
+        decl: &AstFunction,
+        full: &str,
+        shown: &str,
+        index: usize,
+    ) -> Option<(Param, Takes)> {
+        let p = decl.params.get(index)?;
+        let here = super::declaring_module(full) == self.fn_module;
+        Some((
+            Param {
+                slot: Slot {
+                    callee: Callee::of(decl),
+                    index,
+                },
+                shown: shown.to_string(),
+                name: p.name.name.clone(),
+                declared: here.then(|| p.name.span.merge(p.ty.span())),
+            },
+            takes(&p.ty),
+        ))
+    }
+
+    /// The body of a literal callback is checked after its enclosing call.
+    /// Use the same identity here as when checking that body.
+    fn callback_params(&self, arg: &AstExpr) -> Option<Vec<(Param, Takes)>> {
+        match arg {
+            AstExpr::Ref { expr, .. } | AstExpr::RefMut { expr, .. } => self.callback_params(expr),
+            AstExpr::Lambda { params, span, .. } => {
+                let callee = Callee::closure(*span, self.fn_module.as_deref());
+                Some(closure_params(&callee, params))
+            }
+            AstExpr::Ident(id) => {
+                if let Some(local) = self.local(&id.name) {
+                    let mut ps = local.callable.clone()?;
+                    for (p, _) in &mut ps {
+                        p.shown.clone_from(&id.name);
+                    }
+                    return Some(ps);
+                }
+                let full = self.resolve_name(&id.name);
+                let decl = self.fn_decl(&full)?;
+                (0..decl.params.len())
+                    .map(|i| self.param_at(&decl, &full, &id.name, i))
+                    .collect()
+            }
+            _ => None,
+        }
+    }
+
+    /// What a call gives each parameter of `decls` (`note_argument`): the
+    /// function called, or every implementation of a trait's method. `skip`
+    /// is 1 for a method, whose `self` is not among the arguments.
+    fn note_arguments(
+        &mut self,
+        decls: &[(AstFunction, String)],
+        shown: &str,
+        skip: usize,
+        args: &[AstExpr],
+        named: &[(String, AstExpr)],
+    ) {
+        // A `..` splat leaves the positions to lowering.
+        if decls.is_empty() || args.iter().any(|a| matches!(a, AstExpr::Splat { .. })) {
+            return;
+        }
+        let mut callbacks = Vec::new();
+        for (decl, _) in decls {
+            for (index, p) in decl.params.iter().enumerate().skip(skip) {
+                if !is_callback(&p.ty) {
+                    continue;
+                }
+                let arg = args.get(index - skip).or_else(|| {
+                    named
+                        .iter()
+                        .find(|(n, _)| *n == p.name.name)
+                        .map(|(_, a)| a)
+                });
+                if let Some(params) = arg.and_then(|a| self.callback_params(a)) {
+                    callbacks.push(Callback {
+                        slot: Slot {
+                            callee: Callee::of(decl),
+                            index,
+                        },
+                        params,
+                    });
+                }
+            }
+        }
+        let callbacks = self.writes.callbacks(callbacks);
+        for (i, a) in args.iter().enumerate() {
+            let to: Vec<_> = decls
+                .iter()
+                .filter_map(|(d, full)| self.param_at(d, full, shown, i + skip))
+                .collect();
+            self.note_argument(a, &to, false, callbacks.clone());
+        }
+        for (name, a) in named {
+            let to: Vec<_> = decls
+                .iter()
+                .filter_map(|(d, full)| {
+                    let i = d.params.iter().position(|p| p.name.name == *name)?;
+                    self.param_at(d, full, shown, i)
+                })
+                .collect();
+            self.note_argument(a, &to, false, callbacks.clone());
+        }
+    }
+
+    /// The declaration of the function `resolved`, generic or not.
+    fn fn_decl(&self, resolved: &str) -> Option<AstFunction> {
+        self.reg
+            .generic_fns
+            .get(resolved)
+            .cloned()
+            .or_else(|| super::CURRENT_FN_ASTS.with(|m| m.borrow().get(resolved).cloned()))
+    }
+
+    /// The declarations `base.method(..)` can reach for a `base` of type
+    /// `b`, with their full names: an inherent method, the trait method the
+    /// type implements, every implementation for a trait object or a type
+    /// parameter, or a function whose first parameter takes the receiver.
+    fn method_decls(&mut self, b: &Ty, method: &str) -> Vec<(AstFunction, String)> {
+        let find = |mangled: &str| {
+            super::CURRENT_METHOD_ASTS
+                .with(|m| m.borrow().get(mangled).cloned())
+                .map(|d| (d, mangled.to_string()))
+        };
+        let named = |t: &IrType, n: &str| matches!(t, IrType::Struct { name, .. } | IrType::Enum { name, .. } if name == n);
+        let impls = self.reg.trait_dispatch.get(method);
+        let found: Vec<_> = match b {
+            Ty::Named(n) => find(&format!("{n}__{method}"))
+                .or_else(|| {
+                    impls?
+                        .iter()
+                        .find(|(t, _)| named(t, n))
+                        .and_then(|(_, mangled)| find(mangled))
+                })
+                .into_iter()
+                .collect(),
+            Ty::Dyn(_) | Ty::Param(_) => impls
+                .into_iter()
+                .flatten()
+                .filter_map(|(_, mangled)| find(mangled))
+                .collect(),
+            // A generic record is not modelled: its method is known when
+            // only one method has the name.
+            Ty::Unknown | Ty::Var(_) => super::CURRENT_METHOD_ASTS.with(|m| {
+                let suffix = format!("__{method}");
+                let m = m.borrow();
+                let mut all = m.iter().filter(|(k, _)| k.ends_with(&suffix));
+                match (all.next(), all.next()) {
+                    (Some((k, d)), None) => vec![(d.clone(), k.clone())],
+                    _ => Vec::new(),
+                }
+            }),
+            _ => Vec::new(),
+        };
+        if !found.is_empty() || !matches!(b, Ty::Named(_) | Ty::Scalar(_)) {
+            return found;
+        }
+        let resolved = self.resolve_name(method);
+        self.fn_decl(&resolved)
+            .map(|d| (d, resolved))
+            .into_iter()
+            .collect()
+    }
+
+    /// The calls whose change to an argument is lost, once every body is
+    /// known: E0101.
+    fn report_lost_writes(&mut self) {
+        for l in self.writes.lost() {
+            let (shown, name) = (&l.to.shown, &l.to.name);
+            let what = match &l.through {
+                None => format!("`{shown}` changes `{name}`, but takes it by value"),
+                Some((f, _)) => {
+                    format!("`{shown}` passes `{name}` on to `{f}`, which changes it, but takes it by value")
+                }
+            };
+            let label = if l.written {
+                "passed as `&mut`, but the parameter takes a value"
+            } else {
+                "this is a `&mut`, but the parameter takes a value"
+            };
+            let mut d = Diagnostic::error(format!("{what}: the change is lost"))
+                .with_code("E0101")
+                .with_primary_span(l.at.start.0, l.at.end.0, Some(label.into()));
+            if let Some(at) = l.to.declared {
+                d = d.with_secondary_span(
+                    at.start.0,
+                    at.end.0,
+                    Some(format!("`{name}` is declared by value here")),
+                );
+            }
+            let mut help = format!("declare `{name}` as `&mut` so the change reaches the caller");
+            if let Some((f, inner)) = &l.through {
+                if inner != name || f != shown {
+                    help.push_str(&format!(" (and `{inner}` of `{f}`, if it takes a value)"));
+                }
+            }
+            if l.written {
+                help.push_str(", or pass the value without `&mut`");
+            }
+            self.errors.push(d.with_help(help));
         }
     }
 
     /// The name lowering resolves an unqualified function, constant or type
     /// name to (see `Lowerer::resolve_unqualified_name`).
     fn resolve_name(&self, name: &str) -> String {
-        resolve_known_name(self.reg, name)
+        resolve_known_name(self.reg, name, &self.fn_full)
     }
 
     /// A name the program or the language knows as a value: a local in
@@ -1191,32 +1979,38 @@ impl<'a> Checker<'a> {
         Ty::Fn(ps, Box::new(r))
     }
 
-    /// Lowering's argument-count error (§4.2), judged here: `callee` was
-    /// given `given` arguments; it takes `required..=max`. The call's
-    /// declared signature, when it is one the ASTs hold, is the note.
-    fn arity_diag(
-        &self,
-        resolved: &str,
-        callee: &str,
-        required: usize,
-        max: usize,
-        given: usize,
-        span: Span,
-    ) -> Diagnostic {
-        let plural = |n: usize| if n == 1 { "argument" } else { "arguments" };
-        let takes = if required == max {
-            format!("{required} {}", plural(max))
-        } else {
-            format!("{required} to {max} arguments")
+    /// For each argument of a call of the function `full`, `shown` in the
+    /// program, the index of the parameter it goes to; the last of them were
+    /// given by `names`. `None` where that is not known: a callee without
+    /// declared parameters, `..` arguments, or a call that does not fit,
+    /// which is reported here.
+    fn argument_slots(
+        &mut self,
+        full: &str,
+        shown: &str,
+        args: &[AstExpr],
+        names: &[String],
+        call: Span,
+    ) -> Option<Vec<usize>> {
+        let declared = self.reg.fn_param_names.get(full)?;
+        let defaults = self.reg.fn_defaults.get(full);
+        let params = Params {
+            shown: &placed::written(shown),
+            full: Some(full),
+            names: declared.iter().map(String::as_str).collect(),
+            optional: (0..declared.len())
+                .map(|i| defaults.is_some_and(|d| matches!(d.get(i), Some(Some(_)))))
+                .collect(),
         };
-        let were = if given == 1 { "was" } else { "were" };
-        let mut diag =
-            Diagnostic::error(format!("`{callee}` takes {takes} but {given} {were} given"))
-                .with_primary_span(span.start.0, span.end.0, None);
-        if let Some(signature) = super::signature_of(resolved) {
-            diag = diag.with_note(format!("declared as `{signature}`"));
-        }
-        diag.with_code("E0109")
+        let placed = slots_of(&params, args, names, call);
+        self.reported(placed)?
+    }
+
+    /// What `judged` holds, its error reported.
+    fn reported<T>(&mut self, judged: Result<T, placed::Refusal>) -> Option<T> {
+        judged
+            .map_err(|(code, diag)| self.errors.push(diag.with_code(code)))
+            .ok()
     }
 
     /// Lowering's unknown-name error (§4.2), judged on this tree. `call`:
@@ -1259,6 +2053,28 @@ impl<'a> Checker<'a> {
                     })
                     .with_code("E0100");
             }
+        }
+        // `to_i64(x)` and `int(x)` are `x to i64`.
+        if let (Some((call_span, [_])), Some(ty)) = (call, super::hints::conversion(name)) {
+            let edits = vec![
+                Edit {
+                    start: span.start.0,
+                    end: span.end.0,
+                    replacement: "(".into(),
+                },
+                Edit {
+                    start: call_span.end.0,
+                    end: call_span.end.0,
+                    replacement: format!(" to {ty})"),
+                },
+            ];
+            return diag
+                .with_note("a `str` is read with `parse_i64` or `parse_f64`")
+                .with_fix(Fix {
+                    message: format!("a number is converted with `x to {ty}`"),
+                    edits,
+                })
+                .with_code("E0100");
         }
         if let Some((replacement, why)) = super::hints::foreign_name(name, call.is_some()) {
             if self.known_value_name(replacement) {
@@ -1307,6 +2123,8 @@ impl<'a> Checker<'a> {
             diag = diag.with_help(format!(
                 "`{name}` is defined in module `{module}` but is not `pub`; add `pub` to its definition to use it here"
             ));
+        } else if let Some(help) = dotted::method_hint(name) {
+            diag = diag.with_help(help);
         }
         diag.with_code("E0100")
     }
@@ -1336,12 +2154,13 @@ impl<'a> Checker<'a> {
         has_spread: bool,
         span: Span,
     ) {
-        let record = resolved.split("__").next().unwrap_or(resolved);
-        let defaults = self
-            .reg
-            .module
-            .struct_defaults(resolved)
-            .or_else(|| self.reg.module.struct_defaults(record))
+        let record = super::hints::record_name(resolved);
+        // An instance has the defaults of its generic record.
+        let generic = resolved.match_indices("__").map(|(i, _)| &resolved[..i]);
+        let defaults_of = |name| self.reg.module.struct_defaults(name);
+        let defaults = std::iter::once(resolved)
+            .chain(generic.filter(|base| super::is_generic_record(base)))
+            .find_map(defaults_of)
             .cloned();
         let has_default = |i: usize| {
             defaults
@@ -1437,7 +2256,7 @@ impl<'a> Checker<'a> {
         fields: &[(String, IrType)],
         at: Span,
     ) -> Diagnostic {
-        let record = record.split("__").next().unwrap_or(record);
+        let record = super::hints::record_name(record);
         let list = fields
             .iter()
             .map(|(n, _)| n.as_str())
@@ -1457,103 +2276,542 @@ impl<'a> Checker<'a> {
         diag.with_code("E0113")
     }
 
-    /// Lowering's exhaustiveness judgment (§4.2), on this tree: a `when` on
-    /// a choice the registries know, whose arms are all variant patterns
-    /// (no guard, no wildcard, no pattern the checker does not model),
-    /// handles every variant or not (E0210). Anything else is lowering's
-    /// and the pass's to judge.
-    fn when_exhaustive(&mut self, arms: &[AstWhenArm], span: Span, s: &Ty) {
-        let resolved = match self.resolve(s, false) {
-            Ty::Named(n) => n,
-            _ => return,
+    /// Each pattern of a `when` must fit the type of what is matched, and the
+    /// arms together every value of it (E0210). An arm with a guard counts
+    /// for none, unless the guard only tests patterns inside the arm's own.
+    fn check_arms(&mut self, scrutinee: &AstExpr, arms: &[AstWhenArm], span: Span, ty: &Ty) {
+        // `N` inside `some(N)` names the value, as it always has.
+        let inner = matches!(scrutinee, AstExpr::Ident(id)
+            if id.name.starts_with(crate::parser::PAYLOAD_PREFIX));
+        let pats: Vec<(bool, Option<Pat>)> = arms
+            .iter()
+            .map(|arm| {
+                let counts = arm.guard.is_none() || !arm.nested.is_empty();
+                if let Some(name) = bare_value(&arm.pattern).filter(|_| !inner) {
+                    if self.names_no_value(name, ty) {
+                        let at = arm.pattern_span;
+                        self.errors.push(
+                            self.unknown_name(name, at, None).with_help(
+                                "in a pattern, a name that begins with a capital letter is a variant or a constant; begin it with a small letter to name the value",
+                            ),
+                        );
+                        return (counts, None);
+                    }
+                }
+                (counts, self.pattern(&arm.pattern, ty, arm))
+            })
+            .collect();
+        self.note_payloads(scrutinee, arms);
+        // Nothing is said of what is not known.
+        let Some(rows) = pats
+            .into_iter()
+            .filter(|(counts, _)| *counts)
+            .map(|(_, pat)| pat)
+            .collect::<Option<Vec<Pat>>>()
+        else {
+            return;
         };
         if arms.is_empty() {
             return;
         }
-        let Some(variants) = self.reg.module.enum_def(&resolved).cloned() else {
+        let Some(missing) = coverage::missing(rows, ty, &mut |ty| self.shape(ty)) else {
             return;
         };
-        let mut handled: HashSet<usize> = HashSet::new();
-        for arm in arms {
-            if arm.guard.is_some() {
-                return;
-            }
-            let names: Vec<String> = match &arm.pattern {
-                AstWhenPattern::EnumVariant { enum_name, variant_name, .. } => {
-                    if enum_name != &resolved {
-                        // A name the checker does not resolve the same way,
-                        // or a bare binding: bundled up with it.
-                        return;
-                    }
-                    vec![variant_name.clone()]
-                }
-                AstWhenPattern::Or(alts) if alts.iter().all(|p| matches!(p, AstWhenPattern::EnumVariant { enum_name, .. } if enum_name == &resolved)) => {
-                    alts.iter()
-                        .filter_map(|p| match p {
-                            AstWhenPattern::EnumVariant { variant_name, .. } => Some(variant_name.clone()),
-                            _ => None,
-                        })
-                        .collect()
-                }
-                AstWhenPattern::Wildcard
-                | AstWhenPattern::OptionSome { .. }
-                | AstWhenPattern::OptionNone
-                | AstWhenPattern::ResultOk { .. }
-                | AstWhenPattern::ResultErr { .. }
-                | AstWhenPattern::Or(_)
-                | AstWhenPattern::IntLit(_)
-                | AstWhenPattern::FloatLit(_)
-                | AstWhenPattern::BoolLit(_)
-                | AstWhenPattern::StringLit(_)
-                | AstWhenPattern::Tuple(_)
-                | AstWhenPattern::Range { .. }
-                | AstWhenPattern::Slice { .. }
-                | AstWhenPattern::Binding { .. }
-                | AstWhenPattern::Struct { .. } => return,
-            };
-            for name in &names {
-                match variants.iter().position(|v| v == name) {
-                    Some(i) => {
-                        handled.insert(i);
-                    }
-                    // An arm naming what the choice has no variant of:
-                    // lowering's E0122 is on its way.
-                    None => return,
-                }
-            }
-        }
-        let missing: Vec<String> = variants
+        // A nested pattern becomes an inner `when` with no keyword of its
+        // own. Its synthetic scrutinee carries the original pattern's span.
+        let at = match scrutinee {
+            AstExpr::Ident(id) if id.name.starts_with(crate::parser::PAYLOAD_PREFIX) => id.span,
+            _ => Span::new(span.start.0, (span.start.0 + 4).min(span.end.0)),
+        };
+        let values: Vec<String> = missing
+            .values
             .iter()
-            .enumerate()
-            .filter(|(i, _)| !handled.contains(i))
-            .map(|(_, v)| format!("`{resolved}.{v}`"))
+            .map(|v| format!("`{}`", self.written_whole(scrutinee, v)))
             .collect();
-        if missing.is_empty() {
-            return;
+        let example = if missing.example { ", for example" } else { "" };
+        self.errors.push(
+            Diagnostic::error(format!(
+                "this `when` does not handle {}{example}",
+                values.join(", ")
+            ))
+            .with_help("add an arm for each, or a `_ =>` arm for the rest")
+            .with_primary_span(at.start.0, at.end.0, None)
+            .with_code("E0210"),
+        );
+    }
+
+    fn note_payloads(&mut self, scrutinee: &AstExpr, arms: &[AstWhenArm]) {
+        use AstWhenPattern as P;
+        let outer = match scrutinee {
+            AstExpr::Ident(id) if self.held.contains_key(&id.name) => Some(id.name.clone()),
+            _ => None,
+        };
+        for arm in arms {
+            let mut pattern = &arm.pattern;
+            while let P::Binding { pattern: inner, .. } = pattern {
+                pattern = inner;
+            }
+            let (case, names) = match pattern {
+                P::OptionSome { binding } => ("some".to_string(), binding.as_slice()),
+                P::ResultOk { binding } => ("ok".to_string(), binding.as_slice()),
+                P::ResultErr { binding } => ("err".to_string(), binding.as_slice()),
+                P::EnumVariant {
+                    enum_name,
+                    variant_name,
+                    bindings,
+                } => {
+                    let written = match enum_name.is_empty() {
+                        true => variant_name.clone(),
+                        false => format!("{}.{variant_name}", enum_name.replace("__", ".")),
+                    };
+                    (written, bindings.as_slice())
+                }
+                _ => continue,
+            };
+            for (at, name) in names.iter().enumerate() {
+                if name.starts_with(crate::parser::PAYLOAD_PREFIX) {
+                    let held = Held {
+                        case: case.clone(),
+                        at,
+                        width: names.len(),
+                        outer: outer.clone(),
+                    };
+                    self.held.insert(name.clone(), held);
+                }
+            }
         }
-        let mut diag = Diagnostic::error(format!(
-            "this `when` does not handle {}",
-            missing.join(", ")
+    }
+
+    /// `value`, left out by a `when` on `scrutinee`, as the program would
+    /// write it: `some(none)`, where `scrutinee` is what a `some(..)` holds.
+    fn written_whole(&self, scrutinee: &AstExpr, value: &coverage::Value) -> String {
+        let name = |e: &AstExpr| match e {
+            AstExpr::Ident(id) if self.held.contains_key(&id.name) => Some(id.name.clone()),
+            _ => None,
+        };
+        let mut parts: Vec<(String, String)> = match scrutinee {
+            AstExpr::Tuple { elements, .. } => elements
+                .iter()
+                .filter_map(name)
+                .zip(value.parts.iter().cloned())
+                .collect(),
+            one => name(one)
+                .map(|n| (n, value.text.clone()))
+                .into_iter()
+                .collect(),
+        };
+        let mut text = value.text.clone();
+        while let Some(held) = parts.first().and_then(|(n, _)| self.held.get(n)) {
+            let mut whole = vec!["_".to_string(); held.width];
+            for (name, part) in &parts {
+                if let Some(h) = self.held.get(name) {
+                    whole[h.at] = part.clone();
+                }
+            }
+            text = format!("{}({})", held.case, whole.join(", "));
+            parts = held
+                .outer
+                .iter()
+                .map(|o| (o.clone(), text.clone()))
+                .collect();
+        }
+        text
+    }
+
+    /// What values of type `ty` are made of, for the arms that match them.
+    fn shape(&mut self, ty: &Ty) -> Shape<Ty> {
+        let ty = self.resolve(ty, true);
+        match self.behind_mut(ty) {
+            Ty::Scalar(DType::Bool) => Shape::Cases(vec![
+                ("false".to_string(), Vec::new()),
+                ("true".to_string(), Vec::new()),
+            ]),
+            Ty::Scalar(DType::F32 | DType::F64) => Shape::Endless(&["0.0", "1.0", "2.0", "0.5"]),
+            Ty::Scalar(d) => {
+                let (low, high) = whole_range(d);
+                Shape::Numbers(low, high)
+            }
+            Ty::Str => Shape::Endless(&["\"\"", "\"a\"", "\"b\"", "\"other\""]),
+            Ty::Option(e) => Shape::Cases(vec![
+                ("some".to_string(), vec![*e]),
+                ("none".to_string(), Vec::new()),
+            ]),
+            Ty::Result(ok, err) => Shape::Cases(vec![
+                ("ok".to_string(), vec![*ok]),
+                ("err".to_string(), vec![*err]),
+            ]),
+            Ty::Tuple(parts) => Shape::Tuple(parts),
+            Ty::List(e) => Shape::List(*e),
+            Ty::Array(e, len) => Shape::Array(*e, len),
+            Ty::Named(n) => {
+                let shown = self.name(&Ty::Named(n.clone()));
+                if let Some(variants) = self.reg.module.enum_def(&n).cloned() {
+                    let fields = self
+                        .reg
+                        .module
+                        .enum_variant_fields(&n)
+                        .cloned()
+                        .unwrap_or_default();
+                    return Shape::Cases(
+                        variants
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                let parts = fields.get(i).map_or(&[][..], Vec::as_slice);
+                                let parts = parts.iter().map(|f| self.ty_from_ir(f)).collect();
+                                (format!("{shown}.{v}"), parts)
+                            })
+                            .collect(),
+                    );
+                }
+                match self.reg.module.struct_def(&n).cloned() {
+                    Some(def) => {
+                        let fields = def
+                            .iter()
+                            .map(|(f, t)| (f.clone(), self.ty_from_ir(t)))
+                            .collect();
+                        Shape::Record(shown, fields)
+                    }
+                    None => Shape::Unknown,
+                }
+            }
+            _ => Shape::Unknown,
+        }
+    }
+
+    /// `p` against a value of type `ty`, for `coverage`; `None` when that is
+    /// not known, or after an error: `p` cannot match such a value.
+    fn pattern(&mut self, p: &AstWhenPattern, ty: &Ty, arm: &AstWhenArm) -> Option<Pat> {
+        use AstWhenPattern as P;
+        let ty = self.resolve(ty, true);
+        let ty = self.behind_mut(ty);
+        match p {
+            P::Wildcard => return Some(Pat::Any),
+            P::Binding { pattern, .. } => return self.pattern(pattern, &ty, arm),
+            P::Or(any) => {
+                let any: Vec<Option<Pat>> = any.iter().map(|p| self.pattern(p, &ty, arm)).collect();
+                return any.into_iter().collect::<Option<Vec<Pat>>>().map(Pat::Or);
+            }
+            P::EnumVariant {
+                enum_name,
+                variant_name,
+                bindings,
+            } if enum_name.is_empty() && bindings.is_empty() => {
+                if !crate::parser::names_a_value(variant_name) {
+                    return Some(Pat::Any);
+                }
+                match &ty {
+                    Ty::Var(_) | Ty::Unknown | Ty::Param(_) => return None,
+                    Ty::Named(n) if self.reg.module.enum_def(n).is_some() => {}
+                    // Any other value has no variants: it is a name, unless
+                    // it was meant for one of a choice of this file.
+                    _ if self.own_variant(variant_name) => {}
+                    _ => return Some(Pat::Any),
+                }
+            }
+            _ => {}
+        }
+        if matches!(ty, Ty::Var(_) | Ty::Unknown | Ty::Param(_) | Ty::Other(_)) {
+            return None;
+        }
+        let at = arm.pattern_span;
+        let payload = |this: &mut Self, name: &Option<String>, ty: &Ty| {
+            let nested = name
+                .as_ref()
+                .and_then(|n| arm.nested.iter().find(|(m, _)| m == n));
+            match nested {
+                Some((_, p)) => this.pattern(p, ty, arm),
+                None => Some(Pat::Any),
+            }
+        };
+        match (p, &ty) {
+            (P::IntLit(n), Ty::Scalar(d)) if !d.is_float() && *d != DType::Bool => {
+                let n = self.in_range(*n, *d, at)?;
+                Some(Pat::Numbers(n, n))
+            }
+            (P::Range { lo, hi }, Ty::Scalar(d)) if !d.is_float() && *d != DType::Bool => {
+                let lo = self.in_range(*lo, *d, at)?;
+                let hi = self.in_range(*hi, *d, at)?;
+                if lo > hi {
+                    self.errors.push(
+                        Diagnostic::error(format!("the range `{lo}..={hi}` matches nothing"))
+                            .with_code("E0124")
+                            .with_primary_span(at.start.0, at.end.0, None)
+                            .with_note(format!(
+                                "a hexadecimal number above {} is negative as `{d}`",
+                                i64::MAX
+                            )),
+                    );
+                    return None;
+                }
+                Some(Pat::Numbers(lo, hi))
+            }
+            (P::FloatLit(f), Ty::Scalar(d)) if d.is_float() => Some(Pat::One(format!("{f:?}"))),
+            (P::FloatRange { lo, hi }, Ty::Scalar(d)) if d.is_float() => {
+                Some(Pat::One(format!("{lo:?}..={hi:?}")))
+            }
+            (P::BoolLit(b), Ty::Scalar(DType::Bool)) => {
+                Some(Pat::Case(usize::from(*b), Vec::new()))
+            }
+            (P::StringLit(s), Ty::Str) => Some(Pat::One(format!("{s:?}"))),
+            (P::OptionSome { binding }, Ty::Option(e)) => {
+                Some(Pat::Case(0, vec![payload(self, binding, e)?]))
+            }
+            (P::OptionNone, Ty::Option(_)) => Some(Pat::Case(1, Vec::new())),
+            (P::ResultOk { binding }, Ty::Result(ok, _)) => {
+                Some(Pat::Case(0, vec![payload(self, binding, ok)?]))
+            }
+            (P::ResultErr { binding }, Ty::Result(_, err)) => {
+                Some(Pat::Case(1, vec![payload(self, binding, err)?]))
+            }
+            (P::Tuple(parts), Ty::Tuple(_) | Ty::Named(_)) if self.parts_of(&ty).is_some() => {
+                let tys = self.parts_of(&ty)?;
+                if parts.len() != tys.len() {
+                    let shown = self.name(&ty);
+                    self.errors.push(
+                        Diagnostic::error(coverage::wrong_count(parts.len(), &shown, tys.len()))
+                            .with_code("E0125")
+                            .with_primary_span(at.start.0, at.end.0, None),
+                    );
+                    return None;
+                }
+                let parts: Vec<Option<Pat>> = parts
+                    .iter()
+                    .zip(tys)
+                    .map(|(p, ty)| self.pattern(p, &ty, arm))
+                    .collect();
+                parts
+                    .into_iter()
+                    .collect::<Option<Vec<Pat>>>()
+                    .map(Pat::All)
+            }
+            (P::Slice { prefix, rest }, Ty::List(e) | Ty::Array(e, _)) => {
+                if let Ty::Array(_, len) = &ty {
+                    if prefix.len() > *len || (rest.is_none() && prefix.len() < *len) {
+                        let shown = self.name(&ty);
+                        self.errors.push(
+                            Diagnostic::error(coverage::wrong_count(prefix.len(), &shown, *len))
+                                .with_code("E0125")
+                                .with_primary_span(at.start.0, at.end.0, None),
+                        );
+                        return None;
+                    }
+                }
+                let items: Vec<Option<Pat>> =
+                    prefix.iter().map(|p| self.pattern(p, e, arm)).collect();
+                let items = items.into_iter().collect::<Option<Vec<Pat>>>()?;
+                Some(Pat::Items(items, rest.is_some()))
+            }
+            (
+                P::EnumVariant {
+                    enum_name,
+                    variant_name,
+                    bindings,
+                },
+                Ty::Named(n),
+            ) if self.reg.module.enum_def(n).is_some() && self.is_type(enum_name, n) => {
+                let variants = self.reg.module.enum_def(n).cloned().unwrap_or_default();
+                let shown = self.name(&ty);
+                let Some(variant) = variants.iter().position(|v| v == variant_name) else {
+                    self.errors.push(
+                        Diagnostic::error(format!("`{shown}` has no variant `{variant_name}`"))
+                            .with_code("E0122")
+                            .with_primary_span(at.start.0, at.end.0, None),
+                    );
+                    return None;
+                };
+                let fields = self
+                    .reg
+                    .module
+                    .enum_variant_fields(n)
+                    .and_then(|f| f.get(variant).cloned())
+                    .unwrap_or_default();
+                if bindings.len() > fields.len() {
+                    self.errors.push(
+                        Diagnostic::error(coverage::wrong_payload(
+                            &format!("{shown}.{variant_name}"),
+                            fields.len(),
+                            bindings.len(),
+                        ))
+                        .with_code("E0125")
+                        .with_primary_span(at.start.0, at.end.0, None),
+                    );
+                    return None;
+                }
+                let parts: Vec<Option<Pat>> = bindings
+                    .iter()
+                    .zip(&fields)
+                    .map(|(b, f)| {
+                        let f = self.ty_from_ir(f);
+                        payload(self, &Some(b.clone()), &f)
+                    })
+                    .collect();
+                let parts = parts.into_iter().collect::<Option<Vec<Pat>>>()?;
+                Some(Pat::Case(variant, parts))
+            }
+            (
+                P::Struct {
+                    struct_name,
+                    fields,
+                    ..
+                },
+                Ty::Named(n),
+            ) if self.reg.module.struct_def(n).is_some() && self.is_type(struct_name, n) => {
+                let def = self.reg.module.struct_def(n).cloned().unwrap_or_default();
+                let mut parts = vec![Some(Pat::Any); def.len()];
+                for (field, p) in fields {
+                    let Some(i) = def.iter().position(|(f, _)| f == field) else {
+                        let d = self.no_such_field(n, field, &def, at);
+                        self.errors.push(d);
+                        return None;
+                    };
+                    let ty = self.ty_from_ir(&def[i].1);
+                    parts[i] = self.pattern(p, &ty, arm);
+                }
+                parts
+                    .into_iter()
+                    .collect::<Option<Vec<Pat>>>()
+                    .map(Pat::All)
+            }
+            _ => {
+                let shown = self.name(&ty);
+                let mut d = Diagnostic::error(coverage::cannot_match(p, &shown))
+                    .with_code("E0124")
+                    .with_primary_span(at.start.0, at.end.0, None);
+                match (p, &ty) {
+                    (P::IntLit(n), Ty::Scalar(d2)) if d2.is_float() => {
+                        d = d.with_help(format!("write `{n}.0`"));
+                    }
+                    (P::Range { lo, hi }, Ty::Scalar(d2)) if d2.is_float() => {
+                        d = d.with_help(format!("write `{lo}.0..={hi}.0`"));
+                    }
+                    _ => {}
+                }
+                self.errors.push(d);
+                None
+            }
+        }
+    }
+
+    /// The types of the parts of a tuple, or of a record's fields in order.
+    fn parts_of(&mut self, ty: &Ty) -> Option<Vec<Ty>> {
+        match ty {
+            Ty::Tuple(parts) => Some(parts.clone()),
+            Ty::Named(n) => {
+                let fields = self.reg.module.struct_def(n)?.clone();
+                Some(fields.iter().map(|(_, ty)| self.ty_from_ir(ty)).collect())
+            }
+            _ => None,
+        }
+    }
+
+    /// The types that `val (a, b) = whole` gives `names`. E0124 for a value
+    /// that has no parts, E0125 for one that has more or fewer.
+    fn taken_apart(&mut self, whole: &Ty, names: &[Ident], at: Span) -> Vec<Ty> {
+        let ty = self.resolve_value(whole);
+        let unknown = vec![Ty::Unknown; names.len()];
+        let parts = self.parts_of(&ty);
+        match (&parts, &ty) {
+            (Some(parts), _) if parts.len() == names.len() => return parts.clone(),
+            (None, Ty::Var(_) | Ty::Unknown | Ty::Param(_) | Ty::Other(_)) => return unknown,
+            _ => {}
+        }
+        let mut d = coverage::wrong_names(names.len(), &self.name(&ty), parts.map(|p| p.len()))
+            .with_primary_span(at.start.0, at.end.0, None);
+        if matches!(ty, Ty::List(_) | Ty::Array(..)) {
+            d = d.with_help("take the elements by their index, as in `xs[0]`");
+        }
+        self.errors.push(d);
+        unknown
+    }
+
+    /// What a `for` over a `listed` takes on each pass. E0124 for a type
+    /// that it cannot go through.
+    fn passed_through(&mut self, listed: &Ty, at: Span) -> Ty {
+        let help = match self.resolve_value(listed) {
+            Ty::List(e) | Ty::Array(e, _) => return *e,
+            // Its bytes.
+            Ty::Str => return Ty::Scalar(DType::I64),
+            Ty::Var(_) | Ty::Unknown | Ty::Param(_) | Ty::Other(_) => return Ty::Unknown,
+            Ty::Map(..) => {
+                "`map_entries(m)` lists the keys of a map `m` with their values, `map_keys(m)` only the keys"
+            }
+            Ty::Option(_) => "`if let some(x) = ..` takes the value out, if there is one",
+            Ty::Chan(_) => "`recv(c)` takes the next value from a channel `c`",
+            _ => "",
+        };
+        let shown = self.name(listed);
+        let mut d = Diagnostic::error(format!(
+            "`for` cannot iterate `{shown}`: it needs a list, a range or a str"
         ))
-        .with_help("add an arm for each, or a `_ =>` arm for the rest");
-        // The `when` keyword is what the pass points at.
-        let at = std::cmp::min(span.start.0 + 4, span.end.0);
-        diag = diag.with_primary_span(span.start.0, at, None);
-        self.errors.push(diag.with_code("E0210"));
+        .with_code("E0124")
+        .with_primary_span(at.start.0, at.end.0, None);
+        if !help.is_empty() {
+            d = d.with_help(help);
+        }
+        self.errors.push(d);
+        Ty::Unknown
+    }
+
+    /// Whether a choice declared in the file being checked has the variant.
+    fn own_variant(&self, name: &str) -> bool {
+        self.reg
+            .module
+            .enum_defs
+            .iter()
+            .any(|(choice, (variants, _))| {
+                super::declaring_module(choice) == self.fn_module
+                    && variants.iter().any(|v| v == name)
+            })
+    }
+
+    /// Whether `name`, alone in a pattern for a value of type `ty`, is neither
+    /// a variant nor a constant (those are compared with by now).
+    fn names_no_value(&mut self, name: &str, ty: &Ty) -> bool {
+        let ty = self.resolve(ty, true);
+        match self.behind_mut(ty) {
+            Ty::Var(_) | Ty::Unknown | Ty::Param(_) => false,
+            Ty::Named(n) if self.reg.module.enum_def(&n).is_some() => false,
+            _ => !self.own_variant(name),
+        }
+    }
+
+    /// Whether `written`, the type a pattern names, is the type `actual`. A
+    /// variant written alone names none.
+    fn is_type(&self, written: &str, actual: &str) -> bool {
+        if written.is_empty() || written == actual {
+            return true;
+        }
+        let known = self.resolve_name(written);
+        // `Box { .. }` matches a `Box<i64>`, whose name is `Box__i64`.
+        known == actual
+            || actual
+                .strip_prefix(known.as_str())
+                .is_some_and(|args| args.starts_with("__"))
+    }
+
+    /// A number no value of type `d` equals: it was cut to the bits the type
+    /// has, and matched another.
+    /// `n` as a value of `d`.
+    fn in_range(&mut self, n: PatternNumber, d: DType, at: Span) -> Option<i128> {
+        let (low, high) = whole_range(d);
+        let n = n.of(d == DType::I64);
+        if (low..=high).contains(&n) {
+            return Some(n);
+        }
+        self.errors.push(
+            Diagnostic::error(format!("`{n}` is not a value of `{d}`"))
+                .with_code("E0124")
+                .with_primary_span(at.start.0, at.end.0, None)
+                .with_help(format!("`{d}` holds {low} to {high}")),
+        );
+        None
     }
 
     // ── Functions ──────────────────────────────────────────────────────────
 
     fn check_function(&mut self, f: &AstFunction) {
-        self.type_params = f
-            .type_params
-            .iter()
-            .map(|p| match p {
-                crate::parser::ast::AstGenericParam::Type(n, _, _) => n.clone(),
-                crate::parser::ast::AstGenericParam::Hkt(n, _, _, _) => n.clone(),
-                crate::parser::ast::AstGenericParam::Const { name, .. } => name.clone(),
-            })
-            .collect();
+        self.type_params = type_param_names(&f.type_params);
         self.fn_name = f
             .name
             .name
@@ -1561,6 +2819,9 @@ impl<'a> Checker<'a> {
             .next()
             .unwrap_or(&f.name.name)
             .to_string();
+        self.fn_module = super::declaring_module(&f.name.name);
+        self.fn_full = f.name.name.clone();
+        let _code = super::code_of(&self.fn_full);
         self.scopes = vec![HashMap::new()];
         for tp in &f.type_params {
             if let crate::parser::ast::AstGenericParam::Const { name, .. } = tp {
@@ -1568,9 +2829,10 @@ impl<'a> Checker<'a> {
                 self.bind(name, cty);
             }
         }
-        for p in &f.params {
+        let callee = Callee::of(f);
+        for (i, p) in f.params.iter().enumerate() {
             let t = self.ast_ty(&p.ty);
-            self.bind(&p.name.name, t);
+            self.bind_param(&callee, i, &p.name.name, &p.ty, t);
         }
         // An `async def`'s body returns its declared type; the call returns
         // a task of it (the registries say so).
@@ -1580,9 +2842,14 @@ impl<'a> Checker<'a> {
         if let Some(tail) = &f.body.tail {
             if returns_value(&f.return_ty) {
                 self.using(tail);
+            } else if !matches!(&f.return_ty, AstType::Named(n, _) if n == "Infer") {
+                self.discarding(tail);
             }
         }
-        let body = self.infer_block(&f.body);
+        let tail_ty = returns_value(&f.return_ty).then(|| ret.clone());
+        let body = self.infer_block_expecting(&f.body, tail_ty.as_ref());
+        self.asked.clear();
+        self.expected_arrays.clear();
         let inferred_return = matches!(&f.return_ty, AstType::Named(n, _) if n == "Infer");
         if let Some(tail) = &f.body.tail {
             // A value-returning function's tail is its result. `unit`
@@ -1599,34 +2866,442 @@ impl<'a> Checker<'a> {
                 self.unify(&body, &ret, tail.span(), Why::Return);
             }
         }
+        // `def f() { compute(2) }`: `f` gives back nothing, so the last call's
+        // value is lost (#204). `println(..)` and other built-ins run for
+        // their effect.
+        if !returns_value(&f.return_ty) && !inferred_return {
+            if let Some(tail) = &f.body.tail {
+                self.unit_tail(tail, &f.return_ty);
+            }
+        }
         if inferred_return {
             self.solved_returns.push((f.name.name.clone(), ret.clone()));
         }
         self.check_reads();
         self.scopes.clear();
+        self.not_reads.clear();
+        self.discarded.clear();
         self.ret = None;
         self.ret_span = None;
         self.type_params.clear();
     }
 
+    /// E0202 for each value a function that returns nothing ends with: a call
+    /// of a program function that returns one, on any branch.
+    fn unit_tail(&mut self, e: &AstExpr, ret: &AstType) {
+        let (span, callee) = match e {
+            AstExpr::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                for b in std::iter::once(then_block).chain(else_block) {
+                    if let Some(tail) = &b.tail {
+                        self.unit_tail(tail, ret);
+                    }
+                }
+                return;
+            }
+            AstExpr::Block(b) | AstExpr::Mask { body: b, .. } => {
+                if let Some(tail) = &b.tail {
+                    self.unit_tail(tail, ret);
+                }
+                return;
+            }
+            AstExpr::When { arms, .. } => {
+                for arm in arms {
+                    self.unit_tail(&arm.body, ret);
+                }
+                return;
+            }
+            AstExpr::Unsafe { body, .. } => return self.unit_tail(body, ret),
+            AstExpr::Call { callee, span, .. } => {
+                let resolved = self.resolve_name(&callee.name);
+                if self.fn_decl(&resolved).is_none() {
+                    return;
+                }
+                let shown = callee.name.rsplit("__").next().unwrap_or(&callee.name);
+                (*span, shown.to_string())
+            }
+            AstExpr::MethodCall { method, span, .. } => {
+                let known = super::CURRENT_METHOD_ASTS.with(|m| {
+                    let suffix = format!("__{method}");
+                    m.borrow().keys().any(|k| k.ends_with(&suffix))
+                }) || self.fn_decl(&self.resolve_name(method)).is_some();
+                if !known {
+                    return;
+                }
+                (*span, method.clone())
+            }
+            _ => return,
+        };
+        let at = (span.start.0, span.end.0);
+        let Some(t) = self
+            .recorded
+            .iter()
+            .rev()
+            .find(|(s, _)| *s == at)
+            .map(|(_, t)| t.clone())
+        else {
+            return;
+        };
+        let t = self.resolve(&t, true);
+        let unit = matches!(&t, Ty::Tuple(ts) if ts.is_empty())
+            || matches!(&t, Ty::Named(n) if n == "unit" || n == "never");
+        if unit || matches!(t, Ty::Unknown | Ty::Var(_) | Ty::Param(_)) {
+            return;
+        }
+        let name = self.fn_name.clone();
+        let shown = self.name(&t);
+        let mut d = Diagnostic::error(format!(
+            "`{name}` returns nothing, so the `{shown}` that `{callee}` gives back is lost"
+        ))
+        .with_code("E0202")
+        .with_primary_span(
+            span.start.0,
+            span.end.0,
+            Some("this value is dropped".into()),
+        );
+        let r = ret.span();
+        if r.end.0 > r.start.0 {
+            d = d.with_secondary_span(r.start.0, r.end.0, Some("the return type is `unit`".into()));
+        }
+        self.errors.push(
+            d.with_fix(Fix::insert(
+                "end the line with `;` to call it for its effect".to_string(),
+                span.end.0,
+                ";".to_string(),
+            ))
+            .with_help(format!("or declare the result: `-> {shown}`")),
+        );
+    }
+
     // ── Statements ─────────────────────────────────────────────────────────
 
     fn infer_block(&mut self, b: &AstBlock) -> Ty {
+        self.infer_block_expecting(b, None)
+    }
+
+    /// `infer_block` for a block whose value must have type `expected`.
+    fn infer_block_expecting(&mut self, b: &AstBlock, expected: Option<&Ty>) -> Ty {
         self.scopes.push(HashMap::new());
         for s in &b.stmts {
             self.check_stmt(s);
         }
         let t = match &b.tail {
-            Some(e) => self.infer(e),
+            Some(e) => {
+                if let Some(want) = expected {
+                    self.ask_for(e, want);
+                }
+                self.infer(e)
+            }
             None => Ty::Unknown,
         };
         self.scopes.pop();
         t
     }
 
+    /// The type of what the place `target` holds, found without reading it.
+    fn held_at(&mut self, target: &AstExpr) -> Option<Ty> {
+        let held = match target {
+            AstExpr::Ident(id) => match self.lookup_local(&id.name) {
+                Some(t) => t,
+                None => {
+                    let (_, t) = self.reg.module.state_slot(&id.name)?;
+                    let t = t.clone();
+                    self.ty_from_ir(&t)
+                }
+            },
+            AstExpr::Deref { expr, .. } => self.held_at(expr)?,
+            AstExpr::FieldAccess { base, field, .. } => match self.held_at(base)? {
+                Ty::Named(n) => {
+                    let fields = self.reg.module.struct_def(&n)?;
+                    let (_, t) = fields.iter().find(|(name, _)| name == field)?;
+                    let t = t.clone();
+                    self.ty_from_ir(&t)
+                }
+                _ => return None,
+            },
+            AstExpr::TupleIndex { base, index, .. } => match self.held_at(base)? {
+                Ty::Tuple(ts) => ts.get(*index)?.clone(),
+                _ => return None,
+            },
+            AstExpr::Index { base, .. } => match self.held_at(base)? {
+                Ty::List(e) | Ty::Array(e, _) => *e,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(self.resolve_value(&held))
+    }
+
+    /// The type of the ways through `e`, each the type of its value and
+    /// where that is: what the program asks for there, or one type they
+    /// share. Records of different types make a trait object, when one trait
+    /// fits them all, as the elements of a list do. They were read as the
+    /// first of them, whatever they were.
+    fn join_ways(&mut self, e: Span, ways: &[(Ty, Span)]) -> Ty {
+        let at = (e.start.0, e.end.0);
+        let asked = self.asked.remove(&at);
+        if self.discarded.contains(&at) {
+            return Ty::Unknown;
+        }
+        if let Some(asked) = asked {
+            for (t, span) in ways {
+                self.unify(t, &asked, *span, Why::Annotation);
+            }
+            return asked;
+        }
+        // One that never gets to its end, as `panic(..)`, has no type.
+        let types: Vec<Ty> = ways
+            .iter()
+            .map(|(t, _)| t.clone())
+            .filter(|t| !matches!(t, Ty::Unknown))
+            .collect();
+        match self.common_trait(&types) {
+            Ok(Some(object)) => return object,
+            Ok(None) => {}
+            Err(traits) => {
+                let choices = traits
+                    .iter()
+                    .map(|t| format!("`dyn {t}`"))
+                    .collect::<Vec<_>>()
+                    .join(" or ");
+                self.errors.push(
+                    Diagnostic::error(
+                        "the branches give different types, and more than one trait fits them all"
+                            .to_string(),
+                    )
+                    .with_code("E0208")
+                    .with_primary_span(e.start.0, e.end.0, None)
+                    .with_help(format!("say which one: annotate the value as {choices}")),
+                );
+                return Ty::Unknown;
+            }
+        }
+        let mut ways = ways.iter();
+        let Some((first, _)) = ways.next() else {
+            return Ty::Unknown;
+        };
+        let mut joined = first.clone();
+        for (t, span) in ways {
+            self.unify(t, &joined, *span, Why::Branch);
+            joined = self.join(&joined, t);
+        }
+        joined
+    }
+
+    /// The type of what `some(e)`, `ok(e)` or `err(e)` holds: `e`'s, or what
+    /// the program asks for there.
+    fn infer_held(&mut self, e: &AstExpr) -> Ty {
+        let asked = self.asked_here.take();
+        let t = self.infer_value(e);
+        match asked {
+            Some(asked) => {
+                self.unify(&t, &asked, e.span(), Why::Annotation);
+                asked
+            }
+            None => t,
+        }
+    }
+
+    /// The type of `e`, where the program asks for an `expected`.
+    fn infer_asked(&mut self, e: &AstExpr, expected: &Ty) -> Ty {
+        self.ask_for(e, expected);
+        self.infer(e)
+    }
+
+    /// The program asks for an `expected` at `e`. Where that holds trait
+    /// objects, the elements of a `list(...)` call and the branches of an
+    /// `if` are checked against it. Without this they were unified with each
+    /// other first, so `val xs: list<dyn Shape> = list(Circle {}, Square {})`
+    /// was rejected as a mixed list before the annotation was seen.
+    fn ask_for(&mut self, e: &AstExpr, expected: &Ty) {
+        fn has_dyn(t: &Ty) -> bool {
+            match t {
+                Ty::Dyn(_) => true,
+                Ty::List(e) | Ty::Array(e, _) => has_dyn(e),
+                _ => false,
+            }
+        }
+        /// Whether a value of another type may become a `t`, or a part of
+        /// one a part of it.
+        fn converts(t: &Ty) -> bool {
+            match t {
+                Ty::Dyn(_) | Ty::List(_) => true,
+                Ty::Array(e, _) | Ty::Option(e) => converts(e),
+                Ty::Map(a, b) | Ty::Result(a, b) => converts(a) || converts(b),
+                Ty::Tuple(ts) => ts.iter().any(converts),
+                Ty::Fn(_, ret) => converts(ret),
+                _ => false,
+            }
+        }
+        let expected = self.resolve(expected, false);
+        let span = e.span();
+        let at = (span.start.0, span.end.0);
+        let converts = converts(&expected);
+        match e {
+            AstExpr::If {
+                then_block,
+                else_block: Some(else_block),
+                ..
+            } => {
+                for tail in [then_block, else_block]
+                    .into_iter()
+                    .filter_map(|b| b.tail.as_ref())
+                {
+                    self.ask_for(tail, &expected);
+                }
+                if converts {
+                    self.asked.insert(at, expected);
+                }
+            }
+            AstExpr::When { arms, .. } => {
+                for arm in arms {
+                    self.ask_for(&arm.body, &expected);
+                }
+                if converts {
+                    self.asked.insert(at, expected);
+                }
+            }
+            AstExpr::TryCatch {
+                body, catch_body, ..
+            } => {
+                self.ask_for(body, &expected);
+                self.ask_for(catch_body, &expected);
+                if converts {
+                    self.asked.insert(at, expected);
+                }
+            }
+            AstExpr::NullCoal { default, .. } => {
+                self.ask_for(default, &expected);
+                if converts {
+                    self.asked.insert(at, expected);
+                }
+            }
+            AstExpr::Block(b) | AstExpr::Mask { body: b, .. } => {
+                if let Some(tail) = &b.tail {
+                    self.ask_for(tail, &expected);
+                }
+            }
+            AstExpr::Unsafe { body, .. } => self.ask_for(body, &expected),
+            // `val b: Box<f64> = Box { v: 1.5 }` says which `Box` it is.
+            AstExpr::StructLit { name, .. } => {
+                let resolved = super::resolve_brought_name(name, self.reg.module);
+                let instance = |of: &str| {
+                    let rest = of.strip_prefix(resolved.as_str());
+                    rest.is_some_and(|rest| rest.starts_with("__"))
+                };
+                if matches!(&expected, Ty::Named(of) if instance(of))
+                    && self.reg.module.generic_struct_names.contains(&resolved)
+                {
+                    self.asked.insert(at, expected);
+                }
+            }
+            // An array literal where a list is asked for is a list, its
+            // elements checked against the list's element type:
+            // `val xs: list<dyn Shape> = [Circle {}, Square {}]` was rejected
+            // as a mixed array, `[[1], [2, 3]]` for a `list<list<i64>>` as
+            // arrays of different lengths, and with one element type the
+            // literal stayed an array, which list operations refused (also
+            // inside `some(..)`, a tuple, or a value sent on a channel).
+            AstExpr::ArrayLit { span, .. } => {
+                let (inner, as_list) = match expected {
+                    Ty::List(inner) => (*inner, true),
+                    Ty::Array(inner, _) => (*inner, false),
+                    _ => return,
+                };
+                let shallow = self.resolve(&inner, false);
+                if as_list || has_dyn(&shallow) || matches!(shallow, Ty::List(_)) {
+                    self.expected_arrays
+                        .insert((span.start.0, span.end.0), (inner, as_list));
+                }
+            }
+            AstExpr::Call { callee, .. } if callee.name == "list" || callee.name == "list_new" => {
+                if let Ty::List(inner) = expected {
+                    if has_dyn(&inner) {
+                        self.asked.insert(at, *inner);
+                    }
+                }
+            }
+            // Through the value constructors to what they are given.
+            AstExpr::Call { callee, args, .. } if args.len() == 1 => {
+                let inner = match (callee.name.as_str(), &expected) {
+                    ("some", Ty::Option(inner)) => (**inner).clone(),
+                    ("ok", Ty::Result(ok, _)) => (**ok).clone(),
+                    ("err", Ty::Result(_, e)) => (**e).clone(),
+                    _ => return,
+                };
+                self.ask_for(&args[0], &inner);
+                if converts {
+                    self.asked.insert(at, inner);
+                }
+            }
+            AstExpr::Tuple { elements, .. } => {
+                if let Ty::Tuple(ts) = &expected {
+                    if ts.len() == elements.len() {
+                        for (el, t) in elements.iter().zip(ts.iter()) {
+                            self.ask_for(el, t);
+                        }
+                        if converts {
+                            self.asked.insert(at, expected);
+                        }
+                    }
+                }
+            }
+            AstExpr::MapLiteral { entries, .. } => {
+                if let Ty::Map(k, v) = &expected {
+                    for (key, value) in entries {
+                        self.ask_for(key, k);
+                        self.ask_for(value, v);
+                    }
+                    if converts {
+                        self.asked.insert(at, expected);
+                    }
+                }
+            }
+            AstExpr::Lambda { body, .. } => {
+                if let Ty::Fn(_, ret) = expected {
+                    self.ask_for(body, &ret);
+                    if converts {
+                        self.asked.insert(at, *ret);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The arguments of a call, each checked against its parameter's type
+    /// where that asks for trait objects or lists (`ask_for`).
+    fn infer_args_hinted(&mut self, args: &[AstExpr], params: Option<&[Ty]>) -> Vec<Ty> {
+        let mut out = Vec::with_capacity(args.len());
+        for (i, a) in args.iter().enumerate() {
+            if let Some(p) = params.and_then(|ps| ps.get(i)).cloned() {
+                self.ask_for(a, &p);
+            }
+            out.push(self.infer(a));
+            self.asked_here = None;
+        }
+        out
+    }
+
     fn check_stmt(&mut self, s: &AstStmt) {
         match s {
             AstStmt::Let { name, ty, init, .. } => {
+                // `val r = &mut c`, or `val r = c` for a `c` that is itself
+                // a `&mut`: a change through `r` is a change of `c`.
+                let alias = match init.as_ref() {
+                    AstExpr::RefMut { expr, .. } => self.place(expr),
+                    e => self.place(e).filter(|p| p.whole && p.local.mut_ref),
+                };
+                if let (AstExpr::RefMut { .. }, Some(p)) = (init.as_ref(), &alias) {
+                    self.not_a_read(p);
+                }
+                if let Some(ann) = ty {
+                    let a = self.ast_ty(ann);
+                    self.ask_for(init, &a);
+                }
                 let t = self.infer(init);
                 let bound = match ty {
                     Some(ann) => {
@@ -1642,19 +3317,33 @@ impl<'a> Checker<'a> {
                     // `f64` -- not from a later use, as lowering types it.
                     None => self.resolve(&t, true),
                 };
-                self.bind(&name.name, bound);
+                self.keep_local(name.span, &name.name, &bound);
+                self.bind_local(
+                    &name.name,
+                    Local {
+                        mut_ref: alias.is_some(),
+                        alias: true,
+                        slot: alias.and_then(|p| p.local.slot),
+                        callable: if matches!(bound, Ty::Fn(..))
+                            || matches!(init.as_ref(), AstExpr::Lambda { .. })
+                        {
+                            self.callback_params(init)
+                        } else {
+                            None
+                        },
+                        ty: bound,
+                    },
+                );
             }
             AstStmt::LetTuple { names, init, .. } => {
                 let t = self.infer(init);
-                let parts = match self.resolve(&t, false) {
-                    Ty::Tuple(ts) if ts.len() == names.len() => ts,
-                    _ => vec![Ty::Unknown; names.len()],
-                };
+                let parts = self.taken_apart(&t, names, init.span());
                 for (n, t) in names.iter().zip(parts) {
-                    self.bind(&n.name, t);
+                    self.bind_at(n.span, &n.name, t);
                 }
             }
             AstStmt::Expr(e) => {
+                self.discarding(e);
                 self.infer(e);
             }
             AstStmt::Assign {
@@ -1663,8 +3352,27 @@ impl<'a> Checker<'a> {
                 value,
                 span,
             } => {
+                self.note_assignment(target, value);
+                if op.is_none() {
+                    if let Some(held) = self.held_at(target) {
+                        self.ask_for(value, &held);
+                    }
+                }
                 let v = self.infer(value);
                 let t = self.infer(target);
+                // After reassignment a function variable may refer to another
+                // body. Never attribute its old callback's writes to that call.
+                if let AstExpr::Ident(id) = target.as_ref() {
+                    if let Some(local) = self
+                        .scopes
+                        .iter_mut()
+                        .rev()
+                        .find_map(|s| s.get_mut(&id.name))
+                    {
+                        local.callable = None;
+                    }
+                }
+                self.assigning = None;
                 if op.is_none() {
                     self.unify(&v, &t, value.span(), Why::Assignment);
                 } else {
@@ -1697,7 +3405,7 @@ impl<'a> Checker<'a> {
                     self.unify(&s, &a, st.span(), Why::Operand);
                 }
                 self.scopes.push(HashMap::new());
-                self.bind(&var.name, a);
+                self.bind_at(var.span, &var.name, a);
                 self.infer_block(body);
                 self.scopes.pop();
             }
@@ -1712,7 +3420,7 @@ impl<'a> Checker<'a> {
                 let b = self.infer(end);
                 self.unify(&b, &a, end.span(), Why::Operand);
                 self.scopes.push(HashMap::new());
-                self.bind(&var.name, a);
+                self.bind_at(var.span, &var.name, a);
                 self.infer_block(body);
                 self.scopes.pop();
             }
@@ -1720,23 +3428,29 @@ impl<'a> Checker<'a> {
                 var, iter, body, ..
             } => {
                 let it = self.infer(iter);
-                let elem = match self.resolve(&it, false) {
-                    Ty::List(e) | Ty::Array(e, _) => *e,
-                    _ => Ty::Unknown,
-                };
+                let elem = self.passed_through(&it, iter.span());
                 self.scopes.push(HashMap::new());
-                self.bind(&var.name, elem);
+                self.bind_at(var.span, &var.name, elem);
                 self.infer_block(body);
                 self.scopes.pop();
             }
             AstStmt::Return { value: Some(v), .. } => {
                 self.using(v);
+                // Only a function has its return type written.
+                let why = match self.ret_span {
+                    Some(_) => Why::Return,
+                    None if self.answering.is_some() => Why::Handler,
+                    None => Why::Closure,
+                };
+                if let Some(r) = self.ret.clone() {
+                    self.ask_for(v, &r);
+                }
                 let t = self.infer(v);
                 if let Some(r) = self.ret.clone() {
                     let because = self
                         .ret_span
                         .map(|s| (s, "the return type is declared here".to_string()));
-                    self.expect(v, &t, &r, Why::Return, because);
+                    self.expect(v, &t, &r, why, because);
                 }
             }
             // A bare `return` in a value-returning function is the binding
@@ -1757,17 +3471,21 @@ impl<'a> Checker<'a> {
             AstStmt::MaskStmt { body, .. } => {
                 self.infer_block(body);
             }
-            AstStmt::HandleStmt { expr, .. } => {
-                self.infer(expr);
+            AstStmt::HandleStmt { expr, arms, .. } => {
+                self.infer_handle(expr, arms);
             }
             AstStmt::Defer { expr, .. } | AstStmt::Yield { expr, .. } => {
                 self.infer(expr);
             }
             AstStmt::Select { arms, default, .. } => {
                 for arm in arms {
-                    self.infer(&arm.channel);
+                    let channel = self.infer(&arm.channel);
+                    let received = match self.resolve_value(&channel) {
+                        Ty::Chan(e) => *e,
+                        _ => Ty::Unknown,
+                    };
                     self.scopes.push(HashMap::new());
-                    self.bind(&arm.binding, Ty::Unknown);
+                    self.bind_at(arm.span, &arm.binding, received);
                     self.infer_block(&arm.body);
                     self.scopes.pop();
                 }
@@ -1781,13 +3499,52 @@ impl<'a> Checker<'a> {
     // ── Expressions ────────────────────────────────────────────────────────
 
     fn infer(&mut self, e: &AstExpr) -> Ty {
-        let t = self.infer_inner(e);
         let s = e.span();
+        if let Some((at, t)) = self.ahead.take() {
+            if at == (s.start.0, s.end.0) {
+                return t;
+            }
+            self.ahead = Some((at, t));
+        }
+        let t = self.infer_inner(e);
         self.recorded.push(((s.start.0, s.end.0), t.clone()));
         if self.used.remove(&(s.start.0, s.end.0)) {
             self.reads.push((s, t.clone()));
         }
         t
+    }
+
+    /// Nothing uses the value of `e`: a statement, or the end of a function
+    /// that returns nothing. The branches of an `if` or `when` there need not
+    /// agree (`if c { step() } else { println("no") }`).
+    fn discarding(&mut self, e: &AstExpr) {
+        let s = e.span();
+        self.discarded.insert((s.start.0, s.end.0));
+        match e {
+            AstExpr::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                for tail in std::iter::once(then_block)
+                    .chain(else_block)
+                    .filter_map(|b| b.tail.as_ref())
+                {
+                    self.discarding(tail);
+                }
+            }
+            AstExpr::When { arms, .. } => {
+                for arm in arms {
+                    self.discarding(&arm.body);
+                }
+            }
+            AstExpr::Block(b) | AstExpr::Mask { body: b, .. } => {
+                if let Some(tail) = &b.tail {
+                    self.discarding(tail);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// `e`'s value is used -- an operand, an argument, a condition, a
@@ -1824,9 +3581,25 @@ impl<'a> Checker<'a> {
         self.used.clear();
     }
 
+    /// E0124 for a number its type cannot hold: `val x: u8 = 300` was 44.
+    fn check_numbers(&mut self) {
+        for (at, n, t) in std::mem::take(&mut self.numbers) {
+            if let Ty::Scalar(d) = self.resolve(&t, true) {
+                if d.is_integer() {
+                    self.in_range(n, d, at);
+                }
+            }
+        }
+    }
+
     fn infer_inner(&mut self, e: &AstExpr) -> Ty {
         match e {
-            AstExpr::IntLit { .. } => self.fresh(Kind::Int),
+            AstExpr::IntLit { value, span } => {
+                let t = self.fresh(Kind::Int);
+                self.numbers
+                    .push((*span, PatternNumber::read(*value), t.clone()));
+                t
+            }
             AstExpr::FloatLit { .. } => self.fresh(Kind::Float),
             AstExpr::BoolLit { .. } => Ty::Scalar(DType::Bool),
             AstExpr::StringLit { .. } => Ty::Str,
@@ -1834,8 +3607,16 @@ impl<'a> Checker<'a> {
             AstExpr::BinOp { op, lhs, rhs, .. } => {
                 self.using(lhs);
                 self.using(rhs);
-                let l = self.infer(lhs);
-                let r = self.infer(rhs);
+                let l = self.infer_value(lhs);
+                // `xs == [1, 2]` with a list `xs`: a list is asked for, as in
+                // `val ys: list<i64> = [1, 2]`.
+                if matches!(**rhs, AstExpr::ArrayLit { .. }) {
+                    let wants = self.resolve_value(&l);
+                    if matches!(wants, Ty::List(_)) {
+                        self.ask_for(rhs, &wants);
+                    }
+                }
+                let r = self.infer_value(rhs);
                 match op {
                     AstBinOp::And | AstBinOp::Or => {
                         self.unify(&l, &Ty::Scalar(DType::Bool), lhs.span(), Why::Operand);
@@ -1845,7 +3626,7 @@ impl<'a> Checker<'a> {
                     _ => {
                         // Operators on records and tensors are overloaded or
                         // elementwise: lowering's to judge.
-                        let lr = self.resolve(&l, false);
+                        let lr = self.resolve_value(&l);
                         // `"ab" * 3` repeats a string.
                         if matches!(op, AstBinOp::Mul) && lr == Ty::Str {
                             self.unify(&r, &Ty::Scalar(DType::I64), rhs.span(), Why::Operand);
@@ -1854,7 +3635,7 @@ impl<'a> Checker<'a> {
                         // An option, result, list, map, tuple or channel
                         // operates only on its own type (`i < 0` with `i`
                         // an `option<i64>` is the classic mistake).
-                        if matches!(
+                        let container = matches!(
                             lr,
                             Ty::Option(_)
                                 | Ty::Result(..)
@@ -1862,30 +3643,10 @@ impl<'a> Checker<'a> {
                                 | Ty::Map(..)
                                 | Ty::Tuple(_)
                                 | Ty::Chan(_)
-                        ) {
-                            if let Err((f, x)) = self.unify_inner(&r, &l) {
-                                match (self.ty_to_ir(&l), self.ty_to_ir(&r)) {
-                                    (Some(lt), Some(rt)) => {
-                                        self.errors.push(super::binop_mismatch_diag(
-                                            *op,
-                                            lhs,
-                                            &lt,
-                                            rhs,
-                                            &rt,
-                                            e.span(),
-                                        ))
-                                    }
-                                    _ => self.mismatch(&f, &x, rhs.span(), Why::Operand),
-                                }
-                            }
-                            return if is_comparison(*op) {
-                                Ty::Scalar(DType::Bool)
-                            } else {
-                                Ty::Unknown
-                            };
-                        }
-                        if !matches!(lr, Ty::Var(_) | Ty::Scalar(_) | Ty::Str) {
-                            return if is_comparison(*op) {
+                        );
+                        let comparison = is_comparison(*op);
+                        if !container && !matches!(lr, Ty::Var(_) | Ty::Scalar(_) | Ty::Str) {
+                            return if comparison {
                                 Ty::Scalar(DType::Bool)
                             } else {
                                 Ty::Unknown
@@ -1901,14 +3662,18 @@ impl<'a> Checker<'a> {
                                 ),
                                 _ => self.mismatch(&f, &x, rhs.span(), Why::Operand),
                             }
-                            return if is_comparison(*op) {
+                            return if comparison {
                                 Ty::Scalar(DType::Bool)
                             } else {
                                 Ty::Unknown
                             };
                         }
-                        if is_comparison(*op) {
+                        if comparison {
                             Ty::Scalar(DType::Bool)
+                        } else if matches!((op, &lr), (AstBinOp::Add, Ty::List(_))) {
+                            lr
+                        } else if container {
+                            Ty::Unknown
                         } else {
                             l
                         }
@@ -1917,7 +3682,12 @@ impl<'a> Checker<'a> {
             }
             AstExpr::UnaryOp { op, expr, .. } => {
                 self.using(expr);
-                let t = self.infer(expr);
+                let t = self.infer_value(expr);
+                if let (AstUnaryOp::Neg, AstExpr::IntLit { .. }) = (op, expr.as_ref()) {
+                    if let Some((_, n, _)) = self.numbers.last_mut() {
+                        *n = PatternNumber::new(-n.of(true));
+                    }
+                }
                 match op {
                     AstUnaryOp::Not => Ty::Scalar(DType::Bool),
                     AstUnaryOp::Neg => t,
@@ -1944,12 +3714,8 @@ impl<'a> Checker<'a> {
                         let f = self.infer_block(eb);
                         // Each branch's value, when both have one.
                         if then_block.tail.is_some() && eb.tail.is_some() {
-                            let at = eb.tail.as_ref().map(|t| t.span()).unwrap_or(eb.span);
-                            if self.different_records(&f, &t) {
-                                return Ty::Unknown;
-                            }
-                            self.unify(&f, &t, at, Why::Branch);
-                            self.join(&t, &f)
+                            let at = |b: &AstBlock| b.tail.as_ref().map_or(b.span, |t| t.span());
+                            self.join_ways(e.span(), &[(t, at(then_block)), (f, at(eb))])
                         } else {
                             Ty::Unknown
                         }
@@ -1968,7 +3734,7 @@ impl<'a> Checker<'a> {
                 for i in indices {
                     self.infer(i);
                 }
-                match self.resolve(&b, false) {
+                match self.resolve_value(&b) {
                     Ty::List(e) | Ty::Array(e, _) if indices.len() == 1 => *e,
                     Ty::Str if indices.len() == 1 => Ty::Str,
                     _ => Ty::Unknown,
@@ -1994,9 +3760,16 @@ impl<'a> Checker<'a> {
                 match def {
                     Some(def) if !generic => {
                         for (fname, fexpr) in fields {
+                            let ft = def
+                                .iter()
+                                .find(|(n, _)| n == fname)
+                                .map(|(_, ft)| ft.clone())
+                                .map(|ft| self.ty_from_ir(&ft));
+                            if let Some(ft) = &ft {
+                                self.ask_for(fexpr, ft);
+                            }
                             let v = self.infer(fexpr);
-                            if let Some((_, ft)) = def.iter().find(|(n, _)| n == fname) {
-                                let ft = self.ty_from_ir(ft);
+                            if let Some(ft) = ft {
                                 self.unify(&v, &ft, fexpr.span(), Why::Field);
                             }
                         }
@@ -2013,9 +3786,7 @@ impl<'a> Checker<'a> {
                         Ty::Named(resolved)
                     }
                     _ => {
-                        for (_, fexpr) in fields {
-                            self.infer(fexpr);
-                        }
+                        self.infer_generic_literal(&resolved, fields, *span);
                         Ty::Unknown
                     }
                 }
@@ -2031,6 +3802,10 @@ impl<'a> Checker<'a> {
                         if let Some(t) = self.const_types.get(&mangled_const) {
                             return t.clone();
                         }
+                        // `lib.twice`: a function of a brought file as a value.
+                        if self.reg.fn_sigs.contains_key(&mangled_const) {
+                            return self.fn_ty(&mangled_const);
+                        }
                         let resolved = self.resolve_name(&id.name);
                         if let Some(variants) = self.reg.module.enum_def(&resolved) {
                             let variants = variants.clone();
@@ -2042,7 +3817,8 @@ impl<'a> Checker<'a> {
                                     self.errors.push(
                                         Diagnostic::error(format!(
                                             "`{1}` has no variant `{0}`",
-                                            field, resolved
+                                            field,
+                                            super::hints::own_name(&resolved)
                                         ))
                                         .with_code("E0122")
                                         .with_primary_span(span.start.0, span.end.0, None),
@@ -2063,7 +3839,8 @@ impl<'a> Checker<'a> {
                                 self.errors.push(
                                     Diagnostic::error(format!(
                                         "`{1}` has no variant `{0}`",
-                                        field, resolved
+                                        field,
+                                        super::hints::own_name(&resolved)
                                     ))
                                     .with_code("E0122")
                                     .with_primary_span(
@@ -2078,7 +3855,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 let b = self.infer(base);
-                match self.resolve(&b, false) {
+                match self.resolve_value(&b) {
                     Ty::Named(n) => match self.reg.module.struct_def(&n) {
                         Some(def) if !self.reg.module.generic_struct_names.contains(&n) => {
                             match def.iter().find(|(f, _)| f == field).map(|(_, t)| t.clone()) {
@@ -2106,82 +3883,103 @@ impl<'a> Checker<'a> {
             } => {
                 self.using(scrutinee);
                 let s = self.infer(scrutinee);
-                // The variants a known choice's arms handle are judged
-                // before the arms are walked (§4.2).
-                self.when_exhaustive(arms, *span, &s);
-                let mut result: Option<Ty> = None;
+                // Judged before the arms are walked (§4.2).
+                self.check_arms(scrutinee, arms, *span, &s);
+                let mut ways = Vec::with_capacity(arms.len());
                 for arm in arms {
                     self.scopes.push(HashMap::new());
                     self.bind_pattern(&arm.pattern, &s);
+                    if self.locals.is_some() {
+                        let bound = self.scopes.last().cloned().unwrap_or_default();
+                        for (name, local) in bound {
+                            self.keep_local(arm.pattern_span, &name, &local.ty);
+                        }
+                    }
                     if let Some(g) = &arm.guard {
                         self.infer(g);
                     }
                     let t = self.infer(&arm.body);
                     self.scopes.pop();
-                    match &result {
-                        None => result = Some(t),
-                        Some(r) => {
-                            let r = r.clone();
-                            if self.different_records(&t, &r) {
-                                result = Some(Ty::Unknown);
-                            } else {
-                                self.unify(&t, &r, arm.body.span(), Why::Branch);
-                                result = Some(self.join(&r, &t));
-                            }
-                        }
-                    }
+                    ways.push((t, arm.body.span()));
                 }
-                result.unwrap_or(Ty::Unknown)
+                self.join_ways(*span, &ways)
             }
-            AstExpr::Tuple { elements, .. } => {
-                Ty::Tuple(elements.iter().map(|e| self.infer(e)).collect())
+            AstExpr::Tuple { elements, span } => {
+                let asked = self.asked.remove(&(span.start.0, span.end.0));
+                let found: Vec<Ty> = elements.iter().map(|e| self.infer(e)).collect();
+                if let Some(Ty::Tuple(ts)) = asked {
+                    for ((t, want), e) in found.iter().zip(&ts).zip(elements) {
+                        self.unify(t, want, e.span(), Why::Annotation);
+                    }
+                    return Ty::Tuple(ts);
+                }
+                Ty::Tuple(found)
             }
             AstExpr::TupleIndex { base, index, .. } => {
                 let b = self.infer(base);
-                match self.resolve(&b, false) {
+                match self.resolve_value(&b) {
                     Ty::Tuple(ts) => ts.get(*index).cloned().unwrap_or(Ty::Unknown),
                     _ => Ty::Unknown,
                 }
             }
-            AstExpr::ArrayLit { elems, .. } => {
-                let elem = self.fresh(Kind::Any);
-                for el in elems {
-                    let t = self.infer(el);
-                    self.unify(&t, &elem, el.span(), Why::Element);
+            AstExpr::ArrayLit { elems, span } => {
+                // Where the program asks for a list, or for trait objects
+                // (`ask_for`), each element is checked against the
+                // element type asked for, as `list(..)`'s are.
+                let expected = self.expected_arrays.remove(&(span.start.0, span.end.0));
+                let wanted = expected.as_ref().map(|(e, _)| e.clone());
+                let Some(elem) = self.infer_elements(elems, wanted, *span) else {
+                    return Ty::Unknown;
+                };
+                match expected {
+                    Some((_, true)) => Ty::List(Box::new(elem)),
+                    _ => Ty::Array(Box::new(elem), elems.len()),
                 }
-                Ty::Array(Box::new(elem), elems.len())
             }
-            AstExpr::Lambda { params, body, .. } => {
+            AstExpr::Lambda {
+                params, body, span, ..
+            } => {
                 self.scopes.push(HashMap::new());
+                let callee = Callee::closure(*span, self.fn_module.as_deref());
                 let ps: Vec<Ty> = params
                     .iter()
-                    .map(|p| {
+                    .enumerate()
+                    .map(|(i, p)| {
                         let t = self.ast_ty(&p.ty);
-                        self.bind(&p.name.name, t.clone());
+                        self.keep_local(p.name.span, &p.name.name, &t);
+                        self.bind_param(&callee, i, &p.name.name, &p.ty, t.clone());
                         t
                     })
                     .collect();
-                // A lambda's `return` (and `?`) returns from the lambda.
-                let outer = self.ret.replace(Ty::Unknown);
+                // A lambda's `return` (and `?`) returns from the lambda, a
+                // value of the type its body gives.
+                let returns = match self.asked.remove(&(span.start.0, span.end.0)) {
+                    Some(asked) => asked,
+                    None => self.fresh_opaque(),
+                };
+                let outer = self.ret.replace(returns.clone());
                 let outer_span = self.ret_span.take();
                 let outer_try = std::mem::take(&mut self.try_errs);
+                let outer_arm = self.answering.take();
                 let r = self.infer(body);
+                self.unify(&r, &returns, body.span(), Why::Closure);
                 self.ret = outer;
                 self.ret_span = outer_span;
                 self.try_errs = outer_try;
+                self.answering = outer_arm;
                 self.scopes.pop();
-                Ty::Fn(ps, Box::new(r))
+                Ty::Fn(ps, Box::new(returns))
             }
             AstExpr::Await { expr, .. } => {
                 let t = self.infer(expr);
-                match self.resolve(&t, false) {
+                match self.resolve_value(&t) {
                     Ty::Task(inner) => *inner,
                     _ => Ty::Unknown,
                 }
             }
             AstExpr::Try { expr, span } => {
                 let t = self.infer(expr);
-                match self.resolve(&t, false) {
+                match self.resolve_value(&t) {
                     Ty::Result(ok, e) => {
                         self.propagate(Some(&e), *span);
                         *ok
@@ -2193,30 +3991,38 @@ impl<'a> Checker<'a> {
                     _ => Ty::Unknown,
                 }
             }
-            AstExpr::NullCoal { expr, default, .. } => {
+            AstExpr::NullCoal {
+                expr,
+                default,
+                span,
+            } => {
                 let t = self.infer(expr);
-                let d = self.infer(default);
-                match self.resolve(&t, false) {
-                    Ty::Result(ok, _) => {
-                        self.unify(&d, &ok, default.span(), Why::Branch);
-                        *ok
+                match self.resolve_value(&t) {
+                    Ty::Result(inner, _) | Ty::Option(inner) => {
+                        if !self.asked.contains_key(&(span.start.0, span.end.0)) {
+                            self.ask_for(default, &inner);
+                        }
+                        let d = self.infer(default);
+                        self.join_ways(*span, &[(*inner, expr.span()), (d, default.span())])
                     }
-                    Ty::Option(inner) => {
-                        self.unify(&d, &inner, default.span(), Why::Branch);
-                        *inner
+                    _ => {
+                        self.infer(default);
+                        Ty::Unknown
                     }
-                    _ => Ty::Unknown,
                 }
             }
             AstExpr::MethodCall {
                 base,
                 method,
                 args,
+                names,
                 span,
-            } => self.infer_method(base, method, args, *span),
-            AstExpr::MapLiteral { entries, .. } => {
-                let k = self.fresh(Kind::Any);
-                let v = self.fresh(Kind::Any);
+            } => self.infer_method(base, method, (args, names), *span),
+            AstExpr::MapLiteral { entries, span } => {
+                let (k, v) = match self.asked.remove(&(span.start.0, span.end.0)) {
+                    Some(Ty::Map(k, v)) => (*k, *v),
+                    _ => (self.fresh(Kind::Any), self.fresh(Kind::Any)),
+                };
                 for (ke, ve) in entries {
                     let kt = self.infer(ke);
                     let vt = self.infer(ve);
@@ -2225,9 +4031,9 @@ impl<'a> Checker<'a> {
                 }
                 Ty::Map(Box::new(k), Box::new(v))
             }
+            AstExpr::Deref { expr, .. } => self.infer_value(expr),
             AstExpr::Ref { expr, .. }
             | AstExpr::RefMut { expr, .. }
-            | AstExpr::Deref { expr, .. }
             | AstExpr::Move { expr, .. }
             | AstExpr::Splat { expr, .. } => self.infer(expr),
             AstExpr::Unsafe { body, .. } => self.infer(body),
@@ -2235,7 +4041,7 @@ impl<'a> Checker<'a> {
                 body,
                 catch_param,
                 catch_body,
-                ..
+                span,
             } => {
                 // The catch receives what the body's `?`s carry.
                 let err = self.fresh(Kind::Any);
@@ -2251,13 +4057,9 @@ impl<'a> Checker<'a> {
                 self.bind(catch_param, err);
                 let ct = self.infer(catch_body);
                 self.scopes.pop();
-                self.unify(&ct, &bt, catch_body.span(), Why::Branch);
-                self.join(&bt, &ct)
+                self.join_ways(*span, &[(bt, body.span()), (ct, catch_body.span())])
             }
-            AstExpr::Handle { expr, .. } => {
-                self.infer(expr);
-                Ty::Unknown
-            }
+            AstExpr::Handle { expr, arms, .. } => self.infer_handle(expr, arms),
             AstExpr::Raise { args, .. } | AstExpr::MacroCall { args, .. } => {
                 for a in args {
                     self.infer(a);
@@ -2267,9 +4069,80 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// `handle { block } with { arms }` gives what the block does.
+    fn infer_handle(&mut self, block: &AstExpr, arms: &[AstHandlerArm]) -> Ty {
+        for (i, arm) in arms.iter().enumerate() {
+            let name = &arm.effect_name;
+            if let Some(first) = arms[..i].iter().find(|a| a.effect_name == *name) {
+                self.errors.push(
+                    Diagnostic::error(format!("this handler already answers `{name}`"))
+                        .with_code("E0102")
+                        .with_primary_span(arm.span.start.0, arm.span.end.0, None)
+                        .with_secondary_span(
+                            first.span.start.0,
+                            first.span.end.0,
+                            Some("by this arm".into()),
+                        )
+                        .with_help("keep one arm, and decide in its body, as with `when`"),
+                );
+            }
+            self.check_handler_arm(arm);
+        }
+        self.infer(block)
+    }
+
+    /// An arm is a function of what its operation passes, which gives what
+    /// the operation is declared to; `resume(k)` names a function that takes
+    /// such a value. Lowering reports an operation nothing declares.
+    fn check_handler_arm(&mut self, arm: &AstHandlerArm) {
+        let declared = self
+            .reg
+            .module
+            .extern_fns
+            .iter()
+            .find(|f| f.name == arm.effect_name);
+        let Some((params, gives)) = declared.map(|f| (f.param_types.clone(), f.ret_ty.clone()))
+        else {
+            return;
+        };
+        let unit = is_unit_type(&gives);
+        let gives = if unit {
+            Ty::Unknown
+        } else {
+            self.ty_from_ir(&gives)
+        };
+        let mut scope: HashMap<String, Local> = HashMap::new();
+        for (name, ty) in arm.params.iter().zip(&params) {
+            scope.insert(name.name.clone(), self.ty_from_ir(ty).into());
+        }
+        if let Some(k) = &arm.resume_param {
+            let resume = Ty::Fn(vec![gives.clone()], Box::new(gives.clone()));
+            scope.insert(k.name.clone(), resume.into());
+        }
+        self.scopes.push(scope);
+        let ret = self.ret.replace(gives.clone());
+        let ret_span = self.ret_span.take();
+        let try_errs = std::mem::take(&mut self.try_errs);
+        let answering = self.answering.replace(arm.effect_name.clone());
+        let found = self.infer_asked(&arm.body, &gives);
+        self.expect(&arm.body, &found, &gives, Why::Handler, None);
+        self.answering = answering;
+        self.try_errs = try_errs;
+        self.ret_span = ret_span;
+        self.ret = ret;
+        self.scopes.pop();
+    }
+
     fn infer_ident(&mut self, id: &Ident) -> Ty {
         let name = &id.name;
-        if let Some(t) = self.lookup_local(name) {
+        if let Some(l) = self.local(name) {
+            let (t, slot) = (l.ty.clone(), l.slot.clone());
+            if let Some(slot) = slot {
+                let passed_on = self.not_reads.contains(&(id.span.start.0, id.span.end.0));
+                if !passed_on && self.assigning.as_ref() != Some(&slot) {
+                    self.writes.read(&slot);
+                }
+            }
             return t;
         }
         if name == "none" {
@@ -2313,20 +4186,79 @@ impl<'a> Checker<'a> {
         for a in args.iter().chain(named.iter().map(|(_, e)| e)) {
             self.using(a);
         }
-        // A closure held in a variable.
-        if let Some(t) = self.lookup_local(name) {
-            let arg_tys: Vec<Ty> = args.iter().map(|a| self.infer(a)).collect();
+        // A closure held in a variable, in program state or in a constant.
+        let state = |this: &mut Self| {
+            let (_, ty) = this.reg.module.state_slot(name)?;
+            let ty = matches!(ty, IrType::Fn { .. }).then(|| ty.clone())?;
+            Some(this.ty_from_ir(&ty))
+        };
+        let constant = |this: &mut Self| {
+            let t = this.const_types.get(&this.resolve_name(name)).cloned()?;
+            matches!(this.shallow(&t), Ty::Fn(..)).then_some(t)
+        };
+        let held = self.lookup_local(name).or_else(|| state(self));
+        if let Some(t) = held.or_else(|| constant(self)) {
+            if let Some(ps) = self.local(name).and_then(|l| l.callable.clone()) {
+                for (a, (param, takes)) in args.iter().zip(ps) {
+                    let shown = name.clone();
+                    self.note_argument(a, &[(Param { shown, ..param }, takes)], false, 0..0);
+                }
+            } else if let Some(callback) = self.local(name).and_then(|l| l.slot.clone()) {
+                for (index, arg) in args.iter().enumerate() {
+                    let (place, written) = match arg {
+                        AstExpr::RefMut { expr, .. } => (self.place(expr), true),
+                        _ => (self.place(arg), false),
+                    };
+                    if written || place.as_ref().is_some_and(|p| p.whole && p.local.mut_ref) {
+                        self.writes
+                            .lend_to_callback(callback.clone(), index, arg.span(), written);
+                    }
+                    if let Some(from) = place.filter(|p| p.whole).and_then(|p| p.local.slot) {
+                        self.writes.forward(from, callback.clone(), index);
+                    }
+                }
+            }
+            let params = match self.resolve(&t, false) {
+                Ty::Fn(ps, _) => Some(ps),
+                _ => None,
+            };
+            let arg_tys = self.infer_args_hinted(args, params.as_deref());
             for (_, e) in named {
                 self.infer(e);
             }
             return match self.resolve(&t, false) {
                 Ty::Fn(ps, r) => {
+                    let positional = named.is_empty()
+                        && !args.iter().any(|a| matches!(a, AstExpr::Splat { .. }));
+                    // A closure takes exactly its parameters. A call with
+                    // more was accepted and ran with the extras dropped.
+                    if positional && ps.len() != arg_tys.len() {
+                        let callee_name =
+                            if name.starts_with(crate::parser::parse::POSTFIX_CALLEE_PREFIX) {
+                                "this closure".to_owned()
+                            } else {
+                                format!("`{name}`")
+                            };
+                        let plural = |n: usize| if n == 1 { "argument" } else { "arguments" };
+                        let were = if arg_tys.len() == 1 { "was" } else { "were" };
+                        self.errors.push(
+                            Diagnostic::error(format!(
+                                "{callee_name} takes {} {} but {} {were} given",
+                                ps.len(),
+                                plural(ps.len()),
+                                arg_tys.len()
+                            ))
+                            .with_code("E0109")
+                            .with_primary_span(
+                                span.start.0,
+                                span.end.0,
+                                None,
+                            ),
+                        );
+                    }
                     // Named arguments and defaults rearrange the positions:
                     // check only a plain positional call of the full arity.
-                    if named.is_empty()
-                        && !args.iter().any(|a| matches!(a, AstExpr::Splat { .. }))
-                        && ps.len() == arg_tys.len()
-                    {
+                    if positional && ps.len() == arg_tys.len() {
                         for ((a, p), e) in arg_tys.iter().zip(ps.iter()).zip(args) {
                             self.unify(a, p, e.span(), Why::Argument);
                         }
@@ -2357,18 +4289,8 @@ impl<'a> Checker<'a> {
                 }
                 other => {
                     let tname = self.name(&other);
-                    self.errors.push(
-                        Diagnostic::error(format!(
-                            "`{}` is not a function: it has type `{}`",
-                            name, tname
-                        ))
-                        .with_code("E0118")
-                        .with_primary_span(
-                            span.start.0,
-                            span.end.0,
-                            Some("called here".into()),
-                        ),
-                    );
+                    self.errors
+                        .push(not_a_function(name, callee.span, span, &tname));
                     for a in &arg_tys {
                         self.taint(a);
                     }
@@ -2376,86 +4298,194 @@ impl<'a> Checker<'a> {
                 }
             };
         }
+        if let Some(t) = self.infer_as_function(callee, args, named, span) {
+            return t;
+        }
+        self.infer_function_call(callee, args, named, span)
+    }
+
+    /// A call of the function `callee`, one of the program's or built in.
+    fn infer_function_call(
+        &mut self,
+        callee: &Ident,
+        args: &[AstExpr],
+        named: &[(String, AstExpr)],
+        span: Span,
+    ) -> Ty {
+        let name = &callee.name;
+        self.asked_here = self.asked.remove(&(span.start.0, span.end.0));
         if let Some(t) = self.infer_builtin(name, args) {
             for (_, e) in named {
                 self.infer(e);
             }
             return t;
         }
-        let resolved = self.resolve_name(name);
-        let arg_tys: Vec<Ty> = args.iter().map(|a| self.infer(a)).collect();
-        for (_, e) in named {
-            self.infer(e);
+        let mut resolved = self.resolve_name(name);
+        if super::builtin_name_hidden(&self.fn_full, name, &resolved) {
+            // The program's `split` is not the one a brought file calls.
+            resolved.clear();
         }
+        // Which parameter each argument goes to; `None` where the callee's
+        // parameters are not known, or the call does not fit them.
+        let (all, names) = joined(args, named);
+        let slots = self.argument_slots(&resolved, name, &all, &names, span);
+        let params = if self.reg.generic_fns.contains_key(&resolved) {
+            // `total([Square {..}, Circle {..}], k)` for `xs: list<dyn
+            // Shape>` of a generic function (#208).
+            self.generic_param_hints(&resolved)
+        } else {
+            let types = self.reg.fn_param_types.get(&resolved).cloned();
+            types.map(|ps| ps.iter().map(|p| self.ty_from_ir(p)).collect())
+        };
+        // A plain argument for a `list<dyn Trait>` parameter checks its
+        // elements against the trait object (`ask_for`).
+        let hints = slots.as_ref().zip(params.as_ref()).map(|(slots, params)| {
+            let of = |slot: &usize| params.get(*slot).cloned().unwrap_or(Ty::Unknown);
+            slots.iter().map(of).collect::<Vec<Ty>>()
+        });
+        if let Some(decl) = self.fn_decl(&resolved) {
+            let shown = name.rsplit("__").next().unwrap_or(name);
+            self.note_arguments(&[(decl, resolved.clone())], shown, 0, args, named);
+        }
+        let arg_tys = self.infer_args_hinted(&all, hints.as_deref());
         // A generic function: its parameters' types, with a fresh variable
         // for each type parameter, are checked against the arguments.
         if let Some(g) = self.reg.generic_fns.get(&resolved).cloned() {
-            if g.type_params.is_empty() || g.is_const && g.type_params.is_empty() {
+            if g.type_params.is_empty() {
                 // `const def` without type parameters: an ordinary signature.
             } else {
-                return self.instantiate_call(&g, &arg_tys, args, named.is_empty());
+                return self.instantiate_call(&g, &arg_tys, &all, slots.as_deref());
             }
         }
         if let Some(ret) = self.reg.fn_sigs.get(&resolved).cloned() {
-            let params = self.reg.fn_param_types.get(&resolved).cloned();
-            // The count of arguments must fit the declared parameters (the
-            // same judgment lowering makes, §4.2). Only a plain positional
-            // call of a fully declared function; named arguments and `..`
-            // splats are lowering's to judge.
-            if named.is_empty() {
-                if let Some(names) = self.reg.fn_param_names.get(&resolved) {
-                    let has_splat = args.iter().any(|a| matches!(a, AstExpr::Splat { .. }));
-                    let required = match self.reg.fn_defaults.get(&resolved) {
-                        Some(defs) => defs.iter().filter(|d| d.is_none()).count(),
-                        None => names.len(),
-                    };
-                    if !has_splat && (args.len() < required || args.len() > names.len()) {
-                        self.errors.push(self.arity_diag(
-                            &resolved,
-                            name,
-                            required,
-                            names.len(),
-                            args.len(),
-                            span,
-                        ));
-                    }
-                }
-            }
-            if let Some(params) = params {
-                // Named arguments and defaults rearrange the positions:
-                // check only a plain positional call of the full arity.
-                if !(named.is_empty() && params.len() == arg_tys.len()) {
-                    for a in &arg_tys {
-                        self.taint(a);
-                    }
-                }
-                if named.is_empty() && params.len() == arg_tys.len() {
+            match (slots, params) {
+                (Some(slots), Some(params)) => {
                     let decl = super::CURRENT_FN_ASTS
                         .with(|m| m.borrow().get(&resolved).map(|f| f.params.clone()));
-                    for (i, ((a, p), e)) in arg_tys.iter().zip(params.iter()).zip(args).enumerate()
-                    {
-                        let p = self.ty_from_ir(p);
-                        let because = decl.as_ref().and_then(|ps| ps.get(i)).map(|param| {
+                    // A callee declared in another file (a brought module)
+                    // is named in a note: its span is not in this source.
+                    let callee_module = super::declaring_module(&resolved);
+                    let elsewhere = callee_module != self.fn_module;
+                    for ((a, e), slot) in arg_tys.iter().zip(&all).zip(slots) {
+                        let Some(p) = params.get(slot) else {
+                            continue;
+                        };
+                        let param = decl.as_ref().and_then(|ps| ps.get(slot));
+                        let because = param.filter(|_| !elsewhere).map(|param| {
                             let at = param.name.span.merge(param.ty.span());
                             (
                                 at,
                                 format!("parameter `{}` is declared here", param.name.name),
                             )
                         });
-                        self.expect(e, a, &p, Why::Argument, because);
+                        let before = self.errors.len();
+                        self.expect(e, a, p, Why::Argument, because);
+                        if let (true, Some(param), true) =
+                            (elsewhere, param, self.errors.len() > before)
+                        {
+                            let place = match &callee_module {
+                                Some(m) => format!("module `{m}`"),
+                                None => "the program's own file".to_string(),
+                            };
+                            let shown = resolved.rsplit("__").next().unwrap_or(&resolved);
+                            let d = self.errors.pop().expect("an error was just pushed");
+                            self.errors.push(d.with_note(format!(
+                                "parameter `{}` of `{shown}` is declared in {place}",
+                                param.name.name
+                            )));
+                        }
+                    }
+                }
+                (None, Some(_)) => {
+                    for a in &arg_tys {
+                        self.taint(a);
+                    }
+                }
+                (_, None) => {}
+            }
+            return self.ty_from_ir(&ret);
+        }
+        // A runtime builtin's C function reads each argument as its
+        // parameter's type (`runtime_builtin_params`, #161). One missing from
+        // that table (variadic, or checked by lowering's own rule) takes its
+        // arguments as they are.
+        if let Some((_, ret)) = super::runtime_builtin(name) {
+            let has_splat = args.iter().any(|a| matches!(a, AstExpr::Splat { .. }));
+            if let (Some(sig), true, false) = (
+                super::runtime_builtin_params(name),
+                named.is_empty(),
+                has_splat,
+            ) {
+                if !sig.takes(args.len()) {
+                    self.errors.push(super::runtime_arity_diag(
+                        name,
+                        &sig,
+                        &ret,
+                        args.len(),
+                        span,
+                    ));
+                } else {
+                    let declared = format!(
+                        "declared as `{}`",
+                        super::runtime_signature(name, &sig, &ret)
+                    );
+                    for (i, (a, e)) in arg_tys.iter().zip(args).enumerate() {
+                        let Some(want) = sig.param(i) else {
+                            continue;
+                        };
+                        let before = self.errors.len();
+                        match self.runtime_param_ty(want) {
+                            Some(p) => self.expect(e, a, &p, Why::Argument, None),
+                            None => {
+                                // A weak reference or tensor: judged on its
+                                // type as lowering sees it.
+                                let ty = self.ir_for_judgment(a);
+                                let one = super::RtSig {
+                                    params: sig.params.get(i..=i).unwrap_or_default(),
+                                    required: 1,
+                                    rest: sig.rest,
+                                };
+                                if let Some(d) = super::runtime_arg_diag(
+                                    name,
+                                    &one,
+                                    &ret,
+                                    &[(ty, e.span())],
+                                    span,
+                                ) {
+                                    self.errors.push(d);
+                                }
+                            }
+                        }
+                        if self.errors.len() > before {
+                            let mut d = self.errors.pop().expect("an error was just pushed");
+                            d.notes.retain(|n| !n.starts_with("declared as"));
+                            self.errors.push(d.with_note(declared.clone()));
+                        }
                     }
                 }
             }
             return self.ty_from_ir(&ret);
         }
-        // A runtime builtin takes its arguments as they are: nothing
-        // constrains them, here or in inference after lowering.
-        if let Some((_, ret)) = super::runtime_builtin(name) {
-            return self.ty_from_ir(&ret);
-        }
         // A built-in whose dispatch the checker does not model: what it
         // does with its arguments is lowering's to judge.
         if self.known_call_name(name) {
+            let takes = match name.as_str() {
+                "barrier" | "time_now_ms" | "task_group" => Some(0),
+                "task_group_join" | "task_group_cancel" => Some(1),
+                _ => None,
+            };
+            if let Some(takes) = takes.filter(|n| *n != args.len()) {
+                let plural = if takes == 1 { "" } else { "s" };
+                let given = args.len();
+                let were = if given == 1 { "was" } else { "were" };
+                self.errors.push(
+                    Diagnostic::error(format!(
+                        "`{name}` takes {takes} argument{plural} but {given} {were} given"
+                    ))
+                    .with_code("E0109")
+                    .with_primary_span(span.start.0, span.end.0, None),
+                );
+            }
             for a in &arg_tys {
                 self.taint(a);
             }
@@ -2486,12 +4516,111 @@ impl<'a> Checker<'a> {
         Ty::Unknown
     }
 
+    /// The parameter types of the generic function `name`, with an unknown
+    /// for each type parameter: what they ask of an argument (`ask_for`).
+    fn generic_param_hints(&mut self, name: &str) -> Option<Vec<Ty>> {
+        let g = self.reg.generic_fns.get(name)?.clone();
+        let mut subs: HashMap<String, Ty> = HashMap::new();
+        for p in type_param_names(&g.type_params) {
+            let v = self.fresh_opaque();
+            subs.insert(p, v);
+        }
+        Some(
+            g.params
+                .iter()
+                .map(|p| self.ast_ty_subst(&p.ty, &subs).unwrap_or(Ty::Unknown))
+                .collect(),
+        )
+    }
+
+    /// The trait whose object can hold every one of `types`, when they are
+    /// not all one type: the only one of the program's traits that each of
+    /// them implements. `Err` with the names when there are several.
+    fn common_trait(&mut self, types: &[Ty]) -> Result<Option<Ty>, Vec<String>> {
+        let mut names: Vec<String> = Vec::new();
+        let mut objects: Vec<String> = Vec::new();
+        for t in types {
+            match self.resolve_value(t) {
+                Ty::Named(n) if !names.contains(&n) => names.push(n),
+                Ty::Named(_) => {}
+                Ty::Dyn(d) if !objects.contains(&d) => objects.push(d),
+                Ty::Dyn(_) => {}
+                _ => return Ok(None),
+            }
+        }
+        if names.len() + objects.len() < 2 {
+            return Ok(None);
+        }
+        let mut found: Vec<String> = Vec::new();
+        for (name, methods) in self.reg.module.trait_defs() {
+            if matches!(name.as_str(), "Drop" | "Clone") || methods.is_empty() {
+                continue;
+            }
+            let implements = |ty: &String| {
+                self.reg.trait_dispatch.values().flatten().any(|(t, mangled)| {
+                    matches!(t, IrType::Struct { name: n, .. } | IrType::Enum { name: n, .. } if n == ty)
+                        && mangled.starts_with(&format!("{name}__"))
+                })
+            };
+            if names.iter().all(implements) && objects.iter().all(|o| o == name) {
+                found.push(name.clone());
+            }
+        }
+        found.sort();
+        match found.len() {
+            0 => Ok(None),
+            1 => Ok(found.pop().map(Ty::Dyn)),
+            _ => Err(found),
+        }
+    }
+
+    /// The element type of a list or array written out, `items` checked
+    /// against it: `wanted`, or what the items are. `None` after an error.
+    fn infer_elements(&mut self, items: &[AstExpr], wanted: Option<Ty>, span: Span) -> Option<Ty> {
+        let open = wanted.is_none();
+        let mut elem = wanted.unwrap_or_else(|| self.fresh(Kind::Any));
+        let mut found = Vec::with_capacity(items.len());
+        for item in items {
+            self.ask_for(item, &elem);
+            found.push(self.infer_value(item));
+        }
+        // `[Square {..}, Circle {..}]` with nothing saying what it is for:
+        // trait objects, when one trait fits them all (#208).
+        if open {
+            match self.common_trait(&found) {
+                Ok(Some(object)) => elem = object,
+                Ok(None) => {}
+                Err(traits) => {
+                    let choices = traits
+                        .iter()
+                        .map(|t| format!("`list<dyn {t}>`"))
+                        .collect::<Vec<_>>()
+                        .join(" or ");
+                    self.errors.push(
+                        Diagnostic::error(
+                            "these elements are different types, and more than one trait fits them all"
+                                .to_string(),
+                        )
+                        .with_code("E0202")
+                        .with_primary_span(span.start.0, span.end.0, None)
+                        .with_help(format!("say which one: annotate it as {choices}")),
+                    );
+                    return None;
+                }
+            }
+        }
+        for (item, t) in items.iter().zip(&found) {
+            self.unify(t, &elem, item.span(), Why::Element);
+        }
+        Some(elem)
+    }
+
     fn instantiate_call(
         &mut self,
         g: &AstFunction,
         arg_tys: &[Ty],
         args: &[AstExpr],
-        positional: bool,
+        slots: Option<&[usize]>,
     ) -> Ty {
         let mut subs: HashMap<String, Ty> = HashMap::new();
         for p in &g.type_params {
@@ -2502,15 +4631,72 @@ impl<'a> Checker<'a> {
                 return Ty::Unknown;
             }
         }
-        if positional && g.params.len() == arg_tys.len() {
-            for ((p, a), e) in g.params.iter().zip(arg_tys).zip(args) {
-                if let Some(pt) = self.ast_ty_subst(&p.ty, &subs) {
-                    self.unify(a, &pt, e.span(), Why::Argument);
+        if let Some(slots) = slots {
+            // A record given for a `T` that another argument makes a trait
+            // object becomes one, so the others decide first.
+            let is_record = |this: &mut Self, p: &AstParam, a: &Ty| {
+                matches!(&p.ty, AstType::Named(n, _) if subs.contains_key(n))
+                    && matches!(this.resolve_value(a), Ty::Named(_))
+            };
+            let params = slots.iter().filter_map(|slot| g.params.get(*slot));
+            let given: Vec<_> = params.zip(arg_tys).zip(args).collect();
+            for records in [false, true] {
+                for ((p, a), e) in &given {
+                    if is_record(self, p, a) != records {
+                        continue;
+                    }
+                    if let Some(pt) = self.ast_ty_subst(&p.ty, &subs) {
+                        self.unify(a, &pt, e.span(), Why::Argument);
+                    }
                 }
             }
         }
         self.ast_ty_subst(&g.return_ty, &subs)
             .unwrap_or(Ty::Unknown)
+    }
+
+    /// The fields of a literal of the generic record `name`, `Pair { a: 1, b:
+    /// 2 }`: each value against its field's type, with one variable for each
+    /// type parameter, or the type it has in the instance asked for. Nothing
+    /// was checked here, and `Pair { a: 1, b: "s" }` printed a pointer.
+    fn infer_generic_literal(&mut self, name: &str, fields: &[(String, AstExpr)], span: Span) {
+        let instance = match self.asked.remove(&(span.start.0, span.end.0)) {
+            Some(Ty::Named(of)) => self.reg.module.struct_def(&of).cloned(),
+            _ => None,
+        };
+        let template = self.reg.module.generic_struct_asts.get(name).cloned();
+        let mut subs: HashMap<String, Ty> = HashMap::new();
+        for p in template.iter().flat_map(|t| &t.type_params) {
+            if let crate::parser::ast::AstGenericParam::Type(param, _, _) = p {
+                let v = self.fresh_opaque();
+                subs.insert(param.clone(), v);
+            }
+        }
+        for (field, value) in fields {
+            let asked = instance.as_ref().and_then(|def| {
+                let (_, ty) = def.iter().find(|(n, _)| n == field)?;
+                Some(ty.clone())
+            });
+            let wanted = match (asked, &template) {
+                (Some(ty), _) => Some(self.ty_from_ir(&ty)),
+                (None, Some(t)) => {
+                    let declared = t.fields.iter().find(|f| f.name.name == *field);
+                    declared.and_then(|f| self.ast_ty_subst(&f.ty, &subs))
+                }
+                _ => None,
+            };
+            if let Some(wanted) = &wanted {
+                self.ask_for(value, wanted);
+            }
+            let found = self.infer(value);
+            if let Some(wanted) = wanted {
+                self.unify(&found, &wanted, value.span(), Why::Field);
+            }
+        }
+        if instance.is_none() && !subs.is_empty() {
+            let at = (span.start.0, span.end.0);
+            self.literal_params.push((at, subs.into_iter().collect()));
+        }
     }
 
     /// `t` with type parameters replaced by `subs`; `None` for a form not
@@ -2542,6 +4728,8 @@ impl<'a> Checker<'a> {
                 Box::new(self.ast_ty_subst(ret, subs)?),
             ),
             AstType::Generic { .. } => return None,
+            // A borrowed value has the type of the value.
+            AstType::Ref(inner, _) => self.ast_ty_subst(inner, subs)?,
             other => {
                 if subs.keys().any(|k| ast_mentions(other, k)) {
                     return None;
@@ -2576,41 +4764,127 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The list argument `arg` of the list builtin `func`, judged as lowering
+    /// judges it (`list_arg_diag`: a list, of elements `func` can take);
+    /// gives its element type, or `None` when it is not a known list.
+    fn list_arg(&mut self, func: &str, arg: &AstExpr) -> Option<Ty> {
+        let l = self.infer_list(func, 0, arg);
+        let judge = match self.shallow(&l) {
+            // Constrained by something the checker does not model:
+            // lowering's to judge.
+            Ty::Var(r) if self.nodes[r as usize].opaque => false,
+            // An argument taken as a list is one (its type would otherwise
+            // default to `i64` below). A number literal is judged as the
+            // number it is.
+            Ty::Var(r) if self.nodes[r as usize].kind == Kind::Any => {
+                let e = self.fresh(Kind::Any);
+                self.unify_inner(&l, &Ty::List(Box::new(e))).is_ok()
+            }
+            _ => true,
+        };
+        if judge {
+            if let (Some(ty), Some(need)) = (self.ty_to_ir(&l), super::list_builtin_need(func)) {
+                if let Some(d) = super::list_arg_diag(func, need, &ty, arg.span()) {
+                    self.errors.push(d);
+                }
+            }
+        }
+        match self.shallow(&l) {
+            Ty::List(e) => Some(*e),
+            _ => {
+                self.taint(&l);
+                None
+            }
+        }
+    }
+
+    /// `infer_value` for argument `i` of `func`: a list where that is what
+    /// lowering makes of an array (`array_args`).
+    fn infer_list(&mut self, func: &str, i: usize, arg: &AstExpr) -> Ty {
+        let t = self.infer_value(arg);
+        match self.shallow(&t) {
+            Ty::Array(e, _) if array_args::reads_list(func, i) => {
+                let e = match self.shallow(&e) {
+                    Ty::Array(inner, _) if func == "list_flatten" => Ty::List(inner),
+                    _ => *e,
+                };
+                Ty::List(Box::new(e))
+            }
+            _ => t,
+        }
+    }
+
+    /// `t`, the type of `arg`, which `func` takes as a list, map or string,
+    /// judged by `container_arg_diag` once it is known (known-issues #165).
+    /// Unlike `list_arg` this adds no constraint: a value whose type is
+    /// still open is left to its other uses, and to lowering. A number
+    /// literal is judged as the number it is.
+    fn judge_container_arg(&mut self, func: &str, t: &Ty, arg: &AstExpr) {
+        if let Ty::Var(r) = self.shallow(t) {
+            let node = &self.nodes[r as usize];
+            if node.opaque || node.kind == Kind::Any {
+                return;
+            }
+        }
+        if let Some(ty) = self.ty_to_ir(t) {
+            if let Some(d) = super::container_arg_diag(func, &ty, arg.span()) {
+                self.errors.push(d);
+            }
+        }
+    }
+
     fn infer_builtin_inner(&mut self, name: &str, args: &[AstExpr]) -> Option<Ty> {
         let i64t = Ty::Scalar(DType::I64);
         let boolt = Ty::Scalar(DType::Bool);
         let f64t = Ty::Scalar(DType::F64);
-        // User definitions shadow builtins.
-        if super::CURRENT_USER_FNS.with(|u| u.borrow().contains(name)) {
+        // User definitions shadow builtins, a brought module's too: the
+        // program calls `async__try_recv` as `try_recv`. Lowering decides
+        // on the name as written and as resolved (`lower_call`); deciding
+        // on the written one alone, the checker typed `try_recv(ch)` of a
+        // `chan<str>` by the builtin's rule while lowering called std.async's
+        // `chan<i64>` function, and nobody checked the argument
+        // (known-issues #154).
+        // Only a definition the calling code can see shadows (#199).
+        let shadowed = |n: &str| {
+            super::CURRENT_USER_FNS.with(|u| u.borrow().contains(n))
+                && !super::builtin_name_hidden(&self.fn_full, name, n)
+        };
+        if shadowed(name) || shadowed(&self.resolve_name(name)) {
             return None;
         }
         let n = args.len();
         Some(match (name, n) {
             ("list" | "list_new", _) => {
-                let e = self.fresh(Kind::Any);
-                for a in args {
-                    let t = self.infer(a);
-                    self.unify(&t, &e, a.span(), Why::Element);
-                }
+                // Elements of a `list<dyn Trait>` the program asks for are
+                // checked against the trait object, so records of different
+                // types can be listed together (#180).
+                let wanted = self.asked_here.take();
+                let span = match (args.first(), args.last()) {
+                    (Some(a), Some(b)) => a.span().merge(b.span()),
+                    _ => Span::at(0),
+                };
+                let e = self.infer_elements(args, wanted, span)?;
                 Ty::List(Box::new(e))
             }
             ("channel", 0 | 1) => {
                 if let Some(cap) = args.first() {
-                    let t = self.infer(cap);
+                    let t = self.infer_value(cap);
                     self.unify(&t, &i64t, cap.span(), Why::Argument);
                 }
                 Ty::Chan(Box::new(self.fresh(Kind::Any)))
             }
             ("send" | "chan_send", 2) => {
-                let ch = self.infer(&args[0]);
-                let v = self.infer(&args[1]);
+                let ch = self.infer_value(&args[0]);
+                self.judge_container_arg(name, &ch, &args[0]);
                 let e = self.chan_elem(&ch);
+                self.ask_for(&args[1], &e);
+                let v = self.infer_value(&args[1]);
                 self.unify(&v, &e, args[1].span(), Why::Element);
                 // Lowering's unit stand-in.
                 i64t
             }
             ("recv" | "chan_recv", 1) => {
-                let ch = self.infer(&args[0]);
+                let ch = self.infer_value(&args[0]);
                 // `recv` on a task waits for its result.
                 if let Ty::Task(e) = self.shallow(&ch) {
                     *e
@@ -2619,12 +4893,12 @@ impl<'a> Checker<'a> {
                 }
             }
             ("async_recv", 1) => {
-                let ch = self.infer(&args[0]);
+                let ch = self.infer_value(&args[0]);
                 Ty::Task(Box::new(self.chan_elem(&ch)))
             }
             ("par_map", 2) => {
-                let l = self.infer(&args[0]);
-                let f = self.infer(&args[1]);
+                let l = self.infer_list(name, 0, &args[0]);
+                let f = self.infer_value(&args[1]);
                 let e = match self.shallow(&l) {
                     Ty::List(e) => *e,
                     _ => {
@@ -2642,18 +4916,22 @@ impl<'a> Checker<'a> {
                 Ty::List(Box::new(r))
             }
             ("chan_try_recv" | "try_recv", 1) => {
-                let ch = self.infer(&args[0]);
+                let ch = self.infer_value(&args[0]);
                 Ty::Option(Box::new(self.chan_elem(&ch)))
             }
             ("recv_timeout", 2) => {
-                let ch = self.infer(&args[0]);
-                let ms = self.infer(&args[1]);
+                let ch = self.infer_value(&args[0]);
+                let ms = self.infer_value(&args[1]);
                 self.unify(&ms, &i64t, args[1].span(), Why::Argument);
                 Ty::Option(Box::new(self.chan_elem(&ch)))
             }
             ("push" | "list_push", 2) => {
-                let l = self.infer(&args[0]);
-                let v = self.infer(&args[1]);
+                let l = self.infer_value(&args[0]);
+                self.judge_container_arg(name, &l, &args[0]);
+                if let Ty::List(e) = self.shallow(&l) {
+                    self.ask_for(&args[1], &e);
+                }
+                let v = self.infer_value(&args[1]);
                 if let Ty::List(e) = self.shallow(&l) {
                     // A list holds values of one type. (Lowering accepted
                     // an unannotated list of mixed values, typed by its
@@ -2665,8 +4943,9 @@ impl<'a> Checker<'a> {
                 i64t
             }
             ("list_get", 2) => {
-                let l = self.infer(&args[0]);
-                let i = self.infer(&args[1]);
+                let l = self.infer_list(name, 0, &args[0]);
+                self.judge_container_arg(name, &l, &args[0]);
+                let i = self.infer_value(&args[1]);
                 self.unify(&i, &i64t, args[1].span(), Why::Argument);
                 match self.resolve(&l, false) {
                     Ty::List(e) => *e,
@@ -2674,39 +4953,75 @@ impl<'a> Checker<'a> {
                 }
             }
             ("list_set", 3) => {
-                let l = self.infer(&args[0]);
-                let i = self.infer(&args[1]);
-                let v = self.infer(&args[2]);
+                let l = self.infer_value(&args[0]);
+                self.judge_container_arg(name, &l, &args[0]);
+                let i = self.infer_value(&args[1]);
+                if let Ty::List(e) = self.resolve(&l, false) {
+                    self.ask_for(&args[2], &e);
+                }
+                let v = self.infer_value(&args[2]);
                 self.unify(&i, &i64t, args[1].span(), Why::Argument);
                 if let Ty::List(e) = self.resolve(&l, false) {
                     self.unify(&v, &e, args[2].span(), Why::Element);
                 }
                 Ty::Unknown
             }
-            ("list_len" | "len" | "str_len", 1) => {
-                self.infer(&args[0]);
+            ("list_insert", 3) => {
+                let l = self.infer_value(&args[0]);
+                self.judge_container_arg(name, &l, &args[0]);
+                let i = self.infer_value(&args[1]);
+                self.unify(&i, &i64t, args[1].span(), Why::Argument);
+                if let Ty::List(e) = self.resolve(&l, false) {
+                    self.ask_for(&args[2], &e);
+                }
+                let v = self.infer_value(&args[2]);
+                if let Ty::List(e) = self.resolve(&l, false) {
+                    self.unify(&v, &e, args[2].span(), Why::Element);
+                }
                 i64t
             }
-            ("some", 1) => {
-                let t = self.infer(&args[0]);
-                Ty::Option(Box::new(t))
+            // The two lists hold values of one type: the result is a list of
+            // them.
+            ("list_concat", 2) => {
+                let a = self.infer_list(name, 0, &args[0]);
+                self.judge_container_arg(name, &a, &args[0]);
+                self.ask_for(&args[1], &a);
+                let b = self.infer_list(name, 1, &args[1]);
+                self.judge_container_arg(name, &b, &args[1]);
+                match (self.shallow(&a), self.shallow(&b)) {
+                    (Ty::List(_), Ty::List(_)) => {
+                        self.unify(&b, &a, args[1].span(), Why::Argument);
+                        a
+                    }
+                    _ => {
+                        self.taint(&a);
+                        self.taint(&b);
+                        Ty::Unknown
+                    }
+                }
             }
+            ("list_len" | "len" | "str_len", 1) => {
+                let t = self.infer_list(name, 0, &args[0]);
+                self.judge_container_arg(name, &t, &args[0]);
+                i64t
+            }
+            ("some", 1) => Ty::Option(Box::new(self.infer_held(&args[0]))),
             ("none", 0) => {
                 let e = self.fresh(Kind::Any);
                 Ty::Option(Box::new(e))
             }
             ("ok", 1) => {
-                let t = self.infer(&args[0]);
+                let t = self.infer_held(&args[0]);
                 let e = self.fresh(Kind::Any);
                 Ty::Result(Box::new(t), Box::new(e))
             }
             ("err", 1) => {
-                let t = self.infer(&args[0]);
+                let t = self.infer_held(&args[0]);
                 let o = self.fresh(Kind::Any);
                 Ty::Result(Box::new(o), Box::new(t))
             }
             ("unwrap", 1) => {
-                let t = self.infer(&args[0]);
+                let t = self.infer_value(&args[0]);
                 match self.resolve(&t, false) {
                     Ty::Option(e) => *e,
                     Ty::Result(o, _) => *o,
@@ -2714,34 +5029,35 @@ impl<'a> Checker<'a> {
                 }
             }
             ("is_some" | "is_none" | "is_ok" | "is_err", 1) => {
-                self.infer(&args[0]);
+                let t = self.infer_value(&args[0]);
+                self.judge_container_arg(name, &t, &args[0]);
                 boolt
             }
             ("concat", 2) => {
                 for a in args {
-                    let t = self.infer(a);
+                    let t = self.infer_value(a);
                     self.unify(&t, &Ty::Str, a.span(), Why::Argument);
                 }
                 Ty::Str
             }
             // String functions, as lowering types them.
             ("slice", 3) | ("str_replace" | "replace", 3) | ("repeat", 2) => {
-                let s = self.infer(&args[0]);
+                let s = self.infer_value(&args[0]);
                 self.unify(&s, &Ty::Str, args[0].span(), Why::Argument);
                 for a in &args[1..] {
-                    self.infer(a);
+                    self.infer_value(a);
                 }
                 Ty::Str
             }
             ("to_upper" | "to_lower" | "trim" | "str_reverse", 1) => {
-                let s = self.infer(&args[0]);
+                let s = self.infer_value(&args[0]);
                 self.unify(&s, &Ty::Str, args[0].span(), Why::Argument);
                 Ty::Str
             }
             ("char_at", 2) | ("str_index" | "str_count", 2) => {
-                let s = self.infer(&args[0]);
+                let s = self.infer_value(&args[0]);
                 self.unify(&s, &Ty::Str, args[0].span(), Why::Argument);
-                let i = self.infer(&args[1]);
+                let i = self.infer_value(&args[1]);
                 if name == "str_count" {
                     self.unify(&i, &Ty::Str, args[1].span(), Why::Argument);
                     i64t
@@ -2756,7 +5072,7 @@ impl<'a> Checker<'a> {
             }
             ("starts_with" | "ends_with", 2) | ("find", 2) | ("split", 2) => {
                 for a in args {
-                    let t = self.infer(a);
+                    let t = self.infer_value(a);
                     self.unify(&t, &Ty::Str, a.span(), Why::Argument);
                 }
                 match name {
@@ -2766,30 +5082,124 @@ impl<'a> Checker<'a> {
                 }
             }
             ("join", 2) => {
-                let l = self.infer(&args[0]);
+                let l = self.infer_list(name, 0, &args[0]);
                 self.unify(
                     &l,
                     &Ty::List(Box::new(Ty::Str)),
                     args[0].span(),
                     Why::Argument,
                 );
-                let d = self.infer(&args[1]);
+                let d = self.infer_value(&args[1]);
                 self.unify(&d, &Ty::Str, args[1].span(), Why::Argument);
                 Ty::Str
             }
             ("str_chars", 1) => {
-                let s = self.infer(&args[0]);
+                let s = self.infer_value(&args[0]);
                 self.unify(&s, &Ty::Str, args[0].span(), Why::Argument);
                 Ty::List(Box::new(Ty::Str))
             }
             ("parse_i64" | "parse_f64", 1) => {
-                let s = self.infer(&args[0]);
+                let s = self.infer_value(&args[0]);
                 self.unify(&s, &Ty::Str, args[0].span(), Why::Argument);
                 Ty::Option(Box::new(if name == "parse_i64" { i64t } else { f64t }))
             }
             // List and map functions, threading the element types.
+            //
+            // `list_sort(xs)` sorts `xs` in place and gives lowering's unit
+            // stand-in (known-issues #155).
+            ("list_sort", 1) => {
+                self.list_arg(name, &args[0]);
+                i64t
+            }
+            // The list builtins typed by their argument
+            // (`src/lower/list_builtins.rs`, known-issues #156): what each
+            // takes is `list_arg_diag`'s judgment, as lowering's.
+            ("list_sorted" | "list_unique" | "list_reverse", 1)
+            | ("list_take" | "list_drop", 2) => {
+                let e = self.list_arg(name, &args[0]);
+                if n == 2 {
+                    let k = self.infer_value(&args[1]);
+                    self.unify(&k, &i64t, args[1].span(), Why::Argument);
+                }
+                e.map_or(Ty::Unknown, |e| Ty::List(Box::new(e)))
+            }
+            ("list_min" | "list_max", 1) => self.list_arg(name, &args[0]).unwrap_or(Ty::Unknown),
+            ("list_sum", 1) => {
+                self.list_arg(name, &args[0]);
+                f64t
+            }
+            ("list_flatten", 1) => match self.list_arg(name, &args[0]).map(|e| self.shallow(&e)) {
+                Some(Ty::List(inner)) => Ty::List(inner),
+                _ => Ty::Unknown,
+            },
+            ("list_enumerate", 1) => match self.list_arg(name, &args[0]) {
+                Some(e) => Ty::List(Box::new(Ty::Tuple(vec![i64t, e]))),
+                None => Ty::Unknown,
+            },
+            ("list_zip", 2) => {
+                let a = self.list_arg(name, &args[0]);
+                let b = self.list_arg(name, &args[1]);
+                match (a, b) {
+                    (Some(a), Some(b)) => Ty::List(Box::new(Ty::Tuple(vec![a, b]))),
+                    _ => Ty::Unknown,
+                }
+            }
+            ("list_index_of" | "list_count", 2) => {
+                let e = self.list_arg(name, &args[0]);
+                let v = self.infer_value(&args[1]);
+                match e {
+                    Some(e) => self.unify(&v, &e, args[1].span(), Why::Argument),
+                    None => self.taint(&v),
+                }
+                i64t
+            }
+            // The closure combinators as free functions, typed as their
+            // method forms (`builtin_method`) and as lowering expands them
+            // (`list_hofs.rs`). Unmodelled, they took the runtime table's
+            // `list<i64>`, so `list_map` of a `list<str>` was rejected though
+            // lowering typed it right.
+            ("list_map" | "list_filter" | "list_any" | "list_all", 2) | ("list_reduce", 3) => {
+                let l = self.infer_list(name, 0, &args[0]);
+                // Otherwise only `TypeInferPass` caught a number here, naming
+                // the `list_len` of the expansion (#165).
+                self.judge_container_arg(name, &l, &args[0]);
+                let rest: Vec<Ty> = args[1..].iter().map(|a| self.infer_value(a)).collect();
+                let Ty::List(e) = self.shallow(&l) else {
+                    self.taint(&l);
+                    for t in &rest {
+                        self.taint(t);
+                    }
+                    return Some(Ty::Unknown);
+                };
+                let f = rest.last().cloned().unwrap_or(Ty::Unknown);
+                let f_span = args[args.len() - 1].span();
+                match name {
+                    "list_map" => {
+                        let r = self.fresh(Kind::Any);
+                        let want = Ty::Fn(vec![(*e).clone()], Box::new(r.clone()));
+                        self.unify(&f, &want, f_span, Why::Argument);
+                        Ty::List(Box::new(r))
+                    }
+                    "list_reduce" => {
+                        let acc = rest[0].clone();
+                        let want = Ty::Fn(vec![acc.clone(), (*e).clone()], Box::new(acc.clone()));
+                        self.unify(&f, &want, f_span, Why::Argument);
+                        acc
+                    }
+                    _ => {
+                        let want = Ty::Fn(vec![(*e).clone()], Box::new(boolt.clone()));
+                        self.unify(&f, &want, f_span, Why::Argument);
+                        if name == "list_filter" {
+                            Ty::List(e)
+                        } else {
+                            boolt
+                        }
+                    }
+                }
+            }
             ("list_pop", 1) => {
-                let l = self.infer(&args[0]);
+                let l = self.infer_value(&args[0]);
+                self.judge_container_arg(name, &l, &args[0]);
                 match self.shallow(&l) {
                     Ty::List(e) => *e,
                     _ => {
@@ -2798,26 +5208,78 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            ("list_contains" | "list_index_of", 2) => {
-                let l = self.infer(&args[0]);
-                let v = self.infer(&args[1]);
+            ("list_contains", 2) => {
+                let l = self.infer_list(name, 0, &args[0]);
+                self.judge_container_arg(name, &l, &args[0]);
+                let v = self.infer_value(&args[1]);
                 if let Ty::List(e) = self.shallow(&l) {
                     self.unify(&v, &e, args[1].span(), Why::Argument);
                 } else {
                     self.taint(&l);
                     self.taint(&v);
                 }
-                if name == "list_contains" {
-                    boolt
-                } else {
-                    i64t
+                boolt
+            }
+            // A deque holds `i64` values only (`deque_arg_diag`, #160).
+            ("deque_new", 0) => Ty::List(Box::new(self.fresh(Kind::Any))),
+            ("deque_push_front" | "deque_push_back", 2)
+            | (
+                "deque_pop_front" | "deque_pop_back" | "deque_len" | "deque_front" | "deque_back",
+                1,
+            ) => {
+                let mut tys = vec![self.infer_value(&args[0])];
+                if let Some(value) = args.get(1) {
+                    if let Ty::List(e) = self.resolve(&tys[0], false) {
+                        self.ask_for(value, &e);
+                    }
+                    tys.push(self.infer_value(value));
+                }
+                // The deque's elements are what is pushed onto it.
+                let e = self.fresh(Kind::Any);
+                let deque = Ty::List(Box::new(e.clone()));
+                let fits = self.unify_inner(&tys[0], &deque).is_ok()
+                    && tys.get(1).is_none_or(|v| self.unify_inner(v, &e).is_ok());
+                if !fits {
+                    let typed: Vec<(IrType, Span)> = tys
+                        .iter()
+                        .zip(args)
+                        .map(|(t, a)| (self.ir_for_judgment(t), a.span()))
+                        .collect();
+                    self.errors.extend(super::deque_arg_diag(name, &typed));
+                    return Some(Ty::Unknown);
+                }
+                match name {
+                    "deque_push_back" | "deque_push_front" => deque,
+                    "deque_len" => i64t,
+                    _ => e,
                 }
             }
-            ("map_keys" | "map_values" | "map_len", 1) => {
-                let m = self.infer(&args[0]);
+            // The keys come back as the key type, as lowering reads them
+            // back from their text; `map_keys_diag` judges which can.
+            ("map_keys" | "sorted_keys" | "map_entries", 1) => {
+                let m = self.infer_value(&args[0]);
+                let ty = self.ir_for_judgment(&m);
+                if let Some(d) = super::map_keys_diag(name, &ty, args[0].span()) {
+                    self.errors.push(d);
+                }
+                let map = match self.shallow(&m) {
+                    Ty::Other(IrType::MutRef(inner)) => self.ty_from_ir(&inner),
+                    t => t,
+                };
+                match (name, map) {
+                    ("map_entries", Ty::Map(k, v)) => Ty::List(Box::new(Ty::Tuple(vec![*k, *v]))),
+                    (_, Ty::Map(k, _)) => Ty::List(k),
+                    _ => {
+                        self.taint(&m);
+                        Ty::Unknown
+                    }
+                }
+            }
+            ("map_values" | "map_len", 1) => {
+                let m = self.infer_value(&args[0]);
+                self.judge_container_arg(name, &m, &args[0]);
                 match (name, self.shallow(&m)) {
                     ("map_len", _) => i64t,
-                    ("map_keys", Ty::Map(k, _)) => Ty::List(k),
                     ("map_values", Ty::Map(_, v)) => Ty::List(v),
                     _ => {
                         self.taint(&m);
@@ -2826,8 +5288,12 @@ impl<'a> Checker<'a> {
                 }
             }
             ("map_contains" | "map_remove", 2) => {
-                let m = self.infer(&args[0]);
-                let k = self.infer(&args[1]);
+                let m = self.infer_value(&args[0]);
+                self.judge_container_arg(name, &m, &args[0]);
+                if let Ty::Map(mk, _) = self.resolve(&m, false) {
+                    self.ask_for(&args[1], &mk);
+                }
+                let k = self.infer_value(&args[1]);
                 if let Ty::Map(kt, _) = self.shallow(&m) {
                     self.unify(&k, &kt, args[1].span(), Why::Argument);
                 } else {
@@ -2842,36 +5308,57 @@ impl<'a> Checker<'a> {
             }
             // Any value at all, which it does not constrain.
             ("json_stringify", 1) => {
-                self.infer(&args[0]);
+                self.infer_value(&args[0]);
                 Ty::Str
             }
             ("to_str", 1) => {
-                self.infer(&args[0]);
+                self.infer_value(&args[0]);
                 Ty::Str
             }
             ("to_f64", 1) => {
-                self.infer(&args[0]);
+                let t = self.infer_value(&args[0]);
+                self.judge_container_arg(name, &t, &args[0]);
                 f64t
             }
-            ("to_i64", 1) => {
-                self.infer(&args[0]);
-                i64t
-            }
-            ("println" | "print" | "eprintln" | "eprint", _) => {
+            ("println" | "print" | "eprintln", _) => {
                 for a in args {
-                    self.infer(a);
+                    self.infer_value(a);
                 }
                 i64t
             }
-            ("abs", 1) => self.infer(&args[0]),
+            ("abs", 1) => self.infer_value(&args[0]),
             ("min" | "max", 2) => {
-                let a = self.infer(&args[0]);
-                let b = self.infer(&args[1]);
+                let a = self.infer_value(&args[0]);
+                let b = self.infer_value(&args[1]);
                 self.unify(&b, &a, args[1].span(), Why::Argument);
                 a
             }
+            // Operators with a name: a plain number takes the type of the
+            // other argument, as in `x + 1`. `operands` judges what fits.
+            (
+                "pow" | "band" | "bor" | "bxor" | "shl" | "shr" | "wrapping_add" | "wrapping_sub"
+                | "wrapping_mul",
+                2,
+            )
+            | ("clamp", 3) => {
+                let tys: Vec<Ty> = args.iter().map(|a| self.infer_value(a)).collect();
+                let plain = tys
+                    .iter()
+                    .all(|t| matches!(self.resolve_value(t), Ty::Var(_) | Ty::Scalar(_)));
+                if plain
+                    && tys[1..]
+                        .iter()
+                        .all(|t| self.unify_inner(t, &tys[0]).is_ok())
+                {
+                    return Some(tys[0].clone());
+                }
+                for t in &tys {
+                    self.taint(t);
+                }
+                Ty::Unknown
+            }
             ("sqrt" | "sin" | "cos" | "tan" | "exp" | "log" | "floor" | "ceil", 1) => {
-                let a = self.infer(&args[0]);
+                let a = self.infer_value(&args[0]);
                 self.unify(&a, &f64t, args[0].span(), Why::Argument);
                 f64t
             }
@@ -2881,8 +5368,12 @@ impl<'a> Checker<'a> {
                 Ty::Map(Box::new(k), Box::new(v))
             }
             ("map_get", 2) => {
-                let m = self.infer(&args[0]);
-                let k = self.infer(&args[1]);
+                let m = self.infer_value(&args[0]);
+                self.judge_container_arg(name, &m, &args[0]);
+                if let Ty::Map(mk, _) = self.resolve(&m, false) {
+                    self.ask_for(&args[1], &mk);
+                }
+                let k = self.infer_value(&args[1]);
                 match self.resolve(&m, false) {
                     Ty::Map(mk, mv) => {
                         self.unify(&k, &mk, args[1].span(), Why::Argument);
@@ -2892,23 +5383,40 @@ impl<'a> Checker<'a> {
                 }
             }
             ("map_set", 3) => {
-                let m = self.infer(&args[0]);
-                let k = self.infer(&args[1]);
-                let v = self.infer(&args[2]);
+                let m = self.infer_value(&args[0]);
+                self.judge_container_arg(name, &m, &args[0]);
+                if let Ty::Map(mk, mv) = self.resolve(&m, false) {
+                    self.ask_for(&args[1], &mk);
+                    self.ask_for(&args[2], &mv);
+                }
+                let k = self.infer_value(&args[1]);
+                let v = self.infer_value(&args[2]);
                 if let Ty::Map(mk, mv) = self.resolve(&m, false) {
                     self.unify(&k, &mk, args[1].span(), Why::Argument);
                     self.unify(&v, &mv, args[2].span(), Why::Argument);
                 }
                 Ty::Unknown
             }
-            ("assert", _) | ("panic", _) => {
-                for a in args {
-                    self.infer(a);
+            // `static_assert` / `const_assert` are checked when the program
+            // compiles (`static_asserts::check`) and leave nothing behind;
+            // their arguments are typed like `assert`'s.
+            // Neither gives a value, so neither has a type: `_ => panic(..)`
+            // goes with arms of any.
+            ("panic" | "exit", 1) => {
+                let t = self.infer_value(&args[0]);
+                if name == "exit" {
+                    self.unify(&t, &i64t, args[0].span(), Why::Argument);
                 }
-                if name == "assert" {
-                    if let Some(c) = args.first() {
-                        // The condition was typed above.
-                        let _ = c;
+                Ty::Unknown
+            }
+            ("assert", _) | ("panic", _) | ("static_assert", _) | ("const_assert", _) => {
+                let tys: Vec<Ty> = args.iter().map(|a| self.infer_value(a)).collect();
+                // `assert`'s condition is branched on, so it must be `bool`
+                // like any other condition (known-issues #164). The message
+                // may be any value: it is shown as text.
+                if name != "panic" {
+                    if let (Some(c), Some(t)) = (args.first(), tys.first()) {
+                        self.unify(t, &Ty::Scalar(DType::Bool), c.span(), Why::Condition);
                     }
                 }
                 i64t
@@ -2917,7 +5425,15 @@ impl<'a> Checker<'a> {
         })
     }
 
-    fn infer_method(&mut self, base: &AstExpr, method: &str, args: &[AstExpr], span: Span) -> Ty {
+    /// The type of `base.method(args)`; the last arguments were given by
+    /// `names`.
+    fn infer_method(
+        &mut self,
+        base: &AstExpr,
+        method: &str,
+        (args, names): (&[AstExpr], &[String]),
+        span: Span,
+    ) -> Ty {
         self.using(base);
         for a in args {
             self.using(a);
@@ -2928,36 +5444,41 @@ impl<'a> Checker<'a> {
             {
                 // `Shape.Circle(r)`: a variant with a payload.
                 let resolved = self.resolve_name(&id.name);
-                if let (Some(variants), Some(fields)) = (
-                    self.reg.module.enum_def(&resolved).cloned(),
-                    self.reg.module.enum_variant_fields(&resolved).cloned(),
-                ) {
-                    if let Some(i) = variants.iter().position(|v| v == method) {
-                        let ft = fields.get(i).cloned().unwrap_or_default();
-                        let arg_tys: Vec<Ty> = args.iter().map(|a| self.infer(a)).collect();
-                        if ft.len() == arg_tys.len() {
-                            for ((a, f), e) in arg_tys.iter().zip(ft.iter()).zip(args) {
-                                let f = self.ty_from_ir(f);
-                                self.unify(a, &f, e.span(), Why::Argument);
-                            }
-                        }
-                        return Ty::Named(resolved);
-                    }
+                if let Some(made) = self.infer_variant(&resolved, method, args, names, span) {
+                    return made;
+                }
+                // `Point.origin()`: a method that takes no receiver.
+                let is_type = self.reg.module.struct_def(&resolved).is_some()
+                    || self.reg.module.enum_def(&resolved).is_some();
+                let free = dotted::free_method(&resolved, method).filter(|_| is_type);
+                if let Some(full) = free {
+                    let (args, named) = joined_names(args, names);
+                    let shown = format!("{}.{method}", id.name);
+                    return self
+                        .infer_named(&full, &shown, None, args, &named, span)
+                        .unwrap_or(Ty::Unknown);
                 }
                 // `module.function(args)`.
                 if self.reg.module.struct_def(&resolved).is_none()
                     && self.reg.module.enum_def(&resolved).is_none()
+                    && !self.const_types.contains_key(&resolved)
                 {
-                    let q = super::resolve_qualifier(&id.name);
-                    let mangled = format!("{q}__{method}");
-                    if self.reg.fn_sigs.contains_key(&mangled)
-                        || self.reg.generic_fns.contains_key(&mangled)
-                    {
-                        let callee = Ident {
-                            name: mangled,
-                            span,
-                        };
-                        return self.infer_call(&callee, args, &[], span);
+                    let file = super::resolve_qualifier(&id.name);
+                    let mut callee = format!("{file}__{method}");
+                    let brought = super::is_bring_qualifier(&id.name);
+                    if !self.is_function(&callee) && brought {
+                        // `process.exit(1)`: see `Lowerer::call_by_path`.
+                        callee = self.resolve_name(method);
+                    }
+                    if self.is_function(&callee) {
+                        let callee = Ident { name: callee, span };
+                        let (args, named) = joined_names(args, names);
+                        return self.infer_call(&callee, args, &named, span);
+                    }
+                    // Neither a value nor a file: nothing has this name. The
+                    // call was taken for one of any function `method`.
+                    if !brought {
+                        self.infer(base);
                     }
                     for a in args {
                         let t = self.infer(a);
@@ -2969,111 +5490,433 @@ impl<'a> Checker<'a> {
         }
         if let Some(enum_name) = super::get_qualified_enum_name(base) {
             let resolved = self.resolve_name(&enum_name);
-            if let (Some(variants), Some(fields)) = (
-                self.reg.module.enum_def(&resolved).cloned(),
-                self.reg.module.enum_variant_fields(&resolved).cloned(),
-            ) {
-                if let Some(i) = variants.iter().position(|v| v == method) {
-                    let ft = fields.get(i).cloned().unwrap_or_default();
-                    let arg_tys: Vec<Ty> = args.iter().map(|a| self.infer(a)).collect();
-                    if ft.len() == arg_tys.len() {
-                        for ((a, f), e) in arg_tys.iter().zip(ft.iter()).zip(args) {
-                            let f = self.ty_from_ir(f);
-                            self.unify(a, &f, e.span(), Why::Argument);
-                        }
-                    }
-                    return Ty::Named(resolved);
-                }
+            if let Some(made) = self.infer_variant(&resolved, method, args, names, span) {
+                return made;
             }
         }
+        // The receiver is not read by naming it: what the method does with
+        // `self` decides (`note_argument`).
+        let receiver = self.place(base).filter(|p| p.local.slot.is_some());
+        if let Some(p) = &receiver {
+            self.not_a_read(p);
+        }
         let b = self.infer(base);
-        let arg_tys: Vec<Ty> = args.iter().map(|a| self.infer(a)).collect();
-        match self.resolve(&b, false) {
-            Ty::Named(n) => {
-                // An inherent method, `Type__method`, its first parameter `self`.
-                let inherent = format!("{n}__{method}");
-                if let Some(ret) = self.reg.fn_sigs.get(&inherent).cloned() {
-                    // The count of arguments must fit the declared
-                    // parameters, `self` included (§4.2).
-                    let callee = method_display(&inherent, method);
-                    self.method_arity(&inherent, &callee, args.len(), span);
-                    let params = self.params_of(&inherent);
-                    if params.len() == arg_tys.len() + 1 {
-                        for ((a, p), e) in arg_tys.iter().zip(params.iter().skip(1)).zip(args) {
-                            self.unify(a, p, e.span(), Why::Argument);
-                        }
-                    }
-                    return self.ty_from_ir(&ret);
-                }
-                // A trait method implemented for this record.
-                let implemented = self.reg.trait_dispatch.get(method).and_then(|impls| {
-                    impls
-                        .iter()
-                        .find(|(t, _)| matches!(t, IrType::Struct { name, .. } | IrType::Enum { name, .. } if *name == n))
-                        .map(|(_, mangled)| mangled.clone())
-                });
-                if let Some(ret) = implemented
-                    .as_ref()
-                    .and_then(|m| self.reg.fn_sigs.get(m).cloned())
-                {
-                    if let Some(mangled) = &implemented {
-                        // The same judgment on the implemented method,
-                        // `self` included (§4.2).
-                        let callee = trait_method_display(mangled, method);
-                        self.method_arity(mangled, &callee, args.len(), span);
-                        let params = self.params_of(mangled);
-                        if params.len() == arg_tys.len() + 1 {
-                            for ((a, p), e) in arg_tys.iter().zip(params.iter().skip(1)).zip(args) {
-                                self.unify(a, p, e.span(), Why::Argument);
-                            }
-                        }
-                    }
-                    return self.ty_from_ir(&ret);
-                }
-                if method == "clone" && args.is_empty() {
-                    return Ty::Named(n);
-                }
-                for a in &arg_tys {
-                    self.taint(a);
-                }
-                Ty::Unknown
+        let known = self.resolve_value(&b);
+        if let Some((function, changes)) = self.extension(&known, method) {
+            // The call of a function, with the receiver as its first
+            // argument, whose type is known by now.
+            let first = match changes && !matches!(base, AstExpr::RefMut { .. }) {
+                true => AstExpr::RefMut {
+                    expr: Box::new(base.clone()),
+                    span: base.span(),
+                },
+                false => base.clone(),
+            };
+            let (args, named) = joined_names(args, names);
+            let all: Vec<AstExpr> = [first].into_iter().chain(args.iter().cloned()).collect();
+            if let Some(p) = &receiver {
+                self.not_reads.remove(&(p.root.start.0, p.root.end.0));
             }
-            resolved => {
-                if let Some(t) = self.builtin_method(&resolved, method, &arg_tys, args) {
-                    return t;
+            let s = base.span();
+            self.ahead = Some(((s.start.0, s.end.0), b));
+            let callee = Ident {
+                name: function,
+                span,
+            };
+            let ret = self.infer_function_call(&callee, &all, &named, span);
+            self.ahead = None;
+            self.receiver_read(receiver.as_ref());
+            return ret;
+        }
+        let decls = self.method_decls(&known, method);
+        if let Some(p) = &receiver {
+            self.not_reads.remove(&(p.root.start.0, p.root.end.0));
+        }
+        let to: Vec<_> = decls
+            .iter()
+            .filter_map(|(d, full)| self.param_at(d, full, method, 0))
+            .collect();
+        self.note_argument(base, &to, true, 0..0);
+        self.receiver_read(receiver.as_ref());
+        let (positional, named) = joined_names(args, names);
+        self.note_arguments(&decls, method, 1, positional, &named);
+        if let Some(to) = self.reached(&known, method) {
+            let slots = match args.iter().find(|a| matches!(a, AstExpr::Splat { .. })) {
+                Some(splat) => Err(placed::splat_refused(&to.shown, splat.span())),
+                None => {
+                    let params = Params {
+                        full: to.full.as_deref(),
+                        ..Params::of(&to.shown, "", &to.params)
+                    };
+                    slots_of(&params, args, names, span).map(Option::unwrap_or_default)
                 }
-                // Closure combinators, extension methods: lowering's to type.
-                self.taint(&b);
-                for a in &arg_tys {
-                    self.taint(a);
+            };
+            return match self.reported(slots) {
+                Some(slots) => {
+                    let of = |slot: &usize| to.types.get(*slot).cloned().unwrap_or(Ty::Unknown);
+                    let wanted: Vec<Ty> = slots.iter().map(of).collect();
+                    self.infer_wanted(args, &wanted);
+                    to.ret
                 }
-                Ty::Unknown
+                None => {
+                    self.infer_tainted(args);
+                    to.ret
+                }
+            };
+        }
+        if let Some((params, ret)) = self.closure_field(&known, method) {
+            let shown = format!("{}.{method}", self.name(&known));
+            let judged = match args.len() - names.len() {
+                given if given < args.len() => {
+                    Err(placed::unnamed(&format!("`{shown}`"), args[given].span()))
+                }
+                given if given != params.len() => {
+                    let n = params.len();
+                    Err((
+                        "E0109",
+                        Box::new(placed::wrong_count(&shown, n, n, given, span)),
+                    ))
+                }
+                _ => Ok(()),
+            };
+            match self.reported(judged) {
+                Some(()) => self.infer_wanted(args, &params),
+                None => self.infer_tainted(args),
             }
+            return ret;
+        }
+        let known = match known {
+            Ty::Array(e, _) if array_args::is_reading_method(method) => Ty::List(e),
+            known => known,
+        };
+        if let Some(arity) =
+            builtin_type(&known).and_then(|ty| dotted::builtin_method_arity(ty, method))
+        {
+            let spans: Vec<Span> = args.iter().map(AstExpr::span).collect();
+            let judged = dotted::judge_builtin_call(method, arity, &spans, names, span);
+            if self.reported(judged).is_none() {
+                self.infer_tainted(args);
+                return Ty::Unknown;
+            }
+        }
+        let hints = match (&known, method) {
+            (Ty::List(e), "push") | (Ty::Chan(e), "send") => Some(vec![(**e).clone()]),
+            (Ty::Option(e) | Ty::Result(e, _), "unwrap_or") => Some(vec![(**e).clone()]),
+            (Ty::List(e), "set") => Some(vec![Ty::Unknown, (**e).clone()]),
+            (Ty::Map(k, v), "set") => Some(vec![(**k).clone(), (**v).clone()]),
+            _ => None,
+        };
+        let arg_tys = self.infer_args_hinted(args, hints.as_deref());
+        if let (Ty::Named(n), "clone", true) = (&known, method, args.is_empty()) {
+            return Ty::Named(n.clone());
+        }
+        if let Some(t) = self.builtin_method(&known, method, &arg_tys, args) {
+            return t;
+        }
+        // Closure combinators, extension methods: lowering's to type.
+        self.taint(&b);
+        for a in &arg_tys {
+            self.taint(a);
+        }
+        Ty::Unknown
+    }
+
+    /// The receiver `p` was read, unless what the method does with it was
+    /// noted as something else.
+    fn receiver_read(&mut self, p: Option<&Place>) {
+        let Some(p) = p else {
+            return;
+        };
+        if self.not_reads.contains(&(p.root.start.0, p.root.end.0)) {
+            return;
+        }
+        if let Some(slot) = &p.local.slot {
+            self.writes.read(slot);
         }
     }
 
-    /// Lowering's argument-count judgment for a call of an impl method
-    /// (`Type__method` or `Trait__Type__method`, `self` first in the
-    /// registries): a method whose parameter names are known, of a plain
-    /// positional call. The message reads the parameters without `self`,
-    /// as the call sees them.
-    fn method_arity(&mut self, mangled: &str, callee: &str, given: usize, span: Span) {
-        let Some(names) = self.reg.method_param_names.get(mangled) else {
-            return;
+    /// The function `base.method(..)` calls for a `base` of type `b` when it
+    /// is no method of that type, and whether it changes the receiver. As
+    /// `Lowerer::call_extension`.
+    fn extension(&mut self, b: &Ty, method: &str) -> Option<(String, bool)> {
+        let known = matches!(
+            b,
+            Ty::Scalar(_)
+                | Ty::Str
+                | Ty::Named(_)
+                | Ty::List(_)
+                | Ty::Map(..)
+                | Ty::Option(_)
+                | Ty::Result(..)
+                | Ty::Tuple(_)
+        );
+        if !known {
+            return None;
+        }
+        if instances::is_generic_method(method) {
+            let ty = self.ir_for_judgment(b);
+            let own = dotted::generic_method(method, &ty, self.reg.module);
+            if own.is_some() {
+                return own;
+            }
+        }
+        let builtin = builtin_type(b).and_then(|ty| dotted::builtin_method_arity(ty, method));
+        let extends = self.is_function(method)
+            && builtin.is_none()
+            && self.reached(b, method).is_none()
+            && self.closure_field(b, method).is_none();
+        extends.then(|| (method.to_owned(), false))
+    }
+
+    /// Whether `name` is the full name of a function.
+    fn is_function(&self, name: &str) -> bool {
+        self.reg.fn_sigs.contains_key(name) || self.reg.generic_fns.contains_key(name)
+    }
+
+    /// Types `args`, each expected to be the `wanted` at its place.
+    fn infer_wanted(&mut self, args: &[AstExpr], wanted: &[Ty]) {
+        let found = self.infer_args_hinted(args, Some(wanted));
+        for ((e, found), wanted) in args.iter().zip(&found).zip(wanted) {
+            self.expect(e, found, wanted, Why::Argument, None);
+        }
+    }
+
+    /// Types the arguments of a call that is not judged further.
+    fn infer_tainted(&mut self, args: &[AstExpr]) {
+        for a in args {
+            let t = self.infer(a);
+            self.taint(&t);
+        }
+    }
+
+    /// The call `callee(args)` where `callee` is a method and no function of
+    /// the program; `None` where it is not that. As
+    /// `Lowerer::call_as_function`.
+    fn infer_as_function(
+        &mut self,
+        callee: &Ident,
+        args: &[AstExpr],
+        named: &[(String, AstExpr)],
+        call: Span,
+    ) -> Option<Ty> {
+        let name = &callee.name;
+        let resolved = self.resolve_name(name);
+        let declared = dotted::is_declared(&resolved)
+            || self.reg.generic_fns.contains_key(&resolved)
+            || self.reg.inferred_fns.contains(&resolved)
+            || self
+                .reg
+                .module
+                .extern_fns
+                .iter()
+                .any(|f| f.name == resolved);
+        let impls = self.reg.trait_dispatch.get(name);
+        if declared || !dotted::names_method(name, impls, &self.fn_full) {
+            return None;
+        }
+        let (all, names) = joined(args, named);
+        let first = match args.first() {
+            None => None,
+            Some(first) => {
+                let lent = match first {
+                    AstExpr::Ref { expr, .. } | AstExpr::RefMut { expr, .. } => expr,
+                    _ => first,
+                };
+                let local = match lent {
+                    AstExpr::Ident(id) => self.lookup_local(&id.name),
+                    _ => None,
+                };
+                let t = match local {
+                    Some(t) => t,
+                    None => {
+                        let t = self.infer(lent);
+                        let s = lent.span();
+                        self.ahead = Some(((s.start.0, s.end.0), t.clone()));
+                        t
+                    }
+                };
+                let known = self.resolve_value(&t);
+                if matches!(known, Ty::Param(_)) && !self.known_call_name(name) {
+                    return Some(self.infer_method(lent, name, (&all[1..], &names), call));
+                }
+                Some(self.ir_for_judgment(&known))
+            }
         };
-        let required = match self.reg.method_param_defaults.get(mangled) {
-            Some(defs) => defs.iter().filter(|d| d.is_none()).count(),
-            None => names.len(),
+        let at = (name.as_str(), callee.span);
+        let meant = match dotted::method_meant(at, impls, first.as_ref(), self.reg.module) {
+            Some(meant) => self.reported(meant),
+            // What it is called on is not known, or a built-in is meant.
+            None if self.known_call_name(name) => return None,
+            None => None,
         };
-        if given + 1 < required || given + 1 > names.len() {
-            self.errors.push(self.arity_diag(
-                mangled,
-                callee,
-                required.saturating_sub(1),
-                names.len().saturating_sub(1),
-                given,
-                span,
-            ));
+        let full = match meant {
+            None => {
+                self.infer_tainted(&all);
+                return Some(Ty::Unknown);
+            }
+            Some(Meant::Object) => {
+                let lent = match &args[0] {
+                    AstExpr::Ref { expr, .. } | AstExpr::RefMut { expr, .. } => expr,
+                    first => first,
+                };
+                return Some(self.infer_method(lent, name, (&all[1..], &names), call));
+            }
+            Some(Meant::Method(full)) => full,
+        };
+        self.infer_named(&full, name, first.as_ref(), args, named, call)
+    }
+
+    /// The call of the method `full`, `name` in the program, with its
+    /// receiver, a `first`, among the arguments. As `Lowerer::call_named`.
+    fn infer_named(
+        &mut self,
+        full: &str,
+        name: &str,
+        first: Option<&IrType>,
+        args: &[AstExpr],
+        named: &[(String, AstExpr)],
+        call: Span,
+    ) -> Option<Ty> {
+        if self.reg.generic_fns.contains_key(full) {
+            let callee = Ident {
+                name: full.to_owned(),
+                span: call,
+            };
+            return Some(self.infer_function_call(&callee, args, named, call));
+        }
+        let (all, names) = joined(args, named);
+        let decl = super::declaration_of(full)?;
+        let (types, ret) = self.method_signature(full, first)?;
+        for a in &all {
+            self.using(a);
+        }
+        self.note_arguments(&[(decl.clone(), full.to_owned())], name, 0, args, named);
+        let slots = match all.iter().find(|a| matches!(a, AstExpr::Splat { .. })) {
+            Some(splat) => Err(placed::splat_refused(name, splat.span())),
+            None => {
+                let params = Params::of(name, full, &decl.params);
+                slots_of(&params, &all, &names, call).map(Option::unwrap_or_default)
+            }
+        };
+        match self.reported(slots) {
+            Some(slots) => {
+                let of = |slot: &usize| types.get(*slot).cloned().unwrap_or(Ty::Unknown);
+                let wanted: Vec<Ty> = slots.iter().map(of).collect();
+                self.infer_wanted(&all, &wanted);
+            }
+            None => self.infer_tainted(&all),
+        }
+        Some(self.ty_from_ir(&ret))
+    }
+
+    /// `Choice.Variant(args)`, for the choice with the full name `choice`;
+    /// `None` when that is not what it is.
+    fn infer_variant(
+        &mut self,
+        choice: &str,
+        variant: &str,
+        args: &[AstExpr],
+        names: &[String],
+        call: Span,
+    ) -> Option<Ty> {
+        let index = self
+            .reg
+            .module
+            .enum_def(choice)?
+            .iter()
+            .position(|v| v == variant)?;
+        let fields = self.reg.module.enum_variant_fields(choice);
+        let fields = fields.and_then(|f| f.get(index).cloned());
+        let wanted: Vec<Ty> = fields
+            .unwrap_or_default()
+            .iter()
+            .map(|f| self.ty_from_ir(f))
+            .collect();
+        let shown = placed::variant_shown(choice, variant);
+        let judged = match args.len() - names.len() {
+            given if given < args.len() => {
+                Err(placed::unnamed(&format!("`{shown}`"), args[given].span()))
+            }
+            given if given != wanted.len() => {
+                let n = wanted.len();
+                Err((
+                    "E0109",
+                    Box::new(placed::wrong_count(&shown, n, n, given, call)),
+                ))
+            }
+            _ => Ok(()),
+        };
+        match self.reported(judged) {
+            Some(()) => self.infer_wanted(args, &wanted),
+            None => self.infer_tainted(args),
+        }
+        Some(Ty::Named(choice.to_owned()))
+    }
+
+    /// The method of the program `base.method` reaches for a `base` of type
+    /// `b`: an inherent one, one a trait gives the type, or the trait's of a
+    /// `dyn` value.
+    fn reached(&mut self, b: &Ty, method: &str) -> Option<Reached> {
+        let own = builtin_type(b).and_then(|ty| dotted::builtin_method_arity(ty, method));
+        if own.is_some() {
+            return None;
+        }
+        let (full, params, types, ret) = match b {
+            Ty::Named(_)
+            | Ty::Scalar(_)
+            | Ty::Str
+            | Ty::List(_)
+            | Ty::Option(_)
+            | Ty::Result(..)
+            | Ty::Map(..)
+            | Ty::Tuple(_)
+            | Ty::Chan(_) => {
+                let ty = self.ir_for_judgment(b);
+                let impls = self.reg.trait_dispatch.get(method);
+                let full = dotted::method_of(impls, &ty, method, self.reg.module)?;
+                let params = placed::method_params(&full)?;
+                let (types, ret) = self.method_signature(&full, Some(&ty))?;
+                (Some(full), params, types, self.ty_from_ir(&ret))
+            }
+            Ty::Dyn(name) => {
+                let methods = self.reg.module.trait_def(name)?;
+                let sig = methods.iter().find(|m| m.name == method)?.clone();
+                let params = dotted::trait_method_params(name, method)?;
+                let types = sig.params.iter().map(|p| self.ty_from_ir(p)).collect();
+                (None, params, types, self.ty_from_ir(&sig.ret))
+            }
+            _ => return None,
+        };
+        let after = |all: Vec<Ty>| all.into_iter().skip(1).collect();
+        Some(Reached {
+            full,
+            shown: format!("{}.{method}", self.name(b).trim_start_matches("dyn ")),
+            params: params.into_iter().skip(1).collect(),
+            types: after(types),
+            ret,
+        })
+    }
+
+    /// The types the method `full` takes, `self` first, and gives, called on
+    /// an `of`.
+    fn method_signature(&mut self, full: &str, of: Option<&IrType>) -> Option<(Vec<Ty>, IrType)> {
+        let generic = of.and_then(|ty| instances::signature_for(full, ty, self.reg.module));
+        Some(match generic {
+            Some((types, ret)) => (types.iter().map(|t| self.ty_from_ir(t)).collect(), ret),
+            None => (self.params_of(full), self.reg.fn_sigs.get(full).cloned()?),
+        })
+    }
+
+    /// What the closure held by the field `field` of a `b` takes and gives.
+    fn closure_field(&mut self, b: &Ty, field: &str) -> Option<(Vec<Ty>, Ty)> {
+        let Ty::Named(record) = b else {
+            return None;
+        };
+        let fields = self.reg.module.struct_def(record)?;
+        let ty = fields.iter().find(|(name, _)| name == field)?.1.clone();
+        match self.ty_from_ir(&ty) {
+            Ty::Fn(params, ret) => Some((params, *ret)),
+            _ => None,
         }
     }
 
@@ -3196,7 +6039,7 @@ impl<'a> Checker<'a> {
     // ── Patterns ───────────────────────────────────────────────────────────
 
     fn bind_pattern(&mut self, p: &AstWhenPattern, scrutinee: &Ty) {
-        let s = self.resolve(scrutinee, false);
+        let s = self.resolve_value(scrutinee);
         match p {
             AstWhenPattern::OptionSome { binding: Some(b) } => {
                 let t = match s {
@@ -3302,7 +6145,7 @@ impl<'a> Checker<'a> {
                 }
                 if let Some(r) = rest {
                     let t = match &s {
-                        Ty::List(_) => s.clone(),
+                        Ty::List(_) | Ty::Array(..) => Ty::List(Box::new(elem)),
                         _ => Ty::Unknown,
                     };
                     self.bind(r, t);
@@ -3313,20 +6156,111 @@ impl<'a> Checker<'a> {
     }
 }
 
-/// `Type.method` from a mangled method name, as the call reads it: the
-/// type's own name without the mangle (`Box__i64` reads `Box`).
-fn method_display(mangled: &str, method: &str) -> String {
-    let shown = mangled.split("__").next().unwrap_or(mangled);
-    format!("{shown}.{method}")
+/// The least and the greatest whole number of type `d`, as far as a literal
+/// can say.
+fn whole_range(d: DType) -> (i128, i128) {
+    match d {
+        DType::I8 => (i8::MIN.into(), i8::MAX.into()),
+        DType::U8 => (0, u8::MAX.into()),
+        DType::I32 => (i32::MIN.into(), i32::MAX.into()),
+        DType::U32 => (0, u32::MAX.into()),
+        DType::U64 | DType::USize => (0, u64::MAX.into()),
+        _ => (i64::MIN.into(), i64::MAX.into()),
+    }
 }
 
-/// The same, for a trait-impl mangle (`Trait__Type__method`): the type
-/// after the trait, which is what the call is written against.
-fn trait_method_display(mangled: &str, method: &str) -> String {
-    let mut parts = mangled.split("__");
-    let _trait = parts.next().unwrap_or(mangled);
-    let shown = parts.next().unwrap_or(mangled);
-    format!("{shown}.{method}")
+/// A method as the arguments of its call see it: what follows the receiver.
+struct Reached {
+    /// Its full name; `None` for one reached through `dyn`.
+    full: Option<String>,
+    shown: String,
+    params: Vec<AstParam>,
+    types: Vec<Ty>,
+    ret: Ty,
+}
+
+/// The built-in type with methods of its own that `t` is.
+fn builtin_type(t: &Ty) -> Option<BuiltinType> {
+    Some(match t {
+        Ty::List(_) => BuiltinType::List,
+        Ty::Option(_) => BuiltinType::Option,
+        Ty::Result(..) => BuiltinType::Result,
+        Ty::Str => BuiltinType::Str,
+        Ty::Map(..) => BuiltinType::Map,
+        Ty::Chan(_) => BuiltinType::Chan,
+        Ty::Scalar(_) => BuiltinType::Scalar,
+        _ => return None,
+    })
+}
+
+/// For each of `args`, the index of the parameter it goes to.
+fn slots_of(
+    params: &Params<'_>,
+    args: &[AstExpr],
+    names: &[String],
+    call: Span,
+) -> Result<Option<Vec<usize>>, placed::Refusal> {
+    if args.iter().any(|a| matches!(a, AstExpr::Splat { .. })) {
+        return Ok(None);
+    }
+    let spans: Vec<Span> = args.iter().map(AstExpr::span).collect();
+    let by_name: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut slots = vec![0; args.len()];
+    for (param, arg) in params.place(&spans, &by_name, call)?.iter().enumerate() {
+        if let Some(arg) = arg {
+            slots[*arg] = param;
+        }
+    }
+    Ok(Some(slots))
+}
+
+/// The names a generic declaration's parameters bring into scope.
+fn type_param_names(params: &[crate::parser::ast::AstGenericParam]) -> HashSet<String> {
+    use crate::parser::ast::AstGenericParam as P;
+    params
+        .iter()
+        .map(|p| match p {
+            P::Type(n, _, _) | P::Hkt(n, _, _, _) => n.clone(),
+            P::Const { name, .. } => name.clone(),
+        })
+        .collect()
+}
+
+fn closure_params(callee: &Callee, params: &[AstParam]) -> Vec<(Param, Takes)> {
+    params
+        .iter()
+        .enumerate()
+        .map(|(index, p)| {
+            let param = Param {
+                slot: Slot {
+                    callee: callee.clone(),
+                    index,
+                },
+                shown: "this closure".into(),
+                name: p.name.name.clone(),
+                declared: Some(p.name.span.merge(p.ty.span())),
+            };
+            (param, takes(&p.ty))
+        })
+        .collect()
+}
+
+fn is_callback(t: &AstType) -> bool {
+    match t {
+        AstType::Ref(inner, _) | AstType::RefMut(inner, _) => {
+            matches!(inner.as_ref(), AstType::Fn { .. })
+        }
+        _ => matches!(t, AstType::Fn { .. }),
+    }
+}
+
+/// How a parameter declared with type `t` takes its argument.
+fn takes(t: &AstType) -> Takes {
+    match t {
+        AstType::RefMut(..) => Takes::MutRef,
+        AstType::Ref(..) => Takes::Ref,
+        _ => Takes::Value,
+    }
 }
 
 fn is_int(d: DType) -> bool {
@@ -3349,12 +6283,34 @@ fn is_comparison(op: AstBinOp) -> bool {
 }
 
 /// Monomorphised and generic record names (`Box__i64`, `Box`) agree with
-/// each other: instantiation is lowering's.
-fn loose_named(a: &str, b: &str) -> bool {
-    let base = |s: &str| s.split("__").next().unwrap_or(s).to_string();
-    a.contains("__") && b.contains("__") && base(a) == base(b)
-        || a.starts_with(&format!("{b}__"))
-        || b.starts_with(&format!("{a}__"))
+/// each other: instantiation is lowering's. Only instances of one generic
+/// record agree. Names from one brought module share its prefix
+/// (`geo__Point`, `geo__Line`) without being one type, and treating that
+/// prefix as a template made every type of a module accept every other
+/// (known issue #185).
+fn loose_named(a: &str, b: &str, generics: &HashSet<String>) -> bool {
+    match (generic_base(a, generics), generic_base(b, generics)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// The generic record `n` is, or is an instance of (`Box` for `Box__i64`,
+/// `geo__Box` for `geo__Box__i64`): the longest `__`-delimited prefix of `n`
+/// that names a generic template.
+fn generic_base<'a>(n: &'a str, generics: &HashSet<String>) -> Option<&'a str> {
+    if generics.contains(n) {
+        return Some(n);
+    }
+    let mut end = n.len();
+    while let Some(pos) = n[..end].rfind("__") {
+        let prefix = &n[..pos];
+        if generics.contains(prefix) {
+            return Some(prefix);
+        }
+        end = pos;
+    }
+    None
 }
 
 fn returns_value(t: &AstType) -> bool {
@@ -3372,7 +6328,7 @@ fn expr_mentions(e: &crate::parser::ast::AstExpr, name: &str) -> bool {
     }
 }
 
-fn ast_mentions(t: &AstType, name: &str) -> bool {
+pub(super) fn ast_mentions(t: &AstType, name: &str) -> bool {
     match t {
         AstType::Named(n, _) => n == name,
         AstType::Generic { name: n, args, .. } => {
@@ -3408,6 +6364,23 @@ fn ast_mentions(t: &AstType, name: &str) -> bool {
 thread_local! {
     /// The report of the compile in progress, taken after the passes.
     static REPORT: std::cell::RefCell<Option<TypeckReport>> = const { std::cell::RefCell::new(None) };
+    /// Whether the checks on this thread keep the types of local names.
+    static KEEP_LOCALS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread compiles for the types of local names alone.
+pub(crate) fn keeps_locals() -> bool {
+    KEEP_LOCALS.with(std::cell::Cell::get)
+}
+
+/// Runs `compile`, which checks a program on this thread, and returns the
+/// types of the program's local names: none if it stopped before the check.
+pub(crate) fn local_types_of(compile: impl FnOnce()) -> LocalTypes {
+    REPORT.with(|r| r.borrow_mut().take());
+    KEEP_LOCALS.with(|k| k.set(true));
+    compile();
+    KEEP_LOCALS.with(|k| k.set(false));
+    REPORT.with(|r| r.borrow_mut().take().map(|r| r.locals).unwrap_or_default())
 }
 
 /// What the checker solved of an expression's type, for lowering: the
@@ -3429,6 +6402,10 @@ pub(crate) enum Hint {
     Tuple(Vec<Hint>),
     Array(Box<Hint>, usize),
     Fn(Vec<Hint>, Box<Hint>),
+    /// A literal of a generic record, by its type parameters: what `T` is in
+    /// `Node { v: 1, kids: list() }`. Not a whole type: lowering names the
+    /// instance.
+    Record(Vec<(String, Hint)>),
 }
 
 impl Hint {
@@ -3436,7 +6413,7 @@ impl Hint {
     pub(crate) fn known(&self) -> Option<IrType> {
         Some(match self {
             Hint::Known(t) => t.clone(),
-            Hint::Open | Hint::Param(_) => return None,
+            Hint::Open | Hint::Param(_) | Hint::Record(_) => return None,
             Hint::List(e) => IrType::List(Box::new(e.known()?)),
             Hint::Option(e) => IrType::Option(Box::new(e.known()?)),
             Hint::Result(o, e) => IrType::ResultType(Box::new(o.known()?), Box::new(e.known()?)),
@@ -3494,6 +6471,10 @@ impl Hint {
             Hint::Tuple(ts) => Hint::Tuple(ts.iter().map(|t| t.instantiate(subs)).collect()),
             Hint::Array(e, n) => Hint::Array(sub(e), *n),
             Hint::Fn(ps, r) => Hint::Fn(ps.iter().map(|t| t.instantiate(subs)).collect(), sub(r)),
+            Hint::Record(ps) => {
+                let solved = |(p, h): &(String, Hint)| (p.clone(), h.instantiate(subs));
+                Hint::Record(ps.iter().map(solved).collect())
+            }
         };
         h.normalized()
     }
@@ -3575,21 +6556,9 @@ pub(crate) fn take_errors() -> Vec<crate::error::LowerError> {
         errors
             .into_iter()
             .map(|d| {
-                let code: &'static str = match d.code.as_deref() {
-                    Some("E0100") => "E0100",
-                    Some("E0101") => "E0101",
-                    Some("E0109") => "E0109",
-                    Some("E0110") => "E0110",
-                    Some("E0113") => "E0113",
-                    Some("E0114") => "E0114",
-                    Some("E0118") => "E0118",
-                    Some("E0122") => "E0122",
-                    Some("E0207") => "E0207",
-                    Some("E0208") => "E0208",
-                    Some("E0209") => "E0209",
-                    Some("E0210") => "E0210",
-                    _ => "E0202",
-                };
+                let code = crate::explain::codes()
+                    .find(|c| d.code.as_deref() == Some(*c))
+                    .unwrap_or("E0202");
                 crate::error::LowerError::rich(code, d)
             })
             .collect()
@@ -3648,6 +6617,7 @@ pub(crate) fn compare_after_lowering(module: &IrModule) {
     }
     let (mut agree, mut disagree, mut unmatched) = (0usize, 0usize, 0usize);
     let mut shown = 0usize;
+    let show_origin = std::env::var_os("IRIS_TYPECK_ORIGIN").is_some();
     for func in m.functions() {
         for block in func.blocks() {
             for instr in &block.instrs {
@@ -3657,7 +6627,7 @@ pub(crate) fn compare_after_lowering(module: &IrModule) {
                 // A string constant's type is never in doubt, and lowering
                 // makes many of its own (panic messages) at a statement's
                 // position.
-                if matches!(instr, crate::ir::instr::IrInstr::ConstStr { .. }) {
+                if matches!(instr, IrInstr::ConstStr { .. }) {
                     continue;
                 }
                 let Some(byte) = func.span_table.get_for_val(result) else {
@@ -3679,16 +6649,34 @@ pub(crate) fn compare_after_lowering(module: &IrModule) {
                 // function's.
                 let wrapper_call = |c: &IrType| {
                     func.name.starts_with("__lambda_")
-                        && matches!(c, IrType::Fn { ret, .. } if same_type(ret, ir))
+                        && matches!(c, IrType::Fn { ret, .. } if same_type(ret, ir, &m.generic_struct_names))
                 };
-                if candidates
-                    .is_some_and(|cs| cs.iter().any(|c| same_type(c, ir) || wrapper_call(c)))
-                {
+                // The checker types a name lent with `&mut` by the borrow and
+                // `&mut place` by the place. Lowering reads the first through
+                // its cell and makes a borrow of the second.
+                let through_borrow = |c: &IrType| {
+                    let (lent, value) = match instr {
+                        IrInstr::CellLoad { .. } => (c, ir),
+                        IrInstr::Borrow { is_mut: true, .. } => (ir, c),
+                        _ => return false,
+                    };
+                    matches!(lent, IrType::MutRef(inner) if same_type(inner, value, &m.generic_struct_names))
+                };
+                if candidates.is_some_and(|cs| {
+                    cs.iter().any(|c| {
+                        same_type(c, ir, &m.generic_struct_names)
+                            || wrapper_call(c)
+                            || through_borrow(c)
+                    })
+                }) {
                     agree += 1;
                 } else if candidates.is_none() || report.untyped_starts.contains(&byte) {
                     unmatched += 1;
                 } else {
                     disagree += 1;
+                    if show_origin && shown < 60 {
+                        eprintln!("typeck-origin: {}: {instr:?}", position(m, byte));
+                    }
                     if shown < 60 {
                         shown += 1;
                         let ours: Vec<String> = candidates
@@ -3741,29 +6729,28 @@ pub(crate) fn after_passes(module: &IrModule) {
 
 /// Equal as the programmer sees them: records, choices and trait objects
 /// by name, function types by result.
-fn same_type(a: &IrType, b: &IrType) -> bool {
+fn same_type(a: &IrType, b: &IrType, generics: &HashSet<String>) -> bool {
+    let same = |x: &IrType, y: &IrType| same_type(x, y, generics);
     match (a, b) {
         (IrType::Struct { name: x, .. }, IrType::Struct { name: y, .. }) => {
-            x == y || loose_named(x, y)
+            x == y || loose_named(x, y, generics)
         }
         (IrType::Enum { name: x, .. }, IrType::Enum { name: y, .. }) => x == y,
         (IrType::Struct { name: x, .. }, IrType::Enum { name: y, .. })
         | (IrType::Enum { name: x, .. }, IrType::Struct { name: y, .. }) => x == y,
         (IrType::TraitObject { name: x, .. }, IrType::TraitObject { name: y, .. }) => x == y,
-        (IrType::Fn { ret: r1, .. }, IrType::Fn { ret: r2, .. }) => same_type(r1, r2),
+        (IrType::Fn { ret: r1, .. }, IrType::Fn { ret: r2, .. }) => same(r1, r2),
         (IrType::List(x), IrType::List(y))
         | (IrType::Option(x), IrType::Option(y))
         | (IrType::Chan(x), IrType::Chan(y))
-        | (IrType::Task(x), IrType::Task(y)) => same_type(x, y),
+        | (IrType::Task(x), IrType::Task(y)) => same(x, y),
         (IrType::Map(a1, b1), IrType::Map(a2, b2))
-        | (IrType::ResultType(a1, b1), IrType::ResultType(a2, b2)) => {
-            same_type(a1, a2) && same_type(b1, b2)
-        }
+        | (IrType::ResultType(a1, b1), IrType::ResultType(a2, b2)) => same(a1, a2) && same(b1, b2),
         (IrType::Tuple(xs), IrType::Tuple(ys)) => {
-            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_type(x, y))
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same(x, y))
         }
         (IrType::Array { elem: e1, len: l1 }, IrType::Array { elem: e2, len: l2 }) => {
-            l1 == l2 && same_type(e1, e2)
+            l1 == l2 && same(e1, e2)
         }
         _ => a == b,
     }

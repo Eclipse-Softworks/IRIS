@@ -1,0 +1,9 @@
+// expect: ok
+// A choice inside a container has a text form too (#166).
+choice Mode { Idle, Busy }
+
+def main() -> i64 {
+    println(list(Mode.Idle, Mode.Busy))
+    assert(to_str(list(Mode.Idle, Mode.Busy)) == "[Mode.Idle, Mode.Busy]")
+    return 0
+}

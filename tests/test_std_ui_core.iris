@@ -66,18 +66,18 @@ def check_hkt_reactive_signals() -> i64 {
 
 def build_sample_tree() -> UiTree {
     val tree = ui_new()
-    val hdg = ui_heading(tree, "hdr", "AIS Console", UiTone.Accent)
-    val badge = ui_badge(tree, "bdg", "LIVE", UiTone.Success)
-    val btn = ui_button(tree, "btn_step", "Step Sim", "step_sim")
-    val btn2 = ui_button_tone(tree, "btn_reset", "Reset", "reset_sim", UiTone.Warning)
-    val chk = ui_checkbox(tree, "chk_auto", "Auto", false, UiTone.Primary)
-    val tog = ui_toggle(tree, "tog_off", "Offline", false, UiTone.Success)
-    val sld = ui_slider(tree, "sld_rng", "Range", 12.0, 24.0)
-    val sld2 = ui_slider_range(tree, "sld_gain", "Gain", 5.0, UiSize { w: 1.0, h: 10.0 })
-    val inp = ui_text_input(tree, "inp_flt", "", "Filter vessel...", UiStyle {})
+    val hdg = ui_heading(&mut tree, "hdr", "AIS Console", UiTone.Accent)
+    val badge = ui_badge(&mut tree, "bdg", "LIVE", UiTone.Success)
+    val btn = ui_button(&mut tree, "btn_step", "Step Sim", "step_sim")
+    val btn2 = ui_button_tone(&mut tree, "btn_reset", "Reset", "reset_sim", UiTone.Warning)
+    val chk = ui_checkbox(&mut tree, "chk_auto", "Auto", false, UiTone.Primary)
+    val tog = ui_toggle(&mut tree, "tog_off", "Offline", false, UiTone.Success)
+    val sld = ui_slider(&mut tree, "sld_rng", "Range", 12.0, 24.0)
+    val sld2 = ui_slider_range(&mut tree, "sld_gain", "Gain", 5.0, UiSize { w: 1.0, h: 10.0 })
+    val inp = ui_text_input(&mut tree, "inp_flt", "", "Filter vessel...", UiStyle {})
 
     val spk = ui_sparkline(
-        tree,
+        &mut tree,
         "spk",
         ChartSeries {
             label: "SOG",
@@ -89,7 +89,7 @@ def build_sample_tree() -> UiTree {
         UiStyle {},
     )
     val lch = ui_line_chart(
-        tree,
+        &mut tree,
         "lch",
         ChartSeries {
             label: "CPA",
@@ -101,7 +101,7 @@ def build_sample_tree() -> UiTree {
         UiStyle { min_h: 120.0 },
     )
     val rad = ui_radar_scope(
-        tree,
+        &mut tree,
         "rad",
         RadarSpec {
             title: "TSS",
@@ -122,36 +122,36 @@ def build_sample_tree() -> UiTree {
         UiStyle { flex: 1.0 },
     )
     val ten_a = tensor_from_data(list(0.1, 0.4, 0.7, 1.0), list(2, 2))
-    val tv = ui_tensor_surface(tree, "ten", ten_a, "Risk Grid", UiStyle { min_h: 90.0 })
-    val th = ui_table_header(tree, "th", "MMSI | CPA | VERDICT", UiStyle {})
-    val tr = ui_table_row(tree, "tr", "230001 | 1.4nm | PORT", UiTone.Warning, UiStyle {})
-    val lbl = ui_label(tree, "lbl", "Sector 01", UiStyle {})
-    val spc = ui_spacer(tree, 1.0, 8.0, 8.0)
+    val tv = ui_tensor_surface(&mut tree, "ten", ten_a, "Risk Grid", UiStyle { min_h: 90.0 })
+    val th = ui_table_header(&mut tree, "th", "MMSI | CPA | VERDICT", UiStyle {})
+    val tr = ui_table_row(&mut tree, "tr", "230001 | 1.4nm | PORT", UiTone.Warning, UiStyle {})
+    val lbl = ui_label(&mut tree, "lbl", "Sector 01", UiStyle {})
+    val spc = ui_spacer(&mut tree, 1.0, 8.0, 8.0)
 
-    val top_row = ui_row(tree, "top", UiStyle { gap: 8.0 }, list(hdg, spc, badge, btn, btn2))
+    val top_row = ui_row(&mut tree, "top", UiStyle { gap: 8.0 }, list(hdg, spc, badge, btn, btn2))
     val left_card = ui_card(
-        tree,
+        &mut tree,
         "left",
         UiStyle { flex: 1.0, gap: 6.0 },
         list(chk, tog, sld, sld2, inp, spk, lbl),
     )
     val right_card = ui_card(
-        tree,
+        &mut tree,
         "right",
         UiStyle { flex: 2.0, gap: 6.0 },
         list(rad, lch, tv, th, tr),
     )
     val body_row = ui_row(
-        tree,
+        &mut tree,
         "body",
         UiStyle { gap: 10.0, flex: 1.0 },
         list(left_card, right_card),
     )
     val stk = ui_stack(
-        tree,
+        &mut tree,
         "stk",
         UiStyle { flex: 1.0 },
-        list(ui_col(tree, "main", UiStyle { padding: 12.0, gap: 10.0 }, list(top_row, body_row))),
+        list(ui_col(&mut tree, "main", UiStyle { padding: 12.0, gap: 10.0 }, list(top_row, body_row))),
     )
     return ui_set_root(ui_layout(ui_set_root(tree, stk), 960.0, 720.0), stk)
 }
@@ -202,7 +202,7 @@ def check_layout_and_events() -> i64 {
 
     var st = ui_state_new()
     st = ui_process_events(
-        t,
+        t.clone(),
         st,
         list(
             HostEvent { kind: UiEventKind.PointerMove, x: bx, y: by },
@@ -212,11 +212,11 @@ def check_layout_and_events() -> i64 {
     )
     assert(st.hovered_key == "btn_step")
     assert(st.dispatched_action == "step_sim")
-    assert(ui_clear_events(st).dispatched_action == "")
+    assert(ui_clear_events(st.clone()).dispatched_action == "")
 
     val tog_r = list_get(t.nodes, tog_idx).layout
     st = ui_process_events(
-        t,
+        t.clone(),
         ui_clear_events(st),
         list(
             HostEvent { kind: UiEventKind.PointerDown, x: tog_r.x + 8.0, y: tog_r.y + 8.0 },
@@ -228,7 +228,7 @@ def check_layout_and_events() -> i64 {
     val sld_r = list_get(t.nodes, sld_idx).layout
     val drag_x = sld_r.x + sld_r.w * 0.75
     st = ui_process_events(
-        t,
+        t.clone(),
         ui_clear_events(st),
         list(
             HostEvent { kind: UiEventKind.PointerDown, x: sld_r.x + 12.0, y: sld_r.y + 12.0 },
@@ -240,7 +240,7 @@ def check_layout_and_events() -> i64 {
 
     val inp_r = list_get(t.nodes, inp_idx).layout
     st = ui_process_events(
-        t,
+        t.clone(),
         ui_clear_events(st),
         list(
             HostEvent { kind: UiEventKind.PointerDown, x: inp_r.x + 10.0, y: inp_r.y + 10.0 },
@@ -252,9 +252,9 @@ def check_layout_and_events() -> i64 {
     assert(st.focused_key == "inp_flt")
     assert(st.last_text_val == "AB")
 
-    st = ui_apply_event(t, st, HostEvent { kind: UiEventKind.KeyDown, key_code: 3 })
+    st = ui_apply_event(t.clone(), st, HostEvent { kind: UiEventKind.KeyDown, key_code: 3 })
     assert(st.focused_key != "inp_flt")
-    st = ui_apply_event(t, st, HostEvent { kind: UiEventKind.Wheel, y: -30.0 })
+    st = ui_apply_event(t.clone(), st, HostEvent { kind: UiEventKind.Wheel, y: -30.0 })
     assert(st.scroll_offset == 30.0)
     st = ui_apply_event(t, st, HostEvent { kind: UiEventKind.CloseRequested })
     assert(st.close_requested)
@@ -294,7 +294,7 @@ def make_empty_child_ids() -> list<i64> effect alloc {
 def check_low_level_tree_and_paint() -> i64 effect ffi, alloc {
     var t = ui_tree_new(obsidian_theme())
     val c_idx = ui_push_chart(
-        t,
+        &mut t,
         ChartSeries {
             label: "CPA",
             xs: list(0.0, 1.0, 2.0),
@@ -304,7 +304,7 @@ def check_low_level_tree_and_paint() -> i64 effect ffi, alloc {
         },
     )
     val r_idx = ui_push_radar(
-        t,
+        &mut t,
         RadarSpec {
             title: "SECTOR",
             range_nm: 6.0,
@@ -321,7 +321,7 @@ def check_low_level_tree_and_paint() -> i64 effect ffi, alloc {
         },
     )
     val t_idx = ui_push_tensor(
-        t,
+        &mut t,
         TensorSpec {
             width: 2,
             height: 2,
@@ -334,7 +334,7 @@ def check_low_level_tree_and_paint() -> i64 effect ffi, alloc {
     assert(c_idx == 0 && r_idx == 0 && t_idx == 0)
 
     val n_lbl = ui_add_node(
-        t,
+        &mut t,
         UiNode {
             key: "low_lbl",
             kind: WidgetKind.Label,
@@ -344,7 +344,7 @@ def check_low_level_tree_and_paint() -> i64 effect ffi, alloc {
         },
     )
     val n_cht = ui_add_node(
-        t,
+        &mut t,
         UiNode {
             key: "low_cht",
             kind: WidgetKind.LineChart,
@@ -354,7 +354,7 @@ def check_low_level_tree_and_paint() -> i64 effect ffi, alloc {
         },
     )
     val n_rad = ui_add_node(
-        t,
+        &mut t,
         UiNode {
             key: "low_rad",
             kind: WidgetKind.RadarScope,
@@ -364,7 +364,7 @@ def check_low_level_tree_and_paint() -> i64 effect ffi, alloc {
         },
     )
     val n_ten = ui_add_node(
-        t,
+        &mut t,
         UiNode {
             key: "low_ten",
             kind: WidgetKind.TensorView,
@@ -374,7 +374,7 @@ def check_low_level_tree_and_paint() -> i64 effect ffi, alloc {
         },
     )
     val root = ui_add_node(
-        t,
+        &mut t,
         UiNode {
             key: "low_root",
             kind: WidgetKind.Col,
@@ -462,7 +462,7 @@ def check_state_transitions_and_interactions() -> i64 {
     val btn = ui_node_rect(t, "btn_step")
     val bx = btn.x + 6.0
     val by = btn.y + 6.0
-    st = ui_apply_event(t, st, HostEvent { kind: UiEventKind.PointerMove, x: bx, y: by })
+    st = ui_apply_event(t.clone(), st, HostEvent { kind: UiEventKind.PointerMove, x: bx, y: by })
     assert(st.hovered_key == "btn_step")
     st = ui_state_tick(st, 0.3)
     assert(ui_state_hover_progress(st, "btn_step") > 0.0)
@@ -472,7 +472,7 @@ def check_state_transitions_and_interactions() -> i64 {
     val rx = row.x + 8.0
     val ry = row.y + 8.0
     st = ui_apply_event(
-        t,
+        t.clone(),
         st,
         HostEvent { kind: UiEventKind.PointerDown, x: rx, y: ry, modifiers: 2 },
     )
@@ -486,12 +486,12 @@ def check_state_transitions_and_interactions() -> i64 {
     // Drag / drop lifecycle.
     assert(ui_state_is_dragging(st))
     st = ui_apply_event(
-        t,
+        t.clone(),
         st,
         HostEvent { kind: UiEventKind.PointerMove, x: rx + 4.0, y: ry + 4.0 },
     )
     assert(ui_state_is_dragging(st))
-    st = ui_apply_event(t, st, HostEvent { kind: UiEventKind.PointerUp, x: rx + 4.0, y: ry + 4.0 })
+    st = ui_apply_event(t.clone(), st, HostEvent { kind: UiEventKind.PointerUp, x: rx + 4.0, y: ry + 4.0 })
     assert(!ui_state_is_dragging(st))
 
     // Clipboard round-trip through the retained text value.
@@ -504,7 +504,7 @@ def check_state_transitions_and_interactions() -> i64 {
     // Multi-line caret movement.
     val inp = ui_node_rect(t, "inp_flt")
     st = ui_apply_event(
-        t,
+        t.clone(),
         st,
         HostEvent { kind: UiEventKind.PointerDown, x: inp.x + 5.0, y: inp.y + 5.0 },
     )
@@ -648,60 +648,60 @@ def check_springs_bezier_and_icons() -> i64 {
 
 def check_mature_layouts_widgets_and_detach() -> i64 {
     val tree = ui_with_theme(midnight_theme())
-    val n_title = ui_heading(tree, "h1", "Studio", UiTone.Primary)
+    val n_title = ui_heading(&mut tree, "h1", "Studio", UiTone.Primary)
     val n_tabs = ui_tabs(
-        tree,
+        &mut tree,
         "tabs",
         list("Overview", "Inspect", "Deploy"),
         0,
         UiTone.Accent,
         "on_tab",
     )
-    val n_seg = ui_segmented(tree, "seg", list("Day", "Week"), 1, UiTone.Primary, "on_seg")
+    val n_seg = ui_segmented(&mut tree, "seg", list("Day", "Week"), 1, UiTone.Primary, "on_seg")
     val n_sel = ui_select(
-        tree,
+        &mut tree,
         "sel",
         list("Obsidian", "Nord", "Daylight"),
         0,
         "Theme...",
         "on_sel",
     )
-    val n_stp = ui_stepper(tree, "stp", 4.0, 0.0, 10.0, 1.0, "on_stp")
-    val n_rad = ui_radio(tree, "rad0", "GPU Path", true, 0, UiTone.Success, "on_rad")
-    val n_ta = ui_text_area(tree, "ta", "line1", "Notes...", 80.0)
+    val n_stp = ui_stepper(&mut tree, "stp", 4.0, 0.0, 10.0, 1.0, "on_stp")
+    val n_rad = ui_radio(&mut tree, "rad0", "GPU Path", true, 0, UiTone.Success, "on_rad")
+    val n_ta = ui_text_area(&mut tree, "ta", "line1", "Notes...", 80.0)
     val n_grid = ui_grid(
-        tree,
+        &mut tree,
         "grid",
         2,
         10.0,
         list(
-            ui_stat_card(tree, "st1", StatSpec { title: "FPS", value: "120", delta: "+4%" }),
-            ui_stat_card(tree, "st2", StatSpec { title: "Nodes", value: "64", delta: "ok" }),
+            ui_stat_card(&mut tree, "st1", StatSpec { title: "FPS", value: "120", delta: "+4%" }),
+            ui_stat_card(&mut tree, "st2", StatSpec { title: "Nodes", value: "64", delta: "ok" }),
         ),
     )
     val n_left = ui_col(
-        tree,
+        &mut tree,
         "left_p",
         UiStyle {},
-        list(ui_nav_item(tree, "nav1", UiIcon.Home, "Home", true, "3", "go_home")),
+        list(ui_nav_item(&mut tree, "nav1", UiIcon.Home, "Home", true, "3", "go_home")),
     )
     val n_right = ui_col(
-        tree,
+        &mut tree,
         "right_p",
         UiStyle {},
         list(n_tabs, n_seg, n_sel, n_stp, n_rad, n_ta, n_grid),
     )
-    val n_split = ui_split_pane(tree, "split", 0.3, n_left, n_right)
+    val n_split = ui_split_pane(&mut tree, "split", 0.3, n_left, n_right)
     val n_modal = ui_modal(
-        tree,
+        &mut tree,
         "dlg",
         "Confirm",
         false,
         "close_dlg",
-        list(ui_button(tree, "dlg_ok", "OK", "ok_dlg")),
+        list(ui_button(&mut tree, "dlg_ok", "OK", "ok_dlg")),
     )
     val root = ui_col(
-        tree,
+        &mut tree,
         "root",
         UiStyle { padding: 12.0, gap: 10.0 },
         list(n_title, n_split, n_modal),
@@ -716,12 +716,12 @@ def check_mature_layouts_widgets_and_detach() -> i64 {
     var st = ui_state_new()
     val tab_r = ui_node_rect(laid, "tabs")
     st = ui_apply_event(
-        laid,
+        laid.clone(),
         st,
         HostEvent { kind: UiEventKind.PointerDown, x: tab_r.x + tab_r.w * 0.5, y: tab_r.y + 10.0 },
     )
     st = ui_apply_event(
-        laid,
+        laid.clone(),
         st,
         HostEvent { kind: UiEventKind.PointerUp, x: tab_r.x + tab_r.w * 0.5, y: tab_r.y + 10.0 },
     )
@@ -729,19 +729,19 @@ def check_mature_layouts_widgets_and_detach() -> i64 {
 
     val sel_r = ui_node_rect(laid, "sel")
     st = ui_apply_event(
-        laid,
+        laid.clone(),
         st,
         HostEvent { kind: UiEventKind.PointerDown, x: sel_r.x + 12.0, y: sel_r.y + 12.0 },
     )
     st = ui_apply_event(
-        laid,
+        laid.clone(),
         st,
         HostEvent { kind: UiEventKind.PointerUp, x: sel_r.x + 12.0, y: sel_r.y + 12.0 },
     )
     assert(st.extras.open_popup_key == "sel")
     // Click 2nd option inside dropdown below select
     st = ui_apply_event(
-        laid,
+        laid.clone(),
         st,
         HostEvent { kind: UiEventKind.PointerDown, x: sel_r.x + 16.0, y: sel_r.y + sel_r.h + 40.0 },
     )
@@ -750,18 +750,18 @@ def check_mature_layouts_widgets_and_detach() -> i64 {
 
     val ta_r = ui_node_rect(laid, "ta")
     st = ui_apply_event(
-        laid,
+        laid.clone(),
         st,
         HostEvent { kind: UiEventKind.PointerMove, x: ta_r.x + 8.0, y: ta_r.y + 8.0 },
     )
-    val cur_is_txt = when ui_state_cursor(st) {
+    val cur_is_txt = when ui_state_cursor(st.clone()) {
         UiCursor.Text => true,
         _ => false
     }
     assert(cur_is_txt)
 
     st = ui_apply_event(
-        laid,
+        laid.clone(),
         st,
         HostEvent { kind: UiEventKind.FileDropped, text: "workspace/demo.iris" },
     )
@@ -773,15 +773,58 @@ def check_mature_layouts_widgets_and_detach() -> i64 {
     st = ui_state_push_toast(st, "Saved", "Bundle exported", UiTone.Success, 1.0)
     assert(list_len(st.extras.toasts) == 1)
     st = ui_state_spring_from(st, "detached_sp", 0.0, 50.0, spring_gentle())
-    val det = ui_state_detach(st)
+    val det = ui_state_detach(st.clone())
     assert(ui_state_spring_value(det, "detached_sp", -1.0) >= 0.0)
     assert(list_len(det.extras.toasts) == 1)
-    val ticked_out = ui_state_tick(det, det.motion.clock.now + 2.0)
+    val ticked_out = ui_state_tick(det.clone(), det.motion.clock.now + 2.0)
     assert(list_len(ticked_out.extras.toasts) == 0)
 
     val buf = ui_paint(laid, st, draw_buf_new(32768))
     assert(buf.cmd_count > 10)
     val _fb = draw_buf_free(buf)
+    return 0
+}
+
+def build_keyboard_scope(open: bool) -> UiTree {
+    val tree = ui_new()
+    val last = ui_button(&mut tree, "last", "Last", "last")
+    val field = ui_text_input(&mut tree, "field", "", "Edit", UiStyle {})
+    val disabled = ui_add_node(
+        &mut tree,
+        UiNode { key: "disabled", kind: WidgetKind.Button, disabled: true, children: list() },
+    )
+    val _unused = ui_button(&mut tree, "unused", "Unused", "unused")
+    val cancel = ui_button(&mut tree, "cancel", "Cancel", "cancel")
+    val confirm = ui_button(&mut tree, "confirm", "Confirm", "confirm")
+    val dialog = ui_modal(&mut tree, "dialog", "Confirm", open, "dismiss", list(confirm, cancel))
+    val root = ui_col(&mut tree, "root", UiStyle {}, list(field, disabled, last, dialog))
+    return ui_layout(ui_set_root(tree, root), 800.0, 600.0)
+}
+
+def check_keyboard_focus_scope() -> i64 {
+    val closed = build_keyboard_scope(false)
+    val tab = HostEvent { kind: UiEventKind.KeyDown, key_code: 3 }
+    val back_tab = HostEvent { kind: UiEventKind.KeyDown, key_code: 3, modifiers: 1 }
+    val enter = HostEvent { kind: UiEventKind.KeyDown, key_code: 1 }
+    val first = ui_apply_event(closed.clone(), ui_state_new(), tab)
+    assert(first.focused_key == "field")
+    val second = ui_apply_event(closed.clone(), first.clone(), tab)
+    assert(second.focused_key == "last")
+    assert(ui_apply_event(closed.clone(), second.clone(), tab).focused_key == "field")
+    assert(ui_apply_event(closed.clone(), first.clone(), back_tab).focused_key == "last")
+
+    val dialog = build_keyboard_scope(true)
+    val blocked = ui_apply_event(dialog.clone(), second, enter)
+    assert(blocked.dispatched_action == "")
+    val typed = ui_apply_event(dialog.clone(), first.clone(), HostEvent { kind: UiEventKind.TextInput, text: "x" })
+    assert(typed.last_text_key == "")
+    val chosen = ui_apply_event(dialog.clone(), first, tab)
+    assert(chosen.focused_key == "confirm")
+    val reversed = ui_apply_event(dialog.clone(), chosen.clone(), back_tab)
+    assert(reversed.focused_key == "cancel")
+    assert(ui_apply_event(dialog.clone(), reversed, tab).focused_key == "confirm")
+    assert(ui_apply_event(dialog, chosen.clone(), enter).dispatched_action == "confirm")
+    assert(ui_apply_event(closed, chosen, tab).focused_key == "field")
     return 0
 }
 
@@ -797,6 +840,7 @@ def main() -> i64 {
     assert(check_mature_themes_and_responsive() == 0)
     assert(check_springs_bezier_and_icons() == 0)
     assert(check_mature_layouts_widgets_and_detach() == 0)
+    assert(check_keyboard_focus_scope() == 0)
     println("std ui core ok")
     return 0
 }

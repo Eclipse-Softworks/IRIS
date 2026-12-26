@@ -1,0 +1,12 @@
+// expect: E0110 at 10:15
+// message: `list_sort` cannot order `Reading` values
+
+record Reading { id: i64, level: f64 }
+
+def main() -> i64 {
+    val readings: list<Reading> = list()
+    list_push(readings, Reading { id: 2, level: 0.5 })
+    list_push(readings, Reading { id: 1, level: 0.7 })
+    list_sort(readings)
+    return list_get(readings, 0).id
+}

@@ -1,0 +1,218 @@
+// Writing a field of a record changes the record where it is if nothing else
+// refers to it (known issue 325). Nobody may be able to tell: a record is a
+// value, so whoever got it before keeps what they got.
+
+copy record Point { x: f64, y: f64 }
+record Part { name: str, count: i64, at: Point }
+record Robot { part: Part, tags: list<str>, steps: i64, gains: [f64; 3] }
+
+def new_part(name: str) -> Part {
+    return Part { name: name, count: 0, at: Point { x: 0.0, y: 0.0 } }
+}
+
+def new_robot(name: str) -> Robot {
+    val tags: list<str> = list()
+    push(tags, "t" + name)
+    return Robot { part: new_part(name), tags: tags, steps: 0, gains: [1.0, 2.0, 3.0] }
+}
+
+def step(r: &mut Robot, n: i64) -> unit {
+    r.steps = r.steps + n
+    r.part.count = r.part.count + 1
+    r.part.at.x = r.part.at.x + 0.5
+    r.part.at = Point { x: r.part.at.x, y: r.part.at.x * 2.0 }
+}
+
+def rename(r: &mut Robot, name: str) -> unit {
+    r.part.name = name + to_str(r.steps)
+}
+
+def swap(p: &mut Point) -> unit {
+    *p = Point { x: p.y, y: p.x }
+}
+
+def swap_names(a: &mut Part, b: &mut Part) -> unit {
+    val name = a.name.clone()
+    a.name = b.name.clone()
+    b.name = name
+}
+
+// Through a `&mut`, with nothing else holding the record.
+def test_mutable_reference() -> i64 {
+    var r = new_robot("a")
+    for i in 0..100 {
+        step(&mut r, i)
+        rename(&mut r, "n")
+    }
+    assert(r.steps == 4950)
+    assert(r.part.count == 100)
+    assert(r.part.name == "n4950")
+    assert(r.part.at.x == 50.0)
+    assert(r.part.at.y == 100.0)
+    assert(r.tags[0] == "ta")
+    assert(r.gains[2] == 3.0)
+    return 0
+}
+
+// A copy made before a write keeps the old values, at every depth.
+def test_copies_keep_their_values() -> i64 {
+    var r = new_robot("a")
+    step(&mut r, 1)
+    val before = r.clone()
+    val part = r.part.clone()
+    val old: list<Robot> = list()
+    push(old, r.clone())
+    step(&mut r, 1)
+    rename(&mut r, "later")
+    r.gains = [7.0, 8.0, 9.0]
+    assert(before.steps == 1)
+    assert(before.part.count == 1)
+    assert(before.part.name == "a")
+    assert(before.part.at.x == 0.5)
+    assert(before.gains[0] == 1.0)
+    assert(part.count == 1)
+    assert(part.at.y == 1.0)
+    assert(old[0].part.count == 1)
+    assert(old[0].part.at.y == 1.0)
+    assert(r.part.count == 2)
+    assert(r.part.name == "later2")
+    assert(r.part.at.y == 2.0)
+    assert(r.gains[2] == 9.0)
+    return 0
+}
+
+// A record of numbers is copied when it is bound again.
+def test_plain_records() -> i64 {
+    var p = Point { x: 1.0, y: 2.0 }
+    val q = p
+    var kept: list<Point> = list()
+    for i in 0..5 {
+        p.x = p.x + 1.0
+        p.y = p.y * 2.0
+        push(kept, p)
+        p.x = p.x + 1.0
+    }
+    assert(q.x == 1.0)
+    assert(q.y == 2.0)
+    assert(p.x == 11.0)
+    assert(p.y == 64.0)
+    assert(kept[0].x == 2.0)
+    assert(kept[0].y == 4.0)
+    assert(kept[4].x == 10.0)
+    assert(kept[4].y == 64.0)
+    swap(&mut p)
+    assert(p.x == 64.0)
+    assert(p.y == 11.0)
+    return 0
+}
+
+// A `var` of the function, changed in a loop and on some paths only.
+def walk(n: i64) -> Part {
+    var p = new_part("w")
+    for i in 0..n {
+        p.count = p.count + i
+        if i % 3 == 0 {
+            p.name = p.name + "."
+        } else {
+            p.at.x = p.at.x + 1.0
+            p.at.y = p.at.y - 1.0
+        }
+    }
+    return p
+}
+
+def test_local_variable() -> i64 {
+    val p = walk(10)
+    assert(p.count == 45)
+    assert(p.name == "w....")
+    assert(p.at.x == 6.0)
+    assert(p.at.y == -6.0)
+    return 0
+}
+
+// The elements of a list, held elsewhere or not.
+def bump(parts: &mut list<Part>, i: i64) -> unit {
+    parts[i].count = parts[i].count + 1
+    parts[i].at.x = parts[i].at.x + 2.0
+}
+
+def test_list_elements() -> i64 {
+    var parts: list<Part> = list()
+    for i in 0..4 { push(parts, new_part("p" + to_str(i))) }
+    val first = parts[0].clone()
+    for k in 0..10 {
+        for i in 0..4 { bump(&mut parts, i) }
+        parts[2].name = "k" + to_str(k)
+    }
+    assert(first.count == 0)
+    assert(first.at.x == 0.0)
+    for i in 0..4 {
+        assert(parts[i].count == 10)
+        assert(parts[i].at.x == 20.0)
+    }
+    assert(parts[1].name == "p1")
+    assert(parts[2].name == "k9")
+
+    // One record in two places.
+    val shared = Point { x: 1.0, y: 1.0 }
+    var ps: list<Point> = list()
+    push(ps, shared)
+    push(ps, shared)
+    ps[0].x = 5.0
+    ps[0].y = 6.0
+    assert(ps[0].x == 5.0)
+    assert(ps[1].x == 1.0)
+    assert(ps[1].y == 1.0)
+    assert(shared.x == 1.0)
+    return 0
+}
+
+// A closure keeps the record it captured.
+def test_captured_record() -> i64 {
+    var p = Point { x: 1.0, y: 2.0 }
+    val was = |k: f64| p.x + k
+    p.x = 10.0
+    p.x = p.x + 1.0
+    assert(was(0.5) == 1.5)
+    assert(p.x == 11.0)
+    return 0
+}
+
+def test_two_records() -> i64 {
+    var a = new_part("a")
+    var b = new_part("b")
+    for i in 0..3 { swap_names(&mut a, &mut b) }
+    assert(a.name == "b")
+    assert(b.name == "a")
+    return 0
+}
+
+var state: Part = Part { name: "s", count: 0, at: Point { x: 0.0, y: 0.0 } }
+
+def test_program_state() -> i64 {
+    val old = state.clone()
+    for i in 0..10 {
+        state.count = state.count + i
+        state.at.x = to_f64(state.count)
+    }
+    state.name = state.name + "!"
+    assert(old.count == 0)
+    assert(old.name == "s")
+    assert(state.count == 45)
+    assert(state.at.x == 45.0)
+    assert(state.name == "s!")
+    return 0
+}
+
+def main() -> i64 {
+    test_mutable_reference()
+    test_copies_keep_their_values()
+    test_plain_records()
+    test_local_variable()
+    test_list_elements()
+    test_captured_record()
+    test_two_records()
+    test_program_state()
+    println("field writes: ok")
+    return 0
+}

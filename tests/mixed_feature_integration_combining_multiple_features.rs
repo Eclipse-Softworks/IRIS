@@ -121,7 +121,7 @@ def f() -> i64 {
 #[test]
 fn test_method_condition_loop() {
     let src = r#"
-record Counter { count: i64 }
+copy record Counter { count: i64 }
 impl Counter {
     def get(self: Counter) -> i64 { self.count }
 }

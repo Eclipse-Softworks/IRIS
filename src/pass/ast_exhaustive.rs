@@ -1,5 +1,9 @@
 /// Phase 85: AST-level Exhaustiveness Checking Pass.
 ///
+/// The compiler does not run it: it has no types, so it could judge only a
+/// `when` on a literal `some(..)` or `ok(..)`. The type checker judges every
+/// `when` instead (`lower::typeck::check_arms`, `lower::coverage`).
+///
 /// Checks that all `when` expressions in the AST are exhaustive:
 /// - For enums: all variants must be covered, or wildcard `_` present
 /// - For Option: both `Some` and `None` must be covered, or wildcard

@@ -1,0 +1,10 @@
+// expect: E0403 at 8:15
+// message: index -1 is out of bounds for length 64
+// output: before
+def main() -> i64 {
+    val bits = bitset_new()
+    val one = bitset_set(bits, 3)
+    println("before")
+    val bad = bitset_set(one, -1)
+    return bitset_count(bad)
+}

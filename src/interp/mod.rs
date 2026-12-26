@@ -7,27 +7,41 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
 
 pub mod async_exec;
+mod console;
+mod database;
+mod dates;
+mod files;
+mod foreign;
+mod http;
+mod https;
+mod json;
+mod maps;
+mod process;
+mod regex;
+mod sparse;
+mod text;
+mod threads;
 
 use crate::error::InterpError;
 use crate::ir::block::BlockId;
 use crate::ir::function::{IrFunction, ScopeId};
 use crate::ir::instr::{BinOp, HandlerArm, IrInstr, ScalarUnaryOp, TensorOp};
+use crate::ir::ints;
 use crate::ir::module::IrModule;
-use crate::ir::types::{DType, IrType};
+use crate::ir::types::{DType, IrType, KeyOrder};
 use crate::ir::value::ValueId;
+use crate::pass::owned_drops::{DYN_DROP, DYN_DROP_FN};
 use crate::security;
-use rusqlite::{params_from_iter, types::Value as SqlValue};
 
 // Program state (`var` at the top level) of every module running in this
-// process, by module address and variable name. Process-wide, so spawned
+// process, by program id and variable name. Process-wide, so spawned
 // threads share it just as they share a native program's globals.
-static PROGRAM_STATE: Mutex<std::collections::BTreeMap<(usize, String), IrValue>> =
+static PROGRAM_STATE: Mutex<std::collections::BTreeMap<(u64, String), IrValue>> =
     Mutex::new(std::collections::BTreeMap::new());
 // Modules whose state has been initialised.
-static PROGRAM_STATE_READY: Mutex<std::collections::BTreeSet<usize>> =
+static PROGRAM_STATE_READY: Mutex<std::collections::BTreeSet<u64>> =
     Mutex::new(std::collections::BTreeSet::new());
 
 fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -36,8 +50,65 @@ fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn module_key(module: &IrModule) -> usize {
-    (module as *const IrModule) as usize
+fn module_key(module: &IrModule) -> u64 {
+    module.program_id.0
+}
+
+thread_local! {
+    // Steps that all calls together may still make; `usize::MAX`: any number.
+    static STEPS_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// Runs `f`, in which interpreted programs make at most `steps` steps in all
+/// their calls together (`InterpOptions::max_steps` is for each call). `None`
+/// when they needed more.
+fn within_steps<T>(steps: usize, f: impl FnOnce() -> T) -> Option<T> {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STEPS_LEFT.set(self.0);
+        }
+    }
+    let _restore = Restore(STEPS_LEFT.replace(steps.min(usize::MAX - 1)));
+    let result = f();
+    (STEPS_LEFT.get() > 0).then_some(result)
+}
+
+/// `eval_function_in_module_opts` for a program that nobody has looked at:
+/// `max_steps` is for all its calls together, so that it surely ends.
+pub(crate) fn eval_untrusted(
+    module: &IrModule,
+    func: &IrFunction,
+    args: &[IrValue],
+    opts: InterpOptions,
+) -> Result<Vec<IrValue>, InterpError> {
+    untrusted(opts, |opts| {
+        eval_function_in_module_opts(module, func, args, opts)
+    })
+}
+
+fn untrusted<T: Send>(
+    opts: InterpOptions,
+    f: impl FnOnce(InterpOptions) -> Result<T, InterpError> + Send,
+) -> Result<T, InterpError> {
+    let each = InterpOptions {
+        max_steps: usize::MAX,
+        ..opts
+    };
+    let run = move || {
+        within_steps(opts.max_steps, || f(each)).unwrap_or_else(|| {
+            Err(InterpError::Panic {
+                msg: format!("it did not end within {} steps", opts.max_steps),
+            })
+        })
+    };
+    // A few calls fit on every stack; more could end the whole process when the
+    // caller's thread has a small one.
+    if opts.max_depth <= 64 {
+        run()
+    } else {
+        crate::with_compiler_stack(None, run)
+    }
 }
 
 /// Run the module's state initializer. The module is marked ready first, so
@@ -51,18 +122,22 @@ fn run_state_init(module: &IrModule, opts: InterpOptions) -> Result<(), InterpEr
 }
 
 /// Forget `module`'s program state; the next access initialises it again.
-/// A module's state lives as long as the process unless reset, so reset a
-/// module before dropping it if another may later reuse its address.
+/// Dropping the module does the same.
 pub fn reset_program_state(module: &IrModule) {
-    let key = module_key(module);
-    lock_ignoring_poison(&PROGRAM_STATE_READY).remove(&key);
-    lock_ignoring_poison(&PROGRAM_STATE).retain(|(owner, _), _| *owner != key);
+    forget_program_state(module_key(module));
 }
 
-/// Give every program state variable of `module` its initial value now.
+pub(crate) fn forget_program_state(key: u64) {
+    if lock_ignoring_poison(&PROGRAM_STATE_READY).remove(&key) {
+        lock_ignoring_poison(&PROGRAM_STATE).retain(|(owner, _), _| *owner != key);
+    }
+}
+
+/// Give every program state variable of `module` its initial value now, in at
+/// most `max_steps` steps for all calls together.
 pub fn init_program_state(module: &IrModule, opts: InterpOptions) -> Result<(), InterpError> {
     reset_program_state(module);
-    run_state_init(module, opts)
+    untrusted(opts, |opts| run_state_init(module, opts))
 }
 
 /// The current value of each of `module`'s state variables, in declaration
@@ -99,6 +174,21 @@ pub fn set_program_state(
     Ok(())
 }
 
+/// "cannot read x: no such file", as the native runtime says it.
+fn file_failed(doing: &str, path: &str, missing: &str, error: &std::io::Error) -> IrValue {
+    use std::io::ErrorKind;
+    // Windows: another program has the file, or a part of it, for itself.
+    let taken = cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33));
+    let why = match error.kind() {
+        ErrorKind::NotFound => missing.to_owned(),
+        ErrorKind::PermissionDenied => "access denied".to_owned(),
+        _ if taken => "access denied".to_owned(),
+        _ => error.to_string(),
+    };
+    let text = format!("cannot {doing} {path}: {why}");
+    IrValue::ResultVal(Err(Box::new(IrValue::Str(text))))
+}
+
 /// The tensor a tape node records, for indexing; any other value as it is.
 fn tensor_of(v: IrValue) -> IrValue {
     match v {
@@ -107,13 +197,92 @@ fn tensor_of(v: IrValue) -> IrValue {
     }
 }
 
+/// The parents of a tape node, shared between every copy of the node.
+///
+/// Dropping the last copy of a long chain (a training loop of many steps)
+/// would free it recursively, one stack frame per node, and overflow the
+/// interpreter thread's stack; `Drop` here frees it with a loop instead.
+#[derive(Debug, Clone, Default)]
+pub struct TapeParents(Option<Arc<Vec<IrValue>>>);
+
+impl TapeParents {
+    fn new(parents: Vec<IrValue>) -> Self {
+        if parents.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Arc::new(parents)))
+        }
+    }
+}
+
+impl std::ops::Deref for TapeParents {
+    type Target = [IrValue];
+
+    fn deref(&self) -> &[IrValue] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+}
+
+impl Drop for TapeParents {
+    fn drop(&mut self) {
+        let mut pending: Vec<Arc<Vec<IrValue>>> = self.0.take().into_iter().collect();
+        while let Some(shared) = pending.pop() {
+            // Only the last owner frees the list; another owner stops the walk.
+            let Ok(values) = Arc::try_unwrap(shared) else {
+                continue;
+            };
+            for value in values {
+                if let IrValue::TapeNode { mut parents, .. } = value {
+                    pending.extend(parents.0.take());
+                }
+            }
+        }
+    }
+}
+
+/// The tape nodes `root` depends on, each once, every node after its parents.
+///
+/// Iterative, so a long chain (a training loop of many steps) cannot overflow
+/// the interpreter thread's stack; nodes are told apart by id, so a node
+/// reached along several paths is visited once.
+fn tape_order(root: &IrValue) -> Vec<IrValue> {
+    let mut order = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    let mut stack: Vec<(IrValue, usize)> = Vec::new();
+    if let IrValue::TapeNode { id, .. } = root {
+        visited.insert(*id);
+        stack.push((root.clone(), 0));
+    }
+    while let Some((node, next)) = stack.pop() {
+        let IrValue::TapeNode { parents, .. } = &node else {
+            continue;
+        };
+        if let Some(parent) = parents.get(next) {
+            let parent = parent.clone();
+            stack.push((node, next + 1));
+            if let IrValue::TapeNode { id, .. } = &parent {
+                if visited.insert(*id) {
+                    stack.push((parent, 0));
+                }
+            }
+        } else {
+            order.push(node);
+        }
+    }
+    order
+}
+
 /// A runtime value produced or consumed by the interpreter.
 #[derive(Debug, Clone)]
 pub enum IrValue {
     F32(f32),
     F64(f64),
     I32(i32),
+    /// A whole number of any other type: they all fit, except the upper half
+    /// of `u64` and `usize`.
     I64(i64),
+    /// A `u64` or `usize` above `i64::MAX`; a smaller one is an `I64`.
+    U64(u64),
     Bool(bool),
     /// Flat tensor: data in row-major order, shape as dimension sizes. The
     /// data is shared, as the native runtime's tensor is: a write through
@@ -156,29 +325,33 @@ pub enum IrValue {
         value: f64,
         tangent: f64,
     },
-    /// A sparse representation: stores (index, value) pairs.
-    Sparse(Vec<(usize, IrValue)>),
+    /// A sparse list: its numbers that are not zero, with their places.
+    Sparse(sparse::SparseValue),
     /// A self-contained reverse-mode AD node. Parent values are embedded so a
     /// graph survives function calls: each interpreted call has its own SSA
-    /// `ValueId` namespace and its own `Interpreter` instance.
+    /// `ValueId` namespace and its own `Interpreter` instance. The parents are
+    /// shared, not copied: a value used twice (`x * x`) is one node with two
+    /// references, so cloning a node costs one count and the graph stays as
+    /// large as the computation (known-issues #173).
     TapeNode {
         id: u64,
         primal: Box<IrValue>,
         op: String,
-        parents: Vec<IrValue>,
+        parents: TapeParents,
     },
     /// A dynamic growable list (shared mutable).
     List(std::sync::Arc<std::sync::Mutex<Vec<IrValue>>>),
     /// A hash map (shared mutable). Keys are displayed as strings for comparison.
     Map(std::sync::Arc<std::sync::Mutex<MapStore>>),
-    /// A weak reference pointing to a heap cell.
-    WeakRef(std::sync::Weak<std::sync::Mutex<Option<IrValue>>>),
-    /// A trait object: trait name + boxed concrete value + vtable of impl
-    /// method mangles keyed by method name. Used for `dyn Trait` dispatch.
+    /// A non-owning handle to shared storage, or a value snapshot.
+    WeakRef(WeakTarget),
+    /// A trait object: trait name + concrete value + vtable of impl method
+    /// mangles keyed by method name. Used for `dyn Trait` dispatch. The value
+    /// is in a cell, lent to a method that takes `self: &mut Self`.
     TraitObject {
         target_trait: String,
         concrete: String,
-        data: Box<IrValue>,
+        data: std::sync::Arc<std::sync::Mutex<IrValue>>,
         vtable: std::collections::HashMap<String, String>,
     },
     /// A delimited continuation captured at an effect perform site.
@@ -264,7 +437,7 @@ pub fn format_float(value: f64, single: bool) -> String {
 /// A map's entries. Iteration (`map_keys`, `map_values`, entries) is in key
 /// order, the same on both backends: a hash map's order changed from run to
 /// run in the interpreter and differed from the native runtime's.
-pub type MapStore = std::collections::BTreeMap<String, IrValue>;
+pub use maps::MapStore;
 
 /// A value as text, as `to_str` gives it: a string's own text (`Display`
 /// quotes strings), anything else displayed.
@@ -288,6 +461,24 @@ impl IrValue {
     pub fn tensor(data: Vec<f32>, shape: Vec<usize>) -> IrValue {
         IrValue::Tensor(Arc::new(Mutex::new(data)), shape)
     }
+
+    /// The value of a whole number, whatever its type.
+    fn int(&self) -> Option<i128> {
+        match self {
+            IrValue::I32(n) => Some(i128::from(*n)),
+            IrValue::I64(n) => Some(i128::from(*n)),
+            IrValue::U64(n) => Some(i128::from(*n)),
+            _ => None,
+        }
+    }
+
+    /// The whole number `n`, which fits `ty`.
+    fn of_int(ty: DType, n: i128) -> IrValue {
+        match ty {
+            DType::I32 => IrValue::I32(n as i32),
+            _ => i64::try_from(n).map_or(IrValue::U64(n as u64), IrValue::I64),
+        }
+    }
 }
 
 impl fmt::Display for IrValue {
@@ -297,6 +488,7 @@ impl fmt::Display for IrValue {
             IrValue::F64(x) => write!(f, "{}", format_float(*x, false)),
             IrValue::I32(n) => write!(f, "{}", n),
             IrValue::I64(n) => write!(f, "{}", n),
+            IrValue::U64(n) => write!(f, "{}", n),
             IrValue::Bool(b) => write!(f, "{}", b),
             IrValue::Tensor(data, shape) => {
                 write!(
@@ -366,8 +558,30 @@ impl fmt::Display for IrValue {
             IrValue::Grad { value, tangent } => write!(f, "grad({}, {})", value, tangent),
             IrValue::Sparse(pairs) => write!(f, "sparse({} nonzeros)", pairs.len()),
             IrValue::TapeNode { op, .. } => write!(f, "tape_node({})", op),
-            IrValue::List(elems) => write!(f, "list({} items)", elems.lock().unwrap().len()),
-            IrValue::Map(entries) => write!(f, "map({} entries)", entries.lock().unwrap().len()),
+            // As the native runtime shows them (`show_val` in
+            // iris_runtime.c): elements as they appear inside a container,
+            // a map's text keys quoted, in key order. This said
+            // `list(2 items)` where native code printed `[1, 2]` (#166).
+            IrValue::List(elems) => {
+                write!(f, "[")?;
+                for (i, v) in elems.lock().unwrap().iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", v)?;
+                }
+                write!(f, "]")
+            }
+            IrValue::Map(entries) => {
+                write!(f, "{{")?;
+                for (i, (k, v)) in entries.lock().unwrap().in_order().iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "\"{}\": {}", k, v)?;
+                }
+                write!(f, "}}")
+            }
             IrValue::WeakRef(_) => write!(f, "<weak_ref>"),
             IrValue::TraitObject {
                 target_trait,
@@ -388,6 +602,7 @@ impl PartialEq for IrValue {
             (IrValue::F64(a), IrValue::F64(b)) => a == b,
             (IrValue::I32(a), IrValue::I32(b)) => a == b,
             (IrValue::I64(a), IrValue::I64(b)) => a == b,
+            (IrValue::U64(a), IrValue::U64(b)) => a == b,
             (IrValue::Bool(a), IrValue::Bool(b)) => a == b,
             (IrValue::Tensor(da, sa), IrValue::Tensor(db, sb)) => {
                 sa == sb && (Arc::ptr_eq(da, db) || *da.lock().unwrap() == *db.lock().unwrap())
@@ -415,9 +630,14 @@ impl PartialEq for IrValue {
                     tangent: bt,
                 },
             ) => av == bv && at == bt,
-            (IrValue::Sparse(a), IrValue::Sparse(b)) => a.len() == b.len(),
-            (IrValue::List(a), IrValue::List(b)) => std::sync::Arc::ptr_eq(a, b),
-            (IrValue::Map(a), IrValue::Map(b)) => std::sync::Arc::ptr_eq(a, b),
+            (IrValue::Sparse(a), IrValue::Sparse(b)) => a == b,
+            // By value, as natively (`iris_list_eq`, `iris_map_eq`).
+            (IrValue::List(a), IrValue::List(b)) => {
+                Arc::ptr_eq(a, b) || *a.lock().unwrap() == *b.lock().unwrap()
+            }
+            (IrValue::Map(a), IrValue::Map(b)) => {
+                Arc::ptr_eq(a, b) || *a.lock().unwrap() == *b.lock().unwrap()
+            }
             (
                 IrValue::TraitObject {
                     target_trait: t1,
@@ -431,7 +651,11 @@ impl PartialEq for IrValue {
                     data: d2,
                     ..
                 },
-            ) => t1 == t2 && c1 == c2 && d1 == d2,
+            ) => {
+                t1 == t2
+                    && c1 == c2
+                    && (Arc::ptr_eq(d1, d2) || *d1.lock().unwrap() == *d2.lock().unwrap())
+            }
             (IrValue::Continuation { .. }, IrValue::Continuation { .. }) => true,
             _ => false,
         }
@@ -450,7 +674,7 @@ pub struct SharedChannel {
 
 #[derive(Debug)]
 pub struct TaskGroupState {
-    pub handles: Vec<std::thread::JoinHandle<Result<Vec<IrValue>, InterpError>>>,
+    pub handles: Vec<std::thread::JoinHandle<()>>,
     pub cancelled: bool,
 }
 
@@ -581,6 +805,72 @@ fn transaction_read_file(path: &str) -> Option<String> {
     })
 }
 
+/// The text of a file, as the native `iris_file_read_all` gives it.
+fn read_text_file(path: &str) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    if bytes.contains(&0) {
+        return Err(std::io::Error::other(
+            "the file is not text: it holds a zero byte (use file_read_bytes)",
+        ));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Copies a file byte for byte; the answers of the native `iris_fs_copy`.
+fn copy_file_bytes(from: &str, to: &str) -> Result<i64, InterpError> {
+    security::check_fs_read(from)?;
+    let bytes = match transaction_read_file(from) {
+        Some(text) => text.into_bytes(),
+        None => match std::fs::read(from) {
+            Ok(bytes) => bytes,
+            Err(_) => return Ok(1),
+        },
+    };
+    security::check_fs_write_bytes(to, bytes.len() as u64)?;
+    if transaction_depth() != 0 {
+        return Ok(match String::from_utf8(bytes) {
+            Ok(text) if !text.contains('\0') => {
+                transaction_stage_file(to.to_owned(), text);
+                0
+            }
+            _ => 3,
+        });
+    }
+    Ok(if std::fs::write(to, &bytes).is_ok() {
+        0
+    } else {
+        2
+    })
+}
+
+/// The answers of the native `iris_fs_text_state`, and 3 for a file that is
+/// not UTF-8, whose bytes a string of the interpreter cannot hold.
+fn text_file_state(path: &str) -> Result<i64, InterpError> {
+    security::check_fs_read(path)?;
+    if transaction_read_file(path).is_some() {
+        return Ok(0);
+    }
+    Ok(match std::fs::read(path) {
+        Ok(bytes) if std::str::from_utf8(&bytes).is_ok() => 0,
+        Ok(_) => 3,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 1,
+        Err(_) => 2,
+    })
+}
+
+/// Gives a file new contents in one step, as the native `iris_fs_put_text`.
+fn put_text_file(path: &str, text: &str) -> Result<i64, InterpError> {
+    security::check_fs_write_bytes(path, text.len() as u64)?;
+    if transaction_stage_file(path.to_owned(), text.to_owned()) {
+        return Ok(1);
+    }
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    let staged = [(target, text.as_bytes().to_vec())];
+    Ok(crate::tx_journal::commit_staged_files(&staged)
+        .is_ok()
+        .into())
+}
+
 fn transaction_rollback() -> i64 {
     TRANSACTIONS.with(|frames| {
         let Some(frame) = frames.borrow_mut().pop() else {
@@ -636,23 +926,23 @@ fn transaction_commit() -> i64 {
     })
 }
 
-thread_local! {
-    /// Strong owners for every weak reference the interpreter creates.
-    ///
-    /// Without this the `Arc` behind a `weak_ref` is dropped as soon as the
-    /// builtin returns. See the note in the `weak_ref` arm and #55.
-    static WEAK_TARGETS: std::cell::RefCell<Vec<std::sync::Arc<std::sync::Mutex<Option<IrValue>>>>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+/// Observe shared containers directly so a weak handle does not prolong
+/// their lifetime. Value types have no shared identity in the interpreter.
+#[derive(Debug, Clone)]
+pub enum WeakTarget {
+    List(std::sync::Weak<Mutex<Vec<IrValue>>>),
+    Map(std::sync::Weak<Mutex<MapStore>>),
+    Snapshot(Arc<IrValue>),
 }
 
-/// Drop target cells that no live `IrValue::WeakRef` can upgrade any more.
-/// Called after spawned threads are joined, so no weak ref is in flight.
-fn prune_weak_targets() {
-    WEAK_TARGETS.with(|targets| {
-        targets
-            .borrow_mut()
-            .retain(|arc| std::sync::Arc::weak_count(arc) > 0);
-    });
+impl WeakTarget {
+    fn upgrade(&self) -> Option<IrValue> {
+        match self {
+            Self::List(target) => target.upgrade().map(IrValue::List),
+            Self::Map(target) => target.upgrade().map(IrValue::Map),
+            Self::Snapshot(value) => Some((**value).clone()),
+        }
+    }
 }
 
 /// Interpreter execution options.
@@ -680,9 +970,21 @@ impl Default for InterpOptions {
 /// cross-function calls.
 pub fn eval_function(func: &IrFunction, args: &[IrValue]) -> Result<Vec<IrValue>, InterpError> {
     let mut interp = Interpreter::new(None, InterpOptions::default(), 0);
-    let result = interp.run(func, args)?;
-    interp.join_all_spawns()?;
-    Ok(result)
+    interp.run_program(func, args)
+}
+
+/// What `handle { .. } with { .. }` installs.
+pub struct HandlerFrame {
+    /// The arms, each with the closure it was given, if any.
+    arms: Vec<(HandlerArm, Option<IrValue>)>,
+    outer: Handlers,
+}
+
+/// The handlers in force, innermost first.
+pub type Handlers = Option<Arc<HandlerFrame>>;
+
+thread_local! {
+    static HANDLERS: std::cell::RefCell<Handlers> = const { std::cell::RefCell::new(None) };
 }
 
 // ---------------------------------------------------------------------------
@@ -700,20 +1002,74 @@ pub fn eval_function(func: &IrFunction, args: &[IrValue]) -> Result<Vec<IrValue>
 // another's buffers. Output printed from `spawn`ed interpreter threads is not
 // captured: it has no deterministic position in the stream anyway, and still goes
 // to stdout.
-thread_local! {
-    static OUT_SINK: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+/// Where the program's output is kept instead of going to stdout. The threads
+/// it starts share it, so that lines keep their order.
+#[derive(Clone)]
+struct Kept {
+    text: Arc<Mutex<String>>,
+    /// The debugger's: its stdout carries framed messages, and must never get
+    /// a line of the program.
+    trace: bool,
 }
 
-/// Emit one line of program output — to the active sink, or stdout if none.
+thread_local! {
+    static KEPT_OUTPUT: std::cell::RefCell<Option<Kept>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Set by the command line: a prompt has to be seen before its answer is typed,
+/// and what a server says while it runs.
+static PRINT_AT_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lets programs print to stdout as they run, where
+/// `eval_function_in_module_opts_capturing` would return their output.
+pub fn print_at_once() {
+    PRINT_AT_ONCE.store(true, Ordering::Relaxed);
+}
+
+/// Emit one line of program output.
 fn emit_line(line: &str) {
-    OUT_SINK.with(|sink| {
-        if let Some(buf) = sink.borrow_mut().as_mut() {
-            buf.push_str(line);
-            buf.push('\n');
-        } else {
-            println!("{}", line);
+    if let Some(kept) = KEPT_OUTPUT.with_borrow(Clone::clone) {
+        let mut text = lock_ignoring_poison(&kept.text);
+        text.push_str(line);
+        text.push('\n');
+    } else {
+        println!("{line}");
+    }
+}
+
+/// Text with no line break (a terminal escape, a prompt), through the same
+/// place as `emit_line`, so it keeps its place among the program's lines.
+fn emit_text(text: &str) {
+    if let Some(kept) = KEPT_OUTPUT.with_borrow(Clone::clone) {
+        lock_ignoring_poison(&kept.text).push_str(text);
+    } else {
+        use std::io::Write;
+        print!("{text}");
+        let _ = std::io::stdout().flush();
+    }
+}
+
+/// What the program printed so far goes out, before another program prints or
+/// this one ends.
+fn release_output() {
+    use std::io::Write;
+    if let Some(kept) = KEPT_OUTPUT.with_borrow(Clone::clone) {
+        if kept.trace {
+            return;
         }
-    });
+        print!("{}", std::mem::take(&mut *lock_ignoring_poison(&kept.text)));
+    }
+    let _ = std::io::stdout().flush();
+}
+
+/// Ends the process, as the program asked, once what it has printed is out:
+/// captured lines were lost with it.
+fn exit_program(code: i32) -> ! {
+    release_output();
+    if let Err(e) = crate::profiler::finish() {
+        eprintln!("error: {e}");
+    }
+    std::process::exit(code)
 }
 
 /// Like `eval_function_in_module_opts`, but captures printed output instead of
@@ -728,16 +1084,16 @@ pub fn eval_function_in_module_opts_capturing(
     args: &[IrValue],
     opts: InterpOptions,
 ) -> (Result<Vec<IrValue>, InterpError>, String) {
-    OUT_SINK.with(|sink| *sink.borrow_mut() = Some(String::new()));
+    let kept = (!PRINT_AT_ONCE.load(Ordering::Relaxed)).then(|| Kept {
+        text: Arc::default(),
+        trace: false,
+    });
+    let previous = KEPT_OUTPUT.replace(kept.clone());
     let mut interp = Interpreter::new(Some(module), opts, 0);
-    let result = interp
-        .run(func, args)
-        .and_then(|vals| interp.join_all_spawns().map(|()| vals));
-    // `take` also uninstalls the sink, so a later un-captured run still prints.
-    let captured = OUT_SINK
-        .with(|sink| sink.borrow_mut().take())
-        .unwrap_or_default();
-    (result, captured)
+    let result = interp.run_program(func, args);
+    KEPT_OUTPUT.set(previous);
+    let captured = kept.map(|kept| std::mem::take(&mut *lock_ignoring_poison(&kept.text)));
+    (result, captured.unwrap_or_default())
 }
 
 /// Like `eval_function` but with access to a full module for cross-function calls.
@@ -747,9 +1103,7 @@ pub fn eval_function_in_module(
     args: &[IrValue],
 ) -> Result<Vec<IrValue>, InterpError> {
     let mut interp = Interpreter::new(Some(module), InterpOptions::default(), 0);
-    let result = interp.run(func, args)?;
-    interp.join_all_spawns()?;
-    Ok(result)
+    interp.run_program(func, args)
 }
 
 /// Like `eval_function_in_module` but accepts custom execution limits.
@@ -760,9 +1114,7 @@ pub fn eval_function_in_module_opts(
     opts: InterpOptions,
 ) -> Result<Vec<IrValue>, InterpError> {
     let mut interp = Interpreter::new(Some(module), opts, 0);
-    let result = interp.run(func, args)?;
-    interp.join_all_spawns()?;
-    Ok(result)
+    interp.run_program(func, args)
 }
 
 /// Runs the first zero-argument function in `module`, collecting a trace of
@@ -771,7 +1123,7 @@ pub fn eval_function_in_module_opts(
 /// Each [`crate::debugger::TraceEntry`] records the function name, source
 /// position (from the function's `span_table`), and a snapshot of named values.
 ///
-/// Functions without span information produce entries with `line = 0`.
+/// Functions without span information fall back to the start of the file.
 pub fn collect_trace(
     module: &IrModule,
     source: &str,
@@ -788,6 +1140,35 @@ pub fn collect_trace_function(
     entry_function: Option<&str>,
     out: std::rc::Rc<std::cell::RefCell<Vec<crate::debugger::TraceEntry>>>,
 ) -> Result<(), InterpError> {
+    run_trace(module, source, entry_function, out).map(|_| ())
+}
+
+/// Capture the program separately from the DAP transport, including partial
+/// output when an assertion or another interpreter instruction fails.
+pub(crate) fn trace_with_output(
+    module: &IrModule,
+    source: &str,
+    entry_function: Option<&str>,
+    out: std::rc::Rc<std::cell::RefCell<Vec<crate::debugger::TraceEntry>>>,
+) -> (Result<i32, InterpError>, String) {
+    let buffer = Arc::new(Mutex::new(String::new()));
+    let previous = KEPT_OUTPUT.replace(Some(Kept {
+        text: Arc::clone(&buffer),
+        trace: true,
+    }));
+    let result = run_trace(module, source, entry_function, out);
+    KEPT_OUTPUT.set(previous);
+    reset_program_state(module);
+    let output = std::mem::take(&mut *lock_ignoring_poison(&buffer));
+    (result, output)
+}
+
+fn run_trace(
+    module: &IrModule,
+    source: &str,
+    entry_function: Option<&str>,
+    out: std::rc::Rc<std::cell::RefCell<Vec<crate::debugger::TraceEntry>>>,
+) -> Result<i32, InterpError> {
     use crate::debugger::TraceEntry;
 
     let func = if let Some(entry) = entry_function {
@@ -819,22 +1200,39 @@ pub fn collect_trace_function(
     let mut interp = Interpreter::new(Some(module), opts, 0);
     interp.trace_out = Some(std::rc::Rc::clone(&out));
     interp.trace_func = func.name.clone();
-    interp.trace_source = source.to_owned();
-    interp.run(func, &[])?;
-    interp.join_all_spawns()?;
+    interp.trace_source = module.source.clone().or_else(|| {
+        Some(Arc::new(crate::ir::module::SourceLines::new(
+            "debug", source,
+        )))
+    });
+    let values = interp.run_program(func, &[])?;
 
     // Ensure at least one trace entry exists so the session is non-empty.
     if out.borrow().is_empty() {
         out.borrow_mut().push(TraceEntry {
             func_name: func.name.clone(),
-            line: 0,
-            column: 0,
+            source_id: 0,
+            stdout_len: 0,
+            line: 1,
+            column: 1,
             variables: Vec::new(),
             depth: 0,
         });
     }
 
-    Ok(())
+    // Match the native test wrapper for explicitly selected tests.
+    let is_test = func.name.starts_with("test_");
+    Ok(match values.first() {
+        Some(IrValue::I64(n)) if is_test => i32::from(*n != 0),
+        Some(IrValue::I32(n)) if is_test => i32::from(*n != 0),
+        Some(IrValue::I64(n)) => *n as i32,
+        Some(IrValue::U64(n)) => *n as i32,
+        Some(IrValue::I32(n)) => *n,
+        Some(IrValue::Bool(false)) if is_test => 1,
+        Some(IrValue::Bool(_) | IrValue::Unit) | None => 0,
+        _ if is_test => 2,
+        _ => 0,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -874,7 +1272,7 @@ pub(crate) struct Interpreter<'m> {
     /// Name of the function being traced (used in TraceEntry.func_name).
     trace_func: String,
     /// Source text for byte-offset → line/col conversion.
-    trace_source: String,
+    trace_source: Option<Arc<crate::ir::module::SourceLines>>,
     /// Gradient accumulator for reverse-mode AD (populated by Backward).
     tape_grads: HashMap<u64, f64>,
     /// Tensor reverse-mode gradients, keyed by self-contained tape node id.
@@ -898,11 +1296,8 @@ pub(crate) struct Interpreter<'m> {
     arg_scratch: Vec<IrValue>,
     /// Name of the function currently executing (for error location).
     cur_func: String,
-    pub(crate) profiler: Option<std::rc::Rc<std::cell::RefCell<crate::profiler::Profiler>>>,
-    /// Join handles for spawned threads, collected so we can wait for them.
-    spawn_handles: Vec<JoinHandle<Result<Vec<IrValue>, InterpError>>>,
-    /// Stack of active effect handler frames.
-    handler_stack: Vec<Vec<HandlerArm>>,
+    /// Whether `iris profile` measures this run.
+    measured: bool,
     /// Active structured lexical blocks (`{ ... }`) in this frame. The
     /// interpreter pushes on `EnterBlock` and pops on `ExitBlock`, giving the
     /// block construct a real runtime presence instead of being erased during
@@ -928,7 +1323,7 @@ impl<'m> Interpreter<'m> {
             depth,
             trace_out: None,
             trace_func: String::new(),
-            trace_source: String::new(),
+            trace_source: None,
             tape_grads: HashMap::new(),
             tensor_tape_grads: HashMap::new(),
             tape_nodes: HashMap::new(),
@@ -937,9 +1332,7 @@ impl<'m> Interpreter<'m> {
             span_pinned: false,
             arg_scratch: Vec::new(),
             cur_func: String::new(),
-            profiler: None,
-            spawn_handles: Vec::new(),
-            handler_stack: Vec::new(),
+            measured: crate::profiler::active(),
             block_scopes: Vec::new(),
         }
     }
@@ -957,9 +1350,28 @@ impl<'m> Interpreter<'m> {
         if let Some(pos) = self.block_scopes.iter().rposition(|s| *s == scope) {
             self.block_scopes.truncate(pos);
             Ok(())
+        } else if self.cur_func.starts_with(crate::lower::ASYNC_POLL_PREFIX) {
+            // A block that waits is entered by one run of an async function
+            // and left by another.
+            Ok(())
         } else {
             Err(InterpError::UnmatchedExitBlock { scope: scope.0 })
         }
+    }
+
+    fn string(&self, value: ValueId) -> Result<String, InterpError> {
+        match self.get(value)? {
+            IrValue::Str(s) => Ok(s),
+            other => Ok(other.to_string()),
+        }
+    }
+
+    /// The handle of a database; 0 is never an open one.
+    fn database(&self, handle: ValueId) -> Result<i64, InterpError> {
+        Ok(match self.get(handle)? {
+            IrValue::I64(handle) => handle,
+            _ => 0,
+        })
     }
 
     /// Wraps `e` with `InterpError::Located` if a source span is available.
@@ -976,25 +1388,25 @@ impl<'m> Interpreter<'m> {
         }
     }
 
-    fn sqlite_param_values(&self, params: &IrValue) -> Vec<SqlValue> {
-        let list = if let IrValue::List(rc) = params {
-            rc.lock().ok().map(|guard| guard.clone())
-        } else {
-            None
-        };
-
-        list.unwrap_or_default()
-            .into_iter()
-            .map(|value| match value {
-                IrValue::I64(n) => SqlValue::Integer(n),
-                IrValue::I32(n) => SqlValue::Integer(n as i64),
-                IrValue::F64(n) => SqlValue::Real(n),
-                IrValue::F32(n) => SqlValue::Real(n as f64),
-                IrValue::Bool(b) => SqlValue::Integer(if b { 1 } else { 0 }),
-                IrValue::Str(s) => SqlValue::Text(s),
-                other => SqlValue::Text(format!("{}", other)),
-            })
-            .collect()
+    /// `array` is `now`, and so is the cell it was read from, and the array
+    /// lent to that cell.
+    fn array_changed(
+        &mut self,
+        array: ValueId,
+        now: IrValue,
+        from: &HashMap<ValueId, ValueId>,
+    ) -> Result<(), InterpError> {
+        let mut at = Some(array);
+        while let Some(id) = at {
+            match self.values.get(&id) {
+                Some(IrValue::MutCell(cell)) => *cell.lock().unwrap() = now.clone(),
+                _ => {
+                    self.values.insert(id, now.clone());
+                }
+            }
+            at = from.get(&id).copied();
+        }
+        Ok(())
     }
 
     pub(crate) fn run(
@@ -1004,7 +1416,26 @@ impl<'m> Interpreter<'m> {
     ) -> Result<Vec<IrValue>, InterpError> {
         self.cur_func = func.name.clone();
         self.span_pinned = false;
-        match self.run_inner(func, entry_args) {
+        // A program that failed leaves the handlers it had installed.
+        if self.depth == 0 {
+            HANDLERS.set(None);
+        }
+        // The caller's frame locates this: it is the call that failed.
+        if self.depth > self.opts.max_depth {
+            return Err(InterpError::StackOverflow {
+                limit: self.opts.max_depth,
+            });
+        }
+        if self.measured {
+            crate::profiler::measure(|p| p.enter_function(&func.name));
+        }
+        let result = self.run_inner(func, entry_args);
+        if self.measured {
+            crate::profiler::measure(|p| {
+                p.exit_function(&func.name);
+            });
+        }
+        match result {
             Ok(values) => Ok(values),
             Err(e) => {
                 // Located already, by the frame it failed in.
@@ -1031,16 +1462,13 @@ impl<'m> Interpreter<'m> {
         }
     }
 
-    fn join_all_spawns(&mut self) -> Result<(), InterpError> {
-        while let Some(handle) = self.spawn_handles.pop() {
-            if let Err(e) = handle.join() {
-                return Err(InterpError::Unsupported {
-                    detail: format!("spawn thread panicked: {:?}", e),
-                });
-            }
-        }
-        prune_weak_targets();
-        Ok(())
+    /// Runs `func` as a program, with the threads it starts.
+    pub(crate) fn run_program(
+        &mut self,
+        func: &IrFunction,
+        args: &[IrValue],
+    ) -> Result<Vec<IrValue>, InterpError> {
+        threads::run_program(|| self.run(func, args))
     }
 
     pub(crate) fn run_inner(
@@ -1059,18 +1487,39 @@ impl<'m> Interpreter<'m> {
 
         let mut current = BlockId(0);
         let mut steps = 0usize;
+        // A CellLoad snapshots an array. Keep its origin so an &mut [T]
+        // parameter can write through it without aliasing ordinary copies.
+        // Likewise a `&mut [T]` kept in a cell is still the array it was
+        // made from.
+        let mut array_from: HashMap<ValueId, ValueId> = HashMap::new();
 
+        // Track the latest executed binding, including reassignments and
+        // loop parameters. Value IDs alone do not indicate execution order.
+        let mut bindings = std::collections::BTreeMap::new();
         'blocks: loop {
+            threads::go_on()?;
             let block = func
                 .block(current)
                 .ok_or(InterpError::UndefinedValue { id: current.0 })?;
 
             for (instr_idx, instr) in block.instrs.iter().enumerate() {
                 steps += 1;
-                if let Some(ref prof) = self.profiler {
-                    prof.borrow_mut().record_instruction();
+                let left = STEPS_LEFT.get();
+                if left != usize::MAX {
+                    if left == 0 {
+                        return Err(InterpError::Panic {
+                            msg: "it took more steps than allowed".into(),
+                        });
+                    }
+                    STEPS_LEFT.set(left - 1);
+                }
+                if self.measured {
+                    crate::profiler::measure(|p| p.record_instruction());
                 }
                 if steps > self.opts.max_steps {
+                    if threads::main_has_ended() {
+                        return Err(InterpError::ProgramOver);
+                    }
                     return Err(InterpError::Unsupported {
                         detail: format!(
                             "exceeded step limit of {} (infinite loop?); use --max-steps to increase",
@@ -1084,37 +1533,54 @@ impl<'m> Interpreter<'m> {
                 // on every instruction was a measurable share of run time.
                 self.pos = (current.0, instr_idx);
 
-                // Emit a trace entry whenever this instruction has a recorded span.
                 if let Some(ref trace) = self.trace_out {
-                    if let Some(byte) = func.get_instr_span(current.0, instr_idx) {
-                        let (line, col) = if self.trace_source.is_empty() {
-                            (0, 0)
-                        } else {
-                            crate::diagnostics::byte_to_line_col(&self.trace_source, byte)
-                        };
-                        // Snapshot all named block-param values currently in scope.
-                        let variables: Vec<(String, String)> = func
-                            .value_defs
-                            .iter()
-                            .filter_map(|(vid, def)| {
-                                if let crate::ir::value::ValueDef::BlockParam { block: bid } = def {
-                                    let b = func.block(*bid)?;
-                                    let param = b.params.iter().find(|p| p.id == *vid)?;
-                                    let name = param.name.as_ref()?.clone();
-                                    let val = self.values.get(vid)?;
-                                    Some((name, format!("{}", val)))
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        trace.borrow_mut().push(crate::debugger::TraceEntry {
-                            func_name: self.trace_func.clone(),
-                            line,
-                            column: col,
-                            variables,
-                            depth: self.depth as u32,
+                    if instr_idx == 0 {
+                        for param in &block.params {
+                            if let Some(name) = &param.name {
+                                bindings.insert(name, param.id);
+                            }
+                        }
+                    }
+                    let location = func
+                        .debug_span(current.0, instr_idx)
+                        .and_then(|byte| self.trace_source.as_ref()?.locate(byte));
+                    if let Some((source_id, line, column)) = location {
+                        let mut entries = trace.borrow_mut();
+                        // A single source line can lower to many instructions.
+                        let repeated = entries.last().is_some_and(|prev| {
+                            prev.source_id == source_id
+                                && prev.line == line
+                                && prev.depth == self.depth as u32
+                                && prev.func_name == self.trace_func
                         });
+                        if !repeated {
+                            let variables = bindings
+                                .iter()
+                                .filter_map(|(name, id)| {
+                                    Some(((*name).clone(), self.values.get(id)?.to_string()))
+                                })
+                                .collect();
+                            let stdout_len = KEPT_OUTPUT.with_borrow(|kept| {
+                                kept.as_ref()
+                                    .map_or(0, |kept| lock_ignoring_poison(&kept.text).len())
+                            });
+                            entries.push(crate::debugger::TraceEntry {
+                                func_name: self.trace_func.clone(),
+                                source_id,
+                                line,
+                                column,
+                                variables,
+                                stdout_len,
+                                depth: self.depth as u32,
+                            });
+                        }
+                    }
+                    // The current instruction has not executed yet. Make its
+                    // result visible starting with the next snapshot.
+                    if let Some(id) = instr.result() {
+                        if let Some(name) = func.value_names.get(&id) {
+                            bindings.insert(name, id);
+                        }
                     }
                 }
 
@@ -1145,14 +1611,9 @@ impl<'m> Interpreter<'m> {
 
                     IrInstr::ConstInt { result, value, ty } => {
                         let v = match ty {
-                            IrType::Scalar(DType::I32) => IrValue::I32(*value as i32),
-                            IrType::Scalar(DType::I64) => IrValue::I64(*value),
-                            // Extended integer types: stored as I64 for interpreter purposes.
-                            IrType::Scalar(DType::U8) => IrValue::I64((*value as u8) as i64),
-                            IrType::Scalar(DType::I8) => IrValue::I64((*value as i8) as i64),
-                            IrType::Scalar(DType::U32) => IrValue::I64((*value as u32) as i64),
-                            IrType::Scalar(DType::U64) => IrValue::I64(*value),
-                            IrType::Scalar(DType::USize) => IrValue::I64(*value),
+                            IrType::Scalar(d) if d.is_integer() => {
+                                IrValue::of_int(*d, ints::wrap(*d, i128::from(*value)))
+                            }
                             _ => {
                                 return Err(InterpError::TypeError {
                                     detail: format!("ConstInt with type {}", ty),
@@ -1171,11 +1632,11 @@ impl<'m> Interpreter<'m> {
                         op,
                         lhs,
                         rhs,
-                        ..
+                        ty,
                     } => {
                         let lv = self.get(*lhs)?;
                         let rv = self.get(*rhs)?;
-                        let res = eval_binop(*op, &lv, &rv)?;
+                        let res = eval_binop(*op, &lv, &rv, scalar_type(ty))?;
                         self.values.insert(*result, res);
                     }
 
@@ -1183,10 +1644,10 @@ impl<'m> Interpreter<'m> {
                         result,
                         op,
                         operand,
-                        ..
+                        ty,
                     } => {
                         let v = self.get(*operand)?;
-                        let res = eval_unary(*op, &v)?;
+                        let res = eval_unary(*op, &v, scalar_type(ty))?;
                         self.values.insert(*result, res);
                     }
 
@@ -1325,6 +1786,7 @@ impl<'m> Interpreter<'m> {
                                             match self.get(*input)? {
                                                 IrValue::I64(n) => s.push(n as usize),
                                                 IrValue::I32(n) => s.push(n as usize),
+                                                IrValue::U64(n) => s.push(n as usize),
                                                 _ => {
                                                     return Err(InterpError::TypeError {
                                                         detail: "reshape dimension must be integer"
@@ -1484,21 +1946,29 @@ impl<'m> Interpreter<'m> {
                                 }
                                 let mut sub =
                                     Interpreter::new(self.module, self.opts, self.depth + 1);
-                                sub.profiler = self.profiler.clone();
                                 sub.trace_out = self.trace_out.clone();
                                 sub.trace_func = callee.to_owned();
                                 sub.trace_source = self.trace_source.clone();
-                                if let Some(ref prof) = self.profiler {
-                                    prof.borrow_mut().enter_function(callee);
-                                }
                                 let ret = sub.run(callee_func, &call_args)?;
-                                self.spawn_handles.append(&mut sub.spawn_handles);
-                                if let Some(ref prof) = self.profiler {
-                                    prof.borrow_mut().exit_function(callee);
+                                for (param, arg) in
+                                    callee_func.entry_block().params.iter().zip(args)
+                                {
+                                    if !matches!(param.ty, IrType::Slice { is_mut: true, .. }) {
+                                        continue;
+                                    }
+                                    let updated = sub.get(param.id)?;
+                                    // Also forward mutations through a caller's slice parameter.
+                                    self.array_changed(*arg, updated, &array_from)?;
                                 }
                                 if let Some(r) = result {
                                     if let Some(v) = ret.into_iter().next() {
                                         self.values.insert(*r, v);
+                                    } else if matches!(&callee_func.return_ty, IrType::Struct { name, fields } if name == "unit" && fields.is_empty())
+                                        || matches!(&callee_func.return_ty, IrType::Tuple(fields) if fields.is_empty())
+                                    {
+                                        // A statement-only unit body has a bare
+                                        // return, but its caller can forward ().
+                                        self.values.insert(*r, IrValue::Unit);
                                     }
                                 }
                             } else {
@@ -1588,7 +2058,7 @@ impl<'m> Interpreter<'m> {
                             IrValue::TraitObject {
                                 target_trait: target_trait.clone(),
                                 concrete: concrete_ty.clone(),
-                                data: Box::new(data),
+                                data: std::sync::Arc::new(std::sync::Mutex::new(data)),
                                 vtable,
                             },
                         );
@@ -1623,6 +2093,17 @@ impl<'m> Interpreter<'m> {
                                 });
                             }
                         };
+                        if method_name == DYN_DROP {
+                            let drop_fn = format!("{DYN_DROP_FN}{target_trait}__{concrete}");
+                            let module = self.module;
+                            if let Some(f) = module.and_then(|m| m.function_by_name(&drop_fn)) {
+                                let mut sub = Interpreter::new(module, self.opts, self.depth + 1);
+                                let data = data.lock().unwrap().clone();
+                                sub.run(f, &[data])?;
+                            }
+                            self.values.insert(*result, IrValue::I64(0));
+                            continue;
+                        }
                         let mangled = vtable.get(&method_name).cloned().ok_or_else(|| {
                             InterpError::Unsupported {
                                 detail: format!(
@@ -1640,13 +2121,16 @@ impl<'m> Interpreter<'m> {
                             })?;
                         // Construct the full argument list:
                         // [data, args...] — the impl method's first param
-                        // is the concrete struct type.
+                        // is the concrete struct type, or a cell of it.
                         let mut call_args = Vec::with_capacity(arg_vals.len() + 1);
-                        call_args.push(*data);
+                        let receiver = callee_func.params.first().map(|p| &p.ty);
+                        call_args.push(match receiver {
+                            Some(IrType::MutRef(_)) => IrValue::MutCell(data),
+                            _ => data.lock().unwrap().clone(),
+                        });
                         call_args.extend(arg_vals);
                         let mut sub = Interpreter::new(self.module, self.opts, self.depth + 1);
                         let ret_vals = sub.run(&callee_func, &call_args)?;
-                        self.spawn_handles.append(&mut sub.spawn_handles);
                         if let Some(v) = ret_vals.into_iter().next() {
                             self.values.insert(*result, v);
                         } else {
@@ -1807,6 +2291,11 @@ impl<'m> Interpreter<'m> {
                         self.values.insert(*result, IrValue::Array(vals));
                     }
 
+                    IrInstr::ArrayCopy { result, array, .. } => {
+                        let copy = self.get(*array)?;
+                        self.values.insert(*result, copy);
+                    }
+
                     IrInstr::ArrayLoad {
                         result,
                         array,
@@ -1817,6 +2306,7 @@ impl<'m> Interpreter<'m> {
                         let idx = match self.get(*index)? {
                             IrValue::I64(n) => n as usize,
                             IrValue::I32(n) => n as usize,
+                            IrValue::U64(n) => n as usize,
                             other => {
                                 return Err(InterpError::TypeError {
                                     detail: format!(
@@ -1853,6 +2343,7 @@ impl<'m> Interpreter<'m> {
                         let idx = match self.get(*index)? {
                             IrValue::I64(n) => n as usize,
                             IrValue::I32(n) => n as usize,
+                            IrValue::U64(n) => n as usize,
                             other => {
                                 return Err(InterpError::TypeError {
                                     detail: format!(
@@ -1872,7 +2363,10 @@ impl<'m> Interpreter<'m> {
                                     });
                                 }
                                 elems[idx] = val;
-                                self.values.insert(*array, IrValue::Array(elems));
+                                // An array read out of a cell is the cell's:
+                                // `a[0] = v` for `a: &mut [i64]` inlined into
+                                // its caller stores here, as natively.
+                                self.array_changed(*array, IrValue::Array(elems), &array_from)?;
                             }
                             other => {
                                 return Err(InterpError::TypeError {
@@ -1988,7 +2482,8 @@ impl<'m> Interpreter<'m> {
                         let v = self.get(*operand)?;
                         match v {
                             IrValue::Str(s) => {
-                                self.values.insert(*result, IrValue::Str(s.to_uppercase()));
+                                self.values
+                                    .insert(*result, IrValue::Str(text::to_upper(&s)));
                             }
                             other => {
                                 return Err(InterpError::TypeError {
@@ -2002,7 +2497,8 @@ impl<'m> Interpreter<'m> {
                         let v = self.get(*operand)?;
                         match v {
                             IrValue::Str(s) => {
-                                self.values.insert(*result, IrValue::Str(s.to_lowercase()));
+                                self.values
+                                    .insert(*result, IrValue::Str(text::to_lower(&s)));
                             }
                             other => {
                                 return Err(InterpError::TypeError {
@@ -2017,7 +2513,7 @@ impl<'m> Interpreter<'m> {
                         match v {
                             IrValue::Str(s) => {
                                 self.values
-                                    .insert(*result, IrValue::Str(s.trim().to_string()));
+                                    .insert(*result, IrValue::Str(text::trim(&s).to_string()));
                             }
                             other => {
                                 return Err(InterpError::TypeError {
@@ -2036,8 +2532,17 @@ impl<'m> Interpreter<'m> {
                         let cv = self.get(*count)?;
                         match (sv, cv) {
                             (IrValue::Str(s), IrValue::I64(n)) => {
-                                self.values
-                                    .insert(*result, IrValue::Str(s.repeat(n.max(0) as usize)));
+                                let repeated = if s.is_empty() || n <= 0 {
+                                    String::new()
+                                } else {
+                                    if n as u64 > ((isize::MAX as usize - 1) / s.len()) as u64 {
+                                        return Err(InterpError::IntegerOverflow {
+                                            detail: "string repetition".into(),
+                                        });
+                                    }
+                                    s.repeat(n as usize)
+                                };
+                                self.values.insert(*result, IrValue::Str(repeated));
                             }
                             other => {
                                 return Err(InterpError::TypeError {
@@ -2100,7 +2605,6 @@ impl<'m> Interpreter<'m> {
                                 call_args.extend(cap_vals.iter().cloned());
                                 let mut sub = Interpreter::new(module, opts, depth + 1);
                                 sub.run(&callee, &call_args)?;
-                                self.spawn_handles.append(&mut sub.spawn_handles);
                             }
                         } else {
                             let chunk_size = n_iters.div_ceil(n_threads);
@@ -2119,7 +2623,9 @@ impl<'m> Interpreter<'m> {
                                     if lo >= hi {
                                         break;
                                     }
+                                    let inherited = threads::Inherited::here();
                                     par_scope.spawn(move || {
+                                        inherited.enter();
                                         for i in lo..hi {
                                             let mut call_args = vec![IrValue::I64(i)];
                                             call_args.extend(cap_ref.iter().cloned());
@@ -2175,7 +2681,7 @@ impl<'m> Interpreter<'m> {
                             IrValue::Chan(q) => {
                                 let mut queue = q.queue.lock().unwrap();
                                 while queue.len() >= q.capacity {
-                                    queue = q.not_full.wait(queue).unwrap();
+                                    queue = threads::wait(&q.not_full, queue)?;
                                 }
                                 queue.push_back(v);
                                 q.not_empty.notify_one();
@@ -2224,7 +2730,7 @@ impl<'m> Interpreter<'m> {
                             .unwrap_or(0);
                         let opts = self.opts;
                         let depth = self.depth;
-                        self.spawn_handles.push(std::thread::spawn(move || {
+                        threads::start(move || {
                             let module: Option<&IrModule> = if module_raw == 0 {
                                 None
                             } else {
@@ -2232,7 +2738,7 @@ impl<'m> Interpreter<'m> {
                             };
                             let mut sub = Interpreter::new(module, opts, depth + 1);
                             sub.run(&callee, &call_args)
-                        }));
+                        });
                     }
 
                     IrInstr::TaskGroupNew { result } => {
@@ -2269,7 +2775,7 @@ impl<'m> Interpreter<'m> {
                                 let opts = self.opts;
                                 let depth = self.depth;
                                 let current_group = tg.clone();
-                                let handle = std::thread::spawn(move || {
+                                let handle = threads::start(move || {
                                     if current_group.lock().unwrap().cancelled {
                                         return Ok(Vec::new());
                                     }
@@ -2310,10 +2816,10 @@ impl<'m> Interpreter<'m> {
                             IrValue::TaskGroup(tg) => {
                                 let handles = std::mem::take(&mut tg.lock().unwrap().handles);
                                 for h in handles {
-                                    let _ = h.join().map_err(|_| InterpError::Unsupported {
-                                        detail: "task panicked during join".into(),
-                                    })?;
+                                    let _ = h.join();
                                 }
+                                // A task that failed ended the program.
+                                threads::go_on()?;
                             }
                             other => {
                                 return Err(InterpError::TypeError {
@@ -2353,15 +2859,25 @@ impl<'m> Interpreter<'m> {
                         self.values.insert(*result, IrValue::Atomic(cell));
                     }
 
-                    IrInstr::CellNew { result, init, .. } => {
+                    IrInstr::CellNew {
+                        result,
+                        init,
+                        elem_ty,
+                    } => {
                         let v = self.get(*init)?;
+                        if matches!(elem_ty, IrType::Slice { is_mut: true, .. }) {
+                            array_from.insert(*result, *init);
+                        }
                         let cell = std::sync::Arc::new(std::sync::Mutex::new(v));
                         self.values.insert(*result, IrValue::MutCell(cell));
                     }
 
                     IrInstr::CellLoad { result, cell, .. } => match self.get(*cell)? {
-                        IrValue::MutCell(cell) => {
-                            let val = cell.lock().unwrap().clone();
+                        IrValue::MutCell(storage) => {
+                            let val = storage.lock().unwrap().clone();
+                            if matches!(val, IrValue::Array(_)) {
+                                array_from.insert(*result, *cell);
+                            }
                             self.values.insert(*result, val);
                         }
                         other => {
@@ -2419,7 +2935,7 @@ impl<'m> Interpreter<'m> {
                         result,
                         atomic,
                         value,
-                        ..
+                        result_ty,
                     } => {
                         let v = self.get(*value)?;
                         let a = self.get(*atomic)?;
@@ -2429,8 +2945,9 @@ impl<'m> Interpreter<'m> {
                                 let mut guard = cell.lock().unwrap();
                                 let old = guard.clone();
                                 let new_val = match (old.clone(), v) {
-                                    (IrValue::I64(a), IrValue::I64(b)) => IrValue::I64(a + b),
-                                    (IrValue::I32(a), IrValue::I32(b)) => IrValue::I32(a + b),
+                                    (a, b) if a.int().is_some() && b.int().is_some() => {
+                                        eval_binop(BinOp::Add, &a, &b, scalar_type(result_ty))?
+                                    }
                                     (IrValue::F32(a), IrValue::F32(b)) => IrValue::F32(a + b),
                                     (IrValue::F64(a), IrValue::F64(b)) => IrValue::F64(a + b),
                                     _ => {
@@ -2482,54 +2999,27 @@ impl<'m> Interpreter<'m> {
                     IrInstr::Sparsify {
                         result, operand, ..
                     } => {
-                        // Convert an Array or Tensor to sparse (index, value) pairs.
-                        // Only non-zero elements are stored.
-                        let v = self.get(*operand)?;
-                        let pairs = match v {
-                            IrValue::Array(elems) => elems
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, e)| match e {
-                                    IrValue::I64(0) | IrValue::I32(0) => false,
-                                    IrValue::F32(f) => *f != 0.0,
-                                    IrValue::F64(f) => *f != 0.0,
-                                    _ => true,
-                                })
-                                .map(|(i, e)| (i, e.clone()))
-                                .collect(),
-                            IrValue::Tensor(data, _shape) => data
-                                .lock()
-                                .unwrap()
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, &val)| val != 0.0)
-                                .map(|(i, &val)| (i, IrValue::F32(val)))
-                                .collect(),
-                            other => vec![(0, other)],
+                        let dense = match self.get(*operand)? {
+                            IrValue::List(items) => {
+                                items.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                            }
+                            IrValue::Array(items) => items,
+                            IrValue::Tensor(data, _) => {
+                                let data = data.lock().unwrap_or_else(|e| e.into_inner());
+                                data.iter().map(|x| IrValue::F32(*x)).collect()
+                            }
+                            other => vec![other],
                         };
-                        self.values.insert(*result, IrValue::Sparse(pairs));
+                        let sparse = IrValue::Sparse(sparse::SparseValue::of(&dense));
+                        self.values.insert(*result, sparse);
                     }
 
                     IrInstr::Densify {
                         result, operand, ..
                     } => {
-                        // Reconstruct the dense collection, filling the gaps
-                        // with zeros, exactly as the runtime's iris_densify
-                        // does. This used to return the non-zero count, which
-                        // contradicted the builtin's name and documented
-                        // signature and disagreed with the native backend.
-                        // The count is now SparseNnz.
-                        let v = self.get(*operand)?;
-                        let dense = match v {
-                            IrValue::Sparse(pairs) => {
-                                let size = pairs.iter().map(|(idx, _)| *idx + 1).max().unwrap_or(0);
-                                let mut out = vec![IrValue::I64(0); size];
-                                for (idx, value) in pairs {
-                                    if idx < size {
-                                        out[idx] = value;
-                                    }
-                                }
-                                IrValue::List(std::sync::Arc::new(std::sync::Mutex::new(out)))
+                        let dense = match self.get(*operand)? {
+                            IrValue::Sparse(sparse) => {
+                                IrValue::List(Arc::new(std::sync::Mutex::new(sparse.dense())))
                             }
                             other => other,
                         };
@@ -2567,6 +3057,7 @@ impl<'m> Interpreter<'m> {
                             IrValue::F32(x) => x as f64,
                             IrValue::I64(x) => x as f64,
                             IrValue::I32(x) => x as f64,
+                            IrValue::U64(x) => x as f64,
                             other => {
                                 return Err(InterpError::TypeError {
                                     detail: format!(
@@ -2581,6 +3072,7 @@ impl<'m> Interpreter<'m> {
                             IrValue::F32(x) => x as f64,
                             IrValue::I64(x) => x as f64,
                             IrValue::I32(x) => x as f64,
+                            IrValue::U64(x) => x as f64,
                             other => {
                                 return Err(InterpError::TypeError {
                                     detail: format!(
@@ -2651,7 +3143,7 @@ impl<'m> Interpreter<'m> {
                                     id: NEXT_TAPE_NODE_ID.fetch_add(1, Ordering::Relaxed),
                                     primal: Box::new(raw_parent),
                                     op: "identity".into(),
-                                    parents: Vec::new(),
+                                    parents: TapeParents::default(),
                                 };
                                 self.tape_nodes.insert(*parent, leaf.clone());
                                 leaf
@@ -2662,11 +3154,10 @@ impl<'m> Interpreter<'m> {
                             id: NEXT_TAPE_NODE_ID.fetch_add(1, Ordering::Relaxed),
                             primal: Box::new(primal),
                             op: op.clone(),
-                            parents: parent_values,
+                            parents: TapeParents::new(parent_values),
                         };
                         self.values.insert(*result, node.clone());
-                        self.tape_nodes.insert(*result, node.clone());
-                        self.tape_nodes.insert(*value, node);
+                        self.tape_nodes.insert(*result, node);
                     }
 
                     IrInstr::Backward { result, loss } => {
@@ -2683,6 +3174,7 @@ impl<'m> Interpreter<'m> {
                                 IrValue::F32(value) => Some(*value as f64),
                                 IrValue::I64(value) => Some(*value as f64),
                                 IrValue::I32(value) => Some(*value as f64),
+                                IrValue::U64(value) => Some(*value as f64),
                                 IrValue::TapeNode { primal, .. } => primal_f64(primal),
                                 _ => None,
                             }
@@ -2698,33 +3190,12 @@ impl<'m> Interpreter<'m> {
                             }
                         }
 
-                        fn topo_sort(
-                            value: &IrValue,
-                            visited: &mut std::collections::HashSet<u64>,
-                            topo: &mut Vec<IrValue>,
-                        ) {
-                            let IrValue::TapeNode { id, parents, .. } = value else {
-                                return;
-                            };
-                            if !visited.insert(*id) {
-                                return;
-                            }
-                            for parent in parents {
-                                if tape_id(parent).is_some() {
-                                    topo_sort(parent, visited, topo);
-                                }
-                            }
-                            topo.push(value.clone());
-                        }
-
                         let loss_value = self.get(*loss)?;
                         let mut grads: HashMap<u64, f64> = HashMap::new();
                         if let Some(loss_id) = tape_id(&loss_value) {
                             grads.insert(loss_id, 1.0);
                         }
-                        let mut topo = Vec::new();
-                        let mut visited = std::collections::HashSet::new();
-                        topo_sort(&loss_value, &mut visited, &mut topo);
+                        let mut topo = tape_order(&loss_value);
                         topo.reverse();
 
                         // Propagate gradients in reverse topological order
@@ -2736,7 +3207,7 @@ impl<'m> Interpreter<'m> {
                                 let grad = *grads.get(id).unwrap_or(&0.0);
                                 match op.as_str() {
                                     "add" => {
-                                        for parent in parents {
+                                        for parent in parents.iter() {
                                             accumulate(&mut grads, parent, grad);
                                         }
                                     }
@@ -2953,9 +3424,10 @@ impl<'m> Interpreter<'m> {
                         IrValue::ResultVal(Err(inner)) => {
                             self.values.insert(*result, *inner);
                         }
-                        IrValue::ResultVal(Ok(_)) => {
-                            return Err(InterpError::Unsupported {
-                                detail: "result_unwrap_err called on ok".into(),
+                        IrValue::ResultVal(Ok(inner)) => {
+                            // A program panic, as natively (iris_result_unwrap_err).
+                            return Err(InterpError::Panic {
+                                msg: format!("unwrap_err called on ok: {inner}"),
                             });
                         }
                         other => {
@@ -3020,18 +3492,10 @@ impl<'m> Interpreter<'m> {
                             });
                         }
                         let mut sub = Interpreter::new(self.module, self.opts, self.depth + 1);
-                        sub.profiler = self.profiler.clone();
                         sub.trace_out = self.trace_out.clone();
                         sub.trace_func = fn_name.clone();
                         sub.trace_source = self.trace_source.clone();
-                        if let Some(ref prof) = self.profiler {
-                            prof.borrow_mut().enter_function(&fn_name);
-                        }
                         let ret = sub.run(&callee, &call_args)?;
-                        self.spawn_handles.append(&mut sub.spawn_handles);
-                        if let Some(ref prof) = self.profiler {
-                            prof.borrow_mut().exit_function(&fn_name);
-                        }
                         if let Some(r) = result {
                             self.values
                                 .insert(*r, ret.into_iter().next().unwrap_or(IrValue::Unit));
@@ -3124,39 +3588,29 @@ impl<'m> Interpreter<'m> {
                     }
 
                     IrInstr::ReadLine { result } => {
-                        let mut line = String::new();
-                        std::io::stdin().read_line(&mut line).map_err(|e| {
-                            InterpError::Unsupported {
-                                detail: format!("read_line failed: {}", e),
-                            }
+                        let line = console::line().map_err(|e| InterpError::Unsupported {
+                            detail: format!("read_line failed: {}", e),
                         })?;
-                        let s = line.trim_end_matches(['\n', '\r']).to_owned();
-                        self.values.insert(*result, IrValue::Str(s));
+                        self.values.insert(*result, IrValue::Str(line));
                     }
 
+                    // read_i64/read_f64 read one line; a line that is not a
+                    // number, or end of input, reads as 0, as natively. This
+                    // used to stop the program here while native code went on
+                    // with 0. read_line with parse_i64 tells the two apart.
                     IrInstr::ReadI64 { result } => {
-                        let mut line = String::new();
-                        std::io::stdin().read_line(&mut line).map_err(|e| {
-                            InterpError::Unsupported {
-                                detail: format!("read_i64 failed: {}", e),
-                            }
+                        let line = console::line().map_err(|e| InterpError::Unsupported {
+                            detail: format!("read_i64 failed: {}", e),
                         })?;
-                        let n: i64 = line.trim().parse().map_err(|e| InterpError::Unsupported {
-                            detail: format!("read_i64 parse error: {}", e),
-                        })?;
+                        let n: i64 = text::trim(&line).parse().unwrap_or(0);
                         self.values.insert(*result, IrValue::I64(n));
                     }
 
                     IrInstr::ReadF64 { result } => {
-                        let mut line = String::new();
-                        std::io::stdin().read_line(&mut line).map_err(|e| {
-                            InterpError::Unsupported {
-                                detail: format!("read_f64 failed: {}", e),
-                            }
+                        let line = console::line().map_err(|e| InterpError::Unsupported {
+                            detail: format!("read_f64 failed: {}", e),
                         })?;
-                        let x: f64 = line.trim().parse().map_err(|e| InterpError::Unsupported {
-                            detail: format!("read_f64 parse error: {}", e),
-                        })?;
+                        let x: f64 = text::trim(&line).parse().unwrap_or(0.0);
                         self.values.insert(*result, IrValue::F64(x));
                     }
 
@@ -3166,8 +3620,7 @@ impl<'m> Interpreter<'m> {
                             IrValue::Str(s) => s.clone(),
                             other => format!("{}", other),
                         };
-                        let opt = s
-                            .trim()
+                        let opt = text::trim(&s)
                             .parse::<i64>()
                             .ok()
                             .map(|n| Box::new(IrValue::I64(n)));
@@ -3180,8 +3633,7 @@ impl<'m> Interpreter<'m> {
                             IrValue::Str(s) => s.clone(),
                             other => format!("{}", other),
                         };
-                        let opt = s
-                            .trim()
+                        let opt = text::trim(&s)
                             .parse::<f64>()
                             .ok()
                             .map(|x| Box::new(IrValue::F64(x)));
@@ -3227,22 +3679,29 @@ impl<'m> Interpreter<'m> {
                             IrValue::Str(s) => s.clone(),
                             other => format!("{}", other),
                         };
-                        let start_idx = match &startv {
-                            IrValue::I64(n) => *n as usize,
+                        let mut start_idx = match &startv {
+                            IrValue::I64(n) => (*n).clamp(0, s.len() as i64) as usize,
                             _ => {
                                 return Err(InterpError::TypeError {
                                     detail: "slice start must be i64".into(),
                                 })
                             }
                         };
-                        let end_idx = match &endv {
-                            IrValue::I64(n) => *n as usize,
+                        let mut end_idx = match &endv {
+                            IrValue::I64(n) => (*n).clamp(0, s.len() as i64) as usize,
                             _ => {
                                 return Err(InterpError::TypeError {
                                     detail: "slice end must be i64".into(),
                                 })
                             }
                         };
+                        // Keep only complete UTF-8 code points in the byte range.
+                        while start_idx < end_idx && !s.is_char_boundary(start_idx) {
+                            start_idx += 1;
+                        }
+                        while start_idx < end_idx && !s.is_char_boundary(end_idx) {
+                            end_idx -= 1;
+                        }
                         let slice = s.get(start_idx..end_idx).unwrap_or("").to_owned();
                         self.values.insert(*result, IrValue::Str(slice));
                     }
@@ -3287,8 +3746,11 @@ impl<'m> Interpreter<'m> {
                             IrValue::Str(s) => s.clone(),
                             other => format!("{}", other),
                         };
-                        self.values
-                            .insert(*result, IrValue::Str(s.replace(&*f, &t)));
+                        // An empty pattern changes nothing, as natively:
+                        // Rust's `replace` put `to` between every character
+                        // (known-issues #167).
+                        let replaced = if f.is_empty() { s } else { s.replace(&*f, &t) };
+                        self.values.insert(*result, IrValue::Str(replaced));
                     }
 
                     IrInstr::ListNew { result, .. } => {
@@ -3402,8 +3864,13 @@ impl<'m> Interpreter<'m> {
                         }
                     }
 
-                    IrInstr::MapNew { result, .. } => {
-                        let map = std::sync::Arc::new(std::sync::Mutex::new(MapStore::new()));
+                    IrInstr::MapNew { result, key_ty, .. } => {
+                        let key_ty = match func.value_type(*result) {
+                            Some(IrType::Map(key, _)) => key,
+                            _ => key_ty,
+                        };
+                        let store = MapStore::by(KeyOrder::of(key_ty));
+                        let map = std::sync::Arc::new(std::sync::Mutex::new(store));
                         self.values.insert(*result, IrValue::Map(map));
                     }
                     IrInstr::MapSet { map, key, value } => {
@@ -3486,7 +3953,7 @@ impl<'m> Interpreter<'m> {
                         security::check_fs_read(&path_str)?;
                         let contents = transaction_read_file(&path_str)
                             .map(Ok)
-                            .unwrap_or_else(|| std::fs::read_to_string(&path_str));
+                            .unwrap_or_else(|| read_text_file(&path_str));
                         match contents {
                             Ok(s) => {
                                 self.values.insert(
@@ -3497,7 +3964,7 @@ impl<'m> Interpreter<'m> {
                             Err(e) => {
                                 self.values.insert(
                                     *result,
-                                    IrValue::ResultVal(Err(Box::new(IrValue::Str(e.to_string())))),
+                                    file_failed("read", &path_str, "no such file", &e),
                                 );
                             }
                         }
@@ -3539,7 +4006,7 @@ impl<'m> Interpreter<'m> {
                             Err(e) => {
                                 self.values.insert(
                                     *result,
-                                    IrValue::ResultVal(Err(Box::new(IrValue::Str(e.to_string())))),
+                                    file_failed("write", &path_str, "no such folder", &e),
                                 );
                             }
                         }
@@ -3563,10 +4030,10 @@ impl<'m> Interpreter<'m> {
                             String::new()
                         };
                         security::check_fs_read(&path_str)?;
-                        let lines: Vec<IrValue> = match std::fs::read_to_string(&path_str) {
-                            Ok(s) => s.lines().map(|l| IrValue::Str(l.to_string())).collect(),
-                            Err(_) => vec![],
-                        };
+                        let text = transaction_read_file(&path_str)
+                            .or_else(|| read_text_file(&path_str).ok())
+                            .unwrap_or_default();
+                        let lines = text.lines().map(|l| IrValue::Str(l.to_owned())).collect();
                         self.values.insert(
                             *result,
                             IrValue::List(std::sync::Arc::new(std::sync::Mutex::new(lines))),
@@ -3575,43 +4042,14 @@ impl<'m> Interpreter<'m> {
 
                     // ── Database operations ─────────────────────────────────
                     IrInstr::DbOpen { result, path } => {
-                        let p = self.get(*path)?;
-                        let path_str = if let IrValue::Str(s) = p {
-                            s
-                        } else {
-                            String::new()
-                        };
-                        security::check_fs_write(&path_str)?;
-                        match rusqlite::Connection::open(&path_str) {
-                            Ok(conn) => {
-                                let handle = Box::into_raw(Box::new(conn)) as i64;
-                                self.values.insert(*result, IrValue::I64(handle));
-                            }
-                            Err(_) => {
-                                self.values.insert(*result, IrValue::I64(0));
-                            }
-                        }
+                        let path = self.string(*path)?;
+                        let handle = database::open(&path)?;
+                        self.values.insert(*result, IrValue::I64(handle));
                     }
                     IrInstr::DbExec { result, db, sql } => {
-                        let db_handle = if let IrValue::I64(h) = self.get(*db)? {
-                            h
-                        } else {
-                            0
-                        };
-                        let sql_str = if let IrValue::Str(s) = self.get(*sql)? {
-                            s
-                        } else {
-                            String::new()
-                        };
-                        if db_handle != 0 {
-                            let conn = unsafe { &*(db_handle as *const rusqlite::Connection) };
-                            match conn.execute_batch(&sql_str) {
-                                Ok(()) => self.values.insert(*result, IrValue::I64(0)),
-                                Err(_) => self.values.insert(*result, IrValue::I64(-1)),
-                            };
-                        } else {
-                            self.values.insert(*result, IrValue::I64(-1));
-                        }
+                        let (db, sql) = (self.database(*db)?, self.string(*sql)?);
+                        let done = database::exec(db, &sql);
+                        self.values.insert(*result, IrValue::I64(done));
                     }
                     IrInstr::DbExecParams {
                         result,
@@ -3619,71 +4057,13 @@ impl<'m> Interpreter<'m> {
                         sql,
                         params,
                     } => {
-                        let db_handle = if let IrValue::I64(h) = self.get(*db)? {
-                            h
-                        } else {
-                            0
-                        };
-                        let sql_str = if let IrValue::Str(s) = self.get(*sql)? {
-                            s
-                        } else {
-                            String::new()
-                        };
-                        let params_val = self.get(*params)?;
-                        if db_handle != 0 {
-                            let conn = unsafe { &*(db_handle as *const rusqlite::Connection) };
-                            let bind_values = self.sqlite_param_values(&params_val);
-                            match conn.execute(&sql_str, params_from_iter(bind_values)) {
-                                Ok(_) => self.values.insert(*result, IrValue::I64(0)),
-                                Err(_) => self.values.insert(*result, IrValue::I64(-1)),
-                            };
-                        } else {
-                            self.values.insert(*result, IrValue::I64(-1));
-                        }
+                        let (db, sql) = (self.database(*db)?, self.string(*sql)?);
+                        let done = database::exec_params(db, &sql, &self.get(*params)?);
+                        self.values.insert(*result, IrValue::I64(done));
                     }
                     IrInstr::DbQuery { result, db, sql } => {
-                        let db_handle = if let IrValue::I64(h) = self.get(*db)? {
-                            h
-                        } else {
-                            0
-                        };
-                        let sql_str = if let IrValue::Str(s) = self.get(*sql)? {
-                            s
-                        } else {
-                            String::new()
-                        };
-                        let rows: Vec<IrValue> = if db_handle != 0 {
-                            let conn = unsafe { &*(db_handle as *const rusqlite::Connection) };
-                            match conn.prepare(&sql_str) {
-                                Ok(mut stmt) => {
-                                    let col_count = stmt.column_count();
-                                    let mut all_rows = Vec::new();
-                                    if let Ok(iter) = stmt.query_map([], |row| {
-                                        let mut cols = Vec::new();
-                                        for i in 0..col_count {
-                                            let val: String =
-                                                row.get::<_, String>(i).unwrap_or_default();
-                                            cols.push(IrValue::Str(val));
-                                        }
-                                        Ok(cols)
-                                    }) {
-                                        for cols in iter.flatten() {
-                                            all_rows.push(IrValue::List(std::sync::Arc::new(
-                                                std::sync::Mutex::new(cols),
-                                            )));
-                                        }
-                                    }
-                                    all_rows
-                                }
-                                Err(_) => vec![],
-                            }
-                        } else {
-                            vec![]
-                        };
-                        self.values.insert(
-                            *result,
-                            IrValue::List(std::sync::Arc::new(std::sync::Mutex::new(rows))),
-                        );
+                        let (db, sql) = (self.database(*db)?, self.string(*sql)?);
+                        self.values.insert(*result, database::query(db, &sql, None));
                     }
                     IrInstr::DbQueryParams {
                         result,
@@ -3691,65 +4071,14 @@ impl<'m> Interpreter<'m> {
                         sql,
                         params,
                     } => {
-                        let db_handle = if let IrValue::I64(h) = self.get(*db)? {
-                            h
-                        } else {
-                            0
-                        };
-                        let sql_str = if let IrValue::Str(s) = self.get(*sql)? {
-                            s
-                        } else {
-                            String::new()
-                        };
-                        let params_val = self.get(*params)?;
-                        let rows: Vec<IrValue> = if db_handle != 0 {
-                            let conn = unsafe { &*(db_handle as *const rusqlite::Connection) };
-                            let bind_values = self.sqlite_param_values(&params_val);
-                            match conn.prepare(&sql_str) {
-                                Ok(mut stmt) => {
-                                    let col_count = stmt.column_count();
-                                    let mut all_rows = Vec::new();
-                                    if let Ok(iter) =
-                                        stmt.query_map(params_from_iter(bind_values), |row| {
-                                            let mut cols = Vec::new();
-                                            for i in 0..col_count {
-                                                let val: String =
-                                                    row.get::<_, String>(i).unwrap_or_default();
-                                                cols.push(IrValue::Str(val));
-                                            }
-                                            Ok(cols)
-                                        })
-                                    {
-                                        for cols in iter.flatten() {
-                                            all_rows.push(IrValue::List(std::sync::Arc::new(
-                                                std::sync::Mutex::new(cols),
-                                            )));
-                                        }
-                                    }
-                                    all_rows
-                                }
-                                Err(_) => vec![],
-                            }
-                        } else {
-                            vec![]
-                        };
-                        self.values.insert(
-                            *result,
-                            IrValue::List(std::sync::Arc::new(std::sync::Mutex::new(rows))),
-                        );
+                        let (db, sql) = (self.database(*db)?, self.string(*sql)?);
+                        let params = self.get(*params)?;
+                        self.values
+                            .insert(*result, database::query(db, &sql, Some(&params)));
                     }
                     IrInstr::DbClose { result, db } => {
-                        let db_handle = if let IrValue::I64(h) = self.get(*db)? {
-                            h
-                        } else {
-                            0
-                        };
-                        if db_handle != 0 {
-                            unsafe {
-                                drop(Box::from_raw(db_handle as *mut rusqlite::Connection));
-                            }
-                        }
-                        self.values.insert(*result, IrValue::I64(0));
+                        let done = database::close(self.database(*db)?);
+                        self.values.insert(*result, IrValue::I64(done));
                     }
 
                     // ── Phase 58: Extended collections ─────────────────────
@@ -3770,17 +4099,11 @@ impl<'m> Interpreter<'m> {
                     IrInstr::ListSort { list } => {
                         let lst = self.get(*list)?;
                         if let IrValue::List(rc) = lst {
-                            rc.lock().unwrap().sort_by(|a, b| match (a, b) {
-                                (IrValue::I64(x), IrValue::I64(y)) => x.cmp(y),
-                                (IrValue::F64(x), IrValue::F64(y)) => {
-                                    x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal)
-                                }
-                                (IrValue::F32(x), IrValue::F32(y)) => {
-                                    x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal)
-                                }
-                                (IrValue::Str(x), IrValue::Str(y)) => x.cmp(y),
-                                _ => std::cmp::Ordering::Equal,
-                            });
+                            // The order `list_sorted` and the C runtime's
+                            // `iris_list_sort` use: a list of `i32` or
+                            // `bool` was left unsorted here while it sorted
+                            // natively (known-issues #155).
+                            rc.lock().unwrap().sort_by(irvalue_cmp);
                         }
                     }
                     IrInstr::MapKeys { result, map } => {
@@ -3789,8 +4112,9 @@ impl<'m> Interpreter<'m> {
                             let keys: Vec<IrValue> = rc
                                 .lock()
                                 .unwrap()
-                                .keys()
-                                .map(|k| IrValue::Str(k.clone()))
+                                .in_order()
+                                .into_iter()
+                                .map(|(k, _)| IrValue::Str(k.clone()))
                                 .collect();
                             self.values.insert(
                                 *result,
@@ -3806,7 +4130,13 @@ impl<'m> Interpreter<'m> {
                     IrInstr::MapValues { result, map } => {
                         let m = self.get(*map)?;
                         if let IrValue::Map(rc) = m {
-                            let vals: Vec<IrValue> = rc.lock().unwrap().values().cloned().collect();
+                            let vals: Vec<IrValue> = rc
+                                .lock()
+                                .unwrap()
+                                .in_order()
+                                .into_iter()
+                                .map(|(_, v)| v.clone())
+                                .collect();
                             self.values.insert(
                                 *result,
                                 IrValue::List(std::sync::Arc::new(std::sync::Mutex::new(vals))),
@@ -3842,19 +4172,17 @@ impl<'m> Interpreter<'m> {
                         let lst = self.get(*list)?;
                         let s = self.get(*start)?;
                         let e = self.get(*end)?;
-                        let si = if let IrValue::I64(n) = s {
-                            n as usize
-                        } else {
-                            0
-                        };
-                        let ei = if let IrValue::I64(n) = e {
-                            n as usize
-                        } else {
-                            0
-                        };
                         if let IrValue::List(rc) = lst {
-                            let sliced: Vec<IrValue> =
-                                rc.lock().unwrap().get(si..ei).unwrap_or(&[]).to_vec();
+                            // Bounds past either end mean that end, as in the
+                            // C runtime and for `str`.
+                            let items = rc.lock().unwrap();
+                            let bound = |v| match v {
+                                IrValue::I64(n) => n.clamp(0, items.len() as i64) as usize,
+                                _ => 0,
+                            };
+                            let (from, to) = (bound(s), bound(e));
+                            let sliced: Vec<IrValue> = items.get(from..to).unwrap_or(&[]).to_vec();
+                            drop(items);
                             self.values.insert(
                                 *result,
                                 IrValue::List(std::sync::Arc::new(std::sync::Mutex::new(sliced))),
@@ -3872,7 +4200,7 @@ impl<'m> Interpreter<'m> {
                         let c = self.get(*code)?;
                         let code_val = if let IrValue::I64(n) = c { n as i32 } else { 0 };
                         security::check_process("exit")?;
-                        std::process::exit(code_val);
+                        exit_program(code_val);
                     }
                     IrInstr::ProcessArgs { result } => {
                         let args: Vec<IrValue> = crate::program_args()
@@ -3942,18 +4270,12 @@ impl<'m> Interpreter<'m> {
                             .map(|a| self.get(*a))
                             .collect::<Result<Vec<_>, _>>()?;
 
-                        // Check if this extern call is intercepted by an effect handler.
-                        let handler_result = self.dispatch_handler(name, &arg_vals);
-
-                        if let Some(handled_ret) = handler_result {
-                            if let Some(r) = result {
-                                self.values.insert(*r, handled_ret);
-                            }
-                        } else {
-                            let ret = self.dispatch_extern(name, &arg_vals, ret_ty)?;
-                            if let Some(r) = result {
-                                self.values.insert(*r, ret);
-                            }
+                        let ret = match self.dispatch_handler(name, &arg_vals)? {
+                            Some(handled) => handled,
+                            None => self.dispatch_extern(name, &arg_vals, ret_ty)?,
+                        };
+                        if let Some(r) = result {
+                            self.values.insert(*r, ret);
                         }
                     }
                     // Phase 88: TCP network I/O — wire to real TCP via tcp_store
@@ -4096,15 +4418,27 @@ impl<'m> Interpreter<'m> {
                                 })
                             }
                         };
-                        std::thread::sleep(std::time::Duration::from_millis(n as u64));
+                        threads::pause(n)?;
                         self.values.insert(*result, IrValue::I64(0));
                     }
                     // Effect handler instructions
                     IrInstr::PushHandler { arms } => {
-                        self.handler_stack.push(arms.clone());
+                        let arms = arms
+                            .iter()
+                            .map(|arm| {
+                                let closure = arm.closure.map(|c| self.get(c));
+                                Ok((arm.clone(), closure.transpose()?))
+                            })
+                            .collect::<Result<Vec<_>, InterpError>>()?;
+                        HANDLERS.with_borrow_mut(|handlers| {
+                            let outer = handlers.take();
+                            *handlers = Some(Arc::new(HandlerFrame { arms, outer }));
+                        });
                     }
-                    IrInstr::PopHandler => {
-                        self.handler_stack.pop();
+                    IrInstr::PopHandler { .. } => {
+                        HANDLERS.with_borrow_mut(|handlers| {
+                            *handlers = handlers.take().and_then(|frame| frame.outer.clone());
+                        });
                     }
                     IrInstr::ResumeCont {
                         cont,
@@ -4343,9 +4677,21 @@ impl<'m> Interpreter<'m> {
                     .ok_or_else(|| InterpError::Unsupported {
                         detail: format!("task poll function '{poll_fn}' is undefined"),
                     })?;
+            // A task's own handlers are in force only while it runs.
+            let here = HANDLERS.with_borrow(Clone::clone);
+            let own = async_exec::take_handlers(task);
+            let has_own = own.is_some();
+            if has_own {
+                HANDLERS.set(own);
+            }
             let mut sub = Interpreter::new(Some(module), opts, depth + 1);
-            sub.run(function, &[IrValue::Task(Arc::clone(task))])?;
-            Ok(())
+            let result = sub.run(function, &[IrValue::Task(Arc::clone(task))]);
+            let after = HANDLERS.replace(here.clone());
+            let changed = after.as_ref().map(Arc::as_ptr) != here.as_ref().map(Arc::as_ptr);
+            if (has_own || changed) && !async_exec::is_done(task) {
+                async_exec::keep_handlers(task, after);
+            }
+            result.map(|_| ())
         }
     }
 
@@ -4374,12 +4720,15 @@ impl<'m> Interpreter<'m> {
             };
             match step {
                 async_exec::Step::Progress => {}
-                async_exec::Step::Idle(wait) => async_exec::idle_wait(epoch, wait),
+                async_exec::Step::Idle(wait) => {
+                    threads::go_on()?;
+                    async_exec::idle_wait(epoch, wait.min(threads::LOOK));
+                }
                 async_exec::Step::Empty => {
                     // No task here can produce the value: wait for another thread.
                     let mut queue = q.queue.lock().unwrap_or_else(|p| p.into_inner());
                     while queue.is_empty() {
-                        queue = q.not_empty.wait(queue).unwrap_or_else(|p| p.into_inner());
+                        queue = threads::wait(&q.not_empty, queue)?;
                     }
                     let value = queue.pop_front();
                     q.not_full.notify_one();
@@ -4560,7 +4909,6 @@ impl<'m> Interpreter<'m> {
         }
         let mut sub = Interpreter::new(self.module, self.opts, self.depth + 1);
         let ret = sub.run(&callee, &args_full)?;
-        self.spawn_handles.append(&mut sub.spawn_handles);
         Ok(ret.into_iter().next().unwrap_or(IrValue::Unit))
     }
 
@@ -4589,7 +4937,7 @@ impl<'m> Interpreter<'m> {
                     id: NEXT_TAPE_NODE_ID.fetch_add(1, Ordering::Relaxed),
                     primal: Box::new(primal),
                     op: op.to_owned(),
-                    parents: parents.to_vec(),
+                    parents: TapeParents::new(parents.to_vec()),
                 }
             } else {
                 primal
@@ -4610,7 +4958,7 @@ impl<'m> Interpreter<'m> {
                 let IrValue::List(shape) = &args[1] else {
                     return Err(tensor_error(name));
                 };
-                let data = data
+                let data: Vec<f32> = data
                     .lock()
                     .unwrap()
                     .iter()
@@ -4621,16 +4969,24 @@ impl<'m> Interpreter<'m> {
                         _ => 0.0,
                     })
                     .collect();
+                let invalid = || InterpError::TypeError {
+                    detail: "invalid tensor shape for input data".into(),
+                };
                 let shape = shape
                     .lock()
                     .unwrap()
                     .iter()
                     .map(|value| match value {
-                        IrValue::I64(v) => (*v).max(0) as usize,
-                        IrValue::I32(v) => (*v).max(0) as usize,
-                        _ => 0,
+                        IrValue::I64(v) => usize::try_from(*v).ok(),
+                        IrValue::I32(v) => usize::try_from(*v).ok(),
+                        _ => None,
                     })
-                    .collect();
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(invalid)?;
+                let count = shape.iter().try_fold(1usize, |n, &dim| n.checked_mul(dim));
+                if shape.is_empty() || count != Some(data.len()) {
+                    return Err(invalid());
+                }
                 Ok(IrValue::tensor(data, shape))
             }
             "tensor_to_list" => {
@@ -4645,7 +5001,7 @@ impl<'m> Interpreter<'m> {
                     id: NEXT_TAPE_NODE_ID.fetch_add(1, Ordering::Relaxed),
                     primal: Box::new(IrValue::tensor(data, shape)),
                     op: "tensor_leaf".into(),
-                    parents: Vec::new(),
+                    parents: TapeParents::default(),
                 })
             }
             "tensor_add" | "tensor_sub" | "tensor_mul" | "tensor_div" => {
@@ -4663,13 +5019,7 @@ impl<'m> Interpreter<'m> {
                         "tensor_add" => a + b,
                         "tensor_sub" => a - b,
                         "tensor_mul" => a * b,
-                        _ => {
-                            if *b == 0.0 {
-                                0.0
-                            } else {
-                                a / b
-                            }
-                        }
+                        _ => a / b,
                     })
                     .collect();
                 Ok(tensor_node(name, data, shape, args))
@@ -4717,21 +5067,6 @@ impl<'m> Interpreter<'m> {
                 Ok(IrValue::F64(data.first().copied().unwrap_or(0.0) as f64))
             }
             "tensor_backward" => {
-                fn topo(
-                    value: &IrValue,
-                    visited: &mut std::collections::HashSet<u64>,
-                    order: &mut Vec<IrValue>,
-                ) {
-                    if let IrValue::TapeNode { id, parents, .. } = value {
-                        if !visited.insert(*id) {
-                            return;
-                        }
-                        for parent in parents {
-                            topo(parent, visited, order);
-                        }
-                        order.push(value.clone());
-                    }
-                }
                 fn node_id(value: &IrValue) -> Option<u64> {
                     if let IrValue::TapeNode { id, .. } = value {
                         Some(*id)
@@ -4760,8 +5095,7 @@ impl<'m> Interpreter<'m> {
                     });
                 };
                 let (loss_data, _) = tensor(loss).ok_or_else(|| tensor_error(name))?;
-                let mut order = Vec::new();
-                topo(loss, &mut std::collections::HashSet::new(), &mut order);
+                let order = tape_order(loss);
                 let mut grads = HashMap::new();
                 grads.insert(*loss_id, vec![1.0; loss_data.len()]);
                 for node in order.into_iter().rev() {
@@ -4805,10 +5139,7 @@ impl<'m> Interpreter<'m> {
                                 accumulate(
                                     &mut grads,
                                     &parents[0],
-                                    grad.iter()
-                                        .zip(&b)
-                                        .map(|(g, b)| if *b == 0.0 { 0.0 } else { g / b })
-                                        .collect(),
+                                    grad.iter().zip(&b).map(|(g, b)| g / b).collect(),
                                 );
                                 accumulate(
                                     &mut grads,
@@ -4816,15 +5147,7 @@ impl<'m> Interpreter<'m> {
                                     grad.iter()
                                         .zip(&a)
                                         .zip(&b)
-                                        .map(
-                                            |((g, a), b)| {
-                                                if *b == 0.0 {
-                                                    0.0
-                                                } else {
-                                                    -g * a / (b * b)
-                                                }
-                                            },
-                                        )
+                                        .map(|((g, a), b)| -g * a / (b * b))
                                         .collect(),
                                 );
                             }
@@ -4949,6 +5272,7 @@ impl<'m> Interpreter<'m> {
                 IrValue::Bool(b) => *b,
                 IrValue::I64(n) => *n != 0,
                 IrValue::I32(n) => *n != 0,
+                IrValue::U64(_) => true,
                 _ => true,
             };
             if truthy {
@@ -5021,7 +5345,9 @@ impl<'m> Interpreter<'m> {
         for elem in items {
             let callee_fn = fn_name.clone();
             let callee_captures = captured.clone();
+            let inherited = threads::Inherited::here();
             let handle = std::thread::spawn(move || {
+                inherited.enter();
                 let module: Option<&IrModule> = if module_raw == 0 {
                     None
                 } else {
@@ -5061,55 +5387,51 @@ impl<'m> Interpreter<'m> {
         ))))
     }
 
-    /// Checks if an extern call is intercepted by an active effect handler.
-    /// Returns `Some(value)` if handled, `None` if no handler matches.
-    fn dispatch_handler(&mut self, name: &str, args: &[IrValue]) -> Option<IrValue> {
-        // Walk the handler stack from innermost to outermost.
-        for frame in self.handler_stack.iter().rev() {
-            for arm in frame {
-                if arm.effect_name == name {
-                    // Found a matching handler arm. Call the handler function.
-                    if let Some(module) = self.module {
-                        if let Some(handler_func) = module.function_by_name(&arm.func_name) {
-                            let mut sub = Interpreter::new(self.module, self.opts, self.depth + 1);
-                            sub.handler_stack = self.handler_stack.clone();
-
-                            if arm.has_resume {
-                                // Pass the continuation as the first arg.
-                                let cell: std::sync::Arc<std::sync::Mutex<Option<IrValue>>> =
-                                    std::sync::Arc::new(std::sync::Mutex::new(None));
-                                let cont = IrValue::Continuation {
-                                    resume_value: cell.clone(),
-                                };
-                                let mut call_args = Vec::with_capacity(args.len() + 1);
-                                call_args.push(cont);
-                                for a in args {
-                                    call_args.push(a.clone());
-                                }
-                                if let Ok(ret) = sub.run(handler_func, &call_args) {
-                                    // If the handler called `resume(v)`, the cell
-                                    // is now Some(v). Return that as the effect
-                                    // site's value. Otherwise fall back to the
-                                    // handler's return value.
-                                    if let Some(v) = cell.lock().unwrap().take() {
-                                        return Some(v);
-                                    }
-                                    let val = ret.into_iter().next().unwrap_or(IrValue::I64(0));
-                                    return Some(val);
-                                }
-                            } else if let Ok(ret) = sub.run(handler_func, args) {
-                                let val = ret.into_iter().next().unwrap_or(IrValue::I64(0));
-                                return Some(val);
-                            }
-                        }
-                    }
-                    // If the handler function can't be found, still intercept
-                    // but return a default value to avoid calling the real extern.
-                    return Some(IrValue::I64(0));
-                }
+    /// What the innermost handler in force gives for the operation `name`,
+    /// or `None` when no handler answers it.
+    fn dispatch_handler(
+        &mut self,
+        name: &str,
+        args: &[IrValue],
+    ) -> Result<Option<IrValue>, InterpError> {
+        let here = HANDLERS.with_borrow(Clone::clone);
+        let mut frame = here.clone();
+        while let Some(installed) = frame {
+            let found = installed.arms.iter().find(|(a, _)| a.effect_name == name);
+            let Some((arm, closure)) = found else {
+                frame = installed.outer.clone();
+                continue;
+            };
+            let handler = self
+                .module
+                .and_then(|m| m.function_by_name(&arm.func_name))
+                .ok_or_else(|| InterpError::Unsupported {
+                    detail: format!("undefined effect handler: {}", arm.func_name),
+                })?;
+            let resumed = arm.has_resume.then(|| Arc::new(Mutex::new(None)));
+            let mut call_args = Vec::with_capacity(arm.num_args + 1);
+            if let Some(cell) = &resumed {
+                call_args.push(IrValue::Continuation {
+                    resume_value: Arc::clone(cell),
+                });
             }
+            call_args.extend(args.iter().take(arm.num_args).cloned());
+            call_args.extend(closure.clone());
+            let mut sub = Interpreter::new(self.module, self.opts, self.depth + 1);
+            // The arm runs outside the block it handles: an operation it
+            // performs itself goes to the handlers around that block.
+            HANDLERS.set(installed.outer.clone());
+            let ret = sub.run(handler, &call_args);
+            HANDLERS.set(here);
+            let ret = ret?;
+            // What it resumed with, or else its own value.
+            let value = resumed
+                .and_then(|cell| lock_ignoring_poison(&cell).take())
+                .or_else(|| ret.into_iter().next())
+                .unwrap_or(IrValue::I64(0));
+            return Ok(Some(value));
         }
-        None
+        Ok(None)
     }
 
     /// Dispatch an extern call by name to a built-in Rust stub.
@@ -5154,36 +5476,43 @@ impl<'m> Interpreter<'m> {
                     0
                 },
             )),
-            "iris_json_query" => {
-                let json = str_arg(&args[0]);
-                let path = str_arg(&args[1]);
-                let mut current = match serde_json::from_str::<serde_json::Value>(&json) {
-                    Ok(value) => value,
-                    Err(_) => return Ok(IrValue::Str(String::new())),
+            "iris_serial_open" => Ok(IrValue::I64(files::open_serial(
+                &str_arg(&args[0]),
+                i64_arg(&args[1]),
+            )?)),
+            "iris_serial_receive" => Ok(IrValue::List(Arc::new(Mutex::new(
+                files::receive(i64_arg(&args[0]), i64_arg(&args[1]), i64_arg(&args[2]))
+                    .into_iter()
+                    .map(|byte| IrValue::I64(byte.into()))
+                    .collect(),
+            )))),
+            "iris_serial_transmit" => {
+                let bytes: Vec<u8> = match &args[1] {
+                    IrValue::List(items) => items
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|v| i64_arg(v) as u8)
+                        .collect(),
+                    _ => Vec::new(),
                 };
-                for segment in path.split('.') {
-                    current = match current {
-                        serde_json::Value::Object(mut object) => match object.remove(segment) {
-                            Some(value) => value,
-                            None => return Ok(IrValue::Str(String::new())),
-                        },
-                        serde_json::Value::Array(mut values) => {
-                            let Ok(index) = segment.parse::<usize>() else {
-                                return Ok(IrValue::Str(String::new()));
-                            };
-                            if index >= values.len() {
-                                return Ok(IrValue::Str(String::new()));
-                            }
-                            values.swap_remove(index)
-                        }
-                        _ => return Ok(IrValue::Str(String::new())),
-                    };
-                }
-                Ok(IrValue::Str(match current {
-                    serde_json::Value::String(value) => value,
-                    other => other.to_string(),
-                }))
+                Ok(IrValue::I64(
+                    files::transmit(i64_arg(&args[0]), &bytes)?.into(),
+                ))
             }
+            "iris_fs_copy" => Ok(IrValue::I64(copy_file_bytes(
+                &str_arg(&args[0]),
+                &str_arg(&args[1]),
+            )?)),
+            "iris_fs_text_state" => Ok(IrValue::I64(text_file_state(&str_arg(&args[0]))?)),
+            "iris_fs_put_text" => Ok(IrValue::I64(put_text_file(
+                &str_arg(&args[0]),
+                &str_arg(&args[1]),
+            )?)),
+            "iris_json_query" => Ok(IrValue::Str(json::query(
+                &str_arg(&args[0]),
+                &str_arg(&args[1]),
+            ))),
             "iris_http_request_headers" => {
                 let method = str_arg(&args[0]);
                 let url = str_arg(&args[1]);
@@ -5191,15 +5520,66 @@ impl<'m> Interpreter<'m> {
                 let headers = str_arg(&args[3]);
                 let timeout_ms = i64_arg(&args[4]);
                 security::check_network(&url)?;
-                let (status, response) =
-                    http_request_with_headers(&method, &url, &body, &headers, timeout_ms);
+                let (status, response) = http::request(&method, &url, &body, &headers, timeout_ms);
                 INTERP_HTTP_STATUS.with(|last| last.set(status));
                 Ok(IrValue::Str(response))
             }
             "iris_http_last_status" => {
                 Ok(IrValue::I64(INTERP_HTTP_STATUS.with(std::cell::Cell::get)))
             }
-            "iris_http_tls_available" => Ok(IrValue::I64(0)),
+            "iris_http_request_text" => Ok(IrValue::Str(http::request_text(
+                &str_arg(&args[0]),
+                &str_arg(&args[1]),
+                &str_arg(&args[2]),
+                &str_arg(&args[3]),
+            ))),
+            "iris_http_url_host" => Ok(IrValue::Str(
+                http::Url::parse(&str_arg(&args[0])).map_or(String::new(), |url| url.host),
+            )),
+            "iris_http_url_port" => Ok(IrValue::I64(
+                http::Url::parse(&str_arg(&args[0])).map_or(-1, |url| i64::from(url.port)),
+            )),
+            "iris_http_receive" => Ok(IrValue::I64(i64::from(tcp_store::receive_response(
+                i64_arg(&args[0]),
+                i64_arg(&args[1]) != 0,
+                i64_arg(&args[2]) != 0,
+            )))),
+            "iris_http_response" => {
+                let (status, body) = tcp_store::take_response(i64_arg(&args[0]));
+                INTERP_HTTP_STATUS.with(|last| last.set(status));
+                Ok(IrValue::Str(body))
+            }
+            "iris_http_read_request" => {
+                let handle = i64_arg(&args[0]);
+                let max_body = usize::try_from(i64_arg(&args[2])).unwrap_or(0);
+                let (status, request) = if i64_arg(&args[1]) != 0 {
+                    tls_store::read_request(handle, max_body)
+                } else {
+                    tcp_store::read_request(handle, max_body)
+                };
+                INTERP_REQUEST_STATUS.with(|last| last.set(status));
+                Ok(IrValue::Str(String::from_utf8_lossy(&request).into_owned()))
+            }
+            "iris_http_request_status" => Ok(IrValue::I64(
+                INTERP_REQUEST_STATUS.with(std::cell::Cell::get),
+            )),
+            "iris_http_end" => {
+                tcp_store::end(i64_arg(&args[0]), i64_arg(&args[1]) != 0);
+                Ok(IrValue::I64(0))
+            }
+            "iris_tcp_timeout_ms" => {
+                let writing = i64_arg(&args[1]) != 0;
+                Ok(IrValue::I64(tcp_store::timeout_ms(
+                    i64_arg(&args[0]),
+                    writing,
+                )))
+            }
+            "iris_tls_set_timeout" => Ok(IrValue::I64(tls_store::set_timeout(
+                i64_arg(&args[0]),
+                i64_arg(&args[1]),
+                i64_arg(&args[2]),
+            ))),
+            "iris_http_tls_available" => Ok(IrValue::I64(i64::from(https::available()))),
             "iris_tcp_set_timeout" => {
                 let handle = i64_arg(&args[0]);
                 let read_ms =
@@ -5222,7 +5602,7 @@ impl<'m> Interpreter<'m> {
                 let handle = i64_arg(&args[0]);
                 let data = str_arg(&args[1]);
                 Ok(IrValue::I64(
-                    tcp_store::write_stream_all(handle, &data)
+                    tcp_store::write_stream_all(handle, data.as_bytes())
                         .map(|count| count as i64)
                         .unwrap_or(-1),
                 ))
@@ -5237,12 +5617,42 @@ impl<'m> Interpreter<'m> {
                     },
                 ))
             }
+            "iris_tcp_write_octets" => {
+                let handle = i64_arg(&args[0]);
+                let IrValue::List(items) = &args[1] else {
+                    return Ok(IrValue::I64(-1));
+                };
+                let count = usize::try_from(i64_arg(&args[2])).unwrap_or(usize::MAX);
+                let bytes: Vec<u8> = {
+                    let items = items.lock().unwrap();
+                    let Some(data) = items.get(..count) else {
+                        return Ok(IrValue::I64(-1));
+                    };
+                    data.iter().map(|v| i64_arg(v) as u8).collect()
+                };
+                Ok(IrValue::I64(
+                    tcp_store::write_stream_all(handle, &bytes)
+                        .map(|count| count as i64)
+                        .unwrap_or(-1),
+                ))
+            }
+            "iris_tcp_read_octets" => {
+                let handle = i64_arg(&args[0]);
+                let max_bytes = usize::try_from(i64_arg(&args[1])).unwrap_or(0);
+                let data = tcp_store::read_stream_max(handle, max_bytes).unwrap_or_default();
+                let values = data
+                    .into_iter()
+                    .map(|v| IrValue::I64(i64::from(v)))
+                    .collect();
+                Ok(IrValue::List(std::sync::Arc::new(std::sync::Mutex::new(
+                    values,
+                ))))
+            }
             "iris_tcp_read_max" => {
                 let handle = i64_arg(&args[0]);
                 let max_bytes = usize::try_from(i64_arg(&args[1])).unwrap_or(0);
-                Ok(IrValue::Str(
-                    tcp_store::read_stream_max(handle, max_bytes).unwrap_or_default(),
-                ))
+                let data = tcp_store::read_stream_max(handle, max_bytes).unwrap_or_default();
+                Ok(IrValue::Str(String::from_utf8_lossy(&data).into_owned()))
             }
             "iris_tcp_shutdown" => {
                 let handle = i64_arg(&args[0]);
@@ -5252,6 +5662,98 @@ impl<'m> Interpreter<'m> {
                     -1
                 }))
             }
+            "iris_tcp_connect_start" => {
+                let host = str_arg(&args[0]);
+                let port = i64_arg(&args[1]);
+                security::check_network(&host)?;
+                let port_u16 = u16::try_from(port).ok();
+                Ok(IrValue::I64(
+                    port_u16
+                        .and_then(|p| tcp_store::connect_start(&host, p).ok())
+                        .unwrap_or(-1),
+                ))
+            }
+            "iris_tcp_connect_finish" => {
+                let handle = i64_arg(&args[0]);
+                Ok(IrValue::I64(if tcp_store::connect_finish(handle).is_ok() {
+                    0
+                } else {
+                    -1
+                }))
+            }
+            "iris_tcp_write_nonblocking" => {
+                let handle = i64_arg(&args[0]);
+                let data = str_arg(&args[1]);
+                let offset = usize::try_from(i64_arg(&args[2])).unwrap_or(usize::MAX);
+                Ok(IrValue::I64(tcp_store::write_nonblocking(
+                    handle, &data, offset,
+                )))
+            }
+            "iris_tls_listen" => {
+                let bind_ip = str_arg(&args[0]);
+                let port = i64_arg(&args[1]);
+                let cert_pem = str_arg(&args[2]);
+                let key_pem = str_arg(&args[3]);
+                let client_ca_pem = str_arg(&args[4]);
+                let check_host = if bind_ip.is_empty() {
+                    "127.0.0.1"
+                } else {
+                    bind_ip.as_str()
+                };
+                security::check_network(check_host)?;
+                Ok(IrValue::I64(tls_store::listen(
+                    &bind_ip,
+                    port,
+                    &cert_pem,
+                    &key_pem,
+                    &client_ca_pem,
+                )))
+            }
+            "iris_tls_listener_port" => {
+                let handle = i64_arg(&args[0]);
+                Ok(IrValue::I64(tls_store::listener_port(handle)))
+            }
+            "iris_tls_accept" => {
+                let handle = i64_arg(&args[0]);
+                Ok(IrValue::I64(tls_store::accept(handle)))
+            }
+            "iris_tls_connect" => {
+                let host = str_arg(&args[0]);
+                let port = i64_arg(&args[1]);
+                let ca_pem = str_arg(&args[2]);
+                let client_cert_pem = str_arg(&args[3]);
+                let client_key_pem = str_arg(&args[4]);
+                security::check_network(&host)?;
+                Ok(IrValue::I64(tls_store::connect(
+                    &host,
+                    port,
+                    &ca_pem,
+                    &client_cert_pem,
+                    &client_key_pem,
+                )))
+            }
+            "iris_tls_read" => {
+                let handle = i64_arg(&args[0]);
+                let max_bytes = usize::try_from(i64_arg(&args[1])).unwrap_or(0);
+                Ok(IrValue::Str(tls_store::read(handle, max_bytes)))
+            }
+            "iris_tls_write" => {
+                let handle = i64_arg(&args[0]);
+                let data = str_arg(&args[1]);
+                Ok(IrValue::I64(tls_store::write(handle, &data)))
+            }
+            "iris_tls_peer_cert_sha256" => {
+                let handle = i64_arg(&args[0]);
+                Ok(IrValue::Str(tls_store::peer_cert_sha256(handle)))
+            }
+            "iris_tls_close_stream" => {
+                let handle = i64_arg(&args[0]);
+                Ok(IrValue::I64(tls_store::close_stream(handle)))
+            }
+            "iris_tls_close_listener" => {
+                let handle = i64_arg(&args[0]);
+                Ok(IrValue::I64(tls_store::close_listener(handle)))
+            }
             "iris_meta_analyze" => {
                 let code = str_arg(&args[0]);
                 match crate::meta::analyze_source_json(&code, "meta_runtime") {
@@ -5260,6 +5762,15 @@ impl<'m> Interpreter<'m> {
                         error.to_string(),
                     ))))),
                 }
+            }
+            "iris_reflect_compute" => {
+                let steps = usize::try_from(i64_arg(&args[1])).unwrap_or(0);
+                let text = |t: String| Box::new(IrValue::Str(t));
+                Ok(IrValue::ResultVal(
+                    crate::meta::compute(&str_arg(&args[0]), steps)
+                        .map(text)
+                        .map_err(text),
+                ))
             }
             "iris_meta_emit_ir" => {
                 let code = str_arg(&args[0]);
@@ -5287,6 +5798,54 @@ impl<'m> Interpreter<'m> {
                         error.to_string(),
                     ))))),
                 }
+            }
+            "iris_evolve_open" => {
+                let manifest_json = str_arg(&args[0]);
+                let baseline_source = str_arg(&args[1]);
+                let constitution_text = str_arg(&args[2]);
+                let scenarios_json = str_arg(&args[3]);
+                let audit_path = str_arg(&args[4]);
+                Ok(IrValue::I64(evolve_store::open(
+                    &manifest_json,
+                    &baseline_source,
+                    &constitution_text,
+                    &scenarios_json,
+                    &audit_path,
+                )))
+            }
+            "iris_evolve_call" => {
+                let handle = i64_arg(&args[0]);
+                let gateway = str_arg(&args[1]);
+                let input_json = str_arg(&args[2]);
+                Ok(IrValue::Str(evolve_store::call(
+                    handle,
+                    &gateway,
+                    &input_json,
+                )))
+            }
+            "iris_evolve_propose" => {
+                let handle = i64_arg(&args[0]);
+                let candidate_source = str_arg(&args[1]);
+                Ok(IrValue::Str(evolve_store::propose(
+                    handle,
+                    &candidate_source,
+                )))
+            }
+            "iris_evolve_rollback" => {
+                let handle = i64_arg(&args[0]);
+                Ok(IrValue::Str(evolve_store::rollback(handle)))
+            }
+            "iris_evolve_generation" => {
+                let handle = i64_arg(&args[0]);
+                Ok(IrValue::I64(evolve_store::generation(handle)))
+            }
+            "iris_evolve_audit_verify" => {
+                let audit_path = str_arg(&args[0]);
+                Ok(IrValue::Str(evolve_store::audit_verify(&audit_path)))
+            }
+            "iris_evolve_close" => {
+                let handle = i64_arg(&args[0]);
+                Ok(IrValue::I64(evolve_store::close(handle)))
             }
             // Math stubs mirroring common C/CBLAS names
             "cblas_ddot" | "iris_blas_ddot" => {
@@ -5327,6 +5886,67 @@ impl<'m> Interpreter<'m> {
                     _ => 0.0,
                 };
                 Ok(IrValue::F64(x.sqrt()))
+            }
+            // The generic native call below passes only integers and strings,
+            // so an `MLTensor` tuple went in as 0 and the native result came
+            // back as a raw pointer. Convert through native tensors instead,
+            // with the results the native backend gives for the same inputs.
+            "iris_mlrt_onnx_run" | "iris_mlrt_pytorch_run" | "iris_mlrt_tf_run" => {
+                let output = args
+                    .get(1)
+                    .and_then(interp_ml_tensor)
+                    .and_then(|input| {
+                        crate::runtime_bindings::ml_run_flat(
+                            ml_backend(name),
+                            i64_arg(&args[0]),
+                            &[input],
+                        )
+                    })
+                    .and_then(|outputs| outputs.into_iter().next())
+                    .unwrap_or_default();
+                Ok(ml_tensor_value(output))
+            }
+            "iris_mlrt_onnx_run_multi"
+            | "iris_mlrt_pytorch_run_multi"
+            | "iris_mlrt_tf_run_multi" => {
+                let outputs = args
+                    .get(1)
+                    .and_then(interp_ml_tensors)
+                    .and_then(|inputs| {
+                        crate::runtime_bindings::ml_run_flat(
+                            ml_backend(name),
+                            i64_arg(&args[0]),
+                            &inputs,
+                        )
+                    })
+                    .unwrap_or_default();
+                let values = outputs.into_iter().map(ml_tensor_value).collect();
+                Ok(IrValue::List(std::sync::Arc::new(std::sync::Mutex::new(
+                    values,
+                ))))
+            }
+            "iris_mlrt_pytorch_train_step" => {
+                let inputs = args.get(1).and_then(interp_ml_tensors);
+                let targets = args.get(2).and_then(interp_ml_tensors);
+                let loss = match (inputs, targets) {
+                    (Some(inputs), Some(targets)) => {
+                        crate::runtime_bindings::torch_train_step_flat(
+                            i64_arg(&args[0]),
+                            &inputs,
+                            &targets,
+                            args.get(3).map(f64_arg).unwrap_or(0.0),
+                        )
+                    }
+                    _ => f64::NAN,
+                };
+                Ok(IrValue::F64(loss))
+            }
+            "iris_onnx_get_input_name" | "iris_onnx_get_output_name" => {
+                Ok(IrValue::Str(crate::runtime_bindings::onnx_io_name(
+                    i64_arg(&args[0]),
+                    i64_arg(&args[1]),
+                    name == "iris_onnx_get_input_name",
+                )))
             }
             _ => {
                 if let Some(symbol_ptr) = lookup_dynamic_symbol(name) {
@@ -5383,6 +6003,7 @@ impl<'m> Interpreter<'m> {
                             .map(|a| match a {
                                 IrValue::I64(n) => *n,
                                 IrValue::I32(n) => *n as i64,
+                                IrValue::U64(n) => *n as i64,
                                 IrValue::Bool(b) => {
                                     if *b {
                                         1
@@ -5513,6 +6134,7 @@ fn to_f32_val(v: &IrValue) -> Result<f32, InterpError> {
         IrValue::F64(x) => Ok(*x as f32),
         IrValue::I32(n) => Ok(*n as f32),
         IrValue::I64(n) => Ok(*n as f32),
+        IrValue::U64(n) => Ok(*n as f32),
         _ => Err(InterpError::TypeError {
             detail: "expected numeric value for store".into(),
         }),
@@ -5910,26 +6532,34 @@ fn apply_unary_f32(op: &str, x: f32) -> f32 {
     }
 }
 
-fn eval_unary(op: ScalarUnaryOp, v: &IrValue) -> Result<IrValue, InterpError> {
+fn eval_unary(op: ScalarUnaryOp, v: &IrValue, ty: Option<DType>) -> Result<IrValue, InterpError> {
+    if let Some(n) = v.int() {
+        let at = int_type(ty, v);
+        if let Some(value) = ints::unary(op, at, n) {
+            return Ok(IrValue::of_int(at, value?));
+        }
+    }
     match (op, v) {
         (ScalarUnaryOp::Neg, IrValue::F32(x)) => Ok(IrValue::F32(-x)),
         (ScalarUnaryOp::Neg, IrValue::F64(x)) => Ok(IrValue::F64(-x)),
-        (ScalarUnaryOp::Neg, IrValue::I32(n)) => Ok(IrValue::I32(-n)),
-        (ScalarUnaryOp::Neg, IrValue::I64(n)) => Ok(IrValue::I64(-n)),
+        (ScalarUnaryOp::Neg, IrValue::Grad { value, tangent }) => Ok(IrValue::Grad {
+            value: -value,
+            tangent: -tangent,
+        }),
+        (ScalarUnaryOp::Neg, IrValue::Tensor(data, shape)) => {
+            let data = data.lock().unwrap().iter().map(|x| -x).collect();
+            Ok(IrValue::tensor(data, shape.clone()))
+        }
         (ScalarUnaryOp::Not, IrValue::Bool(b)) => Ok(IrValue::Bool(!b)),
         // Math builtins — float variants
         (ScalarUnaryOp::Sqrt, IrValue::F64(x)) => Ok(IrValue::F64(x.sqrt())),
         (ScalarUnaryOp::Sqrt, IrValue::F32(x)) => Ok(IrValue::F32(x.sqrt())),
         (ScalarUnaryOp::Abs, IrValue::F64(x)) => Ok(IrValue::F64(x.abs())),
         (ScalarUnaryOp::Abs, IrValue::F32(x)) => Ok(IrValue::F32(x.abs())),
-        (ScalarUnaryOp::Abs, IrValue::I64(n)) => Ok(IrValue::I64(n.abs())),
-        (ScalarUnaryOp::Abs, IrValue::I32(n)) => Ok(IrValue::I32(n.abs())),
         (ScalarUnaryOp::Floor, IrValue::F64(x)) => Ok(IrValue::F64(x.floor())),
         (ScalarUnaryOp::Floor, IrValue::F32(x)) => Ok(IrValue::F32(x.floor())),
         (ScalarUnaryOp::Ceil, IrValue::F64(x)) => Ok(IrValue::F64(x.ceil())),
         (ScalarUnaryOp::Ceil, IrValue::F32(x)) => Ok(IrValue::F32(x.ceil())),
-        (ScalarUnaryOp::BitNot, IrValue::I64(n)) => Ok(IrValue::I64(!n)),
-        (ScalarUnaryOp::BitNot, IrValue::I32(n)) => Ok(IrValue::I32(!n)),
         // Trig / transcendental — float variants
         (ScalarUnaryOp::Sin, IrValue::F64(x)) => Ok(IrValue::F64(x.sin())),
         (ScalarUnaryOp::Sin, IrValue::F32(x)) => Ok(IrValue::F32(x.sin())),
@@ -5961,8 +6591,6 @@ fn eval_unary(op: ScalarUnaryOp, v: &IrValue) -> Result<IrValue, InterpError> {
         } else {
             0.0
         })),
-        (ScalarUnaryOp::Sign, IrValue::I64(n)) => Ok(IrValue::I64(n.signum())),
-        (ScalarUnaryOp::Sign, IrValue::I32(n)) => Ok(IrValue::I32(n.signum())),
         _ => Err(InterpError::TypeError {
             detail: format!("invalid unary {:?} on {:?}", op, v),
         }),
@@ -5970,99 +6598,106 @@ fn eval_unary(op: ScalarUnaryOp, v: &IrValue) -> Result<IrValue, InterpError> {
 }
 
 fn eval_cast(v: &IrValue, to_ty: &IrType) -> Result<IrValue, InterpError> {
-    match to_ty {
-        IrType::Scalar(DType::F32) => match v {
-            IrValue::F32(x) => Ok(IrValue::F32(*x)),
-            IrValue::F64(x) => Ok(IrValue::F32(*x as f32)),
-            IrValue::I32(n) => Ok(IrValue::F32(*n as f32)),
-            IrValue::I64(n) => Ok(IrValue::F32(*n as f32)),
-            IrValue::Bool(b) => Ok(IrValue::F32(*b as u8 as f32)),
-            _ => Err(InterpError::TypeError {
-                detail: "cannot cast to f32".into(),
-            }),
-        },
-        IrType::Scalar(DType::F64) => match v {
-            IrValue::F64(x) => Ok(IrValue::F64(*x)),
-            IrValue::F32(x) => Ok(IrValue::F64(*x as f64)),
-            IrValue::I32(n) => Ok(IrValue::F64(*n as f64)),
-            IrValue::I64(n) => Ok(IrValue::F64(*n as f64)),
-            IrValue::Bool(b) => Ok(IrValue::F64(*b as u8 as f64)),
-            _ => Err(InterpError::TypeError {
-                detail: "cannot cast to f64".into(),
-            }),
-        },
-        IrType::Scalar(DType::I32) => match v {
-            IrValue::I32(n) => Ok(IrValue::I32(*n)),
-            IrValue::I64(n) => Ok(IrValue::I32(*n as i32)),
-            IrValue::F32(x) => Ok(IrValue::I32(*x as i32)),
-            IrValue::F64(x) => Ok(IrValue::I32(*x as i32)),
-            _ => Err(InterpError::TypeError {
-                detail: "cannot cast to i32".into(),
-            }),
-        },
-        IrType::Scalar(DType::I64) => match v {
-            IrValue::I64(n) => Ok(IrValue::I64(*n)),
-            IrValue::I32(n) => Ok(IrValue::I64(*n as i64)),
-            IrValue::F32(x) => Ok(IrValue::I64(*x as i64)),
-            IrValue::F64(x) => Ok(IrValue::I64(*x as i64)),
-            _ => Err(InterpError::TypeError {
-                detail: "cannot cast to i64".into(),
-            }),
-        },
-        // Extended integer types: all stored as I64 in the interpreter.
-        IrType::Scalar(DType::U8) => match v {
-            IrValue::I64(n) => Ok(IrValue::I64((*n as u8) as i64)),
-            IrValue::I32(n) => Ok(IrValue::I64((*n as u8) as i64)),
-            IrValue::F32(x) => Ok(IrValue::I64((*x as u8) as i64)),
-            IrValue::F64(x) => Ok(IrValue::I64((*x as u8) as i64)),
-            _ => Err(InterpError::TypeError {
-                detail: "cannot cast to u8".into(),
-            }),
-        },
-        IrType::Scalar(DType::I8) => match v {
-            IrValue::I64(n) => Ok(IrValue::I64((*n as i8) as i64)),
-            IrValue::I32(n) => Ok(IrValue::I64((*n as i8) as i64)),
-            IrValue::F32(x) => Ok(IrValue::I64((*x as i8) as i64)),
-            IrValue::F64(x) => Ok(IrValue::I64((*x as i8) as i64)),
-            _ => Err(InterpError::TypeError {
-                detail: "cannot cast to i8".into(),
-            }),
-        },
-        IrType::Scalar(DType::U32) => match v {
-            IrValue::I64(n) => Ok(IrValue::I64((*n as u32) as i64)),
-            IrValue::I32(n) => Ok(IrValue::I64((*n as u32) as i64)),
-            IrValue::F32(x) => Ok(IrValue::I64((*x as u32) as i64)),
-            IrValue::F64(x) => Ok(IrValue::I64((*x as u32) as i64)),
-            _ => Err(InterpError::TypeError {
-                detail: "cannot cast to u32".into(),
-            }),
-        },
-        IrType::Scalar(DType::U64) => match v {
-            IrValue::I64(n) => Ok(IrValue::I64(*n)),
-            IrValue::I32(n) => Ok(IrValue::I64(*n as i64)),
-            IrValue::F32(x) => Ok(IrValue::I64(*x as i64)),
-            IrValue::F64(x) => Ok(IrValue::I64(*x as i64)),
-            _ => Err(InterpError::TypeError {
-                detail: "cannot cast to u64".into(),
-            }),
-        },
-        IrType::Scalar(DType::USize) => match v {
-            IrValue::I64(n) => Ok(IrValue::I64(*n)),
-            IrValue::I32(n) => Ok(IrValue::I64(*n as i64)),
-            IrValue::F32(x) => Ok(IrValue::I64(*x as i64)),
-            IrValue::F64(x) => Ok(IrValue::I64(*x as i64)),
-            _ => Err(InterpError::TypeError {
-                detail: "cannot cast to usize".into(),
-            }),
-        },
-        _ => Err(InterpError::Unsupported {
+    let IrType::Scalar(to) = to_ty else {
+        return Err(InterpError::Unsupported {
             detail: format!("cast to {}", to_ty),
-        }),
+        });
+    };
+    let refused = || {
+        Err(InterpError::TypeError {
+            detail: format!("cannot cast to {to}"),
+        })
+    };
+    let whole = match v {
+        IrValue::Bool(b) => Some(i128::from(*b)),
+        _ => v.int(),
+    };
+    Ok(match (to, v) {
+        (DType::F32, IrValue::F32(x)) => IrValue::F32(*x),
+        (DType::F32, IrValue::F64(x)) => IrValue::F32(*x as f32),
+        (DType::F64, IrValue::F64(x)) => IrValue::F64(*x),
+        (DType::F64, IrValue::F32(x)) => IrValue::F64(*x as f64),
+        (DType::Bool, IrValue::F32(x)) => IrValue::Bool(*x != 0.0),
+        (DType::Bool, IrValue::F64(x)) => IrValue::Bool(*x != 0.0),
+        (_, IrValue::F32(_) | IrValue::F64(_)) => {
+            let x = f64_arg(v);
+            let (least, greatest) = ints::range(*to).expect("an integer type");
+            // Saturating, NaN to 0: `llvm.fptosi.sat`.
+            IrValue::of_int(*to, (x as i128).clamp(least, greatest))
+        }
+        _ => match (to, whole) {
+            (_, None) => return refused(),
+            (DType::F32, Some(n)) => IrValue::F32(n as f32),
+            (DType::F64, Some(n)) => IrValue::F64(n as f64),
+            (DType::Bool, Some(n)) => IrValue::Bool(n != 0),
+            (_, Some(n)) => IrValue::of_int(*to, ints::wrap(*to, n)),
+        },
+    })
+}
+
+impl From<ints::IntFault> for InterpError {
+    fn from(fault: ints::IntFault) -> Self {
+        match fault {
+            ints::IntFault::Overflow(detail) => InterpError::IntegerOverflow { detail },
+            ints::IntFault::DivisionByZero => InterpError::DivisionByZero,
+        }
     }
 }
 
-fn eval_binop(op: BinOp, lv: &IrValue, rv: &IrValue) -> Result<IrValue, InterpError> {
+/// The type an operation on whole numbers is done at: `ty` where it is known,
+/// otherwise the type the value itself is held as.
+fn int_type(ty: Option<DType>, v: &IrValue) -> DType {
+    match (ty, v) {
+        (Some(d), _) if d.is_integer() => d,
+        (_, IrValue::I32(_)) => DType::I32,
+        (_, IrValue::U64(_)) => DType::U64,
+        _ => DType::I64,
+    }
+}
+
+fn scalar_type(ty: &IrType) -> Option<DType> {
+    match ty {
+        IrType::Scalar(d) => Some(*d),
+        _ => None,
+    }
+}
+
+/// `lv op rv`, where `ty` is the type of the result.
+/// The number `v` among `grad` values.
+fn constant_grad(v: &IrValue) -> IrValue {
+    let value = match v {
+        IrValue::F32(x) => f64::from(*x),
+        IrValue::F64(x) => *x,
+        _ => f64::NAN,
+    };
+    IrValue::Grad {
+        value,
+        tangent: 0.0,
+    }
+}
+
+fn eval_binop(
+    op: BinOp,
+    lv: &IrValue,
+    rv: &IrValue,
+    ty: Option<DType>,
+) -> Result<IrValue, InterpError> {
     use IrValue::*;
+    if let (Some(a), Some(b)) = (lv.int(), rv.int()) {
+        return Ok(match op {
+            BinOp::CmpEq => Bool(a == b),
+            BinOp::CmpNe => Bool(a != b),
+            BinOp::CmpLt => Bool(a < b),
+            BinOp::CmpLe => Bool(a <= b),
+            BinOp::CmpGt => Bool(a > b),
+            BinOp::CmpGe => Bool(a >= b),
+            _ => {
+                let at = int_type(ty, lv);
+                let value = ints::binary(op, at, a, b).expect("an arithmetic operator")?;
+                IrValue::of_int(at, value)
+            }
+        });
+    }
     match (op, lv, rv) {
         // F32 arithmetic
         (BinOp::Add, F32(a), F32(b)) => Ok(F32(a + b)),
@@ -6092,127 +6727,16 @@ fn eval_binop(op: BinOp, lv: &IrValue, rv: &IrValue) -> Result<IrValue, InterpEr
         (BinOp::CmpLe, F64(a), F64(b)) => Ok(Bool(a <= b)),
         (BinOp::CmpGt, F64(a), F64(b)) => Ok(Bool(a > b)),
         (BinOp::CmpGe, F64(a), F64(b)) => Ok(Bool(a >= b)),
-        // I32 arithmetic
-        (BinOp::Add, I32(a), I32(b)) => a
-            .checked_add(*b)
-            .ok_or_else(|| InterpError::IntegerOverflow {
-                detail: format!("addition ({} + {})", a, b),
-            })
-            .map(I32),
-        (BinOp::Sub, I32(a), I32(b)) => a
-            .checked_sub(*b)
-            .ok_or_else(|| InterpError::IntegerOverflow {
-                detail: format!("subtraction ({} - {})", a, b),
-            })
-            .map(I32),
-        (BinOp::Mul, I32(a), I32(b)) => a
-            .checked_mul(*b)
-            .ok_or_else(|| InterpError::IntegerOverflow {
-                detail: format!("multiplication ({} * {})", a, b),
-            })
-            .map(I32),
-        (BinOp::Div, I32(a), I32(b)) => {
-            if *b == 0 {
-                return Err(InterpError::DivisionByZero);
-            }
-            a.checked_div(*b)
-                .ok_or_else(|| InterpError::IntegerOverflow {
-                    detail: format!("division ({} / {})", a, b),
-                })
-                .map(I32)
-        }
-        (BinOp::FloorDiv, I32(a), I32(b)) => {
-            if *b == 0 {
-                return Err(InterpError::DivisionByZero);
-            }
-            // Exact: through f64 it lost precision past 2^53.
-            let q = a
-                .checked_div(*b)
-                .ok_or_else(|| InterpError::IntegerOverflow {
-                    detail: format!("division ({} / {})", a, b),
-                })?;
-            let r = a.wrapping_rem(*b);
-            Ok(I32(if r != 0 && ((r < 0) != (*b < 0)) {
-                q - 1
-            } else {
-                q
-            }))
-        }
-        (BinOp::Mod, I32(a), I32(b)) => {
-            if *b == 0 {
-                return Err(InterpError::DivisionByZero);
-            }
-            Ok(I32(a.wrapping_rem(*b)))
-        }
-        // I32 comparisons
-        (BinOp::CmpEq, I32(a), I32(b)) => Ok(Bool(a == b)),
-        (BinOp::CmpNe, I32(a), I32(b)) => Ok(Bool(a != b)),
-        (BinOp::CmpLt, I32(a), I32(b)) => Ok(Bool(a < b)),
-        (BinOp::CmpLe, I32(a), I32(b)) => Ok(Bool(a <= b)),
-        (BinOp::CmpGt, I32(a), I32(b)) => Ok(Bool(a > b)),
-        (BinOp::CmpGe, I32(a), I32(b)) => Ok(Bool(a >= b)),
-        // I64 arithmetic
-        (BinOp::Add, I64(a), I64(b)) => a
-            .checked_add(*b)
-            .ok_or_else(|| InterpError::IntegerOverflow {
-                detail: format!("addition ({} + {})", a, b),
-            })
-            .map(I64),
-        (BinOp::Sub, I64(a), I64(b)) => a
-            .checked_sub(*b)
-            .ok_or_else(|| InterpError::IntegerOverflow {
-                detail: format!("subtraction ({} - {})", a, b),
-            })
-            .map(I64),
-        (BinOp::Mul, I64(a), I64(b)) => a
-            .checked_mul(*b)
-            .ok_or_else(|| InterpError::IntegerOverflow {
-                detail: format!("multiplication ({} * {})", a, b),
-            })
-            .map(I64),
-        (BinOp::Div, I64(a), I64(b)) => {
-            if *b == 0 {
-                return Err(InterpError::DivisionByZero);
-            }
-            a.checked_div(*b)
-                .ok_or_else(|| InterpError::IntegerOverflow {
-                    detail: format!("division ({} / {})", a, b),
-                })
-                .map(I64)
-        }
-        (BinOp::FloorDiv, I64(a), I64(b)) => {
-            if *b == 0 {
-                return Err(InterpError::DivisionByZero);
-            }
-            // Exact: through f64 it lost precision past 2^53.
-            let q = a
-                .checked_div(*b)
-                .ok_or_else(|| InterpError::IntegerOverflow {
-                    detail: format!("division ({} / {})", a, b),
-                })?;
-            let r = a.wrapping_rem(*b);
-            Ok(I64(if r != 0 && ((r < 0) != (*b < 0)) {
-                q - 1
-            } else {
-                q
-            }))
-        }
-        (BinOp::Mod, I64(a), I64(b)) => {
-            if *b == 0 {
-                return Err(InterpError::DivisionByZero);
-            }
-            Ok(I64(a.wrapping_rem(*b)))
-        }
-        // I64 comparisons
-        (BinOp::CmpEq, I64(a), I64(b)) => Ok(Bool(a == b)),
-        (BinOp::CmpNe, I64(a), I64(b)) => Ok(Bool(a != b)),
-        (BinOp::CmpLt, I64(a), I64(b)) => Ok(Bool(a < b)),
-        (BinOp::CmpLe, I64(a), I64(b)) => Ok(Bool(a <= b)),
-        (BinOp::CmpGt, I64(a), I64(b)) => Ok(Bool(a > b)),
-        (BinOp::CmpGe, I64(a), I64(b)) => Ok(Bool(a >= b)),
-        // Bool
+        // Bool: `false < true`, as natively and in `list_sort`. The order
+        // was missing here, so `f < t` stopped the interpreter while the
+        // native code compared signed `i1`s and answered backwards
+        // (known-issues #157).
         (BinOp::CmpEq, Bool(a), Bool(b)) => Ok(Bool(a == b)),
         (BinOp::CmpNe, Bool(a), Bool(b)) => Ok(Bool(a != b)),
+        (BinOp::CmpLt, Bool(a), Bool(b)) => Ok(Bool(a < b)),
+        (BinOp::CmpLe, Bool(a), Bool(b)) => Ok(Bool(a <= b)),
+        (BinOp::CmpGt, Bool(a), Bool(b)) => Ok(Bool(a > b)),
+        (BinOp::CmpGe, Bool(a), Bool(b)) => Ok(Bool(a >= b)),
         // String comparisons
         (BinOp::CmpEq, Str(a), Str(b)) => Ok(Bool(a == b)),
         (BinOp::CmpNe, Str(a), Str(b)) => Ok(Bool(a != b)),
@@ -6277,29 +6801,46 @@ fn eval_binop(op: BinOp, lv: &IrValue, rv: &IrValue) -> Result<IrValue, InterpEr
             value: av / bv,
             tangent: (at * bv - av * bt) / (bv * bv),
         }),
-        // Grad vs scalar: promote scalar to Grad with zero tangent
+        // With a number, whose tangent is zero.
+        (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, Grad { .. }, F64(_) | F32(_)) => {
+            eval_binop(op, lv, &constant_grad(rv), ty)
+        }
+        (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, F64(_) | F32(_), Grad { .. }) => {
+            eval_binop(op, &constant_grad(lv), rv, ty)
+        }
+        // Element by element; dividing by zero gives 0, as natively.
         (
-            BinOp::Add,
-            Grad {
-                value: av,
-                tangent: at,
-            },
-            F64(b),
-        ) => Ok(Grad {
-            value: av + b,
-            tangent: *at,
-        }),
-        (
-            BinOp::Mul,
-            Grad {
-                value: av,
-                tangent: at,
-            },
-            F64(b),
-        ) => Ok(Grad {
-            value: av * b,
-            tangent: at * b,
-        }),
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div,
+            Tensor(da, shape),
+            Tensor(db, other),
+        ) => {
+            let a = da.lock().unwrap().clone();
+            let b = db.lock().unwrap().clone();
+            if a.len() != b.len() {
+                return Err(InterpError::TypeError {
+                    detail: format!(
+                        "tensor sizes differ: {} and {} elements",
+                        shape.iter().product::<usize>(),
+                        other.iter().product::<usize>()
+                    ),
+                });
+            }
+            let one = |(x, y): (&f32, &f32)| match op {
+                BinOp::Add => x + y,
+                BinOp::Sub => x - y,
+                BinOp::Mul => x * y,
+                _ => x / y,
+            };
+            Ok(IrValue::tensor(
+                a.iter().zip(&b).map(one).collect(),
+                shape.clone(),
+            ))
+        }
+        // Variants that hold nothing, in the order they are declared.
+        (BinOp::CmpLt, Enum(a, _), Enum(b, _)) => Ok(Bool(a < b)),
+        (BinOp::CmpLe, Enum(a, _), Enum(b, _)) => Ok(Bool(a <= b)),
+        (BinOp::CmpGt, Enum(a, _), Enum(b, _)) => Ok(Bool(a > b)),
+        (BinOp::CmpGe, Enum(a, _), Enum(b, _)) => Ok(Bool(a >= b)),
         // Math builtins: pow, min, max — F64
         (BinOp::Pow, F64(a), F64(b)) => Ok(F64(a.powf(*b))),
         (BinOp::Min, F64(a), F64(b)) => Ok(F64(a.min(*b))),
@@ -6308,36 +6849,10 @@ fn eval_binop(op: BinOp, lv: &IrValue, rv: &IrValue) -> Result<IrValue, InterpEr
         (BinOp::Pow, F32(a), F32(b)) => Ok(F32(a.powf(*b))),
         (BinOp::Min, F32(a), F32(b)) => Ok(F32(a.min(*b))),
         (BinOp::Max, F32(a), F32(b)) => Ok(F32(a.max(*b))),
-        // Math builtins: pow, min, max — I64
-        (BinOp::Pow, I64(a), I64(b)) => Ok(I64((*a as f64).powf(*b as f64) as i64)),
-        (BinOp::Min, I64(a), I64(b)) => Ok(I64(*a.min(b))),
-        (BinOp::Max, I64(a), I64(b)) => Ok(I64(*a.max(b))),
-        // Math builtins: pow, min, max — I32
-        (BinOp::Pow, I32(a), I32(b)) => Ok(I32((*a as f64).powf(*b as f64) as i32)),
-        (BinOp::Min, I32(a), I32(b)) => Ok(I32(*a.min(b))),
-        (BinOp::Max, I32(a), I32(b)) => Ok(I32(*a.max(b))),
         // Bitwise/logical AND on booleans
         (BinOp::BitAnd, IrValue::Bool(a), IrValue::Bool(b)) => Ok(IrValue::Bool(a & b)),
         (BinOp::BitOr, IrValue::Bool(a), IrValue::Bool(b)) => Ok(IrValue::Bool(a | b)),
         (BinOp::BitXor, IrValue::Bool(a), IrValue::Bool(b)) => Ok(IrValue::Bool(a ^ b)),
-        // Bitwise ops — I64
-        (BinOp::BitAnd, I64(a), I64(b)) => Ok(I64(a & b)),
-        (BinOp::BitOr, I64(a), I64(b)) => Ok(I64(a | b)),
-        (BinOp::BitXor, I64(a), I64(b)) => Ok(I64(a ^ b)),
-        (BinOp::Shl, I64(a), I64(b)) => Ok(I64(a.wrapping_shl(*b as u32))),
-        (BinOp::Shr, I64(a), I64(b)) => Ok(I64(a.wrapping_shr(*b as u32))),
-        (BinOp::WrapAdd, I64(a), I64(b)) => Ok(I64(a.wrapping_add(*b))),
-        (BinOp::WrapSub, I64(a), I64(b)) => Ok(I64(a.wrapping_sub(*b))),
-        (BinOp::WrapMul, I64(a), I64(b)) => Ok(I64(a.wrapping_mul(*b))),
-        // Bitwise ops — I32
-        (BinOp::BitAnd, I32(a), I32(b)) => Ok(I32(a & b)),
-        (BinOp::BitOr, I32(a), I32(b)) => Ok(I32(a | b)),
-        (BinOp::BitXor, I32(a), I32(b)) => Ok(I32(a ^ b)),
-        (BinOp::Shl, I32(a), I32(b)) => Ok(I32(a.wrapping_shl(*b as u32))),
-        (BinOp::Shr, I32(a), I32(b)) => Ok(I32(a.wrapping_shr(*b as u32))),
-        (BinOp::WrapAdd, I32(a), I32(b)) => Ok(I32(a.wrapping_add(*b))),
-        (BinOp::WrapSub, I32(a), I32(b)) => Ok(I32(a.wrapping_sub(*b))),
-        (BinOp::WrapMul, I32(a), I32(b)) => Ok(I32(a.wrapping_mul(*b))),
         // Equality on aggregates.
         //
         // `IrValue` already implements `PartialEq` structurally for every one of
@@ -6353,15 +6868,27 @@ fn eval_binop(op: BinOp, lv: &IrValue, rv: &IrValue) -> Result<IrValue, InterpEr
         // interpreter on its own would have traded one wrong answer for two
         // backends that disagree — harder to find, not easier.
         //
-        // Tuples are still excluded: they have no named LLVM type to index, so
-        // native has no structural comparison for them and rejects `==` at
-        // compile time. Adding the arm here would reintroduce the divergence.
-        (BinOp::CmpEq, Enum(..), Enum(..)) | (BinOp::CmpEq, Struct(_), Struct(_)) => {
+        // Tuples and fixed arrays never get here: `DeriveOpsPass` compares
+        // them part by part, for both backends (#201).
+        (BinOp::CmpEq, Enum(..), Enum(..))
+        | (BinOp::CmpEq, Struct(_), Struct(_))
+        | (BinOp::CmpEq, List(_), List(_))
+        | (BinOp::CmpEq, Map(_), Map(_)) => Ok(Bool(lv == rv)),
+        (BinOp::CmpNe, Enum(..), Enum(..))
+        | (BinOp::CmpNe, Struct(_), Struct(_))
+        | (BinOp::CmpNe, List(_), List(_))
+        | (BinOp::CmpNe, Map(_), Map(_)) => Ok(Bool(lv != rv)),
+        // Options and results compare by value, as native code does with
+        // `iris_option_eq` and `iris_result_eq` (#201).
+        (BinOp::CmpEq, OptionVal(_), OptionVal(_)) | (BinOp::CmpEq, ResultVal(_), ResultVal(_)) => {
             Ok(Bool(lv == rv))
         }
-        (BinOp::CmpNe, Enum(..), Enum(..)) | (BinOp::CmpNe, Struct(_), Struct(_)) => {
+        (BinOp::CmpNe, OptionVal(_), OptionVal(_)) | (BinOp::CmpNe, ResultVal(_), ResultVal(_)) => {
             Ok(Bool(lv != rv))
         }
+
+        (BinOp::Add | BinOp::Sub, Sparse(a), Sparse(b)) => a.merged(op, b).map(Sparse),
+        (BinOp::Mul, Sparse(a), by) | (BinOp::Mul, by, Sparse(a)) => a.scaled(by).map(Sparse),
 
         _ => Err(InterpError::TypeError {
             detail: format!("unsupported binop {:?} on {:?} and {:?}", op, lv, rv),
@@ -6375,7 +6902,8 @@ fn eval_binop(op: BinOp, lv: &IrValue, rv: &IrValue) -> Result<IrValue, InterpEr
 
 /// Thread-local store for TCP streams/listeners used by the interpreter.
 mod tcp_store {
-    use std::collections::HashMap;
+    use super::http::{Inbox, Response};
+    use std::collections::{BTreeMap, HashMap};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
@@ -6383,6 +6911,33 @@ mod tcp_store {
     static STREAMS: OnceLock<Mutex<HashMap<i64, Arc<TcpStream>>>> = OnceLock::new();
     static LISTENERS: OnceLock<Mutex<HashMap<i64, Arc<TcpListener>>>> = OnceLock::new();
     static NEXT_ID: AtomicI64 = AtomicI64::new(1);
+    /// Responses that async tasks are reading: what has come, or the whole.
+    static INBOXES: Mutex<BTreeMap<i64, Result<Response, Inbox>>> = Mutex::new(BTreeMap::new());
+
+    /// Reads once from a connection that has something to read (`late`: that
+    /// had nothing in time). True when the response is over.
+    pub fn receive_response(id: i64, is_head: bool, late: bool) -> bool {
+        let stream = streams().lock().unwrap().get(&id).cloned();
+        let mut inbox = match INBOXES.lock().unwrap().remove(&id) {
+            Some(Err(inbox)) => inbox,
+            _ => Inbox::default(),
+        };
+        let over = match stream {
+            Some(stream) if !late => inbox.receive(&mut &*stream, is_head),
+            _ => inbox.late(is_head),
+        };
+        let done = over.is_some();
+        INBOXES.lock().unwrap().insert(id, over.ok_or(inbox));
+        done
+    }
+
+    /// The status and the body of a response that is over.
+    pub fn take_response(id: i64) -> (i64, String) {
+        match INBOXES.lock().unwrap().remove(&id) {
+            Some(Ok(response)) => response.into_parts(),
+            _ => (0, String::new()),
+        }
+    }
 
     fn next_handle() -> i64 {
         NEXT_ID.fetch_add(1, Ordering::Relaxed)
@@ -6461,7 +7016,7 @@ mod tcp_store {
             let _ = (&*stream).write_all(data.as_bytes());
         }
     }
-    pub fn write_stream_all(id: i64, data: &str) -> Result<usize, ()> {
+    pub fn write_stream_all(id: i64, data: &[u8]) -> Result<usize, ()> {
         use std::io::Write;
         let stream = {
             let map = streams().lock().unwrap();
@@ -6470,10 +7025,10 @@ mod tcp_store {
         let Some(stream) = stream else {
             return Err(());
         };
-        (&*stream).write_all(data.as_bytes()).map_err(|_| ())?;
+        (&*stream).write_all(data).map_err(|_| ())?;
         Ok(data.len())
     }
-    pub fn read_stream_max(id: i64, max_bytes: usize) -> Result<String, ()> {
+    pub fn read_stream_max(id: i64, max_bytes: usize) -> Result<Vec<u8>, ()> {
         use std::io::Read;
         if max_bytes == 0 || max_bytes > 16 * 1024 * 1024 {
             return Err(());
@@ -6487,7 +7042,8 @@ mod tcp_store {
         };
         let mut bytes = vec![0; max_bytes];
         let count = (&*stream).read(&mut bytes).map_err(|_| ())?;
-        Ok(String::from_utf8_lossy(&bytes[..count]).to_string())
+        bytes.truncate(count);
+        Ok(bytes)
     }
     pub fn set_timeout(id: i64, read_ms: u64, write_ms: u64) -> Result<(), ()> {
         let stream = {
@@ -6497,12 +7053,36 @@ mod tcp_store {
         let Some(stream) = stream else {
             return Err(());
         };
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_millis(read_ms)))
-            .map_err(|_| ())?;
-        stream
-            .set_write_timeout(Some(std::time::Duration::from_millis(write_ms)))
-            .map_err(|_| ())
+        // 0 waits without a limit.
+        let limit = |ms| (ms > 0).then(|| std::time::Duration::from_millis(ms));
+        stream.set_read_timeout(limit(read_ms)).map_err(|_| ())?;
+        stream.set_write_timeout(limit(write_ms)).map_err(|_| ())
+    }
+    /// The read (or write) timeout in milliseconds, 0 for none.
+    pub fn timeout_ms(id: i64, writing: bool) -> i64 {
+        let stream = streams().lock().unwrap().get(&id).cloned();
+        let limit = stream.and_then(|s| {
+            if writing {
+                s.write_timeout().ok()?
+            } else {
+                s.read_timeout().ok()?
+            }
+        });
+        limit.map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+    }
+    pub fn end(id: i64, refused: bool) {
+        let stream = streams().lock().unwrap().get(&id).cloned();
+        if let Some(stream) = stream {
+            super::http::finish(&stream, refused);
+        }
+        close(id);
+    }
+    pub fn read_request(id: i64, max_body: usize) -> (i64, Vec<u8>) {
+        let stream = streams().lock().unwrap().get(&id).cloned();
+        match stream {
+            Some(stream) => super::http::read_request(&mut &*stream, max_body),
+            None => (0, Vec::new()),
+        }
     }
     pub fn shutdown(id: i64) -> Result<(), ()> {
         let stream = {
@@ -6513,6 +7093,46 @@ mod tcp_store {
             return Err(());
         };
         stream.shutdown(std::net::Shutdown::Both).map_err(|_| ())
+    }
+    pub fn connect_start(host: &str, port: u16) -> Result<i64, ()> {
+        let stream = TcpStream::connect((host, port)).map_err(|_| ())?;
+        let _ = stream.set_nonblocking(true);
+        Ok(store_stream(stream))
+    }
+    pub fn connect_finish(id: i64) -> Result<(), ()> {
+        let stream = {
+            let map = streams().lock().unwrap();
+            map.get(&id).cloned()
+        };
+        let Some(stream) = stream else {
+            return Err(());
+        };
+        let _ = stream.set_nonblocking(false);
+        stream.peer_addr().map(|_| ()).map_err(|_| ())
+    }
+    pub fn write_nonblocking(id: i64, data: &str, offset: usize) -> i64 {
+        use std::io::Write;
+        let bytes = data.as_bytes();
+        if offset >= bytes.len() {
+            return 0;
+        }
+        let stream = {
+            let map = streams().lock().unwrap();
+            map.get(&id).cloned()
+        };
+        let Some(stream) = stream else {
+            return -1;
+        };
+        let _ = stream.set_nonblocking(true);
+        let res = (&*stream).write(&bytes[offset..]);
+        let _ = stream.set_nonblocking(false);
+        match res {
+            Ok(n) if n > 0 => n as i64,
+            Ok(_) => -1,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => 0,
+            Err(_) => -1,
+        }
     }
     pub fn accept_listener(id: i64) -> Result<i64, ()> {
         let listener = {
@@ -6529,8 +7149,592 @@ mod tcp_store {
         }
     }
     pub fn close(id: i64) {
+        INBOXES.lock().unwrap().remove(&id);
         streams().lock().unwrap().remove(&id);
         listeners().lock().unwrap().remove(&id);
+    }
+}
+
+/// Thread-safe in-process rustls store for interpreter TLS/mTLS sockets.
+mod tls_store {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+    use rustls::server::WebPkiClientVerifier;
+    use rustls::{
+        ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
+    };
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    fn ensure_crypto() {
+        static INIT: OnceLock<()> = OnceLock::new();
+        INIT.get_or_init(|| {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        });
+    }
+
+    struct ListenerEntry {
+        listener: TcpListener,
+        config: Arc<ServerConfig>,
+    }
+
+    enum TlsConn {
+        Server(StreamOwned<ServerConnection, TcpStream>),
+        Client(StreamOwned<ClientConnection, TcpStream>),
+    }
+
+    impl TlsConn {
+        fn peer_sha256(&self) -> Option<String> {
+            let certs = match self {
+                Self::Server(s) => s.conn.peer_certificates(),
+                Self::Client(s) => s.conn.peer_certificates(),
+            }?;
+            let leaf = certs.first()?;
+            let digest = Sha256::digest(leaf.as_ref());
+            Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+        }
+    }
+
+    impl Read for TlsConn {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self {
+                Self::Server(s) => s.read(buf),
+                Self::Client(s) => s.read(buf),
+            }
+        }
+    }
+
+    impl Write for TlsConn {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match self {
+                Self::Server(s) => s.write(buf),
+                Self::Client(s) => s.write(buf),
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            match self {
+                Self::Server(s) => s.flush(),
+                Self::Client(s) => s.flush(),
+            }
+        }
+    }
+
+    static NEXT_ID: AtomicI64 = AtomicI64::new(1);
+    static LISTENERS: OnceLock<Mutex<HashMap<i64, Arc<ListenerEntry>>>> = OnceLock::new();
+    static STREAMS: OnceLock<Mutex<HashMap<i64, Arc<Mutex<TlsConn>>>>> = OnceLock::new();
+
+    fn listeners() -> &'static Mutex<HashMap<i64, Arc<ListenerEntry>>> {
+        LISTENERS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+    fn streams() -> &'static Mutex<HashMap<i64, Arc<Mutex<TlsConn>>>> {
+        STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn parse_certs(pem: &str) -> Result<Vec<CertificateDer<'static>>, ()> {
+        CertificateDer::pem_slice_iter(pem.as_bytes())
+            .map(|r| r.map_err(|_| ()))
+            .collect()
+    }
+    fn parse_key(pem: &str) -> Result<PrivateKeyDer<'static>, ()> {
+        PrivateKeyDer::from_pem_slice(pem.as_bytes()).map_err(|_| ())
+    }
+
+    pub fn listen(
+        bind_ip: &str,
+        port: i64,
+        cert_pem: &str,
+        key_pem: &str,
+        client_ca_pem: &str,
+    ) -> i64 {
+        ensure_crypto();
+        if !(0..=65535).contains(&port) {
+            return -1;
+        }
+        let ip = if bind_ip.is_empty() {
+            "127.0.0.1"
+        } else {
+            bind_ip
+        };
+        let (Ok(certs), Ok(key)) = (parse_certs(cert_pem), parse_key(key_pem)) else {
+            return -1;
+        };
+        let cfg = if client_ca_pem.trim().is_empty() {
+            let Ok(c) = ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+            else {
+                return -1;
+            };
+            c
+        } else {
+            let Ok(ca_certs) = parse_certs(client_ca_pem) else {
+                return -1;
+            };
+            let mut roots = RootCertStore::empty();
+            for cert in ca_certs {
+                if roots.add(cert).is_err() {
+                    return -1;
+                }
+            }
+            let Ok(verifier) = WebPkiClientVerifier::builder(Arc::new(roots)).build() else {
+                return -1;
+            };
+            let Ok(c) = ServerConfig::builder()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(certs, key)
+            else {
+                return -1;
+            };
+            c
+        };
+        let Ok(listener) = TcpListener::bind(format!("{ip}:{port}")) else {
+            return -1;
+        };
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        listeners().lock().unwrap().insert(
+            id,
+            Arc::new(ListenerEntry {
+                listener,
+                config: Arc::new(cfg),
+            }),
+        );
+        id
+    }
+
+    pub fn listener_port(id: i64) -> i64 {
+        listeners()
+            .lock()
+            .unwrap()
+            .get(&id)
+            .and_then(|e| e.listener.local_addr().ok())
+            .map(|a| i64::from(a.port()))
+            .unwrap_or(-1)
+    }
+
+    /// Finishes the handshake; a peer that says nothing for 30 seconds does
+    /// not hold the caller up.
+    fn handshake<D>(conn: &mut rustls::ConnectionCommon<D>, tcp: &mut TcpStream) -> bool {
+        let limit = Some(std::time::Duration::from_secs(30));
+        if tcp.set_read_timeout(limit).is_err() || tcp.set_write_timeout(limit).is_err() {
+            return false;
+        }
+        while conn.is_handshaking() {
+            if conn.complete_io(tcp).is_err() {
+                return false;
+            }
+        }
+        tcp.set_read_timeout(None).is_ok() && tcp.set_write_timeout(None).is_ok()
+    }
+
+    pub fn accept(id: i64) -> i64 {
+        ensure_crypto();
+        let Some(entry) = listeners().lock().unwrap().get(&id).cloned() else {
+            return -1;
+        };
+        let Ok((mut tcp, _)) = entry.listener.accept() else {
+            return -1;
+        };
+        let Ok(mut conn) = ServerConnection::new(Arc::clone(&entry.config)) else {
+            return -1;
+        };
+        if !handshake(&mut conn, &mut tcp) {
+            return -1;
+        }
+        let sid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        streams().lock().unwrap().insert(
+            sid,
+            Arc::new(Mutex::new(TlsConn::Server(StreamOwned::new(conn, tcp)))),
+        );
+        sid
+    }
+
+    pub fn connect(
+        host: &str,
+        port: i64,
+        ca_pem: &str,
+        client_cert_pem: &str,
+        client_key_pem: &str,
+    ) -> i64 {
+        ensure_crypto();
+        if !(1..=65535).contains(&port) {
+            return -1;
+        }
+        let Ok(ca_certs) = parse_certs(ca_pem) else {
+            return -1;
+        };
+        if ca_certs.is_empty() {
+            return -1;
+        }
+        let mut roots = RootCertStore::empty();
+        for cert in ca_certs {
+            if roots.add(cert).is_err() {
+                return -1;
+            }
+        }
+        let builder = ClientConfig::builder().with_root_certificates(roots);
+        let cfg = if !client_cert_pem.trim().is_empty() && !client_key_pem.trim().is_empty() {
+            let (Ok(certs), Ok(key)) = (parse_certs(client_cert_pem), parse_key(client_key_pem))
+            else {
+                return -1;
+            };
+            let Ok(c) = builder.with_client_auth_cert(certs, key) else {
+                return -1;
+            };
+            c
+        } else {
+            builder.with_no_client_auth()
+        };
+        let Ok(server_name) = ServerName::try_from(host.to_owned()) else {
+            return -1;
+        };
+        let Ok(mut tcp) = TcpStream::connect((host, port as u16)) else {
+            return -1;
+        };
+        let Ok(mut conn) = ClientConnection::new(Arc::new(cfg), server_name) else {
+            return -1;
+        };
+        if !handshake(&mut conn, &mut tcp) {
+            return -1;
+        }
+        let sid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        streams().lock().unwrap().insert(
+            sid,
+            Arc::new(Mutex::new(TlsConn::Client(StreamOwned::new(conn, tcp)))),
+        );
+        sid
+    }
+
+    pub fn read_request(id: i64, max_body: usize) -> (i64, Vec<u8>) {
+        let Some(stream) = streams().lock().unwrap().get(&id).cloned() else {
+            return (0, Vec::new());
+        };
+        let mut guard = stream.lock().unwrap();
+        super::http::read_request(&mut *guard, max_body)
+    }
+
+    /// Bounds each read and write of a stream; 0 waits without a limit.
+    pub fn set_timeout(id: i64, read_ms: i64, write_ms: i64) -> i64 {
+        let Some(stream) = streams().lock().unwrap().get(&id).cloned() else {
+            return -1;
+        };
+        let (Ok(read_ms), Ok(write_ms)) = (u64::try_from(read_ms), u64::try_from(write_ms)) else {
+            return -1;
+        };
+        let limit = |ms| (ms > 0).then(|| std::time::Duration::from_millis(ms));
+        let guard = stream.lock().unwrap();
+        let tcp = match &*guard {
+            TlsConn::Server(s) => &s.sock,
+            TlsConn::Client(s) => &s.sock,
+        };
+        let set = tcp.set_read_timeout(limit(read_ms)).is_ok()
+            && tcp.set_write_timeout(limit(write_ms)).is_ok();
+        if set {
+            0
+        } else {
+            -1
+        }
+    }
+
+    pub fn read(id: i64, max_bytes: usize) -> String {
+        if max_bytes == 0 || max_bytes > 16 * 1024 * 1024 {
+            return String::new();
+        }
+        let Some(stream) = streams().lock().unwrap().get(&id).cloned() else {
+            return String::new();
+        };
+        let mut buf = vec![0u8; max_bytes];
+        let mut guard = stream.lock().unwrap();
+        match guard.read(&mut buf) {
+            Ok(n) => String::from_utf8_lossy(&buf[..n]).into_owned(),
+            Err(_) => String::new(),
+        }
+    }
+
+    pub fn write(id: i64, data: &str) -> i64 {
+        let Some(stream) = streams().lock().unwrap().get(&id).cloned() else {
+            return -1;
+        };
+        let bytes = data.as_bytes();
+        let mut guard = stream.lock().unwrap();
+        if guard.write_all(bytes).is_err() || guard.flush().is_err() {
+            return -1;
+        }
+        bytes.len() as i64
+    }
+
+    pub fn peer_cert_sha256(id: i64) -> String {
+        streams()
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .and_then(|s| s.lock().unwrap().peer_sha256())
+            .unwrap_or_default()
+    }
+
+    pub fn close_stream(id: i64) -> i64 {
+        let Some(stream) = streams().lock().unwrap().remove(&id) else {
+            return -1;
+        };
+        if let TlsConn::Server(s) = &mut *stream.lock().unwrap() {
+            s.conn.send_close_notify();
+            let _ = s.conn.complete_io(&mut s.sock);
+            super::http::finish(&s.sock, false);
+        }
+        0
+    }
+
+    pub fn close_listener(id: i64) -> i64 {
+        if listeners().lock().unwrap().remove(&id).is_some() {
+            0
+        } else {
+            -1
+        }
+    }
+}
+
+/// First-class `std.evolve` coordinator handle table inside the IRIS host.
+mod evolve_store {
+    use crate::evolution::audit::{read_verified_records, EvolutionAuditLog};
+    use crate::evolution::constitution::CompiledConstitution;
+    use crate::evolution::manifest::ProgramManifest;
+    use crate::evolution::program::{
+        ProgramCoordinator, ProgramPolicy, ProgramPromotionReceipt, Scenario,
+    };
+    use crate::evolution::{compile_candidate, sha256_hex, EvolutionError, TrustedConstitution};
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    struct HostEntry {
+        coordinator: ProgramCoordinator,
+        constitution: TrustedConstitution,
+        compiled_constitution: Option<CompiledConstitution>,
+        scenarios: Vec<Scenario>,
+        audit: EvolutionAuditLog,
+        promotions: Vec<ProgramPromotionReceipt>,
+        upgrades: usize,
+    }
+
+    static NEXT_ID: AtomicI64 = AtomicI64::new(1);
+    static HOSTS: OnceLock<Mutex<HashMap<i64, Arc<Mutex<HostEntry>>>>> = OnceLock::new();
+
+    fn hosts() -> &'static Mutex<HashMap<i64, Arc<Mutex<HostEntry>>>> {
+        HOSTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub fn open(
+        manifest_json: &str,
+        baseline_source: &str,
+        constitution_text: &str,
+        scenarios_json: &str,
+        audit_path: &str,
+    ) -> i64 {
+        let manifest = match serde_json::from_str::<ProgramManifest>(manifest_json) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("[std.evolve] open failed (manifest JSON): {e}");
+                return -1;
+            }
+        };
+        let baseline = match compile_candidate(baseline_source, "evolve_baseline") {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("[std.evolve] open failed (baseline compile): {e}");
+                return -1;
+            }
+        };
+        let scenarios = match serde_json::from_str::<Vec<Scenario>>(scenarios_json) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[std.evolve] open failed (scenarios JSON): {e}");
+                return -1;
+            }
+        };
+        let audit = match EvolutionAuditLog::open(Path::new(audit_path)) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("[std.evolve] open failed (audit open): {e}");
+                return -1;
+            }
+        };
+        let policy = ProgramPolicy::default();
+        let coordinator = match ProgramCoordinator::new(policy, manifest) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[std.evolve] open failed (coordinator): {e}");
+                return -1;
+            }
+        };
+        if let Err(e) = coordinator.install_baseline(baseline) {
+            eprintln!("[std.evolve] open failed (install baseline): {e}");
+            return -1;
+        }
+        let compiled_constitution = if constitution_text.contains("def check(") {
+            let digest = sha256_hex(constitution_text.as_bytes());
+            match CompiledConstitution::from_source(constitution_text.as_bytes(), &digest, false) {
+                Ok(cc) => Some(cc),
+                Err(e) => {
+                    eprintln!("[std.evolve] open failed (constitution compile): {e}");
+                    return -1;
+                }
+            }
+        } else {
+            None
+        };
+        let entry = HostEntry {
+            coordinator,
+            constitution: TrustedConstitution::pinned(constitution_text.as_bytes().to_vec()),
+            compiled_constitution,
+            scenarios,
+            audit,
+            promotions: Vec::new(),
+            upgrades: 0,
+        };
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        hosts()
+            .lock()
+            .unwrap()
+            .insert(id, Arc::new(Mutex::new(entry)));
+        id
+    }
+
+    pub fn call(id: i64, gateway: &str, input_json: &str) -> String {
+        let Some(entry) = hosts().lock().unwrap().get(&id).cloned() else {
+            return json!({"ok": false, "error": "invalid evolve handle"}).to_string();
+        };
+        let input = if input_json.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str::<Value>(input_json)
+                .unwrap_or_else(|_| Value::String(input_json.to_owned()))
+        };
+        let guard = entry.lock().unwrap();
+        match guard.coordinator.call(gateway, &input) {
+            Ok((gen, out)) => {
+                if let Some(cc) = &guard.compiled_constitution {
+                    if !cc.allows(gateway, &input, &out, false).unwrap_or(false) {
+                        return json!({"ok": false, "generation": gen, "error": "live safety constitution violation"}).to_string();
+                    }
+                }
+                json!({"ok": true, "generation": gen, "output": out}).to_string()
+            }
+            Err(e) => json!({"ok": false, "error": e.to_string()}).to_string(),
+        }
+    }
+
+    pub fn propose(id: i64, candidate_source: &str) -> String {
+        let Some(entry) = hosts().lock().unwrap().get(&id).cloned() else {
+            return json!({"promoted": false, "gate": "handle", "detail": "invalid evolve handle"})
+                .to_string();
+        };
+        let mut guard = entry.lock().unwrap();
+        guard.upgrades += 1;
+        let mod_name = format!("evolve_cand_{}", guard.upgrades);
+        let module = match compile_candidate(candidate_source, &mod_name) {
+            Ok(m) => m,
+            Err(e) => {
+                return json!({"promoted": false, "gate": "compile", "detail": e.to_string()})
+                    .to_string();
+            }
+        };
+        let HostEntry {
+            coordinator,
+            constitution,
+            compiled_constitution,
+            scenarios,
+            audit,
+            promotions,
+            ..
+        } = &mut *guard;
+        let compiled_ref = compiled_constitution.as_ref();
+        match coordinator.evaluate_and_promote(
+            candidate_source,
+            module,
+            scenarios,
+            constitution,
+            |step, output| {
+                compiled_ref
+                    .map(|cc| {
+                        cc.allows(&step.gateway, &step.input, output, false)
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(true)
+            },
+            Some(audit),
+        ) {
+            Ok(receipt) => {
+                let gen = receipt.swap.generation;
+                promotions.push(receipt);
+                json!({"promoted": true, "generation": gen}).to_string()
+            }
+            Err(err) => {
+                let gate = match &err {
+                    EvolutionError::Gate { gate, .. } => gate.name(),
+                    EvolutionError::Compile(_) => "compile",
+                    _ => "runtime",
+                };
+                json!({"promoted": false, "gate": gate, "detail": err.to_string()}).to_string()
+            }
+        }
+    }
+
+    pub fn rollback(id: i64) -> String {
+        let Some(entry) = hosts().lock().unwrap().get(&id).cloned() else {
+            return json!({"rolled_back": false, "error": "invalid evolve handle"}).to_string();
+        };
+        let mut guard = entry.lock().unwrap();
+        let Some(receipt) = guard.promotions.pop() else {
+            return json!({"rolled_back": false, "error": "no promotion to roll back"}).to_string();
+        };
+        match guard.coordinator.rollback_carrying_state(&receipt) {
+            Ok((gen, handoff)) => {
+                json!({"rolled_back": true, "generation": gen, "carried": handoff.carried})
+                    .to_string()
+            }
+            Err(e) => {
+                guard.promotions.push(receipt);
+                json!({"rolled_back": false, "error": e.to_string()}).to_string()
+            }
+        }
+    }
+
+    pub fn generation(id: i64) -> i64 {
+        let Some(entry) = hosts().lock().unwrap().get(&id).cloned() else {
+            return -1;
+        };
+        let gen = entry
+            .lock()
+            .unwrap()
+            .coordinator
+            .lease()
+            .map(|l| l.generation() as i64)
+            .unwrap_or(-1);
+        gen
+    }
+
+    pub fn audit_verify(audit_path: &str) -> String {
+        match read_verified_records(Path::new(audit_path)) {
+            Ok(recs) => {
+                let head = recs.last().map(|r| r.hash.as_str()).unwrap_or("");
+                json!({"ok": true, "count": recs.len(), "head_hash": head}).to_string()
+            }
+            Err(e) => json!({"ok": false, "error": e.to_string()}).to_string(),
+        }
+    }
+
+    pub fn close(id: i64) -> i64 {
+        if hosts().lock().unwrap().remove(&id).is_some() {
+            0
+        } else {
+            -1
+        }
     }
 }
 
@@ -6557,13 +7761,11 @@ mod udp_store {
         SOCKETS.with(|m| m.borrow_mut().insert(id, s));
         id
     }
-    pub fn send_socket(id: i64, addr_port: &str) -> Result<(), ()> {
+    pub fn send_socket(id: i64, addr_port: &str, data: &[u8]) -> Result<(), ()> {
         SOCKETS.with(|m| {
             let map = m.borrow();
             if let Some(sock) = map.get(&id) {
-                sock.send_to(b"hello", addr_port)
-                    .map(|_| ())
-                    .map_err(|_| ())
+                sock.send_to(data, addr_port).map(|_| ()).map_err(|_| ())
             } else {
                 Err(())
             }
@@ -6573,9 +7775,9 @@ mod udp_store {
         SOCKETS.with(|m| {
             let map = m.borrow();
             if let Some(sock) = map.get(&id) {
-                let mut buf = vec![0u8; 8192];
+                let mut buf = vec![0u8; 65536];
                 match sock.recv_from(&mut buf) {
-                    Ok((n, _)) => Ok(String::from_utf8_lossy(&buf[..n]).to_string()),
+                    Ok((n, from)) => Ok(format!("{from}:{}", String::from_utf8_lossy(&buf[..n]))),
                     Err(_) => Err(()),
                 }
             } else {
@@ -6590,150 +7792,13 @@ mod udp_store {
     }
 }
 
-/// Helper: dispatch a C/Rust FFI call via transmuted pointers.
-/// The function pointer `proc` must point to a valid extern "C" function.
-/// Call through a pointer typed to return `f64`.
-///
-/// A double is returned in XMM0 on every ABI IRIS targets, while
-/// `ffi_dispatch_call` reads RAX. Calling a double-returning function through
-/// the integer dispatcher therefore produced whatever happened to be in RAX --
-/// `call_f64(h, "t_f64_one", 9)` came back as 6.95e-310 instead of 4.5. It is
-/// not a conversion that can be fixed after the fact: the value was never in
-/// the register being read.
-unsafe fn ffi_dispatch_call_f64(proc: *const u8, args: &[i64]) -> f64 {
-    match args.len() {
-        0 => {
-            let f: extern "C" fn() -> f64 = std::mem::transmute(proc);
-            f()
-        }
-        1 => {
-            let f: extern "C" fn(i64) -> f64 = std::mem::transmute(proc);
-            f(args[0])
-        }
-        2 => {
-            let f: extern "C" fn(i64, i64) -> f64 = std::mem::transmute(proc);
-            f(args[0], args[1])
-        }
-        3 => {
-            let f: extern "C" fn(i64, i64, i64) -> f64 = std::mem::transmute(proc);
-            f(args[0], args[1], args[2])
-        }
-        4 => {
-            let f: extern "C" fn(i64, i64, i64, i64) -> f64 = std::mem::transmute(proc);
-            f(args[0], args[1], args[2], args[3])
-        }
-        5 => {
-            let f: extern "C" fn(i64, i64, i64, i64, i64) -> f64 = std::mem::transmute(proc);
-            f(args[0], args[1], args[2], args[3], args[4])
-        }
-        _ => {
-            let f: extern "C" fn(i64, i64, i64, i64, i64, i64) -> f64 = std::mem::transmute(proc);
-            f(args[0], args[1], args[2], args[3], args[4], args[5])
-        }
-    }
-}
-
-unsafe fn ffi_dispatch_call(proc: *const u8, args: &[i64]) -> i64 {
-    match args.len() {
-        0 => {
-            let f: extern "C" fn() -> i64 = std::mem::transmute(proc);
-            f()
-        }
-        1 => {
-            let f: extern "C" fn(i64) -> i64 = std::mem::transmute(proc);
-            f(args[0])
-        }
-        2 => {
-            let f: extern "C" fn(i64, i64) -> i64 = std::mem::transmute(proc);
-            f(args[0], args[1])
-        }
-        3 => {
-            let f: extern "C" fn(i64, i64, i64) -> i64 = std::mem::transmute(proc);
-            f(args[0], args[1], args[2])
-        }
-        4 => {
-            let f: extern "C" fn(i64, i64, i64, i64) -> i64 = std::mem::transmute(proc);
-            f(args[0], args[1], args[2], args[3])
-        }
-        5 => {
-            let f: extern "C" fn(i64, i64, i64, i64, i64) -> i64 = std::mem::transmute(proc);
-            f(args[0], args[1], args[2], args[3], args[4])
-        }
-        6 => {
-            let f: extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64 = std::mem::transmute(proc);
-            f(args[0], args[1], args[2], args[3], args[4], args[5])
-        }
-        7 => {
-            let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64) -> i64 =
-                std::mem::transmute(proc);
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6],
-            )
-        }
-        8 => {
-            let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 =
-                std::mem::transmute(proc);
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
-            )
-        }
-        9 => {
-            let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 =
-                std::mem::transmute(proc);
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-            )
-        }
-        10 => {
-            let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 =
-                std::mem::transmute(proc);
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9],
-            )
-        }
-        11 => {
-            let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 =
-                std::mem::transmute(proc);
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9], args[10],
-            )
-        }
-        12 => {
-            let f: extern "C" fn(
-                i64,
-                i64,
-                i64,
-                i64,
-                i64,
-                i64,
-                i64,
-                i64,
-                i64,
-                i64,
-                i64,
-                i64,
-            ) -> i64 = std::mem::transmute(proc);
-            f(
-                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                args[9], args[10], args[11],
-            )
-        }
-        _ => -1,
-    }
-}
-
 #[cfg(windows)]
 fn lookup_dynamic_symbol(name: &str) -> Option<*const u8> {
     use std::ffi::CString;
     use std::sync::OnceLock;
 
     static MSVCRT: OnceLock<usize> = OnceLock::new();
-    let msvcrt_handle = *MSVCRT.get_or_init(|| unsafe {
-        let name = CString::new("msvcrt.dll").unwrap();
-        winapi_LoadLibraryA(name.as_ptr()) as usize
-    }) as *mut u8;
+    let msvcrt_handle = *MSVCRT.get_or_init(|| load_library("msvcrt.dll") as usize) as *mut u8;
 
     let cs = CString::new(name.as_bytes()).unwrap_or_default();
 
@@ -6789,16 +7854,68 @@ fn lookup_dynamic_symbol(_name: &str) -> Option<*const u8> {
     None
 }
 
+/// Look through `&`/`&mut` cells to the value they hold.
+fn deref_cell(v: &IrValue) -> IrValue {
+    match v {
+        IrValue::MutCell(cell) | IrValue::Atomic(cell) => deref_cell(&cell.lock().unwrap()),
+        other => other.clone(),
+    }
+}
+
+/// An `MLTensor`, `(list<f64>, list<i64>)`, as flat values and dimensions.
+fn interp_ml_tensor(v: &IrValue) -> Option<crate::runtime_bindings::FlatTensor> {
+    let IrValue::Tuple(parts) = deref_cell(v) else {
+        return None;
+    };
+    let [IrValue::List(data), IrValue::List(shape)] = parts.as_slice() else {
+        return None;
+    };
+    let data = data.lock().unwrap().iter().map(f64_arg).collect();
+    let shape = shape.lock().unwrap().iter().map(i64_arg).collect();
+    Some((data, shape))
+}
+
+/// A `list<MLTensor>`, or `None` when it is not one or an item is not a tensor.
+fn interp_ml_tensors(v: &IrValue) -> Option<Vec<crate::runtime_bindings::FlatTensor>> {
+    match deref_cell(v) {
+        IrValue::List(items) => items.lock().unwrap().iter().map(interp_ml_tensor).collect(),
+        _ => None,
+    }
+}
+
+/// The model runtime behind an `iris_mlrt_*` extern name.
+fn ml_backend(name: &str) -> crate::runtime_bindings::MlBackend {
+    use crate::runtime_bindings::MlBackend;
+    if name.starts_with("iris_mlrt_pytorch") {
+        MlBackend::Torch
+    } else if name.starts_with("iris_mlrt_tf") {
+        MlBackend::TensorFlow
+    } else {
+        MlBackend::Onnx
+    }
+}
+
+/// An `MLTensor` value; empty lists when the run produced nothing.
+fn ml_tensor_value((data, shape): crate::runtime_bindings::FlatTensor) -> IrValue {
+    let list = |items: Vec<IrValue>| IrValue::List(Arc::new(Mutex::new(items)));
+    IrValue::Tuple(vec![
+        list(data.into_iter().map(IrValue::F64).collect()),
+        list(shape.into_iter().map(IrValue::I64).collect()),
+    ])
+}
+
 fn str_arg(v: &IrValue) -> String {
     match v {
         IrValue::Str(s) => s.clone(),
         _ => format!("{}", v),
     }
 }
+
 fn i64_arg(v: &IrValue) -> i64 {
     match v {
         IrValue::I64(n) => *n,
         IrValue::I32(n) => *n as i64,
+        IrValue::U64(n) => *n as i64,
         IrValue::F64(f) => *f as i64,
         _ => 0,
     }
@@ -6810,6 +7927,7 @@ fn f64_arg(v: &IrValue) -> f64 {
         IrValue::F32(f) => *f as f64,
         IrValue::I64(n) => *n as f64,
         IrValue::I32(n) => *n as f64,
+        IrValue::U64(n) => *n as f64,
         _ => 0.0,
     }
 }
@@ -6831,82 +7949,53 @@ fn ffi_out_cells() -> std::sync::MutexGuard<'static, std::collections::HashMap<i
         .unwrap_or_else(|e| e.into_inner())
 }
 
+// Probe the launcher before running user code. Windows app aliases can
+// start successfully and then report that Python is missing. Never retry
+// the user's script on a nonzero exit, since it may have side effects.
+fn check_python() -> Result<(), InterpError> {
+    security::check_ffi("python")?;
+    security::check_process("python")?;
+    Ok(())
+}
+
+/// The function `name` of an opened library, or null.
+fn library_function(handle: i64, name: &str) -> *const u8 {
+    let Ok(name) = std::ffi::CString::new(name) else {
+        return std::ptr::null();
+    };
+    if handle == 0 {
+        return std::ptr::null();
+    }
+    #[cfg(windows)]
+    // SAFETY: the handle comes from `ffi_open`, and the name ends with NUL.
+    unsafe {
+        winapi_GetProcAddress(handle as *mut u8, name.as_ptr()) as *const u8
+    }
+    #[cfg(unix)]
+    // SAFETY: as above.
+    unsafe {
+        library_symbol(handle, &name) as *const u8
+    }
+    #[cfg(not(any(windows, unix)))]
+    std::ptr::null()
+}
+
 fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> {
     match name {
         // ---- File Streams ----
-        "file_open" => {
-            let path = str_arg(&args[0]);
-            let mode = str_arg(&args[1]);
-            security::check_fs_read(&path)?;
-            if mode.contains('w') || mode.contains('a') || mode.contains('+') {
-                security::check_fs_write(&path)?;
-            }
-            let mut options = std::fs::OpenOptions::new();
-            if mode.contains('r') {
-                options.read(true);
-            }
-            if mode.contains('w') {
-                options.write(true).create(true).truncate(true);
-            }
-            if mode.contains('a') {
-                options.write(true).create(true).append(true);
-            }
-            if !mode.contains('r') && !mode.contains('w') && !mode.contains('a') {
-                options.read(true);
-            }
-            match options.open(&path) {
-                Ok(file) => {
-                    let handle = Box::into_raw(Box::new(file)) as i64;
-                    Ok(IrValue::I64(handle))
-                }
-                Err(_) => Ok(IrValue::I64(0)),
-            }
-        }
-        "file_close" => {
-            let handle = i64_arg(&args[0]);
-            if handle != 0 {
-                let _file = unsafe { Box::from_raw(handle as *mut std::fs::File) };
-                Ok(IrValue::Bool(true))
-            } else {
-                Ok(IrValue::Bool(false))
-            }
-        }
-        "file_read" => {
-            let handle = i64_arg(&args[0]);
-            let bytes = i64_arg(&args[1]);
-            if handle != 0 && bytes > 0 {
-                let file_ref = unsafe { &*(handle as *const std::fs::File) };
-                let mut buf = vec![0u8; bytes as usize];
-                use std::io::Read;
-                match (&*file_ref).read(&mut buf) {
-                    Ok(n) => {
-                        buf.truncate(n);
-                        let s = String::from_utf8_lossy(&buf).into_owned();
-                        Ok(IrValue::Str(s))
-                    }
-                    Err(_) => Ok(IrValue::Str(String::new())),
-                }
-            } else {
-                Ok(IrValue::Str(String::new()))
-            }
-        }
-        "file_write" => {
-            let handle = i64_arg(&args[0]);
-            let data = str_arg(&args[1]);
-            if handle != 0 {
-                let file_ref = unsafe { &*(handle as *const std::fs::File) };
-                use std::io::Write;
-                match (&*file_ref).write_all(data.as_bytes()) {
-                    Ok(()) => {
-                        let _ = (&*file_ref).flush();
-                        Ok(IrValue::Bool(true))
-                    }
-                    Err(_) => Ok(IrValue::Bool(false)),
-                }
-            } else {
-                Ok(IrValue::Bool(false))
-            }
-        }
+        "file_open" => Ok(IrValue::I64(files::open(
+            &str_arg(&args[0]),
+            &str_arg(&args[1]),
+        )?)),
+        "file_close" => Ok(IrValue::Bool(files::close(i64_arg(&args[0])))),
+        "file_read" => Ok(IrValue::Str(files::read(
+            i64_arg(&args[0]),
+            i64_arg(&args[1]),
+        ))),
+        "file_write" => Ok(IrValue::Bool(files::write(
+            i64_arg(&args[0]),
+            &str_arg(&args[1]),
+        )?)),
 
         // ---- Reflection & Dynamic Evaluation ----
         "reflection_available" | "iris_reflection_available" => Ok(IrValue::Bool(true)),
@@ -6917,12 +8006,12 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
                 return Ok(IrValue::Bool(false));
             }
             Ok(IrValue::Bool(
-                crate::compile_to_module(&code, "reflect_validate_mod").is_ok(),
+                crate::meta::compile_text(&code, "reflect_validate_mod").is_ok(),
             ))
         }
         "eval" | "iris_eval" | "reflect_eval" => {
             let code = str_arg(&args[0]);
-            match crate::compile_to_module(&code, "reflect_eval_mod") {
+            match crate::meta::compile_text(&code, "reflect_eval_mod") {
                 Ok(module) => {
                     let target_fn = module
                         .function_by_name("main")
@@ -7088,8 +8177,11 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
         }
         // ---- UDP ----
         "udp_open" => {
-            let host = str_arg(&args[0]);
-            let port = i64_arg(&args[1]);
+            let (host, port) = match args {
+                [port] => ("0.0.0.0".to_owned(), i64_arg(port)),
+                [host, port] => (str_arg(host), i64_arg(port)),
+                _ => return Ok(IrValue::I64(-1)),
+            };
             security::check_network(&host)?;
             match std::net::UdpSocket::bind(format!("{}:{}", host, port)) {
                 Ok(sock) => {
@@ -7099,11 +8191,17 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
                 Err(_) => Ok(IrValue::I64(-1)),
             }
         }
-        "udp_send" => {
+        "udp_send" | "udp_send_call" => {
             let id = i64_arg(&args[0]);
-            let addr = str_arg(&args[1]);
-            security::check_network(&addr)?;
-            if udp_store::send_socket(id, &addr).is_ok() {
+            let packet = str_arg(&args[1]);
+            let Some((host, rest)) = packet.split_once(':') else {
+                return Ok(IrValue::I64(-1));
+            };
+            security::check_network(host)?;
+            let Some((port, data)) = rest.split_once(':') else {
+                return Ok(IrValue::I64(-1));
+            };
+            if udp_store::send_socket(id, &format!("{host}:{port}"), data.as_bytes()).is_ok() {
                 Ok(IrValue::I64(0))
             } else {
                 Ok(IrValue::I64(-1))
@@ -7113,7 +8211,7 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
             let id = i64_arg(&args[0]);
             Ok(IrValue::Str(udp_store::recv_socket(id).unwrap_or_default()))
         }
-        "udp_close" => {
+        "udp_close" | "udp_close_call" => {
             let id = i64_arg(&args[0]);
             udp_store::close(id);
             Ok(IrValue::I64(0))
@@ -7155,39 +8253,27 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
             Ok(IrValue::Str(http_request("POST", &url, &body)))
         }
         // ---- Terminal ----
-        "read_key" => {
-            // Simple: read one byte from stdin
-            use std::io::Read;
-            let mut buf = [0u8; 1];
-            let _ = std::io::stdin().read(&mut buf);
-            Ok(IrValue::I64(buf[0] as i64))
-        }
+        "read_key" => Ok(IrValue::I64(console::key())),
         "read_password" => {
-            // Interpreter: just use read_line (no echo-hiding in interp mode)
-            let mut line = String::new();
-            let _ = std::io::stdin().read_line(&mut line);
-            Ok(IrValue::Str(
-                line.trim_end_matches('\n')
-                    .trim_end_matches('\r')
-                    .to_string(),
-            ))
+            let prompt = args.first().map(str_arg).unwrap_or_default();
+            Ok(IrValue::Str(console::password(&prompt)))
         }
         "term_clear" => {
-            print!("\x1b[2J\x1b[H");
+            emit_text("\x1b[2J\x1b[H");
             Ok(IrValue::I64(0))
         }
         "term_cursor" => {
             let row = i64_arg(&args[0]);
             let col = i64_arg(&args[1]);
-            print!("\x1b[{};{}H", row, col);
+            emit_text(&format!("\x1b[{};{}H", row, col));
             Ok(IrValue::I64(0))
         }
         "term_show_cursor" => {
             let show = i64_arg(&args[0]);
             if show != 0 {
-                print!("\x1b[?25h");
+                emit_text("\x1b[?25h");
             } else {
-                print!("\x1b[?25l");
+                emit_text("\x1b[?25l");
             }
             Ok(IrValue::I64(0))
         }
@@ -7195,19 +8281,19 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
             let fg = i64_arg(&args[0]);
             let bg = i64_arg(&args[1]);
             if fg >= 0 {
-                print!("\x1b[38;5;{}m", fg);
+                emit_text(&format!("\x1b[38;5;{}m", fg));
             }
             if bg >= 0 {
-                print!("\x1b[48;5;{}m", bg);
+                emit_text(&format!("\x1b[48;5;{}m", bg));
             }
             Ok(IrValue::I64(0))
         }
         "term_reset" => {
-            print!("\x1b[0m");
+            emit_text("\x1b[0m");
             Ok(IrValue::I64(0))
         }
-        "term_rows" => Ok(IrValue::I64(24)),
-        "term_cols" => Ok(IrValue::I64(80)),
+        "term_rows" => Ok(IrValue::I64(console::size().0)),
+        "term_cols" => Ok(IrValue::I64(console::size().1)),
         // ---- JSON ----
         "json_parse" => {
             let s = str_arg(&args[0]);
@@ -7262,38 +8348,28 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
         }
         "set_to_list" => Ok(args[0].clone()),
         // ---- Regex ----
-        "regex_match" => {
-            let pattern = str_arg(&args[0]);
-            let text = str_arg(&args[1]);
-            Ok(IrValue::Bool(simple_regex_match(&pattern, &text)))
-        }
+        "regex_match" => Ok(IrValue::Bool(
+            regex_arg(&args[0])?.is_match(&str_arg(&args[1])),
+        )),
         "regex_find_all" => {
-            let pattern = str_arg(&args[0]);
             let text = str_arg(&args[1]);
-            let matches = simple_regex_find_all(&pattern, &text);
-            let list: Vec<IrValue> = matches.into_iter().map(IrValue::Str).collect();
-            Ok(IrValue::List(std::sync::Arc::new(std::sync::Mutex::new(
-                list,
-            ))))
+            let matches = regex_arg(&args[0])?.matches(&text, usize::MAX);
+            let list = matches
+                .into_iter()
+                .map(|(start, end)| IrValue::Str(text[start..end].to_string()))
+                .collect();
+            Ok(IrValue::List(Arc::new(Mutex::new(list))))
         }
-        "regex_replace" => {
-            let pattern = str_arg(&args[0]);
-            let text = str_arg(&args[1]);
-            let replacement = str_arg(&args[2]);
-            Ok(IrValue::Str(simple_regex_replace(
-                &pattern,
-                &text,
-                &replacement,
-            )))
-        }
-        "regex_replace_all" => {
-            let pattern = str_arg(&args[0]);
-            let text = str_arg(&args[1]);
-            let replacement = str_arg(&args[2]);
-            Ok(IrValue::Str(simple_regex_replace_all(
-                &pattern,
-                &text,
-                &replacement,
+        "regex_replace" | "regex_replace_all" => {
+            let most = if name == "regex_replace" {
+                1
+            } else {
+                usize::MAX
+            };
+            Ok(IrValue::Str(regex_arg(&args[0])?.replace(
+                &str_arg(&args[1]),
+                &str_arg(&args[2]),
+                most,
             )))
         }
         // ---- DateTime ----
@@ -7333,23 +8409,11 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
             Ok(IrValue::I64(ms))
         }
         "datetime_format" => {
-            let fmt = str_arg(&args[0]);
             use std::time::{SystemTime, UNIX_EPOCH};
             let secs = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let s = secs as i64;
-            let (y, mo, da) = days_to_ymd(s / 86400);
-            let tod = s % 86400;
-            let out = fmt
-                .replace("%Y", &format!("{:04}", y))
-                .replace("%m", &format!("{:02}", mo))
-                .replace("%d", &format!("{:02}", da))
-                .replace("%H", &format!("{:02}", tod / 3600))
-                .replace("%M", &format!("{:02}", (tod % 3600) / 60))
-                .replace("%S", &format!("{:02}", tod % 60));
-            Ok(IrValue::Str(out))
+                .map_or(0, |d| d.as_secs() as i64);
+            Ok(IrValue::Str(dates::format(&str_arg(&args[0]), secs)))
         }
         // ---- OS / Path ----
         "cwd" => Ok(IrValue::Str(
@@ -7359,6 +8423,7 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
         )),
         "listdir" => {
             let path = str_arg(&args[0]);
+            security::check_fs_read(&path)?;
             let entries: Vec<IrValue> = std::fs::read_dir(&path)
                 .into_iter()
                 .flatten()
@@ -7380,20 +8445,23 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
         }
         "path_exists" => {
             let p = str_arg(&args[0]);
+            security::check_fs_read(&p)?;
             Ok(IrValue::Bool(std::path::Path::new(&p).exists()))
         }
         "mkdir" => {
             let p = str_arg(&args[0]);
+            security::check_fs_write(&p)?;
             Ok(IrValue::Bool(std::fs::create_dir_all(&p).is_ok()))
         }
         "remove_file" => {
             let p = str_arg(&args[0]);
+            security::check_fs_write(&p)?;
             Ok(IrValue::Bool(std::fs::remove_file(&p).is_ok()))
         }
         // ---- Type introspection ----
         "type_of" => {
             let t = match &args[0] {
-                IrValue::I64(_) => "int",
+                IrValue::I64(_) | IrValue::U64(_) => "int",
                 IrValue::I32(_) => "i32",
                 IrValue::F64(_) => "float",
                 IrValue::F32(_) => "f32",
@@ -7526,8 +8594,13 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
         "timeout" => {
             // timeout(ms) → always true in single-threaded interp (sleep then return)
             let ms = i64_arg(&args[0]);
-            std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+            threads::pause(ms)?;
             Ok(IrValue::Bool(true))
+        }
+        "clock_us" => {
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let start = START.get_or_init(std::time::Instant::now);
+            Ok(IrValue::I64(start.elapsed().as_micros() as i64))
         }
         "thread_count" => Ok(IrValue::I64(
             std::thread::available_parallelism()
@@ -7549,7 +8622,7 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
                     if start.elapsed().as_millis() as i64 >= ms {
                         return Ok(IrValue::OptionVal(None));
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    threads::pause(5)?;
                 }
             } else {
                 Ok(IrValue::OptionVal(None))
@@ -7561,55 +8634,32 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
                     let mut guard = tg.lock().unwrap();
                     std::mem::take(&mut guard.handles)
                 };
-                let mut joined_all = true;
                 for h in handles {
-                    if h.join().is_err() {
-                        joined_all = false;
-                    }
+                    let _ = h.join();
                 }
-                Ok(IrValue::Bool(joined_all))
+                threads::go_on()?;
+                Ok(IrValue::Bool(true))
             } else {
                 Ok(IrValue::Bool(true))
             }
         }
-        "weak_ref" => {
-            // The `Arc` used to be a local, so it was dropped the moment this
-            // arm returned and the `Weak` dangled immediately: every
-            // `weak_upgrade` answered `none` and the upgraded payload could not
-            // be read at all. See known-issues #55.
-            //
-            // The strong owner is kept in a registry for the life of the
-            // interpreter. That makes upgrades work, at the cost of a real
-            // limitation which is stated rather than hidden: an IRIS weak
-            // reference never observes its target being collected, so
-            // `weak_alive` is always true. Modelling collection would need
-            // object identity the interpreter does not have -- values are
-            // cloned, so there is no single owner to outlive.
-            let arc = std::sync::Arc::new(std::sync::Mutex::new(Some(args[0].clone())));
-            let weak = std::sync::Arc::downgrade(&arc);
-            WEAK_TARGETS.with(|t| t.borrow_mut().push(arc));
-            Ok(IrValue::WeakRef(weak))
-        }
+        "weak_ref" => Ok(IrValue::WeakRef(match &args[0] {
+            IrValue::List(list) => WeakTarget::List(Arc::downgrade(list)),
+            IrValue::Map(map) => WeakTarget::Map(Arc::downgrade(map)),
+            value => WeakTarget::Snapshot(Arc::new(value.clone())),
+        })),
         "weak_upgrade" => {
-            if let IrValue::WeakRef(w) = &args[0] {
-                if let Some(arc) = w.upgrade() {
-                    let guard = arc.lock().unwrap();
-                    if let Some(val) = guard.as_ref() {
-                        return Ok(IrValue::OptionVal(Some(Box::new(val.clone()))));
-                    }
-                }
-            }
-            Ok(IrValue::OptionVal(None))
+            let value = match &args[0] {
+                IrValue::WeakRef(target) => target.upgrade().map(Box::new),
+                _ => None,
+            };
+            Ok(IrValue::OptionVal(value))
         }
-        "weak_alive" => {
-            if let IrValue::WeakRef(w) = &args[0] {
-                if let Some(arc) = w.upgrade() {
-                    let guard = arc.lock().unwrap();
-                    return Ok(IrValue::Bool(guard.is_some()));
-                }
-            }
-            Ok(IrValue::Bool(false))
-        }
+        "weak_alive" => Ok(IrValue::Bool(matches!(
+            &args[0],
+            IrValue::WeakRef(target) if target.upgrade().is_some()
+        ))),
+        // Arc releases interpreter values as their last owner goes away.
         "gc_collect" | "gc_collect_call" => Ok(IrValue::Bool(true)),
         "gc_stats" | "gc_stats_map" => {
             let mut map = MapStore::new();
@@ -7699,6 +8749,24 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
             Ok(IrValue::Unit)
         }
 
+        crate::pass::derive_ops::MAP_NOTE_KEY => {
+            if let (IrValue::Map(map), IrValue::Str(text)) = (&args[0], &args[1]) {
+                map.lock().unwrap().note_key(text, args[2].clone());
+            }
+            Ok(IrValue::I64(0))
+        }
+        crate::pass::derive_ops::MAP_KEY_VALUES => {
+            let IrValue::Map(map) = &args[0] else {
+                return Err(InterpError::TypeError {
+                    detail: "map_keys: not a map".into(),
+                });
+            };
+            let keys = map.lock().unwrap().key_values();
+            Ok(IrValue::List(std::sync::Arc::new(std::sync::Mutex::new(
+                keys,
+            ))))
+        }
+
         // ---- Sorted collection helpers ----
         "sorted_keys" => {
             if let IrValue::Map(rc) = &args[0] {
@@ -7726,7 +8794,7 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
         "bitset_set" => {
             if let IrValue::List(rc) = &args[0] {
                 transaction_record_list(rc);
-                let bit = i64_arg(&args[1]) as usize;
+                let bit = bitset_position(rc, &args[1])?;
                 let word_idx = bit / 64;
                 let bit_idx = bit % 64;
                 let mut v = rc.lock().unwrap();
@@ -7741,7 +8809,7 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
         }
         "bitset_get" => {
             if let IrValue::List(rc) = &args[0] {
-                let bit = i64_arg(&args[1]) as usize;
+                let bit = bitset_position(rc, &args[1])?;
                 let word_idx = bit / 64;
                 let bit_idx = bit % 64;
                 let v = rc.lock().unwrap();
@@ -7771,7 +8839,7 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
         "bitset_clear" => {
             if let IrValue::List(rc) = &args[0] {
                 transaction_record_list(rc);
-                let bit = i64_arg(&args[1]) as usize;
+                let bit = bitset_position(rc, &args[1])?;
                 let word_idx = bit / 64;
                 let bit_idx = bit % 64;
                 let mut v = rc.lock().unwrap();
@@ -7786,8 +8854,9 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
 
         // ---- FFI (dynamic library loading) ----
         "ffi_open" => {
-            // ffi_open(path) -> handle (i64), -1 on error
+            // ffi_open(path) -> handle (i64), 0 when it cannot be loaded, as natively (known-issues #41)
             let path = str_arg(&args[0]);
+            security::check_ffi(&path)?;
             Ok(IrValue::I64(interp_open_dynamic_lib(&path)))
         }
         "ffi_call" => {
@@ -7812,7 +8881,7 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
             {
                 use std::ffi::CString;
                 let cs = CString::new(_func_name.as_bytes()).unwrap_or_default();
-                let sym = unsafe { libc_dlsym(_handle as *mut u8, cs.as_ptr()) };
+                let sym = unsafe { library_symbol(_handle, &cs) };
                 if sym.is_null() {
                     return Ok(IrValue::I64(-1));
                 }
@@ -7833,8 +8902,10 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
             }
             #[cfg(unix)]
             {
-                let r = unsafe { libc_dlclose(_handle as *mut u8) };
-                Ok(IrValue::Bool(r == 0))
+                // `dlclose` of no library may crash.
+                Ok(IrValue::Bool(
+                    _handle != 0 && unsafe { libc_dlclose(_handle as *mut u8) } == 0,
+                ))
             }
             #[cfg(not(any(windows, unix)))]
             {
@@ -7856,7 +8927,12 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
             if n <= 0 {
                 return Ok(IrValue::I64(0));
             }
-            let mut buf = vec![0u8; n as usize].into_boxed_slice();
+            let mut buf: Vec<u8> = Vec::new();
+            if buf.try_reserve_exact(n as usize).is_err() {
+                return Ok(IrValue::I64(0));
+            }
+            buf.resize(n as usize, 0);
+            let mut buf = buf.into_boxed_slice();
             let addr = buf.as_mut_ptr() as i64;
             std::mem::forget(buf);
             ffi_out_cells().insert(addr, n as usize);
@@ -7927,7 +9003,7 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
                     let Some(off) = usize::try_from(idx).ok().and_then(|i| i.checked_mul(4)) else {
                         return Ok(IrValue::I64(0));
                     };
-                    if off.checked_add(4).map_or(true, |end| end > len) {
+                    if off.checked_add(4).is_none_or(|end| end > len) {
                         return Ok(IrValue::I64(0));
                     }
                     let v = unsafe {
@@ -7939,7 +9015,7 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
                     let Some(off) = usize::try_from(idx).ok().and_then(|i| i.checked_mul(4)) else {
                         return Ok(IrValue::F64(0.0));
                     };
-                    if off.checked_add(4).map_or(true, |end| end > len) {
+                    if off.checked_add(4).is_none_or(|end| end > len) {
                         return Ok(IrValue::F64(0.0));
                     }
                     let v = unsafe {
@@ -7951,7 +9027,7 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
                     let Some(off) = usize::try_from(idx).ok().and_then(|i| i.checked_mul(8)) else {
                         return Ok(IrValue::F64(0.0));
                     };
-                    if off.checked_add(8).map_or(true, |end| end > len) {
+                    if off.checked_add(8).is_none_or(|end| end > len) {
                         return Ok(IrValue::F64(0.0));
                     }
                     let v = unsafe {
@@ -7963,7 +9039,7 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
                     let Some(off) = usize::try_from(idx).ok().and_then(|i| i.checked_mul(8)) else {
                         return Ok(IrValue::I64(0));
                     };
-                    if off.checked_add(8).map_or(true, |end| end > len) {
+                    if off.checked_add(8).is_none_or(|end| end > len) {
                         return Ok(IrValue::I64(0));
                     }
                     let v = unsafe {
@@ -7995,7 +9071,7 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
                     let Some(off) = ui.checked_mul(4) else {
                         return Ok(IrValue::I64(0));
                     };
-                    if off.checked_add(4).map_or(true, |end| end > len) {
+                    if off.checked_add(4).is_none_or(|end| end > len) {
                         return Ok(IrValue::I64(0));
                     }
                     let v = i64_arg(&args[2]) as i32;
@@ -8007,7 +9083,7 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
                     let Some(off) = ui.checked_mul(4) else {
                         return Ok(IrValue::I64(0));
                     };
-                    if off.checked_add(4).map_or(true, |end| end > len) {
+                    if off.checked_add(4).is_none_or(|end| end > len) {
                         return Ok(IrValue::I64(0));
                     }
                     let v = f64_arg(&args[2]) as f32;
@@ -8019,7 +9095,7 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
                     let Some(off) = ui.checked_mul(8) else {
                         return Ok(IrValue::I64(0));
                     };
-                    if off.checked_add(8).map_or(true, |end| end > len) {
+                    if off.checked_add(8).is_none_or(|end| end > len) {
                         return Ok(IrValue::I64(0));
                     }
                     let v = f64_arg(&args[2]);
@@ -8031,7 +9107,7 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
                     let Some(off) = ui.checked_mul(8) else {
                         return Ok(IrValue::I64(0));
                     };
-                    if off.checked_add(8).map_or(true, |end| end > len) {
+                    if off.checked_add(8).is_none_or(|end| end > len) {
                         return Ok(IrValue::I64(0));
                     }
                     let v = i64_arg(&args[2]);
@@ -8065,10 +9141,48 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
             Ok(IrValue::I64(n as i64))
         }
 
+        "ffi_has" => Ok(IrValue::Bool(
+            !library_function(i64_arg(&args[0]), &str_arg(&args[1])).is_null(),
+        )),
+        "ffi_call_cell" => {
+            let f = library_function(i64_arg(&args[0]), &str_arg(&args[1]));
+            if f.is_null() {
+                return Ok(IrValue::I64(1));
+            }
+            let cell = i64_arg(&args[2]);
+            let count = usize::try_from(i64_arg(&args[3])).unwrap_or(usize::MAX);
+            let len = ffi_out_cells().get(&cell).copied().unwrap_or(0);
+            if count > foreign::MOST_ARGS || len < 8 * count.max(1) {
+                return Ok(IrValue::I64(2));
+            }
+            let mut slots = [0i64; foreign::MOST_ARGS];
+            // SAFETY: the cell has at least `count` slots of eight bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    cell as *const u8,
+                    slots.as_mut_ptr().cast::<u8>(),
+                    8 * count,
+                );
+            }
+            let given = &slots[..count];
+            // SAFETY: `f` is a function of the library; the caller says how to call it.
+            let result =
+                unsafe { foreign::call_mixed(f, given, i64_arg(&args[4]), i64_arg(&args[5])) };
+            let Some(result) = result else {
+                return Ok(IrValue::I64(2));
+            };
+            // The function may have freed the cell.
+            if ffi_out_cells().get(&cell).is_some_and(|len| *len >= 8) {
+                // SAFETY: the cell is live and has a first slot.
+                unsafe { std::ptr::write_unaligned(cell as *mut i64, result) };
+            }
+            Ok(IrValue::I64(0))
+        }
+
         "ffi_call_i64" | "ffi_call_f64" | "ffi_call_str" | "ffi_call_void" | "ffi_call_args" => {
             // ffi_call_i64(handle, func_name, arg1, arg2, ...) -> i64/f64/str
-            // Supports exact arities through 12 i64 arguments; larger calls
-            // are rejected rather than invoked through a mismatched ABI.
+            // Up to `foreign::MOST_ARGS` arguments; larger calls are rejected
+            // rather than invoked through a mismatched ABI.
             let _handle = i64_arg(&args[0]);
             let _func_name = str_arg(&args[1]);
             // Marshal each argument the way the callee expects to receive it.
@@ -8097,10 +9211,48 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
                         ptr
                     }
                     IrValue::F64(f) => f.to_bits() as i64,
-                    IrValue::F32(f) => (*f as f64).to_bits() as i64,
+                    IrValue::F32(f) => i64::from(f.to_bits()),
                     other => i64_arg(other),
                 })
                 .collect();
+            // C takes a `double` or `float` from another kind of register.
+            let reals = args[2..]
+                .iter()
+                .take(12)
+                .enumerate()
+                .filter(|(_, a)| matches!(a, IrValue::F64(_) | IrValue::F32(_)))
+                .fold(0i64, |bits, (i, _)| bits | 1 << i);
+            if reals != 0 {
+                let f = library_function(_handle, &_func_name);
+                let gives = match name {
+                    "ffi_call_f64" => foreign::F64,
+                    "ffi_call_void" => foreign::NOTHING,
+                    _ => foreign::I64,
+                };
+                let got = if f.is_null() {
+                    None
+                } else {
+                    // SAFETY: `f` is a function of the library, and the types of
+                    // the arguments say how it takes them.
+                    unsafe { foreign::call_mixed(f, &extra_args, reals, gives) }
+                };
+                return Ok(match name {
+                    "ffi_call_f64" => IrValue::F64(f64::from_bits(got.unwrap_or(0) as u64)),
+                    "ffi_call_void" => IrValue::I64(0),
+                    "ffi_call_str" => {
+                        let text = got.unwrap_or(0) as *const std::os::raw::c_char;
+                        IrValue::Str(if text.is_null() {
+                            String::new()
+                        } else {
+                            // SAFETY: the function returns a text that ends with NUL.
+                            unsafe { std::ffi::CStr::from_ptr(text) }
+                                .to_string_lossy()
+                                .into_owned()
+                        })
+                    }
+                    _ => IrValue::I64(got.unwrap_or(-1)),
+                });
+            }
 
             let result_raw: i64;
             #[cfg(windows)]
@@ -8120,16 +9272,16 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
                 if name == "ffi_call_f64" {
                     // Read the value from the register it is actually in.
                     return Ok(IrValue::F64(unsafe {
-                        ffi_dispatch_call_f64(proc, &extra_args)
+                        foreign::call::<f64>(proc, &extra_args).unwrap_or(0.0)
                     }));
                 }
-                result_raw = unsafe { ffi_dispatch_call(proc, &extra_args) };
+                result_raw = unsafe { foreign::call::<i64>(proc, &extra_args).unwrap_or(-1) };
             }
             #[cfg(unix)]
             {
                 use std::ffi::CString;
                 let cs = CString::new(_func_name.as_bytes()).unwrap_or_default();
-                let sym = unsafe { libc_dlsym(_handle as *mut u8, cs.as_ptr()) };
+                let sym = unsafe { library_symbol(_handle, &cs) };
                 if sym.is_null() {
                     return match name {
                         "ffi_call_str" => Ok(IrValue::Str(String::new())),
@@ -8139,10 +9291,10 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
                 }
                 if name == "ffi_call_f64" {
                     return Ok(IrValue::F64(unsafe {
-                        ffi_dispatch_call_f64(sym, &extra_args)
+                        foreign::call::<f64>(sym, &extra_args).unwrap_or(0.0)
                     }));
                 }
-                result_raw = unsafe { ffi_dispatch_call(sym, &extra_args) };
+                result_raw = unsafe { foreign::call::<i64>(sym, &extra_args).unwrap_or(-1) };
             }
             #[cfg(not(any(windows, unix)))]
             {
@@ -8169,236 +9321,37 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
 
         // ---- Python FFI ----
         "python_eval" => {
-            // python_eval(code_str) -> str (stdout from python -c "print(<code>)")
-            let code = str_arg(&args[0]);
-            let output = std::process::Command::new("python3")
-                .args([
-                    "-c",
-                    &format!("import sys; sys.stdout.write(str({}))", code),
-                ])
-                .output()
-                .or_else(|_| {
-                    std::process::Command::new("python")
-                        .args([
-                            "-c",
-                            &format!("import sys; sys.stdout.write(str({}))", code),
-                        ])
-                        .output()
-                });
-            match output {
-                Ok(o) => Ok(IrValue::Str(String::from_utf8_lossy(&o.stdout).to_string())),
-                Err(_) => Ok(IrValue::Str("error: python not found".to_owned())),
-            }
+            check_python()?;
+            Ok(IrValue::Str(process::python_eval(&str_arg(&args[0]))))
         }
         "python_exec" => {
-            // python_exec(script_path_or_code) -> exit code
-            let code = str_arg(&args[0]);
-            let result = if std::path::Path::new(&code).exists() {
-                std::process::Command::new("python3")
-                    .arg(&code)
-                    .status()
-                    .or_else(|_| std::process::Command::new("python").arg(&code).status())
-            } else {
-                std::process::Command::new("python3")
-                    .args(["-c", &code])
-                    .status()
-                    .or_else(|_| {
-                        std::process::Command::new("python")
-                            .args(["-c", &code])
-                            .status()
-                    })
-            };
-            match result {
-                Ok(s) => Ok(IrValue::I64(s.code().unwrap_or(-1) as i64)),
-                Err(_) => Ok(IrValue::I64(-1)),
-            }
+            check_python()?;
+            Ok(IrValue::I64(process::python_exec(&str_arg(&args[0]))))
         }
         "python_call" => {
-            // python_call(module_or_script, func_name, arg1, arg2, ...) -> str
-            let module = str_arg(&args[0]);
-            let func = str_arg(&args[1]);
-            let py_args: Vec<String> = args[2..]
-                .iter()
-                .map(|a| match a {
-                    IrValue::Str(s) => format!("'{}'", s.replace('\'', "\\'")),
-                    IrValue::I64(n) => n.to_string(),
-                    IrValue::F64(f) => f.to_string(),
-                    IrValue::Bool(b) => (if *b { "True" } else { "False" }).to_owned(),
-                    _ => "None".to_owned(),
-                })
-                .collect();
-            let py_code = if std::path::Path::new(&module).exists() {
-                // It's a script file — import as module
-                let mod_name = std::path::Path::new(&module)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("mod");
-                format!(
-                    "import sys, importlib.util; \
-                     spec = importlib.util.spec_from_file_location('{}', '{}'); \
-                     mod = importlib.util.module_from_spec(spec); \
-                     spec.loader.exec_module(mod); \
-                     print(mod.{}({}))",
-                    mod_name,
-                    module.replace('\\', "\\\\"),
-                    func,
-                    py_args.join(", ")
-                )
-            } else {
-                format!(
-                    "import {}; print({}.{}({}))",
-                    module,
-                    module,
-                    func,
-                    py_args.join(", ")
-                )
-            };
-            let output = std::process::Command::new("python3")
-                .args(["-c", &py_code])
-                .output()
-                .or_else(|_| {
-                    std::process::Command::new("python")
-                        .args(["-c", &py_code])
-                        .output()
-                });
-            match output {
-                Ok(o) => {
-                    let stdout = String::from_utf8_lossy(&o.stdout).trim().to_owned();
-                    let stderr = String::from_utf8_lossy(&o.stderr).trim().to_owned();
-                    if !stderr.is_empty() && stdout.is_empty() {
-                        Ok(IrValue::Str(format!("error: {}", stderr)))
-                    } else {
-                        Ok(IrValue::Str(stdout))
-                    }
-                }
-                Err(_) => Ok(IrValue::Str("error: python not found".to_owned())),
-            }
+            check_python()?;
+            Ok(IrValue::Str(process::python_call(
+                &str_arg(&args[0]),
+                &str_arg(&args[1]),
+                &str_arg(&args[2]),
+            )))
         }
         "python_version" => {
-            let output = std::process::Command::new("python3")
-                .arg("--version")
-                .output()
-                .or_else(|_| {
-                    std::process::Command::new("python")
-                        .arg("--version")
-                        .output()
-                });
-            match output {
-                Ok(o) => Ok(IrValue::Str(
-                    String::from_utf8_lossy(&o.stdout).trim().to_owned(),
-                )),
-                Err(_) => Ok(IrValue::Str("Python not found".to_owned())),
-            }
+            check_python()?;
+            Ok(IrValue::Str(process::python_version()))
         }
 
         // ---- Rust FFI (cdylib — same mechanism as C FFI via dlopen) ----
         "rust_lib_open" => {
             // Alias for ffi_open — open a Rust cdylib (.dll / .so / .dylib)
             let path = str_arg(&args[0]);
+            security::check_ffi(&path)?;
             Ok(IrValue::I64(interp_open_dynamic_lib(&path)))
         }
-        "rust_call_i64" => {
-            // rust_call_i64(handle, func_name, arg1, ...) -> i64
-            let handle = i64_arg(&args[0]);
-            let func_name = str_arg(&args[1]);
-            let extra_args: Vec<i64> = args[2..].iter().map(i64_arg).collect();
-            #[cfg(windows)]
-            {
-                use std::ffi::CString;
-                let cs = CString::new(func_name.as_bytes()).unwrap_or_default();
-                let proc = unsafe { winapi_GetProcAddress(handle as *mut u8, cs.as_ptr()) };
-                if proc.is_null() {
-                    return Ok(IrValue::I64(-1));
-                }
-                Ok(IrValue::I64(unsafe {
-                    ffi_dispatch_call(proc, &extra_args)
-                }))
-            }
-            #[cfg(unix)]
-            {
-                use std::ffi::CString;
-                let cs = CString::new(func_name.as_bytes()).unwrap_or_default();
-                let sym = unsafe { libc_dlsym(handle as *mut u8, cs.as_ptr()) };
-                if sym.is_null() {
-                    return Ok(IrValue::I64(-1));
-                }
-                Ok(IrValue::I64(unsafe { ffi_dispatch_call(sym, &extra_args) }))
-            }
-            #[cfg(not(any(windows, unix)))]
-            {
-                Ok(IrValue::I64(-1))
-            }
-        }
-        "rust_call_f64" => {
-            let handle = i64_arg(&args[0]);
-            let func_name = str_arg(&args[1]);
-            let extra_args: Vec<i64> = args[2..].iter().map(i64_arg).collect();
-            #[cfg(windows)]
-            {
-                use std::ffi::CString;
-                let cs = CString::new(func_name.as_bytes()).unwrap_or_default();
-                let proc = unsafe { winapi_GetProcAddress(handle as *mut u8, cs.as_ptr()) };
-                if proc.is_null() {
-                    return Ok(IrValue::F64(0.0));
-                }
-                // Not `f64::from_bits` on the integer dispatcher's result: a
-                // double is returned in XMM0, so reinterpreting RAX yields
-                // whatever was left there. See the note on
-                // `ffi_dispatch_call_f64`.
-                Ok(IrValue::F64(unsafe {
-                    ffi_dispatch_call_f64(proc, &extra_args)
-                }))
-            }
-            #[cfg(unix)]
-            {
-                use std::ffi::CString;
-                let cs = CString::new(func_name.as_bytes()).unwrap_or_default();
-                let sym = unsafe { libc_dlsym(handle as *mut u8, cs.as_ptr()) };
-                if sym.is_null() {
-                    return Ok(IrValue::F64(0.0));
-                }
-                Ok(IrValue::F64(unsafe {
-                    ffi_dispatch_call_f64(sym, &extra_args)
-                }))
-            }
-            #[cfg(not(any(windows, unix)))]
-            {
-                Ok(IrValue::F64(0.0))
-            }
-        }
-        "rust_call_void" => {
-            let handle = i64_arg(&args[0]);
-            let func_name = str_arg(&args[1]);
-            let extra_args: Vec<i64> = args[2..].iter().map(i64_arg).collect();
-            #[cfg(windows)]
-            {
-                use std::ffi::CString;
-                let cs = CString::new(func_name.as_bytes()).unwrap_or_default();
-                let proc = unsafe { winapi_GetProcAddress(handle as *mut u8, cs.as_ptr()) };
-                if !proc.is_null() {
-                    unsafe {
-                        ffi_dispatch_call(proc, &extra_args);
-                    }
-                }
-                Ok(IrValue::I64(0))
-            }
-            #[cfg(unix)]
-            {
-                use std::ffi::CString;
-                let cs = CString::new(func_name.as_bytes()).unwrap_or_default();
-                let sym = unsafe { libc_dlsym(handle as *mut u8, cs.as_ptr()) };
-                if !sym.is_null() {
-                    unsafe {
-                        ffi_dispatch_call(sym, &extra_args);
-                    }
-                }
-                Ok(IrValue::I64(0))
-            }
-            #[cfg(not(any(windows, unix)))]
-            {
-                Ok(IrValue::I64(0))
-            }
-        }
+        // The same calls under names for libraries written in Rust.
+        "rust_call_i64" => interp_builtin("ffi_call_i64", args),
+        "rust_call_f64" => interp_builtin("ffi_call_f64", args),
+        "rust_call_void" => interp_builtin("ffi_call_void", args),
 
         // ---- OS / System ----
         "env_get" => {
@@ -8409,64 +9362,43 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
             let key = str_arg(&args[0]);
             let val = str_arg(&args[1]);
             security::check_process(&format!("env_set:{key}"))?;
-            unsafe {
-                std::env::set_var(&key, &val);
+            let possible = !key.is_empty() && !key.contains(['=', '\0']) && !val.contains('\0');
+            if possible {
+                unsafe {
+                    std::env::set_var(&key, &val);
+                }
             }
-            Ok(IrValue::Bool(true))
+            Ok(IrValue::Bool(possible))
         }
         "exit_code" => {
             let code = i64_arg(&args[0]);
             security::check_process("exit")?;
-            std::process::exit(code as i32);
+            exit_program(code as i32);
         }
         "exec_cmd" => {
             let cmd = str_arg(&args[0]);
             security::check_process(&cmd)?;
-            #[cfg(windows)]
-            let output = std::process::Command::new("cmd")
-                .args(["/C", &cmd])
-                .output();
-            #[cfg(not(windows))]
-            let output = std::process::Command::new("sh").args(["-c", &cmd]).output();
-            match output {
-                Ok(o) => Ok(IrValue::Str(String::from_utf8_lossy(&o.stdout).to_string())),
-                Err(_) => Ok(IrValue::Str(String::new())),
-            }
+            Ok(IrValue::Str(process::shell(&cmd)))
         }
         "pid" => Ok(IrValue::I64(std::process::id() as i64)),
 
         // ---- Crypto / UUID ----
         "uuid" => {
-            // Generate a v4-like UUID using hash-based RNG
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            thread_local! {
-                static UUID_SEED: std::cell::Cell<u64> = std::cell::Cell::new(
-                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos() as u64).unwrap_or(1234) ^ 0xDEADBEEF
-                );
-            }
-            let (a, b) = UUID_SEED.with(|s| {
-                let mut h = DefaultHasher::new();
-                s.get().hash(&mut h);
-                let v1 = h.finish();
-                s.set(v1);
-                let mut h2 = DefaultHasher::new();
-                v1.hash(&mut h2);
-                let v2 = h2.finish();
-                s.set(v2);
-                (v1, v2)
-            });
-            // Format as UUID v4
-            let a = (a & 0xFFFFFFFFFFFF0FFF) | 0x4000; // version 4
-            let b = (b & 0x3FFFFFFFFFFFFFFF) | 0x8000000000000000; // variant 1
+            // A random (version 4) UUID, RFC 9562: 122 random bits, the
+            // version and the variant.
+            use rand::RngCore;
+            let mut b = [0u8; 16];
+            rand::rngs::OsRng.fill_bytes(&mut b);
+            b[6] = (b[6] & 0x0F) | 0x40;
+            b[8] = (b[8] & 0x3F) | 0x80;
+            let hex = encode_hex_bytes(&b);
             Ok(IrValue::Str(format!(
-                "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
-                (a >> 32) as u32,
-                ((a >> 16) & 0xFFFF) as u16,
-                (a & 0xFFFF) as u16,
-                ((b >> 48) & 0xFFFF) as u16,
-                b & 0xFFFFFFFFFFFF
+                "{}-{}-{}-{}-{}",
+                &hex[..8],
+                &hex[8..12],
+                &hex[12..16],
+                &hex[16..20],
+                &hex[20..]
             )))
         }
         "sha256" => {
@@ -8482,16 +9414,207 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
         }
         "hex_decode" => {
             let s = str_arg(&args[0]);
-            let bytes: Vec<u8> = (0..s.len())
-                .step_by(2)
-                .filter_map(|i| {
-                    u8::from_str_radix(&s[i..i.min(s.len() - 1) + 2.min(s.len() - i)], 16).ok()
-                })
-                .collect();
+            let bytes = decode_hex_bytes(&s).unwrap_or_default();
             Ok(IrValue::Str(String::from_utf8_lossy(&bytes).to_string()))
+        }
+        "hmac_sha256" => {
+            let key = str_arg(&args[0]);
+            let data = str_arg(&args[1]);
+            let mac = hmac_sha256_bytes(key.as_bytes(), data.as_bytes());
+            Ok(IrValue::Str(encode_hex_bytes(&mac)))
+        }
+        "hmac_sha256_verify" => {
+            let key = str_arg(&args[0]);
+            let data = str_arg(&args[1]);
+            let sig_hex = str_arg(&args[2]);
+            let ok = decode_hex_bytes(&sig_hex)
+                .filter(|b| b.len() == 32)
+                .map(|got| {
+                    let expected = hmac_sha256_bytes(key.as_bytes(), data.as_bytes());
+                    let mut diff = 0u8;
+                    for (a, b) in got.iter().zip(expected.iter()) {
+                        diff |= a ^ b;
+                    }
+                    diff == 0
+                })
+                .unwrap_or(false);
+            Ok(IrValue::Bool(ok))
+        }
+        "hkdf_sha256" => {
+            let ikm = str_arg(&args[0]);
+            let salt = str_arg(&args[1]);
+            let info = str_arg(&args[2]);
+            let out_len = i64_arg(&args[3]);
+            if out_len <= 0 || out_len > 255 * 32 {
+                return Ok(IrValue::Str(String::new()));
+            }
+            let salt_bytes: Vec<u8> = if salt.is_empty() {
+                vec![0u8; 32]
+            } else {
+                salt.into_bytes()
+            };
+            let prk = hmac_sha256_bytes(&salt_bytes, ikm.as_bytes());
+            let mut okm = Vec::with_capacity(out_len as usize);
+            let mut prev: Vec<u8> = Vec::new();
+            let mut counter = 1u8;
+            while okm.len() < out_len as usize {
+                let mut block_in = Vec::with_capacity(prev.len() + info.len() + 1);
+                block_in.extend_from_slice(&prev);
+                block_in.extend_from_slice(info.as_bytes());
+                block_in.push(counter);
+                counter = counter.wrapping_add(1);
+                let t = hmac_sha256_bytes(&prk, &block_in);
+                let take = (out_len as usize - okm.len()).min(32);
+                okm.extend_from_slice(&t[..take]);
+                prev = t.to_vec();
+            }
+            Ok(IrValue::Str(encode_hex_bytes(&okm)))
+        }
+        "chacha20_poly1305_seal" => {
+            use chacha20poly1305::{AeadInPlace, ChaCha20Poly1305, KeyInit, Nonce};
+            let key_hex = str_arg(&args[0]);
+            let nonce_hex = str_arg(&args[1]);
+            let aad = str_arg(&args[2]);
+            let plaintext = str_arg(&args[3]);
+            let (Some(kb), Some(nb)) = (decode_hex_bytes(&key_hex), decode_hex_bytes(&nonce_hex))
+            else {
+                return Ok(IrValue::Str(String::new()));
+            };
+            if kb.len() != 32 || nb.len() != 12 {
+                return Ok(IrValue::Str(String::new()));
+            }
+            let cipher = ChaCha20Poly1305::new_from_slice(&kb).expect("32-byte key");
+            let nonce = Nonce::from_slice(&nb);
+            let mut buf = plaintext.into_bytes();
+            match cipher.encrypt_in_place_detached(nonce, aad.as_bytes(), &mut buf) {
+                Ok(tag) => {
+                    buf.extend_from_slice(tag.as_slice());
+                    Ok(IrValue::Str(encode_hex_bytes(&buf)))
+                }
+                Err(_) => Ok(IrValue::Str(String::new())),
+            }
+        }
+        "chacha20_poly1305_open" => {
+            use chacha20poly1305::{AeadInPlace, ChaCha20Poly1305, KeyInit, Nonce, Tag};
+            let key_hex = str_arg(&args[0]);
+            let nonce_hex = str_arg(&args[1]);
+            let aad = str_arg(&args[2]);
+            let ct_hex = str_arg(&args[3]);
+            let (Some(kb), Some(nb)) = (decode_hex_bytes(&key_hex), decode_hex_bytes(&nonce_hex))
+            else {
+                return Ok(IrValue::Str("err:invalid key or nonce hex".to_owned()));
+            };
+            if kb.len() != 32 || nb.len() != 12 {
+                return Ok(IrValue::Str("err:invalid key or nonce hex".to_owned()));
+            }
+            let Some(mut raw) = decode_hex_bytes(&ct_hex) else {
+                return Ok(IrValue::Str("err:invalid ciphertext hex".to_owned()));
+            };
+            if raw.len() < 16 {
+                return Ok(IrValue::Str(
+                    "err:ciphertext shorter than 16-byte tag".to_owned(),
+                ));
+            }
+            let ct_len = raw.len() - 16;
+            let tag = Tag::clone_from_slice(&raw[ct_len..]);
+            raw.truncate(ct_len);
+            let cipher = ChaCha20Poly1305::new_from_slice(&kb).expect("32-byte key");
+            let nonce = Nonce::from_slice(&nb);
+            match cipher.decrypt_in_place_detached(nonce, aad.as_bytes(), &mut raw, &tag) {
+                Ok(()) => Ok(IrValue::Str(format!(
+                    "ok:{}",
+                    String::from_utf8_lossy(&raw)
+                ))),
+                Err(_) => Ok(IrValue::Str(
+                    "err:authentication tag verification failed".to_owned(),
+                )),
+            }
+        }
+        "ed25519_keypair" => {
+            use ed25519_dalek::SigningKey;
+            use rand::RngCore;
+            let mut seed = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut seed);
+            let sk = SigningKey::from_bytes(&seed);
+            let vk = sk.verifying_key();
+            Ok(IrValue::Str(format!(
+                "{}:{}",
+                encode_hex_bytes(vk.as_bytes()),
+                encode_hex_bytes(&seed)
+            )))
+        }
+        "ed25519_sign" => {
+            use ed25519_dalek::{Signer, SigningKey};
+            let seed_hex = str_arg(&args[0]);
+            let msg = str_arg(&args[1]);
+            let Some(seed_bytes) = decode_hex_bytes(&seed_hex).filter(|b| b.len() == 32) else {
+                return Ok(IrValue::Str(String::new()));
+            };
+            let arr: [u8; 32] = seed_bytes.try_into().unwrap();
+            let sk = SigningKey::from_bytes(&arr);
+            let sig = sk.sign(msg.as_bytes());
+            Ok(IrValue::Str(encode_hex_bytes(&sig.to_bytes())))
+        }
+        "ed25519_verify" => {
+            use ed25519_dalek::{Signature, VerifyingKey};
+            let pub_hex = str_arg(&args[0]);
+            let msg = str_arg(&args[1]);
+            let sig_hex = str_arg(&args[2]);
+            let ok = (|| -> Option<bool> {
+                let pb: [u8; 32] = decode_hex_bytes(&pub_hex)?.try_into().ok()?;
+                let sb: [u8; 64] = decode_hex_bytes(&sig_hex)?.try_into().ok()?;
+                let vk = VerifyingKey::from_bytes(&pb).ok()?;
+                let sig = Signature::from_bytes(&sb);
+                Some(vk.verify_strict(msg.as_bytes(), &sig).is_ok())
+            })()
+            .unwrap_or(false);
+            Ok(IrValue::Bool(ok))
+        }
+        "csprng_hex" => {
+            use rand::RngCore;
+            let num_bytes = i64_arg(&args[0]);
+            if !(0..=1 << 30).contains(&num_bytes) {
+                return Err(InterpError::Panic {
+                    msg: "the number of random bytes must be from 0 to 1073741824".into(),
+                });
+            }
+            let mut buf = vec![0u8; num_bytes as usize];
+            rand::rngs::OsRng.fill_bytes(&mut buf);
+            Ok(IrValue::Str(encode_hex_bytes(&buf)))
         }
 
         // ---- String extras (Phase 105) ----
+        "fmt_fixed" => {
+            let IrValue::F64(x) = args[0] else {
+                return Err(InterpError::TypeError {
+                    detail: format!("a format with decimals takes an f64, not {:?}", args[0]),
+                });
+            };
+            let digits = i64_arg(&args[1]).clamp(0, 300) as usize;
+            Ok(IrValue::Str(if x.is_nan() {
+                "nan".to_owned()
+            } else {
+                format!("{x:.digits$}")
+            }))
+        }
+        "fmt_pad" => {
+            let s = str_arg(&args[0]);
+            let width = i64_arg(&args[1]).max(0) as usize;
+            Ok(IrValue::Str(match i64_arg(&args[2]) {
+                0 => format!("{s:<width$}"),
+                1 => format!("{s:^width$}"),
+                2 => format!("{s:>width$}"),
+                _ => {
+                    // Zeros go after the sign.
+                    let (sign, digits) = match s.strip_prefix('-') {
+                        Some(rest) => ("-", rest),
+                        None => ("", s.as_str()),
+                    };
+                    let fill = width.saturating_sub(s.chars().count());
+                    format!("{sign}{}{digits}", "0".repeat(fill))
+                }
+            }))
+        }
         "str_pad_left" => {
             let s = str_arg(&args[0]);
             let width = i64_arg(&args[1]) as usize;
@@ -8501,7 +9624,7 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
             if cur_len >= width {
                 Ok(IrValue::Str(s))
             } else {
-                let padding: String = std::iter::repeat(pad_char).take(width - cur_len).collect();
+                let padding: String = std::iter::repeat_n(pad_char, width - cur_len).collect();
                 Ok(IrValue::Str(format!("{}{}", padding, s)))
             }
         }
@@ -8514,7 +9637,7 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
             if cur_len >= width {
                 Ok(IrValue::Str(s))
             } else {
-                let padding: String = std::iter::repeat(pad_char).take(width - cur_len).collect();
+                let padding: String = std::iter::repeat_n(pad_char, width - cur_len).collect();
                 Ok(IrValue::Str(format!("{}{}", s, padding)))
             }
         }
@@ -8547,7 +9670,14 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
         "str_count" => {
             let s = str_arg(&args[0]);
             let sub = str_arg(&args[1]);
-            Ok(IrValue::I64(s.matches(&sub).count() as i64))
+            // An empty pattern matches nothing, as natively (#167); Rust's
+            // `matches` finds it between every character.
+            let n = if sub.is_empty() {
+                0
+            } else {
+                s.matches(&sub).count()
+            };
+            Ok(IrValue::I64(n as i64))
         }
 
         // ---- Math constants and predicates ----
@@ -8711,16 +9841,7 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
         "list_sum" => {
             if let IrValue::List(rc) = &args[0] {
                 let v = rc.lock().unwrap();
-                let sum: f64 = v
-                    .iter()
-                    .map(|x| match x {
-                        IrValue::I64(n) => *n as f64,
-                        IrValue::F64(f) => *f,
-                        IrValue::I32(n) => *n as f64,
-                        IrValue::F32(f) => *f as f64,
-                        _ => 0.0,
-                    })
-                    .sum();
+                let sum: f64 = v.iter().map(f64_arg).sum();
                 Ok(IrValue::F64(sum))
             } else {
                 Ok(IrValue::F64(0.0))
@@ -8891,7 +10012,7 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
                 let v = args[1].clone();
                 let mut queue = rc.queue.lock().unwrap();
                 while queue.len() >= rc.capacity {
-                    queue = rc.not_full.wait(queue).unwrap();
+                    queue = threads::wait(&rc.not_full, queue)?;
                 }
                 queue.push_back(v);
                 rc.not_empty.notify_one();
@@ -8923,7 +10044,7 @@ fn irvalue_eq(a: &IrValue, b: &IrValue) -> bool {
         (IrValue::F32(x), IrValue::F32(y)) => x == y,
         (IrValue::Bool(x), IrValue::Bool(y)) => x == y,
         (IrValue::Str(x), IrValue::Str(y)) => x == y,
-        _ => false,
+        _ => a == b,
     }
 }
 
@@ -8931,6 +10052,9 @@ fn irvalue_cmp(a: &IrValue, b: &IrValue) -> std::cmp::Ordering {
     match (a, b) {
         (IrValue::I64(x), IrValue::I64(y)) => x.cmp(y),
         (IrValue::I32(x), IrValue::I32(y)) => x.cmp(y),
+        (IrValue::I64(_) | IrValue::U64(_), IrValue::I64(_) | IrValue::U64(_)) => {
+            a.int().cmp(&b.int())
+        }
         (IrValue::F64(x), IrValue::F64(y)) => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
         (IrValue::F32(x), IrValue::F32(y)) => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
         (IrValue::Str(x), IrValue::Str(y)) => x.cmp(y),
@@ -8940,6 +10064,56 @@ fn irvalue_cmp(a: &IrValue, b: &IrValue) -> std::cmp::Ordering {
 }
 
 /// Minimal SHA-256 implementation (pure Rust, no deps)
+fn encode_hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.as_chunks::<2>().0 {
+        let hi = (chunk[0] as char).to_digit(16)?;
+        let lo = (chunk[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+fn hmac_sha256_bytes(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut k_pad = [0u8; 64];
+    if key.len() > 64 {
+        let d = Sha256::digest(key);
+        k_pad[..32].copy_from_slice(&d);
+    } else {
+        k_pad[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0u8; 64];
+    let mut opad = [0u8; 64];
+    for i in 0..64 {
+        ipad[i] = k_pad[i] ^ 0x36;
+        opad[i] = k_pad[i] ^ 0x5c;
+    }
+    let mut c1 = Sha256::new();
+    c1.update(ipad);
+    c1.update(msg);
+    let inner = c1.finalize();
+    let mut c2 = Sha256::new();
+    c2.update(opad);
+    c2.update(inner);
+    let out: [u8; 32] = c2.finalize().into();
+    out
+}
+
 fn sha256_hash(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -9021,50 +10195,56 @@ fn sha256_hash(data: &[u8]) -> String {
     )
 }
 
+/// The address of `name` in the library `handle`, null when either is missing.
+/// (`dlsym` with no library would look through the compiler itself.)
+#[cfg(unix)]
+unsafe fn library_symbol(handle: i64, name: &std::ffi::CStr) -> *mut u8 {
+    if handle == 0 {
+        return std::ptr::null_mut();
+    }
+    libc_dlsym(handle as *mut u8, name.as_ptr())
+}
+
 fn interp_open_dynamic_lib(path: &str) -> i64 {
     if path.is_empty() {
-        return -1;
+        return 0;
     }
     #[cfg(windows)]
     {
-        use std::ffi::CString;
-
         // Inject known native dependency paths into PATH once before loading DLLs.
         static INJECT_PATHS: std::sync::Once = std::sync::Once::new();
         INJECT_PATHS.call_once(|| {
             if let Ok(old_path) = std::env::var("PATH") {
+                // After the user's own: anyone may create a folder in C:\\.
                 let new_path = format!(
-                    "C:\\onnxruntime\\lib;\
+                    "{};C:\\onnxruntime\\lib;\
                      C:\\tensorflow\\lib;\
                      C:\\libtorch\\lib;\
-                     C:\\openblas\\bin;{}",
+                     C:\\openblas\\bin",
                     old_path
                 );
                 std::env::set_var("PATH", new_path);
             }
 
+            // The C library of a loaded library has its own copy.
             unsafe {
-                let ucrt_name = b"ucrtbase.dll\0".as_ptr() as *const i8;
-                let h_ucrt = winapi_LoadLibraryA(ucrt_name);
-                if !h_ucrt.is_null() {
-                    let putenv_name = b"_putenv_s\0".as_ptr() as *const i8;
-                    let p_putenv = winapi_GetProcAddress(h_ucrt, putenv_name);
-                    if !p_putenv.is_null() {
-                        let putenv: unsafe extern "C" fn(*const i8, *const i8) -> i32 =
-                            std::mem::transmute(p_putenv);
-                        if let Ok(new_path) = std::env::var("PATH") {
-                            let c_new_path = std::ffi::CString::new(new_path).unwrap_or_default();
-                            putenv(b"PATH\0".as_ptr() as *const i8, c_new_path.as_ptr());
-                        }
+                let ucrt = load_library("ucrtbase.dll");
+                let put = c"_wputenv_s".as_ptr();
+                let put = winapi_GetProcAddress(ucrt, put);
+                if !ucrt.is_null() && !put.is_null() {
+                    let put: unsafe extern "C" fn(*const u16, *const u16) -> i32 =
+                        std::mem::transmute(put);
+                    if let Ok(path) = std::env::var("PATH") {
+                        put(wide_text("PATH").as_ptr(), wide_text(&path).as_ptr());
                     }
                 }
             }
         });
 
-        let Ok(cs) = CString::new(path.as_bytes()) else {
-            return -1;
-        };
-        let mut h = unsafe { winapi_LoadLibraryA(cs.as_ptr()) };
+        if path.contains('\0') {
+            return 0;
+        }
+        let mut h = load_library(path);
         let err = if h.is_null() {
             unsafe { winapi_GetLastError() }
         } else {
@@ -9083,12 +10263,9 @@ fn interp_open_dynamic_lib(path: &str) -> i64 {
                         dir.join(sub).join(path)
                     };
                     if candidate.is_file() {
-                        if let Ok(cand_c) = CString::new(candidate.to_string_lossy().as_bytes()) {
-                            let cand_h = unsafe { winapi_LoadLibraryA(cand_c.as_ptr()) };
-                            if !cand_h.is_null() {
-                                h = cand_h;
-                                break;
-                            }
+                        h = load_library(&candidate.to_string_lossy());
+                        if !h.is_null() {
+                            break;
                         }
                     }
                 }
@@ -9098,11 +10275,11 @@ fn interp_open_dynamic_lib(path: &str) -> i64 {
             // Suppress expected ERROR_MOD_NOT_FOUND (126) noise when probing missing candidates.
             if err != 126 || std::path::Path::new(path).exists() {
                 eprintln!(
-                    "[iris_interp] LoadLibraryA(\"{}\") failed with error code: {}",
+                    "[iris_interp] LoadLibrary(\"{}\") failed with error code: {}",
                     path, err
                 );
             }
-            return -1;
+            return 0;
         }
         h as i64
     }
@@ -9110,11 +10287,11 @@ fn interp_open_dynamic_lib(path: &str) -> i64 {
     {
         use std::ffi::CString;
         let Ok(cs) = CString::new(path.as_bytes()) else {
-            return -1;
+            return 0;
         };
         let h = unsafe { libc_dlopen(cs.as_ptr(), 1) };
         if h.is_null() {
-            -1
+            0
         } else {
             h as i64
         }
@@ -9122,14 +10299,24 @@ fn interp_open_dynamic_lib(path: &str) -> i64 {
     #[cfg(not(any(windows, unix)))]
     {
         let _ = path;
-        -1
+        0
     }
+}
+
+#[cfg(windows)]
+fn wide_text(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+#[cfg(windows)]
+fn load_library(path: &str) -> *mut u8 {
+    unsafe { LoadLibraryW(wide_text(path).as_ptr()) }
 }
 
 // ---- FFI extern declarations ----
 #[cfg(windows)]
 extern "system" {
-    fn LoadLibraryA(name: *const i8) -> *mut u8;
+    fn LoadLibraryW(name: *const u16) -> *mut u8;
     fn GetProcAddress(module: *mut u8, name: *const i8) -> *mut u8;
     fn FreeLibrary(module: *mut u8) -> i32;
     fn GetModuleHandleA(name: *const i8) -> *mut u8;
@@ -9141,8 +10328,6 @@ use self::FreeLibrary as winapi_FreeLibrary;
 use self::GetLastError as winapi_GetLastError;
 #[cfg(windows)]
 use self::GetProcAddress as winapi_GetProcAddress;
-#[cfg(windows)]
-use self::LoadLibraryA as winapi_LoadLibraryA;
 
 #[cfg(unix)]
 extern "C" {
@@ -9184,10 +10369,18 @@ fn json_to_irvalue(v: &serde_json::Value) -> IrValue {
 }
 
 fn irvalue_to_json(v: &IrValue) -> String {
+    fn quoted(s: &str) -> String {
+        serde_json::to_string(s).expect("serializing a string to JSON cannot fail")
+    }
+
     fn to_json(v: &IrValue) -> String {
         match v {
             IrValue::I64(n) => n.to_string(),
             IrValue::I32(n) => n.to_string(),
+            IrValue::U64(n) => n.to_string(),
+            // JSON has no infinity and no NaN.
+            IrValue::F64(f) if !f.is_finite() => "null".into(),
+            IrValue::F32(f) if !f.is_finite() => "null".into(),
             IrValue::F64(f) => format_float(*f, false),
             IrValue::F32(f) => format_float(*f as f64, true),
             IrValue::Bool(b) => {
@@ -9197,7 +10390,7 @@ fn irvalue_to_json(v: &IrValue) -> String {
                     "false".into()
                 }
             }
-            IrValue::Str(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
+            IrValue::Str(s) => quoted(s),
             IrValue::List(rc) => {
                 let items: Vec<String> = rc.lock().unwrap().iter().map(to_json).collect();
                 format!("[{}]", items.join(","))
@@ -9206,14 +10399,9 @@ fn irvalue_to_json(v: &IrValue) -> String {
                 let pairs: Vec<String> = rc
                     .lock()
                     .unwrap()
-                    .iter()
-                    .map(|(k, v)| {
-                        format!(
-                            "\"{}\":{}",
-                            k.replace('\\', "\\\\").replace('"', "\\\""),
-                            to_json(v)
-                        )
-                    })
+                    .in_order()
+                    .into_iter()
+                    .map(|(k, v)| format!("{}:{}", quoted(k), to_json(v)))
                     .collect();
                 format!("{{{}}}", pairs.join(","))
             }
@@ -9246,700 +10434,34 @@ fn irvalue_to_json(v: &IrValue) -> String {
 
 thread_local! {
     static INTERP_HTTP_STATUS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    static INTERP_REQUEST_STATUS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// A bit position for `bitset_set`/`bitset_get`/`bitset_clear`: a negative one
+/// is an index error (E0403), as in the native runtime. It was cast to
+/// `usize`, so `bitset_set(b, -1)` grew the set until memory ran out
+/// (known-issues #161).
+fn bitset_position(
+    words: &std::sync::Arc<std::sync::Mutex<Vec<IrValue>>>,
+    pos: &IrValue,
+) -> Result<usize, InterpError> {
+    let pos = i64_arg(pos);
+    if pos < 0 {
+        let len = words.lock().map(|v| v.len()).unwrap_or(0) * 64;
+        return Err(InterpError::IndexOutOfBounds { idx: pos, len });
+    }
+    Ok(pos as usize)
 }
 
 fn http_request(method: &str, url: &str, body: &str) -> String {
-    let (status, response) = http_request_with_headers(method, url, body, "", 10_000);
+    let (status, response) = http::request(method, url, body, "", 0);
     INTERP_HTTP_STATUS.with(|last| last.set(status));
     response
 }
 
-fn http_request_with_headers(
-    method: &str,
-    url: &str,
-    body: &str,
-    headers: &str,
-    timeout_ms: i64,
-) -> (i64, String) {
-    if url.starts_with("https://") {
-        return (0, String::new());
-    }
-    let url_trimmed = url.strip_prefix("http://").unwrap_or(url);
-    let (hostport, path) = match url_trimmed.find('/') {
-        Some(i) => (&url_trimmed[..i], &url_trimmed[i..]),
-        None => (url_trimmed, "/"),
-    };
-    let (host, port) = match hostport.rfind(':') {
-        Some(i) => (
-            &hostport[..i],
-            hostport[i + 1..].parse::<u16>().unwrap_or(80),
-        ),
-        None => (hostport, 80u16),
-    };
-    // A body is sent whenever there is one -- not only for POST.
-    //
-    // Keying on the verb meant `http_request("PUT", url, body)` sent a
-    // well-formed PUT with no payload: the server saw the right method and an
-    // empty body, answered 200, and the caller had no way to tell the body had
-    // been dropped. PATCH and DELETE-with-body were truncated the same way.
-    // See known-issues #43.
-    let req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-        method,
-        path,
-        host,
-        headers,
-        body.len(),
-        body
-    );
-    use std::io::{Read, Write};
-    match std::net::TcpStream::connect(format!("{}:{}", host, port)) {
-        Ok(mut stream) => {
-            let timeout = u64::try_from(timeout_ms).unwrap_or(10_000).max(1);
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(timeout)));
-            let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(timeout)));
-            if stream.write_all(req.as_bytes()).is_err() {
-                return (0, String::new());
-            }
-            let mut resp = String::new();
-            let _ = stream.read_to_string(&mut resp);
-            let status = resp
-                .split_whitespace()
-                .nth(1)
-                .and_then(|value| value.parse::<i64>().ok())
-                .unwrap_or(0);
-            if let Some(i) = resp.find("\r\n\r\n") {
-                (status, resp[i + 4..].to_string())
-            } else {
-                (status, resp)
-            }
-        }
-        Err(_) => (0, String::new()),
-    }
-}
-
-fn simple_regex_match(pattern: &str, text: &str) -> bool {
-    let pat = pattern.as_bytes();
-    let txt = text.as_bytes();
-    if pat.first() == Some(&b'^') {
-        return regex_match_here(&pat[1..], txt);
-    }
-    for i in 0..=txt.len() {
-        if regex_match_here(pat, &txt[i..]) {
-            return true;
-        }
-    }
-    false
-}
-
-fn regex_char_class_matches(cc: &[u8], c: u8) -> (bool, usize) {
-    let mut negated = false;
-    let mut pos = 0;
-    if pos < cc.len() && cc[pos] == b'^' {
-        negated = true;
-        pos += 1;
-    }
-    let mut matched = false;
-    while pos < cc.len() && cc[pos] != b']' {
-        let lo = cc[pos];
-        if pos + 2 < cc.len() && cc[pos + 1] == b'-' && cc[pos + 2] != b']' {
-            let hi = cc[pos + 2];
-            if c >= lo && c <= hi {
-                matched = true;
-            }
-            pos += 3;
-        } else if lo == b'\\' && pos + 1 < cc.len() {
-            pos += 1;
-            let esc = cc[pos];
-            pos += 1;
-            match esc {
-                b'd' => {
-                    if c.is_ascii_digit() {
-                        matched = true;
-                    }
-                }
-                b'w' => {
-                    if c.is_ascii_alphanumeric() || c == b'_' {
-                        matched = true;
-                    }
-                }
-                b's' => {
-                    if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
-                        matched = true;
-                    }
-                }
-                _ => {
-                    if c == esc {
-                        matched = true;
-                    }
-                }
-            }
-        } else {
-            if c == lo {
-                matched = true;
-            }
-            pos += 1;
-        }
-    }
-    if pos < cc.len() && cc[pos] == b']' {
-        pos += 1;
-    }
-    (if negated { !matched } else { matched }, pos)
-}
-
-fn regex_match_here(pat: &[u8], txt: &[u8]) -> bool {
-    if pat.is_empty() {
-        return true;
-    }
-    if pat == b"$" {
-        return txt.is_empty();
-    }
-    if pat.len() >= 2 && pat[1] == b'*' {
-        return regex_match_star(pat[0], &pat[2..], txt);
-    }
-    if pat.len() >= 2 && pat[1] == b'+' {
-        if txt.is_empty() || (pat[0] != b'.' && pat[0] != txt[0]) {
-            return false;
-        }
-        return regex_match_star(pat[0], &pat[2..], &txt[1..]);
-    }
-    if pat.len() >= 2 && pat[1] == b'?' {
-        if regex_match_here(&pat[2..], txt) {
-            return true;
-        }
-        if !txt.is_empty() && (pat[0] == b'.' || pat[0] == txt[0]) {
-            return regex_match_here(&pat[2..], &txt[1..]);
-        }
-        return false;
-    }
-    /* Grouping: (sub-pattern) with | alternation */
-    if pat[0] == b'(' {
-        let mut depth = 1;
-        let mut p = 1;
-        while p < pat.len() && depth > 0 {
-            if pat[p] == b'(' {
-                depth += 1;
-            } else if pat[p] == b')' {
-                depth -= 1;
-            }
-            p += 1;
-        }
-        /* p is past the closing ')' */
-        let group = &pat[1..p - 1]; // exclude parens
-        let rest = &pat[p..];
-        // Check for alternation
-        let alt_pos = {
-            let mut found = None;
-            let mut ad = 0;
-            for (i, &b) in group.iter().enumerate() {
-                if b == b'(' {
-                    ad += 1;
-                } else if b == b')' {
-                    ad -= 1;
-                } else if b == b'|' && ad == 0 {
-                    found = Some(i);
-                    break;
-                }
-            }
-            found
-        };
-        if let Some(ap) = alt_pos {
-            let left = &group[..ap];
-            let right = &group[ap + 1..];
-            let mut combined = Vec::with_capacity(left.len() + rest.len());
-            combined.extend_from_slice(left);
-            combined.extend_from_slice(rest);
-            if regex_match_here(&combined, txt) {
-                return true;
-            }
-            combined.clear();
-            combined.extend_from_slice(right);
-            combined.extend_from_slice(rest);
-            return regex_match_here(&combined, txt);
-        } else {
-            let mut combined = Vec::with_capacity(group.len() + rest.len());
-            combined.extend_from_slice(group);
-            combined.extend_from_slice(rest);
-            return regex_match_here(&combined, txt);
-        }
-    }
-    /* Escape sequences: \d, \w, \s */
-    if pat[0] == b'\\' && pat.len() >= 2 {
-        let esc = pat[1];
-        let m = match esc {
-            b'd' => txt.first().is_some_and(|&c| c.is_ascii_digit()),
-            b'w' => txt
-                .first()
-                .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_'),
-            b's' => txt
-                .first()
-                .is_some_and(|&c| c == b' ' || c == b'\t' || c == b'\n' || c == b'\r'),
-            _ => txt.first().is_some_and(|&c| c == esc),
-        };
-        let after_esc = &pat[2..];
-        if !after_esc.is_empty()
-            && (after_esc[0] == b'+' || after_esc[0] == b'*' || after_esc[0] == b'?')
-        {
-            let q = after_esc[0];
-            let rest = &after_esc[1..];
-            if q == b'+' {
-                if !m || txt.is_empty() {
-                    return false;
-                }
-                // Match one or more
-                let mut i = 1;
-                loop {
-                    if regex_match_here(rest, &txt[i..]) {
-                        return true;
-                    }
-                    if i >= txt.len() {
-                        break;
-                    }
-                    let c = txt[i];
-                    let ok = match esc {
-                        b'd' => c.is_ascii_digit(),
-                        b'w' => c.is_ascii_alphanumeric() || c == b'_',
-                        b's' => c == b' ' || c == b'\t' || c == b'\n' || c == b'\r',
-                        _ => c == esc,
-                    };
-                    if !ok {
-                        break;
-                    }
-                    i += 1;
-                }
-                return false;
-            } else if q == b'*' {
-                let mut i = 0;
-                loop {
-                    if regex_match_here(rest, &txt[i..]) {
-                        return true;
-                    }
-                    if i >= txt.len() {
-                        break;
-                    }
-                    let c = txt[i];
-                    let ok = match esc {
-                        b'd' => c.is_ascii_digit(),
-                        b'w' => c.is_ascii_alphanumeric() || c == b'_',
-                        b's' => c == b' ' || c == b'\t' || c == b'\n' || c == b'\r',
-                        _ => c == esc,
-                    };
-                    if !ok {
-                        break;
-                    }
-                    i += 1;
-                }
-                return false;
-            } else {
-                // '?': zero or one
-                if m && !txt.is_empty() && regex_match_here(rest, &txt[1..]) {
-                    return true;
-                }
-                return regex_match_here(rest, txt);
-            }
-        }
-        if m && !txt.is_empty() {
-            return regex_match_here(&pat[2..], &txt[1..]);
-        }
-        return false;
-    }
-    /* Character class: [...] */
-    if pat[0] == b'[' {
-        if txt.is_empty() {
-            return false;
-        }
-        let (m, consumed) = regex_char_class_matches(&pat[1..], txt[0]);
-        // Check for quantifier after the class
-        let after_class = 1 + consumed; // skip '[' + class content
-        if after_class < pat.len()
-            && (pat[after_class] == b'+' || pat[after_class] == b'*' || pat[after_class] == b'?')
-        {
-            let q = pat[after_class];
-            let rest = &pat[after_class + 1..];
-            if q == b'+' {
-                if !m {
-                    return false;
-                }
-                let mut i = 1;
-                loop {
-                    if regex_match_here(rest, &txt[i..]) {
-                        return true;
-                    }
-                    if i >= txt.len() {
-                        break;
-                    }
-                    let (m2, _) = regex_char_class_matches(&pat[1..], txt[i]);
-                    if !m2 {
-                        break;
-                    }
-                    i += 1;
-                }
-                return false;
-            } else if q == b'*' {
-                let mut i = 0;
-                loop {
-                    if regex_match_here(rest, &txt[i..]) {
-                        return true;
-                    }
-                    if i >= txt.len() {
-                        break;
-                    }
-                    let (m2, _) = regex_char_class_matches(&pat[1..], txt[i]);
-                    if !m2 {
-                        break;
-                    }
-                    i += 1;
-                }
-                return false;
-            } else {
-                // '?': zero or one
-                if m && regex_match_here(rest, &txt[1..]) {
-                    return true;
-                }
-                return regex_match_here(rest, txt);
-            }
-        }
-        if m {
-            return regex_match_here(&pat[1 + consumed..], &txt[1..]);
-        }
-        return false;
-    }
-    if !txt.is_empty() && (pat[0] == b'.' || pat[0] == txt[0]) {
-        return regex_match_here(&pat[1..], &txt[1..]);
-    }
-    false
-}
-
-fn regex_match_star(c: u8, pat: &[u8], txt: &[u8]) -> bool {
-    let mut i = 0;
-    loop {
-        if regex_match_here(pat, &txt[i..]) {
-            return true;
-        }
-        if i >= txt.len() || (c != b'.' && txt[i] != c) {
-            return false;
-        }
-        i += 1;
-    }
-}
-
-fn regex_mpl(pat: &[u8], txt: &[u8]) -> isize {
-    if pat.is_empty() {
-        return 0;
-    }
-    if pat == b"$" {
-        return if txt.is_empty() { 0 } else { -1 };
-    }
-
-    // Grouping: (sub-pattern)
-    if pat[0] == b'(' {
-        let mut depth = 1;
-        let mut p = 1;
-        while p < pat.len() && depth > 0 {
-            if pat[p] == b'(' {
-                depth += 1;
-            } else if pat[p] == b')' {
-                depth -= 1;
-                if depth == 0 {
-                    p += 1;
-                    break;
-                }
-            }
-            p += 1;
-        }
-        let group = &pat[1..p - 1];
-        let rest = &pat[p..];
-        let alt_pos = {
-            let mut found = None;
-            let mut ad = 0;
-            for (i, &b) in group.iter().enumerate() {
-                if b == b'(' {
-                    ad += 1;
-                } else if b == b')' {
-                    ad -= 1;
-                } else if b == b'|' && ad == 0 {
-                    found = Some(i);
-                    break;
-                }
-            }
-            found
-        };
-        if let Some(ap) = alt_pos {
-            let left = &group[..ap];
-            let right = &group[ap + 1..];
-            let mut best: isize = -1;
-            for alt in &[left, right] {
-                let mut combined = Vec::with_capacity(alt.len() + rest.len());
-                combined.extend_from_slice(alt);
-                combined.extend_from_slice(rest);
-                let r = regex_mpl(&combined, txt);
-                if r >= 0 && r > best {
-                    best = r;
-                }
-            }
-            return best;
-        } else {
-            let mut combined = Vec::with_capacity(group.len() + rest.len());
-            combined.extend_from_slice(group);
-            combined.extend_from_slice(rest);
-            return regex_mpl(&combined, txt);
-        }
-    }
-
-    // Escape: \d, \w, \s
-    if pat[0] == b'\\' && pat.len() >= 2 {
-        let esc = pat[1];
-        let af = &pat[2..];
-        let m = txt.first().is_some_and(|&c| match esc {
-            b'd' => c.is_ascii_digit(),
-            b'w' => c.is_ascii_alphanumeric() || c == b'_',
-            b's' => c == b' ' || c == b'\t' || c == b'\n' || c == b'\r',
-            _ => c == esc,
-        });
-        let esc_match = |c: u8| -> bool {
-            match esc {
-                b'd' => c.is_ascii_digit(),
-                b'w' => c.is_ascii_alphanumeric() || c == b'_',
-                b's' => c == b' ' || c == b'\t' || c == b'\n' || c == b'\r',
-                _ => c == esc,
-            }
-        };
-        if !af.is_empty() && (af[0] == b'+' || af[0] == b'*' || af[0] == b'?') {
-            let q = af[0];
-            let rest = &af[1..];
-            if q == b'+' {
-                if !m {
-                    return -1;
-                }
-                let mut cnt: isize = 0;
-                let mut i = 0;
-                while i < txt.len() && esc_match(txt[i]) {
-                    cnt += 1;
-                    i += 1;
-                }
-                for c in (1..=cnt).rev() {
-                    let r = regex_mpl(rest, &txt[c as usize..]);
-                    if r >= 0 {
-                        return c + r;
-                    }
-                }
-                return -1;
-            } else if q == b'*' {
-                let mut cnt: isize = 0;
-                let mut i = 0;
-                while i < txt.len() && esc_match(txt[i]) {
-                    cnt += 1;
-                    i += 1;
-                }
-                for c in (0..=cnt).rev() {
-                    let r = regex_mpl(rest, &txt[c as usize..]);
-                    if r >= 0 {
-                        return c + r;
-                    }
-                }
-                return -1;
-            } else {
-                if m && !txt.is_empty() {
-                    let r = regex_mpl(rest, &txt[1..]);
-                    if r >= 0 {
-                        return 1 + r;
-                    }
-                }
-                return regex_mpl(rest, txt);
-            }
-        }
-        if m && !txt.is_empty() {
-            let r = regex_mpl(af, &txt[1..]);
-            if r >= 0 {
-                return 1 + r;
-            }
-        }
-        return -1;
-    }
-
-    // Character class: [...]
-    if pat[0] == b'[' {
-        if txt.is_empty() {
-            return -1;
-        }
-        let (m, consumed) = regex_char_class_matches(&pat[1..], txt[0]);
-        let after_class = 1 + consumed;
-        if after_class < pat.len()
-            && (pat[after_class] == b'+' || pat[after_class] == b'*' || pat[after_class] == b'?')
-        {
-            let q = pat[after_class];
-            let rest = &pat[after_class + 1..];
-            if q == b'+' {
-                if !m {
-                    return -1;
-                }
-                let mut cnt: isize = 0;
-                let mut i = 0;
-                while i < txt.len() {
-                    let (m2, _) = regex_char_class_matches(&pat[1..], txt[i]);
-                    if !m2 {
-                        break;
-                    }
-                    cnt += 1;
-                    i += 1;
-                }
-                for c in (1..=cnt).rev() {
-                    let r = regex_mpl(rest, &txt[c as usize..]);
-                    if r >= 0 {
-                        return c + r;
-                    }
-                }
-                return -1;
-            } else if q == b'*' {
-                let mut cnt: isize = 0;
-                let mut i = 0;
-                while i < txt.len() {
-                    let (m2, _) = regex_char_class_matches(&pat[1..], txt[i]);
-                    if !m2 {
-                        break;
-                    }
-                    cnt += 1;
-                    i += 1;
-                }
-                for c in (0..=cnt).rev() {
-                    let r = regex_mpl(rest, &txt[c as usize..]);
-                    if r >= 0 {
-                        return c + r;
-                    }
-                }
-                return -1;
-            } else {
-                if m {
-                    let r = regex_mpl(rest, &txt[1..]);
-                    if r >= 0 {
-                        return 1 + r;
-                    }
-                }
-                return regex_mpl(rest, txt);
-            }
-        }
-        if m {
-            let r = regex_mpl(&pat[1 + consumed..], &txt[1..]);
-            if r >= 0 {
-                return 1 + r;
-            }
-        }
-        return -1;
-    }
-
-    // Single char with quantifiers
-    if pat.len() >= 2 && pat[1] == b'*' {
-        let mut cnt: isize = 0;
-        let mut i = 0;
-        while i < txt.len() && (pat[0] == b'.' || txt[i] == pat[0]) {
-            cnt += 1;
-            i += 1;
-        }
-        for c in (0..=cnt).rev() {
-            let r = regex_mpl(&pat[2..], &txt[c as usize..]);
-            if r >= 0 {
-                return c + r;
-            }
-        }
-        return -1;
-    }
-    if pat.len() >= 2 && pat[1] == b'+' {
-        if txt.is_empty() || (pat[0] != b'.' && txt[0] != pat[0]) {
-            return -1;
-        }
-        let mut cnt: isize = 0;
-        let mut i = 0;
-        while i < txt.len() && (pat[0] == b'.' || txt[i] == pat[0]) {
-            cnt += 1;
-            i += 1;
-        }
-        for c in (1..=cnt).rev() {
-            let r = regex_mpl(&pat[2..], &txt[c as usize..]);
-            if r >= 0 {
-                return c + r;
-            }
-        }
-        return -1;
-    }
-    if pat.len() >= 2 && pat[1] == b'?' {
-        if !txt.is_empty() && (pat[0] == b'.' || txt[0] == pat[0]) {
-            let r = regex_mpl(&pat[2..], &txt[1..]);
-            if r >= 0 {
-                return 1 + r;
-            }
-        }
-        return regex_mpl(&pat[2..], txt);
-    }
-    // Single char, no quantifier
-    if !txt.is_empty() && (pat[0] == b'.' || txt[0] == pat[0]) {
-        let r = regex_mpl(&pat[1..], &txt[1..]);
-        if r >= 0 {
-            return 1 + r;
-        }
-    }
-    -1
-}
-
-fn simple_regex_find_all(pattern: &str, text: &str) -> Vec<String> {
-    let pat = if pattern.starts_with('^') {
-        &pattern.as_bytes()[1..]
-    } else {
-        pattern.as_bytes()
-    };
-    let txt = text.as_bytes();
-    let mut results = Vec::new();
-    let mut pos = 0;
-    while pos < txt.len() {
-        let len = regex_mpl(pat, &txt[pos..]);
-        if len > 0 {
-            results.push(String::from_utf8_lossy(&txt[pos..pos + len as usize]).to_string());
-            pos += len as usize;
-        } else {
-            pos += 1;
-        }
-    }
-    results
-}
-
-fn simple_regex_replace(pattern: &str, text: &str, replacement: &str) -> String {
-    let matches = simple_regex_find_all(pattern, text);
-    let mut result = text.to_string();
-    for m in &matches {
-        if let Some(pos) = result.find(m.as_str()) {
-            result = format!(
-                "{}{}{}",
-                &result[..pos],
-                replacement,
-                &result[pos + m.len()..]
-            );
-        }
-    }
-    result
-}
-
-fn simple_regex_replace_all(pattern: &str, text: &str, replacement: &str) -> String {
-    let mut result = text.to_string();
-    loop {
-        let before = result.clone();
-        let matches = simple_regex_find_all(pattern, &result);
-        if matches.is_empty() {
-            break;
-        }
-        for m in &matches {
-            if let Some(pos) = result.find(m.as_str()) {
-                result = format!(
-                    "{}{}{}",
-                    &result[..pos],
-                    replacement,
-                    &result[pos + m.len()..]
-                );
-            }
-        }
-        if result == before {
-            break;
-        }
-    }
-    result
+/// The regular expression in `pattern`; one that is not valid stops the program.
+fn regex_arg(pattern: &IrValue) -> Result<regex::Regex, InterpError> {
+    regex::Regex::new(&str_arg(pattern)).map_err(|msg| InterpError::Panic { msg })
 }
 
 fn days_to_ymd(mut days: i64) -> (i64, i64, i64) {
@@ -9990,65 +10512,39 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+/// The text that base64 stands for, by the rules of `iris_base64_decode`:
+/// blanks and line ends are skipped, the closing `=` may be left out, and
+/// anything else that is not base64 gives "".
 fn base64_decode(s: &str) -> String {
-    const DTABLE: [u8; 128] = {
-        let mut t = [255u8; 128];
-        let mut i = 0u8;
-        while i < 26 {
-            t[(b'A' + i) as usize] = i;
-            i += 1;
+    let mut bytes = Vec::new();
+    let (mut bits, mut digits, mut pads) = (0u32, 0usize, 0usize);
+    for c in s.bytes() {
+        let digit = match c {
+            b' ' | b'\t' | b'\n' | b'\r' => continue,
+            b'=' => {
+                pads += 1;
+                continue;
+            }
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return String::new(),
+        };
+        if pads > 0 {
+            return String::new();
         }
-        i = 0;
-        while i < 26 {
-            t[(b'a' + i) as usize] = 26 + i;
-            i += 1;
+        bits = (bits << 6) | u32::from(digit);
+        if digits % 4 != 0 {
+            bytes.push((bits >> (6 - 2 * (digits % 4))) as u8);
         }
-        i = 0;
-        while i < 10 {
-            t[(b'0' + i) as usize] = 52 + i;
-            i += 1;
-        }
-        t[b'+' as usize] = 62;
-        t[b'/' as usize] = 63;
-        t
-    };
-    let bytes: Vec<u8> = s
-        .bytes()
-        .filter(|&b| b != b'=' && b < 128 && DTABLE[b as usize] != 255)
-        .collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + 3 < bytes.len() {
-        let (a, b, c, d) = (
-            DTABLE[bytes[i] as usize] as u32,
-            DTABLE[bytes[i + 1] as usize] as u32,
-            DTABLE[bytes[i + 2] as usize] as u32,
-            DTABLE[bytes[i + 3] as usize] as u32,
-        );
-        let triple = (a << 18) | (b << 12) | (c << 6) | d;
-        out.push((triple >> 16) as u8);
-        out.push((triple >> 8) as u8);
-        out.push(triple as u8);
-        i += 4;
+        digits += 1;
     }
-    if i + 2 < bytes.len() {
-        let (a, b, c) = (
-            DTABLE[bytes[i] as usize] as u32,
-            DTABLE[bytes[i + 1] as usize] as u32,
-            DTABLE[bytes[i + 2] as usize] as u32,
-        );
-        let triple = (a << 18) | (b << 12) | (c << 6);
-        out.push((triple >> 16) as u8);
-        out.push((triple >> 8) as u8);
-    } else if i + 1 < bytes.len() {
-        let (a, b) = (
-            DTABLE[bytes[i] as usize] as u32,
-            DTABLE[bytes[i + 1] as usize] as u32,
-        );
-        let triple = (a << 18) | (b << 12);
-        out.push((triple >> 16) as u8);
+    if digits % 4 == 1 || pads > 2 || (pads > 0 && (digits + pads) % 4 != 0) {
+        return String::new();
     }
-    String::from_utf8_lossy(&out).to_string()
+    String::from_utf8_lossy(&bytes).to_string()
 }
 
 // ---------------------------------------------------------------------------

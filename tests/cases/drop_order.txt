@@ -1,0 +1,4310 @@
+Values with `impl Drop`: each is dropped once, where its owner ends, wherever it is kept.
+
+=== argument temporary
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+def look(h: &H) -> i64 { h.g.id }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+
+def go() {
+    println(look(&mkh(1)))
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+1
+after
+end
+exit
+
+=== argument temporary list
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def mkl(n: i64) -> list<G> { list(mk(n), mk(n + 1)) }
+
+def go() {
+    println(list_len(mkl(1)))
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+drop 2
+2
+after
+end
+exit
+
+=== `"exit"`
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+
+def go() {
+    val a = [mk(1), mk(2)]
+    println(a[0].id)
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+1
+end
+drop 1
+drop 2
+exit
+
+=== arrmove
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+record HH { h: H }
+choice W { A(G), B, C(i64, G) }
+def eat(g: G) -> i64 { g.id }
+def eath(h: H) -> i64 { h.g.id }
+def look(h: &H) -> i64 { h.g.id }
+def eatl(xs: list<G>) -> i64 { list_len(xs) }
+def lookl(xs: &list<G>) -> i64 { list_len(xs) }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+def mkl(n: i64) -> list<G> { list(mk(n), mk(n + 1)) }
+def mko(n: i64) -> option<G> { if n > 0 { some(mk(n)) } else { none() } }
+def mkr(n: i64) -> result<G, str> { if n > 0 { ok(mk(n)) } else { err("neg") } }
+def idt[T](x: T) -> T { x }
+
+def go() {
+    val a = [mk(1), mk(2)]
+    val g = a[0]
+    println(g.id)
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- refused
+E0507 at 35:13: cannot move `G` out of an array, which still owns it
+
+=== `"exit"` (2)
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+def look(h: &H) -> i64 { h.g.id }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+
+def go() {
+    val h = mkh(1)
+    println(look(&h))
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+1
+after
+end
+drop 1
+exit
+
+=== borrowl
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def lookl(xs: &list<G>) -> i64 { list_len(xs) }
+def mkl(n: i64) -> list<G> { list(mk(n), mk(n + 1)) }
+
+def go() {
+    val xs = mkl(1)
+    println(lookl(&xs))
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+2
+after
+end
+drop 1
+drop 2
+exit
+
+=== `"exit"` (3)
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+record HH { h: H }
+choice W { A(G), B, C(i64, G) }
+def eat(g: G) -> i64 { g.id }
+def eath(h: H) -> i64 { h.g.id }
+def look(h: &H) -> i64 { h.g.id }
+def eatl(xs: list<G>) -> i64 { list_len(xs) }
+def lookl(xs: &list<G>) -> i64 { list_len(xs) }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+def mkl(n: i64) -> list<G> { list(mk(n), mk(n + 1)) }
+def mko(n: i64) -> option<G> { if n > 0 { some(mk(n)) } else { none() } }
+def mkr(n: i64) -> result<G, str> { if n > 0 { ok(mk(n)) } else { err("neg") } }
+def idt[T](x: T) -> T { x }
+
+def go() {
+    val h = mkh(1)
+    val j = h.clone()
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- refused
+E0277 at 35:13: `%G` implements `Drop` and cannot be cloned automatically
+
+=== closure
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+
+def go() {
+    val h = mkh(1)
+    val f = |x: i64| x + h.k
+    println(f(1))
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+2
+end
+drop 1
+exit
+
+=== `"exit"` (4)
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def mkl(n: i64) -> list<G> { list(mk(n), mk(n + 1)) }
+
+def go() {
+    val xs = mkl(1)
+    val ys = list_concat(xs, mkl(5))
+    println(list_len(ys))
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+4
+end
+drop 5
+drop 6
+drop 1
+drop 2
+exit
+
+=== move on one path
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+def eath(h: H) -> i64 { h.g.id }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+
+def go() {
+    val c = 1 > 0
+    val h = mkh(1)
+    if c { println(eath(h)) }
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+1
+after
+end
+exit
+
+=== discarded record
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+
+def go() {
+    mkh(1);
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+after
+end
+exit
+
+=== discarded list
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def mkl(n: i64) -> list<G> { list(mk(n), mk(n + 1)) }
+
+def go() {
+    mkl(1);
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+drop 2
+after
+end
+exit
+
+=== discarded option
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def mko(n: i64) -> option<G> { if n > 0 { some(mk(n)) } else { none() } }
+
+def go() {
+    mko(1);
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+after
+end
+exit
+
+=== trait object
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+
+def go() {
+    val d: dyn Named = mk(1)
+    println(d.nm())
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+1
+end
+drop 1
+exit
+
+=== list of trait objects
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+
+def go() {
+    val ds: list<dyn Named> = list(mk(1), mk(2))
+    println(list_len(ds))
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+2
+end
+drop 1
+drop 2
+exit
+
+=== field moved out
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+
+def go() {
+    val h = mkh(1)
+    val g = h.g
+    println(g.id)
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+1
+end
+drop 1
+exit
+
+=== field moved out then used
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+
+def go() {
+    val h = mkh(1)
+    val g = h.g
+    println(h.k)
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+1
+end
+drop 1
+exit
+
+=== loop over a list
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def mkl(n: i64) -> list<G> { list(mk(n), mk(n + 1)) }
+
+def go() {
+    val xs = mkl(1)
+    for g in xs { println(g.id) }
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+1
+2
+after
+end
+drop 1
+drop 2
+exit
+
+=== element used in a loop
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def mkl(n: i64) -> list<G> { list(mk(n), mk(n + 1)) }
+
+def go() {
+    val xs = mkl(1)
+    for g in xs { println(g.id) }
+    println(list_len(xs))
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+1
+2
+2
+end
+drop 1
+drop 2
+exit
+
+=== generic
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+def idt[T](x: T) -> T { x }
+
+def go() {
+    val h = idt(mkh(1))
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+after
+end
+drop 1
+exit
+
+=== `"exit"` (5)
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+record HH { h: H }
+choice W { A(G), B, C(i64, G) }
+def eat(g: G) -> i64 { g.id }
+def eath(h: H) -> i64 { h.g.id }
+def look(h: &H) -> i64 { h.g.id }
+def eatl(xs: list<G>) -> i64 { list_len(xs) }
+def lookl(xs: &list<G>) -> i64 { list_len(xs) }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+def mkl(n: i64) -> list<G> { list(mk(n), mk(n + 1)) }
+def mko(n: i64) -> option<G> { if n > 0 { some(mk(n)) } else { none() } }
+def mkr(n: i64) -> result<G, str> { if n > 0 { ok(mk(n)) } else { err("neg") } }
+def idt[T](x: T) -> T { x }
+
+def go() {
+    val xs = mkl(1)
+    val g = list_get(xs, 0)
+    println(g.id)
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- refused
+E0507 at 35:13: cannot move `G` out of a list, which still owns it
+
+=== field of a field
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+record HH { h: H }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+
+def go() {
+    val z = HH { h: mkh(1) }
+    val h = z.h
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+after
+end
+drop 1
+exit
+
+=== if let
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def mko(n: i64) -> option<G> { if n > 0 { some(mk(n)) } else { none() } }
+
+def go() {
+    val o = mko(1)
+    if let some(g) = o { println(g.id) }
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+1
+after
+end
+drop 1
+exit
+
+=== value of an if
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+def mkl(n: i64) -> list<G> { list(mk(n), mk(n + 1)) }
+
+def go() {
+    val c = list_len(mkl(7)) > 0
+    val h = if c { mkh(1) } else { mkh(2) }
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 7
+drop 8
+after
+end
+drop 1
+exit
+
+=== `"exit"` (6)
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+record HH { h: H }
+choice W { A(G), B, C(i64, G) }
+def eat(g: G) -> i64 { g.id }
+def eath(h: H) -> i64 { h.g.id }
+def look(h: &H) -> i64 { h.g.id }
+def eatl(xs: list<G>) -> i64 { list_len(xs) }
+def lookl(xs: &list<G>) -> i64 { list_len(xs) }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+def mkl(n: i64) -> list<G> { list(mk(n), mk(n + 1)) }
+def mko(n: i64) -> option<G> { if n > 0 { some(mk(n)) } else { none() } }
+def mkr(n: i64) -> result<G, str> { if n > 0 { ok(mk(n)) } else { err("neg") } }
+def idt[T](x: T) -> T { x }
+
+def go() {
+    val xs = mkl(1)
+    val g = xs[0]
+    println(g.id)
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- refused
+E0507 at 35:13: cannot move `G` out of a list, which still owns it
+
+=== indexfield
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def mkl(n: i64) -> list<G> { list(mk(n), mk(n + 1)) }
+
+def go() {
+    val xs = mkl(1)
+    println(xs[0].id)
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+1
+end
+drop 1
+drop 2
+exit
+
+=== value bound to _
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+
+def go() {
+    val _ = mkh(1)
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+after
+end
+drop 1
+exit
+
+=== list set
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def mkl(n: i64) -> list<G> { list(mk(n), mk(n + 1)) }
+
+def go() {
+    val xs = mkl(1)
+    list_set(xs, 0, mk(9))
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+after
+end
+drop 9
+drop 2
+exit
+
+=== `"exit"` (7)
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+
+def go() {
+    for i in 1..4 {
+        val h = mkh(i)
+        if i == 2 {
+            continue
+        }
+        println(i)
+    }
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+1
+drop 1
+drop 2
+3
+drop 3
+after
+end
+exit
+
+=== map get
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+record HH { h: H }
+choice W { A(G), B, C(i64, G) }
+def eat(g: G) -> i64 { g.id }
+def eath(h: H) -> i64 { h.g.id }
+def look(h: &H) -> i64 { h.g.id }
+def eatl(xs: list<G>) -> i64 { list_len(xs) }
+def lookl(xs: &list<G>) -> i64 { list_len(xs) }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+def mkl(n: i64) -> list<G> { list(mk(n), mk(n + 1)) }
+def mko(n: i64) -> option<G> { if n > 0 { some(mk(n)) } else { none() } }
+def mkr(n: i64) -> result<G, str> { if n > 0 { ok(mk(n)) } else { err("neg") } }
+def idt[T](x: T) -> T { x }
+
+def go() {
+    val m: map<str, G> = map()
+    map_set(m, "a", mk(1))
+    val g = unwrap(map_get(m, "a"))
+    println(g.id)
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- refused
+E0507 at 36:13: cannot move `G` out of a map, which still owns it
+
+=== map remove
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+
+def go() {
+    val m: map<str, G> = map()
+    map_set(m, "a", mk(1))
+    map_remove(m, "a")
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+after
+end
+exit
+
+=== map set
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+
+def go() {
+    val m: map<str, G> = map()
+    map_set(m, "a", mk(1))
+    map_set(m, "a", mk(2))
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+after
+end
+drop 2
+exit
+
+=== `"exit"` (8)
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+
+def go() {
+    val g = mk(1)
+    val h = H { g: g, k: 1 }
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+after
+end
+drop 1
+exit
+
+=== ok value
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def mkr(n: i64) -> result<G, str> { if n > 0 { ok(mk(n)) } else { err("neg") } }
+
+def go() {
+    val r = mkr(1)
+    println(is_ok(r))
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+true
+end
+drop 1
+exit
+
+=== parameter
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+def eath(h: H) -> i64 { h.g.id }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+
+def go() {
+    val h = mkh(1)
+    println(eath(h))
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+1
+after
+end
+exit
+
+=== list parameter
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def eatl(xs: list<G>) -> i64 { list_len(xs) }
+def mkl(n: i64) -> list<G> { list(mk(n), mk(n + 1)) }
+
+def go() {
+    val xs = mkl(1)
+    println(eatl(xs))
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+drop 2
+2
+after
+end
+exit
+
+=== `"exit"` (9)
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def mkl(n: i64) -> list<G> { list(mk(n), mk(n + 1)) }
+
+def go() {
+    val xs = mkl(1)
+    val g = list_pop(xs)
+    println("popped")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+popped
+end
+drop 2
+drop 1
+exit
+
+=== `"exit"` (10)
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+
+def go() {
+    val xs: list<G> = list()
+    val g = mk(1)
+    list_push(xs, g)
+    println(list_len(xs))
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+1
+end
+drop 1
+exit
+
+=== push then use
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+record HH { h: H }
+choice W { A(G), B, C(i64, G) }
+def eat(g: G) -> i64 { g.id }
+def eath(h: H) -> i64 { h.g.id }
+def look(h: &H) -> i64 { h.g.id }
+def eatl(xs: list<G>) -> i64 { list_len(xs) }
+def lookl(xs: &list<G>) -> i64 { list_len(xs) }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+def mkl(n: i64) -> list<G> { list(mk(n), mk(n + 1)) }
+def mko(n: i64) -> option<G> { if n > 0 { some(mk(n)) } else { none() } }
+def mkr(n: i64) -> result<G, str> { if n > 0 { ok(mk(n)) } else { err("neg") } }
+def idt[T](x: T) -> T { x }
+
+def go() {
+    val xs: list<G> = list()
+    val g = mk(1)
+    list_push(xs, g)
+    println(g.id)
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- refused
+E0382 at 37:13: use of moved value `g`
+
+=== field assigned again
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+
+def go() {
+    var h = mkh(1)
+    h.g = mk(9)
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+after
+end
+drop 9
+exit
+
+=== whole record assigned again
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+
+def go() {
+    var h = mkh(1)
+    h = mkh(9)
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+after
+end
+drop 9
+exit
+
+=== element of the list pushed again
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+record HH { h: H }
+choice W { A(G), B, C(i64, G) }
+def eat(g: G) -> i64 { g.id }
+def eath(h: H) -> i64 { h.g.id }
+def look(h: &H) -> i64 { h.g.id }
+def eatl(xs: list<G>) -> i64 { list_len(xs) }
+def lookl(xs: &list<G>) -> i64 { list_len(xs) }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+def mkl(n: i64) -> list<G> { list(mk(n), mk(n + 1)) }
+def mko(n: i64) -> option<G> { if n > 0 { some(mk(n)) } else { none() } }
+def mkr(n: i64) -> result<G, str> { if n > 0 { ok(mk(n)) } else { err("neg") } }
+def idt[T](x: T) -> T { x }
+
+def go() {
+    val xs = mkl(1)
+    list_push(xs, xs[0])
+    println(list_len(xs))
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- refused
+E0507 at 35:19: cannot move `G` out of a list, which still owns it
+
+=== `"exit"` (11)
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+
+def go() {
+    val c: chan<G> = channel()
+    send(c, mk(1))
+    println("sent")
+    val g = recv(c)
+    println(g.id)
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+sent
+1
+end
+drop 1
+exit
+
+=== assign by index
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def mkl(n: i64) -> list<G> { list(mk(n), mk(n + 1)) }
+
+def go() {
+    val xs = mkl(1)
+    xs[0] = mk(9)
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+after
+end
+drop 9
+drop 2
+exit
+
+=== `"exit"` (12)
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def mkl(n: i64) -> list<G> { list(mk(n), mk(n + 1)) }
+
+def go() {
+    val xs = mkl(1)
+    val ys = list_slice(xs, 0, 1)
+    println(list_len(ys))
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+1
+end
+drop 1
+drop 2
+exit
+
+=== tuple taken apart
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+
+def go() {
+    val t = (mk(1), mk(2))
+    val (a, b) = t
+    println(a.id)
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+1
+end
+drop 2
+drop 1
+exit
+
+=== `"exit"` (13)
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def mko(n: i64) -> option<G> { if n > 0 { some(mk(n)) } else { none() } }
+
+def go() {
+    val o = mko(1)
+    val g = unwrap(o)
+    println(g.id)
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+1
+end
+drop 1
+exit
+
+=== unwrapuse
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def mko(n: i64) -> option<G> { if n > 0 { some(mk(n)) } else { none() } }
+
+def go() {
+    val o = mko(1)
+    val g = unwrap(o)
+    println(is_some(o))
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+true
+end
+drop 1
+exit
+
+=== variant
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+choice W { A(G), B, C(i64, G) }
+
+def go() {
+    val w = W.A(mk(1))
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+after
+end
+drop 1
+exit
+
+=== variant moved
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+choice W { A(G), B, C(i64, G) }
+
+def go() {
+    val w = W.C(3, mk(1))
+    when w {
+        W.A(g) => println(g.id),
+        W.B => println("b"),
+        W.C(n, g) => println(n + g.id)
+    }
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+4
+after
+end
+drop 1
+exit
+
+=== when moves the payload
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def eat(g: G) -> i64 { g.id }
+def mko(n: i64) -> option<G> { if n > 0 { some(mk(n)) } else { none() } }
+
+def go() {
+    val o = mko(1)
+    when o {
+        some(g) => println(eat(g)),
+        none => println("none")
+    }
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+1
+after
+end
+exit
+
+=== when moves
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def mko(n: i64) -> option<G> { if n > 0 { some(mk(n)) } else { none() } }
+
+def go() {
+    val o = mko(1)
+    val xs: list<G> = list()
+    when o {
+        some(g) => list_push(xs, g),
+        none => println("none")
+    }
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+after
+end
+drop 1
+exit
+
+=== when on some
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def mko(n: i64) -> option<G> { if n > 0 { some(mk(n)) } else { none() } }
+
+def go() {
+    val o = mko(1)
+    when o {
+        some(g) => println(g.id),
+        none => println("none")
+    }
+    println("after")
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+1
+after
+end
+drop 1
+exit
+
+=== when on some then use
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def mko(n: i64) -> option<G> { if n > 0 { some(mk(n)) } else { none() } }
+
+def go() {
+    val o = mko(1)
+    when o {
+        some(g) => println(g.id),
+        none => println("none")
+    }
+    println(is_some(o))
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+1
+true
+end
+drop 1
+exit
+
+=== `a[0].nm() + a[1].nm()`
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record A { v: i64 }
+record Z { v: i64, w: str }
+
+impl Named for A {
+    def nm(self: &A) -> i64 { self.v }
+}
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def main() -> i64 {
+    var a: [dyn Named; 2] = [A { v: 1 }, z(1)]
+    a[0] = z(3)
+    println(a[0].nm() + a[1].nm())
+    0
+}
+--- prints
+40
+
+=== capture
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record A { v: i64 }
+record Z { v: i64, w: str }
+
+impl Named for A {
+    def nm(self: &A) -> i64 { self.v }
+}
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def main() -> i64 {
+    var d: dyn Named = A { v: 1 }
+    val f = || {
+        d = z(2)
+    }
+    f()
+    println(d.nm())
+    0
+}
+--- prints
+1
+
+=== channel
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record Z { v: i64, w: str }
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def main() -> i64 {
+    val c: chan<dyn Named> = channel()
+    send(c, z(3))
+    println(recv(c).nm())
+    0
+}
+--- prints
+30
+
+=== default operator
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record Z { v: i64, w: str }
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def main() -> i64 {
+    val o: option<dyn Named> = none
+    val d: dyn Named = o ?? z(6)
+    println(d.nm())
+    0
+}
+--- prints
+60
+
+=== default
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record A { v: i64 }
+
+impl Named for A {
+    def nm(self: &A) -> i64 { self.v }
+}
+
+def main() -> i64 {
+    println(A { v: 3 }.nm())
+    0
+}
+--- prints
+3
+
+=== `b.d.nm()`
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record A { v: i64 }
+record Z { v: i64, w: str }
+
+impl Named for A {
+    def nm(self: &A) -> i64 { self.v }
+}
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+record B { d: dyn Named, k: i64 }
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def main() -> i64 {
+    var b = B { d: A { v: 1 }, k: 2 }
+    b.d = z(2)
+    println(b.d.nm())
+    0
+}
+--- prints
+20
+
+=== field lent
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record A { v: i64 }
+record Z { v: i64, w: str }
+
+impl Named for A {
+    def nm(self: &A) -> i64 { self.v }
+}
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+record B { d: dyn Named, k: i64 }
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def setd(r: &mut dyn Named) {
+    *r = z(4)
+}
+
+def main() -> i64 {
+    var b = B { d: A { v: 1 }, k: 2 }
+    setd(&mut b.d)
+    println(b.d.nm())
+    0
+}
+--- prints
+40
+
+=== borrow of a field
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record A { v: i64 }
+record Z { v: i64, w: str }
+
+impl Named for A {
+    def nm(self: &A) -> i64 { self.v }
+}
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+record B { d: dyn Named, k: i64 }
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def setb(r: &mut B) {
+    r.d = z(5)
+}
+
+def main() -> i64 {
+    var b = B { d: A { v: 1 }, k: 2 }
+    setb(&mut b)
+    println(b.d.nm())
+    0
+}
+--- prints
+50
+
+=== if branch
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record A { v: i64 }
+record Z { v: i64, w: str }
+
+impl Named for A {
+    def nm(self: &A) -> i64 { self.v }
+}
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def main() -> i64 {
+    val c = 1
+    var d: dyn Named = if c > 0 { A { v: 1 } } else { z(1) }
+    d = if c > 0 { z(2) } else { A { v: 1 } }
+    println(d.nm())
+    0
+}
+--- prints
+20
+
+=== `xs[0].nm()`
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record A { v: i64 }
+record Z { v: i64, w: str }
+
+impl Named for A {
+    def nm(self: &A) -> i64 { self.v }
+}
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def main() -> i64 {
+    var xs: list<dyn Named> = list(A { v: 1 }, z(1))
+    xs[0] = z(3)
+    println(xs[0].nm())
+    0
+}
+--- prints
+30
+
+=== `d.nm()`
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record A { v: i64 }
+record Z { v: i64, w: str }
+
+impl Named for A {
+    def nm(self: &A) -> i64 { self.v }
+}
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def main() -> i64 {
+    var d: dyn Named = A { v: 1 }
+    var i = 0
+    while i < 3 {
+        if i == 1 {
+            d = z(i)
+        } else {
+            d = A { v: 5 }
+        }
+        i += 1
+    }
+    println(d.nm())
+    0
+}
+--- prints
+5
+
+=== list set (2)
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record A { v: i64 }
+record Z { v: i64, w: str }
+
+impl Named for A {
+    def nm(self: &A) -> i64 { self.v }
+}
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def main() -> i64 {
+    var xs: list<dyn Named> = list(A { v: 1 }, z(1))
+    list_set(xs, 0, z(3))
+    list_push(xs, z(4))
+    list_insert(xs, 0, A { v: 7 })
+    var t = 0
+    for x in xs {
+        t = t * 100 + x.nm()
+    }
+    println(t)
+    0
+}
+--- prints
+7301040
+
+=== map default
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record A { v: i64 }
+record Z { v: i64, w: str }
+
+impl Named for A {
+    def nm(self: &A) -> i64 { self.v }
+}
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def main() -> i64 {
+    val m: map<str, dyn Named> = map()
+    map_set(m, "a", z(3))
+    map_set(m, "b", A { v: 2 })
+    when map_get(m, "a") {
+        some(d) => println(d.nm()),
+        none => println(0)
+    }
+    0
+}
+--- prints
+30
+
+=== map index
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record A { v: i64 }
+record Z { v: i64, w: str }
+
+impl Named for A {
+    def nm(self: &A) -> i64 { self.v }
+}
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+record B { d: dyn Named, k: i64 }
+record BL { ds: list<dyn Named>, o: option<dyn Named> }
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def setd(r: &mut dyn Named) {
+    *r = z(4)
+}
+
+def setb(r: &mut B) {
+    r.d = z(5)
+}
+
+var gd: dyn Named = A { v: 1 }
+
+def main() -> i64 {
+    var m: map<str, dyn Named> = map()
+    m["a"] = z(3)
+    println(m["a"].nm())
+    0
+}
+--- refused
+E0124 at 32:5: a map cannot be indexed with `[]`; this is `map<str, dyn Named>`
+
+=== mutable borrow
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record A { v: i64 }
+record Z { v: i64, w: str }
+
+impl Named for A {
+    def nm(self: &A) -> i64 { self.v }
+}
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def setd(r: &mut dyn Named) {
+    *r = z(4)
+}
+
+def main() -> i64 {
+    var d: dyn Named = A { v: 1 }
+    setd(&mut d)
+    println(d.nm())
+    0
+}
+--- prints
+40
+
+=== `if let some(d) = o { println(d.nm()) }`
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record Z { v: i64, w: str }
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def main() -> i64 {
+    var o: option<dyn Named> = none
+    o = some(z(3))
+    if let some(d) = o { println(d.nm()) }
+    0
+}
+--- prints
+30
+
+=== option in a field
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record A { v: i64 }
+record Z { v: i64, w: str }
+
+impl Named for A {
+    def nm(self: &A) -> i64 { self.v }
+}
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+record BL { ds: list<dyn Named>, o: option<dyn Named> }
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def main() -> i64 {
+    var b = BL { ds: list(), o: none }
+    b.o = some(z(3))
+    b.ds = list(z(1), A { v: 2 })
+    list_push(b.ds, z(9))
+    if let some(d) = b.o { println(d.nm()) }
+    println(b.ds[0].nm() + b.ds[1].nm() + b.ds[2].nm())
+    0
+}
+--- prints
+30
+102
+
+=== `err(e) => println(e)`
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record Z { v: i64, w: str }
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def main() -> i64 {
+    val r: result<dyn Named, str> = ok(z(3))
+    when r {
+        ok(d) => println(d.nm()),
+        err(e) => println(e)
+    }
+    0
+}
+--- prints
+30
+
+=== same trait object
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record A { v: i64 }
+record Z { v: i64, w: str }
+
+impl Named for A {
+    def nm(self: &A) -> i64 { self.v }
+}
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def main() -> i64 {
+    var d: dyn Named = A { v: 1 }
+    val e: dyn Named = z(3)
+    d = e
+    println(d.nm())
+    0
+}
+--- prints
+30
+
+=== program state
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record A { v: i64 }
+record Z { v: i64, w: str }
+
+impl Named for A {
+    def nm(self: &A) -> i64 { self.v }
+}
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+var gd: dyn Named = A { v: 1 }
+
+def main() -> i64 {
+    gd = z(2)
+    println(gd.nm())
+    0
+}
+--- prints
+20
+
+=== `t.0.nm()`
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record A { v: i64 }
+record Z { v: i64, w: str }
+
+impl Named for A {
+    def nm(self: &A) -> i64 { self.v }
+}
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def main() -> i64 {
+    var t: (dyn Named, i64) = (A { v: 1 }, 2)
+    t.0 = z(3)
+    println(t.0.nm())
+    0
+}
+--- prints
+30
+
+=== variable
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record A { v: i64 }
+record Z { v: i64, w: str }
+
+impl Named for A {
+    def nm(self: &A) -> i64 { self.v }
+}
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def main() -> i64 {
+    var d: dyn Named = A { v: 1 }
+    d = z(2)
+    println(d.nm())
+    0
+}
+--- prints
+20
+
+=== variable in if
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record A { v: i64 }
+record Z { v: i64, w: str }
+
+impl Named for A {
+    def nm(self: &A) -> i64 { self.v }
+}
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def main() -> i64 {
+    var d: dyn Named = A { v: 1 }
+    if d.nm() == 1 {
+        d = z(2)
+    }
+    println(d.nm())
+    0
+}
+--- prints
+20
+
+=== variable in when
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record A { v: i64 }
+record Z { v: i64, w: str }
+
+impl Named for A {
+    def nm(self: &A) -> i64 { self.v }
+}
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v * 10 }
+}
+
+def z(n: i64) -> Z { Z { v: n, w: "z" } }
+
+def main() -> i64 {
+    var d: dyn Named = A { v: 1 }
+    when d.nm() {
+        1 => {
+            d = z(2)
+        }
+        _ => {}
+    }
+    println(d.nm())
+    0
+}
+--- prints
+20
+
+=== `g(3).v + g(0).v`
+--- main.iris
+record R { v: i64 }
+def f(n: i64) -> result<R, str> { if n > 0 { ok(R { v: n }) } else { err("x") } }
+
+def g(n: i64) -> R {
+    when f(n) {
+        ok(r) => {
+            return r
+        }
+        err(_) => {
+            return R { v: 7 }
+        }
+    }
+}
+
+def main() -> i64 {
+    println(g(3).v + g(0).v)
+    0
+}
+--- prints
+10
+
+=== `g(3).v + g(0).v` (2)
+--- main.iris
+record R { v: i64 }
+
+def g(n: i64) -> R {
+    if n > 0 {
+        return R { v: n }
+    } else {
+        return R { v: 7 }
+    }
+}
+
+def main() -> i64 {
+    println(g(3).v + g(0).v)
+    0
+}
+--- prints
+10
+
+=== `g(3) + g(0) + h(C.A) + h(C.B)`
+--- main.iris
+def g(n: i64) -> str {
+    when n {
+        0 => {
+            return "zero"
+        }
+        _ => {
+            return "more"
+        }
+    }
+}
+
+choice C { A, B }
+
+def h(c: C) -> str {
+    when c {
+        C.A => {
+            return "a"
+        }
+        C.B => {
+            return "b"
+        }
+    }
+}
+
+def main() -> i64 {
+    println(g(3) + g(0) + h(C.A) + h(C.B))
+    0
+}
+--- prints
+morezeroab
+
+=== continue with a step
+--- main.iris
+def go() {
+    var t = 0
+    for i in 0..10 by 3 {
+        if i == 3 {
+            continue
+        }
+        t = t * 100 + i
+    }
+    println(t)
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+609
+exit
+
+=== continue with a variable step
+--- main.iris
+def go() {
+    var s = 4
+    var t = 0
+    for i in 0..12 by s {
+        s = 1
+        if i == 4 {
+            continue
+        }
+        t = t * 100 + i + 1
+    }
+    println(t)
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+109
+exit
+
+=== `a + b`
+--- main.iris
+trait Log {
+    def put(self: &Self, n: i64) -> i64
+}
+
+record A { k: i64 }
+
+impl Log for A {
+    def put(self: &A, n: i64) -> i64 {
+        println(f"A{self.k} {n}")
+        n
+    }
+}
+
+def go(d: &dyn Log) {
+    d.put(1)
+    val x = d.put(2)
+    d.put(3);
+}
+
+def main() -> i64 {
+    val d: dyn Log = A { k: 5 }
+    d.put(0);
+    go(&d)
+    for i in 0..3 {
+        d.put(7);
+    }
+    val a = d.put(8)
+    val b = d.put(8)
+    println(a + b)
+    0
+}
+--- prints
+A5 0
+A5 1
+A5 2
+A5 3
+A5 7
+A5 7
+A5 7
+A5 8
+A5 8
+16
+
+=== guard that assigns
+--- main.iris
+def go() {
+    var n = 0
+    val v = when 5 {
+        x @ _ if {
+            n = n + 1
+            x > 9
+        } => 1,
+        x @ _ if {
+            n = n + 10
+            x > 3
+        } => 2,
+        _ => 3
+    }
+    println(v)
+    println(n)
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+2
+11
+exit
+
+=== `f(1) + f(0)`
+--- main.iris
+def main() -> i64 {
+    val f = |x: i64| {
+        if x > 0 {
+            return "a"
+        } else {
+            return "b"
+        }
+    }
+    println(f(1) + f(0))
+    0
+}
+--- prints
+ab
+
+=== `list_len(h.xs)`
+--- main.iris
+record H { xs: list<i64>, s: str }
+
+def setx(h: &mut H, v: list<i64>) {
+    h.xs = v
+    list_push(v, 9)
+}
+
+def main() -> i64 {
+    var h = H { xs: list(), s: "a" }
+    val ys: list<i64> = list(1)
+    h.xs = ys
+    list_push(ys, 2)
+    println(list_len(h.xs))
+    var t = (list(1), 2)
+    val zs: list<i64> = list(5)
+    t.0 = zs
+    list_push(zs, 1)
+    println(list_len(t.0))
+    var ls: list<list<i64>> = list(list(1))
+    val ws: list<i64> = list(7)
+    ls[0] = ws
+    list_push(ws, 1)
+    println(list_len(ls[0]))
+    val vs: list<i64> = list(7)
+    setx(&mut h, vs)
+    println(list_len(h.xs))
+    0
+}
+--- refused
+E0382 at 5:15: use of moved value `v`
+
+=== named arm
+--- main.iris
+def go() {
+    val o: option<i64> = some(4)
+    println(when o {
+        some(5) => 1,
+        other @ _ => unwrap(other) + 10
+    })
+    val r: result<i64, str> = err("no")
+    println(when r {
+        ok(v) => "ok",
+        whole @ _ => unwrap_err(whole)
+    })
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+14
+no
+exit
+
+=== `f(1) + g(1) + g(0)`
+--- main.iris
+def f(n: i64) -> str {
+    if n > 0 {
+        return "a"
+    } else {
+        panic("no")
+    }
+}
+
+def g(n: i64) -> str {
+    if n > 0 {
+        "a"
+    } else {
+        return "b"
+    }
+}
+
+def main() -> i64 {
+    println(f(1) + g(1) + g(0))
+    0
+}
+--- prints
+aab
+
+=== `list_len(list_slice(xs, 2, 1))`
+--- main.iris
+def main() -> i64 {
+    val xs: list<i64> = list(1, 2, 3)
+    println(list_len(list_slice(xs, 0, 100)))
+    println(list_len(list_slice(xs, 0 - 2, 2)))
+    println(list_len(list_slice(xs, 2, 1)))
+    0
+}
+--- prints
+3
+2
+0
+
+=== channel owns
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+
+impl G {
+    def peek(self: &G) -> i64 { self.id }
+    def gone(self: G) -> i64 { self.id }
+}
+
+def go() {
+    val ch: chan<G> = channel()
+    send(ch, mk(1))
+    val g = recv(ch)
+    println(g.id)
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+1
+end
+drop 1
+exit
+
+=== clone owns
+--- main.iris
+record K { id: i64 }
+
+impl Drop for K {
+    def drop(self: K) -> i64 {
+        println(f"dropK {self.id}")
+        0
+    }
+}
+
+impl Clone for K {
+    def clone(self: &K) -> K { K { id: self.id + 1 } }
+}
+
+def go() {
+    val a = K { id: 3 }
+    val b = a.clone()
+    println(a.id + b.id)
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+7
+end
+dropK 4
+dropK 3
+exit
+
+=== `"exit"` (14)
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+
+impl G {
+    def peek(self: &G) -> i64 { self.id }
+    def gone(self: G) -> i64 { self.id }
+}
+
+def go() {
+    val g = mk(1)
+    defer println("deferred")
+    val h = mk(2)
+    println("body")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+body
+drop 2
+deferred
+drop 1
+exit
+
+=== drop at break
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+
+impl G {
+    def peek(self: &G) -> i64 { self.id }
+    def gone(self: G) -> i64 { self.id }
+}
+
+def go() {
+    for i in 0..5 {
+        val g = mk(i)
+        if i == 1 {
+            continue
+        }
+        if i == 3 {
+            break
+        }
+        println(g.id)
+    }
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+0
+drop 0
+drop 1
+2
+drop 2
+drop 3
+end
+exit
+
+=== nested drop
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+
+impl G {
+    def peek(self: &G) -> i64 { self.id }
+    def gone(self: G) -> i64 { self.id }
+}
+
+def go() {
+    for i in 0..2 {
+        val a = mk(i)
+        for j in 0..2 {
+            val b = mk(10 + j)
+            if j == 1 {
+                break
+            }
+            println(a.id + b.id)
+        }
+    }
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+10
+drop 10
+drop 11
+drop 0
+11
+drop 10
+drop 11
+drop 1
+end
+exit
+
+=== trait object assigned again
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+
+impl G {
+    def peek(self: &G) -> i64 { self.id }
+    def gone(self: G) -> i64 { self.id }
+}
+
+record Z { v: i64 }
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v }
+}
+
+def go() {
+    var d: dyn Named = mk(1)
+    for i in 0..2 {
+        if i == 1 {
+            d = Z { v: 8 }
+        }
+    }
+    println(d.nm())
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+8
+end
+exit
+
+=== when gives trait objects
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+
+impl G {
+    def peek(self: &G) -> i64 { self.id }
+    def gone(self: G) -> i64 { self.id }
+}
+
+record Z { v: i64 }
+
+impl Named for Z {
+    def nm(self: &Z) -> i64 { self.v }
+}
+
+def go() {
+    val s: dyn Named = when 3 {
+        3 => mk(3),
+        _ => mk(4)
+    }
+    println(s.nm())
+    val t: dyn Named = if s.nm() > 5 { mk(5) } else { Z { v: 6 } }
+    println(t.nm())
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+3
+6
+end
+drop 3
+exit
+
+=== part of a variant
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+choice W { A(G), B, C(i64, G) }
+def eat(g: G) -> i64 { g.id }
+
+impl G {
+    def peek(self: &G) -> i64 { self.id }
+    def gone(self: G) -> i64 { self.id }
+}
+
+def go() {
+    val w = W.C(5, mk(6))
+    if 1 > 0 {
+        when w {
+            W.C(n, g) => {
+                eat(g);
+            },
+            _ => {}
+        }
+    }
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 6
+end
+exit
+
+=== variant taken
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+choice W { A(G), B, C(i64, G) }
+def eat(g: G) -> i64 { g.id }
+
+impl G {
+    def peek(self: &G) -> i64 { self.id }
+    def gone(self: G) -> i64 { self.id }
+}
+
+def go() {
+    val w = W.C(5, mk(6))
+    when w {
+        W.A(g) => println(g.id),
+        W.B => println(0),
+        W.C(n, g) => {
+            println(n)
+            eat(g);
+        }
+    }
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+5
+drop 6
+end
+exit
+
+=== field moved on one path
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+def eat(g: G) -> i64 { g.id }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+
+impl G {
+    def peek(self: &G) -> i64 { self.id }
+    def gone(self: G) -> i64 { self.id }
+}
+
+def go() {
+    var h = mkh(1)
+    if h.k == 1 {
+        h.g = mk(2)
+    } else {
+        eat(h.g);
+    }
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+end
+drop 2
+exit
+
+=== list in a generic record
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def mkl(n: i64) -> list<G> { list(mk(n), mk(n + 1)) }
+def idt[T](x: T) -> T { x }
+
+impl G {
+    def peek(self: &G) -> i64 { self.id }
+    def gone(self: G) -> i64 { self.id }
+}
+
+def go() {
+    val ys = idt(mkl(1))
+    println(list_len(ys))
+    val p = idt((mk(5), 6))
+    println(p.1)
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+2
+6
+end
+drop 5
+drop 1
+drop 2
+exit
+
+=== guard that fails
+--- main.iris
+def go() {
+    val o: option<i64> = none
+    println(when o {
+        some(x) if 10 / x > 2 => 1,
+        some(x) => 2,
+        none => 3
+    })
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+3
+exit
+
+=== `"exit"` (15)
+--- main.iris
+def go() {
+    var t = 0
+    for outer i in 0..4 {
+        for j in 0..4 {
+            if j == 2 {
+                continue outer
+            }
+            if i == 3 {
+                break outer
+            }
+            t = t * 10 + j
+        }
+    }
+    println(t)
+    var k = 0
+    while w k < 5 {
+        k = k + 1
+        for z in 0..3 {
+            if z == 1 {
+                continue w
+            }
+        }
+    }
+    println(k)
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+10101
+5
+exit
+
+=== value out of a loop
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+
+impl G {
+    def peek(self: &G) -> i64 { self.id }
+    def gone(self: G) -> i64 { self.id }
+}
+
+def go() {
+    var best = mk(0)
+    for i in 1..4 {
+        val c = mk(i)
+        if c.id == 2 {
+            best = c
+        }
+    }
+    println(best.id)
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+drop 0
+drop 3
+2
+end
+drop 2
+exit
+
+=== map set (2)
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+
+impl G {
+    def peek(self: &G) -> i64 { self.id }
+    def gone(self: G) -> i64 { self.id }
+}
+
+def go() {
+    val m: map<str, G> = map()
+    map_set(m, "a", mk(1))
+    map_set(m, "a", mk(2))
+    map_set(m, "b", mk(3))
+    map_remove(m, "b")
+    println(map_len(m))
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+drop 3
+1
+end
+drop 2
+exit
+
+=== nested closures
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+
+impl G {
+    def peek(self: &G) -> i64 { self.id }
+    def gone(self: G) -> i64 { self.id }
+}
+
+def go() {
+    val g = mk(3)
+    val f = |a: i64| {
+        val h = |b: i64| b + g.id
+        h(a) + g.id
+    }
+    println(f(1))
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+7
+end
+drop 3
+exit
+
+=== option assigned again
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+
+impl G {
+    def peek(self: &G) -> i64 { self.id }
+    def gone(self: G) -> i64 { self.id }
+}
+
+def go() {
+    var o: option<G> = none
+    for i in 1..4 {
+        o = some(mk(i))
+    }
+    println(is_some(o))
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+drop 2
+true
+end
+drop 3
+exit
+
+=== part moved on one path
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+record H { g: G, k: i64 }
+def eat(g: G) -> i64 { g.id }
+def mkh(n: i64) -> H { H { g: mk(n), k: n } }
+
+impl G {
+    def peek(self: &G) -> i64 { self.id }
+    def gone(self: G) -> i64 { self.id }
+}
+
+def go() {
+    var h = mkh(1)
+    if h.k == 1 {
+        eat(h.g);
+    }
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+end
+exit
+
+=== spawn owns
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+
+impl G {
+    def peek(self: &G) -> i64 { self.id }
+    def gone(self: G) -> i64 { self.id }
+}
+
+def go() {
+    val ch: chan<i64> = channel()
+    val g = mk(3)
+    spawn { send(ch, g.id) }
+    println(recv(ch))
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 3
+3
+exit
+
+=== try owns
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+def mkr(n: i64) -> result<G, str> { if n > 0 { ok(mk(n)) } else { err("neg") } }
+
+impl G {
+    def peek(self: &G) -> i64 { self.id }
+    def gone(self: G) -> i64 { self.id }
+}
+
+def go() {
+    val x = try {
+        val g = mk(1)
+        val h = mkr(0)?
+        h.id
+    } catch e {
+        println(e)
+        9
+    }
+    println(x)
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+drop 1
+neg
+9
+end
+exit
+
+=== while takes
+--- main.iris
+trait Named {
+    def nm(self: &Self) -> i64
+}
+
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.id}")
+        0
+    }
+}
+
+impl Named for G {
+    def nm(self: &G) -> i64 { self.id }
+}
+
+def mk(n: i64) -> G { G { id: n } }
+
+impl G {
+    def peek(self: &G) -> i64 { self.id }
+    def gone(self: G) -> i64 { self.id }
+}
+
+def go() {
+    var xs: list<G> = list(mk(1), mk(2))
+    while list_len(xs) > 0 {
+        val g = list_pop(xs)
+        println(g.id)
+    }
+    println("end")
+}
+
+def main() -> i64 {
+    go()
+    println("exit")
+    0
+}
+--- prints
+2
+drop 2
+1
+drop 1
+end
+exit

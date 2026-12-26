@@ -1,0 +1,8 @@
+// expect: E0110 at 6:10
+// message: `send` takes a channel, but this argument is `list<i64>`
+
+def main() -> i64 {
+    val xs: list<i64> = [1, 2, 3]
+    send(xs, 4)
+    return 0
+}

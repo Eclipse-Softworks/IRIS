@@ -1,0 +1,207 @@
+// Exercise high-level components through the same tree used for painting and input.
+bring std.ui
+
+def node_at(tree: &UiTree, key: &str) -> UiNode {
+    val id = ui_find_node_key(tree, key) ?? -1
+    assert(id >= 0, key)
+    return list_get(tree.nodes, id)
+}
+
+def click(tree: UiTree, key: str) -> UiState {
+    val r = node_at(tree, key).layout
+    val x = r.x + r.w * 0.5
+    val y = r.y + r.h * 0.5
+    return ui_process_events(
+        tree,
+        ui_state_new(),
+        list(
+            HostEvent { kind: UiEventKind.PointerMove, x: x, y: y },
+            HostEvent { kind: UiEventKind.PointerDown, x: x, y: y },
+            HostEvent { kind: UiEventKind.PointerUp, x: x, y: y },
+        ),
+    )
+}
+
+def sample(busy: bool, theme: UiTheme) -> UiTree {
+    val t = ui_with_theme(theme)
+    val send = ui_split_button(
+        &mut t,
+        "send",
+        UiButtonSpec {
+            label: "Send",
+            action: "submit",
+            content: UiButtonContent.Leading,
+            icon: UiIcon.Send,
+            busy: busy,
+            size: UiButtonSize.Large,
+        },
+        "options",
+    )
+    val next = ui_action_button(
+        &mut t,
+        "next",
+        UiButtonSpec {
+            label: "Next & <Go>",
+            action: "go",
+            content: UiButtonContent.Trailing,
+            icon: UiIcon.ArrowRight,
+            variant: UiButtonVariant.Outline,
+        },
+    )
+    val lock = ui_action_button(
+        &mut t,
+        "lock",
+        UiButtonSpec {
+            label: "Lock",
+            action: "lock",
+            disabled: true,
+            variant: UiButtonVariant.Soft,
+        },
+    )
+    val tool = ui_tool_button(&mut t, "tool", UiIcon.Pin, "Pin message", "pin")
+    val banner = ui_banner(&mut t, "hint", "Draft saved", UiTone.Success, list(tool))
+    val row = ui_row(&mut t, "actions", UiStyle {}, list(send, lock, next))
+    val root = ui_col(&mut t, "root", UiStyle { padding: 12.0 }, list(row, banner))
+    return ui_layout(ui_set_root(t, root), 600.0, 220.0)
+}
+
+def verify_controls(theme: UiTheme) -> i64 {
+    val tree = sample(false, theme)
+    val send = node_at(tree, "send.primary")
+    val next = node_at(tree, "next")
+    val tool = node_at(tree, "tool")
+    assert(send.layout.h == 44.0 && next.layout.h == 36.0)
+    assert(tool.layout.h == 28.0 && tool.layout.w == tool.layout.h)
+    assert(ui_button_layout(tool).label.w == 0.0)
+    assert(ui_accessible_label(tool) == "Pin message")
+    assert(node_at(tree, "hint.icon").icon == UiIcon.CheckCircle)
+    val leading = ui_button_layout(send)
+    val trailing = ui_button_layout(next)
+    assert(leading.glyph.x + leading.glyph.w < leading.label.x)
+    assert(trailing.label.x + trailing.label.w < trailing.glyph.x)
+    assert(leading.label_align == UiAlign.Start && trailing.label_align == UiAlign.End)
+    assert(contains(ui_render_svg(tree), "text-anchor=\"start\""))
+    assert(!ui_needs_animation(tree))
+    val svg = ui_render_svg(tree)
+    assert(contains(svg, icon_svg_path(UiIcon.Send)))
+    assert(contains(svg, "<title>Pin message</title>"))
+    assert(contains(svg, "Next &amp; &lt;Go&gt;"))
+    val idle = ui_button_style(theme, send, ui_state_new())
+    val focused = ui_button_style(theme, send, UiState { focused_key: "send.primary" })
+    assert(focused.border_width > idle.border_width)
+    assert(pack_rgba(focused.border) == pack_rgba(theme.focus_ring))
+    assert(click(tree.clone(), "send.primary").dispatched_action == "submit")
+    assert(click(tree.clone(), "send.more").dispatched_action == "options")
+    assert(click(tree.clone(), "lock").dispatched_action == "")
+    assert(click(tree.clone(), "tool").dispatched_action == "pin")
+    val hover = ui_apply_event(
+        tree.clone(),
+        ui_state_new(),
+        HostEvent {
+            kind: UiEventKind.PointerMove,
+            x: tool.layout.x + 8.0,
+            y: tool.layout.y + 8.0,
+        },
+    )
+    assert(hover.extras.tooltip_text == "Pin message")
+    val tab = HostEvent { kind: UiEventKind.KeyDown, key_code: 3 }
+    val enter = HostEvent { kind: UiEventKind.KeyDown, key_code: 1 }
+    val first = ui_apply_event(tree.clone(), ui_state_new(), tab)
+    val second = ui_apply_event(tree.clone(), first.clone(), tab)
+    assert(first.focused_key == "send.primary" && second.focused_key == "send.more")
+    assert(ui_apply_event(&mut tree, second.clone(), enter).dispatched_action == "options")
+    assert(ui_apply_event(tree, second, tab).focused_key == "next")
+    val pending = sample(true, theme)
+    assert(ui_needs_animation(pending))
+    val waiting = node_at(pending, "send.primary")
+    assert(waiting.layout.w == send.layout.w && waiting.layout.h == send.layout.h)
+    assert(ui_accessible_label(waiting) == "Send (busy)")
+    assert(click(pending.clone(), "send.primary").dispatched_action == "")
+    assert(click(pending.clone(), "send.more").dispatched_action == "")
+    assert(ui_apply_event(pending.clone(), first, enter).dispatched_action == "")
+    assert(ui_apply_event(pending.clone(), ui_state_new(), tab).focused_key == "next")
+    val buf = ui_paint(pending, hover, draw_buf_new(512))
+    assert(draw_buf_cmd_count(buf) > 12)
+    val _freed = draw_buf_free(buf)
+    return 0
+}
+
+def check_narrow_buttons() -> i64 {
+    val t = ui_new()
+    val plain = ui_action_button(&mut t, "plain", UiButtonSpec { label: "Apply", action: "apply" })
+    val busy = ui_action_button(
+        &mut t,
+        "busy",
+        UiButtonSpec {
+            label: "Apply",
+            action: "apply",
+            busy: true,
+        },
+    )
+    val icon = ui_action_button(
+        &mut t,
+        "icon",
+        UiButtonSpec {
+            label: "Apply",
+            action: "apply",
+            icon: UiIcon.Check,
+            content: UiButtonContent.Trailing,
+        },
+    )
+    val root = ui_col(&mut t, "root", UiStyle {}, list(plain, busy, icon))
+    val tree = ui_layout(ui_set_root(t, root), 28.0, 180.0)
+    val ready = node_at(tree, "plain")
+    val waiting = node_at(tree, "busy")
+    assert(ready.measured.w == waiting.measured.w)
+    assert(ui_button_layout(ready).glyph.w == 0.0)
+    assert(ui_button_layout(waiting).glyph.w > 0.0)
+    assert(ui_button_layout(waiting).label.w == 0.0)
+    val narrow = node_at(tree, "icon")
+    val boxes = ui_button_layout(narrow)
+    assert(boxes.label.w == 0.0 && boxes.glyph.w > 0.0)
+    assert(boxes.glyph.x >= narrow.layout.x)
+    assert(boxes.glyph.x + boxes.glyph.w <= narrow.layout.x + narrow.layout.w)
+    return 0
+}
+
+def check_catalog() -> i64 {
+    val names = ui_icon_names()
+    assert(list_len(names) == 192)
+    assert(list_len(ui_search_icons(" CALENDAR_check ")) == 1)
+    assert(list_get(ui_search_icons("check calendar"), 0) == "calendar-check")
+    assert(list_len(ui_search_icons("no-matching-icon")) == 0)
+    val paths: list<str> = list()
+    for i in 0..list_len(names) {
+        val name = list_get(names, i)
+        val icon = ui_lookup_icon(name)
+        assert(icon.found, name)
+        val path = icon_svg_path(icon.icon)
+        assert(len(path) > 4, name)
+        for j in 0..list_len(paths) {
+            assert(list_get(paths, j) != path, name)
+        }
+        list_push(paths, path)
+    }
+    assert(ui_icon_from_name("rotate-ccw") == UiIcon.RotateCcw)
+    assert(ui_icon_from_name("search-small") == UiIcon.SearchSmall)
+    assert(ui_icon_from_name("gear") == UiIcon.Settings)
+    assert(ui_icon_from_name("add") == UiIcon.Plus)
+    assert(ui_icon_from_name("x") == UiIcon.Close)
+    assert(ui_icon_from_name("zap") == UiIcon.Bolt)
+    assert(!ui_lookup_icon("unknown").found)
+    assert(ui_icon_from_name("unknown") == UiIcon.Spark)
+    return 0
+}
+
+def main() -> i64 {
+    assert(check_catalog() == 0)
+    assert(check_narrow_buttons() == 0)
+    assert(verify_controls(obsidian_theme()) == 0)
+    assert(verify_controls(nord_theme()) == 0)
+    assert(verify_controls(emerald_studio_theme()) == 0)
+    assert(verify_controls(midnight_theme()) == 0)
+    assert(verify_controls(daylight_theme()) == 0)
+    assert(verify_controls(high_contrast_theme()) == 0)
+    println("192 icons and button controls in 6 themes ok")
+    return 0
+}

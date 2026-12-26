@@ -1,0 +1,11 @@
+// expect: E0005 at 5:1
+// message: IRIS declares records with `record`, not `struct`
+// fix: record Point { x: i64 }
+// fix-compiles
+struct Point { x: i64 }
+
+def main() -> i64 {
+    val p = Point { x: 1 }
+    assert(p.x == 1)
+    0
+}

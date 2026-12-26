@@ -1,12 +1,7 @@
 use iris::compile_to_module;
 
-fn opt_in() {
-    std::env::set_var("IRIS_STRICT_RECORD_OWNERSHIP", "1");
-}
-
 #[test]
-fn implicit_call_move_is_checked_when_opted_in() {
-    opt_in();
+fn implicit_call_move_is_checked_by_default() {
     let src = r#"
 record Packet {
     value: i64,
@@ -24,8 +19,7 @@ def transfer() -> i64 {
 }
 
 #[test]
-fn implicit_binding_move_is_checked_when_opted_in() {
-    opt_in();
+fn implicit_binding_move_is_checked_by_default() {
     let src = r#"
 record Packet {
     value: i64,

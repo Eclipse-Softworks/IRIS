@@ -129,3 +129,18 @@ def main() -> f64 {
     );
     assert!(v.abs() < 1e-9, "expected 0.0, got {v}");
 }
+
+#[test]
+fn extrema_over_mixed_signs_are_not_additions() {
+    let value = eval_f(
+        r#"
+def main() -> f64 {
+    val xs = linspace(-7.5, 2.5, 11)
+    assert(list_max_val(xs) == 2.5)
+    assert(list_min_val(xs) == -7.5)
+    list_max_val(xs) - list_min_val(xs)
+}
+"#,
+    );
+    assert_eq!(value, 10.0);
+}

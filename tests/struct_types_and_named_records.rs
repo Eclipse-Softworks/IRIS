@@ -112,7 +112,7 @@ fn test_interp_make_struct() {
     // Build: fn pair() -> struct { 10, 20 }
     let struct_ty = IrType::Struct {
         name: "Pair".into(),
-        fields: vec![("a".into(), i64_ty()), ("b".into(), i64_ty())],
+        fields: vec![("a".into(), i64_ty()), ("b".into(), i64_ty())].into(),
     };
     let mut b = IrFunctionBuilder::new("pair", vec![], struct_ty.clone());
     let entry = b.create_block(Some("entry"));
@@ -162,7 +162,7 @@ fn test_interp_make_struct() {
 fn test_interp_get_field() {
     let struct_ty = IrType::Struct {
         name: "Pair".into(),
-        fields: vec![("a".into(), f32_ty()), ("b".into(), f32_ty())],
+        fields: vec![("a".into(), f32_ty()), ("b".into(), f32_ty())].into(),
     };
 
     let mut b = IrFunctionBuilder::new("get_b", vec![], f32_ty());

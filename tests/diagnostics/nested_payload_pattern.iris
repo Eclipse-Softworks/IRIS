@@ -1,0 +1,18 @@
+// expect: ok
+// A pattern inside a payload (#189): the first arm that fits wins.
+choice Kind { Add, Mul }
+choice Op { Leaf(i64), Bin(Kind, i64, i64) }
+
+def eval(o: Op) -> i64 {
+    when o {
+        Op.Bin(Kind.Add, a, b) => a + b,
+        Op.Bin(_, a, b) => a * b,
+        Op.Leaf(v) => v,
+    }
+}
+
+def main() -> i64 {
+    assert(eval(Op.Bin(Kind.Add, 3, 4)) == 7)
+    assert(eval(Op.Bin(Kind.Mul, 3, 4)) == 12)
+    return eval(Op.Leaf(0))
+}

@@ -47,20 +47,23 @@ async def keep_prev(n: i64) -> str {
 }
 
 // Timers complete in deadline order, not start order.
-async def worker(id: i64, delay: i64, log: list<i64>) -> i64 {
+async def worker(id: i64, delay: i64, log: chan<i64>) -> i64 {
     await async_sleep(delay);
-    push(log, id);
+    send(log, id);
     id * 10
 }
 
 async def run_workers() -> str {
-    val log: list<i64> = list();
+    val log: chan<i64> = channel();
     val a = worker(1, 60, log);
     val b = worker(2, 20, log);
     val c = worker(3, 40, log);
     val total = await a + await b + await c;
     assert(total == 60);
-    concat(to_str(list_get(log, 0)), concat(to_str(list_get(log, 1)), to_str(list_get(log, 2))))
+    val first = recv(log);
+    val second = recv(log);
+    val third = recv(log);
+    concat(to_str(first), concat(to_str(second), to_str(third)))
 }
 
 // A consumer suspends on receive while the producer runs on the same thread.
@@ -86,7 +89,7 @@ async def consumer(ch: chan<i64>, n: i64) -> i64 {
 }
 
 // Records across awaits (the caller's record must survive the task).
-record Point { x: i64, y: i64 }
+copy record Point { x: i64, y: i64 }
 
 async def shift(p: Point, dx: i64) -> Point {
     await async_yield();
@@ -174,7 +177,11 @@ def main() -> i64 {
     assert(recv(raced) == 42);
 
     assert(unwrap(await timeout_after(fetch(8, 5), 300)) == 80);
-    assert(!is_some(await timeout_after(fetch(7, 300), 10)));
+    val slow = fetch(7, 300);
+    assert(!is_some(await timeout_after(slow, 10)));
+    // A timeout leaves its input running. Keep the handle and verify the
+    // result can still be collected before the executor exits.
+    assert(await slow == 70);
 
     val t = fetch(9, 1000);
     task_cancel(t);

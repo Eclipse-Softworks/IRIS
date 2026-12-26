@@ -386,7 +386,10 @@ impl<'a> TypeParser<'a> {
                     }
                 }
             }
-            return Some(IrType::Struct { name, fields });
+            return Some(IrType::Struct {
+                name,
+                fields: fields.into(),
+            });
         }
         if self.eat("E") {
             let name = self.read_len_prefixed()?;
@@ -738,6 +741,9 @@ impl Emitter<'_> {
             "IRIS_TAG_WEAK_REF",
             "IRIS_TAG_NATIVE_OBJECT",
             "IRIS_TAG_TASK",
+            "IRIS_TAG_TENSOR",
+            "IRIS_TAG_TRAIT_OBJECT",
+            "IRIS_TAG_U64",
         ];
         let elems: Vec<String> = TAGS
             .iter()
@@ -1054,10 +1060,24 @@ impl Emitter<'_> {
         let mut sb = StructBuilder::new(struct_id, self.unit_file);
         for (fname, fty) in fields {
             let (f_size, f_align) = llvm_field_layout(fty, self.ptr_bits);
+            // A fixed array of scalars is stored in the record itself.
+            let (f_size, f_align) = match fty {
+                IrType::Array { elem, len } if matches!(**elem, IrType::Scalar(_)) => {
+                    let (bits, align) = llvm_field_layout(elem, self.ptr_bits);
+                    (bits.saturating_mul(*len as u32), align)
+                }
+                _ => (f_size, f_align),
+            };
             let f_llvm = crate::codegen::llvm_ir::llvm_type_complete(fty)
                 .unwrap_or_else(|_| "ptr".to_owned());
-            let f_dwarf = self
-                .dwarf_type_from_ir(fty, &f_llvm)
+            let in_place = match fty {
+                IrType::Array { elem, len } if matches!(**elem, IrType::Scalar(_)) => {
+                    self.fixed_array_type(elem, *len)
+                }
+                _ => None,
+            };
+            let f_dwarf = in_place
+                .or_else(|| self.dwarf_type_from_ir(fty, &f_llvm))
                 .unwrap_or_else(|| self.void_ptr_type());
             sb.field(&mut self.md, Some(fname), f_dwarf, f_size, f_align);
         }
@@ -1070,6 +1090,18 @@ impl Emitter<'_> {
         if let Some(&id) = self.types.get(&key) {
             return Some(id);
         }
+        let arr_id = self.fixed_array_type(elem, len)?;
+        let ptr_id = self.pointer_to(arr_id);
+        self.types.insert(key, ptr_id);
+        Some(ptr_id)
+    }
+
+    /// The array itself, as a record holds it.
+    fn fixed_array_type(&mut self, elem: &IrType, len: usize) -> Option<u32> {
+        let key = format!("array:{len}:{}", Self::type_label(elem));
+        if let Some(&id) = self.types.get(&key) {
+            return Some(id);
+        }
         let elem_llvm = crate::codegen::llvm_ir::llvm_type_complete(elem).ok()?;
         let elem_dwarf = self.dwarf_type_from_ir(elem, &elem_llvm)?;
         let (elem_bits, elem_align) = llvm_field_layout(elem, self.ptr_bits);
@@ -1079,9 +1111,8 @@ impl Emitter<'_> {
         let arr_id = self.md.add(format!(
             "!DICompositeType(tag: DW_TAG_array_type, baseType: !{elem_dwarf}, size: {total_bits}, align: {elem_align}, elements: !{elems})"
         ));
-        let ptr_id = self.pointer_to(arr_id);
-        self.types.insert(key, ptr_id);
-        Some(ptr_id)
+        self.types.insert(key, arr_id);
+        Some(arr_id)
     }
 
     fn dwarf_type_from_ir(&mut self, ty: &IrType, llvm_ty: &str) -> Option<u32> {
@@ -1358,7 +1389,7 @@ fn open_function(
     let header = header.trim_end();
     let _ = writeln!(
         out,
-        "{} !dbg !{sp} {{",
+        "{} uwtable \"frame-pointer\"=\"all\" !dbg !{sp} {{",
         header[..header.len() - 1].trim_end()
     );
 
@@ -1549,7 +1580,8 @@ mod tests {
                 fields: vec![
                     ("x".to_owned(), IrType::Scalar(DType::F64)),
                     ("y".to_owned(), IrType::Scalar(DType::F64)),
-                ],
+                ]
+                .into(),
             },
             IrType::Enum {
                 name: "Color".to_owned(),
@@ -1584,11 +1616,11 @@ mod tests {
         ];
         let point_ty = IrType::Struct {
             name: "Point".to_owned(),
-            fields: point_fields.clone(),
+            fields: point_fields.clone().into(),
         };
         let node_ref = IrType::Struct {
             name: "Node".to_owned(),
-            fields: vec![],
+            fields: vec![].into(),
         };
         module.struct_defs.insert("Point".to_owned(), point_fields);
         module.struct_defs.insert(

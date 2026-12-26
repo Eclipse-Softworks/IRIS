@@ -5,7 +5,7 @@
 use iris::codegen::llvm_orc::is_orc_jit_available;
 use iris::evolution::audit::{read_verified_records, EvolutionAuditLog, EvolutionEventKind};
 use iris::evolution::manifest::{
-    HostAbi, ProgramEntrypoint, ProgramManifest, PROGRAM_MANIFEST_SCHEMA,
+    GatewayConcurrency, HostAbi, ProgramEntrypoint, ProgramManifest, PROGRAM_MANIFEST_SCHEMA,
 };
 use iris::evolution::program::{json_error, ProgramCoordinator, ProgramPolicy, Scenario};
 use iris::evolution::{compile_candidate, EvolutionError, EvolutionGate, TrustedConstitution};
@@ -78,16 +78,19 @@ fn manifest() -> ProgramManifest {
                 gateway: "add".to_owned(),
                 symbol: "add".to_owned(),
                 abi: HostAbi::ScalarI64V1,
+                concurrency: GatewayConcurrency::Exclusive,
             },
             ProgramEntrypoint {
                 gateway: "mean".to_owned(),
                 symbol: "mean".to_owned(),
                 abi: HostAbi::CommandV1,
+                concurrency: GatewayConcurrency::Exclusive,
             },
             ProgramEntrypoint {
                 gateway: "status".to_owned(),
                 symbol: "status".to_owned(),
                 abi: HostAbi::JsonV1,
+                concurrency: GatewayConcurrency::Exclusive,
             },
         ],
         state: None,

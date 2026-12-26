@@ -1,0 +1,216 @@
+// Fixed arrays where lists are expected, and fixed arrays of scalars kept
+// inside other values (known-issues #168, #169, #170).
+//
+// #168: `[1, 2]` is a fixed array. The type checker accepted it wherever a
+// `list<T>` was expected, but lowering passed the array on, so list
+// operations read it as a list: wrong lengths and crashes natively, "not a
+// list" interpreted. It is now copied into a list at the binding, argument,
+// result, field, element or default that expects one.
+// #169: an array of scalars read back out of an outer array, a list, an
+// option, a tuple or a channel was, natively, an address into memory the
+// container freed at its last use: `a[2]` read garbage.
+// #170: `a[i][j] = v`, `rows[i][j] = v` and (interpreted) `p.a[j] = v` changed
+// a copy of the inner array and were lost.
+// #174: natively, an array read out of a list and kept for the next pass of a
+// loop changed when the same read ran again (each read reused one slot).
+
+record Bag { items: list<i64> }
+
+record Pair { a: [i64; 2], tag: str }
+
+record Grid { cells: [[i64; 2]; 2] }
+
+def total(xs: list<i64>) -> i64 {
+    var s = 0
+    for x in xs { s = s + x }
+    return s
+}
+
+def make() -> list<i64> {
+    return [7, 8, 9]
+}
+
+def first[T](xs: list<T>) -> T {
+    return list_get(xs, 0)
+}
+
+def count_or(xs: list<i64> = [1, 2]) -> i64 {
+    return list_len(xs)
+}
+
+def check_arrays_as_lists() -> unit {
+    val ys: list<i64> = [4, 5]
+    assert(list_len(ys) == 2)
+    assert(list_get(list_map(ys, |x: i64| x * 2), 1) == 10)
+    assert(list_any(ys, |x: i64| x > 4))
+    var s = 0
+    for y in ys { s = s + y }
+    assert(s == 9)
+    assert(total([1, 2, 3]) == 6)
+    assert([1, 2, 3].total() == 6)
+    val m = make()
+    list_push(m, 10)
+    assert(list_len(m) == 4 && list_get(m, 3) == 10)
+    val b = Bag { items: [4, 5] }
+    assert(total(b.items) == 9)
+    var b2 = Bag { items: list() }
+    b2.items = [6, 7]
+    assert(total(b2.items) == 13)
+    assert(first([42, 1]) == 42)
+    assert(first(["a", "b"]) == "a")
+    assert(count_or() == 2)
+    val c = list_len(m) > 2
+    val zs: list<i64> = if c { [1] } else { [2] }
+    assert(list_get(zs, 0) == 1)
+    var ws: list<str> = list()
+    ws = ["x", "y"]
+    list_push(ws, "z")
+    assert(join(ws, "") == "xyz")
+    val fs: list<f64> = [1.5, 2.5]
+    assert(list_sum(fs) == 4.0)
+    val f = |xs: list<i64>| list_len(xs)
+    assert(f([1, 2, 3]) == 3)
+}
+
+def check_nested_and_stored() -> unit {
+    val grid: list<list<i64>> = [[1, 2], [3, 4], [5, 6]]
+    assert(list_len(grid) == 3 && list_get(list_get(grid, 2), 1) == 6)
+    list_push(list_get(grid, 0), 9)
+    var sum = 0
+    for row in grid { for x in row { sum = sum + x } }
+    assert(sum == 30)
+    val cube: list<list<list<str>>> = [[["a"]], [["b"]]]
+    assert(list_get(list_get(list_get(cube, 1), 0), 0) == "b")
+    val rows: list<list<i64>> = list()
+    list_push(rows, [1, 2])
+    rows.push([3])
+    rows[0] = [7, 8, 9]
+    list_set(rows, 1, [6])
+    assert(total(list_get(rows, 0)) == 24 && total(list_get(rows, 1)) == 6)
+    list_insert(rows, 0, [4, 5])
+    assert(list_len(rows) == 3 && total(list_get(rows, 0)) == 9)
+    val m: map<str, list<i64>> = map()
+    map_set(m, "k", [1, 2, 3])
+    assert(total(unwrap(map_get(m, "k"))) == 6)
+}
+
+def check_scalar_arrays_read_back() -> unit {
+    val a = [[1, 2], [3, 4], [5, 6]]
+    val r = a[2]
+    assert(r[0] + r[1] == 11)
+    val held: list<[i64; 2]> = list()
+    list_push(held, [1, 2])
+    list_push(held, [3, 4])
+    val h = list_get(held, 1)
+    assert(h[0] + h[1] == 7)
+    val o = some([1, 2])
+    var x = unwrap(o)
+    x[0] = 9
+    assert(x[0] == 9 && unwrap(o)[0] == 1)
+    val t = (5, [6, 7])
+    val inner = t.1
+    assert(inner[0] + inner[1] == 13)
+    val ol: option<list<i64>> = some([1, 2])
+    assert(total(unwrap(ol)) == 3)
+    val tl: (i64, list<i64>) = (1, [2, 3])
+    assert(total(tl.1) == 5)
+    val ch: chan<list<i64>> = channel()
+    send(ch, [4, 5])
+    assert(total(recv(ch)) == 9)
+}
+
+def check_nested_writes() -> unit {
+    var p = Pair { a: [1, 2], tag: "t" }
+    p.a[1] = 7
+    p.a[0] += 10
+    assert(p.a[1] == 7 && p.a[0] == 11 && p.tag == "t")
+    var a = [[1, 2], [3, 4]]
+    a[1][0] = 9
+    a[0][1] += 5
+    assert(a[1][0] == 9 && a[1][1] == 4 && a[0][0] == 1 && a[0][1] == 7)
+    var i = 0
+    while i < 2 {
+        a[i][i] = 100 + i
+        i = i + 1
+    }
+    assert(a[0][0] == 100 && a[1][1] == 101)
+    val rows: list<[i64; 2]> = list()
+    list_push(rows, [1, 2])
+    rows[0][1] = 5
+    assert(rows[0][1] == 5 && rows[0][0] == 1)
+    // An array result needs its own binding, while a returned list is shared.
+    var copy = list_get(rows, 0)
+    copy[1] += 4
+    assert(copy[1] == 9 && rows[0][1] == 5)
+    val shared: list<list<i64>> = list(list(3, 5))
+    list_get(shared, 0)[0] = 9
+    assert(shared[0][0] == 9)
+    var t = (1, [2, 3])
+    t.1[0] = 8
+    assert(t.1[0] == 8 && t.0 == 1)
+    var plain = [1, 2, 3]
+    plain[2] = 30
+    assert(plain[2] == 30)
+    // Three levels: arrays of arrays, a record field, a list.
+    var c = [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]
+    c[1][0][1] = 60
+    c[0][1][0] += 30
+    assert(c[1][0][1] == 60 && c[0][1][0] == 33 && c[1][1][1] == 8)
+    var g = Grid { cells: [[1, 2], [3, 4]] }
+    g.cells[1][0] = 70
+    assert(g.cells[1][0] == 70 && g.cells[0][0] == 1)
+    val deep: list<[[i64; 2]; 2]> = list()
+    list_push(deep, [[1, 2], [3, 4]])
+    deep[0][1][1] = 40
+    assert(deep[0][1][1] == 40)
+}
+
+def check_carried_reads() -> unit {
+    // Kept from the previous pass of the loop while the same read runs again.
+    val rows: list<[i64; 2]> = list()
+    list_push(rows, [1, 1])
+    list_push(rows, [2, 2])
+    list_push(rows, [3, 3])
+    var prev = list_get(rows, 0)
+    var seen = 0
+    for i in 1..3 {
+        val cur = list_get(rows, i)
+        seen = seen * 10 + prev[0]
+        prev = cur
+    }
+    assert(seen == 12 && prev[1] == 3)
+    // The same through a map and an option.
+    val m: map<i64, [i64; 2]> = map()
+    map_set(m, 0, [4, 4])
+    map_set(m, 1, [5, 5])
+    map_set(m, 2, [6, 6])
+    var before = unwrap(map_get(m, 0))
+    var got = 0
+    for i in 1..3 {
+        val now = unwrap(map_get(m, i))
+        got = got * 10 + before[0]
+        before = now
+    }
+    assert(got == 45 && before[0] == 6)
+    // Two carried arrays swapped each pass.
+    var a = list_get(rows, 0)
+    var b = list_get(rows, 1)
+    var order = 0
+    for _i in 0..3 {
+        val t = a
+        a = b
+        b = t
+        order = order * 10 + a[0]
+    }
+    assert(order == 212 && b[0] == 1)
+}
+
+def main() -> i64 {
+    check_arrays_as_lists()
+    check_nested_and_stored()
+    check_scalar_arrays_read_back()
+    check_nested_writes()
+    check_carried_reads()
+    println("array and list values agree")
+    return 0
+}

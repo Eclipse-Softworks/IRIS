@@ -1,0 +1,17 @@
+// expect: E0101 at 15:15
+// message: changes `other`, but takes it by value: the change is lost
+
+record Counter { n: i64 }
+
+impl Counter {
+    def give_to(self: &Counter, other: Counter) {
+        other.n = other.n + self.n
+    }
+}
+
+def main() -> i64 {
+    var a = Counter { n: 1 }
+    var b = Counter { n: 2 }
+    a.give_to(&mut b)
+    return b.n
+}

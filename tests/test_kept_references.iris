@@ -1,0 +1,92 @@
+// `val r = &mut h.n` keeps a reference to a part of a variable, and `&mut x`
+// of a `&mut` parameter lends what it refers to.
+record Pos { x: i64, y: i64 }
+record Hero { name: str, pos: Pos, hp: i64, bag: list<i64> }
+record Team { heroes: list<Hero>, best: (i64, str), scores: [i64; 3] }
+
+var moves: i64 = 0
+
+def add(n: &mut i64, by: i64) -> unit { *n += by }
+def add_twice(n: &mut i64, by: i64) -> unit {
+    add(&mut n, by)
+    add(n, by)
+}
+def step(p: &mut Pos) -> unit {
+    p.x += 1
+    val y = &mut p.y
+    add_twice(y, 10)
+}
+def fill(xs: &mut [i64], n: i64) -> unit { xs[0] = n }
+def fill_again(xs: &mut [i64]) -> unit { fill(&mut xs, 9) }
+def next() -> i64 {
+    moves += 1
+    return moves - 1
+}
+def hero(name: str) -> Hero {
+    return Hero { name: name, pos: Pos { x: 0, y: 0 }, hp: 10, bag: [] }
+}
+
+def fields() -> unit {
+    var h = hero("Ada")
+    val hp = &mut h.hp
+    *hp -= 3
+    add(hp, 1)
+    add_twice(&mut hp, 1)
+    assert(*hp == 10)
+    val x = &mut h.pos.x
+    *x = 4
+    val same = x
+    *same += 1
+    val name = &mut h.name
+    *name = *name + " L."
+    assert(h.pos.x == 5 && h.name == "Ada L." && h.hp == 10)
+    val pos = &mut h.pos
+    step(pos)
+    val y = &mut pos.y
+    *y += 1
+    pos.x *= 2
+    assert(h.pos.x == 12 && h.pos.y == 21)
+    assert(*x + pos.y == 33)
+}
+
+def elements() -> unit {
+    var team = Team { heroes: [hero("a"), hero("b"), hero("c")], best: (0, "none"), scores: [1, 2, 3] }
+    // The index is computed once, here.
+    val second = &mut team.heroes[next() + 1]
+    second.hp = 50
+    second.pos.x = 7
+    push(second.bag, 3)
+    step(&mut second.pos)
+    assert(moves == 1)
+    assert(team.heroes[1].hp == 50 && team.heroes[1].pos.x == 8 && len(team.heroes[1].bag) == 1)
+    assert(team.heroes[0].hp == 10 && team.heroes[2].hp == 10)
+    val best: &mut (i64, str) = &mut team.best
+    best.0 = 50
+    best.1 = second.name
+    assert(team.best == (50, "b"))
+    val score = &mut team.scores[2]
+    *score += 4
+    assert(team.scores[2] == 7)
+    for i in 0..3 {
+        val hp = &mut team.heroes[i].hp
+        *hp = i
+        if i == 1 {
+            val hp = 5
+            assert(hp == 5)
+        }
+        assert(*hp == i)
+    }
+    assert(team.heroes[0].hp + team.heroes[1].hp + team.heroes[2].hp == 3)
+}
+
+def main() -> i64 {
+    fields()
+    elements()
+    var line = [1, 2, 3]
+    fill_again(&mut line)
+    assert(line[0] == 9)
+    var n = 1
+    add_twice(&mut n, 5)
+    assert(n == 11)
+    return 0
+}

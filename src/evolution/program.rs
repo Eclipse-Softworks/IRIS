@@ -20,7 +20,7 @@
 //! by the coordinator before it becomes active.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -32,7 +32,7 @@ use crate::ir::module::{IrModule, STATE_INIT_FN};
 use crate::ir::types::{DType, IrType};
 
 use super::audit::{EvolutionAuditLog, EvolutionEventKind};
-use super::manifest::{HostAbi, ProgramManifest};
+use super::manifest::{GatewayConcurrency, HostAbi, ProgramManifest};
 use super::{
     append_event, enforce_resources, measure_resources, pass_gate, pass_gate_with_constitution,
     record_failed_gate, sha256_hex, validate_reachable_safe_subset, EvolutionError, EvolutionGate,
@@ -150,9 +150,10 @@ pub struct ProgramCoordinator {
     /// The IR of every retained generation, by id, so a rollback restores
     /// the canary's baseline along with the machine code.
     modules: Mutex<BTreeMap<u64, Arc<IrModule>>>,
-    /// Serialises [`Self::call`] with itself and with every state handoff,
-    /// so no update a call makes to program state is lost to a switch.
-    calls: Mutex<()>,
+    /// Coordinates [`Self::call`] with every state handoff: `Parallel`
+    /// gateways hold a shared read lock while `Exclusive` gateways and state
+    /// handoffs/rollbacks hold the write lock.
+    calls: RwLock<()>,
 }
 
 fn gate(gate: EvolutionGate, detail: impl Into<String>) -> EvolutionError {
@@ -198,7 +199,7 @@ impl ProgramCoordinator {
             manifest,
             active: Mutex::new(None),
             modules: Mutex::new(BTreeMap::new()),
-            calls: Mutex::new(()),
+            calls: RwLock::new(()),
         })
     }
 
@@ -263,7 +264,16 @@ impl ProgramCoordinator {
             .ok_or_else(|| {
                 EvolutionError::Runtime(format!("the manifest has no gateway '{gateway}'"))
             })?;
-        let _calls = self.calls.lock().unwrap_or_else(|p| p.into_inner());
+        let _read_guard;
+        let _write_guard;
+        match entry.concurrency {
+            GatewayConcurrency::Parallel => {
+                _read_guard = self.calls.read().unwrap_or_else(|p| p.into_inner());
+            }
+            GatewayConcurrency::Exclusive => {
+                _write_guard = self.calls.write().unwrap_or_else(|p| p.into_inner());
+            }
+        }
         let lease = self.lease()?;
         let result = match entry.abi {
             HostAbi::JsonV1 => {
@@ -277,14 +287,92 @@ impl ProgramCoordinator {
                 })?;
                 Value::from(lease.call_i64_1(gateway, value)?)
             }
+            HostAbi::BytesV1 => {
+                let bytes = json_to_bytes(gateway, input)?;
+                let out = lease.call_bytes_1(gateway, &bytes)?;
+                Value::Array(out.into_iter().map(Value::from).collect())
+            }
+            HostAbi::BatchF64V1 => {
+                let values = json_to_f64_vec(gateway, input)?;
+                let out = lease.call_f64_list_1(gateway, &values)?;
+                Value::Array(out.into_iter().map(Value::from).collect())
+            }
         };
         Ok((lease.generation(), result))
+    }
+
+    /// Call a `bytes_v1` gateway directly with raw bytes (lossless, zero JSON overhead).
+    pub fn call_bytes(
+        &self,
+        gateway: &str,
+        input: &[u8],
+    ) -> Result<(u64, Vec<u8>), EvolutionError> {
+        let entry = self
+            .manifest
+            .entrypoints
+            .iter()
+            .find(|entry| entry.gateway == gateway)
+            .ok_or_else(|| {
+                EvolutionError::Runtime(format!("the manifest has no gateway '{gateway}'"))
+            })?;
+        if entry.abi != HostAbi::BytesV1 {
+            return Err(EvolutionError::Runtime(format!(
+                "gateway '{gateway}' does not have bytes_v1 ABI"
+            )));
+        }
+        let _read_guard;
+        let _write_guard;
+        match entry.concurrency {
+            GatewayConcurrency::Parallel => {
+                _read_guard = self.calls.read().unwrap_or_else(|p| p.into_inner());
+            }
+            GatewayConcurrency::Exclusive => {
+                _write_guard = self.calls.write().unwrap_or_else(|p| p.into_inner());
+            }
+        }
+        let lease = self.lease()?;
+        let out = lease.call_bytes_1(gateway, input)?;
+        Ok((lease.generation(), out))
+    }
+
+    /// Call a `batch_f64_v1` gateway directly with packed `f64` values.
+    pub fn call_f64_batch(
+        &self,
+        gateway: &str,
+        input: &[f64],
+    ) -> Result<(u64, Vec<f64>), EvolutionError> {
+        let entry = self
+            .manifest
+            .entrypoints
+            .iter()
+            .find(|entry| entry.gateway == gateway)
+            .ok_or_else(|| {
+                EvolutionError::Runtime(format!("the manifest has no gateway '{gateway}'"))
+            })?;
+        if entry.abi != HostAbi::BatchF64V1 {
+            return Err(EvolutionError::Runtime(format!(
+                "gateway '{gateway}' does not have batch_f64_v1 ABI"
+            )));
+        }
+        let _read_guard;
+        let _write_guard;
+        match entry.concurrency {
+            GatewayConcurrency::Parallel => {
+                _read_guard = self.calls.read().unwrap_or_else(|p| p.into_inner());
+            }
+            GatewayConcurrency::Exclusive => {
+                _write_guard = self.calls.write().unwrap_or_else(|p| p.into_inner());
+            }
+        }
+        let lease = self.lease()?;
+        let out = lease.call_f64_list_1(gateway, input)?;
+        Ok((lease.generation(), out))
     }
 
     /// The active generation and its state, as JSON, read between calls.
     /// Variables of a type handoff does not carry are left out.
     pub fn snapshot_state(&self) -> Result<(u64, serde_json::Map<String, Value>), EvolutionError> {
-        let _calls = self.calls.lock().unwrap_or_else(|p| p.into_inner());
+        let _calls = self.calls.write().unwrap_or_else(|p| p.into_inner());
         let lease = self.lease()?;
         let vars: Vec<(String, IrType)> = lease
             .state_vars()
@@ -665,7 +753,7 @@ impl ProgramCoordinator {
         //    generation's state, write the carried variables into the
         //    candidate before it becomes reachable, then switch atomically.
         //    Calls through `call` wait from the read to the switch.
-        let calls = self.calls.lock().unwrap_or_else(|p| p.into_inner());
+        let calls = self.calls.write().unwrap_or_else(|p| p.into_inner());
         let carried: Vec<(String, StateValue)> =
             match self.swaps.lease_program(&self.manifest.program_id) {
                 Ok(lease) => require_gate!(
@@ -793,7 +881,7 @@ impl ProgramCoordinator {
             .ok_or_else(|| missing(receipt.swap.generation))?;
         let target_ir = self.module_of(target).ok_or_else(|| missing(target))?;
         let handoff = plan_handoff(Some(&current_ir), &target_ir)?;
-        let _calls = self.calls.lock().unwrap_or_else(|p| p.into_inner());
+        let _calls = self.calls.write().unwrap_or_else(|p| p.into_inner());
         let lease = self.lease()?;
         if lease.generation() != receipt.swap.generation {
             return Err(EvolutionError::Runtime(format!(
@@ -821,6 +909,84 @@ impl ProgramCoordinator {
         self.set_active(target_ir);
         Ok((swap.generation, handoff))
     }
+
+    /// Generation-conditional [`Self::rollback_carrying_state`]: returns `Ok(None)`
+    /// if the active generation has already changed away from `expected_generation`.
+    pub fn rollback_if_active_generation(
+        &self,
+        expected_generation: u64,
+        receipt: &ProgramPromotionReceipt,
+    ) -> Result<Option<(u64, StateHandoff)>, EvolutionError> {
+        if receipt.swap.generation != expected_generation {
+            return Ok(None);
+        }
+        let Some(target) = receipt.swap.replaced_generation else {
+            return Ok(None);
+        };
+        let Some(current_ir) = self.module_of(receipt.swap.generation) else {
+            return Ok(None);
+        };
+        let Some(target_ir) = self.module_of(target) else {
+            return Ok(None);
+        };
+        let handoff = plan_handoff(Some(&current_ir), &target_ir)?;
+        let _calls = self.calls.write().unwrap_or_else(|p| p.into_inner());
+        let lease = self.lease()?;
+        if lease.generation() != expected_generation {
+            return Ok(None);
+        }
+        let carried = lease.read_state_of(&handoff.carried)?;
+        drop(lease);
+        let swap = self
+            .swaps
+            .rollback_program_to_generation_with(
+                &self.manifest.program_id,
+                expected_generation,
+                target,
+                |restored| {
+                    for (name, value) in &carried {
+                        restored.write_state(name, value)?;
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(EvolutionError::from)?;
+        self.set_active(target_ir);
+        Ok(Some((swap.generation, handoff)))
+    }
+}
+
+fn json_to_bytes(context: &str, input: &Value) -> Result<Vec<u8>, EvolutionError> {
+    let arr = input
+        .as_array()
+        .ok_or_else(|| EvolutionError::Runtime(format!("{context}: expected byte array")))?;
+    let mut bytes = Vec::with_capacity(arr.len());
+    for item in arr {
+        let v = item.as_i64().ok_or_else(|| {
+            EvolutionError::Runtime(format!("{context}: byte array elements must be integers"))
+        })?;
+        if !(0..=255).contains(&v) {
+            return Err(EvolutionError::Runtime(format!(
+                "{context}: byte value {v} out of range 0..=255"
+            )));
+        }
+        bytes.push(v as u8);
+    }
+    Ok(bytes)
+}
+
+fn json_to_f64_vec(context: &str, input: &Value) -> Result<Vec<f64>, EvolutionError> {
+    let arr = input
+        .as_array()
+        .ok_or_else(|| EvolutionError::Runtime(format!("{context}: expected f64 array")))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let v = item.as_f64().ok_or_else(|| {
+            EvolutionError::Runtime(format!("{context}: array elements must be numbers"))
+        })?;
+        out.push(v);
+    }
+    Ok(out)
 }
 
 fn list_or_none(names: &[String]) -> String {
@@ -888,7 +1054,7 @@ fn run_probe(module: &IrModule, name: &str, options: InterpOptions) -> Result<i6
         .ok_or_else(|| EvolutionError::Runtime(format!("function '{name}' is missing")))?;
     crate::interp::init_program_state(module, options)
         .map_err(|error| interp_error("initialising program state", error))?;
-    match crate::interp::eval_function_in_module_opts(module, function, &[], options)
+    match crate::interp::eval_untrusted(module, function, &[], options)
         .map_err(|error| interp_error(name, error))?
         .as_slice()
     {
@@ -965,8 +1131,25 @@ fn call_gateway(
         HostAbi::ScalarI64V1 => vec![IrValue::I64(step.input.as_i64().ok_or_else(|| {
             EvolutionError::InvalidPolicy(format!("{context}: input must be an integer"))
         })?)],
+        HostAbi::BytesV1 => {
+            let bytes = json_to_bytes(context, &step.input)
+                .map_err(|e| EvolutionError::InvalidPolicy(e.to_string()))?;
+            vec![IrValue::List(Arc::new(Mutex::new(
+                bytes
+                    .into_iter()
+                    .map(|b| IrValue::I64(i64::from(b)))
+                    .collect(),
+            )))]
+        }
+        HostAbi::BatchF64V1 => {
+            let vals = json_to_f64_vec(context, &step.input)
+                .map_err(|e| EvolutionError::InvalidPolicy(e.to_string()))?;
+            vec![IrValue::List(Arc::new(Mutex::new(
+                vals.into_iter().map(IrValue::F64).collect(),
+            )))]
+        }
     };
-    let result = crate::interp::eval_function_in_module_opts(module, function, &args, options)
+    let result = crate::interp::eval_untrusted(module, function, &args, options)
         .map_err(|error| interp_error(context, error))?;
     match (entry.abi, result.as_slice()) {
         (HostAbi::JsonV1, [IrValue::Str(reply)]) => {
@@ -974,6 +1157,41 @@ fn call_gateway(
         }
         (HostAbi::CommandV1 | HostAbi::ScalarI64V1, [IrValue::I64(value)]) => {
             Ok(Value::from(*value))
+        }
+        (HostAbi::BytesV1, [IrValue::List(list)]) => {
+            let items = list.lock().unwrap_or_else(|p| p.into_inner());
+            let mut arr = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                match item {
+                    IrValue::I64(v) if (0..=255).contains(v) => arr.push(Value::from(*v)),
+                    IrValue::I64(v) => {
+                        return Err(EvolutionError::Runtime(format!(
+                            "{context}: bytes_v1 returned out-of-range byte {v}"
+                        )))
+                    }
+                    other => {
+                        return Err(EvolutionError::Runtime(format!(
+                            "{context}: bytes_v1 returned non-integer element {other:?}"
+                        )))
+                    }
+                }
+            }
+            Ok(Value::Array(arr))
+        }
+        (HostAbi::BatchF64V1, [IrValue::List(list)]) => {
+            let items = list.lock().unwrap_or_else(|p| p.into_inner());
+            let mut arr = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                match item {
+                    IrValue::F64(v) => arr.push(Value::from(*v)),
+                    other => {
+                        return Err(EvolutionError::Runtime(format!(
+                            "{context}: batch_f64_v1 returned non-f64 element {other:?}"
+                        )))
+                    }
+                }
+            }
+            Ok(Value::Array(arr))
         }
         (_, other) => Err(EvolutionError::Runtime(format!(
             "{context}: unexpected result {other:?}"

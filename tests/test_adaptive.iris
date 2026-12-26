@@ -13,6 +13,7 @@
 // implementation survives.
 
 bring std.adaptive
+bring std.meta_learning
 
 def check_lifecycle() -> i64 {
     val h = adaptive_new("throughput", 3, 0.05, 0.5);
@@ -64,6 +65,20 @@ def check_predict_is_dot_product() -> i64 {
     list_push(z, 0.0);
     list_push(z, 0.0);
     assert(adaptive_predict(h, z) == 0.0);
+    val estimate = adaptive_predict_with_uncertainty(h, z);
+    assert(unc_mean(estimate) == 0.0);
+    // No error is recorded yet, so nothing says how far off it may be.
+    assert(unc_variance(estimate) > 1.0e300);
+    assert(unc_lower_95(estimate) < -1.0e300 && unc_upper_95(estimate) > 1.0e300);
+    assert(unc_confidence(estimate) == 0.0);
+
+    // Errors of 1 and -1: a mean squared error of 2 (one degree of freedom).
+    adaptive_record_error(h, 1.0);
+    adaptive_record_error(h, -1.0);
+    val known = adaptive_predict_with_uncertainty(h, z);
+    assert(abs(unc_variance(known) - 2.0) < 0.000001);
+    assert(abs(unc_upper_95(known) - 1.96 * sqrt(2.0)) < 0.000001);
+    assert(abs(unc_confidence(known) - 1.0 / 3.0) < 0.000001);
 
     // A shorter input than the parameter vector uses only the overlap rather
     // than reading past the end.
@@ -128,13 +143,13 @@ def check_risk_threshold() -> i64 {
     adaptive_record_error(h, 0.6);
 
     val m = adaptive_get_risk(h);
-    assert(risk_confidence(m) > 0.3);       // confidence arm must not fire
+    assert(risk_confidence(m) > 0.3); // confidence arm must not fire
     assert(risk_last_risk(m) > 0.7);
     assert(risk_last_risk(m) < 0.75);
 
-    assert(adaptive_is_unsafe(h) == false);  // 0.724 <= 0.9
+    assert(adaptive_is_unsafe(h) == false); // 0.724 <= 0.9
     adaptive_set_risk_threshold(h, 0.05);
-    assert(adaptive_is_unsafe(h) == true);   // 0.724 >  0.05
+    assert(adaptive_is_unsafe(h) == true); // 0.724 >  0.05
     adaptive_free(h);
     0
 }
@@ -179,7 +194,71 @@ def check_bayes_update() -> i64 {
     0
 }
 
+def check_meta_learning() -> i64 {
+    val h = adaptive_new("support", 1, 0.1, 0.5);
+    assert(h != 0);
+    adaptive_set_param(h, 0, 1.0);
+    val x: list<f64> = list();
+    push(x, 2.0);
+    push(x, 2.0);
+    val ids = sample_indices(2, 2);
+    assert(len(ids) == 2);
+    assert(list_get(ids, 0) + list_get(ids, 1) == 1);
+    assert(len(sample_indices(0, 2)) == 0 && len(sample_indices(1, 3)) == 1);
+    val four = sample_indices(4, 4);
+    for i in 0..4 {
+        assert(list_get(four, i) >= 0 && list_get(four, i) < 4);
+        for j in 0..i {
+            assert(list_get(four, i) != list_get(four, j));
+        }
+    }
+    val quarter = split_indices(four, 0.25);
+    assert(len(quarter.0) == 1 && len(quarter.1) == 3);
+    assert(list_get(quarter.0, 0) == list_get(four, 0));
+    assert(list_get(quarter.1, 2) == list_get(four, 3));
+    assert(len(split_indices(four, 2.0).1) == 0);
+    assert(len(split_indices(four, -1.0).0) == 0);
+    val split_ids = split_indices(ids, 0.5);
+    assert(len(split_ids.0) == 1 && len(split_ids.1) == 1);
+    val batch = gather_batch(x, x, ids, 1);
+    assert(list_get(batch.0, 0) == 2.0 && list_get(batch.1, 1) == 2.0);
+    val task = few_shot_task(x.clone(), x.clone(), x.clone(), x.clone());
+    assert(len(task.0) == 2 && len(task.3) == 2);
+    val sampled = sample_few_shot_task(x, x, 2, 1, 0.5);
+    assert(len(sampled.0) == 1 && len(sampled.3) == 1);
+    assert(maml_eval(h, x, x, 2, 1) == 0.0);
+    assert(maml_inner_update(h, x, x, 2, 1, 0.01) == 0);
+    assert(meta_train_step(h, x, x, 2, 1, 0.5, 0.01) == 0.0);
+    assert(reptile_step(h, x, x, 2, 1, 1, 0.01, 0.1) == 0.0);
+    assert(adaptive_learning_rate(h) == 0.1);
+    assert(adapt_learning_rate(h, 1.0, 2.0, 0.01, 0.5, 2.0) == 0.05);
+    assert(adapt_learning_rate(h, 2.0, 1.0, 0.01, 0.08, 2.0) == 0.08);
+    assert(adaptive_learning_rate(h) == 0.08);
+    val features: list<f64> = list();
+    push(features, 1.0);
+    push(features, 2.0);
+    push(features, 1.0);
+    push(features, 2.0);
+    val model = adaptive_new("two features", 2, 0.25, 10.0);
+    adaptive_set_param(model, 0, 0.0);
+    adaptive_set_param(model, 1, 0.0);
+    assert(maml_eval(model, features, x, 2, 2) == 4.0);
+    // One support row moves [0,0] to [0.25,0.5]. Query error is -0.75.
+    assert(meta_train_step(model, features, x, 2, 2, 0.5, 0.125) == 0.5625);
+    assert(adaptive_get_param(model, 0) == 0.0 && adaptive_get_param(model, 1) == 0.0);
+    assert(reptile_step(model, features, x, 2, 2, 1, 0.125, 0.5) == 0.0);
+    assert(adaptive_get_param(model, 0) == 0.125 && adaptive_get_param(model, 1) == 0.25);
+    assert(adaptive_learning_rate(model) == 0.25);
+    assert(maml_inner_update(model, features, x, 1, 2, 0.125) == 0);
+    assert(adaptive_get_param(model, 0) == 0.296875);
+    assert(adaptive_learning_rate(model) == 0.25);
+    adaptive_free(model);
+    adaptive_free(h);
+    0
+}
+
 def main() -> i64 {
+    assert(check_meta_learning() == 0);
     val a = check_lifecycle();
     val b = check_params_roundtrip();
     val c = check_predict_is_dot_product();

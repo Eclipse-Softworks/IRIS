@@ -45,11 +45,11 @@ def main() -> i64 {
 
     // ── The autopilot keeps the tank viable through the heat wave ──────────
     val bounds: list<ViabilityBound> = list(viability_bound_new("temperature", 45.0, 60.0, 35.0, 72.0, 1.0, 2))
-    val safety = safety_policy_new()
+    var safety = safety_policy_new()
     // Never heat a tank that is already warm, whatever the model says.
-    safety_forbid_when(safety, "no heat above 58", 0, ">", 58.0, 1, 5)
+    safety = safety_forbid_when(safety, "no heat above 58", 0, ">", 58.0, 1, 5)
     // Past 70, cooling is mandatory.
-    safety_require_when(safety, "cool above 70", 0, ">", 70.0, 2, 10)
+    safety = safety_require_when(safety, "cool above 70", 0, ">", 70.0, 2, 10)
     var pilot = autopilot_new(1, controls(), bounds, safety, 5, 0.9)
     var t = 50.0
     var in_band = 0

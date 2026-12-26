@@ -19,6 +19,9 @@ def main() -> i64 {
     assert(starts_with(trim(s), "Hello"));
     assert(ends_with(trim(s), "World"));
     assert(repeat("ab", 3) == "ababab");
+    assert(repeat("abc", 5) == "abcabcabcabcabc");
+    assert(repeat("x", 17) == "xxxxxxxxxxxxxxxxx");
+    assert(repeat("", 17) == "");
     assert(concat("foo", "bar") == "foobar");
     assert("foo" + "bar" == "foobar");
 

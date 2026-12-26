@@ -19,8 +19,14 @@ use crate::ir::block::BlockId;
 use crate::ir::function::IrFunction;
 use crate::ir::instr::{BinOp, IrInstr, ScalarUnaryOp, TensorOp};
 use crate::ir::module::IrModule;
-use crate::ir::types::{DType, IrType};
+use crate::ir::types::{DType, IrType, KeyOrder, TraitMethodSig};
 use crate::ir::value::ValueId;
+use crate::pass::derive_ops::MAP_NOTE_KEY;
+use crate::pass::owned_drops::{DYN_DROP, DYN_DROP_FN};
+
+use super::llvm_opt_passes::*;
+use super::llvm_runtime_decls::{emit_checked_helpers, emit_runtime_declares, IntKind};
+use super::tape_regions::TapeRegions;
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -164,6 +170,23 @@ pub fn emit_llvm_ir_for_library(module: &IrModule) -> Result<String, CodegenErro
     ))
 }
 
+/// Emit LLVM IR for an out-of-process sandboxed live worker: preserves all user
+/// gateway symbols and `__iris_state_*` globals un-mangled, renames any source
+/// `main`, and defines `main` to initialize program state and enter `@iris_worker_loop`.
+pub(crate) fn emit_llvm_ir_for_live_worker(module: &IrModule) -> Result<String, CodegenError> {
+    let mut base = emit_llvm_ir_impl(module, None, None)?;
+    preserve_source_main_for_wrapper(module, "", &mut base);
+    let (state_ctor_call, state_dtor_call) = state_calls(module);
+    base.push_str(&format!(
+        "\ndeclare i32 @iris_worker_loop()\n\n\
+         define i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}  %rc = call i32 @iris_worker_loop()\n{state_dtor_call}  ret i32 %rc\n}}\n"
+    ));
+    Ok(embed_security_policy_in_ir(
+        base,
+        &crate::security::get_security_policy(),
+    ))
+}
+
 /// Like `emit_llvm_ir` but for native binary: renames the entry to `iris_main`
 /// and appends a C-compatible `main(i32, ptr)` wrapper.
 pub fn emit_llvm_ir_for_binary(module: &IrModule) -> Result<String, CodegenError> {
@@ -217,6 +240,275 @@ thread_local! {
     /// a source-location marker before each located IR instruction, which
     /// `debug_info::attach_debug_info` turns into `!dbg` metadata.
     static EMIT_DEBUG_LOCATIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Results of the function being emitted that have a slot reserved in its
+    /// entry block for a fixed array copied out of a container (`%ubx_v<id>`).
+    /// See `unbox_ptr_to_result`.
+    static RESERVED_ARRAY_SLOTS: std::cell::RefCell<HashSet<u32>> =
+        std::cell::RefCell::new(HashSet::new());
+    /// Results of the function being emitted that are fixed arrays read out of
+    /// a record or a state variable and used only while their owner cannot
+    /// change: these point into the owner instead of copying it. See
+    /// `find_array_views`.
+    static ARRAY_VIEWS: std::cell::RefCell<HashSet<ValueId>> =
+        std::cell::RefCell::new(HashSet::new());
+}
+
+/// A fixed array of scalars: held in stack storage, passed as a pointer to it.
+pub(super) fn scalar_array_parts(ty: &IrType) -> Option<(&IrType, usize)> {
+    match ty {
+        IrType::Array { elem, len } if is_scalar_type(elem) => Some((elem, *len)),
+        _ => None,
+    }
+}
+
+/// The calls that start and end program state, for an entry wrapper: `var`
+/// at the top level is set before the program runs and released after it, so
+/// a state variable holding a record or a list does not outlive the program
+/// (known-issues #215).
+fn state_calls(module: &IrModule) -> (&'static str, &'static str) {
+    let has_state = !module.state_vars().is_empty()
+        && module
+            .function_by_name(crate::ir::module::STATE_INIT_FN)
+            .is_some();
+    if has_state {
+        (
+            "  call void @__iris_state_ctor()\n",
+            "  call void @__iris_state_dtor()\n",
+        )
+    } else {
+        ("", "")
+    }
+}
+
+/// The type a record field or a state variable is stored as. A fixed array of
+/// scalars is stored in place: its owner outlives the frame the array was made
+/// in, and must not see later changes to it (known-issues #212). Everything
+/// else is stored as it is passed.
+fn llvm_storage_type(ty: &IrType) -> Result<String, CodegenError> {
+    match scalar_array_parts(ty) {
+        Some((elem, len)) => Ok(format!("[{len} x {}]", llvm_type_complete(elem)?)),
+        None => llvm_type_complete(ty),
+    }
+}
+
+/// Bytes taken by a fixed array of `len` elements of the scalar type `elem`.
+fn scalar_array_bytes(elem: &IrType, len: usize) -> Result<usize, CodegenError> {
+    let size = match llvm_type_complete(elem)?.as_str() {
+        "i1" | "i8" => 1,
+        "i16" | "half" | "bfloat" => 2,
+        "i32" | "float" => 4,
+        _ => 8,
+    };
+    Ok(size * len)
+}
+
+/// Copy a fixed array of scalars from `src` to `dst`.
+pub(super) fn emit_array_copy(
+    out: &mut String,
+    dst: &str,
+    src: &str,
+    elem: &IrType,
+    len: usize,
+) -> Result<(), CodegenError> {
+    let bytes = scalar_array_bytes(elem, len)?;
+    writeln!(
+        out,
+        "  call void @llvm.memcpy.p0.p0.i64(ptr {dst}, ptr {src}, i64 {bytes}, i1 false)"
+    )?;
+    Ok(())
+}
+
+/// Name `%v<result>` the storage reserved in the entry block for this fixed
+/// array of scalars. An alloca here would be taken again on every pass of a
+/// loop (#174); it is kept only as a fallback.
+fn emit_array_slot(
+    out: &mut String,
+    result: u32,
+    elem: &IrType,
+    len: usize,
+) -> Result<(), CodegenError> {
+    let ety = llvm_type_complete(elem)?;
+    if RESERVED_ARRAY_SLOTS.with(|s| s.borrow().contains(&result)) {
+        writeln!(
+            out,
+            "  %v{result} = getelementptr inbounds [{len} x {ety}], ptr %ubx_v{result}, i64 0, i64 0"
+        )?;
+    } else {
+        writeln!(out, "  %v{result} = alloca [{len} x {ety}], align 16")?;
+    }
+    Ok(())
+}
+
+/// `%v<result>` = a fixed array of scalars of its own, copied from `src`.
+fn emit_array_result(
+    out: &mut String,
+    result: u32,
+    src: &str,
+    elem: &IrType,
+    len: usize,
+) -> Result<(), CodegenError> {
+    emit_array_slot(out, result, elem, len)?;
+    emit_array_copy(out, &format!("%v{result}"), src, elem, len)
+}
+
+/// A function gives back a fixed array of scalars in a block its caller frees:
+/// the array itself is in the callee's frame, which is gone by then. The
+/// attributes tell LLVM what the runtime's allocator is, so it drops the pair
+/// once the callee is inlined.
+fn emit_returned_array(
+    out: &mut String,
+    src: &str,
+    elem: &IrType,
+    len: usize,
+    counter: &mut u32,
+) -> Result<String, CodegenError> {
+    *counter += 1;
+    let block = format!("%arr_ret{counter}");
+    let bytes = scalar_array_bytes(elem, len)?.max(1);
+    writeln!(
+        out,
+        "  {block} = call noalias ptr @iris_alloc_bytes(i64 {bytes}) allockind(\"alloc,uninitialized\") allocsize(0) \"alloc-family\"=\"iris_array\""
+    )?;
+    emit_array_copy(out, &block, src, elem, len)?;
+    Ok(block)
+}
+
+/// `%v<result>` = the fixed array a call gave back in `block`.
+fn emit_received_array(
+    out: &mut String,
+    result: u32,
+    block: &str,
+    elem: &IrType,
+    len: usize,
+) -> Result<(), CodegenError> {
+    emit_array_result(out, result, block, elem, len)?;
+    emit_free_returned_array(out, block)
+}
+
+fn emit_free_returned_array(out: &mut String, block: &str) -> Result<(), CodegenError> {
+    writeln!(
+        out,
+        "  call void @iris_free_bytes(ptr allocptr {block}) allockind(\"free\") \"alloc-family\"=\"iris_array\""
+    )?;
+    Ok(())
+}
+
+/// The fixed arrays read out of a record or a state variable that need no copy
+/// of their own: every use is in the block of the read, and nothing up to the
+/// last use can change or free the owner. `c.a[i]` in a loop would otherwise
+/// copy the whole array for each element. A state variable's element is also
+/// written this way: `S[i] = v` stores into the variable itself, which makes
+/// the `state_set` that follows a copy onto itself.
+fn find_array_views(func: &IrFunction) -> HashSet<ValueId> {
+    let mut uses: HashMap<ValueId, Vec<(BlockId, usize)>> = HashMap::new();
+    let mut candidates: Vec<(ValueId, BlockId, usize)> = Vec::new();
+    for block in func.blocks() {
+        for (i, instr) in block.instrs.iter().enumerate() {
+            for op in instr.operands() {
+                uses.entry(op).or_default().push((block.id, i));
+            }
+            let read = match instr {
+                IrInstr::GetField { result, .. } => Some(*result),
+                IrInstr::BuiltinCall { result, name, .. } if name == "state_get" => Some(*result),
+                _ => None,
+            };
+            if let Some(r) = read {
+                if func.value_type(r).and_then(scalar_array_parts).is_some() {
+                    candidates.push((r, block.id, i));
+                }
+            }
+        }
+    }
+    let quiet = |instr: &IrInstr| {
+        matches!(
+            instr,
+            IrInstr::ArrayLoad { .. }
+                | IrInstr::BinOp { .. }
+                | IrInstr::UnaryOp { .. }
+                | IrInstr::Cast { .. }
+                | IrInstr::ConstInt { .. }
+                | IrInstr::ConstFloat { .. }
+                | IrInstr::ConstBool { .. }
+                | IrInstr::ConstStr { .. }
+                | IrInstr::GetField { .. }
+                | IrInstr::CellLoad { .. }
+                | IrInstr::Retain { .. }
+        )
+    };
+    let mut views = HashSet::new();
+    for (array, block, at) in candidates {
+        let Some(used) = uses.get(&array) else {
+            continue;
+        };
+        if used.iter().any(|(b, _)| *b != block) {
+            continue;
+        }
+        let last = used.iter().map(|(_, i)| *i).max().unwrap_or(at);
+        let Some(instrs) = func
+            .blocks()
+            .iter()
+            .find(|b| b.id == block)
+            .map(|b| &b.instrs)
+        else {
+            continue;
+        };
+        let of_state = matches!(instrs[at], IrInstr::BuiltinCall { .. });
+        let fits = instrs[at + 1..=last].iter().enumerate().all(|(k, instr)| {
+            let is_last = at + 1 + k == last;
+            match instr {
+                IrInstr::ArrayStore {
+                    array: a, value, ..
+                } => of_state && *a == array && *value != array,
+                // Its own element, written back; a second write would need
+                // the first one done, which it is.
+                IrInstr::BuiltinCall { name, args, .. } if name == "state_set" => {
+                    of_state
+                        && is_last
+                        && args.get(1) == Some(&array)
+                        && args.first().and_then(|n| const_str_literal(func, *n))
+                            == state_name_of(func, &instrs[at])
+                }
+                // Copied straight into the new record.
+                IrInstr::MakeStruct { .. } => is_last && !of_state,
+                IrInstr::ArrayLoad { index, .. } => *index != array,
+                IrInstr::Retain { ptr } => *ptr != array,
+                other => quiet(other) && !other.operands().contains(&array),
+            }
+        });
+        if fits {
+            views.insert(array);
+        }
+    }
+    views
+}
+
+/// The strings that only name a state variable. The name is part of the
+/// global's symbol, so no string is made for it: a board has no heap to make
+/// one in.
+fn state_names(func: &IrFunction) -> HashSet<ValueId> {
+    let mut names = HashSet::new();
+    let mut other_uses = HashSet::new();
+    for instr in func.blocks().iter().flat_map(|b| &b.instrs) {
+        match instr {
+            IrInstr::BuiltinCall { name, args, .. }
+                if name == "state_get" || name == "state_set" =>
+            {
+                names.extend(args.first());
+                other_uses.extend(args.iter().skip(1));
+            }
+            other => other_uses.extend(other.operands()),
+        }
+    }
+    names.retain(|n| !other_uses.contains(n));
+    names
+}
+
+/// The variable a `state_get` or `state_set` names.
+fn state_name_of(func: &IrFunction, instr: &IrInstr) -> Option<String> {
+    match instr {
+        IrInstr::BuiltinCall { args, .. } => args.first().and_then(|n| const_str_literal(func, *n)),
+        _ => None,
+    }
 }
 
 /// `emit_llvm_ir_for_binary` plus DWARF debug information mapping the code
@@ -381,17 +673,23 @@ pub(crate) fn emit_llvm_ir_for_named_eval_with_target(
     // Get the base LLVM IR (no binary wrapper — we'll add our own).
     let mut base = emit_llvm_ir_impl(module, None, target)?;
 
-    // Find the entry function.
+    // Find the entry function, or the one that gives its result as text.
+    let mut print_result = true;
     let entry = match entry_name {
         Some(name) => module
             .functions()
             .iter()
             .find(|f| f.name == name && f.params.is_empty()),
-        None => module
-            .functions()
-            .iter()
-            .find(|f| f.name == "main" && f.params.is_empty())
-            .or_else(|| module.functions().iter().find(|f| f.params.is_empty())),
+        None => crate::pass::derive_ops::shown_result(module).map(|shown| {
+            use crate::pass::derive_ops::ShownResult;
+            match shown {
+                ShownResult::Value(func) => func,
+                ShownResult::Nothing(func) => {
+                    print_result = false;
+                    func
+                }
+            }
+        }),
     };
 
     let Some(entry_fn) = entry else {
@@ -422,6 +720,18 @@ pub(crate) fn emit_llvm_ir_for_named_eval_with_target(
     } else {
         let call = format!("  %eval_ret = call {ret_llvm} @{eval_entry}()");
         let print = match ret_llvm.as_str() {
+            // Nothing is printed for a unit result, which can use the pointer
+            // ABI, nor for a value that has no text form (a function, a
+            // channel).
+            _ if !print_result => String::new(),
+            _ if matches!(&entry_fn.return_ty, IrType::Struct { name, fields } if name == "unit" && fields.is_empty()) => String::new(),
+            "i64" if matches!(
+                entry_fn.return_ty,
+                IrType::Scalar(DType::U64 | DType::USize)
+            ) =>
+            {
+                "  call void @iris_print_u64(i64 %eval_ret)".to_owned()
+            }
             "i64" => "  call void @iris_print_i64(i64 %eval_ret)".to_owned(),
             "i32" => "  call void @iris_print_i32(i32 %eval_ret)".to_owned(),
             "double" => "  call void @iris_print_f64(double %eval_ret)".to_owned(),
@@ -429,23 +739,19 @@ pub(crate) fn emit_llvm_ir_for_named_eval_with_target(
             "i1" => "  %eval_bool = zext i1 %eval_ret to i32\n  call void @iris_print_bool(i32 %eval_bool)".to_owned(),
             _ => "  call void @iris_print_str(ptr %eval_ret)".to_owned(),
         };
-        (call, print)
+        // The result is this wrapper's to release.
+        let release = native_drop_kind(&entry_fn.return_ty)
+            .filter(|_| ret_llvm == "ptr")
+            .map(|kind| format!("\n  call void @iris_release_kind(ptr %eval_ret, i32 {kind})"));
+        (call, print + release.as_deref().unwrap_or_default())
     };
 
     // Append the eval wrapper.
-    let state_ctor_call = if !module.state_vars().is_empty()
-        && module
-            .function_by_name(crate::ir::module::STATE_INIT_FN)
-            .is_some()
-    {
-        "  call void @__iris_state_ctor()\n"
-    } else {
-        ""
-    };
+    let (state_ctor_call, state_dtor_call) = state_calls(module);
     use std::fmt::Write as _;
     let _ = writeln!(
         base,
-        "\ndefine i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}{call_line}\n{print_line}\n  ret i32 0\n}}\n",
+        "\ndefine i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}{call_line}\n{print_line}\n{state_dtor_call}  ret i32 0\n}}\n",
     );
 
     Ok(embed_security_policy_in_ir(
@@ -620,18 +926,10 @@ pub(crate) fn emit_llvm_ir_for_harness(
             }
         }
     }
-    let state_ctor_call = if !module.state_vars().is_empty()
-        && module
-            .function_by_name(crate::ir::module::STATE_INIT_FN)
-            .is_some()
-    {
-        "  call void @__iris_state_ctor()\n"
-    } else {
-        ""
-    };
+    let (state_ctor_call, state_dtor_call) = state_calls(module);
     let _ = writeln!(
         base,
-        "\ndefine i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}{body}  ret i32 0\n}}\n"
+        "\ndefine i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}{body}{state_dtor_call}  ret i32 0\n}}\n"
     );
     Ok(base)
 }
@@ -658,31 +956,23 @@ pub(crate) fn emit_llvm_ir_for_test_entry_with_target(
     let test_entry = fresh_wrapper_symbol(module, "__iris_test_entry");
     rename_emitted_function(&mut base, &entry_fn.name, &test_entry);
 
-    let state_ctor_call = if !module.state_vars().is_empty()
-        && module
-            .function_by_name(crate::ir::module::STATE_INIT_FN)
-            .is_some()
-    {
-        "  call void @__iris_state_ctor()\n"
-    } else {
-        ""
-    };
+    let (state_ctor_call, state_dtor_call) = state_calls(module);
     let ret_llvm = llvm_type_complete(&entry_fn.return_ty).unwrap_or_else(|_| "void".to_owned());
     let wrapper = match ret_llvm.as_str() {
         "void" => {
-            format!("\ndefine i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}  call void @{test_entry}()\n  ret i32 0\n}}\n")
+            format!("\ndefine i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}  call void @{test_entry}()\n{state_dtor_call}  ret i32 0\n}}\n")
         }
         "i1" => {
-            format!("\ndefine i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}  %test_ret = call i1 @{test_entry}()\n  br i1 %test_ret, label %pass, label %fail\npass:\n  ret i32 0\nfail:\n  %test_ret_i32 = zext i1 %test_ret to i32\n  call void @iris_print_bool(i32 %test_ret_i32)\n  ret i32 1\n}}\n")
+            format!("\ndefine i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}  %test_ret = call i1 @{test_entry}()\n{state_dtor_call}  br i1 %test_ret, label %pass, label %fail\npass:\n  ret i32 0\nfail:\n  %test_ret_i32 = zext i1 %test_ret to i32\n  call void @iris_print_bool(i32 %test_ret_i32)\n  ret i32 1\n}}\n")
         }
         "i64" => {
-            format!("\ndefine i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}  %test_ret = call i64 @{test_entry}()\n  %test_ok = icmp eq i64 %test_ret, 0\n  br i1 %test_ok, label %pass, label %fail\npass:\n  ret i32 0\nfail:\n  call void @iris_print_i64(i64 %test_ret)\n  ret i32 1\n}}\n")
+            format!("\ndefine i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}  %test_ret = call i64 @{test_entry}()\n{state_dtor_call}  %test_ok = icmp eq i64 %test_ret, 0\n  br i1 %test_ok, label %pass, label %fail\npass:\n  ret i32 0\nfail:\n  call void @iris_print_i64(i64 %test_ret)\n  ret i32 1\n}}\n")
         }
         "i32" => {
-            format!("\ndefine i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}  %test_ret = call i32 @{test_entry}()\n  %test_ok = icmp eq i32 %test_ret, 0\n  br i1 %test_ok, label %pass, label %fail\npass:\n  ret i32 0\nfail:\n  call void @iris_print_i32(i32 %test_ret)\n  ret i32 1\n}}\n")
+            format!("\ndefine i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}  %test_ret = call i32 @{test_entry}()\n{state_dtor_call}  %test_ok = icmp eq i32 %test_ret, 0\n  br i1 %test_ok, label %pass, label %fail\npass:\n  ret i32 0\nfail:\n  call void @iris_print_i32(i32 %test_ret)\n  ret i32 1\n}}\n")
         }
         _ => format!(
-            "\ndefine i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}  %test_ret = call {ret_llvm} @{test_entry}()\n  ret i32 2\n}}\n",
+            "\ndefine i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}  %test_ret = call {ret_llvm} @{test_entry}()\n{state_dtor_call}  ret i32 2\n}}\n",
         ),
     };
     base.push_str(&wrapper);
@@ -690,6 +980,19 @@ pub(crate) fn emit_llvm_ir_for_test_entry_with_target(
         base,
         &crate::security::get_security_policy(),
     ))
+}
+
+/// A field or variant may carry a trait name before its methods have been
+/// resolved. Table construction and dispatch must agree on the slot order,
+/// including the final destructor slot.
+fn vtable_methods<'a>(module: &'a IrModule, name: &str, ty: &'a IrType) -> &'a [TraitMethodSig] {
+    match ty {
+        IrType::TraitObject { methods, .. } if !methods.is_empty() => methods,
+        _ => module
+            .trait_def(name)
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+    }
 }
 
 fn emit_llvm_ir_impl(
@@ -704,6 +1007,7 @@ fn emit_llvm_ir_impl(
         });
     }
     let mut out = String::new();
+    super::field_writes::start_module();
 
     // Resolve target triple and data layout.
     let triple: &str = match target_override {
@@ -727,10 +1031,8 @@ fn emit_llvm_ir_impl(
     struct_names.sort();
     for name in &struct_names {
         let fields = &module.struct_defs[*name];
-        let field_tys: Result<Vec<String>, CodegenError> = fields
-            .iter()
-            .map(|(_, ft)| llvm_type_complete(ft))
-            .collect();
+        let field_tys: Result<Vec<String>, CodegenError> =
+            fields.iter().map(|(_, ft)| llvm_storage_type(ft)).collect();
         writeln!(out, "%{} = type {{ {} }}", name, field_tys?.join(", "))?;
     }
     if !struct_names.is_empty() {
@@ -770,6 +1072,7 @@ fn emit_llvm_ir_impl(
     // Continuation struct for effect handler resume support.
     writeln!(out, "%Continuation = type {{ i32, i64 }}")?;
     writeln!(out)?;
+    emit_handler_adapters(module, &mut out)?;
 
     // ── Program state (`var` at the top level) ───────────────────────────
     // One global per variable, named so a host can find it for state
@@ -782,10 +1085,18 @@ fn emit_llvm_ir_impl(
             "@{}{} = global {} zeroinitializer",
             STATE_GLOBAL_PREFIX,
             name,
-            llvm_type_complete(ty)?
+            llvm_storage_type(ty)?
         )?;
     }
     let bare_metal = triple.starts_with("avr") || triple.contains("-none");
+    let is_wasm = triple.starts_with("wasm");
+    let is_64bit = !triple.starts_with("wasm32")
+        && !triple.starts_with("avr")
+        && !triple.starts_with("i386")
+        && !triple.starts_with("i686")
+        && !triple.starts_with("arm-")
+        && !triple.starts_with("armv")
+        && !triple.starts_with("thumb");
     let has_state_ctor = !module.state_vars().is_empty()
         && !bare_metal
         && module
@@ -802,6 +1113,22 @@ fn emit_llvm_ir_impl(
             "define internal void @__iris_state_ctor() {{\nentry:\n  %already = load i1, ptr @__iris_state_initialized\n  br i1 %already, label %done, label %init\ninit:\n  store i1 true, ptr @__iris_state_initialized\n  %ready = call i64 @{}()\n  br label %done\ndone:\n  ret void\n}}",
             crate::ir::module::STATE_INIT_FN
         )?;
+        writeln!(out, "define internal void @__iris_state_dtor() {{")?;
+        writeln!(out, "entry:")?;
+        for (name, ty) in module.state_vars() {
+            let Some(kind) = runtime_rc_kind_for_type(ty) else {
+                continue;
+            };
+            let global = format!("@{STATE_GLOBAL_PREFIX}{name}");
+            writeln!(out, "  %held_{name} = load ptr, ptr {global}")?;
+            writeln!(
+                out,
+                "  call void @iris_release_kind(ptr %held_{name}, i32 {kind})"
+            )?;
+            writeln!(out, "  store ptr null, ptr {global}")?;
+        }
+        writeln!(out, "  ret void")?;
+        writeln!(out, "}}")?;
         writeln!(out)?;
     }
 
@@ -855,12 +1182,6 @@ fn emit_llvm_ir_impl(
                                 let idx = str_vec.len();
                                 str_table.insert(arm.effect_name.clone(), idx);
                                 str_vec.push(arm.effect_name.clone());
-                            }
-                            let fn_key = format!("__fn__{}", arm.func_name);
-                            if !str_table.contains_key(&fn_key) {
-                                let idx = str_vec.len();
-                                str_table.insert(fn_key.clone(), idx);
-                                str_vec.push(arm.func_name.clone());
                             }
                         }
                     }
@@ -922,23 +1243,14 @@ fn emit_llvm_ir_impl(
                         if !seen.insert((target_trait.clone(), concrete_ty.clone())) {
                             continue;
                         }
-                        // Slot order comes from the trait object's own type.
-                        let slot_names: Vec<String> = match result_ty {
-                            IrType::TraitObject { methods, .. } => {
-                                methods.iter().map(|m| m.name.clone()).collect()
-                            }
-                            _ => module
-                                .trait_def(target_trait)
-                                .map(|ms| ms.iter().map(|m| m.name.clone()).collect())
-                                .unwrap_or_default(),
-                        };
+                        let methods = vtable_methods(module, target_trait, result_ty);
                         let impls = module.trait_impl_methods();
                         let entries = impls.get(target_trait);
-                        let mut slots = Vec::with_capacity(slot_names.len());
-                        for mname in &slot_names {
+                        let mut slots = Vec::with_capacity(methods.len() + 1);
+                        for method in methods {
                             let mangled = entries.and_then(|es| {
                                 es.iter()
-                                    .find(|(c, m, _)| c == concrete_ty && m == mname)
+                                    .find(|(c, m, _)| c == concrete_ty && m == &method.name)
                                     .map(|(_, _, mangled)| mangled.clone())
                             });
                             slots.push(match mangled {
@@ -946,6 +1258,12 @@ fn emit_llvm_ir_impl(
                                 None => "ptr null".to_owned(),
                             });
                         }
+                        // The last slot drops the value, if it needs that.
+                        let drop_fn = format!("{DYN_DROP_FN}{target_trait}__{concrete_ty}");
+                        slots.push(match module.function_by_name(&drop_fn) {
+                            Some(_) => format!("ptr @{drop_fn}"),
+                            None => "ptr @iris_drop_nothing".to_owned(),
+                        });
                         vtables.push((target_trait.clone(), concrete_ty.clone(), slots));
                     }
                 }
@@ -959,21 +1277,28 @@ fn emit_llvm_ir_impl(
             "@vt_{}_{} = private unnamed_addr constant [{} x ptr] [{}], align 8",
             tname,
             cname,
-            slots.len().max(1),
-            if slots.is_empty() {
-                "ptr null".to_owned()
-            } else {
-                slots.join(", ")
-            }
+            slots.len(),
+            slots.join(", ")
         )?;
     }
     if !vtables.is_empty() {
-        writeln!(out)?;
+        writeln!(
+            out,
+            "define internal i64 @iris_drop_nothing(ptr %0) {{\n  ret i64 0\n}}\n"
+        )?;
     }
 
     // ── Runtime declarations ──────────────────────────────────────────────
-    emit_runtime_declares(&mut out)?;
-    emit_checked_helpers(&mut out)?;
+    emit_runtime_declares(&mut out, for_binary.is_some() && !is_wasm)?;
+    // LLVM's AArch64 backend rejects coldcc during instruction selection.
+    // Keep the cold attribute everywhere, using the special ABI only on x64.
+    emit_checked_helpers(
+        &mut out,
+        is_64bit,
+        triple.starts_with("x86_64-") && !bare_metal,
+        module.source.is_some(),
+        &IntKind::used_by(module),
+    )?;
     if let Some(src) = &module.source {
         // The file names a runtime error position indexes (`iris_loc >> 44`).
         for (i, file) in src.files.iter().enumerate() {
@@ -1025,21 +1350,12 @@ fn emit_llvm_ir_impl(
             continue;
         }
         // A plain C function (`extern def fabs`) is declared, so the linker
-        // finds it in the C library -- or names it as missing. The aborting
-        // weak stub is only for an effect operation some handler intercepts,
-        // which may have no implementation at all. A weak definition in the
-        // program's own object stops the linker looking in libraries, so a
-        // stub for `fabs` replaced the real one and every call aborted with
-        // "no handler for effect 'fabs'".
-        let handled = module.functions().iter().any(|f| {
-            f.blocks().iter().any(|b| {
-                b.instrs.iter().any(|i| match i {
-                    IrInstr::PushHandler { arms } => arms.iter().any(|a| a.effect_name == ext.name),
-                    _ => false,
-                })
-            })
-        });
-        if !handled {
+        // finds it in the C library -- or names it as missing. The weak stub
+        // is only for an effect operation some handler intercepts, which may
+        // have no implementation at all. A weak definition in the program's
+        // own object stops the linker looking in libraries, so the stub does:
+        // it calls the C library's function, or stops the program.
+        if !has_effect_handler(module, &ext.name) {
             let param_types: Vec<String> = ext
                 .param_types
                 .iter()
@@ -1064,11 +1380,14 @@ fn emit_llvm_ir_impl(
         )?;
         writeln!(
             out,
-            "  call void @iris_unhandled_effect_abort(ptr @.str.{})",
-            name_idx
+            "  %found = call ptr @iris_extern_or_abort(ptr @.str.{name_idx})"
         )?;
-        writeln!(out, "  unreachable")?;
-        writeln!(out, "}}\n")?;
+        let call = format!("call {ret_s} %found({})", param_defs.join(", "));
+        if ret_s == "void" {
+            writeln!(out, "  {call}\n  ret void\n}}\n")?;
+        } else {
+            writeln!(out, "  %result = {call}\n  ret {ret_s} %result\n}}\n")?;
+        }
     }
 
     // ── Build function signature map for typed calls ──────────────────────
@@ -1108,6 +1427,57 @@ fn emit_llvm_ir_impl(
             })
     });
 
+    // Pre-compute call-graph recursion so `@__iris_chk_call_loc` only guards
+    // functions that can participate in unbounded recursion cycles.
+    let recursive_fns: HashSet<String> = {
+        let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+        for f in module.functions() {
+            let mut callees: Vec<&str> = Vec::new();
+            for b in f.blocks() {
+                for instr in &b.instrs {
+                    if let IrInstr::Call { callee, .. } = instr {
+                        callees.push(callee.as_str());
+                    }
+                }
+            }
+            edges.insert(f.name.as_str(), callees);
+        }
+        let mut rec = HashSet::new();
+        for f in module.functions() {
+            let start = f.name.as_str();
+            let mut visited: HashSet<&str> = HashSet::new();
+            let mut stack: Vec<&str> = edges.get(start).cloned().unwrap_or_default();
+            while let Some(cur) = stack.pop() {
+                if cur == start {
+                    rec.insert(start.to_owned());
+                    break;
+                }
+                if visited.insert(cur) {
+                    if let Some(nexts) = edges.get(cur) {
+                        stack.extend(nexts.iter().copied());
+                    }
+                }
+            }
+        }
+        rec
+    };
+
+    let nonneg_params = if for_binary.is_some() {
+        analyze_nonneg_params(module, entry_llvm_name.as_deref())
+    } else {
+        HashMap::new()
+    };
+    // Specialized workers replace the source-level parameter layout. A
+    // debugger needs the original list/record pointers at each breakpoint.
+    let raw_list_specs =
+        if for_binary.is_some() && is_64bit && !EMIT_DEBUG_LOCATIONS.with(std::cell::Cell::get) {
+            analyze_raw_list_specializable(module, entry_llvm_name.as_deref())
+        } else {
+            HashMap::new()
+        };
+
+    let mut range_md: std::collections::BTreeMap<i64, u32> = std::collections::BTreeMap::new();
+
     // ── Function definitions ──────────────────────────────────────────────
     for func in module.functions() {
         let llvm_name = if entry_llvm_name.as_deref() == Some(func.name.as_str()) {
@@ -1116,12 +1486,41 @@ fn emit_llvm_ir_impl(
             &func.name
         };
         let entry_rename = entry_llvm_name.as_deref().map(|orig| (orig, "iris_main"));
+        let entry_nn = nonneg_params
+            .get(&func.name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if let Some(spec) = raw_list_specs.get(&func.name) {
+            let ctx = RawListWorkerCtx {
+                list_vid: spec.param_val_id,
+                elem_kind: spec.elem_kind,
+                all_specs: &raw_list_specs,
+            };
+            emit_raw_list_worker_ir(
+                func,
+                spec,
+                entry_rename,
+                entry_nn,
+                &ctx,
+                &str_table,
+                &fn_sigs,
+                &recursive_fns,
+                &mut range_md,
+                module,
+                &mut out,
+            )?;
+        }
         emit_function_ir_with_name(
             func,
             llvm_name,
+            for_binary.is_some(),
             entry_rename,
+            entry_nn,
+            raw_list_specs.get(&func.name),
             &str_table,
             &fn_sigs,
+            &recursive_fns,
+            &mut range_md,
             module,
             &mut out,
         )?;
@@ -1131,6 +1530,7 @@ fn emit_llvm_ir_impl(
     // For each __spawn_N function with parameters (captures), generate a
     // trampoline wrapper that takes a single `ptr` (array of boxed captures),
     // unpacks them, and calls the real spawn body function.
+    super::field_writes::emit_needed_functions(module, &mut out)?;
     emit_par_map_adapters(module, &mut out)?;
 
     for func in module.functions() {
@@ -1205,7 +1605,9 @@ fn emit_llvm_ir_impl(
                 func.name,
                 call_args.join(", ")
             )?;
-            if spawn_ret_ty == "ptr" {
+            if scalar_array_parts(&func.return_ty).is_some() {
+                emit_free_returned_array(&mut out, "%spawn_ret")?;
+            } else if spawn_ret_ty == "ptr" {
                 if let Some(ret_kind) = runtime_rc_kind_for_type(&func.return_ty) {
                     writeln!(
                         out,
@@ -1232,9 +1634,29 @@ fn emit_llvm_ir_impl(
             writeln!(out, "  call void @__iris_state_ctor()")?;
         }
         writeln!(out, "  %r = call i64 @iris_main()")?;
+        if has_state_ctor {
+            writeln!(out, "  call void @__iris_state_dtor()")?;
+        }
         writeln!(out, "  %r32 = trunc i64 %r to i32")?;
         writeln!(out, "  ret i32 %r32")?;
         writeln!(out, "}}\n")?;
+    }
+    if !range_md.is_empty() {
+        for (bound, md_id) in &range_md {
+            writeln!(out, "!{md_id} = !{{i64 0, i64 {bound}}}")?;
+        }
+        writeln!(out)?;
+    }
+    // Whole-binary transaction elision: `iris_tx_global_depth` is only ever
+    // incremented by `iris_transaction_begin`. In a closed binary that never
+    // calls it, every `tx_depth == 0` guard is provably true, so bind the name
+    // to an internal constant 0 and let LLVM fold the guards away.
+    if for_binary.is_some() && !out.contains("call i64 @iris_transaction_begin(") {
+        out = out.replacen(
+            "@iris_tx_global_depth = external dso_local global i64",
+            "@iris_tx_global_depth = internal unnamed_addr constant i64 0, align 8",
+            1,
+        );
     }
     // Post-process emitted IR to correct occasional FP-width mismatches
     // where an instruction like `fptosi float %vN to i64` was emitted but
@@ -1315,20 +1737,121 @@ fn emit_function_ir(
     module: &IrModule,
     out: &mut String,
 ) -> Result<(), CodegenError> {
-    emit_function_ir_with_name(func, &func.name, None, str_table, fn_sigs, module, out)
+    let empty_rec = HashSet::new();
+    let mut range_md = std::collections::BTreeMap::new();
+    emit_function_ir_with_name(
+        func,
+        &func.name,
+        false,
+        None,
+        &[],
+        None,
+        str_table,
+        fn_sigs,
+        &empty_rec,
+        &mut range_md,
+        module,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_raw_list_worker_ir(
+    func: &IrFunction,
+    spec: &RawListSpec,
+    entry_rename: Option<(&str, &str)>,
+    entry_param_nonneg: &[bool],
+    raw_list_ctx: &RawListWorkerCtx<'_>,
+    str_table: &HashMap<String, usize>,
+    fn_sigs: &HashMap<String, (String, Vec<String>)>,
+    recursive_fns: &HashSet<String>,
+    range_md: &mut std::collections::BTreeMap<i64, u32>,
+    module: &IrModule,
+    out: &mut String,
+) -> Result<(), CodegenError> {
+    let ret = llvm_type_complete(&func.return_ty)?;
+    let mut parts: Vec<String> = Vec::with_capacity(func.params.len() + 1);
+    for (i, p) in func.params.iter().enumerate() {
+        if i == spec.param_idx {
+            if spec.other_ptr_params {
+                parts.push("ptr %__raw_data".to_owned());
+            } else {
+                parts.push("ptr noalias %__raw_data".to_owned());
+            }
+            parts.push("i64 %__raw_len".to_owned());
+        } else {
+            parts.push(format!(
+                "{} {}",
+                llvm_type_complete(&p.ty)?,
+                param_ref(&p.name)
+            ));
+        }
+    }
+    let is_pure = func
+        .blocks()
+        .iter()
+        .all(|b| b.instrs.iter().all(|i| !is_side_effecting(i)));
+    let mut attrs = if is_pure { " nounwind" } else { "" }.to_owned();
+    let total_instrs: usize = func.blocks().iter().map(|b| b.instrs.len()).sum();
+    if !recursive_fns.contains(&func.name) {
+        if total_instrs <= 80 {
+            attrs.push_str(" alwaysinline");
+        } else {
+            attrs.push_str(" inlinehint");
+        }
+    } else {
+        attrs.push_str(" align 32");
+    }
+    writeln!(
+        out,
+        "define internal dso_local {} @{}({}){} {{",
+        ret,
+        raw_list_worker_name(&func.name),
+        parts.join(", "),
+        attrs
+    )?;
+    emit_function_body(
+        func,
+        llvm_name_unused(&func.name),
+        entry_rename,
+        entry_param_nonneg,
+        Some(raw_list_ctx),
+        None,
+        None,
+        str_table,
+        fn_sigs,
+        recursive_fns,
+        range_md,
+        module,
+        out,
+    )?;
+    writeln!(out, "}}\n")?;
+    Ok(())
+}
+
+fn llvm_name_unused(s: &str) -> &str {
+    s
 }
 
 /// Emit one function with an optional LLVM name override (e.g. "iris_main") and
 /// optional entry rename so that calls to the entry are emitted with the override name.
+#[allow(clippy::too_many_arguments)]
 fn emit_function_ir_with_name(
     func: &IrFunction,
     llvm_name: &str,
+    is_binary: bool,
     entry_rename: Option<(&str, &str)>,
+    entry_param_nonneg: &[bool],
+    wrapper_spec: Option<&RawListSpec>,
     str_table: &HashMap<String, usize>,
     fn_sigs: &HashMap<String, (String, Vec<String>)>,
+    recursive_fns: &HashSet<String>,
+    range_md: &mut std::collections::BTreeMap<i64, u32>,
     module: &IrModule,
     out: &mut String,
 ) -> Result<(), CodegenError> {
+    let tre_fast_worker =
+        emit_monotone_add_tre_fast_worker(func, llvm_name, entry_rename, module, out)?;
     let ret = llvm_type_complete(&func.return_ty)?;
 
     let cc = func.capture_count;
@@ -1381,18 +1904,49 @@ fn emit_function_ir_with_name(
     // loop or recursion without side effects need not do: with the promise,
     // LLVM turned an endless recursion into a breakpoint trap, and may delete
     // an endless loop outright.
-    let attrs = if is_pure { " nounwind" } else { "" };
+    let mut attrs = if is_pure { " nounwind" } else { "" }.to_owned();
+    if recursive_fns.contains(&func.name) {
+        attrs.push_str(" align 32");
+    }
+
+    let is_exported = func
+        .attrs
+        .iter()
+        .any(|a| matches!(a.name.as_str(), "export" | "extern" | "c_export"));
+    let linkage = if is_binary && !is_exported {
+        if llvm_name == "iris_main" || llvm_name == "main" {
+            "dso_local "
+        } else {
+            "internal dso_local "
+        }
+    } else {
+        ""
+    };
 
     writeln!(
         out,
-        "define {} @{}({}){} {{",
-        ret, llvm_name, params_str, attrs
+        "define {}{} @{}({}){} {{",
+        linkage, ret, llvm_name, params_str, attrs
     )?;
 
     // For lambdas with captures: emit capture extraction preamble.
     // (Preamble is emitted inside the entry block by emit_function_body.)
 
-    emit_function_body(func, entry_rename, str_table, fn_sigs, module, out)?;
+    emit_function_body(
+        func,
+        llvm_name,
+        entry_rename,
+        entry_param_nonneg,
+        None,
+        wrapper_spec,
+        tre_fast_worker.as_ref().map(|(n, max)| (n.as_str(), *max)),
+        str_table,
+        fn_sigs,
+        recursive_fns,
+        range_md,
+        module,
+        out,
+    )?;
     writeln!(out, "}}\n")?;
     Ok(())
 }
@@ -1564,8 +2118,11 @@ fn emit_par_map_adapter(
     )?;
 
     match output_ty {
-        IrType::Scalar(DType::I64 | DType::U64 | DType::USize) => {
+        IrType::Scalar(DType::I64) => {
             writeln!(out, "  %boxed = call ptr @iris_box_i64(i64 %mapped)")?;
+        }
+        IrType::Scalar(DType::U64 | DType::USize) => {
+            writeln!(out, "  %boxed = call ptr @iris_box_u64(i64 %mapped)")?;
         }
         IrType::Scalar(DType::I32) => {
             writeln!(out, "  %boxed = call ptr @iris_box_i32(i32 %mapped)")?;
@@ -1608,6 +2165,14 @@ fn emit_par_map_adapter(
                 runtime_box_helper_for_type(ty).unwrap()
             )?;
         }
+        IrType::Array { elem, len } if is_scalar_type(elem) => {
+            writeln!(
+                out,
+                "  %boxed = call ptr @iris_box_scalar_array(ptr %mapped, i64 {})",
+                scalar_array_bytes(elem, *len)?
+            )?;
+            emit_free_returned_array(out, "%mapped")?;
+        }
         _ => {
             writeln!(out, "  %boxed = bitcast ptr %mapped to ptr")?;
         }
@@ -1617,21 +2182,38 @@ fn emit_par_map_adapter(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_function_body(
     func: &IrFunction,
+    llvm_name: &str,
     entry_rename: Option<(&str, &str)>,
+    entry_param_nonneg: &[bool],
+    raw_list_ctx: Option<&RawListWorkerCtx<'_>>,
+    wrapper_spec: Option<&RawListSpec>,
+    tre_fast_worker: Option<(&str, i64)>,
     str_table: &HashMap<String, usize>,
     fn_sigs: &HashMap<String, (String, Vec<String>)>,
+    recursive_fns: &HashSet<String>,
+    range_md: &mut std::collections::BTreeMap<i64, u32>,
     module: &IrModule,
     out: &mut String,
 ) -> Result<(), CodegenError> {
+    // Value ids are per function: start this one's reserved slots afresh.
+    RESERVED_ARRAY_SLOTS.with(|s| s.borrow_mut().clear());
+    ARRAY_VIEWS.with(|v| *v.borrow_mut() = find_array_views(func));
+    let nonneg_vals = analyze_func_nonneg_values(func, entry_param_nonneg);
     // Sub-pass A: inline constants.
     let mut consts: HashMap<ValueId, String> = HashMap::new();
     for block in func.blocks() {
         for instr in &block.instrs {
             match instr {
-                IrInstr::ConstFloat { result, value, .. } => {
-                    consts.insert(*result, fmt_float(*value));
+                IrInstr::ConstFloat { result, value, ty } => {
+                    // The number an `f32` holds, in case it is widened.
+                    let value = match ty {
+                        IrType::Scalar(DType::F32) => f64::from(*value as f32),
+                        _ => *value,
+                    };
+                    consts.insert(*result, fmt_float(value));
                 }
                 IrInstr::ConstInt { result, value, .. } => {
                     consts.insert(*result, value.to_string());
@@ -1642,6 +2224,10 @@ fn emit_function_body(
                 _ => {}
             }
         }
+    }
+
+    if let Some(tre) = find_monotone_add_tre(func, &consts, entry_rename, module) {
+        return emit_monotone_add_tre_body(func, &tre, llvm_name, tre_fast_worker, out);
     }
 
     // Pre-compute blocks that end in `unreachable` — they must not appear as
@@ -1779,6 +2365,48 @@ fn emit_function_body(
 
     let entry_id = func.blocks()[0].id;
     let mut gep_counter: u32 = 0;
+    let unboxed_map_gets = find_unboxed_map_gets(func);
+
+    // Precompute CFG predecessors (excluding panic blocks) for codegen opts.
+    let mut cfg_preds: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+    for b in func.blocks() {
+        if panic_blocks.contains(&b.id) {
+            continue;
+        }
+        match b.instrs.last() {
+            Some(IrInstr::Br { target, .. }) => {
+                cfg_preds.entry(*target).or_default().push(b.id);
+            }
+            Some(IrInstr::CondBr {
+                then_block,
+                else_block,
+                ..
+            }) => {
+                cfg_preds.entry(*then_block).or_default().push(b.id);
+                if else_block != then_block {
+                    cfg_preds.entry(*else_block).or_default().push(b.id);
+                }
+            }
+            Some(IrInstr::SwitchVariant {
+                arms,
+                default_block,
+                ..
+            }) => {
+                let mut seen: HashSet<BlockId> = HashSet::new();
+                for (_, t) in arms {
+                    if seen.insert(*t) {
+                        cfg_preds.entry(*t).or_default().push(b.id);
+                    }
+                }
+                if let Some(d) = default_block {
+                    if seen.insert(*d) {
+                        cfg_preds.entry(*d).or_default().push(b.id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 
     // Sub-pass D: Build a map of emitted LLVM types for every SSA value.
     // This lets the Call handler detect type mismatches and insert coercions.
@@ -1852,8 +2480,12 @@ fn emit_function_body(
                         emitted_types.insert(*r, ty_s);
                     }
                 }
-                IrInstr::BinOp { result, ty, .. } => {
-                    let s = llvm_type_complete(ty).unwrap_or_else(|_| "i64".to_owned());
+                IrInstr::BinOp { result, op, ty, .. } => {
+                    // A comparison gives an `i1`, whatever type it compares.
+                    let s = match op.is_comparison() {
+                        true => "i1".to_owned(),
+                        false => llvm_type_complete(ty).unwrap_or_else(|_| "i64".to_owned()),
+                    };
                     emitted_types.insert(*result, s);
                 }
                 IrInstr::IsSome { result, .. } | IrInstr::IsOk { result, .. } => {
@@ -1863,6 +2495,7 @@ fn emit_function_body(
                 | IrInstr::MakeTuple { result, .. }
                 | IrInstr::MakeClosure { result, .. }
                 | IrInstr::AllocArray { result, .. }
+                | IrInstr::ArrayCopy { result, .. }
                 | IrInstr::MakeSome { result, .. }
                 | IrInstr::MakeNone { result, .. }
                 | IrInstr::MakeOk { result, .. }
@@ -1888,12 +2521,11 @@ fn emit_function_body(
                 | IrInstr::ResultUnwrapErr {
                     result, result_ty, ..
                 } => {
+                    // As for `ListGet` below.
                     let s = match result_ty {
-                        IrType::Scalar(DType::I64) | IrType::Scalar(DType::I32) => "i64".to_owned(),
-                        IrType::Scalar(DType::F64) => "double".to_owned(),
-                        IrType::Scalar(DType::F32) => "float".to_owned(),
-                        IrType::Scalar(DType::Bool) => "i1".to_owned(),
-                        IrType::Str => "ptr".to_owned(),
+                        IrType::Scalar(_) => {
+                            llvm_type_complete(result_ty).unwrap_or_else(|_| "ptr".to_owned())
+                        }
                         _ => "ptr".to_owned(),
                     };
                     emitted_types.insert(*result, s);
@@ -1921,13 +2553,14 @@ fn emit_function_body(
                     elem_ty,
                     ..
                 } => {
-                    let resolved_elem_ty = elem_ty.clone();
-                    let s = match &resolved_elem_ty {
-                        IrType::Scalar(DType::I64) => "i64".to_owned(),
-                        IrType::Scalar(DType::I32) => "i32".to_owned(),
-                        IrType::Scalar(DType::F64) => "double".to_owned(),
-                        IrType::Scalar(DType::F32) => "float".to_owned(),
-                        IrType::Scalar(DType::Bool) => "i1".to_owned(),
+                    // Every scalar is unboxed to its own LLVM type
+                    // (`unbox_ptr_to_result`): a `u8` element is an `i8`, a
+                    // `u64` an `i64`. Recording `ptr` for those made the
+                    // next comparison `icmp eq ptr` of an `i8` (#159).
+                    let s = match elem_ty {
+                        IrType::Scalar(_) => {
+                            llvm_type_complete(elem_ty).unwrap_or_else(|_| "ptr".to_owned())
+                        }
                         _ => "ptr".to_owned(),
                     };
                     emitted_types.insert(*result, s);
@@ -1935,18 +2568,22 @@ fn emit_function_body(
                 IrInstr::ChanRecv {
                     result, elem_ty, ..
                 } => {
+                    // As `ListGet`: a scalar is unboxed to its own type.
                     let s = match elem_ty {
-                        IrType::Scalar(DType::I64) => "i64".to_owned(),
-                        IrType::Scalar(DType::I32) => "i32".to_owned(),
-                        IrType::Scalar(DType::F64) => "double".to_owned(),
-                        IrType::Scalar(DType::F32) => "float".to_owned(),
-                        IrType::Scalar(DType::Bool) => "i1".to_owned(),
+                        IrType::Scalar(_) => {
+                            llvm_type_complete(elem_ty).unwrap_or_else(|_| "ptr".to_owned())
+                        }
                         _ => "ptr".to_owned(),
                     };
                     emitted_types.insert(*result, s);
                 }
                 IrInstr::MapGet { result, .. } => {
-                    emitted_types.insert(*result, "ptr".to_owned());
+                    let ty_s = if unboxed_map_gets.contains(result) {
+                        "i1".to_owned()
+                    } else {
+                        "ptr".to_owned()
+                    };
+                    emitted_types.insert(*result, ty_s);
                 }
                 IrInstr::GetField {
                     result, result_ty, ..
@@ -2149,12 +2786,181 @@ fn emit_function_body(
             }
         }
     }
+    let stack_concats = find_stack_concat_i64(func, &emitted_types, &panic_blocks);
+    let state_names = state_names(func);
+    let borrowed_reads = super::borrowed_reads::borrowed_reads(func);
+    let iv_nsw_adds =
+        non_overflow_iv_adds(func, &consts, &emitted_types, &cfg_preds, &panic_blocks);
+    let diamonds = find_branchless_diamonds(
+        func,
+        &consts,
+        &emitted_types,
+        &cfg_preds,
+        &phi_casts,
+        &panic_blocks,
+    );
+    let mut versioned_loops = find_versioned_list_loops(
+        func,
+        &consts,
+        &emitted_types,
+        &cfg_preds,
+        &phi_casts,
+        &panic_blocks,
+    );
+    // Inside a raw-list worker the data/len are already SSA registers, so a
+    // duplicated slow loop plus preheader guards only bloats the worker and
+    // blocks inlining into its caller (quicksort's `partition`).
+    if raw_list_ctx.is_some() {
+        versioned_loops.retain(|_, p| p.aux_lag.is_none());
+    }
+    let bounded_scalar_arrays = find_bounded_scalar_arrays(func, &scalar_arrays, &consts);
+    let counted_push_loops = find_counted_push_loops(
+        func,
+        &consts,
+        &emitted_types,
+        &cfg_preds,
+        &phi_casts,
+        &reachable,
+        &panic_blocks,
+        &versioned_loops,
+        module,
+    );
+
+    let mut extra_phi_arms: HashMap<(BlockId, usize), Vec<(String, String)>> = HashMap::new();
+    let mut pred_label_override: HashMap<(BlockId, BlockId), String> = HashMap::new();
+    for plan in versioned_loops.values() {
+        pred_label_override.insert(
+            (plan.header_id, plan.preheader_id),
+            format!("fast_slow_{}", plan.header_id.0),
+        );
+    }
+    for plan in counted_push_loops.values() {
+        let hid = plan.header_id.0;
+        pred_label_override.insert(
+            (plan.header_id, plan.preheader_id),
+            format!("cpush_slow_{hid}"),
+        );
+        let target_exit_id = plan
+            .gc_edge_exit
+            .as_ref()
+            .map_or(plan.exit_id, |g| g.real_exit_id);
+        let exit_vals = plan
+            .gc_edge_exit
+            .as_ref()
+            .map_or(plan.exit_args.as_slice(), |g| g.br_args.as_slice());
+        if let Some(hdr_blk) = func.blocks().iter().find(|b| b.id == plan.header_id) {
+            let done_lbl = format!("cpush_done_{hid}");
+            let end_iv = format!("%cpush_phi_{hid}_{}", plan.iv_param_idx);
+            for (i, &arg_v) in exit_vals.iter().enumerate() {
+                let vstr = if arg_v == plan.iv_id {
+                    end_iv.clone()
+                } else if let Some(pi) = hdr_blk.params.iter().position(|p| p.id == arg_v) {
+                    if plan.varying_params.contains(&pi) {
+                        format!("%cpush_phi_{hid}_{pi}")
+                    } else {
+                        llvm_val(plan.pre_args[pi], &consts, func)
+                    }
+                } else {
+                    llvm_val(arg_v, &consts, func)
+                };
+                extra_phi_arms
+                    .entry((target_exit_id, i))
+                    .or_default()
+                    .push((done_lbl.clone(), vstr));
+            }
+        }
+    }
+    for (bid, d) in &diamonds {
+        for pi in 0..d.then_args.len() {
+            extra_phi_arms
+                .entry((d.merge_block, pi))
+                .or_default()
+                .push((
+                    format!("dm_merge_{}", bid.0),
+                    format!("%dm_arg_{}_{}", bid.0, pi),
+                ));
+        }
+    }
+    for plan in versioned_loops.values() {
+        let Some(hdr_blk) = func.blocks().iter().find(|b| b.id == plan.header_id) else {
+            continue;
+        };
+        let Some(IrInstr::CondBr { else_args, .. }) = hdr_blk.instrs.last() else {
+            continue;
+        };
+        let mut hdr_internal: HashSet<ValueId> = hdr_blk.params.iter().map(|p| p.id).collect();
+        for i in &hdr_blk.instrs {
+            if let Some(r) = i.result() {
+                if !consts.contains_key(&r) {
+                    hdr_internal.insert(r);
+                }
+            }
+        }
+        let hid = plan.header_id.0;
+        let map_fast_hdr = |arg: ValueId| -> String {
+            if let Some(c) = consts.get(&arg) {
+                c.clone()
+            } else if hdr_internal.contains(&arg) {
+                format!("%fast_v_{}_{}", hid, arg.0)
+            } else {
+                llvm_val(arg, &consts, func)
+            }
+        };
+        if let Some(ref gce) = plan.gc_edge_exit {
+            for (ei, &arg) in gce.br_args.iter().enumerate() {
+                extra_phi_arms
+                    .entry((gce.real_exit_id, ei))
+                    .or_default()
+                    .push((format!("fast_exit_{}", hid), map_fast_hdr(arg)));
+            }
+        } else {
+            for (ei, &arg) in else_args.iter().enumerate() {
+                extra_phi_arms
+                    .entry((plan.exit_id, ei))
+                    .or_default()
+                    .push((format!("fast_hdr_{}", hid), map_fast_hdr(arg)));
+            }
+        }
+    }
+
+    if wrapper_spec.is_some() {
+        match func.blocks()[0].instrs.last() {
+            Some(IrInstr::Br { target, .. }) => {
+                pred_label_override
+                    .entry((*target, entry_id))
+                    .or_insert_with(|| "__rw_slow".to_owned());
+            }
+            Some(IrInstr::CondBr {
+                then_block,
+                else_block,
+                ..
+            }) => {
+                pred_label_override
+                    .entry((*then_block, entry_id))
+                    .or_insert_with(|| "__rw_slow".to_owned());
+                pred_label_override
+                    .entry((*else_block, entry_id))
+                    .or_insert_with(|| "__rw_slow".to_owned());
+            }
+            _ => {}
+        }
+    }
+
     let empty_stack_structs: HashSet<ValueId> = HashSet::new();
     let stack_structs = module
         .stack_struct_values
         .get(&func.name)
         .unwrap_or(&empty_stack_structs);
+    // A debugger shows a variable by the value it had, so nothing is left out
+    // then. The steps of an async function keep their values elsewhere.
+    let field_writes =
+        if EMIT_DEBUG_LOCATIONS.with(std::cell::Cell::get) || func.name.starts_with("__poll_") {
+            super::field_writes::FieldWrites::default()
+        } else {
+            super::field_writes::field_writes(func, stack_structs)
+        };
 
+    let tape_regions = TapeRegions::of(func);
     for block in func.blocks() {
         if !reachable.contains(&block.id) {
             continue;
@@ -2162,19 +2968,107 @@ fn emit_function_body(
         let blabel = block_label(block.name.as_deref(), block.id);
         writeln!(out, "{}:", blabel)?;
         if block.id == func.blocks()[0].id {
-            if reports_locations(module, func) {
+            if wrapper_spec.is_none()
+                && needs_loc_slot(module, func, &scalar_arrays, &unboxed_map_gets)
+            {
                 writeln!(out, "  store ptr @.iris_src_files, ptr @iris_loc_files")?;
-            }
-            if needs_loc_slot(module, func) {
                 // This thread's position slot, which the stores below write.
                 writeln!(out, "  %__iris_locp = call ptr @iris_loc_slot()")?;
             }
+            for r in &unboxed_map_gets {
+                writeln!(out, "  %mval_{} = alloca i64, align 8", r.0)?;
+            }
+            let mut sbuf_ids: Vec<u32> = stack_concats.concats.keys().map(|v| v.0).collect();
+            sbuf_ids.sort_unstable();
+            for cid in sbuf_ids {
+                writeln!(out, "  %sbuf_{} = alloca [64 x i8], align 8", cid)?;
+            }
+            // A fixed array carried into a block (a loop variable, or a value
+            // that joins after an `if`) is copied into storage of its own at
+            // the top of the block. Reads reuse one slot per frame, so without
+            // the copy a value kept from the previous pass of a loop changed
+            // when the same read ran again (#174).
+            for b in func.blocks().iter().filter(|b| reachable.contains(&b.id)) {
+                if b.id == entry_id {
+                    continue;
+                }
+                for param in &b.params {
+                    if let Some((elem, len)) = scalar_array_parts(&param.ty) {
+                        let ty = llvm_type_complete(elem)?;
+                        for part in ["stage", "slot"] {
+                            writeln!(
+                                out,
+                                "  %v{}_{part} = alloca [{len} x {ty}], align 16",
+                                param.id.0
+                            )?;
+                        }
+                    }
+                }
+            }
+            let mut cells = HashSet::new();
             for b in func.blocks().iter().filter(|b| reachable.contains(&b.id)) {
                 for instr in &b.instrs {
+                    // A list owns the boxed array. Reserve separate storage
+                    // for each read, once per frame even inside a loop.
+                    if let IrInstr::ListGet {
+                        result,
+                        elem_ty: IrType::Array { elem, len },
+                        ..
+                    } = instr
+                    {
+                        if is_scalar_type(elem) {
+                            let ty = llvm_type_complete(elem)?;
+                            writeln!(out, "  %v{} = alloca [{len} x {ty}], align 16", result.0)?;
+                        }
+                    }
+                    // A fixed array copied out of a container gets storage
+                    // here, once per frame: an alloca at the read itself is
+                    // taken again on every pass of a loop and never given
+                    // back, so a long loop overflowed the stack (#174).
+                    if let Some(r) = instr.result() {
+                        if !matches!(instr, IrInstr::ListGet { .. }) {
+                            if let Some((elem, len)) =
+                                func.value_type(r).and_then(scalar_array_parts)
+                            {
+                                let ty = llvm_type_complete(elem)?;
+                                writeln!(out, "  %ubx_v{} = alloca [{len} x {ty}], align 16", r.0)?;
+                                RESERVED_ARRAY_SLOTS.with(|s| s.borrow_mut().insert(r.0));
+                            }
+                        }
+                    }
+                    // A tape record passes its parents to the runtime in two
+                    // small arrays the call copies. Reserved here, once per
+                    // frame: an alloca at the record itself is taken again on
+                    // every pass of a loop and never given back, so a long
+                    // training loop overflowed the stack (known-issues #173).
+                    if let IrInstr::TapeRecord {
+                        result, parents, ..
+                    } = instr
+                    {
+                        if !parents.is_empty() {
+                            writeln!(
+                                out,
+                                "  %tape_handles_v{} = alloca [{} x ptr], align 8",
+                                result.0,
+                                parents.len()
+                            )?;
+                            writeln!(
+                                out,
+                                "  %tape_primals_v{} = alloca [{} x double], align 8",
+                                result.0,
+                                parents.len()
+                            )?;
+                        }
+                    }
                     if let IrInstr::CellNew {
                         result, elem_ty, ..
                     } = instr
                     {
+                        // An async function makes a cell again when it goes
+                        // on after an `await`.
+                        if !cells.insert(*result) {
+                            continue;
+                        }
                         let ety_s = llvm_type_complete(elem_ty)?;
                         writeln!(
                             out,
@@ -2191,17 +3085,6 @@ fn emit_function_body(
                                 ety_align(elem_ty)
                             )?;
                         }
-                    } else if let IrInstr::ListGet {
-                        result,
-                        elem_ty: IrType::Array { elem, len },
-                        ..
-                    } = instr
-                    {
-                        // Reserve the value copy once even for reads inside a loop.
-                        if is_scalar_type(elem) {
-                            let ty = llvm_type_complete(elem)?;
-                            writeln!(out, "  %v{} = alloca [{len} x {ty}], align 16", result.0)?;
-                        }
                     } else if let IrInstr::MakeStruct {
                         result,
                         result_ty: IrType::Struct { name, .. },
@@ -2216,6 +3099,90 @@ fn emit_function_body(
                             )?;
                         }
                     }
+                }
+            }
+            tape_regions.begin(out)?;
+            if let Some(wspec) = wrapper_spec {
+                let list_param = param_ref(&func.params[wspec.param_idx].name);
+                let ekind = wspec.elem_kind.runtime_tag();
+                let ret_s = llvm_type_complete(&func.return_ty)?;
+                let mut worker_args: Vec<String> = Vec::with_capacity(func.params.len() + 1);
+                for (i, p) in func.params.iter().enumerate() {
+                    if i == wspec.param_idx {
+                        worker_args.push("ptr %__rw_data".to_owned());
+                        worker_args.push("i64 %__rw_len".to_owned());
+                    } else {
+                        worker_args.push(format!(
+                            "{} {}",
+                            llvm_type_complete(&p.ty)?,
+                            param_ref(&p.name)
+                        ));
+                    }
+                }
+                writeln!(out, "  %__rw_nn = icmp ne ptr {list_param}, null")?;
+                writeln!(
+                    out,
+                    "  %__rw_tx = load i64, ptr @iris_tx_global_depth, align 8, !tbaa !90006"
+                )?;
+                writeln!(out, "  %__rw_notx = icmp eq i64 %__rw_tx, 0")?;
+                writeln!(out, "  %__rw_ok0 = and i1 %__rw_nn, %__rw_notx")?;
+                writeln!(
+                    out,
+                    "  br i1 %__rw_ok0, label %__rw_chk_kind, label %__rw_slow, !prof !90008"
+                )?;
+                writeln!(out, "__rw_chk_kind:")?;
+                writeln!(
+                    out,
+                    "  %__rw_kp = getelementptr inbounds i8, ptr {list_param}, i64 40"
+                )?;
+                writeln!(
+                    out,
+                    "  %__rw_kv = load i8, ptr %__rw_kp, align 1, !tbaa !90004"
+                )?;
+                writeln!(out, "  %__rw_kok = icmp eq i8 %__rw_kv, {ekind}")?;
+                writeln!(
+                    out,
+                    "  br i1 %__rw_kok, label %__rw_fast, label %__rw_slow, !prof !90008"
+                )?;
+                writeln!(out, "__rw_fast:")?;
+                writeln!(
+                    out,
+                    "  %__rw_dp = getelementptr inbounds i8, ptr {list_param}, i64 32"
+                )?;
+                writeln!(
+                    out,
+                    "  %__rw_data = load ptr, ptr %__rw_dp, align 8, !tbaa !90004"
+                )?;
+                writeln!(
+                    out,
+                    "  %__rw_lp = getelementptr inbounds i8, ptr {list_param}, i64 8"
+                )?;
+                writeln!(
+                    out,
+                    "  %__rw_len = load i64, ptr %__rw_lp, align 8, !tbaa !90004"
+                )?;
+                if ret_s == "void" {
+                    writeln!(
+                        out,
+                        "  call void @{}({})",
+                        raw_list_worker_name(&func.name),
+                        worker_args.join(", ")
+                    )?;
+                    writeln!(out, "  ret void")?;
+                } else {
+                    writeln!(
+                        out,
+                        "  %__rw_ret = call {} @{}({})",
+                        ret_s,
+                        raw_list_worker_name(&func.name),
+                        worker_args.join(", ")
+                    )?;
+                    writeln!(out, "  ret {} %__rw_ret", ret_s)?;
+                }
+                writeln!(out, "__rw_slow:")?;
+                if needs_loc_slot(module, func, &scalar_arrays, &unboxed_map_gets) {
+                    writeln!(out, "  store ptr @.iris_src_files, ptr @iris_loc_files")?;
+                    writeln!(out, "  %__iris_locp = call ptr @iris_loc_slot()")?;
                 }
             }
         }
@@ -2266,8 +3233,16 @@ fn emit_function_body(
                             i
                         )?;
                     }
-                    crate::ir::types::IrType::Scalar(crate::ir::types::DType::I32)
-                    | crate::ir::types::IrType::Scalar(crate::ir::types::DType::U32) => {
+                    crate::ir::types::IrType::Scalar(
+                        dtype @ (crate::ir::types::DType::I32
+                        | crate::ir::types::DType::U32
+                        | crate::ir::types::DType::I8
+                        | crate::ir::types::DType::U8),
+                    ) => {
+                        let narrow = match dtype {
+                            crate::ir::types::DType::I8 | crate::ir::types::DType::U8 => "i8",
+                            _ => "i32",
+                        };
                         writeln!(
                             out,
                             "  %__cap_i64_{} = call i64 @iris_unbox_i64(ptr %__cap_raw_{})",
@@ -2275,9 +3250,10 @@ fn emit_function_body(
                         )?;
                         writeln!(
                             out,
-                            "  {} = trunc i64 %__cap_i64_{} to i32",
+                            "  {} = trunc i64 %__cap_i64_{} to {}",
                             param_ref(&p.name),
-                            i
+                            i,
+                            narrow
                         )?;
                     }
                     crate::ir::types::IrType::Scalar(crate::ir::types::DType::F64) => {
@@ -2352,10 +3328,13 @@ fn emit_function_body(
 
         // Phi nodes for non-entry blocks.
         if block.id != entry_id {
+            let emit_nonneg_assumes = cfg_preds.get(&block.id).is_some_and(|p| p.len() >= 2);
+            let mut nonneg_assume_ids: Vec<ValueId> = Vec::new();
+            let mut carried_arrays: Vec<(u32, String, usize)> = Vec::new();
             for (i, param) in block.params.iter().enumerate() {
                 let ty_s = llvm_type_complete(&param.ty)?;
-                let phi_name = format!("%v{}", param.id.0);
-                let arms: Vec<String> = phi_src
+                let mut phi_name = format!("%v{}", param.id.0);
+                let mut arms: Vec<String> = phi_src
                     .get(&(block.id, i))
                     .map(|srcs| {
                         srcs.iter()
@@ -2369,12 +3348,20 @@ fn emit_function_body(
                                 } else {
                                     llvm_val(*v, &consts, func)
                                 };
-                                let pred = block_label_by_id(func.blocks(), *pred_id);
+                                let pred = pred_label_override
+                                    .get(&(block.id, *pred_id))
+                                    .cloned()
+                                    .unwrap_or_else(|| block_label_by_id(func.blocks(), *pred_id));
                                 format!("[ {}, %{} ]", vstr, pred)
                             })
                             .collect()
                     })
                     .unwrap_or_default();
+                if let Some(extras) = extra_phi_arms.get(&(block.id, i)) {
+                    for (pred_lbl, vstr) in extras {
+                        arms.push(format!("[ {}, %{} ]", vstr, pred_lbl));
+                    }
+                }
                 // Skip phi nodes with no arms (can happen when predecessors
                 // were converted to direct returns by the lowerer).
                 // Emit a dummy constant so downstream references are satisfied
@@ -2401,8 +3388,61 @@ fn emit_function_body(
                         )?;
                     }
                 } else {
+                    if let Some((elem, len)) = scalar_array_parts(&param.ty) {
+                        phi_name = format!("%v{}_in", param.id.0);
+                        carried_arrays.push((param.id.0, llvm_type_complete(elem)?, len));
+                    }
                     writeln!(out, "  {} = phi {} {}", phi_name, ty_s, arms.join(", "))?;
+                    if emit_nonneg_assumes
+                        && param.ty == IrType::Scalar(DType::I64)
+                        && nonneg_vals.contains(&param.id)
+                        && !phi_casts
+                            .keys()
+                            .any(|&(bid, pi, _)| bid == block.id && pi == i)
+                    {
+                        nonneg_assume_ids.push(param.id);
+                    }
                 }
+            }
+            // Every incoming array is copied aside before any slot is
+            // written, so `a, b = b, a` reads both old values.
+            for (id, ety, len) in &carried_arrays {
+                writeln!(
+                    out,
+                    "  %v{id}_end = getelementptr [{len} x {ety}], ptr null, i64 1"
+                )?;
+                writeln!(out, "  %v{id}_bytes = ptrtoint ptr %v{id}_end to i64")?;
+                writeln!(out, "  %v{id}_some = icmp ne ptr %v{id}_in, null")?;
+                writeln!(
+                    out,
+                    "  %v{id}_n = select i1 %v{id}_some, i64 %v{id}_bytes, i64 0"
+                )?;
+                writeln!(
+                    out,
+                    "  call void @llvm.memcpy.p0.p0.i64(ptr align 16 %v{id}_stage, ptr %v{id}_in, i64 %v{id}_n, i1 false)"
+                )?;
+            }
+            for (id, ety, len) in &carried_arrays {
+                writeln!(
+                    out,
+                    "  call void @llvm.memcpy.p0.p0.i64(ptr align 16 %v{id}_slot, ptr align 16 %v{id}_stage, i64 %v{id}_n, i1 false)"
+                )?;
+                writeln!(
+                    out,
+                    "  %v{id} = getelementptr inbounds [{len} x {ety}], ptr %v{id}_slot, i64 0, i64 0"
+                )?;
+            }
+            for vid in nonneg_assume_ids {
+                writeln!(
+                    out,
+                    "  %nn_chk_{}_{} = icmp sge i64 %v{}, 0",
+                    block.id.0, vid.0, vid.0
+                )?;
+                writeln!(
+                    out,
+                    "  call void @llvm.assume(i1 %nn_chk_{}_{})",
+                    block.id.0, vid.0
+                )?;
             }
             if EMIT_DEBUG_LOCATIONS.with(std::cell::Cell::get) {
                 for param in &block.params {
@@ -2426,7 +3466,38 @@ fn emit_function_body(
         // The statement whose position the slot holds, if any; unknown at
         // a block's start, and again after any call.
         let mut loc_stored: Option<u32> = None;
+        let mut call_loc_checked = false;
+        let mut skip_instrs = borrowed_reads.get(&block.id).cloned().unwrap_or_default();
+        skip_instrs.extend(field_writes.skip.get(&block.id).into_iter().flatten());
         for (instr_idx, instr) in block.instrs.iter().enumerate() {
+            tape_regions.before(block.id.0 as usize, instr_idx, out)?;
+            if skip_instrs.contains(&instr_idx) {
+                continue;
+            }
+            match instr {
+                IrInstr::ConstStr { result, .. } if state_names.contains(result) => continue,
+                IrInstr::ValueToStr { result, .. } if stack_concats.skip_vts.contains(result) => {
+                    continue;
+                }
+                IrInstr::Retain { ptr }
+                    if stack_concats.skip_vts.contains(ptr)
+                        || stack_concats.concats.contains_key(ptr) =>
+                {
+                    continue;
+                }
+                IrInstr::Release { ptr, .. } if stack_concats.skip_vts.contains(ptr) => {
+                    continue;
+                }
+                _ => {}
+            }
+
+            let is_rewritten_no_trap = match instr {
+                IrInstr::StrConcat { result, .. } => stack_concats.concats.contains_key(result),
+                IrInstr::Release { ptr, .. } => stack_concats.concats.contains_key(ptr),
+                IrInstr::BinOp { result, .. } => iv_nsw_adds.contains(result),
+                _ => false,
+            };
+
             let at = module.source.as_deref().and_then(|src| {
                 func.error_span(block.id.0, instr_idx)
                     .and_then(|byte| src.locate(byte).map(|loc| (byte, loc)))
@@ -2434,12 +3505,19 @@ fn emit_function_body(
             let instr_loc = at
                 .map(|(_, (file, line, col))| pack_location(file, line, col))
                 .unwrap_or(0);
-            if module.source.is_some() {
-                if can_fail_or_call(instr) {
+            if module.source.is_some() && !is_rewritten_no_trap {
+                if instr_can_fail_or_call(module, func, &scalar_arrays, &unboxed_map_gets, instr) {
                     if let Some((byte, _)) = at {
                         if loc_stored != Some(byte) {
                             writeln!(out, "  store i64 {}, ptr %__iris_locp", instr_loc)?;
                             loc_stored = Some(byte);
+                        }
+                    }
+                } else if instr_loc > 0 && !call_loc_checked {
+                    if let IrInstr::Call { callee, .. } = instr {
+                        if recursive_fns.contains(callee.as_str()) {
+                            writeln!(out, "  call void @__iris_chk_call_loc(i64 {})", instr_loc)?;
+                            call_loc_checked = true;
                         }
                     }
                 }
@@ -2470,15 +3548,253 @@ fn emit_function_body(
             if ends_block_with_unreachable(instr) {
                 panic_emitted = true;
             }
+
+            if let Some(write) = field_writes.writes.get(&(block.id, instr_idx)) {
+                let index = match write.place {
+                    super::field_writes::Place::Element { index, .. } => Some(coerce_to_type(
+                        index,
+                        "i64",
+                        &consts,
+                        func,
+                        &emitted_types,
+                        &mut gep_counter,
+                        out,
+                    )?),
+                    _ => None,
+                };
+                let values = super::field_writes::Values {
+                    func,
+                    consts: &consts,
+                    emitted_types: &emitted_types,
+                };
+                super::field_writes::emit_field_write(
+                    out,
+                    write,
+                    &values,
+                    index.as_deref(),
+                    instr_loc,
+                    &mut gep_counter,
+                )?;
+                continue;
+            }
+
+            // Stack-buffered StrConcat(str, ValueToStr(i64)) and matching Release.
+            if let IrInstr::StrConcat { result, .. } = instr {
+                if let Some(&(lhs, int_val)) = stack_concats.concats.get(result) {
+                    writeln!(
+                        out,
+                        "  %v{} = call ptr @iris_str_concat_i64_buf(ptr {}, i64 {}, ptr %sbuf_{}, i64 64)",
+                        result.0,
+                        llvm_val(lhs, &consts, func),
+                        llvm_val(int_val, &consts, func),
+                        result.0
+                    )?;
+                    continue;
+                }
+            }
+            if let IrInstr::Release { ptr, .. } = instr {
+                if stack_concats.concats.contains_key(ptr) {
+                    writeln!(
+                        out,
+                        "  call void @iris_str_buf_release(ptr {}, ptr %sbuf_{})",
+                        llvm_val(*ptr, &consts, func),
+                        ptr.0
+                    )?;
+                    continue;
+                }
+            }
+
+            // Ownership-transferring MakeVariant(1 or 2 ptr fields) fusing Retain(result) + Releases(fields).
+            if let IrInstr::MakeVariant {
+                result,
+                variant_idx,
+                fields,
+                ..
+            } = instr
+            {
+                let eligible_fields = (fields.len() == 1 || fields.len() == 2)
+                    && fields.iter().all(|f| {
+                        emitted_types.get(f).map(|s| s.as_str()) == Some("ptr")
+                            && matches!(
+                                inferred_value_type(func, *f, func.value_type(*f)),
+                                Some(IrType::Enum { .. })
+                            )
+                    })
+                    && (fields.len() == 1 || fields[0] != fields[1]);
+                let next_is_retain = matches!(
+                    block.instrs.get(instr_idx + 1),
+                    Some(IrInstr::Retain { ptr }) if *ptr == *result
+                );
+                if eligible_fields && next_is_retain {
+                    let mut rel_indices: Vec<Option<usize>> = vec![None; fields.len()];
+                    let mut scan_idx = instr_idx + 2;
+                    while let Some(IrInstr::Release { ptr, .. }) = block.instrs.get(scan_idx) {
+                        for (fi, f) in fields.iter().enumerate() {
+                            if rel_indices[fi].is_none() && ptr == f {
+                                rel_indices[fi] = Some(scan_idx);
+                                break;
+                            }
+                        }
+                        scan_idx += 1;
+                    }
+                    if rel_indices.iter().all(Option::is_some) {
+                        skip_instrs.insert(instr_idx + 1);
+                        for r_idx in rel_indices.into_iter().flatten() {
+                            skip_instrs.insert(r_idx);
+                        }
+                        if fields.len() == 1 {
+                            writeln!(
+                                out,
+                                "  %v{} = call ptr @iris_make_variant_1_owned(i64 {}, ptr {})",
+                                result.0,
+                                variant_idx,
+                                llvm_val(fields[0], &consts, func)
+                            )?;
+                        } else {
+                            writeln!(
+                                out,
+                                "  %v{} = call ptr @iris_make_variant_2_owned(i64 {}, ptr {}, ptr {})",
+                                result.0,
+                                variant_idx,
+                                llvm_val(fields[0], &consts, func),
+                                llvm_val(fields[1], &consts, func)
+                            )?;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // Branchless guarded diamond if-conversion at CondBr.
+            if matches!(instr, IrInstr::CondBr { .. }) {
+                if let Some(d) = diamonds.get(&block.id) {
+                    let bid = block.id.0;
+                    let t_blk = func
+                        .blocks()
+                        .iter()
+                        .find(|b| b.id == d.then_block)
+                        .expect("diamond then block");
+                    let e_blk = func
+                        .blocks()
+                        .iter()
+                        .find(|b| b.id == d.else_block)
+                        .expect("diamond else block");
+                    let m_blk = func
+                        .blocks()
+                        .iter()
+                        .find(|b| b.id == d.merge_block)
+                        .expect("diamond merge block");
+                    let even_div_then =
+                        d.even_div.and_then(
+                            |(x, k, sh, on_t)| if on_t { Some((x, k, sh)) } else { None },
+                        );
+                    let even_div_else =
+                        d.even_div.and_then(
+                            |(x, k, sh, on_t)| if !on_t { Some((x, k, sh)) } else { None },
+                        );
+                    let (ov_t, t_locals) = emit_diamond_speculative_arm(
+                        t_blk,
+                        &d.then_args,
+                        even_div_then,
+                        &format!("t{bid}"),
+                        &consts,
+                        func,
+                        &emitted_types,
+                        &mut gep_counter,
+                        out,
+                    )?;
+                    let (ov_e, e_locals) = emit_diamond_speculative_arm(
+                        e_blk,
+                        &d.else_args,
+                        even_div_else,
+                        &format!("e{bid}"),
+                        &consts,
+                        func,
+                        &emitted_types,
+                        &mut gep_counter,
+                        out,
+                    )?;
+                    let cv = llvm_val(d.cond, &consts, func);
+                    let tl = block_label_by_id(func.blocks(), d.then_block);
+                    let el = block_label_by_id(func.blocks(), d.else_block);
+                    let ml = block_label_by_id(func.blocks(), d.merge_block);
+                    let dm_ov_cond = if ov_t == "false" && ov_e != "false" {
+                        ov_e
+                    } else if ov_e == "false" && ov_t != "false" {
+                        ov_t
+                    } else {
+                        writeln!(out, "  %dm_ov_{bid} = select i1 {cv}, i1 {ov_t}, i1 {ov_e}")?;
+                        format!("%dm_ov_{bid}")
+                    };
+                    writeln!(
+                        out,
+                        "  br i1 {dm_ov_cond}, label %dm_trap_{bid}, label %dm_merge_{bid}, !prof !90007"
+                    )?;
+                    writeln!(out, "dm_trap_{bid}:")?;
+                    writeln!(out, "  br i1 {cv}, label %{tl}, label %{el}")?;
+                    writeln!(out, "dm_merge_{bid}:")?;
+                    for (pi, mp) in m_blk.params.iter().enumerate() {
+                        let ty_s = llvm_type_complete(&mp.ty)?;
+                        let tv = t_locals
+                            .get(&d.then_args[pi])
+                            .cloned()
+                            .unwrap_or_else(|| llvm_val(d.then_args[pi], &consts, func));
+                        let ev = e_locals
+                            .get(&d.else_args[pi])
+                            .cloned()
+                            .unwrap_or_else(|| llvm_val(d.else_args[pi], &consts, func));
+                        writeln!(
+                            out,
+                            "  %dm_arg_{bid}_{pi} = select i1 {cv}, {ty_s} {tv}, {ty_s} {ev}"
+                        )?;
+                    }
+                    writeln!(out, "  br label %{ml}")?;
+                    continue;
+                }
+            }
+
+            // Single-block inner-loop fast-path versioning at preheader Br.
+            if matches!(instr, IrInstr::Br { .. }) {
+                if let Some(plan) = versioned_loops.get(&block.id) {
+                    emit_versioned_loop(
+                        plan,
+                        &consts,
+                        func,
+                        &emitted_types,
+                        raw_list_ctx,
+                        &mut gep_counter,
+                        out,
+                    )?;
+                    continue;
+                }
+                if let Some(plan) = counted_push_loops.get(&block.id) {
+                    emit_counted_push_loop(
+                        plan,
+                        &consts,
+                        &emitted_types,
+                        func,
+                        &mut gep_counter,
+                        out,
+                    )?;
+                    continue;
+                }
+            }
+
             emit_instr_ir(
                 instr,
+                instr_idx.checked_sub(1).map(|i| &block.instrs[i]),
                 instr_loc,
                 &consts,
                 func,
                 entry_rename,
+                raw_list_ctx,
                 fn_sigs,
                 module,
                 &scalar_arrays,
+                &bounded_scalar_arrays,
+                range_md,
+                &unboxed_map_gets,
+                &iv_nsw_adds,
                 &heap_cells,
                 &mut gep_counter,
                 str_table,
@@ -2529,6 +3845,21 @@ fn runtime_box_helper_for_type(ty: &IrType) -> Option<&'static str> {
     }
 }
 
+/// What boxes a value of type `ty` for the text of it (`iris_value_to_str`,
+/// `iris_print`), which reads the box's tag.
+fn text_box_helper(ty: &IrType) -> Option<&'static str> {
+    match ty {
+        IrType::Option(_)
+        | IrType::ResultType(..)
+        | IrType::List(_)
+        | IrType::Map(..)
+        | IrType::Tensor { .. }
+        | IrType::Sparse(_)
+        | IrType::Grad(_) => runtime_box_helper_for_type(ty),
+        _ => None,
+    }
+}
+
 /// Box a record value as an `IRIS_TAG_STRUCT` `IrisVal*`.
 ///
 /// A record is emitted natively as a pointer to a flat LLVM struct
@@ -2560,10 +3891,22 @@ fn box_struct_value(
             "  {} = getelementptr inbounds %{}, ptr {}, i32 0, i32 {}",
             gep, name, base, i
         )?;
-        *counter += 1;
-        let loaded = format!("%sbox_v{}", *counter);
-        writeln!(out, "  {} = load {}, ptr {}, align 8", loaded, fty_s, gep)?;
-        let boxed = box_field_value(out, fty, &loaded, counter)?;
+        let boxed = if let Some((elem, len)) = scalar_array_parts(fty) {
+            // Stored in place: the box takes its own copy.
+            *counter += 1;
+            let boxed = format!("%sbox_a{}", *counter);
+            let bytes = scalar_array_bytes(elem, len)?;
+            writeln!(
+                out,
+                "  {boxed} = call ptr @iris_box_scalar_array(ptr {gep}, i64 {bytes})"
+            )?;
+            boxed
+        } else {
+            *counter += 1;
+            let loaded = format!("%sbox_v{}", *counter);
+            writeln!(out, "  {} = load {}, ptr {}, align 8", loaded, fty_s, gep)?;
+            box_field_value(out, fty, &loaded, counter)?
+        };
         writeln!(
             out,
             "  call void @iris_list_push(ptr {}, ptr {})",
@@ -2595,9 +3938,8 @@ fn box_field_value(
     };
     match ty {
         IrType::Struct { name, fields } => box_struct_value(out, name, fields, reg, counter),
-        IrType::Scalar(DType::I64 | DType::U64 | DType::USize) => {
-            call(out, "iris_box_i64", "i64", reg, counter)
-        }
+        IrType::Scalar(DType::I64) => call(out, "iris_box_i64", "i64", reg, counter),
+        IrType::Scalar(DType::U64 | DType::USize) => call(out, "iris_box_u64", "i64", reg, counter),
         IrType::Scalar(DType::I32) => call(out, "iris_box_i32", "i32", reg, counter),
         IrType::Scalar(DType::F64) => call(out, "iris_box_f64", "double", reg, counter),
         IrType::Scalar(DType::F32) => call(out, "iris_box_f32", "float", reg, counter),
@@ -2661,7 +4003,7 @@ fn runtime_unbox_helper_for_type(ty: &IrType) -> Option<&'static str> {
     }
 }
 
-fn runtime_rc_kind_for_type(ty: &IrType) -> Option<i32> {
+pub(super) fn runtime_rc_kind_for_type(ty: &IrType) -> Option<i32> {
     match ty {
         // A record or trait object value is a native LLVM allocation, not an IrisVal box.
         // 13 is IRIS_RC_NATIVE_OBJECT in the runtime.
@@ -2696,7 +4038,7 @@ fn native_drop_kind(ty: &IrType) -> Option<i32> {
 /// Deterministic LLVM name for a record type's native destructor. A stable
 /// FNV-1a suffix avoids both reserved characters in record names and
 /// collisions between names that differ only in punctuation.
-fn native_drop_fn_name(name: &str) -> String {
+pub(super) fn native_drop_fn_name(name: &str) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in name.bytes() {
         hash ^= byte as u64;
@@ -2818,7 +4160,7 @@ fn box_to_ptr_tracked(
             let boxed = format!("%box{}", idx);
             writeln!(
                 out,
-                "  {} = call ptr @iris_box_i64(i64 {})",
+                "  {} = call ptr @iris_box_u64(i64 {})",
                 boxed, value_str
             )?;
             Ok((boxed, true))
@@ -2827,8 +4169,7 @@ fn box_to_ptr_tracked(
             *counter += 1;
             let widened = format!("%box_widen{}", idx);
             writeln!(out, "  {} = zext i32 {} to i64", widened, value_str)?;
-            *counter += 1;
-            let boxed = format!("%box{}", *counter);
+            let boxed = format!("%box{}", idx);
             writeln!(out, "  {} = call ptr @iris_box_i64(i64 {})", boxed, widened)?;
             Ok((boxed, true))
         }
@@ -2836,8 +4177,7 @@ fn box_to_ptr_tracked(
             *counter += 1;
             let widened = format!("%box_widen{}", idx);
             writeln!(out, "  {} = sext i8 {} to i64", widened, value_str)?;
-            *counter += 1;
-            let boxed = format!("%box{}", *counter);
+            let boxed = format!("%box{}", idx);
             writeln!(out, "  {} = call ptr @iris_box_i64(i64 {})", boxed, widened)?;
             Ok((boxed, true))
         }
@@ -2845,8 +4185,7 @@ fn box_to_ptr_tracked(
             *counter += 1;
             let widened = format!("%box_widen{}", idx);
             writeln!(out, "  {} = zext i8 {} to i64", widened, value_str)?;
-            *counter += 1;
-            let boxed = format!("%box{}", *counter);
+            let boxed = format!("%box{}", idx);
             writeln!(out, "  {} = call ptr @iris_box_i64(i64 {})", boxed, widened)?;
             Ok((boxed, true))
         }
@@ -3006,8 +4345,7 @@ fn box_to_ptr_tracked(
                 *counter += 1;
                 let widened = format!("%box_widen{}", idx);
                 writeln!(out, "  {} = zext i8 {} to i64", widened, value_str)?;
-                *counter += 1;
-                let boxed = format!("%box{}", *counter);
+                let boxed = format!("%box{}", idx);
                 writeln!(out, "  {} = call ptr @iris_box_i64(i64 {})", boxed, widened)?;
                 Ok((boxed, true))
             }
@@ -3081,6 +4419,59 @@ fn unbox_ptr_to_result(
                 out,
                 "  %v{} = call ptr @iris_unbox_native_object(ptr {})",
                 result_id, raw
+            )?;
+        }
+        // A tag-only variant is boxed as an i64 the container owns; take its
+        // immediate tag, so it outlives the container (#178). A payload
+        // variant comes back as the same heap object.
+        IrType::Enum { .. } => {
+            writeln!(
+                out,
+                "  %v{} = call ptr @iris_enum_from_box(ptr {})",
+                result_id, raw
+            )?;
+        }
+        // An array of scalars is a value that lives on the stack; inside a
+        // container (another array, a list, an option, a tuple, a channel) it
+        // is a heap copy the container owns. Copy it back to the stack: the
+        // address into the box was used after the container's last use had
+        // freed it, so `a[2]` of `[[1, 2], [3, 4], [5, 6]]` and `unwrap(o)`
+        // of `some([1, 2])` read garbage natively (known-issues #169).
+        IrType::Array { elem, len } if is_scalar_type(elem) => {
+            let ety = llvm_type_complete(elem)?;
+            let n = *counter;
+            *counter += 1;
+            writeln!(
+                out,
+                "  %arrsrc{} = call ptr @iris_unbox_native_object(ptr {})",
+                n, raw
+            )?;
+            // The entry block reserves storage for this result (see
+            // RESERVED_ARRAY_SLOTS); an alloca here would be taken again on
+            // every pass of a loop (#174). Kept only as a fallback.
+            if RESERVED_ARRAY_SLOTS.with(|s| s.borrow().contains(&result_id)) {
+                writeln!(
+                    out,
+                    "  %v{} = getelementptr inbounds [{} x {}], ptr %ubx_v{}, i64 0, i64 0",
+                    result_id, len, ety, result_id
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "  %v{} = alloca [{} x {}], align 16",
+                    result_id, len, ety
+                )?;
+            }
+            writeln!(
+                out,
+                "  %arrend{} = getelementptr [{} x {}], ptr null, i64 1",
+                n, len, ety
+            )?;
+            writeln!(out, "  %arrbytes{n} = ptrtoint ptr %arrend{n} to i64")?;
+            writeln!(
+                out,
+                "  call void @llvm.memcpy.p0.p0.i64(ptr align 16 %v{}, ptr %arrsrc{}, i64 %arrbytes{}, i1 false)",
+                result_id, n, n
             )?;
         }
         ty if runtime_unbox_helper_for_type(ty).is_some() => {
@@ -3243,11 +4634,22 @@ fn coerce_to_type(
             } else if actual_ty.starts_with('i')
                 && (expected_ty == "float" || expected_ty == "double")
             {
+                let signed = !matches!(
+                    func.value_type(v),
+                    Some(IrType::Scalar(
+                        DType::U8 | DType::U32 | DType::U64 | DType::USize | DType::Bool
+                    ))
+                );
+                let op = if signed { "sitofp" } else { "uitofp" };
                 writeln!(
                     out,
-                    "  {} = sitofp {} {} to {}",
+                    "  {} = {op} {} {} to {}",
                     tmp, actual_ty_str, v_str, expected_ty
                 )?;
+            } else if actual_ty == "float" && expected_ty == "double" {
+                writeln!(out, "  {} = fpext float {} to double", tmp, v_str)?;
+            } else if actual_ty == "double" && expected_ty == "float" {
+                writeln!(out, "  {} = fptrunc double {} to float", tmp, v_str)?;
             } else {
                 writeln!(
                     out,
@@ -3378,7 +4780,7 @@ pub(crate) fn is_matmul_notation(notation: &str) -> bool {
         && out[1] == rhs[1]
 }
 
-fn coerce_llvm_store_val(
+pub(super) fn coerce_llvm_store_val(
     out: &mut String,
     store_val: &str,
     actual: &str,
@@ -3409,13 +4811,19 @@ fn coerce_llvm_store_val(
 #[allow(clippy::too_many_arguments)]
 fn emit_instr_ir(
     instr: &IrInstr,
+    previous: Option<&IrInstr>,
     instr_loc: i64,
     consts: &HashMap<ValueId, String>,
     func: &IrFunction,
     entry_rename: Option<(&str, &str)>,
+    raw_list_ctx: Option<&RawListWorkerCtx<'_>>,
     fn_sigs: &HashMap<String, (String, Vec<String>)>,
     module: &IrModule,
     scalar_arrays: &HashSet<ValueId>,
+    bounded_scalar_arrays: &HashMap<ValueId, i64>,
+    range_md: &mut std::collections::BTreeMap<i64, u32>,
+    unboxed_map_gets: &HashSet<ValueId>,
+    iv_nsw_adds: &HashSet<ValueId>,
     heap_cells: &[(ValueId, i32)],
     gep_counter: &mut u32,
     str_table: &HashMap<String, usize>,
@@ -3503,6 +4911,7 @@ fn emit_instr_ir(
                     Some(IrType::List(_)) => Some(("iris_list_eq", "list")),
                     Some(IrType::Map(_, _)) => Some(("iris_map_eq", "map")),
                     Some(IrType::Option(_)) => Some(("iris_option_eq", "opt")),
+                    Some(IrType::ResultType(_, _)) => Some(("iris_result_eq", "res")),
                     Some(IrType::Enum { .. }) => Some(("iris_enum_eq", "enum")),
                     _ => None,
                 } {
@@ -3597,6 +5006,8 @@ fn emit_instr_ir(
                     || matches!(rhs_ty, Some(IrType::List(_)));
 
                 if !comparison_op && is_grad {
+                    // A number made a dual number is this operation's alone.
+                    let mut promoted: Vec<String> = Vec::new();
                     let lv = if matches!(lhs_ty, Some(IrType::Grad(_))) {
                         coerce_to_type(*lhs, "ptr", consts, func, emitted_types, gep_counter, out)?
                     } else {
@@ -3616,6 +5027,8 @@ fn emit_instr_ir(
                             "  {} = call ptr @iris_make_grad(double {}, double 0.0)",
                             p, d
                         )?;
+                        writeln!(out, "  call void @iris_retain_kind(ptr {}, i32 9)", p)?;
+                        promoted.push(p.clone());
                         p
                     };
                     let rv = if matches!(rhs_ty, Some(IrType::Grad(_))) {
@@ -3637,6 +5050,8 @@ fn emit_instr_ir(
                             "  {} = call ptr @iris_make_grad(double {}, double 0.0)",
                             p, d
                         )?;
+                        writeln!(out, "  call void @iris_retain_kind(ptr {}, i32 9)", p)?;
+                        promoted.push(p.clone());
                         p
                     };
                     let fn_name = match op {
@@ -3659,6 +5074,9 @@ fn emit_instr_ir(
                         "  %v{} = call ptr @{}(ptr {}, ptr {})",
                         result.0, fn_name, lv, rv
                     )?;
+                    for p in promoted {
+                        writeln!(out, "  call void @iris_release_kind(ptr {}, i32 9)", p)?;
+                    }
                     return Ok(());
                 } else if !comparison_op && is_sparse {
                     match op {
@@ -3694,57 +5112,30 @@ fn emit_instr_ir(
                             return Ok(());
                         }
                         BinOp::Mul => {
-                            if matches!(lhs_ty, Some(IrType::Sparse(_))) {
-                                let lv = coerce_to_type(
-                                    *lhs,
-                                    "ptr",
-                                    consts,
-                                    func,
-                                    emitted_types,
-                                    gep_counter,
-                                    out,
-                                )?;
-                                let rv = coerce_to_type(
-                                    *rhs,
-                                    "double",
-                                    consts,
-                                    func,
-                                    emitted_types,
-                                    gep_counter,
-                                    out,
-                                )?;
-                                writeln!(
-                                    out,
-                                    "  %v{} = call ptr @iris_sparse_mul_scalar(ptr {}, double {})",
-                                    result.0, lv, rv
-                                )?;
-                                return Ok(());
-                            } else if matches!(rhs_ty, Some(IrType::Sparse(_))) {
-                                let lv = coerce_to_type(
-                                    *lhs,
-                                    "double",
-                                    consts,
-                                    func,
-                                    emitted_types,
-                                    gep_counter,
-                                    out,
-                                )?;
-                                let rv = coerce_to_type(
-                                    *rhs,
-                                    "ptr",
-                                    consts,
-                                    func,
-                                    emitted_types,
-                                    gep_counter,
-                                    out,
-                                )?;
-                                writeln!(
-                                    out,
-                                    "  %v{} = call ptr @iris_sparse_mul_scalar(ptr {}, double {})",
-                                    result.0, rv, lv
-                                )?;
-                                return Ok(());
-                            }
+                            let (sparse, by) = match lhs_ty {
+                                Some(IrType::Sparse(_)) => (*lhs, *rhs),
+                                _ => (*rhs, *lhs),
+                            };
+                            let whole = matches!(
+                                func.value_type(sparse),
+                                Some(IrType::Sparse(of))
+                                    if matches!(**of, IrType::Scalar(d) if !d.is_float())
+                            );
+                            let (name, wide) = if whole {
+                                ("iris_sparse_mul_int", "i64")
+                            } else {
+                                ("iris_sparse_mul_scalar", "double")
+                            };
+                            let mut passed = |v, to| {
+                                coerce_to_type(v, to, consts, func, emitted_types, gep_counter, out)
+                            };
+                            let (sparse, by) = (passed(sparse, "ptr")?, passed(by, wide)?);
+                            writeln!(
+                                out,
+                                "  %v{} = call ptr @{name}(ptr {sparse}, {wide} {by})",
+                                result.0
+                            )?;
+                            return Ok(());
                         }
                         _ => {}
                     }
@@ -3837,72 +5228,60 @@ fn emit_instr_ir(
                 let is_float = ty_s == "float" || ty_s == "double";
                 // `f32` / `f64`: the intrinsic suffix for this float width.
                 let fsfx = if ty_s == "float" { "f32" } else { "f64" };
+                // `bool` too: `true` is the `i1` 1, which a signed compare
+                // reads as -1, so `false < true` was false (known-issues #157).
                 let unsigned_operand = matches!(
                     semantic_operand_ty,
                     Some(IrType::Scalar(
-                        DType::U8 | DType::U32 | DType::U64 | DType::USize
+                        DType::U8 | DType::U32 | DType::U64 | DType::USize | DType::Bool
                     ))
                 );
+                let const_safe_div = consts
+                    .get(rhs)
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .is_some_and(|d| d != 0 && d != -1);
                 let llvm_op = match (op, is_float) {
                     (BinOp::Add, true) => format!("fadd {} {}, {}", ty_s, lv, rv),
                     (BinOp::Sub, true) => format!("fsub {} {}, {}", ty_s, lv, rv),
                     (BinOp::Mul, true) => format!("fmul {} {}, {}", ty_s, lv, rv),
                     (BinOp::Div, true) => format!("fdiv {} {}, {}", ty_s, lv, rv),
-                    // The overflow-checked runtime helpers are i64-only. They were
-                    // being used for every integer width, emitting
-                    // `call i64 @iris_add_checked(i64 %a, ...)` where `%a` was an
-                    // i32 or i8 parameter and assigning the i64 result to a
-                    // narrower value — invalid IR that clang rejected, so any
-                    // program doing arithmetic on i32/i8/u8/u32 failed to build.
-                    //
-                    // Narrower widths therefore use native LLVM arithmetic. Plain
-                    // wrapping, without nsw/nuw: those assert no-wrap and make
-                    // overflow undefined behaviour, which would be a worse answer
-                    // than the wrap. Limit to state plainly: overflow is checked
-                    // at i64 and wraps at narrower widths.
-                    // i64 and i32 are checked, as in the interpreter: overflow
-                    // and division by zero stop the program with E0409/E0402
-                    // instead of wrapping, or producing whatever the hardware
-                    // gives (an `sdiv` by zero is undefined behaviour, and a
-                    // constant one folded to an arbitrary answer).
-                    (BinOp::Add, false) if ty_s == "i64" || ty_s == "i32" => {
+                    // Overflow and division by zero stop the program with
+                    // E0409/E0402, at the width of the type, as in the
+                    // interpreter (`ir::ints`): the plain instruction would
+                    // wrap, and an `sdiv` by zero is undefined behaviour.
+                    (BinOp::Add, false) if ty_s == "i64" && iv_nsw_adds.contains(result) => {
+                        format!("add nsw i64 {}, {}", lv, rv)
+                    }
+                    (BinOp::Div, false) if const_safe_div => {
+                        let inst = if unsigned_operand { "udiv" } else { "sdiv" };
+                        format!("{inst} {ty_s} {lv}, {rv}")
+                    }
+                    (BinOp::Mod, false) if const_safe_div => {
+                        let inst = if unsigned_operand { "urem" } else { "srem" };
+                        format!("{inst} {ty_s} {lv}, {rv}")
+                    }
+                    (
+                        BinOp::Add
+                        | BinOp::Sub
+                        | BinOp::Mul
+                        | BinOp::Div
+                        | BinOp::FloorDiv
+                        | BinOp::Mod,
+                        false,
+                    ) => {
+                        let kind = int_kind(ty, "arithmetic")?;
+                        let name = match op {
+                            BinOp::Add => "add",
+                            BinOp::Sub => "sub",
+                            BinOp::Mul => "mul",
+                            BinOp::Div => "div",
+                            BinOp::FloorDiv => "floordiv",
+                            _ => "rem",
+                        };
                         format!(
-                            "call {ty_s} @__iris_chk_add_{ty_s}({ty_s} {lv}, {ty_s} {rv}, i64 {instr_loc})"
+                            "call {ty_s} @__iris_chk_{name}_{}({ty_s} {lv}, {ty_s} {rv}, i64 {instr_loc})",
+                            kind.name
                         )
-                    }
-                    (BinOp::Sub, false) if ty_s == "i64" || ty_s == "i32" => {
-                        format!(
-                            "call {ty_s} @__iris_chk_sub_{ty_s}({ty_s} {lv}, {ty_s} {rv}, i64 {instr_loc})"
-                        )
-                    }
-                    (BinOp::Mul, false) if ty_s == "i64" || ty_s == "i32" => {
-                        format!(
-                            "call {ty_s} @__iris_chk_mul_{ty_s}({ty_s} {lv}, {ty_s} {rv}, i64 {instr_loc})"
-                        )
-                    }
-                    (BinOp::Div, false) if ty_s == "i64" || ty_s == "i32" => {
-                        format!(
-                            "call {ty_s} @__iris_chk_sdiv_{ty_s}({ty_s} {lv}, {ty_s} {rv}, i64 {instr_loc})"
-                        )
-                    }
-                    (BinOp::FloorDiv, false) if ty_s == "i64" || ty_s == "i32" => {
-                        format!(
-                            "call {ty_s} @__iris_chk_floordiv_{ty_s}({ty_s} {lv}, {ty_s} {rv}, i64 {instr_loc})"
-                        )
-                    }
-                    (BinOp::Mod, false) if ty_s == "i64" || ty_s == "i32" => {
-                        format!(
-                            "call {ty_s} @__iris_chk_srem_{ty_s}({ty_s} {lv}, {ty_s} {rv}, i64 {instr_loc})"
-                        )
-                    }
-                    (BinOp::Add, false) => format!("add {} {}, {}", ty_s, lv, rv),
-                    (BinOp::Sub, false) => format!("sub {} {}, {}", ty_s, lv, rv),
-                    (BinOp::Mul, false) => format!("mul {} {}, {}", ty_s, lv, rv),
-                    (BinOp::Div, false) | (BinOp::FloorDiv, false) if unsigned_operand => {
-                        format!("udiv {} {}, {}", ty_s, lv, rv)
-                    }
-                    (BinOp::Div, false) | (BinOp::FloorDiv, false) => {
-                        format!("sdiv {} {}, {}", ty_s, lv, rv)
                     }
                     (BinOp::FloorDiv, true) => {
                         let q = format!("%fdiv{}", gep_counter);
@@ -3911,10 +5290,6 @@ fn emit_instr_ir(
                         format!("call {ty_s} @llvm.floor.{fsfx}({ty_s} {q})")
                     }
                     (BinOp::Mod, true) => format!("frem {} {}, {}", ty_s, lv, rv),
-                    (BinOp::Mod, false) if unsigned_operand => {
-                        format!("urem {} {}, {}", ty_s, lv, rv)
-                    }
-                    (BinOp::Mod, false) => format!("srem {} {}, {}", ty_s, lv, rv),
                     (BinOp::CmpEq, true) => format!("fcmp oeq {} {}, {}", ty_s, lv, rv),
                     // Unordered: NaN != NaN, as in the interpreter.
                     (BinOp::CmpNe, true) => format!("fcmp une {} {}, {}", ty_s, lv, rv),
@@ -3943,22 +5318,29 @@ fn emit_instr_ir(
                     (BinOp::Pow, true) => {
                         format!("call {ty_s} @llvm.pow.{fsfx}({ty_s} {lv}, {ty_s} {rv})")
                     }
-                    (BinOp::Pow, false) if ty_s == "i64" => {
-                        format!("call i64 @iris_pow_i64(i64 {}, i64 {})", lv, rv)
-                    }
                     (BinOp::Pow, false) => {
-                        // `iris_pow_i64` at 64 bits, narrowed back.
-                        let ext = if unsigned_operand { "zext" } else { "sext" };
-                        let (a, b, r) = (
-                            format!("%powa{}", gep_counter),
-                            format!("%powb{}", gep_counter),
-                            format!("%powr{}", gep_counter),
+                        let kind = int_kind(ty, "pow")?;
+                        let (mut a, mut b) = (lv, rv);
+                        if ty_s != "i64" {
+                            let n = *gep_counter;
+                            *gep_counter += 1;
+                            let ext = kind.widen();
+                            writeln!(out, "  %powa{n} = {ext} {ty_s} {a} to i64")?;
+                            writeln!(out, "  %powb{n} = {ext} {ty_s} {b} to i64")?;
+                            (a, b) = (format!("%powa{n}"), format!("%powb{n}"));
+                        }
+                        let call = format!(
+                            "call i64 @iris_pow_int(i64 {a}, i64 {b}, i32 {})",
+                            kind.code
                         );
-                        *gep_counter += 1;
-                        writeln!(out, "  {a} = {ext} {ty_s} {lv} to i64")?;
-                        writeln!(out, "  {b} = {ext} {ty_s} {rv} to i64")?;
-                        writeln!(out, "  {r} = call i64 @iris_pow_i64(i64 {a}, i64 {b})")?;
-                        format!("trunc i64 {r} to {ty_s}")
+                        if ty_s == "i64" {
+                            call
+                        } else {
+                            let wide = format!("%powr{}", gep_counter);
+                            *gep_counter += 1;
+                            writeln!(out, "  {wide} = {call}")?;
+                            format!("trunc i64 {wide} to {ty_s}")
+                        }
                     }
                     (BinOp::Min, true) => {
                         format!("call {ty_s} @llvm.minnum.{fsfx}({ty_s} {lv}, {ty_s} {rv})")
@@ -4073,7 +5455,12 @@ fn emit_instr_ir(
                     writeln!(out, "  %v{} = fneg {} {}", result.0, ty_s, ov)?;
                 }
                 ScalarUnaryOp::Neg => {
-                    writeln!(out, "  %v{} = sub {} 0, {}", result.0, ty_s, ov)?;
+                    writeln!(
+                        out,
+                        "  %v{} = call {ty_s} @__iris_chk_sub_{}({ty_s} 0, {ty_s} {ov}, i64 {instr_loc})",
+                        result.0,
+                        int_kind(ty, "negation")?.name
+                    )?;
                 }
                 ScalarUnaryOp::Not => {
                     writeln!(out, "  %v{} = xor i1 {}, true", result.0, ov)?;
@@ -4093,12 +5480,16 @@ fn emit_instr_ir(
                     )?;
                 }
                 ScalarUnaryOp::Abs => {
-                    // `abs(MIN)` is MIN, as `iris_abs_i64` and the interpreter give.
-                    writeln!(
-                        out,
-                        "  %v{} = call {ty_s} @llvm.abs.{ty_s}({ty_s} {ov}, i1 false)",
-                        result.0
-                    )?;
+                    let kind = int_kind(ty, "abs")?;
+                    if kind.signed {
+                        writeln!(
+                            out,
+                            "  %v{} = call {ty_s} @__iris_chk_abs_{}({ty_s} {ov}, i64 {instr_loc})",
+                            result.0, kind.name
+                        )?;
+                    } else {
+                        writeln!(out, "  %v{} = add {ty_s} {ov}, 0", result.0)?;
+                    }
                 }
                 ScalarUnaryOp::Floor => {
                     writeln!(
@@ -4190,8 +5581,11 @@ fn emit_instr_ir(
                         writeln!(out, "  {pos} = fcmp ogt {ty_s} {ov}, 0.0")?;
                         writeln!(out, "  {neg} = fcmp olt {ty_s} {ov}, 0.0")?;
                     } else {
-                        writeln!(out, "  {pos} = icmp sgt {ty_s} {ov}, 0")?;
-                        writeln!(out, "  {neg} = icmp slt {ty_s} {ov}, 0")?;
+                        let signed = int_kind(ty, "sign")?.signed;
+                        let above = if signed { "sgt" } else { "ugt" };
+                        let below = if signed { "slt" } else { "ult" };
+                        writeln!(out, "  {pos} = icmp {above} {ty_s} {ov}, 0")?;
+                        writeln!(out, "  {neg} = icmp {below} {ty_s} {ov}, 0")?;
                     }
                     writeln!(
                         out,
@@ -4325,7 +5719,7 @@ fn emit_instr_ir(
                     // literals that are not exactly representable in f32.
                     if consts.contains_key(operand) {
                         let dv = consts[operand].clone();
-                        writeln!(out, "  %v{} = fadd double {}, 0.0", result.0, dv)?;
+                        writeln!(out, "  %v{} = fadd double {}, -0.0", result.0, dv)?;
                     } else {
                         // Use the actual operand type when emitting the FP
                         // extension instruction.
@@ -4371,7 +5765,14 @@ fn emit_instr_ir(
                             DType::U8 | DType::U32 | DType::U64 | DType::USize | DType::Bool
                         )
                     );
-                    if src_w > dst_w {
+                    if to_s == "i1" {
+                        // `2 to bool` is true; its lowest bit is not.
+                        writeln!(
+                            out,
+                            "  %v{} = icmp ne {} {}, 0",
+                            result.0, from_s, ov_coerced
+                        )?;
+                    } else if src_w > dst_w {
                         writeln!(
                             out,
                             "  %v{} = trunc {} {} to {}",
@@ -4435,6 +5836,11 @@ fn emit_instr_ir(
             } else {
                 let v_id = values[0];
                 let v = val(v_id);
+                if let Some((elem, len)) = scalar_array_parts(&func.return_ty) {
+                    let block = emit_returned_array(out, &v, elem, len, gep_counter)?;
+                    writeln!(out, "  ret ptr {block}")?;
+                    return Ok(());
+                }
                 let ty_s = llvm_type_complete(&func.return_ty)?;
                 // Check for type mismatch between emitted value and return type.
                 if let Some(actual_ty) = emitted_types.get(&v_id) {
@@ -4484,14 +5890,27 @@ fn emit_instr_ir(
             args,
             result_ty,
         } => {
-            let callee_name = entry_rename
-                .and_then(|(orig, llvm)| if *callee == orig { Some(llvm) } else { None })
-                .unwrap_or(callee);
+            let raw_spec_call = raw_list_ctx.and_then(|ctx| {
+                ctx.all_specs.get(callee).and_then(|cspec| {
+                    (args.get(cspec.param_idx) == Some(&ctx.list_vid)).then_some(cspec)
+                })
+            });
+            let raw_callee_owned = raw_spec_call.map(|_| raw_list_worker_name(callee));
+            let callee_name = raw_callee_owned.as_deref().unwrap_or_else(|| {
+                entry_rename
+                    .and_then(|(orig, llvm)| if *callee == orig { Some(llvm) } else { None })
+                    .unwrap_or(callee)
+            });
             if let Some((ret_s, param_ss)) = fn_sigs.get(callee) {
                 // Build typed arg list, inserting coercions when the actual
                 // LLVM type of a value differs from the callee's parameter type.
-                let mut typed_args: Vec<String> = Vec::with_capacity(args.len());
-                for (a, expected_ty) in args.iter().zip(param_ss.iter()) {
+                let mut typed_args: Vec<String> = Vec::with_capacity(args.len() + 1);
+                for (pi, (a, expected_ty)) in args.iter().zip(param_ss.iter()).enumerate() {
+                    if raw_spec_call.is_some_and(|cs| cs.param_idx == pi) {
+                        typed_args.push("ptr %__raw_data".to_owned());
+                        typed_args.push("i64 %__raw_len".to_owned());
+                        continue;
+                    }
                     let actual_ty = emitted_types
                         .get(a)
                         .cloned()
@@ -4538,7 +5957,22 @@ fn emit_instr_ir(
                         typed_args.push(format!("{} {}", expected_ty, v));
                     }
                 }
-                if let Some(r) = result {
+                let array = module
+                    .function_by_name(callee)
+                    .and_then(|f| scalar_array_parts(&f.return_ty));
+                if let Some((elem, len)) = array {
+                    *gep_counter += 1;
+                    let block = format!("%arr_got{gep_counter}");
+                    writeln!(
+                        out,
+                        "  {block} = call ptr @{callee_name}({})",
+                        typed_args.join(", ")
+                    )?;
+                    match result {
+                        Some(r) => emit_received_array(out, r.0, &block, elem, len)?,
+                        None => emit_free_returned_array(out, &block)?,
+                    }
+                } else if let Some(r) = result {
                     writeln!(
                         out,
                         "  %v{} = call {} @{}({})",
@@ -4644,6 +6078,10 @@ fn emit_instr_ir(
                     // which is what `GetField` already loads it as. See
                     // docs/known-issues.md issue 6.
                     let mut store_val = val(*fv);
+                    if let Some((elem, len)) = scalar_array_parts(fty) {
+                        emit_array_copy(out, &gep_name, &store_val, elem, len)?;
+                        continue;
+                    }
                     let actual_ty = emitted_types.get(fv).cloned().or_else(|| {
                         func.value_type(*fv)
                             .and_then(|t| llvm_type_complete(t).ok())
@@ -4714,12 +6152,24 @@ fn emit_instr_ir(
                     "  {} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
                     gep_name, struct_ty, bv, field_index
                 )?;
+                let _ = field_tys; // suppress unused warning
+                if let Some((elem, len)) = scalar_array_parts(result_ty) {
+                    if ARRAY_VIEWS.with(|v| v.borrow().contains(result)) {
+                        writeln!(
+                            out,
+                            "  %v{} = getelementptr i8, ptr {gep_name}, i64 0",
+                            result.0
+                        )?;
+                    } else {
+                        emit_array_result(out, result.0, &gep_name, elem, len)?;
+                    }
+                    return Ok(());
+                }
                 writeln!(
                     out,
                     "  %v{} = load {}, ptr {}, align 8",
                     result.0, fty_s, gep_name
                 )?;
-                let _ = field_tys; // suppress unused warning
             } else {
                 let raw = format!("%raw_gf{}", gep_counter);
                 *gep_counter += 1;
@@ -4743,7 +6193,7 @@ fn emit_instr_ir(
                 // Tag-only variants are represented as immediate tags.
                 writeln!(out, "  %v{} = add i64 0, {}", result.0, variant_idx)?;
             } else {
-                let mut args_str = Vec::new();
+                let mut field_ptrs = Vec::with_capacity(fields.len());
                 for f in fields {
                     let fv = val(*f);
                     let fty = func.value_type(*f);
@@ -4756,16 +6206,32 @@ fn emit_instr_ir(
                         emitted_types.get(f).map(|s| s.as_str()),
                         gep_counter,
                     )?;
-                    args_str.push(format!("ptr {}", ptr_f));
+                    field_ptrs.push(ptr_f);
                 }
-                writeln!(
-                    out,
-                    "  %v{} = call ptr (i64, i32, ...) @iris_make_variant(i64 {}, i32 {}, {})",
-                    result.0,
-                    variant_idx,
-                    fields.len(),
-                    args_str.join(", ")
-                )?;
+                if field_ptrs.len() == 1 {
+                    writeln!(
+                        out,
+                        "  %v{} = call ptr @iris_make_variant_1(i64 {}, ptr {})",
+                        result.0, variant_idx, field_ptrs[0]
+                    )?;
+                } else if field_ptrs.len() == 2 {
+                    writeln!(
+                        out,
+                        "  %v{} = call ptr @iris_make_variant_2(i64 {}, ptr {}, ptr {})",
+                        result.0, variant_idx, field_ptrs[0], field_ptrs[1]
+                    )?;
+                } else {
+                    let args_str: Vec<String> =
+                        field_ptrs.iter().map(|p| format!("ptr {p}")).collect();
+                    writeln!(
+                        out,
+                        "  %v{} = call ptr (i64, i32, ...) @iris_make_variant(i64 {}, i32 {}, {})",
+                        result.0,
+                        variant_idx,
+                        fields.len(),
+                        args_str.join(", ")
+                    )?;
+                }
             }
         }
 
@@ -4781,7 +6247,7 @@ fn emit_instr_ir(
                 *gep_counter += 1;
                 writeln!(
                     out,
-                    "  {} = call i64 @iris_get_variant_tag(ptr {})",
+                    "  {} = call i64 @__iris_get_variant_tag_fast(ptr {})",
                     raw_tag, sv
                 )?;
                 raw_tag
@@ -4831,7 +6297,7 @@ fn emit_instr_ir(
             *gep_counter += 1;
             writeln!(
                 out,
-                "  {} = call ptr @iris_extract_variant_field(ptr {}, i64 {})",
+                "  {} = call ptr @__iris_extract_variant_field_fast(ptr {}, i64 {})",
                 raw, operand_ref, field_idx
             )?;
             unbox_ptr_to_result(out, raw, result.0, result_ty, gep_counter)?;
@@ -4900,11 +6366,7 @@ fn emit_instr_ir(
         } => {
             if scalar_arrays.contains(result) {
                 let ety_s = llvm_type_complete(elem_ty)?;
-                writeln!(
-                    out,
-                    "  %v{} = alloca [{} x {}], align 16",
-                    result.0, size, ety_s
-                )?;
+                emit_array_slot(out, result.0, elem_ty, *size)?;
                 // Emit stores for initial values.
                 for (i, iv) in init.iter().enumerate() {
                     let gep = format!("%ainit{}_{}", result.0, i);
@@ -4947,6 +6409,21 @@ fn emit_instr_ir(
             }
         }
 
+        IrInstr::ArrayCopy { result, array, ty } => match scalar_array_parts(ty) {
+            Some((elem, len)) => emit_array_result(out, result.0, &val(*array), elem, len)?,
+            None => {
+                let n = *gep_counter;
+                *gep_counter += 1;
+                let src = val(*array);
+                writeln!(out, "  %arrlen{n} = call i64 @iris_list_len(ptr {src})")?;
+                writeln!(
+                    out,
+                    "  %v{} = call ptr @iris_list_slice(ptr {src}, i64 0, i64 %arrlen{n})",
+                    result.0
+                )?;
+            }
+        },
+
         IrInstr::ArrayLoad {
             result,
             array,
@@ -4962,8 +6439,8 @@ fn emit_instr_ir(
                     let idx_val = val(*index);
                     writeln!(
                         out,
-                        "  call void @iris_bounds_check(i64 {}, i64 {})",
-                        idx_val, sz
+                        "  call void @__iris_chk_index(i64 {}, i64 {}, i64 {})",
+                        idx_val, sz, instr_loc
                     )?;
                     writeln!(
                         out,
@@ -4984,13 +6461,30 @@ fn emit_instr_ir(
                         val(*index)
                     )?;
                 }
+                let range_suffix = if ety_s == "i64" {
+                    if let Some(&bound) = bounded_scalar_arrays.get(array) {
+                        let md_id = if let Some(&id) = range_md.get(&bound) {
+                            id
+                        } else {
+                            let id = 90100 + range_md.len() as u32;
+                            range_md.insert(bound, id);
+                            id
+                        };
+                        format!(", !range !{md_id}")
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
                 writeln!(
                     out,
-                    "  %v{} = load {}, ptr {}, align {}",
+                    "  %v{} = load {}, ptr {}, align {}{}",
                     result.0,
                     ety_s,
                     gep,
-                    ety_align(elem_ty)
+                    ety_align(elem_ty),
+                    range_suffix
                 )?;
             } else {
                 let raw = format!("%raw_arr{}", gep_counter);
@@ -5023,8 +6517,8 @@ fn emit_instr_ir(
                     let idx_val = val(*index);
                     writeln!(
                         out,
-                        "  call void @iris_bounds_check(i64 {}, i64 {})",
-                        idx_val, sz
+                        "  call void @__iris_chk_index(i64 {}, i64 {}, i64 {})",
+                        idx_val, sz, instr_loc
                     )?;
                     writeln!(
                         out,
@@ -5589,6 +7083,11 @@ fn emit_instr_ir(
                 val(*end),
                 env
             )?;
+            // iris_par_for joins its workers before returning, including for
+            // empty ranges. The caller owns the temporary capture environment.
+            if !args.is_empty() {
+                writeln!(out, "  call void @iris_drop_box(ptr {})", env)?;
+            }
         }
 
         IrInstr::ChanNew {
@@ -5773,7 +7272,18 @@ fn emit_instr_ir(
                 tmp,
                 val(*atomic)
             )?;
-            unbox_ptr_to_result(out, tmp, result.0, result_ty, gep_counter)?;
+            // The snapshot is owned, even if a writer replaces the value
+            // between the load and the unbox.
+            if let Some(kind) = runtime_rc_kind_for_type(result_ty) {
+                writeln!(
+                    out,
+                    "  %v{} = call ptr @iris_unbox_pop_ptr(ptr {}, i32 {})",
+                    result.0, tmp, kind
+                )?;
+            } else {
+                unbox_ptr_to_result(out, tmp.clone(), result.0, result_ty, gep_counter)?;
+                writeln!(out, "  call void @iris_drop_box(ptr {})", tmp)?;
+            }
         }
         IrInstr::AtomicStore { atomic, value } => {
             let vv = val(*value);
@@ -5802,7 +7312,7 @@ fn emit_instr_ir(
         } => {
             let vv = val(*value);
             let vty = func.value_type(*value);
-            let ptr_v = box_to_ptr(
+            let (ptr_v, temporary) = box_to_ptr_tracked(
                 out,
                 func,
                 *value,
@@ -5813,25 +7323,55 @@ fn emit_instr_ir(
             )?;
             let tmp = format!("%raw_atomic_add{}", gep_counter);
             *gep_counter += 1;
+            // A box of a narrow or an unsigned number does not say its type.
+            let kind = IntKind::of(result_ty).filter(|k| !matches!(k.name, "i32" | "i64"));
+            let (helper, kind) = match kind {
+                Some(k) => ("iris_atomic_add_int", format!(", i32 {}", k.code)),
+                None => ("iris_atomic_add", String::new()),
+            };
             writeln!(
                 out,
-                "  {} = call ptr @iris_atomic_add(ptr {}, ptr {})",
+                "  {} = call ptr @{helper}(ptr {}, ptr {}{kind})",
                 tmp,
                 val(*atomic),
                 ptr_v
             )?;
-            unbox_ptr_to_result(out, tmp, result.0, result_ty, gep_counter)?;
+            unbox_ptr_to_result(out, tmp.clone(), result.0, result_ty, gep_counter)?;
+            writeln!(out, "  call void @iris_drop_box(ptr {})", tmp)?;
+            if temporary {
+                writeln!(out, "  call void @iris_drop_box(ptr {})", ptr_v)?;
+            }
         }
-        IrInstr::MutexNew { result, .. } => {
-            writeln!(out, "  %v{} = call ptr @iris_mutex_new()", result.0)?;
-        }
-        IrInstr::MutexLock { result, mutex, .. } => {
+        IrInstr::MutexNew { result, value, .. } => {
+            let initial = box_to_ptr(
+                out,
+                func,
+                *value,
+                &val(*value),
+                func.value_type(*value),
+                emitted_types.get(value).map(|s| s.as_str()),
+                gep_counter,
+            )?;
             writeln!(
                 out,
-                "  %v{} = call ptr @iris_mutex_lock(ptr {})",
-                result.0,
+                "  %v{} = call ptr @iris_mutex_new(ptr {})",
+                result.0, initial
+            )?;
+        }
+        IrInstr::MutexLock {
+            result,
+            mutex,
+            result_ty,
+        } => {
+            let tmp = format!("%raw_mutex{}", gep_counter);
+            *gep_counter += 1;
+            writeln!(
+                out,
+                "  {} = call ptr @iris_mutex_lock(ptr {})",
+                tmp,
                 val(*mutex)
             )?;
+            unbox_ptr_to_result(out, tmp, result.0, result_ty, gep_counter)?;
         }
         IrInstr::MutexUnlock { mutex } => {
             writeln!(out, "  call void @iris_mutex_unlock(ptr {})", val(*mutex))?;
@@ -5860,13 +7400,22 @@ fn emit_instr_ir(
             writeln!(out, "  %v{} = call ptr @iris_make_none()", result.0)?;
         }
         IrInstr::IsSome { result, operand } => {
-            writeln!(
-                out,
-                "  %v{}_raw = call i32 @iris_is_some(ptr {})",
-                result.0,
-                val(*operand)
-            )?;
-            writeln!(out, "  %v{} = trunc i32 %v{}_raw to i1", result.0, result.0)?;
+            if unboxed_map_gets.contains(operand) {
+                writeln!(
+                    out,
+                    "  %v{} = select i1 {}, i1 true, i1 false",
+                    result.0,
+                    val(*operand)
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "  %v{}_raw = call i32 @iris_is_some(ptr {})",
+                    result.0,
+                    val(*operand)
+                )?;
+                writeln!(out, "  %v{} = trunc i32 %v{}_raw to i1", result.0, result.0)?;
+            }
         }
         IrInstr::OptionUnwrap {
             result,
@@ -5874,44 +7423,55 @@ fn emit_instr_ir(
             result_ty,
             ..
         } => {
-            // If the operand was already eagerly unboxed (e.g. by MapGet/ListGet),
-            // emitted_types will show a scalar type rather than "ptr" — just copy it.
-            let operand_emitted = emitted_types
-                .get(operand)
-                .map(|s| s.as_str())
-                .unwrap_or("ptr");
-            if operand_emitted != "ptr" {
-                // Already unboxed — copy the scalar value directly.
-                let expected_ty = llvm_type_complete(result_ty)?;
-                if operand_emitted == expected_ty {
-                    writeln!(
-                        out,
-                        "  %v{} = add {} {}, 0",
-                        result.0,
-                        expected_ty,
-                        val(*operand)
-                    )?;
-                } else {
-                    writeln!(
-                        out,
-                        "  %v{} = bitcast {} {} to {}",
-                        result.0,
-                        operand_emitted,
-                        val(*operand),
-                        expected_ty
-                    )?;
-                }
-                let _ = expected_ty; // type already in emitted_types from sub-pass D
-            } else {
-                let tmp = format!("%raw_ouw{}", gep_counter);
-                *gep_counter += 1;
+            if unboxed_map_gets.contains(operand) {
                 writeln!(
                     out,
-                    "  {} = call ptr @iris_option_unwrap(ptr {})",
-                    tmp,
-                    val(*operand)
+                    "  %v{} = call i64 @__iris_unbox_opt_i64(i1 {}, ptr %mval_{}, i64 {})",
+                    result.0,
+                    val(*operand),
+                    operand.0,
+                    instr_loc
                 )?;
-                unbox_ptr_to_result(out, tmp, result.0, result_ty, gep_counter)?;
+            } else {
+                // If the operand was already eagerly unboxed (e.g. by MapGet/ListGet),
+                // emitted_types will show a scalar type rather than "ptr" — just copy it.
+                let operand_emitted = emitted_types
+                    .get(operand)
+                    .map(|s| s.as_str())
+                    .unwrap_or("ptr");
+                if operand_emitted != "ptr" {
+                    // Already unboxed — copy the scalar value directly.
+                    let expected_ty = llvm_type_complete(result_ty)?;
+                    if operand_emitted == expected_ty {
+                        writeln!(
+                            out,
+                            "  %v{} = add {} {}, 0",
+                            result.0,
+                            expected_ty,
+                            val(*operand)
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "  %v{} = bitcast {} {} to {}",
+                            result.0,
+                            operand_emitted,
+                            val(*operand),
+                            expected_ty
+                        )?;
+                    }
+                    let _ = expected_ty; // type already in emitted_types from sub-pass D
+                } else {
+                    let tmp = format!("%raw_ouw{}", gep_counter);
+                    *gep_counter += 1;
+                    writeln!(
+                        out,
+                        "  {} = call ptr @iris_option_unwrap(ptr {})",
+                        tmp,
+                        val(*operand)
+                    )?;
+                    unbox_ptr_to_result(out, tmp, result.0, result_ty, gep_counter)?;
+                }
             }
         }
         IrInstr::MakeOk { result, value, .. } => {
@@ -6163,24 +7723,30 @@ fn emit_instr_ir(
         // ── Collections ────────────────────────────────────────────────────
         IrInstr::ListNew { result, .. } => {
             writeln!(out, "  %v{} = call ptr @iris_list_new()", result.0)?;
+            let nn = format!("%lnn_{}", gep_counter);
+            *gep_counter += 1;
+            writeln!(out, "  {nn} = icmp ne ptr %v{}, null", result.0)?;
+            writeln!(out, "  call void @llvm.assume(i1 {nn})")?;
         }
         IrInstr::ListPush { list, value } => {
             let vv = val(*value);
             let vty = func.value_type(*value);
             let inferred = inferred_value_type(func, *value, vty);
             let lv = coerce_to_type(*list, "ptr", consts, func, emitted_types, gep_counter, out)?;
+            // DWARF describes IrisList.data as an array of boxed IrisVal pointers.
+            let debug = EMIT_DEBUG_LOCATIONS.with(std::cell::Cell::get);
             match inferred.as_ref() {
-                Some(IrType::Scalar(DType::I64)) => {
+                Some(IrType::Scalar(DType::I64)) if !debug => {
                     writeln!(
                         out,
-                        "  call void @iris_list_push_i64(ptr {}, i64 {})",
+                        "  call void @__iris_list_push_i64_fast(ptr {}, i64 {})",
                         lv, vv
                     )?;
                 }
-                Some(IrType::Scalar(DType::F64)) => {
+                Some(IrType::Scalar(DType::F64)) if !debug => {
                     writeln!(
                         out,
-                        "  call void @iris_list_push_f64(ptr {}, double {})",
+                        "  call void @__iris_list_push_f64_fast(ptr {}, double {})",
                         lv, vv
                     )?;
                 }
@@ -6203,16 +7769,21 @@ fn emit_instr_ir(
             }
         }
         IrInstr::ListLen { result, list } => {
-            // Coerce the operand: a list whose element type never resolved can
-            // reach here emitted as `i64`, and `iris_list_len(ptr)` then gets an
-            // integer -- invalid IR. Same shape as the `GetVariantTag` fix.
-            // See known-issues #55.
-            let lv = coerce_to_type(*list, "ptr", consts, func, emitted_types, gep_counter, out)?;
-            writeln!(
-                out,
-                "  %v{} = call i64 @iris_list_len(ptr {})",
-                result.0, lv
-            )?;
+            if raw_list_ctx.is_some_and(|ctx| *list == ctx.list_vid) {
+                writeln!(out, "  %v{} = add i64 %__raw_len, 0", result.0)?;
+            } else {
+                // Coerce the operand: a list whose element type never resolved can
+                // reach here emitted as `i64`, and `iris_list_len(ptr)` then gets an
+                // integer -- invalid IR. Same shape as the `GetVariantTag` fix.
+                // See known-issues #55.
+                let lv =
+                    coerce_to_type(*list, "ptr", consts, func, emitted_types, gep_counter, out)?;
+                writeln!(
+                    out,
+                    "  %v{} = call i64 @__iris_list_len_fast(ptr {})",
+                    result.0, lv
+                )?;
+            }
         }
         IrInstr::ListGet {
             result,
@@ -6224,254 +7795,235 @@ fn emit_instr_ir(
 
             let idx_v =
                 coerce_to_type(*index, "i64", consts, func, emitted_types, gep_counter, out)?;
-            // Inline direct memory access for scalars, or fallback to generic unbox.
-            match &resolved_elem_ty {
-                IrType::Scalar(DType::I64) => {
-                    let lv = coerce_to_type(
-                        *list,
-                        "ptr",
-                        consts,
-                        func,
-                        emitted_types,
-                        gep_counter,
+            if let Some(ctx) = raw_list_ctx.filter(|ctx| *list == ctx.list_vid) {
+                writeln!(
+                    out,
+                    "  call void @__iris_chk_index(i64 {}, i64 %__raw_len, i64 {})",
+                    idx_v, instr_loc
+                )?;
+                let ety = ctx.elem_kind.llvm_elem_ty();
+                let gp = format!("%rlgp_{}", *gep_counter);
+                *gep_counter += 1;
+                writeln!(
+                    out,
+                    "  {gp} = getelementptr inbounds {ety}, ptr %__raw_data, i64 {idx_v}"
+                )?;
+                writeln!(
+                    out,
+                    "  %v{} = load {ety}, ptr {gp}, align 8, !tbaa !90005",
+                    result.0
+                )?;
+            } else {
+                // Inline direct memory access for scalars, or fallback to generic unbox.
+                match &resolved_elem_ty {
+                    IrType::Scalar(DType::I64) => {
+                        let lv = coerce_to_type(
+                            *list,
+                            "ptr",
+                            consts,
+                            func,
+                            emitted_types,
+                            gep_counter,
+                            out,
+                        )?;
+                        writeln!(
+                            out,
+                            "  %v{} = call i64 @__iris_list_get_i64_fast(ptr {}, i64 {}, i64 {})",
+                            result.0, lv, idx_v, instr_loc
+                        )?;
+                    }
+                    IrType::Scalar(DType::I32) => {
+                        let tmp = format!("%raw_get{}", gep_counter);
+                        *gep_counter += 1;
+                        let tmp2 = format!("%raw_i64_{}", gep_counter);
+                        *gep_counter += 1;
+                        writeln!(
+                            out,
+                            "  {} = call ptr @iris_list_get(ptr {}, i64 {})",
+                            tmp,
+                            val(*list),
+                            idx_v
+                        )?;
+                        writeln!(out, "  {} = call i64 @iris_unbox_i64(ptr {})", tmp2, tmp)?;
+                        writeln!(out, "  %v{} = trunc i64 {} to i32", result.0, tmp2)?;
+                    }
+                    IrType::Scalar(DType::F64) => {
+                        let lv = coerce_to_type(
+                            *list,
+                            "ptr",
+                            consts,
+                            func,
+                            emitted_types,
+                            gep_counter,
+                            out,
+                        )?;
+                        writeln!(
                         out,
+                        "  %v{} = call double @__iris_list_get_f64_fast(ptr {}, i64 {}, i64 {})",
+                        result.0, lv, idx_v, instr_loc
                     )?;
-                    let d_ptr = format!("%lg_d_{}", gep_counter);
-                    let d_val = format!("%lg_data_{}", gep_counter);
-                    let e_ptr = format!("%lg_e_{}", gep_counter);
-                    let e_val = format!("%lg_elem_{}", gep_counter);
-                    let v_ptr = format!("%lg_v_{}", gep_counter);
-                    *gep_counter += 1;
-                    emit_list_index_check(out, &lv, &idx_v, gep_counter)?;
-                    writeln!(
-                        out,
-                        "  {} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {}, i32 0, i32 0",
-                        d_ptr, lv
-                    )?;
-                    writeln!(out, "  {} = load ptr, ptr {}", d_val, d_ptr)?;
-                    writeln!(
-                        out,
-                        "  {} = getelementptr inbounds ptr, ptr {}, i64 {}",
-                        e_ptr, d_val, idx_v
-                    )?;
-                    writeln!(out, "  {} = load ptr, ptr {}", e_val, e_ptr)?;
-                    writeln!(
-                        out,
-                        "  {} = getelementptr inbounds i8, ptr {}, i64 8",
-                        v_ptr, e_val
-                    )?;
-                    writeln!(out, "  %v{} = load i64, ptr {}", result.0, v_ptr)?;
-                }
-                IrType::Scalar(DType::I32) => {
-                    let tmp = format!("%raw_get{}", gep_counter);
-                    *gep_counter += 1;
-                    let tmp2 = format!("%raw_i64_{}", gep_counter);
-                    *gep_counter += 1;
-                    writeln!(
-                        out,
-                        "  {} = call ptr @iris_list_get(ptr {}, i64 {})",
-                        tmp,
-                        val(*list),
-                        idx_v
-                    )?;
-                    writeln!(out, "  {} = call i64 @iris_unbox_i64(ptr {})", tmp2, tmp)?;
-                    writeln!(out, "  %v{} = trunc i64 {} to i32", result.0, tmp2)?;
-                }
-                IrType::Scalar(DType::F64) => {
-                    let lv = coerce_to_type(
-                        *list,
-                        "ptr",
-                        consts,
-                        func,
-                        emitted_types,
-                        gep_counter,
-                        out,
-                    )?;
-                    let d_ptr = format!("%lg_d_{}", gep_counter);
-                    let d_val = format!("%lg_data_{}", gep_counter);
-                    let e_ptr = format!("%lg_e_{}", gep_counter);
-                    let e_val = format!("%lg_elem_{}", gep_counter);
-                    let v_ptr = format!("%lg_v_{}", gep_counter);
-                    *gep_counter += 1;
-                    emit_list_index_check(out, &lv, &idx_v, gep_counter)?;
-                    writeln!(
-                        out,
-                        "  {} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {}, i32 0, i32 0",
-                        d_ptr, lv
-                    )?;
-                    writeln!(out, "  {} = load ptr, ptr {}", d_val, d_ptr)?;
-                    writeln!(
-                        out,
-                        "  {} = getelementptr inbounds ptr, ptr {}, i64 {}",
-                        e_ptr, d_val, idx_v
-                    )?;
-                    writeln!(out, "  {} = load ptr, ptr {}", e_val, e_ptr)?;
-                    writeln!(
-                        out,
-                        "  {} = getelementptr inbounds i8, ptr {}, i64 8",
-                        v_ptr, e_val
-                    )?;
-                    writeln!(out, "  %v{} = load double, ptr {}", result.0, v_ptr)?;
-                }
-                IrType::Scalar(DType::F32) => {
-                    let tmp = format!("%raw_get{}", gep_counter);
-                    *gep_counter += 1;
-                    let tmp2 = format!("%raw_f64_{}", gep_counter);
-                    *gep_counter += 1;
-                    writeln!(
-                        out,
-                        "  {} = call ptr @iris_list_get(ptr {}, i64 {})",
-                        tmp,
-                        val(*list),
-                        idx_v
-                    )?;
-                    writeln!(out, "  {} = call double @iris_unbox_f64(ptr {})", tmp2, tmp)?;
-                    writeln!(out, "  %v{} = fptrunc double {} to float", result.0, tmp2)?;
-                }
-                IrType::Scalar(DType::Bool) => {
-                    let tmp = format!("%raw_get{}", gep_counter);
-                    *gep_counter += 1;
-                    let tmp2 = format!("%raw_bool{}", gep_counter);
-                    *gep_counter += 1;
-                    writeln!(
-                        out,
-                        "  {} = call ptr @iris_list_get(ptr {}, i64 {})",
-                        tmp,
-                        val(*list),
-                        idx_v
-                    )?;
-                    writeln!(out, "  {} = call i32 @iris_unbox_bool(ptr {})", tmp2, tmp)?;
-                    writeln!(out, "  %v{} = trunc i32 {} to i1", result.0, tmp2)?;
-                }
-                IrType::Str => {
-                    let tmp = format!("%raw_get{}", gep_counter);
-                    *gep_counter += 1;
-                    writeln!(
-                        out,
-                        "  {} = call ptr @iris_list_get(ptr {}, i64 {})",
-                        tmp,
-                        val(*list),
-                        idx_v
-                    )?;
-                    writeln!(
-                        out,
-                        "  %v{} = call ptr @iris_unbox_str(ptr {})",
-                        result.0, tmp
-                    )?;
-                }
-                _ => {
-                    let tmp = format!("%raw_get{}", gep_counter);
-                    *gep_counter += 1;
-                    writeln!(
-                        out,
-                        "  {} = call ptr @iris_list_get(ptr {}, i64 {})",
-                        tmp,
-                        val(*list),
-                        idx_v
-                    )?;
-                    if let IrType::Array { elem, len } = &resolved_elem_ty {
-                        if is_scalar_type(elem) {
-                            // The list owns the boxed buffer and can die on the next line.
-                            let id = result.0;
-                            let ty = llvm_type_complete(elem)?;
-                            writeln!(
+                    }
+                    IrType::Scalar(DType::F32) => {
+                        let tmp = format!("%raw_get{}", gep_counter);
+                        *gep_counter += 1;
+                        let tmp2 = format!("%raw_f64_{}", gep_counter);
+                        *gep_counter += 1;
+                        writeln!(
+                            out,
+                            "  {} = call ptr @iris_list_get(ptr {}, i64 {})",
+                            tmp,
+                            val(*list),
+                            idx_v
+                        )?;
+                        writeln!(out, "  {} = call double @iris_unbox_f64(ptr {})", tmp2, tmp)?;
+                        writeln!(out, "  %v{} = fptrunc double {} to float", result.0, tmp2)?;
+                    }
+                    IrType::Scalar(DType::Bool) => {
+                        let tmp = format!("%raw_get{}", gep_counter);
+                        *gep_counter += 1;
+                        let tmp2 = format!("%raw_bool{}", gep_counter);
+                        *gep_counter += 1;
+                        writeln!(
+                            out,
+                            "  {} = call ptr @iris_list_get(ptr {}, i64 {})",
+                            tmp,
+                            val(*list),
+                            idx_v
+                        )?;
+                        writeln!(out, "  {} = call i32 @iris_unbox_bool(ptr {})", tmp2, tmp)?;
+                        writeln!(out, "  %v{} = trunc i32 {} to i1", result.0, tmp2)?;
+                    }
+                    IrType::Str => {
+                        let tmp = format!("%raw_get{}", gep_counter);
+                        *gep_counter += 1;
+                        writeln!(
+                            out,
+                            "  {} = call ptr @iris_list_get(ptr {}, i64 {})",
+                            tmp,
+                            val(*list),
+                            idx_v
+                        )?;
+                        writeln!(
+                            out,
+                            "  %v{} = call ptr @iris_unbox_str(ptr {})",
+                            result.0, tmp
+                        )?;
+                    }
+                    _ => {
+                        let tmp = format!("%raw_get{}", gep_counter);
+                        *gep_counter += 1;
+                        writeln!(
+                            out,
+                            "  {} = call ptr @iris_list_get(ptr {}, i64 {})",
+                            tmp,
+                            val(*list),
+                            idx_v
+                        )?;
+                        match &resolved_elem_ty {
+                            IrType::Array { elem, len } if is_scalar_type(elem) => {
+                                // Copy before RC can release the list and free its box.
+                                let ty = llvm_type_complete(elem)?;
+                                let id = result.0;
+                                writeln!(out, "  %arr_src{id} = call ptr @iris_unbox_native_object(ptr {tmp})")?;
+                                writeln!(out, "  %arr_val{id} = load [{len} x {ty}], ptr %arr_src{id}, align 1")?;
+                                writeln!(
+                                    out,
+                                    "  store [{len} x {ty}] %arr_val{id}, ptr %v{id}, align 16"
+                                )?;
+                            }
+                            _ => unbox_ptr_to_result(
                                 out,
-                                "  %src{id} = call ptr @iris_unbox_native_object(ptr {tmp})"
-                            )?;
-                            writeln!(
-                                out,
-                                "  %end{id} = getelementptr [{len} x {ty}], ptr null, i64 1"
-                            )?;
-                            writeln!(out, "  %size{id} = ptrtoint ptr %end{id} to i64")?;
-                            writeln!(out, "  call void @llvm.memcpy.p0.p0.i64(ptr %v{id}, ptr %src{id}, i64 %size{id}, i1 false)")?;
-                            return Ok(());
+                                tmp,
+                                result.0,
+                                &resolved_elem_ty,
+                                gep_counter,
+                            )?,
                         }
                     }
-                    unbox_ptr_to_result(out, tmp, result.0, &resolved_elem_ty, gep_counter)?;
                 }
             }
         }
         IrInstr::ListSet { list, index, value } => {
-            let vv = val(*value);
-            let vty = func.value_type(*value);
-            let inferred = match func.value_type(*list) {
-                Some(IrType::List(inner)) => Some((**inner).clone()),
-                _ => inferred_value_type(func, *value, vty),
-            };
             let idx_v =
                 coerce_to_type(*index, "i64", consts, func, emitted_types, gep_counter, out)?;
-            let lv = coerce_to_type(*list, "ptr", consts, func, emitted_types, gep_counter, out)?;
+            if let Some(ctx) = raw_list_ctx.filter(|ctx| *list == ctx.list_vid) {
+                let ety = ctx.elem_kind.llvm_elem_ty();
+                let val_v =
+                    coerce_to_type(*value, ety, consts, func, emitted_types, gep_counter, out)?;
+                writeln!(
+                    out,
+                    "  call void @__iris_chk_index(i64 {}, i64 %__raw_len, i64 {})",
+                    idx_v, instr_loc
+                )?;
+                let gp = format!("%rlsp_{}", *gep_counter);
+                *gep_counter += 1;
+                writeln!(
+                    out,
+                    "  {gp} = getelementptr inbounds {ety}, ptr %__raw_data, i64 {idx_v}"
+                )?;
+                writeln!(
+                    out,
+                    "  store {ety} {val_v}, ptr {gp}, align 8, !tbaa !90005"
+                )?;
+            } else {
+                let vv = val(*value);
+                let vty = func.value_type(*value);
+                let inferred = match func.value_type(*list) {
+                    Some(IrType::List(inner)) => Some((**inner).clone()),
+                    _ => inferred_value_type(func, *value, vty),
+                };
+                let lv =
+                    coerce_to_type(*list, "ptr", consts, func, emitted_types, gep_counter, out)?;
 
-            match inferred.as_ref() {
-                Some(IrType::Scalar(DType::I64)) => {
-                    let d_ptr = format!("%ls_d_{}", gep_counter);
-                    let d_val = format!("%ls_data_{}", gep_counter);
-                    let e_ptr = format!("%ls_e_{}", gep_counter);
-                    let e_val = format!("%ls_elem_{}", gep_counter);
-                    let v_ptr = format!("%ls_v_{}", gep_counter);
-                    *gep_counter += 1;
-                    emit_list_index_check(out, &lv, &idx_v, gep_counter)?;
-                    writeln!(
+                match inferred.as_ref() {
+                    Some(IrType::Scalar(DType::I64)) => {
+                        let iv = coerce_to_type(
+                            *value,
+                            "i64",
+                            consts,
+                            func,
+                            emitted_types,
+                            gep_counter,
+                            out,
+                        )?;
+                        writeln!(
+                            out,
+                            "  call void @__iris_list_set_i64_fast(ptr {}, i64 {}, i64 {}, i64 {})",
+                            lv, idx_v, iv, instr_loc
+                        )?;
+                    }
+                    Some(IrType::Scalar(DType::F64)) => {
+                        let fv = coerce_to_type(
+                            *value,
+                            "double",
+                            consts,
+                            func,
+                            emitted_types,
+                            gep_counter,
+                            out,
+                        )?;
+                        writeln!(
                         out,
-                        "  {} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {}, i32 0, i32 0",
-                        d_ptr, lv
+                        "  call void @__iris_list_set_f64_fast(ptr {}, i64 {}, double {}, i64 {})",
+                        lv, idx_v, fv, instr_loc
                     )?;
-                    writeln!(out, "  {} = load ptr, ptr {}", d_val, d_ptr)?;
-                    writeln!(
-                        out,
-                        "  {} = getelementptr inbounds ptr, ptr {}, i64 {}",
-                        e_ptr, d_val, idx_v
-                    )?;
-                    writeln!(out, "  {} = load ptr, ptr {}", e_val, e_ptr)?;
-                    writeln!(
-                        out,
-                        "  {} = getelementptr inbounds i8, ptr {}, i64 8",
-                        v_ptr, e_val
-                    )?;
-                    writeln!(out, "  store i64 {}, ptr {}", vv, v_ptr)?;
-                }
-                Some(IrType::Scalar(DType::F64)) => {
-                    let d_ptr = format!("%ls_d_{}", gep_counter);
-                    let d_val = format!("%ls_data_{}", gep_counter);
-                    let e_ptr = format!("%ls_e_{}", gep_counter);
-                    let e_val = format!("%ls_elem_{}", gep_counter);
-                    let v_ptr = format!("%ls_v_{}", gep_counter);
-                    *gep_counter += 1;
-                    emit_list_index_check(out, &lv, &idx_v, gep_counter)?;
-                    writeln!(
-                        out,
-                        "  {} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {}, i32 0, i32 0",
-                        d_ptr, lv
-                    )?;
-                    writeln!(out, "  {} = load ptr, ptr {}", d_val, d_ptr)?;
-                    writeln!(
-                        out,
-                        "  {} = getelementptr inbounds ptr, ptr {}, i64 {}",
-                        e_ptr, d_val, idx_v
-                    )?;
-                    writeln!(out, "  {} = load ptr, ptr {}", e_val, e_ptr)?;
-                    writeln!(
-                        out,
-                        "  {} = getelementptr inbounds i8, ptr {}, i64 8",
-                        v_ptr, e_val
-                    )?;
-                    writeln!(out, "  store double {}, ptr {}", vv, v_ptr)?;
-                }
-                _ => {
-                    let ptr_v = box_to_ptr(
-                        out,
-                        func,
-                        *value,
-                        &vv,
-                        vty,
-                        emitted_types.get(value).map(|s| s.as_str()),
-                        gep_counter,
-                    )?;
-                    writeln!(
-                        out,
-                        "  call void @iris_list_set(ptr {}, i64 {}, ptr {})",
-                        lv, idx_v, ptr_v
-                    )?;
+                    }
+                    _ => {
+                        let ptr_v = box_to_ptr(
+                            out,
+                            func,
+                            *value,
+                            &vv,
+                            vty,
+                            emitted_types.get(value).map(|s| s.as_str()),
+                            gep_counter,
+                        )?;
+                        writeln!(
+                            out,
+                            "  call void @iris_list_set(ptr {}, i64 {}, ptr {})",
+                            lv, idx_v, ptr_v
+                        )?;
+                    }
                 }
             }
         }
@@ -6535,8 +8087,21 @@ fn emit_instr_ir(
                 }
             }
         }
-        IrInstr::MapNew { result, .. } => {
-            writeln!(out, "  %v{} = call ptr @iris_map_new()", result.0)?;
+        IrInstr::MapNew { result, key_ty, .. } => {
+            let key_ty = match func.value_type(*result) {
+                Some(IrType::Map(key, _)) => key,
+                _ => key_ty,
+            };
+            match KeyOrder::of(key_ty) {
+                KeyOrder::Text => {
+                    writeln!(out, "  %v{} = call ptr @iris_map_new()", result.0)?;
+                }
+                order => writeln!(
+                    out,
+                    "  %v{} = call ptr @iris_map_new_by(i32 {})",
+                    result.0, order as i32
+                )?,
+            }
         }
         IrInstr::MapSet { map, key, value } => {
             let kv = val(*key);
@@ -6547,42 +8112,60 @@ fn emit_instr_ir(
             );
             let vv = val(*value);
             let vty = func.value_type(*value);
-            let ptr_v = box_to_ptr(
-                out,
-                func,
-                *value,
-                &vv,
-                vty,
-                emitted_types.get(value).map(|s| s.as_str()),
-                gep_counter,
-            )?;
-            if key_is_str {
+            let val_is_i64 = matches!(
+                inferred_value_type(func, *value, vty).as_ref(),
+                Some(IrType::Scalar(DType::I64))
+            ) && emitted_types
+                .get(value)
+                .map(|s| s.as_str())
+                .unwrap_or("i64")
+                == "i64";
+            if key_is_str && val_is_i64 {
                 writeln!(
                     out,
-                    "  call void @iris_map_set_str(ptr {}, ptr {}, ptr {})",
+                    "  call void @iris_map_set_str_i64(ptr {}, ptr {}, i64 {})",
                     val(*map),
                     kv,
-                    ptr_v
+                    vv
                 )?;
             } else {
-                let (ptr_k, drop_k) = box_to_ptr_tracked(
+                let ptr_v = box_to_ptr(
                     out,
                     func,
-                    *key,
-                    &kv,
-                    kty,
-                    emitted_types.get(key).map(|s| s.as_str()),
+                    *value,
+                    &vv,
+                    vty,
+                    emitted_types.get(value).map(|s| s.as_str()),
                     gep_counter,
                 )?;
-                writeln!(
-                    out,
-                    "  call void @iris_map_set(ptr {}, ptr {}, ptr {})",
-                    val(*map),
-                    ptr_k,
-                    ptr_v
-                )?;
-                if drop_k {
-                    writeln!(out, "  call void @iris_drop_box(ptr {})", ptr_k)?;
+                if key_is_str {
+                    writeln!(
+                        out,
+                        "  call void @iris_map_set_str(ptr {}, ptr {}, ptr {})",
+                        val(*map),
+                        kv,
+                        ptr_v
+                    )?;
+                } else {
+                    let (ptr_k, drop_k) = box_to_ptr_tracked(
+                        out,
+                        func,
+                        *key,
+                        &kv,
+                        kty,
+                        emitted_types.get(key).map(|s| s.as_str()),
+                        gep_counter,
+                    )?;
+                    writeln!(
+                        out,
+                        "  call void @iris_map_set(ptr {}, ptr {}, ptr {})",
+                        val(*map),
+                        ptr_k,
+                        ptr_v
+                    )?;
+                    if drop_k {
+                        writeln!(out, "  call void @iris_drop_box(ptr {})", ptr_k)?;
+                    }
                 }
             }
         }
@@ -6598,9 +8181,19 @@ fn emit_instr_ir(
                 inferred_value_type(func, *key, kty).as_ref(),
                 Some(IrType::Str)
             );
-            // iris_map_get returns an option<T> as an IrisVal*; keep as ptr.
-            // IsSome/OptionUnwrap will handle unboxing.
-            if key_is_str {
+            if unboxed_map_gets.contains(result) {
+                writeln!(
+                    out,
+                    "  %mraw_{} = call i32 @iris_map_get_str_i64(ptr {}, ptr {}, ptr %mval_{})",
+                    result.0,
+                    val(*map),
+                    kv,
+                    result.0
+                )?;
+                writeln!(out, "  %v{} = icmp ne i32 %mraw_{}, 0", result.0, result.0)?;
+            } else if key_is_str {
+                // iris_map_get returns an option<T> as an IrisVal*; keep as ptr.
+                // IsSome/OptionUnwrap will handle unboxing.
                 writeln!(
                     out,
                     "  %v{} = call ptr @iris_map_get_str(ptr {}, ptr {})",
@@ -6790,7 +8383,15 @@ fn emit_instr_ir(
             let ret_llvm_ty = llvm_type_complete(result_ty)?;
             let args_str = call_args.join(", ");
 
-            if let Some(r) = result {
+            if let Some((elem, len)) = scalar_array_parts(result_ty) {
+                *gep_counter += 1;
+                let block = format!("%arr_got{gep_counter}");
+                writeln!(out, "  {block} = call ptr {fn_ptr_name}({args_str})")?;
+                match result {
+                    Some(r) => emit_received_array(out, r.0, &block, elem, len)?,
+                    None => emit_free_returned_array(out, &block)?,
+                }
+            } else if let Some(r) = result {
                 if ret_llvm_ty == "void" {
                     writeln!(out, "  call void {}({})", fn_ptr_name, args_str)?;
                 } else {
@@ -6871,22 +8472,9 @@ fn emit_instr_ir(
                     result.0, primal, op_ptr
                 )?;
             } else {
-                *gep_counter += 1;
-                let handle_arr = format!("%tape_handles{}", gep_counter);
-                *gep_counter += 1;
-                let primal_arr = format!("%tape_parent_primals{}", gep_counter);
-                writeln!(
-                    out,
-                    "  {} = alloca [{} x ptr], align 8",
-                    handle_arr,
-                    parents.len()
-                )?;
-                writeln!(
-                    out,
-                    "  {} = alloca [{} x double], align 8",
-                    primal_arr,
-                    parents.len()
-                )?;
+                // Reserved in the function's entry block (see the preamble).
+                let handle_arr = format!("%tape_handles_v{}", result.0);
+                let primal_arr = format!("%tape_primals_v{}", result.0);
 
                 for (idx, parent) in parents.iter().enumerate() {
                     *gep_counter += 1;
@@ -7008,39 +8596,12 @@ fn emit_instr_ir(
         IrInstr::Sparsify {
             result, operand, ..
         } => {
-            // `iris_sparsify` takes an IrisList*. A fixed-size array literal is
-            // lowered to an `alloca [N x T]`, i.e. a raw data pointer with no list
-            // header, so passing it here made the runtime read a bogus header and
-            // report an empty sparse value — `densify(sparsify([1,0,3,0,5]))`
-            // returned 0 natively while the interpreter returned 3. The runtime
-            // provides array-specific entry points that take a pointer and a
-            // length; use them when the operand really is an array.
-            match func.value_type(*operand) {
-                Some(IrType::Array { elem, len }) => {
-                    let helper = match **elem {
-                        IrType::Scalar(DType::F64) | IrType::Scalar(DType::F32) => {
-                            "iris_sparsify_f64_array"
-                        }
-                        _ => "iris_sparsify_i64_array",
-                    };
-                    writeln!(
-                        out,
-                        "  %v{} = call ptr @{}(ptr {}, i64 {})",
-                        result.0,
-                        helper,
-                        val(*operand),
-                        len
-                    )?;
-                }
-                _ => {
-                    writeln!(
-                        out,
-                        "  %v{} = call ptr @iris_sparsify(ptr {})",
-                        result.0,
-                        val(*operand)
-                    )?;
-                }
-            }
+            let helper = match func.value_type(*operand) {
+                Some(IrType::Tensor { .. }) => "iris_tensor_sparsify",
+                _ => "iris_sparsify",
+            };
+            let dense = val(*operand);
+            writeln!(out, "  %v{} = call ptr @{helper}(ptr {dense})", result.0)?;
         }
         IrInstr::Densify {
             result, operand, ..
@@ -7098,19 +8659,15 @@ fn emit_instr_ir(
                 // straight printed a raw address -- `<val:-399122687>` where the
                 // interpreter says `some(42)`. Box it first so the tag is
                 // present for `iris_print` to dispatch on.
-                let boxer = match oty.as_ref() {
-                    Some(IrType::Option(_)) => Some("iris_box_option"),
-                    Some(IrType::ResultType(..)) => Some("iris_box_result"),
-                    Some(IrType::List(_)) => Some("iris_box_list"),
-                    Some(IrType::Map(..)) => Some("iris_box_map"),
-                    _ => None,
-                };
+                let boxer = oty.as_ref().and_then(text_box_helper);
                 match boxer {
                     Some(f) => {
                         *gep_counter += 1;
                         let boxed = format!("%boxprint{}", gep_counter);
                         writeln!(out, "  {} = call ptr @{}(ptr {})", boxed, f, val(*operand))?;
                         writeln!(out, "  call void @iris_print(ptr {})", boxed)?;
+                        // As for `ValueToStr`: the box is this print's alone.
+                        writeln!(out, "  call void @iris_drop_box(ptr {})", boxed)?;
                     }
                     // Already an `IrisVal*` (or something opaque): print as is.
                     None => {
@@ -7132,6 +8689,33 @@ fn emit_instr_ir(
                 }
                 Some(IrType::Scalar(DType::F32)) => {
                     writeln!(out, "  call void @iris_print_f32(float {})", val(*operand))?;
+                }
+                // The narrow integers, widened as `ValueToStr` widens them:
+                // they fell through to `iris_print(ptr)`, handed a raw `i8`
+                // (`println(b)` of a `u8` was invalid LLVM; known-issues #166).
+                Some(IrType::Scalar(
+                    d @ (DType::U8 | DType::I8 | DType::U32 | DType::U64 | DType::USize),
+                )) => {
+                    let from = llvm_type_complete(&IrType::Scalar(*d))?;
+                    let arg = if from == "i64" {
+                        val(*operand)
+                    } else {
+                        let tmp = format!("%wide{}", gep_counter);
+                        *gep_counter += 1;
+                        let ext = if matches!(d, DType::I8) {
+                            "sext"
+                        } else {
+                            "zext"
+                        };
+                        writeln!(out, "  {} = {} {} {} to i64", tmp, ext, from, val(*operand))?;
+                        tmp
+                    };
+                    let f = if matches!(d, DType::U64 | DType::USize) {
+                        "iris_print_u64"
+                    } else {
+                        "iris_print_i64"
+                    };
+                    writeln!(out, "  call void @{f}(i64 {})", arg)?;
                 }
                 Some(IrType::Scalar(DType::Bool)) => {
                     writeln!(
@@ -7281,13 +8865,7 @@ fn emit_instr_ir(
             // Same defect as `Print` had, in the sibling function; box the
             // container and use the generic converter, which formats it exactly
             // as the interpreter does. See known-issues #51.
-            let container_boxer = match oty.as_ref() {
-                Some(IrType::Option(_)) => Some("iris_box_option"),
-                Some(IrType::ResultType(..)) => Some("iris_box_result"),
-                Some(IrType::List(_)) => Some("iris_box_list"),
-                Some(IrType::Map(..)) => Some("iris_box_map"),
-                _ => None,
-            };
+            let container_boxer = oty.as_ref().and_then(text_box_helper);
             if emitted_ty == Some("ptr") {
                 if let Some(boxer) = container_boxer {
                     // The operand is the container itself (`iris_str_find`
@@ -7307,6 +8885,12 @@ fn emit_instr_ir(
                         "  %v{} = call ptr @iris_value_to_str(ptr {})",
                         result.0, boxed
                     )?;
+                    // The box retained the container: drop it, which drops that
+                    // reference too. It leaked, with the container, on every
+                    // `to_str` of one (2000 objects for 2000 calls; #166). A
+                    // new box is not yet counted, so `iris_release` would not
+                    // free it: `iris_drop_box` frees either kind.
+                    writeln!(out, "  call void @iris_drop_box(ptr {})", boxed)?;
                     // The result's emitted type is already registered as `ptr`
                     // by the pre-pass that walks every instruction.
                     return Ok(());
@@ -7363,11 +8947,12 @@ fn emit_instr_ir(
                         writeln!(out, "  {} = {} {} {} to i64", tmp, ext, from, val(*operand))?;
                         tmp
                     };
-                    writeln!(
-                        out,
-                        "  %v{} = call ptr @iris_i64_to_str(i64 {})",
-                        result.0, arg
-                    )?;
+                    let f = if matches!(d, DType::U64 | DType::USize) {
+                        "iris_u64_to_str"
+                    } else {
+                        "iris_i64_to_str"
+                    };
+                    writeln!(out, "  %v{} = call ptr @{f}(i64 {})", result.0, arg)?;
                 }
                 Some(IrType::Scalar(DType::F64)) => {
                     writeln!(
@@ -7670,7 +9255,9 @@ fn emit_instr_ir(
 
         // ── Phase 59: Process / environment ──────────────────────────────
         IrInstr::ProcessExit { code } => {
-            writeln!(out, "  call void @exit(i32 {})", val(*code))?;
+            let status = format!("%exit_{}", out.len());
+            writeln!(out, "  {status} = trunc i64 {} to i32", val(*code))?;
+            writeln!(out, "  call void @exit(i32 {status})")?;
             writeln!(out, "  unreachable")?;
         }
         IrInstr::ProcessArgs { result } => {
@@ -7705,7 +9292,7 @@ fn emit_instr_ir(
             )?;
             writeln!(
                 out,
-                "  %v{} = call i64 @iris_get_variant_tag(ptr {})",
+                "  %v{} = call i64 @__iris_get_variant_tag_fast(ptr {})",
                 result.0, op
             )?;
         }
@@ -7723,11 +9310,32 @@ fn emit_instr_ir(
             let emitted_ptr = emitted_types.get(ptr).map(|s| s == "ptr").unwrap_or(false);
             if emitted_ptr {
                 if let Some(kind) = func.value_type(*ptr).and_then(runtime_rc_kind_for_type) {
+                    let mut target = val(*ptr);
+                    // GC inserts this retain immediately after a borrowed extern
+                    // result. A dispatched IRIS handler already returns +1, even
+                    // when it resumes with an argument. The same extern can be
+                    // called outside the handler, so check the active frame.
+                    if let Some(IrInstr::CallExtern {
+                        result: Some(r),
+                        name,
+                        ..
+                    }) = previous
+                    {
+                        if r == ptr && has_effect_handler(module, name) {
+                            let idx = str_table[name];
+                            let id = r.0;
+                            writeln!(
+                                out,
+                                "  %handler_{id} = call ptr @iris_find_handler_fn(ptr @.str.{idx})"
+                            )?;
+                            writeln!(out, "  %external_{id} = icmp eq ptr %handler_{id}, null")?;
+                            writeln!(out, "  %borrowed_{id} = select i1 %external_{id}, ptr {target}, ptr null")?;
+                            target = format!("%borrowed_{id}");
+                        }
+                    }
                     writeln!(
                         out,
-                        "  call void @iris_retain_kind(ptr {}, i32 {})",
-                        val(*ptr),
-                        kind
+                        "  call void @iris_retain_kind(ptr {target}, i32 {kind})"
                     )?;
                 }
             }
@@ -7756,37 +9364,23 @@ fn emit_instr_ir(
         } => {
             let llvm_ret = llvm_extern_ret_type(ret_ty)?;
             let nargs = args.len();
+            // Cell slots are allocated once in the entry block. Before a
+            // frame is freed, invalidate just the pointers it owns so that
+            // later CellNew/Return cleanup cannot release recycled addresses.
+            if name == "iris_ui_pool_destroy" && nargs == 1 {
+                for &(cell, _) in heap_cells {
+                    writeln!(
+                        out,
+                        "  call void @iris_ui_pool_clear_cell(i64 {}, ptr %v{})",
+                        val(args[0]),
+                        cell.0
+                    )?;
+                }
+            }
 
-            // Call the extern directly unless some handler in this module could
-            // actually intercept it.
-            //
-            // iris_effect_dispatch_or_call casts every target to
-            //   int64_t (*)(int64_t, int64_t, ...)
-            // regardless of its real signature. On x86-64 that is an ABI
-            // violation for floating point: f64 arguments belong in xmm0-3, not
-            // the integer registers, and an f64 result is returned in xmm0, not
-            // rax. So every extern taking or returning f64 read and wrote garbage
-            // — `adaptive_learning_rate` returned 3.39e-312 instead of 0.01, a
-            // denormal formed by reading an integer bit pattern as a double.
-            //
-            // Whether interception is possible is a static property: an effect can
-            // only be handled by a `handle` block naming it, and those appear as
-            // PushHandler arms. If no arm in the module names this extern, no
-            // handler can ever intercept it, so a direct typed call is both
-            // correct and cheaper. Externs that *are* handled still go through the
-            // trampoline, and the f64 limitation remains for those.
-            let interceptable = module.functions().iter().any(|f| {
-                f.blocks().iter().any(|b| {
-                    b.instrs.iter().any(|i| match i {
-                        IrInstr::PushHandler { arms } => {
-                            arms.iter().any(|a| a.effect_name == *name)
-                        }
-                        _ => false,
-                    })
-                })
-            });
-
-            if !interceptable {
+            // Only an operation that some `handle` of this module names can
+            // be intercepted. Any other is a plain typed call.
+            if !has_effect_handler(module, name) {
                 let arg_list = args
                     .iter()
                     .map(|a| {
@@ -7854,6 +9448,22 @@ fn emit_instr_ir(
                         let tmp = format!("%_eff_f2i_{}", gep_counter);
                         writeln!(out, "  {} = bitcast double {} to i64", tmp, arg_val)?;
                         tmp
+                    } else if matches!(arg_llvm_ty.as_str(), "i1" | "i8" | "i16" | "i32") {
+                        // A narrower integer widens; `ptrtoint` would reject it
+                        // (a `bool` effect argument failed codegen, #144).
+                        *gep_counter += 1;
+                        let tmp = format!("%_eff_x2i_{}", gep_counter);
+                        let op = if arg_llvm_ty == "i1" { "zext" } else { "sext" };
+                        writeln!(out, "  {} = {} {} {} to i64", tmp, op, arg_llvm_ty, arg_val)?;
+                        tmp
+                    } else if arg_llvm_ty == "float" {
+                        *gep_counter += 1;
+                        let bits = format!("%_eff_fb_{}", gep_counter);
+                        writeln!(out, "  {} = bitcast float {} to i32", bits, arg_val)?;
+                        *gep_counter += 1;
+                        let tmp = format!("%_eff_f2i_{}", gep_counter);
+                        writeln!(out, "  {} = zext i32 {} to i64", tmp, bits)?;
+                        tmp
                     } else {
                         // ptr or other → ptrtoint to i64
                         *gep_counter += 1;
@@ -7900,21 +9510,11 @@ fn emit_instr_ir(
                 Some(r) if llvm_ret == "i64" => format!("%v{}", r.0),
                 _ => format!("%_eff_result_{}", gep_counter),
             };
-            // Pass the symbol's address in both cases. An IRIS-defined function
-            // is referenced directly; anything else is the `extern_weak`
-            // declaration emitted above, whose address is the real
-            // implementation when one is linked and null when it is not.
-            //
-            // This previously passed `ptr null` for everything not defined in the
-            // module, which is every C extern — so no real FFI function could be
-            // reached through this path at all. It failed at runtime as "no
-            // handler for effect 'iris_mlrt_onnx_load' and no real
-            // implementation" even though the runtime exports that symbol.
-            let real_fn_ref = format!("ptr @{}", name);
+            // Without a handler in force, the operation itself is called,
+            // through an adapter: a function linked in, or the weak stub.
             writeln!(
                 out,
-                "  {} = call i64 @iris_effect_dispatch_or_call(ptr @.str.{}, {}, ptr {}, i64 {}, ptr {})",
-                result_i64, name_idx, real_fn_ref, cont_var, nargs, args_buf_str
+                "  {result_i64} = call i64 @iris_effect_dispatch_or_call(ptr @.str.{name_idx}, ptr @{name}{HANDLER_ADAPTER_SUFFIX}, ptr {cont_var}, ptr {args_buf_str})",
             )?;
 
             // Cast the i64 result to the expected return type.
@@ -7929,6 +9529,17 @@ fn emit_instr_ir(
                     writeln!(out, "  %v{} = trunc i64 {} to i32", r.0, result_i64)?;
                 } else if llvm_ret == "i1" {
                     writeln!(out, "  %v{} = trunc i64 {} to i1", r.0, result_i64)?;
+                } else if matches!(llvm_ret.as_str(), "i8" | "i16") {
+                    writeln!(
+                        out,
+                        "  %v{} = trunc i64 {} to {}",
+                        r.0, result_i64, llvm_ret
+                    )?;
+                } else if llvm_ret == "float" {
+                    *gep_counter += 1;
+                    let bits = format!("%_eff_rb_{}", gep_counter);
+                    writeln!(out, "  {} = trunc i64 {} to i32", bits, result_i64)?;
+                    writeln!(out, "  %v{} = bitcast i32 {} to float", r.0, bits)?;
                 } else {
                     // Fallback: bitcast or inttoptr
                     writeln!(
@@ -8060,12 +9671,9 @@ fn emit_instr_ir(
             args,
             result_ty,
         } => {
-            // The trait object's *type* carries the method list in vtable slot
-            // order, so the slot index is a static lookup and no runtime name
-            // matching is needed.
             let obj_ty = inferred_value_type(func, *obj, func.value_type(*obj));
             let methods = match obj_ty.as_ref() {
-                Some(IrType::TraitObject { methods, .. }) => methods.clone(),
+                Some(ty @ IrType::TraitObject { name, .. }) => vtable_methods(module, name, ty),
                 _ => {
                     return Err(CodegenError::Unsupported {
                         backend: "llvm".into(),
@@ -8079,6 +9687,7 @@ fn emit_instr_ir(
             let slot = methods
                 .iter()
                 .position(|m| &m.name == method_name)
+                .or((method_name == DYN_DROP).then_some(methods.len()))
                 .ok_or_else(|| CodegenError::Unsupported {
                     backend: "llvm".into(),
                     detail: format!(
@@ -8095,8 +9704,19 @@ fn emit_instr_ir(
             let n = *gep_counter;
             *gep_counter += 1;
             let ov = val(*obj);
-            // self data pointer
-            writeln!(out, "  %dcd{} = load ptr, ptr {}, align 8", n, ov)?;
+            // self: the data pointer, or, for `self: &mut Self`, the place
+            // in the object that holds it, which is a cell like any other.
+            let lent = methods
+                .get(slot)
+                .and_then(|m| m.params.first())
+                .is_some_and(|p| matches!(p, IrType::MutRef(_)));
+            let receiver = match lent {
+                true => ov.clone(),
+                false => {
+                    writeln!(out, "  %dcd{} = load ptr, ptr {}, align 8", n, ov)?;
+                    format!("%dcd{n}")
+                }
+            };
             // vtable pointer
             writeln!(
                 out,
@@ -8109,14 +9729,14 @@ fn emit_instr_ir(
                 out,
                 "  %dcs{n} = getelementptr inbounds [{len} x ptr], ptr %dcvt{n}, i32 0, i32 {slot}",
                 n = n,
-                len = methods.len().max(1),
+                len = methods.len() + 1,
                 slot = slot
             )?;
             writeln!(out, "  %dcf{n} = load ptr, ptr %dcs{n}, align 8", n = n)?;
 
             // Build the argument list: `self` first, then the call's own args.
             let ret_s = llvm_type_complete(result_ty)?;
-            let mut arg_s: Vec<String> = vec![format!("ptr %dcd{}", n)];
+            let mut arg_s: Vec<String> = vec![format!("ptr {receiver}")];
             for a in args {
                 let aty = emitted_types
                     .get(a)
@@ -8124,6 +9744,10 @@ fn emit_instr_ir(
                     .or_else(|| func.value_type(*a).and_then(|t| llvm_type_complete(t).ok()))
                     .unwrap_or_else(|| "ptr".to_owned());
                 arg_s.push(format!("{} {}", aty, val(*a)));
+            }
+            if let Some((elem, len)) = scalar_array_parts(result_ty) {
+                writeln!(out, "  %dcr{n} = call ptr %dcf{n}({})", arg_s.join(", "))?;
+                return emit_received_array(out, result.0, &format!("%dcr{n}"), elem, len);
             }
             writeln!(
                 out,
@@ -8133,7 +9757,6 @@ fn emit_instr_ir(
                 n,
                 arg_s.join(", ")
             )?;
-            let _ = module;
         }
         IrInstr::TaskGroupNew { result } => {
             writeln!(out, "  %v{} = call ptr @iris_task_group_new()", result.0)?;
@@ -8243,7 +9866,7 @@ fn emit_instr_ir(
                     out,
                 );
             }
-            let fn_name = format!("iris_{}", name);
+            let mut fn_name = format!("iris_{}", name);
             // Use each arg's emitted LLVM type so scalars (i64, double, i1) are
             // passed with the correct type instead of always "ptr".
             let mut arg_strs: Vec<String> = args
@@ -8276,52 +9899,42 @@ fn emit_instr_ir(
             //
             // The program then survived only because `--emit eval` fell back to
             // the interpreter. See known-issues #57.
-            // `iris_weak_ref(IrisVal* val)` stores a *boxed* value, and
-            // `iris_weak_upgrade` hands that same box back inside the option.
-            // Codegen passed the raw container pointer, so the upgrade's payload
-            // was a container masquerading as a boxed value and the unwrap read
-            // a garbage tag. See known-issues #55.
+            // Observe the actual container, not a temporary strong box. The
+            // runtime boxes it only after a successful guarded upgrade.
             if name == "weak_ref" && !args.is_empty() {
-                let boxer = match func.value_type(args[0]) {
-                    Some(IrType::List(_)) => Some("iris_box_list"),
-                    Some(IrType::Map(..)) => Some("iris_box_map"),
-                    Some(IrType::Option(_)) => Some("iris_box_option"),
-                    Some(IrType::ResultType(..)) => Some("iris_box_result"),
-                    Some(IrType::Str) => Some("iris_box_str"),
-                    Some(IrType::Scalar(DType::I64)) => Some("iris_box_i64"),
-                    Some(IrType::Scalar(DType::F64)) => Some("iris_box_f64"),
-                    _ => None,
-                };
-                if let Some(b) = boxer {
-                    let aty = emitted_types
-                        .get(&args[0])
-                        .map(|s| s.as_str())
-                        .unwrap_or("ptr");
-                    *gep_counter += 1;
-                    let boxed = format!("%boxweak{}", gep_counter);
-                    writeln!(
-                        out,
-                        "  {} = call ptr @{}({} {})",
-                        boxed,
-                        b,
-                        aty,
-                        val(args[0])
-                    )?;
-                    // `iris_weak_ref_new` only registers a weak reference whose
-                    // target is already in the refcount table (`rc_find`). A
-                    // freshly boxed value is not, so the weak ref was dead on
-                    // arrival and every upgrade returned `none`. Retain the box
-                    // so it is tracked, and the weak reference has something to
-                    // point at.
-                    writeln!(out, "  call void @iris_retain(ptr {})", boxed)?;
-                    arg_strs[0] = format!("ptr {}", boxed);
+                let ty = func.value_type(args[0]);
+                match ty {
+                    Some(
+                        IrType::List(_)
+                        | IrType::Map(..)
+                        | IrType::Option(_)
+                        | IrType::ResultType(..),
+                    ) => {
+                        fn_name = "iris_weak_ref_new".into();
+                    }
+                    Some(IrType::Scalar(_) | IrType::Str) => {
+                        // Scalars and strings have value semantics. The handle
+                        // owns this snapshot for exactly its own lifetime.
+                        let boxed = box_to_ptr(
+                            out,
+                            func,
+                            args[0],
+                            &val(args[0]),
+                            ty,
+                            emitted_types.get(&args[0]).map(|s| s.as_str()),
+                            gep_counter,
+                        )?;
+                        arg_strs[0] = format!("ptr {}", boxed);
+                        fn_name = "iris_weak_ref_snapshot".into();
+                    }
+                    _ => {}
                 }
             }
 
             // `iris_list_insert(list, index, IrisVal* value)` stores a *boxed*
             // value, as `push` does. The raw scalar was passed and then
             // dereferenced: every native `list_insert` was an access violation.
-            if name == "list_insert" && args.len() == 3 {
+            if matches!(name.as_str(), "list_insert" | MAP_NOTE_KEY) && args.len() == 3 {
                 let vty = func.value_type(args[2]);
                 let boxed = box_to_ptr(
                     out,
@@ -8387,6 +10000,7 @@ fn emit_instr_ir(
                     | "ffi_call_f64"
                     | "ffi_call_str"
                     | "ffi_call_void"
+                    | "ffi_call_args"
                     | "rust_call_i64"
                     | "rust_call_f64"
                     | "rust_call_void"
@@ -8398,6 +10012,9 @@ fn emit_instr_ir(
                 let arr = format!("%ffiargs{}", gep_counter);
                 *gep_counter += 1;
                 writeln!(out, "  {} = alloca [{} x i64], align 8", arr, slots)?;
+                // C takes a `double` or `float` from another kind of register
+                // than a whole number, so the runtime is told which they are.
+                let mut reals = 0i64;
                 for (i, a) in args.iter().skip(2).enumerate() {
                     let slot = format!("%ffislot{}_{}", gep_counter, i);
                     writeln!(
@@ -8405,21 +10022,22 @@ fn emit_instr_ir(
                         "  {} = getelementptr inbounds [{} x i64], ptr {}, i32 0, i32 {}",
                         slot, slots, arr, i
                     )?;
-                    // Every slot is an int64_t on the C side, so a double is
-                    // reinterpreted and a pointer is narrowed rather than
-                    // silently passed in the wrong register class.
+                    // Every slot is an int64_t on the C side: the bits of a
+                    // double, those of a float in the low half, or a pointer.
                     let aty = emitted_types.get(a).map(|t| t.as_str()).unwrap_or("i64");
                     let av = val(*a);
-                    let as_i64 = if aty == "double" || aty == "float" {
+                    if (aty == "double" || aty == "float") && i < 12 {
+                        reals |= 1 << i;
+                    }
+                    let as_i64 = if aty == "double" {
                         let tmp = format!("%ffibits{}_{}", gep_counter, i);
-                        let widened = if aty == "float" {
-                            let w = format!("%ffiext{}_{}", gep_counter, i);
-                            writeln!(out, "  {} = fpext float {} to double", w, av)?;
-                            w
-                        } else {
-                            av.clone()
-                        };
-                        writeln!(out, "  {} = bitcast double {} to i64", tmp, widened)?;
+                        writeln!(out, "  {} = bitcast double {} to i64", tmp, av)?;
+                        tmp
+                    } else if aty == "float" {
+                        let half = format!("%ffihalf{}_{}", gep_counter, i);
+                        let tmp = format!("%ffibits{}_{}", gep_counter, i);
+                        writeln!(out, "  {} = bitcast float {} to i32", half, av)?;
+                        writeln!(out, "  {} = zext i32 {} to i64", tmp, half)?;
                         tmp
                     } else if aty == "ptr" {
                         let tmp = format!("%ffiptr{}_{}", gep_counter, i);
@@ -8442,6 +10060,14 @@ fn emit_instr_ir(
                 arg_strs.truncate(2);
                 arg_strs.push(format!("ptr {}", arr));
                 arg_strs.push(format!("i32 {}", n));
+                if reals != 0 {
+                    let kind = name.rsplit('_').next();
+                    let gives = kind
+                        .filter(|kind| matches!(*kind, "f64" | "str" | "void"))
+                        .unwrap_or("i64");
+                    fn_name = format!("iris_ffi_call_reals_{gives}");
+                    arg_strs.push(format!("i64 {reals}"));
+                }
             }
 
             // `iris_json_stringify(IrisVal*)` takes a *boxed* value, but the
@@ -8543,27 +10169,18 @@ fn emit_instr_ir(
         IrInstr::PushHandler { arms } => {
             // Push each arm onto the runtime handler stack.
             for arm in arms {
-                let name_idx = str_table.get(&arm.effect_name).copied().unwrap_or(0);
-                let fn_idx = str_table
-                    .get(&format!("__fn__{}", arm.func_name))
-                    .copied()
-                    .unwrap_or(0);
-                let has_resume = if arm.has_resume { 1i32 } else { 0i32 };
+                let name_idx = str_table[&arm.effect_name];
+                let closure = arm.closure.map_or("null".to_owned(), &val);
                 writeln!(
                     out,
-                    "  call void @iris_push_handler_arm(ptr @.str.{}, ptr @.str.{}, i64 {}, i32 {})",
-                    name_idx, fn_idx, arm.num_args, has_resume
-                )?;
-                // Store the actual function pointer for native dispatch.
-                writeln!(
-                    out,
-                    "  call void @iris_push_handler_fn(ptr @{})",
-                    arm.func_name
+                    "  call void @iris_push_handler_arm(ptr @.str.{name_idx}, ptr @{}{HANDLER_ADAPTER_SUFFIX}, i32 {}, ptr {closure})",
+                    arm.func_name,
+                    i32::from(arm.has_resume)
                 )?;
             }
             writeln!(out, "  call void @iris_push_handler_frame()")?;
         }
-        IrInstr::PopHandler => {
+        IrInstr::PopHandler { .. } => {
             writeln!(out, "  call void @iris_pop_handler()")?;
         }
         IrInstr::ResumeCont {
@@ -8571,21 +10188,38 @@ fn emit_instr_ir(
             value,
             result,
         } => {
-            let val_ty = func.value_type(*value);
+            // Widen the value to the runtime's i64 carrier according to its
+            // type. Deciding by name -- every `%v` treated as a pointer -- made
+            // `k(v * 2)` emit `ptrtoint ptr %v3` for an i64 and fail (#144).
+            let val_ty = func
+                .value_type(*value)
+                .and_then(|t| llvm_type_complete(t).ok());
             let raw_v = val(*value);
-            let val_i64 = if raw_v.starts_with("%v")
-                || raw_v.starts_with('@')
-                || val_ty
-                    .and_then(|t| llvm_type_complete(t).ok())
-                    .unwrap_or_default()
-                    == "ptr"
-            {
+            let mut widen = |op: &str, from: &str| -> Result<String, std::fmt::Error> {
                 *gep_counter += 1;
                 let tmp = format!("%_res_i64_{}", gep_counter);
-                writeln!(out, "  {} = ptrtoint ptr {} to i64", tmp, raw_v)?;
-                tmp
-            } else {
-                raw_v
+                writeln!(out, "  {} = {} {} {} to i64", tmp, op, from, raw_v)?;
+                Ok(tmp)
+            };
+            let val_i64 = match val_ty.as_deref() {
+                Some("i64") => raw_v.clone(),
+                Some("double") => widen("bitcast", "double")?,
+                Some("float") => {
+                    *gep_counter += 1;
+                    let bits = format!("%_res_bits_{}", gep_counter);
+                    writeln!(out, "  {} = bitcast float {} to i32", bits, raw_v)?;
+                    *gep_counter += 1;
+                    let tmp = format!("%_res_i64_{}", gep_counter);
+                    writeln!(out, "  {} = zext i32 {} to i64", tmp, bits)?;
+                    tmp
+                }
+                Some("i1") => widen("zext", "i1")?,
+                Some(t @ ("i8" | "i16" | "i32")) => widen("sext", t)?,
+                Some(_) => widen("ptrtoint", "ptr")?,
+                None if raw_v.starts_with("%v") || raw_v.starts_with('@') => {
+                    widen("ptrtoint", "ptr")?
+                }
+                None => raw_v.clone(),
             };
             writeln!(
                 out,
@@ -8627,6 +10261,145 @@ fn emit_instr_ir(
             }
         }
     }
+    Ok(())
+}
+
+fn has_effect_handler(module: &IrModule, name: &str) -> bool {
+    module.functions().iter().any(|f| {
+        f.blocks().iter().any(|b| {
+            b.instrs.iter().any(|i| match i {
+                IrInstr::PushHandler { arms } => arms.iter().any(|a| a.effect_name == name),
+                _ => false,
+            })
+        })
+    })
+}
+
+/// Suffix of the adapter the runtime calls in place of a handler, or of the
+/// operation itself.
+const HANDLER_ADAPTER_SUFFIX: &str = "__abi";
+
+/// Emits the functions `iris_effect_dispatch_or_call` calls: one for each
+/// handler, `i64 (ptr cont, ptr args, ptr closure)`, and one for each operation
+/// they name, `i64 (ptr args)`. `args` holds the arguments as 64-bit carriers;
+/// `closure` is null for an arm that captured nothing. An adapter
+/// converts each to the declared type, and the result back: an `f64` travels
+/// in another register than an `i64`, so a plain cast of the function reads
+/// whatever that register holds.
+fn emit_handler_adapters(module: &IrModule, out: &mut String) -> Result<(), CodegenError> {
+    let mut arms: Vec<(&str, &str, bool)> = module
+        .functions()
+        .iter()
+        .flat_map(|f| f.blocks())
+        .flat_map(|b| &b.instrs)
+        .filter_map(|i| match i {
+            IrInstr::PushHandler { arms } => Some(arms),
+            _ => None,
+        })
+        .flatten()
+        .map(|arm| {
+            let captures = arm.closure.is_some();
+            (arm.effect_name.as_str(), arm.func_name.as_str(), captures)
+        })
+        .collect();
+    arms.sort_unstable();
+    arms.dedup();
+    let mut operations: Vec<&str> = Vec::new();
+    for (operation, handler, captures) in arms {
+        if !operations.contains(&operation) {
+            operations.push(operation);
+        }
+        if let Some(handler) = module.function_by_name(handler) {
+            let passed = handler.params.len() - usize::from(captures);
+            let params: Vec<&IrType> = (handler.params[..passed].iter().skip(1))
+                .map(|p| &p.ty)
+                .collect();
+            let ret = llvm_type_complete(&handler.return_ty)?;
+            let kind = Adapted::Handler { captures };
+            emit_carrier_adapter(&handler.name, kind, &params, &ret, out)?;
+        }
+    }
+    for ext in &module.extern_fns {
+        if operations.contains(&ext.name.as_str()) {
+            let ret = llvm_extern_ret_type(&ext.ret_ty)?;
+            let params: Vec<&IrType> = ext.param_types.iter().collect();
+            emit_carrier_adapter(&ext.name, Adapted::Operation, &params, &ret, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// What an adapter calls.
+enum Adapted {
+    /// An arm: it gets the continuation first, and its closure last.
+    Handler {
+        captures: bool,
+    },
+    Operation,
+}
+
+/// The adapter of the function `name`, which takes `params` and returns the
+/// LLVM type `ret`.
+fn emit_carrier_adapter(
+    name: &str,
+    kind: Adapted,
+    params: &[&IrType],
+    ret: &str,
+    out: &mut String,
+) -> Result<(), CodegenError> {
+    let takes = match kind {
+        Adapted::Handler { .. } => "ptr %cont, ptr %args, ptr %closure",
+        Adapted::Operation => "ptr %args",
+    };
+    writeln!(
+        out,
+        "define internal i64 @{name}{HANDLER_ADAPTER_SUFFIX}({takes}) {{\nentry:"
+    )?;
+    let mut call_args: Vec<String> = Vec::new();
+    if matches!(kind, Adapted::Handler { .. }) {
+        call_args.push("ptr %cont".to_owned());
+    }
+    for (i, param) in params.iter().enumerate() {
+        let ty = llvm_type_complete(param).unwrap_or_else(|_| "ptr".to_owned());
+        writeln!(out, "  %at{i} = getelementptr i64, ptr %args, i64 {i}")?;
+        writeln!(out, "  %a{i} = load i64, ptr %at{i}")?;
+        match ty.as_str() {
+            "i64" => {
+                call_args.push(format!("i64 %a{i}"));
+                continue;
+            }
+            "double" => writeln!(out, "  %p{i} = bitcast i64 %a{i} to double")?,
+            "float" => {
+                writeln!(out, "  %b{i} = trunc i64 %a{i} to i32")?;
+                writeln!(out, "  %p{i} = bitcast i32 %b{i} to float")?;
+            }
+            "i1" | "i8" | "i16" | "i32" => writeln!(out, "  %p{i} = trunc i64 %a{i} to {ty}")?,
+            _ => writeln!(out, "  %p{i} = inttoptr i64 %a{i} to ptr")?,
+        }
+        call_args.push(format!("{ty} %p{i}"));
+    }
+    if matches!(kind, Adapted::Handler { captures: true }) {
+        call_args.push("ptr %closure".to_owned());
+    }
+    let call = format!("call {ret} @{name}({})", call_args.join(", "));
+    match ret {
+        "void" => writeln!(out, "  {call}\n  ret i64 0")?,
+        "i64" => writeln!(out, "  %r = {call}\n  ret i64 %r")?,
+        _ => {
+            writeln!(out, "  %r = {call}")?;
+            match ret {
+                "double" => writeln!(out, "  %w = bitcast double %r to i64")?,
+                "float" => {
+                    writeln!(out, "  %rb = bitcast float %r to i32")?;
+                    writeln!(out, "  %w = zext i32 %rb to i64")?;
+                }
+                "i1" | "i8" | "i16" | "i32" => writeln!(out, "  %w = zext {ret} %r to i64")?,
+                _ => writeln!(out, "  %w = ptrtoint ptr %r to i64")?,
+            }
+            writeln!(out, "  ret i64 %w")?;
+        }
+    }
+    writeln!(out, "}}\n")?;
     Ok(())
 }
 
@@ -8736,6 +10509,13 @@ fn emit_struct_eq(
                     cmp, lval, rval
                 )?;
             }
+            IrType::ResultType(_, _) => {
+                writeln!(
+                    out,
+                    "  {} = call i1 @iris_result_eq(ptr {}, ptr {})",
+                    cmp, lval, rval
+                )?;
+            }
             IrType::Enum { .. } => {
                 writeln!(
                     out,
@@ -8775,8 +10555,8 @@ fn emit_struct_eq(
 /// exist, and keeping them in one predicate is deliberate -- when only `Panic`
 /// was handled, `ProcessExit` produced blocks with two terminators that crashed
 /// clang without a diagnostic.
-fn ends_block_with_unreachable(instr: &IrInstr) -> bool {
-    matches!(instr, IrInstr::Panic { .. } | IrInstr::ProcessExit { .. })
+pub(super) fn ends_block_with_unreachable(instr: &IrInstr) -> bool {
+    instr.ends_program()
 }
 
 fn llvm_extern_ret_type(ty: &IrType) -> Result<String, CodegenError> {
@@ -8847,11 +10627,11 @@ fn is_scalar_type(ty: &IrType) -> bool {
 }
 
 /// Extract the primary result ValueId from an instruction (if any).
-fn instr_result_id(instr: &IrInstr) -> Option<ValueId> {
+pub(super) fn instr_result_id(instr: &IrInstr) -> Option<ValueId> {
     instr.result()
 }
 
-fn inferred_value_type(
+pub(super) fn inferred_value_type(
     func: &IrFunction,
     value_id: ValueId,
     value_ty: Option<&IrType>,
@@ -8946,7 +10726,7 @@ fn inferred_value_type(
 }
 
 /// Return the bit width of an LLVM integer type string (e.g. "i64" → 64).
-fn bit_width(ty: &str) -> u32 {
+pub(super) fn bit_width(ty: &str) -> u32 {
     match ty {
         "i1" => 1,
         "i8" => 8,
@@ -9132,6 +10912,14 @@ fn emit_state_builtin(
     let global = format!("@{STATE_GLOBAL_PREFIX}{var}");
     let r = result.0;
     if name == "state_get" {
+        if let Some((elem, len)) = scalar_array_parts(result_ty) {
+            if ARRAY_VIEWS.with(|v| v.borrow().contains(&result)) {
+                writeln!(out, "  %v{r} = getelementptr i8, ptr {global}, i64 0")?;
+            } else {
+                emit_array_result(out, r, &global, elem, len)?;
+            }
+            return Ok(());
+        }
         let ty = emitted_types
             .get(&result)
             .cloned()
@@ -9147,6 +10935,14 @@ fn emit_state_builtin(
         .value_type(value)
         .cloned()
         .unwrap_or(IrType::Scalar(DType::I64));
+    if let Some((elem, len)) = scalar_array_parts(&value_ty) {
+        // An element written in place is there already.
+        if !ARRAY_VIEWS.with(|v| v.borrow().contains(&value)) {
+            emit_array_copy(out, &global, &llvm_val(value, consts, func), elem, len)?;
+        }
+        writeln!(out, "  %v{r} = add i64 0, 0")?;
+        return Ok(());
+    }
     let llvm_ty = llvm_type_complete(&value_ty)?;
     let stored = coerce_to_type(value, &llvm_ty, consts, func, emitted_types, counter, out)?;
     match runtime_rc_kind_for_type(&value_ty) {
@@ -9195,12 +10991,15 @@ fn async_carrier(ty: &IrType) -> AsyncCarrier {
         return AsyncCarrier::Boxed(scalar);
     }
     // Values the GC pass refcounts are retained by the box (strings are
-    // copied), so the slot keeps them alive after the caller releases its
-    // reference. Records, tuples, enums and closures are not refcounted and
-    // never freed by the program, so the slot holds the plain pointer: boxing
-    // one would register it with the refcounter at count 1 and free it, still
-    // in use, when the slot is dropped.
-    if matches!(ty, IrType::Str) || runtime_box_helper_for_type(ty).is_some() {
+    // copied, native structs/trait objects are retained under RC kind 13), so
+    // the slot keeps them alive after the caller releases its reference.
+    // Tuples, enums and closures without runtime box helpers remain raw ptrs.
+    if matches!(
+        ty,
+        IrType::Str | IrType::Struct { .. } | IrType::TraitObject { .. }
+    ) || runtime_box_helper_for_type(ty).is_some()
+        || scalar_array_parts(ty).is_some()
+    {
         AsyncCarrier::Boxed(ty.clone())
     } else {
         AsyncCarrier::Raw
@@ -9407,9 +11206,23 @@ fn emit_async_builtin(
         // would; see `async_reload_types` for why the types always agree.
         "async_spill" => {
             let value = arg(2)?;
-            let ty = async_spill_type(func, value, emitted_types);
             *counter += 1;
             let n = *counter;
+            if let Some((elem, len)) = func.value_type(value).and_then(scalar_array_parts) {
+                // The array itself: its place on the stack is gone when the
+                // task goes on. A reload is that slot, so copying one back
+                // copies it onto itself.
+                writeln!(
+                    out,
+                    "  %spill{n} = call ptr @iris_async_spill_slot(ptr {}, i64 {}, i64 {})",
+                    val(arg(0)?),
+                    val(arg(1)?),
+                    scalar_array_bytes(elem, len)?
+                )?;
+                emit_array_copy(out, &format!("%spill{n}"), &val(value), elem, len)?;
+                return unit(out).map_err(Into::into);
+            }
+            let ty = async_spill_type(func, value, emitted_types);
             writeln!(out, "  %spill_end{n} = getelementptr {ty}, ptr null, i32 1")?;
             writeln!(out, "  %spill_size{n} = ptrtoint ptr %spill_end{n} to i64")?;
             writeln!(
@@ -9420,6 +11233,14 @@ fn emit_async_builtin(
             )?;
             writeln!(out, "  store {ty} {}, ptr %spill{n}", val(value))?;
             unit(out)?;
+        }
+        "async_reload" if scalar_array_parts(result_ty).is_some() => {
+            writeln!(
+                out,
+                "  %v{r} = call ptr @iris_async_reload_slot(ptr {}, i64 {})",
+                val(arg(0)?),
+                val(arg(1)?)
+            )?;
         }
         "async_reload" => {
             let ty = emitted_types.get(&result).cloned().unwrap_or_else(|| {
@@ -9467,8 +11288,20 @@ fn emit_async_builtin(
             unit(out)?;
         }
         "async_complete" => {
-            let (stored, owned) =
-                async_store_value(out, func, arg(1)?, consts, emitted_types, counter)?;
+            let value = arg(1)?;
+            let (stored, mut owned) =
+                async_store_value(out, func, value, consts, emitted_types, counter)?;
+            // Async lowering replaced a Return after GC annotation. Consume
+            // its transferred +1 once the result box owns its own reference
+            // (or, for a string, a copy). An already boxed result transfers
+            // directly to the task instead.
+            if let Some(kind) = func.value_type(value).and_then(runtime_rc_kind_for_type) {
+                if owned != 0 && kind != 0 {
+                    writeln!(out, "  call void @iris_release_kind(ptr {}, i32 {kind})", val(value))?;
+                } else if kind == 0 {
+                    owned = 1;
+                }
+            }
             writeln!(
                 out,
                 "  call void @iris_async_complete(ptr {}, ptr {stored}, i32 {owned})",
@@ -9543,7 +11376,7 @@ pub(crate) fn param_ref(name: &str) -> String {
     format!("%p.{name}")
 }
 
-fn llvm_val(v: ValueId, consts: &HashMap<ValueId, String>, func: &IrFunction) -> String {
+pub(super) fn llvm_val(v: ValueId, consts: &HashMap<ValueId, String>, func: &IrFunction) -> String {
     if let Some(c) = consts.get(&v) {
         // Emit the stored literal string unchanged.  Emit decimal literals
         // for both `float` and `double` cases — keeping the formatting
@@ -9565,7 +11398,7 @@ fn block_label(name: Option<&str>, id: BlockId) -> String {
     format!("{}{}", name.unwrap_or("bb"), id.0)
 }
 
-fn block_label_by_id(blocks: &[crate::ir::block::IrBlock], id: BlockId) -> String {
+pub(super) fn block_label_by_id(blocks: &[crate::ir::block::IrBlock], id: BlockId) -> String {
     blocks
         .iter()
         .find(|b| b.id == id)
@@ -9573,50 +11406,17 @@ fn block_label_by_id(blocks: &[crate::ir::block::IrBlock], id: BlockId) -> Strin
         .unwrap_or_else(|| format!("bb{}", id.0))
 }
 
+/// `v` as LLVM reads it. Infinity and NaN have no decimal form: `exp(1.0e21)`
+/// folds to infinity and came out as `inf.0`.
 fn fmt_float(v: f64) -> String {
+    if !v.is_finite() {
+        return format!("0x{:016X}", v.to_bits());
+    }
     let s = format!("{}", v);
     if s.contains('.') || s.contains('e') || s.contains('E') {
         s
     } else {
         format!("{}.0", s)
-    }
-}
-
-fn _f32_to_llvm_hex(f: f32) -> String {
-    if f == 0.0 {
-        if f.is_sign_negative() {
-            return "-0x0.0p+0".to_owned();
-        } else {
-            return "0x0.0p+0".to_owned();
-        }
-    }
-    if f.is_nan() {
-        return "0x7fc00000".to_owned();
-    }
-    if f.is_infinite() {
-        return if f.is_sign_negative() {
-            "-inf".to_owned()
-        } else {
-            "inf".to_owned()
-        };
-    }
-    let bits = f.to_bits();
-    let sign = (bits >> 31) & 1;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let mant = bits & 0x7fffff;
-    if exp == 0 {
-        // subnormal: fall back to decimal formatting
-        return format!("{}", f);
-    }
-    let exponent = exp - 127;
-    // mantissa_val includes the implicit leading 1 (24 bits)
-    let mantissa_val = mant | 0x800000;
-    // hex6 = 2 * (mantissa_val - 2^23)
-    let hex6 = 2u32.wrapping_mul(mantissa_val.wrapping_sub(0x800000));
-    if sign == 1 {
-        format!("-0x1.{:06x}p{:+}", hex6, exponent)
-    } else {
-        format!("0x1.{:06x}p{:+}", hex6, exponent)
     }
 }
 
@@ -9639,27 +11439,18 @@ fn llvm_escape_string(s: &str) -> String {
 /// Whether `func` stores any runtime-error position, and so needs the file
 /// table set on entry. A standard-library function stores none: a failure in
 /// it is reported at the line that called it.
-fn reports_locations(module: &IrModule, func: &IrFunction) -> bool {
+fn needs_loc_slot(
+    module: &IrModule,
+    func: &IrFunction,
+    scalar_arrays: &HashSet<ValueId>,
+    unboxed_map_gets: &HashSet<ValueId>,
+) -> bool {
     let Some(src) = module.source.as_deref() else {
         return false;
     };
     func.blocks().iter().any(|block| {
         block.instrs.iter().enumerate().any(|(i, instr)| {
-            (can_fail_or_call(instr) || is_checked_int_binop(instr))
-                && func
-                    .error_span(block.id.0, i)
-                    .is_some_and(|byte| src.locate(byte).is_some())
-        })
-    })
-}
-
-fn needs_loc_slot(module: &IrModule, func: &IrFunction) -> bool {
-    let Some(src) = module.source.as_deref() else {
-        return false;
-    };
-    func.blocks().iter().any(|block| {
-        block.instrs.iter().enumerate().any(|(i, instr)| {
-            can_fail_or_call(instr)
+            instr_can_fail_or_call(module, func, scalar_arrays, unboxed_map_gets, instr)
                 && func
                     .error_span(block.id.0, i)
                     .is_some_and(|byte| src.locate(byte).is_some())
@@ -9678,31 +11469,110 @@ fn is_checked_int_binop(instr: &IrInstr) -> bool {
     )
 }
 
+/// Whether `callee` is defined in `module` and carries its own source error
+/// spans (so callers do not need to write `@iris_loc_slot` before calling it).
+fn callee_has_own_spans(module: &IrModule, callee: &str) -> bool {
+    let Some(src) = module.source.as_deref() else {
+        return false;
+    };
+    let Some(callee_fn) = module.function_by_name(callee) else {
+        return false;
+    };
+    if callee_fn.blocks().iter().any(|b| {
+        (0..b.instrs.len()).any(|i| {
+            callee_fn
+                .error_span(b.id.0, i)
+                .is_some_and(|byte| src.locate(byte).is_some())
+        })
+    }) {
+        return true;
+    }
+    !callee_fn.blocks().iter().any(|b| {
+        b.instrs.iter().any(|instr| {
+            is_checked_int_binop(instr)
+                || matches!(
+                    instr,
+                    IrInstr::Load { .. }
+                        | IrInstr::Store { .. }
+                        | IrInstr::ListPop { .. }
+                        | IrInstr::ParFor { .. }
+                        | IrInstr::OptionUnwrap { .. }
+                        | IrInstr::ResultUnwrap { .. }
+                        | IrInstr::ResultUnwrapErr { .. }
+                        | IrInstr::StrIndex { .. }
+                        | IrInstr::Panic { .. }
+                        | IrInstr::CallClosure { .. }
+                        | IrInstr::CallExtern { .. }
+                        | IrInstr::BuiltinCall { .. }
+                        | IrInstr::Call { .. }
+                        | IrInstr::ArrayLoad { .. }
+                        | IrInstr::ArrayStore { .. }
+                        | IrInstr::ListGet { .. }
+                        | IrInstr::ListSet { .. }
+                )
+        })
+    })
+}
+
 /// `iris_loc`'s layout, which the runtime decodes: file index, line, column.
 pub(crate) fn pack_location(file: usize, line: u32, col: u32) -> i64 {
     ((file as i64) << 44) | ((line as i64 & 0xFF_FFFF) << 20) | (col as i64 & 0xF_FFFF)
 }
 
 /// Instructions whose location must be recorded in `iris_loc` before they run
-/// (calls and non-arithmetic traps; checked integer ops pass their location to
-/// `__iris_chk_*` and only store on the cold failure branch).
-fn can_fail_or_call(instr: &IrInstr) -> bool {
-    matches!(
-        instr,
-        IrInstr::ListGet { .. }
-            | IrInstr::ListSet { .. }
-            | IrInstr::ListPop { .. }
-            | IrInstr::ArrayLoad { .. }
-            | IrInstr::ArrayStore { .. }
-            | IrInstr::Load { .. }
-            | IrInstr::Store { .. }
-            | IrInstr::ParFor { .. }
-            | IrInstr::OptionUnwrap { .. }
-            | IrInstr::ResultUnwrap { .. }
-            | IrInstr::ResultUnwrapErr { .. }
-            | IrInstr::StrIndex { .. }
-            | IrInstr::Panic { .. }
-    ) || is_call_like(instr)
+/// (calls that don't track their own spans and non-inline traps; checked integer
+/// ops, fixed scalar arrays, and fast `i64`/`f64` list indexing pass their
+/// location to `__iris_*` helpers and only store on the cold failure branch).
+fn instr_can_fail_or_call(
+    module: &IrModule,
+    func: &IrFunction,
+    scalar_arrays: &HashSet<ValueId>,
+    unboxed_map_gets: &HashSet<ValueId>,
+    instr: &IrInstr,
+) -> bool {
+    match instr {
+        IrInstr::ArrayLoad { array, .. } | IrInstr::ArrayStore { array, .. } => {
+            !scalar_arrays.contains(array)
+        }
+        IrInstr::ListGet { elem_ty, .. } => {
+            !matches!(elem_ty, IrType::Scalar(DType::I64 | DType::F64))
+        }
+        IrInstr::ListSet { list, value, .. } => {
+            let inferred = match func.value_type(*list) {
+                Some(IrType::List(inner)) => Some((**inner).clone()),
+                _ => inferred_value_type(func, *value, func.value_type(*value)),
+            };
+            !matches!(
+                inferred.as_ref(),
+                Some(IrType::Scalar(DType::I64 | DType::F64))
+            )
+        }
+        IrInstr::Call { callee, .. } => !callee_has_own_spans(module, callee),
+        IrInstr::BinOp { op, ty, .. } => {
+            matches!(ty, IrType::Sparse(_) | IrType::Tensor { .. })
+                || (*op == BinOp::Pow && IntKind::of(ty).is_some())
+        }
+        IrInstr::OptionUnwrap { operand, .. } => !unboxed_map_gets.contains(operand),
+        IrInstr::ListPop { .. }
+        | IrInstr::AtomicAdd { .. }
+        | IrInstr::Load { .. }
+        | IrInstr::Store { .. }
+        | IrInstr::ParFor { .. }
+        | IrInstr::ResultUnwrap { .. }
+        | IrInstr::ResultUnwrapErr { .. }
+        | IrInstr::StrIndex { .. }
+        | IrInstr::StrRepeat { .. }
+        | IrInstr::Panic { .. } => true,
+        _ => is_call_like(instr),
+    }
+}
+
+/// The integer type `what` is done at.
+fn int_kind(ty: &IrType, what: &str) -> Result<IntKind, CodegenError> {
+    IntKind::of(ty).ok_or_else(|| CodegenError::Unsupported {
+        backend: "llvm".into(),
+        detail: format!("{what} on a value of type `{ty}`"),
+    })
 }
 
 /// Instructions that run other code, which may store its own position.
@@ -9747,743 +11617,4 @@ fn tensor_index_args(
         args.push(format!("i64 {v}"));
     }
     Ok(args.join(", "))
-}
-
-/// Checked integer arithmetic and list bounds, as small functions LLVM
-/// inlines at -O1 and above (`alwaysinline`): the trap is a branch to a
-/// `noreturn` runtime call, so the common path costs one compare. Emitted as
-/// functions rather than inline branches because a block parameter becomes a
-/// `phi` naming its predecessor block, and splitting a block in the middle of
-/// an instruction would break those names; LLVM's inliner rewrites them.
-fn emit_checked_helpers(out: &mut String) -> Result<(), CodegenError> {
-    writeln!(
-        out,
-        "define internal void @__iris_set_loc(i64 %loc) alwaysinline {{"
-    )?;
-    writeln!(out, "  %has = icmp sgt i64 %loc, 0")?;
-    writeln!(out, "  br i1 %has, label %set, label %done")?;
-    writeln!(out, "set:")?;
-    writeln!(out, "  %slot = call ptr @iris_loc_slot()")?;
-    writeln!(out, "  store i64 %loc, ptr %slot")?;
-    writeln!(out, "  br label %done")?;
-    writeln!(out, "done:")?;
-    writeln!(out, "  ret void")?;
-    writeln!(out, "}}\n")?;
-
-    for (ty, bits) in [("i64", 64), ("i32", 32)] {
-        for (name, intrinsic, op) in [("add", "sadd", 0), ("sub", "ssub", 1), ("mul", "smul", 2)] {
-            writeln!(
-                out,
-                "define internal {ty} @__iris_chk_{name}_{ty}({ty} %a, {ty} %b, i64 %loc) alwaysinline {{"
-            )?;
-            writeln!(
-                out,
-                "  %r = call {{ {ty}, i1 }} @llvm.{intrinsic}.with.overflow.{ty}({ty} %a, {ty} %b)"
-            )?;
-            writeln!(out, "  %o = extractvalue {{ {ty}, i1 }} %r, 1")?;
-            writeln!(out, "  br i1 %o, label %bad, label %ok")?;
-            writeln!(out, "bad:")?;
-            writeln!(out, "  call void @__iris_set_loc(i64 %loc)")?;
-            if bits == 64 {
-                writeln!(
-                    out,
-                    "  call void @iris_overflow_abort(i32 {op}, i64 %a, i64 %b)"
-                )?;
-            } else {
-                writeln!(out, "  %a64 = sext i32 %a to i64")?;
-                writeln!(out, "  %b64 = sext i32 %b to i64")?;
-                writeln!(
-                    out,
-                    "  call void @iris_overflow_abort(i32 {op}, i64 %a64, i64 %b64)"
-                )?;
-            }
-            writeln!(out, "  unreachable")?;
-            writeln!(out, "ok:")?;
-            writeln!(out, "  %v = extractvalue {{ {ty}, i1 }} %r, 0")?;
-            writeln!(out, "  ret {ty} %v")?;
-            writeln!(out, "}}\n")?;
-        }
-        let min = if bits == 64 {
-            "-9223372036854775808"
-        } else {
-            "-2147483648"
-        };
-        for (name, inst, op) in [("sdiv", "sdiv", 3), ("srem", "srem", 4)] {
-            writeln!(
-                out,
-                "define internal {ty} @__iris_chk_{name}_{ty}({ty} %a, {ty} %b, i64 %loc) alwaysinline {{"
-            )?;
-            writeln!(out, "  %z = icmp eq {ty} %b, 0")?;
-            writeln!(out, "  br i1 %z, label %zero, label %nonzero")?;
-            writeln!(out, "zero:")?;
-            writeln!(out, "  call void @__iris_set_loc(i64 %loc)")?;
-            writeln!(out, "  call void @iris_div_zero_abort()")?;
-            writeln!(out, "  unreachable")?;
-            writeln!(out, "nonzero:")?;
-            writeln!(out, "  %m = icmp eq {ty} %a, {min}")?;
-            writeln!(out, "  %n = icmp eq {ty} %b, -1")?;
-            writeln!(out, "  %both = and i1 %m, %n")?;
-            writeln!(out, "  br i1 %both, label %edge, label %ok")?;
-            writeln!(out, "edge:")?;
-            if op == 3 {
-                // MIN / -1 does not fit.
-                writeln!(out, "  call void @__iris_set_loc(i64 %loc)")?;
-                if bits == 64 {
-                    writeln!(
-                        out,
-                        "  call void @iris_overflow_abort(i32 3, i64 %a, i64 %b)"
-                    )?;
-                } else {
-                    writeln!(out, "  %a64 = sext i32 %a to i64")?;
-                    writeln!(
-                        out,
-                        "  call void @iris_overflow_abort(i32 3, i64 %a64, i64 -1)"
-                    )?;
-                }
-                writeln!(out, "  unreachable")?;
-            } else {
-                // MIN % -1 is 0; the instruction itself would trap.
-                writeln!(out, "  ret {ty} 0")?;
-            }
-            writeln!(out, "ok:")?;
-            writeln!(out, "  %v = {inst} {ty} %a, %b")?;
-            writeln!(out, "  ret {ty} %v")?;
-            writeln!(out, "}}\n")?;
-        }
-    }
-    // `a // b`, rounding toward negative infinity: zero and MIN // -1 stop the
-    // program as `/` does.
-    for ty in ["i64", "i32"] {
-        writeln!(
-            out,
-            "define internal {ty} @__iris_chk_floordiv_{ty}({ty} %a, {ty} %b, i64 %loc) alwaysinline {{"
-        )?;
-        writeln!(
-            out,
-            "  %q = call {ty} @__iris_chk_sdiv_{ty}({ty} %a, {ty} %b, i64 %loc)"
-        )?;
-        writeln!(out, "  %r = srem {ty} %a, %b")?;
-        writeln!(out, "  %rnz = icmp ne {ty} %r, 0")?;
-        writeln!(out, "  %x = xor {ty} %r, %b")?;
-        writeln!(out, "  %neg = icmp slt {ty} %x, 0")?;
-        writeln!(out, "  %adj = and i1 %rnz, %neg")?;
-        writeln!(out, "  %d = zext i1 %adj to {ty}")?;
-        writeln!(out, "  %v = sub {ty} %q, %d")?;
-        writeln!(out, "  ret {ty} %v")?;
-        writeln!(out, "}}\n")?;
-    }
-    writeln!(
-        out,
-        "define internal void @__iris_chk_index(i64 %i, i64 %n) alwaysinline {{"
-    )?;
-    writeln!(out, "  %ok = icmp ult i64 %i, %n")?;
-    writeln!(out, "  br i1 %ok, label %in, label %out")?;
-    writeln!(out, "out:")?;
-    writeln!(out, "  call void @iris_bounds_check_abort(i64 %i, i64 %n)")?;
-    writeln!(out, "  unreachable")?;
-    writeln!(out, "in:")?;
-    writeln!(out, "  ret void")?;
-    writeln!(out, "}}\n")?;
-    Ok(())
-}
-
-/// Before reading or writing element `index` of a list held in `list`: stop
-/// with an index error unless `0 <= index < len`.
-fn emit_list_index_check(
-    out: &mut String,
-    list: &str,
-    index: &str,
-    counter: &mut u32,
-) -> Result<(), CodegenError> {
-    let lenp = format!("%lchk_lenp_{}", counter);
-    let len = format!("%lchk_len_{}", counter);
-    *counter += 1;
-    writeln!(
-        out,
-        "  {lenp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {list}, i32 0, i32 1"
-    )?;
-    writeln!(out, "  {len} = load i64, ptr {lenp}")?;
-    writeln!(out, "  call void @__iris_chk_index(i64 {index}, i64 {len})")?;
-    Ok(())
-}
-
-fn emit_runtime_declares(out: &mut String) -> Result<(), CodegenError> {
-    let declares: &[&str] = &[
-        // Cooperative task executor (`async def` / `await`).
-        "declare ptr @iris_async_task_new(ptr)",
-        "declare void @iris_async_frame_set(ptr, i64, ptr, i32)",
-        "declare ptr @iris_async_frame_get(ptr, i64)",
-        "declare ptr @iris_async_spill_slot(ptr, i64, i64)",
-        "declare ptr @iris_async_reload_slot(ptr, i64)",
-        "declare i64 @iris_async_state(ptr)",
-        "declare void @iris_async_set_state(ptr, i64)",
-        "declare void @iris_async_schedule(ptr)",
-        "declare i32 @iris_async_is_done(ptr)",
-        "declare void @iris_async_wait(ptr, ptr)",
-        "declare void @iris_async_complete(ptr, ptr, i32)",
-        "declare ptr @iris_async_result(ptr)",
-        "declare ptr @iris_async_block_on(ptr)",
-        "declare ptr @iris_async_sleep(i64)",
-        "declare ptr @iris_async_recv(ptr)",
-        "declare ptr @iris_async_yield()",
-        "declare ptr @iris_async_readable(i64)",
-        "declare ptr @iris_async_writable(i64)",
-        "declare ptr @iris_async_any_new()",
-        "declare void @iris_async_any_add(ptr, ptr)",
-        "declare ptr @iris_async_any_list(ptr)",
-        "declare void @iris_async_cancel(ptr)",
-        "declare void @iris_async_release(ptr)",
-        "declare i32 @iris_async_is_cancelled(ptr)",
-        "declare ptr @iris_box_task(ptr)",
-        "declare ptr @iris_unbox_task(ptr)",
-        // Typed print helpers
-        "declare void @iris_print(ptr)",
-        "declare void @iris_print_i64(i64)",
-        "declare void @iris_print_i32(i32)",
-        "declare void @iris_print_f64(double)",
-        "declare void @iris_print_f32(float)",
-        "declare void @iris_print_bool(i32)",
-        "declare void @iris_print_str(ptr)",
-        "declare void @iris_panic(ptr)",
-        "declare ptr @iris_read_line()",
-        "declare i64 @iris_read_i64()",
-        "declare double @iris_read_f64()",
-        // String ops
-        "declare i64 @iris_str_len(ptr)",
-        "declare ptr @iris_str_concat(ptr, ptr)",
-        "declare i1 @iris_str_eq(ptr, ptr)",
-        "declare i1 @iris_list_eq(ptr, ptr)",
-        "declare i1 @iris_map_eq(ptr, ptr)",
-        "declare i1 @iris_option_eq(ptr, ptr)",
-        "declare i1 @iris_enum_eq(ptr, ptr)",
-        "declare i64 @iris_str_cmp(ptr, ptr)",
-        "declare i1 @iris_str_contains(ptr, ptr)",
-        "declare i1 @iris_str_starts_with(ptr, ptr)",
-        "declare i1 @iris_str_ends_with(ptr, ptr)",
-        "declare ptr @iris_str_to_upper(ptr)",
-        "declare ptr @iris_str_to_lower(ptr)",
-        "declare ptr @iris_str_trim(ptr)",
-        "declare ptr @iris_str_repeat(ptr, i64)",
-        "declare ptr @iris_value_to_str(ptr)",
-        "declare ptr @iris_parse_i64(ptr)",
-        "declare ptr @iris_parse_f64(ptr)",
-        "declare i64 @iris_str_index(ptr, i64)",
-        "declare ptr @iris_str_slice(ptr, i64, i64)",
-        "declare ptr @iris_str_find(ptr, ptr)",
-        "declare ptr @iris_str_replace(ptr, ptr, ptr)",
-        "declare ptr @iris_const_str()",
-        "declare ptr @iris_intern_lit(ptr, ptr, i64)",
-        // Option / Result
-        "declare ptr @iris_make_some(ptr)",
-        "declare ptr @iris_make_none()",
-        "declare i32 @iris_is_some(ptr)",
-        "declare ptr @iris_option_unwrap(ptr)",
-        "declare ptr @iris_make_ok(ptr)",
-        "declare ptr @iris_make_err(ptr)",
-        "declare i32 @iris_is_ok(ptr)",
-        "declare ptr @iris_result_unwrap(ptr)",
-        "declare ptr @iris_result_unwrap_err(ptr)",
-        // Collections
-        "declare ptr @iris_list_new()",
-        "declare void @iris_list_push(ptr, ptr)",
-        "declare void @iris_list_push_i64(ptr, i64)",
-        "declare void @iris_list_push_f64(ptr, double)",
-        "declare i64 @iris_list_len(ptr)",
-        "declare ptr @iris_list_get(ptr, i64)",
-        "declare i64 @iris_list_get_i64(ptr, i64)",
-        "declare double @iris_list_get_f64(ptr, i64)",
-        "declare void @iris_list_set(ptr, i64, ptr)",
-        "declare void @iris_list_set_i64(ptr, i64, i64)",
-        "declare void @iris_list_set_f64(ptr, i64, double)",
-        "declare ptr @iris_list_pop(ptr)",
-        "declare ptr @iris_map_new()",
-        "declare void @iris_map_set(ptr, ptr, ptr)",
-        "declare ptr @iris_map_get(ptr, ptr)",
-        "declare i1 @iris_map_contains(ptr, ptr)",
-        "declare void @iris_map_remove(ptr, ptr)",
-        "declare void @iris_map_set_str(ptr, ptr, ptr)",
-        "declare ptr @iris_map_get_str(ptr, ptr)",
-        "declare i1 @iris_map_contains_str(ptr, ptr)",
-        "declare void @iris_map_remove_str(ptr, ptr)",
-        "declare i64 @iris_map_len(ptr)",
-        // Extended collections (Phase 58)
-        "declare i1 @iris_list_contains(ptr, ptr)",
-        "declare void @iris_list_sort(ptr)",
-        "declare ptr @iris_map_keys(ptr)",
-        "declare ptr @iris_map_values(ptr)",
-        "declare ptr @iris_list_concat(ptr, ptr)",
-        "declare ptr @iris_list_slice(ptr, i64, i64)",
-        // File I/O (Phase 56)
-        "declare ptr @iris_file_read_all(ptr)",
-        "declare ptr @iris_file_write_all(ptr, ptr)",
-        "declare i32 @iris_file_exists(ptr)",
-        "declare ptr @iris_file_lines(ptr)",
-        // Streaming file I/O
-        "declare i64 @iris_file_open(ptr, ptr)",
-        "declare i32 @iris_file_close(i64)",
-        "declare ptr @iris_file_read(i64, i64)",
-        "declare i32 @iris_file_write(i64, ptr)",
-        // Database
-        "declare i64 @iris_db_open(ptr)",
-        "declare i64 @iris_db_exec(i64, ptr)",
-        "declare i64 @iris_db_exec_params(i64, ptr, ptr)",
-        "declare ptr @iris_db_query(i64, ptr)",
-        "declare ptr @iris_db_query_params(i64, ptr, ptr)",
-        "declare i64 @iris_db_close(i64)",
-        // Process / environment (Phase 59)
-        "declare void @exit(i32)",
-        "declare ptr @iris_alloc_bytes(i64)",
-        "declare void @iris_set_alloc_site(i64)",
-        "declare void @iris_free_bytes(ptr)",
-        "declare void @iris_register_native_drop(ptr, ptr)",
-        "declare void @iris_trait_object_drop(ptr)",
-        "declare void @iris_set_argv(i32, ptr)",
-        "declare void @iris_sandbox_set_policy(i32, i32, i32)",
-        "declare void @iris_sandbox_set_profile(i32, i32, i32, i32, i32, i32)",
-        "declare void @iris_sandbox_set_policy_spec(ptr, i32)",
-        "declare void @iris_sandbox_sync_env()",
-        "declare ptr @iris_process_args()",
-        "declare ptr @iris_env_var(ptr)",
-        // Arrays / Tensors
-        "declare ptr @iris_alloc_array()",
-        "declare void @iris_bounds_check(i64, i64)",
-        "declare void @iris_overflow_abort(i32, i64, i64) noreturn",
-        "declare void @iris_div_zero_abort() noreturn",
-        "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)",
-        "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)",
-        "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)",
-        "declare { i32, i1 } @llvm.sadd.with.overflow.i32(i32, i32)",
-        "declare { i32, i1 } @llvm.ssub.with.overflow.i32(i32, i32)",
-        "declare { i32, i1 } @llvm.smul.with.overflow.i32(i32, i32)",
-        "@iris_loc_files = external global ptr",
-        "declare ptr @iris_loc_slot()",
-        "declare void @iris_bounds_check_abort(i64, i64)",
-        "declare ptr @iris_array_load(ptr, i64)",
-        "declare void @iris_array_store(ptr, i64, ptr)",
-        "declare double @iris_tensor_get_at(ptr, i32, ...)",
-        "declare void @iris_tensor_set_at(ptr, double, i32, ...)",
-        // Tensor runtime (real ops)
-        "declare ptr @iris_tensor_matmul(ptr, ptr)",
-        "declare ptr @iris_tensor_add(ptr, ptr)",
-        "declare ptr @iris_tensor_sub(ptr, ptr)",
-        "declare ptr @iris_tensor_mul(ptr, ptr)",
-        "declare ptr @iris_tensor_div(ptr, ptr)",
-        "declare ptr @iris_tensor_neg(ptr)",
-        "declare ptr @iris_tensor_relu(ptr)",
-        "declare ptr @iris_tensor_sigmoid(ptr)",
-        "declare ptr @iris_tensor_tanh_act(ptr)",
-        "declare ptr @iris_tensor_exp(ptr)",
-        "declare ptr @iris_tensor_log(ptr)",
-        "declare ptr @iris_tensor_sqrt(ptr)",
-        "declare ptr @iris_tensor_abs(ptr)",
-        "declare ptr @iris_tensor_reshape(ptr, i32, ptr)",
-        "declare ptr @iris_tensor_transpose(ptr, i32, ptr)",
-        "declare ptr @iris_tensor_reduce_sum(ptr, i32, i32)",
-        "declare ptr @iris_tensor_reduce_max(ptr, i32, i32)",
-        "declare ptr @iris_tensor_reduce_mean(ptr, i32, i32)",
-        "declare ptr @iris_tensor_reduce_multi(ptr, ptr, i32, ptr, i32)",
-        "declare ptr @iris_tensor_einsum(ptr, ptr, ptr)",
-        "declare ptr @iris_tensor_einsum_single(ptr, ptr)",
-        "declare ptr @iris_tensor_from_lists(ptr, ptr)",
-        "declare ptr @iris_tensor_to_list(ptr)",
-        "declare ptr @iris_tensor_tape(ptr)",
-        "declare ptr @iris_tensor_sum_all(ptr)",
-        "declare i64 @iris_tensor_backward(ptr)",
-        "declare ptr @iris_tensor_grad(ptr)",
-        "declare double @iris_tensor_item(ptr)",
-        // GC reference counting
-        "declare void @iris_retain(ptr)",
-        "declare void @iris_release(ptr)",
-        "declare void @iris_drop_box(ptr)",
-        "declare void @iris_retain_kind(ptr, i32)",
-        // Effect handler runtime
-        "declare void @iris_push_handler_arm(ptr, ptr, i64, i32)",
-        "declare void @iris_push_handler_fn(ptr)",
-        "declare void @iris_push_handler_frame()",
-        "declare void @iris_pop_handler()",
-        "declare i32 @iris_handler_depth()",
-        "declare i32 @iris_can_handle(ptr)",
-        "declare i32 @iris_handler_has_resume(ptr)",
-        "declare ptr @iris_find_handler_fn(ptr)",
-        "declare void @iris_resume_cont(ptr, i64)",
-        "declare i64 @iris_effect_dispatch_or_call(ptr, ptr, ptr, i64, ptr)",
-        "declare void @iris_unhandled_effect_abort(ptr)",
-        "declare void @iris_release_kind(ptr, i32)",
-        // Channels / Concurrency
-        "declare ptr @iris_chan_new(i64)",
-        "declare void @iris_chan_send(ptr, ptr)",
-        "declare ptr @iris_chan_recv(ptr)",
-        "declare void @iris_spawn_fn(ptr, ptr)",
-        "declare i64 @iris_async_pause_pool()",
-        "declare void @iris_async_resume_pool(i64)",
-        "declare ptr @iris_task_group_new()",
-        "declare void @iris_task_group_spawn(ptr, ptr, ptr)",
-        "declare void @iris_task_group_join(ptr)",
-        "declare void @iris_task_group_cancel(ptr)",
-        "declare i32 @iris_task_group_is_cancelled(ptr)",
-        "declare i32 @iris_current_task_cancelled()",
-        // 4th parameter is the capture environment. The C runtime has always
-        // had it (`void* arg`, forwarded to the body as its second argument);
-        // codegen simply never passed it. See known-issues issue 12.
-        "declare void @iris_par_for(ptr, i64, i64, ptr)",
-        "declare ptr @iris_par_map(ptr, ptr, ptr)",
-        "declare void @iris_barrier()",
-        // Structs / Tuples / Closures
-        "declare ptr @iris_make_struct(i32, ...)",
-        "declare ptr @iris_get_field(ptr, i32)",
-        "declare ptr @iris_make_tuple(i32, ...)",
-        "declare ptr @iris_get_element(ptr, i32)",
-        "declare ptr @iris_make_closure(ptr, i32, ...)",
-        "declare ptr @iris_closure_fn(ptr)",
-        "declare ptr @iris_closure_get_capture(ptr, i32)",
-        // Variants
-        "declare ptr @iris_make_variant(i64, i32, ...)",
-        "declare i64 @iris_get_variant_tag(ptr)",
-        "declare ptr @iris_extract_variant_field(ptr, i64)",
-        // Atomics / Mutex
-        "declare ptr @iris_atomic_new(ptr)",
-        "declare ptr @iris_atomic_load(ptr)",
-        "declare void @iris_atomic_store(ptr, ptr)",
-        "declare ptr @iris_atomic_add(ptr, ptr)",
-        "declare i64 @iris_transaction_begin()",
-        "declare i64 @iris_transaction_commit()",
-        "declare i64 @iris_transaction_rollback()",
-        "declare i64 @iris_transaction_depth()",
-        "declare ptr @iris_mutex_new()",
-        "declare ptr @iris_mutex_lock(ptr)",
-        "declare void @iris_mutex_unlock(ptr)",
-        // Grad / Sparse
-        "declare ptr @iris_make_grad(double, double)",
-        "declare double @iris_grad_value(ptr)",
-        "declare double @iris_grad_tangent(ptr)",
-        "declare ptr @iris_grad_add(ptr, ptr)",
-        "declare ptr @iris_grad_sub(ptr, ptr)",
-        "declare ptr @iris_grad_mul(ptr, ptr)",
-        "declare ptr @iris_grad_div(ptr, ptr)",
-        "declare ptr @iris_grad_neg(ptr)",
-        "declare ptr @iris_sparse_add(ptr, ptr)",
-        "declare ptr @iris_sparse_sub(ptr, ptr)",
-        "declare ptr @iris_sparse_mul_scalar(ptr, double)",
-        "declare ptr @iris_tape_record(double, ptr, i64, ptr, ptr)",
-        "declare void @iris_backward(ptr)",
-        "declare double @iris_tape_grad(ptr)",
-        "declare ptr @iris_sparsify(ptr)",
-        "declare ptr @iris_densify(ptr)",
-        "declare i64 @iris_sparse_nnz(ptr)",
-        "declare ptr @iris_sparsify_i64_array(ptr, i64)",
-        "declare ptr @iris_sparsify_f64_array(ptr, i64)",
-        // Boxing helpers (scalar → IrisVal*)
-        "declare ptr @iris_box_i64(i64)",
-        "declare ptr @iris_box_i32(i32)",
-        "declare ptr @iris_box_f64(double)",
-        "declare ptr @iris_box_f32(float)",
-        // `int` in C, so an `i32`: an `i1` argument leaves the register's upper
-        // bits undefined -- Win64 extends it to 8 bits at most, even with
-        // `zeroext` -- and the C side reads 32, so a boxed `false` read back
-        // as true whenever the register last held an address.
-        "declare ptr @iris_box_bool(i32)",
-        "declare ptr @iris_box_str(ptr)",
-        "declare ptr @iris_box_struct(ptr)",
-        "declare ptr @iris_box_native_object(ptr)",
-        "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)",
-        "declare ptr @iris_box_scalar_array(ptr, i64)",
-        "declare ptr @iris_box_array_list(ptr)",
-        "declare ptr @iris_box_list(ptr)",
-        "declare ptr @iris_box_map(ptr)",
-        "declare ptr @iris_box_option(ptr)",
-        "declare ptr @iris_box_result(ptr)",
-        "declare ptr @iris_box_chan(ptr)",
-        "declare ptr @iris_box_task_group(ptr)",
-        "declare ptr @iris_box_atomic(ptr)",
-        "declare ptr @iris_box_mutex(ptr)",
-        "declare ptr @iris_box_grad(ptr)",
-        "declare ptr @iris_box_sparse(ptr)",
-        "declare ptr @iris_box_weak_ref(ptr)",
-        "declare ptr @iris_box_tensor(ptr)",
-        // Unboxing helpers (IrisVal* → scalar)
-        "declare i64 @iris_unbox_i64(ptr)",
-        "declare double @iris_unbox_f64(ptr)",
-        "declare i32 @iris_unbox_bool(ptr)",
-        "declare ptr @iris_unbox_str(ptr)",
-        "declare ptr @iris_unbox_list(ptr)",
-        "declare ptr @iris_unbox_map(ptr)",
-        "declare ptr @iris_unbox_option(ptr)",
-        "declare ptr @iris_unbox_result(ptr)",
-        "declare ptr @iris_unbox_chan(ptr)",
-        "declare ptr @iris_unbox_task_group(ptr)",
-        "declare ptr @iris_unbox_atomic(ptr)",
-        "declare ptr @iris_unbox_mutex(ptr)",
-        "declare ptr @iris_unbox_grad(ptr)",
-        "declare ptr @iris_unbox_sparse(ptr)",
-        "declare ptr @iris_unbox_weak_ref(ptr)",
-        "declare ptr @iris_unbox_tensor(ptr)",
-        "declare ptr @iris_unbox_native_object(ptr)",
-        "declare ptr @iris_unbox_pop_ptr(ptr, i32)",
-        // Typed to-string conversions
-        "declare ptr @iris_i64_to_str(i64)",
-        "declare ptr @iris_i32_to_str(i32)",
-        "declare ptr @iris_f64_to_str(double)",
-        "declare ptr @iris_f32_to_str(float)",
-        "declare ptr @iris_bool_to_str(i32)",
-        "declare ptr @iris_str_to_str(ptr)",
-        // Math helpers
-        "declare i64 @iris_pow_i64(i64, i64)",
-        "declare i64 @iris_min_i64(i64, i64)",
-        "declare i64 @iris_max_i64(i64, i64)",
-        "declare i64 @iris_abs_i64(i64)",
-        // Integer overflow-checked arithmetic
-        "declare i64 @iris_add_checked(i64, i64)",
-        "declare i64 @iris_sub_checked(i64, i64)",
-        "declare i64 @iris_mul_checked(i64, i64)",
-        "declare double @iris_sign_f64(double)",
-        "declare double @tan(double)",
-        // LLVM intrinsics
-        "declare double @llvm.sqrt.f64(double)",
-        "declare double @llvm.fabs.f64(double)",
-        "declare double @llvm.floor.f64(double)",
-        "declare double @llvm.ceil.f64(double)",
-        // Prefer C math library `round` functions rather than llvm intrinsics
-        "declare double @round(double)",
-        "declare float @roundf(float)",
-        "declare double @llvm.sin.f64(double)",
-        "declare double @llvm.cos.f64(double)",
-        "declare double @llvm.exp.f64(double)",
-        "declare double @llvm.log.f64(double)",
-        "declare double @llvm.log2.f64(double)",
-        "declare double @llvm.pow.f64(double, double)",
-        "declare double @llvm.minnum.f64(double, double)",
-        "declare double @llvm.maxnum.f64(double, double)",
-        "declare float @llvm.sqrt.f32(float)",
-        "declare float @llvm.fabs.f32(float)",
-        "declare float @llvm.floor.f32(float)",
-        "declare float @llvm.ceil.f32(float)",
-        "declare float @llvm.sin.f32(float)",
-        "declare float @llvm.cos.f32(float)",
-        "declare float @llvm.exp.f32(float)",
-        "declare float @llvm.log.f32(float)",
-        "declare float @llvm.log2.f32(float)",
-        "declare float @llvm.pow.f32(float, float)",
-        "declare float @llvm.minnum.f32(float, float)",
-        "declare float @llvm.maxnum.f32(float, float)",
-        "declare i8 @llvm.smin.i8(i8, i8)",
-        "declare i8 @llvm.smax.i8(i8, i8)",
-        "declare i8 @llvm.umin.i8(i8, i8)",
-        "declare i8 @llvm.umax.i8(i8, i8)",
-        "declare i8 @llvm.abs.i8(i8, i1)",
-        "declare i8 @llvm.fptosi.sat.i8.f32(float)",
-        "declare i8 @llvm.fptoui.sat.i8.f32(float)",
-        "declare i8 @llvm.fptosi.sat.i8.f64(double)",
-        "declare i8 @llvm.fptoui.sat.i8.f64(double)",
-        "declare i32 @llvm.smin.i32(i32, i32)",
-        "declare i32 @llvm.smax.i32(i32, i32)",
-        "declare i32 @llvm.umin.i32(i32, i32)",
-        "declare i32 @llvm.umax.i32(i32, i32)",
-        "declare i32 @llvm.abs.i32(i32, i1)",
-        "declare i32 @llvm.fptosi.sat.i32.f32(float)",
-        "declare i32 @llvm.fptoui.sat.i32.f32(float)",
-        "declare i32 @llvm.fptosi.sat.i32.f64(double)",
-        "declare i32 @llvm.fptoui.sat.i32.f64(double)",
-        "declare i64 @llvm.smin.i64(i64, i64)",
-        "declare i64 @llvm.smax.i64(i64, i64)",
-        "declare i64 @llvm.umin.i64(i64, i64)",
-        "declare i64 @llvm.umax.i64(i64, i64)",
-        "declare i64 @llvm.abs.i64(i64, i1)",
-        "declare i64 @llvm.fptosi.sat.i64.f32(float)",
-        "declare i64 @llvm.fptoui.sat.i64.f32(float)",
-        "declare i64 @llvm.fptosi.sat.i64.f64(double)",
-        "declare i64 @llvm.fptoui.sat.i64.f64(double)",
-        "declare float @tanf(float)",
-        "declare void @iris_par_for_chunked(ptr, i64, i64, ptr)",
-        // String split/join (Phase 95)
-        "declare ptr @iris_str_split(ptr, ptr)",
-        "declare ptr @iris_str_join(ptr, ptr)",
-        // Time/OS (Phase 97)
-        "declare i64 @iris_now_ms()",
-        "declare void @iris_sleep_ms(i64)",
-        // TCP networking
-        "declare i64 @iris_tcp_connect(ptr, i64)",
-        "declare i64 @iris_tcp_listen(i64)",
-        "declare i64 @iris_tcp_accept(i64)",
-        "declare ptr @iris_tcp_read(i64)",
-        "declare void @iris_tcp_write(i64, ptr)",
-        "declare void @iris_tcp_close(i64)",
-        // UDP networking
-        "declare i64 @iris_udp_open(i64)",
-        "declare void @iris_udp_send(i64, ptr, i64)",
-        "declare ptr @iris_udp_recv(i64)",
-        "declare void @iris_udp_close(i64)",
-        // Phase 104: New builtins
-        // HTTP
-        "declare ptr @iris_http_get(ptr)",
-        "declare ptr @iris_http_post(ptr, ptr, ptr)",
-        "declare ptr @iris_http_post_json(ptr, ptr)",
-        "declare ptr @iris_http_request(ptr, ptr, ptr)",
-        // JSON
-        "declare ptr @iris_json_parse(ptr)",
-        "declare ptr @iris_json_stringify(ptr)",
-        // Set
-        "declare ptr @iris_set_new()",
-        "declare ptr @iris_set_add(ptr, ptr)",
-        "declare i1 @iris_set_contains(ptr, ptr)",
-        "declare ptr @iris_set_remove(ptr, ptr)",
-        "declare i64 @iris_set_len(ptr)",
-        "declare ptr @iris_set_to_list(ptr)",
-        // Regex
-        "declare i1 @iris_regex_match(ptr, ptr)",
-        "declare ptr @iris_regex_find_all(ptr, ptr)",
-        "declare ptr @iris_regex_replace(ptr, ptr, ptr)",
-        "declare ptr @iris_regex_replace_all(ptr, ptr, ptr)",
-        // DateTime
-        "declare ptr @iris_datetime_now()",
-        "declare double @iris_datetime_timestamp()",
-        "declare ptr @iris_datetime_format(ptr)",
-        // OS / Path
-        "declare ptr @iris_cwd()",
-        "declare ptr @iris_listdir(ptr)",
-        "declare ptr @iris_path_join(ptr, ptr)",
-        "declare i1 @iris_path_exists(ptr)",
-        "declare i1 @iris_mkdir(ptr)",
-        "declare i1 @iris_remove_file(ptr)",
-        // Type introspection
-        "declare ptr @iris_type_of(ptr)",
-        // Random
-        "declare i64 @iris_seed(i64)",
-        "declare i64 @iris_random_seed()",
-        "declare double @iris_random()",
-        "declare i64 @iris_random_range(i64, i64)",
-        // Hash / Encoding
-        "declare i64 @iris_hash(ptr)",
-        "declare ptr @iris_base64_encode(ptr)",
-        "declare ptr @iris_base64_decode(ptr)",
-        // String extras
-        "declare ptr @iris_char_at(ptr, i64)",
-        "declare ptr @iris_str_reverse(ptr)",
-        // Phase 105: Extended builtins
-        // String extras
-        "declare ptr @iris_str_pad_left(ptr, i64, ptr)",
-        "declare ptr @iris_str_pad_right(ptr, i64, ptr)",
-        "declare ptr @iris_str_chars(ptr)",
-        "declare ptr @iris_str_bytes(ptr)",
-        "declare ptr @iris_file_read_bytes(ptr)",
-        "declare i64 @iris_str_count(ptr, ptr)",
-        // Math constants/predicates
-        "declare double @iris_math_pi()",
-        "declare double @iris_math_e()",
-        "declare double @iris_math_inf()",
-        "declare i1 @iris_is_nan(double)",
-        "declare i1 @iris_is_inf(double)",
-        // OS / System
-        "declare ptr @iris_env_get(ptr)",
-        "declare void @iris_env_set(ptr, ptr)",
-        "declare void @iris_exit_code(i64)",
-        "declare ptr @iris_exec_cmd(ptr)",
-        "declare i64 @iris_pid()",
-        // Crypto / UUID
-        "declare ptr @iris_uuid()",
-        "declare ptr @iris_sha256(ptr)",
-        "declare ptr @iris_hex_encode(ptr)",
-        "declare ptr @iris_hex_decode(ptr)",
-        // Deque
-        "declare ptr @iris_deque_new()",
-        "declare ptr @iris_deque_push_front(ptr, i64)",
-        "declare ptr @iris_deque_push_back(ptr, i64)",
-        "declare i64 @iris_deque_pop_front(ptr)",
-        "declare i64 @iris_deque_pop_back(ptr)",
-        "declare i64 @iris_deque_len(ptr)",
-        // FFI
-        "declare ptr @iris_ffi_open(ptr)",
-        "declare i64 @iris_ffi_call(ptr, ptr)",
-        "declare i1 @iris_ffi_close(ptr)",
-        // Expanded C FFI
-        "declare i64 @iris_ffi_call_i64(ptr, ptr, ptr, i32)",
-        "declare i64 @iris_ffi_out_new(i64)",
-        "declare i64 @iris_ffi_out_free(i64)",
-        "declare i64 @iris_ffi_out_len(i64)",
-        "declare double @iris_ffi_out_get_f64(i64, i64)",
-        "declare i64 @iris_ffi_out_get_i64(i64, i64)",
-        "declare i64 @iris_ffi_out_get_i32_i64(i64, i64)",
-        "declare double @iris_ffi_out_get_f32(i64, i64)",
-        "declare i64 @iris_ffi_out_get_u8(i64, i64)",
-        "declare ptr @iris_ffi_out_get_str(i64)",
-        "declare ptr @iris_ffi_out_get_str_range(i64, i64, i64)",
-        "declare i64 @iris_ffi_out_set_f64(i64, i64, double)",
-        "declare i64 @iris_ffi_out_set_i64(i64, i64, i64)",
-        "declare i64 @iris_ffi_out_set_i32(i64, i64, i64)",
-        "declare i64 @iris_ffi_out_set_f32(i64, i64, double)",
-        "declare i64 @iris_ffi_out_set_u8(i64, i64, i64)",
-        "declare i64 @iris_ffi_out_write_bytes(i64, i64, ptr)",
-        "declare double @iris_ffi_call_f64(ptr, ptr, ptr, i32)",
-        "declare ptr @iris_ffi_call_str(ptr, ptr, ptr, i32)",
-        "declare void @iris_ffi_call_void(ptr, ptr, ptr, i32)",
-        // Python FFI
-        "declare ptr @iris_python_eval(ptr)",
-        "declare i64 @iris_python_exec(ptr)",
-        "declare ptr @iris_python_call(ptr, ptr, ptr)",
-        "declare ptr @iris_python_version()",
-        // Rust FFI (cdylib)
-        "declare ptr @iris_rust_lib_open(ptr)",
-        "declare i64 @iris_rust_call_i64(ptr, ptr, ptr, i32)",
-        "declare double @iris_rust_call_f64(ptr, ptr, ptr, i32)",
-        "declare void @iris_rust_call_void(ptr, ptr, ptr, i32)",
-        // Functional list ops
-        "declare double @iris_list_sum(ptr)",
-        "declare i64 @iris_list_min(ptr)",
-        "declare i64 @iris_list_max(ptr)",
-        "declare i64 @iris_list_index_of(ptr, i64)",
-        "declare i64 @iris_list_count(ptr, i64)",
-        "declare ptr @iris_list_reverse(ptr)",
-        "declare ptr @iris_list_take(ptr, i64)",
-        "declare ptr @iris_list_drop(ptr, i64)",
-        // Deque front/back accessors
-        "declare i64 @iris_deque_front(ptr)",
-        "declare i64 @iris_deque_back(ptr)",
-        // Channel extras
-        "declare ptr @iris_chan_try_recv(ptr)",
-        "declare i64 @iris_chan_len(ptr)",
-        // First parameter is the channel count, matching
-        // `int64_t iris_select(int64_t n, ...)` in iris_runtime.c.
-        "declare i64 @iris_select(i64, ...)",
-        "declare i1 @iris_timeout(i64)",
-        // FFI variadic call
-        "declare i64 @iris_ffi_call_args(ptr, ptr, ptr, i32)",
-        // Concurrency extras
-        "declare i64 @iris_thread_count()",
-        // Terminal / Interactive Input
-        "declare i64 @iris_read_key()",
-        "declare ptr @iris_read_password(ptr)",
-        "declare void @iris_term_clear()",
-        "declare void @iris_term_cursor(i64, i64)",
-        "declare void @iris_term_show_cursor(i32)",
-        "declare void @iris_term_set_color(i64, i64)",
-        "declare void @iris_term_reset()",
-        "declare i64 @iris_term_rows()",
-        "declare i64 @iris_term_cols()",
-        // BitSet
-        "declare ptr @iris_bitset_new(i64)",
-        "declare ptr @iris_bitset_set(ptr, i64)",
-        "declare i1 @iris_bitset_get(ptr, i64)",
-        "declare i64 @iris_bitset_count(ptr)",
-        "declare ptr @iris_bitset_clear(ptr, i64)",
-        // New builtins (list ops, map_entries, recv_timeout, weak refs, gc)
-        "declare i64 @iris_list_remove(ptr, i64)",
-        "declare i64 @iris_list_insert(ptr, i64, ptr)",
-        "declare ptr @iris_map_entries(ptr)",
-        "declare ptr @iris_recv_timeout(ptr, i64)",
-        "declare void @iris_chan_send_b(ptr, ptr)",
-        "declare ptr @iris_weak_ref(ptr)",
-        "declare i32 @iris_weak_alive(ptr)",
-        "declare ptr @iris_weak_upgrade(ptr)",
-        "declare ptr @iris_gc_stats_map()",
-        "declare i32 @iris_gc_collect_call()",
-        // Reflection & Dynamic Evaluation
-        "declare i32 @iris_reflection_available()",
-        "declare i32 @iris_validate(ptr)",
-        "declare ptr @iris_eval(ptr)",
-        "declare ptr @iris_eval_i64(ptr)",
-    ];
-    for decl in declares {
-        writeln!(out, "{}", decl)?;
-    }
-    writeln!(out)?;
-    Ok(())
 }

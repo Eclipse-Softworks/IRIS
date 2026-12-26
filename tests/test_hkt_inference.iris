@@ -27,7 +27,7 @@ def main() -> i64 {
     val nums: list<i64> = list();
     list_push(nums, 1);
     list_push(nums, 2);
-    assert(count(nums) == 1);
+    assert(count(nums.clone()) == 1);
 
     // `ident` returns `F<T>`, so the constructor has to survive substitution
     // and rebuild a real `list<i64>` -- not a struct named `list__i64`.
@@ -38,7 +38,7 @@ def main() -> i64 {
 
     // F = option: a different constructor through the same function.
     val o: option<i64> = some(42);
-    assert(count(o) == 1);
+    assert(count(o.clone()) == 1);
     val r2 = ident(o);
     assert(is_some(r2));
     assert(unwrap(r2) == 42);

@@ -1,0 +1,80 @@
+// Verifies non-blocking single-threaded async HTTP/1.1 client functions
+// (`http_fetch_async`, `http_post_async`, `http_send_async`) including
+// out-of-order concurrent GET completion on one executor thread and
+// `Transfer-Encoding: chunked` decoding on both backends.
+
+bring std.net
+bring std.http
+
+record Listening { listener: TcpListener, port: i64 }
+
+def listen_local() -> Listening effect net, alloc, throw {
+    var port = 47701;
+    var r = tcp_listen_local_checked(port);
+    while is_ok(r) == false && port < 47799 {
+        port = port + 1;
+        r = tcp_listen_local_checked(port)
+    };
+    Listening { listener: unwrap(r), port: port }
+}
+
+async def serve_one(conn: TcpStream) -> i64 effect net, alloc, throw {
+    val req = unwrap(await tcp_read_async(conn.clone(), 65536));
+    val path = http_request_path(req);
+    if path == "/slow" {
+        await async_sleep(140);
+        val _ = unwrap(await tcp_write_async(conn.clone(), "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nSLOW_OK"));
+    } else if path == "/fast" {
+        val _ = unwrap(await tcp_write_async(conn.clone(), "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nFAST_OK"));
+    } else {
+        val body = http_body(req);
+        val resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nc\r\n" + body + "\r\n0\r\n\r\n";
+        val _ = unwrap(await tcp_write_async(conn.clone(), resp));
+    };
+    val _ = tcp_close_checked(conn);
+    0
+}
+
+async def fetch_tagged(url: str, order: chan<str>) -> HttpResponse effect net, alloc, throw {
+    val res = unwrap(await http_fetch_async(url));
+    send(order, res.body.clone());
+    res
+}
+
+async def run_all(ln: TcpListener, port: i64, order: chan<str>) -> i64 effect net, alloc, throw {
+    val base = "http://127.0.0.1:" + to_str(port);
+    val c_slow = fetch_tagged(base + "/slow", order);
+    val c_fast = fetch_tagged(base + "/fast", order);
+
+    val s1 = serve_one(unwrap(await tcp_accept_async(ln.clone(), 5000, 5000)));
+    val s2 = serve_one(unwrap(await tcp_accept_async(ln.clone(), 5000, 5000)));
+
+    val r_fast = await c_fast;
+    val r_slow = await c_slow;
+    val _ = await s1;
+    val _ = await s2;
+    assert(r_fast.status == 200 && r_fast.body == "FAST_OK");
+    assert(r_slow.status == 200 && r_slow.body == "SLOW_OK");
+
+    // Verify chunked POST response ("EDGE_PAYLOAD" = 12 bytes = 0xc)
+    val c_post = http_post_async(base + "/echo", "EDGE_PAYLOAD", "text/plain");
+    val s3 = await serve_one(unwrap(await tcp_accept_async(ln.clone(), 5000, 5000)));
+    val r_post = unwrap(await c_post);
+    assert(s3 == 0);
+    assert(r_post.status == 200);
+    assert(r_post.body == "EDGE_PAYLOAD");
+    val _ = tcp_close_listener(ln);
+    0
+}
+
+def main() -> i64 effect net, alloc, throw {
+    val bound = listen_local();
+    val order: chan<str> = channel();
+    val rc = await run_all(bound.listener, bound.port, order);
+    assert(rc == 0);
+    val first = recv(order);
+    val second = recv(order);
+    assert(first == "FAST_OK");
+    assert(second == "SLOW_OK");
+    0
+}

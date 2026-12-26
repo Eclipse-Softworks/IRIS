@@ -1,0 +1,7 @@
+// expect: E0128 at 5:5
+// message: cannot assign to an element of a temporary array
+def row() -> [i64; 2] { [3, 5] }
+def main() -> i64 {
+    row()[0] = 9
+    row()[0]
+}

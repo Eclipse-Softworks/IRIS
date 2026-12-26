@@ -1,0 +1,11 @@
+// expect: E0130 at 5:19
+// message: static assertion failed: 3 is odd
+
+def pairs[const N: usize](xs: [i64; N]) -> i64 {
+    static_assert(N % 2 == 0, to_str(N) + " is odd")
+    return N / 2
+}
+
+def main() -> i64 {
+    return pairs([1, 2]) + pairs([1, 2, 3])
+}

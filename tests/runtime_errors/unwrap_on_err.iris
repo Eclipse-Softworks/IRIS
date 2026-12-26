@@ -1,0 +1,9 @@
+// expect: E0406 at 7:20
+// message: unwrap called on err: no fuel
+// output: before
+def main() -> i64 {
+    val r: result<i64, str> = err("no fuel")
+    println("before")
+    println(to_str(r.unwrap()))
+    return 0
+}

@@ -21,7 +21,7 @@ impl<'a> Formatter<'a> {
             Token::LBracket => self.fmt_bracket_type(),
             Token::Dyn => {
                 let d = self.emit_tok();
-                let tr = self.expect_ident()?;
+                let tr = self.fmt_named_or_generic_type()?;
                 Ok(Doc::concat(vec![d, Doc::text(" "), tr]))
             }
             Token::Amp => {
@@ -186,7 +186,7 @@ impl<'a> Formatter<'a> {
                 DelimListStyle::NoTrailingComma,
                 Self::fmt_type,
             )?;
-            return Ok(Doc::concat(vec![base, args]));
+            return Ok(Doc::concat(vec![base, self.inline_if_short(args)]));
         }
         if matches!(self.tok(), Token::DoubleColon) {
             let dc = self.emit_tight_tok();

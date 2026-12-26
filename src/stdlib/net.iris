@@ -17,12 +17,28 @@ pub record TcpListener {
 extern def iris_tcp_set_timeout(handle: i64, read_timeout_ms: i64, write_timeout_ms: i64) -> i64 effect net
 extern def iris_tcp_write_all(handle: i64, data: str) -> i64 effect net
 extern def iris_tcp_read_max(handle: i64, max_bytes: i64) -> str effect net, alloc
+extern def iris_tcp_read_octets(handle: i64, max_bytes: i64) -> list<i64> effect net, alloc
+extern def iris_tcp_write_octets(handle: i64, data: list<i64>, count: i64) -> i64 effect net
 extern def iris_tcp_shutdown(handle: i64) -> i64 effect net
+extern def iris_tcp_timeout_ms(handle: i64, writing: i64) -> i64 effect net
 extern def iris_tcp_listen_loopback(port: i64) -> i64 effect net
+extern def iris_tcp_connect_start(host: str, port: i64) -> i64 effect net
+extern def iris_tcp_connect_finish(handle: i64) -> i64 effect net
+extern def iris_tcp_write_nonblocking(handle: i64, data: str, offset: i64) -> i64 effect net
+
+extern def iris_tls_listen(bind_ip: str, port: i64, cert_pem: str, key_pem: str, client_ca_pem: str) -> i64 effect net
+extern def iris_tls_listener_port(listener_handle: i64) -> i64 effect net
+extern def iris_tls_accept(listener_handle: i64) -> i64 effect net
+extern def iris_tls_connect(host: str, port: i64, ca_pem: str, client_cert_pem: str, client_key_pem: str) -> i64 effect net
+extern def iris_tls_read(stream_handle: i64, max_bytes: i64) -> str effect net, alloc
+extern def iris_tls_write(stream_handle: i64, data: str) -> i64 effect net
+extern def iris_tls_peer_cert_sha256(stream_handle: i64) -> str effect net, alloc
+extern def iris_tls_close_stream(stream_handle: i64) -> i64 effect net
+extern def iris_tls_close_listener(listener_handle: i64) -> i64 effect net
 
 /// Connect and configure bounded blocking I/O. Errors are explicit rather than
 /// encoded as a raw negative handle.
-pub def tcp_connect_checked(host: str, port: i64, read_timeout_ms: i64, write_timeout_ms: i64) -> result<TcpStream, str> effect net, alloc {
+pub def tcp_connect_checked(host: &str, port: i64, read_timeout_ms: i64, write_timeout_ms: i64) -> result<TcpStream, str> effect net, alloc {
     val handle = tcp_connect(host, port)
     if handle < 0 {
         return err("tcp connect failed")
@@ -48,7 +64,7 @@ pub def tcp_listen_local_checked(port: i64) -> result<TcpListener, str> effect n
     return ok(TcpListener { handle: handle })
 }
 
-pub def tcp_accept_checked(listener: TcpListener, read_timeout_ms: i64, write_timeout_ms: i64) -> result<TcpStream, str> effect net, alloc {
+pub def tcp_accept_checked(listener: &TcpListener, read_timeout_ms: i64, write_timeout_ms: i64) -> result<TcpStream, str> effect net, alloc {
     val handle = tcp_accept(listener.handle)
     if handle < 0 { return err("tcp accept failed") }
     if iris_tcp_set_timeout(handle, read_timeout_ms, write_timeout_ms) != 0 {
@@ -56,6 +72,21 @@ pub def tcp_accept_checked(listener: TcpListener, read_timeout_ms: i64, write_ti
         return err("accepted stream timeout configuration failed")
     }
     return ok(TcpStream { handle: handle })
+}
+
+// Wait until a socket can be read (or written) without blocking the thread,
+// for at most `ms` milliseconds; 0 waits as long as it takes.
+async def socket_ready(handle: i64, writing: bool, ms: i64) -> bool effect net, alloc, thread, time {
+    val ready = if writing { async_writable(handle) } else { async_readable(handle) }
+    if ms <= 0 {
+        await ready;
+        return true
+    }
+    val limit = async_sleep(ms)
+    val first = await async_any(ready, limit)
+    task_cancel(limit);
+    task_cancel(ready);
+    first == 0
 }
 
 /// Accept the next connection without blocking the thread: other tasks run
@@ -67,19 +98,22 @@ pub async def tcp_accept_async(listener: TcpListener, read_timeout_ms: i64, writ
 }
 
 /// Read up to `max_bytes` once some are available, without blocking the
-/// thread meanwhile. `ok("")` means the peer closed the connection.
-pub async def tcp_read_async(stream: TcpStream, max_bytes: i64) -> result<str, str> effect net, alloc {
-    await async_readable(stream.handle);
+/// thread meanwhile. `ok("")` means the peer closed the connection; nothing
+/// within the connection's read timeout is an error.
+pub async def tcp_read_async(stream: TcpStream, max_bytes: i64) -> result<str, str> effect net, alloc, thread, time {
+    if !(await socket_ready(stream.handle, false, iris_tcp_timeout_ms(stream.handle, 0))) {
+        return err("tcp read timed out")
+    }
     tcp_read_bounded(stream, max_bytes)
 }
 
-pub def tcp_write_all_checked(stream: TcpStream, data: str) -> result<i64, str> effect net, alloc {
+pub def tcp_write_all_checked(stream: &TcpStream, data: &str) -> result<i64, str> effect net, alloc {
     val written = iris_tcp_write_all(stream.handle, data)
     if written < 0 { return err("tcp write failed") }
     return ok(written)
 }
 
-pub def tcp_read_bounded(stream: TcpStream, max_bytes: i64) -> result<str, str> effect net, alloc {
+pub def tcp_read_bounded(stream: &TcpStream, max_bytes: i64) -> result<str, str> effect net, alloc {
     if max_bytes <= 0 || max_bytes > 16777216 {
         return err("tcp read bound must be between 1 and 16777216 bytes")
     }
@@ -87,7 +121,7 @@ pub def tcp_read_bounded(stream: TcpStream, max_bytes: i64) -> result<str, str> 
 }
 
 /// Attempt bounded read with an explicit millisecond timeout.
-pub def tcp_read_with_timeout(stream: TcpStream, timeout_ms: i64, max_bytes: i64) -> result<str, str> effect net, alloc {
+pub def tcp_read_with_timeout(stream: &TcpStream, timeout_ms: i64, max_bytes: i64) -> result<str, str> effect net, alloc {
     if iris_tcp_set_timeout(stream.handle, timeout_ms, timeout_ms) != 0 {
         return err("failed to configure timeout")
     }
@@ -99,20 +133,24 @@ pub def tcp_read_with_timeout(stream: TcpStream, timeout_ms: i64, max_bytes: i64
 }
 
 /// Read binary ByteBuffer directly from stream within timeout.
-pub def tcp_read_bytes(stream: TcpStream, timeout_ms: i64, max_bytes: i64) -> result<ByteBuffer, str> effect net, alloc, throw {
-    val res = tcp_read_with_timeout(stream, timeout_ms, max_bytes);
-    if is_ok(res) {
-        val s = unwrap(res);
-        ok(byte_buffer_from_str(s))
-    } else {
-        err(unwrap_err(res))
+pub def tcp_read_bytes(stream: &TcpStream, timeout_ms: i64, max_bytes: i64) -> result<ByteBuffer, str> effect net, alloc {
+    if max_bytes <= 0 || max_bytes > 16777216 {
+        return err("tcp read bound must be between 1 and 16777216 bytes")
     }
+    if iris_tcp_set_timeout(stream.handle, timeout_ms, timeout_ms) != 0 {
+        return err("failed to configure timeout")
+    }
+    val bytes = iris_tcp_read_octets(stream.handle, max_bytes)
+    val count = list_len(bytes)
+    if count == 0 { return err("timeout or connection closed") }
+    return ok(ByteBuffer { data: bytes, len: count })
 }
 
 /// Write a binary ByteBuffer directly to the stream.
-pub def tcp_write_bytes(stream: TcpStream, buf: ByteBuffer) -> result<i64, str> effect net, alloc {
-    val s = byte_buffer_to_ascii_lossy(buf);
-    tcp_write_all_checked(stream, s)
+pub def tcp_write_bytes(stream: &TcpStream, buf: &ByteBuffer) -> result<i64, str> effect net, alloc {
+    val written = iris_tcp_write_octets(stream.handle, buf.data, buf.len)
+    if written < 0 { return err("tcp write failed") }
+    return ok(written)
 }
 
 // ── WebSocket Protocol (RFC 6455) ──────────────────────────────────────────
@@ -126,7 +164,7 @@ pub record WebSocketFrame {
 }
 
 /// Unmask payload with 4-byte masking key: byte[i] ^ mask_key[i % 4]
-pub def ws_unmask_payload(payload: ByteBuffer, mask_key: list<i64>) -> ByteBuffer effect alloc {
+pub def ws_unmask_payload(payload: &ByteBuffer, mask_key: &list<i64>) -> ByteBuffer effect alloc {
     val out = byte_buffer_zeros(payload.len);
     for i in 0 .. payload.len {
         val b = byte_buffer_get(payload, i);
@@ -136,8 +174,8 @@ pub def ws_unmask_payload(payload: ByteBuffer, mask_key: list<i64>) -> ByteBuffe
     out
 }
 
-/// Encode RFC 6455 WebSocket frame (supports standard payloads <= 125 bytes, and 16-bit payloads <= 65535)
-pub def ws_encode_frame(fin: bool, opcode: i64, payload: ByteBuffer, is_masked: bool, mask_key: list<i64>) -> ByteBuffer effect alloc {
+/// Encode an RFC 6455 WebSocket frame.
+pub def ws_encode_frame(fin: bool, opcode: i64, payload: &ByteBuffer, is_masked: bool, mask_key: &list<i64>) -> ByteBuffer effect alloc {
     var buf = byte_buffer_new();
     var b0 = opcode % 16;
     if fin {
@@ -148,10 +186,15 @@ pub def ws_encode_frame(fin: bool, opcode: i64, payload: ByteBuffer, is_masked: 
     val mask_bit = if is_masked { 0x80 } else { 0x00 };
     if payload.len <= 125 {
         buf = byte_buffer_push(buf, bor(mask_bit, payload.len));
-    } else {
+    } else if payload.len <= 65535 {
         buf = byte_buffer_push(buf, bor(mask_bit, 126));
         buf = byte_buffer_push(buf, shr(payload.len, 8));
         buf = byte_buffer_push(buf, band(payload.len, 0xff));
+    } else {
+        buf = byte_buffer_push(buf, bor(mask_bit, 127));
+        for i in 0 .. 8 {
+            buf = byte_buffer_push(buf, band(shr(payload.len, 56 - i * 8), 0xff));
+        }
     }
 
     if is_masked {
@@ -167,7 +210,7 @@ pub def ws_encode_frame(fin: bool, opcode: i64, payload: ByteBuffer, is_masked: 
 }
 
 /// Decode RFC 6455 WebSocket frame from raw ByteBuffer
-pub def ws_decode_frame(buf: ByteBuffer) -> result<WebSocketFrame, str> effect alloc {
+pub def ws_decode_frame(buf: &ByteBuffer) -> result<WebSocketFrame, str> effect alloc {
     if buf.len < 2 {
         return err("frame too short (< 2 bytes)")
     }
@@ -186,6 +229,18 @@ pub def ws_decode_frame(buf: ByteBuffer) -> result<WebSocketFrame, str> effect a
         }
         raw_len = bor(shl(byte_buffer_get(buf, 2), 8), byte_buffer_get(buf, 3));
         offset = 4;
+    } else if raw_len == 127 {
+        if buf.len < 10 {
+            return err("frame truncated in 64-bit length")
+        }
+        if byte_buffer_get(buf, 2) >= 128 {
+            return err("frame length has its top bit set")
+        }
+        raw_len = 0;
+        for i in 2 .. 10 {
+            raw_len = bor(shl(raw_len, 8), byte_buffer_get(buf, i));
+        }
+        offset = 10;
     }
 
     val mask_key: list<i64> = list();
@@ -199,7 +254,8 @@ pub def ws_decode_frame(buf: ByteBuffer) -> result<WebSocketFrame, str> effect a
         offset = offset + 4;
     }
 
-    if buf.len < offset + raw_len {
+    // Not `offset + raw_len`, which a hostile length would overflow.
+    if buf.len - offset < raw_len {
         return err("frame payload truncated")
     }
 
@@ -219,25 +275,22 @@ pub def ws_decode_frame(buf: ByteBuffer) -> result<WebSocketFrame, str> effect a
     })
 }
 
-/// Parse Sec-WebSocket-Key from an HTTP Upgrade request header string.
-pub def ws_extract_key(header: str) -> option<str> effect alloc, throw {
-    val key_prefix = "Sec-WebSocket-Key: ";
-    val idx = find(header, key_prefix);
-    if is_some(idx) {
-        val start = unwrap(idx) + len(key_prefix);
-        val crlf_idx = find(slice(header, start, len(header)), "\r\n");
-        if is_some(crlf_idx) {
-            val end = start + unwrap(crlf_idx);
-            return some(slice(header, start, end))
-        } else {
-            return some(slice(header, start, len(header)))
+/// The Sec-WebSocket-Key of an HTTP Upgrade request. The case of a header's
+/// name does not matter.
+pub def ws_extract_key(header: &str) -> option<str> effect alloc, throw {
+    val lines = split(header, "\r\n");
+    for i in 0 .. list_len(lines) {
+        val line = list_get(lines, i);
+        val colon = find(line, ":");
+        if is_some(colon) && to_lower(slice(line, 0, unwrap(colon))) == "sec-websocket-key" {
+            return some(trim(slice(line, unwrap(colon) + 1, len(line))))
         }
     }
     none
 }
 
 /// Generate RFC 6455 101 Switching Protocols response for a WebSocket upgrade request.
-pub def ws_server_handshake(request: str) -> result<str, str> effect alloc, throw {
+pub def ws_server_handshake(request: &str) -> result<str, str> effect alloc, throw {
     val key_opt = ws_extract_key(request);
     match key_opt {
         some(key) => {
@@ -249,65 +302,54 @@ pub def ws_server_handshake(request: str) -> result<str, str> effect alloc, thro
     }
 }
 
+// A client masks every frame with a key nobody can foresee (RFC 6455, 5.3).
+def ws_mask_key(is_masked: bool) -> list<i64> effect alloc, random {
+    if is_masked { byte_buffer_from_hex(random_bytes_hex(4)).data } else { [0, 0, 0, 0] }
+}
+
 /// Send a WebSocket text message over a TcpStream.
-pub def ws_send_text(stream: TcpStream, text: str, is_masked: bool) -> result<i64, str> effect net, alloc {
+pub def ws_send_text(stream: &TcpStream, text: &str, is_masked: bool) -> result<i64, str> effect net, alloc, random {
     val payload = byte_buffer_from_str(text);
-    val mask_key: list<i64> = list();
-    list_push(mask_key, 0x11);
-    list_push(mask_key, 0x22);
-    list_push(mask_key, 0x33);
-    list_push(mask_key, 0x44);
+    val mask_key = ws_mask_key(is_masked);
     val frame = ws_encode_frame(true, 1, payload, is_masked, mask_key);
     tcp_write_bytes(stream, frame)
 }
 
 /// Send a WebSocket binary message over a TcpStream.
-pub def ws_send_binary(stream: TcpStream, payload: ByteBuffer, is_masked: bool) -> result<i64, str> effect net, alloc {
-    val mask_key: list<i64> = list();
-    list_push(mask_key, 0x55);
-    list_push(mask_key, 0x66);
-    list_push(mask_key, 0x77);
-    list_push(mask_key, 0x88);
+pub def ws_send_binary(stream: &TcpStream, payload: &ByteBuffer, is_masked: bool) -> result<i64, str> effect net, alloc, random {
+    val mask_key = ws_mask_key(is_masked);
     val frame = ws_encode_frame(true, 2, payload, is_masked, mask_key);
     tcp_write_bytes(stream, frame)
 }
 
 /// Send a WebSocket Ping frame over a TcpStream.
-pub def ws_send_ping(stream: TcpStream, payload: ByteBuffer, is_masked: bool) -> result<i64, str> effect net, alloc {
-    val mask_key: list<i64> = list();
-    list_push(mask_key, 0xaa);
-    list_push(mask_key, 0xbb);
-    list_push(mask_key, 0xcc);
-    list_push(mask_key, 0xdd);
+pub def ws_send_ping(stream: &TcpStream, payload: &ByteBuffer, is_masked: bool) -> result<i64, str> effect net, alloc, random {
+    val mask_key = ws_mask_key(is_masked);
     val frame = ws_encode_frame(true, 9, payload, is_masked, mask_key);
     tcp_write_bytes(stream, frame)
 }
 
 /// Send a WebSocket Pong frame over a TcpStream.
-pub def ws_send_pong(stream: TcpStream, payload: ByteBuffer, is_masked: bool) -> result<i64, str> effect net, alloc {
-    val mask_key: list<i64> = list();
-    list_push(mask_key, 0x00);
-    list_push(mask_key, 0x00);
-    list_push(mask_key, 0x00);
-    list_push(mask_key, 0x00);
+pub def ws_send_pong(stream: &TcpStream, payload: &ByteBuffer, is_masked: bool) -> result<i64, str> effect net, alloc, random {
+    val mask_key = ws_mask_key(is_masked);
     val frame = ws_encode_frame(true, 10, payload, is_masked, mask_key);
     tcp_write_bytes(stream, frame)
 }
 
 
 
-pub def tcp_shutdown_checked(stream: TcpStream) -> result<i64, str> effect net, alloc {
+pub def tcp_shutdown_checked(stream: &TcpStream) -> result<i64, str> effect net, alloc {
     val status = iris_tcp_shutdown(stream.handle)
     if status != 0 { return err("tcp shutdown failed") }
     return ok(status)
 }
 
-pub def tcp_close_checked(stream: TcpStream) -> i64 effect net, alloc {
+pub def tcp_close_checked(stream: &TcpStream) -> i64 effect net, alloc {
     tcp_close(stream.handle);
     return 0
 }
 
-pub def tcp_close_listener(listener: TcpListener) -> i64 effect net, alloc {
+pub def tcp_close_listener(listener: &TcpListener) -> i64 effect net, alloc {
     tcp_close(listener.handle);
     return 0
 }
@@ -316,12 +358,12 @@ pub def tcp_close_listener(listener: TcpListener) -> i64 effect net, alloc {
 
 /// Connect to a remote TCP host and port.
 /// Returns socket handle on success, or -1 on failure.
-pub def tcp_connect_to(host: str, port: i64) -> i64 effect net, alloc {
+pub def tcp_connect_to(host: &str, port: i64) -> i64 effect net, alloc {
     tcp_connect(host, port)
 }
 
 /// Write string data to a TCP connection handle.
-pub def tcp_write_conn(handle: i64, data: str) -> bool effect net, alloc {
+pub def tcp_write_conn(handle: i64, data: &str) -> bool effect net, alloc {
     tcp_write(handle, data);
     true
 }
@@ -373,10 +415,9 @@ pub def udp_bind(port: i64) -> i64 effect net, alloc {
 }
 
 /// Send data over a UDP socket to a target host and port.
-pub def udp_send_to(socket_handle: i64, host: str, port: i64, data: str) -> bool effect net, alloc {
+pub def udp_send_to(socket_handle: i64, host: &str, port: i64, data: &str) -> bool effect net, alloc {
     val addr_port = concat(concat(concat(concat(host, ":"), to_str(port)), ":"), data)
-    udp_send(socket_handle, addr_port);
-    true
+    udp_send(socket_handle, addr_port) == 0
 }
 
 /// Receive data from a UDP socket.
@@ -409,3 +450,119 @@ pub def udp_close_socket(socket_handle: i64) -> bool effect net, alloc {
     udp_close(socket_handle);
     true
 }
+
+// ── Non-blocking Async TCP Connect & Write ──────────────────────────────────
+
+/// Connect without blocking the thread during the TCP handshake, which may
+/// take as long as a write (`write_timeout_ms`; 0 sets no limit).
+pub async def tcp_connect_async(host: str, port: i64, read_timeout_ms: i64, write_timeout_ms: i64) -> result<TcpStream, str> effect net, alloc, thread, time {
+    val handle = iris_tcp_connect_start(host, port);
+    if handle < 0 {
+        return err("async tcp connect start failed")
+    }
+    if !(await socket_ready(handle, true, write_timeout_ms)) {
+        tcp_close(handle);
+        return err("async tcp connect timed out")
+    }
+    if iris_tcp_connect_finish(handle) != 0 {
+        tcp_close(handle);
+        return err("async tcp connect failed")
+    }
+    if iris_tcp_set_timeout(handle, read_timeout_ms, write_timeout_ms) != 0 {
+        tcp_close(handle);
+        return err("async tcp timeout configuration failed")
+    }
+    ok(TcpStream { handle: handle })
+}
+
+/// Write `data` completely without blocking the thread when the socket's
+/// buffer is full. A peer that takes nothing within the connection's write
+/// timeout is an error.
+pub async def tcp_write_async(stream: TcpStream, data: str) -> result<i64, str> effect net, alloc, thread, time {
+    val total = len(data);
+    var offset = 0;
+    while offset < total {
+        val wrote = iris_tcp_write_nonblocking(stream.handle, data, offset);
+        if wrote < 0 {
+            return err("async tcp write failed")
+        }
+        if wrote == 0 {
+            if !(await socket_ready(stream.handle, true, iris_tcp_timeout_ms(stream.handle, 1))) {
+                return err("async tcp write timed out")
+            }
+        } else {
+            offset = offset + wrote;
+        }
+    }
+    ok(total)
+}
+
+// ── Native TLS / mTLS Sockets (rustls) ───────────────────────────────────────
+
+pub record TlsListener {
+    handle: i64,
+}
+
+pub record TlsStream {
+    handle: i64,
+}
+
+/// Bind a TLS/mTLS server socket. Pass empty `client_ca_pem` for server-only TLS,
+/// or a PEM client CA bundle to require and verify client certificates (mTLS).
+pub def tls_listen(bind_ip: &str, port: i64, cert_pem: &str, key_pem: &str, client_ca_pem: &str) -> result<TlsListener, str> effect net, alloc {
+    val h = iris_tls_listen(bind_ip, port, cert_pem, key_pem, client_ca_pem);
+    if h < 0 {
+        return err("tls listen failed")
+    }
+    ok(TlsListener { handle: h })
+}
+
+pub def tls_listener_port(listener: &TlsListener) -> i64 effect net {
+    iris_tls_listener_port(listener.handle)
+}
+
+pub def tls_accept(listener: &TlsListener) -> result<TlsStream, str> effect net, alloc {
+    val h = iris_tls_accept(listener.handle);
+    if h < 0 {
+        return err("tls accept/handshake failed")
+    }
+    ok(TlsStream { handle: h })
+}
+
+/// Connect to a TLS/mTLS server verifying its chain against `ca_pem`.
+/// Pass non-empty `client_cert_pem` + `client_key_pem` for client certificate auth.
+pub def tls_connect(host: &str, port: i64, ca_pem: &str, client_cert_pem: &str, client_key_pem: &str) -> result<TlsStream, str> effect net, alloc {
+    val h = iris_tls_connect(host, port, ca_pem, client_cert_pem, client_key_pem);
+    if h < 0 {
+        return err("tls connect/handshake failed")
+    }
+    ok(TlsStream { handle: h })
+}
+
+pub def tls_read(stream: &TlsStream, max_bytes: i64) -> result<str, str> effect net, alloc {
+    if max_bytes <= 0 || max_bytes > 16777216 {
+        return err("tls read bound must be between 1 and 16777216 bytes")
+    }
+    ok(iris_tls_read(stream.handle, max_bytes))
+}
+
+pub def tls_write(stream: &TlsStream, data: &str) -> result<i64, str> effect net, alloc {
+    val n = iris_tls_write(stream.handle, data);
+    if n < 0 {
+        return err("tls write failed")
+    }
+    ok(n)
+}
+
+pub def tls_peer_cert_sha256(stream: &TlsStream) -> str effect net, alloc {
+    iris_tls_peer_cert_sha256(stream.handle)
+}
+
+pub def tls_close_stream(stream: &TlsStream) -> i64 effect net {
+    iris_tls_close_stream(stream.handle)
+}
+
+pub def tls_close_listener(listener: &TlsListener) -> i64 effect net {
+    iris_tls_close_listener(listener.handle)
+}
+

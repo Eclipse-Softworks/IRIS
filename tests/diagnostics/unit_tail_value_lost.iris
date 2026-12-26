@@ -1,0 +1,9 @@
+// expect: E0202 at 4:11
+// message: `f` returns nothing, so the `i64` that `compute` gives back is lost
+def compute(x: i64) -> i64 { x * 2 }
+def f() { compute(2) }
+
+def main() -> i64 {
+    f()
+    0
+}

@@ -3,7 +3,7 @@
 // Adversarial: nested collections and the boundary cases (empty, single, last
 // index) that a one-feature-per-file corpus tends to skip.
 
-def sum_list(xs: list<i64>) -> i64 effect alloc {
+def sum_list(xs: &list<i64>) -> i64 effect alloc {
     var t = 0
     val n = list_len(xs)
     for i in 0 .. n { t = t + list_get(xs, i) }

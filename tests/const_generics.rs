@@ -9,11 +9,11 @@ record Array[T, const N: usize] {
     data: [T; N]
 }
 
-def sum3(a: Array<i64, 3>) -> i64 {
+def sum3(a: &Array<i64, 3>) -> i64 {
     a.data[0] + a.data[1] + a.data[2]
 }
 
-def sum5(a: Array<i64, 5>) -> i64 {
+def sum5(a: &Array<i64, 5>) -> i64 {
     a.data[0] + a.data[1] + a.data[2] + a.data[3] + a.data[4]
 }
 

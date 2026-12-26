@@ -1,0 +1,6 @@
+// expect: E0404 at 4:13
+// message: invalid tensor shape for input data
+def main() -> i64 {
+    val t = dtensor(list(1.0), list(-1))
+    return len(dtensor_to_list(t))
+}

@@ -1,0 +1,17 @@
+// expect: E0110 at 15:23
+// message: `map_keys` cannot give back `Handle` keys
+
+record Handle { id: i64 }
+
+impl Drop for Handle {
+    def drop(self: Handle) -> i64 {
+        return 0
+    }
+}
+
+def main() -> i64 {
+    val m: map<Handle, str> = map()
+    map_set(m, Handle { id: 1 }, "one")
+    val ks = map_keys(m)
+    return 0
+}

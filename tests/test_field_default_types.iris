@@ -1,0 +1,46 @@
+// Record field defaults are type-checked like any expression (known issue
+// #183): an empty `list()` passed to a function takes its element type from
+// the parameter, and a `list<dyn Trait>` default may mix records.
+
+trait Named {
+    def name(self) -> str
+}
+record Cat {}
+record Dog {}
+impl Named for Cat {
+    def name(self) -> str { "cat" }
+}
+impl Named for Dog {
+    def name(self) -> str { "dog" }
+}
+
+record Item {
+    label: str = "",
+}
+
+def count(xs: list<Item>) -> i64 { list_len(xs) }
+
+def starter(xs: list<Item>) -> list<Item> {
+    var out = xs
+    list_push(out, Item { label: "first" })
+    out
+}
+
+record Shelf {
+    size: i64 = count(list()),
+    items: list<Item> = starter(list()),
+    pets: list<dyn Named> = list(Cat {}, Dog {}),
+    weight: f64 = 1.5,
+}
+
+def main() -> i64 {
+    val s = Shelf {}
+    assert(s.size == 0 && list_len(s.items) == 1 && s.items[0].label == "first")
+    var names = ""
+    for p in s.pets {
+        names = names + p.name()
+    }
+    assert(names == "catdog")
+    println("field default types ok")
+    return 0
+}

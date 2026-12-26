@@ -1,19 +1,36 @@
 // src/stdlib/table.iris -- IRIS in-memory relational table.
 //
 // A Table has a list of column names and a list of rows.
-// Each row is stored as a tab-joined string (cell values must not contain tabs).
+// Each row is stored as a tab-joined string, with the tabs and backslashes
+// inside its cells written as \t and \\.
+
+bring std.csv
 
 // Encode a row (list<str>) to a single string for internal storage.
-pub def table_encode_row(row: list<str>) -> str effect alloc {
-    join(row, "\t")
+pub def table_encode_row(row: &list<str>) -> str effect alloc {
+    val cells: list<str> = list()
+    for i in 0 .. list_len(row) {
+        push(cells, list_get(row, i).replace("\\", "\\\\").replace("\t", "\\t"))
+    }
+    join(cells, "\t")
 }
 
 // Decode a stored row string back to list<str>.
-pub def table_decode_row(encoded: str) -> list<str> effect alloc {
-    split(encoded, "\t")
+pub def table_decode_row(encoded: &str) -> list<str> effect alloc {
+    if !contains(encoded, "\\") { return split(encoded, "\t") }
+    val cells: list<str> = list()
+    val stored = split(encoded, "\t")
+    for i in 0 .. list_len(stored) {
+        // Between the doubled backslashes, \t can only be a tab.
+        val pieces: list<str> = list()
+        val between = split(list_get(stored, i), "\\\\")
+        for j in 0 .. list_len(between) { push(pieces, list_get(between, j).replace("\\t", "\t")) }
+        push(cells, join(pieces, "\\"))
+    }
+    cells
 }
 
-record Table { columns: list<str>, rows: list<str> }
+pub record Table { columns: list<str>, rows: list<str> }
 
 // Create a new empty table with the given column names.
 pub def table_new(columns: list<str>) -> Table effect alloc {
@@ -21,7 +38,7 @@ pub def table_new(columns: list<str>) -> Table effect alloc {
 }
 
 // Insert a row (list<str> of values, one per column). Returns updated table.
-pub def table_insert(t: Table, row: list<str>) -> Table effect alloc {
+pub def table_insert(t: Table, row: &list<str>) -> Table effect alloc {
     val encoded = table_encode_row(row)
     val n = list_len(t.rows)
     var new_rows: list<str> = list()
@@ -35,12 +52,12 @@ pub def table_insert(t: Table, row: list<str>) -> Table effect alloc {
 }
 
 // Return the number of rows in the table.
-pub def table_len(t: Table) -> i64 effect alloc {
+pub def table_len(t: &Table) -> i64 effect alloc {
     list_len(t.rows)
 }
 
 // Return the index of a column by name, or -1 if not found.
-pub def table_col_idx(t: Table, col: str) -> i64 effect alloc {
+pub def table_col_idx(t: &Table, col: &str) -> i64 effect alloc {
     val n = list_len(t.columns)
     var idx = -1
     var i = 0
@@ -53,7 +70,7 @@ pub def table_col_idx(t: Table, col: str) -> i64 effect alloc {
 }
 
 // Extract all values for a named column as list<str>.
-pub def table_select(t: Table, col: str) -> list<str> effect alloc {
+pub def table_select(t: &Table, col: &str) -> list<str> effect alloc {
     val col_i = table_col_idx(t, col)
     val n = list_len(t.rows)
     var result: list<str> = list()
@@ -67,7 +84,7 @@ pub def table_select(t: Table, col: str) -> list<str> effect alloc {
 }
 
 // Filter rows where the named column equals the given value.
-pub def table_where(t: Table, col: str, value: str) -> Table effect alloc {
+pub def table_where(t: Table, col: &str, value: &str) -> Table effect alloc {
     val col_i = table_col_idx(t, col)
     val n = list_len(t.rows)
     var new_rows: list<str> = list()
@@ -86,15 +103,15 @@ pub def table_where(t: Table, col: str, value: str) -> Table effect alloc {
 }
 
 // Emit the table as CSV text (header row + data rows).
-pub def table_to_csv(t: Table) -> str effect alloc {
-    val header = join(t.columns, ",")
+pub def table_to_csv(t: &Table) -> str effect alloc {
+    val header = csv.csv_emit_row(t.columns)
     val n = list_len(t.rows)
     var lines: list<str> = list()
     push(lines, header);
     var i = 0
     while i < n {
         val row = table_decode_row(list_get(t.rows, i))
-        push(lines, join(row, ","));
+        push(lines, csv.csv_emit_row(row));
         i = i + 1
     }
     join(lines, "\n")

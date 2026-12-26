@@ -1,6 +1,8 @@
 //! Source-level warnings used by the compiler and language server.
 
-use crate::parser::ast::{AstBlock, AstExpr, AstFunction, AstModule, AstStmt, AstWhenArm};
+use crate::parser::ast::{
+    AstBlock, AstExpr, AstFunction, AstModule, AstStmt, AstWhenArm, AstWhenPattern,
+};
 use crate::parser::lexer::Span;
 
 /// A compiler warning (non-fatal diagnostic).
@@ -224,6 +226,29 @@ fn collect_bindings_in_stmt(stmt: &AstStmt, out: &mut Vec<(String, Option<Span>,
     collect_bindings_in_block(&block, out);
 }
 
+/// The names of `for (a, b) in xs`, which the parser writes as the pattern
+/// `(a @ _, b @ _)`.
+fn collect_loop_names(
+    pattern: &AstWhenPattern,
+    out: &mut Vec<(String, Option<Span>, &'static str)>,
+) {
+    let AstWhenPattern::Tuple(parts) = pattern else {
+        return;
+    };
+    for part in parts {
+        if let AstWhenPattern::Binding {
+            name,
+            pattern,
+            span,
+        } = part
+        {
+            if matches!(**pattern, AstWhenPattern::Wildcard) {
+                out.push((name.clone(), Some(*span), "variable"));
+            }
+        }
+    }
+}
+
 fn collect_bindings_in_expr(expr: &AstExpr, out: &mut Vec<(String, Option<Span>, &'static str)>) {
     match expr {
         AstExpr::If {
@@ -246,6 +271,7 @@ fn collect_bindings_in_expr(expr: &AstExpr, out: &mut Vec<(String, Option<Span>,
         } => {
             collect_bindings_in_expr(scrutinee, out);
             for arm in arms {
+                collect_loop_names(&arm.pattern, out);
                 if let Some(guard) = &arm.guard {
                     collect_bindings_in_expr(guard, out);
                 }
@@ -748,7 +774,7 @@ fn collect_unsafe_in_block(block: &AstBlock, func_name: &str, warnings: &mut Vec
     });
 }
 
-fn walk_block_exprs(block: &AstBlock, visit: &mut impl FnMut(&AstExpr)) {
+pub(crate) fn walk_block_exprs(block: &AstBlock, visit: &mut impl FnMut(&AstExpr)) {
     for stmt in &block.stmts {
         walk_stmt_exprs(stmt, visit);
     }
@@ -757,7 +783,7 @@ fn walk_block_exprs(block: &AstBlock, visit: &mut impl FnMut(&AstExpr)) {
     }
 }
 
-fn walk_stmt_exprs(stmt: &AstStmt, visit: &mut impl FnMut(&AstExpr)) {
+pub(crate) fn walk_stmt_exprs(stmt: &AstStmt, visit: &mut impl FnMut(&AstExpr)) {
     match stmt {
         AstStmt::Let { init, .. } | AstStmt::LetTuple { init, .. } => walk_expr_tree(init, visit),
         AstStmt::Expr(expr) | AstStmt::Defer { expr, .. } | AstStmt::Yield { expr, .. } => {
@@ -828,7 +854,7 @@ fn walk_stmt_exprs(stmt: &AstStmt, visit: &mut impl FnMut(&AstExpr)) {
     }
 }
 
-fn walk_expr_tree(expr: &AstExpr, visit: &mut impl FnMut(&AstExpr)) {
+pub(crate) fn walk_expr_tree(expr: &AstExpr, visit: &mut impl FnMut(&AstExpr)) {
     visit(expr);
     match expr {
         AstExpr::BinOp { lhs, rhs, .. } => {
@@ -1050,7 +1076,6 @@ fn body_assigns_var(block: &AstBlock, name: &str) -> bool {
 fn stmt_assigns_var(stmt: &AstStmt, name: &str) -> bool {
     match stmt {
         AstStmt::Assign { target, .. } => expr_uses_name(target, name),
-        AstStmt::Let { name: n, .. } => n.name == name,
         AstStmt::While { body, .. }
         | AstStmt::Loop { body, .. }
         | AstStmt::ForRange { body, .. }

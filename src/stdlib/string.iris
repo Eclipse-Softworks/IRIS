@@ -1,34 +1,46 @@
 // src/stdlib/string.iris -- IRIS standard string library
 
-// Text whitespace is ASCII space, tab, LF, VT, FF, or CR.
-def string_is_space(b: i64) -> bool {
-    b == 32 || (b >= 9 && b <= 13)
+// The number of bytes of the white space character at `i`, or 0 if there is
+// another character. White space is what Unicode calls so: space, tab, line
+// breaks, the no-break space, and the spaces of other widths and scripts.
+def space_at(bytes: &list<i64>, i: i64) -> i64 {
+    val b = list_get(bytes, i)
+    if b < 128 { return if b == 32 || (b >= 9 && b <= 13) { 1 } else { 0 } }
+    val rest = list_len(bytes) - i
+    if b == 0xC2 && rest > 1 {
+        val c = list_get(bytes, i + 1)
+        return if c == 0x85 || c == 0xA0 { 2 } else { 0 }
+    }
+    if rest < 3 { return 0 }
+    val c = list_get(bytes, i + 1)
+    val d = list_get(bytes, i + 2)
+    val found = if b == 0xE1 {
+        c == 0x9A && d == 0x80
+    } else if b == 0xE2 && c == 0x80 {
+        d <= 0x8A || d == 0xA8 || d == 0xA9 || d == 0xAF
+    } else if b == 0xE2 {
+        c == 0x81 && d == 0x9F
+    } else {
+        b == 0xE3 && c == 0x80 && d == 0x80
+    }
+    if found { 3 } else { 0 }
 }
 
-// Trim only leading ASCII whitespace, preserving UTF-8 content.
-pub def trim_start(s: str) -> str effect alloc {
-    var i = 0
-    val n = len(s)
-    while i < n {
-        if !string_is_space(str_index(s, i)) { return slice(s, i, n) }
-        i = i + 1
-    }
-    ""
+// Trim only leading white space.
+pub def trim_start(s: &str) -> str effect alloc {
+    val t = trim(concat(s, "."))
+    slice(t, 0, len(t) - 1)
 }
 
-// Trim only trailing ASCII whitespace.
-pub def trim_end(s: str) -> str effect alloc {
-    var end = len(s)
-    while end > 0 {
-        if !string_is_space(str_index(s, end - 1)) { return slice(s, 0, end) }
-        end = end - 1
-    }
-    ""
+// Trim only trailing white space.
+pub def trim_end(s: &str) -> str effect alloc {
+    val t = trim(concat(".", s))
+    slice(t, 1, len(t))
 }
 
 // Pad to at least width UTF-8 bytes using whole copies of pad_char.
 // Empty padding leaves the input unchanged; content is never truncated.
-pub def pad_left(s: str, width: i64, pad_char: str) -> str effect alloc {
+pub def pad_left(s: &str, width: i64, pad_char: &str) -> str effect alloc {
     val step = len(pad_char)
     if step == 0 || width <= len(s) { return s }
     val missing = width - len(s)
@@ -36,7 +48,7 @@ pub def pad_left(s: str, width: i64, pad_char: str) -> str effect alloc {
     concat(repeat(pad_char, copies), s)
 }
 
-pub def pad_right(s: str, width: i64, pad_char: str) -> str effect alloc {
+pub def pad_right(s: &str, width: i64, pad_char: &str) -> str effect alloc {
     val step = len(pad_char)
     if step == 0 || width <= len(s) { return s }
     val missing = width - len(s)
@@ -44,18 +56,22 @@ pub def pad_right(s: str, width: i64, pad_char: str) -> str effect alloc {
     concat(s, repeat(pad_char, copies))
 }
 
-// Split on runs of ASCII whitespace, omitting empty words.
-pub def words(s: str) -> list<str> effect alloc {
+// Split on runs of white space, omitting empty words.
+pub def words(s: &str) -> list<str> effect alloc {
     val out: list<str> = list()
-    val n = len(s)
+    val bytes: list<i64> = str_bytes(s)
+    val n = list_len(bytes)
     var start = 0
     var i = 0
     while i < n {
-        if string_is_space(str_index(s, i)) {
+        val space = space_at(bytes, i)
+        if space > 0 {
             if start < i { list_push(out, slice(s, start, i)); }
-            start = i + 1
+            start = i + space
+            i = start
+        } else {
+            i = i + 1
         }
-        i = i + 1
     }
     if start < n { list_push(out, slice(s, start, n)); }
     out
@@ -63,16 +79,17 @@ pub def words(s: str) -> list<str> effect alloc {
 
 // Split LF and CRLF lines. Preserve interior empty lines, omit a final
 // empty segment after a terminator, and keep lone CR characters as content.
-pub def lines(s: str) -> list<str> effect alloc {
+pub def lines(s: &str) -> list<str> effect alloc {
     val out: list<str> = list()
-    val n = len(s)
+    val bytes: list<i64> = str_bytes(s)
+    val n = list_len(bytes)
     var start = 0
     var i = 0
     while i < n {
-        if str_index(s, i) == 10 {
+        if list_get(bytes, i) == 10 {
             var end = i
             if end > start {
-                if str_index(s, end - 1) == 13 { end = end - 1 }
+                if list_get(bytes, end - 1) == 13 { end = end - 1 }
             }
             list_push(out, slice(s, start, end));
             start = i + 1
@@ -84,36 +101,36 @@ pub def lines(s: str) -> list<str> effect alloc {
 }
 
 // Join a list of strings into one, separated by a delimiter.
-pub def str_join(parts: list<str>, delim: str) -> str effect alloc {
+pub def str_join(parts: &list<str>, delim: &str) -> str effect alloc {
     join(parts, delim)
 }
 
 // Check if a string is empty.
-pub def is_empty(s: str) -> bool {
+pub def is_empty(s: &str) -> bool {
     len(s) == 0
 }
 
 // Repeat a string n times.
-pub def str_repeat(s: str, n: i64) -> str effect alloc {
+pub def str_repeat(s: &str, n: i64) -> str effect alloc {
     repeat(s, n)
 }
 
 // Count non-overlapping occurrences of substring in a string.
-pub def count(s: str, sub: str) -> i64 {
+pub def count(s: &str, sub: &str) -> i64 {
     str_count(s, sub)
 }
 
 // Remove one matching prefix/suffix. Empty patterns always match.
-pub def strip_prefix(s: str, prefix: str) -> option<str> effect alloc {
+pub def strip_prefix(s: &str, prefix: &str) -> option<str> effect alloc {
     if starts_with(s, prefix) { some(slice(s, len(prefix), len(s))) } else { none }
 }
 
-pub def strip_suffix(s: str, suffix: str) -> option<str> effect alloc {
+pub def strip_suffix(s: &str, suffix: &str) -> option<str> effect alloc {
     if ends_with(s, suffix) { some(slice(s, 0, len(s) - len(suffix))) } else { none }
 }
 
 // Split at the first delimiter, excluding it. An empty delimiter splits at 0.
-pub def split_once(s: str, delim: str) -> option<(str, str)> effect alloc, throw {
+pub def split_once(s: &str, delim: &str) -> option<(str, str)> effect alloc, throw {
     val pos = find(s, delim)
     if is_some(pos) {
         val i = unwrap(pos)
@@ -123,7 +140,7 @@ pub def split_once(s: str, delim: str) -> option<(str, str)> effect alloc, throw
 
 // At most max_parts segments, retaining the unsplit remainder in the last.
 // Nonpositive limits return an empty list. Empty delimiters leave s unsplit.
-pub def split_n(s: str, delim: str, max_parts: i64) -> list<str> effect alloc, throw {
+pub def split_n(s: &str, delim: &str, max_parts: i64) -> list<str> effect alloc, throw {
     val out: list<str> = list()
     if max_parts <= 0 { return out }
     if len(delim) == 0 {
@@ -150,7 +167,7 @@ pub def split_n(s: str, delim: str, max_parts: i64) -> list<str> effect alloc, t
 
 // Replace up to limit non-overlapping matches, scanning the original string.
 // An empty pattern or nonpositive limit leaves s unchanged.
-pub def replace_n(s: str, pattern: str, replacement: str, limit: i64) -> str effect alloc, throw {
+pub def replace_n(s: &str, pattern: &str, replacement: &str, limit: i64) -> str effect alloc, throw {
     if len(pattern) == 0 || limit <= 0 { return s }
     val parts: list<str> = list()
     var start = 0
@@ -172,48 +189,40 @@ pub def replace_n(s: str, pattern: str, replacement: str, limit: i64) -> str eff
     join(parts, "")
 }
 
-// Collapse ASCII whitespace runs to one space and remove outer whitespace.
-pub def normalize_whitespace(s: str) -> str effect alloc {
+// Collapse runs of white space to one space and remove outer white space.
+pub def normalize_whitespace(s: &str) -> str effect alloc {
     join(words(s), " ")
 }
 
-pub def is_blank(s: str) -> bool effect alloc {
-    len(trim_start(s)) == 0
+pub def is_blank(s: &str) -> bool effect alloc {
+    len(trim(s)) == 0
 }
 
-// Capitalizes the first character of a string.
-pub def capitalize(s: str) -> str effect alloc {
-    val n = len(s);
-    if n == 0 { return s };
-    val first = to_upper(slice(s, 0, 1));
-    if n == 1 { first } else { concat(first, slice(s, 1, n)) }
+// Uppercase the first letter.
+pub def capitalize(s: &str) -> str effect alloc {
+    if len(s) == 0 { return s };
+    val first = char_at(s, 0);
+    concat(to_upper(first), slice(s, len(first), len(s)))
 }
 
-// Truncates string to max_chars with a custom suffix/ellipsis.
-pub def truncate_with(s: str, max_chars: i64, ellipsis: str) -> str effect alloc {
+// Limit the result to max_chars UTF-8 bytes, including the suffix.
+pub def truncate_with(s: &str, max_chars: i64, ellipsis: &str) -> str effect alloc {
+    if max_chars <= 0 { return "" };
     val n = len(s);
     if n <= max_chars { return s };
     val el_len = len(ellipsis);
-    val keep_len = if max_chars > el_len { max_chars - el_len } else { 0 };
-    concat(slice(s, 0, keep_len), ellipsis)
+    if el_len >= max_chars { return slice(ellipsis, 0, max_chars) };
+    concat(slice(s, 0, max_chars - el_len), ellipsis)
 }
 
-// Truncates string to max_chars, appending "..." if truncated.
-pub def truncate(s: str, max_chars: i64) -> str effect alloc {
+// Truncate to a byte budget, including the trailing dots.
+pub def truncate(s: &str, max_chars: i64) -> str effect alloc {
     truncate_with(s, max_chars, "...")
 }
 
-// Reverses a string.
-pub def reverse_str(s: str) -> str effect alloc {
-    val n = len(s);
-    if n <= 1 { return s };
-    val parts: list<str> = list();
-    var i = n - 1;
-    while i >= 0 {
-        push(parts, slice(s, i, i + 1));
-        i = i - 1;
-    };
-    join(parts, "")
+// Reverse UTF-8 code points. Combining marks are separate code points.
+pub def reverse_str(s: &str) -> str effect alloc {
+    str_reverse(s)
 }
 
 // Returns true if byte is an ASCII decimal digit (0-9).
@@ -241,10 +250,21 @@ pub def is_ascii_alphanumeric(b: i64) -> bool {
     is_ascii_alphabetic(b) || is_ascii_digit(b)
 }
 
-// Computes the Levenshtein edit distance between two strings using dynamic programming.
-pub def levenshtein_distance(s1: str, s2: str) -> i64 effect alloc {
-    val m = len(s1);
-    val n = len(s2);
+// Computes the Levenshtein edit distance between two strings, in characters,
+// using dynamic programming.
+pub def levenshtein_distance(s1: &str, s2: &str) -> i64 effect alloc {
+    val left = str_chars(s1);
+    val right = str_chars(s2);
+    // Numbers compare faster, where each character is one byte.
+    if list_len(left) == len(s1) && list_len(right) == len(s2) {
+        return edit_distance(str_bytes(s1), str_bytes(s2))
+    };
+    edit_distance(left, right)
+}
+
+def edit_distance[T](left: &list<T>, right: &list<T>) -> i64 effect alloc {
+    val m = list_len(left);
+    val n = list_len(right);
     if m == 0 { return n };
     if n == 0 { return m };
 
@@ -256,9 +276,9 @@ pub def levenshtein_distance(s1: str, s2: str) -> i64 effect alloc {
     for i in 1 .. (m + 1) {
         var curr: list<i64> = list();
         push(curr, i);
-        val c1 = str_index(s1, i - 1);
+        val c1 = list_get(left, i - 1);
         for j in 1 .. (n + 1) {
-            val c2 = str_index(s2, j - 1);
+            val c2 = list_get(right, j - 1);
             val cost = if c1 == c2 { 0 } else { 1 };
             val del_cost = list_get(prev, j) + 1;
             val ins_cost = list_get(curr, j - 1) + 1;
@@ -275,14 +295,15 @@ pub def levenshtein_distance(s1: str, s2: str) -> i64 effect alloc {
     list_get(prev, n)
 }
 
-// Computes Hamming distance between two equal-length strings (returns -1 if lengths differ).
-pub def hamming_distance(s1: str, s2: str) -> i64 {
-    val n1 = len(s1);
-    val n2 = len(s2);
-    if n1 != n2 { return 0 - 1 };
+// Computes the Hamming distance between two strings of as many characters
+// (returns -1 if the numbers of characters differ).
+pub def hamming_distance(s1: &str, s2: &str) -> i64 {
+    val left = str_chars(s1);
+    val right = str_chars(s2);
+    if list_len(left) != list_len(right) { return 0 - 1 };
     var dist = 0;
-    for i in 0 .. n1 {
-        if str_index(s1, i) != str_index(s2, i) {
+    for i in 0 .. list_len(left) {
+        if list_get(left, i) != list_get(right, i) {
             dist = dist + 1;
         };
     };

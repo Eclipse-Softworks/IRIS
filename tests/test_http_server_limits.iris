@@ -1,0 +1,10 @@
+bring std.http_server
+bring std.net
+
+def main() -> i64 {
+    val reply = |request: str| request
+    val secure = |request: str, stream: TlsStream| request
+    assert(http_serve_keepalive(0, 0, reply) == -1)
+    assert(http_serve_tls(TlsListener { handle: -1 }, -1, secure) == -1)
+    return 0
+}

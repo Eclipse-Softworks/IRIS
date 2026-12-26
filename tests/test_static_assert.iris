@@ -1,0 +1,70 @@
+// `static_assert` / `const_assert` are checked when the program compiles
+// and leave nothing to run. Calling either from source used to fail with
+// E0100: only the compile-time evaluator's unit test knew them (#149).
+bring "static_assert_geom.iris"
+
+const SLOTS: i64 = WORDS * 4
+const WORDS: i64 = 4
+const NAME: str = "iris"
+const RATE: f64 = 0.5
+const DEBUG_BUILD: bool = false
+
+const def square(x: i64) -> i64 {
+    return x * x
+}
+
+const def fact(n: i64) -> i64 {
+    if n <= 1 {
+        return 1
+    }
+    return n * fact(n - 1)
+}
+
+const def clamp_to(x: i64, hi: i64) -> i64 {
+    var r = x
+    if x > hi {
+        r = hi
+    }
+    return r
+}
+
+record Ring { size: i64 }
+
+impl Ring {
+    def wrap(self, i: i64) -> i64 {
+        static_assert(SLOTS % 2 == 0, "SLOTS must be even")
+        return i % self.size
+    }
+}
+
+// Never called: its assertion is still checked.
+def unused() -> i64 {
+    const_assert(fact(5) == 120)
+    return 0
+}
+
+def main() -> i64 {
+    static_assert(square(4) == 16)
+    static_assert(SLOTS == 16, "SLOTS is WORDS * 4")
+    const_assert(fact(6) == 720 && !DEBUG_BUILD)
+    static_assert(NAME + "-c" == "iris-c")
+    static_assert(RATE * 2.0 == 1.0)
+    static_assert(SLOTS > WORDS || 1 / 0 == 0)
+
+    // A brought module's constants and const defs.
+    static_assert(static_assert_geom.area(3) == 9)
+    static_assert(static_assert_geom.SIDES == 4)
+    static_assert(area(SIDES) == 16)
+    assert(static_assert_geom.checked_sides() == 4)
+
+    // A const def with early returns, and one assigning inside an `if`.
+    static_assert(fact(1) == 1 && fact(10) == 3628800)
+    static_assert(clamp_to(150, 100) == 100 && clamp_to(7, 100) == 7)
+    if SLOTS > 8 {
+        static_assert(square(WORDS) == SLOTS)
+    }
+    val ring = Ring { size: SLOTS }
+    assert(ring.wrap(18) == 2)
+    println("static asserts ok")
+    return 0
+}

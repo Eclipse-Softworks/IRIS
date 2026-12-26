@@ -40,10 +40,11 @@ fn test_ros2_full_api_compiles_to_native_ir() {
     let src = r#"
 bring std.ros2
 
-def serve(ctx: ROS2Context, srv: ROS2Service, actions: ROS2ActionServer) -> i64 {
+def serve(ctx: &ROS2Context, srv: ROS2Service, actions: ROS2ActionServer) -> i64 {
     val ev = spin_once(ctx, 10)
     if is_request(ev, srv) {
-        val sum = msg_i64(request_of(ev), "a") + msg_i64(request_of(ev), "b")
+        val request = request_of(ev.clone())
+        val sum = msg_i64(request, "a") + msg_i64(request, "b")
         msg_set_i64(response_of(ev), "sum", sum);
         service_reply(srv, ev);
     };
@@ -63,11 +64,11 @@ def main() -> i64 {
     val managed = lifecycle_node_create(ctx, "iris_api_managed", "")
     val pub_obj = publisher_create_qos(node, "/scan", "sensor_msgs/msg/LaserScan", qos_sensor_data())
     val sub = subscription_create(node, "/scan", "sensor_msgs/msg/LaserScan")
-    val m = publisher_msg(pub_obj)
+    var m = publisher_msg(pub_obj)
     val ranges: list<f64> = list()
     list_push(ranges, 1.5);
-    msg_set_f64s(msg_set_str(m, "header.frame_id", "laser"), "ranges", ranges);
-    msg_set_stamp(m, "header.stamp", node_now_ns(node));
+    m = msg_set_f64s(msg_set_str(m, "header.frame_id", "laser"), "ranges", ranges);
+    m = msg_set_stamp(m, "header.stamp", node_now_ns(node));
     publish_msg(pub_obj, m);
     msg_free(m);
     val got = take_msg(sub)
@@ -79,8 +80,8 @@ def main() -> i64 {
     val timer = timer_create(node, 100)
     val srv = service_create(node, "/add", "example_interfaces/srv/AddTwoInts")
     val cli = client_create(node, "/add", "example_interfaces/srv/AddTwoInts")
-    val req = client_request(cli)
-    msg_set_i64(req, "a", 1);
+    var req = client_request(cli)
+    req = msg_set_i64(req, "a", 1);
     val reply = client_call(cli, req, 100)
     val actions = action_server_create(node, "/fib", "example_interfaces/action/Fibonacci")
     val acli = action_client_create(node, "/fib", "example_interfaces/action/Fibonacci")

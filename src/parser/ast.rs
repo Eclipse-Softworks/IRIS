@@ -352,6 +352,38 @@ impl AstType {
     }
 }
 
+impl AstType {
+    /// Says that this type is written at `at`.
+    pub(crate) fn set_span(&mut self, at: Span) {
+        match self {
+            AstType::Scalar(_, s)
+            | AstType::Named(_, s)
+            | AstType::Tuple(_, s)
+            | AstType::Option(_, s)
+            | AstType::Result(_, _, s)
+            | AstType::Chan(_, s)
+            | AstType::Atomic(_, s)
+            | AstType::Mutex(_, s)
+            | AstType::Grad(_, s)
+            | AstType::Sparse(_, s)
+            | AstType::List(_, s)
+            | AstType::Map(_, _, s)
+            | AstType::ConstInt(_, s)
+            | AstType::WeakRef(_, s)
+            | AstType::Ref(_, s)
+            | AstType::RefMut(_, s)
+            | AstType::Slice(_, s) => *s = at,
+            AstType::Tensor { span, .. }
+            | AstType::Array { span, .. }
+            | AstType::Fn { span, .. }
+            | AstType::Generic { span, .. }
+            | AstType::AssocType { span, .. }
+            | AstType::DynTrait { span, .. }
+            | AstType::MaskEffectType { span, .. } => *span = at,
+        }
+    }
+}
+
 /// A function parameter.
 #[derive(Debug, Clone)]
 pub struct AstParam {
@@ -403,6 +435,32 @@ pub struct AstFunction {
     pub attrs: Vec<AstAttribute>,
     /// Doc comment (`/// ...`) preceding this item, if any.
     pub doc_comment: Option<String>,
+}
+
+impl AstFunction {
+    /// `def name() -> ty { value }`, which no source has.
+    pub(crate) fn giving(name: String, return_ty: AstType, value: AstExpr) -> Self {
+        let span = value.span();
+        Self {
+            name: Ident { name, span },
+            is_pub: false,
+            type_params: Vec::new(),
+            params: Vec::new(),
+            return_ty,
+            effects: Vec::new(),
+            body: AstBlock {
+                scope_id: 0,
+                stmts: Vec::new(),
+                tail: Some(Box::new(value)),
+                span,
+            },
+            span,
+            is_async: false,
+            is_const: false,
+            attrs: Vec::new(),
+            doc_comment: None,
+        }
+    }
 }
 
 /// A block of statements with an optional tail expression (the block's value).
@@ -714,6 +772,9 @@ pub enum AstExpr {
         base: Box<AstExpr>,
         method: String,
         args: Vec<AstExpr>,
+        /// The names the last arguments were given by: `["z"]` for
+        /// `p.m(1, z = 3)`.
+        names: Vec<String>,
         span: Span,
     },
     /// `with <effect1, effect2, ...> { <body> }` — restrict the body's effects.
@@ -874,10 +935,52 @@ pub struct AstEnumDef {
     pub doc_comment: Option<String>,
 }
 
+/// A whole number in a pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PatternNumber {
+    pub value: i128,
+    /// Written in hexadecimal and too large for an `i64`, of which it gives
+    /// the bits: `0xffffffffffffffff` is `-1`, and the largest `u64`.
+    pub bits: bool,
+}
+
+impl PatternNumber {
+    pub fn new(value: i128) -> Self {
+        Self { value, bits: false }
+    }
+
+    /// The number the lexer gives as `n`, which is negative for bits only.
+    pub fn read(n: i64) -> Self {
+        Self {
+            value: match n < 0 {
+                true => i128::from(n as u64),
+                false => i128::from(n),
+            },
+            bits: n < 0,
+        }
+    }
+
+    /// The number it is in a type that is `signed` or not.
+    pub fn of(self, signed: bool) -> i128 {
+        match self.bits && signed {
+            true => i128::from(self.value as i64),
+            false => self.value,
+        }
+    }
+}
+
+impl std::fmt::Display for PatternNumber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.value.fmt(f)
+    }
+}
+
 /// The pattern in a `when` arm.
 #[derive(Debug, Clone)]
 pub enum AstWhenPattern {
     /// `EnumName.Variant` or `EnumName.Variant(a, b, ...)` — enum variant pattern.
+    /// With no `enum_name`: a name alone (`x`), or a variant of the choice
+    /// matched there.
     EnumVariant {
         enum_name: String,
         variant_name: String,
@@ -894,7 +997,7 @@ pub enum AstWhenPattern {
     /// `_` — wildcard pattern, matches anything.
     Wildcard,
     /// Integer literal pattern, e.g. `0` or `1`.
-    IntLit(i64),
+    IntLit(PatternNumber),
     /// Float literal pattern, e.g. `1.0` or `3.14`.
     FloatLit(f64),
     /// Bool literal pattern, e.g. `true` or `false`.
@@ -905,7 +1008,12 @@ pub enum AstWhenPattern {
     /// Each sub-pattern is a `AstWhenPattern`; variable names bind to the elements.
     Tuple(Vec<AstWhenPattern>),
     /// Inclusive integer range pattern, e.g. `1..=5`.
-    Range { lo: i64, hi: i64 },
+    Range {
+        lo: PatternNumber,
+        hi: PatternNumber,
+    },
+    /// The same for floats, e.g. `0.5..=1.5`.
+    FloatRange { lo: f64, hi: f64 },
     /// Or-pattern: `pat1 | pat2 | ...` — matches if any sub-pattern matches.
     Or(Vec<AstWhenPattern>),
     /// Slice pattern: `[a, b, ..rest]` — matches list/array prefix with optional rest binding.
@@ -935,9 +1043,26 @@ pub struct AstWhenArm {
     pub guard: Option<Box<AstExpr>>,
     pub body: Box<AstExpr>,
     pub span: Span,
-    // Legacy fields kept for backward compatibility during transition.
-    pub enum_name: String,
-    pub variant_name: String,
+    /// Where the pattern is written.
+    pub pattern_span: Span,
+    /// The patterns that names in `pattern` stand for, when `guard` tests
+    /// those and nothing else (`nested_patterns`): the arm takes every value
+    /// that fits them.
+    pub nested: Vec<(String, AstWhenPattern)>,
+}
+
+impl AstWhenArm {
+    /// `pattern => body`.
+    pub fn new(pattern: AstWhenPattern, body: AstExpr, pattern_span: Span, span: Span) -> Self {
+        Self {
+            pattern,
+            guard: None,
+            body: Box::new(body),
+            span,
+            pattern_span,
+            nested: Vec::new(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,16 +1146,28 @@ pub struct AstConst {
     pub doc_comment: Option<String>,
 }
 
-/// A type alias declaration: `type Name = Type`.
+/// A type alias declaration: `type Name = Type`, `type Pair[T] = (T, T)`.
 #[derive(Debug, Clone)]
 pub struct AstTypeAlias {
     pub name: String,
+    /// The names in brackets, which each use gives a type.
+    pub params: Vec<String>,
     pub ty: AstType,
     pub span: Span,
     /// Whether this type alias is publicly exported (`pub type`).
     pub is_pub: bool,
     /// Doc comment (`/// ...`) preceding this item, if any.
     pub doc_comment: Option<String>,
+}
+
+impl AstTypeAlias {
+    /// `Pair[T]`, or only the name where it takes no types.
+    pub fn written_name(&self) -> String {
+        match self.params.is_empty() {
+            true => self.name.clone(),
+            false => format!("{}[{}]", self.name, self.params.join(", ")),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1168,12 +1305,25 @@ pub struct AstEffectDef {
 /// A file may contain any mix of `def`, `record`, `choice`, `model`, `const`, `type`, `trait`, `impl`, `effect`, `bring`, and `extern def` definitions.
 #[derive(Debug, Clone)]
 pub struct AstModule {
+    /// Source provenance travels with a merged module, including when an
+    /// embedding client parses it on one thread and lowers it on another.
+    pub(crate) source_lines: Option<std::sync::Arc<crate::ir::module::SourceLines>>,
+    /// If this does not compile, something else is compiled in its place, so
+    /// its warnings are printed only if it does.
+    pub(crate) is_trial: bool,
     /// Mangled names (`module__item`) of non-`pub` items brought in from other
     /// modules. Brought modules are merged into one flat AST, so the module
     /// boundary is gone by the time anything is resolved; this is what is left
     /// of it. Carried on the AST rather than in a global because compilation
     /// runs on a spawned thread and the merged AST is cached. See #13.
     pub private_items: std::collections::HashSet<String>,
+    /// Where a file names an item another file keeps to itself.
+    pub(crate) private_uses: Vec<(String, Span)>,
+    /// For each brought module (`json`, `lib`), the prefixes of the modules
+    /// it brings itself. A bare builtin name in a module's code resolves to
+    /// an item only of the module or of one of these; without them a
+    /// program's `split` was called by std.json's own `split(...)` (#199).
+    pub module_brings: std::collections::HashMap<String, Vec<String>>,
     pub enums: Vec<AstEnumDef>,
     pub structs: Vec<AstStructDef>,
     pub functions: Vec<AstFunction>,

@@ -1,0 +1,168 @@
+// The arms of a handler use the variables of the function around them, as a
+// closure does: numbers and text are copied when the `handle` is reached,
+// lists, maps and channels are shared.
+
+extern def ask(q: str) -> str
+extern def measure(at: i64) -> f64
+extern def log_line(text: str) -> unit
+extern def is_ready() -> bool
+
+record Config {
+    name: str,
+    scale: f64,
+    tags: list<str>,
+}
+
+record Guard {
+    id: i64,
+}
+
+// The guards that were dropped, by their ids.
+var dropped: i64 = 0
+
+impl Drop for Guard {
+    def drop(self: Guard) -> i64 {
+        dropped = dropped * 10 + self.id
+        return 0
+    }
+}
+
+const PREFIX: str = "> "
+
+def with_config(c: &Config, extra: f64) -> f64 {
+    return handle {
+        measure(2) + measure(3)
+    } with {
+        measure(at) -> resume(k) => k(to_f64(at) * c.scale + extra)
+    }
+}
+
+def early(limit: i64) -> str {
+    handle {
+        for i in 0..10 {
+            if ask(to_str(i)) == "stop" {
+                return f"left at {i}"
+            }
+        }
+    } with {
+        ask(q) -> resume(k) => k(if q == to_str(limit) { "stop" } else { "go on" })
+    }
+    return "never"
+}
+
+def add_to(out: &mut list<str>) -> unit {
+    handle {
+        log_line("one")
+        log_line("two")
+    } with {
+        log_line(text) => { push(out, text) }
+    }
+}
+
+def countdown(from: i64) -> str {
+    if from == 0 {
+        return ""
+    }
+    return handle {
+        ask("n") + countdown(from - 1)
+    } with {
+        ask(q) -> resume(k) => k(q + to_str(from) + " ")
+    }
+}
+
+def main() -> i64 {
+    val name = "Ann"
+    val greeting = handle { ask("who is it? ") } with {
+        ask(q) -> resume(k) => k(q + name)
+    }
+    assert(greeting == "who is it? Ann", greeting)
+    assert(name == "Ann")
+
+    // A record, through a reference, and a number.
+    val c = Config { name: "lab", scale: 1.5, tags: list("a") }
+    assert(with_config(&c, 0.25) == 8.0, to_str(with_config(&c, 0.25)))
+
+    // A list is shared: what an arm adds stays.
+    var lines: list<str> = list()
+    var n = 1
+    handle {
+        n = 2
+        log_line("first")
+        log_line("second")
+    } with {
+        // `n` is what it was when the `handle` was reached.
+        log_line(text) => { push(lines, PREFIX + text + " " + to_str(n) + c.name) }
+    }
+    assert(to_str(lines) == "[\"> first 1lab\", \"> second 1lab\"]", to_str(lines))
+    assert(n == 2)
+
+    add_to(&mut lines)
+    assert(list_len(lines) == 4 && lines[3] == "two")
+
+    // Several arms, one with a variable and one without; an inner handler
+    // goes before an outer one, whose arm still has its own variables.
+    val outer = "outer"
+    val inner = "inner"
+    val both = handle {
+        val a = ask("1")
+        val b = handle {
+            ask("2") + to_str(is_ready())
+        } with {
+            ask(q) -> resume(k) => k(q + inner + ask("3"))
+        }
+        a + " " + b
+    } with {
+        ask(q) -> resume(k) => k(q + outer)
+        is_ready() -> resume(k) => k(true)
+    }
+    assert(both == "1outer 2inner3outertrue", both)
+
+    assert(early(4) == "left at 4", early(4))
+    assert(countdown(3) == "n3 n2 n1 ", countdown(3))
+
+    // The parameter of an operation goes before a variable of that name.
+    val q = "outside"
+    val named = handle { ask("inside") } with { ask(q) -> resume(k) => k(q) }
+    assert(named == "inside" && q == "outside")
+
+    // A closure in an arm takes from it what the arm took.
+    val add = 10.0
+    val nested = handle { measure(1) } with {
+        measure(at) -> resume(k) => {
+            val shift = |x: f64| x + add + to_f64(at)
+            k(shift(0.5))
+        }
+    }
+    assert(nested == 11.5, to_str(nested))
+
+    // A value with a `drop` is still the function's: dropped once, there.
+    {
+        val g = Guard { id: 7 }
+        val seen = handle { measure(0) } with {
+            measure(at) -> resume(k) => k(to_f64(g.id + at))
+        }
+        assert(seen == 7.0)
+        assert(dropped == 0)
+    }
+    assert(dropped == 7, to_str(dropped))
+
+    // In a loop, each round's arm has that round's variables.
+    var total = 0.0
+    for i in 0..5 {
+        total += handle { measure(1) + measure(2) } with {
+            measure(at) -> resume(k) => k(to_f64(at * i))
+        }
+    }
+    assert(total == 30.0, to_str(total))
+
+    // Work started inside the block is answered there too.
+    val results: chan<str> = channel()
+    handle {
+        spawn { send(results, ask("from a thread ")) }
+        assert(recv(results) == "from a thread Ann")
+    } with {
+        ask(q) -> resume(k) => k(q + name)
+    }
+    println("handler captures ok")
+    return 0
+}

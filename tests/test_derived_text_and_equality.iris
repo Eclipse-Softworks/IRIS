@@ -1,0 +1,89 @@
+// Records, choices and fixed arrays have a text form, alone or inside any
+// container (known-issues #166), and `==` compares every value by its contents
+// (#201). Natively, equal tuples, arrays and maps compared as different before.
+record P { x: i64, s: str, on: bool }
+record Box[T] { item: T, n: i64 }
+record Empty { }
+choice M { T(i64), N, Pair(str, f64), Rec(P) }
+choice Tree { Node(i64, list<Tree>), Leaf }
+record Deep { p: P, ms: list<M>, o: option<P>, a: [i64; 3], t: (i64, M), m: map<str, P>, r: result<P, str> }
+def mk(n: i64) -> P { P { x: n, s: "s" + to_str(n), on: n > 1 } }
+def deep(n: i64) -> Deep {
+    val m: map<str, P> = map()
+    map_set(m, "k", mk(n))
+    map_set(m, "b", mk(2))
+    Deep { p: mk(n), ms: list(M.T(1), M.N, M.Pair("q", 2.5), M.Rec(mk(3))), o: some(mk(4)), a: [n, 2, 3], t: (7, M.N), m: m, r: err("no") }
+}
+def main() -> i64 {
+    val p = mk(1)
+    println(p)
+    println(f"p is {p}")
+    assert(to_str(p) == "P { x: 1, s: \"s1\", on: false }", to_str(p))
+    assert(to_str(M.T(3)) == "M.T(3)", to_str(M.T(3)))
+    assert(to_str(M.N) == "M.N", to_str(M.N))
+    assert(to_str(M.Pair("a", 1.5)) == "M.Pair(\"a\", 1.5)", to_str(M.Pair("a", 1.5)))
+    val b: Box<i64> = Box { item: 4, n: 2 }
+    assert(to_str(b) == "Box { item: 4, n: 2 }", to_str(b))
+    val bb: Box<P> = Box { item: mk(9), n: 2 }
+    assert(to_str(bb) == "Box { item: P { x: 9, s: \"s9\", on: true }, n: 2 }", to_str(bb))
+    assert(to_str(deep(5)) == "Deep { p: P { x: 5, s: \"s5\", on: true }, ms: [M.T(1), M.N, M.Pair(\"q\", 2.5), M.Rec(P { x: 3, s: \"s3\", on: true })], o: some(P { x: 4, s: \"s4\", on: true }), a: [5, 2, 3], t: (7, M.N), m: {\"b\": P { x: 2, s: \"s2\", on: true }, \"k\": P { x: 5, s: \"s5\", on: true }}, r: err(\"no\") }", to_str(deep(5)))
+    val t = Tree.Node(1, list(Tree.Leaf, Tree.Node(2, list())))
+    assert(to_str(t) == "Tree.Node(1, [Tree.Leaf, Tree.Node(2, [])])", to_str(t))
+    assert(to_str([1, 2, 3]) == "[1, 2, 3]", to_str([1, 2, 3]))
+    assert(to_str([[1.5, 2.0], [3.0, 4.0]]) == "[[1.5, 2], [3, 4]]", to_str([[1.5, 2.0], [3.0, 4.0]]))
+    assert(to_str(["a", "b"]) == "[\"a\", \"b\"]", to_str(["a", "b"]))
+    assert(to_str([mk(1), mk(2)]) == "[P { x: 1, s: \"s1\", on: false }, P { x: 2, s: \"s2\", on: true }]", to_str([mk(1), mk(2)]))
+    assert(to_str(list([1, 2], [3, 4])) == "[[1, 2], [3, 4]]", to_str(list([1, 2], [3, 4])))
+    val none_p: option<P> = none
+    assert(to_str(none_p) == "none", to_str(none_p))
+    assert(to_str(some([true, false])) == "some([true, false])", to_str(some([true, false])))
+    assert(mk(1) == mk(1))
+    assert(mk(1) != mk(2))
+    assert((1, "x") == (1, "x"))
+    assert((1, "x") != (1, "y"))
+    assert(!((1, "x") == (2, "x")))
+    assert(((1, 2.5), some("k")) == ((1, 2.5), some("k")))
+    assert([1, 2, 3] == [1, 2, 3])
+    assert([1, 2, 3] != [1, 2, 4])
+    assert(["a", "b"] == ["a", "b"])
+    assert([[1, 2], [3, 4]] == [[1, 2], [3, 4]])
+    assert(deep(5) == deep(5))
+    assert(deep(5) != deep(6))
+    assert(list(mk(1), mk(2)) == list(mk(1), mk(2)))
+    assert(list(mk(1), mk(2)) != list(mk(1), mk(3)))
+    assert(list((1, "a")) == list((1, "a")))
+    assert(some(mk(1)) == some(mk(1)))
+    assert(some(mk(1)) != none_p)
+    assert(M.Rec(mk(1)) == M.Rec(mk(1)))
+    assert(M.Rec(mk(1)) != M.Rec(mk(2)))
+    assert(M.Rec(mk(1)) != M.N)
+    assert(t == Tree.Node(1, list(Tree.Leaf, Tree.Node(2, list()))))
+    assert(t != Tree.Leaf)
+    val r1: result<P, str> = ok(mk(1))
+    val r2: result<P, str> = ok(mk(1))
+    assert(r1 == r2)
+    val m1: map<str, (i64, i64)> = map()
+    val m2: map<str, (i64, i64)> = map()
+    map_set(m1, "a", (1, 2))
+    map_set(m2, "a", (1, 2))
+    assert(m1 == m2)
+    map_set(m2, "a", (1, 3))
+    assert(m1 != m2)
+    val plain: map<i64, str> = map()
+    val same: map<i64, str> = map()
+    map_set(plain, 5, "x")
+    map_set(same, 5, "x")
+    assert(plain == same)
+    map_set(same, 6, "y")
+    assert(plain != same)
+    // Searching compares the same way.
+    assert(list_contains(list(mk(1), mk(2)), mk(2)) && !list_contains(list(mk(1)), mk(2)))
+    assert(list_contains(list((1, "a"), (2, "b")), (2, "b")))
+    assert(list_contains(list(some(1), none), some(1)) && !list_contains(list(some(1)), some(2)))
+    assert(list_contains(list(r1), r2))
+    assert(list_contains(list(M.Rec(mk(1)), M.N), M.Rec(mk(1))))
+    assert(list_contains(list([1, 2], [3, 4]), [3, 4]))
+    assert(list_contains(list(list(1), list(1, 2)), list(1, 2)))
+    assert(to_str(m2) == "{\"a\": (1, 3)}", to_str(m2))
+    0
+}

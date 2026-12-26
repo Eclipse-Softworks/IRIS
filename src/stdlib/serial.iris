@@ -2,14 +2,12 @@
 //
 // WHY THIS EXISTS
 //
-// IRIS has no embedded backend: there is no AVR, Xtensa or Cortex-M target, and
-// the runtime needs malloc, pthreads and a reference-counting collector, none of
-// which exist on an ATmega328P with 2 KB of SRAM. IRIS therefore cannot run *on*
-// an Arduino UNO R3 or an ESP32, and this module does not pretend otherwise.
+// A small part of IRIS runs on an Arduino UNO (docs/embedded.md); lists, text
+// and this module do not, and an ESP32 is no target at all.
 //
-// What it supports is the split that does work: the microcontroller runs dumb
-// firmware and owns the pins, IRIS runs on a host and owns the decisions. That
-// is the same shape as Firmata, rosserial and the micro-ROS agent. The board
+// This module is for the split that works with every board: the microcontroller
+// runs simple firmware and owns the pins, IRIS runs on a host and owns the
+// decisions. That is the same shape as Firmata, rosserial and the micro-ROS agent. The board
 // does deterministic pin timing and ADC; IRIS does the autonomy layer, where
 // `--strict-effects` can prove a control path allocates nothing and does no I/O.
 //
@@ -20,8 +18,8 @@
 // present. Read it as Verified.
 //
 // The port half -- `serial_open`, `serial_read_line`, `serial_write_line` and
-// friends -- has been exercised against ordinary files, which is what a POSIX
-// serial device is, but NOT against a physical board. Read it as Present, not
+// friends -- has been exercised against ordinary files and pipes, but NOT against
+// a physical board. Read it as Present, not
 // Verified. Attaching an UNO is what would upgrade it, and until someone does,
 // this comment should not be softened.
 //
@@ -36,13 +34,19 @@
 //
 // PORT CONFIGURATION
 //
-// Baud rate and raw mode are set by shelling out (`stty` on unix, `mode` on
-// Windows) rather than by a native termios/DCB call. That is a real limitation:
-// it costs a process per open and it fails silently on systems without those
-// tools. It is honest about what it does, and a native `iris_serial_configure`
-// can replace `serial_configure` without changing any other function here.
+// `serial_open` sets the port up itself (termios on Unix, a DCB on Windows): the
+// baud rate, 8 data bits, no parity, one stop bit, no flow control, and every
+// byte passed on as it is. A read waits up to two seconds for a byte. On
+// Windows ports are "COM3" and the like, on Linux "/dev/ttyACM0" or
+// "/dev/ttyUSB0", on macOS "/dev/cu.usbmodem..." (not "/dev/tty...", which waits
+// for a modem). Opening the port restarts most Arduino boards: the first line
+// can take two seconds to come.
 
-bring std.ffi
+bring std.time
+
+// The handle of a port that is open and set up; 0 when it cannot be opened, -1
+// when it is no serial port or refuses the baud rate.
+extern def iris_serial_open(port: str, baud: i64) -> i64 effect fs, sys
 
 // A handle to an open port. `file` is the raw stream handle; the port name and
 // baud are kept so errors can name the device that failed.
@@ -232,35 +236,30 @@ pub def parse_write(line: str) -> result<PinWrite, str> effect alloc, throw {
 // system most likely to be absent, busy or unplugged mid-run.
 // ---------------------------------------------------------------------------
 
-// Put the port into raw mode at `baud`.
-//
-// Shells out, which is the limitation named in the header. Returns the port
-// name on success so it can be chained.
-pub def serial_configure(port: str, baud: i64) -> result<bool, str> effect alloc, sys {
+def open_port(port: &str, baud: i64) -> result<i64, str> effect fs, alloc, sys {
     if len(port) == 0 {
-        return err("serial_configure: empty port name")
+        return err("serial: empty port name")
     };
     if baud <= 0 {
-        return err("serial_configure: baud must be positive, got " + to_str(baud))
+        return err("serial: baud must be positive, got " + to_str(baud))
     };
-    // `shell` returns the command's *stdout*, not its exit status, and `stty`
-    // reports failures on stderr -- so a failed configure genuinely cannot be
-    // detected from here. Saying so is better than inventing a check: the real
-    // evidence is whether `file_open` then succeeds, which is why `serial_open`
-    // does not treat this `ok` as proof the port is configured.
-    val _out = shell("stty -F " + port + " " + to_str(baud) + " raw -echo");
-    ok(true)
+    val handle = iris_serial_open(port, baud);
+    if handle > 0 { return ok(handle) };
+    if handle == 0 { return err("could not open serial port " + port) };
+    err(port + " is not a serial port, or does not do " + to_str(baud) + " baud")
 }
 
-// Open a configured port for reading and writing.
+// Try the port at `baud`: it is opened, set up and closed again. `serial_open`
+// does the same by itself.
+pub def serial_configure(port: str, baud: i64) -> result<bool, str> effect fs, alloc, sys {
+    val handle = open_port(port, baud)?;
+    ok(file_close(handle))
+}
+
+// Open a port and set it up for reading and writing.
 pub def serial_open(port: str, baud: i64) -> result<Serial, str> effect fs, alloc, sys {
-    val _cfg = serial_configure(port, baud)?;
-    val h = file_open(port, "r+");
-    if h == 0 {
-        err("could not open serial port " + port)
-    } else {
-        ok(Serial { file: h, port: port, baud: baud })
-    }
+    val handle = open_port(port, baud)?;
+    ok(Serial { file: handle, port: port, baud: baud })
 }
 
 pub def serial_close(s: Serial) -> result<bool, str> effect fs, alloc {
@@ -272,7 +271,7 @@ pub def serial_close(s: Serial) -> result<bool, str> effect fs, alloc {
 }
 
 // Write a frame, terminated by a newline so the device can split on it.
-pub def serial_write_line(s: Serial, line: str) -> result<bool, str> effect fs, alloc {
+pub def serial_write_line(s: &Serial, line: str) -> result<bool, str> effect fs, alloc {
     if file_write(s.file, line + "\n") {
         ok(true)
     } else {
@@ -281,7 +280,7 @@ pub def serial_write_line(s: Serial, line: str) -> result<bool, str> effect fs, 
 }
 
 // Read one newline-terminated line.
-pub def serial_read_line(s: Serial) -> result<str, str> effect fs, alloc {
+pub def serial_read_line(s: &Serial) -> result<str, str> effect fs, alloc {
     var acc = "";
     var guard = 0;
     // Bounded rather than `loop`: an unplugged device returns empty forever,
@@ -300,17 +299,228 @@ pub def serial_read_line(s: Serial) -> result<str, str> effect fs, alloc {
 }
 
 // Send one sensor reading.
-pub def serial_send_reading(s: Serial, name: str, value: f64) -> result<bool, str> effect fs, alloc {
+pub def serial_send_reading(s: &Serial, name: str, value: f64) -> result<bool, str> effect fs, alloc {
     serial_write_line(s, encode_reading(name, value))
 }
 
 // Command a pin, then confirm the device echoed the same command back.
-pub def serial_write_pin(s: Serial, pin: i64, value: i64) -> result<bool, str> effect fs, alloc {
+pub def serial_write_pin(s: &Serial, pin: i64, value: i64) -> result<bool, str> effect fs, alloc {
     serial_write_line(s, encode_write(pin, value))
 }
 
 // Read the next reading from the device.
-pub def serial_poll(s: Serial) -> result<Reading, str> effect fs, alloc, throw {
+pub def serial_poll(s: &Serial) -> result<Reading, str> effect fs, alloc, throw {
     val line = serial_read_line(s)?;
     parse_reading(line)
+}
+
+// ---------------------------------------------------------------------------
+// Packets: bytes of any value, in frames that a lost byte cannot confuse
+//
+// The text protocol above is easy to read and to type. Packets are for more
+// data and for commands that must arrive. On the wire a packet is
+//
+//     COBS( kind, sequence, payload ..., check high byte, check low byte )  0
+//
+// COBS (Cheshire and Baker 1999) rewrites the bytes so that none is 0, for one
+// byte in 254: a 0 always is the end of a packet, also after noise. The CRC is
+// CRC-16/CCITT-FALSE, which notices every error of up to 16 bits in a row; the
+// check is its inverse (xor 0xFFFF), as in HDLC, which also notices a 0 too many
+// at the end.
+// ---------------------------------------------------------------------------
+
+extern def iris_serial_receive(handle: i64, most: i64, wait_ms: i64) -> list<i64> effect fs, alloc
+extern def iris_serial_transmit(handle: i64, bytes: list<i64>) -> i64 effect fs
+
+/// CRC-16/CCITT-FALSE: polynomial 0x1021, start 0xFFFF.
+pub def crc16(bytes: &list<i64>) -> i64 {
+    var crc = 0xFFFF
+    for b in bytes {
+        crc = bxor(crc, shl(band(b, 255), 8))
+        for _ in 0..8 { crc = band(if band(crc, 0x8000) != 0 { bxor(shl(crc, 1), 0x1021) } else { shl(crc, 1) }, 0xFFFF) }
+    }
+    crc
+}
+
+/// The CRC-32 of zip files, PNG and Ethernet.
+pub def crc32(bytes: &list<i64>) -> i64 {
+    var crc = 0xFFFFFFFF
+    for b in bytes {
+        crc = bxor(crc, band(b, 255))
+        for _ in 0..8 { crc = if band(crc, 1) != 0 { bxor(shr(crc, 1), 0xEDB88320) } else { shr(crc, 1) } }
+    }
+    bxor(crc, 0xFFFFFFFF)
+}
+
+/// The bytes without any 0; the 0 that ends a frame is not added.
+pub def cobs_encode(bytes: &list<i64>) -> list<i64> effect alloc {
+    val out: list<i64> = list(1)
+    // The place of the byte that counts to the next 0.
+    var at = 0
+    var full = false
+    for b in bytes {
+        // A group of 254 bytes is complete without a 0; the next starts here.
+        if full {
+            at = len(out)
+            list_push(out, 1);
+            full = false
+        }
+        if b == 0 {
+            at = len(out)
+            list_push(out, 1);
+        } else {
+            list_push(out, b);
+            list_set(out, at, out[at] + 1);
+            full = out[at] == 255
+        }
+    }
+    out
+}
+
+/// The bytes that `cobs_encode` was given; an error for bytes it cannot make.
+pub def cobs_decode(bytes: &list<i64>) -> result<list<i64>, str> effect alloc {
+    val out: list<i64> = list()
+    var at = 0
+    while at < len(bytes) {
+        val count = bytes[at]
+        if count < 1 || count > 255 || at + count > len(bytes) { return err("the frame is damaged") }
+        for i in at + 1..at + count {
+            if bytes[i] == 0 { return err("the frame is damaged") }
+            list_push(out, bytes[i]);
+        }
+        at = at + count
+        if count < 255 && at < len(bytes) { list_push(out, 0); }
+    }
+    ok(out)
+}
+
+/// What `kind` means is up to you: 0 to 255, as `sequence` and the payload.
+pub record Packet { kind: i64, sequence: i64, payload: list<i64> }
+
+/// The bytes to send for a packet, with the 0 at its end.
+pub def packet_encode(packet: &Packet) -> list<i64> effect alloc, throw {
+    val body = list(packet.kind, packet.sequence)
+    for b in packet.payload { list_push(body, b); }
+    for b in body { assert(b >= 0 && b <= 255, "a packet holds numbers from 0 to 255") }
+    val check = bxor(crc16(body), 0xFFFF)
+    list_push(body, shr(check, 8));
+    list_push(body, band(check, 255));
+    val out = cobs_encode(body)
+    list_push(out, 0);
+    out
+}
+
+/// The packet in the bytes before a 0.
+pub def packet_decode(frame: &list<i64>) -> result<Packet, str> effect alloc {
+    val body = cobs_decode(frame)?
+    val n = len(body)
+    if n < 4 { return err("the packet is too short") }
+    val low = list_pop(body)
+    val high = list_pop(body)
+    if bxor(crc16(body), 0xFFFF) != shl(high, 8) + low { return err("the packet is damaged") }
+    val payload: list<i64> = list()
+    for i in 2..n - 2 { list_push(payload, body[i]); }
+    ok(Packet { kind: body[0], sequence: body[1], payload: payload })
+}
+
+/// Collects bytes as they come, until packets are complete.
+pub record PacketReader {
+    part: list<i64>,
+    /// Frames thrown away: damaged, too long, or begun before we listened.
+    damaged: i64,
+    /// The longest frame to accept, in bytes.
+    longest: i64,
+}
+
+pub def packet_reader() -> PacketReader effect alloc { PacketReader { part: list(), damaged: 0, longest: 65536 } }
+
+/// The packets that these bytes complete.
+pub def packets_from(reader: &mut PacketReader, bytes: &list<i64>) -> list<Packet> effect alloc {
+    val out: list<Packet> = list()
+    for b in bytes {
+        if b != 0 {
+            // One byte more than allowed is kept, to know the frame is too long.
+            if len(reader.part) <= reader.longest { list_push(reader.part, b); }
+        } else {
+            val frame = reader.part.clone()
+            reader.part = list()
+            if len(frame) > 0 {
+                val packet = if len(frame) > reader.longest { err("too long") } else { packet_decode(frame) }
+                when packet {
+                    ok(p) => { list_push(out, p); }
+                    err(_) => { reader.damaged = reader.damaged + 1 }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Something that carries bytes: a serial port, or a simulated device.
+pub trait Wire {
+    /// Sends all bytes; false when that failed.
+    def wire_send(self: &mut Self, bytes: &list<i64>) -> bool effect fs, alloc, random, time, throw
+    /// Bytes that came, after waiting at most `wait_ms` for the first; none
+    /// when the time is over.
+    def wire_receive(self: &mut Self, wait_ms: i64) -> list<i64> effect fs, alloc, random, time, throw
+}
+
+impl Wire for Serial {
+    def wire_send(self: &mut Serial, bytes: &list<i64>) -> bool effect fs { serial_write_bytes(self, bytes) }
+    def wire_receive(self: &mut Serial, wait_ms: i64) -> list<i64> effect fs, alloc { serial_read_bytes(self, 4096, wait_ms) }
+}
+
+/// Sends bytes from 0 to 255 as they are. False, and nothing sent, when one of
+/// them is another number; false also when the port fails.
+pub def serial_write_bytes(s: &Serial, bytes: &list<i64>) -> bool effect fs {
+    for b in bytes { if b < 0 || b > 255 { return false } }
+    iris_serial_transmit(s.file, bytes) == 1
+}
+
+/// At most `most` bytes (up to 4096), as soon as there are any; none when
+/// `wait_ms` pass without a byte.
+pub def serial_read_bytes(s: &Serial, most: i64, wait_ms: i64) -> list<i64> effect fs, alloc {
+    iris_serial_receive(s.file, most, wait_ms)
+}
+
+/// Requests with answers, over a wire that may lose or damage packets. A request
+/// is sent again until its answer comes: the device must answer a request with
+/// the same sequence number as the last one with the same answer, and not act on
+/// it twice. (Stop and wait, Bartlett and others 1969.)
+pub record PacketLink {
+    next: i64,
+    reader: PacketReader,
+    /// How often a request had to be sent again.
+    resent: i64,
+    /// Packets that were no answer, such as readings a device sends by itself.
+    others: list<Packet>,
+}
+
+pub def packet_link() -> PacketLink effect alloc, random, time {
+    // Not always 0: the device may remember the last request of an earlier run.
+    PacketLink { next: random_range(0, 256), reader: packet_reader(), resent: 0, others: list() }
+}
+
+/// Sends a request and gives the payload of the answer, which has the same
+/// sequence number and kind. It waits `wait_ms` each of `tries` times.
+pub def link_ask[W where W: Wire](link: &mut PacketLink, wire: &mut W, kind: i64, payload: &list<i64>, wait_ms: i64, tries: i64) -> result<list<i64>, str> effect fs, alloc, time, throw {
+    val sequence = link.next
+    link.next = (sequence + 1) % 256
+    val request = packet_encode(Packet { kind: kind, sequence: sequence, payload: payload.clone() })
+    for attempt in 0..tries {
+        if attempt > 0 { link.resent = link.resent + 1 }
+        if !wire.wire_send(request) { return err("the request could not be sent") }
+        val until = now_ms() + wait_ms
+        var waiting = true
+        while waiting {
+            val bytes = wire.wire_receive(max(0, until - now_ms()))
+            var answer: option<list<i64>> = none()
+            for p in packets_from(&mut link.reader, bytes) {
+                if p.sequence == sequence && p.kind == kind { answer = some(p.payload.clone()) } else { list_push(link.others, p); }
+            }
+            if let some(found) = answer { return ok(found) }
+            waiting = len(bytes) > 0 && now_ms() < until
+        }
+    }
+    err("no answer after " + to_str(tries) + " tries")
 }

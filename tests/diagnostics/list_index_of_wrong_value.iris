@@ -1,0 +1,9 @@
+// expect: E0110 at 7:32
+// message: this argument is `str`, but the parameter is `i64`
+
+def main() -> i64 {
+    val xs: list<i64> = list()
+    list_push(xs, 1)
+    val at = list_index_of(xs, "1")
+    return 0
+}

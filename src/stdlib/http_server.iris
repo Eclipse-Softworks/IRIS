@@ -20,44 +20,107 @@
 //       http_serve(8080, |req: str| handle(req))
 //   }
 
+bring std.net
+bring std.http
+
+extern def iris_http_read_request(conn: i64, tls: i64, max_body: i64) -> str effect net, alloc
+extern def iris_http_request_status() -> i64 effect net
+extern def iris_http_end(conn: i64, refused: i64) -> i64 effect net
+extern def iris_tls_set_timeout(stream: i64, read_ms: i64, write_ms: i64) -> i64 effect net
+
+// ── Reading requests ─────────────────────────────────────────────────────────
+
+// How long a client may keep the server waiting, and the longest body read.
+const REQUEST_WAIT_MS: i64 = 30000
+const MAX_REQUEST_BODY: i64 = 16777216
+
+// What to say to a client whose request could not be read whole, "" when it
+// only closed the connection or stayed quiet.
+def request_refusal(status: i64) -> str effect alloc {
+    val reason = when status {
+        400 => "Bad Request",
+        411 => "Length Required",
+        413 => "Content Too Large",
+        431 => "Request Header Fields Too Large",
+        _ => "",
+    }
+    if reason == "" { return "" }
+    concat(concat(concat("HTTP/1.1 ", to_str(status)), concat(" ", reason)), "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
+// The next whole request on a connection, head and body, or "" when there is
+// none: then the connection is closed, and a client that sent something else
+// has been told so.
+def next_request(conn: i64) -> str effect net, alloc {
+    val request = iris_http_read_request(conn, 0, MAX_REQUEST_BODY)
+    if request == "" {
+        val refusal = request_refusal(iris_http_request_status())
+        tcp_write(conn, refusal);
+        iris_http_end(conn, len(refusal));
+    }
+    request
+}
+
+// Whether a message ends its connection: with `Connection: close`, or an
+// HTTP/1.0 one without `Connection: keep-alive`.
+def ends_connection(message: &str) -> bool effect alloc, throw {
+    val wish = to_lower(http_header(message, "Connection"))
+    if contains(wish, "close") { return true }
+    val head_end = find(message, "\r\n") ?? len(message)
+    contains(slice(message, 0, head_end), "HTTP/1.0") && !contains(wish, "keep-alive")
+}
+
 // ── Core server loop ─────────────────────────────────────────────────────────
 
 // Start an HTTP/1.1 server on `port`.
-// `handler` is called with the raw request string and must return a raw
-// HTTP response string (use http_response() from std.http to build one).
-// This call blocks indefinitely (single-threaded accept loop).
+// `handler` is called with each whole request (head and body) and must return
+// a raw HTTP response string (use http_response() from std.http to build one).
+// A client may take 30 seconds between two parts of its request, and a body
+// may be 16 MB long, in one piece (`Content-Length`, not chunks); one that is
+// not is refused with 400, 411, 413 or 431.
+// This call blocks indefinitely (single-threaded accept loop); it returns -1
+// when the port cannot be opened.
 pub def http_serve(port: i64, handler: |str| -> str) -> i64 effect net, alloc {
     val listener = tcp_listen(port)
+    // Without a listener every accept fails at once: do not spin on it.
+    if listener < 0 { return -1 }
     loop {
         val conn = tcp_accept(listener)
-        val req = tcp_read(conn)
-        val resp = handler(req)
-        val _ = tcp_write(conn, resp)
-        val _ = tcp_close(conn)
+        if conn < 0 { continue }
+        serve_one(conn, handler)
+    }
+}
+
+// Answers the one request of a connection and closes it.
+def serve_one(conn: i64, handler: |str| -> str) -> unit effect net, alloc {
+    iris_tcp_set_timeout(conn, REQUEST_WAIT_MS, REQUEST_WAIT_MS);
+    val request = next_request(conn)
+    if request != "" {
+        tcp_write(conn, handler(request));
+        iris_http_end(conn, 0);
     }
 }
 
 // Multi-threaded HTTP server: each connection is handled in a new thread.
+// Returns -1 when the port cannot be opened.
 // Effect names are ordinary identifiers, so this row cannot say `spawn` — that
 // is a reserved keyword and the effect-list parser rejects it, which broke every
 // program that brought this module.
 pub def http_serve_mt(port: i64, handler: |str| -> str) -> i64 effect net, thread, alloc {
     val listener = tcp_listen(port)
+    // Without a listener every accept fails at once: do not spin on it.
+    if listener < 0 { return -1 }
     loop {
         val conn = tcp_accept(listener)
-        spawn {
-            val req = tcp_read(conn)
-            val resp = handler(req)
-            val _ = tcp_write(conn, resp)
-            val _ = tcp_close(conn)
-        };
+        if conn < 0 { continue }
+        spawn { serve_one(conn, handler) };
     }
 }
 
 // ── Response helpers ─────────────────────────────────────────────────────────
 
 // Build a 200 OK response with a JSON body.
-pub def json_ok(body: str) -> str effect alloc {
+pub def json_ok(body: &str) -> str effect alloc {
     val len_str = to_str(len(body))
     concat(concat(concat(concat(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ",
@@ -65,7 +128,7 @@ pub def json_ok(body: str) -> str effect alloc {
 }
 
 // Build a 200 OK response with a plain-text body.
-pub def text_ok(body: str) -> str effect alloc {
+pub def text_ok(body: &str) -> str effect alloc {
     val len_str = to_str(len(body))
     concat(concat(concat(concat(
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ",
@@ -73,7 +136,7 @@ pub def text_ok(body: str) -> str effect alloc {
 }
 
 // Build a 400 Bad Request response.
-pub def bad_request(body: str) -> str effect alloc {
+pub def bad_request(body: &str) -> str effect alloc {
     val len_str = to_str(len(body))
     concat(concat(concat(concat(
         "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: ",
@@ -81,7 +144,7 @@ pub def bad_request(body: str) -> str effect alloc {
 }
 
 // Build a 500 Internal Server Error response.
-pub def internal_error(body: str) -> str effect alloc {
+pub def internal_error(body: &str) -> str effect alloc {
     val len_str = to_str(len(body))
     concat(concat(concat(concat(
         "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: ",
@@ -100,7 +163,7 @@ pub def router_new() -> list<str> effect alloc {
 }
 
 // Add a route: method (e.g. "GET"), path (e.g. "/api/predict"), tag.
-pub def router_add(router: list<str>, method: str, path: str, tag: str) -> list<str> effect alloc {
+pub def router_add(router: list<str>, method: &str, path: &str, tag: &str) -> list<str> effect alloc {
     push(router, method);
     push(router, path);
     push(router, tag);
@@ -108,7 +171,7 @@ pub def router_add(router: list<str>, method: str, path: str, tag: str) -> list<
 }
 
 // Look up a route by method + exact path. Returns tag string or "" if not found.
-pub def router_match(router: list<str>, method: str, path: str) -> str effect alloc {
+pub def router_match(router: &list<str>, method: &str, path: &str) -> str effect alloc {
     val n = list_len(router)
     var result = ""
     var i = 0
@@ -121,3 +184,60 @@ pub def router_match(router: list<str>, method: str, path: str) -> str effect al
     }
     result
 }
+
+// ── Persistent Keep-Alive & TLS HTTP/1.1 Servers ─────────────────────────────
+
+// Serve HTTP/1.1 Keep-Alive connections on `port` for up to `max_requests` per connection.
+// Reject nonpositive limits before opening a listener.
+pub def http_serve_keepalive(port: i64, max_requests: i64, handler: |str| -> str) -> i64 effect net, alloc, throw {
+    if max_requests <= 0 { return -1 }
+    val listener = tcp_listen(port);
+    if listener < 0 {
+        return -1
+    }
+    loop {
+        val conn = tcp_accept(listener);
+        if conn < 0 {
+            continue
+        }
+        iris_tcp_set_timeout(conn, REQUEST_WAIT_MS, REQUEST_WAIT_MS);
+        var answered = 0;
+        loop {
+            val request = next_request(conn);
+            if request == "" { break }
+            answered = answered + 1;
+            val last = ends_connection(request);
+            val response = handler(request);
+            tcp_write(conn, response);
+            if last || answered == max_requests || ends_connection(response) {
+                iris_http_end(conn, 0);
+                break
+            }
+        }
+    }
+}
+
+// Serve HTTPS (TLS or mTLS) HTTP/1.1 Keep-Alive requests on an open `TlsListener`.
+pub def http_serve_tls(listener: &TlsListener, max_requests: i64, handler: |str, TlsStream| -> str) -> i64 effect net, alloc, throw {
+    if max_requests <= 0 || listener.handle < 0 { return -1 }
+    loop {
+        val acc = tls_accept(listener);
+        if is_ok(acc) {
+            val stream = acc ?? TlsStream { handle: -1 };
+            iris_tls_set_timeout(stream.handle, REQUEST_WAIT_MS, REQUEST_WAIT_MS);
+            for _ in 0 .. max_requests {
+                val request = iris_http_read_request(stream.handle, 1, MAX_REQUEST_BODY);
+                if request == "" {
+                    tls_write(stream, request_refusal(iris_http_request_status()));
+                    break
+                }
+                val last = ends_connection(request);
+                val response = handler(request, stream);
+                tls_write(stream, response);
+                if last || ends_connection(response) { break }
+            }
+            val _ = tls_close_stream(stream);
+        }
+    }
+}
+

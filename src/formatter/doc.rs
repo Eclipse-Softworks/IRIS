@@ -147,6 +147,51 @@ impl Doc {
     }
 }
 
+/// Whether `doc` can be laid out on one line with nothing deferred: no forced
+/// break, no pre-broken group and no trailing comment waiting for a newline.
+pub fn is_plain_inline(doc: &Doc) -> bool {
+    match doc {
+        Doc::Empty | Doc::Text(_) | Doc::SoftLine | Doc::Line => true,
+        Doc::Verbatim(s) => !s.contains('\n'),
+        Doc::HardLine | Doc::BlankLine | Doc::BreakParent | Doc::LineSuffix(_) => false,
+        Doc::Indent(inner) => is_plain_inline(inner),
+        Doc::IfBreak { broken, flat, .. } => is_plain_inline(broken) && is_plain_inline(flat),
+        Doc::Concat(items) => items.iter().all(is_plain_inline),
+        Doc::Group {
+            contents,
+            should_break,
+            ..
+        } => !*should_break && is_plain_inline(contents),
+    }
+}
+
+/// Whether `doc` ends a line with a trailing `//` comment (a `LineSuffix`
+/// that forces a break) and holds no comment on a line of its own.
+pub fn has_trailing_line_comment(doc: &Doc) -> bool {
+    fn scan(doc: &Doc, suffix: &mut bool, forced: &mut bool, own_line: &mut bool) {
+        match doc {
+            Doc::LineSuffix(_) => *suffix = true,
+            Doc::BreakParent => *forced = true,
+            Doc::HardLine | Doc::BlankLine => *own_line = true,
+            Doc::Concat(items) => {
+                for item in items {
+                    scan(item, suffix, forced, own_line);
+                }
+            }
+            Doc::Indent(inner) => scan(inner, suffix, forced, own_line),
+            Doc::Group { contents, .. } => scan(contents, suffix, forced, own_line),
+            Doc::IfBreak { broken, flat, .. } => {
+                scan(broken, suffix, forced, own_line);
+                scan(flat, suffix, forced, own_line);
+            }
+            _ => {}
+        }
+    }
+    let (mut suffix, mut forced, mut own_line) = (false, false, false);
+    scan(doc, &mut suffix, &mut forced, &mut own_line);
+    suffix && forced && !own_line
+}
+
 /// Propagates forced breaks (`HardLine`, `BlankLine`, `BreakParent`, multi-line
 /// `Verbatim`, or pre-broken child groups) upwards into enclosing `Group` nodes.
 pub fn propagate_breaks(doc: &mut Doc) -> bool {

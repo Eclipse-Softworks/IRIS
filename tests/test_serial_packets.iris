@@ -1,0 +1,98 @@
+// Packets over a serial line (std.serial): the published examples of COBS and of
+// the CRCs, frames in pieces, and requests over a line that loses and damages.
+bring std.serial
+bring std.fs
+record Noisy { reader: PacketReader, out: list<i64>, last: i64, answer: list<i64>, total: i64, acts: i64, bad: f64 }
+def spoil(bytes: &list<i64>, bad: f64) -> list<i64> effect alloc, random {
+    val out: list<i64> = list()
+    if random() < bad { return out }
+    val hurt = random() < bad
+    val at = random_range(0, len(bytes))
+    for i in 0..len(bytes) { list_push(out, if hurt && i == at { bxor(bytes[i], shl(1, random_range(0, 8))) } else { bytes[i] }) }
+    if random() < bad { list_push(out, random_range(1, 256)) }
+    out
+}
+impl Wire for Noisy {
+    def wire_send(self: &mut Noisy, bytes: &list<i64>) -> bool effect fs, alloc {
+        for p in packets_from(&mut self.reader, spoil(bytes, self.bad)) {
+            if p.sequence != self.last {
+                self.last = p.sequence
+                self.acts = self.acts + 1
+                for b in p.payload { self.total = self.total + b }
+                self.answer = packet_encode(Packet { kind: p.kind, sequence: p.sequence, payload: list(self.total % 256, 0, 7) })
+            }
+            for b in spoil(self.answer, self.bad) { list_push(self.out, b) }
+        }
+        true
+    }
+    def wire_receive(self: &mut Noisy, wait_ms: i64) -> list<i64> effect fs, alloc { val o = self.out.clone(); self.out = list(); o }
+}
+def upto(a: i64, b: i64) -> list<i64> effect alloc { val o: list<i64> = list(); for i in a..b { list_push(o, i) }; o }
+def same(a: &list<i64>, b: &list<i64>) -> bool { if len(a) != len(b) { return false }; for i in 0..len(a) { if a[i] != b[i] { return false } }; true }
+def joined(a: list<i64>, b: list<i64>) -> list<i64> effect alloc { for x in b { list_push(a, x) }; a }
+def main() -> i64 {
+    seed(5)
+    val nine = upto(49, 58)
+    assert(crc16(nine) == 0x29B1 && crc32(nine) == 0xCBF43926 && crc16(list(65)) == 0xB915)
+    val plain: list<list<i64>> = [list(0), list(0, 0), list(0, 17, 0), list(17, 34, 0, 51), list(17, 34, 51, 68), list(17, 0, 0, 0), upto(1, 255), upto(0, 255), upto(1, 256), joined(upto(2, 256), list(0)), joined(upto(3, 256), list(0, 1))]
+    val coded: list<list<i64>> = [list(1, 1), list(1, 1, 1), list(1, 2, 17, 1), list(3, 17, 34, 2, 51), list(5, 17, 34, 51, 68), list(2, 17, 1, 1, 1), joined(list(255), upto(1, 255)), joined(list(1, 255), upto(1, 255)), joined(joined(list(255), upto(1, 255)), list(2, 255)), joined(joined(list(255), upto(2, 256)), list(1, 1)), joined(joined(list(254), upto(3, 256)), list(2, 1))]
+    for i in 0..len(plain) {
+        assert(same(cobs_encode(plain[i]), coded[i]), "encoding " + to_str(i))
+        assert(same(unwrap(cobs_decode(coded[i])), plain[i]), "decoding " + to_str(i))
+    }
+    for wrong in [list(0), list(3, 1), list(2, 0), list(256)] { assert(is_err(cobs_decode(wrong))) }
+    // Twenty packets in one stream that comes in pieces of any size.
+    val reader = packet_reader()
+    val stream: list<i64> = list(7, 7, 0)
+    val sent: list<list<i64>> = list()
+    for k in 0..20 {
+        val body: list<i64> = list()
+        for _ in 0..k * 17 { list_push(body, if random() < 0.3 { 0 } else { random_range(0, 256) }) }
+        for b in packet_encode(Packet { kind: k, sequence: 255 - k, payload: body.clone() }) { list_push(stream, b) }
+        list_push(sent, body)
+    }
+    var got = 0
+    var at = 0
+    while at < len(stream) {
+        val part: list<i64> = list()
+        for i in at..min(at + random_range(1, 90), len(stream)) { list_push(part, stream[i]) }
+        at = at + len(part)
+        for p in packets_from(&mut reader, part) {
+            assert(p.kind == got && p.sequence == 255 - got && same(p.payload, sent[got]))
+            got = got + 1
+        }
+    }
+    assert(got == 20 && reader.damaged == 1)
+    // Every single wrong bit is noticed.
+    val good = packet_encode(Packet { kind: 1, sequence: 2, payload: list(3, 0, 5) })
+    for i in 0..len(good) * 8 {
+        val hurt = good.clone()
+        list_set(hurt, i / 8, bxor(hurt[i / 8], shl(1, i % 8)))
+        list_push(hurt, 0)
+        for p in packets_from(&mut packet_reader(), hurt) { assert(false, "a wrong bit went unnoticed") }
+    }
+    val device = Noisy { reader: packet_reader(), out: list(), last: -1, answer: list(), total: 0, acts: 0, bad: 0.15 }
+    val link = packet_link()
+    var expected = 0
+    for i in 0..60 {
+        expected = expected + i
+        assert(same(unwrap(link_ask(&mut link, &mut device, 3, list(i), 50, 60)), list(expected % 256, 0, 7)))
+    }
+    assert(device.acts == 60 && link.resent > 5, "each request is acted on once")
+    val dead = Noisy { reader: packet_reader(), out: list(), last: -1, answer: list(), total: 0, acts: 0, bad: 1.0 }
+    assert(is_err(link_ask(&mut link, &mut dead, 3, list(1), 5, 3)))
+    // All 256 bytes go through a file as they are.
+    val path = f"test_serial_packets_{pid()}.bin"
+    val f = file_open(path, "wb")
+    val out = Serial { file: f, port: "file", baud: 9600 }
+    assert(serial_write_bytes(out, upto(0, 256)) && !serial_write_bytes(out, list(1, 256)))
+    file_close(f)
+    val g = file_open(path, "rb")
+    val back = Serial { file: g, port: "file", baud: 9600 }
+    val first = serial_read_bytes(back, 100, 50)
+    assert(len(first) <= 100 && same(joined(first, serial_read_bytes(back, 4096, 50)), upto(0, 256)))
+    file_close(g)
+    remove_file(path)
+    println("60 requests, " + to_str(link.resent) + " sent again")
+    0
+}

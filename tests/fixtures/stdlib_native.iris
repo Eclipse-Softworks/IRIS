@@ -1,0 +1,39 @@
+// Native runtime contracts when no model was loaded.
+bring std.ml
+bring std.llm
+bring std.tensor
+
+def main() -> i64 {
+    assert(tensor_pool_init(4096) == 0)
+    assert(tensor_pool_destroy() == 0)
+    val data: list<f64> = list()
+    val dims: list<i64> = list()
+    val input = tensor_pair(data, dims)
+    val batch: list<MLTensor> = list()
+    push(batch, input.clone())
+    val missing = "no-such-directory/missing"
+    assert(is_err(local_onnx_model(missing)))
+    val onnx = onnx_load(missing)
+    assert(onnx == 0)
+    assert(onnx_get_input_count(onnx) == 0 && onnx_get_output_count(onnx) == 0)
+    assert(onnx_get_input_name(onnx, 0) == "" && onnx_get_output_name(onnx, 0) == "")
+    val output = onnx_run(onnx, input)
+    assert(len(output.0) == 0 && len(output.1) == 0)
+    assert(len(onnx_run_multi(onnx, batch)) == 0)
+    assert(onnx_free(onnx) == 0)
+    val pt = pytorch_load(missing)
+    assert(pt == 0 && torch_load(missing) == 0)
+    val prediction = pytorch_run(pt, input)
+    assert(len(prediction.0) == 0 && len(torch_run(pt, input).0) == 0)
+    assert(len(pytorch_run_multi(pt, batch)) == 0)
+    val loss = pytorch_train_step(pt, batch, batch, 0.1)
+    assert(loss != loss, "a step that did not run has no loss")
+    assert(pytorch_free(pt) == 0 && torch_free(0) == 0)
+    val tf = tensorflow_load(missing)
+    assert(tf == 0 && tf_load(missing) == 0)
+    val result_tf = tensorflow_run(tf, input)
+    assert(len(result_tf.0) == 0 && len(tf_run(tf, input).0) == 0)
+    assert(len(tensorflow_run_multi(tf, batch)) == 0 && len(tf_run_multi(tf, batch)) == 0)
+    assert(tensorflow_free(tf) == 0 && tf_free(0) == 0)
+    return 0
+}

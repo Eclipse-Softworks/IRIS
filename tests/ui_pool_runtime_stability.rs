@@ -53,7 +53,7 @@ def main() -> i64 effect ffi, io, alloc, throw {
     val sample_json = "{\"station\":\"NRT-01\",\"metrics\":{\"samples\":[10,42,99]}}"
     var last_detached = ""
     for _ in 0..40 {
-        last_detached = run_json_pool_iteration(sample_json)
+        last_detached = run_json_pool_iteration(sample_json.clone())
     }
     assert(last_detached == "NRT-01:42")
 

@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -162,20 +162,45 @@ struct CameraSession {
     shared: Arc<Mutex<CameraSharedState>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
-    neural_bus: Option<Arc<NeuralBus>>,
-    neural_worker: Option<JoinHandle<()>>,
+    /// Started by the first call that asks for detections: other programs that
+    /// use a camera need neither ONNX Runtime nor the model.
+    neural: OnceLock<(Arc<NeuralBus>, Option<JoinHandle<()>>)>,
+}
+
+impl CameraSession {
+    fn neural_bus(&self, cam_id: i64) -> &NeuralBus {
+        let (bus, _) = self.neural.get_or_init(|| {
+            let ready = OrtPoseEngine::global().is_some();
+            let bus = NeuralBus::new(if ready { 1 } else { -1 });
+            if let Ok(mut guard) = self.shared.lock() {
+                guard.neural_bus = Some(Arc::clone(&bus));
+                bus.notify_frame(guard.seq);
+            }
+            let worker = ready.then(|| {
+                spawn_neural_worker(
+                    cam_id,
+                    Arc::clone(&self.shared),
+                    Arc::clone(&self.stop),
+                    Arc::clone(&bus),
+                )
+            });
+            (bus, worker.flatten())
+        });
+        bus
+    }
 }
 
 impl Drop for CameraSession {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(ref bus) = self.neural_bus {
+        let neural = self.neural.take();
+        if let Some((bus, _)) = &neural {
             bus.notify_stop();
         }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
-        if let Some(handle) = self.neural_worker.take() {
+        if let Some((_, Some(handle))) = neural {
             let _ = handle.join();
         }
     }
@@ -219,18 +244,6 @@ impl CameraManager {
             "IRIS Tactical Sim Feed".to_owned(),
         )));
 
-        let nn_status = if synthetic_only {
-            0
-        } else if OrtPoseEngine::global().is_some() {
-            1
-        } else {
-            -1
-        };
-        let neural_bus = (!synthetic_only).then(|| NeuralBus::new(nn_status));
-        if let (Some(ref bus), Ok(mut guard)) = (&neural_bus, shared.lock()) {
-            guard.neural_bus = Some(Arc::clone(bus));
-        }
-
         // Synchronously render one initial frame so immediate headless queries always see valid data.
         render_synthetic_frame(&shared, 0.0);
 
@@ -248,22 +261,13 @@ impl CameraManager {
 
         let _ = rx.recv_timeout(Duration::from_millis(7500));
 
-        let neural_worker = if !synthetic_only && nn_status == 1 {
-            neural_bus.as_ref().and_then(|bus| {
-                spawn_neural_worker(id, Arc::clone(&shared), Arc::clone(&stop), Arc::clone(bus))
-            })
-        } else {
-            None
-        };
-
         self.sessions.insert(
             id,
             CameraSession {
                 shared,
                 stop,
                 worker: Some(handle),
-                neural_bus,
-                neural_worker,
+                neural: OnceLock::new(),
             },
         );
         Ok(id)
@@ -322,15 +326,7 @@ impl CameraManager {
             let _ = write_neural_snapshot_to_buf(&empty, mirror, out_buf);
             return Some(0);
         }
-        let Some(ref bus) = sess.neural_bus else {
-            let unavail = NeuralFrameSnapshot {
-                status: -1,
-                ..Default::default()
-            };
-            let _ = write_neural_snapshot_to_buf(&unavail, mirror, out_buf);
-            return Some(0);
-        };
-        let snap = bus.read_snapshot(wait_ms, target_seq);
+        let snap = sess.neural_bus(cam_id).read_snapshot(wait_ms, target_seq);
         Some(write_neural_snapshot_to_buf(&snap, mirror, out_buf))
     }
 
@@ -406,43 +402,13 @@ impl CameraManager {
         if sw == 0 || sh == 0 || guard.rgba.len() < sh * stride {
             return None;
         }
-        let rgba = &guard.rgba;
-
-        for gy in 0..gh {
-            let y0 = (gy * sh) / gh;
-            let y1 = (((gy + 1) * sh) / gh).max(y0 + 1).min(sh);
-            let span_y = y1 - y0;
-            let sy_a = y0 + span_y / 4;
-            let sy_b = (y0 + (span_y * 3) / 4).min(sh - 1);
-            let row_a = sy_a * stride;
-            let row_b = sy_b * stride;
-            for gx in 0..gw {
-                let src_gx = if mirror { gw - 1 - gx } else { gx };
-                let x0 = (src_gx * sw) / gw;
-                let x1 = (((src_gx + 1) * sw) / gw).max(x0 + 1).min(sw);
-                let span_x = x1 - x0;
-                let sx_a = x0 + span_x / 4;
-                let sx_b = (x0 + (span_x * 3) / 4).min(sw - 1);
-                let p00 = row_a + sx_a * 4;
-                let p01 = row_a + sx_b * 4;
-                let p10 = row_b + sx_a * 4;
-                let p11 = row_b + sx_b * 4;
-                let sr = rgba[p00] as u32 + rgba[p01] as u32 + rgba[p10] as u32 + rgba[p11] as u32;
-                let sg = rgba[p00 + 1] as u32
-                    + rgba[p01 + 1] as u32
-                    + rgba[p10 + 1] as u32
-                    + rgba[p11 + 1] as u32;
-                let sb = rgba[p00 + 2] as u32
-                    + rgba[p01 + 2] as u32
-                    + rgba[p10 + 2] as u32
-                    + rgba[p11 + 2] as u32;
-                let dst = (gy * gw + gx) * 4;
-                out_buf[dst] = (sr >> 2) as u8;
-                out_buf[dst + 1] = (sg >> 2) as u8;
-                out_buf[dst + 2] = (sb >> 2) as u8;
-                out_buf[dst + 3] = 255;
-            }
-        }
+        average_into_grid(
+            &guard.rgba,
+            (sw, sh),
+            (gw, gh),
+            mirror,
+            &mut out_buf[..need],
+        );
         guard.mark_frame_consumed();
         Some(guard.seq)
     }
@@ -693,6 +659,46 @@ pub(crate) fn apply_sensor_tint(r: u8, g: u8, b: u8, tint_mode: i32) -> [u8; 3] 
             SLATE_LUT[luma]
         }
         _ => [r, g, b],
+    }
+}
+
+/// Shrink an RGBA picture to `grid` cells, each the mean of all the pixels that
+/// it covers. A camera's noise differs from pixel to pixel, so the more of them
+/// count, the less of it is left.
+fn average_into_grid(
+    rgba: &[u8],
+    (sw, sh): (usize, usize),
+    (gw, gh): (usize, usize),
+    mirror: bool,
+    out: &mut [u8],
+) {
+    // At least one pixel for each cell, also when the picture is the smaller one.
+    let span = |i: usize, cells: usize, size: usize| {
+        let from = i * size / cells;
+        (from, ((i + 1) * size / cells).max(from + 1).min(size))
+    };
+    let columns: Vec<_> = (0..gw).map(|x| span(x, gw, sw)).collect();
+    let mut sums = vec![[0u32; 3]; gw];
+    for gy in 0..gh {
+        let (y0, y1) = span(gy, gh, sh);
+        sums.fill([0; 3]);
+        for row in rgba.chunks_exact(sw * 4).take(y1).skip(y0) {
+            for (sum, &(x0, x1)) in sums.iter_mut().zip(&columns) {
+                for pixel in row[x0 * 4..x1 * 4].as_chunks::<4>().0 {
+                    for (part, &v) in sum.iter_mut().zip(pixel) {
+                        *part += u32::from(v);
+                    }
+                }
+            }
+        }
+        for (gx, (sum, &(x0, x1))) in sums.iter().zip(&columns).enumerate() {
+            let n = ((x1 - x0) * (y1 - y0)) as u32;
+            let at = (gy * gw + if mirror { gw - 1 - gx } else { gx }) * 4;
+            for (k, &part) in sum.iter().enumerate() {
+                out[at + k] = ((part + n / 2) / n) as u8;
+            }
+            out[at + 3] = 255;
+        }
     }
 }
 
@@ -2791,4 +2797,64 @@ startCam();
 </script>
 </body>
 </html>"#;
+}
+
+#[cfg(test)]
+mod shrinking {
+    use super::average_into_grid;
+
+    fn shrunk(rgba: &[u8], from: (usize, usize), to: (usize, usize), mirror: bool) -> Vec<u8> {
+        let mut out = vec![7; to.0 * to.1 * 4];
+        average_into_grid(rgba, from, to, mirror, &mut out);
+        out
+    }
+
+    #[test]
+    fn a_cell_is_the_mean_of_all_its_pixels() {
+        // Two cells of 2 by 2 pixels.
+        let red = [10, 20, 90, 91, 30, 40, 94, 95];
+        let rgba: Vec<u8> = red.iter().flat_map(|&r| [r, 0, 200, 0]).collect();
+        assert_eq!(
+            shrunk(&rgba, (4, 2), (2, 1), false),
+            [25, 0, 200, 255, 93, 0, 200, 255]
+        );
+        assert_eq!(
+            shrunk(&rgba, (4, 2), (2, 1), true),
+            [93, 0, 200, 255, 25, 0, 200, 255]
+        );
+    }
+
+    #[test]
+    fn a_picture_smaller_than_the_grid_is_repeated() {
+        let rgba = [1, 2, 3, 0, 5, 6, 7, 0];
+        let out = shrunk(&rgba, (2, 1), (4, 2), false);
+        let row = [1, 2, 3, 255, 1, 2, 3, 255, 5, 6, 7, 255, 5, 6, 7, 255];
+        assert_eq!(out, [row, row].concat());
+    }
+
+    #[test]
+    fn the_noise_of_a_camera_is_averaged_away() {
+        let (w, h) = (1280, 720);
+        let mut seed = 1u32;
+        let rgba: Vec<u8> = (0..w * h * 4)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                100 + ((seed >> 16) % 41) as u8
+            })
+            .collect();
+        let out = shrunk(&rgba, (w, h), (192, 108), false);
+        let off = |v: &[u8]| {
+            let total: f64 = v.iter().map(|&v| (f64::from(v) - 120.0).powi(2)).sum();
+            (total / v.len() as f64).sqrt()
+        };
+        let red = |v: &[u8]| {
+            v.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[0])
+                .collect::<Vec<_>>()
+        };
+        let (before, after) = (off(&red(&rgba)), off(&red(&out)));
+        assert!(before > 11.0 && after < 2.2, "{before} {after}");
+    }
 }

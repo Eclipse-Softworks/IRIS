@@ -1,0 +1,227 @@
+Which operators each type has.
+
+=== lists are joined and compared, and nothing else
+--- main.iris
+def main() -> i64 {
+    val a: list<i64> = [1, 2]
+    val b: list<i64> = [3]
+    println(a + b)
+    println(a == b)
+    val c: list<i64> = [1, 2, 3]
+    println(a + b == c)
+    0
+}
+--- prints
+[1, 2, 3]
+false
+true
+
+=== lists have no difference
+--- main.iris
+def main() -> i64 {
+    val a: list<i64> = [1, 2]
+    println(a - a)
+    0
+}
+--- refused
+E0202 at 3:13: `list<i64>` has no `-`
+
+=== lists have no order
+--- main.iris
+def main() -> i64 {
+    val a: list<i64> = [1, 2]
+    println(a < a)
+    0
+}
+--- refused
+E0202 at 3:13: `list<i64>` has no order, so no `<` or `>`
+
+=== a map has no arithmetic
+--- main.iris
+def main() -> i64 {
+    val m: map<str, i64> = map()
+    println(m + m)
+    0
+}
+--- refused
+E0202 at 3:13: `map<str, i64>` has no `+`
+
+=== an option has no arithmetic
+--- main.iris
+def main() -> i64 { println(some(1) + some(2)); 0 }
+--- refused
+E0202 at 1:29: `option<i64>` has no `+`
+
+=== a tuple has no arithmetic
+--- main.iris
+def main() -> i64 { println((1, 2) + (3, 4)); 0 }
+--- refused
+E0202 at 1:29: `(i64, i64)` has no `+`
+
+=== a bool has no arithmetic
+--- main.iris
+def main() -> i64 { println(true + false); 0 }
+--- refused
+E0202 at 1:29: `bool` has no `+`
+
+=== a str is joined, repeated, compared and ordered
+--- main.iris
+def main() -> i64 {
+    println("ab" + "c")
+    println("ab" * 3)
+    println("ab" == "ab")
+    println("ab" < "b")
+    0
+}
+--- prints
+abc
+ababab
+true
+true
+
+=== a str has no difference
+--- main.iris
+def main() -> i64 { println("ab" - "b"); 0 }
+--- refused
+E0202 at 1:29: `str` has no `-`
+
+=== choices without payload are ordered as declared
+--- main.iris
+choice Level { Low, Middle, High }
+def main() -> i64 {
+    println(Level.Low < Level.High)
+    println(Level.High <= Level.Middle)
+    println(Level.Middle == Level.Middle)
+    0
+}
+--- prints
+true
+false
+true
+
+=== a choice with a payload has no order
+--- main.iris
+choice Shape { Dot, Circle(f64) }
+def main() -> i64 {
+    println(Shape.Circle(1.0) == Shape.Circle(1.0))
+    println(Shape.Dot < Shape.Circle(1.0))
+    0
+}
+--- refused
+E0202 at 4:13: `Shape` has no order, so no `<` or `>`
+
+=== functions cannot be compared
+--- main.iris
+def main() -> i64 {
+    val f = |x: i64| x
+    println(f == f)
+    0
+}
+--- refused
+E0202 at 3:13: `fn(i64) -> i64` has no `==`
+
+=== channels cannot be compared
+--- main.iris
+def main() -> i64 {
+    val c: chan<i64> = channel()
+    println(c == c)
+    0
+}
+--- refused
+E0202 at 3:13: `chan<i64>` has no `==`
+
+=== a record that holds a function cannot be compared
+--- main.iris
+record Job { id: i64, run: |i64| -> i64 }
+def main() -> i64 {
+    val a = Job { id: 1, run: |x: i64| x }
+    val b = Job { id: 1, run: |x: i64| x }
+    println(a == b)
+    0
+}
+--- refused
+E0202 at 5:13: `Job` has no `==`: it holds `fn(i64) -> i64`, which has none
+
+=== an unsigned number has no negation
+--- main.iris
+def main() -> i64 {
+    val a: u32 = 5
+    println(-a)
+    0
+}
+--- refused
+E0202 at 3:13: `u32` has no negative numbers, so no `-x`
+
+=== a grad works with numbers on either side
+--- main.iris
+def main() -> i64 {
+    val x = grad(3.0)
+    println(x * 2.0 + 1.0)
+    println(1.0 - x)
+    println(6.0 / x)
+    println(-x)
+    println(x > 2.0)
+    println(x == 3.0)
+    0
+}
+--- prints
+grad(7, 2)
+grad(-2, -1)
+grad(2, -0.6666666666666666)
+grad(-3, -1)
+true
+true
+
+=== a grad has no remainder
+--- main.iris
+def main() -> i64 {
+    val x = grad(3.0)
+    println(x % 2.0)
+    0
+}
+--- refused
+E0202 at 3:13: `grad<f64>` has no `%`
+
+=== a type of the program has the operators it implements
+--- main.iris
+record V { x: i64 }
+impl Add for V { def add(self: V, other: V) -> V { V { x: self.x + other.x } } }
+def main() -> i64 { println((V { x: 1 } + V { x: 2 }).x); 0 }
+--- prints
+3
+
+=== a type of the program has no other operators
+--- main.iris
+record V { x: i64 }
+impl Add for V { def add(self: V, other: V) -> V { V { x: self.x + other.x } } }
+def main() -> i64 { println((V { x: 1 } - V { x: 2 }).x); 0 }
+--- refused
+E0202 at 3:30: `V` has no `-`
+
+=== which operator comes first
+--- main.iris
+def main() -> i64 {
+    var x = 5
+    val r = &mut x
+    *r = *r * 2 + 1
+    val none_yet: option<i64> = none
+    println(to_str(x) + " " + to_str(2 * 2.9 to i64) + " " + to_str((2.0 * 2.9) to i64) + " " + to_str(-2.9 to i64))
+    println(to_str(-2 * 3 + 10 / 4 - 7 % 4) + " " + to_str(!false && 1 + 1 == 2) + " " + to_str(true || false && false))
+    println(to_str(10 * none_yet ?? 2 + 1) + " " + to_str(some(4) ?? 2 + 1))
+    0
+}
+--- prints
+11 4 5 -2
+-7 true true
+30 4
+
+=== every wrong operator is reported
+--- main.iris
+def main() -> i64 {
+    val a = "x" - "y"
+    val b = true * false
+    0
+}
+--- refused
+E0202 at 2:13: `str` has no `-`
+E0202 at 3:13: `bool` has no `*`

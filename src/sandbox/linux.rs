@@ -17,7 +17,10 @@
 //! Requires Landlock (Linux 5.13+, enabled in the LSM list). Without it the
 //! backend reports itself unavailable and launches nothing -- fail closed.
 
-use super::unix::{apply_common_limits, platform_error, supervise, Sample, WorkDir};
+pub(super) use super::unix::PipedSession;
+use super::unix::{
+    apply_common_limits, apply_piped_limits, platform_error, supervise, Sample, WorkDir,
+};
 use super::{CommandSpec, ResourceLimits, SandboxAvailability, SandboxError, SandboxRunOutput};
 
 use std::ffi::CString;
@@ -240,6 +243,7 @@ fn elf_interpreter(binary: &Path) -> Option<PathBuf> {
 
 const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JEQ_K: u16 = 0x15;
+#[cfg(target_arch = "x86_64")]
 const BPF_JGE_K: u16 = 0x35;
 const BPF_JSET_K: u16 = 0x45;
 const BPF_RET_K: u16 = 0x06;
@@ -388,14 +392,17 @@ impl Filter {
 
 // ── Running the worker ───────────────────────────────────────────────────────
 
+fn required_landlock_abi() -> Result<i32, SandboxError> {
+    landlock_abi()
+        .map_err(|error| SandboxError::Unavailable(format!("Landlock is not available: {error}")))
+}
+
 pub(super) fn run(
     command: &CommandSpec,
     limits: ResourceLimits,
 ) -> Result<SandboxRunOutput, SandboxError> {
     limits.validate().map_err(SandboxError::InvalidLimits)?;
-    let abi = landlock_abi().map_err(|error| {
-        SandboxError::Unavailable(format!("Landlock is not available: {error}"))
-    })?;
+    let abi = required_landlock_abi()?;
     // The only place the worker may write, and the only binary it may run.
     let work = WorkDir::stage(command.executable())?;
 
@@ -490,6 +497,93 @@ pub(super) fn run(
     });
     drop(work);
     result
+}
+
+pub(super) fn spawn_piped(
+    command: &CommandSpec,
+    limits: ResourceLimits,
+) -> Result<PipedSession, SandboxError> {
+    limits.validate().map_err(SandboxError::InvalidLimits)?;
+    let abi = required_landlock_abi()?;
+    let work = WorkDir::stage(command.executable())?;
+
+    let ruleset = Ruleset::new(abi)?;
+    let read = ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR;
+    for dir in [
+        "/usr",
+        "/lib",
+        "/lib64",
+        "/lib32",
+        "/etc",
+        "/sys/devices/system/cpu",
+    ] {
+        ruleset.allow(Path::new(dir), read)?;
+    }
+    ruleset.allow(
+        Path::new("/dev/null"),
+        ACCESS_FS_READ_FILE | ACCESS_FS_WRITE_FILE,
+    )?;
+    ruleset.allow(Path::new("/dev/urandom"), ACCESS_FS_READ_FILE)?;
+    let mut scratch = read
+        | ACCESS_FS_WRITE_FILE
+        | ACCESS_FS_REMOVE_FILE
+        | ACCESS_FS_REMOVE_DIR
+        | ACCESS_FS_MAKE_REG
+        | ACCESS_FS_MAKE_DIR;
+    if abi >= 3 {
+        scratch |= ACCESS_FS_TRUNCATE;
+    }
+    ruleset.allow(&work.path, scratch)?;
+    ruleset.allow(&work.worker, ACCESS_FS_EXECUTE | ACCESS_FS_READ_FILE)?;
+    if let Some(interpreter) = elf_interpreter(&work.worker) {
+        ruleset.allow(&interpreter, ACCESS_FS_EXECUTE | ACCESS_FS_READ_FILE)?;
+    }
+    let ruleset_fd = ruleset.fd.as_raw_fd();
+
+    let mut process = Command::new(&work.worker);
+    process
+        .args(command.arguments())
+        .current_dir(&work.path)
+        .env_clear()
+        .env("MALLOC_ARENA_MAX", "2")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: runs in the forked child before exec; only async-signal-safe syscalls.
+    unsafe {
+        process.pre_exec(move || {
+            apply_piped_limits(&limits)?;
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
+                || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0u32) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let filter = Filter::build(libc::getpid() as u32);
+            let program = libc::sock_fprog {
+                len: filter.len as u16,
+                filter: filter.code.as_ptr() as *mut libc::sock_filter,
+            };
+            if libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+                &program as *const libc::sock_fprog,
+                0,
+                0,
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = process
+        .spawn()
+        .map_err(|error| platform_error("start piped sandboxed worker", error))?;
+    drop(ruleset);
+    Ok(PipedSession::from_child(child, work, limits))
 }
 
 /// User + system CPU time of a running process, from `/proc/<pid>/stat`.

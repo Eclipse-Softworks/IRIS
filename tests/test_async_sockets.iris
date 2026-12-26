@@ -7,6 +7,7 @@
 // client is answered while the slow one is still quiet.
 
 bring std.net
+bring std.async
 
 record Listening { listener: TcpListener, port: i64 }
 
@@ -39,22 +40,24 @@ def fast_client(port: i64, replies: chan<str>) -> i64 {
     0
 }
 
-async def handle(conn: TcpStream, log: list<str>) -> i64 {
-    val r = await tcp_read_async(conn, 100);
+async def handle(conn: TcpStream, log: chan<i64>) -> i64 {
+    val r = await tcp_read_async(conn.clone(), 100);
     val msg = unwrap(r);
-    push(log, msg);
+    assert(msg == "fast" || msg == "slow");
+    send(log, if msg == "fast" { 1 } else { 2 });
     unwrap(tcp_write_all_checked(conn, "echo " + msg));
     tcp_close_checked(conn);
     0
 }
 
-async def serve(listener: TcpListener, log: list<str>) -> i64 {
-    val a = await tcp_accept_async(listener, 5000, 5000);
+async def serve(listener: TcpListener, log: chan<i64>) -> i64 {
+    val a = await tcp_accept_async(listener.clone(), 5000, 5000);
     val first = handle(unwrap(a), log);
-    val b = await tcp_accept_async(listener, 5000, 5000);
+    val b = await tcp_accept_async(listener.clone(), 5000, 5000);
     val second = handle(unwrap(b), log);
     val x = await first;
     val y = await second;
+    tcp_close_listener(listener);
     x + y
 }
 
@@ -63,19 +66,21 @@ def main() -> i64 {
     val listener = bound.listener;
     val port = bound.port;
     val replies: chan<str> = channel();
-    spawn { slow_client(port, replies) };
-    spawn { fast_client(port, replies) };
-    val log: list<str> = list();
+    val clients = task_group();
+    spawn(clients) { slow_client(port, replies) };
+    spawn(clients) { fast_client(port, replies) };
+    val log: chan<i64> = channel();
     val served = await serve(listener, log);
     assert(served == 0);
-    assert(list_len(log) == 2);
-    assert(list_get(log, 0) == "fast");
-    assert(list_get(log, 1) == "slow");
+    assert(recv(log) == 1);
+    assert(recv(log) == 2);
+    assert(is_none(try_recv(log)));
     val r1 = recv(replies);
     val r2 = recv(replies);
+    // A reply can arrive before its client has closed the connection.
+    task_group_join(clients);
     assert(r1 == "echo fast");
     assert(r2 == "echo slow");
-    tcp_close_listener(listener);
     println("async sockets ok");
     return 0
 }

@@ -230,6 +230,14 @@ fn bug_report_collects_the_program_and_the_compiler_output() {
     }
     let report = std::fs::read_to_string(out_dir.join("REPORT.md")).unwrap();
     assert!(report.contains("cannot find `undefined_thing`"), "{report}");
+    // The report is made to be shared: it does not name the user's folder.
+    let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    if let Ok(home) = home.as_deref().map(|h| h.trim_end_matches(['/', '\\'])) {
+        for f in ["REPORT.md", "compile.txt", "environment.txt"] {
+            let shared = std::fs::read_to_string(out_dir.join(f)).unwrap();
+            assert!(home.len() < 2 || !shared.contains(home), "{f}:\n{shared}");
+        }
+    }
     assert!(report.contains("contains your source code"), "{report}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -296,4 +304,112 @@ fn completions_generates_scripts_for_all_shells() {
         assert!(out.contains(marker), "{shell} missing `{marker}`:\n{out}");
         assert!(out.contains("doctor"), "{shell} missing `doctor`");
     }
+}
+
+#[test]
+fn no_command_replaces_the_file_it_reads() {
+    let dir = scratch("own_source");
+    let source = "def main() -> i64 {\n    0\n}\n";
+    let file = dir.join("app.iris");
+    std::fs::write(&file, source).unwrap();
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    let other_name = PathBuf::from("sub").join("..").join("app.iris");
+    for args in [
+        &["build", "app.iris", "-o"][..],
+        &["--emit", "ir", "app.iris", "-o"],
+        &["docs", "app.iris", "-o"],
+        &["bindgen", "app.iris", "-o"],
+    ] {
+        let out = iris()
+            .current_dir(&dir)
+            .args(args)
+            .arg(&other_name)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}: {}", text(&out));
+        assert!(text(&out).contains("is the source file"), "{}", text(&out));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
+    }
+    // A program gets a name that the system can start, and the message has it.
+    let out = iris()
+        .current_dir(&dir)
+        .args(["build", "app.iris", "-o", "tool"])
+        .output()
+        .unwrap();
+    let made = format!("tool{}", std::env::consts::EXE_SUFFIX);
+    assert!(text(&out).trim_end().ends_with(&made), "{}", text(&out));
+    assert!(dir.join(made).is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_named() {
+    let dir = scratch("unreadable");
+    std::fs::write(
+        dir.join("latin.iris"),
+        b"def main() -> i64 { 0 } // caf\xe9\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app.iris"),
+        "bring \"latin.iris\"\ndef main() -> i64 { 0 }\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("folder")).unwrap();
+    for args in [
+        &["run", "none.iris"][..],
+        &["build", "none.iris"],
+        &["check", "none.iris"],
+        &["profile", "none.iris"],
+        &["bench", "none.iris"],
+        &["bundle", "none.iris"],
+        &["--emit", "ir", "none.iris"],
+        &["embedded", "none.iris", "--target", "esp32"],
+        &["run", "latin.iris"],
+        &["run", "app.iris"],
+        &["run", "folder"],
+    ] {
+        let o = iris().current_dir(&dir).args(args).output().unwrap();
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {}", text(&o));
+        let name = match args {
+            ["run", "app.iris"] => "latin.iris",
+            ["run", "folder"] => "`folder` is a folder",
+            _ => args.iter().find(|a| a.ends_with(".iris")).unwrap(),
+        };
+        assert!(text(&o).contains(name), "{args:?}: {}", text(&o));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `iris .. | head`: once nobody reads its output, `iris` ends without a word.
+#[test]
+fn a_reader_that_leaves_is_not_an_error() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Stdio;
+    let mut iris = Command::new(env!("CARGO_BIN_EXE_iris"))
+        .arg("repl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run iris");
+    iris.stdin
+        .take()
+        .unwrap()
+        .write_all(b"for i in 0..30000 { println(i) }\n")
+        .unwrap();
+    let mut first = String::new();
+    BufReader::new(iris.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    assert_eq!(first.trim(), "0");
+    let mut errors = String::new();
+    iris.stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut errors)
+        .unwrap();
+    assert_eq!(iris.wait().unwrap().code(), Some(141), "{errors}");
+    assert!(!errors.contains("panicked"), "{errors}");
+    assert!(!errors.contains("failed printing"), "{errors}");
 }

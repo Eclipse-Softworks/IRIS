@@ -1,16 +1,13 @@
-//! Profiling infrastructure for IRIS programs.
-//!
-//! `iris profile <file.iris>` runs an IRIS program with instrumentation,
-//! collecting per-function timing, call counts, and instruction counts.
-//! Outputs a flame graph (folded stack format) and human-readable summary.
+//! `iris profile`: runs a program in the interpreter and measures each
+//! function: calls, time with and without the functions it calls, and
+//! instructions. Gives a table, folded stacks and a flame graph.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::time::Instant;
 
-// ---------------------------------------------------------------------------
-// Profile Data Structures
-// ---------------------------------------------------------------------------
+use crate::error::Error;
 
 /// Timing and count data for a single function.
 #[derive(Debug, Clone, Default)]
@@ -19,19 +16,13 @@ pub struct FunctionProfile {
     pub name: String,
     /// Number of times this function was called.
     pub call_count: u64,
-    /// Total time spent in this function (inclusive), in microseconds.
+    /// Time from entry to exit in microseconds. A function that calls itself
+    /// counts from its outermost call.
     pub total_us: u64,
-    /// Time spent in this function alone (exclusive), in microseconds.
+    /// The part of `total_us` outside the functions that it calls.
     pub self_us: u64,
     /// Number of IR instructions executed in this function.
     pub instr_count: u64,
-}
-
-/// A single frame in a call stack sample.
-#[derive(Debug, Clone)]
-pub struct StackFrame {
-    pub func_name: String,
-    pub enter_time: Instant,
 }
 
 /// Accumulated profiling data for an entire program run.
@@ -39,8 +30,8 @@ pub struct StackFrame {
 pub struct ProfileResult {
     /// Per-function profiles, keyed by function name.
     pub functions: HashMap<String, FunctionProfile>,
-    /// Folded stack traces for flame graph generation.
-    /// Each entry is (stack_trace_string, count).
+    /// For each path of calls, as in `main;run;step`, the nanoseconds spent in
+    /// its last function itself.
     pub folded_stacks: HashMap<String, u64>,
     /// Total program wall-clock time in microseconds.
     pub total_program_us: u64,
@@ -48,21 +39,43 @@ pub struct ProfileResult {
     pub total_instructions: u64,
 }
 
-/// A profiling session that tracks the call stack during execution.
+#[derive(Debug, Default)]
+struct Function {
+    name: String,
+    calls: u64,
+    total_ns: u64,
+    self_ns: u64,
+    instructions: u64,
+    /// Its calls that have not returned.
+    open: u32,
+}
+
+/// A function as reached through one path of calls.
+#[derive(Debug)]
+struct Node {
+    function: usize,
+    caller: Option<usize>,
+    self_ns: u64,
+}
+
+#[derive(Debug)]
+struct Call {
+    node: usize,
+    entered: Instant,
+    in_callees_ns: u64,
+}
+
+/// Follows the calls of a program while it runs.
 #[derive(Debug)]
 pub struct Profiler {
-    /// Current call stack.
-    stack: Vec<StackFrame>,
-    /// Per-function data.
-    functions: HashMap<String, FunctionProfile>,
-    /// Folded stack samples.
-    folded_stacks: HashMap<String, u64>,
-    /// Program start time.
-    start_time: Instant,
-    /// Total instructions executed.
+    functions: Vec<Function>,
+    by_name: HashMap<String, usize>,
+    nodes: Vec<Node>,
+    /// The node for a function called from a node.
+    by_caller: HashMap<(Option<usize>, usize), usize>,
+    stack: Vec<Call>,
+    started: Instant,
     total_instructions: u64,
-    /// Whether profiling is active.
-    active: bool,
 }
 
 impl Default for Profiler {
@@ -74,279 +87,261 @@ impl Default for Profiler {
 impl Profiler {
     pub fn new() -> Self {
         Self {
+            functions: Vec::new(),
+            by_name: HashMap::new(),
+            nodes: Vec::new(),
+            by_caller: HashMap::new(),
             stack: Vec::new(),
-            functions: HashMap::new(),
-            folded_stacks: HashMap::new(),
-            start_time: Instant::now(),
+            started: Instant::now(),
             total_instructions: 0,
-            active: true,
         }
     }
 
     /// Record a function entry.
     pub fn enter_function(&mut self, name: &str) {
-        if !self.active {
-            return;
-        }
-        self.stack.push(StackFrame {
-            func_name: name.to_string(),
-            enter_time: Instant::now(),
-        });
-
-        let entry = self
-            .functions
-            .entry(name.to_string())
-            .or_insert_with(|| FunctionProfile {
-                name: name.to_string(),
-                ..Default::default()
+        let function = match self.by_name.get(name) {
+            Some(&known) => known,
+            None => {
+                self.functions.push(Function {
+                    name: name.to_owned(),
+                    ..Default::default()
+                });
+                self.by_name
+                    .insert(name.to_owned(), self.functions.len() - 1);
+                self.functions.len() - 1
+            }
+        };
+        self.functions[function].calls += 1;
+        self.functions[function].open += 1;
+        let caller = self.stack.last().map(|call| call.node);
+        let nodes = &mut self.nodes;
+        let node = *self.by_caller.entry((caller, function)).or_insert_with(|| {
+            nodes.push(Node {
+                function,
+                caller,
+                self_ns: 0,
             });
-        entry.call_count += 1;
+            nodes.len() - 1
+        });
+        self.stack.push(Call {
+            node,
+            entered: Instant::now(),
+            in_callees_ns: 0,
+        });
     }
 
-    /// Record a function exit. Returns the time spent in this invocation.
+    /// Record the exit of the function entered last. Returns the microseconds
+    /// spent in this call.
     pub fn exit_function(&mut self, name: &str) -> u64 {
-        if !self.active {
+        let Some(call) = self.stack.pop() else {
             return 0;
-        }
-
-        let elapsed_us = if let Some(frame) = self.stack.pop() {
-            let us = frame.enter_time.elapsed().as_micros() as u64;
-
-            // Record folded stack trace for flame graph.
-            let stack_str: String = self
-                .stack
-                .iter()
-                .map(|f| f.func_name.as_str())
-                .chain(std::iter::once(name))
-                .collect::<Vec<_>>()
-                .join(";");
-            *self.folded_stacks.entry(stack_str).or_insert(0) += 1;
-
-            // Update function timing.
-            if let Some(entry) = self.functions.get_mut(name) {
-                entry.total_us += us;
-            }
-
-            us
-        } else {
-            0
         };
-
-        // Compute self-time: subtract the time of immediate callee from parent.
-        if let Some(_parent_frame) = self.stack.last() {
-            if let Some(_parent) = self.functions.get_mut(&_parent_frame.func_name) {
-                // This is approximate: we credit the parent's self_us later in finalize.
-            }
+        let elapsed = call.entered.elapsed().as_nanos() as u64;
+        let own = elapsed.saturating_sub(call.in_callees_ns);
+        let node = &mut self.nodes[call.node];
+        node.self_ns += own;
+        let function = &mut self.functions[node.function];
+        debug_assert_eq!(function.name, name);
+        function.self_ns += own;
+        function.open -= 1;
+        if function.open == 0 {
+            function.total_ns += elapsed;
         }
-
-        elapsed_us
+        if let Some(caller) = self.stack.last_mut() {
+            caller.in_callees_ns += elapsed;
+        }
+        elapsed / 1000
     }
 
     /// Record IR instruction execution.
     pub fn record_instruction(&mut self) {
-        if !self.active {
-            return;
-        }
         self.total_instructions += 1;
-        if let Some(frame) = self.stack.last() {
-            if let Some(entry) = self.functions.get_mut(&frame.func_name) {
-                entry.instr_count += 1;
-            }
+        if let Some(call) = self.stack.last() {
+            self.functions[self.nodes[call.node].function].instructions += 1;
         }
     }
 
-    /// Finalize the profiling session and produce a result.
+    /// Ends the calls that are still open, as when a program calls `exit`, and
+    /// gives what was measured.
     pub fn finalize(&mut self) -> ProfileResult {
-        let total_program_us = self.start_time.elapsed().as_micros() as u64;
-
-        // Compute self-time: total_us minus time spent in callees.
-        // For simplicity, self_us = total_us for leaf functions and
-        // approximate for non-leaf.
-        let mut callee_time: HashMap<String, u64> = HashMap::new();
-        for (stack, count) in &self.folded_stacks {
-            let parts: Vec<&str> = stack.split(';').collect();
-            if parts.len() >= 2 {
-                let parent = parts[parts.len() - 2];
-                // Each stack sample represents ~1 unit of callee time.
-                *callee_time.entry(parent.to_string()).or_insert(0) += count;
-            }
+        while let Some(call) = self.stack.last() {
+            let name = self.functions[self.nodes[call.node].function].name.clone();
+            self.exit_function(&name);
         }
-
-        for (name, profile) in &mut self.functions {
-            let deduct = callee_time.get(name).copied().unwrap_or(0);
-            // Self-time = total minus estimated callee time
-            // (scaled by average call duration).
-            if profile.call_count > 0 && deduct > 0 {
-                let avg_us = profile.total_us / profile.call_count;
-                let estimated_callee_us = deduct.saturating_mul(avg_us / profile.call_count.max(1));
-                profile.self_us = profile.total_us.saturating_sub(estimated_callee_us);
-            } else {
-                profile.self_us = profile.total_us;
+        let mut folded_stacks = HashMap::new();
+        for node in &self.nodes {
+            let mut path = vec![self.functions[node.function].name.as_str()];
+            let mut caller = node.caller;
+            while let Some(at) = caller {
+                path.push(self.functions[self.nodes[at].function].name.as_str());
+                caller = self.nodes[at].caller;
             }
+            path.reverse();
+            folded_stacks.insert(path.join(";"), node.self_ns);
         }
-
+        let profile = |f: &Function| FunctionProfile {
+            name: f.name.clone(),
+            call_count: f.calls,
+            total_us: f.total_ns / 1000,
+            self_us: f.self_ns / 1000,
+            instr_count: f.instructions,
+        };
         ProfileResult {
-            functions: self.functions.clone(),
-            folded_stacks: self.folded_stacks.clone(),
-            total_program_us,
+            functions: self
+                .functions
+                .iter()
+                .map(|f| (f.name.clone(), profile(f)))
+                .collect(),
+            folded_stacks,
+            total_program_us: self.started.elapsed().as_micros() as u64,
             total_instructions: self.total_instructions,
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Output Formatters
-// ---------------------------------------------------------------------------
+/// One box of the flame graph: a function, and what it called.
+#[derive(Default)]
+struct Flame<'a> {
+    self_ns: u64,
+    callees: BTreeMap<&'a str, Flame<'a>>,
+}
+
+impl Flame<'_> {
+    fn total_ns(&self) -> u64 {
+        self.self_ns + self.callees.values().map(Flame::total_ns).sum::<u64>()
+    }
+
+    fn depth(&self) -> u32 {
+        self.callees
+            .values()
+            .map(|c| 1 + c.depth())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Draws the callees from `x` on, each as wide as its share of the time.
+    fn draw(&self, x: f64, depth: u32, page: &FlamePage, svg: &mut String) {
+        const COLORS: [&str; 5] = ["#ff8a5c", "#ffa94d", "#ffc04d", "#ffd166", "#f7b267"];
+        let mut x = x;
+        for (name, callee) in &self.callees {
+            let ns = callee.total_ns();
+            let width = ns as f64 * page.per_ns;
+            // Narrower boxes cannot be seen or pointed at.
+            if width >= 0.5 {
+                let y = page.height - 20 - (depth + 1) * ROW;
+                let color = COLORS[name.bytes().map(usize::from).sum::<usize>() % COLORS.len()];
+                let percent = width / WIDTH * 100.0;
+                let time = format_time(ns / 1000);
+                svg.push_str(&format!(
+                    "<rect x='{x:.1}' y='{y}' width='{width:.1}' height='{}' fill='{color}' \
+                     stroke='#fff' stroke-width='0.5'><title>{} ({time}, {percent:.1}%)</title></rect>\n",
+                    ROW - 1,
+                    escape_xml(name),
+                ));
+                if width > 40.0 {
+                    let label = truncate_name(name, (width / 7.0) as usize);
+                    svg.push_str(&format!(
+                        "<text x='{:.1}' y='{}'>{}</text>\n",
+                        x + 2.0,
+                        y + 13,
+                        escape_xml(&label)
+                    ));
+                }
+                callee.draw(x, depth + 1, page, svg);
+            }
+            x += width;
+        }
+    }
+}
+
+const WIDTH: f64 = 1200.0;
+/// The height of one call in the flame graph.
+const ROW: u32 = 18;
+
+struct FlamePage {
+    height: u32,
+    /// How wide a nanosecond is.
+    per_ns: f64,
+}
 
 impl ProfileResult {
-    /// Generate folded stack format for flame graph tools (e.g., flamegraph.pl, speedscope).
+    /// One line for each path of calls, with the nanoseconds spent in its last
+    /// function itself: the format of flamegraph.pl and speedscope.
     pub fn to_folded_stacks(&self) -> String {
         let mut lines: Vec<String> = self
             .folded_stacks
             .iter()
-            .map(|(stack, count)| format!("{} {}", stack, count))
+            .map(|(stack, ns)| format!("{stack} {ns}\n"))
             .collect();
         lines.sort();
-        lines.join("\n") + "\n"
+        lines.concat()
     }
 
     /// Generate a human-readable summary table.
     pub fn summary(&self) -> String {
-        let mut out = String::new();
-        out.push_str("═══════════════════════════════════════════════════════════════════════\n");
-        out.push_str(" IRIS Profile Report\n");
-        out.push_str("═══════════════════════════════════════════════════════════════════════\n\n");
-        out.push_str(&format!(
-            " Total time:         {}\n",
-            format_time(self.total_program_us)
-        ));
-        out.push_str(&format!(
-            " Total instructions: {}\n\n",
-            self.total_instructions
-        ));
-
-        // Sort functions by total_us descending.
+        const SHOWN: usize = 40;
         let mut funcs: Vec<&FunctionProfile> = self.functions.values().collect();
-        funcs.sort_by_key(|b| std::cmp::Reverse(b.total_us));
-
-        out.push_str(&format!(
-            " {:<30} {:>8} {:>12} {:>12} {:>12}\n",
-            "Function", "Calls", "Total", "Self", "Instrs"
-        ));
-        out.push_str(&format!(" {}\n", "─".repeat(78)));
-
-        for fp in &funcs {
-            let pct = if self.total_program_us > 0 {
-                (fp.total_us as f64 / self.total_program_us as f64) * 100.0
-            } else {
-                0.0
-            };
+        funcs.sort_by(|a, b| (b.total_us, &a.name).cmp(&(a.total_us, &b.name)));
+        let longest = funcs.iter().take(SHOWN).map(|f| f.name.chars().count());
+        let names = longest.max().unwrap_or(0).clamp(30, 60);
+        let line = "─".repeat(names + 56);
+        let time = |us: u64| {
+            let percent = us as f64 / self.total_program_us.max(1) as f64 * 100.0;
+            format!("{} {percent:>5.1}%", format_time(us))
+        };
+        let mut out = format!(
+            "IRIS Profile Report (interpreter)\n\n\
+             Total time:         {}\n\
+             Total instructions: {}\n\n\
+             {:<names$} {:>9} {:>17} {:>17} {:>9}\n{line}\n",
+            format_time(self.total_program_us),
+            self.total_instructions,
+            "Function",
+            "Calls",
+            "Total",
+            "Self",
+            "Instrs"
+        );
+        for f in funcs.iter().take(SHOWN) {
             out.push_str(&format!(
-                " {:<30} {:>8} {:>10} {:>10} {:>12}\n",
-                truncate_name(&fp.name, 30),
-                fp.call_count,
-                format!("{} ({:.1}%)", format_time(fp.total_us), pct),
-                format_time(fp.self_us),
-                fp.instr_count,
+                "{:<names$} {:>9} {:>17} {:>17} {:>9}\n",
+                truncate_name(&f.name, names),
+                f.call_count,
+                time(f.total_us),
+                time(f.self_us),
+                f.instr_count,
             ));
         }
-
-        out.push_str("\n═══════════════════════════════════════════════════════════════════════\n");
+        if funcs.len() > SHOWN {
+            let more = funcs.len() - SHOWN;
+            out.push_str(&format!("({more} more; --folded writes all of them)\n"));
+        }
         out
     }
 
-    /// Generate an SVG flame graph (inline, no external tools needed).
+    /// Generate an SVG flame graph (inline, no external tools needed). A box
+    /// is as wide as the time from entry to exit, and stands on its caller.
     pub fn to_flame_svg(&self) -> String {
-        let mut frames: Vec<(&str, u64)> = self
-            .folded_stacks
-            .iter()
-            .map(|(s, c)| (s.as_str(), *c))
-            .collect();
-        frames.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
-
-        let total_samples: u64 = frames.iter().map(|(_, c)| *c).sum();
-        if total_samples == 0 {
-            return "<svg xmlns='http://www.w3.org/2000/svg'></svg>".to_string();
+        let mut all = Flame::default();
+        for (stack, ns) in &self.folded_stacks {
+            let last = stack.split(';').fold(&mut all, |flame, name| {
+                flame.callees.entry(name).or_default()
+            });
+            last.self_ns += ns;
         }
-
-        let width = 1200u32;
-        let frame_height = 18u32;
-        let margin_top = 40u32;
-        let margin_bottom = 20u32;
-
-        // Build stacked frames: for each folded stack, compute depth and width.
-        struct SvgFrame {
-            name: String,
-            depth: usize,
-            x: f64,
-            width: f64,
-            count: u64,
-        }
-
-        let mut svg_frames: Vec<SvgFrame> = Vec::new();
-        let scale = width as f64 / total_samples as f64;
-
-        // Simple layout: each unique stack gets proportional width.
-        let mut x_offset = 0.0f64;
-        for (stack, count) in &frames {
-            let parts: Vec<&str> = stack.split(';').collect();
-            let w = *count as f64 * scale;
-            for (depth, name) in parts.iter().enumerate() {
-                svg_frames.push(SvgFrame {
-                    name: name.to_string(),
-                    depth,
-                    x: x_offset,
-                    width: w,
-                    count: *count,
-                });
-            }
-            x_offset += w;
-        }
-
-        let max_depth = svg_frames.iter().map(|f| f.depth).max().unwrap_or(0);
-        let total_height = margin_top + (max_depth as u32 + 1) * frame_height + margin_bottom;
-
-        let mut svg = String::new();
-        svg.push_str(&format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' width='{}' height='{}'>\n",
-            width, total_height
-        ));
-        svg.push_str("<style>text{font-family:monospace;font-size:11px;fill:#333}</style>\n");
-        svg.push_str(&format!(
-            "<text x='10' y='20' style='font-size:14px;font-weight:bold'>IRIS Flame Graph — {} samples</text>\n",
-            total_samples
-        ));
-
-        // Color palette: warm colours for hot functions.
-        let colors = [
-            "#ff6633", "#ff9933", "#ffcc33", "#ccff33", "#66ff33", "#33ff99", "#33ccff", "#6699ff",
-            "#9966ff", "#cc66ff",
-        ];
-
-        for frame in &svg_frames {
-            if frame.width < 1.0 {
-                continue;
-            }
-            let y = total_height - margin_bottom - (frame.depth as u32 + 1) * frame_height;
-            let color = colors[frame.depth % colors.len()];
-            let pct = (frame.count as f64 / total_samples as f64) * 100.0;
-            svg.push_str(&format!(
-                "<rect x='{:.1}' y='{}' width='{:.1}' height='{}' fill='{}' stroke='#fff' stroke-width='0.5'>\
-                 <title>{} ({:.1}%, {} calls)</title></rect>\n",
-                frame.x, y, frame.width, frame_height - 1, color,
-                frame.name, pct, frame.count
-            ));
-            if frame.width > 40.0 {
-                let label = truncate_name(&frame.name, (frame.width / 7.0) as usize);
-                svg.push_str(&format!(
-                    "<text x='{:.1}' y='{}'>{}</text>\n",
-                    frame.x + 2.0,
-                    y + 13,
-                    label
-                ));
-            }
-        }
-
+        let total = all.total_ns();
+        let page = FlamePage {
+            height: 60 + all.depth() * ROW,
+            per_ns: WIDTH / total.max(1) as f64,
+        };
+        let mut svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='{WIDTH}' height='{}'>\n\
+             <style>text{{font-family:monospace;font-size:11px;fill:#333}}</style>\n\
+             <text x='10' y='20' style='font-size:14px;font-weight:bold'>IRIS Flame Graph: {}</text>\n",
+            page.height,
+            format_time(total / 1000)
+        );
+        all.draw(0.0, 0, &page, &mut svg);
         svg.push_str("</svg>\n");
         svg
     }
@@ -358,146 +353,119 @@ fn format_time(us: u64) -> String {
     } else if us >= 1_000 {
         format!("{:.3}ms", us as f64 / 1_000.0)
     } else {
-        format!("{}µs", us)
+        format!("{us}µs")
     }
 }
 
 fn truncate_name(name: &str, max_len: usize) -> String {
-    if name.len() <= max_len {
-        name.to_string()
-    } else if max_len > 3 {
-        format!("{}...", &name[..max_len - 3])
-    } else {
-        name[..max_len].to_string()
+    if name.chars().count() <= max_len {
+        return name.to_owned();
     }
+    let kept = name.chars().take(max_len.saturating_sub(3));
+    kept.chain("...".chars()).take(max_len).collect()
+}
+
+fn escape_xml(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 // ---------------------------------------------------------------------------
 // CLI: iris profile
 // ---------------------------------------------------------------------------
 
-/// Parse `iris profile [options] <file.iris>` and run.
-pub fn run_profile_command(args: &[String]) -> Result<(), String> {
-    let mut file: Option<PathBuf> = None;
-    let mut output_svg: Option<PathBuf> = None;
-    let mut output_folded: Option<PathBuf> = None;
-    let mut i = 2; // skip "iris profile"
-    while i < args.len() {
-        match args[i].as_str() {
-            "--svg" | "-s" => {
-                i += 1;
-                output_svg = Some(PathBuf::from(args.get(i).ok_or("--svg requires a path")?));
-            }
-            "--folded" | "-f" => {
-                i += 1;
-                output_folded = Some(PathBuf::from(
-                    args.get(i).ok_or("--folded requires a path")?,
-                ));
-            }
-            "--help" | "-h" => {
-                eprintln!("{}", profile_help_text());
-                return Ok(());
-            }
-            arg if !arg.starts_with('-') => {
-                file = Some(PathBuf::from(arg));
-            }
-            other => return Err(format!("unknown profile option: '{}'", other)),
-        }
-        i += 1;
-    }
-
-    let file = file.ok_or("usage: iris profile <file.iris>")?;
-    if !file.exists() {
-        return Err(format!("file not found: {}", file.display()));
-    }
-
-    profile_file(&file, output_svg.as_deref(), output_folded.as_deref())
+/// What `iris profile` was asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileOptions {
+    pub file: PathBuf,
+    /// Where to write the flame graph.
+    pub svg: Option<PathBuf>,
+    /// Where to write the folded stacks.
+    pub folded: Option<PathBuf>,
+    /// The interpreter's limits; 0 is none, and its own.
+    pub max_steps: usize,
+    pub max_depth: usize,
 }
 
-fn profile_file(
-    path: &Path,
-    output_svg: Option<&Path>,
-    output_folded: Option<&Path>,
-) -> Result<(), String> {
-    let source = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
-    let module_name = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("profile");
+/// A run being measured, with where its results go.
+struct Session {
+    profiler: Profiler,
+    options: ProfileOptions,
+}
 
-    eprintln!("\x1b[1;35mProfiling\x1b[0m {}", path.display());
+thread_local! {
+    /// Of the program's own thread. The threads that it starts have none.
+    static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+}
 
-    // Compile to IrModule.
-    let ir_module = crate::compile_to_module(&source, module_name).map_err(|e| format!("{}", e))?;
+pub(crate) fn active() -> bool {
+    SESSION.with_borrow(Option::is_some)
+}
 
-    // Run with profiling.
-    let profiler = Profiler::new();
-    let func = ir_module
-        .functions()
-        .iter()
-        .find(|f| f.name == "main" && f.params.is_empty())
-        .or_else(|| ir_module.functions().iter().find(|f| f.params.is_empty()))
-        .ok_or("no zero-argument function to profile")?;
+pub(crate) fn measure(event: impl FnOnce(&mut Profiler)) {
+    SESSION.with_borrow_mut(|session| {
+        if let Some(session) = session {
+            event(&mut session.profiler);
+        }
+    });
+}
 
-    let profiler_rc = std::rc::Rc::new(std::cell::RefCell::new(profiler));
-
-    // Create interpreter and pass the profiler!
-    let opts = crate::interp::InterpOptions {
-        max_steps: 10_000_000,
-        max_depth: 500,
+/// Reports the run being measured, if there is one. A program that calls
+/// `exit` ends here, without a return from `main`.
+pub(crate) fn finish() -> std::io::Result<()> {
+    let Some(mut session) = SESSION.take() else {
+        return Ok(());
     };
-    let mut interp = crate::interp::Interpreter::new(Some(&ir_module), opts, 0);
-    interp.profiler = Some(profiler_rc.clone());
-
-    // Instrument: wrap the interpreter eval in a profiling session.
-    profiler_rc.borrow_mut().enter_function(&func.name);
-    let _ = interp
-        .run(func, &[])
-        .map_err(|e| format!("execution error: {}", e))?;
-    profiler_rc.borrow_mut().exit_function(&func.name);
-
-    // Retrieve the profiler from Rc!
-    let mut profiler = std::rc::Rc::try_unwrap(profiler_rc)
-        .map_err(|_| "failed to unwrap profiler".to_owned())?
-        .into_inner();
-
-    let result = profiler.finalize();
-
-    // Print summary.
-    eprintln!("{}", result.summary());
-
-    // Write SVG flame graph.
-    if let Some(svg_path) = output_svg {
-        let svg = result.to_flame_svg();
-        std::fs::write(svg_path, &svg).map_err(|e| format!("cannot write SVG: {}", e))?;
-        eprintln!("  Flame graph written to {}", svg_path.display());
+    let result = session.profiler.finalize();
+    eprintln!("\n{}", result.summary());
+    let write = |path: &PathBuf, what: &str, text: String| {
+        std::fs::write(path, text).map_err(|e| {
+            std::io::Error::new(e.kind(), format!("cannot write {}: {e}", path.display()))
+        })?;
+        eprintln!("wrote {what}: {}", path.display());
+        Ok::<(), std::io::Error>(())
+    };
+    if let Some(path) = &session.options.svg {
+        write(path, "flame graph", result.to_flame_svg())?;
     }
-
-    // Write folded stacks.
-    if let Some(folded_path) = output_folded {
-        let folded = result.to_folded_stacks();
-        std::fs::write(folded_path, &folded)
-            .map_err(|e| format!("cannot write folded stacks: {}", e))?;
-        eprintln!("  Folded stacks written to {}", folded_path.display());
+    if let Some(path) = &session.options.folded {
+        write(path, "folded stacks", result.to_folded_stacks())?;
     }
-
     Ok(())
 }
 
-fn profile_help_text() -> &'static str {
-    "IRIS Profiler\n\
-     \n\
-     Usage: iris profile [options] <file.iris>\n\
-     \n\
-     Options:\n\
-       -s, --svg <path>     Write SVG flame graph to file\n\
-       -f, --folded <path>  Write folded stacks to file (for flamegraph.pl)\n\
-       --help, -h           Show this help\n\
-     \n\
-     The profiler runs the program with instrumentation, collecting per-function\n\
-     timing, call counts, and instruction counts. Outputs a summary table and\n\
-     optionally an SVG flame graph.\n"
+/// Runs the program and reports, also when it fails. Gives its exit status.
+pub fn run_profile_command(options: ProfileOptions) -> Result<i32, Error> {
+    let or = |limit: usize, default: usize| if limit == 0 { default } else { limit };
+    let limits = crate::interp::InterpOptions {
+        max_steps: or(options.max_steps, usize::MAX),
+        max_depth: or(options.max_depth, crate::INTERP_DEFAULT_MAX_DEPTH),
+    };
+    // Without inlining, so that each function of the source is one here.
+    let (module, _) = crate::compile_file_to_module_debug(&options.file)?;
+    let func = crate::eval_entry(&module).ok_or_else(|| {
+        Error::Codegen(crate::error::CodegenError::Unsupported {
+            backend: "interpreter".into(),
+            detail: "there is no function without parameters to profile".into(),
+        })
+    })?;
+    crate::interp::print_at_once();
+    crate::with_compiler_stack(module.source.clone(), || {
+        SESSION.set(Some(Session {
+            profiler: Profiler::new(),
+            options,
+        }));
+        let mut interp = crate::interp::Interpreter::new(Some(&module), limits, 0);
+        let result = interp.run_program(func, &[]);
+        finish().map_err(Error::Io)?;
+        Ok(match result.map_err(Error::Interp)?.first() {
+            Some(crate::interp::IrValue::I64(code)) if *code != 0 => {
+                (code.rem_euclid(256) as i32).max(1)
+            }
+            _ => 0,
+        })
+    })
 }
 
 #[cfg(test)]
@@ -575,6 +543,62 @@ mod tests {
         let svg = result.to_flame_svg();
         assert!(svg.starts_with("<svg"));
         assert!(svg.contains("</svg>"));
+    }
+
+    #[test]
+    fn time_belongs_to_the_function_that_spends_it() {
+        let wait = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+        let mut p = Profiler::new();
+        p.enter_function("main");
+        wait(5);
+        for _ in 0..2 {
+            p.enter_function("slow");
+            wait(20);
+            p.exit_function("slow");
+        }
+        p.enter_function("again");
+        p.enter_function("again");
+        wait(20);
+        // The program ends here, with three calls open.
+        let result = p.finalize();
+        let of = |name: &str| &result.functions[name];
+        assert!(of("slow").self_us >= 40_000);
+        assert_eq!(of("slow").self_us, of("slow").total_us);
+        assert!(of("main").self_us >= 5_000);
+        let slow_and_again = of("slow").total_us + of("again").total_us;
+        assert!(of("main").total_us >= slow_and_again + of("main").self_us - 2);
+        // Once, not once for each of its open calls.
+        assert!(of("again").total_us <= result.total_program_us - of("slow").total_us);
+        assert!(result.folded_stacks["main;again;again"] >= 20_000_000);
+    }
+
+    #[test]
+    fn a_flame_is_as_wide_as_its_time() {
+        let mut result = ProfileResult::default();
+        for (stack, ns) in [
+            ("main", 100),
+            ("main;a", 300),
+            ("main;b", 0),
+            ("main;b;c<é>", 600),
+        ] {
+            result.folded_stacks.insert(stack.to_owned(), ns);
+        }
+        let svg = result.to_flame_svg();
+        for (name, x, width) in [
+            ("main", 0.0, 1200.0),
+            ("a", 0.0, 360.0),
+            ("b", 360.0, 720.0),
+            ("c&lt;é&gt;", 360.0, 720.0),
+        ] {
+            let line = svg
+                .lines()
+                .find(|l| l.contains(&format!("<title>{name} (")));
+            let line = line.unwrap_or_else(|| panic!("no box for {name}: {svg}"));
+            let place = format!("x='{x:.1}'");
+            assert!(line.contains(&place), "{line}");
+            assert!(line.contains(&format!("width='{width:.1}'")), "{line}");
+        }
+        assert_eq!(truncate_name("déjà_vu_encore", 9), "déjà_v...");
     }
 
     #[test]

@@ -1,0 +1,11 @@
+// expect: ok
+def compute(x: i64) -> i64 { x * 2 }
+def quiet() { compute(2); }
+def loud() { println("hi") }
+def pick(c: bool) { if c { loud() } else { println("no") } }
+
+def main() -> i64 {
+    quiet()
+    pick(true)
+    0
+}

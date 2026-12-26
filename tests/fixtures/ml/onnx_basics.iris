@@ -1,0 +1,39 @@
+// Three small graphs exactly as their exporter wrote them. They use a file
+// format newer than the ONNX Runtime that comes with Windows can read, so this
+// also shows which library was loaded.
+bring std.ml
+
+def main() -> i64 {
+    val input = tensor_pair([0.0, 1.0, 2.0, 3.0, 4.0, 5.0], [2, 3])
+
+    // A name outside ASCII has to reach the library unharmed.
+    for path in ["identity.onnx", "modèle_模型.onnx"] {
+        val same = onnx_load(path)
+        assert(ml_backend_ready(same), path + " did not load")
+        assert(onnx_get_input_name(same, 0) == "input" && onnx_get_output_name(same, 0) == "output")
+        val out = onnx_run(same, &input)
+        assert(len(out.0) == 6 && len(out.1) == 2 && out.1[0] == 2 && out.1[1] == 3)
+        for i in 0..6 { assert(out.0[i] == to_f64(i)) }
+        assert(onnx_free(same) == 0)
+    }
+
+    val plus = onnx_load("add_const.onnx")
+    val added = onnx_run(plus, &input)
+    for i in 0..6 { assert(added.0[i] == to_f64(i) + 2.0) }
+    // One input too many is refused, and the model still works.
+    assert(len(onnx_run_multi(plus, [input.clone(), input.clone()])) == 0)
+    assert(onnx_run(plus, &input).0[5] == 7.0)
+    assert(onnx_free(plus) == 0)
+
+    // [0,1,2] and [3,4,5] times the row-major 3x4 matrix 0..11.
+    val product = onnx_load("matmul.onnx")
+    val out = onnx_run(product, &input)
+    assert(len(out.0) == 8 && out.1[0] == 2 && out.1[1] == 4)
+    for j in 0..4 {
+        assert(out.0[j] == 20.0 + 3.0 * to_f64(j))
+        assert(out.0[j + 4] == 56.0 + 12.0 * to_f64(j))
+    }
+    assert(onnx_free(product) == 0)
+    println("ONNX basics passed")
+    0
+}

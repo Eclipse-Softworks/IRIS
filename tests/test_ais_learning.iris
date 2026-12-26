@@ -7,7 +7,7 @@
 // still thin.
 bring std.ais
 
-def draw(probs: list<f64>) -> i64 effect random {
+def draw(probs: &list<f64>) -> i64 effect random {
     probs_sample(probs)
 }
 
@@ -18,13 +18,13 @@ def main() -> i64 {
     // The world shows the true state 80% of the time and each other one 10%.
     // The agent knows how it moves but not what it will see.
     val world: list<list<f64>> = list(list(0.8, 0.1, 0.1), list(0.1, 0.8, 0.1), list(0.1, 0.1, 0.8))
-    val m = pomdp_new(3, 3, 1)
+    var m = pomdp_new(3, 3, 1)
     for s in 0..3 {
         val next: list<f64> = list(0.0, 0.0, 0.0)
         list_set(next, (s + 1) % 3, 1.0)
-        pomdp_set_transition(m, 0, s, next, 100.0)
+        m = pomdp_set_transition(m, 0, s, next, 100.0)
     }
-    pomdp_set_prior(m, list(1.0, 0.0, 0.0))
+    m = pomdp_set_prior(m, list(1.0, 0.0, 0.0))
     var agent = aif_with_learning(aif_agent_new(m, 1, 1.0), 1.0)
     var s = 0
     for t in 0..1500 {
@@ -50,13 +50,13 @@ def main() -> i64 {
     // Action 0 mostly stays, action 1 mostly advances.
     val stay: list<list<f64>> = list(list(0.9, 0.1, 0.0), list(0.0, 0.9, 0.1), list(0.1, 0.0, 0.9))
     val advance: list<list<f64>> = list(list(0.2, 0.8, 0.0), list(0.0, 0.2, 0.8), list(0.8, 0.0, 0.2))
-    val mt = pomdp_new(3, 3, 2)
+    var mt = pomdp_new(3, 3, 2)
     for st in 0..3 {
         val col: list<f64> = list(0.0, 0.0, 0.0)
         list_set(col, st, 1.0)
-        pomdp_set_likelihood(mt, st, col, 1000.0)
+        mt = pomdp_set_likelihood(mt, st, col, 1000.0)
     }
-    pomdp_set_prior(mt, list(1.0, 0.0, 0.0))
+    mt = pomdp_set_prior(mt, list(1.0, 0.0, 0.0))
     var learner = aif_with_learning(aif_agent_new(mt, 1, 1.0), 1.0)
     var cur = 0
     for t in 0..6000 {
@@ -99,7 +99,7 @@ def main() -> i64 {
 }
 
 def corridor() -> Pomdp {
-    val m = pomdp_new(6, 6, 3)
+    var m = pomdp_new(6, 6, 3)
     for c in 0..6 {
         val left = if c > 0 { c - 1 } else { c }
         val right = if c < 5 { c + 1 } else { c }
@@ -107,10 +107,10 @@ def corridor() -> Pomdp {
             val dest = if act == 0 { c } else { if act == 1 { left } else { right } }
             val row: list<f64> = list(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
             list_set(row, dest, 1.0)
-            pomdp_set_transition(m, act, c, row, 100.0)
+            m = pomdp_set_transition(m, act, c, row, 100.0)
         }
     }
-    pomdp_set_prior(m, list(1.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+    m = pomdp_set_prior(m, list(1.0, 0.0, 0.0, 0.0, 0.0, 0.0))
     m
 }
 

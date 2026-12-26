@@ -14,6 +14,7 @@ use crate::ir::block::IrBlock;
 use crate::ir::function::IrFunction;
 use crate::ir::instr::{BinOp, IrInstr, TensorOp};
 use crate::ir::module::IrModule;
+use crate::ir::types::IrType;
 use crate::ir::value::ValueId;
 use crate::pass::Pass;
 
@@ -31,10 +32,82 @@ impl Pass for OptPass {
         let mut cse = CsePass;
         let mut op_expand = OpExpandPass;
 
+        for func in &mut module.functions {
+            forward_fields(func);
+        }
         cse.run(module)?;
         dce.run(module)?;
         op_expand.run(module)?;
         Ok(())
+    }
+}
+
+/// Reads of a record made in the same function: `make_struct {a, b}` and then
+/// `get_field 0` is just `a`. After it, `p.x = 1` and `p.y = 2` in a row make
+/// one new record and not two.
+///
+/// Arrays are left alone: they are changed in place, so the record's copy and
+/// the original can differ. So are values that a record stores in another form
+/// than the one they have on their own (choices, functions, trait objects).
+fn forward_fields(func: &mut IrFunction) {
+    let mut made: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    for instr in func.blocks.iter().flat_map(|b| &b.instrs) {
+        if let IrInstr::MakeStruct { result, fields, .. } = instr {
+            made.insert(*result, fields.clone());
+        }
+    }
+    if made.is_empty() {
+        return;
+    }
+    let same_form = |ty: &IrType| {
+        matches!(
+            ty,
+            IrType::Scalar(_)
+                | IrType::Str
+                | IrType::List(_)
+                | IrType::Map(..)
+                | IrType::Struct { .. }
+        )
+    };
+    let mut reps: HashMap<ValueId, ValueId> = HashMap::new();
+    for instr in func.blocks.iter().flat_map(|b| &b.instrs) {
+        if let IrInstr::GetField {
+            result,
+            base,
+            field_index,
+            result_ty,
+        } = instr
+        {
+            let Some(field) = made.get(base).and_then(|f| f.get(*field_index)) else {
+                continue;
+            };
+            if same_form(result_ty) && func.value_types.get(field) == Some(result_ty) {
+                reps.insert(*result, *field);
+            }
+        }
+    }
+    if reps.is_empty() {
+        return;
+    }
+    // A field may itself be read from a record that was made here.
+    let last = |mut v: ValueId| {
+        while let Some(next) = reps.get(&v) {
+            v = *next;
+        }
+        v
+    };
+    let reps: HashMap<ValueId, ValueId> = reps.keys().map(|v| (*v, last(*v))).collect();
+    for block in &mut func.blocks {
+        block.instrs.retain(
+            |i| !matches!(i, IrInstr::GetField { result, .. } if reps.contains_key(result)),
+        );
+        for instr in &mut block.instrs {
+            apply_replacements(instr, &reps);
+        }
+    }
+    for old in reps.keys() {
+        func.value_types.remove(old);
+        func.value_defs.remove(old);
     }
 }
 
@@ -62,7 +135,11 @@ impl Pass for DcePass {
     }
 }
 
-fn is_side_effecting(instr: &IrInstr) -> bool {
+pub(super) fn is_side_effecting(instr: &IrInstr) -> bool {
+    // A checked operation can stop the program even if nobody uses its value.
+    if checked_arithmetic(instr) {
+        return true;
+    }
     matches!(
         instr,
         IrInstr::Store { .. }
@@ -73,7 +150,14 @@ fn is_side_effecting(instr: &IrInstr) -> bool {
             | IrInstr::SwitchVariant { .. }
             | IrInstr::Print { .. }
             | IrInstr::Panic { .. }
+            | IrInstr::ArrayLoad { .. }
             | IrInstr::ArrayStore { .. }
+            | IrInstr::StrIndex { .. }
+            | IrInstr::StrRepeat { .. }
+            | IrInstr::ListGet { .. }
+            | IrInstr::OptionUnwrap { .. }
+            | IrInstr::ResultUnwrap { .. }
+            | IrInstr::ResultUnwrapErr { .. }
             | IrInstr::ChanSend { .. }
             | IrInstr::ChanRecv { .. }
             | IrInstr::Spawn { .. }
@@ -100,6 +184,7 @@ fn is_side_effecting(instr: &IrInstr) -> bool {
             | IrInstr::MapSet { .. }
             | IrInstr::MapRemove { .. }
             | IrInstr::CallClosure { .. }
+            | IrInstr::DynCall { .. }
             | IrInstr::FileReadAll { .. }
             | IrInstr::FileWriteAll { .. }
             | IrInstr::FileExists { .. }
@@ -125,9 +210,35 @@ fn is_side_effecting(instr: &IrInstr) -> bool {
             | IrInstr::BuiltinCall { .. }
             | IrInstr::Backward { .. }
             | IrInstr::PushHandler { .. }
-            | IrInstr::PopHandler
+            | IrInstr::PopHandler { .. }
             | IrInstr::ResumeCont { .. }
     )
+}
+
+/// Whole-number arithmetic that can stop the program (`ir::ints`).
+pub(super) fn checked_arithmetic(instr: &IrInstr) -> bool {
+    use crate::ir::instr::ScalarUnaryOp;
+    use crate::ir::types::IrType;
+    match instr {
+        IrInstr::BinOp {
+            op:
+                BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::FloorDiv
+                | BinOp::Mod
+                | BinOp::Pow,
+            ty: IrType::Scalar(d),
+            ..
+        }
+        | IrInstr::UnaryOp {
+            op: ScalarUnaryOp::Neg | ScalarUnaryOp::Abs,
+            ty: IrType::Scalar(d),
+            ..
+        } => d.is_integer(),
+        _ => false,
+    }
 }
 
 fn dce_function(func: &mut IrFunction) {
@@ -170,7 +281,7 @@ fn dce_function(func: &mut IrFunction) {
     // Remove dead pure instructions.
     for block in &mut func.blocks {
         block.instrs.retain(|instr| {
-            is_side_effecting(instr) || instr.result().map_or(true, |r| live.contains(&r))
+            is_side_effecting(instr) || instr.result().is_none_or(|r| live.contains(&r))
         });
     }
 }
@@ -197,13 +308,15 @@ impl Pass for CsePass {
     fn run(&mut self, module: &mut IrModule) -> Result<(), PassError> {
         for func in &mut module.functions {
             let mut replacements: HashMap<ValueId, ValueId> = HashMap::new();
+            let tensors_change = writes_to_tensors(func);
             for block in &mut func.blocks {
                 // `known` is scoped per-block: cross-block CSE would require
                 // dominance analysis; without it, a value defined in one branch
                 // (e.g. else2) could incorrectly substitute uses in another
                 // block (e.g. merge) that isn't dominated by that branch.
                 let mut known: HashMap<CseKey, ValueId> = HashMap::new();
-                cse_block(block, &mut known, &mut replacements);
+                let types = &func.value_types;
+                cse_block(block, types, tensors_change, &mut known, &mut replacements);
             }
 
             // --- Cross-block replacement sweep (critical correctness fix) ---
@@ -429,6 +542,9 @@ pub(crate) fn apply_replacements(instr: &mut IrInstr, reps: &HashMap<ValueId, Va
             for v in init {
                 replace(v);
             }
+        }
+        IrInstr::ArrayCopy { array, .. } => {
+            replace(array);
         }
         IrInstr::ArrayLoad { array, index, .. } => {
             replace(array);
@@ -849,8 +965,16 @@ pub(crate) fn apply_replacements(instr: &mut IrInstr, reps: &HashMap<ValueId, Va
                 replace(a);
             }
         }
-        IrInstr::PushHandler { .. } => {}
-        IrInstr::PopHandler => {}
+        IrInstr::PushHandler { arms } => {
+            for closure in arms.iter_mut().filter_map(|arm| arm.closure.as_mut()) {
+                replace(closure);
+            }
+        }
+        IrInstr::PopHandler { closures } => {
+            for closure in closures {
+                replace(closure);
+            }
+        }
         IrInstr::ResumeCont { cont, value, .. } => {
             replace(cont);
             replace(value);
@@ -858,14 +982,41 @@ pub(crate) fn apply_replacements(instr: &mut IrInstr, reps: &HashMap<ValueId, Va
     }
 }
 
+/// Whether a value of this type is the same whenever it is looked at. What a
+/// list holds changes with `push`, so two comparisons of the same lists can
+/// give different answers.
+pub(super) fn never_changes(ty: Option<&IrType>) -> bool {
+    match ty {
+        Some(IrType::Scalar(_) | IrType::Str) => true,
+        Some(IrType::Option(of)) => never_changes(Some(of)),
+        Some(IrType::Tuple(parts)) => parts.iter().all(|p| never_changes(Some(p))),
+        _ => false,
+    }
+}
+
+/// Whether the function writes to elements of tensors.
+pub(super) fn writes_to_tensors(func: &IrFunction) -> bool {
+    let mut all = func.blocks.iter().flat_map(|b| &b.instrs);
+    all.any(|i| matches!(i, IrInstr::Store { .. }))
+}
+
 fn cse_block(
     block: &mut IrBlock,
+    types: &HashMap<ValueId, IrType>,
+    tensors_change: bool,
     known: &mut HashMap<CseKey, ValueId>,
     replacements: &mut HashMap<ValueId, ValueId>,
 ) {
     let mut new_instrs = Vec::new();
     for mut instr in block.instrs.drain(..) {
         apply_replacements(&mut instr, replacements);
+        let compares = matches!(instr, IrInstr::BinOp { .. } | IrInstr::UnaryOp { .. });
+        let fixed = |v: &ValueId| never_changes(types.get(v));
+        let of_tensors = tensors_change && matches!(instr, IrInstr::TensorOp { .. });
+        if of_tensors || compares && !instr.operands().iter().all(fixed) {
+            new_instrs.push(instr);
+            continue;
+        }
         if let Some(key) = cse_key(&instr) {
             if let Some(&prev) = known.get(&key) {
                 // Duplicate found: record replacement, drop the instruction.
@@ -945,6 +1096,62 @@ fn elementwise_unary(callee: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn count(source: &str, of: impl Fn(&IrInstr) -> bool) -> usize {
+        let module = crate::compile_to_module(source, "opt").expect("compiles");
+        let main = module.functions.iter().find(|f| f.name == "main").unwrap();
+        let all = main.blocks.iter().flat_map(|b| &b.instrs);
+        all.filter(|i| of(i)).count()
+    }
+
+    #[test]
+    fn field_writes_in_a_row_make_one_record() {
+        let source = "
+            record Item { a: i64, b: i64, c: str }
+            def main() -> i64 {
+                var x = Item { a: 1, b: 2, c: read_line() }
+                x.a = 3
+                x.b = 4
+                x.a = x.a + x.b
+                println(x.c)
+                return x.a
+            }";
+        assert_eq!(count(source, |i| matches!(i, IrInstr::GetField { .. })), 0);
+    }
+
+    #[test]
+    fn lists_are_compared_as_often_as_the_program_does() {
+        let compares = |i: &IrInstr| {
+            matches!(
+                i,
+                IrInstr::BinOp {
+                    op: BinOp::CmpEq,
+                    ..
+                }
+            )
+        };
+        let lists = "
+            def main() -> i64 {
+                val xs: list<i64> = [1]
+                val ys: list<i64> = [1]
+                val a = xs == ys
+                push(xs, 2)
+                val b = xs == ys
+                println(to_str(a) + to_str(b))
+                return 0
+            }";
+        let numbers = "
+            def main() -> i64 {
+                val x = read_i64()
+                val y = read_i64()
+                val a = x == y
+                val b = x == y
+                println(to_str(a) + to_str(b))
+                return 0
+            }";
+        assert_eq!(count(lists, compares), 2);
+        assert_eq!(count(numbers, compares), 1);
+    }
 
     #[test]
     fn dce_preserves_discarded_side_effecting_reads_and_sync() {

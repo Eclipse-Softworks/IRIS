@@ -1,0 +1,10 @@
+// expect: ok
+
+const A: i64 = B + 1
+const B: i64 = 20
+
+def main() -> i64 {
+    static_assert(A == 21)
+    assert(A == 21)
+    return 0
+}

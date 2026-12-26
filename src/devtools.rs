@@ -1,6 +1,7 @@
 //! Developer commands: `iris check`, `iris watch`, `iris doctor`,
 //! `iris new` and `iris bug-report`.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
@@ -35,7 +36,7 @@ pub fn check(paths: &[PathBuf], json: bool, colored: bool) -> i32 {
                 continue;
             }
         };
-        if let Err(err) = crate::compile_file_to_module(file) {
+        if let Err(err) = crate::compile_program_to_module(file, None) {
             failed += 1;
             let name = file.display().to_string();
             if json {
@@ -94,7 +95,9 @@ pub enum WatchMode {
 
 /// Rerun `iris run|test|check <target>` whenever a `.iris` file next to it
 /// changes. A program still running from the previous change is stopped.
-pub fn watch(target: &Path, mode: WatchMode) -> i32 {
+/// `settings` are the options of this command line that hold for every
+/// command (`--sandbox` and the like); each run gets them too.
+pub fn watch(target: &Path, mode: WatchMode, settings: &[OsString]) -> i32 {
     let dir = if target.is_dir() {
         target.to_path_buf()
     } else {
@@ -155,6 +158,7 @@ pub fn watch(target: &Path, mode: WatchMode) -> i32 {
             first = false;
             match Command::new(&exe)
                 .arg(verb)
+                .args(settings)
                 .arg(target)
                 .stdin(Stdio::null())
                 .spawn()
@@ -370,6 +374,19 @@ pub fn doctor(colored: bool, fix: bool) -> i32 {
                 "not found",
                 "needed for native std.ui desktop apps and `iris bundle`; run `iris setup ui`",
             );
+        }
+    }
+    for (what, library) in [
+        ("TLS sockets", crate::codegen::helpers::TLS),
+        ("std.evolve host", crate::codegen::helpers::EVOLVE),
+    ] {
+        match library.installed() {
+            Some(p) => r.ok(what, &p.display().to_string()),
+            None => r.warn(
+                what,
+                "not found",
+                "only programs that use it need it; run `iris setup ui`",
+            ),
         }
     }
 
@@ -591,7 +608,7 @@ fn ros2_checks(r: &mut Report) {
 /// Collect what is needed to report a compiler bug: the program (and the
 /// local files it brings), the compiler's full output with internal detail,
 /// and the environment. Nothing is sent anywhere.
-pub fn bug_report(file: &Path, out: Option<&Path>, run: bool) -> i32 {
+pub fn bug_report(file: &Path, out: Option<&Path>, run: bool, settings: &[OsString]) -> i32 {
     let source = match std::fs::read_to_string(file) {
         Ok(s) => s,
         Err(e) => {
@@ -618,6 +635,7 @@ pub fn bug_report(file: &Path, out: Option<&Path>, run: bool) -> i32 {
     let capture = |args: &[&str], interp: bool| -> String {
         let mut c = Command::new(&exe);
         c.args(args)
+            .args(settings)
             .arg(file)
             .env("IRIS_DEBUG", "1")
             .env("IRIS_VERBOSE", "1");
@@ -626,8 +644,12 @@ pub fn bug_report(file: &Path, out: Option<&Path>, run: bool) -> i32 {
         }
         match c.output() {
             Ok(o) => format!(
-                "$ iris {} {}\nexit: {}\n--- stdout\n{}\n--- stderr\n{}\n",
+                "$ iris {}{} {}\nexit: {}\n--- stdout\n{}\n--- stderr\n{}\n",
                 args.join(" "),
+                settings
+                    .iter()
+                    .map(|s| format!(" {}", s.to_string_lossy()))
+                    .collect::<String>(),
                 file.display(),
                 o.status,
                 String::from_utf8_lossy(&o.stdout),
@@ -657,7 +679,8 @@ pub fn bug_report(file: &Path, out: Option<&Path>, run: bool) -> i32 {
             crate::codegen::build::strip_ansi(&doctor)
         ),
     ));
-    for (name, text) in &sections {
+    for (name, text) in &mut sections {
+        *text = without_home(text);
         let _ = std::fs::write(dir.join(name), text);
     }
     let first_error = sections[0]
@@ -680,7 +703,7 @@ pub fn bug_report(file: &Path, out: Option<&Path>, run: bool) -> i32 {
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         crate::codegen::native_target_triple(),
-        file.display(),
+        without_home(&file.display().to_string()),
         source.lines().count(),
         if copied.len() > 1 { format!(", bringing {} more file(s)", copied.len() - 1) } else { String::new() },
         first_error,
@@ -697,6 +720,18 @@ pub fn bug_report(file: &Path, out: Option<&Path>, run: bool) -> i32 {
         println!("(add --run to also run the program natively and in the interpreter)");
     }
     0
+}
+
+/// `text` with `~` for the user's home folder, whose name is often the user's.
+fn without_home(text: &str) -> String {
+    let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    let home = home.unwrap_or_default();
+    let home = home.trim_end_matches(['/', '\\']);
+    if home.len() < 2 {
+        return text.to_owned();
+    }
+    text.replace(home, "~")
+        .replace(&home.replace('\\', "/"), "~")
 }
 
 fn copy_with_brings(file: &Path, dest: &Path, copied: &mut Vec<PathBuf>) {

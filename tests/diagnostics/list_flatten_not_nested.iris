@@ -1,0 +1,9 @@
+// expect: E0110 at 7:29
+// message: `list_flatten` takes a list of lists, but this is a `list<i64>`
+
+def main() -> i64 {
+    val xs: list<i64> = list()
+    list_push(xs, 1)
+    val flat = list_flatten(xs)
+    return 0
+}

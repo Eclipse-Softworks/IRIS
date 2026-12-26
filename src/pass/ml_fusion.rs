@@ -218,7 +218,7 @@ fn optimize_tensor_ops(func: &mut IrFunction) {
         block.instrs.retain(|instr| {
             instr
                 .result()
-                .map_or(true, |res| !replacements.contains_key(&res))
+                .is_none_or(|res| !replacements.contains_key(&res))
         });
         for instr in &block.instrs {
             for op in instr.operands() {

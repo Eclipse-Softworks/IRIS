@@ -1,0 +1,8 @@
+// expect: E0130 at 6:19
+// message: must be known when the program compiles
+
+def main() -> i64 {
+    val n = 4
+    static_assert(n == 4)
+    return 0
+}

@@ -48,7 +48,7 @@ def main() -> i64 {
     assert(tensor_get(t, i12) == 6.0);
 
     // ── set then read back ──
-    tensor_set(t, i00, 99.0);
+    tensor_set(&mut t, i00, 99.0);
     assert(tensor_get(t, i00) == 99.0);
     assert(tensor_get(t, i01) == 2.0);      // neighbour untouched
 

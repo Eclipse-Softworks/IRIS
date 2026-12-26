@@ -1,35 +1,52 @@
+#ifdef _WIN32
+#define NOMINMAX
+#define IRIS_TORCH_API extern "C" __declspec(dllexport)
+#else
+#define IRIS_TORCH_API extern "C"
+#endif
 #include "iris_runtime.h"
+#include <limits>
 #include <stdio.h>
 
 #if defined(LIBTORCH_ENABLED)
 #include <torch/script.h>
+#include <fstream>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
-#else
-#include <sys/stat.h>
 #endif
 
 struct PyTorchModel {
     std::shared_ptr<torch::jit::script::Module> module;
 };
 
-extern "C" void* iris_pytorch_load(const char* model_path) {
+// Tensor storage belongs to the calling IRIS runtime. A separately linked
+// plugin cannot resolve a private executable symbol on Windows.
+using TensorAlloc = IrisTensor* (*)(int32_t, const int64_t*);
+static TensorAlloc allocate_tensor = nullptr;
+
+IRIS_TORCH_API void iris_pytorch_set_allocator(TensorAlloc allocate) {
+    allocate_tensor = allocate;
+}
+
+IRIS_TORCH_API void* iris_pytorch_load(const char* model_path) {
     if (!model_path) return NULL;
 #ifdef _WIN32
-    DWORD attrs = GetFileAttributesA(model_path);
-    if (attrs == INVALID_FILE_ATTRIBUTES) {
-        return NULL;
-    }
+    // An IRIS path is UTF-8.
+    int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, model_path, -1, NULL, 0);
+    std::vector<wchar_t> path(length > 0 ? length : 1);
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, model_path, -1, path.data(), length);
+    std::ifstream file(path.data(), std::ios::binary);
 #else
-    struct stat st;
-    if (stat(model_path, &st) != 0) {
-        return NULL;
-    }
+    std::ifstream file(model_path, std::ios::binary);
 #endif
+    if (!file) return NULL;
 
     try {
-        auto module = std::make_shared<torch::jit::script::Module>(torch::jit::load(model_path));
+        auto module = std::make_shared<torch::jit::script::Module>(torch::jit::load(file));
+        // A model saved while it was being trained still drops values at
+        // random. Only a training step should do that.
+        module->eval();
         PyTorchModel* m = new PyTorchModel();
         m->module = module;
         return (void*)m;
@@ -47,10 +64,10 @@ static torch::Tensor iris_tensor_to_torch(IrisTensor* t) {
     return torch::from_blob(t->data, sizes, options).clone(); // clone to own memory
 }
 
-static IrisTensor* torch_to_iris_tensor(const torch::Tensor& tt) {
-    auto t = tt.contiguous().to(c10::Device(c10::DeviceType::CPU));
+// `t` holds 32-bit floats in memory, row after row.
+static IrisTensor* torch_to_iris_tensor(const torch::Tensor& t) {
     int ndim = t.dim();
-    IrisTensor* out = iris_tensor_alloc((int32_t)ndim, (const int64_t*)t.sizes().data());
+    IrisTensor* out = allocate_tensor((int32_t)ndim, t.sizes().data());
     // copy data
     float* src = (float*)t.data_ptr();
     for (int64_t i = 0; i < out->numel; ++i) {
@@ -59,10 +76,11 @@ static IrisTensor* torch_to_iris_tensor(const torch::Tensor& tt) {
     return out;
 }
 
-extern "C" int iris_pytorch_run(void* model, IrisTensor** inputs, size_t n_inputs, IrisTensor*** outputs, size_t* n_outputs) {
-    if (!model) return -1;
+IRIS_TORCH_API int iris_pytorch_run(void* model, IrisTensor** inputs, size_t n_inputs, IrisTensor*** outputs, size_t* n_outputs) {
+    if (!model || !allocate_tensor) return -1;
     PyTorchModel* m = (PyTorchModel*)model;
     try {
+        torch::NoGradGuard no_grad;
         std::vector<torch::jit::IValue> args;
         for (size_t i = 0; i < n_inputs; ++i) {
             args.push_back(iris_tensor_to_torch(inputs[i]));
@@ -77,8 +95,12 @@ extern "C" int iris_pytorch_run(void* model, IrisTensor** inputs, size_t n_input
                 if (v.isTensor()) outs.push_back(v.toTensor());
             }
         }
+        if (outs.empty()) return -1;
+        // Every conversion comes first: one that throws leaves nothing behind.
+        for (auto& out : outs) out = out.to(at::kCPU, at::kFloat).contiguous();
+        *outputs = (IrisTensor**)calloc(outs.size(), sizeof(IrisTensor*));
+        if (!*outputs) return -1;
         *n_outputs = outs.size();
-        *outputs = (IrisTensor**)malloc(sizeof(IrisTensor*) * (*n_outputs));
         for (size_t i = 0; i < *n_outputs; ++i) {
             (*outputs)[i] = torch_to_iris_tensor(outs[i]);
         }
@@ -89,15 +111,21 @@ extern "C" int iris_pytorch_run(void* model, IrisTensor** inputs, size_t n_input
     }
 }
 
-extern "C" double iris_pytorch_train_step(void* model, IrisTensor** inputs, size_t n_inputs, IrisTensor** targets, size_t n_targets, double lr) {
-    if (!model || n_inputs == 0 || n_targets == 0) return 0.0;
+IRIS_TORCH_API double iris_pytorch_train_step(void* model, IrisTensor** inputs, size_t n_inputs, IrisTensor** targets, size_t n_targets, double lr) {
+    if (!model || n_inputs == 0 || n_targets == 0) return std::numeric_limits<double>::quiet_NaN();
     PyTorchModel* m = (PyTorchModel*)model;
+    struct Training {
+        torch::jit::script::Module& module;
+        explicit Training(torch::jit::script::Module& of) : module(of) { module.train(); }
+        ~Training() { module.eval(); }
+    };
     try {
+        Training training(*m->module);
         std::vector<torch::jit::IValue> args;
         for (size_t i = 0; i < n_inputs; ++i) {
             args.push_back(iris_tensor_to_torch(inputs[i]));
         }
-        
+
         auto out_val = m->module->forward(args);
         torch::Tensor out_tensor;
         if (out_val.isTensor()) {
@@ -110,10 +138,16 @@ extern "C" double iris_pytorch_train_step(void* model, IrisTensor** inputs, size
         }
         if (!out_tensor.defined()) {
             fprintf(stderr, "iris: train_step forward pass did not return a valid tensor\n");
-            return 0.0;
+            return std::numeric_limits<double>::quiet_NaN();
         }
 
         auto target_tensor = iris_tensor_to_torch(targets[0]);
+        // LibTorch would stretch a target of another shape to fit, and train
+        // towards something else.
+        if (!out_tensor.sizes().equals(target_tensor.sizes())) {
+            fprintf(stderr, "iris: train_step target has a different shape from the model's output\n");
+            return std::numeric_limits<double>::quiet_NaN();
+        }
         auto loss = torch::mse_loss(out_tensor, target_tensor);
         loss.backward();
 
@@ -127,11 +161,11 @@ extern "C" double iris_pytorch_train_step(void* model, IrisTensor** inputs, size
         return (double)loss.item<float>();
     } catch (const std::exception& e) {
         fprintf(stderr, "iris: libtorch train_step error: %s\n", e.what());
-        return 0.0;
+        return std::numeric_limits<double>::quiet_NaN();
     }
 }
 
-extern "C" void iris_pytorch_free(void* model) {
+IRIS_TORCH_API void iris_pytorch_free(void* model) {
     if (!model) return;
     PyTorchModel* m = (PyTorchModel*)model;
     delete m;
@@ -148,7 +182,7 @@ extern "C" int iris_pytorch_run(void* model, IrisTensor** inputs, size_t n_input
 extern "C" double iris_pytorch_train_step(void* model, IrisTensor** inputs, size_t n_inputs, IrisTensor** targets, size_t n_targets, double lr) {
     (void)model; (void)inputs; (void)n_inputs; (void)targets; (void)n_targets; (void)lr;
     fprintf(stderr, "iris: libtorch support not enabled at build time\n");
-    return 0.0;
+    return std::numeric_limits<double>::quiet_NaN();
 }
 extern "C" void iris_pytorch_free(void* model) { (void)model; }
 

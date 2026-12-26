@@ -9,12 +9,12 @@
 bring std.net
 
 // The answer to one message.
-def reply(message: str) -> str {
+def reply(message: &str) -> str {
     return if message == "ping" { "pong" } else { "echo " + message }
 }
 
 async def handle(conn: TcpStream) -> str {
-    val received = await tcp_read_async(conn, 4096)
+    val received = await tcp_read_async(conn.clone(), 4096)
     val message = if is_ok(received) { unwrap(received) } else { "" }
     unwrap(tcp_write_all_checked(conn, reply(message)))
     tcp_close_checked(conn)
@@ -27,13 +27,14 @@ async def serve(listener: TcpListener) -> i64 {
     var answered = 0
     var running = true
     while running {
-        val accepted = await tcp_accept_async(listener, 600000, 5000)
+        val accepted = await tcp_accept_async(listener.clone(), 600000, 5000)
         if is_ok(accepted) {
             val message = await handle(unwrap(accepted))
             answered = answered + 1
             if message == "quit" { running = false }
         }
     }
+    tcp_close_listener(listener)
     return answered
 }
 
@@ -80,6 +81,5 @@ def test_serves_until_quit() -> i64 {
     assert(answered == 2)
     assert(recv(replies) == "pong")
     assert(recv(replies) == "echo quit")
-    tcp_close_listener(listener)
     return 0
 }

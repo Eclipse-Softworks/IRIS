@@ -5,7 +5,7 @@
 // continues from where it stopped.
 bring std.ais
 
-def temp_path(name: str) -> str {
+def temp_path(name: &str) -> str {
     val dir = env_var("TEMP")
     val base = if is_some(dir) { unwrap(dir) } else {
         val tmp = env_var("TMPDIR")
@@ -14,7 +14,7 @@ def temp_path(name: str) -> str {
     base + "/" + name
 }
 
-def same(a: list<f64>, b: list<f64>) -> bool {
+def same(a: &list<f64>, b: &list<f64>) -> bool {
     if list_len(a) != list_len(b) { return false }
     for i in 0..list_len(a) { if list_get(a, i) != list_get(b, i) { return false } }
     true
@@ -23,16 +23,16 @@ def same(a: list<f64>, b: list<f64>) -> bool {
 def main() -> i64 {
     seed(7)
     // ── A discrete model that learned from 200 noisy observations ──────────
-    val m = pomdp_new(3, 3, 2)
+    var m = pomdp_new(3, 3, 2)
     for s in 0..3 {
         for a in 0..2 {
             val row: list<f64> = list(0.0, 0.0, 0.0)
             list_set(row, (s + a) % 3, 1.0)
-            pomdp_set_transition(m, a, s, row, 50.0)
+            m = pomdp_set_transition(m, a, s, row, 50.0)
         }
     }
-    pomdp_set_preferences(m, list(0.0, 1.0, 2.0))
-    pomdp_set_prior(m, list(1.0, 0.0, 0.0))
+    m = pomdp_set_preferences(m, list(0.0, 1.0, 2.0))
+    m = pomdp_set_prior(m, list(1.0, 0.0, 0.0))
     var agent = aif_with_learning(aif_agent_new(m, 2, 3.0), 1.0)
     var s = 0
     for t in 0..200 {
@@ -42,7 +42,7 @@ def main() -> i64 {
         agent = step.0
         s = (s + step.1.action) % 3
     }
-    val path = temp_path("iris_ais_pomdp_test.txt")
+    val path = temp_path(f"iris_ais_pomdp_test_{pid()}.txt")
     assert(pomdp_save(agent.model, path))
     val loaded = pomdp_load(path)
     assert(is_some(loaded))
@@ -53,7 +53,7 @@ def main() -> i64 {
     // The likelihood is recomputed from the counts: equal to within rounding.
     for i in 0..list_len(back.a) { assert(abs(list_get(back.a, i) - list_get(agent.model.a, i)) < 1.0e-15) }
     // The reloaded agent decides as the original does.
-    val fresh = aif_observe(aif_agent_new(back, 2, 3.0), 1)
+    val fresh = aif_observe(aif_agent_new(back.clone(), 2, 3.0), 1)
     val orig = aif_observe(aif_agent_new(agent.model, 2, 3.0), 1)
     val d1 = aif_decide(fresh).1
     val d2 = aif_decide(orig).1
@@ -71,7 +71,7 @@ def main() -> i64 {
         wm = wm_learn(wm, list(x), list(u), list(next))
         x = next
     }
-    val wpath = temp_path("iris_ais_wm_test.txt")
+    val wpath = temp_path(f"iris_ais_wm_test_{pid()}.txt")
     assert(linear_model_save(wm, wpath))
     val wl = linear_model_load(wpath)
     assert(is_some(wl))

@@ -29,6 +29,7 @@
 //! 13. `ShapeCheckPass`    — tensor shape consistency
 //! 14. `GcAnnotatePass`    — insert Retain/Release for heap-allocated values
 
+pub mod attached;
 pub mod bench;
 pub mod cache;
 pub mod cli;
@@ -37,6 +38,7 @@ pub mod compiler;
 pub mod completions;
 pub mod dap;
 mod dap_native;
+mod dap_run;
 pub mod debugger;
 pub mod devtools;
 pub mod diagnostics;
@@ -61,6 +63,7 @@ pub mod profiler;
 pub mod proto;
 pub mod query;
 pub mod repl;
+pub mod run_cache;
 pub mod runtime_bindings;
 pub mod sandbox;
 pub mod security;
@@ -127,7 +130,11 @@ pub fn compile_with_recovery(
             // Lexer error — return empty module + the lex error.
             (
                 crate::parser::ast::AstModule {
+                    source_lines: None,
+                    is_trial: false,
                     private_items: std::collections::HashSet::new(),
+                    private_uses: Vec::new(),
+                    module_brings: std::collections::HashMap::new(),
                     enums: vec![],
                     structs: vec![],
                     functions: vec![],
@@ -162,7 +169,7 @@ pub enum EmitKind {
     Cuda,
     /// Compiled PTX text generated from the CUDA/NVPTX backend via clang.
     CudaPtx,
-    /// SIMD-annotated LLVM IR: <N x T> vector types, AVX2 target, !llvm.loop metadata.
+    /// SIMD-annotated LLVM IR: `<N x T>` vector types, AVX2 target, !llvm.loop metadata.
     Simd,
     /// JIT compilation: compile via LLVM/clang and run natively.
     Jit,
@@ -206,12 +213,16 @@ pub fn compile_multi_to_ast(
     sources: &[(&str, &str)],
     main_module: &str,
 ) -> Result<crate::parser::ast::AstModule, Error> {
+    let mut compiler = compiler::FileCompiler::new();
     use std::collections::{HashMap, HashSet, VecDeque};
+    use std::path::PathBuf;
 
     // Parse all provided modules with error recovery.
     let mut parsed: HashMap<&str, crate::parser::ast::AstModule> = HashMap::new();
     for (name, src) in sources {
-        let ast = parse_recovering(src)?;
+        // Reserve the internal stdlib namespace even for caller-supplied names.
+        let path = PathBuf::from(format!("<source>/{name}.iris"));
+        let ast = compiler.parse_source_from(src, &path)?;
         parsed.insert(name, ast);
     }
 
@@ -225,6 +236,7 @@ pub fn compile_multi_to_ast(
     })?;
 
     // BFS over brings; handles transitivity.
+    let mut brought = crate::compiler::Brought::default();
     let mut visited: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<String> = VecDeque::new();
 
@@ -241,21 +253,22 @@ pub fn compile_multi_to_ast(
         let dep_ast_opt: Option<crate::parser::ast::AstModule> =
             if let Some(lib_name) = key.strip_prefix("std:") {
                 crate::stdlib::stdlib_source(lib_name)
-                    .map(parse_recovering)
+                    .map(|src| {
+                        let path = PathBuf::from(format!("<stdlib>/{lib_name}.iris"));
+                        compiler.parse_source_from(src, &path)
+                    })
                     .transpose()?
             } else {
                 // Key is the stem name (e.g., "utils" from "utils.iris" or legacy "utils").
                 parsed.remove(key.as_str())
             };
 
-        if let Some(mut dep) = dep_ast_opt {
+        if let Some(dep) = dep_ast_opt {
             let mod_name = if let Some(lib_name) = key.strip_prefix("std:") {
                 lib_name.replace(['.', '-'], "_")
             } else {
                 key.replace(['.', '-'], "_")
             };
-            crate::compiler::mangle_module_symbols(&mut dep, &mod_name);
-
             // Enqueue dep's own brings.
             for bring in &dep.brings {
                 let dep_key = bring_key(&bring.path);
@@ -263,20 +276,14 @@ pub fn compile_multi_to_ast(
                     queue.push_back(dep_key);
                 }
             }
-            // Merge all functions (including internal ones) and other definitions
-            main_ast.private_items.extend(dep.private_items);
-            main_ast.extern_fns.extend(dep.extern_fns);
-            main_ast.functions.extend(dep.functions);
-            main_ast.structs.extend(dep.structs);
-            main_ast.enums.extend(dep.enums);
-            main_ast.consts.extend(dep.consts);
-            main_ast.type_aliases.extend(dep.type_aliases);
-            main_ast.traits.extend(dep.traits);
-            main_ast.impls.extend(dep.impls);
-            main_ast.models.extend(dep.models);
+            brought.add(dep, &mod_name);
         }
     }
 
+    brought.merge_into(&mut main_ast);
+    main_ast.source_lines = compiler
+        .take_source_map()
+        .map(|map| std::sync::Arc::new(map.lines()));
     Ok(main_ast)
 }
 
@@ -316,47 +323,45 @@ pub fn strict_effects_enabled() -> bool {
         .unwrap_or(false)
 }
 
-/// Process-wide flag for affine ownership (`Copy`/Move checking on all non-`Copy` types).
-static STRICT_OWNERSHIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Enable strict ownership checking for this process. Called by `--strict-ownership`.
-pub fn set_strict_ownership(on: bool) {
-    STRICT_OWNERSHIP.store(on, std::sync::atomic::Ordering::Relaxed);
+/// Affine ownership is enforced for all user programs, including library clients.
+pub const fn strict_ownership_enabled() -> bool {
+    true
 }
 
-/// True when strict ownership checking is enabled via `--strict-ownership` or `IRIS_STRICT_OWNERSHIP`.
-pub fn strict_ownership_enabled() -> bool {
-    if STRICT_OWNERSHIP.load(std::sync::atomic::Ordering::Relaxed) {
-        return true;
+/// Retained for source compatibility. Ownership checks cannot be disabled.
+#[deprecated(note = "ownership checks are always enabled")]
+pub fn set_strict_ownership(_on: bool) {}
+
+/// Runs the effect checker. In strict mode a violation is an error of the
+/// program, with its place in the source; otherwise it is one of the
+/// `warnings`, since the program is then built all the same.
+fn check_effects(
+    ast: &crate::parser::ast::AstModule,
+    strict: bool,
+    warnings: &mut Vec<String>,
+) -> Result<(), Error> {
+    use crate::error::LowerError;
+    let mut checker = crate::pass::effect_checker::EffectChecker::new(strict);
+    checker.run(ast);
+    for warning in &checker.warnings {
+        warnings.push(format!("warning: {}", warning.message));
     }
-    std::env::var("IRIS_STRICT_OWNERSHIP")
-        .map(|v| v == "1" || v.to_lowercase() == "true")
-        .unwrap_or(false)
-}
-
-/// In strict mode, an effect violation fails the build.
-///
-/// Effect diagnostics were previously printed to stderr and then ignored, so a
-/// violating program still compiled and exited 0. A safety property that does
-/// not fail the build cannot gate CI and cannot be cited as a guarantee, which
-/// is the entire point of having it. Warnings (which do not start with
-/// `error[`) remain advisory.
-fn check_effect_gate(strict: bool, errors: &[String]) -> Result<(), Error> {
     if !strict {
+        for (code, finding) in &checker.errors {
+            warnings.push(format!("warning[{code}]: {}", finding.message));
+        }
         return Ok(());
     }
-    let hard = errors.iter().filter(|e| e.starts_with("error[")).count();
-    if hard == 0 {
-        return Ok(());
+    let mut errors: Vec<LowerError> = checker
+        .errors
+        .into_iter()
+        .map(|(code, diag)| LowerError::rich(code, diag))
+        .collect();
+    match errors.len() {
+        0 => Ok(()),
+        1 => Err(Error::Lower(errors.pop().expect("one error"))),
+        _ => Err(Error::Lower(LowerError::Multiple(errors))),
     }
-    Err(Error::Pass(crate::error::PassError::TypeError {
-        func: "<effect checking>".into(),
-        detail: format!(
-            "{} effect violation{} found (strict mode)",
-            hard,
-            if hard == 1 { "" } else { "s" }
-        ),
-    }))
 }
 
 /// Internal: compile a pre-built `AstModule` through the full pipeline to an `IrModule`.
@@ -374,6 +379,48 @@ pub fn compile_ast_to_module(
     )
 }
 
+/// A REPL input, compiled.
+pub(crate) struct CompiledInput {
+    pub module: IrModule,
+    /// What `entry` returns, and that type as a program would write it.
+    pub returns: crate::ir::types::IrType,
+    pub generic_types: std::collections::HashSet<String>,
+}
+
+/// Compiles the program around a REPL input, whose function is `entry`. Its
+/// closures are numbered from `first_closure`.
+pub(crate) fn compile_input(
+    ast: &mut crate::parser::ast::AstModule,
+    entry: &str,
+    first_closure: u32,
+) -> Result<CompiledInput, Error> {
+    let generic_types = ast
+        .structs
+        .iter()
+        .filter(|record| !record.type_params.is_empty())
+        .map(|record| record.name.name.clone())
+        .collect();
+    let module = with_compiler_stack(ast.source_lines.clone(), || {
+        crate::lower::number_closures_from(first_closure);
+        compile_ast_to_module_with_effect_mode_inner(
+            ast,
+            "repl",
+            None,
+            strict_effects_enabled(),
+            PassPipeline::Standard,
+        )
+    })?;
+    let returns = module
+        .function_by_name(entry)
+        .map(|func| func.return_ty.clone())
+        .unwrap_or(crate::ir::types::IrType::Infer);
+    Ok(CompiledInput {
+        module,
+        returns,
+        generic_types,
+    })
+}
+
 /// Compile a pre-built AST with an explicit effect policy.
 ///
 /// Unlike [`set_strict_effects`], this does not mutate process-global state.
@@ -386,7 +433,7 @@ pub fn compile_ast_to_module_with_effect_mode(
     dump_ir_after: Option<&str>,
     strict_effects: bool,
 ) -> Result<IrModule, Error> {
-    with_compiler_stack(|| {
+    with_compiler_stack(ast_module.source_lines.clone(), || {
         compile_ast_to_module_with_effect_mode_inner(
             ast_module,
             module_name,
@@ -404,13 +451,38 @@ fn compile_ast_to_module_with_effect_mode_inner(
     strict_effects: bool,
     pipeline: PassPipeline,
 ) -> Result<IrModule, Error> {
+    let mut warnings = Vec::new();
+    let result = run_stages(
+        ast_module,
+        module_name,
+        dump_ir_after,
+        strict_effects,
+        pipeline,
+        &mut warnings,
+    );
+    if result.is_ok() || !ast_module.is_trial {
+        warnings.into_iter().for_each(run_cache::warn);
+    }
+    result
+}
+
+/// The checks, lowering and passes.
+fn run_stages(
+    ast_module: &mut crate::parser::ast::AstModule,
+    module_name: &str,
+    dump_ir_after: Option<&str>,
+    strict_effects: bool,
+    pipeline: PassPipeline,
+    warnings: &mut Vec<String>,
+) -> Result<IrModule, Error> {
     use crate::lower::{lower, lower_graph_to_ir, lower_model};
-    use crate::pass::ast_exhaustive::AstExhaustivenessPass;
     use crate::pass::infer_shapes;
     use crate::pass::variance_checker::VarianceChecker;
 
+    let started = std::time::Instant::now();
     // Flatten inline modules before passes.
     crate::compiler::flatten_inline_modules(ast_module);
+    crate::compiler::aliases::expand(ast_module)?;
 
     // Inject default method bodies from trait definitions into impls.
     crate::compiler::inject_default_impl_methods(ast_module);
@@ -420,32 +492,27 @@ fn compile_ast_to_module_with_effect_mode_inner(
 
     // Expand macro calls before any passes or lowering.
     crate::compiler::expand_macros(ast_module);
+    crate::compiler::aliases::expand(ast_module)?;
 
-    // AST-level exhaustiveness checking before lowering.
-    AstExhaustivenessPass::new()
-        .run(ast_module)
-        .map_err(Error::Pass)?;
     VarianceChecker::new()
         .run(ast_module)
         .map_err(Error::Pass)?;
 
     // Borrow checking, bindings and type names, before lowering.
-    run_ast_checks(ast_module)?;
+    run_ast_checks(ast_module, warnings)?;
 
     // Effect checker (non-strict by default; emits warnings only).
     // `--strict-effects` / IRIS_STRICT_EFFECTS=1 requires explicit `effect`
     // clauses on effectful functions AND that each clause covers what the body
     // actually does — and makes a violation fail the build.
-    {
-        let mut effect_checker = crate::pass::effect_checker::EffectChecker::new(strict_effects);
-        effect_checker.run(ast_module);
-        for err in &effect_checker.errors {
-            eprintln!("{}", err);
-        }
-        check_effect_gate(strict_effects, &effect_checker.errors)?;
-    }
+    check_effects(ast_module, strict_effects, warnings)?;
+    codegen::build::report_step("checked the program", started);
 
+    let started = std::time::Instant::now();
+    crate::compiler::kept_parts::expand(ast_module)?;
     let mut ir_module = lower(ast_module, module_name)?;
+    codegen::build::report_step("typed and lowered it", started);
+    let started = std::time::Instant::now();
     ir_module.source = take_pending_source();
     for model in &ast_module.models {
         let graph = lower_model(model)?;
@@ -478,6 +545,7 @@ fn compile_ast_to_module_with_effect_mode_inner(
         lines.restore(&mut ir_module.functions);
     }
     crate::lower::typeck::after_passes(&ir_module);
+    codegen::build::report_step("ran the passes", started);
     Ok(ir_module)
 }
 
@@ -498,7 +566,7 @@ const COMPILER_STACK_BYTES: usize = 64 * 1024 * 1024;
 /// Empirical: a tail-recursive `sum_to` survives 300 frames and overflows
 /// between 300 and 400 on a 64 MiB stack. Set below that so the guard produces
 /// a diagnostic rather than letting the process die.
-const INTERP_DEFAULT_MAX_DEPTH: usize = 250;
+pub(crate) const INTERP_DEFAULT_MAX_DEPTH: usize = 250;
 
 /// Runs the compiler pipeline on a thread with a guaranteed stack.
 ///
@@ -509,9 +577,11 @@ const INTERP_DEFAULT_MAX_DEPTH: usize = 250;
 ///
 /// A scoped thread is used so the closure can borrow its arguments, and a panic
 /// is re-raised on the calling thread so behaviour is unchanged.
-fn with_compiler_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+fn with_compiler_stack<T: Send>(
+    pending: Option<std::sync::Arc<crate::ir::module::SourceLines>>,
+    f: impl FnOnce() -> T + Send,
+) -> T {
     // The pending source is thread-local: carry it to the compiler thread.
-    let pending = take_pending_source();
     let f = move || {
         PENDING_SOURCE.with(|p| *p.borrow_mut() = pending);
         f()
@@ -540,7 +610,7 @@ fn compile_ast(
     max_depth: usize,
     dump_ir_after: Option<&str>,
 ) -> Result<String, Error> {
-    with_compiler_stack(|| {
+    with_compiler_stack(ast_module.source_lines.clone(), || {
         compile_ast_inner(
             ast_module,
             module_name,
@@ -576,6 +646,7 @@ fn compile_ast_inner(
 
     // Flatten inline modules before any processing.
     crate::compiler::flatten_inline_modules(ast_module);
+    crate::compiler::aliases::expand(ast_module)?;
 
     // Inject default method bodies from trait definitions into impls.
     crate::compiler::inject_default_impl_methods(ast_module);
@@ -585,6 +656,7 @@ fn compile_ast_inner(
 
     // Expand macro calls before any passes or lowering.
     crate::compiler::expand_macros(ast_module);
+    crate::compiler::aliases::expand(ast_module)?;
 
     if emit == EmitKind::Graph {
         let mut out = String::new();
@@ -629,30 +701,20 @@ fn compile_ast_inner(
     }
 
     let mut ir_module = {
-        // AST-level exhaustiveness checking before lowering
-        use crate::pass::ast_exhaustive::AstExhaustivenessPass;
         use crate::pass::variance_checker::VarianceChecker;
-        AstExhaustivenessPass::new()
-            .run(ast_module)
-            .map_err(Error::Pass)?;
         VarianceChecker::new()
             .run(ast_module)
             .map_err(Error::Pass)?;
 
         // Borrow checking, bindings and type names, before lowering.
-        run_ast_checks(ast_module)?;
+        let mut warnings = Vec::new();
+        run_ast_checks(ast_module, &mut warnings)?;
 
         // Effect checker — see the note at the other call site.
-        let strict_effects = strict_effects_enabled();
-        {
-            let mut effect_checker =
-                crate::pass::effect_checker::EffectChecker::new(strict_effects);
-            effect_checker.run(ast_module);
-            for err in &effect_checker.errors {
-                eprintln!("{}", err);
-            }
-            check_effect_gate(strict_effects, &effect_checker.errors)?;
-        }
+        let checked = check_effects(ast_module, strict_effects_enabled(), &mut warnings);
+        warnings.into_iter().for_each(run_cache::warn);
+        checked?;
+        crate::compiler::kept_parts::expand(ast_module)?;
         let mut lowered = lower(ast_module, module_name)?;
         lowered.source = take_pending_source();
         lowered
@@ -726,7 +788,8 @@ pub fn compile_to_module(source: &str, module_name: &str) -> Result<IrModule, Er
 /// Compile source through the complete pipeline while enforcing explicit
 /// effect declarations, without changing the process-wide CLI setting.
 pub fn compile_to_module_strict(source: &str, module_name: &str) -> Result<IrModule, Error> {
-    let mut ast_module = parse_recovering(source)?;
+    let mut ast_module =
+        compiler::FileCompiler::new().compile_source_stdlib_only_to_ast(source, module_name)?;
     compile_ast_to_module_with_effect_mode(&mut ast_module, module_name, None, true)
 }
 
@@ -735,7 +798,9 @@ pub fn compile_to_module_strict(source: &str, module_name: &str) -> Result<IrMod
 /// Runs standard passes but skips heavy optimizations (inlining, DCE, loop unrolling)
 /// to preserve call frames, loop structures, and all local variables for the debugger.
 pub fn compile_to_module_debug(source: &str, module_name: &str) -> Result<IrModule, Error> {
-    let ast_module = parse_recovering(source)?;
+    let mut ast_module = parse_recovering(source)?;
+    crate::compiler::aliases::expand(&mut ast_module)?;
+    crate::compiler::kept_parts::expand(&mut ast_module)?;
     let mut ir = crate::lower::lower(&ast_module, module_name)?;
     ir.source = take_pending_source();
     run_debug_passes(&mut ir)?;
@@ -753,10 +818,10 @@ pub fn compile_file_to_module_debug(
     file_compiler.disable_cache();
     file_compiler.enable_source_map();
     let mut ast = file_compiler.compile_file_to_ast(path, &[])?;
-    set_pending_source(path);
+    let map = file_compiler.take_source_map().unwrap_or_default();
     let module_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
     let strict = strict_effects_enabled();
-    let module = with_compiler_stack(|| {
+    let module = with_compiler_stack(ast.source_lines.clone(), || {
         compile_ast_to_module_with_effect_mode_inner(
             &mut ast,
             module_name,
@@ -765,7 +830,6 @@ pub fn compile_file_to_module_debug(
             PassPipeline::Debug,
         )
     })?;
-    let map = file_compiler.take_source_map().unwrap_or_default();
     Ok((module, map))
 }
 
@@ -789,7 +853,9 @@ fn run_debug_passes(ir: &mut IrModule) -> Result<(), Error> {
     pm.add_pass(ValidatePass);
     pm.add_pass(crate::pass::CfgBorrowCheckerPass);
     pm.add_pass(crate::pass::DropElaborationPass);
+    pm.add_pass(crate::pass::derive_ops::DeriveOpsPass);
     pm.add_pass(TypeInferPass);
+    pm.add_pass(crate::pass::tape::TapePass);
     pm.add_pass(ConstFoldPass);
     pm.add_pass(StrengthReducePass);
     pm.add_pass(CopyPropPass);
@@ -801,6 +867,7 @@ fn run_debug_passes(ir: &mut IrModule) -> Result<(), Error> {
     pm.add_pass(ExhaustivePass);
     pm.add_pass(ShapeCheckPass);
     pm.add_pass(GcAnnotatePass);
+    pm.add_pass(crate::pass::gc_annotate::DebugLocalLifetimes);
     pm.add_pass(FramePoolScopePass);
     pm.add_pass(crate::pass::async_lower::AsyncLowerPass);
     // The passes above move (LICM), rewrite (constant folding, copy
@@ -816,10 +883,14 @@ fn run_debug_passes(ir: &mut IrModule) -> Result<(), Error> {
 /// Source-level checks before lowering: `val` reassignment,
 /// unknown type names, `if` without `else` as a value, and missing returns.
 /// (Borrow & move checking is performed at the IR/CFG level by `CfgBorrowCheckerPass`.)
-fn run_ast_checks(ast_module: &crate::parser::ast::AstModule) -> Result<(), Error> {
+fn run_ast_checks(
+    ast_module: &crate::parser::ast::AstModule,
+    warnings: &mut Vec<String>,
+) -> Result<(), Error> {
     use crate::error::LowerError;
     let mut bindings = crate::pass::binding_checker::BindingChecker::new(ast_module);
     bindings.check_module(ast_module);
+    warnings.extend(bindings.warnings.iter().filter_map(render_warning));
     let mut errors: Vec<LowerError> = bindings
         .errors
         .into_iter()
@@ -830,6 +901,31 @@ fn run_ast_checks(ast_module: &crate::parser::ast::AstModule) -> Result<(), Erro
         1 => Err(Error::Lower(errors.pop().expect("one error"))),
         _ => Err(Error::Lower(LowerError::Multiple(errors))),
     }
+}
+
+/// A warning as it is printed, with its line in the program. `None` for one
+/// about the standard library, which the program's author cannot act on.
+fn render_warning(warning: &crate::diagnostics::Diagnostic) -> Option<String> {
+    let at = warning.spans.iter().find(|s| s.is_primary)?.start;
+    PENDING_SOURCE.with(|p| {
+        let source = p.borrow();
+        let Some(source) = source.as_ref() else {
+            let code = warning.code.as_deref().unwrap_or_default();
+            return Some(format!("warning[{code}]: {}", warning.message));
+        };
+        let (index, _, _) = source.locate(at)?;
+        let file = &source.files[index];
+        let mut local = warning.clone();
+        local
+            .spans
+            .retain(|s| s.start >= file.base && s.end <= file.base + file.len);
+        for span in &mut local.spans {
+            span.start -= file.base;
+            span.end -= file.base;
+        }
+        let shown = local.render(file.text.as_deref()?, Some(&file.name), false);
+        Some(shown.trim_end().to_owned())
+    })
 }
 
 /// Evaluates a pre-built `IrModule` without re-running passes.
@@ -888,6 +984,47 @@ fn interp_fallback_requested() -> bool {
     )
 }
 
+/// Use the same entry point for native evaluation, interpretation and CLI status.
+pub(crate) fn eval_entry(module: &IrModule) -> Option<&crate::ir::function::IrFunction> {
+    module
+        .functions()
+        .iter()
+        .find(|f| f.name == "main" && f.params.is_empty())
+        .or_else(|| module.functions().iter().find(|f| f.params.is_empty()))
+}
+
+/// Evaluate a file for the CLI. Only an integer result can set the exit code.
+/// Printed numbers and numeric strings are ordinary output.
+#[doc(hidden)]
+pub fn eval_file_with_status(
+    path: &std::path::Path,
+    max_steps: usize,
+    max_depth: usize,
+    dump_ir_after: Option<&str>,
+) -> Result<(String, i32), Error> {
+    let module = compile_program_to_module(path, dump_ir_after)?;
+    let integer_result = eval_entry(&module).is_some_and(
+        |entry| matches!(entry.return_ty, crate::ir::types::IrType::Scalar(t) if t.is_integer()),
+    );
+    let output = with_compiler_stack(module.source.clone(), || {
+        eval_ir_module_internal(&module, max_steps, max_depth)
+    })?;
+    let mut status = 0;
+    if integer_result {
+        if let Some(Ok(code)) = output
+            .lines()
+            .last()
+            .map(|line| line.trim().parse::<i128>())
+        {
+            // A nonzero multiple of 256 must not silently become success.
+            if code != 0 {
+                status = (code.rem_euclid(256) as i32).max(1);
+            }
+        }
+    }
+    Ok((output, status))
+}
+
 /// Interpret a module's entry function for `--emit eval`.
 ///
 /// Reproduces the native path's output shape exactly — printed lines first, then
@@ -899,17 +1036,17 @@ fn interpret_module_for_eval(
     max_steps: usize,
     max_depth: usize,
 ) -> Result<String, Error> {
-    let func = module
-        .functions()
-        .iter()
-        .find(|f| f.name == "main" && f.params.is_empty())
-        .or_else(|| module.functions().iter().find(|f| f.params.is_empty()))
-        .ok_or_else(|| {
-            Error::Codegen(crate::error::CodegenError::Unsupported {
-                backend: "native".into(),
-                detail: "no zero-argument function found for eval".into(),
-            })
-        })?;
+    use crate::pass::derive_ops::{shown_result, ShownResult};
+    let shown = shown_result(module).ok_or_else(|| {
+        Error::Codegen(crate::error::CodegenError::Unsupported {
+            backend: "native".into(),
+            detail: "no zero-argument function found for eval".into(),
+        })
+    })?;
+    let (func, print_result) = match shown {
+        ShownResult::Value(func) => (func, true),
+        ShownResult::Nothing(func) => (func, false),
+    };
     let opts = crate::interp::InterpOptions {
         max_steps: if max_steps == 0 {
             10_000_000
@@ -955,6 +1092,7 @@ fn interpret_module_for_eval(
     out.push_str(
         &vals
             .into_iter()
+            .filter(|_| print_result)
             .map(|v| match v {
                 // Render a returned string bare, exactly as `print` does. The
                 // `Display` impl quotes strings, and a native binary never emits
@@ -1064,9 +1202,7 @@ pub fn compile_with_diagnostics(
 ///
 /// Uses `FileCompiler` from `src/compiler.rs` internally.
 pub fn compile_file(path: &std::path::Path, emit: EmitKind) -> Result<String, Error> {
-    let mut main_ast = compiler::FileCompiler::new().compile_file_to_ast(path, &[])?;
-    let module_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
-    compile_ast(&mut main_ast, module_name, emit, 1_000_000, 0, None)
+    compile_file_with_full_opts(path, emit, 1_000_000, 0, None)
 }
 
 /// Compiles an `.iris` file with bring resolution, using the provided `source`
@@ -1079,12 +1215,41 @@ pub fn compile_file_text(
 ) -> Result<String, Error> {
     let mut main_ast =
         compiler::FileCompiler::new().compile_file_to_ast_with_text(file_path, source, &[])?;
-    set_pending_source(file_path);
     let module_name = file_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("main");
     compile_ast(&mut main_ast, module_name, emit, 1_000_000, 0, None)
+}
+
+/// The types that the checker gives the local names of `source`, for the
+/// language server. `path` is the file that the text belongs to, if it has
+/// one: the files it brings are found from there. A program with type errors
+/// still has the types of the names that are right.
+pub(crate) fn local_types(
+    source: &str,
+    path: Option<&std::path::Path>,
+) -> crate::lower::typeck::LocalTypes {
+    let files = compiler::FileCompiler::new();
+    let ast = match path {
+        Some(path) if path.is_file() => files.compile_file_to_ast_with_text(path, source, &[]),
+        _ => files.compile_source_stdlib_only_to_ast(source, "main"),
+    };
+    let Ok(mut ast) = ast else {
+        return Default::default();
+    };
+    with_compiler_stack(ast.source_lines.clone(), || {
+        crate::lower::typeck::local_types_of(|| {
+            // Its errors are the diagnostics', which are made apart from this.
+            let _ = compile_ast_to_module_with_effect_mode_inner(
+                &mut ast,
+                "main",
+                None,
+                false,
+                PassPipeline::Debug,
+            );
+        })
+    })
 }
 
 thread_local! {
@@ -1097,11 +1262,6 @@ thread_local! {
 }
 
 /// The files of the compile of `path` just finished, from its source map.
-fn set_pending_source(path: &std::path::Path) {
-    let lines = compiler::source_map_for(path).map(|map| std::sync::Arc::new(map.lines()));
-    PENDING_SOURCE.with(|p| *p.borrow_mut() = lines);
-}
-
 fn take_pending_source() -> Option<std::sync::Arc<crate::ir::module::SourceLines>> {
     PENDING_SOURCE.with(|p| p.borrow_mut().take())
 }
@@ -1124,7 +1284,6 @@ pub(crate) fn is_pending_source_stdlib(byte: u32) -> bool {
 /// Like [`compile_file`] but returns the merged `IrModule` for further processing.
 pub fn compile_file_to_module(path: &std::path::Path) -> Result<IrModule, Error> {
     let mut main_ast = compiler::FileCompiler::new().compile_file_to_ast(path, &[])?;
-    set_pending_source(path);
     let module_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
     compile_ast_to_module(&mut main_ast, module_name, None)
 }
@@ -1134,7 +1293,6 @@ pub fn compile_file_to_module(path: &std::path::Path) -> Result<IrModule, Error>
 /// evolution so imported AIS/ML code is checked under the same policy.
 pub fn compile_file_to_module_strict(path: &std::path::Path) -> Result<IrModule, Error> {
     let mut main_ast = compiler::FileCompiler::new().compile_file_to_ast(path, &[])?;
-    set_pending_source(path);
     let module_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
     compile_ast_to_module_with_effect_mode(&mut main_ast, module_name, None, true)
 }
@@ -1148,7 +1306,6 @@ pub fn compile_file_with_full_opts(
     dump_ir_after: Option<&str>,
 ) -> Result<String, Error> {
     let mut main_ast = compiler::FileCompiler::new().compile_file_to_ast(path, &[])?;
-    set_pending_source(path);
     let module_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
     compile_ast(
         &mut main_ast,
@@ -1160,13 +1317,38 @@ pub fn compile_file_with_full_opts(
     )
 }
 
+/// Compiles a file that is run or checked, not used as a library: the module
+/// may lack functions of the standard library that the program cannot use.
+/// A program that brings `std.ui` compiles in about half of the time.
+pub fn compile_program_to_module(
+    path: &std::path::Path,
+    dump_ir_after: Option<&str>,
+) -> Result<IrModule, Error> {
+    let started = std::time::Instant::now();
+    let compiler = compiler::FileCompiler::new();
+    let mut ast = compiler.compile_file_to_ast(path, &[])?;
+    codegen::build::report_step("read and parsed the files", started);
+    if dump_ir_after.is_none() && compiler.leave_out_unused_library(&mut ast) {
+        let module_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
+        ast.is_trial = true;
+        if let Ok(module) = compile_ast_to_module(&mut ast, module_name, None) {
+            return Ok(module);
+        }
+        // Only with the whole library is an error certain, and does it name
+        // everything that may have been meant.
+    }
+    drop(ast);
+    compile_file_to_module_with_opts(path, dump_ir_after)
+}
+
 /// Like [`compile_file_to_module`] but passes through `dump_ir_after`.
 pub fn compile_file_to_module_with_opts(
     path: &std::path::Path,
     dump_ir_after: Option<&str>,
 ) -> Result<IrModule, Error> {
+    let started = std::time::Instant::now();
     let mut main_ast = compiler::FileCompiler::new().compile_file_to_ast(path, &[])?;
-    set_pending_source(path);
+    codegen::build::report_step("read and parsed the files", started);
     let module_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
     compile_ast_to_module(&mut main_ast, module_name, dump_ir_after)
 }

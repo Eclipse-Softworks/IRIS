@@ -7,12 +7,12 @@ def option_exhaustive_value() -> i64 {
     }
 }
 
-// Test Option non-exhaustive (missing None)
-def known_option_non_exhaustive() -> i64 {
-    val o = some(42)
+// Test Option exhaustive, on the other case
+def option_none_value() -> i64 {
+    val o: option<i64> = none()
     when o {
         some(x) => x,
-        // Missing none
+        none => -7,
     }
 }
 
@@ -25,22 +25,24 @@ def result_exhaustive_value() -> i64 {
     }
 }
 
-// Test Result non-exhaustive (missing Err)
-def known_result_non_exhaustive() -> i64 {
-    val r = ok(42)
+// Test Result exhaustive, on the other case
+def result_err_value() -> i64 {
+    val r: result<i64, str> = err("bad")
     when r {
         ok(x) => x,
-        // Missing err
+        err(e) => -len(e),
     }
 }
 
 def test_option_exhaustive() -> i64 {
     assert(option_exhaustive_value() == 42);
+    assert(option_none_value() == -7);
     return 0
 }
 
 def test_result_exhaustive() -> i64 {
     assert(result_exhaustive_value() == 42);
+    assert(result_err_value() == -3);
     return 0
 }
 
@@ -49,11 +51,8 @@ def main() -> i64 {
     assert(test_option_exhaustive() == 0);
     assert(test_result_exhaustive() == 0);
 
-    // The non-exhaustive versions are declared above and deliberately NOT
-    // called: both are accepted by the compiler and return 0 rather than the
-    // covered arm's value (known-issues #54). Calling them here would make this
-    // file fail for a defect that already has its own regression test in
-    // tests/test_option_non_exhaustive.iris.
+    // A `when` that leaves out `none` or `err` does not compile (E0210): see
+    // tests/test_option_non_exhaustive.iris and tests/diagnostics/.
     println("option/result exhaustiveness ok");
     return 0
 }

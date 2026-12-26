@@ -1,0 +1,9 @@
+// expect: E0406 at 7:12
+// message: expected ok, got err: missing
+bring std.testing
+
+def main() -> i64 {
+    val absent: result<i64, str> = err("no")
+    assert(assert_ok(absent, "missing") == 1)
+    return 0
+}

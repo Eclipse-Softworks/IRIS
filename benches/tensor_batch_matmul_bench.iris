@@ -2,7 +2,7 @@
 
 type Tensor = (list<f64>, list<i64>)
 
-def tensor_shape_clone(shape: list<i64>) -> list<i64> {
+def tensor_shape_clone(shape: &list<i64>) -> list<i64> {
     val n = list_len(shape)
     val out: list<i64> = list()
     var i = 0
@@ -13,7 +13,7 @@ def tensor_shape_clone(shape: list<i64>) -> list<i64> {
     out
 }
 
-def tensor_numel(shape: list<i64>) -> i64 {
+def tensor_numel(shape: &list<i64>) -> i64 {
     var total = 1
     var i = 0
     while i < list_len(shape) {
@@ -98,8 +98,9 @@ def main() -> i64 {
     val a = tensor_from_data(build_data(batch * m * k, 0.5), a_shape)
     val b = tensor_from_data(build_data(batch * k * n, 0.25), b_shape)
     val out = tensor_batch_matmul(a, b, batch, m, k, n)
-    val v0 = list_get(tensor_data(out), 0);
-    val v1 = list_get(tensor_data(out), (batch * m * n) - 1);
+    val data = tensor_data(out);
+    val v0 = list_get(data, 0);
+    val v1 = list_get(data, (batch * m * n) - 1);
     print(v0);
     print(v1);
     assert(v0 == 145.125);

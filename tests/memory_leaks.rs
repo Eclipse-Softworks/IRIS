@@ -26,12 +26,25 @@ fn run_native_iris(
     std::fs::write(&path, src).expect("write temp iris source");
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_iris"));
-    cmd.args(extra_args).args(["--emit", "eval"]).arg(&path);
+    cmd.args(extra_args);
+    if !extra_args.contains(&"--emit") {
+        cmd.args(["--emit", "eval"]);
+    }
+    cmd.arg(&path);
     if leak_check {
-        cmd.env("IRIS_LEAK_CHECK", "1");
+        cmd.env("IRIS_LEAK_CHECK", "1")
+            .env("IRIS_MEM_REPORT", "1")
+            .env_remove("IRIS_FORCE_INTERP")
+            .env_remove("IRIS_INTERP_FALLBACK");
     }
     let out = cmd.output().expect("launch iris binary");
     let _ = std::fs::remove_dir_all(&dir);
+    if leak_check && out.status.success() {
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("IRIS_MEM_REPORT:"),
+            "{name}: native memory reporting did not run"
+        );
+    }
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
@@ -45,10 +58,35 @@ fn assert_native_ok(name: &str, src: &str, leak_check: bool) {
     assert_eq!(code, Some(0), "{name} exited with {:?}:\n{output}", code);
     if leak_check {
         assert!(
-            !output.contains("IRIS_LEAK_CHECK:"),
+            !output.contains("iris leak check:"),
             "{name} reported leaks:\n{output}"
         );
     }
+}
+
+#[test]
+fn handler_results_transfer_one_owned_reference() {
+    let src = r#"
+extern def echo(s: str) -> str
+
+def main() -> i64 {
+    for i in 0..16 {
+        val plain = handle { echo("abc") } with {
+            echo(s) => to_upper(s)
+        }
+        val resumed = handle { echo("def") } with {
+            echo(s) -> resume(k) => k(to_upper(s))
+        }
+        val same = handle { echo("value" + to_str(i)) } with {
+            echo(s) -> resume(k) => k(s)
+        }
+        assert(plain == "ABC" && resumed == "DEF")
+        assert(same == "value" + to_str(i))
+    }
+    0
+}
+"#;
+    assert_native_ok("handler_results", src, true);
 }
 
 #[test]
@@ -275,8 +313,8 @@ def step_maps(i: i64) -> i64 {
     val ms: map<str, i64> = map();
     val k1 = concat("k_", to_str(i));
     val k2 = concat("j_", to_str(i));
-    map_set(ms, k1, i);
-    map_set(ms, k2, i + 1);
+    map_set(ms, k1.clone(), i);
+    map_set(ms, k2.clone(), i + 1);
     val has1 = map_contains(ms, k1);
     val g1 = unwrap(map_get(ms, k1));
     val ents = map_entries(ms);
@@ -325,7 +363,7 @@ def step_lists(i: i64) -> i64 {
 
     val ls: list<str> = list();
     val s = concat("s_", to_str(i));
-    list_push(ls, s);
+    list_push(ls, s.clone());
     val has_s = list_contains(ls, s);
     val ps = list_pop(ls);
 
@@ -356,6 +394,126 @@ def main() -> i64 {
 }
 "#;
     assert_native_ok("plateau_lists", src, true);
+}
+
+#[test]
+fn tensor_pool_preserves_live_tensors_and_accounts_for_storage() {
+    let src = r#"
+bring std.tensor
+
+def batch(v: f64) -> DiffTensor {
+    val data: list<f64> = list()
+    for i in 0..4096 {
+        push(data, v)
+    }
+    tensor_ad_from_data(data, list(4096))
+}
+
+def main() -> i64 {
+    assert(tensor_pool_init(-1) == -1)
+    assert(tensor_pool_init(16384) == 0)
+    val first = batch(11.0)
+    val bytes = unwrap(map_get(gc_stats(), "raw_bytes_live"))
+    assert(bytes >= 16384)
+    assert(tensor_pool_destroy() == 0)
+    assert(tensor_pool_init(16384) == 0)
+    val second = batch(3.0)
+    assert(first[0] == 11.0 && first[4095] == 11.0)
+    assert(second[0] == 3.0)
+    assert(tensor_pool_destroy() == 0)
+    assert(second[4095] == 3.0)
+    0
+}
+"#;
+    assert_native_ok(
+        "tensor_pool_preserves_live_tensors_and_accounts_for_storage",
+        src,
+        true,
+    );
+}
+
+#[test]
+fn reject_invalid_synchronization_operands_before_native_codegen() {
+    for expression in [
+        "atomic_store(42, 1)",
+        "atomic_store(atomic(1), true)",
+        "atomic_add(42, 1)",
+        "atomic_add(atomic(1), 2.5)",
+        "atomic_add(atomic(true), false)",
+        "mutex_unlock(1)",
+    ] {
+        let source = format!("def main() -> i64 {{ {expression}; 0 }}");
+        let err = iris::compile_to_module(&source, "invalid_sync")
+            .expect_err("invalid synchronization operands compiled");
+        assert_eq!(err.diagnostic_code(), "E0101", "{expression}: {err}");
+    }
+}
+
+#[test]
+fn atomic_snapshots_and_add_temporaries_are_released() {
+    let src = r#"
+def main() -> i64 {
+    val counter = atomic(0)
+    val saved = atomic(concat("old", " value"))
+    val snapshot = atomic_load(saved)
+    atomic_store(saved, concat("new", " value"))
+    assert(snapshot == "old value" && atomic_load(saved) == "new value")
+    var i = 0
+    while i < 4096 {
+        assert(atomic_add(counter, 1) == i + 1)
+        assert(atomic_load(counter) == i + 1)
+        i = i + 1
+    }
+    0
+}
+"#;
+    assert_native_ok(
+        "atomic_snapshots_and_add_temporaries_are_released",
+        src,
+        true,
+    );
+}
+
+#[test]
+fn mutex_returns_its_original_scalar_and_heap_payloads() {
+    let src = r#"
+def main() -> i64 {
+    val count = mutex_new(42)
+    val value = mutex_lock(count)
+    mutex_unlock(count)
+    assert(value == 42)
+    val held = mutex_new(concat("he", "llo"))
+    val text = mutex_lock(held)
+    mutex_unlock(held)
+    assert(text == "hello")
+    0
+}
+"#;
+    assert_native_ok(
+        "mutex_returns_its_original_scalar_and_heap_payloads",
+        src,
+        true,
+    );
+}
+
+#[test]
+fn bounded_channel_grows_after_wrap_without_reserving_its_limit() {
+    let src = r#"
+def main() -> i64 {
+    val q = channel(1000000000)
+    assert(unwrap(map_get(gc_stats(), "raw_bytes_live")) < 1048576)
+    for i in 0..60 { send(q, i) }
+    for i in 0..40 { assert(recv(q) == i) }
+    for i in 60..200 { send(q, i) }
+    for i in 40..200 { assert(recv(q) == i) }
+    0
+}
+"#;
+    assert_native_ok(
+        "bounded_channel_grows_after_wrap_without_reserving_its_limit",
+        src,
+        true,
+    );
 }
 
 #[test]
@@ -391,6 +549,81 @@ def main() -> i64 {
 }
 "#;
     assert_native_ok("plateau_tensors", src, true);
+}
+
+#[test]
+fn weak_handles_do_not_keep_native_containers_alive() {
+    let src = r#"
+def dropped_list(i: i64) -> weak_ref<list<i64>> {
+    val xs: list<i64> = list(i, 42)
+    val weak = weak_ref(xs)
+    val live = unwrap(weak_upgrade(weak))
+    assert(list_get(live, 0) == i && list_get(xs, 1) == 42)
+    weak
+}
+def main() -> i64 {
+    for i in 0..512 {
+        val weak = dropped_list(i)
+        assert(!weak_alive(weak))
+        assert(!is_some(weak_upgrade(weak)))
+        val text = weak_ref(concat("test", to_str(i)))
+        assert(unwrap(weak_upgrade(text)) == concat("test", to_str(i)))
+    }
+    0
+}
+"#;
+    assert_native_ok("native_weak_lifetime", src, true);
+}
+
+#[test]
+fn awaited_heap_results_survive_task_drop_without_leaking() {
+    let src = r#"
+record Entry { name: str, id: i64 }
+async def text(i: i64) -> str {
+    await async_yield()
+    concat("entry", to_str(i))
+}
+async def row(i: i64) -> Entry {
+    val label = await text(i)
+    Entry { name: label, id: i }
+}
+def main() -> i64 {
+    for i in 0..256 {
+        val task = row(i)
+        val a = await task
+        val b = await task
+        assert(a.id == i && b.id == i)
+        assert(a.name == concat("entry", to_str(i)) && b.name == a.name)
+    }
+    0
+}
+"#;
+    assert_native_ok("owned_task_results", src, true);
+}
+
+#[test]
+fn cancelled_tasks_release_executor_references_without_a_later_poll() {
+    let src = r#"
+async def pending() -> i64 {
+    await async_sleep(60000)
+    1
+}
+def cancel_pair() -> i64 {
+    val next = pending()
+    val timer = async_sleep(60000)
+    task_cancel(next)
+    task_cancel(timer)
+    assert(task_cancelled(next) && task_cancelled(timer))
+    0
+}
+def main() -> i64 {
+    val baseline = unwrap(map_get(gc_stats(), "tasks_live"))
+    for i in 0..256 { cancel_pair() }
+    assert(unwrap(map_get(gc_stats(), "tasks_live")) == baseline)
+    0
+}
+"#;
+    assert_native_ok("cancelled_task_lifetime", src, true);
 }
 
 #[test]
@@ -438,6 +671,38 @@ def main() -> i64 {
 }
 
 #[test]
+fn concurrency_fixtures_exit_without_live_allocations() {
+    // The corpus compares program output. Also check the runtime report before
+    // process cleanup can hide outstanding task handles or capture environments.
+    for (name, source) in [
+        ("concurrency_async", include_str!("concurrency_async.iris")),
+        ("test_async_tasks", include_str!("test_async_tasks.iris")),
+        (
+            "test_contract_channels",
+            include_str!("test_contract_channels.iris"),
+        ),
+        ("test_weak_ref", include_str!("test_weak_ref.iris")),
+    ] {
+        assert_native_ok(name, source, true);
+    }
+}
+
+#[test]
+fn parallel_loop_captures_are_released_after_join() {
+    let src = r#"
+def main() -> i64 {
+    val total = atomic(0)
+    val step = 3
+    par for i in 0..0 { atomic_add(total, step) }
+    par for j in 0..16 { atomic_add(total, step) }
+    assert(atomic_load(total) == 48)
+    0
+}
+"#;
+    assert_native_ok("parallel_captures", src, true);
+}
+
+#[test]
 fn plateau_spawn_task_group_and_channels() {
     let src = r#"
 def run_group(i: i64) -> i64 {
@@ -472,6 +737,47 @@ def main() -> i64 {
 }
 "#;
     assert_native_ok("plateau_spawn_task_group", src, true);
+}
+
+#[test]
+fn removed_guard_transfers_once_after_a_shared_list_read() {
+    let src = r#"
+record Guard { id: i64 }
+var trace: list<i64> = list()
+impl Drop for Guard {
+    def drop(self: Guard) -> i64 {
+        list_push(trace, self.id)
+        0
+    }
+}
+def make(id: i64) -> Guard { Guard { id: id } }
+def first_id(ys: &list<Guard>) -> i64 { ys[0].id }
+
+def work() {
+    val xs = list(make(1), make(2))
+    {
+        val view = list_reverse(xs)
+        assert(first_id(&view) == 2)
+    }
+    assert(list_len(trace) == 0)
+    list_insert(xs, 1, make(3))
+    {
+        val g = list_remove(xs, 1)
+        assert(g.id == 3)
+    }
+    assert(trace == list(3))
+    list_pop(xs);
+    assert(trace == list(3, 2))
+    assert(xs[0].id == 1)
+}
+
+def main() -> i64 {
+    work()
+    assert(trace == list(3, 2, 1), to_str(trace))
+    0
+}
+"#;
+    assert_native_ok("removed_guard", src, true);
 }
 
 #[test]
@@ -553,6 +859,138 @@ def main() -> i64 {
 }
 "#;
     assert_native_ok("raii_drop_determinism", src, true);
+}
+
+#[test]
+fn strict_shared_references_protect_payloads_and_projections() {
+    for (case, source, expected) in [
+        ("branch_write", "def bad(xs: &list<i64>, ys: &list<i64>, c: bool) -> i64 { val x = if c { xs } else { ys }; push(x,4); 0 }", "E0596"),
+        ("branch_move", "def main() -> i64 { val xs = list(1,2); if true { spawn { println(len(xs)) } }; len(xs) }", "E0382"),
+        ("double_spawn", "def main() -> i64 { val xs = list(1,2); spawn { push(xs,1) }; spawn { push(xs,2) }; 0 }", "E0382"),
+        ("temporary_write", "def main() -> i64 { val xs = list(1,2); push(&xs,3); 0 }", "E0596"),
+        ("closure_write", "def bad(xs: &list<i64>) -> i64 { val f = |i: i64| { push(xs, i); 0 }; f(1) }", "E0596"),
+        ("own_parameter", "def take(a: list<i64>) -> i64 { len(a) } def main() -> i64 { val xs = list(1); take(&xs) }", "E0507"),
+        ("dual_argument", "def f(a: &mut i64,b: &mut i64) -> i64 { *a + *b } def main() -> i64 { var a = 1; val p = &mut a; f(p,p) }", "E0382"),
+        (
+            "list_write",
+            "def bad(xs: &list<i64>) -> i64 { push(xs, 1); 0 }",
+            "E0596",
+        ),
+        (
+            "map_write",
+            r#"def bad(m: &map<str,i64>) -> i64 { map_set(m, "k", 1); 0 }"#,
+            "E0596",
+        ),
+        (
+            "field_write",
+            "record R { items: list<i64> } def bad(r: &R) -> i64 { push(r.items, 1); 0 }",
+            "E0596",
+        ),
+        (
+            "nested_write",
+            "def bad(xs: &list<list<i64>>) -> i64 { push(list_get(xs,0), 1); 0 }",
+            "E0596",
+        ),
+        (
+            "explicit_move",
+            "def bad(xs: &list<i64>) -> list<i64> { move xs }",
+            "E0507",
+        ),
+        (
+            "reborrow",
+            "def bad(xs: &list<i64>) -> i64 { val r = &mut xs; 0 }",
+            "E0596",
+        ),
+        (
+            "alias",
+            "def main() -> i64 { val xs = list(1,2); val shared = &xs; push(shared,1); len(xs) }",
+            "E0596",
+        ),
+        (
+            "typed_alias",
+            "def main() -> i64 { val xs = list(1,2); val r: &list<i64> = xs; push(xs,2); len(r) }",
+            "E0382",
+        ),
+        (
+            "worker_borrow",
+            "def bad(xs: &list<i64>) -> i64 { spawn { println(len(xs)) }; 0 }",
+            "E0373",
+        ),
+        (
+            "worker_move",
+            "def main() -> i64 { val xs = list(1,2); spawn { push(xs,1) }; len(xs) }",
+            "E0382",
+        ),
+        (
+            "worker_loan",
+            "def main() -> i64 { val xs = list(1,2); val r = &xs; spawn { push(xs,1) }; len(r) }",
+            "E0382",
+        ),
+    ] {
+        let (code, output) =
+            run_native_iris(case, source, &["--strict-ownership", "--emit", "ir"], false);
+        assert_eq!(code, Some(1), "{case}: {output}");
+        assert!(
+            output.contains(expected) && output.contains(".iris:1:"),
+            "{case}: {output}"
+        );
+    }
+}
+
+#[test]
+fn reject_invalid_mutable_arguments_and_escaping_cells_even_in_default_mode() {
+    for (case, source, expected) in [
+        (
+            "generic_cell",
+            "def put[T](p: &mut T, v: T) -> i64 { *p = v; 0 } def main() -> i64 { val flag = true; put(&mut flag, 7) }",
+            "error[E0101]: expected `&mut i64`, found `&mut bool`",
+        ),
+        (
+            "raw",
+            "def f(a: &mut list<i64>) -> i64 { len(a) } def bad(xs: &list<i64>) -> i64 { f(xs) }",
+            "E0101",
+        ),
+        (
+            "wrong_cell",
+            "def f(a: &mut i64) -> i64 { *a } def main() -> i64 { val b = true; f(&mut b) }",
+            "E0101",
+        ),
+        (
+            "escape",
+            "def main() -> i64 { var x = 1; val r = &mut x; spawn { println(*r) }; 0 }",
+            "E0373",
+        ),
+    ] {
+        let (code, output) = run_native_iris(case, source, &["--emit", "ir"], false);
+        assert_eq!(code, Some(1), "{case}: {output}");
+        assert!(output.contains(expected), "{case}: {output}");
+    }
+}
+
+#[test]
+fn strict_owned_workers_and_short_loans_release_all_resources() {
+    let src = r#"
+def append(xs: &mut list<i64>) -> i64 { push(xs, 3); len(xs) }
+def main() -> i64 {
+    val group = task_group()
+    val count = atomic(0)
+    val xs = list(1, 2)
+    val shared = &xs
+    assert(len(shared) == 2)
+    assert(append(&mut xs) == 3)
+    spawn(group) {
+        push(xs, 4)
+        atomic_add(count, len(xs))
+    }
+    par for i in 0..64 { atomic_add(count, 1) }
+    task_group_join(group)
+    assert(atomic_load(count) == 68)
+    0
+}
+"#;
+    let (code, output) = run_native_iris("strict_workers", src, &["--strict-ownership"], true);
+    assert_eq!(code, Some(0), "{output}");
+    assert!(!output.contains("iris leak check:"), "{output}");
 }
 
 #[test]
@@ -660,7 +1098,7 @@ def main() -> i64 {
         "copy record + &T borrows must succeed:\n{out}"
     );
     assert!(
-        !out.contains("IRIS_LEAK_CHECK:"),
+        !out.contains("iris leak check:"),
         "strict_copy_and_borrow leaked memory:\n{out}"
     );
 
@@ -822,7 +1260,7 @@ def main() -> i64 {
     );
     assert_eq!(code, Some(0), "first-class .clone() test failed:\n{out}");
     assert!(
-        !out.contains("IRIS_LEAK_CHECK:"),
+        !out.contains("iris leak check:"),
         "strict_first_class_clone leaked memory:\n{out}"
     );
 
@@ -866,8 +1304,11 @@ record Vec2 {
     y: f64,
 }
 
-def sum_vec(v: &Vec2) -> f64 {
-    v.x + v.y
+// Calls itself, so that it is not inlined: without a call that takes `&p`, no
+// record is needed at all.
+def sum_vec(v: &Vec2, times: i64) -> f64 {
+    if times <= 1 { return v.x + v.y }
+    return v.x + v.y + sum_vec(v, times - 1)
 }
 
 def first_len(xs: &list<str>) -> i64 {
@@ -876,7 +1317,7 @@ def first_len(xs: &list<str>) -> i64 {
 
 def use_local(a: f64, b: f64) -> f64 {
     val p = Vec2 { x: a, y: b };
-    sum_vec(&p) + p.x
+    sum_vec(&p, 2) + p.x
 }
 
 def main() -> i64 {
@@ -884,7 +1325,7 @@ def main() -> i64 {
     val n = first_len(&xs);
     val s = use_local(1.5, 2.5);
     assert(n == 2);
-    assert(s > 5.0);
+    assert(s == 9.5);
     0
 }
 "#;
@@ -951,11 +1392,11 @@ fn target_takedown_strict_ownership_zero_leaks() {
         "target_takedown under --strict-ownership failed:\n{combined}"
     );
     assert!(
-        combined.contains("4 passed; 0 failed"),
-        "expected all 4 target_takedown tests to pass:\n{combined}"
+        combined.contains("6 passed; 0 failed"),
+        "expected all 6 target_takedown tests to pass:\n{combined}"
     );
     assert!(
-        !combined.contains("IRIS_LEAK_CHECK:"),
+        !combined.contains("iris leak check:"),
         "target_takedown reported memory leaks:\n{combined}"
     );
 }

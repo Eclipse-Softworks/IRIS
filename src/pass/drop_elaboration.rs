@@ -90,7 +90,7 @@ mod tests {
         let unit = IrType::Tuple(Vec::new());
         let struct_ty = IrType::Struct {
             name: "Res".to_string(),
-            fields: vec![("id".to_string(), IrType::Scalar(DType::I64))],
+            fields: vec![("id".to_string(), IrType::Scalar(DType::I64))].into(),
         };
 
         // Destructor function

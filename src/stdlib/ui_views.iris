@@ -1,0 +1,496 @@
+pub bring std.ui
+
+/// Fixed-height virtual window. first and selected are zero-based view indices.
+pub copy record UiViewport {
+    first: i64 = 0,
+    rows: i64 = 12,
+    selected: i64 = -1,
+    sort: i64 = -1,
+    descending: bool = false,
+}
+
+def view_limit(n: i64, last: i64) -> i64 {
+    return if n <= 0 || last <= 0 {
+        0
+    } else if n >= last {
+        last
+    } else {
+        n
+    }
+}
+
+/// Clamp the window after a resize or model change.
+pub def ui_viewport(v: UiViewport, total: i64) -> UiViewport {
+    val count = if v.rows < 1 { 1 } else { v.rows }
+    return UiViewport {
+        first: view_limit(v.first, total - count),
+        rows: count,
+        selected: if v.selected >= total { -1 } else { v.selected },
+        sort: v.sort,
+        descending: v.descending,
+    }
+}
+
+/// Read a numeric suffix from a component action, or -1 for a different action.
+pub def ui_action_index(action: &str, prefix: &str) -> i64 effect alloc {
+    if !action.starts_with(prefix) || len(action) <= len(prefix) {
+        return -1
+    }
+    return parse_i64(action.slice(len(prefix), len(action))) ?? -1
+}
+
+/// Apply row selection, column sort and paging. Sort the data source using the returned fields.
+pub def ui_view_action(
+    key: &str,
+    v: UiViewport,
+    total: i64,
+    action: &str,
+) -> UiViewport effect alloc {
+    var out = ui_viewport(v, total)
+    val row = ui_action_index(action, key + ".row.")
+    val sort = ui_action_index(action, key + ".sort.")
+    if row >= 0 && row < total {
+        out.selected = row
+    }
+    if sort >= 0 {
+        out.descending = out.sort == sort && !out.descending
+        out.sort = sort
+        out.selected = -1
+        out.first = 0
+    }
+    if action == key + ".first" {
+        out.first = 0
+    }
+    if action == key + ".last" {
+        out.first = total
+    }
+    if action == key + ".back" {
+        out.first = out.first - out.rows
+    }
+    if action == key + ".next" {
+        out.first = out.first + view_limit(total - out.first, out.rows)
+    }
+    return ui_viewport(out, total)
+}
+
+/// Scroll with the wheel, Page Up/Down, Home/End or select using the arrow keys.
+pub def ui_view_event(v: UiViewport, total: i64, ev: &HostEvent) -> UiViewport {
+    var out = ui_viewport(v, total)
+    if total <= 0 {
+        return out
+    }
+    var delta = 0
+    if ev.kind == UiEventKind.Wheel {
+        delta = if ev.y > 0.0 {
+            -3
+        } else if ev.y < 0.0 {
+            3
+        } else {
+            0
+        }
+    } else if ev.kind == UiEventKind.KeyDown {
+        if ev.key_code == 9 {
+            out.first = 0
+        }
+        if ev.key_code == 10 {
+            out.first = total
+        }
+        if ev.key_code == 13 {
+            delta = -out.rows
+        }
+        if ev.key_code == 14 {
+            delta = out.rows
+        }
+        if ev.key_code == 7 || ev.key_code == 8 {
+            val step = if ev.key_code == 7 { -1 } else { 1 }
+            val current = out.selected
+            out.selected = if current < 0 {
+                out.first
+            } else {
+                view_limit(current + step, total - 1)
+            }
+            if out.selected < out.first {
+                out.first = out.selected
+            }
+            if out.selected - out.first >= out.rows {
+                out.first = out.selected - out.rows + 1
+            }
+        }
+    }
+    out.first = out.first + if delta > 0 { view_limit(total - out.first, delta) } else { delta }
+    return ui_viewport(out, total)
+}
+
+/// Horizontal action strip. Children retain normal Tab traversal, tooltips and accessible names.
+pub def ui_toolbar(t: UiTree, key: &str, children: list<i64>) -> i64 effect alloc {
+    return ui_row(
+        t,
+        key,
+        UiStyle {
+            bg: t.theme.surface,
+            padding: 6.0,
+            gap: 6.0,
+            border_width: 1.0,
+            border: t.theme.border,
+            radius: t.theme.radius,
+        },
+        children,
+    )
+}
+
+def view_pager(t: UiTree, key: str, v: UiViewport, total: i64) -> i64 effect alloc {
+    val a = if total > 0 { v.first + 1 } else { 0 }
+    val b = v.first + view_limit(total - v.first, v.rows)
+    val info = ui_label(
+        t,
+        key + ".range",
+        f"{a} - {b} / {total}",
+        UiStyle {
+            fg: t.theme.fg,
+            align: UiAlign.Center,
+            flex: 1.0,
+            monospace: true,
+            font_size: 12.0,
+        },
+    )
+    return ui_toolbar(
+        t,
+        key + ".pages",
+        list(
+            ui_tool_button(t, key + ".first", UiIcon.SkipBack, "First page", key + ".first"),
+            ui_tool_button(t, key + ".back", UiIcon.ChevronLeft, "Previous page", key + ".back"),
+            info,
+            ui_tool_button(t, key + ".next", UiIcon.ChevronRight, "Next page", key + ".next"),
+            ui_tool_button(t, key + ".last", UiIcon.SkipForward, "Last page", key + ".last"),
+        ),
+    )
+}
+
+/// Grid headers, logical row count and requested window.
+pub record UiGridModel {
+    columns: list<str>,
+    total: i64,
+    view: UiViewport = UiViewport {},
+}
+
+def view_headers(t: UiTree, key: str, model: UiGridModel) -> i64 effect alloc {
+    val heads: list<i64> = list()
+    for i in 0..list_len(model.columns) {
+        val id = key + ".sort." + to_str(i)
+        list_push(
+            heads,
+            ui_action_button(
+                t,
+                id,
+                UiButtonSpec {
+                    label: list_get(model.columns, i),
+                    action: id,
+                    size: UiButtonSize.Compact,
+                    content: if i == model.view.sort {
+                        UiButtonContent.Trailing
+                    } else {
+                        UiButtonContent.Text
+                    },
+                    icon: if model.view.descending { UiIcon.SortDesc } else { UiIcon.SortAsc },
+                    variant: UiButtonVariant.Soft,
+                    tone: UiTone.Accent,
+                },
+            ),
+        )
+    }
+    return ui_grid(t, key + ".headers", list_len(heads), 3.0, heads)
+}
+
+/// Materialize only the visible rows. The provider receives absolute view indices in order.
+pub def ui_data_grid(
+    t: UiTree,
+    key: &str,
+    model: &UiGridModel,
+    fetch: |i64| -> list<str>,
+) -> i64 effect alloc {
+    val n = list_len(model.columns)
+    val total = if model.total < 0 || n == 0 { 0 } else { model.total }
+    val v = ui_viewport(model.view, total)
+    val rows: list<i64> = list()
+    if n > 0 { list_push(rows, view_headers(t, key, model)) }
+    val count = view_limit(total - v.first, v.rows)
+    for i in 0..count {
+        val index = v.first + i
+        val record_cells = fetch(index)
+        val id = key + ".row." + to_str(index)
+        val cells: list<i64> = list()
+        for col in 0..n {
+            val value = if col < list_len(record_cells) { list_get(record_cells, col) } else { "" }
+            val active = index == v.selected
+            val cell = id + ".cell." + to_str(col)
+            list_push(
+                cells,
+                ui_action_button(
+                    t,
+                    cell,
+                    UiButtonSpec {
+                        label: if len(value) == 0 { " " } else { value },
+                        action: id,
+                        tooltip: value,
+                        size: UiButtonSize.Compact,
+                        variant: if active { UiButtonVariant.Soft } else { UiButtonVariant.Ghost },
+                        tone: if active { UiTone.Success } else { UiTone.Neutral },
+                    },
+                ),
+            )
+        }
+        list_push(rows, ui_grid(t, id, n, 3.0, cells))
+    }
+    if total == 0 {
+        list_push(rows, ui_label(t, key + ".empty", "No rows", UiStyle { fg: t.theme.fg_muted }))
+    }
+    list_push(rows, view_pager(t, key, v, total))
+    return ui_col(t, key, UiStyle { gap: 4.0 }, rows)
+}
+
+/// Preorder tree item. A deeper following item makes this a branch.
+pub record UiBranch {
+    label: str,
+    depth: i64 = 0,
+    expanded: bool = true,
+}
+
+/// Reusable visibility index. Keep stable source indices between calls to ui_outline_toggle.
+pub record UiOutline {
+    items: list<UiBranch>,
+    visible: list<i64>,
+    selected: i64 = -1,
+}
+
+/// Build the visibility index once per structural change, outside the paint loop.
+pub def ui_outline(items: list<UiBranch>) -> UiOutline effect alloc {
+    val visible: list<i64> = list()
+    var hidden = -1
+    for i in 0..list_len(items) {
+        val b = list_get(items, i)
+        if hidden < 0 || b.depth <= hidden {
+            list_push(visible, i)
+            hidden = if b.expanded { -1 } else { b.depth }
+        }
+    }
+    return UiOutline { items: items, visible: visible }
+}
+
+def view_branch(items: list<UiBranch>, i: i64) -> bool effect alloc {
+    return i + 1 < list_len(items) && list_get(items, i + 1).depth > list_get(items, i).depth
+}
+
+/// Toggle a branch or select a leaf by its source index.
+pub def ui_outline_toggle(model: UiOutline, i: i64) -> UiOutline effect alloc {
+    if i < 0 || i >= list_len(model.items) {
+        return model
+    }
+    if !view_branch(model.items, i) {
+        return UiOutline { items: model.items, visible: model.visible, selected: i }
+    }
+    val items: list<UiBranch> = list()
+    for j in 0..list_len(model.items) {
+        val b = list_get(model.items, j)
+        list_push(
+            items,
+            if j == i {
+                UiBranch { label: b.label, depth: b.depth, expanded: !b.expanded }
+            } else {
+                b
+            },
+        )
+    }
+    var next = ui_outline(items)
+    next.selected = i
+    return next
+}
+
+/// Virtual tree emitting key.branch.N where N remains stable when earlier branches fold.
+pub def ui_tree_view(t: UiTree, key: &str, model: &UiOutline, view: UiViewport) -> i64 effect alloc {
+    val n = list_len(model.visible)
+    val v = ui_viewport(view, n)
+    val rows: list<i64> = list()
+    val count = view_limit(n - v.first, v.rows)
+    for j in 0..count {
+        val i = list_get(model.visible, v.first + j)
+        val item = list_get(model.items, i)
+        val branch = view_branch(model.items, i)
+        val icon = if !branch {
+            UiIcon.FileText
+        } else if item.expanded {
+            UiIcon.ChevronDown
+        } else {
+            UiIcon.ChevronRight
+        }
+        val id = key + ".branch." + to_str(i)
+        val label = ui_action_button(
+            t,
+            id,
+            UiButtonSpec {
+                label: item.label,
+                action: id,
+                icon: icon,
+                content: UiButtonContent.Leading,
+                size: UiButtonSize.Compact,
+                tone: if branch { UiTone.Accent } else { UiTone.Neutral },
+                variant: if i == model.selected || j + v.first == v.selected {
+                    UiButtonVariant.Soft
+                } else {
+                    UiButtonVariant.Ghost
+                },
+            },
+        )
+        val indent = 14.0 * to_f64(view_limit(item.depth, 24))
+        list_push(rows, ui_row(t, id + ".line", UiStyle { pad_x: indent, pad_y: 0.0 }, list(label)))
+    }
+    list_push(rows, view_pager(t, key, v, n))
+    return ui_col(t, key, UiStyle { gap: 4.0 }, rows)
+}
+
+def view_script_button(t: UiTree, key: str, label: str, tip: str) -> i64 effect alloc {
+    return ui_action_button(
+        t,
+        key,
+        UiButtonSpec {
+            label: label,
+            tooltip: tip,
+            action: key,
+            variant: UiButtonVariant.Ghost,
+            tone: UiTone.Neutral,
+            size: UiButtonSize.Compact,
+        },
+    )
+}
+
+/// Formatting and history actions for a document. Dispatch via ui_editor_action.
+pub def ui_editor_toolbar(t: UiTree, key: &str, doc: &UiDocument) -> i64 effect alloc {
+    val controls: list<i64> = list()
+    if !doc.code {
+        list_push(
+            controls,
+            ui_tool_button(t, key + ".bold", UiIcon.Bold, "Bold (Ctrl+B)", key + ".bold"),
+        )
+        list_push(
+            controls,
+            ui_tool_button(t, key + ".italic", UiIcon.Italic, "Italic (Ctrl+I)", key + ".italic"),
+        )
+        list_push(
+            controls,
+            ui_tool_button(
+                t,
+                key + ".underline",
+                UiIcon.Underline,
+                "Underline (Ctrl+U)",
+                key + ".underline",
+            ),
+        )
+        list_push(
+            controls,
+            ui_tool_button(
+                t,
+                key + ".strikethrough",
+                UiIcon.Strikethrough,
+                "Strikethrough",
+                key + ".strikethrough",
+            ),
+        )
+        list_push(controls, view_script_button(t, key + ".superscript", "x²", "Superscript"))
+        list_push(controls, view_script_button(t, key + ".subscript", "x₂", "Subscript"))
+        list_push(
+            controls,
+            ui_tool_button(
+                t,
+                key + ".clear-format",
+                UiIcon.Eraser,
+                "Clear formatting",
+                key + ".clear-format",
+            ),
+        )
+    }
+    list_push(
+        controls,
+        ui_tool_button(t, key + ".undo", UiIcon.Undo, "Undo (Ctrl+Z)", key + ".undo"),
+    )
+    list_push(
+        controls,
+        ui_tool_button(t, key + ".redo", UiIcon.Redo, "Redo (Ctrl+Y)", key + ".redo"),
+    )
+    list_push(
+        controls,
+        ui_tool_button(
+            t,
+            key + ".select-all",
+            UiIcon.Text,
+            "Select all (Ctrl+A)",
+            key + ".select-all",
+        ),
+    )
+    return ui_toolbar(t, key + ".toolbar", controls)
+}
+
+/// Route only this toolbar's actions to the document.
+pub def ui_editor_action(doc: UiDocument, key: &str, action: &str) -> i64 effect alloc {
+    if !action.starts_with(key + ".") {
+        return -1
+    }
+    return ui_editor_command(doc, action.slice(len(key) + 1, len(action)))
+}
+
+/// Dock positions within a workspace.
+pub choice UiDock {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Hidden,
+}
+
+/// Resolve a title-bar drop to the nearest edge. Outside drops cancel the move.
+pub def ui_dock_drop(previous: UiDock, r: UiRect, x: f64, y: f64) -> UiDock {
+    if r.w <= 0.0 || r.h <= 0.0 || !rect_contains(r, x, y) {
+        return previous
+    }
+    val dx = (x - r.x) / r.w
+    val dy = (y - r.y) / r.h
+    if dx <= dy && dx <= 1.0 - dy && dx <= 0.5 {
+        return UiDock.Left
+    }
+    if 1.0 - dx <= dy && 1.0 - dx <= 1.0 - dy {
+        return UiDock.Right
+    }
+    return if dy < 0.5 { UiDock.Top } else { UiDock.Bottom }
+}
+
+/// Compose a resizable dock around content. Build the panel only when visible.
+pub def ui_dock_panel(
+    t: UiTree,
+    key: &str,
+    edge: UiDock,
+    panel: i64,
+    content: i64,
+) -> i64 effect alloc {
+    if edge == UiDock.Hidden {
+        return content
+    }
+    val first = edge == UiDock.Top || edge == UiDock.Left
+    val vertical = edge == UiDock.Top || edge == UiDock.Bottom
+    val children = if first { list(panel, content) } else { list(content, panel) }
+    val slot = when edge {
+        UiDock.Left => ".left",
+        UiDock.Right => ".right",
+        UiDock.Top => ".top",
+        UiDock.Bottom => ".bottom",
+        UiDock.Hidden => ".none",
+    }
+    return ui_add_node(
+        t,
+        UiNode {
+            key: key + slot,
+            kind: WidgetKind.SplitPane,
+            children: children,
+            vertical: vertical,
+            ratio: if first { 0.32 } else { 0.68 },
+            style: UiStyle { align: UiAlign.Stretch, flex: 1.0 },
+        },
+    )
+}

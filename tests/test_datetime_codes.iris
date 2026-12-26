@@ -1,0 +1,45 @@
+// Every code of `datetime_format`, against the time `std.time` works out from
+// the same second.
+bring std.time
+
+def two(n: i64) -> str {
+    return if n < 10 { "0" + to_str(n) } else { to_str(n) }
+}
+
+// All codes for one second: the clock may move on between two calls.
+def codes() -> list<str> {
+    return split(datetime_format("%s|%Y|%y|%m|%d|%e|%H|%I|%M|%S|%p|%a|%A|%b|%B|%u|%w|%F|%T|%R|%D|%j|%z|%Z|%%|%Q|100%"), "|")
+}
+
+def main() -> i64 {
+    val c = codes()
+    assert(len(c) == 27, join(c, "|"))
+    val secs = unwrap(parse_i64(c[0]))
+    val t = epoch_ms_to_datetime(secs * 1000)
+    val date = c[1] + "-" + two(t.month) + "-" + two(t.day)
+    assert(c[1] == to_str(t.year) && c[2] == two(t.year % 100))
+    assert(c[3] == two(t.month) && c[4] == two(t.day))
+    assert(len(c[5]) == 2 && trim(c[5]) == to_str(t.day))
+    val half = if t.hour % 12 == 0 { 12 } else { t.hour % 12 }
+    assert(c[6] == two(t.hour) && c[7] == two(half))
+    assert(c[8] == two(t.minute) && c[9] == two(t.second))
+    assert(c[10] == (if t.hour < 12 { "AM" } else { "PM" }))
+    // 1 January 1970 was a Thursday.
+    val weekday = (secs / 86400 + 4) % 7
+    assert(c[12] == day_name(weekday) && c[11] == slice(c[12], 0, 3))
+    assert(c[14] == month_name(t.month) && c[13] == slice(c[14], 0, 3))
+    assert(c[15] == to_str(if weekday == 0 { 7 } else { weekday }) && c[16] == to_str(weekday))
+    assert(c[17] == date)
+    assert(c[18] == c[6] + ":" + c[8] + ":" + c[9] && c[19] == c[6] + ":" + c[8])
+    assert(c[20] == c[3] + "/" + c[4] + "/" + c[2])
+    var day_of_year = t.day
+    for m in 1..t.month {
+        day_of_year += days_in_month(t.year, m)
+    }
+    assert(unwrap(parse_i64(c[21])) == day_of_year && len(c[21]) == 3)
+    assert(c[22] == "+0000" && c[23] == "UTC" && c[24] == "%")
+    // Not a code: kept as written.
+    assert(c[25] == "%Q" && c[26] == "100%")
+    println("datetime codes ok")
+    return 0
+}

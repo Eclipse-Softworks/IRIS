@@ -1,0 +1,11 @@
+// expect: ok
+
+def main() -> i64 {
+    val a = bitset_new()
+    val b = bitset_new(64)
+    val c = bitset_set(a, 3)
+    assert(bitset_get(c, 3) && bitset_count(b) == 0)
+    val stamp = datetime_format("%Y-%m-%d")
+    assert(len(stamp) == 10)
+    return 0
+}

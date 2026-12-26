@@ -1,0 +1,11 @@
+// expect: E0101 at 9:11
+// message: `relay` passes `c` on to `set`, which changes it, but takes it by value: the change is lost
+record Counter { n: i64 }
+def set(c: Counter) { c.n = 5 }
+def relay(c: Counter) { set(c) }
+
+def main() -> i64 {
+    var c = Counter { n: 1 }
+    relay(&mut c)
+    c.n
+}

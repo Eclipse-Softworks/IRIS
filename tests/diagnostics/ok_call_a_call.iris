@@ -1,0 +1,8 @@
+// expect: ok
+
+def adder(n: i64) -> |i64| -> i64 { return |x: i64| x + n }
+
+def main() -> i64 {
+    assert(adder(3)(4) == 7)
+    return 0
+}

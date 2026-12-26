@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::codegen::hot_swap::AbiFingerprint;
+use crate::ir::module::IrModule;
 use crate::parser::ast::{AstDim, AstGenericParam, AstScalarKind, AstType};
 
 pub const META_ANALYSIS_SCHEMA: &str = "iris-meta-analysis/1";
@@ -34,6 +35,9 @@ pub struct MetaFunction {
     pub is_public: bool,
     pub is_async: bool,
     pub is_const: bool,
+    /// The place of its text in the source, for edits.
+    pub start_byte: usize,
+    pub end_byte: usize,
     pub abi_sha256: Option<String>,
     pub basic_blocks: Option<usize>,
     pub instructions: Option<usize>,
@@ -112,6 +116,8 @@ pub fn analyze_source(source: &str, module_name: &str) -> MetaAnalysis {
             is_public: function.is_pub,
             is_async: function.is_async,
             is_const: function.is_const,
+            start_byte: item_start(source, function.span.start.0 as usize),
+            end_byte: function.span.end.0 as usize,
             abi_sha256: None,
             basic_blocks: None,
             instructions: None,
@@ -153,7 +159,7 @@ pub fn analyze_source(source: &str, module_name: &str) -> MetaAnalysis {
 
     let mut valid = parse_errors.is_empty();
     if valid {
-        match crate::compile_to_module(source, module_name) {
+        match compile_text(source, module_name) {
             Ok(module) => {
                 for function in &mut functions {
                     let specialization_prefix = format!("{}__", function.name);
@@ -210,8 +216,104 @@ pub fn analyze_source_json(source: &str, module_name: &str) -> Result<String, se
     serde_json::to_string_pretty(&analyze_source(source, module_name))
 }
 
+/// The start of an item with its `pub`, which its span leaves out.
+fn item_start(source: &str, start: usize) -> usize {
+    let before = source.get(..start).unwrap_or("").trim_end();
+    match before.strip_suffix("pub") {
+        Some(rest) if !rest.ends_with(|c: char| c.is_alphanumeric() || c == '_') => rest.len(),
+        _ => start,
+    }
+}
+
+/// Compiles a program given as text. It may bring std modules, but no files.
+pub(crate) fn compile_text(source: &str, module_name: &str) -> Result<IrModule, crate::Error> {
+    let mut ast = crate::compiler::FileCompiler::new()
+        .compile_source_stdlib_only_to_ast(source, module_name)?;
+    crate::compile_ast_to_module(&mut ast, module_name, None)
+}
+
 pub fn emit_ir(source: &str, module_name: &str) -> Result<String, crate::Error> {
     crate::compile(source, module_name, crate::EmitKind::Ir)
+}
+
+/// Runs a program that can only compute, for at most `max_steps` steps, and
+/// gives the value of its `main` as text. A program that could reach anything
+/// else -- files, the network, the console, the clock, chance, threads -- is
+/// refused before it starts.
+pub fn compute(source: &str, max_steps: usize) -> Result<String, String> {
+    use crate::interp::{eval_untrusted, InterpOptions, IrValue};
+    let module = compile_text(source, "reflect_compute").map_err(|e| e.to_string())?;
+    let main = module
+        .function_by_name("main")
+        .ok_or("the program has no `main`")?;
+    only_computes(&module)?;
+    let options = InterpOptions {
+        max_steps,
+        ..InterpOptions::default()
+    };
+    let values = eval_untrusted(&module, main, &[], options).map_err(|e| e.to_string())?;
+    Ok(match values.first() {
+        Some(IrValue::Str(text)) => text.clone(),
+        Some(value) => value.to_string(),
+        None => String::new(),
+    })
+}
+
+/// Follows everything that `main` and the first values of the program's state
+/// can call, closures included.
+fn only_computes(module: &IrModule) -> Result<(), String> {
+    use crate::ir::instr::IrInstr;
+    use crate::ir::module::STATE_INIT_FN;
+    let place = |name: &str| match name {
+        STATE_INIT_FN => "the first value of a `var`".to_owned(),
+        _ => format!("`{name}`"),
+    };
+    let registry = crate::pass::effect_registry::EffectRegistry::new();
+    let harmless = |name: &str| {
+        registry.lookup(name).is_some_and(|row| {
+            let ok = |e: &String| matches!(e.as_str(), "alloc" | "throw" | "transaction");
+            row.effects.iter().all(ok) && row.vars.is_empty()
+        })
+    };
+    let mut queue = vec!["main".to_owned()];
+    if module.function_by_name(STATE_INIT_FN).is_some() {
+        queue.push(STATE_INIT_FN.to_owned());
+    }
+    let mut seen: std::collections::HashSet<String> = queue.iter().cloned().collect();
+    while let Some(name) = queue.pop() {
+        let Some(function) = module.function_by_name(&name) else {
+            return Err(format!("`{name}` is not in the program"));
+        };
+        for instruction in function.blocks().iter().flat_map(|b| &b.instrs) {
+            let next = match instruction {
+                IrInstr::Call { callee, .. } => callee,
+                IrInstr::MakeClosure { fn_name, .. } => fn_name,
+                // It calls what a `MakeClosure` made, and that was followed.
+                IrInstr::CallClosure { .. } => continue,
+                IrInstr::BuiltinCall { name, .. } if harmless(name) => continue,
+                other => match crate::evolution::forbidden_reason(other) {
+                    Some(reason) => {
+                        return Err(format!(
+                            "it may only compute, but {} has {reason}",
+                            place(&name)
+                        ))
+                    }
+                    None => continue,
+                },
+            };
+            if module.function_by_name(next).is_some() {
+                if seen.insert(next.clone()) {
+                    queue.push(next.clone());
+                }
+            } else if !harmless(next) {
+                return Err(format!(
+                    "it may only compute, but {} calls `{next}`",
+                    place(&name)
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Apply one UTF-8-safe source edit and require the resulting program to pass
@@ -238,7 +340,7 @@ pub fn apply_checked_edit(
     edited.push_str(&source[..start]);
     edited.push_str(replacement);
     edited.push_str(&source[end..]);
-    crate::compile_to_module(&edited, module_name)
+    compile_text(&edited, module_name)
         .map_err(|error| MetaEditError::Compile(error.to_string()))?;
     Ok(edited)
 }

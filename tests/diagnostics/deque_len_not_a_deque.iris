@@ -1,0 +1,7 @@
+// expect: E0110 at 6:22
+// message: `deque_len` takes a deque (a `list<T>`), but this argument is `str`
+
+def main() -> i64 {
+    val name = "a"
+    return deque_len(name)
+}

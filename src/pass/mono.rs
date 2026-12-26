@@ -26,7 +26,11 @@ impl Pass for MonoPass {
         let mut worklist: VecDeque<usize> = (0..module.functions.len()).collect();
 
         while let Some(func_idx) = worklist.pop_front() {
+            // In the order of the program, so that the same source always gives
+            // the same functions in the same order.
             let calls = std::mem::take(&mut module.functions[func_idx].mono_calls);
+            let mut calls: Vec<_> = calls.into_iter().collect();
+            calls.sort_by_key(|(at, _)| *at);
             for ((block_idx, instr_idx), (template_name, type_args)) in calls {
                 let caller_name = module.functions[func_idx].name.clone();
                 let template = module
@@ -175,7 +179,7 @@ pub fn contains_type_param(ty: &IrType) -> bool {
         IrType::Fn { params, ret } => {
             params.iter().any(contains_type_param) || contains_type_param(ret)
         }
-        IrType::Struct { fields, .. } => fields.iter().any(|(_, t)| contains_type_param(t)),
+        IrType::Struct { fields, .. } => fields.walk().any(|(_, t)| contains_type_param(t)),
         IrType::Tuple(elems) => elems.iter().any(contains_type_param),
         IrType::Array { elem, .. }
         | IrType::Slice { elem, .. }
@@ -259,7 +263,7 @@ pub fn substitute_ir_type_with_hkt(
                 "atomic" if !sub_args.is_empty() => IrType::Atomic(Box::new(sub_args[0].clone())),
                 "mutex" if !sub_args.is_empty() => IrType::Mutex(Box::new(sub_args[0].clone())),
                 "grad" if !sub_args.is_empty() => IrType::Grad(Box::new(sub_args[0].clone())),
-                "sparse" if !sub_args.is_empty() => IrType::Sparse(Box::new(sub_args[0].clone())),
+                "sparse" if !sub_args.is_empty() => IrType::sparse(sub_args[0].clone()),
                 "weak" if !sub_args.is_empty() => IrType::WeakRef(Box::new(sub_args[0].clone())),
                 "mutref" if !sub_args.is_empty() => IrType::MutRef(Box::new(sub_args[0].clone())),
                 "map" if sub_args.len() >= 2 => {
@@ -286,7 +290,7 @@ pub fn substitute_ir_type_with_hkt(
                     let fields = struct_defs.get(&mangled).cloned().unwrap_or_default();
                     IrType::Struct {
                         name: mangled,
-                        fields,
+                        fields: fields.into(),
                     }
                 }
             }
@@ -313,15 +317,7 @@ pub fn substitute_ir_type_with_hkt(
         },
         IrType::Struct { name, fields } => IrType::Struct {
             name: name.clone(),
-            fields: fields
-                .iter()
-                .map(|(n, t)| {
-                    (
-                        n.clone(),
-                        substitute_ir_type_with_hkt(t, subs, hkt_subs, struct_defs),
-                    )
-                })
-                .collect(),
+            fields: fields.map(|t| substitute_ir_type_with_hkt(t, subs, hkt_subs, struct_defs)),
         },
         IrType::Tuple(elems) => IrType::Tuple(
             elems
@@ -392,12 +388,12 @@ pub fn substitute_ir_type_with_hkt(
             hkt_subs,
             struct_defs,
         ))),
-        IrType::Sparse(inner) => IrType::Sparse(Box::new(substitute_ir_type_with_hkt(
+        IrType::Sparse(inner) => IrType::sparse(substitute_ir_type_with_hkt(
             inner,
             subs,
             hkt_subs,
             struct_defs,
-        ))),
+        )),
         IrType::List(inner) => IrType::List(Box::new(substitute_ir_type_with_hkt(
             inner,
             subs,
@@ -847,7 +843,7 @@ mod tests {
 
         let point_ty = IrType::Struct {
             name: "Point".to_owned(),
-            fields: vec![],
+            fields: vec![].into(),
         };
         let mut main_b = IrFunctionBuilder::new("main", vec![], IrType::Str);
         let me = main_b.create_block(Some("entry"));

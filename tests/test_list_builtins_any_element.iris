@@ -1,0 +1,112 @@
+// The list builtins keep the element type of the list they are given
+// (known-issues #156). They were typed as if every list held `i64`: the
+// result of `list_reverse` of a `list<str>` was a `list<i64>`, `list_min` of
+// strings was an `i64`, and natively `list_sorted`, `list_unique`,
+// `list_zip`, `list_enumerate` and `list_flatten` did not build at all.
+
+def words() -> list<str> {
+    val xs: list<str> = list()
+    list_push(xs, "pear")
+    list_push(xs, "apple")
+    list_push(xs, "fig")
+    list_push(xs, "apple")
+    xs
+}
+
+def levels() -> list<f64> {
+    val xs: list<f64> = list()
+    list_push(xs, 2.5)
+    list_push(xs, -1.0)
+    list_push(xs, 4.25)
+    xs
+}
+
+def check_copies() -> unit {
+    val ws = words()
+    val back = list_reverse(ws)
+    assert(list_get(back, 0) + "!" == "apple!" && list_get(back, 3) == "pear")
+    val sorted = list_sorted(ws)
+    assert(list_get(sorted, 0) == "apple" && list_get(sorted, 3) + "" == "pear")
+    // A sorted copy: the original keeps its order.
+    assert(list_get(ws, 0) == "pear")
+    val once = list_unique(ws)
+    assert(list_len(once) == 3 && list_get(once, 2) + "" == "fig")
+    val head = list_take(ws, 2)
+    assert(list_len(head) == 2 && list_get(head, 1) + "" == "apple")
+    val tail = list_drop(ws, 3)
+    assert(list_len(tail) == 1 && list_get(tail, 0) + "" == "apple")
+    assert(list_len(list_take(ws, 10)) == 4 && list_len(list_drop(ws, 10)) == 0)
+    val fs = list_sorted(levels())
+    assert(list_get(fs, 0) == -1.0 && list_get(fs, 2) * 2.0 == 8.5);
+}
+
+def check_extremes() -> unit {
+    assert(list_min(words()) + "" == "apple" && list_max(words()) + "" == "pear")
+    assert(list_min(levels()) == -1.0 && list_max(levels()) * 4.0 == 17.0)
+    assert(list_sum(levels()) == 5.75)
+    val flags: list<bool> = list()
+    list_push(flags, true)
+    list_push(flags, false)
+    assert(!list_min(flags) && list_max(flags))
+    // An empty list gives the element type's zero value.
+    val none_f: list<f64> = list()
+    assert(list_min(none_f) == 0.0)
+    val none_s: list<str> = list()
+    assert(list_max(none_s) == "")
+    val none_i: list<i64> = list()
+    assert(list_min(none_i) == 0);
+}
+
+def check_search() -> unit {
+    val ws = words()
+    assert(list_index_of(ws, "apple") == 1 && list_index_of(ws, "kiwi") == -1)
+    assert(list_count(ws, "apple") == 2 && list_count(ws, "kiwi") == 0)
+    assert(list_index_of(levels(), 4.25) == 2 && list_count(levels(), 2.5) == 1);
+}
+
+def check_shapes() -> unit {
+    val ws = words()
+    val pairs = list_zip(ws, levels())
+    // As long as the shorter list.
+    assert(list_len(pairs) == 3)
+    val p = list_get(pairs, 1)
+    assert(p.0 + "!" == "apple!" && p.1 == -1.0)
+    val numbered = list_enumerate(ws)
+    val q = list_get(numbered, 2)
+    assert(q.0 == 2 && q.1 + "" == "fig")
+    val groups: list<list<str>> = list()
+    list_push(groups, ws.clone())
+    list_push(groups, list_take(ws, 1))
+    val flat = list_flatten(groups)
+    assert(list_len(flat) == 5 && list_get(flat, 4) + "" == "pear");
+}
+
+def check_closures() -> unit {
+    val ws = words()
+    val loud = list_map(ws, |s: str| s + "!")
+    assert(list_get(loud, 2) + "" == "fig!")
+    val short = list_filter(ws, |s: str| len(s) <= 4)
+    assert(list_len(short) == 2 && list_get(short, 1) + "" == "fig")
+    val joined = list_reduce(ws, "", |acc: str, s: str| acc + slice(s, 0, 1))
+    assert(joined + "" == "pafa")
+    assert(list_any(ws, |s: str| s == "fig") && !list_all(ws, |s: str| s == "fig"))
+    val total = list_reduce(levels(), 0.0, |acc: f64, x: f64| acc + x)
+    assert(total == 5.75);
+}
+
+def main() -> i64 {
+    check_copies()
+    check_extremes()
+    check_search()
+    check_shapes()
+    check_closures()
+    // Lists of i64 work as before.
+    val ns: list<i64> = list()
+    list_push(ns, 3)
+    list_push(ns, 1)
+    list_push(ns, 3)
+    assert(list_get(list_sorted(ns), 0) == 1 && list_len(list_unique(ns)) == 2)
+    assert(list_min(ns) == 1 && list_max(ns) == 3 && list_count(ns, 3) == 2)
+    println("list builtins of str, f64, bool and i64 lists ok")
+    return 0
+}

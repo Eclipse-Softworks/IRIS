@@ -10,11 +10,11 @@ def option_exhaustive_value() -> i64 {
     }
 }
 
-def known_option_non_exhaustive() -> i64 {
-    val o = some(42)
+def option_none_value() -> i64 {
+    val o: option<i64> = none()
     when o {
         some(x) => x,
-        // Missing none!
+        none => -7,
     }
 }
 
@@ -26,11 +26,11 @@ def result_exhaustive_value() -> i64 {
     }
 }
 
-def known_result_non_exhaustive() -> i64 {
-    val r = ok(42)
+def result_err_value() -> i64 {
+    val r: result<i64, str> = err("bad")
     when r {
         ok(x) => x,
-        // Missing err!
+        err(e) => -len(e),
     }
 }
 
@@ -53,11 +53,13 @@ def enum_wildcard_value() -> i64 {
 
 def test_option_exhaustive() -> i64 {
     assert(option_exhaustive_value() == 42);
+    assert(option_none_value() == -7);
     return 0
 }
 
 def test_result_exhaustive() -> i64 {
     assert(result_exhaustive_value() == 42);
+    assert(result_err_value() == -3);
     return 0
 }
 
@@ -79,10 +81,8 @@ def main() -> i64 {
     assert(test_enum_exhaustive() == 0);
     assert(test_enum_wildcard() == 0);
 
-    // `test_option_non_exhaustive` and `test_result_non_exhaustive` are
-    // declared above and deliberately not called: both are wrongly accepted and
-    // return 0 instead of the covered arm's value (known-issues #54), which has
-    // its own regression test in tests/test_option_non_exhaustive.iris.
+    // A `when` that leaves out `none` or `err` does not compile (E0210): see
+    // tests/test_option_non_exhaustive.iris and tests/diagnostics/.
     println("exhaustiveness ok");
     return 0
 }

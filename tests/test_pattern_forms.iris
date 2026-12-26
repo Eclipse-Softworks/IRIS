@@ -1,0 +1,238 @@
+// Every form a pattern can take, on values that match and values that do not
+// (known-issues #223). The results are compared, because most of the old
+// faults picked the wrong arm without saying so.
+bring "pattern_forms_module.iris"
+
+choice Color { Red, Blue }
+
+choice Op { Leaf(i64), Bin(i64, i64), Opt(option<i64>), Nil }
+
+record Point { x: i64, y: i64 }
+
+record Paint { color: Color, coats: i64 }
+
+record Named { text: str }
+
+record Crate[T] { item: T, n: i64 }
+
+const LIMIT: i64 = 5
+
+const OWNER: str = "bo"
+
+const HALF: f64 = 0.5
+
+// ---- literals ----
+def integer(x: i64) -> str {
+    return when x { -1 => "minus one", -9..=-5 => "low", 0 => "zero", LIMIT => "limit", 6..=9 => "six to nine", _ => "other" }
+}
+
+def real(x: f64) -> str {
+    return when x { -1.5 => "neg", HALF => "half", 1.5..=3.7 => "range", _ => "other" }
+}
+
+def single(x: f32) -> str {
+    return when x { 0.5 => "half", 0.1 => "tenth", _ => "other" }
+}
+
+def byte(x: u8) -> str {
+    return when x { 200 => "a", 250..=255 => "b", _ => "other" }
+}
+
+def letter(x: i64) -> str {
+    return when x { 'a'..='z' => "lower", 'A' => "capital A", _ => "other" }
+}
+
+def literals() {
+    assert(integer(-1) == "minus one")
+    assert(integer(-9) == "low" && integer(-5) == "low" && integer(-4) == "other")
+    assert(integer(0) == "zero")
+    assert(integer(5) == "limit")
+    assert(integer(6) == "six to nine" && integer(9) == "six to nine" && integer(10) == "other")
+    assert(real(-1.5) == "neg" && real(1.5) == "range" && real(0.5) == "half")
+    assert(real(1.2) == "other" && real(3.7) == "range" && real(3.9) == "other")
+    assert(single(0.5) == "half" && single(0.1) == "tenth" && single(2.0) == "other")
+    assert(byte(200 to u8) == "a" && byte(251 to u8) == "b" && byte(3 to u8) == "other")
+    assert(letter('q') == "lower" && letter('A') == "capital A" && letter('0') == "other")
+}
+
+// ---- variants, with and without the choice's name ----
+def color(c: Color) -> str { return when c { Red => "red", Blue => "blue" } }
+
+def paint(p: Paint) -> str {
+    return when p {
+        Paint { color: Red, coats: 1 } => "thin red",
+        Paint { color: Color.Red, coats } => "red " + to_str(coats),
+        Paint { color: Blue, coats } => "blue " + to_str(coats),
+    }
+}
+
+def in_tuple(p: (Color, i64)) -> str {
+    return when p { (Red, 0) => "red zero", (Red, _) => "red", (Blue, n) => "blue " + to_str(n) }
+}
+
+def is_opt_none(o: Op) -> i64 { return when o { Opt(none) => 77, _ => 0 } }
+
+def op(o: Op) -> i64 {
+    return when o {
+        Bin(a, b) => a * b,
+        Leaf(n) => n,
+        Opt(some(n)) => n + 100,
+        whole @ Opt(none) => is_opt_none(whole),
+        Nil => 0,
+    }
+}
+
+def variants() {
+    assert(color(Color.Red) == "red" && color(Color.Blue) == "blue")
+    assert(paint(Paint { color: Color.Red, coats: 1 }) == "thin red")
+    assert(paint(Paint { color: Color.Red, coats: 3 }) == "red 3")
+    assert(paint(Paint { color: Color.Blue, coats: 1 }) == "blue 1")
+    assert(in_tuple((Color.Red, 0)) == "red zero" && in_tuple((Color.Red, 1)) == "red")
+    assert(in_tuple((Color.Blue, 4)) == "blue 4")
+    assert(op(Op.Bin(3, 4)) == 12 && op(Op.Leaf(9)) == 9 && op(Op.Nil) == 0)
+    assert(op(Op.Opt(some(1))) == 101 && op(Op.Opt(none)) == 77)
+}
+
+// ---- options and results inside each other ----
+def nested(o: option<option<i64>>) -> str {
+    return when o { some(some(LIMIT)) => "limit", some(some(n)) => to_str(n), some(none) => "inner none", none => "none" }
+}
+
+def deep(r: result<(option<i64>, str), str>) -> str {
+    return when r {
+        ok((some(n), OWNER)) if n > 10 => "big bo",
+        ok((some(_), OWNER)) => "bo",
+        ok((some(n), name)) => name + to_str(n),
+        ok((none, name)) => name,
+        err("fatal") => "stop",
+        err(e) => "error " + e,
+    }
+}
+
+def crate(c: Crate<option<i64>>) -> i64 {
+    return when c {
+        Crate { item: some(x), n: 1 } => x,
+        Crate { item: none, n } => n,
+        Crate { item: some(_), n } => -n,
+    }
+}
+
+def options() {
+    assert(nested(some(some(5))) == "limit" && nested(some(some(6))) == "6")
+    assert(nested(some(none)) == "inner none" && nested(none) == "none")
+    assert(deep(ok((some(11), "bo"))) == "big bo" && deep(ok((some(1), "bo"))) == "bo")
+    assert(deep(ok((some(1), "al"))) == "al1" && deep(ok((none, "bo"))) == "bo")
+    assert(deep(err("fatal")) == "stop" && deep(err("x")) == "error x")
+    assert(crate(Crate { item: some(4), n: 1 }) == 4)
+    assert(crate(Crate { item: none, n: 7 }) == 7)
+    assert(crate(Crate { item: some(4), n: 9 }) == -9)
+}
+
+// ---- alternatives, names for the whole value, guards ----
+def either(o: option<i64>) -> i64 {
+    return when o { some(1) | some(2) => 12, some(n) => n, none => 0 }
+}
+
+def on_axis(p: (i64, i64)) -> i64 {
+    return when p { (0, x) | (x, 0) => x, _ => -1 }
+}
+
+def sign(x: i64) -> str {
+    return when x { n if n > 0 => "positive", n if n < 0 => "negative", _ => "zero" }
+}
+
+def whole(o: option<i64>) -> i64 {
+    return when o { some(5) => 1, other @ some(_) => unwrap(other) + 10, none => 0 }
+}
+
+def text(o: option<Named>) -> str {
+    return when o { some(Named { text: "a" }) => "A", some(Named { text }) => text + "!", none => "-" }
+}
+
+def names() {
+    assert(either(some(1)) == 12 && either(some(2)) == 12 && either(some(7)) == 7 && either(none) == 0)
+    assert(on_axis((0, 4)) == 4 && on_axis((5, 0)) == 5 && on_axis((5, 5)) == -1)
+    assert(sign(3) == "positive" && sign(-3) == "negative" && sign(0) == "zero")
+    assert(whole(some(5)) == 1 && whole(some(6)) == 16 && whole(none) == 0)
+    assert(text(some(Named { text: "a" })) == "A" && text(some(Named { text: "bb" })) == "bb!")
+    assert(text(none) == "-")
+}
+
+// ---- lists and fixed arrays ----
+def items(xs: list<i64>) -> str {
+    return when xs {
+        [] => "empty",
+        [1, ..] => "starts with one",
+        [x] => "only " + to_str(x),
+        [first, _, ..rest] => to_str(first) + " then " + to_str(len(rest)),
+    }
+}
+
+def head(xs: list<option<i64>>) -> i64 {
+    return when xs { [some(a), ..] => a, [none, ..] => -1, [] => -2 }
+}
+
+def fixed(xs: [i64; 3]) -> i64 {
+    return when xs { [1, b, c] => b + c, [a, ..rest] => a + len(rest) }
+}
+
+def lists() {
+    assert(items(list()) == "empty")
+    assert(items(list(1)) == "starts with one" && items(list(1, 2, 3)) == "starts with one")
+    assert(items(list(5)) == "only 5" && items(list(5, 6, 7, 8)) == "5 then 2")
+    assert(head(list(some(3))) == 3 && head(list(none, some(1))) == -1 && head(list()) == -2)
+    assert(fixed([1, 2, 3]) == 5 && fixed([7, 2, 3]) == 9)
+}
+
+// ---- patterns outside `when` ----
+def next(i: i64) -> Op { return if i < 6 { Op.Leaf(2) } else { Op.Nil } }
+
+def bindings() {
+    val Point { x, y } = Point { x: 1, y: 2 }
+    assert(x == 1 && y == 2)
+    val some((a, b)) = some((3, 4))
+    assert(a == 3 && b == 4)
+    val Op.Bin(c, d) = Op.Bin(5, 6)
+    assert(c == 5 && d == 6)
+    var [h, ..tail] = list(7, 8, 9)
+    h = h + 1
+    assert(h == 8 && len(tail) == 2)
+
+    if let Op.Bin(m, n) = Op.Bin(5, 6) { assert(m + n == 11) } else { assert(false) }
+    if let Point { x: 0, y: up } = Point { x: 0, y: 4 } { assert(up == 4) } else { assert(false) }
+    if let (1, z) = (2, 9) { assert(false, to_str(z)) }
+
+    var total = 0
+    while let Leaf(n) = next(total) { total = total + n }
+    assert(total == 6)
+}
+
+// ---- a brought module's own names ----
+def from_module(r: pattern_forms_module.Reading) -> str {
+    return when r {
+        pattern_forms_module.Reading { level: pattern_forms_module.Level.Low, value: pattern_forms_module.LIMIT } => "limit",
+        pattern_forms_module.Reading { level: _, value } => to_str(value),
+    }
+}
+
+def modules() {
+    val at_limit = pattern_forms_module.Reading { level: pattern_forms_module.Level.Low, value: 40 }
+    val high = pattern_forms_module.Reading { level: pattern_forms_module.Level.High(3), value: 40 }
+    assert(from_module(at_limit.clone()) == "limit" && from_module(high.clone()) == "40")
+    assert(pattern_forms_module.describe(at_limit) == "low at the limit")
+    assert(pattern_forms_module.describe(high) == "high 3")
+    val low = pattern_forms_module.Reading { level: pattern_forms_module.Level.Low, value: 5 }
+    assert(pattern_forms_module.describe(low) == "low 5")
+}
+
+def main() -> i64 {
+    literals()
+    variants()
+    options()
+    names()
+    lists()
+    bindings()
+    modules()
+    println("pattern forms: all checks passed")
+    return 0
+}

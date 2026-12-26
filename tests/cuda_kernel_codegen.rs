@@ -201,7 +201,7 @@ fn test_cuda_device_code_compiles_to_ptx() {
     let src = r#"
         @kernel
         def scale(x: f32, k: f32) -> f32 { x * k + (1.0 to f32) }
-        def mm(a: tensor<f32, [2, 2]>, b: tensor<f32, [2, 2]>) -> f32 {
+        def mm(a: &tensor<f32, [2, 2]>, b: &tensor<f32, [2, 2]>) -> f32 {
             val c = einsum("mk,kn->mn", a, b)
             c[1, 1]
         }

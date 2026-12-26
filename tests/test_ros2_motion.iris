@@ -1,0 +1,64 @@
+// The parts of std.ros2 that need no ROS 2: orientations as angles, interpolation,
+// the check of two QoS profiles, and the guard in front of a robot base.
+bring std.ros2
+def close(a: f64, b: f64) -> bool { abs(a - b) < 1.0e-9 }
+def twist(x: f64, y: f64, turn: f64) -> Twist {
+    Twist { linear: Vector3 { x: x, y: y, z: 0.0 }, angular: Vector3 { x: 0.0, y: 0.0, z: turn } }
+}
+def main() -> i64 {
+    seed(3)
+    // The product of the three turns, x first.
+    val q = quaternion_from_rpy(0.1, 0.2, 0.3)
+    val x = Quaternion { x: sin(0.05), y: 0.0, z: 0.0, w: cos(0.05) }
+    val y = Quaternion { x: 0.0, y: sin(0.1), z: 0.0, w: cos(0.1) }
+    val z = Quaternion { x: 0.0, y: 0.0, z: sin(0.15), w: cos(0.15) }
+    assert(quaternion_angle(q, quaternion_multiply(z, quaternion_multiply(y, x))) < 1.0e-7)
+    for _ in 0..60 {
+        val r = 6.0 * random() - 3.0
+        val p = 3.0 * random() - 1.5
+        val w = 6.0 * random() - 3.0
+        val a = quaternion_from_rpy(r, p, w)
+        val back = quaternion_to_rpy(a)
+        assert(close(back.x, r) && close(back.y, p) && close(back.z, w))
+        val b = quaternion_from_rpy(p, r / 2.1, r)
+        val t = random()
+        val m = quaternion_slerp(a, b, t)
+        val whole = quaternion_angle(a, b)
+        assert(abs(quaternion_angle(a, m) - t * whole) < 1.0e-6 && abs(quaternion_angle(m, b) - (1.0 - t) * whole) < 1.0e-6)
+        assert(quaternion_angle(a, Quaternion { x: -a.x, y: -a.y, z: -a.z, w: -a.w }) < 1.0e-6)
+    }
+    val up = quaternion_to_rpy(quaternion_from_rpy(0.0, 1.5707963267948966, 0.7))
+    assert(up.x == 0.0 && abs(up.y - 1.5707963267948966) < 1.0e-6 && abs(up.z - 0.7) < 1.0e-6)
+    val start = Transform { translation: Vector3 { x: 0.0, y: 2.0, z: 0.0 }, rotation: quaternion_from_rpy(0.0, 0.0, 0.0) }
+    val end = Transform { translation: Vector3 { x: 4.0, y: 0.0, z: 0.0 }, rotation: quaternion_from_rpy(0.0, 0.0, 1.0) }
+    val quarter = transform_between(start, end, 0.25)
+    val heading = quaternion_to_rpy(quarter.rotation)
+    assert(close(quarter.translation.x, 1.0) && close(quarter.translation.y, 1.5) && close(heading.z, 0.25))
+    assert(qos_conflict(qos_sensor_data(), qos_default()) != "" && qos_conflict(qos_default(), qos_sensor_data()) == "")
+    // At most 1 m/s, 2 rad/s, 0.5 m/s per second; commands stop after 4 s.
+    val guard = drive_guard(1.0, 2.0, 0.5, 1.0, 200000000)
+    var before = 0.0
+    var fastest = 0.0
+    var turn = 0.0
+    var stopped = -1
+    for i in 0..400 {
+        val now = i * 20000000
+        if i < 200 { drive_command(&mut guard, twist(3.0, 4.0, -9.0), now) }
+        val out = drive_step(&mut guard, now)
+        val v = sqrt(out.linear.x * out.linear.x + out.linear.y * out.linear.y)
+        assert(abs(v - before) <= 0.0100001 && v <= 1.0000001)
+        if v > 0.5 { assert(abs(out.linear.x / v - 0.6) < 1.0e-6, "the direction stays") }
+        before = v
+        fastest = max(fastest, v)
+        turn = min(turn, out.angular.z)
+        if i > 200 && v == 0.0 && stopped < 0 { stopped = i - 199 }
+    }
+    assert(close(fastest, 1.0) && close(turn, -2.0))
+    // 0.2 s without a command, and 2 s to stop from 1 m/s.
+    assert(stopped >= 109 && stopped <= 112, to_str(stopped))
+    drive_command(&mut guard, twist(0.0 / 0.0, 0.0, 1.0), 9000000000)
+    val still = drive_step(&mut guard, 9020000000)
+    assert(still.linear.x == 0.0 && still.angular.z == 0.0)
+    println("orientations and the guard are right")
+    0
+}

@@ -1,0 +1,8 @@
+// expect: E0101 at 7:11
+// message: `relay` passes `c` on to `this closure`, which changes it
+record Counter { n: i64 }
+def relay(c: Counter, f: |Counter| -> i64) -> i64 { f(c) }
+def main() -> i64 {
+    var c = Counter { n: 1 }
+    relay(&mut c, |x: Counter| { x.n = 5; 0 })
+}

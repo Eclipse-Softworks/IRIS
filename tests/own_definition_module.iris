@@ -1,0 +1,29 @@
+// Brought by test_own_definition_wins.iris, which defines the same names.
+
+pub const LIMIT: i64 = 1000
+
+pub record Shape {
+    side: i64,
+    extra: i64,
+}
+
+pub choice Mode { Off, On, Broken }
+
+pub def area(side: i64) -> i64 {
+    return side + 1000
+}
+
+/// Uses this module's own `Mode`, `area` and `LIMIT`, whatever the program
+/// that brings it defines.
+pub def module_mode() -> str {
+    return when Mode.Broken {
+        Mode.Off => "off",
+        Mode.On => "on",
+        Mode.Broken => "broken",
+    }
+}
+
+pub def module_total() -> i64 {
+    val s = Shape { side: 1, extra: 2 }
+    return area(s.side) + s.extra + LIMIT
+}

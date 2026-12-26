@@ -144,10 +144,7 @@ pub enum IrType {
     /// IR template before `MonoPass` resolves `F`. Must not survive into codegen.
     HktApp { ctor: String, args: Vec<IrType> },
     /// A named struct type with ordered fields.
-    Struct {
-        name: String,
-        fields: Vec<(String, IrType)>,
-    },
+    Struct { name: String, fields: Fields },
     /// A named enum type. Values are integer variant tags (0-indexed).
     Enum { name: String, variants: Vec<String> },
     /// An ordered tuple of heterogeneous types.
@@ -208,6 +205,139 @@ pub enum IrType {
     },
 }
 
+/// The names and types of a record's fields, in order; read them as a slice.
+///
+/// Inside its own definition a record (`Node` of `record Node { kids:
+/// list<Node> }`) shares the fields the definition has rather than holding
+/// them, so its type is finite. Code that follows the fields of fields uses
+/// [`Fields::walk`] or [`Fields::map`], which end there; plain reading gives
+/// the fields in either case.
+///
+/// Every value has its type, and a type is copied often, so the copies share
+/// one list of fields: a record of records would be copied down to its last
+/// field otherwise, which took gigabytes for a program with a user interface.
+#[derive(Clone)]
+pub enum Fields {
+    Held(std::sync::Arc<Vec<(String, IrType)>>),
+    Shared(SharedFields),
+}
+
+/// The fields of a record that contains itself, set once they are known.
+pub type SharedFields = std::sync::Arc<std::sync::OnceLock<Vec<(String, IrType)>>>;
+
+thread_local! {
+    /// The shared fields being walked, by address.
+    static WALKED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The fields of one record, for a walk through a whole type.
+pub struct Walk<'a> {
+    fields: std::slice::Iter<'a, (String, IrType)>,
+    marked: bool,
+}
+
+impl<'a> Iterator for Walk<'a> {
+    type Item = &'a (String, IrType);
+    fn next(&mut self) -> Option<Self::Item> {
+        self.fields.next()
+    }
+}
+
+impl Drop for Walk<'_> {
+    fn drop(&mut self) {
+        if self.marked {
+            WALKED.with(|w| w.borrow_mut().pop());
+        }
+    }
+}
+
+impl Fields {
+    /// The fields, or none of them within a walk that has met them already.
+    /// Keep the iterator while looking into each field's type.
+    pub fn walk(&self) -> Walk<'_> {
+        let Fields::Shared(shared) = self else {
+            let (fields, marked) = (self.iter(), false);
+            return Walk { fields, marked };
+        };
+        let at = std::sync::Arc::as_ptr(shared) as usize;
+        let marked = WALKED.with(|w| {
+            let new = !w.borrow().contains(&at);
+            if new {
+                w.borrow_mut().push(at);
+            }
+            new
+        });
+        let fields = if marked { self.iter() } else { [].iter() };
+        Walk { fields, marked }
+    }
+
+    /// The fields with `f` applied to their types. A record inside its own
+    /// definition stays that record.
+    pub fn map(&self, mut f: impl FnMut(&IrType) -> IrType) -> Fields {
+        match self {
+            Fields::Held(fields) => fields.iter().map(|(n, t)| (n.clone(), f(t))).collect(),
+            Fields::Shared(_) => self.clone(),
+        }
+    }
+}
+
+impl std::ops::Deref for Fields {
+    type Target = [(String, IrType)];
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Fields::Held(fields) => fields,
+            Fields::Shared(shared) => shared.get().map_or(&[], Vec::as_slice),
+        }
+    }
+}
+
+impl From<Vec<(String, IrType)>> for Fields {
+    fn from(fields: Vec<(String, IrType)>) -> Self {
+        Fields::Held(fields.into())
+    }
+}
+
+impl FromIterator<(String, IrType)> for Fields {
+    fn from_iter<I: IntoIterator<Item = (String, IrType)>>(fields: I) -> Self {
+        fields.into_iter().collect::<Vec<_>>().into()
+    }
+}
+
+impl<'a> IntoIterator for &'a Fields {
+    type Item = &'a (String, IrType);
+    type IntoIter = std::slice::Iter<'a, (String, IrType)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Records are compared by name first (`IrType::Struct`), which settles it
+/// for one inside its own definition.
+impl PartialEq for Fields {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Fields::Held(a), Fields::Held(b)) => a == b,
+            _ => true,
+        }
+    }
+}
+
+impl Eq for Fields {}
+
+/// Nothing: the record's name is hashed, and equal fields must hash alike.
+impl std::hash::Hash for Fields {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+
+impl std::fmt::Debug for Fields {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fields::Held(fields) => fields.fmt(f),
+            Fields::Shared(_) => f.write_str(".."),
+        }
+    }
+}
+
 /// Signature of a single method on a trait object's vtable slot.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TraitMethodSig {
@@ -219,7 +349,41 @@ pub struct TraitMethodSig {
 /// Enum metadata mapping enum name to `(variant_names, variant_field_types)`.
 pub type EnumVariantDefs = std::collections::HashMap<String, (Vec<String>, Vec<Vec<IrType>>)>;
 
+/// How the entries of a map are listed, by its key type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyOrder {
+    /// In the order of the keys' text, byte by byte.
+    #[default]
+    Text = 0,
+    /// Whole numbers, the smallest first.
+    Integer = 1,
+    Float = 2,
+}
+
+impl KeyOrder {
+    pub fn of(key: &IrType) -> Self {
+        match key {
+            IrType::Scalar(DType::F64 | DType::F32) => Self::Float,
+            IrType::Scalar(DType::Bool) => Self::Text,
+            IrType::Scalar(_) => Self::Integer,
+            _ => Self::Text,
+        }
+    }
+}
+
 impl IrType {
+    /// `sparse<T>` for a list, array or tensor of `T`, or for `T` itself:
+    /// `sparse<[i64; 5]>` was how the type was written, and the length is not
+    /// part of it.
+    pub fn sparse(of: IrType) -> IrType {
+        let elem = match of {
+            IrType::List(elem) | IrType::Array { elem, .. } | IrType::Slice { elem, .. } => elem,
+            IrType::Tensor { dtype, .. } => Box::new(IrType::Scalar(dtype)),
+            other => Box::new(other),
+        };
+        IrType::Sparse(elem)
+    }
+
     /// Returns `true` if values of this type have bitwise `Copy` semantics
     /// (scalars, unit `()`, immutable slices, tuples/fixed arrays of `Copy` types).
     pub fn is_copy_type(&self) -> bool {
@@ -671,7 +835,8 @@ mod tests {
             fields: vec![
                 ("x".into(), IrType::Scalar(DType::F64)),
                 ("y".into(), IrType::Scalar(DType::F64)),
-            ],
+            ]
+            .into(),
         };
         assert_eq!(format!("{}", t), "%Point");
     }

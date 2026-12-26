@@ -1,0 +1,179 @@
+`panic`, `exit` and a failed check: anywhere an expression can be, in a thread or a task, and what the program says and ends with.
+
+=== `panic` where a value is wanted
+--- main.iris
+def pick(n: i64) -> i64 { 1 + (if n > 0 { n } else { panic("no " + to_str(n)) }) }
+def main() -> i64 {
+    println(pick(4))
+    println(pick(0))
+    return 0
+}
+--- stops
+5
+exit 101
+E0406 at 1:54: program panicked: no 0
+
+=== `panic` as an operand
+--- main.iris
+def main() -> i64 {
+    println("start")
+    val s = "a" + panic("half way")
+    println(s)
+    return 0
+}
+--- stops
+start
+exit 101
+E0406 at 3:19: program panicked: half way
+
+=== `panic` as the body of a closure
+--- main.iris
+def main() -> i64 {
+    val f = |x: i64| panic("called with " + to_str(x))
+    println("made")
+    f(1)
+    return 0
+}
+--- stops
+made
+exit 101
+E0406 at 2:22: program panicked: called with 1
+
+=== `panic` in the arm of a handler
+--- main.iris
+extern def ask(n: i64) -> i64
+def main() -> i64 {
+    println(handle { ask(1) + 1 } with { ask(n) => panic("asked " + to_str(n)) })
+    return 0
+}
+--- stops
+exit 101
+E0406 at 3:52: program panicked: asked 1
+
+=== `exit` with a code worked out
+--- main.iris
+def main() -> i64 {
+    println("a")
+    exit(len([1, 2]) + 1)
+    println("b")
+    return 0
+}
+--- stops
+a
+exit 3
+
+=== `exit` in one branch and a string in the other
+--- main.iris
+def name(n: i64) -> str { if n > 0 { "n" + to_str(n) } else { exit(5) } }
+def main() -> i64 {
+    println(name(2))
+    println(name(0))
+    return 0
+}
+--- stops
+n2
+exit 5
+
+=== `exit(0)` ends well
+--- main.iris
+def main() -> i64 {
+    println("done")
+    exit(0)
+}
+--- prints
+done
+
+=== `exit` in a closure
+--- main.iris
+def main() -> i64 {
+    val leave = |code: i64| exit(code)
+    println("before")
+    leave(4)
+    println("after")
+    return 0
+}
+--- stops
+before
+exit 4
+
+=== a thread that fails ends the program
+--- main.iris
+def main() -> i64 {
+    val c: chan<i64> = channel()
+    spawn { panic("worker failed") }
+    println("waiting")
+    println(recv(c))
+    return 0
+}
+--- stops
+waiting
+exit 101
+E0406 at 3:13: program panicked: worker failed
+
+=== a failed assert in a thread
+--- main.iris
+def main() -> i64 {
+    val c: chan<i64> = channel()
+    spawn {
+        assert(len([1]) > 2, "too short")
+        send(c, 1)
+    }
+    println(recv(c))
+    return 0
+}
+--- stops
+exit 101
+E0406 at 4:9: program panicked: assertion failed: too short
+
+=== a task of a group fails
+--- main.iris
+def main() -> i64 {
+    val c: chan<i64> = channel()
+    val g = task_group()
+    spawn(g) { panic("in the group") }
+    task_group_join(g)
+    println("not reached")
+    return 0
+}
+--- stops
+exit 101
+E0406 at 4:16: program panicked: in the group
+
+=== an endless thread does not keep the program
+--- main.iris
+def main() -> i64 {
+    val c: chan<i64> = channel()
+    spawn {
+        var n = 0
+        while true { n = (n + 1) % 1000 }
+        send(c, n)
+    }
+    println("main is done")
+    return 0
+}
+--- prints
+main is done
+
+=== a negative sleep is none
+--- main.iris
+def main() -> i64 {
+    sleep_ms(0 - 5)
+    println("awake")
+    return 0
+}
+--- prints
+awake
+
+=== two arms for one operation
+--- main.iris
+extern def ask(n: i64) -> i64
+def main() -> i64 {
+    val r = handle { ask(1) } with {
+        ask(n) => n + 10,
+        ask(n) => n + 20,
+    }
+    println(r)
+    return 0
+}
+--- refused
+E0102 at 5:9: this handler already answers `ask`

@@ -1,0 +1,23 @@
+// expect: ok
+// `&mut` passed to a parameter taken by value is accepted where the callee
+// only changes what the value shares (a list's contents), not the parameter
+// itself: the change is seen by the caller. std.ui passes `&mut tree` so.
+
+record Tree { nodes: list<i64> }
+
+def add_node(t: Tree, v: i64) {
+    list_push(t.nodes, v)
+}
+
+def fill(xs: list<i64>) {
+    list_push(xs, 1)
+    xs[0] = 7
+}
+
+def main() -> i64 {
+    var t = Tree { nodes: list() }
+    add_node(&mut t, 4)
+    var xs: list<i64> = list()
+    fill(&mut xs)
+    return list_len(t.nodes) + xs[0]
+}

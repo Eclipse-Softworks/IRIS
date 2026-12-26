@@ -1,0 +1,318 @@
+pub bring std.ui
+
+pub bring std.ui_views
+
+/// Gregorian date in years 1 through 9999.
+pub copy record UiDate {
+    year: i64 = 2000,
+    month: i64 = 1,
+    day: i64 = 1,
+}
+
+/// Wall-clock time in 24-hour notation.
+pub copy record UiTime {
+    hour: i64 = 0,
+    minute: i64 = 0,
+    second: i64 = 0,
+}
+
+def picker_bound(n: i64, low: i64, high: i64) -> i64 {
+    return if n < low {
+        low
+    } else if n > high {
+        high
+    } else {
+        n
+    }
+}
+
+/// Days in a Gregorian month, or zero outside the supported range.
+pub def ui_month_days(year: i64, month: i64) -> i64 {
+    if year < 1 || year > 9999 || month < 1 || month > 12 {
+        return 0
+    }
+    if month == 2 {
+        val leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        return if leap { 29 } else { 28 }
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30
+    }
+    return 31
+}
+
+/// Clamp fields to a valid date, including leap days.
+pub def ui_date(year: i64, month: i64, day: i64) -> UiDate {
+    val y = picker_bound(year, 1, 9999)
+    val m = picker_bound(month, 1, 12)
+    return UiDate { year: y, month: m, day: picker_bound(day, 1, ui_month_days(y, m)) }
+}
+
+/// Monday is column zero in the calendar.
+pub def ui_weekday(date: UiDate) -> i64 {
+    val d = ui_date(date.year, date.month, date.day)
+    val y = d.year - 1
+    var days = 365 * y + y / 4 - y / 100 + y / 400 + d.day - 1
+    for m in 1..d.month {
+        days = days + ui_month_days(d.year, m)
+    }
+    return days % 7
+}
+
+/// Apply a calendar day, month or year action to the supplied date.
+pub def ui_date_action(key: &str, date: UiDate, action: &str) -> UiDate effect alloc {
+    val d = ui_date(date.year, date.month, date.day)
+    val day = ui_action_index(action, key + ".day.")
+    if day > 0 && day <= ui_month_days(d.year, d.month) {
+        return ui_date(d.year, d.month, day)
+    }
+    var index = (d.year - 1) * 12 + d.month - 1
+    if action == key + ".prev" {
+        index = index - 1
+    }
+    if action == key + ".next" {
+        index = index + 1
+    }
+    if action == key + ".year-back" {
+        index = index - 12
+    }
+    if action == key + ".year-next" {
+        index = index + 12
+    }
+    if index < 0 || index >= 9999 * 12 {
+        return d
+    }
+    return ui_date(index / 12 + 1, index % 12 + 1, d.day)
+}
+
+def calendar_header(t: UiTree, key: str, d: UiDate) -> i64 effect alloc {
+    val months = list(
+        "Jan",
+        "Feb",
+        "Mar",
+        "Apr",
+        "May",
+        "Jun",
+        "Jul",
+        "Aug",
+        "Sep",
+        "Oct",
+        "Nov",
+        "Dec",
+    )
+    val label = list_get(months, d.month - 1) + " " + to_str(d.year)
+    val title = ui_label(
+        t,
+        key + ".month",
+        label,
+        UiStyle { fg: t.theme.fg, bold: true, flex: 1.0, align: UiAlign.Center },
+    )
+    return ui_toolbar(
+        t,
+        key + ".bar",
+        list(
+            ui_tool_button(
+                t,
+                key + ".year-back",
+                UiIcon.SkipBack,
+                "Previous year",
+                key + ".year-back",
+            ),
+            ui_tool_button(t, key + ".prev", UiIcon.ChevronLeft, "Previous month", key + ".prev"),
+            title,
+            ui_tool_button(t, key + ".next", UiIcon.ChevronRight, "Next month", key + ".next"),
+            ui_tool_button(
+                t,
+                key + ".year-next",
+                UiIcon.SkipForward,
+                "Next year",
+                key + ".year-next",
+            ),
+        ),
+    )
+}
+
+/// Calendar with a fixed six-week grid and year/month navigation.
+pub def ui_date_picker(t: UiTree, key: &str, date: UiDate) -> i64 effect alloc {
+    val d = ui_date(date.year, date.month, date.day)
+    val offset = ui_weekday(ui_date(d.year, d.month, 1))
+    val days = ui_month_days(d.year, d.month)
+    val cells: list<i64> = list()
+    val labels = list("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")
+    for i in 0..7 {
+        list_push(
+            cells,
+            ui_label(
+                t,
+                key + ".weekday." + to_str(i),
+                list_get(labels, i),
+                UiStyle { fg: t.theme.fg_muted, align: UiAlign.Center, font_size: 12.0 },
+            ),
+        )
+    }
+    for i in 0..42 {
+        val day = i - offset + 1
+        if day <= 0 || day > days {
+            list_push(cells, ui_spacer(t, 0.0, 0.0, 28.0))
+        } else {
+            val id = key + ".day." + to_str(day)
+            val active = day == d.day
+            list_push(
+                cells,
+                ui_action_button(
+                    t,
+                    id,
+                    UiButtonSpec {
+                        label: to_str(day),
+                        action: id,
+                        size: UiButtonSize.Compact,
+                        variant: if active { UiButtonVariant.Solid } else { UiButtonVariant.Ghost },
+                        tone: if active { UiTone.Success } else { UiTone.Neutral },
+                    },
+                ),
+            )
+        }
+    }
+    return ui_col(
+        t,
+        key,
+        UiStyle { gap: 12.0 },
+        list(calendar_header(t, key, d), ui_grid(t, key + ".days", 7, 3.0, cells)),
+    )
+}
+
+def picker_two(n: i64) -> str effect alloc {
+    return if n < 10 { "0" + to_str(n) } else { to_str(n) }
+}
+
+/// Format a time as HH:MM:SS.
+pub def ui_time_text(time: UiTime) -> str effect alloc {
+    return picker_two(picker_bound(time.hour, 0, 23))
+        + ":"
+        + picker_two(picker_bound(time.minute, 0, 59))
+        + ":"
+        + picker_two(picker_bound(time.second, 0, 59))
+}
+
+/// Apply a time stepper event, preserving unrelated fields.
+pub def ui_time_update(key: &str, time: UiTime, s: &UiState) -> UiTime {
+    val k = if s.has_slider_change { s.last_slider_key } else { "" }
+    val value = s.last_slider_val to i64
+    return UiTime {
+        hour: picker_bound(if k == key + ".hour" { value } else { time.hour }, 0, 23),
+        minute: picker_bound(if k == key + ".minute" { value } else { time.minute }, 0, 59),
+        second: picker_bound(if k == key + ".second" { value } else { time.second }, 0, 59),
+    }
+}
+
+/// Hour, minute and second steppers with a 24-hour preview.
+pub def ui_time_picker(t: UiTree, key: &str, time: UiTime) -> i64 effect alloc {
+    val fields = list("hour", "minute", "second")
+    val values = list(time.hour, time.minute, time.second)
+    val rows: list<i64> = list()
+    list_push(rows, ui_heading(t, key + ".preview", ui_time_text(time), UiTone.Success))
+    for i in 0..3 {
+        val field = list_get(fields, i)
+        val id = key + "." + field
+        val limit = if i == 0 { 23 } else { 59 }
+        val n = picker_bound(list_get(values, i), 0, limit)
+        val control = ui_stepper(t, id, to_f64(n), 0.0, to_f64(limit), 1.0, id)
+        val label = ui_label(
+            t,
+            id + ".label",
+            field,
+            UiStyle { fg: t.theme.fg, flex: 1.0, align: UiAlign.Center },
+        )
+        list_push(rows, ui_row(t, id + ".line", UiStyle {}, list(label, control)))
+    }
+    return ui_col(t, key, UiStyle {}, rows)
+}
+
+def picker_hex(n: i64) -> str effect alloc {
+    val digits = "0123456789ABCDEF"
+    val a = n / 16
+    val b = n % 16
+    return digits.slice(a, a + 1) + digits.slice(b, b + 1)
+}
+
+/// CSS-style eight-digit RGBA color.
+pub def ui_color_hex(color: UiColor) -> str effect alloc {
+    val c = rgba(color.r, color.g, color.b, color.a)
+    return "#" + picker_hex(c.r) + picker_hex(c.g) + picker_hex(c.b) + picker_hex(c.a)
+}
+
+def picker_swatches() -> list<UiColor> effect alloc {
+    return list(
+        rgb(255, 90, 96),
+        rgb(255, 166, 65),
+        rgb(252, 210, 68),
+        rgb(47, 205, 154),
+        rgb(34, 184, 223),
+        rgb(95, 112, 255),
+        rgb(183, 110, 238),
+        rgb(240, 245, 250),
+    )
+}
+
+/// Apply an RGBA slider or swatch event.
+pub def ui_color_update(key: &str, c: UiColor, s: &UiState) -> UiColor effect alloc {
+    val pick = ui_action_index(s.dispatched_action, key + ".swatch.")
+    if pick >= 0 && pick < 8 {
+        return with_alpha(list_get(picker_swatches(), pick), c.a)
+    }
+    if !s.has_slider_change {
+        return c
+    }
+    val value = (s.last_slider_val + 0.5) to i64
+    val id = s.last_slider_key
+    return rgba(
+        if id == key + ".r" { value } else { c.r },
+        if id == key + ".g" { value } else { c.g },
+        if id == key + ".b" { value } else { c.b },
+        if id == key + ".a" { value } else { c.a },
+    )
+}
+
+/// RGBA sliders, swatches and a live hexadecimal preview.
+pub def ui_color_picker(t: UiTree, key: &str, c: UiColor) -> i64 effect alloc {
+    val palette = picker_swatches()
+    val swatches: list<i64> = list()
+    for i in 0..list_len(palette) {
+        val color = list_get(palette, i)
+        val id = key + ".swatch." + to_str(i)
+        list_push(
+            swatches,
+            ui_add_node(
+                t,
+                UiNode {
+                    key: id,
+                    kind: WidgetKind.Button,
+                    action: id,
+                    tooltip: ui_color_hex(color),
+                    style: UiStyle { bg: color, border: color, min_h: 28.0 },
+                    children: list(),
+                },
+            ),
+        )
+    }
+    val sample = ui_row(
+        t,
+        key + ".sample",
+        UiStyle { bg: c, min_h: 62.0, border_width: 1.0, border: t.theme.border },
+        list(),
+    )
+    return ui_col(
+        t,
+        key,
+        UiStyle { gap: 12.0 },
+        list(
+            sample,
+            ui_heading(t, key + ".hex", ui_color_hex(c), UiTone.Neutral),
+            ui_grid(t, key + ".palette", 8, 5.0, swatches),
+            ui_slider(t, key + ".r", "Red", to_f64(c.r), 255.0),
+            ui_slider(t, key + ".g", "Green", to_f64(c.g), 255.0),
+            ui_slider(t, key + ".b", "Blue", to_f64(c.b), 255.0),
+            ui_slider(t, key + ".a", "Alpha", to_f64(c.a), 255.0),
+        ),
+    )
+}

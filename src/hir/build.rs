@@ -19,6 +19,7 @@ pub(crate) fn build<'a>(ast: &'a AstModule, reg: &Registries<'_>) -> HirModule<'
     let mut b = Builder {
         reg,
         scopes: Vec::new(),
+        from_fn: String::new(),
         module: HirModule {
             source: ast,
             seen: Default::default(),
@@ -88,6 +89,9 @@ struct Builder<'a, 'r> {
     /// Lexical value scopes, innermost last.
     scopes: Vec<HashMap<String, ()>>,
     module: HirModule<'a>,
+    /// The function being built, whose module decides what its bare names
+    /// can reach (#199).
+    from_fn: String,
 }
 
 impl<'a, 'r> Builder<'a, 'r> {
@@ -136,7 +140,7 @@ impl<'a, 'r> Builder<'a, 'r> {
         if crate::lower::is_bring_qualifier(name) {
             return Resolution::Module(name.to_string());
         }
-        let resolved = typeck::resolve_known_name(self.reg, name);
+        let resolved = typeck::resolve_known_name(self.reg, name, &self.from_fn);
         self.classify(&resolved, name)
     }
 
@@ -153,7 +157,7 @@ impl<'a, 'r> Builder<'a, 'r> {
         if crate::lower::is_bring_qualifier(name) {
             return Resolution::Module(name.to_string());
         }
-        let resolved = typeck::resolve_known_name(self.reg, name);
+        let resolved = typeck::resolve_known_name(self.reg, name, &self.from_fn);
         self.classify(&resolved, name)
     }
 
@@ -212,6 +216,7 @@ impl<'a, 'r> Builder<'a, 'r> {
     // ── Functions and blocks ───────────────────────────────────────────────
 
     fn function(&mut self, f: &AstFunction) {
+        self.from_fn = f.name.name.clone();
         self.push_scope();
         // Attribute arguments (`@adaptive(0.01)`) are expressions of the
         // item; they are walked so none escapes typing.
@@ -507,6 +512,7 @@ impl<'a, 'r> Builder<'a, 'r> {
                 method,
                 args,
                 span,
+                ..
             } => {
                 self.expr(base);
                 for a in args {
@@ -628,7 +634,8 @@ impl<'a, 'r> Builder<'a, 'r> {
             | AstWhenPattern::FloatLit(_)
             | AstWhenPattern::BoolLit(_)
             | AstWhenPattern::StringLit(_)
-            | AstWhenPattern::Range { .. } => {}
+            | AstWhenPattern::Range { .. }
+            | AstWhenPattern::FloatRange { .. } => {}
         }
     }
 }

@@ -1,7 +1,7 @@
 //! Cross-platform component and dependency installer (`iris setup`).
 //!
-//! Fetches pinned relocatable IRIS toolchains, `iris_ui_host`, VS Code
-//! extension builds, WASI sysroots, and optional ML SDKs into `~/.iris/` (or
+//! Fetches pinned relocatable IRIS toolchains, the libraries that programs
+//! load (windows, TLS, `std.evolve`), VS Code extension builds, WASI sysroots, and optional ML SDKs into `~/.iris/` (or
 //! `$IRIS_HOME` / `--dir`) without requiring administrator privileges.
 
 use std::env;
@@ -10,9 +10,11 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::codegen::helpers;
 use crate::upgrade::{
     download_url, extract_archive_subdir, extract_file, fetch_latest_release, release_triple,
-    select_asset, select_full_asset, select_vsix_asset, verify_digest, GitHubRelease,
+    replace_library, select_asset, select_full_asset, select_vsix_asset, verify_digest,
+    GitHubRelease,
 };
 
 /// Pinned LLVM release expected by this compiler build.
@@ -39,7 +41,7 @@ impl SetupComponent {
         match raw.trim().to_ascii_lowercase().as_str() {
             "base" | "default" => Ok(Self::Base),
             "toolchain" | "llvm" | "clang" => Ok(Self::Toolchain),
-            "ui" | "ui-host" | "gui" => Ok(Self::Ui),
+            "ui" | "ui-host" | "gui" | "libraries" => Ok(Self::Ui),
             "vscode" | "vsix" | "extension" => Ok(Self::Vscode),
             "wasm" | "wasi" => Ok(Self::Wasm),
             "ml" | "onnx" | "onnxruntime" => Ok(Self::Ml),
@@ -191,7 +193,7 @@ pub fn run_setup_with_options(opts: &SetupOptions) -> Result<(), String> {
                 install_toolchain(&root, opts.force, &mut release_cache, &mut archive_cache)?;
             }
             SetupComponent::Ui => {
-                install_ui_host(&root, opts.force, &mut release_cache, &mut archive_cache)?;
+                install_libraries(&root, opts.force, &mut release_cache, &mut archive_cache)?;
             }
             SetupComponent::Vscode => {
                 install_vscode_extension(&root, opts.force, explicit_vscode, &mut release_cache)?;
@@ -327,52 +329,45 @@ fn install_toolchain(
     Ok(())
 }
 
-fn ui_host_filename() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "iris_ui_host.dll"
-    } else if cfg!(target_os = "macos") {
-        "libiris_ui_host.dylib"
-    } else {
-        "libiris_ui_host.so"
-    }
-}
-
-fn install_ui_host(
+/// The libraries that programs load: windows, TLS sockets and `std.evolve`.
+fn install_libraries(
     root: &Path,
     force: bool,
     release_cache: &mut Option<GitHubRelease>,
     archive_cache: &mut Option<(String, Vec<u8>)>,
 ) -> Result<(), String> {
-    if !force {
-        if let Some(existing) = crate::codegen::app_bundle::find_installed_ui_host() {
-            println!("[ok] ui host already available ({})", existing.display());
-            return Ok(());
+    for library in &helpers::ALL {
+        if let (false, Some(existing)) = (force, library.installed()) {
+            println!(
+                "[ok] {} already available ({})",
+                library.name,
+                existing.display()
+            );
+            continue;
         }
-    }
 
-    let lib_name = ui_host_filename();
-    let (asset_name, archive) = ensure_release_archive(false, release_cache, archive_cache)?;
-    let bytes = extract_file(archive, asset_name, lib_name).map_err(|e| {
-        format!("{e} in `{asset_name}`; build locally with `cargo build --release -p iris_ui_host`")
-    })?;
+        let file = library.file();
+        let (asset_name, archive) = ensure_release_archive(false, release_cache, archive_cache)?;
+        let bytes = extract_file(archive, asset_name, &file).map_err(|e| {
+            format!(
+                "{e} in `{asset_name}`; build locally with `cargo build --release -p {}`",
+                library.name
+            )
+        })?;
 
-    let bin_dir = root.join("bin");
-    fs::create_dir_all(&bin_dir)
-        .map_err(|e| format!("cannot create {}: {e}", bin_dir.display()))?;
-    let dest = bin_dir.join(lib_name);
-    fs::write(&dest, &bytes).map_err(|e| format!("failed to write {}: {e}", dest.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&bin_dir)
+            .map_err(|e| format!("cannot create {}: {e}", bin_dir.display()))?;
+        replace_library(&bin_dir, &file, &bytes)?;
+        let dest = bin_dir.join(&file);
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("xattr")
+                .args(["-cr", &dest.to_string_lossy()])
+                .output();
+        }
+        println!("[ok] installed {file} -> {}", dest.display());
     }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("xattr")
-            .args(["-cr", &dest.to_string_lossy()])
-            .output();
-    }
-    println!("[ok] installed {lib_name} -> {}", dest.display());
     Ok(())
 }
 
@@ -663,6 +658,13 @@ fn print_component_status(root: &Path) {
         None => "not found (run `iris setup ui`)".to_owned(),
     };
     println!("  ui        : {ui_status}");
+    for (name, library) in [("tls", helpers::TLS), ("evolve", helpers::EVOLVE)] {
+        let status = match library.installed() {
+            Some(p) => format!("installed ({})", p.display()),
+            None => "not found (run `iris setup ui`)".to_owned(),
+        };
+        println!("  {name:<10}: {status}");
+    }
 
     let editors = find_editor_clis();
     let vs_status = if editors.is_empty() {

@@ -1,0 +1,356 @@
+Elements of lists, arrays and tuples that need `drop`, changed where they are and in loops.
+
+=== a field of a loop variable lent
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+def inc(n: &mut i64) {
+    *n = *n + 1
+}
+
+def main() -> i64 {
+    val gs = [G { id: 1 }, G { id: 2 }]
+    for t in gs {
+        inc(&mut t.id)
+        println(t.id)
+    }
+    println("end")
+    0
+}
+--- refused
+E0507 at 14:9: cannot change this `G` here: the container it is in still owns it
+
+=== a field of a loop variable assigned
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+def main() -> i64 {
+    val gs = [G { id: 1 }, G { id: 2 }]
+    for t in gs {
+        t.id = 5
+    }
+    0
+}
+--- refused
+E0507 at 10:16: cannot change this `G` here: the container it is in still owns it
+
+=== a plain field of a record that holds one that needs `drop`
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+record H { g: G, n: i64 }
+
+def main() -> i64 {
+    val hs = [H { g: G { id: 1 }, n: 1 }]
+    for t in hs {
+        t.n = 5
+        println(t.n)
+    }
+    println("end")
+    0
+}
+--- refused
+E0507 at 12:9: cannot change this `H` here: the container it is in still owns it
+
+=== the same field lent
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+record H { g: G, n: i64 }
+
+def inc(n: &mut i64) {
+    *n = *n + 1
+}
+
+def main() -> i64 {
+    val hs = [H { g: G { id: 1 }, n: 1 }]
+    for t in hs {
+        inc(&mut t.n)
+        println(t.n)
+    }
+    println("end")
+    0
+}
+--- refused
+E0507 at 16:18: cannot change this `H` here: the container it is in still owns it
+
+=== the part that needs `drop` replaced in a loop
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+record H { g: G, n: i64 }
+
+def main() -> i64 {
+    val hs = [H { g: G { id: 1 }, n: 1 }]
+    for t in hs {
+        t.g = G { id: 7 }
+        println(t.g.id)
+    }
+    println("end")
+    0
+}
+--- refused
+E0507 at 12:15: cannot change this `H` here: the container it is in still owns it
+
+=== a field of that part assigned
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+record H { g: G, n: i64 }
+
+def main() -> i64 {
+    val hs = [H { g: G { id: 1 }, n: 1 }]
+    for t in hs {
+        t.g.id = 9
+        println(t.g.id)
+    }
+    println("end")
+    0
+}
+--- refused
+E0507 at 12:18: cannot change this `G` here: the container it is in still owns it
+
+=== that part lent
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+record H { g: G, n: i64 }
+
+def set(g: &mut G) {
+    g.id = 70
+}
+
+def main() -> i64 {
+    val hs = [H { g: G { id: 1 }, n: 1 }]
+    for t in hs {
+        set(&mut t.g)
+        println(t.g.id)
+    }
+    println("end")
+    0
+}
+--- refused
+E0507 at 16:9: cannot change this `H` here: the container it is in still owns it
+
+=== changed on one way only
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+def main() -> i64 {
+    val gs = [G { id: 1 }, G { id: 2 }]
+    for t in gs {
+        if t.id == 1 {
+            t.id = 5
+        }
+        println(t.id)
+    }
+    println("end")
+    0
+}
+--- refused
+E0507 at 11:13: cannot move `G` out of a list, which still owns it
+
+=== the payload of an element
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+def main() -> i64 {
+    val gs = [some(G { id: 1 })]
+    for t in gs {
+        if let some(g) = t {
+            g.id = 4
+            println(g.id)
+        }
+    }
+    println("end")
+    0
+}
+--- refused
+E0507 at 10:26: cannot move `G` out of a list, which still owns it
+
+=== elements by their index
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+def inc(n: &mut i64) {
+    *n = *n + 1
+}
+
+def main() -> i64 {
+    var gs = [G { id: 1 }, G { id: 2 }]
+    for i in 0..2 {
+        gs[i].id = 5
+        inc(&mut gs[i].id)
+    }
+    for g in &gs { println(g.id) }
+    0
+}
+--- prints
+6
+6
+drop 6
+drop 6
+
+=== fields of fields, and parts of tuples
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+record H { g: G, n: i64 }
+
+def inc(n: &mut i64) {
+    *n = *n + 1
+}
+
+def main() -> i64 {
+    var hs = [H { g: G { id: 1 }, n: 1 }, H { g: G { id: 2 }, n: 2 }]
+    hs[1].g.id = 8
+    inc(&mut hs[0].g.id)
+    hs[0].n = 4
+    var ls: list<H> = list()
+    push(ls, H { g: G { id: 5 }, n: 1 })
+    ls[0].g = G { id: 6 }
+    ls[0].g.id += 1
+    var t = (G { id: 20 }, 1)
+    t.0.id = 21
+    var ts = [(G { id: 30 }, 1)]
+    ts[0].0.id = 31
+    println("end")
+    0
+}
+--- prints
+drop 5
+end
+drop 31
+drop 21
+drop 7
+drop 2
+drop 8
+
+=== three levels down, and replaced
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+record H { g: G, n: i64 }
+record K { h: H, g: G }
+
+def inc(n: &mut i64) {
+    *n = *n + 1
+}
+
+def main() -> i64 {
+    var ks: list<K> = [K { h: H { g: G { id: 1 }, n: 1 }, g: G { id: 2 } }]
+    for i in 0..2 {
+        ks[0].h.g.id += 10
+        ks[0].h.g.id = ks[0].h.g.id + i
+        inc(&mut ks[0].h.g.id)
+        ks[0].h.n = 7
+        println(f"{ks[0].h.g.id} {ks[0].g.id}")
+    }
+    ks[0].h.g = G { id: 100 }
+    println("replaced")
+    ks[0].h = H { g: G { id: 200 }, n: 1 }
+    println("again")
+    0
+}
+--- prints
+12 2
+24 2
+drop 24
+replaced
+drop 100
+again
+drop 200
+drop 2
+
+=== an index with an effect runs once
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+record H { g: G, n: i64 }
+record Box2 { hs: list<H>, t: (H, i64) }
+
+impl Box2 {
+    def touch(self: &mut Box2, i: i64) {
+        self.hs[i].g.id += 1
+        self.hs[i].g = G { id: 50 + i }
+        self.t.0.g.id = 77
+    }
+}
+
+def nx(i: &mut i64) -> i64 {
+    *i = *i + 1;
+    *i
+}
+
+def main() -> i64 {
+    var b = Box2 {
+        hs: [H { g: G { id: 1 }, n: 1 }, H { g: G { id: 2 }, n: 1 }],
+        t: (H { g: G { id: 3 }, n: 1 }, 1),
+    }
+    b.touch(0)
+    b.touch(1)
+    var i = -1
+    b.hs[nx(&mut i)].g.id = 90
+    b.hs[nx(&mut i)].g.id = 91 + i
+    println("end")
+    0
+}
+--- prints
+drop 2
+drop 3
+end
+drop 90
+drop 92
+drop 77

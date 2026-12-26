@@ -30,6 +30,27 @@ fn test_data_layout_macos_arm64_differs() {
 
 // ── 3. LLVM IR for linux-x64 contains x86_64 triple ─────────────────────────
 #[test]
+fn checked_helpers_use_the_target_calling_convention() {
+    let module = compile_to_module("def f(x: i64) -> i64 { x + 1 }", "m").unwrap();
+    for target in [
+        "linux-arm64",
+        "macos-arm64",
+        "windows-arm64",
+        "riscv64-linux",
+    ] {
+        let ir = emit_llvm_ir_with_target(&module, Some(target)).unwrap();
+        assert!(
+            ir.contains("define internal void @__iris_set_loc"),
+            "{target}"
+        );
+        assert!(ir.contains("call void @__iris_set_loc"), "{target}");
+        assert!(!ir.contains("coldcc"), "{target}");
+    }
+    let ir = emit_llvm_ir_with_target(&module, Some("linux-x64")).unwrap();
+    assert!(ir.contains("define internal coldcc void @__iris_set_loc"));
+}
+
+#[test]
 fn test_llvm_ir_linux_x64_triple() {
     let module = compile_to_module("def f() -> i64 { 42 }", "m").unwrap();
     let ir = emit_llvm_ir_with_target(&module, Some("linux-x64")).unwrap();

@@ -1,0 +1,229 @@
+bring std.ros2
+
+def matched_locally(ctx: &ROS2Context, p: &ROS2Publisher, sub: &ROS2Sub) -> bool {
+    var tries = 0
+    while tries < 300 {
+        if publisher_matches(p) > 0 && subscription_matches(sub) > 0 {
+            return true
+        }
+        spin_some(ctx, 10)
+        sleep_ms(10)
+        tries = tries + 1
+    }
+    return false
+}
+
+def check_local_topics(ctx: ROS2Context, node: ROS2Node) -> i64 {
+    val p0 = publisher_create(node, "/iris_contract/i64", "std_msgs/msg/Int64")
+    val s0 = subscription_create(node, "/iris_contract/i64", "std_msgs/msg/Int64")
+    assert(matched_locally(ctx, p0, s0))
+    assert(publish_int64(p0, 42))
+    assert(wait_for_message(s0, 4000))
+    assert(unwrap(take_i64(s0)) == 42)
+    assert(count_publishers(node, "/iris_contract/i64") >= 1)
+    assert(count_subscribers(node, "/iris_contract/i64") >= 1)
+    assert(contains(graph_topics(node), "/iris_contract/i64"))
+    val exec = executor_add(executor_new(), s0.clone())
+    val idle = executor_spin_once(exec, 1)
+    assert(idle.1 == -1)
+    assert(subscription_destroy(s0))
+    assert(publisher_destroy(p0))
+
+    val p1 = publisher_create(node, "/iris_contract/f64", "std_msgs/msg/Float64")
+    val s1 = subscription_create(node, "/iris_contract/f64", "std_msgs/msg/Float64")
+    assert(matched_locally(ctx, p1, s1))
+    assert(publish_float64_obj(p1, 2.5))
+    assert(wait_for_message(s1, 4000))
+    assert(unwrap(take_f64(s1)) == 2.5)
+    assert(legacy_publish(p1.handle, 3.25))
+    assert(wait_for_message(s1, 4000) && unwrap(take_f64(s1)) == 3.25)
+    assert(publish_float64(p1.handle, 4.5))
+    assert(wait_for_message(s1, 4000) && unwrap(take_f64(s1)) == 4.5)
+    assert(subscription_destroy(s1))
+    assert(publisher_destroy(p1))
+
+    val p2 = publisher_create(node, "/iris_contract/str", "std_msgs/msg/String")
+    val s2 = subscription_create(node, "/iris_contract/str", "std_msgs/msg/String")
+    assert(matched_locally(ctx, p2, s2))
+    assert(publish_json(p2, "{\"data\":\"test\"}"))
+    assert(wait_for_message(s2, 4000))
+    assert(unwrap(take_str(s2, 64)) == "test")
+    assert(subscription_destroy(s2))
+    assert(publisher_destroy(p2))
+
+    val p3 = publisher_create(node, "/iris_contract/vector3", "geometry_msgs/msg/Vector3")
+    val s3 = subscription_create(node, "/iris_contract/vector3", "geometry_msgs/msg/Vector3")
+    assert(matched_locally(ctx, p3, s3))
+    assert(publish_vector3(p3, make_vector3(1.0, 2.0, 3.0)))
+    assert(wait_for_message(s3, 4000))
+    val vec = unwrap(take_vector3(s3))
+    assert(vec.x == 1.0 && vec.y == 2.0 && vec.z == 3.0)
+    assert(subscription_destroy(s3))
+    assert(publisher_destroy(p3))
+
+    val p4 = publisher_create(node, "/iris_contract/pose", "geometry_msgs/msg/Pose")
+    val s4 = subscription_create(node, "/iris_contract/pose", "geometry_msgs/msg/Pose")
+    assert(matched_locally(ctx, p4, s4))
+    assert(publish_pose(p4, make_pose(1.0, -3.0, 2.0, 0.0, 0.0, 0.0, 1.0)))
+    assert(wait_for_message(s4, 4000))
+    val pose = take_pose(s4)
+    assert(is_some(pose), ros2_error())
+    val received = unwrap(pose)
+    assert(received.orientation.w == 1.0)
+    assert(received.position.x == 1.0 && received.position.y == -3.0 && received.position.z == 2.0)
+    assert(subscription_destroy(s4))
+    assert(publisher_destroy(p4))
+    return 0
+}
+
+def check_actions(ctx: ROS2Context, node: ROS2Node) -> i64 {
+    val endpoint = "/iris_contract/fibonacci"
+    val action = "example_interfaces/action/Fibonacci"
+    val server = action_server_create_with(node, endpoint, action, true, true, 2)
+    val client = action_client_create(node, endpoint, action)
+    assert(action_wait_server(client, 5000) && action_server_ready(client))
+    for i in 0..2 {
+        var request = action_goal_msg(client)
+        request = msg_set_i64(request, "order", 3)
+        val token = action_send_goal(client, request)
+        var done = false
+        var spins = 0
+        while !done && spins < 200 {
+            val event = spin_once(ctx, 25)
+            if is_goal(event, server) {
+                val goal = goal_of(event)
+                assert(len(goal_uuid(goal)) > 0)
+                assert(goal_execute(goal))
+                assert(goal_status(goal) == GOAL_EXECUTING)
+                if i == 0 {
+                    assert(goal_finish(goal, GOAL_SUCCEEDED))
+                } else {
+                    assert(goal_abort(goal))
+                }
+            }
+            if event.kind == EVENT_RESULT && event.source == client.handle && event.id == token {
+                val expected = if i == 0 { GOAL_SUCCEEDED } else { GOAL_ABORTED }
+                assert(event.aux == expected)
+                done = true
+            }
+            spins = spins + 1
+        }
+        assert(done && action_accepted(client, token) == 1)
+    }
+    assert(action_client_destroy(client))
+    assert(action_server_destroy(server))
+    return 0
+}
+
+def bridge_contract() -> i64 {
+    assert(ros2_available())
+    assert(ros2_open() == ros2_lib())
+    assert(ros2_version() > 0)
+    assert(len(get_rcl_lib()) > 0)
+    // Before initialization these compatibility calls must reject creation.
+    assert(legacy_create_publisher() == -1)
+    assert(create_publisher(0, "/iris_contract/uninitialized", "std_msgs/msg/Float64") == -1)
+    assert(init() == 0)
+    val legacy = legacy_create_node()
+    assert(legacy > 0 && create_node("iris_contract", "") == legacy)
+    assert(shutdown())
+    val ctx = context_create()
+    assert(context_ok(ctx), ros2_error())
+    val node = node_create(ctx, "iris_contract", "")
+    assert(node.handle != 0 && node_context(node).handle == ctx.handle)
+    assert(contains(node_name(node), "iris_contract"))
+    assert(node_log(node, 10, "local check"))
+    assert(log_debug(node, "debug"))
+    assert(log_warn(node, "warning fixture"))
+    assert(log_error(node, "error fixture"))
+    val flag = msg_new("std_msgs/msg/Bool")
+    assert(msg_has(flag, "data"))
+    var changed = msg_set_bool(flag, "data", true)
+    val duplicate = msg_clone(changed)
+    changed = msg_set_bool(changed, "data", false)
+    assert(!msg_bool(changed, "data"))
+    assert(msg_bool(duplicate, "data"))
+    assert(contains(msg_json(duplicate), "true"))
+    val array = msg_resize(msg_new("std_msgs/msg/Int64MultiArray"), "data", 3)
+    assert(msg_len(array, "data") == 3)
+    assert(msg_free(array))
+    assert(msg_free(duplicate))
+    assert(msg_free(changed))
+    assert(param_declare_f64(node, "gain", 1.5) == 1.5)
+    assert(param_f64(node, "gain") == 1.5)
+    assert(param_declare_i64(node, "size", 5) == 5)
+    assert(param_set_json(node, "size", "9"))
+    assert(param_i64(node, "size") == 9)
+    assert(param_json(node, "size") == "9")
+    assert(param_declare_bool(node, "enabled", true))
+    assert(param_set_bool(node, "enabled", false) && !param_bool(node, "enabled"))
+    assert(param_declare_str(node, "label", "one") == "one")
+    assert(param_set_str(node, "label", "two") && param_str(node, "label") == "two")
+    assert(contains(param_list(node), "label"))
+    val timer = timer_create_ns(node, 1000000000, true)
+    assert(timer_cancel(timer))
+    assert(timer_reset(timer))
+    assert(timer_destroy(timer))
+    val buffer = tf_buffer_local()
+    val t = Transform {
+        translation: make_vector3(1.0, 0.0, 0.0),
+        rotation: identity_pose().orientation,
+    }
+    assert(tf_set_static(buffer, "origin", "a", t))
+    assert(tf_set(buffer, "a", "b", 1000000000, t))
+    val found = tf_lookup_at(buffer, "origin", "b", 1000000000)
+    assert(is_some(found) && unwrap(found).transform.translation.x == 2.0)
+    assert(contains(tf_frames(buffer), "origin"))
+    val inverse = tf_lookup_at(buffer, "b", "origin", 1000000000)
+    assert(is_some(inverse) && unwrap(inverse).transform.translation.x == -2.0)
+    assert(!is_some(tf_lookup_at(buffer, "unknown", "origin", 1000000000)))
+    assert(tf_buffer_destroy(buffer))
+    assert(check_local_topics(ctx.clone(), node.clone()) == 0)
+    assert(contains(graph_nodes(node), "iris_contract"))
+    val bc = tf_broadcaster_create(node)
+    assert(tf_send_at(bc, "iris_contract_base", "iris_contract_child", 1000000000, t))
+    assert(tf_broadcaster_destroy(bc))
+    val service = service_create(node, "/iris_contract/add", "example_interfaces/srv/AddTwoInts")
+    val client = client_create(node, "/iris_contract/add", "example_interfaces/srv/AddTwoInts")
+    assert(client_wait_service(client, 5000) && client_ready(client))
+    assert(contains(graph_services(node), "/iris_contract/add"))
+    val ev = spin_node_once(node, 1)
+    assert(!is_response(ev, client))
+    assert(!is_parameter_change(ev, ROS2Node { handle: -1, ctx: ctx.handle }))
+    var outgoing = client_request(client)
+    outgoing = msg_set_i64(outgoing, "a", -10)
+    outgoing = msg_set_i64(outgoing, "b", 52)
+    val token = client_send(client, outgoing)
+    assert(msg_free(outgoing))
+    var got_response = false
+    var attempts = 0
+    while !got_response && attempts < 200 {
+        val event = spin_node_once(node, 25)
+        if is_request(event, service) {
+            val a = msg_i64(request_of(event.clone()), "a")
+            val b = msg_i64(request_of(event.clone()), "b")
+            assert(a == -10 && b == 52)
+            msg_set_i64(response_of(event), "sum", a + b)
+            assert(service_reply(service, event))
+        }
+        if is_response(event, client) {
+            assert(event.id == token && msg_i64(event.message, "sum") == 42)
+            got_response = true
+        }
+        attempts = attempts + 1
+    }
+    assert(got_response)
+    assert(client_destroy(client) && service_destroy(service))
+    val managed = lifecycle_node_create(ctx, "iris_contract_managed", "")
+    assert(lifecycle_trigger(managed, TRANSITION_CONFIGURE) == LIFECYCLE_INACTIVE)
+    assert(lifecycle_state_label(managed) == "inactive")
+    assert(node_destroy(managed))
+    assert(check_actions(ctx.clone(), node.clone()) == 0)
+    assert(node_destroy(node))
+    assert(context_destroy(ctx))
+    return 0
+}
+
+def main() -> i64 {
+    return bridge_contract()
+}

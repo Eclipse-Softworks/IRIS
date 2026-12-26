@@ -1,0 +1,43 @@
+// Layout-style nested lists used to lose children when another thread
+// triggered the cycle collector in the middle of a traversal.
+record LayoutRow {
+    indices: list<i64>,
+}
+
+def walk_rows(start: i64) -> i64 effect alloc {
+    val rows: list<LayoutRow> = list()
+    for j in 0..48 {
+        val id = start + j
+        list_push(rows, LayoutRow { indices: list(id, id + 1, id + 2) })
+    }
+    var sum = 0
+    for j in 0..48 {
+        val row = list_get(rows, j)
+        assert(list_get(row.indices, 0) == start + j)
+        sum = sum + list_get(row.indices, 2) - list_get(row.indices, 1)
+    }
+    return sum
+}
+
+def main() -> i64 {
+    val done: chan<i64> = channel(1)
+    val group = task_group()
+    spawn(group) {
+        var total = 0
+        for i in 0..400 {
+            total = total + walk_rows(i)
+        }
+        send(done, total)
+    }
+    for i in 0..400 {
+        assert(walk_rows(10000 + i) == 48)
+        if i % 10 == 0 {
+            gc_collect()
+        }
+    }
+    task_group_join(group)
+    assert(recv(done) == 19200)
+    gc_collect()
+    assert(walk_rows(0) == 48)
+    return 0
+}

@@ -1,0 +1,34 @@
+// Formats in f-strings: `{x:.2f}`, `{n:>6}`, `{n:06}`, `{s:<8}`, `{s:^7}`
+// (known-issues #216). They were read and ignored, so `{x:.2f}` printed every
+// digit; so was anything else after the expression, as in `{a b}`.
+
+record P { x: f64, tag: str }
+
+def main() -> i64 {
+    val x = 1.23456
+    val n = 42
+    val s = "ab"
+    assert(f"{x:.2f}" == "1.23", f"{x:.2f}")
+    assert(f"[{x:8.2f}]" == "[    1.23]")
+    assert(f"[{x:<8.2f}]" == "[1.23    ]")
+    assert(f"{x * 100.0:.1f}%" == "123.5%")
+    assert(f"{0.0 - x:.0f}" == "-1" && f"{x:.0f}" == "1")
+    assert(f"{2.5:.0f} {0.125:.2f} {1.005:.2f}" == "2 0.12 1.00")
+    assert(f"[{n:>5}] [{n:<5}] [{n:^6}]" == "[   42] [42   ] [  42  ]")
+    assert(f"{n:05} {0 - n:06} {x:08.3f}" == "00042 -00042 0001.235")
+    assert(f"[{s:>4}] [{s:<4}] [{s:^4}]" == "[  ab] [ab  ] [ ab ]")
+    assert(f"[{s:>1}]" == "[ab]")
+    assert(f"[{n:5}] [{s:5}] [{x:9}] [{n:4d}]" == "[   42] [ab   ] [  1.23456] [  42]")
+    // Widths count characters, not bytes, on both backends.
+    val e = "hé"
+    assert(f"[{e:>4}]" == "[  " + e + "]")
+    assert(str_pad_left(e, 4, ".") == ".." + e && str_pad_right(e, 3, "-") == e + "-")
+    val p = P { x: 2.0, tag: "k:v" }
+    assert(f"{p.x:.1f} {p.tag:>5}" == "2.0   k:v")
+    assert(f"{max(p.x, 3.5):.2f}" == "3.50")
+    assert(f"{1.0e20:.1f}" == "100000000000000000000.0")
+    // A type after the colon still converts.
+    assert(f"{n:f64}" == "42")
+    println("formats ok")
+    0
+}

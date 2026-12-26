@@ -35,6 +35,7 @@ use crate::codegen::llvm_ir::{emit_llvm_ir, llvm_type_complete};
 use crate::error::CodegenError;
 use crate::ir::function::IrFunction;
 use crate::ir::instr::{BinOp, IrInstr, ScalarUnaryOp};
+use crate::ir::ints;
 use crate::ir::module::IrModule;
 use crate::ir::types::{DType, IrType};
 use crate::ir::value::ValueId;
@@ -450,9 +451,6 @@ fn plan(func: &IrFunction, isa: &VectorIsa) -> Option<Plan> {
         consts: HashMap::new(),
     };
     let ty_of = |v: ValueId| func.value_type(v).and_then(scalar_dtype);
-    // The caller owns captured tensor storage throughout the synchronous
-    // parallel loop. Only balanced, local reference pairs can be elided.
-    let mut retained = HashSet::new();
     for instr in &block.instrs {
         match instr {
             IrInstr::ConstInt { result, ty, .. } | IrInstr::ConstFloat { result, ty, .. } => {
@@ -525,17 +523,11 @@ fn plan(func: &IrFunction, isa: &VectorIsa) -> Option<Plan> {
                 }
                 scan.defined.insert(*result);
             }
-            IrInstr::Retain { ptr }
-                if scan.param_slot.contains_key(ptr)
-                    && matches!(func.value_type(*ptr), Some(IrType::Tensor { .. }))
-                    && retained.insert(*ptr) => {}
-            IrInstr::Release { ptr, .. } if retained.remove(ptr) => {}
+            IrInstr::Retain { ptr } | IrInstr::Release { ptr, .. }
+                if scan.param_slot.contains_key(ptr) => {}
             IrInstr::Return { .. } => {}
             _ => return None,
         }
-    }
-    if !retained.is_empty() {
-        return None;
     }
     let widest = scan.widest.max(32);
     let vf = (isa.bits / widest).clamp(2, 16);
@@ -568,7 +560,9 @@ fn binop_supported(op: BinOp, d: DType) -> bool {
                 | BinOp::WrapMul
         );
     }
-    true
+    // One lane may stop the program and its neighbours not, and there is no
+    // vector form to gain by.
+    op != BinOp::Pow
 }
 
 fn unary_supported(op: ScalarUnaryOp, d: DType) -> bool {
@@ -780,15 +774,8 @@ impl<'a> Emit<'a> {
         b: &str,
     ) -> Result<(String, DType), CodegenError> {
         let vt = self.vty(d);
-        let s = Self::scalar(d);
         let unsigned = is_unsigned(d);
-        let checked = s == "i64" || s == "i32";
         let bits = lane_bits(d).unwrap_or(64);
-        let min = if s == "i64" {
-            "-9223372036854775808"
-        } else {
-            "-2147483648"
-        };
         let r = |e: &mut Self, inst: String| {
             let r = e.t();
             e.line(format!("{r} = {inst}"));
@@ -857,7 +844,7 @@ impl<'a> Emit<'a> {
                     BinOp::Pow => self.intrinsic("pow", d, &[a, b]),
                     BinOp::Min => self.intrinsic("minnum", d, &[a, b]),
                     BinOp::Max => self.intrinsic("maxnum", d, &[a, b]),
-                    other => return Err(unsupported(self.func, format!("`{other:?}` on `{s}`"))),
+                    other => return Err(unsupported(self.func, format!("`{other:?}` on `{d}`"))),
                 };
                 (v, d)
             }
@@ -867,11 +854,16 @@ impl<'a> Emit<'a> {
             BinOp::WrapAdd => (r(self, format!("add {vt} {a}, {b}")), d),
             BinOp::WrapSub => (r(self, format!("sub {vt} {a}, {b}")), d),
             BinOp::WrapMul => (r(self, format!("mul {vt} {a}, {b}")), d),
-            BinOp::Add | BinOp::Sub | BinOp::Mul if checked => {
-                let name = match op {
-                    BinOp::Add => "sadd",
-                    BinOp::Sub => "ssub",
-                    _ => "smul",
+            // Lanes that would stop the program leave the vector loop: the
+            // scalar one reaches the same iteration and reports it.
+            BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                let name = match (op, unsigned) {
+                    (BinOp::Add, false) => "sadd",
+                    (BinOp::Sub, false) => "ssub",
+                    (_, false) => "smul",
+                    (BinOp::Add, true) => "uadd",
+                    (BinOp::Sub, true) => "usub",
+                    (_, true) => "umul",
                 };
                 let full = format!("llvm.{name}.with.overflow.{}", self.vsfx(d));
                 let pair = format!("{{ {vt}, <{} x i1> }}", self.vf);
@@ -882,13 +874,19 @@ impl<'a> Emit<'a> {
                 self.bail_if(&fail);
                 (r(self, format!("extractvalue {pair} {res}, 0")), d)
             }
-            BinOp::Add => (r(self, format!("add {vt} {a}, {b}")), d),
-            BinOp::Sub => (r(self, format!("sub {vt} {a}, {b}")), d),
-            BinOp::Mul => (r(self, format!("mul {vt} {a}, {b}")), d),
-            BinOp::Div | BinOp::FloorDiv | BinOp::Mod if checked => {
+            BinOp::Div | BinOp::FloorDiv | BinOp::Mod if unsigned => {
                 let zero = self.splat_const(d, "0");
                 let z = r(self, format!("icmp eq {vt} {b}, {zero}"));
-                let minv = self.splat_const(d, min);
+                let fail = self.any(&z);
+                self.bail_if(&fail);
+                let inst = if op == BinOp::Mod { "urem" } else { "udiv" };
+                (r(self, format!("{inst} {vt} {a}, {b}")), d)
+            }
+            BinOp::Div | BinOp::FloorDiv | BinOp::Mod => {
+                let zero = self.splat_const(d, "0");
+                let z = r(self, format!("icmp eq {vt} {b}, {zero}"));
+                let least = ints::range(d).map_or(0, |(least, _)| least);
+                let minv = self.splat_const(d, &least.to_string());
                 let neg1 = self.splat_const(d, "-1");
                 let m = r(self, format!("icmp eq {vt} {a}, {minv}"));
                 let n = r(self, format!("icmp eq {vt} {b}, {neg1}"));
@@ -923,14 +921,6 @@ impl<'a> Emit<'a> {
                     }
                 }
             }
-            BinOp::Div | BinOp::FloorDiv => {
-                let inst = if unsigned { "udiv" } else { "sdiv" };
-                (r(self, format!("{inst} {vt} {a}, {b}")), d)
-            }
-            BinOp::Mod => {
-                let inst = if unsigned { "urem" } else { "srem" };
-                (r(self, format!("{inst} {vt} {a}, {b}")), d)
-            }
             BinOp::Min | BinOp::Max => {
                 let name = match (op, unsigned) {
                     (BinOp::Min, false) => "smin",
@@ -950,16 +940,7 @@ impl<'a> Emit<'a> {
                 };
                 (r(self, format!("{inst} {vt} {a}, {amt}")), d)
             }
-            BinOp::Pow if s == "i64" => (self.per_lane("iris_pow_i64", d, &[a, b]), d),
-            BinOp::Pow => {
-                // `iris_pow_i64` at 64 bits, narrowed back, as the scalar code does.
-                let ext = if unsigned { "zext" } else { "sext" };
-                let w = format!("<{} x i64>", self.vf);
-                let a64 = r(self, format!("{ext} {vt} {a} to {w}"));
-                let b64 = r(self, format!("{ext} {vt} {b} to {w}"));
-                let p = self.per_lane("iris_pow_i64", DType::I64, &[&a64, &b64]);
-                (r(self, format!("trunc {w} {p} to {vt}")), d)
-            }
+            BinOp::Pow => return Err(unsupported(self.func, format!("`pow` on `{d}`"))),
         })
     }
 
@@ -973,7 +954,17 @@ impl<'a> Emit<'a> {
         };
         match op {
             ScalarUnaryOp::Neg if float => r(self, format!("fneg {vt} {x}")),
-            ScalarUnaryOp::Neg => r(self, format!("sub {vt} zeroinitializer, {x}")),
+            ScalarUnaryOp::Neg => {
+                // The one value without a negative: MIN, or any but 0 of an
+                // unsigned type.
+                let least = ints::range(d).map_or(0, |(least, _)| least);
+                let edge = self.splat_const(d, &least.to_string());
+                let test = if is_unsigned(d) { "ne" } else { "eq" };
+                let bad = r(self, format!("icmp {test} {vt} {x}, {edge}"));
+                let fail = self.any(&bad);
+                self.bail_if(&fail);
+                r(self, format!("sub {vt} zeroinitializer, {x}"))
+            }
             ScalarUnaryOp::Not => {
                 let t = self.splat_const(DType::Bool, "true");
                 r(self, format!("xor {vt} {x}, {t}"))
@@ -983,7 +974,13 @@ impl<'a> Emit<'a> {
                 r(self, format!("xor {vt} {x}, {m}"))
             }
             ScalarUnaryOp::Abs if float => self.intrinsic("fabs", d, &[x]),
+            ScalarUnaryOp::Abs if is_unsigned(d) => x.to_owned(),
             ScalarUnaryOp::Abs => {
+                let least = ints::range(d).map_or(0, |(least, _)| least);
+                let edge = self.splat_const(d, &least.to_string());
+                let bad = r(self, format!("icmp eq {vt} {x}, {edge}"));
+                let fail = self.any(&bad);
+                self.bail_if(&fail);
                 let full = format!("llvm.abs.{}", self.vsfx(d));
                 self.declare(format!("declare {vt} @{full}({vt}, i1)"));
                 r(self, format!("call {vt} @{full}({vt} {x}, i1 false)"))
@@ -1010,6 +1007,8 @@ impl<'a> Emit<'a> {
                 let z = self.splat_const(d, zero);
                 let (gt, lt) = if float {
                     ("fcmp ogt", "fcmp olt")
+                } else if is_unsigned(d) {
+                    ("icmp ugt", "icmp ult")
                 } else {
                     ("icmp sgt", "icmp slt")
                 };
@@ -1070,6 +1069,8 @@ impl<'a> Emit<'a> {
                 let (fb, tb) = (int_bits(from), int_bits(to));
                 if fb == tb {
                     x.to_owned()
+                } else if to == DType::Bool {
+                    r(self, format!("icmp ne {fv} {x}, zeroinitializer"))
                 } else if fb > tb {
                     r(self, format!("trunc {fv} {x} to {tv}"))
                 } else if is_unsigned(from) || from == DType::Bool {

@@ -9,6 +9,32 @@ fn check(module: &str, body: &str) {
 }
 
 #[test]
+fn ascii_predicates_respect_boundaries_and_exclude_non_ascii_bytes() {
+    check(
+        "string",
+        r#"
+        !is_ascii_uppercase(64) && is_ascii_uppercase(65) &&
+        is_ascii_uppercase(90) && !is_ascii_uppercase(91) &&
+        !is_ascii_lowercase(96) && is_ascii_lowercase(97) &&
+        is_ascii_lowercase(122) && !is_ascii_lowercase(123) &&
+        is_ascii_alphabetic(90) && is_ascii_alphabetic(97) &&
+        !is_ascii_alphabetic(48) && !is_ascii_alphabetic(233) &&
+        is_ascii_alphanumeric(48) && is_ascii_alphanumeric(57) &&
+        is_ascii_alphanumeric(65) && !is_ascii_alphanumeric(95) &&
+        !is_ascii_alphanumeric(-1) && !is_ascii_alphanumeric(256)
+    "#,
+    );
+}
+
+#[test]
+fn json_escapes_control_bytes_without_losing_the_text_around_them() {
+    check(
+        "json",
+        "json_escape(\"é\u{1}界\u{1f}\") == \"é\\\\u0001界\\\\u001f\"",
+    );
+}
+
+#[test]
 fn directional_trim_preserves_opposite_end_and_utf8() {
     check(
         "string",

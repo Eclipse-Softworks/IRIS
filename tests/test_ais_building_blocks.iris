@@ -19,13 +19,13 @@ def main() -> i64 {
     assert(probs_argmax(list(0.1, 0.7, 0.7, 0.2)) == 1)
 
     // ── A two-state model: action 0 stays, action 1 swaps ──────────────────
-    val m = pomdp_new(2, 2, 2)
-    pomdp_set_likelihood(m, 0, list(0.9, 0.1), 10.0)
-    pomdp_set_likelihood(m, 1, list(0.2, 0.8), 10.0)
-    pomdp_set_transition(m, 0, 0, list(1.0, 0.0), 10.0)
-    pomdp_set_transition(m, 0, 1, list(0.0, 1.0), 10.0)
-    pomdp_set_transition(m, 1, 0, list(0.0, 1.0), 10.0)
-    pomdp_set_transition(m, 1, 1, list(1.0, 0.0), 10.0)
+    var m = pomdp_new(2, 2, 2)
+    m = pomdp_set_likelihood(m, 0, list(0.9, 0.1), 10.0)
+    m = pomdp_set_likelihood(m, 1, list(0.2, 0.8), 10.0)
+    m = pomdp_set_transition(m, 0, 0, list(1.0, 0.0), 10.0)
+    m = pomdp_set_transition(m, 0, 1, list(0.0, 1.0), 10.0)
+    m = pomdp_set_transition(m, 1, 0, list(0.0, 1.0), 10.0)
+    m = pomdp_set_transition(m, 1, 1, list(1.0, 0.0), 10.0)
     val q = list(0.7, 0.3)
     val swapped = pomdp_predict(m, q, 1)
     assert(near(list_get(swapped, 0), 0.3) && near(list_get(swapped, 1), 0.7))
@@ -36,9 +36,9 @@ def main() -> i64 {
     val post = pomdp_posterior(m, q, 0)
     assert(near(list_get(post, 0), 0.63 / 0.69))
     // An impossible observation leaves the prior.
-    val certain = pomdp_new(2, 2, 1)
-    pomdp_set_likelihood(certain, 0, list(1.0, 0.0), 1.0)
-    pomdp_set_likelihood(certain, 1, list(1.0, 0.0), 1.0)
+    var certain = pomdp_new(2, 2, 1)
+    certain = pomdp_set_likelihood(certain, 0, list(1.0, 0.0), 1.0)
+    certain = pomdp_set_likelihood(certain, 1, list(1.0, 0.0), 1.0)
     val kept = pomdp_posterior(certain, q, 1)
     assert(near(list_get(kept, 0), 0.7))
     // H[P(o | s)] per state.
@@ -52,10 +52,10 @@ def main() -> i64 {
     assert(list_get(list_get(pols, 5), 0) == 1 && list_get(list_get(pols, 5), 1) == 0 && list_get(list_get(pols, 5), 2) == 1)
 
     // ── Learning moves the counts by the posterior ─────────────────────────
-    pomdp_learn_likelihood(m, 0, list(1.0, 0.0), 1.0)
+    m = pomdp_learn_likelihood(m, 0, list(1.0, 0.0), 1.0)
     // State 0's counts were (9, 1); now (10, 1).
     assert(near(list_get(m.pa, 0), 10.0) && near(list_get(m.a, 0), 10.0 / 11.0))
-    pomdp_learn_transition(m, 0, list(1.0, 0.0), list(0.0, 1.0), 1.0)
+    m = pomdp_learn_transition(m, 0, list(1.0, 0.0), list(0.0, 1.0), 1.0)
     // Action 0 from state 0 was (10, 0); now (10, 1).
     assert(near(list_get(m.b, 1), 1.0 / 11.0))
 

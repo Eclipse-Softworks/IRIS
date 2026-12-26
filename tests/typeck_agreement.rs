@@ -2,9 +2,9 @@
 //!
 //! It types the program before lowering, and is held to what lowering and
 //! inference produce: every value of every program in `tests/` and
-//! `examples/` is compared (`IRIS_TYPECK=compare`), and a disagreement is a
-//! bug in one of the two. It must also report nothing on a valid program --
-//! its errors stop the build.
+//! `examples/` is compared (`IRIS_TYPECK=compare`), including intermediate
+//! instructions that share a source position with their parent.
+//! Checker errors stop the build and must be absent on valid programs.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -138,4 +138,30 @@ fn the_source_type_checker_agrees_with_lowering_on_the_corpus() {
             .collect::<Vec<_>>()
             .join("\n")
     );
+}
+
+#[test]
+fn mutable_operands_produce_values() {
+    for file in [
+        "tests/test_borrow_checker.iris",
+        "tests/test_mut_borrow_places.iris",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_iris"))
+            .args(["check", file])
+            .env("IRIS_TYPECK", "compare")
+            .env("IRIS_TYPECK_ORIGIN", "1")
+            .output()
+            .expect("run iris check");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && err.contains("typeck-compare:"),
+            "{err}"
+        );
+        for line in err.lines().filter(|l| l.starts_with("typeck-origin:")) {
+            assert!(
+                !line.contains(": BinOp {") && !line.contains(": StrConcat {"),
+                "{file}: {line}"
+            );
+        }
+    }
 }

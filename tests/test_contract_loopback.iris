@@ -1,0 +1,76 @@
+bring std.net
+bring std.buffer
+
+// Read the exact wire bytes even when TCP splits the frame.
+def check_frame(stream: &TcpStream, first: i64, second: i64, payload: i64) -> bool {
+    var frame = byte_buffer_new()
+    while frame.len < 3 {
+        val chunk = unwrap(tcp_read_bytes(stream, 3000, 3 - frame.len))
+        assert(chunk.len > 0)
+        frame = byte_buffer_concat(frame, chunk)
+    }
+    assert(byte_buffer_get(frame, 0) == first)
+    assert(byte_buffer_get(frame, 1) == second)
+    assert(byte_buffer_get(frame, 2) == payload)
+    return true
+}
+
+def main() -> i64 {
+    // Port 0 asks the OS for fresh ephemeral listeners. Exchange data only
+    // on the explicitly local listener below.
+    val raw_listener = tcp_listen_on(0)
+    assert(raw_listener >= 0 && tcp_close_server(raw_listener))
+    val checked_listener = unwrap(tcp_listen_checked(0))
+    assert(checked_listener.handle >= 0 && tcp_close_server(checked_listener.handle))
+    var port = 47801
+    var listener = tcp_listen_local_checked(port)
+    while is_err(listener) && port < 47899 {
+        port = port + 1
+        listener = tcp_listen_local_checked(port)
+    }
+    val server = unwrap(listener)
+    val client = tcp_connect_to("127.0.0.1", port)
+    assert(client >= 0)
+    val peer = tcp_accept_conn(server.handle)
+    assert(peer >= 0)
+    val stream = TcpStream { handle: peer }
+    val remote = TcpStream { handle: client }
+    assert(tcp_write_conn(client, "a"))
+    val incoming = unwrap(tcp_read_bytes(stream, 3000, 1))
+    assert(byte_buffer_to_ascii_lossy(incoming) == "a")
+    val b = byte_buffer_from_str("b")
+    assert(unwrap(tcp_write_bytes(stream, b)) == 1)
+    assert(tcp_read_conn(client) == "b")
+    assert(unwrap(ws_send_text(remote, "a", false)) == 3)
+    assert(check_frame(stream, 129, 1, 97))
+    assert(unwrap(ws_send_binary(remote, b, false)) == 3)
+    assert(check_frame(stream, 130, 1, 98))
+    assert(unwrap(ws_send_ping(remote, b, false)) == 3)
+    assert(check_frame(stream, 137, 1, 98))
+    assert(unwrap(ws_send_pong(remote, b, false)) == 3)
+    assert(check_frame(stream, 138, 1, 98))
+    val raw = byte_buffer_from_hex("00ff80")
+    assert(unwrap(tcp_write_bytes(remote, raw)) == 3)
+    assert(check_frame(stream, 0, 255, 128))
+    assert(is_err(tcp_read_bytes(stream, 3000, 0)))
+    assert(is_err(tcp_read_bytes(stream, 3000, 16777217)))
+    assert(is_err(tcp_write_bytes(remote, ByteBuffer { data: raw.data, len: 4 })))
+    assert(is_ok(tcp_shutdown_checked(remote)))
+    assert(tcp_close_conn(client))
+    assert(tcp_close_conn(peer))
+    assert(tcp_close_server(server.handle))
+    // Send a datagram to this process over loopback. Only the first two
+    // colons in the encoded address delimit the sender and port.
+    var udp_port = 47901
+    var udp = udp_bind(udp_port)
+    while udp < 0 && udp_port < 47999 {
+        udp_port = udp_port + 1
+        udp = udp_bind(udp_port)
+    }
+    assert(udp >= 0)
+    assert(udp_send_to(udp, "127.0.0.1", udp_port, "iris:42"))
+    val packet = udp_recv_from(udp)
+    assert(udp_close_socket(udp))
+    assert(packet.0 == "127.0.0.1" && packet.1 == udp_port && packet.2 == "iris:42")
+    return 0
+}

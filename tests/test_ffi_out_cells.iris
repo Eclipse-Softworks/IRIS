@@ -104,12 +104,91 @@ def check_reuse_loop() -> i64 effect ffi, alloc {
     0
 }
 
+// An index so large that its byte offset wraps around was read outside the cell
+// by native code until 2026-12-25.
+def check_huge_indexes() -> i64 effect ffi, alloc {
+    val c = out_new(16)
+    out_set_i64(c, 0, 7);
+    out_set_i64(c, 1, 8);
+    for index in list(2, 1152921504606846976, 2305843009213693951, 4611686018427387903, -1) {
+        assert(out_i64(c, index) == 0 && out_f64(c, index) == 0.0);
+        assert(out_i32(c, index * 2) == 0 && out_f32(c, index * 2) == 0.0);
+        out_set_i64(c, index, 99);
+        out_set_f64(c, index, 99.0);
+    }
+    assert(out_i64(c, 0) == 7 && out_i64(c, 1) == 8);
+    out_free(c);
+    // A cell that is no whole number of elements long.
+    val odd = out_new(12)
+    out_set_i64(odd, 1, 5);
+    assert(out_i64(odd, 1) == 0);
+    out_free(odd)
+}
+
+def check_lists() -> i64 effect ffi, alloc {
+    val c = out_from_f64s(&list(1.5, -2.0, 3.25))
+    assert(out_len(c) == 24 && out_f64s(c, 3) == list(1.5, -2.0, 3.25));
+    assert(len(out_f64s(c, 100)) == 3 && len(out_f64s(c, 0)) == 0);
+    out_free(c);
+    val d = out_from_i64s(&list(4, -5))
+    assert(out_i64s(d, 2) == list(4, -5));
+    out_free(d);
+    assert(len(out_i64s(d, 2)) == 0);
+    val none_of: list<f64> = list()
+    val e = out_from_f64s(&none_of)
+    assert(e != 0);
+    out_free(e)
+}
+
+def cell_of(n: i64) -> i64 effect ffi, alloc {
+    val c = OwnedCell { cell: out_new(n) }
+    if n > 8 {
+        return c.cell
+    }
+    return c.cell
+}
+
+def check_owned() -> i64 effect ffi, alloc {
+    // Freed on every way out of the function.
+    assert(out_len(cell_of(8)) == 0 && out_len(cell_of(16)) == 0);
+    0
+}
+
+// Four tasks use cells at the same time. Native code kept them in a table without
+// a lock and ended with an access violation until 2026-12-25.
+def busy(ch: chan<i64>, n: i64) -> i64 effect ffi, alloc {
+    var bad = 0
+    for k in 0..3000 {
+        val c = out_new(16)
+        out_set_i64(c, 1, n * 100000 + k);
+        if out_len(c) != 16 || out_i64(c, 1) != n * 100000 + k {
+            bad = bad + 1
+        }
+        out_free(c);
+    }
+    send(ch, bad);
+    0
+}
+
+def check_threads() -> i64 effect ffi, alloc {
+    val ch: chan<i64> = channel()
+    for n in 0..4 {
+        spawn { busy(ch, n) }
+    }
+    var bad = 0
+    for _ in 0..4 {
+        bad = bad + recv(ch)
+    }
+    bad
+}
+
 def main() -> i64 effect io, ffi, alloc {
     val a = check_cell_lifecycle_and_len()
     val b = check_u8_and_i32_and_f32()
     val c = check_bytes_and_str_range()
     val d = check_reuse_loop()
     assert(a + b + c + d == 0);
+    assert(check_huge_indexes() + check_lists() + check_owned() + check_threads() == 0);
     println("ffi out cells ok")
     0
 }

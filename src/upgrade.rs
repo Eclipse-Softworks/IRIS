@@ -7,6 +7,7 @@
 //! out of it (`.zip` or `.tar.gz`), and swaps it in for the running one,
 //! keeping the old one until the swap has succeeded.
 
+use crate::codegen::helpers;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -37,31 +38,52 @@ pub struct GitHubAsset {
 /// A release version: semver, pre-releases ordered before their release
 /// (`1.0.0-rc1 < 1.0.0-rc2 < 1.0.0`). A leading `v` is accepted, and
 /// `MAJOR.MINOR` means `MAJOR.MINOR.0`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct SemVer {
     pub major: u64,
     pub minor: u64,
     pub patch: u64,
     version: semver::Version,
+    precedence: semver::Version,
 }
 
 impl SemVer {
     pub fn parse(s: &str) -> Option<Self> {
-        let clean = s.trim().trim_start_matches('v');
+        let clean = s.trim();
+        let clean = clean.strip_prefix('v').unwrap_or(clean);
         let core_end = clean.find(['-', '+']).unwrap_or(clean.len());
         let full = match clean[..core_end].split('.').count() {
             2 => format!("{}.0{}", &clean[..core_end], &clean[core_end..]),
             _ => clean.to_owned(),
         };
         let version = semver::Version::parse(&full).ok()?;
+        // IRIS publishes compact tags (rc9, rc10). Compare them as numeric
+        // rc.N identifiers, keeping the exact spelling for display and URLs.
+        let mut precedence = version.clone();
+        if let Some(number) = version.pre.as_str().strip_prefix("rc") {
+            if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
+                let digits = number.trim_start_matches('0');
+                let digits = if digits.is_empty() { "0" } else { digits };
+                precedence.pre = semver::Prerelease::new(&format!("rc.{digits}")).ok()?;
+            }
+        }
         Some(Self {
             major: version.major,
             minor: version.minor,
             patch: version.patch,
             version,
+            precedence,
         })
     }
 }
+
+impl PartialEq for SemVer {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for SemVer {}
 
 impl PartialOrd for SemVer {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -71,7 +93,7 @@ impl PartialOrd for SemVer {
 
 impl Ord for SemVer {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.version.cmp(&other.version)
+        self.precedence.cmp_precedence(&other.precedence)
     }
 }
 
@@ -476,14 +498,36 @@ fn install_prefix_for_exe(exe_path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn ui_host_filename() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "iris_ui_host.dll"
-    } else if cfg!(target_os = "macos") {
-        "libiris_ui_host.dylib"
-    } else {
-        "libiris_ui_host.so"
+/// Puts `bytes` in place of the library `file` in `dir`. A program may have the
+/// old one open. Windows lets that be renamed, but not overwritten.
+pub fn replace_library(dir: &Path, file: &str, bytes: &[u8]) -> Result<(), String> {
+    let place = dir.join(file);
+    let new = dir.join(format!("{file}.new"));
+    let old = dir.join(format!("{file}.old"));
+    let failed = |e: io::Error| format!("cannot replace {}: {e}", place.display());
+    fs::write(&new, bytes).map_err(failed)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&new, fs::Permissions::from_mode(0o755));
     }
+    let _ = fs::remove_file(&old);
+    let had_one = place.exists();
+    let swapped = (|| {
+        if had_one {
+            fs::rename(&place, &old)?;
+        }
+        fs::rename(&new, &place)
+    })();
+    if swapped.is_err() {
+        if had_one && !place.exists() {
+            let _ = fs::rename(&old, &place);
+        }
+        let _ = fs::remove_file(&new);
+    }
+    // Still open somewhere: the next upgrade removes it.
+    let _ = fs::remove_file(&old);
+    swapped.map_err(failed)
 }
 
 pub fn run_upgrade_command_with_options(
@@ -569,24 +613,24 @@ pub fn run_upgrade_command_with_options(
         return Err(e);
     }
 
-    // Update sibling iris_ui_host shared library if bundled in the release archive.
-    let ui_name = ui_host_filename();
-    if let Ok(ui_bytes) = extract_file(&archive, &asset.name, ui_name) {
-        if let Some(exe_dir) = current_exe.parent() {
-            let ui_dest = exe_dir.join(ui_name);
-            let ui_staged = exe_dir.join(format!("{ui_name}.new"));
-            if fs::write(&ui_staged, &ui_bytes).is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&ui_staged, fs::Permissions::from_mode(0o755));
-                }
-                if fs::rename(&ui_staged, &ui_dest).is_err() {
-                    let _ = fs::remove_file(&ui_staged);
-                } else {
-                    println!("Updated {ui_name}.");
-                }
-            }
+    // The libraries belong to one compiler version: `iris_evolve_host` even
+    // contains the compiler.
+    let exe_dir = current_exe.parent().unwrap_or(Path::new("."));
+    let mut libraries: Vec<String> = helpers::ALL.iter().map(|h| h.file()).collect();
+    libraries.push(format!(
+        "{}iris_evolution{}",
+        env::consts::DLL_PREFIX,
+        env::consts::DLL_SUFFIX
+    ));
+    for file in &libraries {
+        let Ok(bytes) = extract_file(&archive, &asset.name, file) else {
+            continue;
+        };
+        match replace_library(exe_dir, file, &bytes) {
+            Ok(()) => println!("Updated {file}."),
+            Err(e) => eprintln!(
+                "warning: {e}. Close the programs that use it and run `iris upgrade --force`"
+            ),
         }
     }
 

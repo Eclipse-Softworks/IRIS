@@ -177,21 +177,26 @@ fn bundle_ui_app_runs_standalone_outside_repo_and_packages_formats_and_installs(
     copy_dir_recursive(&bundle_dir, &isolated);
     let empty_cwd = tmp.join("empty_cwd");
     fs::create_dir_all(&empty_cwd).unwrap();
-    let snap_path = isolated.join("standalone_snap.png");
-    let run_iso = Command::new(isolated.join(&exe_name))
-        .current_dir(&empty_cwd)
-        .env_remove("IRIS_UI_HOST_LIB")
-        .args(["--headless-snapshot"])
-        .arg(&snap_path)
-        .output()
-        .unwrap();
-    assert!(
-        run_iso.status.success(),
-        "standalone bundled executable failed:\n{}",
-        output_text(&run_iso)
-    );
-    let snap_bytes = fs::read(&snap_path).expect("missing standalone snapshot PNG");
-    assert!(snap_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    // Repeat across fresh processes. Reuse of an address from a destroyed
+    // frame pool previously made later frames fail intermittently.
+    for attempt in 0..5 {
+        let snap_path = isolated.join(format!("standalone_snap_{attempt}.png"));
+        let run_iso = Command::new(isolated.join(&exe_name))
+            .current_dir(&empty_cwd)
+            .env_remove("IRIS_UI_HOST_LIB")
+            .args(["--headless-snapshot"])
+            .arg(&snap_path)
+            .output()
+            .unwrap();
+        assert!(
+            run_iso.status.success(),
+            "standalone launch {attempt} failed ({}):\n{}",
+            run_iso.status,
+            output_text(&run_iso)
+        );
+        let snap_bytes = fs::read(&snap_path).expect("missing standalone snapshot PNG");
+        assert!(snap_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
 
     // ZIP format packaging
     let zip_target = tmp.join("archives").join("desk_app");
@@ -304,5 +309,154 @@ fn bundle_ui_app_runs_standalone_outside_repo_and_packages_formats_and_installs(
         install_dir
     );
 
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn library(name: &str) -> String {
+    format!(
+        "{}{name}{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    )
+}
+
+/// A small app with `source` as its program, without the UI library.
+fn small_app(dir: &Path, source: &str) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(
+        dir.join("iris.toml"),
+        "[package]\nname = \"small\"\nversion = \"1.0.0\"\nentry = \"main.iris\"\n\n[app]\n\
+         title = \"Small App\"\nidentifier = \"io.iris.small\"\ngui = false\nbundle_ui_host = false\n",
+    )
+    .unwrap();
+    fs::write(dir.join("main.iris"), source).unwrap();
+}
+
+fn bundle(project: &Path, args: &[&str]) -> Output {
+    iris()
+        .current_dir(project)
+        .args(["bundle", ".", "--format", "dir"])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_bundle_has_the_libraries_that_its_program_can_load() {
+    let tmp = scratch("libraries");
+    let project = tmp.join("app");
+    let out = tmp.join("out");
+    let out_arg = out.to_string_lossy().into_owned();
+    let made = |source: &str| {
+        small_app(&project, source);
+        let made = bundle(&project, &["-o", &out_arg]);
+        assert!(made.status.success(), "{}", output_text(&made));
+        ["iris_ui_host", "iris_net_tls", "iris_evolve_host"]
+            .map(|name| out.join(library(name)).is_file())
+    };
+    // `std.net` declares the TLS calls. This program never makes one.
+    let plain = made("bring std.net\n\ndef main() -> i64 {\n    println(\"plain\")\n    0\n}\n");
+    assert_eq!(plain, [false, false, false]);
+    let tls = made(
+        "bring std.net\n\ndef main() -> i64 {\n    when tls_listen(\"127.0.0.1\", 0, \"\", \"\", \"\") {\n        ok(_) => println(\"listening\"),\n        err(why) => println(why),\n    }\n    0\n}\n",
+    );
+    assert_eq!(tls, [false, true, false]);
+    let evolve = made(
+        "bring std.evolve\n\ndef main() -> i64 {\n    when evolve_open(\"no manifest\", \"\", \"\", \"[]\", \"audit.jsonl\") {\n        ok(_) => println(\"open\"),\n        err(why) => println(why),\n    }\n    0\n}\n",
+    );
+    assert_eq!(evolve, [false, false, true]);
+
+    // Moved elsewhere, and started without the compiler.
+    let moved = tmp.join("moved");
+    copy_dir_recursive(&out, &moved);
+    let elsewhere = tmp.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let ran = Command::new(moved.join(format!("small{}", std::env::consts::EXE_SUFFIX)))
+        .current_dir(&elsewhere)
+        .env_remove("IRIS_HOST_DIR")
+        .env_remove("IRIS_EVOLVE_LIB")
+        .output()
+        .unwrap();
+    assert!(
+        output_text(&ran).contains("refused the manifest"),
+        "{}",
+        output_text(&ran)
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn a_bundle_replaces_only_an_earlier_bundle_of_the_same_app() {
+    let tmp = scratch("replace");
+    let project = tmp.join("app");
+    let good = "def main() -> i64 {\n    0\n}\n";
+    small_app(&project, good);
+    let mine = tmp.join("mine");
+    fs::create_dir_all(mine.join("photos")).unwrap();
+    fs::write(mine.join("photos").join("1.txt"), "keep").unwrap();
+    // The settings of some other tool have the same file name.
+    fs::write(mine.join("app.json"), "{\"name\": \"small\"}").unwrap();
+    let mine_arg = mine.to_string_lossy().into_owned();
+    let bundle_arg = tmp.join("bundle").to_string_lossy().into_owned();
+    for args in [
+        &["-o", &mine_arg][..],
+        &["-o", "."],
+        &[
+            "-o",
+            &bundle_arg,
+            "--install",
+            "--no-register",
+            "--install-dir",
+            &mine_arg,
+        ],
+        &["--uninstall", "--no-register", "--install-dir", &mine_arg],
+    ] {
+        let out = bundle(&project, args);
+        assert!(!out.status.success(), "{args:?}: {}", output_text(&out));
+        assert!(
+            output_text(&out).contains("did not make for 'Small App'"),
+            "{args:?}: {}",
+            output_text(&out)
+        );
+        assert_eq!(
+            fs::read_to_string(mine.join("photos").join("1.txt")).unwrap(),
+            "keep"
+        );
+        assert_eq!(fs::read_to_string(project.join("main.iris")).unwrap(), good);
+    }
+
+    // Neither a missing file nor a broken `iris.toml` is passed over.
+    let missing = iris()
+        .current_dir(&project)
+        .args(["bundle", "none.iris", "-o", &bundle_arg])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success(), "{}", output_text(&missing));
+    assert!(output_text(&missing).contains("none.iris"));
+    fs::write(project.join("iris.toml"), "[package\n").unwrap();
+    let broken = bundle(&project, &["-o", &bundle_arg]);
+    assert!(!broken.status.success(), "{}", output_text(&broken));
+    assert!(output_text(&broken).contains("iris.toml"));
+
+    // An empty folder, an earlier bundle, and one whose build failed.
+    let out_dir = tmp.join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let out_arg = out_dir.to_string_lossy().into_owned();
+    for (source, works) in [
+        (good, true),
+        (good, true),
+        ("def main( {", false),
+        (good, true),
+    ] {
+        small_app(&project, source);
+        let out = bundle(&project, &["-o", &out_arg]);
+        assert_eq!(out.status.success(), works, "{}", output_text(&out));
+    }
+    let gone = bundle(
+        &project,
+        &["--uninstall", "--no-register", "--install-dir", &out_arg],
+    );
+    assert!(gone.status.success(), "{}", output_text(&gone));
+    assert!(!out_dir.exists());
     let _ = fs::remove_dir_all(&tmp);
 }

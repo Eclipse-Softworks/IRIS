@@ -8,14 +8,14 @@
 //!                    ^ type checking
 //! ```
 //!
-//! `build` walks the parser's AST once and produces a [`HirModule`]: every
+//! `build` walks the parser's AST once and produces a `HirModule`: every
 //! value name is resolved to what it denotes (`Local`, `Fn`, `Builtin`, ...),
 //! every call site records its target, and every expression is registered so
 //! the type checker's answers can be attached to it. The source type checker
 //! (`lower::typeck`) runs on the HIR (stage 5, as rustc's does), and
-//! [`HirModule::absorb`] stores its report in the module. THIR is built from
+//! `HirModule::absorb` stores its report in the module. THIR is built from
 //! the HIR and installed for lowering. Lowering reads solved `-> Infer`
-//! returns from the HIR through [`return_type`] and type hints from THIR; it
+//! returns from the HIR through `return_type` and type hints from THIR; it
 //! also consumes THIR's field indices, map types, and tuple-destructuring
 //! shape. The body walk still pattern-matches the AST for control flow and the
 //! remaining forms. Types therefore flow **downhill**: AST -> HIR -> THIR -> CFG.

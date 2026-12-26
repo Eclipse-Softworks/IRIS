@@ -13,7 +13,7 @@
 
 record Cat { name: str }
 record Dog { name: str }
-record Robot { id: i64 }
+copy record Robot { id: i64 }
 
 trait Speaker {
     def speak(self) -> str
@@ -46,15 +46,15 @@ def main() -> i64 {
     val r = Robot { id: 7 }
 
     // Direct (static) dispatch on the concrete types.
-    assert(c.speak() == "meow");
-    assert(d.speak() == "woof");
+    assert(c.clone().speak() == "meow");
+    assert(d.clone().speak() == "woof");
     assert(r.speak() == "beep");
-    assert(c.label() == "tom");
+    assert(c.clone().label() == "tom");
 
     // Dynamic dispatch through annotated bindings — three impls, one trait.
-    val sc: dyn Speaker = c
-    val sd: dyn Speaker = d
-    val sr: dyn Speaker = r
+    val sc: dyn Speaker = c.clone()
+    val sd: dyn Speaker = d.clone()
+    val sr: dyn Speaker = r.clone()
     assert(sc.speak() == "meow");
     assert(sd.speak() == "woof");
     assert(sr.speak() == "beep");
@@ -67,8 +67,8 @@ def main() -> i64 {
     // Passing a *concrete* value where `dyn Speaker` is expected. This used to
     // compile and then fail at runtime with "DynCall on non-trait-object",
     // deferring a compile-time-knowable mistake to execution (#18).
-    assert(describe(c) == "tom says meow");
-    assert(describe(d) == "rex says woof");
+    assert(describe(c.clone()) == "tom says meow");
+    assert(describe(d.clone()) == "rex says woof");
     assert(describe(Robot { id: 9 }) == "unit says beep");
 
     // The heterogeneous collection: three unrelated record types in one list,

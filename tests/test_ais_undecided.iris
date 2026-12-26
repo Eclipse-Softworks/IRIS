@@ -1,0 +1,46 @@
+// When `viability_choose` can choose no action, `autopilot_step` says so
+// (known-issues #203): `reason` starts "undecided: " and the runtime's state
+// is "undecided". Before, it reported "safety: forbidden", as if a rule had
+// refused an action, and callers took the fallback for a decision.
+bring std.ais
+
+def pilot(actions: list<list<f64>>, safety: SafetyPolicy) -> Autopilot {
+    val bounds: list<ViabilityBound> = list(viability_bound_new("t", 45.0, 60.0, 35.0, 72.0, 1.0, 1))
+    autopilot_new(1, actions, bounds, safety, 1, 0.9)
+}
+
+def main() -> i64 {
+    val two: list<list<f64>> = list(list(0.0), list(1.0))
+
+    // Every action forbidden.
+    var none_allowed = safety_policy_new()
+    none_allowed = safety_forbid_when(none_allowed, "off", 0, ">", 0.0, 0, 5)
+    none_allowed = safety_forbid_when(none_allowed, "on", 0, ">", 0.0, 1, 5)
+    val a = autopilot_step(pilot(two.clone(), none_allowed), &list(50.0))
+    assert(a.reason == "undecided: no action is permitted", a.reason)
+    assert(a.action == 0 && a.pilot.runtime.state == "undecided")
+
+    // The state is not a number, so neither is any predicted risk.
+    val nan = 0.0 / 0.0
+    val b = autopilot_step(pilot(two.clone(), safety_policy_new()), &list(nan))
+    assert(b.reason == "undecided: no predicted outcome is a number", b.reason)
+
+    // Nothing to choose from.
+    val c = autopilot_step(pilot(list(), safety_policy_new()), &list(50.0))
+    assert(c.reason == "undecided: there are no actions", c.reason)
+
+    // An ordinary step, and a rule that requires an action, are decisions.
+    val d = autopilot_step(pilot(two.clone(), safety_policy_new()), &list(50.0))
+    assert(!starts_with(d.reason, "undecided") && d.pilot.runtime.state == "active", d.reason)
+    val needed = safety_require_when(safety_policy_new(), "cool", 0, ">", 40.0, 1, 9)
+    val e = autopilot_step(pilot(two, needed), &list(50.0))
+    assert(e.action == 1 && !starts_with(e.reason, "undecided"), e.reason)
+
+    // `safety_resolve` tells no proposal from a refused one.
+    val none_proposed = safety_resolve(safety_policy_new(), &list(50.0), list(true, true), -1, 0)
+    assert(none_proposed.1.rule == "undecided" && none_proposed.1.action == 0)
+    val refused = safety_resolve(safety_policy_new(), &list(50.0), list(true, false), 1, 0)
+    assert(refused.1.rule == "forbidden" && refused.1.action == 0)
+    println("undecided steps say so")
+    0
+}

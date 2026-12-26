@@ -1,0 +1,30 @@
+// The deque builtins hold values of any one type (known-issues #160). Before,
+// they held `i64` only.
+
+record Job { id: i64, name: str }
+
+def main() -> i64 {
+    var d = deque_new()
+    d = deque_push_back(d, "b")
+    d = deque_push_back(d, "c")
+    d = deque_push_front(d, "a")
+    assert(deque_len(d) == 3 && deque_front(d) == "a" && deque_back(d) == "c")
+    assert(deque_pop_front(d) == "a" && deque_pop_back(d) == "c")
+    assert(deque_len(d) == 1 && deque_front(d) == "b")
+
+    val jobs = deque_new()
+    deque_push_back(jobs, Job { id: 1, name: "one" })
+    deque_push_front(jobs, Job { id: 2, name: "two" })
+    val first = deque_pop_front(jobs)
+    assert(first.id == 2 && first.name == "two" && deque_back(jobs).name == "one")
+
+    val fs = deque_new()
+    deque_push_back(fs, 1.5)
+    deque_push_back(fs, 2.5)
+    assert(deque_pop_back(fs) == 2.5 && deque_front(fs) == 1.5)
+    val nested = deque_new()
+    deque_push_back(nested, some(3))
+    assert(unwrap(deque_pop_front(nested)) == 3 && deque_len(nested) == 0)
+    println("deques ok")
+    0
+}

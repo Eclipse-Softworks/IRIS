@@ -1,0 +1,23 @@
+// All three libraries in one process: they bring their own copies of common
+// code and thread pools, and must not disturb each other.
+bring std.ml
+
+def main() -> i64 {
+    val onnx = onnx_load("add_const.onnx")
+    val tensorflow = tf_load("half_plus_two")
+    val torch = torch_load("model.pt")
+    assert(ml_backend_ready(onnx) && ml_backend_ready(tensorflow) && ml_backend_ready(torch))
+    for i in 0..20 {
+        val x = to_f64(i)
+        // (x + 2) / 2 + 2, then a layer of ones that adds up three of them.
+        val a = onnx_run(onnx, tensor_pair([x, x, x, x, x, x], [2, 3]))
+        val b = tf_run(tensorflow, tensor_pair(a.0, [6, 1]))
+        val c = torch_run(torch, tensor_pair(b.0, [2, 3]))
+        val want = 3.0 * ((x + 2.0) / 2.0 + 2.0)
+        assert(len(c.0) == 4, "the chain broke")
+        for v in c.0 { assert(abs(v - want) < 0.0001, f"{v} instead of {want}") }
+    }
+    assert(torch_free(torch) == 0 && tf_free(tensorflow) == 0 && onnx_free(onnx) == 0)
+    println("three libraries in one program passed")
+    0
+}

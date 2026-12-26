@@ -1,0 +1,36 @@
+// A list or array of different records that share one trait is a list of trait
+// objects without an annotation, and a generic function's parameter types reach
+// its arguments (known-issues #208). Before, both were E0202.
+
+trait Shape { def area(self) -> i64 }
+trait Named { def name(self) -> str }
+record Square { s: i64 }
+record Circle { r: i64 }
+impl Shape for Square { def area(self) -> i64 { self.s * self.s } }
+impl Shape for Circle { def area(self) -> i64 { self.r * 3 } }
+impl Named for Square { def name(self) -> str { "square" } }
+
+def total[T](xs: list<dyn Shape>, tag: T) -> (i64, T) {
+    var t = 0
+    for x in xs { t += x.area() }
+    (t, tag)
+}
+def lengths[T](xs: list<list<T>>) -> i64 {
+    var t = 0
+    for x in xs { t = t * 10 + list_len(x) }
+    t
+}
+
+def main() -> i64 {
+    val fixed = [Square { s: 2 }, Circle { r: 1 }]
+    var t = 0
+    for x in fixed { t += x.area() }
+    assert(t == 7)
+    val listed = list(Circle { r: 5 }, Square { s: 3 })
+    assert(listed[0].area() == 15 && listed[1].area() == 9)
+    val got = total([Square { s: 2 }, Circle { r: 1 }], "tag")
+    assert(got.0 == 7 && got.1 == "tag")
+    assert(lengths([[1], [2, 3], [4]]) == 121)
+    println("inferred trait objects ok")
+    0
+}

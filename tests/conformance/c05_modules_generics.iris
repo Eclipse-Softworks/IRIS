@@ -9,11 +9,11 @@ bring "c05_mod_shapes.iris"
 def main() -> i64 {
     // Generic instantiated at i64 and at str in the same program.
     val pi: Pair<i64> = pair_of(3, 7)
-    assert(pair_first(pi) == 3);
+    assert(pair_first(pi.clone()) == 3);
     assert(pair_first(pair_swap(pi)) == 7);
 
     val ps: Pair<str> = pair_of("left", "right")
-    assert(pair_first(ps) == "left");
+    assert(pair_first(ps.clone()) == "left");
     assert(pair_first(pair_swap(ps)) == "right");
 
     // Module const crossing the bring.

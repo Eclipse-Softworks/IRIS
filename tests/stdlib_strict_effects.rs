@@ -15,24 +15,30 @@ fn run_strict_check(
     let mut checker = EffectChecker::new(true);
     checker.run(&ast);
     let compiled = iris::compile_ast_to_module_with_effect_mode(&mut ast, module_name, None, true);
-    (checker.errors, compiled)
+    let findings = checker
+        .errors
+        .iter()
+        .map(|(code, diag)| format!("{code}: {}", diag.message))
+        .chain(checker.warnings.iter().map(|w| w.message.clone()))
+        .collect();
+    (findings, compiled)
 }
 
 #[test]
 fn all_stdlib_modules_compile_cleanly_under_strict_effects() {
+    let mut problems = Vec::new();
     for module in STDLIB_MODULE_NAMES {
         let source = format!("bring std.{module}\ndef main() -> i64 {{ 0 }}\n");
         let mod_name = format!("stdlib_strict_{module}");
         let (diagnostics, compiled) = run_strict_check(&source, &mod_name);
-        assert!(
-            diagnostics.is_empty(),
-            "std.{module} produced strict-effect diagnostics (errors or warnings):\n{}",
-            diagnostics.join("\n")
-        );
+        for diagnostic in diagnostics {
+            problems.push(format!("std.{module}: {diagnostic}"));
+        }
         if let Err(err) = compiled {
-            panic!("std.{module} failed strict compilation: {err}");
+            problems.push(format!("std.{module} failed strict compilation: {err}"));
         }
     }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
 #[test]
@@ -41,22 +47,22 @@ fn strict_effects_rejects_unannotated_and_mismatched_effects() {
         (
             "unannotated_os_shell",
             "bring std.os\ndef main() -> i64 {\n    val _s = shell(\"echo hi\")\n    0\n}\n",
-            &["E0301", "sys", "alloc"][..],
+            &["E0307", "sys", "alloc"][..],
         ),
         (
             "pure_fs_read",
             "bring std.fs\ndef main() -> i64 effect pure {\n    val _r = read_text(\"missing.txt\")\n    0\n}\n",
-            &["E0303", "fs", "alloc"][..],
+            &["E0309", "fs", "alloc"][..],
         ),
         (
             "unannotated_spawn",
             "def main() -> i64 {\n    spawn { val x = 1; };\n    0\n}\n",
-            &["E0301", "thread", "alloc"][..],
+            &["E0307", "thread", "alloc"][..],
         ),
         (
             "pure_spawn",
             "def main() -> i64 effect pure {\n    spawn { val x = 1; };\n    0\n}\n",
-            &["E0303", "thread", "alloc"][..],
+            &["E0309", "thread", "alloc"][..],
         ),
     ];
 

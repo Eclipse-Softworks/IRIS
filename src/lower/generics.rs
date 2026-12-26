@@ -22,7 +22,7 @@ use super::{
 pub(super) fn constructor_marker(name: &str) -> IrType {
     IrType::Struct {
         name: name.to_string(),
-        fields: Vec::new(),
+        fields: Vec::new().into(),
     }
 }
 
@@ -330,7 +330,13 @@ pub(super) fn extract_from_ast_type(
             }
         }
         crate::parser::ast::AstType::List(inner_ast, _) => {
-            if let IrType::List(inner_concrete) = concrete_ty {
+            // An array given for a list becomes one.
+            if let IrType::List(inner_concrete)
+            | IrType::Array {
+                elem: inner_concrete,
+                ..
+            } = concrete_ty
+            {
                 extract_from_ast_type(
                     inner_ast,
                     inner_concrete,
@@ -537,16 +543,27 @@ pub(super) fn infer_generic_fn_subs(
     let mut subs: HashMap<String, IrType> = HashMap::new();
     let (type_param_names, hkt_param_names, const_param_names) =
         split_generic_param_names(&generic_fn.type_params);
+    // A record given for a `T` becomes a trait object where another argument
+    // makes `T` one, so it decides last.
+    let is_record = |param: &crate::parser::ast::AstParam, arg_ty: &IrType| {
+        matches!(arg_ty, IrType::Struct { .. })
+            && matches!(&param.ty, crate::parser::ast::AstType::Named(n, _) if type_param_names.contains(n))
+    };
+    let (records, others): (Vec<_>, Vec<_>) = generic_fn
+        .params
+        .iter()
+        .zip(arg_tys)
+        .partition(|(param, arg_ty)| is_record(param, arg_ty));
     // Pass 1: Direct Named type params
-    for (param, arg_ty) in generic_fn.params.iter().zip(arg_tys.iter()) {
+    for (param, arg_ty) in &others {
         if let crate::parser::ast::AstType::Named(n, _) = &param.ty {
             if type_param_names.contains(n) || hkt_param_names.contains(n) {
-                subs.entry(n.clone()).or_insert_with(|| arg_ty.clone());
+                subs.entry(n.clone()).or_insert_with(|| (*arg_ty).clone());
             }
         }
     }
     // Pass 2 & 3: Extract type, HKT, and const params from compound / Generic AST types
-    for (param, arg_ty) in generic_fn.params.iter().zip(arg_tys.iter()) {
+    for (param, arg_ty) in others.into_iter().chain(records) {
         extract_from_ast_type(
             &param.ty,
             arg_ty,
@@ -586,23 +603,41 @@ pub(super) fn infer_generic_fn_subs(
         })
         .collect();
     if !missing.is_empty() {
+        // The name as written (`channel_bounded`, not the brought module's
+        // `async__channel_bounded`), and the head of its result type.
+        let shown = callee_name.rsplit("__").next().unwrap_or(callee_name);
+        use crate::parser::ast::AstType;
+        let annotation = match &generic_fn.return_ty {
+            AstType::Generic { name, .. } => format!("{name}<...>"),
+            AstType::Chan(..) => "chan<...>".to_string(),
+            AstType::List(..) => "list<...>".to_string(),
+            AstType::Option(..) => "option<...>".to_string(),
+            AstType::Map(..) => "map<...>".to_string(),
+            AstType::Result(..) => "result<...>".to_string(),
+            _ => "<type>".to_string(),
+        };
         return Err(LowerError::rich(
             "E0207",
             crate::diagnostics::Diagnostic::error(format!(
                 "cannot infer type parameter{} `{}` for `{}` — no argument mentions {}, \
-                 so annotate the binding (e.g. `val x: {}<...> = {}(...)`)",
+                 so annotate the binding (e.g. `val x: {} = {}(...)`)",
                 if missing.len() == 1 { "" } else { "s" },
                 missing.join(", "),
-                callee_name,
+                shown,
                 if missing.len() == 1 { "it" } else { "them" },
-                match &generic_fn.return_ty {
-                    crate::parser::ast::AstType::Generic { name, .. } => name.clone(),
-                    _ => "T".to_string(),
-                },
-                callee_name,
+                annotation,
+                shown,
             ))
             .with_primary_span(span.start.0, span.end.0, None),
         ));
+    }
+    // Validate the cell payload after substitution. The provisional type
+    // of a generic parameter is still unknown while lowering the arguments.
+    for (param, actual) in generic_fn.params.iter().zip(arg_tys) {
+        if super::is_mut_ref_ast_ty(&param.ty) {
+            let expected = resolve_ast_type_with_subs(&param.ty, &subs, module)?;
+            Lowerer::check_mut_argument(actual, &expected, span)?;
+        }
     }
     Ok(subs)
 }
@@ -668,6 +703,7 @@ pub(super) fn lower_function_with_generics_and_subs(
     ),
     LowerError,
 > {
+    let _code = super::code_of(&func.name.name);
     let resolve = |ty: &AstType| -> Result<IrType, LowerError> {
         resolve_ast_type_with_subs(ty, &type_param_subs, module)
     };
@@ -680,7 +716,11 @@ pub(super) fn lower_function_with_generics_and_subs(
             .name
             .strip_prefix(ASYNC_POLL_PREFIX)
             .unwrap_or(&func.name.name);
-        typeck::solved_return(name).ok_or_else(|| undetermined_return(func))?
+        typeck::solved_return(name)
+            // Or what lowering found out from it.
+            .or_else(|| fn_sigs.get(name).cloned())
+            .filter(|ty| !matches!(ty, IrType::Infer))
+            .ok_or_else(|| undetermined_return(func))?
     } else {
         resolve(&func.return_ty)?
     };
@@ -732,8 +772,12 @@ pub(super) fn lower_function_with_generics_and_subs(
         let entry = builder.create_block(Some("entry"));
         builder.set_current_block(entry);
         let mut arg_vals: Vec<ValueId> = Vec::with_capacity(params.len());
-        for p in &params {
-            arg_vals.push(builder.add_block_param(entry, Some(&p.name), p.ty.clone()));
+        for (p, declared) in params.iter().zip(&func.params) {
+            let value = builder.add_block_param(entry, Some(&p.name), p.ty.clone());
+            if super::is_shared_ref_ast_ty(&declared.ty) || super::is_mut_ref_ast_ty(&declared.ty) {
+                builder.place_meta_mut().borrowed_params.insert(value);
+            }
+            arg_vals.push(value);
         }
         let poll_ref = builder.fresh_value();
         builder.push_instr(
@@ -852,7 +896,7 @@ pub(super) fn lower_function_with_generics_and_subs(
                             && !local_defs.contains_key(&resolved)
                             && !fields.is_empty()
                         {
-                            local_defs.insert(resolved, fields);
+                            local_defs.insert(resolved, fields.to_vec());
                         }
                     }
                 }
@@ -914,7 +958,7 @@ pub(super) fn lower_function_with_generics_and_subs(
         }
         lowerer.local_struct_defaults = local_defaults;
     }
-    lowerer.mut_borrowed_vars = super::find_mut_borrowed_vars(&func.body);
+    lowerer.mut_borrowed_vars = super::MutBorrows::of(super::control::Code::AstBlock(&func.body));
 
     // An async poll body receives only its task; each declared parameter is
     // read from the task's frame, where the constructor stored it.
@@ -949,6 +993,7 @@ pub(super) fn lower_function_with_generics_and_subs(
             lowerer
                 .scope
                 .insert(param.name.name.clone(), (value, ir_param.ty.clone()));
+            lowerer.own_parameter(&param.name.name, value, &ir_param.ty, &param.ty);
         }
     }
     // Register function parameters as entry block params.
@@ -963,34 +1008,39 @@ pub(super) fn lower_function_with_generics_and_subs(
             lowerer
                 .builder
                 .add_block_param(entry, Some(&param.name.name), ir_param.ty.clone());
-        lowerer.bind_scope_var(param.name.name.clone(), val, ir_param.ty.clone());
-        let is_shared_ref = super::is_shared_ref_ast_ty(&param.ty);
-        let is_mut_ref = super::is_mut_ref_ast_ty(&param.ty);
-        if is_shared_ref {
-            lowerer.shared_ref_vars.insert(param.name.name.clone());
-        } else if !is_mut_ref {
-            if let Some(destructor) = lowerer.find_destructor(&ir_param.ty) {
-                if !(param_idx == 0 && destructor == func.name.name) {
-                    lowerer.register_drop(
-                        param.name.name.clone(),
-                        val,
-                        destructor,
-                        ir_param.ty.clone(),
-                    );
-                }
-            }
+        // A fixed array is passed by value: the caller's keeps its elements
+        // when the body changes them.
+        let own = if super::rebound::writes_into(&func.body, &param.name.name) {
+            lowerer.own_array(val, &ir_param.ty, false)
+        } else {
+            val
+        };
+        lowerer.bind_scope_var(param.name.name.clone(), own, ir_param.ty.clone());
+        if super::is_shared_ref_ast_ty(&param.ty) {
+            lowerer.record_shared_binding(&param.name.name, val);
+        }
+        // A type's own `drop` is called to drop `self`, and does not do so again.
+        let is_destroyed = param_idx == 0
+            && lowerer
+                .find_destructor(&ir_param.ty)
+                .is_some_and(|destructor| destructor == func.name.name);
+        if !is_destroyed {
+            lowerer.own_parameter(&param.name.name, own, &ir_param.ty, &param.ty);
         }
     }
 
-    // Inject global constants into scope, in name order: the IR (and the
-    // embedded proof fingerprint taken from it) must not depend on hash order.
-    let const_defs = lowerer.const_defs.clone();
-    let mut const_names: Vec<&String> = const_defs.keys().collect();
-    const_names.sort();
-    for name in const_names {
-        let (val, ty) = lowerer.lower_expr(&const_defs[name])?;
-        lowerer.scope.insert(name.clone(), (val, ty));
-    }
+    // Inject global constants into scope, each after the constants it uses
+    // and otherwise in name order: the IR (and the embedded proof
+    // fingerprint taken from it) must not depend on hash order.
+    //
+    // A parameter hides a constant of its name, though not from the constants
+    // themselves: the constant took its place, and `def f(n: i64)` beside
+    // `const n: i64 = 5` computed with 5.
+    let params_in_scope = std::mem::take(&mut lowerer.scope);
+    let param_cells = std::mem::take(&mut lowerer.cell_vars);
+    lowerer.lower_constants(&func.name.name)?;
+    lowerer.scope.extend(params_in_scope);
+    lowerer.cell_vars = param_cells;
 
     let const_kinds: HashMap<&str, &AstType> = func
         .type_params
@@ -1030,6 +1080,12 @@ pub(super) fn lower_function_with_generics_and_subs(
     }
 
     let returns_dyn = matches!(return_ty, IrType::TraitObject { .. });
+    // An array literal ending a function declared to return a list
+    // (`def f() -> list<i64> { [1, 2] }`) is copied into a list, as it is
+    // when bound to a `list` annotation or passed to a `list` parameter. The
+    // checker accepted it and lowering rejected it.
+    let array_for_list =
+        |ty: &IrType| matches!(return_ty, IrType::List(_)) && matches!(ty, IrType::Array { .. });
 
     let thir_block = crate::thir::body(&func.name.name)
         .map(|b| b.body)
@@ -1045,27 +1101,22 @@ pub(super) fn lower_function_with_generics_and_subs(
         if lowerer.builder.is_current_block_terminated() {
             None
         } else if tb.tail.is_some() {
-            lowerer.expected_expr_ty = if returns_dyn {
-                Some(return_ty.clone())
-            } else {
+            let (value, ty) = lowerer.wanting(Some(&return_ty), |lowerer| {
+                lowerer.lower_thir_block_with_keep_ref(&tb, keep_ret_ref)
+            })?;
+            if lowerer.has_left() {
                 None
-            };
-            let (value, ty) = lowerer.lower_thir_block_with_keep_ref(&tb, keep_ret_ref)?;
-            lowerer.expected_expr_ty = None;
-            let (value, ty) = if !keep_ret_ref {
-                if let Some(tail_e) = tb.tail.as_ref() {
-                    lowerer.consume_owned_thir(tail_e, value, ty)?
+            } else {
+                let (value, ty) = match &tb.tail {
+                    Some(tail) if !keep_ret_ref => lowerer.consume_owned_thir(tail, value, ty)?,
+                    _ => (value, ty),
+                };
+                Some(if returns_dyn || array_for_list(&ty) {
+                    lowerer.coerce_to_trait_object(value, ty, &return_ty, func.name.span)?
                 } else {
                     (value, ty)
-                }
-            } else {
-                (value, ty)
-            };
-            Some(if returns_dyn {
-                lowerer.coerce_to_trait_object(value, ty, &return_ty, func.name.span)?
-            } else {
-                (value, ty)
-            })
+                })
+            }
         } else {
             lowerer.lower_thir_block(&tb)?;
             None
@@ -1075,25 +1126,27 @@ pub(super) fn lower_function_with_generics_and_subs(
         match &func.body.tail {
             Some(tail) if !lowerer.builder.is_current_block_terminated() => {
                 lowerer.builder.set_line_span(tail.span().start.0);
-                if returns_dyn {
-                    lowerer.expected_expr_ty = Some(return_ty.clone());
+                let (value, ty) = lowerer.wanting(Some(&return_ty), |lowerer| {
+                    if keep_ret_ref {
+                        lowerer.lower_expr_keep_ref(tail)
+                    } else {
+                        lowerer.lower_expr(tail)
+                    }
+                })?;
+                if lowerer.has_left() {
+                    None
+                } else {
+                    let (value, ty) = if keep_ret_ref {
+                        (value, ty)
+                    } else {
+                        lowerer.consume_owned_ast(tail, value, ty)?
+                    };
+                    Some(if returns_dyn || array_for_list(&ty) {
+                        lowerer.coerce_to_trait_object(value, ty, &return_ty, tail.span())?
+                    } else {
+                        (value, ty)
+                    })
                 }
-                let (value, ty) = if keep_ret_ref {
-                    lowerer.lower_expr_keep_ref(tail)?
-                } else {
-                    lowerer.lower_expr(tail)?
-                };
-                lowerer.expected_expr_ty = None;
-                let (value, ty) = if !keep_ret_ref {
-                    lowerer.consume_owned_ast(tail, value, ty)?
-                } else {
-                    (value, ty)
-                };
-                Some(if returns_dyn {
-                    lowerer.coerce_to_trait_object(value, ty, &return_ty, tail.span())?
-                } else {
-                    (value, ty)
-                })
             }
             _ => None,
         }
@@ -1104,20 +1157,36 @@ pub(super) fn lower_function_with_generics_and_subs(
     let mut falls_off: Option<BlockId> = None;
     if !lowerer.builder.is_current_block_terminated() {
         let ret_values: Vec<ValueId> = match tail_val {
+            // A function declaring `unit` gives back no value: its last
+            // expression (`println(..)`, `assert(..)`, an `if` of them) runs
+            // for its effect, as it does with a `;` after it and as the
+            // checker judges it. Returning it failed type inference
+            // ("returns `unit`, but this value is `i64`", known-issues #162).
+            // A plain value (`x`, `5`, `a + b`) is still returned, so that
+            // error reports it (#204).
+            Some((_, ty))
+                if super::types::is_unit_type(&return_ty)
+                    && (super::types::is_unit_type(&ty)
+                        || match &func.body.tail {
+                            Some(tail) => runs_for_effect(tail),
+                            None => true,
+                        }) =>
+            {
+                vec![]
+            }
             Some((v, _)) => vec![v],
             None => {
                 falls_off = Some(lowerer.builder.current_block());
                 vec![]
             }
         };
-        // Emit active destructors (Drop trait) in reverse order (LIFO) before implicit return.
-        lowerer.emit_drops(&ret_values);
+        lowerer.leave_function(&ret_values)?;
         lowerer.exit_drop_scope();
-        // Emit deferred expressions in reverse order (LIFO) before implicit return.
-        lowerer.emit_defers();
-        lowerer
-            .builder
-            .push_instr(IrInstr::Return { values: ret_values }, None);
+        if !lowerer.builder.is_current_block_terminated() {
+            lowerer
+                .builder
+                .push_instr(IrInstr::Return { values: ret_values }, None);
+        }
     }
 
     lowerer.builder.seal_unterminated_blocks();
@@ -1172,11 +1241,7 @@ pub(super) fn can_reach(func: &crate::ir::function::IrFunction, target: BlockId)
         let Some(block) = func.block(id) else {
             continue;
         };
-        if block
-            .instrs
-            .iter()
-            .any(|i| matches!(i, IrInstr::Panic { .. }))
-        {
+        if block.instrs.iter().any(IrInstr::ends_program) {
             continue;
         }
         if id == target {
@@ -1317,6 +1382,9 @@ pub fn collect_generic_apps_in_expr(
         } => {
             collect_generic_apps_in_expr(scrutinee, apps);
             for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_generic_apps_in_expr(guard, apps);
+                }
                 collect_generic_apps_in_expr(&arm.body, apps);
             }
         }
@@ -1507,6 +1575,10 @@ pub fn collect_generic_apps_in_block(
             }
             Some(SynthMarker::Expr(e)) => {
                 collect_generic_apps_in_thir_expr(&e, apps);
+                return;
+            }
+            Some(SynthMarker::Default(e)) => {
+                collect_generic_apps_in_expr(&e, apps);
                 return;
             }
             None => {
@@ -1750,5 +1822,50 @@ pub(super) fn collect_generic_apps_in_thir_block(
     }
     if let Some(tail) = &b.tail {
         collect_generic_apps_in_thir_expr(tail, apps);
+    }
+}
+
+/// Whether `e`, the last expression of a function declared `unit`, runs for
+/// its effect: a call (`println(..)`, `assert(..)`, a `unit` function), `()`,
+/// or an `if`, `when`, `handle` or block whose every branch ends that way or
+/// with no value. Its value is dropped, as with a `;` after it (#162). A plain value
+/// such as `x`, `5` or `a + b` is not: before #204 it was dropped as well,
+/// so `def f(x: f32) { x }` compiled.
+fn runs_for_effect(e: &AstExpr) -> bool {
+    match e {
+        AstExpr::Call { .. }
+        | AstExpr::MethodCall { .. }
+        | AstExpr::MacroCall { .. }
+        | AstExpr::Raise { .. }
+        | AstExpr::Await { .. } => true,
+        AstExpr::Tuple { elements, .. } => elements.is_empty(),
+        AstExpr::Try { expr, .. } | AstExpr::Unsafe { body: expr, .. } => runs_for_effect(expr),
+        AstExpr::If {
+            then_block,
+            else_block,
+            ..
+        } => {
+            block_runs_for_effect(then_block)
+                && match else_block {
+                    Some(b) => block_runs_for_effect(b),
+                    None => true,
+                }
+        }
+        AstExpr::Block(b) => block_runs_for_effect(b),
+        AstExpr::When { arms, .. } => arms.iter().all(|arm| runs_for_effect(&arm.body)),
+        AstExpr::TryCatch {
+            body, catch_body, ..
+        } => runs_for_effect(body) && runs_for_effect(catch_body),
+        AstExpr::Handle { expr, .. } => runs_for_effect(expr),
+        AstExpr::Mask { body, .. } => block_runs_for_effect(body),
+        _ => false,
+    }
+}
+
+/// [`runs_for_effect`] for a block: one with no last expression has no value.
+fn block_runs_for_effect(b: &AstBlock) -> bool {
+    match &b.tail {
+        Some(tail) => runs_for_effect(tail),
+        None => true,
     }
 }

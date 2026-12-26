@@ -1,0 +1,14 @@
+// expect: E0202 at 12:14
+// message: these elements are different types, and more than one trait fits them all
+trait A { def a(self) -> i64 }
+trait B { def b(self) -> i64 }
+record X { n: i64 }
+record Y { n: i64 }
+impl A for X { def a(self) -> i64 { 1 } }
+impl A for Y { def a(self) -> i64 { 2 } }
+impl B for X { def b(self) -> i64 { 1 } }
+impl B for Y { def b(self) -> i64 { 2 } }
+def main() -> i64 {
+    val xs = [X { n: 1 }, Y { n: 2 }]
+    0
+}

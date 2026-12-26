@@ -1,0 +1,18 @@
+// Float literals with an exponent and no fraction (known issue #181).
+
+def main() -> i64 {
+    val tiny = 1e-12
+    val kilo = 1e3
+    val signed = 4E+2
+    val grouped = 2_5e1
+    val classic = 2.5e-3
+    assert(kilo == 1000.0 && signed == 400.0 && grouped == 250.0)
+    assert(tiny > 0.0 && tiny < 1.0e-11)
+    assert(abs(classic - 0.0025) < 1e-15)
+    // `e` with no digits after it is still a name.
+    val e = 3
+    val sum = 2 + e
+    assert(sum == 5)
+    println("exponent literals ok")
+    return 0
+}

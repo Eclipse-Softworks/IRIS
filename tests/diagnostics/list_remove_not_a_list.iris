@@ -1,0 +1,8 @@
+// expect: E0110 at 6:28
+// message: `list_remove` takes a list, but this argument is `str`
+
+def main() -> i64 {
+    val names = "a,b,c"
+    val rest = list_remove(names, 0)
+    return 0
+}

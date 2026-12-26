@@ -8,7 +8,7 @@ use crate::ir::module::IrModule;
 use crate::ir::types::{DType, Dim, IrType, Shape, TraitMethodSig};
 use crate::parser::ast::{AstBinOp, AstDim, AstExpr, AstScalarKind, AstType};
 
-use super::{resolve_brought_name, type_not_lowerable};
+use super::{resolve_brought_name, resolve_trait_name, type_not_lowerable};
 
 /// `ty` with every record that is really one of `enums` (by name, with no
 /// fields: what `lower_type` makes of a name it does not know) as that enum.
@@ -32,6 +32,48 @@ pub(super) fn resolve_enum_refs(ty: IrType, enums: &HashMap<String, Vec<String>>
     }
 }
 
+/// `ty` with every name that is not yet a registered record or enum resolved
+/// the way record field types are (`resolve_brought_name`): a choice payload
+/// naming a type from a brought module, written `K`, is the type registered
+/// as `a__K`. Names that resolve to nothing are left as written.
+pub(super) fn resolve_brought_refs(ty: IrType, module: &IrModule) -> IrType {
+    let r = |t: Box<IrType>| Box::new(resolve_brought_refs(*t, module));
+    match ty {
+        IrType::Struct { name, fields }
+            if fields.is_empty()
+                && !name.is_empty()
+                && module.struct_def(&name).is_none()
+                && module.enum_def(&name).is_none() =>
+        {
+            let resolved = resolve_brought_name(&name, module);
+            if let Some(variants) = module.enum_def(&resolved) {
+                IrType::Enum {
+                    name: resolved,
+                    variants: variants.clone(),
+                }
+            } else if module.struct_def(&resolved).is_some() {
+                IrType::Struct {
+                    name: resolved,
+                    fields,
+                }
+            } else {
+                IrType::Struct { name, fields }
+            }
+        }
+        IrType::List(t) => IrType::List(r(t)),
+        IrType::Option(t) => IrType::Option(r(t)),
+        IrType::Chan(t) => IrType::Chan(r(t)),
+        IrType::Map(k, v) => IrType::Map(r(k), r(v)),
+        IrType::ResultType(a, b) => IrType::ResultType(r(a), r(b)),
+        IrType::Tuple(ts) => IrType::Tuple(
+            ts.into_iter()
+                .map(|t| resolve_brought_refs(t, module))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 /// Give every `dyn Trait` inside `ty` the trait's full method list. Record
 /// types are not entered: their field lists are copies of `struct_defs`
 /// entries, which are filled directly.
@@ -41,8 +83,8 @@ pub(super) fn fill_trait_object_methods(
 ) {
     match ty {
         IrType::TraitObject { name, methods } if methods.is_empty() => {
-            if let Some(defined) = traits.get(name.as_str()) {
-                *methods = defined.clone();
+            if let Some(defined) = traits.get(name) {
+                methods.clone_from(defined);
             }
         }
         IrType::List(inner)
@@ -61,6 +103,12 @@ pub(super) fn fill_trait_object_methods(
         }
         _ => {}
     }
+}
+
+/// The `unit` type (`-> unit`, `-> ()`, or no `-> T` at all).
+pub(super) fn is_unit_type(ty: &IrType) -> bool {
+    matches!(ty, IrType::Struct { name, fields } if name == "unit" && fields.is_empty())
+        || matches!(ty, IrType::Tuple(elems) if elems.is_empty())
 }
 
 /// Whether a function declared to return `ty` must produce a value: falling
@@ -103,6 +151,12 @@ pub(super) fn assignable(value: &IrType, declared: &IrType) -> bool {
         (IrType::Tuple(a), IrType::Tuple(b)) => {
             a.len() == b.len() && a.iter().zip(b).all(|(x, y)| assignable(x, y))
         }
+        // A closure's own type has what it captures before its parameters,
+        // and two closures of one source type capture different things.
+        (IrType::Fn { params: a, ret: r }, IrType::Fn { params: b, ret: s }) => {
+            let own = a.iter().rev().zip(b.iter().rev());
+            own.into_iter().all(|(x, y)| assignable(x, y)) && assignable(r, s)
+        }
         _ => value == declared,
     }
 }
@@ -128,30 +182,53 @@ pub(crate) fn is_inferred_return(t: &AstType) -> bool {
 
 /// Whether `t` names an associated type (`Self::Item`) anywhere.
 pub(super) fn ast_type_mentions_assoc(t: &AstType) -> bool {
-    match t {
+    any_part(t, &|t| matches!(t, AstType::AssocType { .. }))
+}
+
+/// Whether `t` names a type only an impl knows: `Self`, or an associated one.
+pub(super) fn names_own_type(t: &AstType) -> bool {
+    any_part(t, &|t| match t {
         AstType::AssocType { .. } => true,
-        AstType::Option(e, _)
-        | AstType::List(e, _)
-        | AstType::Chan(e, _)
-        | AstType::Atomic(e, _)
-        | AstType::Mutex(e, _)
-        | AstType::Grad(e, _)
-        | AstType::Sparse(e, _)
-        | AstType::WeakRef(e, _)
-        | AstType::Ref(e, _)
-        | AstType::RefMut(e, _)
-        | AstType::Slice(e, _) => ast_type_mentions_assoc(e),
-        AstType::Array { elem, .. } => ast_type_mentions_assoc(elem),
-        AstType::Result(a, b, _) | AstType::Map(a, b, _) => {
-            ast_type_mentions_assoc(a) || ast_type_mentions_assoc(b)
-        }
-        AstType::Tuple(ts, _) => ts.iter().any(ast_type_mentions_assoc),
-        AstType::Generic { args, .. } => args.iter().any(ast_type_mentions_assoc),
-        AstType::Fn { params, ret, .. } => {
-            params.iter().any(ast_type_mentions_assoc) || ast_type_mentions_assoc(ret)
-        }
+        AstType::Named(name, _) => matches!(name.as_str(), "Self" | "self"),
         _ => false,
-    }
+    })
+}
+
+/// Whether `is` holds for `t` or a type inside it.
+/// The names of records, choices and aliases written in `t`.
+pub(crate) fn type_names(t: &AstType) -> Vec<String> {
+    let found = std::cell::RefCell::new(Vec::new());
+    any_part(t, &|t| {
+        if let AstType::Named(name, _) | AstType::Generic { name, .. } = t {
+            found.borrow_mut().push(name.clone());
+        }
+        false
+    });
+    found.into_inner()
+}
+
+fn any_part(t: &AstType, is: &dyn Fn(&AstType) -> bool) -> bool {
+    let within = |t: &AstType| any_part(t, is);
+    is(t)
+        || match t {
+            AstType::Option(e, _)
+            | AstType::List(e, _)
+            | AstType::Chan(e, _)
+            | AstType::Atomic(e, _)
+            | AstType::Mutex(e, _)
+            | AstType::Grad(e, _)
+            | AstType::Sparse(e, _)
+            | AstType::WeakRef(e, _)
+            | AstType::Ref(e, _)
+            | AstType::RefMut(e, _)
+            | AstType::Slice(e, _) => within(e),
+            AstType::Array { elem, .. } => within(elem),
+            AstType::Result(a, b, _) | AstType::Map(a, b, _) => within(a) || within(b),
+            AstType::Tuple(ts, _) => ts.iter().any(within),
+            AstType::Generic { args, .. } => args.iter().any(within),
+            AstType::Fn { params, ret, .. } => params.iter().any(within) || within(ret),
+            _ => false,
+        }
 }
 
 pub fn lower_type(ty: &AstType) -> Result<IrType, LowerError> {
@@ -173,7 +250,7 @@ pub fn lower_type(ty: &AstType) -> Result<IrType, LowerError> {
             } else {
                 IrType::Struct {
                     name: name.clone(),
-                    fields: Vec::new(), // fields resolved at use-site
+                    fields: Vec::new().into(), // fields resolved at use-site
                 }
             }
         }
@@ -192,7 +269,7 @@ pub fn lower_type(ty: &AstType) -> Result<IrType, LowerError> {
         AstType::Atomic(inner, _) => IrType::Atomic(Box::new(lower_type(inner)?)),
         AstType::Mutex(inner, _) => IrType::Mutex(Box::new(lower_type(inner)?)),
         AstType::Grad(inner, _) => IrType::Grad(Box::new(lower_type(inner)?)),
-        AstType::Sparse(inner, _) => IrType::Sparse(Box::new(lower_type(inner)?)),
+        AstType::Sparse(inner, _) => IrType::sparse(lower_type(inner)?),
         AstType::List(elem, _) => IrType::List(Box::new(lower_type(elem)?)),
         AstType::Map(k, v, _) => IrType::Map(Box::new(lower_type(k)?), Box::new(lower_type(v)?)),
         AstType::Fn { params, ret, .. } => IrType::Fn {
@@ -209,11 +286,11 @@ pub fn lower_type(ty: &AstType) -> Result<IrType, LowerError> {
                 "{}__{}",
                 name,
                 args.iter()
-                    .map(|a| format!("{:?}", a))
-                    .collect::<Vec<_>>()
+                    .map(|a| lower_type(a).map(|t| mangle_ir_type(&t)))
+                    .collect::<Result<Vec<_>, _>>()?
                     .join("_")
             ),
-            fields: Vec::new(),
+            fields: Vec::new().into(),
         },
         AstType::ConstInt(n, _) => IrType::ConstInt(*n),
         AstType::AssocType { .. } | AstType::MaskEffectType { .. } => {
@@ -296,7 +373,7 @@ pub(super) fn type_name_to_ir_type(name: &str, module: &IrModule) -> Option<IrTy
             if let Some(fields) = module.struct_def(name) {
                 IrType::Struct {
                     name: name.to_owned(),
-                    fields: fields.clone(),
+                    fields: fields.clone().into(),
                 }
             } else if let Some(variants) = module.enum_def(name) {
                 IrType::Enum {
@@ -308,21 +385,6 @@ pub(super) fn type_name_to_ir_type(name: &str, module: &IrModule) -> Option<IrTy
             }
         }
     })
-}
-
-/// Returns a short string key for `ty` used to look up trait dispatch entries.
-pub(super) fn ir_type_dispatch_name(ty: &IrType) -> String {
-    match ty {
-        IrType::Scalar(DType::I64) => "i64".to_owned(),
-        IrType::Scalar(DType::I32) => "i32".to_owned(),
-        IrType::Scalar(DType::F64) => "f64".to_owned(),
-        IrType::Scalar(DType::F32) => "f32".to_owned(),
-        IrType::Scalar(DType::Bool) => "bool".to_owned(),
-        IrType::Str => "str".to_owned(),
-        IrType::Struct { name, .. } => name.clone(),
-        IrType::Enum { name, .. } => name.clone(),
-        other => format!("{}", other),
-    }
 }
 
 /// Returns an LLVM-IR-safe identifier fragment for `ty`. Used to build
@@ -415,7 +477,7 @@ pub(super) fn parse_mangled_type(s: &str) -> (IrType, &str) {
         _ => (
             IrType::Struct {
                 name: s.to_string(),
-                fields: Vec::new(),
+                fields: Vec::new().into(),
             },
             "",
         ),
@@ -502,6 +564,19 @@ pub(crate) fn mangle_ir_type(ty: &IrType) -> String {
     s.replace(|c: char| !c.is_alphanumeric() && c != '_', "_")
 }
 
+/// `shapes__Pair__i64` for `Pair<i64>`. The name comes in full first: the
+/// program's `Pair__i64` and the file's `shapes__Pair__i64` are two records,
+/// so a function returning a brought `Pair<i64>` could not return one.
+fn instance_name(record: &str, args: &[IrType], module: &IrModule) -> String {
+    let full = resolve_brought_name(record, module);
+    let known = module.struct_def(&full).is_some()
+        || module.enum_def(&full).is_some()
+        || module.generic_struct_asts.contains_key(&full);
+    let record = if known { full.as_str() } else { record };
+    let args: Vec<String> = args.iter().map(mangle_ir_type).collect();
+    format!("{record}__{}", args.join("_"))
+}
+
 /// Type lowering with struct/enum definition lookup from the module.
 pub fn lower_type_with_structs(ty: &AstType, module: &IrModule) -> Result<IrType, LowerError> {
     Ok(match ty {
@@ -554,7 +629,7 @@ pub fn lower_type_with_structs(ty: &AstType, module: &IrModule) -> Result<IrType
             if let Some(fields) = module.struct_def(&resolved_name) {
                 IrType::Struct {
                     name: resolved_name,
-                    fields: fields.clone(),
+                    fields: fields.clone().into(),
                 }
             } else if let Some(variants) = module.enum_def(&resolved_name) {
                 IrType::Enum {
@@ -570,7 +645,7 @@ pub fn lower_type_with_structs(ty: &AstType, module: &IrModule) -> Result<IrType
             } else {
                 IrType::Struct {
                     name: resolved_name,
-                    fields: Vec::new(),
+                    fields: Vec::new().into(),
                 }
             }
         }
@@ -610,9 +685,7 @@ pub fn lower_type_with_structs(ty: &AstType, module: &IrModule) -> Result<IrType
             ret: Box::new(lower_type_with_structs(ret, module)?),
         },
         AstType::Grad(inner, _) => IrType::Grad(Box::new(lower_type_with_structs(inner, module)?)),
-        AstType::Sparse(inner, _) => {
-            IrType::Sparse(Box::new(lower_type_with_structs(inner, module)?))
-        }
+        AstType::Sparse(inner, _) => IrType::sparse(lower_type_with_structs(inner, module)?),
         // `task<T>`: the handle an `async def` returns (unless the program
         // declares its own generic record named `task`).
         AstType::Generic { name, args, .. }
@@ -625,24 +698,16 @@ pub fn lower_type_with_structs(ty: &AstType, module: &IrModule) -> Result<IrType
                 .iter()
                 .map(|arg| lower_type_with_structs(arg, module))
                 .collect::<Result<_, _>>()?;
-            let mangled_name = format!(
-                "{}__{}",
-                name,
-                resolved_args
-                    .iter()
-                    .map(mangle_ir_type)
-                    .collect::<Vec<_>>()
-                    .join("_")
-            );
+            let mangled_name = instance_name(name, &resolved_args, module);
             let resolved_name = resolve_brought_name(&mangled_name, module);
             if let Some(fields) = module.struct_def(&resolved_name) {
                 IrType::Struct {
                     name: resolved_name,
-                    fields: fields.clone(),
+                    fields: fields.clone().into(),
                 }
-            } else if let Some(fields) =
+            } else if let Some(fields) = super::recursive::instance_fields(&resolved_name, || {
                 instantiate_struct_fields_from_ast(name, &resolved_args, module)
-            {
+            }) {
                 IrType::Struct {
                     name: resolved_name,
                     fields,
@@ -653,24 +718,22 @@ pub fn lower_type_with_structs(ty: &AstType, module: &IrModule) -> Result<IrType
                 if let Some(template_fields) = module.struct_def(&resolved_base) {
                     IrType::Struct {
                         name: resolved_name,
-                        fields: template_fields.clone(),
+                        fields: template_fields.clone().into(),
                     }
                 } else {
                     IrType::Struct {
                         name: resolved_name,
-                        fields: Vec::new(),
+                        fields: Vec::new().into(),
                     }
                 }
             }
         }
         AstType::ConstInt(n, _) => IrType::ConstInt(*n),
         AstType::AssocType { .. } => return Err(type_not_lowerable(ty)),
-        AstType::DynTrait { trait_name, .. } => {
-            let methods = module.trait_def(trait_name).cloned().unwrap_or_default();
-            IrType::TraitObject {
-                name: trait_name.clone(),
-                methods,
-            }
+        AstType::DynTrait { trait_name, span } => {
+            let name = resolve_trait_name(trait_name, module.trait_defs(), *span)?;
+            let methods = module.trait_def(&name).cloned().unwrap_or_default();
+            IrType::TraitObject { name, methods }
         }
         AstType::MaskEffectType { .. } => return Err(type_not_lowerable(ty)),
         AstType::Ref(inner, _) => match inner.as_ref() {
@@ -925,8 +988,12 @@ pub fn substitute_ast_type_with_consts(
     constructor_subs: &std::collections::HashMap<String, String>,
     const_subs: &std::collections::HashMap<String, usize>,
 ) -> AstType {
+    let sub =
+        |t: &AstType| substitute_ast_type_with_consts(t, type_subs, constructor_subs, const_subs);
+    let boxed = |t: &AstType| Box::new(sub(t));
+    let all = |ts: &[AstType]| ts.iter().map(sub).collect();
+    // Every type is named: one left to a `_` kept its parameters (`&T` did).
     match ty {
-        AstType::Scalar(k, span) => AstType::Scalar(*k, *span),
         AstType::Named(name, span) => {
             if let Some(concrete) = type_subs.get(name) {
                 concrete.clone()
@@ -936,15 +1003,7 @@ pub fn substitute_ast_type_with_consts(
                 AstType::Named(name.clone(), *span)
             }
         }
-        AstType::Tuple(elems, span) => AstType::Tuple(
-            elems
-                .iter()
-                .map(|e| {
-                    substitute_ast_type_with_consts(e, type_subs, constructor_subs, const_subs)
-                })
-                .collect(),
-            *span,
-        ),
+        AstType::Tuple(elems, span) => AstType::Tuple(all(elems), *span),
         AstType::Array {
             elem,
             len,
@@ -955,12 +1014,7 @@ pub fn substitute_ast_type_with_consts(
                 .as_ref()
                 .and_then(|e| eval_const_usize_expr(e, const_subs));
             AstType::Array {
-                elem: Box::new(substitute_ast_type_with_consts(
-                    elem,
-                    type_subs,
-                    constructor_subs,
-                    const_subs,
-                )),
+                elem: boxed(elem),
                 len: evaluated.unwrap_or(*len),
                 len_expr: if evaluated.is_some() {
                     None
@@ -970,136 +1024,31 @@ pub fn substitute_ast_type_with_consts(
                 span: *span,
             }
         }
-        AstType::Option(inner, span) => AstType::Option(
-            Box::new(substitute_ast_type_with_consts(
-                inner,
-                type_subs,
-                constructor_subs,
-                const_subs,
-            )),
-            *span,
-        ),
-        AstType::Result(ok_ty, err_ty, span) => AstType::Result(
-            Box::new(substitute_ast_type_with_consts(
-                ok_ty,
-                type_subs,
-                constructor_subs,
-                const_subs,
-            )),
-            Box::new(substitute_ast_type_with_consts(
-                err_ty,
-                type_subs,
-                constructor_subs,
-                const_subs,
-            )),
-            *span,
-        ),
-        AstType::Chan(elem, span) => AstType::Chan(
-            Box::new(substitute_ast_type_with_consts(
-                elem,
-                type_subs,
-                constructor_subs,
-                const_subs,
-            )),
-            *span,
-        ),
-        AstType::Atomic(inner, span) => AstType::Atomic(
-            Box::new(substitute_ast_type_with_consts(
-                inner,
-                type_subs,
-                constructor_subs,
-                const_subs,
-            )),
-            *span,
-        ),
-        AstType::Mutex(inner, span) => AstType::Mutex(
-            Box::new(substitute_ast_type_with_consts(
-                inner,
-                type_subs,
-                constructor_subs,
-                const_subs,
-            )),
-            *span,
-        ),
-        AstType::Grad(inner, span) => AstType::Grad(
-            Box::new(substitute_ast_type_with_consts(
-                inner,
-                type_subs,
-                constructor_subs,
-                const_subs,
-            )),
-            *span,
-        ),
-        AstType::Sparse(inner, span) => AstType::Sparse(
-            Box::new(substitute_ast_type_with_consts(
-                inner,
-                type_subs,
-                constructor_subs,
-                const_subs,
-            )),
-            *span,
-        ),
-        AstType::List(elem, span) => AstType::List(
-            Box::new(substitute_ast_type_with_consts(
-                elem,
-                type_subs,
-                constructor_subs,
-                const_subs,
-            )),
-            *span,
-        ),
-        AstType::Map(k, v, span) => AstType::Map(
-            Box::new(substitute_ast_type_with_consts(
-                k,
-                type_subs,
-                constructor_subs,
-                const_subs,
-            )),
-            Box::new(substitute_ast_type_with_consts(
-                v,
-                type_subs,
-                constructor_subs,
-                const_subs,
-            )),
-            *span,
-        ),
-        AstType::WeakRef(inner, span) => AstType::WeakRef(
-            Box::new(substitute_ast_type_with_consts(
-                inner,
-                type_subs,
-                constructor_subs,
-                const_subs,
-            )),
-            *span,
-        ),
+        AstType::Option(inner, span) => AstType::Option(boxed(inner), *span),
+        AstType::Result(ok, err, span) => AstType::Result(boxed(ok), boxed(err), *span),
+        AstType::Chan(inner, span) => AstType::Chan(boxed(inner), *span),
+        AstType::Atomic(inner, span) => AstType::Atomic(boxed(inner), *span),
+        AstType::Mutex(inner, span) => AstType::Mutex(boxed(inner), *span),
+        AstType::Grad(inner, span) => AstType::Grad(boxed(inner), *span),
+        AstType::Sparse(inner, span) => AstType::Sparse(boxed(inner), *span),
+        AstType::List(inner, span) => AstType::List(boxed(inner), *span),
+        AstType::Map(key, value, span) => AstType::Map(boxed(key), boxed(value), *span),
+        AstType::WeakRef(inner, span) => AstType::WeakRef(boxed(inner), *span),
+        AstType::Ref(inner, span) => AstType::Ref(boxed(inner), *span),
+        AstType::RefMut(inner, span) => AstType::RefMut(boxed(inner), *span),
+        AstType::Slice(inner, span) => AstType::Slice(boxed(inner), *span),
         AstType::Fn {
             params,
             ret,
             effects,
             span,
         } => AstType::Fn {
-            params: params
-                .iter()
-                .map(|p| {
-                    substitute_ast_type_with_consts(p, type_subs, constructor_subs, const_subs)
-                })
-                .collect(),
-            ret: Box::new(substitute_ast_type_with_consts(
-                ret,
-                type_subs,
-                constructor_subs,
-                const_subs,
-            )),
+            params: all(params),
+            ret: boxed(ret),
             effects: effects.clone(),
             span: *span,
         },
         AstType::Generic { name, args, span } => {
-            let new_args: Vec<AstType> = args
-                .iter()
-                .map(|a| {
-                    substitute_ast_type_with_consts(a, type_subs, constructor_subs, const_subs)
-                })
-                .collect();
             let base_name = if let Some(target) = constructor_subs.get(name) {
                 target.clone()
             } else if let Some(AstType::Named(target, _)) = type_subs.get(name) {
@@ -1109,29 +1058,16 @@ pub fn substitute_ast_type_with_consts(
             };
             AstType::Generic {
                 name: base_name,
-                args: new_args,
+                args: all(args),
                 span: *span,
             }
         }
-        AstType::ConstInt(v, span) => AstType::ConstInt(*v, *span),
-        AstType::AssocType {
-            base,
-            assoc_name,
-            span,
-        } => AstType::AssocType {
-            base: base.clone(),
-            assoc_name: assoc_name.clone(),
-            span: *span,
-        },
-        AstType::DynTrait { trait_name, span } => AstType::DynTrait {
-            trait_name: trait_name.clone(),
-            span: *span,
-        },
-        AstType::MaskEffectType { effects, span } => AstType::MaskEffectType {
-            effects: effects.clone(),
-            span: *span,
-        },
-        other => other.clone(),
+        AstType::Scalar(..)
+        | AstType::Tensor { .. }
+        | AstType::ConstInt(..)
+        | AstType::AssocType { .. }
+        | AstType::DynTrait { .. }
+        | AstType::MaskEffectType { .. } => ty.clone(),
     }
 }
 
@@ -1177,7 +1113,7 @@ pub fn resolve_ast_type_with_subs(
             if let Some(fields) = module.struct_def(&resolved_name) {
                 IrType::Struct {
                     name: resolved_name,
-                    fields: fields.clone(),
+                    fields: fields.clone().into(),
                 }
             } else if let Some(variants) = module.enum_def(&resolved_name) {
                 IrType::Enum {
@@ -1193,7 +1129,7 @@ pub fn resolve_ast_type_with_subs(
             } else {
                 IrType::Struct {
                     name: resolved_name,
-                    fields: Vec::new(),
+                    fields: Vec::new().into(),
                 }
             }
         }
@@ -1257,7 +1193,7 @@ pub fn resolve_ast_type_with_subs(
             IrType::Grad(Box::new(resolve_ast_type_with_subs(inner, subs, module)?))
         }
         AstType::Sparse(inner, _) => {
-            IrType::Sparse(Box::new(resolve_ast_type_with_subs(inner, subs, module)?))
+            IrType::sparse(resolve_ast_type_with_subs(inner, subs, module)?)
         }
         // `task<T>`: the handle an `async def` returns.
         AstType::Generic { name, args, .. }
@@ -1335,15 +1271,7 @@ pub fn resolve_ast_type_with_subs(
             } else {
                 name.clone()
             };
-            let mangled_name = format!(
-                "{}__{}",
-                base_name,
-                resolved_args
-                    .iter()
-                    .map(mangle_ir_type)
-                    .collect::<Vec<_>>()
-                    .join("_")
-            );
+            let mangled_name = instance_name(&base_name, &resolved_args, module);
             let resolved_name = resolve_brought_name(&mangled_name, module);
             if let Some(fields) = module.struct_def(&resolved_name) {
                 let resolved_fields: Vec<(String, IrType)> = fields
@@ -1352,11 +1280,11 @@ pub fn resolve_ast_type_with_subs(
                     .collect();
                 IrType::Struct {
                     name: resolved_name,
-                    fields: resolved_fields,
+                    fields: resolved_fields.into(),
                 }
-            } else if let Some(fields) =
+            } else if let Some(fields) = super::recursive::instance_fields(&resolved_name, || {
                 instantiate_struct_fields_from_ast(name, &resolved_args, module)
-            {
+            }) {
                 IrType::Struct {
                     name: resolved_name,
                     fields,
@@ -1371,12 +1299,12 @@ pub fn resolve_ast_type_with_subs(
                         .collect();
                     IrType::Struct {
                         name: resolved_name,
-                        fields: resolved_fields,
+                        fields: resolved_fields.into(),
                     }
                 } else {
                     IrType::Struct {
                         name: resolved_name,
-                        fields: Vec::new(),
+                        fields: Vec::new().into(),
                     }
                 }
             }
@@ -1401,12 +1329,10 @@ pub fn resolve_ast_type_with_subs(
         },
         AstType::ConstInt(n, _) => IrType::ConstInt(*n),
         AstType::AssocType { .. } => return Err(type_not_lowerable(ty)),
-        AstType::DynTrait { trait_name, .. } => {
-            let methods = module.trait_def(trait_name).cloned().unwrap_or_default();
-            IrType::TraitObject {
-                name: trait_name.clone(),
-                methods,
-            }
+        AstType::DynTrait { trait_name, span } => {
+            let name = resolve_trait_name(trait_name, module.trait_defs(), *span)?;
+            let methods = module.trait_def(&name).cloned().unwrap_or_default();
+            IrType::TraitObject { name, methods }
         }
         AstType::MaskEffectType { .. } => return Err(type_not_lowerable(ty)),
         other => lower_type(other)?,
@@ -1437,7 +1363,7 @@ pub(crate) fn resolve_concrete_field(ft: &IrType, subs: &HashMap<String, IrType>
         IrType::Atomic(inner) => IrType::Atomic(Box::new(resolve_concrete_field(inner, subs))),
         IrType::Mutex(inner) => IrType::Mutex(Box::new(resolve_concrete_field(inner, subs))),
         IrType::Grad(inner) => IrType::Grad(Box::new(resolve_concrete_field(inner, subs))),
-        IrType::Sparse(inner) => IrType::Sparse(Box::new(resolve_concrete_field(inner, subs))),
+        IrType::Sparse(inner) => IrType::sparse(resolve_concrete_field(inner, subs)),
         IrType::WeakRef(inner) => IrType::WeakRef(Box::new(resolve_concrete_field(inner, subs))),
         IrType::MutRef(inner) => IrType::MutRef(Box::new(resolve_concrete_field(inner, subs))),
         IrType::Fn { params, ret } => IrType::Fn {
@@ -1457,62 +1383,23 @@ pub(crate) fn resolve_concrete_field(ft: &IrType, subs: &HashMap<String, IrType>
             if let Some(concrete) = subs.get(name) {
                 return concrete.clone();
             }
-            let new_fields: Vec<(String, IrType)> = fields
-                .iter()
-                .map(|(n, t)| (n.clone(), resolve_concrete_field(t, subs)))
-                .collect();
             IrType::Struct {
                 name: name.clone(),
-                fields: new_fields,
+                fields: fields.map(|t| resolve_concrete_field(t, subs)),
             }
         }
         other => other.clone(),
     }
 }
 
-pub fn populate_struct_fields(ty: &mut IrType, module: &IrModule) {
-    match ty {
-        IrType::Struct { name, fields } => {
-            if fields.is_empty() {
-                if let Some(def_fields) = module.struct_def(name) {
-                    *fields = def_fields.clone();
-                }
-            }
-            for (_, f_ty) in fields {
-                populate_struct_fields(f_ty, module);
-            }
+/// The type of a part of a value of type `ty`: the element `index` of a
+/// tuple, or any element of a list, an array or a slice.
+pub(super) fn part_type(ty: IrType, index: Option<usize>) -> Option<IrType> {
+    match (ty, index) {
+        (IrType::Tuple(mut elems), Some(i)) if i < elems.len() => Some(elems.swap_remove(i)),
+        (IrType::List(elem) | IrType::Array { elem, .. } | IrType::Slice { elem, .. }, None) => {
+            Some(*elem)
         }
-        IrType::Tuple(elems) => {
-            for e in elems {
-                populate_struct_fields(e, module);
-            }
-        }
-        IrType::Array { elem, .. } | IrType::Slice { elem, .. } => {
-            populate_struct_fields(elem, module)
-        }
-        IrType::Option(inner) => populate_struct_fields(inner, module),
-        IrType::ResultType(ok, err) => {
-            populate_struct_fields(ok, module);
-            populate_struct_fields(err, module);
-        }
-        IrType::Chan(inner) => populate_struct_fields(inner, module),
-        IrType::Atomic(inner) => populate_struct_fields(inner, module),
-        IrType::Mutex(inner) => populate_struct_fields(inner, module),
-        IrType::Grad(inner) => populate_struct_fields(inner, module),
-        IrType::Sparse(inner) => populate_struct_fields(inner, module),
-        IrType::List(inner) => populate_struct_fields(inner, module),
-        IrType::Map(k, v) => {
-            populate_struct_fields(k, module);
-            populate_struct_fields(v, module);
-        }
-        IrType::WeakRef(inner) => populate_struct_fields(inner, module),
-        IrType::MutRef(inner) => populate_struct_fields(inner, module),
-        IrType::Fn { params, ret } => {
-            for p in params {
-                populate_struct_fields(p, module);
-            }
-            populate_struct_fields(ret, module);
-        }
-        _ => {}
+        _ => None,
     }
 }

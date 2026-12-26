@@ -1,0 +1,509 @@
+Calling closures kept in fields, lists, tuples and program state; functions of brought files as values.
+
+=== `(g.f)(&g.v)`
+--- main.iris
+record H[T] { f: |&T| -> i64, v: T }
+
+def main() -> i64 {
+    val h = H { f: |s: &str| len(s), v: "abcd" };
+    println((h.f)(&h.v));
+    val g: H<i64> = H { f: |n: &i64| *n + 1, v: 4 };
+    println((g.f)(&g.v));
+    0
+}
+--- prints
+4
+5
+
+=== `total(&h)`
+--- main.iris
+record P { n: i64 }
+record H[T] { f: |&T| -> i64, xs: list<T> }
+
+def total[T](h: &H<T>) -> i64 {
+    var t = 0;
+    for x in h.xs {
+        t += (h.f)(&x)
+    }
+    return t
+}
+
+def main() -> i64 {
+    val h = H { f: |p: &P| p.n * 2, xs: [P { n: 1 }, P { n: 5 }] };
+    println(total(&h));
+    0
+}
+--- prints
+12
+
+=== `h.v.n`
+--- main.iris
+record P { n: i64 }
+record H[T] { f: |&mut T| -> i64, v: T }
+
+def main() -> i64 {
+    var h = H {
+        f: |p: &mut P| {
+            p.n += 3;
+            p.n
+        },
+        v: P { n: 1 },
+    };
+    val f = h.f;
+    println(f(&mut h.v));
+    println(h.v.n);
+    0
+}
+--- prints
+4
+4
+
+=== `(t.0)(6)`
+--- main.iris
+record H { f: |i64| -> i64, n: i64 }
+
+def run(h: &H) -> i64 {
+    return (h.f)(1) + (h.f)(h.n)
+}
+
+def main() -> i64 {
+    val h = H { f: |x: i64| x * 2, n: 5 };
+    println((h.f)(1));
+    println((h.f)(2));
+    println(h.f(3));
+    println(run(&h));
+    val fs = [|x: i64| x + 1, |x: i64| x + 10];
+    println(fs[0](1));
+    println(fs[1](1));
+    println(fs[1](2));
+    val t = (|x: i64| x - 1, 3);
+    println((t.0)(5));
+    println((t.0)(6));
+    0
+}
+--- prints
+2
+4
+6
+12
+2
+11
+12
+4
+5
+
+=== chaincall
+--- main.iris
+def adder(n: i64) -> |i64| -> i64 {
+    println("made");
+    return |x: i64| x + n
+}
+
+def main() -> i64 {
+    println(adder(3)(4));
+    println((|x: i64| x * 2)(21));
+    val s = "k";
+    val g = |x: i64| f"{s}{x}";
+    println((g)(1));
+    println((g)(2));
+    0
+}
+--- prints
+made
+7
+42
+k1
+k2
+
+=== libcall
+--- lib2.iris
+pub def twice(x: i64) -> i64 {
+    return x * 2
+}
+
+pub const K: i64 = 3
+--- main.iris
+bring "lib2.iris"
+
+record N { inner: list<|i64| -> i64>, m: map<str, |i64| -> i64> }
+var hook: |i64| -> i64 = |x: i64| x + 100
+
+def mk() -> N {
+    return N { inner: [|x: i64| x + 1, |x: i64| x + 2], m: map() }
+}
+
+def viaref(f: &|i64| -> i64) -> i64 {
+    return (*f)(1) + (f)(2)
+}
+
+def main() -> i64 {
+    println((lib2.twice)(4));
+    val n = mk();
+    println(n.inner[1](5));
+    println(n.inner[1](6));
+    println(mk().inner[0](9));
+    println((hook)(1));
+    println(viaref(&|x: i64| x * 10));
+    for f in n.inner { println((f)(0)) }
+    0
+}
+--- prints
+8
+7
+8
+10
+101
+30
+1
+2
+
+=== capture
+--- main.iris
+record G { n: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println(f"drop {self.n}");
+        return 0
+    }
+}
+
+record H { f: |i64| -> i64 }
+
+def mk(n: i64) -> H {
+    val g = G { n: n };
+    return H { f: move |x: i64| x + g.n }
+}
+
+def main() -> i64 {
+    val h = mk(5);
+    println((h.f)(1));
+    println((h.f)(2));
+    println((mk(7).f)(1));
+    println("end");
+    0
+}
+--- refused
+E0597 at 14:12: a closure or task in this value outlives a value it uses, which is dropped when the function returns
+
+=== `pub const K: i64 = 3`
+--- lib2.iris
+pub def twice(x: i64) -> i64 {
+    return x * 2
+}
+
+pub const K: i64 = 3
+--- main.iris
+bring "lib2.iris"
+
+def main() -> i64 {
+    val t = lib2.twice;
+    println(t(4));
+    0
+}
+--- prints
+8
+
+=== program state
+--- main.iris
+var hook: |i64| -> i64 = |x: i64| x + 100
+
+def main() -> i64 {
+    println(hook(1));
+    0
+}
+--- prints
+101
+
+=== `hook(1)`
+--- main.iris
+var hook: |i64| -> i64 = |x: i64| x + 100
+
+def main() -> i64 {
+    val h = &hook;
+    println(h(1));
+    hook = |x: i64| x + 5;
+    println(hook(1));
+    0
+}
+--- prints
+101
+6
+
+=== `total(&h)` (2)
+--- main.iris
+record P { n: i64 }
+record H { f: |&P| -> i64, xs: list<P> }
+
+def total(h: &H) -> i64 {
+    var t = 0;
+    for x in h.xs {
+        t += (h.f)(&x)
+    }
+    return t
+}
+
+def main() -> i64 {
+    val h = H { f: |p: &P| p.n * 2, xs: [P { n: 1 }, P { n: 5 }] };
+    println(total(&h));
+    0
+}
+--- prints
+12
+
+=== `total(&h)` (3)
+--- main.iris
+record H { f: |i64| -> i64, xs: list<i64> }
+
+def total(h: &H) -> i64 {
+    var t = 0;
+    for x in h.xs {
+        t += h.f(x)
+    }
+    return t
+}
+
+def main() -> i64 {
+    val h = H { f: |p: i64| p * 2, xs: [1, 5] };
+    println(total(&h));
+    0
+}
+--- prints
+12
+
+=== `total(&h)` (4)
+--- main.iris
+record H { f: |i64| -> i64, xs: list<i64> }
+
+def total(h: &H) -> i64 {
+    var t = 0;
+    for x in h.xs {
+        val g = &h.f;
+        t += g(x)
+    }
+    return t
+}
+
+def main() -> i64 {
+    val h = H { f: |p: i64| p * 2, xs: [1, 5] };
+    println(total(&h));
+    0
+}
+--- prints
+12
+
+=== `total(&h)` (5)
+--- main.iris
+record H { s: str, xs: list<i64> }
+
+def look(s: &str) -> i64 {
+    return len(s)
+}
+
+def total(h: &H) -> i64 {
+    var t = 0;
+    for x in h.xs {
+        val g = &h.s;
+        t += look(g) + x
+    }
+    return t
+}
+
+def main() -> i64 {
+    val h = H { s: "abc", xs: [1, 5] };
+    println(total(&h));
+    0
+}
+--- prints
+12
+
+=== `total(&h)` (6)
+--- main.iris
+record H[T] { s: str, xs: list<T> }
+
+def look(s: &str) -> i64 {
+    return len(s)
+}
+
+def total[T](h: &H<T>) -> i64 {
+    var t = 0;
+    for x in h.xs {
+        t += look(&h.s)
+    }
+    return t
+}
+
+def main() -> i64 {
+    val h = H { s: "abc", xs: [1, 5] };
+    println(total(&h));
+    0
+}
+--- prints
+6
+
+=== `total(&h)` (7)
+--- main.iris
+record H[T] { s: str, xs: list<T> }
+
+def total[T](h: &H<T>) -> i64 {
+    var t = 0;
+    for x in h.xs {
+        t += 1
+    }
+    return t
+}
+
+def main() -> i64 {
+    val h = H { s: "abc", xs: [1, 5] };
+    println(total(&h));
+    0
+}
+--- prints
+2
+
+=== `(tw)(7)`
+--- main.iris
+def tw(x: i64) -> i64 {
+    return x * 2
+}
+
+def ap(f: |i64| -> i64, x: i64) -> i64 {
+    return f(x)
+}
+
+def main() -> i64 {
+    val t = tw;
+    println(t(4));
+    println(ap(tw, 5));
+    val fs = [tw];
+    println(fs[0](6));
+    println((tw)(7));
+    0
+}
+--- prints
+8
+10
+12
+14
+
+=== `pub const K: i64 = 3` (2)
+--- lib2.iris
+pub def twice(x: i64) -> i64 {
+    return x * 2
+}
+
+pub const K: i64 = 3
+--- main.iris
+bring "lib2.iris"
+
+def ap(f: |i64| -> i64, x: i64) -> i64 {
+    return f(x)
+}
+
+def main() -> i64 {
+    val t = twice;
+    println(t(4));
+    println(ap(twice, 5));
+    println(ap(lib2.twice, 5));
+    0
+}
+--- prints
+8
+10
+10
+
+=== `(hook)(2)`
+--- main.iris
+var hook: |i64| -> i64 = |x: i64| x + 100
+
+def set(k: i64) {
+    hook = |x: i64| x * k
+}
+
+def main() -> i64 {
+    println(hook(1));
+    set(7);
+    println(hook(3));
+    val r = hook(hook(1));
+    println(r);
+    hook(5);
+    println((hook)(2));
+    0
+}
+--- prints
+101
+21
+49
+14
+
+=== `for h in hooks { println(h(10)) }`
+--- main.iris
+var hooks: list<|i64| -> i64> = list()
+
+def main() -> i64 {
+    push(hooks, |x: i64| x + 1);
+    push(hooks, |x: i64| x + 2);
+    println(hooks[1](5));
+    for h in hooks { println(h(10)) };
+    0
+}
+--- prints
+7
+11
+12
+
+=== `hook(4)`
+--- main.iris
+var hook: |i64| -> i64 = |x: i64| x + 100
+
+def g(hook: i64) -> i64 {
+    return hook
+}
+
+def main() -> i64 {
+    println(g(4));
+    val hook = |x: i64| x - 1;
+    println(hook(4));
+    0
+}
+--- prints
+4
+3
+
+=== `n(3)`
+--- main.iris
+var hook: |i64| -> i64 = |x: i64| x + 100
+var n: i64 = 4
+
+def main() -> i64 {
+    println(hook("s"));
+    println(hook(1, 2));
+    println(n(3));
+    0
+}
+--- refused
+E0110 at 5:18: this argument is `str`, but the parameter is `i64`
+E0109 at 6:13: `hook` takes 1 argument but 2 were given
+E0100 at 7:13: cannot find `n` in this scope
+
+=== `pub const K: i64 = 3` (3)
+--- lib2.iris
+pub def twice(x: i64) -> i64 {
+    return x * 2
+}
+
+pub const K: i64 = 3
+--- main.iris
+bring "lib2.iris"
+
+def main() -> i64 {
+    println((lib2.twice)(4));
+    val fs = list(lib2.twice);
+    println(fs[0](3));
+    println(lib2.K);
+    0
+}
+--- prints
+8
+6
+3

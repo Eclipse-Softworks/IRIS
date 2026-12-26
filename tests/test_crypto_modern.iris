@@ -1,0 +1,78 @@
+// Phase 3.1: Modern cryptography verification across native LLVM and interpreter backends.
+
+bring std.crypto
+
+def test_hmac_sha256() -> i64 effect alloc, throw {
+    // RFC 4231 Test Case 2
+    val mac = hmac_sha256_hex("Jefe", "what do ya want for nothing?");
+    assert(mac == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    assert(hmac_sha256_check("Jefe", "what do ya want for nothing?", mac));
+    assert(hmac_sha256_check("Jefe", "tampered", mac) == false);
+    assert(hmac_sha256_check("wrong-key", "what do ya want for nothing?", mac) == false);
+    0
+}
+
+def test_hkdf_sha256() -> i64 effect alloc, throw {
+    // Compare deterministic derivation across calls and verify length
+    val k1 = hkdf_sha256_hex("secret-ikm", "salt-value", "ctx-info", 42);
+    val k2 = hkdf_sha256_hex("secret-ikm", "salt-value", "ctx-info", 42);
+    val k3 = hkdf_sha256_hex("secret-ikm", "salt-value", "other-ctx", 42);
+    assert(len(k1) == 84);
+    assert(k1 == "c70344098a851d98a090b5d5411de2d645d834a6518509b433743718dac0183e52815b4afb846204c68b");
+    assert(k1 == k2);
+    assert(k1 != k3);
+    0
+}
+
+def test_chacha20_poly1305() -> i64 effect alloc, throw {
+    val key = "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f";
+    val nonce = "070000004041424344454647";
+    val sealed = unwrap(aead_seal(key, nonce, "edge-aad", "classified defense telemetry"));
+    val opened = unwrap(aead_open(key, nonce, "edge-aad", sealed));
+    assert(opened == "classified defense telemetry");
+
+    // Wrong AAD must fail authentication
+    val bad_aad = aead_open(key, nonce, "wrong-aad", sealed);
+    assert(is_err(bad_aad));
+
+    // Empty plaintext + AAD round-trips losslessly
+    val empty_sealed = unwrap(aead_seal(key, nonce, "aad-only", ""));
+    assert(len(empty_sealed) == 32);
+    assert(unwrap(aead_open(key, nonce, "aad-only", empty_sealed)) == "");
+    0
+}
+
+def test_ed25519() -> i64 effect alloc, random, throw {
+    // RFC 8032 Test Vector 1
+    val tv1_sk = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+    val tv1_pk = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    val tv1_sig = ed25519_sign_msg(tv1_sk, "");
+    assert(tv1_sig == "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+    assert(ed25519_verify_sig(tv1_pk, "", tv1_sig));
+    assert(ed25519_verify_sig(tv1_pk, "x", tv1_sig) == false);
+
+    // Ephemeral CSPRNG keypair + sign + verify + tamper rejection
+    val kp = ed25519_generate_keypair();
+    assert(len(kp) == 129);
+    val pub_hex = slice(kp, 0, 64);
+    val seed_hex = slice(kp, 65, 129);
+    val sig = ed25519_sign_msg(seed_hex, "palantir-edge-hot-swap-v2");
+    assert(len(sig) == 128);
+    assert(ed25519_verify_sig(pub_hex, "palantir-edge-hot-swap-v2", sig));
+    assert(ed25519_verify_sig(pub_hex, "palantir-edge-hot-swap-v3", sig) == false);
+
+    val r1 = random_bytes_hex(32);
+    val r2 = random_bytes_hex(32);
+    assert(len(r1) == 64);
+    assert(len(r2) == 64);
+    assert(r1 != r2);
+    0
+}
+
+def main() -> i64 effect alloc, random, throw {
+    val _a = test_hmac_sha256();
+    val _b = test_hkdf_sha256();
+    val _c = test_chacha20_poly1305();
+    val _d = test_ed25519();
+    0
+}

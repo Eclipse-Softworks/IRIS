@@ -23,6 +23,8 @@ const SYNTH_FLAG: u32 = 0x8000_0000;
 pub(super) enum SynthMarker {
     Expr(crate::thir::ThirExpr),
     Block(crate::thir::ThirBlock),
+    /// The default value of a parameter, in a call that leaves it out.
+    Default(AstExpr),
 }
 
 #[allow(dead_code)]
@@ -125,8 +127,13 @@ pub(super) fn thir_expr_uses_name(e: &crate::thir::ThirExpr, name: &str) -> bool
         crate::thir::ThirExprKind::MethodCall { receiver, args, .. } => {
             thir_expr_uses_name(receiver, name) || args.iter().any(|a| thir_expr_uses_name(a, name))
         }
-        crate::thir::ThirExprKind::Field { base, .. }
-        | crate::thir::ThirExprKind::TupleIndex { base, .. }
+        // `shapes.LIMIT` is the constant `shapes__LIMIT`.
+        crate::thir::ThirExprKind::Field { base, field, .. } => {
+            thir_expr_uses_name(base, name)
+                || matches!(&base.kind, crate::thir::ThirExprKind::Value { name: file, .. }
+                    if super::names_constant(file, field, name))
+        }
+        crate::thir::ThirExprKind::TupleIndex { base, .. }
         | crate::thir::ThirExprKind::Destructure { base, .. } => thir_expr_uses_name(base, name),
         crate::thir::ThirExprKind::Index { base, indices } => {
             thir_expr_uses_name(base, name) || indices.iter().any(|i| thir_expr_uses_name(i, name))
@@ -300,13 +307,13 @@ pub(super) fn thir_expr_migratable(e: &crate::thir::ThirExpr) -> bool {
         } => {
             thir_expr_migratable(cond)
                 && thir_block_migratable(then_block)
-                && else_block.as_ref().map_or(true, thir_block_migratable)
+                && else_block.as_ref().is_none_or(thir_block_migratable)
         }
         crate::thir::ThirExprKind::Array(elems) => elems.iter().all(thir_expr_migratable),
         crate::thir::ThirExprKind::Mask { body, .. } => thir_block_migratable(body),
         crate::thir::ThirExprKind::StructLit { fields, spread, .. } => {
             fields.iter().all(|f| thir_expr_migratable(&f.value))
-                && spread.as_ref().map_or(true, |s| thir_expr_migratable(s))
+                && spread.as_ref().is_none_or(|s| thir_expr_migratable(s))
         }
         crate::thir::ThirExprKind::Raise { args, .. } => args.iter().all(thir_expr_migratable),
         crate::thir::ThirExprKind::MethodCall { receiver, args, .. } => {
@@ -315,7 +322,7 @@ pub(super) fn thir_expr_migratable(e: &crate::thir::ThirExpr) -> bool {
         crate::thir::ThirExprKind::Lambda { params, body, .. } => {
             params
                 .iter()
-                .all(|p| p.default.as_ref().map_or(true, thir_expr_migratable))
+                .all(|p| p.default.as_ref().is_none_or(thir_expr_migratable))
                 && thir_expr_migratable(body)
         }
         crate::thir::ThirExprKind::Handle { expr, arms, .. } => {
@@ -335,7 +342,7 @@ pub(super) fn thir_expr_migratable(e: &crate::thir::ThirExpr) -> bool {
         } => {
             thir_expr_migratable(scrutinee)
                 && arms.iter().all(|a| {
-                    a.guard.as_ref().map_or(true, thir_expr_migratable)
+                    a.guard.as_ref().is_none_or(thir_expr_migratable)
                         && thir_expr_migratable(&a.body)
                 })
         }
@@ -379,7 +386,7 @@ pub(super) fn thir_stmt_migratable(s: &crate::thir::ThirStmt) -> bool {
         } => {
             thir_expr_migratable(start)
                 && thir_expr_migratable(end)
-                && step.as_ref().map_or(true, thir_expr_migratable)
+                && step.as_ref().is_none_or(thir_expr_migratable)
                 && thir_block_migratable(body)
         }
         crate::thir::ThirStmtKind::ParFor {
@@ -397,11 +404,11 @@ pub(super) fn thir_stmt_migratable(s: &crate::thir::ThirStmt) -> bool {
             true
         }
         crate::thir::ThirStmtKind::Spawn { body, group } => {
-            thir_block_migratable(body) && group.as_ref().map_or(true, thir_expr_migratable)
+            thir_block_migratable(body) && group.as_ref().is_none_or(thir_expr_migratable)
         }
         crate::thir::ThirStmtKind::Select { arms, default } => {
             arms.iter().all(|a| thir_block_migratable(&a.body))
-                && default.as_ref().map_or(true, thir_block_migratable)
+                && default.as_ref().is_none_or(thir_block_migratable)
         }
         crate::thir::ThirStmtKind::Handle { expr, arms, .. } => {
             thir_expr_migratable(expr) && arms.iter().all(|a| thir_expr_migratable(&a.body))
@@ -411,7 +418,7 @@ pub(super) fn thir_stmt_migratable(s: &crate::thir::ThirStmt) -> bool {
 
 pub(super) fn thir_block_migratable(b: &crate::thir::ThirBlock) -> bool {
     b.stmts.iter().all(thir_stmt_migratable)
-        && b.tail.as_ref().map_or(true, |t| thir_expr_migratable(t))
+        && b.tail.as_ref().is_none_or(|t| thir_expr_migratable(t))
 }
 
 pub(super) fn thir_matches_ast(thir: &crate::thir::ThirExpr, ast: &AstExpr) -> bool {
@@ -770,11 +777,13 @@ pub(super) fn thir_to_ast(e: &crate::thir::ThirExpr) -> AstExpr {
             receiver,
             method,
             args,
+            names,
             ..
         } => AstExpr::MethodCall {
             base: Box::new(thir_to_ast(receiver)),
             method: method.clone(),
             args: args.iter().map(thir_to_ast).collect(),
+            names: names.clone(),
             span: e.span,
         },
         crate::thir::ThirExprKind::Field { base, field, .. } => AstExpr::FieldAccess {
@@ -787,7 +796,7 @@ pub(super) fn thir_to_ast(e: &crate::thir::ThirExpr) -> AstExpr {
             index: *index,
             span: e.span,
         },
-        crate::thir::ThirExprKind::Destructure { base, index } => AstExpr::TupleIndex {
+        crate::thir::ThirExprKind::Destructure { base, index, .. } => AstExpr::TupleIndex {
             base: Box::new(thir_to_ast(base)),
             index: *index,
             span: e.span,
@@ -1150,11 +1159,12 @@ pub(super) fn thir_block_to_ast(b: &crate::thir::ThirBlock) -> AstBlock {
 
 pub(super) fn thir_arm_to_ast(a: &crate::thir::ThirArm) -> AstWhenArm {
     AstWhenArm {
-        pattern: a.pattern.clone(),
         guard: a.guard.as_ref().map(|g| Box::new(thir_to_ast(g))),
-        body: Box::new(thir_to_ast(&a.body)),
-        span: a.span,
-        enum_name: String::new(),
-        variant_name: String::new(),
+        ..AstWhenArm::new(
+            a.pattern.clone(),
+            thir_to_ast(&a.body),
+            a.pattern_span,
+            a.span,
+        )
     }
 }

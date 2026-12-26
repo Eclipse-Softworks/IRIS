@@ -1,0 +1,36 @@
+// `dyn Trait` for a trait declared in a brought file (#175). Until
+// 2026-12-22 the trait was registered as `dyn_shapes_module__Shape` while this
+// file's `dyn Shape` kept the bare name: every call through it was E0117
+// ("trait `Shape` has no method `area`"), and `impl Shape for Circle` here
+// did not count as implementing it (E0108).
+bring "dyn_shapes_module.iris"
+record Holder { shape: dyn Shape, name: str = "h" }
+record Circle { r: f64 = 1.0 }
+impl Shape for Circle {
+    def area(self) -> f64 { 3.0 * self.r * self.r }
+    def label(self) -> str { "circle" }
+}
+def area_of(s: dyn Shape) -> f64 { s.area() }
+def area_ref(s: &dyn Shape) -> f64 { s.area() }
+def area_generic[T where T: Shape](x: T) -> f64 { x.area() }
+
+def main() -> i64 {
+    assert(area_of(make(3.0)) == 9.0)
+    val m = make(1.5)
+    assert(area_ref(&m) == 3.0 && m.label() == "rect")
+    val h = Holder { shape: Sq { s: 2.0 } }
+    assert(h.shape.area() == 4.0)
+    val xs: list<dyn Shape> = list()
+    push(xs, Sq { s: 1.0 })
+    push(xs, Circle { r: 1.0 })
+    push(xs, make(4.0))
+    var t = 0.0
+    for x in xs { t = t + x.area() }
+    assert(t == 20.0)
+    assert(total(&xs) == 20.0)
+    assert(area_of(Circle { r: 2.0 }) == 12.0)
+    assert(area_generic(Circle { r: 1.0 }) == 3.0)
+    assert(area_generic(Sq { s: 3.0 }) == 9.0)
+    println("dyn trait across files ok")
+    0
+}

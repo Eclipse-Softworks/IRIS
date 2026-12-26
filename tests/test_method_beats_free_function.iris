@@ -1,0 +1,60 @@
+// A record's own method wins over a free function of the same name.
+// Before the fix, `m.make(5)` called the free `make(id)` as an extension
+// method, passing `m` as `id` (E0109 on both backends), whenever the free
+// function happened to share the method's name. Extension methods still
+// apply to receivers that have no method of that name.
+
+record Maker { base: i64 }
+
+impl Maker {
+    def make(self: &Maker, k: i64) -> i64 {
+        self.base + k
+    }
+    def scale(self: &Maker) -> i64 {
+        self.base * 10
+    }
+}
+
+trait Shape {
+    def area(self: &Self) -> i64
+}
+
+record Square { side: i64 }
+
+impl Shape for Square {
+    def area(self: &Square) -> i64 {
+        self.side * self.side
+    }
+}
+
+def make(id: i64) -> i64 {
+    id * 1000
+}
+
+def scale(x: i64) -> i64 {
+    x * 2
+}
+
+def area(s: str) -> i64 {
+    len(s)
+}
+
+def main() -> i64 {
+    val m = Maker { base: 100 }
+    assert(m.make(5) == 105)
+    assert(m.scale() == 1000)
+    assert(make(5) == 5000)
+
+    // Extension methods are unchanged where the receiver has no such method.
+    assert(21.scale() == 42)
+    assert(7.make() == 7000)
+
+    // A trait method wins too, directly and through `dyn`.
+    val sq = Square { side: 6 }
+    assert(sq.area() == 36)
+    val shapes: list<dyn Shape> = [Square { side: 3 }]
+    assert(list_get(shapes, 0).area() == 9)
+    assert("abcd".area() == 4)
+    println("methods resolved")
+    0
+}

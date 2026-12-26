@@ -1,0 +1,46 @@
+// `try_recv` (std.async) takes a channel of any element type and gives the
+// value back with that type (known-issues #154). It was declared for
+// `chan<i64>` only: `try_recv` of a `chan<str>` crashed natively
+// (`unbox_i64 type mismatch`) and was typed `option<i64>`.
+
+bring std.async
+
+record Reading { id: i64, label: str }
+
+def main() -> i64 {
+    // Strings: none at once when empty, then the values in order.
+    val words: chan<str> = channel()
+    assert(is_none(try_recv(words)))
+    send(words, "hello")
+    send(words, "world")
+    val first = try_recv(words)
+    assert(is_some(first))
+    val w = unwrap(first)
+    assert(w == "hello")
+    assert(unwrap(try_recv(words)) + "!" == "world!")
+    assert(is_none(try_recv(words)))
+
+    // Floats.
+    val levels: chan<f64> = channel()
+    send(levels, 2.5)
+    assert(unwrap(try_recv(levels)) * 2.0 == 5.0)
+
+    // Records, read through `if let`.
+    val readings: chan<Reading> = channel()
+    send(readings, Reading { id: 7, label: "north" })
+    var seen = ""
+    if let some(r) = try_recv(readings) {
+        assert(r.id == 7)
+        seen = r.label
+    }
+    assert(seen == "north")
+    assert(is_none(try_recv(readings)))
+
+    // `i64`, as before.
+    val counts: chan<i64> = channel()
+    send(counts, 41)
+    assert(unwrap(try_recv(counts)) + 1 == 42)
+
+    println("try_recv of str, f64, record and i64 channels ok")
+    return 0
+}

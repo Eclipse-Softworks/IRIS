@@ -1,0 +1,14 @@
+// expect: ok
+
+def main() -> i64 {
+    val m: map<str, i64> = map()
+    map_set(m, "a", 1)
+    val n: u8 = 200
+    println(list(1, 2))
+    println(m)
+    println(n)
+    println(to_str((1, "t")))
+    assert(len(m) == 1, 42)
+    assert(str_len("abc") == 3)
+    return 0
+}

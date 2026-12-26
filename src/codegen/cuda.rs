@@ -36,6 +36,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use super::build::find_clang;
+use super::llvm_runtime_decls::power_body;
 use crate::error::CodegenError;
 use crate::ir::block::BlockId;
 use crate::ir::function::IrFunction;
@@ -228,6 +229,14 @@ impl Dv {
     fn is_float(self) -> bool {
         matches!(self, Dv::F32 | Dv::F64)
     }
+    /// The least value of the signed type of this width.
+    fn least(self) -> i64 {
+        match self {
+            Dv::I8 => i8::MIN as i64,
+            Dv::I32 => i32::MIN as i64,
+            _ => i64::MIN,
+        }
+    }
     fn is_int(self) -> bool {
         matches!(self, Dv::I8 | Dv::I32 | Dv::I64)
     }
@@ -362,8 +371,8 @@ fn local_reason(func: &IrFunction) -> Option<String> {
                 | IrInstr::ConstFloat { .. }
                 | IrInstr::ConstBool { .. } => true,
                 IrInstr::ConstStr { result, .. } => panic_msgs.contains(result),
-                // Launch arguments borrow tensor storage from the host. Host
-                // reference counts have no representation in a device kernel.
+                // Device tensor descriptors borrow storage for the launch.
+                // Only their host owners participate in reference counting.
                 IrInstr::Retain { ptr } | IrInstr::Release { ptr, .. } => {
                     matches!(func.value_type(*ptr).and_then(dv), Some((Dv::Tensor, _)))
                 }
@@ -439,7 +448,7 @@ fn local_reason(func: &IrFunction) -> Option<String> {
                 }
                 IrInstr::Call {
                     args, result_ty, ..
-                } => args.iter().all(ty_ok) && result_ty.as_ref().map_or(true, |t| dv(t).is_some()),
+                } => args.iter().all(ty_ok) && result_ty.as_ref().is_none_or(|t| dv(t).is_some()),
                 IrInstr::Br { .. }
                 | IrInstr::CondBr { .. }
                 | IrInstr::Return { .. }
@@ -596,10 +605,50 @@ impl ModCtx<'_> {
     }
 }
 
-/// The device module of `module`.
+/// The functions the kernels of `module` can call: the bodies of its `par
+/// for` loops, its `@kernel` functions, and what those call.
+fn called_by_kernels(module: &IrModule) -> HashSet<String> {
+    let mut found: HashSet<String> = HashSet::new();
+    let mut open: Vec<String> = Vec::new();
+    for f in module.functions() {
+        if f.attrs.iter().any(|a| a == "kernel") {
+            open.push(f.name.clone());
+        }
+        for instr in f.blocks().iter().flat_map(|b| &b.instrs) {
+            if let IrInstr::ParFor { body_fn, .. } = instr {
+                open.push(body_fn.clone());
+            }
+        }
+    }
+    while let Some(name) = open.pop() {
+        let Some(f) = module.function_by_name(&name) else {
+            continue;
+        };
+        if !found.insert(name) {
+            continue;
+        }
+        for instr in f.blocks().iter().flat_map(|b| &b.instrs) {
+            if let IrInstr::Call { callee, .. } = instr {
+                open.push(callee.clone());
+            }
+        }
+    }
+    found
+}
+
+/// The device module of `module`: every function that can run on the device.
 pub fn device_module(
     module: &IrModule,
     target: DeviceTarget,
+) -> Result<DeviceModule, CodegenError> {
+    device_module_of(module, target, |_| true)
+}
+
+/// The device module of `module`, with the functions that `wanted` accepts.
+fn device_module_of(
+    module: &IrModule,
+    target: DeviceTarget,
+    wanted: impl Fn(&str) -> bool,
 ) -> Result<DeviceModule, CodegenError> {
     let (eligible, host_only) = classify(module);
     let mut cx = ModCtx {
@@ -627,7 +676,7 @@ pub fn device_module(
     // Functions, in module order.
     let mut functions = String::new();
     for f in module.functions() {
-        if eligible.contains(&f.name) {
+        if eligible.contains(&f.name) && wanted(&f.name) {
             functions.push_str(&emit_function(&mut cx, f)?);
         }
     }
@@ -1031,7 +1080,16 @@ fn emit_instr(
         } => {
             let (d, unsigned) = fe.dv_of(*operand);
             let x = fe.val(*operand);
-            emit_unary(cx, fe, *op, d, unsigned, &x, &format!("%v{}", result.0));
+            emit_unary(
+                cx,
+                fe,
+                *op,
+                d,
+                unsigned,
+                &x,
+                &format!("%v{}", result.0),
+                loc,
+            );
         }
         IrInstr::Cast {
             result,
@@ -1352,21 +1410,18 @@ fn emit_binop(
         return;
     }
     // Integers (and bool for the bitwise operators).
-    let checked = matches!(d, Dv::I64 | Dv::I32);
-    let min = if d == Dv::I64 {
-        "-9223372036854775808"
-    } else {
-        "-2147483648"
-    };
+    // The operation in an error record; 8 more where the operands are `u64`s.
+    let base = if d == Dv::I64 && unsigned { 8 } else { 0 };
     let (wa, wb) = (fe.wide(a, d, unsigned), fe.wide(b, d, unsigned));
     match op {
-        BinOp::Add | BinOp::Sub | BinOp::Mul if checked => {
+        BinOp::Add | BinOp::Sub | BinOp::Mul => {
+            let sign = if unsigned { "u" } else { "s" };
             let (name, code) = match op {
-                BinOp::Add => ("sadd", 0),
-                BinOp::Sub => ("ssub", 1),
-                _ => ("smul", 2),
+                BinOp::Add => ("add", 0),
+                BinOp::Sub => ("sub", 1),
+                _ => ("mul", 2),
             };
-            let full = format!("llvm.{name}.with.overflow.{ty}");
+            let full = format!("llvm.{sign}{name}.with.overflow.{ty}");
             cx.declare(format!("declare {{ {ty}, i1 }} @{full}({ty}, {ty})"));
             let pair = fe.t();
             fe.line(format!(
@@ -1374,71 +1429,72 @@ fn emit_binop(
             ));
             let ov = fe.t();
             fe.line(format!("{ov} = extractvalue {{ {ty}, i1 }} {pair}, 1"));
-            fe.fail_if(&ov, ERR_OVERFLOW, &code.to_string(), (&wa, &wb), loc, 0);
+            let code = (base + code).to_string();
+            fe.fail_if(&ov, ERR_OVERFLOW, &code, (&wa, &wb), loc, 0);
             fe.line(format!("{r} = extractvalue {{ {ty}, i1 }} {pair}, 0"));
         }
-        BinOp::Add | BinOp::WrapAdd => fe.line(format!("{r} = add {ty} {a}, {b}")),
-        BinOp::Sub | BinOp::WrapSub => fe.line(format!("{r} = sub {ty} {a}, {b}")),
-        BinOp::Mul | BinOp::WrapMul => fe.line(format!("{r} = mul {ty} {a}, {b}")),
+        BinOp::WrapAdd => fe.line(format!("{r} = add {ty} {a}, {b}")),
+        BinOp::WrapSub => fe.line(format!("{r} = sub {ty} {a}, {b}")),
+        BinOp::WrapMul => fe.line(format!("{r} = mul {ty} {a}, {b}")),
         BinOp::Div | BinOp::FloorDiv | BinOp::Mod => {
             let z = fe.t();
             fe.line(format!("{z} = icmp eq {ty} {b}, 0"));
             fe.fail_if(&z, ERR_DIV_ZERO, "0", (&wa, &wb), loc, 0);
-            if checked {
-                let m = fe.t();
-                fe.line(format!("{m} = icmp eq {ty} {a}, {min}"));
-                let n = fe.t();
-                fe.line(format!("{n} = icmp eq {ty} {b}, -1"));
-                let edge = fe.t();
-                fe.line(format!("{edge} = and i1 {m}, {n}"));
-                if op == BinOp::Mod {
-                    // MIN % -1 is 0.
-                    let safe = fe.t();
-                    fe.line(format!("{safe} = select i1 {edge}, {ty} 1, {ty} {b}"));
-                    fe.line(format!("{r} = srem {ty} {a}, {safe}"));
-                    return;
-                }
-                fe.fail_if(&edge, ERR_OVERFLOW, "3", (&wa, &wb), loc, 0);
-                if op == BinOp::Div {
-                    fe.line(format!("{r} = sdiv {ty} {a}, {b}"));
-                } else {
-                    let q = fe.t();
-                    fe.line(format!("{q} = sdiv {ty} {a}, {b}"));
-                    let rem = fe.t();
-                    fe.line(format!("{rem} = srem {ty} {a}, {b}"));
-                    let rnz = fe.t();
-                    fe.line(format!("{rnz} = icmp ne {ty} {rem}, 0"));
-                    let x = fe.t();
-                    fe.line(format!("{x} = xor {ty} {rem}, {b}"));
-                    let neg = fe.t();
-                    fe.line(format!("{neg} = icmp slt {ty} {x}, 0"));
-                    let adj = fe.t();
-                    fe.line(format!("{adj} = and i1 {rnz}, {neg}"));
-                    let dz = fe.t();
-                    fe.line(format!("{dz} = zext i1 {adj} to {ty}"));
-                    fe.line(format!("{r} = sub {ty} {q}, {dz}"));
-                }
-            } else {
-                let inst = match (op, unsigned) {
-                    (BinOp::Mod, true) => "urem",
-                    (BinOp::Mod, false) => "srem",
-                    (_, true) => "udiv",
-                    (_, false) => "sdiv",
-                };
+            if unsigned {
+                let inst = if op == BinOp::Mod { "urem" } else { "udiv" };
                 fe.line(format!("{r} = {inst} {ty} {a}, {b}"));
+                return;
+            }
+            let min = d.least();
+            let m = fe.t();
+            fe.line(format!("{m} = icmp eq {ty} {a}, {min}"));
+            let n = fe.t();
+            fe.line(format!("{n} = icmp eq {ty} {b}, -1"));
+            let edge = fe.t();
+            fe.line(format!("{edge} = and i1 {m}, {n}"));
+            if op == BinOp::Mod {
+                // MIN % -1 is 0.
+                let safe = fe.t();
+                fe.line(format!("{safe} = select i1 {edge}, {ty} 1, {ty} {b}"));
+                fe.line(format!("{r} = srem {ty} {a}, {safe}"));
+                return;
+            }
+            fe.fail_if(&edge, ERR_OVERFLOW, "3", (&wa, &wb), loc, 0);
+            if op == BinOp::Div {
+                fe.line(format!("{r} = sdiv {ty} {a}, {b}"));
+            } else {
+                let q = fe.t();
+                fe.line(format!("{q} = sdiv {ty} {a}, {b}"));
+                let rem = fe.t();
+                fe.line(format!("{rem} = srem {ty} {a}, {b}"));
+                let rnz = fe.t();
+                fe.line(format!("{rnz} = icmp ne {ty} {rem}, 0"));
+                let x = fe.t();
+                fe.line(format!("{x} = xor {ty} {rem}, {b}"));
+                let neg = fe.t();
+                fe.line(format!("{neg} = icmp slt {ty} {x}, 0"));
+                let adj = fe.t();
+                fe.line(format!("{adj} = and i1 {rnz}, {neg}"));
+                let dz = fe.t();
+                fe.line(format!("{dz} = zext i1 {adj} to {ty}"));
+                fe.line(format!("{r} = sub {ty} {q}, {dz}"));
             }
         }
         BinOp::Pow => {
             helper_pow(cx);
-            if d == Dv::I64 {
-                fe.line(format!(
-                    "{r} = call i64 @__iris_dev_pow_i64(i64 {a}, i64 {b})"
-                ));
-            } else {
-                let p = fe.t();
-                fe.line(format!(
-                    "{p} = call i64 @__iris_dev_pow_i64(i64 {wa}, i64 {wb})"
-                ));
+            let below = (d.least() as u64).wrapping_neg() as i64;
+            let most = match (d, unsigned) {
+                (Dv::I64, true) => -1,
+                (_, true) => (1i64 << d.bits()) - 1,
+                (_, false) => d.least().wrapping_neg().wrapping_sub(1),
+            };
+            let p = if d == Dv::I64 { r.to_owned() } else { fe.t() };
+            fe.line(format!(
+                "{p} = call i64 @__iris_dev_pow_int(i64 {wa}, i64 {wb}, i64 {most}, i64 {below}, i1 {}, i64 {loc})",
+                base != 0
+            ));
+            fe.propagate();
+            if d != Dv::I64 {
                 fe.line(format!("{r} = trunc i64 {p} to {ty}"));
             }
         }
@@ -1478,23 +1534,40 @@ fn emit_unary(
     fe: &mut FnEmit,
     op: ScalarUnaryOp,
     d: Dv,
-    _unsigned: bool,
+    unsigned: bool,
     x: &str,
     r: &str,
+    loc: i64,
 ) {
     let ty = d.ll();
+    let least = d.least();
     let float = d.is_float();
     let lib = |cx: &mut ModCtx, name: &str| cx.libdevice(name, ty, 1);
     match op {
         ScalarUnaryOp::Neg if float => fe.line(format!("{r} = fneg {ty} {x}")),
-        ScalarUnaryOp::Neg => fe.line(format!("{r} = sub {ty} 0, {x}")),
+        ScalarUnaryOp::Neg => {
+            // The one value without a negative: MIN, or any but 0 of an
+            // unsigned type.
+            let (test, edge) = if unsigned { ("ne", 0) } else { ("eq", least) };
+            let bad = fe.t();
+            fe.line(format!("{bad} = icmp {test} {ty} {x}, {edge}"));
+            let wide = fe.wide(x, d, unsigned);
+            let code = if unsigned && d == Dv::I64 { "9" } else { "1" };
+            fe.fail_if(&bad, ERR_OVERFLOW, code, ("0", &wide), loc, 0);
+            fe.line(format!("{r} = sub {ty} 0, {x}"));
+        }
         ScalarUnaryOp::Not => fe.line(format!("{r} = xor i1 {x}, true")),
         ScalarUnaryOp::BitNot => fe.line(format!("{r} = xor {ty} {x}, -1")),
         ScalarUnaryOp::Abs if float => {
             let f = cx.intrinsic("fabs", ty, 1);
             fe.line(format!("{r} = call {ty} @{f}({ty} {x})"));
         }
+        ScalarUnaryOp::Abs if unsigned => fe.line(format!("{r} = add {ty} {x}, 0")),
         ScalarUnaryOp::Abs => {
+            let bad = fe.t();
+            fe.line(format!("{bad} = icmp eq {ty} {x}, {least}"));
+            let wide = fe.wide(x, d, unsigned);
+            fe.fail_if(&bad, ERR_OVERFLOW, "5", (&wide, "0"), loc, 0);
             let full = format!("llvm.abs.{ty}");
             cx.declare(format!("declare {ty} @{full}({ty}, i1)"));
             fe.line(format!("{r} = call {ty} @{full}({ty} {x}, i1 false)"));
@@ -1536,6 +1609,11 @@ fn emit_unary(
                 ("fcmp ogt", "fcmp olt")
             } else {
                 ("icmp sgt", "icmp slt")
+            };
+            let (gt, lt) = if unsigned {
+                ("icmp ugt", "icmp ult")
+            } else {
+                (gt, lt)
             };
             let pos = fe.t();
             fe.line(format!("{pos} = {gt} {ty} {x}, {zero}"));
@@ -1597,7 +1675,9 @@ fn emit_cast(
         }
         (false, false) => {
             let (fb, tb) = (from.bits(), to.bits());
-            if fb > tb {
+            if to == Dv::Bool {
+                fe.line(format!("{r} = icmp ne {f} {x}, 0"));
+            } else if fb > tb {
                 fe.line(format!("{r} = trunc {f} {x} to {t}"));
             } else {
                 let inst = if fu || from == Dv::Bool {
@@ -2651,33 +2731,22 @@ fn helper_einsum(cx: &mut ModCtx, notation: &str) -> Result<String, CodegenError
     Ok(name)
 }
 
-/// `iris_pow_i64`: by squaring, wrapping; a negative exponent gives 0.
+/// `iris_pow_int`, with the type's limits in place of its code.
 fn helper_pow(cx: &mut ModCtx) {
-    cx.helper("__iris_dev_pow_i64", |_| {
-        "define internal i64 @__iris_dev_pow_i64(i64 %base, i64 %exp) {\n\
-entry:\n\
-  %neg = icmp slt i64 %exp, 0\n\
-  br i1 %neg, label %zero, label %h\n\
-zero:\n\
-  ret i64 0\n\
-h:\n\
-  %r = phi i64 [ 1, %entry ], [ %r1, %b ]\n\
-  %bs = phi i64 [ %base, %entry ], [ %bs1, %b ]\n\
-  %e = phi i64 [ %exp, %entry ], [ %e1, %b ]\n\
-  %more = icmp sgt i64 %e, 0\n\
-  br i1 %more, label %b, label %done\n\
-b:\n\
-  %odd = and i64 %e, 1\n\
-  %isodd = icmp ne i64 %odd, 0\n\
-  %rm = mul i64 %r, %bs\n\
-  %r1 = select i1 %isodd, i64 %rm, i64 %r\n\
-  %bs1 = mul i64 %bs, %bs\n\
-  %e1 = ashr i64 %e, 1\n\
-  br label %h\n\
-done:\n\
-  ret i64 %r\n\
-}\n\n"
-            .to_owned()
+    cx.helper("__iris_dev_pow_int", |_| {
+        let fail = |code: i32, op: &str| {
+            format!(
+                "call void @__iris_dev_fail(i32 {code}, i32 {op}, i64 %base, i64 %exp, i64 %loc, i64 0)"
+            )
+        };
+        let too_large = format!(
+            "%op = select i1 %is_u64, i32 14, i32 6\n  {}",
+            fail(ERR_OVERFLOW, "%op")
+        );
+        format!(
+            "define internal i64 @__iris_dev_pow_int(i64 %base, i64 %exp, i64 %most, i64 %most_below, i1 %is_u64, i64 %loc) {{\n{}}}\n\n",
+            power_body(&fail(ERR_DIV_ZERO, "0"), &too_large)
+        )
     });
 }
 
@@ -2716,7 +2785,10 @@ fn c_bytes(s: &[u8]) -> String {
 /// `base` (host LLVM IR for `module`) with each device-code `par for` launched
 /// on the GPU through `iris_cuda_launch`, and the PTX embedded.
 pub fn offload(module: &IrModule, base: &str) -> Result<String, CodegenError> {
-    let device = device_module(module, DeviceTarget::Nvptx)?;
+    // Not the others: a function of a brought library that no loop calls could
+    // need the CUDA toolkit's math functions, and fail the build without it.
+    let called = called_by_kernels(module);
+    let device = device_module_of(module, DeviceTarget::Nvptx, |name| called.contains(name))?;
     for f in module.functions() {
         for instr in f.blocks().iter().flat_map(|b| &b.instrs) {
             if let IrInstr::ParFor { body_fn, .. } = instr {

@@ -1,0 +1,87 @@
+// A choice whose payloads are types from a brought module (known issue
+// #184). The checker resolved such a payload's name as written (`Kind`)
+// while the brought type is registered as `choice_payload_defs__Kind`, so
+// `Op.Un(Kind.Neg, 0)` was rejected with "this argument is `Kind`, but the
+// parameter is `Kind`".
+
+bring "choice_payload_defs.iris"
+
+choice Op {
+    Leaf(i64),
+    Un(Kind, i64),
+    Bin(Kind, i64, i64),
+    Ranged(Span2),
+    Boxed(Cell),
+    Many(list<Kind>),
+    Maybe(option<Kind>),
+}
+
+/// A choice from this file, with a payload from the brought one.
+choice Rewrite { Keep, Swap(Kind, Kind) }
+
+def code(k: Kind) -> i64 {
+    when k {
+        Kind.Add => 1,
+        Kind.Mul => 2,
+        Kind.Neg => 3,
+    }
+}
+
+def score(op: &Op) -> i64 {
+    when op {
+        Op.Leaf(v) => v,
+        Op.Un(k, a) => code(k) * 100 + a,
+        Op.Bin(k, a, b) => code(k) * 100 + a * 10 + b,
+        Op.Ranged(s) => s.hi - s.lo,
+        Op.Boxed(c) => c.v,
+        Op.Many(ks) => {
+            var t = 0
+            for k in ks {
+                t = t + code(k)
+            }
+            t
+        },
+        Op.Maybe(m) => when m {
+            some(k) => code(k),
+            none => -1,
+        },
+    }
+}
+
+def swap(r: Rewrite) -> Kind {
+    when r {
+        Rewrite.Keep => Kind.Add,
+        Rewrite.Swap(_, b) => b,
+    }
+}
+
+def main() -> i64 {
+    val ops = list(
+        Op.Leaf(7),
+        Op.Un(Kind.Neg, 4),
+        Op.Bin(Kind.Mul, 2, 5),
+        Op.Ranged(Span2 { lo: 3, hi: 10 }),
+        Op.Boxed(Cell { v: 9 }),
+        Op.Many(list(Kind.Add, Kind.Neg, Kind.Mul)),
+        Op.Maybe(some(Kind.Mul)),
+        Op.Maybe(none()),
+    )
+    val want = list(7, 304, 225, 7, 9, 6, 2, -1)
+    for i in 0..list_len(ops) {
+        assert(score(&ops[i]) == want[i], "op " + to_str(i) + " scored " + to_str(score(&ops[i])))
+    }
+    assert(code(swap(Rewrite.Swap(Kind.Add, Kind.Neg))) == 3)
+    assert(code(swap(Rewrite.Keep)) == 1)
+    // A payload kind read back out and stored in a list keeps its type.
+    val kinds: list<Kind> = list()
+    for op in ops {
+        when op {
+            Op.Un(k, _) => list_push(kinds, k),
+            Op.Bin(k, _, _) => list_push(kinds, k),
+            _ => {},
+        }
+    }
+    assert(list_len(kinds) == 2 && code(kinds[0]) == 3 && code(kinds[1]) == 2)
+    println("choice payloads from a brought module ok")
+    return 0
+}

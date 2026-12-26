@@ -1,0 +1,13 @@
+// expect: E0382 at 11:5
+// message: use of moved value `s`
+
+record Sim { trail: list<i64> = list(), tick: i64 = 0 }
+
+def consume(s: Sim) -> i64 { s.tick }
+
+def main() -> i64 {
+    var s = Sim {}
+    val t = consume(s)
+    s.tick = 1
+    return t
+}

@@ -119,7 +119,9 @@ fn a_wasi_build_runs() {
         .output()
         .unwrap();
     let notes = String::from_utf8_lossy(&build.stderr);
+    // With an SDK given, a failure is a failure.
     if !build.status.success()
+        && std::env::var_os("IRIS_WASI_SYSROOT").is_none()
         && (notes.contains("no native toolchain") || notes.contains("sysroot"))
     {
         eprintln!("skipped: no WASI toolchain: {notes}");

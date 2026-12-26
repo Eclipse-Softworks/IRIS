@@ -1,0 +1,820 @@
+Values given away or replaced on one way through the code only.
+
+=== changed on one way, given away on the other, then read
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def f(c: bool) {
+    var g = mk(2)
+    if c {
+        g.id = 3
+    } else {
+        val b = g;
+        println(b.id)
+    }
+    println(g.id)
+}
+
+def main() -> i64 {
+    f(true);
+    0
+}
+--- refused
+E0382 at 20:13: use of moved value `g`
+
+=== the same, then replaced
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def f(c: bool) {
+    var g = mk(2)
+    if c {
+        g.id = 3
+    } else {
+        val b = g;
+        println(b.id)
+    }
+    g = mk(5)
+    println(g.id)
+}
+
+def main() -> i64 {
+    f(true);
+    f(false);
+    0
+}
+--- prints
+mk 2
+mk 5
+drop 3
+5
+drop 5
+mk 2
+2
+drop 2
+mk 5
+5
+drop 5
+
+=== given away and replaced in a loop
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def f(n: i64) {
+    var g = mk(2)
+    for i in 0..3 {
+        if i == n {
+            val b = g;
+            println(b.id);
+            g = mk(i + 10)
+        } else {
+            g.id = g.id + 1
+        }
+    }
+    println(g.id)
+}
+
+def main() -> i64 {
+    f(1);
+    f(7);
+    0
+}
+--- prints
+mk 2
+3
+mk 11
+drop 3
+12
+drop 12
+mk 2
+5
+drop 5
+
+=== given away, then the loop is left
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def f(n: i64) {
+    var g = mk(2)
+    var i = 0
+    while i < 3 {
+        if i == n {
+            val b = g;
+            println(b.id);
+            break
+        } else {
+            g.id = g.id + 1
+        };
+        i += 1
+    }
+    println("end")
+}
+
+def main() -> i64 {
+    f(1);
+    f(7);
+    0
+}
+--- prints
+mk 2
+3
+drop 3
+end
+mk 2
+end
+drop 5
+
+=== given away in a loop that goes on
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def f(n: i64) {
+    var g = mk(2)
+    for i in 0..3 {
+        if i == n {
+            val b = g;
+            println(b.id)
+        } else {
+            g.id = g.id + 1
+        }
+    }
+    println("end")
+}
+
+def main() -> i64 {
+    f(1);
+    f(7);
+    0
+}
+--- refused
+E0382 at 19:20: use of moved value `g`
+
+=== three arms
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def take(g: G) -> i64 {
+    println("take " + to_str(g.id));
+    g.id
+}
+
+def f(c: i64) -> i64 {
+    var g = mk(2);
+    var h = mk(3)
+    when c {
+        0 => {
+            g = mk(4)
+        },
+        1 => {
+            println(take(g));
+            h.id = 9
+        },
+        _ => { println(take(h)) }
+    }
+    c
+}
+
+def main() -> i64 {
+    println(f(0));
+    println(f(1));
+    println(f(2));
+    0
+}
+--- prints
+mk 2
+mk 3
+mk 4
+drop 2
+drop 3
+drop 4
+0
+mk 2
+mk 3
+take 2
+drop 2
+2
+drop 9
+1
+mk 2
+mk 3
+take 3
+drop 3
+3
+drop 2
+2
+
+=== a field given away on one way
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def take(g: G) -> i64 {
+    println("take " + to_str(g.id));
+    g.id
+}
+
+record H { a: G, b: G }
+
+def f(c: bool) {
+    var h = H { a: mk(1), b: mk(2) }
+    if c {
+        h.a.id = 5
+    } else {
+        println(take(h.a))
+    }
+    println(h.b.id)
+}
+
+def main() -> i64 {
+    f(true);
+    f(false);
+    0
+}
+--- prints
+mk 1
+mk 2
+2
+drop 5
+drop 2
+mk 1
+mk 2
+take 1
+drop 1
+1
+2
+drop 2
+
+=== given away and replaced on one way
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def f(c: bool) {
+    var g = mk(2)
+    if c {
+        g.id = 3
+    } else {
+        val b = g;
+        println(b.id);
+        g = mk(8)
+    }
+    println(g.id)
+}
+
+def main() -> i64 {
+    f(true);
+    f(false);
+    0
+}
+--- prints
+mk 2
+3
+drop 3
+mk 2
+2
+mk 8
+drop 2
+8
+drop 8
+
+=== replaced, or given away further in
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def take(g: G) -> i64 {
+    println("take " + to_str(g.id));
+    g.id
+}
+
+def f(c: bool, d: bool) {
+    var g = mk(2)
+    if c {
+        g = mk(8)
+    } else {
+        if d { println(take(g)) }
+    }
+    println("end")
+}
+
+def main() -> i64 {
+    println("== tt");
+    f(true, true);
+    println("== tf");
+    f(true, false);
+    println("== ft");
+    f(false, true);
+    println("== ff");
+    f(false, false);
+    0
+}
+--- prints
+== tt
+mk 2
+mk 8
+drop 2
+end
+drop 8
+== tf
+mk 2
+mk 8
+drop 2
+end
+drop 8
+== ft
+mk 2
+take 2
+drop 2
+2
+end
+== ff
+mk 2
+end
+drop 2
+
+=== changed, or given away further in
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def take(g: G) -> i64 {
+    println("take " + to_str(g.id));
+    g.id
+}
+
+def f(c: bool, d: bool) {
+    var g = mk(2)
+    if c {
+        g.id = 8
+    } else {
+        if d { println(take(g)) }
+    }
+    println("end")
+}
+
+def main() -> i64 {
+    println("== tt");
+    f(true, true);
+    println("== tf");
+    f(true, false);
+    println("== ft");
+    f(false, true);
+    println("== ff");
+    f(false, false);
+    0
+}
+--- prints
+== tt
+mk 2
+end
+drop 8
+== tf
+mk 2
+end
+drop 8
+== ft
+mk 2
+take 2
+drop 2
+2
+end
+== ff
+mk 2
+end
+drop 2
+
+=== replaced, given away or neither
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def take(g: G) -> i64 {
+    println("take " + to_str(g.id));
+    g.id
+}
+
+def f(c: bool, d: bool) {
+    var g = mk(2)
+    if c {
+        g = mk(8)
+    } else {
+        if d { println(take(g)) } else { println("no") }
+    }
+    println("end")
+}
+
+def main() -> i64 {
+    println("== tt");
+    f(true, true);
+    println("== tf");
+    f(true, false);
+    println("== ft");
+    f(false, true);
+    println("== ff");
+    f(false, false);
+    0
+}
+--- prints
+== tt
+mk 2
+mk 8
+drop 2
+end
+drop 8
+== tf
+mk 2
+mk 8
+drop 2
+end
+drop 8
+== ft
+mk 2
+take 2
+drop 2
+2
+end
+== ff
+mk 2
+no
+end
+drop 2
+
+=== left alone, or given away further in
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def take(g: G) -> i64 {
+    println("take " + to_str(g.id));
+    g.id
+}
+
+def f(c: bool, d: bool) {
+    val g = mk(2)
+    if c { println("c") } else { if d { println(take(g)) } }
+    println("end")
+}
+
+def main() -> i64 {
+    println("== tt");
+    f(true, true);
+    println("== tf");
+    f(true, false);
+    println("== ft");
+    f(false, true);
+    println("== ff");
+    f(false, false);
+    0
+}
+--- prints
+== tt
+mk 2
+c
+end
+drop 2
+== tf
+mk 2
+c
+end
+drop 2
+== ft
+mk 2
+take 2
+drop 2
+2
+end
+== ff
+mk 2
+end
+drop 2
+
+=== replaced, then given away
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def take(g: G) -> i64 {
+    println("take " + to_str(g.id));
+    g.id
+}
+
+def f(c: bool, d: bool) {
+    var g = mk(2)
+    if c {
+        g = mk(8)
+    }
+    if d { println(take(g)) }
+    println("end")
+}
+
+def main() -> i64 {
+    println("== tt");
+    f(true, true);
+    println("== tf");
+    f(true, false);
+    println("== ft");
+    f(false, true);
+    println("== ff");
+    f(false, false);
+    0
+}
+--- prints
+== tt
+mk 2
+mk 8
+drop 2
+take 8
+drop 8
+8
+end
+== tf
+mk 2
+mk 8
+drop 2
+end
+drop 8
+== ft
+mk 2
+take 2
+drop 2
+2
+end
+== ff
+mk 2
+end
+drop 2
+
+=== given away, then replaced
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def take(g: G) -> i64 {
+    println("take " + to_str(g.id));
+    g.id
+}
+
+def f(c: bool, d: bool) {
+    var g = mk(2)
+    if d { println(take(g)) }
+    if c {
+        g = mk(8)
+    }
+    println("end")
+}
+
+def main() -> i64 {
+    println("== tt");
+    f(true, true);
+    println("== tf");
+    f(true, false);
+    println("== ft");
+    f(false, true);
+    println("== ff");
+    f(false, false);
+    0
+}
+--- prints
+== tt
+mk 2
+take 2
+drop 2
+2
+mk 8
+end
+drop 8
+== tf
+mk 2
+mk 8
+drop 2
+end
+drop 8
+== ft
+mk 2
+take 2
+drop 2
+2
+end
+== ff
+mk 2
+end
+drop 2
+
+=== replaced on the first pass only
+--- main.iris
+record P { name: str, xs: list<i64> }
+def eatp(p: P) { println(f"eatp {p.name} {len(p.xs)}") }
+
+def main() -> i64 {
+    var m = P { name: "a", xs: [1] }
+    for i in 0..3 {
+        eatp(m)
+        if i == 0 {
+            m = P { name: "b", xs: [1] }
+        }
+    }
+    0
+}
+--- refused
+E0382 at 7:14: cannot move `m` because it has already been moved
+
+=== given away on some passes
+--- main.iris
+record P { name: str, xs: list<i64> }
+def eatp(p: P) { println(f"eatp {p.name} {len(p.xs)}") }
+
+def main() -> i64 {
+    val p = P { name: "a", xs: [1] }
+    for i in 0..3 { if i > 0 { eatp(p) } }
+    0
+}
+--- refused
+E0382 at 6:37: cannot move `p` because it has already been moved
+
+=== variables with the names of variants
+--- main.iris
+choice K { a, b }
+
+def main() -> i64 {
+    var a = 0
+    var n = 0
+    for i in 0..3 {
+        when K.a {
+            a => {
+                a = a + 1
+            }
+            b => {
+                n = n + 1
+            }
+        }
+        val n = 7
+        println(n)
+    }
+    println(a)
+    println(n)
+    0
+}
+--- prints
+7
+7
+7
+3
+0
+
+=== names that hide others in a loop
+--- main.iris
+def main() -> i64 {
+    var x = 1
+    var y = 2
+    for i in 0..3 {
+        y = y + x
+        val (x, z) = (10, i)
+        y = y + x + z
+        for y in 0..2 { println(y) }
+        if i == 1 { x + 1 } else { 0 }
+    }
+    println(x)
+    println(y)
+    val f = |y: i64| {
+        var x = y;
+        x = x + 1;
+        x
+    }
+    println(f(4))
+    x = x + 1
+    {
+        val y = 3;
+        x = x + y
+    }
+    println(x)
+    0
+}
+--- prints
+0
+1
+0
+1
+0
+1
+1
+38
+5
+5

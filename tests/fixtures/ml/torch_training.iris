@@ -1,0 +1,95 @@
+// Trains net.pt with LibTorch and, next to it, the same two layers with
+// gradients worked out by hand. Loss and answers have to stay together.
+bring std.ml
+bring std.math
+
+record Net {
+    w1: list<f64>,  // 2 rows of 3
+    b1: list<f64>,
+    w2: list<f64>,  // 3 rows of 1
+    b2: f64,
+}
+
+/// The hidden values and the answer for one input row.
+def forward(net: &Net, x: &list<f64>) -> (list<f64>, f64) {
+    val h: list<f64> = list()
+    var y = net.b2
+    for j in 0..3 {
+        val v = tanh(x[0] * net.w1[j] + x[1] * net.w1[3 + j] + net.b1[j])
+        y = y + v * net.w2[j]
+        push(h, v)
+    }
+    (h, y)
+}
+
+/// One step down the gradient of the mean squared error; gives the loss before.
+def step(net: &mut Net, rows: &list<list<f64>>, wanted: &list<f64>, rate: f64) -> f64 {
+    val g1 = zero_bias(6)
+    val gb1 = zero_bias(3)
+    val g2 = zero_bias(3)
+    var gb2 = 0.0
+    var loss = 0.0
+    val n = to_f64(len(rows))
+    for r in 0..len(rows) {
+        val x = rows[r].clone()
+        val (h, y) = forward(net, &x)
+        val off = y - wanted[r]
+        loss = loss + off * off / n
+        val d = 2.0 * off / n
+        gb2 = gb2 + d
+        for j in 0..3 {
+            g2[j] = g2[j] + d * h[j]
+            val back = d * net.w2[j] * (1.0 - h[j] * h[j])
+            gb1[j] = gb1[j] + back
+            g1[j] = g1[j] + back * x[0]
+            g1[3 + j] = g1[3 + j] + back * x[1]
+        }
+    }
+    net.w1 = sgd_update(net.w1, g1, rate)
+    net.b1 = sgd_update(net.b1, gb1, rate)
+    net.w2 = sgd_update(net.w2, g2, rate)
+    net.b2 = net.b2 - rate * gb2
+    loss
+}
+
+def main() -> i64 {
+    var net = Net {
+        w1: [0.5, -0.25, 0.75, -0.5, 1.0, 0.25],
+        b1: [0.1, -0.1, 0.2],
+        w2: [1.0, -0.75, 0.5],
+        b2: 0.05,
+    }
+    val rows = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]]
+    val wanted = [0.0, 1.0, 1.0, 0.0]
+    val x = tensor_pair([0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0], [4, 2])
+    val y = tensor_pair(wanted.clone(), [4, 1])
+
+    val model = pytorch_load("net.pt")
+    assert(ml_backend_ready(model), "net.pt did not load")
+    var first = 0.0
+    var last = 0.0
+    for round in 0..200 {
+        val theirs = pytorch_train_step(model, [x.clone()], [y.clone()], 0.1)
+        val ours = step(&mut net, &rows, &wanted, 0.1)
+        assert(abs(theirs - ours) < 0.0001, f"round {round}: LibTorch {theirs}, by hand {ours}")
+        if round == 0 { first = theirs }
+        last = theirs
+    }
+    assert(last < first / 2.0, f"the loss went from {first} to {last}")
+    val answers = pytorch_run(model, &x)
+    assert(len(answers.0) == 4 && answers.1[0] == 4 && answers.1[1] == 1)
+    for r in 0..4 {
+        val (_, want) = forward(&net, rows[r])
+        assert(abs(answers.0[r] - want) < 0.001)
+    }
+
+    // Four targets in one row instead of one column: LibTorch would stretch
+    // both to 4x4 and learn the average. It is refused and changes nothing.
+    val sideways = tensor_pair(wanted.clone(), [1, 4])
+    assert(is_nan(pytorch_train_step(model, [x.clone()], [sideways], 0.1)), "a target of another shape was accepted")
+    val after = pytorch_run(model, &x)
+    for r in 0..4 { assert(after.0[r] == answers.0[r], "a refused step changed the weights") }
+    assert(pytorch_free(model) == 0)
+    println("LibTorch training passed")
+    0
+}

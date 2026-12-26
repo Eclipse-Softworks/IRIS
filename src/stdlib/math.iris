@@ -14,6 +14,7 @@ pub def e_const() -> f64 { 2.718281828459045 }
 
 // --- Integer Number Theory & Arithmetic ---
 
+/// The greatest common divisor, never negative.
 pub def gcd(a: i64, b: i64) -> i64 {
     var x = a
     var y = b
@@ -22,7 +23,7 @@ pub def gcd(a: i64, b: i64) -> i64 {
         y = x - (x / y) * y
         x = tmp
     }
-    x
+    if x < 0 { 0 - x } else { x }
 }
 
 pub def lcm(a: i64, b: i64) -> i64 {
@@ -73,8 +74,9 @@ pub def pow_i64(base: i64, exp: i64) -> i64 {
         if (cur_exp % 2) != 0 {
             result = result * b;
         };
-        b = b * b;
         cur_exp = cur_exp / 2;
+        // Only square what is still needed: the next square may not fit.
+        if cur_exp > 0 { b = b * b };
     };
     result
 }
@@ -109,7 +111,7 @@ pub def is_prime(n: i64) -> bool {
     if n <= 3 { return true };
     if (n % 2) == 0 || (n % 3) == 0 { return false };
     var i = 5;
-    while (i * i) <= n {
+    while i <= n / i {
         if (n % i) == 0 || (n % (i + 2)) == 0 {
             return false;
         };
@@ -151,22 +153,23 @@ pub def permutations(n: i64, r: i64) -> i64 {
 pub def combinations(n: i64, r: i64) -> i64 {
     if r < 0 || r > n { return 0 };
     val k = if r > (n - r) { n - r } else { r };
-    if k == 0 { return 1 };
-    var num = 1;
-    var den = 1;
+    // Divide at each step, by the common factor first, so that nothing on the
+    // way is larger than the answer.
+    var res = 1;
     var i = 1;
     while i <= k {
-        num = num * (n - i + 1);
-        den = den * i;
+        val factor = n - k + i;
+        val g = gcd(factor, i);
+        res = (res / (i / g)) * (factor / g);
         i = i + 1;
     };
-    num / den
+    res
 }
 
 // --- Floating Point Operations & Geometry ---
 
 pub def abs_f64(x: f64) -> f64 {
-    if x < 0.0 { -x } else { x }
+    if x <= 0.0 { 0.0 - x } else { x }
 }
 
 pub def clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
@@ -193,39 +196,42 @@ pub def rad_to_deg(rad: f64) -> f64 {
     rad * (180.0 / PI)
 }
 
+/// The same angle between -PI and PI. NaN for an infinite angle.
 pub def normalize_angle(rad: f64) -> f64 {
-    var a = rad;
-    while a > PI {
-        a = a - TAU;
-    };
-    while a < -PI {
-        a = a + TAU;
-    };
-    a
+    val a = rad % TAU;
+    if a > PI { a - TAU } else if a < -PI { a + TAU } else { a }
 }
 
 pub def hypot(x: f64, y: f64) -> f64 {
-    val sq = (x * x) + (y * y);
-    if sq < 0.00000000000001 { 0.0 } else { sqrt(sq) }
+    hypot_3d(x, y, 0.0)
 }
 
 pub def hypot_3d(x: f64, y: f64, z: f64) -> f64 {
     val sq = (x * x) + (y * y) + (z * z);
-    if sq < 0.00000000000001 { 0.0 } else { sqrt(sq) }
+    if sq != sq || (sq > 1e-290 && sq < 1e300) { return sqrt(sq) };
+    // The squares of very small and very large sides do not fit in an f64:
+    // measure in units of the longest side.
+    val m = max_f64(max_f64(abs_f64(x), abs_f64(y)), abs_f64(z));
+    if m == 0.0 || m > 1.7976931348623157e308 { return m };
+    val a = x / m;
+    val b = y / m;
+    val c = z / m;
+    m * sqrt((a * a) + (b * b) + (c * c))
 }
 
 pub def atan2(y: f64, x: f64) -> f64 {
-    if abs_f64(x) < 0.00000001 {
-        if y > 0.0 {
-            return PI * 0.5;
-        } else if y < 0.0 {
-            return -PI * 0.5;
-        } else {
-            return 0.0;
-        };
+    if x == 0.0 {
+        return if y > 0.0 { PI * 0.5 } else if y < 0.0 { -PI * 0.5 } else { y * 0.0 };
     };
+    // Only the ratio of the sides counts: in units of the longer one, the
+    // products below stay within an f64.
+    val m = max_f64(abs_f64(y), abs_f64(x));
+    val endless = m > 1.7976931348623157e308;
+    val sy = if !endless { y / m } else if abs_f64(y) == m { sign_f64(y) } else { 0.0 };
+    val sx = if !endless { x / m } else if abs_f64(x) == m { sign_f64(x) } else { 0.0 };
+    if sx == 0.0 { return sign_f64(sy) * PI * 0.5 };
 
-    val r = y / x;
+    val r = sy / sx;
     val r_abs = abs_f64(r);
     val c1 = 0.97239411;
     val c3 = -0.19194795;
@@ -242,8 +248,8 @@ pub def atan2(y: f64, x: f64) -> f64 {
         angle = -angle;
     };
 
-    if x < 0.0 {
-        if y >= 0.0 {
+    if sx < 0.0 {
+        if sy >= 0.0 {
             angle = angle + PI;
         } else {
             angle = angle - PI;
@@ -259,9 +265,9 @@ pub def atan2(y: f64, x: f64) -> f64 {
     while steps < 3 {
         val c = cos(t);
         val s = sin(t);
-        val d = (y * s) + (x * c);
+        val d = (sy * s) + (sx * c);
         if abs_f64(d) > 0.0 {
-            t = t + ((y * c) - (x * s)) / d;
+            t = t + ((sy * c) - (sx * s)) / d;
         };
         steps = steps + 1;
     };
@@ -275,6 +281,12 @@ pub def atan2(y: f64, x: f64) -> f64 {
 }
 
 pub def sinh(x: f64) -> f64 {
+    if abs_f64(x) < 0.5 {
+        // Near 0 the two exponentials cancel and take the digits with them.
+        val s = x * x;
+        val tail = 1.0 + (s / 72.0) * (1.0 + (s / 110.0) * (1.0 + (s / 156.0)));
+        return x * (1.0 + (s / 6.0) * (1.0 + (s / 20.0) * (1.0 + (s / 42.0) * tail)));
+    };
     (exp(x) - exp(-x)) * 0.5
 }
 
@@ -283,8 +295,8 @@ pub def cosh(x: f64) -> f64 {
 }
 
 pub def tanh(x: f64) -> f64 {
-    val e2x = exp(2.0 * x);
-    (e2x - 1.0) / (e2x + 1.0)
+    // Past 20 the answer is 1 to the last digit, and exp(x) soon is infinite.
+    if x > 20.0 { 1.0 } else if x < -20.0 { -1.0 } else { sinh(x) / cosh(x) }
 }
 
 pub def lerp(a: f64, b: f64, t: f64) -> f64 {
@@ -293,7 +305,7 @@ pub def lerp(a: f64, b: f64, t: f64) -> f64 {
 
 pub def inv_lerp(a: f64, b: f64, v: f64) -> f64 {
     val diff = b - a;
-    if abs_f64(diff) < 0.00000000000001 {
+    if diff == 0.0 {
         0.0
     } else {
         (v - a) / diff
@@ -306,6 +318,7 @@ pub def remap(v: f64, in_min: f64, in_max: f64, out_min: f64, out_max: f64) -> f
 }
 
 pub def smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    if edge0 == edge1 { return if x < edge0 { 0.0 } else { 1.0 } };
     val t = clamp_f64((x - edge0) / (edge1 - edge0), 0.0, 1.0);
     t * t * (3.0 - (2.0 * t))
 }
@@ -316,12 +329,15 @@ pub def is_close(a: f64, b: f64, tol: f64) -> bool {
 
 pub def round_to_decimals(val_f: f64, decimals: i64) -> f64 {
     val factor = pow(10.0, to_f64(decimals));
-    round(val_f * factor) / factor
+    if factor == 0.0 { return 0.0 };
+    val scaled = val_f * factor;
+    // From 2^52 on an f64 has no digits after the point left to round.
+    if abs_f64(scaled) >= 4503599627370496.0 { val_f } else { round(scaled) / factor }
 }
 
 // --- Descriptive Statistics on Lists ---
 
-pub def sum_f64(vals: list<f64>) -> f64 effect alloc {
+pub def sum_f64(vals: &list<f64>) -> f64 effect alloc {
     var total = 0.0;
     val n = list_len(vals);
     for i in 0 .. n {
@@ -330,7 +346,7 @@ pub def sum_f64(vals: list<f64>) -> f64 effect alloc {
     total
 }
 
-pub def sum_i64(vals: list<i64>) -> i64 effect alloc {
+pub def sum_i64(vals: &list<i64>) -> i64 effect alloc {
     var total = 0;
     val n = list_len(vals);
     for i in 0 .. n {
@@ -339,12 +355,12 @@ pub def sum_i64(vals: list<i64>) -> i64 effect alloc {
     total
 }
 
-pub def mean(vals: list<f64>) -> f64 effect alloc {
+pub def mean(vals: &list<f64>) -> f64 effect alloc {
     val n = list_len(vals);
     if n == 0 { 0.0 } else { sum_f64(vals) / to_f64(n) }
 }
 
-pub def variance(vals: list<f64>) -> f64 effect alloc {
+pub def variance(vals: &list<f64>) -> f64 effect alloc {
     val n = list_len(vals);
     if n <= 1 { return 0.0 };
     val m = mean(vals);
@@ -356,12 +372,11 @@ pub def variance(vals: list<f64>) -> f64 effect alloc {
     sum_sq / to_f64(n - 1)
 }
 
-pub def std_dev(vals: list<f64>) -> f64 effect alloc {
-    val v = variance(vals);
-    if v < 0.00000000000001 { 0.0 } else { sqrt(v) }
+pub def std_dev(vals: &list<f64>) -> f64 effect alloc {
+    sqrt(variance(vals))
 }
 
-pub def min_in_list(vals: list<f64>) -> f64 effect alloc {
+pub def min_in_list(vals: &list<f64>) -> f64 effect alloc {
     val n = list_len(vals);
     if n == 0 { return 0.0 };
     var m = list_get(vals, 0);
@@ -372,7 +387,7 @@ pub def min_in_list(vals: list<f64>) -> f64 effect alloc {
     m
 }
 
-pub def max_in_list(vals: list<f64>) -> f64 effect alloc {
+pub def max_in_list(vals: &list<f64>) -> f64 effect alloc {
     val n = list_len(vals);
     if n == 0 { return 0.0 };
     var m = list_get(vals, 0);

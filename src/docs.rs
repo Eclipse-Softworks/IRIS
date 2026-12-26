@@ -218,7 +218,7 @@ fn extract_items(module: &AstModule) -> Vec<DocItem> {
     }
     for ta in &module.type_aliases {
         items.push(DocItem::TypeAlias {
-            name: ta.name.clone(),
+            name: ta.written_name(),
             is_pub: ta.is_pub,
             doc: ta.doc_comment.clone(),
             ty: format_type(&ta.ty),

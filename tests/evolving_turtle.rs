@@ -48,15 +48,23 @@ fn ros_command(program: &Path, ros: &Path) -> Command {
     let mut command = Command::new(program);
     let project = repo().join("projects").join("evolving_turtle");
     if cfg!(windows) {
+        let pixi = ros.join(".pixi/envs/default/Library");
+        let mut platforms = ros.join("bin/platforms");
+        if !platforms.is_dir() && pixi.join("plugins/platforms").is_dir() {
+            platforms = pixi.join("plugins/platforms");
+        }
+        if platforms.join("qoffscreen.dll").exists() {
+            command.env("QT_QPA_PLATFORM", "offscreen");
+        }
         command
             .env("RMW_IMPLEMENTATION", "rmw_cyclonedds_cpp")
             .env("AMENT_PREFIX_PATH", ros)
-            .env(
-                "QT_QPA_PLATFORM_PLUGIN_PATH",
-                ros.join("bin").join("platforms"),
-            );
+            .env("QT_QPA_PLATFORM_PLUGIN_PATH", platforms);
         let path = std::env::var_os("PATH").unwrap_or_default();
         let mut paths = vec![ros.join("bin")];
+        if pixi.join("bin").is_dir() {
+            paths.push(pixi.join("bin"));
+        }
         paths.extend(std::env::split_paths(&path));
         command.env("PATH", std::env::join_paths(paths).unwrap());
     } else {

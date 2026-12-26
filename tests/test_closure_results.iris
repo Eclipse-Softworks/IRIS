@@ -1,0 +1,81 @@
+// A function's result may hold a closure that captured something, inside a
+// tuple, a record, a list, an option or a map (known-issues #302).
+
+record Held {
+    f: |i64| -> i64,
+    n: i64,
+}
+
+def pair(k: i64) -> (|i64| -> i64, i64) {
+    val f = |x: i64| x * k
+    (f, k)
+}
+
+def held(k: i64) -> Held {
+    val f = |x: i64| x + k
+    Held { f: f, n: k }
+}
+
+def many(k: i64) -> list<|i64| -> i64> {
+    var out: list<|i64| -> i64> = list()
+    push(out, |x: i64| x + k)
+    push(out, |x: i64| x * k)
+    out
+}
+
+def maybe(k: i64) -> option<|i64| -> i64> {
+    if k == 0 {
+        return none
+    }
+    some(|x: i64| x - k)
+}
+
+def checked(k: i64) -> result<|i64| -> i64, str> {
+    if k < 0 { err("negative") } else { ok(|x: i64| x / (k + 1)) }
+}
+
+def named(k: i64) -> map<str, |i64| -> i64> {
+    val out: map<str, |i64| -> i64> = map()
+    map_set(out, "up", |x: i64| x + k)
+    out
+}
+
+def nested(k: i64) -> option<(|i64| -> i64, str)> {
+    some((|x: i64| x * x + k, "square"))
+}
+
+def main() -> i64 {
+    val (f, k) = pair(3)
+    assert(f(5) == 15)
+    assert(k == 3)
+
+    val h = held(4)
+    val g = h.f
+    assert(g(1) == 5)
+    assert(h.n == 4)
+
+    val fs = many(5)
+    assert(len(fs) == 2)
+    assert(fs[0](1) == 6)
+    assert(fs[1](2) == 10)
+
+    assert(maybe(2).unwrap()(10) == 8)
+    assert(is_none(maybe(0)))
+
+    when checked(1) {
+        ok(half) => assert(half(9) == 4),
+        err(_) => assert(false),
+    }
+    assert(is_err(checked(-1)))
+
+    assert(map_get(named(7), "up").unwrap()(1) == 8)
+
+    when nested(2) {
+        some((square, name)) => {
+            assert(square(3) == 11)
+            assert(name == "square")
+        }
+        none => assert(false),
+    }
+    0
+}

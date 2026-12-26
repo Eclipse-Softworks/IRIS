@@ -24,12 +24,30 @@
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+static void iris_list_ensure_boxed(IrisList *l);
+
+#if !defined(_MSC_VER) && INTPTR_MAX == INT64_MAX
+_Static_assert(sizeof(size_t) == 8, "expected 64-bit size_t");
+_Static_assert(offsetof(IrisList, len) == 8, "IrisList.len offset mismatch");
+_Static_assert(offsetof(IrisList, raw_data) == 32,
+               "IrisList.raw_data offset mismatch");
+_Static_assert(offsetof(IrisList, elem_kind) == 40,
+               "IrisList.elem_kind offset mismatch");
+_Static_assert(offsetof(IrisVal, i64) == 8, "IrisVal.i64 offset mismatch");
+_Static_assert(offsetof(IrisEnum, tag) == 0, "IrisEnum.tag offset mismatch");
+_Static_assert(offsetof(IrisEnum, fields) == 8,
+               "IrisEnum.fields offset mismatch");
+_Static_assert(offsetof(IrisEnum, len) == 16, "IrisEnum.len offset mismatch");
+#endif
 
 #include <sys/types.h>
 
@@ -65,12 +83,12 @@
 #include <conio.h> /* _getch() for read_key */
 #include <direct.h>
 #include <io.h>
+#include <malloc.h>
+#include <sys/stat.h>
 #include <windows.h>
 #include <winhttp.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#pragma comment(lib, "ws2_32.lib")
-#pragma comment(lib, "winhttp.lib")
 #else
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -89,12 +107,266 @@
 #include <unistd.h>
 #endif
 
+#ifdef _WIN32
+/* Text is UTF-8 everywhere in IRIS, but the narrow functions of Windows take it
+ * in the code page of the machine: a file named "né.txt" would be created as
+ * "nÃ©.txt". From here on, the names below are the wide functions. */
+
+/* Both answer NULL for NULL, or without memory. The caller frees. */
+static wchar_t *win_wide(const char *text) {
+  int size = text ? MultiByteToWideChar(CP_UTF8, 0, text, -1, NULL, 0) : 0;
+  wchar_t *wide = size ? (wchar_t *)malloc((size_t)size * sizeof *wide) : NULL;
+  if (wide)
+    MultiByteToWideChar(CP_UTF8, 0, text, -1, wide, size);
+  return wide;
+}
+
+static char *win_utf8(const wchar_t *wide) {
+  int size =
+      wide ? WideCharToMultiByte(CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL) : 0;
+  char *text = size ? (char *)malloc((size_t)size) : NULL;
+  if (text)
+    WideCharToMultiByte(CP_UTF8, 0, wide, -1, text, size, NULL, NULL);
+  return text;
+}
+
+/* `wide` as UTF-8 in `text`: its length, or 0 when it does not fit. */
+static DWORD win_fit(const wchar_t *wide, char *text, size_t size) {
+  int n = WideCharToMultiByte(CP_UTF8, 0, wide, -1, text, (int)size, NULL, NULL);
+  if (n <= 0 && size > 0)
+    text[0] = '\0';
+  return n > 0 ? (DWORD)(n - 1) : 0;
+}
+
+/* Calls a wide function with one or two texts. */
+#define WIN_CALL1(type, failed, a, call)                                       \
+  wchar_t *w1 = win_wide(a);                                                   \
+  type done = w1 ? (call) : (failed);                                          \
+  int error = errno;                                                           \
+  DWORD last = GetLastError();                                                 \
+  free(w1);                                                                    \
+  errno = error;                                                               \
+  SetLastError(last);                                                          \
+  return done
+#define WIN_CALL2(type, failed, a, b, call)                                    \
+  wchar_t *w2 = win_wide(b);                                                   \
+  wchar_t *w1 = win_wide(a);                                                   \
+  type done = w1 && w2 ? (call) : (failed);                                    \
+  int error = errno;                                                           \
+  DWORD last = GetLastError();                                                 \
+  free(w1);                                                                    \
+  free(w2);                                                                    \
+  errno = error;                                                               \
+  SetLastError(last);                                                          \
+  return done
+
+static FILE *win_fopen(const char *path, const char *mode) {
+  WIN_CALL2(FILE *, NULL, path, mode, _wfopen(w1, w2));
+}
+static FILE *win_popen(const char *command, const char *mode) {
+  WIN_CALL2(FILE *, NULL, command, mode, _wpopen(w1, w2));
+}
+static int win_system(const char *command) {
+  WIN_CALL1(int, -1, command, _wsystem(w1));
+}
+static int win_remove(const char *path) {
+  WIN_CALL1(int, -1, path, _wremove(w1));
+}
+static int win_rename(const char *from, const char *to) {
+  WIN_CALL2(int, -1, from, to, _wrename(w1, w2));
+}
+static int win_mkdir(const char *path) {
+  WIN_CALL1(int, -1, path, _wmkdir(w1));
+}
+static DWORD win_attributes(const char *path) {
+  WIN_CALL1(DWORD, INVALID_FILE_ATTRIBUTES, path, GetFileAttributesW(w1));
+}
+static BOOL win_move(const char *from, const char *to, DWORD flags) {
+  WIN_CALL2(BOOL, FALSE, from, to, MoveFileExW(w1, w2, flags));
+}
+static HMODULE win_library(const char *path, HANDLE unused, DWORD flags) {
+  (void)unused;
+  WIN_CALL1(HMODULE, NULL, path, LoadLibraryExW(w1, NULL, flags));
+}
+static DWORD win_on_path(const char *name, const char *extension) {
+  WIN_CALL2(DWORD, 0, name, extension, SearchPathW(NULL, w1, w2, 0, NULL, NULL));
+}
+static HANDLE win_find(const char *pattern, WIN32_FIND_DATAW *found) {
+  WIN_CALL1(HANDLE, INVALID_HANDLE_VALUE, pattern, FindFirstFileW(w1, found));
+}
+static char *win_getcwd(char *text, int size) {
+  wchar_t wide[4096];
+  return _wgetcwd(wide, 4096) && win_fit(wide, text, (size_t)size) ? text : NULL;
+}
+static DWORD win_module_file(HMODULE module, char *text, DWORD size) {
+  wchar_t wide[4096];
+  DWORD n = GetModuleFileNameW(module, wide, 4096);
+  return n > 0 && n < 4096 ? win_fit(wide, text, size) : 0;
+}
+static DWORD win_full_path(const char *path, DWORD size, char *text) {
+  wchar_t full[4096], *wide = win_wide(path);
+  DWORD n = wide ? GetFullPathNameW(wide, 4096, full, NULL) : 0;
+  free(wide);
+  return n > 0 && n < 4096 ? win_fit(full, text, size) : 0;
+}
+
+/* The answer of `getenv` stays valid, so each value read is kept, once. */
+static char *win_getenv(const char *name) {
+  typedef struct Kept {
+    struct Kept *next;
+    char *text;
+  } Kept;
+  static Kept *kept = NULL;
+  static SRWLOCK lock = SRWLOCK_INIT;
+  wchar_t *key = win_wide(name), *wide = NULL;
+  DWORD size = 0, n = 0;
+  SetLastError(ERROR_SUCCESS);
+  while (key && (n = GetEnvironmentVariableW(key, wide, size)) > size) {
+    free(wide);
+    size = n;
+    wide = (wchar_t *)malloc((size_t)size * sizeof *wide);
+    if (!wide)
+      break;
+  }
+  int found = key && (n > 0 || GetLastError() == ERROR_SUCCESS);
+  free(key);
+  char *text = !found ? NULL : wide && n > 0 ? win_utf8(wide) : _strdup("");
+  free(wide);
+  if (!text)
+    return NULL;
+  AcquireSRWLockExclusive(&lock);
+  Kept *old = kept;
+  while (old && strcmp(old->text, text) != 0)
+    old = old->next;
+  if (old) {
+    free(text);
+    text = old->text;
+  } else if ((old = (Kept *)malloc(sizeof *old)) != NULL) {
+    old->text = text;
+    old->next = kept;
+    kept = old;
+  }
+  ReleaseSRWLockExclusive(&lock);
+  return text;
+}
+
+/* 0 when done. The C library drops a variable set to "": Windows keeps it. */
+static int win_putenv(const char *name, const char *value) {
+  WIN_CALL2(int, -1, name, value,
+            _wputenv_s(w1, w2) == 0 && SetEnvironmentVariableW(w1, w2) ? 0
+                                                                       : -1);
+}
+
+/* A console shows UTF-8 only when asked to; it is put back at the end. */
+static UINT win_console_page = 0;
+static void win_console_end(void) { SetConsoleOutputCP(win_console_page); }
+static void win_console_start(void) {
+  DWORD mode;
+  if (!GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mode) &&
+      !GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &mode))
+    return;
+  win_console_page = GetConsoleOutputCP();
+  if (win_console_page != CP_UTF8 && SetConsoleOutputCP(CP_UTF8))
+    atexit(win_console_end);
+}
+
+/* A line typed into the console, as UTF-8 with its line end: "" at the end of
+ * the input. NULL when the input is no console. With `hidden`, the console does
+ * not show it. */
+static char *win_console_line(int hidden) {
+  HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+  DWORD mode, n = 0;
+  if (!GetConsoleMode(in, &mode))
+    return NULL;
+  if (hidden)
+    SetConsoleMode(in, (mode | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT) &
+                           ~(DWORD)ENABLE_ECHO_INPUT);
+  size_t cap = 512, len = 0;
+  wchar_t *wide = (wchar_t *)malloc((cap + 1) * sizeof *wide);
+  while (wide && (len == 0 || wide[len - 1] != L'\n') &&
+         ReadConsoleW(in, wide + len, (DWORD)(cap - len), &n, NULL) && n > 0) {
+    len += n;
+    if (len == cap) {
+      wchar_t *grown =
+          (wchar_t *)realloc(wide, (cap * 2 + 1) * sizeof *wide);
+      if (!grown)
+        break;
+      wide = grown;
+      cap *= 2;
+    }
+  }
+  if (hidden)
+    SetConsoleMode(in, mode);
+  if (!wide)
+    return NULL;
+  if (len > 0 && wide[0] == 0x1A) /* Ctrl+Z ends the input */
+    len = 0;
+  wide[len] = 0;
+  char *text = win_utf8(wide);
+  free(wide);
+  return text;
+}
+
+/* Whether the output takes escape codes: a file and a pipe do, as on other
+ * systems, and a console from Windows 10 on, once it is asked to. */
+static int win_takes_escapes(void) {
+  HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+  DWORD mode;
+  if (!GetConsoleMode(out, &mode) || (mode & 4))
+    return 1; /* 4: ENABLE_VIRTUAL_TERMINAL_PROCESSING */
+  fflush(stdout);
+  return SetConsoleMode(out, mode | ENABLE_PROCESSED_OUTPUT | 4) != 0;
+}
+
+/* The arguments as they were typed. The C library gives them in the code page
+ * of the machine, and replaces "*.txt" with the names of files. */
+static void win_arguments(int *argc, char ***argv) {
+  const wchar_t *line = GetCommandLineW();
+  const wchar_t *c = line;
+  while (*c && *c < 0x80 && *c != L'*' && *c != L'?')
+    c++;
+  if (!*c)
+    return;
+  typedef LPWSTR *(WINAPI * Split)(LPCWSTR, int *);
+  HMODULE shell = LoadLibraryW(L"shell32.dll");
+  Split split =
+      shell ? (Split)(void *)GetProcAddress(shell, "CommandLineToArgvW") : NULL;
+  int count = 0;
+  LPWSTR *wide = split ? split(line, &count) : NULL;
+  char **own = wide ? (char **)calloc((size_t)count + 1, sizeof *own) : NULL;
+  for (int i = 0; own && i < count; i++)
+    own[i] = win_utf8(wide[i]);
+  if (wide)
+    LocalFree(wide);
+  if (own) {
+    *argc = count;
+    *argv = own;
+  }
+}
+
+#define fopen win_fopen
+#define _popen win_popen
+#define system win_system
+#define remove win_remove
+#define rename win_rename
+#define _mkdir win_mkdir
+#define _getcwd win_getcwd
+#define getenv win_getenv
+#define _putenv_s win_putenv
+#define GetFileAttributesA win_attributes
+#define MoveFileExA win_move
+#define LoadLibraryExA win_library
+#define LoadLibraryA(path) win_library(path, NULL, 0)
+#define GetModuleFileNameA win_module_file
+#endif
+
 // ---------------------------------------------------------------------------
 // Internal memory helpers
 // ---------------------------------------------------------------------------
 
 // Internal sandbox state/tracking helpers (implemented in the sandbox section)
 static void iris_sandbox_require_url_network(const char *url);
+static int iris_sandbox_has_host_rules(void);
 static void iris_sandbox_require_network_enabled(void);
 static void iris_sandbox_require_ffi_enabled(void);
 static void iris_sandbox_require_open_slot(void);
@@ -118,8 +390,8 @@ static void iris_sandbox_verify_accepted_peer(int64_t fd);
 // arena IrisVals are NOT in alloc_shards, so alloc_shard_contains(ptr) is
 // checked before reading ((IrisAllocHeader *)ptr) - 1.
 
-typedef char iris_static_assert_irisval_abi[
-    (sizeof(IrisVal) == 16 && offsetof(IrisVal, i64) == 8) ? 1 : -1];
+typedef char iris_static_assert_irisval_abi
+    [(sizeof(IrisVal) == 16 && offsetof(IrisVal, i64) == 8) ? 1 : -1];
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -144,21 +416,31 @@ static inline int64_t iris_atom_add_i64(int64_t *p, int64_t d) {
 }
 #endif
 
+/* 16 bytes in front of every payload keep it aligned: with 32-bit pointers
+ * (wasm32) the fields alone take 36. */
+#if defined(_MSC_VER)
+#define IRIS_ALIGN16 __declspec(align(16))
+#else
+#define IRIS_ALIGN16 __attribute__((aligned(16)))
+#endif
+
 typedef struct IrisAllocHeader {
-  int64_t rc;
+  IRIS_ALIGN16 int64_t rc;
   int64_t scan_count;
   size_t bytes;
   IrisNativeDropFn drop_fn;
   IrisWeakRef *weak_refs;
-  int32_t kind;
+  int16_t kind;
+  uint8_t slab_cls;
+  uint8_t hdr_pad;
   uint8_t color;
   uint8_t buffered;
   uint8_t immortal;
   uint8_t tracked_rc;
 } IrisAllocHeader;
 
-typedef char iris_static_assert_hdr_align[
-    (sizeof(IrisAllocHeader) % 16 == 0) ? 1 : -1];
+typedef char
+    iris_static_assert_hdr_align[(sizeof(IrisAllocHeader) % 16 == 0) ? 1 : -1];
 
 static inline IrisAllocHeader *iris_hdr(void *ptr) {
   return ((IrisAllocHeader *)ptr) - 1;
@@ -178,6 +460,201 @@ typedef struct {
 static IrisAllocShard alloc_shards[ALLOC_SHARDS];
 static pthread_mutex_t alloc_shards_init_mu = PTHREAD_MUTEX_INITIALIZER;
 static int64_t alloc_shards_ready = 0;
+/* Locks are skipped until a program starts a thread. The runtime inside the
+ * compiler serves the interpreter's threads, which it does not start itself. */
+#ifdef IRIS_HOST_THREADS
+static int64_t g_iris_mt_active = 1;
+#else
+static int64_t g_iris_mt_active = 0;
+#endif
+void iris_runtime_enable_mt(void) { iris_atom_store_i64(&g_iris_mt_active, 1); }
+static inline int iris_mt_active(void) {
+  return iris_atom_load_i64(&g_iris_mt_active) != 0;
+}
+int64_t iris_tx_global_depth = 0;
+int64_t iris_stack_warn_limit = 0;
+
+static inline void shard_lock(IrisAllocShard *s) {
+  if (iris_mt_active())
+    pthread_mutex_lock(&s->mu);
+}
+static inline void shard_unlock(IrisAllocShard *s) {
+  if (iris_mt_active())
+    pthread_mutex_unlock(&s->mu);
+}
+
+#if !defined(__wasm__)
+#define IRIS_SLAB_CLASSES 8
+#define IRIS_SLAB_PAGE_SIZE ((size_t)65536u)
+#define IRIS_SLAB_PAGE_MAGIC 0x4952534Cu
+
+typedef struct {
+  uint32_t magic;
+  uint16_t cls;
+  uint16_t stride;
+  uintptr_t reserved;
+} IrisSlabPageHdr;
+
+static const size_t iris_slab_sizes[IRIS_SLAB_CLASSES] = {16, 32, 48,  64,
+                                                          80, 96, 112, 128};
+static void *g_slab_freelist[IRIS_SLAB_CLASSES];
+static uintptr_t *g_slab_pages = NULL;
+static size_t g_slab_pages_cap = 0;
+static size_t g_slab_pages_live = 0;
+static IrisSlabPageHdr **g_slab_list = NULL;
+static size_t g_slab_list_len = 0;
+static size_t g_slab_list_cap = 0;
+static pthread_mutex_t g_slab_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static inline void slab_lock(void) {
+  if (iris_mt_active())
+    pthread_mutex_lock(&g_slab_mu);
+}
+static inline void slab_unlock(void) {
+  if (iris_mt_active())
+    pthread_mutex_unlock(&g_slab_mu);
+}
+
+static inline int slab_page_contains(uintptr_t base) {
+  if (!g_slab_pages || g_slab_pages_live == 0)
+    return 0;
+  uint64_t h = (uint64_t)(base >> 16) * 0x9E3779B97F4A7C15ULL;
+  size_t idx = (size_t)(h >> 32) & (g_slab_pages_cap - 1);
+  while (g_slab_pages[idx]) {
+    if (g_slab_pages[idx] == base)
+      return 1;
+    idx = (idx + 1) & (g_slab_pages_cap - 1);
+  }
+  return 0;
+}
+
+static void slab_register_page(IrisSlabPageHdr *page) {
+  uintptr_t base = (uintptr_t)page;
+  if (g_slab_pages_cap == 0 || (g_slab_pages_live + 1) * 2 > g_slab_pages_cap) {
+    size_t new_cap = g_slab_pages_cap == 0 ? 256u : g_slab_pages_cap * 2u;
+    uintptr_t *np = (uintptr_t *)calloc(new_cap, sizeof(uintptr_t));
+    if (np) {
+      for (size_t i = 0; i < g_slab_pages_cap; i++) {
+        if (g_slab_pages[i]) {
+          uint64_t h =
+              (uint64_t)(g_slab_pages[i] >> 16) * 0x9E3779B97F4A7C15ULL;
+          size_t idx = (size_t)(h >> 32) & (new_cap - 1);
+          while (np[idx])
+            idx = (idx + 1) & (new_cap - 1);
+          np[idx] = g_slab_pages[i];
+        }
+      }
+      free(g_slab_pages);
+      g_slab_pages = np;
+      g_slab_pages_cap = new_cap;
+    }
+  }
+  if (g_slab_pages) {
+    uint64_t h = (uint64_t)(base >> 16) * 0x9E3779B97F4A7C15ULL;
+    size_t idx = (size_t)(h >> 32) & (g_slab_pages_cap - 1);
+    while (g_slab_pages[idx])
+      idx = (idx + 1) & (g_slab_pages_cap - 1);
+    g_slab_pages[idx] = base;
+    g_slab_pages_live++;
+  }
+  if (g_slab_list_len >= g_slab_list_cap) {
+    size_t nc = g_slab_list_cap == 0 ? 64u : g_slab_list_cap * 2u;
+    IrisSlabPageHdr **nl = (IrisSlabPageHdr **)realloc(
+        g_slab_list, nc * sizeof(IrisSlabPageHdr *));
+    if (nl) {
+      g_slab_list = nl;
+      g_slab_list_cap = nc;
+    }
+  }
+  if (g_slab_list && g_slab_list_len < g_slab_list_cap)
+    g_slab_list[g_slab_list_len++] = page;
+}
+
+static inline int slab_offset_valid(uint16_t cls, size_t rel) {
+  switch (cls) {
+  case 0:
+    return (rel & 63u) == sizeof(IrisAllocHeader);
+  case 1:
+    return (rel % 80u) == sizeof(IrisAllocHeader);
+  case 2:
+    return (rel % 96u) == sizeof(IrisAllocHeader);
+  case 3:
+    return (rel % 112u) == sizeof(IrisAllocHeader);
+  case 4:
+    return (rel & 127u) == sizeof(IrisAllocHeader);
+  case 5:
+    return (rel % 144u) == sizeof(IrisAllocHeader);
+  case 6:
+    return (rel % 160u) == sizeof(IrisAllocHeader);
+  case 7:
+    return (rel % 176u) == sizeof(IrisAllocHeader);
+  default:
+    return 0;
+  }
+}
+
+static inline IrisAllocHeader *slab_lookup_hdr_locked(const void *ptr) {
+  if (!g_slab_pages || g_slab_pages_live == 0)
+    return NULL;
+  uintptr_t addr = (uintptr_t)ptr;
+  if ((addr & 15u) != 0)
+    return NULL;
+  uintptr_t base = addr & ~(IRIS_SLAB_PAGE_SIZE - 1u);
+  if (!slab_page_contains(base))
+    return NULL;
+  const IrisSlabPageHdr *ph = (const IrisSlabPageHdr *)base;
+  if (ph->magic != IRIS_SLAB_PAGE_MAGIC || ph->cls >= IRIS_SLAB_CLASSES)
+    return NULL;
+  uintptr_t start = base + sizeof(IrisSlabPageHdr);
+  if (addr < start + sizeof(IrisAllocHeader))
+    return NULL;
+  if (!slab_offset_valid(ph->cls, (size_t)(addr - start)))
+    return NULL;
+  IrisAllocHeader *hdr = (IrisAllocHeader *)(addr - sizeof(IrisAllocHeader));
+  return hdr->slab_cls == (uint8_t)(ph->cls + 1) ? hdr : NULL;
+}
+
+static void *slab_refill(size_t cls) {
+  void *raw = NULL;
+#if defined(_WIN32)
+  raw = VirtualAlloc(NULL, IRIS_SLAB_PAGE_SIZE, MEM_COMMIT | MEM_RESERVE,
+                     PAGE_READWRITE);
+#else
+  if (posix_memalign(&raw, IRIS_SLAB_PAGE_SIZE, IRIS_SLAB_PAGE_SIZE) != 0)
+    raw = NULL;
+#endif
+  if (!raw)
+    return NULL;
+  IrisSlabPageHdr *ph = (IrisSlabPageHdr *)raw;
+  size_t stride = sizeof(IrisAllocHeader) + iris_slab_sizes[cls];
+  ph->magic = IRIS_SLAB_PAGE_MAGIC;
+  ph->cls = (uint16_t)cls;
+  ph->stride = (uint16_t)stride;
+  ph->reserved = 0;
+  slab_register_page(ph);
+  char *p = (char *)raw + sizeof(IrisSlabPageHdr);
+  char *end = (char *)raw + IRIS_SLAB_PAGE_SIZE;
+  void *head = NULL;
+  while (p + stride <= end) {
+    IrisAllocHeader *hdr = (IrisAllocHeader *)p;
+    hdr->slab_cls = 0;
+    *(void **)(hdr + 1) = head;
+    head = (void *)hdr;
+    p += stride;
+  }
+  if (!head)
+    return NULL;
+  IrisAllocHeader *ret = (IrisAllocHeader *)head;
+  g_slab_freelist[cls] = *(void **)(ret + 1);
+  return (void *)ret;
+}
+
+static inline int slab_class_for_size(size_t n) {
+  if (n == 0)
+    return 0;
+  return (int)((n - 1u) >> 4);
+}
+#endif
 
 static inline void ensure_alloc_shards(void) {
   if (iris_atom_load_i64(&alloc_shards_ready) != 0)
@@ -214,6 +691,37 @@ static int64_t gc_cycles_collected = 0;
 static int64_t gc_weak_refs_invalidated = 0;
 static int64_t gc_rc_live = 0;
 static int64_t gc_auto_threshold = 10000;
+/* Count jobs from publication through their last release, including jobs run
+ * inline by a waiting receiver. While nonzero, another thread can mutate or
+ * free an object between the cycle collector's lookup and its graph walk. */
+static int64_t gc_parallel_work = 0;
+static pthread_mutex_t gc_cycle_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* Publication and the collector's idle check must be ordered by the same
+ * mutex. Never hold this lock while running a job or waiting for a worker. */
+static void gc_begin_parallel_work(void) {
+  pthread_mutex_lock(&gc_cycle_mu);
+  iris_atom_add_i64(&gc_parallel_work, 1);
+  pthread_mutex_unlock(&gc_cycle_mu);
+}
+
+static int gc_begin_collection(void) {
+  if (iris_atom_load_i64(&gc_parallel_work) != 0)
+    return 0;
+  pthread_mutex_lock(&gc_cycle_mu);
+  if (iris_atom_load_i64(&gc_parallel_work) != 0) {
+    pthread_mutex_unlock(&gc_cycle_mu);
+    return 0;
+  }
+  return 1;
+}
+
+static void rc_deep_free_by_kind(void *ptr, int32_t kind);
+static IRIS_THREAD_LOCAL void (*g_tape_cleanup_hook)(void) = NULL;
+// Publish cleanup callbacks during static initialization. Allocation can
+// happen simultaneously on any worker, including before its first GC cycle.
+static void (*const g_gc_collect_hook)(void) = iris_gc_collect;
+static void (*const g_rc_deep_free_hook)(void *, int32_t) = rc_deep_free_by_kind;
 
 static void update_raw_bytes_peak(int64_t cur) {
   int64_t peak = iris_atom_load_i64(&g_raw_bytes_peak);
@@ -237,6 +745,7 @@ static void update_raw_bytes_peak(int64_t cur) {
 #define ALLOC_SITE_SLOTS 64
 static IRIS_THREAD_LOCAL int64_t iris_alloc_site = 0;
 static pthread_mutex_t alloc_sites_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_want_alloc_sites = -1;
 static struct {
   int64_t site;
   int64_t count;
@@ -245,6 +754,15 @@ static struct {
 
 static void alloc_site_record(size_t bytes) {
   if (iris_alloc_site == 0)
+    return;
+  if (g_want_alloc_sites < 0) {
+    const char *lc = getenv("IRIS_LEAK_CHECK");
+    const char *mr = getenv("IRIS_MEM_REPORT");
+    g_want_alloc_sites =
+        ((lc && lc[0] && lc[0] != '0') || (mr && mr[0] && mr[0] != '0')) ? 1
+                                                                         : 0;
+  }
+  if (!g_want_alloc_sites)
     return;
   pthread_mutex_lock(&alloc_sites_mu);
   int slot = -1;
@@ -347,11 +865,20 @@ static int shard_remove_locked(IrisAllocShard *s, const void *ptr) {
 static int ds_contains(void *ptr) {
   if (!ptr || (uintptr_t)ptr <= (uintptr_t)0xFFFF)
     return 0;
+#if !defined(__wasm__)
+  if (g_slab_pages_live > 0) {
+    slab_lock();
+    int hit = slab_lookup_hdr_locked(ptr) != NULL;
+    slab_unlock();
+    if (hit)
+      return 1;
+  }
+#endif
   ensure_alloc_shards();
   IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
-  pthread_mutex_lock(&s->mu);
+  shard_lock(s);
   int found = shard_contains_locked(s, ptr);
-  pthread_mutex_unlock(&s->mu);
+  shard_unlock(s);
   return found;
 }
 /* A program error (failed assert, panic, out-of-bounds index, overflow):
@@ -360,6 +887,11 @@ static int ds_contains(void *ptr) {
  * and lost buffered output. _Exit skips atexit handlers, which must not run
  * over half-updated state. IRIS_PANIC_ABORT=1 restores abort() so a
  * debugger stops at the failure. */
+#ifdef _MSC_VER
+__declspec(noreturn)
+#else
+__attribute__((noreturn))
+#endif
 static void iris_fatal(void) {
   fflush(stdout);
   fflush(stderr);
@@ -445,8 +977,10 @@ static void iris_emit_report(const char *buf, size_t n) {
 #if defined(_WIN32)
   DWORD written = 0;
   if (iris_error_file) {
-    HANDLE h = CreateFileA(iris_error_file, GENERIC_WRITE, 0, NULL,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    static wchar_t wide[4096]; /* the stack may be used up */
+    MultiByteToWideChar(CP_UTF8, 0, iris_error_file, -1, wide, 4096);
+    HANDLE h = CreateFileW(wide, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
     if (h != INVALID_HANDLE_VALUE) {
       WriteFile(h, buf, (DWORD)n, &written, NULL);
       CloseHandle(h);
@@ -481,7 +1015,52 @@ static void (*iris_error_exit_hook)(void) = NULL;
  * pushed one. */
 static IRIS_THREAD_LOCAL IrisErrorTrap *iris_current_trap = NULL;
 
+/* What `handle { .. } with { .. }` installs. Frames are linked from the
+ * innermost out and counted: a suspended task keeps those it installed, and
+ * a thread those in force where it was started. */
+typedef struct {
+  const char *effect_name;
+  void *fn;
+  int32_t has_resume;
+  IrisVal *closure; /* what `fn` gets last: the arm's variables, or NULL */
+} IrisHandlerArm;
+
+typedef struct IrisHandlerFrame {
+  int64_t refs;
+  struct IrisHandlerFrame *outer;
+  int64_t count;
+  int64_t capacity;
+  IrisHandlerArm arms[];
+} IrisHandlerFrame;
+
+/* The handlers in force on this thread, innermost first. */
+static IRIS_THREAD_LOCAL IrisHandlerFrame *iris_handlers = NULL;
+
+static void iris_handlers_keep(IrisHandlerFrame *frame) {
+  if (frame)
+    iris_atom_add_i64(&frame->refs, 1);
+}
+
+static void iris_handlers_drop(IrisHandlerFrame *frame) {
+  while (frame && iris_atom_add_i64(&frame->refs, -1) == 1) {
+    IrisHandlerFrame *outer = frame->outer;
+    for (int64_t a = 0; a < frame->count; a++)
+      if (frame->arms[a].closure)
+        iris_release(frame->arms[a].closure);
+    free(frame);
+    frame = outer;
+  }
+}
+
+static void iris_handlers_set(IrisHandlerFrame *frame) {
+  IrisHandlerFrame *before = iris_handlers;
+  iris_handlers_keep(frame);
+  iris_handlers = frame;
+  iris_handlers_drop(before);
+}
+
 void iris_error_trap_push(IrisErrorTrap *trap) {
+  trap->handlers = iris_handlers;
   trap->prev = iris_current_trap;
   trap->message[0] = '\0';
   iris_current_trap = trap;
@@ -494,11 +1073,15 @@ void iris_error_trap_pop(IrisErrorTrap *trap) {
 
 static void iris_report_and_exit(const char *code, const char *msg,
                                  int with_loc) {
+  /* The threads whose error is ending the program: the first is reported. */
+  static int64_t failing = 0;
+  static IRIS_THREAD_LOCAL int reporting = 0;
   char buf[4096];
 #if IRIS_ERROR_TRAPS
   if (iris_current_trap) {
     IrisErrorTrap *trap = iris_current_trap;
     iris_current_trap = trap->prev;
+    iris_handlers_set((IrisHandlerFrame *)trap->handlers);
     size_t n = iris_format_report(trap->message, sizeof trap->message, code,
                                   msg, with_loc);
     while (n > 0 && trap->message[n - 1] == '\n')
@@ -506,6 +1089,10 @@ static void iris_report_and_exit(const char *code, const char *msg,
     longjmp(trap->jump, 1);
   }
 #endif
+  if (!reporting && iris_atom_add_i64(&failing, 1) != 0)
+    for (;;)
+      iris_sleep_ms(1000);
+  reporting = 1;
   fflush(stdout);
   fflush(stderr);
   iris_emit_report(buf,
@@ -655,14 +1242,26 @@ static void iris_runtime_error(const char *code, const char *fmt, ...) {
   iris_report_and_exit(code, msg, 1);
 }
 
-/* Called by generated code: checked i64 arithmetic overflowed. */
+/* Called by generated code: checked integer arithmetic overflowed. `op` 0 to 4
+ * are the operators below, 5 is `abs`, 6 is `pow`; 8 more says that the
+ * operands are unsigned. */
 void iris_overflow_abort(int32_t op, int64_t a, int64_t b) {
   static const char *names[] = {"addition", "subtraction", "multiplication",
                                 "division", "remainder"};
   static const char *syms[] = {"+", "-", "*", "/", "%"};
-  int32_t i = (op >= 0 && op < 5) ? op : 0;
-  iris_runtime_error("E0409", "integer overflow in %s (%lld %s %lld)", names[i],
-                     (long long)a, syms[i], (long long)b);
+  char x[24], y[24];
+  const char *number = (op & 8) ? "%llu" : "%lld";
+  snprintf(x, sizeof x, number, (long long)a);
+  snprintf(y, sizeof y, number, (long long)b);
+  int32_t i = op & 7;
+  if (i == 5)
+    iris_runtime_error("E0409", "integer overflow in abs(%s)", x);
+  if (i == 6)
+    iris_runtime_error("E0409", "integer overflow in pow(%s, %s)", x, y);
+  if (i > 4)
+    i = 0;
+  iris_runtime_error("E0409", "integer overflow in %s (%s %s %s)", names[i], x,
+                     syms[i], y);
 }
 
 /* Called by generated code: an integer division or remainder by zero. */
@@ -904,15 +1503,34 @@ static void iris_ui_pool_ext_sub(IrisUiPool *p, void *ptr) {
   pthread_mutex_unlock(&p->mu);
 }
 
+// Readers need the target address to choose the allocator lock. Acquire it
+// atomically, then recheck the link under that lock before inspecting the object.
+// Only the target's invalidation pass clears a published link.
+static inline void *weak_target_load(IrisWeakRef *w) {
+  if (!w)
+    return NULL;
+#if defined(_MSC_VER)
+  return _InterlockedCompareExchangePointer(&w->target, NULL, NULL);
+#else
+  return __atomic_load_n(&w->target, __ATOMIC_ACQUIRE);
+#endif
+}
+
 static void invalidate_weak_refs_hdr_locked(IrisAllocHeader *hdr) {
   if (!hdr)
     return;
   IrisWeakRef *w = hdr->weak_refs;
   int64_t inv = 0;
   while (w) {
-    w->target = NULL;
+    // A weak-handle destructor may free w immediately after seeing NULL.
+    IrisWeakRef *next = w->next_weak;
+#if defined(_MSC_VER)
+    _InterlockedExchangePointer(&w->target, NULL);
+#else
+    __atomic_store_n(&w->target, NULL, __ATOMIC_RELEASE);
+#endif
     inv++;
-    w = w->next_weak;
+    w = next;
   }
   if (inv > 0)
     iris_atom_add_i64(&gc_weak_refs_invalidated, inv);
@@ -924,27 +1542,96 @@ static void xfree(void *ptr) {
     return;
   if (iris_ui_pool_any)
     iris_ui_pool_forget_any(ptr);
+#if !defined(__wasm__)
+  if (g_slab_pages_live > 0) {
+    slab_lock();
+    IrisAllocHeader *shdr = slab_lookup_hdr_locked(ptr);
+    if (shdr) {
+      size_t bytes = shdr->bytes;
+      int count_stats = (shdr->immortal == 0);
+      uint8_t cls = (uint8_t)(shdr->slab_cls - 1u);
+      invalidate_weak_refs_hdr_locked(shdr);
+      shdr->slab_cls = 0;
+      shdr->tracked_rc = 0;
+      *(void **)(shdr + 1) = g_slab_freelist[cls];
+      g_slab_freelist[cls] = (void *)shdr;
+      slab_unlock();
+      if (count_stats) {
+        if (iris_mt_active()) {
+          iris_atom_add_i64(&g_raw_frees, 1);
+          iris_atom_add_i64(&g_raw_bytes_live, -(int64_t)bytes);
+        } else {
+          g_raw_frees++;
+          g_raw_bytes_live -= (int64_t)bytes;
+        }
+      }
+      return;
+    }
+    slab_unlock();
+  }
+#endif
   ensure_alloc_shards();
   IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
-  pthread_mutex_lock(&s->mu);
+  shard_lock(s);
   int found = shard_remove_locked(s, ptr);
   if (!found) {
-    pthread_mutex_unlock(&s->mu);
+    shard_unlock(s);
     return;
   }
   IrisAllocHeader *hdr = iris_hdr(ptr);
   invalidate_weak_refs_hdr_locked(hdr);
   size_t bytes = hdr->bytes;
   int count_stats = (hdr->immortal == 0);
-  pthread_mutex_unlock(&s->mu);
+  shard_unlock(s);
   if (count_stats) {
-    iris_atom_add_i64(&g_raw_frees, 1);
-    iris_atom_add_i64(&g_raw_bytes_live, -(int64_t)bytes);
+    if (iris_mt_active()) {
+      iris_atom_add_i64(&g_raw_frees, 1);
+      iris_atom_add_i64(&g_raw_bytes_live, -(int64_t)bytes);
+    } else {
+      g_raw_frees++;
+      g_raw_bytes_live -= (int64_t)bytes;
+    }
   }
   free(hdr);
 }
 
+// Keep every payload plus its inline header addressable. Check wide
+// counts before narrowing to size_t, including on 32-bit targets.
+static size_t allocation_bytes(uint64_t count, size_t width) {
+  if (width && count > (PTRDIFF_MAX - sizeof(IrisAllocHeader)) / width) {
+    iris_runtime_error("E0409", "integer overflow in allocation size");
+    iris_fatal();
+  }
+  return (size_t)count * width;
+}
+
 static void *xmalloc_raw(size_t n, int track_stats, int track_pool) {
+  allocation_bytes(n, 1);
+#if !defined(__wasm__)
+  if (!iris_mt_active() && !(track_pool && iris_active_ui_pool) && n <= 128u) {
+    int cls = slab_class_for_size(n);
+    IrisAllocHeader *hdr = (IrisAllocHeader *)g_slab_freelist[cls];
+    if (hdr) {
+      g_slab_freelist[cls] = *(void **)(hdr + 1);
+    } else {
+      hdr = (IrisAllocHeader *)slab_refill((size_t)cls);
+    }
+    if (hdr) {
+      memset(hdr, 0, sizeof(*hdr));
+      hdr->bytes = n;
+      hdr->slab_cls = (uint8_t)(cls + 1);
+      void *p = (void *)(hdr + 1);
+      if (track_stats) {
+        g_raw_allocs++;
+        int64_t live = (g_raw_bytes_live += (int64_t)n);
+        if (live > g_raw_bytes_peak)
+          g_raw_bytes_peak = live;
+        alloc_site_record(n);
+      }
+      return p;
+    }
+  }
+#endif
   size_t alloc_n = n > 0 ? n : 1;
   IrisAllocHeader *hdr =
       (IrisAllocHeader *)malloc(sizeof(IrisAllocHeader) + alloc_n);
@@ -957,13 +1644,21 @@ static void *xmalloc_raw(size_t n, int track_stats, int track_pool) {
   void *p = (void *)(hdr + 1);
   ensure_alloc_shards();
   IrisAllocShard *s = &alloc_shards[alloc_shard_idx(p)];
-  pthread_mutex_lock(&s->mu);
+  shard_lock(s);
   shard_add_locked(s, p);
-  pthread_mutex_unlock(&s->mu);
+  shard_unlock(s);
   if (track_stats) {
-    iris_atom_add_i64(&g_raw_allocs, 1);
-    int64_t live = iris_atom_add_i64(&g_raw_bytes_live, (int64_t)n) + (int64_t)n;
-    update_raw_bytes_peak(live);
+    if (iris_mt_active()) {
+      iris_atom_add_i64(&g_raw_allocs, 1);
+      int64_t live =
+          iris_atom_add_i64(&g_raw_bytes_live, (int64_t)n) + (int64_t)n;
+      update_raw_bytes_peak(live);
+    } else {
+      g_raw_allocs++;
+      int64_t live = (g_raw_bytes_live += (int64_t)n);
+      if (live > g_raw_bytes_peak)
+        g_raw_bytes_peak = live;
+    }
     alloc_site_record(n);
   }
   if (track_pool && iris_active_ui_pool)
@@ -974,7 +1669,7 @@ static void *xmalloc_raw(size_t n, int track_stats, int track_pool) {
 static void *xmalloc(size_t n) { return xmalloc_raw(n, 1, 1); }
 
 static void *xcalloc(size_t n, size_t sz) {
-  size_t total = n * sz;
+  size_t total = allocation_bytes(n, sz);
   void *p = xmalloc_raw(total, 1, 1);
   if (total > 0)
     memset(p, 0, total);
@@ -982,15 +1677,32 @@ static void *xcalloc(size_t n, size_t sz) {
 }
 
 static void *xrealloc(void *p, size_t n) {
+  allocation_bytes(n, 1);
   if (!p)
     return xmalloc(n);
   if (iris_ui_pool_any)
     iris_ui_pool_forget_any(p);
+#if !defined(__wasm__)
+  if (g_slab_pages_live > 0) {
+    slab_lock();
+    IrisAllocHeader *shdr = slab_lookup_hdr_locked(p);
+    size_t old_bytes = shdr ? shdr->bytes : 0;
+    slab_unlock();
+    if (shdr) {
+      void *q = xmalloc(n);
+      size_t copy_n = old_bytes < n ? old_bytes : n;
+      if (copy_n > 0)
+        memcpy(q, p, copy_n);
+      xfree(p);
+      return q;
+    }
+  }
+#endif
   ensure_alloc_shards();
   IrisAllocShard *old_s = &alloc_shards[alloc_shard_idx(p)];
-  pthread_mutex_lock(&old_s->mu);
+  shard_lock(old_s);
   int found = shard_remove_locked(old_s, p);
-  pthread_mutex_unlock(&old_s->mu);
+  shard_unlock(old_s);
   if (!found)
     return xmalloc(n);
 
@@ -1006,12 +1718,18 @@ static void *xrealloc(void *p, size_t n) {
   new_hdr->bytes = n;
   void *q = (void *)(new_hdr + 1);
   IrisAllocShard *new_s = &alloc_shards[alloc_shard_idx(q)];
-  pthread_mutex_lock(&new_s->mu);
+  shard_lock(new_s);
   shard_add_locked(new_s, q);
-  pthread_mutex_unlock(&new_s->mu);
+  shard_unlock(new_s);
   int64_t delta = (int64_t)n - (int64_t)old_bytes;
-  int64_t live = iris_atom_add_i64(&g_raw_bytes_live, delta) + delta;
-  update_raw_bytes_peak(live);
+  if (iris_mt_active()) {
+    int64_t live = iris_atom_add_i64(&g_raw_bytes_live, delta) + delta;
+    update_raw_bytes_peak(live);
+  } else {
+    int64_t live = (g_raw_bytes_live += delta);
+    if (live > g_raw_bytes_peak)
+      g_raw_bytes_peak = live;
+  }
   alloc_site_record(n);
   if (iris_active_ui_pool)
     iris_ui_pool_track_alloc(iris_active_ui_pool, q, n);
@@ -1028,7 +1746,7 @@ static char *xstrdup(const char *s) {
 }
 
 void *iris_alloc_bytes(uint64_t bytes) {
-  return xmalloc((size_t)(bytes == 0 ? 1 : bytes));
+  return xmalloc(allocation_bytes(bytes ? bytes : 1, 1));
 }
 
 void iris_free_bytes(void *ptr) { xfree(ptr); }
@@ -1072,6 +1790,17 @@ void iris_chkstk_ms(void) {}
  * archive-link step, so the JIT maps `__main` to this equivalent no-op. */
 void iris_mingw_main(void) {}
 
+/* LLVM joins sin(x) and cos(x) of one x into a call of `sincos`, which MinGW
+ * has in a static library only: the JIT finds it here instead. */
+void iris_sincos(double x, double *sine, double *cosine) {
+  *sine = sin(x);
+  *cosine = cos(x);
+}
+void iris_sincosf(float x, float *sine, float *cosine) {
+  *sine = sinf(x);
+  *cosine = cosf(x);
+}
+
 // ---------------------------------------------------------------------------
 // Boxing / Unboxing
 // ---------------------------------------------------------------------------
@@ -1109,6 +1838,11 @@ IrisVal *iris_box_i64(int64_t v) {
 IrisVal *iris_box_i32(int32_t v) {
   IrisVal *r = iris_alloc_val(IRIS_TAG_I32);
   r->i32 = v;
+  return r;
+}
+IrisVal *iris_box_u64(uint64_t v) {
+  IrisVal *r = iris_alloc_val(v > INT64_MAX ? IRIS_TAG_U64 : IRIS_TAG_I64);
+  r->i64 = (int64_t)v;
   return r;
 }
 IrisVal *iris_box_f64(double v) {
@@ -1158,7 +1892,8 @@ IrisVal *iris_box_native_object(void *object) {
 }
 #ifdef IRIS_SANITIZED
 /* Built with IRIS_SANITIZE: allow IRIS_SANITIZE_LEAKS=1 to enable LeakSanitizer
- * during leak-hunting runs while keeping fast memory-error checks by default. */
+ * during leak-hunting runs while keeping fast memory-error checks by default.
+ */
 const char *__asan_default_options(void) {
   const char *leaks = getenv("IRIS_SANITIZE_LEAKS");
   if (leaks && leaks[0] && leaks[0] != '0')
@@ -1219,6 +1954,7 @@ int64_t iris_unbox_i64(IrisVal *v) {
     return 0;
   switch (v->tag) {
   case IRIS_TAG_I64:
+  case IRIS_TAG_U64:
     return v->i64;
   case IRIS_TAG_I32:
     return (int64_t)v->i32;
@@ -1241,6 +1977,8 @@ double iris_unbox_f64(IrisVal *v) {
     return (double)v->f32;
   case IRIS_TAG_I64:
     return (double)v->i64;
+  case IRIS_TAG_U64:
+    return (double)(uint64_t)v->i64;
   case IRIS_TAG_I32:
     return (double)v->i32;
   default:
@@ -1381,86 +2119,13 @@ static inline int iris_is_immediate_tag(const void *ptr) {
   return (uintptr_t)ptr <= (uintptr_t)0xFFFF;
 }
 
+/* A boxed value as `to_str` shows it (`iris_value_to_str`). Printing had its
+ * own copy of the formatting, which already differed from `to_str` (a list
+ * printed as `[1, 2]` but converted to `<val:6>`; #166). */
 static void print_val_inline(IrisVal *v) {
-  if (!v) {
-    printf("unit");
-    return;
-  }
-  if (iris_is_immediate_tag(v)) {
-    printf("%" PRId64, (int64_t)(uintptr_t)v);
-    return;
-  }
-  switch (v->tag) {
-  case IRIS_TAG_I64:
-    printf("%" PRId64, v->i64);
-    break;
-  case IRIS_TAG_I32:
-    printf("%d", v->i32);
-    break;
-  case IRIS_TAG_F64: {
-    char t[400];
-    iris_format_float(v->f64, 0, t, sizeof(t));
-    printf("%s", t);
-    break;
-  }
-  case IRIS_TAG_F32: {
-    char t[400];
-    iris_format_float((double)v->f32, 1, t, sizeof(t));
-    printf("%s", t);
-    break;
-  }
-  case IRIS_TAG_BOOL:
-    printf("%s", v->boolean ? "true" : "false");
-    break;
-  case IRIS_TAG_STR:
-    printf("%s", v->str);
-    break;
-  case IRIS_TAG_UNIT:
-    printf("unit");
-    break;
-  case IRIS_TAG_ENUM: {
-    IrisEnum *e = (IrisEnum *)v->ptr;
-    printf("variant(%" PRId64 ")", e ? e->tag : 0);
-    break;
-  }
-  case IRIS_TAG_OPTION: {
-    IrisOption *o = (IrisOption *)v->ptr;
-    if (o && o->has_value) {
-      printf("some(");
-      print_val_inline(o->value);
-      printf(")");
-    } else
-      printf("none");
-    break;
-  }
-  case IRIS_TAG_RESULT: {
-    IrisResult *r = (IrisResult *)v->ptr;
-    if (r->is_ok) {
-      printf("ok(");
-      print_val_inline(r->value);
-      printf(")");
-    } else {
-      printf("err(");
-      print_val_inline(r->value);
-      printf(")");
-    }
-    break;
-  }
-  case IRIS_TAG_LIST: {
-    IrisList *l = (IrisList *)v->ptr;
-    printf("[");
-    for (size_t i = 0; i < l->len; i++) {
-      if (i > 0)
-        printf(", ");
-      print_val_inline(l->data[i]);
-    }
-    printf("]");
-    break;
-  }
-  default:
-    printf("<val:%d>", v->tag);
-    break;
-  }
+  char *s = iris_value_to_str(v);
+  fputs(s, stdout);
+  xfree(s);
 }
 
 // ---------------------------------------------------------------------------
@@ -1476,6 +2141,7 @@ void iris_print(void *v) {
   printf("\n");
 }
 void iris_print_i64(int64_t v) { printf("%" PRId64 "\n", v); }
+void iris_print_u64(uint64_t v) { printf("%" PRIu64 "\n", v); }
 void iris_print_i32(int32_t v) { printf("%d\n", v); }
 void iris_print_f64(double v) {
   char t[400];
@@ -1520,25 +2186,122 @@ void iris_panic_at(const char *msg, const char *location) {
 // I/O
 // ---------------------------------------------------------------------------
 
-char *iris_read_line(void) {
-  char buf[4096];
-  if (!fgets(buf, sizeof(buf), stdin))
-    return xstrdup("");
-  size_t n = strlen(buf);
-  if (n > 0 && buf[n - 1] == '\n')
-    buf[--n] = '\0';
-  return xstrdup(buf);
+/* One whole line of stdin, without its line ending ("\n" or "\r\n"); "" at
+ * end of input. Lines of any length are read whole: a fixed buffer split a
+ * long line into several reads. Caller frees with free(). */
+static char *read_stdin_line(void) {
+#ifdef _WIN32
+  char *typed = win_console_line(0);
+  if (typed) {
+    typed[strcspn(typed, "\r\n")] = '\0';
+    return typed;
+  }
+#endif
+  size_t cap = 256, n = 0;
+  char *buf = (char *)malloc(cap);
+  if (!buf)
+    return NULL;
+  int c;
+  while ((c = fgetc(stdin)) != EOF && c != '\n') {
+    if (n + 1 >= cap) {
+      char *grown = (char *)realloc(buf, cap * 2);
+      if (!grown) {
+        free(buf);
+        return NULL;
+      }
+      buf = grown;
+      cap *= 2;
+    }
+    buf[n++] = (char)c;
+  }
+  if (n > 0 && buf[n - 1] == '\r')
+    n--;
+  buf[n] = '\0';
+  return buf;
 }
+
+char *iris_read_line(void) {
+  char *line = read_stdin_line();
+  char *s = xstrdup(line ? line : "");
+  free(line);
+  return s;
+}
+
+/* Number parsing shared by parse_i64/parse_f64 and read_i64/read_f64. It
+ * follows the interpreter, which uses Rust's grammar: surrounding whitespace
+ * is ignored, the whole rest must be the number, hex is not a float, and a
+ * float too large or small for f64 becomes inf or 0 rather than failing. */
+static const char *trimmed(const char *s, const char **end);
+
+/* A trimmed copy of s, or NULL when nothing is left. Caller frees. */
+static char *trimmed_copy(const char *s) {
+  if (!s)
+    return NULL;
+  const char *end;
+  s = trimmed(s, &end);
+  size_t n = (size_t)(end - s);
+  if (n == 0)
+    return NULL;
+  char *t = (char *)malloc(n + 1);
+  if (!t)
+    return NULL;
+  memcpy(t, s, n);
+  t[n] = '\0';
+  return t;
+}
+
+static int parse_i64_text(const char *s, int64_t *out) {
+  char *t = trimmed_copy(s);
+  if (!t)
+    return 0;
+  char *end;
+  errno = 0;
+  long long v = strtoll(t, &end, 10);
+  int ok = end != t && *end == '\0' && errno == 0;
+  free(t);
+  if (ok)
+    *out = (int64_t)v;
+  return ok;
+}
+
+static int parse_f64_text(const char *s, double *out) {
+  char *t = trimmed_copy(s);
+  if (!t)
+    return 0;
+  const char *body = (t[0] == '+' || t[0] == '-') ? t + 1 : t;
+  /* strtod also reads hex floats and "nan(...)"; Rust reads neither. */
+  if ((body[0] == '0' && (body[1] == 'x' || body[1] == 'X')) ||
+      strchr(t, '(') != NULL) {
+    free(t);
+    return 0;
+  }
+  char *end;
+  double v = strtod(t, &end);
+  int ok = end != t && *end == '\0';
+  free(t);
+  if (ok)
+    *out = v;
+  return ok;
+}
+
+/* read_i64/read_f64 read one line and parse it; a line that is not a number
+ * (or end of input) reads as 0. Reading a token with scanf left the rest of
+ * the line for the next read_line, which the interpreter does not do. Use
+ * read_line with parse_i64/parse_f64 to tell bad input from 0. */
 int64_t iris_read_i64(void) {
+  char *line = read_stdin_line();
   int64_t v = 0;
-  if (scanf("%" SCNd64, &v) != 1)
+  if (!line || !parse_i64_text(line, &v))
     v = 0;
+  free(line);
   return v;
 }
 double iris_read_f64(void) {
+  char *line = read_stdin_line();
   double v = 0.0;
-  if (scanf("%lf", &v) != 1)
+  if (!line || !parse_f64_text(line, &v))
     v = 0.0;
+  free(line);
   return v;
 }
 
@@ -1556,6 +2319,34 @@ char *iris_str_concat(const char *a, const char *b) {
   return r;
 }
 
+char *iris_str_concat_i64_buf(const char *prefix, int64_t v, char *stack_buf,
+                              size_t buf_cap) {
+  char digits[24];
+  int pos = (int)sizeof(digits) - 1;
+  digits[pos] = '\0';
+  uint64_t u = (v < 0) ? (uint64_t)(-(v + 1)) + 1ULL : (uint64_t)v;
+  do {
+    digits[--pos] = (char)('0' + (u % 10ULL));
+    u /= 10ULL;
+  } while (u != 0ULL);
+  if (v < 0)
+    digits[--pos] = '-';
+  size_t dlen = (sizeof(digits) - 1) - (size_t)pos;
+  size_t plen = prefix ? strlen(prefix) : 0;
+  size_t total = plen + dlen + 1;
+  char *dst =
+      (stack_buf && total <= buf_cap) ? stack_buf : (char *)xmalloc(total);
+  if (plen > 0)
+    memcpy(dst, prefix, plen);
+  memcpy(dst + plen, digits + pos, dlen + 1);
+  return dst;
+}
+
+void iris_str_buf_release(char *ptr, const char *stack_buf) {
+  if (ptr && ptr != stack_buf)
+    xfree(ptr);
+}
+
 int iris_str_eq(const char *a, const char *b) { return strcmp(a, b) == 0; }
 int64_t iris_str_cmp(const char *a, const char *b) {
   return (int64_t)strcmp(a, b);
@@ -1571,26 +2362,182 @@ int iris_str_ends_with(const char *s, const char *sfx) {
   return lp <= ls && strcmp(s + ls - lp, sfx) == 0;
 }
 
-char *iris_str_to_upper(const char *s) {
-  size_t n = strlen(s);
-  char *r = xmalloc(n + 1);
-  for (size_t i = 0; i <= n; i++)
-    r[i] = (char)toupper((unsigned char)s[i]);
-  return r;
+/* Letter case beyond ASCII, from a table both backends read: `toupper` knows
+ * single bytes only and follows the C locale. Each list is in order. */
+typedef struct {
+  uint32_t first, last, step;
+  int32_t difference;
+} CaseRange;
+typedef struct {
+  uint32_t from, to[3];
+} CaseLong;
+#define IRIS_UPPER(a, b, s, d)
+#define IRIS_LOWER(a, b, s, d)
+#define IRIS_UPPER_LONG(c, x, y, z)
+#define IRIS_LOWER_LONG(c, x, y, z)
+#undef IRIS_UPPER
+#define IRIS_UPPER(a, b, s, d) {a, b, s, d},
+static const CaseRange upper_ranges[] = {
+#include "iris_case.inc"
+};
+#undef IRIS_UPPER
+#define IRIS_UPPER(a, b, s, d)
+#undef IRIS_LOWER
+#define IRIS_LOWER(a, b, s, d) {a, b, s, d},
+static const CaseRange lower_ranges[] = {
+#include "iris_case.inc"
+};
+#undef IRIS_LOWER
+#define IRIS_LOWER(a, b, s, d)
+#undef IRIS_UPPER_LONG
+#define IRIS_UPPER_LONG(c, x, y, z) {c, {x, y, z}},
+static const CaseLong upper_longs[] = {
+#include "iris_case.inc"
+};
+#undef IRIS_UPPER_LONG
+#define IRIS_UPPER_LONG(c, x, y, z)
+#undef IRIS_LOWER_LONG
+#define IRIS_LOWER_LONG(c, x, y, z) {c, {x, y, z}},
+static const CaseLong lower_longs[] = {
+#include "iris_case.inc"
+};
+#undef IRIS_UPPER
+#undef IRIS_LOWER
+#undef IRIS_UPPER_LONG
+#undef IRIS_LOWER_LONG
+#define LEN(a) (sizeof(a) / sizeof((a)[0]))
+
+/* Puts what the letter `c` becomes in `to`; returns how many characters that
+ * is, or 0 when `c` stays as it is. */
+static int case_of(uint32_t c, int upper, uint32_t to[3]) {
+  if (c < 0x80) {
+    int changes = upper ? (c >= 'a' && c <= 'z') : (c >= 'A' && c <= 'Z');
+    to[0] = c ^ 0x20;
+    return changes;
+  }
+  const CaseRange *ranges = upper ? upper_ranges : lower_ranges;
+  size_t low = 0, high = upper ? LEN(upper_ranges) : LEN(lower_ranges);
+  while (low < high) {
+    size_t mid = (low + high) / 2;
+    if (ranges[mid].last < c)
+      low = mid + 1;
+    else
+      high = mid;
+  }
+  size_t count = upper ? LEN(upper_ranges) : LEN(lower_ranges);
+  if (low < count && c >= ranges[low].first &&
+      (c - ranges[low].first) % ranges[low].step == 0) {
+    to[0] = (uint32_t)((int32_t)c + ranges[low].difference);
+    return 1;
+  }
+  const CaseLong *longs = upper ? upper_longs : lower_longs;
+  count = upper ? LEN(upper_longs) : LEN(lower_longs);
+  for (size_t i = 0; i < count && longs[i].from <= c; i++)
+    if (longs[i].from == c) {
+      int n = 0;
+      while (n < 3 && longs[i].to[n]) {
+        to[n] = longs[i].to[n];
+        n++;
+      }
+      return n;
+    }
+  return 0;
 }
-char *iris_str_to_lower(const char *s) {
-  size_t n = strlen(s);
-  char *r = xmalloc(n + 1);
-  for (size_t i = 0; i <= n; i++)
-    r[i] = (char)tolower((unsigned char)s[i]);
-  return r;
+static int is_cased(uint32_t c) {
+  uint32_t to[3];
+  return case_of(c, 0, to) || case_of(c, 1, to);
+}
+/* The character at `s`, and its length in `*n`; a byte that begins none is one
+ * by itself (UINT32_MAX, which has no case). */
+static uint32_t utf8_decode(const char *s, size_t *n) {
+  const unsigned char *u = (const unsigned char *)s;
+  size_t want = u[0] < 0x80 ? 1 : u[0] >= 0xF0 ? 4 : u[0] >= 0xE0 ? 3 : 2;
+  uint32_t c = want == 1 ? u[0] : u[0] & (0xFFu >> (want + 1));
+  *n = 1;
+  if (want > 1 && u[0] < 0xC0)
+    return UINT32_MAX;
+  for (size_t i = 1; i < want; i++) {
+    if ((u[i] & 0xC0) != 0x80)
+      return UINT32_MAX;
+    c = c << 6 | (u[i] & 0x3F);
+  }
+  *n = want;
+  return c;
+}
+static size_t utf8_encode(uint32_t c, char *out) {
+  if (c < 0x80) {
+    out[0] = (char)c;
+    return 1;
+  }
+  size_t n = c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+  for (size_t i = n - 1; i > 0; i--, c >>= 6)
+    out[i] = (char)(0x80 | (c & 0x3F));
+  out[0] = (char)((0xF00u >> n) | c);
+  return n;
+}
+static char *change_case(const char *s, int upper) {
+  size_t n = strlen(s), wide = 0;
+  for (size_t i = 0; i < n; i++)
+    wide |= (unsigned char)s[i] & 0x80;
+  /* A letter takes at most three times the room of the one it was. */
+  char *r = xmalloc((wide ? 3 * n : n) + 1);
+  size_t used = 0;
+  uint32_t before = UINT32_MAX;
+  for (size_t i = 0; i < n;) {
+    uint32_t to[3];
+    size_t len, after_len;
+    uint32_t c = utf8_decode(s + i, &len);
+    int count = c == UINT32_MAX ? 0 : case_of(c, upper, to);
+    /* The last letter of a Greek word has a form of its own. */
+    if (!upper && c == 0x3A3 && before != UINT32_MAX && is_cased(before) &&
+        !(s[i + len] && is_cased(utf8_decode(s + i + len, &after_len))))
+      to[0] = 0x3C2;
+    if (count == 0) {
+      memcpy(r + used, s + i, len);
+      used += len;
+    }
+    for (int k = 0; k < count; k++)
+      used += utf8_encode(to[k], r + used);
+    before = c;
+    i += len;
+  }
+  r[used] = '\0';
+  if (!wide)
+    return r;
+  char *exact = xmalloc(used + 1);
+  memcpy(exact, r, used + 1);
+  xfree(r);
+  return exact;
+}
+char *iris_str_to_upper(const char *s) { return change_case(s, 1); }
+char *iris_str_to_lower(const char *s) { return change_case(s, 0); }
+
+/* White space as Unicode defines it. */
+static int is_space(uint32_t c) {
+  return (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 ||
+         c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 ||
+         c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
+}
+/* The part of `s` between the white space around it. */
+static const char *trimmed(const char *s, const char **end) {
+  size_t n;
+  while (*s && is_space(utf8_decode(s, &n)))
+    s += n;
+  const char *e = s + strlen(s);
+  while (e > s) {
+    const char *last = e - 1;
+    while (last > s && ((unsigned char)*last & 0xC0) == 0x80)
+      last--;
+    if (!is_space(utf8_decode(last, &n)) || last + n != e)
+      break;
+    e = last;
+  }
+  *end = e;
+  return s;
 }
 char *iris_str_trim(const char *s) {
-  while (isspace((unsigned char)*s))
-    s++;
-  const char *end = s + strlen(s);
-  while (end > s && isspace((unsigned char)*(end - 1)))
-    end--;
+  const char *end;
+  s = trimmed(s, &end);
   size_t n = (size_t)(end - s);
   char *r = xmalloc(n + 1);
   memcpy(r, s, n);
@@ -1598,15 +2545,31 @@ char *iris_str_trim(const char *s) {
   return r;
 }
 char *iris_str_repeat(const char *s, int64_t n) {
-  if (n <= 0) {
+  if (n <= 0 || !*s) {
     char *r = xmalloc(1);
     r[0] = '\0';
     return r;
   }
-  size_t ls = strlen(s), total = ls * (size_t)n;
+  size_t ls = strlen(s);
+  /* Check the signed addressable byte limit before multiplying. Include
+   * the terminator, and compare before narrowing n on 32-bit targets. */
+  if ((uint64_t)n > (PTRDIFF_MAX - 1u) / ls) {
+    iris_runtime_error("E0409", "integer overflow in string repetition");
+    iris_fatal();
+  }
+  size_t total = ls * (size_t)n;
   char *r = xmalloc(total + 1);
-  for (int64_t i = 0; i < n; i++)
-    memcpy(r + (size_t)i * ls, s, ls);
+  if (ls == 1) {
+    memset(r, (unsigned char)*s, total);
+  } else {
+    memcpy(r, s, ls);
+    /* Double the initialized prefix. The final partial copy never overlaps. */
+    for (size_t used = ls; used < total;) {
+      size_t bytes = used < total - used ? used : total - used;
+      memcpy(r + used, r, bytes);
+      used += bytes;
+    }
+  }
   r[total] = '\0';
   return r;
 }
@@ -1624,8 +2587,13 @@ char *iris_str_slice(const char *s, int64_t start, int64_t end_idx) {
   size_t n = strlen(s);
   if (start < 0)
     start = 0;
-  if ((size_t)end_idx > n)
+  if (end_idx > 0 && (uint64_t)end_idx > n)
     end_idx = (int64_t)n;
+  /* Byte offsets select only whole UTF-8 code points inside the range. */
+  while (start < end_idx && ((unsigned char)s[start] & 0xc0) == 0x80)
+    start++;
+  while (start < end_idx && ((unsigned char)s[end_idx] & 0xc0) == 0x80)
+    end_idx--;
   if (start >= end_idx) {
     char *r = xmalloc(1);
     r[0] = '\0';
@@ -1674,16 +2642,27 @@ char *iris_const_str(void) {
 } /* fallback; should never be reached */
 
 /* Phase 95: split/join */
+/* The bytes of the UTF-8 character that `s`, which is not at its end, starts
+ * with: the first byte and those that continue it. */
+static size_t utf8_char_len(const char *s) {
+  size_t n = 1;
+  while (((unsigned char)s[n] & 0xC0) == 0x80)
+    n++;
+  return n;
+}
+
 IrisList *iris_str_split(const char *s, const char *delim) {
   IrisList *result = iris_list_new();
   size_t dlen = strlen(delim);
   if (dlen == 0) {
     /* split into individual characters */
     while (*s) {
-      char buf[5] = {0};
-      /* simple single-byte split (ASCII) */
-      buf[0] = *s++;
-      iris_list_push(result, box_owned_str(xstrdup(buf)));
+      size_t n = utf8_char_len(s);
+      char *part = (char *)xmalloc(n + 1);
+      memcpy(part, s, n);
+      part[n] = '\0';
+      iris_list_push(result, box_owned_str(part));
+      s += n;
     }
     return result;
   }
@@ -1705,6 +2684,7 @@ IrisList *iris_str_split(const char *s, const char *delim) {
 char *iris_str_join(IrisList *list, const char *delim) {
   if (!list || list->len == 0)
     return xstrdup("");
+  iris_list_ensure_boxed(list);
   size_t dlen = strlen(delim);
   size_t total = 0;
   for (int64_t i = 0; i < list->len; i++) {
@@ -1736,12 +2716,25 @@ char *iris_str_join(IrisList *list, const char *delim) {
 // Typed value-to-string conversions
 // ---------------------------------------------------------------------------
 
-char *iris_i64_to_str(int64_t v) {
-  char buf[32];
-  /* Not "%ld": `long` is 32 bits on Windows, which truncated 6000000000. */
-  snprintf(buf, sizeof(buf), "%" PRId64, v);
-  return xstrdup(buf);
+static char *whole_to_str(uint64_t u, int negative) {
+  char buf[24];
+  int pos = sizeof(buf) - 1;
+  buf[pos] = '\0';
+  do {
+    buf[--pos] = (char)('0' + (u % 10ULL));
+    u /= 10ULL;
+  } while (u != 0ULL);
+  if (negative)
+    buf[--pos] = '-';
+  size_t len = (sizeof(buf) - 1) - (size_t)pos;
+  char *out = (char *)xmalloc(len + 1);
+  memcpy(out, buf + pos, len + 1);
+  return out;
 }
+char *iris_i64_to_str(int64_t v) {
+  return whole_to_str(v < 0 ? 0 - (uint64_t)v : (uint64_t)v, v < 0);
+}
+char *iris_u64_to_str(uint64_t v) { return whole_to_str(v, 0); }
 char *iris_i32_to_str(int32_t v) {
   char buf[24];
   snprintf(buf, sizeof(buf), "%d", v);
@@ -1760,89 +2753,200 @@ char *iris_f32_to_str(float v) {
 char *iris_bool_to_str(int v) { return xstrdup(v ? "true" : "false"); }
 char *iris_str_to_str(const char *s) { return xstrdup(s); }
 
-/* Formats a value as it appears *inside* a container.
+static IrisMapEntry **map_sorted_entries(IrisMap *m, size_t *count);
+
+/* The text of a value: what `to_str` gives, `print` prints, and `format` and
+ * f-strings insert. The interpreter's `Display` for `IrValue` gives the same
+ * text, and must: the two backends disagreed for lists, maps and tuples
+ * (`<val:6>` here, `list(2 items)` there; known-issues #166).
  *
- * Strings are quoted here so that `err("bad")` is distinguishable from a
- * variant literally named `bad` -- the interpreter does the same, and the two
- * backends must agree. */
-static char *value_to_str_nested(IrisVal *v) {
-  if (v && v->tag == IRIS_TAG_STR) {
-    const char *raw = v->str ? v->str : "";
-    size_t n = strlen(raw) + 3;
-    char *buf = xmalloc(n);
-    snprintf(buf, n, "\"%s\"", raw);
-    return buf;
+ * Inside a container a string is quoted, so `["a", "b"]` and `err("bad")`
+ * show where each string starts and ends. A map keeps its keys as text, so
+ * they are quoted too, and come in key order: `{"a": 1, "b": 2}`. Records and
+ * enums carry no names at run time; the compiler refuses to show them. */
+typedef struct {
+  char *data;
+  size_t len, cap;
+} ShowBuf;
+
+static void show_put(ShowBuf *b, const char *s) {
+  size_t n = strlen(s);
+  if (b->len + n + 1 > b->cap) {
+    size_t cap = b->cap ? b->cap : 64;
+    while (b->len + n + 1 > cap)
+      cap *= 2;
+    b->data = xrealloc(b->data, cap);
+    b->cap = cap;
   }
-  return iris_value_to_str(v);
+  memcpy(b->data + b->len, s, n + 1);
+  b->len += n;
 }
 
-/* Wraps `inner` as `label(inner)` and frees it. */
-static char *wrap_labelled(const char *label, char *inner) {
-  size_t n = strlen(label) + strlen(inner) + 3;
-  char *buf = xmalloc(n);
-  snprintf(buf, n, "%s(%s)", label, inner);
-  xfree(inner);
-  return buf;
+/* Appends `s`, which the caller made, and frees it. */
+static void show_own(ShowBuf *b, char *s) {
+  show_put(b, s);
+  xfree(s);
 }
 
-char *iris_value_to_str(IrisVal *v) {
-  if (!v)
-    return xstrdup("unit");
-  if (iris_is_immediate_tag(v))
-    return iris_i64_to_str((int64_t)(uintptr_t)v);
+static void show_val(ShowBuf *b, IrisVal *v, int nested) {
+  if (!v) {
+    show_put(b, "unit");
+    return;
+  }
+  if (iris_is_immediate_tag(v)) {
+    show_own(b, iris_i64_to_str((int64_t)(uintptr_t)v));
+    return;
+  }
   switch (v->tag) {
   case IRIS_TAG_I64:
-    return iris_i64_to_str(v->i64);
+    show_own(b, iris_i64_to_str(v->i64));
+    return;
+  case IRIS_TAG_U64:
+    show_own(b, iris_u64_to_str((uint64_t)v->i64));
+    return;
   case IRIS_TAG_I32:
-    return iris_i32_to_str(v->i32);
+    show_own(b, iris_i32_to_str(v->i32));
+    return;
   case IRIS_TAG_F64:
-    return iris_f64_to_str(v->f64);
+    show_own(b, iris_f64_to_str(v->f64));
+    return;
   case IRIS_TAG_F32:
-    return iris_f32_to_str(v->f32);
+    show_own(b, iris_f32_to_str(v->f32));
+    return;
   case IRIS_TAG_BOOL:
-    return iris_bool_to_str(v->boolean);
+    show_put(b, v->boolean ? "true" : "false");
+    return;
   case IRIS_TAG_STR:
-    return xstrdup(v->str);
+    if (nested)
+      show_put(b, "\"");
+    show_put(b, v->str ? v->str : "");
+    if (nested)
+      show_put(b, "\"");
+    return;
   case IRIS_TAG_UNIT:
-    return xstrdup("unit");
-  /* Containers were missing entirely, so `to_str(s.find(..))` fell to the
-   * `<val:N>` default and printed `find: <val:8>` where the interpreter
-   * says `find: some(6)`. See known-issues #51. */
+    show_put(b, "unit");
+    return;
+  case IRIS_TAG_TENSOR: {
+    IrisTensor *t = (IrisTensor *)v->ptr;
+    show_put(b, "tensor<");
+    for (int32_t i = 0; t && i < t->ndim; i++) {
+      if (i > 0)
+        show_put(b, "x");
+      show_own(b, iris_i64_to_str(t->shape[i]));
+    }
+    show_put(b, ">(");
+    show_own(b, iris_i64_to_str(t ? t->numel : 0));
+    show_put(b, " elements)");
+    return;
+  }
+  case IRIS_TAG_SPARSE:
+    show_put(b, "sparse(");
+    show_own(b, iris_i64_to_str(iris_sparse_nnz((IrisSparse *)v->ptr)));
+    show_put(b, " nonzeros)");
+    return;
+  case IRIS_TAG_GRAD:
+    show_put(b, "grad(");
+    show_own(b, iris_f64_to_str(iris_grad_value((IrisGrad *)v->ptr)));
+    show_put(b, ", ");
+    show_own(b, iris_f64_to_str(iris_grad_tangent((IrisGrad *)v->ptr)));
+    show_put(b, ")");
+    return;
+  /* Options and results were missing once too: `to_str(s.find(..))` gave
+   * `find: <val:8>` where the interpreter said `find: some(6)` (#51). */
   case IRIS_TAG_OPTION: {
     IrisOption *o = (IrisOption *)v->ptr;
-    if (!o || !o->has_value)
-      return xstrdup("none");
-    return wrap_labelled("some", value_to_str_nested(o->value));
+    if (!o || !o->has_value) {
+      show_put(b, "none");
+      return;
+    }
+    show_put(b, "some(");
+    show_val(b, o->value, 1);
+    show_put(b, ")");
+    return;
   }
   case IRIS_TAG_RESULT: {
     IrisResult *r = (IrisResult *)v->ptr;
-    if (!r)
-      return xstrdup("unit");
-    return wrap_labelled(r->is_ok ? "ok" : "err",
-                         value_to_str_nested(r->value));
+    if (!r) {
+      show_put(b, "unit");
+      return;
+    }
+    show_put(b, r->is_ok ? "ok(" : "err(");
+    show_val(b, r->value, 1);
+    show_put(b, ")");
+    return;
+  }
+  case IRIS_TAG_LIST:
+  case IRIS_TAG_TUPLE: {
+    IrisList *l = (IrisList *)v->ptr;
+    int tuple = v->tag == IRIS_TAG_TUPLE;
+    show_put(b, tuple ? "(" : "[");
+    if (l) {
+      iris_list_ensure_boxed(l);
+      for (size_t i = 0; i < l->len; i++) {
+        if (i > 0)
+          show_put(b, ", ");
+        show_val(b, l->data[i], 1);
+      }
+    }
+    show_put(b, tuple ? ")" : "]");
+    return;
+  }
+  case IRIS_TAG_MAP: {
+    IrisMap *m = (IrisMap *)v->ptr;
+    show_put(b, "{");
+    if (m) {
+      size_t n;
+      IrisMapEntry **entries = map_sorted_entries(m, &n);
+      for (size_t i = 0; i < n; i++) {
+        if (i > 0)
+          show_put(b, ", ");
+        show_put(b, "\"");
+        show_put(b, entries[i]->key);
+        show_put(b, "\": ");
+        if (entries[i]->is_inline_i64)
+          show_own(b, iris_i64_to_str(entries[i]->inline_i64));
+        else
+          show_val(b, entries[i]->val, 1);
+      }
+      free(entries);
+    }
+    show_put(b, "}");
+    return;
+  }
+  case IRIS_TAG_ENUM: {
+    IrisEnum *e = (IrisEnum *)v->ptr;
+    char t[48];
+    snprintf(t, sizeof(t), "variant(%" PRId64 ")", e ? e->tag : 0);
+    show_put(b, t);
+    return;
   }
   default: {
-    char buf[32];
-    snprintf(buf, sizeof(buf), "<val:%d>", v->tag);
-    return xstrdup(buf);
+    char t[32];
+    snprintf(t, sizeof(t), "<val:%d>", v->tag);
+    show_put(b, t);
+    return;
   }
   }
+}
+
+char *iris_value_to_str(IrisVal *v) {
+  ShowBuf b = {NULL, 0, 0};
+  show_val(&b, v, 0);
+  if (!b.data)
+    return xstrdup("");
+  return b.data;
 }
 
 // Parse helpers
 IrisOption *iris_parse_i64(const char *s) {
-  char *end;
-  errno = 0;
-  long long v = strtoll(s, &end, 10);
-  if (end == s || *end != '\0' || errno != 0)
+  int64_t v;
+  if (!parse_i64_text(s, &v))
     return iris_make_none();
-  return iris_make_some(iris_box_i64((int64_t)v));
+  return iris_make_some(iris_box_i64(v));
 }
 IrisOption *iris_parse_f64(const char *s) {
-  char *end;
-  errno = 0;
-  double v = strtod(s, &end);
-  if (end == s || *end != '\0' || errno != 0)
+  double v;
+  if (!parse_f64_text(s, &v))
     return iris_make_none();
   return iris_make_some(iris_box_f64(v));
 }
@@ -1851,21 +2955,47 @@ IrisOption *iris_parse_f64(const char *s) {
 // Math helpers
 // ---------------------------------------------------------------------------
 
-int64_t iris_pow_i64(int64_t base, int64_t exp) {
-  if (exp < 0)
+/* The least and the greatest value of an integer type (`IntKind::code`); the
+ * latter by its bits for a u64. */
+static const struct {
+  int64_t least;
+  uint64_t greatest;
+} int_kinds[] = {{INT8_MIN, INT8_MAX},   {0, UINT8_MAX},
+                 {INT32_MIN, INT32_MAX}, {0, UINT32_MAX},
+                 {INT64_MIN, INT64_MAX}, {0, UINT64_MAX}};
+
+/* `ir::ints::power`: exact, stopping the program where the result does not fit
+ * the type. A negative exponent gives the whole part of the fraction. */
+int64_t iris_pow_int(int64_t base, int64_t exp, int32_t kind) {
+  int is_unsigned = kind == 5;
+  int odd = (int)(exp & 1);
+  if (exp == 0 || base == 1)
+    return 1;
+  if (base == -1 && !is_unsigned)
+    return odd ? -1 : 1;
+  if (exp < 0 && !is_unsigned) {
+    if (base == 0)
+      iris_div_zero_abort();
     return 0;
-  int64_t result = 1;
-  while (exp > 0) {
-    if (exp & 1)
-      result *= base;
-    base *= base;
-    exp >>= 1;
   }
-  return result;
+  if (base == 0)
+    return 0;
+  int below = base < 0 && !is_unsigned;
+  uint64_t size = below ? 0 - (uint64_t)base : (uint64_t)base;
+  int negative = below && odd;
+  uint64_t limit = negative ? 0 - (uint64_t)int_kinds[kind].least
+                            : int_kinds[kind].greatest;
+  uint64_t value = 1;
+  /* Each step at least doubles it, so this ends within 64 of them. */
+  for (uint64_t n = (uint64_t)exp; n > 0; n--) {
+    if (value > limit / size)
+      iris_overflow_abort(is_unsigned ? 14 : 6, base, exp);
+    value *= size;
+  }
+  return (int64_t)(negative ? 0 - value : value);
 }
 int64_t iris_min_i64(int64_t a, int64_t b) { return a < b ? a : b; }
 int64_t iris_max_i64(int64_t a, int64_t b) { return a > b ? a : b; }
-int64_t iris_abs_i64(int64_t v) { return v < 0 ? -v : v; }
 double iris_sign_f64(double v) {
   return v > 0.0 ? 1.0 : (v < 0.0 ? -1.0 : 0.0);
 }
@@ -1875,80 +3005,6 @@ double iris_clamp_f64(double x, double lo, double hi) {
 double iris_pow_f64(double base, double exp) { return pow(base, exp); }
 double iris_min_f64(double a, double b) { return a < b ? a : b; }
 double iris_max_f64(double a, double b) { return a > b ? a : b; }
-
-// ---------------------------------------------------------------------------
-// Integer overflow-checked arithmetic
-// ---------------------------------------------------------------------------
-
-#ifdef __has_builtin
-#if __has_builtin(__builtin_add_overflow)
-#define IRIS_USE_BUILTIN_OVERFLOW 1
-#endif
-#endif
-
-#ifdef IRIS_USE_BUILTIN_OVERFLOW
-
-int64_t iris_add_checked(int64_t a, int64_t b) {
-  int64_t result;
-  if (__builtin_add_overflow(a, b, &result)) {
-    iris_runtime_error(
-        "E0409", "integer overflow in addition (%" PRId64 " + %" PRId64 ")", a,
-        b);
-    iris_fatal();
-  }
-  return result;
-}
-int64_t iris_sub_checked(int64_t a, int64_t b) {
-  int64_t result;
-  if (__builtin_sub_overflow(a, b, &result)) {
-    iris_runtime_error(
-        "E0409", "integer overflow in subtraction (%" PRId64 " - %" PRId64 ")",
-        a, b);
-    iris_fatal();
-  }
-  return result;
-}
-int64_t iris_mul_checked(int64_t a, int64_t b) {
-  int64_t result;
-  if (__builtin_mul_overflow(a, b, &result)) {
-    iris_runtime_error(
-        "E0409",
-        "integer overflow in multiplication (%" PRId64 " * %" PRId64 ")", a, b);
-    iris_fatal();
-  }
-  return result;
-}
-
-#else
-
-#include <limits.h>
-
-int64_t iris_add_checked(int64_t a, int64_t b) {
-  if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) {
-    iris_runtime_error("E0409", "integer overflow in addition");
-    iris_fatal();
-  }
-  return a + b;
-}
-int64_t iris_sub_checked(int64_t a, int64_t b) {
-  if ((b > 0 && a < INT64_MIN + b) || (b < 0 && a > INT64_MAX + b)) {
-    iris_runtime_error("E0409", "integer overflow in subtraction");
-    iris_fatal();
-  }
-  return a - b;
-}
-int64_t iris_mul_checked(int64_t a, int64_t b) {
-  if (a == 0 || b == 0)
-    return 0;
-  int64_t result = a * b;
-  if (a != result / b) {
-    iris_runtime_error("E0409", "integer overflow in multiplication");
-    iris_fatal();
-  }
-  return result;
-}
-
-#endif
 
 // ---------------------------------------------------------------------------
 // Option
@@ -2009,8 +3065,13 @@ IrisVal *iris_result_unwrap(IrisResult *res) {
   return res->value;
 }
 IrisVal *iris_result_unwrap_err(IrisResult *res) {
-  if (!res || res->is_ok)
-    iris_panic("unwrap_err called on ok");
+  if (!res || res->is_ok) {
+    char *text = res ? iris_value_to_str(res->value) : NULL;
+    char msg[512];
+    snprintf(msg, sizeof(msg), "unwrap_err called on ok: %s",
+             text ? text : "unit");
+    iris_panic(msg);
+  }
   return res->value;
 }
 
@@ -2046,8 +3107,14 @@ IrisVal *iris_result_unwrap_err(IrisResult *res) {
  */
 static pthread_mutex_t coll_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static void coll_lock(void) { pthread_mutex_lock(&coll_mu); }
-static void coll_unlock(void) { pthread_mutex_unlock(&coll_mu); }
+static void coll_lock(void) {
+  if (iris_mt_active())
+    pthread_mutex_lock(&coll_mu);
+}
+static void coll_unlock(void) {
+  if (iris_mt_active())
+    pthread_mutex_unlock(&coll_mu);
+}
 
 // ---------------------------------------------------------------------------
 // Transactional speculation
@@ -2094,7 +3161,11 @@ typedef struct IrisTxFrame {
 } IrisTxFrame;
 
 static IRIS_THREAD_LOCAL IrisTxFrame *iris_tx_top = NULL;
-static IRIS_THREAD_LOCAL uint64_t iris_tx_temp_counter = 0;
+/* One count for all threads: it is in the names of the files they write. */
+static int64_t iris_tx_temp_counter = 0;
+static uint64_t iris_tx_next_id(void) {
+  return (uint64_t)iris_atom_add_i64(&iris_tx_temp_counter, 1) + 1;
+}
 
 static int iris_tx_has_snapshot(IrisTxFrame *frame, IrisTxKind kind,
                                 void *target) {
@@ -2125,7 +3196,10 @@ static void iris_tx_free_map_entries(IrisMap *map) {
       IrisMapEntry *next = entry->next;
       if (entry->val)
         iris_release(entry->val);
-      xfree(entry->key);
+      if (entry->key_val)
+        iris_release(entry->key_val);
+      if (entry->key && entry->key != (char *)(entry + 1))
+        xfree(entry->key);
       xfree(entry);
       entry = next;
     }
@@ -2223,6 +3297,7 @@ static void iris_tx_record_list(IrisList *list) {
   if (!iris_tx_top || !list ||
       iris_tx_has_snapshot(iris_tx_top, IRIS_TX_LIST, list))
     return;
+  iris_list_ensure_boxed(list);
   IrisTxSnapshot *snapshot = xcalloc(1, sizeof(*snapshot));
   snapshot->kind = IRIS_TX_LIST;
   snapshot->target = list;
@@ -2257,6 +3332,7 @@ static void iris_tx_record_map(IrisMap *map) {
   coll_lock();
   snapshot->before.map.n_buckets = map->n_buckets;
   snapshot->before.map.len = map->len;
+  snapshot->before.map.key_order = map->key_order;
   snapshot->before.map.buckets =
       xcalloc(map->n_buckets, sizeof(IrisMapEntry *));
   for (size_t i = 0; i < map->n_buckets; i++) {
@@ -2264,9 +3340,15 @@ static void iris_tx_record_map(IrisMap *map) {
     for (IrisMapEntry *entry = map->buckets[i]; entry; entry = entry->next) {
       IrisMapEntry *copy = xcalloc(1, sizeof(*copy));
       copy->key = xstrdup(entry->key);
+      copy->hash = entry->hash;
+      copy->is_inline_i64 = entry->is_inline_i64;
+      copy->inline_i64 = entry->inline_i64;
       copy->val = entry->val;
       if (copy->val)
         iris_retain(copy->val);
+      copy->key_val = entry->key_val;
+      if (copy->key_val)
+        iris_retain(copy->key_val);
       *tail = copy;
       tail = &copy->next;
     }
@@ -2317,6 +3399,7 @@ int64_t iris_transaction_begin(void) {
   IrisTxFrame *frame = xcalloc(1, sizeof(*frame));
   frame->parent = iris_tx_top;
   iris_tx_top = frame;
+  iris_atom_add_i64(&iris_tx_global_depth, 1);
   return 1;
 }
 
@@ -2333,6 +3416,7 @@ int64_t iris_transaction_rollback(void) {
   IrisTxFrame *frame = iris_tx_top;
   iris_tx_top = frame->parent;
   iris_tx_restore_frame(frame);
+  iris_atom_add_i64(&iris_tx_global_depth, -1);
   return 1;
 }
 
@@ -2696,6 +3780,7 @@ int64_t iris_transaction_commit(void) {
     return 0;
   IrisTxFrame *frame = iris_tx_top;
   iris_tx_top = frame->parent;
+  iris_atom_add_i64(&iris_tx_global_depth, -1);
 
   if (iris_tx_top) {
     IrisTxSnapshot *snapshot = frame->snapshots;
@@ -2739,7 +3824,7 @@ int64_t iris_transaction_commit(void) {
 #else
   unsigned long pid = (unsigned long)getpid();
 #endif
-  uint64_t txid = ++iris_tx_temp_counter;
+  uint64_t txid = iris_tx_next_id();
 
   IrisTxWalEntry *entries = xcalloc(count, sizeof(IrisTxWalEntry));
   for (size_t i = 0; i < count; i++) {
@@ -2978,22 +4063,23 @@ int64_t iris_transaction_recover(const char *dir) {
       (tlen > 0 && (target[tlen - 1] == '/' || target[tlen - 1] == '\\'));
   snprintf(pattern, pat_cap, "%s%s.iris-txn-*.wal", target,
            trailing ? "" : "\\");
-  WIN32_FIND_DATAA ffd;
-  HANDLE h = FindFirstFileA(pattern, &ffd);
+  WIN32_FIND_DATAW ffd;
+  char name[1024];
+  HANDLE h = win_find(pattern, &ffd);
   xfree(pattern);
   if (h != INVALID_HANDLE_VALUE) {
     do {
+      win_fit(ffd.cFileName, name, sizeof(name));
       if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
-          iris_tx_is_wal_filename(ffd.cFileName)) {
-        size_t wcap = tlen + strlen(ffd.cFileName) + 4;
+          iris_tx_is_wal_filename(name)) {
+        size_t wcap = tlen + strlen(name) + 4;
         char *wal_path = xmalloc(wcap);
-        snprintf(wal_path, wcap, "%s%s%s", target, trailing ? "" : "\\",
-                 ffd.cFileName);
+        snprintf(wal_path, wcap, "%s%s%s", target, trailing ? "" : "\\", name);
         if (iris_tx_recover_single_wal(wal_path))
           recovered++;
         xfree(wal_path);
       }
-    } while (FindNextFileA(h, &ffd));
+    } while (FindNextFileW(h, &ffd));
     FindClose(h);
   }
 #else
@@ -3018,15 +4104,11 @@ int64_t iris_transaction_recover(const char *dir) {
   return recovered;
 }
 
-IrisList *iris_list_new(void) {
-  IrisList *l = xcalloc(1, sizeof(IrisList));
-  l->cap = 8;
-  l->data = xmalloc(sizeof(IrisVal *) * l->cap);
-  return l;
-}
+IrisList *iris_list_new(void) { return xcalloc(1, sizeof(IrisList)); }
 static int iris_tag_is_scalar(int32_t tag) {
   return tag == IRIS_TAG_I64 || tag == IRIS_TAG_I32 || tag == IRIS_TAG_F64 ||
-         tag == IRIS_TAG_F32 || tag == IRIS_TAG_BOOL || tag == IRIS_TAG_UNIT;
+         tag == IRIS_TAG_F32 || tag == IRIS_TAG_BOOL || tag == IRIS_TAG_UNIT ||
+         tag == IRIS_TAG_U64;
 }
 
 /* A slot in `l`'s own chunk arena. Starts at 16 entries and grows 4x up to
@@ -3058,8 +4140,35 @@ static int iris_needs_arena_copy(const IrisVal *val) {
          (val->vflags & IRIS_VFLAG_ARENA) != 0;
 }
 
+static void iris_list_ensure_boxed(IrisList *l) {
+  if (!l || l->elem_kind == 0)
+    return;
+  uint8_t kind = l->elem_kind;
+  void *raw = l->raw_data;
+  size_t len = l->len;
+  size_t cap = len > 8 ? len : 8;
+  IrisVal **boxed = (IrisVal **)xmalloc(sizeof(IrisVal *) * cap);
+  for (size_t i = 0; i < len; i++) {
+    IrisVal *slot = iris_list_arena_slot(l);
+    if (kind == 1) {
+      slot->tag = IRIS_TAG_I64;
+      slot->i64 = ((const int64_t *)raw)[i];
+    } else {
+      slot->tag = IRIS_TAG_F64;
+      slot->f64 = ((const double *)raw)[i];
+    }
+    boxed[i] = slot;
+  }
+  xfree(raw);
+  l->raw_data = NULL;
+  l->data = boxed;
+  l->cap = cap;
+  l->elem_kind = 0;
+}
+
 void iris_list_push(IrisList *l, IrisVal *val) {
   iris_tx_record_list(l);
+  iris_list_ensure_boxed(l);
   if (iris_needs_arena_copy(val)) {
     if (iris_tx_top)
       coll_lock();
@@ -3094,8 +4203,39 @@ void iris_list_push(IrisList *l, IrisVal *val) {
   l->data[l->len++] = val;
   coll_unlock();
 }
-void iris_list_push_i64(IrisList *l, int64_t val) {
+/* Scalar lists often hold short shapes and coordinates. Keep their first
+ * buffer small, then rejoin the usual growth sequence at sixteen entries. */
+enum { IRIS_SMALL_LIST_CAP = 4 };
+/* Keep growth, boxing and transaction logging out of the scalar append path. */
+#if defined(_MSC_VER)
+#define IRIS_LIST_SLOW __declspec(noinline)
+#elif defined(__GNUC__)
+#define IRIS_LIST_SLOW __attribute__((noinline))
+#else
+#define IRIS_LIST_SLOW
+#endif
+static IRIS_LIST_SLOW void list_push_i64_slow(IrisList *l, int64_t val) {
+  if (!iris_tx_top && l) {
+    if (l->len == 0 && l->elem_kind == 0 && !l->chunks) {
+      if (l->data) {
+        xfree(l->data);
+        l->data = NULL;
+      }
+      l->elem_kind = 1;
+      l->cap = IRIS_SMALL_LIST_CAP;
+      l->raw_data = xmalloc(sizeof(int64_t) * l->cap);
+    }
+    if (l->elem_kind == 1) {
+      if (l->len == l->cap) {
+        l->cap = l->cap < 16 ? 16 : l->cap * 2;
+        l->raw_data = xrealloc(l->raw_data, sizeof(int64_t) * l->cap);
+      }
+      ((int64_t *)l->raw_data)[l->len++] = val;
+      return;
+    }
+  }
   iris_tx_record_list(l);
+  iris_list_ensure_boxed(l);
   if (l->len == l->cap) {
     l->cap = l->cap ? l->cap * 2 : 8;
     l->data = xrealloc(l->data, sizeof(IrisVal *) * l->cap);
@@ -3105,8 +4245,35 @@ void iris_list_push_i64(IrisList *l, int64_t val) {
   r->i64 = val;
   l->data[l->len++] = r;
 }
-void iris_list_push_f64(IrisList *l, double val) {
+void iris_list_push_i64(IrisList *l, int64_t val) {
+  if (l && l->elem_kind == 1 && l->len < l->cap && !iris_tx_top) {
+    ((int64_t *)l->raw_data)[l->len++] = val;
+    return;
+  }
+  list_push_i64_slow(l, val);
+}
+static IRIS_LIST_SLOW void list_push_f64_slow(IrisList *l, double val) {
+  if (!iris_tx_top && l) {
+    if (l->len == 0 && l->elem_kind == 0 && !l->chunks) {
+      if (l->data) {
+        xfree(l->data);
+        l->data = NULL;
+      }
+      l->elem_kind = 2;
+      l->cap = IRIS_SMALL_LIST_CAP;
+      l->raw_data = xmalloc(sizeof(double) * l->cap);
+    }
+    if (l->elem_kind == 2) {
+      if (l->len == l->cap) {
+        l->cap = l->cap < 16 ? 16 : l->cap * 2;
+        l->raw_data = xrealloc(l->raw_data, sizeof(double) * l->cap);
+      }
+      ((double *)l->raw_data)[l->len++] = val;
+      return;
+    }
+  }
   iris_tx_record_list(l);
+  iris_list_ensure_boxed(l);
   if (l->len == l->cap) {
     l->cap = l->cap ? l->cap * 2 : 8;
     l->data = xrealloc(l->data, sizeof(IrisVal *) * l->cap);
@@ -3116,7 +4283,74 @@ void iris_list_push_f64(IrisList *l, double val) {
   r->f64 = val;
   l->data[l->len++] = r;
 }
-int64_t iris_list_len(IrisList *l) { return (int64_t)l->len; }
+void iris_list_push_f64(IrisList *l, double val) {
+  if (l && l->elem_kind == 2 && l->len < l->cap && !iris_tx_top) {
+    ((double *)l->raw_data)[l->len++] = val;
+    return;
+  }
+  list_push_f64_slow(l, val);
+}
+#undef IRIS_LIST_SLOW
+void *iris_list_reserve_push_fast(IrisList *l, int64_t count,
+                                  int32_t elem_kind) {
+  if (!l || count <= 0 || iris_tx_top || (elem_kind != 1 && elem_kind != 2))
+    return NULL;
+  if (l->elem_kind != elem_kind && (l->len || l->elem_kind || l->chunks))
+    return NULL;
+
+  // Check the final length before narrowing count, doubling capacity or
+  // exposing a pointer to the compiler's bulk store loop.
+  const size_t limit = (PTRDIFF_MAX - sizeof(IrisAllocHeader)) / 8;
+  if (l->len > limit || (uint64_t)count > limit - l->len) {
+    iris_runtime_error("E0409", "integer overflow in list capacity");
+    iris_fatal();
+  }
+  size_t old_len = l->len;
+  size_t need = old_len + (size_t)count;
+  if (!l->elem_kind) {
+    void *storage = xmalloc(need * 8);
+    xfree(l->data);
+    l->data = NULL;
+    l->elem_kind = (int8_t)elem_kind;
+    l->cap = need;
+    l->raw_data = storage;
+  } else if (need > l->cap) {
+    size_t cap = l->cap ? l->cap : 16;
+    while (cap < need)
+      cap = cap > limit / 2 ? need : cap * 2;
+    l->raw_data = xrealloc(l->raw_data, cap * 8);
+    l->cap = cap;
+  }
+  l->len = need;
+  return (char *)l->raw_data + old_len * 8;
+}
+
+void iris_list_push_repeat_i64(IrisList *l, int64_t count, int64_t val) {
+  if (!l || count <= 0)
+    return;
+  int64_t *dst = iris_list_reserve_push_fast(l, count, 1);
+  if (dst) {
+    for (int64_t k = 0; k < count; k++)
+      dst[k] = val;
+    return;
+  }
+  for (int64_t k = 0; k < count; k++)
+    iris_list_push_i64(l, val);
+}
+
+void iris_list_push_repeat_f64(IrisList *l, int64_t count, double val) {
+  if (!l || count <= 0)
+    return;
+  double *dst = iris_list_reserve_push_fast(l, count, 2);
+  if (dst) {
+    for (int64_t k = 0; k < count; k++)
+      dst[k] = val;
+    return;
+  }
+  for (int64_t k = 0; k < count; k++)
+    iris_list_push_f64(l, val);
+}
+int64_t iris_list_len(IrisList *l) { return l ? (int64_t)l->len : 0; }
 IrisVal *iris_list_get(IrisList *l, int64_t idx) {
   if (!l || idx < 0 || (size_t)idx >= l->len) {
     iris_runtime_error("E0403",
@@ -3124,28 +4358,42 @@ IrisVal *iris_list_get(IrisList *l, int64_t idx) {
                        (int64_t)idx, l ? l->len : (size_t)0);
     iris_fatal();
   }
+  iris_list_ensure_boxed(l);
   return l->data[idx];
 }
 int64_t iris_list_get_i64(IrisList *l, int64_t idx) {
   if (l && idx >= 0 && (size_t)idx < l->len) {
-    IrisVal *v = l->data[idx];
-    if (v && v->tag == IRIS_TAG_I64)
-      return v->i64;
+    if (l->elem_kind == 1)
+      return ((const int64_t *)l->raw_data)[idx];
+    if (l->elem_kind == 0) {
+      IrisVal *v = l->data[idx];
+      if (v && v->tag == IRIS_TAG_I64)
+        return v->i64;
+    }
   }
   return iris_unbox_i64(iris_list_get(l, idx));
 }
 double iris_list_get_f64(IrisList *l, int64_t idx) {
   if (l && idx >= 0 && (size_t)idx < l->len) {
-    IrisVal *v = l->data[idx];
-    if (v && v->tag == IRIS_TAG_F64)
-      return v->f64;
+    if (l->elem_kind == 2)
+      return ((const double *)l->raw_data)[idx];
+    if (l->elem_kind == 0) {
+      IrisVal *v = l->data[idx];
+      if (v && v->tag == IRIS_TAG_F64)
+        return v->f64;
+    }
   }
   return iris_unbox_f64(iris_list_get(l, idx));
 }
 void iris_list_set(IrisList *l, int64_t idx, IrisVal *val) {
   iris_tx_record_list(l);
+  iris_list_ensure_boxed(l);
+  /* A choice value without a payload travels as an immediate tag, not a
+   * pointer: it has no `tag` to read (#200). Such values are stored as they
+   * are, as `iris_list_push` does. */
   if (!iris_tx_top && l && idx >= 0 && (size_t)idx < l->len && val &&
-      l->data[idx]) {
+      !iris_is_immediate_tag(val) && l->data[idx] &&
+      !iris_is_immediate_tag(l->data[idx])) {
     IrisVal *old = l->data[idx];
     if (old->tag == val->tag) {
       if (val->tag == IRIS_TAG_I64 || val->tag == IRIS_TAG_F64 ||
@@ -3177,26 +4425,39 @@ void iris_list_set(IrisList *l, int64_t idx, IrisVal *val) {
 }
 void iris_list_set_i64(IrisList *l, int64_t idx, int64_t val) {
   if (!iris_tx_top && l && idx >= 0 && (size_t)idx < l->len) {
-    IrisVal *v = l->data[idx];
-    if (v && v->tag == IRIS_TAG_I64) {
-      v->i64 = val;
+    if (l->elem_kind == 1) {
+      ((int64_t *)l->raw_data)[idx] = val;
       return;
+    }
+    if (l->elem_kind == 0) {
+      IrisVal *v = l->data[idx];
+      if (v && v->tag == IRIS_TAG_I64) {
+        v->i64 = val;
+        return;
+      }
     }
   }
   iris_list_set(l, idx, iris_box_i64(val));
 }
 void iris_list_set_f64(IrisList *l, int64_t idx, double val) {
   if (!iris_tx_top && l && idx >= 0 && (size_t)idx < l->len) {
-    IrisVal *v = l->data[idx];
-    if (v && v->tag == IRIS_TAG_F64) {
-      v->f64 = val;
+    if (l->elem_kind == 2) {
+      ((double *)l->raw_data)[idx] = val;
       return;
+    }
+    if (l->elem_kind == 0) {
+      IrisVal *v = l->data[idx];
+      if (v && v->tag == IRIS_TAG_F64) {
+        v->f64 = val;
+        return;
+      }
     }
   }
   iris_list_set(l, idx, iris_box_f64(val));
 }
 IrisVal *iris_list_pop(IrisList *l) {
   iris_tx_record_list(l);
+  iris_list_ensure_boxed(l);
   coll_lock();
   if (l->len == 0) {
     coll_unlock();
@@ -3215,10 +4476,41 @@ IrisVal *iris_list_pop(IrisList *l) {
 #define MAP_INIT_BUCKETS 16u
 
 static size_t hash_str(const char *s) {
-  size_t h = 5381;
-  while (*s)
-    h = h * 33u + (unsigned char)*s++;
-  return h;
+  uint64_t h = 14695981039346656037ULL;
+  while (*s) {
+    h ^= (unsigned char)*s++;
+    h *= 1099511628211ULL;
+  }
+  h ^= h >> 30;
+  return (size_t)h;
+}
+
+static inline IrisVal *iris_map_entry_val(IrisMapEntry *e) {
+  if (e->is_inline_i64) {
+    IrisVal *bv = iris_box_i64(e->inline_i64);
+    iris_retain(bv);
+    e->val = bv;
+    e->is_inline_i64 = 0;
+  }
+  return e->val;
+}
+
+static void iris_map_grow(IrisMap *m) {
+  size_t new_n = m->n_buckets ? m->n_buckets * 2 : MAP_INIT_BUCKETS;
+  IrisMapEntry **nb = xcalloc(new_n, sizeof(IrisMapEntry *));
+  for (size_t i = 0; i < m->n_buckets; i++) {
+    IrisMapEntry *e = m->buckets[i];
+    while (e) {
+      IrisMapEntry *next = e->next;
+      size_t idx = e->hash & (new_n - 1);
+      e->next = nb[idx];
+      nb[idx] = e;
+      e = next;
+    }
+  }
+  xfree(m->buckets);
+  m->buckets = nb;
+  m->n_buckets = new_n;
 }
 
 IrisMap *iris_map_new(void) {
@@ -3227,25 +4519,67 @@ IrisMap *iris_map_new(void) {
   m->buckets = xcalloc(m->n_buckets, sizeof(IrisMapEntry *));
   return m;
 }
+IrisMap *iris_map_new_by(int32_t key_order) {
+  IrisMap *m = iris_map_new();
+  m->key_order = (uint8_t)key_order;
+  return m;
+}
+/* Keeps `key` itself with the entry of its text `key_str`, for keys that
+ * cannot be read back from their text (records, choices, tuples, lists). */
+int64_t iris_map_note_key(IrisMap *m, const char *key_str, IrisVal *key) {
+  if (!key)
+    return 0;
+  /* The box arrives without an owner: held here, it goes with the release
+   * below unless an entry took it. */
+  iris_retain(key);
+  if (m && key_str) {
+    coll_lock();
+    size_t hash = hash_str(key_str);
+    IrisMapEntry *e = m->buckets[hash & (m->n_buckets - 1)];
+    while (e && (e->hash != hash || strcmp(e->key, key_str) != 0))
+      e = e->next;
+    if (e && !e->key_val) {
+      iris_retain(key);
+      e->key_val = key;
+    }
+    coll_unlock();
+  }
+  iris_release(key);
+  return 0;
+}
 void iris_map_set_str(IrisMap *m, const char *key_in, IrisVal *val) {
   if (!m || !key_in)
     return;
   iris_tx_record_map(m);
   coll_lock();
-  size_t h = hash_str(key_in) % m->n_buckets;
+  size_t hash = hash_str(key_in);
+  size_t h = hash & (m->n_buckets - 1);
   for (IrisMapEntry *e = m->buckets[h]; e; e = e->next) {
-    if (strcmp(e->key, key_in) == 0) {
+    if (e->hash == hash && strcmp(e->key, key_in) == 0) {
       if (val)
         iris_retain(val);
       if (e->val)
         iris_release(e->val);
+      e->is_inline_i64 = 0;
+      e->inline_i64 = 0;
       e->val = val;
       coll_unlock();
       return;
     }
   }
-  IrisMapEntry *e = xmalloc(sizeof(IrisMapEntry));
-  e->key = xstrdup(key_in);
+  if ((m->len + 1) * 4 >= m->n_buckets * 3) {
+    iris_map_grow(m);
+    h = hash & (m->n_buckets - 1);
+  }
+  size_t key_len = strlen(key_in);
+  IrisMapEntry *e = xmalloc(sizeof(IrisMapEntry) + key_len + 1);
+  char *kbuf = (char *)(e + 1);
+  memcpy(kbuf, key_in, key_len + 1);
+  e->key = kbuf;
+  e->hash = hash;
+  e->inline_i64 = 0;
+  e->is_inline_i64 = 0;
+  e->key_val = NULL;
   e->val = val;
   if (val)
     iris_retain(val);
@@ -3253,6 +4587,71 @@ void iris_map_set_str(IrisMap *m, const char *key_in, IrisVal *val) {
   m->buckets[h] = e;
   m->len++;
   coll_unlock();
+}
+void iris_map_set_str_i64(IrisMap *m, const char *key_in, int64_t val) {
+  if (!m || !key_in)
+    return;
+  if (!iris_tx_top) {
+    coll_lock();
+    size_t hash = hash_str(key_in);
+    size_t h = hash & (m->n_buckets - 1);
+    for (IrisMapEntry *e = m->buckets[h]; e; e = e->next) {
+      if (e->hash == hash && strcmp(e->key, key_in) == 0) {
+        if (e->is_inline_i64) {
+          e->inline_i64 = val;
+          coll_unlock();
+          return;
+        }
+        if (e->val)
+          iris_release(e->val);
+        e->val = NULL;
+        e->inline_i64 = val;
+        e->is_inline_i64 = 1;
+        coll_unlock();
+        return;
+      }
+    }
+    if ((m->len + 1) * 4 >= m->n_buckets * 3) {
+      iris_map_grow(m);
+      h = hash & (m->n_buckets - 1);
+    }
+    size_t key_len = strlen(key_in);
+    IrisMapEntry *e = xmalloc(sizeof(IrisMapEntry) + key_len + 1);
+    char *kbuf = (char *)(e + 1);
+    memcpy(kbuf, key_in, key_len + 1);
+    e->key = kbuf;
+    e->hash = hash;
+    e->key_val = NULL;
+    e->val = NULL;
+    e->inline_i64 = val;
+    e->is_inline_i64 = 1;
+    e->next = m->buckets[h];
+    m->buckets[h] = e;
+    m->len++;
+    coll_unlock();
+    return;
+  }
+  iris_map_set_str(m, key_in, iris_box_i64(val));
+}
+int iris_map_get_str_i64(IrisMap *m, const char *key_in, int64_t *out_val) {
+  if (!m || !key_in || !out_val)
+    return 0;
+  size_t hash = hash_str(key_in);
+  size_t h = hash & (m->n_buckets - 1);
+  for (IrisMapEntry *e = m->buckets[h]; e; e = e->next) {
+    if (e->hash == hash && strcmp(e->key, key_in) == 0) {
+      if (e->is_inline_i64) {
+        *out_val = e->inline_i64;
+        return 1;
+      }
+      if (e->val && e->val->tag == IRIS_TAG_I64) {
+        *out_val = e->val->i64;
+        return 1;
+      }
+      return 0;
+    }
+  }
+  return 0;
 }
 void iris_map_set(IrisMap *m, IrisVal *key, IrisVal *val) {
   /* Stringify the key BEFORE taking the lock: `iris_value_to_str` walks a
@@ -3265,10 +4664,11 @@ void iris_map_set(IrisMap *m, IrisVal *key, IrisVal *val) {
 IrisOption *iris_map_get_str(IrisMap *m, const char *key_in) {
   if (!m || !key_in)
     return iris_make_none();
-  size_t h = hash_str(key_in) % m->n_buckets;
+  size_t hash = hash_str(key_in);
+  size_t h = hash & (m->n_buckets - 1);
   for (IrisMapEntry *e = m->buckets[h]; e; e = e->next)
-    if (strcmp(e->key, key_in) == 0)
-      return iris_make_some(e->val);
+    if (e->hash == hash && strcmp(e->key, key_in) == 0)
+      return iris_make_some(iris_map_entry_val(e));
   return iris_make_none();
 }
 IrisOption *iris_map_get(IrisMap *m, IrisVal *key) {
@@ -3280,9 +4680,10 @@ IrisOption *iris_map_get(IrisMap *m, IrisVal *key) {
 int iris_map_contains_str(IrisMap *m, const char *key_in) {
   if (!m || !key_in)
     return 0;
-  size_t h = hash_str(key_in) % m->n_buckets;
+  size_t hash = hash_str(key_in);
+  size_t h = hash & (m->n_buckets - 1);
   for (IrisMapEntry *e = m->buckets[h]; e; e = e->next)
-    if (strcmp(e->key, key_in) == 0)
+    if (e->hash == hash && strcmp(e->key, key_in) == 0)
       return 1;
   return 0;
 }
@@ -3297,15 +4698,19 @@ void iris_map_remove_str(IrisMap *m, const char *key_in) {
     return;
   iris_tx_record_map(m);
   coll_lock();
-  size_t h = hash_str(key_in) % m->n_buckets;
+  size_t hash = hash_str(key_in);
+  size_t h = hash & (m->n_buckets - 1);
   IrisMapEntry **pp = &m->buckets[h];
   while (*pp) {
-    if (strcmp((*pp)->key, key_in) == 0) {
+    if ((*pp)->hash == hash && strcmp((*pp)->key, key_in) == 0) {
       IrisMapEntry *doomed = *pp;
       *pp = doomed->next;
       if (doomed->val)
         iris_release(doomed->val);
-      xfree(doomed->key);
+      if (doomed->key_val)
+        iris_release(doomed->key_val);
+      if (doomed->key && doomed->key != (char *)(doomed + 1))
+        xfree(doomed->key);
       xfree(doomed);
       m->len--;
       coll_unlock();
@@ -3336,6 +4741,8 @@ int iris_list_eq(IrisList *a, IrisList *b) {
     return 0;
   if (a->len != b->len)
     return 0;
+  iris_list_ensure_boxed(a);
+  iris_list_ensure_boxed(b);
   for (size_t i = 0; i < a->len; i++) {
     if (!iris_val_equal(a->data[i], b->data[i]))
       return 0;
@@ -3355,6 +4762,18 @@ int iris_option_eq(IrisOption *a, IrisOption *b) {
   return iris_val_equal(a->value, b->value);
 }
 
+/* `ok(1) == ok(1)`: same side and equal values (#201). Native code compared
+ * two results by address before, so equal results were unequal. */
+int iris_result_eq(IrisResult *a, IrisResult *b) {
+  if (a == b)
+    return 1;
+  if (!a || !b)
+    return 0;
+  if (a->is_ok != b->is_ok)
+    return 0;
+  return iris_val_equal(a->value, b->value);
+}
+
 int iris_map_eq(IrisMap *a, IrisMap *b) {
   if (a == b)
     return 1;
@@ -3365,10 +4784,12 @@ int iris_map_eq(IrisMap *a, IrisMap *b) {
   for (size_t i = 0; i < a->n_buckets; i++) {
     IrisMapEntry *cur = a->buckets[i];
     while (cur) {
-      IrisOption *opt = iris_map_get(b, (IrisVal *)cur->key);
-      if (!opt || !opt->has_value)
-        return 0;
-      if (!iris_val_equal(cur->val, opt->value))
+      /* The key is the stored text. It used to be passed where a boxed value
+       * belongs, so no key was ever found and equal maps were unequal. */
+      IrisMapEntry *e = b->buckets[cur->hash & (b->n_buckets - 1)];
+      while (e && !(e->hash == cur->hash && strcmp(e->key, cur->key) == 0))
+        e = e->next;
+      if (!e || !iris_val_equal(iris_map_entry_val(cur), iris_map_entry_val(e)))
         return 0;
       cur = cur->next;
     }
@@ -3402,6 +4823,23 @@ static int iris_unpack_enum(IrisVal *v, int64_t *tag_out, IrisEnum **enum_out) {
     return 1;
   }
   return 0;
+}
+
+/* An enum value read out of a container (an option, result, list, map,
+ * tuple or another variant's payload). Containers hold a tag-only variant as
+ * a boxed i64 they own, so the pointer to that box dangled once the container
+ * was released, and `when` or `==` then read freed memory: `unwrap(some(
+ * Cause.Battery))` came back as variant 0 (#178). A tag-only variant becomes
+ * its immediate tag here, which needs no owner. A payload variant is a heap
+ * object the caller retains, and is returned unchanged. */
+IrisVal *iris_enum_from_box(IrisVal *v) {
+  if (!v || iris_is_immediate_tag(v))
+    return v;
+  if (v->tag == IRIS_TAG_I64)
+    return (IrisVal *)(uintptr_t)v->i64;
+  if (v->tag == IRIS_TAG_I32)
+    return (IrisVal *)(uintptr_t)(int64_t)v->i32;
+  return v;
 }
 
 int iris_enum_eq(IrisVal *a, IrisVal *b) {
@@ -3444,6 +4882,7 @@ static int iris_val_equal(IrisVal *a, IrisVal *b) {
   }
   switch (a->tag) {
   case IRIS_TAG_I64:
+  case IRIS_TAG_U64:
     return a->i64 == b->i64;
   case IRIS_TAG_I32:
     return a->i32 == b->i32;
@@ -3461,6 +4900,10 @@ static int iris_val_equal(IrisVal *a, IrisVal *b) {
     return iris_map_eq((IrisMap *)a->ptr, (IrisMap *)b->ptr);
   case IRIS_TAG_OPTION:
     return iris_option_eq((IrisOption *)a->ptr, (IrisOption *)b->ptr);
+  case IRIS_TAG_RESULT:
+    return iris_result_eq((IrisResult *)a->ptr, (IrisResult *)b->ptr);
+  case IRIS_TAG_TUPLE:
+    return iris_list_eq((IrisList *)a->ptr, (IrisList *)b->ptr);
   case IRIS_TAG_ENUM:
     return iris_enum_eq(a, b);
   default:
@@ -3471,6 +4914,7 @@ static int iris_val_equal(IrisVal *a, IrisVal *b) {
 int iris_list_contains(IrisList *l, IrisVal *val) {
   if (!l || !val)
     return 0;
+  iris_list_ensure_boxed(l);
   for (size_t i = 0; i < l->len; i++) {
     if (iris_val_equal(l->data[i], val))
       return 1;
@@ -3489,6 +4933,7 @@ static int iris_val_compare(IrisVal *a, IrisVal *b) {
     return (int)a->tag - (int)b->tag;
   switch (a->tag) {
   case IRIS_TAG_I64:
+  case IRIS_TAG_U64: /* both above INT64_MAX: ordered as their bits are */
     return (a->i64 > b->i64) ? 1 : (a->i64 < b->i64 ? -1 : 0);
   case IRIS_TAG_I32:
     return (a->i32 > b->i32) ? 1 : (a->i32 < b->i32 ? -1 : 0);
@@ -3542,6 +4987,7 @@ static void iris_merge_sort_rec(IrisVal **arr, IrisVal **tmp, size_t lo,
 void iris_list_sort(IrisList *l) {
   if (!l || l->len <= 1)
     return;
+  iris_list_ensure_boxed(l);
   iris_tx_record_list(l);
   IrisVal **tmp = (IrisVal **)malloc(l->len * sizeof(IrisVal *));
   if (!tmp)
@@ -3552,12 +4998,16 @@ void iris_list_sort(IrisList *l) {
 
 IrisList *iris_list_concat(IrisList *a, IrisList *b) {
   IrisList *r = iris_list_new();
-  if (a)
+  if (a) {
+    iris_list_ensure_boxed(a);
     for (size_t i = 0; i < a->len; i++)
       iris_list_push(r, a->data[i]);
-  if (b)
+  }
+  if (b) {
+    iris_list_ensure_boxed(b);
     for (size_t i = 0; i < b->len; i++)
       iris_list_push(r, b->data[i]);
+  }
   return r;
 }
 
@@ -3565,6 +5015,7 @@ IrisList *iris_list_slice(IrisList *l, int64_t start, int64_t end_idx) {
   IrisList *r = iris_list_new();
   if (!l)
     return r;
+  iris_list_ensure_boxed(l);
   size_t len = l->len;
   if (start < 0)
     start = 0;
@@ -3589,13 +5040,37 @@ IrisVal *iris_box_array_list(IrisList *l) {
 // Extended map operations
 // ---------------------------------------------------------------------------
 
-/* A map's entries in key order (bytewise), as the interpreter's sorted map
- * iterates them: listing order must not depend on hashing. The caller frees
- * the returned array (not the entries). */
+/* A map's entries in key order, as the interpreter's sorted map iterates
+ * them: listing order must not depend on hashing. Number keys come in the
+ * order of the numbers, others in the order of their text (bytewise). The
+ * caller frees the returned array (not the entries). */
 static int map_entry_cmp(const void *a, const void *b) {
   const IrisMapEntry *x = *(IrisMapEntry *const *)a;
   const IrisMapEntry *y = *(IrisMapEntry *const *)b;
   return strcmp(x->key, y->key);
+}
+/* Whole numbers as text: `-12` before `-3` before `4` before `10`. */
+static int map_integer_cmp(const void *a, const void *b) {
+  const char *x = (*(IrisMapEntry *const *)a)->key;
+  const char *y = (*(IrisMapEntry *const *)b)->key;
+  int below_x = *x == '-', below_y = *y == '-';
+  if (below_x != below_y)
+    return below_x ? -1 : 1;
+  size_t nx = strlen(x), ny = strlen(y);
+  int c = nx != ny ? (nx < ny ? -1 : 1) : strcmp(x, y);
+  return below_x ? -c : c;
+}
+static int map_float_cmp(const void *a, const void *b) {
+  double x = strtod((*(IrisMapEntry *const *)a)->key, NULL);
+  double y = strtod((*(IrisMapEntry *const *)b)->key, NULL);
+  if (x < y)
+    return -1;
+  if (x > y)
+    return 1;
+  /* What is not a number comes last. */
+  if ((x != x) != (y != y))
+    return x != x ? 1 : -1;
+  return map_entry_cmp(a, b);
 }
 static IrisMapEntry **map_sorted_entries(IrisMap *m, size_t *count) {
   size_t n = 0;
@@ -3608,7 +5083,10 @@ static IrisMapEntry **map_sorted_entries(IrisMap *m, size_t *count) {
   for (size_t b = 0; b < m->n_buckets; b++)
     for (IrisMapEntry *e = m->buckets[b]; e; e = e->next)
       entries[i++] = e;
-  qsort(entries, n, sizeof(IrisMapEntry *), map_entry_cmp);
+  qsort(entries, n, sizeof(IrisMapEntry *),
+        m->key_order == IRIS_KEYS_INTEGER ? map_integer_cmp
+        : m->key_order == IRIS_KEYS_FLOAT ? map_float_cmp
+                                          : map_entry_cmp);
   *count = n;
   return entries;
 }
@@ -3625,6 +5103,20 @@ IrisList *iris_map_keys(IrisMap *m) {
   return r;
 }
 
+/* The keys as `iris_map_note_key` kept them, in the order of the entries. */
+IrisList *iris_map_key_values(IrisMap *m) {
+  IrisList *r = iris_list_new();
+  if (!m)
+    return r;
+  size_t n;
+  IrisMapEntry **entries = map_sorted_entries(m, &n);
+  for (size_t i = 0; i < n; i++)
+    if (entries[i]->key_val)
+      iris_list_push(r, entries[i]->key_val);
+  free(entries);
+  return r;
+}
+
 IrisList *iris_map_values(IrisMap *m) {
   IrisList *r = iris_list_new();
   if (!m)
@@ -3632,7 +5124,7 @@ IrisList *iris_map_values(IrisMap *m) {
   size_t n;
   IrisMapEntry **entries = map_sorted_entries(m, &n);
   for (size_t i = 0; i < n; i++)
-    iris_list_push(r, entries[i]->val);
+    iris_list_push(r, iris_map_entry_val(entries[i]));
   free(entries);
   return r;
 }
@@ -3659,37 +5151,155 @@ IrisList *iris_file_read_bytes(const char *path) {
   return l;
 }
 
+/* The whole file, with a zero byte after its end. NULL when it cannot be read.
+ * (Reads to the end: some files, as those in /proc, have no size.) */
+static char *file_bytes(const char *path, size_t *size) {
+  FILE *f = path ? fopen(path, "rb") : NULL;
+  if (!f)
+    return NULL;
+  size_t cap = 65536, len = 0, n;
+  char *bytes = (char *)xmalloc(cap + 1);
+  while ((n = fread(bytes + len, 1, cap - len, f)) > 0) {
+    len += n;
+    if (len == cap) {
+      cap *= 2;
+      bytes = (char *)xrealloc(bytes, cap + 1);
+    }
+  }
+  int whole = !ferror(f);
+  fclose(f);
+  if (!whole) {
+    xfree(bytes);
+    return NULL;
+  }
+  bytes[len] = '\0';
+  *size = len;
+  return bytes;
+}
+
+/* "cannot read x: no such file"; the interpreter says the same. */
+static IrisResult *file_refused(const char *doing, const char *path,
+                                const char *why) {
+  size_t size = strlen(doing) + strlen(path) + strlen(why) + 12;
+  char *text = (char *)xmalloc(size);
+  snprintf(text, size, "cannot %s %s: %s", doing, path, why);
+  IrisResult *failed = iris_make_err(iris_box_str(text));
+  xfree(text);
+  return failed;
+}
+
+/* The same, with the reason in `errno`. */
+static IrisResult *file_failed(const char *doing, const char *path,
+                               const char *missing) {
+  return file_refused(doing, path,
+                      errno == ENOENT   ? missing
+                      : errno == EACCES ? "access denied"
+                                        : strerror(errno));
+}
+
 IrisResult *iris_file_read_all(const char *path) {
   iris_sandbox_require_fs_read(path);
   const char *staged = iris_tx_staged_read(path);
   if (staged)
     return iris_make_ok(iris_box_str(staged));
+  size_t size = 0;
+  char *text = file_bytes(path, &size);
+  if (!text)
+    return file_failed("read", path, "no such file");
+  if (strlen(text) != size) { /* text ends at a zero byte: do not hide the rest */
+    xfree(text);
+    return file_refused(
+        "read", path,
+        "the file is not text: it holds a zero byte (use file_read_bytes)");
+  }
+  IrisVal *contents = iris_box_str(text);
+  xfree(text);
+  return iris_make_ok(contents);
+}
+
+/* Copies a file byte for byte. 0 when done, 1 when `from` cannot be read, 2
+ * when `to` cannot be written whole, 3 when a transaction, which holds its
+ * files as text, meets a zero byte. */
+int64_t iris_fs_copy(const char *from, const char *to) {
+  iris_sandbox_require_fs_read(from);
+  const char *staged = iris_tx_staged_read(from);
+  size_t size = staged ? strlen(staged) : 0;
+  char *bytes = staged ? xstrdup(staged) : NULL;
+  if (!staged) {
+    bytes = file_bytes(from, &size);
+    if (!bytes)
+      return 1;
+  }
+  iris_sandbox_require_fs_write_bytes(to, (int64_t)size);
+  int64_t outcome = 0;
+  if (iris_tx_top) {
+    if (strlen(bytes) == size)
+      iris_tx_stage_write(to, bytes);
+    else
+      outcome = 3;
+  } else {
+    FILE *f = fopen(to, "wb");
+    size_t written = f ? fwrite(bytes, 1, size, f) : 0;
+    int closed = f && fclose(f) == 0;
+    if (!closed || written != size)
+      outcome = 2;
+  }
+  xfree(bytes);
+  return outcome;
+}
+
+/* 0 when the file can be read, 1 when there is none, 2 when it is there and
+ * cannot be read (locked, not permitted). */
+int64_t iris_fs_text_state(const char *path) {
+  iris_sandbox_require_fs_read(path);
+  if (iris_tx_staged_read(path))
+    return 0;
   FILE *f = fopen(path, "rb");
-  if (!f) {
-    return iris_make_err(iris_box_str("Failed to open file for reading"));
-  }
-  if (fseek(f, 0, SEEK_END) != 0) {
-    fclose(f);
-    return iris_make_err(iris_box_str("Fseek end error"));
-  }
-  long sz = ftell(f);
-  if (sz < 0) {
-    fclose(f);
-    return iris_make_err(iris_box_str("Ftell error"));
-  }
-  if (fseek(f, 0, SEEK_SET) != 0) {
-    fclose(f);
-    return iris_make_err(iris_box_str("Fseek set error"));
-  }
-  size_t size = (size_t)sz;
-  char *buf = xmalloc(size + 1);
-  size_t n = fread(buf, 1, size, f);
-  buf[n] = '\0';
+  if (!f)
+    return errno == ENOENT ? 1 : 2;
   fclose(f);
-  IrisVal *contents = iris_box_str(buf);
-  xfree(buf);
-  IrisResult *r = iris_make_ok(contents);
-  return r;
+  return 0;
+}
+
+/* Gives a file new contents in one step: they are written beside it, sent to
+ * the disk and moved into its place, so a stop at any moment leaves the old
+ * file or the new one, whole. 1 when done; 0 when not, with the old file
+ * untouched. */
+int64_t iris_fs_put_text(const char *path, const char *text) {
+  size_t size = strlen(text);
+  iris_sandbox_require_fs_write_bytes(path, (int64_t)size);
+  if (iris_tx_stage_write(path, text))
+    return 1;
+#if defined(_WIN32) || defined(__wasm__)
+  char *target = xstrdup(path);
+#else
+  char *linked = realpath(path, NULL); /* follow a link; do not replace it */
+  char *target = xstrdup(linked ? linked : path);
+  free(linked);
+#endif
+#if defined(_WIN32)
+  unsigned long pid = (unsigned long)GetCurrentProcessId();
+#elif defined(__wasm__)
+  unsigned long pid = 1;
+#else
+  unsigned long pid = (unsigned long)getpid();
+#endif
+  char *temp =
+      iris_tx_sibling_path(target, "put", pid, iris_tx_next_id(), 0);
+  int done = iris_tx_write_synced(temp, text, size);
+#if !defined(_WIN32) && !defined(__wasm__)
+  struct stat st;
+  if (done && stat(target, &st) == 0)
+    (void)chmod(temp, st.st_mode & 07777);
+#endif
+  done = done && iris_tx_replace_file(temp, target);
+  if (done)
+    iris_tx_sync_parent_dir(target);
+  else
+    (void)remove(temp);
+  xfree(temp);
+  xfree(target);
+  return done;
 }
 
 IrisResult *iris_file_write_all(const char *path, const char *contents) {
@@ -3700,12 +5310,13 @@ IrisResult *iris_file_write_all(const char *path, const char *contents) {
   }
   FILE *f = fopen(path, "wb");
   if (!f) {
-    return iris_make_err(iris_box_str("Failed to open file for writing"));
+    return file_failed("write", path, "no such folder");
   }
   size_t len = strlen(contents);
   size_t written = fwrite(contents, 1, len, f);
-  fclose(f);
-  if (written != len) {
+  /* A full disk may show only when the last bytes are flushed. */
+  int closed = fclose(f) == 0;
+  if (written != len || !closed) {
     return iris_make_err(iris_box_str("Incomplete write"));
   }
   IrisVal *b = iris_box_i64((int64_t)written);
@@ -3715,81 +5326,425 @@ IrisResult *iris_file_write_all(const char *path, const char *contents) {
 
 int iris_file_exists(const char *path) {
   iris_sandbox_require_fs_read(path);
-  FILE *f = fopen(path, "r");
-  if (!f)
-    return 0;
-  fclose(f);
-  return 1;
+#ifdef _WIN32
+  return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+#else
+  struct stat st;
+  return stat(path, &st) == 0;
+#endif
 }
 
+/* The lines of a text file, without their ends ("\n" or "\r\n"); none when
+ * it cannot be read or is not text. */
 IrisList *iris_file_lines(const char *path) {
   iris_sandbox_require_fs_read(path);
-  FILE *f = fopen(path, "r");
-  if (!f)
-    return iris_list_new();
-  IrisList *r = iris_list_new();
-  char buf[8192];
-  while (fgets(buf, sizeof(buf), f)) {
-    size_t n = strlen(buf);
-    if (n > 0 && buf[n - 1] == '\n')
-      buf[--n] = '\0';
-    iris_list_push(r, iris_box_str(buf));
+  IrisList *lines = iris_list_new();
+  const char *staged = iris_tx_staged_read(path);
+  size_t size = staged ? strlen(staged) : 0;
+  char *text = staged ? xstrdup(staged) : file_bytes(path, &size);
+  if (text && strlen(text) == size) {
+    for (char *line = text; *line;) {
+      char *end = line + strcspn(line, "\n");
+      char *next = *end ? end + 1 : end;
+      if (*end && end > line && end[-1] == '\r')
+        end--;
+      *end = '\0';
+      iris_list_push(lines, iris_box_str(line));
+      line = next;
+    }
   }
-  fclose(f);
-  return r;
+  xfree(text);
+  return lines;
 }
 
 /* Streaming File I/O */
-int64_t iris_file_open(const char *path, const char *mode) {
-  if (!path || !mode)
+
+/* A program holds a file by its place in this table and the times that place
+ * was used before, so a handle that was closed, or never opened, is refused:
+ * it was a `FILE *`, and a second close broke the heap. */
+typedef struct {
+  FILE *file;
+  int64_t round;
+  int users;   /* calls that are using it now */
+  int device;  /* not a plain file: a serial port, a pipe, a terminal */
+  int updates; /* opened with "+": read and written */
+  char last;   /* what the last call did: 'r' or 'w' */
+} IrisOpenFile;
+
+static IrisOpenFile *open_files = NULL;
+static int64_t open_files_len = 0;
+static pthread_mutex_t open_files_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static IrisOpenFile *open_file_locked(int64_t handle) {
+  int64_t place = handle % (1 << 20) - 1;
+  if (handle <= 0 || place < 0 || place >= open_files_len)
+    return NULL;
+  IrisOpenFile *open = &open_files[place];
+  return open->file && open->round == handle >> 20 ? open : NULL;
+}
+
+static FILE *open_file(int64_t handle) {
+  pthread_mutex_lock(&open_files_mu);
+  IrisOpenFile *open = open_file_locked(handle);
+  FILE *f = open ? open->file : NULL;
+  pthread_mutex_unlock(&open_files_mu);
+  return f;
+}
+
+/* The file, ready to be read ('r') or written ('w'), until `file_done`. */
+static FILE *file_use(int64_t handle, char what, int *device) {
+  FILE *f = NULL;
+  int turn = 0;
+  pthread_mutex_lock(&open_files_mu);
+  IrisOpenFile *open = open_file_locked(handle);
+  if (open) {
+    f = open->file;
+    open->users++;
+    *device = open->device;
+    turn = open->updates && open->last && open->last != what;
+    open->last = what;
+  }
+  pthread_mutex_unlock(&open_files_mu);
+  /* C asks for this between reading and writing: without it the write fails.
+   * A device has no position; the call still lets it turn around. */
+  if (turn && fseek(f, 0, SEEK_CUR) != 0)
+    clearerr(f);
+  return f;
+}
+
+static void file_done(int64_t handle) {
+  pthread_mutex_lock(&open_files_mu);
+  open_files[handle % (1 << 20) - 1].users--;
+  pthread_mutex_unlock(&open_files_mu);
+}
+
+/* Modes are "r", "w" and "a", with "+" to both read and write and, after "w",
+ * "x" for a file that must be new. Files are always read and written byte for
+ * byte: "b" and "t" are allowed and change nothing. */
+static int file_mode(const char *mode, char out[8]) {
+  int plus = 0, fresh = 0;
+  if (!mode || !*mode || !strchr("rwa", *mode))
     return 0;
-  int want_write = strchr(mode, 'w') != NULL || strchr(mode, 'a') != NULL ||
-                   strchr(mode, '+') != NULL;
-  int want_read = strchr(mode, 'r') != NULL || strchr(mode, '+') != NULL;
-  if (want_read)
+  for (const char *c = mode + 1; *c; c++) {
+    if (*c == '+')
+      plus = 1;
+    else if (*c == 'x' && *mode == 'w')
+      fresh = 1;
+    else if (*c != 'b' && *c != 't')
+      return 0;
+  }
+  snprintf(out, 8, "%c%sb%s", *mode, plus ? "+" : "", fresh ? "x" : "");
+  return 1;
+}
+
+int64_t iris_file_open(const char *path, const char *mode) {
+  char how[8];
+  if (!path || !file_mode(mode, how))
+    return 0;
+  int updates = strchr(how, '+') != NULL;
+  int want_write = how[0] != 'r' || updates;
+  if (how[0] == 'r' || updates)
     iris_sandbox_require_fs_read(path);
   if (want_write)
     iris_sandbox_require_fs_write(path);
-  if (!want_read && !want_write)
-    iris_sandbox_require_fs_read(path);
   iris_sandbox_require_open_slot();
-  FILE *f = fopen(path, mode);
+  FILE *f = fopen(path, how);
+  if (!f)
+    return 0;
+  /* What is written to a device must reach it, and a read takes what is there. */
+#ifdef _WIN32
+  struct _stat64 st;
+  int device = _fstat64(_fileno(f), &st) == 0 && (st.st_mode & _S_IFMT) != _S_IFREG;
+#else
+  struct stat st;
+  int device = fstat(fileno(f), &st) == 0 && !S_ISREG(st.st_mode);
+#endif
+  if (device)
+    setvbuf(f, NULL, _IONBF, 0);
+  pthread_mutex_lock(&open_files_mu);
+  int64_t place = 0;
+  while (place < open_files_len && (open_files[place].file || open_files[place].users))
+    place++;
+  IrisOpenFile *grown = open_files;
+  if (place == open_files_len) {
+    grown = place + 2 < 1 << 20
+                ? (IrisOpenFile *)realloc(open_files, (size_t)(place + 1) * sizeof *grown)
+                : NULL;
+    if (grown) {
+      open_files = grown;
+      open_files_len++;
+      memset(&grown[place], 0, sizeof *grown);
+    }
+  }
+  int64_t handle = 0;
+  if (grown) {
+    IrisOpenFile *open = &open_files[place];
+    open->file = f;
+    open->round++;
+    open->device = device;
+    open->updates = updates;
+    open->last = 0;
+    handle = (open->round << 20) + place + 1;
+  }
+  pthread_mutex_unlock(&open_files_mu);
+  if (!handle) {
+    fclose(f);
+    return 0;
+  }
   iris_sandbox_track_file_open(f, path, want_write);
-  return (int64_t)f;
+  return handle;
 }
 
 int iris_file_close(int64_t handle) {
-  FILE *f = (FILE *)handle;
+  pthread_mutex_lock(&open_files_mu);
+  IrisOpenFile *open = open_file_locked(handle);
+  FILE *f = open ? open->file : NULL;
+  if (open)
+    open->file = NULL;
+  /* Another thread may be in the middle of a read. */
+  while (f && open_files[handle % (1 << 20) - 1].users > 0) {
+    pthread_mutex_unlock(&open_files_mu);
+    iris_sleep_ms(1);
+    pthread_mutex_lock(&open_files_mu);
+  }
+  pthread_mutex_unlock(&open_files_mu);
   if (!f)
     return 0;
   iris_sandbox_track_file_close(f);
   return fclose(f) == 0 ? 1 : 0;
 }
 
+/* Up to `bytes` bytes: fewer at the end of the file, "" after it. */
 char *iris_file_read(int64_t handle, int64_t bytes) {
-  FILE *f = (FILE *)handle;
+  int device = 0;
+  FILE *f = open_file(handle);
   if (f)
     iris_sandbox_require_file_handle_read(f);
-  if (!f || bytes <= 0) {
-    char *empty = xmalloc(1);
-    empty[0] = '\0';
-    return empty;
+  f = bytes > 0 ? file_use(handle, 'r', &device) : NULL;
+  size_t cap = f && bytes < 65536 ? (size_t)bytes : f ? 65536 : 0, len = 0;
+  char *buf = (char *)xmalloc(cap + 1);
+  if (f) {
+    size_t n;
+    while (len < (size_t)bytes && (n = fread(buf + len, 1, cap - len, f)) > 0) {
+      len += n;
+      if (len == cap && len < (size_t)bytes) {
+        cap = cap * 2 < (size_t)bytes ? cap * 2 : (size_t)bytes;
+        buf = (char *)xrealloc(buf, cap + 1);
+      }
+    }
+    /* The end is only for now: more may be written, or arrive. */
+    if (len < (size_t)bytes)
+      clearerr(f);
+    file_done(handle);
   }
-  char *buf = xmalloc(bytes + 1);
-  size_t n = fread(buf, 1, (size_t)bytes, f);
-  buf[n] = '\0';
+  buf[len] = '\0';
   return buf;
 }
 
 int iris_file_write(int64_t handle, const char *data) {
-  FILE *f = (FILE *)handle;
+  int device = 0;
   size_t len = data ? strlen(data) : 0;
+  FILE *f = open_file(handle);
   if (f)
     iris_sandbox_require_file_handle_write(f, (int64_t)len);
-  if (!f || !data)
+  f = data ? file_use(handle, 'w', &device) : NULL;
+  if (!f)
     return 0;
-  size_t written = fwrite(data, 1, len, f);
-  return written == len ? 1 : 0;
+  int done = fwrite(data, 1, len, f) == len && (!device || fflush(f) == 0);
+  file_done(handle);
+  return done;
+}
+
+/* Sets up an open serial port: `baud`, 8 data bits, no parity, one stop bit,
+ * no flow control, every byte passed on as it is. A read waits up to two
+ * seconds for a byte. 0 when it is no serial port or refuses the speed. */
+static int serial_setup(FILE *f, int64_t baud) {
+#ifdef _WIN32
+  HANDLE port = (HANDLE)_get_osfhandle(_fileno(f));
+  DCB dcb;
+  memset(&dcb, 0, sizeof dcb);
+  dcb.DCBlength = sizeof dcb;
+  if (baud > 0xFFFFFFFFLL || !GetCommState(port, &dcb))
+    return 0;
+  dcb.BaudRate = (DWORD)baud;
+  dcb.fBinary = TRUE;
+  dcb.ByteSize = 8;
+  dcb.fParity = FALSE;
+  dcb.Parity = NOPARITY;
+  dcb.StopBits = ONESTOPBIT;
+  dcb.fOutxCtsFlow = dcb.fOutxDsrFlow = dcb.fDsrSensitivity = FALSE;
+  dcb.fOutX = dcb.fInX = dcb.fNull = dcb.fErrorChar = dcb.fAbortOnError = FALSE;
+  /* On: boards with their own USB stay silent without DTR. */
+  dcb.fDtrControl = DTR_CONTROL_ENABLE;
+  dcb.fRtsControl = RTS_CONTROL_ENABLE;
+  COMMTIMEOUTS waits;
+  memset(&waits, 0, sizeof waits);
+  waits.ReadTotalTimeoutConstant = 2000;
+  waits.WriteTotalTimeoutConstant = 5000;
+  return SetCommState(port, &dcb) && SetCommTimeouts(port, &waits);
+#elif defined(__wasm__)
+  (void)f;
+  (void)baud;
+  return 0;
+#else
+  struct termios tio;
+  if (tcgetattr(fileno(f), &tio) != 0)
+    return 0;
+  tio.c_iflag &= ~(tcflag_t)(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR |
+                             ICRNL | IXON | IXOFF);
+  tio.c_oflag &= ~(tcflag_t)OPOST;
+  tio.c_lflag &= ~(tcflag_t)(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+  tio.c_cflag &= ~(tcflag_t)(CSIZE | PARENB | CSTOPB);
+  tio.c_cflag |= CS8 | CREAD | CLOCAL;
+  tio.c_cc[VMIN] = 0;
+  tio.c_cc[VTIME] = 20;
+  speed_t speed = 0;
+#define IRIS_BAUD(n)                                                           \
+  case n:                                                                      \
+    speed = B##n;                                                              \
+    break;
+  switch (baud) {
+    IRIS_BAUD(300)
+    IRIS_BAUD(1200)
+    IRIS_BAUD(2400)
+    IRIS_BAUD(4800)
+    IRIS_BAUD(9600)
+    IRIS_BAUD(19200)
+    IRIS_BAUD(38400)
+#ifdef B57600
+    IRIS_BAUD(57600)
+#endif
+#ifdef B115200
+    IRIS_BAUD(115200)
+#endif
+#ifdef B230400
+    IRIS_BAUD(230400)
+#endif
+#ifdef B460800
+    IRIS_BAUD(460800)
+#endif
+#ifdef B500000
+    IRIS_BAUD(500000)
+#endif
+#ifdef B921600
+    IRIS_BAUD(921600)
+#endif
+#ifdef B1000000
+    IRIS_BAUD(1000000)
+#endif
+#ifdef B2000000
+    IRIS_BAUD(2000000)
+#endif
+  }
+#undef IRIS_BAUD
+  if (speed == 0 || cfsetispeed(&tio, speed) != 0 ||
+      cfsetospeed(&tio, speed) != 0 || tcsetattr(fileno(f), TCSANOW, &tio) != 0)
+    return 0;
+  /* It answers "done" when it could change anything at all. */
+  struct termios now;
+  return tcgetattr(fileno(f), &now) == 0 && cfgetospeed(&now) == speed;
+#endif
+}
+
+/* The handle of a serial port, set up; 0 when it cannot be opened, -1 when it
+ * is no serial port or refuses the speed. */
+int64_t iris_serial_open(const char *port, int64_t baud) {
+  char name[300];
+  snprintf(name, sizeof name, "%s", port ? port : "");
+#ifdef _WIN32
+  /* From COM10 on, only the long form names a port. */
+  if (_strnicmp(name, "COM", 3) == 0 && strlen(name) < 8)
+    snprintf(name, sizeof name, "\\\\.\\%s", port);
+#endif
+  int64_t handle = iris_file_open(name, "r+");
+  int device = 0;
+  FILE *f = handle ? file_use(handle, 'r', &device) : NULL;
+  if (!f)
+    return 0;
+  int ready = device && serial_setup(f, baud);
+  file_done(handle);
+  if (ready)
+    return handle;
+  iris_file_close(handle);
+  return -1;
+}
+
+/* Waits until a read of a port or a pipe gives a byte at once, or `wait_ms`
+ * are over. */
+static int device_has_bytes(FILE *f, int64_t wait_ms) {
+#ifdef _WIN32
+  HANDLE handle = (HANDLE)_get_osfhandle(_fileno(f));
+  ULONGLONG until = GetTickCount64() + (ULONGLONG)wait_ms;
+  for (;;) {
+    COMSTAT port;
+    DWORD errors = 0, waiting = 0;
+    if (ClearCommError(handle, &errors, &port))
+      waiting = port.cbInQue;
+    else if (!PeekNamedPipe(handle, NULL, 0, NULL, &waiting, NULL))
+      return 1; /* the read will tell */
+    if (waiting > 0 || GetTickCount64() >= until)
+      return waiting > 0;
+    Sleep(1);
+  }
+#elif defined(__wasm__)
+  (void)f;
+  (void)wait_ms;
+  return 1;
+#else
+  struct pollfd ready = {fileno(f), POLLIN, 0};
+  return poll(&ready, 1, wait_ms > INT_MAX ? INT_MAX : (int)wait_ms) > 0;
+#endif
+}
+
+/* At most `most` bytes that a port or a pipe has, after waiting at most
+ * `wait_ms` for the first; the next bytes of a plain file. */
+IrisList *iris_serial_receive(int64_t handle, int64_t most, int64_t wait_ms) {
+  IrisList *bytes = iris_list_new();
+  int device = 0;
+  FILE *f = open_file(handle);
+  if (f)
+    iris_sandbox_require_file_handle_read(f);
+  f = most > 0 ? file_use(handle, 'r', &device) : NULL;
+  if (!f)
+    return bytes;
+  unsigned char buf[4096];
+  size_t cap = most < (int64_t)sizeof buf ? (size_t)most : sizeof buf;
+  size_t got = 0;
+  if (!device) {
+    got = fread(buf, 1, cap, f);
+    clearerr(f);
+  } else if (device_has_bytes(f, wait_ms > 0 ? wait_ms : 0)) {
+#ifdef _WIN32
+    int n = _read(_fileno(f), buf, (unsigned)cap);
+#else
+    ssize_t n = read(fileno(f), buf, cap);
+#endif
+    got = n > 0 ? (size_t)n : 0;
+  }
+  file_done(handle);
+  for (size_t i = 0; i < got; i++)
+    iris_list_push_i64(bytes, (int64_t)buf[i]);
+  return bytes;
+}
+
+/* Writes bytes of any value: 1 when done. */
+int64_t iris_serial_transmit(int64_t handle, IrisList *bytes) {
+  int64_t len = iris_list_len(bytes);
+  int device = 0;
+  FILE *f = open_file(handle);
+  if (f)
+    iris_sandbox_require_file_handle_write(f, len);
+  f = file_use(handle, 'w', &device);
+  if (!f)
+    return 0;
+  unsigned char *raw = (unsigned char *)xmalloc((size_t)len + 1);
+  for (int64_t i = 0; i < len; i++)
+    raw[i] = (unsigned char)iris_unbox_i64(iris_list_get(bytes, i));
+  int done = fwrite(raw, 1, (size_t)len, f) == (size_t)len &&
+             (!device || fflush(f) == 0);
+  file_done(handle);
+  xfree(raw);
+  return done;
 }
 
 // ---------------------------------------------------------------------------
@@ -3812,6 +5767,7 @@ typedef struct sqlite3_stmt sqlite3_stmt;
 #define SQLITE_OK 0
 #define SQLITE_ROW 100
 #define SQLITE_DONE 101
+#define SQLITE_FLOAT 2
 
 // Function pointer types
 typedef int (*fn_sqlite3_open)(const char *, sqlite3 **);
@@ -3824,6 +5780,9 @@ typedef int (*fn_sqlite3_step)(sqlite3_stmt *);
 typedef int (*fn_sqlite3_finalize)(sqlite3_stmt *);
 typedef int (*fn_sqlite3_column_count)(sqlite3_stmt *);
 typedef const unsigned char *(*fn_sqlite3_column_text)(sqlite3_stmt *, int);
+typedef int (*fn_sqlite3_column_type)(sqlite3_stmt *, int);
+typedef double (*fn_sqlite3_column_double)(sqlite3_stmt *, int);
+typedef int (*fn_sqlite3_bind_parameter_count)(sqlite3_stmt *);
 typedef void (*fn_sqlite3_free)(void *);
 typedef int (*fn_sqlite3_bind_text)(sqlite3_stmt *, int, const char *, int,
                                     void (*)(void *));
@@ -3843,6 +5802,9 @@ static fn_sqlite3_step p_sqlite3_step = NULL;
 static fn_sqlite3_finalize p_sqlite3_finalize = NULL;
 static fn_sqlite3_column_count p_sqlite3_column_count = NULL;
 static fn_sqlite3_column_text p_sqlite3_column_text = NULL;
+static fn_sqlite3_column_type p_sqlite3_column_type = NULL;
+static fn_sqlite3_column_double p_sqlite3_column_double = NULL;
+static fn_sqlite3_bind_parameter_count p_sqlite3_bind_parameter_count = NULL;
 static fn_sqlite3_free p_sqlite3_free = NULL;
 static fn_sqlite3_bind_text p_sqlite3_bind_text = NULL;
 static fn_sqlite3_bind_double p_sqlite3_bind_double = NULL;
@@ -3852,14 +5814,14 @@ static int iris_load_sqlite3(void) {
   if (p_sqlite3_open)
     return 1; // already loaded
 #ifdef _WIN32
-  char exe_path[MAX_PATH];
-  if (GetModuleFileNameA(NULL, exe_path, MAX_PATH)) {
+  char exe_path[4096];
+  if (GetModuleFileNameA(NULL, exe_path, 4096)) {
     char *last_slash = strrchr(exe_path, '\\');
     if (!last_slash)
       last_slash = strrchr(exe_path, '/');
     if (last_slash) {
       *last_slash = '\0';
-      char dll_path[MAX_PATH];
+      char dll_path[4096];
       snprintf(dll_path, sizeof(dll_path), "%s\\sqlite3.dll", exe_path);
       sqlite3_lib = LoadLibraryExA(
           dll_path, NULL, 0x00000008 /* LOAD_WITH_ALTERED_SEARCH_PATH */);
@@ -3874,6 +5836,10 @@ static int iris_load_sqlite3(void) {
     sqlite3_lib = LoadLibraryA("sqlite3.dll");
   if (!sqlite3_lib)
     sqlite3_lib = LoadLibraryA("libsqlite3-0.dll");
+  /* The one Windows 10 and later include. */
+  if (!sqlite3_lib)
+    sqlite3_lib = LoadLibraryExA("winsqlite3.dll", NULL,
+                                 0x00000800 /* LOAD_LIBRARY_SEARCH_SYSTEM32 */);
   if (!sqlite3_lib)
     sqlite3_lib =
         LoadLibraryExA("C:\\msys64\\ucrt64\\bin\\libsqlite3-0.dll", NULL,
@@ -3903,12 +5869,52 @@ static int iris_load_sqlite3(void) {
   LOAD(sqlite3_finalize);
   LOAD(sqlite3_column_count);
   LOAD(sqlite3_column_text);
+  LOAD(sqlite3_column_type);
+  LOAD(sqlite3_column_double);
+  LOAD(sqlite3_bind_parameter_count);
   LOAD(sqlite3_bind_text);
   LOAD(sqlite3_bind_double);
   LOAD(sqlite3_bind_int64);
   LOAD(sqlite3_free);
 #undef LOAD
   return p_sqlite3_open ? 1 : 0;
+}
+
+/* The databases a program has open. A handle is a place in this table plus
+ * one, never an address, so a closed or an invented handle fails like any other
+ * database error. A place is not used again. A database that is closed while
+ * another thread uses it goes when that thread is done. */
+typedef struct {
+  sqlite3 *conn;
+  int users;
+  int closed;
+} OpenDb;
+static OpenDb *open_dbs = NULL;
+static int64_t open_dbs_len = 0, open_dbs_cap = 0;
+static pthread_mutex_t open_dbs_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static sqlite3 *db_acquire(int64_t handle) {
+  sqlite3 *conn = NULL;
+  pthread_mutex_lock(&open_dbs_mu);
+  if (handle > 0 && handle <= open_dbs_len && !open_dbs[handle - 1].closed) {
+    conn = open_dbs[handle - 1].conn;
+    open_dbs[handle - 1].users++;
+  }
+  pthread_mutex_unlock(&open_dbs_mu);
+  return conn;
+}
+
+static void db_release(int64_t handle) {
+  sqlite3 *last = NULL;
+  pthread_mutex_lock(&open_dbs_mu);
+  OpenDb *db = &open_dbs[handle - 1];
+  if (--db->users == 0 && db->closed) {
+    last = db->conn;
+    db->conn = NULL;
+  }
+  pthread_mutex_unlock(&open_dbs_mu);
+  if (last)
+    p_sqlite3_close(last);
 }
 
 int64_t iris_db_open(const char *path) {
@@ -3919,123 +5925,183 @@ int64_t iris_db_open(const char *path) {
   }
   if (!iris_load_sqlite3())
     return 0;
-  sqlite3 *db = NULL;
-  if (p_sqlite3_open(path, &db) != SQLITE_OK)
+  sqlite3 *conn = NULL;
+  if (p_sqlite3_open(path, &conn) != SQLITE_OK) {
+    if (conn)
+      p_sqlite3_close(conn);
     return 0;
-  return (int64_t)(intptr_t)db;
+  }
+  int64_t handle = 0;
+  pthread_mutex_lock(&open_dbs_mu);
+  if (open_dbs_len == open_dbs_cap) {
+    int64_t cap = open_dbs_cap ? open_dbs_cap * 2 : 8;
+    OpenDb *grown =
+        (OpenDb *)realloc(open_dbs, (size_t)cap * sizeof(OpenDb));
+    if (grown) {
+      open_dbs = grown;
+      open_dbs_cap = cap;
+    }
+  }
+  if (open_dbs_len < open_dbs_cap) {
+    open_dbs[open_dbs_len].conn = conn;
+    open_dbs[open_dbs_len].users = 0;
+    open_dbs[open_dbs_len].closed = 0;
+    handle = ++open_dbs_len;
+  }
+  pthread_mutex_unlock(&open_dbs_mu);
+  if (!handle)
+    p_sqlite3_close(conn);
+  return handle;
 }
 
 int64_t iris_db_exec(int64_t db, const char *sql) {
-  if (!db || !p_sqlite3_exec)
+  sqlite3 *conn = db_acquire(db);
+  if (!conn)
     return -1;
-  sqlite3 *conn = (sqlite3 *)(intptr_t)db;
   char *err = NULL;
   int rc = p_sqlite3_exec(conn, sql, NULL, NULL, &err);
   if (err)
     p_sqlite3_free(err);
+  db_release(db);
   return rc == SQLITE_OK ? 0 : -1;
+}
+
+/* The one statement of `sql`, or NULL. More than one is a failure: only the
+ * first would run. */
+static sqlite3_stmt *db_single(sqlite3 *conn, const char *sql) {
+  sqlite3_stmt *stmt = NULL;
+  const char *rest = NULL;
+  if (p_sqlite3_prepare_v2(conn, sql, -1, &stmt, &rest) != SQLITE_OK || !stmt)
+    return NULL;
+  while (rest && *rest) {
+    sqlite3_stmt *next = NULL;
+    const char *from = rest;
+    int rc = p_sqlite3_prepare_v2(conn, from, -1, &next, &rest);
+    if (rc != SQLITE_OK || next) {
+      if (next)
+        p_sqlite3_finalize(next);
+      p_sqlite3_finalize(stmt);
+      return NULL;
+    }
+    if (rest == from)
+      break;
+  }
+  return stmt;
+}
+
+/* Gives a statement the values for its `?`, one for each: whole numbers and
+ * `bool` as INTEGER, floats as REAL, anything else as its text. */
+static int db_bind(sqlite3_stmt *stmt, IrisList *params) {
+  int count = params ? (int)iris_list_len(params) : 0;
+  if (count != p_sqlite3_bind_parameter_count(stmt))
+    return 0;
+  for (int i = 0; i < count; i++) {
+    IrisVal *v = iris_list_get(params, i);
+    int rc;
+    if (v && !iris_is_immediate_tag(v) &&
+        (v->tag == IRIS_TAG_I64 || v->tag == IRIS_TAG_U64)) {
+      rc = p_sqlite3_bind_int64(stmt, i + 1, (long long)v->i64);
+    } else if (v && !iris_is_immediate_tag(v) && v->tag == IRIS_TAG_I32) {
+      rc = p_sqlite3_bind_int64(stmt, i + 1, (long long)v->i32);
+    } else if (v && !iris_is_immediate_tag(v) && v->tag == IRIS_TAG_BOOL) {
+      rc = p_sqlite3_bind_int64(stmt, i + 1, v->boolean ? 1 : 0);
+    } else if (v && !iris_is_immediate_tag(v) && v->tag == IRIS_TAG_F64) {
+      rc = p_sqlite3_bind_double(stmt, i + 1, v->f64);
+    } else if (v && !iris_is_immediate_tag(v) && v->tag == IRIS_TAG_F32) {
+      rc = p_sqlite3_bind_double(stmt, i + 1, (double)v->f32);
+    } else if (v && !iris_is_immediate_tag(v) && v->tag == IRIS_TAG_STR) {
+      const char *txt = iris_unbox_str(v);
+      rc = p_sqlite3_bind_text(stmt, i + 1, txt ? txt : "", -1,
+                               SQLITE_TRANSIENT);
+    } else {
+      char *shown = iris_value_to_str(v);
+      rc = p_sqlite3_bind_text(stmt, i + 1, shown ? shown : "", -1,
+                               SQLITE_TRANSIENT);
+      if (shown)
+        xfree(shown);
+    }
+    if (rc != SQLITE_OK)
+      return 0;
+  }
+  return 1;
+}
+
+/* The text of a column. SQLite writes a REAL with 15 digits, which is not
+ * always the same number, so a REAL gets IRIS's text; a whole one keeps its
+ * `.0`, as in SQLite. */
+static IrisVal *db_column(sqlite3_stmt *stmt, int i) {
+  if (p_sqlite3_column_type(stmt, i) == SQLITE_FLOAT) {
+    char shown[404];
+    iris_format_float(p_sqlite3_column_double(stmt, i), 0, shown, 400);
+    if (shown[strspn(shown, "-0123456789")] == '\0')
+      strcat(shown, ".0");
+    return iris_box_str(shown);
+  }
+  const unsigned char *txt = p_sqlite3_column_text(stmt, i);
+  return iris_box_str(txt ? (const char *)txt : "");
+}
+
+static IrisList *db_rows(int64_t db, const char *sql, IrisList *params) {
+  IrisList *rows = iris_list_new();
+  sqlite3 *conn = db_acquire(db);
+  if (!conn)
+    return rows;
+  sqlite3_stmt *stmt = db_single(conn, sql);
+  if (stmt && db_bind(stmt, params)) {
+    int ncols = p_sqlite3_column_count(stmt);
+    while (p_sqlite3_step(stmt) == SQLITE_ROW) {
+      IrisList *row = iris_list_new();
+      for (int i = 0; i < ncols; i++)
+        iris_list_push(row, db_column(stmt, i));
+      iris_list_push(rows, iris_box_list(row));
+    }
+  }
+  if (stmt)
+    p_sqlite3_finalize(stmt);
+  db_release(db);
+  return rows;
 }
 
 IrisList *iris_db_query(int64_t db, const char *sql) {
-  IrisList *rows = iris_list_new();
-  if (!db || !p_sqlite3_prepare_v2)
-    return rows;
-  sqlite3 *conn = (sqlite3 *)(intptr_t)db;
-  sqlite3_stmt *stmt = NULL;
-  if (p_sqlite3_prepare_v2(conn, sql, -1, &stmt, NULL) != SQLITE_OK)
-    return rows;
-  int ncols = p_sqlite3_column_count(stmt);
-  while (p_sqlite3_step(stmt) == SQLITE_ROW) {
-    IrisList *row = iris_list_new();
-    for (int i = 0; i < ncols; i++) {
-      const unsigned char *txt = p_sqlite3_column_text(stmt, i);
-      iris_list_push(row, iris_box_str(txt ? (const char *)txt : ""));
-    }
-    iris_list_push(rows, iris_box_list(row));
-  }
-  p_sqlite3_finalize(stmt);
-  return rows;
+  return db_rows(db, sql, NULL);
 }
 
 IrisList *iris_db_query_params(int64_t db, const char *sql, IrisList *params) {
-  IrisList *rows = iris_list_new();
-  if (!db || !p_sqlite3_prepare_v2)
-    return rows;
-  sqlite3 *conn = (sqlite3 *)(intptr_t)db;
-  sqlite3_stmt *stmt = NULL;
-  if (p_sqlite3_prepare_v2(conn, sql, -1, &stmt, NULL) != SQLITE_OK)
-    return rows;
-  int nParams = params ? (int)iris_list_len(params) : 0;
-  for (int i = 0; i < nParams; i++) {
-    IrisVal *v = iris_list_get(params, i);
-    if (!v)
-      continue;
-    if (v->tag == IRIS_TAG_STR && p_sqlite3_bind_text) {
-      const char *txt = iris_unbox_str(v);
-      p_sqlite3_bind_text(stmt, i + 1, txt ? txt : "", -1, SQLITE_TRANSIENT);
-    } else if (v->tag == IRIS_TAG_F64 && p_sqlite3_bind_double) {
-      p_sqlite3_bind_double(stmt, i + 1, v->f64);
-    } else if (v->tag == IRIS_TAG_I64 && p_sqlite3_bind_int64) {
-      p_sqlite3_bind_int64(stmt, i + 1, (long long)v->i64);
-    } else if (p_sqlite3_bind_text) {
-      char *s = iris_value_to_str(v);
-      p_sqlite3_bind_text(stmt, i + 1, s ? s : "", -1, SQLITE_TRANSIENT);
-      if (s)
-        xfree(s);
-    }
-  }
-  int ncols = p_sqlite3_column_count(stmt);
-  while (p_sqlite3_step(stmt) == SQLITE_ROW) {
-    IrisList *row = iris_list_new();
-    for (int i = 0; i < ncols; i++) {
-      const unsigned char *txt = p_sqlite3_column_text(stmt, i);
-      iris_list_push(row, iris_box_str(txt ? (const char *)txt : ""));
-    }
-    iris_list_push(rows, iris_box_list(row));
-  }
-  p_sqlite3_finalize(stmt);
-  return rows;
+  return db_rows(db, sql, params);
 }
 
 int64_t iris_db_exec_params(int64_t db, const char *sql, IrisList *params) {
-  if (!db || !p_sqlite3_prepare_v2)
+  sqlite3 *conn = db_acquire(db);
+  if (!conn)
     return -1;
-  sqlite3 *conn = (sqlite3 *)(intptr_t)db;
-  sqlite3_stmt *stmt = NULL;
-  if (p_sqlite3_prepare_v2(conn, sql, -1, &stmt, NULL) != SQLITE_OK)
-    return -1;
-  int nParams = params ? (int)iris_list_len(params) : 0;
-  for (int i = 0; i < nParams; i++) {
-    IrisVal *v = iris_list_get(params, i);
-    if (!v)
-      continue;
-    if (v->tag == IRIS_TAG_STR && p_sqlite3_bind_text) {
-      const char *txt = iris_unbox_str(v);
-      p_sqlite3_bind_text(stmt, i + 1, txt ? txt : "", -1, SQLITE_TRANSIENT);
-    } else if (v->tag == IRIS_TAG_F64 && p_sqlite3_bind_double) {
-      p_sqlite3_bind_double(stmt, i + 1, v->f64);
-    } else if (v->tag == IRIS_TAG_I64 && p_sqlite3_bind_int64) {
-      p_sqlite3_bind_int64(stmt, i + 1, (long long)v->i64);
-    } else if (p_sqlite3_bind_text) {
-      char *s = iris_value_to_str(v);
-      p_sqlite3_bind_text(stmt, i + 1, s ? s : "", -1, SQLITE_TRANSIENT);
-      if (s)
-        xfree(s);
-    }
+  int done = 0;
+  sqlite3_stmt *stmt = db_single(conn, sql);
+  if (stmt && db_bind(stmt, params)) {
+    int rc = p_sqlite3_step(stmt);
+    done = rc == SQLITE_DONE || rc == SQLITE_ROW;
   }
-  int rc = SQLITE_OK;
-  int step_rc = p_sqlite3_step(stmt);
-  if (step_rc != SQLITE_DONE && step_rc != SQLITE_ROW)
-    rc = -1;
-  p_sqlite3_finalize(stmt);
-  return rc == SQLITE_OK ? 0 : -1;
+  if (stmt)
+    p_sqlite3_finalize(stmt);
+  db_release(db);
+  return done ? 0 : -1;
 }
 
 int64_t iris_db_close(int64_t db) {
-  if (!db || !p_sqlite3_close)
-    return -1;
-  sqlite3 *conn = (sqlite3 *)(intptr_t)db;
-  return p_sqlite3_close(conn) == SQLITE_OK ? 0 : -1;
+  sqlite3 *last = NULL;
+  int open = 0;
+  pthread_mutex_lock(&open_dbs_mu);
+  if (db > 0 && db <= open_dbs_len && !open_dbs[db - 1].closed) {
+    open = 1;
+    open_dbs[db - 1].closed = 1;
+    if (open_dbs[db - 1].users == 0) {
+      last = open_dbs[db - 1].conn;
+      open_dbs[db - 1].conn = NULL;
+    }
+  }
+  pthread_mutex_unlock(&open_dbs_mu);
+  if (last)
+    p_sqlite3_close(last);
+  return open ? 0 : -1;
 }
 
 // ---------------------------------------------------------------------------
@@ -4045,9 +6111,42 @@ int64_t iris_db_close(int64_t db) {
 static int saved_argc = 0;
 static char **saved_argv = NULL;
 
+/* The program `iris run` and `--emit eval` build is a temporary executable:
+ * they name the source file it came from here, so `args()[0]` is that file, as
+ * in the interpreter. Read once and removed, so a program this one starts
+ * keeps its own name. */
+static const char *program_path_override(void) {
+  static char path[4096];
+  const char *given = getenv("IRIS_PROGRAM_PATH");
+  if (!given || !*given || strlen(given) >= sizeof(path))
+    return NULL;
+  strcpy(path, given);
+#ifdef _WIN32
+  _wputenv_s(L"IRIS_PROGRAM_PATH", L"");
+  SetEnvironmentVariableW(L"IRIS_PROGRAM_PATH", NULL);
+#else
+  unsetenv("IRIS_PROGRAM_PATH");
+#endif
+  return path;
+}
+
 void iris_set_argv(int argc, char **argv) {
+  const char *path = program_path_override();
+#ifdef _WIN32
+  win_console_start();
+  win_arguments(&argc, &argv);
+#endif
   saved_argc = argc;
   saved_argv = argv;
+  if (path && argc > 0) {
+    char **own = malloc(sizeof(char *) * ((size_t)argc + 1));
+    if (own) {
+      memcpy(own, argv, sizeof(char *) * (size_t)argc);
+      own[0] = (char *)path;
+      own[argc] = NULL;
+      saved_argv = own;
+    }
+  }
 }
 
 IrisList *iris_process_args(void) {
@@ -4085,15 +6184,29 @@ IrisOption *iris_env_var(const char *key) {
 
 #define CHAN_INIT_CAP 64u
 
-/* Fixed native async executor. `spawn` and lowered `async def` jobs share this
- * queue instead of creating one OS thread per task. A worker that awaits an
- * empty channel helps execute another queued job, which prevents nested awaits
- * from exhausting the pool. */
+/* Native async executor. `spawn` and lowered `async def` jobs share this
+ * queue instead of creating one OS thread per task. A thread about to wait on
+ * an empty channel while every worker is busy starts another worker, so nested
+ * waits cannot exhaust the pool. It does not run the queued job itself: that
+ * job may be waiting for this very thread to continue (a worker answering
+ * requests sent by the thread that spawned it), and both would wait forever.
+ * Only at IRIS_ASYNC_MAX_WORKERS does a waiting thread run a job inline. */
 typedef struct IrisAsyncJob {
   void *(*fn)(void *);
   void *arg;
+  IrisHandlerFrame *handlers; /* in force where it was spawned */
   struct IrisAsyncJob *next;
 } IrisAsyncJob;
+
+static void iris_async_run(IrisAsyncJob *job) {
+  IrisHandlerFrame *before = iris_handlers;
+  iris_handlers = job->handlers;
+  job->fn(job->arg);
+  iris_handlers_drop(iris_handlers);
+  iris_handlers = before;
+  iris_atom_add_i64(&gc_parallel_work, -1);
+  free(job);
+}
 
 static pthread_mutex_t iris_async_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t iris_async_ready = PTHREAD_COND_INITIALIZER;
@@ -4101,7 +6214,10 @@ static IrisAsyncJob *iris_async_head = NULL;
 static IrisAsyncJob *iris_async_tail = NULL;
 static int64_t iris_async_depth = 0;
 static int64_t iris_async_workers = 0;
+/* Workers waiting for a job. */
+static int64_t iris_async_idle = 0;
 static int iris_async_started = 0;
+#define IRIS_ASYNC_MAX_WORKERS 256
 static int64_t iris_hw_threads(void);
 
 static int iris_async_try_run_one(void) {
@@ -4119,9 +6235,8 @@ static int iris_async_try_run_one(void) {
     return 0;
   IrisUiPool *saved_pool = iris_active_ui_pool;
   iris_active_ui_pool = NULL;
-  job->fn(job->arg);
+  iris_async_run(job);
   iris_active_ui_pool = saved_pool;
-  free(job);
   return 1;
 }
 
@@ -4129,7 +6244,7 @@ static int iris_async_try_run_one(void) {
 /* winpthreads tears down its thread-local state at process exit. Wake and
  * join the idle workers before that happens. Never wait indefinitely for
  * user code in a detached task (it may be blocked on the exiting thread). */
-static pthread_t iris_async_threads[32];
+static pthread_t iris_async_threads[IRIS_ASYNC_MAX_WORKERS];
 static int iris_async_created;
 static int iris_async_stopping;
 
@@ -4160,8 +6275,10 @@ static void *iris_async_worker(void *unused) {
   (void)unused;
   for (;;) {
     pthread_mutex_lock(&iris_async_mu);
+    iris_async_idle++;
     while (!iris_async_head && !iris_async_stopping)
       pthread_cond_wait(&iris_async_ready, &iris_async_mu);
+    iris_async_idle--;
     if (iris_async_stopping) {
       pthread_mutex_unlock(&iris_async_mu);
       return NULL;
@@ -4172,13 +6289,13 @@ static void *iris_async_worker(void *unused) {
       iris_async_tail = NULL;
     iris_async_depth--;
     pthread_mutex_unlock(&iris_async_mu);
-    job->fn(job->arg);
-    free(job);
+    iris_async_run(job);
   }
   return NULL;
 }
 
 static void iris_async_start(void) {
+  iris_runtime_enable_mt();
   pthread_mutex_lock(&iris_async_mu);
   if (iris_async_started) {
     pthread_mutex_unlock(&iris_async_mu);
@@ -4208,11 +6325,57 @@ static void iris_async_start(void) {
 #endif
 }
 
+/* Called by a thread about to wait on a channel. If queued jobs outnumber
+ * the idle workers, start one more worker for them; returns 1 only when the
+ * pool is at its limit and this thread ran a queued job instead. */
+static int iris_async_keep_jobs_moving(void) {
+  int start = 0;
+  int at_limit = 0;
+  pthread_mutex_lock(&iris_async_mu);
+  if (iris_async_started && !iris_async_stopping && iris_async_depth > iris_async_idle) {
+    if (iris_async_workers < IRIS_ASYNC_MAX_WORKERS) {
+      iris_async_workers++;
+      start = 1;
+    } else {
+      at_limit = 1;
+    }
+  }
+#if defined(__MINGW32__)
+  if (start) {
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, iris_async_worker, NULL) == 0) {
+      iris_async_threads[iris_async_created++] = worker;
+    } else {
+      iris_async_workers--;
+      at_limit = 1;
+    }
+  }
+  pthread_mutex_unlock(&iris_async_mu);
+#else
+  pthread_mutex_unlock(&iris_async_mu);
+  if (start) {
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, iris_async_worker, NULL) == 0) {
+      pthread_detach(worker);
+      return 0;
+    }
+    pthread_mutex_lock(&iris_async_mu);
+    iris_async_workers--;
+    pthread_mutex_unlock(&iris_async_mu);
+    at_limit = 1;
+  }
+#endif
+  return at_limit ? iris_async_try_run_one() : 0;
+}
+
 static void chan_grow(IrisChannel *c) {
   size_t new_cap = c->cap * 2;
+  if (c->max_cap > 0 && (uint64_t)c->max_cap < new_cap)
+    new_cap = (size_t)c->max_cap;
+  size_t bytes = allocation_bytes(new_cap, sizeof(IrisVal *));
   IrisUiPool *saved_pool = iris_active_ui_pool;
   iris_active_ui_pool = NULL;
-  IrisVal **new_buf = xmalloc(sizeof(IrisVal *) * new_cap);
+  IrisVal **new_buf = xmalloc(bytes);
   iris_active_ui_pool = saved_pool;
   for (size_t i = 0; i < c->count; i++) {
     new_buf[i] = c->buf[(c->head + i) % c->cap];
@@ -4244,6 +6407,10 @@ int iris_wasm_pthread_create(void *t, const void *a, void *(*fn)(void *),
  * or until any thread sends on a channel. Every send bumps the epoch; an
  * executor reads it before checking its leaves and sleeps only while it is
  * unchanged, so no send is missed. */
+static int64_t iris_async_wakeup_fd(void);
+static void iris_async_wakeup_signal(void);
+static void iris_async_wakeup_drain(void);
+
 static int64_t iris_exec_wake_epoch = 0;
 static int64_t iris_exec_idle_waiters = 0;
 static pthread_mutex_t iris_exec_wake_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -4257,6 +6424,7 @@ static void iris_exec_notify(void) {
   if (iris_exec_idle_waiters > 0)
     pthread_cond_broadcast(&iris_exec_wake_cv);
   pthread_mutex_unlock(&iris_exec_wake_mu);
+  iris_async_wakeup_signal();
 }
 
 static int64_t iris_exec_epoch(void) {
@@ -4322,7 +6490,8 @@ IrisChannel *iris_chan_new(int64_t capacity) {
   IrisUiPool *saved_pool = iris_active_ui_pool;
   iris_active_ui_pool = NULL;
   IrisChannel *c = xmalloc(sizeof(IrisChannel));
-  c->cap = capacity > 0 ? capacity : CHAN_INIT_CAP;
+  // Capacity limits queued messages. Allocate backing storage on demand.
+  c->cap = capacity > 0 && capacity < CHAN_INIT_CAP ? (size_t)capacity : CHAN_INIT_CAP;
   c->buf = xmalloc(sizeof(IrisVal *) * c->cap);
   iris_active_ui_pool = saved_pool;
   c->head = c->tail = c->count = 0;
@@ -4338,10 +6507,9 @@ void iris_chan_send(IrisChannel *c, IrisVal *val) {
     while (c->count >= c->max_cap) {
       pthread_cond_wait(&c->not_full, &c->mu);
     }
-  } else {
-    if (c->count == c->cap)
-      chan_grow(c);
   }
+  if (c->count == c->cap)
+    chan_grow(c);
   if (val) {
     IrisUiPool *saved_pool = iris_active_ui_pool;
     iris_active_ui_pool = NULL;
@@ -4360,12 +6528,13 @@ IrisVal *iris_chan_recv(IrisChannel *c) {
   while (c->count == 0) {
     pthread_mutex_unlock(&c->mu);
     /* Keep this thread's tasks running while waiting, so a task created
-     * here can send the value; then help with queued spawn jobs. */
+     * here can send the value; then make sure queued spawn jobs have a
+     * worker to run on. */
     int64_t epoch = iris_exec_epoch();
     int64_t wait_ms = -1;
     IrisUiPool *saved_pool = iris_active_ui_pool;
     iris_active_ui_pool = NULL;
-    int stepped = iris_exec_step(&wait_ms) || iris_async_try_run_one();
+    int stepped = iris_exec_step(&wait_ms) || iris_async_keep_jobs_moving();
     iris_active_ui_pool = saved_pool;
     if (stepped) {
       pthread_mutex_lock(&c->mu);
@@ -4457,7 +6626,10 @@ void iris_spawn_fn(void *fn, void *arg) {
   }
   job->fn = (void *(*)(void *))fn;
   job->arg = arg;
+  job->handlers = iris_handlers;
+  iris_handlers_keep(job->handlers);
   job->next = NULL;
+  gc_begin_parallel_work();
   pthread_mutex_lock(&iris_async_mu);
   if (iris_async_tail)
     iris_async_tail->next = job;
@@ -4503,6 +6675,7 @@ typedef struct {
   int64_t stride;
   void *arg;
   void *errors; /* ParErrors*, or NULL */
+  IrisHandlerFrame *handlers;
 } ParRangeArg;
 
 /* When the thread starting a `par for` has an error trap, each worker traps
@@ -4530,6 +6703,7 @@ static void par_errors_raise(ParErrors *e) {
   if (e->caller && e->failed && iris_current_trap == e->caller) {
     IrisErrorTrap *trap = iris_current_trap;
     iris_current_trap = trap->prev;
+    iris_handlers_set((IrisHandlerFrame *)trap->handlers);
     snprintf(trap->message, sizeof trap->message, "%s", e->message);
     longjmp(trap->jump, 1);
   }
@@ -4540,6 +6714,7 @@ static void par_errors_raise(ParErrors *e) {
 
 static void *par_for_range_worker(void *p) {
   ParRangeArg *a = (ParRangeArg *)p;
+  iris_handlers = a->handlers; /* the starting thread, which waits, holds it */
 #if IRIS_ERROR_TRAPS
   ParErrors *errors = (ParErrors *)a->errors;
   IrisErrorTrap trap;
@@ -4607,7 +6782,8 @@ void iris_par_for(void (*fn)(int64_t, void *), int64_t start, int64_t end,
       fn(i, arg);
     return;
   }
-
+  iris_runtime_enable_mt();
+  gc_begin_parallel_work();
   ParErrors errors;
   errors.caller = iris_current_trap;
   errors.failed = 0;
@@ -4625,6 +6801,7 @@ void iris_par_for(void (*fn)(int64_t, void *), int64_t start, int64_t end,
     args[w].stride = workers;
     args[w].arg = arg;
     args[w].errors = &errors;
+    args[w].handlers = iris_handlers;
     if (pthread_create(&threads[w], NULL, par_for_range_worker, &args[w]) ==
         0) {
       created[w] = 1;
@@ -4638,6 +6815,7 @@ void iris_par_for(void (*fn)(int64_t, void *), int64_t start, int64_t end,
     if (created[w])
       pthread_join(threads[w], NULL);
   }
+  iris_atom_add_i64(&gc_parallel_work, -1);
   xfree(created);
   xfree(threads);
   xfree(args);
@@ -4652,10 +6830,12 @@ typedef struct {
   int64_t lo, hi;
   void *arg;
   ParErrors *errors;
+  IrisHandlerFrame *handlers;
 } ParChunkArg;
 
 static void *par_for_chunk_worker(void *p) {
   ParChunkArg *a = (ParChunkArg *)p;
+  iris_handlers = a->handlers;
 #if IRIS_ERROR_TRAPS
   IrisErrorTrap trap;
   if (a->errors && a->errors->caller) {
@@ -4687,7 +6867,8 @@ void iris_par_for_chunked(void (*fn)(int64_t, int64_t, void *), int64_t start,
     fn(start, end, arg);
     return;
   }
-
+  iris_runtime_enable_mt();
+  gc_begin_parallel_work();
   ParErrors errors;
   errors.caller = iris_current_trap;
   errors.failed = 0;
@@ -4704,6 +6885,7 @@ void iris_par_for_chunked(void (*fn)(int64_t, int64_t, void *), int64_t start,
     args[w].hi = lo + len;
     args[w].arg = arg;
     args[w].errors = &errors;
+    args[w].handlers = iris_handlers;
     lo += len;
     if (pthread_create(&threads[w], NULL, par_for_chunk_worker, &args[w]) ==
         0) {
@@ -4717,6 +6899,7 @@ void iris_par_for_chunked(void (*fn)(int64_t, int64_t, void *), int64_t start,
     if (created[w])
       pthread_join(threads[w], NULL);
   }
+  iris_atom_add_i64(&gc_parallel_work, -1);
   xfree(created);
   xfree(threads);
   xfree(args);
@@ -4728,10 +6911,12 @@ typedef struct {
   IrisVal *closure;
   IrisVal *arg;
   IrisVal *result;
+  IrisHandlerFrame *handlers;
 } ParMapArg;
 
 static void *par_map_worker(void *arg) {
   ParMapArg *a = (ParMapArg *)arg;
+  iris_handlers = a->handlers;
   a->result = a->invoke(a->closure, a->arg);
   return NULL;
 }
@@ -4742,6 +6927,8 @@ IrisList *iris_par_map(IrisList *list, IrisVal *closure,
   IrisList *results = iris_list_new();
   if (n <= 0)
     return results;
+  iris_runtime_enable_mt();
+  gc_begin_parallel_work();
   pthread_t *threads = xmalloc(sizeof(pthread_t) * (size_t)n);
   ParMapArg *args = xmalloc(sizeof(ParMapArg) * (size_t)n);
   unsigned char *created = xmalloc((size_t)n);
@@ -4750,6 +6937,7 @@ IrisList *iris_par_map(IrisList *list, IrisVal *closure,
     args[i].closure = closure;
     args[i].arg = iris_list_get(list, i);
     args[i].result = NULL;
+    args[i].handlers = iris_handlers;
     if (pthread_create(&threads[i], NULL, par_map_worker, &args[i]) == 0) {
       created[i] = 1;
     } else {
@@ -4762,6 +6950,7 @@ IrisList *iris_par_map(IrisList *list, IrisVal *closure,
       pthread_join(threads[i], NULL);
     iris_list_push(results, args[i].result);
   }
+  iris_atom_add_i64(&gc_parallel_work, -1);
   xfree(created);
   xfree(threads);
   xfree(args);
@@ -4884,78 +7073,60 @@ int64_t iris_current_task_cancelled_i64(void) {
 #define strdup _strdup
 #endif
 
-#define MAX_HANDLER_ARMS 64
-#define MAX_HANDLER_FRAMES 64
+/* The frame `iris_push_handler_frame` will install: arms are added to it
+ * first. */
+static IRIS_THREAD_LOCAL IrisHandlerFrame *iris_next_handlers = NULL;
 
-typedef struct {
-  char *effect_name;
-  char *fn_name;
-  void *handler_fn;
-  int64_t num_args;
-  int32_t has_resume;
-} HandlerArm;
-
-typedef struct {
-  HandlerArm arms[MAX_HANDLER_ARMS];
-  int narms;
-} HandlerFrame;
-
-#ifdef _MSC_VER
-static __declspec(thread) HandlerFrame handler_frames[MAX_HANDLER_FRAMES];
-static __declspec(thread) int handler_frame_count = 0;
-static __declspec(thread) int handler_cur_narms = 0;
-#else
-static __thread HandlerFrame handler_frames[MAX_HANDLER_FRAMES];
-static __thread int handler_frame_count = 0;
-static __thread int handler_cur_narms = 0;
-#endif
-
-void iris_push_handler_arm(const char *effect_name, const char *fn_name,
-                           int64_t num_args, int32_t has_resume) {
-  if (handler_cur_narms >= MAX_HANDLER_ARMS)
-    return;
-  HandlerFrame *frame = &handler_frames[handler_frame_count];
-  frame->arms[handler_cur_narms].effect_name = strdup(effect_name);
-  frame->arms[handler_cur_narms].fn_name = strdup(fn_name);
-  frame->arms[handler_cur_narms].handler_fn = NULL;
-  frame->arms[handler_cur_narms].num_args = num_args;
-  frame->arms[handler_cur_narms].has_resume = has_resume;
-  handler_cur_narms++;
-}
-
-void iris_push_handler_fn(void *fn) {
-  if (handler_cur_narms == 0)
-    return;
-  HandlerFrame *frame = &handler_frames[handler_frame_count];
-  frame->arms[handler_cur_narms - 1].handler_fn = fn;
+void iris_push_handler_arm(const char *effect_name, void *fn,
+                           int32_t has_resume, IrisVal *closure) {
+  IrisHandlerFrame *frame = iris_next_handlers;
+  int64_t count = frame ? frame->count : 0;
+  if (!frame || count == frame->capacity) {
+    int64_t capacity = count ? count * 2 : 4;
+    frame = (IrisHandlerFrame *)realloc(
+        frame, sizeof(IrisHandlerFrame) +
+                   (size_t)capacity * sizeof(IrisHandlerArm));
+    if (!frame) {
+      iris_panic("out of memory installing an effect handler");
+      return;
+    }
+    frame->capacity = capacity;
+    iris_next_handlers = frame;
+  }
+  IrisHandlerArm *arm = &frame->arms[count];
+  arm->effect_name = effect_name;
+  arm->fn = fn;
+  arm->has_resume = has_resume;
+  arm->closure = closure;
+  if (closure)
+    iris_retain(closure);
+  frame->count = count + 1;
 }
 
 void iris_push_handler_frame(void) {
-  if (handler_frame_count >= MAX_HANDLER_FRAMES)
+  IrisHandlerFrame *frame = iris_next_handlers;
+  if (!frame)
     return;
-  handler_frames[handler_frame_count].narms = handler_cur_narms;
-  handler_cur_narms = 0;
-  handler_frame_count++;
+  iris_next_handlers = NULL;
+  frame->refs = 1;
+  frame->outer = iris_handlers; /* takes over this thread's reference */
+  iris_handlers = frame;
 }
 
 void iris_pop_handler(void) {
-  if (handler_frame_count <= 0)
-    return;
-  handler_frame_count--;
-  HandlerFrame *frame = &handler_frames[handler_frame_count];
-  for (int i = 0; i < frame->narms; i++) {
-    free(frame->arms[i].effect_name);
-    free(frame->arms[i].fn_name);
-  }
-  handler_cur_narms = 0;
+  if (iris_handlers)
+    iris_handlers_set(iris_handlers->outer);
 }
 
-static HandlerArm *find_handler_arm(const char *name) {
-  for (int f = handler_frame_count - 1; f >= 0; f--) {
-    HandlerFrame *frame = &handler_frames[f];
-    for (int a = 0; a < frame->narms; a++) {
-      if (strcmp(frame->arms[a].effect_name, name) == 0) {
-        return &frame->arms[a];
+/* The innermost arm for `name`, and in `*from` the frame it is in. */
+static IrisHandlerArm *find_handler_arm(const char *name,
+                                        IrisHandlerFrame **from) {
+  for (IrisHandlerFrame *f = iris_handlers; f; f = f->outer) {
+    for (int64_t a = 0; a < f->count; a++) {
+      if (strcmp(f->arms[a].effect_name, name) == 0) {
+        if (from)
+          *from = f;
+        return &f->arms[a];
       }
     }
   }
@@ -4963,11 +7134,11 @@ static HandlerArm *find_handler_arm(const char *name) {
 }
 
 int32_t iris_can_handle(const char *name) {
-  return find_handler_arm(name) != NULL ? 1 : 0;
+  return find_handler_arm(name, NULL) != NULL ? 1 : 0;
 }
 
 int32_t iris_handler_has_resume(const char *name) {
-  HandlerArm *arm = find_handler_arm(name);
+  IrisHandlerArm *arm = find_handler_arm(name, NULL);
   return arm ? arm->has_resume : 0;
 }
 
@@ -4978,102 +7149,68 @@ void iris_resume_cont(Continuation *cont, int64_t value) {
   cont->value = value;
 }
 
-int32_t iris_handler_depth(void) { return handler_frame_count; }
+int32_t iris_handler_depth(void) {
+  int32_t depth = 0;
+  for (IrisHandlerFrame *f = iris_handlers; f; f = f->outer)
+    depth++;
+  return depth;
+}
 
 void *iris_find_handler_fn(const char *name) {
-  HandlerArm *arm = find_handler_arm(name);
-  return arm ? arm->handler_fn : NULL;
+  IrisHandlerArm *arm = find_handler_arm(name, NULL);
+  return arm ? arm->fn : NULL;
 }
 
 void iris_unhandled_effect_abort(const char *effect_name) {
-  fprintf(stderr,
-          "error: no handler for effect '%s' and no real implementation\n",
-          effect_name ? effect_name : "(unknown)");
-  fflush(stderr);
-  iris_fatal();
+  char message[256];
+  snprintf(message, sizeof message,
+           "no handler for effect '%s' and no real implementation",
+           effect_name ? effect_name : "(unknown)");
+  iris_panic(message);
 }
 
-int64_t iris_effect_dispatch_or_call(const char *effect_name, void *real_fn,
-                                     void *cont, int nargs,
-                                     const int64_t *args) {
-  /* Fast path: no handlers active → call real extern directly. */
-  if (handler_frame_count == 0)
-    goto call_real;
+/* The function `name` of the C library, for an `extern def` that a handler
+ * also intercepts: the program's own stub for it keeps the linker from
+ * looking there. Stops the program when there is none. */
+void *iris_extern_or_abort(const char *name) {
+  void *found = NULL;
+#if defined(_WIN32)
+  static const char *const libraries[] = {"ucrtbase.dll", "msvcrt.dll"};
+  for (int i = 0; i < 2 && !found; i++) {
+    HMODULE library = GetModuleHandleA(libraries[i]);
+    if (library)
+      found = (void *)(uintptr_t)GetProcAddress(library, name);
+  }
+#elif !defined(__wasm__) && defined(RTLD_NEXT)
+  found = dlsym(RTLD_NEXT, name);
+#endif
+  if (!found)
+    iris_unhandled_effect_abort(name);
+  return found;
+}
 
-  {
-    void *hfn = iris_find_handler_fn(effect_name);
-    if (hfn) {
-      /* Handler signature: i64 handler(void* cont, i64, i64, ...) */
-      typedef int64_t (*hfn_t)(void *, int64_t, int64_t, int64_t, int64_t,
-                               int64_t, int64_t, int64_t);
-      hfn_t fn = (hfn_t)hfn;
-      int64_t r = 0;
-      switch (nargs) {
-      case 0:
-        r = fn(cont, 0, 0, 0, 0, 0, 0, 0);
-        break;
-      case 1:
-        r = fn(cont, args[0], 0, 0, 0, 0, 0, 0);
-        break;
-      case 2:
-        r = fn(cont, args[0], args[1], 0, 0, 0, 0, 0);
-        break;
-      case 3:
-        r = fn(cont, args[0], args[1], args[2], 0, 0, 0, 0);
-        break;
-      case 4:
-        r = fn(cont, args[0], args[1], args[2], args[3], 0, 0, 0);
-        break;
-      case 5:
-        r = fn(cont, args[0], args[1], args[2], args[3], args[4], 0, 0);
-        break;
-      case 6:
-        r = fn(cont, args[0], args[1], args[2], args[3], args[4], args[5], 0);
-        break;
-      default:
-        r = fn(cont, args[0], args[1], args[2], args[3], args[4], args[5],
-               args[6]);
-        break;
-      }
-      /* If resume was triggered, return the continuation value. */
-      if (cont) {
-        Continuation *c = (Continuation *)cont;
-        if (c->filled)
-          return c->value;
-      }
-      return r;
-    }
-  }
-
-call_real:
-  if (!real_fn) {
-    /* No handler and no real function — panic. */
-    iris_unhandled_effect_abort(effect_name);
-  }
-  {
-    /* Real extern signature: i64 real_fn(i64, i64, i64, i64, i64, i64, i64) */
-    typedef int64_t (*efn_t)(int64_t, int64_t, int64_t, int64_t, int64_t,
-                             int64_t, int64_t);
-    efn_t fn = (efn_t)real_fn;
-    switch (nargs) {
-    case 0:
-      return fn(0, 0, 0, 0, 0, 0, 0);
-    case 1:
-      return fn(args[0], 0, 0, 0, 0, 0, 0);
-    case 2:
-      return fn(args[0], args[1], 0, 0, 0, 0, 0);
-    case 3:
-      return fn(args[0], args[1], args[2], 0, 0, 0, 0);
-    case 4:
-      return fn(args[0], args[1], args[2], args[3], 0, 0, 0);
-    case 5:
-      return fn(args[0], args[1], args[2], args[3], args[4], 0, 0);
-    case 6:
-      return fn(args[0], args[1], args[2], args[3], args[4], args[5], 0);
-    default:
-      return fn(args[0], args[1], args[2], args[3], args[4], args[5], args[6]);
-    }
-  }
+/* Performs an operation some handler of the program names. Both functions
+ * take the arguments as 64-bit carriers and give the result as one; the
+ * compiler emits them, so each converts to its own types. */
+int64_t iris_effect_dispatch_or_call(const char *effect_name,
+                                     int64_t (*real_fn)(const int64_t *),
+                                     Continuation *cont, const int64_t *args) {
+  IrisHandlerFrame *from = NULL;
+  IrisHandlerArm *arm = find_handler_arm(effect_name, &from);
+  if (!arm)
+    return real_fn(args);
+  int64_t (*fn)(void *, const int64_t *, IrisVal *) =
+      (int64_t (*)(void *, const int64_t *, IrisVal *))arm->fn;
+  /* The arm runs outside the block it handles: an operation it performs
+   * itself goes to the handlers around that block. */
+  IrisHandlerFrame *inner = iris_handlers;
+  iris_handlers = from->outer;
+  iris_handlers_keep(iris_handlers);
+  int64_t result = fn(cont, args, arm->closure);
+  iris_handlers_drop(iris_handlers);
+  iris_handlers = inner;
+  /* Resumed: the operation gives the value the arm resumed with. */
+  return cont && cont->filled ? cont->value : result;
 }
 
 // ---------------------------------------------------------------------------
@@ -5091,6 +7228,10 @@ IrisAtomic *iris_atomic_new(IrisVal *initial) {
 IrisVal *iris_atomic_load(IrisAtomic *a) {
   pthread_mutex_lock(&a->mu);
   IrisVal *v = a->val;
+  // A concurrent store can release the old box immediately after unlock.
+  // Transfer a snapshot reference to the caller while it is still protected.
+  if (v)
+    iris_retain(v);
   pthread_mutex_unlock(&a->mu);
   return v;
 }
@@ -5104,6 +7245,38 @@ void iris_atomic_store(IrisAtomic *a, IrisVal *val) {
   a->val = val;
   pthread_mutex_unlock(&a->mu);
 }
+/* The sum of two values of an integer type that is not 64 bits and signed;
+ * -1 where it does not fit. */
+static int int_sum(int64_t x, int64_t y, int32_t kind, int64_t *sum) {
+  uint64_t bits = (uint64_t)x + (uint64_t)y;
+  *sum = (int64_t)bits;
+  if (kind == 5)
+    return bits < (uint64_t)x ? -1 : 0;
+  return *sum < int_kinds[kind].least ||
+                 *sum > (int64_t)int_kinds[kind].greatest
+             ? -1
+             : 0;
+}
+
+/* `iris_atomic_add` where the type is one that a box does not say. */
+IrisVal *iris_atomic_add_int(IrisAtomic *a, IrisVal *delta, int32_t kind) {
+  iris_tx_record_atomic(a);
+  pthread_mutex_lock(&a->mu);
+  int64_t left = iris_unbox_i64(a->val), right = iris_unbox_i64(delta), sum;
+  if (int_sum(left, right, kind, &sum) != 0) {
+    pthread_mutex_unlock(&a->mu);
+    iris_overflow_abort(kind == 5 ? 8 : 0, left, right);
+  }
+  IrisVal *replacement =
+      kind == 5 ? iris_box_u64((uint64_t)sum) : iris_box_i64(sum);
+  iris_retain(replacement);
+  if (a->val)
+    iris_release(a->val);
+  a->val = replacement;
+  pthread_mutex_unlock(&a->mu);
+  return kind == 5 ? iris_box_u64((uint64_t)sum) : iris_box_i64(sum);
+}
+
 IrisVal *iris_atomic_add(IrisAtomic *a, IrisVal *delta) {
   iris_tx_record_atomic(a);
   pthread_mutex_lock(&a->mu);
@@ -5111,9 +7284,27 @@ IrisVal *iris_atomic_add(IrisAtomic *a, IrisVal *delta) {
   IrisVal *replacement = NULL;
   if (a->val && a->val->tag == IRIS_TAG_I64 && delta &&
       delta->tag == IRIS_TAG_I64) {
-    replacement = iris_box_i64(a->val->i64 + delta->i64);
-    result->tag = IRIS_TAG_I64;
+    int64_t left = a->val->i64, right = delta->i64;
+    if ((right > 0 && left > INT64_MAX - right) ||
+        (right < 0 && left < INT64_MIN - right)) {
+      pthread_mutex_unlock(&a->mu);
+      iris_overflow_abort(0, left, right);
+      iris_fatal();
+    }
+    replacement = iris_box_i64(left + right);
     result->i64 = replacement->i64;
+  } else if (a->val && a->val->tag == IRIS_TAG_I32 && delta &&
+             delta->tag == IRIS_TAG_I32) {
+    int64_t sum = (int64_t)a->val->i32 + delta->i32;
+    if (sum < INT32_MIN || sum > INT32_MAX) {
+      int32_t left = a->val->i32, right = delta->i32;
+      pthread_mutex_unlock(&a->mu);
+      iris_overflow_abort(0, left, right);
+      iris_fatal();
+    }
+    replacement = iris_box_i32((int32_t)sum);
+    result->tag = IRIS_TAG_I32;
+    result->i32 = (int32_t)sum;
   } else if (a->val &&
              (a->val->tag == IRIS_TAG_F64 || a->val->tag == IRIS_TAG_F32)) {
     double d = iris_unbox_f64(a->val) + iris_unbox_f64(delta);
@@ -5137,6 +7328,8 @@ IrisMutex *iris_mutex_new(IrisVal *initial) {
   IrisMutex *m = xmalloc(sizeof(IrisMutex));
   pthread_mutex_init(&m->mu, NULL);
   m->val = initial;
+  if (initial)
+    iris_retain(initial);
   return m;
 }
 IrisVal *iris_mutex_lock(IrisMutex *m) {
@@ -5179,10 +7372,7 @@ IrisGrad *iris_grad_mul(IrisGrad *a, IrisGrad *b) {
 IrisGrad *iris_grad_div(IrisGrad *a, IrisGrad *b) {
   double av = a ? a->value : 0.0, at = a ? a->tangent : 0.0;
   double bv = b ? b->value : 0.0, bt = b ? b->tangent : 0.0;
-  double denom = bv * bv;
-  if (denom == 0.0)
-    denom = 1e-15;
-  return iris_make_grad(av / bv, (at * bv - av * bt) / denom);
+  return iris_make_grad(av / bv, (at * bv - av * bt) / (bv * bv));
 }
 
 IrisGrad *iris_grad_neg(IrisGrad *a) {
@@ -5191,268 +7381,231 @@ IrisGrad *iris_grad_neg(IrisGrad *a) {
 }
 
 // ---------------------------------------------------------------------------
-// Sparse tensors (COO format over IrisList of IrisVal)
+// Sparse lists: the numbers of a list that are not zero, with their places
 // ---------------------------------------------------------------------------
 
+/* A sparse value owns its numbers. It held the list's own boxes once, which
+ * went with the list. */
+static IrisSparse *sparse_new(size_t size, IrisTag tag) {
+  IrisSparse *sp = xcalloc(1, sizeof(IrisSparse));
+  sp->cap = 8;
+  sp->indices = xmalloc(sizeof(size_t) * sp->cap);
+  sp->values = xmalloc(sizeof(IrisVal *) * sp->cap);
+  sp->size = size;
+  sp->tag = tag;
+  return sp;
+}
+
+static IrisVal *number_box(const IrisVal *v) {
+  switch (v->tag) {
+  case IRIS_TAG_I32:
+    return iris_box_i32(v->i32);
+  case IRIS_TAG_F64:
+    return iris_box_f64(v->f64);
+  case IRIS_TAG_F32:
+    return iris_box_f32(v->f32);
+  default:
+    return iris_box_i64(v->i64);
+  }
+}
+
+static double number_as_f64(const IrisVal *v) {
+  switch (v->tag) {
+  case IRIS_TAG_I32:
+    return (double)v->i32;
+  case IRIS_TAG_F64:
+    return v->f64;
+  case IRIS_TAG_F32:
+    return (double)v->f32;
+  default:
+    return (double)v->i64;
+  }
+}
+
+/* Adds the number at `index`, behind those already there; a zero is left out. */
+static void sparse_put(IrisSparse *sp, size_t index, const IrisVal *v) {
+  if (number_as_f64(v) == 0.0)
+    return;
+  if (sp->len == sp->cap) {
+    sp->cap *= 2;
+    sp->indices = xrealloc(sp->indices, sizeof(size_t) * sp->cap);
+    sp->values = xrealloc(sp->values, sizeof(IrisVal *) * sp->cap);
+  }
+  IrisVal *own = number_box(v);
+  iris_retain(own);
+  sp->indices[sp->len] = index;
+  sp->values[sp->len] = own;
+  sp->len++;
+}
+
 IrisSparse *iris_sparsify(IrisList *dense) {
-  IrisSparse *sp = xcalloc(1, sizeof(IrisSparse));
-  sp->cap = 8;
-  sp->indices = xmalloc(sizeof(size_t) * sp->cap);
-  sp->values = xmalloc(sizeof(IrisVal *) * sp->cap);
-  for (size_t i = 0; i < dense->len; i++) {
-    IrisVal *v = dense->data[i];
-    int is_zero = 0;
-    if (v) {
-      if (v->tag == IRIS_TAG_I64 && v->i64 == 0)
-        is_zero = 1;
-      else if (v->tag == IRIS_TAG_F64 && v->f64 == 0.0)
-        is_zero = 1;
-    } else
-      is_zero = 1;
-    if (!is_zero) {
-      if (sp->len == sp->cap) {
-        sp->cap *= 2;
-        sp->indices = xrealloc(sp->indices, sizeof(size_t) * sp->cap);
-        sp->values = xrealloc(sp->values, sizeof(IrisVal *) * sp->cap);
-      }
-      sp->indices[sp->len] = i;
-      sp->values[sp->len] = v;
-      sp->len++;
-    }
+  size_t size = dense ? dense->len : 0;
+  IrisTag tag = IRIS_TAG_I64;
+  if (dense && dense->elem_kind == 2)
+    tag = IRIS_TAG_F64;
+  else if (size > 0 && dense->elem_kind == 0 && dense->data[0])
+    tag = dense->data[0]->tag;
+  IrisSparse *sp = sparse_new(size, tag);
+  for (size_t i = 0; i < size; i++) {
+    IrisVal raw;
+    memset(&raw, 0, sizeof(raw));
+    raw.tag = tag;
+    if (dense->elem_kind == 1)
+      raw.i64 = ((const int64_t *)dense->raw_data)[i];
+    else if (dense->elem_kind == 2)
+      raw.f64 = ((const double *)dense->raw_data)[i];
+    else if (dense->data[i])
+      raw = *dense->data[i];
+    sparse_put(sp, i, &raw);
   }
   return sp;
 }
 
-IrisSparse *iris_sparsify_i64_array(int64_t *data, int64_t len) {
-  IrisSparse *sp = xcalloc(1, sizeof(IrisSparse));
-  sp->cap = 8;
-  sp->indices = xmalloc(sizeof(size_t) * sp->cap);
-  sp->values = xmalloc(sizeof(IrisVal *) * sp->cap);
-  for (int64_t i = 0; i < len; i++) {
-    int64_t v = data[i];
-    if (v != 0) {
-      if (sp->len == sp->cap) {
-        sp->cap *= 2;
-        sp->indices = xrealloc(sp->indices, sizeof(size_t) * sp->cap);
-        sp->values = xrealloc(sp->values, sizeof(IrisVal *) * sp->cap);
-      }
-      sp->indices[sp->len] = i;
-      sp->values[sp->len] = iris_box_i64(v);
-      sp->len++;
-    }
+IrisSparse *iris_tensor_sparsify(IrisTensor *t) {
+  IrisSparse *sp = sparse_new(t ? (size_t)t->numel : 0, IRIS_TAG_F32);
+  for (size_t i = 0; i < sp->size; i++) {
+    IrisVal v;
+    memset(&v, 0, sizeof(v));
+    v.tag = IRIS_TAG_F32;
+    v.f32 = t->data[i];
+    sparse_put(sp, i, &v);
   }
   return sp;
 }
 
-IrisSparse *iris_sparsify_f64_array(double *data, int64_t len) {
-  IrisSparse *sp = xcalloc(1, sizeof(IrisSparse));
-  sp->cap = 8;
-  sp->indices = xmalloc(sizeof(size_t) * sp->cap);
-  sp->values = xmalloc(sizeof(IrisVal *) * sp->cap);
-  for (int64_t i = 0; i < len; i++) {
-    double v = data[i];
-    if (v != 0.0) {
-      if (sp->len == sp->cap) {
-        sp->cap *= 2;
-        sp->indices = xrealloc(sp->indices, sizeof(size_t) * sp->cap);
-        sp->values = xrealloc(sp->values, sizeof(IrisVal *) * sp->cap);
-      }
-      sp->indices[sp->len] = i;
-      sp->values[sp->len] = iris_box_f64(v);
-      sp->len++;
-    }
-  }
-  return sp;
-}
-IrisList *iris_densify(IrisSparse *sparse) {
-  /* Determine dense size from max index in sparse data. */
-  int64_t size = 0;
-  for (size_t i = 0; i < sparse->len; i++) {
-    if ((int64_t)sparse->indices[i] >= size)
-      size = (int64_t)sparse->indices[i] + 1;
-  }
+/* The whole list again, as long as it was. */
+IrisList *iris_densify(IrisSparse *sp) {
   IrisList *l = iris_list_new();
-  /* Fill with zeros */
-  for (int64_t i = 0; i < size; i++)
-    iris_list_push(l, iris_box_i64(0));
-  for (size_t i = 0; i < sparse->len; i++) {
-    size_t idx = sparse->indices[i];
-    if ((int64_t)idx < size)
-      l->data[idx] = sparse->values[i];
+  if (!sp)
+    return l;
+  IrisVal zero;
+  memset(&zero, 0, sizeof(zero));
+  zero.tag = sp->tag;
+  size_t at = 0;
+  for (size_t i = 0; i < sp->size; i++) {
+    int here = at < sp->len && sp->indices[at] == i;
+    iris_list_push(l, number_box(here ? sp->values[at++] : &zero));
   }
   return l;
 }
 
-// ---------------------------------------------------------------------------
-// Sparse tensor operations
-// ---------------------------------------------------------------------------
+int64_t iris_sparse_nnz(IrisSparse *sp) { return sp ? (int64_t)sp->len : 0; }
 
-IrisSparse *iris_tensor_sparsify(IrisTensor *t) {
-  IrisSparse *sp = xcalloc(1, sizeof(IrisSparse));
-  sp->cap = 8;
-  sp->indices = xmalloc(sizeof(size_t) * sp->cap);
-  sp->values = xmalloc(sizeof(IrisVal *) * sp->cap);
-  for (int64_t i = 0; i < t->numel; i++) {
-    if (t->data[i] != 0.0f) {
-      if (sp->len == sp->cap) {
-        sp->cap *= 2;
-        sp->indices = xrealloc(sp->indices, sizeof(size_t) * sp->cap);
-        sp->values = xrealloc(sp->values, sizeof(IrisVal *) * sp->cap);
-      }
-      sp->indices[sp->len] = (size_t)i;
-      sp->values[sp->len] = iris_box_f64((double)t->data[i]);
-      sp->len++;
+/* `a + b`, `a - b` or `a * b` (`op` 0, 1 or 2) of two numbers of one type,
+ * checked as the operators on numbers are. */
+static IrisVal number_op(int32_t op, const IrisVal *a, const IrisVal *b) {
+  IrisVal r;
+  memset(&r, 0, sizeof(r));
+  r.tag = a->tag;
+  switch (a->tag) {
+  case IRIS_TAG_F64:
+    r.f64 = op == 0 ? a->f64 + b->f64
+                    : op == 1 ? a->f64 - b->f64 : a->f64 * b->f64;
+    break;
+  case IRIS_TAG_F32:
+    r.f32 = op == 0 ? a->f32 + b->f32
+                    : op == 1 ? a->f32 - b->f32 : a->f32 * b->f32;
+    break;
+  case IRIS_TAG_I32: {
+    int64_t x = a->i32, y = b->i32;
+    int64_t wide = op == 0 ? x + y : op == 1 ? x - y : x * y;
+    if (wide < INT32_MIN || wide > INT32_MAX) {
+      iris_overflow_abort(op, x, y);
+      iris_fatal();
     }
+    r.i32 = (int32_t)wide;
+    break;
+  }
+  default: {
+    int64_t x = a->i64, y = b->i64;
+    int over;
+    if (op == 0) {
+      over = (y > 0 && x > INT64_MAX - y) || (y < 0 && x < INT64_MIN - y);
+    } else if (op == 1) {
+      over = (y < 0 && x > INT64_MAX + y) || (y > 0 && x < INT64_MIN + y);
+    } else if (x == 0 || y == 0) {
+      over = 0;
+    } else if (x == -1 || y == -1) {
+      over = (x == -1 ? y : x) == INT64_MIN;
+    } else {
+      over = x > 0 ? (y > 0 ? x > INT64_MAX / y : y < INT64_MIN / x)
+                   : (y > 0 ? x < INT64_MIN / y : x < INT64_MAX / y);
+    }
+    if (over) {
+      iris_overflow_abort(op, x, y);
+      iris_fatal();
+    }
+    r.i64 = op == 0 ? x + y : op == 1 ? x - y : x * y;
+    break;
+  }
+  }
+  return r;
+}
+
+static IrisSparse *sparse_merge(int32_t op, IrisSparse *a, IrisSparse *b) {
+  size_t size = a->size > b->size ? a->size : b->size;
+  IrisSparse *sp = sparse_new(size, a->tag);
+  IrisVal zero;
+  memset(&zero, 0, sizeof(zero));
+  zero.tag = a->tag;
+  size_t i = 0, j = 0;
+  while (i < a->len || j < b->len) {
+    size_t at = i < a->len ? a->indices[i] : b->indices[j];
+    if (j < b->len && b->indices[j] < at)
+      at = b->indices[j];
+    const IrisVal *x = i < a->len && a->indices[i] == at ? a->values[i++] : &zero;
+    const IrisVal *y = j < b->len && b->indices[j] == at ? b->values[j++] : &zero;
+    IrisVal r = number_op(op, x, y);
+    sparse_put(sp, at, &r);
   }
   return sp;
 }
-
-IrisTensor *iris_sparse_to_tensor(IrisSparse *sp, int64_t size) {
-  IrisTensor *t = xcalloc(1, sizeof(IrisTensor));
-  t->ndim = 1;
-  t->numel = size;
-  t->shape = xmalloc(sizeof(int64_t));
-  t->shape[0] = size;
-  t->data = xcalloc((size_t)size, sizeof(float));
-  for (size_t i = 0; i < sp->len; i++) {
-    size_t idx = sp->indices[i];
-    if ((int64_t)idx < size && sp->values[i]) {
-      if (sp->values[i]->tag == IRIS_TAG_F64)
-        t->data[idx] = (float)sp->values[i]->f64;
-      else if (sp->values[i]->tag == IRIS_TAG_I64)
-        t->data[idx] = (float)sp->values[i]->i64;
-    }
-  }
-  return t;
-}
-
-double iris_sparse_dot(IrisSparse *sp, IrisTensor *dense) {
-  double sum = 0.0;
-  for (size_t i = 0; i < sp->len; i++) {
-    size_t idx = sp->indices[i];
-    if ((int64_t)idx < dense->numel && sp->values[i]) {
-      double sv = 0.0;
-      if (sp->values[i]->tag == IRIS_TAG_F64)
-        sv = sp->values[i]->f64;
-      else if (sp->values[i]->tag == IRIS_TAG_I64)
-        sv = (double)sp->values[i]->i64;
-      sum += sv * (double)dense->data[idx];
-    }
-  }
-  return sum;
-}
-
-int64_t iris_sparse_nnz(IrisSparse *sp) { return (int64_t)sp->len; }
 
 IrisSparse *iris_sparse_add(IrisSparse *a, IrisSparse *b) {
-  IrisSparse *sp = xcalloc(1, sizeof(IrisSparse));
-  size_t total_cap = (a ? a->len : 0) + (b ? b->len : 0) + 8;
-  sp->cap = total_cap;
-  sp->indices = xmalloc(sizeof(size_t) * sp->cap);
-  sp->values = xmalloc(sizeof(IrisVal *) * sp->cap);
-  sp->len = 0;
-  size_t i = 0, j = 0;
-  while ((a && i < a->len) || (b && j < b->len)) {
-    if (a && i < a->len &&
-        (!b || j >= b->len || a->indices[i] < b->indices[j])) {
-      sp->indices[sp->len] = a->indices[i];
-      sp->values[sp->len] = a->values[i];
-      sp->len++;
-      i++;
-    } else if (b && j < b->len &&
-               (!a || i >= a->len || b->indices[j] < a->indices[i])) {
-      sp->indices[sp->len] = b->indices[j];
-      sp->values[sp->len] = b->values[j];
-      sp->len++;
-      j++;
-    } else {
-      double v1 = (a->values[i]->tag == IRIS_TAG_F64)
-                      ? a->values[i]->f64
-                      : (double)a->values[i]->i64;
-      double v2 = (b->values[j]->tag == IRIS_TAG_F64)
-                      ? b->values[j]->f64
-                      : (double)b->values[j]->i64;
-      double sum = v1 + v2;
-      if (sum != 0.0) {
-        sp->indices[sp->len] = a->indices[i];
-        sp->values[sp->len] = iris_box_f64(sum);
-        sp->len++;
-      }
-      i++;
-      j++;
-    }
-  }
-  return sp;
+  return sparse_merge(0, a, b);
 }
 
 IrisSparse *iris_sparse_sub(IrisSparse *a, IrisSparse *b) {
-  IrisSparse *sp = xcalloc(1, sizeof(IrisSparse));
-  size_t total_cap = (a ? a->len : 0) + (b ? b->len : 0) + 8;
-  sp->cap = total_cap;
-  sp->indices = xmalloc(sizeof(size_t) * sp->cap);
-  sp->values = xmalloc(sizeof(IrisVal *) * sp->cap);
-  sp->len = 0;
-  size_t i = 0, j = 0;
-  while ((a && i < a->len) || (b && j < b->len)) {
-    if (a && i < a->len &&
-        (!b || j >= b->len || a->indices[i] < b->indices[j])) {
-      sp->indices[sp->len] = a->indices[i];
-      sp->values[sp->len] = a->values[i];
-      sp->len++;
-      i++;
-    } else if (b && j < b->len &&
-               (!a || i >= a->len || b->indices[j] < a->indices[i])) {
-      sp->indices[sp->len] = b->indices[j];
-      double v2 = (b->values[j]->tag == IRIS_TAG_F64)
-                      ? b->values[j]->f64
-                      : (double)b->values[j]->i64;
-      sp->values[sp->len] = iris_box_f64(-v2);
-      sp->len++;
-      j++;
-    } else {
-      double v1 = (a->values[i]->tag == IRIS_TAG_F64)
-                      ? a->values[i]->f64
-                      : (double)a->values[i]->i64;
-      double v2 = (b->values[j]->tag == IRIS_TAG_F64)
-                      ? b->values[j]->f64
-                      : (double)b->values[j]->i64;
-      double diff = v1 - v2;
-      if (diff != 0.0) {
-        sp->indices[sp->len] = a->indices[i];
-        sp->values[sp->len] = iris_box_f64(diff);
-        sp->len++;
-      }
-      i++;
-      j++;
-    }
+  return sparse_merge(1, a, b);
+}
+
+static IrisSparse *sparse_scale(IrisSparse *a, const IrisVal *by) {
+  IrisSparse *sp = sparse_new(a->size, a->tag);
+  for (size_t i = 0; i < a->len; i++) {
+    IrisVal r = number_op(2, a->values[i], by);
+    sparse_put(sp, a->indices[i], &r);
   }
   return sp;
 }
 
+/* A sparse list of floats times a number. */
 IrisSparse *iris_sparse_mul_scalar(IrisSparse *a, double s) {
-  if (!a)
-    return NULL;
-  IrisSparse *sp = xcalloc(1, sizeof(IrisSparse));
-  sp->cap = a->cap;
-  sp->indices = xmalloc(sizeof(size_t) * sp->cap);
-  sp->values = xmalloc(sizeof(IrisVal *) * sp->cap);
-  sp->len = 0;
-  for (size_t i = 0; i < a->len; i++) {
-    double v = (a->values[i]->tag == IRIS_TAG_F64) ? a->values[i]->f64
-                                                   : (double)a->values[i]->i64;
-    sp->indices[sp->len] = a->indices[i];
-    sp->values[sp->len] = iris_box_f64(v * s);
-    sp->len++;
-  }
-  return sp;
+  IrisVal by;
+  memset(&by, 0, sizeof(by));
+  by.tag = a->tag;
+  if (a->tag == IRIS_TAG_F32)
+    by.f32 = (float)s;
+  else
+    by.f64 = s;
+  return sparse_scale(a, &by);
+}
+
+/* A sparse list of whole numbers times one. */
+IrisSparse *iris_sparse_mul_int(IrisSparse *a, int64_t s) {
+  IrisVal by;
+  memset(&by, 0, sizeof(by));
+  by.tag = a->tag;
+  if (a->tag == IRIS_TAG_I32)
+    by.i32 = (int32_t)s;
+  else
+    by.i64 = s;
+  return sparse_scale(a, &by);
 }
 
 // ---------------------------------------------------------------------------
 // Reverse-mode AD runtime
 // ---------------------------------------------------------------------------
-#define IRIS_TAPE_MAGIC ((uint64_t)0x4952495354415045ULL)
-
-// The tape was a *fixed thread-local array* of IRIS_TAPE_ARENA_SIZE nodes, plus
+// The tape was a *fixed thread-local array* of 131,072 nodes, plus
 // a topological buffer of the same length. At 88 bytes a node that is 11.5 MB +
 // 1 MB reserved per thread, whether or not the thread ever called `grad`:
 //
@@ -5464,23 +7617,37 @@ IrisSparse *iris_sparse_mul_scalar(IrisSparse *a, double s) {
 // It also put a 12.7 MB TLS template in every binary IRIS produced. See
 // known-issues #47.
 //
-// Now allocated lazily, in chunks. Chunked rather than a single growable block
-// because nodes reference their parents by *pointer*: reallocating one block
-// would invalidate every parent pointer already recorded, silently corrupting
-// the graph rather than failing. Chunk addresses are stable for the life of the
-// tape, so growth is safe.
+// Now allocated lazily, in chunks: growing copies nothing, and a node stays
+// where it is while a pass walks the graph.
 //
-// The ceiling is unchanged, so wrap-around behaviour is exactly as before.
+// The ceiling was 32 chunks (131,072 nodes). A graph larger than that wrapped
+// onto its own earlier nodes before backward ran, and a thread that made more
+// leaves than that got zero gradients, both without an error (known-issues
+// #173). It is now 128 chunks per region, still allocated only when used, and
+// both limits fail loudly: see iris_tape_new_node and iris_tape_collect_topo.
 #define IRIS_TAPE_CHUNK_NODES 4096
-#define IRIS_TAPE_MAX_CHUNKS 32
-#define IRIS_TAPE_ARENA_SIZE (IRIS_TAPE_CHUNK_NODES * IRIS_TAPE_MAX_CHUNKS)
+#define IRIS_TAPE_MAX_CHUNKS 128
+#define IRIS_TAPE_REGION_NODES (IRIS_TAPE_CHUNK_NODES * IRIS_TAPE_MAX_CHUNKS)
 
-typedef struct IrisTapeNode {
-  uint64_t magic;
+// What compiled code holds for a taped value: the slot of its node, one bit
+// for the region it is in, and which use of the slot it is (its generation).
+// It was the node's address, and slots are used again: a value from before a
+// `backward` silently read whatever had taken its slot (known-issues #263).
+// 0 is "a plain number".
+typedef uintptr_t IrisTapeHandle;
+#define IRIS_TAPE_SLOT_BITS 20
+#define IRIS_TAPE_SLOT_MASK (((uintptr_t)1 << IRIS_TAPE_SLOT_BITS) - 1)
+#define IRIS_TAPE_LEAF_BIT ((uintptr_t)1 << IRIS_TAPE_SLOT_BITS)
+#define IRIS_TAPE_GEN_SHIFT (IRIS_TAPE_SLOT_BITS + 1)
+
+typedef struct {
+  // This node, as compiled code knows it. A handle that differs was given out
+  // for an earlier use of the slot.
+  IrisTapeHandle handle;
   double primal;
   double grad;
   const char *op;
-  struct IrisTapeNode *parents[2];
+  IrisTapeHandle parents[2];
   double parent_primals[2];
   int64_t parent_count;
   uint64_t grad_epoch;
@@ -5493,30 +7660,32 @@ typedef struct {
   size_t cap;
 } IrisTapeVec;
 
-// Thread-local state is now a chunk table rather than the chunks themselves:
-// 32 pointers and a few counters, ~300 bytes instead of 12.6 MB.
-// Two regions, because they have different lifetimes.
+// The nodes of one kind that this thread has made: `len` of them are in use.
 //
-// `iris_backward` resets the arena index when it finishes, so the next
-// `tape(...)` used to hand back an address the previous leaf was still holding
-// -- `grad(x)` then read a later node's gradient and returned a plausible wrong
-// number with no error (known-issues #48):
-//
-//   dx=6 dy=6        <- dx should be 4
-//
-// Leaves are the only nodes a program keeps a handle to across a backward pass,
-// so leaves are now *pinned*: they live in their own region and are never
-// recycled. Intermediates, which nothing outlives the pass to reference, still
-// reset -- that is what keeps a training loop from growing without bound.
-static IRIS_THREAD_LOCAL IrisTapeNode *iris_tape_chunks[IRIS_TAPE_MAX_CHUNKS];
-static IRIS_THREAD_LOCAL size_t iris_tape_chunk_count = 0;
-static IRIS_THREAD_LOCAL size_t iris_tape_arena_index = 0;
+// `tape(..)` values (leaves) and what is computed from them are apart, as they
+// are let go at different times: a training loop that tapes its weights once
+// needs the leaves for as long as it runs, and the rest only until the next
+// `backward`. A function gives back what it used (iris_tape_release), and so
+// does a `backward` or a `tape(..)` when nothing after it needs what is there
+// (src/codegen/tape_regions.rs decides that): this is what keeps a training
+// loop from growing without bound.
+typedef struct {
+  IrisTapeNode *chunks[IRIS_TAPE_MAX_CHUNKS];
+  size_t chunk_count;
+  size_t len;
+  // Nodes below this are kept: see iris_tape_pin.
+  size_t pinned;
+  uint64_t gen;
+} IrisTapeRegion;
 
-static IRIS_THREAD_LOCAL IrisTapeNode *iris_leaf_chunks[IRIS_TAPE_MAX_CHUNKS];
-static IRIS_THREAD_LOCAL size_t iris_leaf_chunk_count = 0;
-static IRIS_THREAD_LOCAL size_t iris_leaf_index = 0;
+// [0] holds what is computed, [1] the leaves. ~2 KB a thread; the chunks are
+// allocated when used.
+static IRIS_THREAD_LOCAL IrisTapeRegion iris_tape_regions[2];
 static IRIS_THREAD_LOCAL IrisTapeNode **iris_topo_buffer = NULL;
 static IRIS_THREAD_LOCAL size_t iris_topo_buffer_cap = 0;
+// Work stack for the walk in iris_tape_collect_topo, kept like the buffer above.
+static IRIS_THREAD_LOCAL uintptr_t *iris_topo_stack = NULL;
+static IRIS_THREAD_LOCAL size_t iris_topo_stack_cap = 0;
 
 static IRIS_THREAD_LOCAL uint64_t iris_tape_grad_epoch = 0;
 static IRIS_THREAD_LOCAL uint64_t iris_tape_visit_epoch = 0;
@@ -5524,21 +7693,22 @@ static IRIS_THREAD_LOCAL uint64_t iris_tape_visit_epoch = 0;
 // Releases this thread's tape. Called from a TLS destructor on thread exit and
 // from iris_runtime_cleanup for the main thread.
 static void iris_tape_thread_free(void) {
-  for (size_t i = 0; i < iris_tape_chunk_count; i++) {
-    free(iris_tape_chunks[i]);
-    iris_tape_chunks[i] = NULL;
+  for (int r = 0; r < 2; r++) {
+    IrisTapeRegion *region = &iris_tape_regions[r];
+    for (size_t i = 0; i < region->chunk_count; i++) {
+      free(region->chunks[i]);
+      region->chunks[i] = NULL;
+    }
+    region->chunk_count = 0;
+    region->len = 0;
+    region->pinned = 0;
   }
-  iris_tape_chunk_count = 0;
-  iris_tape_arena_index = 0;
-  for (size_t i = 0; i < iris_leaf_chunk_count; i++) {
-    free(iris_leaf_chunks[i]);
-    iris_leaf_chunks[i] = NULL;
-  }
-  iris_leaf_chunk_count = 0;
-  iris_leaf_index = 0;
   free(iris_topo_buffer);
   iris_topo_buffer = NULL;
   iris_topo_buffer_cap = 0;
+  free(iris_topo_stack);
+  iris_topo_stack = NULL;
+  iris_topo_stack_cap = 0;
 }
 
 // Without this, a thread that used autodiff would leak its chunks on exit --
@@ -5570,56 +7740,81 @@ static void iris_tape_tls_arm(void) {
 static void iris_tape_tls_arm(void) {}
 #endif
 
-// Hands out the next node from one of the two regions, allocating a chunk only
-// when one is actually needed. Returns NULL if allocation fails; callers must
-// tolerate that, and do, because iris_is_tape_node(NULL) is false and every
-// consumer checks it.
-static IrisTapeNode *iris_tape_alloc_from(IrisTapeNode **chunks,
-                                          size_t *chunk_count, size_t *index,
-                                          int recycle) {
-  if (*index >= IRIS_TAPE_ARENA_SIZE) {
-    // Intermediates wrap, as before. Leaves must not: recycling a leaf is
-    // exactly the aliasing that #48 was, so a program that exceeds the leaf
-    // budget gets NULL -- a gradient of zero -- rather than another leaf's
-    // gradient reported as its own.
-    if (!recycle)
-      return NULL;
-    *index = 0;
-  }
-  size_t idx = *index;
-  size_t chunk = idx / IRIS_TAPE_CHUNK_NODES;
-  size_t off = idx % IRIS_TAPE_CHUNK_NODES;
+static IrisTapeNode *iris_tape_slot(const IrisTapeRegion *region, size_t at) {
+  return &region->chunks[at / IRIS_TAPE_CHUNK_NODES][at % IRIS_TAPE_CHUNK_NODES];
+}
 
-  if (chunk >= *chunk_count) {
-    // Indices advance by one and wrap, so this is always the next chunk.
-    IrisTapeNode *c =
+// The node `handle` stands for; NULL for a plain number, and for a node whose
+// slot has been used again since.
+static IrisTapeNode *iris_tape_node(IrisTapeHandle handle) {
+  size_t slot = (size_t)(handle & IRIS_TAPE_SLOT_MASK);
+  const IrisTapeRegion *region =
+      &iris_tape_regions[(handle & IRIS_TAPE_LEAF_BIT) != 0];
+  if (slot == 0 || slot > region->chunk_count * IRIS_TAPE_CHUNK_NODES)
+    return NULL;
+  IrisTapeNode *node = iris_tape_slot(region, slot - 1);
+  return node->handle == handle ? node : NULL;
+}
+
+// The next free node of a region, with its handle set.
+static IrisTapeNode *iris_tape_new_node(int is_leaf) {
+  IrisTapeRegion *region = &iris_tape_regions[is_leaf];
+  if (region->len == IRIS_TAPE_REGION_NODES) {
+    // What is computed starts again from the first slot, so that a loop that
+    // records without ever calling backward stays bounded; a graph that needs
+    // a node lost this way is reported. Leaves must not: their gradients are
+    // read after the pass. Running out of them used to give a gradient of zero
+    // with no error (#173).
+    if (is_leaf)
+      iris_runtime_error(
+          "E0405",
+          "autodiff: more than %d values were made with tape(...) on this "
+          "thread; each is kept so its gradient can be read",
+          (int)IRIS_TAPE_REGION_NODES);
+    region->len = 0;
+    region->pinned = 0;
+    region->gen++;
+  }
+  size_t chunk = region->len / IRIS_TAPE_CHUNK_NODES;
+  if (chunk >= region->chunk_count) {
+    // Slots are taken in order, so this is always the next chunk.
+    IrisTapeNode *made =
         (IrisTapeNode *)calloc(IRIS_TAPE_CHUNK_NODES, sizeof(IrisTapeNode));
-    if (!c)
-      return NULL;
+    if (!made)
+      iris_runtime_error("E0405", "autodiff: out of memory for the tape");
+    g_tape_cleanup_hook = iris_tape_thread_free;
     iris_tape_tls_arm();
-    chunks[chunk] = c;
-    *chunk_count = chunk + 1;
+    region->chunks[chunk] = made;
+    region->chunk_count = chunk + 1;
   }
-  (*index)++;
-  return &chunks[chunk][off];
+  IrisTapeNode *node = iris_tape_slot(region, region->len);
+  region->len++;
+  node->handle = ((uintptr_t)region->gen << IRIS_TAPE_GEN_SHIFT) |
+                 (is_leaf ? IRIS_TAPE_LEAF_BIT : 0) | (uintptr_t)region->len;
+  return node;
 }
 
-// A leaf is a value the program holds a handle to and reads a gradient from
-// after `backward` returns, so its address must stay stable. Everything else is
-// internal to one backward pass and is recycled.
-static IrisTapeNode *iris_tape_alloc_node(int is_leaf) {
-  if (is_leaf) {
-    return iris_tape_alloc_from(iris_leaf_chunks, &iris_leaf_chunk_count,
-                                &iris_leaf_index, 0);
-  }
-  return iris_tape_alloc_from(iris_tape_chunks, &iris_tape_chunk_count,
-                              &iris_tape_arena_index, 1);
+// How much of a region is in use: what a function that records reads when it
+// starts, to give back what it added.
+int64_t iris_tape_mark(int64_t leaves) {
+  return (int64_t)iris_tape_regions[leaves != 0].len;
 }
 
-static int iris_is_tape_node(const void *ptr) {
-  if (!ptr)
-    return 0;
-  return ((const IrisTapeNode *)ptr)->magic == IRIS_TAPE_MAGIC;
+// Everything a region got since `mark` was read may be used again.
+void iris_tape_release(int64_t leaves, int64_t mark) {
+  IrisTapeRegion *region = &iris_tape_regions[leaves != 0];
+  size_t to = (size_t)mark > region->pinned ? (size_t)mark : region->pinned;
+  if (region->len == to)
+    return;
+  region->len = to;
+  region->gen++;
+}
+
+// An async function waits with handles to nodes: what is there now stays, also
+// when a function that was running before it gives back what it used.
+void iris_tape_pin(void) {
+  for (int r = 0; r < 2; r++)
+    iris_tape_regions[r].pinned = iris_tape_regions[r].len;
 }
 
 static uint64_t iris_tape_next_epoch(uint64_t *epoch) {
@@ -5635,42 +7830,74 @@ static void iris_tape_vec_push(IrisTapeVec *vec, IrisTapeNode *node) {
   }
 }
 
-static void iris_tape_collect_topo(IrisTapeNode *node, uint64_t visit_epoch,
-                                   IrisTapeVec *topo) {
-  if (!iris_is_tape_node(node) || node->visit_epoch == visit_epoch)
-    return;
-  node->visit_epoch = visit_epoch;
-  for (int64_t i = 0; i < node->parent_count; i++) {
-    iris_tape_collect_topo(node->parents[i], visit_epoch, topo);
+static int iris_topo_stack_push(size_t *len, uintptr_t entry) {
+  if (*len == iris_topo_stack_cap) {
+    size_t cap = iris_topo_stack_cap ? iris_topo_stack_cap * 2 : 256;
+    uintptr_t *grown =
+        (uintptr_t *)realloc(iris_topo_stack, cap * sizeof(uintptr_t));
+    if (!grown)
+      return 0;
+    iris_tape_tls_arm();
+    iris_topo_stack = grown;
+    iris_topo_stack_cap = cap;
   }
-  iris_tape_vec_push(topo, node);
+  iris_topo_stack[(*len)++] = entry;
+  return 1;
 }
 
-static double iris_tape_parent_primal(IrisTapeNode *node, int64_t idx) {
-  IrisTapeNode *parent = node->parents[idx];
-  return parent ? parent->primal : node->parent_primals[idx];
+// Every node `node` depends on, each once, each after its parents. A loop with
+// its own stack, not recursion: a training loop of many steps makes a chain as
+// long as the loop, and recursing along it overflowed the thread's stack
+// (known-issues #173). An entry with the low bit set means "the parents are
+// done, emit the node"; nodes come from calloc'd chunks, so the bit is free.
+// Returns 0 when the work stack cannot grow; the order is then incomplete.
+static int iris_tape_collect_topo(IrisTapeNode *node, uint64_t visit_epoch,
+                                  IrisTapeVec *topo) {
+  size_t len = 0;
+  if (!iris_topo_stack_push(&len, (uintptr_t)node))
+    return 0;
+  while (len > 0) {
+    uintptr_t entry = iris_topo_stack[--len];
+    IrisTapeNode *cur = (IrisTapeNode *)(entry & ~(uintptr_t)1);
+    if (entry & 1) {
+      iris_tape_vec_push(topo, cur);
+      continue;
+    }
+    if (cur->visit_epoch == visit_epoch)
+      continue;
+    cur->visit_epoch = visit_epoch;
+    if (!iris_topo_stack_push(&len, entry | 1))
+      return 0;
+    // Pushed last-first so parents[0] is walked first, as before.
+    for (int64_t i = cur->parent_count; i > 0; i--) {
+      if (cur->parents[i - 1] == 0)
+        continue;
+      IrisTapeNode *parent = iris_tape_node(cur->parents[i - 1]);
+      if (!parent)
+        iris_runtime_error(
+            "E0405",
+            "autodiff: part of this graph was overwritten before backward "
+            "reached it; more than %d operations were recorded since it was "
+            "made",
+            (int)IRIS_TAPE_REGION_NODES);
+      if (!iris_topo_stack_push(&len, (uintptr_t)parent))
+        return 0;
+    }
+  }
+  return 1;
 }
 
-static void iris_tape_accumulate(IrisTapeNode *parent, double delta,
-                                 uint64_t grad_epoch) {
-  if (!iris_is_tape_node(parent))
-    return;
-  if (parent->grad_epoch != grad_epoch) {
-    parent->grad_epoch = grad_epoch;
-    parent->grad = 0.0;
-  }
-  parent->grad += delta;
+static void iris_tape_accumulate(IrisTapeHandle to, double delta) {
+  IrisTapeNode *parent = to ? iris_tape_node(to) : NULL;
+  if (parent)
+    parent->grad += delta;
 }
 
 void *iris_tape_record(double value, const char *op, int64_t parent_count,
                        void *const *parents, const double *parent_primals) {
-  // A leaf is recorded with op "leaf" by the lowerer (ensure_taped_leaf), and
-  // is the only kind of node whose handle outlives the backward pass.
+  // A leaf is recorded with op "leaf" (src/lower/taped.rs).
   int is_leaf = (op && strcmp(op, "leaf") == 0);
-  IrisTapeNode *node = iris_tape_alloc_node(is_leaf);
-  if (!node)
-    return NULL;
-  node->magic = IRIS_TAPE_MAGIC;
+  IrisTapeNode *node = iris_tape_new_node(is_leaf);
   node->primal = value;
   node->op = op ? op : "";
   node->parent_count =
@@ -5678,41 +7905,36 @@ void *iris_tape_record(double value, const char *op, int64_t parent_count,
   node->grad = 0.0;
   node->grad_epoch = 0;
   node->visit_epoch = 0;
-
   for (int64_t i = 0; i < node->parent_count; i++) {
-    const void *parent = parents ? parents[i] : NULL;
-    node->parents[i] =
-        iris_is_tape_node(parent) ? (IrisTapeNode *)parent : NULL;
-    if (parent_primals) {
-      node->parent_primals[i] = parent_primals[i];
-    } else if (node->parents[i]) {
-      node->parent_primals[i] = node->parents[i]->primal;
-    } else {
-      node->parent_primals[i] = 0.0;
-    }
+    node->parents[i] = parents ? (IrisTapeHandle)parents[i] : 0;
+    const IrisTapeNode *parent = iris_tape_node(node->parents[i]);
+    node->parent_primals[i] = parent           ? parent->primal
+                              : parent_primals ? parent_primals[i]
+                                               : 0.0;
   }
-
-  return node;
+  return (void *)node->handle;
 }
 
 void iris_backward(void *loss) {
-  IrisTapeNode *loss_node =
-      iris_is_tape_node(loss) ? (IrisTapeNode *)loss : NULL;
+  IrisTapeNode *loss_node = iris_tape_node((IrisTapeHandle)loss);
   if (!loss_node)
-    return;
+    iris_runtime_error(
+        "E0405",
+        "autodiff: the value backward was called on is no longer recorded; "
+        "more than %d operations were recorded since it was made",
+        (int)IRIS_TAPE_REGION_NODES);
 
   // Size the topological buffer to the tape actually in use, not to the
   // ceiling. A thread that recorded 300 nodes needs one chunk's worth, not
   // 1 MB.
   size_t needed =
-      (iris_tape_chunk_count + iris_leaf_chunk_count) * IRIS_TAPE_CHUNK_NODES;
-  if (needed == 0)
-    return;
+      (iris_tape_regions[0].chunk_count + iris_tape_regions[1].chunk_count) *
+      IRIS_TAPE_CHUNK_NODES;
   if (iris_topo_buffer_cap < needed) {
     IrisTapeNode **grown = (IrisTapeNode **)realloc(
         iris_topo_buffer, needed * sizeof(IrisTapeNode *));
     if (!grown)
-      return;
+      iris_runtime_error("E0405", "autodiff: out of memory for backward");
     iris_tape_tls_arm();
     iris_topo_buffer = grown;
     iris_topo_buffer_cap = needed;
@@ -5726,7 +7948,8 @@ void iris_backward(void *loss) {
   uint64_t visit_epoch = iris_tape_next_epoch(&iris_tape_visit_epoch);
   uint64_t grad_epoch = iris_tape_next_epoch(&iris_tape_grad_epoch);
 
-  iris_tape_collect_topo(loss_node, visit_epoch, &topo);
+  if (!iris_tape_collect_topo(loss_node, visit_epoch, &topo))
+    iris_runtime_error("E0405", "autodiff: out of memory for backward");
   for (size_t i = 0; i < topo.len; i++) {
     topo.data[i]->grad = 0.0;
     topo.data[i]->grad_epoch = grad_epoch;
@@ -5734,115 +7957,68 @@ void iris_backward(void *loss) {
   loss_node->grad = 1.0;
 
   for (size_t i = topo.len; i > 0; i--) {
-    IrisTapeNode *node = topo.data[i - 1];
-    double grad = node->grad_epoch == grad_epoch ? node->grad : 0.0;
-    if (!node->op)
+    const IrisTapeNode *node = topo.data[i - 1];
+    const char *op = node->op;
+    IrisTapeHandle a = node->parents[0], b = node->parents[1];
+    double x = node->parent_primals[0], y = node->parent_primals[1];
+    double grad = node->grad;
+    if (node->parent_count == 0)
       continue;
 
-    if (strcmp(node->op, "add") == 0) {
-      for (int64_t p = 0; p < node->parent_count; p++) {
-        iris_tape_accumulate(node->parents[p], grad, grad_epoch);
-      }
-    } else if (strcmp(node->op, "sub") == 0) {
-      if (node->parent_count >= 1)
-        iris_tape_accumulate(node->parents[0], grad, grad_epoch);
+    if (strcmp(op, "add") == 0) {
+      iris_tape_accumulate(a, grad);
       if (node->parent_count >= 2)
-        iris_tape_accumulate(node->parents[1], -grad, grad_epoch);
-    } else if (strcmp(node->op, "mul") == 0) {
-      if (node->parent_count >= 2) {
-        double a = iris_tape_parent_primal(node, 0);
-        double b = iris_tape_parent_primal(node, 1);
-        iris_tape_accumulate(node->parents[0], grad * b, grad_epoch);
-        iris_tape_accumulate(node->parents[1], grad * a, grad_epoch);
-      }
-    } else if (strcmp(node->op, "div") == 0) {
-      if (node->parent_count >= 2) {
-        double a = iris_tape_parent_primal(node, 0);
-        double b = iris_tape_parent_primal(node, 1);
-        iris_tape_accumulate(node->parents[0], grad / b, grad_epoch);
-        iris_tape_accumulate(node->parents[1], -grad * a / (b * b), grad_epoch);
-      }
-    } else if (strcmp(node->op, "neg") == 0) {
-      if (node->parent_count >= 1)
-        iris_tape_accumulate(node->parents[0], -grad, grad_epoch);
-    } else if (strcmp(node->op, "sin") == 0) {
-      if (node->parent_count >= 1) {
-        double x = iris_tape_parent_primal(node, 0);
-        iris_tape_accumulate(node->parents[0], grad * cos(x), grad_epoch);
-      }
-    } else if (strcmp(node->op, "cos") == 0) {
-      if (node->parent_count >= 1) {
-        double x = iris_tape_parent_primal(node, 0);
-        iris_tape_accumulate(node->parents[0], -grad * sin(x), grad_epoch);
-      }
-    } else if (strcmp(node->op, "exp") == 0) {
-      if (node->parent_count >= 1) {
-        double x = iris_tape_parent_primal(node, 0);
-        iris_tape_accumulate(node->parents[0], grad * exp(x), grad_epoch);
-      }
-    } else if (strcmp(node->op, "log") == 0) {
-      if (node->parent_count >= 1) {
-        double x = iris_tape_parent_primal(node, 0);
-        iris_tape_accumulate(node->parents[0], grad / x, grad_epoch);
-      }
-    } else if (strcmp(node->op, "sqrt") == 0) {
-      if (node->parent_count >= 1) {
-        double x = iris_tape_parent_primal(node, 0);
-        iris_tape_accumulate(node->parents[0], grad / (2.0 * sqrt(x)),
-                             grad_epoch);
-      }
-    } else if (strcmp(node->op, "relu") == 0) {
-      if (node->parent_count >= 1) {
-        double x = iris_tape_parent_primal(node, 0);
-        iris_tape_accumulate(node->parents[0], x > 0.0 ? grad : 0.0,
-                             grad_epoch);
-      }
-    } else if (strcmp(node->op, "sigmoid") == 0) {
-      if (node->parent_count >= 1) {
-        double x = iris_tape_parent_primal(node, 0);
-        double s = 1.0 / (1.0 + exp(-x));
-        iris_tape_accumulate(node->parents[0], grad * s * (1.0 - s),
-                             grad_epoch);
-      }
-    } else if (strcmp(node->op, "tanh") == 0) {
-      if (node->parent_count >= 1) {
-        double x = iris_tape_parent_primal(node, 0);
-        double t = tanh(x);
-        iris_tape_accumulate(node->parents[0], grad * (1.0 - t * t),
-                             grad_epoch);
-      }
-    } else if (strcmp(node->op, "pow") == 0) {
-      if (node->parent_count >= 2) {
-        double base = iris_tape_parent_primal(node, 0);
-        double exponent = iris_tape_parent_primal(node, 1);
-        iris_tape_accumulate(node->parents[0],
-                             grad * exponent * pow(base, exponent - 1.0),
-                             grad_epoch);
-        iris_tape_accumulate(node->parents[1],
-                             grad * pow(base, exponent) * log(base),
-                             grad_epoch);
-      }
-    } else if (strcmp(node->op, "abs") == 0) {
-      if (node->parent_count >= 1) {
-        double x = iris_tape_parent_primal(node, 0);
-        iris_tape_accumulate(node->parents[0], grad * (x >= 0.0 ? 1.0 : -1.0),
-                             grad_epoch);
-      }
+        iris_tape_accumulate(b, grad);
+    } else if (strcmp(op, "sub") == 0) {
+      iris_tape_accumulate(a, grad);
+      if (node->parent_count >= 2)
+        iris_tape_accumulate(b, -grad);
+    } else if (strcmp(op, "mul") == 0) {
+      iris_tape_accumulate(a, grad * y);
+      iris_tape_accumulate(b, grad * x);
+    } else if (strcmp(op, "div") == 0) {
+      iris_tape_accumulate(a, grad / y);
+      iris_tape_accumulate(b, -grad * x / (y * y));
+    } else if (strcmp(op, "neg") == 0) {
+      iris_tape_accumulate(a, -grad);
+    } else if (strcmp(op, "sin") == 0) {
+      iris_tape_accumulate(a, grad * cos(x));
+    } else if (strcmp(op, "cos") == 0) {
+      iris_tape_accumulate(a, -grad * sin(x));
+    } else if (strcmp(op, "exp") == 0) {
+      iris_tape_accumulate(a, grad * exp(x));
+    } else if (strcmp(op, "log") == 0) {
+      iris_tape_accumulate(a, grad / x);
+    } else if (strcmp(op, "sqrt") == 0) {
+      iris_tape_accumulate(a, grad / (2.0 * sqrt(x)));
+    } else if (strcmp(op, "relu") == 0) {
+      iris_tape_accumulate(a, x > 0.0 ? grad : 0.0);
+    } else if (strcmp(op, "sigmoid") == 0) {
+      double s = 1.0 / (1.0 + exp(-x));
+      iris_tape_accumulate(a, grad * s * (1.0 - s));
+    } else if (strcmp(op, "tanh") == 0) {
+      double t = tanh(x);
+      iris_tape_accumulate(a, grad * (1.0 - t * t));
+    } else if (strcmp(op, "pow") == 0) {
+      if (a)
+        iris_tape_accumulate(a, grad * y * pow(x, y - 1.0));
+      if (b)
+        iris_tape_accumulate(b, grad * pow(x, y) * log(x));
+    } else if (strcmp(op, "abs") == 0) {
+      iris_tape_accumulate(a, grad * (x >= 0.0 ? 1.0 : -1.0));
     }
   }
-
-  // Recycle the intermediates for the next training step. The leaf region is
-  // deliberately untouched: the program still holds handles to those nodes
-  // and reads gradients from them after this returns. Recycling them was #48.
-  iris_tape_arena_index = 0;
 }
 
-double iris_tape_grad(void *node) {
-  IrisTapeNode *tape_node =
-      iris_is_tape_node(node) ? (IrisTapeNode *)node : NULL;
-  if (!tape_node || tape_node->grad_epoch != iris_tape_grad_epoch)
-    return 0.0;
-  return tape_node->grad;
+double iris_tape_grad(void *handle) {
+  const IrisTapeNode *node = iris_tape_node((IrisTapeHandle)handle);
+  if (!node)
+    iris_runtime_error(
+        "E0405",
+        "autodiff: the value whose gradient is read is no longer recorded; "
+        "more than %d operations were recorded since it was made",
+        (int)IRIS_TAPE_REGION_NODES);
+  return node->grad_epoch == iris_tape_grad_epoch ? node->grad : 0.0;
 }
 
 // ---------------------------------------------------------------------------
@@ -5919,24 +8095,28 @@ void iris_tensor_set_at(IrisTensor *t, double v, int32_t n, ...) {
 
 // --- Allocation / lifecycle ------------------------------------------------
 
+// The cache owns only idle buffers. A live tensor always owns its storage,
+// so destroying or restarting the cache cannot invalidate a live tensor.
+// Only exact-size blocks are reused to keep capacity accounting precise.
 typedef struct IrisMemBlock {
   void *ptr;
   size_t size;
-  int in_use;
   struct IrisMemBlock *next;
 } IrisMemBlock;
 
 static IrisMemBlock *tensor_pool_head = NULL;
 static int tensor_pool_enabled = 0;
 static size_t tensor_pool_max_bytes = 0;
+static size_t tensor_pool_cached = 0;
 static pthread_mutex_t tensor_pool_mu = PTHREAD_MUTEX_INITIALIZER;
 
 int64_t iris_tensor_pool_init(int64_t limit_bytes) {
+  if (limit_bytes < 0 || (uint64_t)limit_bytes > SIZE_MAX)
+    return -1;
   pthread_mutex_lock(&tensor_pool_mu);
   if (!tensor_pool_enabled) {
     tensor_pool_enabled = 1;
-    tensor_pool_max_bytes = (size_t)limit_bytes;
-    tensor_pool_head = NULL;
+    tensor_pool_max_bytes = limit_bytes ? (size_t)limit_bytes : SIZE_MAX;
   }
   pthread_mutex_unlock(&tensor_pool_mu);
   return 0;
@@ -5944,201 +8124,139 @@ int64_t iris_tensor_pool_init(int64_t limit_bytes) {
 
 int64_t iris_tensor_pool_destroy(void) {
   pthread_mutex_lock(&tensor_pool_mu);
-  if (tensor_pool_enabled) {
-    IrisMemBlock *curr = tensor_pool_head;
-    while (curr) {
-      IrisMemBlock *next = curr->next;
-      free(curr->ptr);
-      free(curr);
-      curr = next;
-    }
-    tensor_pool_head = NULL;
-    tensor_pool_enabled = 0;
-    tensor_pool_max_bytes = 0;
-  }
+  IrisMemBlock *idle = tensor_pool_head;
+  tensor_pool_head = NULL;
+  tensor_pool_enabled = 0;
+  tensor_pool_cached = tensor_pool_max_bytes = 0;
   pthread_mutex_unlock(&tensor_pool_mu);
+  while (idle) {
+    IrisMemBlock *next = idle->next;
+    xfree(idle->ptr);
+    free(idle);
+    idle = next;
+  }
   return 0;
 }
 
-IrisTensor *iris_tensor_alloc(int32_t ndim, const int64_t *shape) {
-  IrisTensor *t = xmalloc(sizeof(IrisTensor));
-  memset(t, 0, sizeof(*t));
-  t->ndim = ndim;
-  t->shape = xmalloc(ndim * sizeof(int64_t));
-  t->numel = 1;
-  for (int32_t i = 0; i < ndim; i++) {
-    if (shape[i] < 0) {
-      fprintf(stderr, "IRIS ML: Negative shape dimension\n");
-      iris_fatal();
-    }
-    if (shape[i] > 0 && t->numel > (INT64_MAX / shape[i])) {
-      fprintf(stderr, "IRIS ML: Tensor shape overflow\n");
-      iris_fatal();
-    }
-    t->shape[i] = shape[i];
-    t->numel *= shape[i];
+static void *tensor_buffer_alloc(size_t bytes) {
+  if (iris_active_ui_pool || !bytes)
+    return xmalloc(bytes);
+  pthread_mutex_lock(&tensor_pool_mu);
+  IrisMemBlock **link = &tensor_pool_head;
+  while (*link && (*link)->size != bytes)
+    link = &(*link)->next;
+  IrisMemBlock *block = *link;
+  if (block) {
+    *link = block->next;
+    tensor_pool_cached -= bytes;
   }
+  pthread_mutex_unlock(&tensor_pool_mu);
+  if (!block)
+    return xmalloc(bytes);
+  void *ptr = block->ptr;
+  free(block);
+  return ptr;
+}
 
-  if ((uint64_t)t->numel > (uint64_t)(SIZE_MAX / sizeof(float))) {
-    fprintf(stderr, "IRIS ML: Tensor too large\n");
+static void tensor_buffer_release(void *ptr, size_t bytes) {
+  // Frame-owned allocations cannot be kept past a frame reset.
+  if (ptr && bytes && !iris_ui_pool_any) {
+    pthread_mutex_lock(&tensor_pool_mu);
+    if (tensor_pool_enabled && bytes <= tensor_pool_max_bytes - tensor_pool_cached) {
+      IrisMemBlock *block = malloc(sizeof(*block));
+      if (block) {
+        *block = (IrisMemBlock){ptr, bytes, tensor_pool_head};
+        tensor_pool_head = block;
+        tensor_pool_cached += bytes;
+        pthread_mutex_unlock(&tensor_pool_mu);
+        return;
+      }
+    }
+    pthread_mutex_unlock(&tensor_pool_mu);
+  }
+  xfree(ptr);
+}
+
+// Validate dimensions and the byte count before allocation or copying.
+static int64_t tensor_element_count(int32_t ndim, const int64_t *shape) {
+  if (ndim < 0 || (ndim && !shape) ||
+      (uint64_t)ndim > PTRDIFF_MAX / sizeof(int64_t))
+    return -1;
+  int64_t count = 1;
+  for (int32_t i = 0; i < ndim; ++i) {
+    if (shape[i] < 0 || (shape[i] && count > INT64_MAX / shape[i]))
+      return -1;
+    count *= shape[i];
+  }
+  return (uint64_t)count <= PTRDIFF_MAX / sizeof(float) ? count : -1;
+}
+
+IrisTensor *iris_tensor_alloc(int32_t ndim, const int64_t *shape) {
+  int64_t count = tensor_element_count(ndim, shape);
+  if (count < 0) {
+    iris_runtime_error("E0404", "invalid or oversized tensor shape");
     iris_fatal();
   }
-  size_t req_bytes = (size_t)t->numel * sizeof(float);
-
-  pthread_mutex_lock(&tensor_pool_mu);
-  if (tensor_pool_enabled) {
-    IrisMemBlock *best_block = NULL;
-    IrisMemBlock *curr = tensor_pool_head;
-    while (curr) {
-      if (!curr->in_use && curr->size >= req_bytes) {
-        if (!best_block || curr->size < best_block->size) {
-          best_block = curr;
-        }
-      }
-      curr = curr->next;
-    }
-
-    if (best_block) {
-      best_block->in_use = 1;
-      t->data = best_block->ptr;
-      pthread_mutex_unlock(&tensor_pool_mu);
-      return t;
-    }
-
-    if (tensor_pool_max_bytes > 0) {
-      size_t total_cached = 0;
-      IrisMemBlock *p = tensor_pool_head;
-      while (p) {
-        total_cached += p->size;
-        p = p->next;
-      }
-
-      while (total_cached + req_bytes > tensor_pool_max_bytes) {
-        IrisMemBlock *prev = NULL;
-        IrisMemBlock *curr_evict = tensor_pool_head;
-        IrisMemBlock *to_evict = NULL;
-        IrisMemBlock *to_evict_prev = NULL;
-
-        while (curr_evict) {
-          if (!curr_evict->in_use) {
-            to_evict = curr_evict;
-            to_evict_prev = prev;
-            break;
-          }
-          prev = curr_evict;
-          curr_evict = curr_evict->next;
-        }
-
-        if (to_evict) {
-          if (to_evict_prev) {
-            to_evict_prev->next = to_evict->next;
-          } else {
-            tensor_pool_head = to_evict->next;
-          }
-          total_cached -= to_evict->size;
-          free(to_evict->ptr);
-          free(to_evict);
-        } else {
-          break;
-        }
-      }
-    }
-
-    void *ptr = malloc(req_bytes);
-    if (!ptr) {
-      fprintf(stderr, "iris: tensor pool out of memory\n");
-      iris_fatal();
-    }
-
-    IrisMemBlock *block = malloc(sizeof(IrisMemBlock));
-    if (!block) {
-      free(ptr);
-      fprintf(stderr, "iris: tensor pool out of memory\n");
-      iris_fatal();
-    }
-    block->ptr = ptr;
-    block->size = req_bytes;
-    block->in_use = 1;
-    block->next = tensor_pool_head;
-    tensor_pool_head = block;
-
-    t->data = ptr;
-    pthread_mutex_unlock(&tensor_pool_mu);
-    return t;
-  } else {
-    pthread_mutex_unlock(&tensor_pool_mu);
-    t->data = xmalloc(req_bytes);
-    return t;
-  }
+  IrisTensor *t = xcalloc(1, sizeof(*t));
+  t->ndim = ndim;
+  t->numel = count;
+  t->shape = xmalloc((size_t)ndim * sizeof(int64_t));
+  if (ndim)
+    memcpy(t->shape, shape, (size_t)ndim * sizeof(int64_t));
+  t->data = tensor_buffer_alloc((size_t)count * sizeof(float));
+  return t;
 }
 
-/* A tape edge owns its input until backward finishes or the graph is
- * discarded. Each occurrence is an edge, including both inputs of x*x. */
-static void iris_tensor_detach(IrisTensor *t) {
-  IrisTensor *a = t->ad_parent0, *b = t->ad_parent1;
-  t->ad_parent0 = t->ad_parent1 = NULL;
-  if (a)
-    iris_release_kind(a, IRIS_RC_TENSOR);
-  if (b)
-    iris_release_kind(b, IRIS_RC_TENSOR);
-}
-
-static void iris_tensor_free_node(IrisTensor *t) {
-  iris_tensor_detach(t);
-
-  pthread_mutex_lock(&tensor_pool_mu);
-  if (tensor_pool_enabled) {
-    IrisMemBlock *curr = tensor_pool_head;
-    while (curr) {
-      if (curr->ptr == t->data) {
-        curr->in_use = 0;
-        break;
-      }
-      curr = curr->next;
-    }
-
-    if (curr) {
-      pthread_mutex_unlock(&tensor_pool_mu);
-    } else {
-      pthread_mutex_unlock(&tensor_pool_mu);
-      xfree(t->data);
-    }
-  } else {
-    pthread_mutex_unlock(&tensor_pool_mu);
-    xfree(t->data);
-  }
-
+static void iris_tensor_free_one(IrisTensor *t) {
+  if (t->ad_parent0)
+    iris_release_kind(t->ad_parent0, IRIS_RC_TENSOR);
+  if (t->ad_parent1)
+    iris_release_kind(t->ad_parent1, IRIS_RC_TENSOR);
+  tensor_buffer_release(t->data, (size_t)t->numel * sizeof(float));
   xfree(t->shape);
   xfree(t->grad);
   xfree(t);
 }
 
-/* Draining a long chain of parents must not recurse through the RC stack. */
-typedef struct {
-  IrisTensor **items;
-  size_t len, cap;
-} IrisTensorPending;
-static IRIS_THREAD_LOCAL IrisTensorPending *iris_tensor_pending;
+// Tensors whose last owner went away while another tensor was being freed on
+// this thread. Freeing the end of a long autodiff chain released each parent
+// from inside its child's free, one stack frame per link, and overflowed the
+// stack (known-issues #173); a nested free now waits here and the outermost
+// free drains the queue.
+static IRIS_THREAD_LOCAL IrisTensor **iris_tensor_free_queue = NULL;
+static IRIS_THREAD_LOCAL size_t iris_tensor_free_len = 0;
+static IRIS_THREAD_LOCAL size_t iris_tensor_free_cap = 0;
+static IRIS_THREAD_LOCAL int iris_tensor_freeing = 0;
 
 void iris_tensor_free(IrisTensor *t) {
   if (!t)
     return;
-  IrisTensorPending *pending = iris_tensor_pending;
-  if (pending) {
-    if (pending->len == pending->cap) {
-      pending->cap = pending->cap ? pending->cap * 2 : 16;
-      pending->items = xrealloc(pending->items, pending->cap * sizeof(*pending->items));
+  if (iris_tensor_freeing) {
+    if (iris_tensor_free_len == iris_tensor_free_cap) {
+      size_t cap = iris_tensor_free_cap ? iris_tensor_free_cap * 2 : 64;
+      IrisTensor **grown = (IrisTensor **)realloc(
+          iris_tensor_free_queue, cap * sizeof(IrisTensor *));
+      if (!grown) {
+        iris_tensor_free_one(t); // no room to wait: free it now, as before
+        return;
+      }
+      iris_tensor_free_queue = grown;
+      iris_tensor_free_cap = cap;
     }
-    pending->items[pending->len++] = t;
+    iris_tensor_free_queue[iris_tensor_free_len++] = t;
     return;
   }
-  IrisTensorPending work = {0};
-  iris_tensor_pending = &work;
-  iris_tensor_free_node(t);
-  while (work.len)
-    iris_tensor_free_node(work.items[--work.len]);
-  iris_tensor_pending = NULL;
-  xfree(work.items);
+  iris_tensor_freeing = 1;
+  for (;;) {
+    iris_tensor_free_one(t);
+    if (iris_tensor_free_len == 0)
+      break;
+    t = iris_tensor_free_queue[--iris_tensor_free_len];
+  }
+  iris_tensor_freeing = 0;
+  free(iris_tensor_free_queue);
+  iris_tensor_free_queue = NULL;
+  iris_tensor_free_cap = 0;
 }
 
 IrisTensor *iris_tensor_zeros(int32_t ndim, const int64_t *shape) {
@@ -6195,6 +8313,8 @@ static void iris_tensor_ad_attach(IrisTensor *out, int32_t op,
       (parent1 && parent1->requires_grad)) {
     out->requires_grad = 1;
     out->ad_op = op;
+    // Edges own their operands until backward has finished with the graph.
+    // Each edge needs its own reference, even when both point to x in x*x.
     if (parent0)
       iris_retain_kind(parent0, IRIS_RC_TENSOR);
     if (parent1)
@@ -6255,7 +8375,7 @@ static IrisTensor *tensor_binop(IrisTensor *a, IrisTensor *b, int op) {
       out->data[i] = x * y;
       break;
     case 3:
-      out->data[i] = (y != 0.0f) ? x / y : 0.0f;
+      out->data[i] = x / y;
       break;
     default:
       out->data[i] = 0.0f;
@@ -6304,10 +8424,10 @@ static IrisTensor *tensor_unary(IrisTensor *t, int op) {
       out->data[i] = expf(x);
       break; // exp
     case 5:
-      out->data[i] = (x > 0.0f) ? logf(x) : -INFINITY;
+      out->data[i] = logf(x);
       break; // log
     case 6:
-      out->data[i] = (x >= 0.0f) ? sqrtf(x) : 0.0f;
+      out->data[i] = sqrtf(x);
       break; // sqrt
     case 7:
       out->data[i] = fabsf(x);
@@ -6336,22 +8456,12 @@ IrisTensor *iris_tensor_reshape(IrisTensor *t, int32_t new_ndim,
                                 const int64_t *new_shape) {
   if (!t)
     return NULL;
-  int64_t new_numel = 1;
-  for (int32_t i = 0; i < new_ndim; i++)
-    new_numel *= new_shape[i];
+  int64_t new_numel = tensor_element_count(new_ndim, new_shape);
   if (new_numel != t->numel)
     iris_runtime_error("E0404", "tensor sizes differ: %lld and %lld elements",
                        (long long)t->numel, (long long)new_numel);
 
-  IrisTensor *out = xmalloc(sizeof(IrisTensor));
-  memset(out, 0, sizeof(*out));
-  out->ndim = new_ndim;
-  out->numel = new_numel;
-  out->shape = xmalloc(new_ndim * sizeof(int64_t));
-  memcpy(out->shape, new_shape, new_ndim * sizeof(int64_t));
-  // Share a copy of the data (reshape is zero-copy semantically, but we copy
-  // for safety)
-  out->data = xmalloc(out->numel * sizeof(float));
+  IrisTensor *out = iris_tensor_alloc(new_ndim, new_shape);
   memcpy(out->data, t->data, out->numel * sizeof(float));
   return out;
 }
@@ -6359,17 +8469,46 @@ IrisTensor *iris_tensor_reshape(IrisTensor *t, int32_t new_ndim,
 // --- Transpose -------------------------------------------------------------
 // General N-dim transpose with explicit axis permutation.
 
-IrisTensor *iris_tensor_transpose(IrisTensor *t, const int32_t *axes) {
+/* `naxes` and `axes`, as codegen passes them: no axes reverses the
+ * dimensions. It took only `(t, axes)`, so the count codegen passed was
+ * read as the axes pointer (known-issues #161). */
+IrisTensor *iris_tensor_transpose(IrisTensor *t, int32_t naxes,
+                                  const int32_t *axes) {
   if (!t)
     return NULL;
   int32_t ndim = t->ndim;
+  if (ndim == 0)
+    return iris_tensor_reshape(t, 0, NULL);
+  if (naxes == 0 || !axes) {
+    int32_t *reversed = xmalloc((size_t)ndim * sizeof(int32_t));
+    for (int32_t i = 0; i < ndim; i++)
+      reversed[i] = ndim - 1 - i;
+    IrisTensor *out = iris_tensor_transpose(t, ndim, reversed);
+    xfree(reversed);
+    return out;
+  }
+  if (naxes != ndim)
+    return NULL;
 
-  // Compute new shape
+  // Check the permutation before indexing either the shape or the data.
+  uint8_t *seen = xcalloc((size_t)ndim, sizeof(*seen));
+  for (int32_t i = 0; i < ndim; i++) {
+    if (axes[i] < 0 || axes[i] >= ndim || seen[axes[i]]) {
+      xfree(seen);
+      return NULL;
+    }
+    seen[axes[i]] = 1;
+  }
+  xfree(seen);
   int64_t *new_shape = xmalloc(ndim * sizeof(int64_t));
   for (int32_t i = 0; i < ndim; i++)
     new_shape[i] = t->shape[axes[i]];
 
   IrisTensor *out = iris_tensor_alloc(ndim, new_shape);
+  if (!t->numel) {
+    xfree(new_shape);
+    return out;
+  }
 
   // Compute strides for source tensor
   int64_t *src_strides = xmalloc(ndim * sizeof(int64_t));
@@ -6440,12 +8579,10 @@ static IrisTensor *tensor_reduce(IrisTensor *t, int32_t axis, int keepdims,
   }
 
   IrisTensor *out = iris_tensor_zeros(out_ndim, out_shape);
-
-  // Compute strides
-  int64_t *strides = xmalloc(ndim * sizeof(int64_t));
-  strides[ndim - 1] = 1;
-  for (int32_t i = ndim - 2; i >= 0; i--)
-    strides[i] = strides[i + 1] * t->shape[i + 1];
+  if (!t->numel) {
+    xfree(out_shape);
+    return out;
+  }
 
   int64_t outer_size = 1, inner_size = 1;
   for (int32_t i = 0; i < axis; i++)
@@ -6489,7 +8626,6 @@ static IrisTensor *tensor_reduce(IrisTensor *t, int32_t axis, int keepdims,
       out->data[i] /= (float)axis_len;
   }
 
-  xfree(strides);
   xfree(out_shape);
   return out;
 }
@@ -6839,22 +8975,31 @@ IrisTensor *iris_tensor_einsum_single(const char *notation, IrisTensor *a) {
 
 // --- Define-by-run reverse-mode tensor autodiff ----------------------------
 
-IrisTensor *iris_tensor_from_lists(IrisList *data, IrisList *shape) {
-  if (!data || !shape || shape->len == 0)
+IrisTensor *iris_tensor_try_from_lists(IrisList *data, IrisList *shape) {
+  if (!data || !shape || !shape->len || shape->len > INT32_MAX)
     return NULL;
+  iris_list_ensure_boxed(shape);
   int32_t ndim = (int32_t)shape->len;
-  int64_t *dims = xmalloc((size_t)ndim * sizeof(int64_t));
+  int64_t *dims = xmalloc(allocation_bytes(shape->len, sizeof(int64_t)));
   for (int32_t i = 0; i < ndim; i++)
     dims[i] = iris_unbox_i64(shape->data[i]);
-  IrisTensor *tensor = iris_tensor_zeros(ndim, dims);
-  xfree(dims);
-  if (!tensor || tensor->numel != (int64_t)data->len) {
-    if (tensor)
-      iris_tensor_free(tensor);
+  int64_t count = tensor_element_count(ndim, dims);
+  if (count < 0 || (uint64_t)count != data->len) {
+    xfree(dims);
     return NULL;
   }
+  IrisTensor *tensor = iris_tensor_alloc(ndim, dims);
+  xfree(dims);
+  iris_list_ensure_boxed(data);
   for (int64_t i = 0; i < tensor->numel; i++)
     tensor->data[i] = (float)iris_unbox_f64(data->data[i]);
+  return tensor;
+}
+
+IrisTensor *iris_tensor_from_lists(IrisList *data, IrisList *shape) {
+  IrisTensor *tensor = iris_tensor_try_from_lists(data, shape);
+  if (!tensor)
+    iris_runtime_error("E0404", "type error \xe2\x80\x94 invalid tensor shape for input data");
   return tensor;
 }
 
@@ -6870,9 +9015,13 @@ IrisList *iris_tensor_to_list(IrisTensor *tensor) {
 IrisTensor *iris_tensor_tape(IrisTensor *tensor) {
   if (!tensor)
     return NULL;
-  iris_tensor_detach(tensor);
+  if (tensor->ad_parent0)
+    iris_release_kind(tensor->ad_parent0, IRIS_RC_TENSOR);
+  if (tensor->ad_parent1)
+    iris_release_kind(tensor->ad_parent1, IRIS_RC_TENSOR);
   tensor->requires_grad = 1;
   tensor->ad_op = IRIS_TAD_LEAF;
+  tensor->ad_parent0 = tensor->ad_parent1 = NULL;
   return tensor;
 }
 
@@ -6893,24 +9042,96 @@ typedef struct {
   size_t cap;
 } IrisTensorTopo;
 
-static int iris_tensor_topo_contains(IrisTensorTopo *topo, IrisTensor *tensor) {
-  for (size_t i = 0; i < topo->len; i++)
-    if (topo->data[i] == tensor)
-      return 1;
-  return 0;
+// Open-addressing set of the tensors already walked. It replaces a scan of
+// the whole order for every node, which made backward quadratic in the length
+// of the graph (known-issues #173).
+typedef struct {
+  IrisTensor **slots;
+  size_t cap; // a power of two, or 0
+  size_t len;
+} IrisTensorSeen;
+
+static size_t iris_tensor_seen_slot(const IrisTensor *tensor, size_t mask) {
+  uint64_t x = (uint64_t)(uintptr_t)tensor;
+  x ^= x >> 33;
+  x *= 0xff51afd7ed558ccdULL;
+  x ^= x >> 33;
+  return (size_t)x & mask;
 }
 
-static void iris_tensor_topo_collect(IrisTensor *tensor, IrisTensorTopo *topo) {
-  if (!tensor || !tensor->requires_grad ||
-      iris_tensor_topo_contains(topo, tensor))
-    return;
-  iris_tensor_topo_collect(tensor->ad_parent0, topo);
-  iris_tensor_topo_collect(tensor->ad_parent1, topo);
+// 1 if `tensor` was added, 0 if it was already there.
+static int iris_tensor_seen_insert(IrisTensorSeen *seen, IrisTensor *tensor) {
+  if ((seen->len + 1) * 2 > seen->cap) {
+    size_t cap = seen->cap ? seen->cap * 2 : 64;
+    IrisTensor **slots = xcalloc(cap, sizeof(IrisTensor *));
+    for (size_t i = 0; i < seen->cap; i++) {
+      IrisTensor *old = seen->slots[i];
+      if (!old)
+        continue;
+      size_t j = iris_tensor_seen_slot(old, cap - 1);
+      while (slots[j])
+        j = (j + 1) & (cap - 1);
+      slots[j] = old;
+    }
+    xfree(seen->slots);
+    seen->slots = slots;
+    seen->cap = cap;
+  }
+  size_t mask = seen->cap - 1;
+  size_t i = iris_tensor_seen_slot(tensor, mask);
+  while (seen->slots[i]) {
+    if (seen->slots[i] == tensor)
+      return 0;
+    i = (i + 1) & mask;
+  }
+  seen->slots[i] = tensor;
+  seen->len++;
+  return 1;
+}
+
+static void iris_tensor_topo_append(IrisTensorTopo *topo, IrisTensor *tensor) {
   if (topo->len == topo->cap) {
     topo->cap = topo->cap ? topo->cap * 2 : 32;
     topo->data = xrealloc(topo->data, topo->cap * sizeof(IrisTensor *));
   }
   topo->data[topo->len++] = tensor;
+}
+
+// Every tensor `tensor` depends on, each once, each after its parents. A loop
+// with its own stack rather than recursion, so a long chain cannot overflow
+// the thread's stack (known-issues #173). An entry with the low bit set means
+// "the parents are done, emit the tensor"; tensors are heap-allocated, so the
+// bit is free.
+static void iris_tensor_topo_collect(IrisTensor *tensor, IrisTensorTopo *topo) {
+  IrisTensorSeen seen = {0};
+  uintptr_t *stack = NULL;
+  size_t len = 0, cap = 0;
+#define IRIS_TENSOR_TOPO_PUSH(entry)                                           \
+  do {                                                                         \
+    if (len == cap) {                                                          \
+      cap = cap ? cap * 2 : 64;                                                \
+      stack = xrealloc(stack, cap * sizeof(uintptr_t));                        \
+    }                                                                          \
+    stack[len++] = (entry);                                                    \
+  } while (0)
+  IRIS_TENSOR_TOPO_PUSH((uintptr_t)tensor);
+  while (len > 0) {
+    uintptr_t entry = stack[--len];
+    IrisTensor *cur = (IrisTensor *)(entry & ~(uintptr_t)1);
+    if (entry & 1) {
+      iris_tensor_topo_append(topo, cur);
+      continue;
+    }
+    if (!cur || !cur->requires_grad || !iris_tensor_seen_insert(&seen, cur))
+      continue;
+    IRIS_TENSOR_TOPO_PUSH(entry | 1);
+    // Pushed last-first so ad_parent0 is walked first, as before.
+    IRIS_TENSOR_TOPO_PUSH((uintptr_t)cur->ad_parent1);
+    IRIS_TENSOR_TOPO_PUSH((uintptr_t)cur->ad_parent0);
+  }
+#undef IRIS_TENSOR_TOPO_PUSH
+  xfree(stack);
+  xfree(seen.slots);
 }
 
 static void iris_tensor_grad_add(IrisTensor *tensor, int64_t index,
@@ -6956,7 +9177,7 @@ int64_t iris_tensor_backward(IrisTensor *loss) {
         } else if (node->ad_op == IRIS_TAD_MUL) {
           iris_tensor_grad_add(a, i, g * b->data[i]);
           iris_tensor_grad_add(b, i, g * a->data[i]);
-        } else if (b->data[i] != 0.0f) {
+        } else {
           iris_tensor_grad_add(a, i, g / b->data[i]);
           iris_tensor_grad_add(b, i,
                                -g * a->data[i] / (b->data[i] * b->data[i]));
@@ -6994,10 +9215,10 @@ int64_t iris_tensor_backward(IrisTensor *loss) {
           local = expf(x);
           break;
         case IRIS_TAD_LOG:
-          local = x != 0.0f ? 1.0f / x : 0.0f;
+          local = 1.0f / x;
           break;
         case IRIS_TAD_SQRT:
-          local = x > 0.0f ? 0.5f / sqrtf(x) : 0.0f;
+          local = 0.5f / sqrtf(x);
           break;
         case IRIS_TAD_ABS:
           local = x >= 0.0f ? 1.0f : -1.0f;
@@ -7073,12 +9294,38 @@ int64_t iris_now_ms(void) {
 #endif
 }
 
-void iris_sleep_ms(int64_t ms) {
+/* Microseconds of a clock that never goes back, for measuring how long
+ * something takes. Where it starts means nothing. */
+int64_t iris_clock_us(void) {
 #ifdef _WIN32
-  Sleep((DWORD)ms);
+  LARGE_INTEGER now, rate;
+  QueryPerformanceFrequency(&rate);
+  QueryPerformanceCounter(&now);
+  return now.QuadPart / rate.QuadPart * 1000000 +
+         now.QuadPart % rate.QuadPart * 1000000 / rate.QuadPart;
 #else
-  usleep((useconds_t)(ms * 1000));
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000000 + (int64_t)ts.tv_nsec / 1000;
 #endif
+}
+
+void iris_sleep_ms(int64_t ms) {
+  /* The system calls take no more than some days, or a second. */
+#ifdef _WIN32
+  const int64_t most = 86400000;
+#else
+  const int64_t most = 999;
+#endif
+  do {
+    int64_t part = ms < 0 ? 0 : ms > most ? most : ms;
+#ifdef _WIN32
+    Sleep((DWORD)part);
+#else
+    usleep((useconds_t)(part * 1000));
+#endif
+    ms -= part;
+  } while (ms > 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -7156,25 +9403,23 @@ static IrisTensor *iris_mlrt_tensor_from_pair(IrisVal *pair) {
   IrisVal *shape_val = iris_get_element(pair, 1);
   IrisList *data = iris_unbox_list(data_val);
   IrisList *shape_list = iris_unbox_list(shape_val);
+  /* No dimensions at all is a single number. */
   int64_t ndim64 = iris_list_len(shape_list);
-  if (ndim64 <= 0 || ndim64 > INT32_MAX)
+  if (ndim64 > INT32_MAX)
     return NULL;
 
   int32_t ndim = (int32_t)ndim64;
-  int64_t *shape = (int64_t *)xmalloc(sizeof(int64_t) * (size_t)ndim);
+  int64_t *shape = xmalloc(allocation_bytes(ndim64, sizeof(int64_t)));
   for (int32_t i = 0; i < ndim; i++) {
     shape[i] = iris_unbox_i64(iris_list_get(shape_list, i));
   }
 
-  IrisTensor *tensor = iris_tensor_alloc(ndim, shape);
-  xfree(shape);
-  if (!tensor)
-    return NULL;
-
-  if (iris_list_len(data) != tensor->numel) {
-    iris_tensor_free(tensor);
+  if (tensor_element_count(ndim, shape) != iris_list_len(data)) {
+    xfree(shape);
     return NULL;
   }
+  IrisTensor *tensor = iris_tensor_alloc(ndim, shape);
+  xfree(shape);
 
   for (int64_t i = 0; i < tensor->numel; i++) {
     tensor->data[i] = (float)iris_unbox_f64(iris_list_get(data, i));
@@ -7238,6 +9483,28 @@ static IrisVal *iris_mlrt_run_single(int64_t handle, IrisVal *input,
   return result;
 }
 
+static void iris_mlrt_free_tensors(IrisTensor **tensors, int64_t n) {
+  for (int64_t i = 0; i < n; i++) {
+    if (tensors[i])
+      iris_tensor_free(tensors[i]);
+  }
+  xfree(tensors);
+}
+
+/* Native tensors for every item of a list<MLTensor>, or NULL when any item
+ * cannot form one. The runtimes are never handed a NULL input. */
+static IrisTensor **iris_mlrt_tensors_from_list(IrisList *list, int64_t n) {
+  IrisTensor **tensors = (IrisTensor **)xmalloc(sizeof(IrisTensor *) * (size_t)n);
+  for (int64_t i = 0; i < n; i++) {
+    tensors[i] = iris_mlrt_tensor_from_pair(iris_list_get(list, i));
+    if (!tensors[i]) {
+      iris_mlrt_free_tensors(tensors, i);
+      return NULL;
+    }
+  }
+  return tensors;
+}
+
 static IrisList *iris_mlrt_run_multi(int64_t handle, IrisList *inputs_list,
                                      IrisMlRunFn run_fn) {
   if (handle == 0 || !run_fn || !inputs_list) {
@@ -7248,22 +9515,16 @@ static IrisList *iris_mlrt_run_multi(int64_t handle, IrisList *inputs_list,
     return iris_list_new();
   }
 
-  IrisTensor **inputs_array =
-      (IrisTensor **)xmalloc(sizeof(IrisTensor *) * (size_t)n_inputs);
-  for (int64_t i = 0; i < n_inputs; i++) {
-    inputs_array[i] = iris_mlrt_tensor_from_pair(iris_list_get(inputs_list, i));
-  }
+  IrisTensor **inputs_array = iris_mlrt_tensors_from_list(inputs_list, n_inputs);
+  if (!inputs_array)
+    return iris_list_new();
 
   IrisTensor **outputs_array = NULL;
   size_t n_outputs = 0;
   int rc = run_fn((void *)(intptr_t)handle, inputs_array, (size_t)n_inputs,
                   &outputs_array, &n_outputs);
 
-  for (int64_t i = 0; i < n_inputs; i++) {
-    if (inputs_array[i])
-      iris_tensor_free(inputs_array[i]);
-  }
-  xfree(inputs_array);
+  iris_mlrt_free_tensors(inputs_array, n_inputs);
 
   IrisList *out_list = iris_list_new();
   if (rc == 0 && outputs_array && n_outputs > 0) {
@@ -7332,14 +9593,8 @@ static fn_iris_pytorch_run p_iris_pytorch_run = NULL;
 static fn_iris_pytorch_free p_iris_pytorch_free = NULL;
 static fn_iris_pytorch_train_step p_iris_pytorch_train_step = NULL;
 
-/* Returns 1 when the LibTorch plugin is loaded and usable, 0 otherwise.
- * Caches both outcomes so the warning is printed at most once. */
-static int iris_torch_available(void) {
-  iris_sandbox_require_ffi("iris_torch_plugin");
-  static int state = -1; /* -1 unknown, 0 unavailable, 1 ready */
-  if (state >= 0)
-    return state;
-
+/* Find the LibTorch plugin and its functions: 1 when it is usable. */
+static int iris_torch_load(void) {
   static const char *const candidates[] = {
 #ifdef _WIN32
       "iris_torch_plugin.dll",
@@ -7367,7 +9622,6 @@ static int iris_torch_available(void) {
             "built once against your LibTorch install and placed next to the "
             "binary or on the library search path. "
             "See docs/ml-backends.md.\n");
-    state = 0;
     return 0;
   }
 
@@ -7383,18 +9637,35 @@ static int iris_torch_available(void) {
       (fn_iris_pytorch_free)IRIS_TORCH_SYM("iris_pytorch_free");
   p_iris_pytorch_train_step =
       (fn_iris_pytorch_train_step)IRIS_TORCH_SYM("iris_pytorch_train_step");
+  // Older plugins resolve the allocator themselves.
+  typedef void (*SetTensorAllocator)(IrisTensor *(*)(int32_t, const int64_t *));
+  SetTensorAllocator set_allocator =
+      (SetTensorAllocator)IRIS_TORCH_SYM("iris_pytorch_set_allocator");
+  if (set_allocator)
+    set_allocator(iris_tensor_alloc);
 #undef IRIS_TORCH_SYM
 
   if (!p_iris_pytorch_load || !p_iris_pytorch_run || !p_iris_pytorch_free ||
       !p_iris_pytorch_train_step) {
     fprintf(stderr, "iris: LibTorch plugin is missing required symbols — "
                     "rebuild it against this version of IRIS.\n");
-    state = 0;
     return 0;
   }
-
-  state = 1;
   return 1;
+}
+
+/* Whether the LibTorch plugin is usable. The first caller looks for it, once,
+ * while the others wait: they must not see half of its functions. */
+static int iris_torch_available(void) {
+  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+  static int state = -1; /* -1 unknown, 0 unavailable, 1 ready */
+  iris_sandbox_require_ffi("iris_torch_plugin");
+  pthread_mutex_lock(&mu);
+  if (state < 0)
+    state = iris_torch_load();
+  int ready = state;
+  pthread_mutex_unlock(&mu);
+  return ready;
 }
 
 IRIS_EXPORT int64_t iris_mlrt_pytorch_load(const char *model_path) {
@@ -7425,49 +9696,66 @@ IRIS_EXPORT IrisList *iris_mlrt_pytorch_run_multi(int64_t model,
   return iris_mlrt_run_multi(model, inputs_list, p_iris_pytorch_run);
 }
 
+/* The loss, or NaN when the step fails: 0 would be a perfect one. */
 IRIS_EXPORT double iris_mlrt_pytorch_train_step(int64_t model,
                                                 IrisList *inputs_list,
                                                 IrisList *targets_list,
                                                 double lr) {
   if (!iris_torch_available())
-    return 0.0;
+    return NAN;
   if (model == 0 || !inputs_list || !targets_list) {
-    return 0.0;
+    return NAN;
   }
   int64_t n_inputs = iris_list_len(inputs_list);
   int64_t n_targets = iris_list_len(targets_list);
   if (n_inputs <= 0 || n_targets <= 0)
-    return 0.0;
+    return NAN;
 
-  IrisTensor **inputs_array =
-      (IrisTensor **)xmalloc(sizeof(IrisTensor *) * (size_t)n_inputs);
-  for (int64_t i = 0; i < n_inputs; i++) {
-    inputs_array[i] = iris_mlrt_tensor_from_pair(iris_list_get(inputs_list, i));
-  }
-
+  IrisTensor **inputs_array = iris_mlrt_tensors_from_list(inputs_list, n_inputs);
+  if (!inputs_array)
+    return NAN;
   IrisTensor **targets_array =
-      (IrisTensor **)xmalloc(sizeof(IrisTensor *) * (size_t)n_targets);
-  for (int64_t i = 0; i < n_targets; i++) {
-    targets_array[i] =
-        iris_mlrt_tensor_from_pair(iris_list_get(targets_list, i));
+      iris_mlrt_tensors_from_list(targets_list, n_targets);
+  if (!targets_array) {
+    iris_mlrt_free_tensors(inputs_array, n_inputs);
+    return NAN;
   }
 
   double loss = p_iris_pytorch_train_step((void *)(intptr_t)model, inputs_array,
                                           (size_t)n_inputs, targets_array,
                                           (size_t)n_targets, lr);
 
-  for (int64_t i = 0; i < n_inputs; i++) {
-    if (inputs_array[i])
-      iris_tensor_free(inputs_array[i]);
-  }
-  xfree(inputs_array);
-  for (int64_t i = 0; i < n_targets; i++) {
-    if (targets_array[i])
-      iris_tensor_free(targets_array[i]);
-  }
-  xfree(targets_array);
-
+  iris_mlrt_free_tensors(inputs_array, n_inputs);
+  iris_mlrt_free_tensors(targets_array, n_targets);
   return loss;
+}
+
+/* The interpreter's entry points to the LibTorch plugin, whose functions are
+ * resolved above and private to this file. They take native tensors the
+ * caller owns and leave *outputs NULL and *n_outputs 0 when nothing ran. */
+IRIS_EXPORT int iris_mlrt_pytorch_run_tensors(int64_t model,
+                                              IrisTensor **inputs,
+                                              size_t n_inputs,
+                                              IrisTensor ***outputs,
+                                              size_t *n_outputs) {
+  if (!outputs || !n_outputs)
+    return -1;
+  *outputs = NULL;
+  *n_outputs = 0;
+  if (model == 0 || !inputs || n_inputs == 0 || !iris_torch_available())
+    return -1;
+  return p_iris_pytorch_run((void *)(intptr_t)model, inputs, n_inputs, outputs,
+                            n_outputs);
+}
+
+IRIS_EXPORT double iris_mlrt_pytorch_train_step_tensors(
+    int64_t model, IrisTensor **inputs, size_t n_inputs, IrisTensor **targets,
+    size_t n_targets, double lr) {
+  if (model == 0 || !inputs || !targets || n_inputs == 0 || n_targets == 0 ||
+      !iris_torch_available())
+    return NAN;
+  return p_iris_pytorch_train_step((void *)(intptr_t)model, inputs, n_inputs,
+                                   targets, n_targets, lr);
 }
 
 IRIS_EXPORT int64_t iris_mlrt_tf_load(const char *model_path) {
@@ -7553,187 +9841,268 @@ IrisVal *iris_closure_get_capture(IrisVal *closure, int idx) {
 /*  Terminal / Interactive Input                                            */
 /* ======================================================================== */
 
+/* One key of the terminal at once, or else one byte of the input: -1 at its
+ * end. On Windows, a key without a character is its scan code below zero. */
 int64_t iris_read_key(void) {
+  fflush(stdout);
 #if defined(__wasm__)
-  /* WASM: terminal raw mode not available; use getchar */
-  int c = getchar();
-  return (int64_t)c;
+  return (int64_t)getchar();
 #elif defined(_WIN32)
-  /* Windows: use _getch() — no echo, no Enter needed */
+  DWORD mode;
+  if (!GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode))
+    return (int64_t)getchar();
   int c = _getch();
-  /* Extended keys (arrows, F-keys) produce 0 or 224 prefix */
-  if (c == 0 || c == 224) {
-    int ext = _getch();
-    /* Encode as -(ext) to distinguish from regular keys */
-    return -(int64_t)ext;
-  }
-  return (int64_t)c;
+  return c == 0 || c == 224 ? -(int64_t)_getch() : (int64_t)c;
 #else
-  /* POSIX: switch tty to raw mode, read one byte, restore */
   struct termios old, raw;
-  tcgetattr(STDIN_FILENO, &old);
-  raw = old;
-  raw.c_lflag &= ~(ICANON | ECHO);
-  raw.c_cc[VMIN] = 1;
-  raw.c_cc[VTIME] = 0;
-  tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+  int terminal = tcgetattr(STDIN_FILENO, &old) == 0;
+  if (terminal) {
+    raw = old;
+    raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+    tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+  }
   int c = getchar();
-  tcsetattr(STDIN_FILENO, TCSANOW, &old);
+  if (terminal)
+    tcsetattr(STDIN_FILENO, TCSANOW, &old);
   return (int64_t)c;
 #endif
 }
 
+/* A line that the terminal does not show while it is typed. */
 char *iris_read_password(const char *prompt) {
   if (prompt && *prompt)
     fputs(prompt, stdout);
   fflush(stdout);
-
-  size_t cap = 256, len = 0;
-  char *buf = (char *)xmalloc(cap);
-
-#if defined(__wasm__)
-  /* WASM: no echo-toggle; just read line from stdin */
-  {
-    int c;
-    while ((c = getchar()) != '\n' && c != EOF) {
-      if (c == 127 && len > 0) {
-        len--;
-        continue;
-      }
-      if (len + 1 >= cap) {
-        cap *= 2;
-        buf = (char *)xrealloc(buf, cap);
-      }
-      buf[len++] = (char)c;
-    }
+  char *line = NULL;
+#if defined(_WIN32)
+  line = win_console_line(1);
+  if (line)
+    line[strcspn(line, "\r\n")] = '\0';
+#elif !defined(__wasm__)
+  struct termios old, hidden;
+  int terminal = tcgetattr(STDIN_FILENO, &old) == 0;
+  if (terminal) {
+    hidden = old;
+    hidden.c_lflag &= ~(tcflag_t)ECHO;
+    tcsetattr(STDIN_FILENO, TCSANOW, &hidden);
   }
-#elif defined(_WIN32)
-  int c;
-  while ((c = _getch()) != '\r' && c != '\n' && c != EOF) {
-    if (c == '\b' && len > 0) {
-      len--;
-      continue;
-    }
-    if (c == '\b')
-      continue;
-    if (len + 1 >= cap) {
-      cap *= 2;
-      buf = (char *)xrealloc(buf, cap);
-    }
-    buf[len++] = (char)c;
-  }
-#else
-  struct termios old, noecho;
-  tcgetattr(STDIN_FILENO, &old);
-  noecho = old;
-  noecho.c_lflag &= ~ECHO;
-  tcsetattr(STDIN_FILENO, TCSANOW, &noecho);
-  int c;
-  while ((c = getchar()) != '\n' && c != EOF) {
-    if (c == 127 && len > 0) {
-      len--;
-      continue;
-    }
-    if (len + 1 >= cap) {
-      cap *= 2;
-      buf = (char *)xrealloc(buf, cap);
-    }
-    buf[len++] = (char)c;
-  }
-  tcsetattr(STDIN_FILENO, TCSANOW, &old);
 #endif
-  buf[len] = '\0';
-  putchar('\n');
-  return buf;
+  if (!line)
+    line = read_stdin_line();
+#if !defined(_WIN32) && !defined(__wasm__)
+  if (terminal) {
+    tcsetattr(STDIN_FILENO, TCSANOW, &old);
+    putchar('\n'); /* the Enter key was not shown; a Windows console shows it */
+  }
+#endif
+  char *text = xstrdup(line ? line : "");
+  free(line);
+  return text;
 }
 
-void iris_term_clear(void) {
+/* Returns 0: the builtin gives back an `i64`. */
+int64_t iris_term_clear(void) {
 #ifdef _WIN32
-  HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-  CONSOLE_SCREEN_BUFFER_INFO csbi;
-  GetConsoleScreenBufferInfo(h, &csbi);
-  DWORD cells = csbi.dwSize.X * csbi.dwSize.Y, written;
-  COORD origin = {0, 0};
-  FillConsoleOutputCharacter(h, ' ', cells, origin, &written);
-  FillConsoleOutputAttribute(h, csbi.wAttributes, cells, origin, &written);
-  SetConsoleCursorPosition(h, origin);
-#else
+  if (!win_takes_escapes()) {
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (!GetConsoleScreenBufferInfo(h, &csbi))
+      return 0;
+    DWORD cells = csbi.dwSize.X * csbi.dwSize.Y, written;
+    COORD origin = {0, 0};
+    FillConsoleOutputCharacter(h, ' ', cells, origin, &written);
+    FillConsoleOutputAttribute(h, csbi.wAttributes, cells, origin, &written);
+    SetConsoleCursorPosition(h, origin);
+    return 0;
+  }
+#endif
   fputs("\033[2J\033[H", stdout);
   fflush(stdout);
-#endif
+  return 0;
 }
 
-void iris_term_cursor(int64_t row, int64_t col) {
+/* Returns 0: the builtin gives back an `i64`. */
+int64_t iris_term_cursor(int64_t row, int64_t col) {
 #ifdef _WIN32
-  COORD pos = {(SHORT)(col - 1), (SHORT)(row - 1)};
-  SetConsoleCursorPosition(GetStdHandle(STD_OUTPUT_HANDLE), pos);
-#else
+  if (!win_takes_escapes()) {
+    COORD pos = {(SHORT)(col - 1), (SHORT)(row - 1)};
+    SetConsoleCursorPosition(GetStdHandle(STD_OUTPUT_HANDLE), pos);
+    return 0;
+  }
+#endif
   printf("\033[%lld;%lldH", (long long)row, (long long)col);
   fflush(stdout);
-#endif
+  return 0;
 }
 
-void iris_term_show_cursor(int show) {
+/* Returns 0: the builtin gives back an `i64`. */
+int64_t iris_term_show_cursor(int64_t show) {
 #ifdef _WIN32
   CONSOLE_CURSOR_INFO ci;
-  GetConsoleCursorInfo(GetStdHandle(STD_OUTPUT_HANDLE), &ci);
-  ci.bVisible = show ? TRUE : FALSE;
-  SetConsoleCursorInfo(GetStdHandle(STD_OUTPUT_HANDLE), &ci);
-#else
+  if (!win_takes_escapes()) {
+    if (GetConsoleCursorInfo(GetStdHandle(STD_OUTPUT_HANDLE), &ci)) {
+      ci.bVisible = show ? TRUE : FALSE;
+      SetConsoleCursorInfo(GetStdHandle(STD_OUTPUT_HANDLE), &ci);
+    }
+    return 0;
+  }
+#endif
   fputs(show ? "\033[?25h" : "\033[?25l", stdout);
   fflush(stdout);
-#endif
+  return 0;
 }
 
-void iris_term_set_color(int64_t fg, int64_t bg) {
+/* Returns 0: the builtin gives back an `i64`. */
+int64_t iris_term_set_color(int64_t fg, int64_t bg) {
   /* ANSI 256-color: foreground=38;5;N, background=48;5;N */
+#ifdef _WIN32
+  win_takes_escapes();
+#endif
   if (fg >= 0)
     printf("\033[38;5;%lldm", (long long)fg);
   if (bg >= 0)
     printf("\033[48;5;%lldm", (long long)bg);
   fflush(stdout);
+  return 0;
 }
 
-void iris_term_reset(void) {
+/* Returns 0: the builtin gives back an `i64`. */
+int64_t iris_term_reset(void) {
   fputs("\033[0m", stdout);
   fflush(stdout);
+  return 0;
 }
 
-int64_t iris_term_rows(void) {
+/* The size of the terminal: 24 rows of 80 when the output is none. */
+static int64_t term_size(int columns) {
 #if defined(__wasm__)
-  return 24; /* fallback */
 #elif defined(_WIN32)
   CONSOLE_SCREEN_BUFFER_INFO csbi;
-  GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi);
-  return csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
+  if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi))
+    return columns ? csbi.srWindow.Right - csbi.srWindow.Left + 1
+                   : csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
 #else
   struct winsize w;
-  ioctl(STDOUT_FILENO, TIOCGWINSZ, &w);
-  return (int64_t)w.ws_row;
+  if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &w) == 0 && w.ws_row > 0 && w.ws_col > 0)
+    return columns ? w.ws_col : w.ws_row;
 #endif
+  return columns ? 80 : 24;
 }
 
-int64_t iris_term_cols(void) {
-#if defined(__wasm__)
-  return 80; /* fallback */
-#elif defined(_WIN32)
-  CONSOLE_SCREEN_BUFFER_INFO csbi;
-  GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi);
-  return csbi.srWindow.Right - csbi.srWindow.Left + 1;
-#else
-  struct winsize w;
-  ioctl(STDOUT_FILENO, TIOCGWINSZ, &w);
-  return (int64_t)w.ws_col;
-#endif
-}
+int64_t iris_term_rows(void) { return term_size(0); }
+
+int64_t iris_term_cols(void) { return term_size(1); }
 
 /* ======================================================================== */
 /*  UDP / TCP Networking                                                     */
 /* ======================================================================== */
 
-/* Forward declaration — defined in TCP section below. */
+/* Forward declarations — Winsock lazy loader defined below. */
 #ifdef _WIN32
+static inline uint16_t iris_bswap16(uint16_t x) {
+  return (uint16_t)((x << 8) | (x >> 8));
+}
+static inline uint32_t iris_bswap32(uint32_t x) {
+  return ((x & 0x000000ffU) << 24) | ((x & 0x0000ff00U) << 8) |
+         ((x & 0x00ff0000U) >> 8) | ((x & 0xff000000U) >> 24);
+}
+static int iris_load_ws2(void);
 static void ensure_wsa(void);
+
+typedef int(WSAAPI *iris_fn_WSAStartup_t)(WORD, LPWSADATA);
+typedef SOCKET(WSAAPI *iris_fn_socket_t)(int, int, int);
+typedef int(WSAAPI *iris_fn_closesocket_t)(SOCKET);
+typedef int(WSAAPI *iris_fn_bind_t)(SOCKET, const struct sockaddr *, int);
+typedef int(WSAAPI *iris_fn_listen_t)(SOCKET, int);
+typedef SOCKET(WSAAPI *iris_fn_accept_t)(SOCKET, struct sockaddr *, int *);
+typedef int(WSAAPI *iris_fn_connect_t)(SOCKET, const struct sockaddr *, int);
+typedef int(WSAAPI *iris_fn_send_t)(SOCKET, const char *, int, int);
+typedef int(WSAAPI *iris_fn_recv_t)(SOCKET, char *, int, int);
+typedef int(WSAAPI *iris_fn_sendto_t)(SOCKET, const char *, int, int,
+                                      const struct sockaddr *, int);
+typedef int(WSAAPI *iris_fn_recvfrom_t)(SOCKET, char *, int, int,
+                                        struct sockaddr *, int *);
+typedef int(WSAAPI *iris_fn_setsockopt_t)(SOCKET, int, int, const char *, int);
+typedef int(WSAAPI *iris_fn_shutdown_t)(SOCKET, int);
+typedef int(WSAAPI *iris_fn_getaddrinfo_t)(PCSTR, PCSTR, const ADDRINFOA *,
+                                           PADDRINFOA *);
+typedef void(WSAAPI *iris_fn_freeaddrinfo_t)(PADDRINFOA);
+typedef int(WSAAPI *iris_fn_inet_pton_t)(INT, PCSTR, PVOID);
+typedef PCSTR(WSAAPI *iris_fn_inet_ntop_t)(INT, const VOID *, PSTR, size_t);
+typedef int(WSAAPI *iris_fn_getpeername_t)(SOCKET, struct sockaddr *, int *);
+typedef int(WSAAPI *iris_fn_WSAPoll_t)(WSAPOLLFD *, ULONG, INT);
+
+static pthread_mutex_t iris_ws2_mu = PTHREAD_MUTEX_INITIALIZER;
+static int iris_ws2_state = 0; /* 0 = unloaded, 1 = ok, -1 = failed */
+static iris_fn_WSAStartup_t p_WSAStartup = NULL;
+static iris_fn_socket_t p_socket = NULL;
+static iris_fn_closesocket_t p_closesocket = NULL;
+static iris_fn_bind_t p_bind = NULL;
+static iris_fn_listen_t p_listen = NULL;
+static iris_fn_accept_t p_accept = NULL;
+static iris_fn_connect_t p_connect = NULL;
+static iris_fn_send_t p_send = NULL;
+static iris_fn_recv_t p_recv = NULL;
+static iris_fn_sendto_t p_sendto = NULL;
+static iris_fn_recvfrom_t p_recvfrom = NULL;
+static iris_fn_setsockopt_t p_setsockopt = NULL;
+static iris_fn_shutdown_t p_shutdown = NULL;
+static iris_fn_getaddrinfo_t p_getaddrinfo = NULL;
+static iris_fn_freeaddrinfo_t p_freeaddrinfo = NULL;
+static iris_fn_inet_pton_t p_inet_pton = NULL;
+static iris_fn_inet_ntop_t p_inet_ntop = NULL;
+static iris_fn_getpeername_t p_getpeername = NULL;
+static iris_fn_WSAPoll_t p_WSAPoll = NULL;
+
+static int iris_load_ws2(void) {
+  pthread_mutex_lock(&iris_ws2_mu);
+  if (iris_ws2_state != 0) {
+    int ok = (iris_ws2_state == 1);
+    pthread_mutex_unlock(&iris_ws2_mu);
+    return ok;
+  }
+  HMODULE mod = LoadLibraryA("ws2_32.dll");
+  if (!mod) {
+    iris_ws2_state = -1;
+    pthread_mutex_unlock(&iris_ws2_mu);
+    return 0;
+  }
+  p_WSAStartup =
+      (iris_fn_WSAStartup_t)(void *)GetProcAddress(mod, "WSAStartup");
+  p_socket = (iris_fn_socket_t)(void *)GetProcAddress(mod, "socket");
+  p_closesocket =
+      (iris_fn_closesocket_t)(void *)GetProcAddress(mod, "closesocket");
+  p_bind = (iris_fn_bind_t)(void *)GetProcAddress(mod, "bind");
+  p_listen = (iris_fn_listen_t)(void *)GetProcAddress(mod, "listen");
+  p_accept = (iris_fn_accept_t)(void *)GetProcAddress(mod, "accept");
+  p_connect = (iris_fn_connect_t)(void *)GetProcAddress(mod, "connect");
+  p_send = (iris_fn_send_t)(void *)GetProcAddress(mod, "send");
+  p_recv = (iris_fn_recv_t)(void *)GetProcAddress(mod, "recv");
+  p_sendto = (iris_fn_sendto_t)(void *)GetProcAddress(mod, "sendto");
+  p_recvfrom = (iris_fn_recvfrom_t)(void *)GetProcAddress(mod, "recvfrom");
+  p_setsockopt =
+      (iris_fn_setsockopt_t)(void *)GetProcAddress(mod, "setsockopt");
+  p_shutdown = (iris_fn_shutdown_t)(void *)GetProcAddress(mod, "shutdown");
+  p_getaddrinfo =
+      (iris_fn_getaddrinfo_t)(void *)GetProcAddress(mod, "getaddrinfo");
+  p_freeaddrinfo =
+      (iris_fn_freeaddrinfo_t)(void *)GetProcAddress(mod, "freeaddrinfo");
+  p_inet_pton = (iris_fn_inet_pton_t)(void *)GetProcAddress(mod, "inet_pton");
+  p_inet_ntop = (iris_fn_inet_ntop_t)(void *)GetProcAddress(mod, "inet_ntop");
+  p_getpeername =
+      (iris_fn_getpeername_t)(void *)GetProcAddress(mod, "getpeername");
+  p_WSAPoll = (iris_fn_WSAPoll_t)(void *)GetProcAddress(mod, "WSAPoll");
+  int ok =
+      (p_WSAStartup && p_socket && p_closesocket && p_bind && p_listen &&
+       p_accept && p_connect && p_send && p_recv && p_sendto && p_recvfrom &&
+       p_setsockopt && p_shutdown && p_getaddrinfo && p_freeaddrinfo &&
+       p_inet_pton && p_inet_ntop && p_getpeername && p_WSAPoll);
+  iris_ws2_state = ok ? 1 : -1;
+  pthread_mutex_unlock(&iris_ws2_mu);
+  return ok;
+}
 #endif
 
 static int64_t iris_udp_open_raw(int64_t port);
@@ -7750,16 +10119,18 @@ static int64_t iris_udp_open_raw(int64_t port) {
   return -1; /* no networking on WASM P1 */
 #elif defined(_WIN32)
   ensure_wsa();
-  SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (!iris_load_ws2())
+    return -1;
+  SOCKET s = p_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   if (s == INVALID_SOCKET)
     return -1;
   if (port > 0) {
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
+    addr.sin_port = iris_bswap16((uint16_t)port);
     addr.sin_addr.s_addr = INADDR_ANY;
-    if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-      closesocket(s);
+    if (p_bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+      p_closesocket(s);
       return -1;
     }
   }
@@ -7783,7 +10154,7 @@ static int64_t iris_udp_open_raw(int64_t port) {
 }
 
 #ifndef __IRIS_WASM_STUB
-void iris_udp_send(int64_t fd, const char *addr_port, int64_t data_len) {
+static int64_t iris_udp_send_impl(int64_t fd, const char *addr_port, int64_t data_len) {
   /* addr_port format: "host:port:data" — data starts after second colon */
   char host[256] = {0};
   uint16_t port = 0;
@@ -7798,36 +10169,34 @@ void iris_udp_send(int64_t fd, const char *addr_port, int64_t data_len) {
   } else {
     iris_sandbox_require_network_enabled();
   }
-  char *p = strdup(addr_port);
-  char *colon = strrchr(p, ':');
-  if (!colon) {
-    free(p);
-    return;
-  }
-  char *data = colon + 1;
-  *colon = '\0';
-  char *port_colon = strrchr(p, ':');
-  if (port_colon) {
-    port = (uint16_t)atoi(port_colon + 1);
-    *port_colon = '\0';
-    strncpy(host, p, sizeof(host) - 1);
-  } else {
-    strncpy(host, p, sizeof(host) - 1);
-  }
+  if (!first_colon || first_colon - addr_port >= (ptrdiff_t)sizeof(host))
+    return -1;
+  char *end = NULL;
+  long parsed = strtol(first_colon + 1, &end, 10);
+  if (end == first_colon + 1 || *end != ':' || parsed < 0 || parsed > 65535)
+    return -1;
+  port = (uint16_t)parsed;
+  const char *data = end + 1;
+  size_t dlen = strlen(data);
+  if (data_len > 0 && (uint64_t)data_len < dlen)
+    dlen = (size_t)data_len;
+  if (dlen > 65507)
+    return -1;
   struct sockaddr_in dst = {0};
   dst.sin_family = AF_INET;
-  dst.sin_port = htons(port);
-  if (inet_pton(AF_INET, host, &dst.sin_addr) != 1) {
-    free(p);
-    return;
-  }
-  size_t dlen = data_len > 0 ? (size_t)data_len : strlen(data);
 #ifdef _WIN32
-  sendto((SOCKET)fd, data, (int)dlen, 0, (struct sockaddr *)&dst, sizeof(dst));
+  dst.sin_port = iris_bswap16(port);
+  if (!iris_load_ws2() || p_inet_pton(AF_INET, host, &dst.sin_addr) != 1)
+    return -1;
+  return p_sendto((SOCKET)fd, data, (int)dlen, 0, (struct sockaddr *)&dst,
+                  sizeof(dst)) == (int)dlen ? 0 : -1;
 #else
-  sendto((int)fd, data, dlen, 0, (struct sockaddr *)&dst, sizeof(dst));
+  dst.sin_port = htons(port);
+  if (inet_pton(AF_INET, host, &dst.sin_addr) != 1)
+    return -1;
+  return sendto((int)fd, data, dlen, 0, (struct sockaddr *)&dst,
+                sizeof(dst)) == (ssize_t)dlen ? 0 : -1;
 #endif
-  free(p);
 }
 
 char *iris_udp_recv(int64_t fd) {
@@ -7836,8 +10205,9 @@ char *iris_udp_recv(int64_t fd) {
   struct sockaddr_in src;
 #ifdef _WIN32
   int slen = sizeof(src);
-  int n = recvfrom((SOCKET)fd, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&src,
-                   &slen);
+  int n = iris_load_ws2() ? p_recvfrom((SOCKET)fd, buf, sizeof(buf) - 1, 0,
+                                       (struct sockaddr *)&src, &slen)
+                          : -1;
 #else
   socklen_t slen = sizeof(src);
   int n = recvfrom((int)fd, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&src,
@@ -7850,8 +10220,13 @@ char *iris_udp_recv(int64_t fd) {
   }
   buf[n] = '\0';
   char ip_buf[64];
+#ifdef _WIN32
+  p_inet_ntop(AF_INET, &src.sin_addr, ip_buf, sizeof(ip_buf));
+  uint16_t port = iris_bswap16(src.sin_port);
+#else
   inet_ntop(AF_INET, &src.sin_addr, ip_buf, sizeof(ip_buf));
   uint16_t port = ntohs(src.sin_port);
+#endif
   size_t needed = strlen(ip_buf) + 6 + n + 2;
   char *result = (char *)xmalloc(needed);
   snprintf(result, needed, "%s:%d:%s", ip_buf, port, buf);
@@ -7861,18 +10236,20 @@ char *iris_udp_recv(int64_t fd) {
 void iris_udp_close(int64_t fd) {
   iris_sandbox_track_conn_close(fd);
 #ifdef _WIN32
-  closesocket((SOCKET)fd);
+  if (iris_load_ws2())
+    p_closesocket((SOCKET)fd);
 #else
   close((int)fd);
 #endif
 }
 #else
 /* WASM: networking stubs */
-void iris_udp_send(int64_t fd, const char *addr_port, int64_t data_len) {
+static int64_t iris_udp_send_impl(int64_t fd, const char *addr_port, int64_t data_len) {
   iris_sandbox_require_network_enabled();
   (void)fd;
   (void)addr_port;
   (void)data_len;
+  return -1;
 }
 char *iris_udp_recv(int64_t fd) {
   iris_sandbox_require_network_enabled();
@@ -7887,6 +10264,20 @@ void iris_udp_close(int64_t fd) {
 }
 #endif
 
+/* Keep the C entry point and expose the two-argument IRIS operation separately. */
+void iris_udp_send(int64_t fd, const char *addr_port, int64_t data_len) {
+  (void)iris_udp_send_impl(fd, addr_port, data_len);
+}
+
+int64_t iris_udp_send_call(int64_t fd, const char *packet) {
+  return iris_udp_send_impl(fd, packet, 0);
+}
+
+int64_t iris_udp_close_call(int64_t fd) {
+  iris_udp_close(fd);
+  return 0;
+}
+
 /* ======================================================================== */
 /*  TCP Networking                                                          */
 /* ======================================================================== */
@@ -7895,11 +10286,29 @@ void iris_udp_close(int64_t fd) {
 #ifdef _WIN32
 static int wsa_initialized = 0;
 static void ensure_wsa(void) {
-  if (!wsa_initialized) {
+  if (!wsa_initialized && iris_load_ws2()) {
     WSADATA wsa;
-    WSAStartup(MAKEWORD(2, 2), &wsa);
+    p_WSAStartup(MAKEWORD(2, 2), &wsa);
     wsa_initialized = 1;
   }
+}
+#endif
+
+#ifndef _WIN32
+/* Writing to a connection whose other end is gone is an error to return, not a
+ * SIGPIPE that ends the program: a flag of `send`, on macOS one per socket. */
+#ifdef MSG_NOSIGNAL
+#define IRIS_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define IRIS_SEND_FLAGS 0
+#endif
+static void iris_no_sigpipe(int fd) {
+#ifdef SO_NOSIGPIPE
+  int on = 1;
+  (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+#else
+  (void)fd;
+#endif
 }
 #endif
 
@@ -7914,7 +10323,9 @@ int64_t iris_tcp_connect(const char *host, int64_t port) {
 static int64_t iris_tcp_connect_raw(const char *host, int64_t port) {
 #ifdef _WIN32
   ensure_wsa();
-  SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+  if (!iris_load_ws2())
+    return -1;
+  SOCKET s = p_socket(AF_INET, SOCK_STREAM, 0);
   if (s == INVALID_SOCKET)
     return -1;
   struct addrinfo hints = {0}, *res = NULL;
@@ -7922,21 +10333,22 @@ static int64_t iris_tcp_connect_raw(const char *host, int64_t port) {
   hints.ai_socktype = SOCK_STREAM;
   char port_str[16];
   snprintf(port_str, sizeof(port_str), "%lld", (long long)port);
-  if (getaddrinfo(host, port_str, &hints, &res) != 0) {
-    closesocket(s);
+  if (p_getaddrinfo(host, port_str, &hints, &res) != 0) {
+    p_closesocket(s);
     return -1;
   }
-  if (connect(s, res->ai_addr, (int)res->ai_addrlen) != 0) {
-    freeaddrinfo(res);
-    closesocket(s);
+  if (p_connect(s, res->ai_addr, (int)res->ai_addrlen) != 0) {
+    p_freeaddrinfo(res);
+    p_closesocket(s);
     return -1;
   }
-  freeaddrinfo(res);
+  p_freeaddrinfo(res);
   return (int64_t)s;
 #else
   int s = socket(AF_INET, SOCK_STREAM, 0);
   if (s < 0)
     return -1;
+  iris_no_sigpipe(s);
   struct addrinfo hints = {0}, *res = NULL;
   hints.ai_family = AF_INET;
   hints.ai_socktype = SOCK_STREAM;
@@ -7973,7 +10385,9 @@ static int64_t iris_tcp_listen_at(uint32_t address, int64_t port) {
 static int64_t iris_tcp_listen_at_raw(uint32_t address, int64_t port) {
 #ifdef _WIN32
   ensure_wsa();
-  SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+  if (!iris_load_ws2())
+    return -1;
+  SOCKET s = p_socket(AF_INET, SOCK_STREAM, 0);
   if (s == INVALID_SOCKET)
     return -1;
   /* Exclusive, not SO_REUSEADDR: on Windows SO_REUSEADDR lets a second
@@ -7981,18 +10395,18 @@ static int64_t iris_tcp_listen_at_raw(uint32_t address, int64_t port) {
    * port's connections between them. A busy port must fail to listen, as it
    * does on Unix and in the interpreter (Rust's TcpListener). */
   int opt = 1;
-  setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&opt,
-             sizeof(opt));
+  p_setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&opt,
+               sizeof(opt));
   struct sockaddr_in addr = {0};
   addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(address);
-  addr.sin_port = htons((u_short)port);
-  if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-    closesocket(s);
+  addr.sin_addr.s_addr = iris_bswap32(address);
+  addr.sin_port = iris_bswap16((uint16_t)port);
+  if (p_bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    p_closesocket(s);
     return -1;
   }
-  if (listen(s, SOMAXCONN) != 0) {
-    closesocket(s);
+  if (p_listen(s, SOMAXCONN) != 0) {
+    p_closesocket(s);
     return -1;
   }
   return (int64_t)s;
@@ -8030,10 +10444,14 @@ int64_t iris_tcp_listen_loopback(int64_t port) {
 int64_t iris_tcp_accept(int64_t listener) {
   iris_sandbox_require_conn_open(NULL);
 #ifdef _WIN32
-  SOCKET c = accept((SOCKET)listener, NULL, NULL);
+  if (!iris_load_ws2())
+    return -1;
+  SOCKET c = p_accept((SOCKET)listener, NULL, NULL);
   int64_t fd = (c == INVALID_SOCKET) ? -1 : (int64_t)c;
 #else
   int c = accept((int)listener, NULL, NULL);
+  if (c >= 0)
+    iris_no_sigpipe(c);
   int64_t fd = (c < 0) ? -1 : (int64_t)c;
 #endif
   if (fd >= 0) {
@@ -8048,7 +10466,7 @@ char *iris_tcp_read(int64_t conn) {
   char buf[8192];
   int n;
 #ifdef _WIN32
-  n = recv((SOCKET)conn, buf, sizeof(buf) - 1, 0);
+  n = iris_load_ws2() ? p_recv((SOCKET)conn, buf, sizeof(buf) - 1, 0) : -1;
 #else
   n = recv((int)conn, buf, sizeof(buf) - 1, 0);
 #endif
@@ -8063,16 +10481,33 @@ char *iris_tcp_read(int64_t conn) {
   return result;
 }
 
+static int64_t tcp_send_all(int64_t conn, const char *data, size_t len) {
+  size_t sent = 0;
+#ifdef _WIN32
+  if (!iris_load_ws2())
+    return -1;
+#endif
+  while (sent < len) {
+#ifdef _WIN32
+    size_t part = len - sent > 1 << 30 ? 1 << 30 : len - sent;
+    int n = p_send((SOCKET)conn, data + sent, (int)part, 0);
+#else
+    ssize_t n = send((int)conn, data + sent, len - sent, IRIS_SEND_FLAGS);
+    if (n < 0 && errno == EINTR)
+      continue;
+#endif
+    if (n <= 0)
+      return -1;
+    sent += (size_t)n;
+  }
+  return (int64_t)sent;
+}
+
 void iris_tcp_write(int64_t conn, const char *data) {
   iris_sandbox_require_network_enabled();
   if (!data)
     return;
-  size_t len = strlen(data);
-#ifdef _WIN32
-  send((SOCKET)conn, data, (int)len, 0);
-#else
-  send((int)conn, data, len, 0);
-#endif
+  (void)tcp_send_all(conn, data, strlen(data));
 }
 
 int64_t iris_tcp_set_timeout(int64_t conn, int64_t read_timeout_ms,
@@ -8081,13 +10516,15 @@ int64_t iris_tcp_set_timeout(int64_t conn, int64_t read_timeout_ms,
   if (read_timeout_ms < 0 || write_timeout_ms < 0)
     return -1;
 #ifdef _WIN32
+  if (!iris_load_ws2())
+    return -1;
   DWORD read_ms = (DWORD)read_timeout_ms;
   DWORD write_ms = (DWORD)write_timeout_ms;
-  if (setsockopt((SOCKET)conn, SOL_SOCKET, SO_RCVTIMEO, (const char *)&read_ms,
-                 sizeof(read_ms)) != 0)
+  if (p_setsockopt((SOCKET)conn, SOL_SOCKET, SO_RCVTIMEO,
+                   (const char *)&read_ms, sizeof(read_ms)) != 0)
     return -1;
-  if (setsockopt((SOCKET)conn, SOL_SOCKET, SO_SNDTIMEO, (const char *)&write_ms,
-                 sizeof(write_ms)) != 0)
+  if (p_setsockopt((SOCKET)conn, SOL_SOCKET, SO_SNDTIMEO,
+                   (const char *)&write_ms, sizeof(write_ms)) != 0)
     return -1;
 #else
   struct timeval read_tv = {(time_t)(read_timeout_ms / 1000),
@@ -8106,21 +10543,49 @@ int64_t iris_tcp_set_timeout(int64_t conn, int64_t read_timeout_ms,
 
 int64_t iris_tcp_write_all(int64_t conn, const char *data) {
   iris_sandbox_require_network_enabled();
-  if (!data)
+  return data ? tcp_send_all(conn, data, strlen(data)) : -1;
+}
+
+int64_t iris_tcp_write_octets(int64_t conn, IrisList *data, int64_t count) {
+  iris_sandbox_require_network_enabled();
+  if (count < 0 || count > iris_list_len(data))
     return -1;
-  size_t len = strlen(data);
-  size_t sent = 0;
-  while (sent < len) {
-#ifdef _WIN32
-    int n = send((SOCKET)conn, data + sent, (int)(len - sent), 0);
-#else
-    ssize_t n = send((int)conn, data + sent, len - sent, 0);
-#endif
-    if (n <= 0)
+  // A ByteBuffer may contain NUL or non-UTF-8 frame headers.
+  unsigned char chunk[4096];
+  for (int64_t offset = 0; offset < count;) {
+    size_t n = (size_t)(count - offset);
+    if (n > sizeof(chunk))
+      n = sizeof(chunk);
+    for (size_t i = 0; i < n; ++i)
+      chunk[i] = (unsigned char)iris_list_get_i64(data, offset + (int64_t)i);
+    if (tcp_send_all(conn, (const char *)chunk, n) < 0)
       return -1;
-    sent += (size_t)n;
+    offset += (int64_t)n;
   }
-  return (int64_t)sent;
+  return count;
+}
+
+static int64_t tcp_recv_bounded(int64_t conn, char *buf, int64_t limit) {
+#ifdef _WIN32
+  return iris_load_ws2() ? p_recv((SOCKET)conn, buf, (int)limit, 0) : -1;
+#else
+  return recv((int)conn, buf, (size_t)limit, 0);
+#endif
+}
+
+IrisList *iris_tcp_read_octets(int64_t conn, int64_t max_bytes) {
+  iris_sandbox_require_network_enabled();
+  IrisList *out = iris_list_new();
+  if (max_bytes <= 0 || max_bytes > 16 * 1024 * 1024)
+    return out;
+  unsigned char *buf = malloc((size_t)max_bytes);
+  if (!buf)
+    return out;
+  int64_t count = tcp_recv_bounded(conn, (char *)buf, max_bytes);
+  for (int64_t i = 0; i < count; ++i)
+    iris_list_push_i64(out, buf[i]);
+  free(buf);
+  return out;
 }
 
 char *iris_tcp_read_max(int64_t conn, int64_t max_bytes) {
@@ -8131,11 +10596,7 @@ char *iris_tcp_read_max(int64_t conn, int64_t max_bytes) {
     return empty;
   }
   char *result = (char *)xmalloc((size_t)max_bytes + 1);
-#ifdef _WIN32
-  int n = recv((SOCKET)conn, result, (int)max_bytes, 0);
-#else
-  ssize_t n = recv((int)conn, result, (size_t)max_bytes, 0);
-#endif
+  int64_t n = tcp_recv_bounded(conn, result, max_bytes);
   if (n <= 0) {
     result[0] = '\0';
     return result;
@@ -8147,16 +10608,21 @@ char *iris_tcp_read_max(int64_t conn, int64_t max_bytes) {
 int64_t iris_tcp_shutdown(int64_t conn) {
   iris_sandbox_require_network_enabled();
 #ifdef _WIN32
-  return shutdown((SOCKET)conn, SD_BOTH) == 0 ? 0 : -1;
+  if (!iris_load_ws2())
+    return -1;
+  return p_shutdown((SOCKET)conn, SD_BOTH) == 0 ? 0 : -1;
 #else
   return shutdown((int)conn, SHUT_RDWR) == 0 ? 0 : -1;
 #endif
 }
 
+static void http_inbox_drop(int64_t conn);
 void iris_tcp_close(int64_t conn) {
   iris_sandbox_track_conn_close(conn);
+  http_inbox_drop(conn);
 #ifdef _WIN32
-  closesocket((SOCKET)conn);
+  if (iris_load_ws2())
+    p_closesocket((SOCKET)conn);
 #else
   close((int)conn);
 #endif
@@ -8213,6 +10679,19 @@ int64_t iris_tcp_write_all(int64_t conn, const char *data) {
   (void)data;
   return -1;
 }
+int64_t iris_tcp_write_octets(int64_t conn, IrisList *data, int64_t count) {
+  iris_sandbox_require_network_enabled();
+  (void)conn;
+  (void)data;
+  (void)count;
+  return -1;
+}
+IrisList *iris_tcp_read_octets(int64_t conn, int64_t max_bytes) {
+  iris_sandbox_require_network_enabled();
+  (void)conn;
+  (void)max_bytes;
+  return iris_list_new();
+}
 char *iris_tcp_read_max(int64_t conn, int64_t max_bytes) {
   iris_sandbox_require_network_enabled();
   (void)conn;
@@ -8233,39 +10712,301 @@ int64_t iris_tcp_shutdown(int64_t conn) {
 /* ======================================================================== */
 
 #ifndef __IRIS_WASM_STUB
-/* Parse a URL into host, port, path.  Returns 0 on success. */
-static int parse_url(const char *url, char *host, int *port, char *path) {
-  *port = 80;
-  const char *p = url;
-  if (strncmp(p, "http://", 7) == 0) {
-    p += 7;
-    *port = 80;
-  } else if (strncmp(p, "https://", 8) == 0) {
-    p += 8;
-    *port = 443;
+/* An `http://` or `https://` URL (no scheme means http), without the
+ * credentials and the fragment it may have: neither is sent. */
+typedef struct {
+  char *host;
+  char *authority; /* the `Host` header: with a port that is not the default */
+  char *path;
+  int port;
+  int tls;
+} HttpUrl;
+
+static char *http_text(const char *text, size_t len) {
+  char *copy = (char *)xmalloc(len + 1);
+  if (len)
+    memcpy(copy, text, len);
+  copy[len] = '\0';
+  return copy;
+}
+
+/* The path of a request line, from the root. A space would end it early and a
+ * request line is ASCII, so those bytes are sent percent-encoded. */
+static char *http_path_text(const char *path, size_t len) {
+  static const char digits[] = "0123456789ABCDEF";
+  char *text = (char *)xmalloc(len * 3 + 2), *out = text;
+  if (len == 0 || *path != '/')
+    *out++ = '/';
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)path[i];
+    if (c == ' ' || c >= 0x80) {
+      *out++ = '%';
+      *out++ = digits[c >> 4];
+      *out++ = digits[c & 15];
+    } else {
+      *out++ = (char)c;
+    }
   }
-  const char *slash = strchr(p, '/');
-  const char *colon = strchr(p, ':');
-  if (colon && (!slash || colon < slash)) {
-    size_t hlen = colon - p;
-    memcpy(host, p, hlen);
-    host[hlen] = '\0';
-    *port = atoi(colon + 1);
-    p = slash ? slash : p + strlen(p);
-  } else if (slash) {
-    size_t hlen = slash - p;
-    memcpy(host, p, hlen);
-    host[hlen] = '\0';
-    p = slash;
+  *out = '\0';
+  return text;
+}
+
+static void http_url_free(HttpUrl *url) {
+  xfree(url->host);
+  xfree(url->authority);
+  xfree(url->path);
+}
+
+/* 0 for a URL without a host, with a port that is none, or with a control
+ * character: a line end in it would add lines to the request. */
+static int http_parse_url(const char *text, HttpUrl *url) {
+  memset(url, 0, sizeof(*url));
+  if (!text)
+    return 0;
+  for (const unsigned char *c = (const unsigned char *)text; *c; c++)
+    if (*c < 0x20 || *c == 0x7f)
+      return 0;
+  const char *start = text;
+  if (strncmp(start, "https://", 8) == 0) {
+    url->tls = 1;
+    start += 8;
+  } else if (strncmp(start, "http://", 7) == 0) {
+    start += 7;
+  }
+  const char *path = start + strcspn(start, "/?#");
+  size_t path_len = strcspn(path, "#");
+  for (const char *c = start; c < path; c++)
+    if (*c == '@')
+      start = c + 1;
+  const char *host = start, *host_end = path, *port = NULL;
+  if (*start == '[') {
+    host = start + 1;
+    host_end = (const char *)memchr(start, ']', (size_t)(path - start));
+    if (!host_end || (host_end + 1 < path && host_end[1] != ':'))
+      return 0;
+    if (host_end + 1 < path)
+      port = host_end + 2;
   } else {
-    strcpy(host, p);
-    p = p + strlen(p);
+    const char *colon =
+        (const char *)memchr(start, ':', (size_t)(path - start));
+    if (colon) {
+      host_end = colon;
+      port = colon + 1;
+    }
   }
-  if (*p == '/')
-    strcpy(path, p);
-  else
-    strcpy(path, "/");
+  if (host == host_end)
+    return 0;
+  int standard = url->tls ? 443 : 80;
+  url->port = standard;
+  if (port && port < path) {
+    int value = 0;
+    for (; port < path; port++) {
+      if (*port < '0' || *port > '9')
+        return 0;
+      value = value * 10 + (*port - '0');
+      if (value > 65535)
+        return 0;
+    }
+    if (value == 0)
+      return 0;
+    url->port = value;
+  }
+  url->host = http_text(host, (size_t)(host_end - host));
+  size_t authority_cap = (size_t)(host_end - host) + 16;
+  url->authority = (char *)xmalloc(authority_cap);
+  const char *form = *start == '[' ? "[%s]" : "%s";
+  int used = snprintf(url->authority, authority_cap, form, url->host);
+  if (url->port != standard)
+    snprintf(url->authority + used, authority_cap - (size_t)used, ":%d",
+             url->port);
+  url->path = http_path_text(path, path_len);
+  return 1;
+}
+
+/* The longest head (first line and headers) read. */
+#define HTTP_HEAD_MAX ((size_t)1 << 20)
+
+/* Where the head of a message ends, after its empty line; 0 while it has not
+ * ended. */
+static size_t http_head_end(const char *msg, size_t len) {
+  for (size_t i = 3; i < len; i++)
+    if (msg[i] == '\n' && msg[i - 1] == '\r' && msg[i - 2] == '\n' &&
+        msg[i - 3] == '\r')
+      return i + 1;
   return 0;
+}
+
+static int http_same(const char *a, const char *b, size_t len) {
+  for (size_t i = 0; i < len; i++)
+    if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i]))
+      return 0;
+  return 1;
+}
+
+/* The value of the header `name`, without the blanks around it, or NULL. The
+ * case of a header's name does not matter. */
+static const char *http_header(const char *head, size_t len, const char *name,
+                               size_t *value_len) {
+  size_t name_len = strlen(name);
+  for (size_t at = 0; at < len;) {
+    const char *line = head + at;
+    const char *end = (const char *)memchr(line, '\n', len - at);
+    if (!end)
+      end = head + len;
+    at = (size_t)(end - head) + 1;
+    if ((size_t)(end - line) <= name_len || line[name_len] != ':' ||
+        !http_same(line, name, name_len))
+      continue;
+    const char *value = line + name_len + 1;
+    while (value < end && (*value == ' ' || *value == '\t'))
+      value++;
+    while (end > value &&
+           (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r'))
+      end--;
+    *value_len = (size_t)(end - value);
+    return value;
+  }
+  return NULL;
+}
+
+/* `Content-Length`: -1 when it is not given, -2 when it is not a length. */
+static int64_t http_content_length(const char *head, size_t len) {
+  size_t digits = 0;
+  const char *value = http_header(head, len, "content-length", &digits);
+  if (!value)
+    return -1;
+  if (digits == 0 || digits > 15)
+    return -2;
+  int64_t length = 0;
+  for (size_t i = 0; i < digits; i++) {
+    if (value[i] < '0' || value[i] > '9')
+      return -2;
+    length = length * 10 + (value[i] - '0');
+  }
+  return length;
+}
+
+/* Walks a body in chunks. 1 when its last chunk is there, with the length the
+ * body has without them in `out_len` (`join` moves its bytes together); 0 when
+ * more must come; -1 when these are no chunks. */
+static int http_chunks(char *body, size_t len, int join, int closed,
+                       size_t *out_len) {
+  size_t at = 0, out = 0;
+  for (;;) {
+    size_t size = 0, digits = 0;
+    for (; at < len && isxdigit((unsigned char)body[at]); at++) {
+      int c = tolower((unsigned char)body[at]);
+      if (++digits > 15)
+        return -1;
+      size = size * 16 + (size_t)(c <= '9' ? c - '0' : c - 'a' + 10);
+    }
+    if (at == len)
+      return 0;
+    if (digits == 0)
+      return -1;
+    /* What follows the size on its line is an extension. */
+    const char *end = (const char *)memchr(body + at, '\n', len - at);
+    if (!end)
+      return 0;
+    at = (size_t)(end - body) + 1;
+    if (size == 0) {
+      /* Trailer lines, then an empty one. */
+      *out_len = out;
+      for (;;) {
+        end = (const char *)memchr(body + at, '\n', len - at);
+        if (!end)
+          return closed;
+        size_t line = (size_t)(end - body) - at;
+        if (line == 0 || (line == 1 && body[at] == '\r'))
+          return 1;
+        at += line + 1;
+      }
+    }
+    if (len - at < size + 2)
+      return 0;
+    if (join)
+      memmove(body + out, body + at, size);
+    out += size;
+    at += size;
+    if (body[at] == '\r')
+      at++;
+    if (body[at] != '\n')
+      return -1;
+    at++;
+  }
+}
+
+/* The status in the first line of a response, 0 when there is none. */
+static int http_status_line(const char *head, size_t len) {
+  if (len < 5 || memcmp(head, "HTTP/", 5) != 0)
+    return 0;
+  size_t at = 5;
+  while (at < len && head[at] != ' ' && head[at] != '\r')
+    at++;
+  while (at < len && head[at] == ' ')
+    at++;
+  int status = 0;
+  for (int i = 0; i < 3; i++, at++) {
+    if (at >= len || head[at] < '0' || head[at] > '9')
+      return 0;
+    status = status * 10 + (head[at] - '0');
+  }
+  return status;
+}
+
+typedef struct {
+  int64_t status;
+  char *body;
+  size_t len;
+} HttpReply;
+
+/* How a connection stands: more may come, the peer closed it, or it failed
+ * (or nothing came in time). */
+enum { HTTP_OPEN, HTTP_CLOSED, HTTP_FAILED };
+
+/* Reads the `len` bytes of a response that have come so far. 1 when all of it
+ * is there; 0 when more must come; -1 when it is no HTTP response or was cut
+ * short. */
+static int http_reply(char *msg, size_t len, int is_head, int state,
+                      HttpReply *reply) {
+  int more = state == HTTP_OPEN ? 0 : -1;
+  for (;;) {
+    size_t head = http_head_end(msg, len);
+    if (!head)
+      return len > HTTP_HEAD_MAX ? -1 : more;
+    int status = http_status_line(msg, head);
+    if (status == 0)
+      return -1;
+    reply->status = status;
+    reply->body = msg + head;
+    reply->len = 0;
+    len -= head;
+    if (status / 100 == 1 && status != 101) { /* the real one follows */
+      msg += head;
+      continue;
+    }
+    if (is_head || status == 101 || status == 204 || status == 304)
+      return 1;
+    size_t coding = 0;
+    const char *how = http_header(msg, head, "transfer-encoding", &coding);
+    if (how && coding >= 7 && http_same(how + coding - 7, "chunked", 7)) {
+      int done = http_chunks(reply->body, len, 0, state != HTTP_OPEN,
+                             &reply->len);
+      if (done == 1)
+        http_chunks(reply->body, len, 1, 1, &reply->len);
+      return done == 0 ? more : done;
+    }
+    int64_t length = http_content_length(msg, head);
+    if (length == -2)
+      return -1;
+    if (length >= 0) {
+      reply->len = (size_t)length;
+      return len >= (size_t)length ? 1 : more;
+    }
+    /* Without a length the body ends with the connection. */
+    reply->len = len;
+    return state == HTTP_CLOSED ? 1 : more;
+  }
 }
 
 #ifdef _WIN32
@@ -8281,74 +11022,157 @@ static wchar_t *iris_utf8_to_wide(const char *text) {
   return wide;
 }
 
-static char *iris_winhttp_request(const char *method, const char *url,
-                                  const char *body, const char *extra_headers,
-                                  int64_t timeout_ms) {
-  iris_sandbox_require_url_network(url);
-  iris_http_status = 0;
-  char host[256] = {0}, path[2048] = {0};
-  int port = 443;
-  if (parse_url(url, host, &port, path) != 0) {
-    char *empty = (char *)xmalloc(1);
-    empty[0] = '\0';
-    return empty;
+typedef HINTERNET(WINAPI *iris_fn_WinHttpOpen_t)(LPCWSTR, DWORD, LPCWSTR,
+                                                 LPCWSTR, DWORD);
+typedef BOOL(WINAPI *iris_fn_WinHttpSetTimeouts_t)(HINTERNET, int, int, int,
+                                                   int);
+typedef HINTERNET(WINAPI *iris_fn_WinHttpConnect_t)(HINTERNET, LPCWSTR,
+                                                    INTERNET_PORT, DWORD);
+typedef HINTERNET(WINAPI *iris_fn_WinHttpOpenRequest_t)(HINTERNET, LPCWSTR,
+                                                        LPCWSTR, LPCWSTR,
+                                                        LPCWSTR, LPCWSTR *,
+                                                        DWORD);
+typedef BOOL(WINAPI *iris_fn_WinHttpSetOption_t)(HINTERNET, DWORD, LPVOID,
+                                                 DWORD);
+typedef BOOL(WINAPI *iris_fn_WinHttpSendRequest_t)(HINTERNET, LPCWSTR, DWORD,
+                                                   LPVOID, DWORD, DWORD,
+                                                   DWORD_PTR);
+typedef BOOL(WINAPI *iris_fn_WinHttpReceiveResponse_t)(HINTERNET, LPVOID);
+typedef BOOL(WINAPI *iris_fn_WinHttpQueryHeaders_t)(HINTERNET, DWORD, LPCWSTR,
+                                                    LPVOID, LPDWORD, LPDWORD);
+typedef BOOL(WINAPI *iris_fn_WinHttpReadData_t)(HINTERNET, LPVOID, DWORD,
+                                                LPDWORD);
+typedef BOOL(WINAPI *iris_fn_WinHttpCloseHandle_t)(HINTERNET);
+
+static pthread_mutex_t iris_winhttp_mu = PTHREAD_MUTEX_INITIALIZER;
+static int iris_winhttp_state = 0; /* 0 = unloaded, 1 = ok, -1 = failed */
+static iris_fn_WinHttpOpen_t p_WinHttpOpen = NULL;
+static iris_fn_WinHttpSetTimeouts_t p_WinHttpSetTimeouts = NULL;
+static iris_fn_WinHttpConnect_t p_WinHttpConnect = NULL;
+static iris_fn_WinHttpOpenRequest_t p_WinHttpOpenRequest = NULL;
+static iris_fn_WinHttpSetOption_t p_WinHttpSetOption = NULL;
+static iris_fn_WinHttpSendRequest_t p_WinHttpSendRequest = NULL;
+static iris_fn_WinHttpReceiveResponse_t p_WinHttpReceiveResponse = NULL;
+static iris_fn_WinHttpQueryHeaders_t p_WinHttpQueryHeaders = NULL;
+static iris_fn_WinHttpReadData_t p_WinHttpReadData = NULL;
+static iris_fn_WinHttpCloseHandle_t p_WinHttpCloseHandle = NULL;
+
+static int iris_load_winhttp(void) {
+  pthread_mutex_lock(&iris_winhttp_mu);
+  if (iris_winhttp_state != 0) {
+    int ok = (iris_winhttp_state == 1);
+    pthread_mutex_unlock(&iris_winhttp_mu);
+    return ok;
   }
-  wchar_t *host_w = iris_utf8_to_wide(host);
-  wchar_t *path_w = iris_utf8_to_wide(path);
-  wchar_t *method_w = iris_utf8_to_wide(method && *method ? method : "GET");
-  const char *default_header = "Content-Type: application/json\r\n";
-  size_t header_bytes =
-      strlen(default_header) + (extra_headers ? strlen(extra_headers) : 0) + 1;
+  HMODULE mod = LoadLibraryA("winhttp.dll");
+  if (!mod) {
+    iris_winhttp_state = -1;
+    pthread_mutex_unlock(&iris_winhttp_mu);
+    return 0;
+  }
+  p_WinHttpOpen =
+      (iris_fn_WinHttpOpen_t)(void *)GetProcAddress(mod, "WinHttpOpen");
+  p_WinHttpSetTimeouts = (iris_fn_WinHttpSetTimeouts_t)(void *)GetProcAddress(
+      mod, "WinHttpSetTimeouts");
+  p_WinHttpConnect =
+      (iris_fn_WinHttpConnect_t)(void *)GetProcAddress(mod, "WinHttpConnect");
+  p_WinHttpOpenRequest = (iris_fn_WinHttpOpenRequest_t)(void *)GetProcAddress(
+      mod, "WinHttpOpenRequest");
+  p_WinHttpSetOption = (iris_fn_WinHttpSetOption_t)(void *)GetProcAddress(
+      mod, "WinHttpSetOption");
+  p_WinHttpSendRequest = (iris_fn_WinHttpSendRequest_t)(void *)GetProcAddress(
+      mod, "WinHttpSendRequest");
+  p_WinHttpReceiveResponse =
+      (iris_fn_WinHttpReceiveResponse_t)(void *)GetProcAddress(
+          mod, "WinHttpReceiveResponse");
+  p_WinHttpQueryHeaders = (iris_fn_WinHttpQueryHeaders_t)(void *)GetProcAddress(
+      mod, "WinHttpQueryHeaders");
+  p_WinHttpReadData =
+      (iris_fn_WinHttpReadData_t)(void *)GetProcAddress(mod, "WinHttpReadData");
+  p_WinHttpCloseHandle = (iris_fn_WinHttpCloseHandle_t)(void *)GetProcAddress(
+      mod, "WinHttpCloseHandle");
+  int ok = (p_WinHttpOpen && p_WinHttpSetTimeouts && p_WinHttpConnect &&
+            p_WinHttpOpenRequest && p_WinHttpSetOption &&
+            p_WinHttpSendRequest && p_WinHttpReceiveResponse &&
+            p_WinHttpQueryHeaders && p_WinHttpReadData && p_WinHttpCloseHandle);
+  iris_winhttp_state = ok ? 1 : -1;
+  pthread_mutex_unlock(&iris_winhttp_mu);
+  return ok;
+}
+
+static char *iris_winhttp_request(const char *method, const HttpUrl *url,
+                                  const char *payload, const char *headers,
+                                  int64_t timeout_ms) {
+  iris_sandbox_require_network(url->host);
+  wchar_t *host_w = iris_utf8_to_wide(url->host);
+  wchar_t *path_w = iris_utf8_to_wide(url->path);
+  wchar_t *method_w = iris_utf8_to_wide(method);
+  /* WinHTTP adds the length itself. */
+  size_t type_len = 0;
+  int bare = !*payload &&
+             (strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0);
+  const char *type =
+      bare || http_header(headers, strlen(headers), "content-type", &type_len)
+          ? ""
+          : "Content-Type: application/json\r\n";
+  size_t header_bytes = strlen(type) + strlen(headers) + 1;
   char *combined_headers = (char *)xmalloc(header_bytes);
-  snprintf(combined_headers, header_bytes, "%s%s", default_header,
-           extra_headers ? extra_headers : "");
+  snprintf(combined_headers, header_bytes, "%s%s", type, headers);
   wchar_t *headers_w = iris_utf8_to_wide(combined_headers);
-  if (!host_w || !path_w || !method_w || !headers_w)
+  if (!host_w || !path_w || !method_w || !headers_w || !iris_load_winhttp())
     goto fail_early;
 
   HINTERNET session =
-      WinHttpOpen(L"IRIS/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+      p_WinHttpOpen(L"IRIS/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   HINTERNET connection = NULL;
   HINTERNET request = NULL;
   char *response = NULL;
   int succeeded = 0;
   if (!session)
     goto cleanup;
-  int timeout =
-      timeout_ms > 0 && timeout_ms <= INT32_MAX ? (int)timeout_ms : 30000;
-  WinHttpSetTimeouts(session, timeout, timeout, timeout, timeout);
-  connection = WinHttpConnect(session, host_w, (INTERNET_PORT)port, 0);
+  int timeout = (int)timeout_ms;
+  p_WinHttpSetTimeouts(session, timeout, timeout, timeout, timeout);
+  connection = p_WinHttpConnect(session, host_w, (INTERNET_PORT)url->port, 0);
   if (!connection)
     goto cleanup;
-  request =
-      WinHttpOpenRequest(connection, method_w, path_w, NULL, WINHTTP_NO_REFERER,
-                         WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+  request = p_WinHttpOpenRequest(
+      connection, method_w, path_w, NULL, WINHTTP_NO_REFERER,
+      WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
   if (!request)
     goto cleanup;
+  /* A redirect may lead to a host the sandbox does not allow: with rules for
+   * hosts the caller gets the redirect itself. */
+  if (iris_sandbox_has_host_rules()) {
+    DWORD never = 0; /* WINHTTP_OPTION_REDIRECT_POLICY_NEVER */
+    p_WinHttpSetOption(request, 88 /* WINHTTP_OPTION_REDIRECT_POLICY */, &never,
+                       sizeof(never));
+  }
 #ifdef WINHTTP_OPTION_DECOMPRESSION
   {
     /* Advertise and decompress gzip only; some CDNs send raw RFC-1951 deflate
      * on "deflate" which causes WinHTTP decompression to yield empty reads. */
     DWORD decomp_flags = WINHTTP_DECOMPRESSION_FLAG_GZIP;
-    WinHttpSetOption(request, WINHTTP_OPTION_DECOMPRESSION, &decomp_flags,
-                     sizeof(decomp_flags));
+    p_WinHttpSetOption(request, WINHTTP_OPTION_DECOMPRESSION, &decomp_flags,
+                       sizeof(decomp_flags));
   }
 #endif
 
-  const char *payload = body ? body : "";
   DWORD payload_len = (DWORD)strlen(payload);
-  if (!WinHttpSendRequest(request, headers_w, (DWORD)-1L,
-                          payload_len > 0 ? (LPVOID)payload
-                                          : WINHTTP_NO_REQUEST_DATA,
-                          payload_len, payload_len, 0))
+  if (!p_WinHttpSendRequest(request,
+                            *combined_headers ? headers_w
+                                              : WINHTTP_NO_ADDITIONAL_HEADERS,
+                            (DWORD)-1L,
+                            payload_len > 0 ? (LPVOID)payload
+                                            : WINHTTP_NO_REQUEST_DATA,
+                            payload_len, payload_len, 0))
     goto cleanup;
-  if (!WinHttpReceiveResponse(request, NULL))
+  if (!p_WinHttpReceiveResponse(request, NULL))
     goto cleanup;
   {
     DWORD status = 0;
     DWORD status_size = sizeof(status);
-    if (WinHttpQueryHeaders(
+    if (p_WinHttpQueryHeaders(
             request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
             WINHTTP_NO_HEADER_INDEX)) {
@@ -8367,7 +11191,7 @@ static char *iris_winhttp_request(const char *method, const char *url,
       capacity *= 2;
     response = (char *)xrealloc(response, capacity);
     DWORD received = 0;
-    if (!WinHttpReadData(request, response + length, chunk, &received))
+    if (!p_WinHttpReadData(request, response + length, chunk, &received))
       goto cleanup;
     if (received == 0)
       break;
@@ -8378,11 +11202,11 @@ static char *iris_winhttp_request(const char *method, const char *url,
 
 cleanup:
   if (request)
-    WinHttpCloseHandle(request);
+    p_WinHttpCloseHandle(request);
   if (connection)
-    WinHttpCloseHandle(connection);
+    p_WinHttpCloseHandle(connection);
   if (session)
-    WinHttpCloseHandle(session);
+    p_WinHttpCloseHandle(session);
   xfree(host_w);
   xfree(path_w);
   xfree(method_w);
@@ -8390,6 +11214,8 @@ cleanup:
   xfree(combined_headers);
   if (succeeded)
     return response;
+  /* A response that began and did not end. */
+  iris_http_status = iris_http_status > 0 ? -1 : 0;
   xfree(response);
   {
     char *empty = (char *)xmalloc(1);
@@ -8411,437 +11237,279 @@ fail_early:
 }
 #endif
 
+/* A client connection: a socket, and on it the libssl session of an https URL.
+ * Windows has WinHTTP for those. */
+typedef struct {
+  int64_t fd;
+  void *ssl;
+  int (*ssl_read)(void *, void *, int);
+  int (*ssl_write)(void *, const void *, int);
+  int (*ssl_error)(const void *, int);
+  int (*ssl_shutdown)(void *);
+  void (*ssl_free)(void *);
+} HttpConn;
+
 #ifndef _WIN32
-#include <dlfcn.h>
-static char *iris_openssl_https_get(const char *host, int port,
-                                    const char *path) {
-  iris_sandbox_require_network(host);
-  const char *libs[] = {"libssl.so.3", "libssl.so.1.1", "libssl.so",
-                        "libssl.dylib", NULL};
+/* Starts TLS on the connection, with the system's libssl. The server must hold
+ * a certificate for `host` that the system trusts. */
+static int http_start_tls(HttpConn *conn, const char *host) {
+  static const char *const names[] = {"libssl.so.3", "libssl.so.1.1",
+                                      "libssl.so", "libssl.dylib", NULL};
   void *lib = NULL;
-  for (int i = 0; libs[i] && !lib; i++) {
-    lib = dlopen(libs[i], RTLD_LAZY | RTLD_LOCAL);
-  }
+  for (int i = 0; names[i] && !lib; i++)
+    lib = dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
   if (!lib)
-    return NULL;
-
-  typedef void *(*fn_tls_method_t)(void);
-  typedef void *(*fn_ctx_new_t)(void *);
-  typedef int (*fn_ctx_set_verify_paths_t)(void *);
-  typedef void (*fn_ctx_free_t)(void *);
-  typedef void *(*fn_ssl_new_t)(void *);
-  typedef int (*fn_ssl_set_fd_t)(void *, int);
-  typedef long (*fn_ssl_ctrl_t)(void *, int, long, void *);
-  typedef int (*fn_ssl_connect_t)(void *);
-  typedef int (*fn_ssl_write_t)(void *, const void *, int);
-  typedef int (*fn_ssl_read_t)(void *, void *, int);
-  typedef int (*fn_ssl_shutdown_t)(void *);
-  typedef void (*fn_ssl_free_t)(void *);
-
-  fn_tls_method_t p_method = (fn_tls_method_t)dlsym(lib, "TLS_client_method");
-  if (!p_method)
-    p_method = (fn_tls_method_t)dlsym(lib, "SSLv23_client_method");
-  fn_ctx_new_t p_ctx_new = (fn_ctx_new_t)dlsym(lib, "SSL_CTX_new");
-  fn_ctx_set_verify_paths_t p_def_paths =
-      (fn_ctx_set_verify_paths_t)dlsym(lib, "SSL_CTX_set_default_verify_paths");
-  fn_ctx_free_t p_ctx_free = (fn_ctx_free_t)dlsym(lib, "SSL_CTX_free");
-  fn_ssl_new_t p_ssl_new = (fn_ssl_new_t)dlsym(lib, "SSL_new");
-  fn_ssl_set_fd_t p_ssl_set_fd = (fn_ssl_set_fd_t)dlsym(lib, "SSL_set_fd");
-  fn_ssl_ctrl_t p_ssl_ctrl = (fn_ssl_ctrl_t)dlsym(lib, "SSL_ctrl");
-  fn_ssl_connect_t p_ssl_connect = (fn_ssl_connect_t)dlsym(lib, "SSL_connect");
-  fn_ssl_write_t p_ssl_write = (fn_ssl_write_t)dlsym(lib, "SSL_write");
-  fn_ssl_read_t p_ssl_read = (fn_ssl_read_t)dlsym(lib, "SSL_read");
-  fn_ssl_shutdown_t p_ssl_shutdown =
-      (fn_ssl_shutdown_t)dlsym(lib, "SSL_shutdown");
-  fn_ssl_free_t p_ssl_free = (fn_ssl_free_t)dlsym(lib, "SSL_free");
-
-  if (!p_method || !p_ctx_new || !p_ctx_free || !p_ssl_new || !p_ssl_set_fd ||
-      !p_ssl_connect || !p_ssl_write || !p_ssl_read || !p_ssl_free) {
-    return NULL;
+    return 0;
+  void *(*method)(void) = (void *(*)(void))dlsym(lib, "TLS_client_method");
+  void *(*ctx_new)(void *) = (void *(*)(void *))dlsym(lib, "SSL_CTX_new");
+  void (*ctx_free)(void *) = (void (*)(void *))dlsym(lib, "SSL_CTX_free");
+  int (*ctx_paths)(void *) =
+      (int (*)(void *))dlsym(lib, "SSL_CTX_set_default_verify_paths");
+  void (*ctx_verify)(void *, int, void *) =
+      (void (*)(void *, int, void *))dlsym(lib, "SSL_CTX_set_verify");
+  void *(*ssl_new)(void *) = (void *(*)(void *))dlsym(lib, "SSL_new");
+  int (*set_fd)(void *, int) = (int (*)(void *, int))dlsym(lib, "SSL_set_fd");
+  int (*set_host)(void *, const char *) =
+      (int (*)(void *, const char *))dlsym(lib, "SSL_set1_host");
+  long (*ctrl)(void *, int, long, void *) =
+      (long (*)(void *, int, long, void *))dlsym(lib, "SSL_ctrl");
+  int (*start)(void *) = (int (*)(void *))dlsym(lib, "SSL_connect");
+  conn->ssl_read = (int (*)(void *, void *, int))dlsym(lib, "SSL_read");
+  conn->ssl_write =
+      (int (*)(void *, const void *, int))dlsym(lib, "SSL_write");
+  conn->ssl_error =
+      (int (*)(const void *, int))dlsym(lib, "SSL_get_error");
+  conn->ssl_shutdown = (int (*)(void *))dlsym(lib, "SSL_shutdown");
+  conn->ssl_free = (void (*)(void *))dlsym(lib, "SSL_free");
+  if (!method || !ctx_new || !ctx_free || !ctx_paths || !ctx_verify ||
+      !ssl_new || !set_fd || !set_host || !ctrl || !start || !conn->ssl_read ||
+      !conn->ssl_write || !conn->ssl_error || !conn->ssl_shutdown ||
+      !conn->ssl_free)
+    return 0;
+  void *ctx = ctx_new(method());
+  if (!ctx)
+    return 0;
+  ctx_paths(ctx);
+  ctx_verify(ctx, 1 /* SSL_VERIFY_PEER */, NULL);
+  void *ssl = ssl_new(ctx);
+  ctx_free(ctx); /* the session keeps it */
+  if (!ssl)
+    return 0;
+  /* 55, 0: SSL_CTRL_SET_TLSEXT_HOSTNAME, a host name */
+  if (set_host(ssl, host) != 1 || set_fd(ssl, (int)conn->fd) != 1 ||
+      ctrl(ssl, 55, 0, (void *)host) != 1 || start(ssl) != 1) {
+    conn->ssl_free(ssl);
+    return 0;
   }
-
-  int64_t fd = iris_tcp_connect(host, port);
-  if (fd < 0)
-    return NULL;
-
-  void *ctx = p_ctx_new(p_method());
-  if (!ctx) {
-    iris_tcp_close(fd);
-    return NULL;
-  }
-  if (p_def_paths)
-    p_def_paths(ctx);
-
-  void *ssl = p_ssl_new(ctx);
-  if (!ssl) {
-    p_ctx_free(ctx);
-    iris_tcp_close(fd);
-    return NULL;
-  }
-  p_ssl_set_fd(ssl, (int)fd);
-  /* SSL_CTRL_SET_TLSEXT_HOSTNAME = 55 */
-  if (p_ssl_ctrl)
-    p_ssl_ctrl(ssl, 55, 0, (void *)host);
-  if (p_ssl_connect(ssl) <= 0) {
-    p_ssl_free(ssl);
-    p_ctx_free(ctx);
-    iris_tcp_close(fd);
-    return NULL;
-  }
-
-  char req[4096];
-  int rlen = snprintf(
-      req, sizeof(req),
-      "GET %s HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n", path, host);
-  p_ssl_write(ssl, req, rlen);
-
-  size_t cap = 16384, len = 0;
-  char *resp = (char *)xmalloc(cap);
-  for (;;) {
-    char buf[4096];
-    int n = p_ssl_read(ssl, buf, (int)sizeof(buf));
-    if (n <= 0)
-      break;
-    while (len + (size_t)n + 1 > cap) {
-      cap *= 2;
-      resp = (char *)xrealloc(resp, cap);
-    }
-    memcpy(resp + len, buf, (size_t)n);
-    len += (size_t)n;
-  }
-  resp[len] = '\0';
-  if (p_ssl_shutdown)
-    p_ssl_shutdown(ssl);
-  p_ssl_free(ssl);
-  p_ctx_free(ctx);
-  iris_tcp_close(fd);
-
-  char *body = strstr(resp, "\r\n\r\n");
-  if (body) {
-    body += 4;
-    size_t blen = len - (size_t)(body - resp);
-    char *result = (char *)xmalloc(blen + 1);
-    memcpy(result, body, blen);
-    result[blen] = '\0';
-    xfree(resp);
-    return result;
-  }
-  return resp;
+  conn->ssl = ssl;
+  return 1;
 }
 #endif
+
+static int http_send(HttpConn *conn, const char *data, size_t len) {
+  if (!conn->ssl)
+    return tcp_send_all(conn->fd, data, len) >= 0;
+  while (len > 0) {
+    int sent =
+        conn->ssl_write(conn->ssl, data, len > 1 << 20 ? 1 << 20 : (int)len);
+    if (sent <= 0)
+      return 0;
+    data += sent;
+    len -= (size_t)sent;
+  }
+  return 1;
+}
+
+/* How many bytes came: 0 when the peer closed the connection, -1 when it
+ * failed or nothing came in time. */
+static int64_t http_receive(HttpConn *conn, char *buf, size_t cap) {
+  if (!conn->ssl)
+    return tcp_recv_bounded(conn->fd, buf, (int64_t)cap);
+  errno = 0;
+  int got = conn->ssl_read(conn->ssl, buf, (int)cap);
+  if (got > 0)
+    return got;
+  /* Many servers close without the TLS goodbye: errors 1 and 5 (SSL,
+   * SYSCALL without an errno). A length says whether something is missing. */
+  int error = conn->ssl_error(conn->ssl, got);
+  return error == 6 || error == 1 || (error == 5 && errno == 0) ? 0 : -1;
+}
+
+static void http_close(HttpConn *conn) {
+  if (conn->ssl) {
+    conn->ssl_shutdown(conn->ssl);
+    conn->ssl_free(conn->ssl);
+  }
+  iris_tcp_close(conn->fd);
+}
+
+/* The header lines the runtime adds for a request with a body: only the
+ * methods that never have one go without. The caller's own `Content-Type`
+ * goes before the default one. */
+static void http_body_headers(const char *method, const char *headers,
+                              size_t payload_len, char *out, size_t cap) {
+  size_t len = 0;
+  out[0] = '\0';
+  if (payload_len == 0 &&
+      (strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0))
+    return;
+  snprintf(out, cap, "%sContent-Length: %zu\r\n",
+           http_header(headers, strlen(headers), "content-type", &len)
+               ? ""
+               : "Content-Type: application/json\r\n",
+           payload_len);
+}
+
+/* A response on its way. Once it is over, `msg` is its body ("" when there is
+ * none) and `status` its status: 0 when none came, -1 when it was cut short. */
+typedef struct HttpInbox {
+  int64_t conn;
+  int64_t status;
+  char *msg;
+  size_t len, cap;
+  struct HttpInbox *next;
+} HttpInbox;
+
+static void http_inbox_room(HttpInbox *in) {
+  if (in->cap - in->len > 8192)
+    return;
+  in->cap = in->cap ? in->cap * 2 : 16384;
+  in->msg = (char *)xrealloc(in->msg, in->cap);
+}
+
+/* Takes in the `got` bytes that `http_receive` put behind the others. 1 when
+ * the response is over. */
+static int http_inbox_add(HttpInbox *in, int64_t got, int is_head) {
+  const size_t limit = 64 * 1024 * 1024;
+  if (got > 0)
+    in->len += (size_t)got;
+  int state = got > 0 && in->len <= limit ? HTTP_OPEN
+              : got == 0                  ? HTTP_CLOSED
+                                          : HTTP_FAILED;
+  HttpReply reply = {0};
+  int done = http_reply(in->msg, in->len, is_head, state, &reply);
+  if (done == 0)
+    return 0;
+  if (done == 1) {
+    in->status = reply.status;
+  } else if (in->len >= 5 && memcmp(in->msg, "HTTP/", 5) == 0) {
+    in->status = -1;
+    reply.len = 0;
+  } else {
+    /* What a server that does not speak HTTP said. */
+    reply.body = in->msg;
+    reply.len = state == HTTP_CLOSED ? in->len : 0;
+  }
+  char *body = http_text(reply.body, reply.len);
+  xfree(in->msg);
+  in->msg = body;
+  return 1;
+}
+
+/* The first line and the headers of a request, in a buffer to free. */
+static char *http_request_head(const char *method, const HttpUrl *url,
+                               const char *headers, size_t payload_len) {
+  size_t cap = strlen(method) + strlen(url->path) + strlen(url->authority) +
+               strlen(headers) + 256;
+  char *head = (char *)xmalloc(cap);
+  char own[96];
+  http_body_headers(method, headers, payload_len, own, sizeof(own));
+  snprintf(head, cap, "%s %s HTTP/1.1\r\nHost: %s\r\n%s%s"
+                      "Connection: close\r\n\r\n",
+           method, url->path, url->authority, own, headers);
+  return head;
+}
+
+/* A method is one word. */
+static int http_is_method(const char *method) {
+  for (const unsigned char *c = (const unsigned char *)method; *c; c++)
+    if (*c <= 0x20 || *c >= 0x7f)
+      return 0;
+  return *method != '\0';
+}
+
+/* Sends one request and gives the body of its response, "" when there is none.
+ * `iris_http_status` tells what happened: the response's status, 0 when none
+ * came, -1 when the response was cut short. */
+static char *http_exchange(const char *method, const char *url_text,
+                           const char *body, const char *headers,
+                           int64_t timeout_ms) {
+  iris_sandbox_require_url_network(url_text);
+  iris_http_status = 0;
+  method = method && *method ? method : "GET";
+  body = body ? body : "";
+  headers = headers ? headers : "";
+  int64_t timeout =
+      timeout_ms > 0 && timeout_ms <= INT32_MAX ? timeout_ms : 30000;
+  HttpUrl url;
+  if (!http_is_method(method) || !http_parse_url(url_text, &url))
+    return http_text("", 0);
+#ifdef _WIN32
+  if (url.tls) {
+    char *answer = iris_winhttp_request(method, &url, body, headers, timeout);
+    http_url_free(&url);
+    return answer;
+  }
+#endif
+  HttpConn conn = {0};
+  conn.fd = iris_tcp_connect(url.host, url.port);
+  if (conn.fd < 0) {
+    http_url_free(&url);
+    return http_text("", 0);
+  }
+  (void)iris_tcp_set_timeout(conn.fd, timeout, timeout);
+  int ready = 1;
+#ifndef _WIN32
+  if (url.tls)
+    ready = http_start_tls(&conn, url.host);
+#endif
+  if (ready) {
+    size_t payload_len = strlen(body);
+    char *head = http_request_head(method, &url, headers, payload_len);
+    ready = http_send(&conn, head, strlen(head)) &&
+            http_send(&conn, body, payload_len);
+    xfree(head);
+  }
+  http_url_free(&url);
+  if (!ready) {
+    http_close(&conn);
+    return http_text("", 0);
+  }
+
+  HttpInbox in = {0};
+  int64_t got;
+  do {
+    http_inbox_room(&in);
+    got = http_receive(&conn, in.msg + in.len, in.cap - in.len - 1);
+  } while (!http_inbox_add(&in, got, strcmp(method, "HEAD") == 0));
+  http_close(&conn);
+  iris_http_status = in.status;
+  return in.msg;
+}
 
 char *iris_http_get(const char *url) {
-  iris_sandbox_require_url_network(url);
-#ifdef _WIN32
-  if (url && strncmp(url, "https://", 8) == 0)
-    return iris_winhttp_request("GET", url, "", "", 30000);
-#endif
-  char host[256] = {0}, path[2048] = {0};
-  int port = 80;
-  if (parse_url(url, host, &port, path) != 0) {
-    char *e = (char *)xmalloc(1);
-    e[0] = '\0';
-    return e;
-  }
-#ifndef _WIN32
-  if (url && strncmp(url, "https://", 8) == 0) {
-    char *tls_resp = iris_openssl_https_get(host, port, path);
-    if (tls_resp)
-      return tls_resp;
-  }
-#endif
-  int64_t fd = iris_tcp_connect(host, port);
-  if (fd < 0) {
-    char *e = (char *)xmalloc(1);
-    e[0] = '\0';
-    return e;
-  }
-
-  /* Send HTTP/1.0 GET request */
-  char req[4096];
-  snprintf(req, sizeof(req),
-           "GET %s HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n", path,
-           host);
-  iris_tcp_write(fd, req);
-
-  /* Read full response */
-  size_t cap = 16384, len = 0;
-  char *resp = (char *)xmalloc(cap);
-  for (;;) {
-    char buf[4096];
-    int n;
-#ifdef _WIN32
-    n = recv((SOCKET)fd, buf, sizeof(buf), 0);
-#else
-    n = recv((int)fd, buf, sizeof(buf), 0);
-#endif
-    if (n <= 0)
-      break;
-    while (len + n + 1 > cap) {
-      cap *= 2;
-      resp = (char *)xrealloc(resp, cap);
-    }
-    memcpy(resp + len, buf, n);
-    len += n;
-  }
-  resp[len] = '\0';
-  iris_tcp_close(fd);
-
-  /* Skip HTTP headers — find \r\n\r\n */
-  char *body = strstr(resp, "\r\n\r\n");
-  if (body) {
-    body += 4;
-    size_t blen = len - (body - resp);
-    char *result = (char *)xmalloc(blen + 1);
-    memcpy(result, body, blen);
-    result[blen] = '\0';
-    xfree(resp);
-    return result;
-  }
-  return resp; /* No header separator found — return as-is */
-}
-
-char *iris_http_post(const char *url, const char *body,
-                     const char *content_type) {
-  iris_sandbox_require_url_network(url);
-#ifdef _WIN32
-  if (url && strncmp(url, "https://", 8) == 0)
-    return iris_winhttp_request("POST", url, body, "", 30000);
-#endif
-  char host[256] = {0}, path[2048] = {0};
-  int port = 80;
-  if (parse_url(url, host, &port, path) != 0) {
-    char *e = (char *)xmalloc(1);
-    e[0] = '\0';
-    return e;
-  }
-  int64_t fd = iris_tcp_connect(host, port);
-  if (fd < 0) {
-    char *e = (char *)xmalloc(1);
-    e[0] = '\0';
-    return e;
-  }
-
-  size_t body_len = body ? strlen(body) : 0;
-  char req[8192];
-  snprintf(req, sizeof(req),
-           "POST %s HTTP/1.0\r\nHost: %s\r\nContent-Type: "
-           "%s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-           path, host, content_type ? content_type : "text/plain", body_len);
-  iris_tcp_write(fd, req);
-  if (body)
-    iris_tcp_write(fd, body);
-
-  size_t cap = 16384, len = 0;
-  char *resp = (char *)xmalloc(cap);
-  for (;;) {
-    char buf[4096];
-    int n;
-#ifdef _WIN32
-    n = recv((SOCKET)fd, buf, sizeof(buf), 0);
-#else
-    n = recv((int)fd, buf, sizeof(buf), 0);
-#endif
-    if (n <= 0)
-      break;
-    while (len + n + 1 > cap) {
-      cap *= 2;
-      resp = (char *)xrealloc(resp, cap);
-    }
-    memcpy(resp + len, buf, n);
-    len += n;
-  }
-  resp[len] = '\0';
-  iris_tcp_close(fd);
-
-  char *hdr_end = strstr(resp, "\r\n\r\n");
-  if (hdr_end) {
-    hdr_end += 4;
-    size_t blen = len - (hdr_end - resp);
-    char *result = (char *)xmalloc(blen + 1);
-    memcpy(result, hdr_end, blen);
-    result[blen] = '\0';
-    xfree(resp);
-    return result;
-  }
-  return resp;
+  return http_exchange("GET", url, "", "", 0);
 }
 
 char *iris_http_post_json(const char *url, const char *json_body) {
-  return iris_http_post(url, json_body, "application/json");
+  return http_exchange("POST", url, json_body, "", 0);
+}
+
+/* `http_post(url, body)`, as documented, with the content type the
+ * interpreter sends. It took a third `content_type` that codegen never
+ * passed, so the header was read from an unset register (#161). */
+char *iris_http_post(const char *url, const char *body) {
+  return http_exchange("POST", url, body, "", 0);
 }
 
 char *iris_http_request(const char *method, const char *url, const char *body) {
-  iris_sandbox_require_url_network(url);
-  const char *m = (method && *method) ? method : "GET";
-#ifdef _WIN32
-  if (url && strncmp(url, "https://", 8) == 0)
-    return iris_winhttp_request(m, url, body, "", 30000);
-#endif
-  const char *content_type = "application/json";
-  if (strcmp(m, "GET") == 0 && (!body || strlen(body) == 0)) {
-    return iris_http_get(url);
-  }
-  char host[256] = {0}, path[2048] = {0};
-  int port = 80;
-  if (parse_url(url, host, &port, path) != 0) {
-    char *e = (char *)xmalloc(1);
-    e[0] = '\0';
-    return e;
-  }
-  int64_t fd = iris_tcp_connect(host, port);
-  if (fd < 0) {
-    char *e = (char *)xmalloc(1);
-    e[0] = '\0';
-    return e;
-  }
-
-  size_t body_len = body ? strlen(body) : 0;
-  char req[8192];
-  if (body_len > 0) {
-    snprintf(req, sizeof(req),
-             "%s %s HTTP/1.0\r\nHost: %s\r\nContent-Type: "
-             "%s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-             m, path, host, content_type, body_len);
-  } else {
-    snprintf(req, sizeof(req),
-             "%s %s HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n", m, path,
-             host);
-  }
-  iris_tcp_write(fd, req);
-  if (body && body_len > 0)
-    iris_tcp_write(fd, body);
-
-  size_t cap = 16384, len = 0;
-  char *resp = (char *)xmalloc(cap);
-  for (;;) {
-    char buf[4096];
-    int n;
-#ifdef _WIN32
-    n = recv((SOCKET)fd, buf, sizeof(buf), 0);
-#else
-    n = recv((int)fd, buf, sizeof(buf), 0);
-#endif
-    if (n <= 0)
-      break;
-    while (len + n + 1 > cap) {
-      cap *= 2;
-      resp = (char *)xrealloc(resp, cap);
-    }
-    memcpy(resp + len, buf, n);
-    len += n;
-  }
-  resp[len] = '\0';
-  iris_tcp_close(fd);
-
-  char *hdr_end = strstr(resp, "\r\n\r\n");
-  if (hdr_end) {
-    hdr_end += 4;
-    size_t blen = len - (hdr_end - resp);
-    char *result = (char *)xmalloc(blen + 1);
-    memcpy(result, hdr_end, blen);
-    result[blen] = '\0';
-    xfree(resp);
-    return result;
-  }
-  return resp;
+  return http_exchange(method, url, body, "", 0);
 }
 
 char *iris_http_request_headers(const char *method, const char *url,
                                 const char *body, const char *headers,
                                 int64_t timeout_ms) {
-  iris_sandbox_require_url_network(url);
-  iris_http_status = 0;
-  const char *m = (method && *method) ? method : "GET";
-#ifdef _WIN32
-  if (url && strncmp(url, "https://", 8) == 0) {
-    return iris_winhttp_request(m, url, body, headers, timeout_ms);
-  }
-#else
-  if (url && strncmp(url, "https://", 8) == 0) {
-    char *empty = (char *)xmalloc(1);
-    empty[0] = '\0';
-    return empty;
-  }
-#endif
-  char host[256] = {0}, path[2048] = {0};
-  int port = 80;
-  if (parse_url(url, host, &port, path) != 0) {
-    char *empty = (char *)xmalloc(1);
-    empty[0] = '\0';
-    return empty;
-  }
-  int64_t fd = iris_tcp_connect(host, port);
-  if (fd < 0) {
-    char *empty = (char *)xmalloc(1);
-    empty[0] = '\0';
-    return empty;
-  }
-  int64_t timeout = timeout_ms > 0 ? timeout_ms : 30000;
-  (void)iris_tcp_set_timeout(fd, timeout, timeout);
-
-  const char *payload = body ? body : "";
-  const char *extra = headers ? headers : "";
-  size_t payload_len = strlen(payload);
-  size_t request_capacity = strlen(m) + strlen(path) + strlen(host) +
-                            strlen(extra) + payload_len + 512;
-  char *request_text = (char *)xmalloc(request_capacity);
-  int request_len = snprintf(request_text, request_capacity,
-                             "%s %s HTTP/1.1\r\nHost: %s\r\nContent-Type: "
-                             "application/json\r\n%sContent-Length: "
-                             "%zu\r\nConnection: close\r\n\r\n%s",
-                             m, path, host, extra, payload_len, payload);
-  if (request_len < 0 || (size_t)request_len >= request_capacity ||
-      iris_tcp_write_all(fd, request_text) < 0) {
-    xfree(request_text);
-    iris_tcp_close(fd);
-    char *empty = (char *)xmalloc(1);
-    empty[0] = '\0';
-    return empty;
-  }
-  xfree(request_text);
-
-  size_t capacity = 16384, length = 0;
-  char *response = (char *)xmalloc(capacity);
-  for (;;) {
-    char buffer[8192];
-#ifdef _WIN32
-    int count = recv((SOCKET)fd, buffer, sizeof(buffer), 0);
-#else
-    ssize_t count = recv((int)fd, buffer, sizeof(buffer), 0);
-#endif
-    if (count <= 0)
-      break;
-    if (length + (size_t)count + 1 > 64 * 1024 * 1024) {
-      xfree(response);
-      iris_tcp_close(fd);
-      char *empty = (char *)xmalloc(1);
-      empty[0] = '\0';
-      return empty;
-    }
-    while (length + (size_t)count + 1 > capacity)
-      capacity *= 2;
-    response = (char *)xrealloc(response, capacity);
-    memcpy(response + length, buffer, (size_t)count);
-    length += (size_t)count;
-  }
-  iris_tcp_close(fd);
-  response[length] = '\0';
-  {
-    long long parsed_status = 0;
-    if (sscanf(response, "HTTP/%*s %lld", &parsed_status) == 1)
-      iris_http_status = (int64_t)parsed_status;
-  }
-  char *body_start = strstr(response, "\r\n\r\n");
-  if (!body_start)
-    return response;
-  body_start += 4;
-  size_t body_len = length - (size_t)(body_start - response);
-  char *result = (char *)xmalloc(body_len + 1);
-  memcpy(result, body_start, body_len);
-  result[body_len] = '\0';
-  xfree(response);
-  return result;
+  return http_exchange(method, url, body, headers, timeout_ms);
 }
 
 int64_t iris_http_last_status(void) { return iris_http_status; }
@@ -8879,8 +11547,8 @@ char *iris_http_get(const char *url) {
   *e = '\0';
   return e;
 }
-char *iris_http_post(const char *url, const char *body,
-                     const char *content_type) {
+static char *iris_http_post_typed(const char *url, const char *body,
+                                  const char *content_type) {
   iris_sandbox_require_url_network(url);
   (void)url;
   (void)body;
@@ -8890,7 +11558,13 @@ char *iris_http_post(const char *url, const char *body,
   return e;
 }
 char *iris_http_post_json(const char *url, const char *json_body) {
-  return iris_http_post(url, json_body, "application/json");
+  return iris_http_post_typed(url, json_body, "application/json");
+}
+/* `http_post(url, body)`, as documented, with the content type the
+ * interpreter sends. It took a third `content_type` that codegen never
+ * passed, so the header was read from an unset register (#161). */
+char *iris_http_post(const char *url, const char *body) {
+  return iris_http_post_typed(url, body, "application/json");
 }
 char *iris_http_request(const char *method, const char *url, const char *body) {
   iris_sandbox_require_url_network(url);
@@ -8922,178 +11596,290 @@ int64_t iris_http_tls_available(void) { return 0; }
 /*  JSON (minimal recursive descent parser + serializer)                    */
 /* ======================================================================== */
 
-static const char *json_skip_ws(const char *p) {
-  while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
-    p++;
-  return p;
+/* JSON text is read by the rules of RFC 8259. A document that breaks them, is
+ * nested 128 deep or holds a number no f64 can hold gives NULL, so a caller
+ * sees "not JSON" and never the part before the mistake. */
+typedef struct {
+  const char *p;
+  int depth;
+} JsonIn;
+
+static IrisVal *json_read_value(JsonIn *in);
+
+static void json_skip_ws(JsonIn *in) {
+  while (*in->p == ' ' || *in->p == '\t' || *in->p == '\n' || *in->p == '\r')
+    in->p++;
 }
 
-static IrisVal *json_parse_value(const char **p);
+/* Four hex digits as a number, or -1. Stops at the end of the text. */
+static int32_t json_hex4(const char *p) {
+  int32_t code = 0;
+  for (int i = 0; i < 4; i++) {
+    char c = p[i];
+    int digit = c >= '0' && c <= '9'   ? c - '0'
+                : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                                       : -1;
+    if (digit < 0)
+      return -1;
+    code = code * 16 + digit;
+  }
+  return code;
+}
 
-static IrisVal *json_parse_string(const char **p) {
-  if (**p != '"')
-    return iris_box_str("");
-  (*p)++;
-  const char *start = *p;
-  size_t cap = 256, len = 0;
+/* The text of the string that starts at in->p, or NULL. */
+static char *json_read_string(JsonIn *in) {
+  const char *p = in->p + 1;
+  size_t cap = 64, len = 0;
   char *buf = (char *)xmalloc(cap);
-  while (**p && **p != '"') {
-    if (**p == '\\') {
-      (*p)++;
-      char c = **p;
-      switch (c) {
-      case 'n':
-        buf[len++] = '\n';
-        break;
-      case 't':
-        buf[len++] = '\t';
-        break;
-      case 'r':
-        buf[len++] = '\r';
-        break;
-      case '"':
-        buf[len++] = '"';
-        break;
-      case '\\':
-        buf[len++] = '\\';
-        break;
-      case '/':
-        buf[len++] = '/';
-        break;
-      default:
-        buf[len++] = c;
-        break;
-      }
-    } else {
-      buf[len++] = **p;
+  for (;;) {
+    unsigned char c = (unsigned char)*p;
+    if (c == '"') {
+      buf[len] = '\0';
+      in->p = p + 1;
+      return buf;
     }
-    if (len + 2 >= cap) {
+    if (c < 0x20) /* the text ends here, or a control character not escaped */
+      goto bad;
+    if (len + 5 > cap) {
       cap *= 2;
       buf = (char *)xrealloc(buf, cap);
     }
-    (*p)++;
+    if (c != '\\') {
+      buf[len++] = (char)c;
+      p++;
+      continue;
+    }
+    switch (p[1]) {
+    case '"':
+    case '\\':
+    case '/':
+      buf[len++] = p[1];
+      break;
+    case 'b':
+      buf[len++] = '\b';
+      break;
+    case 'f':
+      buf[len++] = '\f';
+      break;
+    case 'n':
+      buf[len++] = '\n';
+      break;
+    case 'r':
+      buf[len++] = '\r';
+      break;
+    case 't':
+      buf[len++] = '\t';
+      break;
+    case 'u': {
+      int32_t code = json_hex4(p + 2);
+      if (code < 0 || (code >= 0xDC00 && code <= 0xDFFF))
+        goto bad;
+      if (code >= 0xD800 && code <= 0xDBFF) {
+        int32_t low = p[6] == '\\' && p[7] == 'u' ? json_hex4(p + 8) : -1;
+        if (low < 0xDC00 || low > 0xDFFF)
+          goto bad;
+        code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+        p += 6;
+      }
+      if (code == 0) /* text cannot hold a zero byte */
+        code = 0xFFFD;
+      if (code < 0x80) {
+        buf[len++] = (char)code;
+      } else if (code < 0x800) {
+        buf[len++] = (char)(0xC0 | (code >> 6));
+        buf[len++] = (char)(0x80 | (code & 0x3F));
+      } else if (code < 0x10000) {
+        buf[len++] = (char)(0xE0 | (code >> 12));
+        buf[len++] = (char)(0x80 | ((code >> 6) & 0x3F));
+        buf[len++] = (char)(0x80 | (code & 0x3F));
+      } else {
+        buf[len++] = (char)(0xF0 | (code >> 18));
+        buf[len++] = (char)(0x80 | ((code >> 12) & 0x3F));
+        buf[len++] = (char)(0x80 | ((code >> 6) & 0x3F));
+        buf[len++] = (char)(0x80 | (code & 0x3F));
+      }
+      p += 4;
+      break;
+    }
+    default:
+      goto bad;
+    }
+    p += 2;
   }
-  if (**p == '"')
-    (*p)++;
-  buf[len] = '\0';
-  IrisVal *v = iris_box_str(buf);
+bad:
   xfree(buf);
-  return v;
+  return NULL;
 }
 
-static IrisVal *json_parse_number(const char **p) {
-  const char *start = *p;
-  int is_float = 0;
-  if (**p == '-')
-    (*p)++;
-  while (**p >= '0' && **p <= '9')
-    (*p)++;
-  if (**p == '.') {
-    is_float = 1;
-    (*p)++;
-    while (**p >= '0' && **p <= '9')
-      (*p)++;
+static int json_is_digit(char c) { return c >= '0' && c <= '9'; }
+
+static IrisVal *json_read_number(JsonIn *in) {
+  const char *start = in->p, *p = start;
+  int whole = 1;
+  if (*p == '-')
+    p++;
+  if (!json_is_digit(*p))
+    return NULL;
+  if (*p == '0')
+    p++;
+  else
+    while (json_is_digit(*p))
+      p++;
+  if (*p == '.') {
+    whole = 0;
+    p++;
+    if (!json_is_digit(*p))
+      return NULL;
+    while (json_is_digit(*p))
+      p++;
   }
-  if (**p == 'e' || **p == 'E') {
-    is_float = 1;
-    (*p)++;
-    if (**p == '+' || **p == '-')
-      (*p)++;
-    while (**p >= '0' && **p <= '9')
-      (*p)++;
+  if (*p == 'e' || *p == 'E') {
+    whole = 0;
+    p++;
+    if (*p == '+' || *p == '-')
+      p++;
+    if (!json_is_digit(*p))
+      return NULL;
+    while (json_is_digit(*p))
+      p++;
   }
-  if (is_float)
-    return iris_box_f64(strtod(start, NULL));
-  return iris_box_i64(strtoll(start, NULL, 10));
+  in->p = p;
+  /* A whole number stays exact while i64 or u64 can hold it. -0 is the f64. */
+  if (whole && !(start[0] == '-' && start[1] == '0')) {
+    errno = 0;
+    long long n = strtoll(start, NULL, 10);
+    if (errno != ERANGE)
+      return iris_box_i64((int64_t)n);
+    if (*start != '-') {
+      errno = 0;
+      unsigned long long u = strtoull(start, NULL, 10);
+      if (errno != ERANGE)
+        return iris_box_u64((uint64_t)u);
+    }
+  }
+  double x = strtod(start, NULL);
+  return isfinite(x) ? iris_box_f64(x) : NULL;
 }
 
-static IrisVal *json_parse_array(const char **p) {
-  (*p)++; /* skip '[' */
-  IrisList *list = iris_list_new();
-  *p = json_skip_ws(*p);
-  if (**p == ']') {
-    (*p)++;
-    return iris_box_list(list);
+static IrisVal *json_read_array(JsonIn *in) {
+  in->p++; /* '[' */
+  IrisVal *boxed = iris_box_list(iris_list_new());
+  json_skip_ws(in);
+  if (*in->p == ']') {
+    in->p++;
+    return boxed;
   }
   for (;;) {
-    IrisVal *elem = json_parse_value(p);
-    iris_list_push(list, elem);
-    *p = json_skip_ws(*p);
-    if (**p == ',') {
-      (*p)++;
-      *p = json_skip_ws(*p);
-    } else
+    IrisVal *item = json_read_value(in);
+    if (!item)
       break;
+    iris_list_push((IrisList *)boxed->ptr, item);
+    json_skip_ws(in);
+    char c = *in->p;
+    if (c != ',' && c != ']')
+      break;
+    in->p++;
+    if (c == ']')
+      return boxed;
   }
-  if (**p == ']')
-    (*p)++;
-  return iris_box_list(list);
+  iris_drop_box(boxed);
+  return NULL;
 }
 
-static IrisVal *json_parse_object(const char **p) {
-  (*p)++; /* skip '{' */
-  IrisMap *map = iris_map_new();
-  *p = json_skip_ws(*p);
-  if (**p == '}') {
-    (*p)++;
-    return iris_box_map(map);
+static IrisVal *json_read_object(JsonIn *in) {
+  in->p++; /* '{' */
+  IrisVal *boxed = iris_box_map(iris_map_new());
+  json_skip_ws(in);
+  if (*in->p == '}') {
+    in->p++;
+    return boxed;
   }
   for (;;) {
-    *p = json_skip_ws(*p);
-    /* Parse key (must be a string) */
-    if (**p != '"')
+    json_skip_ws(in);
+    char *key = *in->p == '"' ? json_read_string(in) : NULL;
+    if (!key)
       break;
-    IrisVal *kv = json_parse_string(p);
-    char *key = kv->str ? kv->str : "";
-    *p = json_skip_ws(*p);
-    if (**p == ':')
-      (*p)++;
-    *p = json_skip_ws(*p);
-    IrisVal *val = json_parse_value(p);
-    (void)key;
-    iris_map_set(map, kv, val);
-    iris_drop_box(kv);
-    *p = json_skip_ws(*p);
-    if (**p == ',') {
-      (*p)++;
-    } else
+    json_skip_ws(in);
+    IrisVal *item = NULL;
+    if (*in->p == ':') {
+      in->p++;
+      item = json_read_value(in);
+    }
+    if (item) {
+      IrisVal *name = iris_box_str(key);
+      iris_map_set((IrisMap *)boxed->ptr, name, item);
+      iris_drop_box(name);
+    }
+    xfree(key);
+    if (!item)
       break;
+    json_skip_ws(in);
+    char c = *in->p;
+    if (c != ',' && c != '}')
+      break;
+    in->p++;
+    if (c == '}')
+      return boxed;
   }
-  if (**p == '}')
-    (*p)++;
-  return iris_box_map(map);
+  iris_drop_box(boxed);
+  return NULL;
 }
 
-static IrisVal *json_parse_value(const char **p) {
-  *p = json_skip_ws(*p);
-  if (**p == '"')
-    return json_parse_string(p);
-  if (**p == '{')
-    return json_parse_object(p);
-  if (**p == '[')
-    return json_parse_array(p);
-  if (**p == 't' && strncmp(*p, "true", 4) == 0) {
-    *p += 4;
+static IrisVal *json_read_value(JsonIn *in) {
+  json_skip_ws(in);
+  switch (*in->p) {
+  case '"': {
+    char *text = json_read_string(in);
+    if (!text)
+      return NULL;
+    IrisVal *boxed = iris_box_str(text);
+    xfree(text);
+    return boxed;
+  }
+  case '{':
+  case '[': {
+    if (++in->depth >= 128)
+      return NULL;
+    IrisVal *boxed = *in->p == '{' ? json_read_object(in) : json_read_array(in);
+    in->depth--;
+    return boxed;
+  }
+  case 't':
+    if (strncmp(in->p, "true", 4) != 0)
+      return NULL;
+    in->p += 4;
     return iris_box_bool(1);
-  }
-  if (**p == 'f' && strncmp(*p, "false", 5) == 0) {
-    *p += 5;
+  case 'f':
+    if (strncmp(in->p, "false", 5) != 0)
+      return NULL;
+    in->p += 5;
     return iris_box_bool(0);
-  }
-  if (**p == 'n' && strncmp(*p, "null", 4) == 0) {
-    *p += 4;
+  case 'n':
+    if (strncmp(in->p, "null", 4) != 0)
+      return NULL;
+    in->p += 4;
     return iris_box_option(iris_make_none());
+  default:
+    return json_read_number(in);
   }
-  if (**p == '-' || (**p >= '0' && **p <= '9'))
-    return json_parse_number(p);
-  return iris_box_str(""); /* parse error fallback */
+}
+
+/* The whole document, with nothing but blanks after it, or NULL. */
+static IrisVal *json_read_document(const char *text) {
+  JsonIn in = {text, 0};
+  IrisVal *root = json_read_value(&in);
+  json_skip_ws(&in);
+  if (root && *in.p) {
+    iris_drop_box(root);
+    return NULL;
+  }
+  return root;
 }
 
 IrisVal *iris_json_parse(const char *str) {
-  if (!str)
-    return iris_box_str("");
-  const char *p = str;
-  return json_parse_value(&p);
+  IrisVal *root = str ? json_read_document(str) : NULL;
+  return root ? root : iris_box_str("");
 }
 
 /* Stringify helper — recursive */
@@ -9129,6 +11915,12 @@ static void json_stringify_val(IrisVal *v, char **out, size_t *len,
     JSON_APPEND(buf);
     break;
   }
+  case IRIS_TAG_U64: {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%llu", (unsigned long long)v->i64);
+    JSON_APPEND(buf);
+    break;
+  }
   case IRIS_TAG_I32: {
     char buf[32];
     snprintf(buf, sizeof(buf), "%d", v->i32);
@@ -9138,13 +11930,15 @@ static void json_stringify_val(IrisVal *v, char **out, size_t *len,
   case IRIS_TAG_F64: {
     char buf[400];
     iris_format_float(v->f64, 0, buf, sizeof(buf));
-    JSON_APPEND(buf);
+    /* JSON has no infinity and no NaN. */
+    JSON_APPEND(isfinite(v->f64) ? buf : "null");
     break;
   }
   case IRIS_TAG_F32: {
     char buf[400];
     iris_format_float((double)v->f32, 1, buf, sizeof(buf));
-    JSON_APPEND(buf);
+    /* JSON has no infinity and no NaN. */
+    JSON_APPEND(isfinite(v->f32) ? buf : "null");
     break;
   }
   case IRIS_TAG_BOOL:
@@ -9170,8 +11964,20 @@ static void json_stringify_val(IrisVal *v, char **out, size_t *len,
         case '\t':
           JSON_APPEND("\\t");
           break;
+        case '\b':
+          JSON_APPEND("\\b");
+          break;
+        case '\f':
+          JSON_APPEND("\\f");
+          break;
         default:
-          JSON_APPEND_CHAR(*s);
+          if ((unsigned char)*s < 0x20) {
+            char escaped[7];
+            snprintf(escaped, sizeof(escaped), "\\u%04x", (unsigned int)(unsigned char)*s);
+            JSON_APPEND(escaped);
+          } else {
+            JSON_APPEND_CHAR(*s);
+          }
           break;
         }
       }
@@ -9181,6 +11987,7 @@ static void json_stringify_val(IrisVal *v, char **out, size_t *len,
   }
   case IRIS_TAG_LIST: {
     IrisList *l = (IrisList *)v->ptr;
+    iris_list_ensure_boxed(l);
     JSON_APPEND_CHAR('[');
     if (l) {
       for (size_t i = 0; i < l->len; i++) {
@@ -9204,12 +12011,12 @@ static void json_stringify_val(IrisVal *v, char **out, size_t *len,
         if (!first)
           JSON_APPEND_CHAR(',');
         first = 0;
-        JSON_APPEND_CHAR('"');
-        if (e->key)
-          JSON_APPEND(e->key);
-        JSON_APPEND_CHAR('"');
+        IrisVal key = {0};
+        key.tag = IRIS_TAG_STR;
+        key.str = e->key;
+        json_stringify_val(&key, out, len, cap);
         JSON_APPEND_CHAR(':');
-        json_stringify_val(e->val, out, len, cap);
+        json_stringify_val(iris_map_entry_val(e), out, len, cap);
       }
       free(sorted);
     }
@@ -9242,6 +12049,7 @@ static void json_stringify_val(IrisVal *v, char **out, size_t *len,
   }
   case IRIS_TAG_TUPLE: {
     IrisList *t = (IrisList *)v->ptr;
+    iris_list_ensure_boxed(t);
     JSON_APPEND_CHAR('[');
     if (t) {
       for (size_t i = 0; i < t->len; i++) {
@@ -9257,6 +12065,7 @@ static void json_stringify_val(IrisVal *v, char **out, size_t *len,
     // Struct is stored as IrisList of field values.
     // Field names are not available at runtime; use numeric indices.
     IrisList *fields = (IrisList *)v->ptr;
+    iris_list_ensure_boxed(fields);
     JSON_APPEND_CHAR('{');
     if (fields) {
       for (size_t i = 0; i < fields->len; i++) {
@@ -9308,69 +12117,45 @@ char *iris_json_stringify(IrisVal *val) {
   return out;
 }
 
+/* The value at a dotted path: text as it is, anything else as JSON. An empty
+ * path is the whole document. "" when the text is not JSON or nothing is
+ * there. */
 char *iris_json_query(const char *json, const char *path) {
-  if (!json || !path)
-    return xstrdup("");
-  const char *cursor = json_skip_ws(json);
-  IrisVal *root = json_parse_value(&cursor);
+  IrisVal *root = json && path ? json_read_document(json) : NULL;
   IrisVal *current = root;
   const char *segment = path;
-  char *out = NULL;
-  while (*segment) {
+  int more = root && *path;
+  while (more && current) {
     const char *dot = strchr(segment, '.');
     size_t length = dot ? (size_t)(dot - segment) : strlen(segment);
-    if (length == 0 || length >= 256 || !current) {
-      out = xstrdup("");
-      goto done;
-    }
-    char key[256];
-    memcpy(key, segment, length);
-    key[length] = '\0';
+    IrisVal *found = NULL;
     if (current->tag == IRIS_TAG_MAP) {
       IrisMap *map = (IrisMap *)current->ptr;
-      IrisVal *found = NULL;
-      if (map) {
-        for (size_t bucket = 0; bucket < map->n_buckets && !found; bucket++) {
-          for (IrisMapEntry *entry = map->buckets[bucket]; entry;
-               entry = entry->next) {
-            if (entry->key && strcmp(entry->key, key) == 0) {
-              found = entry->val;
-              break;
-            }
-          }
+      for (size_t b = 0; map && b < map->n_buckets && !found; b++) {
+        for (IrisMapEntry *e = map->buckets[b]; e && !found; e = e->next) {
+          if (e->key && strncmp(e->key, segment, length) == 0 &&
+              e->key[length] == '\0')
+            found = iris_map_entry_val(e);
         }
       }
-      current = found;
     } else if (current->tag == IRIS_TAG_LIST) {
-      char *endptr = NULL;
-      long index = strtol(key, &endptr, 10);
       IrisList *list = (IrisList *)current->ptr;
-      if (!endptr || *endptr != '\0' || index < 0 || !list ||
-          (size_t)index >= list->len) {
-        out = xstrdup("");
-        goto done;
+      size_t index = 0, i = 0;
+      while (i < length && json_is_digit(segment[i]) && index < list->len)
+        index = index * 10 + (size_t)(segment[i++] - '0');
+      if (length > 0 && i == length && index < list->len) {
+        iris_list_ensure_boxed(list);
+        found = list->data[index];
       }
-      current = list->data[index];
-    } else {
-      out = xstrdup("");
-      goto done;
     }
-    if (!current) {
-      out = xstrdup("");
-      goto done;
-    }
-    if (!dot)
-      break;
-    segment = dot + 1;
+    current = found;
+    more = dot != NULL;
+    segment = dot ? dot + 1 : segment;
   }
-  if (!current) {
-    out = xstrdup("");
-  } else if (current->tag == IRIS_TAG_STR) {
-    out = xstrdup(current->str ? current->str : "");
-  } else {
-    out = iris_json_stringify(current);
-  }
-done:
+  char *out = !current ? xstrdup("")
+              : current->tag == IRIS_TAG_STR
+                  ? xstrdup(current->str ? current->str : "")
+                  : iris_json_stringify(current);
   iris_drop_box(root);
   return out;
 }
@@ -9386,6 +12171,7 @@ IrisList *iris_set_new(void) { return iris_list_new(); }
 void iris_set_add(IrisList *set, IrisVal *val) {
   if (!set || !val)
     return;
+  iris_list_ensure_boxed(set);
   for (size_t i = 0; i < set->len; i++) {
     if (iris_val_equal(set->data[i], val))
       return; /* already present */
@@ -9396,6 +12182,7 @@ void iris_set_add(IrisList *set, IrisVal *val) {
 int iris_set_contains(IrisList *set, IrisVal *val) {
   if (!set || !val)
     return 0;
+  iris_list_ensure_boxed(set);
   for (size_t i = 0; i < set->len; i++) {
     if (iris_val_equal(set->data[i], val))
       return 1;
@@ -9406,6 +12193,7 @@ int iris_set_contains(IrisList *set, IrisVal *val) {
 void iris_set_remove(IrisList *set, IrisVal *val) {
   if (!set || !val)
     return;
+  iris_list_ensure_boxed(set);
   iris_tx_record_list(set);
   for (size_t i = 0; i < set->len; i++) {
     if (iris_val_equal(set->data[i], val)) {
@@ -9427,707 +12215,761 @@ IrisList *iris_set_to_list(IrisList *set) {
   IrisList *out = iris_list_new();
   if (!set)
     return out;
+  iris_list_ensure_boxed(set);
   for (size_t i = 0; i < set->len; i++)
     iris_list_push(out, set->data[i]);
   return out;
 }
 
 /* ======================================================================== */
-/*  Regex (simple pattern matching — no external dependency)                */
+/*  Regular expressions                                                     */
 /* ======================================================================== */
-/* We implement a simple regex subset: exact match, ., *, +, ?, ^, $        */
-/* Extended: [...] char classes, (...) grouping, | alternation,              */
-/*           \d \w \s shorthand classes, [^...] negated classes             */
-/* For full regex, compiled code can use platform regex via FFI.             */
 
-static int simple_match(const char *pat, const char *str);
-static int match_here(const char *re, const char *text);
+/* `src/interp/regex.rs` is the same program in Rust: a change here belongs
+ * there too.
+ *
+ * A pattern becomes a list of steps, and a search follows every way through
+ * the steps at the same time, one character of the text after another. The
+ * work is at most steps times characters, whatever the pattern. The ways are
+ * kept in order of preference, so the match is the one a backtracking engine
+ * finds: the leftmost, and there the first alternative, the longest
+ * repetition for `*` and the shortest for `*?`.
+ *
+ * Offsets between steps are relative, so repeating a part of a pattern is
+ * copying its steps. */
 
-static int match_char_class(const char *cc, char c, const char **end) {
-  /* cc points past the opening '['. Returns 1 if c matches, sets *end past ']'.
-   */
-  int negated = 0;
-  if (*cc == '^') {
-    negated = 1;
-    cc++;
-  }
-  int matched = 0;
-  while (*cc != '\0' && *cc != ']') {
-    char lo = *cc;
-    if (cc[1] == '-' && cc[2] != '\0' && cc[2] != ']') {
-      /* Range: lo-hi */
-      char hi = cc[2];
-      if (c >= lo && c <= hi)
-        matched = 1;
-      cc += 3;
-      if (*cc == '-') {
-        cc++;
-      } /* skip trailing dash if present */
-    } else if (lo == '\\' && cc[1] != '\0') {
-      /* Escape inside class */
-      cc++;
-      char esc = *cc++;
-      if (esc == 'd' && isdigit((unsigned char)c))
-        matched = 1;
-      else if (esc == 'w' && (isalnum((unsigned char)c) || c == '_'))
-        matched = 1;
-      else if (esc == 's' && (c == ' ' || c == '\t' || c == '\n' || c == '\r'))
-        matched = 1;
-      else if (c == esc)
-        matched = 1;
-    } else {
-      if (c == lo)
-        matched = 1;
-      cc++;
-    }
-  }
-  if (*cc == ']')
-    cc++;
-  *end = cc;
-  return negated ? !matched : matched;
+#define IRIS_RE_MOST_STEPS 50000
+#define IRIS_RE_MOST_TIMES 1000
+#define IRIS_RE_MOST_DEPTH 200
+#define IRIS_RE_NO_LIMIT (-1)
+
+typedef enum {
+  IRIS_RE_CHAR,
+  IRIS_RE_ANY,
+  IRIS_RE_SET,   /* one of `b` ranges from `a` on */
+  IRIS_RE_UNSET, /* none of them */
+  IRIS_RE_FORK,  /* two ways on; the first is preferred */
+  IRIS_RE_JUMP,
+  IRIS_RE_START,
+  IRIS_RE_END,
+  IRIS_RE_EDGE,
+  IRIS_RE_NO_EDGE,
+  IRIS_RE_FOUND
+} IrisReOp;
+
+typedef struct {
+  IrisReOp op;
+  int64_t a, b;
+} IrisReStep;
+
+typedef struct {
+  uint32_t low, high;
+} IrisReRange;
+
+typedef struct {
+  const char *pattern, *at;
+  int depth;
+  /* What is wrong with the pattern; NULL while nothing is. */
+  const char *wrong;
+  char text[64];
+  IrisReStep *steps;
+  int64_t len, cap;
+  IrisReRange *ranges;
+  int64_t range_len, range_cap;
+} IrisRegex;
+
+static void *iris_re_alloc(void *old, size_t count, size_t size) {
+  void *out = realloc(old, (count ? count : 1) * size);
+  if (!out)
+    iris_panic("out of memory for a regular expression");
+  return out;
 }
 
-static int match_here(const char *re, const char *text) {
-  if (re[0] == '\0')
+/* The character at `at` and its length in bytes: 0 at the end of the string.
+ * A byte that is not UTF-8 counts as one character. */
+static uint32_t iris_re_decode(const char *at, int *length) {
+  const unsigned char *s = (const unsigned char *)at;
+  if (s[0] < 0x80) {
+    *length = s[0] != 0;
+    return s[0];
+  }
+  int more = s[0] >= 0xF0 ? 3 : s[0] >= 0xE0 ? 2 : s[0] >= 0xC0 ? 1 : 0;
+  uint32_t c = s[0] & (0x3Fu >> more);
+  for (int i = 1; i <= more; i++) {
+    if ((s[i] & 0xC0) != 0x80) {
+      more = 0;
+      break;
+    }
+    c = c << 6 | (s[i] & 0x3Fu);
+  }
+  *length = more + 1;
+  return more ? c : 0x110000u + s[0];
+}
+
+static void iris_re_wrong(IrisRegex *re, const char *why) {
+  if (!re->wrong)
+    re->wrong = why;
+}
+
+static int iris_re_eat(IrisRegex *re, char c) {
+  int there = *re->at == c;
+  re->at += there;
+  return there;
+}
+
+static uint32_t iris_re_take(IrisRegex *re) {
+  int length;
+  uint32_t c = iris_re_decode(re->at, &length);
+  re->at += length;
+  return c;
+}
+
+static void iris_re_room(IrisRegex *re, int64_t more) {
+  if (re->len + more > IRIS_RE_MOST_STEPS) {
+    iris_re_wrong(re, "it is too large");
+  } else if (re->len + more > re->cap) {
+    re->cap = (re->len + more) * 2;
+    re->steps = iris_re_alloc(re->steps, (size_t)re->cap, sizeof *re->steps);
+  }
+}
+
+static void iris_re_insert(IrisRegex *re, int64_t at, IrisReOp op, int64_t a,
+                           int64_t b) {
+  iris_re_room(re, 1);
+  if (re->wrong)
+    return;
+  memmove(re->steps + at + 1, re->steps + at,
+          (size_t)(re->len - at) * sizeof *re->steps);
+  re->steps[at] = (IrisReStep){op, a, b};
+  re->len++;
+}
+
+static void iris_re_emit(IrisRegex *re, IrisReOp op, int64_t a, int64_t b) {
+  iris_re_insert(re, re->len, op, a, b);
+}
+
+static void iris_re_range(IrisRegex *re, uint32_t low, uint32_t high) {
+  if (re->range_len == re->range_cap) {
+    re->range_cap = re->range_cap * 2 + 8;
+    re->ranges =
+        iris_re_alloc(re->ranges, (size_t)re->range_cap, sizeof *re->ranges);
+  }
+  re->ranges[re->range_len++] = (IrisReRange){low, high};
+}
+
+/* What follows a `\`: 1 and a character, or 0 for a class such as `\d`, whose
+ * ranges it adds. */
+static int iris_re_escape(IrisRegex *re, uint32_t *c) {
+  static const IrisReRange digit[] = {{48, 57}};
+  static const IrisReRange word[] = {{48, 57}, {65, 90}, {95, 95}, {97, 122}};
+  static const IrisReRange space[] = {{9, 13}, {32, 32}};
+  if (!*re->at) {
+    iris_re_wrong(re, "it ends in a `\\`");
     return 1;
-  if (re[0] == '$' && re[1] == '\0')
-    return *text == '\0';
-
-  /* Grouping: (sub-pattern) */
-  if (re[0] == '(') {
-    /* Find matching ')' accounting for nested parens */
-    int depth = 1;
-    const char *p = re + 1;
-    while (*p != '\0' && depth > 0) {
-      if (*p == '(')
-        depth++;
-      else if (*p == ')')
-        depth--;
-      p++;
-    }
-    /* p now points past the matching ')' */
-    size_t group_len = (size_t)(p - re - 2); /* exclude parens */
-    char *group = (char *)xmalloc(group_len + 1);
-    memcpy(group, re + 1, group_len);
-    group[group_len] = '\0';
-
-    /* Check for alternation inside the group */
-    int found_alt = 0;
-    int adepth = 0;
-    for (size_t i = 0; i < group_len; i++) {
-      if (group[i] == '(')
-        adepth++;
-      else if (group[i] == ')')
-        adepth--;
-      else if (group[i] == '|' && adepth == 0) {
-        found_alt = 1;
-        break;
-      }
-    }
-
-    if (found_alt) {
-      /* Split on | and try each alternative */
-      char *save = group;
-      char *alt_start = group;
-      int match_result = 0;
-      while (1) {
-        char *sep = NULL;
-        adepth = 0;
-        for (char *q = alt_start; *q != '\0'; q++) {
-          if (*q == '(')
-            adepth++;
-          else if (*q == ')')
-            adepth--;
-          else if (*q == '|' && adepth == 0) {
-            sep = q;
-            break;
-          }
-        }
-        if (sep)
-          *sep = '\0';
-        /* Try matching alt_start then the rest of re */
-        /* Build combined pattern: alt + rest_of_re */
-        size_t alt_len = strlen(alt_start);
-        size_t rest_len = strlen(p);
-        char *combined = (char *)xmalloc(alt_len + rest_len + 1);
-        memcpy(combined, alt_start, alt_len);
-        memcpy(combined + alt_len, p, rest_len + 1);
-        if (simple_match(combined, text)) {
-          match_result = 1;
-          xfree(combined);
-          break;
-        }
-        xfree(combined);
-        if (sep) {
-          alt_start = sep + 1;
-        } else
-          break;
-      }
-      xfree(save);
-      return match_result;
-    } else {
-      /* No alternation: try matching the group content then the rest */
-      size_t rest_len = strlen(p);
-      char *combined = (char *)xmalloc(group_len + rest_len + 1);
-      memcpy(combined, group, group_len);
-      memcpy(combined + group_len, p, rest_len + 1);
-      int result = simple_match(combined, text);
-      xfree(combined);
-      xfree(group);
-      return result;
-    }
   }
-
-  /* Escape sequences: \d, \w, \s */
-  if (re[0] == '\\' && re[1] != '\0') {
-    char esc = re[1];
-    int match = 0;
-    if (esc == 'd')
-      match = isdigit((unsigned char)*text);
-    else if (esc == 'w')
-      match = (isalnum((unsigned char)*text) || *text == '_');
-    else if (esc == 's')
-      match = (*text == ' ' || *text == '\t' || *text == '\n' || *text == '\r');
-    else
-      match = (*text == esc);
-    const char *after_esc = re + 2;
-    if (after_esc[0] == '+' || after_esc[0] == '*' || after_esc[0] == '?') {
-      char q = after_esc[0];
-      after_esc++;
-      if (q == '+') {
-        /* One or more */
-        if (!match || *text == '\0')
-          return 0;
-        text++;
-        /* Greedy: try matching rest first, then consume more */
-        do {
-          if (match_here(after_esc, text))
-            return 1;
-        } while (
-            *text != '\0' &&
-            ((esc == 'd' && isdigit((unsigned char)*text)) ||
-             (esc == 'w' && (isalnum((unsigned char)*text) || *text == '_')) ||
-             (esc == 's' && (*text == ' ' || *text == '\t' || *text == '\n' ||
-                             *text == '\r')) ||
-             (esc != 'd' && esc != 'w' && esc != 's' && *text == esc)));
-        return 0;
-      } else if (q == '*') {
-        /* Zero or more */
-        do {
-          if (match_here(after_esc, text))
-            return 1;
-        } while (
-            *text != '\0' &&
-            ((esc == 'd' && isdigit((unsigned char)*text)) ||
-             (esc == 'w' && (isalnum((unsigned char)*text) || *text == '_')) ||
-             (esc == 's' && (*text == ' ' || *text == '\t' || *text == '\n' ||
-                             *text == '\r')) ||
-             (esc != 'd' && esc != 'w' && esc != 's' && *text == esc)));
-        return 0;
-      } else {
-        /* ? : zero or one */
-        if (match && *text != '\0') {
-          if (match_here(after_esc, text + 1))
-            return 1;
-        }
-        return match_here(after_esc, text);
-      }
+  *c = iris_re_take(re);
+  const IrisReRange *ranges;
+  int count;
+  switch (*c) {
+  case 'n':
+    *c = 10;
+    return 1;
+  case 't':
+    *c = 9;
+    return 1;
+  case 'r':
+    *c = 13;
+    return 1;
+  case 'f':
+    *c = 12;
+    return 1;
+  case 'v':
+    *c = 11;
+    return 1;
+  case 'd':
+  case 'D':
+    ranges = digit;
+    count = 1;
+    break;
+  case 'w':
+  case 'W':
+    ranges = word;
+    count = 4;
+    break;
+  case 's':
+  case 'S':
+    ranges = space;
+    count = 2;
+    break;
+  default:
+    if (*c < 0x80 && isalnum((int)*c) && !re->wrong) {
+      snprintf(re->text, sizeof re->text, "`\\%c` is not supported", (char)*c);
+      re->wrong = re->text;
     }
-    if (match && text[0] != '\0')
-      return match_here(after_esc, text + 1);
+    return 1;
+  }
+  if (*c >= 'a') {
+    for (int i = 0; i < count; i++)
+      iris_re_range(re, ranges[i].low, ranges[i].high);
     return 0;
   }
-
-  /* Character class: [...] */
-  if (re[0] == '[') {
-    const char *end;
-    int cm = match_char_class(re + 1, *text, &end);
-    if (*end == '+' || *end == '*' || *end == '?') {
-      char q = *end;
-      end++;
-      if (q == '+') {
-        /* One or more */
-        if (!cm || *text == '\0')
-          return 0;
-        text++;
-        if (match_here(end, text))
-          return 1;
-        while (*text != '\0') {
-          const char *dummy;
-          if (match_char_class(re + 1, *text, &dummy)) {
-            text++;
-            if (match_here(end, text))
-              return 1;
-          } else
-            break;
-        }
-        return 0;
-      } else if (q == '*') {
-        /* Zero or more */
-        if (match_here(end, text))
-          return 1;
-        while (*text != '\0') {
-          const char *dummy;
-          if (match_char_class(re + 1, *text, &dummy)) {
-            text++;
-            if (match_here(end, text))
-              return 1;
-          } else
-            break;
-        }
-        return 0;
-      } else {
-        /* ? : zero or one */
-        if (cm && *text != '\0') {
-          if (match_here(end, text + 1))
-            return 1;
-        }
-        return match_here(end, text);
-      }
-    }
-    if (cm && *text != '\0')
-      return match_here(end, text + 1);
-    return 0;
+  uint32_t next = 0;
+  for (int i = 0; i < count; i++) {
+    iris_re_range(re, next, ranges[i].low - 1);
+    next = ranges[i].high + 1;
   }
-
-  if (re[1] == '*') {
-    /* Match zero or more of re[0] */
-    do {
-      if (match_here(re + 2, text))
-        return 1;
-    } while (*text != '\0' && (re[0] == '.' || *text == re[0]) && text++);
-    return 0;
-  }
-  if (re[1] == '+') {
-    /* Match one or more of re[0] */
-    while (*text != '\0' && (re[0] == '.' || *text == re[0])) {
-      text++;
-      if (match_here(re + 2, text))
-        return 1;
-    }
-    return 0;
-  }
-  if (re[1] == '?') {
-    /* Match zero or one of re[0] */
-    if (match_here(re + 2, text))
-      return 1;
-    if (*text != '\0' && (re[0] == '.' || *text == re[0]))
-      return match_here(re + 2, text + 1);
-    return 0;
-  }
-  if (*text != '\0' && (re[0] == '.' || *text == re[0]))
-    return match_here(re + 1, text + 1);
+  iris_re_range(re, next, UINT32_MAX);
   return 0;
 }
 
-static int simple_match(const char *pat, const char *str) {
-  if (pat[0] == '^')
-    return match_here(pat + 1, str);
-  /* Unanchored: try at every position */
-  do {
-    if (match_here(pat, str))
+/* One character of a `[..]`: 1, or 0 for a class such as `\d`. */
+static int iris_re_member(IrisRegex *re, uint32_t *c) {
+  if (!*re->at) {
+    iris_re_wrong(re, "a `[` is not closed");
+    return 1;
+  }
+  *c = iris_re_take(re);
+  return *c == '\\' ? iris_re_escape(re, c) : 1;
+}
+
+/* `[..]`, after its `[`. */
+static void iris_re_class(IrisRegex *re) {
+  int not = iris_re_eat(re, '^');
+  int64_t first = re->range_len;
+  int empty = 1;
+  while (!re->wrong && (empty || *re->at != ']')) {
+    uint32_t low = 0, high = 0;
+    empty = 0;
+    if (!iris_re_member(re, &low))
+      continue;
+    if (re->at[0] != '-' || re->at[1] == '\0' || re->at[1] == ']') {
+      iris_re_range(re, low, low);
+      continue;
+    }
+    re->at++;
+    if (!iris_re_member(re, &high))
+      iris_re_wrong(re, "a range in `[..]` needs a character on each side");
+    else if (high < low)
+      iris_re_wrong(re, "a range in `[..]` runs backwards");
+    iris_re_range(re, low, high);
+  }
+  if (re->wrong)
+    return;
+  re->at++;
+  iris_re_emit(re, not ? IRIS_RE_UNSET : IRIS_RE_SET, first,
+               re->range_len - first);
+}
+
+static void iris_re_alternatives(IrisRegex *re);
+
+/* One item; 0 for `^`, `$`, `\b` and `\B`, which nothing repeats. */
+static int iris_re_item(IrisRegex *re) {
+  uint32_t c = iris_re_take(re);
+  switch (c) {
+  case '(':
+    if (iris_re_eat(re, '?') && !iris_re_eat(re, ':'))
+      iris_re_wrong(re, "of the `(?` forms only `(?:..)` is supported");
+    else if (re->depth == IRIS_RE_MOST_DEPTH)
+      iris_re_wrong(re, "its groups are nested too deeply");
+    if (re->wrong)
       return 1;
-  } while (*str++ != '\0');
+    re->depth++;
+    iris_re_alternatives(re);
+    re->depth--;
+    if (!iris_re_eat(re, ')'))
+      iris_re_wrong(re, "a `(` is not closed");
+    return 1;
+  case '[':
+    iris_re_class(re);
+    return 1;
+  case '.':
+    iris_re_emit(re, IRIS_RE_ANY, 0, 0);
+    return 1;
+  case '^':
+    iris_re_emit(re, IRIS_RE_START, 0, 0);
+    return 0;
+  case '$':
+    iris_re_emit(re, IRIS_RE_END, 0, 0);
+    return 0;
+  case '\\': {
+    if (*re->at == 'b' || *re->at == 'B') {
+      iris_re_emit(re, *re->at == 'b' ? IRIS_RE_EDGE : IRIS_RE_NO_EDGE, 0, 0);
+      re->at++;
+      return 0;
+    }
+    int64_t first = re->range_len;
+    if (iris_re_escape(re, &c))
+      iris_re_emit(re, IRIS_RE_CHAR, c, 0);
+    else
+      iris_re_emit(re, IRIS_RE_SET, first, re->range_len - first);
+    return 1;
+  }
+  default:
+    iris_re_emit(re, IRIS_RE_CHAR, c, 0);
+    return 1;
+  }
+}
+
+/* A number no greater than one more than the limit; -1 when there is none. */
+static int iris_re_number(IrisRegex *re) {
+  int value = -1;
+  for (; *re->at >= '0' && *re->at <= '9'; re->at++) {
+    value = (value < 0 ? 0 : value) * 10 + (*re->at - '0');
+    if (value > IRIS_RE_MOST_TIMES)
+      value = IRIS_RE_MOST_TIMES + 1;
+  }
+  return value;
+}
+
+/* `*`, `+`, `?`, `{n}`, `{n,}` or `{n,m}`: the least and the most times. A `{`
+ * that starts none of these is a character. */
+static int iris_re_times(IrisRegex *re, int *least, int *most) {
+  *least = *re->at == '+';
+  *most = *re->at == '?' ? 1 : IRIS_RE_NO_LIMIT;
+  if (*re->at == '*' || *re->at == '+' || *re->at == '?') {
+    re->at++;
+    return 1;
+  }
+  const char *before = re->at;
+  if (!iris_re_eat(re, '{'))
+    return 0;
+  int comma;
+  *least = iris_re_number(re);
+  comma = iris_re_eat(re, ',');
+  *most = comma ? iris_re_number(re) : *least;
+  if (!iris_re_eat(re, '}') || (*least < 0 && *most < 0)) {
+    re->at = before;
+    return 0;
+  }
+  if (*least < 0)
+    iris_re_wrong(re, "write `{0,m}` for `{,m}`");
+  else if (*least > IRIS_RE_MOST_TIMES || *most > IRIS_RE_MOST_TIMES)
+    iris_re_wrong(re, "`{n,m}` repeats at most 1000 times");
+  else if (*most >= 0 && *most < *least)
+    iris_re_wrong(re, "`{n,m}` needs n to be at most m");
+  return 1;
+}
+
+static void iris_re_fork(IrisRegex *re, int lazy, int64_t on, int64_t out) {
+  iris_re_emit(re, IRIS_RE_FORK, lazy ? out : on, lazy ? on : out);
+}
+
+static void iris_re_copy(IrisRegex *re, const IrisReStep *part, int64_t len) {
+  memcpy(re->steps + re->len, part, (size_t)len * sizeof *part);
+  re->len += len;
+}
+
+/* One item and what repeats it. */
+static void iris_re_repeated(IrisRegex *re) {
+  static const char *nothing =
+      "`*`, `+`, `?` or `{..}` has nothing to repeat";
+  int least, most, ignored;
+  if (iris_re_times(re, &least, &most))
+    iris_re_wrong(re, nothing);
+  if (re->wrong)
+    return;
+  int64_t start = re->len;
+  int repeatable = iris_re_item(re);
+  if (re->wrong || !iris_re_times(re, &least, &most))
+    return;
+  if (!repeatable)
+    iris_re_wrong(re, nothing);
+  int lazy = iris_re_eat(re, '?');
+  if (iris_re_times(re, &ignored, &ignored))
+    iris_re_wrong(re, nothing);
+  if (re->wrong)
+    return;
+
+  int64_t length = re->len - start;
+  int64_t copies = most >= 0 ? most : least > 0 ? least : 1;
+  re->len = start;
+  iris_re_room(re, copies * (length + 1) + 1);
+  if (re->wrong)
+    return;
+  IrisReStep *part = iris_re_alloc(NULL, (size_t)length, sizeof *part);
+  memcpy(part, re->steps + start, (size_t)length * sizeof *part);
+  for (int i = 0; i < least; i++)
+    iris_re_copy(re, part, length);
+  if (most >= 0) {
+    for (int64_t left = most - least; left >= 1; left--) {
+      iris_re_fork(re, lazy, 1, left * (length + 1));
+      iris_re_copy(re, part, length);
+    }
+  } else if (least > 0) {
+    iris_re_fork(re, lazy, -length, 1);
+  } else {
+    iris_re_fork(re, lazy, 1, length + 2);
+    iris_re_copy(re, part, length);
+    iris_re_emit(re, IRIS_RE_JUMP, -length - 1, 0);
+  }
+  free(part);
+}
+
+/* `a|b|c`, up to a `)` or the end. */
+static void iris_re_alternatives(IrisRegex *re) {
+  /* The jumps to the end, each holding the one before it. */
+  int64_t jump = -1;
+  for (;;) {
+    int64_t start = re->len;
+    while (!re->wrong && *re->at && *re->at != '|' && *re->at != ')')
+      iris_re_repeated(re);
+    if (re->wrong || !iris_re_eat(re, '|'))
+      break;
+    iris_re_insert(re, start, IRIS_RE_FORK, 1, re->len - start + 2);
+    iris_re_emit(re, IRIS_RE_JUMP, jump, 0);
+    jump = re->len - 1;
+  }
+  while (!re->wrong && jump >= 0) {
+    int64_t before = re->steps[jump].a;
+    re->steps[jump].a = re->len - jump;
+    jump = before;
+  }
+}
+
+/* A pattern that is not valid stops the program. */
+static void iris_re_compile(IrisRegex *re, const char *pattern) {
+  memset(re, 0, sizeof *re);
+  re->pattern = re->at = pattern;
+  iris_re_alternatives(re);
+  if (*re->at)
+    iris_re_wrong(re, "a `)` has no `(`");
+  iris_re_emit(re, IRIS_RE_FOUND, 0, 0);
+  if (re->wrong) {
+    char message[2048];
+    snprintf(message, sizeof message,
+             "the regular expression `%s` is not valid: %s", pattern,
+             re->wrong);
+    iris_panic(message);
+  }
+}
+
+/* A way through the steps: where it is, and where in the text it began. */
+typedef struct {
+  int64_t step, start;
+} IrisReWay;
+
+typedef struct {
+  IrisRegex re;
+  const char *text;
+  int64_t text_len;
+  /* The ways at this character and at the next, best first. */
+  IrisReWay *ways, *next;
+  int64_t way_len, next_len;
+  /* Per step, the last round that reached it: a later way to the same step can
+   * only do what the earlier one does. */
+  uint64_t *reached;
+  uint64_t round;
+  int64_t *pending;
+} IrisReSearch;
+
+static void iris_re_open(IrisReSearch *s, const char *pattern,
+                         const char *text) {
+  memset(s, 0, sizeof *s);
+  iris_re_compile(&s->re, pattern);
+  s->text = text;
+  s->text_len = (int64_t)strlen(text);
+  size_t steps = (size_t)s->re.len;
+  s->ways = iris_re_alloc(NULL, steps, sizeof *s->ways);
+  s->next = iris_re_alloc(NULL, steps, sizeof *s->next);
+  s->pending = iris_re_alloc(NULL, steps * 2 + 1, sizeof *s->pending);
+  s->reached = iris_re_alloc(NULL, steps, sizeof *s->reached);
+  memset(s->reached, 0, steps * sizeof *s->reached);
+}
+
+static void iris_re_close(IrisReSearch *s) {
+  free(s->re.steps);
+  free(s->re.ranges);
+  free(s->ways);
+  free(s->next);
+  free(s->pending);
+  free(s->reached);
+}
+
+static int iris_re_word(const IrisReSearch *s, int64_t at) {
+  unsigned char c = (unsigned char)s->text[at];
+  return c < 0x80 && (isalnum(c) || c == '_');
+}
+
+static int iris_re_edge(const IrisReSearch *s, int64_t at) {
+  return (at > 0 && iris_re_word(s, at - 1)) != iris_re_word(s, at);
+}
+
+static int iris_re_accepts(const IrisReSearch *s, const IrisReStep *step,
+                           uint32_t c) {
+  if (step->op == IRIS_RE_CHAR)
+    return c == (uint32_t)step->a;
+  if (step->op == IRIS_RE_ANY)
+    return 1;
+  int inside = 0;
+  for (int64_t i = 0; i < step->b && !inside; i++) {
+    IrisReRange range = s->re.ranges[step->a + i];
+    inside = range.low <= c && c <= range.high;
+  }
+  return inside == (step->op == IRIS_RE_SET);
+}
+
+/* Adds the ways from `step` to the steps that take a character. */
+static void iris_re_follow(IrisReSearch *s, IrisReWay *ways, int64_t *len,
+                           int64_t step, int64_t start, int64_t at) {
+  int64_t pending = 0;
+  s->pending[pending++] = step;
+  while (pending > 0) {
+    step = s->pending[--pending];
+    if (s->reached[step] == s->round)
+      continue;
+    s->reached[step] = s->round;
+    const IrisReStep *this = &s->re.steps[step];
+    int on = 0;
+    switch (this->op) {
+    case IRIS_RE_JUMP:
+      s->pending[pending++] = step + this->a;
+      break;
+    case IRIS_RE_FORK:
+      s->pending[pending++] = step + this->b;
+      s->pending[pending++] = step + this->a;
+      break;
+    case IRIS_RE_START:
+      on = at == 0;
+      break;
+    case IRIS_RE_END:
+      on = at == s->text_len;
+      break;
+    case IRIS_RE_EDGE:
+      on = iris_re_edge(s, at);
+      break;
+    case IRIS_RE_NO_EDGE:
+      on = !iris_re_edge(s, at);
+      break;
+    default:
+      ways[(*len)++] = (IrisReWay){step, start};
+    }
+    if (on)
+      s->pending[pending++] = step + 1;
+  }
+}
+
+/* The first match that begins at `from` or later. */
+static int iris_re_next(IrisReSearch *s, int64_t from, int64_t *start,
+                        int64_t *end) {
+  int found = 0;
+  int64_t at = from;
+  s->way_len = 0;
+  s->round++;
+  for (;;) {
+    if (!found)
+      iris_re_follow(s, s->ways, &s->way_len, 0, at, at);
+    if (s->way_len == 0 && found)
+      return 1;
+    int length;
+    uint32_t c = iris_re_decode(s->text + at, &length);
+    s->round++;
+    s->next_len = 0;
+    for (int64_t i = 0; i < s->way_len; i++) {
+      IrisReWay way = s->ways[i];
+      const IrisReStep *step = &s->re.steps[way.step];
+      if (step->op == IRIS_RE_FOUND) {
+        found = 1;
+        *start = way.start;
+        *end = at;
+        break;
+      }
+      if (length && iris_re_accepts(s, step, c))
+        iris_re_follow(s, s->next, &s->next_len, way.step + 1, way.start,
+                       at + length);
+    }
+    IrisReWay *ways = s->ways;
+    s->ways = s->next;
+    s->next = ways;
+    s->way_len = s->next_len;
+    if (!length)
+      return found;
+    at += length;
+  }
+}
+
+/* The next match that is not empty, from `*at` on, which it moves past it. At
+ * an empty match the search goes on at the next character. */
+static int iris_re_step(IrisReSearch *s, int64_t *at, int64_t *start,
+                        int64_t *end) {
+  while (iris_re_next(s, *at, start, end)) {
+    if (*end > *start) {
+      *at = *end;
+      return 1;
+    }
+    int length;
+    iris_re_decode(s->text + *start, &length);
+    if (!length)
+      break;
+    *at = *start + length;
+  }
   return 0;
 }
 
 int iris_regex_match(const char *pattern, const char *str) {
-  if (!pattern || !str)
-    return 0;
-  return simple_match(pattern, str);
-}
-
-/*
- * mpl: match prefix length — returns chars consumed, or -1.
- */
-static int mpl(const char *re, const char *text) {
-  if (re[0] == '\0')
-    return 0;
-  if (re[0] == '$' && re[1] == '\0')
-    return (*text == '\0') ? 0 : -1;
-
-  /* Grouping: (sub-pattern) */
-  if (re[0] == '(') {
-    int depth = 1;
-    const char *p = re + 1;
-    while (*p != '\0' && depth > 0) {
-      if (*p == '(')
-        depth++;
-      else if (*p == ')') {
-        depth--;
-        if (depth == 0) {
-          p++;
-          break;
-        }
-      }
-      p++;
-    }
-    size_t glen = (size_t)(p - re - 2);
-    char *group = (char *)xmalloc(glen + 1);
-    memcpy(group, re + 1, glen);
-    group[glen] = '\0';
-    const char *rest = p;
-
-    int found_alt = 0;
-    int ad = 0;
-    for (size_t i = 0; i < glen; i++) {
-      if (group[i] == '(')
-        ad++;
-      else if (group[i] == ')')
-        ad--;
-      else if (group[i] == '|' && ad == 0) {
-        found_alt = 1;
-        break;
-      }
-    }
-
-    int best = -1;
-    if (found_alt) {
-      char *save = group;
-      char *astart = group;
-      while (1) {
-        char *sep = NULL;
-        ad = 0;
-        for (char *q = astart; *q != '\0'; q++) {
-          if (*q == '(')
-            ad++;
-          else if (*q == ')')
-            ad--;
-          else if (*q == '|' && ad == 0) {
-            sep = q;
-            break;
-          }
-        }
-        if (sep)
-          *sep = '\0';
-        size_t al = strlen(astart);
-        size_t rl = strlen(rest);
-        char *c = (char *)xmalloc(al + rl + 1);
-        memcpy(c, astart, al);
-        memcpy(c + al, rest, rl + 1);
-        int r = mpl(c, text);
-        xfree(c);
-        if (r >= 0 && r > best)
-          best = r;
-        if (sep) {
-          *sep = '|';
-          astart = sep + 1;
-        } else
-          break;
-      }
-      xfree(save);
-    } else {
-      size_t rl = strlen(rest);
-      char *c = (char *)xmalloc(glen + rl + 1);
-      memcpy(c, group, glen);
-      memcpy(c + glen, rest, rl + 1);
-      best = mpl(c, text);
-      xfree(c);
-      xfree(group);
-    }
-    return best;
-  }
-
-  /* Escape: \d, \w, \s */
-  if (re[0] == '\\' && re[1] != '\0') {
-    char esc = re[1];
-    const char *af = re + 2;
-    int m = 0;
-    if (esc == 'd')
-      m = isdigit((unsigned char)*text);
-    else if (esc == 'w')
-      m = (isalnum((unsigned char)*text) || *text == '_');
-    else if (esc == 's')
-      m = (*text == ' ' || *text == '\t' || *text == '\n' || *text == '\r');
-    else
-      m = (*text == esc);
-/* helper macro for counting matching chars */
-#define ESC_MATCH(ch)                                                          \
-  ((esc == 'd' && isdigit((unsigned char)(ch))) ||                             \
-   (esc == 'w' && (isalnum((unsigned char)(ch)) || (ch) == '_')) ||            \
-   (esc == 's' &&                                                              \
-    ((ch) == ' ' || (ch) == '\t' || (ch) == '\n' || (ch) == '\r')) ||          \
-   (esc != 'd' && esc != 'w' && esc != 's' && (ch) == esc))
-    if (af[0] == '+' || af[0] == '*' || af[0] == '?') {
-      char q = af[0];
-      const char *rest = af + 1;
-      if (q == '+') {
-        if (!m)
-          return -1;
-        int cnt = 0;
-        const char *t = text;
-        while (*t != '\0' && ESC_MATCH(*t)) {
-          cnt++;
-          t++;
-        }
-        for (int i = cnt; i >= 1; i--) {
-          int r = mpl(rest, text + i);
-          if (r >= 0)
-            return i + r;
-        }
-        return -1;
-      } else if (q == '*') {
-        int cnt = 0;
-        const char *t = text;
-        while (*t != '\0' && ESC_MATCH(*t)) {
-          cnt++;
-          t++;
-        }
-        for (int i = cnt; i >= 0; i--) {
-          int r = mpl(rest, text + i);
-          if (r >= 0)
-            return i + r;
-        }
-        return -1;
-      } else {
-        if (m && *text != '\0') {
-          int r = mpl(rest, text + 1);
-          if (r >= 0)
-            return 1 + r;
-        }
-        return mpl(rest, text);
-      }
-    }
-#undef ESC_MATCH
-    if (m && *text != '\0') {
-      int r = mpl(af, text + 1);
-      if (r >= 0)
-        return 1 + r;
-    }
-    return -1;
-  }
-
-  /* Character class: [...] */
-  if (re[0] == '[') {
-    const char *end;
-    int cm = match_char_class(re + 1, *text, &end);
-    if (*end == '+' || *end == '*' || *end == '?') {
-      char q = *end;
-      const char *rest = end + 1;
-      if (q == '+') {
-        if (!cm)
-          return -1;
-        int cnt = 0;
-        const char *t = text;
-        while (*t != '\0') {
-          const char *d;
-          if (!match_char_class(re + 1, *t, &d))
-            break;
-          cnt++;
-          t++;
-        }
-        for (int i = cnt; i >= 1; i--) {
-          int r = mpl(rest, text + i);
-          if (r >= 0)
-            return i + r;
-        }
-        return -1;
-      } else if (q == '*') {
-        int cnt = 0;
-        const char *t = text;
-        while (*t != '\0') {
-          const char *d;
-          if (!match_char_class(re + 1, *t, &d))
-            break;
-          cnt++;
-          t++;
-        }
-        for (int i = cnt; i >= 0; i--) {
-          int r = mpl(rest, text + i);
-          if (r >= 0)
-            return i + r;
-        }
-        return -1;
-      } else {
-        if (cm && *text != '\0') {
-          int r = mpl(rest, text + 1);
-          if (r >= 0)
-            return 1 + r;
-        }
-        return mpl(rest, text);
-      }
-    }
-    if (cm && *text != '\0') {
-      int r = mpl(end, text + 1);
-      if (r >= 0)
-        return 1 + r;
-    }
-    return -1;
-  }
-
-  /* Single char with quantifiers */
-  if (re[1] == '*') {
-    int cnt = 0;
-    const char *t = text;
-    while (*t != '\0' && (re[0] == '.' || *t == re[0])) {
-      cnt++;
-      t++;
-    }
-    for (int i = cnt; i >= 0; i--) {
-      int r = mpl(re + 2, text + i);
-      if (r >= 0)
-        return i + r;
-    }
-    return -1;
-  }
-  if (re[1] == '+') {
-    if (*text == '\0' || (re[0] != '.' && *text != re[0]))
-      return -1;
-    int cnt = 0;
-    const char *t = text;
-    while (*t != '\0' && (re[0] == '.' || *t == re[0])) {
-      cnt++;
-      t++;
-    }
-    for (int i = cnt; i >= 1; i--) {
-      int r = mpl(re + 2, text + i);
-      if (r >= 0)
-        return i + r;
-    }
-    return -1;
-  }
-  if (re[1] == '?') {
-    if (*text != '\0' && (re[0] == '.' || *text == re[0])) {
-      int r = mpl(re + 2, text + 1);
-      if (r >= 0)
-        return 1 + r;
-    }
-    return mpl(re + 2, text);
-  }
-  if (*text != '\0' && (re[0] == '.' || *text == re[0])) {
-    int r = mpl(re + 1, text + 1);
-    if (r >= 0)
-      return 1 + r;
-  }
-  return -1;
+  IrisReSearch s;
+  int64_t start, end;
+  iris_re_open(&s, pattern ? pattern : "", str ? str : "");
+  int found = iris_re_next(&s, 0, &start, &end);
+  iris_re_close(&s);
+  return found;
 }
 
 IrisList *iris_regex_find_all(const char *pattern, const char *str) {
   IrisList *results = iris_list_new();
-  if (!pattern || !str)
-    return results;
-  const char *pat = pattern;
-  if (pat[0] == '^')
-    pat++;
-  size_t slen = strlen(str);
-  size_t pos = 0;
-  while (pos < slen) {
-    int len = mpl(pat, str + pos);
-    if (len > 0) {
-      char *match = (char *)xmalloc(len + 1);
-      memcpy(match, str + pos, len);
-      match[len] = '\0';
-      iris_list_push(results, iris_box_str(match));
-      xfree(match);
-      pos += len;
-    } else {
-      pos++;
-    }
+  IrisReSearch s;
+  int64_t at = 0, start, end;
+  iris_re_open(&s, pattern ? pattern : "", str ? str : "");
+  while (iris_re_step(&s, &at, &start, &end)) {
+    size_t len = (size_t)(end - start);
+    char *match = (char *)xmalloc(len + 1);
+    memcpy(match, s.text + start, len);
+    match[len] = '\0';
+    iris_list_push(results, iris_box_str(match));
+    xfree(match);
   }
+  iris_re_close(&s);
   return results;
+}
+
+/* `str` with its first match replaced, or with all of them. */
+static char *iris_re_replace(const char *pattern, const char *str,
+                             const char *replacement, int all) {
+  IrisReSearch s;
+  int64_t at = 0, start, end, kept = 0;
+  if (!replacement)
+    replacement = "";
+  iris_re_open(&s, pattern ? pattern : "", str ? str : "");
+  size_t rlen = strlen(replacement);
+  size_t cap = (size_t)s.text_len + rlen + 1, len = 0;
+  char *out = (char *)xmalloc(cap);
+  while (iris_re_step(&s, &at, &start, &end)) {
+    size_t before = (size_t)(start - kept);
+    size_t need = len + before + rlen + (size_t)(s.text_len - end) + 1;
+    if (need > cap) {
+      cap = need * 2;
+      out = (char *)xrealloc(out, cap);
+    }
+    memcpy(out + len, s.text + kept, before);
+    memcpy(out + len + before, replacement, rlen);
+    len += before + rlen;
+    kept = end;
+    if (!all)
+      break;
+  }
+  size_t rest = (size_t)(s.text_len - kept);
+  memcpy(out + len, s.text + kept, rest);
+  out[len + rest] = '\0';
+  iris_re_close(&s);
+  return out;
 }
 
 char *iris_regex_replace(const char *pattern, const char *str,
                          const char *replacement) {
-  if (!pattern || !str || !replacement) {
-    char *e = (char *)xmalloc(1);
-    e[0] = '\0';
-    return e;
-  }
-  const char *pat = pattern[0] == '^' ? pattern + 1 : pattern;
-  size_t slen = strlen(str);
-  size_t rlen = strlen(replacement);
-  size_t cap = slen + rlen + 64;
-  char *out = (char *)xmalloc(cap);
-  size_t olen = 0;
-  size_t pos = 0;
-  int replaced = 0;
-  while (pos < slen) {
-    if (!replaced) {
-      int len = mpl(pat, str + pos);
-      if (len > 0) {
-        while (olen + rlen + 1 > cap) {
-          cap *= 2;
-          out = (char *)xrealloc(out, cap);
-        }
-        memcpy(out + olen, replacement, rlen);
-        olen += rlen;
-        pos += len;
-        replaced = 1;
-        continue;
-      }
-    }
-    if (olen + 2 > cap) {
-      cap *= 2;
-      out = (char *)xrealloc(out, cap);
-    }
-    out[olen++] = str[pos];
-    pos++;
-  }
-  out[olen] = '\0';
-  return out;
+  return iris_re_replace(pattern, str, replacement, 0);
 }
 
 char *iris_regex_replace_all(const char *pattern, const char *str,
                              const char *replacement) {
-  if (!pattern || !str || !replacement) {
-    char *e = (char *)xmalloc(1);
-    e[0] = '\0';
-    return e;
-  }
-  const char *pat = pattern[0] == '^' ? pattern + 1 : pattern;
-  size_t slen = strlen(str);
-  size_t rlen = strlen(replacement);
-  size_t cap = slen * 2 + rlen + 64;
-  char *out = (char *)xmalloc(cap);
-  size_t olen = 0;
-  size_t pos = 0;
-  while (pos < slen) {
-    int len = mpl(pat, str + pos);
-    if (len > 0) {
-      while (olen + rlen + 1 > cap) {
-        cap *= 2;
-        out = (char *)xrealloc(out, cap);
-      }
-      memcpy(out + olen, replacement, rlen);
-      olen += rlen;
-      pos += len;
-    } else {
-      if (olen + 2 > cap) {
-        cap *= 2;
-        out = (char *)xrealloc(out, cap);
-      }
-      out[olen++] = str[pos];
-      pos++;
-    }
-  }
-  out[olen] = '\0';
-  return out;
+  return iris_re_replace(pattern, str, replacement, 1);
 }
 
 /* ======================================================================== */
 /*  DateTime                                                                */
 /* ======================================================================== */
 
+/* The current time in UTC, as the interpreter gives it: native code used
+ * local time, with no `Z`, so the backends disagreed by the time zone
+ * (known-issues #161). */
 char *iris_datetime_now(void) {
   time_t t = time(NULL);
-  struct tm *tm = localtime(&t);
+  struct tm *tm = gmtime(&t);
   char buf[64];
-  strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S", tm);
-  return iris_box_str(buf)->str;
-}
-
-int64_t iris_datetime_timestamp(void) { return (int64_t)time(NULL); }
-
-char *iris_datetime_format(int64_t timestamp, const char *fmt) {
-  time_t t = (time_t)timestamp;
-  struct tm *tm = localtime(&t);
-  char buf[256];
-  strftime(buf, sizeof(buf), fmt ? fmt : "%Y-%m-%dT%H:%M:%S", tm);
+  strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", tm);
+  /* A plain runtime string, released like any other: returning the
+   * inside of `iris_box_str(buf)` left the box allocated (one leak per
+   * call under IRIS_LEAK_CHECK). */
   size_t len = strlen(buf);
   char *result = (char *)xmalloc(len + 1);
   memcpy(result, buf, len + 1);
   return result;
+}
+
+/* Seconds since the epoch, as `f64`: the builtin's declared type. It
+ * returned `int64_t`, which native code read as a `double` (0). */
+double iris_datetime_timestamp(void) { return (double)time(NULL); }
+
+/* What `%code` stands for in `datetime_format`, in `out`; 0 for a code it does
+ * not have. UTC and English names, whatever the computer is set to. */
+static int time_piece(char code, time_t t, const struct tm *tm, char *out,
+                      size_t cap) {
+  static const char *const days[] = {"Sunday",   "Monday", "Tuesday",
+                                     "Wednesday", "Thursday", "Friday",
+                                     "Saturday"};
+  static const char *const months[] = {
+      "January", "February", "March",     "April",   "May",      "June",
+      "July",    "August",   "September", "October", "November", "December"};
+  int year = tm->tm_year + 1900, month = tm->tm_mon + 1, day = tm->tm_mday;
+  int hour = tm->tm_hour, minute = tm->tm_min, second = tm->tm_sec;
+  int half = hour % 12 ? hour % 12 : 12;
+  switch (code) {
+  case 'Y': return snprintf(out, cap, "%04d", year);
+  case 'y': return snprintf(out, cap, "%02d", year % 100);
+  case 'm': return snprintf(out, cap, "%02d", month);
+  case 'd': return snprintf(out, cap, "%02d", day);
+  case 'e': return snprintf(out, cap, "%2d", day);
+  case 'j': return snprintf(out, cap, "%03d", tm->tm_yday + 1);
+  case 'H': return snprintf(out, cap, "%02d", hour);
+  case 'I': return snprintf(out, cap, "%02d", half);
+  case 'M': return snprintf(out, cap, "%02d", minute);
+  case 'S': return snprintf(out, cap, "%02d", second);
+  case 'p': return snprintf(out, cap, "%s", hour < 12 ? "AM" : "PM");
+  case 'a': return snprintf(out, cap, "%.3s", days[tm->tm_wday]);
+  case 'A': return snprintf(out, cap, "%s", days[tm->tm_wday]);
+  case 'b': return snprintf(out, cap, "%.3s", months[tm->tm_mon]);
+  case 'B': return snprintf(out, cap, "%s", months[tm->tm_mon]);
+  case 'u': return snprintf(out, cap, "%d", tm->tm_wday ? tm->tm_wday : 7);
+  case 'w': return snprintf(out, cap, "%d", tm->tm_wday);
+  case 'F': return snprintf(out, cap, "%04d-%02d-%02d", year, month, day);
+  case 'T': return snprintf(out, cap, "%02d:%02d:%02d", hour, minute, second);
+  case 'R': return snprintf(out, cap, "%02d:%02d", hour, minute);
+  case 'D': return snprintf(out, cap, "%02d/%02d/%02d", month, day, year % 100);
+  case 's': return snprintf(out, cap, "%lld", (long long)t);
+  case 'z': return snprintf(out, cap, "+0000");
+  case 'Z': return snprintf(out, cap, "UTC");
+  case 'n': return snprintf(out, cap, "\n");
+  case 't': return snprintf(out, cap, "\t");
+  case '%': return snprintf(out, cap, "%%");
+  default: return 0;
+  }
+}
+
+/* `datetime_format(fmt)`: the current UTC time. A code `time_piece` does not
+ * have stays as written. */
+char *iris_datetime_format(const char *fmt) {
+  time_t t = time(NULL);
+  struct tm *tm = gmtime(&t);
+  if (!fmt)
+    fmt = "";
+  size_t cap = strlen(fmt) * 2 + 32, len = 0;
+  char *out = (char *)xmalloc(cap);
+  for (const char *p = fmt; *p; p++) {
+    char piece[32];
+    int n = p[0] == '%' && p[1] ? time_piece(p[1], t, tm, piece, sizeof piece) : 0;
+    if (n > 0) {
+      p++;
+    } else {
+      piece[0] = *p;
+      n = 1;
+    }
+    if (len + (size_t)n + 1 > cap) {
+      cap = (len + (size_t)n + 1) * 2;
+      out = (char *)xrealloc(out, cap);
+    }
+    memcpy(out + len, piece, (size_t)n);
+    len += (size_t)n;
+  }
+  out[len] = '\0';
+  return out;
 }
 
 /* ======================================================================== */
@@ -10155,19 +12997,20 @@ char *iris_cwd(void) {
 IrisList *iris_listdir(const char *path) {
   iris_sandbox_require_fs_read(path);
   IrisList *list = iris_list_new();
-  if (!path)
+  if (!path || !*path)
     return list;
 #ifdef _WIN32
-  char pattern[4096];
-  snprintf(pattern, sizeof(pattern), "%s\\*", path);
-  WIN32_FIND_DATAA fd;
-  HANDLE h = FindFirstFileA(pattern, &fd);
+  char name[4096];
+  WIN32_FIND_DATAW fd;
+  snprintf(name, sizeof(name), "%s\\*", path);
+  HANDLE h = win_find(name, &fd);
   if (h == INVALID_HANDLE_VALUE)
     return list;
   do {
-    if (strcmp(fd.cFileName, ".") != 0 && strcmp(fd.cFileName, "..") != 0)
-      iris_list_push(list, iris_box_str(fd.cFileName));
-  } while (FindNextFileA(h, &fd));
+    win_fit(fd.cFileName, name, sizeof(name));
+    if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0)
+      iris_list_push(list, iris_box_str(name));
+  } while (FindNextFileW(h, &fd));
   FindClose(h);
 #else
   DIR *d = opendir(path);
@@ -10190,14 +13033,24 @@ char *iris_path_join(const char *a, const char *b) {
     return e;
   }
   size_t alen = strlen(a), blen = strlen(b);
-  char *result = (char *)xmalloc(alen + blen + 2);
+  /* A path that starts at a root, or a drive, stands alone. */
 #ifdef _WIN32
   char sep = '\\';
+  int drive = alen > 1 && a[1] == ':' && isalpha((unsigned char)*a);
+  if (blen > 1 && b[1] == ':' && isalpha((unsigned char)*b))
+    alen = 0;
+  else if (*b == '/' || *b == '\\')
+    alen = drive ? 2 : 0;
+  int glue = alen == 2 && drive;
 #else
   char sep = '/';
+  if (*b == '/')
+    alen = 0;
+  int glue = 0;
 #endif
+  char *result = (char *)xmalloc(alen + blen + 2);
   memcpy(result, a, alen);
-  if (alen > 0 && a[alen - 1] != '/' && a[alen - 1] != '\\') {
+  if (alen > 0 && !glue && a[alen - 1] != '/' && a[alen - 1] != sep) {
     result[alen] = sep;
     memcpy(result + alen + 1, b, blen);
     result[alen + 1 + blen] = '\0';
@@ -10248,7 +13101,12 @@ int iris_mkdir(const char *path) {
     return 0;
   memcpy(buf, path, n + 1);
   for (size_t i = 1; i <= n; i++) {
-    if (i == n || buf[i] == '/' || buf[i] == '\\') {
+#ifdef _WIN32
+    int cut = buf[i] == '/' || buf[i] == '\\';
+#else
+    int cut = buf[i] == '/';
+#endif
+    if (i == n || cut) {
       char saved = buf[i];
       buf[i] = 0;
       /* Skip a drive prefix such as "C:". */
@@ -10270,7 +13128,11 @@ int iris_remove_file(const char *path) {
   iris_sandbox_require_fs_write(path);
   if (!path)
     return 0;
+#ifdef _WIN32
   return remove(path) == 0 ? 1 : 0;
+#else
+  return unlink(path) == 0 ? 1 : 0; /* `remove` also takes empty folders */
+#endif
 }
 
 /* ======================================================================== */
@@ -10503,38 +13365,33 @@ static int b64_decode_char(char c) {
   return -1;
 }
 
+/* The bytes that base64 text stands for. Blanks and line ends between the
+ * characters are skipped and the closing '=' may be left out; "" when the text
+ * is not base64. */
 char *iris_base64_decode(const char *str) {
-  if (!str) {
-    char *e = (char *)xmalloc(1);
-    e[0] = '\0';
-    return e;
+  size_t slen = str ? strlen(str) : 0;
+  char *out = (char *)xmalloc(slen / 4 * 3 + 4);
+  size_t j = 0, digits = 0, pads = 0;
+  uint32_t bits = 0;
+  for (size_t i = 0; i < slen; i++) {
+    char c = str[i];
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
+      continue;
+    int digit = b64_decode_char(c);
+    if (c == '=')
+      pads++;
+    if (c != '=' && (digit < 0 || pads > 0)) {
+      out[0] = '\0';
+      return out;
+    }
+    if (c == '=')
+      continue;
+    bits = (bits << 6) | (uint32_t)digit;
+    if (++digits % 4 != 1) /* the first of four holds no whole byte yet */
+      out[j++] = (char)((bits >> (6 - 2 * ((digits - 1) % 4))) & 0xFF);
   }
-  size_t slen = strlen(str);
-  size_t olen = slen / 4 * 3;
-  char *out = (char *)xmalloc(olen + 1);
-  size_t j = 0;
-  for (size_t i = 0; i < slen; i += 4) {
-    int a = b64_decode_char(str[i]);
-    int b = (i + 1 < slen) ? b64_decode_char(str[i + 1]) : 0;
-    int c = (i + 2 < slen) ? b64_decode_char(str[i + 2]) : 0;
-    int d = (i + 3 < slen) ? b64_decode_char(str[i + 3]) : 0;
-    if (a < 0)
-      a = 0;
-    if (b < 0)
-      b = 0;
-    if (c < 0)
-      c = 0;
-    if (d < 0)
-      d = 0;
-    uint32_t triple = ((uint32_t)a << 18) | ((uint32_t)b << 12) |
-                      ((uint32_t)c << 6) | (uint32_t)d;
-    if (j < olen)
-      out[j++] = (triple >> 16) & 0xFF;
-    if (j < olen && str[i + 2] != '=')
-      out[j++] = (triple >> 8) & 0xFF;
-    if (j < olen && str[i + 3] != '=')
-      out[j++] = triple & 0xFF;
-  }
+  if (digits % 4 == 1 || pads > 2 || (pads > 0 && (digits + pads) % 4 != 0))
+    j = 0;
   out[j] = '\0';
   return out;
 }
@@ -10575,8 +13432,11 @@ char *iris_str_reverse(const char *str) {
   }
   size_t len = strlen(str);
   char *result = (char *)xmalloc(len + 1);
-  for (size_t i = 0; i < len; i++)
-    result[i] = str[len - 1 - i];
+  for (size_t i = 0; i < len;) {
+    size_t n = utf8_char_len(str + i);
+    memcpy(result + len - i - n, str + i, n);
+    i += n;
+  }
   result[len] = '\0';
   return result;
 }
@@ -10587,43 +13447,79 @@ char *iris_str_reverse(const char *str) {
 
 /* -- String extras -- */
 
-char *iris_str_pad_left(const char *str, int64_t width, const char *pad) {
-  if (!str)
-    str = "";
-  if (!pad || pad[0] == '\0')
-    pad = " ";
-  size_t slen = strlen(str);
-  if ((int64_t)slen >= width) {
-    char *r = (char *)xmalloc(slen + 1);
-    memcpy(r, str, slen + 1);
-    return r;
-  }
-  size_t pad_needed = (size_t)(width - (int64_t)slen);
-  char *r = (char *)xmalloc((size_t)width + 1);
-  for (size_t i = 0; i < pad_needed; i++)
-    r[i] = pad[0];
-  memcpy(r + pad_needed, str, slen + 1);
+/* Characters of a UTF-8 string, as the interpreter counts them: every byte
+ * but the ones that continue a character. */
+static size_t utf8_chars(const char *s) {
+  size_t n = 0;
+  for (; *s; s++)
+    n += ((unsigned char)*s & 0xC0) != 0x80;
+  return n;
+}
+
+char *iris_fmt_fixed(double x, int64_t decimals) {
+  if (decimals < 0)
+    decimals = 0;
+  if (decimals > 300)
+    decimals = 300;
+  if (x != x)
+    return xstrdup("nan");
+  int n = snprintf(NULL, 0, "%.*f", (int)decimals, x);
+  char *r = (char *)xmalloc((size_t)n + 1);
+  snprintf(r, (size_t)n + 1, "%.*f", (int)decimals, x);
   return r;
 }
 
-char *iris_str_pad_right(const char *str, int64_t width, const char *pad) {
+char *iris_fmt_pad(const char *str, int64_t width, int64_t side) {
+  if (!str)
+    str = "";
+  size_t bytes = strlen(str), chars = utf8_chars(str);
+  size_t fill = width > (int64_t)chars ? (size_t)width - chars : 0;
+  size_t before = side == 0 ? 0 : side == 1 ? fill / 2 : fill;
+  size_t sign = side == 3 && str[0] == '-' ? 1 : 0;
+  char *r = (char *)xmalloc(bytes + fill + 1);
+  memcpy(r, str, sign);
+  memset(r + sign, side == 3 ? '0' : ' ', before);
+  memcpy(r + sign + before, str + sign, bytes - sign);
+  memset(r + before + bytes, ' ', fill - before);
+  r[bytes + fill] = '\0';
+  return r;
+}
+
+/* `str` filled to `width` characters with the first character of `pad`. The
+ * width counted bytes, so text outside ASCII was padded short natively. */
+static char *pad_text(const char *str, int64_t width, const char *pad,
+                      int left) {
   if (!str)
     str = "";
   if (!pad || pad[0] == '\0')
     pad = " ";
-  size_t slen = strlen(str);
-  if ((int64_t)slen >= width) {
-    char *r = (char *)xmalloc(slen + 1);
-    memcpy(r, str, slen + 1);
-    return r;
+  size_t unit = 1;
+  while (((unsigned char)pad[unit] & 0xC0) == 0x80)
+    unit++;
+  size_t bytes = strlen(str), chars = utf8_chars(str);
+  size_t fill = width > (int64_t)chars ? (size_t)width - chars : 0;
+  char *r = (char *)xmalloc(bytes + fill * unit + 1);
+  char *at = r;
+  if (!left) {
+    memcpy(at, str, bytes);
+    at += bytes;
   }
-  size_t pad_needed = (size_t)(width - (int64_t)slen);
-  char *r = (char *)xmalloc((size_t)width + 1);
-  memcpy(r, str, slen);
-  for (size_t i = 0; i < pad_needed; i++)
-    r[slen + i] = pad[0];
-  r[(size_t)width] = '\0';
+  for (size_t i = 0; i < fill; i++, at += unit)
+    memcpy(at, pad, unit);
+  if (left) {
+    memcpy(at, str, bytes);
+    at += bytes;
+  }
+  *at = '\0';
   return r;
+}
+
+char *iris_str_pad_left(const char *str, int64_t width, const char *pad) {
+  return pad_text(str, width, pad, 1);
+}
+
+char *iris_str_pad_right(const char *str, int64_t width, const char *pad) {
+  return pad_text(str, width, pad, 0);
 }
 
 IrisList *iris_str_chars(const char *str) {
@@ -10715,67 +13611,96 @@ char *iris_env_get(const char *key) {
   return r;
 }
 
-void iris_env_set(const char *key, const char *val) {
-  iris_sandbox_require_process(key ? key : "env_set");
-  if (!key)
-    return;
+/* Sets a variable of the environment; 0 when it cannot be. */
+static int iris_env_put(const char *key, const char *val) {
+  if (!key || !*key || strchr(key, '='))
+    return 0;
 #ifdef _WIN32
-  _putenv_s(key, val ? val : "");
+  return _putenv_s(key, val ? val : "") == 0;
 #else
-  setenv(key, val ? val : "", 1);
+  return setenv(key, val ? val : "", 1) == 0;
 #endif
 }
 
-void iris_exit_code(int64_t code) {
+#if !defined(__wasm__)
+static void iris_env_drop(const char *key) {
+#ifdef _WIN32
+  wchar_t *wide = win_wide(key);
+  if (wide) {
+    _wputenv_s(wide, L"");
+    SetEnvironmentVariableW(wide, NULL);
+  }
+  free(wide);
+#else
+  unsetenv(key);
+#endif
+}
+#endif
+
+/* Whether the variable was set: `env_set` is a `bool`, and returning
+ * nothing left native code reading a stale register (known-issues #161). */
+int iris_env_set(const char *key, const char *val) {
+  iris_sandbox_require_process(key ? key : "env_set");
+  return iris_env_put(key, val);
+}
+
+int64_t iris_exit_code(int64_t code) {
   iris_sandbox_require_process("exit");
   exit((int)code);
 }
 
-char *iris_exec_cmd(const char *cmd) {
-  iris_sandbox_require_process(cmd);
+/* What a command printed, with "\n" line ends, as UTF-8. NULL when it cannot be
+ * started. */
+static char *command_output(const char *command) {
 #if defined(__wasm__)
-  (void)cmd;
-  {
-    char *e = (char *)xmalloc(1);
-    e[0] = '\0';
-    return e;
-  }
+  (void)command;
+  return NULL;
 #else
-  if (!cmd) {
-    char *e = (char *)xmalloc(1);
-    e[0] = '\0';
-    return e;
-  }
+  fflush(stdout); /* what this program printed comes first */
 #ifdef _WIN32
-  FILE *fp = _popen(cmd, "r");
+  FILE *fp = _popen(command, "r");
 #else
-  FILE *fp = popen(cmd, "r");
+  FILE *fp = popen(command, "r");
 #endif
-  if (!fp) {
-    char *e = (char *)xmalloc(1);
-    e[0] = '\0';
-    return e;
-  }
-  size_t cap = 1024, len = 0;
-  char *buf = (char *)xmalloc(cap);
-  char tmp[256];
-  while (fgets(tmp, sizeof(tmp), fp)) {
-    size_t tlen = strlen(tmp);
-    if (len + tlen >= cap) {
+  if (!fp)
+    return NULL;
+  size_t cap = 4096, len = 0, n;
+  char *text = (char *)xmalloc(cap + 1);
+  while ((n = fread(text + len, 1, cap - len, fp)) > 0) {
+    len += n;
+    if (len == cap) {
       cap *= 2;
-      buf = (char *)xrealloc(buf, cap);
+      text = (char *)xrealloc(text, cap + 1);
     }
-    memcpy(buf + len, tmp, tlen);
-    len += tlen;
   }
-  buf[len] = '\0';
+  text[len] = '\0';
 #ifdef _WIN32
   _pclose(fp);
+  /* Programs of Windows itself print in the console's own code page. */
+  if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, NULL, 0)) {
+    UINT page = GetConsoleOutputCP();
+    if (page == 0 || page == CP_UTF8)
+      page = GetOEMCP();
+    int size = MultiByteToWideChar(page, 0, text, -1, NULL, 0);
+    wchar_t *wide = (wchar_t *)xmalloc(((size_t)size + 1) * sizeof *wide);
+    wide[MultiByteToWideChar(page, 0, text, -1, wide, size)] = 0;
+    xfree(text);
+    size = WideCharToMultiByte(CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL);
+    text = (char *)xcalloc((size_t)size + 1, 1);
+    WideCharToMultiByte(CP_UTF8, 0, wide, -1, text, size, NULL, NULL);
+    xfree(wide);
+  }
 #else
   pclose(fp);
 #endif
-  return buf;
+  return text;
 #endif
+}
+
+char *iris_exec_cmd(const char *cmd) {
+  iris_sandbox_require_process(cmd);
+  char *text = cmd ? command_output(cmd) : NULL;
+  return text ? text : xstrdup("");
 }
 
 int64_t iris_pid(void) {
@@ -10786,32 +13711,7 @@ int64_t iris_pid(void) {
 #endif
 }
 
-/* -- Crypto / UUID -- */
-
-static uint64_t uuid_state = 0;
-
-char *iris_uuid(void) {
-  if (uuid_state == 0) {
-    uuid_state = (uint64_t)time(NULL) ^ 0xDEADBEEFCAFEBABEULL;
-  }
-  /* xorshift64 */
-  uuid_state ^= uuid_state << 13;
-  uuid_state ^= uuid_state >> 7;
-  uuid_state ^= uuid_state << 17;
-  uint64_t a = uuid_state;
-  uuid_state ^= uuid_state << 13;
-  uuid_state ^= uuid_state >> 7;
-  uuid_state ^= uuid_state << 17;
-  uint64_t b = uuid_state;
-  a = (a & 0xFFFFFFFFFFFF0FFFULL) | 0x4000ULL;             /* version 4 */
-  b = (b & 0x3FFFFFFFFFFFFFFFULL) | 0x8000000000000000ULL; /* variant 1 */
-  char *r = (char *)xmalloc(37);
-  snprintf(r, 37, "%08x-%04x-%04x-%04x-%012llx", (uint32_t)(a >> 32),
-           (uint16_t)((a >> 16) & 0xFFFF), (uint16_t)(a & 0xFFFF),
-           (uint16_t)((b >> 48) & 0xFFFF),
-           (unsigned long long)(b & 0xFFFFFFFFFFFFULL));
-  return r;
-}
+/* -- Crypto (iris_uuid is in iris_crypto_ed25519.h) -- */
 
 /* Minimal SHA-256 */
 static const uint32_t sha256_K[64] = {
@@ -10915,29 +13815,10 @@ char *iris_hex_encode(const char *input) {
   return r;
 }
 
-static int hex_digit(char c) {
-  if (c >= '0' && c <= '9')
-    return c - '0';
-  if (c >= 'a' && c <= 'f')
-    return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F')
-    return c - 'A' + 10;
-  return 0;
-}
-
+/* The bytes that hex text stands for; "" when it is not pairs of hex digits. */
 char *iris_hex_decode(const char *input) {
-  if (!input) {
-    char *e = (char *)xmalloc(1);
-    e[0] = '\0';
-    return e;
-  }
-  size_t len = strlen(input);
-  size_t olen = len / 2;
-  char *r = (char *)xmalloc(olen + 1);
-  for (size_t i = 0; i < olen; i++)
-    r[i] = (char)((hex_digit(input[i * 2]) << 4) | hex_digit(input[i * 2 + 1]));
-  r[olen] = '\0';
-  return r;
+  char *bytes = input ? iris_tx_hex_decode(input, strlen(input)) : NULL;
+  return bytes ? bytes : xstrdup("");
 }
 
 /* -- Deque (reuses IrisList) -- */
@@ -10947,6 +13828,7 @@ IrisList *iris_deque_new(void) { return iris_list_new(); }
 IrisList *iris_deque_push_front(IrisList *dq, int64_t val) {
   if (!dq)
     return dq;
+  iris_list_ensure_boxed(dq);
   iris_tx_record_list(dq);
   IrisVal *boxed = iris_box_i64(val);
   /* shift elements right */
@@ -10969,6 +13851,7 @@ IrisList *iris_deque_push_back(IrisList *dq, int64_t val) {
 int64_t iris_deque_pop_front(IrisList *dq) {
   if (!dq || dq->len == 0)
     return 0;
+  iris_list_ensure_boxed(dq);
   iris_tx_record_list(dq);
   IrisVal *v = dq->data[0];
   memmove(dq->data, dq->data + 1, sizeof(IrisVal *) * (dq->len - 1));
@@ -10982,6 +13865,7 @@ int64_t iris_deque_pop_front(IrisList *dq) {
 int64_t iris_deque_pop_back(IrisList *dq) {
   if (!dq || dq->len == 0)
     return 0;
+  iris_list_ensure_boxed(dq);
   iris_tx_record_list(dq);
   IrisVal *v = dq->data[--dq->len];
   int64_t res = v ? v->i64 : 0;
@@ -10995,6 +13879,7 @@ int64_t iris_deque_len(IrisList *dq) { return dq ? (int64_t)dq->len : 0; }
 int64_t iris_deque_front(IrisList *dq) {
   if (!dq || dq->len == 0)
     return 0;
+  iris_list_ensure_boxed(dq);
   IrisVal *v = dq->data[0];
   return v ? v->i64 : 0;
 }
@@ -11002,6 +13887,7 @@ int64_t iris_deque_front(IrisList *dq) {
 int64_t iris_deque_back(IrisList *dq) {
   if (!dq || dq->len == 0)
     return 0;
+  iris_list_ensure_boxed(dq);
   IrisVal *v = dq->data[dq->len - 1];
   return v ? v->i64 : 0;
 }
@@ -11013,9 +13899,37 @@ IrisList *iris_bitset_new(int64_t nbits) {
   return iris_list_new();
 }
 
+/* A bit position: a negative one is an index error, as in the
+ * interpreter. It indexed `data[-1]` (or shifted by a negative count). */
+static void iris_bitset_check(IrisList *bs, int64_t pos) {
+  if (pos < 0) {
+    iris_runtime_error("E0403",
+                       "index %" PRId64 " is out of bounds for length %zu",
+                       pos, bs ? bs->len * 64 : (size_t)0);
+    iris_fatal();
+  }
+}
+
+/* Write a word of the set. Outside a transaction the word's box is
+ * overwritten, as `iris_list_set` does: releasing the old box and storing
+ * a new one left the old one allocated (16 bytes a call, known-issues
+ * #161). */
+static void iris_bitset_store(IrisList *bs, int64_t word_idx, int64_t value) {
+  IrisVal *w = bs->data[word_idx];
+  if (w && !iris_tx_top) {
+    w->i64 = value;
+    return;
+  }
+  IrisVal *box = iris_box_i64(value);
+  iris_list_set(bs, word_idx, box);
+  iris_release(box);
+}
+
 IrisList *iris_bitset_set(IrisList *bs, int64_t pos) {
   if (!bs)
     return bs;
+  iris_bitset_check(bs, pos);
+  iris_list_ensure_boxed(bs);
   iris_tx_record_list(bs);
   int64_t word_idx = pos / 64;
   int64_t bit_idx = pos % 64;
@@ -11024,16 +13938,15 @@ IrisList *iris_bitset_set(IrisList *bs, int64_t pos) {
   }
   IrisVal *w = bs->data[word_idx];
   int64_t wv = w ? w->i64 : 0;
-  if (w) {
-    iris_release(w);
-  }
-  bs->data[word_idx] = iris_box_i64(wv | (1LL << bit_idx));
+  iris_bitset_store(bs, word_idx, wv | (int64_t)(1ULL << bit_idx));
   return bs;
 }
 
 int iris_bitset_get(IrisList *bs, int64_t pos) {
   if (!bs)
     return 0;
+  iris_bitset_check(bs, pos);
+  iris_list_ensure_boxed(bs);
   int64_t word_idx = pos / 64;
   int64_t bit_idx = pos % 64;
   if (word_idx >= (int64_t)bs->len)
@@ -11046,6 +13959,7 @@ int iris_bitset_get(IrisList *bs, int64_t pos) {
 int64_t iris_bitset_count(IrisList *bs) {
   if (!bs)
     return 0;
+  iris_list_ensure_boxed(bs);
   int64_t count = 0;
   for (size_t i = 0; i < bs->len; i++) {
     IrisVal *w = bs->data[i];
@@ -11064,16 +13978,15 @@ int64_t iris_bitset_count(IrisList *bs) {
 IrisList *iris_bitset_clear(IrisList *bs, int64_t pos) {
   if (!bs)
     return bs;
+  iris_bitset_check(bs, pos);
+  iris_list_ensure_boxed(bs);
   iris_tx_record_list(bs);
   int64_t word_idx = pos / 64;
   int64_t bit_idx = pos % 64;
   if (word_idx < (int64_t)bs->len) {
     IrisVal *w = bs->data[word_idx];
     int64_t wv = w ? w->i64 : 0;
-    if (w) {
-      iris_release(w);
-    }
-    bs->data[word_idx] = iris_box_i64(wv & ~(1LL << bit_idx));
+    iris_bitset_store(bs, word_idx, wv & ~(int64_t)(1ULL << bit_idx));
   }
   return bs;
 }
@@ -11089,8 +14002,8 @@ static int iris_win_is_bare_name(const char *path) {
 static void *iris_win_try_exe_subdirs(const char *name) {
   if (!iris_win_is_bare_name(name))
     return NULL;
-  char exe_dir[MAX_PATH];
-  if (!GetModuleFileNameA(NULL, exe_dir, MAX_PATH))
+  char exe_dir[4096];
+  if (!GetModuleFileNameA(NULL, exe_dir, 4096))
     return NULL;
   char *slash = strrchr(exe_dir, '\\');
   char *fwd = strrchr(exe_dir, '/');
@@ -11101,7 +14014,7 @@ static void *iris_win_try_exe_subdirs(const char *name) {
   *slash = '\0';
   static const char *const subdirs[] = {"", "\\debug", "\\release"};
   for (size_t i = 0; i < sizeof(subdirs) / sizeof(subdirs[0]); i++) {
-    char candidate[MAX_PATH];
+    char candidate[4096];
     int written = snprintf(candidate, sizeof(candidate), "%s%s\\%s", exe_dir,
                            subdirs[i], name);
     if (written > 0 && (size_t)written < sizeof(candidate) &&
@@ -11121,7 +14034,7 @@ static int iris_win_dll_exists(const char *path) {
   if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES)
     return 1;
   if (iris_win_is_bare_name(path))
-    return SearchPathA(NULL, path, ".dll", 0, NULL, NULL) != 0;
+    return win_on_path(path, ".dll") != 0;
   return 0;
 }
 #endif
@@ -11139,18 +14052,16 @@ void *iris_ffi_open(const char *path) {
   if (!paths_injected) {
     paths_injected = 1;
 
-    char old_path[32768];
-    DWORD len = GetEnvironmentVariableA("PATH", old_path, sizeof(old_path));
-    if (len > 0 && len < sizeof(old_path)) {
-      char new_path[32768];
-      snprintf(new_path, sizeof(new_path),
-               "C:\\onnxruntime\\lib;"
-               "C:\\tensorflow\\lib;"
-               "C:\\libtorch\\lib;"
-               "C:\\openblas\\bin;%s",
-               old_path);
-      _putenv_s("PATH", new_path);
-      SetEnvironmentVariableA("PATH", new_path);
+    /* After the user's own: anyone may create a folder in C:\\. */
+    const char *path_now = getenv("PATH");
+    static const char more[] = ";C:\\onnxruntime\\lib;C:\\tensorflow\\lib;"
+                               "C:\\libtorch\\lib;C:\\openblas\\bin";
+    if (path_now && *path_now) {
+      size_t len = strlen(path_now) + sizeof more;
+      char *longer = (char *)xmalloc(len);
+      snprintf(longer, len, "%s%s", path_now, more);
+      _putenv_s("PATH", longer);
+      xfree(longer);
     }
   }
 
@@ -11221,65 +14132,24 @@ static void *ffi_get_sym(void *handle, const char *func_name) {
 #endif
 }
 
-static int64_t ffi_dispatch_i64(void *fn_ptr, int64_t *args, int n) {
-  typedef int64_t (*fn0)(void);
-  typedef int64_t (*fn1)(int64_t);
-  typedef int64_t (*fn2)(int64_t, int64_t);
-  typedef int64_t (*fn3)(int64_t, int64_t, int64_t);
-  typedef int64_t (*fn4)(int64_t, int64_t, int64_t, int64_t);
-  typedef int64_t (*fn5)(int64_t, int64_t, int64_t, int64_t, int64_t);
-  typedef int64_t (*fn6)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
-  typedef int64_t (*fn7)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                         int64_t);
-  typedef int64_t (*fn8)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                         int64_t, int64_t);
-  typedef int64_t (*fn9)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                         int64_t, int64_t, int64_t);
-  typedef int64_t (*fn10)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                          int64_t, int64_t, int64_t, int64_t);
-  typedef int64_t (*fn11)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                          int64_t, int64_t, int64_t, int64_t, int64_t);
-  typedef int64_t (*fn12)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                          int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
-  if (!fn_ptr || n < 0 || n > 12)
+/* The most arguments that a call can pass. Every call passes this many: the
+ * caller owns the stack, so those a function does not take do no harm. */
+#define FFI_MOST 24
+#define FFI_REST(I) I, I, I, I, I, I, I, I, I, I, I, I, I, I, I, I, I, I, I, I
+#define FFI_REST_OF(a)                                                         \
+  a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14],       \
+      a[15], a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23]
+/* `f` for whole arguments, which gives an `R`. */
+#define FFI_WHOLE(R, f, a)                                                     \
+  ((R(*)(int64_t, int64_t, int64_t, int64_t, FFI_REST(int64_t)))f)(            \
+      a[0], a[1], a[2], a[3], FFI_REST_OF(a))
+
+static int64_t ffi_dispatch_i64(void *f, const int64_t *args, int n) {
+  int64_t a[FFI_MOST] = {0};
+  if (!f || n < 0 || n > FFI_MOST)
     return -1;
-  switch (n) {
-  case 0:
-    return ((fn0)fn_ptr)();
-  case 1:
-    return ((fn1)fn_ptr)(args[0]);
-  case 2:
-    return ((fn2)fn_ptr)(args[0], args[1]);
-  case 3:
-    return ((fn3)fn_ptr)(args[0], args[1], args[2]);
-  case 4:
-    return ((fn4)fn_ptr)(args[0], args[1], args[2], args[3]);
-  case 5:
-    return ((fn5)fn_ptr)(args[0], args[1], args[2], args[3], args[4]);
-  case 6:
-    return ((fn6)fn_ptr)(args[0], args[1], args[2], args[3], args[4], args[5]);
-  case 7:
-    return ((fn7)fn_ptr)(args[0], args[1], args[2], args[3], args[4], args[5],
-                         args[6]);
-  case 8:
-    return ((fn8)fn_ptr)(args[0], args[1], args[2], args[3], args[4], args[5],
-                         args[6], args[7]);
-  case 9:
-    return ((fn9)fn_ptr)(args[0], args[1], args[2], args[3], args[4], args[5],
-                         args[6], args[7], args[8]);
-  case 10:
-    return ((fn10)fn_ptr)(args[0], args[1], args[2], args[3], args[4], args[5],
-                          args[6], args[7], args[8], args[9]);
-  case 11:
-    return ((fn11)fn_ptr)(args[0], args[1], args[2], args[3], args[4], args[5],
-                          args[6], args[7], args[8], args[9], args[10]);
-  case 12:
-    return ((fn12)fn_ptr)(args[0], args[1], args[2], args[3], args[4], args[5],
-                          args[6], args[7], args[8], args[9], args[10],
-                          args[11]);
-  default:
-    return -1;
-  }
+  memcpy(a, args, (size_t)n * sizeof(int64_t));
+  return FFI_WHOLE(int64_t, f, a);
 }
 
 int64_t iris_ffi_call_i64(void *handle, const char *func_name, int64_t *args,
@@ -11288,61 +14158,215 @@ int64_t iris_ffi_call_i64(void *handle, const char *func_name, int64_t *args,
   return ffi_dispatch_i64(sym, args, nargs);
 }
 
+int64_t iris_ffi_call_args(void *handle, const char *func_name, int64_t *args,
+                           int nargs) {
+  return iris_ffi_call_i64(handle, func_name, args, nargs);
+}
+
+/* Whether the library has a function of this name. The calls above give -1,
+ * 0.0 or "" for a missing one, which a real function may give as well. */
+int iris_ffi_has(void *handle, const char *func_name) {
+  return ffi_get_sym(handle, func_name) != NULL;
+}
+
+/* A `double` comes back in a register of its own. */
+static double ffi_dispatch_f64(void *f, const int64_t *args, int n) {
+  int64_t a[FFI_MOST] = {0};
+  if (!f || n < 0 || n > FFI_MOST)
+    return 0.0;
+  memcpy(a, args, (size_t)n * sizeof(int64_t));
+  return FFI_WHOLE(double, f, a);
+}
+
 double iris_ffi_call_f64(void *handle, const char *func_name, int64_t *args,
                          int nargs) {
-  typedef double (*fn0)(void);
-  typedef double (*fn1)(int64_t);
-  typedef double (*fn2)(int64_t, int64_t);
   void *sym = ffi_get_sym(handle, func_name);
-  if (!sym)
-    return 0.0;
-  switch (nargs) {
-  case 0:
-    return ((fn0)sym)();
-  case 1:
-    return ((fn1)sym)(args[0]);
-  default:
-    return ((fn2)sym)(args[0], args[1]);
-  }
+  return ffi_dispatch_f64(sym, args, nargs);
 }
 
 const char *iris_ffi_call_str(void *handle, const char *func_name,
                               int64_t *args, int nargs) {
-  typedef const char *(*fn0)(void);
-  typedef const char *(*fn1)(int64_t);
-  typedef const char *(*fn2)(int64_t, int64_t);
   void *sym = ffi_get_sym(handle, func_name);
-  if (!sym)
+  if (!sym || nargs < 0 || nargs > FFI_MOST)
     return "";
-  switch (nargs) {
-  case 0:
-    return ((fn0)sym)();
-  case 1:
-    return ((fn1)sym)(args[0]);
-  default:
-    return ((fn2)sym)(args[0], args[1]);
-  }
+  /* A pointer comes back in the integer return register. */
+  int64_t r = ffi_dispatch_i64(sym, args, nargs);
+  return r ? (const char *)(intptr_t)r : "";
 }
 
-void iris_ffi_call_void(void *handle, const char *func_name, int64_t *args,
-                        int nargs) {
-  typedef void (*fn0)(void);
-  typedef void (*fn1)(int64_t);
-  typedef void (*fn2)(int64_t, int64_t);
+/* Returns 0: the builtin gives back an `i64`, and returning nothing left
+ * native code reading a stale register. */
+int64_t iris_ffi_call_void(void *handle, const char *func_name, int64_t *args,
+                           int nargs) {
   void *sym = ffi_get_sym(handle, func_name);
-  if (!sym)
-    return;
-  switch (nargs) {
-  case 0:
-    ((fn0)sym)();
-    break;
-  case 1:
-    ((fn1)sym)(args[0]);
-    break;
-  default:
-    ((fn2)sym)(args[0], args[1]);
-    break;
+  (void)ffi_dispatch_i64(sym, args, nargs);
+  return 0;
+}
+
+/* What a call through `iris_ffi_call_cell` gives back. */
+enum {
+  FFI_GIVES_NOTHING = 0,
+  FFI_GIVES_I64 = 1,
+  FFI_GIVES_I32 = 2, /* the upper half of the register is undefined */
+  FFI_GIVES_F64 = 3,
+  FFI_GIVES_F32 = 4,
+  FFI_GIVES_BOOL = 5 /* only the lowest byte is defined */
+};
+
+/* Calls `f` with `n` arguments, each the 8 bytes of one slot. Bit i of `reals`
+ * says that argument i is a `double` or `float` (then in the low half of its
+ * slot), which C passes in another kind of register. Returns 0 when these
+ * arguments cannot be passed. */
+static int ffi_dispatch_mixed(void *f, const int64_t *slots, int n,
+                              int64_t reals, int gives, int64_t *out) {
+  typedef int64_t I;
+  typedef double D;
+  I a[FFI_MOST] = {0};
+  D d[FFI_MOST];
+  memcpy(a, slots, (size_t)n * sizeof(int64_t));
+  memcpy(d, a, sizeof d);
+  I whole = 0;
+  D real = 0.0;
+  float half = 0.0f;
+#if defined(__wasm__)
+  (void)f, (void)reals, (void)gives, (void)out;
+  return 0;
+#elif defined(_WIN32)
+  /* The place of an argument decides its register: the first four are in the
+   * integer or the floating register of that place, all others on the stack in
+   * slots of 8 bytes, whatever their type. More arguments than the function
+   * takes do no harm, because the caller owns the stack. */
+#define FFI_AS(R, A, B, C, E) ((R(*)(A, B, C, E, FFI_REST(I)))f)
+#define FFI_16(R, to)                                                          \
+  switch (reals & 15) {                                                        \
+  case 0: to = FFI_AS(R, I, I, I, I)(a[0], a[1], a[2], a[3], FFI_REST_OF(a)); break; \
+  case 1: to = FFI_AS(R, D, I, I, I)(d[0], a[1], a[2], a[3], FFI_REST_OF(a)); break; \
+  case 2: to = FFI_AS(R, I, D, I, I)(a[0], d[1], a[2], a[3], FFI_REST_OF(a)); break; \
+  case 3: to = FFI_AS(R, D, D, I, I)(d[0], d[1], a[2], a[3], FFI_REST_OF(a)); break; \
+  case 4: to = FFI_AS(R, I, I, D, I)(a[0], a[1], d[2], a[3], FFI_REST_OF(a)); break; \
+  case 5: to = FFI_AS(R, D, I, D, I)(d[0], a[1], d[2], a[3], FFI_REST_OF(a)); break; \
+  case 6: to = FFI_AS(R, I, D, D, I)(a[0], d[1], d[2], a[3], FFI_REST_OF(a)); break; \
+  case 7: to = FFI_AS(R, D, D, D, I)(d[0], d[1], d[2], a[3], FFI_REST_OF(a)); break; \
+  case 8: to = FFI_AS(R, I, I, I, D)(a[0], a[1], a[2], d[3], FFI_REST_OF(a)); break; \
+  case 9: to = FFI_AS(R, D, I, I, D)(d[0], a[1], a[2], d[3], FFI_REST_OF(a)); break; \
+  case 10: to = FFI_AS(R, I, D, I, D)(a[0], d[1], a[2], d[3], FFI_REST_OF(a)); break; \
+  case 11: to = FFI_AS(R, D, D, I, D)(d[0], d[1], a[2], d[3], FFI_REST_OF(a)); break; \
+  case 12: to = FFI_AS(R, I, I, D, D)(a[0], a[1], d[2], d[3], FFI_REST_OF(a)); break; \
+  case 13: to = FFI_AS(R, D, I, D, D)(d[0], a[1], d[2], d[3], FFI_REST_OF(a)); break; \
+  case 14: to = FFI_AS(R, I, D, D, D)(a[0], d[1], d[2], d[3], FFI_REST_OF(a)); break; \
+  default: to = FFI_AS(R, D, D, D, D)(d[0], d[1], d[2], d[3], FFI_REST_OF(a)); break; \
   }
+  if (gives == FFI_GIVES_F64) {
+    FFI_16(D, real)
+  } else if (gives == FFI_GIVES_F32) {
+    FFI_16(float, half)
+  } else {
+    FFI_16(I, whole)
+  }
+#undef FFI_16
+#undef FFI_AS
+#else
+  /* Whole and real arguments are counted apart, so their order does not matter
+   * as long as all of them fit into registers: 6 (8 on 64-bit ARM) and 8. Only
+   * whole ones may go on to the stack, in their order. */
+  if (reals == 0 && gives != FFI_GIVES_F64 && gives != FFI_GIVES_F32) {
+    whole = ffi_dispatch_i64(f, a, n);
+  } else if (reals == 0 && gives == FFI_GIVES_F64) {
+    real = ffi_dispatch_f64(f, a, n);
+  } else if (reals == 0) {
+    half = FFI_WHOLE(float, f, a);
+  } else {
+    I w[8] = {0};
+    D r[8] = {0};
+    int nw = 0, nr = 0;
+#if defined(__aarch64__)
+    const int most = 8;
+#define FFI_REGS(R)                                                            \
+  ((R(*)(I, I, I, I, I, I, I, I, D, D, D, D, D, D, D, D))f)(                   \
+      w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], r[0], r[1], r[2], r[3],  \
+      r[4], r[5], r[6], r[7])
+#else
+    const int most = 6;
+#define FFI_REGS(R)                                                            \
+  ((R(*)(I, I, I, I, I, I, D, D, D, D, D, D, D, D))f)(                         \
+      w[0], w[1], w[2], w[3], w[4], w[5], r[0], r[1], r[2], r[3], r[4], r[5],  \
+      r[6], r[7])
+#endif
+    for (int i = 0; i < n; i++) {
+      if ((reals >> i) & 1) {
+        if (nr == 8)
+          return 0;
+        r[nr++] = d[i];
+      } else {
+        if (nw == most)
+          return 0;
+        w[nw++] = a[i];
+      }
+    }
+    if (gives == FFI_GIVES_F64)
+      real = FFI_REGS(D);
+    else if (gives == FFI_GIVES_F32)
+      half = FFI_REGS(float);
+    else
+      whole = FFI_REGS(I);
+#undef FFI_REGS
+  }
+#endif
+#if !defined(__wasm__)
+  if (gives == FFI_GIVES_F32)
+    real = (double)half;
+  if (gives == FFI_GIVES_F64 || gives == FFI_GIVES_F32)
+    memcpy(out, &real, sizeof real);
+  else if (gives == FFI_GIVES_I32)
+    *out = (int64_t)(int32_t)whole;
+  else if (gives == FFI_GIVES_BOOL)
+    *out = (whole & 0xFF) != 0;
+  else
+    *out = gives == FFI_GIVES_NOTHING ? 0 : whole;
+  return 1;
+#endif
+}
+
+/* The calls above, when some arguments are `double` or `float`: the compiler
+ * knows which, and sets their bits in `reals`. */
+int64_t iris_ffi_call_reals_i64(void *handle, const char *func_name,
+                                int64_t *args, int nargs, int64_t reals) {
+  int64_t out = -1;
+  void *sym = ffi_get_sym(handle, func_name);
+  if (!sym || nargs < 0 || nargs > 12 ||
+      !ffi_dispatch_mixed(sym, args, nargs, reals, FFI_GIVES_I64, &out))
+    return -1;
+  return out;
+}
+
+double iris_ffi_call_reals_f64(void *handle, const char *func_name,
+                               int64_t *args, int nargs, int64_t reals) {
+  int64_t bits = 0;
+  double out = 0.0;
+  void *sym = ffi_get_sym(handle, func_name);
+  if (sym && nargs >= 0 && nargs <= 12 &&
+      ffi_dispatch_mixed(sym, args, nargs, reals, FFI_GIVES_F64, &bits))
+    memcpy(&out, &bits, sizeof out);
+  return out;
+}
+
+const char *iris_ffi_call_reals_str(void *handle, const char *func_name,
+                                    int64_t *args, int nargs, int64_t reals) {
+  int64_t text = 0;
+  void *sym = ffi_get_sym(handle, func_name);
+  if (!sym || nargs < 0 || nargs > 12 ||
+      !ffi_dispatch_mixed(sym, args, nargs, reals, FFI_GIVES_I64, &text))
+    return "";
+  return text ? (const char *)(intptr_t)text : "";
+}
+
+int64_t iris_ffi_call_reals_void(void *handle, const char *func_name,
+                                 int64_t *args, int nargs, int64_t reals) {
+  int64_t out = 0;
+  void *sym = ffi_get_sym(handle, func_name);
+  if (sym && nargs >= 0 && nargs <= 12)
+    (void)ffi_dispatch_mixed(sym, args, nargs, reals, FFI_GIVES_NOTHING, &out);
+  return 0;
 }
 
 /* ---- FFI out-parameter cells -------------------------------------------
@@ -11393,10 +14417,18 @@ typedef struct {
   uint64_t len;
 } IrisFfiCellEntry;
 
+/* The table belongs to all threads. Each thread remembers the last cell that it
+ * found, so reading one cell many times needs neither the lock nor a search.
+ * `g_ffi_cells_turn` changes whenever a cell is freed, which makes every thread
+ * forget. */
+static pthread_mutex_t g_ffi_cells_mu = PTHREAD_MUTEX_INITIALIZER;
 static IrisFfiCellEntry g_ffi_cells_inline[IRIS_FFI_CELLS_INLINE_CAP];
 static IrisFfiCellEntry *g_ffi_cells = g_ffi_cells_inline;
 static size_t g_ffi_cells_len = 0;
 static size_t g_ffi_cells_cap = IRIS_FFI_CELLS_INLINE_CAP;
+static int64_t g_ffi_cells_turn = 1;
+static IRIS_THREAD_LOCAL IrisFfiCellEntry t_ffi_cell;
+static IRIS_THREAD_LOCAL int64_t t_ffi_cell_turn;
 
 int64_t iris_ffi_out_new(int64_t nbytes) {
   if (nbytes <= 0)
@@ -11405,11 +14437,13 @@ int64_t iris_ffi_out_new(int64_t nbytes) {
   if (!ptr)
     return 0;
   int64_t cell = (int64_t)(intptr_t)ptr;
+  pthread_mutex_lock(&g_ffi_cells_mu);
   if (g_ffi_cells_len == g_ffi_cells_cap) {
     size_t new_cap = g_ffi_cells_cap * 2;
     IrisFfiCellEntry *next =
         (IrisFfiCellEntry *)malloc(new_cap * sizeof(IrisFfiCellEntry));
     if (!next) {
+      pthread_mutex_unlock(&g_ffi_cells_mu);
       free(ptr);
       return 0;
     }
@@ -11422,6 +14456,7 @@ int64_t iris_ffi_out_new(int64_t nbytes) {
   g_ffi_cells[g_ffi_cells_len].cell = cell;
   g_ffi_cells[g_ffi_cells_len].len = (uint64_t)nbytes;
   g_ffi_cells_len++;
+  pthread_mutex_unlock(&g_ffi_cells_mu);
   return cell;
 }
 
@@ -11429,16 +14464,34 @@ int64_t iris_ffi_out_new(int64_t nbytes) {
 static uint64_t iris_cell_len(int64_t cell) {
   if (!cell)
     return 0;
+  int64_t turn = iris_atom_load_i64(&g_ffi_cells_turn);
+  if (t_ffi_cell.cell == cell && t_ffi_cell_turn == turn)
+    return t_ffi_cell.len;
+  uint64_t len = 0;
+  pthread_mutex_lock(&g_ffi_cells_mu);
   for (size_t i = g_ffi_cells_len; i > 0; i--) {
-    if (g_ffi_cells[i - 1].cell == cell)
-      return g_ffi_cells[i - 1].len;
+    if (g_ffi_cells[i - 1].cell == cell) {
+      len = g_ffi_cells[i - 1].len;
+      t_ffi_cell = g_ffi_cells[i - 1];
+      t_ffi_cell_turn = iris_atom_load_i64(&g_ffi_cells_turn);
+      break;
+    }
   }
-  return 0;
+  pthread_mutex_unlock(&g_ffi_cells_mu);
+  return len;
+}
+
+/* Whether the whole element `index` of `size` bytes lies in the cell. */
+static int iris_cell_has(int64_t cell, int64_t index, uint64_t size) {
+  uint64_t len = iris_cell_len(cell);
+  return index >= 0 && (uint64_t)index < len / size;
 }
 
 int64_t iris_ffi_out_free(int64_t cell) {
   if (!cell)
     return 0;
+  int found = 0;
+  pthread_mutex_lock(&g_ffi_cells_mu);
   for (size_t i = g_ffi_cells_len; i > 0; i--) {
     if (g_ffi_cells[i - 1].cell == cell) {
       g_ffi_cells[i - 1] = g_ffi_cells[g_ffi_cells_len - 1];
@@ -11448,11 +14501,37 @@ int64_t iris_ffi_out_free(int64_t cell) {
         g_ffi_cells = g_ffi_cells_inline;
         g_ffi_cells_cap = IRIS_FFI_CELLS_INLINE_CAP;
       }
-      free((void *)(intptr_t)cell);
-      return 0;
+      iris_atom_add_i64(&g_ffi_cells_turn, 1);
+      found = 1;
+      break;
     }
   }
-  return 0; /* already freed */
+  pthread_mutex_unlock(&g_ffi_cells_mu);
+  if (found) /* otherwise it was freed already */
+    free((void *)(intptr_t)cell);
+  return 0;
+}
+
+/* Calls a function with `count` arguments, which lie in the first 8-byte slots
+ * of `cell`; the result replaces the first slot. For `reals` and `gives` see
+ * `ffi_dispatch_mixed`. Returns 0 when it was called, 1 when the library has no
+ * such function, 2 when the arguments cannot be passed. */
+int64_t iris_ffi_call_cell(void *handle, const char *func_name, int64_t cell,
+                           int64_t count, int64_t reals, int64_t gives) {
+  void *sym = ffi_get_sym(handle, func_name);
+  if (!sym)
+    return 1;
+  if (count < 0 || count > FFI_MOST || gives < FFI_GIVES_NOTHING ||
+      gives > FFI_GIVES_BOOL || !iris_cell_has(cell, count ? count - 1 : 0, 8))
+    return 2;
+  int64_t result = 0;
+  if (!ffi_dispatch_mixed(sym, (const int64_t *)(intptr_t)cell, (int)count,
+                          reals & ((1 << count) - 1), (int)gives, &result))
+    return 2;
+  /* The function may have freed the cell. */
+  if (iris_cell_has(cell, 0, 8))
+    memcpy((void *)(intptr_t)cell, &result, 8);
+  return 0;
 }
 
 int64_t iris_ffi_out_len(int64_t cell) { return (int64_t)iris_cell_len(cell); }
@@ -11461,22 +14540,19 @@ int64_t iris_ffi_out_sizeof_f64(void) { return (int64_t)sizeof(double); }
 int64_t iris_ffi_out_sizeof_i64(void) { return (int64_t)sizeof(int64_t); }
 
 double iris_ffi_out_get_f64(int64_t cell, int64_t index) {
-  uint64_t len = iris_cell_len(cell);
-  if (index < 0 || (uint64_t)(index + 1) * sizeof(double) > len)
+  if (!iris_cell_has(cell, index, sizeof(double)))
     return 0.0;
   return ((double *)(intptr_t)cell)[index];
 }
 
 int64_t iris_ffi_out_get_i64(int64_t cell, int64_t index) {
-  uint64_t len = iris_cell_len(cell);
-  if (index < 0 || (uint64_t)(index + 1) * sizeof(int64_t) > len)
+  if (!iris_cell_has(cell, index, sizeof(int64_t)))
     return 0;
   return ((int64_t *)(intptr_t)cell)[index];
 }
 
 int32_t iris_ffi_out_get_i32(int64_t cell, int64_t index) {
-  uint64_t len = iris_cell_len(cell);
-  if (index < 0 || (uint64_t)(index + 1) * sizeof(int32_t) > len)
+  if (!iris_cell_has(cell, index, sizeof(int32_t)))
     return 0;
   return ((int32_t *)(intptr_t)cell)[index];
 }
@@ -11628,160 +14704,126 @@ int64_t iris_ffi_out_write_bytes(int64_t cell, int64_t byte_offset,
 
 /* -- Python FFI -- */
 
-static char python_buf[65536];
+/* Python gets the code, the module and so on in variables of its environment: on
+ * the command line, a quote in them would end the shell's. The interpreter runs
+ * the same three programs (`src/interp/mod.rs`). */
+#define PYTHON_TAKE "import os; exec(os.environ.pop('IRIS_PYTHON_RUN'))"
 
-static const char *find_python_cmd(void) {
-#ifdef _WIN32
-  /* On Windows, try python first (py launcher), then python3. */
-  if (system("python --version >nul 2>&1") == 0)
-    return "python";
-  if (system("python3 --version >nul 2>&1") == 0)
-    return "python3";
-#else
-  if (system("python3 --version >/dev/null 2>&1") == 0)
-    return "python3";
-  if (system("python --version >/dev/null 2>&1") == 0)
-    return "python";
-#endif
-  return NULL;
-}
+static const char python_eval_run[] =
+    "import sys\n"
+    "sys.stdout.write(str(eval(os.environ.pop('IRIS_PYTHON_CODE').strip())))\n";
 
-const char *iris_python_eval(const char *code) {
+static const char python_exec_run[] =
+    "import sys\n"
+    "code = os.environ.pop('IRIS_PYTHON_CODE')\n"
+    "if os.path.isfile(code):\n"
+    "    import runpy\n"
+    "    sys.argv[0] = code\n"
+    "    sys.path[0] = os.path.dirname(os.path.abspath(code))\n"
+    "    runpy.run_path(code, run_name='__main__')\n"
+    "else:\n"
+    "    exec(code)\n";
+
+static const char python_call_run[] =
+    "import functools, importlib, importlib.util, sys, traceback\n"
+    "module, func, arg = (os.environ.pop('IRIS_PYTHON_' + name)"
+    " for name in ('CODE', 'FUNC', 'ARG'))\n"
+    "try:\n"
+    "    if os.path.isfile(module):\n"
+    "        name = os.path.splitext(os.path.basename(module))[0]\n"
+    "        spec = importlib.util.spec_from_file_location(name, module)\n"
+    "        found = importlib.util.module_from_spec(spec)\n"
+    "        spec.loader.exec_module(found)\n"
+    "    else:\n"
+    "        found = importlib.import_module(module)\n"
+    "    out = str(functools.reduce(getattr, func.split('.'), found)(arg))\n"
+    "except Exception:\n"
+    "    out = 'error: ' + traceback.format_exc()\n"
+    "sys.stdout.write(out)\n";
+
+/* Runs one of the programs above: its output, or with `status` its exit code
+ * (it prints to this program's output then). NULL or -1 without Python. */
+static char *python_run(const char *run, const char *code, const char *func,
+                        const char *arg, int64_t *status) {
+  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+  static const char *python = NULL;
+  static const char *const names[] = {"IRIS_PYTHON_RUN", "IRIS_PYTHON_CODE",
+                                      "IRIS_PYTHON_FUNC", "IRIS_PYTHON_ARG"};
+  const char *values[] = {run, code, func, arg};
   iris_sandbox_require_ffi("python");
   iris_sandbox_require_process("python");
-#if defined(__wasm__)
-  (void)code;
-  snprintf(python_buf, sizeof(python_buf),
-           "error: python not available on WASM");
-  return python_buf;
-#else
-  const char *py = find_python_cmd();
-  if (!py || !code) {
-    snprintf(python_buf, sizeof(python_buf), "error: python not found");
-    return python_buf;
-  }
-  char cmd[8192];
-  snprintf(cmd, sizeof(cmd), "%s -c \"import sys; sys.stdout.write(str(%s))\"",
-           py, code);
+  char *text = NULL;
+  if (status)
+    *status = -1;
+#if !defined(__wasm__)
+  pthread_mutex_lock(&mu); /* the variables are the whole program's */
 #ifdef _WIN32
-  FILE *fp = _popen(cmd, "r");
+  if (!python && system("python --version >nul 2>&1") == 0)
+    python = "python";
+  if (!python && system("python3 --version >nul 2>&1") == 0)
+    python = "python3";
 #else
-  FILE *fp = popen(cmd, "r");
+  if (!python && system("python3 --version >/dev/null 2>&1") == 0)
+    python = "python3";
+  if (!python && system("python --version >/dev/null 2>&1") == 0)
+    python = "python";
 #endif
-  if (!fp) {
-    snprintf(python_buf, sizeof(python_buf), "error: popen failed");
-    return python_buf;
-  }
-  size_t n = fread(python_buf, 1, sizeof(python_buf) - 1, fp);
-  python_buf[n] = '\0';
+  char command[160];
+  int ready = python != NULL;
+  for (int i = 0; i < 4; i++)
+    if (values[i])
+      ready = ready && iris_env_put(names[i], values[i]);
+  if (run)
+    snprintf(command, sizeof command, "%s -X utf8 -c \"" PYTHON_TAKE "\"",
+             python ? python : "");
+  else
+    snprintf(command, sizeof command, "%s --version", python ? python : "");
+  if (ready && status) {
+    fflush(stdout);
+    int left = system(command);
 #ifdef _WIN32
-  _pclose(fp);
+    *status = left;
 #else
-  pclose(fp);
+    *status = WIFEXITED(left) ? WEXITSTATUS(left) : -1;
 #endif
-  return python_buf;
+  } else if (ready) {
+    text = command_output(command);
+  }
+  for (int i = 0; i < 4; i++)
+    if (values[i])
+      iris_env_drop(names[i]);
+  pthread_mutex_unlock(&mu);
 #endif
+  return text;
 }
 
+/* The value of a Python expression, as text. */
+char *iris_python_eval(const char *code) {
+  char *text = python_run(python_eval_run, code ? code : "", NULL, NULL, NULL);
+  return text ? text : xstrdup("error: python not found");
+}
+
+/* Runs a Python file, or code: its exit code. */
 int64_t iris_python_exec(const char *code_or_path) {
-  iris_sandbox_require_ffi("python");
-  iris_sandbox_require_process("python");
-  const char *py = find_python_cmd();
-  if (!py || !code_or_path)
-    return -1;
-  char cmd[8192];
-  /* Check if it looks like a file path */
-  FILE *test = fopen(code_or_path, "r");
-  if (test) {
-    fclose(test);
-    snprintf(cmd, sizeof(cmd), "%s \"%s\"", py, code_or_path);
-  } else {
-    snprintf(cmd, sizeof(cmd), "%s -c \"%s\"", py, code_or_path);
-  }
-  return (int64_t)system(cmd);
+  int64_t status = -1;
+  python_run(python_exec_run, code_or_path ? code_or_path : "", NULL, NULL,
+             &status);
+  return status;
 }
 
-const char *iris_python_call(const char *module, const char *func,
-                             const char *args_json) {
-  iris_sandbox_require_ffi("python");
-  iris_sandbox_require_process("python");
-#if defined(__wasm__)
-  (void)module;
-  (void)func;
-  (void)args_json;
-  snprintf(python_buf, sizeof(python_buf),
-           "error: python not available on WASM");
-  return python_buf;
-#else
-  const char *py = find_python_cmd();
-  if (!py || !module || !func) {
-    snprintf(python_buf, sizeof(python_buf), "error: python not found");
-    return python_buf;
-  }
-  char cmd[8192];
-  const char *a = args_json ? args_json : "";
-  snprintf(cmd, sizeof(cmd),
-           /* The argument is quoted. Without the quotes it was interpolated as
-            * a bare Python expression, so `py_call1("os.path", "basename",
-            * "/a/b/c.txt")` generated `basename(/a/b/c.txt)` -- a SyntaxError.
-            * The interpreter quotes it, so the two backends disagreed on every
-            * non-numeric argument. See known-issues #44. */
-           "%s -c \"import %s; print(%s.%s('%s'))\"", py, module, module, func,
-           a);
-#ifdef _WIN32
-  FILE *fp = _popen(cmd, "r");
-#else
-  FILE *fp = popen(cmd, "r");
-#endif
-  if (!fp) {
-    snprintf(python_buf, sizeof(python_buf), "error: popen failed");
-    return python_buf;
-  }
-  size_t n = fread(python_buf, 1, sizeof(python_buf) - 1, fp);
-  python_buf[n] = '\0';
-  /* Trim trailing newline */
-  while (n > 0 && (python_buf[n - 1] == '\n' || python_buf[n - 1] == '\r')) {
-    python_buf[--n] = '\0';
-  }
-#ifdef _WIN32
-  _pclose(fp);
-#else
-  pclose(fp);
-#endif
-  return python_buf;
-#endif
+/* What `func` of a module, or of a Python file, answers for the text `arg`. */
+char *iris_python_call(const char *module, const char *func, const char *arg) {
+  char *text = python_run(python_call_run, module ? module : "",
+                          func ? func : "", arg ? arg : "", NULL);
+  return text ? text : xstrdup("error: python not found");
 }
 
-const char *iris_python_version(void) {
-  iris_sandbox_require_ffi("python");
-  iris_sandbox_require_process("python");
-#if defined(__wasm__)
-  return "Python not available on WASM";
-#else
-  const char *py = find_python_cmd();
-  if (!py)
-    return "Python not found";
-  char cmd[256];
-  snprintf(cmd, sizeof(cmd), "%s --version", py);
-#ifdef _WIN32
-  FILE *fp = _popen(cmd, "r");
-#else
-  FILE *fp = popen(cmd, "r");
-#endif
-  if (!fp)
-    return "unknown";
-  size_t n = fread(python_buf, 1, sizeof(python_buf) - 1, fp);
-  python_buf[n] = '\0';
-  while (n > 0 && (python_buf[n - 1] == '\n' || python_buf[n - 1] == '\r')) {
-    python_buf[--n] = '\0';
-  }
-#ifdef _WIN32
-  _pclose(fp);
-#else
-  pclose(fp);
-#endif
-  return python_buf;
-#endif
+char *iris_python_version(void) {
+  char *text = python_run(NULL, NULL, NULL, NULL, NULL);
+  if (!text)
+    return xstrdup("Python not found");
+  text[strcspn(text, "\r\n")] = '\0';
+  return text;
 }
 
 /* -- Rust FFI (aliases for C FFI — Rust cdylibs export extern "C") -- */
@@ -11793,8 +14835,9 @@ int64_t iris_rust_call_i64(void *h, const char *fn_name, int64_t *args, int n) {
 double iris_rust_call_f64(void *h, const char *fn_name, int64_t *args, int n) {
   return iris_ffi_call_f64(h, fn_name, args, n);
 }
-void iris_rust_call_void(void *h, const char *fn_name, int64_t *args, int n) {
-  iris_ffi_call_void(h, fn_name, args, n);
+int64_t iris_rust_call_void(void *h, const char *fn_name, int64_t *args,
+                            int n) {
+  return iris_ffi_call_void(h, fn_name, args, n);
 }
 
 /* -- Functional list ops (numeric) -- */
@@ -11802,6 +14845,7 @@ void iris_rust_call_void(void *h, const char *fn_name, int64_t *args, int n) {
 double iris_list_sum(IrisList *list) {
   if (!list)
     return 0.0;
+  iris_list_ensure_boxed(list);
   double s = 0.0;
   for (size_t i = 0; i < list->len; i++) {
     if (!list->data[i])
@@ -11809,6 +14853,9 @@ double iris_list_sum(IrisList *list) {
     switch (list->data[i]->tag) {
     case IRIS_TAG_I64:
       s += (double)list->data[i]->i64;
+      break;
+    case IRIS_TAG_U64:
+      s += (double)(uint64_t)list->data[i]->i64;
       break;
     case IRIS_TAG_I32:
       s += (double)list->data[i]->i32;
@@ -11829,6 +14876,7 @@ double iris_list_sum(IrisList *list) {
 int64_t iris_list_min(IrisList *list) {
   if (!list || list->len == 0)
     return 0;
+  iris_list_ensure_boxed(list);
   int64_t m = INT64_MAX;
   for (size_t i = 0; i < list->len; i++) {
     if (list->data[i] && list->data[i]->tag == IRIS_TAG_I64 &&
@@ -11841,6 +14889,7 @@ int64_t iris_list_min(IrisList *list) {
 int64_t iris_list_max(IrisList *list) {
   if (!list || list->len == 0)
     return 0;
+  iris_list_ensure_boxed(list);
   int64_t m = INT64_MIN;
   for (size_t i = 0; i < list->len; i++) {
     if (list->data[i] && list->data[i]->tag == IRIS_TAG_I64 &&
@@ -11853,6 +14902,7 @@ int64_t iris_list_max(IrisList *list) {
 int64_t iris_list_index_of(IrisList *list, int64_t val) {
   if (!list)
     return -1;
+  iris_list_ensure_boxed(list);
   for (size_t i = 0; i < list->len; i++) {
     if (list->data[i] && list->data[i]->tag == IRIS_TAG_I64 &&
         list->data[i]->i64 == val)
@@ -11864,6 +14914,7 @@ int64_t iris_list_index_of(IrisList *list, int64_t val) {
 int64_t iris_list_count(IrisList *list, int64_t val) {
   if (!list)
     return 0;
+  iris_list_ensure_boxed(list);
   int64_t c = 0;
   for (size_t i = 0; i < list->len; i++) {
     if (list->data[i] && list->data[i]->tag == IRIS_TAG_I64 &&
@@ -11877,6 +14928,7 @@ IrisList *iris_list_reverse(IrisList *list) {
   IrisList *r = iris_list_new();
   if (!list)
     return r;
+  iris_list_ensure_boxed(list);
   for (size_t i = list->len; i > 0; i--)
     iris_list_push(r, list->data[i - 1]);
   return r;
@@ -11886,6 +14938,7 @@ IrisList *iris_list_take(IrisList *list, int64_t n) {
   IrisList *r = iris_list_new();
   if (!list)
     return r;
+  iris_list_ensure_boxed(list);
   size_t take = (n < 0) ? 0 : ((size_t)n > list->len ? list->len : (size_t)n);
   for (size_t i = 0; i < take; i++)
     iris_list_push(r, list->data[i]);
@@ -11896,6 +14949,7 @@ IrisList *iris_list_drop(IrisList *list, int64_t n) {
   IrisList *r = iris_list_new();
   if (!list)
     return r;
+  iris_list_ensure_boxed(list);
   size_t start = (n < 0) ? 0 : ((size_t)n > list->len ? list->len : (size_t)n);
   for (size_t i = start; i < list->len; i++)
     iris_list_push(r, list->data[i]);
@@ -11927,26 +14981,25 @@ int64_t iris_thread_count(void) {
 #define RC_COLOR_WHITE 2 /* unreachable, collect me */
 
 static pthread_mutex_t gc_roots_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t gc_cycle_mu = PTHREAD_MUTEX_INITIALIZER;
 
-/* Possible cycle roots (Gray nodes), dynamically grown (never drops roots). */
-static void **possible_roots = NULL;
-static size_t possible_roots_count = 0;
-static size_t possible_roots_cap = 0;
+/* Keep only live candidates while a long-running job defers scanning.
+ * Update membership under the allocation lock, before an address can be
+ * reused. Never acquire an allocation lock while holding gc_roots_mu. */
+static IrisAllocShard possible_roots;
 
-static void gc_push_possible_root(void *ptr) {
+static void gc_buffer_root(void *ptr, IrisAllocHeader *hdr) {
   pthread_mutex_lock(&gc_roots_mu);
-  if (possible_roots_count == possible_roots_cap) {
-    size_t next_cap = possible_roots_cap ? possible_roots_cap * 2 : 512;
-    void **grown = (void **)realloc(possible_roots, next_cap * sizeof(void *));
-    if (grown) {
-      possible_roots = grown;
-      possible_roots_cap = next_cap;
-    }
-  }
-  if (possible_roots_count < possible_roots_cap) {
-    possible_roots[possible_roots_count++] = ptr;
-  }
+  shard_add_locked(&possible_roots, ptr);
+  hdr->buffered = 1;
+  pthread_mutex_unlock(&gc_roots_mu);
+}
+
+static void gc_unbuffer_root(void *ptr, IrisAllocHeader *hdr) {
+  if (!hdr->buffered)
+    return;
+  pthread_mutex_lock(&gc_roots_mu);
+  shard_remove_locked(&possible_roots, ptr);
+  hdr->buffered = 0;
   pthread_mutex_unlock(&gc_roots_mu);
 }
 
@@ -11960,25 +15013,49 @@ void iris_register_native_drop(void *ptr, IrisNativeDropFn fn) {
    * belong to the same pool, so a destructor must not release them early. */
   if (pool && iris_ui_pool_owns(pool, ptr))
     return;
+#if !defined(__wasm__)
+  if (g_slab_pages_live > 0) {
+    slab_lock();
+    IrisAllocHeader *shdr = slab_lookup_hdr_locked(ptr);
+    if (shdr) {
+      shdr->drop_fn = fn;
+      slab_unlock();
+      return;
+    }
+    slab_unlock();
+  }
+#endif
   ensure_alloc_shards();
   IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
-  pthread_mutex_lock(&s->mu);
+  shard_lock(s);
   if (shard_contains_locked(s, ptr)) {
     iris_hdr(ptr)->drop_fn = fn;
   }
-  pthread_mutex_unlock(&s->mu);
+  shard_unlock(s);
 }
 
 void iris_forget_native_drop(void *ptr) {
   if (!ptr || (uintptr_t)ptr <= (uintptr_t)0xFFFF)
     return;
+#if !defined(__wasm__)
+  if (g_slab_pages_live > 0) {
+    slab_lock();
+    IrisAllocHeader *shdr = slab_lookup_hdr_locked(ptr);
+    if (shdr) {
+      shdr->drop_fn = NULL;
+      slab_unlock();
+      return;
+    }
+    slab_unlock();
+  }
+#endif
   ensure_alloc_shards();
   IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
-  pthread_mutex_lock(&s->mu);
+  shard_lock(s);
   if (shard_contains_locked(s, ptr)) {
     iris_hdr(ptr)->drop_fn = NULL;
   }
-  pthread_mutex_unlock(&s->mu);
+  shard_unlock(s);
 }
 
 void iris_trait_object_drop(void *ptr) {
@@ -11993,12 +15070,28 @@ void iris_trait_object_drop(void *ptr) {
  * freed. Otherwise the target keeps a list of dead nodes and later walks into
  * freed memory when it is collected. */
 static void unlink_weak_ref_from_target(IrisWeakRef *w) {
-  if (!w || !w->target || (uintptr_t)w->target <= (uintptr_t)0xFFFF)
+  void *target = weak_target_load(w);
+  if ((uintptr_t)target <= (uintptr_t)0xFFFF)
     return;
-  void *target = w->target;
+#if !defined(__wasm__)
+  if (g_slab_pages_live > 0) {
+    slab_lock();
+    IrisAllocHeader *shdr = slab_lookup_hdr_locked(target);
+    if (shdr) {
+      IrisWeakRef **pp = &shdr->weak_refs;
+      while (*pp && *pp != w)
+        pp = &(*pp)->next_weak;
+      if (*pp == w)
+        *pp = w->next_weak;
+      slab_unlock();
+      return;
+    }
+    slab_unlock();
+  }
+#endif
   ensure_alloc_shards();
   IrisAllocShard *s = &alloc_shards[alloc_shard_idx(target)];
-  pthread_mutex_lock(&s->mu);
+  shard_lock(s);
   if (shard_contains_locked(s, target)) {
     IrisAllocHeader *hdr = iris_hdr(target);
     IrisWeakRef **pp = &hdr->weak_refs;
@@ -12007,12 +15100,17 @@ static void unlink_weak_ref_from_target(IrisWeakRef *w) {
     if (*pp == w)
       *pp = w->next_weak;
   }
-  pthread_mutex_unlock(&s->mu);
+  shard_unlock(s);
 }
 
 static void rc_free_list_payload(IrisList *list) {
   if (!list)
     return;
+  if (list->elem_kind != 0) {
+    xfree(list->raw_data);
+    xfree(list);
+    return;
+  }
   /* Elements first, while the arena is still there: a list can hold values
    * in its arena and retained objects (strings, records) side by side. Arena
    * values carry IRIS_VFLAG_ARENA, so only owned objects are released. */
@@ -12038,9 +15136,12 @@ static void rc_free_map_payload(IrisMap *m) {
     IrisMapEntry *e = m->buckets[i];
     while (e) {
       IrisMapEntry *next = e->next;
-      xfree(e->key);
+      if (e->key && e->key != (char *)(e + 1))
+        xfree(e->key);
       if (e->val)
         iris_release(e->val);
+      if (e->key_val)
+        iris_release(e->key_val);
       xfree(e);
       e = next;
     }
@@ -12182,8 +15283,10 @@ static void rc_deep_free_by_kind(void *ptr, int32_t kind) {
           if (e->fields[i])
             iris_release(e->fields[i]);
         }
-        xfree(e->fields);
-        xfree(e);
+        if (!(val->vflags & IRIS_VFLAG_INLINE_ENUM)) {
+          xfree(e->fields);
+          xfree(e);
+        }
       }
       break;
     }
@@ -12253,15 +15356,30 @@ static void rc_deep_free_by_kind(void *ptr, int32_t kind) {
     /* Nominal records and trait objects store an inline drop_fn in their
      * header; invoke it before freeing the block. */
     IrisNativeDropFn drop = NULL;
-    ensure_alloc_shards();
-    IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
-    pthread_mutex_lock(&s->mu);
-    if (shard_contains_locked(s, ptr)) {
-      IrisAllocHeader *hdr = iris_hdr(ptr);
-      drop = hdr->drop_fn;
-      hdr->drop_fn = NULL;
+    int slab_handled = 0;
+#if !defined(__wasm__)
+    if (g_slab_pages_live > 0) {
+      slab_lock();
+      IrisAllocHeader *shdr = slab_lookup_hdr_locked(ptr);
+      if (shdr) {
+        drop = shdr->drop_fn;
+        shdr->drop_fn = NULL;
+        slab_handled = 1;
+      }
+      slab_unlock();
     }
-    pthread_mutex_unlock(&s->mu);
+#endif
+    if (!slab_handled) {
+      ensure_alloc_shards();
+      IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
+      shard_lock(s);
+      if (shard_contains_locked(s, ptr)) {
+        IrisAllocHeader *hdr = iris_hdr(ptr);
+        drop = hdr->drop_fn;
+        hdr->drop_fn = NULL;
+      }
+      shard_unlock(s);
+    }
     if (drop)
       drop(ptr);
     xfree(ptr);
@@ -12269,6 +15387,8 @@ static void rc_deep_free_by_kind(void *ptr, int32_t kind) {
   }
   case IRIS_RC_WEAK_REF:
     unlink_weak_ref_from_target((IrisWeakRef *)ptr);
+    if (((IrisWeakRef *)ptr)->snapshot)
+      iris_release(((IrisWeakRef *)ptr)->snapshot);
     xfree(ptr);
     break;
   case IRIS_RC_TENSOR:
@@ -12283,6 +15403,45 @@ static void rc_deep_free_by_kind(void *ptr, int32_t kind) {
   }
 }
 
+static inline int rc_can_form_cycle(const void *ptr, int32_t kind) {
+  switch (kind) {
+  case IRIS_RC_STR:
+  case IRIS_RC_OPTION:
+  case IRIS_RC_RESULT:
+  case IRIS_RC_WEAK_REF:
+  case IRIS_RC_TENSOR:
+  case IRIS_RC_GRAD:
+  case IRIS_RC_SPARSE:
+    return 0;
+  case IRIS_RC_BOXED: {
+    const IrisVal *v = (const IrisVal *)ptr;
+    switch (v->tag) {
+    case IRIS_TAG_I64:
+    case IRIS_TAG_U64:
+    case IRIS_TAG_I32:
+    case IRIS_TAG_F64:
+    case IRIS_TAG_F32:
+    case IRIS_TAG_BOOL:
+    case IRIS_TAG_STR:
+    case IRIS_TAG_UNIT:
+    case IRIS_TAG_ENUM:
+    case IRIS_TAG_OPTION:
+    case IRIS_TAG_RESULT:
+    case IRIS_TAG_TUPLE:
+    case IRIS_TAG_GRAD:
+    case IRIS_TAG_SPARSE:
+    case IRIS_TAG_TENSOR:
+    case IRIS_TAG_WEAK_REF:
+      return 0;
+    default:
+      return 1;
+    }
+  }
+  default:
+    return 1;
+  }
+}
+
 void iris_retain_kind(void *ptr, int32_t kind) {
   if (iris_is_immediate_tag(ptr))
     return;
@@ -12291,35 +15450,85 @@ void iris_retain_kind(void *ptr, int32_t kind) {
     return;
   }
   IrisUiPool *ap = iris_active_ui_pool;
+  IrisAllocHeader *hdr = NULL;
+#if !defined(__wasm__)
+  if (g_slab_pages_live > 0) {
+    slab_lock();
+    hdr = slab_lookup_hdr_locked(ptr);
+    if (hdr) {
+      if (hdr->immortal) {
+        slab_unlock();
+        return;
+      }
+      int was_tracked = hdr->tracked_rc;
+      if (!was_tracked) {
+        hdr->tracked_rc = 1;
+        hdr->kind = (int16_t)kind;
+        hdr->rc = 1;
+        hdr->color = RC_COLOR_BLACK;
+      } else {
+        hdr->rc++;
+        hdr->color = RC_COLOR_BLACK;
+        if (hdr->kind == IRIS_RC_BOXED && kind != IRIS_RC_BOXED)
+          hdr->kind = (int16_t)kind;
+      }
+      slab_unlock();
+      if (!was_tracked) {
+        int64_t total;
+        if (iris_mt_active()) {
+          total = iris_atom_add_i64(&gc_total_allocated, 1) + 1;
+          iris_atom_add_i64(&gc_rc_live, 1);
+        } else {
+          total = ++gc_total_allocated;
+          gc_rc_live++;
+        }
+        if (gc_auto_threshold > 0 && total % gc_auto_threshold == 0) {
+          iris_gc_cycle_collect_impl();
+        }
+      }
+      if (ap && !iris_ui_pool_owns(ap, ptr)) {
+        iris_ui_pool_ext_add(ap, ptr, kind, 1);
+      }
+      return;
+    }
+    slab_unlock();
+  }
+#endif
   ensure_alloc_shards();
   IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
-  pthread_mutex_lock(&s->mu);
+  shard_lock(s);
   if (!shard_contains_locked(s, ptr)) {
-    pthread_mutex_unlock(&s->mu);
+    shard_unlock(s);
     return;
   }
-  IrisAllocHeader *hdr = iris_hdr(ptr);
+  hdr = iris_hdr(ptr);
   if (hdr->immortal) {
-    pthread_mutex_unlock(&s->mu);
+    shard_unlock(s);
     return;
   }
   int was_tracked = hdr->tracked_rc;
   if (!was_tracked) {
     hdr->tracked_rc = 1;
-    hdr->kind = kind;
+    hdr->kind = (int16_t)kind;
     hdr->rc = 1;
     hdr->color = RC_COLOR_BLACK;
   } else {
     hdr->rc++;
     hdr->color = RC_COLOR_BLACK;
     if (hdr->kind == IRIS_RC_BOXED && kind != IRIS_RC_BOXED)
-      hdr->kind = kind;
+      hdr->kind = (int16_t)kind;
   }
-  pthread_mutex_unlock(&s->mu);
+  shard_unlock(s);
   if (!was_tracked) {
-    int64_t total = iris_atom_add_i64(&gc_total_allocated, 1) + 1;
-    iris_atom_add_i64(&gc_rc_live, 1);
-    if (gc_auto_threshold > 0 && (total % gc_auto_threshold == 0)) {
+    int64_t total;
+    if (iris_mt_active()) {
+      total = iris_atom_add_i64(&gc_total_allocated, 1) + 1;
+      iris_atom_add_i64(&gc_rc_live, 1);
+    } else {
+      total = ++gc_total_allocated;
+      gc_rc_live++;
+    }
+    if (gc_auto_threshold > 0 && total % gc_auto_threshold == 0) {
       iris_gc_cycle_collect_impl();
     }
   }
@@ -12340,47 +15549,96 @@ void iris_release_kind(void *ptr, int32_t kind) {
   IrisUiPool *ap = iris_active_ui_pool;
   int ext_release = (ap && !iris_ui_pool_owns(ap, ptr)) ? 1 : 0;
   int had_entry = 0;
-  int push_root = 0;
   int should_free = 0;
   int32_t free_kind = kind;
 
+#if !defined(__wasm__)
+  if (g_slab_pages_live > 0) {
+    slab_lock();
+    IrisAllocHeader *shdr = slab_lookup_hdr_locked(ptr);
+    if (shdr) {
+      if (shdr->immortal || !shdr->tracked_rc) {
+        slab_unlock();
+        return;
+      }
+      had_entry = 1;
+      shdr->rc--;
+      if (shdr->rc <= 0) {
+        gc_unbuffer_root(ptr, shdr);
+        free_kind = shdr->kind;
+        shdr->color = RC_COLOR_BLACK;
+        shdr->tracked_rc = 0;
+        should_free = 1;
+      } else {
+        if (kind != IRIS_RC_BOXED && shdr->kind == IRIS_RC_BOXED) {
+          shdr->kind = (int16_t)kind;
+        }
+        if (shdr->color != RC_COLOR_GRAY && !shdr->buffered &&
+            rc_can_form_cycle(ptr, shdr->kind)) {
+          shdr->color = RC_COLOR_GRAY;
+          gc_buffer_root(ptr, shdr);
+        }
+      }
+      slab_unlock();
+      if (should_free) {
+        rc_deep_free_by_kind(ptr, free_kind);
+        if (iris_mt_active()) {
+          iris_atom_add_i64(&gc_total_freed, 1);
+          iris_atom_add_i64(&gc_rc_live, -1);
+        } else {
+          gc_total_freed++;
+          gc_rc_live--;
+        }
+      }
+      if (ext_release && had_entry) {
+        iris_ui_pool_ext_sub(ap, ptr);
+      }
+      return;
+    }
+    slab_unlock();
+  }
+#endif
   ensure_alloc_shards();
   IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
-  pthread_mutex_lock(&s->mu);
+  shard_lock(s);
   if (!shard_contains_locked(s, ptr)) {
-    pthread_mutex_unlock(&s->mu);
+    shard_unlock(s);
     return;
   }
   IrisAllocHeader *hdr = iris_hdr(ptr);
   if (hdr->immortal || !hdr->tracked_rc) {
-    pthread_mutex_unlock(&s->mu);
+    shard_unlock(s);
     return;
   }
   had_entry = 1;
   hdr->rc--;
   if (hdr->rc <= 0) {
+    gc_unbuffer_root(ptr, hdr);
     free_kind = hdr->kind;
     hdr->color = RC_COLOR_BLACK;
     hdr->tracked_rc = 0;
     should_free = 1;
   } else {
-    if (hdr->color != RC_COLOR_GRAY && !hdr->buffered) {
-      hdr->color = RC_COLOR_GRAY;
-      hdr->buffered = 1;
-      push_root = 1;
-    }
     if (kind != IRIS_RC_BOXED && hdr->kind == IRIS_RC_BOXED) {
-      hdr->kind = kind;
+      hdr->kind = (int16_t)kind;
+    }
+    if (hdr->color != RC_COLOR_GRAY && !hdr->buffered &&
+        rc_can_form_cycle(ptr, hdr->kind)) {
+      hdr->color = RC_COLOR_GRAY;
+      gc_buffer_root(ptr, hdr);
     }
   }
-  pthread_mutex_unlock(&s->mu);
+  shard_unlock(s);
 
   if (should_free) {
     rc_deep_free_by_kind(ptr, free_kind);
-    iris_atom_add_i64(&gc_total_freed, 1);
-    iris_atom_add_i64(&gc_rc_live, -1);
-  } else if (push_root) {
-    gc_push_possible_root(ptr);
+    if (iris_mt_active()) {
+      iris_atom_add_i64(&gc_total_freed, 1);
+      iris_atom_add_i64(&gc_rc_live, -1);
+    } else {
+      gc_total_freed++;
+      gc_rc_live--;
+    }
   }
   if (ext_release && had_entry) {
     iris_ui_pool_ext_sub(ap, ptr);
@@ -12388,6 +15646,59 @@ void iris_release_kind(void *ptr, int32_t kind) {
 }
 
 void iris_release(void *ptr) { iris_release_kind(ptr, IRIS_RC_BOXED); }
+
+/* Whether a counted object has exactly one reference and no weak one. */
+static int rc_is_one(void *ptr) {
+  if (iris_is_immediate_tag(ptr))
+    return 0;
+  int one = 0;
+#if !defined(__wasm__)
+  if (g_slab_pages_live > 0) {
+    slab_lock();
+    IrisAllocHeader *shdr = slab_lookup_hdr_locked(ptr);
+    if (shdr)
+      one = shdr->tracked_rc && !shdr->immortal && shdr->rc == 1 &&
+            !shdr->weak_refs;
+    slab_unlock();
+    if (shdr)
+      return one;
+  }
+#endif
+  ensure_alloc_shards();
+  IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
+  shard_lock(s);
+  if (shard_contains_locked(s, ptr)) {
+    IrisAllocHeader *hdr = iris_hdr(ptr);
+    one = hdr->tracked_rc && !hdr->immortal && hdr->rc == 1 && !hdr->weak_refs;
+  }
+  shard_unlock(s);
+  return one;
+}
+
+/* A field can be written into a record in place if the one who writes holds
+ * the only reference to it: nobody else can see the change. `shared` is for
+ * program state, which other threads may be reading. In a frame pool the
+ * record is made anew as before, so the pool knows all of its memory. */
+int32_t iris_record_unique(void *record, int32_t shared) {
+  if (iris_active_ui_pool || (shared && iris_mt_active()))
+    return 0;
+  return rc_is_one(record);
+}
+
+/* The record at `idx`, if the list has the only reference to it; else NULL.
+ * Not in a transaction, which has to be able to put the old record back, and
+ * not with threads, which may share the list. */
+void *iris_list_unique_record(IrisList *l, int64_t idx) {
+  if (!l || l->elem_kind != 0 || idx < 0 || (size_t)idx >= l->len)
+    return NULL;
+  if (iris_active_ui_pool || iris_tx_top || iris_mt_active())
+    return NULL;
+  IrisVal *v = l->data[idx];
+  if (iris_is_immediate_tag(v) || v->tag != IRIS_TAG_NATIVE_OBJECT ||
+      (v->vflags & IRIS_VFLAG_ARENA) || !rc_is_one(v))
+    return NULL;
+  return rc_is_one(v->ptr) ? v->ptr : NULL;
+}
 
 /* Interned string literals. Allocated with an immortal inline header outside
  * any frame pool and excluded from g_raw_bytes_live so steady-state leak
@@ -12447,6 +15758,16 @@ int64_t iris_ui_pool_resume(int64_t handle) {
   IrisUiPool *prev = iris_active_ui_pool;
   iris_active_ui_pool = (IrisUiPool *)(uintptr_t)handle;
   return (int64_t)(uintptr_t)prev;
+}
+
+/* Function-local reference cells can outlive an iteration's frame pool.
+ * Its storage is reclaimed in bulk. An old pointer left in the cell could
+ * otherwise release a different object at the same address next iteration.
+ * Keep detached values and values belonging to an outer pool intact. */
+void iris_ui_pool_clear_cell(int64_t handle, void **cell) {
+  IrisUiPool *pool = (IrisUiPool *)(uintptr_t)handle;
+  if (cell && iris_ui_pool_owns(pool, *cell))
+    *cell = NULL;
 }
 
 int64_t iris_ui_pool_destroy(int64_t handle) {
@@ -12548,12 +15869,27 @@ void iris_async_resume_pool(int64_t handle) {
 void iris_drop_box(IrisVal *value) {
   if (iris_is_immediate_tag(value))
     return;
-  ensure_alloc_shards();
-  IrisAllocShard *s = &alloc_shards[alloc_shard_idx(value)];
-  pthread_mutex_lock(&s->mu);
-  int found = shard_contains_locked(s, value);
-  int tracked = found ? iris_hdr(value)->tracked_rc : 0;
-  pthread_mutex_unlock(&s->mu);
+  int found = 0;
+  int tracked = 0;
+#if !defined(__wasm__)
+  if (g_slab_pages_live > 0) {
+    slab_lock();
+    IrisAllocHeader *shdr = slab_lookup_hdr_locked(value);
+    if (shdr) {
+      found = 1;
+      tracked = shdr->tracked_rc;
+    }
+    slab_unlock();
+  }
+#endif
+  if (!found) {
+    ensure_alloc_shards();
+    IrisAllocShard *s = &alloc_shards[alloc_shard_idx(value)];
+    shard_lock(s);
+    found = shard_contains_locked(s, value);
+    tracked = found ? iris_hdr(value)->tracked_rc : 0;
+    shard_unlock(s);
+  }
   if (!found)
     return;
   if (tracked)
@@ -12571,11 +15907,26 @@ void *iris_unbox_pop_ptr(IrisVal *box, int32_t kind) {
     return (void *)box;
   if (box->tag == IRIS_TAG_TUPLE || box->tag == IRIS_TAG_CLOSURE ||
       box->tag == IRIS_TAG_ENUM || box->tag == IRIS_TAG_STRUCT) {
-    ensure_alloc_shards();
-    IrisAllocShard *s = &alloc_shards[alloc_shard_idx(box)];
-    pthread_mutex_lock(&s->mu);
-    int tracked = shard_contains_locked(s, box) ? iris_hdr(box)->tracked_rc : 0;
-    pthread_mutex_unlock(&s->mu);
+    int tracked = 0;
+    int slab_hit = 0;
+#if !defined(__wasm__)
+    if (g_slab_pages_live > 0) {
+      slab_lock();
+      IrisAllocHeader *shdr = slab_lookup_hdr_locked(box);
+      if (shdr) {
+        slab_hit = 1;
+        tracked = shdr->tracked_rc;
+      }
+      slab_unlock();
+    }
+#endif
+    if (!slab_hit) {
+      ensure_alloc_shards();
+      IrisAllocShard *s = &alloc_shards[alloc_shard_idx(box)];
+      shard_lock(s);
+      tracked = shard_contains_locked(s, box) ? iris_hdr(box)->tracked_rc : 0;
+      shard_unlock(s);
+    }
     if (!tracked)
       iris_retain_kind(box, IRIS_RC_BOXED);
     return (void *)box;
@@ -12590,15 +15941,27 @@ void *iris_unbox_pop_ptr(IrisVal *box, int32_t kind) {
 int64_t iris_refcount(void *ptr) {
   if (!ptr || (uintptr_t)ptr <= (uintptr_t)0xFFFF)
     return 0;
+#if !defined(__wasm__)
+  if (g_slab_pages_live > 0) {
+    slab_lock();
+    IrisAllocHeader *shdr = slab_lookup_hdr_locked(ptr);
+    if (shdr) {
+      int64_t c = shdr->tracked_rc ? shdr->rc : 0;
+      slab_unlock();
+      return c;
+    }
+    slab_unlock();
+  }
+#endif
   ensure_alloc_shards();
   IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
-  pthread_mutex_lock(&s->mu);
+  shard_lock(s);
   int64_t c = 0;
   if (shard_contains_locked(s, ptr)) {
     IrisAllocHeader *hdr = iris_hdr(ptr);
     c = hdr->tracked_rc ? hdr->rc : 0;
   }
-  pthread_mutex_unlock(&s->mu);
+  shard_unlock(s);
   return c;
 }
 
@@ -12630,14 +15993,14 @@ static void rc_each_child(void *ptr, int32_t kind, ChildFn fn, void *ctx) {
     case IRIS_TAG_TUPLE:
     case IRIS_TAG_STRUCT: {
       IrisList *list = (IrisList *)val->ptr;
-      if (list)
+      if (list && list->elem_kind == 0)
         for (size_t i = 0; i < list->len; i++)
           fn(list->data[i], ctx);
       break;
     }
     case IRIS_TAG_CLOSURE: {
       IrisClosure *c = (IrisClosure *)val->ptr;
-      if (c && c->captures) {
+      if (c && c->captures && c->captures->elem_kind == 0) {
         for (size_t i = 0; i < c->captures->len; i++)
           fn(c->captures->data[i], ctx);
       }
@@ -12664,7 +16027,7 @@ static void rc_each_child(void *ptr, int32_t kind, ChildFn fn, void *ctx) {
   }
   case IRIS_RC_LIST: {
     IrisList *list = (IrisList *)ptr;
-    if (list)
+    if (list && list->elem_kind == 0)
       for (size_t i = 0; i < list->len; i++)
         fn(list->data[i], ctx);
     break;
@@ -12673,8 +16036,12 @@ static void rc_each_child(void *ptr, int32_t kind, ChildFn fn, void *ctx) {
     IrisMap *m = (IrisMap *)ptr;
     if (m)
       for (size_t i = 0; i < m->n_buckets; i++)
-        for (IrisMapEntry *e = m->buckets[i]; e; e = e->next)
-          fn(e->val, ctx);
+        for (IrisMapEntry *e = m->buckets[i]; e; e = e->next) {
+          if (!e->is_inline_i64 && e->val)
+            fn(e->val, ctx);
+          if (e->key_val)
+            fn(e->key_val, ctx);
+        }
     break;
   }
   case IRIS_RC_OPTION: {
@@ -12726,12 +16093,25 @@ static void rc_each_child(void *ptr, int32_t kind, ChildFn fn, void *ctx) {
 static IrisAllocHeader *gc_lookup_tracked_hdr(void *ptr) {
   if (!ptr || (uintptr_t)ptr <= (uintptr_t)0xFFFF)
     return NULL;
+#if !defined(__wasm__)
+  if (g_slab_pages_live > 0) {
+    slab_lock();
+    IrisAllocHeader *shdr = slab_lookup_hdr_locked(ptr);
+    if (shdr) {
+      IrisAllocHeader *res =
+          (shdr->tracked_rc && !shdr->immortal) ? shdr : NULL;
+      slab_unlock();
+      return res;
+    }
+    slab_unlock();
+  }
+#endif
   IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
-  pthread_mutex_lock(&s->mu);
+  shard_lock(s);
   IrisAllocHeader *hdr = shard_contains_locked(s, ptr) ? iris_hdr(ptr) : NULL;
   if (hdr && (!hdr->tracked_rc || hdr->immortal))
     hdr = NULL;
-  pthread_mutex_unlock(&s->mu);
+  shard_unlock(s);
   return hdr;
 }
 
@@ -12758,24 +16138,27 @@ static void rc_scan_black_child(void *child, void *ctx) {
   }
 }
 
-static void iris_gc_cycle_collect_impl(void) {
+static void gc_collect_cycles_locked(void) {
   ensure_alloc_shards();
-  pthread_mutex_lock(&gc_cycle_mu);
   pthread_mutex_lock(&gc_roots_mu);
-  size_t n = possible_roots_count;
+  size_t n = possible_roots.live;
   if (n == 0) {
     pthread_mutex_unlock(&gc_roots_mu);
-    pthread_mutex_unlock(&gc_cycle_mu);
     return;
   }
   void **roots = (void **)malloc(n * sizeof(void *));
   if (!roots) {
     pthread_mutex_unlock(&gc_roots_mu);
-    pthread_mutex_unlock(&gc_cycle_mu);
     return;
   }
-  memcpy(roots, possible_roots, n * sizeof(void *));
-  possible_roots_count = 0;
+  size_t next = 0;
+  for (size_t i = 0; i < possible_roots.cap; i++) {
+    void *root = possible_roots.slots[i];
+    if (root && root != DS_TOMBSTONE)
+      roots[next++] = root;
+    possible_roots.slots[i] = NULL;
+  }
+  possible_roots.used = possible_roots.live = 0;
   pthread_mutex_unlock(&gc_roots_mu);
 
   /* Phase 1: Init scan_count from live rc for all gray roots. */
@@ -12838,11 +16221,57 @@ static void iris_gc_cycle_collect_impl(void) {
     free(wkinds);
   }
   free(white);
+}
+
+static void iris_gc_cycle_collect_impl(void) {
+  if (!gc_begin_collection())
+    return;
+  gc_collect_cycles_locked();
   pthread_mutex_unlock(&gc_cycle_mu);
 }
 
 void iris_gc_collect(void) {
-  iris_gc_cycle_collect_impl();
+  if (!gc_begin_collection())
+    return;
+  gc_collect_cycles_locked();
+#if !defined(__wasm__)
+  if (g_slab_pages_live > 0) {
+    for (;;) {
+      void *victim = NULL;
+      int32_t vkind = IRIS_RC_BOXED;
+      slab_lock();
+      for (size_t pi = 0; pi < g_slab_list_len && !victim; pi++) {
+        IrisSlabPageHdr *ph = g_slab_list[pi];
+        if (!ph || ph->magic != IRIS_SLAB_PAGE_MAGIC)
+          continue;
+        char *p = (char *)ph + sizeof(IrisSlabPageHdr);
+        char *end = (char *)ph + IRIS_SLAB_PAGE_SIZE;
+        while (p + ph->stride <= end) {
+          IrisAllocHeader *hdr = (IrisAllocHeader *)p;
+          if (hdr->slab_cls == (uint8_t)(ph->cls + 1) && hdr->tracked_rc &&
+              !hdr->immortal && hdr->rc <= 0) {
+            hdr->tracked_rc = 0;
+            victim = (void *)(hdr + 1);
+            vkind = hdr->kind;
+            break;
+          }
+          p += ph->stride;
+        }
+      }
+      slab_unlock();
+      if (!victim)
+        break;
+      rc_deep_free_by_kind(victim, vkind);
+      if (iris_mt_active()) {
+        iris_atom_add_i64(&gc_total_freed, 1);
+        iris_atom_add_i64(&gc_rc_live, -1);
+      } else {
+        gc_total_freed++;
+        gc_rc_live--;
+      }
+    }
+  }
+#endif
   ensure_alloc_shards();
   /* Also sweep any zero-rc tracked objects left behind (should be rare). */
   for (size_t si = 0; si < ALLOC_SHARDS; si++) {
@@ -12866,11 +16295,13 @@ void iris_gc_collect(void) {
       pthread_mutex_unlock(&s->mu);
       if (!victim)
         break;
-      rc_deep_free_by_kind(victim, vkind);
+      if (g_rc_deep_free_hook)
+        g_rc_deep_free_hook(victim, vkind);
       iris_atom_add_i64(&gc_total_freed, 1);
       iris_atom_add_i64(&gc_rc_live, -1);
     }
   }
+  pthread_mutex_unlock(&gc_cycle_mu);
 }
 
 int64_t iris_gc_stats_allocated(void) {
@@ -12884,17 +16315,20 @@ int64_t iris_gc_stats_freed(void) {
 static void iris_runtime_cleanup(void) {
   const char *leak_check = getenv("IRIS_LEAK_CHECK");
   const char *free_at_exit = getenv("IRIS_FREE_AT_EXIT");
-  int want_leak_check =
-      (leak_check && leak_check[0] && leak_check[0] != '0');
-  int want_free =
-      want_leak_check ||
-      (free_at_exit && free_at_exit[0] && free_at_exit[0] != '0');
+  const char *mem_report = getenv("IRIS_MEM_REPORT");
+  int want_leak_check = (leak_check && leak_check[0] && leak_check[0] != '0');
+  int want_mem_report = (mem_report && mem_report[0] && mem_report[0] != '0');
+  int want_free = want_leak_check || want_mem_report ||
+                  (free_at_exit && free_at_exit[0] && free_at_exit[0] != '0');
   if (!want_free)
     return;
 
-  iris_tape_thread_free();
-  iris_gc_collect();
+  if (g_tape_cleanup_hook)
+    g_tape_cleanup_hook();
+  if (g_gc_collect_hook)
+    g_gc_collect_hook();
 
+  iris_tensor_pool_destroy();
   if (want_leak_check) {
     int64_t raw_live = iris_atom_load_i64(&g_raw_bytes_live);
     int64_t rc_live = iris_atom_load_i64(&gc_rc_live);
@@ -12908,12 +16342,47 @@ static void iris_runtime_cleanup(void) {
   }
 
   /* Drain any remaining non-immortal tracked objects safely. */
+#if !defined(__wasm__)
+  if (g_slab_pages_live > 0) {
+    for (;;) {
+      void *victim = NULL;
+      int32_t vkind = IRIS_RC_BOXED;
+      slab_lock();
+      for (size_t pi = 0; pi < g_slab_list_len && !victim; pi++) {
+        IrisSlabPageHdr *ph = g_slab_list[pi];
+        if (!ph || ph->magic != IRIS_SLAB_PAGE_MAGIC)
+          continue;
+        char *p = (char *)ph + sizeof(IrisSlabPageHdr);
+        char *end = (char *)ph + IRIS_SLAB_PAGE_SIZE;
+        while (p + ph->stride <= end) {
+          IrisAllocHeader *hdr = (IrisAllocHeader *)p;
+          if (hdr->slab_cls == (uint8_t)(ph->cls + 1) && hdr->tracked_rc &&
+              !hdr->immortal) {
+            hdr->immortal = 1;
+            hdr->tracked_rc = 0;
+            victim = (void *)(hdr + 1);
+            vkind = hdr->kind;
+            break;
+          }
+          p += ph->stride;
+        }
+      }
+      slab_unlock();
+      if (!victim)
+        break;
+      if (g_rc_deep_free_hook)
+        g_rc_deep_free_hook(victim, vkind);
+      iris_atom_add_i64(&gc_total_freed, 1);
+      iris_atom_add_i64(&gc_rc_live, -1);
+    }
+  }
+#endif
   for (size_t si = 0; si < ALLOC_SHARDS; si++) {
     for (;;) {
       void *victim = NULL;
       int32_t vkind = IRIS_RC_BOXED;
       IrisAllocShard *s = &alloc_shards[si];
-      pthread_mutex_lock(&s->mu);
+      shard_lock(s);
       for (size_t i = 0; i < s->cap; i++) {
         void *p = s->slots[i];
         if (!p || p == DS_TOMBSTONE)
@@ -12927,24 +16396,119 @@ static void iris_runtime_cleanup(void) {
           break;
         }
       }
-      pthread_mutex_unlock(&s->mu);
+      shard_unlock(s);
       if (!victim)
         break;
-      rc_deep_free_by_kind(victim, vkind);
+      if (g_rc_deep_free_hook)
+        g_rc_deep_free_hook(victim, vkind);
       iris_atom_add_i64(&gc_total_freed, 1);
       iris_atom_add_i64(&gc_rc_live, -1);
     }
   }
-  free(possible_roots);
-  possible_roots = NULL;
-  possible_roots_count = 0;
-  possible_roots_cap = 0;
+  if (want_mem_report) {
+    int64_t total_allocs = iris_atom_load_i64(&g_raw_allocs);
+    int64_t total_freed = iris_atom_load_i64(&g_raw_frees);
+    int64_t peak_heap = iris_atom_load_i64(&g_raw_bytes_peak);
+    int64_t retained_bytes = iris_atom_load_i64(&g_raw_bytes_live);
+    int64_t rc_live = iris_atom_load_i64(&gc_rc_live);
+#if !defined(__wasm__)
+    size_t slab_pages = g_slab_pages_live;
+    size_t slab_bytes = g_slab_pages_live * IRIS_SLAB_PAGE_SIZE;
+#else
+    size_t slab_pages = 0;
+    size_t slab_bytes = 0;
+#endif
+    fprintf(stderr,
+            "IRIS_MEM_REPORT: total_allocs=%" PRId64 " total_freed=%" PRId64
+            " peak_heap_bytes=%" PRId64 " retained_bytes=%" PRId64
+            " rc_live=%" PRId64
+            " slab_pages=%zu slab_bytes=%zu alloc_hdr_bytes=%zu\n",
+            total_allocs, total_freed, peak_heap, retained_bytes, rc_live,
+            slab_pages, slab_bytes, sizeof(IrisAllocHeader));
+  }
+  free(possible_roots.slots);
+  possible_roots.slots = NULL;
+  possible_roots.used = possible_roots.live = possible_roots.cap = 0;
 }
 
-#ifdef _MSC_VER
-/* MSVC: use a pragma section-based init instead of
- * __attribute__((constructor)). */
+#if !defined(__wasm__)
+/* With stdout in a pipe, the C library holds what a program prints until it
+ * has some kilobytes of it, so an editor showed nothing until the program
+ * ended. `iris run` asks for it to be passed on (IRIS_SHOW_OUTPUT=1); output
+ * to a file stays buffered, which is faster. */
+#ifdef _WIN32
+/* Held while the thread flushes, and for good once the program ends: a thread
+ * that Windows stops inside fflush keeps stdout locked, and the last output
+ * would be lost. */
+static SRWLOCK iris_showing_output = SRWLOCK_INIT;
+
+static DWORD WINAPI iris_show_output(LPVOID unused) {
+  (void)unused;
+  for (;;) {
+    Sleep(30);
+    AcquireSRWLockExclusive(&iris_showing_output);
+    fflush(stdout);
+    ReleaseSRWLockExclusive(&iris_showing_output);
+  }
+}
+
+static void iris_stop_showing_output(void) {
+  AcquireSRWLockExclusive(&iris_showing_output);
+}
+#else
+static void *iris_show_output(void *unused) {
+  (void)unused;
+  /* The program's signals are for its own threads. */
+  sigset_t all;
+  sigfillset(&all);
+  pthread_sigmask(SIG_BLOCK, &all, NULL);
+  struct timespec pause = {0, 30 * 1000 * 1000};
+  for (;;) {
+    nanosleep(&pause, NULL);
+    fflush(stdout);
+  }
+  return NULL;
+}
+#endif
+
+static void iris_start_showing_output(void) {
+  const char *asked = getenv("IRIS_SHOW_OUTPUT");
+  if (!asked || strcmp(asked, "1") != 0)
+    return;
+#ifdef _WIN32
+  if (GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) != FILE_TYPE_PIPE)
+    return;
+  HANDLE thread =
+      CreateThread(NULL, 64 * 1024, iris_show_output, NULL,
+                   STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+  if (thread) {
+    CloseHandle(thread);
+    atexit(iris_stop_showing_output);
+  }
+#else
+  struct stat out;
+  if (fstat(1, &out) != 0 || !(S_ISFIFO(out.st_mode) || S_ISSOCK(out.st_mode)))
+    return;
+  pthread_t thread;
+  if (pthread_create(&thread, NULL, iris_show_output, NULL) == 0)
+    pthread_detach(thread);
+#endif
+}
+#else
+static void iris_start_showing_output(void) {}
+#endif
+
+#if defined(_MSC_VER) && defined(__clang__)
+/* Clang targeting MSVC discards the unused static section entry below.
+ * Register cleanup directly without installing extra exception handlers. */
+__attribute__((constructor)) static void iris_runtime_init(void) {
+  iris_start_showing_output();
+  atexit(iris_runtime_cleanup);
+}
+#elif defined(_MSC_VER)
+/* MSVC uses section-based initialization. */
 static int _iris_runtime_init(void) {
+  iris_start_showing_output();
   atexit(iris_runtime_cleanup);
   return 0;
 }
@@ -13002,11 +16566,20 @@ static void iris_segv_handler(int sig, siginfo_t *info, void *ctx) {
 #endif
 
 __attribute__((constructor)) static void iris_runtime_init(void) {
+  iris_start_showing_output();
 #ifdef _WIN32
   {
     /* Room for the handler to run once the stack is gone. */
     ULONG guarantee = 64 * 1024;
     SetThreadStackGuarantee(&guarantee);
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery(&mbi, &mbi, sizeof(mbi))) {
+      uintptr_t base = (uintptr_t)mbi.AllocationBase;
+      uintptr_t here = (uintptr_t)&mbi;
+      uintptr_t margin = 128u * 1024u;
+      iris_stack_warn_limit =
+          (here > base + margin) ? (int64_t)(base + margin) : (int64_t)base;
+    }
   }
   AddVectoredExceptionHandler(1, iris_stack_overflow_handler);
 #elif !defined(__wasm__)
@@ -13018,6 +16591,11 @@ __attribute__((constructor)) static void iris_runtime_init(void) {
         (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY)
             ? (uintptr_t)rl.rlim_cur + 1024 * 1024
             : (uintptr_t)64 * 1024 * 1024;
+    if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
+        rl.rlim_cur > 256u * 1024u && iris_stack_top > (uintptr_t)rl.rlim_cur) {
+      iris_stack_warn_limit =
+          (int64_t)(iris_stack_top - (uintptr_t)rl.rlim_cur + 128u * 1024u);
+    }
   }
   /* An alternate stack, so the handler can run when the stack is gone. */
   static char altstack[64 * 1024];
@@ -13265,40 +16843,108 @@ static int sb_path_matches_one(const char *norm_path, const char *rule_raw) {
          (rlen == 1 && norm_rule[0] == '/');
 }
 
-static void sb_resolve_path(const char *raw, char *out, size_t cap) {
+/* Where an existing path really is, links followed; 0 when it is not there. */
+static int sb_real_path(const char *path, char *out, size_t cap) {
 #ifdef _WIN32
-  char full[4096];
-  DWORD n = GetFullPathNameA(raw, (DWORD)sizeof(full), full, NULL);
-  if (n > 0 && n < sizeof(full) && sb_normalize_path(full, out, cap) == 0)
-    return;
-#elif !defined(__wasm__)
-  char *rp = realpath(raw, NULL);
-  if (rp) {
-    int ok = sb_normalize_path(rp, out, cap);
-    free(rp);
-    if (ok == 0)
-      return;
+  wchar_t real[4096], *wide = win_wide(path);
+  HANDLE h = wide ? CreateFileW(wide, 0,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                    FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS,
+                                NULL)
+                  : INVALID_HANDLE_VALUE;
+  free(wide);
+  if (h == INVALID_HANDLE_VALUE)
+    return 0;
+  DWORD n = GetFinalPathNameByHandleW(h, real, 4096, 0);
+  CloseHandle(h);
+  if (n == 0 || n >= 4096)
+    return 0;
+  /* \\?\C:\x is C:\x, and \\?\UNC\server\x is \\server\x */
+  wchar_t *plain = real;
+  if (wcsncmp(real, L"\\\\?\\UNC\\", 8) == 0) {
+    plain = real + 6;
+    *plain = L'\\';
+  } else if (wcsncmp(real, L"\\\\?\\", 4) == 0) {
+    plain = real + 4;
   }
+  return win_fit(plain, out, cap) > 0;
+#elif defined(__wasm__)
+  (void)path;
+  (void)out;
+  (void)cap;
+  return 0;
+#else
+  char *real = realpath(path, NULL);
+  size_t len = real ? strlen(real) : cap;
+  if (len < cap)
+    memcpy(out, real, len + 1);
+  free(real);
+  return len < cap;
 #endif
-  if (sb_normalize_path(raw, out, cap) != 0 && cap > 0)
+}
+
+/* The path with every link on the way followed. What does not exist yet is
+ * named after the folder that does. */
+static void sb_resolve_path(const char *raw, char *out, size_t cap) {
+  char full[4096], real[4096], whole[8200];
+#ifdef _WIN32
+  if (win_full_path(raw, (DWORD)sizeof(full), full) == 0 ||
+      sb_normalize_path(full, whole, sizeof(full)) != 0)
+    snprintf(whole, sizeof(full), "%s", raw);
+  snprintf(full, sizeof(full), "%.4095s", whole);
+#else
+  snprintf(full, sizeof(full), "%s%s", *raw == '/' ? "" : "./", raw);
+#endif
+  size_t len = strlen(full);
+  while (len > 0) {
+    char next = full[len];
+    full[len] = '\0';
+    int drive = len == 2 && full[1] == ':';
+    int found = sb_real_path(drive ? strcat(full, "/") : full, real, sizeof(real));
+    full[len] = next;
+    if (found) {
+      snprintf(whole, sizeof(whole), "%s/%s", strcmp(real, "/") == 0 ? "" : real,
+               full + len + (next == '/'));
+      if (sb_normalize_path(whole, out, cap) == 0)
+        return;
+      break;
+    }
+    while (len > 0 && full[len - 1] != '/')
+      len--;
+    len -= len > 0; /* the slash */
+  }
+  if (sb_normalize_path(full, out, cap) != 0 && cap > 0)
     out[0] = '\0';
 }
 
-static int sb_list_matches_path(const IrisSandboxList *list, const char *path) {
-  char norm[4096], resolved[4096];
-  if (sb_normalize_path(path, norm, sizeof(norm)) != 0)
+/* Whether the list names the path or a folder it is in. A rule that refuses
+ * (`as_written`) also holds for the path as the program wrote it. */
+static int sb_list_matches_path(const IrisSandboxList *list, const char *path,
+                                int as_written) {
+  char norm[4096], resolved[4096], rule[4096];
+  if (list->count == 0 || sb_normalize_path(path, norm, sizeof(norm)) != 0)
     return 0;
   sb_resolve_path(path, resolved, sizeof(resolved));
   for (size_t i = 0; i < list->count; i++) {
-    if (sb_path_matches_one(norm, list->items[i]))
+    if (as_written && sb_path_matches_one(norm, list->items[i]))
       return 1;
-    char rule_resolved[4096];
-    sb_resolve_path(list->items[i], rule_resolved, sizeof(rule_resolved));
-    if (resolved[0] && rule_resolved[0] &&
-        sb_path_matches_one(resolved, rule_resolved))
+    sb_resolve_path(list->items[i], rule, sizeof(rule));
+    if (resolved[0] && rule[0] && sb_path_matches_one(resolved, rule))
       return 1;
   }
   return 0;
+}
+
+/* Whether anything at all is forbidden or limited. */
+static int sb_in_force(void) {
+  return !iris_sb.allow_fs_read || !iris_sb.allow_fs_write ||
+         !iris_sb.allow_network || !iris_sb.allow_ffi ||
+         !iris_sb.allow_process || iris_sb.max_file_write_bytes > 0 ||
+         iris_sb.max_open_files > 0 || iris_sb.max_connections > 0 ||
+         iris_sb.fs_read_allow.count || iris_sb.fs_write_allow.count ||
+         iris_sb.fs_block.count || iris_sb.net_allow.count ||
+         iris_sb.net_block.count || iris_sb.ffi_allow.count;
 }
 
 static void sb_extract_host(const char *raw, char *out, size_t cap) {
@@ -13312,6 +16958,10 @@ static void sb_extract_host(const char *raw, char *out, size_t cap) {
     p += 7;
   else if (strncmp(p, "https://", 8) == 0)
     p += 8;
+  /* What stands before an `@` is a user name, not the host. */
+  for (const char *c = p; *c && *c != '/' && *c != '?' && *c != '#'; c++)
+    if (*c == '@')
+      p = c + 1;
   if (*p == '[') {
     p++;
     const char *end = strchr(p, ']');
@@ -13328,6 +16978,8 @@ static void sb_extract_host(const char *raw, char *out, size_t cap) {
     len++;
   if (len >= cap)
     len = cap - 1;
+  while (len > 0 && p[len - 1] == '.') /* `host.` is `host` */
+    len--;
   memcpy(out, p, len);
   out[len] = '\0';
 }
@@ -13499,7 +17151,8 @@ static int sb_check_fs_path_locked(const char *path, int is_write,
              path ? path : "<null>");
     return 1;
   }
-  if (!path || !sb_path_is_safe(path)) {
+  /* Without a policy a program may name any path, `..` and devices too. */
+  if (!path || (sb_in_force() && !sb_path_is_safe(path))) {
     snprintf(err, err_cap, "path traversal or unsafe path blocked: %s",
              path ? path : "<null>");
     return 1;
@@ -13511,14 +17164,14 @@ static int sb_check_fs_path_locked(const char *path, int is_write,
              (long long)bytes, (long long)iris_sb.max_file_write_bytes, path);
     return 1;
   }
-  if (sb_list_matches_path(&iris_sb.fs_block, path)) {
+  if (sb_list_matches_path(&iris_sb.fs_block, path, 1)) {
     snprintf(err, err_cap, "filesystem %s blocked by policy: %s",
              is_write ? "write" : "read", path);
     return 1;
   }
   const IrisSandboxList *allow =
       is_write ? &iris_sb.fs_write_allow : &iris_sb.fs_read_allow;
-  if (allow->count > 0 && !sb_list_matches_path(allow, path)) {
+  if (allow->count > 0 && !sb_list_matches_path(allow, path, 0)) {
     snprintf(err, err_cap, "filesystem %s outside allowlist: %s",
              is_write ? "write" : "read", path);
     return 1;
@@ -13570,7 +17223,7 @@ int iris_sandbox_check_ffi(const char *lib_path) {
   if (!iris_sb.allow_ffi)
     denied = 1;
   else if (lib_path && iris_sb.ffi_allow.count > 0 &&
-           !sb_list_matches_path(&iris_sb.ffi_allow, lib_path)) {
+           !sb_list_matches_path(&iris_sb.ffi_allow, lib_path, 1)) {
     denied = 1;
   }
   pthread_mutex_unlock(&iris_sandbox_mu);
@@ -13633,6 +17286,15 @@ static void iris_sandbox_require_url_network(const char *url) {
   char host[512];
   sb_extract_host(url, host, sizeof(host));
   iris_sandbox_require_network(host[0] ? host : (url ? url : "<url>"));
+}
+
+/* Whether some hosts are allowed and others not. */
+static int iris_sandbox_has_host_rules(void) {
+  pthread_mutex_lock(&iris_sandbox_mu);
+  sb_ensure_init_locked();
+  int rules = iris_sb.net_allow.count > 0 || iris_sb.net_block.count > 0;
+  pthread_mutex_unlock(&iris_sandbox_mu);
+  return rules;
 }
 
 static void iris_sandbox_require_network_enabled(void) {
@@ -13838,8 +17500,10 @@ static void iris_sandbox_verify_accepted_peer(int64_t fd) {
   struct sockaddr_storage addr;
   char peer[INET6_ADDRSTRLEN] = {0};
 #ifdef _WIN32
+  if (!iris_load_ws2())
+    return;
   int alen = (int)sizeof(addr);
-  if (getpeername((SOCKET)fd, (struct sockaddr *)&addr, &alen) != 0)
+  if (p_getpeername((SOCKET)fd, (struct sockaddr *)&addr, &alen) != 0)
     return;
 #else
   socklen_t alen = (socklen_t)sizeof(addr);
@@ -13848,14 +17512,22 @@ static void iris_sandbox_verify_accepted_peer(int64_t fd) {
 #endif
   if (addr.ss_family == AF_INET) {
     const struct sockaddr_in *s4 = (const struct sockaddr_in *)&addr;
+#ifdef _WIN32
+    p_inet_ntop(AF_INET, (void *)&s4->sin_addr, peer, sizeof(peer));
+#else
     inet_ntop(AF_INET, (void *)&s4->sin_addr, peer, sizeof(peer));
+#endif
   } else if (addr.ss_family == AF_INET6) {
     const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)&addr;
+#ifdef _WIN32
+    p_inet_ntop(AF_INET6, (void *)&s6->sin6_addr, peer, sizeof(peer));
+#else
     inet_ntop(AF_INET6, (void *)&s6->sin6_addr, peer, sizeof(peer));
+#endif
   }
   if (peer[0] && iris_sandbox_check_network(peer) != 0) {
 #ifdef _WIN32
-    closesocket((SOCKET)fd);
+    p_closesocket((SOCKET)fd);
 #else
     close((int)fd);
 #endif
@@ -13869,28 +17541,124 @@ static void iris_sandbox_verify_accepted_peer(int64_t fd) {
  * ---------------------------------------------------------------------------
  */
 
-IrisVal *iris_make_variant(int64_t tag, int32_t nfields, ...) {
-  IrisVal *v = iris_alloc_val(IRIS_TAG_ENUM);
+IrisVal *iris_make_variant_1(int64_t tag, IrisVal *f0) {
+  IrisVal *v = (IrisVal *)xmalloc(sizeof(IrisVal) + sizeof(IrisEnum) +
+                                  sizeof(IrisVal *));
+  v->tag = IRIS_TAG_ENUM;
+  v->vflags = IRIS_VFLAG_INLINE_ENUM;
+  IrisEnum *e = (IrisEnum *)(v + 1);
+  IrisVal **fields = (IrisVal **)(e + 1);
+  if (f0)
+    iris_retain(f0);
+  e->tag = tag;
+  e->fields = fields;
+  e->len = 1;
+  fields[0] = f0;
+  v->ptr = e;
+  return v;
+}
 
-  if (nfields == 0) {
-    v->ptr = NULL;
+IrisVal *iris_make_variant_2(int64_t tag, IrisVal *f0, IrisVal *f1) {
+  IrisVal *v = (IrisVal *)xmalloc(sizeof(IrisVal) + sizeof(IrisEnum) +
+                                  2u * sizeof(IrisVal *));
+  v->tag = IRIS_TAG_ENUM;
+  v->vflags = IRIS_VFLAG_INLINE_ENUM;
+  IrisEnum *e = (IrisEnum *)(v + 1);
+  IrisVal **fields = (IrisVal **)(e + 1);
+  if (f0)
+    iris_retain(f0);
+  if (f1)
+    iris_retain(f1);
+  e->tag = tag;
+  e->fields = fields;
+  e->len = 2;
+  fields[0] = f0;
+  fields[1] = f1;
+  v->ptr = e;
+  return v;
+}
+
+static inline void iris_mark_new_variant_owned(IrisVal *v) {
+  IrisAllocHeader *hdr = iris_hdr(v);
+  hdr->tracked_rc = 1;
+  hdr->kind = IRIS_RC_BOXED;
+  hdr->rc = 1;
+  hdr->color = RC_COLOR_BLACK;
+  int64_t total;
+  if (iris_mt_active()) {
+    total = iris_atom_add_i64(&gc_total_allocated, 1) + 1;
+    iris_atom_add_i64(&gc_rc_live, 1);
   } else {
-    IrisVal **fields = (IrisVal **)xmalloc(nfields * sizeof(IrisVal *));
-    va_list args;
-    va_start(args, nfields);
-    for (int i = 0; i < nfields; i++) {
-      IrisVal *fv = va_arg(args, IrisVal *);
-      if (fv)
-        iris_retain(fv);
-      fields[i] = fv;
-    }
-    va_end(args);
-    IrisEnum *e = (IrisEnum *)xmalloc(sizeof(IrisEnum));
-    e->tag = tag;
-    e->fields = fields;
-    e->len = (size_t)nfields;
-    v->ptr = e;
+    total = ++gc_total_allocated;
+    gc_rc_live++;
   }
+  if (gc_auto_threshold > 0 && total % gc_auto_threshold == 0) {
+    iris_gc_cycle_collect_impl();
+  }
+  IrisUiPool *ap = iris_active_ui_pool;
+  if (ap && !iris_ui_pool_owns(ap, v)) {
+    iris_ui_pool_ext_add(ap, v, IRIS_RC_BOXED, 1);
+  }
+}
+
+IrisVal *iris_make_variant_1_owned(int64_t tag, IrisVal *f0) {
+  IrisVal *v = (IrisVal *)xmalloc(sizeof(IrisVal) + sizeof(IrisEnum) +
+                                  sizeof(IrisVal *));
+  v->tag = IRIS_TAG_ENUM;
+  v->vflags = IRIS_VFLAG_INLINE_ENUM;
+  IrisEnum *e = (IrisEnum *)(v + 1);
+  IrisVal **fields = (IrisVal **)(e + 1);
+  e->tag = tag;
+  e->fields = fields;
+  e->len = 1;
+  fields[0] = f0;
+  v->ptr = e;
+  iris_mark_new_variant_owned(v);
+  return v;
+}
+
+IrisVal *iris_make_variant_2_owned(int64_t tag, IrisVal *f0, IrisVal *f1) {
+  IrisVal *v = (IrisVal *)xmalloc(sizeof(IrisVal) + sizeof(IrisEnum) +
+                                  2u * sizeof(IrisVal *));
+  v->tag = IRIS_TAG_ENUM;
+  v->vflags = IRIS_VFLAG_INLINE_ENUM;
+  IrisEnum *e = (IrisEnum *)(v + 1);
+  IrisVal **fields = (IrisVal **)(e + 1);
+  e->tag = tag;
+  e->fields = fields;
+  e->len = 2;
+  fields[0] = f0;
+  fields[1] = f1;
+  v->ptr = e;
+  iris_mark_new_variant_owned(v);
+  return v;
+}
+
+IrisVal *iris_make_variant(int64_t tag, int32_t nfields, ...) {
+  if (nfields <= 0) {
+    IrisVal *v = iris_alloc_val(IRIS_TAG_ENUM);
+    v->ptr = NULL;
+    return v;
+  }
+  IrisVal *v = (IrisVal *)xmalloc(sizeof(IrisVal) + sizeof(IrisEnum) +
+                                  (size_t)nfields * sizeof(IrisVal *));
+  v->tag = IRIS_TAG_ENUM;
+  v->vflags = IRIS_VFLAG_INLINE_ENUM;
+  IrisEnum *e = (IrisEnum *)(v + 1);
+  IrisVal **fields = (IrisVal **)(e + 1);
+  va_list args;
+  va_start(args, nfields);
+  for (int i = 0; i < nfields; i++) {
+    IrisVal *fv = va_arg(args, IrisVal *);
+    if (fv)
+      iris_retain(fv);
+    fields[i] = fv;
+  }
+  va_end(args);
+  e->tag = tag;
+  e->fields = fields;
+  e->len = (size_t)nfields;
+  v->ptr = e;
   return v;
 }
 
@@ -13961,6 +17729,7 @@ struct IrisAdaptiveState {
   int64_t err_count;
   double last_prediction;
   int initialized;
+  struct IrisAdaptiveState *next; /* of the states that are not freed yet */
 };
 
 // ── Internal implementations (IrisAdaptiveState*) ──────────────────────────
@@ -14265,20 +18034,45 @@ void iris_adaptive_reset_stats_impl(IrisAdaptiveState *state) {
   state->obs_count = 0;
   state->mean_err = 0.0;
   state->m2 = 0.0;
+  state->max_err = 0.0;
+  state->err_count = 0;
 }
 
 // ── Extern-compatible wrappers (int64_t handle) ───────────────────────────
+/* A handle is a number that a program may keep after `adaptive_free`, so it is
+ * looked up before it is used: an unknown one is no state. */
+static IrisAdaptiveState *adaptive_states = NULL;
+static pthread_mutex_t adaptive_states_mu = PTHREAD_MUTEX_INITIALIZER;
+
 static IrisAdaptiveState *ad_h(int64_t h) {
-  return (IrisAdaptiveState *)(intptr_t)h;
+  pthread_mutex_lock(&adaptive_states_mu);
+  IrisAdaptiveState *state = adaptive_states;
+  while (state && (int64_t)(intptr_t)state != h)
+    state = state->next;
+  pthread_mutex_unlock(&adaptive_states_mu);
+  return state;
 }
 
 int64_t iris_adaptive_new(const char *name, int64_t n_params,
                           double learning_rate, double risk_threshold) {
-  return (int64_t)(intptr_t)iris_adaptive_new_impl(
-      name, n_params, learning_rate, risk_threshold);
+  IrisAdaptiveState *state =
+      iris_adaptive_new_impl(name, n_params, learning_rate, risk_threshold);
+  pthread_mutex_lock(&adaptive_states_mu);
+  state->next = adaptive_states;
+  adaptive_states = state;
+  pthread_mutex_unlock(&adaptive_states_mu);
+  return (int64_t)(intptr_t)state;
 }
 int64_t iris_adaptive_free(int64_t handle) {
-  iris_adaptive_free_impl(ad_h(handle));
+  pthread_mutex_lock(&adaptive_states_mu);
+  IrisAdaptiveState **at = &adaptive_states;
+  while (*at && (int64_t)(intptr_t)*at != handle)
+    at = &(*at)->next;
+  IrisAdaptiveState *state = *at;
+  if (state)
+    *at = state->next;
+  pthread_mutex_unlock(&adaptive_states_mu);
+  iris_adaptive_free_impl(state);
   return 0;
 }
 const char *iris_adaptive_name(int64_t handle) {
@@ -14340,6 +18134,14 @@ int64_t iris_adaptive_observation_count(int64_t handle) {
 double iris_adaptive_mean_error(int64_t handle) {
   return iris_adaptive_mean_error_impl(ad_h(handle));
 }
+/* The mean squared error, infinite until two errors are recorded: before that
+ * nothing says how far a prediction may be off. */
+double iris_adaptive_squared_error(int64_t handle) {
+  IrisAdaptiveState *s = ad_h(handle);
+  if (!s || s->obs_count < 2)
+    return INFINITY;
+  return s->m2 / (double)(s->obs_count - 1) + s->mean_err * s->mean_err;
+}
 /* Accessors for the metrics `adaptive_get_risk` claims to report. Without
  * these the stdlib had nothing real to read and substituted the mean for the
  * max and the observation count for the error count. See known-issues #34. */
@@ -14386,13 +18188,31 @@ IrisWeakRef *iris_weak_ref_new(void *target) {
   IrisWeakRef *w = (IrisWeakRef *)xmalloc(sizeof(IrisWeakRef));
   w->target = target;
   w->next_weak = NULL;
+  w->snapshot = NULL;
   if (!target || (uintptr_t)target <= (uintptr_t)0xFFFF) {
     w->target = NULL;
     return w;
   }
+#if !defined(__wasm__)
+  if (g_slab_pages_live > 0) {
+    slab_lock();
+    IrisAllocHeader *shdr = slab_lookup_hdr_locked(target);
+    if (shdr) {
+      if (shdr->tracked_rc && shdr->rc > 0) {
+        w->next_weak = shdr->weak_refs;
+        shdr->weak_refs = w;
+      } else {
+        w->target = NULL;
+      }
+      slab_unlock();
+      return w;
+    }
+    slab_unlock();
+  }
+#endif
   ensure_alloc_shards();
   IrisAllocShard *s = &alloc_shards[alloc_shard_idx(target)];
-  pthread_mutex_lock(&s->mu);
+  shard_lock(s);
   if (shard_contains_locked(s, target)) {
     IrisAllocHeader *hdr = iris_hdr(target);
     if (hdr->tracked_rc && hdr->rc > 0) {
@@ -14404,50 +18224,98 @@ IrisWeakRef *iris_weak_ref_new(void *target) {
   } else {
     w->target = NULL;
   }
-  pthread_mutex_unlock(&s->mu);
+  shard_unlock(s);
   return w;
 }
 
+IrisWeakRef *iris_weak_ref_snapshot(IrisVal *value) {
+  iris_retain(value);
+  IrisWeakRef *w = iris_weak_ref_new(value);
+  w->snapshot = value;
+  return w;
+}
+
+// Called after taking a strong reference under the target's allocator lock.
+// Allocate wrappers only outside that lock. The option now owns the box.
+static IrisOption *weak_upgrade_guarded(void *target, int32_t kind) {
+  IrisVal *box;
+  switch (kind) {
+  case IRIS_RC_LIST: box = iris_box_list(target); break;
+  case IRIS_RC_MAP: box = iris_box_map(target); break;
+  case IRIS_RC_OPTION: box = iris_box_option(target); break;
+  case IRIS_RC_RESULT: box = iris_box_result(target); break;
+  default: box = (IrisVal *)target; break;
+  }
+  IrisOption *opt = iris_make_some(box);
+  iris_release_kind(target, kind);
+  return opt;
+}
+
 IrisOption *iris_weak_ref_upgrade(IrisWeakRef *w) {
-  if (!w || !w->target || (uintptr_t)w->target <= (uintptr_t)0xFFFF)
+  void *target = weak_target_load(w);
+  if ((uintptr_t)target <= (uintptr_t)0xFFFF)
     return iris_make_none();
-  void *target = w->target;
+#if !defined(__wasm__)
+  if (g_slab_pages_live > 0) {
+    slab_lock();
+    IrisAllocHeader *shdr = slab_lookup_hdr_locked(target);
+    if (shdr) {
+      if (weak_target_load(w) == target && shdr->tracked_rc && shdr->rc > 0) {
+        shdr->rc++;
+        shdr->color = RC_COLOR_BLACK;
+        int32_t kind = shdr->kind;
+        slab_unlock();
+        return weak_upgrade_guarded(target, kind);
+      }
+      slab_unlock();
+      return iris_make_none();
+    }
+    slab_unlock();
+  }
+#endif
   ensure_alloc_shards();
   IrisAllocShard *s = &alloc_shards[alloc_shard_idx(target)];
-  pthread_mutex_lock(&s->mu);
+  shard_lock(s);
   if (shard_contains_locked(s, target)) {
     IrisAllocHeader *hdr = iris_hdr(target);
-    if (hdr->tracked_rc && hdr->rc > 0) {
+    if (weak_target_load(w) == target && hdr->tracked_rc && hdr->rc > 0) {
       hdr->rc++;
       hdr->color = RC_COLOR_BLACK;
-      pthread_mutex_unlock(&s->mu);
-      /* iris_make_some takes its own retain on target; drop our temporary
-       * guard retain immediately after so net retain is +1. */
-      IrisOption *opt = iris_make_some((IrisVal *)target);
-      iris_release(target);
-      return opt;
+      int32_t kind = hdr->kind;
+      shard_unlock(s);
+      return weak_upgrade_guarded(target, kind);
     }
   }
-  w->target = NULL;
-  pthread_mutex_unlock(&s->mu);
+  shard_unlock(s);
   return iris_make_none();
 }
 
 int32_t iris_weak_ref_alive(IrisWeakRef *w) {
-  if (!w || !w->target || (uintptr_t)w->target <= (uintptr_t)0xFFFF)
+  void *target = weak_target_load(w);
+  if ((uintptr_t)target <= (uintptr_t)0xFFFF)
     return 0;
-  void *target = w->target;
+#if !defined(__wasm__)
+  if (g_slab_pages_live > 0) {
+    slab_lock();
+    IrisAllocHeader *shdr = slab_lookup_hdr_locked(target);
+    if (shdr) {
+      int32_t alive = weak_target_load(w) == target &&
+                      shdr->tracked_rc && shdr->rc > 0;
+      slab_unlock();
+      return alive;
+    }
+    slab_unlock();
+  }
+#endif
   ensure_alloc_shards();
   IrisAllocShard *s = &alloc_shards[alloc_shard_idx(target)];
-  pthread_mutex_lock(&s->mu);
+  shard_lock(s);
   int32_t alive = 0;
   if (shard_contains_locked(s, target)) {
     IrisAllocHeader *hdr = iris_hdr(target);
-    alive = (hdr->tracked_rc && hdr->rc > 0) ? 1 : 0;
+    alive = weak_target_load(w) == target && hdr->tracked_rc && hdr->rc > 0;
   }
-  if (!alive)
-    w->target = NULL;
-  pthread_mutex_unlock(&s->mu);
+  shard_unlock(s);
   return alive;
 }
 
@@ -14541,6 +18409,7 @@ int64_t iris_list_remove(IrisList *l, int64_t idx) {
                        (int64_t)idx, l->len);
     iris_fatal();
   }
+  iris_list_ensure_boxed(l);
   iris_tx_record_list(l);
   IrisVal *removed = l->data[idx];
   int64_t out = removed ? removed->i64 : 0;
@@ -14559,9 +18428,10 @@ int64_t iris_list_insert(IrisList *l, int64_t idx, IrisVal *val) {
                        (int64_t)idx, l->len);
     iris_fatal();
   }
+  iris_list_ensure_boxed(l);
   iris_tx_record_list(l);
   if (l->len == l->cap) {
-    l->cap *= 2;
+    l->cap = l->cap ? l->cap * 2 : 8;
     l->data = xrealloc(l->data, sizeof(IrisVal *) * l->cap);
   }
   for (size_t j = l->len; j > (size_t)idx; j--)
@@ -14586,7 +18456,7 @@ IrisVal *iris_map_entries(IrisVal *map_val) {
   IrisMapEntry **sorted = map_sorted_entries(m, &n);
   for (size_t i = 0; i < n; i++) {
     IrisVal *key = iris_box_str(sorted[i]->key);
-    IrisVal *pair = iris_make_struct(2, key, sorted[i]->val);
+    IrisVal *pair = iris_make_struct(2, key, iris_map_entry_val(sorted[i]));
     iris_list_push(entries, pair);
   }
   free(sorted);
@@ -14670,7 +18540,7 @@ IrisMap *iris_gc_stats_map(void) {
 
 int32_t iris_gc_collect_call(void) {
   iris_gc_collect();
-  return 0;
+  return 1; /* IRIS gc_collect() returns bool, true on completion. */
 }
 
 /* ------------------------------------------------------------------------- */
@@ -14711,6 +18581,12 @@ IrisResult *iris_eval_i64(const char *source) {
 
 IrisResult *iris_meta_analyze(const char *source) {
   (void)source;
+  return iris_reflection_unavailable();
+}
+
+IrisResult *iris_reflect_compute(const char *source, int64_t max_steps) {
+  (void)source;
+  (void)max_steps;
   return iris_reflection_unavailable();
 }
 
@@ -14803,6 +18679,10 @@ struct IrisTask {
   int64_t capinputs;
   int64_t refs;
   IrisTask *next;
+  /* While it is not running: the handlers in force where it was created, and
+   * those it has installed. NULL when there are none: it then runs with those
+   * of whoever runs it. */
+  IrisHandlerFrame *handlers;
 };
 
 static IRIS_THREAD_LOCAL IrisTask *iris_exec_head = NULL;
@@ -14836,6 +18716,10 @@ static IrisTask *iris_task_alloc(IrisPollFn poll, int kind) {
   }
   t->poll = poll;
   t->kind = kind;
+  if (kind == IRIS_TASK_POLL) {
+    t->handlers = iris_handlers;
+    iris_handlers_keep(t->handlers);
+  }
   t->refs = 1; /* the program's handle */
   iris_atom_add_i64(&g_tasks_live, 1);
   return t;
@@ -14866,9 +18750,12 @@ static void iris_task_unref(IrisTask *t);
 /* Drop a task's frame, waiter and input references. Leaves `t` itself. */
 static void iris_task_drop_contents(IrisTask *t) {
   if (t->chan) {
-    IrisChannel *channel = t->chan;
+    /* Completion, cancellation and final unref share this cleanup. */
+    IrisChannel *chan = t->chan;
     t->chan = NULL;
-    iris_release_kind(channel, IRIS_RC_CHAN);
+    int64_t pool = iris_async_pause_pool();
+    iris_release_kind(chan, IRIS_RC_CHAN);
+    iris_async_resume_pool(pool);
   }
   for (int64_t i = 0; i < t->nslots; i++)
     iris_task_slot_clear(&t->slots[i]);
@@ -14898,6 +18785,7 @@ static void iris_task_unref(IrisTask *t) {
   free(waiters);
   if (t->result_owned && t->result)
     iris_drop_box((IrisVal *)t->result);
+  iris_handlers_drop(t->handlers);
   iris_atom_add_i64(&g_tasks_live, -1);
   free(t);
 }
@@ -15052,7 +18940,40 @@ void iris_async_complete(void *task, void *value, int32_t owned) {
  * dropped (a cancelled receive takes no value), and whatever awaits it wakes;
  * awaiting a cancelled task is an error. */
 void iris_async_cancel(void *task) {
-  iris_task_finish((IrisTask *)task, NULL, 0, 1);
+  IrisTask *t = (IrisTask *)task;
+  if (!t || t->done)
+    return;
+  iris_task_finish(t, NULL, 0, 1);
+
+  // There may never be another executor tick. Release this thread's queue
+  // reference now, without polling unrelated tasks or waking them early.
+  if (t->scheduled) {
+    IrisTask *prev = NULL;
+    for (IrisTask *it = iris_exec_head; it; it = it->next) {
+      if (it == t) {
+        if (prev)
+          prev->next = t->next;
+        else
+          iris_exec_head = t->next;
+        if (iris_exec_tail == t)
+          iris_exec_tail = prev;
+        t->scheduled = 0;
+        t->next = NULL;
+        iris_task_unref(t);
+        return;
+      }
+      prev = it;
+    }
+  }
+  for (int64_t i = 0; i < iris_exec_nleaves; ++i) {
+    if (iris_exec_leaves[i] == t) {
+      --iris_exec_nleaves;
+      memmove(&iris_exec_leaves[i], &iris_exec_leaves[i + 1],
+              (size_t)(iris_exec_nleaves - i) * sizeof(*iris_exec_leaves));
+      iris_task_unref(t);
+      return;
+    }
+  }
 }
 
 int32_t iris_async_is_cancelled(void *task) {
@@ -15158,12 +19079,90 @@ void *iris_async_sleep(int64_t ms) {
 
 void *iris_async_recv(void *chan) {
   IrisTask *t = iris_task_alloc(NULL, IRIS_TASK_RECV);
-  /* The sender and the creating frame can both finish before the
-   * executor polls this receive. Keep the queue alive until completion. */
+  /* Both sender and caller may release the channel before the executor
+   * polls this leaf. Its reference belongs to the task, outside the pool. */
+  int64_t pool = iris_async_pause_pool();
   iris_retain_kind(chan, IRIS_RC_CHAN);
+  iris_async_resume_pool(pool);
   t->chan = (IrisChannel *)chan;
   iris_exec_add_leaf(t);
   return t;
+}
+
+/* `tcp_connect_async` and the like: a worker makes the call that blocks and
+ * sends its result to the channel the task receives from, so other tasks run
+ * meanwhile. */
+typedef struct {
+  IrisVal *(*call)(const char *text, const char *data, int64_t number);
+  char *text;
+  char *data;
+  int64_t number;
+  IrisChannel *result;
+} IrisIoCall;
+
+static void *iris_io_worker(void *arg) {
+  IrisIoCall *io = (IrisIoCall *)arg;
+  IrisVal *value = io->call(io->text, io->data, io->number);
+  iris_chan_send(io->result, value);
+  iris_release_kind(io->result, IRIS_RC_CHAN);
+  free(io->text);
+  free(io->data);
+  free(io);
+  return NULL;
+}
+
+static void *iris_io_task(IrisVal *(*call)(const char *, const char *, int64_t),
+                          const char *text, const char *data, int64_t number) {
+  IrisIoCall *io = (IrisIoCall *)calloc(1, sizeof(IrisIoCall));
+  if (!io) {
+    fprintf(stderr, "iris: out of memory\n");
+    iris_fatal();
+  }
+  io->call = call;
+  io->text = strdup(text ? text : "");
+  io->data = strdup(data ? data : "");
+  io->number = number;
+  int64_t pool = iris_async_pause_pool();
+  io->result = iris_chan_new(1);
+  iris_retain_kind(io->result, IRIS_RC_CHAN);
+  iris_async_resume_pool(pool);
+  void *task = iris_async_recv(io->result);
+  iris_spawn_fn((void *)iris_io_worker, io);
+  return task;
+}
+
+static IrisVal *iris_io_connect(const char *host, const char *data,
+                                int64_t port) {
+  (void)data;
+  return iris_box_i64(iris_tcp_connect(host, port));
+}
+
+static IrisVal *iris_io_write(const char *text, const char *data,
+                              int64_t conn) {
+  (void)text;
+  iris_tcp_write(conn, data);
+  return iris_box_i64(0);
+}
+
+static IrisVal *iris_io_get(const char *url, const char *data, int64_t number) {
+  (void)data;
+  (void)number;
+  return box_owned_str(iris_http_get(url));
+}
+
+void *iris_tcp_connect_async(const char *host, int64_t port) {
+  iris_sandbox_require_network(host);
+  return iris_io_task(iris_io_connect, host, NULL, port);
+}
+
+void *iris_tcp_write_async(int64_t conn, const char *data) {
+  iris_sandbox_require_network_enabled();
+  return iris_io_task(iris_io_write, NULL, data, conn);
+}
+
+void *iris_http_get_async(const char *url) {
+  iris_sandbox_require_url_network(url);
+  return iris_io_task(iris_io_get, url, NULL, 0);
 }
 
 void *iris_async_yield(void) {
@@ -15211,11 +19210,13 @@ static int iris_sockets_poll_events(const int64_t *socks, const int *writable,
                                     int *ready, int64_t n, int64_t timeout_ms) {
   if (n <= 0)
     return 0;
+  int64_t wake_fd = (timeout_ms > 0) ? iris_async_wakeup_fd() : -1;
+  int64_t total = n + (wake_fd >= 0 ? 1 : 0);
 #ifdef _WIN32
-  WSAPOLLFD *fds = (WSAPOLLFD *)calloc((size_t)n, sizeof(WSAPOLLFD));
+  WSAPOLLFD *fds = (WSAPOLLFD *)calloc((size_t)total, sizeof(WSAPOLLFD));
 #else
   struct pollfd *fds =
-      (struct pollfd *)calloc((size_t)n, sizeof(struct pollfd));
+      (struct pollfd *)calloc((size_t)total, sizeof(struct pollfd));
 #endif
   if (!fds) {
     iris_panic("out of memory polling sockets");
@@ -15232,12 +19233,24 @@ static int iris_sockets_poll_events(const int64_t *socks, const int *writable,
 #endif
     ready[i] = 0;
   }
+  if (wake_fd >= 0) {
+#ifdef _WIN32
+    fds[n].fd = (SOCKET)wake_fd;
+    fds[n].events = POLLRDNORM;
+#else
+    fds[n].fd = (int)wake_fd;
+    fds[n].events = POLLIN;
+#endif
+  }
   int timeout = timeout_ms > 0x7fffffff ? 0x7fffffff : (int)timeout_ms;
 #ifdef _WIN32
-  int got = WSAPoll(fds, (ULONG)n, timeout);
+  int got = iris_load_ws2() ? p_WSAPoll(fds, (ULONG)total, timeout) : -1;
 #else
-  int got = poll(fds, (nfds_t)n, timeout);
+  int got = poll(fds, (nfds_t)total, timeout);
 #endif
+  if (wake_fd >= 0 && got > 0 && fds[n].revents != 0) {
+    iris_async_wakeup_drain();
+  }
   int count = 0;
   for (int64_t i = 0; i < n; i++) {
     /* A failed poll marks everything ready: the I/O reports the error. */
@@ -15436,6 +19449,23 @@ static int iris_exec_tick_leaves(int after_idle, int64_t *wait_ms) {
   return ndone > 0 || ndropped > 0;
 }
 
+/* Runs `t` until it waits or finishes, with its own handlers in force. */
+static void iris_task_poll(IrisTask *t) {
+  IrisHandlerFrame *here = iris_handlers;
+  int has_own = t->handlers != NULL;
+  if (has_own)
+    iris_handlers = t->handlers;
+  else
+    iris_handlers_keep(here);
+  t->handlers = NULL;
+  t->poll(t);
+  if (!t->done && (has_own || iris_handlers != here))
+    t->handlers = iris_handlers;
+  else
+    iris_handlers_drop(iris_handlers);
+  iris_handlers = here;
+}
+
 /* Make progress without blocking: poll one ready task, or else complete the
  * leaves whose condition holds (yields first, as the ready queue has just
  * drained). Returns 1 if anything ran; otherwise 0, with *wait_ms set to how
@@ -15455,7 +19485,7 @@ static int iris_exec_step(int64_t *wait_ms) {
       if (t->kind == IRIS_TASK_ANY)
         iris_exec_finish_any(t);
       else if (t->poll)
-        t->poll(t);
+        iris_task_poll(t);
     }
     iris_task_unref(t); /* the queue's */
     iris_active_ui_pool = saved_pool;
@@ -15786,9 +19816,6 @@ void iris_cuda_launch(const char *ptx, const char *kernel, const char *sig,
     return;
   /* The GPU's error, reported as the CPU reports it, at its position. */
   *iris_loc_slot() = rec.loc;
-  static const char *ops[] = {"addition", "subtraction", "multiplication",
-                              "division", "remainder"};
-  static const char *syms[] = {"+", "-", "*", "/", "%"};
   switch (rec.code) {
   case 1:
     if (rec.dim < 0)
@@ -15804,12 +19831,9 @@ void iris_cuda_launch(const char *ptx, const char *kernel, const char *sig,
                        "index, but %lld were given",
                        (long long)rec.b, (long long)rec.b, (long long)rec.a);
     break;
-  case 3: {
-    int op = rec.dim >= 0 && rec.dim < 5 ? rec.dim : 0;
-    iris_runtime_error("E0409", "integer overflow in %s (%lld %s %lld)",
-                       ops[op], (long long)rec.a, syms[op], (long long)rec.b);
+  case 3:
+    iris_overflow_abort(rec.dim, rec.a, rec.b);
     break;
-  }
   case 4:
     iris_runtime_error("E0402", "division by zero");
     break;
@@ -15831,3 +19855,5 @@ void iris_cuda_launch(const char *ptx, const char *kernel, const char *sig,
     break;
   }
 }
+
+#include "iris_ext_runtime.h"

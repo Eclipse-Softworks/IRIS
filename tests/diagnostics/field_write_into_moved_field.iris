@@ -1,0 +1,12 @@
+// expect: E0382 at 10:5
+// message: use of moved value `o`
+
+record Inner { xs: list<i64> = list(), tag: str = "t" }
+record Outer { inner: Inner = Inner {}, n: i64 = 0 }
+
+def main() -> i64 {
+    var o = Outer { n: 5 }
+    val taken = o.inner
+    o.inner.tag = "changed"
+    return list_len(taken.xs)
+}

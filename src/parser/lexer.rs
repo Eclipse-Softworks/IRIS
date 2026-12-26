@@ -142,6 +142,11 @@ pub enum Token {
 
     // Literals
     IntLit(i64),
+    /// `9223372036854775808`, one more than an `i64` holds: only its negation
+    /// is a number.
+    TwoTo63,
+    /// A decimal number that only fits a `u64`.
+    BigInt(u64),
     FloatLit(f64),
     BoolLit(bool),
     StringLit(String),
@@ -296,6 +301,8 @@ impl std::fmt::Display for Token {
             Token::Tensor => write!(f, "tensor"),
             Token::Str => write!(f, "str"),
             Token::IntLit(n) => write!(f, "{}", n),
+            Token::TwoTo63 => write!(f, "9223372036854775808"),
+            Token::BigInt(n) => write!(f, "{n}"),
             Token::FloatLit(n) => write!(f, "{}", n),
             Token::BoolLit(b) => write!(f, "{}", b),
             Token::StringLit(s) => write!(f, "\"{}\"", s),
@@ -361,6 +368,9 @@ pub struct Spanned<T> {
     pub newline_before: bool,
 }
 
+/// What some editors write at the start of a UTF-8 file.
+pub(crate) const BYTE_ORDER_MARK: char = '\u{feff}';
+
 pub struct Lexer<'src> {
     src: &'src str,
     pos: usize,
@@ -368,7 +378,10 @@ pub struct Lexer<'src> {
 
 impl<'src> Lexer<'src> {
     pub fn new(src: &'src str) -> Self {
-        Self { src, pos: 0 }
+        // Editors on Windows may start a file with a byte order mark. It is
+        // skipped rather than cut off, so that spans still fit the file.
+        let pos = src.len() - src.trim_start_matches(BYTE_ORDER_MARK).len();
+        Self { src, pos }
     }
 
     /// Tokenizes the full source and returns a flat `Vec` of spanned tokens.
@@ -470,6 +483,20 @@ impl<'src> Lexer<'src> {
 
     fn peek(&self) -> Option<u8> {
         self.src.as_bytes().get(self.pos).copied()
+    }
+
+    /// Whether an exponent starts here: `e`/`E`, an optional sign, a digit.
+    fn exponent_follows(&self) -> bool {
+        let bytes = self.src.as_bytes();
+        let at = |i: usize| bytes.get(self.pos + i).copied();
+        if !matches!(at(0), Some(b'e' | b'E')) {
+            return false;
+        }
+        match at(1) {
+            Some(b'+' | b'-') => at(2).is_some_and(|b| b.is_ascii_digit()),
+            Some(b) => b.is_ascii_digit(),
+            None => false,
+        }
     }
 
     fn peek2(&self) -> Option<u8> {
@@ -728,6 +755,15 @@ impl<'src> Lexer<'src> {
             return Ok(self.lex_ident_or_keyword(start));
         }
 
+        // `#include <stdio.h>` from C.
+        if self.src[self.pos..].starts_with("#include") {
+            return Err(ParseError::rich(
+                "E0001",
+                crate::diagnostics::Diagnostic::error("IRIS brings in modules with `bring`, not `#include`")
+                    .with_primary_span(start, start + 8, None)
+                    .with_help("`bring std.math` brings a standard module, `bring \"shapes.iris\"` a file beside this one"),
+            ));
+        }
         // `# comment` from Python or shell: offer the IRIS comment.
         if ch == b'#' {
             return Err(ParseError::rich(
@@ -781,6 +817,7 @@ impl<'src> Lexer<'src> {
                             self.advance();
                             s.push('\\');
                         }
+                        Some(b'u') => s.push(self.unicode_escape(false)?),
                         other => {
                             return Err(ParseError::InvalidEscape {
                                 ch: other.map(|b| b as char),
@@ -859,6 +896,7 @@ impl<'src> Lexer<'src> {
                         self.advance();
                         0i64
                     }
+                    Some(b'u') => self.unicode_escape(true)? as i64,
                     other => {
                         return Err(ParseError::InvalidEscape {
                             ch: other.map(|b| b as char),
@@ -891,7 +929,11 @@ impl<'src> Lexer<'src> {
     }
 
     /// Lex an f-string literal `f"..."` — the `f` has already been consumed.
-    /// The raw content (including `{...}` markers) is stored verbatim.
+    /// The raw content (including `{...}` markers) is stored verbatim, its
+    /// escapes as written: the parser unescapes each part, and finds where an
+    /// interpolated expression sits in the file by its offset in the raw
+    /// text. Unescaped here, an expression's position could not be recovered,
+    /// and an error inside one pointed at line 1.
     fn lex_fstring(&mut self, start: u32) -> Result<Spanned<Token>, ParseError> {
         self.advance(); // consume opening `"`
         let mut raw = String::new();
@@ -905,25 +947,16 @@ impl<'src> Lexer<'src> {
                 Some(b'\\') => {
                     self.advance();
                     match self.peek() {
-                        Some(b'n') => {
-                            self.advance();
-                            raw.push('\n');
-                        }
-                        Some(b't') => {
-                            self.advance();
-                            raw.push('\t');
-                        }
-                        Some(b'r') => {
-                            self.advance();
-                            raw.push('\r');
-                        }
-                        Some(b'"') => {
-                            self.advance();
-                            raw.push('"');
-                        }
-                        Some(b'\\') => {
+                        Some(c @ (b'n' | b't' | b'r' | b'"' | b'\\')) => {
                             self.advance();
                             raw.push('\\');
+                            raw.push(c as char);
+                        }
+                        Some(b'u') => {
+                            let from = self.pos;
+                            self.unicode_escape(false)?;
+                            raw.push('\\');
+                            raw.push_str(&self.src[from..self.pos]);
                         }
                         other => {
                             return Err(ParseError::InvalidEscape {
@@ -945,6 +978,49 @@ impl<'src> Lexer<'src> {
             node: Token::FStringLit(raw),
             span: Span::new(start, self.pos as u32),
         })
+    }
+
+    /// Reads `u{e9}`, after the backslash: the character with that number.
+    /// `\u{0}` is one only on its own, since it ends a string in C.
+    fn unicode_escape(&mut self, zero: bool) -> Result<char, ParseError> {
+        let start = self.pos;
+        self.advance(); // consume 'u'
+        let digits = self.src[self.pos..]
+            .strip_prefix('{')
+            .and_then(|rest| rest.split_once('}'))
+            .map(|(digits, _)| digits)
+            .filter(|d| (1..=6).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_hexdigit()));
+        let ch = digits
+            .and_then(|d| u32::from_str_radix(d, 16).ok())
+            .and_then(char::from_u32)
+            .filter(|c| zero || *c != '\0');
+        if let (Some(digits), Some(ch)) = (digits, ch) {
+            for _ in 0..digits.len() + 2 {
+                self.advance();
+            }
+            return Ok(ch);
+        }
+        let end = start + 1 + digits.map_or(0, |d| d.len() + 2);
+        let (what, help) = match digits {
+            Some("0" | "00" | "000" | "0000" | "00000" | "000000") => (
+                "a string cannot hold the character 0",
+                "it ends a string in the C libraries that programs use",
+            ),
+            Some(_) => (
+                "this is not the number of a character",
+                "characters go from 0 to 10ffff, without d800 to dfff",
+            ),
+            None => (
+                "a `\\u` takes the number of a character in hexadecimal",
+                "write it in braces, 1 to 6 digits: `\\u{e9}` is `é`",
+            ),
+        };
+        Err(ParseError::rich(
+            "E0003",
+            crate::diagnostics::Diagnostic::error(what)
+                .with_primary_span(start as u32 - 1, end as u32, None)
+                .with_help(help),
+        ))
     }
 
     fn lex_number(&mut self, start: u32) -> Result<Spanned<Token>, ParseError> {
@@ -1015,12 +1091,18 @@ impl<'src> Lexer<'src> {
         while self.peek().is_some_and(|b| b.is_ascii_digit() || b == b'_') {
             self.advance();
         }
-        let is_float =
+        let has_fraction =
             self.peek() == Some(b'.') && self.peek2().is_some_and(|b| b.is_ascii_digit());
+        // `1e3` and `1e-12` are floats too, as in Rust and C. Before this an
+        // exponent was only read after a fraction, so `1e-12` lexed as `1`
+        // followed by the name `e`. A bare `e` with no digits is still a name.
+        let is_float = has_fraction || self.exponent_follows();
         if is_float {
-            self.advance(); // consume '.'
-            while self.peek().is_some_and(|b| b.is_ascii_digit() || b == b'_') {
-                self.advance();
+            if has_fraction {
+                self.advance(); // consume '.'
+                while self.peek().is_some_and(|b| b.is_ascii_digit() || b == b'_') {
+                    self.advance();
+                }
             }
             // Optional exponent: e/E followed by optional +/- and digits
             if self.peek().is_some_and(|b| b == b'e' || b == b'E') {
@@ -1046,13 +1128,20 @@ impl<'src> Lexer<'src> {
         } else {
             let text = &self.src[start as usize..self.pos];
             let clean_text: String = text.chars().filter(|c| *c != '_').collect();
-            let value: i64 = clean_text.parse().map_err(|_| ParseError::InvalidLiteral {
-                text: text.to_owned(),
-                span: Span::new(start, self.pos as u32),
-            })?;
+            let node = match clean_text.parse::<u64>() {
+                Ok(n) if n == 1 << 63 => Token::TwoTo63,
+                Ok(n) if n < 1 << 63 => Token::IntLit(n as i64),
+                Ok(n) => Token::BigInt(n),
+                _ => {
+                    return Err(ParseError::InvalidLiteral {
+                        text: text.to_owned(),
+                        span: Span::new(start, self.pos as u32),
+                    })
+                }
+            };
             Ok(Spanned {
                 newline_before: false,
-                node: Token::IntLit(value),
+                node,
                 span: Span::new(start, self.pos as u32),
             })
         }
@@ -1246,6 +1335,22 @@ mod tests {
         assert!(matches!(tokens[1], Token::FloatLit(v) if (v - 0.5).abs() < 1e-10));
         assert!(matches!(tokens[2], Token::FloatLit(v) if (v - 1.0e10).abs() < 1e5));
         assert!(matches!(tokens[3], Token::FloatLit(v) if (v - 2.5e3).abs() < 1e-10));
+    }
+
+    #[test]
+    fn lex_exponent_without_fraction() {
+        let tokens = toks("1e3 1e-12 4E+2 7_0e1");
+        assert_eq!(tokens[0], Token::FloatLit(1000.0));
+        assert_eq!(tokens[1], Token::FloatLit(1e-12));
+        assert_eq!(tokens[2], Token::FloatLit(400.0));
+        assert_eq!(tokens[3], Token::FloatLit(700.0));
+        // No digits after `e`: the integer stays an integer and `e` a name.
+        let tokens = toks("2 e 3e x1e2");
+        assert_eq!(tokens[0], Token::IntLit(2));
+        assert_eq!(tokens[1], Token::Ident("e".into()));
+        assert_eq!(tokens[2], Token::IntLit(3));
+        assert_eq!(tokens[3], Token::Ident("e".into()));
+        assert_eq!(tokens[4], Token::Ident("x1e2".into()));
     }
 
     #[test]

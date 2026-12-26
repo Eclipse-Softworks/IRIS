@@ -1,0 +1,59 @@
+// std.rl deep Q-learning on a corridor whose exact action values are known,
+// and the proportions of prioritized replay.
+bring std.rl
+
+def place(s: i64) -> list<f64> {
+    val out: list<f64> = list()
+    for i in 0..5 { list_push(out, if i == s { 1.0 } else { 0.0 }); }
+    out
+}
+
+def step_of(s: i64, action: i64, reward: f64, to: i64, done: bool) -> Experience {
+    Experience { state: place(s), action: action, reward: reward, next_state: place(to), done: done }
+}
+
+def main() -> i64 {
+    seed(5)
+    // Priorities 1, 2, 3 and 4 are drawn 10, 20, 30 and 40 times in a hundred.
+    var m = prioritized_new(4, 1.0)
+    for i in 0..4 { prioritized_push(&mut m, step_of(i, 0, 0.0, i, true)) }
+    prioritized_update(&mut m, list(0, 1, 2, 3), list(1.0, 2.0, 3.0, -4.0))
+    val seen = list(0, 0, 0, 0)
+    for _ in 0..2000 { for r in prioritized_draw(m, 2, 0.4).rows { list_set(seen, r, list_get(seen, r) + 1); } }
+    for i in 0..4 {
+        val share = to_f64(list_get(seen, i)) / 4000.0
+        assert(abs(share - to_f64(i + 1) / 10.0) < 0.03, "share " + to_str(share))
+    }
+    // A full memory gives the place of its oldest step to the next one.
+    prioritized_push(&mut m, step_of(4, 1, 7.0, 4, true))
+    assert(list_len(m.steps) == 4 && list_get(m.steps, 0).reward == 7.0)
+
+    // Only stepping off the right end pays, 1: from place s that is worth
+    // 0.9 ^ (3 - s).
+    var agent = dqn_new(list(5, 16, 2), 0.01, 0.9, 25)
+    var memory = prioritized_new(500, 0.6)
+    var steps = 0
+    for _ in 0..90 {
+        var s = 0
+        var done = false
+        var turns = 0
+        while !done && turns < 40 {
+            val a = dqn_act(agent, place(s), 0.5)
+            val to = if a == 1 { s + 1 } else { max(s - 1, 0) }
+            done = to == 4
+            prioritized_push(&mut memory, step_of(s, a, if done { 1.0 } else { 0.0 }, to, done))
+            s = to
+            turns = turns + 1
+            steps = steps + 1
+            if steps > 32 { dqn_learn(&mut agent, &mut memory, 8, min(1.0, 0.4 + to_f64(steps) / 1500.0)); }
+        }
+    }
+    for s in 0..4 {
+        val q = dqn_values(agent, place(s))
+        val truth = pow(0.9, to_f64(3 - s))
+        assert(abs(list_get(q, 1) - truth) < 0.05, "place " + to_str(s) + ": " + to_str(q))
+        assert(dqn_act(agent, place(s), 0.0) == 1)
+    }
+    println("deep Q-learning found the exact values")
+    0
+}

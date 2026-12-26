@@ -7,14 +7,14 @@ fn test_while_basic() {
     // Verify the while loop compiles and evaluates correctly.
     // LoopUnrollPass may unroll constant-bound loops (removing while_header/cmplt
     // from live IR), so we check semantics rather than IR structure names.
-    let src = "def count() -> i64 { val x = 0; while x < 5 { val x = x + 1 } x }";
+    let src = "def count() -> i64 { var x = 0; while x < 5 { x = x + 1 } x }";
     let result = compile(src, "test", EmitKind::Eval).expect("should eval");
     assert_eq!(result.trim(), "5", "counter should reach 5: {}", result);
 }
 
 #[test]
 fn test_while_zero_iterations() {
-    let src = "def zero() -> i64 { val x = 0; while false { val x = x + 1 } x }";
+    let src = "def zero() -> i64 { var x = 0; while false { x = x + 1 } x }";
     let result = compile(src, "test", EmitKind::Ir);
     assert!(result.is_ok(), "should compile: {:?}", result.err());
 }
@@ -32,7 +32,7 @@ fn test_loop_with_break() {
 
 #[test]
 fn test_while_ir_has_back_edge() {
-    let src = "def count() -> i64 { val x = 0; while x < 10 { val x = x + 1 } x }";
+    let src = "def count() -> i64 { var x = 0; while x < 10 { x = x + 1 } x }";
     let ir = compile(src, "test", EmitKind::Ir).expect("should compile");
     let br_count = ir.matches("br ").count();
     assert!(
@@ -79,13 +79,13 @@ fn test_continue_skips_body() {
 fn test_nested_while() {
     let src = r#"
         def nested() -> i64 {
-            val i = 0
+            var i = 0
             while i < 3 {
-                val j = 0
+                var j = 0
                 while j < 3 {
-                    val j = j + 1
+                    j = j + 1
                 }
-                val i = i + 1
+                i = i + 1
             }
             i
         }
@@ -98,9 +98,35 @@ fn test_nested_while() {
     );
 }
 
+/// `val x` in the body is a new variable, so the condition never changes.
+#[test]
+fn a_loop_that_only_redeclares_its_variable_is_refused() {
+    let code = |body: &str| {
+        let src = format!("def f() -> i64 {{ var x = 0; while x < 5 {{ {body} }} x }}");
+        iris::compile_to_module(&src, "test")
+            .err()
+            .map(|e| e.diagnostic_code().to_string())
+    };
+    for body in [
+        "val x = x + 1",
+        "println(x); var x = x + 1; println(x)",
+        "if x > 2 { val x = x + 1 }",
+    ] {
+        assert_eq!(code(body).as_deref(), Some("E0112"), "{body}");
+    }
+    for body in [
+        "val y = x + 1; x = y",
+        "val x = x + 1; break",
+        "if x > 2 { val x = x + 1; println(x) }; x += 1",
+        "val x = x + 1; if x > 3 { return x }",
+    ] {
+        assert_eq!(code(body), None, "{body}");
+    }
+}
+
 #[test]
 fn test_while_llvm() {
-    let src = "def count() -> i64 { val x = 0; while x < 5 { val x = x + 1 } x }";
+    let src = "def count() -> i64 { var x = 0; while x < 5 { x = x + 1 } x }";
     let llvm = compile(src, "test", EmitKind::Llvm).expect("should compile to LLVM");
     assert!(
         llvm.contains("br label"),

@@ -1,0 +1,18 @@
+// expect: ok
+choice Msg { Text(str), Count(i64), Empty }
+def text(m: &Msg) -> str {
+    when m {
+        Msg.Text(s) => s.clone(),
+        Msg.Count(n) => to_str(n),
+        Msg.Empty => "",
+    }
+}
+def size(m: &Msg) -> i64 {
+    when m {
+        Msg.Text(s) => len(s),
+        Msg.Count(n) => n,
+        Msg.Empty => 0,
+    }
+}
+
+def main() -> i64 { len(text(&Msg.Text("a"))) + size(&Msg.Count(2)) }

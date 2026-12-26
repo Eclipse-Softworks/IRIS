@@ -1,0 +1,301 @@
+// `drop` runs once for every value whose type implements `Drop`, wherever the
+// value is kept: in a list, map, field, option, tuple, variant, fixed array,
+// behind `dyn`, or in no name at all (known-issues #218). Before, only a value
+// bound to a name of its own was dropped.
+//
+// Each case writes down what happens and `expect` compares the whole order.
+trait Named {
+    def number(self: &Self) -> i64
+}
+
+record Guard { id: i64 }
+
+record Holder { guard: Guard, extra: i64 }
+
+record Outer { id: i64, inner: Guard }
+
+choice Slot { Full(Guard), Two(Guard, Guard), Empty }
+
+var trace: list<str> = list()
+
+def note(text: str) {
+    push(trace, text)
+}
+
+def expect(want: str) {
+    val got = join(trace, " ")
+    assert(got == want, f"expected `{want}`, got `{got}`")
+    trace = list()
+}
+
+impl Drop for Guard {
+    def drop(self: Guard) -> i64 {
+        note(f"-{self.id}")
+        0
+    }
+}
+
+impl Drop for Outer {
+    def drop(self: Outer) -> i64 {
+        note(f"-outer{self.id}")
+        0
+    }
+}
+
+impl Named for Guard {
+    def number(self: &Guard) -> i64 { self.id }
+}
+
+def make(id: i64) -> Guard { Guard { id: id } }
+
+def pair(id: i64) -> list<Guard> { list(make(id), make(id + 1)) }
+
+def maybe(id: i64) -> option<Guard> { if id > 0 { some(make(id)) } else { none() } }
+
+def attempt(id: i64) -> result<Guard, str> { if id > 0 { ok(make(id)) } else { err("no") } }
+
+def eat(guard: Guard) -> i64 { guard.id }
+
+def replace(guard: &mut Guard) { *guard = make(9) }
+
+def grow(guard: &mut Guard) { guard.id = guard.id + 100 }
+
+def containers() {
+    val xs = pair(1)
+    note(f"n{list_len(xs)}")
+}
+
+def in_map() {
+    val m: map<str, Guard> = map()
+    map_set(m, "a", make(1))
+    map_set(m, "a", make(2))
+    note("set")
+    map_remove(m, "a")
+    note("removed")
+}
+
+def in_field() {
+    val h = Holder { guard: make(1), extra: 2 }
+    note(f"e{h.extra}")
+}
+
+def in_option() {
+    var o = maybe(1)
+    o = none()
+    note("cleared")
+    val _kept = maybe(2)
+    note("end")
+}
+
+def in_result() {
+    val r = attempt(3)
+    when r {
+        ok(g) => note(f"ok{g.id}"),
+        err(e) => note(e),
+    }
+}
+
+def in_tuple() {
+    var t = (make(1), 5)
+    t.0 = make(2)
+    note(f"t{t.0.id}{t.1}")
+}
+
+def in_variant() {
+    val a = Slot.Two(make(1), make(2))
+    val b = Slot.Full(make(3))
+    val _c = Slot.Empty
+    when a {
+        Slot.Two(x, y) => note(f"two{x.id}{y.id}"),
+        Slot.Full(_) => note("full"),
+        Slot.Empty => note("empty"),
+    }
+    if let Slot.Full(g) = b { note(f"full{g.id}") }
+}
+
+def in_array() {
+    var a = [make(1), make(2)]
+    a[0] = make(3)
+    note("stored")
+}
+
+def behind_dyn() {
+    val d: dyn Named = make(4)
+    note(f"d{d.number()}")
+    val xs: list<dyn Named> = list(make(5), make(6))
+    var sum = 0
+    for x in xs { sum = sum + x.number() }
+    note(f"s{sum}")
+}
+
+def temporaries() {
+    note(f"t{make(1).id}")
+    note(f"n{make(2).number()}")
+    note(f"e{eat(make(3))}")
+    make(4)
+    note("end")
+}
+
+def short_circuit() {
+    val yes = list_len(pair(1)) == 2 && make(3).id == 3
+    note(f"{yes}")
+}
+
+def writes() {
+    var g = make(1)
+    g.id = 7
+    note("changed")
+    replace(&mut g)
+    note(f"r{g.id}")
+    grow(&mut g)
+    note(f"g{g.id}")
+    var h = Holder { guard: make(2), extra: 0 }
+    h.guard = make(3)
+    h.extra += 5
+    note(f"h{h.extra}")
+    val xs = pair(4)
+    xs[0].id = 50
+    xs[1] = make(6)
+    note("list")
+}
+
+def moves(first: bool) {
+    val a = make(1)
+    val b = make(2)
+    val kept = if first { a } else { b }
+    note(f"k{kept.id}")
+}
+
+def part_moves() {
+    val h = Holder { guard: make(1), extra: 0 }
+    val n = eat(h.guard)
+    note(f"p{n}")
+}
+
+def leaves(early: bool) -> i64 {
+    val _a = make(1)
+    if early { return 1 }
+    val _b = make(2)
+    2
+}
+
+def loops() {
+    var g = make(1)
+    for i in 2..5 {
+        if i == 3 { continue }
+        g = make(i)
+        if i == 4 { break }
+    }
+    note(f"l{g.id}")
+    val xs = pair(6)
+    while let some(top) = if list_len(xs) > 0 { some(list_pop(xs)) } else { none() } {
+        note(f"p{top.id}")
+    }
+}
+
+def guard_in_a_branch(on: bool) {
+    if on {
+        val g = make(1)
+        note(f"b{g.id}")
+    }
+    note("after")
+}
+
+def nested_types() {
+    val o = Outer { id: 1, inner: make(2) }
+    note(f"o{o.id}{o.inner.id}")
+}
+
+def question(id: i64) -> result<i64, str> {
+    val _first = make(8)
+    val g = attempt(id)?
+    ok(g.id)
+}
+
+def closures() {
+    val g = make(1)
+    val add = |x: i64| x + g.id
+    note(f"c{add(1)}")
+    note(f"c{add(2)}")
+}
+
+/// The closure leaves the block that `g` was made in, so `g` stays as long as
+/// the closure can be called.
+def closure_leaves_a_block() {
+    val add = {
+        val g = make(5)
+        |x: i64| x + g.id
+    }
+    note("out")
+    note(f"c{add(1)}")
+    note(f"c{add(2)}")
+}
+
+/// The same through a list, and through a function that puts it there.
+def keep(fs: &mut list<|i64| -> i64>, g: &Guard) {
+    push(fs, |x: i64| x * g.id)
+}
+
+def closure_in_a_list() {
+    val fs: list<|i64| -> i64> = list()
+    {
+        val g = make(3)
+        keep(&mut fs, &g)
+    }
+    note("out")
+    note(f"c{fs[0](4)}")
+}
+
+def main() -> i64 {
+    containers()
+    expect("n2 -1 -2")
+    in_map()
+    expect("-1 set -2 removed")
+    in_field()
+    expect("e2 -1")
+    in_option()
+    expect("-1 cleared end -2")
+    in_result()
+    expect("ok3 -3")
+    in_tuple()
+    expect("-1 t25 -2")
+    in_variant()
+    expect("two12 full3 -3 -1 -2")
+    in_array()
+    expect("-1 stored -3 -2")
+    behind_dyn()
+    expect("d4 s11 -5 -6 -4")
+    temporaries()
+    expect("-1 t1 -2 n2 -3 e3 -4 end")
+    short_circuit()
+    expect("-1 -2 -3 true")
+    writes()
+    expect("changed -7 r9 g109 -2 h5 -5 list -50 -6 -3 -109")
+    moves(true)
+    expect("k1 -1 -2")
+    moves(false)
+    expect("k2 -2 -1")
+    part_moves()
+    expect("-1 p1")
+    note(f"r{leaves(true)}")
+    note(f"r{leaves(false)}")
+    expect("-1 r1 -2 -1 r2")
+    loops()
+    expect("-1 -2 l4 p7 -7 p6 -6 -4")
+    guard_in_a_branch(true)
+    guard_in_a_branch(false)
+    expect("b1 -1 after after")
+    nested_types()
+    expect("o12 -outer1 -2")
+    assert(question(4) == ok(4))
+    assert(question(0) == err("no"))
+    expect("-4 -8 -8")
+    closures()
+    expect("c2 c3 -1")
+    closure_leaves_a_block()
+    expect("out c6 -5 c7")
+    closure_in_a_list()
+    expect("out -3 c12")
+    println("drop of owned values ok")
+    0
+}

@@ -3,7 +3,8 @@ use iris::codegen::llvm_orc::is_orc_jit_available;
 use iris::compile_to_module;
 use iris::evolution::artifact::ArtifactStore;
 use iris::evolution::manifest::{
-    HostAbi, ProgramEntrypoint, ProgramManifest, StateContract, PROGRAM_MANIFEST_SCHEMA,
+    GatewayConcurrency, HostAbi, ProgramEntrypoint, ProgramManifest, StateContract,
+    PROGRAM_MANIFEST_SCHEMA,
 };
 use std::sync::Mutex;
 
@@ -18,16 +19,19 @@ fn manifest() -> ProgramManifest {
                 gateway: "predict".to_owned(),
                 symbol: "predict".to_owned(),
                 abi: HostAbi::ScalarI64V1,
+                concurrency: GatewayConcurrency::Exclusive,
             },
             ProgramEntrypoint {
                 gateway: "health".to_owned(),
                 symbol: "health".to_owned(),
                 abi: HostAbi::CommandV1,
+                concurrency: GatewayConcurrency::Exclusive,
             },
             ProgramEntrypoint {
                 gateway: "json".to_owned(),
                 symbol: "json_gateway".to_owned(),
                 abi: HostAbi::JsonV1,
+                concurrency: GatewayConcurrency::Exclusive,
             },
         ],
         state: Some(StateContract {

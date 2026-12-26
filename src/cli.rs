@@ -6,8 +6,9 @@
 
 use std::path::PathBuf;
 
-use clap::CommandFactory;
+use clap::parser::ValueSource;
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches};
 
 use crate::EmitKind;
 
@@ -88,7 +89,7 @@ pub struct Cli {
     #[arg(long, value_enum, default_value_t = EmitKindCli::Ir)]
     pub emit: EmitKindCli,
 
-    /// Write output to <file> instead of stdout
+    /// Write output to a file instead of stdout
     #[arg(short = 'o', long = "output")]
     pub output: Option<PathBuf>,
 
@@ -104,8 +105,8 @@ pub struct Cli {
     #[arg(long = "dump-ir-after")]
     pub dump_ir_after: Option<String>,
 
-    /// Legacy interpreter guardrail (max steps, default: 1 000 000)
-    #[arg(long = "max-steps", default_value_t = 1_000_000)]
+    /// Legacy interpreter guardrail (max steps, default: 1 000 000; none for `iris profile`)
+    #[arg(long = "max-steps", default_value_t = DEFAULT_MAX_STEPS)]
     pub max_steps: usize,
 
     /// Interpreter call-depth guard.
@@ -130,7 +131,7 @@ pub struct Cli {
     #[arg(long = "strict-effects", global = true)]
     pub strict_effects: bool,
 
-    /// Enforce Rust-like affine move semantics for all non-Copy values
+    /// Require affine moves for non-Copy values (the default)
     #[arg(long = "strict-ownership", global = true)]
     pub strict_ownership: bool,
 
@@ -197,8 +198,11 @@ pub enum Command {
         #[arg(long)]
         target: Option<String>,
         /// Build as a standalone Windows GUI executable (hides console window)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "shared")]
         gui: bool,
+        /// Build as a C-ABI native shared library (.dll / .so / .dylib) for ctypes/FFI callers
+        #[arg(long, conflicts_with = "gui")]
+        shared: bool,
     },
     /// Compile, bundle icons/native UI runtime, package, or install a standalone application
     Bundle(BundleArgs),
@@ -431,6 +435,21 @@ pub enum Command {
         /// The dashboard and metrics port
         #[arg(long, default_value_t = 9090)]
         port: u16,
+        /// PEM certificate chain for TLS termination
+        #[arg(long = "tls-cert")]
+        tls_cert: Option<PathBuf>,
+        /// PEM private key for TLS termination
+        #[arg(long = "tls-key")]
+        tls_key: Option<PathBuf>,
+        /// PEM client CA bundle to require mutual TLS (mTLS) on inbound connections
+        #[arg(long = "tls-client-ca")]
+        tls_client_ca: Option<PathBuf>,
+        /// PEM CA bundle to verify https:// upstream certificates
+        #[arg(long = "upstream-ca")]
+        upstream_ca: Option<PathBuf>,
+        /// Cached GET response TTL in milliseconds during degraded fallback (0 disables)
+        #[arg(long = "cache-ttl-ms", default_value_t = 30000)]
+        cache_ttl_ms: u64,
     },
     /// Inspect source through the compiler-hosted typed metaprogramming API
     Meta {
@@ -460,7 +479,7 @@ pub enum Command {
         stdio: bool,
     },
     /// Package manager commands (all remaining args passthrough)
-    #[command(trailing_var_arg = true)]
+    #[command(trailing_var_arg = true, override_help = crate::pkg::pkg_help_text())]
     Pkg {
         /// Subcommand and arguments for the package manager
         args: Vec<String>,
@@ -503,10 +522,16 @@ pub enum Command {
         )]
         iterations: usize,
     },
-    /// Run the profiler
+    /// Run a program in the interpreter and show the time, calls and instructions of each function
     Profile {
         /// Input file
-        file: Option<PathBuf>,
+        file: PathBuf,
+        /// Write a flame graph (SVG) to this file
+        #[arg(short = 's', long, value_name = "FILE")]
+        svg: Option<PathBuf>,
+        /// Write folded stacks to this file, for flamegraph.pl or speedscope
+        #[arg(short = 'f', long, value_name = "FILE")]
+        folded: Option<PathBuf>,
     },
     /// Discover and run test_ functions
     Test {
@@ -515,6 +540,9 @@ pub enum Command {
         /// Filter tests by substring
         #[arg(long = "filter")]
         filter: Option<String>,
+        /// Run only the test with this exact function name
+        #[arg(long, conflicts_with = "filter")]
+        exact: Option<String>,
         /// Disable colored output
         #[arg(long = "no-color")]
         no_color: bool,
@@ -541,12 +569,13 @@ pub enum Command {
     },
     /// Install a package or all dependencies from iris.toml
     Install {
-        /// Git URL of the package to install (omit to install all from iris.toml)
+        /// Git URL of a package to put in `iris_packages/`. Without it, this is `iris pkg install`
         url: Option<String>,
     },
     /// Download and configure toolchain dependencies (base, toolchain, ui, vscode, wasm, ml, all, list)
     Setup {
-        /// Components to install: base (default), toolchain, ui, vscode, wasm, ml, all, list
+        /// Components to install: base (default), toolchain, ui (also the TLS and std.evolve
+        /// libraries), vscode, wasm, ml, all, list
         components: Vec<String>,
         /// Target IRIS install root (defaults to ~/.iris or IRIS_HOME)
         #[arg(long = "dir")]
@@ -562,7 +591,7 @@ pub enum Command {
     Docs {
         /// Input file
         file: Option<PathBuf>,
-        /// Write output to <file> instead of stdout
+        /// Write output to a file instead of stdout
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
     },
@@ -602,7 +631,7 @@ pub enum Command {
     BugReport {
         /// The program that shows the bug
         file: PathBuf,
-        /// Where to write the report (default: iris-bug-report-<time>)
+        /// Where to write the report (defaults to iris-bug-report- followed by the timestamp)
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
         /// Also run the program, natively and in the interpreter
@@ -678,6 +707,7 @@ pub struct CliArgs {
     pub error_format: ErrorFormatCli,
     pub debug: bool,
     pub gui_subsystem: bool,
+    pub shared_lib: bool,
     /// Arguments passed to the program itself (after `--`).
     pub program_args: Vec<String>,
 }
@@ -801,6 +831,10 @@ pub struct EvolveLiveArgs {
     /// Also run the float search beside the loop and offer its winner
     #[arg(long)]
     pub search: bool,
+    /// Fit on this disjoint data set and offer raw and bounded policies.
+    /// Reserve --cases for the promotion gates only.
+    #[arg(long, requires = "search")]
+    pub training_cases: Option<PathBuf>,
     /// Search generations
     #[arg(long, default_value_t = 20)]
     pub generations: usize,
@@ -826,6 +860,63 @@ pub struct EvolveLiveArgs {
     pub generation_archive: Option<PathBuf>,
     #[command(flatten)]
     pub audit_trust: AuditTrustArgs,
+    /// Bind address for the data-plane HTTP/TLS listener
+    #[arg(long, default_value = "127.0.0.1")]
+    pub bind: String,
+    /// Bind address for an isolated admin listener (requires --admin-port)
+    #[arg(long = "admin-bind")]
+    pub admin_bind: Option<String>,
+    /// Dedicated port for control-plane endpoints (/upgrade, /rollback, /shutdown, /status)
+    #[arg(long = "admin-port")]
+    pub admin_port: Option<u16>,
+    /// Write the bound admin port here once listening
+    #[arg(long = "admin-port-file")]
+    pub admin_port_file: Option<PathBuf>,
+    /// Allow non-loopback binds without TLS and control-plane authentication
+    #[arg(long = "allow-insecure-bind")]
+    pub allow_insecure_bind: bool,
+    /// PEM certificate chain for TLS/mTLS termination
+    #[arg(long = "tls-cert")]
+    pub tls_cert: Option<PathBuf>,
+    /// PEM private key for TLS/mTLS termination
+    #[arg(long = "tls-key")]
+    pub tls_key: Option<PathBuf>,
+    /// PEM CA bundle for mTLS client certificate verification
+    #[arg(long = "tls-client-ca")]
+    pub tls_client_ca: Option<PathBuf>,
+    /// Require a valid client certificate on TLS connections
+    #[arg(long = "require-client-cert")]
+    pub require_client_cert: bool,
+    /// Trusted Ed25519 control-plane verifying key (`key_id=hex` or `key_id=@path`)
+    #[arg(long = "auth-ed25519-key")]
+    pub auth_ed25519_keys: Vec<String>,
+    /// Shared HMAC-SHA256 key file for control-plane signatures (`path` or `key_id=path`)
+    #[arg(long = "auth-hmac-key-file")]
+    pub auth_hmac_key_file: Option<String>,
+    /// Allowed mTLS leaf certificate lowercase SHA-256 fingerprint (repeatable)
+    #[arg(long = "auth-mtls-pin")]
+    pub auth_mtls_pins: Vec<String>,
+    /// Executable pure IRIS constitution file (`def check(gateway, input, output) -> bool`)
+    #[arg(long = "constitution-iris")]
+    pub constitution_iris: Option<PathBuf>,
+    /// Idle keep-alive timeout in milliseconds
+    #[arg(long = "keep-alive-timeout-ms", default_value_t = 30_000)]
+    pub keep_alive_timeout_ms: u64,
+    /// Disable the live post-activation watchdog auto-rollback
+    #[arg(long = "no-watchdog")]
+    pub no_watchdog: bool,
+    /// Maximum rolling error rate before watchdog auto-rollback (`1.0` disables)
+    #[arg(long = "watchdog-max-error-rate", default_value_t = 1.0)]
+    pub watchdog_max_error_rate: f64,
+    /// Maximum rolling p99 latency (ms) before watchdog auto-rollback (`0.0` disables)
+    #[arg(long = "watchdog-max-p99-ms", default_value_t = 0.0)]
+    pub watchdog_max_p99_ms: f64,
+    /// Consecutive live traps/violations before watchdog auto-rollback
+    #[arg(long = "watchdog-max-traps", default_value_t = 1)]
+    pub watchdog_max_traps: u32,
+    /// Execute promoted generations inside out-of-process OS sandbox workers
+    #[arg(long = "live-sandbox")]
+    pub live_sandbox: bool,
 }
 
 /// `iris evolve-serve`: a program's gateways over HTTP, upgradable in place.
@@ -880,7 +971,66 @@ pub struct EvolveServeArgs {
     pub generation_archive: Option<PathBuf>,
     #[command(flatten)]
     pub audit_trust: AuditTrustArgs,
+    /// Bind address for the data-plane HTTP/TLS listener
+    #[arg(long, default_value = "127.0.0.1")]
+    pub bind: String,
+    /// Bind address for an isolated admin listener (requires --admin-port)
+    #[arg(long = "admin-bind")]
+    pub admin_bind: Option<String>,
+    /// Dedicated port for control-plane endpoints (/upgrade, /rollback, /shutdown, /status)
+    #[arg(long = "admin-port")]
+    pub admin_port: Option<u16>,
+    /// Write the bound admin port here once listening
+    #[arg(long = "admin-port-file")]
+    pub admin_port_file: Option<PathBuf>,
+    /// Allow non-loopback binds without TLS and control-plane authentication
+    #[arg(long = "allow-insecure-bind")]
+    pub allow_insecure_bind: bool,
+    /// PEM certificate chain for TLS/mTLS termination
+    #[arg(long = "tls-cert")]
+    pub tls_cert: Option<PathBuf>,
+    /// PEM private key for TLS/mTLS termination
+    #[arg(long = "tls-key")]
+    pub tls_key: Option<PathBuf>,
+    /// PEM CA bundle for mTLS client certificate verification
+    #[arg(long = "tls-client-ca")]
+    pub tls_client_ca: Option<PathBuf>,
+    /// Require a valid client certificate on TLS connections
+    #[arg(long = "require-client-cert")]
+    pub require_client_cert: bool,
+    /// Trusted Ed25519 control-plane verifying key (`key_id=hex` or `key_id=@path`)
+    #[arg(long = "auth-ed25519-key")]
+    pub auth_ed25519_keys: Vec<String>,
+    /// Shared HMAC-SHA256 key file for control-plane signatures (`path` or `key_id=path`)
+    #[arg(long = "auth-hmac-key-file")]
+    pub auth_hmac_key_file: Option<String>,
+    /// Allowed mTLS leaf certificate lowercase SHA-256 fingerprint (repeatable)
+    #[arg(long = "auth-mtls-pin")]
+    pub auth_mtls_pins: Vec<String>,
+    /// Executable pure IRIS constitution file (`def check(gateway, input, output) -> bool`)
+    #[arg(long = "constitution-iris")]
+    pub constitution_iris: Option<PathBuf>,
+    /// Idle keep-alive timeout in milliseconds
+    #[arg(long = "keep-alive-timeout-ms", default_value_t = 30_000)]
+    pub keep_alive_timeout_ms: u64,
+    /// Disable the live post-activation watchdog auto-rollback
+    #[arg(long = "no-watchdog")]
+    pub no_watchdog: bool,
+    /// Maximum rolling error rate before watchdog auto-rollback (`1.0` disables)
+    #[arg(long = "watchdog-max-error-rate", default_value_t = 1.0)]
+    pub watchdog_max_error_rate: f64,
+    /// Maximum rolling p99 latency (ms) before watchdog auto-rollback (`0.0` disables)
+    #[arg(long = "watchdog-max-p99-ms", default_value_t = 0.0)]
+    pub watchdog_max_p99_ms: f64,
+    /// Consecutive live traps/violations before watchdog auto-rollback
+    #[arg(long = "watchdog-max-traps", default_value_t = 1)]
+    pub watchdog_max_traps: u32,
+    /// Execute promoted generations inside out-of-process OS sandbox workers
+    #[arg(long = "live-sandbox")]
+    pub live_sandbox: bool,
 }
+
+const DEFAULT_MAX_STEPS: usize = 1_000_000;
 
 #[derive(Debug)]
 pub enum ParseArgsResult {
@@ -912,7 +1062,10 @@ pub enum ParseArgsResult {
     },
     Repl,
     Lsp,
-    Dap,
+    Dap {
+        sandbox: bool,
+        strict_effects: bool,
+    },
     Embedded {
         file: PathBuf,
         target: String,
@@ -992,12 +1145,18 @@ pub enum ParseArgsResult {
         file: PathBuf,
         iterations: usize,
     },
-    Profile,
+    Profile {
+        options: crate::profiler::ProfileOptions,
+        program_args: Vec<String>,
+        error_format: ErrorFormatCli,
+    },
     Test {
         /// Input file (optional — scans current directory)
         file: Option<PathBuf>,
         /// Filter tests by substring
         filter: Option<String>,
+        /// Run only the test with this exact function name
+        exact: Option<String>,
         /// Disable colored output
         no_color: bool,
     },
@@ -1038,6 +1197,11 @@ pub enum ParseArgsResult {
         audit: Option<PathBuf>,
         serve: bool,
         port: u16,
+        tls_cert: Option<PathBuf>,
+        tls_key: Option<PathBuf>,
+        tls_client_ca: Option<PathBuf>,
+        upstream_ca: Option<PathBuf>,
+        cache_ttl_ms: u64,
     },
 }
 
@@ -1045,9 +1209,89 @@ pub enum ParseArgsResult {
 ///
 /// Uses `clap` internally, but returns the same `ParseArgsResult` enum
 /// that `main.rs` already matches on.
+/// The options every command accepts that change how programs are compiled
+/// and run. The command line applies them before it starts any command: a
+/// command that ignored one would, for example, run tests outside the sandbox
+/// that `--sandbox` asked for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunSettings {
+    pub sandbox: bool,
+    pub strict_effects: bool,
+    pub simd: bool,
+    pub pgo_generate: bool,
+    pub pgo_use: Option<PathBuf>,
+    pub weights: Option<PathBuf>,
+    pub gpu: Option<String>,
+    pub no_cache: bool,
+    pub debug: bool,
+    pub json_errors: bool,
+    pub defines: Vec<String>,
+}
+
+impl RunSettings {
+    /// The settings in `args`; the defaults when `args` is not a valid
+    /// command line, which [`parse_args`] reports.
+    pub fn from_args(args: &[String]) -> Self {
+        let Ok(cli) = Cli::try_parse_from(args) else {
+            return Self::default();
+        };
+        RunSettings {
+            sandbox: cli.sandbox,
+            strict_effects: cli.strict_effects,
+            simd: cli.simd,
+            pgo_generate: cli.pgo_generate,
+            pgo_use: cli.pgo_use,
+            weights: cli.weights,
+            gpu: cli.gpu,
+            no_cache: cli.no_cache,
+            debug: cli.debug,
+            json_errors: matches!(cli.error_format, ErrorFormatCli::Json),
+            defines: cli.defines,
+        }
+    }
+
+    /// The same settings as arguments, for a command that starts another
+    /// `iris` (`iris watch`, `iris bug-report`).
+    pub fn to_args(&self) -> Vec<std::ffi::OsString> {
+        let mut out: Vec<std::ffi::OsString> = Vec::new();
+        for (on, flag) in [
+            (self.sandbox, "--sandbox"),
+            (self.strict_effects, "--strict-effects"),
+            (self.simd, "--simd"),
+            (self.pgo_generate, "--pgo-generate"),
+            (self.no_cache, "--no-cache"),
+            (self.debug, "--debug"),
+            (self.json_errors, "--error-format=json"),
+        ] {
+            if on {
+                out.push(flag.into());
+            }
+        }
+        for (path, flag) in [(&self.pgo_use, "--pgo-use"), (&self.weights, "--weights")] {
+            if let Some(path) = path {
+                out.push(flag.into());
+                out.push(path.into());
+            }
+        }
+        if let Some(gpu) = &self.gpu {
+            out.push("--gpu".into());
+            out.push(gpu.into());
+        }
+        for define in &self.defines {
+            out.push(format!("--define={define}").into());
+        }
+        out
+    }
+}
+
 pub fn parse_args(args: &[String]) -> Result<ParseArgsResult, String> {
-    let cli = match Cli::try_parse_from(args) {
-        Ok(c) => c,
+    let parsed = Cli::command().try_get_matches_from(args).and_then(|found| {
+        let steps = found.value_source("max_steps");
+        let cli = Cli::from_arg_matches(&found).map_err(|e| e.format(&mut Cli::command()))?;
+        Ok((cli, steps == Some(ValueSource::CommandLine)))
+    });
+    let (cli, steps_given) = match parsed {
+        Ok(parsed) => parsed,
         Err(e) => {
             if e.kind() == clap::error::ErrorKind::DisplayHelp {
                 // `iris <command> --help` (or `iris help <command>`) shows that
@@ -1077,6 +1321,7 @@ pub fn parse_args(args: &[String]) -> Result<ParseArgsResult, String> {
             output,
             target,
             gui,
+            shared,
         }) => {
             let path = file
                 .or(cli.file)
@@ -1102,6 +1347,7 @@ pub fn parse_args(args: &[String]) -> Result<ParseArgsResult, String> {
                 error_format: cli.error_format,
                 debug: cli.debug,
                 gui_subsystem: gui,
+                shared_lib: shared,
                 program_args: cli.program_args.clone(),
             }))
         }
@@ -1141,6 +1387,7 @@ pub fn parse_args(args: &[String]) -> Result<ParseArgsResult, String> {
                 error_format: cli.error_format,
                 debug: cli.debug,
                 gui_subsystem: false,
+                shared_lib: false,
                 program_args,
             }))
         }
@@ -1253,7 +1500,10 @@ pub fn parse_args(args: &[String]) -> Result<ParseArgsResult, String> {
         Some(Command::Meta { file, emit_ir }) => Ok(ParseArgsResult::Meta { file, emit_ir }),
         Some(Command::Repl) => Ok(ParseArgsResult::Repl),
         Some(Command::Lsp { .. }) => Ok(ParseArgsResult::Lsp),
-        Some(Command::Dap { .. }) => Ok(ParseArgsResult::Dap),
+        Some(Command::Dap { .. }) => Ok(ParseArgsResult::Dap {
+            sandbox: cli.sandbox,
+            strict_effects: cli.strict_effects,
+        }),
         Some(Command::Pkg { args }) => Ok(ParseArgsResult::Pkg { args }),
         Some(Command::Bindgen {
             header,
@@ -1277,42 +1527,26 @@ pub fn parse_args(args: &[String]) -> Result<ParseArgsResult, String> {
         Some(Command::Bench { file, iterations }) => {
             Ok(ParseArgsResult::Bench { file, iterations })
         }
-        Some(Command::Profile { file }) => {
-            if let Some(path) = file {
-                Ok(ParseArgsResult::Args(CliArgs {
-                    emit: EmitKind::Eval,
-                    path,
-                    output: cli.output,
-                    run_after_build: false,
-                    target: cli.target,
-                    dump_ir_after: cli.dump_ir_after,
-                    max_steps: cli.max_steps,
-                    max_depth: cli.max_depth,
-                    no_cache: cli.no_cache,
-                    sandbox: cli.sandbox,
-                    strict_effects: cli.strict_effects,
-                    strict_ownership: cli.strict_ownership,
-                    simd: cli.simd,
-                    pgo_generate: cli.pgo_generate,
-                    pgo_use: cli.pgo_use.clone(),
-                    weights: cli.weights.clone(),
-                    gpu: cli.gpu.clone(),
-                    error_format: cli.error_format,
-                    debug: cli.debug,
-                    gui_subsystem: false,
-                    program_args: cli.program_args.clone(),
-                }))
-            } else {
-                Ok(ParseArgsResult::Profile)
-            }
-        }
+        Some(Command::Profile { file, svg, folded }) => Ok(ParseArgsResult::Profile {
+            options: crate::profiler::ProfileOptions {
+                file,
+                svg,
+                folded,
+                max_steps: if steps_given { cli.max_steps } else { 0 },
+                max_depth: cli.max_depth,
+            },
+            program_args: cli.program_args,
+            error_format: cli.error_format,
+        }),
         Some(Command::Test {
             file,
             filter,
+            exact,
             no_color,
         }) => Ok(ParseArgsResult::Test {
             file,
             filter,
+            exact,
             no_color,
         }),
         Some(Command::Explain { code }) => Ok(ParseArgsResult::Explain(code)),
@@ -1370,6 +1604,11 @@ pub fn parse_args(args: &[String]) -> Result<ParseArgsResult, String> {
             audit,
             serve,
             port,
+            tls_cert,
+            tls_key,
+            tls_client_ca,
+            upstream_ca,
+            cache_ttl_ms,
         }) => Ok(ParseArgsResult::ServiceDaemon {
             upstream,
             listen,
@@ -1382,6 +1621,11 @@ pub fn parse_args(args: &[String]) -> Result<ParseArgsResult, String> {
             audit,
             serve,
             port,
+            tls_cert,
+            tls_key,
+            tls_client_ca,
+            upstream_ca,
+            cache_ttl_ms,
         }),
         None => {
             // No subcommand — treat as direct compilation request
@@ -1409,6 +1653,7 @@ pub fn parse_args(args: &[String]) -> Result<ParseArgsResult, String> {
                 error_format: cli.error_format,
                 debug: cli.debug,
                 gui_subsystem: false,
+                shared_lib: false,
                 program_args: cli.program_args.clone(),
             }))
         }

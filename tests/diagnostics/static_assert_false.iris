@@ -1,0 +1,9 @@
+// expect: E0130 at 7:19
+// message: static assertion failed: SLOTS must be a multiple of 4
+
+const SLOTS: i64 = 6
+
+def main() -> i64 {
+    static_assert(SLOTS % 4 == 0, "SLOTS must be a multiple of 4")
+    return 0
+}

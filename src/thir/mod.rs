@@ -17,8 +17,8 @@
 //! tuple destructuring is rewritten into a temporary plus element accesses.
 //!
 //! THIR is built from the HIR after the source checker has run. Its type slots
-//! are [`ThirType`]: `Known` is a solved [`IrType`], `Partial` keeps the
-//! checker's structured [`Hint`] for a generic or partly-open type, and `Open`
+//! are `ThirType`: `Known` is a solved [`IrType`], `Partial` keeps the
+//! checker's structured `Hint` for a generic or partly-open type, and `Open`
 //! is an expression the checker does not model. That is the same honest split
 //! HIR reports, not a claim that every expression is fully typed.
 //!
@@ -143,6 +143,8 @@ pub(crate) struct ThirArm {
     pub guard: Option<ThirExpr>,
     pub body: ThirExpr,
     pub span: Span,
+    /// Where the pattern is written.
+    pub pattern_span: Span,
 }
 
 /// A handler arm. Effect names are resolved by the HIR's `Resolution::Effect`
@@ -204,6 +206,8 @@ pub(crate) enum ThirExprKind {
         method: String,
         target: Resolution,
         args: Vec<ThirExpr>,
+        /// The names the last arguments were given by.
+        names: Vec<String>,
     },
     /// `base.field`. `index` is the field's position when `base`'s type is a
     /// known record.
@@ -219,10 +223,12 @@ pub(crate) enum ThirExprKind {
     },
     /// The index-th component of a tuple **or** record, used when the base's
     /// type is open. This is the desugared form of `LetTuple` for an unknown
-    /// type: one node covers both shapes until the type is known.
+    /// type: one node covers both shapes until the type is known. `count` is
+    /// how many names the parts are given.
     Destructure {
         base: Box<ThirExpr>,
         index: usize,
+        count: usize,
     },
     BinOp {
         op: AstBinOp,

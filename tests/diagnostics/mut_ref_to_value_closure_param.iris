@@ -1,0 +1,9 @@
+// expect: E0101 at 7:7
+// message: `f` changes `x`, but takes it by value: the change is lost
+record Counter { n: i64 }
+def main() -> i64 {
+    var c = Counter { n: 1 }
+    val f = |x: Counter| { x.n = 11 }
+    f(&mut c)
+    c.n
+}

@@ -28,10 +28,7 @@ fn both_stderr(path: &PathBuf) -> (String, String) {
         String::from_utf8_lossy(&build.stderr)
     );
     let native = Command::new(&exe).output().unwrap();
-    assert!(
-        !native.status.success(),
-        "the native program should fail its assert"
-    );
+    assert!(!native.status.success(), "the native program should panic");
     let interp = Command::new(env!("CARGO_BIN_EXE_iris"))
         .args(["--emit", "eval"])
         .arg(path)
@@ -40,7 +37,7 @@ fn both_stderr(path: &PathBuf) -> (String, String) {
         .unwrap();
     assert!(
         !interp.status.success(),
-        "the interpreted program should fail its assert"
+        "the interpreted program should panic"
     );
     (
         String::from_utf8_lossy(&native.stderr).into_owned(),
@@ -59,6 +56,21 @@ fn a_failing_assert_names_its_condition_and_line() {
         assert!(
             text.contains("assertion failed: a == 2 at ") && text.contains("check.iris:4:5"),
             "{backend} stderr does not name the assert:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn a_call_that_always_panics_keeps_its_terminator() {
+    let path = program(
+        "stop.iris",
+        "def stop_now() -> unit {\n    panic(\"stop from callee\")\n}\ndef main() -> i64 {\n    stop_now()\n    return 0\n}\n",
+    );
+    let (native, interp) = both_stderr(&path);
+    for (backend, text) in [("native", &native), ("interpreted", &interp)] {
+        assert!(
+            text.contains("stop from callee") && text.contains("stop.iris:2:5"),
+            "{backend} lost the panic or its location:\n{text}"
         );
     }
 }

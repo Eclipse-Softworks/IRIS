@@ -1,0 +1,7 @@
+// expect: E0005 at 5:15
+
+def main() -> i64 {
+    val a = 6
+    val b = a println("both ran")
+    return b
+}

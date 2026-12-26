@@ -13,13 +13,16 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
 
 /// The regime the service is measured to be in.
@@ -312,7 +315,14 @@ pub fn render_dashboard_html(state: &DaemonState) -> String {
 }
 
 /// Handle a single incoming HTTP request on the embedded server.
-pub fn handle_http_connection(mut stream: TcpStream, state: &Arc<RwLock<DaemonState>>) {
+pub fn handle_http_connection(stream: TcpStream, state: &Arc<RwLock<DaemonState>>) {
+    handle_http_transport(super::tls::TransportStream::plain(stream), state);
+}
+
+fn handle_http_transport(
+    mut stream: super::tls::TransportStream,
+    state: &Arc<RwLock<DaemonState>>,
+) {
     let mut buffer = [0u8; 4096];
     let n = match stream.read(&mut buffer) {
         Ok(n) if n > 0 => n,
@@ -376,6 +386,14 @@ pub fn start_embedded_http_server(
     port: u16,
     state: Arc<RwLock<DaemonState>>,
 ) -> Result<(u16, std::sync::mpsc::Sender<()>), String> {
+    start_embedded_http_server_with_tls(port, state, None)
+}
+
+fn start_embedded_http_server_with_tls(
+    port: u16,
+    state: Arc<RwLock<DaemonState>>,
+    tls: Option<Arc<rustls::ServerConfig>>,
+) -> Result<(u16, std::sync::mpsc::Sender<()>), String> {
     let listener = TcpListener::bind(format!("127.0.0.1:{}", port))
         .map_err(|e| format!("failed to bind HTTP server to 127.0.0.1:{}: {}", port, e))?;
     let bound_port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -387,9 +405,19 @@ pub fn start_embedded_http_server(
         while stop_rx.try_recv().is_err() {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
                     let st = Arc::clone(&state);
+                    let tls = tls.clone();
                     std::thread::spawn(move || {
-                        handle_http_connection(stream, &st);
+                        let transport = match tls {
+                            Some(cfg) => match super::tls::TransportStream::accept_tls(stream, cfg)
+                            {
+                                Ok(t) => t,
+                                Err(_) => return,
+                            },
+                            None => super::tls::TransportStream::plain(stream),
+                        };
+                        handle_http_transport(transport, &st);
                     });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -418,6 +446,12 @@ pub struct DaemonTlsConfig {
     pub key_path: PathBuf,
     /// Minimum TLS protocol version (`"TLS1.2"` or `"TLS1.3"`).
     pub min_protocol: String,
+    /// Optional client CA bundle for mutual TLS (mTLS) verification.
+    #[serde(default)]
+    pub client_ca_path: Option<PathBuf>,
+    /// Whether client certificates are required on inbound TLS connections.
+    #[serde(default)]
+    pub require_client_cert: bool,
 }
 
 /// Validate a daemon TLS configuration before binding listeners.
@@ -478,8 +512,12 @@ pub struct DaemonConfig {
     pub serve: Option<u16>,
     /// Told the proxy's port, and the dashboard's, once both listen.
     pub ready: Option<std::sync::mpsc::Sender<(u16, Option<u16>)>>,
-    /// Optional TLS configuration for HTTPS listeners.
+    /// Optional TLS configuration for HTTPS / mTLS inbound listeners.
     pub tls: Option<DaemonTlsConfig>,
+    /// Optional PEM CA bundle for authenticating `https://` upstream connections.
+    pub upstream_ca_pem: Option<PathBuf>,
+    /// Cache TTL in milliseconds (`0` disables TTL expiration).
+    pub cache_ttl_ms: u64,
 }
 
 /// The policies the daemon applies to live traffic.
@@ -512,10 +550,10 @@ struct IntervalStats {
 }
 
 /// Responses to `GET`s, by target, for the cache policy: the most recent good
-/// one, bounded in count and bytes.
+/// one, bounded in count, bytes, and optional TTL.
 #[derive(Default)]
 struct ResponseCache {
-    entries: HashMap<String, Vec<u8>>,
+    entries: HashMap<String, (Vec<u8>, Instant)>,
     order: VecDeque<String>,
     bytes: usize,
 }
@@ -528,7 +566,10 @@ impl ResponseCache {
         if response.len() > CACHE_BYTES / 4 {
             return;
         }
-        if let Some(old) = self.entries.insert(key.to_owned(), response.to_vec()) {
+        if let Some((old, _)) = self
+            .entries
+            .insert(key.to_owned(), (response.to_vec(), Instant::now()))
+        {
             self.bytes -= old.len();
             self.order.retain(|k| k != key);
         }
@@ -538,10 +579,25 @@ impl ResponseCache {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            if let Some(gone) = self.entries.remove(&oldest) {
+            if let Some((gone, _)) = self.entries.remove(&oldest) {
                 self.bytes -= gone.len();
             }
         }
+    }
+
+    fn get(&mut self, key: &str, ttl: Option<Duration>) -> Option<Vec<u8>> {
+        let expired = match self.entries.get(key) {
+            Some((_, inserted)) => ttl.is_some_and(|limit| inserted.elapsed() > limit),
+            None => return None,
+        };
+        if expired {
+            if let Some((old, _)) = self.entries.remove(key) {
+                self.bytes -= old.len();
+                self.order.retain(|k| k != key);
+            }
+            return None;
+        }
+        self.entries.get(key).map(|(b, _)| b.clone())
     }
 }
 
@@ -576,6 +632,9 @@ impl TokenBucket {
 struct Proxy {
     host: String,
     port: u16,
+    upstream_tls: bool,
+    upstream_client_cfg: Option<Arc<ClientConfig>>,
+    cache_ttl: Option<Duration>,
     policy: AtomicI64,
     in_flight: AtomicI64,
     max_inflight: i64,
@@ -585,11 +644,17 @@ struct Proxy {
     stop: AtomicBool,
 }
 
-/// `http://host:port[/...]` to (host, port).
-fn parse_upstream(url: &str) -> Result<(String, u16), String> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("the upstream must be an http:// URL, not `{url}`"))?;
+/// `http://host:port[/...]` or `https://host:port[/...]` -> `(host, port, is_tls)`.
+fn parse_upstream(url: &str) -> Result<(String, u16, bool), String> {
+    let (rest, default_port, is_tls) = if let Some(r) = url.strip_prefix("https://") {
+        (r, 443u16, true)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (r, 80u16, false)
+    } else {
+        return Err(format!(
+            "the upstream must be an http:// or https:// URL, not `{url}`"
+        ));
+    };
     let authority = rest.split('/').next().unwrap_or("");
     let (host, port) = match authority.rsplit_once(':') {
         Some((h, p)) => (
@@ -597,18 +662,40 @@ fn parse_upstream(url: &str) -> Result<(String, u16), String> {
             p.parse::<u16>()
                 .map_err(|_| format!("bad port in `{url}`"))?,
         ),
-        None => (authority, 80),
+        None => (authority, default_port),
     };
     if host.is_empty() {
         return Err(format!("no host in `{url}`"));
     }
-    Ok((host.to_owned(), port))
+    Ok((host.to_owned(), port, is_tls))
+}
+
+fn build_upstream_client_config(ca_pem: Option<&PathBuf>) -> Result<Arc<ClientConfig>, String> {
+    super::tls::ensure_crypto_provider();
+    let mut roots = RootCertStore::empty();
+    if let Some(path) = ca_pem {
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(path)
+            .map_err(|e| format!("cannot open upstream CA '{}': {e}", path.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("invalid PEM cert in '{}': {e}", path.display()))?;
+        for cert in certs {
+            roots
+                .add(cert)
+                .map_err(|e| format!("invalid upstream CA cert: {e}"))?;
+        }
+    }
+    Ok(Arc::new(
+        ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
 }
 
 /// An HTTP/1.1 request as read from a client.
 struct Request {
     method: String,
     target: String,
+    version: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
@@ -620,15 +707,18 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-/// Read the head of an HTTP message (up to the blank line) and what
-/// followed it in the same reads.
-fn read_head(stream: &mut TcpStream) -> std::io::Result<(String, Vec<u8>)> {
-    let mut buf = Vec::new();
+/// Read the head of an HTTP message using a persistent connection buffer.
+fn read_head_buffered<R: Read>(
+    stream: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
     let mut chunk = [0u8; 8192];
     loop {
         if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             let head = String::from_utf8_lossy(&buf[..at]).into_owned();
-            return Ok((head, buf[at + 4..].to_vec()));
+            let rest = buf.split_off(at + 4);
+            *buf = rest;
+            return Ok(Some(head));
         }
         if buf.len() > 64 * 1024 {
             return Err(std::io::Error::new(
@@ -636,14 +726,25 @@ fn read_head(stream: &mut TcpStream) -> std::io::Result<(String, Vec<u8>)> {
                 "headers too large",
             ));
         }
-        let n = stream.read(&mut chunk)?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "connection closed",
-            ));
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "connection closed",
+                ));
+            }
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(ref e)
+                if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+                    && buf.is_empty() =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
         }
-        buf.extend_from_slice(&chunk[..n]);
     }
 }
 
@@ -657,14 +758,14 @@ fn parse_headers(head: &str) -> (String, Vec<(String, String)>) {
     (first, headers)
 }
 
-/// The rest of a body of `len` bytes, after `have`.
-fn read_exact_body(
-    stream: &mut TcpStream,
-    mut have: Vec<u8>,
+/// Read `len` body bytes from `buf` + `stream`, keeping any pipelined remainder in `buf`.
+fn read_exact_body_buffered<R: Read>(
+    stream: &mut R,
+    buf: &mut Vec<u8>,
     len: usize,
 ) -> std::io::Result<Vec<u8>> {
     let mut chunk = [0u8; 8192];
-    while have.len() < len {
+    while buf.len() < len {
         let n = stream.read(&mut chunk)?;
         if n == 0 {
             return Err(std::io::Error::new(
@@ -672,57 +773,133 @@ fn read_exact_body(
                 "body cut short",
             ));
         }
-        have.extend_from_slice(&chunk[..n]);
+        buf.extend_from_slice(&chunk[..n]);
     }
-    have.truncate(len);
-    Ok(have)
+    let rest = buf.split_off(len);
+    let body = std::mem::replace(buf, rest);
+    Ok(body)
 }
 
-fn read_request(stream: &mut TcpStream) -> Result<Request, (u16, &'static str)> {
-    let (head, rest) = read_head(stream).map_err(|_| (400, "Bad Request"))?;
+/// Decode a `Transfer-Encoding: chunked` request body, leaving trailing bytes in `buf`.
+fn read_chunked_body_buffered<R: Read>(
+    stream: &mut R,
+    buf: &mut Vec<u8>,
+    max_body: usize,
+) -> Result<Vec<u8>, (u16, &'static str)> {
+    let mut out = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        let line_end = loop {
+            if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+                break pos;
+            }
+            if buf.len() > 8192 {
+                return Err((400, "Bad Request"));
+            }
+            let n = stream.read(&mut tmp).map_err(|_| (400, "Bad Request"))?;
+            if n == 0 {
+                return Err((400, "Bad Request"));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let line = String::from_utf8_lossy(&buf[..line_end]).into_owned();
+        let rest = buf.split_off(line_end + 2);
+        *buf = rest;
+        let size_hex = line.split(';').next().unwrap_or("").trim();
+        let sz = usize::from_str_radix(size_hex, 16).map_err(|_| (400, "Bad Request"))?;
+        if sz == 0 {
+            // Consume trailing CRLF (or trailer lines ending with empty CRLF).
+            loop {
+                if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+                    let is_empty = pos == 0;
+                    let after = buf.split_off(pos + 2);
+                    *buf = after;
+                    if is_empty {
+                        return Ok(out);
+                    }
+                    continue;
+                }
+                let n = stream.read(&mut tmp).map_err(|_| (400, "Bad Request"))?;
+                if n == 0 {
+                    return Ok(out);
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+        }
+        if out.len() + sz > max_body {
+            return Err((413, "Payload Too Large"));
+        }
+        let chunk_bytes =
+            read_exact_body_buffered(stream, buf, sz).map_err(|_| (400, "Bad Request"))?;
+        out.extend_from_slice(&chunk_bytes);
+        let crlf = read_exact_body_buffered(stream, buf, 2).map_err(|_| (400, "Bad Request"))?;
+        if crlf != b"\r\n" {
+            return Err((400, "Bad Request"));
+        }
+    }
+}
+
+fn read_request<R: Read>(
+    stream: &mut R,
+    buf: &mut Vec<u8>,
+) -> Result<Option<Request>, (u16, &'static str)> {
+    let head = match read_head_buffered(stream, buf) {
+        Ok(Some(h)) => h,
+        Ok(None) => return Ok(None),
+        Err(_) => return Err((400, "Bad Request")),
+    };
     let (first, headers) = parse_headers(&head);
     let mut parts = first.split_whitespace();
     let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
         return Err((400, "Bad Request"));
     };
-    if header(&headers, "Transfer-Encoding")
+    let version = parts.next().unwrap_or("HTTP/1.1").to_owned();
+    let max_body = 16 << 20;
+    let body = if header(&headers, "Transfer-Encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
     {
-        return Err((411, "Length Required"));
-    }
-    let len: usize = header(&headers, "Content-Length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    if len > 16 << 20 {
-        return Err((413, "Payload Too Large"));
-    }
-    let body = read_exact_body(stream, rest, len).map_err(|_| (400, "Bad Request"))?;
-    Ok(Request {
+        read_chunked_body_buffered(stream, buf, max_body)?
+    } else {
+        let len: usize = header(&headers, "Content-Length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if len > max_body {
+            return Err((413, "Payload Too Large"));
+        }
+        read_exact_body_buffered(stream, buf, len).map_err(|_| (400, "Bad Request"))?
+    };
+    Ok(Some(Request {
         method: method.to_owned(),
         target: target.to_owned(),
+        version,
         headers,
         body,
-    })
+    }))
 }
 
-/// A whole response from the service, and its status code.
-fn read_response(stream: &mut TcpStream) -> std::io::Result<(u16, Vec<u8>)> {
-    let (head, rest) = read_head(stream)?;
+/// A whole response from the service (plain or TLS), and its status code.
+fn read_response<R: Read>(stream: &mut R) -> std::io::Result<(u16, Vec<u8>)> {
+    let mut buf = Vec::new();
+    let head = read_head_buffered(stream, &mut buf)?
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "empty response"))?;
+    let rest = buf;
     let (first, headers) = parse_headers(&head);
     let status: u16 = first
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(502);
-    let mut out = head.into_bytes();
-    out.extend_from_slice(b"\r\n\r\n");
+    let mut has_len = false;
     let body = if let Some(len) =
         header(&headers, "Content-Length").and_then(|v| v.parse::<usize>().ok())
     {
-        read_exact_body(stream, rest, len)?
+        has_len = true;
+        let mut rest = rest;
+        read_exact_body_buffered(stream, &mut rest, len)?
     } else if header(&headers, "Transfer-Encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
     {
+        has_len = true;
         // Through to the last chunk, as sent.
         let mut body = rest;
         let mut chunk = [0u8; 8192];
@@ -740,19 +917,69 @@ fn read_response(stream: &mut TcpStream) -> std::io::Result<(u16, Vec<u8>)> {
         stream.read_to_end(&mut body)?;
         body
     };
+    let mut head_lines: Vec<String> = head
+        .split("\r\n")
+        .filter(|l| {
+            !l.split_once(':')
+                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("connection"))
+        })
+        .map(str::to_owned)
+        .collect();
+    if !has_len {
+        head_lines.push(format!("Content-Length: {}", body.len()));
+    }
+    let mut out = head_lines.join("\r\n").into_bytes();
+    out.extend_from_slice(b"\r\n\r\n");
     out.extend_from_slice(&body);
     Ok((status, out))
 }
 
-fn respond(client: &mut TcpStream, code: u16, reason: &str, extra: &str, body: &str) {
+fn finalize_client_response(bytes: &[u8], keep_alive: bool, cache_hit: bool) -> Vec<u8> {
+    let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return bytes.to_vec();
+    };
+    let head = String::from_utf8_lossy(&bytes[..end]);
+    let conn_hdr = if keep_alive {
+        "Connection: keep-alive"
+    } else {
+        "Connection: close"
+    };
+    let mut lines: Vec<String> = head
+        .split("\r\n")
+        .filter(|l| {
+            !l.split_once(':')
+                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("connection"))
+        })
+        .map(str::to_owned)
+        .collect();
+    if cache_hit {
+        lines.push("X-Iris-Cache: hit".to_owned());
+    }
+    lines.push(conn_hdr.to_owned());
+    let mut out = lines.join("\r\n").into_bytes();
+    out.extend_from_slice(b"\r\n\r\n");
+    out.extend_from_slice(&bytes[end + 4..]);
+    out
+}
+
+fn respond<W: Write>(
+    client: &mut W,
+    code: u16,
+    reason: &str,
+    extra: &str,
+    body: &str,
+    keep_alive: bool,
+) {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     let text = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n{extra}Connection: {conn}\r\n\r\n{body}",
         body.len()
     );
     let _ = client.write_all(text.as_bytes());
+    let _ = client.flush();
 }
 
-/// Forward `req` to the service and return its response.
+/// Forward `req` to the service (`http://` or `https://`) and return its response.
 fn forward(proxy: &Proxy, req: &Request, peer: &str) -> Result<(u16, Vec<u8>), String> {
     use std::net::ToSocketAddrs;
     let addr = (proxy.host.as_str(), proxy.port)
@@ -760,7 +987,7 @@ fn forward(proxy: &Proxy, req: &Request, peer: &str) -> Result<(u16, Vec<u8>), S
         .map_err(|e| format!("cannot resolve {}: {e}", proxy.host))?
         .next()
         .ok_or_else(|| format!("cannot resolve {}", proxy.host))?;
-    let mut up = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+    let up = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
         .map_err(|e| format!("connect: {e}"))?;
     up.set_read_timeout(Some(Duration::from_secs(30))).ok();
     up.set_write_timeout(Some(Duration::from_secs(30))).ok();
@@ -772,7 +999,12 @@ fn forward(proxy: &Proxy, req: &Request, peer: &str) -> Result<(u16, Vec<u8>), S
         let k_low = k.to_ascii_lowercase();
         if matches!(
             k_low.as_str(),
-            "host" | "connection" | "keep-alive" | "proxy-connection" | "content-length"
+            "host"
+                | "connection"
+                | "keep-alive"
+                | "proxy-connection"
+                | "content-length"
+                | "transfer-encoding"
         ) {
             continue;
         }
@@ -782,120 +1014,190 @@ fn forward(proxy: &Proxy, req: &Request, peer: &str) -> Result<(u16, Vec<u8>), S
         "X-Forwarded-For: {peer}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         req.body.len()
     ));
-    up.write_all(out.as_bytes())
-        .map_err(|e| format!("send: {e}"))?;
-    up.write_all(&req.body).map_err(|e| format!("send: {e}"))?;
-    read_response(&mut up).map_err(|e| format!("receive: {e}"))
+
+    if proxy.upstream_tls {
+        let cfg = proxy
+            .upstream_client_cfg
+            .as_ref()
+            .ok_or_else(|| "missing TLS client configuration for https:// upstream".to_owned())?;
+        let server_name = ServerName::try_from(proxy.host.clone())
+            .map_err(|_| format!("invalid TLS server name `{}`", proxy.host))?;
+        let conn = ClientConnection::new(Arc::clone(cfg), server_name)
+            .map_err(|e| format!("upstream TLS init: {e}"))?;
+        let mut tls_up = StreamOwned::new(conn, up);
+        tls_up
+            .write_all(out.as_bytes())
+            .map_err(|e| format!("send: {e}"))?;
+        tls_up
+            .write_all(&req.body)
+            .map_err(|e| format!("send: {e}"))?;
+        tls_up.flush().map_err(|e| format!("send: {e}"))?;
+        read_response(&mut tls_up).map_err(|e| format!("receive: {e}"))
+    } else {
+        let mut up = up;
+        up.write_all(out.as_bytes())
+            .map_err(|e| format!("send: {e}"))?;
+        up.write_all(&req.body).map_err(|e| format!("send: {e}"))?;
+        up.flush().map_err(|e| format!("send: {e}"))?;
+        read_response(&mut up).map_err(|e| format!("receive: {e}"))
+    }
 }
 
-/// One client connection: one request, under the active policy.
-fn serve_client(proxy: &Proxy, mut client: TcpStream) {
-    client.set_read_timeout(Some(Duration::from_secs(10))).ok();
+/// Persistent HTTP/1.1 Keep-Alive connection loop under the active policy.
+fn serve_client(proxy: &Proxy, mut client: super::tls::TransportStream) {
+    client.set_read_timeout(Some(Duration::from_secs(30))).ok();
     let peer = client
         .peer_addr()
         .map(|a| a.ip().to_string())
         .unwrap_or_default();
-    let req = match read_request(&mut client) {
-        Ok(r) => r,
-        Err((code, reason)) => {
-            respond(&mut client, code, reason, "", "");
-            return;
+    let mut leftover = Vec::new();
+    for _ in 0..1000usize {
+        if proxy.stop.load(Ordering::Relaxed) {
+            break;
         }
-    };
-    let is_get = req.method == "GET";
-    let policy = proxy.policy.load(Ordering::Relaxed);
-
-    // Execute: the policy's answer, where it gives one without the service.
-    if policy == POLICY_SHED && proxy.in_flight.load(Ordering::Relaxed) >= proxy.max_inflight {
-        respond(
-            &mut client,
-            429,
-            "Too Many Requests",
-            "Retry-After: 1\r\n",
-            "over capacity\n",
-        );
-        let mut s = proxy.stats.lock().unwrap();
-        s.requests += 1;
-        s.shed += 1;
-        return;
-    }
-    if policy == POLICY_CACHE && is_get {
-        let cached = proxy
-            .cache
-            .lock()
-            .unwrap()
-            .entries
-            .get(&req.target)
-            .cloned();
-        if let Some(mut bytes) = cached {
-            if let Some(eol) = bytes.windows(2).position(|w| w == b"\r\n") {
-                bytes.splice(eol + 2..eol + 2, b"X-Iris-Cache: hit\r\n".iter().copied());
+        let req = match read_request(&mut client, &mut leftover) {
+            Ok(Some(r)) => r,
+            Ok(None) => break,
+            Err((code, reason)) => {
+                respond(&mut client, code, reason, "", "", false);
+                break;
             }
-            let _ = client.write_all(&bytes);
-            let mut s = proxy.stats.lock().unwrap();
-            s.requests += 1;
-            s.gets += 1;
-            s.cache_served += 1;
-            return;
-        }
-    }
-    if policy == POLICY_THROTTLE
-        && !proxy
-            .bucket
-            .lock()
-            .unwrap()
-            .take(Duration::from_millis(200))
-    {
-        respond(
-            &mut client,
-            503,
-            "Service Unavailable",
-            "Retry-After: 1\r\n",
-            "throttled\n",
-        );
-        let mut s = proxy.stats.lock().unwrap();
-        s.requests += 1;
-        s.shed += 1;
-        return;
-    }
+        };
+        let wants_close = header(&req.headers, "Connection")
+            .is_some_and(|v| v.split(',').any(|p| p.trim().eq_ignore_ascii_case("close")));
+        let http_10_keep = req.version == "HTTP/1.0"
+            && header(&req.headers, "Connection").is_some_and(|v| {
+                v.split(',')
+                    .any(|p| p.trim().eq_ignore_ascii_case("keep-alive"))
+            });
+        let keep_alive = !proxy.stop.load(Ordering::Relaxed)
+            && ((req.version == "HTTP/1.1" && !wants_close) || http_10_keep);
 
-    proxy.in_flight.fetch_add(1, Ordering::Relaxed);
-    let started = Instant::now();
-    let result = forward(proxy, &req, &peer);
-    let ms = started.elapsed().as_secs_f64() * 1000.0;
-    proxy.in_flight.fetch_sub(1, Ordering::Relaxed);
-    let status = match &result {
-        Ok((status, bytes)) => {
-            let _ = client.write_all(bytes);
-            *status
-        }
-        Err(e) => {
+        let is_get = req.method == "GET";
+        let policy = proxy.policy.load(Ordering::Relaxed);
+
+        if policy == POLICY_SHED && proxy.in_flight.load(Ordering::Relaxed) >= proxy.max_inflight {
             respond(
                 &mut client,
-                502,
-                "Bad Gateway",
-                "",
-                &format!("upstream: {e}\n"),
+                429,
+                "Too Many Requests",
+                "Retry-After: 1\r\n",
+                "over capacity\n",
+                keep_alive,
             );
-            502
+            let mut s = proxy.stats.lock().unwrap();
+            s.requests += 1;
+            s.shed += 1;
+            if !keep_alive {
+                break;
+            }
+            continue;
         }
-    };
-    if let (true, Ok((200, bytes))) = (is_get, &result) {
-        proxy.cache.lock().unwrap().put(&req.target, bytes);
-    }
-    let mut s = proxy.stats.lock().unwrap();
-    s.requests += 1;
-    s.latencies.push(ms);
-    if status >= 500 {
-        s.failed += 1;
-    }
-    if is_get {
-        s.gets += 1;
+        if policy == POLICY_CACHE && is_get {
+            let cached = proxy
+                .cache
+                .lock()
+                .unwrap()
+                .get(&req.target, proxy.cache_ttl);
+            if let Some(bytes) = cached {
+                let wired = finalize_client_response(&bytes, keep_alive, true);
+                if client.write_all(&wired).is_err() {
+                    break;
+                }
+                let _ = client.flush();
+                let mut s = proxy.stats.lock().unwrap();
+                s.requests += 1;
+                s.gets += 1;
+                s.cache_served += 1;
+                if !keep_alive {
+                    break;
+                }
+                continue;
+            }
+        }
+        if policy == POLICY_THROTTLE
+            && !proxy
+                .bucket
+                .lock()
+                .unwrap()
+                .take(Duration::from_millis(200))
+        {
+            respond(
+                &mut client,
+                503,
+                "Service Unavailable",
+                "Retry-After: 1\r\n",
+                "throttled\n",
+                keep_alive,
+            );
+            let mut s = proxy.stats.lock().unwrap();
+            s.requests += 1;
+            s.shed += 1;
+            if !keep_alive {
+                break;
+            }
+            continue;
+        }
+
+        proxy.in_flight.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+        let result = forward(proxy, &req, &peer);
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        proxy.in_flight.fetch_sub(1, Ordering::Relaxed);
+        let status = match &result {
+            Ok((status, bytes)) => {
+                let wired = finalize_client_response(bytes, keep_alive, false);
+                if client.write_all(&wired).is_err() {
+                    return;
+                }
+                let _ = client.flush();
+                *status
+            }
+            Err(e) => {
+                respond(
+                    &mut client,
+                    502,
+                    "Bad Gateway",
+                    "",
+                    &format!("upstream: {e}\n"),
+                    keep_alive,
+                );
+                502
+            }
+        };
+        if let (true, Ok((200, bytes))) = (is_get, &result) {
+            proxy.cache.lock().unwrap().put(&req.target, bytes);
+        }
+        {
+            let mut s = proxy.stats.lock().unwrap();
+            s.requests += 1;
+            s.latencies.push(ms);
+            if status >= 500 {
+                s.failed += 1;
+            }
+            if is_get {
+                s.gets += 1;
+            }
+        }
+        if !keep_alive {
+            break;
+        }
     }
 }
 
-fn start_proxy(config: &DaemonConfig) -> Result<(Arc<Proxy>, u16), String> {
-    let (host, port) = parse_upstream(&config.upstream)?;
+fn start_proxy(
+    config: &DaemonConfig,
+    tls: Option<Arc<rustls::ServerConfig>>,
+) -> Result<(Arc<Proxy>, u16), String> {
+    let (host, port, upstream_tls) = parse_upstream(&config.upstream)?;
+    let upstream_client_cfg = if upstream_tls {
+        Some(build_upstream_client_config(
+            config.upstream_ca_pem.as_ref(),
+        )?)
+    } else {
+        None
+    };
+    let cache_ttl = (config.cache_ttl_ms > 0).then(|| Duration::from_millis(config.cache_ttl_ms));
     let listener = TcpListener::bind(("0.0.0.0", config.listen))
         .map_err(|e| format!("cannot listen on port {}: {e}", config.listen))?;
     let bound = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -903,6 +1205,9 @@ fn start_proxy(config: &DaemonConfig) -> Result<(Arc<Proxy>, u16), String> {
     let proxy = Arc::new(Proxy {
         host,
         port,
+        upstream_tls,
+        upstream_client_cfg,
+        cache_ttl,
         policy: AtomicI64::new(POLICY_FORWARD),
         in_flight: AtomicI64::new(0),
         max_inflight: config.max_inflight.max(1) as i64,
@@ -922,7 +1227,18 @@ fn start_proxy(config: &DaemonConfig) -> Result<(Arc<Proxy>, u16), String> {
                 Ok((stream, _)) => {
                     let _ = stream.set_nonblocking(false);
                     let p = Arc::clone(&p);
-                    std::thread::spawn(move || serve_client(&p, stream));
+                    let tls = tls.clone();
+                    std::thread::spawn(move || {
+                        let transport = match tls {
+                            Some(cfg) => match super::tls::TransportStream::accept_tls(stream, cfg)
+                            {
+                                Ok(t) => t,
+                                Err(_) => return,
+                            },
+                            None => super::tls::TransportStream::plain(stream),
+                        };
+                        serve_client(&p, transport);
+                    });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(5));
@@ -961,10 +1277,21 @@ fn write_ledger(path: &PathBuf, ledger: &AuditLedger) -> Result<(), String> {
 /// policy that has done best in that regime (PLAN, KNOWLEDGE), and apply it
 /// to live traffic (EXECUTE). Returns the audit ledger.
 pub fn run_service_daemon(config: DaemonConfig) -> Result<AuditLedger, String> {
-    if let Some(tls) = &config.tls {
+    let tls_server_cfg = if let Some(tls) = &config.tls {
         validate_tls_config(tls)?;
-    }
-    let (proxy, proxy_port) = start_proxy(&config)?;
+        Some(
+            super::tls::TlsServerConfig {
+                cert_pem: tls.cert_path.clone(),
+                key_pem: tls.key_path.clone(),
+                client_ca_pem: tls.client_ca_path.clone(),
+                require_client_cert: tls.require_client_cert || tls.client_ca_path.is_some(),
+            }
+            .build_server_config()?,
+        )
+    } else {
+        None
+    };
+    let (proxy, proxy_port) = start_proxy(&config, tls_server_cfg.clone())?;
     let target_p99 = config.target_p99;
     let error_budget = config.error_budget;
 
@@ -988,7 +1315,11 @@ pub fn run_service_daemon(config: DaemonConfig) -> Result<AuditLedger, String> {
     }));
     let mut dashboard: Option<(u16, std::sync::mpsc::Sender<()>)> = None;
     if let Some(port) = config.serve {
-        dashboard = Some(start_embedded_http_server(port, Arc::clone(&shared_state))?);
+        dashboard = Some(start_embedded_http_server_with_tls(
+            port,
+            Arc::clone(&shared_state),
+            tls_server_cfg,
+        )?);
     }
     if let Some(ready) = &config.ready {
         let _ = ready.send((proxy_port, dashboard.as_ref().map(|(p, _)| *p)));
@@ -1177,7 +1508,7 @@ pub fn run_service_daemon(config: DaemonConfig) -> Result<AuditLedger, String> {
                 st.recent_ticks.remove(0);
             }
         }
-        if !config.headless && (tick % 10 == 0 || tick == 1) {
+        if !config.headless && (tick.is_multiple_of(10) || tick == 1) {
             println!(
                 "[tick {tick:04}] {:<18} | {:>6.1} req/s | p99 {:>7.1} ms | errors {:>5.1}% | in flight {:>3} | cache {:>3.0}% | {}",
                 measured.name(),
@@ -1245,6 +1576,8 @@ mod tests {
             cert_path: PathBuf::from("nonexistent-cert.pem"),
             key_path: PathBuf::from("nonexistent-key.pem"),
             min_protocol: "SSLv3".into(),
+            client_ca_path: None,
+            require_client_cert: false,
         };
         assert!(validate_tls_config(&bad_proto).is_err());
 
@@ -1252,6 +1585,8 @@ mod tests {
             cert_path: PathBuf::from("nonexistent-cert.pem"),
             key_path: PathBuf::from("nonexistent-key.pem"),
             min_protocol: "TLS1.3".into(),
+            client_ca_path: None,
+            require_client_cert: false,
         };
         assert!(validate_tls_config(&missing).is_err());
     }
@@ -1276,6 +1611,8 @@ mod tests {
             cert_path: cert.clone(),
             key_path: key.clone(),
             min_protocol: "TLS1.2".into(),
+            client_ca_path: None,
+            require_client_cert: false,
         };
         assert!(validate_tls_config(&cfg).is_ok());
         let _ = std::fs::remove_dir_all(&dir);

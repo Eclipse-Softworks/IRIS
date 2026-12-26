@@ -11,7 +11,7 @@ use std::sync::Arc;
 use iris::codegen::llvm_orc::is_orc_jit_available;
 use iris::evolution::audit::{read_verified_records, EvolutionAuditLog, EvolutionEventKind};
 use iris::evolution::program::Scenario;
-use iris::evolution::serve::{serve, ServeConfig, ServeEventKind};
+use iris::evolution::serve::{serve, ServeConfig, ServeEventKind, ServeOptions};
 use iris::evolution::{compile_candidate_file, TrustedConstitution};
 
 fn project() -> PathBuf {
@@ -75,6 +75,7 @@ fn an_upgrade_under_concurrent_traffic_loses_no_update() {
         tests: Vec::new(),
         port: 0,
         max_body_bytes: 1 << 20,
+        options: ServeOptions::default(),
     };
     let audit = EvolutionAuditLog::open(dir.join("audit.jsonl")).unwrap();
     let (ready, address) = std::sync::mpsc::channel();

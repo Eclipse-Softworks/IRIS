@@ -120,11 +120,11 @@ impl Countable for option<i64> {
 // ---------------------------------------------------------------------------
 
 /// Total size across two containers of the same kind.
-pub def total_size(a: list<i64>, b: list<i64>) -> i64 effect alloc {
+pub def total_size(a: &list<i64>, b: &list<i64>) -> i64 effect alloc {
     a.size() + b.size()
 }
 
 /// True when the container holds exactly one element.
-pub def is_singleton(c: list<i64>) -> bool effect alloc {
+pub def is_singleton(c: &list<i64>) -> bool effect alloc {
     c.size() == 1
 }

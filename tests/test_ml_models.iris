@@ -1,0 +1,160 @@
+// Trees, groups, components, least squares and measures (std.ml). The expected
+// numbers of the boosted trees come from a separate program that tries every
+// split of every column, written from the equations of XGBoost.
+bring std.ml
+bring std.fs
+def data_x() -> list<f64> { list(0.492, 0.967, 1.181, 1.77, 0.96, 1.689, -1.884, -0.138, 1.773, 0.596, 1.604, -1.547, -0.124, -1.014, 0.175, 0.296, -1.948, -1.133, -0.882, 1.665, 1.063, -1.362, 1.189, -1.445, 0.47, -1.493, -1.993, 1.486, -1.162, -1.138, 1.93, 1.49, -0.843, 1.846, 0.157, 0.711, -1.181, 1.764, 0.763, 1.866, 1.575, -0.805, -0.555, -1.336, -1.417, -1.739, -0.795, 0.412, -1.986, 0.712, -0.648, -0.76, 1.274, -0.077, -0.737, -0.075, 0.819, -1.772, 1.9, -1.909, 0.999, 1.38, -1.928, 1.151, -0.535, 0.314, -1.964, -1.813, -1.276, 1.821, -1.214, 1.023, 1.719, 1.768, -0.622, -0.581, 0.099, 1.102, -1.568, 0.994, 1.189, 1.439, -1.853, 1.783, -1.635, -0.637, 0.443, 1.672, -0.64, 1.697, 0.181, -0.75, -0.733, -1.29, -1.687, -1.405, 0.757, 1.987, -1.354, -1.806, 1.947, 0.134, -0.376, -1.051, 0.376, 1.305, -0.177, -0.313, -1.777, 1.664, -1.869, -0.026, 1.354, -1.478, 0.927, 1.799, 0.522, 1.152, -1.573, -0.262, -1.403, 1.379, -0.821, -0.187, 1.997, 1.409, 1.904, -0.186, -0.047, 0.918, -0.084, -0.836, -0.385, -1.414, -0.492, 1.954, 1.839, 0.508, -0.003, -0.646, -1.643, -0.911, 1.128, 1.47, -0.555, 1.144, 1.1, 0.778, 0.656, 1.039, -0.546, 0.818, -0.877, -0.057, 1.079, 0.764, -0.825, 1.782, 0.599, 0.323, -1.954, 0.188, -0.997, 0.687, -0.148, 1.267, 0.59, 1.191, -0.608, 0.576, 0.951, 1.313, -0.6, 1.372, 1.48, 0.753, 1.904, 1.826, 0.073, 0.117) }
+def data_y() -> list<f64> { list(1.042, -0.269, 0.169, 2.636, 0.159, 2.646, 0.078, 0.674, 2.545, 1.056, 0.652, -0.814, 0.501, 0.804, 0.318, 0.402, 1.244, -0.154, -1.373, 2.822, 2.47, 0.943, 2.714, -0.071, 1.387, -1.231, 0.182, 1.46, 0.172, -0.448, 0.865, 1.337, 3.283, 2.33, -0.346, 0.53, 2.362, 1.524, 2.524, 2.059, 0.849, 1.307, -0.445, 1.344, 0.432, 0.864, 0.662, -0.803, -0.659, 0.878, -0.51, 0.116, 0.455, 2.36, -0.576, 0.255, -1.095, 0.302, -0.213, -0.594) }
+def data_two() -> list<i64> { list(1, 0, 0, 1, 0, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 1, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0) }
+def data_three() -> list<i64> { list(2, 0, 1, 2, 1, 2, 1, 1, 2, 2, 1, 0, 1, 2, 1, 1, 2, 1, 0, 2, 2, 2, 2, 1, 2, 0, 1, 2, 1, 0, 2, 2, 2, 2, 0, 1, 2, 2, 2, 2, 2, 2, 0, 2, 1, 2, 1, 0, 0, 2, 0, 1, 1, 2, 0, 1, 0, 1, 0, 0) }
+def data_new() -> list<f64> { list(1.829, 1.872, 0.434, -0.596, 1.574, -1.996, -1.568, 0.263, 0.461, -1.437, 0.518, 1.565, -0.497, -0.273, -1.095, -0.834, 1.89, -0.481, 1.845, 1.655, 0.383, -0.961, 1.924, -0.015) }
+def want_values() -> list<f64> { list(0.9423643775347749, 1.821736060703145, -0.08033675628915413, -0.6874248434444951, 0.17300869120703458, 1.43862350837166, -0.17445319622183197, 1.4767756342651053) }
+def want_two() -> list<f64> { list(0.869977762154436, 0.8327716868933743, 0.11610488785274777, 0.11610488785274777, 0.6157065877281975, 0.8469191128905824, 0.35997013026481106, 0.8584396491821277) }
+def want_three() -> list<f64> { list(0.048566312059121944, 0.03120430163594128, 0.9202293863049367, 0.0862042128655308, 0.1800246783350493, 0.7337711087994199, 0.10414170265522826, 0.828227718609075, 0.06763057873569679, 0.34416851090732903, 0.5543042722687335, 0.10152721682393756, 0.4905797998720103, 0.32490305542655123, 0.18451714470143835, 0.06668143250436188, 0.10351585283004558, 0.8298027146655925, 0.1898133356665087, 0.23294411105740465, 0.5772425532760866, 0.08565526418324865, 0.19803377712562523, 0.7163109586911262) }
+def want_plain() -> list<f64> { list(0.04864073033754745, 0.051465365042043514, -0.6003715060999067, 0.7228431114192168) }
+def want_ridge() -> list<f64> { list(0.04117599361019384, 0.0468854713028156, -0.5619901058009448, 0.7243947847777669) }
+
+def gap(a: &list<f64>, b: &list<f64>) -> f64 {
+    var g = if len(a) == len(b) { 0.0 } else { 1.0e9 }
+    for i in 0..min(len(a), len(b)) { g = max(g, abs(a[i] - b[i])) }
+    g
+}
+def noise() -> f64 { sqrt(-2.0 * log(1.0 - random())) * cos(6.283185307179586 * random()) }
+def boosted() -> i64 {
+    val x = data_x()
+    val o = TreeOptions { depth: 3, leaf_rows: 2 }
+    val new = data_new()
+    val values = boost_values(x, data_y(), 3, 12, 0.3, o)
+    val two = boost_classes(x, data_two(), 3, 2, 12, 0.3, o)
+    val three = boost_classes(x, data_three(), 3, 3, 12, 0.3, o)
+    val a: list<f64> = list()
+    val b: list<f64> = list()
+    val c: list<f64> = list()
+    for i in 0..8 {
+        val row = matrix_row(new, 3, i)
+        list_push(a, trees_predict(values, row)[0])
+        list_push(b, trees_predict(two, row)[1])
+        for p in trees_predict(three, row) { list_push(c, p) }
+    }
+    assert(gap(a, want_values()) < 1.0e-12 && gap(b, want_two()) < 1.0e-12 && gap(c, want_three()) < 1.0e-12)
+    assert(gap(unwrap(ridge_fit(x, data_y(), 3, 0.0)), want_plain()) < 1.0e-12)
+    assert(gap(unwrap(ridge_fit(x, data_y(), 3, 5.0)), want_ridge()) < 1.0e-12)
+    // One column twice another: no single answer without a penalty.
+    assert(is_err(ridge_fit(list(1.0, 2.0, 2.0, 4.0, 3.0, 6.0), list(1.0, 2.0, 3.0), 2, 0.0)))
+    0
+}
+def components() -> i64 {
+    val x = data_x()
+    val p = pca_fit(x, 3)
+    for i in 0..3 {
+        for j in 0..3 {
+            var s = 0.0
+            for r in 0..60 {
+                val t = pca_apply(p, matrix_row(x, 3, r), 3)
+                s = s + t[i] * t[j] / 59.0
+            }
+            assert(abs(s - (if i == j { p.variances[i] } else { 0.0 })) < 1.0e-12)
+        }
+    }
+    assert(p.variances[0] >= p.variances[1] && p.variances[1] >= p.variances[2])
+    0
+}
+def measures() -> i64 {
+    val scores: list<f64> = list()
+    val labels: list<i64> = list()
+    for _ in 0..40 {
+        val l = random_range(0, 2)
+        list_push(labels, l)
+        list_push(scores, floor((noise() + to_f64(l)) * 2.0))
+    }
+    var wins = 0.0
+    var pairs = 0.0
+    for i in 0..40 {
+        for j in 0..40 {
+            if labels[i] == 1 && labels[j] == 0 {
+                pairs = pairs + 1.0
+                wins = wins + if scores[i] > scores[j] { 1.0 } else if scores[i] == scores[j] { 0.5 } else { 0.0 }
+            }
+        }
+    }
+    assert(abs(roc_auc(scores, labels) - wins / pairs) < 1.0e-12)
+    assert(abs(log_loss(list(list(0.5, 0.5), list(0.1, 0.9)), list(0, 1)) - (0.0 - log(0.5) - log(0.9)) / 2.0) < 1.0e-12)
+    assert(to_str(confusion_matrix(list(0, 1, 1, 2), list(0, 1, 2, 2), 3)) == "[[1, 0, 0], [0, 1, 0], [0, 1, 1]]", to_str(confusion_matrix(list(0, 1, 1, 2), list(0, 1, 2, 2), 3)))
+    var tested = 0
+    for (train, test) in cross_validation(10, 3) {
+        assert(len(train) + len(test) == 10)
+        tested = tested + len(test)
+    }
+    assert(tested == 10)
+    // Four clouds with known centres.
+    val clouds: list<f64> = list()
+    for i in 0..80 {
+        list_push(clouds, noise() * 0.4 + to_f64(i % 2) * 6.0)
+        list_push(clouds, noise() * 0.4 + to_f64(i % 4 / 2) * 6.0)
+    }
+    val groups = kmeans_fit(clouds, 2, 4, 5)
+    for i in 4..80 { assert(groups.groups[i] == groups.groups[i % 4]) }
+    assert(kmeans_group(groups, list(6.1, 0.2)) == groups.groups[1])
+    0
+}
+def forests() -> i64 {
+    // The first two columns decide, the third is noise.
+    val x: list<f64> = list()
+    val y: list<f64> = list()
+    val c: list<i64> = list()
+    for _ in 0..150 {
+        val a = random()
+        val b = random()
+        list_push(x, a)
+        list_push(x, b)
+        list_push(x, random())
+        list_push(y, if a > 0.5 { 4.0 } else { 0.0 } + 2.0 * b)
+        list_push(c, if a > 0.5 { 1 } else { 0 })
+    }
+    val f = forest_values(x, y, 3, 20, TreeOptions { leaf_rows: 2 })
+    val g = forest_classes(x, c, 3, 2, 20, TreeOptions { })
+    assert(f.importance[0] > f.importance[2] && f.importance[1] > f.importance[2])
+    var off = 0.0
+    var wrong = 0
+    for _ in 0..50 {
+        val a = random()
+        val b = random()
+        val row = list(a, b, random())
+        off = off + abs(trees_predict(f, row)[0] - (if a > 0.5 { 4.0 } else { 0.0 } + 2.0 * b)) / 50.0
+        if abs(a - 0.5) > 0.05 && trees_class(g, row) != if a > 0.5 { 1 } else { 0 } { wrong = wrong + 1 }
+    }
+    assert(off < 0.4 && wrong <= 1, to_str(off) + " " + to_str(wrong))
+    // Written and read again, a model says exactly the same; a cut file is refused.
+    val path = "test_ml_models.trees"
+    for m in [f, g, boost_classes(x, c, 3, 2, 4, 0.3, TreeOptions { depth: 2 })] {
+        assert(unwrap(trees_save(m, path)))
+        val back = unwrap(trees_load(path))
+        for i in 0..5 { assert(to_str(trees_predict(m, matrix_row(x, 3, i))) == to_str(trees_predict(back, matrix_row(x, 3, i)))) }
+        val text = unwrap(read_text(path))
+        for part in 1..8 {
+            write_text(path, slice(text, 0, len(text) * part / 8))
+            assert(is_err(trees_load(path)))
+        }
+    }
+    remove_file(path)
+    0
+}
+def main() -> i64 {
+    seed(11)
+    boosted()
+    components()
+    measures()
+    forests()
+    // The lowest point without a gradient (CMA-ES).
+    val valley = |x: list<f64>| {
+        val a = x[1] - x[0] * x[0]
+        val b = 1.0 - x[0]
+        100.0 * a * a + b * b
+    }
+    val found = cma_search(valley, list(-1.0, 2.0), 0.5, 3000)
+    assert(found.value < 1.0e-10 && gap(found.best, list(1.0, 1.0)) < 1.0e-4, to_str(found.value))
+    val half = cma_search(|x: list<f64>| if x[0] < 0.5 { 0.0 / 0.0 } else { x[0] * x[0] }, list(2.0), 0.5, 600)
+    assert(abs(half.best[0] - 0.5) < 1.0e-6, to_str(half.best))
+    println("models agree with the reference")
+    0
+}

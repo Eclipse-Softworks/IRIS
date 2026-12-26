@@ -1,0 +1,413 @@
+pub bring std.ui
+
+pub bring std.ui_views
+bring std.json
+
+/// An editable canvas item. Its frame is relative to the canvas origin.
+pub record UiDesignItem {
+    kind: str,
+    label: str,
+    frame: UiRect,
+}
+
+/// A design plus the current pointer capture. Keep this outside the render loop.
+pub record UiDesign {
+    items: list<UiDesignItem> = list(),
+    selected: i64 = -1,
+    tool: str = "",
+    origin: UiRect = UiRect {},
+    grab_x: f64 = 0.0,
+    grab_y: f64 = 0.0,
+    resizing: bool = false,
+    moving: bool = false,
+    snap: f64 = 8.0,
+}
+
+/// Names accepted by the widget palette and design loader.
+pub def ui_design_tools() -> list<str> effect alloc {
+    return list("Button", "Label", "Heading", "Input", "Checkbox", "Toggle", "Slider", "Badge")
+}
+
+def design_known(kind: str) -> bool effect alloc {
+    val names = ui_design_tools()
+    for i in 0..list_len(names) {
+        if list_get(names, i) == kind {
+            return true
+        }
+    }
+    return false
+}
+
+def design_snap(n: f64, step: f64) -> f64 {
+    if step <= 0.0 {
+        return n
+    }
+    return to_f64(((n + step * 0.5) / step) to i64) * step
+}
+
+def design_clamp(n: f64, low: f64, high: f64) -> f64 {
+    if high <= low {
+        return high
+    }
+    if n < low {
+        return low
+    }
+    return if n > high { high } else { n }
+}
+
+def design_bounds(frame: UiRect, box: UiRect, step: f64) -> UiRect {
+    val w = design_clamp(design_snap(frame.w, step), 64.0, box.w)
+    val h = design_clamp(design_snap(frame.h, step), 28.0, box.h)
+    return UiRect {
+        x: design_clamp(design_snap(frame.x, step), 0.0, box.w - w),
+        y: design_clamp(design_snap(frame.y, step), 0.0, box.h - h),
+        w: w,
+        h: h,
+    }
+}
+
+/// Add a widget without modifying an earlier snapshot.
+pub def ui_design_add(d: UiDesign, item: UiDesignItem) -> UiDesign effect alloc {
+    if !design_known(item.kind) || item.frame.w <= 0.0 || item.frame.h <= 0.0 {
+        return d
+    }
+    val items: list<UiDesignItem> = list()
+    for i in 0..list_len(d.items) { list_push(items, list_get(d.items, i)) }
+    list_push(items, item)
+    return UiDesign { items: items, selected: list_len(items) - 1, snap: d.snap }
+}
+
+/// Replace the selected widget's label and geometry without changing z-order.
+pub def ui_design_change(d: UiDesign, label: &str, frame: UiRect) -> UiDesign effect alloc {
+    if d.selected < 0 || d.selected >= list_len(d.items) {
+        return d
+    }
+    val items: list<UiDesignItem> = list()
+    for i in 0..list_len(d.items) {
+        val item = list_get(d.items, i)
+        if i == d.selected {
+            list_push(items, UiDesignItem { kind: item.kind, label: label, frame: frame })
+        } else {
+            list_push(items, item)
+        }
+    }
+    var next = d
+    next.items = items
+    return next
+}
+
+/// Delete the selection and clear pointer capture.
+pub def ui_design_delete(d: UiDesign) -> UiDesign effect alloc {
+    val items: list<UiDesignItem> = list()
+    for i in 0..list_len(d.items) {
+        if i != d.selected { list_push(items, list_get(d.items, i)) }
+    }
+    return UiDesign { items: items, snap: d.snap }
+}
+
+def design_widget(t: UiTree, id: str, item: UiDesignItem) -> i64 effect alloc {
+    val label = item.label
+    if item.kind == "Label" {
+        return ui_label(t, id, label, UiStyle { fg: t.theme.fg })
+    }
+    if item.kind == "Heading" {
+        return ui_heading(t, id, label, UiTone.Neutral)
+    }
+    if item.kind == "Input" {
+        return ui_text_input(t, id, "", label, UiStyle {})
+    }
+    if item.kind == "Checkbox" {
+        return ui_checkbox(t, id, label, true, UiTone.Success)
+    }
+    if item.kind == "Toggle" {
+        return ui_toggle(t, id, label, true, UiTone.Accent)
+    }
+    if item.kind == "Slider" {
+        return ui_slider(t, id, label, 50.0, 100.0)
+    }
+    if item.kind == "Badge" {
+        return ui_badge(t, id, label, UiTone.Success)
+    }
+    return ui_button(t, id, label, id)
+}
+
+/// Render a positioned widget stack. Preview mode removes the selection decoration.
+pub def ui_design_canvas(t: UiTree, key: &str, d: &UiDesign, preview: bool) -> i64 effect alloc {
+    val children: list<i64> = list()
+    for i in 0..list_len(d.items) {
+        val item = list_get(d.items, i)
+        val id = key + ".item." + to_str(i)
+        val widget = design_widget(t, id, item)
+        list_push(children, ui_place(t, widget, item.frame))
+        if !preview && d.selected == i {
+            val outline = ui_row(
+                t,
+                id + ".outline",
+                UiStyle { border_width: 2.0, border: t.theme.cyan },
+                list(),
+            )
+            list_push(children, ui_place(t, outline, item.frame))
+            val r = item.frame
+            val grip = ui_row(t, id + ".grip", UiStyle { bg: t.theme.cyan, radius: 2.0 }, list())
+            list_push(
+                children,
+                ui_place(
+                    t,
+                    grip,
+                    UiRect { x: r.x + r.w - 12.0, y: r.y + r.h - 12.0, w: 12.0, h: 12.0 },
+                ),
+            )
+        }
+    }
+    return ui_stack(
+        t,
+        key,
+        UiStyle {
+            bg: t.theme.panel,
+            border: t.theme.border,
+            border_width: 1.0,
+            align: UiAlign.Stretch,
+            flex: 1.0,
+            overflow_clip: true,
+        },
+        children,
+    )
+}
+
+/// Palette buttons support both drag-to-place and keyboard activation.
+pub def ui_design_palette(t: UiTree, key: &str) -> i64 effect alloc {
+    val buttons: list<i64> = list()
+    val tools = ui_design_tools()
+    for i in 0..list_len(tools) {
+        val kind = list_get(tools, i)
+        val id = key + ".add." + kind
+        list_push(
+            buttons,
+            ui_action_button(
+                t,
+                id,
+                UiButtonSpec {
+                    label: kind,
+                    action: id,
+                    tone: UiTone.Neutral,
+                    variant: UiButtonVariant.Soft,
+                    content: UiButtonContent.Leading,
+                    icon: UiIcon.Grip,
+                    tooltip: "Drag onto the canvas or click to insert",
+                },
+            ),
+        )
+    }
+    return ui_col(t, key + ".tools", UiStyle { gap: 6.0, min_w: 148.0 }, buttons)
+}
+
+def design_down(
+    d: UiDesign,
+    tree: UiTree,
+    key: str,
+    box: UiRect,
+    ev: HostEvent,
+) -> UiDesign effect alloc {
+    val hit = ui_hit_test(tree, ev.x, ev.y) ?? -1
+    if hit >= 0 {
+        val node = list_get(tree.nodes, hit)
+        if node.key.starts_with(key + ".add.") && design_known(node.text) {
+            return UiDesign { items: d.items, snap: d.snap, selected: d.selected, tool: node.text }
+        }
+    }
+    if !rect_contains(box, ev.x, ev.y) {
+        return d
+    }
+    val x = ev.x - box.x
+    val y = ev.y - box.y
+    var i = list_len(d.items) - 1
+    while i >= 0 {
+        val frame = design_bounds(list_get(d.items, i).frame, box, 0.0)
+        if rect_contains(frame, x, y) {
+            return UiDesign {
+                items: d.items,
+                selected: i,
+                origin: frame,
+                moving: true,
+                snap: d.snap,
+                grab_x: x,
+                grab_y: y,
+                resizing: x >= frame.x + frame.w - 14.0 && y >= frame.y + frame.h - 14.0,
+            }
+        }
+        i = i - 1
+    }
+    return UiDesign { items: d.items, snap: d.snap }
+}
+
+/// Place a new control at canvas-relative coordinates.
+pub def ui_design_insert(
+    d: UiDesign,
+    kind: &str,
+    box: UiRect,
+    x: f64,
+    y: f64,
+) -> UiDesign effect alloc {
+    val r = UiRect { x: x, y: y, w: 160.0, h: if kind == "Slider" { 48.0 } else { 40.0 } }
+    return ui_design_add(
+        d,
+        UiDesignItem { kind: kind, label: kind, frame: design_bounds(r, box, d.snap) },
+    )
+}
+
+/// Dispatch pointer events to a palette and canvas sharing a key. Escape cancels a drag.
+pub def ui_design_event(
+    d: UiDesign,
+    tree: &UiTree,
+    key: &str,
+    ev: &HostEvent,
+) -> UiDesign effect alloc {
+    val box = ui_node_rect(tree, key)
+    if box.w <= 0.0 || box.h <= 0.0 {
+        return d
+    }
+    if ev.kind == UiEventKind.PointerDown {
+        return design_down(d, tree, key, box, ev)
+    }
+    if ev.kind == UiEventKind.KeyDown && ev.key_code == 4 {
+        val idle = UiDesign { items: d.items, selected: d.selected, snap: d.snap }
+        if d.moving {
+            return ui_design_change(idle, list_get(d.items, d.selected).label, d.origin)
+        }
+        return idle
+    }
+    if ev.kind != UiEventKind.PointerMove && ev.kind != UiEventKind.PointerUp {
+        return d
+    }
+    val released = ev.kind == UiEventKind.PointerUp
+    if len(d.tool) > 0 && released {
+        if rect_contains(box, ev.x, ev.y) {
+            return ui_design_insert(d, d.tool, box, ev.x - box.x, ev.y - box.y)
+        }
+        return UiDesign { items: d.items, selected: d.selected, snap: d.snap }
+    }
+    if !d.moving || d.selected < 0 || d.selected >= list_len(d.items) {
+        return d
+    }
+    val dx = ev.x - box.x - d.grab_x
+    val dy = ev.y - box.y - d.grab_y
+    val r = d.origin
+    val next = if d.resizing {
+        UiRect {
+            x: r.x,
+            y: r.y,
+            w: design_clamp(r.w + dx, 64.0, box.w - r.x),
+            h: design_clamp(r.h + dy, 28.0, box.h - r.y),
+        }
+    } else {
+        UiRect { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h }
+    }
+    var moved = ui_design_change(
+        d,
+        list_get(d.items, d.selected).label,
+        design_bounds(next, box, d.snap),
+    )
+    moved.moving = !released
+    return moved
+}
+
+def design_escaped(value: str) -> str effect alloc {
+    return value
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+}
+
+/// Serialize canvas items as versioned JSON. Temporary drag and selection state are excluded.
+pub def ui_design_json(d: &UiDesign) -> str effect alloc {
+    val entries: list<str> = list()
+    for i in 0..list_len(d.items) {
+        val item = list_get(d.items, i)
+        val r = item.frame
+        list_push(
+            entries,
+            json_obj(
+                list("kind", "label", "x", "y", "w", "h"),
+                list(
+                    json_str(design_escaped(item.kind)),
+                    json_str(design_escaped(item.label)),
+                    to_str(r.x to i64),
+                    to_str(r.y to i64),
+                    to_str(r.w to i64),
+                    to_str(r.h to i64),
+                ),
+            ),
+        )
+    }
+    return json_obj(
+        list("version", "count", "items"),
+        list("1", to_str(list_len(entries)), json_arr(entries)),
+    )
+}
+
+/// Load design JSON, rejecting unknown controls and invalid dimensions.
+pub def ui_design_load(text: &str) -> result<UiDesign, str> effect alloc {
+    val n = parse_i64(json_query(text, "count")) ?? -1
+    if json_query(text, "version") != "1" || n < 0 || n > 4096 {
+        return err("Invalid design header")
+    }
+    val items: list<UiDesignItem> = list()
+    for i in 0..n {
+        val path = "items." + to_str(i) + "."
+        val kind = json_query(text, path + "kind")
+        val label = json_query(text, path + "label")
+        val x = parse_i64(json_query(text, path + "x")) ?? -1
+        val y = parse_i64(json_query(text, path + "y")) ?? -1
+        val w = parse_i64(json_query(text, path + "w")) ?? -1
+        val h = parse_i64(json_query(text, path + "h")) ?? -1
+        if !design_known(kind) || x < 0 || y < 0 || w <= 0 || h <= 0 {
+            return err("Invalid design item " + to_str(i))
+        }
+        list_push(
+            items,
+            UiDesignItem {
+                kind: kind,
+                label: label,
+                frame: UiRect {
+                    x: to_f64(x),
+                    y: to_f64(y),
+                    w: to_f64(w),
+                    h: to_f64(h),
+                },
+            },
+        )
+    }
+    return ok(UiDesign { items: items })
+}
+
+/// Export a compilable IRIS desktop app. Each control remains editable in the source.
+pub def ui_design_source(d: &UiDesign) -> str effect alloc {
+    var out = "bring std.ui_designer\n\ndef build_canvas(tree: UiTree) -> i64 {\n    var d = UiDesign {}\n"
+    for i in 0..list_len(d.items) {
+        val item = list_get(d.items, i)
+        val r = item.frame
+        val label = design_escaped(item.label)
+        val kind = design_escaped(item.kind)
+        out = out
+            + "    d = ui_design_add(d, UiDesignItem { kind: \""
+            + kind
+            + "\", label: \""
+            + label
+            + "\", frame: UiRect { x: "
+            + to_str(r.x to i64)
+            + ".0, y: "
+            + to_str(r.y to i64)
+            + ".0, w: "
+            + to_str(r.w to i64)
+            + ".0, h: "
+            + to_str(r.h to i64)
+            + ".0 } })\n"
+    }
+    out = out + "    return ui_design_canvas(tree, \"canvas\", d, true)\n}\n\ndef main() -> i64 {\n"
+    out = out
+        + "    val cfg = UiAppConfig { title: \"My design\", headless: contains(join(args(), \" \"), \"--headless\") }\n"
+    return out
+        + "    val app = ui_run_app(cfg, ui_state_new(), |s: UiState, t: UiTree| build_canvas(t))\n    assert(is_ok(app))\n    return 0\n}\n"
+}

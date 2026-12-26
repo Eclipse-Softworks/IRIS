@@ -1,4 +1,5 @@
 bring std.tensorx
+bring std.fs
 
 pub type MLTensor = (list<f64>, list<i64>)
 
@@ -25,11 +26,11 @@ pub def tensor_pair(data : list<f64>, shape : list<i64>) -> MLTensor {
     (data, shape)
 }
 
-pub def onnx_load(path : str) -> i64 effect ffi {
+pub def onnx_load(path : &str) -> i64 effect ffi {
     iris_mlrt_onnx_load(path)
 }
 
-pub def onnx_run(handle : i64, input : MLTensor) -> MLTensor effect ffi {
+pub def onnx_run(handle : i64, input : &MLTensor) -> MLTensor effect ffi {
     iris_mlrt_onnx_run(handle, input)
 }
 
@@ -37,11 +38,11 @@ pub def onnx_free(handle : i64) -> i64 effect ffi {
     iris_mlrt_onnx_free(handle)
 }
 
-pub def pytorch_load(path : str) -> i64 effect ffi {
+pub def pytorch_load(path : &str) -> i64 effect ffi {
     iris_mlrt_pytorch_load(path)
 }
 
-pub def pytorch_run(handle : i64, input : MLTensor) -> MLTensor effect ffi {
+pub def pytorch_run(handle : i64, input : &MLTensor) -> MLTensor effect ffi {
     iris_mlrt_pytorch_run(handle, input)
 }
 
@@ -49,11 +50,11 @@ pub def pytorch_free(handle : i64) -> i64 effect ffi {
     iris_mlrt_pytorch_free(handle)
 }
 
-pub def torch_load(path : str) -> i64 effect ffi {
+pub def torch_load(path : &str) -> i64 effect ffi {
     pytorch_load(path)
 }
 
-pub def torch_run(handle : i64, input : MLTensor) -> MLTensor effect ffi {
+pub def torch_run(handle : i64, input : &MLTensor) -> MLTensor effect ffi {
     pytorch_run(handle, input)
 }
 
@@ -61,11 +62,11 @@ pub def torch_free(handle : i64) -> i64 effect ffi {
     pytorch_free(handle)
 }
 
-pub def tensorflow_load(path : str) -> i64 effect ffi {
+pub def tensorflow_load(path : &str) -> i64 effect ffi {
     iris_mlrt_tf_load(path)
 }
 
-pub def tensorflow_run(handle : i64, input : MLTensor) -> MLTensor effect ffi {
+pub def tensorflow_run(handle : i64, input : &MLTensor) -> MLTensor effect ffi {
     iris_mlrt_tf_run(handle, input)
 }
 
@@ -73,11 +74,11 @@ pub def tensorflow_free(handle : i64) -> i64 effect ffi {
     iris_mlrt_tf_free(handle)
 }
 
-pub def tf_load(path : str) -> i64 effect ffi {
+pub def tf_load(path : &str) -> i64 effect ffi {
     tensorflow_load(path)
 }
 
-pub def tf_run(handle : i64, input : MLTensor) -> MLTensor effect ffi {
+pub def tf_run(handle : i64, input : &MLTensor) -> MLTensor effect ffi {
     tensorflow_run(handle, input)
 }
 
@@ -85,23 +86,24 @@ pub def tf_free(handle : i64) -> i64 effect ffi {
     tensorflow_free(handle)
 }
 
-pub def onnx_run_multi(handle : i64, inputs : list<MLTensor>) -> list<MLTensor> effect ffi {
+pub def onnx_run_multi(handle : i64, inputs : &list<MLTensor>) -> list<MLTensor> effect ffi {
     iris_mlrt_onnx_run_multi(handle, inputs)
 }
 
-pub def pytorch_run_multi(handle : i64, inputs : list<MLTensor>) -> list<MLTensor> effect ffi {
+pub def pytorch_run_multi(handle : i64, inputs : &list<MLTensor>) -> list<MLTensor> effect ffi {
     iris_mlrt_pytorch_run_multi(handle, inputs)
 }
 
-pub def pytorch_train_step(handle : i64, inputs : list<MLTensor>, targets : list<MLTensor>, lr : f64) -> f64 effect ffi {
+/// One step of gradient descent; gives the loss, or NaN when the step fails.
+pub def pytorch_train_step(handle : i64, inputs : &list<MLTensor>, targets : &list<MLTensor>, lr : f64) -> f64 effect ffi {
     iris_mlrt_pytorch_train_step(handle, inputs, targets, lr)
 }
 
-pub def tensorflow_run_multi(handle : i64, inputs : list<MLTensor>) -> list<MLTensor> effect ffi {
+pub def tensorflow_run_multi(handle : i64, inputs : &list<MLTensor>) -> list<MLTensor> effect ffi {
     iris_mlrt_tf_run_multi(handle, inputs)
 }
 
-pub def tf_run_multi(handle : i64, inputs : list<MLTensor>) -> list<MLTensor> effect ffi {
+pub def tf_run_multi(handle : i64, inputs : &list<MLTensor>) -> list<MLTensor> effect ffi {
     tensorflow_run_multi(handle, inputs)
 }
 
@@ -125,17 +127,17 @@ pub def ml_backend_ready(handle : i64) -> bool {
     handle != 0
 }
 
-pub def is_missing_token(raw : str) -> bool {
+pub def is_missing_token(raw : &str) -> bool {
     val s = to_lower(trim(raw));
     s == "" || s == "na" || s == "n/a" || s == "null" || s == "none" || s == "nan" || s == "?"
 }
 
-pub def parse_f64_or(raw : str, fallback : f64) -> f64 {
+pub def parse_f64_or(raw : &str, fallback : f64) -> f64 {
     val parsed = parse_f64(trim(raw));
     if is_some(parsed) { unwrap(parsed) } else { fallback }
 }
 
-pub def clean_numeric_value(raw : str, fallback : f64) -> f64 {
+pub def clean_numeric_value(raw : &str, fallback : f64) -> f64 {
     if is_missing_token(raw) {
         fallback
     } else {
@@ -143,7 +145,7 @@ pub def clean_numeric_value(raw : str, fallback : f64) -> f64 {
     }
 }
 
-pub def clean_numeric_column(raw : list<str>, fallback : f64) -> list<f64> {
+pub def clean_numeric_column(raw : &list<str>, fallback : f64) -> list<f64> {
     val out : list<f64> = list();
     for i in 0 .. list_len(raw) {
         list_push(out, clean_numeric_value(list_get(raw, i), fallback));
@@ -151,7 +153,7 @@ pub def clean_numeric_column(raw : list<str>, fallback : f64) -> list<f64> {
     out
 }
 
-pub def rows_to_supervised_dataset(rows : list<list<str>>, feature_cols : list<i64>, target_col : i64) -> (list<f64>, list<f64>) {
+pub def rows_to_supervised_dataset(rows : &list<list<str>>, feature_cols : &list<i64>, target_col : i64) -> (list<f64>, list<f64>) {
     val features : list<f64> = list();
     val targets : list<f64> = list();
 
@@ -169,7 +171,7 @@ pub def rows_to_supervised_dataset(rows : list<list<str>>, feature_cols : list<i
     (features, targets)
 }
 
-pub def matrix_col_mean(X_flat : list<f64>, n_features : i64, col : i64) -> f64 {
+pub def matrix_col_mean(X_flat : &list<f64>, n_features : i64, col : i64) -> f64 {
     val n = list_len(X_flat) / n_features;
     if n == 0 {
         0.0
@@ -182,7 +184,7 @@ pub def matrix_col_mean(X_flat : list<f64>, n_features : i64, col : i64) -> f64 
     }
 }
 
-pub def matrix_col_std(X_flat : list<f64>, n_features : i64, col : i64) -> f64 {
+pub def matrix_col_std(X_flat : &list<f64>, n_features : i64, col : i64) -> f64 {
     val n = list_len(X_flat) / n_features;
     if n == 0 {
         0.0
@@ -197,22 +199,31 @@ pub def matrix_col_std(X_flat : list<f64>, n_features : i64, col : i64) -> f64 {
     }
 }
 
-pub def standardize_matrix(X_flat : list<f64>, n_features : i64) -> list<f64> {
+pub def standardize_matrix(X_flat : &list<f64>, n_features : i64) -> list<f64> {
     val out : list<f64> = list();
     val n = list_len(X_flat) / n_features;
+    val means : list<f64> = list();
+    val stds : list<f64> = list();
+    for j in 0 .. n_features {
+        list_push(means, matrix_col_mean(X_flat, n_features, j));
+        list_push(stds, matrix_col_std(X_flat, n_features, j));
+    }
     for i in 0 .. n {
         for j in 0 .. n_features {
-            val m = matrix_col_mean(X_flat, n_features, j);
-            val s = matrix_col_std(X_flat, n_features, j);
             val raw = list_get(X_flat, i * n_features + j);
-            val x = if s > 0.000001 { (raw - m) / s } else { 0.0 };
-            list_push(out, x);
+            list_push(out, standard_score(raw, list_get(means, j), list_get(stds, j)));
         }
     }
     out
 }
 
-pub def matrix_row(X_flat : list<f64>, n_features : i64, row_idx : i64) -> list<f64> {
+// (x - mean) / std, or 0 for values that are all the same: their spread is
+// then no more than what rounding leaves, whatever the size of the values.
+def standard_score(x : f64, mean : f64, std : f64) -> f64 {
+    if std > abs(mean) * 1.0e-12 { (x - mean) / std } else { 0.0 }
+}
+
+pub def matrix_row(X_flat : &list<f64>, n_features : i64, row_idx : i64) -> list<f64> {
     val row : list<f64> = list();
     for j in 0 .. n_features {
         list_push(row, list_get(X_flat, row_idx * n_features + j));
@@ -220,7 +231,7 @@ pub def matrix_row(X_flat : list<f64>, n_features : i64, row_idx : i64) -> list<
     row
 }
 
-pub def dot(a : list<f64>, b : list<f64>) -> f64 {
+pub def dot(a : &list<f64>, b : &list<f64>) -> f64 {
     var s = 0.0;
     for i in 0 .. list_len(a) {
         s = s + list_get(a, i) * list_get(b, i);
@@ -228,7 +239,7 @@ pub def dot(a : list<f64>, b : list<f64>) -> f64 {
     s
 }
 
-pub def vec_add(a : list<f64>, b : list<f64>) -> list<f64> {
+pub def vec_add(a : &list<f64>, b : &list<f64>) -> list<f64> {
     val out : list<f64> = list();
     for i in 0 .. list_len(a) {
         list_push(out, list_get(a, i) + list_get(b, i));
@@ -236,7 +247,7 @@ pub def vec_add(a : list<f64>, b : list<f64>) -> list<f64> {
     out
 }
 
-pub def vec_sub(a : list<f64>, b : list<f64>) -> list<f64> {
+pub def vec_sub(a : &list<f64>, b : &list<f64>) -> list<f64> {
     val out : list<f64> = list();
     for i in 0 .. list_len(a) {
         list_push(out, list_get(a, i) - list_get(b, i));
@@ -244,7 +255,7 @@ pub def vec_sub(a : list<f64>, b : list<f64>) -> list<f64> {
     out
 }
 
-pub def vec_scale(v : list<f64>, s : f64) -> list<f64> {
+pub def vec_scale(v : &list<f64>, s : f64) -> list<f64> {
     val out : list<f64> = list();
     for i in 0 .. list_len(v) {
         list_push(out, list_get(v, i) * s);
@@ -252,11 +263,11 @@ pub def vec_scale(v : list<f64>, s : f64) -> list<f64> {
     out
 }
 
-pub def norm(v : list<f64>) -> f64 {
+pub def norm(v : &list<f64>) -> f64 {
     sqrt(dot(v, v))
 }
 
-pub def vec_mean(v : list<f64>) -> f64 {
+pub def vec_mean(v : &list<f64>) -> f64 {
     val n = list_len(v);
     if n == 0 {
         0.0
@@ -269,7 +280,7 @@ pub def vec_mean(v : list<f64>) -> f64 {
     }
 }
 
-pub def vec_var(v : list<f64>) -> f64 {
+pub def vec_var(v : &list<f64>) -> f64 {
     val n = list_len(v);
     if n == 0 {
         0.0
@@ -284,22 +295,17 @@ pub def vec_var(v : list<f64>) -> f64 {
     }
 }
 
-pub def vec_std(v : list<f64>) -> f64 {
+pub def vec_std(v : &list<f64>) -> f64 {
     sqrt(vec_var(v))
 }
 
-pub def standardize(v : list<f64>) -> list<f64> {
+pub def standardize(v : &list<f64>) -> list<f64> {
     val m = vec_mean(v);
     val s = vec_std(v);
     val n = list_len(v);
     val out : list<f64> = list();
     for i in 0 .. n {
-        val x = if s > 0.000001 {
-            (list_get(v, i) - m) / s
-        } else {
-            0.0
-        };
-        list_push(out, x);
+        list_push(out, standard_score(list_get(v, i), m, s));
     }
     out
 }
@@ -330,6 +336,9 @@ pub def leaky_relu(x : f64, alpha : f64) -> f64 {
 }
 
 pub def tanh_act(x : f64) -> f64 {
+    // Past 20 the answer is 1 to the last digit, and exp soon is infinite.
+    if x > 20.0 { return 1.0 }
+    if x < -20.0 { return -1.0 }
     val ex = exp(x);
     val enx = exp(0.0 - x);
     (ex - enx) / (ex + enx)
@@ -344,7 +353,7 @@ pub def tanh_deriv_from_output(y : f64) -> f64 {
     1.0 - y * y
 }
 
-pub def softmax(v : list<f64>) -> list<f64> {
+pub def softmax(v : &list<f64>) -> list<f64> {
     val n = list_len(v);
     if n == 0 {
         val empty : list<f64> = list();
@@ -374,7 +383,7 @@ pub def softmax(v : list<f64>) -> list<f64> {
     }
 }
 
-pub def mse(pred : list<f64>, target : list<f64>) -> f64 {
+pub def mse(pred : &list<f64>, target : &list<f64>) -> f64 {
     val n = list_len(pred);
     if n == 0 {
         0.0
@@ -388,7 +397,7 @@ pub def mse(pred : list<f64>, target : list<f64>) -> f64 {
     }
 }
 
-pub def binary_cross_entropy(pred : list<f64>, target : list<f64>) -> f64 {
+pub def binary_cross_entropy(pred : &list<f64>, target : &list<f64>) -> f64 {
     val n = list_len(pred);
     if n == 0 {
         0.0
@@ -404,7 +413,7 @@ pub def binary_cross_entropy(pred : list<f64>, target : list<f64>) -> f64 {
     }
 }
 
-pub def cross_entropy(pred : list<f64>, target : list<f64>) -> f64 {
+pub def cross_entropy(pred : &list<f64>, target : &list<f64>) -> f64 {
     val n = list_len(pred);
     if n == 0 {
         0.0
@@ -419,7 +428,7 @@ pub def cross_entropy(pred : list<f64>, target : list<f64>) -> f64 {
     }
 }
 
-pub def mae(pred : list<f64>, target : list<f64>) -> f64 {
+pub def mae(pred : &list<f64>, target : &list<f64>) -> f64 {
     val n = list_len(pred);
     if n == 0 {
         0.0
@@ -432,7 +441,7 @@ pub def mae(pred : list<f64>, target : list<f64>) -> f64 {
     }
 }
 
-pub def sgd_update(params : list<f64>, grads : list<f64>, lr : f64) -> list<f64> {
+pub def sgd_update(params : &list<f64>, grads : &list<f64>, lr : f64) -> list<f64> {
     val out : list<f64> = list();
     for i in 0 .. list_len(params) {
         list_push(out, list_get(params, i) - lr * list_get(grads, i));
@@ -440,7 +449,7 @@ pub def sgd_update(params : list<f64>, grads : list<f64>, lr : f64) -> list<f64>
     out
 }
 
-pub def sgd_momentum_update(params : list<f64>, grads : list<f64>, velocity : list<f64>, lr : f64, momentum : f64) -> (list<f64>, list<f64>) {
+pub def sgd_momentum_update(params : &list<f64>, grads : &list<f64>, velocity : &list<f64>, lr : f64, momentum : f64) -> (list<f64>, list<f64>) {
     val new_params : list<f64> = list();
     val new_vel : list<f64> = list();
     for i in 0 .. list_len(params) {
@@ -451,7 +460,7 @@ pub def sgd_momentum_update(params : list<f64>, grads : list<f64>, velocity : li
     (new_params, new_vel)
 }
 
-pub def adam_update(params : list<f64>, grads : list<f64>, m1 : list<f64>, m2 : list<f64>, lr : f64, beta1 : f64, beta2 : f64, eps : f64, t : i64) -> (list<f64>, list<f64>, list<f64>) {
+pub def adam_update(params : &list<f64>, grads : &list<f64>, m1 : &list<f64>, m2 : &list<f64>, lr : f64, beta1 : f64, beta2 : f64, eps : f64, t : i64) -> (list<f64>, list<f64>, list<f64>) {
     val new_params : list<f64> = list();
     val new_m1 : list<f64> = list();
     val new_m2 : list<f64> = list();
@@ -471,7 +480,7 @@ pub def adam_update(params : list<f64>, grads : list<f64>, m1 : list<f64>, m2 : 
     (new_params, new_m1, new_m2)
 }
 
-pub def zeros_like(v : list<f64>) -> list<f64> {
+pub def zeros_like(v : &list<f64>) -> list<f64> {
     val out : list<f64> = list();
     for _ in 0 .. list_len(v) {
         list_push(out, 0.0);
@@ -479,7 +488,7 @@ pub def zeros_like(v : list<f64>) -> list<f64> {
     out
 }
 
-pub def dense_forward(weights : list<f64>, biases : list<f64>, inp : list<f64>, n_in : i64, n_out : i64) -> list<f64> {
+pub def dense_forward(weights : &list<f64>, biases : &list<f64>, inp : &list<f64>, n_in : i64, n_out : i64) -> list<f64> {
     val out : list<f64> = list();
     for o in 0 .. n_out {
         var s = list_get(biases, o);
@@ -491,7 +500,7 @@ pub def dense_forward(weights : list<f64>, biases : list<f64>, inp : list<f64>, 
     out
 }
 
-pub def apply_relu(v : list<f64>) -> list<f64> {
+pub def apply_relu(v : &list<f64>) -> list<f64> {
     val out : list<f64> = list();
     for i in 0 .. list_len(v) {
         list_push(out, relu(list_get(v, i)));
@@ -499,7 +508,7 @@ pub def apply_relu(v : list<f64>) -> list<f64> {
     out
 }
 
-pub def apply_sigmoid(v : list<f64>) -> list<f64> {
+pub def apply_sigmoid(v : &list<f64>) -> list<f64> {
     val out : list<f64> = list();
     for i in 0 .. list_len(v) {
         list_push(out, sigmoid(list_get(v, i)));
@@ -507,7 +516,7 @@ pub def apply_sigmoid(v : list<f64>) -> list<f64> {
     out
 }
 
-pub def apply_tanh(v : list<f64>) -> list<f64> {
+pub def apply_tanh(v : &list<f64>) -> list<f64> {
     val out : list<f64> = list();
     for i in 0 .. list_len(v) {
         list_push(out, tanh_act(list_get(v, i)));
@@ -533,7 +542,7 @@ pub def zero_bias(n : i64) -> list<f64> {
     b
 }
 
-pub def accuracy(pred : list<i64>, target : list<i64>) -> f64 {
+pub def accuracy(pred : &list<i64>, target : &list<i64>) -> f64 {
     val n = list_len(pred);
     if n == 0 {
         0.0
@@ -548,7 +557,7 @@ pub def accuracy(pred : list<i64>, target : list<i64>) -> f64 {
     }
 }
 
-pub def r2_score(pred : list<f64>, target : list<f64>) -> f64 {
+pub def r2_score(pred : &list<f64>, target : &list<f64>) -> f64 {
     val n = list_len(pred);
     if n == 0 {
         0.0
@@ -562,15 +571,16 @@ pub def r2_score(pred : list<f64>, target : list<f64>) -> f64 {
             ss_res = ss_res + d * d;
             ss_tot = ss_tot + dt * dt;
         }
-        if ss_tot < 0.000001 {
-            1.0
+        // Targets that are all the same: only a perfect prediction explains them.
+        if ss_tot == 0.0 {
+            if ss_res == 0.0 { 1.0 } else { 0.0 }
         } else {
             1.0 - ss_res / ss_tot
         }
     }
 }
 
-pub def confusion_matrix_binary(pred : list<i64>, target : list<i64>) -> (i64, i64, i64, i64) {
+pub def confusion_matrix_binary(pred : &list<i64>, target : &list<i64>) -> (i64, i64, i64, i64) {
     var tp = 0;
     var fp = 0;
     var tn = 0;
@@ -631,7 +641,7 @@ pub def min_max_normalize(v : list<f64>) -> list<f64> {
         val range = mx - mn;
         val out : list<f64> = list();
         for i in 0 .. n {
-            val norm_val = if range < 0.000001 { 0.0 } else { (list_get(v, i) - mn) / range };
+            val norm_val = if range <= 0.0 { 0.0 } else { (list_get(v, i) - mn) / range };
             list_push(out, norm_val);
         }
         out
@@ -657,7 +667,7 @@ pub def shuffle_indices(n : i64) -> list<i64> effect random {
     idx
 }
 
-pub def linear_regression_train(X : list<f64>, y : list<f64>, lr : f64, epochs : i64) -> (f64, f64) {
+pub def linear_regression_train(X : &list<f64>, y : &list<f64>, lr : f64, epochs : i64) -> (f64, f64) {
     val n = list_len(X);
     var w = 0.0;
     var b = 0.0;
@@ -685,7 +695,7 @@ pub def linear_predict(w : f64, b : f64, x : f64) -> f64 {
     w * x + b
 }
 
-pub def linreg_train(X_flat : list<f64>, y : list<f64>, n_features : i64, lr : f64, epochs : i64) -> list<f64> {
+pub def linreg_train(X_flat : &list<f64>, y : &list<f64>, n_features : i64, lr : f64, epochs : i64) -> list<f64> {
     val n = list_len(y);
     val weights : list<f64> = list();
     for _ in 0 .. (n_features + 1) {
@@ -712,7 +722,7 @@ pub def linreg_train(X_flat : list<f64>, y : list<f64>, n_features : i64, lr : f
             list_set(grads, n_features, gb);
         }
 
-        val nf = n to f64;
+        val nf = (if n > 0 { n } else { 1 }) to f64;
         for j in 0 .. (n_features + 1) {
             val w = list_get(weights, j) - lr * list_get(grads, j) / nf;
             list_set(weights, j, w);
@@ -722,7 +732,7 @@ pub def linreg_train(X_flat : list<f64>, y : list<f64>, n_features : i64, lr : f
     weights
 }
 
-pub def linreg_predict(weights : list<f64>, x_row : list<f64>) -> f64 {
+pub def linreg_predict(weights : &list<f64>, x_row : &list<f64>) -> f64 {
     val n = list_len(x_row);
     var s = list_get(weights, n);
     for j in 0 .. n {
@@ -731,7 +741,7 @@ pub def linreg_predict(weights : list<f64>, x_row : list<f64>) -> f64 {
     s
 }
 
-pub def logreg_train(X_flat : list<f64>, y : list<f64>, n_features : i64, lr : f64, epochs : i64) -> list<f64> {
+pub def logreg_train(X_flat : &list<f64>, y : &list<f64>, n_features : i64, lr : f64, epochs : i64) -> list<f64> {
     val n = list_len(y);
     val weights : list<f64> = list();
     for _ in 0 .. (n_features + 1) {
@@ -759,7 +769,7 @@ pub def logreg_train(X_flat : list<f64>, y : list<f64>, n_features : i64, lr : f
             list_set(grads, n_features, gb);
         }
 
-        val nf = n to f64;
+        val nf = (if n > 0 { n } else { 1 }) to f64;
         for j in 0 .. (n_features + 1) {
             val w = list_get(weights, j) - lr * list_get(grads, j) / nf;
             list_set(weights, j, w);
@@ -769,7 +779,7 @@ pub def logreg_train(X_flat : list<f64>, y : list<f64>, n_features : i64, lr : f
     weights
 }
 
-pub def logreg_predict_prob(weights : list<f64>, x_row : list<f64>) -> f64 {
+pub def logreg_predict_prob(weights : &list<f64>, x_row : &list<f64>) -> f64 {
     val n = list_len(x_row);
     var z = list_get(weights, n);
     for j in 0 .. n {
@@ -778,11 +788,11 @@ pub def logreg_predict_prob(weights : list<f64>, x_row : list<f64>) -> f64 {
     sigmoid(z)
 }
 
-pub def logreg_predict(weights : list<f64>, x_row : list<f64>, threshold : f64) -> i64 {
+pub def logreg_predict(weights : &list<f64>, x_row : &list<f64>, threshold : f64) -> i64 {
     if logreg_predict_prob(weights, x_row) >= threshold { 1 } else { 0 }
 }
 
-pub def euclidean_dist(a : list<f64>, b : list<f64>) -> f64 {
+pub def euclidean_dist(a : &list<f64>, b : &list<f64>) -> f64 {
     val n = list_len(a);
     var s = 0.0;
     for i in 0 .. n {
@@ -792,7 +802,9 @@ pub def euclidean_dist(a : list<f64>, b : list<f64>) -> f64 {
     sqrt(s)
 }
 
-pub def knn_predict(X_flat : list<f64>, y_train : list<i64>, n_features : i64, x_query : list<f64>, k : i64) -> i64 {
+/// The class (0 or 1) that most of the `k` nearest rows have; 1 when tied.
+/// All rows vote when there are fewer than `k`.
+pub def knn_predict(X_flat : &list<f64>, y_train : &list<i64>, n_features : i64, x_query : &list<f64>, k : i64) -> i64 {
     val n_train = list_len(y_train);
     val dists : list<f64> = list();
     for i in 0 .. n_train {
@@ -810,13 +822,13 @@ pub def knn_predict(X_flat : list<f64>, y_train : list<i64>, n_features : i64, x
 
     var class0 = 0;
     var class1 = 0;
-    for _ in 0 .. k {
-        var best_idx = 0;
-        var best_dist = 999999999.0;
+    for _ in 0 .. (if k < n_train { k } else { n_train }) {
+        var best_idx = -1;
+        var best_dist = 0.0;
         for i in 0 .. n_train {
             if list_get(used, i) == 0 {
                 val di = list_get(dists, i);
-                if di < best_dist {
+                if best_idx < 0 || di < best_dist {
                     best_dist = di;
                     best_idx = i;
                 }
@@ -838,7 +850,7 @@ pub def knn_predict(X_flat : list<f64>, y_train : list<i64>, n_features : i64, x
 // ---------------------------------------------------------------------------
 
 /// Computes a linear projection 1 step into the future using the last N elements of history.
-pub def predict_next_telemetry(history: list<f64>, window: i64) -> f64 {
+pub def predict_next_telemetry(history: &list<f64>, window: i64) -> f64 {
     val n = list_len(history)
     val w = if window > n { n } else { window }
     if w <= 0 { return 0.0 }
@@ -912,7 +924,7 @@ pub def model_health_new() -> ModelHealth {
     }
 }
 
-pub def model_health_observe(health: ModelHealth, succeeded: bool, latency_ms: i64, error: str, failure_limit: i64) -> ModelHealth {
+pub def model_health_observe(health: &ModelHealth, succeeded: bool, latency_ms: i64, error: &str, failure_limit: i64) -> ModelHealth {
     val next_failures = health.failures + if succeeded { 0 } else { 1 }
     val next_consecutive = if succeeded { 0 } else { health.consecutive_failures + 1 }
     return ModelHealth {
@@ -925,12 +937,12 @@ pub def model_health_observe(health: ModelHealth, succeeded: bool, latency_ms: i
     }
 }
 
-pub def model_health_error_rate(health: ModelHealth) -> f64 {
+pub def model_health_error_rate(health: &ModelHealth) -> f64 {
     if health.requests == 0 { return 0.0 }
     return (health.failures to f64) / (health.requests to f64)
 }
 
-pub def model_health_mean_latency_ms(health: ModelHealth) -> f64 {
+pub def model_health_mean_latency_ms(health: &ModelHealth) -> f64 {
     if health.requests == 0 { return 0.0 }
     return (health.total_latency_ms to f64) / (health.requests to f64)
 }
@@ -943,7 +955,7 @@ pub def model_registry_new() -> ModelRegistry {
     return ModelRegistry { names: names, versions: versions, backends: backends, paths: paths }
 }
 
-pub def model_registry_add(registry: ModelRegistry, name: str, version: str, backend: str, path: str) -> ModelRegistry {
+pub def model_registry_add(registry: ModelRegistry, name: &str, version: &str, backend: &str, path: &str) -> ModelRegistry {
     list_push(registry.names, name);
     list_push(registry.versions, version);
     list_push(registry.backends, backend);
@@ -951,7 +963,7 @@ pub def model_registry_add(registry: ModelRegistry, name: str, version: str, bac
     return registry
 }
 
-pub def model_registry_find(registry: ModelRegistry, name: str, version: str) -> i64 {
+pub def model_registry_find(registry: &ModelRegistry, name: &str, version: &str) -> i64 {
     for i in 0..list_len(registry.names) {
         if list_get(registry.names, i) == name && list_get(registry.versions, i) == version {
             return i
@@ -960,7 +972,7 @@ pub def model_registry_find(registry: ModelRegistry, name: str, version: str) ->
     return 0 - 1
 }
 
-pub def model_session_open(path: str, backend: str, model_name: str, version: str) -> result<ModelSession, str> effect ffi, fs, alloc {
+pub def model_session_open(path: &str, backend: &str, model_name: &str, version: &str) -> result<ModelSession, str> effect ffi, fs, alloc {
     val handle = if backend == "onnx" {
         onnx_load(path)
     } else if backend == "pytorch" {
@@ -983,29 +995,1090 @@ pub def model_session_open(path: str, backend: str, model_name: str, version: st
     })
 }
 
-pub def model_session_run(session: ModelSession, input: MLTensor) -> result<MLTensor, str> effect ffi, alloc {
-    if session.backend == "onnx" { return ok(onnx_run(session.handle, input)) }
-    if session.backend == "pytorch" { return ok(pytorch_run(session.handle, input)) }
-    if session.backend == "tensorflow" { return ok(tensorflow_run(session.handle, input)) }
-    return err(concat("unsupported model backend: ", session.backend))
+pub def model_session_run(session: &ModelSession, input: &MLTensor) -> result<MLTensor, str> effect ffi, alloc {
+    val out = if session.backend == "onnx" {
+        onnx_run(session.handle, input)
+    } else if session.backend == "pytorch" {
+        pytorch_run(session.handle, input)
+    } else if session.backend == "tensorflow" {
+        tensorflow_run(session.handle, input)
+    } else {
+        return err(concat("unsupported model backend: ", session.backend))
+    }
+    // The backends give no data and no shape when a run fails; a result with
+    // no elements still has a shape.
+    if list_len(out.0) == 0 && list_len(out.1) == 0 {
+        return err(concat("the model run failed: ", session.model_name))
+    }
+    return ok(out)
 }
 
-pub def model_session_run_batch(session: ModelSession, inputs: list<MLTensor>) -> result<list<MLTensor>, str> effect ffi, alloc {
-    if session.backend == "onnx" { return ok(onnx_run_multi(session.handle, inputs)) }
-    if session.backend == "pytorch" { return ok(pytorch_run_multi(session.handle, inputs)) }
-    if session.backend == "tensorflow" { return ok(tensorflow_run_multi(session.handle, inputs)) }
-    return err(concat("unsupported model backend: ", session.backend))
+pub def model_session_run_batch(session: &ModelSession, inputs: &list<MLTensor>) -> result<list<MLTensor>, str> effect ffi, alloc {
+    val out = if session.backend == "onnx" {
+        onnx_run_multi(session.handle, inputs)
+    } else if session.backend == "pytorch" {
+        pytorch_run_multi(session.handle, inputs)
+    } else if session.backend == "tensorflow" {
+        tensorflow_run_multi(session.handle, inputs)
+    } else {
+        return err(concat("unsupported model backend: ", session.backend))
+    }
+    if list_len(out) == 0 { return err(concat("the model run failed: ", session.model_name)) }
+    return ok(out)
 }
 
-pub def model_session_train_step(session: ModelSession, inputs: list<MLTensor>, targets: list<MLTensor>, learning_rate: f64) -> result<f64, str> effect ffi, alloc {
+pub def model_session_train_step(session: &ModelSession, inputs: &list<MLTensor>, targets: &list<MLTensor>, learning_rate: f64) -> result<f64, str> effect ffi, alloc {
     if session.backend != "pytorch" { return err("training requires the PyTorch backend") }
-    return ok(pytorch_train_step(session.handle, inputs, targets, learning_rate))
+    val loss = pytorch_train_step(session.handle, inputs, targets, learning_rate)
+    // Not a number: the step failed, or the training no longer converges.
+    if loss != loss { return err(concat("the training step gave no loss: ", session.model_name)) }
+    return ok(loss)
 }
 
-pub def model_session_close(session: ModelSession) -> i64 effect ffi {
+pub def model_session_close(session: &ModelSession) -> i64 effect ffi {
     if session.backend == "onnx" { return onnx_free(session.handle) }
     if session.backend == "pytorch" { return pytorch_free(session.handle) }
     if session.backend == "tensorflow" { return tensorflow_free(session.handle) }
     return 0 - 1
 }
 
+// ---------------------------------------------------------------------------
+// Rows, folds and scores
+// ---------------------------------------------------------------------------
+//
+// A table is one list, row after row, as everywhere in this module.
+
+def table_rows(x: &list<f64>, n_features: i64, others: i64, what: &str) -> i64 effect alloc, throw {
+    assert(n_features > 0 && len(x) % n_features == 0, "the table does not divide into rows of " + to_str(n_features))
+    val rows = len(x) / n_features
+    assert(others < 0 || others == rows, "there are " + to_str(rows) + " rows and " + to_str(others) + " " + what)
+    for v in x { assert(v - v == 0.0, "the table holds a value that is not a finite number") }
+    rows
+}
+
+/// The rows of a table that `rows` names, in that order.
+pub def take_rows(x: &list<f64>, n_features: i64, rows: &list<i64>) -> list<f64> effect alloc {
+    val out: list<f64> = list()
+    for r in rows { for j in 0..n_features { list_push(out, x[r * n_features + j]); } }
+    out
+}
+
+/// Cross-validation: `folds` ways to divide `n` rows, each as (rows to train
+/// on, rows to test on). Every row is tested once. The order is random.
+pub def cross_validation(n: i64, folds: i64) -> list<(list<i64>, list<i64>)> effect alloc, random, throw {
+    assert(folds >= 2 && folds <= n, "there must be 2 folds or more, and a row for each")
+    val order = shuffle_indices(n)
+    val out: list<(list<i64>, list<i64>)> = list()
+    for fold in 0..folds {
+        val train: list<i64> = list()
+        val test: list<i64> = list()
+        for i in 0..n { if i % folds == fold { list_push(test, order[i]); } else { list_push(train, order[i]); } }
+        list_push(out, (train, test));
+    }
+    out
+}
+
+/// How often each pair occurs: `m[actual][predicted]`, for classes from 0.
+pub def confusion_matrix(pred: &list<i64>, target: &list<i64>, n_classes: i64) -> list<list<i64>> effect alloc, throw {
+    assert(len(pred) == len(target), "as many predictions as targets")
+    val out: list<list<i64>> = list()
+    for _ in 0..n_classes {
+        val row: list<i64> = list()
+        for _ in 0..n_classes { list_push(row, 0); }
+        list_push(out, row);
+    }
+    for i in 0..len(pred) { list_set(out[target[i]], pred[i], out[target[i]][pred[i]] + 1); }
+    out
+}
+
+// The places of the values from the smallest up; equal values keep their order.
+def sorted_places(values: &list<f64>) -> list<i64> effect alloc {
+    val n = len(values)
+    var from: list<i64> = list()
+    for i in 0..n { list_push(from, i); }
+    var width = 1
+    while width < n {
+        val to: list<i64> = list()
+        var start = 0
+        while start < n {
+            val middle = min(start + width, n)
+            val stop = min(start + 2 * width, n)
+            var a = start
+            var b = middle
+            while a < middle || b < stop {
+                if b >= stop || (a < middle && values[from[a]] <= values[from[b]]) {
+                    list_push(to, from[a]);
+                    a = a + 1
+                } else {
+                    list_push(to, from[b]);
+                    b = b + 1
+                }
+            }
+            start = stop
+        }
+        from = to
+        width = 2 * width
+    }
+    from
+}
+
+/// The area under the ROC curve: how likely a row of class 1 scores higher than
+/// a row of class 0, where a tie counts half. 0.5 is a guess, 1 is perfect; NaN
+/// when a class has no rows.
+pub def roc_auc(scores: &list<f64>, labels: &list<i64>) -> f64 effect alloc, throw {
+    assert(len(scores) == len(labels), "as many scores as labels")
+    val order = sorted_places(scores)
+    var below = 0.0
+    var wins = 0.0
+    var ones = 0.0
+    var i = 0
+    while i < len(order) {
+        var zeros_here = 0.0
+        var ones_here = 0.0
+        val score = scores[order[i]]
+        while i < len(order) && scores[order[i]] == score {
+            if labels[order[i]] == 1 { ones_here = ones_here + 1.0 } else { zeros_here = zeros_here + 1.0 }
+            i = i + 1
+        }
+        wins = wins + ones_here * (below + zeros_here / 2.0)
+        below = below + zeros_here
+        ones = ones + ones_here
+    }
+    if ones == 0.0 || below == 0.0 { 0.0 / 0.0 } else { wins / (ones * below) }
+}
+
+/// The mean of -log(probability given to the true class); 0 is perfect.
+/// Probabilities below 1e-15 count as that.
+pub def log_loss(probabilities: &list<list<f64>>, labels: &list<i64>) -> f64 effect alloc, throw {
+    assert(len(probabilities) == len(labels) && len(labels) > 0, "a list of probabilities for each label")
+    var sum = 0.0
+    for i in 0..len(labels) { sum = sum - log(max(1.0e-15, probabilities[i][labels[i]])) }
+    sum / to_f64(len(labels))
+}
+
+// ---------------------------------------------------------------------------
+// Linear regression without steps: least squares by Householder reflections
+// ---------------------------------------------------------------------------
+
+/// The weights, and last the constant, that give the least sum of squared
+/// errors plus `l2` times the sum of the squared weights (ridge regression,
+/// Hoerl and Kennard 1970; 0 for plain least squares). Use the result with
+/// `linreg_predict`. An error when `l2` is 0 and the rows do not settle the
+/// weights: too few of them, or a column that others already give.
+pub def ridge_fit(x: &list<f64>, y: &list<f64>, n_features: i64, l2: f64) -> result<list<f64>, str> effect alloc, throw {
+    val n = table_rows(x, n_features, len(y), "targets")
+    val d = n_features
+    if n == 0 { return err("there are no rows") }
+    if l2 < 0.0 { return err("l2 cannot be negative") }
+    val means: list<f64> = list()
+    val y_mean = vec_mean(y)
+    for j in 0..d { list_push(means, matrix_col_mean(x, d, j)); }
+    // One list per column; ridge regression adds a row of sqrt(l2) for each.
+    val rows = n + d
+    val columns: list<list<f64>> = list()
+    for j in 0..d {
+        val c: list<f64> = list()
+        for i in 0..n { list_push(c, x[i * d + j] - means[j]); }
+        for i in 0..d { list_push(c, if i == j { sqrt(l2) } else { 0.0 }); }
+        list_push(columns, c);
+    }
+    val t: list<f64> = list()
+    for i in 0..n { list_push(t, y[i] - y_mean); }
+    for _ in 0..d { list_push(t, 0.0); }
+    val diagonal: list<f64> = list()
+    for j in 0..d {
+        val c = columns[j]
+        val size = norm(c)
+        var below = 0.0
+        for i in j..rows { below = below + c[i] * c[i] }
+        val length = sqrt(below)
+        if length <= size * 1.0e-11 || length == 0.0 {
+            return err("the rows do not settle the weight of column " + to_str(j) + "; use an l2 above 0")
+        }
+        val r = if c[j] > 0.0 { -length } else { length }
+        list_push(diagonal, r);
+        list_set(c, j, c[j] - r);
+        val scale = below - r * (c[j] + r)
+        for q in j + 1..d { reflect_column(c, &mut columns[q], j, scale); }
+        reflect_column(c, &mut t, j, scale);
+    }
+    val weights: list<f64> = list()
+    for _ in 0..d { list_push(weights, 0.0); }
+    for back in 0..d {
+        val j = d - 1 - back
+        var v = t[j]
+        for q in j + 1..d { v = v - columns[q][j] * weights[q] }
+        list_set(weights, j, v / diagonal[j]);
+    }
+    list_push(weights, y_mean - dot(means, weights));
+    ok(weights)
+}
+
+def reflect_column(v: &list<f64>, column: &mut list<f64>, first: i64, scale: f64) -> unit {
+    var s = 0.0
+    for i in first..len(v) { s = s + v[i] * column[i] }
+    val f = s / scale
+    for i in first..len(v) { list_set(column, i, column[i] - f * v[i]); }
+}
+
+// ---------------------------------------------------------------------------
+// Groups: k-means, with the k-means++ start (Arthur and Vassilvitskii 2007)
+// ---------------------------------------------------------------------------
+
+/// Groups found by `kmeans_fit`. `spread` is the sum of the squared distances of
+/// the rows to their centers.
+pub record KMeans { centers: list<list<f64>>, groups: list<i64>, spread: f64 }
+
+def squared_distance(x: &list<f64>, row: i64, center: &list<f64>) -> f64 {
+    val d = len(center)
+    var s = 0.0
+    for j in 0..d {
+        val e = x[row * d + j] - center[j]
+        s = s + e * e
+    }
+    s
+}
+
+/// Divides the rows into `k` groups around centers, `starts` times from other
+/// centers, and gives the best division found. The columns should have similar
+/// sizes: see `standardize_matrix`.
+pub def kmeans_fit(x: &list<f64>, n_features: i64, k: i64, starts: i64) -> KMeans effect alloc, random, throw {
+    val n = table_rows(x, n_features, -1, "")
+    assert(k > 0 && k <= n && starts > 0, "there must be a row for each group")
+    var best = kmeans_once(x, n_features, n, k)
+    for _ in 1..starts {
+        val next = kmeans_once(x, n_features, n, k)
+        if next.spread < best.spread { best = next }
+    }
+    best
+}
+
+def kmeans_once(x: &list<f64>, d: i64, n: i64, k: i64) -> KMeans effect alloc, random, throw {
+    val centers: list<list<f64>> = list(matrix_row(x, d, random_range(0, n)))
+    val near: list<f64> = list()
+    for i in 0..n { list_push(near, squared_distance(x, i, centers[0])); }
+    while len(centers) < k {
+        var total = 0.0
+        for v in near { total = total + v }
+        var left = random() * total
+        var chosen = -1
+        for i in 0..n {
+            if near[i] > 0.0 && (chosen < 0 || left > 0.0) { chosen = i }
+            left = left - near[i]
+        }
+        // All rows lie on centers already: any row will do.
+        val center = matrix_row(x, d, if chosen < 0 { random_range(0, n) } else { chosen })
+        for i in 0..n { list_set(near, i, min(near[i], squared_distance(x, i, center))); }
+        list_push(centers, center);
+    }
+    val groups: list<i64> = list()
+    for _ in 0..n { list_push(groups, -1); }
+    var spread = 0.0
+    for _ in 0..300 {
+        var changed = false
+        spread = 0.0
+        for i in 0..n {
+            var g = 0
+            var least = squared_distance(x, i, centers[0])
+            for c in 1..k {
+                val e = squared_distance(x, i, centers[c])
+                if e < least {
+                    least = e
+                    g = c
+                }
+            }
+            if groups[i] != g {
+                changed = true
+                list_set(groups, i, g);
+            }
+            list_set(near, i, least);
+            spread = spread + least
+        }
+        if !changed { break }
+        for c in 0..k {
+            val sums = zero_bias(d)
+            var count = 0
+            for i in 0..n {
+                if groups[i] == c {
+                    count = count + 1
+                    for j in 0..d { list_set(sums, j, sums[j] + x[i * d + j]); }
+                }
+            }
+            if count > 0 { list_set(centers, c, vec_scale(sums, 1.0 / to_f64(count))); } else {
+                // A group without rows moves to the row farthest from its center.
+                var far = 0
+                for i in 1..n { if near[i] > near[far] { far = i } }
+                list_set(centers, c, matrix_row(x, d, far));
+                list_set(near, far, 0.0);
+            }
+        }
+    }
+    KMeans { centers: centers, groups: groups, spread: spread }
+}
+
+/// The group whose center is nearest to a row.
+pub def kmeans_group(model: &KMeans, row: &list<f64>) -> i64 {
+    var g = 0
+    for c in 1..len(model.centers) {
+        if squared_distance(row, 0, model.centers[c]) < squared_distance(row, 0, model.centers[g]) { g = c }
+    }
+    g
+}
+
+// ---------------------------------------------------------------------------
+// Principal components, by Jacobi rotations of the covariance matrix
+// ---------------------------------------------------------------------------
+
+/// Directions in which the rows vary, the largest variance first.
+pub record Pca { means: list<f64>, directions: list<list<f64>>, variances: list<f64> }
+
+/// Finds the principal components of a table with 2 rows or more. The columns
+/// should have similar sizes: see `standardize_matrix`.
+pub def pca_fit(x: &list<f64>, n_features: i64) -> Pca effect alloc, throw {
+    val n = table_rows(x, n_features, -1, "")
+    assert(n >= 2, "there must be 2 rows or more")
+    val d = n_features
+    val means: list<f64> = list()
+    for j in 0..d { list_push(means, matrix_col_mean(x, d, j)); }
+    val a = zero_bias(d * d)
+    for p in 0..d {
+        for q in p..d {
+            var s = 0.0
+            for i in 0..n { s = s + (x[i * d + p] - means[p]) * (x[i * d + q] - means[q]) }
+            list_set(a, p * d + q, s / to_f64(n - 1));
+            list_set(a, q * d + p, s / to_f64(n - 1));
+        }
+    }
+    val (variances, directions) = symmetric_eigen(a, d)
+    for c in 0..d { list_set(variances, c, max(0.0, variances[c])); }
+    Pca { means: means, directions: directions, variances: variances }
+}
+
+/// The eigenvalues of a symmetric `n` by `n` matrix (row after row), the largest
+/// first, and for each its direction, of length 1. The largest number of a
+/// direction is positive.
+pub def symmetric_eigen(matrix: &list<f64>, n: i64) -> (list<f64>, list<list<f64>>) effect alloc, throw {
+    val d = n
+    assert(len(matrix) == n * n, "the matrix has " + to_str(n) + " rows and columns")
+    val a = matrix.clone()
+    val v = zero_bias(d * d)
+    for p in 0..d { list_set(v, p * d + p, 1.0); }
+    for _ in 0..60 {
+        var off = 0.0
+        var all = 0.0
+        for p in 0..d {
+            for q in 0..d {
+                all = all + a[p * d + q] * a[p * d + q]
+                if p != q { off = off + a[p * d + q] * a[p * d + q] }
+            }
+        }
+        if off <= all * 1.0e-30 { break }
+        for p in 0..d { for q in p + 1..d { jacobi_rotate(&mut a, &mut v, d, p, q); } }
+    }
+    val found: list<f64> = list()
+    for p in 0..d { list_push(found, a[p * d + p]); }
+    val order = sorted_places(found)
+    val values: list<f64> = list()
+    val directions: list<list<f64>> = list()
+    for back in 0..d {
+        val c = order[d - 1 - back]
+        val direction: list<f64> = list()
+        for i in 0..d { list_push(direction, v[i * d + c]); }
+        var largest = 0
+        for i in 1..d { if abs(direction[i]) > abs(direction[largest]) + 1.0e-12 { largest = i } }
+        list_push(directions, vec_scale(direction, if direction[largest] < 0.0 { -1.0 } else { 1.0 }));
+        list_push(values, found[c]);
+    }
+    (values, directions)
+}
+
+def jacobi_rotate(a: &mut list<f64>, v: &mut list<f64>, d: i64, p: i64, q: i64) -> unit {
+    val apq = a[p * d + q]
+    if apq == 0.0 { return }
+    val theta = (a[q * d + q] - a[p * d + p]) / (2.0 * apq)
+    val t = (if theta < 0.0 { -1.0 } else { 1.0 }) / (abs(theta) + sqrt(theta * theta + 1.0))
+    val c = 1.0 / sqrt(t * t + 1.0)
+    val s = t * c
+    for i in 0..d {
+        val x = a[i * d + p]
+        val y = a[i * d + q]
+        list_set(a, i * d + p, c * x - s * y);
+        list_set(a, i * d + q, s * x + c * y);
+    }
+    for i in 0..d {
+        val x = a[p * d + i]
+        val y = a[q * d + i]
+        list_set(a, p * d + i, c * x - s * y);
+        list_set(a, q * d + i, s * x + c * y);
+        val m = v[i * d + p]
+        val w = v[i * d + q]
+        list_set(v, i * d + p, c * m - s * w);
+        list_set(v, i * d + q, s * m + c * w);
+    }
+}
+
+/// A row as distances along the first `count` directions.
+pub def pca_apply(model: &Pca, row: &list<f64>, count: i64) -> list<f64> effect alloc {
+    val centered = vec_sub(row, model.means)
+    val out: list<f64> = list()
+    for c in 0..count { list_push(out, dot(centered, model.directions[c])); }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Trees: random forests (Breiman 2001) and gradient boosting (Friedman 2001,
+// with the second-order gain and leaf values of XGBoost, Chen and Guestrin 2016)
+// ---------------------------------------------------------------------------
+
+/// How trees grow. A 0 takes the usual value.
+pub record TreeOptions {
+    /// Questions from the top to a leaf: 6 for boosting, no limit for forests.
+    depth: i64 = 0,
+    /// The fewest training rows in a leaf.
+    leaf_rows: i64 = 1,
+    /// Columns tried at each question, chosen at random. Forests: the square
+    /// root of their number for classes, a third for values. Boosting: all.
+    columns: i64 = 0,
+    /// Boosting: pulls leaf values to 0.
+    l2: f64 = 1.0,
+    /// Boosting: what a question must gain to be asked.
+    min_gain: f64 = 0.0,
+    /// Boosting: the share of the rows each tree sees, chosen at random.
+    row_share: f64 = 1.0,
+}
+
+/// One tree: at node `i`, a row with `row[column[i]] <= limit[i]` goes to node
+/// `below[i]`, any other to `above[i]`. A leaf has column -1 and its values.
+pub record Tree {
+    column: list<i64>,
+    limit: list<f64>,
+    below: list<i64>,
+    above: list<i64>,
+    values: list<list<f64>>,
+}
+
+/// What the sum of the trees means: a value, the log-odds of class 1, the
+/// logarithms of the class chances, or (in a forest) those chances themselves.
+pub choice TreeOutput { Value, LogOdds, Logits, Chances }
+
+/// A forest or a boosted model.
+pub record TreeModel {
+    trees: list<Tree>,
+    output: TreeOutput,
+    n_features: i64,
+    /// Added to the sum of the trees, which counts `rate` times.
+    start: list<f64>,
+    rate: f64,
+    /// How much each column helped; the sum is 1.
+    importance: list<f64>,
+    /// Forests: the error on rows that a tree had not seen: the share of wrong
+    /// classes, or the mean squared error. NaN for boosting.
+    unseen_error: f64,
+}
+
+record Growth {
+    x: list<f64>,
+    n_features: i64,
+    outputs: i64,
+    // Per row and output, the first and second derivative of the loss.
+    g: list<f64>,
+    h: list<f64>,
+    depth: i64,
+    leaf_rows: i64,
+    columns: i64,
+    l2: f64,
+    min_gain: f64,
+    gains: list<f64>,
+}
+
+record Split { gain: f64, column: i64, limit: f64 }
+
+def tree_value(tree: &Tree, x: &list<f64>, at: i64) -> list<f64> effect alloc {
+    var node = 0
+    while tree.column[node] >= 0 {
+        node = if x[at + tree.column[node]] <= tree.limit[node] { tree.below[node] } else { tree.above[node] }
+    }
+    tree.values[node].clone()
+}
+
+// The best question on one column, whose rows come from the smallest value up.
+def best_split(w: &Growth, rows: &list<i64>, column: i64, g_all: &list<f64>, h_all: &list<f64>, best: Split) -> Split effect alloc {
+    val k = w.outputs
+    val n = len(rows)
+    val g_below = zero_bias(k)
+    val h_below = zero_bias(k)
+    var whole = 0.0
+    for c in 0..k { whole = whole + g_all[c] * g_all[c] / (h_all[c] + w.l2) }
+    var found = best
+    for i in 0..n - 1 {
+        val r = rows[i]
+        for c in 0..k {
+            list_set(g_below, c, g_below[c] + w.g[r * k + c]);
+            list_set(h_below, c, h_below[c] + w.h[r * k + c]);
+        }
+        val here = w.x[r * w.n_features + column]
+        val next = w.x[rows[i + 1] * w.n_features + column]
+        if here < next && i + 1 >= w.leaf_rows && n - i - 1 >= w.leaf_rows {
+            var parts = 0.0
+            for c in 0..k {
+                val g_above = g_all[c] - g_below[c]
+                parts = parts + g_below[c] * g_below[c] / (h_below[c] + w.l2) + g_above * g_above / (h_all[c] - h_below[c] + w.l2)
+            }
+            val gain = 0.5 * (parts - whole) - w.min_gain
+            // What rounding alone can give is no gain.
+            if gain > found.gain && gain > whole * 1.0e-14 {
+                val middle = here + (next - here) / 2.0
+                found = Split { gain: gain, column: column, limit: if middle < next { middle } else { here } }
+            }
+        }
+    }
+    found
+}
+
+// Grows a node from its rows, given once for each column in the order of its
+// values, and gives the place of the node.
+def grow(w: &mut Growth, tree: &mut Tree, orders: &list<list<i64>>, level: i64) -> i64 effect alloc, random {
+    val k = w.outputs
+    val d = w.n_features
+    val g_all = zero_bias(k)
+    val h_all = zero_bias(k)
+    for r in orders[0] {
+        for c in 0..k {
+            list_set(g_all, c, g_all[c] + w.g[r * k + c]);
+            list_set(h_all, c, h_all[c] + w.h[r * k + c]);
+        }
+    }
+    val node = len(tree.column)
+    val value: list<f64> = list()
+    for c in 0..k { list_push(value, -g_all[c] / (h_all[c] + w.l2)); }
+    list_push(tree.column, -1);
+    list_push(tree.limit, 0.0);
+    list_push(tree.below, -1);
+    list_push(tree.above, -1);
+    list_push(tree.values, value);
+    if level >= w.depth || len(orders[0]) < 2 * w.leaf_rows { return node }
+    var best = Split { gain: 0.0, column: -1, limit: 0.0 }
+    if w.columns >= d {
+        for j in 0..d { best = best_split(w, orders[j], j, g_all, h_all, best) }
+    } else {
+        // Columns with one value here do not count as tried.
+        var tried = 0
+        for j in shuffle_indices(d) {
+            if tried < w.columns {
+                val rows = orders[j]
+                if w.x[rows[0] * d + j] < w.x[rows[len(rows) - 1] * d + j] {
+                    tried = tried + 1
+                    best = best_split(w, rows, j, g_all, h_all, best)
+                }
+            }
+        }
+    }
+    if best.column < 0 { return node }
+    val low: list<list<i64>> = list()
+    val high: list<list<i64>> = list()
+    for order in orders {
+        val a: list<i64> = list()
+        val b: list<i64> = list()
+        for r in order { if w.x[r * d + best.column] <= best.limit { list_push(a, r); } else { list_push(b, r); } }
+        list_push(low, a);
+        list_push(high, b);
+    }
+    list_set(w.gains, best.column, w.gains[best.column] + best.gain);
+    list_set(tree.column, node, best.column);
+    list_set(tree.limit, node, best.limit);
+    val below = grow(w, tree, low, level + 1)
+    list_set(tree.below, node, below);
+    val above = grow(w, tree, high, level + 1)
+    list_set(tree.above, node, above);
+    node
+}
+
+def new_tree() -> Tree effect alloc { Tree { column: list(), limit: list(), below: list(), above: list(), values: list() } }
+
+def column_orders(x: &list<f64>, n: i64, d: i64) -> list<list<i64>> effect alloc {
+    val out: list<list<i64>> = list()
+    for j in 0..d {
+        val column: list<f64> = list()
+        for i in 0..n { list_push(column, x[i * d + j]); }
+        list_push(out, sorted_places(column));
+    }
+    out
+}
+
+def chosen_orders(orders: &list<list<i64>>, counts: &list<i64>) -> list<list<i64>> effect alloc {
+    val out: list<list<i64>> = list()
+    for order in orders {
+        val kept: list<i64> = list()
+        for r in order { if counts[r] > 0 { list_push(kept, r); } }
+        list_push(out, kept);
+    }
+    out
+}
+
+def shares(gains: &list<f64>) -> list<f64> effect alloc {
+    var total = 0.0
+    for v in gains { total = total + v }
+    vec_scale(gains, if total > 0.0 { 1.0 / total } else { 0.0 })
+}
+
+// `y` holds `outputs` numbers for each row; the leaves give their means.
+def forest_fit(x: &list<f64>, y: &list<f64>, d: i64, outputs: i64, n_trees: i64, options: &TreeOptions, output: TreeOutput) -> TreeModel effect alloc, random, throw {
+    val n = len(x) / d
+    assert(n > 0 && n_trees > 0, "a forest needs rows and trees")
+    val orders = column_orders(x, n, d)
+    val usual = if outputs > 1 { sqrt(to_f64(d)) to i64 } else { d / 3 }
+    val gains = zero_bias(d)
+    val trees: list<Tree> = list()
+    val sums = zero_bias(n * outputs)
+    val unseen = zero_bias(n)
+    for _ in 0..n_trees {
+        // As many rows as there are, each drawn from all: some twice, some never.
+        val counts: list<i64> = list()
+        for _ in 0..n { list_push(counts, 0); }
+        for _ in 0..n {
+            val r = random_range(0, n)
+            list_set(counts, r, counts[r] + 1);
+        }
+        val g: list<f64> = list()
+        val h: list<f64> = list()
+        for i in 0..n {
+            for c in 0..outputs {
+                list_push(g, -y[i * outputs + c] * to_f64(counts[i]));
+                list_push(h, to_f64(counts[i]));
+            }
+        }
+        val w = Growth {
+            x: x.clone(), n_features: d, outputs: outputs, g: g, h: h,
+            depth: if options.depth > 0 { options.depth } else { 1000000 },
+            leaf_rows: max(1, options.leaf_rows),
+            columns: max(1, if options.columns > 0 { options.columns } else { usual }),
+            l2: 0.0, min_gain: 0.0, gains: zero_bias(d),
+        }
+        val tree = new_tree()
+        grow(&mut w, &mut tree, chosen_orders(orders, counts), 0);
+        for j in 0..d { list_set(gains, j, gains[j] + w.gains[j]); }
+        for i in 0..n {
+            if counts[i] == 0 {
+                val v = tree_value(&tree, x, i * d)
+                list_set(unseen, i, unseen[i] + 1.0);
+                for c in 0..outputs { list_set(sums, i * outputs + c, sums[i * outputs + c] + v[c]); }
+            }
+        }
+        list_push(trees, tree);
+    }
+    var wrong = 0.0
+    var judged = 0.0
+    for i in 0..n {
+        if unseen[i] > 0.0 {
+            judged = judged + 1.0
+            if outputs > 1 {
+                var top = 0
+                for c in 1..outputs { if sums[i * outputs + c] > sums[i * outputs + top] { top = c } }
+                if y[i * outputs + top] != 1.0 { wrong = wrong + 1.0 }
+            } else {
+                val e = sums[i] / unseen[i] - y[i]
+                wrong = wrong + e * e
+            }
+        }
+    }
+    TreeModel {
+        trees: trees, output: output, n_features: d, start: zero_bias(outputs), rate: 1.0 / to_f64(n_trees),
+        importance: shares(gains), unseen_error: wrong / judged,
+    }
+}
+
+def one_column_per_class(labels: &list<i64>, n_classes: i64) -> list<f64> effect alloc, throw {
+    val out: list<f64> = list()
+    for label in labels {
+        assert(label >= 0 && label < n_classes, "a label is outside the classes 0 to " + to_str(n_classes - 1))
+        for c in 0..n_classes { list_push(out, if c == label { 1.0 } else { 0.0 }); }
+    }
+    out
+}
+
+/// A random forest that predicts values.
+pub def forest_values(x: &list<f64>, y: &list<f64>, n_features: i64, n_trees: i64, options: &TreeOptions) -> TreeModel effect alloc, random, throw {
+    val _ = table_rows(x, n_features, len(y), "targets")
+    forest_fit(x, y, n_features, 1, n_trees, options, TreeOutput.Value)
+}
+
+/// A random forest that predicts classes, numbered from 0.
+pub def forest_classes(x: &list<f64>, labels: &list<i64>, n_features: i64, n_classes: i64, n_trees: i64, options: &TreeOptions) -> TreeModel effect alloc, random, throw {
+    val _ = table_rows(x, n_features, len(labels), "labels")
+    assert(n_classes >= 2, "there must be 2 classes or more")
+    forest_fit(x, one_column_per_class(labels, n_classes), n_features, n_classes, n_trees, options, TreeOutput.Chances)
+}
+
+def boost_fit(x: &list<f64>, y: &list<f64>, d: i64, outputs: i64, rounds: i64, rate: f64, options: &TreeOptions, output: TreeOutput, start: list<f64>) -> TreeModel effect alloc, random, throw {
+    val n = len(x) / d
+    assert(n > 0 && rounds >= 0 && rate > 0.0, "boosting needs rows and a rate above 0")
+    assert(options.l2 >= 0.0 && options.min_gain >= 0.0 && options.row_share > 0.0, "a tree option is out of range")
+    val orders = column_orders(x, n, d)
+    val sums: list<f64> = list()
+    for _ in 0..n { for c in 0..outputs { list_push(sums, start[c]); } }
+    val gains = zero_bias(d)
+    val trees: list<Tree> = list()
+    for _ in 0..rounds {
+        val g: list<f64> = list()
+        val h: list<f64> = list()
+        for i in 0..n {
+            val now = output_of(output, matrix_row(sums, outputs, i))
+            for c in 0..outputs {
+                // Of a chance p for the target t: p - t and p (1 - p); of a value: v - t and 1.
+                val p = now[len(now) - outputs + c]
+                list_push(g, p - y[i * outputs + c]);
+                list_push(h, when output { TreeOutput.Value => 1.0, _ => max(1.0e-12, p * (1.0 - p)) });
+            }
+        }
+        val w = Growth {
+            x: x.clone(), n_features: d, outputs: outputs, g: g, h: h,
+            depth: if options.depth > 0 { options.depth } else { 6 },
+            leaf_rows: max(1, options.leaf_rows),
+            columns: if options.columns > 0 { options.columns } else { d },
+            l2: options.l2, min_gain: options.min_gain, gains: zero_bias(d),
+        }
+        val tree = new_tree()
+        if options.row_share < 1.0 {
+            val counts: list<i64> = list()
+            for _ in 0..n { list_push(counts, 0); }
+            val order = shuffle_indices(n)
+            for i in 0..max(1, (to_f64(n) * options.row_share) to i64) { list_set(counts, order[i], 1); }
+            grow(&mut w, &mut tree, chosen_orders(orders, counts), 0);
+        } else {
+            grow(&mut w, &mut tree, orders, 0);
+        }
+        for j in 0..d { list_set(gains, j, gains[j] + w.gains[j]); }
+        for i in 0..n {
+            val v = tree_value(&tree, x, i * d)
+            for c in 0..outputs { list_set(sums, i * outputs + c, sums[i * outputs + c] + rate * v[c]); }
+        }
+        list_push(trees, tree);
+    }
+    TreeModel {
+        trees: trees, output: output, n_features: d, start: start, rate: rate,
+        importance: shares(gains), unseen_error: 0.0 / 0.0,
+    }
+}
+
+/// Gradient boosting for values: each of `rounds` trees corrects those before
+/// it, and counts `rate` times (0.1 is usual; less needs more rounds).
+pub def boost_values(x: &list<f64>, y: &list<f64>, n_features: i64, rounds: i64, rate: f64, options: &TreeOptions) -> TreeModel effect alloc, random, throw {
+    val _ = table_rows(x, n_features, len(y), "targets")
+    boost_fit(x, y, n_features, 1, rounds, rate, options, TreeOutput.Value, list(vec_mean(y)))
+}
+
+/// Gradient boosting for classes, numbered from 0.
+pub def boost_classes(x: &list<f64>, labels: &list<i64>, n_features: i64, n_classes: i64, rounds: i64, rate: f64, options: &TreeOptions) -> TreeModel effect alloc, random, throw {
+    val n = table_rows(x, n_features, len(labels), "labels")
+    assert(n_classes >= 2 && n > 0, "there must be rows, and 2 classes or more")
+    val y = one_column_per_class(labels, n_classes)
+    // It starts from how often each class occurs, and never from a certainty.
+    val start: list<f64> = list()
+    for c in 0..n_classes {
+        list_push(start, log((matrix_col_mean(y, n_classes, c) * to_f64(n) + 0.5) / (to_f64(n) + 0.5 * to_f64(n_classes))));
+    }
+    if n_classes > 2 { return boost_fit(x, y, n_features, n_classes, rounds, rate, options, TreeOutput.Logits, start) }
+    val ones: list<f64> = list()
+    for label in labels { list_push(ones, to_f64(label)); }
+    boost_fit(x, ones, n_features, 1, rounds, rate, options, TreeOutput.LogOdds, list(start[1] - start[0]))
+}
+
+def output_of(output: &TreeOutput, sums: list<f64>) -> list<f64> effect alloc {
+    when output {
+        TreeOutput.Value | TreeOutput.Chances => sums,
+        TreeOutput.LogOdds => list(1.0 - sigmoid(sums[0]), sigmoid(sums[0])),
+        TreeOutput.Logits => softmax(sums),
+    }
+}
+
+/// The prediction for a row: one value, or the probability of each class.
+pub def trees_predict(model: &TreeModel, row: &list<f64>) -> list<f64> effect alloc, throw {
+    assert(len(row) == model.n_features, "the model expects " + to_str(model.n_features) + " numbers")
+    var sums = model.start.clone()
+    for tree in model.trees { sums = vec_add(sums, vec_scale(tree_value(&tree, row, 0), model.rate)) }
+    output_of(model.output, sums)
+}
+
+/// The class with the highest probability.
+pub def trees_class(model: &TreeModel, row: &list<f64>) -> i64 effect alloc, throw {
+    val p = trees_predict(model, row)
+    var top = 0
+    for c in 1..len(p) { if p[c] > p[top] { top = c } }
+    top
+}
+
+def number_line(values: &list<f64>) -> str effect alloc {
+    val parts: list<str> = list()
+    for v in values { list_push(parts, to_str(v)); }
+    join(parts, " ") + "\n"
+}
+
+def whole_line(values: &list<i64>) -> str effect alloc {
+    val parts: list<str> = list()
+    for v in values { list_push(parts, to_str(v)); }
+    join(parts, " ") + "\n"
+}
+
+/// Writes a model to a text file that `trees_load` reads back exactly.
+pub def trees_save(model: &TreeModel, path: &str) -> result<bool, str> effect fs, alloc, throw {
+    val kind = when model.output {
+        TreeOutput.Value => "value",
+        TreeOutput.LogOdds => "log-odds",
+        TreeOutput.Logits => "logits",
+        TreeOutput.Chances => "chances",
+    }
+    val out = list("iris-trees 1\n", kind + "\n", whole_line(list(model.n_features, len(model.trees))))
+    list_push(out, number_line(list(model.rate, model.unseen_error)));
+    list_push(out, number_line(model.start));
+    list_push(out, number_line(model.importance));
+    for t in model.trees {
+        list_push(out, whole_line(t.column));
+        list_push(out, number_line(t.limit));
+        list_push(out, whole_line(t.below));
+        list_push(out, whole_line(t.above));
+        val flat: list<f64> = list()
+        for v in t.values { for e in v { list_push(flat, e); } }
+        list_push(out, number_line(flat));
+    }
+    list_push(out, "end\n");
+    write_text(path, join(out, ""))
+}
+
+// The numbers of a line when there are `n` of them; an error otherwise.
+def line_numbers(line: &str, n: i64) -> result<list<f64>, str> effect alloc, throw {
+    val out: list<f64> = list()
+    for part in split(line, " ") {
+        val v = when parse_f64(part) { some(v) => v, none => { return err("damaged tree file") } }
+        list_push(out, v);
+    }
+    if len(out) == n { ok(out) } else { err("damaged tree file") }
+}
+
+def line_whole(line: &str, n: i64, least: i64, most: i64) -> result<list<i64>, str> effect alloc, throw {
+    val out: list<i64> = list()
+    for part in split(line, " ") {
+        val v = when parse_i64(part) { some(v) => v, none => { return err("damaged tree file") } }
+        if v < least || v > most { return err("damaged tree file") }
+        list_push(out, v);
+    }
+    if len(out) == n || n < 0 { ok(out) } else { err("damaged tree file") }
+}
+
+/// Reads a model that `trees_save` wrote; an error when it is damaged.
+pub def trees_load(path: &str) -> result<TreeModel, str> effect fs, alloc, throw {
+    val lines = split(read_text(path)?, "\n")
+    if lines[0] != "iris-trees 1" { return err("not a file of trees: " + path) }
+    if len(lines) < 8 || lines[len(lines) - 2] != "end" { return err("the tree file is cut short: " + path) }
+    val output = when lines[1] {
+        "value" => TreeOutput.Value,
+        "log-odds" => TreeOutput.LogOdds,
+        "logits" => TreeOutput.Logits,
+        "chances" => TreeOutput.Chances,
+        _ => { return err("damaged tree file") }
+    }
+    val sizes = line_whole(lines[2], 2, 0, 1000000000)?
+    if sizes[0] == 0 || len(lines) != 8 + 5 * sizes[1] { return err("damaged tree file") }
+    val numbers = line_numbers(lines[3], 2)?
+    val outputs = len(split(lines[4], " "))
+    val start = line_numbers(lines[4], outputs)?
+    val importance = line_numbers(lines[5], sizes[0])?
+    val trees: list<Tree> = list()
+    for t in 0..sizes[1] {
+        val at = 6 + 5 * t
+        val column = line_whole(lines[at], -1, -1, sizes[0] - 1)?
+        val n = len(column)
+        val limit = line_numbers(lines[at + 1], n)?
+        val below = line_whole(lines[at + 2], n, -1, n - 1)?
+        val above = line_whole(lines[at + 3], n, -1, n - 1)?
+        // A question leads on to later nodes only, so every row reaches a leaf.
+        for i in 0..n { if column[i] >= 0 && (below[i] <= i || above[i] <= i) { return err("damaged tree file") } }
+        val flat = line_numbers(lines[at + 4], n * outputs)?
+        val values: list<list<f64>> = list()
+        for i in 0..n { list_push(values, matrix_row(flat, outputs, i)); }
+        list_push(trees, Tree { column: column, limit: limit, below: below, above: above, values: values });
+    }
+    ok(TreeModel {
+        trees: trees, output: output, n_features: sizes[0], start: start, rate: numbers[0],
+        importance: importance, unseen_error: numbers[1],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Search without gradients: CMA-ES (Hansen's tutorial, arXiv 1604.00772, with
+// positive weights), started again with twice the points (Auger and Hansen 2005)
+// ---------------------------------------------------------------------------
+
+/// The state of a search for the numbers with the lowest value. Use it through
+/// `cma_ask` and `cma_tell`, or let `cma_search` do both.
+pub record Cma {
+    mean: list<f64>,
+    step: f64,
+    points: i64,
+    weights: list<f64>,
+    covariance: list<f64>,
+    path_step: list<f64>,
+    path_shape: list<f64>,
+    // The covariance as directions and deviations along them.
+    directions: list<list<f64>>,
+    deviations: list<f64>,
+    asked: list<list<f64>>,
+    round: i64,
+    first_step: f64,
+    recent: list<f64>,
+    /// Why the search should stop, or "" to go on.
+    done: str,
+}
+
+/// Starts around `start`; `step` should be about a third of the distance within
+/// which the best numbers lie, the same for all: scale them if they differ much.
+/// `points` are tried in each round; 0 takes 4 + 3 ln(how many numbers).
+pub def cma_new(start: &list<f64>, step: f64, points: i64) -> Cma effect alloc, throw {
+    val n = len(start)
+    assert(n > 0 && step > 0.0, "a search needs numbers to change and a step above 0")
+    val tries = if points > 0 { max(4, points) } else { 4 + ((3.0 * log(to_f64(n))) to i64) }
+    val weights: list<f64> = list()
+    var total = 0.0
+    for i in 0..tries / 2 {
+        val w = log(to_f64(tries / 2) + 0.5) - log(to_f64(i) + 1.0)
+        list_push(weights, w);
+        total = total + w
+    }
+    val covariance = zero_bias(n * n)
+    for i in 0..n { list_set(covariance, i * n + i, 1.0); }
+    val (_, directions) = symmetric_eigen(covariance, n)
+    val deviations: list<f64> = list()
+    for _ in 0..n { list_push(deviations, 1.0); }
+    Cma {
+        mean: start.clone(), step: step, points: tries, weights: vec_scale(weights, 1.0 / total),
+        covariance: covariance, path_step: zero_bias(n), path_shape: zero_bias(n),
+        directions: directions, deviations: deviations, asked: list(), round: 0,
+        first_step: step, recent: list(), done: "",
+    }
+}
+
+def normal_number() -> f64 effect random { sqrt(-2.0 * log(1.0 - random())) * cos(6.283185307179586 * random()) }
+
+/// The points to try in this round.
+pub def cma_ask(search: &mut Cma) -> list<list<f64>> effect alloc, random {
+    val asked: list<list<f64>> = list()
+    for _ in 0..search.points {
+        var x = search.mean.clone()
+        for c in 0..len(search.mean) { x = vec_add(x, vec_scale(search.directions[c], search.step * search.deviations[c] * normal_number())) }
+        list_push(asked, x);
+    }
+    search.asked = asked.clone()
+    asked
+}
+
+/// Learns from the values of the points that `cma_ask` gave, in their order;
+/// lower is better, and NaN is the worst.
+pub def cma_tell(search: &mut Cma, values: &list<f64>) -> unit effect alloc, throw {
+    val n = len(search.mean)
+    val nf = to_f64(n)
+    assert(len(values) == len(search.asked) && len(values) > 0, "a value for each point of cma_ask")
+    val ranked: list<f64> = list()
+    for v in values { list_push(ranked, if v == v { v } else { 1.0 / 0.0 }); }
+    val order = sorted_places(ranked)
+    var squares = 0.0
+    for w in search.weights { squares = squares + w * w }
+    val mass = 1.0 / squares
+    val c_step = (mass + 2.0) / (nf + mass + 5.0)
+    val damp = 1.0 + 2.0 * max(0.0, sqrt((mass - 1.0) / (nf + 1.0)) - 1.0) + c_step
+    val c_path = (4.0 + mass / nf) / (nf + 4.0 + 2.0 * mass / nf)
+    val c_one = 2.0 / ((nf + 1.3) * (nf + 1.3) + mass)
+    val c_many = min(1.0 - c_one, 2.0 * (mass - 2.0 + 1.0 / mass) / ((nf + 2.0) * (nf + 2.0) + mass))
+    val usual = sqrt(nf) * (1.0 - 1.0 / (4.0 * nf) + 1.0 / (21.0 * nf * nf))
+    val moves: list<list<f64>> = list()
+    var move_ = zero_bias(n)
+    for i in 0..len(search.weights) {
+        val y = vec_scale(vec_sub(search.asked[order[i]], search.mean), 1.0 / search.step)
+        move_ = vec_add(move_, vec_scale(y, search.weights[i]))
+        list_push(moves, y);
+    }
+    search.mean = vec_add(search.mean, vec_scale(move_, search.step))
+    // The move in units of the present shape.
+    var plain = zero_bias(n)
+    for c in 0..n {
+        val along = dot(search.directions[c], move_) / search.deviations[c]
+        plain = vec_add(plain, vec_scale(search.directions[c], along))
+    }
+    search.round = search.round + 1
+    search.path_step = vec_add(vec_scale(search.path_step, 1.0 - c_step), vec_scale(plain, sqrt(c_step * (2.0 - c_step) * mass)))
+    val length = norm(search.path_step)
+    val fair = length / sqrt(1.0 - pow(1.0 - c_step, 2.0 * to_f64(search.round))) / usual < 1.4 + 2.0 / (nf + 1.0)
+    val h = if fair { 1.0 } else { 0.0 }
+    search.path_shape = vec_add(vec_scale(search.path_shape, 1.0 - c_path), vec_scale(move_, h * sqrt(c_path * (2.0 - c_path) * mass)))
+    val keep = 1.0 - c_one - c_many + c_one * (1.0 - h) * c_path * (2.0 - c_path)
+    for i in 0..n {
+        for j in 0..i + 1 {
+            var v = keep * search.covariance[i * n + j] + c_one * search.path_shape[i] * search.path_shape[j]
+            for k in 0..len(moves) { v = v + c_many * search.weights[k] * moves[k][i] * moves[k][j] }
+            list_set(search.covariance, i * n + j, v);
+            list_set(search.covariance, j * n + i, v);
+        }
+    }
+    search.step = search.step * exp(min(1.0, c_step / damp * (length / usual - 1.0)))
+    // The shape changes slowly: take it apart only now and then.
+    val every = max(1, (1.0 / (c_one + c_many) / nf / 10.0) to i64)
+    if search.round % every == 0 {
+        val (spreads, directions) = symmetric_eigen(search.covariance, n)
+        if spreads[n - 1] <= spreads[0] * 1.0e-14 { search.done = "one direction is 10 million times longer than another" } else {
+            for c in 0..n { list_set(search.deviations, c, sqrt(spreads[c])); }
+            search.directions = directions
+        }
+    }
+    list_push(search.recent, ranked[order[0]]);
+    val span = 10 + 30 * n / search.points
+    if len(search.recent) > span {
+        list_remove(search.recent, 0);
+        var low = search.recent[0]
+        var high = low
+        for v in search.recent { low = min(low, v); high = max(high, v) }
+        for v in ranked { high = max(high, v) }
+        if high - low <= 1.0e-12 * max(1.0, abs(low)) { search.done = "the values no longer change" }
+    }
+    val widest = search.step * vec_largest(search.deviations)
+    if widest < 1.0e-12 * search.first_step { search.done = "the points no longer differ" }
+    if !(widest < 1.0e4 * search.first_step) { search.done = "the search runs away: the first step was far too small, or there is no lowest value" }
+}
+
+def vec_largest(v: &list<f64>) -> f64 {
+    var most = abs(v[0])
+    for x in v { most = max(most, abs(x)) }
+    most
+}
+
+/// What a search found.
+pub record Found { best: list<f64>, value: f64, evaluations: i64, starts: i64 }
+
+/// Looks for the numbers for which `f` is lowest, from `start` on, with at most
+/// `evaluations` calls of `f`. `f` may be anything: rough, noisy, with several
+/// low places. When a search ends early, the next starts from the same place
+/// with twice the points, which finds places that a small one passes over.
+pub def cma_search(f: |list<f64>| -> f64, start: &list<f64>, step: f64, evaluations: i64) -> Found effect alloc, random, throw {
+    var best = start.clone()
+    var value = f(start.clone())
+    var used = 1
+    var starts = 0
+    var points = 0
+    while used < evaluations && (starts == 0 || used + points <= evaluations) {
+        var search = cma_new(start, step, points)
+        starts = starts + 1
+        while search.done == "" && used + search.points <= evaluations {
+            val values: list<f64> = list()
+            for x in cma_ask(&mut search) {
+                val v = f(x.clone())
+                list_push(values, v);
+                if v < value || (value != value && v == v) {
+                    value = v
+                    best = x.clone()
+                }
+            }
+            used = used + search.points
+            cma_tell(&mut search, values);
+        }
+        if search.done == "" { break }
+        points = 2 * search.points
+    }
+    Found { best: best, value: value, evaluations: used, starts: starts }
+}

@@ -1,0 +1,30 @@
+// A record of `Op`s and trait impls that build them, brought by
+// test_clone_across_brings.iris. Its own `pub bring` provides `Op`.
+
+pub bring "clone_ops_defs.iris"
+
+pub record Prog {
+    ops: list<Op> = list(),
+}
+
+pub trait Maker {
+    def make(self) -> Prog
+}
+
+pub record Two {}
+
+impl Maker for Two {
+    def make(self) -> Prog { Prog { ops: list(Op.Inc(1), Op.Dec(2)) } }
+}
+
+impl Two {
+    def doubled(self) -> Prog { Prog { ops: list(Op.Inc(2), Op.Inc(2)) } }
+}
+
+pub def total(p: &Prog) -> i64 {
+    var t = 0
+    for o in p.ops {
+        t = t + op_value(&o)
+    }
+    t
+}

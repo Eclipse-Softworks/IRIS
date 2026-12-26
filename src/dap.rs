@@ -18,8 +18,12 @@
 //! - Exception breakpoint filters
 //! - Stop-on-entry
 //! - Loaded-sources request
+//! - Running without debugging (`"noDebug": true`, see [`crate::dap_run`])
 
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
 
 use crate::debugger::{BreakpointInfo, DebugSession};
 
@@ -42,14 +46,16 @@ pub fn run_dap_server_with_io<R: Read, W: Write>(reader: R, writer: W) -> std::i
     let mut session = DebugSession::new();
     let mut seq = 1i64;
     let mut source_path = String::new();
-    let mut source_content = String::new();
+    let mut playback = Playback::default();
     let mut stop_on_entry = false;
-    let mut entry_function: Option<String> = None;
     // Native sessions (`"native": true` in the launch configuration) are
     // relayed to a native DAP adapter; see `crate::dap_native`.
     let mut initialize_args = serde_json::Value::Null;
     let mut recorded_config: Vec<(String, serde_json::Value)> = Vec::new();
     let mut native: Option<crate::dap_native::NativeBridge> = None;
+    // The arguments of a launch that only runs the program, and the run.
+    let mut run_only: Option<Value> = None;
+    let mut run: Option<crate::dap_run::ProgramRun> = None;
 
     loop {
         // Read Content-Length header.
@@ -166,6 +172,14 @@ pub fn run_dap_server_with_io<R: Read, W: Write>(reader: R, writer: W) -> std::i
             continue;
         }
 
+        // Only these mean anything to a program that is not being debugged.
+        let command = match command {
+            "configurationDone" | "restart" if run_only.is_some() => "run",
+            "initialize" | "launch" | "disconnect" | "terminate" | "threads" => command,
+            _ if run_only.is_some() => "not while running",
+            _ => command,
+        };
+
         match command {
             "initialize" => {
                 initialize_args = arguments.clone();
@@ -276,75 +290,85 @@ pub fn run_dap_server_with_io<R: Read, W: Write>(reader: R, writer: W) -> std::i
                 seq += 1;
             }
             "launch" => {
-                source_path = arguments["program"].as_str().unwrap_or("").to_owned();
-                stop_on_entry = arguments["stopOnEntry"].as_bool().unwrap_or(false);
-                entry_function = arguments["entryFunction"].as_str().map(str::to_owned);
-                session.set_entry_function(entry_function.as_deref());
-                if !source_path.is_empty() {
-                    if let Ok(src) = std::fs::read_to_string(&source_path) {
-                        source_content = src.clone();
-                        session.set_source(&src);
-                        session.set_entry_function(entry_function.as_deref());
-                    }
+                source_path = arguments["program"].as_str().unwrap_or_default().to_owned();
+                if !Path::new(&source_path).is_file() {
+                    send(json!({
+                        "seq": seq, "type": "response", "request_seq": request_seq,
+                        "success": false, "command": command,
+                        "message": format!("Cannot open IRIS program '{source_path}'. Choose an existing .iris file.")
+                    }))?;
+                    seq += 1;
+                    continue;
                 }
-                send(serde_json::json!({
+                if arguments["noDebug"].as_bool().unwrap_or(false) {
+                    run_only = Some(arguments);
+                    send(json!({
+                        "seq": seq, "type": "response", "request_seq": request_seq,
+                        "success": true, "command": command, "body": {}
+                    }))?;
+                    seq += 1;
+                    continue;
+                }
+                stop_on_entry = arguments["stopOnEntry"].as_bool().unwrap_or(false);
+                session.set_entry_function(arguments["entryFunction"].as_str());
+                send(json!({
                     "seq": seq, "type": "response", "request_seq": request_seq,
                     "success": true, "command": command, "body": {}
                 }))?;
                 seq += 1;
-                // Send output event for program start
-                send(serde_json::json!({
+                send(json!({
                     "seq": seq, "type": "event", "event": "output",
-                    "body": {
-                        "category": "console",
-                        "output": format!("Debugging: {}\n", source_path)
-                    }
+                    "body": { "category": "console", "output": format!("Debugging: {source_path}\n") }
+                }))?;
+                seq += 1;
+            }
+            "run" => {
+                // Ends the one before, for a restart.
+                drop(run.take());
+                let launch = run_only.as_ref().unwrap_or(&Value::Null);
+                let args: Vec<String> = launch["args"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|arg| arg.as_str().map(str::to_owned))
+                    .collect();
+                let command = msg["command"].clone();
+                let started =
+                    crate::dap_run::ProgramRun::start(&source_path, &args, launch["cwd"].as_str());
+                let mut answer = json!({
+                    "seq": seq, "type": "response", "request_seq": request_seq,
+                    "success": started.is_ok(), "command": command, "body": {}
+                });
+                if let Err(error) = &started {
+                    answer["message"] = json!(format!("Cannot run the program: {error}"));
+                }
+                send(answer)?;
+                seq += 1;
+                run = started.ok();
+            }
+            "not while running" => {
+                let breakpoints = arguments["breakpoints"].as_array().map_or(0, Vec::len);
+                let idle = json!({
+                    "verified": false,
+                    "message": "The program runs without the debugger. Start it again to stop here."
+                });
+                send(json!({
+                    "seq": seq, "type": "response", "request_seq": request_seq,
+                    "success": true, "command": msg["command"],
+                    "body": {"breakpoints": vec![idle; breakpoints]}
                 }))?;
                 seq += 1;
             }
             "setBreakpoints" => {
-                recorded_config.push((command.to_owned(), arguments.clone()));
-                // If the program has already been traced, only update breakpoints —
-                // resetting the session would discard the execution trace and make
-                // step/continue non-functional for the rest of the session.
-                if session.trace_len() == 0 {
-                    let old_source = source_content.clone();
-                    session = DebugSession::new();
-                    if !old_source.is_empty() {
-                        session.set_source(&old_source);
-                        session.set_entry_function(entry_function.as_deref());
-                    }
-                } else {
-                    session.clear_breakpoints();
-                }
-                let bps = arguments["breakpoints"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-                let mut verified = Vec::new();
-                for bp in &bps {
-                    let line = bp["line"].as_u64().unwrap_or(0) as u32;
-                    let condition = bp["condition"].as_str().map(|s| s.to_owned());
-                    let hit_condition = bp["hitCondition"].as_str().map(|s| s.to_owned());
-                    let log_message = bp["logMessage"].as_str().map(|s| s.to_owned());
-                    let is_logpoint = log_message.is_some();
-                    let info = BreakpointInfo {
-                        condition,
-                        hit_condition,
-                        log_message,
-                        hit_count: 0,
-                    };
-                    session.set_breakpoint(line, Some(info));
-                    let mut bp_json = serde_json::json!({ "verified": true, "line": line });
-                    if is_logpoint {
-                        bp_json["message"] = serde_json::json!("Log point");
-                    }
-                    verified.push(bp_json);
-                }
-                send(serde_json::json!({
+                // DAP replaces the breakpoints for one source only. Keep the
+                // original arguments for native hand-off and trace restarts.
+                let key = breakpoint_path(&arguments);
+                recorded_config.retain(|(_, previous)| breakpoint_path(previous) != key);
+                let verified = bind_breakpoints(&mut session, &arguments);
+                recorded_config.push((command.to_owned(), arguments));
+                send(json!({
                     "seq": seq, "type": "response", "request_seq": request_seq,
-                    "success": true, "command": command,
-                    "body": { "breakpoints": verified }
+                    "success": true, "command": command, "body": {"breakpoints": verified}
                 }))?;
                 seq += 1;
             }
@@ -359,226 +383,57 @@ pub fn run_dap_server_with_io<R: Read, W: Write>(reader: R, writer: W) -> std::i
                 }))?;
                 seq += 1;
             }
-            "configurationDone" => {
-                send(serde_json::json!({
-                    "seq": seq, "type": "response", "request_seq": request_seq,
-                    "success": true, "command": command, "body": {}
-                }))?;
-                seq += 1;
-                // Start execution.
-                match session.start() {
-                    Ok(()) => {
-                        // Emit any log-point output first.
-                        for log_msg in session.pending_logs.drain(..) {
-                            send(serde_json::json!({
-                                "seq": seq, "type": "event", "event": "output",
-                                "body": { "category": "console", "output": format!("{}\n", log_msg) }
-                            }))?;
-                            seq += 1;
-                        }
-
-                        // Stop-on-entry: pause at the very first trace entry.
-                        if let Some(frame) =
-                            stop_on_entry.then(|| session.current_frame()).flatten()
-                        {
-                            send(serde_json::json!({
-                                "seq": seq, "type": "event", "event": "stopped",
-                                "body": {
-                                    "reason": "entry",
-                                    "threadId": 1,
-                                    "allThreadsStopped": true,
-                                    "line": frame.line,
-                                    "description": "Stopped on entry",
-                                    "text": format!("Paused at entry in {}", frame.func_name),
-                                }
-                            }))?;
-                            seq += 1;
-                        } else {
-                            let hit = session.continue_to_breakpoint().is_some();
-                            // Flush any log-point messages accumulated during continue.
-                            let logs: Vec<String> = std::mem::take(&mut session.pending_logs);
-                            for log_msg in logs {
-                                send(serde_json::json!({
-                                    "seq": seq, "type": "event", "event": "output",
-                                    "body": { "category": "console", "output": format!("{}\n", log_msg) }
-                                }))?;
-                                seq += 1;
-                            }
-                            if hit {
-                                let frame = session.current_frame().expect("current_frame present: guaranteed by is_some() check above or hit flag");
-                                send(serde_json::json!({
-                                    "seq": seq, "type": "event", "event": "stopped",
-                                    "body": {
-                                        "reason": "breakpoint",
-                                        "threadId": 1,
-                                        "allThreadsStopped": true,
-                                        "line": frame.line,
-                                        "description": format!("Breakpoint hit at line {}", frame.line),
-                                        "text": format!("Paused in {}", frame.func_name),
-                                    }
-                                }))?;
-                                seq += 1;
-                            } else {
-                                send(serde_json::json!({
-                                    "seq": seq, "type": "event", "event": "output",
-                                    "body": {
-                                        "category": "console",
-                                        "output": "Program completed without hitting any breakpoints.\n"
-                                    }
-                                }))?;
-                                seq += 1;
-                                send(serde_json::json!({
-                                    "seq": seq, "type": "event", "event": "terminated"
-                                }))?;
-                                seq += 1;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        // Use the rich error renderer for debug output
-                        let error_msg = if !source_content.is_empty() {
-                            crate::diagnostics::render_error(&source_content, &e)
-                        } else {
-                            format!("error: {}\n", e)
-                        };
-                        send(serde_json::json!({
-                            "seq": seq, "type": "event", "event": "output",
-                            "body": { "category": "stderr", "output": error_msg }
-                        }))?;
-                        seq += 1;
-                        send(serde_json::json!({
-                            "seq": seq, "type": "event", "event": "terminated"
-                        }))?;
-                        seq += 1;
-                    }
-                }
-            }
-            "continue" | "reverseContinue" => {
-                let is_reverse = command == "reverseContinue";
-                let body = if is_reverse {
-                    serde_json::json!({})
+            "configurationDone" | "restart" | "continue" | "reverseContinue" | "next"
+            | "stepIn" | "stepOut" | "stepBack" => {
+                let body = if command == "continue" {
+                    json!({"allThreadsContinued": true})
                 } else {
-                    serde_json::json!({ "allThreadsContinued": true })
+                    json!({})
                 };
-                send(serde_json::json!({
+                send(json!({
                     "seq": seq, "type": "response", "request_seq": request_seq,
                     "success": true, "command": command, "body": body
                 }))?;
                 seq += 1;
-                let hit = if is_reverse {
-                    session.reverse_continue().is_some()
-                } else {
-                    session.continue_to_breakpoint().is_some()
+                let mut event = |name: &str, body: Value| {
+                    let result =
+                        send(json!({"seq": seq, "type": "event", "event": name, "body": body}));
+                    seq += 1;
+                    result
                 };
-                let logs: Vec<String> = std::mem::take(&mut session.pending_logs);
-                for log_msg in logs {
-                    send(serde_json::json!({
-                        "seq": seq, "type": "event", "event": "output",
-                        "body": { "category": "console", "output": format!("{}\n", log_msg) }
-                    }))?;
-                    seq += 1;
+                if matches!(command, "configurationDone" | "restart") {
+                    playback = Playback::default();
+                    if let Err(error) = session.start_file(Path::new(&source_path)) {
+                        let source = std::fs::read_to_string(&source_path).unwrap_or_default();
+                        let message = crate::diagnostics::render_error_with_file(
+                            &source,
+                            &error,
+                            &source_path,
+                        );
+                        event("output", json!({"category":"stderr","output":message}))?;
+                        playback.finish(1, &mut event)?;
+                        continue;
+                    }
+                    session.clear_breakpoints();
+                    for (_, args) in &recorded_config {
+                        bind_breakpoints(&mut session, args);
+                    }
                 }
-                if hit {
-                    let frame = session.current_frame().expect(
-                        "current_frame present: guaranteed by is_some() check above or hit flag",
-                    );
-                    send(serde_json::json!({
-                        "seq": seq, "type": "event", "event": "stopped",
-                        "body": {
-                            "reason": "breakpoint",
-                            "threadId": 1,
-                            "line": frame.line,
-                            "description": format!("Breakpoint hit at line {}", frame.line),
-                        }
-                    }))?;
-                    seq += 1;
-                } else if is_reverse {
-                    let line = session.current_frame().map(|f| f.line).unwrap_or(0);
-                    send(serde_json::json!({
-                        "seq": seq, "type": "event", "event": "output",
-                        "body": { "category": "console", "output": "Reached program start.\n" }
-                    }))?;
-                    seq += 1;
-                    send(serde_json::json!({
-                        "seq": seq, "type": "event", "event": "stopped",
-                        "body": {
-                            "reason": "entry",
-                            "threadId": 1,
-                            "line": line,
-                            "description": "Already at program start",
-                        }
-                    }))?;
-                    seq += 1;
-                } else {
-                    send(serde_json::json!({
-                        "seq": seq, "type": "event", "event": "output",
-                        "body": { "category": "console", "output": "Program finished.\n" }
-                    }))?;
-                    seq += 1;
-                    send(serde_json::json!({
-                        "seq": seq, "type": "event", "event": "terminated"
-                    }))?;
-                    seq += 1;
-                }
-            }
-            "next" => {
-                send(serde_json::json!({
-                    "seq": seq, "type": "response", "request_seq": request_seq,
-                    "success": true, "command": command, "body": {}
-                }))?;
-                seq += 1;
-                let advanced = session.step_over();
-                send_step_result(&send, &mut seq, &session, advanced)?;
-            }
-            "stepIn" => {
-                send(serde_json::json!({
-                    "seq": seq, "type": "response", "request_seq": request_seq,
-                    "success": true, "command": command, "body": {}
-                }))?;
-                seq += 1;
-                let advanced = session.step_into();
-                send_step_result(&send, &mut seq, &session, advanced)?;
-            }
-            "stepOut" => {
-                send(serde_json::json!({
-                    "seq": seq, "type": "response", "request_seq": request_seq,
-                    "success": true, "command": command, "body": {}
-                }))?;
-                seq += 1;
-                let advanced = session.step_out();
-                send_step_result(&send, &mut seq, &session, advanced)?;
-            }
-            "stepBack" => {
-                send(serde_json::json!({
-                    "seq": seq, "type": "response", "request_seq": request_seq,
-                    "success": true, "command": command, "body": {}
-                }))?;
-                seq += 1;
-                if session.step_back() {
-                    let line = session.current_frame().map(|f| f.line).unwrap_or(0);
-                    send(serde_json::json!({
-                        "seq": seq, "type": "event", "event": "stopped",
-                        "body": {
-                            "reason": "step",
-                            "threadId": 1,
-                            "line": line,
-                            "description": "Stepped back",
-                        }
-                    }))?;
-                    seq += 1;
-                } else {
-                    send(serde_json::json!({
-                        "seq": seq, "type": "event", "event": "stopped",
-                        "body": { "reason": "step", "threadId": 1, "description": "Already at program start" }
-                    }))?;
-                    seq += 1;
-                }
+                playback.resume(&mut session, command, stop_on_entry, &mut event)?;
             }
             "stackTrace" => {
-                let frames: Vec<serde_json::Value> = session
-                    .all_visible_frames()
+                let stack = session.all_visible_frames();
+                let total = stack.len();
+                let offset = arguments["startFrame"].as_u64().unwrap_or(0) as usize;
+                let levels = arguments["levels"]
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .map_or(total, |n| n as usize);
+                let frames: Vec<Value> = stack
                     .into_iter()
                     .enumerate()
+                    .skip(offset)
+                    .take(levels)
                     .map(|(idx, f)| {
                         let mut frame = serde_json::json!({
                             "id": idx,
@@ -586,19 +441,12 @@ pub fn run_dap_server_with_io<R: Read, W: Write>(reader: R, writer: W) -> std::i
                             "line": f.line,
                             "column": f.column,
                         });
-                        if !source_path.is_empty() {
-                            frame["source"] = serde_json::json!({
-                                "name": std::path::Path::new(&source_path)
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().to_string())
-                                    .unwrap_or_else(|| source_path.clone()),
-                                "path": &source_path,
-                            });
+                        if let Some(path) = session.paths.get(f.source_id) {
+                            frame["source"] = dap_source(path);
                         }
                         frame
                     })
                     .collect();
-                let total = frames.len();
                 send(serde_json::json!({
                     "seq": seq, "type": "response", "request_seq": request_seq,
                     "success": true, "command": command,
@@ -666,12 +514,12 @@ pub fn run_dap_server_with_io<R: Read, W: Write>(reader: R, writer: W) -> std::i
             "evaluate" => {
                 let expr = arguments["expression"].as_str().unwrap_or("").to_owned();
                 let context = arguments["context"].as_str().unwrap_or("repl");
-                // Build an eval source from the current debug frame variables + expression.
-                let ctx_vars: Vec<(String, String)> = session
-                    .current_frame()
-                    .map(|f| f.variables.clone())
+                let index = arguments["frameId"].as_u64().unwrap_or(0) as usize;
+                let frames = session.all_visible_frames();
+                let result = frames
+                    .get(index)
+                    .map(|frame| evaluate_in_context(&frame.variables, &expr))
                     .unwrap_or_default();
-                let result = evaluate_in_context(&ctx_vars, &expr);
 
                 // For hover context, return a cleaner result
                 let display_result = if context == "hover" && result.starts_with("(cannot evaluate")
@@ -691,16 +539,12 @@ pub fn run_dap_server_with_io<R: Read, W: Write>(reader: R, writer: W) -> std::i
                 seq += 1;
             }
             "loadedSources" => {
-                let mut sources = Vec::new();
-                if !source_path.is_empty() {
-                    sources.push(serde_json::json!({
-                        "name": std::path::Path::new(&source_path)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| source_path.clone()),
-                        "path": &source_path,
-                    }));
-                }
+                let sources: Vec<_> = session
+                    .paths
+                    .iter()
+                    .filter(|path| !path.starts_with("<stdlib>"))
+                    .map(|path| dap_source(path))
+                    .collect();
                 send(serde_json::json!({
                     "seq": seq, "type": "response", "request_seq": request_seq,
                     "success": true, "command": command,
@@ -727,7 +571,10 @@ pub fn run_dap_server_with_io<R: Read, W: Write>(reader: R, writer: W) -> std::i
             "setVariable" => {
                 let name = arguments["name"].as_str().unwrap_or("");
                 let value = arguments["value"].as_str().unwrap_or("");
-                let ok = session.set_variable(name, value);
+                let reference = arguments["variablesReference"].as_u64().unwrap_or(1);
+                let ok = reference
+                    .checked_sub(1)
+                    .is_some_and(|idx| session.set_frame_variable(idx as usize, name, value));
                 if ok {
                     send(serde_json::json!({
                         "seq": seq, "type": "response", "request_seq": request_seq,
@@ -746,7 +593,18 @@ pub fn run_dap_server_with_io<R: Read, W: Write>(reader: R, writer: W) -> std::i
             }
             "completions" => {
                 let text = arguments["text"].as_str().unwrap_or("");
-                let frame_vars = session.completions();
+                let index = arguments["frameId"].as_u64().unwrap_or(0) as usize;
+                let frame_vars: Vec<_> = session
+                    .all_visible_frames()
+                    .get(index)
+                    .map(|frame| {
+                        frame
+                            .variables
+                            .iter()
+                            .map(|(name, _)| name.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let mut all_items: Vec<(String, &'static str)> = frame_vars
                     .into_iter()
                     .map(|name| (name, "variable"))
@@ -775,71 +633,6 @@ pub fn run_dap_server_with_io<R: Read, W: Write>(reader: R, writer: W) -> std::i
                 }))?;
                 seq += 1;
             }
-            "restart" => {
-                // Re-read the file in case it changed on disk.
-                if !source_path.is_empty() {
-                    if let Ok(src) = std::fs::read_to_string(&source_path) {
-                        source_content = src.clone();
-                        session.set_source(&src);
-                        session.set_entry_function(entry_function.as_deref());
-                    }
-                }
-                send(serde_json::json!({
-                    "seq": seq, "type": "response", "request_seq": request_seq,
-                    "success": true, "command": command, "body": {}
-                }))?;
-                seq += 1;
-                // Re-run.
-                match session.start() {
-                    Ok(()) => {
-                        if stop_on_entry && session.current_frame().is_some() {
-                            let frame = session.current_frame().expect("current_frame present: guaranteed by is_some() check above or hit flag");
-                            send(serde_json::json!({
-                                "seq": seq, "type": "event", "event": "stopped",
-                                "body": { "reason": "entry", "threadId": 1, "line": frame.line }
-                            }))?;
-                        } else {
-                            let hit = session.continue_to_breakpoint().is_some();
-                            let logs: Vec<String> = std::mem::take(&mut session.pending_logs);
-                            for log_msg in logs {
-                                send(serde_json::json!({
-                                    "seq": seq, "type": "event", "event": "output",
-                                    "body": { "category": "console", "output": format!("{}\n", log_msg) }
-                                }))?;
-                                seq += 1;
-                            }
-                            if hit {
-                                let frame = session.current_frame().expect("current_frame present: guaranteed by is_some() check above or hit flag");
-                                send(serde_json::json!({
-                                    "seq": seq, "type": "event", "event": "stopped",
-                                    "body": { "reason": "breakpoint", "threadId": 1, "line": frame.line }
-                                }))?;
-                            } else {
-                                send(serde_json::json!({
-                                    "seq": seq, "type": "event", "event": "terminated"
-                                }))?;
-                            }
-                        }
-                        seq += 1;
-                    }
-                    Err(e) => {
-                        let error_msg = if !source_content.is_empty() {
-                            crate::diagnostics::render_error(&source_content, &e)
-                        } else {
-                            format!("error: {}\n", e)
-                        };
-                        send(serde_json::json!({
-                            "seq": seq, "type": "event", "event": "output",
-                            "body": { "category": "stderr", "output": error_msg }
-                        }))?;
-                        seq += 1;
-                        send(serde_json::json!({
-                            "seq": seq, "type": "event", "event": "terminated"
-                        }))?;
-                        seq += 1;
-                    }
-                }
-            }
             "pause" => {
                 // Trace-based debugger: "pause" stops at the current cursor.
                 send(serde_json::json!({
@@ -855,11 +648,26 @@ pub fn run_dap_server_with_io<R: Read, W: Write>(reader: R, writer: W) -> std::i
                     seq += 1;
                 }
             }
+            "terminate" if run.is_some() => {
+                // Its end is reported like any other.
+                if let Some(run) = &run {
+                    run.stop();
+                }
+                send(json!({
+                    "seq": seq, "type": "response", "request_seq": request_seq,
+                    "success": true, "command": command, "body": {}
+                }))?;
+                seq += 1;
+            }
             "disconnect" | "terminate" => {
+                drop(run.take());
                 send(serde_json::json!({
                     "seq": seq, "type": "response", "request_seq": request_seq,
                     "success": true, "command": command, "body": {}
                 }))?;
+                if command == "terminate" && !playback.ended {
+                    send(json!({"seq": seq + 1, "type":"event", "event":"terminated"}))?;
+                }
                 break;
             }
             _ => {
@@ -915,6 +723,9 @@ fn evaluate_in_context(vars: &[(String, String)], expr: &str) -> String {
         return String::new();
     }
 
+    if let Some((_, value)) = vars.iter().find(|(name, _)| name == expr.trim()) {
+        return value.clone();
+    }
     // Build val bindings from variable snapshot.
     let mut bindings = String::new();
     for (name, val_str) in vars {
@@ -928,7 +739,7 @@ fn evaluate_in_context(vars: &[(String, String)], expr: &str) -> String {
             {
                 val_str.clone()
             } else {
-                format!("\"{}\"", val_str.replace('"', "\\\""))
+                json!(val_str).to_string()
             };
             bindings.push_str(&format!("    val {} = {};\n", name, v));
         }
@@ -948,41 +759,143 @@ fn evaluate_in_context(vars: &[(String, String)], expr: &str) -> String {
     format!("(cannot evaluate: {})", expr)
 }
 
-/// Sends the appropriate stopped/terminated event after a step operation.
-fn send_step_result(
-    send: &impl Fn(serde_json::Value) -> std::io::Result<()>,
-    seq: &mut i64,
-    session: &DebugSession,
-    advanced: bool,
-) -> std::io::Result<()> {
-    if advanced {
-        let line = session.current_frame().map(|f| f.line).unwrap_or(0);
-        let func = session
-            .current_frame()
-            .map(|f| f.func_name.clone())
-            .unwrap_or_default();
-        send(serde_json::json!({
-            "seq": *seq, "type": "event", "event": "stopped",
-            "body": {
-                "reason": "step",
-                "threadId": 1,
-                "line": line,
-                "description": format!("Stepped to line {} in {}", line, func),
-            }
-        }))?;
-        *seq += 1;
-    } else {
-        send(serde_json::json!({
-            "seq": *seq, "type": "event", "event": "output",
-            "body": { "category": "console", "output": "Program finished.\n" }
-        }))?;
-        *seq += 1;
-        send(serde_json::json!({
-            "seq": *seq, "type": "event", "event": "terminated"
-        }))?;
-        *seq += 1;
+fn dap_source(path: &Path) -> Value {
+    let raw = path.to_string_lossy();
+    let path_str = raw
+        .strip_prefix(r"\\?\")
+        .filter(|s| !s.starts_with(r"UNC\"))
+        .unwrap_or(&raw);
+    json!({"name": path.file_name().unwrap_or_default().to_string_lossy(), "path": path_str})
+}
+
+fn breakpoint_path(args: &Value) -> Option<PathBuf> {
+    let path = PathBuf::from(args["source"]["path"].as_str()?);
+    Some(path.canonicalize().unwrap_or(path))
+}
+
+fn bind_breakpoints(session: &mut DebugSession, args: &Value) -> Vec<Value> {
+    let source = match breakpoint_path(args) {
+        Some(path) => session.paths.iter().position(|p| *p == path),
+        None => Some(0),
+    };
+    if let Some(id) = source {
+        session.clear_source_breakpoints(id);
     }
-    Ok(())
+    let mut response = Vec::new();
+    for bp in args["breakpoints"].as_array().into_iter().flatten() {
+        let line = bp["line"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+        let mut result = json!({"verified": true, "line": line});
+        if line == 0 || (source.is_none() && !session.paths.is_empty()) {
+            result["verified"] = json!(false);
+            result["message"] = json!("Line or file outside this program");
+        } else if let Some(id) = source {
+            session.set_source_breakpoint(
+                id,
+                line,
+                BreakpointInfo {
+                    condition: bp["condition"].as_str().map(str::to_owned),
+                    hit_condition: bp["hitCondition"].as_str().map(str::to_owned),
+                    log_message: bp["logMessage"].as_str().map(str::to_owned),
+                    hit_count: 0,
+                },
+            );
+        }
+        response.push(result);
+    }
+    response
+}
+
+type EventSink<'a> = dyn FnMut(&str, Value) -> std::io::Result<()> + 'a;
+
+/// Shared replay state for launch, restart, stepping and continue.
+#[derive(Default)]
+struct Playback {
+    printed: usize,
+    exception_paused: bool,
+    ended: bool,
+}
+
+impl Playback {
+    fn finish(&mut self, code: i32, event: &mut EventSink<'_>) -> std::io::Result<()> {
+        self.ended = true;
+        event("exited", json!({"exitCode": code}))?;
+        event("terminated", json!({}))
+    }
+
+    fn resume(
+        &mut self,
+        session: &mut DebugSession,
+        command: &str,
+        stop_on_entry: bool,
+        event: &mut EventSink<'_>,
+    ) -> std::io::Result<()> {
+        if self.ended {
+            return Ok(());
+        }
+        let depth = session.current_frame().map_or(0, |frame| frame.depth);
+        let mut reason = match command {
+            "configurationDone" | "restart"
+                if stop_on_entry && session.current_frame().is_some() =>
+            {
+                Some("entry")
+            }
+            "configurationDone" | "restart" if session.break_on_entry_line() => Some("breakpoint"),
+            "next" => session.advance(Some(depth)),
+            "stepIn" => session.advance(Some(u32::MAX)),
+            "stepOut" => session.advance(depth.checked_sub(1)),
+            "stepBack" => Some(if session.step_back() { "step" } else { "entry" }),
+            "reverseContinue" => Some(if session.reverse_continue().is_some() {
+                "breakpoint"
+            } else {
+                "entry"
+            }),
+            _ => session.advance(None),
+        };
+        // Rewinding does not duplicate program output. On a new run the
+        // high-water mark resets together with the trace.
+        let end = session
+            .current_frame()
+            .map_or(session.output.len(), |f| f.stdout_len);
+        if end > self.printed {
+            event(
+                "output",
+                json!({"category":"stdout", "output": &session.output[self.printed..end]}),
+            )?;
+            self.printed = end;
+        }
+        for log in session.pending_logs.drain(..) {
+            event(
+                "output",
+                json!({"category":"console", "output":format!("{log}\n")}),
+            )?;
+        }
+        if reason.is_none() && !self.exception_paused {
+            if let Some(error) = &session.exception_message {
+                event(
+                    "output",
+                    json!({"category":"stderr", "output":format!("{error}\n")}),
+                )?;
+                // At end of replay restore the failing frame for inspection.
+                if session.break_on_exception && session.step_back() {
+                    reason = Some("exception");
+                }
+            }
+        }
+        self.exception_paused = reason == Some("exception");
+        if let (Some(reason), Some(frame)) = (reason, session.current_frame()) {
+            let mut body =
+                json!({"reason":reason, "threadId":1, "allThreadsStopped":true, "line":frame.line});
+            if self.exception_paused {
+                body["text"] = json!(session.exception_message);
+                body["description"] = json!("IRIS runtime error");
+            }
+            return event("stopped", body);
+        }
+        self.finish(session.exit_code, event)
+    }
 }
 
 #[cfg(test)]

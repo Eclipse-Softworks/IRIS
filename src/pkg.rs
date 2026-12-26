@@ -154,6 +154,39 @@ pub enum Dep {
     },
 }
 
+impl Dep {
+    fn to_inline_table(&self) -> toml_edit::InlineTable {
+        let mut table = toml_edit::InlineTable::new();
+        let mut set = |key: &str, text: Option<&String>| {
+            if let Some(text) = text {
+                table.insert(key, text.as_str().into());
+            }
+        };
+        match self {
+            Dep::Path(path) => set("path", Some(path)),
+            Dep::Git {
+                url,
+                branch,
+                tag,
+                rev,
+            } => {
+                set("git", Some(url));
+                set("branch", branch.as_ref());
+                set("tag", tag.as_ref());
+                set("rev", rev.as_ref());
+            }
+            Dep::Registry {
+                package,
+                version_req,
+            } => {
+                set("registry", Some(package));
+                set("version", Some(version_req));
+            }
+        }
+        table
+    }
+}
+
 impl fmt::Display for Dep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -243,6 +276,36 @@ struct DetailedDep {
     version: Option<String>,
 }
 
+/// Refuses a dependency that would do more than add a package. Manifests of
+/// packages that other people wrote come through here too.
+fn check_dep(name: &str, dep: &Dep) -> Result<(), String> {
+    // The name is also the folder that an install replaces.
+    let allowed = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+    if name.is_empty() || name.starts_with('.') || name.ends_with('.') || !name.chars().all(allowed)
+    {
+        return Err(format!(
+            "dependency name `{name}`: use letters, digits, `-` and `_` (and `.` between them)"
+        ));
+    }
+    // Git takes these as options, and some options run a program.
+    if let Dep::Git {
+        url,
+        branch,
+        tag,
+        rev,
+    } = dep
+    {
+        for text in [Some(url), branch.as_ref(), tag.as_ref(), rev.as_ref()] {
+            if let Some(text) = text.filter(|t| t.is_empty() || t.starts_with('-')) {
+                return Err(format!(
+                    "dependency '{name}': `{text}` is not a git address, branch, tag or commit"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Manifest {
     pub fn parse(src: &str) -> Result<Self, String> {
         let toml_manifest: TomlManifest =
@@ -289,10 +352,18 @@ impl Manifest {
                     }
                 }
             };
+            check_dep(&name, &dep)?;
             deps.insert(name, dep);
         }
 
         let pkg = toml_manifest.package;
+        // The name is also the file that a build writes and a clean removes.
+        if matches!(pkg.name.as_str(), "" | "." | "..") || pkg.name.contains(['/', '\\', ':']) {
+            return Err(format!(
+                "package name `{}` in iris.toml: it must be a file name, without a folder",
+                pkg.name
+            ));
+        }
         Ok(Manifest {
             name: pkg.name,
             version: pkg.version,
@@ -477,6 +548,30 @@ fn load_manifest() -> Result<(PathBuf, Manifest), String> {
     Ok((path, manifest))
 }
 
+/// Changes the `[dependencies]` of an `iris.toml` and nothing else in it: not
+/// the comments, the order, or sections that this version does not know.
+fn edit_dependencies(
+    path: &Path,
+    change: impl FnOnce(&mut dyn toml_edit::TableLike),
+) -> Result<(), String> {
+    let text =
+        fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| format!("failed to parse iris.toml: {e}"))?;
+    let deps = doc
+        .entry("dependencies")
+        .or_insert_with(toml_edit::table)
+        .as_table_like_mut()
+        .ok_or("`dependencies` in iris.toml is not a table")?;
+    change(deps);
+    let mut edited = doc.to_string().replace("\r\n", "\n");
+    if text.contains("\r\n") {
+        edited = edited.replace('\n', "\r\n");
+    }
+    fs::write(path, edited).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
 fn save_manifest(path: &Path, manifest: &Manifest) -> Result<(), String> {
     fs::write(path, manifest.to_toml())
         .map_err(|e| format!("cannot write {}: {}", path.display(), e))
@@ -500,20 +595,52 @@ fn save_lock(manifest_path: &Path, lock: &LockFile) -> Result<(), String> {
 
 // ── Content hashing ───────────────────────────────────────────────────────────
 
-/// Compute SHA-256 of all files under `dir`, sorted by relative path.
-/// Returns a hex string, or `None` if the directory doesn't exist.
-fn dir_checksum(dir: &Path) -> Option<String> {
-    let mut entries: Vec<PathBuf> = Vec::new();
-    collect_files(dir, dir, &mut entries).ok()?;
-    if entries.is_empty() {
+/// SHA-256 of an installed dependency: the same source gives the same text on
+/// every machine. `kind` is the kind of its lock entry. `None` when the folder
+/// is missing or empty.
+fn dir_checksum(dir: &Path, kind: &str) -> Option<String> {
+    let files = if kind == "path" {
+        // A folder of the user's: what they build or run there is not source.
+        package_files(dir).ok()?
+    } else {
+        let mut files = all_files(dir)?;
+        files.retain(|f| !f.starts_with(".git"));
+        files
+    };
+    hash_files(dir, files, |rel| rel.replace('\\', "/"))
+}
+
+/// Whether `expected`, from a lock file, is the checksum of `dir`. Before
+/// 1.1.0-rc6 it covered git's own files too, and the system's path separator.
+fn has_checksum(dir: &Path, kind: &str, expected: &str) -> bool {
+    dir_checksum(dir, kind).as_deref() == Some(expected)
+        || all_files(dir)
+            .and_then(|files| hash_files(dir, files, str::to_owned))
+            .as_deref()
+            == Some(expected)
+}
+
+fn all_files(dir: &Path) -> Option<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    collect_files(dir, dir, &mut files).ok()?;
+    Some(files)
+}
+
+/// `spelled` gives the text that stands for a file's relative path.
+fn hash_files(
+    dir: &Path,
+    mut files: Vec<PathBuf>,
+    spelled: impl Fn(&str) -> String,
+) -> Option<String> {
+    if files.is_empty() {
         return None;
     }
-    entries.sort();
+    files.sort();
     let mut hasher = Sha256::new();
-    for rel in &entries {
+    for rel in &files {
         let abs = dir.join(rel);
         if let Ok(data) = fs::read(&abs) {
-            hasher.update(rel.to_string_lossy().as_bytes());
+            hasher.update(spelled(&rel.to_string_lossy()).as_bytes());
             hasher.update([0u8; 1]);
             hasher.update(&data);
             hasher.update([0u8; 1]);
@@ -680,17 +807,46 @@ fn download_and_extract(
         eprintln!("  {} — checksum OK", name);
     }
 
-    // Extract tarball (gzipped).
-    let decoder = flate2::read::GzDecoder::new(&data[..]);
-    let mut archive = tar::Archive::new(decoder);
-    if target.exists() {
-        fs::remove_dir_all(target)
-            .map_err(|e| format!("cannot remove {}: {}", target.display(), e))?;
+    // Extract on the same filesystem before touching a working dependency.
+    // A failed download, checksum or unpack must leave the old tree usable.
+    let parent = target.parent().ok_or("missing dependency directory")?;
+    fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    let stage = parent.join(format!(".iris-stage-{:016x}", rand::random::<u64>()));
+    fs::create_dir(&stage).map_err(|e| format!("cannot stage {name}: {e}"))?;
+    let next = stage.join("next");
+    let previous = stage.join("previous");
+    let result = (|| -> Result<(), String> {
+        let decoder = flate2::read::GzDecoder::new(&data[..]);
+        let mut archive = tar::Archive::new(decoder);
+        archive
+            .unpack(&next)
+            .map_err(|e| format!("failed to extract {name}: {e}"))?;
+        let manifest = fs::read_to_string(next.join("iris.toml"))
+            .map_err(|e| format!("missing package manifest for {name}: {e}"))?;
+        Manifest::parse(&manifest)?;
+        if target.exists() {
+            fs::rename(target, &previous).map_err(|e| format!("cannot back up {name}: {e}"))?;
+        }
+        if let Err(e) = fs::rename(&next, target) {
+            if previous.exists() {
+                fs::rename(&previous, target).map_err(|restore| {
+                    format!(
+                        "cannot install {name}: {e}. Restore failed: {restore}. Backup: {}",
+                        previous.display()
+                    )
+                })?;
+            }
+            return Err(format!("cannot install {name}: {e}"));
+        }
+        Ok(())
+    })();
+    // Preserve the backup if restoration itself failed.
+    if result.is_ok() || !previous.exists() {
+        if let Err(e) = fs::remove_dir_all(&stage) {
+            eprintln!("warning: cannot clean up {}: {e}", stage.display());
+        }
     }
-    fs::create_dir_all(target).map_err(|e| format!("cannot create {}: {}", target.display(), e))?;
-    archive
-        .unpack(target)
-        .map_err(|e| format!("failed to extract {}: {}", name, e))?;
+    result?;
 
     eprintln!("  {} — extracted to {}", name, target.display());
     Ok(())
@@ -797,21 +953,25 @@ pub fn cmd_init() -> Result<(), String> {
 }
 
 pub fn cmd_add(name: &str, dep: Dep) -> Result<(), String> {
-    let (path, mut manifest) = load_manifest()?;
-    manifest.deps.insert(name.to_string(), dep.clone());
-    save_manifest(&path, &manifest)?;
+    check_dep(name, &dep)?;
+    let (path, _) = load_manifest()?;
+    edit_dependencies(&path, |deps| {
+        deps.insert(name, toml_edit::value(dep.to_inline_table()));
+    })?;
     eprintln!("added dependency '{}' = {}", name, dep);
     Ok(())
 }
 
 pub fn cmd_remove(name: &str) -> Result<(), String> {
-    let (path, mut manifest) = load_manifest()?;
-    if manifest.deps.remove(name).is_none() {
+    let (path, manifest) = load_manifest()?;
+    if !manifest.deps.contains_key(name) {
         return Err(format!("dependency '{}' not found in iris.toml", name));
     }
     let mut lock = load_lock(&path);
     lock.entries.remove(name);
-    save_manifest(&path, &manifest)?;
+    edit_dependencies(&path, |deps| {
+        deps.remove(name);
+    })?;
     save_lock(&path, &lock)?;
     eprintln!("removed dependency '{}'", name);
     Ok(())
@@ -994,16 +1154,12 @@ pub fn cmd_verify() -> Result<(), String> {
                 name
             )
         })?;
-        let actual = dir_checksum(&target).ok_or_else(|| {
-            format!(
-                "verification failed: cannot hash installed directory for '{}'",
-                name
-            )
-        })?;
-        if actual != expected {
+        if !has_checksum(&target, &entry.kind, expected) {
             return Err(format!(
                 "verification failed for '{}': directory checksum mismatch (expected {}, got {})",
-                name, expected, actual
+                name,
+                expected,
+                dir_checksum(&target, &entry.kind).unwrap_or_else(|| "no files".into())
             ));
         }
     }
@@ -1186,7 +1342,13 @@ fn install_from_vendor(
     }
     copy_dir_recursive(&vendored, target)
         .map_err(|e| format!("cannot restore vendored '{}': {}", name, e))?;
-    let cs = dir_checksum(target);
+    let kind = match (prev_lock, dep) {
+        (Some(prev), _) => prev.kind.as_str(),
+        (None, Dep::Path(_)) => "path",
+        (None, Dep::Git { .. }) => "git",
+        (None, Dep::Registry { .. }) => "registry",
+    };
+    let cs = dir_checksum(target, kind);
 
     let sub_manifest = fs::read_to_string(target.join("iris.toml"))
         .ok()
@@ -1268,6 +1430,7 @@ fn verify_locked_entry(
     name: &str,
     new_entry: &LockEntry,
     existing: &LockFile,
+    installed: &Path,
 ) -> Result<(), String> {
     let locked = existing.entries.get(name).ok_or_else(|| {
         format!(
@@ -1275,7 +1438,9 @@ fn verify_locked_entry(
             name
         )
     })?;
-    if locked.kind != new_entry.kind || locked.source != new_entry.source {
+    // Where a local folder is differs between machines. Its contents count.
+    let moved = locked.kind != "path" && locked.source != new_entry.source;
+    if locked.kind != new_entry.kind || moved {
         return Err(format!(
             "--locked: dependency '{}' changed (lock has {} '{}', resolved {} '{}')",
             name, locked.kind, locked.source, new_entry.kind, new_entry.source
@@ -1288,7 +1453,7 @@ fn verify_locked_entry(
         ));
     }
     if let Some(expected_cs) = &locked.checksum {
-        if new_entry.checksum.as_deref() != Some(expected_cs.as_str()) {
+        if !has_checksum(installed, &new_entry.kind, expected_cs) {
             return Err(format!(
                 "--locked: checksum mismatch for '{}' (expected {}, got {:?})",
                 name, expected_cs, new_entry.checksum
@@ -1375,10 +1540,10 @@ pub fn cmd_install_with_opts(offline: bool, locked: bool) -> Result<(), String> 
                         ));
                     }
                     install_path_dep(&source, &target, &name)?;
-                    let cs = dir_checksum(&target);
+                    let cs = dir_checksum(&target, "path");
                     let entry = LockEntry {
                         kind: "path".into(),
-                        source: source.to_string_lossy().into_owned(),
+                        source: from_project(project_dir, &source),
                         commit: None,
                         checksum: cs,
                     };
@@ -1397,16 +1562,16 @@ pub fn cmd_install_with_opts(offline: bool, locked: bool) -> Result<(), String> 
                     } else {
                         rev.as_deref()
                     };
-                    let commit = install_git_dep(
+                    let source = GitSource {
                         url,
-                        branch.as_deref(),
-                        tag.as_deref(),
-                        effective_rev,
-                        &target,
-                        &name,
-                    )?;
+                        branch: branch.as_deref(),
+                        tag: tag.as_deref(),
+                        rev: effective_rev,
+                    };
+                    let cloned = prev_entry.is_some_and(|e| e.kind == "git");
+                    let commit = install_git_dep(&source, &target, &name, cloned)?;
                     resolved_git_urls.insert(name.clone(), url.clone());
-                    let cs = dir_checksum(&target);
+                    let cs = dir_checksum(&target, "git");
                     let entry = LockEntry {
                         kind: "git".into(),
                         source: url.clone(),
@@ -1432,7 +1597,7 @@ pub fn cmd_install_with_opts(offline: bool, locked: bool) -> Result<(), String> 
                         locked_pin.as_ref(),
                     )?;
                     download_and_extract(&url, &checksum, &target, &name)?;
-                    let cs = dir_checksum(&target);
+                    let cs = dir_checksum(&target, "registry");
                     let entry = LockEntry {
                         kind: "registry".into(),
                         source: format!("{}@{}", package, version),
@@ -1449,7 +1614,7 @@ pub fn cmd_install_with_opts(offline: bool, locked: bool) -> Result<(), String> 
         }
 
         if locked {
-            verify_locked_entry(&name, &lock_entry, &existing_lock)?;
+            verify_locked_entry(&name, &lock_entry, &existing_lock, &target)?;
         }
         lock.entries.insert(name.clone(), lock_entry);
 
@@ -1501,6 +1666,9 @@ pub fn cmd_update(only: Option<&str>) -> Result<(), String> {
     let deps_dir = project_dir.join(".iris").join("deps");
     let mut lock = load_lock(&manifest_path);
     let mut updated = 0usize;
+    if let Some(name) = only.filter(|name| !manifest.deps.contains_key(*name)) {
+        return Err(format!("dependency '{name}' not found in iris.toml"));
+    }
 
     for (name, dep) in &manifest.deps {
         if let Some(filter) = only {
@@ -1524,15 +1692,15 @@ pub fn cmd_update(only: Option<&str>) -> Result<(), String> {
                     continue;
                 }
                 eprintln!("  {} — updating {}", name, url);
-                let commit = git_pull_or_fetch(
-                    &target,
+                let source = GitSource {
                     url,
-                    branch.as_deref(),
-                    tag.as_deref(),
-                    rev.as_deref(),
-                    name,
-                )?;
-                let cs = dir_checksum(&target);
+                    branch: branch.as_deref(),
+                    tag: tag.as_deref(),
+                    rev: rev.as_deref(),
+                };
+                let cloned = lock.entries.get(name).is_some_and(|e| e.kind == "git");
+                let commit = install_git_dep(&source, &target, name, cloned)?;
+                let cs = dir_checksum(&target, "git");
                 lock.entries.insert(
                     name.clone(),
                     LockEntry {
@@ -1553,14 +1721,10 @@ pub fn cmd_update(only: Option<&str>) -> Result<(), String> {
             } => {
                 let registry_url = effective_registry(manifest.registry.as_deref());
                 let target = deps_dir.join(name);
-                if target.exists() {
-                    fs::remove_dir_all(&target)
-                        .map_err(|e| format!("cannot remove {}: {}", target.display(), e))?;
-                }
                 let (version, url, checksum) =
                     resolve_registry_dep(&registry_url, package, version_req, None)?;
                 download_and_extract(&url, &checksum, &target, name)?;
-                let cs = dir_checksum(&target);
+                let cs = dir_checksum(&target, "registry");
                 lock.entries.insert(
                     name.clone(),
                     LockEntry {
@@ -1659,6 +1823,30 @@ pub fn cmd_vendor() -> Result<(), String> {
 
 // ── Install helpers ───────────────────────────────────────────────────────────
 
+/// `source` as a path from the project folder, for a lock file that is the
+/// same for everyone. An absolute path only when there is no other way.
+fn from_project(project: &Path, source: &Path) -> String {
+    use std::path::Component;
+    let project = project
+        .canonicalize()
+        .unwrap_or_else(|_| project.to_path_buf());
+    let mut from = project.components().peekable();
+    let mut to = source.components().peekable();
+    while from.peek().is_some() && from.peek() == to.peek() {
+        from.next();
+        to.next();
+    }
+    if matches!(to.peek(), Some(Component::Prefix(_) | Component::RootDir)) {
+        return source.to_string_lossy().into_owned();
+    }
+    let mut parts = vec!["..".to_owned(); from.count()];
+    parts.extend(to.map(|c| c.as_os_str().to_string_lossy().into_owned()));
+    if parts.is_empty() {
+        parts.push(".".into());
+    }
+    parts.join("/")
+}
+
 fn install_path_dep(source: &Path, target: &Path, name: &str) -> Result<(), String> {
     if target.exists() {
         remove_dir_all_safe(target)?;
@@ -1686,41 +1874,79 @@ fn install_path_dep(source: &Path, target: &Path, name: &str) -> Result<(), Stri
     Ok(())
 }
 
-fn install_git_dep(
-    url: &str,
-    branch: Option<&str>,
-    tag: Option<&str>,
-    rev: Option<&str>,
-    target: &Path,
-    name: &str,
-) -> Result<String, String> {
-    if target.join(".git").exists() {
-        git_pull_or_fetch(target, url, branch, tag, rev, name)
-    } else {
-        git_clone(url, branch, tag, rev, target, name)
-    }
+/// The repository that a `git` dependency names, and what to take from it:
+/// `rev` before `tag` before `branch`.
+struct GitSource<'a> {
+    url: &'a str,
+    branch: Option<&'a str>,
+    tag: Option<&'a str>,
+    rev: Option<&'a str>,
 }
 
-fn git_clone(
-    url: &str,
-    branch: Option<&str>,
-    tag: Option<&str>,
-    rev: Option<&str>,
+/// `cloned`: an earlier install cloned `target` from a repository. Anything
+/// else there, such as a copy of or a link to the user's own repository, is
+/// replaced and not updated.
+fn install_git_dep(
+    source: &GitSource,
     target: &Path,
     name: &str,
+    cloned: bool,
 ) -> Result<String, String> {
-    eprintln!("  {} — cloning {} ...", name, url);
-    if target.exists() {
+    let link = fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink());
+    let says = |args: &[&str], text: &str| git(target, args, name).is_ok_and(|t| t.trim() == text);
+    let from_here = || {
+        says(&["remote", "get-url", "origin"], source.url)
+            && says(&["config", "--local", "core.autocrlf"], "false")
+    };
+    if cloned && !link && target.join(".git").exists() && from_here() {
+        // The lock file must not take a checksum that no other machine gets.
+        let changed = git(target, &["status", "--porcelain", "--ignored"], name)?;
+        if !changed.is_empty() {
+            return Err(format!(
+                "dependency '{name}': files in {} were changed or added:\n{changed}\
+                 `iris pkg clean` discards them",
+                target.display()
+            ));
+        }
+        git_update(source, target, name)?;
+    } else {
+        git_clone(source, target, name)?;
+    }
+    git_head_commit(target, name)
+}
+
+/// Runs git in `folder`, and gives what it printed.
+fn git(folder: &Path, args: &[&str], name: &str) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(folder)
+        .output()
+        .map_err(|e| format!("dependency '{name}': cannot start git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "dependency '{name}': git {} failed: {}",
+            args[0],
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn git_clone(source: &GitSource, target: &Path, name: &str) -> Result<(), String> {
+    eprintln!("  {} — cloning {} ...", name, source.url);
+    if fs::symlink_metadata(target).is_ok() {
         remove_dir_all_safe(target)?;
     }
 
-    let ref_arg: Option<&str> = tag.or(branch);
     let mut cmd = Command::new("git");
-    cmd.arg("clone").arg("--depth").arg("1");
-    if let Some(r) = ref_arg {
+    cmd.args(["-c", "advice.detachedHead=false", "clone", "--depth", "1"]);
+    // The files as they were committed, whatever the system: the lock file
+    // holds their checksum.
+    cmd.args(["-c", "core.autocrlf=false", "-c", "core.eol=lf"]);
+    if let (Some(r), None) = (source.tag.or(source.branch), source.rev) {
         cmd.arg("--branch").arg(r);
     }
-    cmd.arg(url).arg(target.as_os_str());
+    cmd.arg("--").arg(source.url).arg(target.as_os_str());
 
     let status = cmd
         .status()
@@ -1728,76 +1954,48 @@ fn git_clone(
     if !status.success() {
         return Err(format!("dependency '{}': git clone failed", name));
     }
-
-    if let Some(r) = rev {
-        git_checkout(target, r, name)?;
+    match source.rev {
+        Some(rev) => git_take_commit(target, rev, name),
+        None => Ok(()),
     }
-
-    git_head_commit(target, name)
 }
 
-fn git_pull_or_fetch(
-    target: &Path,
-    url: &str,
-    branch: Option<&str>,
-    tag: Option<&str>,
-    rev: Option<&str>,
-    name: &str,
-) -> Result<String, String> {
-    let _ = Command::new("git")
-        .args(["remote", "set-url", "origin", url])
-        .current_dir(target)
-        .status();
-
-    if let Some(r) = rev {
-        let _ = Command::new("git")
-            .args(["fetch", "--depth", "1", "origin", r])
-            .current_dir(target)
-            .status();
-        git_checkout(target, r, name)?;
-    } else if let Some(t) = tag {
-        let _ = Command::new("git")
-            .args([
-                "fetch",
-                "--depth",
-                "1",
-                "origin",
-                &format!("refs/tags/{}", t),
-            ])
-            .current_dir(target)
-            .status();
-        git_checkout(target, t, name)?;
-    } else {
-        let mut pull = Command::new("git");
-        pull.arg("pull").arg("--ff-only");
-        if let Some(b) = branch {
-            pull.arg("origin").arg(b);
-        }
-        let status = pull
-            .current_dir(target)
-            .status()
-            .map_err(|e| format!("dependency '{}': git pull failed: {}", name, e))?;
-        if !status.success() {
-            return Err(format!("dependency '{}': git pull failed", name));
-        }
+/// Brings a clone to what `source` names now.
+fn git_update(source: &GitSource, target: &Path, name: &str) -> Result<(), String> {
+    if let Some(rev) = source.rev {
+        return git_take_commit(target, rev, name);
     }
-
-    git_head_commit(target, name)
-}
-
-fn git_checkout(target: &Path, git_ref: &str, name: &str) -> Result<(), String> {
-    let status = Command::new("git")
-        .args(["checkout", git_ref])
-        .current_dir(target)
-        .status()
-        .map_err(|e| format!("dependency '{}': git checkout failed: {}", name, e))?;
-    if !status.success() {
-        return Err(format!(
-            "dependency '{}': git checkout '{}' failed",
-            name, git_ref
-        ));
-    }
+    let wanted = match (source.tag, source.branch) {
+        (Some(tag), _) => format!("refs/tags/{tag}"),
+        (None, Some(branch)) => format!("refs/heads/{branch}"),
+        (None, None) => "HEAD".to_owned(),
+    };
+    git(target, &["fetch", "--depth", "1", "origin", &wanted], name)?;
+    git(target, &["checkout", "--detach", "FETCH_HEAD"], name)?;
     Ok(())
+}
+
+/// Checks out `rev`, which a clone with only the newest commit may not have.
+fn git_take_commit(target: &Path, rev: &str, name: &str) -> Result<(), String> {
+    let commit = format!("{rev}^{{commit}}");
+    let full = rev.len() >= 40 && rev.chars().all(|c| c.is_ascii_hexdigit());
+    if !(full && git(target, &["cat-file", "-e", &commit], name).is_ok()) {
+        if git(target, &["fetch", "--depth", "1", "origin", rev], name).is_ok() {
+            git(target, &["checkout", "--detach", "FETCH_HEAD"], name)?;
+            return Ok(());
+        }
+        // A server gives a commit by its full name only. For a shortened one,
+        // git has to look through the whole history.
+        let mut all = vec!["fetch", "--tags"];
+        if target.join(".git").join("shallow").exists() {
+            all.push("--unshallow");
+        }
+        all.extend(["origin", "+refs/heads/*:refs/remotes/origin/*"]);
+        git(target, &all, name)?;
+    }
+    git(target, &["checkout", "--detach", &commit], name)
+        .map(drop)
+        .map_err(|e| format!("{e}\n  (`rev = \"{rev}\"` in iris.toml or iris.lock)"))
 }
 
 fn git_head_commit(target: &Path, name: &str) -> Result<String, String> {
@@ -1814,10 +2012,15 @@ fn git_head_commit(target: &Path, name: &str) -> Result<String, String> {
     Ok(sha)
 }
 
+/// Copies a package without git's files and without `.iris`, where its own
+/// dependencies are (and, for a package that contains this project, the copy).
 fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
+        if entry.file_name() == ".git" || entry.file_name() == ".iris" {
+            continue;
+        }
         let ty = entry.file_type()?;
         let dest = dst.join(entry.file_name());
         if ty.is_dir() {
@@ -2146,7 +2349,7 @@ pub fn cmd_serve(dir: &str, port: u16) -> Result<(), String> {
         .map_err(|e| format!("cannot listen on port {port}: {e}"))?;
     let bound = listener.local_addr().map_err(|e| e.to_string())?.port();
     eprintln!(
-        "serving the registry {} at http://127.0.0.1:{bound}/",
+        "serving the registry {} to this computer and its network at http://127.0.0.1:{bound}/",
         root.display()
     );
     for stream in listener.incoming() {
@@ -2349,7 +2552,7 @@ pub fn run_pkg_command(args: &[String]) -> Result<(), String> {
         }
 
         "help" | "--help" | "-h" => {
-            eprintln!("{}", pkg_help_text());
+            println!("{}", pkg_help_text().trim_end());
             Ok(())
         }
 
@@ -2361,7 +2564,7 @@ pub fn run_pkg_command(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn pkg_help_text() -> &'static str {
+pub(crate) fn pkg_help_text() -> &'static str {
     "IRIS Package Manager\n\
      \n\
      Usage: iris pkg <command> [args...]\n\

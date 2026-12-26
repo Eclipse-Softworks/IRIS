@@ -1,0 +1,58 @@
+// Lists and channels of `u8`, `i8`, `u32`, `u64` and `usize` read back
+// natively (known-issues #159). The native backend unboxed a `u8` element to
+// an `i8` but recorded it as a pointer, so any later comparison failed to
+// build ("'%v8' defined with type 'i8' but expected 'ptr'"). The interpreter
+// was right.
+
+def main() -> i64 {
+    val bs: list<u8> = list()
+    list_push(bs, 200 to u8)
+    list_push(bs, 3 to u8)
+    list_push(bs, 77 to u8)
+    var total = 0
+    for b in bs {
+        total = total + (b to i64)
+    }
+    assert(total == 280)
+    assert(list_get(bs, 0) == 200 to u8 && list_get(bs, 0) > list_get(bs, 1))
+    list_sort(bs)
+    assert(list_get(bs, 0) == 3 to u8 && list_get(bs, 2) == 200 to u8)
+    assert(list_min(bs) == 3 to u8 && list_max(bs) == 200 to u8)
+    assert(list_pop(bs) == 200 to u8)
+    assert(list_pop(bs) == 77 to u8)
+    assert(list_len(bs) == 1 && list_get(bs, 0) == 3 to u8)
+
+    val mid: list<u32> = list()
+    list_push(mid, 70000 to u32)
+    list_push(mid, 12 to u32)
+    assert(list_get(mid, 1) < list_get(mid, 0) && list_index_of(mid, 70000 to u32) == 0)
+    assert(list_pop(mid) == 12 to u32)
+    assert(list_pop(mid) == 70000 to u32)
+
+    val big: list<u64> = list()
+    list_push(big, 9000000000 to u64)
+    list_push(big, 5 to u64)
+    list_sort(big)
+    assert(list_get(big, 0) == 5 to u64 && list_get(big, 1) == 9000000000 to u64)
+    assert(list_max(big) == 9000000000 to u64)
+    assert(list_pop(big) == 9000000000 to u64)
+
+    val small: list<i8> = list()
+    list_push(small, -3 to i8)
+    list_push(small, 7 to i8)
+    assert(list_get(small, 0) < list_get(small, 1) && list_get(small, 0) == -3 to i8)
+    assert(list_pop(small) == 7 to i8)
+    assert(list_pop(small) == -3 to i8)
+
+    val sizes: list<usize> = list()
+    list_push(sizes, 12 to usize)
+    list_push(sizes, 4 to usize)
+    assert(list_get(sizes, 1) < list_get(sizes, 0) && list_get(sizes, 0) == 12 to usize)
+    assert(list_pop(sizes) == 4 to usize)
+
+    val ch: chan<u8> = channel()
+    send(ch, 42 to u8)
+    assert(recv(ch) == 42 to u8)
+    println("u8, i8, u32, u64 and usize lists ok")
+    return 0
+}

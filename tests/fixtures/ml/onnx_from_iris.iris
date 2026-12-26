@@ -1,0 +1,88 @@
+// `net.onnx` is the network of net.iris, written by the IRIS compiler with the
+// weights of net_weights.json. ONNX Runtime has to give the numbers that this
+// program works out for itself, for one caller and for several at once.
+bring std.ml
+
+/// The error function, from its power series: exact enough for |x| < 4.
+def erf(x: f64) -> f64 {
+    var term = x
+    var sum = x
+    for n in 1..80 {
+        term = -term * x * x / to_f64(n)
+        sum = sum + term / to_f64(2 * n + 1)
+    }
+    sum * 2.0 / sqrt(3.141592653589793)
+}
+
+/// x times a weight matrix with one row per input, plus the bias.
+def dense(x: &list<f64>, weights: &list<list<f64>>, bias: &list<f64>) -> list<f64> {
+    val out: list<f64> = list()
+    for j in 0..len(bias) {
+        var sum = bias[j]
+        for i in 0..len(x) { sum = sum + x[i] * weights[i][j] }
+        push(out, sum)
+    }
+    out
+}
+
+def by_hand(x: &list<f64>) -> list<f64> {
+    val first = [[0.1, -0.2, 0.3], [0.4, 0.5, -0.6], [-0.7, 0.8, 0.9], [1.0, -1.1, 1.2]]
+    val second = [[0.5, -0.5], [0.25, 0.75], [-1.0, 1.0]]
+    val h = dense(x, &first, [0.01, -0.02, 0.03])
+    val g: list<f64> = list()
+    for v in h {
+        val a = max(v, 0.0)
+        push(g, 0.5 * a * (1.0 + erf(a / sqrt(2.0))))
+    }
+    val o = dense(&g, &second, [0.1, -0.1])
+    val top = exp(o[0]) + exp(o[1])
+    [exp(o[0]) / top, exp(o[1]) / top]
+}
+
+/// The largest difference between the library and the sum done by hand.
+def worst_error(model: i64, x: &list<f64>) -> f64 {
+    val got = onnx_run(model, tensor_pair(x.clone(), [1, 4]))
+    if len(got.0) != 2 { return 1.0 }
+    val want = by_hand(x)
+    max(abs(got.0[0] - want[0]), abs(got.0[1] - want[1]))
+}
+
+def main() -> i64 {
+    val model = onnx_load("net.onnx")
+    assert(ml_backend_ready(model), "net.onnx did not load")
+    assert(onnx_get_input_name(model, 0) == "x" && onnx_get_output_name(model, 0) == "p")
+
+    val rows = [[1.0, -2.0, 0.5, 3.0], [0.0, 0.1, -0.3, 0.2], [-1.0, 1.5, 2.0, 0.0]]
+    val all: list<f64> = list()
+    for row in rows {
+        val off = worst_error(model, row)
+        assert(off < 0.000001, f"off by {off}")
+        for v in row { push(all, v) }
+    }
+    // Three rows in one call give the same as three calls.
+    val batch = onnx_run(model, tensor_pair(all, [3, 4]))
+    assert(len(batch.0) == 6 && batch.1[0] == 3 && batch.1[1] == 2)
+    for r in 0..3 {
+        val want = by_hand(rows[r])
+        for j in 0..2 { assert(abs(batch.0[r * 2 + j] - want[j]) < 0.000001) }
+    }
+
+    val answers: chan<f64> = channel()
+    for worker in 0..4 {
+        spawn {
+            var worst = 0.0
+            for step in 0..50 {
+                val v = to_f64(worker * 50 + step) / 100.0
+                worst = max(worst, worst_error(model, [v, 1.0 - v, v * 0.5, -v]))
+            }
+            send(answers, worst)
+        }
+    }
+    for _ in 0..4 {
+        val worst = recv(answers)
+        assert(worst < 0.000001, f"a thread was off by {worst}")
+    }
+    assert(onnx_free(model) == 0)
+    println("ONNX model written by IRIS passed")
+    0
+}

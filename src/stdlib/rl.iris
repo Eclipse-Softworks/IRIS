@@ -5,6 +5,7 @@
 // Use with std.ais for complete autonomous system development.
 
 bring std.ml
+bring std.nn
 
 // ---------------------------------------------------------------------------
 // Experience Replay Buffer
@@ -85,13 +86,13 @@ pub def replay_buffer_push(buf: ReplayBuffer, exp: Experience) -> ReplayBuffer e
 }
 
 /// Sample a random batch of indices from the buffer.
-pub def replay_buffer_sample_indices(buf: ReplayBuffer, batch_size: i64) -> list<i64> effect alloc, random, time {
+pub def replay_buffer_sample_indices(buf: &ReplayBuffer, batch_size: i64) -> list<i64> effect alloc, random, time {
     val indices : list<i64> = list()
     val max_idx = if buf.size < buf.capacity { buf.size } else { buf.capacity }
     if max_idx <= 0 { return indices }
 
     for i in 0 .. batch_size {
-        list_push(indices, random_range(0, max_idx - 1))
+        list_push(indices, random_range(0, max_idx))
     }
     indices
 }
@@ -131,15 +132,17 @@ pub def q_table_new(n_states: i64, n_actions: i64) -> list<f64> effect alloc {
     q
 }
 
-/// Get Q-value: Q(state, action)
-pub def q_get(q: list<f64>, state: i64, action: i64, n_actions: i64) -> f64 effect alloc {
+/// Get Q-value: Q(state, action), or 0.0 when there is no such entry.
+pub def q_get(q: &list<f64>, state: i64, action: i64, n_actions: i64) -> f64 effect alloc {
+    if action < 0 || action >= n_actions { return 0.0 }
     val idx = state * n_actions + action
     if idx < 0 || idx >= list_len(q) { return 0.0 }
     list_get(q, idx)
 }
 
-/// Set Q-value: Q(state, action) = value
+/// Set Q-value: Q(state, action) = value. Nothing when there is no such entry.
 pub def q_set(q: list<f64>, state: i64, action: i64, n_actions: i64, value: f64) -> i64 effect alloc {
+    if action < 0 || action >= n_actions { return 0 }
     val idx = state * n_actions + action
     if idx >= 0 && idx < list_len(q) {
         list_set(q, idx, value);
@@ -153,7 +156,7 @@ pub def q_learning_update(q: list<f64>, state: i64, action: i64,
                            reward: f64, next_state: i64, n_actions: i64,
                            alpha: f64, gamma: f64) -> f64 effect alloc {
     val idx = state * n_actions + action
-    if idx < 0 || idx >= list_len(q) { return 0.0 }
+    if action < 0 || action >= n_actions || idx < 0 || idx >= list_len(q) { return 0.0 }
     val current = q_get(q, state, action, n_actions)
 
     // Find max Q(s', a')
@@ -179,7 +182,7 @@ pub def sarsa_update(q: list<f64>, state: i64, action: i64,
                       reward: f64, next_state: i64, next_action: i64,
                       n_actions: i64, alpha: f64, gamma: f64) -> f64 effect alloc {
     val idx = state * n_actions + action
-    if idx < 0 || idx >= list_len(q) { return 0.0 }
+    if action < 0 || action >= n_actions || idx < 0 || idx >= list_len(q) { return 0.0 }
     val current = q_get(q, state, action, n_actions)
     val next_q = q_get(q, next_state, next_action, n_actions)
     val new_value = current + alpha * (reward + gamma * next_q - current)
@@ -188,7 +191,7 @@ pub def sarsa_update(q: list<f64>, state: i64, action: i64,
 }
 
 /// Choose the best action for a state from the Q-table (greedy).
-pub def q_best_action(q: list<f64>, state: i64, n_actions: i64) -> i64 effect alloc {
+pub def q_best_action(q: &list<f64>, state: i64, n_actions: i64) -> i64 effect alloc {
     if n_actions <= 0 { return -1 }
     var best = 0
     var best_val = q_get(q, state, 0, n_actions)
@@ -208,7 +211,7 @@ pub def q_best_action(q: list<f64>, state: i64, n_actions: i64) -> i64 effect al
 
 /// Compute policy gradient loss for a batch of (log_prob, advantage) pairs.
 /// Returns: -mean(log_prob * advantage)
-pub def policy_gradient_loss(log_probs: list<f64>, advantages: list<f64>) -> f64 effect alloc {
+pub def policy_gradient_loss(log_probs: &list<f64>, advantages: &list<f64>) -> f64 effect alloc {
     val n = list_len(log_probs)
     if n == 0 { return 0.0 }
     var total = 0.0
@@ -220,7 +223,7 @@ pub def policy_gradient_loss(log_probs: list<f64>, advantages: list<f64>) -> f64
 
 /// Compute log-probability under a simple softmax policy.
 /// Given logits for all actions, returns log_prob of the chosen action.
-pub def log_prob_softmax(logits: list<f64>, action: i64) -> f64 effect alloc {
+pub def log_prob_softmax(logits: &list<f64>, action: i64) -> f64 effect alloc {
     val n = list_len(logits)
     if n == 0 || action < 0 || action >= n { return -100.0 }
 
@@ -239,8 +242,8 @@ pub def log_prob_softmax(logits: list<f64>, action: i64) -> f64 effect alloc {
 
 /// Compute the PPO clipped policy loss over a batch of transitions.
 /// L_clip = -mean(min(r * A, clip(r, 1-eps, 1+eps) * A))
-pub def ppo_clip_loss(log_probs: list<f64>, old_log_probs: list<f64>,
-                      advantages: list<f64>, epsilon: f64) -> f64 effect alloc {
+pub def ppo_clip_loss(log_probs: &list<f64>, old_log_probs: &list<f64>,
+                      advantages: &list<f64>, epsilon: f64) -> f64 effect alloc {
     val n = list_len(log_probs)
     if n == 0 { return 0.0 }
 
@@ -268,7 +271,7 @@ pub def ppo_clip_loss(log_probs: list<f64>, old_log_probs: list<f64>,
 
 /// Compute the entropy of a softmax distribution from its logits.
 /// Entropy = -sum(prob * log(prob))
-pub def softmax_entropy(logits: list<f64>) -> f64 effect alloc {
+pub def softmax_entropy(logits: &list<f64>) -> f64 effect alloc {
     val n = list_len(logits)
     if n <= 0 { return 0.0 }
 
@@ -343,7 +346,7 @@ pub def contextual_bandit_new(n_actions: i64, n_features: i64) -> list<f64> effe
 }
 
 /// Compute action values Q(context, action) for all actions.
-pub def contextual_bandit_values(weights: list<f64>, context: list<f64>, n_actions: i64, n_features: i64) -> list<f64> effect alloc {
+pub def contextual_bandit_values(weights: &list<f64>, context: &list<f64>, n_actions: i64, n_features: i64) -> list<f64> effect alloc {
     val values: list<f64> = list()
     for a in 0 .. n_actions {
         var val_a = 0.0
@@ -357,10 +360,10 @@ pub def contextual_bandit_values(weights: list<f64>, context: list<f64>, n_actio
 }
 
 /// Select action using epsilon-greedy exploration.
-pub def contextual_bandit_select(weights: list<f64>, context: list<f64>, n_actions: i64, n_features: i64, epsilon: f64) -> i64 effect alloc, random, time {
+pub def contextual_bandit_select(weights: &list<f64>, context: &list<f64>, n_actions: i64, n_features: i64, epsilon: f64) -> i64 effect alloc, random, time {
     val values = contextual_bandit_values(weights, context, n_actions, n_features)
     if random() < epsilon {
-        random_range(0, n_actions - 1)
+        random_range(0, n_actions)
     } else {
         var best_a = 0
         var best_v = list_get(values, 0)
@@ -376,8 +379,7 @@ pub def contextual_bandit_select(weights: list<f64>, context: list<f64>, n_actio
 }
 
 /// Update weights using SGD error correction.
-pub def contextual_bandit_update(weights: list<f64>, context: list<f64>, action: i64, reward: f64, n_features: i64, lr: f64) -> list<f64> effect alloc {
-    val values: list<f64> = list()
+pub def contextual_bandit_update(weights: list<f64>, context: &list<f64>, action: i64, reward: f64, n_features: i64, lr: f64) -> list<f64> effect alloc {
     // Recompute only selected action's value
     var val_a = 0.0
     val offset = action * n_features
@@ -393,3 +395,329 @@ pub def contextual_bandit_update(weights: list<f64>, context: list<f64>, action:
     weights
 }
 
+// ---------------------------------------------------------------------------
+// Deep Q-learning with prioritized replay
+// ---------------------------------------------------------------------------
+
+/// Replay memory that draws surprising steps more often (Schaul et al. 2016,
+/// proportional variant). A step's priority is (|error| + epsilon) ^ alpha,
+/// kept in a sum tree, so storing and drawing take O(log capacity).
+pub record PrioritizedReplay {
+    steps: list<Experience>,
+    tree: list<f64>,
+    leaves: i64,
+    capacity: i64,
+    next: i64,
+    alpha: f64,
+    epsilon: f64,
+    highest: f64
+}
+
+/// Steps drawn from a `PrioritizedReplay`: their places, and the weights that
+/// correct for drawing some more often than others.
+pub record ReplayDraw { rows: list<i64>, weights: list<f64> }
+
+/// An empty memory for `capacity` steps. The paper uses alpha 0.6; 0 draws
+/// every step equally often.
+pub def prioritized_new(capacity: i64, alpha: f64) -> PrioritizedReplay effect alloc, throw {
+    assert(capacity > 0, "a replay memory needs room for at least one step")
+    var leaves = 1
+    while leaves < capacity { leaves = leaves * 2 }
+    val tree: list<f64> = list()
+    for _ in 0..(2 * leaves) { list_push(tree, 0.0); }
+    PrioritizedReplay { steps: list(), tree: tree, leaves: leaves, capacity: capacity, next: 0, alpha: alpha, epsilon: 0.000001, highest: 1.0 }
+}
+
+def set_priority(memory: &mut PrioritizedReplay, row: i64, value: f64) -> unit effect alloc {
+    var at = memory.leaves + row
+    list_set(memory.tree, at, value);
+    at = at / 2
+    while at >= 1 {
+        list_set(memory.tree, at, list_get(memory.tree, 2 * at) + list_get(memory.tree, 2 * at + 1));
+        at = at / 2
+    }
+}
+
+/// Stores a step with the highest priority so far, so that it is soon seen;
+/// the oldest step makes room when the memory is full.
+pub def prioritized_push(memory: &mut PrioritizedReplay, step: Experience) -> unit effect alloc {
+    val row = memory.next
+    if list_len(memory.steps) < memory.capacity { list_push(memory.steps, step); } else { list_set(memory.steps, row, step); }
+    set_priority(memory, row, memory.highest)
+    memory.next = (row + 1) % memory.capacity
+}
+
+/// Draws `count` steps, one from each of `count` equal shares of the total
+/// priority. `beta` runs from about 0.4 to 1 during training (1 corrects fully).
+pub def prioritized_draw(memory: &PrioritizedReplay, count: i64, beta: f64) -> ReplayDraw effect alloc, random, throw, time {
+    val stored = list_len(memory.steps)
+    assert(stored > 0, "the replay memory is empty")
+    val total = list_get(memory.tree, 1)
+    val rows: list<i64> = list()
+    val weights: list<f64> = list()
+    var largest = 0.0
+    for k in 0..count {
+        var left = (to_f64(k) + random()) * total / to_f64(count)
+        var at = 1
+        while at < memory.leaves {
+            val low = list_get(memory.tree, 2 * at)
+            if left < low || list_get(memory.tree, 2 * at + 1) == 0.0 { at = 2 * at } else {
+                left = left - low
+                at = 2 * at + 1
+            }
+        }
+        val row = at - memory.leaves
+        val w = pow(to_f64(stored) * list_get(memory.tree, at) / total, 0.0 - beta)
+        list_push(rows, row);
+        list_push(weights, w);
+        if w > largest { largest = w }
+    }
+    for i in 0..count { list_set(weights, i, list_get(weights, i) / largest); }
+    ReplayDraw { rows: rows, weights: weights }
+}
+
+/// Records how wrong the predictions of the drawn steps were.
+pub def prioritized_update(memory: &mut PrioritizedReplay, rows: &list<i64>, errors: &list<f64>) -> unit effect alloc {
+    for i in 0..list_len(rows) {
+        val p = pow(abs(list_get(errors, i)) + memory.epsilon, memory.alpha)
+        set_priority(memory, list_get(rows, i), p)
+        if p > memory.highest { memory.highest = p }
+    }
+}
+
+/// Deep Q-learning with a target network (Mnih et al. 2015) and the Double DQN
+/// target (van Hasselt et al. 2016): the online network picks the next action,
+/// the target network, a copy renewed every `sync_every` updates, rates it.
+pub record DqnAgent {
+    online: Network,
+    target: Network,
+    optimizer: AdamW,
+    gamma: f64,
+    sync_every: i64,
+    updates: i64
+}
+
+/// `sizes` runs from the number of state values to the number of actions.
+pub def dqn_new(sizes: &list<i64>, rate: f64, gamma: f64, sync_every: i64) -> DqnAgent effect alloc, random, throw, time {
+    assert(sync_every > 0, "sync_every must be at least 1")
+    val online = net_new(sizes, HiddenLayer.Relu, OutputLayer.Linear)
+    var optimizer = adamw_new(online, rate, 0.0)
+    optimizer.clip_norm = 10.0
+    val target = online.clone()
+    DqnAgent { online: online, target: target, optimizer: optimizer, gamma: gamma, sync_every: sync_every, updates: 0 }
+}
+
+/// The estimated value of each action.
+pub def dqn_values(agent: &DqnAgent, state: &list<f64>) -> list<f64> effect alloc, throw { net_predict(agent.online, state) }
+
+def largest_at(xs: &list<f64>) -> i64 effect alloc {
+    var best = 0
+    for i in 1..list_len(xs) { if list_get(xs, i) > list_get(xs, best) { best = i } }
+    best
+}
+
+/// The best action, or with probability `epsilon` a random one.
+pub def dqn_act(agent: &DqnAgent, state: &list<f64>, epsilon: f64) -> i64 effect alloc, random, throw, time {
+    val values = dqn_values(agent, state)
+    if random() < epsilon { random_range(0, list_len(values)) } else { largest_at(values) }
+}
+
+/// One update from `count` drawn steps. Gives the mean size of their errors.
+pub def dqn_learn(agent: &mut DqnAgent, memory: &mut PrioritizedReplay, count: i64, beta: f64) -> f64 effect alloc, random, throw, time {
+    val draw = prioritized_draw(memory, count, beta)
+    var gw = zeros_like(agent.online.weights)
+    var gb = zeros_like(agent.online.biases)
+    val errors: list<f64> = list()
+    var total = 0.0
+    for i in 0..count {
+        val step = list_get(memory.steps, list_get(draw.rows, i)).clone()
+        val values = net_forward(agent.online, step.state)
+        val q = list_get(values, list_len(values) - 1).clone()
+        // Nothing follows the last step of an episode.
+        val future = if step.done { 0.0 } else {
+            val pick = largest_at(net_predict(agent.online, step.next_state))
+            list_get(net_predict(agent.target, step.next_state), pick)
+        }
+        val wrong = step.reward + agent.gamma * future - list_get(q, step.action)
+        val error = zeros_like(q)
+        list_set(error, step.action, 0.0 - wrong * list_get(draw.weights, i) / to_f64(count));
+        net_backward(agent.online, values, error, &mut gw, &mut gb)
+        list_push(errors, wrong);
+        total = total + abs(wrong)
+    }
+    adamw_step(&mut agent.optimizer, &mut agent.online, gw, gb)
+    prioritized_update(memory, draw.rows, errors)
+    agent.updates = agent.updates + 1
+    if agent.updates % agent.sync_every == 0 { agent.target = agent.online.clone() }
+    total / to_f64(count)
+}
+
+// ---------------------------------------------------------------------------
+// Proximal policy optimisation
+// ---------------------------------------------------------------------------
+
+/// The advantages of a run of steps by generalised advantage estimation
+/// (Schulman et al. 2016; eq. 11 and 12 of the PPO paper). `last_value` is the
+/// estimated value of the state after the last step; nothing is carried across
+/// the end of an episode.
+pub def gae_advantages(rewards: &list<f64>, values: &list<f64>, dones: &list<bool>, last_value: f64, gamma: f64, lambda: f64) -> list<f64> effect alloc, throw {
+    val n = list_len(rewards)
+    assert(list_len(values) == n && list_len(dones) == n, "every step needs a reward, a value and a done flag")
+    val out = zeros_like(rewards)
+    var next_value = last_value
+    var carried = 0.0
+    for back in 0..n {
+        val t = n - 1 - back
+        val on = if list_get(dones, t) { 0.0 } else { 1.0 }
+        val delta = list_get(rewards, t) + gamma * on * next_value - list_get(values, t)
+        carried = delta + gamma * lambda * on * carried
+        list_set(out, t, carried);
+        next_value = list_get(values, t)
+    }
+    out
+}
+
+/// The steps an agent has taken since it last learned.
+pub record Rollout {
+    states: list<list<f64>>,
+    actions: list<i64>,
+    rewards: list<f64>,
+    dones: list<bool>,
+    log_probs: list<f64>,
+    values: list<f64>
+}
+
+pub def rollout_new() -> Rollout effect alloc {
+    Rollout { states: list(), actions: list(), rewards: list(), dones: list(), log_probs: list(), values: list() }
+}
+
+/// Proximal policy optimisation (Schulman et al. 2017, algorithm 1) for a
+/// choice of actions, with separate networks for the policy and the values.
+pub record PpoAgent {
+    policy: Network,
+    value: Network,
+    policy_optimizer: AdamW,
+    value_optimizer: AdamW,
+    gamma: f64,
+    lambda: f64,
+    clip: f64,
+    entropy_weight: f64,
+    epochs: i64,
+    batch: i64
+}
+
+/// What a policy chose: the action, the logarithm of its probability, and the
+/// estimated value of the state.
+pub record PpoChoice { action: i64, log_prob: f64, value: f64 }
+
+/// An agent with the paper's settings: discount 0.99, lambda 0.95, clipping at
+/// 0.2, 10 passes in batches of 64. `hidden` holds the sizes of the hidden layers.
+pub def ppo_new(n_state: i64, hidden: &list<i64>, n_actions: i64, rate: f64) -> PpoAgent effect alloc, random, throw, time {
+    val to_policy: list<i64> = list(n_state)
+    val to_value: list<i64> = list(n_state)
+    for n in hidden { list_push(to_policy, n); list_push(to_value, n); }
+    list_push(to_policy, n_actions);
+    list_push(to_value, 1);
+    val policy = net_new(to_policy, HiddenLayer.Tanh, OutputLayer.Softmax)
+    val value = net_new(to_value, HiddenLayer.Tanh, OutputLayer.Linear)
+    // Start close to choosing every action equally often.
+    val last = n_actions * list_get(to_policy, list_len(to_policy) - 2)
+    for i in (list_len(policy.weights) - last)..list_len(policy.weights) { list_set(policy.weights, i, 0.01 * list_get(policy.weights, i)); }
+    var policy_optimizer = adamw_new(policy, rate, 0.0)
+    policy_optimizer.clip_norm = 0.5
+    var value_optimizer = adamw_new(value, rate, 0.0)
+    value_optimizer.clip_norm = 0.5
+    PpoAgent {
+        policy: policy, value: value, policy_optimizer: policy_optimizer, value_optimizer: value_optimizer,
+        gamma: 0.99, lambda: 0.95, clip: 0.2, entropy_weight: 0.01, epochs: 10, batch: 64
+    }
+}
+
+/// The estimated value of a state.
+pub def ppo_value(agent: &PpoAgent, state: &list<f64>) -> f64 effect alloc, throw { list_get(net_predict(agent.value, state), 0) }
+
+/// Draws an action with the probabilities the policy gives.
+pub def ppo_choose(agent: &PpoAgent, state: &list<f64>) -> PpoChoice effect alloc, random, throw, time {
+    val p = net_predict(agent.policy, state)
+    var left = random()
+    var action = list_len(p) - 1
+    for i in 0..list_len(p) {
+        left = left - list_get(p, i)
+        if left < 0.0 { action = i; break }
+    }
+    PpoChoice { action: action, log_prob: log(max(list_get(p, action), 1.0e-300)), value: ppo_value(agent, state) }
+}
+
+/// Stores a step. When an episode is only cut off by a time limit, add
+/// `gamma * ppo_value(agent, next_state)` to its last reward.
+pub def rollout_add(steps: &mut Rollout, state: list<f64>, chosen: &PpoChoice, reward: f64, done: bool) -> unit effect alloc {
+    list_push(steps.states, state);
+    list_push(steps.actions, chosen.action);
+    list_push(steps.rewards, reward);
+    list_push(steps.dones, done);
+    list_push(steps.log_probs, chosen.log_prob);
+    list_push(steps.values, chosen.value);
+}
+
+/// The derivative of the policy's loss for one step by the sums of its last
+/// layer: the clipped objective (eq. 7) and the entropy bonus (eq. 9).
+pub def ppo_policy_error(p: &list<f64>, action: i64, old_log_prob: f64, advantage: f64, clip: f64, entropy_weight: f64) -> list<f64> effect alloc {
+    val ratio = exp(log(max(list_get(p, action), 1.0e-300)) - old_log_prob)
+    // Clipped: a larger step in this direction no longer helps.
+    val clipped = if advantage >= 0.0 { ratio > 1.0 + clip } else { ratio < 1.0 - clip }
+    val pull = if clipped { 0.0 } else { advantage * ratio }
+    var entropy = 0.0
+    for q in p { if q > 0.0 { entropy = entropy - q * log(q) } }
+    val out: list<f64> = list()
+    for i in 0..list_len(p) {
+        val q = list_get(p, i)
+        val chosen = if i == action { 1.0 } else { 0.0 }
+        val spread = if q > 0.0 { q * (log(q) + entropy) } else { 0.0 }
+        list_push(out, entropy_weight * spread - pull * (chosen - q));
+    }
+    out
+}
+
+/// Learns from the stored steps. `last_state` is the state after the last one.
+/// The advantages are scaled to mean 0 and deviation 1 first, which is common
+/// practice and not part of the paper. Gives the mean squared value error.
+pub def ppo_learn(agent: &mut PpoAgent, steps: &Rollout, last_state: &list<f64>) -> f64 effect alloc, random, throw, time {
+    val n = list_len(steps.rewards)
+    if n == 0 { return 0.0 }
+    val raw = gae_advantages(steps.rewards, steps.values, steps.dones, ppo_value(agent, last_state), agent.gamma, agent.lambda)
+    var mean = 0.0
+    for a in raw { mean = mean + a / to_f64(n) }
+    var spread = 0.0
+    for a in raw { spread = spread + (a - mean) * (a - mean) / to_f64(n) }
+    val scale = 1.0 / (sqrt(spread) + 0.00000001)
+    var value_error = 0.0
+    for epoch in 0..agent.epochs {
+        val order = shuffle_indices(n)
+        value_error = 0.0
+        var start = 0
+        while start < n {
+            val end = min(start + agent.batch, n)
+            val size = to_f64(end - start)
+            var pw = zeros_like(agent.policy.weights)
+            var pb = zeros_like(agent.policy.biases)
+            var vw = zeros_like(agent.value.weights)
+            var vb = zeros_like(agent.value.biases)
+            for k in start..end {
+                val t = list_get(order, k)
+                val state = list_get(steps.states, t).clone()
+                val seen = net_forward(agent.policy, state)
+                val p = list_get(seen, list_len(seen) - 1).clone()
+                val error = ppo_policy_error(p, list_get(steps.actions, t), list_get(steps.log_probs, t), (list_get(raw, t) - mean) * scale / size, agent.clip, agent.entropy_weight / size)
+                net_backward(agent.policy, seen, error, &mut pw, &mut pb)
+                val rated = net_forward(agent.value, state)
+                val wrong = list_get(list_get(rated, list_len(rated) - 1), 0) - (list_get(raw, t) + list_get(steps.values, t))
+                net_backward(agent.value, rated, list(wrong / size), &mut vw, &mut vb)
+                value_error = value_error + wrong * wrong / to_f64(n)
+            }
+            adamw_step(&mut agent.policy_optimizer, &mut agent.policy, pw, pb)
+            adamw_step(&mut agent.value_optimizer, &mut agent.value, vw, vb)
+            start = end
+        }
+    }
+    value_error
+}

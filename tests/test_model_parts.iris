@@ -1,0 +1,141 @@
+// The parts that the learning modules are made of, each against values worked
+// out by hand or by a separate Python program.
+bring std.nn
+bring std.ml
+bring std.tensor
+bring std.uncertainty
+bring std.serial
+
+def near(a: f64, b: f64) -> bool { abs(a - b) < 1.0e-12 }
+
+def all_near(a: &list<f64>, b: &list<f64>, gap: f64) -> bool {
+    if list_len(a) != list_len(b) { return false }
+    for i in 0..list_len(a) { if !(abs(a[i] - b[i]) < gap) { return false } }
+    true
+}
+
+def networks() -> unit {
+    var net = net_new(list(2, 2, 1), HiddenLayer.Tanh, OutputLayer.Linear)
+    net.weights = list(0.1, 0.2, -0.3, 0.4, 1.5, -2.0)
+    net.biases = list(0.05, -0.05, 0.25)
+    val values = net_forward(net, list(1.0, 2.0))
+    assert(len(values) == 3 && all_near(values[0], list(1.0, 2.0), 1.0e-15))
+    assert(all_near(values[1], list(0.5005202111902353, 0.42189900525000795), 1.0e-12))
+    assert(near(values[2][0], 0.15698230628533694))
+
+    // With an error of 1 these are the derivatives of the output itself.
+    var gw = list(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    var gb = list(0.0, 0.0, 0.0)
+    val by_weight = list(1.1242192772851234, 2.2484385545702468, -1.6440024587381075, -3.288004917476215, 0.5005202111902353, 0.42189900525000795)
+    net_backward(net, values, list(1.0), &mut gw, &mut gb)
+    assert(all_near(gw, by_weight, 1.0e-12) && all_near(gb, list(1.1242192772851234, -1.6440024587381075, 1.0), 1.0e-12))
+    // The gradients are added to what is there.
+    net_backward(net, values, list(2.0), &mut gw, &mut gb)
+    assert(near(gw[3], 3.0 * -3.288004917476215) && near(gb[2], 3.0))
+
+    // The change of the gradients along a direction, against their difference.
+    val (x, target) = (list(0.7, -0.4), list(0.3))
+    val (along_w, along_b) = (list(0.5, -1.0, 0.25, 0.0, 1.0, -0.5), list(0.2, 0.0, -1.0))
+    val (hw, hb) = net_hessian_product(net, x, target, along_w, along_b)
+    val h = 1.0e-5
+    var up = net.clone()
+    var down = net.clone()
+    for i in 0..6 {
+        list_set(up.weights, i, net.weights[i] + h * along_w[i]);
+        list_set(down.weights, i, net.weights[i] - h * along_w[i]);
+    }
+    for i in 0..3 {
+        list_set(up.biases, i, net.biases[i] + h * along_b[i]);
+        list_set(down.biases, i, net.biases[i] - h * along_b[i]);
+    }
+    val (up_w, up_b) = net_gradients(up, x, target)
+    val (down_w, down_b) = net_gradients(down, x, target)
+    for i in 0..6 { assert(abs((up_w[i] - down_w[i]) / (2.0 * h) - hw[i]) < 1.0e-8, "weight " + to_str(i)) }
+    for i in 0..3 { assert(abs((up_b[i] - down_b[i]) / (2.0 * h) - hb[i]) < 1.0e-8, "bias " + to_str(i)) }
+
+    // One batch of y = 2 x against 0 for x = 1 and x = 3: a mean loss of
+    // (2 + 18) / 2, and Adam's first step has the size of the rate.
+    var line = net_new(list(1, 1), HiddenLayer.Tanh, OutputLayer.Linear)
+    line.weights = list(2.0)
+    var opt = adamw_new(line, 0.1, 0.0)
+    val loss = net_train_batch(&mut line, &mut opt, list(1.0, 5.0, 3.0), list(0.0, 9.0, 0.0), list(0, 2))
+    assert(near(loss, 10.0) && abs(line.weights[0] - 1.9) < 1.0e-8 && abs(line.biases[0] + 0.1) < 1.0e-8)
+}
+
+def tables_and_search() -> unit {
+    assert(take_rows(list(1.0, 2.0, 3.0, 4.0, 5.0, 6.0), 2, list(2, 0, 2)) == list(5.0, 6.0, 1.0, 2.0, 5.0, 6.0))
+
+    val (sizes, ways) = symmetric_eigen(list(2.0, 1.0, 1.0, 2.0), 2)
+    val half = sqrt(0.5)
+    assert(all_near(sizes, list(3.0, 1.0), 1.0e-12) && all_near(ways[0], list(half, half), 1.0e-12))
+    assert(near(abs(ways[1][0]), half) && near(ways[1][0] + ways[1][1], 0.0))
+
+    // The lowest place of (x - 1)^2 + 10 (y + 2)^2, asked and told by hand.
+    var search = cma_new(list(4.0, 4.0), 2.0, 0)
+    assert(search.points == 6 && search.done == "")
+    var best = 1.0e300
+    var place = list(0.0, 0.0)
+    for _ in 0..150 {
+        if search.done != "" { break }
+        val points = cma_ask(&mut search)
+        assert(len(points) == 6)
+        val found: list<f64> = list()
+        for p in points {
+            val v = (p[0] - 1.0) * (p[0] - 1.0) + 10.0 * (p[1] + 2.0) * (p[1] + 2.0)
+            if v < best { best = v; place = p.clone() }
+            list_push(found, v);
+        }
+        cma_tell(&mut search, found)
+    }
+    assert(best < 1.0e-8 && all_near(place, list(1.0, -2.0), 0.001), to_str(best))
+}
+
+def tensors() -> unit {
+    val t = tensor_from_data(list(1.0, 5.0, 2.0, 7.0, 0.0, 7.0), list(2, 3))
+    assert(tensor_argmax_axis(t, 1) == list(1, 0) && tensor_argmax_axis(t, 0) == list(1, 0, 1))
+    assert(tensor_broadcast_shape(list(4, 1, 3), list(2, 1)) == list(4, 2, 3))
+    val doubled = tensor_map(t, |v: f64| 2.0 * v + 1.0)
+    assert(doubled.0 == list(3.0, 11.0, 5.0, 15.0, 1.0, 15.0) && doubled.1 == list(2, 3))
+    val turned = tensor_reshape(t, list(3, -1))
+    assert(turned.0 == t.0 && turned.1 == list(3, 2))
+}
+
+def estimates() -> unit {
+    // 0.5 times the squared derivative 3, plus the noise 0.1.
+    var filter = kalman_new(list(2.0), list(0.5))
+    kalman_moved(&mut filter, list(4.0), list(3.0), list(0.1))
+    assert(filter.state == list(4.0) && near(filter.covariance[0], 4.6))
+
+    // Two degrees of freedom have a formula for the quantile: 4.3026.. times sqrt(2).
+    val (low, high) = nig_predictive_interval((1.0, 1.0, 1.0, 1.0), 0.95)
+    assert(abs(high - 1.0 - 6.0848698445933085) < 1.0e-9 && abs(low + high - 2.0) < 1.0e-9)
+
+    val x: list<f64> = list()
+    val y: list<f64> = list()
+    for i in 0..12 { list_push(x, 0.5 * to_f64(i)); list_push(y, sin((0.5 * to_f64(i)) to f64)); }
+    val tuned = unwrap(gp_tune(x, y, 1))
+    assert(tuned.log_evidence > unwrap(gp_fit(x, y, 1, 0.3, 0.5, 0.1)).log_evidence + 1.0)
+    for i in 0..5 {
+        val at = 0.7 + to_f64(i)
+        val (mean, _) = gp_predict(tuned, list(at))
+        assert(abs(mean - sin(at)) < 0.01, to_str(at) + ": " + to_str(mean))
+    }
+}
+
+def packets() -> unit {
+    // The bytes come from a Python program with its own CRC and framing.
+    val packet = unwrap(packet_decode(list(3, 1, 2, 4, 3, 83, 136)))
+    assert(packet.kind == 1 && packet.sequence == 2 && packet.payload == list(0, 3))
+    assert(is_err(packet_decode(list(3, 1, 2, 4, 3, 83, 137))) && is_err(packet_decode(list(2, 1))))
+}
+
+def main() -> i64 {
+    seed(11)
+    networks()
+    tables_and_search()
+    tensors()
+    estimates()
+    packets()
+    println("model parts ok")
+    0
+}

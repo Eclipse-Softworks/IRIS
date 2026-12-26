@@ -679,6 +679,9 @@ impl BorrowChecker {
                 let _ = self.check_expr(scrutinee);
                 let mut loans: Vec<Loan> = Vec::new();
                 for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        let _ = self.check_expr(guard);
+                    }
                     let arm_loans = self.check_expr(&arm.body);
                     self.check_arm_loans(&loans, &arm_loans);
                     loans.extend(arm_loans);

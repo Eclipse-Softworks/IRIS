@@ -1,0 +1,60 @@
+// String builtins give the same result on both backends (known-issues #167).
+// The interpreter used Rust's Unicode rules where native code used C's:
+// `to_upper("é")` was "É" interpreted and "é" natively, `trim` removed a
+// no-break space interpreted only, and `str_replace(s, "", t)` put `t`
+// between every character interpreted only. `str_count(s, "")` counted the
+// gaps between characters, and `parse_i64`/`parse_f64` skipped Unicode
+// spaces, interpreted only. Both now follow the native rules.
+
+def check_case() -> unit {
+    // Every letter that has another case changes, as Unicode has it.
+    assert(to_upper("héllo wörld") == "HÉLLO WÖRLD")
+    assert(to_lower("ÀBÇ Déf") == "àbç déf")
+    assert(to_upper("straße") == "STRASSE")
+    assert(to_lower("MiXeD 123") == "mixed 123")
+}
+
+def check_trim() -> unit {
+    assert(trim("  a b  ") == "a b")
+    assert(trim("\t\na\r\n") == "a")
+    // A no-break space (U+00A0) is white space to `trim`.
+    val nbsp = " x "
+    assert(len(nbsp) == 5)
+    assert(trim(nbsp) == "x")
+    // And to `parse_i64`/`parse_f64`, which skip the same white space as `trim`.
+    val sp = slice(nbsp, 0, 2)
+    assert(len(sp) == 2 && str_index(sp, 0) == 194)
+    assert(unwrap(parse_i64(sp + "12")) == 12)
+    assert(unwrap(parse_f64("1.5" + sp)) == 1.5)
+    assert(unwrap(parse_i64("\t12\r\n")) == 12)
+}
+
+def check_replace() -> unit {
+    assert(str_replace("a.b.c", ".", "-") == "a-b-c")
+    assert(str_replace("aaa", "a", "aa") == "aaaaaa")
+    // An empty pattern changes nothing.
+    assert(str_replace("abc", "", "x") == "abc")
+    // An empty pattern occurs nowhere.
+    assert(str_count("aaa", "") == 0)
+    assert(str_count("ababab", "ab") == 3 && str_count("aaaa", "aa") == 2)
+}
+
+def check_slicing() -> unit {
+    val s = "héllo"
+    assert(len(s) == 6)
+    assert(slice("abc", 1, 10) == "bc")
+    assert(slice("abc", 2, 1) == "")
+    assert(slice("abc", -1, 2) == "ab")
+    val parts = split("a,,b,", ",")
+    assert(list_len(parts) == 4 && list_get(parts, 1) == "")
+    assert(list_len(split("abc", "")) == 3)
+}
+
+def main() -> i64 {
+    check_case()
+    check_trim()
+    check_replace()
+    check_slicing()
+    println("text builtins agree")
+    return 0
+}

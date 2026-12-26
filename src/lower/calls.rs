@@ -1,123 +1,35 @@
-//! Function call, named-argument, method-call, taped-inlining, and `einsum` lowering.
+//! Function call, named-argument, method-call, and `einsum` lowering.
 
 use crate::error::LowerError;
 use crate::ir::instr::{BinOp, IrInstr, ScalarUnaryOp, TensorOp};
 use crate::ir::types::{DType, IrType};
 use crate::ir::value::ValueId;
-use crate::parser::ast::{AstExpr, AstStmt, Ident};
+use crate::parser::ast::{AstExpr, Ident};
 use crate::parser::lexer::Span;
 
+use super::array_args;
+use super::control::Code;
+use super::dotted::judge_method_of;
+use super::list_builtins::map_key_ty;
+use super::placed;
+use super::static_asserts;
 use super::{
-    builtin_arity_error, derive_einsum_result_type, get_qualified_enum_name_thir, hints,
-    infer_generic_fn_subs, ir_type_dispatch_name, lower_function_with_generics_and_subs,
-    mangle_param_list, method_on_builtin_type_thir, resolve_ast_type_with_subs, resolve_qualifier,
-    runtime_builtin, same_constructor, synth_marker_thir_expr, taped_inline_ok_block, thir_to_ast,
-    typeck, Lowerer, CURRENT_FN_ASTS, CURRENT_USER_FNS, DYN_UNCALLABLE,
+    builtin_arity_error, derive_einsum_result_type, hints, infer_generic_fn_subs,
+    lower_function_with_generics_and_subs, mangle_param_list, resolve_ast_type_with_subs,
+    runtime_builtin, synth_marker_thir_expr, thir_to_ast, typeck, Lowerer, CURRENT_USER_FNS,
 };
 
-impl<'m> Lowerer<'m> {
-    pub(super) fn resolve_thir_named_args(
-        &self,
-        callee_name: &str,
-        args: &[crate::thir::ThirExpr],
-        named_args: &[(String, crate::thir::ThirExpr)],
-        span: Span,
-    ) -> Result<Vec<crate::thir::ThirExpr>, LowerError> {
-        let params = self.fn_param_names.get(callee_name).ok_or_else(|| {
-            LowerError::Rejected {
-                detail: format!(
-                    "named arguments are not supported when calling `{}`. They are matched against declared parameter names, which are only known for functions defined in this program -- not builtins, externs or closures. Pass the arguments positionally instead.",
-                    callee_name
-                ),
-                span,
-            }
-        })?;
-
-        if args.len() > params.len() {
-            return Err(LowerError::Rejected {
-                detail: format!(
-                    "`{}` declares {} parameter(s) but {} positional argument(s) were given before the named ones",
-                    callee_name,
-                    params.len(),
-                    args.len()
-                ),
-                span,
-            });
-        }
-
-        let mut slots: Vec<Option<crate::thir::ThirExpr>> = params.iter().map(|_| None).collect();
-        for (i, a) in args.iter().enumerate() {
-            slots[i] = Some(a.clone());
-        }
-
-        for (name, value) in named_args {
-            let idx = params.iter().position(|p| p == name).ok_or_else(|| {
-                let suggestion = params
-                    .iter()
-                    .find(|p| {
-                        let n = name.as_bytes();
-                        let q = p.as_bytes();
-                        !n.is_empty() && !q.is_empty() && n[0] == q[0]
-                    })
-                    .cloned();
-                LowerError::Rejected {
-                    detail: match suggestion {
-                        Some(near) => format!(
-                            "`{}` has no parameter named `{}` -- did you mean `{}`? It declares: {}",
-                            callee_name, name, near, params.join(", ")
-                        ),
-                        None => format!(
-                            "`{}` has no parameter named `{}`. It declares: {}",
-                            callee_name, name, params.join(", ")
-                        ),
-                    },
-                    span: value.span,
-                }
-            })?;
-            if slots[idx].is_some() {
-                return Err(LowerError::Rejected {
-                    detail: format!(
-                        "parameter `{}` of `{}` is supplied more than once",
-                        name, callee_name
-                    ),
-                    span: value.span,
-                });
-            }
-            slots[idx] = Some(value.clone());
-        }
-
-        let defaults = self.fn_defaults.get(callee_name);
-        let mut out = Vec::with_capacity(params.len());
-        for (idx, slot) in slots.into_iter().enumerate() {
-            match slot {
-                Some(e) => out.push(e),
-                None => {
-                    let default_expr = defaults
-                        .and_then(|d| d.get(idx))
-                        .and_then(|d| d.as_ref())
-                        .ok_or_else(|| LowerError::Rejected {
-                        detail: format!(
-                            "parameter `{}` of `{}` has no default and was not supplied",
-                            params[idx], callee_name
-                        ),
-                        span,
-                    })?;
-                    out.push(crate::thir::ThirExpr {
-                        kind: crate::thir::ThirExprKind::Block(crate::thir::ThirBlock {
-                            scope_id: 0,
-                            stmts: vec![],
-                            tail: None,
-                            span: default_expr.span(),
-                        }),
-                        ty: crate::thir::ThirType::Open,
-                        span: default_expr.span(),
-                    });
-                }
-            }
-        }
-        Ok(out)
+/// How a diagnostic names a callee: `` `f` ``, or, for the local a call of a
+/// call's result is bound to (`f(1)(2)`, see `parse_postfix_call`), what it is.
+pub(super) fn callee_label(name: &str) -> String {
+    if name.starts_with(crate::parser::parse::POSTFIX_CALLEE_PREFIX) {
+        "a call's result".to_owned()
+    } else {
+        format!("`{name}`")
     }
+}
 
+impl<'m> Lowerer<'m> {
     pub(super) fn lower_thir_call(
         &mut self,
         callee: &str,
@@ -125,52 +37,49 @@ impl<'m> Lowerer<'m> {
         named_args: &[(String, crate::thir::ThirExpr)],
         span: Span,
     ) -> Result<(ValueId, IrType), LowerError> {
+        let at = Span::new(span.start.0, span.start.0 + callee.len() as u32);
+        if let Some(done) = self.call_as_function((callee, at), args, named_args, span)? {
+            return Ok(done);
+        }
         let callee_name = self.resolve_unqualified_name(callee);
 
-        // 1. Fold named arguments into positional order
-        let reordered_thir: Vec<crate::thir::ThirExpr>;
-        let args: &[crate::thir::ThirExpr] = if named_args.is_empty() {
-            args
-        } else {
-            reordered_thir = self.resolve_thir_named_args(&callee_name, args, named_args, span)?;
-            &reordered_thir
+        // 1. One argument for each parameter: names placed, defaults filled.
+        // The program's `split` is not the one a brought file calls (#199).
+        let from_fn = self.builder.func_name().to_string();
+        let full = match super::builtin_name_hidden(&from_fn, callee, &callee_name) {
+            true => "",
+            false => callee_name.as_str(),
+        };
+        let completed;
+        let (args, named_args) = match self.completed(full, callee, args, named_args, span)? {
+            Some(all) => {
+                completed = all;
+                (completed.as_slice(), &[][..])
+            }
+            None => (args, named_args),
         };
 
-        // 2. Check if user function shadows builtin
+        // 2. Check if user function shadows builtin. Only one the calling
+        // code can see does (#199).
+        let seen = |n: &str| !super::builtin_name_hidden(&from_fn, callee, n);
         let shadows_builtin = CURRENT_USER_FNS.with(|u| {
             let set = u.borrow();
-            set.contains(callee) || set.contains(&callee_name)
-        }) || self.generic_fns.contains_key(callee)
-            || self.generic_fns.contains_key(&callee_name);
+            (set.contains(callee) && seen(callee))
+                || (set.contains(&callee_name) && seen(&callee_name))
+        }) || (self.generic_fns.contains_key(callee) && seen(callee))
+            || (self.generic_fns.contains_key(&callee_name) && seen(&callee_name));
 
         let dispatch_name: &str = if shadows_builtin { "" } else { callee };
 
-        // 3. Resume continuation call
-        if let Some(ref rp_name) = self.resume_param_name {
-            let rp_name = rp_name.clone();
-            if callee == rp_name && args.len() == 1 {
-                let (val, val_ty) = self.lower_thir_expr_req(&args[0])?;
-                let cont_val = self.scope.get(&rp_name).map(|(v, _)| *v).ok_or_else(|| {
-                    LowerError::rich(
-                        "E0900",
-                        crate::diagnostics::Diagnostic::error(format!(
-                            "internal compiler error: continuation `{}` is not in scope",
-                            rp_name
-                        ))
-                        .with_primary_span(span.start.0, span.end.0, None),
-                    )
-                })?;
-                let result = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::ResumeCont {
-                        cont: cont_val,
-                        value: val,
-                        result,
-                    },
-                    Some(val_ty.clone()),
-                );
-                return Ok((result, val_ty));
-            }
+        // 3. `k(x)`, which answers the operation a handler handles.
+        if let (true, [value]) = (self.is_continuation(callee), args) {
+            return self.lower_resume(callee, Code::Thir(value));
+        }
+
+        // 3a. A closure held by a local. A parameter `f` is meant by `f(x)`,
+        // whatever function `f` the program has.
+        if let Some(called) = self.call_local_closure(&callee_name, args, span) {
+            return called;
         }
 
         // 4. Native channel / concurrency built-ins
@@ -193,8 +102,15 @@ impl<'m> Lowerer<'m> {
             return Ok(self.emit_unit_value());
         }
         if (dispatch_name == "send" || callee == "chan_send") && args.len() == 2 {
-            let (chan_val, _) = self.lower_thir_expr_req(&args[0])?;
-            let (val, val_ty) = self.lower_thir_expr_req(&args[1])?;
+            let (chan_val, chan_ty) = self.lower_thir_expr_req(&args[0])?;
+            if let Some(diag) = super::container_arg_diag("send", &chan_ty, args[0].span) {
+                return Err(LowerError::rich("E0110", diag));
+            }
+            let elem = match &chan_ty {
+                IrType::Chan(elem) => Some(&**elem),
+                _ => None,
+            };
+            let (val, val_ty) = self.argument(&args[1], "send", 1, elem, false)?;
             self.chan_elem_types
                 .entry(chan_val)
                 .or_insert_with(|| val_ty.clone());
@@ -229,7 +145,7 @@ impl<'m> Lowerer<'m> {
                 (None, other) => {
                     return Err(LowerError::TypeMismatch {
                         expected: "channel".into(),
-                        found: other.to_string(),
+                        found: hints::type_name(&other),
                         span,
                     });
                 }
@@ -254,10 +170,11 @@ impl<'m> Lowerer<'m> {
                 let param_ast = generic_fn.params.get(i);
                 let is_shared = param_ast.is_some_and(|p| super::is_shared_ref_ast_ty(&p.ty));
                 let is_mut = param_ast.is_some_and(|p| super::is_mut_ref_ast_ty(&p.ty));
-                let expected = param_ast
-                    .filter(|p| matches!(p.ty, crate::parser::ast::AstType::RefMut(_, _)))
-                    .map(|_| IrType::MutRef(Box::new(IrType::Infer)));
-                let (mut v, ty) = self.lower_thir_expr_for_expected_ty(arg, expected.as_ref())?;
+                let (mut v, ty) = if is_mut {
+                    self.lower_thir_expr_keep_ref_req(arg)?
+                } else {
+                    self.lower_thir_expr_req(arg)?
+                };
                 if !is_shared && !is_mut {
                     v = self.consume_owned_thir(arg, v, ty.clone())?.0;
                 }
@@ -265,10 +182,11 @@ impl<'m> Lowerer<'m> {
                 arg_tys.push(ty);
             }
 
-            let expected_ret = self
-                .binding_ty
-                .clone()
-                .or_else(|| self.expected_expr_ty.clone());
+            // A type parameter only the result mentions (`channel_bounded[T]
+            // (cap) -> chan<T>`) comes from the binding's annotation, the
+            // expected type, or else the checker, which saw how the result
+            // is used later (`send(ch, "s")` makes it a `chan<str>`).
+            let expected_ret = self.wanted().cloned().or_else(|| self.typeck_type(span));
             let subs = infer_generic_fn_subs(
                 &generic_fn,
                 &arg_tys,
@@ -282,6 +200,7 @@ impl<'m> Lowerer<'m> {
             if generic_fn.is_async {
                 concrete_ret = IrType::Task(Box::new(concrete_ret));
             }
+            self.coerce_generic_args(&generic_fn, &subs, &mut arg_vals, &mut arg_tys, span)?;
             if let Some(tmpl) = self.module.generic_templates.get(&callee_name) {
                 let mut mono_args =
                     Vec::with_capacity(tmpl.type_params.len() + tmpl.hkt_params.len());
@@ -364,55 +283,16 @@ impl<'m> Lowerer<'m> {
             return Ok((result, concrete_ret));
         }
 
-        // 6. Trait method static dispatch
-        if let Some(impls) = self.trait_dispatch.get(&callee_name).cloned() {
-            if !args.is_empty() {
-                let (first_val, first_ty) = self.lower_thir_expr_req(&args[0])?;
-                let type_key = ir_type_dispatch_name(&first_ty);
-                if let Some((_, mangled)) = impls
-                    .iter()
-                    .find(|(dispatch_ty, _)| ir_type_dispatch_name(dispatch_ty) == type_key)
-                {
-                    let mangled = mangled.clone();
-                    let ret_ty = self.sig_of(&mangled, span)?;
-                    let param_tys = self.fn_param_types.get(&mangled).cloned();
-                    let recv_val = if !self.is_callee_param_shared_ref(&mangled, 0)
-                        && !param_tys
-                            .as_ref()
-                            .and_then(|pts| pts.first())
-                            .is_some_and(|t| matches!(t, IrType::MutRef(_)))
-                    {
-                        self.consume_owned_thir(&args[0], first_val, first_ty.clone())?
-                            .0
-                    } else {
-                        first_val
-                    };
-                    let mut arg_vals = vec![recv_val];
-                    for (i, arg) in args[1..].iter().enumerate() {
-                        let slot = i + 1;
-                        let expected = param_tys
-                            .as_ref()
-                            .and_then(|pts| pts.get(slot))
-                            .filter(|t| matches!(t, IrType::MutRef(_)));
-                        let (mut v, vty) = self.lower_thir_expr_for_expected_ty(arg, expected)?;
-                        if !self.is_callee_param_shared_ref(&mangled, slot) && expected.is_none() {
-                            v = self.consume_owned_thir(arg, v, vty)?.0;
-                        }
-                        arg_vals.push(v);
-                    }
-                    let result = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::Call {
-                            result: Some(result),
-                            callee: mangled,
-                            args: arg_vals,
-                            result_ty: Some(ret_ty.clone()),
-                        },
-                        Some(ret_ty.clone()),
-                    );
-                    return Ok((result, ret_ty));
-                }
-            }
+        if let Some((_, first)) = named_args.first() {
+            let (code, diag) = placed::unnamed(&callee_label(callee), first.span);
+            return Err(LowerError::rich(code, *diag));
+        }
+
+        // 6. `static_assert` / `const_assert` are checked once everything is
+        // lowered (`static_asserts::check`): nothing is left to run.
+        if static_asserts::is_static_assert(dispatch_name) {
+            self.see_static_assert(span);
+            return Ok(self.emit_unit_value());
         }
 
         // 6b. Native assert lowering
@@ -616,15 +496,20 @@ impl<'m> Lowerer<'m> {
                         // A value passed by ownership transfers ownership unless
                         // this parameter slot is a shared `&T` or `&mut T` borrow.
                         if !self.is_callee_param_shared_ref(&callee_name, slot)
-                            && !matches!(param_ty, IrType::MutRef(_))
+                            && !matches!(param_ty, IrType::MutRef(_) | IrType::Slice { .. })
                         {
                             let (moved, moved_ty) = self.consume_owned_thir(arg, v, vty)?;
                             v = moved;
                             vty = moved_ty;
                         }
                     }
+                    // A trait object, or a list where an array is given (#168).
                     let expected = expected_param
-                        .filter(|t| matches!(t, IrType::TraitObject { .. }))
+                        .filter(|t| {
+                            matches!(t, IrType::TraitObject { .. })
+                                || (matches!(t, IrType::List(_))
+                                    && matches!(vty, IrType::Array { .. }))
+                        })
                         .cloned();
                     let v = match expected {
                         Some(exp) => self.coerce_to_trait_object(v, vty, &exp, arg.span)?.0,
@@ -642,7 +527,9 @@ impl<'m> Lowerer<'m> {
                     let expected = callee_param_tys
                         .as_ref()
                         .and_then(|ts| ts.get(start_idx + offset));
-                    let (v, _) = self.lower_expr_for_expected_ty(default_expr, expected)?;
+                    let (v, ty) =
+                        self.wanting(expected, |this| this.lower_default(default_expr))?;
+                    let (v, _) = self.coerce_to_elem(expected, v, ty, default_expr.span())?;
                     arg_vals.push(v);
                 }
             }
@@ -674,12 +561,6 @@ impl<'m> Lowerer<'m> {
                 return Ok((result, ret_ty));
             }
 
-            if arg_vals.iter().any(|v| self.tape_nodes.contains_key(v)) {
-                if let Some(inlined) = self.try_lower_taped_call(&callee_name, &arg_vals)? {
-                    return Ok(inlined);
-                }
-            }
-
             let result = self.builder.fresh_value();
             self.builder.push_instr(
                 IrInstr::Call {
@@ -691,37 +572,6 @@ impl<'m> Lowerer<'m> {
                 Some(ret_ty.clone()),
             );
             return Ok((result, ret_ty));
-        }
-
-        // 8. Closure call from local scope
-        if let Some((closure_val, closure_ty)) = self.load_scope_var(&callee_name) {
-            if let IrType::Fn { params, ret } = &closure_ty {
-                let offset = params.len().saturating_sub(args.len());
-                let mut arg_vals = Vec::with_capacity(args.len());
-                for (i, a) in args.iter().enumerate() {
-                    let expected = params.get(offset + i);
-                    let (v, vty) = self.lower_thir_expr_for_expected_ty(a, expected)?;
-                    let v = if !expected.is_some_and(|t| matches!(t, IrType::MutRef(_))) {
-                        self.consume_owned_thir(a, v, vty)?.0
-                    } else {
-                        v
-                    };
-                    arg_vals.push(v);
-                }
-                let result = self.builder.fresh_value();
-                let ret_ty = (**ret).clone();
-                self.builder.push_instr(
-                    IrInstr::CallClosure {
-                        result: Some(result),
-                        closure: closure_val,
-                        args: arg_vals,
-                        result_ty: ret_ty.clone(),
-                        pass_env: true,
-                    },
-                    Some(ret_ty.clone()),
-                );
-                return Ok((result, ret_ty));
-            }
         }
 
         // 9. Built-in fallback through lower_call
@@ -737,125 +587,85 @@ impl<'m> Lowerer<'m> {
         self.lower_call(&callee_ident, &ast_args, &ast_named_args, span)
     }
 
+    /// Whether `closure` declares its parameter `i` as `&T`, when that is
+    /// known: it is a parameter with a function type, or a closure this
+    /// function makes.
+    pub(super) fn closure_lends(&self, closure: ValueId, i: usize) -> Option<bool> {
+        if let Some(by_value) = self.builder.place_meta().closure_params.get(&closure) {
+            return by_value.get(i).map(|own| !own);
+        }
+        let Some(IrInstr::MakeClosure {
+            fn_name, captures, ..
+        }) = self.builder.defining_instr(closure)
+        else {
+            return None;
+        };
+        let lifted = self.lifted_fns.borrow();
+        let made = lifted.iter().find(|f| f.name == *fn_name)?;
+        let param = made.blocks.first()?.params.get(captures.len() + i)?;
+        Some(
+            made.place_meta.shared_refs.contains_key(&param.id)
+                || made.place_meta.borrowed_params.contains(&param.id),
+        )
+    }
+
+    /// The receiver of a method declared `self: &mut T`, lent as `&mut base`
+    /// is: a variable's own cell, a `&mut` parameter as it is, or a cell
+    /// holding a field that is copied back once the call returns. Before,
+    /// the receiver's value was passed where the method expected a cell, and
+    /// the program crashed (#194). A temporary is lent a cell of its own.
+    pub(super) fn lend_receiver_mut_thir(
+        &mut self,
+        base: &crate::thir::ThirExpr,
+        base_val: ValueId,
+        base_ty: &IrType,
+    ) -> Result<ValueId, LowerError> {
+        if matches!(base_ty, IrType::MutRef(_)) {
+            return Ok(base_val);
+        }
+        let mut root = base;
+        while let crate::thir::ThirExprKind::Field { base: inner, .. }
+        | crate::thir::ThirExprKind::TupleIndex { base: inner, .. }
+        | crate::thir::ThirExprKind::Index { base: inner, .. } = &root.kind
+        {
+            root = inner;
+        }
+        if matches!(root.kind, crate::thir::ThirExprKind::Value { .. }) {
+            let lent = crate::thir::ThirExpr {
+                kind: crate::thir::ThirExprKind::RefMut(Box::new(base.clone())),
+                ty: base.ty.clone(),
+                span: base.span,
+            };
+            if let Some(result) = self.try_lower_thir_expr_keep_ref(&lent) {
+                return result.map(|(v, _)| v);
+            }
+        }
+        let cell = self.builder.fresh_value();
+        self.builder.push_instr(
+            IrInstr::CellNew {
+                result: cell,
+                init: base_val,
+                elem_ty: base_ty.clone(),
+            },
+            Some(IrType::MutRef(Box::new(base_ty.clone()))),
+        );
+        Ok(cell)
+    }
+
     pub(super) fn lower_thir_method_call(
         &mut self,
         base: &crate::thir::ThirExpr,
         method: &str,
         args: &[crate::thir::ThirExpr],
+        names: &[String],
         span: Span,
     ) -> Result<(ValueId, IrType), LowerError> {
-        if let crate::thir::ThirExprKind::Value {
-            name: base_name, ..
-        } = &base.kind
-        {
-            let resolved_q = resolve_qualifier(base_name);
-            let base_resolved_enum = self.resolve_unqualified_name(base_name);
-            if !self.scope.contains_key(base_name)
-                && self.module.enum_def(&base_resolved_enum).is_none()
-                && self.module.struct_def(&base_resolved_enum).is_none()
-            {
-                let mangled_fn = format!("{}__{}", resolved_q, method);
-                if self.generic_fns.contains_key(mangled_fn.as_str()) {
-                    return self.lower_thir_call(&mangled_fn, args, &[], span);
-                }
-                let ret_ty = self
-                    .fn_sigs
-                    .get(mangled_fn.as_str())
-                    .cloned()
-                    .or_else(|| self.mono_sigs.borrow().get(mangled_fn.as_str()).cloned());
-                if let Some(ret_ty) = ret_ty {
-                    let mut arg_vals = Vec::with_capacity(args.len());
-                    for arg in args {
-                        let (v, _) = self.lower_thir_expr_req(arg)?;
-                        arg_vals.push(v);
-                    }
-                    let result = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::Call {
-                            result: Some(result),
-                            callee: mangled_fn,
-                            args: arg_vals,
-                            result_ty: Some(ret_ty.clone()),
-                        },
-                        Some(ret_ty.clone()),
-                    );
-                    return Ok((result, ret_ty));
-                }
-
-                let unqualified_mangled_fn = self.resolve_unqualified_name(method);
-                if self
-                    .generic_fns
-                    .contains_key(unqualified_mangled_fn.as_str())
-                {
-                    return self.lower_thir_call(&unqualified_mangled_fn, args, &[], span);
-                }
-                if self.fn_sigs.contains_key(unqualified_mangled_fn.as_str())
-                    || self
-                        .mono_sigs
-                        .borrow()
-                        .contains_key(unqualified_mangled_fn.as_str())
-                {
-                    return self.lower_thir_call(&unqualified_mangled_fn, args, &[], span);
-                }
-            }
-            if let Some(variants) = self.module.enum_def(&base_resolved_enum) {
-                let variants = variants.clone();
-                if let Some(variant_idx) = variants.iter().position(|v| v == method) {
-                    let mut field_vals = Vec::with_capacity(args.len());
-                    for arg in args {
-                        let (v, t) = self.lower_thir_expr_req(arg)?;
-                        let (v, _) = self.consume_owned_thir(arg, v, t)?;
-                        field_vals.push(v);
-                    }
-                    let result_ty = IrType::Enum {
-                        name: base_resolved_enum,
-                        variants,
-                    };
-                    let result = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::MakeVariant {
-                            result,
-                            variant_idx,
-                            fields: field_vals,
-                            result_ty: result_ty.clone(),
-                        },
-                        Some(result_ty.clone()),
-                    );
-                    return Ok((result, result_ty));
-                }
-            }
+        if let Some(called) = self.call_by_path(base, method, args, names, span)? {
+            return Ok(called);
         }
-
-        if let Some(enum_name) = get_qualified_enum_name_thir(base) {
-            if let Some(variants) = self.module.enum_def(&enum_name) {
-                let variants = variants.clone();
-                if let Some(variant_idx) = variants.iter().position(|v| v == method) {
-                    let mut field_vals = Vec::with_capacity(args.len());
-                    for arg in args {
-                        let (v, t) = self.lower_thir_expr_req(arg)?;
-                        let (v, _) = self.consume_owned_thir(arg, v, t)?;
-                        field_vals.push(v);
-                    }
-                    let result_ty = IrType::Enum {
-                        name: enum_name,
-                        variants,
-                    };
-                    let result = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::MakeVariant {
-                            result,
-                            variant_idx,
-                            fields: field_vals,
-                            result_ty: result_ty.clone(),
-                        },
-                        Some(result_ty.clone()),
-                    );
-                    return Ok((result, result_ty));
-                }
-            }
-        }
-
         let (base_val, base_ty) = self.lower_thir_expr_req(base)?;
+        let (base_val, base_ty) = self.list_to_read(base_val, base_ty, method);
+        judge_method_of(&base_ty, method, args, names, span)?;
 
         if let IrType::List(inner_elem_ty) = &base_ty.clone() {
             let elem_ty = *inner_elem_ty.clone();
@@ -878,15 +688,7 @@ impl<'m> Lowerer<'m> {
                     return Ok((result, ty));
                 }
                 "push" => {
-                    if args.len() != 1 {
-                        return Err(builtin_arity_error(
-                            "push() requires exactly 1 argument",
-                            args.len(),
-                            span,
-                        ));
-                    }
-                    let (v, vty) = self.lower_thir_expr_req(&args[0])?;
-                    let (v, _) = self.consume_owned_thir(&args[0], v, vty)?;
+                    let (v, _) = self.argument(&args[0], method, 0, Some(&elem_ty), false)?;
                     self.builder.push_instr(
                         IrInstr::ListPush {
                             list: base_val,
@@ -918,13 +720,6 @@ impl<'m> Lowerer<'m> {
                     return Ok((result, elem_ty));
                 }
                 "get" => {
-                    if args.len() != 1 {
-                        return Err(builtin_arity_error(
-                            "get() requires exactly 1 argument",
-                            args.len(),
-                            span,
-                        ));
-                    }
                     let (idx, _) = self.lower_thir_expr_req(&args[0])?;
                     let result = self.builder.fresh_value();
                     self.builder.push_instr(
@@ -939,16 +734,8 @@ impl<'m> Lowerer<'m> {
                     return Ok((result, elem_ty));
                 }
                 "set" => {
-                    if args.len() != 2 {
-                        return Err(builtin_arity_error(
-                            "set() requires exactly 2 arguments",
-                            args.len(),
-                            span,
-                        ));
-                    }
                     let (idx, _) = self.lower_thir_expr_req(&args[0])?;
-                    let (v, vty) = self.lower_thir_expr_req(&args[1])?;
-                    let (v, _) = self.consume_owned_thir(&args[1], v, vty)?;
+                    let (v, _) = self.argument(&args[1], method, 1, Some(&elem_ty), false)?;
                     self.builder.push_instr(
                         IrInstr::ListSet {
                             list: base_val,
@@ -1020,14 +807,8 @@ impl<'m> Lowerer<'m> {
                     return Ok((result, inner));
                 }
                 "unwrap_or" => {
-                    if args.len() != 1 {
-                        return Err(builtin_arity_error(
-                            "unwrap_or() requires exactly 1 argument",
-                            args.len(),
-                            span,
-                        ));
-                    }
-                    let (default_val, _default_ty) = self.lower_thir_expr_req(&args[0])?;
+                    let (default_val, _) =
+                        self.argument(&args[0], method, 0, Some(&inner), false)?;
                     let is_some_result = self.builder.fresh_value();
                     self.builder.push_instr(
                         IrInstr::IsSome {
@@ -1083,20 +864,13 @@ impl<'m> Lowerer<'m> {
                     return Ok((merge_result, inner));
                 }
                 "map" => {
-                    if args.len() != 1 {
-                        return Err(builtin_arity_error(
-                            "map() requires exactly 1 argument",
-                            args.len(),
-                            span,
-                        ));
-                    }
                     let (f_val, f_ty) = self.lower_thir_expr_req(&args[0])?;
                     let ret_ty = match &f_ty {
                         IrType::Fn { ret, .. } => (**ret).clone(),
                         other => {
                             return Err(LowerError::TypeMismatch {
                                 expected: "a function".into(),
-                                found: other.to_string(),
+                                found: hints::type_name(other),
                                 span,
                             })
                         }
@@ -1250,14 +1024,7 @@ impl<'m> Lowerer<'m> {
                     return Ok((result, err));
                 }
                 "unwrap_or" => {
-                    if args.len() != 1 {
-                        return Err(builtin_arity_error(
-                            "unwrap_or() requires exactly 1 argument",
-                            args.len(),
-                            span,
-                        ));
-                    }
-                    let (default_val, _) = self.lower_thir_expr_req(&args[0])?;
+                    let (default_val, _) = self.argument(&args[0], method, 0, Some(&ok), false)?;
                     let is_ok_result = self.builder.fresh_value();
                     self.builder.push_instr(
                         IrInstr::IsOk {
@@ -1364,13 +1131,6 @@ impl<'m> Lowerer<'m> {
                     return Ok((result, IrType::Str));
                 }
                 "contains" => {
-                    if args.len() != 1 {
-                        return Err(builtin_arity_error(
-                            "contains() requires exactly 1 argument",
-                            args.len(),
-                            span,
-                        ));
-                    }
                     let (needle, _) = self.lower_thir_expr_req(&args[0])?;
                     let result = self.builder.fresh_value();
                     self.builder.push_instr(
@@ -1384,13 +1144,6 @@ impl<'m> Lowerer<'m> {
                     return Ok((result, IrType::Scalar(DType::Bool)));
                 }
                 "starts_with" => {
-                    if args.len() != 1 {
-                        return Err(builtin_arity_error(
-                            "starts_with() requires exactly 1 argument",
-                            args.len(),
-                            span,
-                        ));
-                    }
                     let (prefix, _) = self.lower_thir_expr_req(&args[0])?;
                     let result = self.builder.fresh_value();
                     self.builder.push_instr(
@@ -1404,13 +1157,6 @@ impl<'m> Lowerer<'m> {
                     return Ok((result, IrType::Scalar(DType::Bool)));
                 }
                 "ends_with" => {
-                    if args.len() != 1 {
-                        return Err(builtin_arity_error(
-                            "ends_with() requires exactly 1 argument",
-                            args.len(),
-                            span,
-                        ));
-                    }
                     let (suffix, _) = self.lower_thir_expr_req(&args[0])?;
                     let result = self.builder.fresh_value();
                     self.builder.push_instr(
@@ -1424,13 +1170,6 @@ impl<'m> Lowerer<'m> {
                     return Ok((result, IrType::Scalar(DType::Bool)));
                 }
                 "index" => {
-                    if args.len() != 1 {
-                        return Err(builtin_arity_error(
-                            "index() requires exactly 1 argument",
-                            args.len(),
-                            span,
-                        ));
-                    }
                     let (idx, _) = self.lower_thir_expr_req(&args[0])?;
                     let result = self.builder.fresh_value();
                     self.builder.push_instr(
@@ -1444,13 +1183,6 @@ impl<'m> Lowerer<'m> {
                     return Ok((result, IrType::Scalar(DType::I64)));
                 }
                 "slice" => {
-                    if args.len() != 2 {
-                        return Err(builtin_arity_error(
-                            "slice() requires exactly 2 arguments",
-                            args.len(),
-                            span,
-                        ));
-                    }
                     let (start, _) = self.lower_thir_expr_req(&args[0])?;
                     let (end, _) = self.lower_thir_expr_req(&args[1])?;
                     let result = self.builder.fresh_value();
@@ -1466,13 +1198,6 @@ impl<'m> Lowerer<'m> {
                     return Ok((result, IrType::Str));
                 }
                 "find" => {
-                    if args.len() != 1 {
-                        return Err(builtin_arity_error(
-                            "find() requires exactly 1 argument",
-                            args.len(),
-                            span,
-                        ));
-                    }
                     let (needle, _) = self.lower_thir_expr_req(&args[0])?;
                     let result = self.builder.fresh_value();
                     self.builder.push_instr(
@@ -1486,13 +1211,6 @@ impl<'m> Lowerer<'m> {
                     return Ok((result, IrType::Option(Box::new(IrType::Scalar(DType::I64)))));
                 }
                 "replace" => {
-                    if args.len() != 2 {
-                        return Err(builtin_arity_error(
-                            "replace() requires exactly 2 arguments",
-                            args.len(),
-                            span,
-                        ));
-                    }
                     let (old_s, _) = self.lower_thir_expr_req(&args[0])?;
                     let (new_s, _) = self.lower_thir_expr_req(&args[1])?;
                     let result = self.builder.fresh_value();
@@ -1539,13 +1257,6 @@ impl<'m> Lowerer<'m> {
                     return Ok((result, IrType::Scalar(DType::Bool)));
                 }
                 "split" => {
-                    if args.len() != 1 {
-                        return Err(builtin_arity_error(
-                            "split() requires exactly 1 argument",
-                            args.len(),
-                            span,
-                        ));
-                    }
                     let (delim, _) = self.lower_thir_expr_req(&args[0])?;
                     let result = self.builder.fresh_value();
                     self.builder.push_instr(
@@ -1559,13 +1270,6 @@ impl<'m> Lowerer<'m> {
                     return Ok((result, IrType::List(Box::new(IrType::Str))));
                 }
                 "repeat" => {
-                    if args.len() != 1 {
-                        return Err(builtin_arity_error(
-                            "repeat() requires exactly 1 argument",
-                            args.len(),
-                            span,
-                        ));
-                    }
                     let (count, _) = self.lower_thir_expr_req(&args[0])?;
                     let result = self.builder.fresh_value();
                     self.builder.push_instr(
@@ -1596,7 +1300,7 @@ impl<'m> Lowerer<'m> {
             }
         }
 
-        if let IrType::Map(_k_ty, v_ty) = &base_ty {
+        if let IrType::Map(k_ty, v_ty) = &base_ty {
             let v = (**v_ty).clone();
             match method {
                 "len" => {
@@ -1612,13 +1316,6 @@ impl<'m> Lowerer<'m> {
                     return Ok((result, ty));
                 }
                 "get" => {
-                    if args.len() != 1 {
-                        return Err(builtin_arity_error(
-                            "get() requires exactly 1 argument",
-                            args.len(),
-                            span,
-                        ));
-                    }
                     let (k, _) = self.lower_thir_expr_req(&args[0])?;
                     let result = self.builder.fresh_value();
                     let ret_ty = IrType::Option(Box::new(v.clone()));
@@ -1634,17 +1331,8 @@ impl<'m> Lowerer<'m> {
                     return Ok((result, ret_ty));
                 }
                 "set" => {
-                    if args.len() != 2 {
-                        return Err(builtin_arity_error(
-                            "set() requires exactly 2 arguments",
-                            args.len(),
-                            span,
-                        ));
-                    }
-                    let (k, kty) = self.lower_thir_expr_req(&args[0])?;
-                    let (k, _) = self.consume_owned_thir(&args[0], k, kty)?;
-                    let (v_val, vty) = self.lower_thir_expr_req(&args[1])?;
-                    let (v_val, _) = self.consume_owned_thir(&args[1], v_val, vty)?;
+                    let (k, _) = self.argument(&args[0], method, 0, Some(k_ty), false)?;
+                    let (v_val, _) = self.argument(&args[1], method, 1, Some(&v), false)?;
                     self.builder.push_instr(
                         IrInstr::MapSet {
                             map: base_val,
@@ -1665,13 +1353,6 @@ impl<'m> Lowerer<'m> {
                     return Ok((zero, IrType::Scalar(DType::I64)));
                 }
                 "contains" => {
-                    if args.len() != 1 {
-                        return Err(builtin_arity_error(
-                            "contains() requires exactly 1 argument",
-                            args.len(),
-                            span,
-                        ));
-                    }
                     let (k, _) = self.lower_thir_expr_req(&args[0])?;
                     let result = self.builder.fresh_value();
                     self.builder.push_instr(
@@ -1692,14 +1373,7 @@ impl<'m> Lowerer<'m> {
             let elem = (**inner).clone();
             match method {
                 "send" => {
-                    if args.len() != 1 {
-                        return Err(builtin_arity_error(
-                            "send() requires exactly 1 argument",
-                            args.len(),
-                            span,
-                        ));
-                    }
-                    let (v, v_ty) = self.lower_thir_expr_req(&args[0])?;
+                    let (v, v_ty) = self.argument(&args[0], method, 0, Some(&elem), false)?;
                     self.chan_elem_types
                         .entry(base_val)
                         .or_insert_with(|| v_ty.clone());
@@ -1742,400 +1416,7 @@ impl<'m> Lowerer<'m> {
             }
         }
 
-        if self.fn_sigs.contains_key(method) || self.generic_fns.contains_key(method) {
-            let mut call_args = Vec::with_capacity(args.len() + 1);
-            call_args.push(base.clone());
-            call_args.extend(args.iter().cloned());
-            return self.lower_thir_call(method, &call_args, &[], span);
-        }
-
-        if let IrType::TraitObject {
-            name: trait_name,
-            methods: trait_methods,
-        } = &base_ty
-        {
-            let method_sig = trait_methods
-                .iter()
-                .find(|m| m.name == *method)
-                .or_else(|| {
-                    self.module
-                        .trait_def(trait_name)
-                        .and_then(|methods| methods.iter().find(|m| m.name == *method))
-                })
-                .cloned()
-                .ok_or_else(|| {
-                    let uncallable = DYN_UNCALLABLE
-                        .with(|d| d.borrow().contains(&(trait_name.clone(), method.to_string())));
-                    let message = if uncallable {
-                        format!(
-                            "`{method}` of `{trait_name}` uses the trait's associated type, which only an impl knows, so it cannot be called through `dyn {trait_name}`"
-                        )
-                    } else {
-                        format!("trait `{trait_name}` has no method `{method}`")
-                    };
-                    LowerError::rich(
-                        "E0117",
-                        crate::diagnostics::Diagnostic::error(message)
-                            .with_primary_span(span.start.0, span.end.0, None),
-                    )
-                })?;
-            let mut arg_vals = Vec::with_capacity(args.len());
-            for arg in args {
-                let (v, _) = self.lower_thir_expr_req(arg)?;
-                arg_vals.push(v);
-            }
-            let ret_ty = *method_sig.ret.clone();
-            let result = self.builder.fresh_value();
-            self.builder.push_instr(
-                IrInstr::DynCall {
-                    result,
-                    obj: base_val,
-                    method_name: method.to_string(),
-                    args: arg_vals,
-                    result_ty: ret_ty.clone(),
-                },
-                Some(ret_ty.clone()),
-            );
-            return Ok((result, ret_ty));
-        }
-
-        if !matches!(base_ty, IrType::Struct { .. }) {
-            if let Some(cands) = self.trait_dispatch.get(method) {
-                let exact = cands.iter().find(|(recv_ty, _)| recv_ty == &base_ty);
-                let chosen = match exact {
-                    Some(hit) => Some(hit),
-                    None => {
-                        let same_ctor: Vec<&(IrType, String)> = cands
-                            .iter()
-                            .filter(|(recv_ty, _)| same_constructor(recv_ty, &base_ty))
-                            .collect();
-                        if same_ctor.len() == 1 {
-                            Some(same_ctor[0])
-                        } else {
-                            None
-                        }
-                    }
-                };
-                if let Some((_, fname)) = chosen {
-                    let fname = fname.clone();
-                    let param_tys = self.fn_param_types.get(&fname).cloned();
-                    let recv_val = if !self.is_callee_param_shared_ref(&fname, 0)
-                        && !param_tys
-                            .as_ref()
-                            .and_then(|t| t.first())
-                            .is_some_and(|t| matches!(t, IrType::MutRef(_)))
-                    {
-                        self.consume_owned_thir(base, base_val, base_ty.clone())?.0
-                    } else {
-                        base_val
-                    };
-                    let mut arg_vals = Vec::with_capacity(args.len() + 1);
-                    arg_vals.push(recv_val);
-                    for (i, arg) in args.iter().enumerate() {
-                        let slot = i + 1;
-                        let expected = param_tys.as_ref().and_then(|t| t.get(slot));
-                        let (v, vty) = self.lower_thir_expr_for_expected_ty(arg, expected)?;
-                        let v = if !self.is_callee_param_shared_ref(&fname, slot)
-                            && !expected.is_some_and(|t| matches!(t, IrType::MutRef(_)))
-                        {
-                            self.consume_owned_thir(arg, v, vty)?.0
-                        } else {
-                            v
-                        };
-                        arg_vals.push(v);
-                    }
-                    let ret_ty = self.sig_of(&fname, span)?;
-                    let result = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::Call {
-                            result: Some(result),
-                            callee: fname,
-                            args: arg_vals,
-                            result_ty: Some(ret_ty.clone()),
-                        },
-                        Some(ret_ty.clone()),
-                    );
-                    return Ok((result, ret_ty));
-                }
-            }
-        }
-
-        let type_name = match &base_ty {
-            IrType::Struct { name, .. } => name.clone(),
-            IrType::TypeParam(tp_name) => {
-                let param_tys = self
-                    .trait_dispatch
-                    .get(method)
-                    .and_then(|cands| cands.first())
-                    .and_then(|(_, fname)| self.fn_param_types.get(fname).cloned());
-                let mut arg_vals = Vec::with_capacity(args.len() + 1);
-                arg_vals.push(base_val);
-                for (i, arg) in args.iter().enumerate() {
-                    let expected = param_tys
-                        .as_ref()
-                        .and_then(|pts| pts.get(i + 1))
-                        .filter(|t| matches!(t, IrType::MutRef(_)));
-                    let (v, _) = self.lower_thir_expr_for_expected_ty(arg, expected)?;
-                    arg_vals.push(v);
-                }
-                let ret_ty = self
-                    .trait_dispatch
-                    .get(method)
-                    .and_then(|cands| cands.first())
-                    .and_then(|(_, fname)| self.fn_sigs.get(fname).cloned())
-                    .unwrap_or(IrType::Str);
-                let result = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::Call {
-                        result: Some(result),
-                        callee: format!("__trait_method__{tp_name}____{method}"),
-                        args: arg_vals,
-                        result_ty: Some(ret_ty.clone()),
-                    },
-                    Some(ret_ty.clone()),
-                );
-                return Ok((result, ret_ty));
-            }
-            other => {
-                if method == "clone" && args.is_empty() {
-                    return self.emit_clone_method_call_thir(base, base_val, other.clone(), span);
-                }
-                return Err(method_on_builtin_type_thir(other, method, base, args, span));
-            }
-        };
-
-        let struct_mangled = format!("{}__{}", type_name, method);
-        if !self.fn_sigs.contains_key(&struct_mangled) {
-            if let Some(fields) = self.module.struct_def(&type_name) {
-                if let Some((_, field_ty)) = fields.iter().find(|(name, _)| name == method) {
-                    if let IrType::Fn { params, ret } = field_ty {
-                        let params = params.clone();
-                        let ret = ret.clone();
-                        let offset = params.len().saturating_sub(args.len());
-                        let field_val = self.builder.fresh_value();
-                        self.builder.push_instr(
-                            IrInstr::GetField {
-                                result: field_val,
-                                base: base_val,
-                                field_index: fields.iter().position(|(n, _)| n == method).unwrap(),
-                                result_ty: field_ty.clone(),
-                            },
-                            Some(field_ty.clone()),
-                        );
-                        let mut arg_vals = Vec::with_capacity(args.len());
-                        for (i, arg) in args.iter().enumerate() {
-                            let expected = params.get(offset + i);
-                            let (v, _) = self.lower_thir_expr_for_expected_ty(arg, expected)?;
-                            arg_vals.push(v);
-                        }
-                        let ret_ty = *ret;
-                        let result = self.builder.fresh_value();
-                        self.builder.push_instr(
-                            IrInstr::CallClosure {
-                                result: Some(result),
-                                closure: field_val,
-                                args: arg_vals,
-                                result_ty: ret_ty.clone(),
-                                pass_env: false,
-                            },
-                            Some(ret_ty.clone()),
-                        );
-                        return Ok((result, ret_ty));
-                    }
-                }
-            }
-        }
-
-        let mangled = if self.fn_sigs.contains_key(&struct_mangled) {
-            struct_mangled
-        } else if let Some(impls) = self.trait_dispatch.get(method) {
-            let dispatch_ty = IrType::Struct {
-                name: type_name.clone(),
-                fields: Vec::new(),
-            };
-            impls
-                .iter()
-                .find(|(ty, _)| {
-                    if let (IrType::Struct { name: n1, .. }, IrType::Struct { name: n2, .. }) =
-                        (ty, &dispatch_ty)
-                    {
-                        n1 == n2
-                    } else {
-                        ty == &dispatch_ty
-                    }
-                })
-                .map(|(_, name)| name.clone())
-                .unwrap_or(struct_mangled)
-        } else {
-            struct_mangled
-        };
-
-        if method == "clone" && args.is_empty() && !self.fn_sigs.contains_key(&mangled) {
-            return self.emit_clone_method_call_thir(base, base_val, base_ty, span);
-        }
-
-        let ret_ty = self.sig_of(&mangled, span)?;
-
-        let param_tys = self.fn_param_types.get(&mangled).cloned();
-        let recv_val = if !self.is_callee_param_shared_ref(&mangled, 0)
-            && !param_tys
-                .as_ref()
-                .and_then(|pts| pts.first())
-                .is_some_and(|t| matches!(t, IrType::MutRef(_)))
-        {
-            self.consume_owned_thir(base, base_val, base_ty.clone())?.0
-        } else {
-            base_val
-        };
-        let mut arg_vals = vec![recv_val];
-        for (i, arg) in args.iter().enumerate() {
-            let slot = i + 1;
-            let expected = param_tys
-                .as_ref()
-                .and_then(|pts| pts.get(slot))
-                .filter(|t| matches!(t, IrType::MutRef(_)));
-            let (mut v, vty) = self.lower_thir_expr_for_expected_ty(arg, expected)?;
-            if !self.is_callee_param_shared_ref(&mangled, slot) && expected.is_none() {
-                v = self.consume_owned_thir(arg, v, vty)?.0;
-            }
-            arg_vals.push(v);
-        }
-
-        let result = self.builder.fresh_value();
-        let call_instr = IrInstr::Call {
-            result: Some(result),
-            callee: mangled.clone(),
-            args: arg_vals,
-            result_ty: Some(ret_ty.clone()),
-        };
-        if self.module.generic_templates.contains_key(&mangled) {
-            self.builder.push_generic_call(
-                &mangled,
-                vec![base_ty.clone()],
-                call_instr,
-                Some(ret_ty.clone()),
-            );
-        } else {
-            self.builder.push_instr(call_instr, Some(ret_ty.clone()));
-        }
-        Ok((result, ret_ty))
-    }
-
-    /// Resolve named arguments `f(w = 3, h = 4)` into positional order.
-    ///
-    /// Named arguments were parsed into `AstExpr::Call::named_args` but never
-    /// read by the lowerer, so the call was lowered with only its *positional*
-    /// arguments -- usually none at all. The callee then read whatever happened
-    /// to be in the argument registers. No stage produced a diagnostic:
-    /// `tests/test_named_args.iris` printed "All named arg tests passed!" while
-    /// every value it computed was wrong. See known-issues #1.
-    ///
-    /// Only reachable when `named_args` is non-empty, so a purely positional
-    /// call takes exactly the path it always did.
-    pub(super) fn resolve_named_args(
-        &self,
-        callee_name: &str,
-        args: &[AstExpr],
-        named_args: &[(String, AstExpr)],
-        span: Span,
-    ) -> Result<Vec<AstExpr>, LowerError> {
-        let params = self
-            .fn_param_names
-            .get(callee_name)
-            .ok_or_else(|| LowerError::Rejected {
-                detail: format!(
-                    "named arguments are not supported when calling `{}`. They are matched \
-                     against declared parameter names, which are only known for functions \
-                     defined in this program -- not builtins, externs or closures. Pass the \
-                     arguments positionally instead.",
-                    callee_name
-                ),
-                span,
-            })?;
-
-        if args.len() > params.len() {
-            return Err(LowerError::Rejected {
-                detail: format!(
-                    "`{}` declares {} parameter(s) but {} positional argument(s) were given \
-                     before the named ones",
-                    callee_name,
-                    params.len(),
-                    args.len()
-                ),
-                span,
-            });
-        }
-
-        // Positional arguments fill the leading slots; named ones fill by name.
-        let mut slots: Vec<Option<AstExpr>> = params.iter().map(|_| None).collect();
-        for (i, a) in args.iter().enumerate() {
-            slots[i] = Some(a.clone());
-        }
-
-        for (name, value) in named_args {
-            let idx = params.iter().position(|p| p == name).ok_or_else(|| {
-                // Nearest declared parameter by shared prefix, for a "did you mean".
-                let suggestion = params
-                    .iter()
-                    .find(|p| {
-                        let n = name.as_bytes();
-                        let q = p.as_bytes();
-                        !n.is_empty() && !q.is_empty() && n[0] == q[0]
-                    })
-                    .cloned();
-                LowerError::Rejected {
-                    detail: match suggestion {
-                        Some(near) => format!(
-                            "`{}` has no parameter named `{}` -- did you mean `{}`? It declares: {}",
-                            callee_name,
-                            name,
-                            near,
-                            params.join(", ")
-                        ),
-                        None => format!(
-                            "`{}` has no parameter named `{}`. It declares: {}",
-                            callee_name,
-                            name,
-                            params.join(", ")
-                        ),
-                    },
-                    span: value.span(),
-                }
-            })?;
-            if slots[idx].is_some() {
-                return Err(LowerError::Rejected {
-                    detail: format!(
-                        "parameter `{}` of `{}` is supplied more than once",
-                        name, callee_name
-                    ),
-                    span: value.span(),
-                });
-            }
-            slots[idx] = Some(value.clone());
-        }
-
-        // Fill any gap from that parameter's default. A gap with no default is
-        // an error here rather than a silently short argument list.
-        let defaults = self.fn_defaults.get(callee_name);
-        let mut out = Vec::with_capacity(slots.len());
-        for (i, slot) in slots.into_iter().enumerate() {
-            match slot {
-                Some(e) => out.push(e),
-                None => match defaults.and_then(|d| d.get(i)).and_then(|d| d.clone()) {
-                    Some(d) => out.push(d),
-                    None => {
-                        return Err(LowerError::Rejected {
-                            detail: format!(
-                                "parameter `{}` of `{}` has no argument and no default value",
-                                params[i], callee_name
-                            ),
-                            span,
-                        });
-                    }
-                },
-            }
-        }
-        Ok(out)
+        self.call_on((base, base_val, base_ty), method, args, names, span)
     }
 
     /// Lowers a function call. Handles the built-in `einsum` intrinsic specially.
@@ -2146,16 +1427,26 @@ impl<'m> Lowerer<'m> {
         named_args: &[(String, AstExpr)],
         span: Span,
     ) -> Result<(ValueId, IrType), LowerError> {
+        let called = (callee.name.as_str(), callee.span);
+        if let Some(done) = self.call_as_function(called, args, named_args, span)? {
+            return Ok(done);
+        }
         let callee_name = self.resolve_unqualified_name(&callee.name);
 
-        // Named arguments are folded into positional order before anything
-        // else inspects `args`, so every path below sees a normal call.
-        let reordered: Vec<AstExpr>;
-        let args: &[AstExpr] = if named_args.is_empty() {
-            args
-        } else {
-            reordered = self.resolve_named_args(&callee_name, args, named_args, span)?;
-            &reordered
+        // Every path below sees one argument for each parameter: names
+        // placed, defaults filled.
+        let from_fn = self.builder.func_name().to_string();
+        let full = match super::builtin_name_hidden(&from_fn, &callee.name, &callee_name) {
+            true => "",
+            false => callee_name.as_str(),
+        };
+        let completed;
+        let (args, named_args) = match self.completed(full, &callee.name, args, named_args, span)? {
+            Some(all) => {
+                completed = all;
+                (completed.as_slice(), &[][..])
+            }
+            None => (args, named_args),
         };
 
         // A user (or stdlib) definition of this name shadows the builtin.
@@ -2176,52 +1467,33 @@ impl<'m> Lowerer<'m> {
         //
         // Blanking the dispatch name routes the call to the general
         // user-function path, which is the one the programmer wrote.
-        // See known-issues #15.
+        // See known-issues #15. Only a definition the calling code can see
+        // shadows: a brought module's `split(...)` is not the program's
+        // `split` (#199).
+        let seen = |n: &str| !super::builtin_name_hidden(&from_fn, &callee.name, n);
         let shadows_builtin = CURRENT_USER_FNS.with(|u| {
             let set = u.borrow();
-            set.contains(&callee.name) || set.contains(&callee_name)
-        }) || self.generic_fns.contains_key(&callee.name)
-            || self.generic_fns.contains_key(&callee_name);
+            (set.contains(&callee.name) && seen(&callee.name))
+                || (set.contains(&callee_name) && seen(&callee_name))
+        }) || (self.generic_fns.contains_key(&callee.name)
+            && seen(&callee.name))
+            || (self.generic_fns.contains_key(&callee_name) && seen(&callee_name));
         let dispatch_name: &str = if shadows_builtin {
             ""
         } else {
             callee.name.as_str()
         };
+        let listed = self.arrays_as_lists(dispatch_name, args);
+        let args = listed.as_deref().unwrap_or(args);
 
-        // Built-in: resume continuation call.
-        // When lowering inside a handler arm with `has_resume`, a call to the
-        // resume_param name (e.g. `v(x)`) lowers to a `ResumeCont` instruction
-        // that signals the parent interpreter to return `x` from the effect
-        // perform site.
-        if let Some(ref rp_name) = self.resume_param_name {
-            let rp_name = rp_name.clone();
-            if callee.name == rp_name && args.len() == 1 {
-                let (val, val_ty) = self.lower_expr(&args[0])?;
-                let cont_val = self.scope.get(&rp_name).map(|(v, _)| *v).ok_or_else(|| {
-                    LowerError::rich(
-                        "E0900",
-                        crate::diagnostics::Diagnostic::error(format!(
-                            "internal compiler error: continuation `{}` is not in scope",
-                            rp_name
-                        ))
-                        .with_primary_span(
-                            (span).start.0,
-                            (span).end.0,
-                            None,
-                        ),
-                    )
-                })?;
-                let result = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::ResumeCont {
-                        cont: cont_val,
-                        value: val,
-                        result,
-                    },
-                    Some(val_ty.clone()),
-                );
-                return Ok((result, val_ty));
-            }
+        // `k(x)`, which answers the operation a handler handles.
+        if let (true, [value]) = (self.is_continuation(&callee.name), args) {
+            return self.lower_resume(&callee.name, Code::Ast(value));
+        }
+
+        // A closure held by a local, whatever function has its name.
+        if let Some(called) = self.call_local_closure(&callee_name, args, span) {
+            return called;
         }
 
         // Built-in: println(x) / print(x) → Print instruction
@@ -2289,7 +1561,7 @@ impl<'m> Lowerer<'m> {
 
         // Built-in: channel() → ChanNew
         if dispatch_name == "channel" {
-            let elem_ty = match &self.binding_ty {
+            let elem_ty = match self.wanted() {
                 Some(IrType::Chan(inner)) => (**inner).clone(),
                 _ => self
                     .typeck_hint(span)
@@ -2332,8 +1604,15 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
-            let (chan_val, _) = self.lower_expr(&args[0])?;
-            let (val, val_ty) = self.lower_expr(&args[1])?;
+            let (chan_val, chan_ty) = self.lower_expr(&args[0])?;
+            if let Some(diag) = super::container_arg_diag("send", &chan_ty, args[0].span()) {
+                return Err(LowerError::rich("E0110", diag));
+            }
+            let elem = match &chan_ty {
+                IrType::Chan(elem) => Some(&**elem),
+                _ => None,
+            };
+            let (val, val_ty) = self.argument(&args[1], "send", 1, elem, false)?;
             // Record the concrete element type so recv() can use it.
             self.chan_elem_types
                 .entry(chan_val)
@@ -2392,7 +1671,7 @@ impl<'m> Lowerer<'m> {
                 (None, other) => {
                     return Err(LowerError::TypeMismatch {
                         expected: "channel".into(),
-                        found: other.to_string(),
+                        found: hints::type_name(&other),
                         span,
                     })
                 }
@@ -2409,91 +1688,11 @@ impl<'m> Lowerer<'m> {
             return Ok((result, elem_ty));
         }
 
-        // Built-in: tape(x) → mark scalar value as a reverse-mode leaf.
-        if dispatch_name == "tape" {
-            if args.len() != 1 {
-                return Err(builtin_arity_error(
-                    "tape() requires exactly 1 argument",
-                    args.len(),
-                    span,
-                ));
-            }
-            let (value, ty) = self.lower_expr(&args[0])?;
-            if !Self::is_reverse_diff_scalar(&ty) {
-                return Err(LowerError::rich(
-                    "E0110",
-                    crate::diagnostics::Diagnostic::error(format!(
-                        "`tape` records numbers, but this is `{}`",
-                        hints::type_name(&ty)
-                    ))
-                    .with_primary_span((span).start.0, (span).end.0, None),
-                ));
-            }
-            self.ensure_taped_leaf(value, &ty);
-            return Ok((value, ty));
-        }
-
-        // Built-in: backward(loss) → run reverse-mode backprop from a taped scalar.
-        if dispatch_name == "backward" {
-            if args.len() != 1 {
-                return Err(builtin_arity_error(
-                    "backward() requires exactly 1 argument",
-                    args.len(),
-                    span,
-                ));
-            }
-            let (loss, loss_ty) = self.lower_expr(&args[0])?;
-            if !Self::is_reverse_diff_scalar(&loss_ty) {
-                return Err(LowerError::rich(
-                    "E0110",
-                    crate::diagnostics::Diagnostic::error(format!(
-                        "`backward` needs a number (the loss), but this is `{}`",
-                        hints::type_name(&loss_ty)
-                    ))
-                    .with_primary_span((span).start.0, (span).end.0, None),
-                ));
-            }
-            let internal = self.builder.fresh_value();
-            self.builder.push_instr(
-                IrInstr::Backward {
-                    result: internal,
-                    loss: self.tape_ref_for(loss),
-                },
-                Some(IrType::Scalar(DType::Bool)),
-            );
-            let dummy = self.builder.fresh_value();
-            let dummy_ty = IrType::Scalar(DType::I64);
-            self.builder.push_instr(
-                IrInstr::ConstInt {
-                    result: dummy,
-                    value: 0,
-                    ty: dummy_ty.clone(),
-                },
-                Some(dummy_ty.clone()),
-            );
-            return Ok((dummy, dummy_ty));
-        }
-
-        // Built-in: grad(x) → extract d(loss)/d(x) after backward(loss).
-        // Only activates when `x` is a taped value (reverse-mode AD context).
-        // For forward-mode dual numbers `grad(literal)` falls through to MakeGrad.
-        if dispatch_name == "grad" && args.len() == 1 {
-            let (value, _) = self.lower_expr(&args[0])?;
-            if self.taped_values.contains(&value) {
-                let result = self.builder.fresh_value();
-                let result_ty = IrType::Scalar(DType::F64);
-                self.builder.push_instr(
-                    IrInstr::TapeGrad {
-                        result,
-                        tape_node: self.tape_ref_for(value),
-                    },
-                    Some(result_ty.clone()),
-                );
-                return Ok((result, result_ty));
-            }
-            // Not a taped value → forward-mode MakeGrad path below handles it.
-            // Fall through (the MakeGrad handler will re-lower args[0], which is fine
-            // for literals/simple vars with no side effects).
+        match dispatch_name {
+            "tape" => return self.lower_tape(args, span),
+            "backward" => return self.lower_backward(args, span),
+            "grad" => return self.lower_grad(args, span),
+            _ => {}
         }
 
         // Built-in: atomic(v) / atomic_new(v) → AtomicNew
@@ -2534,7 +1733,7 @@ impl<'m> Lowerer<'m> {
                 other => {
                     return Err(LowerError::TypeMismatch {
                         expected: "atomic<T>".into(),
-                        found: other.to_string(),
+                        found: hints::type_name(&other),
                         span,
                     })
                 }
@@ -2551,24 +1750,62 @@ impl<'m> Lowerer<'m> {
             return Ok((result, inner_ty));
         }
 
-        // Built-in: atomic_store(a, v) → AtomicStore
-        if dispatch_name == "atomic_store" {
+        // Check both operands before emitting a native call. A mismatched
+        // store can otherwise leave a box with the wrong tag in the cell.
+        if matches!(dispatch_name, "atomic_store" | "atomic_add") {
+            let adding = dispatch_name == "atomic_add";
             if args.len() != 2 {
                 return Err(builtin_arity_error(
-                    "atomic_store() requires exactly 2 arguments",
+                    if adding {
+                        "atomic_add() requires exactly 2 arguments"
+                    } else {
+                        "atomic_store() requires exactly 2 arguments"
+                    },
                     args.len(),
                     span,
                 ));
             }
-            let (a, _) = self.lower_expr(&args[0])?;
-            let (v, _) = self.lower_expr(&args[1])?;
-            self.builder.push_instr(
-                IrInstr::AtomicStore {
-                    atomic: a,
-                    value: v,
-                },
-                None,
-            );
+            let (atomic, ty) = self.lower_expr(&args[0])?;
+            let IrType::Atomic(inner) = ty else {
+                return Err(LowerError::TypeMismatch {
+                    expected: "atomic<T>".into(),
+                    found: hints::type_name(&ty),
+                    span,
+                });
+            };
+            let (value, value_ty) = self.lower_expr(&args[1])?;
+            if *inner != value_ty {
+                return Err(LowerError::TypeMismatch {
+                    expected: hints::type_name(&inner),
+                    found: hints::type_name(&value_ty),
+                    span,
+                });
+            }
+            if adding {
+                if !matches!(
+                    *inner,
+                    IrType::Scalar(DType::I64 | DType::I32 | DType::F64 | DType::F32)
+                ) {
+                    return Err(LowerError::TypeMismatch {
+                        expected: "atomic<i64>, atomic<i32>, atomic<f64> or atomic<f32>".into(),
+                        found: format!("atomic<{}>", hints::type_name(&inner)),
+                        span,
+                    });
+                }
+                let result = self.builder.fresh_value();
+                self.builder.push_instr(
+                    IrInstr::AtomicAdd {
+                        result,
+                        atomic,
+                        value,
+                        result_ty: (*inner).clone(),
+                    },
+                    Some((*inner).clone()),
+                );
+                return Ok((result, *inner));
+            }
+            self.builder
+                .push_instr(IrInstr::AtomicStore { atomic, value }, None);
             let dummy = self.builder.fresh_value();
             let dummy_ty = IrType::Scalar(DType::I64);
             self.builder.push_instr(
@@ -2620,7 +1857,7 @@ impl<'m> Lowerer<'m> {
                 other => {
                     return Err(LowerError::TypeMismatch {
                         expected: "mutex<T>".into(),
-                        found: other.to_string(),
+                        found: hints::type_name(&other),
                         span,
                     })
                 }
@@ -2662,7 +1899,14 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
-            let (val, _) = self.lower_expr(&args[0])?;
+            let (val, ty) = self.lower_expr(&args[0])?;
+            if !matches!(ty, IrType::Mutex(_)) {
+                return Err(LowerError::TypeMismatch {
+                    expected: "mutex<T>".into(),
+                    found: hints::type_name(&ty),
+                    span,
+                });
+            }
             self.builder
                 .push_instr(IrInstr::MutexUnlock { mutex: val }, None);
             let dummy = self.builder.fresh_value();
@@ -2678,35 +1922,6 @@ impl<'m> Lowerer<'m> {
             return Ok((dummy, dummy_ty));
         }
 
-        // Built-in: atomic_add(a, v) → AtomicAdd (returns new value)
-        if dispatch_name == "atomic_add" {
-            if args.len() != 2 {
-                return Err(builtin_arity_error(
-                    "atomic_add() requires exactly 2 arguments",
-                    args.len(),
-                    span,
-                ));
-            }
-            let (a, atomic_ty) = self.lower_expr(&args[0])?;
-            let (v, _) = self.lower_expr(&args[1])?;
-            let inner_ty = if let IrType::Atomic(inner) = atomic_ty {
-                *inner
-            } else {
-                IrType::Scalar(DType::I64)
-            };
-            let result = self.builder.fresh_value();
-            self.builder.push_instr(
-                IrInstr::AtomicAdd {
-                    result,
-                    atomic: a,
-                    value: v,
-                    result_ty: inner_ty.clone(),
-                },
-                Some(inner_ty.clone()),
-            );
-            return Ok((result, inner_ty));
-        }
-
         // Built-in: some(v) → MakeSome
         if dispatch_name == "some" {
             if args.len() != 1 {
@@ -2716,8 +1931,11 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
-            let (val, inner_ty) = self.lower_expr(&args[0])?;
-            let (val, inner_ty) = self.consume_owned_ast(&args[0], val, inner_ty)?;
+            let wanted = match self.wanted() {
+                Some(IrType::Option(inner)) => Some((**inner).clone()),
+                _ => None,
+            };
+            let (val, inner_ty) = self.lower_assigned(&args[0], wanted.as_ref())?;
             let result_ty = IrType::Option(Box::new(inner_ty));
             let result = self.builder.fresh_value();
             self.builder.push_instr(
@@ -2733,7 +1951,7 @@ impl<'m> Lowerer<'m> {
 
         // Built-in: none() → MakeNone (also handled as identifier)
         if dispatch_name == "none" {
-            let elem = match &self.binding_ty {
+            let elem = match self.wanted() {
                 Some(IrType::Option(e)) => Some((**e).clone()),
                 _ => self.typeck_hint(span).and_then(|h| h.part(0)),
             };
@@ -2760,7 +1978,10 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
-            let (val, _) = self.lower_expr(&args[0])?;
+            let (val, val_ty) = self.lower_expr(&args[0])?;
+            if let Some(diag) = super::container_arg_diag("is_some", &val_ty, args[0].span()) {
+                return Err(LowerError::rich("E0110", diag));
+            }
             let result = self.builder.fresh_value();
             let ty = IrType::Scalar(DType::Bool);
             self.builder.push_instr(
@@ -2812,7 +2033,7 @@ impl<'m> Lowerer<'m> {
                 other => {
                     return Err(LowerError::TypeMismatch {
                         expected: "an option or a result to unwrap".into(),
-                        found: other.to_string(),
+                        found: hints::type_name(other),
                         span,
                     });
                 }
@@ -2828,8 +2049,11 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
-            let (val, inner_ty) = self.lower_expr(&args[0])?;
-            let (val, inner_ty) = self.consume_owned_ast(&args[0], val, inner_ty)?;
+            let wanted = match self.wanted() {
+                Some(IrType::ResultType(ok, _)) => Some((**ok).clone()),
+                _ => None,
+            };
+            let (val, inner_ty) = self.lower_assigned(&args[0], wanted.as_ref())?;
             // The error type the checker solved (from an annotation or a
             // use); it defaulted to `i64`.
             let err_ty = self
@@ -2858,8 +2082,11 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
-            let (val, inner_ty) = self.lower_expr(&args[0])?;
-            let (val, inner_ty) = self.consume_owned_ast(&args[0], val, inner_ty)?;
+            let wanted = match self.wanted() {
+                Some(IrType::ResultType(_, err)) => Some((**err).clone()),
+                _ => None,
+            };
+            let (val, inner_ty) = self.lower_assigned(&args[0], wanted.as_ref())?;
             let ok_ty = self
                 .typeck_hint(span)
                 .and_then(|h| h.part(0))
@@ -2886,7 +2113,10 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
-            let (val, _) = self.lower_expr(&args[0])?;
+            let (val, val_ty) = self.lower_expr(&args[0])?;
+            if let Some(diag) = super::container_arg_diag("is_ok", &val_ty, args[0].span()) {
+                return Err(LowerError::rich("E0110", diag));
+            }
             let result = self.builder.fresh_value();
             let ty = IrType::Scalar(DType::Bool);
             self.builder.push_instr(
@@ -2908,7 +2138,10 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
-            let (val, _) = self.lower_expr(&args[0])?;
+            let (val, val_ty) = self.lower_expr(&args[0])?;
+            if let Some(diag) = super::container_arg_diag("is_none", &val_ty, args[0].span()) {
+                return Err(LowerError::rich("E0110", diag));
+            }
             let bool_ty = IrType::Scalar(DType::Bool);
             let is_some = self.builder.fresh_value();
             self.builder.push_instr(
@@ -2940,7 +2173,10 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
-            let (val, _) = self.lower_expr(&args[0])?;
+            let (val, val_ty) = self.lower_expr(&args[0])?;
+            if let Some(diag) = super::container_arg_diag("is_err", &val_ty, args[0].span()) {
+                return Err(LowerError::rich("E0110", diag));
+            }
             let bool_ty = IrType::Scalar(DType::Bool);
             let is_ok = self.builder.fresh_value();
             self.builder.push_instr(
@@ -2979,7 +2215,7 @@ impl<'m> Lowerer<'m> {
                 other => {
                     return Err(LowerError::TypeMismatch {
                         expected: "result<T, E>".into(),
-                        found: other.to_string(),
+                        found: hints::type_name(other),
                         span,
                     })
                 }
@@ -3000,43 +2236,37 @@ impl<'m> Lowerer<'m> {
             return self.lower_einsum(args, span);
         }
 
-        // Check if the callee is a closure variable in scope.
-        if let Some((closure_val, IrType::Fn { params, ret })) = self.load_scope_var(&callee_name) {
-            let ret_ty = *ret;
-            let offset = params.len().saturating_sub(args.len());
-            let mut arg_vals = Vec::with_capacity(args.len());
-            for (i, arg) in args.iter().enumerate() {
-                let expected = params.get(offset + i);
-                let (v, _) = self.lower_expr_for_expected_ty(arg, expected)?;
-                arg_vals.push(v);
-            }
-            let result = self.builder.fresh_value();
-            self.builder.push_instr(
-                IrInstr::CallClosure {
-                    result: Some(result),
-                    closure: closure_val,
-                    args: arg_vals,
-                    result_ty: ret_ty.clone(),
-                    pass_env: true,
-                },
-                Some(ret_ty.clone()),
-            );
-            return Ok((result, ret_ty));
-        }
-
-        // Built-in: len(s) → StrLen or ListLen depending on argument type
-        if dispatch_name == "len" {
+        // Built-in: len(s) → StrLen, ListLen or MapLen depending on argument
+        // type. `str_len(s)` is `len` of a `str`: the checker typed it, but
+        // nothing lowered it (undefined function on both backends, #165).
+        if dispatch_name == "len" || dispatch_name == "str_len" {
             if args.len() != 1 {
                 return Err(builtin_arity_error(
-                    "len() requires exactly 1 argument",
+                    &format!("{dispatch_name}() requires exactly 1 argument"),
                     args.len(),
                     span,
                 ));
             }
             let (operand, operand_ty) = self.lower_expr(&args[0])?;
+            // Anything else was read as a string: `len(m)` of a map with two
+            // entries was 6 natively and a type error interpreted (#165).
+            if let Some(diag) =
+                super::container_arg_diag(dispatch_name, &operand_ty, args[0].span())
+            {
+                return Err(LowerError::rich("E0110", diag));
+            }
             let result = self.builder.fresh_value();
             let ty = IrType::Scalar(DType::I64);
             match &operand_ty {
+                IrType::Map(..) => {
+                    self.builder.push_instr(
+                        IrInstr::MapLen {
+                            result,
+                            map: operand,
+                        },
+                        Some(ty.clone()),
+                    );
+                }
                 IrType::List(_) => {
                     self.builder.push_instr(
                         IrInstr::ListLen {
@@ -3107,6 +2337,11 @@ impl<'m> Lowerer<'m> {
                 ));
             }
             let (operand, from_ty) = self.lower_expr(&args[0])?;
+            // A string or container cast to `f64` was invalid LLVM natively
+            // and a type error interpreted (#165).
+            if let Some(diag) = super::container_arg_diag("to_f64", &from_ty, args[0].span()) {
+                return Err(LowerError::rich("E0110", diag));
+            }
             let result = self.builder.fresh_value();
             self.builder.push_instr(
                 IrInstr::Cast {
@@ -3171,9 +2406,14 @@ impl<'m> Lowerer<'m> {
                 return Err(LowerError::rich(
                     "E0126",
                     crate::diagnostics::Diagnostic::error(format!(
-                        "the format string has {} holes but {} values are given",
-                        n_holes,
-                        args.len() - 1
+                        "the format string has {n_holes} hole{} but {} {} given",
+                        if n_holes == 1 { "" } else { "s" },
+                        args.len() - 1,
+                        if args.len() == 2 {
+                            "value is"
+                        } else {
+                            "values are"
+                        },
                     ))
                     .with_primary_span((span).start.0, (span).end.0, None),
                 ));
@@ -3450,28 +2690,30 @@ impl<'m> Lowerer<'m> {
             // `list<list<T>>` and reject its own elements. Each element is
             // lowered once -- the first used to be lowered twice, once to
             // infer the type, so `list(f())` called `f` twice.
-            let annotated = match &self.binding_ty {
-                Some(IrType::List(inner)) => Some((**inner).clone()),
-                _ => None,
-            };
-            let saved = std::mem::replace(&mut self.binding_ty, annotated.clone());
-            let mut elements = Vec::with_capacity(args.len());
-            for arg in args {
-                match self.lower_expr(arg) {
-                    Ok((v, t)) => match self.consume_owned_ast(arg, v, t) {
-                        Ok(consumed) => elements.push(consumed),
-                        Err(e) => {
-                            self.binding_ty = saved;
-                            return Err(e);
-                        }
-                    },
-                    Err(e) => {
-                        self.binding_ty = saved;
-                        return Err(e);
-                    }
+            // With no annotation here, a `list<dyn Trait>` the checker solved
+            // this call to (a declared result, `return`, a nested list) gives
+            // the element type, so the records become trait objects (#180).
+            fn holds_trait_object(t: &IrType) -> bool {
+                match t {
+                    IrType::TraitObject { .. } => true,
+                    IrType::List(e) => holds_trait_object(e),
+                    _ => false,
                 }
             }
-            self.binding_ty = saved;
+            let annotated = match self.wanted() {
+                Some(IrType::List(inner)) => Some((**inner).clone()),
+                _ => None,
+            }
+            .or_else(|| {
+                self.typeck_hint(span)
+                    .and_then(|h| h.part(0))
+                    .filter(holds_trait_object)
+            });
+            let mut elements = Vec::with_capacity(args.len());
+            for arg in args {
+                let (v, t) = self.wanting(annotated.as_ref(), |this| this.lower_expr(arg))?;
+                elements.push(self.consume_owned_ast(arg, v, t)?);
+            }
             // An empty `list()` with no annotation takes the element type
             // the checker solved from its uses (`row = list()`, an argument
             // for a `list<f64>` parameter); it was left to default to `i64`.
@@ -3488,7 +2730,14 @@ impl<'m> Lowerer<'m> {
                 },
                 Some(list_ty.clone()),
             );
-            for (val, _) in elements {
+            // Each element takes the representation the element type asks
+            // for, as `list_push` does: a record where `dyn Trait` is
+            // expected becomes a trait object. `list(Circle {}, Square {})`
+            // for a `list<dyn Shape>` stored the records as they were, so a
+            // method call on an element crashed natively (#180).
+            let want = Some(elem_ty.clone());
+            for (arg, (val, ty)) in args.iter().zip(elements) {
+                let (val, _) = self.coerce_to_elem(want.as_ref(), val, ty, arg.span())?;
                 self.builder.push_instr(
                     IrInstr::ListPush {
                         list: result,
@@ -3517,19 +2766,13 @@ impl<'m> Lowerer<'m> {
             // Struct". A heterogeneous collection is the main reason trait
             // objects exist, so refusing this made the feature close to
             // useless. See known-issues #18.
+            // An array pushed onto a `list<list<T>>` becomes a list (#168).
             let elem_expected = match &list_ty {
-                IrType::List(elem) if matches!(**elem, IrType::TraitObject { .. }) => {
-                    Some((**elem).clone())
-                }
+                IrType::List(elem) => Some((**elem).clone()),
                 _ => None,
             };
-            let value = match elem_expected {
-                Some(exp) => {
-                    self.coerce_to_trait_object(value, value_ty, &exp, args[1].span())?
-                        .0
-                }
-                None => value,
-            };
+            let (value, _) =
+                self.coerce_to_elem(elem_expected.as_ref(), value, value_ty, args[1].span())?;
             self.builder
                 .push_instr(IrInstr::ListPush { list, value }, None);
             let dummy = self.builder.fresh_value();
@@ -3627,10 +2870,15 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
-            let (list, _) = self.lower_expr(&args[0])?;
+            let (list, list_ty) = self.lower_expr(&args[0])?;
             let (index, _) = self.lower_expr(&args[1])?;
             let (value, vty) = self.lower_expr(&args[2])?;
-            let (value, _) = self.consume_owned_ast(&args[2], value, vty)?;
+            let (value, vty) = self.consume_owned_ast(&args[2], value, vty)?;
+            let elem = match &list_ty {
+                IrType::List(e) => Some((**e).clone()),
+                _ => None,
+            };
+            let (value, _) = self.coerce_to_elem(elem.as_ref(), value, vty, args[2].span())?;
             self.builder
                 .push_instr(IrInstr::ListSet { list, index, value }, None);
             let dummy = self.builder.fresh_value();
@@ -3673,7 +2921,7 @@ impl<'m> Lowerer<'m> {
             return Ok((result, elem_ty));
         }
 
-        // Built-in: list_remove(lst, idx) → ListRemove → elem
+        // Built-in: list_remove(lst, idx) → elem
         if dispatch_name == "list_remove" {
             if args.len() != 2 {
                 return Err(builtin_arity_error(
@@ -3683,22 +2931,22 @@ impl<'m> Lowerer<'m> {
                 ));
             }
             let (list, list_ty) = self.lower_expr(&args[0])?;
+            // The checker does not model `list_remove`: judge the list here
+            // (#165), or the runtime was handed whatever it was given.
+            if let Some(diag) = super::container_arg_diag("list_remove", &list_ty, args[0].span()) {
+                return Err(LowerError::rich("E0110", diag));
+            }
             let (idx, _) = self.lower_expr(&args[1])?;
-            let elem_ty = if let IrType::List(inner) = &list_ty {
-                *inner.clone()
-            } else {
-                IrType::Scalar(DType::I64)
+            let list_ty = match &list_ty {
+                IrType::MutRef(inner) => inner.as_ref(),
+                ty => ty,
+            };
+            let elem_ty = match list_ty {
+                IrType::List(inner) => (**inner).clone(),
+                _ => IrType::Scalar(DType::I64),
             };
             let result = self.builder.fresh_value();
-            self.builder.push_instr(
-                IrInstr::BuiltinCall {
-                    result,
-                    name: "list_remove".to_string(),
-                    args: vec![list, idx],
-                    result_ty: elem_ty.clone(),
-                },
-                Some(elem_ty.clone()),
-            );
+            self.emit_list_remove(result, list, idx, &elem_ty, span);
             return Ok((result, elem_ty));
         }
 
@@ -3711,9 +2959,18 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
-            let (list, _) = self.lower_expr(&args[0])?;
+            let (list, list_ty) = self.lower_expr(&args[0])?;
+            if let Some(diag) = super::container_arg_diag("list_insert", &list_ty, args[0].span()) {
+                return Err(LowerError::rich("E0110", diag));
+            }
             let (idx, _) = self.lower_expr(&args[1])?;
-            let (val, _) = self.lower_expr(&args[2])?;
+            let (val, val_ty) = self.lower_expr(&args[2])?;
+            // An array inserted into a `list<list<T>>` becomes a list (#168).
+            let elem = match &list_ty {
+                IrType::List(e) => Some((**e).clone()),
+                _ => None,
+            };
+            let (val, _) = self.coerce_to_elem(elem.as_ref(), val, val_ty, args[2].span())?;
             let dummy_ty = IrType::Scalar(DType::I64);
             let result = self.builder.fresh_value();
             self.builder.push_instr(
@@ -3729,7 +2986,10 @@ impl<'m> Lowerer<'m> {
         }
 
         // Built-in: array_to_list(arr) → convert [T; N] to list<T>
-        if dispatch_name == "array_to_list" {
+        if matches!(
+            dispatch_name,
+            "array_to_list" | array_args::LIST_OF | array_args::LISTS_OF
+        ) {
             if args.len() != 1 {
                 return Err(builtin_arity_error(
                     "array_to_list() requires exactly 1 argument (an array)",
@@ -3748,40 +3008,11 @@ impl<'m> Lowerer<'m> {
                     ));
                 }
             };
-            let list_ty = IrType::List(Box::new(elem_ty.clone()));
-            let list = self.builder.fresh_value();
-            self.builder.push_instr(
-                IrInstr::ListNew {
-                    result: list,
-                    elem_ty: elem_ty.clone(),
-                },
-                Some(list_ty.clone()),
-            );
-            for i in 0..arr_len {
-                let idx = self.builder.fresh_value();
-                let idx_ty = IrType::Scalar(DType::I64);
-                self.builder.push_instr(
-                    IrInstr::ConstInt {
-                        result: idx,
-                        value: i as i64,
-                        ty: idx_ty.clone(),
-                    },
-                    Some(idx_ty.clone()),
-                );
-                let elem = self.builder.fresh_value();
-                self.builder.push_instr(
-                    IrInstr::ArrayLoad {
-                        result: elem,
-                        array: arr_val,
-                        index: idx,
-                        elem_ty: elem_ty.clone(),
-                    },
-                    Some(elem_ty.clone()),
-                );
-                self.builder
-                    .push_instr(IrInstr::ListPush { list, value: elem }, None);
-            }
-            return Ok((list, list_ty));
+            let want = match dispatch_name {
+                array_args::LISTS_OF => array_args::elements_as_lists(&elem_ty),
+                _ => elem_ty.clone(),
+            };
+            return Ok(self.array_into_list(arr_val, &elem_ty, arr_len, &want));
         }
 
         // Built-in: map() → MapNew — create an empty hash map (keys: str, values: i64 default)
@@ -3793,10 +3024,10 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
-            // Use binding_ty from `val m: map<K, V> = map()` annotation if available.
+            // The types an annotation gives, `val m: map<K, V> = map()`.
             // Without an annotation, the types the checker solved from the
             // map's uses; `map<str, i64>` was assumed whatever it held.
-            let (key_ty, val_ty) = if let Some(IrType::Map(k, v)) = &self.binding_ty {
+            let (key_ty, val_ty) = if let Some(IrType::Map(k, v)) = self.wanted() {
                 (*k.clone(), *v.clone())
             } else {
                 let h = self.typeck_hint(span);
@@ -3832,11 +3063,17 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
-            let (map, _) = self.lower_expr(&args[0])?;
+            let (map, map_ty) = self.lower_expr(&args[0])?;
             let (key, kty) = self.lower_expr(&args[1])?;
-            let (key, _) = self.consume_owned_ast(&args[1], key, kty)?;
+            let (key, kty) = self.consume_owned_ast(&args[1], key, kty)?;
+            let (key, _) = self.coerce_to_elem(map_key_ty(&map_ty), key, kty, args[1].span())?;
             let (value, vty) = self.lower_expr(&args[2])?;
-            let (value, _) = self.consume_owned_ast(&args[2], value, vty)?;
+            let (value, vty) = self.consume_owned_ast(&args[2], value, vty)?;
+            let elem = match &map_ty {
+                IrType::Map(_, v) => Some((**v).clone()),
+                _ => None,
+            };
+            let (value, _) = self.coerce_to_elem(elem.as_ref(), value, vty, args[2].span())?;
             self.builder
                 .push_instr(IrInstr::MapSet { map, key, value }, None);
             let dummy = self.builder.fresh_value();
@@ -3862,7 +3099,7 @@ impl<'m> Lowerer<'m> {
                 ));
             }
             let (map, map_ty) = self.lower_expr(&args[0])?;
-            let (key, _) = self.lower_expr(&args[1])?;
+            let key = self.lower_map_key(&map_ty, &args[1])?;
             let val_ty = if let IrType::Map(_, v) = &map_ty {
                 *v.clone()
             } else {
@@ -3891,8 +3128,8 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
-            let (map, _) = self.lower_expr(&args[0])?;
-            let (key, _) = self.lower_expr(&args[1])?;
+            let (map, map_ty) = self.lower_expr(&args[0])?;
+            let key = self.lower_map_key(&map_ty, &args[1])?;
             let result = self.builder.fresh_value();
             let ty = IrType::Scalar(DType::Bool);
             self.builder
@@ -3909,8 +3146,8 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
-            let (map, _) = self.lower_expr(&args[0])?;
-            let (key, _) = self.lower_expr(&args[1])?;
+            let (map, map_ty) = self.lower_expr(&args[0])?;
+            let key = self.lower_map_key(&map_ty, &args[1])?;
             self.builder
                 .push_instr(IrInstr::MapRemove { map, key }, None);
             let dummy = self.builder.fresh_value();
@@ -4175,7 +3412,7 @@ impl<'m> Lowerer<'m> {
                 other => {
                     return Err(LowerError::TypeMismatch {
                         expected: "a cell".into(),
-                        found: other.to_string(),
+                        found: hints::type_name(other),
                         span,
                     })
                 }
@@ -4375,6 +3612,15 @@ impl<'m> Lowerer<'m> {
             return Ok((result, ty));
         }
 
+        // The list and map builtins typed by their argument: `list_sorted`,
+        // `list_min`, `list_zip`, `map_keys`, ... (src/lower/list_builtins.rs).
+        if let Some(lowered) = self.lower_map_key_builtin(dispatch_name, args, span) {
+            return lowered;
+        }
+        if let Some(lowered) = self.lower_list_builtin(dispatch_name, args, span) {
+            return lowered;
+        }
+
         // Built-in: list_sort(list) → ListSort (side-effecting, returns unit-like dummy)
         if dispatch_name == "list_sort" {
             if args.len() != 1 {
@@ -4384,8 +3630,24 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
-            let (list, _) = self.lower_expr(&args[0])?;
-            self.builder.push_instr(IrInstr::ListSort { list }, None);
+            let (list, list_ty) = self.lower_expr(&args[0])?;
+            // The checker judges what it knows at the call; here the type
+            // is concrete, an instance of a generic function's too.
+            if let Some(diag) = super::list_sort_diag(&list_ty, args[0].span()) {
+                return Err(LowerError::rich("E0110", diag));
+            }
+            let elem = match &list_ty {
+                IrType::List(elem) => (**elem).clone(),
+                IrType::MutRef(inner) => match &**inner {
+                    IrType::List(elem) => (**elem).clone(),
+                    _ => IrType::Infer,
+                },
+                _ => IrType::Infer,
+            };
+            if let Some(diag) = self.order_diag(dispatch_name, &elem, args[0].span()) {
+                return Err(LowerError::rich("E0110", diag));
+            }
+            self.sort_in_place(list, &elem, span)?;
             let dummy = self.builder.fresh_value();
             let ty = IrType::Scalar(DType::I64);
             self.builder.push_instr(
@@ -4448,7 +3710,12 @@ impl<'m> Lowerer<'m> {
                 ));
             }
             let (lhs, lhs_ty) = self.lower_expr(&args[0])?;
-            let (rhs, _) = self.lower_expr(&args[1])?;
+            let (rhs, rhs_ty) = self.lower_expr(&args[1])?;
+            for (ty, arg) in [(&lhs_ty, &args[0]), (&rhs_ty, &args[1])] {
+                if let Some(diag) = super::container_arg_diag("list_concat", ty, arg.span()) {
+                    return Err(LowerError::rich("E0110", diag));
+                }
+            }
             let result = self.builder.fresh_value();
             self.builder.push_instr(
                 IrInstr::ListConcat { result, lhs, rhs },
@@ -4467,6 +3734,9 @@ impl<'m> Lowerer<'m> {
                 ));
             }
             let (list, list_ty) = self.lower_expr(&args[0])?;
+            if let Some(diag) = super::container_arg_diag("list_slice", &list_ty, args[0].span()) {
+                return Err(LowerError::rich("E0110", diag));
+            }
             let (start, _) = self.lower_expr(&args[1])?;
             let (end, _) = self.lower_expr(&args[2])?;
             let result = self.builder.fresh_value();
@@ -4493,19 +3763,11 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
+            // It has no value, like `panic`.
+            let ty = self.take_wanted().unwrap_or(IrType::Scalar(DType::I64));
             let (code, _) = self.lower_expr(&args[0])?;
             self.builder.push_instr(IrInstr::ProcessExit { code }, None);
-            let dummy = self.builder.fresh_value();
-            let ty = IrType::Scalar(DType::I64);
-            self.builder.push_instr(
-                IrInstr::ConstInt {
-                    result: dummy,
-                    value: 0,
-                    ty: ty.clone(),
-                },
-                Some(ty.clone()),
-            );
-            return Ok((dummy, ty));
+            return Ok((self.builder.fresh_value(), ty));
         }
 
         // Built-in: args() → ProcessArgs → list<str>
@@ -4550,20 +3812,25 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
-            let (msg, _) = self.lower_expr(&args[0])?;
-            if !self.builder.is_current_block_terminated() {
-                self.builder.push_instr(
-                    IrInstr::Panic {
-                        msg,
-                        span_byte: Some(span.start.0),
-                    },
-                    None,
-                );
-            }
-            // Return a dummy value so the type-checker is happy.
-            let dummy = self.builder.fresh_value();
-            let ty = IrType::Scalar(DType::I64);
-            return Ok((dummy, ty));
+            // It has no value; what is around it never runs, and is lowered
+            // as if it had one of the type it needs.
+            let ty = self.take_wanted().unwrap_or(IrType::Scalar(DType::I64));
+            let (msg, msg_ty) = self.lower_expr(&args[0])?;
+            super::operands::judge("panic", &msg_ty, super::RtParam::Str, args[0].span())?;
+            self.builder.push_instr(
+                IrInstr::Panic {
+                    msg,
+                    span_byte: Some(span.start.0),
+                },
+                None,
+            );
+            return Ok((self.builder.fresh_value(), ty));
+        }
+
+        // Built-in: static_assert / const_assert, as above.
+        if static_asserts::is_static_assert(dispatch_name) {
+            self.see_static_assert(span);
+            return Ok(self.emit_unit_value());
         }
 
         // Built-in: assert(cond) — lowers to: if cond { continue } else { panic("assertion failed") }
@@ -4690,40 +3957,6 @@ impl<'m> Lowerer<'m> {
             return Ok((dummy, ty));
         }
 
-        // Built-in: grad(v) → MakeGrad(value=v, tangent=1.0)
-        if dispatch_name == "grad" {
-            if args.len() != 1 {
-                return Err(builtin_arity_error(
-                    "grad() requires exactly 1 argument",
-                    args.len(),
-                    span,
-                ));
-            }
-            let (val, inner_ty) = self.lower_expr(&args[0])?;
-            let result_ty = IrType::Grad(Box::new(inner_ty));
-            // tangent = 1.0 (seeding the derivative)
-            let one = self.builder.fresh_value();
-            self.builder.push_instr(
-                IrInstr::ConstFloat {
-                    result: one,
-                    value: 1.0,
-                    ty: IrType::Scalar(DType::F64),
-                },
-                Some(IrType::Scalar(DType::F64)),
-            );
-            let result = self.builder.fresh_value();
-            self.builder.push_instr(
-                IrInstr::MakeGrad {
-                    result,
-                    value: val,
-                    tangent: one,
-                    ty: result_ty.clone(),
-                },
-                Some(result_ty.clone()),
-            );
-            return Ok((result, result_ty));
-        }
-
         // Built-in: grad_of(closure, x) → numerical derivative via central finite differences
         // Returns (f(x+h) - f(x-h)) / (2*h)  where h = 1e-7
         if dispatch_name == "grad_of" {
@@ -4736,6 +3969,9 @@ impl<'m> Lowerer<'m> {
             }
             let (closure_val, closure_ty) = self.lower_expr(&args[0])?;
             let (mut x_val, mut x_ty) = self.lower_expr(&args[1])?;
+            let function = super::RtParam::Function;
+            super::operands::judge("grad_of", &closure_ty, function, args[0].span())?;
+            super::operands::judge("grad_of", &x_ty, super::RtParam::Num, args[1].span())?;
             // Prefer the closure's param type for arithmetic and calls so
             // CallClosure args/results match the closure signature.
             let (param_ty, ret_ty): (IrType, IrType) = match &closure_ty {
@@ -4923,8 +4159,18 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
-            let (val, inner_ty) = self.lower_expr(&args[0])?;
-            let result_ty = IrType::Sparse(Box::new(inner_ty));
+            let (mut val, mut ty) = self.lower_expr(&args[0])?;
+            if let IrType::Array { elem, len } = &ty {
+                let (elem, len) = ((**elem).clone(), *len);
+                (val, ty) = self.array_into_list(val, &elem, len, &elem);
+            }
+            if !matches!(ty, IrType::Tensor { .. }) {
+                let need = super::ElemNeed::Sparse;
+                if let Some(found) = super::list_arg_diag("sparsify", need, &ty, args[0].span()) {
+                    return Err(LowerError::rich("E0110", found));
+                }
+            }
+            let result_ty = IrType::sparse(ty);
             let result = self.builder.fresh_value();
             self.builder.push_instr(
                 IrInstr::Sparsify {
@@ -4954,17 +4200,11 @@ impl<'m> Lowerer<'m> {
                 ));
             }
             let (val, sparse_ty) = self.lower_expr(&args[0])?;
-            // The runtime reconstructs an IrisList, so the result is a list of the
-            // sparse value's element type.
-            let elem_ty = match &sparse_ty {
-                IrType::Sparse(inner) => match &**inner {
-                    IrType::Array { elem, .. } => (**elem).clone(),
-                    IrType::List(elem) => (**elem).clone(),
-                    other => other.clone(),
-                },
-                other => other.clone(),
+            let elem_ty = match sparse_ty {
+                IrType::Sparse(elem) => elem,
+                other => Box::new(other),
             };
-            let result_ty = IrType::List(Box::new(elem_ty));
+            let result_ty = IrType::List(elem_ty);
             let result = self.builder.fresh_value();
             self.builder.push_instr(
                 IrInstr::Densify {
@@ -5258,18 +4498,6 @@ impl<'m> Lowerer<'m> {
                     },
                     Some(op_ty.clone()),
                 );
-                let tape_op = match op {
-                    ScalarUnaryOp::Sqrt => Some("sqrt"),
-                    ScalarUnaryOp::Abs => Some("abs"),
-                    ScalarUnaryOp::Sin => Some("sin"),
-                    ScalarUnaryOp::Cos => Some("cos"),
-                    ScalarUnaryOp::Exp => Some("exp"),
-                    ScalarUnaryOp::Log => Some("log"),
-                    _ => None,
-                };
-                if let Some(tape_op) = tape_op {
-                    self.maybe_record_tape_result(result, &op_ty, tape_op, &[operand]);
-                }
                 return Ok((result, op_ty));
             }
         }
@@ -5340,9 +4568,6 @@ impl<'m> Lowerer<'m> {
                     },
                     Some(lhs_ty.clone()),
                 );
-                if matches!(op, BinOp::Pow) {
-                    self.maybe_record_tape_result(result, &lhs_ty, "pow", &[lhs, rhs]);
-                }
                 return Ok((result, lhs_ty));
             }
         }
@@ -5495,7 +4720,7 @@ impl<'m> Lowerer<'m> {
                     (None, other) => {
                         return Err(LowerError::TypeMismatch {
                             expected: "channel".into(),
-                            found: other.to_string(),
+                            found: hints::type_name(other),
                             span,
                         })
                     }
@@ -5529,7 +4754,7 @@ impl<'m> Lowerer<'m> {
                     other => {
                         return Err(LowerError::TypeMismatch {
                             expected: "chan<T>".to_owned(),
-                            found: other.to_string(),
+                            found: hints::type_name(&other),
                             span,
                         })
                     }
@@ -5592,7 +4817,7 @@ impl<'m> Lowerer<'m> {
                     other => {
                         return Err(LowerError::TypeMismatch {
                             expected: "weak_ref<T>".into(),
-                            found: other.to_string(),
+                            found: hints::type_name(other),
                             span,
                         })
                     }
@@ -5676,6 +4901,30 @@ impl<'m> Lowerer<'m> {
                 return Ok((result, ret_ty));
             }
 
+            // `type_of(x)`: the name of `x`'s type, known when compiling, so
+            // both backends give the same text. The runtime call boxed
+            // nothing, so natively it crashed on a number and misnamed the
+            // rest (known-issues #161).
+            if dispatch_name == "type_of" {
+                if args.len() != 1 {
+                    return Err(builtin_arity_error(
+                        "type_of() takes exactly 1 argument",
+                        args.len(),
+                        span,
+                    ));
+                }
+                let (_, ty) = self.lower_expr(&args[0])?;
+                let result = self.builder.fresh_value();
+                self.builder.push_instr(
+                    IrInstr::ConstStr {
+                        result,
+                        value: super::type_of_name(&ty).to_string(),
+                    },
+                    Some(IrType::Str),
+                );
+                return Ok((result, IrType::Str));
+            }
+
             if let Some((rt_name, ret_ty)) = builtin_info {
                 let mut arg_vals = Vec::with_capacity(args.len());
                 let mut arg_tys = Vec::with_capacity(args.len());
@@ -5683,6 +4932,88 @@ impl<'m> Lowerer<'m> {
                     let (v, ty) = self.lower_expr(arg)?;
                     arg_vals.push(v);
                     arg_tys.push(ty);
+                }
+                // `{x:6}` in an f-string: a number goes to the right of its
+                // width and anything else to the left.
+                if rt_name == "fmt_pad" {
+                    if let (
+                        Some(AstExpr::Call { args: shown, .. }),
+                        Some(AstExpr::IntLit { value: 4, .. }),
+                    ) = (args.first(), args.get(2))
+                    {
+                        let number = shown.first().is_some_and(|x| {
+                            matches!(
+                                self.typeck_type(x.span()),
+                                Some(IrType::Scalar(d)) if d != DType::Bool
+                            )
+                        });
+                        let side = self.builder.fresh_value();
+                        let ty = IrType::Scalar(DType::I64);
+                        self.builder.push_instr(
+                            IrInstr::ConstInt {
+                                result: side,
+                                value: if number { 2 } else { 0 },
+                                ty: ty.clone(),
+                            },
+                            Some(ty),
+                        );
+                        arg_vals[2] = side;
+                    }
+                }
+                // The C function reads each argument as its parameter's type
+                // (`runtime_builtin_params`, #161): judge them, and pass the
+                // default (`""` or `0`) for an optional one left out.
+                if let Some(sig) = super::runtime_builtin_params(dispatch_name) {
+                    let typed: Vec<(IrType, Span)> = arg_tys
+                        .iter()
+                        .cloned()
+                        .zip(args.iter().map(|a| a.span()))
+                        .collect();
+                    if let Some(diag) =
+                        super::runtime_arg_diag(dispatch_name, &sig, &ret_ty, &typed, span)
+                    {
+                        let code = if diag.code.as_deref() == Some("E0109") {
+                            "E0109"
+                        } else {
+                            "E0110"
+                        };
+                        return Err(LowerError::rich(code, diag));
+                    }
+                    for (_, param) in sig.params.get(arg_vals.len()..).unwrap_or_default() {
+                        let v = self.builder.fresh_value();
+                        let (instr, ty) = match param {
+                            super::RtParam::Str => (
+                                IrInstr::ConstStr {
+                                    result: v,
+                                    value: String::new(),
+                                },
+                                IrType::Str,
+                            ),
+                            _ => (
+                                IrInstr::ConstInt {
+                                    result: v,
+                                    value: 0,
+                                    ty: IrType::Scalar(DType::I64),
+                                },
+                                IrType::Scalar(DType::I64),
+                            ),
+                        };
+                        self.builder.push_instr(instr, Some(ty));
+                        arg_vals.push(v);
+                    }
+                }
+                if rt_name.starts_with("deque_") {
+                    let typed: Vec<(IrType, Span)> = arg_tys
+                        .iter()
+                        .cloned()
+                        .zip(args.iter().map(|a| a.span()))
+                        .collect();
+                    if let Some(diag) = super::deque_arg_diag(rt_name, &typed) {
+                        return Err(LowerError::rich("E0110", diag));
+                    }
+                    if let Some(done) = self.lower_deque_call(rt_name, &arg_vals, &arg_tys, span) {
+                        return done;
+                    }
                 }
                 if rt_name == "async_any" {
                     let tasks_ok = match arg_tys.as_slice() {
@@ -5775,10 +5106,11 @@ impl<'m> Lowerer<'m> {
                 let param_ast = generic_fn.params.get(i);
                 let is_shared = param_ast.is_some_and(|p| super::is_shared_ref_ast_ty(&p.ty));
                 let is_mut = param_ast.is_some_and(|p| super::is_mut_ref_ast_ty(&p.ty));
-                let expected = param_ast
-                    .filter(|p| matches!(p.ty, crate::parser::ast::AstType::RefMut(_, _)))
-                    .map(|_| IrType::MutRef(Box::new(IrType::Infer)));
-                let (mut v, ty) = self.lower_expr_for_expected_ty(arg, expected.as_ref())?;
+                let (mut v, ty) = if is_mut {
+                    self.lower_expr_keep_ref(arg)?
+                } else {
+                    self.lower_expr(arg)?
+                };
                 if !is_shared && !is_mut {
                     v = self.consume_owned_ast(arg, v, ty.clone())?.0;
                 }
@@ -5786,10 +5118,11 @@ impl<'m> Lowerer<'m> {
                 arg_tys.push(ty);
             }
 
-            let expected_ret = self
-                .binding_ty
-                .clone()
-                .or_else(|| self.expected_expr_ty.clone());
+            // A type parameter only the result mentions (`channel_bounded[T]
+            // (cap) -> chan<T>`) comes from the binding's annotation, the
+            // expected type, or else the checker, which saw how the result
+            // is used later (`send(ch, "s")` makes it a `chan<str>`).
+            let expected_ret = self.wanted().cloned().or_else(|| self.typeck_type(span));
             let subs = infer_generic_fn_subs(
                 &generic_fn,
                 &arg_tys,
@@ -5806,6 +5139,7 @@ impl<'m> Lowerer<'m> {
             if generic_fn.is_async {
                 concrete_ret = IrType::Task(Box::new(concrete_ret));
             }
+            self.coerce_generic_args(&generic_fn, &subs, &mut arg_vals, &mut arg_tys, span)?;
             if let Some(tmpl) = self.module.generic_templates.get(&callee_name) {
                 let mut mono_args =
                     Vec::with_capacity(tmpl.type_params.len() + tmpl.hkt_params.len());
@@ -5901,37 +5235,9 @@ impl<'m> Lowerer<'m> {
             return Ok((result, concrete_ret));
         }
 
-        // Trait method dispatch — static dispatch based on first arg's concrete type.
-        if let Some(impls) = self.trait_dispatch.get(&callee_name).cloned() {
-            if !args.is_empty() {
-                let (first_val, first_ty) = self.lower_expr(&args[0])?;
-                let type_key = ir_type_dispatch_name(&first_ty);
-                if let Some((_, mangled)) = impls
-                    .iter()
-                    .find(|(dispatch_ty, _)| ir_type_dispatch_name(dispatch_ty) == type_key)
-                {
-                    let mangled = mangled.clone();
-                    let ret_ty = self.sig_of(&mangled, span)?;
-                    let param_tys = self.fn_param_types.get(&mangled).cloned();
-                    let mut arg_vals = vec![first_val];
-                    for (i, arg) in args[1..].iter().enumerate() {
-                        let expected = param_tys.as_ref().and_then(|t| t.get(i + 1));
-                        let (v, _) = self.lower_expr_for_expected_ty(arg, expected)?;
-                        arg_vals.push(v);
-                    }
-                    let result = self.builder.fresh_value();
-                    self.builder.push_instr(
-                        IrInstr::Call {
-                            result: Some(result),
-                            callee: mangled,
-                            args: arg_vals,
-                            result_ty: Some(ret_ty.clone()),
-                        },
-                        Some(ret_ty.clone()),
-                    );
-                    return Ok((result, ret_ty));
-                }
-            }
+        if let Some((_, first)) = named_args.first() {
+            let (code, diag) = placed::unnamed(&callee_label(&callee.name), first.span());
+            return Err(LowerError::rich(code, *diag));
         }
 
         // ML/AI intrinsics (Phases 77–80)
@@ -5941,16 +5247,17 @@ impl<'m> Lowerer<'m> {
             "fill" => return self.lower_ml_fill(args, span),
             "linspace" => return self.lower_ml_linspace(args, span),
             "arange" => return self.lower_ml_arange(args, span),
-            "list_sum" => return self.lower_ml_list_sum(args, span),
             "list_mean" => return self.lower_ml_list_mean(args, span),
             "list_max_val" => return self.lower_ml_list_max_val(args, span),
             "list_min_val" => return self.lower_ml_list_min_val(args, span),
             "list_std" => return self.lower_ml_list_std(args, span),
             "list_norm" => return self.lower_ml_list_norm(args, span),
             "list_dot" => return self.lower_ml_list_dot(args, span),
-            "list_add" => return self.lower_ml_list_binop(args, span, BinOp::Add),
-            "list_sub" => return self.lower_ml_list_binop(args, span, BinOp::Sub),
-            "list_mul_elem" => return self.lower_ml_list_binop(args, span, BinOp::Mul),
+            "list_add" => return self.lower_ml_list_binop(args, span, "list_add", BinOp::Add),
+            "list_sub" => return self.lower_ml_list_binop(args, span, "list_sub", BinOp::Sub),
+            "list_mul_elem" => {
+                return self.lower_ml_list_binop(args, span, "list_mul_elem", BinOp::Mul)
+            }
             "list_scale" => return self.lower_ml_list_scale(args, span),
             "list_relu" => return self.lower_ml_list_relu(args, span),
             "list_sigmoid" => return self.lower_ml_list_sigmoid(args, span),
@@ -5989,15 +5296,7 @@ impl<'m> Lowerer<'m> {
                 let ty = hints::type_name(ty);
                 return Err(LowerError::rich(
                     "E0118",
-                    crate::diagnostics::Diagnostic::error(format!(
-                        "`{}` is not a function: it has type `{ty}`",
-                        callee.name
-                    ))
-                    .with_primary_span(
-                        span.start.0,
-                        span.end.0,
-                        Some("called here".into()),
-                    ),
+                    typeck::not_a_function(&callee.name, callee.span, span, &ty),
                 ));
             }
             return Err(self.unknown_name(&callee.name, callee.span, Some((span, args))));
@@ -6091,15 +5390,19 @@ impl<'m> Lowerer<'m> {
                         ));
                     }
                     if !self.is_callee_param_shared_ref(&callee_name, slot)
-                        && !matches!(param_ty, IrType::MutRef(_))
+                        && !matches!(param_ty, IrType::MutRef(_) | IrType::Slice { .. })
                     {
                         let (moved, moved_ty) = self.consume_owned_ast(arg, v, vty)?;
                         v = moved;
                         vty = moved_ty;
                     }
                 }
+                // A trait object, or a list where an array is given (#168).
                 let expected = expected_param
-                    .filter(|t| matches!(t, IrType::TraitObject { .. }))
+                    .filter(|t| {
+                        matches!(t, IrType::TraitObject { .. })
+                            || (matches!(t, IrType::List(_)) && matches!(vty, IrType::Array { .. }))
+                    })
                     .cloned();
                 let v = match expected {
                     Some(exp) => self.coerce_to_trait_object(v, vty, &exp, arg.span())?.0,
@@ -6117,7 +5420,8 @@ impl<'m> Lowerer<'m> {
                 let expected = callee_param_tys
                     .as_ref()
                     .and_then(|ts| ts.get(start_idx + offset));
-                let (v, _) = self.lower_expr_for_expected_ty(default_expr, expected)?;
+                let (v, ty) = self.wanting(expected, |this| this.lower_default(default_expr))?;
+                let (v, _) = self.coerce_to_elem(expected, v, ty, default_expr.span())?;
                 arg_vals.push(v);
             }
         }
@@ -6150,16 +5454,6 @@ impl<'m> Lowerer<'m> {
             return Ok((result, ret_ty));
         }
 
-        // A call carrying a taped argument is lowered inline, so the tape graph
-        // continues through the callee's body instead of stopping at its
-        // signature. Without this, `sq(x)` on a taped `x` produced an untaped
-        // result and `backward` was rejected outright (#49).
-        if arg_vals.iter().any(|v| self.tape_nodes.contains_key(v)) {
-            if let Some(inlined) = self.try_lower_taped_call(&callee_name, &arg_vals)? {
-                return Ok(inlined);
-            }
-        }
-
         let result = self.builder.fresh_value();
         self.builder.push_instr(
             IrInstr::Call {
@@ -6171,79 +5465,6 @@ impl<'m> Lowerer<'m> {
             Some(ret_ty.clone()),
         );
         Ok((result, ret_ty))
-    }
-
-    /// Lowers `callee`'s body directly into the current function, with its
-    /// parameters bound to `arg_vals`.
-    ///
-    /// Returns `Ok(None)` when the callee is not a candidate, in which case the
-    /// caller emits an ordinary call and the handle is lost as before -- a
-    /// rejected program rather than a wrong gradient.
-    ///
-    /// Declined deliberately when:
-    /// * the body uses any form outside the inliner's whitelist -- notably
-    ///   `return`, which would terminate the *caller*;
-    /// * the function is already being inlined on this path -- a recursive taped
-    ///   call would otherwise expand forever;
-    /// * the arity does not match, so defaults and splats keep the normal path.
-    pub(super) fn try_lower_taped_call(
-        &mut self,
-        callee_name: &str,
-        arg_vals: &[ValueId],
-    ) -> Result<Option<(ValueId, IrType)>, LowerError> {
-        if self.taped_inline_stack.iter().any(|n| n == callee_name) {
-            return Ok(None);
-        }
-        let Some(func) = CURRENT_FN_ASTS.with(|m| m.borrow().get(callee_name).cloned()) else {
-            return Ok(None);
-        };
-        if func.params.len() != arg_vals.len() || !taped_inline_ok_block(&func.body) {
-            return Ok(None);
-        }
-
-        let saved_scope = self.scope.clone();
-        self.taped_inline_stack.push(callee_name.to_owned());
-        for (param, val) in func.params.iter().zip(arg_vals.iter()) {
-            // Bind the parameter to the caller's *value*, not a copy. That is
-            // what carries `tape_nodes` across: the body sees the very ValueId
-            // whose tape node the caller recorded.
-            let ty = self.resolve_ty(&param.ty)?;
-            self.scope.insert(param.name.name.clone(), (*val, ty));
-        }
-        // A final `return expr` is equivalent to a tail expression for this
-        // deliberately small inliner. Lower every preceding statement, then
-        // lower the returned expression without emitting `IrInstr::Return` --
-        // that instruction would otherwise return from the caller. Returns in
-        // any other position remain outside the whitelist below.
-        let lowered = if func.body.tail.is_none() {
-            match func.body.stmts.split_last() {
-                Some((
-                    AstStmt::Return {
-                        value: Some(value), ..
-                    },
-                    prefix,
-                )) => {
-                    let mut error = None;
-                    for stmt in prefix {
-                        if let Err(err) = self.lower_stmt(stmt) {
-                            error = Some(err);
-                            break;
-                        }
-                    }
-                    match error {
-                        Some(err) => Err(err),
-                        None => self.lower_expr(value).map(Some),
-                    }
-                }
-                _ => self.lower_block(&func.body),
-            }
-        } else {
-            self.lower_block(&func.body)
-        };
-        self.taped_inline_stack.pop();
-        self.scope = saved_scope;
-
-        lowered
     }
 
     pub(super) fn lower_einsum(
@@ -6315,7 +5536,175 @@ impl<'m> Lowerer<'m> {
             },
             Some(result_ty.clone()),
         );
-        self.maybe_record_tape_result(result, &result_ty, "einsum", &input_vals);
         Ok((result, result_ty))
+    }
+
+    /// The runtime removes any element but returns only its i64 slot. For
+    /// other types, read the typed value before removal releases its box.
+    /// Mark that read as a transfer so only the returned value runs Drop.
+    fn emit_list_remove(
+        &mut self,
+        result: ValueId,
+        list: ValueId,
+        index: ValueId,
+        elem: &IrType,
+        span: Span,
+    ) {
+        let i64_ty = IrType::Scalar(DType::I64);
+        let runtime_result = if *elem == i64_ty {
+            result
+        } else {
+            self.builder.push_instr(
+                IrInstr::ListGet {
+                    result,
+                    list,
+                    index,
+                    elem_ty: elem.clone(),
+                },
+                Some(elem.clone()),
+            );
+            self.builder.place_meta_mut().taken.insert(result);
+            self.builder.fresh_value()
+        };
+        self.builder.note_value_span(runtime_result, span.start.0);
+        self.builder.push_instr(
+            IrInstr::BuiltinCall {
+                result: runtime_result,
+                name: "list_remove".to_string(),
+                args: vec![list, index],
+                result_ty: i64_ty.clone(),
+            },
+            Some(i64_ty),
+        );
+    }
+
+    /// A `deque_*` call on a deque of anything but `i64`, for which the
+    /// runtime has functions of its own (known-issues #160): a deque is a
+    /// list, so these are list operations. `None` for a deque of `i64`.
+    fn lower_deque_call(
+        &mut self,
+        name: &str,
+        args: &[ValueId],
+        tys: &[IrType],
+        span: Span,
+    ) -> Option<Result<(ValueId, IrType), LowerError>> {
+        let i64_ty = IrType::Scalar(DType::I64);
+        let deque = match tys.first() {
+            Some(IrType::MutRef(inner)) => (**inner).clone(),
+            Some(t) => t.clone(),
+            None => self
+                .typeck_hint(span)
+                .and_then(|h| h.known())
+                .or_else(|| self.wanted().cloned())?,
+        };
+        let IrType::List(elem) = &deque else {
+            return None;
+        };
+        let elem = (**elem).clone();
+        if elem == i64_ty {
+            return None;
+        }
+        let result = self.builder.fresh_value();
+        let Some(&list) = args.first() else {
+            self.builder.push_instr(
+                IrInstr::ListNew {
+                    result,
+                    elem_ty: elem,
+                },
+                Some(deque.clone()),
+            );
+            return Some(Ok((result, deque)));
+        };
+        let runtime = |s: &mut Self, name: &str, args: Vec<ValueId>| {
+            let result = s.builder.fresh_value();
+            s.builder.push_instr(
+                IrInstr::BuiltinCall {
+                    result,
+                    name: name.to_string(),
+                    args,
+                    result_ty: IrType::Scalar(DType::I64),
+                },
+                Some(IrType::Scalar(DType::I64)),
+            );
+        };
+        let index = |s: &mut Self, value: i64| {
+            let result = s.builder.fresh_value();
+            let ty = IrType::Scalar(DType::I64);
+            s.builder.push_instr(
+                IrInstr::ConstInt {
+                    result,
+                    value,
+                    ty: ty.clone(),
+                },
+                Some(ty),
+            );
+            result
+        };
+        match (name, args.get(1)) {
+            ("deque_push_back", Some(&value)) => {
+                self.builder
+                    .push_instr(IrInstr::ListPush { list, value }, None);
+                Some(Ok((list, deque)))
+            }
+            ("deque_push_front", Some(&value)) => {
+                let first = index(self, 0);
+                runtime(self, "list_insert", vec![list, first, value]);
+                Some(Ok((list, deque)))
+            }
+            ("deque_len", _) => {
+                self.builder
+                    .push_instr(IrInstr::ListLen { result, list }, Some(i64_ty.clone()));
+                Some(Ok((result, i64_ty)))
+            }
+            ("deque_pop_back", _) => {
+                self.builder.push_instr(
+                    IrInstr::ListPop {
+                        result,
+                        list,
+                        elem_ty: elem.clone(),
+                    },
+                    Some(elem.clone()),
+                );
+                Some(Ok((result, elem)))
+            }
+            ("deque_pop_front", _) => {
+                let first = index(self, 0);
+                self.emit_list_remove(result, list, first, &elem, span);
+                Some(Ok((result, elem)))
+            }
+            ("deque_front" | "deque_back", _) => {
+                let at = if name == "deque_back" {
+                    let len = self.builder.fresh_value();
+                    self.builder
+                        .push_instr(IrInstr::ListLen { result: len, list }, Some(i64_ty.clone()));
+                    let one = index(self, 1);
+                    let last = self.builder.fresh_value();
+                    self.builder.push_instr(
+                        IrInstr::BinOp {
+                            result: last,
+                            op: crate::ir::instr::BinOp::Sub,
+                            lhs: len,
+                            rhs: one,
+                            ty: i64_ty.clone(),
+                        },
+                        Some(i64_ty),
+                    );
+                    last
+                } else {
+                    index(self, 0)
+                };
+                self.builder.push_instr(
+                    IrInstr::ListGet {
+                        result,
+                        list,
+                        index: at,
+                        elem_ty: elem.clone(),
+                    },
+                    Some(elem.clone()),
+                );
+                Some(Ok((result, elem)))
+            }
+            _ => None,
+        }
     }
 }

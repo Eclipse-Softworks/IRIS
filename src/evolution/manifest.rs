@@ -11,6 +11,16 @@ use crate::ir::types::{DType, IrType};
 
 pub const PROGRAM_MANIFEST_SCHEMA: &str = "iris-evolution-program/2";
 
+/// Whether calls to a gateway can run concurrently with other parallel calls
+/// or must serialize with all gateway traffic.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayConcurrency {
+    #[default]
+    Exclusive,
+    Parallel,
+}
+
 /// Stable host-facing ABIs. Candidate internals may use the complete IRIS
 /// language, but promotion exposes only these reviewed gateway shapes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,15 +29,24 @@ pub enum HostAbi {
     JsonV1,
     CommandV1,
     ScalarI64V1,
+    BytesV1,
+    BatchF64V1,
 }
 
 impl HostAbi {
-    pub fn signature(self) -> (&'static [IrType], IrType) {
-        const NONE: &[IrType] = &[];
+    pub fn signature(self) -> (Vec<IrType>, IrType) {
         match self {
-            Self::JsonV1 => (&[IrType::Str], IrType::Str),
-            Self::CommandV1 => (NONE, IrType::Scalar(DType::I64)),
-            Self::ScalarI64V1 => (&[IrType::Scalar(DType::I64)], IrType::Scalar(DType::I64)),
+            Self::JsonV1 => (vec![IrType::Str], IrType::Str),
+            Self::CommandV1 => (Vec::new(), IrType::Scalar(DType::I64)),
+            Self::ScalarI64V1 => (vec![IrType::Scalar(DType::I64)], IrType::Scalar(DType::I64)),
+            Self::BytesV1 => {
+                let list_i64 = IrType::List(Box::new(IrType::Scalar(DType::I64)));
+                (vec![list_i64.clone()], list_i64)
+            }
+            Self::BatchF64V1 => {
+                let list_f64 = IrType::List(Box::new(IrType::Scalar(DType::F64)));
+                (vec![list_f64.clone()], list_f64)
+            }
         }
     }
 }
@@ -38,6 +57,8 @@ pub struct ProgramEntrypoint {
     pub gateway: String,
     pub symbol: String,
     pub abi: HostAbi,
+    #[serde(default)]
+    pub concurrency: GatewayConcurrency,
 }
 
 /// Explicit state handoff between generations. Snapshots are canonical JSON;
@@ -81,7 +102,7 @@ impl ProgramManifest {
                 return Err(ManifestError::DuplicateSymbol(entrypoint.symbol.clone()));
             }
             let (params, result) = entrypoint.abi.signature();
-            validate_signature(module, &entrypoint.symbol, params, &result)?;
+            validate_signature(module, &entrypoint.symbol, &params, &result)?;
         }
         if let Some(state) = &self.state {
             if state.schema.trim().is_empty() {

@@ -1,5 +1,6 @@
 //! Windows AppContainer + Job Object worker launcher.
 
+use super::protocol::{read_json_frame, write_json_frame};
 use super::{
     CommandSpec, LimitViolation, ResourceLimits, SandboxAvailability, SandboxError,
     SandboxRunOutput,
@@ -13,7 +14,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{
@@ -92,10 +93,80 @@ pub(super) fn current_process_is_appcontainer() -> Result<bool, SandboxError> {
     }
 }
 
-pub(super) fn run(
+pub(super) struct PipedSession {
+    stdin: Option<File>,
+    stdout: Option<File>,
+    stderr_buf: Arc<Mutex<Vec<u8>>>,
+    stderr_thread: Option<JoinHandle<()>>,
+    job: Job,
+    process: Process,
+    _profile: AppContainerProfile,
+}
+
+impl PipedSession {
+    pub(super) fn write_frame<T: serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), SandboxError> {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(SandboxError::Platform(
+                "sandbox worker stdin is closed".into(),
+            ));
+        };
+        write_json_frame(stdin, value)
+            .map_err(|e| SandboxError::Platform(format!("write sandbox frame: {e}")))
+    }
+
+    pub(super) fn read_frame<T: serde::de::DeserializeOwned>(&mut self) -> Result<T, SandboxError> {
+        let Some(stdout) = self.stdout.as_mut() else {
+            return Err(SandboxError::Platform(
+                "sandbox worker stdout is closed".into(),
+            ));
+        };
+        read_json_frame(stdout)
+            .map_err(|e| SandboxError::Platform(format!("read sandbox frame: {e}")))
+    }
+
+    pub(super) fn is_alive(&mut self) -> bool {
+        // SAFETY: the process handle stays live until Drop.
+        unsafe { WaitForSingleObject(self.process.process(), 0) == WAIT_TIMEOUT }
+    }
+
+    pub(super) fn stderr_snapshot(&self) -> Vec<u8> {
+        self.stderr_buf
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(super) fn terminate(&mut self) {
+        self.stdin.take();
+        self.stdout.take();
+        self.job.terminate(TERMINATED_BY_SUPERVISOR);
+        // SAFETY: wait briefly for child pipe handles to close cleanly.
+        unsafe { WaitForSingleObject(self.process.process(), 1_000) };
+        self.process.mark_exited();
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for PipedSession {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_appcontainer_process(
     command: &CommandSpec,
     limits: ResourceLimits,
-) -> Result<SandboxRunOutput, SandboxError> {
+    enforce_job_cpu_limit: bool,
+    stdin_handle: HANDLE,
+    stdout_write: HANDLE,
+    stderr_write: HANDLE,
+) -> Result<(AppContainerProfile, Job, Process), SandboxError> {
     limits.validate().map_err(SandboxError::InvalidLimits)?;
     let source_executable = command
         .executable()
@@ -112,11 +183,8 @@ pub(super) fn run(
     fs::copy(&source_executable, &staged_executable)
         .map_err(|error| platform_error("stage worker in AppContainer profile", error))?;
 
-    let job = Job::create(limits)?;
-    let stdin = inheritable_null_input()?;
-    let (stdout_read, stdout_write) = pipe()?;
-    let (stderr_read, stderr_write) = pipe()?;
-    let inherited_handles = [stdin.raw(), stdout_write.raw(), stderr_write.raw()];
+    let job = Job::create(limits, enforce_job_cpu_limit)?;
+    let inherited_handles = [stdin_handle, stdout_write, stderr_write];
 
     let security_capabilities = SECURITY_CAPABILITIES {
         AppContainerSid: profile.sid.0,
@@ -146,9 +214,9 @@ pub(super) fn run(
     startup.StartupInfo.cb =
         u32::try_from(size_of::<STARTUPINFOEXW>()).expect("STARTUPINFOEXW size fits in u32");
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = stdin.raw();
-    startup.StartupInfo.hStdOutput = stdout_write.raw();
-    startup.StartupInfo.hStdError = stderr_write.raw();
+    startup.StartupInfo.hStdInput = stdin_handle;
+    startup.StartupInfo.hStdOutput = stdout_write;
+    startup.StartupInfo.hStdError = stderr_write;
     startup.lpAttributeList = attributes.as_ptr();
 
     let application = wide_null(staged_executable.as_os_str());
@@ -178,15 +246,88 @@ pub(super) fn run(
     if created == 0 {
         return Err(last_error("create AppContainer worker process"));
     }
-    let mut process = Process::new(process_info);
+    let process = Process::new(process_info);
+    job.assign(process.process())?;
+    Ok((profile, job, process))
+}
+
+pub(super) fn spawn_piped(
+    command: &CommandSpec,
+    limits: ResourceLimits,
+) -> Result<PipedSession, SandboxError> {
+    let (stdin_read, stdin_write) = pipe_for_stdin()?;
+    let (stdout_read, stdout_write) = pipe()?;
+    let (stderr_read, stderr_write) = pipe()?;
+    let (profile, job, mut process) = launch_appcontainer_process(
+        command,
+        limits,
+        false,
+        stdin_read.raw(),
+        stdout_write.raw(),
+        stderr_write.raw(),
+    )?;
+
+    drop(stdin_read);
+    drop(stdout_write);
+    drop(stderr_write);
+
+    let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+    let stderr_buf_clone = Arc::clone(&stderr_buf);
+    let stderr_cap = usize::try_from(limits.output_bytes.min(1 << 20)).unwrap_or(1 << 20);
+    let mut stderr_file = stderr_read.into_file();
+    let stderr_thread = thread::spawn(move || {
+        let mut chunk = [0_u8; 4096];
+        while let Ok(n) = stderr_file.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            let mut guard = stderr_buf_clone.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.len() < stderr_cap {
+                let keep = (stderr_cap - guard.len()).min(n);
+                guard.extend_from_slice(&chunk[..keep]);
+            }
+        }
+    });
+
+    // SAFETY: the primary thread handle is live until `resume` returns.
+    let resume_result = unsafe { ResumeThread(process.thread()) };
+    if resume_result == u32::MAX {
+        return Err(last_error("resume piped sandbox worker"));
+    }
+    process.close_thread();
+
+    Ok(PipedSession {
+        stdin: Some(stdin_write.into_file()),
+        stdout: Some(stdout_read.into_file()),
+        stderr_buf,
+        stderr_thread: Some(stderr_thread),
+        job,
+        process,
+        _profile: profile,
+    })
+}
+
+pub(super) fn run(
+    command: &CommandSpec,
+    limits: ResourceLimits,
+) -> Result<SandboxRunOutput, SandboxError> {
+    let stdin = inheritable_null_input()?;
+    let (stdout_read, stdout_write) = pipe()?;
+    let (stderr_read, stderr_write) = pipe()?;
+    let (_profile, job, mut process) = launch_appcontainer_process(
+        command,
+        limits,
+        true,
+        stdin.raw(),
+        stdout_write.raw(),
+        stderr_write.raw(),
+    )?;
 
     // Parent copies of the write ends must be closed before readers start so
     // EOF is observable when the sandboxed process tree exits.
     drop(stdout_write);
     drop(stderr_write);
     drop(stdin);
-
-    job.assign(process.process())?;
 
     let total_output = Arc::new(AtomicU64::new(0));
     let output_exceeded = Arc::new(AtomicBool::new(false));
@@ -359,6 +500,11 @@ fn delete_profile(name: &[u16]) {
 
 struct Sid(windows_sys::Win32::Security::PSID);
 
+// SAFETY: AppContainer SIDs allocated by CreateAppContainerProfile are plain immutable buffers
+// freed via FreeSid on drop.
+unsafe impl Send for Sid {}
+unsafe impl Sync for Sid {}
+
 impl Drop for Sid {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -394,7 +540,7 @@ fn appcontainer_folder(sid: windows_sys::Win32::Security::PSID) -> Result<PathBu
 struct Job(OwnedHandle);
 
 impl Job {
-    fn create(limits: ResourceLimits) -> Result<Self, SandboxError> {
+    fn create(limits: ResourceLimits, enforce_cpu_limit: bool) -> Result<Self, SandboxError> {
         // SAFETY: null security attributes and name request an anonymous Job.
         let handle = unsafe { CreateJobObjectW(null(), null()) };
         let handle =
@@ -406,11 +552,13 @@ impl Job {
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
             | JOB_OBJECT_LIMIT_JOB_MEMORY
-            | JOB_OBJECT_LIMIT_JOB_TIME
             | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
         info.BasicLimitInformation.ActiveProcessLimit = limits.process_count;
-        info.BasicLimitInformation.PerJobUserTimeLimit =
-            i64::try_from(limits.cpu_time_ms.saturating_mul(10_000)).unwrap_or(i64::MAX);
+        if enforce_cpu_limit {
+            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_TIME;
+            info.BasicLimitInformation.PerJobUserTimeLimit =
+                i64::try_from(limits.cpu_time_ms.saturating_mul(10_000)).unwrap_or(i64::MAX);
+        }
         info.JobMemoryLimit = memory_limit;
         // SAFETY: `info` is the documented structure for this information class.
         let result = unsafe {
@@ -630,6 +778,11 @@ impl Drop for Process {
 
 struct OwnedHandle(Option<HANDLE>);
 
+// SAFETY: Windows kernel HANDLEs (process, thread, job, pipe) can safely be moved and shared
+// across OS threads under external synchronization; closed once via CloseHandle on drop.
+unsafe impl Send for OwnedHandle {}
+unsafe impl Sync for OwnedHandle {}
+
 impl OwnedHandle {
     fn new(handle: HANDLE) -> Option<Self> {
         (!handle.is_null()).then_some(Self(Some(handle)))
@@ -674,6 +827,29 @@ fn pipe() -> Result<(OwnedHandle, OwnedHandle), SandboxError> {
     // SAFETY: the read handle is live.
     if unsafe { SetHandleInformation(read.raw(), HANDLE_FLAG_INHERIT, 0) } == 0 {
         return Err(last_error("make sandbox pipe reader non-inheritable"));
+    }
+    Ok((read, write))
+}
+
+fn pipe_for_stdin() -> Result<(OwnedHandle, OwnedHandle), SandboxError> {
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
+            .expect("SECURITY_ATTRIBUTES size fits in u32"),
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    };
+    let mut read = null_mut();
+    let mut write = null_mut();
+    // SAFETY: handles are valid out pointers and attributes remain live.
+    if unsafe { CreatePipe(&mut read, &mut write, &attributes, 0) } == 0 {
+        return Err(last_error("create sandbox input pipe"));
+    }
+    let read = OwnedHandle::new(read).expect("CreatePipe returned null read handle");
+    let write = OwnedHandle::new(write).expect("CreatePipe returned null write handle");
+    // Only the read end belongs in the child's explicit handle list.
+    // SAFETY: the write handle is live.
+    if unsafe { SetHandleInformation(write.raw(), HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err(last_error("make sandbox pipe writer non-inheritable"));
     }
     Ok((read, write))
 }
@@ -770,16 +946,16 @@ fn quote_windows_argument(argument: &str) -> String {
         if character == '\\' {
             backslashes += 1;
         } else if character == '"' {
-            quoted.extend(std::iter::repeat('\\').take(backslashes * 2 + 1));
+            quoted.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
             quoted.push('"');
             backslashes = 0;
         } else {
-            quoted.extend(std::iter::repeat('\\').take(backslashes));
+            quoted.extend(std::iter::repeat_n('\\', backslashes));
             backslashes = 0;
             quoted.push(character);
         }
     }
-    quoted.extend(std::iter::repeat('\\').take(backslashes * 2));
+    quoted.extend(std::iter::repeat_n('\\', backslashes * 2));
     quoted.push('"');
     quoted
 }

@@ -1,0 +1,8 @@
+// expect: E0202 at 3:35
+// message: this field is `i64`, but the value is `str`
+record Box[T] { item: T, n: i64 = "x" }
+
+def main() -> i64 {
+    val b: Box<i64> = Box { item: 1 }
+    b.n
+}

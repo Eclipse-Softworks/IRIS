@@ -1,0 +1,52 @@
+// Resuming with computed values of each type, and effect arguments of mixed
+// types (#144). Natively these used to fail codegen (`ptrtoint` on an i64 or
+// a bool) or hand an f64 handler parameter 0.
+extern def ask(value: i64) -> i64
+extern def ratio(x: f64) -> f64
+extern def flag(n: i64) -> bool
+extern def shout(s: str) -> str
+extern def scale(x: f64, n: i64, on: bool, tag: str) -> f64
+
+def main() -> i64 {
+    val a = handle { ask(1) + 10 } with {
+        ask(v) -> resume(k) => k(v * 2)
+    }
+    val b = handle { ratio(1.5) * 2.0 } with {
+        ratio(x) -> resume(k) => k(x + 0.25)
+    }
+    val c = handle { if flag(3) { 1 } else { 0 } } with {
+        flag(n) -> resume(k) => k(n > 2)
+    }
+    val d = handle { shout("hi") + "!" } with {
+        shout(s) -> resume(k) => k(s.to_upper())
+    }
+    val e = handle { ask(-4) + ask(5) } with {
+        ask(v) -> resume(k) => if v < 0 { k(0 - v) } else { k(v) },
+    }
+    // Post-processing belongs on the handle expression's value, not on k's.
+    val f = handle { ask(1) + 10 } with {
+        ask(v) -> resume(k) => k(v * 2)
+    } *
+        100
+    val plain = handle { scale(1.5, 4, true, "t") + 1.0 } with {
+        scale(x, n, on, tag) => if on && tag == "t" { x * to_f64(n) } else { 0.0 },
+    }
+    val resumed = handle { scale(2.5, 2, false, "u") } with {
+        scale(
+            x,
+            n,
+            on,
+            tag,
+        ) -> resume(k) => if on { k(x) } else { k(x * to_f64(n) + to_f64(len(tag))) },
+    }
+    assert(a == 12)
+    assert(b == 3.5)
+    assert(c == 1)
+    assert(d == "HI!")
+    assert(e == 9)
+    assert(f == 1200)
+    assert(plain == 7.0)
+    assert(resumed == 6.0)
+    println("resume values ok")
+    return 0
+}

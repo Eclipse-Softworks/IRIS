@@ -1,0 +1,121 @@
+// `defer` runs its expression when the block it is written in ends, on every
+// way out of it, last one first, and only if the program got to the `defer`
+// (known-issues #220). Before, one in a branch ran whether or not the branch
+// was taken, one in a loop, block or closure never ran, and a later variable of
+// the same name was read instead of the one in sight.
+var trace: list<str> = list()
+
+def note(text: str) { push(trace, text) }
+
+def expect(want: str) {
+    val got = join(trace, " ")
+    assert(got == want, f"expected `{want}`, got `{got}`")
+    trace = list()
+}
+
+def in_a_branch(on: bool) {
+    if on { defer note("branch") }
+    note("body")
+}
+
+def after_an_early_return(early: bool) -> i64 {
+    if early { return 1 }
+    defer note("late")
+    defer note("later")
+    2
+}
+
+def sees_its_scope(on: bool) {
+    if on {
+        val x = 5
+        defer note(f"x{x}")
+        note("in")
+    }
+    note("out")
+}
+
+def in_a_loop() {
+    for i in 0..4 {
+        defer note(f"d{i}")
+        if i == 1 { continue }
+        if i == 3 { break }
+        note(f"{i}")
+    }
+    note("end")
+}
+
+def past_a_shadow() -> i64 {
+    val g = 1
+    defer note(f"g{g}")
+    if g == 1 {
+        val g = 2
+        note(f"{g}")
+        return g
+    }
+    0
+}
+
+def fails(id: i64) -> result<i64, str> {
+    if id == 0 { return err("zero") }
+    ok(id)
+}
+
+def past_a_question(id: i64) -> result<i64, str> {
+    defer note("closed")
+    val n = fails(id)?
+    note("ok")
+    ok(n)
+}
+
+record Guard { id: i64 }
+
+impl Drop for Guard {
+    def drop(self: Guard) -> i64 {
+        note(f"-{self.id}")
+        0
+    }
+}
+
+/// What a `defer` uses is still there when it runs.
+def before_a_drop() {
+    val g = Guard { id: 7 }
+    defer note(f"defer{g.id}")
+    note("body")
+}
+
+def main() -> i64 {
+    in_a_branch(false)
+    expect("body")
+    in_a_branch(true)
+    expect("branch body")
+    assert(after_an_early_return(true) == 1)
+    expect("")
+    assert(after_an_early_return(false) == 2)
+    expect("later late")
+    sees_its_scope(true)
+    sees_its_scope(false)
+    expect("in x5 out out")
+    in_a_loop()
+    expect("0 d0 d1 2 d2 d3 end")
+    assert(past_a_shadow() == 2)
+    expect("2 g1")
+    val add = |a: i64| {
+        defer note("closure")
+        a + 1
+    }
+    assert(add(1) == 2)
+    expect("closure")
+    {
+        defer note("block")
+        note("inside")
+    }
+    note("after")
+    expect("inside block after")
+    assert(past_a_question(3) == ok(3))
+    assert(past_a_question(0) == err("zero"))
+    expect("ok closed closed")
+    before_a_drop()
+    expect("body defer7 -7")
+    println("defer scopes ok")
+    0
+}

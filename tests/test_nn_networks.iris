@@ -1,0 +1,97 @@
+// std.nn networks: every gradient against a numerical one, the optimiser
+// against an independent calculation, learning, saving and loading.
+bring std.nn
+bring std.fs
+
+def gradient_gap(hidden: HiddenLayer, output: OutputLayer, target: list<f64>) -> f64 {
+    var net = net_new(list(3, 5, 4, 3), hidden, output)
+    val x = list(0.4, -1.1, 0.7)
+    val (gw, gb) = net_gradients(net, x, target)
+    val h = 0.00001
+    var worst = 0.0
+    for i in 0..list_len(net.weights) {
+        val old = list_get(net.weights, i)
+        list_set(net.weights, i, old + h);
+        val up = net_loss(net, x, target)
+        list_set(net.weights, i, old - h);
+        val down = net_loss(net, x, target)
+        list_set(net.weights, i, old);
+        worst = max(worst, abs((up - down) / (2.0 * h) - list_get(gw, i)))
+    }
+    for i in 0..list_len(net.biases) {
+        val old = list_get(net.biases, i)
+        list_set(net.biases, i, old + h);
+        val up = net_loss(net, x, target)
+        list_set(net.biases, i, old - h);
+        val down = net_loss(net, x, target)
+        list_set(net.biases, i, old);
+        worst = max(worst, abs((up - down) / (2.0 * h) - list_get(gb, i)))
+    }
+    worst
+}
+
+def main() -> i64 {
+    seed(7)
+    for output in 0..3 {
+        for hidden in 0..3 {
+            val h = if hidden == 0 { HiddenLayer.Relu } else if hidden == 1 { HiddenLayer.Tanh } else { HiddenLayer.Sigmoid }
+            val gap = if output == 0 { gradient_gap(h, OutputLayer.Linear, list(2.5, -3.0, 0.1)) }
+                else if output == 1 { gradient_gap(h, OutputLayer.Logistic, list(1.0, 0.0, 1.0)) }
+                else { gradient_gap(h, OutputLayer.Softmax, list(0.0, 1.0, 0.0)) }
+            assert(gap < 0.00000001, "gradient gap " + to_str(gap))
+        }
+    }
+
+    // Six AdamW steps; the expected values come from a separate Python program.
+    var net = net_new(list(2, 1), HiddenLayer.Tanh, OutputLayer.Linear)
+    list_set(net.weights, 0, 1.0);
+    list_set(net.weights, 1, -2.0);
+    list_set(net.biases, 0, 0.5);
+    var opt = adamw_new(net, 0.1, 0.01)
+    opt.schedule = 0.5
+    opt.clip_norm = 1.0
+    for t in 1..7 {
+        val sign = if t % 2 == 0 { 1.0 } else { -1.0 }
+        adamw_step(&mut opt, &mut net, list(0.5 * to_f64(t), -1.5 / to_f64(t)), list(0.25 * sign))
+    }
+    assert(abs(list_get(net.weights, 0) - 0.6807019975508666) < 0.000000000001)
+    assert(abs(list_get(net.weights, 1) + 1.6904933073308694) < 0.000000000001)
+    assert(abs(list_get(net.biases, 0) - 0.5558109818519944) < 0.000000000001)
+
+    // A logistic network learns XOR.
+    var xor = net_new(list(2, 8, 1), HiddenLayer.Tanh, OutputLayer.Logistic)
+    var o1 = adamw_new(xor, 0.05, 0.0)
+    val loss = net_fit(&mut xor, &mut o1, list(0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0), list(0.0, 1.0, 1.0, 0.0), 400, 4)
+    assert(loss < 0.05, "loss " + to_str(loss))
+    assert(list_get(net_predict(xor, list(0.0, 1.0)), 0) > 0.9)
+    assert(list_get(net_predict(xor, list(1.0, 1.0)), 0) < 0.1)
+
+    // A linear output layer reaches values far outside 0..1: y = 3x - 2.
+    val xs: list<f64> = list()
+    val ys: list<f64> = list()
+    for i in 0..21 {
+        val x = to_f64(i) / 5.0 - 2.0
+        list_push(xs, x);
+        list_push(ys, 3.0 * x - 2.0);
+    }
+    var line = net_new(list(1, 8, 1), HiddenLayer.Relu, OutputLayer.Linear)
+    var o2 = adamw_new(line, 0.02, 0.0)
+    net_fit(&mut line, &mut o2, xs, ys, 300, 7);
+    val low = list_get(net_predict(line, list(-2.0)), 0)
+    assert(abs(low + 8.0) < 0.5, "at -2: " + to_str(low))
+
+    // Saving keeps every digit; a file cut short never loads.
+    val path = f"test_nn_networks_{pid()}.txt"
+    assert(unwrap(net_save(xor, path)))
+    val back = unwrap(net_load(path))
+    assert(back.weights == xor.weights && back.biases == xor.biases && back.sizes == xor.sizes)
+    assert(net_predict(back, list(0.3, 0.6)) == net_predict(xor, list(0.3, 0.6)))
+    val text = unwrap(read_text(path))
+    for cut in list(0, 5, len(text) / 2, len(text) - 6, len(text) - 2) {
+        unwrap(write_text(path, slice(text, 0, cut)));
+        assert(is_err(net_load(path)), "loaded after a cut at " + to_str(cut))
+    }
+    remove_file(path);
+    println("networks: gradients, optimiser, learning and files are right")
+    0
+}

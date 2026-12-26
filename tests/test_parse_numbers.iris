@@ -1,0 +1,36 @@
+// parse_i64/parse_f64 and read_i64/read_f64 agree on both backends. Native
+// code rejected surrounding whitespace and out-of-range floats, accepted hex
+// floats, and read_i64 read one token where the interpreter reads a line.
+// The corpus runs with stdin closed, so every read is at end of input.
+
+def int_or(s: str, fallback: i64) -> i64 {
+    return parse_i64(s).unwrap_or(fallback)
+}
+
+def float_or(s: str, fallback: f64) -> f64 {
+    return parse_f64(s).unwrap_or(fallback)
+}
+
+def main() -> i64 {
+    assert(int_or(" 7 ", -1) == 7)
+    assert(int_or("7\t", -1) == 7)
+    assert(int_or("+5", -1) == 5)
+    assert(int_or("-12", 0) == -12)
+    assert(int_or("99999999999999999999", -1) == -1)
+    assert(int_or("0x10", -1) == -1)
+    assert(int_or("4 2", -1) == -1)
+    assert(int_or("", -1) == -1)
+    assert(float_or(" 2.5 ", -1.0) == 2.5)
+    assert(float_or(".5", -1.0) == 0.5)
+    assert(float_or("5.", -1.0) == 5.0)
+    assert(float_or("1e-400", -1.0) == 0.0)
+    assert(float_or("0x10", -1.0) == -1.0)
+    assert(float_or("1e", -1.0) == -1.0)
+    val big = float_or("1e400", 0.0)
+    assert(big > 1.0e308)
+    assert(read_i64() == 0)
+    assert(read_f64() == 0.0)
+    assert(read_line() == "")
+    println("number parsing ok")
+    return 0
+}

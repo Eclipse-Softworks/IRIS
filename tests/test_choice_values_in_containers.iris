@@ -1,0 +1,67 @@
+// A tag-only choice value read back out of a container keeps its variant.
+// Until 2026-12-22 native code returned variant 0 (or freed memory) for one
+// taken from an option, a result, a map, a tuple, `list_get`, `list_pop` or
+// another variant's payload: the container held the tag in a box it owned,
+// and the extracted pointer to that box outlived it (#178). The interpreter
+// was right throughout.
+
+choice Cause { Fence, Battery, Tilt }
+choice Phase { Idle, Aborted(Cause) }
+record Holder { c: Cause = Cause.Fence }
+
+def name(c: Cause) -> str {
+    when c {
+        Cause.Fence => "fence",
+        Cause.Battery => "battery",
+        Cause.Tilt => "tilt",
+    }
+}
+
+def pick(x: i64) -> result<Cause, str> {
+    if x > 0 { ok(Cause.Tilt) } else { err("none") }
+}
+
+def check(x: i64) -> option<Cause> {
+    if x > 0 { some(Cause.Battery) } else { none() }
+}
+
+def main() -> i64 {
+    val xs: list<Cause> = list()
+    push(xs, Cause.Battery)
+    push(xs, Cause.Tilt)
+    push(xs, Cause.Fence)
+    assert(name(xs[0]) == "battery" && name(list_get(xs, 1)) == "tilt")
+    var seen = ""
+    for c in xs { seen = seen + name(c) + " " }
+    assert(seen == "battery tilt fence ")
+    assert(list_pop(xs) == Cause.Fence && list_pop(xs) == Cause.Tilt)
+
+    val m: map<str, Cause> = map()
+    map_set(m, "a", Cause.Tilt)
+    assert(unwrap(map_get(m, "a")) == Cause.Tilt)
+
+    assert(name(unwrap(pick(1))) == "tilt")
+    assert(unwrap(check(1)) == Cause.Battery)
+    val via_when = when check(1) { some(c) => c, none => Cause.Fence }
+    assert(via_when == Cause.Battery)
+
+    val t = (Cause.Battery, 2)
+    assert(name(t.0) == "battery")
+    assert(name(Holder { c: Cause.Tilt }.c) == "tilt")
+
+    val ph = Phase.Aborted(Cause.Tilt)
+    assert(when ph { Phase.Aborted(c) => name(c), Phase.Idle => "idle" } == "tilt")
+    val from_option = when check(1) { some(c) => Phase.Aborted(c), none => Phase.Idle }
+    assert(from_option == Phase.Aborted(Cause.Battery))
+    assert(from_option != Phase.Aborted(Cause.Fence))
+
+    val oo: option<Phase> = some(Phase.Aborted(Cause.Battery))
+    assert(when unwrap(oo) { Phase.Aborted(c) => name(c), Phase.Idle => "idle" } == "battery")
+
+    val ch: chan<Cause> = channel()
+    send(ch, Cause.Tilt)
+    assert(recv(ch) == Cause.Tilt)
+
+    println("choice values in containers ok")
+    0
+}

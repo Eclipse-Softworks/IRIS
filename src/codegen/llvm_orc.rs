@@ -285,6 +285,7 @@ pub struct OrcJitEngine {
 
 impl OrcJitEngine {
     pub fn new() -> Result<Self, CodegenError> {
+        unsafe { iris_runtime_enable_mt() };
         crate::codegen::llvm_c_api::initialize_native_target()?;
         let api = orc_api()?;
         let mut jit = ptr::null_mut();
@@ -403,7 +404,7 @@ impl OrcJitEngine {
     fn install_runtime_symbols(&self) -> Result<(), CodegenError> {
         const EXPORTED_AND_CALLABLE: u8 = (1 << 0) | (1 << 2);
         let api = self.session.api;
-        let mut pairs = Vec::with_capacity(JIT_RUNTIME_SYMBOL_NAMES.len() + 2);
+        let mut pairs = Vec::with_capacity(JIT_RUNTIME_SYMBOL_NAMES.len() + 4);
         for name in JIT_RUNTIME_SYMBOL_NAMES {
             let c_name = CString::new(*name).expect("generated runtime symbol contains null byte");
             let address = unsafe { iris_runtime_resolve(c_name.as_ptr()) };
@@ -437,62 +438,41 @@ impl OrcJitEngine {
 
         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
         {
-            let implementation = CString::new("iris_chkstk_ms").unwrap();
-            let address = unsafe { iris_runtime_resolve(implementation.as_ptr()) };
-            if address.is_null() {
-                return Err(CodegenError::Unsupported {
+            // What LLVM's MinGW backend calls by itself, and an executable gets
+            // from a static library: the probe of a large stack frame, the
+            // `__main` at the start of a function named `main`, and the sine
+            // and cosine of one number. ORC has no archive to link with.
+            for (external, implementation) in [
+                ("___chkstk_ms", "iris_chkstk_ms"),
+                ("__main", "iris_mingw_main"),
+                ("sincos", "iris_sincos"),
+                ("sincosf", "iris_sincosf"),
+            ] {
+                let missing = |what: &str| CodegenError::Unsupported {
                     backend: "jit".into(),
-                    detail: "linked runtime could not resolve the MinGW stack probe".into(),
-                });
-            }
-            let external = CString::new("___chkstk_ms").unwrap();
-            let interned = unsafe { (api.mangle_and_intern)(self.session.jit, external.as_ptr()) };
-            if interned.is_null() {
-                return Err(CodegenError::Unsupported {
-                    backend: "jit".into(),
-                    detail: "LLVM ORC could not intern the MinGW stack probe".into(),
-                });
-            }
-            pairs.push(LLVMOrcCSymbolMapPair {
-                name: interned,
-                symbol: LLVMJITEvaluatedSymbol {
-                    address: address as usize as u64,
-                    flags: LLVMJITSymbolFlags {
-                        generic_flags: EXPORTED_AND_CALLABLE,
-                        target_flags: 0,
+                    detail: format!("{what} `{external}`, which LLVM calls on MinGW"),
+                };
+                let implementation = CString::new(implementation).unwrap();
+                let address = unsafe { iris_runtime_resolve(implementation.as_ptr()) };
+                if address.is_null() {
+                    return Err(missing("the linked runtime lacks"));
+                }
+                let name = CString::new(external).unwrap();
+                let interned = unsafe { (api.mangle_and_intern)(self.session.jit, name.as_ptr()) };
+                if interned.is_null() {
+                    return Err(missing("LLVM ORC could not intern"));
+                }
+                pairs.push(LLVMOrcCSymbolMapPair {
+                    name: interned,
+                    symbol: LLVMJITEvaluatedSymbol {
+                        address: address as usize as u64,
+                        flags: LLVMJITSymbolFlags {
+                            generic_flags: EXPORTED_AND_CALLABLE,
+                            target_flags: 0,
+                        },
                     },
-                },
-            });
-
-            // LLVM's MinGW backend inserts `call @__main()` into a user
-            // function literally named `main`. Executables resolve that from
-            // libgcc, while ORC loads an object without an archive-link phase.
-            let implementation = CString::new("iris_mingw_main").unwrap();
-            let address = unsafe { iris_runtime_resolve(implementation.as_ptr()) };
-            if address.is_null() {
-                return Err(CodegenError::Unsupported {
-                    backend: "jit".into(),
-                    detail: "linked runtime could not resolve the MinGW main initializer".into(),
                 });
             }
-            let external = CString::new("__main").unwrap();
-            let interned = unsafe { (api.mangle_and_intern)(self.session.jit, external.as_ptr()) };
-            if interned.is_null() {
-                return Err(CodegenError::Unsupported {
-                    backend: "jit".into(),
-                    detail: "LLVM ORC could not intern the MinGW main initializer".into(),
-                });
-            }
-            pairs.push(LLVMOrcCSymbolMapPair {
-                name: interned,
-                symbol: LLVMJITEvaluatedSymbol {
-                    address: address as usize as u64,
-                    flags: LLVMJITSymbolFlags {
-                        generic_flags: EXPORTED_AND_CALLABLE,
-                        target_flags: 0,
-                    },
-                },
-            });
         }
 
         let unit = unsafe { (api.absolute_symbols)(pairs.as_mut_ptr(), pairs.len()) };
@@ -591,7 +571,81 @@ pub fn record_layout(ty: &IrType) -> Result<(Vec<(usize, DType)>, usize), Codege
 }
 
 extern "C" {
-    fn iris_free_bytes(ptr: *mut c_void);
+    fn iris_runtime_enable_mt();
+    fn iris_call_trapped(
+        fn_ptr: extern "C" fn(*mut c_void),
+        ctx: *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+}
+
+/// Execute a JIT entry point under `iris_call_trapped`, turning C runtime traps
+/// (`longjmp` via `IRIS_ERROR_TRAPS`) into `CodegenError::RuntimeTrap`.
+///
+/// # Safety
+/// `trampoline` must be a flat `extern "C"` leaf function that only calls the
+/// resolved JIT function pointer and stores its scalar/pointer return value in
+/// `ctx` without allocating or owning Rust values requiring `Drop`.
+unsafe fn invoke_jit_trapped<Ctx>(
+    function: &str,
+    ctx: &mut Ctx,
+    trampoline: extern "C" fn(*mut c_void),
+) -> Result<(), CodegenError> {
+    let mut err_buf = [0 as c_char; 512];
+    let trapped = iris_call_trapped(
+        trampoline,
+        (ctx as *mut Ctx).cast::<c_void>(),
+        err_buf.as_mut_ptr(),
+        err_buf.len(),
+    );
+    if trapped != 0 {
+        let msg = CStr::from_ptr(err_buf.as_ptr())
+            .to_string_lossy()
+            .into_owned();
+        return Err(CodegenError::RuntimeTrap {
+            function: function.to_string(),
+            detail: if msg.is_empty() {
+                "runtime trap".to_string()
+            } else {
+                msg
+            },
+        });
+    }
+    Ok(())
+}
+
+/// Execute an untrusted native entry callback under IRIS's runtime & hardware
+/// exception trap boundary (`iris_call_trapped`).
+///
+/// # Safety
+/// The caller must keep the compiled entry point and the context referenced
+/// by `ctx` valid for the entire call. The trampoline must match that context
+/// and must not unwind or hold Rust drop guards across a runtime trap.
+pub unsafe fn call_trapped_raw(
+    function: &str,
+    trampoline: extern "C" fn(*mut c_void),
+    ctx: *mut c_void,
+) -> Result<(), CodegenError> {
+    let mut err_buf = [0 as c_char; 512];
+    // SAFETY: the caller guarantees the callback contract. The buffer is
+    // writable for the duration of the synchronous C call.
+    let trapped =
+        unsafe { iris_call_trapped(trampoline, ctx, err_buf.as_mut_ptr(), err_buf.len()) };
+    if trapped != 0 {
+        let msg = CStr::from_ptr(err_buf.as_ptr())
+            .to_string_lossy()
+            .into_owned();
+        return Err(CodegenError::RuntimeTrap {
+            function: function.to_string(),
+            detail: if msg.is_empty() {
+                "runtime trap".to_string()
+            } else {
+                msg
+            },
+        });
+    }
+    Ok(())
 }
 
 /// A program state value crossing the host boundary, for state handoff
@@ -623,6 +677,8 @@ mod state_ffi {
         pub fn iris_list_push_f64(list: *mut c_void, value: f64);
         pub fn iris_list_len(list: *mut c_void) -> i64;
         pub fn iris_list_get(list: *mut c_void, index: i64) -> *mut c_void;
+        pub fn iris_list_get_i64(list: *mut c_void, index: i64) -> i64;
+        pub fn iris_list_get_f64(list: *mut c_void, index: i64) -> f64;
         pub fn iris_unbox_i64(value: *mut c_void) -> i64;
         pub fn iris_unbox_f64(value: *mut c_void) -> f64;
         pub fn iris_unbox_bool(value: *mut c_void) -> c_int;
@@ -871,8 +927,24 @@ impl ResolvedEntry {
         if self.kind != EntryKind::I64Nullary {
             return Err(self.mismatch(name, "() -> i64"));
         }
-        let function: extern "C" fn() -> i64 = std::mem::transmute(self.address);
-        Ok(function())
+        #[repr(C)]
+        struct Ctx {
+            addr: usize,
+            ret: i64,
+        }
+        extern "C" fn trampoline(raw: *mut c_void) {
+            unsafe {
+                let ctx = &mut *raw.cast::<Ctx>();
+                let function: extern "C" fn() -> i64 = std::mem::transmute(ctx.addr);
+                ctx.ret = function();
+            }
+        }
+        let mut ctx = Ctx {
+            addr: self.address,
+            ret: 0,
+        };
+        invoke_jit_trapped(name, &mut ctx, trampoline)?;
+        Ok(ctx.ret)
     }
 
     /// # Safety
@@ -881,8 +953,26 @@ impl ResolvedEntry {
         if self.kind != EntryKind::I64ToI64 {
             return Err(self.mismatch(name, "(i64) -> i64"));
         }
-        let function: extern "C" fn(i64) -> i64 = std::mem::transmute(self.address);
-        Ok(function(arg))
+        #[repr(C)]
+        struct Ctx {
+            addr: usize,
+            arg: i64,
+            ret: i64,
+        }
+        extern "C" fn trampoline(raw: *mut c_void) {
+            unsafe {
+                let ctx = &mut *raw.cast::<Ctx>();
+                let function: extern "C" fn(i64) -> i64 = std::mem::transmute(ctx.addr);
+                ctx.ret = function(ctx.arg);
+            }
+        }
+        let mut ctx = Ctx {
+            addr: self.address,
+            arg,
+            ret: 0,
+        };
+        invoke_jit_trapped(name, &mut ctx, trampoline)?;
+        Ok(ctx.ret)
     }
 
     /// # Safety
@@ -891,26 +981,59 @@ impl ResolvedEntry {
         if self.kind != EntryKind::F64(args.len()) {
             return Err(self.mismatch(name, &format!("({} x f64) -> f64", args.len())));
         }
-        let address = self.address;
-        macro_rules! call {
-            ($($arg:ident),+) => {{
-                let function: extern "C" fn($($arg: f64),+) -> f64 =
-                    std::mem::transmute(address);
-                let [$($arg),+] = args else { unreachable!() };
-                function($(*$arg),+)
-            }};
+        #[repr(C)]
+        struct Ctx {
+            addr: usize,
+            len: usize,
+            args: [f64; MAX_F64_ARGS],
+            ret: f64,
         }
-        Ok(match args.len() {
-            1 => call!(a),
-            2 => call!(a, b),
-            3 => call!(a, b, c),
-            4 => call!(a, b, c, d),
-            5 => call!(a, b, c, d, e),
-            6 => call!(a, b, c, d, e, f),
-            7 => call!(a, b, c, d, e, f, g),
-            8 => call!(a, b, c, d, e, f, g, h),
-            _ => unreachable!("EntryKind::F64 arity is bounded at resolution"),
-        })
+        extern "C" fn trampoline(raw: *mut c_void) {
+            unsafe {
+                let ctx = &mut *raw.cast::<Ctx>();
+                let addr = ctx.addr;
+                let a = &ctx.args;
+                ctx.ret = match ctx.len {
+                    1 => std::mem::transmute::<usize, extern "C" fn(f64) -> f64>(addr)(a[0]),
+                    2 => std::mem::transmute::<usize, extern "C" fn(f64, f64) -> f64>(addr)(
+                        a[0], a[1],
+                    ),
+                    3 => std::mem::transmute::<usize, extern "C" fn(f64, f64, f64) -> f64>(addr)(
+                        a[0], a[1], a[2],
+                    ),
+                    4 => std::mem::transmute::<usize, extern "C" fn(f64, f64, f64, f64) -> f64>(
+                        addr,
+                    )(a[0], a[1], a[2], a[3]),
+                    5 => {
+                        std::mem::transmute::<usize, extern "C" fn(f64, f64, f64, f64, f64) -> f64>(
+                            addr,
+                        )(a[0], a[1], a[2], a[3], a[4])
+                    }
+                    6 => std::mem::transmute::<
+                        usize,
+                        extern "C" fn(f64, f64, f64, f64, f64, f64) -> f64,
+                    >(addr)(a[0], a[1], a[2], a[3], a[4], a[5]),
+                    7 => std::mem::transmute::<
+                        usize,
+                        extern "C" fn(f64, f64, f64, f64, f64, f64, f64) -> f64,
+                    >(addr)(a[0], a[1], a[2], a[3], a[4], a[5], a[6]),
+                    8 => std::mem::transmute::<
+                        usize,
+                        extern "C" fn(f64, f64, f64, f64, f64, f64, f64, f64) -> f64,
+                    >(addr)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]),
+                    _ => unreachable!("EntryKind::F64 arity is bounded at resolution"),
+                };
+            }
+        }
+        let mut ctx = Ctx {
+            addr: self.address,
+            len: args.len(),
+            args: [0.0; MAX_F64_ARGS],
+            ret: 0.0,
+        };
+        ctx.args[..args.len()].copy_from_slice(args);
+        invoke_jit_trapped(name, &mut ctx, trampoline)?;
+        Ok(ctx.ret)
     }
 }
 
@@ -987,33 +1110,145 @@ impl OrcJitModule {
         let address = unsafe { self.lookup_address(name)? };
         match &signature.result {
             IrType::Scalar(DType::I64 | DType::U64 | DType::USize) => {
-                let function: extern "C" fn() -> i64 = unsafe { std::mem::transmute(address) };
-                Ok(JitValue::I64(function()))
+                #[repr(C)]
+                struct Ctx {
+                    addr: usize,
+                    ret: i64,
+                }
+                extern "C" fn trampoline(raw: *mut c_void) {
+                    unsafe {
+                        let ctx = &mut *raw.cast::<Ctx>();
+                        let function: extern "C" fn() -> i64 = std::mem::transmute(ctx.addr);
+                        ctx.ret = function();
+                    }
+                }
+                let mut ctx = Ctx {
+                    addr: address,
+                    ret: 0,
+                };
+                unsafe { invoke_jit_trapped(name, &mut ctx, trampoline)? };
+                Ok(JitValue::I64(ctx.ret))
             }
             IrType::Scalar(DType::I32 | DType::U32) => {
-                let function: extern "C" fn() -> i32 = unsafe { std::mem::transmute(address) };
-                Ok(JitValue::I32(function()))
+                #[repr(C)]
+                struct Ctx {
+                    addr: usize,
+                    ret: i32,
+                }
+                extern "C" fn trampoline(raw: *mut c_void) {
+                    unsafe {
+                        let ctx = &mut *raw.cast::<Ctx>();
+                        let function: extern "C" fn() -> i32 = std::mem::transmute(ctx.addr);
+                        ctx.ret = function();
+                    }
+                }
+                let mut ctx = Ctx {
+                    addr: address,
+                    ret: 0,
+                };
+                unsafe { invoke_jit_trapped(name, &mut ctx, trampoline)? };
+                Ok(JitValue::I32(ctx.ret))
             }
             IrType::Scalar(DType::I8 | DType::U8) => {
-                let function: extern "C" fn() -> i8 = unsafe { std::mem::transmute(address) };
-                Ok(JitValue::I8(function()))
+                #[repr(C)]
+                struct Ctx {
+                    addr: usize,
+                    ret: i8,
+                }
+                extern "C" fn trampoline(raw: *mut c_void) {
+                    unsafe {
+                        let ctx = &mut *raw.cast::<Ctx>();
+                        let function: extern "C" fn() -> i8 = std::mem::transmute(ctx.addr);
+                        ctx.ret = function();
+                    }
+                }
+                let mut ctx = Ctx {
+                    addr: address,
+                    ret: 0,
+                };
+                unsafe { invoke_jit_trapped(name, &mut ctx, trampoline)? };
+                Ok(JitValue::I8(ctx.ret))
             }
             IrType::Scalar(DType::F64) => {
-                let function: extern "C" fn() -> f64 = unsafe { std::mem::transmute(address) };
-                Ok(JitValue::F64(function()))
+                #[repr(C)]
+                struct Ctx {
+                    addr: usize,
+                    ret: f64,
+                }
+                extern "C" fn trampoline(raw: *mut c_void) {
+                    unsafe {
+                        let ctx = &mut *raw.cast::<Ctx>();
+                        let function: extern "C" fn() -> f64 = std::mem::transmute(ctx.addr);
+                        ctx.ret = function();
+                    }
+                }
+                let mut ctx = Ctx {
+                    addr: address,
+                    ret: 0.0,
+                };
+                unsafe { invoke_jit_trapped(name, &mut ctx, trampoline)? };
+                Ok(JitValue::F64(ctx.ret))
             }
             IrType::Scalar(DType::F32) => {
-                let function: extern "C" fn() -> f32 = unsafe { std::mem::transmute(address) };
-                Ok(JitValue::F32(function()))
+                #[repr(C)]
+                struct Ctx {
+                    addr: usize,
+                    ret: f32,
+                }
+                extern "C" fn trampoline(raw: *mut c_void) {
+                    unsafe {
+                        let ctx = &mut *raw.cast::<Ctx>();
+                        let function: extern "C" fn() -> f32 = std::mem::transmute(ctx.addr);
+                        ctx.ret = function();
+                    }
+                }
+                let mut ctx = Ctx {
+                    addr: address,
+                    ret: 0.0,
+                };
+                unsafe { invoke_jit_trapped(name, &mut ctx, trampoline)? };
+                Ok(JitValue::F32(ctx.ret))
             }
             IrType::Scalar(DType::Bool) => {
-                let function: extern "C" fn() -> bool = unsafe { std::mem::transmute(address) };
-                Ok(JitValue::Bool(function()))
+                #[repr(C)]
+                struct Ctx {
+                    addr: usize,
+                    ret: bool,
+                }
+                extern "C" fn trampoline(raw: *mut c_void) {
+                    unsafe {
+                        let ctx = &mut *raw.cast::<Ctx>();
+                        let function: extern "C" fn() -> bool = std::mem::transmute(ctx.addr);
+                        ctx.ret = function();
+                    }
+                }
+                let mut ctx = Ctx {
+                    addr: address,
+                    ret: false,
+                };
+                unsafe { invoke_jit_trapped(name, &mut ctx, trampoline)? };
+                Ok(JitValue::Bool(ctx.ret))
             }
             IrType::Str => {
-                let function: extern "C" fn() -> *const c_char =
-                    unsafe { std::mem::transmute(address) };
-                let value = function();
+                #[repr(C)]
+                struct Ctx {
+                    addr: usize,
+                    ret: *const c_char,
+                }
+                extern "C" fn trampoline(raw: *mut c_void) {
+                    unsafe {
+                        let ctx = &mut *raw.cast::<Ctx>();
+                        let function: extern "C" fn() -> *const c_char =
+                            std::mem::transmute(ctx.addr);
+                        ctx.ret = function();
+                    }
+                }
+                let mut ctx = Ctx {
+                    addr: address,
+                    ret: ptr::null(),
+                };
+                unsafe { invoke_jit_trapped(name, &mut ctx, trampoline)? };
+                let value = ctx.ret;
                 if value.is_null() {
                     Ok(JitValue::Str(String::new()))
                 } else {
@@ -1025,9 +1260,25 @@ impl OrcJitModule {
                 }
             }
             _ => {
-                let function: extern "C" fn() -> *mut c_void =
-                    unsafe { std::mem::transmute(address) };
-                Ok(JitValue::Ptr(function() as usize))
+                #[repr(C)]
+                struct Ctx {
+                    addr: usize,
+                    ret: *mut c_void,
+                }
+                extern "C" fn trampoline(raw: *mut c_void) {
+                    unsafe {
+                        let ctx = &mut *raw.cast::<Ctx>();
+                        let function: extern "C" fn() -> *mut c_void =
+                            std::mem::transmute(ctx.addr);
+                        ctx.ret = function();
+                    }
+                }
+                let mut ctx = Ctx {
+                    addr: address,
+                    ret: ptr::null_mut(),
+                };
+                unsafe { invoke_jit_trapped(name, &mut ctx, trampoline)? };
+                Ok(JitValue::Ptr(ctx.ret as usize))
             }
         }
     }
@@ -1066,8 +1317,24 @@ impl OrcJitModule {
     pub fn call_i64_0(&self, name: &str) -> Result<i64, CodegenError> {
         self.require_signature(name, &[], &IrType::Scalar(DType::I64))?;
         let address = unsafe { self.lookup_address(name)? };
-        let function: extern "C" fn() -> i64 = unsafe { std::mem::transmute(address) };
-        Ok(function())
+        #[repr(C)]
+        struct Ctx {
+            addr: usize,
+            ret: i64,
+        }
+        extern "C" fn trampoline(raw: *mut c_void) {
+            unsafe {
+                let ctx = &mut *raw.cast::<Ctx>();
+                let function: extern "C" fn() -> i64 = std::mem::transmute(ctx.addr);
+                ctx.ret = function();
+            }
+        }
+        let mut ctx = Ctx {
+            addr: address,
+            ret: 0,
+        };
+        unsafe { invoke_jit_trapped(name, &mut ctx, trampoline)? };
+        Ok(ctx.ret)
     }
 
     pub fn call_i64_1(&self, name: &str, arg: i64) -> Result<i64, CodegenError> {
@@ -1128,15 +1395,204 @@ impl OrcJitModule {
             detail: "string gateway input contains an interior NUL byte".into(),
         })?;
         let address = unsafe { self.lookup_address(name)? };
-        let function: unsafe extern "C" fn(*const c_char) -> *const c_char =
-            unsafe { std::mem::transmute(address) };
-        let result = unsafe { function(arg.as_ptr()) };
-        if result.is_null() {
+        #[repr(C)]
+        struct Ctx {
+            addr: usize,
+            arg: *const c_char,
+            ret: *const c_char,
+        }
+        extern "C" fn trampoline(raw: *mut c_void) {
+            unsafe {
+                let ctx = &mut *raw.cast::<Ctx>();
+                let function: unsafe extern "C" fn(*const c_char) -> *const c_char =
+                    std::mem::transmute(ctx.addr);
+                ctx.ret = function(ctx.arg);
+            }
+        }
+        let mut ctx = Ctx {
+            addr: address,
+            arg: arg.as_ptr(),
+            ret: ptr::null(),
+        };
+        unsafe { invoke_jit_trapped(name, &mut ctx, trampoline)? };
+        if ctx.ret.is_null() {
             return Ok(String::new());
         }
-        Ok(unsafe { CStr::from_ptr(result) }
+        Ok(unsafe { CStr::from_ptr(ctx.ret) }
             .to_string_lossy()
             .into_owned())
+    }
+
+    /// Call `(str, str, str) -> bool` (used by compiled IRIS constitutions).
+    pub fn call_str_3_bool(
+        &self,
+        name: &str,
+        a: &str,
+        b: &str,
+        c: &str,
+    ) -> Result<bool, CodegenError> {
+        self.require_signature(
+            name,
+            &[IrType::Str, IrType::Str, IrType::Str],
+            &IrType::Scalar(DType::Bool),
+        )?;
+        let mk = |s: &str| {
+            CString::new(s).map_err(|_| CodegenError::Unsupported {
+                backend: "jit".into(),
+                detail: "string argument contains an interior NUL byte".into(),
+            })
+        };
+        let ca = mk(a)?;
+        let cb = mk(b)?;
+        let cc = mk(c)?;
+        let address = unsafe { self.lookup_address(name)? };
+        #[repr(C)]
+        struct Ctx {
+            addr: usize,
+            a: *const c_char,
+            b: *const c_char,
+            c: *const c_char,
+            ret: bool,
+        }
+        extern "C" fn trampoline(raw: *mut c_void) {
+            unsafe {
+                let ctx = &mut *raw.cast::<Ctx>();
+                let function: unsafe extern "C" fn(
+                    *const c_char,
+                    *const c_char,
+                    *const c_char,
+                ) -> bool = std::mem::transmute(ctx.addr);
+                ctx.ret = function(ctx.a, ctx.b, ctx.c);
+            }
+        }
+        let mut ctx = Ctx {
+            addr: address,
+            a: ca.as_ptr(),
+            b: cb.as_ptr(),
+            c: cc.as_ptr(),
+            ret: false,
+        };
+        unsafe { invoke_jit_trapped(name, &mut ctx, trampoline)? };
+        Ok(ctx.ret)
+    }
+
+    /// Call the lossless byte-frame gateway ABI `(list<i64>) -> list<i64>`.
+    pub fn call_bytes_1(&self, name: &str, input: &[u8]) -> Result<Vec<u8>, CodegenError> {
+        use state_ffi::*;
+        let list_ty = IrType::List(Box::new(IrType::Scalar(DType::I64)));
+        self.require_signature(name, std::slice::from_ref(&list_ty), &list_ty)?;
+        let address = unsafe { self.lookup_address(name)? };
+        #[repr(C)]
+        struct Ctx {
+            addr: usize,
+            in_list: *mut c_void,
+            out_list: *mut c_void,
+        }
+        extern "C" fn trampoline(raw: *mut c_void) {
+            unsafe {
+                let ctx = &mut *raw.cast::<Ctx>();
+                let function: unsafe extern "C" fn(*mut c_void) -> *mut c_void =
+                    std::mem::transmute(ctx.addr);
+                ctx.out_list = function(ctx.in_list);
+            }
+        }
+        unsafe {
+            let in_list = iris_list_new().cast::<c_void>();
+            for &b in input {
+                iris_list_push_i64(in_list, i64::from(b));
+            }
+            iris_retain_kind(in_list, RC_LIST);
+            let mut ctx = Ctx {
+                addr: address,
+                in_list,
+                out_list: ptr::null_mut(),
+            };
+            if let Err(err) = invoke_jit_trapped(name, &mut ctx, trampoline) {
+                iris_release_kind(in_list, RC_LIST);
+                return Err(err);
+            }
+            let out_list = ctx.out_list;
+            let len = if out_list.is_null() {
+                0
+            } else {
+                iris_list_len(out_list).max(0)
+            };
+            let mut out = Vec::with_capacity(len as usize);
+            for i in 0..len {
+                let v = iris_list_get_i64(out_list, i);
+                if !(0..=255).contains(&v) {
+                    iris_release_kind(in_list, RC_LIST);
+                    if !out_list.is_null() {
+                        iris_release_kind(out_list, RC_LIST);
+                    }
+                    return Err(CodegenError::Unsupported {
+                        backend: "jit".into(),
+                        detail: format!(
+                            "bytes_v1 gateway '{name}' returned out-of-range byte value {v}"
+                        ),
+                    });
+                }
+                out.push(v as u8);
+            }
+            iris_release_kind(in_list, RC_LIST);
+            if !out_list.is_null() {
+                iris_release_kind(out_list, RC_LIST);
+            }
+            Ok(out)
+        }
+    }
+
+    /// Call the batched numeric gateway ABI `(list<f64>) -> list<f64>`.
+    pub fn call_f64_list_1(&self, name: &str, input: &[f64]) -> Result<Vec<f64>, CodegenError> {
+        use state_ffi::*;
+        let list_ty = IrType::List(Box::new(IrType::Scalar(DType::F64)));
+        self.require_signature(name, std::slice::from_ref(&list_ty), &list_ty)?;
+        let address = unsafe { self.lookup_address(name)? };
+        #[repr(C)]
+        struct Ctx {
+            addr: usize,
+            in_list: *mut c_void,
+            out_list: *mut c_void,
+        }
+        extern "C" fn trampoline(raw: *mut c_void) {
+            unsafe {
+                let ctx = &mut *raw.cast::<Ctx>();
+                let function: unsafe extern "C" fn(*mut c_void) -> *mut c_void =
+                    std::mem::transmute(ctx.addr);
+                ctx.out_list = function(ctx.in_list);
+            }
+        }
+        unsafe {
+            let in_list = iris_list_new().cast::<c_void>();
+            for &v in input {
+                iris_list_push_f64(in_list, v);
+            }
+            iris_retain_kind(in_list, RC_LIST);
+            let mut ctx = Ctx {
+                addr: address,
+                in_list,
+                out_list: ptr::null_mut(),
+            };
+            if let Err(err) = invoke_jit_trapped(name, &mut ctx, trampoline) {
+                iris_release_kind(in_list, RC_LIST);
+                return Err(err);
+            }
+            let out_list = ctx.out_list;
+            let len = if out_list.is_null() {
+                0
+            } else {
+                iris_list_len(out_list).max(0)
+            };
+            let mut out = Vec::with_capacity(len as usize);
+            for i in 0..len {
+                out.push(iris_list_get_f64(out_list, i));
+            }
+            iris_release_kind(in_list, RC_LIST);
+            if !out_list.is_null() {
+                iris_release_kind(out_list, RC_LIST);
+            }
+            Ok(out)
+        }
     }
 
     /// The program's state variables, in declaration order.
@@ -1281,9 +1737,27 @@ impl OrcJitModule {
             }
         }
         let address = unsafe { self.lookup_address(name)? };
-        let function: unsafe extern "C" fn(*mut u8) -> *mut u8 =
-            unsafe { std::mem::transmute(address) };
-        let result = unsafe { function(base) };
+        #[repr(C)]
+        struct Ctx {
+            addr: usize,
+            base: *mut u8,
+            ret: *mut u8,
+        }
+        extern "C" fn trampoline(raw: *mut c_void) {
+            unsafe {
+                let ctx = &mut *raw.cast::<Ctx>();
+                let function: unsafe extern "C" fn(*mut u8) -> *mut u8 =
+                    std::mem::transmute(ctx.addr);
+                ctx.ret = function(ctx.base);
+            }
+        }
+        let mut ctx = Ctx {
+            addr: address,
+            base,
+            ret: ptr::null_mut(),
+        };
+        unsafe { invoke_jit_trapped(name, &mut ctx, trampoline)? };
+        let result = ctx.ret;
         if result.is_null() {
             return Err(CodegenError::Unsupported {
                 backend: "jit".into(),
@@ -1304,9 +1778,9 @@ impl OrcJitModule {
             })
             .collect();
         if result != base {
-            // Records are allocated with `iris_alloc_bytes` and owned by
-            // whoever holds them; the caller of a policy is the only holder.
-            unsafe { iris_free_bytes(result.cast::<c_void>()) };
+            // SAFETY: the non-aliased return transfers one owned record to
+            // the caller. Release it while its JIT destructor is still loaded.
+            unsafe { state_ffi::iris_release_kind(result.cast(), RC_NATIVE_OBJECT) };
         }
         drop(buffer);
         Ok(fields)
@@ -1315,16 +1789,50 @@ impl OrcJitModule {
     pub fn call_f64_0(&self, name: &str) -> Result<f64, CodegenError> {
         self.require_signature(name, &[], &IrType::Scalar(DType::F64))?;
         let address = unsafe { self.lookup_address(name)? };
-        let function: extern "C" fn() -> f64 = unsafe { std::mem::transmute(address) };
-        Ok(function())
+        #[repr(C)]
+        struct Ctx {
+            addr: usize,
+            ret: f64,
+        }
+        extern "C" fn trampoline(raw: *mut c_void) {
+            unsafe {
+                let ctx = &mut *raw.cast::<Ctx>();
+                let function: extern "C" fn() -> f64 = std::mem::transmute(ctx.addr);
+                ctx.ret = function();
+            }
+        }
+        let mut ctx = Ctx {
+            addr: address,
+            ret: 0.0,
+        };
+        unsafe { invoke_jit_trapped(name, &mut ctx, trampoline)? };
+        Ok(ctx.ret)
     }
 
     pub fn call_f64_1(&self, name: &str, arg: f64) -> Result<f64, CodegenError> {
         let f64_ty = IrType::Scalar(DType::F64);
         self.require_signature(name, std::slice::from_ref(&f64_ty), &f64_ty)?;
         let address = unsafe { self.lookup_address(name)? };
-        let function: extern "C" fn(f64) -> f64 = unsafe { std::mem::transmute(address) };
-        Ok(function(arg))
+        #[repr(C)]
+        struct Ctx {
+            addr: usize,
+            arg: f64,
+            ret: f64,
+        }
+        extern "C" fn trampoline(raw: *mut c_void) {
+            unsafe {
+                let ctx = &mut *raw.cast::<Ctx>();
+                let function: extern "C" fn(f64) -> f64 = std::mem::transmute(ctx.addr);
+                ctx.ret = function(ctx.arg);
+            }
+        }
+        let mut ctx = Ctx {
+            addr: address,
+            arg,
+            ret: 0.0,
+        };
+        unsafe { invoke_jit_trapped(name, &mut ctx, trampoline)? };
+        Ok(ctx.ret)
     }
 
     fn require_signature(

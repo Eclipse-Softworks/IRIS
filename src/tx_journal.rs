@@ -128,14 +128,14 @@ fn encode_hex(bytes: &[u8]) -> String {
 
 fn decode_hex(hex: &str) -> std::io::Result<String> {
     let raw = hex.as_bytes();
-    if raw.len() % 2 != 0 {
+    if !raw.len().is_multiple_of(2) {
         return Err(std::io::Error::new(
             ErrorKind::InvalidData,
             "odd-length hex field in IRIS transaction WAL",
         ));
     }
     let mut out = Vec::with_capacity(raw.len() / 2);
-    for pair in raw.chunks_exact(2) {
+    for pair in raw.as_chunks::<2>().0 {
         let s = std::str::from_utf8(pair).map_err(|_| {
             std::io::Error::new(ErrorKind::InvalidData, "non-ASCII hex field in WAL")
         })?;

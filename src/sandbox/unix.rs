@@ -2,14 +2,15 @@
 //! private scratch directory, resource limits applied before `exec`, bounded
 //! output capture, and the wall/CPU/memory/output enforcement loop.
 
+use super::protocol::{read_json_frame, write_json_frame};
 use super::{LimitViolation, ResourceLimits, SandboxError, SandboxRunOutput};
 
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Child;
+use std::process::{Child, ChildStdin, ChildStdout};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -89,6 +90,108 @@ pub(super) fn set_limit(resource: Resource, soft: u64, hard: u64) -> std::io::Re
 /// The limits every Unix backend applies in the child before `exec`.
 /// `memory` is applied where the platform enforces `RLIMIT_AS` (Linux); the
 /// supervisor enforces it by sampling elsewhere.
+pub(super) fn apply_piped_limits(limits: &ResourceLimits) -> std::io::Result<()> {
+    set_limit(libc::RLIMIT_FSIZE, limits.output_bytes, limits.output_bytes)?;
+    set_limit(libc::RLIMIT_NOFILE, 64, 64)?;
+    set_limit(libc::RLIMIT_CORE, 0, 0)?;
+    #[cfg(target_os = "linux")]
+    set_limit(libc::RLIMIT_AS, limits.memory_bytes, limits.memory_bytes)?;
+    Ok(())
+}
+
+pub(super) struct PipedSession {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: Option<ChildStdout>,
+    stderr_buf: Arc<Mutex<Vec<u8>>>,
+    stderr_thread: Option<JoinHandle<()>>,
+    _work: WorkDir,
+}
+
+impl PipedSession {
+    pub(super) fn from_child(mut child: Child, work: WorkDir, limits: ResourceLimits) -> Self {
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+        let stderr_buf_clone = Arc::clone(&stderr_buf);
+        let stderr_cap = usize::try_from(limits.output_bytes.min(1 << 20)).unwrap_or(1 << 20);
+        let stderr_thread = stderr.map(|mut stream| {
+            thread::spawn(move || {
+                let mut chunk = [0_u8; 4096];
+                while let Ok(n) = stream.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut guard = stderr_buf_clone.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard.len() < stderr_cap {
+                        let keep = (stderr_cap - guard.len()).min(n);
+                        guard.extend_from_slice(&chunk[..keep]);
+                    }
+                }
+            })
+        });
+        Self {
+            child,
+            stdin,
+            stdout,
+            stderr_buf,
+            stderr_thread,
+            _work: work,
+        }
+    }
+
+    pub(super) fn write_frame<T: serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), SandboxError> {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(SandboxError::Platform(
+                "sandbox worker stdin is closed".into(),
+            ));
+        };
+        write_json_frame(stdin, value)
+            .map_err(|e| SandboxError::Platform(format!("write sandbox frame: {e}")))
+    }
+
+    pub(super) fn read_frame<T: serde::de::DeserializeOwned>(&mut self) -> Result<T, SandboxError> {
+        let Some(stdout) = self.stdout.as_mut() else {
+            return Err(SandboxError::Platform(
+                "sandbox worker stdout is closed".into(),
+            ));
+        };
+        read_json_frame(stdout)
+            .map_err(|e| SandboxError::Platform(format!("read sandbox frame: {e}")))
+    }
+
+    pub(super) fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub(super) fn stderr_snapshot(&self) -> Vec<u8> {
+        self.stderr_buf
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(super) fn terminate(&mut self) {
+        self.stdin.take();
+        self.stdout.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for PipedSession {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
 pub(super) fn apply_common_limits(limits: &ResourceLimits) -> std::io::Result<()> {
     let cpu_seconds = limits.cpu_time_ms.div_ceil(1000).max(1);
     set_limit(libc::RLIMIT_CPU, cpu_seconds, cpu_seconds + 1)?;

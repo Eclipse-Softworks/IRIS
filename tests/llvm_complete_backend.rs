@@ -77,21 +77,14 @@ def f() -> i64 {
 
 #[test]
 fn test_typed_function_call() {
-    // Use a function with >10 non-terminator instructions so InlinePass won't inline it,
-    // ensuring a real call site exists in the LLVM IR output.
+    // A loop keeps a real, multi-block callee regardless of the inline budget.
     let src = r#"
 def compute(a: i64, b: i64) -> i64 {
-    val t1 = a + b
-    val t2 = t1 * a
-    val t3 = t2 + b
-    val t4 = t3 * t1
-    val t5 = t4 + t2
-    val t6 = t5 * t3
-    val t7 = t6 + t4
-    val t8 = t7 * t5
-    val t9 = t8 + t6
-    val t10 = t9 * t7
-    t10 + t8
+    var sum = 0
+    for i in 0..b {
+        sum = sum + a
+    }
+    sum
 }
 def main() -> i64 { compute(3, 4) }
 "#;
@@ -126,11 +119,11 @@ fn test_nsw_integer_arithmetic() {
     //
     //   `nsw`                 signed overflow is undefined behaviour, so the
     //                         optimizer may assume it never happens
-    //   `iris_add_checked`    signed overflow is detected and aborts
+    //   `__iris_chk_add_i64`  signed overflow is detected and aborts
     //
-    // IRIS deliberately takes the second. Every i64 `+`, `-` and `*` lowers to
-    // a checked runtime call, so there is no raw `add`/`sub`/`mul` instruction
-    // to carry the flag. Asserting `nsw` asserted an abandoned design intent
+    // IRIS deliberately takes the second. Every integer `+`, `-` and `*` lowers
+    // to a checked helper, so there is no raw `add`/`sub`/`mul` instruction to
+    // carry the flag. Asserting `nsw` asserted an abandoned design intent
     // (it appears in the phase-49 description) against a compiler that had
     // since chosen the stronger guarantee.
     //
@@ -138,7 +131,7 @@ fn test_nsw_integer_arithmetic() {
     let src = r#"def f(x: i64) -> i64 { x + 1 }"#;
     let ir = compile(src, "test", EmitKind::LlvmComplete).unwrap();
     assert!(
-        ir.contains("iris_add_checked"),
+        ir.contains("call i64 @__iris_chk_add_i64(i64 %"),
         "expected checked integer arithmetic in LlvmComplete output:\n{}",
         ir
     );

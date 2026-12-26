@@ -1,0 +1,95 @@
+// std.telemetry: meters, rates and what the program uses, against known answers.
+
+bring std.telemetry
+
+def close(a: f64, b: f64) -> bool {
+    return abs(a - b) < 0.000001
+}
+
+def check_meter() -> unit effect alloc, throw {
+    var m = meter_new("work", "ms")
+    assert(meter_percentile(&m, 0.95) == 0.0 && meter_spread(&m) == 0.0);
+    // 1 to 100 in another order.
+    for k in 0..100 {
+        meter_add(&mut m, to_f64(k * 37 % 100 + 1));
+    }
+    val f = meter_figures(&m)
+    assert(f.count == 100 && close(f.mean, 50.5) && f.least == 1.0 && f.most == 100.0);
+    assert(f.half == 50.0 && f.p95 == 95.0 && f.p99 == 99.0);
+    // The spread of 1..100 is sqrt(100 * 101 / 12).
+    assert(close(f.spread, sqrt(841.6666666666666)), to_str(f.spread));
+    assert(meter_text(&m) == "work: 100 values, mean 50.5 ms, 95% below 95 ms, most 100 ms", meter_text(&m));
+    // What is no number is left out and counted.
+    meter_add(&mut m, 0.0 / 0.0);
+    meter_add(&mut m, 1.0 / 0.0);
+    assert(m.count == 100 && m.skipped == 2 && close(m.mean, 50.5));
+}
+
+def check_a_meter_does_not_grow() -> unit effect alloc, throw {
+    var m = Meter { name: "long", keep: 10 }
+    for k in 0..1000 {
+        meter_add(&mut m, to_f64(k));
+    }
+    // All values count for the mean, the last ten for the percentiles.
+    assert(m.count == 1000 && close(m.mean, 499.5) && len(m.recent) == 10);
+    assert(meter_percentile(&m, 0.0) == 990.0 && meter_percentile(&m, 1.0) == 999.0);
+    assert(m.least == 0.0 && m.most == 999.0 && m.last == 999.0);
+}
+
+def check_rate() -> unit effect alloc, throw {
+    var r = Rate {}
+    assert(rate_per_second(&r, 0.0) == 0.0);
+    for k in 0..500 {
+        rate_tick(&mut r, to_f64(k) * 20.0);
+    }
+    assert(close(rate_per_second(&r, 9980.0), 50.0), to_str(rate_per_second(&r, 9980.0)));
+    assert(len(r.times) < 200);
+    // Long after the last one there is no rate.
+    assert(rate_per_second(&r, 20000.0) == 0.0);
+}
+
+def check_clock() -> unit effect time, throw {
+    val a = clock_ms()
+    sleep_ms(30);
+    val b = clock_ms()
+    assert(b - a >= 25.0 && b - a < 5000.0, to_str(b - a));
+    var last = clock_us()
+    for _ in 0..1000 {
+        val now = clock_us()
+        assert(now >= last);
+        last = now
+    }
+}
+
+def check_usage() -> unit effect ffi, alloc, env, time, fs, throw {
+    val before = process_usage().unwrap()
+    // Work for at least a quarter of a second, on one core. Sorting is one step for
+    // the interpreter, which stops after a million of them.
+    val xs: list<f64> = list()
+    for k in 0..2000 {
+        list_push(xs, to_f64(k * 7919 % 2003));
+    }
+    val began = clock_ms()
+    while clock_ms() - began < 250.0 {
+        list_sort(xs);
+        list_set(xs, 0, 3000.0);
+    }
+    val after = process_usage().unwrap()
+    val spent = after.cpu_ms - before.cpu_ms
+    assert(spent > 60.0 && after.at_ms - before.at_ms >= 250.0, to_str(spent));
+    assert(after.cores >= 1 && after.peak_memory_bytes > 500000);
+    assert(after.memory_bytes >= 0 && after.memory_bytes <= after.peak_memory_bytes);
+    val part = cpu_percent(before, after)
+    assert(part > 0.0 && part <= 101.0, to_str(part));
+    assert(cpu_percent(after, after) == 0.0);
+}
+
+def main() -> i64 effect io, ffi, alloc, env, time, fs, throw {
+    check_meter();
+    check_a_meter_does_not_grow();
+    check_rate();
+    check_clock();
+    check_usage();
+    println("telemetry ok");
+    0
+}

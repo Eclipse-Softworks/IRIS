@@ -1,0 +1,1629 @@
+Branches with values of different types: trait objects, discarded values, branches that never run.
+
+=== array where a list is taken
+--- main.iris
+def tot(o: option<list<i64>>) -> i64 {
+    return when o {
+        some(xs) => list_len(xs),
+        none => 0
+    }
+}
+
+def main() -> i64 {
+    val a = [1, 2]
+    val o = some(a)
+    println(tot(o))
+    return 0
+}
+--- refused
+E0110 at 11:17: this argument is `option<[i64; 2]>`, but the parameter is `option<list<i64>>`
+
+=== `list_len(h(4))`
+--- main.iris
+def main() -> i64 {
+    val f = |k: i64| {
+        if k > 0 {
+            return 1.5
+        }
+        2.5
+    }
+    val g = |xs: list<i64>| {
+        if len(xs) > 2 {
+            return "many"
+        } else {
+            return "few"
+        }
+    }
+    println(f(0) + f(1));
+    println(g([1, 2, 3]) + g([1]))
+    val a = [1, 2]
+    val o: option<list<i64>> = some(a)
+    println(list_len(o ?? [9]))
+    val h: |i64| -> list<i64> = |k: i64| [k, k + 1, k + 2]
+    println(list_len(h(4)))
+    return 0
+}
+--- prints
+4
+manyfew
+2
+3
+
+=== closure returns
+--- main.iris
+def main() -> i64 {
+    val f = |k: i64| {
+        if k > 0 {
+            return "s"
+        }
+        k
+    }
+    println(f(0))
+    return 0
+}
+--- refused
+E0209 at 2:22: this closure returns `str`, but this value is `i64`
+
+=== function returns a trait object
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { w: str }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + self.w
+    }
+}
+
+def mk(k: i64) -> A {
+    return A { id: k }
+}
+
+def app(f: |i64| -> dyn N) -> str {
+    return f(1).n()
+}
+
+def main() -> i64 {
+    println(app(mk));
+    return 0
+}
+--- refused
+E0110 at 29:17: this argument is `(i64) -> A`, but the parameter is `(i64) -> dyn N`
+
+=== generic with a trait object
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { w: str }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + self.w
+    }
+}
+
+def first[T](xs: list<T>, d: T) -> T {
+    return if len(xs) > 0 { xs[0] } else { d }
+}
+
+def main() -> i64 {
+    val xs: list<dyn N> = list(A { id: 1 })
+    println(first(xs, Z { w: "d" }).n())
+    val e: list<dyn N> = list()
+    println(first(e, Z { w: "d" }).n())
+    return 0
+}
+--- prints
+A1
+Zd
+
+=== mixed generic arguments
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { w: str }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + self.w
+    }
+}
+
+def same[T](a: T, b: T) -> T {
+    return b
+}
+
+def main() -> i64 {
+    println(same(A { id: 1 }, Z { w: "d" }).n());
+    return 0
+}
+--- refused
+E0110 at 25:31: this argument is `Z`, but the parameter is `A`
+
+=== if as an argument
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { w: str }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + self.w
+    }
+}
+
+def show(a: A) -> i64 {
+    println(a.id);
+    return a.id
+}
+
+def f(c: bool) -> i64 {
+    return show(if c { A { id: 1 } } else { Z { w: "z" } })
+}
+
+def main() -> i64 {
+    return f(true) + f(false)
+}
+--- refused
+E0110 at 26:17: this argument is `dyn N`, but the parameter is `A`
+
+=== `return f(true) + f(false)`
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { w: str }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + self.w
+    }
+}
+
+def f(c: bool) -> i64 {
+    val xs = list(if c { A { id: 1 } } else { Z { w: "z" } })
+    println(xs[0].id);
+    return 0
+}
+
+def main() -> i64 {
+    return f(true) + f(false)
+}
+--- refused
+E0124 at 22:13: `dyn N` has no fields: only records do
+
+=== if without else
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { w: str }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + self.w
+    }
+}
+
+def f(c: bool) -> i64 {
+    val d = if c { A { id: 1 } } else { Z { w: "z" } }
+    println(d.n())
+    return 0
+}
+
+def main() -> i64 {
+    return f(true) + f(false)
+}
+--- prints
+A1
+Zz
+
+=== list of records as trait objects
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { w: str }
+record Q { q: f64 }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + self.w
+    }
+}
+
+def show(o: list<dyn N>) -> str {
+    return o[0].n()
+}
+
+def main() -> i64 {
+    val a: list<A> = [A { id: 1 }]
+    println(show(a))
+    return 0
+}
+--- refused
+E0110 at 27:18: this argument is `list<A>`, but the parameter is `list<dyn N>`
+
+=== mixed list
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { w: str }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + self.w
+    }
+}
+
+def f(c: bool, d: dyn N) -> str {
+    val x = if c { A { id: 1 } } else { d }
+    return x.n()
+}
+
+def g(c: bool, d: dyn N) -> str {
+    val x = if c { d } else { A { id: 2 } }
+    return x.n()
+}
+
+def main() -> i64 {
+    println(
+        f(true, Z { w: "z" })
+            + f(false, Z { w: "z" })
+            + g(true, Z { w: "y" })
+            + g(false, Z { w: "z" }),
+    );
+    return 0
+}
+--- prints
+A1ZzZyA2
+
+=== `return f(true) + f(false)` (2)
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { w: str }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + self.w
+    }
+}
+
+def f(c: bool) -> i64 {
+    val xs: list<dyn N> = if c {
+        list(A { id: 1 }, Z { w: "a" })
+    } else {
+        [Z { w: "b" }, A { id: 2 }]
+    }
+    for x in xs { println(x.n()) }
+    val o: option<dyn N> = if c { some(A { id: 3 }) } else { some(Z { w: "c" }) }
+    println((o ?? A { id: 9 }).n())
+    val r: result<dyn N, str> = when c {
+        true => ok(A { id: 4 }),
+        false => ok(Z { w: "d" })
+    }
+    when r {
+        ok(d) => println(d.n()),
+        err(e) => println(e)
+    }
+    return 0
+}
+
+def main() -> i64 {
+    return f(true) + f(false)
+}
+--- prints
+A1
+Za
+A3
+A4
+Zb
+A2
+Zc
+Zd
+
+=== no common trait
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { w: str }
+record Q { q: f64 }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + self.w
+    }
+}
+
+def main() -> i64 {
+    val d = if len(args()) > 90 { A { id: 1 } } else { Q { q: 1.0 } }
+    println(d.id)
+    return 0
+}
+--- refused
+E0208 at 22:56: this is `Q`, but the other branch is `A`
+
+=== option of a record as a trait object
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { w: str }
+record Q { q: f64 }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + self.w
+    }
+}
+
+def show(o: option<dyn N>) -> str {
+    return when o {
+        some(d) => d.n(),
+        none => "-"
+    }
+}
+
+def main() -> i64 {
+    val a: option<A> = some(A { id: 1 })
+    println(show(a))
+    return 0
+}
+--- refused
+E0110 at 30:18: this argument is `option<A>`, but the parameter is `option<dyn N>`
+
+=== tuple in a map
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { w: str }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + self.w
+    }
+}
+
+def main() -> i64 {
+    val t: (dyn N, i64) = (A { id: 1 }, 2)
+    println(t.0.n())
+    val m: map<str, dyn N> = { "a": A { id: 3 }, "z": Z { w: "q" } }
+    println((map_get(m, "a") ?? A { id: 0 }).n() + (map_get(m, "z") ?? A { id: 0 }).n())
+    var u: (dyn N, list<i64>) = (Z { w: "u" }, [1, 2, 3])
+    u = (A { id: 5 }, [4])
+    println(u.0.n() + to_str(list_len(u.1)))
+    val o: option<(dyn N, i64)> = some((Z { w: "k" }, 4))
+    if let some(p) = o { println(p.0.n()) }
+    return 0
+}
+--- prints
+A1
+A3Zq
+A51
+Zk
+
+=== `return f(1)`
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { w: str }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + self.w
+    }
+}
+
+def f(k: i64) -> i64 {
+    if k > 0 { A { id: 1 } } else { Z { w: "z" } }
+    var i = 0
+    while i < 2 {
+        i = i + 1
+        if i > 1 { mk(i) } else { mz(i) }
+    }
+    return 0
+}
+
+def mk(k: i64) -> A {
+    println("mk");
+    return A { id: k }
+}
+
+def mz(k: i64) -> Z {
+    println("mz");
+    return Z { w: "q" }
+}
+
+def main() -> i64 {
+    for i in 0..2 { if i > 0 { mk(i) } else { mz(i) } }
+    return f(1)
+}
+--- prints
+mz
+mk
+mz
+mk
+
+=== when in a field
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { w: str }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + self.w
+    }
+}
+
+def f(k: i64) -> i64 {
+    val d = when k {
+        0 => A { id: 1 },
+        _ => Z { w: "z" }
+    }
+    println(d.id)
+    return 0
+}
+
+def main() -> i64 {
+    return f(0) + f(1)
+}
+--- refused
+E0124 at 25:13: `dyn N` has no fields: only records do
+
+=== when without a value
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { w: str }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + self.w
+    }
+}
+
+def f(k: i64) -> i64 {
+    val d = when k {
+        0 => A { id: 1 },
+        _ => Z { w: "z" }
+    }
+    println(d.n())
+    return 0
+}
+
+def main() -> i64 {
+    return f(0) + f(1)
+}
+--- prints
+A1
+Zz
+
+=== nestdyn
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { id: i64 }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + to_str(self.id)
+    }
+}
+
+def f(k: i64, c: bool) -> str {
+    val d: dyn N = when k {
+        1 => A { id: 1 },
+        _ => if c { Z { id: 9 } } else { A { id: 2 } }
+    };
+    return d.n()
+}
+
+def g(k: i64, c: bool) -> str {
+    val d: dyn N = if k == 1 { A { id: 1 } } else { if c { Z { id: 9 } } else { A { id: 2 } } };
+    return d.n()
+}
+
+def h(k: i64, c: bool) -> dyn N {
+    return when k {
+        1 => A { id: 1 },
+        _ => {
+            val q = 5;
+            if c { Z { id: q } } else { A { id: 2 } }
+        }
+    }
+}
+
+def main() -> i64 {
+    println(f(1, true));
+    println(f(2, true));
+    println(f(2, false));
+    println(g(2, true));
+    println(g(2, false));
+    println(h(2, true).n());
+    println(h(2, false).n());
+    0
+}
+--- prints
+A1
+Z9
+A2
+Z9
+A2
+Z5
+A2
+
+=== `f(2)`
+--- main.iris
+record A { id: i64 }
+record Z { w: str, xs: list<i64> }
+
+impl Drop for A {
+    def drop(self: A) -> i64 {
+        println(f"drop A{self.id}");
+        return 0
+    }
+}
+
+def mk(k: i64) -> A {
+    return A { id: k }
+}
+
+def mz(k: i64) -> Z {
+    return Z { w: f"q{k}", xs: list(k) }
+}
+
+def f(k: i64) -> i64 {
+    if k > 0 { A { id: 1 } } else { Z { w: f"z{k}", xs: list(1) } }
+    when k {
+        0 => mk(7),
+        1 => mz(3),
+        _ => mk(8)
+    }
+    return 0
+}
+
+def main() -> i64 {
+    for i in 0..3 { if i > 0 { mk(i) } else { mz(i) } }
+    println(f(0));
+    println(f(1));
+    println(f(2));
+    return 0
+}
+--- prints
+drop A1
+drop A2
+drop A7
+0
+drop A1
+0
+drop A1
+drop A8
+0
+
+=== c1 x
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { id: i64 }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + to_str(self.id)
+    }
+}
+
+def main() -> i64 {
+    val d: dyn N = if true { Z { id: 9 } } else { A { id: 2 } };
+    println(d.n());
+    0
+}
+--- prints
+Z9
+
+=== c2 x
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { id: i64 }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + to_str(self.id)
+    }
+}
+
+def main() -> i64 {
+    val k = 3;
+    val d: dyn N = when k {
+        1 => A { id: 1 },
+        _ => if true { Z { id: 9 } } else { A { id: 2 } }
+    };
+    println(d.n());
+    0
+}
+--- prints
+Z9
+
+=== c3 x
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { id: i64 }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + to_str(self.id)
+    }
+}
+
+def main() -> i64 {
+    val c = true;
+    val d: dyn N = when 3 {
+        1 => A { id: 1 },
+        _ => if c { Z { id: 9 } } else { A { id: 2 } }
+    };
+    println(d.n());
+    0
+}
+--- prints
+Z9
+
+=== c4 x
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { id: i64 }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + to_str(self.id)
+    }
+}
+
+def main() -> i64 {
+    val c = false;
+    val d: dyn N = when 3 {
+        1 => A { id: 1 },
+        _ => if c { Z { id: 9 } } else { A { id: 2 } }
+    }
+    println(d.n());
+    0
+}
+--- prints
+A2
+
+=== c5 x
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { id: i64 }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + to_str(self.id)
+    }
+}
+
+def main() -> i64 {
+    val c = false;
+    val k = 3;
+    val d: dyn N = when k {
+        1 => A { id: 1 },
+        _ => if c { Z { id: 9 } } else { A { id: 2 } }
+    }
+    println(d.n());
+    return 0
+}
+--- prints
+A2
+
+=== d1 x
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { id: i64 }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + to_str(self.id)
+    }
+}
+
+def f(c: bool) -> i64 {
+    val d: dyn N = if c { Z { id: 9 } } else { A { id: 2 } };
+    println(d.n());
+    0
+}
+
+def main() -> i64 { f(true) }
+--- prints
+Z9
+
+=== d2 x
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { id: i64 }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + to_str(self.id)
+    }
+}
+
+def f(c: bool) -> i64 {
+    val d: dyn N = if c { Z { id: 9 } } else { A { id: 2 } };
+    println(d.n());
+    return 0
+}
+
+def main() -> i64 {
+    return f(true)
+}
+--- prints
+Z9
+
+=== d3 x
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { id: i64 }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + to_str(self.id)
+    }
+}
+
+def f(c: bool) -> str {
+    val d: dyn N = if c { Z { id: 9 } } else { A { id: 2 } };
+    return d.n()
+}
+
+def main() -> i64 {
+    println(f(true));
+    return 0
+}
+--- prints
+Z9
+
+=== d4 x
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { id: i64 }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + to_str(self.id)
+    }
+}
+
+def f(c: bool) -> str {
+    val d: dyn N = if c { Z { id: 9 } } else { A { id: 2 } };
+    println(d.n());
+    return d.n()
+}
+
+def main() -> i64 {
+    println(f(true));
+    return 0
+}
+--- prints
+Z9
+Z9
+
+=== e1 x
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { id: i64 }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + to_str(self.id)
+    }
+}
+
+def f(k: bool) -> i64 {
+    val d: dyn N = if true { Z { id: 9 } } else { A { id: 2 } };
+    println(d.n());
+    return 0
+}
+
+def main() -> i64 {
+    return f(true)
+}
+--- prints
+Z9
+
+=== e2 x
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { id: i64 }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + to_str(self.id)
+    }
+}
+
+def f(k: bool) -> i64 {
+    val c = k;
+    val d: dyn N = if c { Z { id: 9 } } else { A { id: 2 } };
+    println(d.n());
+    return 0
+}
+
+def main() -> i64 {
+    return f(true)
+}
+--- prints
+Z9
+
+=== e3 x
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { id: i64 }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + to_str(self.id)
+    }
+}
+
+def f(k: bool) -> i64 {
+    val c = false;
+    val d: dyn N = if c { Z { id: 9 } } else { A { id: 2 } };
+    println(d.n());
+    return 0
+}
+
+def main() -> i64 {
+    return f(true)
+}
+--- prints
+A2
+
+=== array in a field
+--- main.iris
+record H { xs: [i64; 2], k: i64 }
+
+def main() -> i64 {
+    var a = [1, 2]
+    val h = H { xs: a, k: 0 }
+    a[0] = 9
+    println(h.xs[0])
+    var g = H { xs: [5, 6], k: 1 }
+    g.xs = a
+    a[1] = 8
+    println(g.xs[0] * 10 + g.xs[1])
+    var t = ([1, 1], 2)
+    t.0 = a
+    a[0] = 3
+    println(t.0[0] * 10 + t.0[1])
+    return 0
+}
+--- prints
+1
+92
+98
+
+=== closure returns a trait object
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { id: i64 }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + to_str(self.id)
+    }
+}
+
+def app(f: |i64| -> dyn N, k: i64) -> str {
+    val d = f(k);
+    return d.n()
+}
+
+def mk() -> |i64| -> dyn N {
+    return |k: i64| Z { id: k }
+}
+
+def main() -> i64 {
+    val f: |i64| -> dyn N = |k: i64| A { id: k }
+    println(f(1).n())
+    println(app(|k: i64| Z { id: k }, 2))
+    val g = mk()
+    println(g(3).n())
+    println(app(
+        |k: i64| {
+            if k > 0 {
+                return A { id: k }
+            }
+            Z { id: 0 }
+        },
+        4,
+    ))
+    return 0
+}
+--- prints
+A1
+Z2
+Z3
+A4
+
+=== default value
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { id: i64 }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + to_str(self.id)
+    }
+}
+
+def pick(c: bool) -> option<A> {
+    return if c { some(A { id: 1 }) } else { none }
+}
+
+def od(c: bool) -> option<dyn N> {
+    return if c { some(Z { id: 7 }) } else { none }
+}
+
+def main() -> i64 {
+    val a: dyn N = pick(true) ?? Z { id: 2 }
+    val b: dyn N = pick(false) ?? Z { id: 2 }
+    println(a.n() + b.n())
+    val c = od(false) ?? A { id: 3 }
+    val d = od(true) ?? A { id: 3 }
+    println(c.n() + d.n())
+    val xs: option<list<i64>> = none
+    println(list_len(xs ?? [1, 2, 3]))
+    return 0
+}
+--- prints
+A1Z2
+A3Z7
+3
+
+=== constant in a mod
+--- main.iris
+record P { x: i64 }
+
+def double(x: i64) -> i64 {
+    return x * 2
+}
+
+def shout(s: str) -> str {
+    return s + "!"
+}
+
+impl P {
+    def dx(self) -> i64 {
+        return self.x * 2
+    }
+}
+
+const K: i64 = 21
+const W: str = "hey"
+var st: i64 = 4
+var pt: P = P { x: 5 }
+
+def main() -> i64 {
+    println(K.double())
+    println(W.shout())
+    println(st.double())
+    println(pt.dx())
+    return 0
+}
+--- prints
+42
+hey!
+8
+10
+
+=== panic for a trait object
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { id: i64 }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + to_str(self.id)
+    }
+}
+
+def f(c: bool) -> i64 {
+    val d: dyn N = if c { A { id: 1 } } else { panic("no") }
+    println(d.n())
+    return 0
+}
+
+def g(c: bool) -> i64 {
+    val d: dyn N = if c {
+        Z { id: 2 }
+    } else {
+        return 9
+    }
+    println(d.n())
+    return 0
+}
+
+def w(k: i64) -> dyn N {
+    when k {
+        0 => A { id: 5 },
+        1 => {
+            return Z { id: 6 }
+        },
+        _ => { panic("bad") }
+    }
+}
+
+def main() -> i64 {
+    println(f(true) + g(true) + g(false))
+    println(w(0).n() + w(1).n())
+    return 0
+}
+--- prints
+A1
+Z2
+9
+A5Z6
+
+=== panic as a value
+--- main.iris
+def f(c: bool) -> str {
+    val s: str = if c { "a" } else { panic("no") }
+    return s
+}
+
+def g(k: i64) -> str {
+    return when k {
+        0 => "z",
+        _ => panic("bad")
+    }
+}
+
+def h(k: i64) -> f64 { if k > 0 { 1.5 } else { panic("bad") } }
+
+def o(x: option<str>) -> str {
+    return x ?? panic("none")
+}
+
+def main() -> i64 {
+    println(f(true) + g(0) + to_str(h(1)) + o(some("q")));
+    return 0
+}
+--- prints
+az1.5q
+
+=== try gives a trait object
+--- main.iris
+trait N {
+    def n(self) -> str
+}
+
+record A { id: i64 }
+record Z { id: i64 }
+
+impl N for A {
+    def n(self) -> str {
+        return "A" + to_str(self.id)
+    }
+}
+
+impl N for Z {
+    def n(self) -> str {
+        return "Z" + to_str(self.id)
+    }
+}
+
+def r(c: bool) -> result<A, str> {
+    return if c { ok(A { id: 1 }) } else { err("e") }
+}
+
+def main() -> i64 {
+    val a: dyn N = try { r(true)? } catch e { Z { id: len(e) } }
+    val b: dyn N = try { r(false)? } catch e { Z { id: len(e) } }
+    println(a.n() + b.n())
+    val c: dyn N = {
+        val q = 4;
+        if q > 3 { A { id: q } } else { Z { id: q } }
+    }
+    println(c.n())
+    val d: dyn N = when 3 {
+        1 => A { id: 1 },
+        _ => if true { Z { id: 9 } } else { A { id: 2 } }
+    }
+    println(d.n())
+    return 0
+}
+--- prints
+A1Z1
+A4
+Z9
+
+=== `y`
+--- main.iris
+def main() -> i64 {
+    var x = 10;
+    val c = 1 + 1;
+    val y = if c == 2 { 5 } else { &mut x };
+    println(y);
+    0
+}
+--- prints
+5
+
+=== `y` (2)
+--- main.iris
+def main() -> i64 {
+    var x = 10;
+    val c = 1 + 1;
+    val y = if c == 2 { &mut x } else { 5 };
+    println(y);
+    0
+}
+--- prints
+10
+
+=== one branch lends to change, the other to read
+--- main.iris
+def main() -> i64 {
+    var x = 10;
+    var z = 20;
+    val c = 1 + 1;
+    val y = if c == 2 { &mut x } else { &z };
+    println(*y);
+    0
+}
+--- prints
+10
+
+=== `x + z`
+--- main.iris
+def main() -> i64 {
+    var x = 10;
+    var z = 20;
+    val c = 1 + 1;
+    val y = if c == 2 { &mut x } else { &mut z };
+    *y = 7;
+    println(x + z);
+    0
+}
+--- prints
+27
+
+=== `list_max(list(1, 5, 2))`
+--- main.iris
+def main() -> i64 {
+    val a = list_sum(list(1, 2, 3));
+    println(a);
+    val b = list_sum(list(1.5, 2.0));
+    println(b);
+    println(list_max(list(1, 5, 2)));
+    0
+}
+--- prints
+6
+3.5
+5
+
+=== `ys[0].n`
+--- main.iris
+record Sq[T] { v: T, n: i64 }
+record Ci { r: i64 }
+
+def main() -> i64 {
+    val ys = [Sq { v: 1, n: 2 }, Ci { r: 1 }];
+    println(ys[0].n);
+    0
+}
+--- refused
+E0113 at 6:19: `Ci` has no field `n`
+
+=== mixrec2
+--- main.iris
+trait Sh {
+    def area(self: &Self) -> i64
+}
+
+record Sq { n: i64 }
+record Ci { r: i64 }
+
+impl Sh for Sq {
+    def area(self: &Sq) -> i64 {
+        return self.n * self.n
+    }
+}
+
+impl Sh for Ci {
+    def area(self: &Ci) -> i64 {
+        return self.r * 3
+    }
+}
+
+def main() -> i64 {
+    val ys = [Sq { n: 2 }, Ci { r: 1 }];
+    println(ys[0].area());
+    println(ys[1].area());
+    val zs = list(Sq { n: 2 }, Ci { r: 1 });
+    println(zs[1].area());
+    0
+}
+--- prints
+4
+3
+3
+
+=== `w.area()`
+--- main.iris
+trait Sh {
+    def area(self: &Self) -> i64
+}
+
+record Sq[T] { v: T, n: i64 }
+record Ci { r: i64 }
+
+impl[T] Sh for Sq<T> {
+    def area(self: &Sq<T>) -> i64 {
+        return self.n * self.n
+    }
+}
+
+impl Sh for Ci {
+    def area(self: &Ci) -> i64 {
+        return self.r * 3
+    }
+}
+
+def main() -> i64 {
+    val ys = [Sq { v: 1, n: 2 }, Ci { r: 1 }];
+    println(ys[0].area());
+    println(ys[1].area());
+    val zs = list(Sq { v: "a", n: 3 }, Sq { v: 1.5, n: 5 });
+    println(zs[1].area());
+    val c = len(ys) > 1;
+    val w = if c { Sq { v: 1, n: 9 } } else { Ci { r: 2 } };
+    println(w.area());
+    0
+}
+--- refused
+E0202 at 21:15: this value is `Sq<i64>`, but a `Ci` is needed here
+
+=== a condition or a list before an empty body
+--- main.iris
+record P { x: i64 = 1, on: bool = true }
+
+def main() -> i64 {
+    val xs: list<(i64, i64)> = [(1, 2)]
+    val off = false
+    val p = P {}
+    if off {}
+    if p.on {} else { println("not on") }
+    if off {} else if p.on {} else {}
+    while off {}
+    for x in xs {}
+    for (a, b) in xs {}
+    for i in 0..p.x {}
+    val m: option<i64> = some(1)
+    if let some(x) = m {}
+    while let some(x) = none() {}
+    println("end")
+    0
+}
+--- prints
+end
+
+=== a record with its default values before a body
+--- main.iris
+record P { x: i64 = 1, on: bool = true }
+def same(p: P) -> P { p }
+
+def main() -> i64 {
+    val p = P {}
+    if p == P {} { println("equal") }
+    if P {} == p { println("equal too") }
+    if P {}.on { println("on") }
+    if same(P {}).on { println("on too") }
+    for q in [P {}, P { x: 2 }] { println(q.x) }
+    when P {} {
+        P { x, on } => println(f"{x} {on}")
+    }
+    val q = if p.on { P {} } else { P { x: 5 } }
+    println(q.x)
+    0
+}
+--- prints
+equal
+equal too
+on
+on too
+1
+2
+1 true
+1

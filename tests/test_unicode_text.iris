@@ -1,0 +1,37 @@
+// Letter case and white space follow Unicode, on both backends.
+bring std.string
+
+def main() -> i64 {
+    assert(to_upper("héllo ß") == "HÉLLO SS")
+    assert(to_lower("ÀÉÎ ΩЖ") == "àéî ωж")
+    assert(to_upper("straße, ŉ, ﬃ, ÿ") == "STRASSE, ʼN, FFI, Ÿ")
+    // The last letter of a Greek word has a form of its own.
+    assert(to_lower("ΟΔΥΣΣΕΥΣ, ΣΑΣ Σ") == "οδυσσευς, σας σ")
+    assert(to_upper("οδυσσευς") == "ΟΔΥΣΣΕΥΣ")
+    assert(to_upper("日本 🎈 123") == "日本 🎈 123")
+    assert("Ärger".to_lower() == "ärger")
+
+    assert(trim("\u{00a0} x \u{3000}\u{2028}") == "x")
+    assert(trim("\u{00a0}") == "")
+    assert(trim("é ") == "é")
+    assert(trim("\u{200b}x") == "\u{200b}x", "a zero-width space is not white space")
+    assert(unwrap(parse_i64("\u{00a0}42\u{2009}")) == 42)
+    assert(unwrap(parse_f64(" 2.5\u{00a0}")) == 2.5)
+
+    assert(trim_start("\u{00a0} x ") == "x ")
+    assert(trim_end(" x\u{2003} ") == " x")
+    assert(trim_start(" \n") == "" && trim_end("") == "")
+    assert(words("un\u{00a0}deux \u{3000}trois\n") == ["un", "deux", "trois"])
+    assert(is_blank("\u{2003} \t") && !is_blank("\u{2003}é"))
+    assert(normalize_whitespace(" a\u{00a0}\u{00a0}b ") == "a b")
+
+    assert(capitalize("élan") == "Élan")
+    assert(capitalize("ß") == "SS" && capitalize("") == "" && capitalize("x") == "X")
+    assert(levenshtein_distance("héllo", "hello") == 1)
+    assert(levenshtein_distance("日本", "日本語") == 1)
+    assert(levenshtein_distance("kitten", "sitting") == 3)
+    assert(hamming_distance("héllo", "hello") == 1)
+    assert(hamming_distance("héllo", "hell") == -1)
+    println("text follows Unicode")
+    return 0
+}

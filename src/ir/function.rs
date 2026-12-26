@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ir::block::{BlockId, IrBlock};
 use crate::ir::instr::IrInstr;
@@ -16,8 +16,7 @@ pub struct SpanTable {
     pub(crate) value_spans: HashMap<ValueId, u32>,
     /// Key: `(block_id.0, instr_index)`: the enclosing statement or tail
     /// expression for *every* instruction, not only a statement's first.
-    /// Used for native debug line tables; the interpreter's statement-level
-    /// stepping deliberately keeps using `entries`.
+    /// Shared by native debug line tables and interpreter trace stepping.
     pub(crate) line_spans: HashMap<(u32, usize), u32>,
 }
 
@@ -108,6 +107,27 @@ impl SpanTable {
         self.line_spans.get(&(block_id, instr_idx)).copied()
     }
 
+    /// Make room for an instruction put before the one at `at` in `block`:
+    /// it takes that one's position, and the later ones keep theirs.
+    pub(crate) fn insert_before(&mut self, block: u32, at: usize) {
+        for table in [&mut self.entries, &mut self.line_spans] {
+            let mut moved: Vec<(usize, u32)> = Vec::new();
+            table.retain(|&(b, i), byte| {
+                let later = b == block && i >= at;
+                if later {
+                    moved.push((i, *byte));
+                }
+                !later
+            });
+            for (i, byte) in moved {
+                table.insert((block, i + 1), byte);
+                if i == at {
+                    table.insert((block, i), byte);
+                }
+            }
+        }
+    }
+
     /// Returns `true` if any spans have been recorded.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.value_spans.is_empty()
@@ -146,10 +166,10 @@ pub enum PlaceEventKind {
         projections: Vec<usize>,
     },
     /// Reassigning or mutating a binding slot (`x = v`, `x.f = v`, `t.0 = v`).
-    /// When updating a single struct/tuple field, `field_index` identifies it.
+    /// The path is empty for the whole binding.
     Write {
         slot: PlaceSlot,
-        field_index: Option<usize>,
+        projections: Vec<usize>,
     },
     /// Attaches the explicit binding slot and optional field projection path
     /// to an `IrInstr::Borrow` at `(block_id, instr_idx)`.
@@ -179,14 +199,42 @@ pub struct PlaceEvent {
 pub struct PlaceMeta {
     /// Human-readable binding name for each `PlaceSlot`.
     pub slot_names: HashMap<PlaceSlot, String>,
+    /// Shared reference origins before lowering erases the distinction from owned values.
+    pub(crate) shared_refs: HashMap<ValueId, String>,
     /// Primary binding slot that produced/holds a `ValueId`.
     pub value_slots: HashMap<ValueId, PlaceSlot>,
+    /// The variable that a variable was taken out of, as `c` is out of `maybe`
+    /// by `if let some(c) = maybe`.
+    pub(crate) taken_from: HashMap<PlaceSlot, PlaceSlot>,
+    /// The elements that `for` loops go through: each is like a variable that
+    /// has a new value on every pass.
+    pub(crate) passes: HashMap<ValueId, PlaceSlot>,
     /// Place events keyed by `(block_id.0, instr_idx)`. `Borrow`/`Move` events
     /// apply to the instruction at `instr_idx`; `Read`/`Write` events occur
     /// just before `instr_idx` (or before the terminator at `instrs.len() - 1`).
     pub events: HashMap<(u32, usize), Vec<PlaceEvent>>,
     /// Full `(start, end)` span per `ValueId` when recorded during lowering.
     pub value_spans: HashMap<ValueId, PlaceSpan>,
+    /// Records and tuples that an assignment to a part built again: the value
+    /// it was built from, and the index of the part.
+    pub(crate) rebuilds: HashMap<ValueId, (ValueId, usize)>,
+    /// Cells made to lend a part of a value with `&mut`; the part is put back
+    /// after the call.
+    pub(crate) lent: HashSet<ValueId>,
+    /// Elements that leave their container: read just before they are
+    /// removed from their list, or moved with all the others out of an array.
+    pub(crate) taken: HashSet<ValueId>,
+    /// Lists made only to go through the elements of an array, which keeps
+    /// them, with that array.
+    pub(crate) looks: HashMap<ValueId, ValueId>,
+    /// Values bound to a name by value (`val g = xs[0]`), which is then
+    /// their owner; `&xs[0]` only looks.
+    pub(crate) owned_bindings: HashSet<ValueId>,
+    /// Parameters declared `&T`, in the standard library too.
+    pub(crate) borrowed_params: HashSet<ValueId>,
+    /// For a parameter of function type, which of that function's arguments
+    /// are taken by value.
+    pub(crate) closure_params: HashMap<ValueId, Vec<bool>>,
     /// Next slot ID to allocate.
     pub(crate) next_slot: u32,
 }
@@ -346,6 +394,13 @@ impl IrFunction {
     /// optimisation passes, unlike the index-keyed statement entries.
     pub fn error_span(&self, block_id: u32, instr_idx: usize) -> Option<u32> {
         let instr = self.block(BlockId(block_id))?.instrs.get(instr_idx)?;
+        if let IrInstr::Panic {
+            span_byte: Some(byte),
+            ..
+        } = instr
+        {
+            return Some(*byte);
+        }
         instr
             .result()
             .and_then(|result| self.span_table.get_for_val(result))
@@ -353,6 +408,33 @@ impl IrFunction {
     }
 
     /// Returns the type of a value, if known.
+    /// The fixed arrays that something may write to. An array that is not
+    /// among them never changes; one that is can differ from what it was read
+    /// from, or put in, a moment ago.
+    pub(crate) fn written_arrays(&self) -> HashSet<ValueId> {
+        let mut written = HashSet::new();
+        for instr in self.blocks.iter().flat_map(|b| &b.instrs) {
+            let reads = matches!(
+                instr,
+                IrInstr::ArrayLoad { .. }
+                    | IrInstr::ArrayCopy { .. }
+                    | IrInstr::MakeStruct { .. }
+                    | IrInstr::Retain { .. }
+                    | IrInstr::Release { .. }
+            );
+            if !reads {
+                let arrays = instr.operands().into_iter().filter(|v| {
+                    matches!(
+                        self.value_type(*v),
+                        Some(IrType::Array { .. } | IrType::Slice { .. })
+                    )
+                });
+                written.extend(arrays);
+            }
+        }
+        written
+    }
+
     pub fn value_type(&self, v: ValueId) -> Option<&IrType> {
         self.value_types.get(&v)
     }

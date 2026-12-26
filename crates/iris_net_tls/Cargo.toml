@@ -1,0 +1,15 @@
+[package]
+name = "iris_net_tls"
+version = "1.1.0-rc6"
+edition = "2021"
+description = "Native rustls TLS/mTLS transport library for IRIS std.net and std.http_server"
+license = "Apache-2.0"
+
+[lib]
+name = "iris_net_tls"
+crate-type = ["cdylib"]
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+sha2 = "0.10"

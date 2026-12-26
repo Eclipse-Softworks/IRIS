@@ -103,6 +103,7 @@ fn extract_span(err: &Error) -> Option<(u32, u32)> {
                 .and_then(|e| extract_span(&Error::Lower(e.clone_shallow()))),
         },
         Error::Pass(crate::error::PassError::Diag { diag, .. }) => diag.primary_span(),
+        Error::Pass(crate::error::PassError::Multiple(found)) => found[0].1.primary_span(),
         Error::Interp(InterpError::Located { byte, byte_end, .. }) => {
             Some((*byte, byte_end.unwrap_or(*byte + 1)))
         }
@@ -149,7 +150,7 @@ fn error_hint(err: &Error) -> Option<&'static str> {
                 Some("try adding an explicit type annotation to clarify the expected type")
             }
             LowerError::DuplicateFunction { .. } => {
-                Some("rename one of the functions, or move it to a separate module")
+                Some("rename one of them, or move it to a separate module")
             }
             _ => None,
         },
@@ -181,7 +182,7 @@ fn runtime_hint(code: &str, message: &str) -> Option<&'static str> {
             Some("index a tensor with one index per dimension, each from 0 to that dimension's length - 1, or with one flat row-major position")
         }
         "E0403" => Some("valid indices run from 0 to `len(xs) - 1`; check the index first, or loop with `for x in xs`"),
-        "E0404" => Some("check that operand types match — use `to_i64()`, `to_f64()`, or `to_str()` for conversions"),
+        "E0404" => Some("check that operand types match — convert with `x to i64`, `to_f64(x)` or `to_str(x)`"),
         "E0406" if message.contains("unwrap called on none") => {
             Some("check it with `is_some(x)` first, or give a default with `x.unwrap_or(default)`")
         }
@@ -189,6 +190,9 @@ fn runtime_hint(code: &str, message: &str) -> Option<&'static str> {
             Some("handle both cases with `when r { ok(v) => ..., err(e) => ... }`, or pass the error on with `?`")
         }
         "E0408" => Some("check that the recursion reaches its base case; iteration this deep is better written as a loop"),
+        "E0409" if message.contains("string repetition") => {
+            Some("reduce the repeat count or use a shorter string so the result fits in memory")
+        }
         "E0409" => Some("integer arithmetic is checked; `wrapping_add`, `wrapping_sub` and `wrapping_mul` wrap around instead, and `f64` holds larger magnitudes"),
         _ => None,
     }
@@ -949,6 +953,10 @@ pub fn error_to_diagnostics(err: &Error) -> Vec<Diagnostic> {
             .iter()
             .map(|e| error_to_diagnostic(&Error::Parse(e.clone())))
             .collect(),
+        Error::Pass(PassError::Multiple(found)) => found
+            .iter()
+            .map(|(code, diag)| (**diag).clone().with_code(*code))
+            .collect(),
         _ => vec![error_to_diagnostic(err)],
     }
 }
@@ -964,6 +972,7 @@ fn rich_diagnostic(err: &Error) -> Option<Diagnostic> {
                 .map(|e| error_to_diagnostic(&Error::Lower(e.clone_shallow())))
         }
         Error::Pass(PassError::Diag { code, diag }) => (*code, diag),
+        Error::Pass(PassError::Multiple(found)) => (found[0].0, &found[0].1),
         Error::Parse(ParseError::Diag { code, diag }) => (*code, diag),
         Error::Parse(ParseError::Multiple(errors)) => {
             return errors

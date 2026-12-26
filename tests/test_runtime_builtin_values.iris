@@ -1,0 +1,78 @@
+// Runtime builtins whose native results were wrong (known-issues #161).
+//
+// `type_of` crashed natively on a number and misnamed lists, strings, options
+// and maps; `datetime_timestamp` returned 0 natively (so `std.async`'s `now()`
+// did too); `datetime_format("%Y")` returned "" natively; `datetime_now` gave
+// local time natively and UTC interpreted; `bitset_set` and `bitset_clear`
+// leaked a box per call natively. Each value below is the same on both
+// backends, and the file runs clean under IRIS_LEAK_CHECK=1.
+
+bring std.async
+
+record Point { x: i64, y: i64 }
+
+def check_type_of() -> unit {
+    val xs: list<i64> = list(1, 2)
+    val m: map<str, i64> = map()
+    val small: u8 = 7
+    val p = Point { x: 1, y: 2 }
+    val maybe: option<str> = some("a")
+    assert(type_of(5) == "i64")
+    assert(type_of(1.5) == "f64")
+    assert(type_of(true) == "bool")
+    assert(type_of("s") == "str")
+    assert(type_of(small) == "u8")
+    assert(type_of(xs) == "list")
+    assert(type_of(m) == "map")
+    assert(type_of(maybe) == "option")
+    assert(type_of(p) == "struct")
+    // The values stay usable: `type_of` only reads the type.
+    assert(list_len(xs) == 2 && map_len(m) == 0 && p.x + p.y == 3)
+}
+
+def check_time() -> unit {
+    val stamp = datetime_timestamp()
+    assert(stamp > 1700000000.0, "datetime_timestamp() = " + to_str(stamp))
+    assert(now() > 1700000000, "std.async now() = " + to_str(now()))
+    val iso = datetime_now()
+    // `2026-12-22T07:10:22Z`: UTC, as the interpreter has always given it.
+    assert(len(iso) == 20 && ends_with(iso, "Z"), "datetime_now() = " + iso)
+    val year = datetime_format("%Y")
+    assert(len(year) == 4 && starts_with(iso, year), "datetime_format(\"%Y\") = " + year)
+    assert(len(datetime_format("%Y-%m-%dT%H:%M:%S")) == 19)
+    // `%%` is a percent sign; a code that does not exist is kept as written.
+    assert(datetime_format("%Q|%%|x") == "%Q|%|x")
+    assert(len(datetime_format("%j")) == 3, "the day of the year has three digits")
+}
+
+// `bitset_new` is called both ways in the tree; native `bitset_set` and
+// `bitset_clear` leaked a 16-byte box per call (IRIS_LEAK_CHECK).
+def check_bitset() -> unit {
+    val a = bitset_new()
+    val b = bitset_new(64)
+    val a2 = bitset_set(a, 70)
+    val b2 = bitset_set(b, 3)
+    assert(bitset_get(a2, 70) && !bitset_get(a2, 3))
+    assert(bitset_count(a2) == 1 && bitset_count(b2) == 1)
+    // The top bit of a word, then cleared again.
+    val b3 = bitset_set(b2, 63)
+    assert(bitset_get(b3, 63) && bitset_count(b3) == 2)
+    val b4 = bitset_clear(b3, 3)
+    assert(!bitset_get(b4, 3) && bitset_get(b4, 63) && bitset_count(b4) == 1)
+}
+
+// `env_set` is a `bool`, but its C function returned nothing, so native code
+// read a stale register (it gave `false` after setting the variable).
+def check_env() -> unit {
+    assert(env_set("IRIS_BUILTIN_VALUES_PROBE", "v1"), "env_set gave false")
+    assert(env_get("IRIS_BUILTIN_VALUES_PROBE") == "v1")
+}
+
+def main() -> i64 {
+    check_type_of()
+    check_env()
+    check_time()
+    check_bitset()
+    println("runtime builtin values ok")
+    return 0
+}

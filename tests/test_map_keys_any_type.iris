@@ -1,0 +1,91 @@
+// `map_keys`, `sorted_keys` and `map_entries` give keys of the map's key type
+// (known-issues #158). A map keeps each key as its text, and these gave that
+// text back as `list<str>` whatever the key type: the keys of a `map<i64, V>`
+// could not be added up, `sorted_keys` put "10" before "7" and did not build
+// natively, and `map_entries` was strings in the interpreter but records
+// natively.
+
+def check_integer_keys() -> unit {
+    val ids: map<i64, str> = map()
+    map_set(ids, 10, "ten")
+    map_set(ids, 7, "seven")
+    map_set(ids, 2, "two")
+    val ks = map_keys(ids)
+    assert(list_len(ks) == 3)
+    var total = 0
+    for k in ks {
+        total = total + k
+    }
+    assert(total == 19)
+    // `map_keys` lists number keys by size too, not as text ("10" < "2").
+    assert(list_get(ks, 0) == 2 && list_get(ks, 1) == 7 && list_get(ks, 2) == 10)
+    val sk = sorted_keys(ids)
+    assert(list_get(sk, 0) == 2 && list_get(sk, 1) == 7 && list_get(sk, 2) == 10)
+    var seven = 0
+    for e in map_entries(ids) {
+        if e.1 == "seven" {
+            seven = e.0
+        }
+    }
+    assert(seven == 7)
+    val signed: map<i64, str> = map()
+    map_set(signed, -5, "a")
+    map_set(signed, 3, "b")
+    map_set(signed, -40, "c")
+    val ss = sorted_keys(signed)
+    assert(list_get(ss, 0) == -40 && list_get(ss, 1) == -5 && list_get(ss, 2) == 3)
+    val tiny: map<i8, str> = map()
+    map_set(tiny, -3 to i8, "a")
+    assert(list_get(map_keys(tiny), 0) == -3 to i8)
+    val small: map<i32, str> = map()
+    map_set(small, 5 to i32, "five")
+    assert(list_get(map_keys(small), 0) == 5 to i32)
+    val bytes: map<u8, str> = map()
+    map_set(bytes, 9 to u8, "nine")
+    assert(list_get(map_keys(bytes), 0) == 9 to u8);
+}
+
+def check_other_keys() -> unit {
+    val prices: map<str, f64> = map()
+    map_set(prices, "b", 1.5)
+    map_set(prices, "a", 2.5)
+    val names = sorted_keys(prices)
+    assert(list_get(names, 0) + list_get(names, 1) == "ab")
+    var sum = 0.0
+    var labels = ""
+    for e in map_entries(prices) {
+        sum = sum + e.1
+        labels = labels + e.0
+    }
+    assert(sum == 4.0 && len(labels) == 2)
+    val weights: map<f64, str> = map()
+    map_set(weights, 2.5, "x")
+    map_set(weights, 0.25, "y")
+    val wk = sorted_keys(weights)
+    assert(list_get(wk, 0) == 0.25 && list_get(wk, 1) * 2.0 == 5.0)
+    // A key's text gives back the same `f64`.
+    val exact: map<f64, str> = map()
+    map_set(exact, 1.23456789012345, "a")
+    map_set(exact, 0.1 + 0.2, "b")
+    val ek = sorted_keys(exact)
+    assert(list_get(ek, 0) == 0.1 + 0.2 && list_get(ek, 1) == 1.23456789012345)
+    val flags: map<bool, i64> = map()
+    map_set(flags, true, 1)
+    map_set(flags, false, 0)
+    val fk = sorted_keys(flags)
+    assert(!list_get(fk, 0) && list_get(fk, 1));
+}
+
+def main() -> i64 {
+    check_integer_keys()
+    check_other_keys()
+    // The map is unchanged by reading its keys.
+    val m: map<i64, i64> = map()
+    map_set(m, 3, 30)
+    map_set(m, 1, 10)
+    val first = sorted_keys(m)
+    assert(list_get(first, 0) == 1 && map_len(m) == 2)
+    assert(map_get(m, 3).unwrap_or(0) == 30)
+    println("map keys of i64, i8, i32, u8, str, f64 and bool maps ok")
+    return 0
+}

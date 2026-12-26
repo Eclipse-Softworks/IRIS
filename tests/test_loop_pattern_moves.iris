@@ -1,0 +1,50 @@
+// A value bound by a pattern inside a loop is a new value on every pass,
+// so moving it (into a list) on one pass does not make the next pass's
+// binding "already moved" (known issue #186). Both a `when` over a call's
+// result and `if let` over a call are covered.
+
+record Item { name: str, n: i64 }
+
+def check(i: i64) -> result<i64, Item> {
+    if i % 2 == 0 {
+        return ok(i)
+    }
+    return err(Item { name: "odd " + to_str(i), n: i })
+}
+
+def find(i: i64) -> option<Item> {
+    if i > 2 {
+        return some(Item { name: "big", n: i })
+    }
+    return none()
+}
+
+def main() -> i64 {
+    var bad: list<Item> = list()
+    var good = 0
+    for i in 0..6 {
+        when check(i) {
+            ok(v) => {
+                good = good + v
+            },
+            err(c) => list_push(bad, c),
+        }
+    }
+    assert(good == 6, "good = " + to_str(good))
+    assert(list_len(bad) == 3)
+    val last = list_get(bad, 2)
+    assert(last.n == 5 && last.name == "odd 5")
+    var found: list<Item> = list()
+    var i = 0
+    while i < 5 {
+        if let some(it) = find(i) {
+            list_push(found, it)
+        }
+        i += 1
+    }
+    assert(list_len(found) == 2)
+    val first = list_get(found, 0)
+    assert(first.n == 3)
+    println("loop pattern moves ok")
+    return 0
+}

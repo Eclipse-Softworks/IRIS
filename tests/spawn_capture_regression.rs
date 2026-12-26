@@ -3,7 +3,7 @@ use std::process::Command;
 
 const UNUSED_RECORD: &str = r#"
 record Plan { order: list<i64>, score: f64 }
-def wave(plan: Plan) -> i64 {
+def wave(plan: &Plan) -> i64 {
     val results: chan<i64> = channel(2);
     val group = task_group();
     for index in 0 .. 2 {

@@ -1,0 +1,17 @@
+// expect: E0110 at 7:15
+// message: `list_sort` cannot order `Paint` values
+
+record Paint { hue: i64 }
+
+def sorted[T](xs: list<T>) -> list<T> {
+    list_sort(xs)
+    return xs
+}
+
+def main() -> i64 {
+    val colors: list<Paint> = list()
+    list_push(colors, Paint { hue: 3 })
+    list_push(colors, Paint { hue: 1 })
+    val s = sorted(colors)
+    return list_len(s)
+}

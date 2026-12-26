@@ -1,0 +1,26 @@
+// Shared release smoke test for the interpreter and native targets.
+def read_total(values: &list<i64>) -> i64 {
+    var total = 0
+    for i in 0..list_len(values) {
+        total = total + list_get(values, i)
+    }
+    return total
+}
+
+def main() -> i64 {
+    val values: list<i64> = list()
+    for i in 0..33 {
+        list_push(values, i)
+    }
+    assert(read_total(values) == 528)
+    assert(list_get(values, 32) == 32)
+    assert(repeat("ab", 5) == "ababababab")
+    assert(len(repeat("x", 257)) == 257)
+    val count = atomic(0)
+    par for i in 0..42 {
+        atomic_add(count, 1)
+    }
+    assert(atomic_load(count) == 42)
+    println("IRIS_PORTABLE_OK")
+    return 0
+}

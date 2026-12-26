@@ -6,11 +6,11 @@
 //! **A. Constant arithmetic** — when both operands of a `BinOp` are known
 //! compile-time constants the instruction is replaced with a single `Const`:
 //! - `ConstFloat op ConstFloat` → folded `ConstFloat`  (Add, Sub, Mul, Div)
-//! - `ConstInt   op ConstInt`   → folded `ConstInt`    (Add, Sub, Mul)
+//! - `ConstInt   op ConstInt`   → folded `ConstInt`    (`ir::ints`, at the type)
 //!
 //! **B. Identity simplification** — when one operand is a neutral element the
 //! result is replaced with the other operand and the instruction is dropped:
-//! - `x + 0 → x`  |  `0 + x → x`
+//! - `x + 0 → x`  |  `0 + x → x` (for a float, `-0.0`)
 //! - `x * 1 → x`  |  `1 * x → x`
 //!
 //! Passes `DCE` and `CSE` run afterward and remove any constants whose results
@@ -21,8 +21,9 @@ use std::collections::HashMap;
 use crate::error::PassError;
 use crate::ir::function::IrFunction;
 use crate::ir::instr::{BinOp, IrInstr, ScalarUnaryOp};
+use crate::ir::ints;
 use crate::ir::module::IrModule;
-use crate::ir::types::IrType;
+use crate::ir::types::{DType, IrType};
 use crate::ir::value::ValueId;
 use crate::pass::Pass;
 
@@ -70,9 +71,10 @@ fn const_fold_func(func: &mut IrFunction) {
                     known.insert(*result, KnownVal::Int(*value));
                     new_instrs.push(instr);
                 }
-                IrInstr::ConstFloat { result, value, .. } => {
-                    known.insert(*result, KnownVal::Float(*value));
-                    new_instrs.push(instr);
+                IrInstr::ConstFloat { result, value, ty } => {
+                    let (rounded, val) = folded_float(*result, *value, ty);
+                    known.insert(*result, val);
+                    new_instrs.push(rounded);
                 }
                 IrInstr::UnaryOp {
                     result,
@@ -81,203 +83,14 @@ fn const_fold_func(func: &mut IrFunction) {
                     ty,
                 } => {
                     if let Some(kv) = known.get(operand).cloned() {
-                        let folded: Option<(IrInstr, KnownVal)> = match (op, &kv) {
-                            (ScalarUnaryOp::Neg, KnownVal::Float(f)) => {
-                                let v = -f;
-                                Some((
-                                    IrInstr::ConstFloat {
-                                        result: *result,
-                                        value: v,
-                                        ty: ty.clone(),
-                                    },
-                                    KnownVal::Float(v),
-                                ))
+                        let folded = match kv {
+                            KnownVal::Int(i) => int_type(ty)
+                                .and_then(|d| ints::unary(*op, d, ints::wrap(d, i128::from(i))))
+                                .and_then(Result::ok)
+                                .map(|v| folded_int(*result, v, ty)),
+                            KnownVal::Float(f) => {
+                                float_unary(*op, f, ty).map(|v| folded_float(*result, v, ty))
                             }
-                            (ScalarUnaryOp::Neg, KnownVal::Int(i)) => {
-                                let v = i.wrapping_neg();
-                                Some((
-                                    IrInstr::ConstInt {
-                                        result: *result,
-                                        value: v,
-                                        ty: ty.clone(),
-                                    },
-                                    KnownVal::Int(v),
-                                ))
-                            }
-                            (ScalarUnaryOp::Sqrt, KnownVal::Float(f)) => {
-                                let v = f.sqrt();
-                                Some((
-                                    IrInstr::ConstFloat {
-                                        result: *result,
-                                        value: v,
-                                        ty: ty.clone(),
-                                    },
-                                    KnownVal::Float(v),
-                                ))
-                            }
-                            (ScalarUnaryOp::Abs, KnownVal::Float(f)) => {
-                                let v = f.abs();
-                                Some((
-                                    IrInstr::ConstFloat {
-                                        result: *result,
-                                        value: v,
-                                        ty: ty.clone(),
-                                    },
-                                    KnownVal::Float(v),
-                                ))
-                            }
-                            (ScalarUnaryOp::Abs, KnownVal::Int(i)) => {
-                                let v = i.wrapping_abs();
-                                Some((
-                                    IrInstr::ConstInt {
-                                        result: *result,
-                                        value: v,
-                                        ty: ty.clone(),
-                                    },
-                                    KnownVal::Int(v),
-                                ))
-                            }
-                            (ScalarUnaryOp::Floor, KnownVal::Float(f)) => {
-                                let v = f.floor();
-                                Some((
-                                    IrInstr::ConstFloat {
-                                        result: *result,
-                                        value: v,
-                                        ty: ty.clone(),
-                                    },
-                                    KnownVal::Float(v),
-                                ))
-                            }
-                            (ScalarUnaryOp::Ceil, KnownVal::Float(f)) => {
-                                let v = f.ceil();
-                                Some((
-                                    IrInstr::ConstFloat {
-                                        result: *result,
-                                        value: v,
-                                        ty: ty.clone(),
-                                    },
-                                    KnownVal::Float(v),
-                                ))
-                            }
-                            (ScalarUnaryOp::BitNot, KnownVal::Int(i)) => {
-                                let v = !i;
-                                Some((
-                                    IrInstr::ConstInt {
-                                        result: *result,
-                                        value: v,
-                                        ty: ty.clone(),
-                                    },
-                                    KnownVal::Int(v),
-                                ))
-                            }
-                            // Phase 36 trig/transcendental folding
-                            (ScalarUnaryOp::Sin, KnownVal::Float(f)) => {
-                                let v = f.sin();
-                                Some((
-                                    IrInstr::ConstFloat {
-                                        result: *result,
-                                        value: v,
-                                        ty: ty.clone(),
-                                    },
-                                    KnownVal::Float(v),
-                                ))
-                            }
-                            (ScalarUnaryOp::Cos, KnownVal::Float(f)) => {
-                                let v = f.cos();
-                                Some((
-                                    IrInstr::ConstFloat {
-                                        result: *result,
-                                        value: v,
-                                        ty: ty.clone(),
-                                    },
-                                    KnownVal::Float(v),
-                                ))
-                            }
-                            (ScalarUnaryOp::Tan, KnownVal::Float(f)) => {
-                                let v = f.tan();
-                                Some((
-                                    IrInstr::ConstFloat {
-                                        result: *result,
-                                        value: v,
-                                        ty: ty.clone(),
-                                    },
-                                    KnownVal::Float(v),
-                                ))
-                            }
-                            (ScalarUnaryOp::Exp, KnownVal::Float(f)) => {
-                                let v = f.exp();
-                                Some((
-                                    IrInstr::ConstFloat {
-                                        result: *result,
-                                        value: v,
-                                        ty: ty.clone(),
-                                    },
-                                    KnownVal::Float(v),
-                                ))
-                            }
-                            (ScalarUnaryOp::Log, KnownVal::Float(f)) => {
-                                let v = f.ln();
-                                Some((
-                                    IrInstr::ConstFloat {
-                                        result: *result,
-                                        value: v,
-                                        ty: ty.clone(),
-                                    },
-                                    KnownVal::Float(v),
-                                ))
-                            }
-                            (ScalarUnaryOp::Log2, KnownVal::Float(f)) => {
-                                let v = f.log2();
-                                Some((
-                                    IrInstr::ConstFloat {
-                                        result: *result,
-                                        value: v,
-                                        ty: ty.clone(),
-                                    },
-                                    KnownVal::Float(v),
-                                ))
-                            }
-                            (ScalarUnaryOp::Round, KnownVal::Float(f)) => {
-                                let v = f.round();
-                                Some((
-                                    IrInstr::ConstFloat {
-                                        result: *result,
-                                        value: v,
-                                        ty: ty.clone(),
-                                    },
-                                    KnownVal::Float(v),
-                                ))
-                            }
-                            (ScalarUnaryOp::Sign, KnownVal::Float(f)) => {
-                                // -1, 0 or 1, as at run time (`signum` gives 1 for 0.0).
-                                let v = if *f > 0.0 {
-                                    1.0
-                                } else if *f < 0.0 {
-                                    -1.0
-                                } else {
-                                    0.0
-                                };
-                                Some((
-                                    IrInstr::ConstFloat {
-                                        result: *result,
-                                        value: v,
-                                        ty: ty.clone(),
-                                    },
-                                    KnownVal::Float(v),
-                                ))
-                            }
-                            (ScalarUnaryOp::Sign, KnownVal::Int(i)) => {
-                                let v = i.signum();
-                                Some((
-                                    IrInstr::ConstInt {
-                                        result: *result,
-                                        value: v,
-                                        ty: ty.clone(),
-                                    },
-                                    KnownVal::Int(v),
-                                ))
-                            }
-                            _ => None,
                         };
                         if let Some((folded_instr, folded_val)) = folded {
                             known.insert(*result, folded_val);
@@ -326,6 +139,21 @@ fn const_fold_func(func: &mut IrFunction) {
         block.instrs = new_instrs;
     }
 
+    // Blocks are not in the order they run, so a value replaced in one block
+    // may be used in a block that came before it here.
+    if !reps.is_empty() {
+        let last = |mut v: ValueId| {
+            while let Some(&next) = reps.get(&v) {
+                v = next;
+            }
+            v
+        };
+        let reps: HashMap<ValueId, ValueId> = reps.iter().map(|(k, v)| (*k, last(*v))).collect();
+        for instr in func.blocks.iter_mut().flat_map(|b| &mut b.instrs) {
+            apply_reps(instr, &reps);
+        }
+    }
+
     // Remove stale type/def entries for values that were replaced (like CsePass).
     for old in reps.keys() {
         func.value_types.remove(old);
@@ -337,6 +165,26 @@ fn const_fold_func(func: &mut IrFunction) {
 // Constant arithmetic evaluation
 // ---------------------------------------------------------------------------
 
+fn int_type(ty: &IrType) -> Option<DType> {
+    match ty {
+        IrType::Scalar(d) if d.is_integer() => Some(*d),
+        _ => None,
+    }
+}
+
+/// The constant `value`, which fits `ty`; a large `u64` is held by its bits.
+fn folded_int(result: ValueId, value: i128, ty: &IrType) -> (IrInstr, KnownVal) {
+    let value = value as i64;
+    (
+        IrInstr::ConstInt {
+            result,
+            value,
+            ty: ty.clone(),
+        },
+        KnownVal::Int(value),
+    )
+}
+
 /// Tries to evaluate `lhs op rhs` when both operands are known constants.
 /// Returns the replacement instruction and the folded `KnownVal`, or `None`
 /// if the operation cannot be folded (e.g. division by zero).
@@ -347,254 +195,90 @@ fn eval_binop(
     rv: &KnownVal,
     ty: &IrType,
 ) -> Option<(IrInstr, KnownVal)> {
-    match (op, lv, rv) {
-        // Float arithmetic
-        (BinOp::Add, KnownVal::Float(a), KnownVal::Float(b)) => {
-            let v = a + b;
-            Some((
-                IrInstr::ConstFloat {
-                    result,
-                    value: v,
-                    ty: ty.clone(),
-                },
-                KnownVal::Float(v),
-            ))
-        }
-        (BinOp::Sub, KnownVal::Float(a), KnownVal::Float(b)) => {
-            let v = a - b;
-            Some((
-                IrInstr::ConstFloat {
-                    result,
-                    value: v,
-                    ty: ty.clone(),
-                },
-                KnownVal::Float(v),
-            ))
-        }
-        (BinOp::Mul, KnownVal::Float(a), KnownVal::Float(b)) => {
-            let v = a * b;
-            Some((
-                IrInstr::ConstFloat {
-                    result,
-                    value: v,
-                    ty: ty.clone(),
-                },
-                KnownVal::Float(v),
-            ))
-        }
-        (BinOp::Div, KnownVal::Float(a), KnownVal::Float(b)) if *b != 0.0 => {
-            let v = a / b;
-            Some((
-                IrInstr::ConstFloat {
-                    result,
-                    value: v,
-                    ty: ty.clone(),
-                },
-                KnownVal::Float(v),
-            ))
-        }
-
-        // Integer arithmetic
-        (BinOp::Add, KnownVal::Int(a), KnownVal::Int(b)) => {
-            let v = a.checked_add(*b)?;
-            Some((
-                IrInstr::ConstInt {
-                    result,
-                    value: v,
-                    ty: ty.clone(),
-                },
-                KnownVal::Int(v),
-            ))
-        }
-        (BinOp::Sub, KnownVal::Int(a), KnownVal::Int(b)) => {
-            let v = a.checked_sub(*b)?;
-            Some((
-                IrInstr::ConstInt {
-                    result,
-                    value: v,
-                    ty: ty.clone(),
-                },
-                KnownVal::Int(v),
-            ))
-        }
-        (BinOp::Mul, KnownVal::Int(a), KnownVal::Int(b)) => {
-            let v = a.checked_mul(*b)?;
-            Some((
-                IrInstr::ConstInt {
-                    result,
-                    value: v,
-                    ty: ty.clone(),
-                },
-                KnownVal::Int(v),
-            ))
-        }
-        (BinOp::Mod, KnownVal::Int(a), KnownVal::Int(b)) if *b != 0 => {
-            let v = a.wrapping_rem(*b);
-            Some((
-                IrInstr::ConstInt {
-                    result,
-                    value: v,
-                    ty: ty.clone(),
-                },
-                KnownVal::Int(v),
-            ))
-        }
-        (BinOp::Mod, KnownVal::Float(a), KnownVal::Float(b)) if *b != 0.0 => {
-            let v = a % b;
-            Some((
-                IrInstr::ConstFloat {
-                    result,
-                    value: v,
-                    ty: ty.clone(),
-                },
-                KnownVal::Float(v),
-            ))
-        }
-        // Math builtins: pow, min, max
-        (BinOp::Pow, KnownVal::Float(a), KnownVal::Float(b)) => {
-            let v = a.powf(*b);
-            Some((
-                IrInstr::ConstFloat {
-                    result,
-                    value: v,
-                    ty: ty.clone(),
-                },
-                KnownVal::Float(v),
-            ))
-        }
-        (BinOp::Min, KnownVal::Float(a), KnownVal::Float(b)) => {
-            let v = a.min(*b);
-            Some((
-                IrInstr::ConstFloat {
-                    result,
-                    value: v,
-                    ty: ty.clone(),
-                },
-                KnownVal::Float(v),
-            ))
-        }
-        (BinOp::Max, KnownVal::Float(a), KnownVal::Float(b)) => {
-            let v = a.max(*b);
-            Some((
-                IrInstr::ConstFloat {
-                    result,
-                    value: v,
-                    ty: ty.clone(),
-                },
-                KnownVal::Float(v),
-            ))
-        }
-        (BinOp::Pow, KnownVal::Int(a), KnownVal::Int(b)) => {
-            let v = (*a as f64).powf(*b as f64) as i64;
-            Some((
-                IrInstr::ConstInt {
-                    result,
-                    value: v,
-                    ty: ty.clone(),
-                },
-                KnownVal::Int(v),
-            ))
-        }
-        (BinOp::Min, KnownVal::Int(a), KnownVal::Int(b)) => {
-            let v = *a.min(b);
-            Some((
-                IrInstr::ConstInt {
-                    result,
-                    value: v,
-                    ty: ty.clone(),
-                },
-                KnownVal::Int(v),
-            ))
-        }
-        (BinOp::Max, KnownVal::Int(a), KnownVal::Int(b)) => {
-            let v = *a.max(b);
-            Some((
-                IrInstr::ConstInt {
-                    result,
-                    value: v,
-                    ty: ty.clone(),
-                },
-                KnownVal::Int(v),
-            ))
-        }
-        // Bitwise ops on integers
-        (BinOp::BitAnd, KnownVal::Int(a), KnownVal::Int(b)) => {
-            let v = a & b;
-            Some((
-                IrInstr::ConstInt {
-                    result,
-                    value: v,
-                    ty: ty.clone(),
-                },
-                KnownVal::Int(v),
-            ))
-        }
-        (BinOp::BitOr, KnownVal::Int(a), KnownVal::Int(b)) => {
-            let v = a | b;
-            Some((
-                IrInstr::ConstInt {
-                    result,
-                    value: v,
-                    ty: ty.clone(),
-                },
-                KnownVal::Int(v),
-            ))
-        }
-        // Wrap-around arithmetic folds only at i64, the width the
-        // constants are held at.
-        (BinOp::WrapAdd | BinOp::WrapSub | BinOp::WrapMul, KnownVal::Int(a), KnownVal::Int(b))
-            if matches!(ty, IrType::Scalar(crate::ir::types::DType::I64)) =>
-        {
-            let v = match op {
-                BinOp::WrapAdd => a.wrapping_add(*b),
-                BinOp::WrapSub => a.wrapping_sub(*b),
-                _ => a.wrapping_mul(*b),
-            };
-            Some((
-                IrInstr::ConstInt {
-                    result,
-                    value: v,
-                    ty: ty.clone(),
-                },
-                KnownVal::Int(v),
-            ))
-        }
-        (BinOp::BitXor, KnownVal::Int(a), KnownVal::Int(b)) => {
-            let v = a ^ b;
-            Some((
-                IrInstr::ConstInt {
-                    result,
-                    value: v,
-                    ty: ty.clone(),
-                },
-                KnownVal::Int(v),
-            ))
-        }
-        (BinOp::Shl, KnownVal::Int(a), KnownVal::Int(b)) => {
-            let v = a.wrapping_shl(*b as u32);
-            Some((
-                IrInstr::ConstInt {
-                    result,
-                    value: v,
-                    ty: ty.clone(),
-                },
-                KnownVal::Int(v),
-            ))
-        }
-        (BinOp::Shr, KnownVal::Int(a), KnownVal::Int(b)) => {
-            let v = a.wrapping_shr(*b as u32);
-            Some((
-                IrInstr::ConstInt {
-                    result,
-                    value: v,
-                    ty: ty.clone(),
-                },
-                KnownVal::Int(v),
-            ))
-        }
-
-        _ => None,
+    if let (KnownVal::Int(a), KnownVal::Int(b)) = (lv, rv) {
+        // One that stops the program is left for run time, which says where.
+        let at = int_type(ty)?;
+        let held = |v: &i64| ints::wrap(at, i128::from(*v));
+        let value = ints::binary(op, at, held(a), held(b))?.ok()?;
+        return Some(folded_int(result, value, ty));
     }
+    let (KnownVal::Float(a), KnownVal::Float(b)) = (lv, rv) else {
+        return None;
+    };
+    let (a, b) = (at_width(*a, ty), at_width(*b, ty));
+    let value = match op {
+        BinOp::Add => a + b,
+        BinOp::Sub => a - b,
+        BinOp::Mul => a * b,
+        BinOp::Div if b != 0.0 => a / b,
+        BinOp::Mod if b != 0.0 => a % b,
+        BinOp::Pow if is_f32(ty) => f64::from((a as f32).powf(b as f32)),
+        BinOp::Pow => a.powf(b),
+        BinOp::Min => a.min(b),
+        BinOp::Max => a.max(b),
+        _ => return None,
+    };
+    Some(folded_float(result, value, ty))
+}
+
+fn is_f32(ty: &IrType) -> bool {
+    matches!(ty, IrType::Scalar(DType::F32))
+}
+
+/// `v` as a value of `ty`: an `f32` holds the nearest number it can, so `0.1`
+/// is `0.10000000149011612`. Computing `+ - * / %` and `sqrt` in `f64` and
+/// then rounding gives what `f32` arithmetic gives.
+fn at_width(v: f64, ty: &IrType) -> f64 {
+    if is_f32(ty) {
+        f64::from(v as f32)
+    } else {
+        v
+    }
+}
+
+fn folded_float(result: ValueId, value: f64, ty: &IrType) -> (IrInstr, KnownVal) {
+    let value = at_width(value, ty);
+    (
+        IrInstr::ConstFloat {
+            result,
+            value,
+            ty: ty.clone(),
+        },
+        KnownVal::Float(value),
+    )
+}
+
+fn float_unary(op: ScalarUnaryOp, v: f64, ty: &IrType) -> Option<f64> {
+    let v = at_width(v, ty);
+    // The functions the program would call for the type.
+    macro_rules! at_type {
+        ($name:ident) => {
+            if is_f32(ty) {
+                f64::from((v as f32).$name())
+            } else {
+                v.$name()
+            }
+        };
+    }
+    Some(match op {
+        ScalarUnaryOp::Neg => -v,
+        ScalarUnaryOp::Sqrt => at_type!(sqrt),
+        ScalarUnaryOp::Abs => v.abs(),
+        ScalarUnaryOp::Floor => v.floor(),
+        ScalarUnaryOp::Ceil => v.ceil(),
+        ScalarUnaryOp::Round => v.round(),
+        ScalarUnaryOp::Sin => at_type!(sin),
+        ScalarUnaryOp::Cos => at_type!(cos),
+        ScalarUnaryOp::Tan => at_type!(tan),
+        ScalarUnaryOp::Exp => at_type!(exp),
+        ScalarUnaryOp::Log => at_type!(ln),
+        ScalarUnaryOp::Log2 => at_type!(log2),
+        // -1, 0 or 1, as at run time (`signum` gives 1 for 0.0).
+        ScalarUnaryOp::Sign if v > 0.0 => 1.0,
+        ScalarUnaryOp::Sign if v < 0.0 => -1.0,
+        ScalarUnaryOp::Sign => 0.0,
+        _ => return None,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -609,8 +293,9 @@ fn identity_rep(
     rhs: ValueId,
     known: &HashMap<ValueId, KnownVal>,
 ) -> Option<ValueId> {
+    // `-0.0 + 0.0` is `0.0`, so for a float only `-0.0` changes nothing.
     let is_zero = |v: ValueId| {
-        matches!(known.get(&v), Some(KnownVal::Float(f)) if *f == 0.0)
+        matches!(known.get(&v), Some(KnownVal::Float(f)) if *f == 0.0 && f.is_sign_negative())
             || matches!(known.get(&v), Some(KnownVal::Int(i)) if *i == 0)
     };
     let is_one = |v: ValueId| {
@@ -755,6 +440,9 @@ fn apply_reps(instr: &mut IrInstr, reps: &HashMap<ValueId, ValueId>) {
             for v in init {
                 replace(v);
             }
+        }
+        IrInstr::ArrayCopy { array, .. } => {
+            replace(array);
         }
         IrInstr::ArrayLoad { array, index, .. } => {
             replace(array);
@@ -1174,8 +862,16 @@ fn apply_reps(instr: &mut IrInstr, reps: &HashMap<ValueId, ValueId>) {
                 replace(a);
             }
         }
-        IrInstr::PushHandler { .. } => {}
-        IrInstr::PopHandler => {}
+        IrInstr::PushHandler { arms } => {
+            for closure in arms.iter_mut().filter_map(|arm| arm.closure.as_mut()) {
+                replace(closure);
+            }
+        }
+        IrInstr::PopHandler { closures } => {
+            for closure in closures {
+                replace(closure);
+            }
+        }
         IrInstr::ResumeCont { cont, value, .. } => {
             replace(cont);
             replace(value);

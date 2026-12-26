@@ -42,7 +42,7 @@ def main() -> i64 {
     val c = Cat { name: "Whiskers", color: "black" };
 
     // Test 1: Direct Show on Dog.
-    val s1 = d.show();
+    val s1 = d.clone().show();
     assert(s1 == "Dog:Rex");
 
     // Test 2: Blanket Printable on Dog.
@@ -50,7 +50,7 @@ def main() -> i64 {
     assert(s2 == "[Dog:Rex]");
 
     // Test 3: Direct Show on Cat.
-    val s3 = c.show();
+    val s3 = c.clone().show();
     assert(s3 == "Cat:Whiskers(black)");
 
     // Test 4: Blanket Printable on Cat.

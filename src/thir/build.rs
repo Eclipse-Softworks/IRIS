@@ -580,6 +580,7 @@ impl<'h, 'a, 'r> Builder<'h, 'a, 'r> {
                         kind: ThirExprKind::Destructure {
                             base: Box::new(temp_value.clone()),
                             index: i,
+                            count: names.len(),
                         },
                         ty: ThirType::Open,
                         span: name.span,
@@ -790,6 +791,7 @@ impl<'h, 'a, 'r> Builder<'h, 'a, 'r> {
                         guard,
                         body,
                         span: arm.span,
+                        pattern_span: arm.pattern_span,
                     });
                 }
                 ThirExprKind::When {
@@ -838,6 +840,7 @@ impl<'h, 'a, 'r> Builder<'h, 'a, 'r> {
                 base,
                 method,
                 args,
+                names,
                 span,
             } => {
                 let target = self
@@ -850,6 +853,7 @@ impl<'h, 'a, 'r> Builder<'h, 'a, 'r> {
                     method: method.clone(),
                     target,
                     args: args.iter().map(|a| self.expr(a)).collect(),
+                    names: names.clone(),
                 }
             }
             AstExpr::Mask { effects, body, .. } => ThirExprKind::Mask {
@@ -1078,7 +1082,8 @@ impl<'h, 'a, 'r> Builder<'h, 'a, 'r> {
             | AstWhenPattern::FloatLit(_)
             | AstWhenPattern::BoolLit(_)
             | AstWhenPattern::StringLit(_)
-            | AstWhenPattern::Range { .. } => {}
+            | AstWhenPattern::Range { .. }
+            | AstWhenPattern::FloatRange { .. } => {}
         }
     }
 }

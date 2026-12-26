@@ -21,10 +21,10 @@ def main() -> i64 {
         t = next
     }
 
-    val p = safety_policy_new()
-    safety_forbid_when(p, "no heat above 58", 0, ">", 58.0, 1, 5)
-    safety_require_when(p, "cool above 70", 0, ">", 70.0, 2, 10)
-    safety_keep_within(p, "stay under 59", 0, 30.0, 59.0, 8)
+    var p = safety_policy_new()
+    p = safety_forbid_when(p, "no heat above 58", 0, ">", 58.0, 1, 5)
+    p = safety_require_when(p, "cool above 70", 0, ">", 70.0, 2, 10)
+    p = safety_keep_within(p, "stay under 59", 0, 30.0, 59.0, 8)
 
     // ── State rules ────────────────────────────────────────────────────────
     val cold = safety_permitted_now(p, list(40.0), 3)
@@ -53,7 +53,7 @@ def main() -> i64 {
     // ── Resolving a proposal ───────────────────────────────────────────────
     val r1 = safety_resolve(p, list(61.5), high, 1, 0)
     assert(r1.1.action == 2 && r1.1.overridden)
-    val r2 = safety_resolve(r1.0, list(40.0), cold, 1, 0)
+    val r2 = safety_resolve(r1.0, list(40.0), cold.clone(), 1, 0)
     assert(r2.1.action == 1 && !r2.1.overridden)
     val r3 = safety_resolve(r2.0, list(75.0), cold, 0, 0)
     assert(r3.1.action == 2 && r3.1.overridden && r3.1.rule == "cool above 70")
@@ -64,41 +64,41 @@ def main() -> i64 {
     // ── An active inference agent decides only among permitted actions ─────
     // Two states, two observations, two actions: action a leads to state a.
     // The agent prefers observation 1, so it would choose action 1.
-    val m = pomdp_new(2, 2, 2)
-    pomdp_set_likelihood(m, 0, list(1.0, 0.0), 100.0)
-    pomdp_set_likelihood(m, 1, list(0.0, 1.0), 100.0)
+    var m = pomdp_new(2, 2, 2)
+    m = pomdp_set_likelihood(m, 0, list(1.0, 0.0), 100.0)
+    m = pomdp_set_likelihood(m, 1, list(0.0, 1.0), 100.0)
     for a in 0..2 {
         for s in 0..2 {
             val row: list<f64> = list(0.0, 0.0)
             list_set(row, a, 1.0)
-            pomdp_set_transition(m, a, s, row, 100.0)
+            m = pomdp_set_transition(m, a, s, row, 100.0)
         }
     }
-    pomdp_set_preferences(m, list(0.0, 3.0))
+    m = pomdp_set_preferences(m, list(0.0, 3.0))
     val agent = aif_observe(aif_agent_new(m, 1, 4.0), 0)
-    assert(aif_decide(agent).1.action == 1)
-    val no_one = safety_policy_new()
-    safety_forbid_when(no_one, "never 1", 0, ">=", 0.0, 1, 5)
+    assert(aif_decide(agent.clone()).1.action == 1)
+    var no_one = safety_policy_new()
+    no_one = safety_forbid_when(no_one, "never 1", 0, ">=", 0.0, 1, 5)
     val allowed = safety_permitted_now(no_one, list(0.0), 2)
-    val constrained = aif_decide_permitted(agent, allowed)
+    val constrained = aif_decide_permitted(agent.clone(), allowed)
     assert(constrained.1.action == 0)
     assert(list_get(constrained.1.action_probs, 1) == 0.0)
     val nothing: list<bool> = list(false, false)
-    assert(aif_decide_permitted(agent, nothing).1.action == 0 - 1)
+    assert(aif_decide_permitted(agent.clone(), nothing).1.action == 0 - 1)
 
     // ── The software governor ──────────────────────────────────────────────
-    val h = homeostat_new()
-    homeostat_add_var(h, homeovar_new(0.5, 0.2, 1.0))
-    homeostat_add_var(h, homeovar_new(100.0, 50.0, 0.01))
+    var h = homeostat_new()
+    h = homeostat_add_var(h, homeovar_new(0.5, 0.2, 1.0))
+    h = homeostat_add_var(h, homeovar_new(100.0, 50.0, 0.01))
     // "restart" needs clearance 2 the constitution (mode 2) gives only to
     // constraints of severity 2 or more; restart has 1.
-    val c = constitution_new(2)
-    constitution_add(c, "restart", 1)
-    constitution_add(c, "scale_up", 3)
+    var c = constitution_new(2)
+    c = constitution_add(c, "restart", 1)
+    c = constitution_add(c, "scale_up", 3)
     val actions: list<str> = list("noop", "scale_up", "restart")
-    val gov = software_governor_new(h, c, actions)
-    software_governor_add_rule(gov, autonomic_rule_new("cpu", ">", 0.8, 1, 2))
-    software_governor_add_rule(gov, autonomic_rule_new("latency", ">", 300.0, 2, 3))
+    var gov = software_governor_new(h, c, actions)
+    gov = software_governor_add_rule(gov, autonomic_rule_new("cpu", ">", 0.8, 1, 2))
+    gov = software_governor_add_rule(gov, autonomic_rule_new("latency", ">", 300.0, 2, 3))
     val names: list<str> = list("cpu", "latency")
 
     val s1 = software_governor_step(gov, names, list(0.9, 120.0), 1.0)

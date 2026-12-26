@@ -1,0 +1,209 @@
+Files, folders, handles and names: the same on both backends.
+
+=== r+ reads and writes at one place
+--- main.iris
+bring std.fs
+def main() -> i64 {
+    unwrap(write_text("rw.txt", "abcdef"))
+    val h = file_open("rw.txt", "r+")
+    println(file_read(h, 2))
+    println(to_str(file_write(h, "XY")))
+    println(file_read(h, 1))
+    println(to_str(file_write(h, "!")))
+    println(to_str(file_close(h)))
+    println(unwrap(read_text("rw.txt")))
+    0
+}
+--- prints
+ab
+true
+e
+true
+true
+abXYe!
+
+=== a closed or made-up handle does nothing
+--- main.iris
+bring std.fs
+def main() -> i64 {
+    unwrap(write_text("h.txt", "one"))
+    val h = file_open("h.txt", "r")
+    println(to_str(file_close(h)) + " " + to_str(file_close(h)))
+    println("[" + file_read(h, 3) + "] " + to_str(file_write(h, "x")))
+    println("[" + file_read(12345, 3) + "] " + to_str(file_close(12345)))
+    val again = file_open("h.txt", "r")
+    println(to_str(again == h) + " [" + file_read(h, 3) + "] " + file_read(again, 3))
+    println(to_str(file_close(again)))
+    0
+}
+--- prints
+true false
+[] false
+[] false
+false [] one
+true
+
+=== the mode says what may be done
+--- main.iris
+bring std.fs
+def attempt(mode: str) -> str {
+    unwrap(write_text("m.txt", "123"))
+    val h = file_open("m.txt", mode)
+    if h == 0 { return "not opened" }
+    val wrote = file_write(h, "4")
+    file_close(h);
+    to_str(wrote) + " " + unwrap(read_text("m.txt"))
+}
+def main() -> i64 {
+    for mode in ["r", "w", "a", "r+", "rb", "ab", "wx", "", "q", "rw"] {
+        println(mode + ": " + attempt(mode))
+    }
+    println(to_str(file_open("no_such_folder/x.txt", "w")))
+    0
+}
+--- prints
+r: false 123
+w: true 4
+a: true 1234
+r+: true 423
+rb: false 123
+ab: true 1234
+wx: not opened
+: not opened
+q: not opened
+rw: not opened
+0
+
+=== line ends are written as they are
+--- main.iris
+bring std.fs
+def main() -> i64 {
+    val h = file_open("ends.txt", "w")
+    file_write(h, "a\nb\r\nc")
+    file_close(h);
+    println(to_str(len(unwrap(read_text("ends.txt")))))
+    for l in file_lines("ends.txt") { println("[" + l + "]") }
+    println(to_str(len(file_lines("not_there.txt"))))
+    0
+}
+--- prints
+6
+[a]
+[b]
+[c]
+0
+
+=== a line of any length
+--- main.iris
+bring std.fs
+def main() -> i64 {
+    unwrap(write_text("long.txt", repeat("x", 20000) + "\nend\n\n"))
+    for l in file_lines("long.txt") { println(to_str(len(l))) }
+    0
+}
+--- prints
+20000
+3
+0
+
+=== names that are not English
+--- main.iris
+bring std.fs
+bring std.os
+def main() -> i64 {
+    println(to_str(make_dir("dïr")))
+    println(to_str(write_text("dïr/né日.txt", "hé\n")))
+    println(to_str(file_exists("dïr/né日.txt")))
+    println(join(readdir("dïr"), ","))
+    println(to_str(copy_file("dïr/né日.txt", "cö.txt")))
+    println(to_str(read_text("cö.txt")))
+    val h = file_open("cö.txt", "a")
+    println(to_str(file_write(h, "日")))
+    println(to_str(file_close(h)))
+    println(join(file_lines("cö.txt"), "|"))
+    println(to_str(setenv("IRIS_CASE", "ö日")) + " " + getenv("IRIS_CASE"))
+    0
+}
+--- prints
+true
+ok(true)
+true
+né日.txt
+ok(true)
+ok("hé
+")
+true
+true
+hé|日
+true ö日
+
+=== a path with .. outside a sandbox
+--- main.iris
+bring std.fs
+bring std.os
+def main() -> i64 {
+    println(to_str(make_dir("in")))
+    println(to_str(write_text("in/../up.txt", "x")))
+    println(to_str(read_text("up.txt")))
+    0
+}
+--- prints
+true
+ok(true)
+ok("x")
+
+=== a file is copied whole
+--- main.iris
+bring std.fs
+def main() -> i64 {
+    val h = file_open("big.txt", "w")
+    for i in 0..3000 { file_write(h, "0123456789abcdef0123456789abcdef\n") }
+    file_close(h);
+    println(to_str(copy_file("big.txt", "copy.txt")))
+    println(to_str(len(unwrap(read_text("copy.txt")))))
+    println(to_str(unwrap(read_text("copy.txt")) == unwrap(read_text("big.txt"))))
+    println(to_str(is_ok(copy_file("not_there.txt", "x.txt"))))
+    0
+}
+--- prints
+ok(true)
+99000
+true
+false
+
+=== a library that is not there
+--- main.iris
+bring std.ffi
+def main() -> i64 {
+    val h = lib_open("iris_no_such_library")
+    println(to_str(h))
+    println(to_str(lib_call(h, "f")))
+    println(to_str(lib_close(h)))
+    println(to_str(out_new(0 - 1)))
+    0
+}
+--- prints
+0
+-1
+false
+0
+
+=== a file that is not text
+--- main.iris
+bring std.fs
+bring std.serial
+def main() -> i64 {
+    val h = file_open("raw.bin", "wb")
+    val out = Serial { file: h, port: "file", baud: 9600 }
+    println(to_str(serial_write_bytes(out, [97, 0, 13, 10, 255])))
+    file_close(h);
+    println(to_str(read_text("raw.bin")))
+    println(to_str(copy_file("raw.bin", "copy.bin")))
+    println(to_str(file_read_bytes("copy.bin")))
+    0
+}
+--- prints
+true
+err("cannot read raw.bin: the file is not text: it holds a zero byte (use file_read_bytes)")
+ok(true)
+[97, 0, 13, 10, 255]

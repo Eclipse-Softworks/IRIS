@@ -1,0 +1,23 @@
+// expect: ok
+record C { n: i64, items: list<i64> }
+def measure(c: C) -> i64 { c.n = c.n + 1
+    c.n * 2 }
+def with_n(c: C, n: i64) -> C { c.n = n
+    c }
+def bump(c: &mut C) { c.n += 1 }
+def relay(c: &mut C) -> i64 { bump(c)
+    measure(c) }
+def push_and_measure(c: C) -> i64 { list_push(c.items, 9)
+    measure(c) }
+def digits(n: i64) -> i64 { var k = 0
+    while n > 0 { n = n / 10
+        k += 1 }
+    k }
+def count(n: &mut i64) -> i64 { digits(n) }
+
+def main() -> i64 {
+    var c = C { n: 1, items: list(1) }
+    var z = 123
+    val d = with_n(c.clone(), 3)
+    relay(&mut c) + push_and_measure(&mut c) + count(&mut z) + d.n
+}

@@ -1,0 +1,165 @@
+// A fixed array is a value (known-issues #212): binding, passing, storing and
+// returning one gives an array of its own, and only `&mut` shares it. Before,
+// the interpreter lost every element written through `&mut [T; N]`; natively
+// `var b = a` and records shared one array, and a function that was not
+// inlined returned the address of its dead frame.
+
+record Cell { n: i64, a: [i64; 3] }
+record Grid { g: [[i64; 2]; 2], t: (i64, [i64; 2]) }
+
+var STATE: [i64; 3] = [1, 2, 3]
+var KEPT: Cell = Cell { n: 1, a: [1, 2, 3] }
+
+impl Cell {
+    def set(self: &mut Cell, v: i64) { self.a[0] = v }
+}
+
+trait Vec2 { def pair(self) -> [i64; 2] }
+impl Vec2 for Cell { def pair(self) -> [i64; 2] { [self.n, self.a[0]] } }
+
+def change_copy(a: [i64; 3]) -> i64 {
+    a[0] = 7
+    a[0]
+}
+def change(a: &mut [i64; 3], v: i64) { a[0] = v }
+def change_through(a: &mut [i64; 3]) { change(a, 21) }
+def change_slice(a: &mut [i64], n: i64) {
+    if n > 5 { change_slice(a, n - 1) } else { for i in 0..2 { a[i] = a[i] * 2 } }
+}
+def change_text(a: &mut [str; 2]) { a[0] = "z" }
+def change_any[T](a: &mut [T; 3], v: T) { a[2] = v }
+def changed(a: [i64; 3]) -> [i64; 3] {
+    a[0] = 9
+    a
+}
+// Recursive, so it is a call natively as well.
+def total(a: [i64; 4], n: i64) -> [i64; 4] {
+    if n == 0 {
+        a
+    } else {
+        a[0] += n
+        total(a, n - 1)
+    }
+}
+def made(k: i64) -> [i64; 3] { if k > 100 { made(k - 1) } else { [k, 2, 3] } }
+def with_array(k: i64) -> Cell {
+    val a = [k, k, k]
+    if k > 100 { with_array(k - 1) } else { Cell { n: k, a: a } }
+}
+// Overwrites the stack an escaped array would have been in.
+def scribble(k: i64) -> i64 {
+    val z = [k, k + 1, k + 2, k + 3, k + 4, k + 5, k + 6, k + 7]
+    var s = 0
+    for i in 0..8 { s += z[i] }
+    if k > 0 { scribble(k - 1) + s } else { s }
+}
+def pick(k: i64) -> |i64| -> [i64; 2] { return |x: i64| [x, k] }
+def write_state() {
+    STATE[0] = 40
+    KEPT.a[1] = 30
+}
+async def three() -> [i64; 3] { [1, 2, 3] }
+async def sum_three() -> i64 {
+    val a = await three()
+    a[0] + a[1] + a[2]
+}
+
+def main() -> i64 {
+    var a = [1, 2, 3]
+    assert(change_copy(a) == 7)
+    assert(a[0] == 1, "a by-value parameter changed the caller's array")
+    val local = |x: [i64; 3]| {
+        x[0] = 7
+        x[0]
+    }
+    assert(local(a) == 7 && a[0] == 1)
+
+    // Through `&mut`.
+    change(&mut a, 9)
+    assert(a[0] == 9, "a write through &mut was lost")
+    change_through(&mut a)
+    assert(a[0] == 21)
+    change_any(&mut a, 5)
+    assert(a[2] == 5)
+    change_slice(&mut a, 8)
+    assert(a[0] == 42 && a[1] == 4)
+    val r = &mut a
+    r[1] = 6
+    assert(a[1] == 6)
+    var words = ["p", "q"]
+    change_text(&mut words)
+    assert(words[0] == "z")
+
+    // Copies.
+    var b = a
+    b[0] = 100
+    assert(a[0] == 42 && b[0] == 100, "two names shared one array")
+    val c = a.clone()
+    a[0] = 1
+    assert(c[0] == 42)
+    val d = changed(a)
+    assert(a[0] == 1 && d[0] == 9)
+
+    // In records: the fields hold the array itself.
+    var one = Cell { n: 1, a: a }
+    a[0] = 50
+    assert(one.a[0] == 1)
+    var two = one.clone()
+    two.a[1] = 70
+    assert(one.a[1] == 6 && two.a[1] == 70)
+    one.set(8)
+    change(&mut two.a, 11)
+    change_slice(&mut two.a, 0)
+    assert(one.a[0] == 8 && two.a[0] == 22 && two.a[1] == 140)
+    val cells: list<Cell> = list()
+    for i in 0..3 {
+        a[0] = i + 1
+        list_push(cells, Cell { n: i, a: a })
+    }
+    assert(cells[0].a[0] == 1 && cells[1].a[0] == 2 && cells[2].a[0] == 3)
+
+    // Arrays of arrays, at every depth.
+    var g = [[1, 2], [3, 4]]
+    var h = g
+    h[1][0] = 5
+    assert(g[1][0] == 3 && h[1][0] == 5)
+    change_slice(&mut g[1], 0)
+    assert(g[1][0] == 6 && g[1][1] == 8)
+    var deep = Grid { g: g, t: (1, [1, 2]) }
+    val before = deep.clone()
+    deep.g[1][0] = 77
+    deep.t.1[0] = 3
+    g[1][0] = 0
+    assert(deep.g[1][0] == 77 && before.g[1][0] == 6 && deep.t.1[0] == 3 && before.t.1[0] == 1)
+
+    // Out of the frame that made them.
+    val m = made(1)
+    val w = with_array(4)
+    val _s = scribble(40)
+    assert(m[0] + m[1] + m[2] == 6, "a returned array was read from a dead frame")
+    assert(w.a[0] + w.a[2] == 8)
+    assert(total([0, 0, 0, 0], 100)[0] == 5050)
+    val f = pick(50)
+    val (p, q) = (f(10), f(20))
+    assert(p[0] + p[1] == 60 && q[0] == 20)
+    val v: dyn Vec2 = Cell { n: 3, a: [4, 5, 6] }
+    val pair = v.pair()
+    assert(pair[0] + pair[1] == 7)
+    assert(await sum_three() == 6)
+
+    // Program state.
+    write_state()
+    assert(STATE[0] == 40 && STATE[1] == 2 && KEPT.a[1] == 30 && KEPT.a[0] == 1)
+
+    // Kept across passes of a loop.
+    var prev = [0, 0]
+    var seen = 0
+    for i in 0..4 {
+        val cur = [i, i * 2]
+        seen = seen * 10 + prev[0]
+        prev = cur
+    }
+    assert(seen == 12 && prev[1] == 6)
+    println(f"array values ok {a[0]} {seen}")
+    0
+}

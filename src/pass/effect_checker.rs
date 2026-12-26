@@ -9,14 +9,51 @@
 // (`--strict-effects`) requires explicit clauses on effectful functions.
 
 use super::effect_registry::{EffectRegistry, EffectRow};
+use crate::diagnostics::Diagnostic;
 use crate::parser::ast::*;
+use crate::parser::lexer::Span;
 use std::collections::{HashMap, HashSet};
 
 pub struct EffectChecker {
     pub registry: EffectRegistry,
     pub inferred: HashMap<String, EffectRow>,
     pub strict: bool,
-    pub errors: Vec<String>,
+    /// Violations with their codes. They fail a strict build and are printed
+    /// as warnings otherwise.
+    pub errors: Vec<(&'static str, Diagnostic)>,
+    /// Advice, which never fails a build.
+    pub warnings: Vec<Diagnostic>,
+    /// The call graph's names of the methods of the program.
+    methods: HashSet<String>,
+}
+
+/// `effect `io`` or `effects `alloc, io``, for a message.
+fn effects_text<'a>(effects: impl IntoIterator<Item = &'a String>) -> String {
+    let names: Vec<&str> = effects.into_iter().map(String::as_str).collect();
+    let noun = if names.len() == 1 {
+        "effect"
+    } else {
+        "effects"
+    };
+    format!("{noun} `{}`", names.join(", "))
+}
+
+/// The effects a declaration allows, for a message.
+fn allowed_text(row: &EffectRow) -> String {
+    if row.is_pure() {
+        "no effects".to_owned()
+    } else {
+        format!("only `{}`", row.display())
+    }
+}
+
+/// The name written in the source: a brought function carries its module's
+/// name, and a method its trait's and type's.
+fn shown(name: &str) -> &str {
+    match name.rsplit_once("__") {
+        Some((before, last)) if !before.is_empty() && !last.is_empty() => last,
+        _ => name,
+    }
 }
 
 impl EffectChecker {
@@ -26,12 +63,36 @@ impl EffectChecker {
             inferred: HashMap::new(),
             strict,
             errors: Vec::new(),
+            warnings: Vec::new(),
+            methods: HashSet::new(),
         }
+    }
+
+    fn report(
+        &mut self,
+        code: &'static str,
+        span: Span,
+        message: String,
+        label: &str,
+        help: Option<String>,
+    ) {
+        let mut diag = Diagnostic::error(message)
+            .with_code(code)
+            .with_primary_span(span.start.0, span.end.0, Some(label.to_owned()));
+        if let Some(help) = help {
+            diag = diag.with_help(help);
+        }
+        self.errors.push((code, diag));
     }
 
     /// Run the pass on an AST module. Collects errors instead of returning early.
     pub fn run(&mut self, ast: &AstModule) {
         self.register_extern_contracts(ast);
+        self.methods = ast
+            .impls
+            .iter()
+            .flat_map(|i| i.methods.iter().map(move |m| Self::mangle(i, m)))
+            .collect();
         let call_graph = self.build_call_graph(ast);
         let order = self.topological_sort(&call_graph);
 
@@ -74,8 +135,16 @@ impl EffectChecker {
                 }
             }
         }
-        self.errors.sort();
-        self.errors.dedup();
+        // In the order of the source, each once.
+        let key = |d: &Diagnostic| {
+            let start = d.primary_span().map_or(0, |s| s.0);
+            (start, d.message.clone())
+        };
+        self.errors.sort_by_cached_key(|(code, d)| (key(d), *code));
+        self.errors
+            .dedup_by(|a, b| a.0 == b.0 && key(&a.1) == key(&b.1));
+        self.warnings.sort_by_cached_key(key);
+        self.warnings.dedup_by(|a, b| key(a) == key(b));
     }
 
     fn register_extern_contracts(&mut self, ast: &AstModule) {
@@ -101,10 +170,20 @@ impl EffectChecker {
                     self.inferred.insert(external.name.name.clone(), row);
                 }
                 None if self.strict => {
-                    self.errors.push(format!(
-                        "error[E0306]: [effect check] extern function `{}` has no explicit effect contract (strict mode)",
-                        external.name.name
-                    ));
+                    self.report(
+                        "E0306",
+                        external.name.span,
+                        format!(
+                            "extern function `{}` does not say what effects it has",
+                            external.name.name
+                        ),
+                        "no `effect` clause",
+                        Some(
+                            "write `effect pure` if it has none, or list them, for example \
+                             `effect ffi, io`"
+                                .into(),
+                        ),
+                    );
                     // Continue checking callers conservatively after reporting
                     // the missing contract; an unknown host call is never pure.
                     let row = EffectRow::from_strs(&["ffi"]);
@@ -486,12 +565,14 @@ impl EffectChecker {
                     if let Some(row) = callback_params.get(callee) {
                         from_callees = from_callees.union(row);
                         inferred = inferred.union(row);
-                    } else if let Some(row) = self.registry.lookup(callee) {
-                        // Instantiate callee's effect vars with the current context.
-                        let row = row.instantiate(&declared);
-                        from_callees = from_callees.union(&row);
-                        inferred = inferred.union(&row);
-                    } else if let Some(row) = self.inferred.get(callee) {
+                    } else if let Some(row) = self
+                        .inferred
+                        .get(callee)
+                        .or_else(|| self.registry.lookup(callee))
+                    {
+                        // A function of the program goes before a builtin of
+                        // the same name, as at the call sites. Its effect
+                        // vars take their value from this context.
                         let row = row.instantiate(&declared);
                         from_callees = from_callees.union(&row);
                         inferred = inferred.union(&row);
@@ -504,7 +585,8 @@ impl EffectChecker {
             // Short-name aliases exist in the call graph only so callers
             // using unqualified names can look up `self.inferred`. Emit
             // per-function diagnostics once against the canonical node.
-            let is_canonical = func.name.name == name;
+            // A method's node carries its impl's name.
+            let is_canonical = func.name.name == name || self.methods.contains(name);
 
             // Warn on unused declared effects (concrete only). Compared against
             // `from_callees`, not `inferred` — the latter contains the declared
@@ -521,12 +603,18 @@ impl EffectChecker {
                     .cloned()
                     .collect();
                 if !unused.is_empty() {
-                    self.errors.push(format!(
-                        "warning: function `{}` declares effect{} `{}` that the body doesn't use",
-                        name,
-                        if unused.len() == 1 { "" } else { "s" },
-                        unused.join(", ")
-                    ));
+                    self.warnings.push(
+                        Diagnostic::warning(format!(
+                            "function `{}` declares the {}, which its body does not use",
+                            shown(name),
+                            effects_text(&unused)
+                        ))
+                        .with_primary_span(
+                            func.name.span.start.0,
+                            func.name.span.end.0,
+                            None,
+                        ),
+                    );
                 }
             }
 
@@ -537,12 +625,20 @@ impl EffectChecker {
                 && func.effects.is_empty()
                 && !inferred.is_pure()
             {
-                self.errors.push(format!(
-                    "error[E0301]: [effect check] function `{}` has effect{} `{}` from callees but no explicit `effect` clause (strict mode)",
-                    name,
-                    if inferred.effects.len() == 1 { "" } else { "s" },
-                    inferred.display()
-                ));
+                self.report(
+                    "E0307",
+                    func.name.span,
+                    format!(
+                        "function `{}` has the {} but no `effect` clause",
+                        shown(name),
+                        effects_text(&inferred.effects)
+                    ),
+                    "no `effect` clause",
+                    Some(format!(
+                        "add `effect {}` after the result type",
+                        inferred.display()
+                    )),
+                );
             }
 
             // Strict mode: the declared row must *cover* what the body does.
@@ -565,17 +661,23 @@ impl EffectChecker {
                     .cloned()
                     .collect();
                 if !missing.is_empty() {
-                    // E0303, not E0302 — E0302 is the call-site check below,
+                    // E0309, not E0308 — E0308 is the call-site check below,
                     // which asks a different question (does the *caller* cover
                     // the callee). This one asks whether a function's own
                     // clause covers its own body.
-                    self.errors.push(format!(
-                        "error[E0303]: [effect check] function `{}` performs effect{} `{}` not covered by its `effect` clause `{}` (strict mode)",
-                        name,
-                        if missing.len() == 1 { "" } else { "s" },
-                        missing.join(", "),
-                        declared.display()
-                    ));
+                    let full = declared.union(&EffectRow::new(missing.clone()));
+                    self.report(
+                        "E0309",
+                        func.name.span,
+                        format!(
+                            "function `{}` performs the {}, which its clause `effect {}` does not list",
+                            shown(name),
+                            effects_text(&missing),
+                            declared.display()
+                        ),
+                        "the clause does not cover the body",
+                        Some(format!("write `effect {}`", full.display())),
+                    );
                 }
             }
         } else {
@@ -591,9 +693,11 @@ impl EffectChecker {
                 let mut row = EffectRow::pure();
                 if let Some(callees) = call_graph.get(name) {
                     for callee in callees {
-                        if let Some(r) = self.registry.lookup(callee) {
-                            row = row.union(r);
-                        } else if let Some(r) = self.inferred.get(callee) {
+                        if let Some(r) = self
+                            .inferred
+                            .get(callee)
+                            .or_else(|| self.registry.lookup(callee))
+                        {
                             row = row.union(r);
                         }
                     }
@@ -678,10 +782,18 @@ impl EffectChecker {
         EffectRow::from_parts(effects, vars)
     }
 
+    // A borrow changes ownership, not the effects a callback can perform.
+    fn callback_type(mut ty: &AstType) -> &AstType {
+        while let AstType::Ref(inner, _) | AstType::RefMut(inner, _) = ty {
+            ty = inner;
+        }
+        ty
+    }
+
     fn function_param_rows(func: &AstFunction) -> HashMap<String, EffectRow> {
         func.params
             .iter()
-            .filter_map(|param| match &param.ty {
+            .filter_map(|param| match Self::callback_type(&param.ty) {
                 AstType::Fn { effects, .. } => {
                     Some((param.name.name.clone(), Self::effect_row(effects)))
                 }
@@ -734,7 +846,7 @@ impl EffectChecker {
                 self.verify_higher_order_expr(ast, caller, caller_row, init, callables);
                 let row = ty
                     .as_ref()
-                    .and_then(|ty| match ty {
+                    .and_then(|ty| match Self::callback_type(ty) {
                         AstType::Fn { effects, .. } => Some(Self::effect_row(effects)),
                         _ => None,
                     })
@@ -834,19 +946,30 @@ impl EffectChecker {
             AstExpr::Call { callee, args, .. } => {
                 if let Some(row) = callables.get(&callee.name) {
                     let required = row.instantiate(caller_row);
-                    self.require_effect_subset(&callee.name, caller, caller_row, &required);
+                    self.require_effect_subset(callee, caller, caller_row, &required);
                 } else if let Some(target) = self.find_function(ast, &callee.name) {
                     let mut substitutions: HashMap<String, EffectRow> = HashMap::new();
                     for (param, arg) in target.params.iter().zip(args.iter()) {
-                        let AstType::Fn { effects, .. } = &param.ty else {
+                        let AstType::Fn { effects, .. } = Self::callback_type(&param.ty) else {
                             continue;
                         };
                         let expected = Self::effect_row(effects);
                         let Some(actual) = self.callable_expr_row(ast, arg, callables) else {
-                            self.errors.push(format!(
-                                "error[E0305]: [effect check] cannot prove the effects of callback argument `{}` passed to `{}` in `{}` (strict mode)",
-                                param.name.name, callee.name, caller
-                            ));
+                            self.report(
+                                "E0305",
+                                arg.span(),
+                                format!(
+                                    "cannot tell which effects the callback `{}` of `{}` has",
+                                    param.name.name,
+                                    shown(&callee.name)
+                                ),
+                                "its effects are unknown here",
+                                Some(
+                                    "pass a function or a closure by name, or declare the effects \
+                                     in its type: `|i64| -> i64 effect io`"
+                                        .into(),
+                                ),
+                            );
                             continue;
                         };
                         if expected.vars.is_empty() && !actual.subset(&expected) {
@@ -856,14 +979,19 @@ impl EffectChecker {
                                 .filter(|effect| !expected.effects.contains(*effect))
                                 .cloned()
                                 .collect();
-                            self.errors.push(format!(
-                                "error[E0304]: [effect check] callback `{}` passed to `{}` performs effect{} `{}` outside the parameter contract `{}` (strict mode)",
-                                param.name.name,
-                                callee.name,
-                                if extra.len() == 1 { "" } else { "s" },
-                                extra.join(", "),
-                                expected.display()
-                            ));
+                            self.report(
+                                "E0304",
+                                arg.span(),
+                                format!(
+                                    "the callback `{}` of `{}` may have {}, but this one performs the {}",
+                                    param.name.name,
+                                    shown(&callee.name),
+                                    allowed_text(&expected),
+                                    effects_text(&extra)
+                                ),
+                                "does more than the parameter allows",
+                                None,
+                            );
                         }
                         for var in &expected.vars {
                             substitutions
@@ -888,7 +1016,7 @@ impl EffectChecker {
                             required = required.union(caller_row);
                         }
                     }
-                    self.require_effect_subset(&callee.name, caller, caller_row, &required);
+                    self.require_effect_subset(callee, caller, caller_row, &required);
                 }
                 for arg in args {
                     self.verify_higher_order_expr(ast, caller, caller_row, arg, callables);
@@ -1048,7 +1176,7 @@ impl EffectChecker {
             }
             AstExpr::Call { callee, .. } => {
                 self.find_function(ast, &callee.name).and_then(|func| {
-                    if let AstType::Fn { effects, .. } = &func.return_ty {
+                    if let AstType::Fn { effects, .. } = Self::callback_type(&func.return_ty) {
                         Some(Self::effect_row(effects))
                     } else {
                         None
@@ -1061,7 +1189,7 @@ impl EffectChecker {
 
     fn require_effect_subset(
         &mut self,
-        callee: &str,
+        callee: &Ident,
         caller: &str,
         caller_row: &EffectRow,
         required: &EffectRow,
@@ -1075,14 +1203,19 @@ impl EffectChecker {
             .filter(|effect| !caller_row.contains(effect))
             .cloned()
             .collect();
-        self.errors.push(format!(
-            "error[E0302]: [effect check] function `{}` requires effect{} `{}` through a callback but caller `{}` has effects `{}`",
-            callee,
-            if missing.len() == 1 { "" } else { "s" },
-            missing.join(", "),
-            caller,
-            caller_row.display()
-        ));
+        self.report(
+            "E0308",
+            callee.span,
+            format!(
+                "`{}` has the {} through its callback, but `{}` may have {}",
+                shown(&callee.name),
+                effects_text(&missing),
+                shown(caller),
+                allowed_text(caller_row)
+            ),
+            "not allowed here",
+            None,
+        );
     }
 
     fn verify_call_sites(&mut self, caller_name: &str, body: &AstBlock) {
@@ -1127,7 +1260,9 @@ impl EffectChecker {
                     self.verify_expr(caller, caller_row, v);
                 }
             }
-            AstStmt::Spawn { body, group, .. } => {
+            AstStmt::Spawn {
+                body, group, span, ..
+            } => {
                 if let Some(spawn_row) = self.registry.lookup("spawn") {
                     let missing: Vec<String> = spawn_row
                         .effects
@@ -1136,13 +1271,18 @@ impl EffectChecker {
                         .cloned()
                         .collect();
                     if !missing.is_empty() {
-                        self.errors.push(format!(
-                            "error[E0302]: [effect check] `spawn` requires effect{} `{}` but caller `{}` has effects `{}`",
-                            if missing.len() == 1 { "" } else { "s" },
-                            missing.join(", "),
-                            caller,
-                            caller_row.display()
-                        ));
+                        self.report(
+                            "E0308",
+                            *span,
+                            format!(
+                                "`spawn` has the {}, but `{}` may have {}",
+                                effects_text(&missing),
+                                shown(caller),
+                                allowed_text(caller_row)
+                            ),
+                            "not allowed here",
+                            None,
+                        );
                     }
                 }
                 if let Some(g) = group {
@@ -1220,14 +1360,19 @@ impl EffectChecker {
                         .filter(|e| !caller_row.contains(e))
                         .cloned()
                         .collect();
-                    self.errors.push(format!(
-                        "error[E0302]: [effect check] function `{}` requires effect{} `{}` but caller `{}` has effects `{}`",
-                        callee.name,
-                        if missing.len() == 1 { "" } else { "s" },
-                        missing.join(", "),
-                        caller,
-                        caller_row.display()
-                    ));
+                    self.report(
+                        "E0308",
+                        callee.span,
+                        format!(
+                            "`{}` has the {}, but `{}` may have {}",
+                            shown(&callee.name),
+                            effects_text(&missing),
+                            shown(caller),
+                            allowed_text(caller_row)
+                        ),
+                        "not allowed here",
+                        None,
+                    );
                 }
                 for a in args {
                     self.verify_expr(caller, caller_row, a);
@@ -1418,15 +1563,20 @@ impl EffectChecker {
                     .cloned()
                     .collect();
                 if !missing.is_empty() {
-                    self.errors.push(format!(
-                        "error[E0304]: [effect check] impl method `{}` performs effect{} `{}` exceeding trait `{}.{}` bound `{}`",
-                        mangled,
-                        if missing.len() == 1 { "" } else { "s" },
-                        missing.join(", "),
-                        trait_name,
-                        method.name.name,
-                        trait_row.display()
-                    ));
+                    self.report(
+                        "E0304",
+                        method.name.span,
+                        format!(
+                            "`{}` for `{}` performs the {}, but the trait `{}` allows it {}",
+                            method.name.name,
+                            shown(&impl_def.type_name),
+                            effects_text(&missing),
+                            shown(trait_name),
+                            allowed_text(&trait_row)
+                        ),
+                        "does more than the trait allows",
+                        None,
+                    );
                 }
             }
         }
@@ -1442,6 +1592,13 @@ fn is_inferred_stdlib_contract(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn has(checker: &EffectChecker, code: &str, words: &[&str]) -> bool {
+        checker
+            .errors
+            .iter()
+            .any(|(c, d)| *c == code && words.iter().all(|w| d.message.contains(w)))
+    }
 
     #[test]
     fn trait_impl_effect_bound_allows_subset_and_rejects_exceeding() {
@@ -1481,10 +1638,7 @@ impl PureEval for Printer {
         let mut checker2 = EffectChecker::new(false);
         checker2.run(&bad_ast);
         assert!(
-            checker2
-                .errors
-                .iter()
-                .any(|e| e.contains("E0304") && e.contains("io")),
+            has(&checker2, "E0304", &["io"]),
             "expected E0304 trait effect violation, got: {:?}",
             checker2.errors
         );
@@ -1497,11 +1651,8 @@ impl PureEval for Printer {
         let mut bad_checker = EffectChecker::new(true);
         bad_checker.run(&bad_ast);
         assert!(
-            bad_checker
-                .errors
-                .iter()
-                .any(|e| e.contains("E0301") && e.contains("thread") && e.contains("alloc")),
-            "expected E0301 for spawn in strict mode, got: {:?}",
+            has(&bad_checker, "E0307", &["thread", "alloc"]),
+            "expected E0307 for spawn in strict mode, got: {:?}",
             bad_checker.errors
         );
 
@@ -1527,7 +1678,7 @@ impl PureEval for Printer {
                 && checker
                     .inferred
                     .get("discard_ok")
-                    .map_or(true, |effs| effs.effects.is_empty() && effs.vars.is_empty()),
+                    .is_none_or(|effs| effs.effects.is_empty() && effs.vars.is_empty()),
             "wildcard val _ should remain pure, got diagnostics={:?} inferred={:?}",
             checker.errors,
             checker.inferred.get("discard_ok")

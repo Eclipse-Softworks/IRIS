@@ -1,0 +1,22 @@
+// A trait, two implementing records and helpers that use `dyn Shape`,
+// brought by test_dyn_trait_across_files.iris (#175).
+pub trait Shape {
+    def area(self) -> f64
+    def label(self) -> str
+}
+pub record Sq { s: f64 = 1.0 }
+pub record Rect { w: f64 = 1.0, h: f64 = 1.0 }
+impl Shape for Sq {
+    def area(self) -> f64 { self.s * self.s }
+    def label(self) -> str { "square" }
+}
+impl Shape for Rect {
+    def area(self) -> f64 { self.w * self.h }
+    def label(self) -> str { "rect" }
+}
+pub def make(k: f64) -> dyn Shape { if k > 2.0 { Sq { s: k } } else { Rect { w: k, h: 2.0 } } }
+pub def total(xs: &list<dyn Shape>) -> f64 {
+    var t = 0.0
+    for x in xs { t = t + x.area() }
+    t
+}

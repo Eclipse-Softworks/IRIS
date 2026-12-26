@@ -1,0 +1,8 @@
+// expect: E0406 at 6:12
+// message: test failed: deliberate
+bring std.testing
+
+def main() -> i64 {
+    assert(fail("deliberate"))
+    return 0
+}

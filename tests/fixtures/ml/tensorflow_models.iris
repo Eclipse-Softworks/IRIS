@@ -1,0 +1,49 @@
+// TensorFlow's own sample models: they keep weights in variable files, name
+// several signatures, and list the inputs of a signature in any order. The test
+// program puts the models next to this one.
+bring std.ml
+
+def near(got: &MLTensor, want: list<f64>) -> bool {
+    if len(got.0) != len(want) { return false }
+    for i in 0..len(want) {
+        if abs(got.0[i] - want[i]) > 0.00001 { return false }
+    }
+    true
+}
+
+def main() -> i64 {
+    // y = x / 2 + 2, from the signature a serving system uses.
+    val column = tensor_pair([0.0, 1.0, 2.5], [3, 1])
+    for path in ["half_plus_two", "half_plus_two_v2"] {
+        val model = tf_load(path)
+        assert(ml_backend_ready(model), path + " did not load")
+        val y = tf_run(model, &column)
+        assert(near(&y, [2.0, 2.5, 3.25]), f"{path} gave {y.0}")
+        assert(len(y.1) == 2 && y.1[0] == 3 && y.1[1] == 1, "the shape is kept")
+        assert(tf_free(model) == 0)
+    }
+
+    // (a + b) * (1 + 2) / 3 + 5 with three variables; a and b are single numbers.
+    val vars = tf_load("vars")
+    val no_shape: list<i64> = list()
+    val a = tensor_pair([2.0], no_shape.clone())
+    val b = tensor_pair([4.0], no_shape)
+    val both = tf_run_multi(vars, [a.clone(), b.clone()])
+    assert(len(both) == 1 && near(&both[0], [11.0]), "the variables were not used")
+
+    // A wrong number of inputs is refused, and the model still works.
+    assert(len(tf_run_multi(vars, [a.clone()])) == 0, "one input for two")
+    assert(len(tf_run_multi(vars, [a.clone(), b.clone(), a.clone()])) == 0, "three inputs for two")
+    val again = tf_run_multi(vars, [a, b])
+    assert(len(again) == 1 && near(&again[0], [11.0]))
+    assert(tf_free(vars) == 0)
+
+    val sum = tf_load("x_plus_y")
+    val total = tf_run_multi(sum, [tensor_pair([1.5], [1]), tensor_pair([2.0], [1])])
+    assert(len(total) == 1 && near(&total[0], [3.5]), "x + y")
+    assert(tf_free(sum) == 0)
+
+    assert(!ml_backend_ready(tf_load("no_such_model")))
+    println("TensorFlow models passed")
+    0
+}

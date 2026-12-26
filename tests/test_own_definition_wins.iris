@@ -1,0 +1,46 @@
+// A bare name means the program's own definition when it has one, even when a
+// brought module defines the same name (known-issues #214). The module's is
+// still reached through its qualifier, and the module's own code still uses
+// its own definitions.
+
+bring "own_definition_module.iris"
+bring std.math
+
+const LIMIT: i64 = 3
+
+record Shape {
+    side: i64,
+}
+
+choice Mode { Slow, Fast }
+
+def area(side: i64) -> i64 {
+    return 0 - side
+}
+
+// std.math defines `lerp` too.
+def lerp(a: f64, b: f64, t: f64) -> f64 {
+    return -1.0
+}
+
+def mode_name(m: Mode) -> str {
+    return when m {
+        Mode.Slow => "slow",
+        Mode.Fast => "fast",
+    }
+}
+
+def main() -> i64 {
+    assert(area(4) == -4, "area = " + to_str(area(4)))
+    assert(own_definition_module.area(4) == 1004)
+    assert(LIMIT == 3, "LIMIT = " + to_str(LIMIT))
+    val s = Shape { side: 2 }
+    assert(s.side == 2)
+    assert(mode_name(Mode.Fast) == "fast")
+    assert(lerp(0.0, 10.0, 0.5) == -1.0)
+
+    assert(module_mode() == "broken")
+    assert(module_total() == 2003, "module_total = " + to_str(module_total()))
+    println("own definitions win")
+    return 0
+}

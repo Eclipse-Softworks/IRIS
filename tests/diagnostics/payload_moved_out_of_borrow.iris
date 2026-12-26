@@ -1,0 +1,11 @@
+// expect: E0507 at 6:24
+// message: cannot move `s` (type `str`) out of shared borrow `&s`
+choice Msg { Text(str), Empty }
+def text(m: &Msg) -> str {
+    when m {
+        Msg.Text(s) => s,
+        Msg.Empty => "",
+    }
+}
+
+def main() -> i64 { len(text(&Msg.Text("a"))) }

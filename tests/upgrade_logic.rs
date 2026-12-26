@@ -21,6 +21,17 @@ fn test_integration_semver_parsing() {
 }
 
 #[test]
+fn compact_release_candidates_sort_numerically_and_ignore_build_metadata() {
+    let v = |tag| SemVer::parse(tag).unwrap();
+    assert!(v("1.1.0-rc9") < v("1.1.0-rc10"));
+    assert!(v("1.1.0-rc10") < v("1.1.0"));
+    assert_eq!(v("v1.1.0-rc10"), v("1.1.0-rc.10+build"));
+    assert_eq!(v("1.1.0+win"), v("1.1.0+linux"));
+    assert_eq!(v("v1.1.0-rc10+local").to_string(), "1.1.0-rc10+local");
+    assert!(SemVer::parse("vv1.1.0").is_none());
+}
+
+#[test]
 fn test_integration_semver_invalid() {
     assert!(SemVer::parse("v").is_none());
     assert!(SemVer::parse("0").is_none());
@@ -262,4 +273,32 @@ fn the_latest_release_downloads_verifies_and_runs() {
         "{:?}",
         v
     );
+}
+
+#[test]
+fn a_library_is_replaced_while_a_program_has_it_open() {
+    use iris::upgrade::replace_library;
+    let dir = std::env::temp_dir().join(format!("iris_replace_{:016x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = iris::codegen::helpers::EVOLVE.file();
+    // Not installed before.
+    replace_library(&dir, &file, b"first").unwrap();
+    assert_eq!(std::fs::read(dir.join(&file)).unwrap(), b"first");
+    // A copy of a real library, loaded, as a running program has it.
+    let built = std::path::Path::new(env!("CARGO_BIN_EXE_iris"));
+    let real = std::fs::read(built.with_file_name(iris::codegen::helpers::TLS.file()))
+        .expect("cargo build -p iris_net_tls first");
+    std::fs::write(dir.join(&file), real).unwrap();
+    // SAFETY: loading this library runs no code of its own.
+    let open = unsafe { libloading::Library::new(dir.join(&file)) }.unwrap();
+    replace_library(&dir, &file, b"second").unwrap();
+    assert_eq!(std::fs::read(dir.join(&file)).unwrap(), b"second");
+    drop(open);
+    replace_library(&dir, &file, b"third").unwrap();
+    let names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, [std::ffi::OsString::from(&file)]);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

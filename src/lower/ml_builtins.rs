@@ -7,9 +7,33 @@ use crate::ir::value::ValueId;
 use crate::parser::ast::AstExpr;
 use crate::parser::lexer::Span;
 
+use super::errors::{list_arg_diag, ElemNeed};
 use super::{builtin_arity_error, Lowerer};
 
 impl<'m> Lowerer<'m> {
+    /// A list of numbers passed to `name`. The loops below read each element
+    /// as a number, whatever it is: a string stopped the program.
+    fn numbers(&mut self, name: &str, arg: &AstExpr) -> Result<(ValueId, IrType), LowerError> {
+        let (list, ty) = self.lower_expr(arg)?;
+        let (list, ty) = match &ty {
+            IrType::Array { elem, len } => self.array_into_list(list, elem, *len, elem),
+            _ => (list, ty),
+        };
+        match list_arg_diag(name, ElemNeed::Number, &ty, arg.span()) {
+            Some(found) => Err(LowerError::rich("E0110", found)),
+            None => Ok((list, ty)),
+        }
+    }
+
+    /// A number passed to `name`, which converts it to the type it works with.
+    fn number(&mut self, name: &str, arg: &AstExpr) -> Result<(ValueId, IrType), LowerError> {
+        let (value, ty) = self.lower_expr(arg)?;
+        if ty != IrType::Scalar(DType::Bool) {
+            super::operands::judge(name, &ty, super::RtParam::Num, arg.span())?;
+        }
+        Ok((value, ty))
+    }
+
     // -----------------------------------------------------------------------
     // ML/AI intrinsics (Phases 77–80)
     // All are macro-expanded to existing IR ops — no new IrInstr variants.
@@ -282,7 +306,7 @@ impl<'m> Lowerer<'m> {
             ));
         }
         let (n_val, _) = self.lower_expr(&args[0])?;
-        let (val_raw, val_ty) = self.lower_expr(&args[1])?;
+        let (val_raw, val_ty) = self.number("fill", &args[1])?;
         let f64_ty = IrType::Scalar(DType::F64);
         // Coerce fill value to f64 if needed
         let val_v = if val_ty != f64_ty {
@@ -403,373 +427,6 @@ impl<'m> Lowerer<'m> {
         Ok((result, list_ty))
     }
 
-    pub(super) fn lower_ml_linspace(
-        &mut self,
-        args: &[AstExpr],
-        span: Span,
-    ) -> Result<(ValueId, IrType), LowerError> {
-        // linspace(start: f64, end: f64, n: i64) -> list<f64>
-        if args.len() != 3 {
-            return Err(builtin_arity_error(
-                "linspace(start, end, n) expects 3 arguments",
-                args.len(),
-                span,
-            ));
-        }
-        let (start_raw, start_ty) = self.lower_expr(&args[0])?;
-        let (end_raw, end_ty) = self.lower_expr(&args[1])?;
-        let (n_val, _) = self.lower_expr(&args[2])?;
-        let f64_ty = IrType::Scalar(DType::F64);
-        let i64_ty = IrType::Scalar(DType::I64);
-        let bool_ty = IrType::Scalar(DType::Bool);
-        let list_ty = IrType::List(Box::new(f64_ty.clone()));
-        // Coerce start/end to f64
-        let start_v = if start_ty != f64_ty {
-            let c = self.builder.fresh_value();
-            self.builder.push_instr(
-                IrInstr::Cast {
-                    result: c,
-                    operand: start_raw,
-                    from_ty: start_ty,
-                    to_ty: f64_ty.clone(),
-                },
-                Some(f64_ty.clone()),
-            );
-            c
-        } else {
-            start_raw
-        };
-        let end_v = if end_ty != f64_ty {
-            let c = self.builder.fresh_value();
-            self.builder.push_instr(
-                IrInstr::Cast {
-                    result: c,
-                    operand: end_raw,
-                    from_ty: end_ty,
-                    to_ty: f64_ty.clone(),
-                },
-                Some(f64_ty.clone()),
-            );
-            c
-        } else {
-            end_raw
-        };
-
-        let result = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::ListNew {
-                result,
-                elem_ty: f64_ty.clone(),
-            },
-            Some(list_ty.clone()),
-        );
-
-        // step = (end - start) / (n - 1)
-        let range = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::BinOp {
-                result: range,
-                op: BinOp::Sub,
-                lhs: end_v,
-                rhs: start_v,
-                ty: f64_ty.clone(),
-            },
-            Some(f64_ty.clone()),
-        );
-        // n_f = cast(n, f64)
-        let n_f = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::Cast {
-                result: n_f,
-                operand: n_val,
-                from_ty: i64_ty.clone(),
-                to_ty: f64_ty.clone(),
-            },
-            Some(f64_ty.clone()),
-        );
-        let one_f = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::ConstFloat {
-                result: one_f,
-                value: 1.0,
-                ty: f64_ty.clone(),
-            },
-            Some(f64_ty.clone()),
-        );
-        let n_m1_f = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::BinOp {
-                result: n_m1_f,
-                op: BinOp::Sub,
-                lhs: n_f,
-                rhs: one_f,
-                ty: f64_ty.clone(),
-            },
-            Some(f64_ty.clone()),
-        );
-        let step = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::BinOp {
-                result: step,
-                op: BinOp::Div,
-                lhs: range,
-                rhs: n_m1_f,
-                ty: f64_ty.clone(),
-            },
-            Some(f64_ty.clone()),
-        );
-
-        let idx_init = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::ConstInt {
-                result: idx_init,
-                value: 0,
-                ty: i64_ty.clone(),
-            },
-            Some(i64_ty.clone()),
-        );
-
-        let hdr = self.builder.create_block(Some("lsp_hdr"));
-        let body = self.builder.create_block(Some("lsp_body"));
-        let merge = self.builder.create_block(Some("lsp_merge"));
-        let idx = self
-            .builder
-            .add_block_param(hdr, Some("lsp_i"), i64_ty.clone());
-        let _ = self
-            .builder
-            .add_block_param(merge, Some("lsp_i_fin"), i64_ty.clone());
-
-        self.builder.push_instr(
-            IrInstr::Br {
-                target: hdr,
-                args: vec![idx_init],
-            },
-            None,
-        );
-        self.builder.set_current_block(hdr);
-        let cond = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::BinOp {
-                result: cond,
-                op: BinOp::CmpLt,
-                lhs: idx,
-                rhs: n_val,
-                ty: i64_ty.clone(),
-            },
-            Some(bool_ty.clone()),
-        );
-        self.builder.push_instr(
-            IrInstr::CondBr {
-                cond,
-                then_block: body,
-                then_args: vec![],
-                else_block: merge,
-                else_args: vec![idx],
-            },
-            None,
-        );
-
-        self.builder.set_current_block(body);
-        // val = start + i * step
-        let idx_f = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::Cast {
-                result: idx_f,
-                operand: idx,
-                from_ty: i64_ty.clone(),
-                to_ty: f64_ty.clone(),
-            },
-            Some(f64_ty.clone()),
-        );
-        let offset = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::BinOp {
-                result: offset,
-                op: BinOp::Mul,
-                lhs: idx_f,
-                rhs: step,
-                ty: f64_ty.clone(),
-            },
-            Some(f64_ty.clone()),
-        );
-        let val = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::BinOp {
-                result: val,
-                op: BinOp::Add,
-                lhs: start_v,
-                rhs: offset,
-                ty: f64_ty.clone(),
-            },
-            Some(f64_ty.clone()),
-        );
-        self.builder.push_instr(
-            IrInstr::ListPush {
-                list: result,
-                value: val,
-            },
-            None,
-        );
-        let one = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::ConstInt {
-                result: one,
-                value: 1,
-                ty: i64_ty.clone(),
-            },
-            Some(i64_ty.clone()),
-        );
-        let next_i = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::BinOp {
-                result: next_i,
-                op: BinOp::Add,
-                lhs: idx,
-                rhs: one,
-                ty: i64_ty.clone(),
-            },
-            Some(i64_ty.clone()),
-        );
-        self.builder.push_instr(
-            IrInstr::Br {
-                target: hdr,
-                args: vec![next_i],
-            },
-            None,
-        );
-
-        self.builder.set_current_block(merge);
-        let _ = span;
-        Ok((result, list_ty))
-    }
-
-    pub(super) fn lower_ml_arange(
-        &mut self,
-        args: &[AstExpr],
-        span: Span,
-    ) -> Result<(ValueId, IrType), LowerError> {
-        // arange(start: f64, end: f64, step: f64) -> list<f64>
-        if args.len() != 3 {
-            return Err(builtin_arity_error(
-                "arange(start, end, step) expects 3 arguments",
-                args.len(),
-                span,
-            ));
-        }
-        let (start_raw, start_ty) = self.lower_expr(&args[0])?;
-        let (end_raw, end_ty) = self.lower_expr(&args[1])?;
-        let (step_raw, step_ty) = self.lower_expr(&args[2])?;
-        let f64_ty = IrType::Scalar(DType::F64);
-        let bool_ty = IrType::Scalar(DType::Bool);
-        let list_ty = IrType::List(Box::new(f64_ty.clone()));
-
-        // Coerce all inputs to f64
-        let coerce = |builder: &mut crate::ir::module::IrFunctionBuilder,
-                      v: ValueId,
-                      ty: IrType|
-         -> ValueId {
-            if ty == f64_ty {
-                v
-            } else {
-                let c = builder.fresh_value();
-                builder.push_instr(
-                    IrInstr::Cast {
-                        result: c,
-                        operand: v,
-                        from_ty: ty,
-                        to_ty: f64_ty.clone(),
-                    },
-                    Some(f64_ty.clone()),
-                );
-                c
-            }
-        };
-        let start_v = coerce(&mut self.builder, start_raw, start_ty);
-        let end_v = coerce(&mut self.builder, end_raw, end_ty);
-        let step_v = coerce(&mut self.builder, step_raw, step_ty);
-
-        let result = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::ListNew {
-                result,
-                elem_ty: f64_ty.clone(),
-            },
-            Some(list_ty.clone()),
-        );
-
-        // Loop: cur = start; while cur < end { push(cur); cur += step }
-        let hdr = self.builder.create_block(Some("arange_hdr"));
-        let body = self.builder.create_block(Some("arange_body"));
-        let merge = self.builder.create_block(Some("arange_merge"));
-        let cur = self
-            .builder
-            .add_block_param(hdr, Some("ar_cur"), f64_ty.clone());
-        let _ = self
-            .builder
-            .add_block_param(merge, Some("ar_fin"), f64_ty.clone());
-
-        self.builder.push_instr(
-            IrInstr::Br {
-                target: hdr,
-                args: vec![start_v],
-            },
-            None,
-        );
-        self.builder.set_current_block(hdr);
-        let cond = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::BinOp {
-                result: cond,
-                op: BinOp::CmpLt,
-                lhs: cur,
-                rhs: end_v,
-                ty: f64_ty.clone(),
-            },
-            Some(bool_ty.clone()),
-        );
-        self.builder.push_instr(
-            IrInstr::CondBr {
-                cond,
-                then_block: body,
-                then_args: vec![],
-                else_block: merge,
-                else_args: vec![cur],
-            },
-            None,
-        );
-
-        self.builder.set_current_block(body);
-        self.builder.push_instr(
-            IrInstr::ListPush {
-                list: result,
-                value: cur,
-            },
-            None,
-        );
-        let next_cur = self.builder.fresh_value();
-        self.builder.push_instr(
-            IrInstr::BinOp {
-                result: next_cur,
-                op: BinOp::Add,
-                lhs: cur,
-                rhs: step_v,
-                ty: f64_ty.clone(),
-            },
-            Some(f64_ty.clone()),
-        );
-        self.builder.push_instr(
-            IrInstr::Br {
-                target: hdr,
-                args: vec![next_cur],
-            },
-            None,
-        );
-
-        self.builder.set_current_block(merge);
-        let _ = span;
-        Ok((result, list_ty))
-    }
-
     // ── Phase 78: Array reductions ──────────────────────────────────────────
 
     /// Shared loop body for f64 accumulator reductions.
@@ -864,23 +521,9 @@ impl<'m> Lowerer<'m> {
         (hdr, body, merge, idx, acc, acc_fin, len)
     }
 
-    pub(super) fn lower_ml_list_sum(
-        &mut self,
-        args: &[AstExpr],
-        span: Span,
-    ) -> Result<(ValueId, IrType), LowerError> {
-        if args.len() != 1 {
-            return Err(builtin_arity_error(
-                "list_sum(v) expects 1 argument",
-                args.len(),
-                span,
-            ));
-        }
-        let (v_val, v_ty) = self.lower_expr(&args[0])?;
-        let elem_ty = match &v_ty {
-            IrType::List(e) => *e.clone(),
-            _ => IrType::Scalar(DType::F64),
-        };
+    /// The sum of the list `v_val`, its elements read as `f64`.
+    fn sum_of(&mut self, v_val: ValueId) -> ValueId {
+        let elem_ty = IrType::Scalar(DType::F64);
         let i64_ty = IrType::Scalar(DType::I64);
 
         let acc_init = self.builder.fresh_value();
@@ -947,8 +590,7 @@ impl<'m> Lowerer<'m> {
         );
 
         self.builder.set_current_block(merge);
-        let _ = span;
-        Ok((acc_fin, elem_ty))
+        acc_fin
     }
 
     pub(super) fn lower_ml_list_mean(
@@ -965,9 +607,8 @@ impl<'m> Lowerer<'m> {
         }
         let f64_ty = IrType::Scalar(DType::F64);
         let i64_ty = IrType::Scalar(DType::I64);
-        // Reuse list_sum then divide by len
-        let (sum_v, _) = self.lower_ml_list_sum(args, span)?;
-        let v_val = self.lower_expr(&args[0])?.0; // re-lower (already computed, but we need len)
+        let (v_val, _) = self.numbers("list_mean", &args[0])?;
+        let sum_v = self.sum_of(v_val);
         let len_v = self.builder.fresh_value();
         self.builder.push_instr(
             IrInstr::ListLen {
@@ -1012,7 +653,7 @@ impl<'m> Lowerer<'m> {
                 span,
             ));
         }
-        let (v_val, v_ty) = self.lower_expr(&args[0])?;
+        let (v_val, v_ty) = self.numbers("list_max_val", &args[0])?;
         let elem_ty = match &v_ty {
             IrType::List(e) => *e.clone(),
             _ => IrType::Scalar(DType::F64),
@@ -1110,7 +751,7 @@ impl<'m> Lowerer<'m> {
                 span,
             ));
         }
-        let (v_val, v_ty) = self.lower_expr(&args[0])?;
+        let (v_val, v_ty) = self.numbers("list_min_val", &args[0])?;
         let elem_ty = match &v_ty {
             IrType::List(e) => *e.clone(),
             _ => IrType::Scalar(DType::F64),
@@ -1213,7 +854,7 @@ impl<'m> Lowerer<'m> {
         let i64_ty = IrType::Scalar(DType::I64);
         let elem_ty = f64_ty.clone();
 
-        let (v_val, _v_ty) = self.lower_expr(&args[0])?;
+        let (v_val, _v_ty) = self.numbers("list_std", &args[0])?;
 
         // mean
         let len_v = self.builder.fresh_value();
@@ -1437,7 +1078,7 @@ impl<'m> Lowerer<'m> {
         let f64_ty = IrType::Scalar(DType::F64);
         let i64_ty = IrType::Scalar(DType::I64);
         let elem_ty = f64_ty.clone();
-        let (v_val, _) = self.lower_expr(&args[0])?;
+        let (v_val, _) = self.numbers("list_norm", &args[0])?;
 
         let acc0 = self.builder.fresh_value();
         self.builder.push_instr(
@@ -1543,8 +1184,8 @@ impl<'m> Lowerer<'m> {
         let f64_ty = IrType::Scalar(DType::F64);
         let i64_ty = IrType::Scalar(DType::I64);
         let elem_ty = f64_ty.clone();
-        let (a_val, _) = self.lower_expr(&args[0])?;
-        let (b_val, _) = self.lower_expr(&args[1])?;
+        let (a_val, _) = self.numbers("list_dot", &args[0])?;
+        let (b_val, _) = self.numbers("list_dot", &args[1])?;
 
         let acc0 = self.builder.fresh_value();
         self.builder.push_instr(
@@ -1641,11 +1282,12 @@ impl<'m> Lowerer<'m> {
         &mut self,
         args: &[AstExpr],
         span: Span,
+        name: &str,
         op: BinOp,
     ) -> Result<(ValueId, IrType), LowerError> {
         if args.len() != 2 {
             return Err(builtin_arity_error(
-                "elementwise list op expects 2 arguments",
+                &format!("{name}(a, b) expects 2 arguments"),
                 args.len(),
                 span,
             ));
@@ -1656,8 +1298,8 @@ impl<'m> Lowerer<'m> {
         let elem_ty = f64_ty.clone();
         let list_ty = IrType::List(Box::new(f64_ty.clone()));
 
-        let (a_val, _) = self.lower_expr(&args[0])?;
-        let (b_val, _) = self.lower_expr(&args[1])?;
+        let (a_val, _) = self.numbers(name, &args[0])?;
+        let (b_val, _) = self.numbers(name, &args[1])?;
 
         let result = self.builder.fresh_value();
         self.builder.push_instr(
@@ -1815,8 +1457,8 @@ impl<'m> Lowerer<'m> {
         let bool_ty = IrType::Scalar(DType::Bool);
         let list_ty = IrType::List(Box::new(f64_ty.clone()));
 
-        let (v_val, _) = self.lower_expr(&args[0])?;
-        let (s_raw, s_ty) = self.lower_expr(&args[1])?;
+        let (v_val, _) = self.numbers("list_scale", &args[0])?;
+        let (s_raw, s_ty) = self.number("list_scale", &args[1])?;
         // Coerce scalar to f64
         let s_val = if s_ty != f64_ty {
             let c = self.builder.fresh_value();
@@ -1980,7 +1622,7 @@ impl<'m> Lowerer<'m> {
         let bool_ty = IrType::Scalar(DType::Bool);
         let list_ty = IrType::List(Box::new(f64_ty.clone()));
 
-        let (v_val, _) = self.lower_expr(&args[0])?;
+        let (v_val, _) = self.numbers("list_relu", &args[0])?;
         let zero_f = self.builder.fresh_value();
         self.builder.push_instr(
             IrInstr::ConstFloat {
@@ -2137,7 +1779,7 @@ impl<'m> Lowerer<'m> {
         let bool_ty = IrType::Scalar(DType::Bool);
         let list_ty = IrType::List(Box::new(f64_ty.clone()));
 
-        let (v_val, _) = self.lower_expr(&args[0])?;
+        let (v_val, _) = self.numbers("list_sigmoid", &args[0])?;
         let one_f = self.builder.fresh_value();
         self.builder.push_instr(
             IrInstr::ConstFloat {
@@ -2329,7 +1971,7 @@ impl<'m> Lowerer<'m> {
         let bool_ty = IrType::Scalar(DType::Bool);
         let list_ty = IrType::List(Box::new(f64_ty.clone()));
 
-        let (v_val, _) = self.lower_expr(&args[0])?;
+        let (v_val, _) = self.numbers("list_softmax", &args[0])?;
 
         // max_v using list_max_val pattern (inline to avoid re-lowering args)
         let zero_i = self.builder.fresh_value();
@@ -2729,8 +2371,8 @@ impl<'m> Lowerer<'m> {
         let f64_ty = IrType::Scalar(DType::F64);
         let i64_ty = IrType::Scalar(DType::I64);
 
-        let (pred_v, _) = self.lower_expr(&args[0])?;
-        let (target_v, _) = self.lower_expr(&args[1])?;
+        let (pred_v, _) = self.numbers("mse_loss", &args[0])?;
+        let (target_v, _) = self.numbers("mse_loss", &args[1])?;
 
         let len_v = self.builder.fresh_value();
         self.builder.push_instr(
@@ -2879,8 +2521,8 @@ impl<'m> Lowerer<'m> {
         let i64_ty = IrType::Scalar(DType::I64);
         let bool_ty = IrType::Scalar(DType::Bool);
 
-        let (probs_v, _) = self.lower_expr(&args[0])?;
-        let (target_v, _) = self.lower_expr(&args[1])?;
+        let (probs_v, _) = self.numbers("cross_entropy", &args[0])?;
+        let (target_v, _) = self.numbers("cross_entropy", &args[1])?;
 
         let len_v = self.builder.fresh_value();
         self.builder.push_instr(
@@ -3115,9 +2757,9 @@ impl<'m> Lowerer<'m> {
         let bool_ty = IrType::Scalar(DType::Bool);
         let list_ty = IrType::List(Box::new(f64_ty.clone()));
 
-        let (alpha_raw, alpha_ty) = self.lower_expr(&args[0])?;
-        let (a_val, _) = self.lower_expr(&args[1])?;
-        let (b_val, _) = self.lower_expr(&args[2])?;
+        let (alpha_raw, alpha_ty) = self.number("list_axpy", &args[0])?;
+        let (a_val, _) = self.numbers("list_axpy", &args[1])?;
+        let (b_val, _) = self.numbers("list_axpy", &args[2])?;
         // Coerce alpha to f64
         let s_val = if alpha_ty != f64_ty {
             let c = self.builder.fresh_value();
@@ -3302,9 +2944,9 @@ impl<'m> Lowerer<'m> {
         let i64_ty = IrType::Scalar(DType::I64);
         let bool_ty = IrType::Scalar(DType::Bool);
 
-        let (params_v, _) = self.lower_expr(&args[0])?;
-        let (grads_v, _) = self.lower_expr(&args[1])?;
-        let (lr_raw, lr_ty) = self.lower_expr(&args[2])?;
+        let (params_v, _) = self.numbers("sgd_step", &args[0])?;
+        let (grads_v, _) = self.numbers("sgd_step", &args[1])?;
+        let (lr_raw, lr_ty) = self.number("sgd_step", &args[2])?;
         // Coerce lr to f64
         let lr_val = if lr_ty != f64_ty {
             let c = self.builder.fresh_value();
@@ -3495,11 +3137,11 @@ impl<'m> Lowerer<'m> {
         let bool_ty = IrType::Scalar(DType::Bool);
         let list_ty = IrType::List(Box::new(f64_ty.clone()));
 
-        let (a_v, _) = self.lower_expr(&args[0])?;
-        let (m_raw, m_ty) = self.lower_expr(&args[1])?;
-        let (k_raw, k_ty) = self.lower_expr(&args[2])?;
-        let (b_v, _) = self.lower_expr(&args[3])?;
-        let (n_raw, n_ty) = self.lower_expr(&args[4])?;
+        let (a_v, _) = self.numbers("matmul", &args[0])?;
+        let (m_raw, m_ty) = self.number("matmul", &args[1])?;
+        let (k_raw, k_ty) = self.number("matmul", &args[2])?;
+        let (b_v, _) = self.numbers("matmul", &args[3])?;
+        let (n_raw, n_ty) = self.number("matmul", &args[4])?;
 
         // Coerce m, k, n to i64 if needed
         let m_v = if m_ty != i64_ty {

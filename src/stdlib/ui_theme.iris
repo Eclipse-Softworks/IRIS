@@ -71,6 +71,21 @@ pub choice UiButtonVariant {
     Ghost,
 }
 
+/// Button density in logical pixels (28, 36 or 44 high).
+pub choice UiButtonSize {
+    Compact,
+    Regular,
+    Large,
+}
+
+/// Position of a button's optional glyph. IconOnly keeps the label for assistive technology.
+pub choice UiButtonContent {
+    Text,
+    Leading,
+    Trailing,
+    IconOnly,
+}
+
 /// Surface depth / drop-shadow elevation preset.
 pub choice UiElevation {
     Flat,

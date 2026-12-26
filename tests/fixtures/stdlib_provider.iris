@@ -1,0 +1,27 @@
+// The Rust fixture accepts requests only on loopback with a dummy token.
+bring std.llm
+
+def main() -> i64 {
+    val base = getenv("IRIS_FIXTURE_URL")
+    assert(starts_with(base, "http://127.0.0.1:"))
+    val client = llm_client(base + "/chat", base + "/embed", "tiny", "IRIS_FIXTURE_TOKEN", 5000)
+    val headers = unwrap(llm_authorization_headers(client))
+    assert(headers == "Authorization: Bearer test-only\r\nAccept: application/json\r\n")
+    val messages: list<LlmMessage> = list()
+    push(messages, llm_message("user", "count \"red\"\nblue"))
+    val tools: list<LlmTool> = list()
+    push(tools, LlmTool { name: "count", description: "Count items", parameters_json: "{}" })
+    val reply = unwrap(llm_chat_with_tools(client, messages, 0.25, 12, llm_tools_json(tools)))
+    assert(reply.status == 200 && reply.content == "")
+    val calls = llm_tool_calls(reply)
+    assert(len(calls) == 1)
+    val call = list_get(calls, 0)
+    assert(call.id == "abc" && call.name == "count" && call.arguments_json == "{}")
+    val vector = unwrap(llm_embed(client, "a\"b"))
+    assert(vector.status == 200 && vector.vector_json == "[0.25,-1.5]")
+    assert(unwrap_err(llm_embed(client, "empty")) == "embedding response has no data.0.embedding")
+    assert(unwrap_err(llm_embed(client, "busy")) == "embedding provider HTTP error: 429")
+    assert(unwrap_err(llm_chat_with_tools(client, messages, 0.0, 1, "")) == "LLM provider returned HTTP 503: busy")
+    println("provider contract passed")
+    return 0
+}

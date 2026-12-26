@@ -1,0 +1,114 @@
+// Plans that depend on what will be seen, and learning from whole episodes
+// (std.ais). The expected numbers come from a separate program that tries every
+// plan, as a tree of actions for observations, and adds up every path of states.
+bring std.ais
+record Case { m: Pomdp, exact: list<f64>, soft: list<f64>, novel: list<f64>, seen: list<i64>, done: list<i64>, smooth: list<f64>, evidence: f64, pa: list<f64>, pb: list<f64> }
+def gap(a: &list<f64>, b: &list<f64>) -> f64 {
+    var g = if len(a) == len(b) { 0.0 } else { 1.0e9 }
+    for i in 0..min(len(a), len(b)) { g = max(g, abs(a[i] - b[i])) }
+    g
+}
+def case0() -> Case {
+    var m = pomdp_new(3, 2, 2)
+    m = pomdp_set_likelihood(m, 0, [0.18328457030303727, 0.8167154296969626], 1.9320639011176448)
+    m = pomdp_set_likelihood(m, 1, [0.8083140133709701, 0.19168598662902986], 4.366044937971368)
+    m = pomdp_set_likelihood(m, 2, [0.5130622039517749, 0.4869377960482251], 2.7029253840727154)
+    m = pomdp_set_transition(m, 0, 0, [0.5555670567462345, 0.06744380233488177, 0.3769891409188837], 3.1583598175247865)
+    m = pomdp_set_transition(m, 0, 1, [0.21922815300170345, 0.01728875156669331, 0.7634830954316032], 8.767432449749531)
+    m = pomdp_set_transition(m, 0, 2, [0.7124098922416543, 0.15267253313882007, 0.13491757461952564], 7.4272920246565715)
+    m = pomdp_set_transition(m, 1, 0, [0.41379429037256027, 0.00033050808345526573, 0.5858752015439844], 3.433161198967916)
+    m = pomdp_set_transition(m, 1, 1, [0.7689591644859423, 0.00781788849582616, 0.22322294701823153], 8.078920901991767)
+    m = pomdp_set_transition(m, 1, 2, [0.26600277831092484, 0.4067998267878165, 0.32719739490125865], 2.6856817714755152)
+    m = pomdp_set_preferences(m, [-1.4761316651335212, 0.5748604948446685])
+    m = pomdp_set_prior(m, [0.5781351510630608, 0.3468505849560079, 0.07501426398093122])
+    Case { m: m, exact: [2.288614468099344, 2.2282196974008444], soft: [2.4451174877387425, 2.3837776163523814], novel: [0.9528889889590377, 0.8920829526483014], seen: [1, 0, 0, 0, 0], done: [1, 1, 0, 1], smooth: [0.8716086348604503, 0.06642251845373195, 0.06196884668581831, 0.11879879841993235, 0.024810978500887988, 0.8563902230791802, 0.1079072204069955, 0.6295499512803541, 0.26254282831265063, 0.17545972684293848, 0.09077256921479719, 0.7337677039422649, 0.14978232682683837, 0.4446650328287311, 0.40555264034443106], evidence: -3.9667281477509704, pa: [0.6300915381627098, 4.12403457228203, 2.5158955525088085, 2.0137507166335125, 0.870120890828589, 1.3471409527460796], pb: [1.7677684131993538, 0.2178811784882902, 1.22666383604064, 1.9425645048382016, 0.1565318953725503, 6.983111025178956, 5.3454219468104105, 1.1695064552496923, 1.0436350367527942, 1.4984520447592733, 0.0013985328444250204, 2.516244201425878, 6.256037136092924, 0.06515784746637225, 1.8487289515171783, 0.7811365736513199, 1.6397862707440598, 1.090822313933767] }
+}
+def case1() -> Case {
+    var m = pomdp_new(3, 2, 2)
+    m = pomdp_set_likelihood(m, 0, [0.9715472605366493, 0.028452739463350713], 1.5794564530410105)
+    m = pomdp_set_likelihood(m, 1, [0.6853940322975576, 0.31460596770244237], 4.624726089602432)
+    m = pomdp_set_likelihood(m, 2, [0.0579888538749455, 0.9420111461250545], 3.942207201540797)
+    m = pomdp_set_transition(m, 0, 0, [0.49589765820790044, 0.3641350317020957, 0.1399673100900038], 1.3557195007917802)
+    m = pomdp_set_transition(m, 0, 1, [0.7875556527822689, 0.0822347171095904, 0.13020963010814063], 8.489995642726907)
+    m = pomdp_set_transition(m, 0, 2, [0.08504717588741163, 0.15645337960251227, 0.7584994445100761], 6.897194367867149)
+    m = pomdp_set_transition(m, 1, 0, [0.6643803494946033, 0.1445349659267975, 0.19108468457859917], 2.0363556023399036)
+    m = pomdp_set_transition(m, 1, 1, [0.8567043235287785, 0.04024454155980742, 0.10305113491141406], 8.707034761607801)
+    m = pomdp_set_transition(m, 1, 2, [0.09303305582886026, 0.4914535686810947, 0.415513375490045], 3.732912561406737)
+    m = pomdp_set_preferences(m, [-0.7557477856008861, -1.4535767734242193])
+    m = pomdp_set_prior(m, [0.8718833244162999, 0.03230526975101383, 0.09581140583268623])
+    Case { m: m, exact: [0.8499141839962812, 0.7922609818955046], soft: [0.9097233897492457, 0.8600021845926773], novel: [-3.3002978569916706, -3.552916260842025], seen: [0, 1, 0, 1, 0], done: [1, 0, 1, 1], smooth: [0.971195202577778, 0.013519031398051865, 0.01528576602416959, 0.130333597854996, 0.39891318989283026, 0.47075321225217365, 0.6343176686592735, 0.1556001766042223, 0.21008215473650396, 0.10766631682049393, 0.2984410958805546, 0.5938925872989513, 0.49778554833103017, 0.46686913090608045, 0.035345320762889494], evidence: -4.5184664359364595, pa: [2.5861657998729677, 3.487753832278504, 0.3589606981166886, 0.16393982028982887, 1.8036435696647977, 4.245926023961453], pb: [0.7216629716493871, 0.5075401498845007, 0.19168317818539024, 6.874009203719021, 0.7056732005762556, 1.109769833378045, 0.6667157476507266, 1.1355134598108503, 5.330341766531659, 1.4954697961784276, 0.58767984033529, 0.8097955598549589, 7.624492342431704, 0.3682271881546227, 0.9480953829628881, 0.4074838277853836, 2.1054930896529007, 1.629565897998265] }
+}
+def t_maze() -> Pomdp {
+    // Places: middle, left, right, sign; the prize is left (states 0 to 3) or right (4 to 7).
+    // Seen: nothing, prize, no prize, "left", "right".
+    var m = pomdp_new(8, 5, 4)
+    for side in 0..2 {
+        for place in 0..4 {
+            val s = side * 4 + place
+            val seen = if place == 0 { 0 } else if place == 3 { 3 + side } else if place == 1 + side { 1 } else { 2 }
+            val p: list<f64> = list(0.0, 0.0, 0.0, 0.0, 0.0)
+            list_set(p, seen, 1.0)
+            m = pomdp_set_likelihood(m, s, p, 100.0)
+            for act in 0..4 {
+                // From an arm there is no way back.
+                val to = side * 4 + if place == 1 || place == 2 { place } else { act }
+                val q: list<f64> = list(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                list_set(q, to, 1.0)
+                m = pomdp_set_transition(m, act, s, q, 100.0)
+            }
+        }
+    }
+    m = pomdp_set_preferences(m, [0.0, 3.0, -3.0, 0.0, 0.0])
+    pomdp_set_prior(m, [0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0])
+}
+def check(c: Case) -> i64 {
+    val sure = PlanOptions { depth: 3, precision: 1.0e6, least_probability: 0.0 }
+    assert(gap(pomdp_plan(c.m, c.m.d, sure), c.exact) < 1.0e-12)
+    val paper = PlanOptions { depth: 3, precision: 1.0, least_probability: 0.0 }
+    assert(gap(pomdp_plan(c.m, c.m.d, paper), c.soft) < 1.0e-12)
+    val curious = PlanOptions { depth: 2, precision: 2.0, w_novelty: 0.5, least_probability: 0.0 }
+    assert(gap(pomdp_plan(c.m, c.m.d, curious), c.novel) < 1.0e-12)
+    val flat: list<f64> = list()
+    for q in pomdp_smooth(c.m, c.seen, c.done) { for v in q { list_push(flat, v) } }
+    assert(gap(flat, c.smooth) < 1.0e-12)
+    val before = pomdp_evidence(c.m, c.seen, c.done)
+    assert(abs(before - c.evidence) < 1.0e-12)
+    val learned = pomdp_learn_episode(c.m.clone(), c.seen, c.done, 0.5)
+    assert(gap(learned.pa, c.pa) < 1.0e-12 && gap(learned.pb, c.pb) < 1.0e-12)
+    assert(pomdp_evidence(learned, c.seen, c.done) > before)
+    0
+}
+def main() -> i64 {
+    check(case0())
+    check(case1())
+    // The prize is in one arm, and a sign tells which. For an agent that wants
+    // the prize and nothing else, no fixed sequence of actions is worth more than
+    // another; a plan that looks at the sign first gets the whole prize.
+    val m = t_maze()
+    val (_, fixed) = aif_decide(aif_with_drives(aif_agent_new(m.clone(), 2, 16.0), 0.0, 0.0))
+    val values = pomdp_plan(m, m.d, PlanOptions { depth: 2, w_epistemic: 0.0 })
+    assert(abs(fixed.values[fixed.best_policy].efe - values[0] ) < 1.0e-9)
+    assert(abs(values[0] - values[3] - 3.0) < 1.0e-9, to_str(values))
+    for side in 0..2 {
+        var agent = aif_observe(aif_with_drives(aif_agent_new(m.clone(), 1, 16.0), 0.0, 0.0), 0)
+        val went: list<i64> = list()
+        for _ in 0..2 {
+            val (next, d) = aif_plan(agent, 2)
+            list_push(went, d.action)
+            val seen = if d.action == 3 { 3 + side } else if d.action == 1 + side { 1 } else { 2 }
+            agent = aif_observe(next, seen)
+        }
+        assert(went[0] == 3 && went[1] == 1 + side, to_str(went))
+    }
+    val (_, forced) = aif_plan_permitted(aif_agent_new(m.clone(), 1, 16.0), 2, [true, true, false, false])
+    assert(forced.action == 0 || forced.action == 1)
+    val (_, barred) = aif_plan_permitted(aif_agent_new(m.clone(), 1, 16.0), 2, [false, false, false, false])
+    assert(barred.action == -1 && barred.action_probs[0] == 0.0)
+    // Forgetting halves what is known, down to one observation, and keeps the beliefs.
+    var f = pomdp_forget(m.clone(), 0.5)
+    assert(f.pa[0] == 50.0 && gap(f.a, m.a) == 0.0)
+    for _ in 0..20 { f = pomdp_forget(f, 0.5) }
+    assert(abs(f.pa[0] - 1.0) < 1.0e-12 && gap(f.b, m.b) == 0.0)
+    println("plans, smoothing and learning agree with the reference")
+    0
+}

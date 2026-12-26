@@ -5,9 +5,15 @@
 //! stdin/stdout, compatible with any LSP client (VSCode, Neovim, etc.).
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use crate::diagnostics::byte_to_line_col;
 use crate::EmitKind;
+
+mod library;
+mod local_names;
+
+use local_names::{BoundBy, LocalName};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -81,6 +87,8 @@ pub struct FoldingRange {
     pub kind: Option<&'static str>,
 }
 
+type SharedTypes = std::sync::Arc<crate::lower::typeck::LocalTypes>;
+
 /// Persistent LSP server state: one entry per open document.
 pub struct LspState {
     /// URI → source text.
@@ -89,6 +97,8 @@ pub struct LspState {
     query: std::cell::RefCell<crate::query::QueryEngine>,
     /// Per-URI cached diagnostics keyed by source text hash.
     cached_diagnostics: std::cell::RefCell<HashMap<String, (u64, Vec<LspDiagnostic>)>>,
+    /// The checked types of a document's local names, keyed the same way.
+    cached_types: std::cell::RefCell<HashMap<String, (u64, SharedTypes)>>,
     format_options: crate::formatter::FormatOptions,
     max_diagnostics: usize,
 }
@@ -99,6 +109,7 @@ impl Default for LspState {
             documents: HashMap::new(),
             query: std::cell::RefCell::new(crate::query::QueryEngine::new()),
             cached_diagnostics: std::cell::RefCell::new(HashMap::new()),
+            cached_types: std::cell::RefCell::new(HashMap::new()),
             format_options: crate::formatter::FormatOptions::default(),
             max_diagnostics: 100,
         }
@@ -187,6 +198,8 @@ static STATIC_COMPLETIONS: &[&str] = &[
     "print",
     "panic",
     "assert",
+    "static_assert",
+    "const_assert",
     "len",
     "concat",
     "sin",
@@ -299,9 +312,7 @@ static STATIC_COMPLETIONS: &[&str] = &[
     "file_write_all",
     "file_exists",
     "file_lines",
-    "process_args",
     "env_var",
-    "process_exit",
     "tcp_listen",
     "tcp_accept",
     "tcp_connect",
@@ -313,6 +324,7 @@ static STATIC_COMPLETIONS: &[&str] = &[
     "chan_len",
     "timeout",
     "thread_count",
+    "clock_us",
     "deque_new",
     "deque_push_front",
     "deque_push_back",
@@ -336,6 +348,8 @@ static STATIC_COMPLETIONS: &[&str] = &[
     "ffi_call_str",
     "ffi_call_void",
     "ffi_call_args",
+    "ffi_has",
+    "ffi_call_cell",
     "python_eval",
     "python_exec",
     "python_call",
@@ -421,11 +435,9 @@ static STATIC_COMPLETIONS: &[&str] = &[
     "wrapping_add",
     "wrapping_sub",
     "wrapping_mul",
-    "cancellation_requested",
     // Option / Result helpers
     "is_none",
     "is_err",
-    "unwrap_or",
     "unwrap_err",
     // Collections & strings
     "list_new",
@@ -613,6 +625,10 @@ fn detect_completion_context(source: &str, line: usize, character: usize) -> Com
     // 4. Type annotation: after `:` in val/var/param context
     if let Some(last_colon) = trimmed.rfind(':') {
         let before_colon = trimmed[..last_colon].trim_end();
+        // `val x: i64 = ` and `(x: i64) -> i64 { ` are past the type.
+        if trimmed[last_colon..].contains(['=', '{', ')', ';']) {
+            return CompletionContext::Default;
+        }
         if before_colon.ends_with("->") {
             return CompletionContext::TypeAnnotation;
         }
@@ -650,16 +666,23 @@ fn utf16_to_byte_offset(line_text: &str, utf16_pos: usize) -> usize {
     byte_pos
 }
 
+/// The record or choice that a value of type `ty` has the fields of: `Point`
+/// for `&mut Point` and for `Box<i64>` the `Box`.
+fn record_name(ty: &str) -> &str {
+    let ty = ty.trim_start_matches('&').trim_start_matches("mut ");
+    ty.split('<').next().unwrap_or(ty).trim()
+}
+
 /// Resolves dot-access completions: returns struct fields or module functions.
 fn resolve_dot_access_completions(
     target: &str,
+    ty: Option<&str>,
     ast: Option<&crate::parser::ast::AstModule>,
     items: &mut Vec<CompletionItem>,
 ) {
     let Some(ast) = ast else { return };
 
-    // Try to find the type of the target identifier.
-    if let Some(ty_name) = find_type_of_ident(ast, target) {
+    if let Some(ty_name) = ty.map(record_name) {
         // Look up struct fields
         for s in &ast.structs {
             if s.name.name == ty_name {
@@ -726,106 +749,6 @@ fn resolve_dot_access_completions(
             }
         }
     }
-}
-
-/// Finds the type name of an identifier from the AST.
-fn find_type_of_ident(ast: &crate::parser::ast::AstModule, target: &str) -> Option<String> {
-    // Check function params
-    for func in &ast.functions {
-        for param in &func.params {
-            if param.name.name == target {
-                return Some(ast_type_str(&param.ty));
-            }
-        }
-        if let Some(ty) = find_type_in_block_for_completion(&func.body, target) {
-            return Some(ty);
-        }
-    }
-    // Check impl method params and bodies
-    for imp in &ast.impls {
-        for method in &imp.methods {
-            for param in &method.params {
-                if param.name.name == target {
-                    return Some(ast_type_str(&param.ty));
-                }
-            }
-            if let Some(ty) = find_type_in_block_for_completion(&method.body, target) {
-                return Some(ty);
-            }
-        }
-    }
-    // Check extern function params
-    for ef in &ast.extern_fns {
-        for param in &ef.params {
-            if param.name.name == target {
-                return Some(ast_type_str(&param.ty));
-            }
-        }
-    }
-    None
-}
-
-/// Searches a block for a val/var binding and returns its inferred type.
-fn find_type_in_block_for_completion(
-    block: &crate::parser::ast::AstBlock,
-    target: &str,
-) -> Option<String> {
-    use crate::parser::ast::AstStmt;
-    for stmt in &block.stmts {
-        match stmt {
-            AstStmt::Let { name, ty, init, .. } => {
-                if name.name == target {
-                    if let Some(t) = ty {
-                        return Some(ast_type_str(t));
-                    }
-                    return infer_ast_expr_type(init.as_ref());
-                }
-            }
-            AstStmt::LetTuple { names, init, .. } => {
-                for (i, n) in names.iter().enumerate() {
-                    if n.name == target {
-                        if let crate::parser::ast::AstExpr::Tuple { elements, .. } = init.as_ref() {
-                            if let Some(el) = elements.get(i) {
-                                return infer_ast_expr_type(el);
-                            }
-                        }
-                    }
-                }
-            }
-            AstStmt::ForRange { var, body, .. } | AstStmt::ParFor { var, body, .. } => {
-                if var.name == target {
-                    return Some("i64".to_owned());
-                }
-                if let Some(ty) = find_type_in_block_for_completion(body, target) {
-                    return Some(ty);
-                }
-            }
-            AstStmt::ForEach { body, .. } => {
-                if let Some(ty) = find_type_in_block_for_completion(body, target) {
-                    return Some(ty);
-                }
-            }
-            AstStmt::While { body, .. } | AstStmt::Loop { body, .. } => {
-                if let Some(ty) = find_type_in_block_for_completion(body, target) {
-                    return Some(ty);
-                }
-            }
-            AstStmt::Spawn { body, .. } => {
-                for sub in body {
-                    if let AstStmt::Let { name, ty, init, .. } = sub {
-                        if name.name == target {
-                            if let Some(t) = ty {
-                                return Some(ast_type_str(t));
-                            }
-                            return infer_ast_expr_type(init.as_ref());
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 /// Collects stdlib module names for the `bring` context.
@@ -934,8 +857,6 @@ fn collect_trait_completions(
 
 /// Collects the default (full) completion list.
 fn collect_default_completions(
-    source: &str,
-    uri: &str,
     ast: Option<&crate::parser::ast::AstModule>,
     items: &mut Vec<CompletionItem>,
 ) {
@@ -971,22 +892,7 @@ fn collect_default_completions(
     }
 
     if let Some(ast) = ast {
-        collect_completion_items_from_ast(ast, items, None);
-    }
-
-    let module_name = uri_to_module_name(uri);
-    if let Ok(module) = crate::compile_to_module(source, &module_name) {
-        for func in module.functions() {
-            let bare = func.name.split("__").next().unwrap_or(&func.name);
-            if !bare.starts_with("__") {
-                push_completion(
-                    items,
-                    bare.to_owned(),
-                    3,
-                    Some(format!("def {}(...)", bare)),
-                );
-            }
-        }
+        collect_completion_items_from_ast(ast, items);
     }
 }
 
@@ -1018,6 +924,32 @@ impl LspState {
     pub fn close_document(&mut self, uri: &str) {
         self.documents.remove(uri);
         self.cached_diagnostics.borrow_mut().remove(uri);
+        self.cached_types.borrow_mut().remove(uri);
+    }
+
+    /// The types that the checker gives the local names of the document.
+    fn local_types(&self, uri: &str, source: &str) -> SharedTypes {
+        let hash = Self::fnv1a_64(source.as_bytes());
+        if let Some((cached, types)) = self.cached_types.borrow().get(uri) {
+            if *cached == hash {
+                return types.clone();
+            }
+        }
+        let path = uri_to_file_path(uri);
+        let types = SharedTypes::new(crate::local_types(source, path.as_deref()));
+        let entry = (hash, types.clone());
+        self.cached_types.borrow_mut().insert(uri.to_owned(), entry);
+        types
+    }
+
+    /// The local names of the document, which is `ast`.
+    fn local_names(
+        &self,
+        uri: &str,
+        source: &str,
+        ast: &crate::parser::ast::AstModule,
+    ) -> Vec<LocalName> {
+        local_names::local_names(ast, source, &self.local_types(uri, source))
     }
 
     /// Returns incremental query-engine statistics for diagnostics and parsing.
@@ -1120,6 +1052,14 @@ impl LspState {
 
         // 1. Try AST-based lookup (works even when lowering / type-check fails)
         if let Some(ast) = parse_source(source) {
+            // A local name hides anything else of that name.
+            let names = self.local_names(uri, source, &ast);
+            if local_names::is_value(&ast, source, ident, byte) {
+                if let Some(local) = local_names::resolve(&names, ident, byte) {
+                    return Some(local.hover());
+                }
+            }
+
             let mut effect_checker = crate::pass::effect_checker::EffectChecker::new(false);
             effect_checker.run(&ast);
             let source_warnings = crate::pass::find_source_warnings(&ast);
@@ -1263,7 +1203,7 @@ impl LspState {
                 if ta.name == ident {
                     return Some(format!(
                         "```iris\ntype {} = {}\n```",
-                        ident,
+                        ta.written_name(),
                         ast_type_str(&ta.ty)
                     ));
                 }
@@ -1283,40 +1223,6 @@ impl LspState {
                         params.join(", "),
                         ast_type_str(&ef.ret_ty)
                     ));
-                }
-            }
-
-            // Local variables — walk function bodies to find val/var bindings
-            let module_name = uri_to_module_name(uri);
-            let module = crate::compile_to_module(source, &module_name).ok();
-
-            for func in &ast.functions {
-                if let Some(info) =
-                    find_binding_in_block(&func.body, ident, byte, module.as_ref(), &func.name.name)
-                {
-                    return Some(info);
-                }
-            }
-
-            for impl_def in &ast.impls {
-                for func in &impl_def.methods {
-                    let mangled_name = if impl_def.trait_name.is_empty() {
-                        format!("{}__{}", impl_def.type_name, func.name.name)
-                    } else {
-                        format!(
-                            "{}__{}__{}",
-                            impl_def.trait_name, impl_def.type_name, func.name.name
-                        )
-                    };
-                    if let Some(info) = find_binding_in_block(
-                        &func.body,
-                        ident,
-                        byte,
-                        module.as_ref(),
-                        &mangled_name,
-                    ) {
-                        return Some(info);
-                    }
                 }
             }
 
@@ -1358,7 +1264,8 @@ impl LspState {
 
         // 5. Field access (obj.field) — only when the cursor is past a dot
         if let Some(ast) = parse_source(source) {
-            if let Some(info) = hover_field_access(source, &ast, line, character) {
+            let names = self.local_names(uri, source, &ast);
+            if let Some(info) = hover_field_access(source, &ast, &names, line, character) {
                 return Some(info);
             }
         }
@@ -1388,10 +1295,17 @@ impl LspState {
         let context = detect_completion_context(source, line, character);
         let (ast, _errors) = crate::compile_with_recovery(source);
         let mut items: Vec<CompletionItem> = Vec::new();
+        let names = self.local_names(uri, source, &ast);
+        let line_text = source.lines().nth(line).unwrap_or("");
+        let column = utf16_to_byte_offset(line_text, character);
+        let start = line_col_to_byte(source, line as u32, 0);
+        let byte = start + column as u32;
 
         match context {
             CompletionContext::DotAccess { ref target } => {
-                resolve_dot_access_completions(target, Some(&ast), &mut items);
+                let local = local_names::resolve(&names, target, byte);
+                let ty = local.and_then(|n| n.ty.as_deref());
+                resolve_dot_access_completions(target, ty, Some(&ast), &mut items);
             }
             CompletionContext::Bring => {
                 collect_bring_completions(&mut items);
@@ -1403,13 +1317,121 @@ impl LspState {
                 collect_trait_completions(Some(&ast), &mut items);
             }
             CompletionContext::Default => {
-                collect_default_completions(source, uri, Some(&ast), &mut items);
+                // The local names that can be used here, before anything of
+                // the same name; all of them if the cursor is in no function
+                // body, or in one that is not finished.
+                let methods = ast.impls.iter().flat_map(|i| &i.methods);
+                let mut functions = ast.functions.iter().chain(methods);
+                let in_function =
+                    functions.any(|f| f.body.span.start.0 < byte && byte <= f.body.span.end.0);
+                for name in &names {
+                    let meant = local_names::resolve(&names, &name.name, byte);
+                    if !in_function || meant.is_some_and(|n| n.at == name.at) {
+                        items.push(CompletionItem {
+                            label: name.name.clone(),
+                            kind: 6,
+                            detail: Some(name.detail()),
+                            filter_text: None,
+                            sort_text: Some(format!("0_{}", name.name)),
+                        });
+                    }
+                }
+                collect_default_completions(Some(&ast), &mut items);
             }
         }
 
         let mut seen = std::collections::HashSet::new();
         items.retain(|item| seen.insert(item.label.clone()));
         items
+    }
+
+    /// The names that brought files and the standard library offer for the word
+    /// at the position, as LSP items. Those of a module the program does not
+    /// bring yet add the `bring` line too. The flag says whether more letters
+    /// would find more.
+    fn brought_completions(
+        &self,
+        uri: &str,
+        line: usize,
+        character: usize,
+    ) -> (Vec<serde_json::Value>, bool) {
+        const MOST: usize = 300;
+        let nothing = (Vec::new(), false);
+        let Some(source) = self.documents.get(uri) else {
+            return nothing;
+        };
+        if !matches!(
+            detect_completion_context(source, line, character),
+            CompletionContext::Default | CompletionContext::TypeAnnotation
+        ) {
+            return nothing;
+        }
+        let text = source.lines().nth(line).unwrap_or("");
+        let before = &text[..utf16_to_byte_offset(text, character).min(text.len())];
+        let typed = before
+            .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("");
+        let (ast, _) = crate::compile_with_recovery(source);
+        let item = |offer: &library::Offer, from: &str, order: char| {
+            let mut item = serde_json::json!({
+                "label": offer.name,
+                "kind": offer.kind,
+                "detail": offer.signature,
+                "labelDetails": { "description": from },
+                "sortText": format!("{order}_{}", offer.name),
+            });
+            if let Some(docs) = &offer.docs {
+                item["documentation"] =
+                    serde_json::json!({ "kind": "markdown", "value": docs.trim() });
+            }
+            item
+        };
+        let mut items = Vec::new();
+        let base = uri_to_fs_path(uri);
+        let dir = base.as_deref().and_then(|p| Path::new(p).parent());
+        for bring in &ast.brings {
+            let crate::parser::ast::BringPath::File(rel) = &bring.path else {
+                continue;
+            };
+            let Some((_, brought)) = self.brought_file(dir, rel) else {
+                continue;
+            };
+            let (file, _) = crate::compile_with_recovery(&brought);
+            for offer in library::offers(&file) {
+                if library::fits(&offer.name, typed) {
+                    items.push(item(&offer, rel, '1'));
+                }
+            }
+        }
+        for (offer, module, missing) in library::matching(&ast, typed) {
+            let mut item = item(
+                offer,
+                &format!("std.{module}"),
+                if missing { '5' } else { '1' },
+            );
+            if missing {
+                let (line, text) = library::bring_line(source, &ast, module);
+                let at = serde_json::json!({ "line": line, "character": 0 });
+                item["additionalTextEdits"] =
+                    serde_json::json!([{ "range": { "start": at, "end": at }, "newText": text }]);
+            }
+            items.push(item);
+        }
+        let more = typed.len() < 3 || items.len() > MOST;
+        items.truncate(MOST);
+        (items, more)
+    }
+
+    /// The address and text of a brought file: as it is in the editor when it
+    /// is open there, or else on disk.
+    fn brought_file(&self, dir: Option<&Path>, rel: &str) -> Option<(String, String)> {
+        let path = dir?.join(rel);
+        let full = path.canonicalize().ok()?;
+        let uri = fs_path_to_uri(full.to_str()?);
+        let open = self.documents.get(&uri).cloned();
+        let text = open.or_else(|| std::fs::read_to_string(&path).ok())?;
+        Some((uri, text))
     }
 
     /// Returns the definition location for the identifier at the given position.
@@ -1426,62 +1448,41 @@ impl LspState {
 
         let ast = parse_source(source)?;
 
-        // 1. Search current file first.
+        // 1. A local name hides anything else of that name.
+        let names = self.local_names(uri, source, &ast);
+        if local_names::is_value(&ast, source, ident, byte) {
+            if let Some(local) = local_names::resolve(&names, ident, byte) {
+                let (sl, sc) = byte_to_lsp_pos(source, local.at.0);
+                let (el, ec) = byte_to_lsp_pos(source, local.at.1);
+                return Some((uri.to_owned(), sl, sc, el, ec));
+            }
+        }
+
+        // 2. Search the rest of the current file.
         if let Some(def_byte) = definition_byte_of(&ast, ident) {
             let (start_line, start_char) = byte_to_lsp_pos(source, def_byte);
             let end_char = start_char + ident.len() as u32;
             return Some((uri.to_owned(), start_line, start_char, start_line, end_char));
         }
 
-        // 2. Search function parameters (def foo(x: i64) — click on x).
-        if let Some((start_byte, end_byte)) = find_param_definition(&ast, ident) {
-            let (sl, sc) = byte_to_lsp_pos(source, start_byte);
-            let (el, ec) = byte_to_lsp_pos(source, end_byte);
-            return Some((uri.to_owned(), sl, sc, el, ec));
-        }
-
-        // 3. Search local variable bindings (val/var in function bodies).
-        if let Some(loc) = find_local_definition(&ast, ident, uri, source) {
-            return Some(loc);
-        }
-
-        // 4. Search each brought file.
+        // 3. Search each brought file.
         let base_path = uri_to_fs_path(uri);
         let base_dir = base_path
             .as_deref()
             .and_then(|p| std::path::Path::new(p).parent())
             .map(|p| p.to_path_buf());
 
-        for bring in &ast.brings {
-            let (brought_uri, brought_source_owned) = match &bring.path {
-                crate::parser::ast::BringPath::File(rel) => {
-                    // Resolve path relative to the base directory.
-                    let abs = base_dir.as_ref().map(|d| d.join(rel));
-                    let abs_str = abs
-                        .as_ref()
-                        .and_then(|p| p.canonicalize().ok())
-                        .and_then(|p| p.to_str().map(|s| s.to_owned()));
-                    let brought_uri = abs_str.as_deref().map(fs_path_to_uri).unwrap_or_default();
-                    // Prefer open document; fall back to disk.
-                    let src = if let Some(s) = self.documents.get(&brought_uri) {
-                        s.clone()
-                    } else {
-                        abs.as_ref()
-                            .and_then(|p| std::fs::read_to_string(p).ok())
-                            .unwrap_or_default()
-                    };
-                    (brought_uri, src)
-                }
-                crate::parser::ast::BringPath::Stdlib(name) => {
-                    // For stdlib brings, search the embedded stdlib source.
-                    let src = crate::stdlib::stdlib_source(name).unwrap_or("").to_owned();
-                    let brought_uri = format!("iris-stdlib:{}", name);
-                    (brought_uri, src)
-                }
-            };
-            if brought_source_owned.is_empty() {
-                continue;
-            }
+        let files = ast.brings.iter().filter_map(|bring| match &bring.path {
+            crate::parser::ast::BringPath::File(rel) => self.brought_file(base_dir.as_deref(), rel),
+            crate::parser::ast::BringPath::Stdlib(_) => None,
+        });
+        // The editor asks for the text of a standard module with
+        // `iris/librarySource`; the ending says what language it is.
+        let modules = library::brought(&ast).into_iter().filter_map(|(name, _)| {
+            let source = crate::stdlib::stdlib_source(&name)?;
+            Some((format!("iris-stdlib:/std/{name}.iris"), source.to_owned()))
+        });
+        for (brought_uri, brought_source_owned) in files.chain(modules) {
             if let Some(brought_ast) = parse_source(&brought_source_owned) {
                 if let Some(def_byte) = definition_byte_of(&brought_ast, ident) {
                     let (start_line, start_char) = byte_to_lsp_pos(&brought_source_owned, def_byte);
@@ -1902,177 +1903,43 @@ impl LspState {
         let Some(ast) = parse_source(source) else {
             return Vec::new();
         };
-        let mut hints = Vec::new();
-
-        // Compile the source to resolve all types!
-        let module_name = uri_to_module_name(uri);
-        let opt_module = crate::compile_to_module(source, &module_name).ok();
-
-        // Walk all function bodies looking for val/var bindings without explicit types.
-        for func in &ast.functions {
-            self.collect_inlay_hints_from_stmts(
-                &func.body.stmts,
-                source,
-                &mut hints,
-                opt_module.as_ref(),
-                &func.name.name,
-            );
-        }
-
-        hints
-    }
-
-    #[allow(clippy::only_used_in_recursion)]
-    fn collect_inlay_hints_from_stmts(
-        &self,
-        stmts: &[crate::parser::ast::AstStmt],
-        source: &str,
-        hints: &mut Vec<InlayHint>,
-        module: Option<&crate::ir::module::IrModule>,
-        ast_func_name: &str,
-    ) {
-        use crate::parser::ast::AstStmt;
-        for stmt in stmts {
-            match stmt {
-                AstStmt::Let { name, ty, .. } => {
-                    // Only add hint if no explicit type annotation
-                    if ty.is_none() {
-                        let (line, col) = byte_to_lsp_pos(source, name.span.end.0);
-                        let mut resolved_label = ": inferred".to_owned();
-
-                        if let Some(m) = module {
-                            if let Some(func) = m.functions().iter().find(|f| {
-                                let bare = f.name.split("__").next().unwrap_or(&f.name);
-                                bare == ast_func_name
-                            }) {
-                                let mut found_ty = None;
-                                // 1. Check block parameters
-                                for block in func.blocks() {
-                                    for param in &block.params {
-                                        if let Some(ref p_name) = param.name {
-                                            if p_name == &name.name {
-                                                found_ty = Some(param.ty.clone());
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if found_ty.is_some() {
-                                        break;
-                                    }
-                                }
-
-                                // 2. Check SpanTable for instruction result
-                                if found_ty.is_none() {
-                                    let byte_offset = name.span.start.0;
-                                    for block in func.blocks() {
-                                        for (idx, instr) in block.instrs.iter().enumerate() {
-                                            if let Some(span_byte) =
-                                                func.get_instr_span(block.id.0, idx)
-                                            {
-                                                if span_byte == byte_offset {
-                                                    if let Some(res_vid) = instr.result() {
-                                                        if let Some(ty) = func.value_type(res_vid) {
-                                                            found_ty = Some(ty.clone());
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if found_ty.is_some() {
-                                            break;
-                                        }
-                                    }
-                                }
-
-                                if let Some(ty) = found_ty {
-                                    resolved_label = format!(": {}", format_ir_type_for_lsp(&ty));
-                                }
-                            }
-                        }
-
-                        hints.push(InlayHint {
-                            line,
-                            character: col,
-                            label: resolved_label,
-                            kind: 1, // Type
-                        });
-                    }
-                }
-                AstStmt::While { body, .. } | AstStmt::Loop { body, .. } => {
-                    self.collect_inlay_hints_from_stmts(
-                        &body.stmts,
-                        source,
-                        hints,
-                        module,
-                        ast_func_name,
-                    );
-                }
-                AstStmt::ForRange { body, .. }
-                | AstStmt::ForEach { body, .. }
-                | AstStmt::ParFor { body, .. } => {
-                    self.collect_inlay_hints_from_stmts(
-                        &body.stmts,
-                        source,
-                        hints,
-                        module,
-                        ast_func_name,
-                    );
-                }
-                AstStmt::Spawn { body, .. } => {
-                    self.collect_inlay_hints_from_stmts(body, source, hints, module, ast_func_name);
-                }
-                _ => {}
-            }
-        }
+        // Bindings without a type of their own, where the checker knows it.
+        let names = self.local_names(uri, source, &ast);
+        let hint = |name: &LocalName| {
+            let binding = matches!(name.by, BoundBy::Val | BoundBy::Var) && !name.annotated;
+            let ty = name.ty.as_ref().filter(|_| binding)?;
+            let (line, character) = byte_to_lsp_pos(source, name.at.1);
+            Some(InlayHint {
+                line,
+                character,
+                label: format!(": {ty}"),
+                kind: 1, // Type
+            })
+        };
+        names.iter().filter_map(hint).collect()
     }
 
     // ------------------------------------------------------------------
     // Find references
     // ------------------------------------------------------------------
 
-    /// Finds all occurrences of the identifier at (line, character) in the document.
-    /// Returns Vec<(start_line, start_col, end_line, end_col)>.
+    /// Finds where the document writes the name at (line, character) with the
+    /// same meaning: a local name's uses in its scope, or every use that is
+    /// not of a local name. Returns Vec<(start_line, start_col, end_line, end_col)>.
     pub fn references(&self, uri: &str, line: u32, character: u32) -> Vec<(u32, u32, u32, u32)> {
-        let Some(source) = self.documents.get(uri) else {
-            return Vec::new();
-        };
-        let byte = line_col_to_byte(source, line, character);
-        let Some(target) = ident_at_byte(source, byte) else {
-            return Vec::new();
-        };
-        let mut refs = Vec::new();
-
-        // Simple text-based reference search: find all occurrences of the identifier
-        // bounded by non-identifier characters.
-        let target_bytes = target.as_bytes();
-        let src_bytes = source.as_bytes();
-        let mut i = 0usize;
-        while i < src_bytes.len() {
-            if i + target_bytes.len() <= src_bytes.len()
-                && &src_bytes[i..i + target_bytes.len()] == target_bytes
-            {
-                // Check boundaries
-                let before_ok = i == 0 || !is_ident_char(src_bytes[i - 1]);
-                let after_ok = i + target_bytes.len() >= src_bytes.len()
-                    || !is_ident_char(src_bytes[i + target_bytes.len()]);
-                if before_ok && after_ok {
-                    let (sl, sc) = byte_to_lsp_pos(source, i as u32);
-                    let (el, ec) = byte_to_lsp_pos(source, (i + target_bytes.len()) as u32);
-                    refs.push((sl, sc, el, ec));
-                }
-            }
-            i += 1;
-        }
-
-        refs
+        let found = self.rename(uri, line, character, "");
+        found
+            .into_iter()
+            .map(|(sl, sc, el, ec, _)| (sl, sc, el, ec))
+            .collect()
     }
 
     // ------------------------------------------------------------------
     // Rename
     // ------------------------------------------------------------------
 
-    /// Renames all occurrences of the identifier at (line, character) to `new_name`.
+    /// Renames the name at (line, character) to `new_name`, everywhere it is
+    /// written with the same meaning.
     /// Returns Vec<(start_line, start_col, end_line, end_col, new_text)>.
     pub fn rename(
         &self,
@@ -2081,10 +1948,25 @@ impl LspState {
         character: u32,
         new_name: &str,
     ) -> Vec<(u32, u32, u32, u32, String)> {
-        let refs = self.references(uri, line, character);
-        refs.into_iter()
-            .map(|(sl, sc, el, ec)| (sl, sc, el, ec, new_name.to_owned()))
-            .collect()
+        let Some(source) = self.documents.get(uri) else {
+            return Vec::new();
+        };
+        let byte = line_col_to_byte(source, line, character);
+        let Some(name) = ident_at_byte(source, byte) else {
+            return Vec::new();
+        };
+        // Without a tree there is no telling what a name means.
+        let Some(ast) = parse_source(source) else {
+            return Vec::new();
+        };
+        let names = self.local_names(uri, source, &ast);
+        let edit = |m: local_names::Mention| {
+            let (sl, sc) = byte_to_lsp_pos(source, m.at.0);
+            let (el, ec) = byte_to_lsp_pos(source, m.at.1);
+            (sl, sc, el, ec, m.renamed(name, new_name))
+        };
+        let mentions = local_names::mentions(&ast, source, &names, name, byte);
+        mentions.into_iter().map(edit).collect()
     }
 
     // ------------------------------------------------------------------
@@ -2162,6 +2044,10 @@ impl LspState {
                     fixes: Vec::new(),
                     related: Vec::new(),
                 });
+            }
+
+            for warning in crate::pass::binding_checker::copied_writes(&ast) {
+                diags.push(lsp_diagnostic_from(source, &warning));
             }
 
             // ── Best-practice diagnostics ──
@@ -2328,7 +2214,13 @@ impl LspState {
             return data;
         };
         use crate::parser::lexer::{Lexer, Token};
-        let spanned_tokens = match Lexer::new(source).tokenize() {
+        let Ok(processed) = crate::preprocessor::Preprocessor::new().process_full(source, uri)
+        else {
+            return data;
+        };
+        // Highlight a macro use once, even if it expands into several tokens
+        // with identical spans. The AST below still needs the expanded form.
+        let spanned_tokens = match Lexer::new(&processed.text).tokenize() {
             Ok(t) => t,
             Err(_) => return data,
         };
@@ -2344,7 +2236,7 @@ impl LspState {
         let mut unnecessary_spans = Vec::new();
         let mut unsafe_spans = Vec::new();
 
-        if let Some(ast) = parse_source(source) {
+        if let Some(ast) = parse_processed(&processed) {
             for func in &ast.functions {
                 function_names.insert(func.name.name.clone());
                 if func.is_async {
@@ -2394,7 +2286,6 @@ impl LspState {
             if start_byte >= end_byte {
                 continue;
             }
-            let length = end_byte - start_byte;
             let (line, col) = byte_to_lsp_pos(source, start_byte);
 
             let (token_type, mut token_modifiers) = match tok {
@@ -2462,7 +2353,7 @@ impl LspState {
                 | Token::Str
                 | Token::Tensor => (1, 0),
 
-                Token::IntLit(_) | Token::FloatLit(_) => (9, 0),
+                Token::IntLit(_) | Token::TwoTo63 | Token::BigInt(_) | Token::FloatLit(_) => (9, 0),
 
                 Token::StringLit(_) | Token::FStringLit(_) => (10, 0),
 
@@ -2542,7 +2433,22 @@ impl LspState {
                 token_modifiers |= 1 << 4;
             }
 
-            raw_tokens.push((line, col, length, token_type, token_modifiers));
+            // LSP positions and lengths use UTF-16. Emit one range per line
+            // so clients need no multiline token support.
+            let text = &source[start_byte as usize..end_byte as usize];
+            for (offset, part) in text.lines().enumerate() {
+                if !part.is_empty() {
+                    let length = part.encode_utf16().count() as u32;
+                    let start = if offset == 0 { col } else { 0 };
+                    raw_tokens.push((
+                        line + offset as u32,
+                        start,
+                        length,
+                        token_type,
+                        token_modifiers,
+                    ));
+                }
+            }
         }
 
         raw_tokens.sort_by(|a, b| {
@@ -2855,11 +2761,91 @@ mod tests {
     }
 
     #[test]
-    fn math_builtin_hover_is_generic_over_the_float_type() {
+    fn math_builtin_hover_shows_the_type_the_compiler_takes() {
         let s = state_with("def f(x: f64) -> f64 { sqrt(x) }");
         let text = s.hover(URI, 0, 24).expect("hover on `sqrt`");
-        assert!(text.contains("F is f64 or f32"), "{text}");
+        assert!(text.contains("def sqrt(x: f64) -> f64"), "{text}");
         assert!(!text.contains("x: f32"), "{text}");
+    }
+
+    /// How many arguments a documented `def name(..)` line takes: the fewest
+    /// and the most. `args...` and `prompt?` can be left out.
+    fn documented_arguments(name: &str) -> Option<(usize, usize)> {
+        let doc = builtin_hover(name)?;
+        let start = doc.find(&format!("def {name}("))? + 5 + name.len();
+        let (mut depth, mut end) = (0i32, start);
+        let mut params = vec![String::new()];
+        for (at, c) in doc[start..].char_indices() {
+            match c {
+                ')' if depth == 0 => {
+                    end = start + at;
+                    break;
+                }
+                ',' if depth == 0 => {
+                    params.push(String::new());
+                    continue;
+                }
+                '(' | '[' | '<' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                '>' if !doc[..start + at].ends_with('-') => depth -= 1,
+                _ => {}
+            }
+            params.last_mut()?.push(c);
+        }
+        if end == start {
+            return Some((0, 0));
+        }
+        let open = params.iter().any(|p| p.contains("..."));
+        let needed = params
+            .iter()
+            .filter(|p| !p.contains("...") && !p.contains('?'));
+        Some((needed.count(), if open { usize::MAX } else { params.len() }))
+    }
+
+    /// What the editor offers, the compiler must know, and take with as many
+    /// arguments as the editor shows.
+    #[test]
+    fn offered_builtins_exist_with_their_documented_arguments() {
+        // Words with a meaning of their own that the lexer reads as names.
+        let words = "task handle where self Self mut and or not unit layer input output \
+                     option result chan mutex sparse";
+        let mut wrong = Vec::new();
+        for name in builtin_function_names() {
+            if words.split(' ').any(|word| word == *name) {
+                continue;
+            }
+            let source = format!("def main() -> i64 {{\n    {name}()\n    return 0\n}}\n");
+            let shown = documented_arguments(name);
+            let Err(error) = crate::compile_to_module(&source, "offered") else {
+                if shown.is_some_and(|(least, _)| least > 0) {
+                    wrong.push(format!("{name}: documented with arguments, takes none"));
+                }
+                continue;
+            };
+            let error = error.to_string();
+            if error.contains(&format!("cannot find `{name}`")) {
+                wrong.push(format!("{name}: the compiler does not know it"));
+            }
+            let (Some((least, most)), Some(at)) = (shown, error.find("` takes ")) else {
+                continue;
+            };
+            let count = error[at + 8..].split(" argument").next().unwrap_or("");
+            let takes: Vec<usize> = count
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            let (Some(first), Some(last)) = (takes.first(), takes.last()) else {
+                continue;
+            };
+            let more = count.contains("or more") || count.contains("at least");
+            let last = if more { usize::MAX } else { *last };
+            if (least, most) != (*first, last) {
+                wrong.push(format!(
+                    "{name}: documented with {least} to {most}, takes {count}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
@@ -2963,6 +2949,49 @@ mod tests {
     }
 
     // ── document symbols ─────────────────────────────────────────────────────
+
+    #[test]
+    fn editor_uses_active_branch_and_highlights_each_macro_use_once() {
+        let src = "#define SIZE 1 + 2\n#ifdef SIZE\ndef enabled() -> i64 { SIZE }\n\
+                   #else\ndef disabled() -> i64 { 0 }\n#endif\n";
+        let s = state_with(src);
+        let symbols = s.document_symbols(URI);
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].0, "enabled");
+        assert_eq!(symbols[0].2, 2);
+        let tokens = s.semantic_tokens(URI);
+        assert_eq!(tokens[0], 2);
+        assert_eq!(
+            tokens
+                .as_chunks::<5>()
+                .0
+                .iter()
+                .filter(|t| t[2] == 4)
+                .count(),
+            1
+        );
+        assert!(tokens
+            .as_chunks::<5>()
+            .0
+            .iter()
+            .skip(1)
+            .all(|t| t[0] == 0 && t[1] > 0));
+    }
+
+    #[test]
+    fn semantic_strings_use_utf16_lengths_and_split_at_line_endings() {
+        let s = state_with("def message() -> str { \"é🌒\r\n\r\nend\" }");
+        let tokens = s.semantic_tokens(URI);
+        let strings: Vec<_> = tokens
+            .as_chunks::<5>()
+            .0
+            .iter()
+            .filter(|t| t[3] == 10)
+            .collect();
+        assert_eq!(strings.len(), 2);
+        assert_eq!(strings[0][2], 4); // opening quote, é, surrogate pair
+        assert_eq!(&strings[1][..3], &[2, 0, 4]); // end and closing quote
+    }
 
     #[test]
     fn document_symbols_finds_function() {
@@ -3257,9 +3286,17 @@ fn percent_decode(s: &str) -> String {
 }
 
 fn parse_source(source: &str) -> Option<crate::parser::ast::AstModule> {
-    use crate::parser::lexer::Lexer;
+    let processed = crate::preprocessor::Preprocessor::new()
+        .process_full(source, "<editor>")
+        .ok()?;
+    parse_processed(&processed)
+}
+
+fn parse_processed(
+    processed: &crate::preprocessor::Processed,
+) -> Option<crate::parser::ast::AstModule> {
     use crate::parser::parse::Parser;
-    let tokens = Lexer::new(source).tokenize().ok()?;
+    let tokens = processed.tokenize().ok()?;
     Parser::new(&tokens).parse_module().ok()
 }
 
@@ -3434,7 +3471,6 @@ fn completion_detail_for(label: &str) -> Option<&'static str> {
 fn collect_completion_items_from_ast(
     ast: &crate::parser::ast::AstModule,
     items: &mut Vec<CompletionItem>,
-    module: Option<&crate::ir::module::IrModule>,
 ) {
     for func in &ast.functions {
         push_completion(
@@ -3443,15 +3479,6 @@ fn collect_completion_items_from_ast(
             3,
             Some(format!("def {}(...)", func.name.name)),
         );
-        for param in &func.params {
-            push_completion(
-                items,
-                param.name.name.clone(),
-                6,
-                Some(format!("parameter: {}", ast_type_str(&param.ty))),
-            );
-        }
-        collect_completion_items_from_stmts(&func.body.stmts, items, module, &func.name.name);
     }
     for s in &ast.structs {
         push_completion(
@@ -3523,21 +3550,12 @@ fn collect_completion_items_from_ast(
     }
     for imp in &ast.impls {
         for method in &imp.methods {
-            let mangled_name = if imp.trait_name.is_empty() {
-                format!("{}__{}", imp.type_name, method.name.name)
-            } else {
-                format!(
-                    "{}__{}__{}",
-                    imp.trait_name, imp.type_name, method.name.name
-                )
-            };
             push_completion(
                 items,
                 method.name.name.clone(),
                 2,
                 Some(format!("impl method {}(...)", method.name.name)),
             );
-            collect_completion_items_from_stmts(&method.body.stmts, items, module, &mangled_name);
         }
     }
     for m in &ast.models {
@@ -3580,469 +3598,6 @@ fn collect_completion_items_from_ast(
             Some(format!("extern def {}(...)", ef.name.name)),
         );
     }
-}
-
-fn collect_completion_items_from_stmts(
-    stmts: &[crate::parser::ast::AstStmt],
-    items: &mut Vec<CompletionItem>,
-    module: Option<&crate::ir::module::IrModule>,
-    func_name: &str,
-) {
-    use crate::parser::ast::AstStmt;
-    for stmt in stmts {
-        match stmt {
-            AstStmt::Let {
-                name,
-                ty,
-                init,
-                is_var,
-                span,
-                ..
-            } => {
-                let mut ty_str =
-                    resolve_local_var_type(module, func_name, &name.name, span.start.0, None);
-                if ty_str.is_none() {
-                    ty_str = ty.as_ref().map(ast_type_str);
-                }
-                if ty_str.is_none() {
-                    ty_str = infer_ast_expr_type(init);
-                }
-                let resolved_ty = ty_str.unwrap_or_else(|| "inferred".to_owned());
-                let binding_kind = if *is_var { "var" } else { "val" };
-
-                push_completion(
-                    items,
-                    name.name.clone(),
-                    6, // Variable kind
-                    Some(format!("{}: {}", binding_kind, resolved_ty)),
-                );
-            }
-            AstStmt::LetTuple {
-                names,
-                init,
-                is_var,
-                span,
-                ..
-            } => {
-                for (i, name) in names.iter().enumerate() {
-                    let mut ty_str = resolve_local_var_type(
-                        module,
-                        func_name,
-                        &name.name,
-                        span.start.0,
-                        Some(i),
-                    );
-                    if ty_str.is_none() {
-                        if let crate::parser::ast::AstExpr::Tuple { elements, .. } = init.as_ref() {
-                            if let Some(el) = elements.get(i) {
-                                ty_str = infer_ast_expr_type(el);
-                            }
-                        }
-                    }
-                    let resolved_ty = ty_str.unwrap_or_else(|| "inferred".to_owned());
-                    let binding_kind = if *is_var { "var" } else { "val" };
-
-                    push_completion(
-                        items,
-                        name.name.clone(),
-                        6,
-                        Some(format!("{}: {}", binding_kind, resolved_ty)),
-                    );
-                }
-            }
-            AstStmt::ForRange { var, body, .. } | AstStmt::ParFor { var, body, .. } => {
-                push_completion(items, var.name.clone(), 6, Some("val: i64".to_owned()));
-                collect_completion_items_from_stmts(&body.stmts, items, module, func_name);
-            }
-            AstStmt::ForEach {
-                var, body, span, ..
-            } => {
-                let ty_str =
-                    resolve_local_var_type(module, func_name, &var.name, span.start.0, None)
-                        .unwrap_or_else(|| "inferred".to_owned());
-                push_completion(items, var.name.clone(), 6, Some(format!("val: {}", ty_str)));
-                collect_completion_items_from_stmts(&body.stmts, items, module, func_name);
-            }
-            AstStmt::While { body, .. } | AstStmt::Loop { body, .. } => {
-                collect_completion_items_from_stmts(&body.stmts, items, module, func_name);
-            }
-            AstStmt::Spawn { body, .. } => {
-                collect_completion_items_from_stmts(body, items, module, func_name);
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Searches function parameters for a matching name.
-/// Returns `(start_byte, end_byte)` of the parameter name if found.
-fn find_param_definition(ast: &crate::parser::ast::AstModule, name: &str) -> Option<(u32, u32)> {
-    for func in &ast.functions {
-        for param in &func.params {
-            if param.name.name == name {
-                return Some((param.name.span.start.0, param.name.span.end.0));
-            }
-        }
-    }
-    for imp in &ast.impls {
-        for method in &imp.methods {
-            for param in &method.params {
-                if param.name.name == name {
-                    return Some((param.name.span.start.0, param.name.span.end.0));
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Recursively search statements for a local variable binding matching `name`.
-/// Returns `(start_byte, end_byte)` of the binding name if found.
-/// Depth-first search so innermost (most recently shadowed) binding wins.
-fn find_local_in_stmts(stmts: &[crate::parser::ast::AstStmt], name: &str) -> Option<(u32, u32)> {
-    use crate::parser::ast::AstStmt;
-    for stmt in stmts {
-        match stmt {
-            AstStmt::Let {
-                name: ident, init, ..
-            } => {
-                if ident.name == name {
-                    return Some((ident.span.start.0, ident.span.end.0));
-                }
-                if let Some(found) = find_local_in_expr(init, name) {
-                    return Some(found);
-                }
-            }
-            AstStmt::LetTuple { names, init, .. } => {
-                for n in names {
-                    if n.name == name {
-                        return Some((n.span.start.0, n.span.end.0));
-                    }
-                }
-                if let Some(found) = find_local_in_expr(init, name) {
-                    return Some(found);
-                }
-            }
-            AstStmt::ForRange {
-                var,
-                start,
-                end,
-                body,
-                ..
-            }
-            | AstStmt::ParFor {
-                var,
-                start,
-                end,
-                body,
-                ..
-            } => {
-                if var.name == name {
-                    return Some((var.span.start.0, var.span.end.0));
-                }
-                if let Some(found) = find_local_in_expr(start, name) {
-                    return Some(found);
-                }
-                if let Some(found) = find_local_in_expr(end, name) {
-                    return Some(found);
-                }
-                if let Some(found) = find_local_in_stmts(&body.stmts, name) {
-                    return Some(found);
-                }
-            }
-            AstStmt::ForEach {
-                var, iter, body, ..
-            } => {
-                if var.name == name {
-                    return Some((var.span.start.0, var.span.end.0));
-                }
-                if let Some(found) = find_local_in_expr(iter, name) {
-                    return Some(found);
-                }
-                if let Some(found) = find_local_in_stmts(&body.stmts, name) {
-                    return Some(found);
-                }
-            }
-            AstStmt::While { cond, body, .. } => {
-                if let Some(found) = find_local_in_expr(cond, name) {
-                    return Some(found);
-                }
-                if let Some(found) = find_local_in_stmts(&body.stmts, name) {
-                    return Some(found);
-                }
-            }
-            AstStmt::Loop { body, .. } => {
-                if let Some(found) = find_local_in_stmts(&body.stmts, name) {
-                    return Some(found);
-                }
-            }
-            AstStmt::Spawn { body, .. } => {
-                if let Some(found) = find_local_in_stmts(body, name) {
-                    return Some(found);
-                }
-            }
-            AstStmt::Expr(expr) => {
-                if let Some(found) = find_local_in_expr(expr, name) {
-                    return Some(found);
-                }
-            }
-            AstStmt::Assign { target, value, .. } => {
-                if let Some(found) = find_local_in_expr(target, name) {
-                    return Some(found);
-                }
-                if let Some(found) = find_local_in_expr(value, name) {
-                    return Some(found);
-                }
-            }
-            AstStmt::Return { value, .. } => {
-                if let Some(v) = value {
-                    if let Some(found) = find_local_in_expr(v, name) {
-                        return Some(found);
-                    }
-                }
-            }
-            AstStmt::MaskStmt { body, .. } => {
-                if let Some(found) = find_local_in_stmts(&body.stmts, name) {
-                    return Some(found);
-                }
-            }
-            AstStmt::HandleStmt { expr, .. } => {
-                if let Some(found) = find_local_in_expr(expr, name) {
-                    return Some(found);
-                }
-            }
-            AstStmt::Defer { expr, .. } => {
-                if let Some(found) = find_local_in_expr(expr, name) {
-                    return Some(found);
-                }
-            }
-            AstStmt::Yield { expr, .. } => {
-                return find_local_in_expr(expr, name);
-            }
-            AstStmt::Select { arms, default, .. } => {
-                for arm in arms {
-                    if let Some(found) = find_local_in_expr(&arm.channel, name) {
-                        return Some(found);
-                    }
-                    if let Some(found) = find_local_in_stmts(&arm.body.stmts, name) {
-                        return Some(found);
-                    }
-                }
-                if let Some(d) = default {
-                    if let Some(found) = find_local_in_stmts(&d.stmts, name) {
-                        return Some(found);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Recursively search expressions for local variable bindings (e.g. in if/block expressions).
-fn find_local_in_expr(expr: &crate::parser::ast::AstExpr, name: &str) -> Option<(u32, u32)> {
-    use crate::parser::ast::AstExpr;
-    match expr {
-        AstExpr::Block(block) => find_local_in_stmts(&block.stmts, name),
-        AstExpr::If {
-            then_block,
-            else_block,
-            cond,
-            ..
-        } => {
-            if let Some(found) = find_local_in_expr(cond, name) {
-                return Some(found);
-            }
-            if let Some(found) = find_local_in_stmts(&then_block.stmts, name) {
-                return Some(found);
-            }
-            if let Some(else_b) = else_block {
-                if let Some(found) = find_local_in_stmts(&else_b.stmts, name) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        AstExpr::Lambda { params, body, .. } => {
-            for param in params {
-                if param.name.name == name {
-                    return Some((param.name.span.start.0, param.name.span.end.0));
-                }
-            }
-            find_local_in_expr(body, name)
-        }
-        AstExpr::When {
-            scrutinee, arms, ..
-        } => {
-            if let Some(found) = find_local_in_expr(scrutinee, name) {
-                return Some(found);
-            }
-            for arm in arms {
-                if let Some(found) = find_local_in_expr(&arm.body, name) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        AstExpr::TryCatch {
-            body, catch_body, ..
-        } => {
-            if let Some(found) = find_local_in_expr(body, name) {
-                return Some(found);
-            }
-            // catch_param is a string, not a binding with span — skip
-            find_local_in_expr(catch_body, name)
-        }
-        AstExpr::BinOp { lhs, rhs, .. } => {
-            if let Some(found) = find_local_in_expr(lhs, name) {
-                return Some(found);
-            }
-            find_local_in_expr(rhs, name)
-        }
-        AstExpr::UnaryOp { expr, .. } => find_local_in_expr(expr, name),
-        AstExpr::Call { args, .. } => {
-            for arg in args {
-                if let Some(found) = find_local_in_expr(arg, name) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        AstExpr::Index { base, indices, .. } => {
-            if let Some(found) = find_local_in_expr(base, name) {
-                return Some(found);
-            }
-            for idx in indices {
-                if let Some(found) = find_local_in_expr(idx, name) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        AstExpr::Cast { expr, .. } => find_local_in_expr(expr, name),
-        AstExpr::StructLit { fields, spread, .. } => {
-            for (_, val) in fields {
-                if let Some(found) = find_local_in_expr(val, name) {
-                    return Some(found);
-                }
-            }
-            if let Some(s) = spread {
-                find_local_in_expr(s, name)
-            } else {
-                None
-            }
-        }
-        AstExpr::FieldAccess { base, .. } => find_local_in_expr(base, name),
-        AstExpr::Tuple { elements, .. } => {
-            for elem in elements {
-                if let Some(found) = find_local_in_expr(elem, name) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        AstExpr::TupleIndex { base, .. } => find_local_in_expr(base, name),
-        AstExpr::ArrayLit { elems, .. } => {
-            for elem in elems {
-                if let Some(found) = find_local_in_expr(elem, name) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        AstExpr::MethodCall { base, args, .. } => {
-            if let Some(found) = find_local_in_expr(base, name) {
-                return Some(found);
-            }
-            for arg in args {
-                if let Some(found) = find_local_in_expr(arg, name) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        AstExpr::MapLiteral { entries, .. } => {
-            for (k, v) in entries {
-                if let Some(found) = find_local_in_expr(k, name) {
-                    return Some(found);
-                }
-                if let Some(found) = find_local_in_expr(v, name) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        AstExpr::Mask { body, .. } => find_local_in_stmts(&body.stmts, name),
-        AstExpr::Handle { expr, .. } => find_local_in_expr(expr, name),
-        AstExpr::NullCoal { expr, default, .. } => {
-            if let Some(found) = find_local_in_expr(expr, name) {
-                return Some(found);
-            }
-            find_local_in_expr(default, name)
-        }
-        AstExpr::Await { expr, .. } => find_local_in_expr(expr, name),
-        AstExpr::Try { expr, .. } => find_local_in_expr(expr, name),
-        AstExpr::Ref { expr, .. }
-        | AstExpr::RefMut { expr, .. }
-        | AstExpr::Deref { expr, .. }
-        | AstExpr::Move { expr, .. } => find_local_in_expr(expr, name),
-        AstExpr::Unsafe { body, .. } => find_local_in_expr(body, name),
-        AstExpr::Raise { args, .. } => {
-            for a in args {
-                if let Some(found) = find_local_in_expr(a, name) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-/// Searches the AST for a local variable binding (val/var) with the given name.
-/// Returns `(uri, range)` if found, where range is `(start_line, start_char, end_line, end_char)`.
-/// Depth-first search ensures the innermost (most recently shadowed) binding wins.
-fn find_local_definition(
-    ast: &crate::parser::ast::AstModule,
-    name: &str,
-    uri: &str,
-    source: &str,
-) -> Option<(String, u32, u32, u32, u32)> {
-    // Search function bodies (innermost-first via depth-first traversal)
-    for func in &ast.functions {
-        if let Some((start_byte, end_byte)) = find_local_in_stmts(&func.body.stmts, name) {
-            let (sl, sc) = byte_to_lsp_pos(source, start_byte);
-            let (el, ec) = byte_to_lsp_pos(source, end_byte);
-            return Some((uri.to_owned(), sl, sc, el, ec));
-        }
-        // Also check tail expression
-        if let Some(tail) = &func.body.tail {
-            if let Some((start_byte, end_byte)) = find_local_in_expr(tail, name) {
-                let (sl, sc) = byte_to_lsp_pos(source, start_byte);
-                let (el, ec) = byte_to_lsp_pos(source, end_byte);
-                return Some((uri.to_owned(), sl, sc, el, ec));
-            }
-        }
-    }
-    // Search impl method bodies
-    for imp in &ast.impls {
-        for method in &imp.methods {
-            if let Some((start_byte, end_byte)) = find_local_in_stmts(&method.body.stmts, name) {
-                let (sl, sc) = byte_to_lsp_pos(source, start_byte);
-                let (el, ec) = byte_to_lsp_pos(source, end_byte);
-                return Some((uri.to_owned(), sl, sc, el, ec));
-            }
-            if let Some(tail) = &method.body.tail {
-                if let Some((start_byte, end_byte)) = find_local_in_expr(tail, name) {
-                    let (sl, sc) = byte_to_lsp_pos(source, start_byte);
-                    let (el, ec) = byte_to_lsp_pos(source, end_byte);
-                    return Some((uri.to_owned(), sl, sc, el, ec));
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Finds the byte offset of the definition of `name` in the AST.
@@ -4173,11 +3728,7 @@ fn format_generic_param(param: &crate::parser::ast::AstGenericParam) -> String {
     }
 }
 
-fn format_function_hover(
-    func: &crate::parser::ast::AstFunction,
-    inferred: Option<&crate::pass::effect_registry::EffectRow>,
-    contains_unsafe: bool,
-) -> String {
+fn function_signature(func: &crate::parser::ast::AstFunction) -> String {
     let params = func
         .params
         .iter()
@@ -4209,7 +3760,7 @@ fn format_function_hover(
     if func.is_async {
         modifiers.push_str("async ");
     }
-    let signature = format!(
+    format!(
         "{}def {}{}({}) -> {}{}",
         modifiers,
         func.name.name,
@@ -4217,7 +3768,15 @@ fn format_function_hover(
         params,
         ast_type_str(&func.return_ty),
         format_effect_clause(&func.effects)
-    );
+    )
+}
+
+fn format_function_hover(
+    func: &crate::parser::ast::AstFunction,
+    inferred: Option<&crate::pass::effect_registry::EffectRow>,
+    contains_unsafe: bool,
+) -> String {
+    let signature = function_signature(func);
     let declared = if func.effects.is_empty() {
         "inferred".to_owned()
     } else {
@@ -4312,14 +3871,8 @@ fn hover_brought_stdlib_symbol(
     module: &crate::parser::ast::AstModule,
     ident: &str,
 ) -> Option<String> {
-    use crate::parser::ast::BringPath;
-
-    for bring in &module.brings {
-        let BringPath::Stdlib(module_name) = &bring.path else {
-            continue;
-        };
-        if bring
-            .items
+    for (module_name, asked) in &library::brought(module) {
+        if asked
             .as_ref()
             .is_some_and(|items| !items.iter().any(|item| item == ident))
         {
@@ -4525,70 +4078,6 @@ fn find_call_context(source: &str, line: u32, character: u32) -> Option<(String,
 // Hover helpers
 // ---------------------------------------------------------------------------
 
-fn resolve_local_var_type(
-    module: Option<&crate::ir::module::IrModule>,
-    func_name: &str,
-    var_name: &str,
-    def_byte_offset: u32,
-    tuple_index: Option<usize>,
-) -> Option<String> {
-    let m = module?;
-    let func = m
-        .functions()
-        .iter()
-        .find(|f| f.name == func_name || f.name.ends_with(&format!("__{}", func_name)))?;
-
-    let mut found_ty = None;
-    // 1. Check block parameters
-    for block in func.blocks() {
-        for param in &block.params {
-            if let Some(ref p_name) = param.name {
-                if p_name == var_name {
-                    found_ty = Some(param.ty.clone());
-                    break;
-                }
-            }
-        }
-        if found_ty.is_some() {
-            break;
-        }
-    }
-
-    // 2. Check SpanTable for instruction result
-    if found_ty.is_none() {
-        for block in func.blocks() {
-            for (idx, instr) in block.instrs.iter().enumerate() {
-                if let Some(span_byte) = func.get_instr_span(block.id.0, idx) {
-                    if span_byte == def_byte_offset {
-                        if let Some(t_idx) = tuple_index {
-                            if let crate::ir::instr::IrInstr::GetElement { result, index, .. } =
-                                instr
-                            {
-                                if *index == t_idx {
-                                    if let Some(ty) = func.value_type(*result) {
-                                        found_ty = Some(ty.clone());
-                                        break;
-                                    }
-                                }
-                            }
-                        } else if let Some(res_vid) = instr.result() {
-                            if let Some(ty) = func.value_type(res_vid) {
-                                found_ty = Some(ty.clone());
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            if found_ty.is_some() {
-                break;
-            }
-        }
-    }
-
-    found_ty.map(|ty| format_ir_type_for_lsp(&ty))
-}
-
 fn infer_ast_expr_type(expr: &crate::parser::ast::AstExpr) -> Option<String> {
     use crate::parser::ast::AstExpr;
     match expr {
@@ -4631,160 +4120,22 @@ fn infer_ast_expr_type(expr: &crate::parser::ast::AstExpr) -> Option<String> {
     }
 }
 
-/// Searches a block (and nested blocks) for a val/var binding matching `name`
-/// whose span encompasses the cursor `byte` position.
-fn find_binding_in_block(
-    block: &crate::parser::ast::AstBlock,
-    name: &str,
-    _byte: u32,
-    module: Option<&crate::ir::module::IrModule>,
-    func_name: &str,
-) -> Option<String> {
-    for stmt in &block.stmts {
-        match stmt {
-            crate::parser::ast::AstStmt::Let {
-                name: ident,
-                ty,
-                init,
-                is_var,
-                span,
-                ..
-            } => {
-                if ident.name == name {
-                    let mut ty_str =
-                        resolve_local_var_type(module, func_name, &ident.name, span.start.0, None);
-                    if ty_str.is_none() {
-                        ty_str = ty.as_ref().map(ast_type_str);
-                    }
-                    if ty_str.is_none() {
-                        ty_str = infer_ast_expr_type(init);
-                    }
-                    let resolved_ty = ty_str.unwrap_or_else(|| "inferred".to_owned());
-
-                    if *is_var {
-                        return Some(format!(
-                            "```iris\nvar {}: {}\n```\n**Mutable local variable**\n`{}` is a mutable variable of type `{}`.\nIts value can be reassigned or modified using assignment (`{} = value`).",
-                            name, resolved_ty, name, resolved_ty, name
-                        ));
-                    } else {
-                        return Some(format!(
-                            "```iris\nval {}: {}\n```\n**Immutable local binding**\n`{}` is an immutable binding of type `{}`.\nOnce bound, its value cannot be reassigned or modified.",
-                            name, resolved_ty, name, resolved_ty
-                        ));
-                    }
-                }
-            }
-            crate::parser::ast::AstStmt::LetTuple {
-                names,
-                init,
-                is_var,
-                span,
-                ..
-            } => {
-                for (i, n) in names.iter().enumerate() {
-                    if n.name == name {
-                        let mut ty_str = resolve_local_var_type(
-                            module,
-                            func_name,
-                            &n.name,
-                            span.start.0,
-                            Some(i),
-                        );
-                        if ty_str.is_none() {
-                            if let crate::parser::ast::AstExpr::Tuple { elements, .. } =
-                                init.as_ref()
-                            {
-                                if let Some(el) = elements.get(i) {
-                                    ty_str = infer_ast_expr_type(el);
-                                }
-                            }
-                        }
-                        let resolved_ty = ty_str.unwrap_or_else(|| "inferred".to_owned());
-
-                        if *is_var {
-                            return Some(format!(
-                                "```iris\nvar {}: {}\n```\n**Mutable local variable** (destructured from tuple)\n`{}` is a mutable variable of type `{}`.\nIts value can be reassigned or modified using assignment (`{} = value`).",
-                                name, resolved_ty, name, resolved_ty, name
-                            ));
-                        } else {
-                            return Some(format!(
-                                "```iris\nval {}: {}\n```\n**Immutable local binding** (destructured from tuple)\n`{}` is an immutable binding of type `{}`.\nOnce bound, its value cannot be reassigned or modified.",
-                                name, resolved_ty, name, resolved_ty
-                            ));
-                        }
-                    }
-                }
-            }
-            crate::parser::ast::AstStmt::ForRange { var, body, .. } => {
-                if var.name == name {
-                    return Some(format!(
-                        "```iris\nval {}: i64\n```\n**Loop variable**\n`{}` is an immutable loop variable of type `i64` bound in a `for` range loop.",
-                        name, name
-                    ));
-                }
-                if let Some(info) = find_binding_in_block(body, name, _byte, module, func_name) {
-                    return Some(info);
-                }
-            }
-            crate::parser::ast::AstStmt::While { body, .. } => {
-                if let Some(info) = find_binding_in_block(body, name, _byte, module, func_name) {
-                    return Some(info);
-                }
-            }
-            crate::parser::ast::AstStmt::Loop { body, .. } => {
-                if let Some(info) = find_binding_in_block(body, name, _byte, module, func_name) {
-                    return Some(info);
-                }
-            }
-            crate::parser::ast::AstStmt::ParFor { var, body, .. } => {
-                if var.name == name {
-                    return Some(format!(
-                        "```iris\nval {}: i64\n```\n**Parallel loop variable**\n`{}` is an immutable parallel loop variable of type `i64` bound in a `par for` loop.",
-                        name, name
-                    ));
-                }
-                if let Some(info) = find_binding_in_block(body, name, _byte, module, func_name) {
-                    return Some(info);
-                }
-            }
-            crate::parser::ast::AstStmt::ForEach {
-                var, body, span, ..
-            } => {
-                if var.name == name {
-                    let ty_str =
-                        resolve_local_var_type(module, func_name, &var.name, span.start.0, None)
-                            .unwrap_or_else(|| "inferred".to_owned());
-                    return Some(format!(
-                        "```iris\nval {}: {}\n```\n**Iterator variable**\n`{}` is an immutable iterator variable of type `{}` bound in a `for in` loop.",
-                        name, ty_str, name, ty_str
-                    ));
-                }
-                if let Some(info) = find_binding_in_block(body, name, _byte, module, func_name) {
-                    return Some(info);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
 /// Returns hover info for a built-in function.
 fn builtin_hover(name: &str) -> Option<String> {
     let sig = match name {
         // Math
         // Float math is generic over F (f64 or f32); abs, min, max and clamp also
         // accept integers (N). Checked against the lowerer's typing.
-        "sin" => "def sin(x: F) -> F\nSine of x (radians). F is f64 or f32.",
-        "cos" => "def cos(x: F) -> F\nCosine of x (radians). F is f64 or f32.",
-        "tan" => "def tan(x: F) -> F\nTangent of x (radians). F is f64 or f32.",
-        "exp" => "def exp(x: F) -> F\ne^x. F is f64 or f32.",
-        "log" => "def log(x: F) -> F\nNatural logarithm. F is f64 or f32.",
+        "sin" => "def sin(x: f64) -> f64\nSine of x (radians).",
+        "cos" => "def cos(x: f64) -> f64\nCosine of x (radians).",
+        "tan" => "def tan(x: f64) -> f64\nTangent of x (radians).",
+        "exp" => "def exp(x: f64) -> f64\ne^x.",
+        "log" => "def log(x: f64) -> f64\nNatural logarithm.",
         "log2" => "def log2(x: F) -> F\nBase-2 logarithm. F is f64 or f32.",
-        "sqrt" => "def sqrt(x: F) -> F\nSquare root. F is f64 or f32.",
+        "sqrt" => "def sqrt(x: f64) -> f64\nSquare root.",
         "abs" => "def abs(x: N) -> N\nAbsolute value of an integer or float.",
-        "floor" => "def floor(x: F) -> F\nRound down. F is f64 or f32.",
-        "ceil" => "def ceil(x: F) -> F\nRound up. F is f64 or f32.",
+        "floor" => "def floor(x: f64) -> f64\nRound down.",
+        "ceil" => "def ceil(x: f64) -> f64\nRound up.",
         "round" => "def round(x: F) -> F\nRound to nearest. F is f64 or f32.",
         "sign" => "def sign(x: F) -> F\nSign: -1, 0, or 1.",
         "pow" => "def pow(base: F, exp: F) -> F\nbase raised to exp. F is f64 or f32.",
@@ -4802,7 +4153,7 @@ fn builtin_hover(name: &str) -> Option<String> {
         "transaction_rollback" => "def transaction_rollback() -> ()\nUndo the writes made since transaction_begin.",
         "transaction_depth" => "def transaction_depth() -> i64\nNumber of open transactions.",
         // String
-        "len"         => "def len(s: str) -> i64\nByte length of string (or collection size)",
+        "len"         => "def len(x: str | list<T> | map<K, V>) -> i64\nBytes of a string, elements of a list, entries of a map",
         "concat"      => "def concat(a: str, b: str) -> str\nConcatenate two strings",
         "contains"    => "def contains(s: str, sub: str) -> bool\nTest if s contains sub",
         "starts_with" => "def starts_with(s: str, prefix: str) -> bool\nPrefix test",
@@ -4831,7 +4182,7 @@ fn builtin_hover(name: &str) -> Option<String> {
         "list_get"      => "def list_get(lst: list<T>, i: i64) -> T\nGet element by index",
         "list_set"      => "def list_set(lst: list<T>, i: i64, v: T) -> ()\nSet element by index",
         "list_contains" => "def list_contains(lst: list<T>, v: T) -> bool\nMembership test",
-        "list_sort"     => "def list_sort(lst: list<T>) -> ()\nSort list in-place",
+        "list_sort"     => "def list_sort(lst: list<T>) -> ()\nSort list in-place, ascending; T is a number, bool or str",
         "list_concat"   => "def list_concat(a: list<T>, b: list<T>) -> list<T>\nConcatenate two lists",
         "list_slice"    => "def list_slice(lst: list<T>, start: i64, end: i64) -> list<T>\nSlice [start, end)",
         // Map
@@ -4840,7 +4191,7 @@ fn builtin_hover(name: &str) -> Option<String> {
         "map_contains" => "def map_contains(m: map<K,V>, key: K) -> bool\nCheck if key exists",
         "map_remove"   => "def map_remove(m: map<K,V>, key: K) -> ()\nRemove entry by key",
         "map_len"      => "def map_len(m: map<K,V>) -> i64\nNumber of entries",
-        "map_keys"     => "def map_keys(m: map<K,V>) -> list<K>\nAll keys",
+        "map_keys"     => "def map_keys(m: map<K,V>) -> list<K>\nAll keys; K is str, a number or bool",
         "map_values"   => "def map_values(m: map<K,V>) -> list<V>\nAll values",
         // Option / Result
         "some"    => "def some(v: T) -> option<T>\nWrap value in Some",
@@ -4883,18 +4234,17 @@ fn builtin_hover(name: &str) -> Option<String> {
         // Control
         "panic"  => "def panic(msg: str) -> !\nAbort with error message",
         "assert" => "def assert(cond: bool) -> ()\nAssert condition (panics if false)",
+        "static_assert" | "const_assert" => "def static_assert(cond: bool, message: str = \"\") -> ()\nCheck a condition when the program compiles (literals, `const`s, `const def` calls); a false one is a compile error. Nothing runs.",
         // Grad
-        "grad"    => "def grad(value: f64, tangent: f64) -> grad<f64>\nCreate dual number for autodiff",
-        "grad_of" => "def grad_of(g: grad<f64>) -> f64\nExtract gradient (tangent) value",
+        "grad"    => "def grad(x: f64) -> grad<f64>\nA dual number at `x`, with tangent 1. Read `.value` and `.grad` of what you compute from it.",
+        "grad_of" => "def grad_of(f: |f64| -> f64, x: f64) -> f64\nThe derivative of `f` at `x`, measured with a small step.",
         // File I/O
         "file_read_all"  => "def file_read_all(path: str) -> result<str, str>\nRead entire file",
         "file_write_all" => "def file_write_all(path: str, content: str) -> result<(), str>\nWrite file",
         "file_exists"    => "def file_exists(path: str) -> bool\nCheck if file exists",
         "file_lines"     => "def file_lines(path: str) -> list<str>\nRead file as list of lines",
         // Process
-        "process_args" => "def process_args() -> list<str>\nGet command-line arguments",
         "env_var"      => "def env_var(name: str) -> option<str>\nGet environment variable",
-        "process_exit" => "def process_exit(code: i64) -> ()\nExit with code",
         // TCP
         "tcp_listen"  => "def tcp_listen(port: i64) -> i64\nBind and listen, returns fd",
         "tcp_accept"  => "def tcp_accept(fd: i64) -> i64\nAccept connection, returns fd",
@@ -4904,12 +4254,12 @@ fn builtin_hover(name: &str) -> Option<String> {
         "tcp_close"   => "def tcp_close(fd: i64) -> ()\nClose connection",
         // Tensor
         "einsum"   => "def einsum(notation: str, ...) -> tensor<...>\nEinstein summation",
-        "sparsify" => "def sparsify(t: tensor<T, S>) -> sparse<T, S>\nConvert to sparse representation",
+        "sparsify" => "def sparsify(xs: list<T>) -> sparse<T>\nThe numbers of `xs` that are not zero, with their places; also takes an array or a tensor",
         "densify"  => "def densify(s: sparse<T>) -> list<T>\nReconstruct the dense collection, filling gaps with zeros",
         "nnz"      => "def nnz(s: sparse<T>) -> i64\nNumber of non-zero elements stored",
-        "zeros"    => "def zeros(shape: [i64]) -> tensor<f32, S>\nCreate zero-filled tensor",
-        "ones"     => "def ones(shape: [i64]) -> tensor<f32, S>\nCreate one-filled tensor",
-        "fill"     => "def fill(shape: [i64], v: f32) -> tensor<f32, S>\nCreate tensor filled with v",
+        "zeros"    => "def zeros(n: i64) -> list<f64>\nA list of `n` zeros",
+        "ones"     => "def ones(n: i64) -> list<f64>\nA list of `n` ones",
+        "fill"     => "def fill(n: i64, v: f64) -> list<f64>\nA list of `n` copies of the number `v`",
         "linspace" => "def linspace(start: f64, end: f64, n: i64) -> tensor<f64, [N]>\nEvenly-spaced values",
         // Phase 104 builtins
         "http_get"           => "def http_get(url: str) -> str\nHTTP GET request, returns response body",
@@ -4940,18 +4290,19 @@ fn builtin_hover(name: &str) -> Option<String> {
         "chan_len"           => "def chan_len(ch: chan<T>) -> i64\nNumber of pending messages in channel",
         "select"             => "def select(ch1, ch2, ...) -> i64\nReturn index of first ready channel, or -1",
         "timeout"            => "def timeout(ms: i64) -> bool\nSleep for ms milliseconds, returns true",
+        "clock_us"           => "def clock_us() -> i64\nMicroseconds of a clock that never goes back, for measuring how long something takes",
         "thread_count"       => "def thread_count() -> i64\nNumber of available CPU threads",
         "par_map"            => "def par_map(list: list<T>, f: (T) -> U) -> list<U>\nApply f to each element in parallel, return new list",
-        "deque_new"          => "def deque_new() -> deque<T>\nCreate an empty double-ended queue",
-        "deque_push_front"   => "def deque_push_front(dq, val) -> deque<T>\nPush value to front of deque",
-        "deque_push_back"    => "def deque_push_back(dq, val) -> deque<T>\nPush value to back of deque",
-        "deque_pop_front"    => "def deque_pop_front(dq) -> T\nRemove and return front element",
-        "deque_pop_back"     => "def deque_pop_back(dq) -> T\nRemove and return back element",
-        "deque_len"          => "def deque_len(dq) -> i64\nNumber of elements in deque",
-        "deque_front"        => "def deque_front(dq) -> T\nPeek at front element without removing",
-        "deque_back"         => "def deque_back(dq) -> T\nPeek at back element without removing",
-        "sorted_keys"        => "def sorted_keys(m: map<str,T>) -> list<str>\nReturn map keys in sorted order",
-        "bitset_new"         => "def bitset_new() -> bitset\nCreate an empty bit set",
+        "deque_new"          => "def deque_new() -> list<i64>\nCreate an empty double-ended queue of i64 values",
+        "deque_push_front"   => "def deque_push_front(dq: list<i64>, val: i64) -> list<i64>\nPush value to front of deque",
+        "deque_push_back"    => "def deque_push_back(dq: list<i64>, val: i64) -> list<i64>\nPush value to back of deque",
+        "deque_pop_front"    => "def deque_pop_front(dq: list<i64>) -> i64\nRemove and return front element",
+        "deque_pop_back"     => "def deque_pop_back(dq: list<i64>) -> i64\nRemove and return back element",
+        "deque_len"          => "def deque_len(dq: list<i64>) -> i64\nNumber of elements in deque",
+        "deque_front"        => "def deque_front(dq: list<i64>) -> i64\nPeek at front element without removing",
+        "deque_back"         => "def deque_back(dq: list<i64>) -> i64\nPeek at back element without removing",
+        "sorted_keys"        => "def sorted_keys(m: map<K,V>) -> list<K>\nReturn map keys in ascending order; K is str, a number or bool",
+        "bitset_new"         => "def bitset_new(nbits?: i64) -> list<i64>\nCreate an empty bit set (`nbits` is accepted and ignored: the set grows as bits are set)",
         "bitset_set"         => "def bitset_set(bs, pos: i64) -> bitset\nSet bit at position",
         "bitset_get"         => "def bitset_get(bs, pos: i64) -> bool\nGet bit at position",
         "bitset_count"       => "def bitset_count(bs) -> i64\nCount number of set bits",
@@ -4962,13 +4313,15 @@ fn builtin_hover(name: &str) -> Option<String> {
         // Expanded C FFI
         "ffi_call_i64"       => "def ffi_call_i64(handle: i64, name: str, args...: i64) -> i64\nCall C function with i64 args, returns i64",
         "ffi_call_f64"       => "def ffi_call_f64(handle: i64, name: str, args...: i64) -> f64\nCall C function, returns f64",
-        "ffi_call_str"       => "def ffi_call_str(handle: i64, name: str) -> str\nCall C function returning a C string",
+        "ffi_call_str"       => "def ffi_call_str(handle: i64, name: str, args...) -> str\nCall C function returning a C string",
         "ffi_call_void"      => "def ffi_call_void(handle: i64, name: str, args...: i64)\nCall C function returning void",
         "ffi_call_args"      => "def ffi_call_args(handle: i64, name: str, args...) -> i64\nCall C function with variadic arguments",
+        "ffi_has"            => "def ffi_has(handle: i64, name: str) -> bool\nWhether the library has a function of this name",
+        "ffi_call_cell"      => "def ffi_call_cell(handle: i64, name: str, cell: i64, count: i64, reals: i64, gives: i64) -> i64\nCall a C function with the arguments in a cell; `c_call_f64` and its like in std.ffi do this for you",
         // Python FFI
         "python_eval"        => "def python_eval(code: str) -> str\nEvaluate a Python expression, returns result as string",
         "python_exec"        => "def python_exec(code_or_path: str) -> i64\nExecute Python script/code, returns exit code",
-        "python_call"        => "def python_call(module: str, func: str, args...) -> str\nCall a Python function from a module",
+        "python_call"        => "def python_call(module: str, func: str, arg: str) -> str\nCall `module.func(arg)` in Python with one string argument; returns what it prints",
         "python_version"     => "def python_version() -> str\nGet installed Python version string",
         // Rust FFI (cdylib)
         "rust_lib_open"      => "def rust_lib_open(path: str) -> i64\nOpen a Rust cdylib (.dll/.so/.dylib)",
@@ -4997,8 +4350,8 @@ fn builtin_hover(name: &str) -> Option<String> {
         "list_map"           => "def list_map(xs: list<T>, f: fn(T)->U) -> list<U>\nApply function to each element",
         "list_filter"        => "def list_filter(xs: list<T>, f: fn(T)->bool) -> list<T>\nKeep elements where f returns true",
         "list_reduce"        => "def list_reduce(xs: list<T>, init: U, f: fn(U,T)->U) -> U\nFold list from left",
-        "list_any"           => "def list_any(xs: list<T>) -> bool\nTrue if any element is truthy",
-        "list_all"           => "def list_all(xs: list<T>) -> bool\nTrue if all elements are truthy",
+        "list_any"           => "def list_any(xs: list<T>, f: |T| -> bool) -> bool\nTrue if `f` is true of any element",
+        "list_all"           => "def list_all(xs: list<T>, f: |T| -> bool) -> bool\nTrue if `f` is true of every element",
         "list_zip"           => "def list_zip(a: list<T>, b: list<U>) -> list<(T,U)>\nZip two lists into list of tuples",
         "list_enumerate"     => "def list_enumerate(xs: list<T>) -> list<(i64,T)>\nPair each element with its index",
         "list_flatten"       => "def list_flatten(xs: list<list<T>>) -> list<T>\nFlatten nested list one level",
@@ -5018,16 +4371,14 @@ fn builtin_hover(name: &str) -> Option<String> {
         "wrapping_add"       => "def wrapping_add(a: i64, b: i64) -> i64\nTwo's-complement wrapping integer addition.",
         "wrapping_sub"       => "def wrapping_sub(a: i64, b: i64) -> i64\nTwo's-complement wrapping integer subtraction.",
         "wrapping_mul"       => "def wrapping_mul(a: i64, b: i64) -> i64\nTwo's-complement wrapping integer multiplication.",
-        "cancellation_requested" => "def cancellation_requested() -> bool\nCheck whether cancellation was requested for the current task.",
         "is_none"            => "def is_none(opt: option<T>) -> bool\nReturn true if opt is none.",
         "is_err"             => "def is_err(res: result<T, E>) -> bool\nReturn true if res is an error value.",
-        "unwrap_or"          => "def unwrap_or(val: option<T> | result<T, E>, default: T) -> T\nReturn the inner value or fall back to default.",
         "unwrap_err"         => "def unwrap_err(res: result<T, E>) -> E\nExtract the error payload from an err result; panics if ok.",
         "list_new"           => "def list_new() -> list<T>\nCreate an empty list (equivalent to list()).",
         "list_insert"        => "def list_insert(xs: list<T>, idx: i64, val: T) -> ()\nInsert val into xs at index idx.",
         "list_remove"        => "def list_remove(xs: list<T>, idx: i64) -> T\nRemove and return the element at index idx.",
         "map_new"            => "def map_new() -> map<K, V>\nCreate an empty hash map (equivalent to map()).",
-        "map_entries"        => "def map_entries(m: map<K, V>) -> list<str>\nReturn key=value entries from a map as strings.",
+        "map_entries"        => "def map_entries(m: map<K, V>) -> list<(K, V)>\nReturn the (key, value) pairs of a map; K is str, a number or bool",
         "array_to_list"      => "def array_to_list(arr: [T; N]) -> list<T>\nConvert a fixed-size array to a dynamically grown list.",
         "str_index"          => "def str_index(s: str, idx: i64) -> str\nReturn the character at byte/character index idx.",
         "cell"               => "def cell(v: T) -> list<T>\nCreate a shared single-element mutable cell.",
@@ -5042,7 +4393,7 @@ fn builtin_hover(name: &str) -> Option<String> {
         "tape"               => "def tape(x: f64) -> f64\nMark a floating-point leaf variable for reverse-mode autodiff.",
         "backward"           => "def backward(loss: f64) -> ()\nBackpropagate gradients from loss to taped leaf values.",
         "atomic_new"         => "def atomic_new(v: T) -> atomic<T>\nCreate an atomic wrapper around v.",
-        "mutex"              => "def mutex(v: T) -> mutex<T>\nCreate a mutex guarding v (same as mutex_new).",
+        "mutex"              => "mutex<T>\nA value behind a lock. Make one with `mutex_new(v)`; `mutex_lock` gives the value and `mutex_unlock` releases it.",
         "mutex_new"          => "def mutex_new(v: T) -> mutex<T>\nCreate a mutex guarding v.",
         "mutex_lock"         => "def mutex_lock(m: mutex<T>) -> T\nAcquire the mutex and return its guarded value.",
         "mutex_unlock"       => "def mutex_unlock(m: mutex<T>) -> ()\nRelease a previously acquired mutex.",
@@ -5056,7 +4407,7 @@ fn builtin_hover(name: &str) -> Option<String> {
         "gc_stats"           => "def gc_stats() -> map<str, i64>\nReturn heap and garbage-collector statistics.",
         "gc_collect"         => "def gc_collect() -> bool\nRun a cycle-collector pass now.",
         "read_key"           => "def read_key() -> i64\nRead a raw key/byte from stdin; requires `effect io`.",
-        "read_password"      => "def read_password() -> str\nRead a password line from stdin; requires `effect io`.",
+        "read_password"      => "def read_password(prompt?: str) -> str\nPrint `prompt`, then read a password line from stdin; requires `effect io`.",
         "term_clear"         => "def term_clear() -> i64\nClear the terminal screen and home the cursor.",
         "term_cursor"        => "def term_cursor(row: i64, col: i64) -> i64\nMove the terminal cursor to 1-based (row, col).",
         "term_show_cursor"   => "def term_show_cursor(show: i64) -> i64\nShow (non-zero) or hide (0) the terminal cursor.",
@@ -5064,14 +4415,14 @@ fn builtin_hover(name: &str) -> Option<String> {
         "term_reset"         => "def term_reset() -> i64\nReset terminal text attributes.",
         "term_rows"          => "def term_rows() -> i64\nQuery terminal height in rows.",
         "term_cols"          => "def term_cols() -> i64\nQuery terminal width in columns.",
-        "udp_open"           => "def udp_open(host: str, port: i64) -> i64\nBind a UDP socket and return its handle, or -1 on failure.",
+        "udp_open"           => "def udp_open(port: i64) -> i64\nBind a UDP socket and return its handle, or -1 on failure.",
         "udp_send"           => "def udp_send(id: i64, addr_port: str) -> i64\nSend UDP packet on socket id; returns 0 or -1.",
         "udp_recv"           => "def udp_recv(id: i64) -> str\nReceive a UDP datagram string from socket id.",
         "udp_close"          => "def udp_close(id: i64) -> i64\nClose a UDP socket handle.",
         "http_request"       => "def http_request(method: str, url: str, body?: str) -> str\nPerform an HTTP request with method, url, and optional body.",
         "http_post_json"     => "def http_post_json(url: str, body: str) -> str\nSend an HTTP POST request with a JSON payload.",
         "arange"             => "def arange(start: f64, stop: f64, step: f64) -> list<f64>\nCreate an evenly spaced numeric list in [start, stop).",
-        "matmul"             => "def matmul(a: list<f64>, b: list<f64>, m: i64, k: i64, n: i64) -> list<f64>\nMatrix multiply row-major (m x k) by (k x n).",
+        "matmul"             => "def matmul(a: list<f64>, m: i64, k: i64, b: list<f64>, n: i64) -> list<f64>\nMatrix multiply row-major (m x k) by (k x n).",
         "mse_loss"           => "def mse_loss(pred: list<f64>, target: list<f64>) -> f64\nMean squared error loss over two numeric lists.",
         "cross_entropy"      => "def cross_entropy(logits: list<f64>, targets: list<f64>) -> f64\nCross-entropy loss between predicted distribution and targets.",
         "sgd_step"           => "def sgd_step(params: list<f64>, grads: list<f64>, lr: f64) -> list<f64>\nApply an SGD parameter update: params - lr * grads.",
@@ -5088,7 +4439,7 @@ fn builtin_hover(name: &str) -> Option<String> {
         "list_softmax"       => "def list_softmax(xs: list<f64>) -> list<f64>\nCompute normalized softmax probabilities over a numeric list.",
         "list_axpy"          => "def list_axpy(a: f64, x: list<f64>, y: list<f64>) -> list<f64>\nCompute fused vector operation a * x + y.",
         "dtensor"            => "def dtensor(data: list<f64>, shape: list<i64>) -> tensor<f32, [N]>\nCreate a differentiable heap tensor.",
-        "dtensor_tape"       => "def dtensor_tape(data: list<f64>, shape: list<i64>) -> tensor<f32, [N]>\nCreate a leaf differentiable tensor tracked for backprop.",
+        "dtensor_tape"       => "def dtensor_tape(x: tensor<f32, [N]>) -> tensor<f32, [N]>\nCreate a leaf differentiable tensor tracked for backprop.",
         "dtensor_add"        => "def dtensor_add(a, b) -> tensor<f32, [N]>\nDifferentiable elementwise tensor addition.",
         "dtensor_sub"        => "def dtensor_sub(a, b) -> tensor<f32, [N]>\nDifferentiable elementwise tensor subtraction.",
         "dtensor_mul"        => "def dtensor_mul(a, b) -> tensor<f32, [N]>\nDifferentiable elementwise tensor multiplication.",
@@ -5274,6 +4625,7 @@ pub fn run_lsp_server() -> std::io::Result<()> {
 
         match method {
             "initialize" => {
+                library::prepare();
                 let initialization = &params["initializationOptions"];
                 let indent = initialization["formatIndentSize"].as_u64().unwrap_or(4) as usize;
                 let max_line_width =
@@ -5404,7 +4756,7 @@ pub fn run_lsp_server() -> std::io::Result<()> {
                     .to_owned();
                 let line = params["position"]["line"].as_u64().unwrap_or(0) as usize;
                 let character = params["position"]["character"].as_u64().unwrap_or(0) as usize;
-                let items: Vec<serde_json::Value> = state
+                let mut items: Vec<serde_json::Value> = state
                     .completion_items(&uri, line, character)
                     .into_iter()
                     .map(|item| {
@@ -5428,12 +4780,31 @@ pub fn run_lsp_server() -> std::io::Result<()> {
                         value
                     })
                     .collect();
+                let (brought, more) = state.brought_completions(&uri, line, character);
+                let known: std::collections::HashSet<String> = items
+                    .iter()
+                    .filter_map(|item| item["label"].as_str().map(str::to_owned))
+                    .collect();
+                items.extend(
+                    brought
+                        .into_iter()
+                        .filter(|item| !item["label"].as_str().is_some_and(|l| known.contains(l))),
+                );
                 write_message(
                     &mut stdout.lock(),
                     &make_response(
                         request_id.clone(),
-                        serde_json::json!({ "isIncomplete": false, "items": items }),
+                        serde_json::json!({ "isIncomplete": more, "items": items }),
                     ),
+                )?;
+            }
+            // Asked by editors to show where a standard function is defined.
+            "iris/librarySource" => {
+                let module = params["module"].as_str().unwrap_or("");
+                let text = crate::stdlib::stdlib_source(module);
+                write_message(
+                    &mut stdout.lock(),
+                    &make_response(request_id.clone(), serde_json::json!({ "text": text })),
                 )?;
             }
             "textDocument/definition" => {
@@ -5570,11 +4941,22 @@ pub fn run_lsp_server() -> std::io::Result<()> {
                         if a.preferred {
                             action["isPreferred"] = serde_json::json!(true);
                         }
+                        // Only associate a diagnostic the client supplied.
+                        // A message alone is not a valid LSP Diagnostic (it
+                        // lacks a range) and rejects the entire action list.
                         if let Some(msg) = &a.diagnostic_message {
-                            action["diagnostics"] = serde_json::json!([{
-                                "message": msg,
-                                "source": "iris"
-                            }]);
+                            if let Some(diag) = params["context"]["diagnostics"]
+                                .as_array()
+                                .and_then(|items| {
+                                    items.iter().find(|d| {
+                                        d["message"] == *msg
+                                            && d["source"] == "iris"
+                                            && d["range"].is_object()
+                                    })
+                                })
+                            {
+                                action["diagnostics"] = serde_json::json!([diag]);
+                            }
                         }
                         action
                     })
@@ -6284,85 +5666,6 @@ fn is_ident_char_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
 }
 
-/// Attempt to resolve the type name of an identifier by searching the AST for
-/// `val name: Type` or `val name = StructLit { ... }` bindings.
-fn resolve_ident_type(ast: &crate::parser::ast::AstModule, name: &str) -> Option<String> {
-    for func in &ast.functions {
-        if let Some(ty) = resolve_ident_in_block(&func.body, name) {
-            return Some(ty);
-        }
-    }
-    None
-}
-
-fn resolve_ident_in_block(block: &crate::parser::ast::AstBlock, name: &str) -> Option<String> {
-    for stmt in &block.stmts {
-        match stmt {
-            crate::parser::ast::AstStmt::Let {
-                name: binding,
-                ty,
-                init,
-                ..
-            } => {
-                if binding.name == name {
-                    if let Some(annotated) = ty {
-                        return Some(ast_type_str(annotated));
-                    }
-                    return infer_ast_expr_type(init);
-                }
-            }
-            crate::parser::ast::AstStmt::Expr(expr) => {
-                if let Some(ty) = resolve_ident_in_expr(expr, name) {
-                    return Some(ty);
-                }
-            }
-            crate::parser::ast::AstStmt::While { body, .. }
-            | crate::parser::ast::AstStmt::Loop { body, .. }
-            | crate::parser::ast::AstStmt::ForEach { body, .. } => {
-                if let Some(ty) = resolve_ident_in_block(body, name) {
-                    return Some(ty);
-                }
-            }
-            crate::parser::ast::AstStmt::ForRange { body, .. } => {
-                if let Some(ty) = resolve_ident_in_block(body, name) {
-                    return Some(ty);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn resolve_ident_in_expr(expr: &crate::parser::ast::AstExpr, name: &str) -> Option<String> {
-    match expr {
-        crate::parser::ast::AstExpr::Block(block) => {
-            for stmt in &block.stmts {
-                if let crate::parser::ast::AstStmt::Let {
-                    name: binding,
-                    ty,
-                    init,
-                    ..
-                } = stmt
-                {
-                    if binding.name == name {
-                        if let Some(annotated) = ty {
-                            return Some(ast_type_str(annotated));
-                        }
-                        return infer_ast_expr_type(init);
-                    }
-                }
-            }
-            if let Some(tail) = &block.tail {
-                resolve_ident_in_expr(tail, name)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
 /// Attempt hover for `obj.field` access patterns.
 ///
 /// When the cursor sits on an identifier that follows a `.`, resolve the
@@ -6370,6 +5673,7 @@ fn resolve_ident_in_expr(expr: &crate::parser::ast::AstExpr, name: &str) -> Opti
 fn hover_field_access(
     source: &str,
     ast: &crate::parser::ast::AstModule,
+    names: &[LocalName],
     line: u32,
     character: u32,
 ) -> Option<String> {
@@ -6408,8 +5712,9 @@ fn hover_field_access(
         return None;
     }
 
-    // Resolve the object's type from the AST.
-    let obj_type = resolve_ident_type(ast, obj_name)?;
+    let at = line_col_to_byte(source, line, 0) + obj_end as u32;
+    let obj = local_names::resolve(names, obj_name, at)?;
+    let obj_type = record_name(obj.ty.as_deref()?);
 
     // Look up the struct definition for that type.
     let struct_def = ast.structs.iter().find(|s| s.name.name == obj_type)?;
@@ -6749,11 +6054,6 @@ fn suggest_bring_for_name(name: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// Checks if a byte value is a valid identifier character.
-fn is_ident_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
 }
 
 /// Checks if a word is a language keyword.

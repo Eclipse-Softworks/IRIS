@@ -1,0 +1,8 @@
+// expect: E0110 at 6:28
+// message: this argument is `list<i64>`, but the parameter is `weak_ref<T>`
+
+def main() -> i64 {
+    val xs: list<i64> = list(1, 2)
+    val alive = weak_alive(xs)
+    return if alive { 1 } else { 0 }
+}

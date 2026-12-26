@@ -1,0 +1,47 @@
+// The fixture computes x+x, followed by an Identity named output.
+bring std.ml
+
+def main() -> i64 {
+    val data: list<f64> = list()
+    push(data, -1.25)
+    push(data, 2.5)
+    val shape: list<i64> = list()
+    push(shape, 2)
+    val input = tensor_pair(data, shape)
+    val inputs: list<MLTensor> = list()
+    push(inputs, input.clone())
+    val primary = tensorflow_load("double")
+    val alias = tf_load("double")
+    assert(primary != 0 && alias != 0)
+    val a = tensorflow_run(primary, input)
+    val b = tf_run(alias, input)
+    val outputs = tensorflow_run_multi(primary, inputs)
+    val aliases = tf_run_multi(alias, inputs)
+    assert(len(outputs) == 1 && len(aliases) == 1)
+    val all: list<MLTensor> = list()
+    push(all, a)
+    push(all, b)
+    push(all, list_get(outputs, 0))
+    push(all, list_get(aliases, 0))
+    for i in 0..4 {
+        val item = list_get(all, i)
+        assert(len(item.1) == 1 && list_get(item.1, 0) == 2)
+        assert(len(item.0) == 2)
+        assert(list_get(item.0, 0) == -2.5 && list_get(item.0, 1) == 5.0)
+    }
+    // A tensor whose shape does not match its data is refused, in a batch
+    // too, and inference still works afterwards.
+    val short_shape: list<i64> = list()
+    push(short_shape, 3)
+    val broken = tensor_pair(input.0.clone(), short_shape)
+    val bad_batch: list<MLTensor> = list()
+    push(bad_batch, broken.clone())
+    for round in 0..5 {
+        assert(len(tf_run(primary, broken).0) == 0 && len(tf_run_multi(primary, bad_batch)) == 0)
+        val again = tf_run(primary, input)
+        assert(len(again.0) == 2 && list_get(again.0, 1) == 5.0, "round " + to_str(round))
+    }
+    assert(tf_free(alias) == 0 && tensorflow_free(primary) == 0)
+    println("TensorFlow double passed")
+    return 0
+}

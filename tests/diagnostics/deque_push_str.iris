@@ -1,0 +1,9 @@
+// expect: ok
+// A deque holds values of any one type (#160).
+def main() -> i64 {
+    var d = deque_new()
+    d = deque_push_back(d, "a")
+    d = deque_push_front(d, "b")
+    assert(deque_front(d) == "b" && deque_back(d) == "a")
+    return deque_len(d) - 2
+}

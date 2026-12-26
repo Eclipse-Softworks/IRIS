@@ -1,0 +1,16 @@
+// expect: ok
+choice Kind { Add, Mul }
+choice Op { Leaf(i64), Bin(Kind, i64, i64) }
+
+def eval(o: Op) -> i64 {
+    when o {
+        Op.Bin(k, a, b) if k == Kind.Add => a + b,
+        Op.Bin(_, a, b) => a * b,
+        Op.Leaf(v) => v,
+    }
+}
+
+def main() -> i64 {
+    assert(eval(Op.Bin(Kind.Add, 2, 3)) == 5 && eval(Op.Bin(Kind.Mul, 2, 3)) == 6)
+    return 0
+}

@@ -1,12 +1,14 @@
 // src/stdlib/nn.iris -- IRIS Neural Network Library
 //
 // Multi-layer perceptron (MLP) with backpropagation, batch training,
-// and multiple optimizers. Suitable for classification and regression.
+// and multiple optimizers. Suitable for classification, and for regression on
+// targets scaled to 0..1 (the last layer is always a sigmoid).
 //
 // Usage:  bring std.nn
 
 bring std.ml
 bring std.tensor
+bring std.fs
 
 // ---------------------------------------------------------------------------
 // Network architecture: a network is represented as flat lists of
@@ -32,7 +34,7 @@ pub def sigmoid_deriv_from_output_local(y: f64) -> f64 {
     y * (1.0 - y)
 }
 
-pub def zeros_like_local(v: list<f64>) -> list<f64> {
+pub def zeros_like_local(v: &list<f64>) -> list<f64> {
     val out: list<f64> = list()
     var i = 0
     while i < list_len(v) {
@@ -46,7 +48,7 @@ pub def zeros_like_local(v: list<f64>) -> list<f64> {
 // Returns (all_weights, all_biases, shapes).
 // all_weights[l] and all_biases[l] are flattened per layer.
 // We store them interleaved: even indices = weights, odd = biases.
-pub def mlp_create(layer_sizes: list<i64>) -> (list<f64>, list<f64>, list<i64>) {
+pub def mlp_create(layer_sizes: &list<i64>) -> (list<f64>, list<f64>, list<i64>) {
     val n_layers = list_len(layer_sizes) - 1
     val all_weights: list<f64> = list()
     val all_biases: list<f64> = list()
@@ -66,7 +68,7 @@ pub def mlp_create(layer_sizes: list<i64>) -> (list<f64>, list<f64>, list<i64>) 
 }
 
 // Get weight slice offset for layer l.
-pub def layer_weight_offset(shapes: list<i64>, l: i64) -> i64 {
+pub def layer_weight_offset(shapes: &list<i64>, l: i64) -> i64 {
     var off = 0
     for i in 0..l {
         val s = list_get(shapes, i)
@@ -76,7 +78,7 @@ pub def layer_weight_offset(shapes: list<i64>, l: i64) -> i64 {
 }
 
 // Get bias slice offset for layer l.
-pub def layer_bias_offset(shapes: list<i64>, l: i64) -> i64 {
+pub def layer_bias_offset(shapes: &list<i64>, l: i64) -> i64 {
     var off = 0
     for i in 0..l {
         off = off + shape_n_out(list_get(shapes, i))
@@ -90,9 +92,9 @@ pub def layer_bias_offset(shapes: list<i64>, l: i64) -> i64 {
 // ---------------------------------------------------------------------------
 
 pub def mlp_forward(
-    all_weights: list<f64>,
-    all_biases: list<f64>,
-    shapes: list<i64>,
+    all_weights: &list<f64>,
+    all_biases: &list<f64>,
+    shapes: &list<i64>,
     input: list<f64>,
     use_relu: i64    // 1=relu hidden layers, 0=sigmoid; last layer always sigmoid
 ) -> list<list<f64>> {
@@ -134,10 +136,10 @@ pub def mlp_forward(
 // ---------------------------------------------------------------------------
 
 pub def mlp_backward(
-    all_weights: list<f64>,
-    shapes: list<i64>,
-    activations: list<list<f64>>,
-    targets: list<f64>,
+    all_weights: &list<f64>,
+    shapes: &list<i64>,
+    activations: &list<list<f64>>,
+    targets: &list<f64>,
     use_relu: i64
 ) -> (list<f64>, list<f64>) {
     val n_layers = list_len(shapes)
@@ -216,11 +218,11 @@ pub def mlp_backward(
 // ---------------------------------------------------------------------------
 
 pub def mlp_train_step(
-    all_weights: list<f64>,
-    all_biases: list<f64>,
-    shapes: list<i64>,
+    all_weights: &list<f64>,
+    all_biases: &list<f64>,
+    shapes: &list<i64>,
     x: list<f64>,
-    y: list<f64>,
+    y: &list<f64>,
     lr: f64,
     use_relu: i64
 ) -> (list<f64>, list<f64>) {
@@ -234,8 +236,8 @@ pub def mlp_train_step(
 }
 
 pub def mlp_adam_state(
-    all_weights: list<f64>,
-    all_biases: list<f64>
+    all_weights: &list<f64>,
+    all_biases: &list<f64>
 ) -> (list<f64>, list<f64>, list<f64>, list<f64>) {
     (
         zeros_like_local(all_weights),
@@ -246,15 +248,15 @@ pub def mlp_adam_state(
 }
 
 pub def mlp_train_step_adam(
-    all_weights: list<f64>,
-    all_biases: list<f64>,
-    shapes: list<i64>,
+    all_weights: &list<f64>,
+    all_biases: &list<f64>,
+    shapes: &list<i64>,
     x: list<f64>,
-    y: list<f64>,
-    m1_w: list<f64>,
-    m2_w: list<f64>,
-    m1_b: list<f64>,
-    m2_b: list<f64>,
+    y: &list<f64>,
+    m1_w: &list<f64>,
+    m2_w: &list<f64>,
+    m1_b: &list<f64>,
+    m2_b: &list<f64>,
     lr: f64,
     beta1: f64,
     beta2: f64,
@@ -275,9 +277,9 @@ pub def mlp_train_step_adam(
 pub def mlp_train(
     all_weights: list<f64>,
     all_biases: list<f64>,
-    shapes: list<i64>,
-    X_flat: list<f64>,
-    y_flat: list<f64>,
+    shapes: &list<i64>,
+    X_flat: &list<f64>,
+    y_flat: &list<f64>,
     n_samples: i64,
     n_in: i64,
     n_out: i64,
@@ -308,9 +310,9 @@ pub def mlp_train(
 pub def mlp_train_adam(
     all_weights: list<f64>,
     all_biases: list<f64>,
-    shapes: list<i64>,
-    X_flat: list<f64>,
-    y_flat: list<f64>,
+    shapes: &list<i64>,
+    X_flat: &list<f64>,
+    y_flat: &list<f64>,
     n_samples: i64,
     n_in: i64,
     n_out: i64,
@@ -354,9 +356,9 @@ pub def mlp_train_adam(
 
 // Predict output for a single sample.
 pub def mlp_predict(
-    all_weights: list<f64>,
-    all_biases: list<f64>,
-    shapes: list<i64>,
+    all_weights: &list<f64>,
+    all_biases: &list<f64>,
+    shapes: &list<i64>,
     x: list<f64>,
     use_relu: i64
 ) -> list<f64> {
@@ -366,9 +368,9 @@ pub def mlp_predict(
 
 // Predict class (argmax of output).
 pub def mlp_predict_class(
-    all_weights: list<f64>,
-    all_biases: list<f64>,
-    shapes: list<i64>,
+    all_weights: &list<f64>,
+    all_biases: &list<f64>,
+    shapes: &list<i64>,
     x: list<f64>,
     use_relu: i64
 ) -> i64 {
@@ -388,11 +390,11 @@ pub def mlp_predict_class(
 
 // Compute MSE loss over dataset.
 pub def mlp_eval_loss(
-    all_weights: list<f64>,
-    all_biases: list<f64>,
-    shapes: list<i64>,
-    X_flat: list<f64>,
-    y_flat: list<f64>,
+    all_weights: &list<f64>,
+    all_biases: &list<f64>,
+    shapes: &list<i64>,
+    X_flat: &list<f64>,
+    y_flat: &list<f64>,
     n_samples: i64,
     n_in: i64,
     n_out: i64,
@@ -420,22 +422,508 @@ pub def mlp_eval_loss(
 
 /// Dense linear projection. Bias is explicitly shaped like the output; the
 /// initial native AD surface rejects implicit broadcasting.
-pub def nn_ad_linear(x: DiffTensor, weights: DiffTensor, bias: DiffTensor) -> DiffTensor effect alloc {
+pub def nn_ad_linear(x: &DiffTensor, weights: &DiffTensor, bias: &DiffTensor) -> DiffTensor effect alloc {
     tensor_ad_add(tensor_ad_matmul(x, weights), bias)
 }
 
-pub def nn_ad_linear_relu(x: DiffTensor, weights: DiffTensor, bias: DiffTensor) -> DiffTensor effect alloc {
+pub def nn_ad_linear_relu(x: &DiffTensor, weights: &DiffTensor, bias: &DiffTensor) -> DiffTensor effect alloc {
     tensor_ad_relu(nn_ad_linear(x, weights, bias))
 }
 
 /// Scalar (one-element tensor) sum-of-squared-errors loss.
-pub def nn_ad_squared_error(prediction: DiffTensor, target: DiffTensor) -> DiffTensor effect alloc {
+pub def nn_ad_squared_error(prediction: &DiffTensor, target: &DiffTensor) -> DiffTensor effect alloc {
     val delta = tensor_ad_sub(prediction, target)
     tensor_ad_sum(tensor_ad_mul(delta, delta))
 }
 
 /// SGD with a caller-supplied learning-rate tensor of the same shape. Keeping
 /// broadcasting explicit makes both primal and gradient shape checks exact.
-pub def nn_ad_sgd(parameter: DiffTensor, gradient: DiffTensor, learning_rate: DiffTensor) -> DiffTensor effect alloc {
+pub def nn_ad_sgd(parameter: &DiffTensor, gradient: &DiffTensor, learning_rate: &DiffTensor) -> DiffTensor effect alloc {
     tensor_ad_sub(parameter, tensor_ad_mul(gradient, learning_rate))
+}
+
+// ---------------------------------------------------------------------------
+// Networks with a chosen output layer, mini-batches, AdamW, saving and loading
+// ---------------------------------------------------------------------------
+
+/// What the hidden layers of a `Network` apply to their sums.
+pub choice HiddenLayer { Relu, Tanh, Sigmoid }
+
+/// What the last layer gives, and the loss that training minimises:
+/// `Linear` any number (half the squared error), `Logistic` independent
+/// probabilities (binary cross-entropy), `Softmax` one probability for each
+/// class, adding up to 1 (cross-entropy).
+pub choice OutputLayer { Linear, Logistic, Softmax }
+
+/// A fully connected network. `weights` holds, layer by layer, one row for
+/// each output of the layer.
+pub record Network {
+    sizes: list<i64>,
+    weights: list<f64>,
+    biases: list<f64>,
+    hidden: HiddenLayer,
+    output: OutputLayer
+}
+
+def normal_value(std: f64) -> f64 effect random {
+    val u = 1.0 - random()
+    std * sqrt(-2.0 * log(u)) * cos(6.283185307179586 * random())
+}
+
+/// A network with random weights and zero biases. `sizes` is the number of
+/// inputs, of units in each hidden layer, and of outputs. ReLU layers start
+/// with a standard deviation of sqrt(2 / inputs) (He et al. 2015, eq. 10), the
+/// others with sqrt(2 / (inputs + outputs)) (Glorot and Bengio 2010).
+pub def net_new(sizes: &list<i64>, hidden: HiddenLayer, output: OutputLayer) -> Network effect alloc, random, throw {
+    val layers = list_len(sizes) - 1
+    assert(layers >= 1, "a network needs at least an input and an output size")
+    val is_relu = when hidden { HiddenLayer.Relu => true, _ => false }
+    val weights: list<f64> = list()
+    val biases: list<f64> = list()
+    for l in 0..layers {
+        val n_in = list_get(sizes, l)
+        val n_out = list_get(sizes, l + 1)
+        assert(n_in > 0 && n_out > 0, "every layer needs at least one unit")
+        val std = if is_relu && l < layers - 1 { sqrt(2.0 / to_f64(n_in)) } else { sqrt(2.0 / to_f64(n_in + n_out)) }
+        for _ in 0..(n_in * n_out) { list_push(weights, normal_value(std)); }
+        for _ in 0..n_out { list_push(biases, 0.0); }
+    }
+    Network { sizes: sizes.clone(), weights: weights, biases: biases, hidden: hidden, output: output }
+}
+
+def hidden_values(kind: &HiddenLayer, z: &list<f64>) -> list<f64> effect alloc {
+    val out: list<f64> = list()
+    for v in z {
+        list_push(out, when kind {
+            HiddenLayer.Relu => if v > 0.0 { v } else { 0.0 },
+            HiddenLayer.Tanh => tanh_act(v),
+            HiddenLayer.Sigmoid => sigmoid(v),
+        });
+    }
+    out
+}
+
+// The derivative of a hidden unit, from the value the unit gave.
+def hidden_slope(kind: &HiddenLayer, a: f64) -> f64 {
+    when kind {
+        HiddenLayer.Relu => if a > 0.0 { 1.0 } else { 0.0 },
+        HiddenLayer.Tanh => 1.0 - a * a,
+        HiddenLayer.Sigmoid => a * (1.0 - a),
+    }
+}
+
+def output_values(kind: &OutputLayer, z: list<f64>) -> list<f64> effect alloc {
+    when kind {
+        OutputLayer.Linear => z,
+        OutputLayer.Logistic => apply_sigmoid(z),
+        OutputLayer.Softmax => softmax(z),
+    }
+}
+
+/// The values of every layer, the input first and the outputs last.
+pub def net_forward(net: &Network, x: &list<f64>) -> list<list<f64>> effect alloc, throw {
+    assert(list_len(x) == list_get(net.sizes, 0), "the input has the wrong number of values")
+    val layers = list_len(net.sizes) - 1
+    val values: list<list<f64>> = list()
+    list_push(values, x.clone());
+    var current = x.clone()
+    var w = 0
+    var b = 0
+    for l in 0..layers {
+        val n_in = list_get(net.sizes, l)
+        val n_out = list_get(net.sizes, l + 1)
+        val z: list<f64> = list()
+        for o in 0..n_out {
+            var sum = list_get(net.biases, b + o)
+            for i in 0..n_in { sum = sum + list_get(net.weights, w + o * n_in + i) * list_get(current, i) }
+            list_push(z, sum);
+        }
+        w = w + n_in * n_out
+        b = b + n_out
+        current = if l == layers - 1 { output_values(net.output, z) } else { hidden_values(net.hidden, z) }
+        list_push(values, current.clone());
+    }
+    values
+}
+
+/// The network's outputs for one input.
+pub def net_predict(net: &Network, x: &list<f64>) -> list<f64> effect alloc, throw {
+    val values = net_forward(net, x)
+    list_get(values, list_len(values) - 1).clone()
+}
+
+/// The loss of one sample: the one that belongs to the output layer.
+pub def net_loss(net: &Network, x: &list<f64>, target: &list<f64>) -> f64 effect alloc, throw {
+    loss_of(net.output, net_predict(net, x), target)
+}
+
+def loss_of(kind: &OutputLayer, p: &list<f64>, target: &list<f64>) -> f64 effect throw {
+    assert(list_len(target) == list_len(p), "the target has the wrong number of values")
+    var loss = 0.0
+    for i in 0..list_len(p) {
+        val a = list_get(p, i)
+        val t = list_get(target, i)
+        loss = loss + when kind {
+            OutputLayer.Linear => 0.5 * (a - t) * (a - t),
+            OutputLayer.Logistic => 0.0 - cross_term(t, a) - cross_term(1.0 - t, 1.0 - a),
+            OutputLayer.Softmax => 0.0 - cross_term(t, a),
+        }
+    }
+    loss
+}
+
+// t * log(p), and 0 for t = 0; p is kept above the smallest useful value.
+def cross_term(t: f64, p: f64) -> f64 {
+    if t == 0.0 { 0.0 } else { t * log(if p < 1.0e-300 { 1.0e-300 } else { p }) }
+}
+
+/// Adds the gradients of one sample to `gw` and `gb`, for a loss of your own.
+/// `values` comes from `net_forward`; `error` is the loss's derivative by the
+/// sums of the last layer (with a `Linear` output layer: by the outputs).
+pub def net_backward(net: &Network, values: &list<list<f64>>, error: list<f64>, gw: &mut list<f64>, gb: &mut list<f64>) -> unit effect alloc {
+    var delta = error
+    var w = list_len(net.weights)
+    var b = list_len(net.biases)
+    val layers = list_len(net.sizes) - 1
+    for back in 0..layers {
+        val l = layers - 1 - back
+        val n_in = list_get(net.sizes, l)
+        val n_out = list_get(net.sizes, l + 1)
+        w = w - n_in * n_out
+        b = b - n_out
+        val input = list_get(values, l).clone()
+        val before: list<f64> = list()
+        for _ in 0..n_in { list_push(before, 0.0); }
+        for o in 0..n_out {
+            val d = list_get(delta, o)
+            list_set(gb, b + o, list_get(gb, b + o) + d);
+            for i in 0..n_in {
+                val at = w + o * n_in + i
+                list_set(gw, at, list_get(gw, at) + d * list_get(input, i));
+                list_set(before, i, list_get(before, i) + d * list_get(net.weights, at));
+            }
+        }
+        if l > 0 {
+            for i in 0..n_in { list_set(before, i, list_get(before, i) * hidden_slope(net.hidden, list_get(input, i))); }
+        }
+        delta = before
+    }
+}
+
+/// The loss's gradients by the weights and by the biases, for one sample.
+pub def net_gradients(net: &Network, x: &list<f64>, target: &list<f64>) -> (list<f64>, list<f64>) effect alloc, throw {
+    val values = net_forward(net, x)
+    val p = list_get(values, list_len(values) - 1).clone()
+    assert(list_len(target) == list_len(p), "the target has the wrong number of values")
+    // For all three pairs of output layer and loss this is simply p - target.
+    val error: list<f64> = list()
+    for i in 0..list_len(p) { list_push(error, list_get(p, i) - list_get(target, i)); }
+    var gw = zeros_like(net.weights)
+    var gb = zeros_like(net.biases)
+    net_backward(net, values, error, &mut gw, &mut gb)
+    (gw, gb)
+}
+
+/// Adam with decoupled weight decay (Loshchilov and Hutter 2019, algorithm 2).
+/// Each step takes `schedule * (rate * m / (sqrt(v) + epsilon) + weight_decay * w)`
+/// from a weight, so the decay is not multiplied by `rate`; biases do not decay.
+/// Gradients longer than `clip_norm` are scaled down to it (0: never).
+pub record AdamW {
+    rate: f64,
+    beta1: f64,
+    beta2: f64,
+    epsilon: f64,
+    weight_decay: f64,
+    schedule: f64,
+    clip_norm: f64,
+    step: i64,
+    m_weights: list<f64>,
+    v_weights: list<f64>,
+    m_biases: list<f64>,
+    v_biases: list<f64>
+}
+
+/// An optimiser for `net` with the paper's settings: 0.9, 0.999 and 1e-8.
+pub def adamw_new(net: &Network, rate: f64, weight_decay: f64) -> AdamW effect alloc {
+    AdamW {
+        rate: rate, beta1: 0.9, beta2: 0.999, epsilon: 0.00000001,
+        weight_decay: weight_decay, schedule: 1.0, clip_norm: 0.0, step: 0,
+        m_weights: zeros_like(net.weights), v_weights: zeros_like(net.weights),
+        m_biases: zeros_like(net.biases), v_biases: zeros_like(net.biases)
+    }
+}
+
+def sum_of_squares(xs: &list<f64>) -> f64 {
+    var total = 0.0
+    for x in xs { total = total + x * x }
+    total
+}
+
+/// One optimiser step with the given gradients.
+pub def adamw_step(opt: &mut AdamW, net: &mut Network, grad_weights: &list<f64>, grad_biases: &list<f64>) -> unit effect alloc, throw {
+    assert(list_len(grad_weights) == list_len(net.weights) && list_len(grad_biases) == list_len(net.biases), "the gradients do not belong to this network")
+    val norm = sqrt(sum_of_squares(grad_weights) + sum_of_squares(grad_biases))
+    val scale = if opt.clip_norm > 0.0 && norm > opt.clip_norm { opt.clip_norm / norm } else { 1.0 }
+    opt.step = opt.step + 1
+    val c1 = 1.0 - pow(opt.beta1, to_f64(opt.step))
+    val c2 = 1.0 - pow(opt.beta2, to_f64(opt.step))
+    for i in 0..list_len(net.weights) {
+        val g = scale * list_get(grad_weights, i)
+        val m = opt.beta1 * list_get(opt.m_weights, i) + (1.0 - opt.beta1) * g
+        val v = opt.beta2 * list_get(opt.v_weights, i) + (1.0 - opt.beta2) * g * g
+        list_set(opt.m_weights, i, m);
+        list_set(opt.v_weights, i, v);
+        val old = list_get(net.weights, i)
+        list_set(net.weights, i, old - opt.schedule * (opt.rate * (m / c1) / (sqrt(v / c2) + opt.epsilon) + opt.weight_decay * old));
+    }
+    for i in 0..list_len(net.biases) {
+        val g = scale * list_get(grad_biases, i)
+        val m = opt.beta1 * list_get(opt.m_biases, i) + (1.0 - opt.beta1) * g
+        val v = opt.beta2 * list_get(opt.v_biases, i) + (1.0 - opt.beta2) * g * g
+        list_set(opt.m_biases, i, m);
+        list_set(opt.v_biases, i, v);
+        list_set(net.biases, i, list_get(net.biases, i) - opt.schedule * opt.rate * (m / c1) / (sqrt(v / c2) + opt.epsilon));
+    }
+}
+
+def row_at(flat: &list<f64>, width: i64, row: i64) -> list<f64> effect alloc {
+    val out: list<f64> = list()
+    for i in 0..width { list_push(out, list_get(flat, row * width + i)); }
+    out
+}
+
+/// Trains on the given rows as one batch, with the mean of their gradients.
+/// `X` and `Y` hold one sample after another. Gives the batch's mean loss
+/// before the step.
+pub def net_train_batch(net: &mut Network, opt: &mut AdamW, X: &list<f64>, Y: &list<f64>, rows: &list<i64>) -> f64 effect alloc, throw {
+    val count = list_len(rows)
+    if count == 0 { return 0.0 }
+    val n_in = list_get(net.sizes, 0)
+    val n_out = list_get(net.sizes, list_len(net.sizes) - 1)
+    var gw = zeros_like(net.weights)
+    var gb = zeros_like(net.biases)
+    var loss = 0.0
+    for row in rows {
+        val x = row_at(X, n_in, row)
+        val t = row_at(Y, n_out, row)
+        val values = net_forward(net, x)
+        val p = list_get(values, list_len(values) - 1).clone()
+        val error: list<f64> = list()
+        for i in 0..n_out { list_push(error, (list_get(p, i) - list_get(t, i)) / to_f64(count)); }
+        loss = loss + loss_of(net.output, p, t)
+        net_backward(net, values, error, &mut gw, &mut gb)
+    }
+    adamw_step(opt, net, gw, gb)
+    loss / to_f64(count)
+}
+
+/// Trains for `epochs` passes over the data in batches of `batch` samples, in
+/// a new random order each time. Gives the mean loss of the last pass.
+pub def net_fit(net: &mut Network, opt: &mut AdamW, X: &list<f64>, Y: &list<f64>, epochs: i64, batch: i64) -> f64 effect alloc, random, throw {
+    val n_in = list_get(net.sizes, 0)
+    val n_out = list_get(net.sizes, list_len(net.sizes) - 1)
+    val samples = list_len(X) / n_in
+    assert(batch > 0, "a batch needs at least one sample")
+    assert(samples * n_in == list_len(X) && samples * n_out == list_len(Y), "X and Y do not hold the same number of whole samples")
+    var mean = 0.0
+    for _ in 0..epochs {
+        val order = shuffle_indices(samples)
+        var total = 0.0
+        var start = 0
+        while start < samples {
+            val rows: list<i64> = list()
+            for i in start..min(start + batch, samples) { list_push(rows, list_get(order, i)); }
+            total = total + net_train_batch(net, opt, X, Y, rows) * to_f64(list_len(rows))
+            start = start + batch
+        }
+        mean = if samples == 0 { 0.0 } else { total / to_f64(samples) }
+    }
+    mean
+}
+
+def joined(xs: &list<f64>) -> str effect alloc {
+    val parts: list<str> = list()
+    for x in xs { list_push(parts, to_str(x)); }
+    join(parts, " ")
+}
+
+/// Writes the network as text, every number with all its digits.
+pub def net_save(net: &Network, path: &str) -> result<bool, str> effect fs, alloc {
+    val hidden = when net.hidden { HiddenLayer.Relu => "relu", HiddenLayer.Tanh => "tanh", HiddenLayer.Sigmoid => "sigmoid" }
+    val output = when net.output { OutputLayer.Linear => "linear", OutputLayer.Logistic => "logistic", OutputLayer.Softmax => "softmax" }
+    val sizes: list<str> = list()
+    for n in net.sizes { list_push(sizes, to_str(n)); }
+    write_text(path, "iris-network 1\n" + hidden + " " + output + "\n" + join(sizes, " ") + "\n" + joined(net.weights) + "\n" + joined(net.biases) + "\nend\n")
+}
+
+def numbers_in(line: &str, count: i64) -> option<list<f64>> effect alloc {
+    val out: list<f64> = list()
+    for part in split(line, " ") {
+        when parse_f64(part) {
+            some(x) => { if x - x != 0.0 { return none } list_push(out, x); }
+            none => { return none }
+        }
+    }
+    if list_len(out) == count { some(out) } else { none }
+}
+
+/// Reads a network that `net_save` wrote. A file that is damaged or cut short
+/// gives `err`, never a part of a network.
+pub def net_load(path: &str) -> result<Network, str> effect fs, alloc {
+    val lines = split(read_text(path)?, "\n")
+    if list_get(lines, 0) != "iris-network 1" { return err("not a saved network: " + path) }
+    // The last line shows that nothing is missing, not even a digit.
+    if list_len(lines) < 6 || list_get(lines, 5) != "end" { return err("the network file is cut short: " + path) }
+    val kinds = split(list_get(lines, 1), " ")
+    if list_len(kinds) != 2 { return err("damaged network file: " + path) }
+    val hidden = when list_get(kinds, 0) {
+        "relu" => HiddenLayer.Relu,
+        "tanh" => HiddenLayer.Tanh,
+        "sigmoid" => HiddenLayer.Sigmoid,
+        _ => { return err("unknown hidden layer in " + path) }
+    }
+    val output = when list_get(kinds, 1) {
+        "linear" => OutputLayer.Linear,
+        "logistic" => OutputLayer.Logistic,
+        "softmax" => OutputLayer.Softmax,
+        _ => { return err("unknown output layer in " + path) }
+    }
+    val sizes: list<i64> = list()
+    for part in split(list_get(lines, 2), " ") {
+        val n = when parse_i64(part) { some(v) => v, none => 0 }
+        if n < 1 || n > 1000000000 { return err("damaged network file: " + path) }
+        list_push(sizes, n);
+    }
+    if list_len(sizes) < 2 { return err("damaged network file: " + path) }
+    var n_weights = 0
+    var n_biases = 0
+    for l in 1..list_len(sizes) {
+        n_weights = n_weights + list_get(sizes, l - 1) * list_get(sizes, l)
+        n_biases = n_biases + list_get(sizes, l)
+    }
+    if let some(weights) = numbers_in(list_get(lines, 3), n_weights) {
+        if let some(biases) = numbers_in(list_get(lines, 4), n_biases) {
+            return ok(Network { sizes: sizes, weights: weights, biases: biases, hidden: hidden, output: output })
+        }
+    }
+    err("damaged network file: " + path)
+}
+
+// ---------------------------------------------------------------------------
+// Mean gradients and second derivatives
+// ---------------------------------------------------------------------------
+
+/// The gradients and the loss, each the mean over all samples of `X` and `Y`.
+pub def net_mean_gradients(net: &Network, X: &list<f64>, Y: &list<f64>) -> (list<f64>, list<f64>, f64) effect alloc, throw {
+    val n_in = list_get(net.sizes, 0)
+    val n_out = list_get(net.sizes, list_len(net.sizes) - 1)
+    val samples = list_len(X) / n_in
+    assert(samples > 0 && samples * n_in == list_len(X) && samples * n_out == list_len(Y), "X and Y do not hold the same number of whole samples")
+    var gw = zeros_like(net.weights)
+    var gb = zeros_like(net.biases)
+    var loss = 0.0
+    for row in 0..samples {
+        val values = net_forward(net, row_at(X, n_in, row))
+        val p = list_get(values, list_len(values) - 1).clone()
+        val t = row_at(Y, n_out, row)
+        val error: list<f64> = list()
+        for i in 0..n_out { list_push(error, (list_get(p, i) - list_get(t, i)) / to_f64(samples)); }
+        loss = loss + loss_of(net.output, p, t) / to_f64(samples)
+        net_backward(net, values, error, &mut gw, &mut gb)
+    }
+    (gw, gb, loss)
+}
+
+// How the derivative of a hidden unit changes when its value `a` moves by `da`.
+def hidden_slope_change(kind: &HiddenLayer, a: f64, da: f64) -> f64 {
+    when kind {
+        HiddenLayer.Relu => 0.0,
+        HiddenLayer.Tanh => -2.0 * a * da,
+        HiddenLayer.Sigmoid => (1.0 - 2.0 * a) * da,
+    }
+}
+
+/// The loss's matrix of second derivatives times a direction, without forming
+/// the matrix (Pearlmutter 1994): how the gradients of one sample change along
+/// `dir_weights` and `dir_biases`.
+pub def net_hessian_product(net: &Network, x: &list<f64>, target: &list<f64>, dir_weights: &list<f64>, dir_biases: &list<f64>) -> (list<f64>, list<f64>) effect alloc, throw {
+    val layers = list_len(net.sizes) - 1
+    val values = net_forward(net, x)
+    // Forward: how each layer's values move.
+    val moves: list<list<f64>> = list()
+    list_push(moves, zeros_like(x));
+    var w = 0
+    var b = 0
+    for l in 0..layers {
+        val n_in = list_get(net.sizes, l)
+        val n_out = list_get(net.sizes, l + 1)
+        val a = list_get(values, l).clone()
+        val da = list_get(moves, l).clone()
+        val next = list_get(values, l + 1).clone()
+        val dz: list<f64> = list()
+        for o in 0..n_out {
+            var sum = list_get(dir_biases, b + o)
+            for i in 0..n_in {
+                val at = w + o * n_in + i
+                sum = sum + list_get(dir_weights, at) * list_get(a, i) + list_get(net.weights, at) * list_get(da, i)
+            }
+            list_push(dz, sum);
+        }
+        val shift: list<f64> = list()
+        if l < layers - 1 {
+            for o in 0..n_out { list_push(shift, hidden_slope(net.hidden, list_get(next, o)) * list_get(dz, o)); }
+        } else {
+            var mean = 0.0
+            for o in 0..n_out { mean = mean + list_get(next, o) * list_get(dz, o) }
+            for o in 0..n_out {
+                val p = list_get(next, o)
+                list_push(shift, when net.output {
+                    OutputLayer.Linear => list_get(dz, o),
+                    OutputLayer.Logistic => p * (1.0 - p) * list_get(dz, o),
+                    OutputLayer.Softmax => p * (list_get(dz, o) - mean),
+                });
+            }
+        }
+        list_push(moves, shift);
+        w = w + n_in * n_out
+        b = b + n_out
+    }
+    // Backward: the errors, and how they move.
+    val hw = zeros_like(net.weights)
+    val hb = zeros_like(net.biases)
+    var delta: list<f64> = list()
+    var change = list_get(moves, layers).clone()
+    val p = list_get(values, layers).clone()
+    assert(list_len(target) == list_len(p), "the target has the wrong number of values")
+    for i in 0..list_len(p) { list_push(delta, list_get(p, i) - list_get(target, i)); }
+    for back in 0..layers {
+        val l = layers - 1 - back
+        val n_in = list_get(net.sizes, l)
+        val n_out = list_get(net.sizes, l + 1)
+        w = w - n_in * n_out
+        b = b - n_out
+        val a = list_get(values, l).clone()
+        val da = list_get(moves, l).clone()
+        val before: list<f64> = list()
+        val before_change: list<f64> = list()
+        for i in 0..n_in {
+            var sum = 0.0
+            var moved = 0.0
+            for o in 0..n_out {
+                val at = w + o * n_in + i
+                val d = list_get(delta, o)
+                val dd = list_get(change, o)
+                list_set(hw, at, dd * list_get(a, i) + d * list_get(da, i));
+                sum = sum + list_get(net.weights, at) * d
+                moved = moved + list_get(dir_weights, at) * d + list_get(net.weights, at) * dd
+            }
+            val slope = hidden_slope(net.hidden, list_get(a, i))
+            list_push(before, sum * slope);
+            list_push(before_change, moved * slope + sum * hidden_slope_change(net.hidden, list_get(a, i), list_get(da, i)));
+        }
+        for o in 0..n_out { list_set(hb, b + o, list_get(change, o)); }
+        delta = before
+        change = before_change
+    }
+    (hw, hb)
 }

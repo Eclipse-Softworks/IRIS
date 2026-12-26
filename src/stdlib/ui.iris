@@ -33,7 +33,7 @@ pub def ui_state_new() -> UiState {
 }
 
 /// Append a vertical flex/stack container (`Col`) owning `children`.
-pub def ui_col(tree: UiTree, key: str, style: UiStyle, children: list<i64>) -> i64 effect alloc {
+pub def ui_col(tree: UiTree, key: &str, style: UiStyle, children: list<i64>) -> i64 effect alloc {
     return ui_add_node(
         tree,
         UiNode {
@@ -46,7 +46,7 @@ pub def ui_col(tree: UiTree, key: str, style: UiStyle, children: list<i64>) -> i
 }
 
 /// Append a horizontal flex container (`Row`) owning `children`.
-pub def ui_row(tree: UiTree, key: str, style: UiStyle, children: list<i64>) -> i64 effect alloc {
+pub def ui_row(tree: UiTree, key: &str, style: UiStyle, children: list<i64>) -> i64 effect alloc {
     return ui_add_node(
         tree,
         UiNode {
@@ -59,7 +59,7 @@ pub def ui_row(tree: UiTree, key: str, style: UiStyle, children: list<i64>) -> i
 }
 
 /// Append an overlay container (`Stack`) positioning `children` inside shared bounds.
-pub def ui_stack(tree: UiTree, key: str, style: UiStyle, children: list<i64>) -> i64 effect alloc {
+pub def ui_stack(tree: UiTree, key: &str, style: UiStyle, children: list<i64>) -> i64 effect alloc {
     return ui_add_node(
         tree,
         UiNode {
@@ -72,7 +72,7 @@ pub def ui_stack(tree: UiTree, key: str, style: UiStyle, children: list<i64>) ->
 }
 
 /// Append an elevated bordered surface container (`Card`) owning `children`.
-pub def ui_card(tree: UiTree, key: str, style: UiStyle, children: list<i64>) -> i64 effect alloc {
+pub def ui_card(tree: UiTree, key: &str, style: UiStyle, children: list<i64>) -> i64 effect alloc {
     val card_style = UiStyle {
         bg: if style.bg.a > 0 { style.bg } else { tree.theme.panel },
         fg: style.fg,
@@ -113,7 +113,7 @@ pub def ui_spacer(tree: UiTree, flex: f64, min_w: f64, min_h: f64) -> i64 effect
 }
 
 /// Append a bold section heading styled with `tone`.
-pub def ui_heading(tree: UiTree, key: str, text: str, tone: UiTone) -> i64 effect alloc {
+pub def ui_heading(tree: UiTree, key: &str, text: &str, tone: UiTone) -> i64 effect alloc {
     val empty: list<i64> = list()
     return ui_add_node(
         tree,
@@ -129,7 +129,7 @@ pub def ui_heading(tree: UiTree, key: str, text: str, tone: UiTone) -> i64 effec
 }
 
 /// Append a text label widget.
-pub def ui_label(tree: UiTree, key: str, text: str, style: UiStyle) -> i64 effect alloc {
+pub def ui_label(tree: UiTree, key: &str, text: &str, style: UiStyle) -> i64 effect alloc {
     val empty: list<i64> = list()
     return ui_add_node(
         tree,
@@ -144,7 +144,7 @@ pub def ui_label(tree: UiTree, key: str, text: str, style: UiStyle) -> i64 effec
 }
 
 /// Append a semantic pill badge (`Badge`).
-pub def ui_badge(tree: UiTree, key: str, text: str, tone: UiTone) -> i64 effect alloc {
+pub def ui_badge(tree: UiTree, key: &str, text: &str, tone: UiTone) -> i64 effect alloc {
     val empty: list<i64> = list()
     return ui_add_node(
         tree,
@@ -159,16 +159,16 @@ pub def ui_badge(tree: UiTree, key: str, text: str, tone: UiTone) -> i64 effect 
 }
 
 /// Append a primary push button dispatching `action` on click.
-pub def ui_button(tree: UiTree, key: str, text: str, action: str) -> i64 effect alloc {
+pub def ui_button(tree: UiTree, key: &str, text: &str, action: &str) -> i64 effect alloc {
     return ui_button_tone(tree, key, text, action, UiTone.Primary)
 }
 
 /// Append a semantic-toned push button dispatching `action` on click.
 pub def ui_button_tone(
     tree: UiTree,
-    key: str,
-    text: str,
-    action: str,
+    key: &str,
+    text: &str,
+    action: &str,
     tone: UiTone,
 ) -> i64 effect alloc {
     val empty: list<i64> = list()
@@ -185,11 +185,165 @@ pub def ui_button_tone(
     )
 }
 
+/// Appearance and interaction for an action. Supply a human-readable label even for IconOnly.
+pub record UiButtonSpec {
+    label: str,
+    action: str,
+    variant: UiButtonVariant = UiButtonVariant.Solid,
+    tone: UiTone = UiTone.Primary,
+    size: UiButtonSize = UiButtonSize.Regular,
+    content: UiButtonContent = UiButtonContent.Text,
+    icon: UiIcon = UiIcon.Spark,
+    tooltip: str = "",
+    disabled: bool = false,
+    busy: bool = false,
+}
+
+def action_style(theme: UiTheme, spec: UiButtonSpec) -> UiStyle {
+    val height = when spec.size {
+        UiButtonSize.Compact => 28.0,
+        UiButtonSize.Regular => 36.0,
+        UiButtonSize.Large => 44.0,
+    }
+    val fs = 14.0 + (height - 36.0) * 0.25
+    val solid = spec.variant == UiButtonVariant.Solid
+    val accent = tone_color(theme, spec.tone)
+    return UiStyle {
+        variant: spec.variant,
+        bg: if solid { accent } else { rgba(0, 0, 0, 0) },
+        fg: if solid { contrast_fg(accent) } else { accent },
+        font_size: fs,
+        min_h: height,
+        pad_x: height * 0.375,
+        gap: height / 5.0,
+        radius: theme.radius * height / 36.0,
+        align: UiAlign.Center,
+        bold: true,
+    }
+}
+
+/// Append a configurable button. Busy buttons keep their measured size and block repeat activation.
+pub def ui_action_button(tree: UiTree, key: &str, spec: UiButtonSpec) -> i64 effect alloc {
+    val empty: list<i64> = list()
+    val label = if len(spec.label) > 0 { spec.label } else { spec.action }
+    val tip = if len(spec.tooltip) == 0 && spec.content == UiButtonContent.IconOnly {
+        label
+    } else {
+        spec.tooltip
+    }
+    return ui_add_node(
+        tree,
+        UiNode {
+            key: key,
+            kind: WidgetKind.Button,
+            text: label,
+            action: spec.action,
+            tone: spec.tone,
+            style: action_style(tree.theme, spec),
+            icon: spec.icon,
+            button_content: spec.content,
+            tooltip: tip,
+            disabled: spec.disabled || spec.busy,
+            busy: spec.busy,
+            children: empty,
+        },
+    )
+}
+
+/// Append a compact icon tool with a visible hover hint and a matching accessible name.
+pub def ui_tool_button(
+    tree: UiTree,
+    key: &str,
+    icon: UiIcon,
+    label: &str,
+    action: &str,
+) -> i64 effect alloc {
+    return ui_action_button(
+        tree,
+        key,
+        UiButtonSpec {
+            label: label,
+            action: action,
+            content: UiButtonContent.IconOnly,
+            icon: icon,
+            size: UiButtonSize.Compact,
+            variant: UiButtonVariant.Ghost,
+            tone: UiTone.Neutral,
+        },
+    )
+}
+
+/// Pair a primary action with a separately focusable chevron. Handle more_action to show options.
+pub def ui_split_button(
+    tree: UiTree,
+    key: &str,
+    spec: UiButtonSpec,
+    more_action: &str,
+) -> i64 effect alloc {
+    val primary = ui_action_button(tree, key + ".primary", spec)
+    val more = ui_action_button(
+        tree,
+        key + ".more",
+        UiButtonSpec {
+            label: "More options for " + spec.label,
+            action: more_action,
+            content: UiButtonContent.IconOnly,
+            icon: UiIcon.ChevronDown,
+            size: spec.size,
+            variant: spec.variant,
+            tone: spec.tone,
+            disabled: spec.disabled || spec.busy,
+        },
+    )
+    return ui_row(tree, key, UiStyle { gap: 2.0, align: UiAlign.Center }, list(primary, more))
+}
+
+/// Append a single-line status banner with optional trailing controls such as Retry or Dismiss.
+pub def ui_banner(
+    tree: UiTree,
+    key: &str,
+    text: &str,
+    tone: UiTone,
+    actions: &list<i64>,
+) -> i64 effect alloc {
+    val accent = tone_color(tree.theme, tone)
+    val symbol = when tone {
+        UiTone.Success => UiIcon.CheckCircle,
+        UiTone.Warning => UiIcon.Warning,
+        UiTone.Danger => UiIcon.AlertCircle,
+        _ => UiIcon.Info,
+    }
+    val glyph = ui_icon(tree, key + ".icon", symbol, 22.0, tone)
+    val message = ui_label(
+        tree,
+        key + ".message",
+        text,
+        UiStyle { flex: 1.0, fg: tree.theme.fg, align: UiAlign.Center, ellipsis: true },
+    )
+    val children = list(glyph, message)
+    for i in 0..list_len(actions) {
+        list_push(children, list_get(actions, i))
+    }
+    return ui_row(
+        tree,
+        key,
+        UiStyle {
+            bg: mix_color(tree.theme.panel, accent, 0.10),
+            border: mix_color(tree.theme.panel, accent, 0.36),
+            border_width: 1.0,
+            pad_x: 14.0,
+            pad_y: 10.0,
+            gap: 10.0,
+        },
+        children,
+    )
+}
+
 /// Append a boolean checkbox widget.
 pub def ui_checkbox(
     tree: UiTree,
-    key: str,
-    text: str,
+    key: &str,
+    text: &str,
     checked: bool,
     tone: UiTone,
 ) -> i64 effect alloc {
@@ -210,8 +364,8 @@ pub def ui_checkbox(
 /// Append a pill switch toggle widget.
 pub def ui_toggle(
     tree: UiTree,
-    key: str,
-    text: str,
+    key: &str,
+    text: &str,
     checked: bool,
     tone: UiTone,
 ) -> i64 effect alloc {
@@ -232,8 +386,8 @@ pub def ui_toggle(
 /// Append a `[0.0, max_val]` horizontal slider widget.
 pub def ui_slider(
     tree: UiTree,
-    key: str,
-    label: str,
+    key: &str,
+    label: &str,
     value: f64,
     max_val: f64,
 ) -> i64 effect alloc {
@@ -243,8 +397,8 @@ pub def ui_slider(
 /// Append a bounded horizontal slider using `bounds.w` (`min`) and `bounds.h` (`max`).
 pub def ui_slider_range(
     tree: UiTree,
-    key: str,
-    label: str,
+    key: &str,
+    label: &str,
     value: f64,
     bounds: UiSize,
 ) -> i64 effect alloc {
@@ -268,9 +422,9 @@ pub def ui_slider_range(
 /// Append a single-line editable text input box.
 pub def ui_text_input(
     tree: UiTree,
-    key: str,
-    text: str,
-    placeholder: str,
+    key: &str,
+    text: &str,
+    placeholder: &str,
     style: UiStyle,
 ) -> i64 effect alloc {
     val empty: list<i64> = list()
@@ -298,7 +452,7 @@ pub def ui_text_input(
 /// Append a compact sparkline time-series chart widget.
 pub def ui_sparkline(
     tree: UiTree,
-    key: str,
+    key: &str,
     series: ChartSeries,
     style: UiStyle,
 ) -> i64 effect alloc {
@@ -321,7 +475,7 @@ pub def ui_sparkline(
 /// Append a titled time-series line chart widget.
 pub def ui_line_chart(
     tree: UiTree,
-    key: str,
+    key: &str,
     series: ChartSeries,
     style: UiStyle,
 ) -> i64 effect alloc {
@@ -352,9 +506,9 @@ pub def ui_line_chart(
 /// Append a selectable interactive polar radar scope with highlighted `selected_label` blip.
 pub def ui_radar_scope_interactive(
     tree: UiTree,
-    key: str,
+    key: &str,
     spec: RadarSpec,
-    selected_label: str,
+    selected_label: &str,
     style: UiStyle,
 ) -> i64 effect alloc {
     val empty: list<i64> = list()
@@ -386,7 +540,7 @@ pub def ui_radar_scope_interactive(
 /// Append a polar radar scope widget backed by `spec`.
 pub def ui_radar_scope(
     tree: UiTree,
-    key: str,
+    key: &str,
     spec: RadarSpec,
     style: UiStyle,
 ) -> i64 effect alloc {
@@ -396,9 +550,9 @@ pub def ui_radar_scope(
 /// Append an interactive polar radar scope dispatching `action` on click.
 pub def ui_radar_scope_action(
     tree: UiTree,
-    key: str,
+    key: &str,
     spec: RadarSpec,
-    action: str,
+    action: &str,
     style: UiStyle,
 ) -> i64 effect alloc {
     val empty: list<i64> = list()
@@ -429,7 +583,7 @@ pub def ui_radar_scope_action(
 /// Append a CPU-rasterized heatmap surface widget from a `TensorSpec`.
 pub def ui_tensor_from_grid(
     tree: UiTree,
-    key: str,
+    key: &str,
     spec: TensorSpec,
     style: UiStyle,
 ) -> i64 effect alloc {
@@ -459,9 +613,9 @@ pub def ui_tensor_from_grid(
 /// Append a CPU-rasterized heatmap directly from a `std.tensor.Tensor` (`1D` or `2D`).
 pub def ui_tensor_surface(
     tree: UiTree,
-    key: str,
+    key: &str,
     t: Tensor,
-    title: str,
+    title: &str,
     style: UiStyle,
 ) -> i64 effect alloc {
     val data = tensor_data(t)
@@ -497,7 +651,7 @@ pub def ui_tensor_surface(
 }
 
 /// Append a styled table column header strip.
-pub def ui_table_header(tree: UiTree, key: str, text: str, style: UiStyle) -> i64 effect alloc {
+pub def ui_table_header(tree: UiTree, key: &str, text: &str, style: UiStyle) -> i64 effect alloc {
     val empty: list<i64> = list()
     return ui_add_node(
         tree,
@@ -514,8 +668,8 @@ pub def ui_table_header(tree: UiTree, key: str, text: str, style: UiStyle) -> i6
 /// Append a selectable monospace telemetry table row highlighted with `tone`.
 pub def ui_table_row_selectable(
     tree: UiTree,
-    key: str,
-    text: str,
+    key: &str,
+    text: &str,
     checked: bool,
     tone: UiTone,
 ) -> i64 effect alloc {
@@ -538,8 +692,8 @@ pub def ui_table_row_selectable(
 /// Append a monospace telemetry table row band highlighted with `tone`.
 pub def ui_table_row(
     tree: UiTree,
-    key: str,
-    text: str,
+    key: &str,
+    text: &str,
     tone: UiTone,
     style: UiStyle,
 ) -> i64 effect alloc {
@@ -558,7 +712,7 @@ pub def ui_table_row(
 }
 
 /// Append a horizontal wrapping flow container (`Wrap`) owning `children`.
-pub def ui_wrap(tree: UiTree, key: str, style: UiStyle, children: list<i64>) -> i64 effect alloc {
+pub def ui_wrap(tree: UiTree, key: &str, style: UiStyle, children: list<i64>) -> i64 effect alloc {
     return ui_add_node(
         tree,
         UiNode {
@@ -573,7 +727,7 @@ pub def ui_wrap(tree: UiTree, key: str, style: UiStyle, children: list<i64>) -> 
 /// Append a responsive equal-column grid container (`Grid`) with `cols` columns.
 pub def ui_grid(
     tree: UiTree,
-    key: str,
+    key: &str,
     cols: i64,
     gap: f64,
     children: list<i64>,
@@ -596,7 +750,7 @@ pub def ui_grid(
 /// Append a two-pane resizable split view (`SplitPane`) with initial `ratio` (`0.15..0.85`).
 pub def ui_split_pane(
     tree: UiTree,
-    key: str,
+    key: &str,
     ratio: f64,
     left_child: i64,
     right_child: i64,
@@ -615,7 +769,7 @@ pub def ui_split_pane(
 }
 
 /// Append a subtle horizontal divider rule with optional centered `label`.
-pub def ui_divider(tree: UiTree, label: str) -> i64 effect alloc {
+pub def ui_divider(tree: UiTree, label: &str) -> i64 effect alloc {
     val empty: list<i64> = list()
     return ui_add_node(
         tree,
@@ -628,7 +782,7 @@ pub def ui_divider(tree: UiTree, label: str) -> i64 effect alloc {
 }
 
 /// Append a vector SVG icon widget (`Icon`) at logical square `size`.
-pub def ui_icon(tree: UiTree, key: str, icon: UiIcon, size: f64, tone: UiTone) -> i64 effect alloc {
+pub def ui_icon(tree: UiTree, key: &str, icon: UiIcon, size: f64, tone: UiTone) -> i64 effect alloc {
     val empty: list<i64> = list()
     return ui_add_node(
         tree,
@@ -646,11 +800,11 @@ pub def ui_icon(tree: UiTree, key: str, icon: UiIcon, size: f64, tone: UiTone) -
 /// Append an icon-and-optional-label interactive button (`IconButton`).
 pub def ui_icon_button(
     tree: UiTree,
-    key: str,
+    key: &str,
     icon: UiIcon,
-    text: str,
+    text: &str,
     tone: UiTone,
-    action: str,
+    action: &str,
 ) -> i64 effect alloc {
     val empty: list<i64> = list()
     return ui_add_node(
@@ -670,12 +824,12 @@ pub def ui_icon_button(
 /// Append a radio selection item (`Radio`) bound to option index `selected_idx`.
 pub def ui_radio(
     tree: UiTree,
-    key: str,
-    text: str,
+    key: &str,
+    text: &str,
     checked: bool,
     selected_idx: i64,
     tone: UiTone,
-    action: str,
+    action: &str,
 ) -> i64 effect alloc {
     val empty: list<i64> = list()
     return ui_add_node(
@@ -696,11 +850,11 @@ pub def ui_radio(
 /// Append a dropdown selector (`Select`) backed by `options` and active `selected_idx`.
 pub def ui_select(
     tree: UiTree,
-    key: str,
+    key: &str,
     options: list<str>,
     selected_idx: i64,
-    placeholder: str,
-    action: str,
+    placeholder: &str,
+    action: &str,
 ) -> i64 effect alloc {
     val idx = ui_push_select(tree, SelectSpec { options: options, placeholder: placeholder })
     val empty: list<i64> = list()
@@ -721,11 +875,11 @@ pub def ui_select(
 /// Append a horizontal tab strip (`Tabs`) with animated indicator underline.
 pub def ui_tabs(
     tree: UiTree,
-    key: str,
+    key: &str,
     labels: list<str>,
     selected_idx: i64,
     tone: UiTone,
-    action: str,
+    action: &str,
 ) -> i64 effect alloc {
     val idx = ui_push_tabs(tree, TabsSpec { labels: labels })
     val empty: list<i64> = list()
@@ -746,11 +900,11 @@ pub def ui_tabs(
 /// Append an animated pill segmented control (`Segmented`).
 pub def ui_segmented(
     tree: UiTree,
-    key: str,
+    key: &str,
     labels: list<str>,
     selected_idx: i64,
     tone: UiTone,
-    action: str,
+    action: &str,
 ) -> i64 effect alloc {
     val idx = ui_push_tabs(tree, TabsSpec { labels: labels })
     val empty: list<i64> = list()
@@ -771,12 +925,12 @@ pub def ui_segmented(
 /// Append a numeric `[-]` / `[+]` stepper control (`Stepper`).
 pub def ui_stepper(
     tree: UiTree,
-    key: str,
+    key: &str,
     value: f64,
     min_val: f64,
     max_val: f64,
     step: f64,
-    action: str,
+    action: &str,
 ) -> i64 effect alloc {
     val empty: list<i64> = list()
     return ui_add_node(
@@ -798,12 +952,12 @@ pub def ui_stepper(
 /// Append a navigation rail/sidebar item (`NavItem`) with icon, label, active indicator, and optional badge.
 pub def ui_nav_item(
     tree: UiTree,
-    key: str,
+    key: &str,
     icon: UiIcon,
-    text: str,
+    text: &str,
     active: bool,
-    badge: str,
-    action: str,
+    badge: &str,
+    action: &str,
 ) -> i64 effect alloc {
     val empty: list<i64> = list()
     return ui_add_node(
@@ -825,10 +979,10 @@ pub def ui_nav_item(
 /// Append a collapsible disclosure container (`Accordion`) owning `children`.
 pub def ui_accordion(
     tree: UiTree,
-    key: str,
-    title: str,
+    key: &str,
+    title: &str,
     open: bool,
-    action: str,
+    action: &str,
     children: list<i64>,
 ) -> i64 effect alloc {
     return ui_add_node(
@@ -848,11 +1002,11 @@ pub def ui_accordion(
 /// Append a selectable compact tag chip (`Chip`).
 pub def ui_chip(
     tree: UiTree,
-    key: str,
-    text: str,
+    key: &str,
+    text: &str,
     selected: bool,
     tone: UiTone,
-    action: str,
+    action: &str,
 ) -> i64 effect alloc {
     val empty: list<i64> = list()
     return ui_add_node(
@@ -872,9 +1026,9 @@ pub def ui_chip(
 /// Append a multiline text editor control (`TextArea`).
 pub def ui_text_area(
     tree: UiTree,
-    key: str,
-    text: str,
-    placeholder: str,
+    key: &str,
+    text: &str,
+    placeholder: &str,
     min_h: f64,
 ) -> i64 effect alloc {
     val empty: list<i64> = list()
@@ -894,8 +1048,8 @@ pub def ui_text_area(
 /// Append a horizontal determinate progress bar (`ProgressBar`).
 pub def ui_progress_bar(
     tree: UiTree,
-    key: str,
-    label: str,
+    key: &str,
+    label: &str,
     value: f64,
     max_val: f64,
     tone: UiTone,
@@ -919,8 +1073,8 @@ pub def ui_progress_bar(
 /// Append a circular arc progress ring (`ProgressRing`).
 pub def ui_progress_ring(
     tree: UiTree,
-    key: str,
-    label: str,
+    key: &str,
+    label: &str,
     value: f64,
     max_val: f64,
     tone: UiTone,
@@ -942,7 +1096,7 @@ pub def ui_progress_ring(
 }
 
 /// Append an animated indeterminate arc spinner (`Spinner`).
-pub def ui_spinner(tree: UiTree, key: str, size: f64, tone: UiTone) -> i64 effect alloc {
+pub def ui_spinner(tree: UiTree, key: &str, size: f64, tone: UiTone) -> i64 effect alloc {
     val empty: list<i64> = list()
     val s = if size > 12.0 { size } else { 32.0 }
     return ui_add_node(
@@ -960,8 +1114,8 @@ pub def ui_spinner(tree: UiTree, key: str, size: f64, tone: UiTone) -> i64 effec
 /// Append a circular user avatar (`Avatar`) with initials and optional online status dot.
 pub def ui_avatar(
     tree: UiTree,
-    key: str,
-    initials: str,
+    key: &str,
+    initials: &str,
     online: bool,
     tone: UiTone,
 ) -> i64 effect alloc {
@@ -980,7 +1134,7 @@ pub def ui_avatar(
 }
 
 /// Append an elevated KPI statistic card (`StatCard`).
-pub def ui_stat_card(tree: UiTree, key: str, spec: StatSpec) -> i64 effect alloc {
+pub def ui_stat_card(tree: UiTree, key: &str, spec: StatSpec) -> i64 effect alloc {
     val idx = ui_push_stat(tree, spec)
     val empty: list<i64> = list()
     return ui_add_node(
@@ -1002,7 +1156,7 @@ pub def ui_stat_card(tree: UiTree, key: str, spec: StatSpec) -> i64 effect alloc
 }
 
 /// Append a categorical bar chart widget (`BarChart`).
-pub def ui_bar_chart(tree: UiTree, key: str, spec: BarChartSpec) -> i64 effect alloc {
+pub def ui_bar_chart(tree: UiTree, key: &str, spec: BarChartSpec) -> i64 effect alloc {
     val idx = ui_push_bar_chart(tree, spec)
     val empty: list<i64> = list()
     return ui_add_node(
@@ -1019,7 +1173,7 @@ pub def ui_bar_chart(tree: UiTree, key: str, spec: BarChartSpec) -> i64 effect a
 }
 
 /// Append a hierarchical path breadcrumb trail (`Breadcrumb`).
-pub def ui_breadcrumb(tree: UiTree, key: str, labels: list<str>, action: str) -> i64 effect alloc {
+pub def ui_breadcrumb(tree: UiTree, key: &str, labels: list<str>, action: &str) -> i64 effect alloc {
     val idx = ui_push_tabs(tree, TabsSpec { labels: labels })
     val empty: list<i64> = list()
     return ui_add_node(
@@ -1037,7 +1191,7 @@ pub def ui_breadcrumb(tree: UiTree, key: str, labels: list<str>, action: str) ->
 /// Append an RGBA8 image viewport widget (`Image`).
 pub def ui_image(
     tree: UiTree,
-    key: str,
+    key: &str,
     spec: ImageSpec,
     min_w: f64,
     min_h: f64,
@@ -1060,10 +1214,10 @@ pub def ui_image(
 /// Append a modal dialog overlay container (`Modal`) displayed above the backdrop when `open` is true.
 pub def ui_modal(
     tree: UiTree,
-    key: str,
-    title: str,
+    key: &str,
+    title: &str,
     open: bool,
-    action: str,
+    action: &str,
     children: list<i64>,
 ) -> i64 effect alloc {
     return ui_add_node(
@@ -1082,10 +1236,10 @@ pub def ui_modal(
 /// Append a docked side drawer overlay (`Drawer`) displayed above the backdrop when `open` is true.
 pub def ui_drawer(
     tree: UiTree,
-    key: str,
-    title: str,
+    key: &str,
+    title: &str,
     open: bool,
-    action: str,
+    action: &str,
     children: list<i64>,
 ) -> i64 effect alloc {
     return ui_add_node(
@@ -1104,8 +1258,8 @@ pub def ui_drawer(
 /// Append a dropdown menu trigger (`Menu`) opening `items` / `actions` in the overlay layer.
 pub def ui_menu(
     tree: UiTree,
-    key: str,
-    text: str,
+    key: &str,
+    text: &str,
     items: list<str>,
     actions: list<str>,
 ) -> i64 effect alloc {
@@ -1127,7 +1281,7 @@ pub def ui_menu(
 pub def ui_process_events(
     tree: UiTree,
     state: UiState,
-    events: list<HostEvent>,
+    events: &list<HostEvent>,
 ) -> UiState effect alloc {
     var next = state
     for i in 0..list_len(events) {
@@ -1178,6 +1332,7 @@ pub record UiAppConfig {
 }
 
 record UiLoopState {
+    continuous: bool = false,
     state: UiState,
     buf: DrawBuffer,
     has_drawn: bool = false,
@@ -1231,6 +1386,25 @@ def has_paste_keydown(events: list<HostEvent>) -> bool effect alloc {
     return false
 }
 
+/// True when an on-screen button or spinner needs another frame without new input.
+pub def ui_needs_animation(tree: &UiTree) -> bool effect alloc {
+    for i in 0..list_len(tree.nodes) {
+        val node = list_get(tree.nodes, i)
+        if node.busy || node.kind == WidgetKind.Spinner {
+            val r = node.layout
+            if r.w > 0.0
+                && r.h > 0.0
+                && r.x < tree.width
+                && r.y < tree.height
+                && r.x + r.w > 0.0
+                && r.y + r.h > 0.0 {
+                return true
+            }
+        }
+    }
+    return false
+}
+
 def ui_run_loop_step(
     lib: NativeUiLib,
     max_frames: i64,
@@ -1256,6 +1430,7 @@ def ui_run_loop_step(
     var cur_state = ui_state_tick(ctx.state, now)
     val anim = ui_state_has_active_transitions(cur_state)
     val need_draw = max_frames > 0
+        || ctx.continuous
         || !ctx.has_drawn
         || cur_state.dirty
         || anim
@@ -1283,9 +1458,10 @@ def ui_run_loop_step(
     val _sub = ui_native_submit(lib, cur_buf)
     val _cur = ui_native_set_cursor(lib, ui_state_cursor(cur_state))
     cur_state = ui_state_mark_clean(cur_state)
+    val continuous = ui_needs_animation(laid_out)
     val poll_ms = if max_frames > 0 {
         4
-    } else if anim {
+    } else if anim || continuous {
         16
     } else {
         33
@@ -1305,6 +1481,7 @@ def ui_run_loop_step(
     }
     return UiLoopState {
         state: next_state,
+        continuous: continuous,
         buf: ctx.buf,
         has_drawn: true,
         last_w: vw,
@@ -1344,7 +1521,7 @@ pub def ui_run_loop(
 
 /// High-level standalone application entry point managing window creation, constraints, frame loop, and optional snapshot export.
 pub def ui_run_app(
-    cfg: UiAppConfig,
+    cfg: &UiAppConfig,
     initial: UiState,
     render: |UiState, UiTree| -> i64,
 ) -> result<UiState, str> effect ffi, alloc, env {
@@ -1389,9 +1566,9 @@ pub def ui_run_app(
 /// Lay out and rasterize a single headless CPU frame, sampling its center pixel and optionally writing a PNG.
 pub def ui_render_headless(
     tree: UiTree,
-    state: UiState,
+    state: &UiState,
     size: UiSize,
-    png_path: str,
+    png_path: &str,
 ) -> result<UiColor, str> effect ffi, alloc, env {
     val w = if size.w > 1.0 { size.w to i64 } else { 800 }
     val h = if size.h > 1.0 { size.h to i64 } else { 600 }
@@ -1418,6 +1595,42 @@ pub def ui_render_headless(
     return ok(px)
 }
 
+def svg_escape_text(text: str) -> str effect alloc {
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+def svg_glyph(r: UiRect, path: str, fg: UiColor) -> str effect alloc {
+    val stroke = color_css(fg)
+    return f"<svg x=\"{r.x}\" y=\"{r.y}\" width=\"{r.w}\" height=\"{r.h}\" viewBox=\"0 0 24 24\"><path d=\"{path}\" stroke=\"{stroke}\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\" fill=\"none\"/></svg>"
+}
+
+def svg_button_node(th: UiTheme, node: UiNode) -> str effect alloc {
+    val r = node.layout
+    val style = ui_button_style(th, node, ui_state_new())
+    val fill = color_css(style.bg)
+    val stroke = color_css(style.border)
+    val title = svg_escape_text(ui_accessible_label(node))
+    val boxes = ui_button_layout(node)
+    var body = f"<g><title>{title}</title><rect x=\"{r.x}\" y=\"{r.y}\" width=\"{r.w}\" height=\"{r.h}\" rx=\"{node.style.radius}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{style.border_width}\"/>"
+    if boxes.glyph.w > 0.0 {
+        val path = if node.busy { "M12 3a9 9 0 1 1-9 9" } else { icon_svg_path(node.icon) }
+        body = body + svg_glyph(boxes.glyph, path, style.fg)
+    }
+    if boxes.label.w > 0.0 {
+        val (x, anchor) = when boxes.label_align {
+            UiAlign.Start => (boxes.label.x, "start"),
+            UiAlign.End => (boxes.label.x + boxes.label.w, "end"),
+            _ => (boxes.label.x + boxes.label.w * 0.5, "middle"),
+        }
+        val y = r.y + r.h * 0.5
+        val fg = color_css(style.fg)
+        val label = svg_escape_text(node.text)
+        body = body
+            + f"<text x=\"{x}\" y=\"{y}\" fill=\"{fg}\" font-size=\"{node.style.font_size}\" font-family=\"sans-serif\" font-weight=\"bold\" text-anchor=\"{anchor}\" dominant-baseline=\"central\">{label}</text>"
+    }
+    return body + "</g>"
+}
+
 def svg_text_node(
     r: UiRect,
     text: str,
@@ -1427,7 +1640,8 @@ def svg_text_node(
     dy: f64,
 ) -> str effect alloc {
     val fill = color_css(fg)
-    return f"<text x=\"{r.x + dx}\" y=\"{r.y + dy}\" fill=\"{fill}\" font-size=\"{sz}\" font-family=\"monospace\">{text}</text>"
+    val safe = svg_escape_text(text)
+    return f"<text x=\"{r.x + dx}\" y=\"{r.y + dy}\" fill=\"{fill}\" font-size=\"{sz}\" font-family=\"monospace\">{safe}</text>"
 }
 
 def svg_table_row_node(th: UiTheme, r: UiRect, node: UiNode) -> str effect alloc {
@@ -1448,6 +1662,42 @@ def svg_progress_bar_node(th: UiTheme, r: UiRect, node: UiNode) -> str effect al
     return f"<rect x=\"{r.x}\" y=\"{bar_y}\" width=\"{r.w}\" height=\"8\" rx=\"4\" fill=\"{track_css}\"/><rect x=\"{r.x}\" y=\"{bar_y}\" width=\"{fill_w}\" height=\"8\" rx=\"4\" fill=\"{fill_css}\"/>"
 }
 
+def svg_label_node(tree: UiTree, node: UiNode) -> str effect alloc {
+    val r = node.layout
+    if node.data_idx < 0 || node.data_idx >= list_len(tree.text_layouts) {
+        return svg_text_node(r, node.text, node.style.fg, node.style.font_size, 0.0, 15.0)
+    }
+    val content = list_get(tree.text_layouts, node.data_idx)
+    val pos = ui_text_bounds(node, content)
+    val fill = color_css(node.style.fg)
+    val parts = list(
+        f"<svg x=\"{r.x}\" y=\"{r.y}\" width=\"{r.w}\" height=\"{r.h}\" fill=\"{fill}\" overflow=\"hidden\"><title>{svg_escape_text(node.text)}</title>",
+    )
+    for i in 0..list_len(content.runs) {
+        val run = list_get(content.runs, i)
+        val x = pos.x - r.x + run.rect.x
+        val y = pos.y - r.y + run.rect.y
+        if len(run.text) == 0 {
+            list_push(
+                parts,
+                f"<rect x=\"{x}\" y=\"{y}\" width=\"{run.rect.w}\" height=\"{run.rect.h}\"/>",
+            )
+        } else {
+            val center = y + run.rect.h * 0.5
+            val family = if run.monospace { "monospace" } else { "sans-serif" }
+            val weight = if run.bold { "bold" } else { "normal" }
+            val slant = if run.italic { "italic" } else { "normal" }
+            val text = svg_escape_text(run.text)
+            list_push(
+                parts,
+                f"<text x=\"{x}\" y=\"{center}\" font-size=\"{run.font_size}\" font-family=\"{family}\" font-weight=\"{weight}\" font-style=\"{slant}\" dominant-baseline=\"central\" xml:space=\"preserve\" textLength=\"{run.rect.w}\" lengthAdjust=\"spacingAndGlyphs\">{text}</text>",
+            )
+        }
+    }
+    list_push(parts, "</svg>")
+    return join(parts, "")
+}
+
 def svg_render_node(tree: UiTree, node: UiNode) -> str effect alloc {
     val r = node.layout
     val th = tree.theme
@@ -1455,16 +1705,9 @@ def svg_render_node(tree: UiTree, node: UiNode) -> str effect alloc {
         WidgetKind.Card => f"<rect x=\"{r.x}\" y=\"{r.y}\" width=\"{r.w}\" height=\"{r.h}\" rx=\"8\" fill=\"{color_css(th.panel)}\" stroke=\"{color_css(th.border)}\"/>",
         WidgetKind.Badge => f"<rect x=\"{r.x}\" y=\"{r.y}\" width=\"{r.w}\" height=\"{r.h}\" rx=\"10\" fill=\"{color_css(th.panel_alt)}\" stroke=\"{color_css(tone_color(th, node.tone))}\"/>"
             + svg_text_node(r, node.text, tone_color(th, node.tone), 12.0, 9.0, 15.0),
-        WidgetKind.Button => f"<rect x=\"{r.x}\" y=\"{r.y}\" width=\"{r.w}\" height=\"{r.h}\" rx=\"6\" fill=\"{color_css(mix_color(th.panel_alt, tone_color(th, node.tone), 0.25))}\" stroke=\"{color_css(tone_color(th, node.tone))}\"/>"
-            + svg_text_node(r, node.text, th.fg, 13.0, 12.0, 21.0),
-        WidgetKind.Label => svg_text_node(
-            r,
-            node.text,
-            node.style.fg,
-            node.style.font_size,
-            0.0,
-            15.0,
-        ),
+        WidgetKind.Button => svg_button_node(th, node),
+        WidgetKind.Icon => svg_glyph(r, icon_svg_path(node.icon), tone_color(th, node.tone)),
+        WidgetKind.Label => svg_label_node(tree, node),
         WidgetKind.TextInput => f"<rect x=\"{r.x}\" y=\"{r.y}\" width=\"{r.w}\" height=\"{r.h}\" rx=\"6\" fill=\"{color_css(th.surface)}\" stroke=\"{color_css(th.border)}\"/>"
             + svg_text_node(
                 r,
@@ -1493,7 +1736,7 @@ def svg_render_node(tree: UiTree, node: UiNode) -> str effect alloc {
 }
 
 /// Serialize a laid-out `UiTree` into a standalone `<svg>` document string.
-pub def ui_render_svg(tree: UiTree) -> str effect alloc {
+pub def ui_render_svg(tree: &UiTree) -> str effect alloc {
     var body = f"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{tree.width}\" height=\"{tree.height}\" viewBox=\"0 0 {tree.width} {tree.height}\">"
     body = concat(
         body,
@@ -1517,7 +1760,7 @@ pub def ui_render_svg(tree: UiTree) -> str effect alloc {
 }
 
 /// Wrap `ui_render_svg(tree)` inside an Obsidian-styled HTML5 live-mirror document.
-pub def ui_render_mirror_html(tree: UiTree, title: str) -> str effect alloc {
+pub def ui_render_mirror_html(tree: &UiTree, title: &str) -> str effect alloc {
     val svg = ui_render_svg(tree)
     val bg = color_css(tree.theme.bg)
     val fg = color_css(tree.theme.fg)
@@ -1525,7 +1768,7 @@ pub def ui_render_mirror_html(tree: UiTree, title: str) -> str effect alloc {
 }
 
 /// Build an HTTP/1.1 `200 OK` HTML mirror response suitable for `std.http_server` handlers.
-pub def ui_http_mirror_response(tree: UiTree, title: str) -> str effect alloc {
+pub def ui_http_mirror_response(tree: &UiTree, title: &str) -> str effect alloc {
     val html = ui_render_mirror_html(tree, title)
     return f"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {len(html)}\r\nConnection: close\r\n\r\n{html}"
 }

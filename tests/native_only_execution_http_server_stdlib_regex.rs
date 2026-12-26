@@ -348,7 +348,7 @@ fn http_server_complete_routing_flow() {
 bring std.http_server
 bring std.http
 
-def dispatch(r: list<str>, req: str) -> str {
+def dispatch(r: &list<str>, req: str) -> str {
     val method = http_request_method(req)
     val path   = http_request_path(req)
     val tag    = router_match(r, method, path)

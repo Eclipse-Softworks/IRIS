@@ -1,0 +1,1729 @@
+Payloads that an arm changes, lends with `&mut` or gives away.
+
+=== lent payload of a temporary
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+choice C { None0, One(G), Two(G, G) }
+
+def set(g: &mut G) {
+    g.id = 7
+}
+
+def main() -> i64 {
+    when C.Two(mk(2), mk(3)) {
+        C.Two(g, d) => {
+            set(&mut g);
+            println("in " + to_str(g.id))
+        },
+        _ => {}
+    }
+    0
+}
+--- prints
+mk 2
+mk 3
+in 7
+drop 7
+drop 3
+
+=== which part is dropped first
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+choice C { None0, One(G), Two(G, G) }
+def two(a: i64) -> C { C.Two(mk(a), mk(a + 1)) }
+
+def set(g: &mut G) {
+    g.id = g.id + 70
+}
+
+def main() -> i64 {
+    when two(1) {
+        C.Two(a, b) => { println("none") }
+        _ => {}
+    }
+    when two(3) {
+        C.Two(a, b) => {
+            b.id = 30;
+            println("second")
+        }
+        _ => {}
+    }
+    when two(5) {
+        C.Two(a, b) => {
+            set(&mut a);
+            println("first")
+        }
+        _ => {}
+    }
+    when two(7) {
+        C.Two(a, b) => {
+            set(&mut a);
+            set(&mut b);
+            println("both")
+        }
+        _ => {}
+    }
+    when two(9) {
+        C.Two(a, b) if a.id > 3 => {
+            set(&mut b);
+            println("guard")
+        }
+        _ => {}
+    }
+    val z = two(11)
+    when z {
+        C.Two(a, b) => {
+            set(&mut a);
+            println("named")
+        }
+        _ => {}
+    }
+    println("after")
+    when some(mk(20)) {
+        all @ some(g) => { println("whole") }
+        none => {}
+    }
+    val y = two(13)
+    when y {
+        C.Two(a, b) => {
+            set(&mut b);
+            set(&mut a);
+            println("named both")
+        }
+        _ => {}
+    }
+    println("end")
+    0
+}
+--- prints
+mk 1
+mk 2
+none
+drop 1
+drop 2
+mk 3
+mk 4
+second
+drop 3
+drop 30
+mk 5
+mk 6
+first
+drop 75
+drop 6
+mk 7
+mk 8
+both
+drop 77
+drop 78
+mk 9
+mk 10
+guard
+drop 9
+drop 80
+mk 11
+mk 12
+named
+drop 81
+after
+mk 20
+whole
+drop 20
+mk 13
+mk 14
+named both
+drop 83
+drop 84
+end
+drop 12
+
+=== lent payload of a variable
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+choice C { None0, One(G), Two(G, G) }
+
+def set(g: &mut G) {
+    g.id = g.id + 70
+}
+
+def main() -> i64 {
+    val c = C.One(mk(2))
+    when c {
+        C.One(g) => {
+            set(&mut g);
+            println("in " + to_str(g.id))
+        },
+        _ => {}
+    }
+    println("after");
+    0
+}
+--- prints
+mk 2
+in 72
+drop 72
+after
+
+=== matched again after a part was lent
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+choice C { None0, One(G), Two(G, G) }
+
+def set(g: &mut G) {
+    g.id = g.id + 70
+}
+
+def main() -> i64 {
+    val c = C.One(mk(2))
+    when c {
+        C.One(g) => {
+            set(&mut g);
+            println("in " + to_str(g.id))
+        },
+        _ => {}
+    }
+    when c {
+        C.One(g) => { println("again " + to_str(g.id)) },
+        _ => {}
+    }
+    0
+}
+--- refused
+E0382 at 28:49: use of moved value `g`
+
+=== matched twice, only read
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+choice C { None0, One(G), Two(G, G) }
+
+def set(g: &mut G) {
+    g.id = g.id + 70
+}
+
+def main() -> i64 {
+    val c = C.One(mk(2));
+    var g = mk(1)
+    when c {
+        C.One(g) => { println("in " + to_str(g.id)) },
+        _ => {}
+    }
+    when c {
+        C.One(g) => { println("again " + to_str(g.id)) },
+        _ => {}
+    }
+    set(&mut g)
+    0
+}
+--- prints
+mk 2
+mk 1
+in 2
+again 2
+drop 71
+drop 2
+
+=== a borrowed choice cannot lend its payload to change
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+choice C { None0, One(G), Two(G, G) }
+
+def set(g: &mut G) {
+    g.id = g.id + 70
+}
+
+def go(c: &C) {
+    when c {
+        C.One(g) => {
+            set(&mut g);
+            println("in " + to_str(g.id))
+        },
+        _ => {}
+    }
+}
+
+def main() -> i64 {
+    val c = C.One(mk(2));
+    go(&c);
+    0
+}
+--- refused
+E0596 at 21:13: cannot mutate through shared borrow `g`
+
+=== the payload of a borrowed choice without `drop`
+--- main.iris
+record P { x: i64 }
+
+def up(p: &mut P) {
+    p.x += 1
+}
+
+choice K { A(P), B }
+
+def go(k: &K) {
+    when k {
+        K.A(p) => {
+            up(&mut p);
+            println(p.x)
+        },
+        _ => {}
+    }
+}
+
+def main() -> i64 {
+    val k = K.A(P { x: 1 });
+    go(&k);
+    go(&k);
+    when k {
+        K.A(p) => {
+            up(&mut p);
+            println(p.x)
+        },
+        _ => {}
+    };
+    when k {
+        K.A(p) => { println(p.x) },
+        _ => {}
+    };
+    0
+}
+--- refused
+E0596 at 12:13: cannot mutate through shared borrow `p`
+
+=== a guard that lends the payload with `&mut`
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+choice C { None0, One(G), Two(G, G) }
+
+def set(g: &mut G) {
+    g.id = g.id + 70
+}
+
+def f(c: C) {
+    when c {
+        C.One(g) if {
+            set(&mut g);
+            g.id > 75
+        } => { println("big " + to_str(g.id)) },
+        C.One(h) => { println("small " + to_str(h.id)) },
+        _ => {}
+    }
+}
+
+def main() -> i64 {
+    f(C.One(mk(2)));
+    f(C.One(mk(8)));
+    0
+}
+--- refused
+E0507 at 20:21: a guard cannot change `g` or lend it with `&mut`: the arms after it may still need this `G`
+
+=== a guard that changes the payload
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println("drop " + to_str(self.id));
+        0
+    }
+}
+
+choice C { Two(G, i64), None }
+
+def main() -> i64 {
+    when C.Two(G { id: 1 }, 3) {
+        C.Two(t, k) if {
+            t.id = 4;
+            t.id > 3
+        } => { println("later") }
+        _ => println("no")
+    }
+    0
+}
+--- refused
+E0507 at 14:24: a guard cannot change `t` or lend it with `&mut`: the arms after it may still need this `G`
+
+=== a guard that reads it, a body that lends it
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+choice C { None0, One(G), Two(G, G) }
+
+def set(g: &mut G) {
+    g.id = g.id + 70
+}
+
+def f(c: C) {
+    when c {
+        C.One(g) if g.id > 5 => {
+            set(&mut g);
+            println("big " + to_str(g.id))
+        },
+        C.One(h) => { println("small " + to_str(h.id)) },
+        _ => {}
+    }
+}
+
+def main() -> i64 {
+    f(C.One(mk(2)));
+    f(C.One(mk(8)));
+    0
+}
+--- prints
+mk 2
+small 2
+drop 2
+mk 8
+big 78
+drop 78
+
+=== arms with guards that change a part
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println("drop " + to_str(self.id));
+        0
+    }
+}
+
+choice C { Two(G, i64), None }
+
+def inc(n: &mut i64) -> i64 {
+    *n = *n + 1;
+    *n
+}
+
+def main() -> i64 {
+    when C.Two(G { id: 1 }, 3) {
+        C.Two(t, k) if inc(&mut k) > 3 => {
+            t.id = 9;
+            println(to_str(k) + " " + to_str(t.id));
+            println("later")
+        }
+        _ => println("no")
+    }
+    when C.Two(G { id: 2 }, 3) {
+        C.Two(t, k) if t.id > 5 => {
+            t.id = 9;
+            println("wrong")
+        }
+        C.Two(t, k) => {
+            t.id = t.id + k;
+            println(t.id);
+            println("second")
+        }
+        _ => println("no")
+    }
+    0
+}
+--- prints
+4 9
+later
+drop 9
+5
+second
+drop 5
+
+=== a guard that changes a number
+--- main.iris
+def bump(n: &mut i64) -> i64 {
+    *n += 1;
+    *n
+}
+
+choice N { V(i64), W }
+
+def f(c: N) -> i64 {
+    when c {
+        N.V(n) if bump(&mut n) > 5 => n,
+        N.V(n) => n * 100,
+        N.W => 0
+    }
+}
+
+def main() -> i64 {
+    println(f(N.V(2)));
+    println(f(N.V(8)));
+    0
+}
+--- prints
+200
+9
+
+=== a guard that is false, then an arm that changes
+--- main.iris
+record I { v: i64 }
+record G { id: i64, i: I }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println("drop " + to_str(self.id) + " " + to_str(self.i.v));
+        0
+    }
+}
+
+choice C { Two(G, i64), None }
+def mkg(n: i64) -> G { G { id: n, i: I { v: 0 } } }
+def mk(n: i64) -> C { C.Two(mkg(n), n) }
+
+def main() -> i64 {
+    val z = mk(4)
+    when z {
+        C.Two(t, k) if k > 9 => {
+            t.id = 9
+            println("later")
+        }
+        C.Two(t, k) => {
+            t.id = 8;
+            println("second")
+        }
+        C.None => {}
+    }
+    println("after")
+    println("end")
+    0
+}
+--- prints
+second
+drop 8 0
+after
+end
+
+=== `while let` that lends
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def maybe(c: bool, n: i64) -> option<G> { if c { some(mk(n)) } else { none() } }
+
+def set(g: &mut G) {
+    g.id = g.id + 70
+}
+
+def main() -> i64 {
+    while let some(g) = maybe(random_range(0, 1) == 0, 3) {
+        set(&mut g);
+        println("in " + to_str(g.id));
+        break
+    };
+    println("end");
+    0
+}
+--- prints
+mk 3
+in 73
+drop 73
+end
+
+=== `if let` in a loop, with `continue` and `return`
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def maybe(c: bool, n: i64) -> option<G> { if c { some(mk(n)) } else { none() } }
+
+def set(g: &mut G) {
+    g.id = g.id + 70
+}
+
+def main() -> i64 {
+    for i in 0..3 {
+        if let some(g) = maybe(true, i) {
+            set(&mut g);
+            if i == 1 {
+                continue
+            };
+            println("in " + to_str(g.id));
+            if i == 2 {
+                return 7
+            }
+        }
+    };
+    0
+}
+--- stops
+mk 0
+in 70
+drop 70
+mk 1
+drop 71
+mk 2
+in 72
+drop 72
+7
+exit 7
+
+=== changed, then returned
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+choice C { None0, One(G), Two(G, G) }
+
+def set(g: &mut G) {
+    g.id = g.id + 70
+}
+
+def eat(c: C) -> G {
+    when c {
+        C.One(g) => {
+            set(&mut g);
+            g
+        },
+        C.Two(g, h) => {
+            set(&mut h);
+            println(g.id);
+            h
+        },
+        C.None0 => mk(0)
+    }
+}
+
+def main() -> i64 {
+    println(eat(C.One(mk(1))).id);
+    println(eat(C.Two(mk(2), mk(3))).id);
+    0
+}
+--- prints
+mk 1
+drop 71
+71
+mk 2
+mk 3
+2
+drop 2
+drop 73
+73
+
+=== matched again after a part was given away
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def take(g: G) -> i64 {
+    println("take " + to_str(g.id));
+    g.id
+}
+
+choice C { None0, One(G), Two(G, G) }
+
+def main() -> i64 {
+    val c = C.One(mk(2))
+    when c {
+        C.One(g) => { println(take(g)) },
+        _ => {}
+    }
+    when c {
+        C.One(g) => { println("again " + to_str(g.id)) },
+        _ => {}
+    }
+    0
+}
+--- refused
+E0382 at 26:49: use of moved value `g`
+
+=== a guard that gives the payload away
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def take(g: G) -> i64 {
+    println("take " + to_str(g.id));
+    g.id
+}
+
+choice C { None0, One(G), Two(G, G) }
+
+def f(c: C) {
+    when c {
+        C.One(g) if take(g) > 5 => { println("big") },
+        C.One(h) => { println("small " + to_str(h.id)) },
+        _ => {}
+    }
+}
+
+def main() -> i64 {
+    f(C.One(mk(2)));
+    0
+}
+--- refused
+E0382 at 22:49: use of moved value `h`
+
+=== `if let` twice, given away first
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def take(g: G) -> i64 {
+    println("take " + to_str(g.id));
+    g.id
+}
+
+def main() -> i64 {
+    val o = some(mk(1))
+    if let some(g) = o { println(take(g)) }
+    if let some(g) = o { println(g.id) }
+    0
+}
+--- refused
+E0382 at 20:34: use of moved value `g`
+
+=== a tuple taken apart, then read
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def take(g: G) -> i64 {
+    println("take " + to_str(g.id));
+    g.id
+}
+
+def main() -> i64 {
+    val p = (mk(1), mk(2))
+    val (a, b) = p
+    println(take(a))
+    println(p.0.id)
+    0
+}
+--- refused
+E0382 at 21:13: use of moved value `p`
+
+=== a field given away, then read
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def take(g: G) -> i64 {
+    println("take " + to_str(g.id));
+    g.id
+}
+
+record H { a: G, b: G }
+
+def main() -> i64 {
+    val h = H { a: mk(1), b: mk(2) }
+    println(take(h.a))
+    println(h.b.id)
+    println(h.a.id)
+    0
+}
+--- refused
+E0382 at 23:13: use of moved value `h`
+
+=== given a new name, then matched again
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+choice C { None0, One(G), Two(G, G) }
+
+def main() -> i64 {
+    val c = C.One(mk(2))
+    when c {
+        C.One(g) => {
+            val k = g;
+            println(k.id)
+        },
+        _ => {}
+    }
+    when c {
+        C.One(g) => { println("again " + to_str(g.id)) },
+        _ => {}
+    }
+    0
+}
+--- refused
+E0382 at 24:49: use of moved value `g`
+
+=== given away, then matched without its payload
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def take(g: G) -> i64 {
+    println("take " + to_str(g.id));
+    g.id
+}
+
+choice C { None0, One(G), Two(G, G) }
+
+def main() -> i64 {
+    val c = C.One(mk(2))
+    when c {
+        C.One(g) => { println(take(g)) },
+        _ => {}
+    }
+    when c {
+        C.One(_) => { println("one") },
+        _ => {}
+    }
+    0
+}
+--- prints
+mk 2
+take 2
+drop 2
+2
+one
+
+=== text and lists as payloads
+--- main.iris
+choice S { N(str), L(list<i64>) }
+def eat(s: str) -> i64 { len(s) }
+def grow(l: &mut list<i64>) { push(l, 9) }
+
+def main() -> i64 {
+    val c = S.N("abc")
+    when c {
+        S.N(s) => { println(eat(s)) },
+        _ => {}
+    }
+    when c {
+        S.N(s) => { println(s) },
+        _ => {}
+    }
+    val d = S.L([1])
+    when d {
+        S.L(l) => {
+            grow(&mut l);
+            println(len(l))
+        },
+        _ => {}
+    }
+    when d {
+        S.L(l) => { println(len(l)) },
+        _ => {}
+    }
+    0
+}
+--- prints
+3
+abc
+2
+2
+
+=== a field of a part changed in a loop
+--- main.iris
+record I { v: i64 }
+
+def bumpi(i: &mut I) {
+    i.v = i.v + 1
+}
+
+record G { id: i64, i: I }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println("drop " + to_str(self.id) + " " + to_str(self.i.v));
+        0
+    }
+}
+
+choice C { Two(G, i64), None }
+def mkg(n: i64) -> G { G { id: n, i: I { v: 0 } } }
+def mk(n: i64) -> C { C.Two(mkg(n), n) }
+
+def main() -> i64 {
+    when mk(4) {
+        C.Two(t, k) => {
+            for i in 0..2 { bumpi(&mut t.i) }
+            println("later")
+        }
+        C.None => {}
+    }
+    println("end")
+    0
+}
+--- prints
+later
+drop 4 2
+end
+
+=== a part changed on one way only
+--- main.iris
+record I { v: i64 }
+
+def inc(n: &mut i64) {
+    *n = *n + 1
+}
+
+record G { id: i64, i: I }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println("drop " + to_str(self.id) + " " + to_str(self.i.v));
+        0
+    }
+}
+
+choice C { Two(G, i64), None }
+def mkg(n: i64) -> G { G { id: n, i: I { v: 0 } } }
+def mk(n: i64) -> C { C.Two(mkg(n), n) }
+
+def main() -> i64 {
+    when mk(4) {
+        C.Two(t, k) => {
+            if k > 3 { inc(&mut t.id) }
+            println("later")
+        }
+        C.None => {}
+    }
+    println("end")
+    0
+}
+--- prints
+later
+drop 5 0
+end
+
+=== a part of a tuple changed in a loop
+--- main.iris
+record I { v: i64 }
+
+def inc(n: &mut i64) {
+    *n = *n + 1
+}
+
+record G { id: i64, i: I }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println("drop " + to_str(self.id) + " " + to_str(self.i.v));
+        0
+    }
+}
+
+def mkg(n: i64) -> G { G { id: n, i: I { v: 0 } } }
+
+def main() -> i64 {
+    val (t, k) = (mkg(4), 3)
+    for i in 0..2 { inc(&mut t.id) }
+    println("later")
+    println("end")
+    0
+}
+--- prints
+later
+end
+drop 6 0
+
+=== an element changed in a loop
+--- main.iris
+record I { v: i64 }
+
+def inc(n: &mut i64) {
+    *n = *n + 1
+}
+
+record G { id: i64, i: I }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println("drop " + to_str(self.id) + " " + to_str(self.i.v));
+        0
+    }
+}
+
+def mkg(n: i64) -> G { G { id: n, i: I { v: 0 } } }
+
+def main() -> i64 {
+    for t in [mkg(1), mkg(2)] {
+        for i in 0..2 { inc(&mut t.id) }
+        println("later")
+    }
+    println("end")
+    0
+}
+--- refused
+E0507 at 19:14: cannot move `G` out of a list, which still owns it
+
+=== `if let` with a part changed in a loop
+--- main.iris
+record I { v: i64 }
+
+def inc(n: &mut i64) {
+    *n = *n + 1
+}
+
+record G { id: i64, i: I }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println("drop " + to_str(self.id) + " " + to_str(self.i.v));
+        0
+    }
+}
+
+def mkg(n: i64) -> G { G { id: n, i: I { v: 0 } } }
+
+def main() -> i64 {
+    if let some(t) = some(mkg(4)) {
+        for i in 0..2 { inc(&mut t.id) }
+        println("later")
+    }
+    println("end")
+    0
+}
+--- prints
+later
+drop 6 0
+end
+
+=== a part of a variable changed in a loop
+--- main.iris
+record I { v: i64 }
+
+def inc(n: &mut i64) {
+    *n = *n + 1
+}
+
+record G { id: i64, i: I }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println("drop " + to_str(self.id) + " " + to_str(self.i.v));
+        0
+    }
+}
+
+choice C { Two(G, i64), None }
+def mkg(n: i64) -> G { G { id: n, i: I { v: 0 } } }
+def mk(n: i64) -> C { C.Two(mkg(n), n) }
+
+def main() -> i64 {
+    val z = mk(4)
+    when z {
+        C.Two(t, k) => {
+            for i in 0..2 { inc(&mut t.id) }
+            println("later")
+        }
+        C.None => {}
+    }
+    println("after")
+    println("end")
+    0
+}
+--- prints
+later
+drop 6 0
+after
+end
+
+=== a field of a part assigned, then matched again
+--- main.iris
+record I { v: i64 }
+record G { id: i64, i: I }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println("drop " + to_str(self.id) + " " + to_str(self.i.v));
+        0
+    }
+}
+
+choice C { Two(G, i64), None }
+def mkg(n: i64) -> G { G { id: n, i: I { v: 0 } } }
+def mk(n: i64) -> C { C.Two(mkg(n), n) }
+
+def main() -> i64 {
+    val z = mk(4)
+    when z {
+        C.Two(t, k) => {
+            t.id = 9
+            println("later")
+        }
+        C.None => {}
+    }
+    when z {
+        C.Two(t, k) => { println("z " + to_str(t.id)) }
+        C.None => {}
+    }
+    println("after")
+    println("end")
+    0
+}
+--- refused
+E0382 at 25:48: use of moved value `t`
+
+=== the same without `drop`
+--- main.iris
+record I { v: i64 }
+record P { id: i64, i: I }
+choice D { Two(P, i64), None }
+
+def main() -> i64 {
+    val z = D.Two(P { id: 4, i: I { v: 0 } }, 1)
+    when z {
+        D.Two(t, k) => {
+            t.id = 9
+            println("later " + to_str(t.id))
+        }
+        D.None => {}
+    }
+    when z {
+        D.Two(t, k) => { println("z " + to_str(t.id)) }
+        D.None => {}
+    }
+    println("after")
+    println("end")
+    0
+}
+--- prints
+later 9
+z 4
+after
+end
+
+=== a variable with the name of the part
+--- main.iris
+record I { v: i64 }
+record G { id: i64, i: I }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println("drop " + to_str(self.id) + " " + to_str(self.i.v));
+        0
+    }
+}
+
+choice C { Two(G, i64), None }
+def mkg(n: i64) -> G { G { id: n, i: I { v: 0 } } }
+def mk(n: i64) -> C { C.Two(mkg(n), n) }
+
+def main() -> i64 {
+    when mk(4) {
+        C.Two(t, k) => {
+            {
+                var t = 3;
+                t = 4;
+                println(t)
+            }
+            println("later")
+        }
+        C.None => {}
+    }
+    println("end")
+    0
+}
+--- prints
+4
+later
+drop 4 0
+end
+
+=== changed on a way that is not taken
+--- main.iris
+record I { v: i64 }
+record G { id: i64, i: I }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println("drop " + to_str(self.id) + " " + to_str(self.i.v));
+        0
+    }
+}
+
+choice C { Two(G, i64), None }
+def mkg(n: i64) -> G { G { id: n, i: I { v: 0 } } }
+def mk(n: i64) -> C { C.Two(mkg(n), n) }
+
+def main() -> i64 {
+    val z = mk(4)
+    when z {
+        C.Two(t, k) => {
+            if k > 100 {
+                t.id = 9
+            }
+            println("later")
+        }
+        C.None => {}
+    }
+    println("after")
+    println("end")
+    0
+}
+--- prints
+later
+drop 4 0
+after
+end
+
+=== changed on every pass of a loop
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+choice C { None0, One(G), Two(G, G) }
+
+def main() -> i64 {
+    for i in 0..2 {
+        val t = C.Two(G { id: i }, G { id: i + 10 })
+        when t {
+            C.One(e) => {}
+            C.Two(b, q) => {
+                b.id = 60 + i
+            }
+            C.None0 => {}
+        }
+        println("next")
+    }
+    0
+}
+--- prints
+drop 60
+next
+drop 10
+drop 61
+next
+drop 11
+
+=== given away on every pass of a loop
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+choice C { None0, One(G), Two(G, G) }
+def eat(g: G) { println(f"eat {g.id}") }
+
+def main() -> i64 {
+    for i in 0..1 {
+        val t = C.Two(G { id: 1 }, G { id: 11 })
+        when t {
+            C.Two(b, q) => { eat(b) },
+            _ => {}
+        }
+        println("next")
+    }
+    0
+}
+--- prints
+eat 1
+drop 1
+next
+drop 11
+
+=== a value from outside the loop changed on every pass
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+choice C { None0, One(G), Two(G, G) }
+
+def main() -> i64 {
+    // only one is made: the second pass finds it given away in part
+    val t = C.Two(G { id: 1 }, G { id: 2 })
+    for i in 0..2 {
+        when t {
+            C.One(e) => {}
+            C.Two(b, q) => {
+                b.id = 60 + i
+            }
+            C.None0 => {}
+        }
+        println("next")
+    }
+    0
+}
+--- refused
+E0382 at 13:14: use of moved value `b`
+
+=== a value from outside the loop given away on every pass
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println(f"drop {self.id}") }
+}
+
+choice C { None0, One(G), Two(G, G) }
+def eat(g: G) { println(f"eat {g.id}") }
+
+def main() -> i64 {
+    val m = C.One(G { id: 1 })
+    for i in 0..2 {
+        when m {
+            C.One(p) => eat(p),
+            _ => {}
+        }
+    }
+    0
+}
+--- refused
+E0382 at 14:29: cannot move `p` because it has already been moved
+
+=== a source that is new on every pass
+--- main.iris
+record P { name: str, xs: list<i64> }
+def eatp(p: P) { println(f"eatp {p.name} {len(p.xs)}") }
+def mk(i: i64) -> option<P> { some(P { name: f"p{i}", xs: [i] }) }
+
+def main() -> i64 {
+    for i in 0..2 {
+        val m = mk(i)
+        if let some(p) = m { eatp(p) }
+    }
+    var n = mk(5)
+    var i = 0
+    while i < 2 {
+        if let some(p) = n { eatp(p) }
+        n = mk(6 + i)
+        i += 1
+    }
+    0
+}
+--- prints
+eatp p0 1
+eatp p1 1
+eatp p5 1
+eatp p6 1
+
+=== a payload of a payload in a loop
+--- main.iris
+record P { name: str, xs: list<i64> }
+def eatp(p: P) { println(f"eatp {p.name} {len(p.xs)}") }
+def mk(i: i64) -> option<P> { some(P { name: f"p{i}", xs: [i] }) }
+
+def main() -> i64 {
+    for i in 0..2 {
+        val m = (mk(i), 5)
+        val (a, b) = m
+        if let some(p) = a { eatp(p) }
+        val q = some(mk(i + 10))
+        when q {
+            some(some(r)) => eatp(r),
+            _ => {}
+        }
+    }
+    0
+}
+--- prints
+eatp p0 1
+eatp p10 1
+eatp p1 1
+eatp p11 1
+
+=== a source that is new on some passes
+--- main.iris
+record P { name: str, xs: list<i64> }
+def eatp(p: P) { println(f"eatp {p.name} {len(p.xs)}") }
+def mk(i: i64) -> option<P> { some(P { name: f"p{i}", xs: [i] }) }
+
+def main() -> i64 {
+    var m = mk(1)
+    for i in 0..3 {
+        if let some(p) = m { eatp(p) }
+        if i == 0 {
+            m = mk(2)
+        }
+    }
+    0
+}
+--- refused
+E0382 at 8:35: cannot move `p` because it has already been moved
+
+=== given away under a condition in a loop
+--- main.iris
+record P { name: str, xs: list<i64> }
+def eatp(p: P) { println(f"eatp {p.name} {len(p.xs)}") }
+def mk(i: i64) -> option<P> { some(P { name: f"p{i}", xs: [i] }) }
+
+def main() -> i64 {
+    val m = mk(1)
+    for i in 0..3 { if i > 0 { if let some(p) = m { eatp(p) } } }
+    0
+}
+--- refused
+E0382 at 7:58: cannot move `p` because it has already been moved
+
+=== read and replaced in loops
+--- main.iris
+record P { name: str, xs: list<i64> }
+def eatp(p: P) { println(f"eatp {p.name} {len(p.xs)}") }
+def mk(i: i64) -> option<P> { some(P { name: f"p{i}", xs: [i] }) }
+record Node { v: i64, next: option<Node> }
+
+def main() -> i64 {
+    var cur = some(Node { v: 1, next: some(Node { v: 2, next: none }) })
+    while let some(n) = cur {
+        println(n.v)
+        cur = n.next
+    }
+    var q = mk(3)
+    var i = 0
+    loop {
+        if let some(p) = q { println(p.name) }
+        i += 1
+        if i > 2 {
+            break
+        }
+        if i == 1 {
+            q = mk(4)
+        }
+    }
+    var best = mk(0)
+    for k in 1..3 {
+        val c = mk(k)
+        best = when best {
+            some(b) => if k == 2 { c } else { some(b) },
+            none => c
+        }
+    }
+    if let some(b) = best { eatp(b) }
+    0
+}
+--- prints
+1
+2
+p3
+p4
+p4
+eatp p2 1
+
+=== changed, then given away in a loop
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println("drop " + to_str(self.id));
+        0
+    }
+}
+
+choice C { One(G), None }
+
+def set(g: &mut G, n: i64) {
+    g.id = n
+}
+
+def take(g: G) -> i64 { g.id }
+
+def main() -> i64 {
+    var i = 0
+    while i < 3 {
+        val z = C.One(G { id: i })
+        when z {
+            C.One(a) => {
+                set(&mut a, 5 + i);
+                println(take(a))
+            }
+            C.None => {}
+        }
+        i = i + 1
+    }
+    0
+}
+--- prints
+drop 5
+5
+drop 6
+6
+drop 7
+7
+
+=== the same for a value from outside the loop
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) -> i64 {
+        println("drop " + to_str(self.id));
+        0
+    }
+}
+
+choice C { One(G), None }
+
+def set(g: &mut G, n: i64) {
+    g.id = n
+}
+
+def take(g: G) -> i64 { g.id }
+
+def main() -> i64 {
+    val z = C.One(G { id: 1 })
+    var i = 0
+    while i < 3 {
+        when z {
+            C.One(a) => {
+                set(&mut a, 5 + i);
+                println(take(a))
+            }
+            C.None => {}
+        }
+        i = i + 1
+    }
+    0
+}
+--- refused
+E0382 at 25:30: use of moved value `a`
+
+=== both ways of a result
+--- main.iris
+record G { id: i64 }
+
+impl Drop for G {
+    def drop(self: G) { println("drop " + to_str(self.id)) }
+}
+
+def mk(n: i64) -> G {
+    println("mk " + to_str(n));
+    G { id: n }
+}
+
+def set(g: &mut G) {
+    g.id = g.id + 70
+}
+
+def risky(n: i64) -> result<G, G> { if n > 0 { ok(mk(n)) } else { err(mk(n)) } }
+
+def main() -> i64 {
+    when risky(1) {
+        ok(g) => {
+            set(&mut g);
+            println(g.id)
+        },
+        err(e) => {
+            set(&mut e);
+            println(e.id)
+        }
+    }
+    when risky(0) {
+        ok(g) => {
+            set(&mut g);
+            println(g.id)
+        },
+        err(e) => {
+            set(&mut e);
+            println(e.id)
+        }
+    }
+    0
+}
+--- prints
+mk 1
+71
+drop 71
+mk 0
+70
+drop 70
+
+=== given away in a loop from outside it
+--- main.iris
+record P { name: str, xs: list<i64> }
+def eatp(p: P) { println(f"eatp {p.name} {len(p.xs)}") }
+def mk(i: i64) -> option<P> { some(P { name: f"p{i}", xs: [i] }) }
+
+def main() -> i64 {
+    val m = mk(1)
+    for i in 0..2 { if let some(p) = m { eatp(p) } }
+    0
+}
+--- refused
+E0382 at 7:47: cannot move `p` because it has already been moved
+
+=== given away twice on one pass
+--- main.iris
+record P { name: str, xs: list<i64> }
+def eatp(p: P) { println(f"eatp {p.name} {len(p.xs)}") }
+def mk(i: i64) -> option<P> { some(P { name: f"p{i}", xs: [i] }) }
+
+def main() -> i64 {
+    for i in 0..2 {
+        val m = mk(i)
+        if let some(p) = m {
+            eatp(p)
+            eatp(p)
+        }
+    }
+    0
+}
+--- refused
+E0382 at 10:18: cannot move `p` because it has already been moved
+
+=== given away in a loop, replaced on no pass
+--- main.iris
+record P { name: str, xs: list<i64> }
+def eatp(p: P) { println(f"eatp {p.name} {len(p.xs)}") }
+def mk(i: i64) -> option<P> { some(P { name: f"p{i}", xs: [i] }) }
+
+def main() -> i64 {
+    var m = mk(1)
+    for i in 0..3 {
+        if let some(p) = m { eatp(p) }
+        if i == 7 { println("no") }
+    }
+    0
+}
+--- refused
+E0382 at 8:35: cannot move `p` because it has already been moved

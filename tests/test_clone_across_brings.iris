@@ -1,0 +1,19 @@
+// `.clone()` of a record holding a `list<Op>` made `Op.Inc(..)` in the
+// brought module's impl methods resolve to the generated clone helper, so
+// the program failed with "cannot find `Op`" (known issue #182).
+
+bring "clone_ops_mid.iris"
+
+def main() -> i64 {
+    val p = Prog { ops: list(Op.Inc(5)) }
+    val q = p.clone()
+    list_push(q.ops, Op.Dec(1))
+    assert(list_len(p.ops) == 1 && list_len(q.ops) == 2)
+    assert(total(&p) == 5 && total(&q) == 4)
+    val made = Two {}.make()
+    assert(total(&made) == -1)
+    val copy = made.clone()
+    assert(total(&copy) == -1 && total(&Two {}.doubled()) == 4)
+    println("clone across brings ok")
+    return 0
+}

@@ -1,112 +1,254 @@
-// src/stdlib/kv.iris -- IRIS file-backed key-value store.
+// src/stdlib/kv.iris -- values kept in a file under a name.
 //
-// Serialized as "key=value\n" text in a file.
-// Keys must not contain "=" or "\n". Values must not contain "\n".
+// Two ways, with a file format each:
+//
+//   kv_set, kv_get, ...   one call reads or rewrites the whole file, which is
+//                         readable "key=value\n" text. For a few settings.
+//                         A key cannot hold "=" or "\n", a value no "\n".
+//   KvStore               keeps the values in memory and adds a line to the
+//                         file for each change. For many keys or changes, for
+//                         any text, and when a loss must not pass unnoticed.
+//
+// Both are for one program at a time: two that write the same file would undo
+// each other's changes.
+
+bring std.fs
+
+extern def iris_fs_text_state(path: str) -> i64 effect fs
+extern def iris_fs_put_text(path: str, text: str) -> i64 effect fs
+
+// The text of a file, "" when there is none, and an error when it is there
+// but cannot be read: writing it anew would then lose what it holds.
+def kv_load(path: &str) -> result<str, str> effect fs, alloc {
+    val r = file_read_all(path)
+    when iris_fs_text_state(path) {
+        0 => r,
+        1 => ok(""),
+        3 => err("the file is not UTF-8 text"),
+        _ => err("the file cannot be read"),
+    }
+}
 
 // Read all text from file, return "" on error.
-pub def kv_read_file(path: str) -> str effect fs, alloc {
+pub def kv_read_file(path: &str) -> str effect fs, alloc {
     val r = file_read_all(path)
     when r { ok(s) => s, err(_) => "" }
 }
 
-// Write all text to file, return true on success.
-pub def kv_write_file(path: str, content: str) -> bool effect fs, alloc {
-    val r = file_write_all(path, content)
-    is_ok(r)
+// Write all text to file, return true on success. The file changes in one
+// step: a program that stops halfway leaves the old text whole.
+pub def kv_write_file(path: &str, content: &str) -> bool effect fs {
+    iris_fs_put_text(path, content) == 1
 }
 
-// Get the value for a key, or "" if not found.
-pub def kv_get(path: str, key: str) -> str effect fs, alloc, throw {
-    val text = kv_read_file(path)
-    val lines = split(text, "\n")
-    val n = list_len(lines)
-    var result = ""
-    var i = 0
-    while i < n {
-        val line = list_get(lines, i)
-        val eq = find(line, "=")
-        val has_eq = is_some(eq)
-        val k = if has_eq { slice(line, 0, unwrap(eq)) } else { "" }
-        val v = if has_eq { slice(line, unwrap(eq) + 1, len(line)) } else { "" }
-        result = if has_eq && k == key { v } else { result }
-        i = i + 1
+// The key of a "key=value" line, and "" for any other line.
+def kv_key_of(line: &str) -> str effect alloc {
+    when find(line, "=") { some(at) => slice(line, 0, at), none => "" }
+}
+
+// Get the value for a key, or "" if not found. (A store that cannot be read
+// also gives ""; `kv_open` tells the two apart.)
+pub def kv_get(path: &str, key: &str) -> str effect fs, alloc {
+    var value = ""
+    if key != "" {
+        for line in split(kv_read_file(path), "\n") {
+            if starts_with(line, key + "=") { value = slice(line, len(key) + 1, len(line)) }
+        }
     }
-    result
+    value
 }
 
 // Build a single "key=value" line string.
-pub def kv_pair(key: str, value: str) -> str effect alloc {
+pub def kv_pair(key: &str, value: &str) -> str effect alloc {
     concat(concat(key, "="), value)
 }
 
-// Set a key to a value, overwriting if it exists. Returns true on success.
-pub def kv_set(path: str, key: str, value: str) -> bool effect fs, alloc, throw {
-    val text = kv_read_file(path)
-    val lines = split(text, "\n")
-    val n = list_len(lines)
-    var new_lines: list<str> = list()
-    var found = false
-    var i = 0
-    while i < n {
-        val line = list_get(lines, i)
-        val eq = find(line, "=")
-        val has_eq = is_some(eq)
-        val k = if has_eq { slice(line, 0, unwrap(eq)) } else { "" }
-        val is_key = has_eq && k == key
-        val next_line = if is_key { kv_pair(key, value) } else { line }
-        val _ = if has_eq {
-            push(new_lines, next_line);
-            0
-        } else {
-            val _ = if len(line) > 0 { push(new_lines, line); 0 } else { 0 }
-            0
+// Set a key to a value, overwriting if it exists. Returns true on success, and
+// false, with the file unchanged, for a key or value that the file cannot hold
+// (see the top) and for a file that cannot be read or written now.
+pub def kv_set(path: &str, key: &str, value: &str) -> bool effect fs, alloc {
+    if key == "" || contains(key, "=") || contains(key, "\n") || contains(value, "\n") { return false }
+    if let ok(text) = kv_load(path) {
+        val kept: list<str> = list()
+        var found = false
+        for line in split(text, "\n") {
+            if kv_key_of(line) == key {
+                found = true
+                list_push(kept, kv_pair(key, value));
+            } else {
+                if line != "" { list_push(kept, line); }
+            }
         }
-        found = if is_key { true } else { found }
-        i = i + 1
+        if !found { list_push(kept, kv_pair(key, value)); }
+        return kv_write_file(path, join(kept, "\n"))
     }
-    val _ = if found { 0 } else { push(new_lines, kv_pair(key, value)); 0 }
-    kv_write_file(path, join(new_lines, "\n"))
+    false
 }
 
 // Delete a key. Returns true if key existed and was removed.
-pub def kv_delete(path: str, key: str) -> bool effect fs, alloc, throw {
-    val text = kv_read_file(path)
-    val lines = split(text, "\n")
-    val n = list_len(lines)
-    var new_lines: list<str> = list()
-    var found = false
-    var i = 0
-    while i < n {
-        val line = list_get(lines, i)
-        val eq = find(line, "=")
-        val has_eq = is_some(eq)
-        val k = if has_eq { slice(line, 0, unwrap(eq)) } else { "" }
-        val is_key = has_eq && k == key
-        val _ = if is_key { 0 } else {
-            val _ = if len(line) > 0 { push(new_lines, line); 0 } else { 0 }
-            0
+pub def kv_delete(path: &str, key: &str) -> bool effect fs, alloc {
+    if key == "" { return false }
+    if let ok(text) = kv_load(path) {
+        val kept: list<str> = list()
+        var found = false
+        for line in split(text, "\n") {
+            if kv_key_of(line) == key { found = true } else {
+                if line != "" { list_push(kept, line); }
+            }
         }
-        found = if is_key { true } else { found }
-        i = i + 1
+        return found && kv_write_file(path, join(kept, "\n"))
     }
-    val _ = kv_write_file(path, join(new_lines, "\n"))
-    found
+    false
 }
 
 // Return all keys in the store.
-pub def kv_keys(path: str) -> list<str> effect fs, alloc, throw {
-    val text = kv_read_file(path)
-    val lines = split(text, "\n")
-    val n = list_len(lines)
-    var keys: list<str> = list()
-    var i = 0
-    while i < n {
-        val line = list_get(lines, i)
-        val eq = find(line, "=")
-        val has_eq = is_some(eq)
-        val k = if has_eq { slice(line, 0, unwrap(eq)) } else { "" }
-        val _ = if has_eq && len(k) > 0 { push(keys, k); 0 } else { 0 }
-        i = i + 1
+pub def kv_keys(path: &str) -> list<str> effect fs, alloc {
+    val keys: list<str> = list()
+    for line in split(kv_read_file(path), "\n") {
+        val key = kv_key_of(line)
+        if key != "" { list_push(keys, key); }
     }
     keys
 }
+
+// ---------------------------------------------------------------------------
+// A store with a log (the design of Bitcask: Sheehy and Smith 2010)
+// ---------------------------------------------------------------------------
+//
+// The file starts with the line "iris-kv 1". Each change adds one line: eight
+// digits of the SHA-256 of the rest, a space, and "+key=value" or "-key", with
+// \\ for a backslash, \n for a line end and \e for "=" in a key.
+//
+// When the program stops, however suddenly, every change reported as done is in
+// the file; a line cut short at the end is left out when the store is opened.
+// When the power fails, the last changes may be missing: those the system had
+// not yet sent to the disk. `kv_compact` sends everything.
+
+/// A store opened with `kv_open`.
+pub record KvStore {
+    path: str,
+    items: map<str, str>,
+    /// Lines in the file, with those that a later one replaced.
+    lines: i64,
+    /// Whether a line can be added; if not, the file is written anew first.
+    whole: bool,
+}
+
+def kv_escape(text: &str) -> str effect alloc { text.replace("\\", "\\\\").replace("\n", "\\n") }
+
+def kv_unescape(text: &str) -> str effect alloc {
+    if !contains(text, "\\") { return text.clone() }
+    val parts: list<str> = list()
+    for part in split(text, "\\\\") { list_push(parts, part.replace("\\n", "\n").replace("\\e", "=")); }
+    join(parts, "\\")
+}
+
+def kv_put_text(key: &str, value: &str) -> str effect alloc {
+    "+" + kv_escape(key).replace("=", "\\e") + "=" + kv_escape(value)
+}
+
+def kv_check(change: &str) -> str effect alloc { slice(sha256(change), 0, 8) }
+
+def kv_line(change: &str) -> str effect alloc { kv_check(change) + " " + change + "\n" }
+
+// Applies a line of the file; false when it is damaged.
+def kv_apply(items: &map<str, str>, line: &str) -> bool effect alloc {
+    if len(line) < 10 { return false }
+    val change = slice(line, 9, len(line))
+    if slice(line, 0, 9) != kv_check(change) + " " { return false }
+    val body = slice(change, 1, len(change))
+    if starts_with(change, "-") {
+        map_remove(items, kv_unescape(body));
+        return true
+    }
+    when find(body, "=") {
+        some(at) => {
+            map_set(items, kv_unescape(slice(body, 0, at)), kv_unescape(slice(body, at + 1, len(body))));
+            starts_with(change, "+")
+        }
+        none => false,
+    }
+}
+
+def kv_read_store(path: &str, skip_damaged: bool) -> result<(KvStore, i64), str> effect fs, alloc {
+    val text = kv_load(path)?
+    val lines = split(text, "\n")
+    // What follows the last line end: nothing, or a line that was cut short.
+    val last = len(lines) - 1
+    val rest = lines[last]
+    val items: map<str, str> = map()
+    val known = if last == 0 { starts_with("iris-kv 1", rest) } else { lines[0] == "iris-kv 1" }
+    if !known { return err(path + " is not a store of kv_open") }
+    var damaged = 0
+    for i in 1..last {
+        if !kv_apply(items, lines[i]) {
+            if !skip_damaged { return err("line " + to_str(i + 1) + " of " + path + " is damaged") }
+            damaged = damaged + 1
+        }
+    }
+    val whole = last > 0 && rest == "" && damaged == 0
+    ok((KvStore { path: path.clone(), items: items, lines: max(0, last - 1), whole: whole }, damaged))
+}
+
+/// Opens a store, or starts one when there is no file. It gives an error for a
+/// file that cannot be read, is something else, or was damaged.
+pub def kv_open(path: &str) -> result<KvStore, str> effect fs, alloc {
+    val (store, _) = kv_read_store(path, false)?
+    ok(store)
+}
+
+/// Opens a damaged store with what is left of it, and tells how many lines were
+/// lost. The file keeps them until the next change.
+pub def kv_salvage(path: &str) -> result<(KvStore, i64), str> effect fs, alloc {
+    kv_read_store(path, true)
+}
+
+/// Writes the file anew, with one line per key, and sends it to the disk. This
+/// also happens by itself when most lines have been replaced by later ones.
+pub def kv_compact(store: &mut KvStore) -> result<bool, str> effect fs, alloc {
+    val lines: list<str> = list("iris-kv 1\n")
+    for (key, value) in map_entries(store.items) { list_push(lines, kv_line(kv_put_text(key, value))); }
+    if !kv_write_file(store.path, join(lines, "")) { return err("cannot write " + store.path) }
+    store.lines = map_len(store.items)
+    store.whole = true
+    ok(true)
+}
+
+def kv_add(store: &mut KvStore, change: &str) -> result<bool, str> effect fs, alloc {
+    if !store.whole || !file_exists(store.path) || store.lines > 1000 + 2 * map_len(store.items) {
+        kv_compact(store)?;
+    }
+    // Until it is known to be written, the end of the file may hold half a line.
+    store.whole = false
+    append_text(store.path, kv_line(change))?;
+    store.whole = true
+    store.lines = store.lines + 1
+    ok(true)
+}
+
+/// Keeps a value under a key, which may both be any text. After an error the
+/// store still holds the old value.
+pub def kv_put(store: &mut KvStore, key: &str, value: &str) -> result<bool, str> effect fs, alloc {
+    kv_add(store, kv_put_text(key, value))?;
+    map_set(store.items, key.clone(), value.clone());
+    ok(true)
+}
+
+/// Removes a key; ok(false) when there was none.
+pub def kv_remove(store: &mut KvStore, key: &str) -> result<bool, str> effect fs, alloc {
+    if !map_contains(store.items, key) { return ok(false) }
+    kv_add(store, "-" + kv_escape(key).replace("=", "\\e"))?;
+    map_remove(store.items, key.clone());
+    ok(true)
+}
+
+/// The value of a key.
+pub def kv_lookup(store: &KvStore, key: &str) -> option<str> effect alloc {
+    map_get(store.items, key.clone())
+}
+
+/// How many keys there are.
+pub def kv_count(store: &KvStore) -> i64 effect alloc { map_len(store.items) }
+
+/// All keys.
+pub def kv_all_keys(store: &KvStore) -> list<str> effect alloc { map_keys(store.items) }

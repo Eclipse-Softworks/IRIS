@@ -19,7 +19,7 @@ def main() -> i64 {
 
     // The minimum lives at index 0 of the backing list, which is what makes
     // peek O(1).
-    val hdata = sh4.data
+    val hdata = sh4.data.clone()
     assert(list_len(hdata) == 4);
     assert(list_get(hdata, 0) == "apple");
 

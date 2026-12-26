@@ -1,6 +1,8 @@
 //! Public learning material is an executable, classified release contract.
 #[path = "support/learning.rs"]
 mod learning;
+#[path = "support/parallel.rs"]
+mod parallel;
 
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -65,7 +67,7 @@ fn every_public_source_has_an_explicit_execution_contract() {
 
 #[test]
 fn public_programs_run_natively_without_interpreter_fallback() {
-    for entry in catalog() {
+    parallel::each(&catalog(), |entry| {
         if ["dual", "native"].contains(&entry["mode"].as_str().unwrap()) {
             learning::run(
                 entry["path"].as_str().unwrap(),
@@ -79,12 +81,12 @@ fn public_programs_run_natively_without_interpreter_fallback() {
                 entry["expected"].as_str().unwrap(),
             );
         }
-    }
+    });
 }
 
 #[test]
 fn public_programs_and_host_tools_run_in_the_interpreter() {
-    for entry in catalog() {
+    parallel::each(&catalog(), |entry| {
         if ["dual", "host"].contains(&entry["mode"].as_str().unwrap()) {
             learning::run(
                 entry["path"].as_str().unwrap(),
@@ -92,12 +94,13 @@ fn public_programs_and_host_tools_run_in_the_interpreter() {
                 entry["expected"].as_str().unwrap(),
             );
         }
-    }
+    });
 }
 
 #[test]
 fn service_and_sdk_entries_are_compile_checked() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // One at a time: a program with a user interface takes over 1 GB to compile.
     for entry in catalog() {
         if entry["mode"] == "manual" {
             let path = entry["path"].as_str().unwrap();

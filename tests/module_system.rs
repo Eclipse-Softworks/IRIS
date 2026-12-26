@@ -4,6 +4,32 @@
 
 use iris::{compile_multi, EmitKind};
 
+#[test]
+fn imported_patterns_compare_private_and_public_constants() {
+    let rules = r#"
+const HIDDEN: i64 = 5
+pub const LIMIT: i64 = 40
+pub def classify(n: i64) -> i64 {
+    return when n {
+        HIDDEN => 1,
+        LIMIT => 2,
+        other => other,
+    }
+}
+"#;
+    let main = r#"
+bring "rules.iris"
+def main() -> i64 {
+    assert(rules.classify(5) == 1)
+    assert(rules.classify(40) == 2)
+    rules.classify(8)
+}
+"#;
+    let result =
+        compile_multi(&[("rules", rules), ("main", main)], "main", EmitKind::Eval).unwrap();
+    assert_eq!(result.trim(), "8");
+}
+
 // ---------------------------------------------------------------------------
 // Basic bring: import a pub function
 // ---------------------------------------------------------------------------

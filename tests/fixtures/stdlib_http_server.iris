@@ -1,0 +1,15 @@
+// The Rust test owns this server process and stops it after two requests.
+bring std.http_server
+bring std.os
+
+def main() -> i64 {
+    val port = unwrap(parse_i64(getenv("IRIS_CONTRACT_PORT")))
+    assert(port > 0 && port <= 65535)
+    return http_serve_mt(port, |request: str| {
+        if starts_with(request, "GET /one ") {
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\none"
+        } else {
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        }
+    })
+}

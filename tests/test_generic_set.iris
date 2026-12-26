@@ -50,7 +50,7 @@ def test_str_set() -> i64 {
     a = set.set_add(a, "z");
     var b = set.set_of("y")
     b = set.set_add(b, "w");
-    val union = set.set_union(a, b)
+    val union = set.set_union(a.clone(), b)
     val union_len = set.set_len(union)
     assert(union_len == 4);
     val inter = set.set_intersection(a, b)
@@ -93,7 +93,7 @@ def test_int_set() -> i64 {
     var ib = set.set_of(2)
     ib = set.set_add(ib, 3);
     ib = set.set_add(ib, 4);
-    val iunion = set.set_union(ia, ib)
+    val iunion = set.set_union(ia.clone(), ib)
     val iunion_len = set.set_len(iunion)
     assert(iunion_len == 4);
     val iinter = set.set_intersection(ia, ib)
