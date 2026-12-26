@@ -1,5 +1,5 @@
 // Benchmark: In-Place Quicksort (100,000 elements)
-def partition(arr: list<i64>, low: i64, high: i64) -> i64 {
+def partition(arr: &mut list<i64>, low: i64, high: i64) -> i64 {
     val pivot = list_get(arr, high);
     var i = low - 1;
     var j = low;
@@ -18,7 +18,7 @@ def partition(arr: list<i64>, low: i64, high: i64) -> i64 {
     i + 1
 }
 
-def quicksort(arr: list<i64>, low: i64, high: i64) -> i64 {
+def quicksort(arr: &mut list<i64>, low: i64, high: i64) -> i64 {
     if low < high {
         val pi = partition(arr, low, high);
         quicksort(arr, low, pi - 1);
@@ -31,7 +31,7 @@ def quicksort(arr: list<i64>, low: i64, high: i64) -> i64 {
 
 def main() -> i64 {
     val n = 100000;
-    val arr: list<i64> = list();
+    var arr: list<i64> = list();
     var seed = 123456789;
     var i = 0;
     while i < n {
@@ -40,7 +40,7 @@ def main() -> i64 {
         i = i + 1;
     }
 
-    quicksort(arr, 0, n - 1);
+    quicksort(&mut arr, 0, n - 1);
 
     val first = list_get(arr, 0);
     val last = list_get(arr, n - 1);

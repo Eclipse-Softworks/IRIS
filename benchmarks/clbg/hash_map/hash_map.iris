@@ -1,0 +1,31 @@
+// Benchmark: String HashMap Insert + Lookup Stress Test (200,000 ops, 20,000 keys)
+
+def main() -> i64 {
+    val m: map<str, i64> = map()
+    var i = 0
+    while i < 200000 {
+        val key = "k_" + to_str(i % 20000)
+        val cur = when map_get(m, key) {
+            some(v) => v,
+            none => 0,
+        }
+        map_set(m, key, cur + 1)
+        i = wrapping_add(i, 1)
+    }
+
+    var total = 0
+    var k = 0
+    while k < 20000 {
+        val key = "k_" + to_str(k)
+        val v = when map_get(m, key) {
+            some(n) => n,
+            none => 0,
+        }
+        total = total + v
+        k = wrapping_add(k, 1)
+    }
+    println(total)
+    println(20000)
+    assert(total == 200000)
+    return 0
+}

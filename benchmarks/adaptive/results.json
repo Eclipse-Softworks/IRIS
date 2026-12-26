@@ -1,37 +1,136 @@
 {
-  "01_damaged_plant": {
-    "benchmark": "01_damaged_plant",
-    "nominal_steady_state_error": 7,
-    "unadapted_crash_tick": 57,
-    "adaptation_latency_ticks": 4,
-    "recovered_steady_state_error": 7,
-    "viability_envelope_maintained": true,
-    "seven_gates_passed": true,
-    "status": "PASS",
-    "elapsed_seconds": 0.744
-  },
-  "02_symbolic_discovery": {
-    "benchmark": "02_symbolic_discovery",
-    "discovered_hamiltonian": "((v * v) + (4 * (x * x)))",
-    "discovered_kepler_law": "((x * vy) - (y * vx))",
-    "hamiltonian_score": 941.8489210339225,
-    "kepler_score": 349.63486591190684,
-    "kepler_variance": 0.0004330105637180221,
-    "relative_conservation_error_pct": 0,
-    "status": "PASS",
-    "elapsed_seconds": 1.604
-  },
-  "03_nonstationary_generalization": {
-    "benchmark": "03_nonstationary_generalization",
-    "fixed_baseline_average": 56.25,
-    "continual_retention_pct": 10.526315789473683,
-    "iris_map_elites_retention_pct": 100.0,
-    "adaptation_latency_continual": 25,
-    "adaptation_latency_iris": 0,
-    "zero_catastrophic_forgetting": true,
-    "status": "PASS",
-    "elapsed_seconds": 0.68
-  },
-  "total_elapsed_seconds": 3.08,
-  "all_passed": true
+  "date": "2026-12-26",
+  "iris": "1.1.0-rc6",
+  "iris_sha256": "86f0e39abce966e5e6d6674a17d6dc3a92e6b4f111fd57443ed9979bcc05a8d8",
+  "system": "Windows 11",
+  "processor": "AMD Ryzen 7 5800HS with Radeon Graphics",
+  "gates": [
+    "language_safety",
+    "resource_and_abi",
+    "deterministic_tests",
+    "transaction_rollback",
+    "safety_constitution",
+    "shadow_canary",
+    "verified_activation"
+  ],
+  "results": {
+    "damaged_plant": {
+      "reversed fixed": {
+        "trials": 500,
+        "held": 0,
+        "noticed_ms": 0,
+        "fell_ms": 360,
+        "worst": 0.0,
+        "false_alarms": 0
+      },
+      "reversed adapting": {
+        "trials": 500,
+        "held": 500,
+        "noticed_ms": 40,
+        "fell_ms": 0,
+        "worst": 0.081,
+        "false_alarms": 0
+      },
+      "reversed_half fixed": {
+        "trials": 500,
+        "held": 0,
+        "noticed_ms": 0,
+        "fell_ms": 520,
+        "worst": 0.0,
+        "false_alarms": 0
+      },
+      "reversed_half adapting": {
+        "trials": 500,
+        "held": 500,
+        "noticed_ms": 40,
+        "fell_ms": 0,
+        "worst": 0.074,
+        "false_alarms": 0
+      },
+      "weak fixed": {
+        "trials": 500,
+        "held": 500,
+        "noticed_ms": 0,
+        "fell_ms": 0,
+        "worst": 0.21,
+        "false_alarms": 0
+      },
+      "weak adapting": {
+        "trials": 500,
+        "held": 500,
+        "noticed_ms": 40,
+        "fell_ms": 0,
+        "worst": 0.058,
+        "false_alarms": 0
+      },
+      "healthy fixed": {
+        "trials": 500,
+        "held": 500,
+        "noticed_ms": 0,
+        "fell_ms": 0,
+        "worst": 0.045,
+        "false_alarms": 0
+      },
+      "healthy adapting": {
+        "trials": 500,
+        "held": 500,
+        "noticed_ms": 0,
+        "fell_ms": 0,
+        "worst": 0.045,
+        "false_alarms": 0
+      }
+    },
+    "conserved_quantities": {
+      "spring archive": {
+        "found": 10,
+        "of": 10,
+        "tries": 8331,
+        "drift": 4e-05,
+        "formula": "((v * v) + (4 * (x * x)))"
+      },
+      "spring luck": {
+        "found": 0,
+        "of": 10,
+        "tries": 0,
+        "drift": 0.0
+      },
+      "planet archive": {
+        "found": 7,
+        "of": 10,
+        "tries": 4518,
+        "drift": 0.0,
+        "formula": "(((x * vy) + vx) - ((vx * y) + vx))"
+      },
+      "planet luck": {
+        "found": 7,
+        "of": 10,
+        "tries": 12080,
+        "drift": 0.0,
+        "formula": "(((y * vx) - (vy * x)) - ((x - x) * (x - vx)))"
+      }
+    },
+    "changing_conditions": {
+      "fixed": {
+        "first": -1,
+        "again": -1,
+        "missed": 360,
+        "of": 360,
+        "share": 60.5
+      },
+      "without_memory": {
+        "first": 24,
+        "again": 24,
+        "missed": 137,
+        "of": 360,
+        "share": 71.0
+      },
+      "with_memory": {
+        "first": 24,
+        "again": 12,
+        "missed": 65,
+        "of": 360,
+        "share": 88.6
+      }
+    }
+  }
 }

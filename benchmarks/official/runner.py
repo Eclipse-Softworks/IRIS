@@ -1,332 +1,197 @@
 #!/usr/bin/env python3
-"""Official IRIS Multi-Language Benchmark Suite Runner.
+"""Compares small IRIS programs with the same programs in other languages.
 
-Rigorously benchmarks IRIS against C (Clang 23.1.1), Rust, Go, Node.js, and Python
-across 5 canonical computer language workloads:
-1. Recursive Fibonacci (fib(38))
-2. Collatz Conjecture (500k trajectories)
-3. Sieve of Eratosthenes (100k limit)
-4. Dense Matrix Multiplication (256x256 float64)
-5. In-Place Quicksort (100k elements)
+Every program is built once and its output compared with that of the C version;
+a difference stops the run. After one warm-up the programs of a suite take turns
+in random order. The time is that of the whole process, start included.
+
+Writes benchmark_results.json and the results in README.md.
 """
 
 import argparse
-import ctypes
-from ctypes import wintypes
+import hashlib
 import json
 import os
+import platform
+import random
+import re
 import shutil
+import statistics
 import subprocess
 import sys
+import tempfile
 import time
-from dataclasses import asdict, dataclass
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+EXE = ".exe" if os.name == "nt" else ""
+SUITES = {
+    "start": "Start and print one number",
+    "fib": "Recursive Fibonacci, fib(38)",
+    "collatz": "Collatz sequences up to 500,000",
+    "sieve": "Sieve of Eratosthenes up to 100,000",
+    "matmul": "Multiply two 256 x 256 matrices of 64-bit floats",
+    "quicksort": "Sort 100,000 numbers in place",
+    "record": "Change two fields of a record 3 million times",
+}
 
 
-# ── Windows Peak Memory (RSS) Measurement ──────────────────────────────────
-
-class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
-    _fields_ = [
-        ("cb", wintypes.DWORD),
-        ("PageFaultCount", wintypes.DWORD),
-        ("PeakWorkingSetSize", ctypes.c_size_t),
-        ("WorkingSetSize", ctypes.c_size_t),
-        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-        ("QuotaPagedPoolUsage", ctypes.c_size_t),
-        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-        ("PagefileUsage", ctypes.c_size_t),
-        ("PeakPagefileUsage", ctypes.c_size_t),
-    ]
+def output_of(command):
+    done = subprocess.run([str(c) for c in command], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if done.returncode:
+        sys.exit(f"{' '.join(map(str, command))} failed ({done.returncode}):\n{done.stdout}{done.stderr}")
+    return done.stdout + done.stderr
 
 
-def get_peak_memory_mb(handle) -> float:
-    try:
-        counters = PROCESS_MEMORY_COUNTERS()
-        counters.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
-        if ctypes.windll.psapi.GetProcessMemoryInfo(
-            handle, ctypes.byref(counters), ctypes.sizeof(counters)
-        ):
-            return counters.PeakWorkingSetSize / (1024.0 * 1024.0)
-    except Exception:
-        pass
-    return 0.0
+def languages(iris):
+    """Name, version, flags, and how to build and start a program, for each language that is installed."""
+    def version(command, pattern):
+        return re.search(pattern, output_of(command)).group(1)
+
+    found = {}
+    clang = shutil.which("clang")
+    if not clang:
+        sys.exit("clang is needed: the other languages are compared with C")
+    target = ["--target=x86_64-w64-windows-gnu"] if os.name == "nt" else []
+    found["C"] = (f"clang {version([clang, '--version'], r'version (\S+)')}", "-O3", "c",
+                  lambda src, exe: [clang, *target, "-O3", src, "-o", exe], None)
+    if rustc := shutil.which("rustc"):
+        found["Rust"] = (f"rustc {version([rustc, '--version'], r'rustc (\S+)')}", "-C opt-level=3 -C codegen-units=1", "rs",
+                         lambda src, exe: [rustc, "-C", "opt-level=3", "-C", "codegen-units=1", src, "-o", exe], None)
+    found["IRIS"] = (f"iris {version([iris, '--version'], r'iris (\S+)')}", "iris build", "iris",
+                     lambda src, exe: [iris, "--no-cache", "build", src, "-o", exe], None)
+    if go := shutil.which("go"):
+        found["Go"] = (version([go, "version"], r"(go\d\S*)"), "go build", "go",
+                       lambda src, exe: [go, "build", "-o", exe, src], None)
+    if node := shutil.which("node"):
+        found["Node.js"] = (f"node {version([node, '--version'], r'(v\S+)')}", "", "js", None, lambda src: [node, src])
+    found["Python"] = (f"CPython {platform.python_version()}", "", "py", None, lambda src: [sys.executable, "-I", src])
+    return found
 
 
-# ── Language Configurations ────────────────────────────────────────────────
-
-@dataclass
-class LangConfig:
-    name: str
-    ext: str
-    is_compiled: bool
-
-
-LANGUAGES = [
-    LangConfig("C (Clang 23)", "c", True),
-    LangConfig("Rust", "rs", True),
-    LangConfig("IRIS (LLVM 23)", "iris", True),
-    LangConfig("Go", "go", True),
-    LangConfig("Node.js", "js", False),
-    LangConfig("Python", "py", False),
-]
-
-SUITES = ["fib", "collatz", "sieve", "matmul", "quicksort"]
+def measure(command):
+    """Seconds, output and the most memory in MB (Windows only) of one run."""
+    start = time.perf_counter()
+    process = subprocess.Popen([str(c) for c in command], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out, err = process.communicate()
+    seconds = time.perf_counter() - start
+    if process.returncode:
+        sys.exit(f"{command} failed ({process.returncode}): {err.decode(errors='replace')}")
+    return seconds, out.decode().split(), peak_memory(process)
 
 
-# ── Toolchain Compiler Resolvers ───────────────────────────────────────────
-
-def get_clang_path() -> str:
-    llvm23_clang = r"C:\llvm-23.1.1\bin\clang.exe"
-    if os.path.exists(llvm23_clang):
-        return llvm23_clang
-    return shutil.which("clang") or "clang"
-
-
-def get_iris_path() -> str:
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    root_dir = os.path.abspath(os.path.join(script_dir, "..", ".."))
-    rel_iris = os.path.join(root_dir, "target", "release", "iris.exe")
-    if os.path.exists(rel_iris):
-        return rel_iris
-    return "iris"
-
-
-# ── Build & Execution ──────────────────────────────────────────────────────
-
-def compile_source(suite: str, lang: LangConfig, out_dir: str) -> Optional[List[str]]:
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    src_file = os.path.join(script_dir, "suites", suite, f"{suite}.{lang.ext}")
-    exe_file = os.path.join(out_dir, f"{suite}_{lang.name.split()[0].lower()}.exe")
-
-    if not os.path.exists(src_file):
-        print(f"[-] Source missing: {src_file}")
+def peak_memory(process):
+    if os.name != "nt":
         return None
+    import ctypes
+    from ctypes import wintypes
 
-    if not lang.is_compiled:
-        if lang.name == "Node.js":
-            return ["node", src_file]
-        elif lang.name == "Python":
-            return [sys.executable, src_file]
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("faults", wintypes.DWORD)] + [
+            (name, ctypes.c_size_t) for name in ("peak", "now", "a", "b", "c", "d", "e", "f")]
 
-    # Compiled languages
-    if "Clang" in lang.name or lang.name == "C":
-        clang = get_clang_path()
-        cmd = [clang, "--target=x86_64-w64-windows-gnu", "-O3", "-fomit-frame-pointer", src_file, "-o", exe_file]
-    elif lang.name == "Rust":
-        cmd = ["rustc", "-C", "opt-level=3", "-C", "codegen-units=1", src_file, "-o", exe_file]
-    elif lang.name == "Go":
-        cmd = ["go", "build", "-ldflags=-s -w", "-o", exe_file, src_file]
-    elif "IRIS" in lang.name:
-        iris = get_iris_path()
-        cmd = [iris, "--emit", "binary", "-o", exe_file, src_file]
-    else:
-        return None
-
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if res.returncode != 0:
-        print(f"[-] Build failed for {lang.name} in {suite}:\n{res.stderr}")
-        return None
-
-    return [exe_file]
+    counters = Counters()
+    counters.cb = ctypes.sizeof(counters)
+    ok = ctypes.windll.psapi.GetProcessMemoryInfo(
+        wintypes.HANDLE(int(process._handle)), ctypes.byref(counters), counters.cb)
+    return counters.peak / 1048576 if ok else None
 
 
-def execute_run(cmd: List[str]) -> Tuple[float, str, float]:
-    """Runs command and returns (wall_clock_sec, stdout_clean, peak_mem_mb)."""
-    t0 = time.perf_counter()
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    handle = int(proc._handle)
-    out, err = proc.communicate()
-    elapsed = time.perf_counter() - t0
-    peak_mem = get_peak_memory_mb(handle)
-    clean_out = out.strip().replace("\r\n", "\n")
-    return elapsed, clean_out, peak_mem
+def run_suite(suite, langs, runs, work, dice):
+    commands, expected = {}, None
+    for name, (_, _, ext, build, start) in langs.items():
+        source = HERE / "suites" / suite / f"{suite}.{ext}"
+        if build:
+            program = work / f"{suite}_{ext}{EXE}"
+            output_of(build(source, program))
+            commands[name] = [program]
+        else:
+            commands[name] = start(source)
+        _, out, _ = measure(commands[name])  # the warm-up
+        if expected is None:
+            expected = out
+        elif out != expected:
+            sys.exit(f"{suite}: {name} printed {out}, C printed {expected}")
+    times = {name: [] for name in commands}
+    memory = dict.fromkeys(commands, 0.0)
+    for _ in range(runs):
+        order = list(commands)
+        dice.shuffle(order)
+        for name in order:
+            seconds, out, peak = measure(commands[name])
+            if out != expected:
+                sys.exit(f"{suite}: {name} changed its output")
+            times[name].append(round(seconds * 1000, 3))
+            memory[name] = max(memory[name], peak or 0.0)
+    return {name: {"median_ms": round(statistics.median(ms), 2), "ms": ms, "peak_mb": round(memory[name], 1)}
+            for name, ms in times.items()}
 
 
-# ── Benchmark Statistics ───────────────────────────────────────────────────
-
-@dataclass
-class BenchResult:
-    suite: str
-    lang: str
-    min_sec: float
-    median_sec: float
-    mean_sec: float
-    std_sec: float
-    speedup_vs_c: float
-    peak_mem_mb: float
-    output: str
-
-
-def run_benchmark_suite(runs: int = 5) -> Dict[str, Dict[str, BenchResult]]:
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    out_dir = os.path.join(script_dir, "..", "..", "target", "bench_official")
-    os.makedirs(out_dir, exist_ok=True)
-
-    print("=" * 80)
-    print("           OFFICIAL IRIS MULTI-LANGUAGE BENCHMARK SUITE")
-    print("=" * 80)
-    print(f"Host System       : Windows x86_64")
-    print(f"IRIS Compiler     : IRIS 1.0.0-rc1 (LLVM 23.1.1 Target: Aggressive L3 + LLD)")
-    print(f"C Compiler        : {get_clang_path()} (-O3)")
-    print(f"Rust Compiler     : rustc (-C opt-level=3)")
-    print(f"Go Compiler       : go (build -ldflags='-s -w')")
-    print(f"Node.js Runtime   : node (V8 JIT)")
-    print(f"Python Runtime    : Python 3.14 (CPython)")
-    print(f"Measured Runs     : {runs} iterations per benchmark (after 1 warmup run)\n")
-
-    all_results: Dict[str, Dict[str, BenchResult]] = {s: {} for s in SUITES}
-
+def report(record):
+    names = list(record["languages"])
+    lines = [f"Measured on {record['date']} on a {record['processor']} with {record['system']}: the median of "
+             f"{record['runs']} runs, in milliseconds.", "",
+             "| Program | " + " | ".join(names) + " |", "| --- |" + " ---: |" * len(names)]
+    for suite, text in SUITES.items():
+        row = record["results"][suite]
+        lines.append(f"| {text} | " + " | ".join(f"{row[n]['median_ms']:,.1f}" for n in names) + " |")
+    lines += ["", "The same, compared with C. 2.0 means twice the time of C.", "",
+              "| Program | " + " | ".join(names[1:]) + " |", "| --- |" + " ---: |" * (len(names) - 1)]
     for suite in SUITES:
-        print(f"\n[{suite.upper()}] Compiling and verifying implementations...")
-        run_cmds: Dict[str, List[str]] = {}
-        expected_out = None
-
-        # Build / Prepare all implementations
-        for lang in LANGUAGES:
-            cmd = compile_source(suite, lang, out_dir)
-            if cmd:
-                run_cmds[lang.name] = cmd
-                # Run once for verification
-                _, out, _ = execute_run(cmd)
-                if expected_out is None and out:
-                    expected_out = out
-                elif expected_out is not None and out != expected_out:
-                    print(f"  [!] Warning: Output mismatch for {lang.name} in {suite}: got {out!r} vs expected {expected_out!r}")
-
-        print(f"  Verified reference output: {expected_out!r}")
-
-        # Measure baseline C time first for speedup normalization
-        c_median = 1.0
-
-        for lang in LANGUAGES:
-            if lang.name not in run_cmds:
-                continue
-
-            cmd = run_cmds[lang.name]
-            print(f"  Benchmarking {lang.name:<18} ...", end="", flush=True)
-
-            # Warmup
-            execute_run(cmd)
-
-            samples: List[float] = []
-            peak_mems: List[float] = []
-            final_out = ""
-
-            for _ in range(runs):
-                sec, out, mem = execute_run(cmd)
-                samples.append(sec)
-                peak_mems.append(mem)
-                final_out = out
-
-            sorted_s = sorted(samples)
-            min_s = sorted_s[0]
-            med_s = sorted_s[len(sorted_s) // 2]
-            mean_s = sum(sorted_s) / len(sorted_s)
-            std_s = (sum((x - mean_s) ** 2 for x in sorted_s) / len(sorted_s)) ** 0.5
-            max_mem = max(peak_mems) if peak_mems else 0.0
-
-            if "C (" in lang.name:
-                c_median = med_s
-
-            speedup = med_s / max(0.00001, c_median)
-
-            res = BenchResult(
-                suite=suite,
-                lang=lang.name,
-                min_sec=min_s,
-                median_sec=med_s,
-                mean_sec=mean_s,
-                std_sec=std_s,
-                speedup_vs_c=speedup,
-                peak_mem_mb=max_mem,
-                output=final_out,
-            )
-            all_results[suite][lang.name] = res
-            print(f" Median: {med_s*1000.0:>8.2f} ms | Rel to C: {speedup:>5.2f}x | Peak RSS: {max_mem:>5.1f} MB")
-
-    return all_results
-
-
-def render_report(all_results: Dict[str, Dict[str, BenchResult]]) -> str:
-    lines = []
-    lines.append("# Official IRIS Multi-Language Benchmark Results\n")
-    lines.append("Comprehensive performance benchmarking of **IRIS** against industry-standard systems and application languages:\n")
-    lines.append("- **C (Clang 23.1.1)**: `-O3 -fomit-frame-pointer`")
-    lines.append("- **Rust (rustc 1.91.1)**: `-C opt-level=3`")
-    lines.append("- **IRIS (1.0.0-rc1)**: `--emit binary` (LLVM 23.1.1 Aggressive L3 + LLD)")
-    lines.append("- **Go (1.25.4)**: `go build`")
-    lines.append("- **Node.js (v24.11.0)**: Google V8 JIT")
-    lines.append("- **Python (3.14.0)**: CPython\n")
-
+        row = record["results"][suite]
+        lines.append(f"| {suite} | " + " | ".join(
+            f"{row[n]['median_ms'] / row['C']['median_ms']:.2f}" for n in names[1:]) + " |")
+    lines += ["", "The most memory a program used, in MB.", "",
+              "| Program | " + " | ".join(names) + " |", "| --- |" + " ---: |" * len(names)]
     for suite in SUITES:
-        results = all_results.get(suite, {})
-        if not results:
-            continue
-        lines.append(f"### {suite.upper()} Benchmark")
-        lines.append("| Language | Median Time (ms) | Min (ms) | Relative to C | Peak RSS (MB) | Status |")
-        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: |")
-
-        # Sort by median time
-        sorted_langs = sorted(results.values(), key=lambda r: r.median_sec)
-        for r in sorted_langs:
-            rel_str = f"**{r.speedup_vs_c:.2f}x**" if r.speedup_vs_c <= 1.05 else f"{r.speedup_vs_c:.2f}x"
-            status = "Verified"
-            lines.append(
-                f"| **{r.lang}** | {r.median_sec*1000.0:.2f} ms | {r.min_sec*1000.0:.2f} ms | {rel_str} | {r.peak_mem_mb:.1f} MB | {status} |"
-            )
-        lines.append("")
-
-    # Visual Bar Chart Summary
-    lines.append("### Relative Performance Overview (Lower is Faster, C = 1.00x)\n")
-    lines.append("```")
-    for suite in SUITES:
-        results = all_results.get(suite, {})
-        lines.append(f"[{suite.upper()}]")
-        sorted_langs = sorted(results.values(), key=lambda r: r.median_sec)
-        c_time = results.get("C (Clang 23)", sorted_langs[0]).median_sec
-        for r in sorted_langs:
-            ratio = r.median_sec / max(0.0001, c_time)
-            # Cap bar width to 35 chars
-            bar_len = min(35, max(1, int(ratio * 2)))
-            bar = "#" * bar_len
-            lines.append(f"  {r.lang:<16} | {bar:<35} {ratio:>6.2f}x ({r.median_sec*1000.0:.1f}ms)")
-        lines.append("")
-    lines.append("```\n")
-
+        row = record["results"][suite]
+        lines.append(f"| {suite} | " + " | ".join(f"{row[n]['peak_mb']:.1f}" for n in names) + " |")
+    lines += ["", "Compilers and settings: " + "; ".join(
+        f"{n}: {version}" + (f" (`{flags}`)" if flags else "") for n, (version, flags) in record["languages"].items()) + "."]
     return "\n".join(lines)
 
 
+def processor():
+    if os.name == "nt":
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+            return winreg.QueryValueEx(key, "ProcessorNameString")[0].strip()
+    return platform.processor() or platform.machine()
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    cli.add_argument("--iris", help="the compiler to use (default: target/release)")
+    cli.add_argument("--runs", type=int, default=15, help="timed runs of each program (default: 15)")
+    cli.add_argument("--dry-run", action="store_true", help="print the results without writing any file")
+    args = cli.parse_args()
+    iris = Path(args.iris) if args.iris else ROOT / "target" / "release" / f"iris{EXE}"
+    if not iris.exists():
+        sys.exit(f"no compiler at {iris}: build it with `cargo build --release` or pass --iris")
+    iris = iris.resolve()
+    langs = languages(iris)
+    results, dice = {}, random.Random(42)
+    with tempfile.TemporaryDirectory(prefix="iris-compare-") as temp:
+        for suite in SUITES:
+            results[suite] = run_suite(suite, langs, args.runs, Path(temp), dice)
+            print(f"{suite}: " + ", ".join(f"{n} {r['median_ms']:.1f} ms" for n, r in results[suite].items()), flush=True)
+    record = {"date": time.strftime("%Y-%m-%d"), "system": f"{platform.system()} {platform.release()}",
+              "processor": processor(), "runs": args.runs,
+              "iris_sha256": hashlib.sha256(iris.read_bytes()).hexdigest(),
+              "languages": {n: (v, f) for n, (v, f, *_) in langs.items()}, "results": results}
+    text = report(record)
+    print("\n" + text)
+    if args.dry_run:
+        return
+    (HERE / "benchmark_results.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8", newline="\n")
+    page = HERE / "README.md"
+    new, count = re.subn(r"(<!-- results -->\n).*?(<!-- end of results -->)",
+                         lambda m: m.group(1) + "\n" + text + "\n\n" + m.group(2), page.read_text(encoding="utf-8"), flags=re.S)
+    if count != 1:
+        sys.exit("README.md has no place for the results")
+    page.write_text(new, encoding="utf-8", newline="\n")
+
+
 if __name__ == "__main__":
-    try:
-        sys.stdout.reconfigure(encoding="utf-8")
-    except Exception:
-        pass
-    parser = argparse.ArgumentParser(description="Run official IRIS benchmarks")
-    parser.add_argument("--runs", type=int, default=5, help="Number of measured iterations (default: 5)")
-    args = parser.parse_args()
-
-    results = run_benchmark_suite(runs=args.runs)
-    report_md = render_report(results)
-
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    readme_path = os.path.join(script_dir, "README.md")
-    with open(readme_path, "w", encoding="utf-8") as f:
-        f.write(report_md)
-
-    json_path = os.path.join(script_dir, "benchmark_results.json")
-    json_data = {
-        suite: {lang: asdict(res) for lang, res in langs.items()}
-        for suite, langs in results.items()
-    }
-    with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(json_data, f, indent=2)
-
-    print("\n" + report_md)
-    print(f"\n[+] Official benchmark report written to: {readme_path}")
-    print(f"[+] Benchmark metrics JSON written to: {json_path}")
+    main()

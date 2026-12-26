@@ -1,0 +1,7 @@
+// Benchmark: starting a program that does nothing else
+def main() -> i64 {
+    val answer = 42
+    println(answer)
+    assert(answer == 42)
+    return 0
+}

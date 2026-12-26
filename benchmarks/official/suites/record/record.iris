@@ -1,0 +1,24 @@
+// Benchmark: changing the fields of a record through a mutable reference
+record Dice {
+    state: i64,
+    rolls: i64 = 0,
+}
+
+def roll(d: &mut Dice, n: i64) -> i64 {
+    d.state = (d.state * 1103515245 + 12345) % 2147483648
+    d.rolls = d.rolls + 1
+    return (d.state / 65536) % n
+}
+
+def main() -> i64 {
+    var d = Dice { state: 7 }
+    var sum = 0
+    for _ in 0..3000000 {
+        sum = sum + roll(&mut d, 1000)
+    }
+    println(sum)
+    println(d.rolls)
+    assert(d.rolls == 3000000)
+    assert(sum == 1489570974)
+    return 0
+}

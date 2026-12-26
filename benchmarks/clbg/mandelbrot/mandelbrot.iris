@@ -1,0 +1,38 @@
+// Benchmark Game: Mandelbrot 2000x2000 (max_iter = 50)
+
+def main() -> i64 {
+    val size = 2000
+    val inv = 2.0 / to_f64(size)
+    var total_in = 0
+    var xor_sum = 0
+    var y = 0
+    while y < size {
+        val ci = inv * to_f64(y) - 1.0
+        var x = 0
+        while x < size {
+            val cr = inv * to_f64(x) - 1.5
+            var zr = 0.0
+            var zi = 0.0
+            var tr = 0.0
+            var ti = 0.0
+            var k = 0
+            while k < 50 && (tr + ti <= 4.0) {
+                zi = 2.0 * zr * zi + ci
+                zr = tr - ti + cr
+                tr = zr * zr
+                ti = zi * zi
+                k = wrapping_add(k, 1)
+            }
+            if tr + ti <= 4.0 {
+                total_in = wrapping_add(total_in, 1)
+                xor_sum = wrapping_add(xor_sum, y * size + x)
+            }
+            x = wrapping_add(x, 1)
+        }
+        y = wrapping_add(y, 1)
+    }
+    println(total_in)
+    println(xor_sum)
+    assert(total_in > 600000)
+    return 0
+}

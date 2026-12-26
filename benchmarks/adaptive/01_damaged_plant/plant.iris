@@ -1,0 +1,210 @@
+// plant.iris -- a controller whose motor starts to pull the wrong way.
+//
+// A weight that tends to fall over is held upright by a motor. At some moment
+// the motor is wired the wrong way round, so the controller now pushes the
+// weight over instead of holding it. Nobody tells the program: it sees only the
+// angle, the speed and its own commands.
+//
+// The program compares what each command should have done with what it did. If
+// that disagrees several times in a row, it measures the strength and direction
+// of the motor from its last commands and carries on with the measured value. It
+// takes the middle one of the last measurements, so that one push from outside
+// does not spoil the result.
+//
+// The same falls are played with a controller that never changes, for comparison.
+
+const STEP: f64 = 0.02 // seconds
+const LIMIT: f64 = 0.8 // radians: beyond this the weight has fallen
+const FALLING: f64 = 9.0 // how strongly it tends to fall, per second squared
+const STEPS: i64 = 500
+const NOISE: f64 = 0.002 // of the measured speed, radians per second
+const WRONG_IN_A_ROW: i64 = 3
+
+/// Dice for a run that can be repeated. The state is in a list because that is
+/// changed in place; writing a field of a record makes a new record each time.
+def dice(seed: i64) -> list<i64> effect alloc {
+    return list(seed)
+}
+
+def roll(d: &mut list<i64>, n: i64) -> i64 {
+    val next = (d[0] * 1103515245 + 12345) % 2147483648
+    d[0] = next
+    return (next / 65536) % n
+}
+
+/// From -1 to 1, evenly.
+def swing(d: &mut list<i64>) -> f64 {
+    return to_f64(roll(d, 20001) - 10000) / 10000.0
+}
+
+copy record Trial {
+    fault_at: i64 = 0, // step
+    motor: f64 = -1.0, // what the motor becomes; 1 is how it was built
+    start: f64 = 0.0,
+    kick: f64 = 0.0, // a push at the moment of the fault, radians per second
+    seed: i64 = 1,
+}
+
+copy record Outcome {
+    fell_at: i64 = -1, // steps after the fault, or -1 if it never fell
+    noticed: i64 = -1, // steps after the fault
+    worst: f64 = 0.0, // the largest angle after the fault
+    last: f64 = 0.0, // the angle at the end
+    false_alarm: bool = false, // it changed something before the fault
+}
+
+def play(t: Trial, adapts: bool) -> Outcome effect alloc {
+    var out = Outcome {}
+    var chance = dice(t.seed)
+    var angle = t.start
+    var speed = 0.0
+    var believed = 1.0 // what the controller thinks the motor does
+    var seen_speed = 0.0
+    var wrong = 0
+    val measured: list<f64> = list() // the strength of the motor by each of the last commands
+    for step in 0..STEPS {
+        val motor = if step < t.fault_at { 1.0 } else { t.motor }
+        if step == t.fault_at {
+            speed = speed + t.kick
+        }
+
+        // Hold it upright, with a small wobble so that the motor's effect always shows.
+        val wobble = if step % 2 == 0 { 0.6 } else { -0.6 }
+        val wanted = -(30.0 * angle + 8.0 * seen_speed)
+        var command = wanted / believed + wobble
+        if command > 40.0 {
+            command = 40.0
+        }
+        if command < -40.0 {
+            command = -40.0
+        }
+
+        val push = FALLING * angle
+        speed = speed + (push + motor * command) * STEP
+        angle = angle + speed * STEP
+
+        val now = speed + NOISE * swing(&mut chance)
+        val answer = (now - seen_speed) / STEP - push
+        seen_speed = now
+
+        if adapts {
+            push(measured, answer / command)
+            if len(measured) > WRONG_IN_A_ROW {
+                val _ = list_remove(measured, 0)
+            }
+            // Half the size of the command is far outside what the noise can do.
+            val off = abs(answer - believed * command)
+            wrong = if off > 0.25 + 0.5 * abs(command) { wrong + 1 } else { 0 }
+            if wrong >= WRONG_IN_A_ROW {
+                val strength = middle(&measured)
+                if abs(strength) > 0.1 {
+                    believed = strength
+                    wrong = 0
+                    if step < t.fault_at {
+                        out.false_alarm = true
+                    }
+                    if step >= t.fault_at && out.noticed < 0 {
+                        out.noticed = step - t.fault_at
+                    }
+                }
+            }
+        }
+
+        if step >= t.fault_at {
+            if abs(angle) > out.worst {
+                out.worst = abs(angle)
+            }
+            if abs(angle) > LIMIT {
+                out.fell_at = step - t.fault_at
+                break
+            }
+        }
+        out.last = angle
+    }
+    return out
+}
+
+record Group {
+    trials: i64 = 0,
+    held: i64 = 0,
+    alarms: i64 = 0,
+    noticed: list<f64> = list(),
+    fell: list<f64> = list(),
+    worst: f64 = 0.0, // the largest angle among those that did not fall
+}
+
+def add(g: &mut Group, o: Outcome) -> unit effect alloc {
+    g.trials = g.trials + 1
+    if o.false_alarm {
+        g.alarms = g.alarms + 1
+    }
+    if o.noticed >= 0 { push(g.noticed, to_f64(o.noticed)) }
+    if o.fell_at < 0 {
+        g.held = g.held + 1
+        if o.worst > g.worst {
+            g.worst = o.worst
+        }
+    } else {
+        push(g.fell, to_f64(o.fell_at))
+    }
+}
+
+def middle(xs: &list<f64>) -> f64 effect alloc {
+    val sorted = xs.clone()
+    list_sort(sorted)
+    return if len(sorted) == 0 { 0.0 } else { sorted[len(sorted) / 2] }
+}
+
+def show(name: &str, way: &str, g: &Group) -> unit effect io, alloc {
+    val noticed = middle(&g.noticed) * STEP * 1000.0
+    val fell = middle(&g.fell) * STEP * 1000.0
+    println(
+        f"RESULT {name} {way} trials={g.trials} held={g.held} noticed_ms={noticed:.0} fell_ms={fell:.0} worst={g.worst:.3} false_alarms={g.alarms}",
+    )
+}
+
+def main() -> i64 {
+    // The motor turns round, loses strength, or stays as it is.
+    for case in 0..4 {
+        val motor = if case == 0 {
+            -1.0
+        } else if case == 1 {
+            -0.5
+        } else if case == 2 {
+            0.3
+        } else {
+            1.0
+        }
+        val name = if case == 0 {
+            "reversed"
+        } else if case == 1 {
+            "reversed_half"
+        } else if case == 2 {
+            "weak"
+        } else {
+            "healthy"
+        }
+        var fixed = Group {}
+        var adapting = Group {}
+        var chance = dice(2026 + case)
+        for _ in 0..500 {
+            val t = Trial {
+                fault_at: 50 + roll(&mut chance, 200),
+                motor: motor,
+                start: 0.2 * swing(&mut chance),
+                kick: 0.5 * swing(&mut chance),
+                seed: 1 + roll(&mut chance, 30000),
+            }
+            add(&mut fixed, play(t, false))
+            add(&mut adapting, play(t, true))
+        }
+        show(&name, "fixed", &fixed)
+        show(&name, "adapting", &adapting)
+        if case < 2 {
+            assert(fixed.held == 0, "a reversed motor must topple the fixed controller")
+            assert(adapting.held > 450)
+        }
+        if case == 3 { assert(fixed.held == 500 && adapting.held == 500) }
+    }
+    return 0
+}
