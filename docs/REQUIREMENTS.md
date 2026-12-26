@@ -168,6 +168,7 @@ run merely because a target is declared.
 | `IRIS_LLVM_C_API`         | Exact LLVM-C shared-library path                      | auto-detected |
 | `IRIS_USE_CLANG`          | Compile programs with clang instead of in process through LLVM-C (`-g` and sanitizer builds always use clang) | off |
 | `IRIS_OPT_LEVEL`          | Optimisation level of native builds, `0`–`3`         | `3`     |
+| `IRIS_OPTIMIZE`           | `0` leaves out IRIS's own optimisations, to tell a compiler error from one in the program | on |
 | `IRIS_VERBOSE`            | Report each native build step and its time           | off     |
 | `IRIS_INTERP_FALLBACK`    | Rerun `--emit eval` in the interpreter when the native build or run fails | off |
 | `IRIS_PANIC_ABORT`        | A failed `assert` or panic calls `abort()` (for a debugger) instead of exiting with 101 | off |
@@ -185,7 +186,8 @@ run merely because a target is declared.
 
 ## Building from Source
 
-Requires **Rust 1.75+** (stable). No C compiler needed to build IRIS itself —
+Requires **Rust 1.88 or newer** (stable). `Cargo.toml` declares this version, so an
+older Cargo stops with a message that says so. No C compiler needed to build IRIS itself —
 only for the programs IRIS compiles.
 
 ```sh

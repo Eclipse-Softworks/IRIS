@@ -1,0 +1,59 @@
+@page {
+  size: A4;
+  margin: 19mm 18mm 20mm;
+  @top-left {content:"IRIS    /    THE PROGRAMMING LANGUAGE";font:600 8pt inter;letter-spacing:.09em;color:#52617b}
+  @bottom-left {content:"IRIS   ·   LANGUAGE GUIDE";font:500 8pt inter;letter-spacing:.08em;color:#52617b}
+  @bottom-right {content:counter(page);font:600 10pt jetbrains-mono;color:#1857ba}
+}
+@page title {margin:0; @top-left {content:none} @bottom-left {content:none} @bottom-right {content:none}}
+@media print {
+  :root,:root[data-dark] {
+    color-scheme:light;--paper:white;--ink:#101f36;--wash:#f2f5fa;--text:#27364d;
+    --link:#164f9e;--soft:#e8f0ff;--muted:#4f6079;--rule:#d4deec;
+    print-color-adjust:exact;-webkit-print-color-adjust:exact;scroll-padding:0;
+  }
+  body,body.open {overflow:visible}
+  header,aside,#chapters,body.open #chapters,body.open #shade,dialog,button,.skip,footer,#status {display:none!important}
+  .layout,main,article,.print-toc {display:block;padding:0;max-width:none}
+  .cover {page:title;display:flex;flex-direction:column;justify-content:space-between;height:296.9mm;padding:24mm 21mm;background:#101f39;color:white}
+  .cover img {width:19mm;height:19mm}
+  .cover div {font:600 54pt/1.04 var(--serif);letter-spacing:-.035em;text-wrap:balance}
+  .cover .aperture {width:120mm;align-self:flex-end;margin:-4mm -8mm;color:#83baff}
+  .cover span {padding-top:6mm;border-top:.3mm solid #617693;font:500 12pt var(--mono);color:#c5dcff}
+  .print-toc h1 {font-size:30pt;margin-bottom:6mm}
+  .toc-group {break-inside:avoid;margin:0 0 3mm;font-size:10.5pt}
+  .toc-group strong {display:block;font-size:9.5pt;color:var(--link);margin-bottom:1mm}
+  .toc-group a {font-size:9.6pt;line-height:1.25;padding:.9mm 0;gap:3mm}
+  .toc-group a::after {content:attr(data-page);margin-left:auto;min-width:8mm;text-align:right;font:9pt var(--mono);color:var(--link)}
+  .toc-group a span {font:8pt var(--mono);color:var(--link);min-width:6mm}
+  .toc-group .icon {width:10pt;height:10pt}
+  article {break-before:page;font-size:10.5pt;line-height:1.52}
+  .chapter-head {padding:0 0 6mm;margin-bottom:5mm;break-inside:avoid;break-after:avoid}
+  .eyebrow {font-size:8pt;margin-bottom:3mm}
+  .aperture {width:31mm;margin:0}
+  h1 {font-size:28pt}
+  h3 {font-size:17.5pt;margin-top:1.1em}
+  h4 {font-size:12pt;margin-top:1.1em}
+  h3,h4,h5,figcaption,thead {break-after:avoid;break-inside:avoid}
+  p,li {orphans:2;widows:2}
+  p {margin:.6em 0}
+  .table-wrap {overflow:visible;border-radius:0;margin:1em 0}
+  table {table-layout:fixed;font-size:9pt;line-height:1.38;overflow-wrap:anywhere}
+  th,td {padding:5pt 6pt;min-width:0}
+  tr {break-inside:avoid}
+  .snippet {margin:3.5mm 0;overflow:visible;background:#f4f7fb;color:#142440;box-shadow:none;border:1px solid #d6e0ec;border-radius:5pt;break-inside:avoid}
+  .snippet.long {break-inside:auto;box-decoration-break:clone}
+  figcaption,.plain figcaption {background:#e9eff8;color:#1e487f;font-size:8pt;padding:4pt 9pt;border-color:#d6e0ec;border-radius:5pt 5pt 0 0}
+  figcaption>.icon {width:11pt;height:11pt;color:#225591}
+  pre,.wrap pre {overflow:visible;white-space:pre-wrap;overflow-wrap:anywhere;font:8.65pt/1.47 var(--mono);padding:7pt 9pt;orphans:3;widows:3}
+  .numbered pre,.wrap.numbered pre {padding-left:3.8em}
+  .numbered .line::before {position:absolute;right:100%;color:#6c7890}
+  .tok-keyword {color:#772499;font-weight:600}
+  .tok-string {color:#086444}
+  .tok-func {color:#1753b0;font-weight:600}
+  .tok-type {color:#006671}
+  .tok-number {color:#a33710}
+  .tok-comment {color:#52647e}
+  a {text-decoration:none}
+  blockquote {margin:.9em 0;break-inside:avoid}
+}

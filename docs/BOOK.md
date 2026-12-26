@@ -22,13 +22,13 @@ header-includes:
     - "\\setcounter{secnumdepth}{-2}"
     - "\\IfFileExists{fvextra.sty}{\\usepackage{fvextra}\\DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\\\\{\\},fontsize=\\small}}{}"
     - "\\makeatletter"
-    - "\\renewcommand{\\maketitle}{\\begin{titlepage}\\centering\\vspace*{1.4cm}\\includegraphics[width=0.30\\textwidth]{iris-logo.png}\\par\\vspace{1.1cm}{\\Huge\\bfseries\\@title\\par}\\vspace{0.5cm}{\\large\\color[HTML]{374151}Intermediate Representation for Intelligent Systems --- Version 1.1.0-rc3\\par}\\vspace{0.9cm}{\\color[HTML]{005EC3}\\rule{0.45\\textwidth}{1.6pt}}\\par\\vspace{1.0cm}{\\Large\\@author\\par}\\vspace{0.35cm}{\\normalsize\\color[HTML]{4B5563}\\@date\\par}\\vfill{\\small\\color[HTML]{6B7280}Complete Language Guide \\& Reference\\par}\\vspace{0.3cm}{\\small\\color[HTML]{6B7280}\\url{https://github.com/Eclipse-Softworks/IRIS}\\par}\\end{titlepage}}"
+    - "\\renewcommand{\\maketitle}{\\begin{titlepage}\\centering\\vspace*{1.4cm}\\includegraphics[width=0.30\\textwidth]{iris-logo.png}\\par\\vspace{1.1cm}{\\Huge\\bfseries\\@title\\par}\\vspace{0.5cm}{\\large\\color[HTML]{374151}Intermediate Representation for Intelligent Systems --- Version 1.1.0-rc6\\par}\\vspace{0.9cm}{\\color[HTML]{005EC3}\\rule{0.45\\textwidth}{1.6pt}}\\par\\vspace{1.0cm}{\\Large\\@author\\par}\\vspace{0.35cm}{\\normalsize\\color[HTML]{4B5563}\\@date\\par}\\vfill{\\small\\color[HTML]{6B7280}Complete Language Guide \\& Reference\\par}\\vspace{0.3cm}{\\small\\color[HTML]{6B7280}\\url{https://github.com/Eclipse-Softworks/IRIS}\\par}\\end{titlepage}}"
     - "\\makeatother"
 ---
 
 # The IRIS Programming Language
 
-**Intermediate Representation for Intelligent Systems — Version `1.1.0-rc3`**
+**Intermediate Representation for Intelligent Systems — Version `1.1.0-rc6`**
 
 \newpage
 
@@ -51,9 +51,9 @@ Unless required by applicable law or agreed to in writing, this documentation is
 - [Foreword](#foreword)
 - [Part I: Foundations](#part-i-foundations)
   - [Chapter 1: Getting Started](#chapter-1-getting-started)
-    - [1.1 What Is IRIS?](#11-what-is-iris)
+    - [1.1 Hello, World](#11-hello-world)
     - [1.2 Installation and Toolchain Health](#12-installation-and-toolchain-health)
-    - [1.3 Hello, World](#13-hello-world)
+    - [1.3 From Source to Execution](#13-from-source-to-execution)
     - [1.4 Project Templates](#14-project-templates)
     - [1.5 Interactive REPL, Watch Mode, Testing, and IDE Setup](#15-interactive-repl-watch-mode-testing-and-ide-setup)
   - [Chapter 2: Values, Bindings, and Types](#chapter-2-values-bindings-and-types)
@@ -169,7 +169,9 @@ Unless required by applicable law or agreed to in writing, this documentation is
     - [19.2 Concurrent Gateways and Self-Upgrading Services](#192-concurrent-gateways-and-self-upgrading-services)
     - [19.3 Differentiable Orbital Simulation: IRIS GravForge](#193-differentiable-orbital-simulation-iris-gravforge)
     - [19.4 Live Camera Vision and HUD: Aegis Target Takedown](#194-live-camera-vision-and-hud-aegis-target-takedown)
-    - [19.5 Navigating the Companion Examples and Projects](#195-navigating-the-companion-examples-and-projects)
+    - [19.5 Keeping Track of Round Things: Round Tracker](#195-keeping-track-of-round-things-round-tracker)
+    - [19.6 Navigating the Companion Examples and Projects](#196-navigating-the-companion-examples-and-projects)
+    - [19.7 Testing a Mission Intelligence Layout](#197-testing-a-mission-intelligence-layout)
 - [Appendices](#appendices)
   - [Appendix A: Complete Language Grammar and Reserved Words](#appendix-a-complete-language-grammar-and-reserved-words)
   - [Appendix B: Built-in Functions and Standard Library Map](#appendix-b-built-in-functions-and-standard-library-map)
@@ -181,15 +183,15 @@ Unless required by applicable law or agreed to in writing, this documentation is
 
 ## Foreword
 
-Modern intelligent software rarely lives inside a single tier of abstractions. A single system routinely combines numerical optimization or automatic differentiation, asynchronous networking, SQLite persistence, hardware sensor loops or live camera feeds, a responsive native graphical interface, and strict deployment safety guarantees. Historically, teams built each layer in a separate language with fragile glue between them.
+Imagine a desktop application that tracks a spacecraft. A simulation updates its position, a chart shows the latest readings, and a control changes the speed. Which values should the simulation own? Which can the interface borrow? How can you check the layout without opening a window?
 
-**IRIS** (*Intermediate Representation for Intelligent Systems*) unifies those layers behind one statically typed language, one block-parameter SSA intermediate representation, one deterministic optimization pipeline, and one unified toolchain:
+This book explores those questions in **IRIS** (*Intermediate Representation for Intelligent Systems*). Start with a program that checks a greeting, then borrow a telemetry record in Chapter 5 and test the orbit canvas in Chapter 19. The same language and toolchain support several kinds of work.
 
 - **Native execution and JIT**: compiles through LLVM (`clang` / `ld.lld` and LLVM-C/ORC) to standalone machine-code executables, shared libraries, and desktop applications.
 - **Bounded interpreter and time-travel debugging**: executes the same checked SSA IR directly for rapid prototyping, trace-based step-back debugging (`iris dap`), and safe host-governed candidate evaluation.
 - **Embedded C-free cross-compilation**: lowers a verified allocation-free scalar subset directly to `.o` object bundles for `cortex-m4f`, `cortex-m33`, `esp32-c3`, `esp32`, and `arduino-uno`.
 - **Differentiable computing and autonomy**: provides language-level reverse-mode autodiff (`tape`, `backward`, `grad`), differentiable tensors, a declarative `model` DSL with ONNX/TensorRT export, ROS 2 robotics integration, and 7-gate governed self-evolution.
-- **Native desktop applications**: ships an embedded CPU-rendered cross-platform UI stack (`std.ui*` paired with `iris_ui_host`) with responsive flexbox/grid layout, 6 built-in themes, 99 vector SVG icons, spring animations, overlays, custom vector painting, live native camera capture, and single-command application bundling (`iris bundle`).
+- **Native desktop applications**: ships an embedded CPU-rendered cross-platform UI stack (`std.ui*` paired with `iris_ui_host`) with responsive flexbox/grid layout, 6 built-in themes, 192 vector SVG icons, spring animations, overlays, custom vector painting, live native camera capture, and single-command application bundling (`iris bundle`).
 
 ### Who This Book Is For
 
@@ -201,7 +203,7 @@ This book is written for programmers comfortable with general concepts in at lea
 - **If you are building standalone desktop GUI applications or vision tools**, read **Part V** (Chapters 16–17).
 - **For day-to-day workflows and real system designs**, use **Part VI** (Chapters 18–19) and **Appendices A–E** as your workbench reference.
 
-Throughout this book, maturity boundaries and hardware-specific requirements are stated explicitly inline so you always know what runs identically across platforms, what uses host-specific OS integrations, and where physical hardware validation or optional third-party SDKs apply.
+This edition targets the 1.1.0-rc6 release candidate. Check your compiler with `iris --version`. The examples that use a camera, a robot, or an external model runtime need additional hardware or libraries.
 
 ---
 
@@ -209,37 +211,100 @@ Throughout this book, maturity boundaries and hardware-specific requirements are
 
 ## Chapter 1: Getting Started
 
-### 1.1 What Is IRIS?
+### 1.1 Hello, World
 
-IRIS is a statically typed, compiled programming language whose front end, IR optimizer, native LLVM backend, package manager, formatter, documentation generator, LSP language server, DAP debugger, and application bundler all live inside one `iris` executable.
+Start with a small program that checks its own output. Save it as `hello.iris`. If you still need the compiler, follow [the installation steps](#12-installation-and-toolchain-health) first.
 
-Every `.iris` program travels through the same front-end and mid-level IR pipeline before branching to a target backend:
+```iris
+def greet(name: str) -> str {
+    f"Hello, {name}!"
+}
 
-```text
-Source (.iris) + brought std.* / local modules
-       │
-       ▼  Lexer ─► Parser ─► AST Lowerer ─► Type & Effect Checks
-       │
-       ▼  20-Pass SSA Optimizer
-          (CFG NLL Borrow Check, Drop Elaboration, Shape Check,
-           Inline, ConstFold, TCO, ML Fusion, GC & Frame-Pool Scope, Async)
-       │
-       ├──► Native AOT Executable / Library   (iris build / iris run / iris bundle)
-       ├──► In-Process LLVM ORC JIT           (--emit jit / governed hot-swap)
-       ├──► Bounded SSA IR Interpreter        (--emit eval / iris dap / tests)
-       ├──► Bare-Metal Microcontroller Bundle (iris embedded --target ...)
-       └──► Graph / Model Exports             (--emit onnx, onnx-binary, tensorrt, cuda-ptx)
+def main() -> i64 {
+    val message = greet("IRIS")
+    assert(message == "Hello, IRIS!")
+    println(message)
+    return 0
+}
 ```
 
-Because both native codegen and the SSA interpreter consume the post-lowered, pass-verified IR, compile-time type errors, borrow-checker rejections (`E0382`), checked arithmetic traps (`E0409`), and out-of-bounds array diagnostics (`E0403`) behave consistently across execution modes.
+Run these commands in the directory containing the file. The first checks the program without executing it. The second builds and runs it.
+
+```sh
+iris check hello.iris
+iris run hello.iris
+```
+
+Expected output from the program
+
+```text
+Hello, IRIS!
+```
+
+The compiler infers that `message` is a string from the return type of `greet`. The last expression in `greet` supplies its result. In `main`, the explicit `return 0` signals success to the shell.
+
+> **Try it yourself**
+>
+> Replace `"IRIS"` in the call with your name and run the program again. The assertion catches the change before anything prints. Update the expected greeting, then rerun it.
 
 ---
 
 ### 1.2 Installation and Toolchain Health
 
+#### Windows: Scoop
+
+With [Scoop](https://scoop.sh), add the IRIS bucket once and install from it in PowerShell:
+
+```powershell
+scoop bucket add iris https://github.com/Eclipse-Softworks/scoop-bucket
+scoop install iris
+```
+
+#### macOS and Linux: Homebrew
+
+With [Homebrew](https://brew.sh), one command adds the IRIS tap and installs from it:
+
+```sh
+brew install eclipse-softworks/tap/iris
+```
+
+Both packages contain the compiler and the LLVM tools that native programs need, for x64 and ARM64. Homebrew and Scoop put `iris` on your `PATH`. Open a new terminal and check it:
+
+```text
+iris --version
+iris doctor
+```
+
+Let the same tool update or remove IRIS, so that its records stay right:
+
+| | Scoop | Homebrew |
+|---|---|---|
+| Update | `scoop update`, then `scoop update iris` | `brew update`, then `brew upgrade iris` |
+| Remove | `scoop uninstall iris` | `brew uninstall iris` |
+
+> **Which version you get**
+>
+> Only finished releases are sent to Scoop and Homebrew. A release candidate, such as the 1.1.0-rc6 of this book, is not, so `iris --version` may show an older version. For a release candidate use the installer below, or build from source.
+
+#### Any System: the Installer
+
+The installer puts the same files into `.iris` in your home folder. It needs no administrator rights. On Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/main/installer/install.ps1 | iex
+```
+
+On macOS and Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/main/installer/install.sh | bash
+```
+
+Without a version it takes the newest finished release. To choose one, save the script and pass its tag: `.\install.ps1 -Version v1.1.0-rc6`, or `bash install.sh --version v1.1.0-rc6`. The tag has to be on the project's releases page. A download whose checksum does not match is not installed.
+
 #### Building from Source
 
-To build IRIS from the Eclipse Softworks repository with Cargo (requires Rust 1.75+):
+To build IRIS from the Eclipse Softworks repository with Cargo (requires Rust 1.88 or newer):
 
 ```powershell
 git clone https://github.com/Eclipse-Softworks/IRIS.git
@@ -277,45 +342,29 @@ iris doctor
 
 ---
 
-### 1.3 Hello, World
+### 1.3 From Source to Execution
 
-Create a file named `hello.iris`:
+IRIS is a statically typed language. The compiler resolves imported modules, checks types and ownership, and translates your program into an intermediate representation (IR). The interpreter and native compiler both use that IR.
 
-```iris
-/// Entry point returning 0 on success.
-def main() -> i64 {
-    val language = "IRIS"
-    val version = 1
-    println(f"Hello from {language} v{version}!")
-    assert(version == 1)
-    return 0
-}
+| Goal | Command | What to expect |
+| --- | --- | --- |
+| Check a change | `iris check hello.iris` | Diagnostics without running the program |
+| Run a program | `iris run hello.iris` | A native build followed by execution |
+| Keep an executable | `iris build hello.iris -o hello` | A program you can launch again |
+| Inspect the IR | `iris --emit ir hello.iris` | The instructions the compiler generated |
+
+To compare the same program on the interpreter and the default evaluation path in PowerShell, set the environment variable for one run and then remove it.
+
+```powershell
+$env:IRIS_FORCE_INTERP = "1"
+iris --emit eval hello.iris
+Remove-Item Env:IRIS_FORCE_INTERP
+iris --emit eval hello.iris
 ```
 
-Compile and run it natively:
+Both runs should print the same greeting. Evaluation also displays the return value of `main`.
 
-```text
-iris run hello.iris
-```
-
-Output:
-
-```text
-Hello from IRIS v1!
-```
-
-Or compile a standalone executable explicitly:
-
-```text
-iris build hello.iris -o hello
-./hello        # or .\hello.exe on Windows
-```
-
-Three conventions appear immediately in that six-line program:
-
-1. Programs start at `def main() -> i64` and return an exit status (`0` indicates success).
-2. Immutable local bindings use `val`; the compiler infers `str` and `i64`.
-3. Public and top-level functions end control paths with explicit `return`. Semicolons terminate statements when multiple statements share a block, though newline-separated single statements in clean blocks also parse cleanly across modern IRIS code. Inside book examples we consistently use clear `val`/`var` declarations and explicit `return` statements.
+`iris run` keeps the finished program and starts it again as long as nothing has changed: not the file, not the files it brings, and not the compiler. The first run of a program builds it and takes a few seconds; Windows also scans a new executable once. The kept files live in a folder with a size limit, so they need no cleaning. `--no-cache` builds everything anew.
 
 ---
 
@@ -350,7 +399,7 @@ Every template includes a working `iris.toml` manifest and passing starter tests
 A typical IRIS inner development loop relies on four fast commands:
 
 ```text
-iris repl                   # Interactive expression evaluator (supports `bring std.math`, `:help`, `:quit`)
+iris repl                   # Interactive prompt: variables and definitions last for the session (`:help` lists its commands)
 iris check                  # Fast static check across all .iris files in the workspace (types, borrows, effects)
 iris watch main.iris        # Re-run on every save (use `--test` or `--check` flags)
 iris test                   # Run every zero-argument `test_*` function in the workspace
@@ -363,12 +412,14 @@ The official VS Code extension (`vscode-iris/`) communicates with the built-in c
 - **Language Server (`iris lsp`)**: real-time diagnostics (powered by incremental `QueryEngine` caching), hover types/docstrings/effects, rich completions (including all embedded `std.*` modules), go-to-definition, find-references, rename, semantic tokens, folding ranges, inlay hints, code actions, and document formatting via `iris fmt`.
 - **Debug Adapter (`iris dap`)**: supports both trace-based interpreter debugging (including time-travel `stepBack` and `reverseContinue`) and native DWARF debugging (`gdb -i dap` / `lldb-dap`).
 
+**F5** runs the open file at full speed while no breakpoint is set, and prints its output as it appears. Click the gutter beside a statement to set a breakpoint, and F5 records the program and stops there. The extension also completes the functions of the standard library, adds the missing `bring` line, and opens the library's source when you ask for a definition.
+
 Set `iris.executablePath` in VS Code to a stable installed copy of `iris` (avoid pointing an active LSP server directly at a Cargo build directory you intend to overwrite during `cargo build`).
 
 #### Common Mistakes
 
-- **Omitting `-> i64` or `return 0` on `main()`**: IRIS entry points must declare `-> i64` and explicitly return an integer exit code.
-- **Using `print` vs `println`**: `print(msg)` writes without a trailing newline; `println(msg)` writes a complete line. Passing non-strings without `to_str(x)` or an f-string fails type checking (`E0110`).
+- **Forgetting the exit status.** When you declare `main() -> i64`, finish every path with an integer. Either `0` as the final expression or `return 0` signals success.
+- **Missing a newline.** Use `println(42)` to print the number on its own line. Use `print` when the next piece of output belongs on the same line.
 - **Passing multiple files to `iris fmt`**: `iris fmt` formats one specified file at a time, or all `*.iris` files in the current directory when given no filename.
 
 #### Try It Yourself
@@ -400,6 +451,8 @@ Every value in IRIS has a statically known type. Scalar primitives cover signed 
 | `str` | UTF-8 sequence | Immutable heap-allocated string | `"IRIS"` |
 
 Unannotated integer literals default to `i64`, and unannotated decimal literals default to `f64`. IRIS performs **no implicit numeric conversions**: adding an `i64` and an `f64` is a compile-time type error (`E0101`). Always make precision and signedness boundaries explicit.
+
+A literal takes the type wanted where it stands, so `val level: u8 = 200` and `level + 5` need no cast. A value the type cannot hold is an error: `val level: u8 = 256` is `E0124`.
 
 ---
 
@@ -442,7 +495,19 @@ Use **`val` by default** and reserve `var` for accumulators, loop counters, and 
 
 #### Numeric and Scientific Notation
 
-Floating-point literals in IRIS **must contain a decimal point**—including scientific notation! Write `1.0e-6`, `2.5E3`, or `0.000001`, rather than `1e-6` (which parses as an invalid token sequence). Underscore digit separators are not part of scalar literal syntax; write plain digits such as `1000000`.
+A number with a decimal point or an exponent is an `f64`; one without is an `i64`. Underscores may separate digits, and whole numbers can be written in hexadecimal or binary. There is no octal form.
+
+```iris
+def main() -> i64 {
+    assert(1e-6 == 0.000001)
+    assert(2.5E3 == 2500.0)
+    assert(1_000_000 == 1000000)
+    assert(0xff == 255)
+    assert(0b1010_0101 == 165)
+    println("number literals: ok")
+    return 0
+}
+```
 
 #### String Escapes and F-Strings
 
@@ -456,31 +521,28 @@ Double-quoted string literals support five escape sequences:
 | `\\` | Literal backslash |
 | `\"` | Literal double quote |
 
-No other escape codes (such as `\'` or `\0`) are accepted inside string literals; an unrecognized escape triggers compile error `E0003`.
+No other escape codes (such as `\'` or `\0`) are accepted inside string literals; an unrecognized escape triggers compile error `E0003`. In a raw string a backslash is only a backslash, which suits Windows paths and regular expressions: `r"C:\temp\new"`.
 
-String interpolation uses `f"..."` strings. At compile time, `{ident}` lowers to `to_str(ident)` concatenated cleanly with surrounding segments:
+An f-string can include a field, a function call, or an arithmetic expression. Use a format specifier after the expression to control how the value appears.
 
 ```iris
+record Reading { label: str, ratio: f64 }
+
 def main() -> i64 {
-    val label = "orbit"
-    val step = 12
-    val msg = f"[{label}] step={step}\nnext=\"ready\""
-    assert(contains(msg, "[orbit] step=12"))
-    println(msg)
+    val r = Reading { label: "battery", ratio: 0.875 }
+    val line = f"{r.label}: {r.ratio * 100.0:.1f}%"
+    assert(line == "battery: 87.5%")
+    assert(f"{len(r.label):03}" == "007")
+    println(line)
     return 0
 }
 ```
 
-> **F-String Rule**: `{...}` placeholders accept **simple identifiers only**. Expressions with dots or calls such as `f"{point.x}"` or `f"{len(xs)}"` are rejected by the lexer/parser. Extract them into a local `val` first:
->
-> ```iris
-> val px = point.x
-> val text = f"x = {px}"
-> ```
+Here `.1f` keeps one decimal place and `03` pads an integer to three digits with zeros. Use `<`, `^` or `>` before a width for left, center or right alignment. Formatting changes the text while preserving the original numeric value.
 
-#### Explicit Type Conversions (`to`, `to_i64`, `to_f64`, `to_str`)
+#### Explicit Type Conversions (`to`, `to_f64`, `to_str`)
 
-Convert between numeric widths with `expr to target_type`, or via the core conversion builtins `to_i64(x)`, `to_f64(x)`, and `to_str(x)`:
+Convert between numeric types with `expr to target_type`. The built-ins `to_f64(x)` and `to_str(x)` make an `f64` and a `str`:
 
 ```iris
 def main() -> i64 {
@@ -503,11 +565,11 @@ def main() -> i64 {
 
 ### 2.4 Checked Integer Arithmetic and Wrapping Operations
 
-In IRIS, `+`, `-`, `*`, and `/` on `i64` and `i32` are **checked at runtime** on both native LLVM builds and the interpreter. If an operation overflows or underflows its signed range (including `i64::MIN / -1`), execution halts cleanly with diagnostic `E0409` naming the exact operation and operands instead of silently wrapping around. Division or remainder by zero halts with `E0402`.
+In IRIS, `+`, `-`, `*`, `/`, negation, `abs` and `pow` on every integer type are **checked at runtime** on both native LLVM builds and the interpreter. If a result does not fit its type (`200 + 56` in `u8`, `5 - 6` in `u64`, or the lowest `i64` divided by `-1`), execution halts cleanly with diagnostic `E0409` naming the exact operation and operands instead of silently wrapping around. Division or remainder by zero halts with `E0402`.
 
 Constant folding obeys the exact same rule: expressions that would overflow are **not** silently folded to wrapped values.
 
-When wrap-around two's-complement arithmetic is genuinely desired—such as hash mixing, linear congruential PRNGs, or cyclic counters—use the explicit wrapping intrinsics `wrapping_add(a, b)`, `wrapping_sub(a, b)`, and `wrapping_mul(a, b)`:
+When wrap-around two's-complement arithmetic is genuinely desired—such as hash mixing, linear congruential PRNGs, or cyclic counters—use the explicit wrapping intrinsics `wrapping_add(a, b)`, `wrapping_sub(a, b)`, and `wrapping_mul(a, b)`, which wrap at the width of their type:
 
 ```iris
 def hash_mix(state: i64, value: i64) -> i64 {
@@ -562,9 +624,8 @@ def main() -> i64 {
 
 #### Common Mistakes
 
-- **Writing `1e-6` without a decimal point**: write `1.0e-6`.
-- **Interpolating expressions inside f-strings**: bind `val field = obj.field` before `f"{field}"`.
-- **Mixing `i64` and `f64` in arithmetic or comparisons**: convert one side explicitly with `to_f64(n)` or `to_i64(x)`.
+- **Rounding too early.** Keep the original number for calculations and apply `:.2f` when displaying it.
+- **Mixing `i64` and `f64` in arithmetic or comparisons**: convert one side explicitly with `to_f64(n)` or `x to i64`.
 - **Using `\'` in string literals**: single quotes need no escape inside `"..."`; unsupported escapes fail with `E0003`.
 
 #### Try It Yourself
@@ -601,7 +662,7 @@ def main() -> i64 {
 }
 ```
 
-Named functions terminate control-flow paths with explicit `return` statements (`return` without a value exits `unit`-returning procedures). Inside expression blocks (`if`/`else`, `when`, and lambdas), tail expressions without `return` remain valid and produce the block's value.
+An early `return` exits the function. A final expression can also supply its result. For instance, the last line of `clamp_score` could be just `raw`. A procedure with no return type produces `unit`.
 
 ---
 
@@ -638,10 +699,11 @@ Named arguments are reordered cleanly at compile time to match the callee's sign
 
 ### 3.3 Recursion and Tail-Call Optimization
 
-IRIS implements **IR-level tail-call optimization (`TailCallPass`)** inside the standard compiler pipeline, guaranteeing constant stack space on both the native LLVM backend and the SSA interpreter for self-recursive tail calls:
+IRIS implements **IR-level tail-call optimization (`TailCallPass`)** inside the standard compiler pipeline, so a call in tail position needs no new stack frame, on the native LLVM backend and in the SSA interpreter:
 
 - **Self-recursion in tail expression form** lowers directly into a branch back to a fresh loop header inside SSA IR—before loop-invariant code motion (`LicmPass`), so both the native backend and the interpreter run deep self-recursion in constant stack space.
-- **Limitation**: `TailCallPass` rewrites *self-recursion* whose result returns directly (such as `if cond { base } else { self_call(...) }`). Mutually recursive cycles between distinct functions are left as normal calls.
+- **Functions that call each other** in tail position, such as `is_even` and `is_odd` below, are joined into one loop if they have the same parameters and the same return type. Otherwise they stay normal calls.
+- **Limitation**: the result of the call has to be returned directly, as in `if cond { base } else { self_call(...) }`. In `n + self_call(n - 1)` there is still an addition to do, so each call needs its frame.
 
 ```iris
 def sum_tail(n: i64, acc: i64) -> i64 {
@@ -652,15 +714,19 @@ def sum_tail(n: i64, acc: i64) -> i64 {
     }
 }
 
+def is_even(n: i64) -> bool { if n == 0 { true } else { is_odd(n - 1) } }
+def is_odd(n: i64) -> bool { if n == 0 { false } else { is_even(n - 1) } }
+
 def main() -> i64 {
     val total = sum_tail(50000, 0)
     assert(total == 1250025000)
+    assert(is_even(100000))
     println("tail call optimization: ok")
     return 0
 }
 ```
 
-Running 50,000 recursive calls in `sum_tail` runs in constant stack frames on both native binaries and the interpreter without tripping the default call-depth guard (`--max-depth 250`).
+The 50,000 calls of `sum_tail` and the 100,000 of `is_even` need one stack frame each, so they stay below the interpreter's limit for nested calls (`--max-depth`, 250 by default).
 
 ---
 
@@ -706,10 +772,11 @@ Inside a library module (for instance `math_helpers.iris`), **definitions are pr
 - `pub const ...` and `pub type ...` export constants and type aliases.
 - `pub bring "submod.iris"` (or `pub bring std.ui_theme`) **re-exports** a brought module's public functions, records, choices, and type aliases to downstream files—just like `std.ui` re-exports `std.ui_theme`, `std.ui_protocol`, `std.ui_motion`, `std.ui_icons`, `std.ui_layout`, and `std.ui_widgets` so callers only need `bring std.ui`.
 
-Attempting to call a private helper in another file fails at compile time with `E0100`, naming the module and instructing you to add `pub`.
+Attempting to call a private helper in another file fails at compile time with `E0100`, naming the module and instructing you to add `pub`. Writing the file's name first, `math_helpers.clamp(x)`, does not get around this, and a private type is reported as `E0111`.
 
-> **Cross-Module Trait Limit**:
-> Co-locate `impl Trait for Record` blocks in the same module as the defining `record` (and mark helper methods carefully), since traits themselves have module-global names while record visibility follows `pub`.
+> **Choosing an imported trait**
+>
+> If `left.iris` and `right.iris` both declare `Measure`, write `dyn left.Measure` or `dyn right.Measure`. A local `Measure` takes precedence. Without a local declaration, an unqualified `dyn Measure` is ambiguous (`E0108`) in either import order.
 
 ---
 
@@ -870,15 +937,15 @@ def main() -> i64 {
 
 ### 4.4 Logical and Bitwise Operators
 
-IRIS supports both symbolic boolean operators and readable keyword forms:
+| Operation | Written | Behavior |
+|---|---|---|
+| Logical AND | `a && b` | `b` is not evaluated if `a` is `false` |
+| Logical OR | `a \|\| b` | `b` is not evaluated if `a` is `true` |
+| Logical NOT | `!a` | Inverts `bool` |
 
-| Operation | Symbolic | Keyword Equivalent | Behavior |
-|---|---|---|---|
-| Logical AND | `a && b` | `a and b` | Short-circuits if `a` is `false` |
-| Logical OR | `a \|\| b` | `a or b` | Short-circuits if `a` is `true` |
-| Logical NOT | `!a` | `not a` | Inverts `bool` |
+There are no words `and`, `or` and `not`; the compiler offers the right symbol if you write one.
 
-Bitwise operations on integers use explicit functions rather than `&`/`|` symbols (which are reserved for references and closure parameter lists):
+Bitwise operations on integers are functions. `&` makes a reference and `|` encloses the parameters of a closure, so neither joins two values: `flags & 8` is error `E0005`, which points to `band`.
 
 ```iris
 def main() -> i64 {
@@ -927,7 +994,8 @@ def main() -> i64 {
 
 #### Common Mistakes
 
-- **Using `..=` in `for` loops**: `..=` is an inclusive range pattern for `when` arms (`1..=9`). For `for` loops, write exclusive `0..n` (so `0..10` visits `0..9`, or `0..11` visits `0..10`).
+- **Being off by one**: `for i in 0..n` stops before `n`. Write `0..=n` to include it, as in the pattern `1..=9` of a `when` arm.
+- **Two statements on one line**: put a `;` between them, `val a = 1; val b = 2`. A line break needs none. Without either, the error is `E0005`.
 - **Omitting `else` on a value-producing `if`**: `val x = if cond { 1 }` fails with `E0119`; supply `else { 0 }`.
 - **Chaining comparisons (`0 < x < 10`)**: comparisons do not chain. Write `0 < x && x < 10`.
 
@@ -956,11 +1024,11 @@ pub record Telemetry {
 }
 
 impl Telemetry {
-    def kinetic_index(self) -> f64 {
+    def kinetic_index(self: &Telemetry) -> f64 {
         return self.altitude_m + 0.5 * self.velocity_mps * self.velocity_mps
     }
 
-    def boost(self, dv: f64) -> Telemetry {
+    def boost(self: &Telemetry, dv: f64) -> Telemetry {
         return Telemetry {
             altitude_m: self.altitude_m,
             velocity_mps: self.velocity_mps + dv,
@@ -980,7 +1048,7 @@ def main() -> i64 {
 }
 ```
 
-When constructing a record, any field with a default value can be omitted cleanly, which keeps state-record updates concise as data schemas grow.
+Both methods borrow the receiver with `self: &Telemetry`. That lets the caller inspect the original `craft` after building `boosted`. The omitted `active` field takes its default value of `true`.
 
 ---
 
@@ -1040,6 +1108,25 @@ def main() -> i64 {
     return 0
 }
 ```
+
+#### Editing a copy or the original
+
+Reading an array of integers out of a list gives you a copy. Index through the list itself to change the stored row.
+
+```iris
+def main() -> i64 {
+    val rows: list<[i64; 2]> = list([3, 5])
+    var copy = list_get(rows, 0)
+    copy[1] += 4
+    assert(copy[1] == 9 && rows[0][1] == 5)
+
+    rows[0][1] += 4
+    assert(rows[0][1] == 9)
+    return 0
+}
+```
+
+Writing `list_get(rows, 0)[1] = 9` would discard the change at the end of the statement. The compiler reports `E0128` for a temporary array with value semantics. A nested list has different behavior because the inner list is shared.
 
 ---
 
@@ -1157,7 +1244,7 @@ For Unicode code-point iteration and UTF-8 scalar handling beyond ASCII byte hel
 #### Common Mistakes
 
 - **Treating `set_add` or `set_bit` as mutating in place**: functional-style stdlib collection helpers (`set_add`, `heap_push`, `set_bit`, `enqueue`) return the updated value. Reassign `s = set_add(s, x)` or thread the returned value forward.
-- **Writing `regex_replace` instead of `regex_replace_all`**: the built-in substitution function is `regex_replace_all(pattern, text, replacement)`.
+- **Expecting `regex_replace` to change every match**: it changes the first one. Use `regex_replace_all(pattern, text, replacement)` for all of them.
 - **Mutating fields directly on immutable record instances**: records follow value-update style—construct an updated copy cleanly (as in `boost` above), or keep mutable aggregates inside explicit handles when needed.
 
 #### Try It Yourself
@@ -1313,14 +1400,14 @@ Notice the clean fallback `Measurement.Valid(_)` after the two guarded `Measurem
 
 ### 6.5 Exhaustiveness Checking and Practical Pattern Rules
 
-The compiler's `ExhaustivePass` validates `when` expressions across `choice` variants, `bool`, `option<T>`, and `result<T, E>` (reporting `E0210` if a case is unhandled). Keep two practical pattern boundaries in mind:
+The compiler checks that the arms of every `when` cover every value: `choice` variants, `bool`, `option<T>`, `result<T, E>`, numbers, strings, records, tuples and lists, nested ones included. If a case is unhandled it reports `E0210` and names a value that no arm matches. Keep two practical rules in mind:
 
-1. **No nested destructuring inside constructor patterns**: `when opt { some((a, b)) => ... }` is rejected; bind `some(pair)` cleanly and unpack `val (a, b) = pair` (or return a small `record` like `UiSize` instead of a nested tuple).
+1. **Patterns nest, and every level is tested**: `some((a, b))` unpacks a tuple inside an option, and `ok(Size { w: 0, h })` matches only a size whose `w` is 0. The other sizes still need an arm.
 2. **All arms of a value-producing `when` must agree on type**: mismatched arm types trigger `E0208`.
 
 #### Common Mistakes
 
-- **Nesting tuple patterns inside `some(...)` or `ok(...)`**: bind `some(v)` or `ok(rec)` as a single identifier and destructure inside the arm block.
+- **Counting a guarded or nested arm as the whole case**: `some(0) => ...` or `some(x) if x > 0 => ...` leaves the other values of `some` unhandled.
 - **Using `match` instead of `when`**: `match` is reserved; IRIS uses `when` for pattern matching.
 - **Forgetting a fallback arm after guarded arms**: guarded patterns may all evaluate to `false` at runtime, so include an unguarded catch-all arm.
 
@@ -1469,7 +1556,7 @@ impl[T where T: Show] Describe for T {
 
 def main() -> i64 {
     val unit = Thruster { name: "RCS-Alpha" }
-    assert(unit.describe() == "unit: RCS-Alpha")
+    assert(unit.clone().describe() == "unit: RCS-Alpha")
 
     val obj: dyn Show = unit
     assert(obj.show() == "RCS-Alpha")
@@ -1477,6 +1564,8 @@ def main() -> i64 {
     return 0
 }
 ```
+
+`describe` takes ownership of its receiver. Calling it on `unit.clone()` preserves the original value for the move into `dyn Show`.
 
 ---
 
@@ -1615,7 +1704,33 @@ def main() -> i64 {
 }
 ```
 
-Dereference write-back supports conditional `&mut` branch selection (`val p = if cond { &mut a } else { &mut b }; *p = 77`), loop mutations, compound operators (`+=`, `-=`, `*=`), and projected struct/tuple targets (`(*p).field = v`, `(*p).0 = v`).
+#### Passing a mutable reference through a callback
+
+To change a record in place, preserve the mutable reference through each function in the call chain. Here `apply` passes the reference to `bump`, and the caller observes the increment.
+
+```iris
+record Counter { n: i64 }
+
+def bump(c: &mut Counter) -> i64 {
+    c.n += 1
+    0
+}
+
+def apply(c: &mut Counter, update: |&mut Counter| -> i64) -> i64 {
+    update(c)
+}
+
+def main() -> i64 {
+    var counter = Counter { n: 1 }
+    assert(apply(&mut counter, bump) == 0)
+    assert(counter.n == 2)
+    return 0
+}
+```
+
+If a known callback changes a copy and loses the write, the checker can report `E0101` at the argument that introduced the copy. Follow the parameter types from the caller to the assignment. If a working copy is intentional, pass a value and return the computed result.
+
+Dereference write-back also supports conditional references, loop mutations, compound assignments and projected targets such as `(*p).field = v`.
 
 ---
 
@@ -1625,7 +1740,7 @@ Unlike naïve lexical borrow scopes, IRIS runs **`CfgBorrowCheckerPass`** over c
 
 - **Fine-grained path tracking**: move state tracks field/tuple projections (`move pair.a` invalidates `pair.a`, leaving `pair.b` valid while rejecting moving all of `pair`).
 - **Scope-driven drops**: `EnterScope` / `ExitScope` / `Drop` instructions ensure destructors run cleanly once per owned value—and skip values already moved out so a moved binding is never double-freed.
-- **Opt-in strict record moves**: setting `IRIS_STRICT_RECORD_OWNERSHIP=1` turns by-value record parameter passing, record-field initialization from another record binding, and binding reassignment into implicit ownership moves (`E0382` on subsequent use of the moved source). Explicit `move` is always checked regardless of this environment variable.
+- **Record moves are checked by default.** Passing a non-copyable record by value transfers ownership. Reusing the moved binding can produce `E0382`. Borrow with `&T` to read the record, use `&mut T` to update it, or call `.clone()` when the receiver needs its own copy. The examples in Sections 5.1 and 7.4 show these choices.
 
 ---
 
@@ -1733,7 +1848,7 @@ def main() -> i64 effect io, alloc {
 
 Common tracked effect labels in IRIS and its standard library include `io`, `alloc`, `fs`, `net`, `ffi`, `thread`, `time`, `env`, `sys`, `random`, `throw`, `reflect`, and `transaction`.
 
-By default, effect annotations document intent while migration stays frictionless. Enable **`--strict-effects`** (`iris check --strict-effects` or `iris build --strict-effects`) to enforce that every function's `effect` clause covers every effect triggered by its body and callees (`E0304` on violations). Both `iris embedded` and `iris evolve` turn on strict effect checking automatically.
+By default, effect annotations document intent while migration stays frictionless. Enable **`--strict-effects`** (`iris check --strict-effects` or `iris build --strict-effects`) to enforce that every function's `effect` clause covers every effect triggered by its body and callees (`E0307` when the clause is missing, `E0309` when it leaves out an effect). Both `iris embedded` and `iris evolve` turn on strict effect checking automatically.
 
 ---
 
@@ -1785,6 +1900,14 @@ def main() -> i64 {
 ```
 
 Notice `handle ... with` evaluates directly as an expression, so you can return its result, bind it to a `val`, or assign it to state.
+
+The rules for handlers are:
+
+- An arm gives a value of the type its operation declares. `echo(value) -> resume(k) => k("handled")` says the same with an explicit resume.
+- The arms are in force until the block is left, including by `return`, `break` or an error. Functions, threads and tasks started in the block use them too.
+- An operation performed inside an arm goes to the next handler outside that block.
+- An arm sees the operation's values, functions, constants and program state, but not the local variables around it.
+- An arm can read what the operation was passed. The caller still owns it, so an arm cannot give away a value that has a destructor.
 
 ---
 
@@ -1841,7 +1964,7 @@ Defense in depth requires runtime mediation alongside static checks:
 
 #### Try It Yourself
 
-1. Create a small program mixing pure math with `println` and check it with `iris check --strict-effects`. Observe `E0304` when an `effect io, alloc` clause is omitted, then fix the signature.
+1. Create a small program mixing pure math with `println` and check it with `iris check --strict-effects`. Observe `E0307` when the `effect io` clause is omitted, then fix the signature.
 2. Wrap a mocked `extern def fetch_sensor(id: i64) -> i64` inside `handle { ... } with { fetch_sensor(id) => id * 10, }` and run both interpreter and native builds.
 3. Run a test file that attempts filesystem access using `iris --sandbox --emit eval ...` to see runtime policy denial (`E0407`).
 
@@ -1914,7 +2037,7 @@ def main() -> i64 {
 
 ### 10.3 Async/Await on the Cooperative Executor
 
-Mark asynchronous functions with `async def`. Calling an `async def` returns a single-result awaitable (`chan<T>` under the current RC ABI) that completes cleanly with `await`:
+Mark asynchronous functions with `async def`. Calling an `async def` returns a `task<T>`, and `await` waits for its value:
 
 ```iris
 async def square_async(value: i64) -> i64 {
@@ -1979,7 +2102,7 @@ def main() -> i64 {
 }
 ```
 
-When coordinating shared multi-field state or serialized resource access across threads, use `mutex<T>` (`mutex`, `mutex_lock`, `mutex_unlock`) or communicate exclusively over typed `chan<T>` queues.
+When coordinating shared multi-field state or serialized resource access across threads, use `mutex<T>` (`mutex_new`, `mutex_lock`, `mutex_unlock`) or communicate exclusively over typed `chan<T>` queues.
 
 #### Common Mistakes
 
@@ -2063,7 +2186,7 @@ Use `json_escape(text)` before manually assembling JSON fragments from arbitrary
 
 ### 11.3 Embedded SQLite and Parameterized Queries
 
-IRIS bundles SQLite directly (`std.sql`), requiring zero external database driver installation:
+`std.sql` opens SQLite databases. The interpreter contains SQLite. A native program loads the SQLite library of the machine: the one Windows 10 and later include, or `libsqlite3` on Linux and macOS. `sql_open` returns 0 when it cannot open the database or finds no library.
 
 ```iris
 bring std.sql
@@ -2085,7 +2208,7 @@ def main() -> i64 {
 }
 ```
 
-Always keep values out of raw SQL strings using `sql_exec_params` and `sql_query_params`. Parameter binding avoids SQL injection cleanly and prevents quote-escaping bugs.
+Always keep values out of raw SQL strings using `sql_exec_params` and `sql_query_params`. Parameter binding avoids SQL injection cleanly and prevents quote-escaping bugs. Give one value for each `?`, and one statement for each call; anything else fails with -1, or with no rows for a query.
 
 ---
 
@@ -2094,7 +2217,7 @@ Always keep values out of raw SQL strings using `sql_exec_params` and `sql_query
 For persistent flat configs, cryptographic checksums, HMAC authentication, and crisp charting exports, IRIS includes:
 
 - **`std.kv`**: simple file-backed key-value store (`kv_set`, `kv_get`, `kv_delete`, `kv_keys`).
-- **`std.crypto`**: `hash_sha256`, `hmac_simple`, `hmac_verify`, `timing_safe_equal`, `to_hex`/`from_hex`, `to_base64`/`from_base64`, `generate_uuid`, `websocket_accept_key`, and `aes128_encrypt_cbc` / `aes128_decrypt_cbc`.
+- **`std.crypto`**: `hash_sha256`, `hmac_sha256_hex`, `hmac_sha256_check`, `timing_safe_equal`, `to_hex`/`from_hex`, `to_base64`/`from_base64`, `generate_uuid`, `websocket_accept_key`, and `aes128_encrypt_cbc` / `aes128_decrypt_cbc`.
 - **`std.svg` and `std.termplot`**: programmatic SVG vector export (`svg_new`, `svg_rect`, `svg_circle`, `svg_line`, `svg_text`, `svg_save`) and instant ASCII terminal bar plots (`term_plot_bar`).
 
 ```iris
@@ -2104,8 +2227,8 @@ def main() -> i64 {
     val digest = hash_sha256("iris-1.0")
     assert(len(digest) == 64)
 
-    val mac = hmac_simple("secret-key", "payload")
-    assert(hmac_verify("secret-key", "payload", mac))
+    val mac = hmac_sha256_hex("secret-key", "payload")
+    assert(hmac_sha256_check("secret-key", "payload", mac))
     assert(timing_safe_equal(mac, mac))
     println("crypto: ok")
     return 0
@@ -2141,13 +2264,14 @@ def main() -> i64 {
 #### Common Mistakes
 
 - **Interpolating strings into `sql_exec` directly**: always pass user or dynamic values as parameters to `sql_exec_params` / `sql_query_params`.
-- **Comparing signatures with `==` instead of `timing_safe_equal`**: use constant-time `timing_safe_equal` / `hmac_verify` for MACs and secrets.
+- **Comparing signatures with `==` instead of `timing_safe_equal`**: use constant-time `timing_safe_equal` / `hmac_sha256_check` for MACs and secrets.
+- **Signing with `hmac_simple`**: it hashes the key and the data together, which is not an HMAC. It stays for signatures made earlier; sign with `hmac_sha256_hex`.
 - **Unbounded socket reads**: always prefer `tcp_read_bounded` / `tcp_read_with_timeout` so malformed peers cannot exhaust memory.
 
 #### Try It Yourself
 
 1. Write a short program using `std.sql` that stores five sensor readings in `:memory:`, filters readings above a threshold with `sql_query_params`, and exports matching rows as CSV via `std.csv.csv_emit_row`.
-2. Hash a string with `std.crypto.hash_sha256`, verify its hex length (`64`), and test both matching and mismatched `hmac_verify` keys.
+2. Hash a string with `std.crypto.hash_sha256`, verify its hex length (`64`), and test both matching and mismatched `hmac_sha256_check` keys.
 3. Build a 20-line chart with `std.svg` (`svg_new` -> `svg_circle` -> `svg_save`) and open the generated `.svg` file.
 
 ---
@@ -2156,30 +2280,32 @@ def main() -> i64 {
 
 ### 12.1 Inside the Compiler Pipeline and SSA IR
 
-IRIS compiles source text into a block-parameter SSA IR (`IrModule`, inspired by MLIR—using basic block parameters rather than phi nodes) and transforms it through a **20-pass standard pipeline** (`build_standard_pipeline()` in `src/pass/mod.rs`):
+IRIS compiles source text into a block-parameter SSA IR (`IrModule`, inspired by MLIR—using basic block parameters rather than phi nodes) and transforms it through a **22-pass standard pipeline** (`build_standard_pipeline()` in `src/pass/mod.rs`):
 
 | Order | Pass (`--dump-ir-after` name) | Responsibility |
 |---|---|---|
 | 1 | `ValidatePass` (`validate`) | Verifies structural SSA invariants and terminator consistency |
-| 2 | `TypeInferPass` (`type-infer`) | Resolves remaining local types across blocks and expressions |
-| 3 | `MonoPass` (`mono`) | Monomorphizes generic functions and const-generic records |
-| 4 | `CfgBorrowCheckerPass` (`cfg_borrow_checker`) | Runs CFG non-lexical lifetime borrow, move, and projection checks |
-| 5 | `DropElaborationPass` (`drop_elaboration`) | Emits explicit `EnterScope`, `ExitScope`, and `Drop` instructions |
-| 6 | `ShapeCheckPass` (`shape-check`) | Verifies tensor ranks and symbolic dimensions statically |
-| 7 | `InlinePass` (`inline`) | Inlines small hot functions |
-| 8 | `ConstFoldPass` (`const-fold`) | Folds safe constants (deferring overflowing ops to trap with `E0409`) |
-| 9 | `CopyPropPass` (`copy-prop`) | Eliminates trivial copies |
-| 10 | `TailCallPass` (`tail-call`) | Lowers self-recursive tail expressions into SSA loops before LICM |
-| 11 | `LicmPass` (`licm`) | Hoists loop-invariant computations (seeing new TCO loops!) |
-| 12 | `LoopUnrollPass` (`loop-unroll`) | Unrolls small fixed-trip loops |
-| 13 | `StrengthReducePass` (`strength-reduce`) | Simplifies expensive integer/address operations |
-| 14 | `MlFusionPass` (`ml-fusion`) | Cancels double transposes/negations and collapses redundant reshapes |
-| 15 | `OptPass` (`opt`) | Dead code elimination, common subexpressions, op expansion |
-| 16 | `ExhaustivePass` (`exhaustive`) | Checks pattern-matching exhaustiveness (`E0210`) |
-| 17 | `GcAnnotatePass` (`GcAnnotate`) | Inserts RC `retain` / `release` calls at last use |
-| 18 | `FramePoolScopePass` (`frame_pool_scope`) | Guarantees `iris_ui_pool_destroy` runs on `Return`/`Panic` paths |
-| 19 | `IrLintPass` (`lint`) | Emits structural IR diagnostics |
-| 20 | `AsyncLowerPass` (`async-lower`) | Lowers `async def` functions into pollable state machines after GC annotation |
+| 2 | `DeriveOpsPass` (`DeriveOps`) | Writes the functions that turn records, choices and arrays into text and JSON, and compare tuples and arrays |
+| 3 | `TypeInferPass` (`type-infer`) | Resolves remaining local types across blocks and expressions |
+| 4 | `MonoPass` (`mono`) | Monomorphizes generic functions and const-generic records |
+| 5 | `CfgBorrowCheckerPass` (`cfg_borrow_checker`) | Runs CFG non-lexical lifetime borrow, move, and projection checks |
+| 6 | `DropElaborationPass` (`drop_elaboration`) | Emits explicit `EnterScope`, `ExitScope`, and `Drop` instructions |
+| 7 | `TapePass` (`Tape`) | Follows the numbers that `tape` watches, for `backward` and `grad` |
+| 8 | `ShapeCheckPass` (`shape-check`) | Verifies tensor ranks and symbolic dimensions statically |
+| 9 | `InlinePass` (`inline`) | Inlines small hot functions |
+| 10 | `ConstFoldPass` (`const-fold`) | Folds safe constants (deferring overflowing ops to trap with `E0409`) |
+| 11 | `CopyPropPass` (`copy-prop`) | Eliminates trivial copies |
+| 12 | `TailCallPass` (`tail-call`) | Turns tail calls, also those between functions with the same signature, into loops before LICM |
+| 13 | `LicmPass` (`licm`) | Hoists loop-invariant computations (seeing new TCO loops!) |
+| 14 | `LoopUnrollPass` (`loop-unroll`) | Unrolls small fixed-trip loops |
+| 15 | `StrengthReducePass` (`strength-reduce`) | Simplifies expensive integer/address operations |
+| 16 | `MlFusionPass` (`ml-fusion`) | Cancels double transposes/negations and collapses redundant reshapes |
+| 17 | `OptPass` (`opt`) | Dead code elimination, common subexpressions, op expansion |
+| 18 | `ExhaustivePass` (`exhaustive`) | Checks pattern-matching exhaustiveness (`E0210`) |
+| 19 | `GcAnnotatePass` (`GcAnnotate`) | Inserts RC `retain` / `release` calls at last use |
+| 20 | `FramePoolScopePass` (`frame_pool_scope`) | Guarantees `iris_ui_pool_destroy` runs on `Return`/`Panic` paths |
+| 21 | `IrLintPass` (`lint`) | Emits structural IR diagnostics |
+| 22 | `AsyncLowerPass` (`async-lower`) | Lowers `async def` functions into pollable state machines after GC annotation |
 
 For native executables, IRIS lowers SSA IR to LLVM IR, compiles in-process via the dynamically loaded LLVM-C API into an object file, and links against the embedded C runtime (`src/runtime/iris_runtime.c`) using `ld.lld` directly on Windows MinGW (with system `clang` fallback where direct linking is absent).
 
@@ -2230,6 +2356,27 @@ def main() -> i64 {
     assert(out_i64(cell, 0) == 42 && out_i64(cell, 1) == 100)
     out_free(cell)
     println("ffi cells: ok")
+    return 0
+}
+```
+
+   `c_call_f64`, `c_call_i32` and their like take a list of typed arguments and give a `result`, so a
+   missing function or library is an error instead of a number. `OwnedLib` and `OwnedCell` close and free
+   by themselves:
+
+```iris
+bring std.ffi
+
+def hypotenuse(a: f64, b: f64) -> result<f64, str> effect ffi, alloc {
+    val m = OwnedLib { handle: lib_open_any(&list("msvcrt.dll", "libm.so.6", "libSystem.dylib"))? }
+    val squares = c_call_f64(m.handle, "pow", &list(CArg.Real(a), CArg.Real(2.0)))?
+        + c_call_f64(m.handle, "pow", &list(CArg.Real(b), CArg.Real(2.0)))?
+    return c_call_f64(m.handle, "sqrt", &list(CArg.Real(squares)))
+}
+
+def main() -> i64 {
+    assert(hypotenuse(3.0, 4.0).unwrap() == 5.0)
+    println("typed calls: ok")
     return 0
 }
 ```
@@ -2321,7 +2468,7 @@ Use `tape(x)` when solving inverse problems, trajectory optimization, policy opt
 
 ### 13.2 Reverse-Mode Scalar Autodiff with Tape, Backward, and Grad
 
-Promote any floating-point input onto the dynamic chunked tape with `tape(value)`. All standard arithmetic (`+`, `-`, `*`, `/`, unary `-`) and scalar math intrinsics (`sqrt`, `sin`, `cos`, `exp`, `log`, `abs`) record chain-rule nodes automatically—even across helper calls, branches, and loop iterations:
+Promote any floating-point input onto the dynamic chunked tape with `tape(value)`. Arithmetic (`+`, `-`, `*`, `/`, `%`, unary `-`) and the scalar functions `sqrt`, `sin`, `cos`, `tan`, `exp`, `log`, `log2`, `abs`, `pow`, `min`, `max` and `clamp` record chain-rule nodes automatically—even across helper calls, branches, and loop iterations:
 
 ```iris
 def squared_prediction(weight: f64, x: f64) -> f64 {
@@ -2347,10 +2494,12 @@ def main() -> i64 {
 }
 ```
 
+The compiler follows a taped number through variables, branches, loops, function calls and closures. It cannot follow one that is stored in a list, a record, an option, a result or program state, or one that is rounded with `floor`, `round` or a cast to an integer. `backward(...)` or `grad(...)` on such a number is the compile-time error `E0132`: keep the number in a variable up to the loss, or use `std.tensor` for collections of parameters.
+
 When designing differentiable physics rollouts or multi-step simulations for reverse-mode AD, keep two numerical hygiene habits in mind:
 
 - **Guard denominators against zero**: add a small softening term before `sqrt(...)` (for example `sqrt(dx * dx + dy * dy + 0.002)`) so `1 / (2 * sqrt(r2))` never emits `NaN` during `backward(...)`.
-- **Initialize step-by-step accumulators cleanly**: write `0.000001` or `1.0e-6` with a decimal point before `e` when tuning tolerances and `Adam` epsilons.
+- **Initialize step-by-step accumulators cleanly**: start sums at `0.0`, not `0`, and write tolerances and `Adam` epsilons such as `1e-8` as `f64` literals.
 
 ---
 
@@ -2451,16 +2600,16 @@ For multi-parameter non-convex landscapes (like optimizing an orbital slingshot 
 Static shape safety eliminates one of the most frequent sources of runtime failures in numerical and ML code. IRIS represents dense multi-dimensional tensors with element type and symbolic dimensions in the type system:
 
 ```iris
-// Compile-checked tensor multiplication: [M, K] @ [K, N] -> [M, N]
+// Checked when compiling: [M, K] times [K, N] gives [M, N]
 def linear_project(
     a: tensor<f32, [M, K]>,
     b: tensor<f32, [K, N]>,
 ) -> tensor<f32, [M, N]> {
-    return a @ b
+    return einsum("mk,kn->mn", a, b)
 }
 ```
 
-During compilation, **`ShapeCheckPass`** validates rank compatibility, contraction dimensions (`[M, K] @ [K, N]`), element-wise shape alignment, and scalar broadcasting—producing diagnostic `E0204` before a binary is ever emitted if two matrix dimensions disagree.
+During compilation, **`ShapeCheckPass`** validates rank compatibility, contraction dimensions (`K` in both matrices), element-wise shape alignment, and scalar broadcasting—producing diagnostic `E0204` before a binary is ever emitted if two matrix dimensions disagree.
 
 You can also move between dense arrays and sparse encodings via `sparsify(...)` / `densify(...)` (`sparse<T>`).
 
@@ -2710,7 +2859,7 @@ IRIS provides a built-in native GUI stack through **`std.ui`** backed by **`crat
 - **Pure IRIS layer (`std.ui*`)**: constructs immediate-mode widget trees (`UiTree`), runs iterative flexbox/grid box-constraint layout (`BoxConstraints`), hit-tests pointer/keyboard events into `UiState`, animates springs (`std.ui_motion`), and encodes compact binary vector commands (`DrawBuffer`).
 - **Native Rust host (`iris_ui_host`)**: manages OS windows and DPI scaling (`winit`), presents pixels with zero-allocation framebuffer reuse (`softbuffer`), rasterizes 2D anti-aliased paths, rounded rectangles, gradients, shadows, SVG icons, arcs, and live camera frames (`tiny-skia` SIMD), shapes text cleanly (`cosmic-text` layout cache), and synchronizes screen-reader accessibility trees (`accesskit`).
 
-Importing `bring std.ui` transitively re-exports all six UI submodules (`std.ui_theme`, `std.ui_protocol`, `std.ui_motion`, `std.ui_icons`, `std.ui_layout`, and `std.ui_widgets`). Because layout and rendering are separated cleanly from OS event pumping, you can render any UI tree straight to an **SVG string (`ui_render_svg`)**, an **HTML mirror**, or an **offscreen PNG snapshot (`--headless-snapshot`)** for automated tests without opening a visible desktop window.
+Importing `bring std.ui` transitively re-exports all six UI submodules (`std.ui_theme`, `std.ui_protocol`, `std.ui_motion`, `std.ui_icons`, `std.ui_layout`, and `std.ui_widgets`). Larger controls are separate, so that small programs stay small: `std.ui_text` sets formatted text and formulas, `std.ui_views` shows long lists and tables, `std.ui_pickers` picks dates, times and colours, `std.ui_document` keeps an editable text with undo, and `std.ui_designer` is a canvas to arrange items on. `std.ui_studio` brings them together. Because layout and rendering are separated cleanly from OS event pumping, you can render any UI tree straight to an **SVG string (`ui_render_svg`)**, an **HTML mirror**, or an **offscreen PNG snapshot (`--headless-snapshot`)** for automated tests without opening a visible desktop window.
 
 ---
 
@@ -2725,16 +2874,17 @@ cargo build --release -p iris_ui_host   # once in workspace root if building fro
 iris build --gui main.iris -o mission_console
 ```
 
-Even without opening a window, `std.ui` trees construct, lay out, and serialize to vector SVG cleanly:
+You can test a UI without opening a window. Pass `&mut tree` to each widget builder so the same tree stays available for the next widget. Then set the root, compute the layout, and check the exported SVG.
 
 ```iris
 bring std.ui
 
 def main() -> i64 {
     val tree = ui_new()
-    val header = ui_heading(tree, "hdr", "IRIS Mission Console", UiTone.Accent)
-    val btn = ui_button(tree, "btn_arm", "Arm Telemetry", "act:arm")
-    val card = ui_card(tree, "main_card", UiStyle { gap: 10.0 }, list(header, btn))
+    val header = ui_heading(&mut tree, "hdr", "IRIS Mission Console", UiTone.Accent)
+    val btn = ui_button(&mut tree, "btn_arm", "Arm Telemetry", "act:arm")
+    val style = UiStyle { gap: 10.0 }
+    val card = ui_card(&mut tree, "main_card", style, list(header, btn))
     val laid_out = ui_layout(ui_set_root(tree, card), 640.0, 360.0)
 
     val svg = ui_render_svg(laid_out)
@@ -2797,7 +2947,7 @@ You can also derive custom accents (`theme_with_accent(theme, accent)`), parse h
 
 #### Vector SVG Icons (`std.ui_icons`)
 
-`std.ui_icons` defines **99 crisp 24×24 vector `UiIcon` variants** (`Search`, `Plus`, `Play`, `Pause`, `Settings`, `Brain`, `Network`, `Chart`, `Bolt`, `Shield`, `Terminal`, `Rocket`, `Cpu`, `Camera`, `Sun`, `Moon`, and more) rasterized directly via `draw_cmd_svg_path` at arbitrary DPI:
+`std.ui_icons` defines **192 24×24 vector `UiIcon` variants** (`Search`, `Plus`, `Play`, `Pause`, `Settings`, `Brain`, `Network`, `Chart`, `Bolt`, `Shield`, `Terminal`, `Rocket`, `Cpu`, `Camera`, `Sun`, `Moon`, and more) rasterized directly via `draw_cmd_svg_path` at arbitrary DPI:
 
 - Inside widget trees: `ui_icon(tree, key, icon, size, tone)` and `ui_icon_button(tree, key, icon, text, tone, action)`.
 - Directly onto custom canvases: `draw_icon`, `draw_icon_styled`, `draw_svg_icon`, or lookup by name with `ui_icon_from_name("camera")`.
@@ -2805,6 +2955,50 @@ You can also derive custom accents (`theme_with_accent(theme, accent)`), parse h
 ---
 
 ### 16.5 Interactive State, Forms, Modals, Drawers, and Toasts
+
+#### Studio components
+
+Use `bring std.ui_studio` for the standard UI plus rich text and IRIS code editors, virtual grids and trees, edge docking, toolbars, date, time and color pickers, and a drag-and-drop layout designer. The [Component Lab guide](../projects/ui_components/README.md) links each example to its state and event APIs. Run `iris run projects/ui_components/main.iris` to try all five pages.
+
+Search the icon catalog with `ui_search_icons("panel left")`. The result contains canonical names matching every word. Searches ignore case and treat spaces, hyphens and underscores as word separators.
+
+#### Equations and formatted text
+
+With `bring std.ui`, use `ui_latex` for math, `ui_markdown` for prose with inline equations and `ui_rich_text` for styled spans. The [text formatting reference](stdlib-reference.md#ui-text-formatting) shows the input syntax, how to cache a layout and how to style an editor selection. The Editors page of Component Lab has a live equation preview.
+
+#### Configurable buttons and status banners
+
+Run `iris run projects/ui_components/main.iris` from the repository root to explore the [Component Lab](../projects/ui_components/main.iris). Select an icon, filter by name, switch themes or open the chevron next to **Copy name** to copy the SVG path.
+
+Use `ui_action_button` for a labeled action with optional icon placement. Provide a stable key, a human-readable label and the action to dispatch.
+
+```iris
+val save = ui_action_button(tree, "save", UiButtonSpec {
+    label: "Save draft",
+    action: "save",
+    icon: UiIcon.Save,
+    content: UiButtonContent.Leading,
+    tone: UiTone.Success,
+    variant: UiButtonVariant.Solid,
+    size: UiButtonSize.Regular,
+})
+val dismiss = ui_tool_button(tree, "dismiss", UiIcon.Close, "Dismiss notice", "dismiss")
+val notice = ui_banner(tree, "status", "Draft saved", UiTone.Success, list(dismiss))
+```
+
+| Field | Choices and behavior |
+| --- | --- |
+| `variant` | `Solid`, `Soft`, `Outline`, `Ghost` |
+| `size` | `Compact` (28), `Regular` (36), `Large` (44 logical pixels high) |
+| `content` | `Text`, `Leading`, `Trailing`, `IconOnly`. An icon-only button uses the label for its accessible name and default tooltip. |
+| `tooltip` | Optional hover hint |
+| `disabled` | Blocks pointer and keyboard activation and skips the button during Tab navigation |
+| `busy` | Shows a spinner, keeps the measured size and prevents repeat activation. Set this from application state until the operation completes. |
+
+`ui_split_button(tree, "save", spec, "options")` creates two focus targets, `save.primary` and `save.more`. Handle the `options` action in your app to show additional choices. Both targets are disabled while the primary action is busy. For a custom event loop, keep drawing while `ui_needs_animation(laid_out)` or `ui_state_has_active_transitions(state)` is true. The built-in app loop handles both.
+
+Use `ui_icon_names()` to enumerate canonical names. `ui_lookup_icon(name)` returns a record with `found` and `icon`. `ui_icon_from_name(name)` retains the Spark fallback for an unknown name.
+
 
 Every interactive control carries a stable string `key` and emits typed action events folded into `UiState` via `ui_process_events`. Watch the exact signatures for common widgets:
 
@@ -2917,6 +3111,7 @@ IRIS desktop applications can open hardware webcams (and seamlessly fall back to
 
 - **`ui_native_camera_open(lib, device_index, req_w, req_h, synthetic_only)`**: opens device `device_index` using Windows Media Foundation dynamically on Windows (or activates synthetic sensor stream when `synthetic_only = true` or no hardware camera is present), returning a positive 1-based `cam_id`.
 - **`ui_native_camera_info(lib, cam_id) -> UiCameraInfo`**: reports live frame `width`, `height`, `mode` (`0=Offline`, `1=Live`, `2=Synthetic`), monotonic sequence `seq`, and OS `device_name` (for example `"Lenovo EasyCamera"`).
+- **`ui_native_camera_timing(lib, cam_id) -> option<UiCameraTiming>`**: how old the newest picture is (`age_ms`), the time between pictures (`interval_ms`), and how many were `taken` and `lost`. Use it to measure the delay from the camera to your result.
 - **`draw_cmd_camera_frame(buf, rect, cam_id, mirror, tint_mode)`**: blits the latest decoded RGBA camera frame straight onto any `UiRect` inside `DrawBuffer` with optional mirroring and optical tint modes (`0=RGB`, `1=NVG`, `2=FLIR`, `3=Slate`).
 - **`ui_native_camera_sample_grid(lib, cam_id, grid_w, grid_h, mirror, out_cell)`**: downsamples the latest frame into an FFI `out_cell` byte buffer (`4..=512` resolution) for real-time IRIS computer-vision loops (frame differencing, centroid saliency, optical motion scoring) without marshaling full-HD pixels through script objects every tick!
 - **`ui_native_camera_set_sim_target(...)`** & **`ui_native_camera_close(lib, cam_id)`**: inject deterministic moving synthetic targets for headless integration tests and tear down capture cleanly.
@@ -2933,7 +3128,7 @@ Getting smooth 60 FPS responsiveness on a CPU vector rasterizer comes down to av
 4. **Poll events instead of blocking unconditionally during active motion**: use `ui_native_poll(lib, 0)` or short timeouts while `ui_state_has_active_transitions(ui_st)` or live simulation/camera capture is active, and longer waits when purely idle.
 5. **Re-use `DrawBuffer` and detach cleanly**: pre-allocate `draw_buf_new(...)` outside the loop and never let persistent data leak onto the frame pool.
 
-*(Reference benchmark from this codebase: after clip-mask dirty bounding, fast scanline camera blitting, and release host staging, `projects/target_takedown` renders 36 headless frames including camera decode, CV grid analysis, HUD widgets, and PNG encode in ~1.37 s / ~38 ms per frame, down from 14.67 s debug/unoptimized).*
+For a measured example, see the [round tracker](../projects/round_tracker/README.md). In December 2026 its window drew 63 pictures a second on an 8-core Ryzen with Windows, used about 5% of the processor and 39 MB of memory, and had new positions 1.9 ms after a picture arrived. The pictures were drawn by the program, not taken by a camera, and a larger window costs more.
 
 ---
 
@@ -2996,6 +3191,8 @@ iris bundle . --install --release
 iris bundle . --uninstall
 ```
 
+The output and install folders must be new, empty, or an earlier bundle of the same app: `iris bundle` does not delete other files. Next to the program it puts the libraries that the program can load: `iris_net_tls` for TLS sockets and `iris_evolve_host` for `std.evolve`.
+
 You can override manifest values from the command line with `--title`, `--identifier`, `--icon`, `--gui` / `--console`, and `--install-dir <DIR>`. Combined with `--headless-snapshot`, a CI pipeline can build the GUI binary, verify rendered pixels into PNG, package an archive or installer script, and smoke-test install/uninstall automatically.
 
 #### Common Mistakes
@@ -3042,14 +3239,17 @@ Manage dependencies and reproducible builds via `iris pkg` (and `iris install` s
 | `iris pkg add <name> --git <url>` | Add a Git dependency (`--branch`, `--tag`, or `--rev`) |
 | `iris pkg add <name> --registry <pkg> --version <req>` | Add a registry semver dependency |
 | `iris pkg install [--offline]` | Fetch dependencies and generate/sync `iris.lock` |
+| `iris pkg install --locked` | Fetch exactly what `iris.lock` names, or stop if that is not possible |
 | `iris pkg update [name]` | Refresh dependencies within version constraints |
 | `iris pkg vendor` | Mirror dependencies locally into `.iris/vendor` for air-gapped builds |
 | `iris pkg check` / `list` | Inspect and verify dependency resolution |
+| `iris pkg verify` / `tree` | Compare the installed files with `iris.lock` / show which package needs which |
+| `iris pkg clean [--all]` | Remove `.iris/deps`; with `--all` also the vendored copies and the built program |
 | `iris pkg build [--offline]` / `run` | Ensure dependencies, then build/run entry binary |
 | `iris pkg publish [--registry R] [--dry-run]` | Publish an immutable version archive to a registry |
 | `iris pkg search <text>` / `serve <dir>` | Search registries or serve a local HTTP package index |
 
-Commit `iris.lock` alongside `iris.toml` so team builds pin exact commit SHAs and SHA-256 content checksums.
+Commit `iris.lock` alongside `iris.toml` so team builds pin exact commit SHAs and SHA-256 content checksums. The name of a dependency is also the name of its folder: use letters, digits, `-`, `_`, and `.` between them.
 
 ---
 
@@ -3100,9 +3300,43 @@ Remember: avoid tests that merely print output without asserting. Every test sho
 
 Measure compilation and execution timings objectively with **`iris bench`** and **`iris profile`**:
 
-- **`iris bench <file.iris> [-n ITERATIONS]`**: runs 3 warmup passes followed by `ITERATIONS` (default `10`) measured runs, reporting minimum, maximum, mean, median, and standard deviation across parse time, lower + pass-pipeline compile time, and native execution time.
-- **`iris profile <file.iris>`**: instruments execution to collect per-function inclusive/exclusive timings (`total_us`, `self_us`), call counts, IR instruction counts, and folded stacks for flame graphs.
+- **`iris bench <file.iris> [-n ITERATIONS]`**: runs 3 warmup passes followed by `ITERATIONS` (default `10`) measured runs, reporting minimum, maximum, mean, median, and standard deviation of each phase: parsing the file and what it brings, compiling to IR, building the native program, and running it.
+- **`iris profile <file.iris>`**: runs the program in the interpreter and reports, for each function, its calls, its time with and without the functions it calls, and its instructions. `--svg FILE` writes a flame graph and `--folded FILE` the stacks for other viewers. The proportions can differ in native code, and threads that the program starts are not measured.
 - **Native acceleration flags**: combine `--simd`, `--pgo-generate` + `--pgo-use FILE`, and (on release builds) `--release` UI host libraries after measuring baseline hotspots.
+
+To measure inside a running program, use `std.telemetry`. A meter keeps the mean, the extremes and the percentiles of a value, a rate counts how often something happens, and `process_usage` reads the processor time and memory of the program itself:
+
+```iris
+bring std.telemetry
+
+def work(n: i64) -> i64 {
+    var sum = 0
+    for i in 0..n { sum = sum + i % 7 }
+    return sum
+}
+
+def main() -> i64 {
+    var step = meter_new("step", "ms")
+    for _ in 0..50 {
+        val began = clock_ms()
+        assert(work(1000) == 2997)
+        meter_add(&mut step, clock_ms() - began)
+    }
+    val figures = meter_figures(&step)
+    assert(figures.count == 50)
+    assert(figures.least <= figures.mean && figures.mean <= figures.most)
+    println(meter_text(&step))
+    return 0
+}
+```
+
+#### What Is Fast and What Is Not
+
+- Reading and writing the elements of a list is cheap, also through a `&mut` parameter.
+- Writing one field of a record makes a new record. In a loop that runs millions of times, keep changing values in local variables or in a list, and make the record at the end.
+- Whole-number arithmetic checks for overflow. `wrapping_add` and its relatives do not.
+
+The programs in [`benchmarks/`](../benchmarks/official/README.md) compare IRIS with C, Rust, Go, JavaScript and Python on the same tasks. Run them on your own computer before you rely on a number: they are small, and results differ between machines.
 
 ---
 
@@ -3139,7 +3373,7 @@ Keep codebases uniform and CI automation clean using IRIS's built-in developer t
 
 ## Chapter 19: Architecture Walkthroughs of Real IRIS Applications
 
-Seeing how IRIS constructs compose at scale cements every concept covered in this book. This chapter tours four concrete, verified applications included directly in the repository under `projects/`.
+The projects in this chapter show how to organize domain logic, concurrency, and interface code. Start with the part you want to change and follow its data into a test.
 
 ---
 
@@ -3210,13 +3444,64 @@ Located at `projects/target_takedown`, **IRIS Aegis-Vision** pairs live native w
 
 ---
 
-### 19.5 Navigating the Companion Examples and Projects
+### 19.5 Keeping Track of Round Things: Round Tracker
+
+`projects/round_tracker` finds balls, coins and other round things in a camera picture and gives each one a number that it keeps. There is no trained model: the finder and the tracker are written out in IRIS, so you can read every step.
+
+```text
+projects/round_tracker/
+├── detect.iris            # Edges vote for the middle of a circle; a fitted circle gets a score
+├── track.iris             # One Kalman filter for each ball, and the memory of those that left
+├── pilot.iris             # Which ball to follow, and why
+├── camera.iris, scene.iris # Pictures from a camera, or from a drawn room
+├── score.iris, bench.iris # Compares the result with where the balls really were
+├── timing.iris            # Latency, processor and memory, with std.telemetry
+└── app.iris, view.iris, main.iris
+```
+
+Three ideas carry over to other programs:
+
+1. **Test against a world you control.** The drawn room knows where every ball is, but the finder gets only the picture. So a test can count lost numbers and wrong boxes instead of judging by eye. In the 67-second demonstration all 26 balls that passed behind the pillar kept their number, and all 4 that left and came back got it back.
+2. **Expect before you look.** The filter says where a ball should be next. Clear finds are matched to that place first; a doubtful one may continue a track but never starts one. That keeps a noisy picture from filling the screen with false boxes.
+3. **Measure in the program.** The same meters that fill the graph in the window write the figures of `bench.iris`.
+
+A drawn picture is easier than a real one, and the tracker knows a ball again by colour and size only. The [project's README](../projects/round_tracker/README.md) lists the figures with their limits.
+
+```sh
+iris run projects/round_tracker/main.iris                # the demonstration
+iris run projects/round_tracker/main.iris -- --camera 0  # your camera; no picture is saved
+```
+
+---
+
+### 19.6 Navigating the Companion Examples and Projects
 
 To continue exploring by domain after finishing this book, inspect the curated index files in the repository:
 
 - **`examples/README.md` (`examples/catalog.json`)**: progressive standalone lessons (`01_basics/` through `10_integration/`, plus `embedded/`) verified automatically across native and interpreter backends (`tools/verify_learning.py`, `cargo test --test examples_showcase`).
-- **`projects/README.md`**: 30+ full multi-file applications spanning active inference (`gridworld_inference`), ROS 2 (`turtlesim_autopilot`, `lifecycle_sensor_fusion`, `evolving_turtle`), autonomous control (`quadrotor_autopilot`, `autonomous_deep_space_probe`), networking (`intrusion_detection_system`, `cyber_operations_center`), UI galleries (`ui_studio`, `ui_gallery`, `terra_pulse`, `ais_sentinel`), and embedded hardware controls (`uno_controls`).
+- **`projects/README.md`**: over 50 projects spanning active inference (`gridworld_inference`), ROS 2 (`turtlesim_autopilot`, `lifecycle_sensor_fusion`, `evolving_turtle`), autonomous control (`quadrotor_autopilot`, `autonomous_deep_space_probe`), networking (`intrusion_detection_system`, `cyber_operations_center`), UI galleries (`ui_studio`, `ui_gallery`, `terra_pulse`, `ais_sentinel`), and embedded hardware controls (`uno_controls`).
 
+
+---
+
+### 19.7 Testing a Mission Intelligence Layout
+
+Open `projects/mission_intelligence/main.iris` and find `test_pages_lay_out`. The test builds a screen at a known size and finds the orbit canvas by its key. This excerpt uses the project’s own `app_new` and `layout` helpers.
+
+```iris
+var app = app_new()
+val tree = layout(&app, ui_state_new(), 1280.0, 820.0)
+val canvas = ui_node_rect(&tree, "orbit")
+assert(canvas.w > 600.0 && canvas.h > 250.0)
+```
+
+From the repository root, run the layout test by itself.
+
+```sh
+iris test projects/mission_intelligence/main.iris --exact test_pages_lay_out
+```
+
+The minimum dimensions leave room for the sidebar to change while keeping the chart usable. To test a narrower window, change the width passed to `layout` and check which constraint fails first. The separate `test_controls_drive_the_app` exercises interaction.
 
 ---
 
@@ -3233,14 +3518,10 @@ def      val      var      let      return   if       else     while
 break    continue bring    when     match    choice   for      in
 async    await    const    type     trait    impl     pub      extern
 with     dyn      resume   try      catch    raise    move     unsafe
-defmacro true     false
+defmacro true     false    bool     str      tensor   usize
 ```
 
-**Words reserved for future use:**
-
-```text
-match  enum  struct  fn  let  mut  use  self  Self  super  crate  where  as  ref  box  macro
-```
+`match` is reserved but not used; write `when`.
 
 **Contextual keywords** (valid as ordinary identifiers everywhere outside their dedicated syntactic position):
 
@@ -3259,7 +3540,7 @@ match  enum  struct  fn  let  mut  use  self  Self  super  crate  where  as  ref
 module       ::= { top_level }
 top_level    ::= function_def | record_def | enum_def | const_def
                | type_alias | trait_def | impl_def | bring_decl
-               | extern_def | model_def | macro_def
+               | extern_def | model_def | macro_def | effect_def | mod_def
 
 bring_decl   ::= [ "pub" ] "bring" ( IDENT { "." IDENT } | STRING_LIT )
 function_def ::= [ "pub" ] [ "async" | "const" ] "def" IDENT [ type_params ]
@@ -3268,7 +3549,7 @@ type_params  ::= "[" type_param { "," type_param } "]"
 params       ::= [ param { "," param } ]
 param        ::= IDENT ":" type [ "=" expr ]
 
-record_def   ::= [ "pub" ] "record" IDENT [ type_params ] "{" field_defs "}"
+record_def   ::= [ "pub" ] [ "copy" ] "record" IDENT [ type_params ] "{" field_defs "}"
 field_defs   ::= field_def { "," field_def } [ "," ]
 field_def    ::= IDENT ":" type [ "=" expr ]
 
@@ -3283,6 +3564,9 @@ impl_def     ::= "impl" [ "[" ... "]" ] [ IDENT "for" ] type "{" { function_def 
 extern_def   ::= "extern" "def" IDENT "(" params ")" "->" type [ effect_clause ]
 macro_def    ::= "defmacro" IDENT "(" [ idents ] ")" "=>" expr
 
+effect_def   ::= "effect" IDENT "{" { "def" IDENT "(" params ")" "->" type } "}"
+mod_def      ::= "mod" IDENT "{" { top_level } "}"
+
 model_def    ::= "model" IDENT "{" { model_item } "}"
 model_item   ::= "input" IDENT ":" type
                | "layer" IDENT IDENT [ "(" layer_args ")" ]
@@ -3291,17 +3575,19 @@ model_item   ::= "input" IDENT ":" type
 block        ::= "{" { stmt } [ expr ] "}"
 stmt         ::= "val" ( IDENT [ ":" type ] | "(" IDENT { "," IDENT } ")" ) "=" expr [ ";" ]
                | "var" IDENT [ ":" type ] "=" expr [ ";" ]
-               | expr ( "=" | "+=" | "-=" | "*=" | "/=" ) expr [ ";" ]
+               | expr ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" ) expr [ ";" ]
                | "while" expr block [ ";" ]
                | "loop" block [ ";" ]
                | "for" IDENT "in" expr [ ".." expr [ "by" expr ] ] block [ ";" ]
                | "par" "for" IDENT "in" expr ".." expr block [ ";" ]
                | "spawn" [ "(" expr ")" ] block [ ";" ]
                | "return" [ expr ] [ ";" ]
-               | "break" [ ";" ]
-               | "continue" [ ";" ]
+               | "break" [ IDENT ] [ ";" ]
+               | "continue" [ IDENT ] [ ";" ]
                | expr [ ";" ]
 ```
+
+The `;` may be left out at the end of a line, before a `}`, and after a loop, `if` or `when` that is a statement of its own. Between two other statements on one line it is required.
 
 ---
 
@@ -3310,26 +3596,27 @@ stmt         ::= "val" ( IDENT [ ":" type ] | "(" IDENT { "," IDENT } ")" ) "=" 
 ### Global Built-in Functions (No Import Required)
 
 - **Core I/O & Assertions**: `print`, `println`, `read_line`, `read_i64`, `read_f64`, `assert`, `panic`, `type_of`, `args`
-- **Conversions**: `to_str`, `to_i64`, `to_f64`, `format`, `parse_i64`, `parse_f64`
+- **Conversions**: `to_str`, `to_f64`, `format`, `parse_i64`, `parse_f64`
 - **Math & Checked/Wrapping Ops**: `sin`, `cos`, `tan`, `exp`, `log`, `log2`, `sqrt`, `abs`, `floor`, `ceil`, `round`, `sign`, `pow`, `min`, `max`, `clamp`, `math_pi`, `math_e`, `math_inf`, `is_nan`, `is_inf`, `wrapping_add`, `wrapping_sub`, `wrapping_mul`
 - **Bitwise**: `band`, `bor`, `bxor`, `shl`, `shr`, `bitnot`
 - **Strings & Regex**: `len`, `concat`, `contains`, `starts_with`, `ends_with`, `to_upper`, `to_lower`, `trim`, `repeat`, `split`, `join`, `find`, `slice`, `str_index`, `str_replace`, `str_reverse`, `char_at`, `str_pad_left`, `str_pad_right`, `str_chars`, `str_bytes`, `str_count`, `regex_match`, `regex_find_all`, `regex_replace_all`
 - **Collections**: `list`, `list_get`, `list_set`, `list_len`, `list_push`, `list_pop`, `list_map`, `list_filter`, `list_reduce`, `list_any`, `list_all`, `list_zip`, `list_enumerate`, `list_flatten`, `list_unique`, `list_reverse`, `list_sorted`, `list_sum`, `list_min`, `list_max`, `map`, `map_get`, `map_set`, `map_contains`, `map_remove`, `map_keys`, `map_values`, `map_len`, `cell`, `cell_get`, `cell_set`
-- **Option / Result / Autodiff / Time**: `some`, `none`, `is_some`, `unwrap`, `ok`, `err`, `is_ok`, `is_err`, `tape`, `backward`, `grad`, `sparsify`, `densify`, `time_now_ms`, `sleep_ms`
-- **Concurrency & Atomics**: `channel`, `send`, `recv`, `spawn`, `chan_try_recv`, `chan_len`, `select`, `timeout`, `thread_count`, `atomic`, `atomic_load`, `atomic_store`, `atomic_add`, `mutex`, `mutex_lock`, `mutex_unlock`
+- **Option / Result / Autodiff / Time**: `some`, `none`, `is_some`, `unwrap`, `ok`, `err`, `is_ok`, `is_err`, `tape`, `backward`, `grad`, `sparsify`, `densify`, `time_now_ms`, `clock_us`, `sleep_ms`
+- **Concurrency & Atomics**: `channel`, `send`, `recv`, `spawn`, `chan_try_recv`, `chan_len`, `select`, `timeout`, `thread_count`, `atomic`, `atomic_load`, `atomic_store`, `atomic_add`, `mutex_new`, `mutex_lock`, `mutex_unlock`
+- **Foreign Functions**: `ffi_open`, `ffi_has`, `ffi_call_i64`, `ffi_call_f64`, `ffi_call_str`, `ffi_call_cell`, `ffi_close`; `std.ffi` wraps them with checks
 
 ### Embedded Standard Library (`bring std.<module>`)
 
-IRIS ships **58 embedded `.iris` modules** (**59** import names in `STDLIB_MODULE_NAMES`, where `std.tensorx` aliases `std.tensor`). See [Standard Library Reference](stdlib-reference.md) for every function signature.
+IRIS ships **66 embedded `.iris` modules** (**67** import names in `STDLIB_MODULE_NAMES`, where `std.tensorx` aliases `std.tensor`). See [Standard Library Reference](stdlib-reference.md) for every function signature.
 
 | Domain | Modules |
 |---|---|
-| **Desktop Native UI & Media** | `ui`, `ui_theme`, `ui_protocol`, `ui_layout`, `ui_motion`, `ui_icons`, `ui_widgets` |
+| **Desktop Native UI & Media** | `ui`, `ui_theme`, `ui_protocol`, `ui_layout`, `ui_motion`, `ui_icons`, `ui_widgets`, `ui_text`, `ui_views`, `ui_pickers`, `ui_document`, `ui_designer`, `ui_studio` |
 | **AI, ML, AD & Autonomy** | `adaptive`, `ais`, `dataset`, `llm`, `meta_learning`, `ml`, `nn`, `rl`, `stochastic`, `tensor` (`tensorx`), `uncertainty` |
 | **Data, Storage & Visualization** | `csv`, `dataframe`, `json`, `kv`, `sql`, `svg`, `table`, `termplot` |
-| **Collections, Strings & Core** | `bitset`, `buffer`, `collections`, `container`, `deque`, `fmt`, `heap`, `iter`, `log`, `math`, `queue`, `set`, `string`, `testing`, `time`, `unicode` |
+| **Collections, Strings & Core** | `bitset`, `buffer`, `collections`, `container`, `deque`, `fmt`, `heap`, `iter`, `log`, `math`, `queue`, `set`, `string`, `telemetry`, `testing`, `time`, `unicode` |
 | **Systems, Networking & Hardware** | `async`, `crypto`, `ffi`, `fs`, `http`, `http_server`, `net`, `os`, `path`, `pcap`, `ros2`, `serial`, `tls` |
-| **Safety, Evolution & Reflection** | `meta`, `reflect`, `speculation` |
+| **Safety, Evolution & Reflection** | `evolve`, `meta`, `reflect`, `speculation` |
 
 ---
 
@@ -3343,7 +3630,7 @@ IRIS ships **58 embedded `.iris` modules** (**59** import names in `STDLIB_MODUL
   - `list<T>`, `map<K, V>`, `tensor<DTYPE, [DIMS]>`, `sparse<T>`, `grad<T>`
   - `option<T>`, `result<T, E>`
   - `chan<T>`, `atomic<T>`, `mutex<T>`, `task_group`, `cell<T>`
-  - References `&T`, `&mut T`, dynamic traits `dyn Trait`, functions `(Args) -> Ret [effect ...]`
+  - References `&T`, `&mut T`, dynamic traits `dyn Trait`, functions `|Args| -> Ret [effect ...]`
   - Named `record` structs and `choice` algebraic enums
 
 ### Operator Precedence (Highest to Lowest)
@@ -3351,27 +3638,29 @@ IRIS ships **58 embedded `.iris` modules** (**59** import names in `STDLIB_MODUL
 | Precedence | Category | Operators | Notes |
 |---|---|---|---|
 | 1 (highest) | Postfix | `.field`, `.method()`, `.0`, `[idx]`, `?`, `!` (macro) | Left-to-right |
-| 2 | Prefix unary | `-`, `!`, `not`, `&`, `&mut`, `*` | Right-to-left |
-| 3 | Matrix Contraction | `@` | Left-to-right tensor matmul |
+| 2 | Prefix unary | `-`, `!`, `&`, `&mut`, `*` | Right-to-left |
+| 3 | Cast | `to` | `a + b to f64` converts `b` only |
 | 4 | Multiplicative | `*`, `/`, `%` | Left-to-right |
 | 5 | Additive | `+`, `-` | Left-to-right |
-| 6 | Coalescing / Cast | `to`, `??` | Explicit conversion / default |
-| 7 | Comparison | `==`, `!=`, `<`, `<=`, `>`, `>=` | Non-chaining |
-| 8 | Logical AND | `&&`, `and` | Short-circuiting |
-| 9 (lowest) | Logical OR | `\|\|`, `or` | Short-circuiting |
+| 6 | Comparison | `==`, `!=`, `<`, `<=`, `>`, `>=` | Non-chaining |
+| 7 | Logical AND | `&&` | Short-circuiting |
+| 8 (lowest) | Logical OR | `\|\|` | Short-circuiting |
+
+`??` belongs to the value right before it and takes the whole expression after it as the
+default: `2 * x ?? 3 + 1` is `2 * (x ?? (3 + 1))`.
 
 ---
 
 ## Appendix D: Complete CLI Reference
 
-The unified `iris` binary organizes **31 subcommands**, **16 `--emit` modes**, and global compiler/execution controls:
+The unified `iris` binary organizes **32 subcommands**, **16 `--emit` modes**, and global compiler/execution controls:
 
-### Subcommands (31)
+### Subcommands (32)
 
 - **Build & Packaging**: `build`, `bundle`, `run`, `embedded`, `new`, `pkg`, `install`, `bindgen`
 - **Evolution & Services**: `evolve`, `evolve-unrestricted`, `evolve-search`, `evolve-live`, `evolve-serve`, `service-daemon`, `meta`
 - **Development, Quality & Debugging**: `check`, `test`, `watch`, `fmt`, `docs`, `bench`, `profile`, `explain`, `doctor`, `bug-report`
-- **Interactive & Toolchain**: `repl`, `lsp`, `dap`, `setup`, `upgrade`, `help`
+- **Interactive & Toolchain**: `repl`, `lsp`, `dap`, `setup`, `upgrade`, `completions`, `help`
 
 ### Emit Kinds (`--emit <EMIT>`)
 
@@ -3393,7 +3682,7 @@ The unified `iris` binary organizes **31 subcommands**, **16 `--emit` modes**, a
 
 ### Key Global & Build Options
 
-`--output <FILE>` (`-o`), `--error-format human|json`, `--target <TRIPLE>`, `--dump-ir-after <PASS>`, `--max-steps <N>`, `--max-depth <N>`, `--no-cache`, `--sandbox`, `--strict-effects`, `--simd`, `--pgo-generate`, `--pgo-use <FILE>`, `--weights <FILE>`, `--gpu cuda`, `--debug` (`-g`), `--define NAME[=VALUE]` (`-D`), `iris build --gui`, and `iris bundle --format auto|dir|zip|inno|app|appimage --release --install --uninstall`.
+`--output <FILE>` (`-o`), `--error-format human|json`, `--target <TRIPLE>`, `--dump-ir-after <PASS>`, `--max-steps <N>`, `--max-depth <N>`, `--no-cache`, `--sandbox`, `--strict-effects`, `--strict-ownership` (on by default), `--simd`, `--pgo-generate`, `--pgo-use <FILE>`, `--weights <FILE>`, `--gpu cuda`, `--debug` (`-g`), `--define NAME[=VALUE]` (`-D`), `iris build --gui`, and `iris bundle --format auto|dir|zip|inno|app|appimage --release --install --uninstall`.
 
 ---
 
@@ -3404,9 +3693,9 @@ Run `iris explain <CODE>` for detailed inline help and fixes on any code:
 | Range | Code | Diagnostic Title |
 |---|---|---|
 | **Lexer & Parser** | `E0001`–`E0007` | `E0001` Unexpected Character, `E0002` Unterminated String, `E0003` Invalid Escape Sequence, `E0004` Invalid Literal, `E0005` Unexpected Token, `E0006` Unclosed Delimiter, `E0007` Nesting Too Deep |
-| **Lowering & Type Resolution** | `E0100`–`E0129` | `E0100` Undefined Variable/Function, `E0101` Type Mismatch, `E0102` Duplicate Definition, `E0103` Unsupported Construct, `E0104`–`E0107` Model DSL Layer/Op Errors, `E0108` Rejected Construct, `E0109` Wrong Arg Count, `E0110` Arg Type Mismatch, `E0111` Unknown Type, `E0112` Assign to Immutable `val`, `E0113`–`E0115` Field/Module Errors, `E0116` Missing Return, `E0117`–`E0119` Method/Callable/`if`-without-`else`, `E0122`–`E0129` Variant/Loop/Format/`when`/Trait Impl Errors |
-| **IR Passes & Borrow Safety** | `E0200`–`E0210`, `E0382` | `E0200` Use Before Definition, `E0201` Multiple Definition, `E0202` Pass Type Error, `E0203` Missing Terminator, `E0204` Shape Mismatch, `E0205` Unresolved Type, `E0206` Const Eval Error, `E0207` Type Annotation Needed, `E0208` Branch Type Mismatch, `E0209` Wrong Return Type, `E0210` Non-exhaustive `when`, `E0382` Use After Move |
-| **Codegen & Effects** | `E0300`–`E0304` | `E0300` Codegen Failed, `E0301` No Native Toolchain, `E0302` Program Failed, `E0303` Unavailable on Target, `E0304` Effect Bound Exceeded (`--strict-effects`) |
+| **Lowering & Type Resolution** | `E0100`–`E0132` | `E0100` Undefined Variable/Function, `E0101` Type Mismatch, `E0102` Duplicate Definition, `E0103` Unsupported Construct, `E0104`–`E0107` Model DSL Layer/Op Errors, `E0108` Rejected Construct, `E0109` Wrong Arg Count, `E0110` Arg Type Mismatch, `E0111` Unknown Type, `E0112` Assign to Immutable `val`, `E0113`–`E0115` Field/Module Errors, `E0116` Missing Return, `E0117`–`E0119` Method/Callable/`if`-without-`else`, `E0122`–`E0129` Variant/Loop/Format/`when`/Trait Impl Errors, `E0130` Static Assertion Failed, `E0131` Record Without End, `E0132` No Gradient To Follow |
+| **IR Passes & Borrow Safety** | `E0200`–`E0210`, `E0277`, `E0373`, `E0382` | `E0200` Use Before Definition, `E0201` Multiple Definition, `E0202` Pass Type Error, `E0203` Missing Terminator, `E0204` Shape Mismatch, `E0205` Unresolved Type, `E0206` Const Eval Error, `E0207` Type Annotation Needed, `E0208` Branch Type Mismatch, `E0209` Wrong Return Type, `E0210` Non-exhaustive `when`, `E0277` Automatic Clone Unavailable, `E0373` Borrow Escapes Into a Spawned Worker, `E0382` Use After Move |
+| **Codegen & Effects** | `E0300`–`E0309` | `E0300` Codegen Failed, `E0301` No Native Toolchain, `E0302` Program Failed, `E0303` Unavailable on Target, `E0304` Effect Bound Exceeded, and under `--strict-effects`: `E0305` Unknown Callback Effects, `E0306` Extern Function Without Effects, `E0307` Missing Effect Clause, `E0308` Effect Not Allowed Here, `E0309` Effect Clause Does Not Cover the Body |
 | **Runtime Traps** | `E0400`–`E0410` | `E0400` Runtime Error, `E0401` Undefined Value, `E0402` Division By Zero, `E0403` Index Out of Bounds, `E0404` Runtime Type Error, `E0405` Runtime Unsupported, `E0406` Panic/`assert`/`unwrap`, `E0407` Security Violation, `E0408` Stack Overflow, `E0409` Integer Overflow, `E0410` GPU Error |
 | **System & Internal** | `E0500`–`E0902` | `E0500` I/O Error, `E0501` Preprocessor Error, `E0900`–`E0902` Internal Compiler Errors (`iris bug-report`) |
 
@@ -3414,7 +3703,7 @@ The compiler and LSP (`find_source_warnings`) also flag unused variables, parame
 
 ---
 
-**Edition**: IRIS `1.1.0-rc3`
-**Toolchain**: Tested on Windows (LLVM 23.1.1 + MinGW UCRT64 `ld.lld`), Linux (`x86_64`), and macOS (`aarch64`)
+**Edition**: IRIS `1.1.0-rc6`
+**Toolchain**: LLVM 23.1.1. The examples and the test suite of this edition were run on Windows x64 (MinGW UCRT64, `ld.lld`); Linux (`x86_64`) and macOS (`aarch64`) were tested with earlier versions
 **License**: Apache License 2.0 — see [LICENSE](../LICENSE)
 **Source**: [github.com/Eclipse-Softworks/IRIS](https://github.com/Eclipse-Softworks/IRIS)

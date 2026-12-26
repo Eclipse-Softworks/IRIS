@@ -1,6 +1,7 @@
-# IRIS 1.0.0-rc1 Current Language Lock
+# IRIS 1.0.0-rc1 Language Lock
 
-This document captures the current ready-to-use IRIS language surface for the 1.0.0-rc1 build. It is the reference for examples, LSP/DAP support, editor grammar, installer dependency checks, and ML pipeline examples.
+This historical baseline describes the language and tooling for 1.0.0-rc1.
+See [the stability policy](STABILITY.md) for current candidate checks and release criteria.
 
 ## Locked Language Surface
 

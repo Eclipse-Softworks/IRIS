@@ -28,6 +28,22 @@ closures, trait objects, tensors, heap-backed AD, effects/handlers, concurrency,
 host services, arbitrary FFI, and recursive call cycles. It then checks the
 emitted ELF architecture and rejects objects containing allocator symbols.
 
+### When a check fails
+
+Integer arithmetic and array indexes are checked on the board as they are on a
+computer. A failed check stores a code in `iris_embedded_fault_code` and stops
+in an endless loop, so a watchdog that the program no longer kicks resets the
+board. The report's `faults` is this code.
+
+| Code | Meaning |
+| --- | --- |
+| 0 | no fault |
+| 1, 2, 3 | addition, subtraction (and negation) or multiplication overflowed |
+| 4 | an array index was out of bounds |
+| 5 | division or remainder by zero, or `pow(0, n)` with a negative `n` |
+| 6 | division overflowed (`i64`'s least value divided by -1) |
+| 8, 9 | `abs` or `pow` overflowed |
+
 The entry ABI is:
 
 ```iris
@@ -91,7 +107,9 @@ error names the missing backend.
 
 ## Link and validate on hardware
 
-Link all three generated objects into the firmware. Implement the platform
+Link all three generated objects into the firmware, with the toolchain's
+compiler support library (`libgcc` or compiler-rt): 64-bit division and `f64`
+arithmetic call it on processors without those instructions. Implement the platform
 hooks that the program actually uses and this reporting callback:
 
 ```c

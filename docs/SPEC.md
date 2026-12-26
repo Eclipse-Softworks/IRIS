@@ -1,7 +1,7 @@
 # IRIS Language Specification
 
-**Version 1.0.0-rc2**
-**Last updated: 2026-11-12**
+**IRIS 1.1 development specification · RC5 review**
+**Updated 17 December 2026**
 
 > This document defines the syntax, semantics, and type system of the IRIS
 > programming language. It serves as the authoritative reference for compiler
@@ -111,11 +111,20 @@ f32  f64  i32  i64  i8  u8  u32  u64  usize  bool  tensor  str
 
 #### Integer Literals
 
-A sequence of ASCII digits, parsed as `i64`:
+Decimal digits, or `0x` or `0b` and digits of that base. `_` may separate
+digits:
 
 ```
-0    42    1000000    9223372036854775807
+0    42    1_000_000    0xFF    0b1010
 ```
+
+A literal has the integer type wanted where it stands: the type of an
+annotation, a parameter, a field or the other operand. Without one it is an
+`i64`. A value the type cannot hold is error E0124: `val a: u8 = 256`.
+
+A decimal literal is at most 9223372036854775807. `-9223372036854775808` is
+accepted as one number. A hexadecimal or binary literal of 64 bits gives the
+bits, so `0xFFFF_FFFF_FFFF_FFFF` is the largest `u64`, and `-1` as an `i64`.
 
 #### Floating-Point Literals
 
@@ -125,7 +134,7 @@ A sequence of digits containing a decimal point, with an optional exponent:
 3.14    0.5    1.0e10    2.5E3    1.0e-5
 ```
 
-Parsed as `f64`.
+An `f64`, or an `f32` where one is wanted.
 
 #### Boolean Literals
 
@@ -395,14 +404,14 @@ map_set(ages, "alice", 30)
 ### 3.17 Function Type
 
 ```
-fn(PARAM_TYPES) -> RETURN_TYPE
+|PARAM_TYPES| -> RETURN_TYPE
 ```
 
 The type of a function value or closure:
 
 ```iris
-fn(i64) -> i64           // takes i64, returns i64
-fn(i64, bool) -> str     // takes i64 and bool, returns str
+|i64| -> i64             // takes i64, returns i64
+|i64, bool| -> str       // takes i64 and bool, returns str
 ```
 
 ### 3.18 Type Aliases
@@ -411,12 +420,16 @@ fn(i64, bool) -> str     // takes i64 and bool, returns str
 type Name = ExistingType
 ```
 
-Creates a new name for an existing type:
+Gives a type a second name. The two are the same type everywhere:
 
 ```iris
 type Matrix = tensor<f64, [3, 3]>
 type Pair = (i64, i64)
 ```
+
+An alias may be used before its declaration and may name another alias, but not
+itself (E0103). It takes no parameters. Another file can use it only when it is
+`pub`.
 
 ---
 
@@ -479,7 +492,8 @@ const MAX_SIZE = 1024
 ```
 
 Constants are evaluated at compile time and must be literal values or
-constant expressions.
+constant expressions. A declared type is checked, and the constant has it:
+`const LIMIT: u8 = 256` is an error.
 
 ### 4.5 Type Alias Declaration
 
@@ -535,6 +549,11 @@ The `pub` keyword makes a declaration visible to importing modules. Without
 `pub`, declarations are module-private. Applicable to: `def`, `record`,
 `choice`, `const`, `type`.
 
+Using a private declaration of another module is a compile-time error, also
+when the module is named, as in `math.helper()`: E0111 for a type and E0100
+for anything else. In a module, its own declarations take precedence over
+those of the module that brings it.
+
 ---
 
 ## 5. Expressions
@@ -571,12 +590,29 @@ Arithmetic: `+`, `-`, `*`, `/`, `%`
 Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`
 Logical: `&&` (short-circuit AND), `||` (short-circuit OR)
 
+Both operands have the same type. An operator the type does not have is error
+E0202:
+
+| Operator | Types |
+|----------|-------|
+| `+` `-` `*` `/` `%` | integers and floats |
+| `+` `-` `*` `/` | `grad<T>`, also with a number on one side; tensors |
+| `+` | `str` and `list<T>` (join) |
+| `*` | `str` with an `i64` (repeat) |
+| `==` `!=` | every type except functions, handles such as channels, tensors, and types that hold one of these |
+| `<` `<=` `>` `>=` | numbers, `bool`, `str`, `grad<T>`, and choices whose variants hold nothing, in the order they are declared |
+
+A record or choice can implement more operators with a trait, such as `impl Add
+for V`.
+
 ### 5.4 Unary Operations
 
 ```
 -EXPR     // arithmetic negation
 !EXPR     // boolean NOT
 ```
+
+`-` works on signed integers, floats, `grad<T>` and tensors.
 
 ### 5.5 Function Call
 
@@ -645,46 +681,32 @@ val x: i32 = 42 to i32
 val y: f64 = x to f64
 ```
 
+A cast converts between number types and `bool`:
+
+- To an integer type, an integer keeps its low bits: `300 to u8` is 44 and
+  `-1 to u32` is 4294967295.
+- A float loses its fraction. A float outside the type becomes the nearest value
+  of the type, and `NaN` becomes 0.
+- To `bool`, every number but 0 is `true`.
+
+Any other cast is error E0202. `to_str` gives a text, and `parse_i64` and
+`parse_f64` read one.
+
 ### 5.11 If Expression
 
-> **Note:** IRIS does not have a dedicated `else if` construct. Chained
-> conditions are expressed by nesting an `if` inside the `else` block:
->
-> ```iris
-> if x > 0 {
->     "positive"
-> } else {
->     if x < 0 {
->         "negative"
->     } else {
->         "zero"
->     }
-> }
-> ```
-
 ```
-if COND BLOCK [else BLOCK]
+if COND BLOCK { else if COND BLOCK } [else BLOCK]
 ```
 
-If/else is an expression — both branches must produce the same type:
+`if` is an expression. The branches must have the same type:
 
 ```iris
 val abs_x = if x < 0 { -x } else { x }
+val sign = if x > 0 { "positive" } else if x < 0 { "negative" } else { "zero" }
 ```
 
-If without `else` returns `i64` (value 0) or can be used as a statement.
-
-> **Caveat:** Using `if` without `else` inside loop bodies for mutable
-> variable updates may produce unexpected results. Always provide an `else`
-> branch when the `if` guards a mutation:
->
-> ```iris
-> // Correct: always assign from both branches
-> var total = 0
-> for x in xs {
->     total = if x > 0 { total + x } else { total }
-> }
-> ```
+An `if` without `else` is a statement. Used as a value, it is error E0119, and a
+function that ends with one without returning a value is error E0116.
 
 ### 5.12 Block Expression
 
@@ -776,15 +798,18 @@ From highest to lowest:
 
 | Level | Operators | Associativity |
 |-------|-----------|---------------|
-| 1 | `.` `[...]` | Left |
-| 2 | `?` (postfix) | — |
-| 3 | `-` `!` (prefix) | Right |
+| 1 | `.` `[...]` `(...)` `?` (postfix) | Left |
+| 2 | `-` `!` `&` `&mut` `*` (prefix) | Right |
+| 3 | `to` (cast) | Left |
 | 4 | `*` `/` `%` | Left |
 | 5 | `+` `-` | Left |
-| 6 | `to` (cast) | Left |
-| 7 | `==` `!=` `<` `<=` `>` `>=` | Left |
-| 8 | `&&` | Left |
-| 9 | `\|\|` | Left |
+| 6 | `==` `!=` `<` `<=` `>` `>=` | Left |
+| 7 | `&&` | Left |
+| 8 | `\|\|` | Left |
+
+So `a + b to f64` converts `b` only, and `(a + b) to f64` the sum. `??` belongs to the
+value right before it and takes the whole expression after it as the default:
+`2 * x ?? 3 + 1` is `2 * (x ?? (3 + 1))`.
 
 ---
 
@@ -811,7 +836,9 @@ val k = 7 % n
 ```
 
 `;` is still accepted everywhere and needed to put two statements on one
-line. The last expression of a block, with no `;` after it, is the block's
+line: `val a = 1; val b = 2`. Without it the program is rejected (E0005).
+IRIS has no operators `&`, `|`, `^`, `<<` and `>>` between two values; use
+`band`, `bor`, `bxor`, `shl` and `shr`. The last expression of a block, with no `;` after it, is the block's
 value.
 
 ### 6.1 Immutable Binding (val)
@@ -995,9 +1022,10 @@ when x {
 
 ### 7.3 Exhaustiveness
 
-The compiler checks that all possible values are covered. If a `when`
-expression is non-exhaustive, a compile-time error is emitted. Use `_`
-as a catch-all pattern.
+The compiler checks that all possible values are covered, inside payloads,
+records, tuples and lists too. If a `when` expression is non-exhaustive, a
+compile-time error (E0210) names a value that no arm matches. An arm with a
+guard does not count as covering its pattern. Use `_` as a catch-all pattern.
 
 ---
 
@@ -1030,7 +1058,7 @@ def fib(n: i64) -> i64 {
 Functions can accept and return function values:
 
 ```iris
-def apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x) }
+def apply(f: |i64| -> i64, x: i64) -> i64 { return f(x) }
 
 def main() -> i64 {
     val double = |x: i64| x * 2;
@@ -1057,8 +1085,7 @@ async def fetch_data(url: str) -> str {
 }
 ```
 
-Async functions return an awaitable single-result `chan<T>` in RC1. Native
-execution schedules the work on the bounded executor described in §11.7.
+A call of an async function gives a `task<T>`, described in §11.7.
 
 ### 8.6 Attributes
 
@@ -1229,20 +1256,29 @@ atomic_add(counter, 1)
 ### 11.5 Select
 
 ```iris
-val result = select(ch1, ch2, ch3)   // wait on multiple channels
+val ready = select(ch1, ch2, ch3)    // the position of a channel with a value
+
+select {
+    n = numbers => { println(n) },   // receives from `numbers`
+    s = names => { println(s) },
+    default => { println("nothing yet") },
+}
 ```
+
+An arm names the channel itself, not `recv(numbers)`. Without `default`, `select`
+waits for the first channel that has a value.
 
 ### 11.6 Timeout
 
 ```iris
-val result = timeout(ch, 1000)       // recv with 1000ms timeout
+val result = recv_timeout(ch, 1000)  // option: none after 1000 ms without a value
 ```
 
 ### 11.7 Async/Await
 
 ```iris
 async def slow_op() -> i64 {
-    sleep(1000);
+    await async_sleep(1000);
     return 42
 }
 
@@ -1253,14 +1289,12 @@ def main() -> i64 {
 }
 ```
 
-For RC1 compatibility an async call has type `chan<T>` and is a
-single-result awaitable. Native async and `spawn` jobs are queued on a fixed
-executor capped at 32 workers rather than creating an OS thread per call. If a
-worker awaits an empty result channel, it first executes other queued work; this
-allows nested async pipelines to make progress without exhausting the executor.
-`async_worker_count()` and `async_queued_tasks()` expose scheduler telemetry.
-The reference interpreter preserves the same result semantics, while native/JIT
-execution is the authoritative bounded parallel scheduler.
+An async call has type `task<T>`. Tasks are cooperative: each thread runs its own,
+and only while it awaits or waits in `recv`, so a call that blocks, such as
+`sleep` of `std.time`, holds up every other task of the thread. A `chan<T>` can be
+awaited too. `spawn` jobs are different: they run in parallel on a fixed pool of at
+most 32 worker threads. `async_worker_count()` and `async_queued_tasks()` tell how
+many workers there are and how many jobs wait.
 
 ---
 
@@ -1350,7 +1384,7 @@ def matmul(
     a: tensor<f32, [M, K]>,
     b: tensor<f32, [K, N]>,
 ) -> tensor<f32, [M, N]> {
-    return a @ b                // matrix multiplication via einsum
+    return einsum("mk,kn->mn", a, b)   // matrix multiplication
 }
 ```
 
@@ -1361,9 +1395,9 @@ The model DSL provides a declarative way to define neural network architectures:
 ```iris
 model MLP {
     input x: tensor<f32, [batch, 784]>
-    layer h1 Linear(x, in_features=784, out_features=128)
+    layer h1 Linear(x, units=128)
     layer a1 ReLU(h1)
-    layer h2 Linear(a1, in_features=128, out_features=10)
+    layer h2 Linear(a1, units=10)
     output h2
 }
 ```
@@ -1372,7 +1406,7 @@ model MLP {
 
 The compiler verifies tensor shape compatibility at compile time:
 
-- Matrix multiplication: `[M, K] @ [K, N] → [M, N]`
+- Matrix multiplication, `einsum("mk,kn->mn", a, b)`: `[M, K]` and `[K, N]` give `[M, N]`
 - Element-wise operations: shapes must match exactly
 - Broadcasting: supported for scalar-tensor operations
 
@@ -1390,8 +1424,16 @@ val result = ffi_call_f64(lib, "sqrt", 144.0)
 ffi_close(lib)
 ```
 
-Functions: `ffi_open`, `ffi_call_i64`, `ffi_call_f64`, `ffi_call_str`,
+Functions: `ffi_open`, `ffi_has`, `ffi_call_i64`, `ffi_call_f64`, `ffi_call_str`,
 `ffi_call_void`, `ffi_close`.
+
+The type of an argument decides how C gets it: `f64` as `double`, `f32` as `float`,
+`str` as `const char*` (valid during the call only), everything else as a whole
+number of 64 bits. At most 24 arguments can be passed. The result is what the name
+of the call says. For a function that returns `int`, `float` or `bool`, use
+`c_call_i32`, `c_call_f32` or `c_call_bool` of `std.ffi`. A call to a function that
+the library does not have gives -1, 0.0 or ""; `ffi_has` tells whether it is there,
+and the `c_call_*` functions give an error.
 
 ### 15.2 Python FFI
 
@@ -1421,15 +1463,29 @@ Declares a function with C linkage that is resolved at link time.
 
 ## 16. Standard Library
 
-IRIS ships with 34 standard library modules, imported via `bring std.NAME`:
+Import modules with `bring std.NAME`. The [public API snapshot](stdlib-api.txt)
+lists each registered name, including aliases, followed by its exported
+declarations. The table below is a selection.
+
+During RC5 review, removing or renaming a public item, changing a parameter
+mode, result type, effect, public field or variant, or changing a re-export
+requires explicit compatibility review. A new public declaration also
+requires a snapshot update. Passing this check establishes source signature
+stability only. Behavior, native ABI compatibility and ownership of returned
+data require separate tests.
+
+Run `cargo test --locked --test stdlib_api` to compare the embedded modules
+with the snapshot. A mismatch writes `target/stdlib-api.next.txt`. Review
+the diff and any required migration before updating `docs/stdlib-api.txt`.
 
 | Module | Contents |
 |--------|----------|
 | `std.math` | `gcd`, `lcm`, `abs_i64`, `is_even`, `is_odd`, `factorial`, `pow_i64` |
 | `std.string` | `pad_left`, `pad_right`, `words`, `lines`, `title_case`, `snake_case` |
 | `std.fmt` | `sprintf`, `pad_int`, `zero_pad_int`, `format_table` |
+| `std.ui`, `std.ui_text` | [Formatted labels](stdlib-reference.md#ui-text-formatting), LaTeX math, Markdown, rich text and reusable text layouts |
 | `std.fs` | `read_text`, `write_text`, `path_exists`, `file_lines` |
-| `std.json` | `json_stringify`, `json_parse`, `json_query` |
+| `std.json` | `json_parse`, `json_encode`, `json_query`; `json_stringify` is a built-in |
 | `std.csv` | `csv_parse_row`, `csv_emit_row` |
 | `std.net` | Typed TCP/UDP handles, timeout, bounded read, exact write, shutdown and close |
 | `std.http` | Typed requests/responses, custom headers, status, timeout, HTTP and feature-detected HTTPS |
@@ -1437,10 +1493,11 @@ IRIS ships with 34 standard library modules, imported via `bring std.NAME`:
 | `std.meta` | Compiler-hosted typed analysis, IR emission and checked source edits |
 | `std.ml` | Classical ML plus model sessions, registry, health, inference and training lifecycle |
 | `std.ais` | Homeostasis, active inference, agent lifecycle, degradation and emergency control |
-| `std.time` | `now`, `sleep`, `elapsed` |
+| `std.time` | `now_ms`, `sleep`, `elapsed_ms` |
 | `std.stochastic` | `normal`, `brownian_path`, `gbm_path` |
 | `std.crypto` | `sha256`, `uuid`, `hex_encode`, `hex_decode` |
-| `std.ffi` | `ffi_open`, `ffi_call_*`, `python_*`, `rust_*` |
+| `std.ffi` | `lib_open`, `lib_has`, `call_*`, `c_call_*`, cells (`out_*`), `OwnedLib`, `OwnedCell`, `py_*`, `rust_*` |
+| `std.telemetry` | `clock_ms`, meters with percentiles, rates, processor time and memory of the program |
 | `std.os` | `env_get`, `env_set`, `exec_cmd`, `pid`, `exit_code` |
 | `std.testing` | `assert_eq`, `assert_ne`, `assert_true`, `assert_false`, `assert_str_eq` |
 | `std.log` | `log_info`, `log_warn`, `log_error`, `log_debug` |
@@ -1496,7 +1553,25 @@ compiler. They are grouped by category:
 ### 17.6 Parsing
 
 `parse_i64`, `parse_f64`, `json_stringify`, `regex_match`,
-`regex_find_all`, `regex_replace`
+`regex_find_all`, `regex_replace`, `regex_replace_all`
+
+`regex_match(pattern, text)` looks anywhere in the text. `regex_replace` changes
+the first match, `regex_replace_all` every match. The replacement is plain text.
+`regex_find_all` leaves out empty matches.
+
+| In a pattern | Matches |
+|---|---|
+| `.` | any character, a line break too |
+| `[abc]`, `[a-z]`, `[^abc]` | one character of the set, or not of it |
+| `\d` `\w` `\s`, `\D` `\W` `\S` | a digit, a word character (`A-Z a-z 0-9 _`), white space; or none of them |
+| `^` `$`, `\b` `\B` | the start and the end of the text; the edge of a word, or no edge |
+| `x*` `x+` `x?`, `x{n}` `x{n,}` `x{n,m}` | repetitions, as many as possible |
+| `x*?` `x+?` `x??` | repetitions, as few as possible |
+| `(x)`, `(?:x)`, `x\|y` | a group; the first alternative that leads to a match |
+
+There are no back-references and no look-around. A pattern that is not valid stops
+the program with `E0406`. The time to search grows with the length of the text
+times the size of the pattern.
 
 ### 17.7 System
 
@@ -1612,23 +1687,54 @@ the right operand when the result is determined.
 
 ### 19.2 Memory Management
 
-IRIS uses reference counting for heap-allocated values (strings, lists, maps,
-channels). Stack-allocated values (scalars, small tuples, arrays) are value
-types.
+Ownership follows the type and parameter mode. The choice of a heap or stack
+representation does not change the source-level rules.
+
+| Operation | Required behavior |
+| --- | --- |
+| Pass a non-`Copy` value to an owned parameter | Transfer ownership. Reject a later use of the moved value with `E0382` unless it has been initialized again. |
+| Read through `&T` | Keep ownership with the caller. Reject writes and moves out of a shared borrow. |
+| Access through `&mut T` | Require exclusive access for the duration of the loan. Reject overlapping mutable arguments and access through a suspended parent loan. |
+| Return a reference | It must refer to storage that outlives the call. A reference to local storage, including one returned through a helper, produces `E0515`. |
+| Transfer a value to a worker | Transfer owned data or use a supported shared synchronization handle. Reject an escaping loan of local storage. |
+
+Scalars and records explicitly declared `copy` with eligible fields support
+implicit copying. Use `.clone()` for an independent value where the type
+supports it. Cloning a container for a mutating call changes which container
+receives the writes. Use an exclusive borrow when the caller must observe them.
+Moving one tuple field leaves disjoint fields available. A value moved on
+one possible control-flow path must be reinitialized before its next use on
+that path.
+
+These checks apply to the CLI, REPL and compiler library, including user
+modules that import the standard library. The old `--strict-ownership` option
+is accepted for compatibility. Embedded library bodies use internal rules.
+Their public parameter modes are enforced at user call sites.
+
+The native runtime uses reference counting and cycle collection. A frame pool
+owns allocations made while it is active. Copy persistent state onto the
+detached heap before destroying the pool. Compiler-generated cleanup clears
+local reference slots owned by the closing pool before bulk reclamation.
+See [memory management](memory-management.md) for lifetime examples and checks.
 
 ### 19.3 Integer Overflow
 
-Integer `+`, `-`, `*` and `/` on `i64` and `i32` are checked, on both
-backends: a result outside the type's range stops the program with E0409,
-naming the operation and its operands (`integer overflow in addition
-(9223372036854775807 + 1)`). `i64::MIN / -1` overflows the same way;
-`i64::MIN % -1` is 0. Constant folding follows the same rule: an expression
-that would overflow is left to fail at run time rather than folded to a
-wrapped value.
+`+`, `-`, `*`, `/`, `%`, negation, `abs` and `pow` on every integer type are
+checked, on both backends: a result outside the type's range stops the program
+with E0409, naming the operation and its operands (`integer overflow in addition
+(9223372036854775807 + 1)`). `200 + 56` in `u8` and `5 - 6` in `u64` overflow.
+The lowest number divided by -1 overflows too, and its remainder is 0. Division
+or remainder by zero is E0402. Constant folding follows the same rule: an
+expression that would overflow is left to fail at run time rather than folded to
+a wrapped value.
 
 Where wrap-around is intended -- hashes, random-number generators --
 `wrapping_add(a, b)`, `wrapping_sub(a, b)` and `wrapping_mul(a, b)` compute
-the two's-complement result.
+the two's-complement result at the width of their type.
+
+`shl(a, n)` and `shr(a, n)` count `n` modulo the width of the type. `shl` drops
+the bits that leave the type. `shr` brings in zeros for an unsigned type and
+copies of the sign for a signed one.
 
 ### 19.4 Floating-Point Semantics
 
@@ -1640,7 +1746,27 @@ IEEE 754 double-precision (for `f64`) and single-precision (for `f32`).
 Strings are immutable UTF-8 byte sequences. String operations that produce
 new strings allocate fresh memory. Comparison is bytewise.
 
+`slice(s, start, end)` uses byte offsets and excludes `end`. Both offsets
+are clamped to the range from zero to `len(s)`. The result includes only
+whole Unicode code points inside that range. Empty and reversed ranges
+produce `""`. For example, `slice("aéz", 0, 2)` returns `"a"`.
+
+`split(s, "")` gives the Unicode code points of `s`, one to a string, and
+`str_reverse(s)` puts them in reverse order.
+
+`repeat(s, count)` returns `""` for empty input or a nonpositive count.
+If the byte count including the terminator exceeds the signed addressable
+size of the target, evaluation stops with E0409.
+
+In `std.string`, `truncate_with` counts the suffix against its byte budget.
+`reverse_str` reverses Unicode code points. A combining mark is a separate
+code point, so reversing text can separate it from the preceding letter.
+
 ### 19.6 Runtime Errors
+
+Evaluating a checked index or arithmetic expression can stop a program
+even when its result is unused. Assigning the result to an unused binding
+does not suppress that check.
 
 An error at run time stops the program with exit code 101 and one
 diagnostic, the same on both backends:
@@ -1768,7 +1894,7 @@ primary     ::= INT_LIT
               | "(" expr { "," expr } ")"
               | "[" [ expr { "," expr } ] "]"
               | "|" params "|" expr
-              | "if" expr block [ "else" block ]
+              | if_expr
               | "when" expr "{" when_arms "}"
               | "await" expr
               | block
@@ -1777,6 +1903,7 @@ args        ::= [ expr { "," expr } ]
 field_inits ::= [ IDENT ":" expr { "," IDENT ":" expr } ]
 
 when_arms   ::= when_arm { "," when_arm }
+if_expr     ::= "if" expr block [ "else" ( if_expr | block ) ]
 when_arm    ::= pattern [ "if" expr ] "=>" expr
 pattern     ::= IDENT "." IDENT [ "(" bindings ")" ]
               | "some" "(" IDENT ")"
@@ -1836,9 +1963,9 @@ super   crate  where    as   ref   box   macro
 |------------|----------|-----------|---------------|
 | 1 (highest) | Postfix | `.field` `.method()` `[index]` `?` | Left |
 | 2 | Prefix | `-` (negate) `!` (not) | Right |
-| 3 | Multiplicative | `*` `/` `%` | Left |
-| 4 | Additive | `+` `-` | Left |
-| 5 | Cast | `to` | Left |
+| 3 | Cast | `to` | Left |
+| 4 | Multiplicative | `*` `/` `%` | Left |
+| 5 | Additive | `+` `-` | Left |
 | 6 | Comparison | `==` `!=` `<` `<=` `>` `>=` | Left, non-chaining |
 | 7 | Logical AND | `&&` | Left, short-circuit |
 | 8 (lowest) | Logical OR | `\|\|` | Left, short-circuit |

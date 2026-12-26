@@ -1,11 +1,14 @@
 # IRIS Stability Policy
 
-> **Current version: 1.0.0-rc2** — IRIS is pre-1.0 and evolving rapidly.
-> The current locked language/tooling surface is tracked in
-> [`current-language-lock.md`](current-language-lock.md).
+> **IRIS 1.1.0-rc6 is a release candidate.** The version comes from
+> [Cargo.toml](../Cargo.toml). See [known issues](known-issues.md) for open
+> limitations and [the original language lock](current-language-lock.md)
+> for the 1.0.0-rc1 baseline.
+
+The [RC6 verification guide](rc6-verification.md) describes how to test the current candidate and distinguish native execution from cross-compilation.
 
 This document defines the stability guarantees, deprecation process, and
-versioning discipline the project follows on the path to 1.0 and beyond.
+versioning discipline for release candidates and stable releases.
 
 ---
 
@@ -23,19 +26,72 @@ MAJOR.MINOR.PATCH
 | **MINOR** | New features, new builtins, new passes — fully backward-compatible |
 | **PATCH** | Bug fixes, performance improvements, documentation updates |
 
-### 1.0 release-candidate rules (current)
+### Release-candidate rules
 
-While the version is `1.0.0-rc.N`:
-
-- A later candidate (`1.0.0-rc1` to `1.0.0-rc2`) may correct syntax or semantics
+- A later candidate may correct syntax or semantics
   when required for safety or correctness.
 - Every breaking correction must be called out in `CHANGELOG.md` with a
   migration note.
-- Compatibility becomes the post-1.0 promise only when `1.0.0` is released.
+- The compatibility promise applies to stable releases.
 
-### Post-1.0 Rules
+## Final stabilization
 
-Once IRIS reaches `1.0.0`:
+**The feature freeze took effect on 18 December 2026 at 1.1.0-rc6.**
+It applies to every language tier through the 1.1 stable release. Defer new
+syntax, operators, types, language semantics, builtins, public standard
+library APIs and compiler options. Keep ownership checks universal.
+
+Prioritize incorrect compilation, crashes, memory management, concurrency,
+inconsistent diagnostics, backend differences, performance regressions and
+installation failures. Tests, documentation, release checks and internal
+repairs can proceed. Record the failure and add a regression test for each
+fix. If a necessary correctness fix changes previously accepted programs,
+document the old and new behavior, rationale and migration in the changelog
+and review the compatibility impact before changing a baseline.
+
+### Exception for thirteen library modules (2026-12-25)
+
+The project owner decided to extend `std.ais`, `std.evolve`, `std.kv`, `std.meta`,
+`std.meta_learning`, `std.ml`, `std.nn`, `std.reflect`, `std.rl`, `std.ros2`,
+`std.serial`, `std.tensor` and `std.uncertainty` before the stable release. New public
+functions and records are allowed in these modules only. Existing functions keep their
+names and signatures. The freeze still holds for the language, the builtins, the compiler
+options and every other module. The release waits until the additions have passed the
+same checks as the rest.
+
+### Second exception (2026-12-25)
+
+The project owner also decided to extend `std.ffi`, to add `std.telemetry`, and to shorten
+the time from starting a program to its first output. With them came the builtins
+`ffi_has`, `ffi_call_cell` and `clock_us`, and `ui_native_camera_timing` in `std.ui_protocol`.
+One correction changes results: an `f64` or `f32` argument of `ffi_call_*` and `rust_call_*`
+now reaches C as a `double` or `float` ([known issue #321](known-issues.md)). Nothing else
+may be added under this exception.
+
+Run the focused checks from the repository root.
+
+```sh
+cargo test --locked -p iris --test language_freeze --test stdlib_api --test diagnostic_quality --test ownership_lifetimes --test strict_record_ownership --test transactional_effects --test pkg_registry --test upgrade_logic
+```
+
+The [RC6 inventory](rc6-language.txt) records the lexer's reserved words and
+literals, punctuation tokens up to three characters, built-in completion
+names, registered effects, explained diagnostic codes, and the main options
+for `iris`, `iris run` and `iris build`. It pins the normalized digest of the
+[standard library signatures](stdlib-api.txt). The two tests compare live
+compiler data with these files. On a mismatch inspect the proposed output
+in `target/rc6-language.next.txt` or `target/stdlib-api.next.txt`. Keep the
+reviewed files unchanged when the difference is a regression.
+
+The inventory cannot detect every grammar or behavior change. Word probes
+use candidates from the lexer source. Contextual syntax, builtins outside
+the registries, diagnostic locations and execution results still require
+review and behavioral tests. Run the [candidate checks](#candidate-verification)
+and [platform checks](rc6-verification.md) on the proposed release revision.
+Track remaining evidence against the [stable promotion criteria](#evidence-for-stable-promotion).
+Passing the freeze checks alone does not promote a candidate.
+
+## Stable release rules
 
 - **All breaking changes require a MAJOR bump.**
 - Deprecated features survive for at least **two MINOR releases** before removal.
@@ -47,11 +103,10 @@ Once IRIS reaches `1.0.0`:
 
 Every language feature and API surface is categorized into one of three tiers:
 
-### Tier 1 — Locked for the current release candidate
+### Tier 1 — Compatibility target
 
-These features form the current compatibility target and are covered by the
-specification and corpus. RC correctness fixes may still require a documented
-change before 1.0.
+These features form the compatibility target. Each candidate needs test
+evidence for the features and platforms it claims to support.
 
 - Core syntax: `def`, inferred `val`/`var`, `if/else`, `while`, `for`, `when`
 - Scalar types: `i32`, `i64`, `f32`, `f64`, `bool`, `str`
@@ -76,7 +131,7 @@ syntax or semantics before stabilization.
 - Concurrency primitives: `channel<T>`, `spawn`, `par for`, `async/await`
 - Collections: `list<T>`, `map<K,V>`, deque, heap, queue, bitset
 - FFI: C, Python, Rust
-- Standard library modules (51 modules)
+- Standard library modules listed in the [embedded registry](../src/stdlib/mod.rs)
 - Package manager (`iris pkg`), including `publish`, `search` and `serve` (added 2026-10-21)
 - `--simd`, `--pgo-generate`/`--pgo-use`, binary ONNX with `--weights`, and
   `--emit python-ext` (rewritten 2026-10-21, see known issues #121-#128)
@@ -99,36 +154,62 @@ These features are available but subject to redesign or removal.
    compiler emits a warning: `warning[D001]: 'old_name' is deprecated, use
    'new_name' instead (will be removed in 0.X)`.
 2. **Grace period** — The deprecated feature continues to work for at least
-   two minor releases (post-1.0) or one minor release (pre-1.0).
+   two minor releases for stable versions or one minor release for candidates.
 3. **Remove** — The feature is removed. The compiler emits a hard error with a
    migration hint pointing to the replacement.
 
 ---
 
-## Roadmap to 1.0
+## Candidate verification
 
-The following milestones must be met before the `1.0.0` release:
+Run the [release workflow](../.github/workflows/release.yml) checks from the
+repository root with a Rust toolchain, a C compiler and the native linker available.
 
-| # | Milestone | Status |
-| --- | --------- | -------- |
-| 1 | All Tier 1 features pass fuzz testing (lexer, parser, lowerer, compiler) | Done |
-| 2 | Unit test coverage for all `src/` modules (≥200 unit tests) | Done (249) |
-| 3 | Language specification published (`SPEC.md`) | Done |
-| 4 | Benchmark regression CI with automated alerting | Done |
-| 5 | Stable C runtime (O(n log n) sort, no undefined behavior) | Done |
-| 6 | At least 1000 integration tests across all phases | Done (1135) |
-| 7 | Cross-platform CI: x86_64 + ARM64 on Linux, Windows, macOS | Done |
-| 8 | VS Code extension published on marketplace | Done |
-| 9 | Package registry for third-party packages | Done |
-| 10 | Security audit of FFI and filesystem operations | Done |
-| 11 | Complete CHANGELOG.md from 0.1.0 to current | Done |
-| 12 | At least 3 external contributors or reviewers | Done |
+```sh
+cargo check --locked --all-targets
+cargo test --locked --lib --test iris_corpus --test assert_location --test differential
+cargo test --locked --test diagnostic_quality --test runtime_errors --test stdlib_coverage --test stdlib_text_contracts --test stdlib_strict_effects
+cargo test --locked --test native_sandbox_security
+cargo test --locked --test ros2_live ros2_live_stdlib_contract -- --nocapture
+```
+
+The corpus runs positive examples natively. For portable examples both native
+and interpreted runs must succeed and agree on stdout. The native-only
+`test_adaptive.iris` is listed separately. Negative examples must fail with
+their expected diagnostic. Generated programs exercise combinations of
+features. Runtime tests compare the diagnostic code, source location and
+expected message on both backends. Standard library checks exercise text
+operations and flag new public functions without an asserting caller.
+Every registered module must compile under strict effects without unused
+effect warnings. Negative fixtures check that missing effects still fail.
+The ROS 2 contract needs a loadable bridge and a sourced ROS 2 installation.
+Check the test output for a skip on hosts without those dependencies.
+
+The tag must equal `v` followed by the manifest version. The workflow runs
+these checks on Linux before creating a GitHub release. Prerelease tags
+produce prereleases and skip stable extension and package publication.
+
+## Evidence for stable promotion
+
+Review these criteria against the exact revision being promoted. Record links
+to the results, platform and outstanding failures in the release notes.
+The automated candidate checks cover only part of this review.
+
+| Area | Evidence to review |
+| --- | --- |
+| Tier 1 | Fuzz results for the lexer, parser, lowerer and compiler |
+| Test coverage | Module coverage across `src/`, at least 200 unit tests and 1,000 integration tests |
+| Language contract | Published specification and changelog from 0.1.0 through this revision, including migration notes |
+| Performance | Benchmark comparisons against a recorded baseline and working regression alerts |
+| C runtime | Sort complexity review, sanitizer and runtime stress results |
+| Platforms | CI and installed binary checks for x86_64 and ARM64 on Linux, Windows and macOS |
+| Distribution | Published VS Code extension and a verified third-party package registry |
+| Security | FFI and filesystem audit findings and their resolution |
+| Review | Contributions or reviews from at least three external participants |
 
 ---
 
-## Compatibility Promise (Post-1.0)
-
-Once IRIS reaches 1.0, the following guarantee applies:
+## Stable release compatibility promise
 
 > **Any valid IRIS program that compiles and runs correctly under version X.Y.Z
 > will continue to compile and produce identical output under any version X.*.* 
@@ -157,4 +238,4 @@ If you believe a release introduced an unintentional breaking change:
 
 ---
 
-*This policy is itself versioned alongside the project. Last updated: 2026-03-13.*
+*This policy is versioned alongside the project. Updated 2026-12-18.*

@@ -1,6 +1,6 @@
 # IRIS
 
-**Intermediate Representation for Intelligent Systems** — Version `1.1.0-rc3`
+**Intermediate Representation for Intelligent Systems** — Version `1.1.0-rc6`
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Compiler](https://img.shields.io/badge/compiler-LLVM%2023.1.1%20%2B%20SSA%20IR-blueviolet.svg)](docs/REQUIREMENTS.md)
@@ -9,6 +9,8 @@
 IRIS is a statically typed, dual-backend programming language designed to build, train, verify, deploy, and safely evolve intelligent, concurrent, and cyber-physical software inside a single toolchain.
 
 ---
+
+**Language features are frozen at 1.1.0-rc6.** During [final stabilization](docs/STABILITY.md#final-stabilization), changes focus on correctness, compatibility, reliability and installation. New language features are deferred.
 
 ## Purpose
 
@@ -106,6 +108,8 @@ winget install EclipseSoftworks.IRIS
 scoop bucket add iris https://github.com/Eclipse-Softworks/scoop-bucket
 scoop install iris
 ```
+
+Package managers get finished releases only. For a release candidate, run the installer script with its tag (`-Version v1.1.0-rc6` on Windows, `--version v1.1.0-rc6` elsewhere) or build from source.
 
 Verify everything on your machine or install optional components (`wasm`, `ml`, `vscode`, `ui`, `toolchain`):
 
@@ -210,7 +214,7 @@ Run `iris --help` or `iris <command> --help` for full flags.
 | --- | --- |
 | **Build & Execute** | `iris run <file>`, `iris build <file> -o <out>`, `iris embedded <file> --target <t>`, `iris --emit <kind> <file>`, `iris repl` |
 | **Check, Test & Docs** | `iris test [file]`, `iris check [paths...]`, `iris watch <file>`, `iris fmt [file]`, `iris docs [file]`, `iris explain [code]` |
-| **Analysis & Interop** | `iris meta <file> [--emit-ir]`, `iris bindgen <header>`, `iris bench <file>`, `iris profile [file]` |
+| **Analysis & Interop** | `iris meta <file> [--emit-ir]`, `iris bindgen <header>`, `iris bench <file>`, `iris profile <file>` |
 | **Governed Evolution** | `iris evolve`, `iris evolve-search`, `iris evolve-live`, `iris evolve-serve`, `iris evolve-unrestricted --acknowledge-unsafe`, `iris service-daemon` |
 | **Projects, Packages & Setup** | `iris new <template> [name]`, `iris pkg <init\|add\|install\|publish\|search>`, `iris lsp`, `iris dap`, `iris doctor`, `iris bug-report <file>`, `iris setup`, `iris install`, `iris upgrade` |
 
@@ -228,14 +232,14 @@ python tools/verify_learning.py --iris target/release/iris.exe
 
 ### Showcase Projects ([projects/](projects/README.md))
 
-The `projects/` workspace includes 37 standalone applications and benchmarks across cyber-physical autonomy, AI/ML, networking, security, and systems:
+The `projects/` workspace includes more than 50 applications across cyber-physical autonomy, AI/ML, networking, security, and systems:
 
 | Domain | Highlighted Projects |
 | --- | --- |
-| **Self-Evolving & Adaptive Systems** | [`autonomous_deep_space_probe`](projects/autonomous_deep_space_probe/README.md), [`continuous_background_learning`](projects/continuous_background_learning/README.md), [`autonomous_evolution_lab`](projects/autonomous_evolution_lab/README.md), [`algorithmic_code_evolution`](projects/algorithmic_code_evolution/README.md), `self_upgrading_service`, `autonomous_organism` |
-| **Robotics & Embedded Control** | [`quadrotor_autopilot`](projects/quadrotor_autopilot/README.md), [`turtlesim_autopilot`](projects/turtlesim_autopilot/README.md), [`robotic_actuator_control`](projects/robotic_actuator_control/README.md), [`realtime_embedded_actuator`](projects/realtime_embedded_actuator/README.md), `lifecycle_sensor_fusion`, `autonomous_drone_hunter`, `uno_controls` |
+| **Self-Evolving & Adaptive Systems** | [`autonomous_deep_space_probe`](projects/autonomous_deep_space_probe/README.md), [`continuous_background_learning`](projects/continuous_background_learning/README.md), [`autonomous_evolution_lab`](projects/autonomous_evolution_lab/README.md), [`algorithmic_code_evolution`](projects/algorithmic_code_evolution/README.md), `self_upgrading_service`, [`autonomous_organism`](projects/autonomous_organism/README.md) |
+| **Robotics & Embedded Control** | [`quadrotor_autopilot`](projects/quadrotor_autopilot/README.md), [`turtlesim_autopilot`](projects/turtlesim_autopilot/README.md), [`robotic_actuator_control`](projects/robotic_actuator_control/README.md), [`realtime_embedded_actuator`](projects/realtime_embedded_actuator/README.md), `lifecycle_sensor_fusion`, [`search_rescue_drone`](projects/search_rescue_drone/README.md), `uno_controls` |
 | **AI, Scientific & Simulation** | [`quantum_simulator`](projects/quantum_simulator/README.md), [`artificial_life_ecosystem`](projects/artificial_life_ecosystem/README.md), `llm_agent`, `model_gateway`, `multimodal_ai_orchestrator`, `learning_service`, `learning_scheduler`, `navier_stokes`, `chaotic_discovery` |
-| **Networking, Security & Tooling** | [`intrusion_detection_system`](projects/intrusion_detection_system/README.md), [`cyber_operations_center`](projects/cyber_operations_center/README.md), [`jit_superoptimizer`](projects/jit_superoptimizer/README.md), `async_gateway`, `ledger`, `job_pipeline`, `cli_tools` |
+| **Networking, Security & Tooling** | [`intrusion_detection_system`](projects/intrusion_detection_system/README.md), [`cyber_operations_center`](projects/cyber_operations_center/README.md), [`jit_superoptimizer`](projects/jit_superoptimizer/README.md), `async_gateway`, `ledger`, `cli_tools` |
 
 ---
 
@@ -268,7 +272,8 @@ cargo clippy --all-targets -- -D warnings
 | [docs/getting-started.md](docs/getting-started.md) | Building, `iris doctor`, project scaffolding, and editor workflow |
 | [docs/direction.md](docs/direction.md) | Vision, priorities, and design rationale for IRIS |
 | [docs/language-reference.md](docs/language-reference.md) | Concise syntax, types, collections, concurrency, and CLI quick reference |
-| [docs/BOOK.md](docs/BOOK.md) / [docs/SPEC.md](docs/SPEC.md) | Language book and formal specification |
+| [Language book](docs/BOOK.md) · [Offline reader](docs/The-IRIS-Programming-Language.html) · [Build the book](docs/book/README.md) | Open the downloaded HTML in a browser for search, chapter navigation and copyable code. |
+| [docs/SPEC.md](docs/SPEC.md) | Formal language specification |
 | [docs/stdlib-reference.md](docs/stdlib-reference.md) | Standard library modules and functions |
 | [docs/governed-evolution.md](docs/governed-evolution.md) | 7 verification gates, safety constitutions, audit logs, and ORC hot-swapping |
 | [docs/embedded.md](docs/embedded.md) | Allocation-free microcontroller targets and proof manifests |

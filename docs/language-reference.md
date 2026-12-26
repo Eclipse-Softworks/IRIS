@@ -62,7 +62,7 @@ Statements are separated by semicolons `;` when they appear inside blocks and ar
 | `option<T>`            | Nullable wrapper (`some(v)` / `none`)        |
 | `result<T, E>`         | Success/error wrapper (`ok(v)` / `err(e)`)   |
 | `(T1, T2, ...)`        | Tuple                                        |
-| `[T; N]`               | Fixed-size array                             |
+| `[T; N]`               | Fixed-size array (a value: assigning or passing one copies it) |
 | `tensor<f32, [M, N]>`  | Multi-dimensional tensor                     |
 
 ### Type aliases
@@ -92,6 +92,14 @@ var counter = 0
 counter = counter + 1
 ```
 
+A name lasts until the end of the block that declares it. An inner `val` or
+`var` of the same name is another variable; the outer one is back when the
+block ends.
+
+A value that owns memory (`str`, lists, maps, most records) moves when it is
+assigned, passed, pushed or sent: `h.name = s` leaves `s` unusable (E0382).
+Write `s.clone()` to keep both.
+
 ---
 
 ## Functions
@@ -106,12 +114,15 @@ pub def add(a: i64, b: i64) -> i64 {
 - Parameters have the form `name: type`.
 - Return type follows `->`.
 - Explicit `return expr` exits immediately and is used in entrypoints and examples; omitting it lets the final expression serve as a tail return value.
+- A function returning `unit` (`-> unit`, or no `->` at all) gives back no value: its final expression, such as `println(s)` or an `if` of calls, runs for its effect, with or without a `;`.
 
 ### Async functions
 
 ```iris
-async def fetch(url: str) -> str {
-    return await http_get(url)
+bring std.http
+
+async def page(url: str) -> str {
+    when await http_fetch_async(url) { ok(r) => r.body, err(e) => "failed: " + e }
 }
 ```
 
@@ -125,7 +136,10 @@ async def fetch(url: str) -> str {
 val label = if score > 0.5 { "positive" } else { "negative" }
 ```
 
-`if` is an expression — both branches must have the same type.
+`if` is an expression. Used as a value it needs an `else` (E0119), and both
+branches must have the same type. Branches of two record types give a trait
+object, when exactly one trait fits both; otherwise that is E0208. When nothing
+uses the value, the branches may differ.
 
 ### while
 
@@ -185,6 +199,61 @@ val value = when my_result {
     err(e) => { print(e); 0 }
 }
 ```
+
+Payloads can contain nested patterns, including literals and variants such
+as `ok(some(7))` and `Op.Bin(Kind.Add, a, b)`. The first matching arm whose
+guard passes wins. Here the second arm handles the remaining binary operations.
+
+```iris
+val total = when op {
+    Op.Bin(Kind.Add, a, b) => a + b,
+    Op.Bin(_, a, b) => a * b,
+    Op.Leaf(v) => v,
+}
+```
+
+A `when` must handle every value the type can have; otherwise it is E0210, and
+the message names a missing one. A guard does not count, as it may be false.
+
+Patterns:
+
+| Pattern | Matches |
+| --- | --- |
+| `7`, `-1`, `"a"`, `'x'`, `true` | that value |
+| `1..=9`, `0.5..=1.5` | a range |
+| `LIMIT`, `lib.LIMIT` | the value of a constant |
+| `n`, `_` | anything; `n` names it |
+| `n @ 1..=9` | the pattern, and names the value |
+| `A \| B` | either; both sides must name the same variables |
+| `some(p)`, `ok(p)`, `Shape.Circle(p)` | the variant, and `p` its payload |
+| `Point { x: 0, y }` | a record; fields left out are not looked at |
+| `(p, q)` | a tuple |
+| `[]`, `[a, b]`, `[first, ..rest]` | a list or array by its length |
+
+A capitalised name that is no variant or constant is E0100, not a new variable:
+a misspelt constant would match everything.
+
+`if let`, `while let` and `val` take the same patterns:
+
+```iris
+if let some((name, n)) = entry { println(f"{name}: {n}") }
+val (a, b) = pair
+val some(first) = maybe     // stops with E0406 when `maybe` is none
+```
+
+### defer
+
+```iris
+def copy(from: str, to: str) {
+    val file = open(from)
+    defer close(file)
+    // ...
+}
+```
+
+A `defer` runs when the block it is in ends: at its last line, or by `return`,
+`break`, `continue` or `?`. In a loop it runs on every pass. One that was not
+reached does not run. Several run last first.
 
 ### return (early exit)
 
@@ -276,6 +345,22 @@ val pos = find(s, "ll")            // some(2)
 val msg = format("x={}, y={}", x, y)
 ```
 
+An f-string interpolates any expression, and a `:` after it gives either a
+type to convert to or a format:
+
+```iris
+f"{x:.2f}"      // two decimals: 1.23
+f"{x:8.2f}"     // the same, in a field eight characters wide
+f"{n:>6}"       // to the right of six characters; `<` left, `^` centred
+f"{n:06}"       // filled with zeros, after any minus sign
+f"{name:<12}"   // text to the left of twelve characters
+f"{n:f64}"      // a type converts, as `n to f64` does
+```
+
+A width with no alignment puts a number to the right and anything else to the
+left. Widths count characters, not bytes. A format the compiler cannot read,
+or anything else left after the expression, is a parse error.
+
 ---
 
 ## Records and Enums
@@ -292,6 +377,18 @@ def make_point(x: f64, y: f64) -> Point {
 val p = make_point(1.0, 2.0)
 val dist = sqrt(p.x * p.x + p.y * p.y)
 ```
+
+A record can be generic. Its literal needs no type arguments: the values of the
+fields decide them, and every field is checked against them.
+
+```iris
+record Node[T] { value: T, kids: list<Node<T>> = list() }
+
+val tree = Node { value: 1, kids: [Node { value: 2 }] }
+```
+
+A record can contain itself inside an `option`, a `list` or a `map`, as `Node`
+does. One that directly holds itself could never be finished, and is E0131.
 
 ### Enums (choice)
 
@@ -363,6 +460,23 @@ val clamp = |x: i64, lo: i64, hi: i64| {
 
 Closures capture variables from their enclosing scope.
 
+A function can return a closure, and the result of a call can be called
+directly. A `(` that starts a new line begins a new expression instead.
+
+```iris
+def adder(n: i64) -> |i64| -> i64 {
+    return |x: i64| x + n
+}
+
+val seven = adder(3)(4)    // 7
+```
+
+A closure takes exactly its parameters: `adder(3)(4, 5)` is error E0109.
+
+A closure kept in a field, a list or program state is called where it is:
+`(button.action)(1)`, `steps[0](x)`. A function is a value too, also one of a
+brought file: `list_map(xs, lib.twice)`.
+
 ---
 
 ## Traits and Impls
@@ -383,6 +497,40 @@ impl Shape for Circle {
 val c = Circle { radius: 5.0 }
 val a = c.area()
 ```
+
+An `impl` must have the methods of its trait, with the same parameters and
+result; the compiler compares them where the `impl` is written.
+
+Methods need no trait. Arguments can be named and have defaults, and a method
+can be called as a function, `grow(&mut c, 2.0)`. `Self` is the type of the
+`impl`. A method without `self` is called on the type:
+
+```iris
+impl Circle {
+    def unit() -> Self { return Self { radius: 1.0 } }
+    def grow(self: &mut Self, by: f64 = 1.0) { self.radius += by }
+}
+
+var c = Circle.unit()
+c.grow(by = 2.0)
+```
+
+An `impl` can be for a generic type, for every `T` or for one, and a method can
+have type parameters of its own:
+
+```iris
+impl Box[T] { def map[U](self: &Box<T>, f: &|T| -> U) -> Box<U> { ... } }
+impl[T] Named for Box<T> { ... }
+impl Box[str] { ... }
+```
+
+`dyn Trait` holds any type that implements the trait. A method that takes or
+returns `Self`, other than as its receiver, cannot be called through it (E0117).
+
+If both `left.iris` and `right.iris` declare a trait called `Measure`, use
+`dyn left.Measure` or `dyn right.Measure` to select one. A local declaration
+of `Measure` takes precedence. Without one, the bare name `dyn Measure` is
+ambiguous (E0108) in either import order.
 
 ---
 
@@ -437,6 +585,10 @@ Available stdlib modules: `math`, `string`, `fmt`, `set`, `queue`, `heap`, `dequ
 bring "path/to/other.iris"
 ```
 
+Only `pub` items can be used: `area(c)` or, with the file's name,
+`other.area(c)`. A private one is E0100, or E0111 for a type. Inside the brought
+file its own names come first, whatever the program calls its own.
+
 ---
 
 ## Builtins
@@ -445,10 +597,10 @@ bring "path/to/other.iris"
 
 | Function         | Signature                  | Description                          |
 |------------------|----------------------------|--------------------------------------|
-| `print(v)`       | `(any) -> unit`            | Print value with newline             |
+| `print(v)`       | `(any) -> unit`            | Print the value's text (as `to_str` gives it) and a newline |
 | `read_line()`    | `() -> str`                | Read a line from stdin               |
-| `read_i64()`     | `() -> i64`                | Read an integer from stdin           |
-| `read_f64()`     | `() -> f64`                | Read a float from stdin              |
+| `read_i64()`     | `() -> i64`                | Read a line as an integer; 0 if it is not one |
+| `read_f64()`     | `() -> f64`                | Read a line as a float; 0 if it is not one    |
 
 ### Math
 
@@ -472,11 +624,11 @@ bring "path/to/other.iris"
 
 | Function                      | Signature                        | Description              |
 |-------------------------------|----------------------------------|--------------------------|
-| `len(s)`                      | `(str) -> i64`                   | String length            |
+| `len(x)`                      | `(str \| list<T> \| map<K, V>) -> i64` | Bytes of a string, elements of a list, entries of a map |
 | `concat(a, b)`                | `(str, str) -> str`              | Concatenate              |
-| `to_str(v)`                   | `(any) -> str`                   | Convert to string        |
-| `to_upper(s)` / `to_lower(s)` | `(str) -> str`                   | Case conversion          |
-| `trim(s)`                     | `(str) -> str`                   | Strip whitespace         |
+| `to_str(v)`                   | `(any) -> str`                   | The value's text (below) |
+| `to_upper(s)` / `to_lower(s)` | `(str) -> str`                   | Case of ASCII letters; other characters unchanged |
+| `trim(s)`                     | `(str) -> str`                   | Strip ASCII whitespace (space, `\t`, `\n`, `\r`, `\v`, `\f`) |
 | `repeat(s, n)`                | `(str, i64) -> str`              | Repeat string            |
 | `contains(s, sub)`            | `(str, str) -> bool`             | Substring check          |
 | `starts_with(s, p)`           | `(str, str) -> bool`             | Prefix check             |
@@ -486,6 +638,18 @@ bring "path/to/other.iris"
 | `split(s, delim)`             | `(str, str) -> list<str>`        | Split string            |
 | `join(lst, delim)`            | `(list<str>, str) -> str`        | Join strings            |
 | `format(fmt, ...)`            | `(str, ...) -> str`              | Format string (`{}`)    |
+
+The text of a value is the same on both backends, whether from `to_str`,
+`print`, `format` or an f-string. A string inside a container is quoted:
+`[1, 2]`, `["a", "b"]`, `(1, "t")`, `some("x")`, `err("bad")`. A map's keys
+are kept as text, so they are quoted and come in the order of that text:
+`{"10": "ten", "2": "two"}`. A float with no fraction shows none (`1.0` is
+`1`). A record, a choice and a fixed-size array have a text form, alone or
+inside any container: `P { x: 1, s: "a" }`, `Mode.Busy`, `M.Pair("a", 1.5)`,
+`[1, 2, 3]`. A record or choice is named as the program writes it, without the
+module prefix or the generic arguments. A function and a handle (channel,
+task, weak reference, atomic, mutex) have no text form: showing a value that
+holds one is error E0202, which names that part.
 
 ### Lists
 
@@ -497,7 +661,7 @@ bring "path/to/other.iris"
 | `list_len(lst)`         | `(list<T>) -> i64`               | Length                   |
 | `list_get(lst, i)`      | `(list<T>, i64) -> T`            | Get by index             |
 | `list_set(lst, i, v)`   | `(list<T>, i64, T) -> unit`      | Set by index             |
-| `list_sort(lst)`        | `(list<i64>) -> list<i64>`       | Sort (ascending)         |
+| `list_sort(lst)`        | `(list<T>) -> unit`              | Sort in place, ascending; `T` a number, `bool` or `str` |
 | `list_concat(a, b)`     | `(list<T>, list<T>) -> list<T>`  | Concatenate lists        |
 | `list_slice(lst, lo, hi)`| `(list<T>, i64, i64) -> list<T>` | Sublist               |
 | `list_contains(lst, v)` | `(list<T>, T) -> bool`           | Membership check         |
@@ -531,6 +695,22 @@ bring "path/to/other.iris"
 |----------------|----------------------------------------------------|
 | `panic(msg)`   | Abort with an error message                        |
 | `assert(cond)` | Panic if condition is false                        |
+| `static_assert(cond, msg?)` | Check `cond` when the program compiles; a false one is error E0130. Nothing runs. `const_assert` is the same |
+
+`static_assert` goes inside a function (any function: it is checked whether or
+not the function runs). Its condition may use literals, `const` values and
+`const def` calls; a value only known at run time is E0130, so check it with
+`assert`.
+
+```iris
+const WORDS: i64 = 4
+const SLOTS: i64 = WORDS * 4
+
+def main() -> i64 {
+    static_assert(SLOTS % 8 == 0, "SLOTS must be a multiple of 8")
+    return 0
+}
+```
 
 ---
 

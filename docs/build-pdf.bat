@@ -1,5 +1,16 @@
 @echo off
 setlocal
+cd /d "%~dp0.." || exit /b 1
+if /i "%~1"=="--latex" goto latex
+if not exist "docs\book\node_modules\markdown-it" (
+  echo Run npm ci --prefix docs/book to enable the HTML and PDF reader build.
+  echo Falling back to the original Pandoc and XeLaTeX build.
+  goto latex
+)
+node docs\book\build.mjs
+exit /b %errorlevel%
+
+:latex
 
 if exist "%LOCALAPPDATA%\Pandoc\pandoc.exe" set "PATH=%LOCALAPPDATA%\Pandoc;%PATH%"
 if exist "%LOCALAPPDATA%\Programs\MiKTeX\miktex\bin\x64\xelatex.exe" set "PATH=%LOCALAPPDATA%\Programs\MiKTeX\miktex\bin\x64;%PATH%"
@@ -25,7 +36,7 @@ pandoc -s docs\BOOK.md -o "docs\The-IRIS-Programming-Language.tex" ^
   -V documentclass=book -V classoption=oneside ^
   -V "title=The IRIS Programming Language" ^
   -V "author=Moon9t" ^
-  -V "date=November 2026" ^
+  -V "date=December 2026" ^
   -V "lang=en"
 
 if %errorlevel% neq 0 (
