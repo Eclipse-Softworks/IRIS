@@ -54,6 +54,10 @@ def build(name, shim, sanitize):
                 "-luser32", "-lcrypt32", "-ldbghelp", "-lole32", "-lwinhttp", "-lpsapi"]
     else:
         cmd += ["-pthread", "-lm", "-ldl"]
+        if sanitize:
+            # onnxruntime throws C++ exceptions. AddressSanitizer looks up __cxa_throw when
+            # the program starts, so a C program has to load the C++ library by itself.
+            cmd += ["-Wl,--no-as-needed", "-lstdc++"]
     subprocess.run(cmd, check=True, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return exe
 
@@ -81,7 +85,9 @@ def run(exe, mode, cycles, sanitize, telemetry=False):
     report = re.search(r"IRIS_MEM_REPORT: total_allocs=(\d+) total_freed=(\d+) .*retained_bytes=(\d+) rc_live=(\d+)", text)
     if (result.returncode or "Sanitizer" in text or "CHECK failed" in text or not report
             or report[1] != report[2] or report[3] != "0" or report[4] != "0"):
-        raise RuntimeError(f"{log.name} failed ({result.returncode})\n{text[-2500:]}")
+        first = max(0, min((i for i in (text.find("Sanitizer"), text.find("CHECK failed")) if i >= 0), default=0) - 200)
+        shown = text[first:first + 2500] + ("\n...\n" + text[-1500:] if len(text) > first + 2500 else "")
+        raise RuntimeError(f"{log.name} failed ({result.returncode})\n{shown}")
     data = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", text)}
     data["ort_errors"] = text.count("iris: ORT")
     return data
