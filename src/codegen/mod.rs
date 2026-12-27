@@ -1,4 +1,5 @@
 pub mod app_bundle;
+mod array_lanes;
 mod borrowed_reads;
 pub mod build;
 pub mod cuda;
@@ -27,6 +28,7 @@ mod llvm_runtime_decls;
 
 pub mod onnx;
 pub mod onnx_binary;
+mod packed_choices;
 pub(crate) mod parts;
 pub mod pgo;
 pub mod printer;

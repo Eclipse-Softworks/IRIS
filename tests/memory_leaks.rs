@@ -1400,3 +1400,44 @@ fn target_takedown_strict_ownership_zero_leaks() {
         "target_takedown reported memory leaks:\n{combined}"
     );
 }
+
+/// Freeing a value frees its parts. For a long chain that may not take a call inside a call
+/// for each link: records, options and choices, with compact nodes and without.
+#[test]
+fn long_chains_are_freed_without_a_deep_stack() {
+    let src = r#"
+choice Chain { Done, Link(i64, Chain) }
+choice Listed { Done, Link(i64, Listed) }
+record Cell { number: i64, next: option<Cell> }
+
+def compact(n: i64) -> i64 {
+    var all = Chain.Done
+    for i in 0..n { all = Chain.Link(i, all) }
+    return when all { Chain.Done => -1, Chain.Link(first, rest) => first }
+}
+
+def ordinary(n: i64) -> i64 {
+    var all = Listed.Done
+    for i in 0..n { all = Listed.Link(i, all) }
+    val kept: list<Listed> = list()
+    push(kept, all)
+    return len(kept)
+}
+
+def records(n: i64) -> i64 {
+    var all = Cell { number: 0, next: none }
+    for i in 1..n { all = Cell { number: i, next: some(all) } }
+    return all.number
+}
+
+def main() -> i64 {
+    for _ in 0..3 {
+        assert(compact(300000) == 299999)
+        assert(ordinary(300000) == 1)
+        assert(records(300000) == 299999)
+    }
+    return 0
+}
+"#;
+    assert_native_ok("long_chains", src, true);
+}

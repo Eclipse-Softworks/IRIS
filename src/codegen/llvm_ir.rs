@@ -240,6 +240,8 @@ thread_local! {
     /// a source-location marker before each located IR instruction, which
     /// `debug_info::attach_debug_info` turns into `!dbg` metadata.
     static EMIT_DEBUG_LOCATIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while a program is written whose `main` is added afterwards.
+    static WHOLE_PROGRAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Results of the function being emitted that have a slot reserved in its
     /// entry block for a fixed array copied out of a container (`%ubx_v<id>`).
     /// See `unbox_ptr_to_result`.
@@ -691,7 +693,10 @@ pub(crate) fn emit_llvm_ir_for_named_eval_with_target(
     target: Option<&str>,
 ) -> Result<String, CodegenError> {
     // Get the base LLVM IR (no binary wrapper — we'll add our own).
-    let mut base = emit_llvm_ir_impl(module, None, target)?;
+    WHOLE_PROGRAM.set(entry_name.is_none());
+    let base = emit_llvm_ir_impl(module, None, target);
+    WHOLE_PROGRAM.set(false);
+    let mut base = base?;
 
     // Find the entry function, or the one that gives its result as text.
     let mut print_result = true;
@@ -1040,6 +1045,16 @@ fn emit_llvm_ir_impl(
         None => native_target_triple(),
     };
     let layout = target_data_layout(triple);
+    // What a debugger shows, and what other code calls, has to be an ordinary value.
+    let on_its_own = WHOLE_PROGRAM.get() || for_binary.is_some();
+    let common = ["x86_64", "aarch64", "arm64"]
+        .iter()
+        .any(|a| triple.starts_with(a))
+        && !triple.contains("-none");
+    super::packed_choices::start_module(
+        module,
+        on_its_own && common && !EMIT_DEBUG_LOCATIONS.get(),
+    );
 
     // ── Header ────────────────────────────────────────────────────────────
     writeln!(out, "; IRIS Complete LLVM IR — phase 49")?;
@@ -1325,6 +1340,7 @@ fn emit_llvm_ir_impl(
 
     // ── Runtime declarations ──────────────────────────────────────────────
     emit_runtime_declares(&mut out, for_binary.is_some() && !is_wasm)?;
+    super::packed_choices::write_helpers(&mut out)?;
     // LLVM's AArch64 backend rejects coldcc during instruction selection.
     // Keep the cold attribute everywhere, using the special ABI only on x64.
     emit_checked_helpers(
@@ -1545,6 +1561,7 @@ fn emit_llvm_ir_impl(
                 &mut out,
             )?;
         }
+        let start = out.len();
         emit_function_ir_with_name(
             func,
             llvm_name,
@@ -1559,6 +1576,7 @@ fn emit_llvm_ir_impl(
             module,
             &mut out,
         )?;
+        super::packed_choices::unroll_recursion(func, llvm_name, start, &mut out);
     }
 
     // ── Spawn trampolines ─────────────────────────────────────────────────
@@ -2849,6 +2867,12 @@ fn emit_function_body(
         versioned_loops.retain(|_, p| p.aux_lag.is_none());
     }
     let bounded_scalar_arrays = find_bounded_scalar_arrays(func, &scalar_arrays, &consts);
+    // A debugger shows every element when its line has run.
+    let array_lanes = if EMIT_DEBUG_LOCATIONS.with(std::cell::Cell::get) {
+        HashMap::new()
+    } else {
+        super::array_lanes::find(func, &scalar_arrays)
+    };
     let counted_push_loops = find_counted_push_loops(
         func,
         &consts,
@@ -2988,6 +3012,7 @@ fn emit_function_body(
         .unwrap_or(&empty_stack_structs);
     // A debugger shows a variable by the value it had, so nothing is left out
     // then. The steps of an async function keep their values elsewhere.
+    let packed = super::packed_choices::plan(func);
     let field_writes =
         if EMIT_DEBUG_LOCATIONS.with(std::cell::Cell::get) || func.name.starts_with("__poll_") {
             super::field_writes::FieldWrites::default()
@@ -3003,6 +3028,7 @@ fn emit_function_body(
         let blabel = block_label(block.name.as_deref(), block.id);
         writeln!(out, "{}:", blabel)?;
         if block.id == func.blocks()[0].id {
+            packed.enter(out)?;
             if wrapper_spec.is_none()
                 && needs_loc_slot(module, func, &scalar_arrays, &unboxed_map_gets)
             {
@@ -3584,6 +3610,19 @@ fn emit_function_body(
                 panic_emitted = true;
             }
 
+            if let Some(role) = array_lanes.get(&(block.id, instr_idx)) {
+                super::array_lanes::emit(
+                    role,
+                    instr,
+                    instr_loc,
+                    func,
+                    out,
+                    &|id| llvm_val(id, &consts, func),
+                    &mut gep_counter,
+                )?;
+                continue;
+            }
+
             if let Some(write) = field_writes.writes.get(&(block.id, instr_idx)) {
                 let index = match write.place {
                     super::field_writes::Place::Element { index, .. } => Some(coerce_to_type(
@@ -3610,6 +3649,13 @@ fn emit_function_body(
                     instr_loc,
                     &mut gep_counter,
                 )?;
+                continue;
+            }
+
+            let mut coerce = |v: ValueId, ty: &str, out: &mut String| {
+                coerce_to_type(v, ty, &consts, func, &emitted_types, &mut gep_counter, out)
+            };
+            if packed.emit(func, block, instr_idx, &mut coerce, out)? {
                 continue;
             }
 
