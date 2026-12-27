@@ -312,10 +312,13 @@ fn needs_regular_code(
                 64
             };
             let known = parse_lin_const(*rhs, consts).is_some_and(|by| (0..width).contains(&by));
+            // Whether two bytes are the same does not ask for their sign.
+            let same = matches!(op, BinOp::CmpEq | BinOp::CmpNe)
+                && func.value_type(*lhs) == Some(&IrType::Scalar(DType::U8));
             matches!(op, BinOp::Pow | BinOp::FloorDiv | BinOp::Min | BinOp::Max)
                 || (matches!(op, BinOp::Shl | BinOp::Shr) && !known)
-                || other_int(ty)
-                || func.value_type(*lhs).is_some_and(other_int)
+                || (other_int(ty) && !same)
+                || (func.value_type(*lhs).is_some_and(other_int) && !same)
         }
         // A byte becomes a wider number without any check.
         IrInstr::Cast {
@@ -568,7 +571,9 @@ pub(super) struct VersionedListAccess {
 pub(super) struct VersionedLoopDiamond {
     cond: ValueId,
     then_id: BlockId,
-    else_id: BlockId,
+    /// `None` for an `if` without `else`: the body itself goes on to `merge_id`.
+    else_id: Option<BlockId>,
+    else_args: Vec<ValueId>,
     merge_id: BlockId,
 }
 
@@ -591,6 +596,8 @@ pub(super) struct VersionedLoopPlan {
     pub(super) wrap_add_iv_next: bool,
     pub(super) lists: Vec<(ValueId, u8)>,
     pub(super) accesses: Vec<VersionedListAccess>,
+    /// What the limit, the step and `bounded_inputs` may be at most.
+    pub(super) bound: i64,
     pub(super) bounded_inputs: Vec<ValueId>,
     pub(super) has_list_set: bool,
     pub(super) diamond: Option<VersionedLoopDiamond>,
@@ -599,6 +606,9 @@ pub(super) struct VersionedLoopPlan {
     pub(super) gc_edge_exit: Option<GcEdgeExit>,
 }
 
+/// How far a loop may count for its numbers to need no check. The farthest is tried first;
+/// a loop that multiplies has to stay nearer, so that no result is above `VERSIONED_ABS_MAX`.
+const VERSIONED_BOUNDS: [i64; 3] = [1 << 40, 2_000_000_000, VERSIONED_BOUND_MAX];
 const VERSIONED_BOUND_MAX: i64 = 100_000_000;
 const VERSIONED_ABS_MAX: u128 = 4_000_000_000_000_000_000;
 
@@ -1028,6 +1038,40 @@ pub(super) fn find_versioned_list_loops(
     phi_casts: &HashMap<(BlockId, usize, BlockId), String>,
     panic_blocks: &HashSet<BlockId>,
 ) -> HashMap<BlockId, VersionedLoopPlan> {
+    let mut found = HashMap::new();
+    for bound in VERSIONED_BOUNDS {
+        let mut too_far = false;
+        for (at, plan) in versioned_list_loops_up_to(
+            bound,
+            &mut too_far,
+            func,
+            consts,
+            emitted_types,
+            preds,
+            phi_casts,
+            panic_blocks,
+        ) {
+            found.entry(at).or_insert(plan);
+        }
+        if !too_far {
+            break;
+        }
+    }
+    found
+}
+
+/// `too_far` tells that a loop was refused only because `bound` is large.
+#[allow(clippy::too_many_arguments)]
+fn versioned_list_loops_up_to(
+    bound: i64,
+    too_far: &mut bool,
+    func: &IrFunction,
+    consts: &HashMap<ValueId, String>,
+    emitted_types: &HashMap<ValueId, String>,
+    preds: &HashMap<BlockId, Vec<BlockId>>,
+    phi_casts: &HashMap<(BlockId, usize, BlockId), String>,
+    panic_blocks: &HashSet<BlockId>,
+) -> HashMap<BlockId, VersionedLoopPlan> {
     let block_map: HashMap<BlockId, &crate::ir::IrBlock> =
         func.blocks().iter().map(|b| (b.id, b)).collect();
     let mut def_block: HashMap<ValueId, BlockId> = HashMap::new();
@@ -1096,45 +1140,55 @@ pub(super) fn find_versioned_list_loops(
                 else_args: de_args,
             }) if dt_id != de_id
                 && dt_args.is_empty()
-                && de_args.is_empty()
                 && !panic_blocks.contains(dt_id)
                 && !panic_blocks.contains(de_id)
                 && preds
                     .get(dt_id)
-                    .is_some_and(|ps| ps.as_slice() == [*body_id])
-                && preds
-                    .get(de_id)
                     .is_some_and(|ps| ps.as_slice() == [*body_id]) =>
             {
-                let (Some(&t_blk), Some(&e_blk)) = (block_map.get(dt_id), block_map.get(de_id))
-                else {
+                let Some(&t_blk) = block_map.get(dt_id) else {
                     continue;
                 };
-                if !t_blk.params.is_empty() || !e_blk.params.is_empty() {
+                if !t_blk.params.is_empty() {
                     continue;
                 }
-                let (
-                    Some(IrInstr::Br {
-                        target: tm,
-                        args: t_br_args,
-                    }),
-                    Some(IrInstr::Br {
-                        target: em,
-                        args: e_br_args,
-                    }),
-                ) = (t_blk.instrs.last(), e_blk.instrs.last())
+                let Some(IrInstr::Br {
+                    target: tm,
+                    args: t_br_args,
+                }) = t_blk.instrs.last()
                 else {
                     continue;
                 };
-                if tm != em || panic_blocks.contains(tm) {
+                let (else_id, else_from, e_br_args) = if de_id == tm {
+                    (None, *body_id, de_args)
+                } else {
+                    let Some(&e_blk) = block_map.get(de_id) else {
+                        continue;
+                    };
+                    let Some(IrInstr::Br {
+                        target: em,
+                        args: e_br_args,
+                    }) = e_blk.instrs.last()
+                    else {
+                        continue;
+                    };
+                    let alone = preds
+                        .get(de_id)
+                        .is_some_and(|ps| ps.as_slice() == [*body_id]);
+                    if tm != em || !alone || !de_args.is_empty() || !e_blk.params.is_empty() {
+                        continue;
+                    }
+                    (Some(*de_id), *de_id, e_br_args)
+                };
+                if panic_blocks.contains(tm) {
                     continue;
                 }
                 let Some(m_blk) = block_map.get(tm).copied() else {
                     continue;
                 };
-                let merge_preds_ok = preds
-                    .get(tm)
-                    .is_some_and(|ps| ps.len() == 2 && ps.contains(dt_id) && ps.contains(de_id));
+                let merge_preds_ok = preds.get(tm).is_some_and(|ps| {
+                    ps.len() == 2 && ps.contains(dt_id) && ps.contains(&else_from)
+                });
                 if !merge_preds_ok
                     || t_br_args.len() != m_blk.params.len()
                     || e_br_args.len() != m_blk.params.len()
@@ -1143,7 +1197,7 @@ pub(super) fn find_versioned_list_loops(
                 }
                 let merge_casts = (0..m_blk.params.len()).any(|pi| {
                     phi_casts.contains_key(&(*tm, pi, *dt_id))
-                        || phi_casts.contains_key(&(*tm, pi, *de_id))
+                        || phi_casts.contains_key(&(*tm, pi, else_from))
                 });
                 if merge_casts {
                     continue;
@@ -1164,7 +1218,8 @@ pub(super) fn find_versioned_list_loops(
                     Some(VersionedLoopDiamond {
                         cond: *dcond,
                         then_id: *dt_id,
-                        else_id: *de_id,
+                        else_id,
+                        else_args: e_br_args.clone(),
                         merge_id: *tm,
                     }),
                 )
@@ -1208,7 +1263,7 @@ pub(super) fn find_versioned_list_loops(
         let mut internal_blocks: Vec<BlockId> = vec![hdr.id, *body_id];
         if let Some(ref dm) = diamond {
             internal_blocks.push(dm.then_id);
-            internal_blocks.push(dm.else_id);
+            internal_blocks.extend(dm.else_id);
             internal_blocks.push(dm.merge_id);
         }
         let internal_set: HashSet<BlockId> = internal_blocks.iter().copied().collect();
@@ -1392,7 +1447,7 @@ pub(super) fn find_versioned_list_loops(
                         None
                     }?;
                     if let Some(c) = parse_lin_const(step_v, consts) {
-                        if (1..=VERSIONED_BOUND_MAX).contains(&c) {
+                        if (1..=bound).contains(&c) {
                             Some(LinOperand::Const(c))
                         } else {
                             None
@@ -1440,11 +1495,11 @@ pub(super) fn find_versioned_list_loops(
                 break;
             };
             let t_blk = block_map[&dm.then_id];
-            let e_blk = block_map[&dm.else_id];
+            // Without `else` nothing is done there, and what the body has goes on.
+            let e_blk = block_map[&dm.else_id.unwrap_or(*body_id)];
             let m_blk = block_map[&dm.merge_id];
-            let (Some(IrInstr::Br { args: t_br, .. }), Some(IrInstr::Br { args: e_br, .. })) =
-                (t_blk.instrs.last(), e_blk.instrs.last())
-            else {
+            let e_br = &dm.else_args;
+            let Some(IrInstr::Br { args: t_br, .. }) = t_blk.instrs.last() else {
                 params_ok = false;
                 break;
             };
@@ -1473,7 +1528,7 @@ pub(super) fn find_versioned_list_loops(
             };
             let (arm_blk, next_v, next_in_then) = if ev == p.id && is_p_plus_one(t_blk, tv) {
                 (t_blk, tv, true)
-            } else if tv == p.id && is_p_plus_one(e_blk, ev) {
+            } else if tv == p.id && dm.else_id.is_some() && is_p_plus_one(e_blk, ev) {
                 (e_blk, ev, false)
             } else {
                 params_ok = false;
@@ -1516,12 +1571,12 @@ pub(super) fn find_versioned_list_loops(
             },
         );
         let mut abs_env: HashMap<ValueId, u128> = HashMap::new();
-        abs_env.insert(iv_id, VERSIONED_BOUND_MAX as u128);
+        abs_env.insert(iv_id, bound as u128);
         if let Some((_, aid, _, _)) = aux_lag {
-            abs_env.insert(aid, VERSIONED_BOUND_MAX as u128);
+            abs_env.insert(aid, bound as u128);
         }
         for &(_, acid) in &aux_accum {
-            abs_env.insert(acid, (2 * VERSIONED_BOUND_MAX) as u128);
+            abs_env.insert(acid, (2 * bound) as u128);
         }
         let mut bounded_inputs: Vec<ValueId> = Vec::new();
         let mut accesses: Vec<VersionedListAccess> = Vec::new();
@@ -1543,7 +1598,10 @@ pub(super) fn find_versioned_list_loops(
         };
 
         let check_blocks: Vec<BlockId> = if let Some(ref dm) = diamond {
-            vec![*body_id, dm.then_id, dm.else_id, dm.merge_id]
+            let mut all = vec![*body_id, dm.then_id];
+            all.extend(dm.else_id);
+            all.push(dm.merge_id);
+            all
         } else {
             vec![*body_id]
         };
@@ -1552,7 +1610,7 @@ pub(super) fn find_versioned_list_loops(
             let blk = block_map[&bid];
             let arm_lag_next = match diamond {
                 Some(ref dm) => aux_lag.and_then(|(_, _, nv, in_then)| {
-                    if (in_then && bid == dm.then_id) || (!in_then && bid == dm.else_id) {
+                    if (in_then && bid == dm.then_id) || (!in_then && Some(bid) == dm.else_id) {
                         Some(nv)
                     } else {
                         None
@@ -1687,8 +1745,10 @@ pub(super) fn find_versioned_list_loops(
                     } => {
                         let ty_s = llvm_type_complete(ty).unwrap_or_default();
                         let lhs_s = emitted_types.get(lhs).map(|s| s.as_str());
+                        let same = matches!(op, BinOp::CmpEq | BinOp::CmpNe);
                         if matches!(lhs_s, Some("ptr") | None)
-                            || !matches!(ty_s.as_str(), "i64" | "double" | "float" | "i1")
+                            || !(matches!(ty_s.as_str(), "i64" | "double" | "float" | "i1")
+                                || ty_s == "i8" && same)
                         {
                             body_ok = false;
                             break;
@@ -1713,10 +1773,10 @@ pub(super) fn find_versioned_list_loops(
                                     abs_env.insert(*result, mag);
                                 }
                             } else if *result == iv_next_id {
-                                // Safely bounded by pre-loop `limit <= VERSIONED_BOUND_MAX` and `iv_step <= VERSIONED_BOUND_MAX`.
-                                abs_env.insert(*result, (2 * VERSIONED_BOUND_MAX) as u128);
+                                // Safely bounded by pre-loop `limit <= bound` and `iv_step <= bound`.
+                                abs_env.insert(*result, (2 * bound) as u128);
                             } else if aux_next_ids.contains(result) {
-                                abs_env.insert(*result, (2 * VERSIONED_BOUND_MAX + 1) as u128);
+                                abs_env.insert(*result, (2 * bound + 1) as u128);
                             } else if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
                                 && *ty == IrType::Scalar(DType::I64)
                             {
@@ -1731,7 +1791,7 @@ pub(super) fn find_versioned_list_loops(
                                         if !bounded_inputs.contains(&v) {
                                             bounded_inputs.push(v);
                                         }
-                                        return Some(VERSIONED_BOUND_MAX as u128);
+                                        return Some(bound as u128);
                                     }
                                     None
                                 };
@@ -1745,6 +1805,7 @@ pub(super) fn find_versioned_list_loops(
                                     _ => unreachable!(),
                                 };
                                 if combined > VERSIONED_ABS_MAX {
+                                    *too_far = true;
                                     body_ok = false;
                                     break;
                                 }
@@ -1842,6 +1903,7 @@ pub(super) fn find_versioned_list_loops(
                 wrap_add_iv_next,
                 lists: list_set,
                 accesses,
+                bound,
                 bounded_inputs,
                 has_list_set,
                 diamond,
@@ -2147,6 +2209,114 @@ fn list_number(ty: &IrType) -> Option<(u8, &'static str)> {
     }
 }
 
+/// What a counted loop uses to look into lists and what needs no look at every pass: numbers
+/// that go up or down evenly with the counter are good in between if they are good at the
+/// first and at the last pass, and no byte is too large for a list of 256.
+#[derive(Default)]
+pub(super) struct StraightIndexes {
+    /// Results of `+`, `-` and `*` that go evenly, in the order of the loop.
+    steps: Vec<ValueId>,
+    /// What they are made of besides the counter and constants.
+    inputs: Vec<ValueId>,
+    /// Numbers that were a byte.
+    bytes: HashSet<ValueId>,
+}
+
+/// The largest input, and the farthest count, for which the numbers of `StraightIndexes` are
+/// formed without a check.
+const STRAIGHT_INPUT_MAX: i64 = 1 << 40;
+
+fn plain_op(op: &BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "add",
+        BinOp::Sub => "sub",
+        _ => "mul",
+    }
+}
+
+fn straight_indexes(
+    func: &IrFunction,
+    body: &crate::ir::IrBlock,
+    counter: ValueId,
+    consts: &HashMap<ValueId, String>,
+    is_invariant: impl Fn(ValueId) -> bool,
+) -> StraightIndexes {
+    let mut found = StraightIndexes::default();
+    // The largest size of each, and whether the counter is in it.
+    let mut sizes: HashMap<ValueId, (u128, bool)> = HashMap::new();
+    sizes.insert(counter, (STRAIGHT_INPUT_MAX as u128, true));
+    let mut made_of: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    let mut wanted: Vec<ValueId> = Vec::new();
+    for ins in &body.instrs {
+        match ins {
+            IrInstr::Cast {
+                result,
+                from_ty: IrType::Scalar(DType::U8),
+                to_ty: IrType::Scalar(DType::I64),
+                ..
+            } => {
+                found.bytes.insert(*result);
+            }
+            IrInstr::BinOp {
+                result,
+                op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul),
+                lhs,
+                rhs,
+                ty: IrType::Scalar(DType::I64),
+            } => {
+                let size = |v: ValueId| {
+                    if let Some(c) = parse_lin_const(v, consts) {
+                        Some((c.unsigned_abs() as u128, false))
+                    } else if let Some(&known) = sizes.get(&v) {
+                        Some(known)
+                    } else if is_invariant(v)
+                        && func.value_type(v) == Some(&IrType::Scalar(DType::I64))
+                    {
+                        Some((STRAIGHT_INPUT_MAX as u128, false))
+                    } else {
+                        None
+                    }
+                };
+                let (Some((l, l_counts)), Some((r, r_counts))) = (size(*lhs), size(*rhs)) else {
+                    continue;
+                };
+                let (size, even) = match op {
+                    BinOp::Mul => (l.saturating_mul(r), !(l_counts && r_counts)),
+                    _ => (l.saturating_add(r), true),
+                };
+                if even && size <= VERSIONED_ABS_MAX {
+                    sizes.insert(*result, (size, l_counts || r_counts));
+                    made_of.insert(*result, vec![*lhs, *rhs]);
+                }
+            }
+            IrInstr::ListGet { index, .. } => wanted.push(*index),
+            _ => {}
+        }
+    }
+    let mut used: HashSet<ValueId> = HashSet::new();
+    while let Some(v) = wanted.pop() {
+        if !used.insert(v) {
+            continue;
+        }
+        if let Some(parts) = made_of.get(&v) {
+            wanted.extend(parts);
+        } else if v != counter
+            && !consts.contains_key(&v)
+            && is_invariant(v)
+            && !found.inputs.contains(&v)
+        {
+            found.inputs.push(v);
+        }
+    }
+    found.steps = body
+        .instrs
+        .iter()
+        .filter_map(|ins| ins.result())
+        .filter(|r| used.contains(r) && made_of.contains_key(r))
+        .collect();
+    found
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CountedPushKind {
     I64,
@@ -2169,6 +2339,7 @@ pub(super) struct CountedPushLoopPlan {
     pub(super) push_kind: CountedPushKind,
     /// Lists that the loop reads, with the kind of their elements.
     pub(super) lists_read: Vec<(ValueId, u8)>,
+    pub(super) straight: StraightIndexes,
     pub(super) varying_params: Vec<usize>,
     pub(super) pre_args: Vec<ValueId>,
     pub(super) back_args: Vec<ValueId>,
@@ -2631,6 +2802,7 @@ pub(super) fn find_counted_push_loops(
                 list_id,
                 push_kind,
                 lists_read,
+                straight: straight_indexes(func, body_blk, iv_id, consts, is_invariant),
                 varying_params,
                 pre_args: pre_args.clone(),
                 back_args: back_args.clone(),
@@ -2688,7 +2860,7 @@ pub(super) fn emit_counted_push_loop(
     writeln!(out, "  {g_sl} = icmp {cmp_pred} i64 {start_s}, {limit_s}")?;
     writeln!(
         out,
-        "  {g_lm} = icmp sle i64 {limit_s}, {VERSIONED_BOUND_MAX}"
+        "  {g_lm} = icmp sle i64 {limit_s}, {STRAIGHT_INPUT_MAX}"
     )?;
     writeln!(out, "  {g_01} = and i1 {g_s0}, {g_sl}")?;
     writeln!(out, "  {guard} = and i1 {g_01}, {g_lm}")?;
@@ -2744,6 +2916,101 @@ pub(super) fn emit_counted_push_loop(
     } else {
         diff
     };
+    // One look at the first and the last place of every index that goes evenly.
+    let straight = &plan.straight;
+    let steps: HashSet<ValueId> = straight.steps.iter().copied().collect();
+    let even = |v: ValueId| -> bool {
+        steps.contains(&v)
+            || v == plan.iv_id
+            || straight.inputs.contains(&v)
+            || parse_lin_const(v, consts).is_some()
+    };
+    let ends: Vec<(&ValueId, &ValueId)> = body_blk
+        .instrs
+        .iter()
+        .filter_map(|ins| match ins {
+            IrInstr::ListGet { list, index, .. } if even(*index) => Some((list, index)),
+            _ => None,
+        })
+        .collect();
+    if !ends.is_empty() {
+        let mut all_good = "true".to_owned();
+        let mut and = |out: &mut String, good: String, id: u32| -> Result<(), CodegenError> {
+            let both = format!("%cpend_all_{id}");
+            writeln!(out, "  {both} = and i1 {all_good}, {good}")?;
+            all_good = both;
+            Ok(())
+        };
+        for &input in &straight.inputs {
+            let id = next_id();
+            writeln!(
+                out,
+                "  %cpend_in_{id} = add i64 {}, {STRAIGHT_INPUT_MAX}",
+                val(input)
+            )?;
+            writeln!(
+                out,
+                "  %cpend_ok_{id} = icmp ule i64 %cpend_in_{id}, {}",
+                2 * STRAIGHT_INPUT_MAX
+            )?;
+            and(out, format!("%cpend_ok_{id}"), id)?;
+        }
+        let last = format!("%cpend_last_{}", next_id());
+        writeln!(
+            out,
+            "  {last} = sub i64 {limit_s}, {}",
+            u8::from(!plan.inclusive)
+        )?;
+        for place in [start_s.clone(), last] {
+            let round = next_id();
+            let at = |v: ValueId| -> String {
+                if v == plan.iv_id {
+                    place.clone()
+                } else if steps.contains(&v) {
+                    format!("%cpend_{round}_{}", v.0)
+                } else {
+                    val(v)
+                }
+            };
+            for ins in &body_blk.instrs {
+                if let IrInstr::BinOp {
+                    result,
+                    op,
+                    lhs,
+                    rhs,
+                    ..
+                } = ins
+                {
+                    if steps.contains(result) {
+                        writeln!(
+                            out,
+                            "  {} = {} i64 {}, {}",
+                            at(*result),
+                            plain_op(op),
+                            at(*lhs),
+                            at(*rhs)
+                        )?;
+                    }
+                }
+            }
+            for &(list, index) in &ends {
+                let id = next_id();
+                writeln!(
+                    out,
+                    "  %cpend_ok_{id} = icmp ult i64 {}, {}",
+                    at(*index),
+                    read_from[list].1
+                )?;
+                and(out, format!("%cpend_ok_{id}"), id)?;
+            }
+        }
+        let good = format!("cpush_good_{}", next_id());
+        writeln!(
+            out,
+            "  br i1 {all_good}, label %{good}, label %{slow_lbl}, !prof !90008"
+        )?;
+        writeln!(out, "{good}:")?;
+    }
     let (elem_kind_code, elem_llvm_ty) = match plan.push_kind {
         CountedPushKind::I64 => (1, "i64"),
         CountedPushKind::F64 => (2, "double"),
@@ -2761,13 +3028,39 @@ pub(super) fn emit_counted_push_loop(
         "  br i1 {cp_ok}, label %{pre_lbl}, label %{slow_lbl}, !prof !90008"
     )?;
 
+    // Lists that a byte looks into: the loop is there twice, for full ones without a look.
+    let mut by_byte: Vec<&str> = Vec::new();
+    for ins in &body_blk.instrs {
+        if let IrInstr::ListGet { list, index, .. } = ins {
+            let len = read_from[list].1.as_str();
+            if straight.bytes.contains(index) && !by_byte.contains(&len) {
+                by_byte.push(len);
+            }
+        }
+    }
     writeln!(out, "{pre_lbl}:")?;
-    writeln!(out, "  br label %{cp_hdr_lbl}")?;
+    let versions: &[(&str, bool)] = if by_byte.is_empty() {
+        writeln!(out, "  br label %{cp_hdr_lbl}")?;
+        &[("", false)]
+    } else {
+        let mut full = "true".to_owned();
+        for len in by_byte {
+            let id = next_id();
+            writeln!(out, "  %cpfull_{id} = icmp sge i64 {len}, 256")?;
+            writeln!(out, "  %cpfulls_{id} = and i1 {full}, %cpfull_{id}")?;
+            full = format!("%cpfulls_{id}");
+        }
+        writeln!(
+            out,
+            "  br i1 {full}, label %{cp_hdr_lbl}f, label %{cp_hdr_lbl}"
+        )?;
+        &[("f", true), ("", false)]
+    };
 
     let mut hdr_param_map: HashMap<ValueId, String> = HashMap::new();
     for (pi, p) in hdr_blk.params.iter().enumerate() {
         if plan.varying_params.contains(&pi) {
-            hdr_param_map.insert(p.id, format!("%cpush_phi_{hid}_{pi}"));
+            hdr_param_map.insert(p.id, format!("%cpin_phi_{hid}_{pi}"));
         } else {
             hdr_param_map.insert(p.id, val(plan.pre_args[pi]));
         }
@@ -2780,192 +3073,229 @@ pub(super) fn emit_counted_push_loop(
             }
         }
     }
-    let cp_val = |v: ValueId| -> String {
-        if let Some(c) = consts.get(&v) {
-            c.clone()
-        } else if let Some(h) = hdr_param_map.get(&v) {
-            h.clone()
-        } else if body_def_set.contains(&v) {
-            format!("%cp_v_{hid}_{}", v.0)
-        } else {
-            val(v)
-        }
-    };
-
-    writeln!(out, "{cp_hdr_lbl}:")?;
     let cp_k = format!("%cp_k_{hid}");
     let cp_knext = format!("%cp_knext_{hid}");
-    writeln!(
+    let cp_cond = format!("%cp_cond_{hid}");
+    for &(version, full) in versions {
+        let cp_val = |v: ValueId| -> String {
+            if let Some(c) = consts.get(&v) {
+                c.clone()
+            } else if let Some(h) = hdr_param_map.get(&v) {
+                if h.starts_with("%cpin_phi_") {
+                    format!("{h}{version}")
+                } else {
+                    h.clone()
+                }
+            } else if body_def_set.contains(&v) {
+                format!("%cp_v_{hid}_{}{version}", v.0)
+            } else {
+                val(v)
+            }
+        };
+
+        writeln!(out, "{cp_hdr_lbl}{version}:")?;
+        writeln!(
         out,
-        "  {cp_k} = phi i64 [ 0, %{pre_lbl} ], [ {cp_knext}, %{cp_body_lbl} ]"
+        "  {cp_k}{version} = phi i64 [ 0, %{pre_lbl} ], [ {cp_knext}{version}, %{cp_body_lbl}{version} ]"
     )?;
-    for &pi in &plan.varying_params {
-        let ty_s = llvm_type_complete(&hdr_blk.params[pi].ty)?;
-        let phi_name = format!("%cpush_phi_{hid}_{pi}");
-        let init_s = val(plan.pre_args[pi]);
-        let back_s = cp_val(plan.back_args[pi]);
+        for &pi in &plan.varying_params {
+            let ty_s = llvm_type_complete(&hdr_blk.params[pi].ty)?;
+            let phi_name = format!("%cpin_phi_{hid}_{pi}{version}");
+            let init_s = val(plan.pre_args[pi]);
+            let back_s = cp_val(plan.back_args[pi]);
+            writeln!(
+            out,
+            "  {phi_name} = phi {ty_s} [ {init_s}, %{pre_lbl} ], [ {back_s}, %{cp_body_lbl}{version} ]"
+        )?;
+        }
         writeln!(
             out,
-            "  {phi_name} = phi {ty_s} [ {init_s}, %{pre_lbl} ], [ {back_s}, %{cp_body_lbl} ]"
+            "  {cp_cond}{version} = icmp slt i64 {cp_k}{version}, {count}"
         )?;
-    }
-    let cp_cond = format!("%cp_cond_{hid}");
-    writeln!(out, "  {cp_cond} = icmp slt i64 {cp_k}, {count}")?;
-    writeln!(
+        writeln!(
         out,
-        "  br i1 {cp_cond}, label %{cp_body_lbl}, label %{cp_done_lbl}, !prof !90008"
+        "  br i1 {cp_cond}{version}, label %{cp_body_lbl}{version}, label %{cp_done_lbl}, !prof !90008"
     )?;
 
-    writeln!(out, "{cp_body_lbl}:")?;
-    for (i_idx, ins) in body_blk.instrs[..body_blk.instrs.len() - 1]
-        .iter()
-        .enumerate()
-    {
-        match ins {
-            IrInstr::ConstInt { .. } | IrInstr::ConstFloat { .. } | IrInstr::ConstBool { .. } => {}
-            IrInstr::BinOp {
-                result,
-                op,
-                lhs,
-                rhs,
-                ty,
-            } => {
-                let ty_s = emitted_types
-                    .get(lhs)
-                    .cloned()
-                    .or_else(|| llvm_type_complete(ty).ok())
-                    .unwrap_or_else(|| "i64".to_owned());
-                let lv = cp_val(*lhs);
-                let rv = cp_val(*rhs);
-                let dst = format!("%cp_v_{hid}_{}", result.0);
-                let is_fp = ty_s == "double" || ty_s == "float";
-                let loc = plan.body_locs.get(i_idx).copied().unwrap_or(0);
-                if *result == plan.iv_next_id {
-                    writeln!(out, "  {dst} = add nsw i64 {lv}, {rv}")?;
-                } else if !is_fp
-                    && matches!(ty_s.as_str(), "i64" | "i32")
-                    && matches!(
-                        op,
-                        BinOp::Add
-                            | BinOp::Sub
-                            | BinOp::Mul
-                            | BinOp::Div
-                            | BinOp::Mod
-                            | BinOp::FloorDiv
-                    )
-                {
-                    let chk_name = match op {
-                        BinOp::Add => "add",
-                        BinOp::Sub => "sub",
-                        BinOp::Mul => "mul",
-                        BinOp::Div => "div",
-                        BinOp::Mod => "rem",
-                        BinOp::FloorDiv => "floordiv",
-                        _ => unreachable!(),
-                    };
-                    writeln!(
+        writeln!(out, "{cp_body_lbl}{version}:")?;
+        for (i_idx, ins) in body_blk.instrs[..body_blk.instrs.len() - 1]
+            .iter()
+            .enumerate()
+        {
+            match ins {
+                IrInstr::ConstInt { .. }
+                | IrInstr::ConstFloat { .. }
+                | IrInstr::ConstBool { .. } => {}
+                IrInstr::BinOp {
+                    result,
+                    op,
+                    lhs,
+                    rhs,
+                    ty,
+                } => {
+                    let ty_s = emitted_types
+                        .get(lhs)
+                        .cloned()
+                        .or_else(|| llvm_type_complete(ty).ok())
+                        .unwrap_or_else(|| "i64".to_owned());
+                    let lv = cp_val(*lhs);
+                    let rv = cp_val(*rhs);
+                    let dst = format!("%cp_v_{hid}_{}{version}", result.0);
+                    let is_fp = ty_s == "double" || ty_s == "float";
+                    let loc = plan.body_locs.get(i_idx).copied().unwrap_or(0);
+                    if *result == plan.iv_next_id {
+                        writeln!(out, "  {dst} = add nsw i64 {lv}, {rv}")?;
+                    } else if steps.contains(result) {
+                        writeln!(out, "  {dst} = {} nsw i64 {lv}, {rv}", plain_op(op))?;
+                    } else if !is_fp
+                        && matches!(ty_s.as_str(), "i64" | "i32")
+                        && matches!(
+                            op,
+                            BinOp::Add
+                                | BinOp::Sub
+                                | BinOp::Mul
+                                | BinOp::Div
+                                | BinOp::Mod
+                                | BinOp::FloorDiv
+                        )
+                    {
+                        let chk_name = match op {
+                            BinOp::Add => "add",
+                            BinOp::Sub => "sub",
+                            BinOp::Mul => "mul",
+                            BinOp::Div => "div",
+                            BinOp::Mod => "rem",
+                            BinOp::FloorDiv => "floordiv",
+                            _ => unreachable!(),
+                        };
+                        writeln!(
                         out,
                         "  {dst} = call {ty_s} @__iris_chk_{chk_name}_{ty_s}({ty_s} {lv}, {ty_s} {rv}, i64 {loc})"
                     )?;
-                } else {
-                    let expr = match (op, is_fp) {
-                        (BinOp::WrapAdd | BinOp::Add, false) => format!("add {ty_s} {lv}, {rv}"),
-                        (BinOp::WrapSub | BinOp::Sub, false) => format!("sub {ty_s} {lv}, {rv}"),
-                        (BinOp::WrapMul | BinOp::Mul, false) => format!("mul {ty_s} {lv}, {rv}"),
-                        (BinOp::Add, true) => format!("fadd {ty_s} {lv}, {rv}"),
-                        (BinOp::Sub, true) => format!("fsub {ty_s} {lv}, {rv}"),
-                        (BinOp::Mul, true) => format!("fmul {ty_s} {lv}, {rv}"),
-                        (BinOp::Div, true) => format!("fdiv {ty_s} {lv}, {rv}"),
-                        (BinOp::Mod, true) => format!("frem {ty_s} {lv}, {rv}"),
-                        (BinOp::BitAnd, false) => format!("and {ty_s} {lv}, {rv}"),
-                        (BinOp::BitOr, false) => format!("or {ty_s} {lv}, {rv}"),
-                        (BinOp::BitXor, false) => format!("xor {ty_s} {lv}, {rv}"),
-                        (BinOp::Shl, false) => format!("shl {ty_s} {lv}, {rv}"),
-                        (BinOp::Shr, false) => format!("ashr {ty_s} {lv}, {rv}"),
-                        (BinOp::CmpEq, false) => format!("icmp eq {ty_s} {lv}, {rv}"),
-                        (BinOp::CmpNe, false) => format!("icmp ne {ty_s} {lv}, {rv}"),
-                        (BinOp::CmpLt, false) => format!("icmp slt {ty_s} {lv}, {rv}"),
-                        (BinOp::CmpLe, false) => format!("icmp sle {ty_s} {lv}, {rv}"),
-                        (BinOp::CmpGt, false) => format!("icmp sgt {ty_s} {lv}, {rv}"),
-                        (BinOp::CmpGe, false) => format!("icmp sge {ty_s} {lv}, {rv}"),
-                        (BinOp::CmpEq, true) => format!("fcmp oeq {ty_s} {lv}, {rv}"),
-                        (BinOp::CmpNe, true) => format!("fcmp une {ty_s} {lv}, {rv}"),
-                        (BinOp::CmpLt, true) => format!("fcmp olt {ty_s} {lv}, {rv}"),
-                        (BinOp::CmpLe, true) => format!("fcmp ole {ty_s} {lv}, {rv}"),
-                        (BinOp::CmpGt, true) => format!("fcmp ogt {ty_s} {lv}, {rv}"),
-                        (BinOp::CmpGe, true) => format!("fcmp oge {ty_s} {lv}, {rv}"),
-                        _ => {
-                            return Err(CodegenError::Unsupported {
-                                backend: "llvm".into(),
-                                detail: format!(
-                                    "unsupported optimized operation {op:?} for {ty_s}"
-                                ),
-                            })
-                        }
-                    };
-                    writeln!(out, "  {dst} = {expr}")?;
+                    } else {
+                        let expr = match (op, is_fp) {
+                            (BinOp::WrapAdd | BinOp::Add, false) => {
+                                format!("add {ty_s} {lv}, {rv}")
+                            }
+                            (BinOp::WrapSub | BinOp::Sub, false) => {
+                                format!("sub {ty_s} {lv}, {rv}")
+                            }
+                            (BinOp::WrapMul | BinOp::Mul, false) => {
+                                format!("mul {ty_s} {lv}, {rv}")
+                            }
+                            (BinOp::Add, true) => format!("fadd {ty_s} {lv}, {rv}"),
+                            (BinOp::Sub, true) => format!("fsub {ty_s} {lv}, {rv}"),
+                            (BinOp::Mul, true) => format!("fmul {ty_s} {lv}, {rv}"),
+                            (BinOp::Div, true) => format!("fdiv {ty_s} {lv}, {rv}"),
+                            (BinOp::Mod, true) => format!("frem {ty_s} {lv}, {rv}"),
+                            (BinOp::BitAnd, false) => format!("and {ty_s} {lv}, {rv}"),
+                            (BinOp::BitOr, false) => format!("or {ty_s} {lv}, {rv}"),
+                            (BinOp::BitXor, false) => format!("xor {ty_s} {lv}, {rv}"),
+                            (BinOp::Shl, false) => format!("shl {ty_s} {lv}, {rv}"),
+                            (BinOp::Shr, false) => format!("ashr {ty_s} {lv}, {rv}"),
+                            (BinOp::CmpEq, false) => format!("icmp eq {ty_s} {lv}, {rv}"),
+                            (BinOp::CmpNe, false) => format!("icmp ne {ty_s} {lv}, {rv}"),
+                            (BinOp::CmpLt, false) => format!("icmp slt {ty_s} {lv}, {rv}"),
+                            (BinOp::CmpLe, false) => format!("icmp sle {ty_s} {lv}, {rv}"),
+                            (BinOp::CmpGt, false) => format!("icmp sgt {ty_s} {lv}, {rv}"),
+                            (BinOp::CmpGe, false) => format!("icmp sge {ty_s} {lv}, {rv}"),
+                            (BinOp::CmpEq, true) => format!("fcmp oeq {ty_s} {lv}, {rv}"),
+                            (BinOp::CmpNe, true) => format!("fcmp une {ty_s} {lv}, {rv}"),
+                            (BinOp::CmpLt, true) => format!("fcmp olt {ty_s} {lv}, {rv}"),
+                            (BinOp::CmpLe, true) => format!("fcmp ole {ty_s} {lv}, {rv}"),
+                            (BinOp::CmpGt, true) => format!("fcmp ogt {ty_s} {lv}, {rv}"),
+                            (BinOp::CmpGe, true) => format!("fcmp oge {ty_s} {lv}, {rv}"),
+                            _ => {
+                                return Err(CodegenError::Unsupported {
+                                    backend: "llvm".into(),
+                                    detail: format!(
+                                        "unsupported optimized operation {op:?} for {ty_s}"
+                                    ),
+                                })
+                            }
+                        };
+                        writeln!(out, "  {dst} = {expr}")?;
+                    }
                 }
+                IrInstr::Cast {
+                    result,
+                    operand,
+                    from_ty,
+                    to_ty,
+                } => {
+                    let from_s = emitted_types
+                        .get(operand)
+                        .cloned()
+                        .or_else(|| llvm_type_complete(from_ty).ok())
+                        .unwrap_or_else(|| "i64".to_owned());
+                    let dst = format!("%cp_v_{hid}_{}{version}", result.0);
+                    emit_scalar_cast(out, &dst, from_ty, &from_s, to_ty, &cp_val(*operand))?;
+                }
+                IrInstr::ListGet {
+                    result,
+                    list,
+                    index,
+                    elem_ty,
+                } => {
+                    let (_, ety) = list_number(elem_ty).expect("checked when planned");
+                    let (data, len) = &read_from[list];
+                    let known = even(*index) || (full && straight.bytes.contains(index));
+                    let index = cp_val(*index);
+                    let loc = plan.body_locs.get(i_idx).copied().unwrap_or(0);
+                    let gp = format!("%cp_gp_{}", next_id());
+                    if !known {
+                        writeln!(
+                            out,
+                            "  call void @__iris_chk_index(i64 {index}, i64 {len}, i64 {loc})"
+                        )?;
+                    }
+                    writeln!(
+                        out,
+                        "  {gp} = getelementptr inbounds {ety}, ptr {data}, i64 {index}"
+                    )?;
+                    writeln!(
+                        out,
+                        "  %cp_v_{hid}_{}{version} = load {ety}, ptr {gp}, align {}, !tbaa !90005",
+                        result.0,
+                        elem_align(ety)
+                    )?;
+                }
+                IrInstr::ListPush { value, .. } => {
+                    let ep = format!("%cp_ep_{}", next_id());
+                    writeln!(
+                    out,
+                    "  {ep} = getelementptr inbounds {elem_llvm_ty}, ptr {cp_dst}, i64 {cp_k}{version}"
+                )?;
+                    writeln!(
+                        out,
+                        "  store {elem_llvm_ty} {}, ptr {ep}, align {}, !tbaa !90005",
+                        cp_val(*value),
+                        elem_align(elem_llvm_ty)
+                    )?;
+                }
+                _ => {}
             }
-            IrInstr::Cast {
-                result,
-                operand,
-                from_ty,
-                to_ty,
-            } => {
-                let from_s = emitted_types
-                    .get(operand)
-                    .cloned()
-                    .or_else(|| llvm_type_complete(from_ty).ok())
-                    .unwrap_or_else(|| "i64".to_owned());
-                let dst = format!("%cp_v_{hid}_{}", result.0);
-                emit_scalar_cast(out, &dst, from_ty, &from_s, to_ty, &cp_val(*operand))?;
-            }
-            IrInstr::ListGet {
-                result,
-                list,
-                index,
-                elem_ty,
-            } => {
-                let (_, ety) = list_number(elem_ty).expect("checked when planned");
-                let (data, len) = &read_from[list];
-                let index = cp_val(*index);
-                let loc = plan.body_locs.get(i_idx).copied().unwrap_or(0);
-                let gp = format!("%cp_gp_{}", next_id());
-                writeln!(
-                    out,
-                    "  call void @__iris_chk_index(i64 {index}, i64 {len}, i64 {loc})"
-                )?;
-                writeln!(
-                    out,
-                    "  {gp} = getelementptr inbounds {ety}, ptr {data}, i64 {index}"
-                )?;
-                writeln!(
-                    out,
-                    "  %cp_v_{hid}_{} = load {ety}, ptr {gp}, align {}, !tbaa !90005",
-                    result.0,
-                    elem_align(ety)
-                )?;
-            }
-            IrInstr::ListPush { value, .. } => {
-                let ep = format!("%cp_ep_{}", next_id());
-                writeln!(
-                    out,
-                    "  {ep} = getelementptr inbounds {elem_llvm_ty}, ptr {cp_dst}, i64 {cp_k}"
-                )?;
-                writeln!(
-                    out,
-                    "  store {elem_llvm_ty} {}, ptr {ep}, align {}, !tbaa !90005",
-                    cp_val(*value),
-                    elem_align(elem_llvm_ty)
-                )?;
-            }
-            _ => {}
         }
+        writeln!(
+            out,
+            "  {cp_knext}{version} = add nuw nsw i64 {cp_k}{version}, 1"
+        )?;
+        writeln!(out, "  br label %{cp_hdr_lbl}{version}")?;
     }
-    writeln!(out, "  {cp_knext} = add nuw nsw i64 {cp_k}, 1")?;
-    writeln!(out, "  br label %{cp_hdr_lbl}")?;
 
     writeln!(out, "{cp_done_lbl}:")?;
+    for &pi in &plan.varying_params {
+        let from: Vec<String> = versions
+            .iter()
+            .map(|(v, _)| format!("[ %cpin_phi_{hid}_{pi}{v}, %{cp_hdr_lbl}{v} ]"))
+            .collect();
+        writeln!(
+            out,
+            "  %cpush_phi_{hid}_{pi} = phi {} {}",
+            llvm_type_complete(&hdr_blk.params[pi].ty)?,
+            from.join(", ")
+        )?;
+    }
     if let Some(ref gce) = plan.gc_edge_exit {
         for &(ptr_id, kind) in &gce.releases {
             let p_val = if let Some(pi) = hdr_blk.params.iter().position(|p| p.id == ptr_id) {
@@ -3629,6 +3959,7 @@ pub(super) fn emit_versioned_loop(
     out: &mut String,
 ) -> Result<(), CodegenError> {
     let hid = plan.header_id.0;
+    let bound = plan.bound;
     let block_map: HashMap<BlockId, &crate::ir::IrBlock> =
         func.blocks().iter().map(|b| (b.id, b)).collect();
     let hdr_blk = block_map[&plan.header_id];
@@ -3678,10 +4009,7 @@ pub(super) fn emit_versioned_loop(
         out,
         "  {g_sl} = icmp {start_limit_cmp} i64 {start_s}, {limit_s}"
     )?;
-    writeln!(
-        out,
-        "  {g_lm} = icmp sle i64 {limit_s}, {VERSIONED_BOUND_MAX}"
-    )?;
+    writeln!(out, "  {g_lm} = icmp sle i64 {limit_s}, {bound}")?;
     writeln!(out, "  {g_01} = and i1 {g_s0}, {g_sl}")?;
     writeln!(out, "  {guard} = and i1 {g_01}, {g_lm}")?;
 
@@ -3692,10 +4020,7 @@ pub(super) fn emit_versioned_loop(
         let st_ok = format!("%fgstok_{}", next_id());
         let nxt = format!("%fg_{}", next_id());
         writeln!(out, "  {st_lo} = icmp sge i64 {sv_s}, 1")?;
-        writeln!(
-            out,
-            "  {st_hi} = icmp sle i64 {sv_s}, {VERSIONED_BOUND_MAX}"
-        )?;
+        writeln!(out, "  {st_hi} = icmp sle i64 {sv_s}, {bound}")?;
         writeln!(out, "  {st_ok} = and i1 {st_lo}, {st_hi}")?;
         writeln!(out, "  {nxt} = and i1 {guard}, {st_ok}")?;
         guard = nxt;
@@ -3721,10 +4046,7 @@ pub(super) fn emit_versioned_loop(
         let c_ok = format!("%fgcok_{}", next_id());
         let nxt = format!("%fg_{}", next_id());
         writeln!(out, "  {c_lo} = icmp sge i64 {c_init_s}, 0")?;
-        writeln!(
-            out,
-            "  {c_hi} = icmp sle i64 {c_init_s}, {VERSIONED_BOUND_MAX}"
-        )?;
+        writeln!(out, "  {c_hi} = icmp sle i64 {c_init_s}, {bound}")?;
         writeln!(out, "  {c_ok} = and i1 {c_lo}, {c_hi}")?;
         writeln!(out, "  {nxt} = and i1 {guard}, {c_ok}")?;
         guard = nxt;
@@ -3737,7 +4059,7 @@ pub(super) fn emit_versioned_loop(
         let both = format!("%fgib_{}", next_id());
         let nxt = format!("%fg_{}", next_id());
         writeln!(out, "  {lo} = icmp sge i64 {iv}, 0")?;
-        writeln!(out, "  {hi} = icmp sle i64 {iv}, {VERSIONED_BOUND_MAX}")?;
+        writeln!(out, "  {hi} = icmp sle i64 {iv}, {bound}")?;
         writeln!(out, "  {both} = and i1 {lo}, {hi}")?;
         writeln!(out, "  {nxt} = and i1 {guard}, {both}")?;
         guard = nxt;
@@ -3912,7 +4234,7 @@ pub(super) fn emit_versioned_loop(
     let mut loop_blocks: Vec<&crate::ir::IrBlock> = vec![hdr_blk, body_blk];
     if let Some(ref dm) = plan.diamond {
         loop_blocks.push(block_map[&dm.then_id]);
-        loop_blocks.push(block_map[&dm.else_id]);
+        loop_blocks.extend(dm.else_id.map(|id| block_map[&id]));
         loop_blocks.push(block_map[&dm.merge_id]);
     }
     for lb in &loop_blocks {
@@ -4156,16 +4478,10 @@ pub(super) fn emit_versioned_loop(
     emit_fast_block_instrs(out, body_blk, gep_counter)?;
     if let Some(ref dm) = plan.diamond {
         let t_blk = block_map[&dm.then_id];
-        let e_blk = block_map[&dm.else_id];
         let m_blk = block_map[&dm.merge_id];
-        let (
-            Some(IrInstr::Br {
-                args: t_br_args, ..
-            }),
-            Some(IrInstr::Br {
-                args: e_br_args, ..
-            }),
-        ) = (t_blk.instrs.last(), e_blk.instrs.last())
+        let Some(IrInstr::Br {
+            args: t_br_args, ..
+        }) = t_blk.instrs.last()
         else {
             return Ok(());
         };
@@ -4178,7 +4494,9 @@ pub(super) fn emit_versioned_loop(
         emit_fast_block_instrs(out, t_blk, gep_counter)?;
         writeln!(out, "  br label %fast_merge_{hid}")?;
         writeln!(out, "fast_else_{hid}:")?;
-        emit_fast_block_instrs(out, e_blk, gep_counter)?;
+        if let Some(id) = dm.else_id {
+            emit_fast_block_instrs(out, block_map[&id], gep_counter)?;
+        }
         writeln!(out, "  br label %fast_merge_{hid}")?;
         writeln!(out, "fast_merge_{hid}:")?;
         for (pi, mp) in m_blk.params.iter().enumerate() {
@@ -4188,7 +4506,7 @@ pub(super) fn emit_versioned_loop(
                 out,
                 "  {pname} = phi {ty_s} [ {}, %fast_then_{hid} ], [ {}, %fast_else_{hid} ]",
                 fval(t_br_args[pi]),
-                fval(e_br_args[pi])
+                fval(dm.else_args[pi])
             )?;
         }
         emit_fast_block_instrs(out, m_blk, gep_counter)?;

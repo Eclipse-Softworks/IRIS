@@ -1,0 +1,101 @@
+// Loops that look through a list and count, or take its numbers in another order. In native
+// code the indexes are checked once for the whole loop where that can be known.
+
+def count_byte(text: &list<u8>, from: i64, to: i64, wanted: u8) -> i64 {
+    var n = 0
+    for i in from..to {
+        if text[i] == wanted {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+def count_other(text: &list<u8>, wanted: u8) -> i64 {
+    var n = 100
+    for i in 0..len(text) {
+        if text[i] != wanted {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+def count_large(xs: &list<i64>, than: i64) -> i64 {
+    var n = 0
+    for i in 0..len(xs) {
+        if xs[i] > than {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+def last_large(xs: &list<f64>, than: f64) -> i64 {
+    var found = -1
+    for i in 0..len(xs) {
+        if xs[i] > than {
+            found = i
+        }
+    }
+    return found
+}
+
+def backwards(xs: &list<u8>, from: i64, n: i64) -> list<u8> {
+    val out: list<u8> = list()
+    for k in 0..n { push(out, xs[from - k]) }
+    return out
+}
+
+def steps(xs: &list<i64>, start: i64, by: i64, n: i64) -> list<i64> {
+    val out: list<i64> = list()
+    for k in 0..n { push(out, xs[start + 2 * k] * by - k) }
+    return out
+}
+
+// The table may have fewer places than a byte has values.
+def through(table: &list<i64>, bytes: &list<u8>) -> list<i64> {
+    val out: list<i64> = list()
+    for k in 0..len(bytes) { push(out, table[bytes[k] to i64]) }
+    return out
+}
+
+def main() -> i64 {
+    val bytes: list<u8> = list()
+    val xs: list<i64> = list()
+    val fs: list<f64> = list()
+    for i in 0..1000 {
+        push(bytes, ((i * 37) % 251) to u8)
+        push(xs, (i * 7919) % 1009 - 500)
+        push(fs, to_f64((i * 31) % 97))
+    }
+    println(
+        f"{count_byte(&bytes, 0, 1000, 7)} {count_byte(&bytes, 999, 1000, 0)} {count_byte(&bytes, 5, 5, 0)}",
+    )
+    println(f"{count_byte(&bytes, 10, 990, 250)} {count_other(&bytes, 200)}")
+    println(
+        f"{count_large(&xs, 0)} {count_large(&xs, 508)} {count_large(&xs, -9223372036854775807)}",
+    )
+    println(f"{last_large(&fs, 95.0)} {last_large(&fs, 1000.0)}")
+    val some = backwards(&bytes, 999, 1000)
+    assert(len(some) == 1000)
+    for i in 0..1000 { assert(some[i] == bytes[999 - i]) }
+    println(f"{backwards(&bytes, 3, 4)} {backwards(&bytes, 3, 0)}")
+    println(f"{steps(&xs, 990, 3, 5)} {steps(&xs, 0, -1, 1)}")
+    val full: list<i64> = list()
+    for i in 0..256 { push(full, i * i) }
+    val part: list<i64> = list()
+    for i in 0..251 { push(part, -i) }
+    var sum = 0
+    for x in through(&full, &bytes) {
+        sum = sum + x
+    }
+    for x in through(&part, &bytes) {
+        sum = sum + x
+    }
+    println(f"{sum}")
+    // From here on the first or the last index is outside.
+    val empty: list<u8> = list()
+    println(f"{count_byte(&empty, 0, 0, 1)} {backwards(&empty, 5, 0)}")
+    return 0
+}
