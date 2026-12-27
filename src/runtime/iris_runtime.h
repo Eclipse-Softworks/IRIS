@@ -236,6 +236,7 @@ typedef struct {
     IrisValChunk* chunks;
     void*         raw_data;
     uint8_t       elem_kind;
+    uint8_t       lock; /* for changes by several threads */
 } IrisList;
 
 typedef struct IrisMapEntry {
@@ -250,11 +251,16 @@ typedef struct IrisMapEntry {
     IrisVal*             key_val; /* the key itself, where `key` is only its text */
 } IrisMapEntry;
 
+typedef struct IrisFlatMap IrisFlatMap;
+
 typedef struct {
     IrisMapEntry** buckets;
     size_t         n_buckets;
     size_t         len;
     uint8_t        key_order; /* IRIS_KEYS_*: how its entries are listed */
+    uint8_t        lock;      /* for changes by several threads */
+    struct IrisFlatMap* flat; /* all of it, while keys and values are plain i64 */
+    struct IrisFlatMap* was_flat;
 } IrisMap;
 
 #define IRIS_KEYS_TEXT 0
@@ -506,6 +512,10 @@ void*     iris_list_reserve_push_fast(IrisList* list, int64_t count, int32_t ele
 int64_t   iris_list_len(IrisList* list);
 IrisVal*  iris_list_get(IrisList* list, int64_t idx);
 int64_t   iris_list_get_i64(IrisList* list, int64_t idx);
+/* The same for a `list<u8>`, which takes one byte for each element. */
+void      iris_list_push_u8(IrisList* list, uint8_t val);
+uint8_t   iris_list_get_u8(IrisList* list, int64_t idx);
+void      iris_list_set_u8(IrisList* list, int64_t idx, uint8_t val);
 double    iris_list_get_f64(IrisList* list, int64_t idx);
 void      iris_list_set(IrisList* list, int64_t idx, IrisVal* val);
 void      iris_list_set_i64(IrisList* list, int64_t idx, int64_t val);
@@ -1083,6 +1093,13 @@ char*     iris_str_pad_right(const char* str, int64_t width, const char* pad);
 IrisList* iris_str_chars(const char* str);
 IrisList* iris_str_bytes(const char* str);
 IrisList* iris_file_read_bytes(const char* path);
+/* Bytes as they are, in lists of `u8`: all of standard input, to standard
+ * output (1 when written), and of a text. */
+IrisList* iris_input_bytes(void);
+int64_t   iris_output_bytes(IrisList* bytes);
+IrisList* iris_text_bytes(const char* text);
+/* None when the bytes are not UTF-8, or hold a zero, which ends a text. */
+IrisOption* iris_bytes_text(IrisList* bytes);
 int64_t   iris_str_count(const char* str, const char* sub);
 
 // -- Math constants / predicates --

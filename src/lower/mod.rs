@@ -329,6 +329,17 @@ pub(crate) fn runtime_builtin(name: &str) -> Option<(&'static str, IrType)> {
             "file_read_bytes",
             IrType::List(Box::new(IrType::Scalar(DType::I64))),
         )),
+        // What `std.buffer` is made of.
+        "iris_input_bytes" => Some((
+            "input_bytes",
+            IrType::List(Box::new(IrType::Scalar(DType::U8))),
+        )),
+        "iris_output_bytes" => Some(("output_bytes", IrType::Scalar(DType::I64))),
+        "iris_text_bytes" => Some((
+            "text_bytes",
+            IrType::List(Box::new(IrType::Scalar(DType::U8))),
+        )),
+        "iris_bytes_text" => Some(("bytes_text", IrType::Option(Box::new(IrType::Str)))),
         "str_count" => Some(("str_count", IrType::Scalar(DType::I64))),
 
         // ── Phase 105: Math constants and predicates ──

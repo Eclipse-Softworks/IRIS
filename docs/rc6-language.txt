@@ -542,9 +542,12 @@ effects http_get_async alloc, net
 effects http_post alloc, net
 effects http_post_json alloc, net
 effects http_request alloc, net
+effects input_bytes alloc, io
 effects iris_eval alloc, reflect
 effects iris_eval_i64 alloc, reflect
 effects iris_ffi_call alloc, ffi
+effects iris_input_bytes alloc, io
+effects iris_output_bytes io
 effects iris_panic throw
 effects iris_validate alloc, reflect
 effects join alloc
@@ -601,6 +604,7 @@ effects now_ms time
 effects now_us time
 effects ok alloc
 effects option_new alloc
+effects output_bytes io
 effects panic throw
 effects path_exists alloc, fs
 effects path_join alloc
@@ -885,7 +889,7 @@ explain E0901
 explain E0902
 explain W0005
 explain W0006
-stdlib-api sha256 8300bb8e020638ef7705c41cd39acb33c99f4398a1111653413cb388a8f3e866
+stdlib-api sha256 b2274bb49f57c4cc640731405da8a97866118633360e345dddd9403dd26add69
 symbol ! Bang
 symbol != NotEq
 symbol % Percent

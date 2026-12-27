@@ -175,6 +175,8 @@ impl EffectRegistry {
                 "term_reset",
                 "term_rows",
                 "term_cols",
+                "iris_output_bytes",
+                "output_bytes",
             ],
             EffectRow::from_strs(&["io"]),
         );
@@ -187,6 +189,8 @@ impl EffectRegistry {
                 "read_password",
                 "read_line",
                 "getline",
+                "iris_input_bytes",
+                "input_bytes",
             ],
             EffectRow::from_strs(&["io", "alloc"]),
         );

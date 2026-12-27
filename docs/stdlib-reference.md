@@ -1506,9 +1506,21 @@ val len = b2.len                         // 2
 val hex = byte_buffer_to_hex(b2)         // "7f00"
 ```
 
+A `list<u8>` holds bytes too, takes one byte of memory for each, and has the functions of every
+list. These four read and write such lists as they are, zeros and line ends included:
+
+```iris
+bring std.buffer
+
+val all = input_bytes()                  // everything on standard input
+output_bytes(&all)                       // to standard output, nothing added
+val letters = bytes_of_text("né")        // [110, 195, 169]
+val text = text_of_bytes(&letters)       // some("né"); none() if they are not UTF-8
+```
+
 **Records:** `ByteBuffer { data: list<i64>, len: i64 }`
 
-**Functions:** `byte_buffer_new`, `byte_buffer_zeros`, `byte_buffer_push`, `byte_buffer_get`, `byte_buffer_set`, `byte_buffer_to_hex`, `byte_buffer_from_hex`, `byte_buffer_slice`, `byte_buffer_read_u16_be`, `byte_buffer_write_u16_be`, `byte_buffer_read_u32_be`, `byte_buffer_write_u32_be`, `byte_buffer_from_str`, `byte_buffer_to_ascii_lossy`, `byte_buffer_concat`, `byte_buffer_find`, `byte_buffer_contains`, `byte_buffer_read_u16_le`, `byte_buffer_read_u32_le`, `byte_buffer_write_u16_le`, `byte_buffer_write_u32_le`, `byte_buffer_has_null`
+**Functions:** `byte_buffer_new`, `byte_buffer_zeros`, `byte_buffer_push`, `byte_buffer_get`, `byte_buffer_set`, `byte_buffer_to_hex`, `byte_buffer_from_hex`, `byte_buffer_slice`, `byte_buffer_read_u16_be`, `byte_buffer_write_u16_be`, `byte_buffer_read_u32_be`, `byte_buffer_write_u32_be`, `byte_buffer_from_str`, `byte_buffer_to_ascii_lossy`, `byte_buffer_concat`, `byte_buffer_find`, `byte_buffer_contains`, `byte_buffer_read_u16_le`, `byte_buffer_read_u32_le`, `byte_buffer_write_u16_le`, `byte_buffer_write_u32_le`, `byte_buffer_has_null`, `input_bytes`, `output_bytes`, `bytes_of_text`, `text_of_bytes`
 
 ---
 

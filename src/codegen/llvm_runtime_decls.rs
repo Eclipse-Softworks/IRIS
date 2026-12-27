@@ -406,7 +406,11 @@ pub(super) fn emit_checked_helpers(
         writeln!(out, "  ret i64 %len")?;
         writeln!(out, "}}\n")?;
 
-        for (sfx, ty, kind_code) in [("i64", "i64", 1), ("f64", "double", 2)] {
+        for (sfx, ty, kind_code, align) in [
+            ("i64", "i64", 1, 8),
+            ("f64", "double", 2, 8),
+            ("u8", "i8", 3, 1),
+        ] {
             writeln!(
                 out,
                 "define internal {ty} @__iris_list_get_{sfx}_boxed_slow(ptr %list, i64 %idx) noinline cold memory(read) {{"
@@ -444,7 +448,10 @@ pub(super) fn emit_checked_helpers(
                 out,
                 "  %vp = getelementptr inbounds {ty}, ptr %raw_data, i64 %idx"
             )?;
-            writeln!(out, "  %v = load {ty}, ptr %vp, align 8, !tbaa !90005")?;
+            writeln!(
+                out,
+                "  %v = load {ty}, ptr %vp, align {align}, !tbaa !90005"
+            )?;
             writeln!(out, "  ret {ty} %v")?;
             writeln!(out, "slow:")?;
             writeln!(
@@ -502,7 +509,10 @@ pub(super) fn emit_checked_helpers(
                 out,
                 "  %vp = getelementptr inbounds {ty}, ptr %raw_data, i64 %idx"
             )?;
-            writeln!(out, "  store {ty} %val, ptr %vp, align 8, !tbaa !90005")?;
+            writeln!(
+                out,
+                "  store {ty} %val, ptr %vp, align {align}, !tbaa !90005"
+            )?;
             writeln!(out, "  ret void")?;
             writeln!(out, "slow:")?;
             writeln!(
@@ -570,7 +580,10 @@ pub(super) fn emit_checked_helpers(
                 out,
                 "  %vp = getelementptr inbounds {ty}, ptr %raw_data, i64 %len"
             )?;
-            writeln!(out, "  store {ty} %val, ptr %vp, align 8, !tbaa !90005")?;
+            writeln!(
+                out,
+                "  store {ty} %val, ptr %vp, align {align}, !tbaa !90005"
+            )?;
             writeln!(out, "  %new_len = add nuw i64 %len, 1")?;
             writeln!(
                 out,
@@ -585,6 +598,77 @@ pub(super) fn emit_checked_helpers(
             writeln!(out, "  ret void")?;
             writeln!(out, "}}\n")?;
         }
+
+        // The first look into the flat table of a `map<i64, i64>`, in place, so that a
+        // read and the write after it share their work. Offsets as asserted in
+        // iris_runtime.c: the map's table is at 32; the table's shift is at 16 and
+        // its pairs of a key and a value are from 24 on.
+        let probe = [
+            "  %nn = icmp ne ptr %map, null",
+            "  %real = icmp ne i64 %key, -9223372036854775808",
+            "  %may = and i1 %nn, %real",
+            "  br i1 %may, label %look, label %slow, !prof !90008",
+            "look:",
+            "  %tp = getelementptr inbounds i8, ptr %map, i64 32",
+            "  %t = load ptr, ptr %tp, align 8, !tbaa !90004",
+            "  %flat = icmp ne ptr %t, null",
+            "  br i1 %flat, label %first, label %slow, !prof !90008",
+            "first:",
+            "  %sp = getelementptr inbounds i8, ptr %t, i64 16",
+            "  %shift = load i64, ptr %sp, align 8, !tbaa !90004",
+            "  %mixed = mul i64 %key, -7046029254386353131",
+            "  %place = and i64 %shift, 63",
+            "  %at = lshr i64 %mixed, %place",
+            "  %pairs = getelementptr inbounds i8, ptr %t, i64 24",
+            "  %pair = getelementptr inbounds [2 x i64], ptr %pairs, i64 %at",
+            "  %there = load i64, ptr %pair, align 8, !tbaa !90005",
+            "  %same = icmp eq i64 %there, %key",
+        ]
+        .join("\n");
+        writeln!(
+            out,
+            "define internal i32 @__iris_map_get_i64_i64_fast(ptr %map, i64 %key, ptr %out) alwaysinline {{"
+        )?;
+        writeln!(out, "{probe}")?;
+        writeln!(out, "  br i1 %same, label %hit, label %slow, !prof !90008")?;
+        writeln!(out, "hit:")?;
+        writeln!(out, "  %vp = getelementptr inbounds i8, ptr %pair, i64 8")?;
+        writeln!(out, "  %v = load i64, ptr %vp, align 8, !tbaa !90005")?;
+        writeln!(out, "  store i64 %v, ptr %out, align 8")?;
+        writeln!(out, "  ret i32 1")?;
+        writeln!(out, "slow:")?;
+        writeln!(
+            out,
+            "  %found = call i32 @iris_map_get_i64_i64(ptr %map, i64 %key, ptr %out)"
+        )?;
+        writeln!(out, "  ret i32 %found")?;
+        writeln!(out, "}}\n")?;
+        writeln!(
+            out,
+            "define internal void @__iris_map_set_i64_i64_fast(ptr %map, i64 %key, i64 %val) alwaysinline {{"
+        )?;
+        writeln!(out, "{probe}")?;
+        writeln!(
+            out,
+            "  %tx = load i64, ptr @iris_tx_global_depth, align 8, !tbaa !90006"
+        )?;
+        writeln!(out, "  %no_tx = icmp eq i64 %tx, 0")?;
+        writeln!(out, "  %direct = and i1 %same, %no_tx")?;
+        writeln!(
+            out,
+            "  br i1 %direct, label %hit, label %slow, !prof !90008"
+        )?;
+        writeln!(out, "hit:")?;
+        writeln!(out, "  %vp = getelementptr inbounds i8, ptr %pair, i64 8")?;
+        writeln!(out, "  store i64 %val, ptr %vp, align 8, !tbaa !90005")?;
+        writeln!(out, "  ret void")?;
+        writeln!(out, "slow:")?;
+        writeln!(
+            out,
+            "  call void @iris_map_set_i64_i64(ptr %map, i64 %key, i64 %val)"
+        )?;
+        writeln!(out, "  ret void")?;
+        writeln!(out, "}}\n")?;
 
         writeln!(
             out,
@@ -656,7 +740,7 @@ pub(super) fn emit_checked_helpers(
         writeln!(out, "  ret i64 %len")?;
         writeln!(out, "}}\n")?;
 
-        for (sfx, ty) in [("i64", "i64"), ("f64", "double")] {
+        for (sfx, ty) in [("i64", "i64"), ("f64", "double"), ("u8", "i8")] {
             writeln!(
                 out,
                 "define internal {ty} @__iris_list_get_{sfx}_fast(ptr %list, i64 %idx, i64 %loc) alwaysinline {{"
@@ -701,6 +785,27 @@ pub(super) fn emit_checked_helpers(
             writeln!(out, "  ret void")?;
             writeln!(out, "}}\n")?;
         }
+
+        writeln!(
+            out,
+            "define internal i32 @__iris_map_get_i64_i64_fast(ptr %map, i64 %key, ptr %out) alwaysinline {{"
+        )?;
+        writeln!(
+            out,
+            "  %found = call i32 @iris_map_get_i64_i64(ptr %map, i64 %key, ptr %out)"
+        )?;
+        writeln!(out, "  ret i32 %found")?;
+        writeln!(out, "}}\n")?;
+        writeln!(
+            out,
+            "define internal void @__iris_map_set_i64_i64_fast(ptr %map, i64 %key, i64 %val) alwaysinline {{"
+        )?;
+        writeln!(
+            out,
+            "  call void @iris_map_set_i64_i64(ptr %map, i64 %key, i64 %val)"
+        )?;
+        writeln!(out, "  ret void")?;
+        writeln!(out, "}}\n")?;
 
         writeln!(
             out,
@@ -827,6 +932,7 @@ pub(super) fn emit_runtime_declares(out: &mut String, dso_local: bool) -> Result
         "declare void @iris_list_push(ptr, ptr)",
         "declare void @iris_list_push_i64(ptr, i64)",
         "declare void @iris_list_push_f64(ptr, double)",
+        "declare void @iris_list_push_u8(ptr, i8)",
         "declare void @iris_list_push_repeat_i64(ptr, i64, i64)",
         "declare void @iris_list_push_repeat_f64(ptr, i64, double)",
         "declare ptr @iris_list_reserve_push_fast(ptr, i64, i32)",
@@ -834,7 +940,9 @@ pub(super) fn emit_runtime_declares(out: &mut String, dso_local: bool) -> Result
         "declare ptr @iris_list_get(ptr, i64)",
         "declare i64 @iris_list_get_i64(ptr, i64) memory(read)",
         "declare double @iris_list_get_f64(ptr, i64) memory(read)",
+        "declare i8 @iris_list_get_u8(ptr, i64) memory(read)",
         "declare void @iris_list_set(ptr, i64, ptr)",
+        "declare void @iris_list_set_u8(ptr, i64, i8)",
         "declare void @iris_list_set_i64(ptr, i64, i64)",
         "declare void @iris_list_set_f64(ptr, i64, double)",
         "declare ptr @iris_list_pop(ptr)",
@@ -1242,6 +1350,10 @@ pub(super) fn emit_runtime_declares(out: &mut String, dso_local: bool) -> Result
         "declare ptr @iris_str_chars(ptr)",
         "declare ptr @iris_str_bytes(ptr)",
         "declare ptr @iris_file_read_bytes(ptr)",
+        "declare ptr @iris_input_bytes()",
+        "declare i64 @iris_output_bytes(ptr)",
+        "declare ptr @iris_text_bytes(ptr)",
+        "declare ptr @iris_bytes_text(ptr)",
         "declare i64 @iris_str_count(ptr, ptr)",
         // Math constants/predicates
         "declare double @iris_math_pi()",

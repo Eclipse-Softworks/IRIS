@@ -82,6 +82,7 @@ _Static_assert(offsetof(IrisEnum, len) == 16, "IrisEnum.len offset mismatch");
 #elif defined(_WIN32)
 #include <conio.h> /* _getch() for read_key */
 #include <direct.h>
+#include <fcntl.h> /* _O_BINARY */
 #include <io.h>
 #include <malloc.h>
 #include <sys/stat.h>
@@ -97,6 +98,7 @@ _Static_assert(offsetof(IrisEnum, len) == 16, "IrisEnum.len offset mismatch");
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>         /* socket readiness for async_readable */
+#include <sched.h>        /* sched_yield */
 #include <signal.h>       /* sigaltstack: report stack overflow */
 #include <sys/ioctl.h>    /* TIOCGWINSZ for term_rows/cols */
 #include <sys/resource.h> /* RLIMIT_STACK: tell overflow from a bad access */
@@ -3081,6 +3083,7 @@ static void show_own(ShowBuf *b, char *s) {
   xfree(s);
 }
 
+static inline IrisVal *list_at(IrisList *l, size_t i, IrisVal *spare);
 static void show_val(ShowBuf *b, IrisVal *v, int nested) {
   if (!v) {
     show_put(b, "unit");
@@ -3174,11 +3177,11 @@ static void show_val(ShowBuf *b, IrisVal *v, int nested) {
     int tuple = v->tag == IRIS_TAG_TUPLE;
     show_put(b, tuple ? "(" : "[");
     if (l) {
-      iris_list_ensure_boxed(l);
+      IrisVal spare;
       for (size_t i = 0; i < l->len; i++) {
         if (i > 0)
           show_put(b, ", ");
-        show_val(b, l->data[i], 1);
+        show_val(b, list_at(l, i, &spare), 1);
       }
     }
     show_put(b, tuple ? ")" : "]");
@@ -3388,25 +3391,43 @@ IrisVal *iris_result_unwrap_err(IrisResult *res) {
  * iteration, so on a 2-core box thread startup dominated and overlap was
  * minimal. Both disappear on a larger machine.
  *
- * A single global lock rather than per-list: the refcount mutex above is
- * already taken on every element operation, so the serialisation exists
- * regardless and a second global adds little. Per-list mutexes are the upgrade
- * path if profiling ever shows this to matter.
- *
- * Recursive, so that a public entry point which internally calls another
- * (`iris_str_split` builds its result with `iris_list_push`) cannot deadlock.
- * Auditing every internal caller instead would be a standing trap for anyone
- * adding a collection helper later.
+ * Each list and each map has a lock of its own, a byte. It is held for a few
+ * steps only, and nothing that runs code of the program (a `drop`) or takes
+ * another such lock happens meanwhile: old values are released afterwards.
  */
-static pthread_mutex_t coll_mu = PTHREAD_MUTEX_INITIALIZER;
-
-static void coll_lock(void) {
-  if (iris_mt_active())
-    pthread_mutex_lock(&coll_mu);
+static void thread_yield(void) {
+#if defined(_WIN32)
+  SwitchToThread();
+#elif !defined(__wasm__)
+  sched_yield();
+#endif
 }
-static void coll_unlock(void) {
+
+static inline int byte_lock_try(uint8_t *lock) {
+#if defined(_MSC_VER)
+  return _InterlockedExchange8((volatile char *)lock, 1) == 0;
+#else
+  return __atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE) == 0;
+#endif
+}
+
+static void coll_wait(uint8_t *lock) {
+  for (int tries = 1;; tries++) {
+    if (!IRIS_READ_FLAG(lock) && byte_lock_try(lock))
+      return;
+    if (tries % 64 == 0)
+      thread_yield();
+    if (tries >= 65536)
+      iris_sleep_ms(1); /* whoever holds it does not get to run */
+  }
+}
+static inline void coll_lock(uint8_t *lock) {
+  if (iris_mt_active() && !byte_lock_try(lock))
+    coll_wait(lock);
+}
+static inline void coll_unlock(uint8_t *lock) {
   if (iris_mt_active())
-    pthread_mutex_unlock(&coll_mu);
+    IRIS_SET_FLAG(lock, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -3480,6 +3501,7 @@ static int iris_list_is_chunk_ptr(const IrisList *l, const void *ptr) {
   return 0;
 }
 
+static inline void map_entries_of(IrisMap *m);
 static void iris_tx_free_map_entries(IrisMap *map) {
   if (!map || !map->buckets)
     return;
@@ -3529,7 +3551,7 @@ static void iris_tx_discard_snapshot(IrisTxSnapshot *snapshot) {
 static void iris_tx_restore_snapshot(IrisTxSnapshot *snapshot) {
   if (snapshot->kind == IRIS_TX_LIST) {
     IrisList *target = (IrisList *)snapshot->target;
-    coll_lock();
+    coll_lock(&target->lock);
     // 1. Release non-chunk elements added during the transaction
     for (size_t i = snapshot->before.list.len; i < target->len; i++) {
       IrisVal *val = target->data[i];
@@ -3565,15 +3587,17 @@ static void iris_tx_restore_snapshot(IrisTxSnapshot *snapshot) {
     xfree(snapshot->before.list.data);
     snapshot->before.list.data = NULL;
     snapshot->before.list.len = snapshot->before.list.cap = 0;
-    coll_unlock();
+    coll_unlock(&target->lock);
   } else if (snapshot->kind == IRIS_TX_MAP) {
     IrisMap *target = (IrisMap *)snapshot->target;
-    coll_lock();
+    coll_lock(&target->lock);
     iris_tx_free_map_entries(target);
+    snapshot->before.map.lock = target->lock; /* it is still held */
+    snapshot->before.map.was_flat = target->was_flat;
     *target = snapshot->before.map;
     snapshot->before.map.buckets = NULL;
     snapshot->before.map.n_buckets = snapshot->before.map.len = 0;
-    coll_unlock();
+    coll_unlock(&target->lock);
   } else if (snapshot->kind == IRIS_TX_ATOMIC) {
     IrisAtomic *target = (IrisAtomic *)snapshot->target;
     pthread_mutex_lock(&target->mu);
@@ -3594,7 +3618,7 @@ static void iris_tx_record_list(IrisList *list) {
   IrisTxSnapshot *snapshot = xcalloc(1, sizeof(*snapshot));
   snapshot->kind = IRIS_TX_LIST;
   snapshot->target = list;
-  coll_lock();
+  coll_lock(&list->lock);
   snapshot->before.list.len = list->len;
   snapshot->before.list.cap = list->cap;
   snapshot->before.list.chunks = list->chunks;
@@ -3610,7 +3634,7 @@ static void iris_tx_record_list(IrisList *list) {
   } else {
     snapshot->before.list.data = NULL;
   }
-  coll_unlock();
+  coll_unlock(&list->lock);
   snapshot->next = iris_tx_top->snapshots;
   iris_tx_top->snapshots = snapshot;
 }
@@ -3619,10 +3643,11 @@ static void iris_tx_record_map(IrisMap *map) {
   if (!iris_tx_top || !map ||
       iris_tx_has_snapshot(iris_tx_top, IRIS_TX_MAP, map))
     return;
+  map_entries_of(map);
   IrisTxSnapshot *snapshot = xcalloc(1, sizeof(*snapshot));
   snapshot->kind = IRIS_TX_MAP;
   snapshot->target = map;
-  coll_lock();
+  coll_lock(&map->lock);
   snapshot->before.map.n_buckets = map->n_buckets;
   snapshot->before.map.len = map->len;
   snapshot->before.map.key_order = map->key_order;
@@ -3648,7 +3673,7 @@ static void iris_tx_record_map(IrisMap *map) {
       tail = &copy->next;
     }
   }
-  coll_unlock();
+  coll_unlock(&map->lock);
   snapshot->next = iris_tx_top->snapshots;
   iris_tx_top->snapshots = snapshot;
 }
@@ -4463,6 +4488,9 @@ static void iris_list_box_numbers(IrisList *l) {
     if (kind == 1) {
       slot->tag = IRIS_TAG_I64;
       slot->i64 = ((const int64_t *)raw)[i];
+    } else if (kind == 3) {
+      slot->tag = IRIS_TAG_I64;
+      slot->i64 = ((const uint8_t *)raw)[i];
     } else {
       slot->tag = IRIS_TAG_F64;
       slot->f64 = ((const double *)raw)[i];
@@ -4507,7 +4535,7 @@ void iris_list_push(IrisList *l, IrisVal *val) {
   iris_list_ensure_boxed(l);
   if (iris_needs_arena_copy(val)) {
     if (iris_tx_top)
-      coll_lock();
+      coll_lock(&l->lock);
     if (l->len == l->cap) {
       l->cap = l->cap ? l->cap * 2 : 8;
       l->data = xrealloc(l->data, sizeof(IrisVal *) * l->cap);
@@ -4516,7 +4544,7 @@ void iris_list_push(IrisList *l, IrisVal *val) {
     *slot = *val;
     l->data[l->len++] = slot;
     if (iris_tx_top)
-      coll_unlock();
+      coll_unlock(&l->lock);
     return;
   }
   if (!iris_tx_top) {
@@ -4529,7 +4557,7 @@ void iris_list_push(IrisList *l, IrisVal *val) {
     l->data[l->len++] = val;
     return;
   }
-  coll_lock();
+  coll_lock(&l->lock);
   if (l->len == l->cap) {
     l->cap = l->cap ? l->cap * 2 : 8;
     l->data = xrealloc(l->data, sizeof(IrisVal *) * l->cap);
@@ -4537,7 +4565,7 @@ void iris_list_push(IrisList *l, IrisVal *val) {
   if (val)
     iris_retain(val);
   l->data[l->len++] = val;
-  coll_unlock();
+  coll_unlock(&l->lock);
 }
 /* Scalar lists often hold short shapes and coordinates. Keep their first
  * buffer small, then rejoin the usual growth sequence at sixteen entries. */
@@ -4616,10 +4644,34 @@ void iris_list_push_f64(IrisList *l, double val) {
   }
   list_push_f64_slow(l, val);
 }
+/* A `list<u8>` takes one byte for each element. */
+static IRIS_LIST_SLOW void list_push_u8_slow(IrisList *l, uint8_t val) {
+  if (!iris_tx_top && l) {
+    if (l->len == 0 && l->elem_kind == 0 && !l->chunks)
+      iris_list_start_numbers(l, 3, 32, xmalloc(32));
+    if (l->elem_kind == 3) {
+      if (l->len == l->cap) {
+        l->cap *= 2;
+        l->raw_data = xrealloc(l->raw_data, l->cap);
+      }
+      ((uint8_t *)l->raw_data)[l->len++] = val;
+      return;
+    }
+  }
+  list_push_i64_slow(l, val);
+}
+void iris_list_push_u8(IrisList *l, uint8_t val) {
+  if (l && l->elem_kind == 3 && l->len < l->cap && !iris_tx_top) {
+    ((uint8_t *)l->raw_data)[l->len++] = val;
+    return;
+  }
+  list_push_u8_slow(l, val);
+}
 #undef IRIS_LIST_SLOW
+static size_t list_number_size(int kind) { return kind == 3 ? 1 : 8; }
 void *iris_list_reserve_push_fast(IrisList *l, int64_t count,
                                   int32_t elem_kind) {
-  if (!l || count <= 0 || iris_tx_top || (elem_kind != 1 && elem_kind != 2))
+  if (!l || count <= 0 || iris_tx_top || elem_kind < 1 || elem_kind > 3)
     return NULL;
   if (l->elem_kind != elem_kind && (l->len || l->elem_kind || l->chunks))
     return NULL;
@@ -4633,17 +4685,18 @@ void *iris_list_reserve_push_fast(IrisList *l, int64_t count,
   }
   size_t old_len = l->len;
   size_t need = old_len + (size_t)count;
+  size_t size = list_number_size(elem_kind);
   if (!l->elem_kind) {
-    iris_list_start_numbers(l, (uint8_t)elem_kind, need, xmalloc(need * 8));
+    iris_list_start_numbers(l, (uint8_t)elem_kind, need, xmalloc(need * size));
   } else if (need > l->cap) {
     size_t cap = l->cap ? l->cap : 16;
     while (cap < need)
       cap = cap > limit / 2 ? need : cap * 2;
-    l->raw_data = xrealloc(l->raw_data, cap * 8);
+    l->raw_data = xrealloc(l->raw_data, cap * size);
     l->cap = cap;
   }
   l->len = need;
-  return (char *)l->raw_data + old_len * 8;
+  return (char *)l->raw_data + old_len * size;
 }
 
 void iris_list_push_repeat_i64(IrisList *l, int64_t count, int64_t val) {
@@ -4687,6 +4740,8 @@ int64_t iris_list_get_i64(IrisList *l, int64_t idx) {
     int kind = IRIS_READ_FLAG(&l->elem_kind);
     if (kind == 1)
       return ((const int64_t *)l->raw_data)[idx];
+    if (kind == 3)
+      return ((const uint8_t *)l->raw_data)[idx];
     if (kind == 0) {
       IrisVal *v = l->data[idx];
       if (v && v->tag == IRIS_TAG_I64)
@@ -4694,6 +4749,9 @@ int64_t iris_list_get_i64(IrisList *l, int64_t idx) {
     }
   }
   return iris_unbox_i64(iris_list_get(l, idx));
+}
+uint8_t iris_list_get_u8(IrisList *l, int64_t idx) {
+  return (uint8_t)iris_list_get_i64(l, idx);
 }
 double iris_list_get_f64(IrisList *l, int64_t idx) {
   if (l && idx >= 0 && (size_t)idx < l->len) {
@@ -4731,9 +4789,9 @@ void iris_list_set(IrisList *l, int64_t idx, IrisVal *val) {
       }
     }
   }
-  coll_lock();
+  coll_lock(&l->lock);
   if (idx < 0 || (size_t)idx >= l->len) {
-    coll_unlock();
+    coll_unlock(&l->lock);
     iris_runtime_error("E0403",
                        "index %" PRId64 " is out of bounds for length %zu",
                        (int64_t)idx, l ? l->len : (size_t)0);
@@ -4741,10 +4799,12 @@ void iris_list_set(IrisList *l, int64_t idx, IrisVal *val) {
   }
   if (val)
     iris_retain(val);
-  if (l->data[idx] && !iris_list_is_chunk_ptr(l, l->data[idx]))
-    iris_release(l->data[idx]);
+  IrisVal *before = l->data[idx];
+  int owned = before && !iris_list_is_chunk_ptr(l, before);
   l->data[idx] = val;
-  coll_unlock();
+  coll_unlock(&l->lock);
+  if (owned)
+    iris_release(before);
 }
 void iris_list_set_i64(IrisList *l, int64_t idx, int64_t val) {
   if (!iris_tx_top && l && idx >= 0 && (size_t)idx < l->len) {
@@ -4762,6 +4822,13 @@ void iris_list_set_i64(IrisList *l, int64_t idx, int64_t val) {
   }
   iris_list_set(l, idx, iris_box_i64(val));
 }
+void iris_list_set_u8(IrisList *l, int64_t idx, uint8_t val) {
+  if (!iris_tx_top && l && idx >= 0 && (size_t)idx < l->len &&
+      l->elem_kind == 3)
+    ((uint8_t *)l->raw_data)[idx] = val;
+  else
+    iris_list_set_i64(l, idx, val);
+}
 void iris_list_set_f64(IrisList *l, int64_t idx, double val) {
   if (!iris_tx_top && l && idx >= 0 && (size_t)idx < l->len) {
     if (l->elem_kind == 2) {
@@ -4778,17 +4845,60 @@ void iris_list_set_f64(IrisList *l, int64_t idx, double val) {
   }
   iris_list_set(l, idx, iris_box_f64(val));
 }
+/* Element `i`, wherever it is: a plain number is written to `spare`. Unlike
+ * `iris_list_get` this leaves the list as it is. Boxes for every number take
+ * eight times the memory, and make all that follows slower. */
+static inline IrisVal *list_at(IrisList *l, size_t i, IrisVal *spare) {
+  int kind = IRIS_READ_FLAG(&l->elem_kind);
+  if (kind == 0)
+    return l->data[i];
+  spare->vflags = IRIS_VFLAG_ARENA; /* nobody's object: to be copied */
+  spare->tag = kind == 2 ? IRIS_TAG_F64 : IRIS_TAG_I64;
+  if (kind == 1)
+    spare->i64 = ((const int64_t *)l->raw_data)[i];
+  else if (kind == 2)
+    spare->f64 = ((const double *)l->raw_data)[i];
+  else
+    spare->i64 = ((const uint8_t *)l->raw_data)[i];
+  return spare;
+}
+
+/* A new list of the plain numbers from `start` to `end`, or NULL when the
+ * list holds boxes. */
+static IrisList *list_copy_numbers(IrisList *l, size_t start, size_t end) {
+  int kind = IRIS_READ_FLAG(&l->elem_kind);
+  if (kind == 0)
+    return NULL;
+  IrisList *r = iris_list_new();
+  if (start >= end)
+    return r;
+  size_t size = list_number_size(kind), n = end - start;
+  void *numbers = xmalloc(n * size);
+  memcpy(numbers, (const char *)l->raw_data + start * size, n * size);
+  iris_list_start_numbers(r, (uint8_t)kind, n, numbers);
+  r->len = n;
+  return r;
+}
+
+static IrisVal *number_box(const IrisVal *v);
+
 IrisVal *iris_list_pop(IrisList *l) {
   iris_tx_record_list(l);
+  if (l->elem_kind != 0 && l->len > 0) {
+    IrisVal spare;
+    IrisVal *last = list_at(l, l->len - 1, &spare);
+    l->len--;
+    return number_box(last);
+  }
   iris_list_ensure_boxed(l);
-  coll_lock();
+  coll_lock(&l->lock);
   if (l->len == 0) {
-    coll_unlock();
+    coll_unlock(&l->lock);
     fprintf(stderr, "iris: pop on empty list\n");
     iris_fatal();
   }
   IrisVal *v = l->data[--l->len];
-  coll_unlock();
+  coll_unlock(&l->lock);
   return v;
 }
 
@@ -4859,6 +4969,147 @@ static IrisMapEntry *map_find_number(const IrisMap *m, int64_t number) {
   return e;
 }
 
+/* A map with whole numbers as keys and as values starts as a flat table of
+ * pairs: an entry takes 16 bytes instead of about 140, so a large map stays in
+ * the processor's caches. The first function that needs entries makes them
+ * (`map_entries_of`), and from then on the map is like any other.
+ *
+ * A pair is where its key belongs, or in the next free place after that. */
+struct IrisFlatMap {
+  struct IrisFlatMap *older;
+  size_t cap;    /* a power of two */
+  int64_t shift; /* 64 less its exponent */
+  int64_t pairs[]; /* key, value, key, value, .. */
+};
+#if !defined(_MSC_VER) && INTPTR_MAX == INT64_MAX
+/* Generated code looks into the table itself. */
+_Static_assert(offsetof(IrisMap, flat) == 32, "IrisMap.flat offset mismatch");
+_Static_assert(offsetof(struct IrisFlatMap, shift) == 16 &&
+                   offsetof(struct IrisFlatMap, pairs) == 24,
+               "IrisFlatMap offset mismatch");
+#endif
+#define FLAT_FREE INT64_MIN /* no key of a flat table */
+
+static inline size_t flat_place(const IrisFlatMap *t, int64_t key) {
+  return (size_t)(((uint64_t)key * UINT64_C(0x9E3779B97F4A7C15)) >> t->shift);
+}
+/* The pair of `key`, or the free one where it would go. */
+static inline int64_t *flat_find(IrisFlatMap *t, int64_t key) {
+  size_t at = flat_place(t, key);
+  for (;;) {
+    int64_t *pair = &t->pairs[2 * at];
+    if (pair[0] == key || pair[0] == FLAT_FREE)
+      return pair;
+    at = (at + 1) & (t->cap - 1);
+  }
+}
+static IrisFlatMap *flat_new(size_t cap) {
+  IrisFlatMap *t =
+      (IrisFlatMap *)xmalloc(sizeof(IrisFlatMap) + cap * 2 * sizeof(int64_t));
+  t->cap = cap;
+  t->shift = 64;
+  for (size_t c = cap; c > 1; c /= 2)
+    t->shift--;
+  for (size_t i = 0; i < cap; i++)
+    t->pairs[2 * i] = FLAT_FREE;
+  return t;
+}
+/* A table that is not used any more. With several threads, one may still be
+ * reading it: then it goes with the map. */
+static void flat_retire(IrisMap *m, IrisFlatMap *t) {
+  if (!iris_mt_active()) {
+    xfree(t);
+    return;
+  }
+  t->older = m->was_flat;
+  m->was_flat = t;
+}
+/* 0 when the pair cannot be in a flat table. The caller holds the lock. */
+static int flat_set(IrisMap *m, int64_t key, int64_t val) {
+  IrisFlatMap *t = m->flat;
+  if (key == FLAT_FREE || (!t && m->len > 0))
+    return 0;
+  if (!t)
+    IRIS_SET_PTR(&m->flat, t = flat_new(16));
+  int64_t *pair = flat_find(t, key);
+  if (pair[0] == FLAT_FREE) {
+    if ((m->len + 1) * 3 > t->cap * 2) {
+      IrisFlatMap *grown = flat_new(t->cap * 2);
+      for (size_t i = 0; i < t->cap; i++) {
+        const int64_t *from = &t->pairs[2 * i];
+        if (from[0] == FLAT_FREE)
+          continue;
+        int64_t *to = flat_find(grown, from[0]);
+        to[0] = from[0];
+        to[1] = from[1];
+      }
+      IRIS_SET_PTR(&m->flat, grown);
+      flat_retire(m, t);
+      pair = flat_find(grown, key);
+    }
+    pair[0] = key;
+    m->len++;
+  }
+  pair[1] = val;
+  return 1;
+}
+/* Takes a pair out and moves those back that had to make way for it. */
+static void flat_remove(IrisMap *m, int64_t key) {
+  IrisFlatMap *t = m->flat;
+  int64_t *pair = key == FLAT_FREE ? NULL : flat_find(t, key);
+  if (!pair || pair[0] == FLAT_FREE)
+    return;
+  size_t mask = t->cap - 1, hole = (size_t)(pair - t->pairs) / 2, at = hole;
+  for (;;) {
+    at = (at + 1) & mask;
+    int64_t *next = &t->pairs[2 * at];
+    if (next[0] == FLAT_FREE)
+      break;
+    size_t home = flat_place(t, next[0]);
+    if (((at - home) & mask) >= ((at - hole) & mask)) {
+      t->pairs[2 * hole] = next[0];
+      t->pairs[2 * hole + 1] = next[1];
+      hole = at;
+    }
+  }
+  t->pairs[2 * hole] = FLAT_FREE;
+  m->len--;
+}
+
+static IrisMapEntry *map_new_entry(const IrisMap *m, const char *key, size_t hash);
+static void iris_map_grow(IrisMap *m);
+
+/* From here on the map has entries. The caller holds the lock. */
+static void map_entries_locked(IrisMap *m) {
+  IrisFlatMap *t = m->flat;
+  if (!t)
+    return;
+  while ((m->len + 1) * 4 >= m->n_buckets * 3)
+    iris_map_grow(m);
+  for (size_t i = 0; i < t->cap; i++) {
+    int64_t key = t->pairs[2 * i];
+    if (key == FLAT_FREE)
+      continue;
+    char text[24];
+    snprintf(text, sizeof text, "%" PRId64, key);
+    IrisMapEntry *e = map_new_entry(m, text, hash_number(key));
+    e->inline_i64 = t->pairs[2 * i + 1];
+    e->is_inline_i64 = 1;
+    size_t h = e->hash & (m->n_buckets - 1);
+    e->next = m->buckets[h];
+    m->buckets[h] = e;
+  }
+  IRIS_SET_PTR(&m->flat, NULL);
+  flat_retire(m, t);
+}
+static inline void map_entries_of(IrisMap *m) {
+  if (m && IRIS_READ_PTR(&m->flat)) {
+    coll_lock(&m->lock);
+    map_entries_locked(m);
+    coll_unlock(&m->lock);
+  }
+}
+
 static void iris_map_box_entry(IrisMapEntry *e) {
   int shared = iris_mt_active();
   if (shared)
@@ -4916,7 +5167,8 @@ int64_t iris_map_note_key(IrisMap *m, const char *key_str, IrisVal *key) {
    * below unless an entry took it. */
   iris_retain(key);
   if (m && key_str) {
-    coll_lock();
+    map_entries_of(m);
+    coll_lock(&m->lock);
     size_t hash = map_text_hash(m, key_str);
     IrisMapEntry *e = m->buckets[hash & (m->n_buckets - 1)];
     while (e && (e->hash != hash || strcmp(e->key, key_str) != 0))
@@ -4925,7 +5177,7 @@ int64_t iris_map_note_key(IrisMap *m, const char *key_str, IrisVal *key) {
       iris_retain(key);
       e->key_val = key;
     }
-    coll_unlock();
+    coll_unlock(&m->lock);
   }
   iris_release(key);
   return 0;
@@ -4944,20 +5196,22 @@ static IrisMapEntry *map_new_entry(const IrisMap *m, const char *key, size_t has
 void iris_map_set_str(IrisMap *m, const char *key_in, IrisVal *val) {
   if (!m || !key_in)
     return;
+  map_entries_of(m);
   iris_tx_record_map(m);
-  coll_lock();
+  coll_lock(&m->lock);
   size_t hash = map_text_hash(m, key_in);
   size_t h = hash & (m->n_buckets - 1);
   for (IrisMapEntry *e = m->buckets[h]; e; e = e->next) {
     if (e->hash == hash && strcmp(e->key, key_in) == 0) {
       if (val)
         iris_retain(val);
-      if (e->val)
-        iris_release(e->val);
+      IrisVal *before = e->val;
       e->is_inline_i64 = 0;
       e->inline_i64 = 0;
       e->val = val;
-      coll_unlock();
+      coll_unlock(&m->lock);
+      if (before)
+        iris_release(before);
       return;
     }
   }
@@ -4975,28 +5229,30 @@ void iris_map_set_str(IrisMap *m, const char *key_in, IrisVal *val) {
   e->next = m->buckets[h];
   m->buckets[h] = e;
   m->len++;
-  coll_unlock();
+  coll_unlock(&m->lock);
 }
 void iris_map_set_str_i64(IrisMap *m, const char *key_in, int64_t val) {
   if (!m || !key_in)
     return;
+  map_entries_of(m);
   if (!iris_tx_top) {
-    coll_lock();
+    coll_lock(&m->lock);
     size_t hash = map_text_hash(m, key_in);
     size_t h = hash & (m->n_buckets - 1);
     for (IrisMapEntry *e = m->buckets[h]; e; e = e->next) {
       if (e->hash == hash && strcmp(e->key, key_in) == 0) {
         if (e->is_inline_i64) {
           e->inline_i64 = val;
-          coll_unlock();
+          coll_unlock(&m->lock);
           return;
         }
-        if (e->val)
-          iris_release(e->val);
+        IrisVal *before = e->val;
         e->val = NULL;
         e->inline_i64 = val;
         e->is_inline_i64 = 1;
-        coll_unlock();
+        coll_unlock(&m->lock);
+        if (before)
+          iris_release(before);
         return;
       }
     }
@@ -5012,7 +5268,7 @@ void iris_map_set_str_i64(IrisMap *m, const char *key_in, int64_t val) {
     e->next = m->buckets[h];
     m->buckets[h] = e;
     m->len++;
-    coll_unlock();
+    coll_unlock(&m->lock);
     return;
   }
   iris_map_set_str(m, key_in, iris_box_i64(val));
@@ -5020,6 +5276,7 @@ void iris_map_set_str_i64(IrisMap *m, const char *key_in, int64_t val) {
 int iris_map_get_str_i64(IrisMap *m, const char *key_in, int64_t *out_val) {
   if (!m || !key_in || !out_val)
     return 0;
+  map_entries_of(m);
   size_t hash = map_text_hash(m, key_in);
   size_t h = hash & (m->n_buckets - 1);
   for (IrisMapEntry *e = m->buckets[h]; e; e = e->next) {
@@ -5063,13 +5320,25 @@ void iris_map_set_i64_i64(IrisMap *m, int64_t key, int64_t val) {
     iris_release(boxed);
     return;
   }
-  coll_lock();
+  /* A new value for a key that is there moves nothing. */
+  IrisFlatMap *t = IRIS_READ_PTR(&m->flat);
+  int64_t *pair = t && key != FLAT_FREE ? flat_find(t, key) : NULL;
+  if (pair && pair[0] == key) {
+    pair[1] = val;
+    return;
+  }
+  coll_lock(&m->lock);
+  if (flat_set(m, key, val)) {
+    coll_unlock(&m->lock);
+    return;
+  }
+  map_entries_locked(m);
   IrisMapEntry *e = map_entry_of_number(m, key);
   IrisVal *before = e->val;
   e->val = NULL;
   e->inline_i64 = val;
   e->is_inline_i64 = 1;
-  coll_unlock();
+  coll_unlock(&m->lock);
   if (before)
     iris_release(before);
 }
@@ -5080,6 +5349,16 @@ int iris_map_get_i64_i64(IrisMap *m, int64_t key, int64_t *out_val) {
     char text[24];
     snprintf(text, sizeof text, "%" PRId64, key);
     return iris_map_get_str_i64(m, text, out_val);
+  }
+  IrisFlatMap *t = IRIS_READ_PTR(&m->flat);
+  if (t) {
+    if (key == FLAT_FREE)
+      return 0;
+    const int64_t *pair = flat_find(t, key);
+    if (pair[0] != key)
+      return 0;
+    *out_val = pair[1];
+    return 1;
   }
   IrisMapEntry *e = map_find_number(m, key);
   if (!e)
@@ -5098,16 +5377,17 @@ void iris_map_set(IrisMap *m, IrisVal *key, IrisVal *val) {
     /* A number as value is kept in the entry itself, but not in a
      * transaction, as in `iris_map_set_str_i64`. */
     int plain = val && val->tag == IRIS_TAG_I64 && !iris_tx_top;
+    map_entries_of(m);
     if (val)
       iris_retain(val);
     iris_tx_record_map(m);
-    coll_lock();
+    coll_lock(&m->lock);
     IrisMapEntry *e = map_entry_of_number(m, number);
     IrisVal *before = e->val;
     e->val = plain ? NULL : val;
     e->inline_i64 = plain ? val->i64 : 0;
     e->is_inline_i64 = (uint8_t)plain;
-    coll_unlock();
+    coll_unlock(&m->lock);
     if (before)
       iris_release(before);
     /* A box that nothing else holds goes with this. */
@@ -5125,6 +5405,7 @@ void iris_map_set(IrisMap *m, IrisVal *key, IrisVal *val) {
 IrisOption *iris_map_get_str(IrisMap *m, const char *key_in) {
   if (!m || !key_in)
     return iris_make_none();
+  map_entries_of(m);
   size_t hash = map_text_hash(m, key_in);
   size_t h = hash & (m->n_buckets - 1);
   for (IrisMapEntry *e = m->buckets[h]; e; e = e->next)
@@ -5135,6 +5416,11 @@ IrisOption *iris_map_get_str(IrisMap *m, const char *key_in) {
 IrisOption *iris_map_get(IrisMap *m, IrisVal *key) {
   int64_t number;
   if (map_number_key(m, key, &number)) {
+    int64_t found;
+    if (IRIS_READ_PTR(&m->flat))
+      return iris_map_get_i64_i64(m, number, &found)
+                 ? iris_make_some(iris_box_i64(found))
+                 : iris_make_none();
     IrisMapEntry *e = map_find_number(m, number);
     if (!e)
       return iris_make_none();
@@ -5150,6 +5436,7 @@ IrisOption *iris_map_get(IrisMap *m, IrisVal *key) {
 int iris_map_contains_str(IrisMap *m, const char *key_in) {
   if (!m || !key_in)
     return 0;
+  map_entries_of(m);
   size_t hash = map_text_hash(m, key_in);
   size_t h = hash & (m->n_buckets - 1);
   for (IrisMapEntry *e = m->buckets[h]; e; e = e->next)
@@ -5159,8 +5446,11 @@ int iris_map_contains_str(IrisMap *m, const char *key_in) {
 }
 int iris_map_contains(IrisMap *m, IrisVal *key) {
   int64_t number;
-  if (map_number_key(m, key, &number))
-    return map_find_number(m, number) != NULL;
+  if (map_number_key(m, key, &number)) {
+    int64_t found;
+    return IRIS_READ_PTR(&m->flat) ? iris_map_get_i64_i64(m, number, &found)
+                                   : map_find_number(m, number) != NULL;
+  }
   char *key_str = iris_value_to_str(key);
   int found = iris_map_contains_str(m, key_str);
   xfree(key_str);
@@ -5169,8 +5459,9 @@ int iris_map_contains(IrisMap *m, IrisVal *key) {
 void iris_map_remove_str(IrisMap *m, const char *key_in) {
   if (!m || !key_in)
     return;
+  map_entries_of(m);
   iris_tx_record_map(m);
-  coll_lock();
+  coll_lock(&m->lock);
   size_t hash = map_text_hash(m, key_in);
   size_t h = hash & (m->n_buckets - 1);
   IrisMapEntry **pp = &m->buckets[h];
@@ -5178,6 +5469,8 @@ void iris_map_remove_str(IrisMap *m, const char *key_in) {
     if ((*pp)->hash == hash && strcmp((*pp)->key, key_in) == 0) {
       IrisMapEntry *doomed = *pp;
       *pp = doomed->next;
+      m->len--;
+      coll_unlock(&m->lock);
       if (doomed->val)
         iris_release(doomed->val);
       if (doomed->key_val)
@@ -5185,15 +5478,24 @@ void iris_map_remove_str(IrisMap *m, const char *key_in) {
       if (doomed->key && doomed->key != (char *)(doomed + 1))
         xfree(doomed->key);
       xfree(doomed);
-      m->len--;
-      coll_unlock();
       return;
     }
     pp = &(*pp)->next;
   }
-  coll_unlock();
+  coll_unlock(&m->lock);
 }
 void iris_map_remove(IrisMap *m, IrisVal *key) {
+  int64_t number;
+  if (!iris_tx_top && map_number_key(m, key, &number) &&
+      IRIS_READ_PTR(&m->flat)) {
+    coll_lock(&m->lock);
+    if (m->flat) {
+      flat_remove(m, number);
+      coll_unlock(&m->lock);
+      return;
+    }
+    coll_unlock(&m->lock);
+  }
   char *key_str = iris_value_to_str(key); /* see iris_map_set */
   iris_map_remove_str(m, key_str);
   xfree(key_str);
@@ -5214,10 +5516,13 @@ int iris_list_eq(IrisList *a, IrisList *b) {
     return 0;
   if (a->len != b->len)
     return 0;
-  iris_list_ensure_boxed(a);
-  iris_list_ensure_boxed(b);
+  int kind = IRIS_READ_FLAG(&a->elem_kind);
+  if ((kind == 1 || kind == 3) && IRIS_READ_FLAG(&b->elem_kind) == kind)
+    return memcmp(a->raw_data, b->raw_data, a->len * list_number_size(kind)) ==
+           0;
+  IrisVal x, y;
   for (size_t i = 0; i < a->len; i++) {
-    if (!iris_val_equal(a->data[i], b->data[i]))
+    if (!iris_val_equal(list_at(a, i, &x), list_at(b, i, &y)))
       return 0;
   }
   return 1;
@@ -5254,6 +5559,8 @@ int iris_map_eq(IrisMap *a, IrisMap *b) {
     return 0;
   if (a->len != b->len)
     return 0;
+  map_entries_of(a);
+  map_entries_of(b);
   for (size_t i = 0; i < a->n_buckets; i++) {
     IrisMapEntry *cur = a->buckets[i];
     while (cur) {
@@ -5387,12 +5694,19 @@ static int iris_val_equal(IrisVal *a, IrisVal *b) {
 int iris_list_contains(IrisList *l, IrisVal *val) {
   if (!l || !val)
     return 0;
-  iris_list_ensure_boxed(l);
+  IrisVal spare;
   for (size_t i = 0; i < l->len; i++) {
-    if (iris_val_equal(l->data[i], val))
+    if (iris_val_equal(list_at(l, i, &spare), val))
       return 1;
   }
   return 0;
+}
+
+/* NaN goes after every number. */
+static int compare_f64(double a, double b) {
+  if (a > b || a < b)
+    return a > b ? 1 : -1;
+  return (a != a) - (b != b);
 }
 
 static int iris_val_compare(IrisVal *a, IrisVal *b) {
@@ -5411,9 +5725,9 @@ static int iris_val_compare(IrisVal *a, IrisVal *b) {
   case IRIS_TAG_I32:
     return (a->i32 > b->i32) ? 1 : (a->i32 < b->i32 ? -1 : 0);
   case IRIS_TAG_F64:
-    return (a->f64 > b->f64) ? 1 : (a->f64 < b->f64 ? -1 : 0);
+    return compare_f64(a->f64, b->f64);
   case IRIS_TAG_F32:
-    return (a->f32 > b->f32) ? 1 : (a->f32 < b->f32 ? -1 : 0);
+    return compare_f64(a->f32, b->f32);
   case IRIS_TAG_BOOL:
     return (int)a->boolean - (int)b->boolean;
   case IRIS_TAG_STR:
@@ -5457,11 +5771,58 @@ static void iris_merge_sort_rec(IrisVal **arr, IrisVal **tmp, size_t lo,
   iris_merge(arr, tmp, lo, mid, hi);
 }
 
+/* The same for plain numbers: 0.0 and -0.0 keep their order too, and NaN is
+ * the only number that is not equal to itself. */
+#define SORT_NUMBERS(name, type)                                               \
+  static void name(type *a, type *tmp, size_t n) {                             \
+    if (n <= 1)                                                                \
+      return;                                                                  \
+    size_t mid = n / 2, i = 0, j = mid, k = 0;                                 \
+    name(a, tmp, mid);                                                         \
+    name(a + mid, tmp, n - mid);                                               \
+    while (i < mid && j < n) {                                                 \
+      int later = a[i] > a[j] || (a[i] != a[i] && a[j] == a[j]);               \
+      tmp[k++] = later ? a[j] : a[i];                                          \
+      j += (size_t)later;                                                      \
+      i += (size_t)!later;                                                     \
+    }                                                                          \
+    memcpy(tmp + k, a + i, (mid - i) * sizeof(type));                          \
+    memcpy(a, tmp, (k + mid - i) * sizeof(type));                              \
+  }
+SORT_NUMBERS(sort_i64, int64_t)
+SORT_NUMBERS(sort_f64, double)
+#undef SORT_NUMBERS
+
+static int list_sort_numbers(IrisList *l) {
+  if (l->elem_kind == 3) {
+    size_t count[256] = {0}, at = 0;
+    uint8_t *all = (uint8_t *)l->raw_data;
+    for (size_t i = 0; i < l->len; i++)
+      count[all[i]]++;
+    for (int value = 0; value < 256; value++) {
+      memset(all + at, value, count[value]);
+      at += count[value];
+    }
+    return 1;
+  }
+  void *tmp = l->elem_kind ? malloc(l->len * 8) : NULL;
+  if (!tmp)
+    return 0;
+  if (l->elem_kind == 1)
+    sort_i64((int64_t *)l->raw_data, (int64_t *)tmp, l->len);
+  else
+    sort_f64((double *)l->raw_data, (double *)tmp, l->len);
+  free(tmp);
+  return 1;
+}
+
 void iris_list_sort(IrisList *l) {
   if (!l || l->len <= 1)
     return;
-  iris_list_ensure_boxed(l);
   iris_tx_record_list(l);
+  if (list_sort_numbers(l))
+    return;
+  iris_list_ensure_boxed(l);
   IrisVal **tmp = (IrisVal **)malloc(l->len * sizeof(IrisVal *));
   if (!tmp)
     return; /* OOM — leave list unsorted rather than crash */
@@ -5470,32 +5831,47 @@ void iris_list_sort(IrisList *l) {
 }
 
 IrisList *iris_list_concat(IrisList *a, IrisList *b) {
+  if (!a || !b || a->len == 0 || b->len == 0) {
+    IrisList *only = a && a->len ? a : b;
+    IrisList *copy = only ? list_copy_numbers(only, 0, only->len) : NULL;
+    if (copy)
+      return copy;
+  } else {
+    int kind = IRIS_READ_FLAG(&a->elem_kind);
+    if (kind && IRIS_READ_FLAG(&b->elem_kind) == kind) {
+      size_t size = list_number_size(kind), n = a->len + b->len;
+      char *numbers = (char *)xmalloc(n * size);
+      memcpy(numbers, a->raw_data, a->len * size);
+      memcpy(numbers + a->len * size, b->raw_data, b->len * size);
+      IrisList *r = iris_list_new();
+      iris_list_start_numbers(r, (uint8_t)kind, n, numbers);
+      r->len = n;
+      return r;
+    }
+  }
   IrisList *r = iris_list_new();
-  if (a) {
-    iris_list_ensure_boxed(a);
-    for (size_t i = 0; i < a->len; i++)
-      iris_list_push(r, a->data[i]);
-  }
-  if (b) {
-    iris_list_ensure_boxed(b);
-    for (size_t i = 0; i < b->len; i++)
-      iris_list_push(r, b->data[i]);
-  }
+  IrisVal spare;
+  for (size_t i = 0; a && i < a->len; i++)
+    iris_list_push(r, list_at(a, i, &spare));
+  for (size_t i = 0; b && i < b->len; i++)
+    iris_list_push(r, list_at(b, i, &spare));
   return r;
 }
 
 IrisList *iris_list_slice(IrisList *l, int64_t start, int64_t end_idx) {
-  IrisList *r = iris_list_new();
   if (!l)
-    return r;
-  iris_list_ensure_boxed(l);
+    return iris_list_new();
   size_t len = l->len;
   if (start < 0)
     start = 0;
   if ((size_t)end_idx > len)
     end_idx = (int64_t)len;
   if (start >= end_idx)
+    return iris_list_new();
+  IrisList *r = list_copy_numbers(l, (size_t)start, (size_t)end_idx);
+  if (r)
     return r;
+  r = iris_list_new();
   for (int64_t i = start; i < end_idx; i++)
     iris_list_push(r, l->data[(size_t)i]);
   return r;
@@ -5547,6 +5923,7 @@ static int map_float_cmp(const void *a, const void *b) {
 }
 static IrisMapEntry **map_sorted_entries(IrisMap *m, size_t *count) {
   size_t n = 0;
+  map_entries_of(m);
   for (size_t b = 0; b < m->n_buckets; b++)
     for (IrisMapEntry *e = m->buckets[b]; e; e = e->next)
       n++;
@@ -5622,6 +5999,107 @@ IrisList *iris_file_read_bytes(const char *path) {
   }
   fclose(f);
   return l;
+}
+
+static IrisList *list_of_bytes(void *storage, size_t len, size_t cap) {
+  IrisList *l = iris_list_new();
+  iris_list_start_numbers(l, 3, cap, storage);
+  l->len = len;
+  return l;
+}
+
+IrisList *iris_input_bytes(void) {
+  size_t cap = 65536, len = 0, n;
+#ifdef _WIN32
+  int before = _setmode(_fileno(stdin), _O_BINARY);
+#endif
+  unsigned char *all = (unsigned char *)xmalloc(cap);
+  while ((n = fread(all + len, 1, cap - len, stdin)) > 0) {
+    len += n;
+    if (len == cap) {
+      cap *= 2;
+      all = (unsigned char *)xrealloc(all, cap);
+    }
+  }
+#ifdef _WIN32
+  if (before != -1)
+    _setmode(_fileno(stdin), before);
+#endif
+  return list_of_bytes(all, len, cap);
+}
+
+int64_t iris_output_bytes(IrisList *bytes) {
+  size_t len = bytes ? bytes->len : 0;
+  if (!len)
+    return 1;
+  unsigned char *copy = NULL;
+  const unsigned char *from = (const unsigned char *)bytes->raw_data;
+  if (IRIS_READ_FLAG(&bytes->elem_kind) != 3) {
+    from = copy = (unsigned char *)xmalloc(len);
+    for (size_t i = 0; i < len; i++)
+      copy[i] = (unsigned char)iris_list_get_i64(bytes, (int64_t)i);
+  }
+  fflush(stdout);
+#ifdef _WIN32
+  int before = _setmode(_fileno(stdout), _O_BINARY);
+#endif
+  int done = fwrite(from, 1, len, stdout) == len && fflush(stdout) == 0;
+#ifdef _WIN32
+  if (before != -1)
+    _setmode(_fileno(stdout), before);
+#endif
+  xfree(copy);
+  return done;
+}
+
+IrisList *iris_text_bytes(const char *text) {
+  size_t len = text ? strlen(text) : 0;
+  unsigned char *all = (unsigned char *)xmalloc(len ? len : 1);
+  if (len)
+    memcpy(all, text, len);
+  return list_of_bytes(all, len, len ? len : 1);
+}
+
+/* Whether the bytes are UTF-8 without a zero. */
+static int bytes_are_text(const unsigned char *b, size_t len) {
+  for (size_t i = 0; i < len;) {
+    unsigned char c = b[i];
+    if (c && c < 0x80) {
+      i++;
+      continue;
+    }
+    size_t more = c >= 0xC2 && c <= 0xDF   ? 1
+                  : c >= 0xE0 && c <= 0xEF ? 2
+                  : c >= 0xF0 && c <= 0xF4 ? 3
+                                           : 0;
+    if (!more || i + more >= len)
+      return 0;
+    unsigned char low = c == 0xE0 ? 0xA0 : c == 0xF0 ? 0x90 : 0x80;
+    unsigned char high = c == 0xED ? 0x9F : c == 0xF4 ? 0x8F : 0xBF;
+    if (b[i + 1] < low || b[i + 1] > high)
+      return 0;
+    for (size_t k = 2; k <= more; k++)
+      if ((b[i + k] & 0xC0) != 0x80)
+        return 0;
+    i += more + 1;
+  }
+  return 1;
+}
+
+IrisOption *iris_bytes_text(IrisList *bytes) {
+  size_t len = bytes ? bytes->len : 0;
+  char *text = (char *)xmalloc(len + 1);
+  if (len && IRIS_READ_FLAG(&bytes->elem_kind) == 3)
+    memcpy(text, bytes->raw_data, len);
+  else
+    for (size_t i = 0; i < len; i++)
+      text[i] = (char)iris_list_get_i64(bytes, (int64_t)i);
+  text[len] = '\0';
+  IrisOption *out = bytes_are_text((const unsigned char *)text, len)
+                        ? iris_make_some(iris_box_str(text))
+                        : iris_make_none();
+  xfree(text);
+  return out;
 }
 
 /* The whole file, with a zero byte after its end. NULL when it cannot be read.
@@ -8083,6 +8561,8 @@ IrisSparse *iris_sparsify(IrisList *dense) {
       raw.i64 = ((const int64_t *)dense->raw_data)[i];
     else if (dense->elem_kind == 2)
       raw.f64 = ((const double *)dense->raw_data)[i];
+    else if (dense->elem_kind == 3)
+      raw.i64 = ((const uint8_t *)dense->raw_data)[i];
     else if (dense->data[i])
       raw = *dense->data[i];
     sparse_put(sp, i, &raw);
@@ -12793,6 +13273,7 @@ char *iris_json_query(const char *json, const char *path) {
     IrisVal *found = NULL;
     if (current->tag == IRIS_TAG_MAP) {
       IrisMap *map = (IrisMap *)current->ptr;
+      map_entries_of(map);
       for (size_t b = 0; map && b < map->n_buckets && !found; b++) {
         for (IrisMapEntry *e = map->buckets[b]; e && !found; e = e->next) {
           if (e->key && strncmp(e->key, segment, length) == 0 &&
@@ -15507,26 +15988,27 @@ int64_t iris_rust_call_void(void *h, const char *fn_name, int64_t *args,
 double iris_list_sum(IrisList *list) {
   if (!list)
     return 0.0;
-  iris_list_ensure_boxed(list);
   double s = 0.0;
+  IrisVal spare;
   for (size_t i = 0; i < list->len; i++) {
-    if (!list->data[i])
+    IrisVal *v = list_at(list, i, &spare);
+    if (!v)
       continue;
-    switch (list->data[i]->tag) {
+    switch (v->tag) {
     case IRIS_TAG_I64:
-      s += (double)list->data[i]->i64;
+      s += (double)v->i64;
       break;
     case IRIS_TAG_U64:
-      s += (double)(uint64_t)list->data[i]->i64;
+      s += (double)(uint64_t)v->i64;
       break;
     case IRIS_TAG_I32:
-      s += (double)list->data[i]->i32;
+      s += (double)v->i32;
       break;
     case IRIS_TAG_F64:
-      s += list->data[i]->f64;
+      s += v->f64;
       break;
     case IRIS_TAG_F32:
-      s += (double)list->data[i]->f32;
+      s += (double)v->f32;
       break;
     default:
       break;
@@ -15538,12 +16020,12 @@ double iris_list_sum(IrisList *list) {
 int64_t iris_list_min(IrisList *list) {
   if (!list || list->len == 0)
     return 0;
-  iris_list_ensure_boxed(list);
   int64_t m = INT64_MAX;
+  IrisVal spare;
   for (size_t i = 0; i < list->len; i++) {
-    if (list->data[i] && list->data[i]->tag == IRIS_TAG_I64 &&
-        list->data[i]->i64 < m)
-      m = list->data[i]->i64;
+    IrisVal *v = list_at(list, i, &spare);
+    if (v && v->tag == IRIS_TAG_I64 && v->i64 < m)
+      m = v->i64;
   }
   return m;
 }
@@ -15551,12 +16033,12 @@ int64_t iris_list_min(IrisList *list) {
 int64_t iris_list_max(IrisList *list) {
   if (!list || list->len == 0)
     return 0;
-  iris_list_ensure_boxed(list);
   int64_t m = INT64_MIN;
+  IrisVal spare;
   for (size_t i = 0; i < list->len; i++) {
-    if (list->data[i] && list->data[i]->tag == IRIS_TAG_I64 &&
-        list->data[i]->i64 > m)
-      m = list->data[i]->i64;
+    IrisVal *v = list_at(list, i, &spare);
+    if (v && v->tag == IRIS_TAG_I64 && v->i64 > m)
+      m = v->i64;
   }
   return m;
 }
@@ -15564,10 +16046,10 @@ int64_t iris_list_max(IrisList *list) {
 int64_t iris_list_index_of(IrisList *list, int64_t val) {
   if (!list)
     return -1;
-  iris_list_ensure_boxed(list);
+  IrisVal spare;
   for (size_t i = 0; i < list->len; i++) {
-    if (list->data[i] && list->data[i]->tag == IRIS_TAG_I64 &&
-        list->data[i]->i64 == val)
+    IrisVal *v = list_at(list, i, &spare);
+    if (v && v->tag == IRIS_TAG_I64 && v->i64 == val)
       return (int64_t)i;
   }
   return -1;
@@ -15576,11 +16058,11 @@ int64_t iris_list_index_of(IrisList *list, int64_t val) {
 int64_t iris_list_count(IrisList *list, int64_t val) {
   if (!list)
     return 0;
-  iris_list_ensure_boxed(list);
   int64_t c = 0;
+  IrisVal spare;
   for (size_t i = 0; i < list->len; i++) {
-    if (list->data[i] && list->data[i]->tag == IRIS_TAG_I64 &&
-        list->data[i]->i64 == val)
+    IrisVal *v = list_at(list, i, &spare);
+    if (v && v->tag == IRIS_TAG_I64 && v->i64 == val)
       c++;
   }
   return c;
@@ -15590,9 +16072,24 @@ IrisList *iris_list_reverse(IrisList *list) {
   IrisList *r = iris_list_new();
   if (!list)
     return r;
-  iris_list_ensure_boxed(list);
-  for (size_t i = list->len; i > 0; i--)
-    iris_list_push(r, list->data[i - 1]);
+  int kind = IRIS_READ_FLAG(&list->elem_kind);
+  if (kind == 1 || kind == 2) { /* both take eight bytes */
+    xfree(r);
+    r = list_copy_numbers(list, 0, list->len);
+    int64_t *a = (int64_t *)r->raw_data;
+    for (size_t i = 0, j = r->len; i + 1 < j--; i++) {
+      int64_t kept = a[i];
+      a[i] = a[j];
+      a[j] = kept;
+    }
+    return r;
+  }
+  for (size_t i = list->len; i > 0; i--) {
+    if (kind == 3)
+      iris_list_push_u8(r, ((const uint8_t *)list->raw_data)[i - 1]);
+    else
+      iris_list_push(r, list->data[i - 1]);
+  }
   return r;
 }
 
@@ -15600,8 +16097,11 @@ IrisList *iris_list_take(IrisList *list, int64_t n) {
   IrisList *r = iris_list_new();
   if (!list)
     return r;
-  iris_list_ensure_boxed(list);
   size_t take = (n < 0) ? 0 : ((size_t)n > list->len ? list->len : (size_t)n);
+  if (list->elem_kind) {
+    xfree(r);
+    return list_copy_numbers(list, 0, take);
+  }
   for (size_t i = 0; i < take; i++)
     iris_list_push(r, list->data[i]);
   return r;
@@ -15611,8 +16111,11 @@ IrisList *iris_list_drop(IrisList *list, int64_t n) {
   IrisList *r = iris_list_new();
   if (!list)
     return r;
-  iris_list_ensure_boxed(list);
   size_t start = (n < 0) ? 0 : ((size_t)n > list->len ? list->len : (size_t)n);
+  if (list->elem_kind) {
+    xfree(r);
+    return list_copy_numbers(list, start, list->len);
+  }
   for (size_t i = start; i < list->len; i++)
     iris_list_push(r, list->data[i]);
   return r;
@@ -15835,6 +16338,12 @@ static void rc_free_map_payload(IrisMap *m) {
     }
   }
   xfree(m->buckets);
+  xfree(m->flat);
+  while (m->was_flat) {
+    IrisFlatMap *t = m->was_flat;
+    m->was_flat = t->older;
+    xfree(t);
+  }
   xfree(m);
 }
 
@@ -19002,8 +19511,16 @@ int64_t iris_list_remove(IrisList *l, int64_t idx) {
                        (int64_t)idx, l->len);
     iris_fatal();
   }
-  iris_list_ensure_boxed(l);
   iris_tx_record_list(l);
+  if (l->elem_kind) {
+    IrisVal spare;
+    int64_t gone = list_at(l, (size_t)idx, &spare)->i64;
+    size_t size = list_number_size(l->elem_kind);
+    char *place = (char *)l->raw_data + (size_t)idx * size;
+    memmove(place, place + size, (l->len - (size_t)idx - 1) * size);
+    l->len--;
+    return gone;
+  }
   IrisVal *removed = l->data[idx];
   int64_t out = removed ? removed->i64 : 0;
   for (size_t j = (size_t)idx; j + 1 < l->len; j++)
