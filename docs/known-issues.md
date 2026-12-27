@@ -33,7 +33,9 @@ here, the small ones only in their entries. Not every one of those was run again
   running time in proportion to the text (#249).
 - **Compact choices** (trees that a program only builds, reads and drops) may take 8 GB
   in each thread; beyond that a native program stops with "out of memory". Their memory
-  is used again, and goes back to the system when the thread ends.
+  is used again, and goes back to the system when the thread ends. To see whether a fault
+  comes from them, compile with `IRIS_NO_COMPACT_CHOICES=1`: every choice is an ordinary
+  value then, and trees take longer and more memory.
 - **`input_bytes` on Windows** keeps a file of 8 MB or more in use while its list is
   there: nobody can shorten or replace the file meanwhile.
 - **Generic functions** are checked for each type they are used with (#211), and a

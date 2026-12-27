@@ -18,6 +18,9 @@
 //! value and returns one has made all nodes that are left of it. So where that value is
 //! dropped again a few steps later, all of them go at once: new nodes are made again where
 //! they were before the call.
+//!
+//! `IRIS_NO_COMPACT_CHOICES=1` makes every choice an ordinary value. When a fault goes away
+//! with it, look here and at `iris_node_*`.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -88,7 +91,8 @@ fn choice_name(ty: Option<&IrType>) -> Option<&str> {
 
 /// Finds the choices of `module` that qualify; none unless the module is all of the program.
 pub(super) fn start_module(module: &IrModule, whole_program: bool) {
-    let found = if whole_program {
+    let wanted = std::env::var_os("IRIS_NO_COMPACT_CHOICES").is_none();
+    let found = if whole_program && wanted {
         find(module)
     } else {
         Choices::default()
@@ -244,7 +248,7 @@ impl<'a> Search<'a> {
     /// Records, and choices with anything else in them, need ordinary values.
     fn close_types_in_records(&mut self) {
         let module = self.module;
-        for (_, fields) in &module.struct_defs {
+        for fields in module.struct_defs.values() {
             for (_, ty) in fields {
                 self.close(Some(ty));
             }
