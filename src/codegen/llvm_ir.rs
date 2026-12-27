@@ -10205,7 +10205,7 @@ fn emit_instr_ir(
             // Push each arm onto the runtime handler stack.
             for arm in arms {
                 let name_idx = str_table[&arm.effect_name];
-                let closure = arm.closure.map_or("null".to_owned(), &val);
+                let closure = arm.closure.map_or("null".to_owned(), val);
                 writeln!(
                     out,
                     "  call void @iris_push_handler_arm(ptr @.str.{name_idx}, ptr @{}{HANDLER_ADAPTER_SUFFIX}, i32 {}, ptr {closure})",
