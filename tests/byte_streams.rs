@@ -98,3 +98,84 @@ fn bytes_come_through_unchanged() {
         "interpreted bytes changed"
     );
 }
+
+/// A large file on standard input is mapped on Windows, and read by several threads
+/// elsewhere. The list is the program's own all the same: the file does not change with it.
+#[test]
+fn a_large_file_is_read_whole() {
+    let dir = std::env::temp_dir().join(format!("iris_large_input_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = dir.join("large.iris");
+    std::fs::write(
+        &program,
+        r#"bring std.buffer
+def mixed(all: &list<u8>) -> i64 {
+    var sum = 0
+    for i in 0..len(all) { sum = (sum * 31 + (all[i] to i64)) % 1000003 }
+    return sum
+}
+def main() -> i64 {
+    if len(args()) > 1 { println(read_line()) }
+    val all = input_bytes()
+    println(f"{len(all)} {mixed(&all)}")
+    println(f"{len(input_bytes())}")
+    for i in 0..len(all) { all[i] = 7 }
+    push(all, 9)
+    push(all, 8)
+    println(f"{len(all)} {all[len(all) - 3]} {all[len(all) - 1]} {mixed(&all)}")
+    return 0
+}
+"#,
+    )
+    .unwrap();
+    // Not a multiple of anything the runtime reads at a time.
+    let mut input = b"first line\n".to_vec();
+    input.extend((0..20_000_003u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8));
+    let file = dir.join("input.bin");
+    std::fs::write(&file, &input).unwrap();
+    let mixed = |bytes: &mut dyn Iterator<Item = u8>| {
+        bytes.fold(0u64, |sum, b| (sum * 31 + u64::from(b)) % 1_000_003)
+    };
+    let exe = dir.join("large.exe");
+    let built = Command::new(env!("CARGO_BIN_EXE_iris"))
+        .args(["build", "-o"])
+        .args([&exe, &program])
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    for skipped in [0, b"first line\n".len()] {
+        let rest = &input[skipped..];
+        let mut command = Command::new(&exe);
+        if skipped > 0 {
+            command.arg("line");
+        }
+        let output = command
+            .stdin(std::fs::File::open(&file).unwrap())
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+        let first = if skipped > 0 { "first line\n" } else { "" };
+        let n = rest.len();
+        let sevens = std::iter::repeat_n(7, n);
+        assert_eq!(
+            out,
+            format!(
+                "{first}{n} {}\n0\n{} 7 8 {}\n",
+                mixed(&mut rest.iter().copied()),
+                n + 2,
+                mixed(&mut sevens.chain([9, 8])),
+            ),
+            "skipped {skipped}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(
+        std::fs::read(&file).unwrap() == input,
+        "the file has changed"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

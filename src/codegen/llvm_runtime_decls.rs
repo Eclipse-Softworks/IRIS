@@ -1223,6 +1223,7 @@ pub(super) fn emit_runtime_declares(out: &mut String, dso_local: bool) -> Result
         "declare double @tan(double)",
         // LLVM intrinsics
         "declare double @llvm.sqrt.f64(double)",
+        "declare <4 x double> @llvm.sqrt.v4f64(<4 x double>)",
         "declare double @llvm.fabs.f64(double)",
         "declare double @llvm.floor.f64(double)",
         "declare double @llvm.ceil.f64(double)",
@@ -1519,6 +1520,10 @@ pub(super) fn emit_runtime_declares(out: &mut String, dso_local: bool) -> Result
     writeln!(out, "!90004 = !{{!90001, !90001, i64 0}}")?;
     writeln!(out, "!90005 = !{{!90002, !90002, i64 0}}")?;
     writeln!(out, "!90006 = !{{!90003, !90003, i64 0}}")?;
+    writeln!(out, "!90009 = !{{!\"iris_node_pool\", !90000, i64 0}}")?;
+    writeln!(out, "!90010 = !{{!\"iris_node\", !90000, i64 0}}")?;
+    writeln!(out, "!90011 = !{{!90009, !90009, i64 0}}")?;
+    writeln!(out, "!90012 = !{{!90010, !90010, i64 0}}")?;
     writeln!(out, "!90007 = !{{!\"branch_weights\", i32 1, i32 2000}}")?;
     writeln!(out, "!90008 = !{{!\"branch_weights\", i32 2000, i32 1}}")?;
     writeln!(out)?;

@@ -101,6 +101,7 @@ _Static_assert(offsetof(IrisEnum, len) == 16, "IrisEnum.len offset mismatch");
 #include <sched.h>        /* sched_yield */
 #include <signal.h>       /* sigaltstack: report stack overflow */
 #include <sys/ioctl.h>    /* TIOCGWINSZ for term_rows/cols */
+#include <sys/mman.h>     /* mmap: memory for compact nodes */
 #include <sys/resource.h> /* RLIMIT_STACK: tell overflow from a bad access */
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -852,6 +853,8 @@ static void slab_publish_bundle(size_t cls, void *blocks) {
   slab_unlock();
 }
 
+static void node_pool_end(void);
+
 /* Runs on a thread that ends. A destructor that runs after this one and still
  * frees something gets a new record, and this function is called again. */
 static void mem_thread_ends(void *mem) {
@@ -863,6 +866,7 @@ static void mem_thread_ends(void *mem) {
     slab_publish_bundle(cls, own->spare[cls]);
   }
   free(own);
+  node_pool_end();
 }
 
 static void mem_key_init(void) {
@@ -1347,7 +1351,20 @@ static void iris_handlers_set(IrisHandlerFrame *frame) {
   iris_handlers_drop(before);
 }
 
+/* Values being freed on this thread: see `rc_free_object`. */
+typedef struct {
+  void *ptr;
+  IrisAllocHeader *shdr;
+  int32_t kind;
+} IrisLateFree;
+static IRIS_THREAD_LOCAL struct {
+  int depth;
+  IrisLateFree *late;
+  size_t waiting, room;
+} rc_freeing;
+
 void iris_error_trap_push(IrisErrorTrap *trap) {
+  trap->freeing = rc_freeing.depth;
   trap->handlers = iris_handlers;
   trap->prev = iris_current_trap;
   trap->message[0] = '\0';
@@ -1370,6 +1387,7 @@ static void iris_report_and_exit(const char *code, const char *msg,
     IrisErrorTrap *trap = iris_current_trap;
     iris_current_trap = trap->prev;
     iris_handlers_set((IrisHandlerFrame *)trap->handlers);
+    rc_freeing.depth = trap->freeing;
     size_t n = iris_format_report(trap->message, sizeof trap->message, code,
                                   msg, with_loc);
     while (n > 0 && trap->message[n - 1] == '\n')
@@ -2040,6 +2058,220 @@ static void *xrealloc(void *p, size_t n) {
   return q;
 }
 
+/* ---------------------------------------------------------------------------
+ * Nodes of choices that never leave their thread and have one owner
+ * (src/codegen/packed_choices.rs finds them).
+ *
+ * A node has no header and no count, and names other nodes by how far away they
+ * are, in 32 bits. So each thread has one range of addresses for them, of which
+ * only what is used becomes memory. New nodes are taken one after the other. What
+ * a function builds and drops again is freed by going back to where it began. Any
+ * other tree that is dropped waits in `drops` until the thread needs more memory;
+ * then its nodes are put into lists of free ones. The memory stays with the thread.
+ * ------------------------------------------------------------------------- */
+#if !defined(__wasm__)
+#define NODE_REACH (((size_t)8 << 30) - 65536) /* 2^31 steps of 4 bytes */
+#define NODE_MOST 256                          /* bytes in one node */
+#define NODE_TAGS 0x7fffff00 /* from here on: a variant without a payload */
+#define NODE_GROW_MOST ((size_t)16 << 20)
+#if !defined(_WIN32) && !defined(MAP_ANONYMOUS)
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+
+typedef struct IrisNodeType IrisNodeType;
+typedef struct {
+  int32_t variant; /* -1 after the last one */
+  int32_t at;
+  const IrisNodeType *type;
+} IrisNodeLink;
+struct IrisNodeType {
+  int32_t size;
+  int32_t only; /* the variant that every node has, or -1: the first byte tells */
+  const IrisNodeLink *links;
+};
+typedef struct {
+  char *node;
+  const IrisNodeType *type;
+} IrisNodeDrop;
+
+typedef struct {
+  /* The code of a program uses these four. */
+  char *at, *end;  /* where new nodes come from */
+  int64_t moves;   /* changes when going back to an earlier `at` or `dropped`
+                      would not free what was made since */
+  int64_t dropped; /* how many `drops` */
+  IrisNodeDrop *drops;
+  int64_t drops_room;
+  char *base, *ready, *limit; /* the range: its start, and the ends of what is
+                                 memory and of all */
+  int64_t free_bytes;
+  uint32_t free_nodes[NODE_MOST / 4 + 1]; /* by size: the first, as 1 + its place */
+} IrisNodePool;
+
+static IRIS_THREAD_LOCAL IrisNodePool *iris_own_nodes = NULL;
+
+static void node_out_of_memory(void) {
+  fprintf(stderr, "iris: out of memory\n");
+  iris_fatal();
+}
+
+static char *node_range(size_t size) {
+#ifdef _WIN32
+  return (char *)VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_READWRITE);
+#else
+  int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+  flags |= MAP_NORESERVE;
+#endif
+  void *p = mmap(NULL, size, PROT_NONE, flags, -1, 0);
+  return p == MAP_FAILED ? NULL : (char *)p;
+#endif
+}
+
+static void node_grow(IrisNodePool *p) {
+  size_t have = (size_t)(p->ready - p->base);
+  size_t more = have < 65536 ? 65536 : have > NODE_GROW_MOST ? NODE_GROW_MOST : have;
+  if (more > (size_t)(p->limit - p->ready))
+    more = (size_t)(p->limit - p->ready);
+#ifdef _WIN32
+  int done = more && VirtualAlloc(p->ready, more, MEM_COMMIT, PAGE_READWRITE);
+#else
+  int done = more && mprotect(p->ready, more, PROT_READ | PROT_WRITE) == 0;
+#endif
+  if (!done)
+    node_out_of_memory();
+  p->ready += more;
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline, cold))
+#endif
+static IrisNodePool *node_pool_new(void) {
+  /* On cache lines of its own: every node of the thread changes it. */
+  char *place = (char *)calloc(1, sizeof(IrisNodePool) + 256);
+  if (!place)
+    node_out_of_memory();
+  IrisNodePool *p =
+      (IrisNodePool *)(((uintptr_t)place + 128 + sizeof(void *)) & ~(uintptr_t)127);
+  ((void **)p)[-1] = place;
+  size_t size = NODE_REACH;
+  while (!(p->base = node_range(size)) && size > ((size_t)1 << 20))
+    size = (size / 2 + 65535) & ~(size_t)65535;
+  if (!p->base)
+    node_out_of_memory();
+  p->at = p->ready = p->base;
+  p->limit = p->base + size;
+  node_grow(p);
+  p->end = p->ready;
+  iris_own_nodes = p;
+#if IRIS_THREAD_MEM
+  mem_own(); /* `node_pool_end` runs with its end */
+#endif
+  return p;
+}
+
+static void node_pool_end(void) {
+  IrisNodePool *p = iris_own_nodes;
+  if (!p)
+    return;
+  iris_own_nodes = NULL;
+#ifdef _WIN32
+  VirtualFree(p->base, 0, MEM_RELEASE);
+#else
+  munmap(p->base, (size_t)(p->limit - p->base));
+#endif
+  free(p->drops);
+  free(((void **)p)[-1]);
+}
+
+void *iris_node_pool(void) {
+  IrisNodePool *p = iris_own_nodes;
+  return p ? p : node_pool_new();
+}
+
+static void node_drop(IrisNodePool *p, char *node, const IrisNodeType *type) {
+  if (p->dropped == p->drops_room) {
+    int64_t room = p->drops_room ? p->drops_room * 2 : 64;
+    IrisNodeDrop *more =
+        (IrisNodeDrop *)realloc(p->drops, (size_t)room * sizeof *more);
+    if (!more)
+      node_out_of_memory();
+    p->drops = more;
+    p->drops_room = room;
+  }
+  p->drops[p->dropped].node = node;
+  p->drops[p->dropped++].type = type;
+}
+
+/* The tree with this node at its top has no owner any more. */
+void iris_node_drop(void *node, const void *type) {
+  if ((uintptr_t)node >= 4096)
+    node_drop((IrisNodePool *)iris_node_pool(), (char *)node,
+              (const IrisNodeType *)type);
+}
+
+/* Puts the nodes of every dropped tree into the lists of free ones. */
+static void node_settle(IrisNodePool *p) {
+  p->moves++;
+  while (p->dropped > 0) {
+    IrisNodeDrop top = p->drops[--p->dropped];
+    int32_t variant = top.type->only >= 0 ? top.type->only : (uint8_t)*top.node;
+    for (const IrisNodeLink *l = top.type->links; l->variant >= 0; l++) {
+      if (l->variant != variant)
+        continue;
+      int32_t steps;
+      memcpy(&steps, top.node + l->at, sizeof steps);
+      if (steps < NODE_TAGS)
+        node_drop(p, top.node + (ptrdiff_t)steps * 4, l->type);
+    }
+    uint32_t *list = &p->free_nodes[top.type->size / 4];
+    memcpy(top.node, list, sizeof *list);
+    *list = (uint32_t)((top.node - p->base) / 4) + 1;
+    p->free_bytes += top.type->size;
+  }
+}
+
+/* A node for a program that is at the end of the memory for them. */
+void *iris_node_more(void *pool, int64_t size) {
+  IrisNodePool *p = (IrisNodePool *)pool;
+  uint32_t *list = &p->free_nodes[size / 4];
+  int64_t used = p->at - p->base;
+  if (p->dropped > 0 && (!*list || p->free_bytes < used / 4))
+    node_settle(p);
+  if (used > 0 && p->free_bytes == used) { /* all of it: from the start again */
+    memset(p->free_nodes, 0, sizeof p->free_nodes);
+    p->free_bytes = 0;
+    p->moves++;
+    p->at = p->base;
+  } else if (*list && p->free_bytes >= used / 4) {
+    char *node = p->base + (size_t)(*list - 1) * 4;
+    memcpy(list, node, sizeof *list);
+    p->free_bytes -= size;
+    p->moves++;
+    return node;
+  }
+  if (p->ready - p->at < size)
+    node_grow(p);
+  p->end = p->ready;
+  char *node = p->at;
+  p->at += size;
+  return node;
+}
+
+/* Bytes of this thread's nodes that have an owner. */
+static int64_t node_bytes_live(void) {
+  IrisNodePool *p = iris_own_nodes;
+  if (!p)
+    return 0;
+  node_settle(p);
+  return p->at - p->base - p->free_bytes;
+}
+#else
+static int64_t node_bytes_live(void) { return 0; }
+#endif
+
 static char *xstrdup(const char *s) {
   if (!s)
     return NULL;
@@ -2495,10 +2727,24 @@ void iris_panic_at(const char *msg, const char *location) {
 // I/O
 // ---------------------------------------------------------------------------
 
+/* Standard input byte by byte, unless someone types it: as text, Windows takes
+ * a byte 0x1A in a file for its end. The line reader below knows "\r\n". */
+static void stdin_as_it_is(void) {
+#ifdef _WIN32
+  static int64_t done = 0;
+  if (iris_atom_load_i64(&done))
+    return;
+  iris_atom_store_i64(&done, 1);
+  if (!_isatty(_fileno(stdin)))
+    _setmode(_fileno(stdin), _O_BINARY);
+#endif
+}
+
 /* One whole line of stdin, without its line ending ("\n" or "\r\n"); "" at
  * end of input. Lines of any length are read whole: a fixed buffer split a
  * long line into several reads. Caller frees with free(). */
 static char *read_stdin_line(void) {
+  stdin_as_it_is();
 #ifdef _WIN32
   char *typed = win_console_line(0);
   if (typed) {
@@ -4505,6 +4751,31 @@ static int iris_needs_arena_copy(const IrisVal *val) {
  * makes the boxes. */
 static pthread_mutex_t boxing_mu = PTHREAD_MUTEX_INITIALIZER;
 
+/* Where a list keeps its plain numbers: the heap, or a file (`mapped`). */
+static void list_free_numbers(IrisList *l) {
+#ifdef _WIN32
+  if (l->mapped) {
+    UnmapViewOfFile(l->raw_data);
+    l->mapped = 0;
+    l->raw_data = NULL;
+    return;
+  }
+#endif
+  xfree(l->raw_data);
+  l->raw_data = NULL;
+}
+
+static void list_resize_numbers(IrisList *l, size_t bytes, size_t used) {
+  if (!l->mapped) {
+    l->raw_data = xrealloc(l->raw_data, bytes);
+    return;
+  }
+  void *own = xmalloc(bytes);
+  memcpy(own, l->raw_data, used);
+  list_free_numbers(l);
+  l->raw_data = own;
+}
+
 static void iris_list_box_numbers(IrisList *l) {
   uint8_t kind = l->elem_kind;
   void *raw = l->raw_data;
@@ -4528,8 +4799,7 @@ static void iris_list_box_numbers(IrisList *l) {
   l->data = boxed;
   l->cap = cap;
   if (!iris_mt_active()) {
-    xfree(raw);
-    l->raw_data = NULL;
+    list_free_numbers(l);
   } /* else another thread may be reading the numbers: they go with the list */
   IRIS_SET_FLAG(&l->elem_kind, 0);
 }
@@ -4552,7 +4822,7 @@ static void iris_list_start_numbers(IrisList *l, uint8_t kind, size_t cap,
                                     void *storage) {
   xfree(l->data);
   l->data = NULL;
-  xfree(l->raw_data);
+  list_free_numbers(l);
   l->raw_data = storage;
   l->cap = cap;
   l->elem_kind = kind;
@@ -4680,7 +4950,7 @@ static IRIS_LIST_SLOW void list_push_u8_slow(IrisList *l, uint8_t val) {
     if (l->elem_kind == 3) {
       if (l->len == l->cap) {
         l->cap *= 2;
-        l->raw_data = xrealloc(l->raw_data, l->cap);
+        list_resize_numbers(l, l->cap, l->len);
       }
       ((uint8_t *)l->raw_data)[l->len++] = val;
       return;
@@ -4720,7 +4990,7 @@ void *iris_list_reserve_push_fast(IrisList *l, int64_t count,
     size_t cap = l->cap ? l->cap : 16;
     while (cap < need)
       cap = cap > limit / 2 ? need : cap * 2;
-    l->raw_data = xrealloc(l->raw_data, cap * size);
+    list_resize_numbers(l, cap * size, old_len * size);
     l->cap = cap;
   }
   l->len = need;
@@ -6036,22 +6306,166 @@ static IrisList *list_of_bytes(void *storage, size_t len, size_t cap) {
   return l;
 }
 
+#if !defined(__wasm__)
+static int64_t iris_hw_threads(void);
+static void par_run(void *(*work)(void *), void *args, size_t arg_size,
+                    int64_t shares);
+
+#define READ_SHARE ((size_t)4 << 20) /* what is worth a thread */
+#define READ_ONCE ((size_t)1 << 20)
+
+typedef struct {
+#ifdef _WIN32
+  HANDLE file;
+#else
+  int file;
+#endif
+  unsigned char *into;
+  uint64_t at;
+  size_t size;
+  int whole;
+} ReadShare;
+
+static void *read_share(void *place) {
+  ReadShare *r = (ReadShare *)place;
+  size_t have = 0;
+#ifdef _WIN32
+  /* A handle of its own: the reads of one handle wait for each other. */
+  HANDLE own = ReOpenFile(r->file, GENERIC_READ,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          FILE_FLAG_SEQUENTIAL_SCAN);
+  if (own == INVALID_HANDLE_VALUE)
+    return NULL;
+  while (have < r->size) {
+    size_t left = r->size - have;
+    OVERLAPPED from = {0};
+    from.Offset = (DWORD)(r->at + have);
+    from.OffsetHigh = (DWORD)((r->at + have) >> 32);
+    DWORD n = 0;
+    if (!ReadFile(own, r->into + have,
+                  (DWORD)(left < READ_ONCE ? left : READ_ONCE), &n, &from) ||
+        n == 0)
+      break;
+    have += n;
+  }
+  CloseHandle(own);
+#else
+  while (have < r->size) {
+    size_t left = r->size - have;
+    ssize_t n = pread(r->file, r->into + have,
+                      left < READ_ONCE ? left : READ_ONCE,
+                      (off_t)(r->at + have));
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      break;
+    have += (size_t)n;
+  }
+#endif
+  r->whole = have == r->size;
+  return NULL;
+}
+
+#ifdef _WIN32
+/* The bytes of a large file on a disk of this computer, taken as they are asked
+ * for: nobody can shorten a file on Windows while it is mapped, and what the
+ * program writes stays with it. NULL when there is no such file. */
+static void *input_mapped(size_t size) {
+  HANDLE file = (HANDLE)_get_osfhandle(_fileno(stdin));
+  wchar_t path[512];
+  DWORD n = GetFinalPathNameByHandleW(file, path, 512, VOLUME_NAME_DOS);
+  /* \\?\C:\... */
+  if (size < 2 * READ_SHARE || n < 8 || n >= 512 || path[5] != L':')
+    return NULL;
+  path[7] = L'\0';
+  if (GetDriveTypeW(path) != DRIVE_FIXED)
+    return NULL;
+  HANDLE whole = CreateFileMappingW(file, NULL, PAGE_WRITECOPY,
+                                    (DWORD)((uint64_t)size >> 32), (DWORD)size,
+                                    NULL);
+  if (!whole)
+    return NULL;
+  void *view = MapViewOfFile(whole, FILE_MAP_COPY, 0, 0, size);
+  CloseHandle(whole);
+  return view;
+}
+#endif
+
+/* A large file on standard input, read by several threads: the first `size`
+ * bytes from where it stands, or none of them. */
+static size_t input_shares(unsigned char *all, size_t size, int64_t at) {
+  int64_t shares = iris_hw_threads();
+  if (shares > (int64_t)(size / READ_SHARE))
+    shares = (int64_t)(size / READ_SHARE);
+  if (shares < 2)
+    return 0;
+  ReadShare *parts = (ReadShare *)xmalloc(sizeof *parts * (size_t)shares);
+  size_t each = (size / (size_t)shares + 65535) & ~(size_t)65535;
+  for (int64_t i = 0; i < shares; i++) {
+    size_t from = each * (size_t)i < size ? each * (size_t)i : size;
+#ifdef _WIN32
+    parts[i].file = (HANDLE)_get_osfhandle(_fileno(stdin));
+#else
+    parts[i].file = fileno(stdin);
+#endif
+    parts[i].into = all + from;
+    parts[i].at = (uint64_t)at + from;
+    parts[i].size = size - from < each ? size - from : each;
+    parts[i].whole = 0;
+  }
+  par_run(read_share, parts, sizeof *parts, shares);
+  int whole = 1;
+  for (int64_t i = 0; i < shares; i++)
+    whole &= parts[i].whole;
+  xfree(parts);
+  return whole ? size : 0;
+}
+#endif
+
 IrisList *iris_input_bytes(void) {
   size_t cap = 65536, len = 0, n;
+  int64_t at = 0; /* how far the program has read it */
+  stdin_as_it_is();
   /* A file tells its size: room for all of it and the look past its end. */
 #ifdef _WIN32
-  int before = _setmode(_fileno(stdin), _O_BINARY);
   struct _stat64 about;
   if (_fstat64(_fileno(stdin), &about) == 0 && about.st_size > 0 &&
-      (about.st_mode & _S_IFREG))
+      (about.st_mode & _S_IFREG)) {
+    at = _ftelli64(stdin);
     cap = (size_t)about.st_size + 1;
+  }
+  if (at == 0 && cap > 65536) {
+    void *view = input_mapped(cap - 1);
+    if (view && _fseeki64(stdin, (int64_t)cap - 1, SEEK_SET) == 0) {
+      IrisList *l = list_of_bytes(view, cap - 1, cap - 1);
+      l->mapped = 1;
+      return l;
+    }
+    if (view)
+      UnmapViewOfFile(view);
+  }
+  int before = _setmode(_fileno(stdin), _O_BINARY);
 #elif !defined(__wasm__)
   struct stat about;
   if (fstat(fileno(stdin), &about) == 0 && about.st_size > 0 &&
-      S_ISREG(about.st_mode))
+      S_ISREG(about.st_mode)) {
+    at = (int64_t)ftello(stdin);
     cap = (size_t)about.st_size + 1;
+  }
 #endif
   unsigned char *all = (unsigned char *)xmalloc(cap);
+#if !defined(__wasm__)
+  if (at >= 0 && (uint64_t)at < cap - 1) {
+    len = input_shares(all, cap - 1 - (size_t)at, at);
+#ifdef _WIN32
+    int moved = !len || _fseeki64(stdin, at + (int64_t)len, SEEK_SET) == 0;
+#else
+    int moved = !len || fseeko(stdin, (off_t)(at + (int64_t)len), SEEK_SET) == 0;
+#endif
+    if (!moved)
+      len = 0;
+  }
+#endif
   while ((n = fread(all + len, 1, cap - len, stdin)) > 0) {
     len += n;
     if (len == cap) {
@@ -7853,6 +8267,7 @@ static void par_errors_raise(ParErrors *e) {
     IrisErrorTrap *trap = iris_current_trap;
     iris_current_trap = trap->prev;
     iris_handlers_set((IrisHandlerFrame *)trap->handlers);
+    rc_freeing.depth = trap->freeing;
     snprintf(trap->message, sizeof trap->message, "%s", e->message);
     longjmp(trap->jump, 1);
   }
@@ -16995,7 +17410,7 @@ static void rc_free_list_payload(IrisList *list) {
   if (!list)
     return;
   if (list->elem_kind != 0) {
-    xfree(list->raw_data);
+    list_free_numbers(list);
     xfree(list);
     return;
   }
@@ -17014,7 +17429,7 @@ static void rc_free_list_payload(IrisList *list) {
     c = next;
   }
   xfree(list->data);
-  xfree(list->raw_data);
+  list_free_numbers(list);
   xfree(list);
 }
 
@@ -17402,6 +17817,65 @@ void iris_retain_kind(void *ptr, int32_t kind) {
 
 void iris_retain(void *ptr) { iris_retain_kind(ptr, IRIS_RC_BOXED); }
 
+static void rc_free_parts(void *ptr, int32_t kind, IrisAllocHeader *shdr) {
+#if !defined(__wasm__)
+  IrisVal *val = (IrisVal *)ptr;
+  if (shdr && kind == IRIS_RC_BOXED && val->tag == IRIS_TAG_ENUM &&
+      (val->vflags & IRIS_VFLAG_INLINE_ENUM) && !iris_ui_pool_any &&
+      !IRIS_READ_PTR(&shdr->weak_refs)) {
+    /* A choice with its payload in one block, as in a tree: what the line
+     * below does too, without finding the block again and again. */
+    IrisEnum *e = (IrisEnum *)val->ptr;
+    for (size_t i = 0; i < e->len; i++)
+      if (e->fields[i])
+        iris_release(e->fields[i]);
+    size_t bytes = shdr->bytes;
+    if (slab_free_block(shdr))
+      mem_count(-1, -(int64_t)bytes);
+    return;
+  }
+#endif
+  rc_deep_free_by_kind(ptr, kind);
+}
+
+/* Frees an object without any reference left. Its parts lose one, and are freed
+ * in turn: a chain of a million would need as many calls inside each other. So
+ * those far down wait until the calls above them are done. */
+#define RC_FREE_DEPTH 100
+static void rc_free_object(void *ptr, int32_t kind, IrisAllocHeader *shdr) {
+  if (rc_freeing.depth >= RC_FREE_DEPTH) {
+    if (rc_freeing.waiting == rc_freeing.room) {
+      size_t room = rc_freeing.room ? rc_freeing.room * 2 : 64;
+      IrisLateFree *more = (IrisLateFree *)realloc(
+          rc_freeing.late, room * sizeof *rc_freeing.late);
+      if (more) {
+        rc_freeing.late = more;
+        rc_freeing.room = room;
+      }
+    }
+    if (rc_freeing.waiting < rc_freeing.room) {
+      IrisLateFree *l = &rc_freeing.late[rc_freeing.waiting++];
+      l->ptr = ptr;
+      l->shdr = shdr;
+      l->kind = kind;
+      return;
+    }
+  }
+  rc_freeing.depth++;
+  rc_free_parts(ptr, kind, shdr);
+  gc_count_gone();
+  while (rc_freeing.depth == 1 && rc_freeing.waiting > 0) {
+    IrisLateFree l = rc_freeing.late[--rc_freeing.waiting];
+    rc_free_parts(l.ptr, l.kind, l.shdr);
+    gc_count_gone();
+  }
+  if (--rc_freeing.depth == 0 && rc_freeing.late) {
+    free(rc_freeing.late);
+    rc_freeing.late = NULL;
+    rc_freeing.room = 0;
+  }
+}
+
 void iris_release_kind(void *ptr, int32_t kind) {
   if (iris_is_immediate_tag(ptr))
     return;
@@ -17440,23 +17914,7 @@ void iris_release_kind(void *ptr, int32_t kind) {
         free_kind = HDR_READ(shdr->kind);
         HDR_SET(shdr->color, RC_COLOR_BLACK);
         HDR_SET(shdr->tracked_rc, 0);
-        IrisVal *val = (IrisVal *)ptr;
-        if (free_kind == IRIS_RC_BOXED && val->tag == IRIS_TAG_ENUM &&
-            (val->vflags & IRIS_VFLAG_INLINE_ENUM) && !iris_ui_pool_any &&
-            !IRIS_READ_PTR(&shdr->weak_refs)) {
-          /* A choice with its payload in one block, as in a tree: what the
-           * line below does too, without finding the block again and again. */
-          IrisEnum *e = (IrisEnum *)val->ptr;
-          for (size_t i = 0; i < e->len; i++)
-            if (e->fields[i])
-              iris_release(e->fields[i]);
-          size_t bytes = shdr->bytes;
-          if (slab_free_block(shdr))
-            mem_count(-1, -(int64_t)bytes);
-        } else {
-          rc_deep_free_by_kind(ptr, free_kind);
-        }
-        gc_count_gone();
+        rc_free_object(ptr, free_kind, shdr);
       }
       if (ext_release)
         iris_ui_pool_ext_sub(ap, ptr);
@@ -17496,10 +17954,8 @@ void iris_release_kind(void *ptr, int32_t kind) {
   }
   shard_unlock(s);
 
-  if (should_free) {
-    rc_deep_free_by_kind(ptr, free_kind);
-    gc_count_gone();
-  }
+  if (should_free)
+    rc_free_object(ptr, free_kind, NULL);
   if (ext_release && had_entry) {
     iris_ui_pool_ext_sub(ap, ptr);
   }
@@ -18208,7 +18664,7 @@ static void iris_runtime_cleanup(void) {
   iris_tensor_pool_destroy();
   if (want_leak_check) {
     mem_settle_counts();
-    int64_t raw_live = iris_atom_load_i64(&g_raw_bytes_live);
+    int64_t raw_live = iris_atom_load_i64(&g_raw_bytes_live) + node_bytes_live();
     int64_t rc_live = iris_atom_load_i64(&gc_rc_live);
     int64_t tasks_live = iris_atom_load_i64(&g_tasks_live);
     if (raw_live != 0 || rc_live != 0 || tasks_live != 0) {
@@ -18263,7 +18719,8 @@ static void iris_runtime_cleanup(void) {
     int64_t total_freed = iris_atom_load_i64(&g_raw_frees);
     int64_t peak_heap = iris_atom_load_i64(&g_raw_bytes_peak);
     mem_settle_counts();
-    int64_t retained_bytes = iris_atom_load_i64(&g_raw_bytes_live);
+    int64_t retained_bytes =
+        iris_atom_load_i64(&g_raw_bytes_live) + node_bytes_live();
     int64_t rc_live = iris_atom_load_i64(&gc_rc_live);
 #if !defined(__wasm__)
     size_t slab_pages = g_slab_pages_live;
@@ -20351,7 +20808,7 @@ IrisMap *iris_gc_stats_map(void) {
   mem_settle_counts();
   int64_t raw_allocs = iris_atom_load_i64(&g_raw_allocs);
   int64_t raw_frees = iris_atom_load_i64(&g_raw_frees);
-  int64_t raw_live = iris_atom_load_i64(&g_raw_bytes_live);
+  int64_t raw_live = iris_atom_load_i64(&g_raw_bytes_live) + node_bytes_live();
   int64_t raw_peak = iris_atom_load_i64(&g_raw_bytes_peak);
   int64_t rc_live = iris_atom_load_i64(&gc_rc_live);
   int64_t tasks_live = iris_atom_load_i64(&g_tasks_live);

@@ -237,6 +237,7 @@ typedef struct {
     void*         raw_data;
     uint8_t       elem_kind;
     uint8_t       lock; /* for changes by several threads */
+    uint8_t       mapped; /* `raw_data` is a view of a file, and not from the heap */
 } IrisList;
 
 typedef struct IrisMapEntry {
@@ -542,6 +543,10 @@ int      iris_map_get_i64_i64(IrisMap* map, int64_t key, int64_t* out_val);
 IrisVal* iris_make_variant_1(int64_t tag, IrisVal* f0);
 /* A choice without a payload, as the field of another. */
 IrisVal* iris_unit_variant(int64_t tag);
+/* Nodes of choices that stay on one thread: see iris_runtime.c. */
+void*    iris_node_pool(void);
+void*    iris_node_more(void* pool, int64_t size);
+void     iris_node_drop(void* node, const void* type);
 IrisVal* iris_make_variant_2(int64_t tag, IrisVal* f0, IrisVal* f1);
 IrisVal* iris_make_variant_1_owned(int64_t tag, IrisVal* f0);
 IrisVal* iris_make_variant_2_owned(int64_t tag, IrisVal* f0, IrisVal* f1);
@@ -1380,6 +1385,7 @@ typedef struct IrisErrorTrap {
 #endif
     struct IrisErrorTrap* prev;
     void* handlers;     /* the effect handlers in force where it was pushed */
+    int freeing;        /* how deep in freeing values that was */
     char message[4096];
 } IrisErrorTrap;
 void iris_error_trap_push(IrisErrorTrap* trap);

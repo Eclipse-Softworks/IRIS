@@ -39,7 +39,7 @@ pub(crate) const MAP_NOTE_KEY: &str = "map_note_key";
 /// `map_key_values(map)`: the keys a map kept, in the order of its entries.
 pub(crate) const MAP_KEY_VALUES: &str = "map_key_values";
 /// The text of what the program's entry function returns, for evaluation.
-const RESULT_TEXT: &str = "__iris_result_text";
+pub(crate) const RESULT_TEXT: &str = "__iris_result_text";
 
 pub struct DeriveOpsPass;
 

@@ -31,6 +31,11 @@ here, the small ones only in their entries. Not every one of those was run again
 - **Async tasks** are cooperative and stay on their thread (#72).
 - **Regular expressions** have no back-references and no look-around, which keeps their
   running time in proportion to the text (#249).
+- **Compact choices** (trees that a program only builds, reads and drops) may take 8 GB
+  in each thread; beyond that a native program stops with "out of memory". Their memory
+  is used again, and goes back to the system when the thread ends.
+- **`input_bytes` on Windows** keeps a file of 8 MB or more in use while its list is
+  there: nobody can shorten or replace the file meanwhile.
 - **Generic functions** are checked for each type they are used with (#211), and a
   generic record that only a result mentions needs an annotation (#14).
 - **`iris evolve-unrestricted`** leaves out every safety gate, as its name says.

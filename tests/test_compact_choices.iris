@@ -1,0 +1,400 @@
+// Choices that a program only builds, reads and drops have compact nodes in native code
+// (src/codegen/packed_choices.rs). Nothing may be different for the program, also where a
+// choice is used in a way that rules them out.
+
+choice Tree {
+    Leaf,
+    Node(Tree, Tree),
+}
+
+def grow(depth: i64) -> Tree {
+    return if depth <= 0 {
+        Tree.Node(Tree.Leaf, Tree.Leaf)
+    } else {
+        Tree.Node(grow(depth - 1), grow(depth - 1))
+    }
+}
+
+def count(t: &Tree) -> i64 {
+    return when t {
+        Tree.Leaf => 0,
+        Tree.Node(l, r) => 1 + count(l) + count(r),
+    }
+}
+
+// One tree after another, and several at once that go in another order than they came.
+def test_trees() -> i64 {
+    assert(count(&grow(0)) == 1)
+    assert(count(&grow(10)) == 2047)
+    var sum = 0
+    for i in 0..300 {
+        sum = sum + count(&grow(i % 9))
+    }
+    assert(sum == 33440)
+    for i in 0..200 {
+        val a = grow(7)
+        val b = grow(i % 5)
+        val both = Tree.Node(grow(3), grow(4))
+        assert(count(&a) == 255)
+        assert(count(&b) == shl(2, i % 5) - 1)
+        assert(count(&both) == 1 + 15 + 31)
+    }
+    return 0
+}
+
+// Every kind of number in a node, more than one variant with a payload, and more than one
+// without.
+choice Expr {
+    Zero,
+    One,
+    Num(i64),
+    Real(f64),
+    Byte(u8),
+    Flag(bool, Expr, Expr),
+    Add(Expr, Expr),
+    Scale(i64, Expr, f64),
+}
+
+def expr(depth: i64, seed: i64) -> Expr {
+    val pick = (seed * 7 + depth) % 8
+    if depth == 0 || pick < 2 {
+        return if seed % 2 == 0 { Expr.Zero } else { Expr.One }
+    }
+    if pick == 2 {
+        return Expr.Num(seed * -1000003)
+    }
+    if pick == 3 {
+        return Expr.Real((seed to f64) * 0.5)
+    }
+    if pick == 4 {
+        return Expr.Byte((seed % 256) to u8)
+    }
+    if pick == 5 {
+        return Expr.Flag(seed % 3 == 0, expr(depth - 1, seed + 1), expr(depth - 1, seed + 5))
+    }
+    if pick == 6 {
+        return Expr.Add(expr(depth - 1, seed * 3 + 1), expr(depth - 1, seed * 5 + 2))
+    }
+    return Expr.Scale(seed, expr(depth - 1, seed + 3), 0.25)
+}
+
+def value(e: &Expr) -> f64 {
+    return when e {
+        Expr.Zero => 0.0,
+        Expr.One => 1.0,
+        Expr.Num(n) => n to f64,
+        Expr.Real(x) => x,
+        Expr.Byte(b) => b to f64,
+        Expr.Flag(yes, a, b) => if yes { value(a) } else { value(b) - 1.0 },
+        Expr.Add(a, b) => value(a) + value(b),
+        Expr.Scale(by, a, more) => (by to f64) * value(a) + more,
+    }
+}
+
+def test_numbers() -> i64 {
+    assert(value(&Expr.Num(-9223372036854775807)) == -9223372036854775807.0)
+    assert(value(&Expr.Byte(255 to u8)) == 255.0)
+    assert(value(&Expr.Add(Expr.Real(1.5), Expr.Flag(true, Expr.One, Expr.Zero))) == 2.5)
+    assert(value(&Expr.Scale(3, Expr.Flag(false, Expr.One, Expr.Num(5)), 0.25)) == 12.25)
+    var sum = 0.0
+    for seed in 0..400 {
+        val e = expr(seed % 7, seed)
+        sum = sum + value(&e) / 1000.0
+    }
+    println(f"expressions {sum}")
+    return 0
+}
+
+// Two that hold each other, with a third that is only a number.
+choice Color { Red, Green, Blue }
+
+choice Branch {
+    End(Color),
+    Fork(Color, Twig, Twig),
+}
+
+choice Twig {
+    Bare,
+    Grown(i64, Branch),
+}
+
+def branch(n: i64) -> Branch {
+    val color = if n % 3 == 0 {
+        Color.Red
+    } else if n % 3 == 1 {
+        Color.Green
+    } else {
+        Color.Blue
+    }
+    return if n < 2 { Branch.End(color) } else { Branch.Fork(color, twig(n - 1), twig(n / 2)) }
+}
+
+def twig(n: i64) -> Twig {
+    return if n % 4 == 0 { Twig.Bare } else { Twig.Grown(n, branch(n - 1)) }
+}
+
+def shade(c: &Color) -> i64 {
+    if c == Color.Red {
+        return 1
+    }
+    return when c {
+        Color.Red => 1,
+        Color.Green => 10,
+        Color.Blue => 100
+    }
+}
+
+def weigh(b: &Branch) -> i64 {
+    return when b {
+        Branch.End(c) => shade(c),
+        Branch.Fork(c, l, r) => shade(c) + weigh_twig(l) + weigh_twig(r),
+    }
+}
+
+def weigh_twig(t: &Twig) -> i64 {
+    return when t {
+        Twig.Bare => 7,
+        Twig.Grown(n, b) => n * 1000 + weigh(b),
+    }
+}
+
+def test_two_kinds() -> i64 {
+    var sum = 0
+    for i in 0..60 {
+        sum = sum + weigh(&branch(i % 23))
+    }
+    println(f"branches {sum}")
+    return 0
+}
+
+// A chain, made from its end to its start.
+choice Chain {
+    Done,
+    Link(i64, Chain),
+}
+
+def chain(n: i64) -> Chain {
+    var all = Chain.Done
+    for i in 0..n {
+        all = Chain.Link(i, all)
+    }
+    return all
+}
+
+def first(c: &Chain) -> i64 {
+    return when c {
+        Chain.Done => -1,
+        Chain.Link(n, rest) => n,
+    }
+}
+
+def length(c: &Chain, most: i64) -> i64 {
+    return when c {
+        Chain.Done => 0,
+        Chain.Link(n, rest) => if most == 0 { 0 } else { 1 + length(rest, most - 1) },
+    }
+}
+
+def test_chains() -> i64 {
+    for round in 0..5 {
+        val long = chain(2000)
+        assert(first(&long) == 1999)
+        assert(length(&long, 200) == 200)
+    }
+    assert(length(&chain(200), 100000) == 200)
+    return 0
+}
+
+// Built anew from the parts of another, taken from it or only read.
+def mirror(t: &Tree) -> Tree {
+    return when t {
+        Tree.Leaf => Tree.Leaf,
+        Tree.Node(l, r) => Tree.Node(mirror(r), mirror(l)),
+    }
+}
+
+def left_depth(t: &Tree) -> i64 {
+    return when t {
+        Tree.Leaf => 0,
+        Tree.Node(l, r) => 1 + left_depth(l),
+    }
+}
+
+def spine(n: i64) -> Tree {
+    var t = Tree.Leaf
+    for _ in 0..n {
+        t = Tree.Node(t, Tree.Leaf)
+    }
+    return t
+}
+
+def test_mirror() -> i64 {
+    for i in 0..50 {
+        val t = spine(i)
+        val m = mirror(&t)
+        assert(left_depth(&t) == i)
+        assert(left_depth(&m) == min(i, 1))
+        assert(left_depth(&mirror(&m)) == i)
+        assert(count(&m) == i)
+    }
+    return 0
+}
+
+// One owner after another, on ways that part and meet.
+def choose(i: i64) -> Tree {
+    val a = grow(2)
+    if i % 3 == 0 {
+        return a
+    }
+    val b = grow(1)
+    val kept = if i % 3 == 1 { a } else { b }
+    if i % 2 == 0 {
+        return Tree.Node(kept, Tree.Leaf)
+    }
+    return kept
+}
+
+def test_ways() -> i64 {
+    var sum = 0
+    var last = Tree.Leaf
+    for i in 0..60 {
+        val now = choose(i)
+        sum = sum + count(&now) * (i + 1)
+        if i % 7 == 0 {
+            last = now
+        }
+    }
+    println(f"ways {sum} {count(&last)}")
+    return 0
+}
+
+// In a list, shared, or in a closure a choice is an ordinary value.
+choice Shape {
+    Dot,
+    Square(i64),
+    Pair(Shape, Shape),
+}
+
+def area(s: &Shape) -> i64 {
+    return when s {
+        Shape.Dot => 1,
+        Shape.Square(n) => n * n,
+        Shape.Pair(a, b) => area(a) + area(b),
+    }
+}
+
+def test_ordinary() -> i64 {
+    val all: list<Shape> = list()
+    for i in 0..20 {
+        push(all, if i % 3 == 0 { Shape.Dot } else { Shape.Pair(Shape.Square(i), Shape.Dot) })
+    }
+    var sum = 0
+    for s in all {
+        sum = sum + area(&s)
+    }
+    assert(sum == 1671)
+    return 0
+}
+
+choice Set {
+    Empty,
+    Item(Set, i64, Set),
+}
+
+// The new set shares most of the old one.
+def added(s: Set, n: i64) -> Set {
+    return when s {
+        Set.Empty => Set.Item(Set.Empty, n, Set.Empty),
+        Set.Item(l, m, r) => if n < m {
+            Set.Item(added(l, n), m, r)
+        } else if n > m {
+            Set.Item(l, m, added(r, n))
+        } else {
+            Set.Item(l, m, r)
+        },
+    }
+}
+
+def total(s: &Set) -> i64 {
+    return when s {
+        Set.Empty => 0,
+        Set.Item(l, m, r) => total(l) + m + total(r),
+    }
+}
+
+def test_shared() -> i64 {
+    var s = Set.Empty
+    var before = Set.Empty
+    for i in 0..500 {
+        if i == 250 {
+            before = s.clone()
+        }
+        s = added(s, (i * 7919) % 1009)
+    }
+    println(f"sets {total(&s)} {total(&before)}")
+    return 0
+}
+
+// Every thread has nodes of its own.
+def test_threads() -> i64 {
+    val sum = atomic(0)
+    par for i in 0..400 {
+        val keep = grow(i % 6)
+        val other = count(&grow(8))
+        atomic_add(sum, count(&keep) + other)
+    }
+    assert(atomic_load(sum) == 400 * 511 + 67 * (1 + 3 + 7 + 15) + 66 * (31 + 63))
+    val answers: chan<i64> = channel()
+    for i in 0..4 {
+        spawn { send(answers, count(&grow(9 + i))) }
+    }
+    var all = 0
+    for _ in 0..4 {
+        all = all + recv(answers)
+    }
+    assert(all == 1023 + 2047 + 4095 + 8191)
+    return 0
+}
+
+// An error on the way leaves the rest usable.
+def risky(depth: i64) -> result<i64, str> {
+    val t = grow(depth)
+    val n = parse_i64(if depth == 3 { "x" } else { "4" }) ?? -1
+    if n < 0 {
+        return err("no number")
+    }
+    return ok(n + count(&t))
+}
+
+def test_errors() -> i64 {
+    var good = 0
+    var bad = 0
+    for i in 0..40 {
+        when risky(i % 5) {
+            ok(n) => {
+                good = good + n
+            }
+            err(e) => {
+                bad = bad + 1
+            }
+        }
+    }
+    assert(bad == 8)
+    assert(good == 8 * (4 * 4 + 1 + 3 + 7 + 31))
+    return 0
+}
+
+def main() -> i64 {
+    test_trees()
+    test_numbers()
+    test_two_kinds()
+    test_chains()
+    test_mirror()
+    test_ways()
+    test_ordinary()
+    test_shared()
+    test_threads()
+    test_errors()
+    println("compact choices ok")
+    return 0
+}

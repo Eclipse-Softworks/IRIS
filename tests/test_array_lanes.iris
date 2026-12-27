@@ -1,0 +1,175 @@
+// Four neighbours of a small array that are worked out the same way become one operation in
+// native code (src/codegen/array_lanes.rs). The results are those of one after the other,
+// also where that is not possible.
+
+def show(a: &[f64; 8]) -> str {
+    var text = ""
+    for i in 0..8 {
+        text = text + f"{a[i]} "
+    }
+    return text
+}
+
+def same(found: str, wanted: str) {
+    if found != wanted { println(f"found  {found}\nwanted {wanted}") }
+    assert(found == wanted)
+}
+
+def joined() {
+    var a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    val b = [0.5, 0.25, -0.0, 1.0e12, 3.0, -7.5, 1.0e-9, 2.0]
+    var c = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..4 {
+        c[i] = a[i] * b[i] - 2.0
+    }
+    for i in 0..4 {
+        c[4 + i] = sqrt(a[4 + i]) / b[4 + i] + a[i]
+    }
+    same(
+        show(&c),
+        "-1.5 -1.5 -2 3999999999998 1.7453559924999298 1.6734013676289097 2645751314.0645905 5.414213562373095 ",
+    )
+    for round in 0..3 {
+        val by = to_f64(round) + 0.1
+        for i in 0..8 {
+            a[i] = a[i] + c[i] * by
+        }
+    }
+    same(
+        show(&a),
+        "-3.9500000000000006 -2.95 -3.6000000000000005 13199999999997.402 10.759674775249769 11.522224513175402 8730979343.413149 25.866904755831214 ",
+    )
+    // Not a number, and both zeros.
+    for i in 0..4 {
+        c[i] = (b[i] - b[i]) / (a[i] - a[i])
+    }
+    same(f"{c[0] == c[0]} {1.0 / (b[2] * 1.0)}", "false -inf")
+}
+
+// Each store changes what the next one reads, or the other way round.
+def in_turn() {
+    var a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    for i in 0..7 {
+        a[i + 1] = a[i] + a[i + 1]
+    }
+    same(show(&a), "1 3 6 10 15 21 28 36 ")
+    var b = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    for i in 0..7 {
+        b[i] = b[i + 1] * 2.0
+    }
+    same(show(&b), "4 6 8 10 12 14 16 8 ")
+    for i in 0..4 {
+        b[i] = b[3 - i] + 1.0
+    }
+    same(show(&b), "11 9 10 12 12 14 16 8 ")
+    for i in 0..4 {
+        b[7 - i] = b[i]
+    }
+    same(show(&b), "11 9 10 12 12 10 9 11 ")
+    var last = 0.0
+    for i in 0..4 {
+        b[i] = b[i] + last
+        last = b[i]
+    }
+    same(f"{show(&b)}{last}", "11 20 30 42 12 10 9 11 42")
+}
+
+// Every fourth number: the columns of a table.
+def columns() {
+    var t = [
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        5.0,
+        6.0,
+        7.0,
+        8.0,
+        9.0,
+        10.0,
+        11.0,
+        12.0,
+        13.0,
+        14.0,
+        15.0,
+        16.0,
+        0.1,
+        0.2,
+        0.3,
+        0.4,
+        0.5,
+        0.6,
+        0.7,
+        0.8,
+        0.9,
+        1.0,
+        1.1,
+        1.2,
+        1.3,
+        1.4,
+        1.5,
+        1.6,
+    ]
+    var far = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for p in 0..8 {
+        far[p] = t[4 * p] * t[4 * p] + t[4 * p + 1] * t[4 * p + 2] - t[4 * p + 3]
+    }
+    same(show(&far), "3 59 179 363 -0.33 -0.13000000000000012 0.7100000000000002 2.19 ")
+    // From the second and the third row on, up to the end.
+    var some = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for p in 0..4 {
+        some[p] = t[4 * p + 5]
+    }
+    for p in 0..4 {
+        some[4 + p] = t[4 * p + 19] / t[4 * p + 16]
+    }
+    same(show(&some), "6 10 14 0.2 4 1.6 1.3333333333333333 1.2307692307692308 ")
+    // A column of the table that is written to.
+    for p in 0..4 {
+        t[p] = t[4 * p + 1] + 0.5
+    }
+    for p in 0..4 {
+        t[8 + p] = t[4 * p]
+    }
+    for p in 0..8 {
+        far[p] = t[p] + t[8 + p]
+    }
+    same(show(&far), "5 11.5 13 27.5 18 20 22 24 ")
+}
+
+// Two names for one array.
+def both(a: &mut [f64; 8], b: &[f64; 8]) {
+    for i in 0..4 {
+        a[i] = b[i + 1] + a[i]
+    }
+}
+
+def named_twice() {
+    var a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    val before = a
+    both(&mut a, &before)
+    both(&mut a, &before)
+    same(show(&a), "5 8 11 14 5 6 7 8 ")
+    same(show(&before), "1 2 3 4 5 6 7 8 ")
+}
+
+def at_place(from: i64) -> f64 {
+    var a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    for i in 0..4 {
+        a[from + i] = a[from + i] * 3.0
+    }
+    var sum = 0.0
+    for i in 0..8 {
+        sum = sum + a[i] * to_f64(i)
+    }
+    return sum
+}
+
+def main() -> i64 {
+    joined()
+    in_turn()
+    columns()
+    named_twice()
+    same(f"{at_place(0)} {at_place(3)} {at_place(4)}", "208 376 464")
+    return 0
+}
