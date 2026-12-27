@@ -683,15 +683,16 @@ pub fn run_dap_server_with_io<R: Read, W: Write>(reader: R, writer: W) -> std::i
                 }
             }
             "terminate" if run.is_some() => {
-                // Its end is reported like any other.
-                if let Some(run) = &run {
-                    run.stop();
-                }
+                // The answer first: the end is reported like any other, from
+                // another thread, as soon as the program has stopped.
                 send(json!({
                     "seq": seq, "type": "response", "request_seq": request_seq,
                     "success": true, "command": command, "body": {}
                 }))?;
                 seq += 1;
+                if let Some(run) = &run {
+                    run.stop();
+                }
             }
             "disconnect" | "terminate" => {
                 drop(run.take());

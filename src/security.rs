@@ -265,6 +265,11 @@ pub fn check_ffi_with_policy(
             library: library_path.to_string(),
         });
     }
+    // As for files: `..` is refused as soon as a policy is in force.
+    if policy.is_default_permissive() {
+        log_audit(AuditOp::FfiLoad, true, library_path.to_string());
+        return Ok(());
+    }
     let validated = validate_path(library_path)?;
     if !policy.ffi_allowlist.is_empty() {
         let allowed = policy
@@ -672,6 +677,16 @@ pub fn audit_report() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_library_above_the_folder_needs_a_program_without_a_policy() {
+        let mut policy = SecurityPolicy::default();
+        assert!(policy.is_default_permissive());
+        assert!(check_ffi_with_policy(&policy, "../lib/libhost.so").is_ok());
+        policy.allow_network = false;
+        assert!(check_ffi_with_policy(&policy, "../lib/libhost.so").is_err());
+        assert!(check_ffi_with_policy(&policy, "lib/libhost.so").is_ok());
+    }
 
     #[test]
     fn test_path_traversal_rejection() {
