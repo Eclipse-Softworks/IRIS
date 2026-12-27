@@ -178,12 +178,14 @@ jobs:
         shell: bash
         run: |
           LLVM_VER="$(tr -d '\r\n' < LLVM_VERSION)"
-          curl --retry 4 --retry-all-errors -fsSL -o "$RUNNER_TEMP/llvm.tar.xz" \
+          # tar takes the D: of a Windows path for the name of a computer.
+          TMP_DIR="$(cygpath -u "$RUNNER_TEMP")"
+          curl --retry 4 --retry-all-errors -fsSL -o "$TMP_DIR/llvm.tar.xz" \
             "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/clang+llvm-${LLVM_VER}-x86_64-pc-windows-msvc.tar.xz"
-          mkdir -p "$RUNNER_TEMP/llvm"
-          tar xf "$RUNNER_TEMP/llvm.tar.xz" --strip-components=1 -C "$RUNNER_TEMP/llvm"
-          rm "$RUNNER_TEMP/llvm.tar.xz"
-          BIN="$(cygpath -m "$RUNNER_TEMP/llvm/bin")"
+          mkdir -p "$TMP_DIR/llvm"
+          tar xf "$TMP_DIR/llvm.tar.xz" --strip-components=1 -C "$TMP_DIR/llvm"
+          rm "$TMP_DIR/llvm.tar.xz"
+          BIN="$(cygpath -m "$TMP_DIR/llvm/bin")"
           "$BIN/clang.exe" --version | grep -F "version ${LLVM_VER}"
           echo "$BIN" >> "$GITHUB_PATH"
           echo "IRIS_CLANG=$BIN/clang.exe" >> "$GITHUB_ENV"
