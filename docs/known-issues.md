@@ -8735,24 +8735,21 @@ The following are deliberate supported boundaries rather than silent stubs:
   interpreter preserves the same observable result/cancellation semantics while
   using managed host join handles internally.
 - The interpreter is the reference backend, not the fast one. Measured
-  2026-10-20 on Windows (best of two runs, compile time included, same
-  output on every backend):
+  2026-12-27 on Windows with release builds (best of several runs, same
+  output on every backend). The interpreter's times include compiling the
+  program; a native program needs about 0.01 s just to start:
 
-  | Program | Debug build (before the change below) | Release build | Native |
+  | Program | Interpreter before | Interpreter now | Native |
   |---|---|---|---|
-  | 1,000,000-iteration arithmetic loop | 15.8 s | 1.2 s | 0.09 s |
-  | `fib(24)` (about 75,000 calls) | 2.4 s | 0.30 s | 0.08 s |
-  | 200,000 list pushes and reads, 20,000 map writes, 2,000 string appends | 5.3 s | 0.51 s | 0.17 s |
-  | `projects/gridworld_inference/run.iris` | 33 s | 4.0 s | 0.17 s |
+  | 1,000,000-iteration arithmetic loop | 0.76 s | 0.04 s | 0.01 s |
+  | `fib(24)` (about 75,000 calls) | 0.15 s | 0.02 s | 0.01 s |
+  | 200,000 list pushes and reads, 20,000 map writes, 2,000 string appends | 0.25 s | 0.05 s | 0.01 s |
+  | `projects/gridworld_inference/run.iris` | 1.48 s | 0.44 s | 0.02 s |
 
-  So use a release build of `iris` for interpreted runs, and native code
-  (`iris run`, `iris build`) for anything performance-sensitive: the release
-  interpreter is about ten times faster than the debug one and native code
-  10–25 times faster again (its times include about 0.07 s of process start).
-  The value store is a vector indexed by value id (it was a hash map). Since
-  2026-10-20 the interpreter no longer looks up a source position on every
-  instruction (it finds it only when an error is reported), skips the
-  autodiff alias table when no tape is in use, and reuses one buffer for
-  branch arguments: a loop-and-call benchmark went from 12.4 s to 6.1 s on a
-  debug build and runs in about 1.05 s on a release build. Value clones
-  remain.
+  Since 2026-12-27 each function is translated once, and its `i64`, `f64` and
+  `bool` values are kept in an array of words (`src/interp/fast.rs`). A program
+  that works with text, records or maps gains less, and a function that records
+  gradients with `tape` runs at the old speed. For anything
+  performance-sensitive use native code (`iris run`, `iris build`), and use a
+  release build of `iris` for interpreted runs: a debug build is about ten times
+  slower.

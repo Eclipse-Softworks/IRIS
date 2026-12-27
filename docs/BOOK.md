@@ -2104,6 +2104,21 @@ def main() -> i64 {
 }
 ```
 
+An `atomic` holds any type of number. `atomic_add` stops the program with `E0409` when a sum does not fit the type, as `+` does:
+
+```iris
+def main() -> i64 {
+    val level: atomic<u8> = atomic(250)
+    atomic_add(level, 5)
+    assert(atomic_load(level) == 255)
+    val total: atomic<f64> = atomic(0.0)
+    par for i in 0..100 { atomic_add(total, 0.5) }
+    assert(atomic_load(total) == 50.0)
+    println("every type of number: ok")
+    return 0
+}
+```
+
 When coordinating shared multi-field state or serialized resource access across threads, use `mutex<T>` (`mutex_new`, `mutex_lock`, `mutex_unlock`) or communicate exclusively over typed `chan<T>` queues.
 
 A `var` at the top level of a file is program state, which every function can use. It has no lock, so the compiler refuses a change of it that another thread could run into (`E0108`). Keep such state in a `mutex` or an `atomic`:
@@ -2874,6 +2889,8 @@ A system that updates its own logic in production cannot rely on guesswork or un
 6. **Gate 6 — Shadow canary**: baseline and candidate run identical canary cases; promotion requires strictly improved pass counts and lower aggregate error.
 7. **Gate 7 — Verified activation & audit chain**: LLVM ORC JIT compiles the verified candidate, atomically activates a lease-guarded generation (preserving 8 rollback generations by default via `HotSwapLease`), and appends a canonical hash-chained JSONL entry verified against an independently stored `--audit-head` checkpoint (with optional HMAC-SHA256 authentication).
 
+A program keeps its state across an upgrade. Every top-level `var` that the new version declares with the same type is carried over before the switch, and a rollback can take the current values back. This works for numbers, text, lists, maps, options, results, tuples, fixed arrays, records and choices in any combination, and for what an `atomic` or a `mutex` holds. Functions, `dyn` values, channels, tasks, tensors and records with a `drop` start afresh, and the receipt names them. A variable that changes its type is refused at Gate 2: give the new one a new name. In a scenario you can set the state as JSON. An upgrade has to do better than the running version in at least one scenario step. `--min-improved-steps 0` also accepts one that does as well, such as a rewrite. [Governed evolution](governed-evolution.md) has the details.
+
 Related subcommands extend governed evolution across continuous loops (`iris evolve-live`), live state-carrying HTTP services (`iris evolve-serve`), genetic AST policy search (`iris evolve-search`), SLA-monitoring autonomic daemons (`iris service-daemon`), and explicit opt-in unrestricted host replacement (`iris evolve-unrestricted`, documented separately for self-modifying host engines).
 
 #### Common Mistakes
@@ -3344,6 +3361,7 @@ Measure compilation and execution timings objectively with **`iris bench`** and 
 
 - **`iris bench <file.iris> [-n ITERATIONS]`**: runs 3 warmup passes followed by `ITERATIONS` (default `10`) measured runs, reporting minimum, maximum, mean, median, and standard deviation of each phase: parsing the file and what it brings, compiling to IR, building the native program, and running it.
 - **`iris profile <file.iris>`**: runs the program in the interpreter and reports, for each function, its calls, its time with and without the functions it calls, and its instructions. `--svg FILE` writes a flame graph and `--folded FILE` the stacks for other viewers. Threads that the program starts are measured too: their times are added to the table, and the flame graph shows them under `[threads]`. The proportions can differ in native code.
+- **The interpreter and native code** give the same results, but not at the same speed. The interpreter compiles in no time and is quick enough for tests and small programs: a loop of a million steps takes about 0.04 s. A program that calculates a lot is still several times faster in native code, and more so when it works with lists, records or gradients ([measurements](known-issues.md#rc1-capability-boundaries-2026-09-01)).
 - **Native acceleration flags**: combine `--simd`, `--pgo-generate` + `--pgo-use FILE`, and (on release builds) `--release` UI host libraries after measuring baseline hotspots.
 
 To measure inside a running program, use `std.telemetry`. A meter keeps the mean, the extremes and the percentiles of a value, a rate counts how often something happens, and `process_usage` reads the processor time and memory of the program itself:
@@ -3375,7 +3393,7 @@ def main() -> i64 {
 #### What Is Fast and What Is Not
 
 - Reading and writing the elements of a list is cheap, also through a `&mut` parameter.
-- Writing one field of a record makes a new record. In a loop that runs millions of times, keep changing values in local variables or in a list, and make the record at the end.
+- Writing one field of a record is cheap in native code when nothing else holds the record. If something does, the record is copied first, and the interpreter always copies. In a loop that runs millions of times, a record in a list costs the most: take it out, change it, and put it back at the end.
 - Whole-number arithmetic checks for overflow. `wrapping_add` and its relatives do not.
 
 The programs in [`benchmarks/`](../benchmarks/official/README.md) compare IRIS with C, Rust, Go, JavaScript and Python on the same tasks. Run them on your own computer before you rely on a number: they are small, and results differ between machines.

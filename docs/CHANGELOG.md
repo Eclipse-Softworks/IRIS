@@ -25,7 +25,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 - **ROS 2: long calculations no longer hold messages up.** `context_serve` gives a context a thread of its own, several threads can ask for events, and `group_create` keeps the events of some sources to one thread at a time. QoS has a deadline, a lifespan and liveliness, with `EVENT_QOS` when one is missed or does not match. `tf_wait` waits for a transform. `build_ros2_bridge.py` works with the 2026 Windows release of Humble. See [ROS 2 in IRIS](ros2-build.md).
 - **Native programs can be debugged backwards.** Step Back and Reverse work under GDB, which cannot do that itself on Windows: the program is run again up to the line before. [What to know first](known-issues.md).
 - **`iris profile` measures the threads of a program** too, in the table, the flame graph and the folded stacks.
-- **The interpreter is @SPEED@ times faster** in loops and calls that work with numbers. Its results and errors are the same.
+- **The interpreter is 17 to 32 times faster** in programs that only calculate, and about 3 times in one that also works with lists and records ([measurements](known-issues.md#rc1-capability-boundaries-2026-09-01)). Its results and errors are the same. A function that records gradients with `tape` runs at the old speed.
 - **`atomic` holds every type of number,** and `atomic_add` stops with E0409 when a sum does not fit.
 - **Line charts have axes:** grid lines at round values, x values, and `x_label` for their name.
 - **Errors in short loops have a line again.** In native code, an index out of bounds in a loop that the compiler had unrolled was reported without its position.
