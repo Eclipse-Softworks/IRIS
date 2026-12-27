@@ -563,7 +563,12 @@ fn run_stages(
 /// test thread, whose default is far smaller — so a defect appeared or vanished
 /// depending on who called the compiler. Anyone embedding `iris::compile` from a
 /// worker thread hit the same cliff.
-const COMPILER_STACK_BYTES: usize = 64 * 1024 * 1024;
+///
+/// Four times as much in a build without optimisation, where a call of the
+/// interpreter takes about 190 KB: the 500 calls that `InterpOptions` allows
+/// did not fit, and endless recursion ended the process instead of the program.
+/// Only the part that is used takes memory.
+const COMPILER_STACK_BYTES: usize = if cfg!(debug_assertions) { 256 } else { 64 } * 1024 * 1024;
 
 /// Default interpreter call-depth limit.
 ///
