@@ -18,7 +18,7 @@
 //! - Exception breakpoint filters
 //! - Stop-on-entry
 //! - Loaded-sources request
-//! - Running without debugging (`"noDebug": true`, see [`crate::dap_run`])
+//! - Running without debugging (`"noDebug": true`, see `crate::dap_run`)
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
