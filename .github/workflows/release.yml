@@ -97,11 +97,13 @@ jobs:
           - target: aarch64-pc-windows-msvc
             os: windows-latest
             ext: .exe
+          # The oldest Ubuntu that GitHub has: a program runs with the C library
+          # it was built with and newer ones, not with older ones.
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
             ext: ''
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
             ext: ''
           - target: x86_64-apple-darwin
             os: macos-15-intel
@@ -230,7 +232,7 @@ jobs:
           fi
 
           # Bundle Ubuntu 22.04 non-core runtime shared libs (ICU 70, libxml2, etc.) and patch ELF RPATHs
-          if [[ "${{ matrix.os }}" == "ubuntu-latest" ]]; then
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
             case "${{ matrix.target }}" in
               x86_64-unknown-linux-gnu) LINUX_ARCH="x86_64" ;;
               aarch64-unknown-linux-gnu) LINUX_ARCH="aarch64" ;;

@@ -28,7 +28,7 @@ These are the requirements to run `iris <file.iris>` for IR analysis, or
 
 | Component     | Requirement                                    |
 |---------------|------------------------------------------------|
-| **OS**        | Windows 10+, macOS 12+, Linux (glibc 2.17+)   |
+| **OS**        | Windows 10+, macOS 12+, Linux (glibc 2.35+)   |
 | **Arch**      | x86_64 (AMD64) or ARM64 (aarch64)             |
 | **RAM**       | 256 MB minimum                                 |
 | **Disk**      | 50 MB (IRIS binary + stdlib)                   |
@@ -156,7 +156,7 @@ run merely because a target is declared.
 |-------------------|-------------|--------|-----------------------------|-------------------|
 | **Windows 10/11** | x86_64      | ✅     | `.exe`, `.zip`, `.msi`      | `windows-latest`  |
 | **Windows 11**    | ARM64       | ✅     | `.zip`                      | `windows-latest` (cross) |
-| **Ubuntu 20.04+** | x86_64      | ✅     | `.deb`, `.rpm`, `.AppImage` | `ubuntu-latest`   |
+| **Ubuntu 22.04+** | x86_64      | ✅     | `.deb`, `.rpm`, `.AppImage` | `ubuntu-22.04`    |
 | **Ubuntu 22.04+** | ARM64       | ✅     | `.deb`, `.rpm`              | `ubuntu-24.04-arm` |
 | **macOS 12+**     | x86_64      | ✅     | `.pkg`, `.dmg`              | `macos-latest`    |
 | **macOS 14+**     | ARM64       | ✅     | `.pkg`, `.dmg`              | `macos-14`        |
