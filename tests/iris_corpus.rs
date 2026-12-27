@@ -199,6 +199,11 @@ fn run(name: &str) -> (Option<i32>, String) {
 fn evaluate(name: &str, force_interp: bool) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_iris"));
     cmd.args(["--emit", "eval"]).arg(corpus_path(name));
+    // Windows holds a new program until its virus check is done, for up to 24 s
+    // when many are new. That counts as running time; a hang still ends.
+    if std::env::var_os("IRIS_NATIVE_TIMEOUT").is_none() {
+        cmd.env("IRIS_NATIVE_TIMEOUT", "60");
+    }
     configure_fixture_environment(&mut cmd, name);
     if force_interp {
         cmd.env("IRIS_FORCE_INTERP", "1");
