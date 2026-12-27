@@ -7794,6 +7794,13 @@ fn emit_instr_ir(
                         lv, vv
                     )?;
                 }
+                Some(IrType::Scalar(DType::U8)) if !debug => {
+                    writeln!(
+                        out,
+                        "  call void @__iris_list_push_u8_fast(ptr {}, i8 {})",
+                        lv, vv
+                    )?;
+                }
                 _ => {
                     let ptr_v = box_to_ptr(
                         out,
@@ -7846,6 +7853,7 @@ fn emit_instr_ir(
                     idx_v, instr_loc
                 )?;
                 let ety = ctx.elem_kind.llvm_elem_ty();
+                let align = elem_align(ety);
                 let gp = format!("%rlgp_{}", *gep_counter);
                 *gep_counter += 1;
                 writeln!(
@@ -7854,7 +7862,7 @@ fn emit_instr_ir(
                 )?;
                 writeln!(
                     out,
-                    "  %v{} = load {ety}, ptr {gp}, align 8, !tbaa !90005",
+                    "  %v{} = load {ety}, ptr {gp}, align {align}, !tbaa !90005",
                     result.0
                 )?;
             } else {
@@ -7873,6 +7881,22 @@ fn emit_instr_ir(
                         writeln!(
                             out,
                             "  %v{} = call i64 @__iris_list_get_i64_fast(ptr {}, i64 {}, i64 {})",
+                            result.0, lv, idx_v, instr_loc
+                        )?;
+                    }
+                    IrType::Scalar(DType::U8) => {
+                        let lv = coerce_to_type(
+                            *list,
+                            "ptr",
+                            consts,
+                            func,
+                            emitted_types,
+                            gep_counter,
+                            out,
+                        )?;
+                        writeln!(
+                            out,
+                            "  %v{} = call i8 @__iris_list_get_u8_fast(ptr {}, i64 {}, i64 {})",
                             result.0, lv, idx_v, instr_loc
                         )?;
                     }
@@ -7992,6 +8016,7 @@ fn emit_instr_ir(
                 coerce_to_type(*index, "i64", consts, func, emitted_types, gep_counter, out)?;
             if let Some(ctx) = raw_list_ctx.filter(|ctx| *list == ctx.list_vid) {
                 let ety = ctx.elem_kind.llvm_elem_ty();
+                let align = elem_align(ety);
                 let val_v =
                     coerce_to_type(*value, ety, consts, func, emitted_types, gep_counter, out)?;
                 writeln!(
@@ -8007,7 +8032,7 @@ fn emit_instr_ir(
                 )?;
                 writeln!(
                     out,
-                    "  store {ety} {val_v}, ptr {gp}, align 8, !tbaa !90005"
+                    "  store {ety} {val_v}, ptr {gp}, align {align}, !tbaa !90005"
                 )?;
             } else {
                 let vv = val(*value);
@@ -8051,6 +8076,22 @@ fn emit_instr_ir(
                         "  call void @__iris_list_set_f64_fast(ptr {}, i64 {}, double {}, i64 {})",
                         lv, idx_v, fv, instr_loc
                     )?;
+                    }
+                    Some(IrType::Scalar(DType::U8)) => {
+                        let bv = coerce_to_type(
+                            *value,
+                            "i8",
+                            consts,
+                            func,
+                            emitted_types,
+                            gep_counter,
+                            out,
+                        )?;
+                        writeln!(
+                            out,
+                            "  call void @__iris_list_set_u8_fast(ptr {}, i64 {}, i8 {}, i64 {})",
+                            lv, idx_v, bv, instr_loc
+                        )?;
                     }
                     _ => {
                         let ptr_v = box_to_ptr(
@@ -8158,10 +8199,12 @@ fn emit_instr_ir(
             let vty = func.value_type(*value);
             let val_is_i64 = is_plain_i64(func, *value, emitted_types);
             let key_is_i64 = is_plain_i64(func, *key, emitted_types);
-            if key_is_i64 && val_is_i64 {
+            // A debugger knows the entries of a map, not its flat table.
+            let debug = EMIT_DEBUG_LOCATIONS.with(std::cell::Cell::get);
+            if key_is_i64 && val_is_i64 && !debug {
                 writeln!(
                     out,
-                    "  call void @iris_map_set_i64_i64(ptr {}, i64 {}, i64 {})",
+                    "  call void @__iris_map_set_i64_i64_fast(ptr {}, i64 {}, i64 {})",
                     val(*map),
                     kv,
                     vv
@@ -8228,9 +8271,9 @@ fn emit_instr_ir(
                 Some(IrType::Str)
             );
             if unboxed_map_gets.contains(result) {
-                let (way, key_ty) = match key_is_str {
-                    true => ("str", "ptr"),
-                    false => ("i64", "i64"),
+                let (reader, key_ty) = match key_is_str {
+                    true => ("iris_map_get_str_i64", "ptr"),
+                    false => ("__iris_map_get_i64_i64_fast", "i64"),
                 };
                 let kv = match key_is_str {
                     true => kv,
@@ -8240,7 +8283,7 @@ fn emit_instr_ir(
                 };
                 writeln!(
                     out,
-                    "  %mraw_{} = call i32 @iris_map_get_{way}_i64(ptr {}, {key_ty} {}, ptr %mval_{})",
+                    "  %mraw_{} = call i32 @{reader}(ptr {}, {key_ty} {}, ptr %mval_{})",
                     result.0,
                     val(*map),
                     kv,

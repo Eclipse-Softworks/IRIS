@@ -278,3 +278,26 @@ pub def byte_buffer_has_null(buf: &ByteBuffer) -> bool effect alloc {
     }
     false
 }
+
+// ── Bytes as they are ────────────────────────────────────────────────────────
+
+/// Everything that standard input holds, up to its end.
+pub def input_bytes() -> list<u8> effect io, alloc {
+    return iris_input_bytes()
+}
+
+/// Writes the bytes to standard output, with nothing added and nothing changed. False
+/// when they could not be written.
+pub def output_bytes(bytes: &list<u8>) -> bool effect io {
+    return iris_output_bytes(bytes) == 1
+}
+
+/// The bytes of a text, in UTF-8.
+pub def bytes_of_text(text: &str) -> list<u8> effect alloc {
+    return iris_text_bytes(text)
+}
+
+/// The text that the bytes stand for. `none` when they are not UTF-8 or hold a zero.
+pub def text_of_bytes(bytes: &list<u8>) -> option<str> effect alloc {
+    return iris_bytes_text(bytes)
+}

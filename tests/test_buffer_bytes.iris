@@ -1,0 +1,43 @@
+// Bytes as they are: from a text and back, and to standard output. The input of this
+// program is empty; `tests/byte_streams.rs` gives one that is not.
+bring std.buffer
+
+def test_texts() {
+    val bytes = bytes_of_text("Grüße, 世界 🙂")
+    assert(len(bytes) == 20)
+    assert((bytes[2] to i64) == 195)
+    assert(text_of_bytes(&bytes) == some("Grüße, 世界 🙂"))
+    val empty = bytes_of_text("")
+    assert(len(empty) == 0)
+    assert(text_of_bytes(&empty) == some(""))
+}
+
+def test_what_is_no_text() {
+    // A zero, the first half of a letter, a letter written too long, half of a pair,
+    // and one beyond the last code point.
+    val cases: list<list<u8>> = [
+        [65, 0, 66],
+        [65, 195],
+        [192, 128],
+        [224, 128, 128],
+        [237, 160, 128],
+        [244, 144, 128, 128],
+        [255],
+    ]
+    for bytes in cases { assert(text_of_bytes(&bytes) == none()) }
+    val fine: list<u8> = [244, 143, 191, 191, 65]
+    assert(is_some(text_of_bytes(&fine)))
+}
+
+def main() -> i64 {
+    test_texts()
+    test_what_is_no_text()
+    assert(len(input_bytes()) == 0)
+    println("before")
+    assert(output_bytes(&bytes_of_text("a line without an end")))
+    println("")
+    val nothing: list<u8> = list()
+    assert(output_bytes(&nothing))
+    println("buffer bytes ok")
+    return 0
+}

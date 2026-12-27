@@ -1,0 +1,133 @@
+// Lists of numbers keep their compact form through everything a program does with
+// them. The answers are the same as for boxed values, on both backends.
+
+def numbers(n: i64) -> list<i64> {
+    val xs: list<i64> = list()
+    for i in 0..n { push(xs, (i * 7919 + 13) % 1009 - 500) }
+    return xs
+}
+
+def test_whole_numbers() {
+    val xs = numbers(300)
+    val copy = xs.clone()
+    assert(copy == xs)
+    list_sort(xs)
+    for i in 1..len(xs) { assert(xs[i - 1] <= xs[i]) }
+    assert(copy != xs)
+    assert(copy[0] == -487)
+    assert(list_sum(copy) == list_sum(xs))
+    assert(list_min(copy) == xs[0])
+    assert(list_max(copy) == xs[299])
+    assert(list_contains(copy, xs[150]))
+    assert(!list_contains(copy, 5000))
+    val some_of = list_slice(copy, 10, 20)
+    assert(len(some_of) == 10)
+    assert(some_of[3] == copy[13])
+    assert(len(list_slice(copy, 290, 1000)) == 10)
+    assert(len(list_slice(copy, 20, 10)) == 0)
+    val both = list_concat(some_of, copy)
+    assert(len(both) == 310)
+    assert(both[10] == copy[0])
+    val empty: list<i64> = list()
+    assert(list_concat(empty, some_of) == some_of)
+    assert(list_concat(some_of, empty) == some_of)
+    val back = list_reverse(copy)
+    for i in 0..len(copy) { assert(back[i] == copy[299 - i]) }
+    assert(list_take(copy, 5) == list_slice(copy, 0, 5))
+    assert(list_drop(copy, 295) == list_slice(copy, 295, 300))
+    println(list_slice(copy, 0, 8))
+}
+
+def test_a_stack() {
+    val stack: list<i64> = list()
+    var sum = 0
+    for round in 0..1000 {
+        push(stack, round)
+        push(stack, round * 2)
+        sum = sum + pop(stack)
+    }
+    assert(sum == 999000)
+    assert(len(stack) == 1000)
+    while len(stack) > 0 { sum = sum - pop(stack) }
+    assert(sum == 999000 - 499500)
+    push(stack, 5)
+    assert(stack[0] == 5)
+}
+
+def test_fractions() {
+    val xs: list<f64> = [2.5, -1.0, 0.0, 1.0e300, -0.0, 2.5]
+    val copy = xs.clone()
+    assert(copy == xs)
+    list_sort(xs)
+    println(xs)
+    assert(xs[0] == -1.0)
+    assert(pop(xs) == 1.0e300)
+    assert(list_contains(copy, 2.5))
+    assert(list_reverse(copy)[5] == 2.5)
+    assert(list_concat(copy, xs)[6] == -1.0)
+    val zero = copy[2]
+    val odd: list<f64> = [3.0, zero / zero, 1.0, 2.0]
+    assert(odd != odd.clone())
+    list_sort(odd)
+    println(odd)
+}
+
+def test_bytes() {
+    val xs: list<u8> = list()
+    for i in 0..600 { push(xs, (i * 37 % 256) to u8) }
+    val copy = xs.clone()
+    list_sort(xs)
+    for i in 1..len(xs) { assert(xs[i - 1] <= xs[i]) }
+    val back = list_reverse(copy)
+    for i in 0..len(copy) { assert(back[i] == copy[599 - i]) }
+    assert(list_reverse(back) == copy)
+    assert(len(list_drop(copy, 590)) == 10)
+    println(list_take(copy, 9))
+}
+
+def test_changes_between() {
+    val xs = numbers(20)
+    val removed = xs[4]
+    assert(list_remove(xs, 4) == removed)
+    assert(len(xs) == 19)
+    list_insert(xs, 4, removed)
+    assert(xs == numbers(20))
+    val shown = f"{xs}"
+    push(xs, 77)
+    assert(f"{xs}" == list_join_shown(shown, 77))
+}
+
+def list_join_shown(shown: &str, last: i64) -> str {
+    return slice(shown, 0, len(shown) - 1) + f", {last}]"
+}
+
+def test_a_transaction() {
+    val xs = numbers(5)
+    val bytes: list<u8> = [1, 2, 3]
+    val before = xs.clone()
+    transaction_begin()
+    push(xs, 1)
+    xs[0] = 99
+    list_sort(xs)
+    push(bytes, 4)
+    assert(pop(bytes) == 4 to u8)
+    bytes[1] = 7
+    transaction_rollback()
+    assert(xs == before)
+    assert(len(bytes) == 3 && (bytes[1] to i64) == 2)
+    push(xs, 8)
+    push(bytes, 9)
+    assert(pop(xs) == 8)
+    assert(len(bytes) == 4)
+}
+
+def main() -> i64 {
+    test_whole_numbers()
+    test_a_stack()
+    test_fractions()
+    test_bytes()
+    test_changes_between()
+    test_a_transaction()
+    println("number lists ok")
+    return 0
+}

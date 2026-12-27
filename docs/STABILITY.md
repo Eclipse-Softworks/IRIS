@@ -74,6 +74,12 @@ The project owner decided to add `std.bigint`, whole numbers of any size, which 
 Benchmarks Game program `pidigits` needs. It is written in IRIS and changes no builtin
 and no existing module.
 
+### Fourth exception (2026-12-27)
+
+The other programs of the Benchmarks Game read and write raw bytes, which IRIS could not
+do. For them `std.buffer` has `input_bytes`, `output_bytes`, `bytes_of_text` and
+`text_of_bytes`, with four internal functions behind them. Nothing that existed changed.
+
 Run the focused checks from the repository root.
 
 ```sh

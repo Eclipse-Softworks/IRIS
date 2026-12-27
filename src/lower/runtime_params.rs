@@ -258,6 +258,9 @@ pub(crate) fn runtime_builtin_params(name: &str) -> Option<RtSig> {
             rest: None,
         },
 
+        "iris_input_bytes" => RtSig::all(NONE),
+        "iris_output_bytes" | "iris_bytes_text" => RtSig::all(&[("bytes", List)]),
+        "iris_text_bytes" => RtSig::all(&[("text", Str)]),
         "iris_fmt_fixed" => RtSig::all(&[("x", F64), ("decimals", I64)]),
         "iris_fmt_pad" => RtSig::all(&[("s", Str), ("width", I64), ("side", I64)]),
         "str_pad_left" | "str_pad_right" => RtSig::all(&[("s", Str), ("width", I64), ("pad", Str)]),

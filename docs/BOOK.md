@@ -1176,7 +1176,7 @@ Beyond lists and maps, the embedded standard library supplies specialized contai
 | `std.heap` | `MinHeap<T>`, `heap_new()`, `heap_from_list(xs)` | `heap_push`, `heap_pop`, `heap_pop_val`, `heap_peek`, `heap_len`, `heap_merge` |
 | `std.queue` | `Queue`, `queue_new()` | `enqueue`, `dequeue_val`, `dequeue_queue`, `queue_peek`, `queue_len` |
 | `std.bitset` | `bitset_create()` | `set_bit`, `get_bit`, `clear_bit`, `toggle_bit`, `popcount`, `bitset_union`, `bitset_intersection` |
-| `std.buffer` | `ByteBuffer`, `byte_buffer_from_str(s)`, `byte_buffer_from_hex(h)` | `byte_buffer_read_u16_be`, `byte_buffer_read_u32_be`, `byte_buffer_slice`, `byte_buffer_to_hex` |
+| `std.buffer` | `ByteBuffer`, `byte_buffer_from_str(s)`, `byte_buffer_from_hex(h)`, `input_bytes()`, `output_bytes(b)` | `byte_buffer_read_u16_be`, `byte_buffer_read_u32_be`, `byte_buffer_slice`, `byte_buffer_to_hex` |
 
 Here is a compact example exercising sets and bitsets side by side:
 

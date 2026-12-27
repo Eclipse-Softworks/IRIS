@@ -1577,6 +1577,7 @@ pub(super) fn find_versioned_list_loops(
                         }
                         let (elem_kind, elem_llvm_ty) = match elem_ty {
                             IrType::Scalar(DType::I64) => (1u8, "i64"),
+                            IrType::Scalar(DType::U8) => (3u8, "i8"),
                             IrType::Scalar(DType::F64) => (2u8, "double"),
                             _ => {
                                 body_ok = false;
@@ -1620,6 +1621,7 @@ pub(super) fn find_versioned_list_loops(
                         };
                         let (elem_kind, elem_llvm_ty, expected_val_ty) = match elem_ty {
                             Some(IrType::Scalar(DType::I64)) => (1u8, "i64", "i64"),
+                            Some(IrType::Scalar(DType::U8)) => (3u8, "i8", "i8"),
                             Some(IrType::Scalar(DType::F64)) => (2u8, "double", "double"),
                             _ => {
                                 body_ok = false;
@@ -2070,6 +2072,7 @@ pub(super) fn emit_diamond_speculative_arm(
 pub(super) enum CountedPushKind {
     I64,
     F64,
+    U8,
 }
 
 pub(super) struct CountedPushLoopPlan {
@@ -2312,6 +2315,12 @@ pub(super) fn find_counted_push_loops(
                         {
                             CountedPushKind::F64
                         }
+                        Some(IrType::Scalar(DType::U8))
+                            if consts.contains_key(value)
+                                || emitted_types.get(value).map(|s| s.as_str()) == Some("i8") =>
+                        {
+                            CountedPushKind::U8
+                        }
                         _ => {
                             body_ok = false;
                             break;
@@ -2321,6 +2330,7 @@ pub(super) fn find_counted_push_loops(
                         let expected_elem = match kind {
                             CountedPushKind::I64 => IrType::Scalar(DType::I64),
                             CountedPushKind::F64 => IrType::Scalar(DType::F64),
+                            CountedPushKind::U8 => IrType::Scalar(DType::U8),
                         };
                         if **inner != expected_elem && **inner != IrType::Infer {
                             body_ok = false;
@@ -2584,6 +2594,7 @@ pub(super) fn emit_counted_push_loop(
     let (elem_kind_code, elem_llvm_ty) = match plan.push_kind {
         CountedPushKind::I64 => (1, "i64"),
         CountedPushKind::F64 => (2, "double"),
+        CountedPushKind::U8 => (3, "i8"),
     };
     let cp_dst = format!("%cp_dst_{}", next_id());
     let cp_ok = format!("%cp_ok_{}", next_id());
@@ -2750,8 +2761,9 @@ pub(super) fn emit_counted_push_loop(
                 )?;
                 writeln!(
                     out,
-                    "  store {elem_llvm_ty} {}, ptr {ep}, align 8, !tbaa !90005",
-                    cp_val(*value)
+                    "  store {elem_llvm_ty} {}, ptr {ep}, align {}, !tbaa !90005",
+                    cp_val(*value),
+                    elem_align(elem_llvm_ty)
                 )?;
             }
             _ => {}
@@ -3187,6 +3199,16 @@ pub(super) fn analyze_func_nonneg_values(
 pub(super) enum RawListElemKind {
     I64,
     F64,
+    U8,
+}
+
+/// The alignment of an element in a list of plain numbers.
+pub(super) fn elem_align(llvm_ty: &str) -> u32 {
+    if llvm_ty == "i8" {
+        1
+    } else {
+        8
+    }
 }
 
 impl RawListElemKind {
@@ -3194,6 +3216,7 @@ impl RawListElemKind {
         match self {
             RawListElemKind::I64 => 1,
             RawListElemKind::F64 => 2,
+            RawListElemKind::U8 => 3,
         }
     }
 
@@ -3201,6 +3224,7 @@ impl RawListElemKind {
         match self {
             RawListElemKind::I64 => "i64",
             RawListElemKind::F64 => "double",
+            RawListElemKind::U8 => "i8",
         }
     }
 }
@@ -3266,6 +3290,7 @@ pub(super) fn analyze_raw_list_specializable(
                 match **inner {
                     IrType::Scalar(DType::I64) => Some((i, RawListElemKind::I64)),
                     IrType::Scalar(DType::F64) => Some((i, RawListElemKind::F64)),
+                    IrType::Scalar(DType::U8) => Some((i, RawListElemKind::U8)),
                     _ => None,
                 }
             } else {
@@ -3316,6 +3341,7 @@ pub(super) fn analyze_raw_list_specializable(
                         let ty_matches = match elem_kind {
                             RawListElemKind::I64 => *elem_ty == IrType::Scalar(DType::I64),
                             RawListElemKind::F64 => *elem_ty == IrType::Scalar(DType::F64),
+                            RawListElemKind::U8 => *elem_ty == IrType::Scalar(DType::U8),
                         };
                         if !ty_matches {
                             ok = false;
@@ -3830,8 +3856,10 @@ pub(super) fn emit_versioned_loop(
                     )?;
                     writeln!(
                         out,
-                        "  %fast_v_{hid}_{} = load {}, ptr {vp}, align 8, !tbaa !90005",
-                        result.0, acc.elem_llvm_ty
+                        "  %fast_v_{hid}_{} = load {}, ptr {vp}, align {}, !tbaa !90005",
+                        result.0,
+                        acc.elem_llvm_ty,
+                        elem_align(acc.elem_llvm_ty)
                     )?;
                 }
                 IrInstr::ListSet {
@@ -3853,9 +3881,10 @@ pub(super) fn emit_versioned_loop(
                     )?;
                     writeln!(
                         out,
-                        "  store {} {}, ptr {vp}, align 8, !tbaa !90005",
+                        "  store {} {}, ptr {vp}, align {}, !tbaa !90005",
                         acc.elem_llvm_ty,
-                        fval(acc.value.unwrap_or(*value))
+                        fval(acc.value.unwrap_or(*value)),
+                        elem_align(acc.elem_llvm_ty)
                     )?;
                 }
                 IrInstr::Cast {

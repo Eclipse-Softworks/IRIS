@@ -300,6 +300,10 @@ std.buffer pub def byte_buffer_write_u16_le ( buf : ByteBuffer , val16 : i64 ) -
 std.buffer pub def byte_buffer_write_u32_be ( buf : ByteBuffer , val32 : i64 ) -> ByteBuffer effect alloc
 std.buffer pub def byte_buffer_write_u32_le ( buf : ByteBuffer , val32 : i64 ) -> ByteBuffer effect alloc
 std.buffer pub def byte_buffer_zeros ( capacity : i64 ) -> ByteBuffer effect alloc
+std.buffer pub def bytes_of_text ( text : & str ) -> list < u8 > effect alloc
+std.buffer pub def input_bytes ( ) -> list < u8 > effect io , alloc
+std.buffer pub def output_bytes ( bytes : & list < u8 > ) -> bool effect io
+std.buffer pub def text_of_bytes ( bytes : & list < u8 > ) -> option < str > effect alloc
 std.buffer pub record ByteBuffer { data : list < i64 > , len : i64 , }
 std.collections
 std.collections pub def list_all_equal ( a : & list < i64 > , b : & list < i64 > ) -> bool effect alloc

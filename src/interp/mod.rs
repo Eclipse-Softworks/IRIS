@@ -1057,6 +1057,38 @@ fn emit_text(text: &str) {
     }
 }
 
+/// Bytes, as they are, after what was printed so far. False when they cannot
+/// be written.
+fn emit_bytes(bytes: &[u8]) -> bool {
+    use std::io::Write;
+    if let Some(kept) = KEPT_OUTPUT.with_borrow(Clone::clone) {
+        if kept.trace {
+            emit_text(&String::from_utf8_lossy(bytes));
+            return true;
+        }
+    }
+    release_output();
+    let mut out = std::io::stdout().lock();
+    out.write_all(bytes).and_then(|()| out.flush()).is_ok()
+}
+
+/// A `list<u8>` of these bytes.
+fn byte_list(bytes: &[u8]) -> IrValue {
+    IrValue::List(Arc::new(Mutex::new(
+        bytes.iter().map(|b| IrValue::I64(i64::from(*b))).collect(),
+    )))
+}
+
+fn bytes_arg(value: &IrValue) -> Result<Vec<u8>, InterpError> {
+    let IrValue::List(items) = value else {
+        return Err(InterpError::TypeError {
+            detail: format!("a list of bytes was expected, not {value:?}"),
+        });
+    };
+    let items = lock_ignoring_poison(items);
+    Ok(items.iter().map(|item| i64_arg(item) as u8).collect())
+}
+
 /// What the program printed so far goes out, before another program prints or
 /// this one ends.
 fn release_output() {
@@ -9701,6 +9733,25 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
                 bytes,
             ))))
         }
+        "input_bytes" => {
+            use std::io::Read;
+            let mut all = Vec::new();
+            let _ = std::io::stdin().lock().read_to_end(&mut all);
+            Ok(byte_list(&all))
+        }
+        "output_bytes" => {
+            let written = emit_bytes(&bytes_arg(&args[0])?);
+            Ok(IrValue::I64(i64::from(written)))
+        }
+        "text_bytes" => Ok(byte_list(str_arg(&args[0]).as_bytes())),
+        "bytes_text" => {
+            let text = String::from_utf8(bytes_arg(&args[0])?)
+                .ok()
+                .filter(|text| !text.contains('\0'));
+            Ok(IrValue::OptionVal(
+                text.map(|text| Box::new(IrValue::Str(text))),
+            ))
+        }
         "str_bytes" => {
             let s = str_arg(&args[0]);
             let bytes: Vec<IrValue> = s.bytes().map(|b| IrValue::I64(b as i64)).collect();
@@ -10096,8 +10147,13 @@ fn irvalue_cmp(a: &IrValue, b: &IrValue) -> std::cmp::Ordering {
         (IrValue::I64(_) | IrValue::U64(_), IrValue::I64(_) | IrValue::U64(_)) => {
             a.int().cmp(&b.int())
         }
-        (IrValue::F64(x), IrValue::F64(y)) => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
-        (IrValue::F32(x), IrValue::F32(y)) => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
+        // NaN goes after every number.
+        (IrValue::F64(x), IrValue::F64(y)) => x
+            .partial_cmp(y)
+            .unwrap_or_else(|| x.is_nan().cmp(&y.is_nan())),
+        (IrValue::F32(x), IrValue::F32(y)) => x
+            .partial_cmp(y)
+            .unwrap_or_else(|| x.is_nan().cmp(&y.is_nan())),
         (IrValue::Str(x), IrValue::Str(y)) => x.cmp(y),
         (IrValue::Bool(x), IrValue::Bool(y)) => x.cmp(y),
         _ => std::cmp::Ordering::Equal,
