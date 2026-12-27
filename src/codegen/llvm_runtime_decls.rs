@@ -846,6 +846,8 @@ pub(super) fn emit_runtime_declares(out: &mut String, dso_local: bool) -> Result
         "declare void @iris_map_set_str(ptr, ptr, ptr)",
         "declare void @iris_map_set_str_i64(ptr, ptr, i64)",
         "declare i32 @iris_map_get_str_i64(ptr, ptr, ptr)",
+        "declare void @iris_map_set_i64_i64(ptr, i64, i64)",
+        "declare i32 @iris_map_get_i64_i64(ptr, i64, ptr)",
         "declare ptr @iris_map_get_str(ptr, ptr)",
         "declare i1 @iris_map_contains_str(ptr, ptr)",
         "declare void @iris_map_remove_str(ptr, ptr)",

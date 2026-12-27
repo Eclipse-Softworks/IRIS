@@ -4843,6 +4843,15 @@ pub(super) fn coerce_llvm_store_val(
     Ok(store_val.to_owned())
 }
 
+/// Whether `id` is an `i64` that the generated code holds as one, not boxed.
+fn is_plain_i64(func: &IrFunction, id: ValueId, emitted_types: &HashMap<ValueId, String>) -> bool {
+    let ty = inferred_value_type(func, id, func.value_type(id));
+    ty == Some(IrType::Scalar(DType::I64))
+        && emitted_types
+            .get(&id)
+            .is_none_or(|emitted| emitted == "i64")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_instr_ir(
     instr: &IrInstr,
@@ -8147,15 +8156,17 @@ fn emit_instr_ir(
             );
             let vv = val(*value);
             let vty = func.value_type(*value);
-            let val_is_i64 = matches!(
-                inferred_value_type(func, *value, vty).as_ref(),
-                Some(IrType::Scalar(DType::I64))
-            ) && emitted_types
-                .get(value)
-                .map(|s| s.as_str())
-                .unwrap_or("i64")
-                == "i64";
-            if key_is_str && val_is_i64 {
+            let val_is_i64 = is_plain_i64(func, *value, emitted_types);
+            let key_is_i64 = is_plain_i64(func, *key, emitted_types);
+            if key_is_i64 && val_is_i64 {
+                writeln!(
+                    out,
+                    "  call void @iris_map_set_i64_i64(ptr {}, i64 {}, i64 {})",
+                    val(*map),
+                    kv,
+                    vv
+                )?;
+            } else if key_is_str && val_is_i64 {
                 writeln!(
                     out,
                     "  call void @iris_map_set_str_i64(ptr {}, ptr {}, i64 {})",
@@ -8217,9 +8228,19 @@ fn emit_instr_ir(
                 Some(IrType::Str)
             );
             if unboxed_map_gets.contains(result) {
+                let (way, key_ty) = match key_is_str {
+                    true => ("str", "ptr"),
+                    false => ("i64", "i64"),
+                };
+                let kv = match key_is_str {
+                    true => kv,
+                    false => {
+                        coerce_to_type(*key, "i64", consts, func, emitted_types, gep_counter, out)?
+                    }
+                };
                 writeln!(
                     out,
-                    "  %mraw_{} = call i32 @iris_map_get_str_i64(ptr {}, ptr {}, ptr %mval_{})",
+                    "  %mraw_{} = call i32 @iris_map_get_{way}_i64(ptr {}, {key_ty} {}, ptr %mval_{})",
                     result.0,
                     val(*map),
                     kv,
