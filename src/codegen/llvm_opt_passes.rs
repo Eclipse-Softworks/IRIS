@@ -295,15 +295,26 @@ pub(super) struct BranchlessDiamond {
 // Keep them out of all three specialized emitters, even for floating operands.
 /// Whether an operation has to be written by the ordinary code generator: the
 /// rewritten loops below know floats, `bool`, and the signed `i64` and `i32`.
-fn needs_regular_code(func: &IrFunction, instr: &IrInstr) -> bool {
+fn needs_regular_code(
+    func: &IrFunction,
+    consts: &HashMap<ValueId, String>,
+    instr: &IrInstr,
+) -> bool {
     let other_int = |t: &IrType| matches!(t, IrType::Scalar(d) if d.is_integer() && !matches!(d, DType::I64 | DType::I32));
     match instr {
-        IrInstr::BinOp { op, lhs, ty, .. } => {
-            matches!(
-                op,
-                // The shifts need their amount taken modulo the width.
-                BinOp::Pow | BinOp::FloorDiv | BinOp::Min | BinOp::Max | BinOp::Shl | BinOp::Shr
-            ) || other_int(ty)
+        IrInstr::BinOp {
+            op, lhs, rhs, ty, ..
+        } => {
+            // A shift needs its amount taken modulo the width, unless it is known.
+            let width = if *ty == IrType::Scalar(DType::I32) {
+                32
+            } else {
+                64
+            };
+            let known = parse_lin_const(*rhs, consts).is_some_and(|by| (0..width).contains(&by));
+            matches!(op, BinOp::Pow | BinOp::FloorDiv | BinOp::Min | BinOp::Max)
+                || (matches!(op, BinOp::Shl | BinOp::Shr) && !known)
+                || other_int(ty)
                 || func.value_type(*lhs).is_some_and(other_int)
         }
         // A byte becomes a wider number without any check.
@@ -342,7 +353,7 @@ fn is_pure_diamond_arm(
                 if !ty_ok || matches!(lhs_ty, Some("ptr") | None) {
                     return None;
                 }
-                if needs_regular_code(func, instr) {
+                if needs_regular_code(func, consts, instr) {
                     return None;
                 }
                 if matches!(op, BinOp::Div | BinOp::Mod)
@@ -1319,7 +1330,7 @@ pub(super) fn find_versioned_list_loops(
                     | IrInstr::ConstFloat { .. }
                     | IrInstr::ConstBool { .. }
                     | IrInstr::BinOp { .. }
-            ) && !needs_regular_code(func, i)
+            ) && !needs_regular_code(func, consts, i)
         });
         if !hdr_pure {
             continue;
@@ -1417,6 +1428,11 @@ pub(super) fn find_versioned_list_loops(
             }
             let bv = back_args[pi];
             if bv == p.id {
+                continue;
+            }
+            // Without a branch in the loop any `i64` may go from pass to pass. Nothing is
+            // known of its size, so a checked operation on it refuses the loop below.
+            if diamond.is_none() && emitted_types.get(&p.id).map(|s| s.as_str()) == Some("i64") {
                 continue;
             }
             let Some(ref dm) = diamond else {
@@ -1545,7 +1561,7 @@ pub(super) fn find_versioned_list_loops(
                 None => None,
             };
             for (i_idx, instr) in blk.instrs[..blk.instrs.len() - 1].iter().enumerate() {
-                if needs_regular_code(func, instr) {
+                if needs_regular_code(func, consts, instr) {
                     body_ok = false;
                     break;
                 }
@@ -2278,7 +2294,7 @@ pub(super) fn find_counted_push_loops(
                             op: BinOp::CmpLt | BinOp::CmpLe,
                             ..
                         }
-                ) && !needs_regular_code(func, ins)
+                ) && !needs_regular_code(func, consts, ins)
             })
         {
             continue;
@@ -2374,7 +2390,7 @@ pub(super) fn find_counted_push_loops(
                 | IrInstr::ConstBool { .. } => {}
                 IrInstr::Cast { from_ty, to_ty, .. }
                     if matches!((from_ty, to_ty), (IrType::Scalar(_), IrType::Scalar(_)))
-                        && !needs_regular_code(func, ins) => {}
+                        && !needs_regular_code(func, consts, ins) => {}
                 IrInstr::ListGet {
                     list,
                     index,
@@ -2444,7 +2460,7 @@ pub(super) fn find_counted_push_loops(
                 } => {
                     let ty_s = llvm_type_complete(ty).unwrap_or_default();
                     let lhs_s = emitted_types.get(lhs).map(|s| s.as_str());
-                    if needs_regular_code(func, ins)
+                    if needs_regular_code(func, consts, ins)
                         || matches!(lhs_s, Some("ptr") | None)
                         || !matches!(ty_s.as_str(), "i64" | "i32" | "double" | "float" | "i1")
                     {

@@ -307,6 +307,8 @@ typedef struct {
 typedef struct {
     pthread_mutex_t mu;
     IrisVal*        val;
+    int64_t         number; /* the value of an `atomic<i64>`, which has no box */
+    uint8_t         plain;  /* 1 for one; never changes */
 } IrisAtomic;
 
 typedef struct {
@@ -538,6 +540,8 @@ int      iris_map_get_str_i64(IrisMap* map, const char* key_str, int64_t* out_va
 void     iris_map_set_i64_i64(IrisMap* map, int64_t key, int64_t val);
 int      iris_map_get_i64_i64(IrisMap* map, int64_t key, int64_t* out_val);
 IrisVal* iris_make_variant_1(int64_t tag, IrisVal* f0);
+/* A choice without a payload, as the field of another. */
+IrisVal* iris_unit_variant(int64_t tag);
 IrisVal* iris_make_variant_2(int64_t tag, IrisVal* f0, IrisVal* f1);
 IrisVal* iris_make_variant_1_owned(int64_t tag, IrisVal* f0);
 IrisVal* iris_make_variant_2_owned(int64_t tag, IrisVal* f0, IrisVal* f1);
@@ -725,6 +729,11 @@ void*        iris_extern_or_abort(const char* name);
 IrisAtomic* iris_atomic_new(IrisVal* initial);
 /* The caller owns the returned snapshot and must drop or transfer it. */
 IrisVal*    iris_atomic_load(IrisAtomic* a);
+/* An `atomic<i64>`: no lock and no boxes. */
+IrisAtomic* iris_atomic_new_i64(int64_t initial);
+int64_t     iris_atomic_load_i64(IrisAtomic* a);
+void        iris_atomic_store_i64(IrisAtomic* a, int64_t val);
+int64_t     iris_atomic_add_i64(IrisAtomic* a, int64_t val);
 void        iris_atomic_store(IrisAtomic* a, IrisVal* val);
 IrisVal*    iris_atomic_add(IrisAtomic* a, IrisVal* val);
 IrisVal*    iris_atomic_add_int(IrisAtomic* a, IrisVal* val, int32_t kind);
