@@ -241,3 +241,42 @@ def main() -> i64 {
 --- prints
 12340500
 [45, 190, 435]
+
+=== gradients of what a loop calculates
+--- main.iris
+copy record Sample { x: f64, y: f64 }
+copy record Line { slope: f64, base: f64 }
+def by_count(x: f64, n: i64) -> f64 {
+    val a = tape(x)
+    var loss = tape(0.0)
+    for i in 0..n {
+        val e = a * to_f64(i) - 1.0
+        loss = loss + e * e
+    }
+    backward(loss)
+    return grad(a)
+}
+def better(samples: &list<Sample>, line: Line) -> Line {
+    val a = tape(line.slope)
+    val b = tape(line.base)
+    var loss = tape(0.0)
+    for i in 0..list_len(samples) {
+        val s = list_get(samples, i)
+        val e = a * s.x + b - s.y
+        loss = loss + e * e
+    }
+    backward(loss)
+    return Line { slope: line.slope - 0.02 * grad(a), base: line.base - 0.02 * grad(b) }
+}
+def main() -> i64 {
+    println(by_count(0.5, 4))
+    val samples: list<Sample> = list()
+    for i in 0..5 { list_push(samples, Sample { x: to_f64(i), y: 3.0 * to_f64(i) - 1.0 }) }
+    var line = Line { slope: 0.0, base: 0.0 }
+    for _ in 0..500 { line = better(samples, line) }
+    println(abs(line.slope - 3.0) < 0.0001 && abs(line.base + 1.0) < 0.0001)
+    0
+}
+--- prints
+2
+true

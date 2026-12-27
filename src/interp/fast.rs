@@ -160,8 +160,19 @@ impl Plan {
         self.kinds.get(id.0 as usize).copied().flatten()
     }
 
-    /// `None` when there is nothing in `func` to gain from.
+    /// `None` when there is nothing in `func` to gain from, or when it uses the
+    /// tape: the main loop knows which value is on it by the value's id, and
+    /// forgets that when the value is made again.
     fn new(func: &IrFunction, module: &IrModule) -> Option<Plan> {
+        let on_tape = |instr: &IrInstr| {
+            matches!(
+                instr,
+                IrInstr::TapeRecord { .. } | IrInstr::Backward { .. } | IrInstr::TapeGrad { .. }
+            )
+        };
+        if func.blocks().iter().any(|b| b.instrs.iter().any(on_tape)) {
+            return None;
+        }
         let mut size = 0;
         for block in func.blocks() {
             for param in &block.params {
@@ -693,7 +704,7 @@ impl Plans {
                     };
                     copy_words(jump, words, &mut room.held);
                     room.jumps = room.jumps.wrapping_add(1);
-                    if room.jumps % LOOK_EVERY == 0 && threads::go_on().is_err() {
+                    if room.jumps.is_multiple_of(LOOK_EVERY) && threads::go_on().is_err() {
                         return None;
                     }
                     block = jump.target as usize;
@@ -969,7 +980,7 @@ fn go(
         interp.arg_scratch = held;
     }
     room.jumps = room.jumps.wrapping_add(1);
-    if room.jumps % LOOK_EVERY == 0 {
+    if room.jumps.is_multiple_of(LOOK_EVERY) {
         threads::go_on()?;
     }
     *current = BlockId(jump.target);
