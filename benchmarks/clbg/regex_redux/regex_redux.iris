@@ -1,0 +1,108 @@
+// Benchmark Game: Regex-Redux (nine searches and five replacements in 500,000 letters of DNA, made by the program)
+
+const ALU: str = "GGCCGGGCGCGGTGGCTCACGCCTGTAATCCCAGCACTTTGGGAGGCCGAGGCGGGCGGATCACCTGAGGTCAGGAGTTCGAGACCAGCCTGGCCAACATGGTGAAACCCCGTCTCTACTAAAAATACAAAAATTAGCCGGGCGTGGTGGCGCGCGCCTGTAATCCCAGCTACTCGGGAGGCTGAGGCAGGAGAATCGCTTGAACCCGGGAGGCGGAGGTTGCAGTGAGCCGAGATCGCGCCACTGCACTCCAGCCTGGGCGACAGAGCGAGACTCCGTCTCAAAAA"
+
+def fasta(header: &str, letters: &list<str>) -> str {
+    val lines: list<str> = list(header.clone())
+    val n = len(letters)
+    var at = 0
+    while at < n {
+        push(lines, join(list_slice(letters, at, min(at + 60, n)), ""))
+        at = at + 60
+    }
+    return join(lines, "\n") + "\n"
+}
+
+def letters_of(source: &str) -> list<str> {
+    val out: list<str> = list()
+    for i in 0..len(source) { push(out, slice(source, i, i + 1)) }
+    return out
+}
+
+def random_letters(
+    out: &mut list<str>,
+    start: i64,
+    source: &str,
+    shares: &list<f64>,
+    n: i64,
+) -> i64 {
+    val letters = letters_of(source)
+    val upto: list<f64> = list()
+    var sum = 0.0
+    for i in 0..len(shares) {
+        sum = sum + shares[i]
+        push(upto, sum)
+    }
+    val last = len(letters) - 1
+    var seed = start
+    for _ in 0..n {
+        seed = (seed * 3877 + 29573) % 139968
+        val r = to_f64(seed) / 139968.0
+        var k = 0
+        while k < last && r >= upto[k] {
+            k = k + 1
+        }
+        push(out, letters[k])
+    }
+    return seed
+}
+
+def main() -> i64 {
+    val n = 50000
+    val alu = letters_of(ALU)
+    var one: list<str> = list()
+    for i in 0..2 * n { push(one, alu[i % len(alu)]) }
+    val codes: list<f64> = [
+        0.27,
+        0.12,
+        0.12,
+        0.27,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+    ]
+    val human: list<f64> = [0.3029549426680, 0.1979883004921, 0.1975473066391, 0.3015094502008]
+    var two: list<str> = list()
+    var three: list<str> = list()
+    val seed = random_letters(&mut two, 42, "acgtBDHKMNRSVWY", &codes, 3 * n)
+    random_letters(&mut three, seed, "acgt", &human, 5 * n)
+    var text = fasta(">ONE Homo sapiens alu", &one)
+        + fasta(">TWO IUB ambiguity codes", &two)
+        + fasta(">THREE Homo sapiens frequency", &three)
+    val before = len(text)
+    text = regex_replace_all(">[^\n]*\n|\n", text, "")
+    val clean = len(text)
+    val patterns = [
+        "agggtaaa|tttaccct",
+        "[cgt]gggtaaa|tttaccc[acg]",
+        "a[act]ggtaaa|tttacc[agt]t",
+        "ag[act]gtaaa|tttac[agt]ct",
+        "agg[act]taaa|ttta[agt]cct",
+        "aggg[acg]aaa|ttt[cgt]ccc",
+        "agggt[cgt]aa|tt[acg]accct",
+        "agggta[cgt]a|t[acg]taccct",
+        "agggtaa[cgt]|[acg]ttaccct",
+    ]
+    for pattern in patterns { println(len(regex_find_all(pattern, text))) }
+    val changes = [
+        ("tHa[Nt]", "<4>"),
+        ("aND|caN|Ha[DS]|WaS", "<3>"),
+        ("a[NSt]|BY", "<2>"),
+        ("<[^>]*>", "|"),
+        ("\\|[^|][^|]*\\|", "-"),
+    ]
+    for (pattern, by) in changes {
+        text = regex_replace_all(pattern, text, by)
+    }
+    println(f"{before} {clean} {len(text)}")
+    assert(clean == 10 * n)
+    return 0
+}

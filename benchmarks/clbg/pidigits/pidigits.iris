@@ -1,0 +1,39 @@
+// Benchmark Game: Pidigits (the first 3,000 digits of pi, one after the other, with large whole numbers)
+bring std.bigint
+
+def main() -> i64 {
+    val n = 3000
+    var found = 0
+    var check = 0
+    var last = ""
+    var k = 0
+    var odd = 1
+    var num = big(1)
+    var acc = big(0)
+    var den = big(1)
+    while found < n {
+        k = k + 1
+        odd = odd + 2
+        acc = (acc + num * big(2)) * big(odd)
+        num = num * big(k)
+        den = den * big(odd)
+        if acc < num {
+            continue
+        }
+        val (digit, rest) = big_divmod(&(num * big(3) + acc), &den)
+        if rest + num >= den {
+            continue
+        }
+        check = (check * 31 + unwrap(big_to_i64(&digit))) % 1000000007
+        found = found + 1
+        if found > n - 10 {
+            last = last + big_text(&digit)
+        }
+        acc = (acc - den * digit) * big(10)
+        num = num * big(10)
+    }
+    println(last)
+    println(check)
+    assert(len(last) == 10)
+    return 0
+}
