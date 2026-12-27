@@ -26,6 +26,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 - **Native programs can be debugged backwards.** Step Back and Reverse work under GDB, which cannot do that itself on Windows: the program is run again up to the line before. [What to know first](known-issues.md).
 - **`iris profile` measures the threads of a program** too, in the table, the flame graph and the folded stacks.
 - **The interpreter is 17 to 32 times faster** in programs that only calculate, and about 3 times in one that also works with lists and records ([measurements](known-issues.md#rc1-capability-boundaries-2026-09-01)). Its results and errors are the same. A function that records gradients with `tape` runs at the old speed.
+- **`std.bigint` is new:** whole numbers of any size, with `+`, `-`, `*`, `/` and `<`, powers, the greatest common divisor and the square root. See the [reference](stdlib-reference.md#bigint).
 - **`atomic` holds every type of number,** and `atomic_add` stops with E0409 when a sum does not fit.
 - **Line charts have axes:** grid lines at round values, x values, and `x_label` for their name.
 - **Errors in short loops have a line again.** In native code, an index out of bounds in a loop that the compiler had unrolled was reported without its position.

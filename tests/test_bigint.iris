@@ -1,0 +1,68 @@
+// Whole numbers of any size (std.bigint). The long results are Python's.
+bring std.bigint
+
+def number(text: &str) -> BigInt {
+    return unwrap(big_parse(text))
+}
+
+def check_reading() {
+    assert(big_text(&big(0)) == "0")
+    assert(big_text(&number("-0")) == "0" && number("-0") == big(0))
+    assert(big_text(&number("+0001000000000")) == "1000000000")
+    assert(big_text(&number("-1000000000000000000001")) == "-1000000000000000000001")
+    for bad in ["", "-", "+", "12a", " 1", "1 ", "--1", "1.0"] { assert(is_none(big_parse(bad))) }
+    val least = -9223372036854775807 - 1
+    assert(big_text(&big(least)) == "-9223372036854775808")
+    assert(big_to_i64(&big(least)) == some(least))
+    assert(big_to_i64(&big(9223372036854775807)) == some(9223372036854775807))
+    assert(is_none(big_to_i64(&number("9223372036854775808"))))
+    assert(is_none(big_to_i64(&number("-9223372036854775809"))))
+}
+
+def check_calculating() {
+    val a = number("123456789012345678901234567890")
+    val b = big(-987654321987654321)
+    assert(big_text(&(a + b)) == "123456789011358024579246913569")
+    assert(big_text(&(b - a)) == "-123456789013333333223222222211")
+    assert(big_text(&(a * b)) == "-121932631246761163237311385323609205901126352690")
+    assert(a - a == big(0) && a + big_neg(&a) == big(0))
+    // The functions behind the operators borrow their numbers.
+    assert(big_add(&a, &b) == a + b && big_sub(&a, &b) == a - b && big_mul(&a, &b) == a * b)
+    assert(big_compare(&b, &a) == -1 && big_compare(&a, &a) == 0 && big_compare(&a, &b) == 1)
+    val (quotient, rest) = big_divmod(&a, &b)
+    assert(big_text(&quotient) == "-124999998748" && big_text(&rest) == "432099904777777782")
+    // The rest has the sign of the first number, as `%` does.
+    assert(big_mod(&big(-7), &big(2)) == big(-7 % 2) && big_div(&big(-7), &big(2)) == big(-7 / 2))
+    // The first guess for a group of the quotient is too large here.
+    val c = number("500000000000000000499999999000000000")
+    val d = number("500000000999999999")
+    assert(big_div(&c, &d) * d + big_mod(&c, &d) == c && big_mod(&c, &d) < d)
+}
+
+def check_more() {
+    assert(
+        big_text(&big_pow(&big(2), 200))
+            == "1606938044258990275541962092341162602522202993782792835301376",
+    )
+    assert(big_pow(&big(-3), 3) == big(-27) && big_pow(&big(0), 0) == big(1))
+    assert(big_text(&big_sqrt(&big_pow(&big(10), 41))) == "316227766016837933199")
+    for n in 0..200 {
+        val root = big_sqrt(&big(n))
+        assert(root * root <= big(n) && big(n) < (root + big(1)) * (root + big(1)))
+    }
+    val shared = number("1000000007000000000000")
+    assert(big_gcd(&(shared * big(-12)), &(shared * big(18))) == shared * big(6))
+    assert(big_gcd(&big(0), &big(-5)) == big(5) && big_abs(&big(-5)) == big(5))
+    val sorted = list_sorted(list(big(30), number("-99999999999999999999"), big(7), big(-5)))
+    assert(
+        big_text(&list_get(sorted, 0)) == "-99999999999999999999" && list_get(sorted, 3) == big(30),
+    )
+}
+
+def main() -> i64 {
+    check_reading()
+    check_calculating()
+    check_more()
+    println("bigint: ok")
+    return 0
+}

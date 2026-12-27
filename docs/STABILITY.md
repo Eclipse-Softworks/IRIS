@@ -68,6 +68,12 @@ One correction changes results: an `f64` or `f32` argument of `ffi_call_*` and `
 now reaches C as a `double` or `float` ([known issue #321](known-issues.md)). Nothing else
 may be added under this exception.
 
+### Third exception (2026-12-27)
+
+The project owner decided to add `std.bigint`, whole numbers of any size, which the
+Benchmarks Game program `pidigits` needs. It is written in IRIS and changes no builtin
+and no existing module.
+
 Run the focused checks from the repository root.
 
 ```sh
