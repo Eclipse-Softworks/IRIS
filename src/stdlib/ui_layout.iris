@@ -4856,7 +4856,7 @@ def paint_slider(
 
 /// The smallest and the largest number of `values`, leaving out NaN and the
 /// infinities; 0 and 1 when there is none.
-def number_range(values: &list<f64>) -> (f64, f64) {
+def number_range(values: &list<f64>) -> (f64, f64) effect alloc {
     var lo = 0.0
     var hi = 1.0
     var found = false
@@ -4875,7 +4875,7 @@ def is_plain_number(v: f64) -> bool {
     return v > -1.7e308 && v < 1.7e308
 }
 
-def all_whole(values: &list<f64>) -> bool {
+def all_whole(values: &list<f64>) -> bool effect alloc {
     for i in 0..list_len(values) {
         val v = list_get(values, i)
         if is_plain_number(v) && v != floor(v) { return false }
@@ -4886,7 +4886,7 @@ def all_whole(values: &list<f64>) -> bool {
 /// The x values at both ends of a chart, and whether `xs` places the points.
 /// It does when it has one value per point and they are not all equal;
 /// otherwise the points are spaced evenly and numbered from 0.
-def series_x_range(series: &ChartSeries) -> (bool, f64, f64) {
+def series_x_range(series: &ChartSeries) -> (bool, f64, f64) effect alloc {
     val n = list_len(series.ys)
     if list_len(series.xs) == n && n > 1 {
         val (lo, hi) = number_range(series.xs)
@@ -5040,7 +5040,7 @@ def chart_axes(series: &ChartSeries, area: UiRect) -> ChartAxes effect alloc {
 }
 
 /// Where value `v` of the x axis is in the plot.
-def chart_x_at(series: &ChartSeries, plot: UiRect, v: f64) -> f64 {
+def chart_x_at(series: &ChartSeries, plot: UiRect, v: f64) -> f64 effect alloc {
     val (_, xmin, xmax) = series_x_range(series)
     return plot.x + (v - xmin) / (xmax - xmin) * plot.w
 }
