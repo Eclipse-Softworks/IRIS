@@ -2450,6 +2450,11 @@ void iris_print_f32(float v) {
 }
 void iris_print_bool(int v) { printf("%s\n", v ? "true" : "false"); }
 void iris_print_str(const char *s) { printf("%s\n", s ? s : ""); }
+int64_t iris_eprint_line(const char *s) {
+  fflush(stdout); /* so that both come in the order of the program */
+  fprintf(stderr, "%s\n", s ? s : "");
+  return 0;
+}
 
 void iris_panic(const char *msg) {
   const char *m = msg ? msg : "(null)";

@@ -9739,6 +9739,10 @@ fn interp_builtin(name: &str, args: &[IrValue]) -> Result<IrValue, InterpError> 
             let _ = std::io::stdin().lock().read_to_end(&mut all);
             Ok(byte_list(&all))
         }
+        "eprint_line" => {
+            eprintln!("{}", str_arg(&args[0]));
+            Ok(IrValue::I64(0))
+        }
         "output_bytes" => {
             let written = emit_bytes(&bytes_arg(&args[0])?);
             Ok(IrValue::I64(i64::from(written)))

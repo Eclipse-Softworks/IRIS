@@ -416,6 +416,7 @@ void iris_print_f64(double v);
 void iris_print_f32(float v);
 void iris_print_bool(int v);
 void iris_print_str(const char* s);
+int64_t iris_eprint_line(const char* s); /* to standard error */
 void iris_panic(const char* msg);
 void iris_panic_at(const char* msg, const char* location);
 void iris_bounds_check(int64_t index, int64_t size);
