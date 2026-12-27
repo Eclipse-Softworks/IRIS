@@ -51,6 +51,9 @@ an optional compatibility fallback for targets without a direct linker path.
 | **RAM**       | 512 MB minimum, 2 GB recommended for large projects      |
 | **Disk**      | 500 MB (IRIS + bundled LLVM + sysroot)                   |
 
+An older LLVM can build programs that crash: with 20.1.8 on Windows, three of the test programs did. IRIS
+warns when it finds one. Set `IRIS_ALLOW_OLD_LLVM=1` to use it without the warning.
+
 ### Installing LLVM and lld
 
 **Ubuntu / Debian:**

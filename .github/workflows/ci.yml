@@ -171,6 +171,24 @@ jobs:
           cp -f /c/msys64/ucrt64/bin/libsqlite3-0.dll /c/msys64/ucrt64/bin/sqlite3.dll || true
           echo "C:/msys64/ucrt64/bin" >> "$GITHUB_PATH"
 
+      # The runner's own LLVM is older than the one IRIS is made for, and
+      # programs that it builds can crash.
+      - name: Install LLVM (Windows x86_64)
+        if: runner.os == 'Windows' && matrix.arch == 'x86_64'
+        shell: bash
+        run: |
+          LLVM_VER="$(tr -d '\r\n' < LLVM_VERSION)"
+          curl --retry 4 --retry-all-errors -fsSL -o "$RUNNER_TEMP/llvm.tar.xz" \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/clang+llvm-${LLVM_VER}-x86_64-pc-windows-msvc.tar.xz"
+          mkdir -p "$RUNNER_TEMP/llvm"
+          tar xf "$RUNNER_TEMP/llvm.tar.xz" --strip-components=1 -C "$RUNNER_TEMP/llvm"
+          rm "$RUNNER_TEMP/llvm.tar.xz"
+          BIN="$(cygpath -m "$RUNNER_TEMP/llvm/bin")"
+          "$BIN/clang.exe" --version | grep -F "version ${LLVM_VER}"
+          echo "$BIN" >> "$GITHUB_PATH"
+          echo "IRIS_CLANG=$BIN/clang.exe" >> "$GITHUB_ENV"
+          echo "IRIS_LLVM_C_API=$BIN/LLVM-C.dll" >> "$GITHUB_ENV"
+
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -181,6 +199,8 @@ jobs:
           # missing gdb or an unenforced Landlock/seccomp backend fails CI.
           echo "IRIS_REQUIRE_NATIVE_DEBUGGER=1" >> "$GITHUB_ENV"
           echo "IRIS_REQUIRE_NATIVE_SANDBOX=1" >> "$GITHUB_ENV"
+          # Ubuntu's clang is older than ours; the tests have to pass with it too.
+          echo "IRIS_ALLOW_OLD_LLVM=1" >> "$GITHUB_ENV"
 
       - name: Install LLVM toolchain (macOS)
         if: runner.os == 'macOS'
@@ -198,6 +218,8 @@ jobs:
           # The Seatbelt worker sandbox must be enforced on macOS runners.
           # Native debugging uses lldb-dap from this LLVM when present.
           echo "IRIS_REQUIRE_NATIVE_SANDBOX=1" >> "$GITHUB_ENV"
+          # Ubuntu's clang is older than ours; the tests have to pass with it too.
+          echo "IRIS_ALLOW_OLD_LLVM=1" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

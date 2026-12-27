@@ -292,7 +292,14 @@ pub fn doctor(colored: bool, fix: bool) -> i32 {
         );
     }
     match first_line(&tc.clang, &["--version"]) {
-        Some(v) => r.ok("clang", &format!("{v} ({})", tc.clang)),
+        Some(v) => {
+            r.ok("clang", &format!("{v} ({})", tc.clang));
+            let old = crate::codegen::build::clang_version(&v);
+            if let Some(text) = old.and_then(crate::codegen::build::old_llvm) {
+                needs_toolchain = true;
+                r.warn("clang", &text, "");
+            }
+        }
         None if tc.prebuilt_runtime => {
             needs_toolchain = true;
             r.warn(

@@ -1396,6 +1396,51 @@ pub fn toolchain_report() -> ToolchainReport {
     }
 }
 
+/// The version in the first line of `clang --version`. None for Apple's clang,
+/// which counts its versions differently.
+pub(crate) fn clang_version(first_line: &str) -> Option<(u32, u32, u32)> {
+    if first_line.contains("Apple") {
+        return None;
+    }
+    let number = first_line.split("version ").nth(1)?;
+    let mut parts = number
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|part| part.parse().ok());
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+/// What to say about an LLVM older than the one IRIS is made for: with LLVM 20
+/// some programs crashed. None for one that is new enough.
+pub(crate) fn old_llvm(version: (u32, u32, u32)) -> Option<String> {
+    let wanted = crate::codegen::llvm_c_api::RECOMMENDED_LLVM_VERSION;
+    let major: u32 = wanted.split('.').next()?.parse().ok()?;
+    let (found, minor, patch) = version;
+    (found < major).then(|| {
+        format!(
+            "LLVM {found}.{minor}.{patch} is older than {wanted}, which IRIS is made for: \
+             programs built with it can crash. `iris setup` installs the right one"
+        )
+    })
+}
+
+/// Warns once about an old LLVM; `IRIS_ALLOW_OLD_LLVM=1` accepts it.
+fn warn_about_old_llvm(version: Option<(u32, u32, u32)>) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let Some(text) = version.and_then(old_llvm) else {
+        return;
+    };
+    if std::env::var_os("IRIS_ALLOW_OLD_LLVM").is_none_or(|v| v.is_empty() || v == "0") {
+        SAID.call_once(|| eprintln!("warning: {text}"));
+    }
+}
+
+fn version_of_clang(clang: &str) -> Option<(u32, u32, u32)> {
+    let mut cmd = Command::new(clang);
+    configure_bundled_llvm_env(&mut cmd, clang);
+    let out = cmd.arg("--version").output().ok()?;
+    clang_version(String::from_utf8_lossy(&out.stdout).lines().next()?)
+}
+
 /// `IRIS_VERBOSE=1`: report how a native build was done (prebuilt runtime,
 /// which linker). Off by default, so `iris run` prints only the program.
 pub fn verbose() -> bool {
@@ -2300,10 +2345,12 @@ fn build_binary_impl_with_options(
                 }
             };
         if in_process_ok {
+            warn_about_old_llvm(crate::codegen::llvm_c_api::loaded_llvm_version().ok());
             if verbose() {
                 eprintln!("iris_codegen: compiled in process through LLVM-C");
             }
         } else {
+            warn_about_old_llvm(version_of_clang(&clang));
             let opt_flag = match std::env::var("IRIS_OPT_LEVEL").as_deref() {
                 _ if debug => "-O0",
                 Ok("0") => "-O0",
@@ -4239,6 +4286,7 @@ fn compile_parts(
     target: &str,
     opt_level: u8,
 ) -> Result<Vec<PathBuf>, CodegenError> {
+    warn_about_old_llvm(crate::codegen::llvm_c_api::loaded_llvm_version().ok());
     use std::sync::atomic::{AtomicUsize, Ordering};
     if std::env::var_os("IRIS_USE_CLANG").is_some()
         || !crate::codegen::llvm_c_api::is_llvm_c_api_available()
@@ -4349,6 +4397,22 @@ fn module_obj_cache_path(
 mod direct_link_tests {
     use super::{mingw_gcc_version_key, runtime_cache_object_name, RUNTIME_SOURCES_HASH};
     use std::path::Path;
+
+    #[test]
+    fn an_old_llvm_is_pointed_out() {
+        let version = |line| super::clang_version(line);
+        let ours = version("clang version 23.1.1 (https://github.com/llvm/llvm-project 6dfe16)");
+        assert_eq!(ours, Some((23, 1, 1)));
+        assert_eq!(super::old_llvm((23, 1, 1)), None);
+        assert_eq!(super::old_llvm((24, 0, 0)), None);
+        let old = version("Ubuntu clang version 20.1.8 (0ubuntu4)").unwrap();
+        assert!(super::old_llvm(old)
+            .unwrap()
+            .contains("20.1.8 is older than 23.1.1"));
+        // Apple counts differently, and a line without a version says nothing.
+        assert_eq!(version("Apple clang version 21.0.0 (clang-2100.0.1)"), None);
+        assert_eq!(version("clang"), None);
+    }
 
     #[test]
     fn mingw_uses_static_threads_when_the_archive_is_available() {

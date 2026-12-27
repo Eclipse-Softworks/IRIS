@@ -27,6 +27,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 - **`iris profile` measures the threads of a program** too, in the table, the flame graph and the folded stacks.
 - **The interpreter is 17 to 32 times faster** in programs that only calculate, and about 3 times in one that also works with lists and records ([measurements](known-issues.md#rc1-capability-boundaries-2026-09-01)). Its results and errors are the same. A function that records gradients with `tape` runs at the old speed.
 - **Maps with whole numbers as keys are faster** in native code: a program that counts in a `map<i64, i64>` takes a seventh of the time. An entry is found by the number itself, no longer by its text.
+- **IRIS warns about an LLVM that is too old.** It is made for LLVM 23.1.1; with 20.1.8 on Windows three test programs crashed. `iris setup` installs the right one, and `IRIS_ALLOW_OLD_LLVM=1` accepts another.
 - **`std.bigint` is new:** whole numbers of any size, with `+`, `-`, `*`, `/` and `<`, powers, the greatest common divisor and the square root. See the [reference](stdlib-reference.md#bigint).
 - **`atomic` holds every type of number,** and `atomic_add` stops with E0409 when a sum does not fit.
 - **Line charts have axes:** grid lines at round values, x values, and `x_label` for their name.
