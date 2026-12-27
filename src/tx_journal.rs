@@ -241,13 +241,34 @@ fn atomic_write_wal(wal_path: &Path, wal: &WalTransaction) -> std::io::Result<()
     let tmp_path = wal_path.with_file_name(tmp_name);
     let serialized = serialize_wal(wal);
     write_synced_file(&tmp_path, serialized.as_bytes())?;
-    std::fs::rename(&tmp_path, wal_path)?;
+    replace_file(&tmp_path, wal_path)?;
     sync_parent_dir(wal_path);
     Ok(())
 }
 
+/// Puts `src` in the place of `dst`. On Windows a file that someone has open
+/// cannot be replaced; a search index, an editor or a virus check opens a new
+/// file for a moment. About two seconds of trying again get past that, as in
+/// the native `iris_tx_replace_file`.
+fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut wait = 1;
+    loop {
+        let error = match std::fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        // Access denied, sharing violation, lock violation.
+        let in_use = cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33));
+        if !in_use || wait > 1024 {
+            return Err(error);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        wait *= 2;
+    }
+}
+
 fn replace_file_durable(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::rename(src, dst)?;
+    replace_file(src, dst)?;
     sync_parent_dir(dst);
     Ok(())
 }

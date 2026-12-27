@@ -193,6 +193,40 @@ def main() -> i64 {
     }
 }
 
+/// A search index, an editor or a virus check has a new file open for a moment.
+#[cfg(windows)]
+#[test]
+fn a_file_that_is_open_elsewhere_is_replaced_as_soon_as_it_is_free() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::Duration;
+    let dir = TestDir::new("held");
+    let source = "bring std.kv\n\ndef main() -> i64 {\n    \
+                  assert(kv_write_file(\"started.txt\", \"yes\"))\n    \
+                  println(kv_write_file(\"held.txt\", \"new\"))\n    return 0\n}\n";
+    for interpreted in [false, true] {
+        let (held, started) = (dir.0.join("held.txt"), dir.0.join("started.txt"));
+        std::fs::write(&held, "old").unwrap();
+        // Others may read it, but not replace it.
+        let open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&held)
+            .unwrap();
+        let signal = started.clone();
+        let free = std::thread::spawn(move || {
+            while !signal.exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            drop(open);
+        });
+        assert!(run(&dir.0, "held.iris", source, interpreted).starts_with("true"));
+        free.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&held).unwrap(), "new");
+        std::fs::remove_file(&started).unwrap();
+    }
+}
+
 /// Another program holds the file: a store that cannot be read is not an empty
 /// one, and `kv_set` once wrote a file with the new key alone.
 #[cfg(windows)]

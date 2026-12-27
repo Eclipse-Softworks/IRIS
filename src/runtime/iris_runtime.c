@@ -3462,10 +3462,22 @@ static int iris_tx_stage_write(const char *path, const char *contents) {
   return 1;
 }
 
+/* On Windows a file that someone has open cannot be replaced. A search index,
+ * an editor or a virus check opens a new file for a moment: about two seconds
+ * of trying again get past that. */
 static int iris_tx_replace_file(const char *temp, const char *destination) {
 #if defined(_WIN32)
-  return MoveFileExA(temp, destination,
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+  for (DWORD wait = 1;; wait *= 2) {
+    if (MoveFileExA(temp, destination,
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+      return 1;
+    DWORD error = GetLastError();
+    if (wait > 1024 ||
+        (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION &&
+         error != ERROR_LOCK_VIOLATION))
+      return 0;
+    Sleep(wait);
+  }
 #else
   return rename(temp, destination) == 0;
 #endif
