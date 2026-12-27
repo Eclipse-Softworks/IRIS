@@ -1441,3 +1441,50 @@ def main() -> i64 {
 "#;
     assert_native_ok("long_chains", src, true);
 }
+
+/// `IRIS_NO_COMPACT_CHOICES=1` leaves nothing of the compact nodes in a program, also when
+/// the same program was run without it just before.
+#[test]
+fn compact_choices_can_be_turned_off() {
+    let dir = std::env::temp_dir().join(format!("iris_compact_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("trees.iris");
+    std::fs::write(
+        &path,
+        r#"
+choice Tree { Leaf, Node(Tree, Tree) }
+def grow(d: i64) -> Tree {
+    return if d == 0 { Tree.Leaf } else { Tree.Node(grow(d - 1), grow(d - 1)) }
+}
+def count(t: &Tree) -> i64 {
+    return when t { Tree.Leaf => 0, Tree.Node(l, r) => 1 + count(l) + count(r) }
+}
+def main() -> i64 {
+    println(count(&grow(12)))
+    return 0
+}
+"#,
+    )
+    .unwrap();
+    // The allocations of a run: every ordinary node is one.
+    let allocations = |off: bool| -> u64 {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_iris"));
+        command.arg("run").arg(&path).env("IRIS_MEM_REPORT", "1");
+        command.env_remove("IRIS_FORCE_INTERP");
+        command.env_remove("IRIS_NO_COMPACT_CHOICES");
+        if off {
+            command.env("IRIS_NO_COMPACT_CHOICES", "1");
+        }
+        let out = command.output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "off {off}: {err}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "4095");
+        let report = err.split("total_allocs=").nth(1).expect("a report");
+        report.split(' ').next().unwrap().parse().unwrap()
+    };
+    for _ in 0..2 {
+        let (on, off) = (allocations(false), allocations(true));
+        assert!(on < 1000 && off >= 4095, "{on} with and {off} without");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
