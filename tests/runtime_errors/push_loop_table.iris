@@ -1,0 +1,16 @@
+// expect: E0403 at 6:19
+// message: index 7 is out of bounds for length 7
+def through(table: &list<i64>, bytes: &list<u8>) -> list<i64> {
+    val out: list<i64> = list()
+    for i in 0..len(bytes) {
+        push(out, table[bytes[i] to i64])
+    }
+    return out
+}
+
+def main() -> i64 {
+    val table: list<i64> = [0, 1, 4, 9, 16, 25, 36]
+    println(len(through(&table, &[6, 0, 3])))
+    println(len(through(&table, &[6, 7, 3])))
+    return 0
+}

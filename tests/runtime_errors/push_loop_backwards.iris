@@ -1,0 +1,16 @@
+// expect: E0403 at 6:19
+// message: index -1 is out of bounds for length 3
+def backwards(from: &list<u8>, last: i64, n: i64) -> list<u8> {
+    val out: list<u8> = list()
+    for k in 0..n {
+        push(out, from[last - k])
+    }
+    return out
+}
+
+def main() -> i64 {
+    val from: list<u8> = [1, 2, 3]
+    println(len(backwards(&from, 2, 3)))
+    println(len(backwards(&from, 2, 4)))
+    return 0
+}
