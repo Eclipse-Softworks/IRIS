@@ -1,0 +1,65 @@
+// Native code searches a long text with a table that it fills in on the way, the
+// interpreter always one character after another. Both print the same matches.
+
+def letters(kinds: &list<str>, n: i64, start: i64) -> str {
+    val parts: list<str> = list()
+    var seed = start
+    for _ in 0..n {
+        seed = (seed * 3877 + 29573) % 139968
+        push(parts, kinds[seed * len(kinds) / 139968])
+    }
+    return join(parts, "")
+}
+
+/// How many matches there are, how long they are together, the first, the last, and the
+/// text after a replacement.
+def told(pattern: &str, text: &str) -> str {
+    val found = regex_find_all(pattern, text)
+    var size = 0
+    for part in found { size = size + len(part) }
+    val n = len(found)
+    val ends = if n == 0 { "" } else { slice(found[0], 0, 12) + " .. " + slice(found[n - 1], 0, 12) }
+    val changed = regex_replace_all(pattern, text, "<>")
+    return f"{pattern}: {n} of {size} [{ends}] {len(changed)} {slice(changed, 0, 24)}"
+}
+
+def main() -> i64 {
+    val patterns = [
+        "abc",
+        "a*",
+        "a+b",
+        "(ab|b)+c?",
+        "[^a]+",
+        ".*b",
+        ".*?b",
+        "a.{2,3}?c",
+        "(a|ab)(c|bcd)?",
+        "c[ab]{2}|b",
+        "x|y|zz",
+        "\\bab",
+        "^a|c$",
+        "\\w+ ",
+        "",
+        "(a|b|c){5}",
+        "[b-z]a[^ ]",
+    ]
+    val alphabets: list<list<str>> = [
+        ["a", "b", "c"],
+        ["a", "b", " ", "\n"],
+        ["a", "é", "世", "🙂", "b"],
+        ["a"],
+        ["q", "x"],
+    ]
+    for kinds in alphabets {
+        // Shorter and longer than what the table is made for.
+        for n in [150, 300, 6000] {
+            val text = letters(&kinds, n, n + 7)
+            for pattern in patterns { println(told(pattern, &text)) }
+        }
+    }
+    val rows: list<str> = ["ggcc", "aatt", "\n"]
+    val lines = letters(&rows, 3000, 5) + ">"
+    assert(regex_replace_all(">[^\n]*\n|\n", lines, "") == join(split(lines, "\n"), ""))
+    println("long texts ok")
+    return 0
+}

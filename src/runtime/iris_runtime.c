@@ -6010,8 +6010,18 @@ static IrisList *list_of_bytes(void *storage, size_t len, size_t cap) {
 
 IrisList *iris_input_bytes(void) {
   size_t cap = 65536, len = 0, n;
+  /* A file tells its size: room for all of it and the look past its end. */
 #ifdef _WIN32
   int before = _setmode(_fileno(stdin), _O_BINARY);
+  struct _stat64 about;
+  if (_fstat64(_fileno(stdin), &about) == 0 && about.st_size > 0 &&
+      (about.st_mode & _S_IFREG))
+    cap = (size_t)about.st_size + 1;
+#elif !defined(__wasm__)
+  struct stat about;
+  if (fstat(fileno(stdin), &about) == 0 && about.st_size > 0 &&
+      S_ISREG(about.st_mode))
+    cap = (size_t)about.st_size + 1;
 #endif
   unsigned char *all = (unsigned char *)xmalloc(cap);
   while ((n = fread(all + len, 1, cap - len, stdin)) > 0) {
@@ -6063,6 +6073,16 @@ IrisList *iris_text_bytes(const char *text) {
 /* Whether the bytes are UTF-8 without a zero. */
 static int bytes_are_text(const unsigned char *b, size_t len) {
   for (size_t i = 0; i < len;) {
+    /* Sixteen letters of ASCII at once, as long as there are. */
+    for (; i + 16 <= len; i += 16) {
+      unsigned char bad = 0;
+      for (size_t k = 0; k < 16; k++)
+        bad |= (unsigned char)((b[i + k] >> 7) | (b[i + k] == 0));
+      if (bad)
+        break;
+    }
+    if (i == len)
+      break;
     unsigned char c = b[i];
     if (c && c < 0x80) {
       i++;
@@ -6095,11 +6115,10 @@ IrisOption *iris_bytes_text(IrisList *bytes) {
     for (size_t i = 0; i < len; i++)
       text[i] = (char)iris_list_get_i64(bytes, (int64_t)i);
   text[len] = '\0';
-  IrisOption *out = bytes_are_text((const unsigned char *)text, len)
-                        ? iris_make_some(iris_box_str(text))
-                        : iris_make_none();
+  if (bytes_are_text((const unsigned char *)text, len))
+    return iris_make_some(box_owned_str(text));
   xfree(text);
-  return out;
+  return iris_make_none();
 }
 
 /* The whole file, with a zero byte after its end. NULL when it cannot be read.
@@ -13786,6 +13805,133 @@ static void iris_re_compile(IrisRegex *re, const char *pattern) {
   }
 }
 
+/* ---- Long texts ------------------------------------------------------
+ *
+ * In a long text the same few lists of ways come again and again. A table
+ * remembers each list as a state, and which one a character leads to; it is
+ * filled in while the search runs. Then a character costs one look into the
+ * table.
+ *
+ * One table finds where the first match ends. A second one, of the same steps
+ * followed backwards, finds the earliest place from which that end is reached:
+ * where the match starts.
+ *
+ * A state has no position, so patterns with `^`, `$`, `\b` or `\B` do not use
+ * this, nor do large ones, nor texts that are not UTF-8. When a table would get
+ * too large, the search goes on without it. The answers are the same. */
+
+#define IRIS_RE_TABLE_STEPS 256
+#define IRIS_RE_TABLE_STATES 1000
+#define IRIS_RE_TABLE_CLASSES 64
+#define IRIS_RE_TABLE_WORK 20000000 /* steps looked at to make states */
+#define IRIS_RE_TABLE_TEXT 200      /* characters before it pays */
+#define IRIS_RE_SKIPS 3
+
+typedef struct {
+  uint64_t bits[IRIS_RE_TABLE_STEPS / 64];
+} IrisReSet;
+
+typedef struct {
+  /* Steps that take a character, best first, up to the end of a match. */
+  int16_t *steps;
+  int32_t len;
+  uint8_t found; /* a match has ended here or before: no new ways start */
+  uint8_t ends;  /* here */
+} IrisReForward;
+
+/* Per state a row: for each class the row that it leads to, and behind them the
+ * number of the state. The lowest bit is set when the search has to look closer
+ * there; alone, it stands for a row that is still to make. */
+typedef uintptr_t IrisReCell;
+#define RE_LOOK ((IrisReCell)1)
+#define RE_ROW(cell) ((IrisReCell *)((cell) & ~RE_LOOK))
+typedef struct {
+  IrisReCell **rows;
+  int32_t len, cap;
+} IrisReRows;
+
+typedef struct {
+  int classes, steps;
+  uint8_t class_of[256]; /* of an ASCII character; for others, and for the zero
+                            at the end of the text, `classes`: a column that is
+                            never filled in */
+  uint32_t starts[IRIS_RE_TABLE_CLASSES]; /* the first character of each */
+  IrisReSet takes[IRIS_RE_TABLE_CLASSES]; /* the steps that take one */
+  IrisReSet after[IRIS_RE_TABLE_STEPS + 1]; /* what a step leads to; the last:
+                                               what the pattern begins with */
+  IrisReForward *forward;
+  IrisReSet *backward;
+  IrisReRows ends, begins;
+  int32_t found_step;
+  int64_t work;
+  /* The ASCII characters that a match can begin with, if they are few. */
+  int skips;
+  unsigned char skip[IRIS_RE_SKIPS];
+} IrisReTable;
+
+static int set_has(const IrisReSet *set, int64_t i) {
+  return (int)(set->bits[i / 64] >> (i % 64) & 1);
+}
+static void set_add(IrisReSet *set, int64_t i) {
+  set->bits[i / 64] |= UINT64_C(1) << (i % 64);
+}
+static int sets_meet(const IrisReSet *a, const IrisReSet *b) {
+  uint64_t both = 0;
+  for (size_t i = 0; i < sizeof a->bits / sizeof *a->bits; i++)
+    both |= a->bits[i] & b->bits[i];
+  return both != 0;
+}
+
+static int re_class(const IrisReTable *t, uint32_t c) {
+  int low = 0, high = t->classes - 1;
+  while (low < high) {
+    int mid = (low + high + 1) / 2;
+    if (t->starts[mid] <= c)
+      low = mid;
+    else
+      high = mid - 1;
+  }
+  return low;
+}
+
+static int re_compare_u32(const void *a, const void *b) {
+  uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+  return (x > y) - (x < y);
+}
+
+/* A new row, all of it still to make; NULL when there are too many. */
+static IrisReCell *re_new_row(const IrisReTable *t, IrisReRows *all) {
+  if (all->len == IRIS_RE_TABLE_STATES)
+    return NULL;
+  if (all->len == all->cap) {
+    all->cap = all->cap * 2 + 8;
+    all->rows = iris_re_alloc(all->rows, (size_t)all->cap, sizeof *all->rows);
+  }
+  int width = t->classes + 1;
+  IrisReCell *row = iris_re_alloc(NULL, (size_t)width + 1, sizeof *row);
+  for (int k = 0; k < width; k++)
+    row[k] = RE_LOOK;
+  row[width] = (IrisReCell)all->len;
+  all->rows[all->len++] = row;
+  return row;
+}
+
+static void re_table_free(IrisReTable *t) {
+  if (!t)
+    return;
+  for (int32_t i = 0; i < t->ends.len; i++) {
+    free(t->forward[i].steps);
+    free(t->ends.rows[i]);
+  }
+  for (int32_t i = 0; i < t->begins.len; i++)
+    free(t->begins.rows[i]);
+  free(t->forward);
+  free(t->backward);
+  free(t->ends.rows);
+  free(t->begins.rows);
+  free(t);
+}
+
 /* A way through the steps: where it is, and where in the text it began. */
 typedef struct {
   int64_t step, start;
@@ -13803,7 +13949,10 @@ typedef struct {
   uint64_t *reached;
   uint64_t round;
   int64_t *pending;
+  IrisReTable *table; /* or NULL */
 } IrisReSearch;
+
+static void re_table_open(IrisReSearch *s);
 
 static void iris_re_open(IrisReSearch *s, const char *pattern,
                          const char *text) {
@@ -13817,6 +13966,8 @@ static void iris_re_open(IrisReSearch *s, const char *pattern,
   s->pending = iris_re_alloc(NULL, steps * 2 + 1, sizeof *s->pending);
   s->reached = iris_re_alloc(NULL, steps, sizeof *s->reached);
   memset(s->reached, 0, steps * sizeof *s->reached);
+  if (s->text_len >= IRIS_RE_TABLE_TEXT)
+    re_table_open(s);
 }
 
 static void iris_re_close(IrisReSearch *s) {
@@ -13826,6 +13977,7 @@ static void iris_re_close(IrisReSearch *s) {
   free(s->next);
   free(s->pending);
   free(s->reached);
+  re_table_free(s->table);
 }
 
 static int iris_re_word(const IrisReSearch *s, int64_t at) {
@@ -13891,9 +14043,317 @@ static void iris_re_follow(IrisReSearch *s, IrisReWay *ways, int64_t *len,
   }
 }
 
+/* The table's first states, or none if the pattern or the text is not fit for
+ * one. */
+static void re_table_open(IrisReSearch *s) {
+  const IrisRegex *re = &s->re;
+  if (re->len > IRIS_RE_TABLE_STEPS)
+    return;
+  uint32_t edges[2 * IRIS_RE_TABLE_CLASSES + 2];
+  int count = 0;
+  edges[count++] = 0;
+  for (int64_t i = 0; i < re->len; i++) {
+    const IrisReStep *step = &re->steps[i];
+    if (step->op == IRIS_RE_START || step->op == IRIS_RE_END ||
+        step->op == IRIS_RE_EDGE || step->op == IRIS_RE_NO_EDGE)
+      return;
+    int64_t ranges = step->op == IRIS_RE_CHAR ? 1
+                     : step->op == IRIS_RE_SET || step->op == IRIS_RE_UNSET
+                         ? step->b
+                         : 0;
+    for (int64_t r = 0; r < ranges; r++) {
+      IrisReRange range = {(uint32_t)step->a, (uint32_t)step->a};
+      if (step->op != IRIS_RE_CHAR)
+        range = re->ranges[step->a + r];
+      uint32_t both[2] = {range.low,
+                          range.high == UINT32_MAX ? 0 : range.high + 1};
+      for (int e = 0; e < 2; e++) {
+        int known = 0;
+        for (int k = 0; k < count && !known; k++)
+          known = edges[k] == both[e];
+        if (!known && count == IRIS_RE_TABLE_CLASSES)
+          return;
+        if (!known)
+          edges[count++] = both[e];
+      }
+    }
+  }
+  int ascii = 1;
+  for (int64_t i = 0; i < s->text_len && ascii; i += 4096) {
+    unsigned char high = 0;
+    int64_t to = i + 4096 < s->text_len ? i + 4096 : s->text_len;
+    for (int64_t k = i; k < to; k++)
+      high |= (unsigned char)s->text[k];
+    ascii = high < 0x80;
+  }
+  if (!ascii && !bytes_are_text((const unsigned char *)s->text,
+                                (size_t)s->text_len))
+    return;
+  qsort(edges, (size_t)count, sizeof *edges, re_compare_u32);
+
+  IrisReTable *t = iris_re_alloc(NULL, 1, sizeof *t);
+  memset(t, 0, sizeof *t);
+  t->classes = count;
+  t->steps = (int)re->len;
+  t->found_step = (int32_t)re->len - 1;
+  memcpy(t->starts, edges, (size_t)count * sizeof *edges);
+  memset(t->class_of, count, sizeof t->class_of);
+  for (int c = 1; c < 128; c++)
+    t->class_of[c] = (uint8_t)re_class(t, (uint32_t)c);
+  IrisReWay *ways = s->ways;
+  for (int64_t i = 0; i <= re->len; i++) {
+    const IrisReStep *step = i < re->len ? &re->steps[i] : NULL;
+    int taking = step && step->op <= IRIS_RE_UNSET;
+    if (step && !taking)
+      continue;
+    for (int k = 0; taking && k < count; k++)
+      if (iris_re_accepts(s, step, t->starts[k]))
+        set_add(&t->takes[k], i);
+    int64_t len = 0;
+    s->round++;
+    iris_re_follow(s, ways, &len, step ? i + 1 : 0, 0, 0);
+    for (int64_t w = 0; w < len; w++)
+      set_add(&t->after[step ? i : IRIS_RE_TABLE_STEPS], ways[w].step);
+  }
+  s->table = t;
+}
+
+/* The row of the state with these ways, a new one if need be; NULL when there
+ * are too many. The first state is apart: in it no way is left from before. */
+static IrisReCell *re_forward_state(IrisReTable *t, const IrisReWay *ways,
+                                    int64_t len, int found) {
+  int ends = 0;
+  for (int64_t i = 0; i < len && !ends; i++)
+    if (ways[i].step == t->found_step) {
+      ends = 1;
+      len = i + 1;
+    }
+  t->work += t->ends.len + len;
+  for (int32_t i = 1; i < t->ends.len; i++) {
+    const IrisReForward *f = &t->forward[i];
+    int same = f->len == len && f->found == found;
+    for (int64_t w = 0; w < len && same; w++)
+      same = f->steps[w] == ways[w].step;
+    if (same)
+      return t->ends.rows[i];
+  }
+  IrisReCell *row = re_new_row(t, &t->ends);
+  if (!row)
+    return NULL;
+  t->forward = iris_re_alloc(t->forward, (size_t)t->ends.cap, sizeof *t->forward);
+  IrisReForward *f = &t->forward[t->ends.len - 1];
+  f->steps = iris_re_alloc(NULL, (size_t)len, sizeof *f->steps);
+  for (int64_t w = 0; w < len; w++)
+    f->steps[w] = (int16_t)ways[w].step;
+  f->len = (int32_t)len;
+  f->found = (uint8_t)found;
+  f->ends = (uint8_t)ends;
+  return row;
+}
+
+/* Finds out where class `k` leads from `row`; 0 when the table is full. */
+static IrisReCell re_forward_make(IrisReSearch *s, IrisReCell *row, int k) {
+  IrisReTable *t = s->table;
+  IrisReForward f = t->forward[row[t->classes + 1]];
+  int found = f.found || f.ends;
+  int64_t len = 0;
+  s->round++;
+  for (int32_t i = 0; i < f.len; i++)
+    if (set_has(&t->takes[k], f.steps[i]))
+      iris_re_follow(s, s->next, &len, f.steps[i] + 1, 0, 0);
+  int fresh = !found && len == 0;
+  if (!found)
+    iris_re_follow(s, s->next, &len, 0, 0, 0);
+  t->work += t->steps + f.len;
+  IrisReCell *to =
+      fresh ? t->ends.rows[0] : re_forward_state(t, s->next, len, found);
+  if (!to || t->work > IRIS_RE_TABLE_WORK)
+    return 0;
+  const IrisReForward *g = &t->forward[to[t->classes + 1]];
+  return row[k] = (IrisReCell)to | (g->ends || g->len == 0 ? RE_LOOK : 0);
+}
+
+static IrisReCell *re_backward_state(IrisReTable *t, const IrisReSet *set) {
+  t->work += t->begins.len;
+  for (int32_t i = 0; i < t->begins.len; i++)
+    if (memcmp(&t->backward[i], set, sizeof *set) == 0)
+      return t->begins.rows[i];
+  IrisReCell *row = re_new_row(t, &t->begins);
+  if (!row)
+    return NULL;
+  t->backward =
+      iris_re_alloc(t->backward, (size_t)t->begins.cap, sizeof *t->backward);
+  t->backward[t->begins.len - 1] = *set;
+  return row;
+}
+
+static int set_empty(const IrisReSet *set) {
+  uint64_t any = 0;
+  for (size_t i = 0; i < sizeof set->bits / sizeof *set->bits; i++)
+    any |= set->bits[i];
+  return any == 0;
+}
+
+/* The same, one character back. */
+static IrisReCell re_backward_make(IrisReTable *t, IrisReCell *row, int k) {
+  const IrisReSet now = t->backward[row[t->classes + 1]];
+  IrisReSet before;
+  memset(&before, 0, sizeof before);
+  for (int i = 0; i < t->steps; i++)
+    if (set_has(&t->takes[k], i) && sets_meet(&t->after[i], &now))
+      set_add(&before, i);
+  t->work += t->steps;
+  IrisReCell *to = re_backward_state(t, &before);
+  if (!to || t->work > IRIS_RE_TABLE_WORK)
+    return 0;
+  int look = set_empty(&before) ||
+             sets_meet(&before, &t->after[IRIS_RE_TABLE_STEPS]);
+  return row[k] = (IrisReCell)to | (look ? RE_LOOK : 0);
+}
+
+/* The first states, and what a match can begin with. 0 when there is no room. */
+static int re_table_start(IrisReSearch *s) {
+  IrisReTable *t = s->table;
+  int64_t len = 0;
+  s->round++;
+  iris_re_follow(s, s->next, &len, 0, 0, 0);
+  IrisReSet last;
+  memset(&last, 0, sizeof last);
+  set_add(&last, t->found_step);
+  IrisReCell *first = re_forward_state(t, s->next, len, 0);
+  if (!first || !re_backward_state(t, &last))
+    return 0;
+  if (t->forward[0].ends || s->text_len < 4096)
+    return 1;
+  int skips = 0;
+  for (int c = 1; c < 128; c++) {
+    int k = t->class_of[c];
+    IrisReCell to = first[k] != RE_LOOK ? first[k] : re_forward_make(s, first, k);
+    if (!to)
+      return 0;
+    if (to != (IrisReCell)first && skips++ < IRIS_RE_SKIPS)
+      t->skip[skips - 1] = (unsigned char)c;
+  }
+  if (skips > 0 && skips <= IRIS_RE_SKIPS) {
+    for (int i = skips; i < IRIS_RE_SKIPS; i++)
+      t->skip[i] = t->skip[0];
+    t->skips = skips;
+  }
+  return 1;
+}
+
+/* On from `at` to where a match can begin, or a little before that. */
+static int64_t re_skip(const IrisReSearch *s, int64_t at) {
+  const unsigned char *text = (const unsigned char *)s->text;
+  const unsigned char a = s->table->skip[0], b = s->table->skip[1],
+                      c = s->table->skip[2];
+  for (; at + 16 <= s->text_len; at += 16) {
+    unsigned char stop = 0;
+    for (int i = 0; i < 16; i++) {
+      unsigned char this = text[at + i];
+      stop |= (unsigned char)((this == a) | (this == b) | (this == c) |
+                              (this >> 7));
+    }
+    if (stop)
+      break;
+  }
+  return at;
+}
+
+/* The character before `at`, in a text that is UTF-8. */
+static uint32_t re_decode_before(const char *text, int64_t at, int *length) {
+  int64_t first = at - 1;
+  while (((unsigned char)text[first] & 0xC0) == 0x80)
+    first--;
+  return iris_re_decode(text + first, length);
+}
+
+/* As `iris_re_next`; -1 when the table gives up. */
+static int re_table_next(IrisReSearch *s, int64_t from, int64_t *start,
+                         int64_t *end) {
+  IrisReTable *t = s->table;
+  const unsigned char *text = (const unsigned char *)s->text;
+  if (t->ends.len == 0 && !re_table_start(s))
+    return -1;
+  IrisReCell *const first_row = t->ends.rows[0];
+  const uint8_t *class_of = t->class_of;
+  int64_t at = t->skips ? re_skip(s, from) : from;
+  int64_t last = t->forward[0].ends ? from : -1;
+  /* In the first state every way has just begun: a match starts here or later. */
+  int64_t fresh = at;
+  IrisReCell *row = first_row;
+  for (;;) {
+    IrisReCell to;
+    while (!((to = row[class_of[text[at]]]) & RE_LOOK)) {
+      row = (IrisReCell *)to;
+      at++;
+      if (row == first_row)
+        fresh = at;
+    }
+    int length = 1, k = class_of[text[at]];
+    if (k == t->classes) {
+      uint32_t c = iris_re_decode(s->text + at, &length);
+      if (!length)
+        break;
+      k = re_class(t, c);
+      to = row[k];
+    }
+    if (to == RE_LOOK && !(to = re_forward_make(s, row, k)))
+      return -1;
+    at += length;
+    row = RE_ROW(to);
+    if (row == first_row)
+      fresh = at;
+    if (to & RE_LOOK) {
+      const IrisReForward *here = &t->forward[row[t->classes + 1]];
+      if (here->ends)
+        last = at;
+      if (here->len <= here->ends) /* nothing better can follow */
+        break;
+    }
+  }
+  if (last < 0)
+    return 0;
+
+  /* Back to where it starts. */
+  const IrisReSet *begin = &t->after[IRIS_RE_TABLE_STEPS];
+  int64_t first = last;
+  at = last;
+  row = t->begins.rows[0];
+  if (fresh > last)
+    fresh = last;
+  while (at > fresh) {
+    int length = 1, k = class_of[text[at - 1]];
+    if (k == t->classes)
+      k = re_class(t, re_decode_before(s->text, at, &length));
+    IrisReCell to = row[k];
+    if (to == RE_LOOK && !(to = re_backward_make(t, row, k)))
+      return -1;
+    at -= length;
+    row = RE_ROW(to);
+    if (to & RE_LOOK) {
+      const IrisReSet *here = &t->backward[row[t->classes + 1]];
+      if (set_empty(here))
+        break;
+      if (sets_meet(here, begin))
+        first = at;
+    }
+  }
+  *start = first;
+  *end = last;
+  return 1;
+}
+
 /* The first match that begins at `from` or later. */
 static int iris_re_next(IrisReSearch *s, int64_t from, int64_t *start,
                         int64_t *end) {
+  if (s->table) {
+    int there = re_table_next(s, from, start, end);
+    if (there >= 0)
+      return there;
+    re_table_free(s->table);
+    s->table = NULL;
+  }
   int found = 0;
   int64_t at = from;
   s->way_len = 0;
@@ -13983,7 +14443,8 @@ static char *iris_re_replace(const char *pattern, const char *str,
     replacement = "";
   iris_re_open(&s, pattern ? pattern : "", str ? str : "");
   size_t rlen = strlen(replacement);
-  size_t cap = (size_t)s.text_len + rlen + 1, len = 0;
+  /* Memory that is never written costs nothing: some room to grow. */
+  size_t cap = (size_t)s.text_len + (size_t)s.text_len / 4 + rlen + 32, len = 0;
   char *out = (char *)xmalloc(cap);
   while (iris_re_step(&s, &at, &start, &end)) {
     size_t before = (size_t)(start - kept);
@@ -13992,8 +14453,14 @@ static char *iris_re_replace(const char *pattern, const char *str,
       cap = need * 2;
       out = (char *)xrealloc(out, cap);
     }
-    memcpy(out + len, s.text + kept, before);
-    memcpy(out + len + before, replacement, rlen);
+    if (before <= 16 && kept + 16 <= s.text_len && len + 16 <= cap)
+      memcpy(out + len, s.text + kept, 16); /* one step for a short piece */
+    else
+      memcpy(out + len, s.text + kept, before);
+    if (rlen == 1)
+      out[len + before] = replacement[0];
+    else
+      memcpy(out + len + before, replacement, rlen);
     len += before + rlen;
     kept = end;
     if (!all)
