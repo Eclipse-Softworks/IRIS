@@ -6006,7 +6006,7 @@ static fn_sqlite3_bind_text p_sqlite3_bind_text = NULL;
 static fn_sqlite3_bind_double p_sqlite3_bind_double = NULL;
 static fn_sqlite3_bind_int64 p_sqlite3_bind_int64 = NULL;
 
-static int iris_load_sqlite3(void) {
+static int find_sqlite3(void) {
   if (p_sqlite3_open)
     return 1; // already loaded
 #ifdef _WIN32
@@ -6057,7 +6057,6 @@ static int iris_load_sqlite3(void) {
     return 0;
 #define LOAD(name) p_##name = (fn_##name)dlsym(sqlite3_lib, #name)
 #endif
-  LOAD(sqlite3_open);
   LOAD(sqlite3_close);
   LOAD(sqlite3_exec);
   LOAD(sqlite3_prepare_v2);
@@ -6073,16 +6072,31 @@ static int iris_load_sqlite3(void) {
   LOAD(sqlite3_bind_int64);
   LOAD(sqlite3_free);
   LOAD(sqlite3_errmsg);
+  LOAD(sqlite3_open);
 #undef LOAD
   return p_sqlite3_open ? 1 : 0;
+}
+
+/* Two threads may open their first database at the same moment. */
+static int iris_load_sqlite3(void) {
+  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&mu);
+  int found = find_sqlite3();
+  pthread_mutex_unlock(&mu);
+  return found;
 }
 
 /* The databases a program has open. A handle is a place in this table plus
  * one, never an address, so a closed or an invented handle fails like any other
  * database error. A place is not used again. A database that is closed while
- * another thread uses it goes when that thread is done. */
+ * another thread uses it goes when that thread is done.
+ *
+ * `turn` lets one thread at a time use a connection. SQLite can do that itself,
+ * but not every copy of it: the one in macOS is built without. It also keeps the
+ * text of an error until the thread that caused it has read it. */
 typedef struct {
   sqlite3 *conn;
+  pthread_mutex_t *turn;
   int users;
   int closed;
 } OpenDb;
@@ -6105,16 +6119,26 @@ static void db_failed_with(sqlite3 *conn) {
 }
 char *iris_db_error(void) { return xstrdup(db_failure); }
 
+static void db_forget(sqlite3 *conn, pthread_mutex_t *turn) {
+  p_sqlite3_close(conn);
+  pthread_mutex_destroy(turn);
+  free(turn);
+}
+
 static sqlite3 *db_acquire(int64_t handle) {
   sqlite3 *conn = NULL;
+  pthread_mutex_t *turn = NULL;
   db_failed("");
   pthread_mutex_lock(&open_dbs_mu);
   if (handle > 0 && handle <= open_dbs_len && !open_dbs[handle - 1].closed) {
     conn = open_dbs[handle - 1].conn;
+    turn = open_dbs[handle - 1].turn;
     open_dbs[handle - 1].users++;
   }
   pthread_mutex_unlock(&open_dbs_mu);
-  if (!conn)
+  if (conn)
+    pthread_mutex_lock(turn);
+  else
     db_failed(DB_NO_HANDLE);
   return conn;
 }
@@ -6123,13 +6147,15 @@ static void db_release(int64_t handle) {
   sqlite3 *last = NULL;
   pthread_mutex_lock(&open_dbs_mu);
   OpenDb *db = &open_dbs[handle - 1];
+  pthread_mutex_t *turn = db->turn;
+  pthread_mutex_unlock(turn);
   if (--db->users == 0 && db->closed) {
     last = db->conn;
     db->conn = NULL;
   }
   pthread_mutex_unlock(&open_dbs_mu);
   if (last)
-    p_sqlite3_close(last);
+    db_forget(last, turn);
 }
 
 int64_t iris_db_open(const char *path) {
@@ -6151,6 +6177,13 @@ int64_t iris_db_open(const char *path) {
     return 0;
   }
   int64_t handle = 0;
+  pthread_mutex_t *turn = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
+  if (!turn) {
+    db_failed("out of memory");
+    p_sqlite3_close(conn);
+    return 0;
+  }
+  pthread_mutex_init(turn, NULL);
   pthread_mutex_lock(&open_dbs_mu);
   if (open_dbs_len == open_dbs_cap) {
     int64_t cap = open_dbs_cap ? open_dbs_cap * 2 : 8;
@@ -6163,6 +6196,7 @@ int64_t iris_db_open(const char *path) {
   }
   if (open_dbs_len < open_dbs_cap) {
     open_dbs[open_dbs_len].conn = conn;
+    open_dbs[open_dbs_len].turn = turn;
     open_dbs[open_dbs_len].users = 0;
     open_dbs[open_dbs_len].closed = 0;
     handle = ++open_dbs_len;
@@ -6170,7 +6204,7 @@ int64_t iris_db_open(const char *path) {
   pthread_mutex_unlock(&open_dbs_mu);
   if (!handle) {
     db_failed("out of memory");
-    p_sqlite3_close(conn);
+    db_forget(conn, turn);
   }
   return handle;
 }
@@ -6329,6 +6363,7 @@ int64_t iris_db_exec_params(int64_t db, const char *sql, IrisList *params) {
 
 int64_t iris_db_close(int64_t db) {
   sqlite3 *last = NULL;
+  pthread_mutex_t *turn = NULL;
   int open = 0;
   pthread_mutex_lock(&open_dbs_mu);
   if (db > 0 && db <= open_dbs_len && !open_dbs[db - 1].closed) {
@@ -6336,13 +6371,14 @@ int64_t iris_db_close(int64_t db) {
     open_dbs[db - 1].closed = 1;
     if (open_dbs[db - 1].users == 0) {
       last = open_dbs[db - 1].conn;
+      turn = open_dbs[db - 1].turn;
       open_dbs[db - 1].conn = NULL;
     }
   }
   pthread_mutex_unlock(&open_dbs_mu);
   db_failed(open ? "" : DB_NO_HANDLE);
   if (last)
-    p_sqlite3_close(last);
+    db_forget(last, turn);
   return open ? 0 : -1;
 }
 
