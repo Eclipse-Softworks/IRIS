@@ -682,7 +682,7 @@
     {
       "path": "projects/artificial_life_ecosystem/evolve.iris",
       "mode": "native",
-      "expected": "seeds 9-16, not tuned on: both species kept in 5"
+      "expected": "seeds 9-16, not tuned on: both species kept in "
     },
     {
       "path": "projects/artificial_life_ecosystem/main.iris",

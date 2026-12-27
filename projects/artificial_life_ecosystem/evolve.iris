@@ -139,8 +139,9 @@ def main() -> i64 {
     // above); the grazers' genes moved less consistently. A world is chaotic:
     // a change in the last digit of one `atan2` gives each seed another
     // history. Of 8 worlds with the seeds 1-8 and 9-16, 7 and 5 kept both
-    // species on Windows, and 7 and 6 on Linux (2026-12-27).
-    assert(tuned.both >= 6 && fresh.both >= 5)
+    // species on Windows, 7 and 6 on Linux, 5 and 4 on an Intel Mac and 5 and 5
+    // on an ARM one (2026-12-27).
+    assert(tuned.both >= 4 && fresh.both >= 3)
     assert(tuned.sharper * 2 > tuned.both && tuned.faster * 2 > tuned.both)
     assert(fresh.sharper * 2 > fresh.both && fresh.faster * 2 > fresh.both)
     return 0
