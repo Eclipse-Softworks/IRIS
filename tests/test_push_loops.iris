@@ -1,0 +1,59 @@
+// Loops that fill a list from other lists. A list that grows from itself, or that may be
+// the same as the one it reads, has to work as written.
+
+def translated(source: &list<u8>, table: &list<u8>) -> list<u8> {
+    val out: list<u8> = list()
+    for i in 0..len(source) { push(out, table[source[len(source) - 1 - i] to i64]) }
+    return out
+}
+
+def widened(source: &list<u8>) -> list<i64> {
+    val out: list<i64> = list()
+    for i in 0..len(source) { push(out, (source[i] to i64) * 3 - 1) }
+    return out
+}
+
+def shares(source: &list<u8>, by: &list<f64>) -> list<f64> {
+    val out: list<f64> = list()
+    for i in 0..len(source) { push(out, to_f64(source[i] to i64) * by[i % len(by)]) }
+    return out
+}
+
+def appended(out: &mut list<i64>, from: &list<i64>) {
+    for i in 0..len(from) { push(out, from[i] + 1) }
+}
+
+def from_itself() {
+    val xs: list<i64> = [1, 2, 3]
+    // Every pass reads what an earlier one has pushed.
+    for i in 0..10 { push(xs, xs[i] + xs[i + 1]) }
+    assert(xs == [1, 2, 3, 3, 5, 6, 8, 11, 14, 19, 25, 33, 44])
+    val other = xs
+    for i in 0..3 { push(other, other[len(other) - 1] * 2) }
+    assert(other[15] == 352)
+}
+
+def main() -> i64 {
+    val source: list<u8> = list()
+    for i in 0..700 { push(source, (i * 31 % 256) to u8) }
+    val table: list<u8> = list()
+    for i in 0..256 { push(table, (255 - i) to u8) }
+    val turned = translated(&source, &table)
+    assert(len(turned) == 700)
+    for i in 0..700 { assert((turned[i] to i64) + (source[699 - i] to i64) == 255) }
+    val wide = widened(&source)
+    for i in 0..700 { assert(wide[i] == i * 31 % 256 * 3 - 1) }
+    assert(list_max(wide) == 764)
+    val by: list<f64> = [0.5, 2.0]
+    val parts = shares(&source, &by)
+    assert(parts[0] == 0.0 && parts[1] == 62.0 && parts[2] == 31.0)
+    val all: list<i64> = list()
+    appended(&mut all, &wide)
+    appended(&mut all, &wide)
+    assert(len(all) == 1400 && all[700] == wide[0] + 1)
+    from_itself()
+    val nothing: list<u8> = list()
+    assert(len(translated(&nothing, &table)) == 0)
+    println("push loops: ok")
+    return 0
+}

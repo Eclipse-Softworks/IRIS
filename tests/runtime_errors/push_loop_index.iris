@@ -1,0 +1,15 @@
+// expect: E0403 at 6:19
+// message: index 3 is out of bounds for length 3
+def copied(from: &list<u8>, n: i64) -> list<u8> {
+    val out: list<u8> = list()
+    for i in 0..n {
+        push(out, from[i])
+    }
+    return out
+}
+
+def main() -> i64 {
+    val from: list<u8> = [1, 2, 3]
+    println(len(copied(&from, 5)))
+    return 0
+}

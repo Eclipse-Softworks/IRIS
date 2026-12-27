@@ -306,6 +306,12 @@ fn needs_regular_code(func: &IrFunction, instr: &IrInstr) -> bool {
             ) || other_int(ty)
                 || func.value_type(*lhs).is_some_and(other_int)
         }
+        // A byte becomes a wider number without any check.
+        IrInstr::Cast {
+            from_ty: IrType::Scalar(DType::U8),
+            to_ty: IrType::Scalar(DType::I64 | DType::F64),
+            ..
+        } => false,
         IrInstr::Cast { from_ty, to_ty, .. } => other_int(from_ty) || other_int(to_ty),
         _ => false,
     }
@@ -2068,6 +2074,63 @@ pub(super) fn emit_diamond_speculative_arm(
     Ok((ov_acc, local_vals))
 }
 
+/// `dst = operand to to_ty`, for the numbers that the rewritten loops know.
+fn emit_scalar_cast(
+    out: &mut String,
+    dst: &str,
+    from_ty: &IrType,
+    from_s: &str,
+    to_ty: &IrType,
+    operand: &str,
+) -> Result<(), CodegenError> {
+    let to_s = llvm_type_complete(to_ty)?;
+    let from_float = matches!(from_s, "float" | "double");
+    let to_float = matches!(to_s.as_str(), "float" | "double");
+    let unsigned = matches!(
+        from_ty,
+        IrType::Scalar(DType::Bool | DType::U8 | DType::U32 | DType::U64 | DType::USize)
+    );
+    let op = if from_s == to_s {
+        "bitcast"
+    } else if from_float && !to_float {
+        writeln!(
+            out,
+            "  {dst} = call {to_s} @llvm.fptosi.sat.{to_s}.{from_s}({from_s} {operand})"
+        )?;
+        return Ok(());
+    } else if from_float {
+        if from_s == "float" {
+            "fpext"
+        } else {
+            "fptrunc"
+        }
+    } else if to_float {
+        if unsigned {
+            "uitofp"
+        } else {
+            "sitofp"
+        }
+    } else if bit_width(from_s) > bit_width(&to_s) {
+        "trunc"
+    } else if unsigned {
+        "zext"
+    } else {
+        "sext"
+    };
+    writeln!(out, "  {dst} = {op} {from_s} {operand} to {to_s}")?;
+    Ok(())
+}
+
+/// How a list keeps an element that is a plain number: the kind, and the type.
+fn list_number(ty: &IrType) -> Option<(u8, &'static str)> {
+    match ty {
+        IrType::Scalar(DType::I64) => Some((1, "i64")),
+        IrType::Scalar(DType::F64) => Some((2, "double")),
+        IrType::Scalar(DType::U8) => Some((3, "i8")),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CountedPushKind {
     I64,
@@ -2088,6 +2151,8 @@ pub(super) struct CountedPushLoopPlan {
     pub(super) inclusive: bool,
     pub(super) list_id: ValueId,
     pub(super) push_kind: CountedPushKind,
+    /// Lists that the loop reads, with the kind of their elements.
+    pub(super) lists_read: Vec<(ValueId, u8)>,
     pub(super) varying_params: Vec<usize>,
     pub(super) pre_args: Vec<ValueId>,
     pub(super) back_args: Vec<ValueId>,
@@ -2096,9 +2161,9 @@ pub(super) struct CountedPushLoopPlan {
     pub(super) gc_edge_exit: Option<GcEdgeExit>,
 }
 
-/// Find single-block counted `while` loops that push one `i64`/`f64` value per
-/// iteration with step `+1` on `iv` (plus optional scalar recurrences such as
-/// PRNG state), so preheader dispatch can reserve exact capacity once via
+/// Find single-block counted `while` loops that push one `i64`/`f64`/`u8` value
+/// per iteration with step `+1` on `iv` (plus optional scalar recurrences such as
+/// PRNG state, and reads of lists that cannot be the one that grows), so preheader dispatch can reserve exact capacity once via
 /// `@iris_list_reserve_push_fast` and execute a flat indexed LLVM store loop.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn find_counted_push_loops(
@@ -2116,13 +2181,24 @@ pub(super) fn find_counted_push_loops(
     let block_map: HashMap<BlockId, &crate::ir::IrBlock> =
         func.blocks().iter().map(|b| (b.id, b)).collect();
     let mut use_blocks: HashMap<ValueId, HashSet<BlockId>> = HashMap::new();
+    // Lists made here, and those that came in: no two of them are the same.
+    let mut made_here: HashSet<ValueId> = HashSet::new();
     for b in func.blocks() {
         for instr in &b.instrs {
             for op in instr.operands() {
                 use_blocks.entry(op).or_default().insert(b.id);
             }
+            if let IrInstr::ListNew { result, .. } = instr {
+                made_here.insert(*result);
+            }
         }
     }
+    let came_in: HashSet<ValueId> = func.blocks()[0].params.iter().map(|p| p.id).collect();
+    let never_the_same = |a: ValueId, b: ValueId| {
+        a != b
+            && ((made_here.contains(&a) && (made_here.contains(&b) || came_in.contains(&b)))
+                || (came_in.contains(&a) && made_here.contains(&b)))
+    };
 
     for pre_blk in func.blocks() {
         if panic_blocks.contains(&pre_blk.id)
@@ -2288,6 +2364,7 @@ pub(super) fn find_counted_push_loops(
         // Inspect body: scalar ConstInt/ConstFloat/ConstBool, pure scalar BinOp,
         // one invariant-list ListPush(i64|f64), and one +1 iv step.
         let mut push_info: Option<(ValueId, CountedPushKind)> = None;
+        let mut lists_read: Vec<(ValueId, u8)> = Vec::new();
         let mut step_result: Option<ValueId> = None;
         let mut body_ok = true;
         for ins in &body_blk.instrs[..body_blk.instrs.len() - 1] {
@@ -2295,6 +2372,25 @@ pub(super) fn find_counted_push_loops(
                 IrInstr::ConstInt { .. }
                 | IrInstr::ConstFloat { .. }
                 | IrInstr::ConstBool { .. } => {}
+                IrInstr::Cast { from_ty, to_ty, .. }
+                    if matches!((from_ty, to_ty), (IrType::Scalar(_), IrType::Scalar(_)))
+                        && !needs_regular_code(func, ins) => {}
+                IrInstr::ListGet {
+                    list,
+                    index,
+                    elem_ty,
+                    ..
+                } if is_invariant(*list)
+                    && emitted_types.get(list).map(|s| s.as_str()) == Some("ptr")
+                    && list_number(elem_ty).is_some()
+                    && (consts.contains_key(index)
+                        || emitted_types.get(index).map(|s| s.as_str()) == Some("i64")) =>
+                {
+                    let read = (*list, list_number(elem_ty).map_or(0, |n| n.0));
+                    if !lists_read.contains(&read) {
+                        lists_read.push(read);
+                    }
+                }
                 IrInstr::ListPush { list, value } => {
                     if push_info.is_some() || !is_invariant(*list) {
                         body_ok = false;
@@ -2382,7 +2478,9 @@ pub(super) fn find_counted_push_loops(
         let (Some((list_id, push_kind)), Some(iv_next_id)) = (push_info, step_result) else {
             continue;
         };
-        if back_args[iv_param_idx] != iv_next_id {
+        if back_args[iv_param_idx] != iv_next_id
+            || !lists_read.iter().all(|&(l, _)| never_the_same(l, list_id))
+        {
             continue;
         }
 
@@ -2516,6 +2614,7 @@ pub(super) fn find_counted_push_loops(
                 inclusive,
                 list_id,
                 push_kind,
+                lists_read,
                 varying_params,
                 pre_args: pre_args.clone(),
                 back_args: back_args.clone(),
@@ -2531,6 +2630,7 @@ pub(super) fn find_counted_push_loops(
 
 pub(super) fn emit_counted_push_loop(
     plan: &CountedPushLoopPlan,
+    raw_list_ctx: Option<&RawListWorkerCtx<'_>>,
     consts: &HashMap<ValueId, String>,
     emitted_types: &HashMap<ValueId, String>,
     func: &IrFunction,
@@ -2582,6 +2682,43 @@ pub(super) fn emit_counted_push_loop(
     )?;
 
     writeln!(out, "{fast_lbl}:")?;
+    // The lists it reads do not change meanwhile: one look at each is enough.
+    let mut read_from: HashMap<ValueId, (String, String)> = HashMap::new();
+    for &(list, kind) in &plan.lists_read {
+        if raw_list_ctx.is_some_and(|ctx| list == ctx.list_vid) {
+            read_from.insert(list, ("%__raw_data".to_owned(), "%__raw_len".to_owned()));
+            continue;
+        }
+        let ptr = val(list);
+        let id = next_id();
+        writeln!(out, "  %cprn_{id} = icmp ne ptr {ptr}, null")?;
+        writeln!(
+            out,
+            "  br i1 %cprn_{id}, label %cpush_there_{id}, label %{slow_lbl}, !prof !90008"
+        )?;
+        writeln!(out, "cpush_there_{id}:")?;
+        for (name, offset, ty, align) in [
+            ("kind", 40, "i8", 1),
+            ("len", 8, "i64", 8),
+            ("data", 32, "ptr", 8),
+        ] {
+            writeln!(
+                out,
+                "  %cpr{name}p_{id} = getelementptr inbounds i8, ptr {ptr}, i64 {offset}"
+            )?;
+            writeln!(
+                out,
+                "  %cpr{name}_{id} = load {ty}, ptr %cpr{name}p_{id}, align {align}, !tbaa !90004"
+            )?;
+        }
+        writeln!(out, "  %cprk_{id} = icmp eq i8 %cprkind_{id}, {kind}")?;
+        writeln!(
+            out,
+            "  br i1 %cprk_{id}, label %cpush_plain_{id}, label %{slow_lbl}, !prof !90008"
+        )?;
+        writeln!(out, "cpush_plain_{id}:")?;
+        read_from.insert(list, (format!("%cprdata_{id}"), format!("%cprlen_{id}")));
+    }
     let diff = format!("%cpdiff_{}", next_id());
     writeln!(out, "  {diff} = sub nsw i64 {limit_s}, {start_s}")?;
     let count = if plan.inclusive {
@@ -2752,6 +2889,46 @@ pub(super) fn emit_counted_push_loop(
                     };
                     writeln!(out, "  {dst} = {expr}")?;
                 }
+            }
+            IrInstr::Cast {
+                result,
+                operand,
+                from_ty,
+                to_ty,
+            } => {
+                let from_s = emitted_types
+                    .get(operand)
+                    .cloned()
+                    .or_else(|| llvm_type_complete(from_ty).ok())
+                    .unwrap_or_else(|| "i64".to_owned());
+                let dst = format!("%cp_v_{hid}_{}", result.0);
+                emit_scalar_cast(out, &dst, from_ty, &from_s, to_ty, &cp_val(*operand))?;
+            }
+            IrInstr::ListGet {
+                result,
+                list,
+                index,
+                elem_ty,
+            } => {
+                let (_, ety) = list_number(elem_ty).expect("checked when planned");
+                let (data, len) = &read_from[list];
+                let index = cp_val(*index);
+                let loc = plan.body_locs.get(i_idx).copied().unwrap_or(0);
+                let gp = format!("%cp_gp_{}", next_id());
+                writeln!(
+                    out,
+                    "  call void @__iris_chk_index(i64 {index}, i64 {len}, i64 {loc})"
+                )?;
+                writeln!(
+                    out,
+                    "  {gp} = getelementptr inbounds {ety}, ptr {data}, i64 {index}"
+                )?;
+                writeln!(
+                    out,
+                    "  %cp_v_{hid}_{} = load {ety}, ptr {gp}, align {}, !tbaa !90005",
+                    result.0,
+                    elem_align(ety)
+                )?;
             }
             IrInstr::ListPush { value, .. } => {
                 let ep = format!("%cp_ep_{}", next_id());
@@ -3825,150 +4002,102 @@ pub(super) fn emit_versioned_loop(
         Ok(())
     };
 
-    let emit_fast_block_instrs = |out: &mut String,
-                                  blk: &crate::ir::IrBlock,
-                                  gep_c: &mut u32|
-     -> Result<(), CodegenError> {
-        for (i_idx, instr) in blk.instrs[..blk.instrs.len() - 1].iter().enumerate() {
-            match instr {
-                IrInstr::ConstInt { .. }
-                | IrInstr::ConstFloat { .. }
-                | IrInstr::ConstBool { .. } => {}
-                IrInstr::ListGet {
-                    result,
-                    list,
-                    index,
-                    ..
-                } => {
-                    let acc = plan
-                        .accesses
-                        .iter()
-                        .find(|a| a.block_id == blk.id && a.instr_idx == i_idx && !a.is_set)
-                        .expect("versioned ListGet access entry");
-                    let (li, _) = list_slots[list];
-                    *gep_c += 1;
-                    let vp = format!("%fvp_{}", *gep_c);
-                    writeln!(
-                        out,
-                        "  {vp} = getelementptr inbounds {}, ptr %fast_raw_{hid}_{li}, i64 {}",
-                        acc.elem_llvm_ty,
-                        fval(*index)
-                    )?;
-                    writeln!(
-                        out,
-                        "  %fast_v_{hid}_{} = load {}, ptr {vp}, align {}, !tbaa !90005",
-                        result.0,
-                        acc.elem_llvm_ty,
-                        elem_align(acc.elem_llvm_ty)
-                    )?;
-                }
-                IrInstr::ListSet {
-                    list, index, value, ..
-                } => {
-                    let acc = plan
-                        .accesses
-                        .iter()
-                        .find(|a| a.block_id == blk.id && a.instr_idx == i_idx && a.is_set)
-                        .expect("versioned ListSet access entry");
-                    let (li, _) = list_slots[list];
-                    *gep_c += 1;
-                    let vp = format!("%fvp_{}", *gep_c);
-                    writeln!(
-                        out,
-                        "  {vp} = getelementptr inbounds {}, ptr %fast_raw_{hid}_{li}, i64 {}",
-                        acc.elem_llvm_ty,
-                        fval(*index)
-                    )?;
-                    writeln!(
-                        out,
-                        "  store {} {}, ptr {vp}, align {}, !tbaa !90005",
-                        acc.elem_llvm_ty,
-                        fval(acc.value.unwrap_or(*value)),
-                        elem_align(acc.elem_llvm_ty)
-                    )?;
-                }
-                IrInstr::Cast {
-                    result,
-                    operand,
-                    from_ty,
-                    to_ty,
-                } => {
-                    let from_s = emitted_types
-                        .get(operand)
-                        .cloned()
-                        .or_else(|| llvm_type_complete(from_ty).ok())
-                        .unwrap_or_else(|| "i64".to_owned());
-                    let to_s = llvm_type_complete(to_ty)?;
-                    let ov = fval(*operand);
-                    let is_ff = from_s == "float" || from_s == "double";
-                    let is_tf = to_s == "float" || to_s == "double";
-                    if from_s == to_s {
+    let emit_fast_block_instrs =
+        |out: &mut String, blk: &crate::ir::IrBlock, gep_c: &mut u32| -> Result<(), CodegenError> {
+            for (i_idx, instr) in blk.instrs[..blk.instrs.len() - 1].iter().enumerate() {
+                match instr {
+                    IrInstr::ConstInt { .. }
+                    | IrInstr::ConstFloat { .. }
+                    | IrInstr::ConstBool { .. } => {}
+                    IrInstr::ListGet {
+                        result,
+                        list,
+                        index,
+                        ..
+                    } => {
+                        let acc = plan
+                            .accesses
+                            .iter()
+                            .find(|a| a.block_id == blk.id && a.instr_idx == i_idx && !a.is_set)
+                            .expect("versioned ListGet access entry");
+                        let (li, _) = list_slots[list];
+                        *gep_c += 1;
+                        let vp = format!("%fvp_{}", *gep_c);
                         writeln!(
                             out,
-                            "  %fast_v_{hid}_{} = bitcast {from_s} {ov} to {to_s}",
-                            result.0
+                            "  {vp} = getelementptr inbounds {}, ptr %fast_raw_{hid}_{li}, i64 {}",
+                            acc.elem_llvm_ty,
+                            fval(*index)
                         )?;
-                    } else if !is_ff && is_tf {
-                        let unsigned_from = matches!(
-                            from_ty,
-                            IrType::Scalar(DType::U8 | DType::U32 | DType::U64 | DType::USize)
-                        );
-                        let f = if unsigned_from { "uitofp" } else { "sitofp" };
                         writeln!(
                             out,
-                            "  %fast_v_{hid}_{} = {f} {from_s} {ov} to {to_s}",
-                            result.0
-                        )?;
-                    } else if is_ff && !is_tf {
-                        writeln!(
-                            out,
-                            "  %fast_v_{hid}_{} = call {to_s} @llvm.fptosi.sat.{to_s}.{from_s}({from_s} {ov})",
-                            result.0
-                        )?;
-                    } else if is_ff && is_tf {
-                        let op = if from_s == "float" {
-                            "fpext"
-                        } else {
-                            "fptrunc"
-                        };
-                        writeln!(
-                            out,
-                            "  %fast_v_{hid}_{} = {op} {from_s} {ov} to {to_s}",
-                            result.0
-                        )?;
-                    } else {
-                        let bw_from = bit_width(&from_s);
-                        let bw_to = bit_width(&to_s);
-                        let op = if bw_from > bw_to { "trunc" } else { "sext" };
-                        writeln!(
-                            out,
-                            "  %fast_v_{hid}_{} = {op} {from_s} {ov} to {to_s}",
-                            result.0
+                            "  %fast_v_{hid}_{} = load {}, ptr {vp}, align {}, !tbaa !90005",
+                            result.0,
+                            acc.elem_llvm_ty,
+                            elem_align(acc.elem_llvm_ty)
                         )?;
                     }
-                }
-                IrInstr::BinOp {
-                    result,
-                    op,
-                    lhs,
-                    rhs,
-                    ty,
-                } => {
-                    emit_fast_scalar_binop(
-                        out,
-                        *result,
+                    IrInstr::ListSet {
+                        list, index, value, ..
+                    } => {
+                        let acc = plan
+                            .accesses
+                            .iter()
+                            .find(|a| a.block_id == blk.id && a.instr_idx == i_idx && a.is_set)
+                            .expect("versioned ListSet access entry");
+                        let (li, _) = list_slots[list];
+                        *gep_c += 1;
+                        let vp = format!("%fvp_{}", *gep_c);
+                        writeln!(
+                            out,
+                            "  {vp} = getelementptr inbounds {}, ptr %fast_raw_{hid}_{li}, i64 {}",
+                            acc.elem_llvm_ty,
+                            fval(*index)
+                        )?;
+                        writeln!(
+                            out,
+                            "  store {} {}, ptr {vp}, align {}, !tbaa !90005",
+                            acc.elem_llvm_ty,
+                            fval(acc.value.unwrap_or(*value)),
+                            elem_align(acc.elem_llvm_ty)
+                        )?;
+                    }
+                    IrInstr::Cast {
+                        result,
+                        operand,
+                        from_ty,
+                        to_ty,
+                    } => {
+                        let from_s = emitted_types
+                            .get(operand)
+                            .cloned()
+                            .or_else(|| llvm_type_complete(from_ty).ok())
+                            .unwrap_or_else(|| "i64".to_owned());
+                        let dst = format!("%fast_v_{hid}_{}", result.0);
+                        emit_scalar_cast(out, &dst, from_ty, &from_s, to_ty, &fval(*operand))?;
+                    }
+                    IrInstr::BinOp {
+                        result,
                         op,
-                        *lhs,
-                        *rhs,
+                        lhs,
+                        rhs,
                         ty,
-                        plan.wrap_add_iv_next && *result == plan.iv_next_id,
-                    )?;
+                    } => {
+                        emit_fast_scalar_binop(
+                            out,
+                            *result,
+                            op,
+                            *lhs,
+                            *rhs,
+                            ty,
+                            plan.wrap_add_iv_next && *result == plan.iv_next_id,
+                        )?;
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
-        Ok(())
-    };
+            Ok(())
+        };
 
     for instr in &hdr_blk.instrs[..hdr_blk.instrs.len() - 1] {
         if let IrInstr::BinOp {

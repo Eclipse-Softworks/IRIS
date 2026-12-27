@@ -3805,6 +3805,7 @@ fn emit_function_body(
                 if let Some(plan) = counted_push_loops.get(&block.id) {
                     emit_counted_push_loop(
                         plan,
+                        raw_list_ctx,
                         &consts,
                         &emitted_types,
                         func,
