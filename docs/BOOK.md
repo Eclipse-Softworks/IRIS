@@ -3674,7 +3674,7 @@ IRIS ships **66 embedded `.iris` modules** (**67** import names in `STDLIB_MODUL
 | **Desktop Native UI & Media** | `ui`, `ui_theme`, `ui_protocol`, `ui_layout`, `ui_motion`, `ui_icons`, `ui_widgets`, `ui_text`, `ui_views`, `ui_pickers`, `ui_document`, `ui_designer`, `ui_studio` |
 | **AI, ML, AD & Autonomy** | `adaptive`, `ais`, `dataset`, `llm`, `meta_learning`, `ml`, `nn`, `rl`, `stochastic`, `tensor` (`tensorx`), `uncertainty` |
 | **Data, Storage & Visualization** | `csv`, `dataframe`, `json`, `kv`, `sql`, `svg`, `table`, `termplot` |
-| **Collections, Strings & Core** | `bitset`, `buffer`, `collections`, `container`, `deque`, `fmt`, `heap`, `iter`, `log`, `math`, `queue`, `set`, `string`, `telemetry`, `testing`, `time`, `unicode` |
+| **Collections, Strings & Core** | `bigint`, `bitset`, `buffer`, `collections`, `container`, `deque`, `fmt`, `heap`, `iter`, `log`, `math`, `queue`, `set`, `string`, `telemetry`, `testing`, `time`, `unicode` |
 | **Systems, Networking & Hardware** | `async`, `crypto`, `ffi`, `fs`, `http`, `http_server`, `net`, `os`, `path`, `pcap`, `ros2`, `serial`, `tls` |
 | **Safety, Evolution & Reflection** | `evolve`, `meta`, `reflect`, `speculation` |
 

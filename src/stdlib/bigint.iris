@@ -1,0 +1,413 @@
+// src/stdlib/bigint.iris -- whole numbers of any size
+//
+// A number is its sign and its decimal digits in groups of nine, the lowest
+// group first. Zero has no groups, and the highest group is never 0, so equal
+// numbers are equal records.
+
+const GROUP: i64 = 1000000000
+
+/// A whole number of any size. Make one with `big` or `big_parse`.
+pub record BigInt { negative: bool, groups: list<i64> }
+
+// ---- Groups of digits, without a sign ----
+
+def without_leading_zeros(groups: list<i64>) -> list<i64> effect alloc {
+    while len(groups) > 0 && list_get(groups, len(groups) - 1) == 0 { list_pop(groups) }
+    return groups
+}
+
+/// -1, 0 or 1 for `a` smaller than, equal to or larger than `b`.
+def compare_groups(a: &list<i64>, b: &list<i64>) -> i64 effect alloc {
+    if len(a) != len(b) {
+        return if len(a) < len(b) { -1 } else { 1 }
+    }
+    var i = len(a) - 1
+    while i >= 0 {
+        val x = list_get(a, i)
+        val y = list_get(b, i)
+        if x != y {
+            return if x < y { -1 } else { 1 }
+        }
+        i = i - 1
+    }
+    return 0
+}
+
+def add_groups(a: &list<i64>, b: &list<i64>) -> list<i64> effect alloc {
+    val out: list<i64> = list()
+    val n = max(len(a), len(b))
+    var carry = 0
+    for i in 0..n {
+        val x = if i < len(a) { list_get(a, i) } else { 0 }
+        val y = if i < len(b) { list_get(b, i) } else { 0 }
+        val sum = x + y + carry
+        push(out, sum % GROUP)
+        carry = sum / GROUP
+    }
+    if carry > 0 { push(out, carry) }
+    return out
+}
+
+/// `a - b`, where `a` is not the smaller one.
+def subtract_groups(a: &list<i64>, b: &list<i64>) -> list<i64> effect alloc {
+    val out: list<i64> = list()
+    var borrow = 0
+    for i in 0..len(a) {
+        val y = if i < len(b) { list_get(b, i) } else { 0 }
+        var rest = list_get(a, i) - y - borrow
+        borrow = 0
+        if rest < 0 {
+            rest = rest + GROUP
+            borrow = 1
+        }
+        push(out, rest)
+    }
+    return without_leading_zeros(out)
+}
+
+/// `a` times a number from 0 to `GROUP - 1`, plus another one.
+def scale_groups(a: &list<i64>, by: i64, plus: i64) -> list<i64> effect alloc {
+    val out: list<i64> = list()
+    var carry = plus
+    for i in 0..len(a) {
+        val part = list_get(a, i) * by + carry
+        push(out, part % GROUP)
+        carry = part / GROUP
+    }
+    if carry > 0 { push(out, carry) }
+    return without_leading_zeros(out)
+}
+
+def multiply_groups(a: &list<i64>, b: &list<i64>) -> list<i64> effect alloc {
+    val out: list<i64> = list()
+    for _ in 0..len(a) + len(b) { push(out, 0) }
+    for i in 0..len(a) {
+        val x = list_get(a, i)
+        var carry = 0
+        for j in 0..len(b) {
+            val part = x * list_get(b, j) + list_get(out, i + j) + carry
+            list_set(out, i + j, part % GROUP)
+            carry = part / GROUP
+        }
+        list_set(out, i + len(b), carry)
+    }
+    return without_leading_zeros(out)
+}
+
+/// The quotient and the rest of a division by a number from 1 to `GROUP - 1`.
+def divide_by_one_group(a: &list<i64>, by: i64) -> (list<i64>, i64) effect alloc {
+    val out: list<i64> = list()
+    for _ in 0..len(a) { push(out, 0) }
+    var rest = 0
+    var i = len(a) - 1
+    while i >= 0 {
+        val part = rest * GROUP + list_get(a, i)
+        list_set(out, i, part / by)
+        rest = part % by
+        i = i - 1
+    }
+    return (without_leading_zeros(out), rest)
+}
+
+/// Long division, group by group (Knuth, The Art of Computer Programming 4.3.1, algorithm D).
+def divide_groups(a: &list<i64>, b: &list<i64>) -> (list<i64>, list<i64>) effect alloc {
+    val nothing: list<i64> = list()
+    if compare_groups(a, b) < 0 {
+        val rest: list<i64> = list()
+        for i in 0..len(a) { push(rest, list_get(a, i)) }
+        return (nothing, rest)
+    }
+    if len(b) == 1 {
+        val (quotient, rest) = divide_by_one_group(a, list_get(b, 0))
+        val last: list<i64> = list()
+        if rest > 0 { push(last, rest) }
+        return (quotient, last)
+    }
+    // With a high first group in the divisor, a guess from two groups is at most 2 too large.
+    val n = len(b)
+    val factor = GROUP / (list_get(b, n - 1) + 1)
+    val u = scale_groups(a, factor, 0)
+    val v = scale_groups(b, factor, 0)
+    while len(u) <= len(a) { push(u, 0) }
+    val top = list_get(v, n - 1)
+    val second = list_get(v, n - 2)
+    val steps = len(u) - n
+    val quotient: list<i64> = list()
+    for _ in 0..steps { push(quotient, 0) }
+    var at = steps - 1
+    while at >= 0 {
+        val high = list_get(u, at + n) * GROUP + list_get(u, at + n - 1)
+        var guess = high / top
+        var rest = high % top
+        while rest < GROUP
+            && (guess >= GROUP || guess * second > rest * GROUP + list_get(u, at + n - 2)) {
+            guess = guess - 1
+            rest = rest + top
+        }
+        var carry = 0
+        var borrow = 0
+        for i in 0..n {
+            val part = guess * list_get(v, i) + carry
+            carry = part / GROUP
+            var left = list_get(u, at + i) - part % GROUP - borrow
+            borrow = 0
+            if left < 0 {
+                left = left + GROUP
+                borrow = 1
+            }
+            list_set(u, at + i, left)
+        }
+        val left = list_get(u, at + n) - carry - borrow
+        list_set(u, at + n, left)
+        if left < 0 {
+            // The guess was one too large: add the divisor back.
+            guess = guess - 1
+            var over = 0
+            for i in 0..n {
+                val sum = list_get(u, at + i) + list_get(v, i) + over
+                list_set(u, at + i, sum % GROUP)
+                over = sum / GROUP
+            }
+            list_set(u, at + n, left + over)
+        }
+        list_set(quotient, at, guess)
+        at = at - 1
+    }
+    val (last, _) = divide_by_one_group(without_leading_zeros(u), factor)
+    return (without_leading_zeros(quotient), last)
+}
+
+def signed(negative: bool, groups: list<i64>) -> BigInt {
+    val some_groups = len(groups) > 0
+    return BigInt { negative: negative && some_groups, groups: groups }
+}
+
+// ---- Making and reading ----
+
+/// `n` as a number of any size.
+pub def big(n: i64) -> BigInt effect alloc {
+    val groups: list<i64> = list()
+    // Counted from below: the lowest `i64` has no positive counterpart.
+    var rest = if n > 0 { -n } else { n }
+    while rest != 0 {
+        push(groups, -(rest % GROUP))
+        rest = rest / GROUP
+    }
+    return BigInt { negative: n < 0, groups: groups }
+}
+
+/// The number that `text` writes in decimal digits, with `-` or `+` in front if
+/// it has a sign; `none` for anything else.
+pub def big_parse(text: &str) -> option<BigInt> effect alloc {
+    val signs = if starts_with(text, "-") || starts_with(text, "+") { 1 } else { 0 }
+    val n = len(text)
+    if n == signs {
+        return none
+    }
+    for i in signs..n {
+        val c = str_index(text, i)
+        if c < 48 || c > 57 {
+            return none
+        }
+    }
+    val groups: list<i64> = list()
+    var end = n
+    while end > signs {
+        var group = 0
+        for i in max(signs, end - 9)..end {
+            group = group * 10 + str_index(text, i) - 48
+        }
+        push(groups, group)
+        end = end - 9
+    }
+    return some(signed(starts_with(text, "-"), without_leading_zeros(groups)))
+}
+
+/// The number in decimal digits.
+pub def big_text(a: &BigInt) -> str effect alloc {
+    val n = len(a.groups)
+    if n == 0 {
+        return "0"
+    }
+    val parts: list<str> = list()
+    if a.negative { push(parts, "-") }
+    push(parts, to_str(list_get(a.groups, n - 1)))
+    var i = n - 2
+    while i >= 0 {
+        // A group in the middle keeps its zeros in front.
+        push(parts, slice(to_str(GROUP + list_get(a.groups, i)), 1, 10))
+        i = i - 1
+    }
+    return join(parts, "")
+}
+
+/// The number as an `i64`; `none` when it does not fit.
+pub def big_to_i64(a: &BigInt) -> option<i64> effect alloc {
+    if len(a.groups) > 3
+        || big_compare(a, &big(-9223372036854775807 - 1)) < 0
+        || big_compare(a, &big(9223372036854775807)) > 0 {
+        return none
+    }
+    var n = 0
+    var i = len(a.groups) - 1
+    while i >= 0 {
+        // Below zero, where the lowest `i64` is.
+        n = n * GROUP - list_get(a.groups, i)
+        i = i - 1
+    }
+    return some(if a.negative { n } else { -n })
+}
+
+// ---- Calculating ----
+
+/// -1, 0 or 1 for `a` smaller than, equal to or larger than `b`.
+pub def big_compare(a: &BigInt, b: &BigInt) -> i64 effect alloc {
+    if a.negative != b.negative {
+        return if a.negative { -1 } else { 1 }
+    }
+    val way = compare_groups(a.groups, b.groups)
+    return if a.negative { -way } else { way }
+}
+
+/// `a + b`.
+pub def big_add(a: &BigInt, b: &BigInt) -> BigInt effect alloc {
+    if a.negative == b.negative {
+        return signed(a.negative, add_groups(a.groups, b.groups))
+    }
+    if compare_groups(a.groups, b.groups) >= 0 {
+        return signed(a.negative, subtract_groups(a.groups, b.groups))
+    }
+    return signed(b.negative, subtract_groups(b.groups, a.groups))
+}
+
+/// `a - b`.
+pub def big_sub(a: &BigInt, b: &BigInt) -> BigInt effect alloc {
+    if a.negative != b.negative {
+        return signed(a.negative, add_groups(a.groups, b.groups))
+    }
+    if compare_groups(a.groups, b.groups) >= 0 {
+        return signed(a.negative, subtract_groups(a.groups, b.groups))
+    }
+    return signed(!a.negative, subtract_groups(b.groups, a.groups))
+}
+
+/// `a * b`.
+pub def big_mul(a: &BigInt, b: &BigInt) -> BigInt effect alloc {
+    return signed(a.negative != b.negative, multiply_groups(a.groups, b.groups))
+}
+
+/// The quotient, cut off towards zero, and the rest, which has the sign of `a`:
+/// the same rule as `/` and `%`. Stops the program when `b` is 0.
+pub def big_divmod(a: &BigInt, b: &BigInt) -> (BigInt, BigInt) effect alloc, throw {
+    if len(b.groups) == 0 { panic("division by zero") }
+    val (quotient, rest) = divide_groups(a.groups, b.groups)
+    return (signed(a.negative != b.negative, quotient), signed(a.negative, rest))
+}
+
+/// `a / b`, cut off towards zero. Stops the program when `b` is 0.
+pub def big_div(a: &BigInt, b: &BigInt) -> BigInt effect alloc, throw {
+    val (quotient, _) = big_divmod(a, b)
+    return quotient
+}
+
+/// `a % b`, with the sign of `a`. Stops the program when `b` is 0.
+pub def big_mod(a: &BigInt, b: &BigInt) -> BigInt effect alloc, throw {
+    val (_, rest) = big_divmod(a, b)
+    return rest
+}
+
+/// `-a`.
+pub def big_neg(a: &BigInt) -> BigInt effect alloc {
+    return signed(!a.negative, without_leading_zeros(add_groups(a.groups, list())))
+}
+
+/// `a` without its sign.
+pub def big_abs(a: &BigInt) -> BigInt effect alloc {
+    return signed(false, add_groups(a.groups, list()))
+}
+
+/// `a` multiplied by itself `n` times; 1 for `n` = 0. Stops the program when `n` is below 0.
+pub def big_pow(a: &BigInt, n: i64) -> BigInt effect alloc, throw {
+    if n < 0 { panic("big_pow: the exponent is below 0") }
+    var out = big(1)
+    var square = big_mul(a, &big(1))
+    var left = n
+    while left > 0 {
+        if left % 2 == 1 {
+            out = big_mul(&out, &square)
+        }
+        left = left / 2
+        if left > 0 {
+            square = big_mul(&square, &square)
+        }
+    }
+    return out
+}
+
+/// The largest number that divides both; 0 when both are 0.
+pub def big_gcd(a: &BigInt, b: &BigInt) -> BigInt effect alloc, throw {
+    var x = big_abs(a)
+    var y = big_abs(b)
+    while len(y.groups) > 0 {
+        val rest = big_mod(&x, &y)
+        x = y
+        y = rest
+    }
+    return x
+}
+
+/// The square root, rounded down. Stops the program when `a` is below 0.
+pub def big_sqrt(a: &BigInt) -> BigInt effect alloc, throw {
+    if a.negative { panic("big_sqrt: the number is below 0") }
+    if len(a.groups) == 0 {
+        return big(0)
+    }
+    // Newton's method from above: each step halves the distance at least.
+    var root = big_pow(&big(10), (len(big_text(a)) + 1) / 2)
+    loop {
+        val next = big_div(&big_add(&root, &big_div(a, &root)), &big(2))
+        if big_compare(&next, &root) >= 0 {
+            return root
+        }
+        root = next
+    }
+}
+
+impl Add for BigInt {
+    def add(self: BigInt, other: BigInt) -> BigInt effect alloc {
+        return big_add(&self, &other)
+    }
+}
+
+impl Sub for BigInt {
+    def sub(self: BigInt, other: BigInt) -> BigInt effect alloc {
+        return big_sub(&self, &other)
+    }
+}
+
+impl Mul for BigInt {
+    def mul(self: BigInt, other: BigInt) -> BigInt effect alloc {
+        return big_mul(&self, &other)
+    }
+}
+
+impl Div for BigInt {
+    def div(self: BigInt, other: BigInt) -> BigInt effect alloc, throw {
+        return big_div(&self, &other)
+    }
+}
+
+impl Ord for BigInt {
+    def lt(self: BigInt, other: BigInt) -> bool effect alloc {
+        return big_compare(&self, &other) < 0
+    }
+    def le(self: BigInt, other: BigInt) -> bool effect alloc {
+        return big_compare(&self, &other) <= 0
+    }
+    def gt(self: BigInt, other: BigInt) -> bool effect alloc {
+        return big_compare(&self, &other) > 0
+    }
+    def ge(self: BigInt, other: BigInt) -> bool effect alloc {
+        return big_compare(&self, &other) >= 0
+    }
+}

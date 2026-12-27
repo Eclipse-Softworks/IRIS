@@ -63,7 +63,7 @@ IRIS unifies those layers around one frontend, one SSA IR, and explicit safety b
 
 ---
 
-## Standard Library (51 Modules)
+## Standard Library (68 Modules)
 
 Import any standard library module with `bring std.<module>`. Full API details are in [docs/stdlib-reference.md](docs/stdlib-reference.md).
 
@@ -71,7 +71,7 @@ Import any standard library module with `bring std.<module>`. Full API details a
 | --- | --- |
 | **AI, ML & Autonomy** | `adaptive`, `ais`, `llm`, `meta_learning`, `ml`, `nn`, `rl`, `stochastic`, `tensor`, `uncertainty` |
 | **Data, Math & Visualization** | `csv`, `dataframe`, `dataset`, `json`, `kv`, `math`, `sql`, `svg`, `table`, `termplot` |
-| **Collections & Core** | `bitset`, `buffer`, `collections`, `container`, `deque`, `fmt`, `heap`, `iter`, `log`, `queue`, `set`, `string`, `testing`, `time`, `unicode` |
+| **Collections & Core** | `bigint`, `bitset`, `buffer`, `collections`, `container`, `deque`, `fmt`, `heap`, `iter`, `log`, `queue`, `set`, `string`, `testing`, `time`, `unicode` |
 | **Systems, Networking & Robotics** | `async`, `crypto`, `ffi`, `fs`, `http`, `http_server`, `net`, `os`, `path`, `pcap`, `ros2`, `serial`, `tls` |
 | **Reflection & Safety** | `meta`, `reflect`, `speculation` |
 

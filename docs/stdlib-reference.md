@@ -826,6 +826,38 @@ are ignored, and any thread may use it. `OwnedLib` and `OwnedCell` close and fre
 
 ---
 
+## bigint
+
+Whole numbers of any size, for what does not fit in an `i64`.
+
+```iris
+bring std.bigint
+
+def main() -> i64 {
+    var product = big(1)
+    for i in 1..31 { product = product * big(i) }
+    println(big_text(&product))       // 265252859812191058636308480000000
+    val a = unwrap(big_parse("123456789012345678901234567890"))
+    val (quotient, rest) = big_divmod(&a, &big(97))
+    assert(quotient * big(97) + rest == a)
+    assert(big_text(&big_pow(&big(2), 100)) == "1267650600228229401496703205376")
+    return 0
+}
+```
+
+- **Making and reading:** `big` takes an `i64` and `big_parse` decimal digits, with `none` for anything else.
+  `big_text` gives the digits, and `big_to_i64` the number if it fits.
+- **Calculating:** `+`, `-`, `*` and `/`, or `big_add`, `big_sub`, `big_mul` and `big_div`, which borrow their numbers.
+  There is no `%` for it: use `big_mod`, or `big_divmod` for the quotient and the rest at once. Both follow the rule
+  of `/` and `%` for `i64`: the quotient is cut off towards zero, and the rest has the sign of the first number.
+  Dividing by zero stops the program.
+- **Comparing:** `==`, `<` and the others, so `list_sort` works too, and `big_compare`.
+- **More:** `big_pow`, `big_gcd`, `big_sqrt` (rounded down), `big_neg` and `big_abs`.
+- **Speed:** a product or a quotient takes time in proportion to the digits of the one number times those of the
+  other. That is fine for some thousands of digits, but not for millions.
+
+**Functions:** `big`, `big_parse`, `big_text`, `big_to_i64`, `big_compare`, `big_add`, `big_sub`, `big_mul`, `big_divmod`, `big_div`, `big_mod`, `big_neg`, `big_abs`, `big_pow`, `big_gcd`, `big_sqrt`
+
 ## telemetry
 
 How long things take, how often they happen, and what the program uses of the computer.

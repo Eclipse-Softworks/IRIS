@@ -241,6 +241,24 @@ std.async pub def select_first [ T ] ( channels : & list < chan < T > > ) -> i64
 std.async pub def sleep ( ms : i64 ) -> bool effect time
 std.async pub def task_group_cancelled ( group : task_group ) -> bool effect thread
 std.async pub def try_recv [ T ] ( ch : chan < T > ) -> option < T > effect alloc , thread
+std.bigint
+std.bigint pub def big ( n : i64 ) -> BigInt effect alloc
+std.bigint pub def big_abs ( a : & BigInt ) -> BigInt effect alloc
+std.bigint pub def big_add ( a : & BigInt , b : & BigInt ) -> BigInt effect alloc
+std.bigint pub def big_compare ( a : & BigInt , b : & BigInt ) -> i64 effect alloc
+std.bigint pub def big_div ( a : & BigInt , b : & BigInt ) -> BigInt effect alloc , throw
+std.bigint pub def big_divmod ( a : & BigInt , b : & BigInt ) -> ( BigInt , BigInt ) effect alloc , throw
+std.bigint pub def big_gcd ( a : & BigInt , b : & BigInt ) -> BigInt effect alloc , throw
+std.bigint pub def big_mod ( a : & BigInt , b : & BigInt ) -> BigInt effect alloc , throw
+std.bigint pub def big_mul ( a : & BigInt , b : & BigInt ) -> BigInt effect alloc
+std.bigint pub def big_neg ( a : & BigInt ) -> BigInt effect alloc
+std.bigint pub def big_parse ( text : & str ) -> option < BigInt > effect alloc
+std.bigint pub def big_pow ( a : & BigInt , n : i64 ) -> BigInt effect alloc , throw
+std.bigint pub def big_sqrt ( a : & BigInt ) -> BigInt effect alloc , throw
+std.bigint pub def big_sub ( a : & BigInt , b : & BigInt ) -> BigInt effect alloc
+std.bigint pub def big_text ( a : & BigInt ) -> str effect alloc
+std.bigint pub def big_to_i64 ( a : & BigInt ) -> option < i64 > effect alloc
+std.bigint pub record BigInt { negative : bool , groups : list < i64 > }
 std.bitset
 std.bitset pub def bitset_clone ( bs : & list < i64 > ) -> list < i64 > effect alloc
 std.bitset pub def bitset_create ( ) -> list < i64 > effect alloc

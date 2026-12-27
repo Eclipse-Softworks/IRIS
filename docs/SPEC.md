@@ -1544,6 +1544,7 @@ the diff and any required migration before updating `docs/stdlib-api.txt`.
 | `std.stochastic` | `normal`, `brownian_path`, `gbm_path` |
 | `std.crypto` | `sha256`, `uuid`, `hex_encode`, `hex_decode` |
 | `std.ffi` | `lib_open`, `lib_has`, `call_*`, `c_call_*`, cells (`out_*`), `OwnedLib`, `OwnedCell`, `py_*`, `rust_*` |
+| `std.bigint` | whole numbers of any size: `big`, `big_parse`, `big_text`, the operators `+ - * /` and `<`, `big_divmod`, `big_pow`, `big_gcd`, `big_sqrt` |
 | `std.telemetry` | `clock_ms`, meters with percentiles, rates, processor time and memory of the program |
 | `std.os` | `env_get`, `env_set`, `exec_cmd`, `pid`, `exit_code` |
 | `std.testing` | `assert_eq`, `assert_ne`, `assert_true`, `assert_false`, `assert_str_eq` |
