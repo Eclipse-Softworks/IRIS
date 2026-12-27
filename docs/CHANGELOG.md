@@ -32,6 +32,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 - **Linux packages are built on Ubuntu 22.04** and need glibc 2.35 or newer. Built on GitHub's newest Ubuntu they would not have started on 24.04.
 - **`iris evolve-serve --live-sandbox` keeps its workers on Linux.** After an upgrade the new worker was ended with the request that had started it.
 - **`ffi_open("../lib/..")` works in the interpreter too,** as in native code, unless a security policy is in force.
+- **Several threads can use one database on every system.** On macOS a native program could crash, because the SQLite there leaves the locking to its callers. On all systems `db_error()` could give a thread the error of another one. Two threads that opened their first database at the same moment could also crash.
+- **`process_usage()` gives a peak that is never below the memory in use,** also on Linux.
 - **`std.bigint` is new:** whole numbers of any size, with `+`, `-`, `*`, `/` and `<`, powers, the greatest common divisor and the square root. See the [reference](stdlib-reference.md#bigint).
 - **`atomic` holds every type of number,** and `atomic_add` stops with E0409 when a sum does not fit.
 - **Line charts have axes:** grid lines at round values, x values, and `x_label` for their name.

@@ -169,8 +169,7 @@ pub copy record ProcessUsage {
     peak_memory_bytes: i64 = 0,
 }
 
-/// Asks the system. `none` where it cannot be asked. Written for Windows, Linux
-/// and macOS; it has run on Windows only.
+/// Asks the system. `none` where it cannot be asked. For Windows, Linux and macOS.
 pub def process_usage() -> option<ProcessUsage> effect ffi, alloc, env, time, fs {
     val now = clock_ms()
     val kernel = OwnedLib { handle: lib_open("kernel32.dll") }
@@ -212,6 +211,15 @@ pub def process_usage() -> option<ProcessUsage> effect ffi, alloc, env, time, fs
     val linux = OwnedLib { handle: lib_open("libc.so.6") }
     val mac = OwnedLib { handle: if linux.handle != 0 { 0 } else { lib_open("/usr/lib/libSystem.B.dylib") } }
     val system = if linux.handle != 0 { linux.handle } else { mac.handle }
+    // Before the peak: the memory still grows in between.
+    var memory = 0
+    if linux.handle != 0 {
+        // The second number counts pages.
+        val parts = split(read_text("/proc/self/statm") ?? "", " ")
+        if len(parts) > 1 {
+            memory = (parse_i64(parts[1]) ?? 0) * (c_call_i32(system, "getpagesize", &list()) ?? 0)
+        }
+    }
     val asked = c_call_i32(system, "getrusage", &list(CArg.Int(0), CArg.Int(c.cell)))
     if (asked ?? -1) != 0 {
         return none()
@@ -221,21 +229,14 @@ pub def process_usage() -> option<ProcessUsage> effect ffi, alloc, env, time, fs
     val cpu = to_f64(out_i64(c.cell, 0) + out_i64(c.cell, 2)) * 1000.0
         + to_f64(out_i32(c.cell, 2) + out_i32(c.cell, 6)) / 1000.0
     val peak = out_i64(c.cell, 4) * (if linux.handle != 0 { 1024 } else { 1 })
-    var memory = 0
-    if linux.handle != 0 {
-        // The second number counts pages.
-        val parts = split(read_text("/proc/self/statm") ?? "", " ")
-        if len(parts) > 1 {
-            memory = (parse_i64(parts[1]) ?? 0) * (c_call_i32(system, "getpagesize", &list()) ?? 0)
-        }
-    }
     return some(
         ProcessUsage {
             at_ms: now,
             cpu_ms: cpu,
             cores: thread_count(),
             memory_bytes: memory,
-            peak_memory_bytes: peak,
+            // Linux counts the two apart, so the peak can be a few pages behind.
+            peak_memory_bytes: max(peak, memory),
         },
     )
 }
