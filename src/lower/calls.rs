@@ -1508,7 +1508,34 @@ impl<'m> Lowerer<'m> {
                     span,
                 ));
             }
-            let (operand, _) = self.lower_expr(&args[0])?;
+            let (operand, ty) = self.lower_expr(&args[0])?;
+            if callee.name == "eprintln" {
+                let text = if ty == IrType::Str {
+                    operand
+                } else {
+                    let text = self.builder.fresh_value();
+                    self.builder.push_instr(
+                        IrInstr::ValueToStr {
+                            result: text,
+                            operand,
+                        },
+                        Some(IrType::Str),
+                    );
+                    text
+                };
+                let result = self.builder.fresh_value();
+                let result_ty = IrType::Scalar(DType::I64);
+                self.builder.push_instr(
+                    IrInstr::BuiltinCall {
+                        result,
+                        name: "eprint_line".to_owned(),
+                        args: vec![text],
+                        result_ty: result_ty.clone(),
+                    },
+                    Some(result_ty.clone()),
+                );
+                return Ok((result, result_ty));
+            }
             self.builder.push_instr(IrInstr::Print { operand }, None);
             // Return a dummy i64 0 as the "unit" value.
             let dummy = self.builder.fresh_value();

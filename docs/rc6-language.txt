@@ -476,6 +476,7 @@ effects ed25519_sign alloc
 effects ed25519_verify alloc
 effects env_get alloc, env
 effects env_set env
+effects eprint_line io
 effects eprintln io
 effects err alloc
 effects eval alloc, reflect

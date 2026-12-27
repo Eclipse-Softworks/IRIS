@@ -1352,6 +1352,7 @@ pub(super) fn emit_runtime_declares(out: &mut String, dso_local: bool) -> Result
         "declare ptr @iris_file_read_bytes(ptr)",
         "declare ptr @iris_input_bytes()",
         "declare i64 @iris_output_bytes(ptr)",
+        "declare i64 @iris_eprint_line(ptr)",
         "declare ptr @iris_text_bytes(ptr)",
         "declare ptr @iris_bytes_text(ptr)",
         "declare i64 @iris_str_count(ptr, ptr)",

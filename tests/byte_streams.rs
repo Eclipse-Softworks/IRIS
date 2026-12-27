@@ -49,6 +49,41 @@ fn run(native: bool, input: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn eprintln_writes_to_standard_error() {
+    let dir = std::env::temp_dir().join(format!("iris_eprintln_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("eprintln.iris");
+    std::fs::write(
+        &file,
+        "def main() -> i64 {\n    println(\"to one\")\n    eprintln(\"to the other\")\n    \
+         eprintln([1, 2])\n    return 0\n}\n",
+    )
+    .unwrap();
+    for native in [true, false] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_iris"));
+        if native {
+            command.arg("run").env_remove("IRIS_FORCE_INTERP");
+        } else {
+            command
+                .args(["--emit", "eval"])
+                .env("IRIS_FORCE_INTERP", "1");
+        }
+        let output = command.arg(&file).output().unwrap();
+        let out = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+        let err = String::from_utf8_lossy(&output.stderr).replace('\r', "");
+        assert!(
+            out.starts_with("to one\n") && !out.contains("other"),
+            "native {native}: {out}"
+        );
+        assert!(
+            err.contains("to the other\n[1, 2]\n"),
+            "native {native}: {err}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn bytes_come_through_unchanged() {
     // More than one buffer full, with every byte there is.
     let mut input = b"one\r\ntwo\n\0three\x1a\xff\xfe\r".to_vec();

@@ -177,6 +177,7 @@ impl EffectRegistry {
                 "term_cols",
                 "iris_output_bytes",
                 "output_bytes",
+                "eprint_line",
             ],
             EffectRow::from_strs(&["io"]),
         );
