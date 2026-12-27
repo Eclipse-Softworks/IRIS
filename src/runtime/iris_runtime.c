@@ -3355,6 +3355,8 @@ static void iris_tx_record_map(IrisMap *map) {
       IrisMapEntry *copy = xcalloc(1, sizeof(*copy));
       copy->key = xstrdup(entry->key);
       copy->hash = entry->hash;
+      copy->has_number = entry->has_number;
+      copy->number = entry->number;
       copy->is_inline_i64 = entry->is_inline_i64;
       copy->inline_i64 = entry->inline_i64;
       copy->val = entry->val;
@@ -4514,6 +4516,57 @@ static size_t hash_str(const char *s) {
   h ^= h >> 30;
   return (size_t)h;
 }
+static size_t hash_number(int64_t key) {
+  uint64_t h = (uint64_t)key;
+  h = (h ^ (h >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+  h = (h ^ (h >> 27)) * UINT64_C(0x94d049bb133111eb);
+  return (size_t)(h ^ (h >> 31));
+}
+/* The number that `text` writes the way `iris_value_to_str` writes one. */
+static int number_of_text(const char *text, int64_t *out) {
+  int below = *text == '-';
+  const char *p = text + below;
+  uint64_t most = (uint64_t)INT64_MAX + (uint64_t)below, n = 0;
+  if (!*p || (*p == '0' && (p[1] || below)))
+    return 0;
+  for (; *p; p++) {
+    if (*p < '0' || *p > '9')
+      return 0;
+    uint64_t digit = (uint64_t)(*p - '0');
+    if (n > (most - digit) / 10)
+      return 0;
+    n = n * 10 + digit;
+  }
+  *out = below ? (int64_t)(0 - n) : (int64_t)n;
+  return 1;
+}
+/* A map with whole numbers as keys finds an entry by the number, without
+ * writing its text. A key can still come as text, or be too large for an
+ * `int64_t`: this gives such an entry the same place on every way. */
+static size_t map_text_hash(const IrisMap *m, const char *key) {
+  int64_t number;
+  return m->key_order == IRIS_KEYS_INTEGER && number_of_text(key, &number)
+             ? hash_number(number)
+             : hash_str(key);
+}
+static int map_number_key(const IrisMap *m, const IrisVal *key, int64_t *out) {
+  if (!m || !key || m->key_order != IRIS_KEYS_INTEGER)
+    return 0;
+  if (key->tag == IRIS_TAG_I64 || (key->tag == IRIS_TAG_U64 && key->i64 >= 0))
+    *out = key->i64;
+  else if (key->tag == IRIS_TAG_I32)
+    *out = key->i32;
+  else
+    return 0;
+  return 1;
+}
+static IrisMapEntry *map_find_number(const IrisMap *m, int64_t number) {
+  size_t hash = hash_number(number);
+  IrisMapEntry *e = m->buckets[hash & (m->n_buckets - 1)];
+  while (e && !(e->has_number && e->number == number))
+    e = e->next;
+  return e;
+}
 
 static void iris_map_box_entry(IrisMapEntry *e) {
   int shared = iris_mt_active();
@@ -4573,7 +4626,7 @@ int64_t iris_map_note_key(IrisMap *m, const char *key_str, IrisVal *key) {
   iris_retain(key);
   if (m && key_str) {
     coll_lock();
-    size_t hash = hash_str(key_str);
+    size_t hash = map_text_hash(m, key_str);
     IrisMapEntry *e = m->buckets[hash & (m->n_buckets - 1)];
     while (e && (e->hash != hash || strcmp(e->key, key_str) != 0))
       e = e->next;
@@ -4586,12 +4639,23 @@ int64_t iris_map_note_key(IrisMap *m, const char *key_str, IrisVal *key) {
   iris_release(key);
   return 0;
 }
+/* An entry for `key` that is in no bucket yet and has no value. */
+static IrisMapEntry *map_new_entry(const IrisMap *m, const char *key, size_t hash) {
+  size_t size = strlen(key) + 1;
+  IrisMapEntry *e = xcalloc(1, sizeof(IrisMapEntry) + size);
+  e->key = (char *)(e + 1);
+  memcpy(e->key, key, size);
+  e->hash = hash;
+  e->has_number =
+      m->key_order == IRIS_KEYS_INTEGER && number_of_text(key, &e->number);
+  return e;
+}
 void iris_map_set_str(IrisMap *m, const char *key_in, IrisVal *val) {
   if (!m || !key_in)
     return;
   iris_tx_record_map(m);
   coll_lock();
-  size_t hash = hash_str(key_in);
+  size_t hash = map_text_hash(m, key_in);
   size_t h = hash & (m->n_buckets - 1);
   for (IrisMapEntry *e = m->buckets[h]; e; e = e->next) {
     if (e->hash == hash && strcmp(e->key, key_in) == 0) {
@@ -4610,12 +4674,7 @@ void iris_map_set_str(IrisMap *m, const char *key_in, IrisVal *val) {
     iris_map_grow(m);
     h = hash & (m->n_buckets - 1);
   }
-  size_t key_len = strlen(key_in);
-  IrisMapEntry *e = xmalloc(sizeof(IrisMapEntry) + key_len + 1);
-  char *kbuf = (char *)(e + 1);
-  memcpy(kbuf, key_in, key_len + 1);
-  e->key = kbuf;
-  e->hash = hash;
+  IrisMapEntry *e = map_new_entry(m, key_in, hash);
   e->inline_i64 = 0;
   e->is_inline_i64 = 0;
   e->key_val = NULL;
@@ -4632,7 +4691,7 @@ void iris_map_set_str_i64(IrisMap *m, const char *key_in, int64_t val) {
     return;
   if (!iris_tx_top) {
     coll_lock();
-    size_t hash = hash_str(key_in);
+    size_t hash = map_text_hash(m, key_in);
     size_t h = hash & (m->n_buckets - 1);
     for (IrisMapEntry *e = m->buckets[h]; e; e = e->next) {
       if (e->hash == hash && strcmp(e->key, key_in) == 0) {
@@ -4654,12 +4713,7 @@ void iris_map_set_str_i64(IrisMap *m, const char *key_in, int64_t val) {
       iris_map_grow(m);
       h = hash & (m->n_buckets - 1);
     }
-    size_t key_len = strlen(key_in);
-    IrisMapEntry *e = xmalloc(sizeof(IrisMapEntry) + key_len + 1);
-    char *kbuf = (char *)(e + 1);
-    memcpy(kbuf, key_in, key_len + 1);
-    e->key = kbuf;
-    e->hash = hash;
+    IrisMapEntry *e = map_new_entry(m, key_in, hash);
     e->key_val = NULL;
     e->val = NULL;
     e->inline_i64 = val;
@@ -4675,7 +4729,7 @@ void iris_map_set_str_i64(IrisMap *m, const char *key_in, int64_t val) {
 int iris_map_get_str_i64(IrisMap *m, const char *key_in, int64_t *out_val) {
   if (!m || !key_in || !out_val)
     return 0;
-  size_t hash = hash_str(key_in);
+  size_t hash = map_text_hash(m, key_in);
   size_t h = hash & (m->n_buckets - 1);
   for (IrisMapEntry *e = m->buckets[h]; e; e = e->next) {
     if (e->hash == hash && strcmp(e->key, key_in) == 0) {
@@ -4692,7 +4746,84 @@ int iris_map_get_str_i64(IrisMap *m, const char *key_in, int64_t *out_val) {
   }
   return 0;
 }
+/* The entry of `number`, a new one if there is none. The caller holds the lock. */
+static IrisMapEntry *map_entry_of_number(IrisMap *m, int64_t number) {
+  IrisMapEntry *e = map_find_number(m, number);
+  if (e)
+    return e;
+  char text[24];
+  snprintf(text, sizeof text, "%" PRId64, number);
+  if ((m->len + 1) * 4 >= m->n_buckets * 3)
+    iris_map_grow(m);
+  e = map_new_entry(m, text, hash_number(number));
+  size_t h = e->hash & (m->n_buckets - 1);
+  e->next = m->buckets[h];
+  m->buckets[h] = e;
+  m->len++;
+  return e;
+}
+void iris_map_set_i64_i64(IrisMap *m, int64_t key, int64_t val) {
+  if (!m)
+    return;
+  if (iris_tx_top || m->key_order != IRIS_KEYS_INTEGER) {
+    IrisVal *boxed = iris_box_i64(key);
+    iris_retain(boxed);
+    iris_map_set(m, boxed, iris_box_i64(val));
+    iris_release(boxed);
+    return;
+  }
+  coll_lock();
+  IrisMapEntry *e = map_entry_of_number(m, key);
+  IrisVal *before = e->val;
+  e->val = NULL;
+  e->inline_i64 = val;
+  e->is_inline_i64 = 1;
+  coll_unlock();
+  if (before)
+    iris_release(before);
+}
+int iris_map_get_i64_i64(IrisMap *m, int64_t key, int64_t *out_val) {
+  if (!m || !out_val)
+    return 0;
+  if (m->key_order != IRIS_KEYS_INTEGER) {
+    char text[24];
+    snprintf(text, sizeof text, "%" PRId64, key);
+    return iris_map_get_str_i64(m, text, out_val);
+  }
+  IrisMapEntry *e = map_find_number(m, key);
+  if (!e)
+    return 0;
+  if (IRIS_READ_FLAG(&e->is_inline_i64))
+    *out_val = e->inline_i64;
+  else if (e->val && e->val->tag == IRIS_TAG_I64)
+    *out_val = e->val->i64;
+  else
+    return 0;
+  return 1;
+}
 void iris_map_set(IrisMap *m, IrisVal *key, IrisVal *val) {
+  int64_t number;
+  if (map_number_key(m, key, &number)) {
+    /* A number as value is kept in the entry itself, but not in a
+     * transaction, as in `iris_map_set_str_i64`. */
+    int plain = val && val->tag == IRIS_TAG_I64 && !iris_tx_top;
+    if (val)
+      iris_retain(val);
+    iris_tx_record_map(m);
+    coll_lock();
+    IrisMapEntry *e = map_entry_of_number(m, number);
+    IrisVal *before = e->val;
+    e->val = plain ? NULL : val;
+    e->inline_i64 = plain ? val->i64 : 0;
+    e->is_inline_i64 = (uint8_t)plain;
+    coll_unlock();
+    if (before)
+      iris_release(before);
+    /* A box that nothing else holds goes with this. */
+    if (plain)
+      iris_release(val);
+    return;
+  }
   /* Stringify the key BEFORE taking the lock: `iris_value_to_str` walks a
    * list value and would re-enter `iris_list_get`, deadlocking on a
    * non-recursive mutex. */
@@ -4703,7 +4834,7 @@ void iris_map_set(IrisMap *m, IrisVal *key, IrisVal *val) {
 IrisOption *iris_map_get_str(IrisMap *m, const char *key_in) {
   if (!m || !key_in)
     return iris_make_none();
-  size_t hash = hash_str(key_in);
+  size_t hash = map_text_hash(m, key_in);
   size_t h = hash & (m->n_buckets - 1);
   for (IrisMapEntry *e = m->buckets[h]; e; e = e->next)
     if (e->hash == hash && strcmp(e->key, key_in) == 0)
@@ -4711,6 +4842,15 @@ IrisOption *iris_map_get_str(IrisMap *m, const char *key_in) {
   return iris_make_none();
 }
 IrisOption *iris_map_get(IrisMap *m, IrisVal *key) {
+  int64_t number;
+  if (map_number_key(m, key, &number)) {
+    IrisMapEntry *e = map_find_number(m, number);
+    if (!e)
+      return iris_make_none();
+    return iris_make_some(IRIS_READ_FLAG(&e->is_inline_i64)
+                              ? iris_box_i64(e->inline_i64)
+                              : e->val);
+  }
   char *key_str = iris_value_to_str(key);
   IrisOption *opt = iris_map_get_str(m, key_str);
   xfree(key_str);
@@ -4719,7 +4859,7 @@ IrisOption *iris_map_get(IrisMap *m, IrisVal *key) {
 int iris_map_contains_str(IrisMap *m, const char *key_in) {
   if (!m || !key_in)
     return 0;
-  size_t hash = hash_str(key_in);
+  size_t hash = map_text_hash(m, key_in);
   size_t h = hash & (m->n_buckets - 1);
   for (IrisMapEntry *e = m->buckets[h]; e; e = e->next)
     if (e->hash == hash && strcmp(e->key, key_in) == 0)
@@ -4727,6 +4867,9 @@ int iris_map_contains_str(IrisMap *m, const char *key_in) {
   return 0;
 }
 int iris_map_contains(IrisMap *m, IrisVal *key) {
+  int64_t number;
+  if (map_number_key(m, key, &number))
+    return map_find_number(m, number) != NULL;
   char *key_str = iris_value_to_str(key);
   int found = iris_map_contains_str(m, key_str);
   xfree(key_str);
@@ -4737,7 +4880,7 @@ void iris_map_remove_str(IrisMap *m, const char *key_in) {
     return;
   iris_tx_record_map(m);
   coll_lock();
-  size_t hash = hash_str(key_in);
+  size_t hash = map_text_hash(m, key_in);
   size_t h = hash & (m->n_buckets - 1);
   IrisMapEntry **pp = &m->buckets[h];
   while (*pp) {

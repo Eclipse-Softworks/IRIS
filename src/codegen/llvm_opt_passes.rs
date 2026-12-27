@@ -17,7 +17,7 @@ use super::llvm_ir::{
     runtime_rc_kind_for_type,
 };
 
-/// Find string-to-i64 lookups whose uses allow skipping the option and integer boxes.
+/// Find lookups of an `i64` by a `str` or an `i64` whose uses allow skipping the option and integer boxes.
 pub(super) fn find_unboxed_map_gets(func: &IrFunction) -> HashSet<ValueId> {
     let mut candidates: HashSet<ValueId> = HashSet::new();
     for block in func.blocks() {
@@ -31,7 +31,7 @@ pub(super) fn find_unboxed_map_gets(func: &IrFunction) -> HashSet<ValueId> {
             {
                 if matches!(
                     inferred_value_type(func, *key, func.value_type(*key)).as_ref(),
-                    Some(IrType::Str)
+                    Some(IrType::Str | IrType::Scalar(DType::I64))
                 ) {
                     candidates.insert(*result);
                 }

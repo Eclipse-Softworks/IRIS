@@ -245,6 +245,8 @@ typedef struct IrisMapEntry {
     size_t               hash;
     int64_t              inline_i64;
     uint8_t              is_inline_i64;
+    uint8_t              has_number; /* in a map with whole numbers as keys: */
+    int64_t              number;     /* the key, when it fits */
     IrisVal*             key_val; /* the key itself, where `key` is only its text */
 } IrisMapEntry;
 
@@ -521,6 +523,9 @@ void     iris_map_set(IrisMap* map, IrisVal* key, IrisVal* val);
 void     iris_map_set_str(IrisMap* map, const char* key_str, IrisVal* val);
 void     iris_map_set_str_i64(IrisMap* map, const char* key_str, int64_t val);
 int      iris_map_get_str_i64(IrisMap* map, const char* key_str, int64_t* out_val);
+/* The same for a whole number as key. */
+void     iris_map_set_i64_i64(IrisMap* map, int64_t key, int64_t val);
+int      iris_map_get_i64_i64(IrisMap* map, int64_t key, int64_t* out_val);
 IrisVal* iris_make_variant_1(int64_t tag, IrisVal* f0);
 IrisVal* iris_make_variant_2(int64_t tag, IrisVal* f0, IrisVal* f1);
 IrisVal* iris_make_variant_1_owned(int64_t tag, IrisVal* f0);
