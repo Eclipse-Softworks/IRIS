@@ -978,11 +978,20 @@ static void iris_gc_cycle_collect_impl(void);
 /* One more object with a reference count. After every `gc_auto_threshold` of
  * them, a look for circles of objects that nothing else refers to. */
 static inline void gc_count_new(void) {
+  static int64_t next_look; /* with one thread: when to look again */
   int64_t before, now;
   if (!iris_mt_active()) {
-    before = gc_total_allocated++;
-    now = before + 1;
     gc_rc_live++;
+    if (++gc_total_allocated < next_look)
+      return;
+    int first = next_look == 0;
+    next_look = gc_auto_threshold > 0
+                    ? (gc_total_allocated / gc_auto_threshold + 1) *
+                          gc_auto_threshold
+                    : INT64_MAX;
+    if (!first && gc_auto_threshold > 0)
+      iris_gc_cycle_collect_impl();
+    return;
   } else {
 #if IRIS_THREAD_MEM
     IrisThreadMem *own = mem_own();
@@ -3605,6 +3614,11 @@ static void iris_tx_restore_snapshot(IrisTxSnapshot *snapshot) {
     coll_unlock(&target->lock);
   } else if (snapshot->kind == IRIS_TX_ATOMIC) {
     IrisAtomic *target = (IrisAtomic *)snapshot->target;
+    if (target->plain) {
+      iris_atomic_store_i64(target, iris_unbox_i64(snapshot->before.atomic));
+      iris_tx_discard_snapshot(snapshot);
+      return;
+    }
     pthread_mutex_lock(&target->mu);
     if (target->val)
       iris_release(target->val);
@@ -3683,6 +3697,14 @@ static void iris_tx_record_map(IrisMap *map) {
   iris_tx_top->snapshots = snapshot;
 }
 
+static int64_t atomic_number(IrisAtomic *a) {
+#if defined(_MSC_VER)
+  return iris_atom_load_i64(&a->number);
+#else
+  return __atomic_load_n(&a->number, __ATOMIC_SEQ_CST);
+#endif
+}
+
 static void iris_tx_record_atomic(IrisAtomic *atomic) {
   if (!iris_tx_top || !atomic ||
       iris_tx_has_snapshot(iris_tx_top, IRIS_TX_ATOMIC, atomic))
@@ -3691,7 +3713,8 @@ static void iris_tx_record_atomic(IrisAtomic *atomic) {
   snapshot->kind = IRIS_TX_ATOMIC;
   snapshot->target = atomic;
   pthread_mutex_lock(&atomic->mu);
-  snapshot->before.atomic = atomic->val;
+  snapshot->before.atomic =
+      atomic->plain ? iris_box_i64(atomic_number(atomic)) : atomic->val;
   if (snapshot->before.atomic)
     iris_retain(snapshot->before.atomic);
   pthread_mutex_unlock(&atomic->mu);
@@ -8485,11 +8508,68 @@ IrisAtomic *iris_atomic_new(IrisVal *initial) {
   IrisAtomic *a = xmalloc(sizeof(IrisAtomic));
   pthread_mutex_init(&a->mu, NULL);
   a->val = initial;
+  a->number = 0;
+  a->plain = 0;
   if (initial)
     iris_retain(initial);
   return a;
 }
+IrisAtomic *iris_atomic_new_i64(int64_t initial) {
+  IrisAtomic *a = iris_atomic_new(NULL);
+  a->number = initial;
+  a->plain = 1;
+  return a;
+}
+int64_t iris_atomic_load_i64(IrisAtomic *a) {
+  if (a->plain)
+    return atomic_number(a);
+  IrisVal *v = iris_atomic_load(a);
+  int64_t number = iris_unbox_i64(v);
+  iris_drop_box(v);
+  return number;
+}
+void iris_atomic_store_i64(IrisAtomic *a, int64_t val) {
+  if (!a->plain) {
+    iris_atomic_store(a, iris_box_i64(val));
+    return;
+  }
+  iris_tx_record_atomic(a);
+#if defined(_MSC_VER)
+  iris_atom_store_i64(&a->number, val);
+#else
+  __atomic_store_n(&a->number, val, __ATOMIC_SEQ_CST);
+#endif
+}
+int64_t iris_atomic_add_i64(IrisAtomic *a, int64_t by) {
+  if (!a->plain) {
+    IrisVal *boxed = iris_box_i64(by), *sum = iris_atomic_add(a, boxed);
+    int64_t number = iris_unbox_i64(sum);
+    iris_drop_box(boxed);
+    iris_drop_box(sum);
+    return number;
+  }
+  iris_tx_record_atomic(a);
+  int64_t before = atomic_number(a);
+  for (;;) {
+    if ((by > 0 && before > INT64_MAX - by) ||
+        (by < 0 && before < INT64_MIN - by))
+      iris_overflow_abort(0, before, by);
+#if defined(_MSC_VER)
+    int64_t seen = _InterlockedCompareExchange64(
+        (volatile LONG64 *)&a->number, before + by, before);
+    if (seen == before)
+      return before + by;
+    before = seen;
+#else
+    if (__atomic_compare_exchange_n(&a->number, &before, before + by, 1,
+                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+      return before + by;
+#endif
+  }
+}
 IrisVal *iris_atomic_load(IrisAtomic *a) {
+  if (a->plain)
+    return iris_box_i64(atomic_number(a));
   pthread_mutex_lock(&a->mu);
   IrisVal *v = a->val;
   // A concurrent store can release the old box immediately after unlock.
@@ -8500,6 +8580,12 @@ IrisVal *iris_atomic_load(IrisAtomic *a) {
   return v;
 }
 void iris_atomic_store(IrisAtomic *a, IrisVal *val) {
+  if (a->plain) {
+    iris_atomic_store_i64(a, iris_unbox_i64(val));
+    iris_retain(val); /* a box that nothing else holds goes with this */
+    iris_release(val);
+    return;
+  }
   iris_tx_record_atomic(a);
   pthread_mutex_lock(&a->mu);
   if (val)
@@ -8542,6 +8628,8 @@ IrisVal *iris_atomic_add_int(IrisAtomic *a, IrisVal *delta, int32_t kind) {
 }
 
 IrisVal *iris_atomic_add(IrisAtomic *a, IrisVal *delta) {
+  if (a->plain)
+    return iris_box_i64(iris_atomic_add_i64(a, iris_unbox_i64(delta)));
   iris_tx_record_atomic(a);
   pthread_mutex_lock(&a->mu);
   IrisVal *result = iris_alloc_val(IRIS_TAG_I64);
@@ -17352,7 +17440,22 @@ void iris_release_kind(void *ptr, int32_t kind) {
         free_kind = HDR_READ(shdr->kind);
         HDR_SET(shdr->color, RC_COLOR_BLACK);
         HDR_SET(shdr->tracked_rc, 0);
-        rc_deep_free_by_kind(ptr, free_kind);
+        IrisVal *val = (IrisVal *)ptr;
+        if (free_kind == IRIS_RC_BOXED && val->tag == IRIS_TAG_ENUM &&
+            (val->vflags & IRIS_VFLAG_INLINE_ENUM) && !iris_ui_pool_any &&
+            !IRIS_READ_PTR(&shdr->weak_refs)) {
+          /* A choice with its payload in one block, as in a tree: what the
+           * line below does too, without finding the block again and again. */
+          IrisEnum *e = (IrisEnum *)val->ptr;
+          for (size_t i = 0; i < e->len; i++)
+            if (e->fields[i])
+              iris_release(e->fields[i]);
+          size_t bytes = shdr->bytes;
+          if (slab_free_block(shdr))
+            mem_count(-1, -(int64_t)bytes);
+        } else {
+          rc_deep_free_by_kind(ptr, free_kind);
+        }
         gc_count_gone();
       }
       if (ext_release)
@@ -17485,6 +17588,34 @@ char *iris_intern_lit(char **slot, const char *bytes, int64_t len) {
   }
   pthread_mutex_unlock(&iris_intern_mu);
   return s;
+}
+
+/* All choices without a payload that have the same number share one box, which
+ * nothing changes and nothing frees. */
+IrisVal *iris_unit_variant(int64_t tag) {
+  static IrisVal *shared[64];
+  if (tag < 0 || tag >= 64)
+    return iris_box_i64(tag);
+  IrisVal *v = IRIS_READ_PTR(&shared[tag]);
+  if (v)
+    return v;
+  pthread_mutex_lock(&iris_intern_mu);
+  v = shared[tag];
+  if (!v) {
+    v = (IrisVal *)xmalloc_raw(sizeof(IrisVal), 0, 0);
+    v->tag = IRIS_TAG_I64;
+    v->vflags = 0;
+    v->i64 = tag;
+    IrisAllocHeader *hdr = iris_hdr(v);
+    hdr->bytes = 0;
+    hdr->rc = 1;
+    hdr->kind = IRIS_RC_BOXED;
+    hdr->tracked_rc = 1;
+    hdr->immortal = 1;
+    IRIS_SET_PTR(&shared[tag], v);
+  }
+  pthread_mutex_unlock(&iris_intern_mu);
+  return v;
 }
 
 int64_t iris_ui_pool_begin(void) {

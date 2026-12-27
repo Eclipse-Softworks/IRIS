@@ -30,6 +30,9 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 - **Threads that create many values no longer hold each other up** in native code. Every new, copied or freed value waited for one lock of the whole program, and so did every change of a map, so more threads made such a program slower. Eight threads that build and count trees took 1.28 s for work that takes 0.04 s now. Each thread has memory of its own, and each list and map its own lock.
 - **A `par for` starts in 0.05 ms** in a native program, not in 0.66: its threads stay and wait for the next one.
 - **Filling a list from other lists is faster** in native code: `for i in 0..n { push(out, table[source[i] to i64]) }` looks at the lists once, not in every pass.
+- **An `atomic<i64>` has no lock** in native code, as the book says: adding to one took a lock and two memory allocations.
+- **Trees and other choices take less time and memory** in native code. All choices without a payload share one box, and building and freeing a node takes 46 ns where it took about 90.
+- **Loops over lists that carry a whole number from pass to pass,** a sum or a carry, are worked on several places at a time when they use `wrapping_add` and its relatives.
 - **A `list<u8>` takes one byte for each element** in native code, where it took 72, and `std.buffer` reads and writes such lists as they are: `input_bytes`, `output_bytes`, `bytes_of_text` and `text_of_bytes`. See the [reference](stdlib-reference.md#buffer).
 - **Lists of numbers stay compact.** `list_slice`, `list_concat`, `clone`, `list_sort`, `list_reverse`, `pop`, `list_contains`, `==`, printing and others turned the whole list into boxed values, which took many times the memory and made everything after it slower.
 - **Regular expressions search long texts faster** in native code: 10 MB take 13 ms where they took 122. The matches are the same, and still no pattern can make a search hang.

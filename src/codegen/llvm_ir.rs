@@ -4845,6 +4845,10 @@ pub(super) fn coerce_llvm_store_val(
 }
 
 /// Whether `id` is an `i64` that the generated code holds as one, not boxed.
+fn is_atomic_i64(func: &IrFunction, id: ValueId) -> bool {
+    matches!(func.value_type(id), Some(IrType::Atomic(inner)) if **inner == IrType::Scalar(DType::I64))
+}
+
 fn is_plain_i64(func: &IrFunction, id: ValueId, emitted_types: &HashMap<ValueId, String>) -> bool {
     let ty = inferred_value_type(func, id, func.value_type(id));
     ty == Some(IrType::Scalar(DType::I64))
@@ -6242,6 +6246,17 @@ fn emit_instr_ir(
                 for f in fields {
                     let fv = val(*f);
                     let fty = func.value_type(*f);
+                    // A choice without a payload is only its number: every one of them
+                    // shares a box that is never freed.
+                    if matches!(fty, Some(IrType::Enum { .. }))
+                        && emitted_types.get(f).map(|s| s.as_str()) == Some("i64")
+                    {
+                        let unit = format!("%unit{}", gep_counter);
+                        *gep_counter += 1;
+                        writeln!(out, "  {unit} = call ptr @iris_unit_variant(i64 {fv})")?;
+                        field_ptrs.push(unit);
+                        continue;
+                    }
                     let ptr_f = box_to_ptr(
                         out,
                         func,
@@ -7286,6 +7301,16 @@ fn emit_instr_ir(
         }
 
         // ── Atomics ───────────────────────────────────────────────────────
+        IrInstr::AtomicNew { result, value, .. }
+            if is_atomic_i64(func, *result) && is_plain_i64(func, *value, emitted_types) =>
+        {
+            writeln!(
+                out,
+                "  %v{} = call ptr @iris_atomic_new_i64(i64 {})",
+                result.0,
+                val(*value)
+            )?;
+        }
         IrInstr::AtomicNew { result, value, .. } => {
             let vv = val(*value);
             let vty = func.value_type(*value);
@@ -7302,6 +7327,18 @@ fn emit_instr_ir(
                 out,
                 "  %v{} = call ptr @iris_atomic_new(ptr {})",
                 result.0, ptr_v
+            )?;
+        }
+        IrInstr::AtomicLoad {
+            result,
+            atomic,
+            result_ty: IrType::Scalar(DType::I64),
+        } => {
+            writeln!(
+                out,
+                "  %v{} = call i64 @iris_atomic_load_i64(ptr {})",
+                result.0,
+                val(*atomic)
             )?;
         }
         IrInstr::AtomicLoad {
@@ -7330,6 +7367,16 @@ fn emit_instr_ir(
                 writeln!(out, "  call void @iris_drop_box(ptr {})", tmp)?;
             }
         }
+        IrInstr::AtomicStore { atomic, value }
+            if is_atomic_i64(func, *atomic) && is_plain_i64(func, *value, emitted_types) =>
+        {
+            writeln!(
+                out,
+                "  call void @iris_atomic_store_i64(ptr {}, i64 {})",
+                val(*atomic),
+                val(*value)
+            )?;
+        }
         IrInstr::AtomicStore { atomic, value } => {
             let vv = val(*value);
             let vty = func.value_type(*value);
@@ -7347,6 +7394,20 @@ fn emit_instr_ir(
                 "  call void @iris_atomic_store(ptr {}, ptr {})",
                 val(*atomic),
                 ptr_v
+            )?;
+        }
+        IrInstr::AtomicAdd {
+            result,
+            atomic,
+            value,
+            result_ty: IrType::Scalar(DType::I64),
+        } if is_plain_i64(func, *value, emitted_types) => {
+            writeln!(
+                out,
+                "  %v{} = call i64 @iris_atomic_add_i64(ptr {}, i64 {})",
+                result.0,
+                val(*atomic),
+                val(*value)
             )?;
         }
         IrInstr::AtomicAdd {
