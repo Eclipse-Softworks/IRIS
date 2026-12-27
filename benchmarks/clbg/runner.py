@@ -459,6 +459,11 @@ SUITE_LIST: List[Tuple[str, str, Path]] = [
     ("binary_trees", "clbg", REPO_ROOT / "benchmarks" / "clbg" / "binary_trees"),
     ("fannkuch_redux", "clbg", REPO_ROOT / "benchmarks" / "clbg" / "fannkuch_redux"),
     ("hash_map", "clbg", REPO_ROOT / "benchmarks" / "clbg" / "hash_map"),
+    ("fasta", "clbg", REPO_ROOT / "benchmarks" / "clbg" / "fasta"),
+    ("reverse_complement", "clbg", REPO_ROOT / "benchmarks" / "clbg" / "reverse_complement"),
+    ("k_nucleotide", "clbg", REPO_ROOT / "benchmarks" / "clbg" / "k_nucleotide"),
+    ("pidigits", "clbg", REPO_ROOT / "benchmarks" / "clbg" / "pidigits"),
+    ("regex_redux", "clbg", REPO_ROOT / "benchmarks" / "clbg" / "regex_redux"),
 ]
 
 # Control 5: single canonical reference checksum per suite under strict IEEE-754 semantics.
@@ -474,7 +479,68 @@ REFERENCE_OUTPUTS: Dict[str, str] = {
     "binary_trees": "131071\n6247776\n65535",
     "fannkuch_redux": "73196\n38",
     "hash_map": "200000\n20000",
+    "fasta": "10166745\n221033031",
+    "reverse_complement": "10000000\n67096376",
+    "k_nucleotide": "218947627\n794560484\n11802 64\n3591 256\n378 4096\n8 138127\n8 139882",
+    "pidigits": "8649423196\n673295863",
+    "regex_redux": "3\n12\n43\n27\n58\n24\n15\n18\n20\n508411 500000 273927",
 }
+
+# Libraries that a C program needs; the other languages bring their own.
+C_LIBRARIES: Dict[str, List[str]] = {"regex_redux": ["-lpcre2-8"]}
+
+TITLES: Dict[str, str] = {
+    "fib": "Recursive Fibonacci, fib(38)",
+    "collatz": "Collatz sequences up to 500,000",
+    "sieve": "Sieve of Eratosthenes up to 100,000",
+    "matmul": "Multiply two 256 x 256 matrices of 64-bit floats",
+    "quicksort": "Sort 100,000 numbers in place",
+    "nbody": "N-body: five planets, 5,000,000 steps",
+    "mandelbrot": "Mandelbrot, 2,000 x 2,000 points",
+    "spectral_norm": "Spectral norm, N = 2,000",
+    "binary_trees": "Binary trees, depth 15",
+    "fannkuch_redux": "Fannkuch-redux, N = 10",
+    "hash_map": "Count 200,000 text keys in a map",
+    "fasta": "Fasta: make 10,000,000 letters of DNA",
+    "reverse_complement": "Reverse-complement of 10,000,000 letters",
+    "k_nucleotide": "K-nucleotide: count pieces of 1,000,000 letters",
+    "pidigits": "Pidigits: 3,000 digits of pi",
+    "regex_redux": "Regex-redux: 14 patterns in 500,000 letters",
+}
+
+
+def write_page(payload: Dict[str, object], iris_version: str) -> None:
+    """Puts the results into README.md, between its two marks."""
+    langs = ["C", "Rust", "IRIS", "Python"]
+    suites, hw, controls = payload["suites"], payload["hardware"], payload["controls"]
+    lines = [
+        f"Measured on {time.strftime('%Y-%m-%d')} on a {hw['cpu']} with {iris_version}: the median of "
+        f"{controls['compiled_samples']} runs of the compiled programs and {controls['python_samples']} of Python, in milliseconds.",
+        "",
+        "| Program | " + " | ".join(langs) + " | IRIS / C | Memory of C / IRIS |",
+        "| --- |" + " ---: |" * (len(langs) + 2),
+    ]
+    for suite, title in TITLES.items():
+        row = suites.get(suite)
+        if row is None:
+            continue
+        good = {l: row[l] for l in langs if l in row and row[l]["status"] == "PASS"}
+        cells = [f"{good[l]['median_ms']:,.1f}" if l in good else "-" for l in langs]
+        both = "C" in good and "IRIS" in good
+        cells.append(f"{good['IRIS']['median_ms'] / good['C']['median_ms']:.2f}" if both else "-")
+        cells.append(f"{good['C']['peak_rss_mb']:.0f} / {good['IRIS']['peak_rss_mb']:.0f} MB" if both else "-")
+        lines.append(f"| {title} | " + " | ".join(cells) + " |")
+    page = Path(__file__).with_name("README.md")
+    text, count = re.subn(
+        r"(<!-- results -->\n).*?(<!-- end of results -->)",
+        lambda m: m.group(1) + "\n" + "\n".join(lines) + "\n\n" + m.group(2),
+        page.read_text(encoding="utf-8"),
+        flags=re.S,
+    )
+    if count != 1:
+        raise SystemExit(f"{page} has no place for the results")
+    page.write_text(text, encoding="utf-8", newline="\n")
+    print(f"Wrote {page}")
 
 MEM_REPORT_RE = re.compile(
     r"IRIS_MEM_REPORT:\s+total_allocs=(\d+)\s+total_freed=(\d+)\s+"
@@ -593,6 +659,12 @@ def compile_batched_lang(
     return [str(exe)], build_ms, None
 
 
+def langs_of(suite_dir: Path, langs: List[str]) -> List[str]:
+    """Those of `langs` that the suite has a program for."""
+    ext_map = {"C": "c", "Rust": "rs", "IRIS": "iris", "Python": "py"}
+    return [lang for lang in langs if (suite_dir / f"{suite_dir.name}.{ext_map[lang]}").is_file()]
+
+
 def compile_lang(
     suite: str, suite_dir: Path, lang: str, iris_bin: str, clang_bin: str
 ) -> Tuple[Optional[List[str]], float, Optional[str]]:
@@ -618,6 +690,7 @@ def compile_lang(
             "-o",
             str(exe),
             "-lm",
+            *C_LIBRARIES.get(suite, []),
         ]
     elif lang == "Rust":
         cmd = [
@@ -1295,7 +1368,7 @@ def main() -> int:
         print("\n--- Phase 0: Pre-compile All Native Binaries + Settle ---")
         compiled_count = 0
         for suite, _group, suite_dir in selected_suites:
-            for lang in compiled_langs:
+            for lang in langs_of(suite_dir, compiled_langs):
                 cmd, build_ms, comp_err = compile_lang(suite, suite_dir, lang, iris_bin, clang_bin)
                 precompiled[suite][lang] = (cmd, build_ms, comp_err)
                 if not comp_err:
@@ -1312,7 +1385,7 @@ def main() -> int:
                 suite,
                 group,
                 suite_dir,
-                compiled_langs,
+                langs_of(suite_dir, compiled_langs),
                 precompiled[suite],
                 args,
                 iris_bin,
@@ -1416,6 +1489,9 @@ def main() -> int:
     }
     out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     print(f"\nSaved JSON report to {out_json}")
+    if len(selected_suites) == len(SUITE_LIST) and len(args.langs) == 4:
+        version = subprocess.run([iris_bin, "--version"], capture_output=True, text=True).stdout
+        write_page(payload, " ".join(version.split()[:2]).replace("iris", "IRIS"))
 
     py_hdr = f"Python med (n={args.python_samples})"
     print("\n=== SUMMARY TABLE (single-logical-core pinned | median ms | p95 | vs C | IRIS Heap & Retained) ===")

@@ -34,4 +34,6 @@ It needs `clang`; other languages that aren't installed are left out. `--runs N`
 timed, `--iris PATH` picks another compiler, and `--dry-run` prints the results without changing any file. Close other
 programs first. All single times are in [benchmark_results.json](benchmark_results.json).
 
+The programs of the Benchmarks Game are [next door](../clbg/README.md), in C, Rust, IRIS and Python.
+
 The programs are in [suites/](suites). To measure your own IRIS program, use `iris bench FILE`.

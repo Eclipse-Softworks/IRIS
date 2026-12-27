@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes docs/optimization-transparency.md: what the compilers made of the 11 benchmark programs.
+"""Writes docs/optimization-transparency.md: what the compilers made of the benchmark programs.
 
 For every benchmark in target/bench_clbg/results.json, collects:
 1. Runtime metrics + Win32 hardware/OS counters (wall ms, user ms, kernel ms, CPU cycles, page faults, memory).
@@ -44,6 +44,11 @@ SUITE_DIRS: Dict[str, Tuple[str, Path]] = {
     "binary_trees": ("clbg", REPO_ROOT / "benchmarks" / "clbg" / "binary_trees"),
     "fannkuch_redux": ("clbg", REPO_ROOT / "benchmarks" / "clbg" / "fannkuch_redux"),
     "hash_map": ("clbg", REPO_ROOT / "benchmarks" / "clbg" / "hash_map"),
+    "fasta": ("clbg", REPO_ROOT / "benchmarks" / "clbg" / "fasta"),
+    "reverse_complement": ("clbg", REPO_ROOT / "benchmarks" / "clbg" / "reverse_complement"),
+    "k_nucleotide": ("clbg", REPO_ROOT / "benchmarks" / "clbg" / "k_nucleotide"),
+    "pidigits": ("clbg", REPO_ROOT / "benchmarks" / "clbg" / "pidigits"),
+    "regex_redux": ("clbg", REPO_ROOT / "benchmarks" / "clbg" / "regex_redux"),
 }
 
 HOT_FUNCS: Dict[str, Dict[str, List[str]]] = {
@@ -547,7 +552,7 @@ def write_markdown(report: Dict[str, Any], out_md: Path) -> None:
     lines: List[str] = []
     lines.append("# What the compilers made of the benchmarks\n")
     lines.append(
-        f"Written on {report['date']} by `benchmarks/clbg/transparency.py` with {report['iris']}. For 11 small programs in C, Rust "
+        f"Written on {report['date']} by `benchmarks/clbg/transparency.py` with {report['iris']}. For {len(report['suites'])} small programs in C, Rust "
         "and IRIS it shows the times, the machine code of the hot functions, what LLVM says it did, and the memory used.\n"
     )
     lines.append(

@@ -1,0 +1,116 @@
+// Benchmark Game: Reverse-Complement (three DNA sequences of 10,000,000 letters in all, made by the program)
+
+const ALU: str = "GGCCGGGCGCGGTGGCTCACGCCTGTAATCCCAGCACTTTGGGAGGCCGAGGCGGGCGGATCACCTGAGGTCAGGAGTTCGAGACCAGCCTGGCCAACATGGTGAAACCCCGTCTCTACTAAAAATACAAAAATTAGCCGGGCGTGGTGGCGCGCGCCTGTAATCCCAGCTACTCGGGAGGCTGAGGCAGGAGAATCGCTTGAACCCGGGAGGCGGAGGTTGCAGTGAGCCGAGATCGCGCCACTGCACTCCAGCCTGGGCGACAGAGCGAGACTCCGTCTCAAAAA"
+
+def letters_of(text: &str) -> list<i64> {
+    val out: list<i64> = list()
+    for i in 0..len(text) { push(out, str_index(text, i)) }
+    return out
+}
+
+def random_letters(
+    out: &mut list<i64>,
+    start: i64,
+    source: &str,
+    shares: &list<f64>,
+    n: i64,
+) -> i64 {
+    val letters = letters_of(source)
+    val upto: list<f64> = list()
+    var sum = 0.0
+    for i in 0..len(shares) {
+        sum = sum + shares[i]
+        push(upto, sum)
+    }
+    val last = len(letters) - 1
+    var seed = start
+    for _ in 0..n {
+        seed = (seed * 3877 + 29573) % 139968
+        val r = to_f64(seed) / 139968.0
+        var k = 0
+        while k < last && r >= upto[k] {
+            k = k + 1
+        }
+        push(out, letters[k])
+    }
+    return seed
+}
+
+def repeat_letters(out: &mut list<i64>, source: &str, n: i64) {
+    val letters = letters_of(source)
+    val size = len(letters)
+    var at = 0
+    for _ in 0..n {
+        push(out, letters[at])
+        at = at + 1
+        if at == size {
+            at = 0
+        }
+    }
+}
+
+def reverse_complement(s: &mut list<i64>, other: &list<i64>) {
+    var low = 0
+    var high = len(s) - 1
+    while low < high {
+        val c = other[s[low]]
+        s[low] = other[s[high]]
+        s[high] = c
+        low = low + 1
+        high = high - 1
+    }
+    if low == high {
+        s[low] = other[s[low]]
+    }
+}
+
+def checked(s: &list<i64>, before: i64) -> i64 {
+    var check = before
+    for i in 0..len(s) {
+        check = (check * 31 + s[i]) % 1000000007
+    }
+    return check
+}
+
+def main() -> i64 {
+    val n = 1000000
+    val from = letters_of("ACGTUMRWSYKVHDBN")
+    val to = letters_of("TGCAAKYWSRMBDHVN")
+    var other: list<i64> = list()
+    for _ in 0..256 { push(other, 0) }
+    for i in 0..len(from) {
+        other[from[i]] = to[i]
+        other[from[i] + 32] = to[i]
+    }
+    val codes: list<f64> = [
+        0.27,
+        0.12,
+        0.12,
+        0.27,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+    ]
+    val human: list<f64> = [0.3029549426680, 0.1979883004921, 0.1975473066391, 0.3015094502008]
+    var one: list<i64> = list()
+    var two: list<i64> = list()
+    var three: list<i64> = list()
+    repeat_letters(&mut one, ALU, 2 * n)
+    val seed = random_letters(&mut two, 42, "acgtBDHKMNRSVWY", &codes, 3 * n)
+    random_letters(&mut three, seed, "acgt", &human, 5 * n)
+    reverse_complement(&mut one, &other)
+    reverse_complement(&mut two, &other)
+    reverse_complement(&mut three, &other)
+    println(len(one) + len(two) + len(three))
+    println(checked(&three, checked(&two, checked(&one, 0))))
+    assert(len(one) + len(two) + len(three) == 10 * n)
+    return 0
+}
