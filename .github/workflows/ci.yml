@@ -407,7 +407,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install system dependencies
         run: |
-          bash .github/scripts/apt_install.sh build-essential clang lld libclang-rt-dev
+          bash .github/scripts/apt_install.sh build-essential pkg-config clang lld libclang-rt-dev libx11-dev libxkbcommon-dev libwayland-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -417,6 +417,9 @@ jobs:
             target
           key: sanitize-${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: sanitize-${{ runner.os }}-cargo-
+      # The TLS, evolution and UI tests load these libraries from the build folder.
+      - name: Build the helper libraries
+        run: cargo build --locked -p iris_net_tls -p iris_evolve_host -p iris_ui_host
       - name: Differential tester under ASan
         run: cargo test --locked --test differential -- --nocapture
       - name: Corpus under ASan (both backends agree)
