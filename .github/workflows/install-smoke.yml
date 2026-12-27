@@ -171,7 +171,8 @@ jobs:
 
   linux-clean-container:
     name: Linux Clean-Container Install Smoke
-    runs-on: ubuntu-latest
+    # As in release.yml: what is built here has to run on older systems.
+    runs-on: ubuntu-22.04
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

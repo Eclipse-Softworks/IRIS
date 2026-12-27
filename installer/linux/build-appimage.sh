@@ -6,7 +6,7 @@
 #   ./installer/linux/build-appimage.sh [--version 1.0.0-rc1]
 #
 # Produces: installer/dist/IRIS-<version>-<arch>.AppImage
-# Self-contained, runs on any Linux distro (glibc 2.17+).
+# Self-contained, runs on Linux distributions with glibc 2.35 or newer.
 # ──────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
