@@ -105,6 +105,72 @@ static void grouped_collection(void) {
     iris_release_kind(count, IRIS_RC_ATOMIC);
 }
 
+// Small objects that one thread makes and another one frees, in both directions
+// at once, so that free blocks have to find their way back.
+enum { parcels = 20000 };
+typedef struct {
+    IrisChannel *to[workers];
+    IrisVal *shared;
+} Traffic;
+
+static void trade(int64_t worker, void *arg) {
+    Traffic *t = arg;
+    if (worker % 2 == 0) {
+        for (int64_t i = 0; i < parcels; ++i) {
+            IrisVal *inner = iris_make_variant_1(1, iris_box_i64(i));
+            IrisVal *parcel = iris_make_variant_2(2, inner, iris_box_i64(worker));
+            iris_retain(parcel);
+            iris_chan_send(t->to[worker], parcel); // the channel keeps a reference
+            iris_release(parcel);
+        }
+        return;
+    }
+    for (int64_t i = 0; i < parcels; ++i) {
+        IrisVal *parcel = iris_chan_recv(t->to[worker - 1]);
+        IrisVal *inner = iris_extract_variant_field(parcel, 0);
+        assert(iris_get_variant_tag(parcel) == 2 && iris_get_variant_tag(inner) == 1);
+        assert(iris_unbox_i64(iris_extract_variant_field(inner, 0)) == i);
+        iris_release(parcel);
+    }
+}
+
+// Every thread takes and gives up references to the same few objects.
+static void share(int64_t worker, void *arg) {
+    Traffic *t = arg;
+    IrisVal *mine[16];
+    for (int64_t i = 0; i < parcels; ++i) {
+        iris_retain(t->shared);
+        IrisVal *holder = iris_make_variant_1(3, t->shared);
+        iris_retain(holder);
+        iris_release(t->shared);
+        if (i >= 16)
+            iris_release(mine[i % 16]);
+        mine[i % 16] = holder;
+    }
+    for (int i = 0; i < 16; ++i)
+        iris_release(mine[i]);
+    (void)worker;
+}
+
+static void small_objects_between_threads(void) {
+    Traffic t;
+    for (int i = 0; i < workers; ++i) {
+        t.to[i] = iris_chan_new(64);
+        iris_retain_kind(t.to[i], IRIS_RC_CHAN);
+    }
+    t.shared = iris_make_variant_1(9, iris_box_i64(42));
+    iris_retain(t.shared);
+    for (int round = 0; round < 3; ++round) {
+        iris_par_for(trade, 0, workers, &t);
+        iris_par_for(share, 0, workers, &t);
+        assert(iris_refcount(t.shared) == 1);
+        assert(iris_unbox_i64(iris_extract_variant_field(t.shared, 0)) == 42);
+    }
+    iris_release(t.shared);
+    for (int i = 0; i < workers; ++i)
+        iris_release_kind(t.to[i], IRIS_RC_CHAN);
+}
+
 static void frame_cells(void) {
     int64_t pool = iris_ui_pool_begin();
     void *local = iris_list_new();
@@ -245,5 +311,6 @@ int main(int argc, char **argv) {
     // Repeat with allocations made after the runtime switched to thread-safe mode.
     concurrent_lifetimes();
     grouped_collection();
+    small_objects_between_threads();
     return 0;
 }

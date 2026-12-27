@@ -430,6 +430,25 @@ static inline int64_t iris_atom_add_i64(int64_t *p, int64_t d) {
 #define IRIS_SET_FLAG(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #endif
 
+/* A pointer that another thread may put in place meanwhile: whoever reads it
+ * sees what was written behind it before. And a field of an object's header
+ * that several owners may write; each value is valid on its own. */
+#if defined(_MSC_VER)
+#define IRIS_READ_PTR(p) (*(p))
+#define IRIS_SET_PTR(p, v)                                                     \
+  do {                                                                         \
+    _ReadWriteBarrier();                                                       \
+    *(p) = (v);                                                                \
+  } while (0)
+#define HDR_READ(field) (field)
+#define HDR_SET(field, v) ((field) = (v))
+#else
+#define IRIS_READ_PTR(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define IRIS_SET_PTR(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define HDR_READ(field) __atomic_load_n(&(field), __ATOMIC_RELAXED)
+#define HDR_SET(field, v) __atomic_store_n(&(field), (v), __ATOMIC_RELAXED)
+#endif
+
 /* 16 bytes in front of every payload keep it aligned: with 32-bit pointers
  * (wasm32) the fields alone take 36. */
 #if defined(_MSC_VER)
@@ -511,13 +530,21 @@ typedef struct {
 
 static const size_t iris_slab_sizes[IRIS_SLAB_CLASSES] = {16, 32, 48,  64,
                                                           80, 96, 112, 128};
+/* Free blocks, while the program has one thread. */
 static void *g_slab_freelist[IRIS_SLAB_CLASSES];
-static uintptr_t *g_slab_pages = NULL;
-static size_t g_slab_pages_cap = 0;
+/* The pages by address. A page stays until the program ends, so finding one
+ * needs no lock. An outgrown table stays too: a thread may still be reading it. */
+typedef struct IrisSlabTable {
+  struct IrisSlabTable *outgrown;
+  size_t cap;
+  uintptr_t slots[];
+} IrisSlabTable;
+static IrisSlabTable *g_slab_table = NULL;
 static size_t g_slab_pages_live = 0;
 static IrisSlabPageHdr **g_slab_list = NULL;
 static size_t g_slab_list_len = 0;
 static size_t g_slab_list_cap = 0;
+/* For changes to the table, the list and the bundles of free blocks. */
 static pthread_mutex_t g_slab_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static inline void slab_lock(void) {
@@ -529,59 +556,64 @@ static inline void slab_unlock(void) {
     pthread_mutex_unlock(&g_slab_mu);
 }
 
-static inline int slab_page_contains(uintptr_t base) {
-  if (!g_slab_pages || g_slab_pages_live == 0)
-    return 0;
+static inline int slab_any(void) { return IRIS_READ_PTR(&g_slab_table) != NULL; }
+
+static inline size_t slab_page_slot(const IrisSlabTable *t, uintptr_t base) {
   uint64_t h = (uint64_t)(base >> 16) * 0x9E3779B97F4A7C15ULL;
-  size_t idx = (size_t)(h >> 32) & (g_slab_pages_cap - 1);
-  while (g_slab_pages[idx]) {
-    if (g_slab_pages[idx] == base)
-      return 1;
-    idx = (idx + 1) & (g_slab_pages_cap - 1);
-  }
-  return 0;
+  return (size_t)(h >> 32) & (t->cap - 1);
 }
 
-static void slab_register_page(IrisSlabPageHdr *page) {
-  uintptr_t base = (uintptr_t)page;
-  if (g_slab_pages_cap == 0 || (g_slab_pages_live + 1) * 2 > g_slab_pages_cap) {
-    size_t new_cap = g_slab_pages_cap == 0 ? 256u : g_slab_pages_cap * 2u;
-    uintptr_t *np = (uintptr_t *)calloc(new_cap, sizeof(uintptr_t));
-    if (np) {
-      for (size_t i = 0; i < g_slab_pages_cap; i++) {
-        if (g_slab_pages[i]) {
-          uint64_t h =
-              (uint64_t)(g_slab_pages[i] >> 16) * 0x9E3779B97F4A7C15ULL;
-          size_t idx = (size_t)(h >> 32) & (new_cap - 1);
-          while (np[idx])
-            idx = (idx + 1) & (new_cap - 1);
-          np[idx] = g_slab_pages[i];
-        }
-      }
-      free(g_slab_pages);
-      g_slab_pages = np;
-      g_slab_pages_cap = new_cap;
-    }
+static inline int slab_page_contains(uintptr_t base) {
+  const IrisSlabTable *t = IRIS_READ_PTR(&g_slab_table);
+  if (!t)
+    return 0;
+  for (size_t at = slab_page_slot(t, base);; at = (at + 1) & (t->cap - 1)) {
+    uintptr_t page = IRIS_READ_PTR(&t->slots[at]);
+    if (page == base)
+      return 1;
+    if (!page)
+      return 0;
   }
-  if (g_slab_pages) {
-    uint64_t h = (uint64_t)(base >> 16) * 0x9E3779B97F4A7C15ULL;
-    size_t idx = (size_t)(h >> 32) & (g_slab_pages_cap - 1);
-    while (g_slab_pages[idx])
-      idx = (idx + 1) & (g_slab_pages_cap - 1);
-    g_slab_pages[idx] = base;
-    g_slab_pages_live++;
+}
+
+/* The caller holds the lock. 0 without memory for it. */
+static int slab_register_page(IrisSlabPageHdr *page) {
+  IrisSlabTable *t = g_slab_table;
+  if (!t || (g_slab_pages_live + 1) * 2 > t->cap) {
+    size_t cap = t ? t->cap * 2u : 256u;
+    IrisSlabTable *grown = (IrisSlabTable *)calloc(
+        1, sizeof(IrisSlabTable) + cap * sizeof(uintptr_t));
+    if (!grown)
+      return 0;
+    grown->outgrown = t;
+    grown->cap = cap;
+    for (size_t i = 0; t && i < t->cap; i++) {
+      if (!t->slots[i])
+        continue;
+      size_t at = slab_page_slot(grown, t->slots[i]);
+      while (grown->slots[at])
+        at = (at + 1) & (cap - 1);
+      grown->slots[at] = t->slots[i];
+    }
+    IRIS_SET_PTR(&g_slab_table, grown);
+    t = grown;
   }
   if (g_slab_list_len >= g_slab_list_cap) {
     size_t nc = g_slab_list_cap == 0 ? 64u : g_slab_list_cap * 2u;
     IrisSlabPageHdr **nl = (IrisSlabPageHdr **)realloc(
         g_slab_list, nc * sizeof(IrisSlabPageHdr *));
-    if (nl) {
-      g_slab_list = nl;
-      g_slab_list_cap = nc;
-    }
+    if (!nl)
+      return 0;
+    g_slab_list = nl;
+    g_slab_list_cap = nc;
   }
-  if (g_slab_list && g_slab_list_len < g_slab_list_cap)
-    g_slab_list[g_slab_list_len++] = page;
+  g_slab_list[g_slab_list_len++] = page;
+  g_slab_pages_live++;
+  size_t at = slab_page_slot(t, (uintptr_t)page);
+  while (t->slots[at])
+    at = (at + 1) & (t->cap - 1);
+  IRIS_SET_PTR(&t->slots[at], (uintptr_t)page);
+  return 1;
 }
 
 static inline int slab_offset_valid(uint16_t cls, size_t rel) {
@@ -607,9 +639,7 @@ static inline int slab_offset_valid(uint16_t cls, size_t rel) {
   }
 }
 
-static inline IrisAllocHeader *slab_lookup_hdr_locked(const void *ptr) {
-  if (!g_slab_pages || g_slab_pages_live == 0)
-    return NULL;
+static inline IrisAllocHeader *slab_lookup_hdr(const void *ptr) {
   uintptr_t addr = (uintptr_t)ptr;
   if ((addr & 15u) != 0)
     return NULL;
@@ -625,10 +655,13 @@ static inline IrisAllocHeader *slab_lookup_hdr_locked(const void *ptr) {
   if (!slab_offset_valid(ph->cls, (size_t)(addr - start)))
     return NULL;
   IrisAllocHeader *hdr = (IrisAllocHeader *)(addr - sizeof(IrisAllocHeader));
-  return hdr->slab_cls == (uint8_t)(ph->cls + 1) ? hdr : NULL;
+  return HDR_READ(hdr->slab_cls) == (uint8_t)(ph->cls + 1) ? hdr : NULL;
 }
 
-static void *slab_refill(size_t cls) {
+#define SLAB_NEXT(block) (*(void **)((IrisAllocHeader *)(block) + 1))
+
+/* A new page, cut into free blocks of one size: the first of their chain. */
+static void *slab_new_page(size_t cls) {
   void *raw = NULL;
 #if defined(_WIN32)
   raw = VirtualAlloc(NULL, IRIS_SLAB_PAGE_SIZE, MEM_COMMIT | MEM_RESERVE,
@@ -645,7 +678,6 @@ static void *slab_refill(size_t cls) {
   ph->cls = (uint16_t)cls;
   ph->stride = (uint16_t)stride;
   ph->reserved = 0;
-  slab_register_page(ph);
   char *p = (char *)raw + sizeof(IrisSlabPageHdr);
   char *end = (char *)raw + IRIS_SLAB_PAGE_SIZE;
   void *head = NULL;
@@ -656,11 +688,17 @@ static void *slab_refill(size_t cls) {
     head = (void *)hdr;
     p += stride;
   }
-  if (!head)
-    return NULL;
-  IrisAllocHeader *ret = (IrisAllocHeader *)head;
-  g_slab_freelist[cls] = *(void **)(ret + 1);
-  return (void *)ret;
+  slab_lock();
+  int kept = slab_register_page(ph);
+  slab_unlock();
+  if (kept)
+    return head;
+#if defined(_WIN32)
+  VirtualFree(raw, 0, MEM_RELEASE);
+#else
+  free(raw);
+#endif
+  return NULL;
 }
 
 static inline int slab_class_for_size(size_t n) {
@@ -752,6 +790,236 @@ static void update_raw_bytes_peak(int64_t cur) {
       break;
 #endif
   }
+}
+
+/* What a thread keeps to itself once the program has several: free blocks of
+ * the pool, and counts that are not in the program's yet. Shared, every
+ * allocation of every thread would wait for one lock and a few counters.
+ *
+ * Blocks move between threads in bundles, so that what one thread frees serves
+ * another that only allocates. */
+#if defined(__wasm__) || defined(_MSC_VER)
+#define IRIS_THREAD_MEM 0
+#else
+#define IRIS_THREAD_MEM 1
+#endif
+
+#if IRIS_THREAD_MEM
+#define IRIS_BUNDLE_BLOCKS 256u
+#define IRIS_COUNT_BATCH 256
+#define SLAB_NEXT_BUNDLE(block) (((void **)((IrisAllocHeader *)(block) + 1))[1])
+
+typedef struct {
+  void *free_blocks[IRIS_SLAB_CLASSES];
+  void *spare[IRIS_SLAB_CLASSES];    /* a full bundle, or NULL */
+  uint32_t blocks[IRIS_SLAB_CLASSES]; /* about how many `free_blocks` has */
+  int64_t allocs, frees, bytes;
+  int64_t counted, uncounted; /* objects with a reference count: new, gone */
+} IrisThreadMem;
+
+static IRIS_THREAD_LOCAL IrisThreadMem *iris_own_mem = NULL;
+static void *g_slab_bundles[IRIS_SLAB_CLASSES];
+static pthread_key_t iris_mem_key;
+static pthread_once_t iris_mem_once = PTHREAD_ONCE_INIT;
+
+static void mem_publish_counts(IrisThreadMem *own) {
+  if (own->allocs)
+    iris_atom_add_i64(&g_raw_allocs, own->allocs);
+  if (own->frees)
+    iris_atom_add_i64(&g_raw_frees, own->frees);
+  if (own->bytes) {
+    int64_t live = iris_atom_add_i64(&g_raw_bytes_live, own->bytes) + own->bytes;
+    if (own->bytes > 0)
+      update_raw_bytes_peak(live);
+  }
+  if (own->counted)
+    iris_atom_add_i64(&gc_total_allocated, own->counted);
+  if (own->uncounted)
+    iris_atom_add_i64(&gc_total_freed, own->uncounted);
+  if (own->counted != own->uncounted)
+    iris_atom_add_i64(&gc_rc_live, own->counted - own->uncounted);
+  own->allocs = own->frees = own->bytes = own->counted = own->uncounted = 0;
+}
+
+static void slab_publish_bundle(size_t cls, void *blocks) {
+  if (!blocks)
+    return;
+  slab_lock();
+  SLAB_NEXT_BUNDLE(blocks) = g_slab_bundles[cls];
+  g_slab_bundles[cls] = blocks;
+  slab_unlock();
+}
+
+/* Runs on a thread that ends. A destructor that runs after this one and still
+ * frees something gets a new record, and this function is called again. */
+static void mem_thread_ends(void *mem) {
+  IrisThreadMem *own = (IrisThreadMem *)mem;
+  iris_own_mem = NULL;
+  mem_publish_counts(own);
+  for (size_t cls = 0; cls < IRIS_SLAB_CLASSES; cls++) {
+    slab_publish_bundle(cls, own->free_blocks[cls]);
+    slab_publish_bundle(cls, own->spare[cls]);
+  }
+  free(own);
+}
+
+static void mem_key_init(void) {
+  pthread_key_create(&iris_mem_key, mem_thread_ends);
+}
+
+static IrisThreadMem *mem_own_new(void) {
+  pthread_once(&iris_mem_once, mem_key_init);
+  IrisThreadMem *own = (IrisThreadMem *)calloc(1, sizeof(IrisThreadMem));
+  if (own && pthread_setspecific(iris_mem_key, own) != 0) {
+    free(own);
+    own = NULL;
+  }
+  iris_own_mem = own;
+  return own;
+}
+
+/* This thread's record, or NULL without memory for one. */
+static inline IrisThreadMem *mem_own(void) {
+  IrisThreadMem *own = iris_own_mem;
+  return own ? own : mem_own_new();
+}
+
+/* Free blocks for a thread that has none left. */
+static void *slab_get_bundle(size_t cls) {
+  slab_lock();
+  void *blocks = g_slab_bundles[cls];
+  if (blocks) {
+    g_slab_bundles[cls] = SLAB_NEXT_BUNDLE(blocks);
+  } else { /* those from the time before the second thread */
+    blocks = g_slab_freelist[cls];
+    g_slab_freelist[cls] = NULL;
+  }
+  slab_unlock();
+  return blocks ? blocks : slab_new_page(cls);
+}
+
+static IrisAllocHeader *slab_take_own(IrisThreadMem *own, size_t cls) {
+  void *block = own->free_blocks[cls];
+  if (!block) {
+    block = own->spare[cls];
+    own->spare[cls] = NULL;
+    if (!block)
+      block = slab_get_bundle(cls);
+    if (!block)
+      return NULL;
+    own->blocks[cls] = IRIS_BUNDLE_BLOCKS;
+  }
+  own->free_blocks[cls] = SLAB_NEXT(block);
+  if (own->blocks[cls])
+    own->blocks[cls]--;
+  return (IrisAllocHeader *)block;
+}
+
+static void slab_give_own(IrisThreadMem *own, size_t cls, void *block) {
+  if (own->blocks[cls] >= IRIS_BUNDLE_BLOCKS) {
+    slab_publish_bundle(cls, own->spare[cls]);
+    own->spare[cls] = own->free_blocks[cls];
+    own->free_blocks[cls] = NULL;
+    own->blocks[cls] = 0;
+  }
+  SLAB_NEXT(block) = own->free_blocks[cls];
+  own->free_blocks[cls] = block;
+  own->blocks[cls]++;
+}
+#endif
+
+/* Adds this thread's counts to the program's: before they are read, and when a
+ * job is done. */
+static void mem_settle_counts(void) {
+#if IRIS_THREAD_MEM
+  if (iris_own_mem)
+    mem_publish_counts(iris_own_mem);
+#endif
+}
+
+/* One allocation more (+1), or less (-1), or another size (0). */
+static inline void mem_count(int dir, int64_t bytes) {
+  if (!iris_mt_active()) {
+    if (dir > 0)
+      g_raw_allocs++;
+    else if (dir < 0)
+      g_raw_frees++;
+    int64_t live = (g_raw_bytes_live += bytes);
+    if (live > g_raw_bytes_peak)
+      g_raw_bytes_peak = live;
+    return;
+  }
+#if IRIS_THREAD_MEM
+  IrisThreadMem *own = mem_own();
+  if (own) {
+    if (dir > 0)
+      own->allocs++;
+    else if (dir < 0)
+      own->frees++;
+    own->bytes += bytes;
+    if (own->allocs + own->frees >= IRIS_COUNT_BATCH || own->bytes > 65536)
+      mem_publish_counts(own);
+    return;
+  }
+#endif
+  if (dir > 0)
+    iris_atom_add_i64(&g_raw_allocs, 1);
+  else if (dir < 0)
+    iris_atom_add_i64(&g_raw_frees, 1);
+  int64_t live = iris_atom_add_i64(&g_raw_bytes_live, bytes) + bytes;
+  if (bytes > 0)
+    update_raw_bytes_peak(live);
+}
+
+static void iris_gc_cycle_collect_impl(void);
+
+/* One more object with a reference count. After every `gc_auto_threshold` of
+ * them, a look for circles of objects that nothing else refers to. */
+static inline void gc_count_new(void) {
+  int64_t before, now;
+  if (!iris_mt_active()) {
+    before = gc_total_allocated++;
+    now = before + 1;
+    gc_rc_live++;
+  } else {
+#if IRIS_THREAD_MEM
+    IrisThreadMem *own = mem_own();
+    if (own) {
+      if (++own->counted < IRIS_COUNT_BATCH)
+        return;
+      int64_t some = own->counted;
+      before = iris_atom_load_i64(&gc_total_allocated);
+      mem_publish_counts(own);
+      now = before + some;
+    } else
+#endif
+    {
+      before = iris_atom_add_i64(&gc_total_allocated, 1);
+      now = before + 1;
+      iris_atom_add_i64(&gc_rc_live, 1);
+    }
+  }
+  if (gc_auto_threshold > 0 &&
+      before / gc_auto_threshold != now / gc_auto_threshold)
+    iris_gc_cycle_collect_impl();
+}
+
+static inline void gc_count_gone(void) {
+  if (!iris_mt_active()) {
+    gc_total_freed++;
+    gc_rc_live--;
+    return;
+  }
+#if IRIS_THREAD_MEM
+  IrisThreadMem *own = mem_own();
+  if (own) {
+    if (++own->uncounted >= IRIS_COUNT_BATCH)
+      mem_publish_counts(own);
+    return;
+  }
+#endif
+  iris_atom_add_i64(&gc_total_freed, 1);
+  iris_atom_add_i64(&gc_rc_live, -1);
 }
 
 /* Allocation-site counters. Codegen sets the site before each instrumented
@@ -880,13 +1148,8 @@ static int ds_contains(void *ptr) {
   if (!ptr || (uintptr_t)ptr <= (uintptr_t)0xFFFF)
     return 0;
 #if !defined(__wasm__)
-  if (g_slab_pages_live > 0) {
-    slab_lock();
-    int hit = slab_lookup_hdr_locked(ptr) != NULL;
-    slab_unlock();
-    if (hit)
-      return 1;
-  }
+  if (slab_any() && slab_lookup_hdr(ptr))
+    return 1;
 #endif
   ensure_alloc_shards();
   IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
@@ -1551,37 +1814,74 @@ static void invalidate_weak_refs_hdr_locked(IrisAllocHeader *hdr) {
   hdr->weak_refs = NULL;
 }
 
+#if !defined(__wasm__)
+/* Puts a block back into the pool: 0 if that has been done already. */
+static int slab_free_block(IrisAllocHeader *hdr) {
+  uint8_t cls;
+  if (!iris_mt_active()) {
+    cls = (uint8_t)(hdr->slab_cls - 1u);
+    hdr->slab_cls = 0;
+    hdr->tracked_rc = 0;
+    SLAB_NEXT(hdr) = g_slab_freelist[cls];
+    g_slab_freelist[cls] = (void *)hdr;
+    return 1;
+  }
+#if defined(_MSC_VER)
+  cls = (uint8_t)_InterlockedExchange8((volatile char *)&hdr->slab_cls, 0);
+#else
+  cls = __atomic_exchange_n(&hdr->slab_cls, 0, __ATOMIC_ACQ_REL);
+#endif
+  if (!cls--)
+    return 0;
+  HDR_SET(hdr->tracked_rc, 0);
+#if IRIS_THREAD_MEM
+  IrisThreadMem *own = mem_own();
+  if (own) {
+    slab_give_own(own, cls, hdr);
+    return 1;
+  }
+#endif
+  slab_lock();
+  SLAB_NEXT(hdr) = g_slab_freelist[cls];
+  g_slab_freelist[cls] = (void *)hdr;
+  slab_unlock();
+  return 1;
+}
+#endif
+
+/* For the weak references to an object: who adds, removes, follows or clears
+ * one holds this lock. The same lock guards an object outside of the pool. */
+static inline void object_lock(const void *ptr) {
+  if (!iris_mt_active())
+    return;
+  ensure_alloc_shards();
+  pthread_mutex_lock(&alloc_shards[alloc_shard_idx(ptr)].mu);
+}
+static inline void object_unlock(const void *ptr) {
+  if (iris_mt_active())
+    pthread_mutex_unlock(&alloc_shards[alloc_shard_idx(ptr)].mu);
+}
+
 static void xfree(void *ptr) {
   if (!ptr || (uintptr_t)ptr <= (uintptr_t)0xFFFF)
     return;
   if (iris_ui_pool_any)
     iris_ui_pool_forget_any(ptr);
 #if !defined(__wasm__)
-  if (g_slab_pages_live > 0) {
-    slab_lock();
-    IrisAllocHeader *shdr = slab_lookup_hdr_locked(ptr);
+  if (slab_any()) {
+    IrisAllocHeader *shdr = slab_lookup_hdr(ptr);
     if (shdr) {
-      size_t bytes = shdr->bytes;
-      int count_stats = (shdr->immortal == 0);
-      uint8_t cls = (uint8_t)(shdr->slab_cls - 1u);
-      invalidate_weak_refs_hdr_locked(shdr);
-      shdr->slab_cls = 0;
-      shdr->tracked_rc = 0;
-      *(void **)(shdr + 1) = g_slab_freelist[cls];
-      g_slab_freelist[cls] = (void *)shdr;
-      slab_unlock();
-      if (count_stats) {
-        if (iris_mt_active()) {
-          iris_atom_add_i64(&g_raw_frees, 1);
-          iris_atom_add_i64(&g_raw_bytes_live, -(int64_t)bytes);
-        } else {
-          g_raw_frees++;
-          g_raw_bytes_live -= (int64_t)bytes;
-        }
+      if (IRIS_READ_PTR(&shdr->weak_refs)) {
+        object_lock(ptr);
+        invalidate_weak_refs_hdr_locked(shdr);
+        object_unlock(ptr);
       }
+      size_t bytes = shdr->bytes;
+      int count_stats = (HDR_READ(shdr->immortal) == 0);
+      if (slab_free_block(shdr) && count_stats)
+        mem_count(-1, -(int64_t)bytes);
       return;
     }
-    slab_unlock();
   }
 #endif
   ensure_alloc_shards();
@@ -1597,15 +1897,8 @@ static void xfree(void *ptr) {
   size_t bytes = hdr->bytes;
   int count_stats = (hdr->immortal == 0);
   shard_unlock(s);
-  if (count_stats) {
-    if (iris_mt_active()) {
-      iris_atom_add_i64(&g_raw_frees, 1);
-      iris_atom_add_i64(&g_raw_bytes_live, -(int64_t)bytes);
-    } else {
-      g_raw_frees++;
-      g_raw_bytes_live -= (int64_t)bytes;
-    }
-  }
+  if (count_stats)
+    mem_count(-1, -(int64_t)bytes);
   free(hdr);
 }
 
@@ -1622,24 +1915,30 @@ static size_t allocation_bytes(uint64_t count, size_t width) {
 static void *xmalloc_raw(size_t n, int track_stats, int track_pool) {
   allocation_bytes(n, 1);
 #if !defined(__wasm__)
-  if (!iris_mt_active() && !(track_pool && iris_active_ui_pool) && n <= 128u) {
+  if (n <= 128u && !(track_pool && iris_active_ui_pool)) {
     int cls = slab_class_for_size(n);
-    IrisAllocHeader *hdr = (IrisAllocHeader *)g_slab_freelist[cls];
-    if (hdr) {
-      g_slab_freelist[cls] = *(void **)(hdr + 1);
-    } else {
-      hdr = (IrisAllocHeader *)slab_refill((size_t)cls);
+    IrisAllocHeader *hdr = NULL;
+    if (!iris_mt_active()) {
+      hdr = (IrisAllocHeader *)g_slab_freelist[cls];
+      if (!hdr)
+        hdr = (IrisAllocHeader *)slab_new_page((size_t)cls);
+      if (hdr)
+        g_slab_freelist[cls] = SLAB_NEXT(hdr);
     }
+#if IRIS_THREAD_MEM
+    else {
+      IrisThreadMem *own = mem_own();
+      if (own)
+        hdr = slab_take_own(own, (size_t)cls);
+    }
+#endif
     if (hdr) {
       memset(hdr, 0, sizeof(*hdr));
       hdr->bytes = n;
-      hdr->slab_cls = (uint8_t)(cls + 1);
+      HDR_SET(hdr->slab_cls, (uint8_t)(cls + 1));
       void *p = (void *)(hdr + 1);
       if (track_stats) {
-        g_raw_allocs++;
-        int64_t live = (g_raw_bytes_live += (int64_t)n);
-        if (live > g_raw_bytes_peak)
-          g_raw_bytes_peak = live;
+        mem_count(1, (int64_t)n);
         alloc_site_record(n);
       }
       return p;
@@ -1662,17 +1961,7 @@ static void *xmalloc_raw(size_t n, int track_stats, int track_pool) {
   shard_add_locked(s, p);
   shard_unlock(s);
   if (track_stats) {
-    if (iris_mt_active()) {
-      iris_atom_add_i64(&g_raw_allocs, 1);
-      int64_t live =
-          iris_atom_add_i64(&g_raw_bytes_live, (int64_t)n) + (int64_t)n;
-      update_raw_bytes_peak(live);
-    } else {
-      g_raw_allocs++;
-      int64_t live = (g_raw_bytes_live += (int64_t)n);
-      if (live > g_raw_bytes_peak)
-        g_raw_bytes_peak = live;
-    }
+    mem_count(1, (int64_t)n);
     alloc_site_record(n);
   }
   if (track_pool && iris_active_ui_pool)
@@ -1697,11 +1986,9 @@ static void *xrealloc(void *p, size_t n) {
   if (iris_ui_pool_any)
     iris_ui_pool_forget_any(p);
 #if !defined(__wasm__)
-  if (g_slab_pages_live > 0) {
-    slab_lock();
-    IrisAllocHeader *shdr = slab_lookup_hdr_locked(p);
+  if (slab_any()) {
+    IrisAllocHeader *shdr = slab_lookup_hdr(p);
     size_t old_bytes = shdr ? shdr->bytes : 0;
-    slab_unlock();
     if (shdr) {
       void *q = xmalloc(n);
       size_t copy_n = old_bytes < n ? old_bytes : n;
@@ -1735,15 +2022,7 @@ static void *xrealloc(void *p, size_t n) {
   shard_lock(new_s);
   shard_add_locked(new_s, q);
   shard_unlock(new_s);
-  int64_t delta = (int64_t)n - (int64_t)old_bytes;
-  if (iris_mt_active()) {
-    int64_t live = iris_atom_add_i64(&g_raw_bytes_live, delta) + delta;
-    update_raw_bytes_peak(live);
-  } else {
-    int64_t live = (g_raw_bytes_live += delta);
-    if (live > g_raw_bytes_peak)
-      g_raw_bytes_peak = live;
-  }
+  mem_count(0, (int64_t)n - (int64_t)old_bytes);
   alloc_site_record(n);
   if (iris_active_ui_pool)
     iris_ui_pool_track_alloc(iris_active_ui_pool, q, n);
@@ -6482,6 +6761,7 @@ static void iris_async_run(IrisAsyncJob *job) {
   job->fn(job->arg);
   iris_handlers_drop(iris_handlers);
   iris_handlers = before;
+  mem_settle_counts();
   iris_atom_add_i64(&gc_parallel_work, -1);
   free(job);
 }
@@ -15357,6 +15637,35 @@ int64_t iris_thread_count(void) {
  * Reference-Counting Garbage Collector (Inline Header + Bacon-Rajan)
  * ==================================================================== */
 
+/* The reference count of an object in the pool. Threads change it without a
+ * lock; whoever takes the last reference away is alone with the object. */
+static inline int64_t rc_add(IrisAllocHeader *hdr, int64_t by) {
+  if (iris_mt_active())
+    return iris_atom_add_i64(&hdr->rc, by);
+  int64_t before = hdr->rc;
+  hdr->rc = before + by;
+  return before;
+}
+
+/* One reference more, unless the last one has gone. */
+static inline int rc_add_if_any(IrisAllocHeader *hdr) {
+  int64_t rc = iris_atom_load_i64(&hdr->rc);
+  while (rc > 0) {
+#if defined(_MSC_VER)
+    int64_t seen = _InterlockedCompareExchange64((volatile LONG64 *)&hdr->rc,
+                                                 rc + 1, rc);
+    if (seen == rc)
+      return 1;
+    rc = seen;
+#else
+    if (__atomic_compare_exchange_n(&hdr->rc, &rc, rc + 1, 1, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE))
+      return 1;
+#endif
+  }
+  return 0;
+}
+
 /* Bacon-Rajan cycle GC color codes. */
 #define RC_COLOR_BLACK 0 /* live, not a candidate */
 #define RC_COLOR_GRAY 1  /* possible cycle root */
@@ -15365,23 +15674,23 @@ int64_t iris_thread_count(void) {
 static pthread_mutex_t gc_roots_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* Keep only live candidates while a long-running job defers scanning.
- * Update membership under the allocation lock, before an address can be
+ * Update membership while a reference is held, before an address can be
  * reused. Never acquire an allocation lock while holding gc_roots_mu. */
 static IrisAllocShard possible_roots;
 
 static void gc_buffer_root(void *ptr, IrisAllocHeader *hdr) {
   pthread_mutex_lock(&gc_roots_mu);
   shard_add_locked(&possible_roots, ptr);
-  hdr->buffered = 1;
+  HDR_SET(hdr->buffered, 1);
   pthread_mutex_unlock(&gc_roots_mu);
 }
 
 static void gc_unbuffer_root(void *ptr, IrisAllocHeader *hdr) {
-  if (!hdr->buffered)
+  if (!HDR_READ(hdr->buffered))
     return;
   pthread_mutex_lock(&gc_roots_mu);
   shard_remove_locked(&possible_roots, ptr);
-  hdr->buffered = 0;
+  HDR_SET(hdr->buffered, 0);
   pthread_mutex_unlock(&gc_roots_mu);
 }
 
@@ -15396,15 +15705,12 @@ void iris_register_native_drop(void *ptr, IrisNativeDropFn fn) {
   if (pool && iris_ui_pool_owns(pool, ptr))
     return;
 #if !defined(__wasm__)
-  if (g_slab_pages_live > 0) {
-    slab_lock();
-    IrisAllocHeader *shdr = slab_lookup_hdr_locked(ptr);
+  if (slab_any()) {
+    IrisAllocHeader *shdr = slab_lookup_hdr(ptr);
     if (shdr) {
       shdr->drop_fn = fn;
-      slab_unlock();
       return;
     }
-    slab_unlock();
   }
 #endif
   ensure_alloc_shards();
@@ -15420,15 +15726,12 @@ void iris_forget_native_drop(void *ptr) {
   if (!ptr || (uintptr_t)ptr <= (uintptr_t)0xFFFF)
     return;
 #if !defined(__wasm__)
-  if (g_slab_pages_live > 0) {
-    slab_lock();
-    IrisAllocHeader *shdr = slab_lookup_hdr_locked(ptr);
+  if (slab_any()) {
+    IrisAllocHeader *shdr = slab_lookup_hdr(ptr);
     if (shdr) {
       shdr->drop_fn = NULL;
-      slab_unlock();
       return;
     }
-    slab_unlock();
   }
 #endif
   ensure_alloc_shards();
@@ -15456,19 +15759,21 @@ static void unlink_weak_ref_from_target(IrisWeakRef *w) {
   if ((uintptr_t)target <= (uintptr_t)0xFFFF)
     return;
 #if !defined(__wasm__)
-  if (g_slab_pages_live > 0) {
-    slab_lock();
-    IrisAllocHeader *shdr = slab_lookup_hdr_locked(target);
+  if (slab_any()) {
+    IrisAllocHeader *shdr = slab_lookup_hdr(target);
     if (shdr) {
-      IrisWeakRef **pp = &shdr->weak_refs;
-      while (*pp && *pp != w)
-        pp = &(*pp)->next_weak;
-      if (*pp == w)
-        *pp = w->next_weak;
-      slab_unlock();
+      object_lock(target);
+      /* The target may have gone meanwhile, and its place be in use again. */
+      if (weak_target_load(w) == target) {
+        IrisWeakRef **pp = &shdr->weak_refs;
+        while (*pp && *pp != w)
+          pp = &(*pp)->next_weak;
+        if (*pp == w)
+          IRIS_SET_PTR(pp, w->next_weak);
+      }
+      object_unlock(target);
       return;
     }
-    slab_unlock();
   }
 #endif
   ensure_alloc_shards();
@@ -15741,15 +16046,13 @@ static void rc_deep_free_by_kind(void *ptr, int32_t kind) {
     IrisNativeDropFn drop = NULL;
     int slab_handled = 0;
 #if !defined(__wasm__)
-    if (g_slab_pages_live > 0) {
-      slab_lock();
-      IrisAllocHeader *shdr = slab_lookup_hdr_locked(ptr);
+    if (slab_any()) {
+      IrisAllocHeader *shdr = slab_lookup_hdr(ptr);
       if (shdr) {
         drop = shdr->drop_fn;
         shdr->drop_fn = NULL;
         slab_handled = 1;
       }
-      slab_unlock();
     }
 #endif
     if (!slab_handled) {
@@ -15835,46 +16138,27 @@ void iris_retain_kind(void *ptr, int32_t kind) {
   IrisUiPool *ap = iris_active_ui_pool;
   IrisAllocHeader *hdr = NULL;
 #if !defined(__wasm__)
-  if (g_slab_pages_live > 0) {
-    slab_lock();
-    hdr = slab_lookup_hdr_locked(ptr);
+  if (slab_any()) {
+    hdr = slab_lookup_hdr(ptr);
     if (hdr) {
-      if (hdr->immortal) {
-        slab_unlock();
+      if (HDR_READ(hdr->immortal))
         return;
-      }
-      int was_tracked = hdr->tracked_rc;
-      if (!was_tracked) {
-        hdr->tracked_rc = 1;
-        hdr->kind = (int16_t)kind;
-        hdr->rc = 1;
-        hdr->color = RC_COLOR_BLACK;
+      if (rc_add(hdr, 1) == 0) {
+        HDR_SET(hdr->kind, (int16_t)kind);
+        HDR_SET(hdr->color, RC_COLOR_BLACK);
+        HDR_SET(hdr->tracked_rc, 1);
+        gc_count_new();
       } else {
-        hdr->rc++;
-        hdr->color = RC_COLOR_BLACK;
-        if (hdr->kind == IRIS_RC_BOXED && kind != IRIS_RC_BOXED)
-          hdr->kind = (int16_t)kind;
-      }
-      slab_unlock();
-      if (!was_tracked) {
-        int64_t total;
-        if (iris_mt_active()) {
-          total = iris_atom_add_i64(&gc_total_allocated, 1) + 1;
-          iris_atom_add_i64(&gc_rc_live, 1);
-        } else {
-          total = ++gc_total_allocated;
-          gc_rc_live++;
-        }
-        if (gc_auto_threshold > 0 && total % gc_auto_threshold == 0) {
-          iris_gc_cycle_collect_impl();
-        }
+        if (HDR_READ(hdr->color) != RC_COLOR_BLACK)
+          HDR_SET(hdr->color, RC_COLOR_BLACK);
+        if (kind != IRIS_RC_BOXED && HDR_READ(hdr->kind) == IRIS_RC_BOXED)
+          HDR_SET(hdr->kind, (int16_t)kind);
       }
       if (ap && !iris_ui_pool_owns(ap, ptr)) {
         iris_ui_pool_ext_add(ap, ptr, kind, 1);
       }
       return;
     }
-    slab_unlock();
   }
 #endif
   ensure_alloc_shards();
@@ -15902,19 +16186,8 @@ void iris_retain_kind(void *ptr, int32_t kind) {
       hdr->kind = (int16_t)kind;
   }
   shard_unlock(s);
-  if (!was_tracked) {
-    int64_t total;
-    if (iris_mt_active()) {
-      total = iris_atom_add_i64(&gc_total_allocated, 1) + 1;
-      iris_atom_add_i64(&gc_rc_live, 1);
-    } else {
-      total = ++gc_total_allocated;
-      gc_rc_live++;
-    }
-    if (gc_auto_threshold > 0 && total % gc_auto_threshold == 0) {
-      iris_gc_cycle_collect_impl();
-    }
-  }
+  if (!was_tracked)
+    gc_count_new();
   if (ap && !iris_ui_pool_owns(ap, ptr)) {
     iris_ui_pool_ext_add(ap, ptr, kind, 1);
   }
@@ -15936,49 +16209,37 @@ void iris_release_kind(void *ptr, int32_t kind) {
   int32_t free_kind = kind;
 
 #if !defined(__wasm__)
-  if (g_slab_pages_live > 0) {
-    slab_lock();
-    IrisAllocHeader *shdr = slab_lookup_hdr_locked(ptr);
+  if (slab_any()) {
+    IrisAllocHeader *shdr = slab_lookup_hdr(ptr);
     if (shdr) {
-      if (shdr->immortal || !shdr->tracked_rc) {
-        slab_unlock();
+      if (HDR_READ(shdr->immortal) || !HDR_READ(shdr->tracked_rc))
         return;
-      }
-      had_entry = 1;
-      shdr->rc--;
-      if (shdr->rc <= 0) {
-        gc_unbuffer_root(ptr, shdr);
-        free_kind = shdr->kind;
-        shdr->color = RC_COLOR_BLACK;
-        shdr->tracked_rc = 0;
-        should_free = 1;
-      } else {
-        if (kind != IRIS_RC_BOXED && shdr->kind == IRIS_RC_BOXED) {
-          shdr->kind = (int16_t)kind;
+      /* What is left to do for an object that stays has to come before the
+       * reference is given up: after that, another thread may free it. */
+      if (iris_atom_load_i64(&shdr->rc) > 1) {
+        int32_t now = HDR_READ(shdr->kind);
+        if (kind != IRIS_RC_BOXED && now == IRIS_RC_BOXED) {
+          HDR_SET(shdr->kind, (int16_t)kind);
+          now = kind;
         }
-        if (shdr->color != RC_COLOR_GRAY && !shdr->buffered &&
-            rc_can_form_cycle(ptr, shdr->kind)) {
-          shdr->color = RC_COLOR_GRAY;
+        if (HDR_READ(shdr->color) != RC_COLOR_GRAY &&
+            !HDR_READ(shdr->buffered) && rc_can_form_cycle(ptr, now)) {
+          HDR_SET(shdr->color, RC_COLOR_GRAY);
           gc_buffer_root(ptr, shdr);
         }
       }
-      slab_unlock();
-      if (should_free) {
+      if (rc_add(shdr, -1) <= 1) {
+        gc_unbuffer_root(ptr, shdr);
+        free_kind = HDR_READ(shdr->kind);
+        HDR_SET(shdr->color, RC_COLOR_BLACK);
+        HDR_SET(shdr->tracked_rc, 0);
         rc_deep_free_by_kind(ptr, free_kind);
-        if (iris_mt_active()) {
-          iris_atom_add_i64(&gc_total_freed, 1);
-          iris_atom_add_i64(&gc_rc_live, -1);
-        } else {
-          gc_total_freed++;
-          gc_rc_live--;
-        }
+        gc_count_gone();
       }
-      if (ext_release && had_entry) {
+      if (ext_release)
         iris_ui_pool_ext_sub(ap, ptr);
-      }
       return;
     }
-    slab_unlock();
   }
 #endif
   ensure_alloc_shards();
@@ -16015,13 +16276,7 @@ void iris_release_kind(void *ptr, int32_t kind) {
 
   if (should_free) {
     rc_deep_free_by_kind(ptr, free_kind);
-    if (iris_mt_active()) {
-      iris_atom_add_i64(&gc_total_freed, 1);
-      iris_atom_add_i64(&gc_rc_live, -1);
-    } else {
-      gc_total_freed++;
-      gc_rc_live--;
-    }
+    gc_count_gone();
   }
   if (ext_release && had_entry) {
     iris_ui_pool_ext_sub(ap, ptr);
@@ -16036,15 +16291,12 @@ static int rc_is_one(void *ptr) {
     return 0;
   int one = 0;
 #if !defined(__wasm__)
-  if (g_slab_pages_live > 0) {
-    slab_lock();
-    IrisAllocHeader *shdr = slab_lookup_hdr_locked(ptr);
+  if (slab_any()) {
+    IrisAllocHeader *shdr = slab_lookup_hdr(ptr);
     if (shdr)
-      one = shdr->tracked_rc && !shdr->immortal && shdr->rc == 1 &&
-            !shdr->weak_refs;
-    slab_unlock();
-    if (shdr)
-      return one;
+      return HDR_READ(shdr->tracked_rc) && !HDR_READ(shdr->immortal) &&
+             iris_atom_load_i64(&shdr->rc) == 1 &&
+             !IRIS_READ_PTR(&shdr->weak_refs);
   }
 #endif
   ensure_alloc_shards();
@@ -16255,14 +16507,12 @@ void iris_drop_box(IrisVal *value) {
   int found = 0;
   int tracked = 0;
 #if !defined(__wasm__)
-  if (g_slab_pages_live > 0) {
-    slab_lock();
-    IrisAllocHeader *shdr = slab_lookup_hdr_locked(value);
+  if (slab_any()) {
+    IrisAllocHeader *shdr = slab_lookup_hdr(value);
     if (shdr) {
       found = 1;
-      tracked = shdr->tracked_rc;
+      tracked = HDR_READ(shdr->tracked_rc);
     }
-    slab_unlock();
   }
 #endif
   if (!found) {
@@ -16293,14 +16543,12 @@ void *iris_unbox_pop_ptr(IrisVal *box, int32_t kind) {
     int tracked = 0;
     int slab_hit = 0;
 #if !defined(__wasm__)
-    if (g_slab_pages_live > 0) {
-      slab_lock();
-      IrisAllocHeader *shdr = slab_lookup_hdr_locked(box);
+    if (slab_any()) {
+      IrisAllocHeader *shdr = slab_lookup_hdr(box);
       if (shdr) {
         slab_hit = 1;
-        tracked = shdr->tracked_rc;
+        tracked = HDR_READ(shdr->tracked_rc);
       }
-      slab_unlock();
     }
 #endif
     if (!slab_hit) {
@@ -16325,15 +16573,10 @@ int64_t iris_refcount(void *ptr) {
   if (!ptr || (uintptr_t)ptr <= (uintptr_t)0xFFFF)
     return 0;
 #if !defined(__wasm__)
-  if (g_slab_pages_live > 0) {
-    slab_lock();
-    IrisAllocHeader *shdr = slab_lookup_hdr_locked(ptr);
-    if (shdr) {
-      int64_t c = shdr->tracked_rc ? shdr->rc : 0;
-      slab_unlock();
-      return c;
-    }
-    slab_unlock();
+  if (slab_any()) {
+    IrisAllocHeader *shdr = slab_lookup_hdr(ptr);
+    if (shdr)
+      return HDR_READ(shdr->tracked_rc) ? iris_atom_load_i64(&shdr->rc) : 0;
   }
 #endif
   ensure_alloc_shards();
@@ -16477,16 +16720,11 @@ static IrisAllocHeader *gc_lookup_tracked_hdr(void *ptr) {
   if (!ptr || (uintptr_t)ptr <= (uintptr_t)0xFFFF)
     return NULL;
 #if !defined(__wasm__)
-  if (g_slab_pages_live > 0) {
-    slab_lock();
-    IrisAllocHeader *shdr = slab_lookup_hdr_locked(ptr);
-    if (shdr) {
-      IrisAllocHeader *res =
-          (shdr->tracked_rc && !shdr->immortal) ? shdr : NULL;
-      slab_unlock();
-      return res;
-    }
-    slab_unlock();
+  if (slab_any()) {
+    IrisAllocHeader *shdr = slab_lookup_hdr(ptr);
+    if (shdr)
+      return HDR_READ(shdr->tracked_rc) && !HDR_READ(shdr->immortal) ? shdr
+                                                                     : NULL;
   }
 #endif
   IrisAllocShard *s = &alloc_shards[alloc_shard_idx(ptr)];
@@ -16613,45 +16851,49 @@ static void iris_gc_cycle_collect_impl(void) {
   pthread_mutex_unlock(&gc_cycle_mu);
 }
 
+#if !defined(__wasm__)
+/* The next object of the pool, from `*page` on, that still has a reference
+ * count: with `dead`, one whose count is zero; else any, which then is marked
+ * so that nothing frees it a second time. */
+static void *slab_next_object(size_t *page, int dead, int32_t *kind) {
+  void *found = NULL;
+  slab_lock();
+  for (; *page < g_slab_list_len; (*page)++) {
+    IrisSlabPageHdr *ph = g_slab_list[*page];
+    char *p = (char *)ph + sizeof(IrisSlabPageHdr);
+    char *end = (char *)ph + IRIS_SLAB_PAGE_SIZE;
+    for (; !found && p + ph->stride <= end; p += ph->stride) {
+      IrisAllocHeader *hdr = (IrisAllocHeader *)p;
+      if (HDR_READ(hdr->slab_cls) != (uint8_t)(ph->cls + 1) ||
+          !HDR_READ(hdr->tracked_rc) || HDR_READ(hdr->immortal) ||
+          (dead && iris_atom_load_i64(&hdr->rc) > 0))
+        continue;
+      if (!dead)
+        HDR_SET(hdr->immortal, 1);
+      HDR_SET(hdr->tracked_rc, 0);
+      *kind = HDR_READ(hdr->kind);
+      found = (void *)(hdr + 1);
+    }
+    if (found)
+      break;
+  }
+  slab_unlock();
+  return found;
+}
+#endif
+
 void iris_gc_collect(void) {
   if (!gc_begin_collection())
     return;
   gc_collect_cycles_locked();
 #if !defined(__wasm__)
-  if (g_slab_pages_live > 0) {
-    for (;;) {
-      void *victim = NULL;
-      int32_t vkind = IRIS_RC_BOXED;
-      slab_lock();
-      for (size_t pi = 0; pi < g_slab_list_len && !victim; pi++) {
-        IrisSlabPageHdr *ph = g_slab_list[pi];
-        if (!ph || ph->magic != IRIS_SLAB_PAGE_MAGIC)
-          continue;
-        char *p = (char *)ph + sizeof(IrisSlabPageHdr);
-        char *end = (char *)ph + IRIS_SLAB_PAGE_SIZE;
-        while (p + ph->stride <= end) {
-          IrisAllocHeader *hdr = (IrisAllocHeader *)p;
-          if (hdr->slab_cls == (uint8_t)(ph->cls + 1) && hdr->tracked_rc &&
-              !hdr->immortal && hdr->rc <= 0) {
-            hdr->tracked_rc = 0;
-            victim = (void *)(hdr + 1);
-            vkind = hdr->kind;
-            break;
-          }
-          p += ph->stride;
-        }
-      }
-      slab_unlock();
-      if (!victim)
-        break;
+  for (int found = 1; found;) {
+    size_t page = 0;
+    void *victim;
+    int32_t vkind;
+    for (found = 0; (victim = slab_next_object(&page, 1, &vkind)); found = 1) {
       rc_deep_free_by_kind(victim, vkind);
-      if (iris_mt_active()) {
-        iris_atom_add_i64(&gc_total_freed, 1);
-        iris_atom_add_i64(&gc_rc_live, -1);
-      } else {
-        gc_total_freed++;
-        gc_rc_live--;
-      }
+      gc_count_gone();
     }
   }
 #endif
@@ -16688,10 +16930,12 @@ void iris_gc_collect(void) {
 }
 
 int64_t iris_gc_stats_allocated(void) {
+  mem_settle_counts();
   return iris_atom_load_i64(&gc_total_allocated);
 }
 
 int64_t iris_gc_stats_freed(void) {
+  mem_settle_counts();
   return iris_atom_load_i64(&gc_total_freed);
 }
 
@@ -16713,6 +16957,7 @@ static void iris_runtime_cleanup(void) {
 
   iris_tensor_pool_destroy();
   if (want_leak_check) {
+    mem_settle_counts();
     int64_t raw_live = iris_atom_load_i64(&g_raw_bytes_live);
     int64_t rc_live = iris_atom_load_i64(&gc_rc_live);
     int64_t tasks_live = iris_atom_load_i64(&g_tasks_live);
@@ -16726,38 +16971,13 @@ static void iris_runtime_cleanup(void) {
 
   /* Drain any remaining non-immortal tracked objects safely. */
 #if !defined(__wasm__)
-  if (g_slab_pages_live > 0) {
-    for (;;) {
-      void *victim = NULL;
-      int32_t vkind = IRIS_RC_BOXED;
-      slab_lock();
-      for (size_t pi = 0; pi < g_slab_list_len && !victim; pi++) {
-        IrisSlabPageHdr *ph = g_slab_list[pi];
-        if (!ph || ph->magic != IRIS_SLAB_PAGE_MAGIC)
-          continue;
-        char *p = (char *)ph + sizeof(IrisSlabPageHdr);
-        char *end = (char *)ph + IRIS_SLAB_PAGE_SIZE;
-        while (p + ph->stride <= end) {
-          IrisAllocHeader *hdr = (IrisAllocHeader *)p;
-          if (hdr->slab_cls == (uint8_t)(ph->cls + 1) && hdr->tracked_rc &&
-              !hdr->immortal) {
-            hdr->immortal = 1;
-            hdr->tracked_rc = 0;
-            victim = (void *)(hdr + 1);
-            vkind = hdr->kind;
-            break;
-          }
-          p += ph->stride;
-        }
-      }
-      slab_unlock();
-      if (!victim)
-        break;
-      if (g_rc_deep_free_hook)
-        g_rc_deep_free_hook(victim, vkind);
-      iris_atom_add_i64(&gc_total_freed, 1);
-      iris_atom_add_i64(&gc_rc_live, -1);
-    }
+  size_t page = 0;
+  void *left;
+  int32_t left_kind;
+  while ((left = slab_next_object(&page, 0, &left_kind))) {
+    if (g_rc_deep_free_hook)
+      g_rc_deep_free_hook(left, left_kind);
+    gc_count_gone();
   }
 #endif
   for (size_t si = 0; si < ALLOC_SHARDS; si++) {
@@ -16792,6 +17012,7 @@ static void iris_runtime_cleanup(void) {
     int64_t total_allocs = iris_atom_load_i64(&g_raw_allocs);
     int64_t total_freed = iris_atom_load_i64(&g_raw_frees);
     int64_t peak_heap = iris_atom_load_i64(&g_raw_bytes_peak);
+    mem_settle_counts();
     int64_t retained_bytes = iris_atom_load_i64(&g_raw_bytes_live);
     int64_t rc_live = iris_atom_load_i64(&gc_rc_live);
 #if !defined(__wasm__)
@@ -17967,17 +18188,7 @@ static inline void iris_mark_new_variant_owned(IrisVal *v) {
   hdr->kind = IRIS_RC_BOXED;
   hdr->rc = 1;
   hdr->color = RC_COLOR_BLACK;
-  int64_t total;
-  if (iris_mt_active()) {
-    total = iris_atom_add_i64(&gc_total_allocated, 1) + 1;
-    iris_atom_add_i64(&gc_rc_live, 1);
-  } else {
-    total = ++gc_total_allocated;
-    gc_rc_live++;
-  }
-  if (gc_auto_threshold > 0 && total % gc_auto_threshold == 0) {
-    iris_gc_cycle_collect_impl();
-  }
+  gc_count_new();
   IrisUiPool *ap = iris_active_ui_pool;
   if (ap && !iris_ui_pool_owns(ap, v)) {
     iris_ui_pool_ext_add(ap, v, IRIS_RC_BOXED, 1);
@@ -18577,20 +18788,19 @@ IrisWeakRef *iris_weak_ref_new(void *target) {
     return w;
   }
 #if !defined(__wasm__)
-  if (g_slab_pages_live > 0) {
-    slab_lock();
-    IrisAllocHeader *shdr = slab_lookup_hdr_locked(target);
+  if (slab_any()) {
+    IrisAllocHeader *shdr = slab_lookup_hdr(target);
     if (shdr) {
-      if (shdr->tracked_rc && shdr->rc > 0) {
+      object_lock(target);
+      if (HDR_READ(shdr->tracked_rc) && iris_atom_load_i64(&shdr->rc) > 0) {
         w->next_weak = shdr->weak_refs;
-        shdr->weak_refs = w;
+        IRIS_SET_PTR(&shdr->weak_refs, w);
       } else {
         w->target = NULL;
       }
-      slab_unlock();
+      object_unlock(target);
       return w;
     }
-    slab_unlock();
   }
 #endif
   ensure_alloc_shards();
@@ -18639,21 +18849,20 @@ IrisOption *iris_weak_ref_upgrade(IrisWeakRef *w) {
   if ((uintptr_t)target <= (uintptr_t)0xFFFF)
     return iris_make_none();
 #if !defined(__wasm__)
-  if (g_slab_pages_live > 0) {
-    slab_lock();
-    IrisAllocHeader *shdr = slab_lookup_hdr_locked(target);
+  if (slab_any()) {
+    IrisAllocHeader *shdr = slab_lookup_hdr(target);
     if (shdr) {
-      if (weak_target_load(w) == target && shdr->tracked_rc && shdr->rc > 0) {
-        shdr->rc++;
-        shdr->color = RC_COLOR_BLACK;
-        int32_t kind = shdr->kind;
-        slab_unlock();
-        return weak_upgrade_guarded(target, kind);
-      }
-      slab_unlock();
-      return iris_make_none();
+      /* While the lock is held, a target that is still set has not been given
+       * back to the pool. Its last reference may be going, though. */
+      object_lock(target);
+      int held = weak_target_load(w) == target &&
+                 HDR_READ(shdr->tracked_rc) && rc_add_if_any(shdr);
+      int32_t kind = held ? HDR_READ(shdr->kind) : 0;
+      if (held)
+        HDR_SET(shdr->color, RC_COLOR_BLACK);
+      object_unlock(target);
+      return held ? weak_upgrade_guarded(target, kind) : iris_make_none();
     }
-    slab_unlock();
   }
 #endif
   ensure_alloc_shards();
@@ -18678,16 +18887,16 @@ int32_t iris_weak_ref_alive(IrisWeakRef *w) {
   if ((uintptr_t)target <= (uintptr_t)0xFFFF)
     return 0;
 #if !defined(__wasm__)
-  if (g_slab_pages_live > 0) {
-    slab_lock();
-    IrisAllocHeader *shdr = slab_lookup_hdr_locked(target);
+  if (slab_any()) {
+    IrisAllocHeader *shdr = slab_lookup_hdr(target);
     if (shdr) {
+      object_lock(target);
       int32_t alive = weak_target_load(w) == target &&
-                      shdr->tracked_rc && shdr->rc > 0;
-      slab_unlock();
+                      HDR_READ(shdr->tracked_rc) &&
+                      iris_atom_load_i64(&shdr->rc) > 0;
+      object_unlock(target);
       return alive;
     }
-    slab_unlock();
   }
 #endif
   ensure_alloc_shards();
@@ -18704,6 +18913,7 @@ int32_t iris_weak_ref_alive(IrisWeakRef *w) {
 
 void iris_gc_stats(int64_t *out_alloc, int64_t *out_freed, int64_t *out_cycles,
                    int64_t *out_weak_inval) {
+  mem_settle_counts();
   if (out_alloc)
     *out_alloc = iris_atom_load_i64(&gc_total_allocated);
   if (out_freed)
@@ -18880,6 +19090,7 @@ IrisMap *iris_gc_stats_map(void) {
   iris_map_set_str(m, "cycles_collected", iris_box_i64(cycles));
   iris_map_set_str(m, "weak_refs_invalidated", iris_box_i64(weak_inv));
 
+  mem_settle_counts();
   int64_t raw_allocs = iris_atom_load_i64(&g_raw_allocs);
   int64_t raw_frees = iris_atom_load_i64(&g_raw_frees);
   int64_t raw_live = iris_atom_load_i64(&g_raw_bytes_live);
