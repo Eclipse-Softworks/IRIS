@@ -1,0 +1,89 @@
+// The pidigits program of the Benchmarks Game: digits of pi, one after the other, from a
+// fraction that grows with every step.
+//
+// A number is a list of places of 30 bits, the lowest first. One pass over all three
+// numbers does a whole step. What goes over 30 bits is given to the next place, which
+// may get a little larger by it, so that no place has to wait for the one before.
+
+const BITS: i64 = 30
+const FULL: i64 = 1073741823 // 30 ones
+const HALF: i64 = 4294967295 // 32 ones: no place has more
+
+/// The number, from its first places, in units of place `top`.
+def about(x: &list<i64>, top: i64) -> f64 {
+    var sum = 0.0
+    for i in max(0, top - 5)..len(x) {
+        sum = sum + to_f64(x[i]) * pow(2.0, to_f64(BITS * (i - top)))
+    }
+    return sum
+}
+
+def main() -> i64 {
+    val n = if len(args()) > 1 { parse_i64(args()[1]) ?? 30 } else { 30 }
+    // The digits so far are those of every number between `low / below` and `high / below`.
+    val low: list<i64> = [4]
+    val high: list<i64> = [3]
+    val below: list<i64> = [1]
+    var line = ""
+    var found = 0
+    var k = 1
+    while found < n {
+        // The first place of all three is free, for what the one before it gives.
+        if low[len(low) - 1] + high[len(low) - 1] + below[len(low) - 1] > 0 {
+            push(low, 0)
+            push(high, 0)
+            push(below, 0)
+        }
+        val top = len(below) - 1
+        val under = about(&below, top)
+        val first = about(&low, top) / under
+        val second = about(&high, top) / under
+        var over_low = 0
+        var over_high = 0
+        var over_below = 0
+        if floor(first) == floor(second) {
+            // Both agree on the next digit: write it, take it out, and go on ten times finer.
+            val digit = floor(first) to i64
+            line = line + to_str(digit)
+            found = found + 1
+            if found % 10 == 0 || found == n {
+                println(f"{line:<10}\t:{found}")
+                line = ""
+            }
+            val times = 10 * digit
+            // Places can be below zero for a moment, so here each waits for the one before.
+            for i in 0..top + 1 {
+                val gone = wrapping_mul(below[i], times)
+                val p = wrapping_add(wrapping_sub(wrapping_mul(low[i], 10), gone), over_low)
+                val q = wrapping_add(wrapping_sub(wrapping_mul(high[i], 10), gone), over_high)
+                low[i] = band(p, FULL)
+                high[i] = band(q, FULL)
+                over_low = shr(p, 30)
+                over_high = shr(q, 30)
+            }
+        } else {
+            val a = 2 * k - 1
+            val b = k - 1
+            val c = k + 2
+            val d = 2 * k + 1
+            for i in 0..top + 1 {
+                val x = band(low[i], HALF)
+                val y = band(high[i], HALF)
+                val p = wrapping_add(wrapping_mul(x, a), wrapping_mul(y, 2))
+                val q = wrapping_add(wrapping_mul(x, b), wrapping_mul(y, c))
+                val r = wrapping_mul(band(below[i], HALF), d)
+                val more_low = shr(p, 30)
+                val more_high = shr(q, 30)
+                val more_below = shr(r, 30)
+                low[i] = wrapping_add(band(p, FULL), over_low)
+                high[i] = wrapping_add(band(q, FULL), over_high)
+                below[i] = wrapping_add(band(r, FULL), over_below)
+                over_low = more_low
+                over_high = more_high
+                over_below = more_below
+            }
+            k = k + 1
+        }
+    }
+    return 0
+}

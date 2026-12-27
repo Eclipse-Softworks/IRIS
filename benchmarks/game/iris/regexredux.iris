@@ -1,0 +1,48 @@
+// The regex-redux program of the Benchmarks Game: counts nine patterns in DNA sequences
+// from standard input, and shortens them with five replacements.
+bring std.buffer
+
+def main() -> i64 {
+    val input = unwrap(text_of_bytes(&input_bytes()))
+    val text = regex_replace_all(">[^\n]*\n|\n", input, "")
+    val patterns = [
+        "agggtaaa|tttaccct",
+        "[cgt]gggtaaa|tttaccc[acg]",
+        "a[act]ggtaaa|tttacc[agt]t",
+        "ag[act]gtaaa|tttac[agt]ct",
+        "agg[act]taaa|ttta[agt]cct",
+        "aggg[acg]aaa|ttt[cgt]ccct",
+        "agggt[cgt]aa|tt[acg]accct",
+        "agggta[cgt]a|t[acg]taccct",
+        "agggtaa[cgt]|[acg]ttaccct",
+    ]
+    val changes = [
+        ("tHa[Nt]", "<4>"),
+        ("aND|caN|Ha[DS]|WaS", "<3>"),
+        ("a[NSt]|BY", "<2>"),
+        ("<[^>]*>", "|"),
+        ("\\|[^|][^|]*\\|", "-"),
+    ]
+    val done: chan<(i64, i64)> = channel()
+    par for task in 0..10 {
+        if task == 9 {
+            val (first, by_first) = changes[0]
+            var short = regex_replace_all(first, text, by_first)
+            for i in 1..len(changes) {
+                val (pattern, by) = changes[i]
+                short = regex_replace_all(pattern, short, by)
+            }
+            send(done, (9, len(short)))
+        } else {
+            send(done, (task, len(regex_find_all(patterns[task], text))))
+        }
+    }
+    val counts = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for _ in 0..10 {
+        val (task, n) = recv(done)
+        counts[task] = n
+    }
+    for i in 0..9 { println(f"{patterns[i]} {counts[i]}") }
+    println(f"\n{len(input)}\n{len(text)}\n{counts[9]}")
+    return 0
+}

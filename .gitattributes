@@ -15,3 +15,7 @@ projects/cli_tools/samples/*.jsonl text eol=lf
 projects/cli_tools/samples/*.json  text eol=lf
 projects/cli_tools/samples/*.log   text eol=lf
 projects/cli_tools/samples/*.pcap  binary
+
+# The programs of the Benchmarks Game stay byte for byte as they were fetched.
+benchmarks/game/c/**        -text linguist-vendored
+benchmarks/game/expected/** -text

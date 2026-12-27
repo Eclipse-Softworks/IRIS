@@ -1,0 +1,124 @@
+// The reverse-complement program of the Benchmarks Game: reads DNA sequences from
+// standard input and writes the other strand of each, backwards.
+bring std.buffer
+bring std.os
+
+const LINE: i64 = 60
+const BLOCK: i64 = 60000 // letters
+const PIECE: i64 = 1048576 // bytes
+
+def other_letters() -> list<u8> {
+    val from = bytes_of_text("ACGTUMRWSYKVHDBNacgtumrwsykvhdbn")
+    val to = bytes_of_text("TGCAAKYWSRMBDHVNTGCAAKYWSRMBDHVN")
+    val table: list<u8> = list()
+    for _ in 0..256 { push(table, 0) }
+    for i in 0..len(from) {
+        table[from[i] to i64] = to[i]
+    }
+    return table
+}
+
+/// The position after the line that `from` is in.
+def next_line(all: &list<u8>, from: i64) -> i64 {
+    var at = from
+    while at < len(all) && all[at] != 10 {
+        at = at + 1
+    }
+    return min(at + 1, len(all))
+}
+
+/// Where each sequence starts, and the end of the last one.
+def starts(all: &list<u8>) -> list<i64> {
+    val found: chan<i64> = channel()
+    val many = atomic(0)
+    par for p in 0..(len(all) + PIECE - 1) / PIECE {
+        val end = min((p + 1) * PIECE, len(all))
+        var here = 0
+        for i in p * PIECE..end {
+            if all[i] == 62 {
+                here = here + 1
+            }
+        }
+        if here > 0 {
+            for i in p * PIECE..end {
+                if all[i] == 62 {
+                    send(found, i)
+                    atomic_add(many, 1)
+                }
+            }
+        }
+    }
+    val out: list<i64> = list()
+    for _ in 0..atomic_load(many) { push(out, recv(found)) }
+    list_sort(out)
+    push(out, len(all))
+    return out
+}
+
+/// Part of the other strand: `size` letters from number `from` on. The letters of this one
+/// are in the lines of `all` from `start` on, `count` of them.
+def strand(
+    all: &list<u8>,
+    table: &list<u8>,
+    start: i64,
+    count: i64,
+    from: i64,
+    size: i64,
+) -> list<u8> {
+    val out: list<u8> = list()
+    // Every line of the input has 60 letters and a line end; the last may be shorter.
+    val letter = count - 1 - from
+    var before = letter % LINE
+        + 1 // letters in this line, up to the one at `at`
+    var at = start + letter + letter / LINE
+    var left = size
+    while left > 0 {
+        var room = min(left, LINE)
+        left = left - room
+        while room > 0 {
+            val run = min(room, before)
+            for k in 0..run { push(out, table[all[at - k] to i64]) }
+            room = room - run
+            before = before - run
+            at = at - run
+            if before == 0 {
+                before = LINE
+                at = at - 1
+            }
+        }
+        push(out, 10)
+    }
+    return out
+}
+
+def main() -> i64 {
+    val all = input_bytes()
+    val table = other_letters()
+    val places = starts(&all)
+    for s in 0..len(places) - 1 {
+        val at = places[s]
+        val start = next_line(&all, at)
+        val end = places[s + 1]
+        output_bytes(&list_slice(all, at, start))
+        val count = (end - start) - (end - start + LINE) / (LINE + 1)
+        val blocks = (count + BLOCK - 1) / BLOCK
+        // Every thread takes the next block, and writes it when the ones before are written.
+        val threads = cpu_count()
+        val turns: list<chan<i64>> = list()
+        for _ in 0..threads { push(turns, channel()) }
+        send(turns[0], 0)
+        val next = atomic(0)
+        par for _ in 0..threads {
+            var b = atomic_add(next, 1) - 1
+            while b < blocks {
+                val from = b * BLOCK
+                val part = strand(&all, &table, start, count, from, min(BLOCK, count - from))
+                recv(turns[b % threads])
+                output_bytes(&part)
+                send(turns[(b + 1) % threads], 0)
+                b = atomic_add(next, 1) - 1
+            }
+        }
+    }
+    return 0
+}

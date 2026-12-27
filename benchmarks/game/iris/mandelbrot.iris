@@ -1,0 +1,67 @@
+// The mandelbrot program of the Benchmarks Game: a picture of N x N points, one bit for
+// each, to standard output. 8 points are worked out side by side.
+bring std.buffer
+
+const SIDE: i64 = 8
+const ROWS: i64 = 16 // in a band, which one thread makes
+
+/// One bit for each of the eight points that is still near after 50 rounds.
+def eight(cr: [f64; 8], ci: f64) -> i64 {
+    var zr = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    var zi = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    var r2 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    var i2 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for _ in 0..10 {
+        for _ in 0..5 {
+            for k in 0..SIDE {
+                zi[k] = (zr[k] + zr[k]) * zi[k] + ci
+                zr[k] = r2[k] - i2[k] + cr[k]
+                r2[k] = zr[k] * zr[k]
+                i2[k] = zi[k] * zi[k]
+            }
+        }
+        // A point far away goes on to infinity and is no number then: never `<= 4.0`.
+        var near = 0
+        for k in 0..SIDE {
+            near = wrapping_add(near, if r2[k] + i2[k] <= 4.0 { 1 } else { 0 })
+        }
+        if near == 0 {
+            return 0
+        }
+    }
+    var bits = 0
+    for k in 0..SIDE {
+        bits = bits * 2 + (if r2[k] + i2[k] <= 4.0 { 1 } else { 0 })
+    }
+    return bits
+}
+
+def main() -> i64 {
+    val n = if len(args()) > 1 { parse_i64(args()[1]) ?? 200 } else { 200 }
+    val step = 2.0 / to_f64(n)
+    val done: chan<(i64, list<u8>)> = channel()
+    val bands = (n + ROWS - 1) / ROWS
+    par for band in 0..bands {
+        val part: list<u8> = list()
+        for y in band * ROWS..min((band + 1) * ROWS, n) {
+            val ci = step * to_f64(y) - 1.0
+            for byte in 0..n / SIDE {
+                var cr = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                for k in 0..SIDE {
+                    cr[k] = step * to_f64(SIDE * byte + k) - 1.5
+                }
+                push(part, eight(cr, ci) to u8)
+            }
+        }
+        send(done, (band, part))
+    }
+    val parts: list<list<u8>> = list()
+    for _ in 0..bands { push(parts, list()) }
+    for _ in 0..bands {
+        val (band, part) = recv(done)
+        parts[band] = part
+    }
+    output_bytes(&bytes_of_text(f"P4\n{n} {n}\n"))
+    for part in parts { output_bytes(&part) }
+    return 0
+}

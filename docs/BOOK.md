@@ -3395,8 +3395,37 @@ def main() -> i64 {
 - Reading and writing the elements of a list is cheap, also through a `&mut` parameter.
 - Writing one field of a record is cheap in native code when nothing else holds the record. If something does, the record is copied first, and the interpreter always copies. In a loop that runs millions of times, a record in a list costs the most: take it out, change it, and put it back at the end.
 - Whole-number arithmetic checks for overflow. `wrapping_add` and its relatives do not.
+- A list of `i64`, `f64` or `u8` holds the plain numbers, and a `u8` takes one byte. A list of anything else holds a small object for each element.
+- A `map<i64, i64>` is a flat table, which finds a key at once. Listing its keys or entries turns it into an ordinary map, so do that when the counting is done.
+- A `par for` starts in about 0.05 ms, so a loop with less work than that is quicker without.
+- A record is an object of its own with a count of who refers to it, and so is a choice with a payload. A choice that the program only builds, takes apart with `when`, returns and drops needs neither: a `Node(Tree, Tree)` then takes 8 bytes, and a whole tree is freed at once. It is an ordinary object as soon as the program puts one in a list, a record or a closure, sends or prints it, or lets two others hold it, and also if it holds text or lists itself.
 
-The programs in [`benchmarks/`](../benchmarks/official/README.md) compare IRIS with C, Rust, Go, JavaScript and Python on the same tasks. Run them on your own computer before you rely on a number: they are small, and results differ between machines.
+To let the processor work on several numbers at a time, write a short inner loop over small fixed arrays. The compiler turns this one into vector instructions, with the eight values side by side:
+
+```iris
+/// The value of a polynomial at eight places, `step` apart, all at the same time.
+def at_eight(numbers: &list<f64>, first: f64, step: f64) -> [f64; 8] {
+    var x = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    var value = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for k in 0..8 { x[k] = first + to_f64(k) * step }
+    for i in 0..len(numbers) {
+        val number = numbers[i]
+        for k in 0..8 { value[k] = value[k] * x[k] + number }
+    }
+    return value
+}
+
+def main() -> i64 {
+    val found = at_eight(&[2.0, 0.0, 1.0], 0.0, 1.0) // 2 x^2 + 1
+    assert(found[0] == 1.0 && found[3] == 19.0 && found[7] == 99.0)
+    println("polynomial: ok")
+    return 0
+}
+```
+
+Take a number out of a list before the inner loop, as here. Every index into a list is checked, and a check in the inner loop keeps it at one number at a time.
+
+[`benchmarks/game`](../benchmarks/game/README.md) has the ten programs of the Benchmarks Game at its own sizes, next to the C programs of that website. [`benchmarks/official`](../benchmarks/official/README.md) compares smaller programs in IRIS, C, Rust, Go, JavaScript and Python. Run them on your own computer before you rely on a number: results differ between machines.
 
 ---
 

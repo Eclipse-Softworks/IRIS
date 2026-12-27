@@ -1,0 +1,80 @@
+// The spectral-norm program of the Benchmarks Game: the largest singular value of an
+// endless matrix, from ten rounds of the power method on its first N rows and columns.
+//
+// The value in row i, column j is 1 / u with u = (i + j) (i + j + 1) / 2 + i + 1. One column
+// further, u is larger by i + j + 1, so it takes two additions of whole numbers to follow it.
+bring std.fmt
+
+const ROWS: i64 = 8 // worked out side by side
+
+/// Rows `first` to `last` of the matrix times `v`; of its transpose with `turned`.
+def times(v: &list<f64>, first: i64, last: i64, turned: bool) -> list<f64> {
+    val out: list<f64> = list()
+    var i = first
+    while i < last {
+        var under = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        var more = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        var sum = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        for k in 0..ROWS {
+            val row = i + k
+            under[k] = to_f64(row * (row + 1) / 2 + (if turned { 0 } else { row }) + 1)
+            more[k] = to_f64(row + (if turned { 1 } else { 0 }))
+        }
+        for j in 0..len(v) {
+            val x = v[j]
+            // One division for two rows: x / a is x / (a b) times b.
+            for k in 0..4 {
+                val both = x / (under[k] * under[k + 4])
+                sum[k] = sum[k] + both * under[k + 4]
+                sum[k + 4] = sum[k + 4] + both * under[k]
+            }
+            for k in 0..ROWS {
+                more[k] = more[k] + 1.0
+            }
+            for k in 0..ROWS {
+                under[k] = under[k] + more[k]
+            }
+        }
+        for k in 0..min(ROWS, last - i) { push(out, sum[k]) }
+        i = i + ROWS
+    }
+    return out
+}
+
+/// The matrix times `v`, in parts by several threads.
+def product(v: &list<f64>, turned: bool) -> list<f64> {
+    val n = len(v)
+    val parts = min(thread_count(), n)
+    val done: chan<(i64, list<f64>)> = channel()
+    par for p in 0..parts { send(done, (p, times(v, n * p / parts, n * (p + 1) / parts, turned))) }
+    val rows: list<list<f64>> = list()
+    for _ in 0..parts { push(rows, list()) }
+    for _ in 0..parts {
+        val (p, part) = recv(done)
+        rows[p] = part
+    }
+    val out: list<f64> = list()
+    for part in rows {
+        for x in part { push(out, x) }
+    }
+    return out
+}
+
+def main() -> i64 {
+    val n = if len(args()) > 1 { parse_i64(args()[1]) ?? 100 } else { 100 }
+    var u: list<f64> = list()
+    for _ in 0..n { push(u, 1.0) }
+    var v: list<f64> = list()
+    for _ in 0..10 {
+        v = product(&product(&u, false), true)
+        u = product(&product(&v, false), true)
+    }
+    var uv = 0.0
+    var vv = 0.0
+    for i in 0..n {
+        uv = uv + u[i] * v[i]
+        vv = vv + v[i] * v[i]
+    }
+    println(fmt_float_prec(to_str(sqrt(uv / vv)), 9))
+    return 0
+}
