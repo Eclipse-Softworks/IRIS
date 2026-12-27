@@ -1,0 +1,85 @@
+// The threads of a `par for` stay for the next one. Many loops in a row, loops inside of
+// loops, and loops on several threads at once all do each pass exactly once.
+
+def many_in_a_row() {
+    val out: list<i64> = list()
+    for _ in 0..100 { push(out, 0) }
+    for round in 1..301 {
+        par for i in 0..100 { out[i] = i * round }
+        // Loops of other sizes in between, down to a single pass.
+        val sum = atomic(0)
+        par for i in 0..round % 20 { atomic_add(sum, i + 1) }
+        val n = round % 20
+        assert(atomic_load(sum) == n * (n + 1) / 2)
+    }
+    for i in 0..100 { assert(out[i] == i * 300) }
+}
+
+def inside_of_each_other() {
+    for _ in 0..5 {
+        val sum = atomic(0)
+        par for i in 0..6 {
+            par for k in 0..50 { atomic_add(sum, i * k) }
+        }
+        assert(atomic_load(sum) == 15 * 1225)
+    }
+}
+
+def on_several_threads() {
+    val done: chan<i64> = channel()
+    for t in 0..6 {
+        spawn {
+            var total = 0
+            for _ in 0..20 {
+                val sum = atomic(0)
+                par for i in 0..40 { atomic_add(sum, i + t) }
+                total = total + atomic_load(sum)
+            }
+            send(done, total)
+        }
+    }
+    var sum = 0
+    for _ in 0..6 { sum = sum + recv(done) }
+    assert(sum == 20 * (6 * 780 + 40 * 15))
+}
+
+// The passes run at the same time: each one waits for a message of the next.
+def talking_to_each_other() {
+    val n = min(thread_count(), 8)
+    for _ in 0..30 {
+        val lines: list<chan<i64>> = list()
+        for _ in 0..n { push(lines, channel()) }
+        val sum = atomic(0)
+        par for i in 0..n {
+            send(lines[i], i)
+            atomic_add(sum, recv(lines[(i + 1) % n]))
+        }
+        assert(atomic_load(sum) == n * (n - 1) / 2)
+    }
+}
+
+def with_values_of_their_own() {
+    for round in 0..40 {
+        val done: chan<list<str>> = channel()
+        par for i in 0..32 {
+            val words: list<str> = list()
+            for k in 0..20 { push(words, f"{round} {i} {k}") }
+            send(done, words)
+        }
+        var letters = 0
+        for _ in 0..32 {
+            for word in recv(done) { letters = letters + len(word) }
+        }
+        assert(letters > 32 * 20 * 5)
+    }
+}
+
+def main() -> i64 {
+    many_in_a_row()
+    inside_of_each_other()
+    on_several_threads()
+    talking_to_each_other()
+    with_values_of_their_own()
+    println("par for again: ok")
+    return 0
+}
