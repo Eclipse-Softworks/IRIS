@@ -579,11 +579,38 @@ pub(super) fn spawn_piped(
             Ok(())
         });
     }
-    let child = process
-        .spawn()
+    let child = spawn_for_long(process)
         .map_err(|error| platform_error("start piped sandboxed worker", error))?;
     drop(ruleset);
     Ok(PipedSession::from_child(child, work, limits))
+}
+
+/// Starts a worker that outlives the calling thread. `PDEATHSIG` ends a child
+/// when the *thread* that started it ends: a worker for a new version, started
+/// by the thread of the upgrade request, was gone with the next request. This
+/// thread lasts as long as the process.
+fn spawn_for_long(command: std::process::Command) -> std::io::Result<std::process::Child> {
+    use std::sync::{mpsc, Mutex, OnceLock};
+    type Reply = std::io::Result<std::process::Child>;
+    type Job = (std::process::Command, mpsc::Sender<Reply>);
+    static STARTER: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+    let gone = || std::io::Error::other("the thread that starts workers is gone");
+    let starter = STARTER.get_or_init(|| {
+        let (sender, jobs) = mpsc::channel::<Job>();
+        // Without the thread `jobs` is dropped, and sending reports it.
+        let _ = std::thread::Builder::new()
+            .name("iris-worker-starter".to_owned())
+            .spawn(move || {
+                for (mut command, reply) in jobs {
+                    let _ = reply.send(command.spawn());
+                }
+            });
+        Mutex::new(sender)
+    });
+    let (reply, answer) = mpsc::channel();
+    let sender = starter.lock().map_err(|_| gone())?.clone();
+    sender.send((command, reply)).map_err(|_| gone())?;
+    answer.recv().map_err(|_| gone())?
 }
 
 /// User + system CPU time of a running process, from `/proc/<pid>/stat`.
