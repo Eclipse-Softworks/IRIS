@@ -1,0 +1,63 @@
+// The binary-trees program of the Benchmarks Game: builds and counts very many small trees.
+
+bring std.os
+
+choice Tree {
+    Leaf,
+    Node(Tree, Tree),
+}
+
+def grow(depth: i64) -> Tree {
+    return if depth <= 0 {
+        Tree.Node(Tree.Leaf, Tree.Leaf)
+    } else {
+        Tree.Node(grow(depth - 1), grow(depth - 1))
+    }
+}
+
+def count(t: &Tree) -> i64 {
+    return when t {
+        Tree.Leaf => 0,
+        Tree.Node(l, r) => 1 + count(l) + count(r),
+    }
+}
+
+def main() -> i64 {
+    val n = if len(args()) > 1 { parse_i64(args()[1]) ?? 10 } else { 10 }
+    val most = max(6, n)
+    val stretched: chan<i64> = channel()
+    val others_done: chan<i64> = channel()
+    val lived: chan<i64> = channel()
+    spawn {
+        send(stretched, count(&grow(most + 1)))
+        val long = grow(most)
+        recv(others_done)
+        send(lived, count(&long))
+    }
+    // All trees of one depth have about as many nodes as those of any other. Each part gets
+    // the same share of everything, so few threads build the largest trees at a time.
+    val depths = (most - 4) / 2 + 1
+    val nodes: list<atomic<i64>> = list()
+    for _ in 0..depths { push(nodes, atomic(0)) }
+    val parts = cpu_count()
+    par for p in 0..parts {
+        for d in 0..depths {
+            val times = shl(1, most - 2 * d)
+            val from = clamp(p * depths - d * parts, 0, parts)
+            val to = clamp((p + 1) * depths - d * parts, 0, parts)
+            var here = 0
+            for _ in times * from / parts..times * to / parts {
+                here = here + count(&grow(4 + 2 * d))
+            }
+            atomic_add(nodes[d], here)
+        }
+    }
+    send(others_done, 0)
+    println(f"stretch tree of depth {most + 1}\t check: {recv(stretched)}")
+    for d in 0..depths {
+        val times = shl(1, most - 2 * d)
+        println(f"{times}\t trees of depth {4 + 2 * d}\t check: {atomic_load(nodes[d])}")
+    }
+    println(f"long lived tree of depth {most}\t check: {recv(lived)}")
+    return 0
+}

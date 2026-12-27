@@ -1,0 +1,93 @@
+// The k-nucleotide program of the Benchmarks Game: counts how often short pieces occur in
+// the third DNA sequence of standard input, with a map for each length.
+bring std.buffer
+bring std.fmt
+
+/// The letters of the third sequence as 0 to 3, for A, C, G and T.
+def third_sequence() -> list<u8> {
+    val all = input_bytes()
+    val n = len(all)
+    var at = 0
+    var seen = 0
+    while at < n && seen < 3 {
+        if all[at] == 62 {
+            seen = seen + 1
+        }
+        at = at + 1
+    }
+    while at < n && all[at] != 10 {
+        at = at + 1
+    }
+    val codes: list<u8> = list()
+    // The bits 1 and 2 of a letter tell the four apart, in both cases.
+    val code_of: list<u8> = [0, 1, 3, 2]
+    for i in at + 1..n {
+        val c = all[i] to i64
+        if c > 32 { push(codes, code_of[c / 2 % 4]) }
+    }
+    return codes
+}
+
+def counts_of(codes: &list<u8>, size: i64) -> map<i64, i64> {
+    val counts: map<i64, i64> = map()
+    val mask = shl(1, 2 * size) - 1
+    var key = 0
+    for i in 0..min(size - 1, len(codes)) {
+        key = key * 4 + (codes[i] to i64)
+    }
+    for i in size - 1..len(codes) {
+        key = band(shl(key, 2) + (codes[i] to i64), mask)
+        map_set(counts, key, (map_get(counts, key) ?? 0) + 1)
+    }
+    return counts
+}
+
+def name_of(key: i64, size: i64) -> str {
+    var out = ""
+    var left = key
+    for _ in 0..size {
+        out = slice("ACGT", left % 4, left % 4 + 1) + out
+        left = left / 4
+    }
+    return out
+}
+
+/// The share of each piece of this length, the most frequent first.
+def shares(codes: &list<u8>, size: i64) -> str {
+    val counts = counts_of(codes, size)
+    val lines: list<(i64, str)> = list()
+    for (key, n) in map_entries(counts) { push(lines, (0 - n, name_of(key, size))) }
+    list_sort(lines)
+    var out = ""
+    for (n, name) in lines {
+        val share = to_f64(0 - n) * 100.0 / to_f64(len(codes) - size + 1)
+        out = out + name + " " + fmt_float_prec(to_str(share), 3) + "\n"
+    }
+    return out
+}
+
+def count_of(codes: &list<u8>, piece: &str) -> str {
+    var key = 0
+    for i in 0..len(piece) {
+        key = key * 4 + unwrap(find("ACGT", slice(piece, i, i + 1)))
+    }
+    val counts = counts_of(codes, len(piece))
+    return f"{map_get(counts, key) ?? 0}\t{piece}"
+}
+
+def main() -> i64 {
+    val codes = third_sequence()
+    val pieces = ["GGTATTTTAATTTATAGT", "GGTATTTTAATT", "GGTATT", "GGTA", "GGT"]
+    val done: chan<(i64, str)> = channel()
+    par for task in 0..7 {
+        val text = if task < 5 { count_of(&codes, pieces[task]) } else { shares(&codes, 7 - task) }
+        send(done, (6 - task, text))
+    }
+    val texts = ["", "", "", "", "", "", ""]
+    for _ in 0..7 {
+        val (at, text) = recv(done)
+        texts[at] = text
+    }
+    for text in texts { println(text) }
+    return 0
+}

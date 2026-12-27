@@ -1,0 +1,108 @@
+// The fannkuch-redux program of the Benchmarks Game. A permutation of up to 15 numbers is
+// one u64 with four bits for each, the first in the lowest. Eight are flipped side by side.
+
+const LANES: i64 = 8
+
+// The first `k + 1` numbers in reverse order; `k` is the first number itself.
+def flipped(p: u64) -> u64 {
+    val k = band(p, 15)
+    // All 16 in reverse order: the halves of each byte, then the bytes.
+    var r = bor(band(shr(p, 4), 1085102592571150095), shl(band(p, 1085102592571150095), 4))
+    r = bor(band(shr(r, 8), 71777214294589695), shl(band(r, 71777214294589695), 8))
+    r = bor(band(shr(r, 16), 281470681808895), shl(band(r, 281470681808895), 16))
+    r = bor(shr(r, 32), shl(r, 32))
+    val bits = shl(k, 2)
+    val part = wrapping_sub(shl(16, bits), 1)
+    return bor(shr(r, wrapping_sub(60, bits)), bxor(p, band(p, part)))
+}
+
+def factorial(n: i64) -> i64 {
+    return if n < 2 { 1 } else { n * factorial(n - 1) }
+}
+
+/// Flips for the permutations from number `first` on: the sum with alternating signs, and
+/// the most for one.
+def block(n: i64, first: i64, size: i64) -> (i64, i64) {
+    // The permutation with this number.
+    var count = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var p: u64 = 0
+    for i in 0..n {
+        p = bor(p, shl(i to u64, (4 * i) to u64))
+    }
+    var left = first
+    var i = n - 1
+    while i > 0 {
+        val f = factorial(i)
+        val d = left / f
+        left = left % f
+        count[i] = d
+        for _ in 0..d {
+            p = rotated(p, i)
+        }
+        i = i - 1
+    }
+    var sum = 0
+    var most = 0
+    var done = 0
+    while done < size {
+        var q: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+        for lane in 0..LANES {
+            q[lane] = p
+            // The next permutation: turn the first two, and longer parts when a count is full.
+            var r = 1
+            p = rotated(p, 1)
+            count[1] = count[1] + 1
+            while r < n - 1 && count[r] > r {
+                count[r] = 0
+                r = r + 1
+                p = rotated(p, r)
+                count[r] = count[r] + 1
+            }
+        }
+        var flips: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+        var going: u64 = 1
+        while going != 0 {
+            going = 0
+            for lane in 0..LANES {
+                val k = band(q[lane], 15)
+                going = bor(going, k)
+                flips[lane] = wrapping_add(flips[lane], if k != 0 { 1 } else { 0 })
+                q[lane] = flipped(q[lane])
+            }
+        }
+        for lane in 0..LANES {
+            val here = if done + lane < size { flips[lane] to i64 } else { 0 }
+            most = max(most, here)
+            sum = if lane % 2 == 0 { sum + here } else { sum - here }
+        }
+        done = done + LANES
+    }
+    return (sum, most)
+}
+
+// The first `r + 1` numbers turned by one: the first goes to place `r`.
+def rotated(p: u64, r: i64) -> u64 {
+    val bits = shl(r, 2) to u64
+    val part = wrapping_sub(shl(16, bits), 1)
+    val turned = bor(shr(band(p, part), 4), shl(band(p, 15), bits))
+    return bor(turned, bxor(p, band(p, part)))
+}
+
+def main() -> i64 {
+    val n = if len(args()) > 1 { parse_i64(args()[1]) ?? 7 } else { 7 }
+    val all = factorial(n)
+    // Blocks begin at even numbers, so that the signs alternate as they should.
+    val blocks = if all < 100000 { 1 } else { 240 }
+    val size = all / blocks
+    val done: chan<(i64, i64)> = channel()
+    par for b in 0..blocks { send(done, block(n, b * size, size)) }
+    var sum = 0
+    var most = 0
+    for _ in 0..blocks {
+        val (s, m) = recv(done)
+        sum = sum + s
+        most = max(most, m)
+    }
+    println(f"{sum}\nPfannkuchen({n}) = {most}")
+    return 0
+}

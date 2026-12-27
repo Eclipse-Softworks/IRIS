@@ -1,0 +1,133 @@
+// The fasta program of the Benchmarks Game: writes three long DNA sequences.
+// Threads make the lines in blocks; each starts its random numbers where it has to.
+bring std.buffer
+
+const ALU: str = "GGCCGGGCGCGGTGGCTCACGCCTGTAATCCCAGCACTTTGGGAGGCCGAGGCGGGCGGATCACCTGAGGTCAGGAGTTCGAGACCAGCCTGGCCAACATGGTGAAACCCCGTCTCTACTAAAAATACAAAAATTAGCCGGGCGTGGTGGCGCGCGCCTGTAATCCCAGCTACTCGGGAGGCTGAGGCAGGAGAATCGCTTGAACCCGGGAGGCGGAGGTTGCAGTGAGCCGAGATCGCGCCACTGCACTCCAGCCTGGGCGACAGAGCGAGACTCCGTCTCAAAAA"
+const LINE: i64 = 60
+const BLOCK: i64 = 300000 // letters
+const RANGE: i64 = 139968
+
+/// The seed after `n` more random numbers.
+def seed_after(start: i64, n: i64) -> i64 {
+    var times = 3877
+    var plus = 29573
+    var seed = start
+    var left = n
+    while left > 0 {
+        if left % 2 == 1 {
+            seed = (seed * times + plus) % RANGE
+        }
+        plus = (plus * times + plus) % RANGE
+        times = times * times % RANGE
+        left = left / 2
+    }
+    return seed
+}
+
+/// The letter for each random number that there is.
+def letter_table(letters: &str, shares: &list<f64>) -> list<u8> {
+    val out: list<u8> = list()
+    val codes = bytes_of_text(letters)
+    var k = 0
+    var upto = shares[0]
+    for r in 0..RANGE {
+        while k < len(shares) - 1 && to_f64(r) / to_f64(RANGE) >= upto {
+            k = k + 1
+            upto = upto + shares[k]
+        }
+        push(out, codes[k])
+    }
+    return out
+}
+
+def random_block(table: &list<u8>, start: i64, n: i64) -> list<u8> {
+    val out: list<u8> = list()
+    var seed = start
+    var left = n
+    while left > 0 {
+        for _ in 0..min(left, LINE) {
+            seed = (seed * 3877 + 29573) % RANGE
+            push(out, table[seed])
+        }
+        push(out, 10)
+        left = left - LINE
+    }
+    return out
+}
+
+def repeated_block(source: &list<u8>, from: i64, n: i64) -> list<u8> {
+    val out: list<u8> = list()
+    var at = from % len(source)
+    var left = n
+    while left > 0 {
+        for _ in 0..min(left, LINE) {
+            push(out, source[at])
+            at = at + 1
+            if at == len(source) {
+                at = 0
+            }
+        }
+        push(out, 10)
+        left = left - LINE
+    }
+    return out
+}
+
+/// Writes `n` letters. `make` gives a block: where it starts, and how long it is.
+def write_blocks(n: i64, make: |i64, i64| -> list<u8>) {
+    val blocks = (n + BLOCK - 1) / BLOCK
+    val wave = 64
+    var first = 0
+    while first < blocks {
+        val here = min(wave, blocks - first)
+        val done: chan<(i64, list<u8>)> = channel()
+        par for b in 0..here {
+            val from = (first + b) * BLOCK
+            send(done, (b, make(from, min(BLOCK, n - from))))
+        }
+        val parts: list<list<u8>> = list()
+        for _ in 0..here { push(parts, list()) }
+        for _ in 0..here {
+            val (b, part) = recv(done)
+            parts[b] = part
+        }
+        for part in parts { output_bytes(&part) }
+        first = first + here
+    }
+}
+
+def main() -> i64 {
+    val n = if len(args()) > 1 { parse_i64(args()[1]) ?? 1000 } else { 1000 }
+    val alu = bytes_of_text(ALU)
+    val codes: list<f64> = [
+        0.27,
+        0.12,
+        0.12,
+        0.27,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+        0.02,
+    ]
+    val human: list<f64> = [0.3029549426680, 0.1979883004921, 0.1975473066391, 0.3015094502008]
+    output_bytes(&bytes_of_text(">ONE Homo sapiens alu\n"))
+    write_blocks(2 * n, |from: i64, size: i64| repeated_block(&alu, from, size))
+    val iub = letter_table("acgtBDHKMNRSVWY", &codes)
+    output_bytes(&bytes_of_text(">TWO IUB ambiguity codes\n"))
+    write_blocks(3 * n, |from: i64, size: i64| random_block(&iub, seed_after(42, from), size))
+    val start = seed_after(42, 3 * n)
+    val frequencies = letter_table("acgt", &human)
+    output_bytes(&bytes_of_text(">THREE Homo sapiens frequency\n"))
+    write_blocks(
+        5 * n,
+        |from: i64, size: i64| random_block(&frequencies, seed_after(start, from), size),
+    )
+    return 0
+}

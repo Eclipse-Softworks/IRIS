@@ -1,0 +1,255 @@
+// The n-body program of the Benchmarks Game: the sun and its four largest planets, N steps.
+//
+// A body has four numbers, x, y, z and one that is not used, so that the processor can work
+// on all of a body at once. The ten pairs of bodies are worked out side by side.
+//
+// Every pair pulls with 1 / distance^3. A square root and a division for each take most of
+// the time of a step. But the pull changes little from step to step: what the last three
+// steps had tells the next one to a few parts in ten thousand, and from there a short series
+// gives all its digits.
+bring std.fmt
+
+const DAYS: f64 = 365.24 // in a year
+const SUN: f64 = 39.47841760435743 // its mass
+const STEP: f64 = 0.01
+
+def energy(place: &[f64; 20], speed: &[f64; 20], mass: &[f64; 5]) -> f64 {
+    var sum = 0.0
+    for i in 0..5 {
+        var square = 0.0
+        for c in 0..3 {
+            square = square + speed[4 * i + c] * speed[4 * i + c]
+        }
+        sum = sum + 0.5 * mass[i] * square
+        for j in i + 1..5 {
+            var apart = 0.0
+            for c in 0..3 {
+                val d = place[4 * i + c] - place[4 * j + c]
+                apart = apart + d * d
+            }
+            sum = sum - mass[i] * mass[j] / sqrt(apart)
+        }
+    }
+    return sum
+}
+
+def main() -> i64 {
+    val steps = if len(args()) > 1 { parse_i64(args()[1]) ?? 1000 } else { 1000 }
+    var place = [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        4.84143144246472090,
+        -1.16032004402742839,
+        -0.103622044471123109,
+        0.0,
+        8.34336671824457987,
+        4.12479856412430479,
+        -0.403523417114321381,
+        0.0,
+        12.8943695621391310,
+        -15.1111514016986312,
+        -0.223307578892655734,
+        0.0,
+        15.3796971148509165,
+        -25.9193146099879641,
+        0.179258772950371181,
+        0.0,
+    ]
+    var speed = [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.00166007664274403694 * DAYS,
+        0.00769901118419740425 * DAYS,
+        -0.0000690460016972063023 * DAYS,
+        0.0,
+        -0.00276742510726862411 * DAYS,
+        0.00499852801234917238 * DAYS,
+        0.0000230417297573763929 * DAYS,
+        0.0,
+        0.00296460137564761618 * DAYS,
+        0.00237847173959480950 * DAYS,
+        -0.0000296589568540237556 * DAYS,
+        0.0,
+        0.00268067772490389322 * DAYS,
+        0.00162824170038242295 * DAYS,
+        -0.0000951592254519715870 * DAYS,
+        0.0,
+    ]
+    val mass = [
+        SUN,
+        0.000954791938424326609 * SUN,
+        0.000285885980666130812 * SUN,
+        0.0000436624404335156298 * SUN,
+        0.0000515138902046611451 * SUN,
+    ]
+    // The sun moves so that the whole does not.
+    for i in 1..5 {
+        for c in 0..3 {
+            speed[c] = speed[c] - speed[4 * i + c] * mass[i] / SUN
+        }
+    }
+    println(fmt_float_prec(to_str(energy(&place, &speed, &mass)), 9))
+    // Ten pairs, and two more so that they come in fours.
+    var apart = [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    ]
+    var pull = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    apart[40] = 1.0
+    apart[44] = 1.0
+    // Speeds are in distance for each step from here on.
+    for c in 0..20 {
+        speed[c] = speed[c] * STEP
+    }
+    // What a pull does to the speed, for each body that pulls.
+    var weight = [0.0, 0.0, 0.0, 0.0, 0.0]
+    for b in 0..5 {
+        weight[b] = mass[b] * STEP * STEP
+    }
+    // The pull of each pair in the three steps before, had the bodies come straight here.
+    var last = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    var older = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    var oldest = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    var far = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for back in 1..4 {
+        var p = 0
+        for i in 0..4 {
+            for j in i + 1..5 {
+                var square = 0.0
+                for c in 0..3 {
+                    val d = place[4 * i + c]
+                        - place[4 * j + c]
+                        - (back to f64) * (speed[4 * i + c] - speed[4 * j + c])
+                    square = square + d * d
+                }
+                val then = 1.0 / (square * sqrt(square))
+                if back == 1 {
+                    last[p] = then
+                } else if back == 2 {
+                    older[p] = then
+                } else {
+                    oldest[p] = then
+                }
+                p = p + 1
+            }
+        }
+    }
+    // The two pairs that are none.
+    for p in 10..12 {
+        last[p] = 1.0
+        older[p] = 1.0
+        oldest[p] = 1.0
+    }
+    for _ in 0..steps {
+        var k = 0
+        for i in 0..4 {
+            for j in i + 1..5 {
+                for c in 0..4 {
+                    apart[4 * k + c] = place[4 * i + c] - place[4 * j + c]
+                }
+                k = wrapping_add(k, 1)
+            }
+        }
+        for p in 0..12 {
+            far[
+                p,
+            ] = apart[4 * p] * apart[4 * p]
+                + apart[4 * p + 1] * apart[4 * p + 1]
+                + apart[4 * p + 2] * apart[4 * p + 2]
+        }
+        for p in 0..12 {
+            val guess = 3.0 * (last[p] - older[p]) + oldest[p]
+            // 1 / sqrt(1 - off), as a series.
+            val off = 1.0 - (far[p] * far[p]) * (far[p] * (guess * guess))
+            pull[p] = guess + (guess * off) * ((0.5 + off * 0.375) + (off * off) * 0.3125)
+        }
+        for p in 0..12 {
+            oldest[p] = older[p]
+        }
+        for p in 0..12 {
+            older[p] = last[p]
+        }
+        for p in 0..12 {
+            last[p] = pull[p]
+        }
+        k = 0
+        for i in 0..4 {
+            for j in i + 1..5 {
+                for c in 0..4 {
+                    apart[4 * k + c] = apart[4 * k + c] * pull[k]
+                }
+                for c in 0..4 {
+                    speed[4 * i + c] = speed[4 * i + c] - apart[4 * k + c] * weight[j]
+                }
+                for c in 0..4 {
+                    speed[4 * j + c] = speed[4 * j + c] + apart[4 * k + c] * weight[i]
+                }
+                k = wrapping_add(k, 1)
+            }
+        }
+        for c in 0..20 {
+            place[c] = place[c] + speed[c]
+        }
+    }
+    for c in 0..20 {
+        speed[c] = speed[c] / STEP
+    }
+    // The fourth numbers are used, too, or the compiler works on three at a time.
+    var rest = 0.0
+    for i in 0..5 {
+        rest = rest + place[4 * i + 3] + speed[4 * i + 3]
+    }
+    assert(rest == 0.0)
+    println(fmt_float_prec(to_str(energy(&place, &speed, &mass)), 9))
+    return 0
+}
