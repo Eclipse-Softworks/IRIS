@@ -26,6 +26,9 @@ fn run(dir: &Path, name: &str, source: &str, interpreted: bool) -> String {
     let mut command = Command::new(env!("CARGO_BIN_EXE_iris"));
     command.arg(&file).args(["--emit", "eval"]).current_dir(dir);
     command.env_remove("IRIS_FORCE_INTERP");
+    // 100 commits wait for the disk about 1,000 times, and on a slow or busy
+    // one that took longer than the usual 15 seconds.
+    command.env("IRIS_NATIVE_TIMEOUT", "180");
     if interpreted {
         command.env("IRIS_FORCE_INTERP", "1");
     }
