@@ -27,8 +27,8 @@ about medicine, epidemics or real servers.
 
 | Folder | What it shows |
 |---|---|
-| `crunch/` | Three simulations in IRIS and a menu to start them: three stars, two galaxies, a wind tunnel |
-| `human_problems/` | An epidemic, a sequence alignment and a peptide search as calculations, in IRIS and Python |
-| `neural_dialogue/`, `conversational_evolution/` | Small language models and dialogue rules |
+| `crunch/` | Three simulations: three stars, two galaxies, a wind tunnel. `iris-crunch.py` runs these and the next ones |
+| `human_problems/` | An epidemic, a hospital, a sequence alignment and properties of peptides; two of them also in Python to compare |
+| `neural_dialogue/` | A small language model that learns from examples |
+| `conversational_evolution/` | Dialogue rules with numbers that a search could change |
 | `llm_governor_loop.py` | A language model proposes a policy, the gates of `iris evolve` test it |
-| `benchmark_adaptive_gateway.py` | A simulated server under changing load, in Python |
