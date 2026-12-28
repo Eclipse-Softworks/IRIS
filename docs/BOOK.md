@@ -929,6 +929,19 @@ def main() -> i64 {
 }
 ```
 
+The loop variable is a copy. To change the elements themselves, iterate over `&mut`:
+
+```iris
+def main() -> i64 {
+    var weights = list(3, 5, 8)
+    for w in &mut weights {
+        *w = *w * 2
+    }
+    assert(weights == list(6, 10, 16))
+    return 0
+}
+```
+
 Notice that `while countdown > 0` explicitly mutates `countdown` inside the loop body. The compiler's lint pass warns when a `while` loop condition references variables that never change inside the loop body (a common bug when forgetting `i = i + 1`).
 
 ---
@@ -1451,6 +1464,21 @@ def main() -> i64 {
 }
 ```
 
+To change what an option or a result holds, match it with `&mut`. The names of the pattern then stand for the parts themselves (Section 8.3):
+
+```iris
+record Session { user: str, clicks: i64 = 0 }
+
+def main() -> i64 {
+    var current: option<Session> = some(Session { user: "ada" })
+    if let some(s) = &mut current {
+        s.clicks += 1
+    }
+    assert(unwrap(current).clicks == 1)
+    return 0
+}
+```
+
 Note an important IRIS standard-library rule illustrated here: `parse_i64(s)` and `parse_f64(s)` return **`option<i64>` / `option<f64>`** (not `result`), so match `some(n)` and `none`—or coalesce directly with `??`.
 
 ---
@@ -1538,6 +1566,7 @@ The compiler checks that the arms of every `when` cover every value: `choice` va
 
 - **Counting a guarded or nested arm as the whole case**: `some(0) => ...` or `some(x) if x > 0 => ...` leaves the other values of `some` unhandled.
 - **Using `match` instead of `when`**: `match` is reserved; IRIS uses `when` for pattern matching.
+- **Changing a copy**: in `when x { some(s) => { s.n = 1 }, .. }` the name `s` is a copy, and `x` stays as it was. Write `when &mut x`.
 - **Forgetting a fallback arm after guarded arms**: guarded patterns may all evaluate to `false` at runtime, so include an unguarded catch-all arm.
 
 #### Try It Yourself
@@ -1858,6 +1887,31 @@ def main() -> i64 {
 ```
 
 If a known callback changes a copy and loses the write, the checker can report `E0101` at the argument that introduced the copy. Follow the parameter types from the caller to the assignment. If a working copy is intentional, pass a value and return the computed result.
+
+#### Changing what is inside
+
+A pattern or a loop that takes a value apart through `&mut` names its parts. A change to such a name is a change to the value:
+
+```iris
+record Sensor { name: str, offset: f64 = 0.0 }
+
+def main() -> i64 {
+    var newest: option<Sensor> = some(Sensor { name: "door" })
+    if let some(s) = &mut newest {
+        s.offset = 0.5
+    }
+    assert(unwrap(newest).offset == 0.5)
+
+    var counts = list(1, 2, 3)
+    for n in &mut counts {
+        *n = *n * 10
+    }
+    assert(counts == list(10, 20, 30))
+    return 0
+}
+```
+
+Fields are changed with `s.offset = ..`, a whole part with `*n = ..`. Without `&mut` the names stand for copies. A closure or a thread cannot use a name that is changed this way (`E0128`): give it the value first, `val v = *n`. If an arm puts another variant in place of the value and then changes a name of the old one, the program stops with `E0406`.
 
 Dereference write-back also supports conditional references, loop mutations, compound assignments and projected targets such as `(*p).field = v`.
 
@@ -3375,8 +3429,37 @@ Getting smooth 60 FPS responsiveness on a CPU vector rasterizer comes down to av
 1. **Always stage the release `iris_ui_host`**: debug builds of `tiny-skia` / `cosmic-text` run roughly 10× slower than release builds. Build `cargo build --release -p iris_ui_host` and pass `--release` to `iris bundle` (note: modern IRIS prefers release `iris_ui_host` automatically during release bundles).
 2. **Avoid redundant rounded-clip masks**: full-screen `PushRoundClip` masks allocate and composite pixel alpha masks across the entire viewport. Keep `PushClip` rectangular for uncurved viewports and paint vector grids/trails in batched `draw_cmd_polyline` commands rather than hundreds of tiny separate rect/line primitives.
 3. **Sample camera grids only when `info.seq != last_cam_seq`**: skip re-running CV feature extraction when the camera background thread has not produced a newer frame sequence number.
-4. **Poll events instead of blocking unconditionally during active motion**: use `ui_native_poll(lib, 0)` or short timeouts while `ui_state_has_active_transitions(ui_st)` or live simulation/camera capture is active, and longer waits when purely idle.
-5. **Re-use `DrawBuffer` and detach cleanly**: pre-allocate `draw_buf_new(...)` outside the loop and never let persistent data leak onto the frame pool.
+4. **Wait for the next frame inside of `ui_native_poll`**: give it what is left of the 16 ms of a frame. It returns as soon as something happens. `sleep_ms` does not, and Windows may sleep up to 16 ms longer than asked: frames that needed 13 ms of work came every 26 ms with it, and every 16 ms with the wait in `ui_native_poll`.
+5. **Draw only when something has changed**: when nothing moves and no event has come, keep the last picture. A window of 1060 x 720 that drew the same picture ten times a second used 17% of a core, and 0.3% when it did not. `ui_native_poll` waits at most 100 ms.
+6. **Re-use `DrawBuffer` and detach cleanly**: pre-allocate `draw_buf_new(...)` outside the loop and never let persistent data leak onto the frame pool.
+
+#### Look at the window without opening it
+
+A window that compiles can still have text that is cut off. A headless host draws the same picture into a file, so that you, or a test, can look at each state in several sizes:
+
+```iris
+bring std.ui
+
+/// Saves what `draw` lists as a PNG of `w` x `h`.
+def picture(file: &str, w: i64, h: i64, draw: |DrawBuffer| -> DrawBuffer) -> result<i64, str> {
+    val host = OwnedUiHost { lib: ui_open_native_host(UiHostMode.Headless, "picture", w, h, "")? }
+    val owned = OwnedDrawBuffer { buf: draw_buf_new(1048576) }
+    val shown = ui_native_submit(host.lib, draw(owned.buf))
+    return if shown == 0 && ui_native_save_png(host.lib, file) == 0 { ok(0) } else { err("no picture") }
+}
+```
+
+`ui_native_measure_text` tells how wide a text will be. A test can compare that with the room it has, and check that no two texts lie on each other.
+
+#### What makes a window easy to read
+
+- Say the finding as the largest text ("The beans need water today"), not the name of the program, which stands in the title bar.
+- Give one picture from the subject itself a third of the window or more: the clock of a timer, the candles of a price, the room in front of a sensor.
+- Group with space, 8 pixels inside and 24 between, before you draw a frame. Frames in frames make everything equally loud.
+- Use one colour for the main button and for what is chosen, and give each colour of the data one meaning.
+- Five sizes of text are enough. Text needs a contrast of 4.5 to 1 with its ground; the contrast of two colours can be calculated.
+- Numbers belong to the right, so that their digits stand below each other.
+- Draw every state once: nothing yet, starting, usual, failed, too much.
 
 For a measured example, see the [round tracker](../projects/round_tracker/README.md). In December 2026 its window drew 63 pictures a second on an 8-core Ryzen with Windows, used about 5% of the processor and 39 MB of memory, and had new positions 1.9 ms after a picture arrived. The program drew these pictures itself. With the camera of a laptop, which gave 15 pictures a second, new positions came 11.6 ms after a picture was handed over, 7.4 ms of them waiting, with 3.4% of the processor and 49 MB. A larger window costs more.
 
