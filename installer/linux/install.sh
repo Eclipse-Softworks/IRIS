@@ -3,7 +3,7 @@
 # IRIS Language Installer for Linux
 # ──────────────────────────────────────────────────────────────────────────
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/moon9t/iris/master/installer/linux/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/master/installer/linux/install.sh | bash
 #   # or
 #   bash install.sh
 #
@@ -73,7 +73,7 @@ find_iris_binary() {
     target="$(detect_arch)"
     local tag="v${VERSION}"
     local archive="iris-${tag}-${target}.tar.gz"
-    local url="https://github.com/moon9t/iris/releases/download/${tag}/${archive}"
+    local url="https://github.com/Eclipse-Softworks/IRIS/releases/download/${tag}/${archive}"
 
     step "Downloading IRIS ${tag} for ${target}..."
     local tmp
@@ -116,26 +116,6 @@ add_to_path() {
 
     # Also update current session
     export PATH="$BIN_DIR:$PATH"
-}
-
-# ── Install stdlib ────────────────────────────────────────────────────────
-install_stdlib() {
-    local script_dir
-    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    local stdlib_src=""
-
-    # Check next to script
-    if [[ -d "$script_dir/stdlib" ]]; then
-        stdlib_src="$script_dir/stdlib"
-    elif [[ -d "$script_dir/../../stdlib" ]]; then
-        stdlib_src="$script_dir/../../stdlib"
-    fi
-
-    if [[ -n "$stdlib_src" ]]; then
-        mkdir -p "$INSTALL_DIR/stdlib"
-        cp -r "$stdlib_src"/* "$INSTALL_DIR/stdlib/" 2>/dev/null || true
-        ok "Installed stdlib to $INSTALL_DIR/stdlib"
-    fi
 }
 
 # ── Install examples ─────────────────────────────────────────────────────
@@ -226,9 +206,8 @@ for lib in libiris_ui_host.so libiris_net_tls.so libiris_evolve_host.so; do
     fi
 done
 
-# Step 4: Install stdlib + examples
-step "Installing standard library and examples..."
-install_stdlib
+# Step 4: Install examples
+step "Installing examples..."
 install_examples
 
 # Step 5: Add to PATH

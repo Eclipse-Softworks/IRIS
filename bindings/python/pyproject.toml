@@ -9,7 +9,7 @@ description = "Python bindings for the IRIS Autonomous Code Genome Evolution Eng
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "Apache-2.0" }
-authors = [{ name = "IRIS Intelligent Systems Group" }]
+authors = [{ name = "Moon9t" }]
 keywords = ["evolution", "genetic-programming", "cybernetics", "homeostasis", "hot-swap", "systems-ai"]
 classifiers = [
     "Programming Language :: Python :: 3",

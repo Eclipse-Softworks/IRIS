@@ -1,8 +1,7 @@
 # Engineering Production-Grade Self-Evolving Software: Formal Governance, Autonomic MAPE-K Architecture, and Zero-Downtime Hot-Swapping in IRIS
 
-**Author**: IRIS Core Architecture & Intelligent Systems Group  
-**Status**: Formal Research Specification & Production Architecture Document  
-**Target Systems**: High-Availability Microservices, Autonomous API Gateways, Adaptive Caching Engines, Self-Healing Distributed Systems  
+> An essay about where this could lead. [Governed evolution](../governed-evolution.md) says what
+> IRIS does today.
 
 ---
 

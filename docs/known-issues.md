@@ -1594,7 +1594,7 @@ interpreter side is two lines and is marked in place with a pointer here.
 >
 > **Not fixed, and worth stating:** this was never the
 > type-inference-after-lowering weakness it was filed as. That weakness is real
-> (`docs/architecture-vs-rustc.md`), but it was not what broke this file — the
+> (`docs/history/architecture-vs-rustc.md`), but it was not what broke this file — the
 > scan handed inference a wrong type and inference faithfully propagated it. A
 > bare block still leaks its bindings (`{ val r = 1.5; }; to_str(r)` compiles);
 > only loop bodies are scoped. Closing that too is a language-semantics change
@@ -1614,7 +1614,7 @@ has its block-parameter type unified with the comparison. Deterministic -- 10 of
 
 It needs the whole combination: dropping the asserts from the first loop, or the
 `random()` call, or the trailing loop, each make it pass. This is the
-type-inference-after-lowering weakness in `docs/architecture-vs-rustc.md` --
+type-inference-after-lowering weakness in `docs/history/architecture-vs-rustc.md` --
 inference runs on the CFG, after the source shape is gone, so a loop-carried
 accumulator has nothing anchoring its type except the values flowing near it.
 
@@ -1734,7 +1734,7 @@ parameters carry no declared type, so they default to `i64` and `+` lowers as
 integer addition rather than string concatenation.
 
 Another instance of the type-inference-after-lowering weakness in
-`docs/architecture-vs-rustc.md`: `p` is a handler binding with nothing to anchor
+`docs/history/architecture-vs-rustc.md`: `p` is a handler binding with nothing to anchor
 its type to by the time inference runs.
 
 **Workaround:** use `concat` inside handler bodies.
@@ -1825,7 +1825,7 @@ bridge built, the following are now **Verified** on both backends:
 
 Still **not** verified: subscriptions and the six `take_*` payload functions, QoS,
 services, actions, tf2, lifecycle nodes. The 2/10 rating in
-`docs/autonomy-stack-assessment.md` covered the whole stack and remains broadly
+`docs/history/autonomy-stack-assessment.md` covered the whole stack and remains broadly
 right; what changed is that the publish path is now demonstrated rather than
 assumed.
 
@@ -4568,7 +4568,7 @@ string `+=` concatenates, `char_at` counts characters natively too, and
 ## 138. Type errors the compiler let through, and types it guessed after lowering — **FIXED**
 
 Completing the source type checker (type-system milestones 4 and 5,
-`docs/architecture-vs-rustc.md` §4.2) found programs the compiler accepted
+`docs/history/architecture-vs-rustc.md` §4.2) found programs the compiler accepted
 though they make no sense, and types it guessed:
 
 - `?` in a function that does not return a result (`main() -> i64`) was
@@ -4595,7 +4595,7 @@ though they make no sense, and types it guessed:
 **Tested:** `tests/typeck_milestones.rs`; `tests/diagnostic_quality.rs`
 (every E0202/E0207/E0208/E0209 among its 51 cases comes from the checker);
 `tests/typeck_agreement.rs` (the checker against the IR on the corpus).
-**Limits:** in `docs/architecture-vs-rustc.md`, milestone table.
+**Limits:** in `docs/history/architecture-vs-rustc.md`, milestone table.
 
 ## 139. The ONNX shim leaked, double-freed and ignored ONNX Runtime errors — **FIXED**
 

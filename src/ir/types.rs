@@ -121,7 +121,7 @@ impl std::fmt::Display for Shape {
 ///
 /// There is no "not yet known" type: the source type checker types the
 /// program before lowering, so every IR value has a type when it is made
-/// (docs/architecture-vs-rustc.md §4.2).
+/// (docs/history/architecture-vs-rustc.md §4.2).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum IrType {
     /// A primitive scalar value.

@@ -1,7 +1,7 @@
 # IRIS 1.0.0-rc1 Language Lock
 
 This historical baseline describes the language and tooling for 1.0.0-rc1.
-See [the stability policy](STABILITY.md) for current candidate checks and release criteria.
+See [the stability policy](../STABILITY.md) for current candidate checks and release criteria.
 
 ## Locked Language Surface
 

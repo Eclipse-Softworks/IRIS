@@ -25,7 +25,7 @@ iris run examples/10_integration/local_model.iris
 ```
 
 Supply the ONNX Runtime SDK/library using the paths documented in
-[ML integration](../../docs/integration/ml-integration.md). This example checks
+[ML integration](../../docs/ml-backends.md). This example checks
 session creation/cleanup; the model's input contract determines how to create
 an MLTensor and call `local_model_run`. PyTorch and TensorFlow use their separate
 backend adapters and ABI requirements. The default learning service trains in

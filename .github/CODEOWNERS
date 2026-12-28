@@ -13,7 +13,7 @@
 
 # Standard library
 
-/stdlib/                @moon9t
+/src/stdlib/            @moon9t
 
 # VS Code extension
 

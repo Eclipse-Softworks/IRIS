@@ -161,7 +161,7 @@ Dissect real/synthetic Libpcap 2.4 capture files and evaluate multi-layer networ
 
 ## Production Real-World Adversarial Defense Verification
 
-The companion testbench [`adversary_sim.iris`](file:///c:/Users/Moon/Desktop/Projects/IRIS/projects/intrusion_detection_system/adversary_sim.iris) directly addresses modern network realities (stream reassembly, encrypted transport, covert channels, flow dynamics, and campaign correlation) across 5 authentic enterprise attack vectors:
+The companion testbench [`adversary_sim.iris`](adversary_sim.iris) directly addresses modern network realities (stream reassembly, encrypted transport, covert channels, flow dynamics, and campaign correlation) across 5 authentic enterprise attack vectors:
 
 | Exploit Vector | Attack Mechanics | IDS Defense Mechanism | Verdict |
 | :--- | :--- | :--- | :--- |
@@ -175,7 +175,7 @@ The companion testbench [`adversary_sim.iris`](file:///c:/Users/Moon/Desktop/Pro
 
 ## Live Network Server & Known Exploit Defense Suite
 
-The module [`live_ids_server.iris`](file:///c:/Users/Moon/Desktop/Projects/IRIS/projects/intrusion_detection_system/live_ids_server.iris) establishes an active HTTP application server listening on real OS TCP network sockets (`127.0.0.1:18088`), protected by an inline Aegis-IRIS IDS/WAF reverse-proxy gateway.
+The module [`live_ids_server.iris`](live_ids_server.iris) establishes an active HTTP application server listening on real OS TCP network sockets (`127.0.0.1:18088`), protected by an inline Aegis-IRIS IDS/WAF reverse-proxy gateway.
 
 The testbench attacks the live server across 9 real TCP socket connections using infamous, high-impact CVE exploit payloads and socket starvation:
 

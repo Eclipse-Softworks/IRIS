@@ -7,7 +7,7 @@
     sysroot, and optional VS Code extension) into a user-local directory (~/.iris) without
     requiring administrator privileges or manual toolchain setup.
 .EXAMPLE
-    irm https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/main/installer/install.ps1 | iex
+    irm https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/master/installer/install.ps1 | iex
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File installer\install.ps1 -InstallDir "$env:USERPROFILE\.iris"
 #>

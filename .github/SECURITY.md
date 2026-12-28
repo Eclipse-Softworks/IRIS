@@ -27,7 +27,7 @@ You can expect an initial response within 48 hours. We will work with you to und
 The following are in scope for security reports:
 
 - The IRIS compiler and interpreter (`src/`)
-- The standard library (`stdlib/`)
+- The standard library (`src/stdlib/`)
 - The native compilation pipeline (LLVM codegen)
 - The VS Code extension (`vscode-iris/`)
 - FFI and networking builtins

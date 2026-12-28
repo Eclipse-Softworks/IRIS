@@ -31,7 +31,6 @@ echo "Building IRIS AppImage v${VERSION} (${ARCH})"
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/bin"
 mkdir -p "$APPDIR/usr/lib"
-mkdir -p "$APPDIR/usr/share/iris/stdlib"
 mkdir -p "$APPDIR/usr/share/iris/examples"
 mkdir -p "$APPDIR/usr/share/icons/hicolor/256x256/apps"
 mkdir -p "$DIST_DIR"
@@ -65,7 +64,6 @@ for helper in "${HELPERS[@]}"; do
     strip --strip-unneeded "$APPDIR/usr/lib/$lib" 2>/dev/null || true
 done
 
-cp -r "$ROOT/stdlib/"* "$APPDIR/usr/share/iris/stdlib/" 2>/dev/null || true
 cp -r "$ROOT/examples/"* "$APPDIR/usr/share/iris/examples/" 2>/dev/null || true
 
 # Icon
@@ -97,7 +95,6 @@ cat > "$APPDIR/AppRun" << 'EOF'
 #!/bin/bash
 SELF="$(readlink -f "$0")"
 HERE="${SELF%/*}"
-export IRIS_STDLIB="${HERE}/usr/share/iris/stdlib"
 export LD_LIBRARY_PATH="${HERE}/usr/lib:${LD_LIBRARY_PATH:-}"
 if [[ -f "${HERE}/usr/lib/libiris_ui_host.so" ]]; then
     export IRIS_UI_HOST_LIB="${HERE}/usr/lib/libiris_ui_host.so"

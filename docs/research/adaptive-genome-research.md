@@ -153,7 +153,7 @@ To enable uninterrupted survival alongside continuous adaptation, the system is 
 ### 4.1 Fast Runtime Loop
 * Operates at high frequency.
 * Evaluates the current active generation $G_N$ compiled to native machine code via LLVM ORC JIT.
-* Holds an atomic generation lease ([`HotSwapLease`](../src/codegen/hot_swap.rs)):
+* Holds an atomic generation lease ([`HotSwapLease`](../../src/codegen/hot_swap.rs)):
   ```rust
   let lease = hot_swap.lease("policy")?;
   let action = lease.call_i64_1("policy", sensor_state)?;

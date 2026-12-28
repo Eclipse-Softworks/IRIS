@@ -18,8 +18,8 @@ iris pkg init
 ```
 
 The `iris pkg init` command automatically scaffolds:
-- [`iris.toml`](file:///c:/Users/Moon/Desktop/Projects/IRIS/projects/hello_iris/iris.toml): The project package manifest defining name, version, entry file, and dependencies.
-- [`main.iris`](file:///c:/Users/Moon/Desktop/Projects/IRIS/projects/hello_iris/main.iris): The default executable entry point function `pub def main() -> i64`.
+- [`iris.toml`](iris.toml): The project package manifest defining name, version, entry file, and dependencies.
+- [`main.iris`](main.iris): The default executable entry point function `pub def main() -> i64`.
 - `.iris/`: The local project metadata directory for dependency resolution and lockfiles.
 
 ---
@@ -65,7 +65,7 @@ iris pkg run
 no dependencies to install
 iris_codegen: using prebuilt runtime objects for x86_64-pc-windows-gnu (no C compiler required)
 iris_codegen: linked via ld.lld directly
-wrote binary: C:\Users\Moon\Desktop\Projects\IRIS\projects\hello_iris\hello_iris.exe
+wrote binary: C:\projects\hello_iris\hello_iris.exe
 === hello_iris (v0.1.0) ===
 Author: IRIS Developer
 Tasks Completed: 42

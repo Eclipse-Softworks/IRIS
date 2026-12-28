@@ -4,7 +4,7 @@
 #   powershell -ExecutionPolicy Bypass -File installer\windows\build_portable.ps1
 #
 # Produces: installer\dist\IRIS-<version>-windows-x64-portable.zip
-# A simple zip containing iris.exe + stdlib + examples (no installer UI).
+# A simple zip containing iris.exe + examples (no installer UI).
 # ──────────────────────────────────────────────────────────────────────────
 
 param(

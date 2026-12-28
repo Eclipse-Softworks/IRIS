@@ -17,16 +17,18 @@ What is ready here:
 - `samples/` contains stronger IRIS programs that are more representative than
   tutorial snippets.
 - `pr_body.md` is a draft PR body based on Linguist's current template.
+- `grammar/` has the licence and README for a grammar repository of its own. The grammar
+  itself is `vscode-iris/syntaxes/iris.tmLanguage.json`.
+- `generate_patch.py` writes `iris-linguist.patch`, the changes to Linguist's own files.
+- `docker/` runs Linguist's `script/update-ids` and tests in a container. Mount your
+  checkout of Linguist at `/work`.
 
 What is not fully unblocked yet:
 
-1. The current GitHub session does not have a writable fork of
-   `github-linguist/linguist`, and `gh auth status` reports an invalid token for
-   `Moon9t` as of April 26, 2026.
-2. Linguist only accepts grammars from a permissively licensed source.
+1. Linguist only accepts grammars from a permissively licensed source.
    `IRIS` is licensed under `Apache-2.0`, satisfying Linguist's permissive
    license requirement for the grammar assets.
-3. The `.iris` extension is shared with unrelated files on GitHub, so the PR
+2. The `.iris` extension is shared with unrelated files on GitHub, so the PR
    needs good search evidence and likely a stronger disambiguation story than a
    simple extension mapping.
 
@@ -63,6 +65,9 @@ Linguist's current `CONTRIBUTING.md` flow is:
 5. Copy the sample files from `linguist/samples/` into `samples/IRIS/`.
 6. Run `script/update-ids` and the test suite.
 7. Use `pr_body.md` as the starting point for the pull request text.
+
+When the patch was prepared, `script/update-ids` gave IRIS the number 817425607. Actions of
+a pull request from a fork start only after a maintainer of Linguist has approved them.
 
 ## Search Evidence
 

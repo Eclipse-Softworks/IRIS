@@ -8,13 +8,13 @@ IRIS programming language.
 ### Linux & macOS
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/main/installer/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/master/installer/install.sh | bash
 ```
 
 ### Windows
 
 ```powershell
-irm https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/main/installer/install.ps1 | iex
+irm https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/master/installer/install.ps1 | iex
 ```
 
 Or choose the Windows x64 setup executable from the
@@ -81,7 +81,7 @@ installer/
 **One-line install** — downloads the latest release, installs the compiler, `libiris_ui_host.so`, and bundled LLVM toolchain into `~/.iris`, and configures PATH:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/main/installer/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/master/installer/install.sh | bash
 ```
 
 **Debian/Ubuntu (.deb):**
@@ -123,7 +123,7 @@ sudo rpm -e iris            # RPM
 **One-line install** — downloads the latest release into `~/.iris`, strips Gatekeeper quarantine, configures PATH, and runs `iris doctor`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/main/installer/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/master/installer/install.sh | bash
 ```
 
 **macOS Installer Package (.pkg):**
@@ -156,7 +156,7 @@ sudo pkgutil --forget dev.eclipsesoftworks.iris
 **One-line PowerShell installer** (recommended, no admin required):
 
 ```powershell
-irm https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/main/installer/install.ps1 | iex
+irm https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/master/installer/install.ps1 | iex
 ```
 
 **Inno Setup GUI installer (.exe):**
@@ -184,7 +184,6 @@ $env:PATH += ";C:\iris\bin"
 | Component | Linux / macOS | Windows |
 |-----------|--------------|---------|
 | `iris` binary | `~/.iris/bin/iris` | `%LOCALAPPDATA%\Programs\IRIS\iris.exe` |
-| Standard library | `~/.iris/stdlib/` | `...\IRIS\stdlib\` |
 | Examples | `~/.iris/examples/` | `...\IRIS\examples\` |
 | PATH config | `.bashrc` / `.zshrc` | User PATH environment variable |
 | VSCode extension | Auto-installed if `code` detected | Auto-installed if VSCode detected |
@@ -299,7 +298,7 @@ brew install llvm                  # macOS
 # Windows: use the Full installer, which bundles LLVM and MinGW UCRT64
 ```
 
-See [../docs/current-language-lock.md](../docs/current-language-lock.md#binary-install-dependencies)
+See [../docs/history/current-language-lock.md](../docs/history/current-language-lock.md#binary-install-dependencies)
 for the full binary dependency matrix and bundling policy.
 
 **macOS Gatekeeper blocks the binary** — remove the quarantine attribute:
