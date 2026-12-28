@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -74,6 +75,7 @@ def main():
     parser.add_argument("--version", help="expected compiler version")
     parser.add_argument("--bundled", action="store_true", help="require the installed toolchain with a stripped PATH")
     args = parser.parse_args()
+    sys.stdout.reconfigure(encoding="utf-8")  # the report of `iris doctor` has arrows
     sums = args.archive.with_suffix(".zip.sha256")
     if sums.exists() and sums.read_text().strip() != f"{digest(args.archive)}  {args.archive.name}":
         raise RuntimeError("archive differs from its SHA-256 sidecar")
