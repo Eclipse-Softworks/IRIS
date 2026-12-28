@@ -1,38 +1,31 @@
-# Security Policy
+# Security
 
-## Supported Versions
+## Supported versions
 
-| Version | Supported          |
-|---------|--------------------|
-| 0.2.x   | :white_check_mark: |
-| < 0.2   | :x:                |
+Fixes go into the newest release or release candidate. Older versions get none, so please
+update first.
 
-## Reporting a Vulnerability
+## Report a problem
 
-If you discover a security vulnerability in IRIS, please report it responsibly.
+Please **don't open a public issue**. [Report it in private on GitHub](https://github.com/Eclipse-Softworks/IRIS/security/advisories/new)
+and say
 
-**Do NOT open a public issue for security vulnerabilities.**
+1. what is wrong and what someone could do with it,
+2. how to see it: a program, a command and the version from `iris --version`,
+3. how it could be fixed, if you know.
 
-Instead, please email or contact **[moon9t on GitHub](https://github.com/moon9t)** directly with:
+You get a first answer within a few days. We agree with you on when to publish the problem, and
+name you in the advisory if you like.
 
-1. A description of the vulnerability
-2. Steps to reproduce
-3. Potential impact
-4. Suggested fix (if any)
+## What counts
 
-You can expect an initial response within 48 hours. We will work with you to understand and address the issue before any public disclosure.
+- The compiler and the interpreter, also when they only check or format a file
+- The sandbox and the security policy, and the gates of `iris evolve`
+- The runtime and the standard library in native programs
+- `iris pkg`, the installers, the packages and the release workflow
+- The VS Code extension
 
-## Scope
-
-The following are in scope for security reports:
-
-- The IRIS compiler and interpreter (`src/`)
-- The standard library (`src/stdlib/`)
-- The native compilation pipeline (LLVM codegen)
-- The VS Code extension (`vscode-iris/`)
-- FFI and networking builtins
-
-The following are out of scope:
-
-- Example programs in `examples/` (these are educational, not production code)
-- Third-party dependencies (report those to their respective maintainers)
+A program that does what its author wrote is not a security problem of IRIS, and
+`iris evolve-unrestricted` leaves out the gates on purpose. Please report problems in other
+libraries to their authors; tell us, too, if IRIS makes them worse.
+[Known issues](../docs/known-issues.md) lists the limits of the sandbox.

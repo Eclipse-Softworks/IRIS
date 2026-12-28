@@ -289,5 +289,6 @@ cargo clippy --all-targets -- -D warnings
 
 ## Contributing & License
 
-See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) and [docs/CODE_OF_CONDUCT.md](docs/CODE_OF_CONDUCT.md).
+IRIS is open source, and contributions are welcome: bug reports, documentation, tests and code. [The contributing guide](docs/CONTRIBUTING.md) shows the way to a first pull request, [Discussions](https://github.com/Eclipse-Softworks/IRIS/discussions) is the place for questions and ideas, and [the code of conduct](docs/CODE_OF_CONDUCT.md) applies everywhere. Please report security problems [in private](.github/SECURITY.md).
+
 IRIS is licensed under the **Apache License 2.0** ([LICENSE](LICENSE)).

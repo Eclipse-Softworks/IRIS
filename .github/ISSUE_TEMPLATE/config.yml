@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question
+    url: https://github.com/Eclipse-Softworks/IRIS/discussions/categories/q-a
+    about: How something works, or how to do it.
+  - name: Idea for the language or the library
+    url: https://github.com/Eclipse-Softworks/IRIS/discussions/categories/ideas
+    about: Language features are frozen until 1.1.0 is stable. Ideas for later are welcome here.
+  - name: Security problem
+    url: https://github.com/Eclipse-Softworks/IRIS/security/advisories/new
+    about: Please report it in private.

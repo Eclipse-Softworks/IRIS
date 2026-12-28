@@ -1,34 +1,41 @@
 # Contributing to IRIS
 
-Thank you for your interest in contributing to IRIS! This guide will help you get started.
+IRIS is an open-source project, and contributions are welcome: bug reports, programs that show
+a problem, documentation, tests and code. You don't need to ask before a small fix. For
+something larger, please open an issue or a [discussion](https://github.com/Eclipse-Softworks/IRIS/discussions) first, so that nobody works in vain.
 
-## Table of Contents
+**Right now, while 1.1.0 becomes stable:** corrections, better errors, speed, documentation and
+installation. The language and the library are [frozen](STABILITY.md#final-stabilization); ideas
+for them are collected in [Discussions](https://github.com/Eclipse-Softworks/IRIS/discussions/categories/ideas).
 
-- [Code of Conduct](#code-of-conduct)
-- [Getting Started](#getting-started)
-- [Development Setup](#development-setup)
-- [Making Changes](#making-changes)
-- [Pull Request Process](#pull-request-process)
-- [Coding Standards](#coding-standards)
-- [Testing](#testing)
-- [Project Structure](#project-structure)
+## Your first contribution
 
-## Code of Conduct
-
-This project follows the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.md). By participating, you are expected to uphold this code.
-
-## Getting Started
-
-1. **Fork the repository** on GitHub
-2. **Clone your fork** locally:
+1. Look for the label [good first issue](https://github.com/Eclipse-Softworks/IRIS/labels/good%20first%20issue)
+   or [help wanted](https://github.com/Eclipse-Softworks/IRIS/labels/help%20wanted), or take something that bothered you.
+   Say in the issue that you work on it.
+2. Fork the repository, and get your copy:
    ```bash
    git clone https://github.com/<your-username>/IRIS.git
    cd IRIS
-   ```
-3. **Add the upstream remote**:
-   ```bash
    git remote add upstream https://github.com/Eclipse-Softworks/IRIS.git
+   git checkout -b fix/what-it-fixes
    ```
+3. Make the change, with a test that fails without it.
+4. Push your branch and open a pull request against `master`. A draft is fine if you want advice.
+
+## What happens with a pull request
+
+- **Checks:** GitHub builds and tests it on Linux, Windows and macOS. For your first pull request a
+  maintainer has to start them. They take one to two hours, and **Pupil gate** sums them up.
+- **Review:** a [code owner](../.github/CODEOWNERS) reads it. The project is small, so this can take some
+  days. Please answer questions in the pull request; new commits need a new approval.
+- **Merging:** the change lands as one commit, or as your commits if each stands on its own.
+  `master` has no merge commits.
+- **Licence:** your contribution is under the [Apache License 2.0](../LICENSE), like the rest of IRIS.
+  Send only what you may give away, and name the source of code that isn't yours.
+
+Everyone is expected to follow the [code of conduct](CODE_OF_CONDUCT.md). Please report
+security problems [in private](../.github/SECURITY.md).
 
 ## Development Setup
 
@@ -81,50 +88,17 @@ cargo test --test par_for_parallel_range_loops
 cargo test -- --nocapture
 ```
 
-## Making Changes
+## Before you push
 
-1. **Create a branch** from `master`:
-   ```bash
-   git checkout -b feature/my-feature
-   # or
-   git checkout -b fix/my-bugfix
-   ```
+```bash
+cargo fmt --all
+cargo clippy --all-targets -- -D warnings
+cargo test --test <the tests of what you changed>
+python scripts/check_links.py     # if you changed documents
+```
 
-2. **Make your changes** — keep commits focused and atomic.
-
-3. **Write tests** for new functionality. Every new feature or bugfix should include tests.
-
-4. **Ensure all tests pass**:
-   ```bash
-   cargo test
-   ```
-
-5. **Format and lint your code**:
-   ```bash
-   cargo fmt --check
-   cargo clippy -- -D warnings
-   ```
-
-## Pull Request Process
-
-1. **Update your branch** with the latest upstream changes:
-   ```bash
-   git fetch upstream
-   git rebase upstream/master
-   ```
-
-2. **Push your branch** to your fork:
-   ```bash
-   git push origin feature/my-feature
-   ```
-
-3. **Open a Pull Request** against `master` on the upstream repository.
-
-4. **Fill in the PR template** — describe what changed and why.
-
-5. **Wait for review** — a maintainer will review your PR. Address any feedback promptly.
-
-6. **CI must pass** — all tests and lints must succeed before merging.
+`cargo test` runs everything, but takes long; the checks on GitHub do that, too. If your branch
+is behind, `git fetch upstream` and `git rebase upstream/master`.
 
 ## Coding Standards
 
@@ -235,16 +209,6 @@ implementation. `tests/test_crypto_vectors.iris` and
 | `bindings/` | Python package |
 | `linguist/` | Material to have IRIS recognized by GitHub |
 
-## Areas Where Help is Welcome
-
-- **Bug reports** — found a crash or incorrect behavior? File an issue!
-- **Documentation** — typos, unclear explanations, missing examples
-- **Standard library** — new utility functions, improving existing ones
-- **Examples** — interesting programs that showcase IRIS features
-- **Error messages** — making compiler errors clearer and more helpful
-- **Performance** — optimizer passes, interpreter speed improvements
-- **Platform support** — testing on Linux, macOS, ARM
-
 ## Questions?
 
-Open a [Discussion](https://github.com/Eclipse-Softworks/IRIS/discussions) on GitHub or file an issue if you're unsure about something. We're happy to help!
+Ask in [Discussions](https://github.com/Eclipse-Softworks/IRIS/discussions/categories/q-a). [More ways to get help](../.github/SUPPORT.md).

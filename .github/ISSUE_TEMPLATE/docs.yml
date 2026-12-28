@@ -1,0 +1,17 @@
+name: Documentation
+description: Something is wrong, missing or hard to understand
+labels: [documentation, "needs triage"]
+body:
+  - type: input
+    id: where
+    attributes:
+      label: Where
+      description: The file, page or message, with a link if you have one.
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What is wrong or missing
+    validations:
+      required: true
