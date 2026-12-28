@@ -110,6 +110,8 @@ pub(super) struct Files {
     /// The program's own.
     program: HashSet<String>,
     brings: HashMap<String, Vec<String>>,
+    /// Those of them that a file brings with `pub bring`.
+    passes_on: HashMap<String, Vec<String>>,
 }
 
 impl Files {
@@ -126,10 +128,16 @@ impl Files {
             let brings = file.module_brings.get(name).cloned().unwrap_or_default();
             (name.clone(), brings)
         };
+        let passes_on = |(name, file): &(String, AstModule)| {
+            let public = file.brings.iter().filter(|b| b.is_pub).cloned();
+            let public: Vec<_> = public.collect();
+            (name.clone(), crate::lower::bring_prefixes(&public))
+        };
         Self {
             items: files.iter().map(|(n, f)| (n.clone(), bare(n, f))).collect(),
             program: all_items(program).collect(),
             brings: files.iter().map(brings).collect(),
+            passes_on: files.iter().map(passes_on).collect(),
         }
     }
 
@@ -171,10 +179,28 @@ impl Files {
 
     /// The files that `name` brings, and those that they bring, nearest first.
     pub(super) fn reached_from<'a>(&'a self, name: &'a str) -> Vec<&'a str> {
+        self.reached_through(name, &self.brings)
+    }
+
+    /// The files whose items come before the language's own of the same name
+    /// in the file `name`: those it brings, and those that they pass on with
+    /// `pub bring`, nearest first.
+    pub(super) fn before_the_languages<'a>(&'a self, name: &'a str) -> Vec<&'a str> {
+        self.reached_through(name, &self.passes_on)
+    }
+
+    /// The files that `name` brings, and those that `further` leads to from
+    /// them, nearest first.
+    fn reached_through<'a>(
+        &'a self,
+        name: &'a str,
+        further: &'a HashMap<String, Vec<String>>,
+    ) -> Vec<&'a str> {
         let mut reached = Vec::new();
         let mut from = vec![name];
+        let mut leads_to = &self.brings;
         while !from.is_empty() {
-            let brings = from.iter().filter_map(|file| self.brings.get(*file));
+            let brings = from.iter().filter_map(|file| leads_to.get(*file));
             let mut next: Vec<&str> = Vec::new();
             for brought in brings.flatten().map(String::as_str) {
                 let new =
@@ -185,6 +211,7 @@ impl Files {
             }
             reached.extend(&next);
             from = next;
+            leads_to = further;
         }
         reached
     }

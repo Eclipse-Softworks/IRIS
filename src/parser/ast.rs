@@ -1327,7 +1327,8 @@ pub struct AstModule {
     /// two files offer.
     pub(crate) name_uses: crate::compiler::which_file::NameUses,
     /// For each brought module (`json`, `lib`), the prefixes of the modules
-    /// it brings itself. A bare builtin name in a module's code resolves to
+    /// it brings itself, then of those that they pass on with `pub bring`,
+    /// nearest first. A bare builtin name in a module's code resolves to
     /// an item only of the module or of one of these; without them a
     /// program's `split` was called by std.json's own `split(...)` (#199).
     pub module_brings: std::collections::HashMap<String, Vec<String>>,

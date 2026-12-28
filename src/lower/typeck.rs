@@ -709,15 +709,10 @@ pub(crate) fn resolve_known_name(reg: &Registries<'_>, name: &str, from_fn: &str
                 || reg.module.type_alias(n).is_some())
     };
     let private = |n: &str| super::CURRENT_PRIVATE_ITEMS.with(|p| p.borrow().contains(n));
-    let by_prefix = super::CURRENT_BRING_PREFIXES.with(|stack| {
-        stack.borrow().last().and_then(|prefixes| {
-            prefixes
-                .iter()
-                .map(|p| format!("{p}__{name}"))
-                .find(|c| !private(c) && known(c))
-        })
-    });
-    if let Some(n) = by_prefix {
+    let mut by_file = super::files_to_search(from_fn, name)
+        .into_iter()
+        .map(|file| format!("{file}__{name}"));
+    if let Some(n) = by_file.find(|c| !private(c) && known(c)) {
         return n;
     }
     if known(name) {
