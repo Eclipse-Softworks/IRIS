@@ -5,7 +5,6 @@
 //!
 //! Supported on Windows (LLVM-C.dll) and POSIX (libLLVM.so / libLLVM.dylib).
 
-use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::path::Path;
@@ -109,6 +108,8 @@ type FnDisposeErrorMessage = unsafe extern "C" fn(*mut c_char);
 
 struct LlvmCApi {
     _lib: Library,
+    /// The components in it that can emit code, all registered.
+    components: Vec<&'static str>,
 
     context_create: FnContextCreate,
     get_version: FnGetVersion,
@@ -171,11 +172,52 @@ fn target_component(triple: &str) -> Result<&'static str, CodegenError> {
     }
 }
 
-/// Whether `library` was built with `component`'s backend.
-fn library_has_component(library: &Library, component: &str) -> bool {
-    let mut symbol = format!("LLVMInitialize{component}TargetInfo").into_bytes();
-    symbol.push(0);
-    unsafe { library.get::<FnInitializeTarget>(&symbol).is_ok() }
+/// Every component that `target_component` can give.
+const COMPONENTS: [&str; 7] = [
+    "X86",
+    "AVR",
+    "AArch64",
+    "ARM",
+    "WebAssembly",
+    "RISCV",
+    "Xtensa",
+];
+
+/// What sets up a component of `library`, or `None` if it was built without.
+fn initializers(library: &Library, component: &str) -> Option<[FnInitializeTarget; 4]> {
+    let find = |part: &str| {
+        let symbol = format!("LLVMInitialize{component}{part}\0");
+        unsafe { library.get::<FnInitializeTarget>(symbol.as_bytes()) }
+            .ok()
+            .map(|symbol| *symbol)
+    };
+    Some([
+        find("TargetInfo")?,
+        find("Target")?,
+        find("TargetMC")?,
+        find("AsmPrinter")?,
+    ])
+}
+
+/// Adds all targets of a library to LLVM's registry, before anyone can search it, and
+/// says which there are.
+///
+/// The registry is a linked list without a lock. A target is in the list before its
+/// functions are set, so a search at that moment, here or inside of LLVM, calls a null
+/// pointer. Two threads that add at once can also link the list into a cycle.
+fn register_targets(library: &Library) -> Vec<&'static str> {
+    COMPONENTS
+        .into_iter()
+        .filter(|component| match initializers(library, component) {
+            Some(steps) => {
+                for step in steps {
+                    unsafe { step() };
+                }
+                true
+            }
+            None => false,
+        })
+        .collect()
 }
 
 impl LlvmCApi {
@@ -263,6 +305,7 @@ impl LlvmCApi {
             ),
             get_error_message: load!(lib, FnGetErrorMessage, b"LLVMGetErrorMessage\0"),
             dispose_error_message: load!(lib, FnDisposeErrorMessage, b"LLVMDisposeErrorMessage\0"),
+            components: register_targets(&lib),
             _lib: lib,
         })
     }
@@ -273,42 +316,6 @@ impl LlvmCApi {
         let mut patch = 0;
         unsafe { (self.get_version)(&mut major, &mut minor, &mut patch) };
         (major, minor, patch)
-    }
-
-    fn initialize_target(&self, triple: &str) -> Result<(), CodegenError> {
-        let component = target_component(triple)?;
-        // Once per library and target, under a lock. The initializers add the
-        // target to LLVM's global registry, a linked list: two threads
-        // registering at once can link it into a cycle, and every later
-        // target lookup then loops forever. Parallel native builds (the test
-        // suite's) hung that way.
-        static INITIALIZED: OnceLock<Mutex<std::collections::HashSet<(usize, &'static str)>>> =
-            OnceLock::new();
-        let mut done = INITIALIZED
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let key = (self as *const Self as usize, component);
-        if done.contains(&key) {
-            return Ok(());
-        }
-
-        for suffix in ["TargetInfo", "Target", "TargetMC", "AsmPrinter"] {
-            let symbol_name = format!("LLVMInitialize{}{}", component, suffix);
-            let mut symbol_bytes = symbol_name.as_bytes().to_vec();
-            symbol_bytes.push(0);
-            let initializer: Symbol<FnInitializeTarget> = unsafe {
-                self._lib
-                    .get(&symbol_bytes)
-                    .map_err(|error| CodegenError::Unsupported {
-                        backend: "llvm_c_api".into(),
-                        detail: format!("symbol '{}' not found: {}", symbol_name, error),
-                    })?
-            };
-            unsafe { initializer() };
-        }
-        done.insert(key);
-        Ok(())
     }
 }
 
@@ -411,10 +418,9 @@ fn llvm_c_api() -> Result<&'static LlvmCApi, CodegenError> {
     }
 }
 
-/// Libraries loaded because the preferred one lacks a backend, by component.
-/// Like the preferred library they stay loaded for the process lifetime.
-static TARGET_FALLBACKS: OnceLock<Mutex<HashMap<&'static str, &'static LlvmCApi>>> =
-    OnceLock::new();
+/// Libraries loaded because the preferred one lacks a backend. Like the preferred
+/// library they stay loaded for the process lifetime.
+static TARGET_FALLBACKS: Mutex<Vec<&'static LlvmCApi>> = Mutex::new(Vec::new());
 
 /// The LLVM-C library to emit code for `triple`: the preferred one, or, when
 /// its distribution omits that backend (the stock Windows package omits
@@ -422,26 +428,28 @@ static TARGET_FALLBACKS: OnceLock<Mutex<HashMap<&'static str, &'static LlvmCApi>
 fn llvm_c_api_for(triple: &str) -> Result<&'static LlvmCApi, CodegenError> {
     let preferred = llvm_c_api()?;
     let component = target_component(triple)?;
-    if library_has_component(&preferred._lib, component) {
+    if preferred.components.contains(&component) {
         return Ok(preferred);
     }
     let mut fallbacks = TARGET_FALLBACKS
-        .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(api) = fallbacks.get(component) {
+    if let Some(api) = fallbacks
+        .iter()
+        .find(|api| api.components.contains(&component))
+    {
         return Ok(api);
     }
     for candidate in llvm_library_candidates(LIBRARY_NAME) {
         let Ok(library) = (unsafe { Library::new(&candidate) }) else {
             continue;
         };
-        if !library_has_component(&library, component) {
+        if initializers(&library, component).is_none() {
             continue;
         }
         if let Ok(api) = LlvmCApi::from_library(library) {
             let api: &'static LlvmCApi = Box::leak(Box::new(api));
-            fallbacks.insert(component, api);
+            fallbacks.push(api);
             return Ok(api);
         }
     }
@@ -579,14 +587,6 @@ fn compile_llvm_ir_to_object_bytes_with_pipeline(
     })?;
     unsafe {
         (api.set_target)(module, triple_c.as_ptr());
-    }
-
-    if let Err(error) = api.initialize_target(triple) {
-        unsafe {
-            (api.dispose_module)(module);
-            (api.context_dispose)(context);
-        }
-        return Err(error);
     }
 
     // Get target
@@ -782,14 +782,20 @@ pub fn loaded_llvm_version() -> Result<(u32, u32, u32), CodegenError> {
 /// particular, the stock Windows package exposes LLVM-C but omits AVR. A
 /// library-level availability check cannot distinguish that case.
 pub fn is_llvm_target_available(triple: &str) -> bool {
-    llvm_c_api_for(triple)
-        .and_then(|api| api.initialize_target(triple))
-        .is_ok()
+    llvm_c_api_for(triple).is_ok()
 }
 
-/// Initialize the LLVM target components needed for the host JIT.
+/// Makes sure that LLVM is loaded and has the host's target, for the JIT.
 pub(crate) fn initialize_native_target() -> Result<(), CodegenError> {
-    llvm_c_api()?.initialize_target(crate::codegen::llvm_ir::native_target_triple())
+    let api = llvm_c_api()?;
+    let component = target_component(crate::codegen::llvm_ir::native_target_triple())?;
+    if api.components.contains(&component) {
+        return Ok(());
+    }
+    Err(CodegenError::Unsupported {
+        backend: "llvm_c_api".into(),
+        detail: format!("the loaded LLVM-C has no {component} backend, which this computer needs"),
+    })
 }
 
 // ---------------------------------------------------------------------------
