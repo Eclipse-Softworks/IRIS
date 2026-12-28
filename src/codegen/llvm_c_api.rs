@@ -418,9 +418,26 @@ fn llvm_c_api() -> Result<&'static LlvmCApi, CodegenError> {
     }
 }
 
-/// Libraries loaded because the preferred one lacks a backend. Like the preferred
-/// library they stay loaded for the process lifetime.
-static TARGET_FALLBACKS: Mutex<Vec<&'static LlvmCApi>> = Mutex::new(Vec::new());
+/// For each component that the preferred library lacks, the first other library that has
+/// it, or `None`. Like the preferred library they stay loaded for the process lifetime.
+static TARGET_FALLBACKS: Mutex<Vec<(&str, Option<&'static LlvmCApi>)>> = Mutex::new(Vec::new());
+
+fn other_library_with(component: &str) -> Option<&'static LlvmCApi> {
+    for candidate in llvm_library_candidates(LIBRARY_NAME) {
+        let Ok(library) = (unsafe { Library::new(&candidate) }) else {
+            continue;
+        };
+        if initializers(&library, component).is_none() {
+            // Unloading an LLVM can crash the process while another one is at work.
+            std::mem::forget(library);
+            continue;
+        }
+        if let Ok(api) = LlvmCApi::from_library(library) {
+            return Some(Box::leak(Box::new(api)));
+        }
+    }
+    None
+}
 
 /// The LLVM-C library to emit code for `triple`: the preferred one, or, when
 /// its distribution omits that backend (the stock Windows package omits
@@ -434,24 +451,17 @@ fn llvm_c_api_for(triple: &str) -> Result<&'static LlvmCApi, CodegenError> {
     let mut fallbacks = TARGET_FALLBACKS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(api) = fallbacks
-        .iter()
-        .find(|api| api.components.contains(&component))
-    {
+    let known = fallbacks.iter().find(|(name, _)| *name == component);
+    let found = match known {
+        Some((_, found)) => *found,
+        None => {
+            let found = other_library_with(component);
+            fallbacks.push((component, found));
+            found
+        }
+    };
+    if let Some(api) = found {
         return Ok(api);
-    }
-    for candidate in llvm_library_candidates(LIBRARY_NAME) {
-        let Ok(library) = (unsafe { Library::new(&candidate) }) else {
-            continue;
-        };
-        if initializers(&library, component).is_none() {
-            continue;
-        }
-        if let Ok(api) = LlvmCApi::from_library(library) {
-            let api: &'static LlvmCApi = Box::leak(Box::new(api));
-            fallbacks.push(api);
-            return Ok(api);
-        }
     }
     let (major, minor, patch) = preferred.version();
     Err(CodegenError::Unsupported {
