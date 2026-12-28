@@ -56,6 +56,8 @@ jobs:
       - name: Install native build dependencies
         run: |
           bash .github/scripts/apt_install.sh build-essential pkg-config clang lld libx11-dev libxkbcommon-dev libwayland-dev
+      - name: Build the helper libraries that the tests load
+        run: cargo build --locked -p iris -p iris_net_tls -p iris_evolve_host -p iris_ui_host
       - name: Check the frozen RC6 language and standard library contracts
         env:
           IRIS_CLANG: /usr/bin/clang
