@@ -11,7 +11,7 @@ holds no results of its own.
 
 <!-- results -->
 
-Measured on 2026-12-26 with IRIS 1.1.0-rc6 (AMD Ryzen 7 5800HS with Radeon Graphics, Windows 11).
+Measured on 2026-12-28 with IRIS 1.1.0-rc6 (AMD Ryzen 7 5800HS with Radeon Graphics, Windows 11).
 
 **1. Damaged plant**: how often the weight stayed up.
 

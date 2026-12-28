@@ -514,7 +514,7 @@ def write_page(payload: Dict[str, object], iris_version: str) -> None:
     langs = ["C", "Rust", "IRIS", "Python"]
     suites, hw, controls = payload["suites"], payload["hardware"], payload["controls"]
     lines = [
-        f"Measured on {time.strftime('%Y-%m-%d')} on a {hw['cpu']} with {iris_version}: the median of "
+        f"Measured on {time.strftime('%Y-%m-%d')} on an {hw['cpu']} with {iris_version}: the median of "
         f"{controls['compiled_samples']} runs of the compiled programs and {controls['python_samples']} of Python, in milliseconds.",
         "",
         "| Program | " + " | ".join(langs) + " | IRIS / C | Memory of C / IRIS |",

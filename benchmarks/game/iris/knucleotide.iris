@@ -28,7 +28,9 @@ def third_sequence() -> list<u8> {
     return codes
 }
 
-def counts_of(codes: &list<u8>, size: i64) -> map<i64, i64> {
+/// How often each piece of this length occurs. Long pieces are many, so `parts` threads,
+/// a power of two, divide them: each counts those with its number in the last letters.
+def counts_of(codes: &list<u8>, size: i64, part: i64, parts: i64) -> map<i64, i64> {
     val counts: map<i64, i64> = map()
     val mask = shl(1, 2 * size) - 1
     var key = 0
@@ -37,7 +39,9 @@ def counts_of(codes: &list<u8>, size: i64) -> map<i64, i64> {
     }
     for i in size - 1..len(codes) {
         key = band(shl(key, 2) + (codes[i] to i64), mask)
-        map_set(counts, key, (map_get(counts, key) ?? 0) + 1)
+        if band(key, parts - 1) == part {
+            map_set(counts, key, (map_get(counts, key) ?? 0) + 1)
+        }
     }
     return counts
 }
@@ -54,7 +58,7 @@ def name_of(key: i64, size: i64) -> str {
 
 /// The share of each piece of this length, the most frequent first.
 def shares(codes: &list<u8>, size: i64) -> str {
-    val counts = counts_of(codes, size)
+    val counts = counts_of(codes, size, 0, 1)
     val lines: list<(i64, str)> = list()
     for (key, n) in map_entries(counts) { push(lines, (0 - n, name_of(key, size))) }
     list_sort(lines)
@@ -66,28 +70,46 @@ def shares(codes: &list<u8>, size: i64) -> str {
     return out
 }
 
-def count_of(codes: &list<u8>, piece: &str) -> str {
+def count_of(codes: &list<u8>, piece: &str, part: i64, parts: i64) -> i64 {
     var key = 0
     for i in 0..len(piece) {
         key = key * 4 + unwrap(find("ACGT", slice(piece, i, i + 1)))
     }
-    val counts = counts_of(codes, len(piece))
-    return f"{map_get(counts, key) ?? 0}\t{piece}"
+    val counts = counts_of(codes, len(piece), part, parts)
+    return map_get(counts, key) ?? 0
 }
 
 def main() -> i64 {
     val codes = third_sequence()
     val pieces = ["GGTATTTTAATTTATAGT", "GGTATTTTAATT", "GGTATT", "GGTA", "GGT"]
-    val done: chan<(i64, str)> = channel()
-    par for task in 0..7 {
-        val text = if task < 5 { count_of(&codes, pieces[task]) } else { shares(&codes, 7 - task) }
-        send(done, (6 - task, text))
+    // The piece, the part and the number of parts of each count.
+    val work: list<(i64, i64, i64)> = list()
+    for at in 0..len(pieces) {
+        val parts = if len(pieces[at]) > 6 { 8 } else { 1 }
+        for part in 0..parts { push(work, (at, part, parts)) }
     }
-    val texts = ["", "", "", "", "", "", ""]
-    for _ in 0..7 {
-        val (at, text) = recv(done)
-        texts[at] = text
+    val found: list<atomic<i64>> = list()
+    for _ in pieces { push(found, atomic(0)) }
+    val tables: chan<(i64, str)> = channel()
+    par for task in 0..len(work) + 2 {
+        if task < len(work) {
+            val (at, part, parts) = work[task]
+            atomic_add(found[at], count_of(&codes, pieces[at], part, parts))
+        } else {
+            val size = task - len(work) + 1
+            send(tables, (size, shares(&codes, size)))
+        }
     }
-    for text in texts { println(text) }
+    val texts = ["", "", ""]
+    for _ in 0..2 {
+        val (size, text) = recv(tables)
+        texts[size] = text
+    }
+    println(texts[1])
+    println(texts[2])
+    for at in 0..len(pieces) {
+        val last = len(pieces) - 1 - at
+        println(f"{atomic_load(found[last])}\t{pieces[last]}")
+    }
     return 0
 }

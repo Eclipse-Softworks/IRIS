@@ -30,6 +30,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 THREADS = os.cpu_count() or 1
 NEAR = 4  # C programs for each task that are timed many times
+MOST_RUNS = 60
 # Name, what it does, the size of the website, and the size of its sample output. A size
 # in quotes is that of a file made by `fasta`, given on standard input.
 TASKS = {
@@ -160,6 +161,8 @@ def measure(task, programs, seconds, full, files, runs):
     # check above, where reading their output takes some time, too.
     ranked = sorted((name for name in programs if name != "IRIS"), key=seconds.get)
     near = ["IRIS", *ranked[:NEAR]]
+    # Short times vary most, so all programs of a short task run more often.
+    runs = max(runs, min(MOST_RUNS, int(4 / seconds[ranked[0]])))
     found = {name: [(seconds[name], 0.0, 0.0)] for name in ranked[NEAR:]}
     found |= {name: [] for name in near}
     for turn in range(runs + 1):
@@ -189,7 +192,7 @@ def write_page(report):
                      f"{name[2:]} | {share:.0%} | {ours['cpu']:.1f} / {c['cpu']:.1f} s | "
                      f"{ours['memory_mb']:.0f} / {c['memory_mb']:.0f} MB |")
     head = (f"IRIS is faster than the fastest C program in {won} of {len(report['tasks'])}. Medians of "
-            f"{report['runs']} runs on {report['date']}: {report['cpu']}, {report['threads']} threads, "
+            f"{report['runs']} runs or more on {report['date']}: {report['cpu']}, {report['threads']} threads, "
             f"{report['system']}, {report['iris']}, {report['gcc']}.")
     lines = [head, "", *lines, "", "<details><summary>Every C program</summary>", "",
              "| Program | " + " | ".join(["IRIS", "C, the number is that of the website"]) + " |", "|---|--:|---|"]
@@ -207,12 +210,28 @@ def write_page(report):
     page.write_bytes(text.replace("\n", ending).encode("utf-8"))
 
 
+def keep_others(report):
+    """Adds the tasks that did not run from the last report. False if that one does not fit."""
+    if len(report["tasks"]) == len(TASKS):
+        return True
+    path = HERE / "results.json"
+    last = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    others = [key for key in report if key not in ("tasks", "left_out")]
+    if any(last.get(key) != report[key] for key in others) or len(last["tasks"]) != len(TASKS):
+        print("nothing written: the other results are of another day, computer, compiler or number of runs")
+        return False
+    left = [line for line in last["left_out"] if line.split("-")[0].split(":")[0] not in report["tasks"]]
+    report["left_out"] = list(dict.fromkeys(left + report["left_out"]))
+    report["tasks"] = {task: report["tasks"].get(task) or last["tasks"][task] for task in TASKS}
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--iris", type=Path, default=ROOT / "target/release/iris.exe")
     parser.add_argument("--gcc", default=shutil.which("gcc", path=r"C:\msys64\ucrt64\bin") or shutil.which("gcc"))
     parser.add_argument("--runs", type=int, default=9)
-    parser.add_argument("--tasks", nargs="*", default=list(TASKS), choices=list(TASKS))
+    parser.add_argument("--tasks", nargs="*", default=list(TASKS), choices=list(TASKS), help="measure these again only")
     parser.add_argument("--lib", action="append", default=[], help="another folder with libraries for C")
     parser.add_argument("--include", action="append", default=[], help="another folder with headers for C")
     parser.add_argument("--work", type=Path, help="where to build and keep the DNA files (2 GB)")
@@ -250,7 +269,7 @@ def main():
                              sorted(found.items(), key=lambda x: x[1]["seconds"])), flush=True)
     for line in report["left_out"]:
         print("left out:", line)
-    if not options.dry_run and set(options.tasks) == set(TASKS):
+    if not options.dry_run and keep_others(report):
         (HERE / "results.json").write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
         write_page(report)
     if not options.work:

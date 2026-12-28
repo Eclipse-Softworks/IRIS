@@ -1,7 +1,7 @@
 {
-  "date": "2026-12-26",
+  "date": "2026-12-28",
   "iris": "1.1.0-rc6",
-  "iris_sha256": "86f0e39abce966e5e6d6674a17d6dc3a92e6b4f111fd57443ed9979bcc05a8d8",
+  "iris_sha256": "648c419f88e73fcdff4c4d3dcd210236ba7f82ee5f2b7ef17f3502392107a083",
   "system": "Windows 11",
   "processor": "AMD Ryzen 7 5800HS with Radeon Graphics",
   "gates": [
