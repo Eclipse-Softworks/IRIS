@@ -18,6 +18,14 @@ pub(super) const LOOK: Duration = Duration::from_millis(20);
 /// whose `main` has ended for them to finish.
 const GRACE: Duration = Duration::from_secs(1);
 
+/// The stack of a thread that interprets: as much as the first one has. One call in the
+/// program takes many calls here, and more so without optimization.
+const STACK_BYTES: usize = 64 * 1024 * 1024;
+
+pub(super) fn with_stack() -> std::thread::Builder {
+    std::thread::Builder::new().stack_size(STACK_BYTES)
+}
+
 /// What the threads of one running program share.
 #[derive(Default)]
 struct Program {
@@ -147,19 +155,21 @@ pub(super) fn start(
     let inherited = Inherited::here();
     let program = Arc::clone(&inherited.program);
     *lock_ignoring_poison(&program.running) += 1;
-    std::thread::spawn(move || {
-        inherited.enter();
-        match catch_unwind(AssertUnwindSafe(body)) {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => program.fail(error),
-            Err(_) => program.fail(InterpError::Unsupported {
-                detail: "the interpreter failed in a thread the program started".into(),
-            }),
-        }
-        async_exec::notify_channel_activity();
-        *lock_ignoring_poison(&program.running) -= 1;
-        program.ended.notify_all();
-    })
+    with_stack()
+        .spawn(move || {
+            inherited.enter();
+            match catch_unwind(AssertUnwindSafe(body)) {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => program.fail(error),
+                Err(_) => program.fail(InterpError::Unsupported {
+                    detail: "the interpreter failed in a thread the program started".into(),
+                }),
+            }
+            async_exec::notify_channel_activity();
+            *lock_ignoring_poison(&program.running) -= 1;
+            program.ended.notify_all();
+        })
+        .expect("a thread for the program")
 }
 
 /// What a thread the program starts takes over from the one starting it.

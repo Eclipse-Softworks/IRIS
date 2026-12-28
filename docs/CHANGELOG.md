@@ -29,6 +29,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 - **Maps with whole numbers as keys are faster** in native code: a program that counts in a `map<i64, i64>` took 1.78 s and takes 0.10 s. While the values are `i64` too, the map is a flat table that finds a key by the number itself, no longer by its text.
 - **Threads that create many values no longer hold each other up** in native code. Every new, copied or freed value waited for one lock of the whole program, and so did every change of a map, so more threads made such a program slower. Eight threads that build and count trees took 1.28 s for work that takes 0.04 s now. Each thread has memory of its own, and each list and map its own lock.
 - **A `par for` starts in 0.05 ms** in a native program, not in 0.66: its threads stay and wait for the next one.
+- **A `par for` waits less for a slow thread.** Its threads take the next share of the work when they are ready for it, and the thread that starts the loop works, too. Before, one thread that got no processor for a few milliseconds held up all the others.
+- **Programs with threads end cleanly on Windows** with the newest MSYS2. Its thread library ended a finished program with 0xC0000409 when one of the threads was still waking up.
+- **A shared library can be unloaded** while threads that have used it are still there. On Linux the program crashed when such a thread ended.
+- **Interpreted threads have as much stack as the main program.** Deep recursion in a `par for` or `spawn` could end the interpreter.
 - **Filling a list from other lists is faster** in native code: `for i in 0..n { push(out, table[source[i] to i64]) }` looks at the lists once, not in every pass. Indexes that go up or down evenly, such as `source[last - i]`, are checked once for the whole loop.
 - **Counting in a list is faster** in native code: `if text[i] == 10 { n = n + 1 }` looks at many elements at a time, also in lists with more than 100 million.
 - **Small fixed arrays of `f64` use vector instructions** in native code: a short loop over neighbours becomes one operation on four numbers. The results are the same to the last bit.

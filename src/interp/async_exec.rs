@@ -854,57 +854,59 @@ impl WorkStealingScheduler {
                 let stop_ref = &stop;
                 let err_ref = &first_err;
                 let factory_ref = &poll_factory;
-                scope.spawn(move || {
-                    let mut poll = factory_ref();
-                    while !stop_ref.load(Ordering::Acquire) {
-                        if is_done(target) {
-                            stop_ref.store(true, Ordering::Release);
-                            self.wake_cv.notify_all();
-                            break;
-                        }
-                        if let Some((task, _stolen)) = self.pop_or_steal(worker_id) {
-                            let (poll_fn, any_inputs) = {
-                                let mut state = lock(&task);
-                                state.scheduled = false;
-                                match (&state.leaf, state.done) {
-                                    (_, true) => (None, None),
-                                    (Leaf::Any(inputs), false) => (None, Some(inputs.clone())),
-                                    (_, false) => (state.poll_fn.clone(), None),
-                                }
-                            };
-                            if let Some(name) = poll_fn {
-                                if let Err(err) = poll(&task, &name) {
-                                    let mut guard =
-                                        err_ref.lock().unwrap_or_else(|p| p.into_inner());
-                                    if guard.is_none() {
-                                        *guard = Some(err);
-                                    }
-                                    stop_ref.store(true, Ordering::Release);
-                                    self.wake_cv.notify_all();
-                                    break;
-                                }
-                            } else if let Some(inputs) = any_inputs {
-                                finish_any(&task, &inputs);
-                            }
+                super::threads::with_stack()
+                    .spawn_scoped(scope, move || {
+                        let mut poll = factory_ref();
+                        while !stop_ref.load(Ordering::Acquire) {
                             if is_done(target) {
                                 stop_ref.store(true, Ordering::Release);
                                 self.wake_cv.notify_all();
                                 break;
                             }
-                            continue;
-                        }
-                        if worker_id == 0 {
-                            let (progressed, _) = tick_leaves(true);
-                            if progressed {
+                            if let Some((task, _stolen)) = self.pop_or_steal(worker_id) {
+                                let (poll_fn, any_inputs) = {
+                                    let mut state = lock(&task);
+                                    state.scheduled = false;
+                                    match (&state.leaf, state.done) {
+                                        (_, true) => (None, None),
+                                        (Leaf::Any(inputs), false) => (None, Some(inputs.clone())),
+                                        (_, false) => (state.poll_fn.clone(), None),
+                                    }
+                                };
+                                if let Some(name) = poll_fn {
+                                    if let Err(err) = poll(&task, &name) {
+                                        let mut guard =
+                                            err_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                        if guard.is_none() {
+                                            *guard = Some(err);
+                                        }
+                                        stop_ref.store(true, Ordering::Release);
+                                        self.wake_cv.notify_all();
+                                        break;
+                                    }
+                                } else if let Some(inputs) = any_inputs {
+                                    finish_any(&task, &inputs);
+                                }
+                                if is_done(target) {
+                                    stop_ref.store(true, Ordering::Release);
+                                    self.wake_cv.notify_all();
+                                    break;
+                                }
                                 continue;
                             }
+                            if worker_id == 0 {
+                                let (progressed, _) = tick_leaves(true);
+                                if progressed {
+                                    continue;
+                                }
+                            }
+                            let guard = self.wake_mu.lock().unwrap_or_else(|p| p.into_inner());
+                            if !stop_ref.load(Ordering::Acquire) && !is_done(target) {
+                                let _ = self.wake_cv.wait_timeout(guard, Duration::from_millis(5));
+                            }
                         }
-                        let guard = self.wake_mu.lock().unwrap_or_else(|p| p.into_inner());
-                        if !stop_ref.load(Ordering::Acquire) && !is_done(target) {
-                            let _ = self.wake_cv.wait_timeout(guard, Duration::from_millis(5));
-                        }
-                    }
-                });
+                    })
+                    .expect("a thread for the program");
             }
         });
 

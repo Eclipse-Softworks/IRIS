@@ -26,6 +26,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -99,7 +100,6 @@ _Static_assert(offsetof(IrisEnum, len) == 16, "IrisEnum.len offset mismatch");
 #include <netinet/in.h>
 #include <poll.h>         /* socket readiness for async_readable */
 #include <sched.h>        /* sched_yield */
-#include <signal.h>       /* sigaltstack: report stack overflow */
 #include <sys/ioctl.h>    /* TIOCGWINSZ for term_rows/cols */
 #include <sys/mman.h>     /* mmap: memory for compact nodes */
 #include <sys/resource.h> /* RLIMIT_STACK: tell overflow from a bad access */
@@ -869,8 +869,9 @@ static void mem_thread_ends(void *mem) {
   node_pool_end();
 }
 
+static int iris_mem_key_made = 0;
 static void mem_key_init(void) {
-  pthread_key_create(&iris_mem_key, mem_thread_ends);
+  iris_mem_key_made = pthread_key_create(&iris_mem_key, mem_thread_ends) == 0;
 }
 
 static IrisThreadMem *mem_own_new(void) {
@@ -7767,6 +7768,24 @@ static void iris_async_forget_self(void) {
   }
 }
 
+/* winpthreads gives its thread slot back when the program ends (since r777 of
+ * mingw-w64 14). A thread that uses it after that ends the whole program with
+ * abort(), after everything was done. So a thread that is still at work then
+ * stops where it is, and Windows ends it with the program. */
+static DWORD win_ending_thread;
+static void win_park(int unused) {
+  (void)unused;
+  signal(SIGABRT, win_park); /* it was reset */
+  if (GetCurrentThreadId() != win_ending_thread)
+    for (;;)
+      Sleep(INFINITE);
+  signal(SIGABRT, SIG_DFL);
+}
+static void win_park_late_threads(void) {
+  win_ending_thread = GetCurrentThreadId();
+  signal(SIGABRT, win_park);
+}
+
 static void iris_async_shutdown(void) {
   pthread_mutex_lock(&iris_async_mu);
   iris_async_stopping = 1;
@@ -7774,8 +7793,10 @@ static void iris_async_shutdown(void) {
   int count = iris_async_created;
   pthread_mutex_unlock(&iris_async_mu);
 
-  /* `iris_end_program` has given them their time. */
-  ULONGLONG deadline = GetTickCount64() + (iris_program_ended ? 0 : 1000);
+  /* `iris_end_program` has given them their time: those that only wait for work
+   * go at once. */
+  win_park_late_threads();
+  ULONGLONG deadline = GetTickCount64() + (iris_program_ended ? 100 : 1000);
   for (int i = 0; i < count; ++i) {
     pthread_t thread = iris_async_threads[i];
     if (pthread_equal(thread, pthread_self()))
@@ -8330,6 +8351,10 @@ static int64_t iris_hw_threads(void) {
  * be unloaded while they wait. */
 #define PAR_MOST 64
 #define PAR_AWAKE 1500 /* looks before going to sleep: about 20 us */
+/* A loop is cut into more shares than there are threads, and a thread takes the
+ * next one when it is ready for it. Windows can leave a thread without a core
+ * for some milliseconds: it does not hold up the others then. */
+#define PAR_CUT 4
 
 typedef struct {
 #if defined(_MSC_VER)
@@ -8347,6 +8372,10 @@ static int iris_is_program = 0;
 static ParHelper par_helpers[PAR_MOST];
 static struct {
   int64_t taken, size, left, stopping;
+  /* The number of the loop, how many shares it has, and the next one: 32, 16
+   * and 16 bits. In one number, so that a thread that comes late cannot take a
+   * share of one loop for that of another. */
+  int64_t claim;
   void *(*work)(void *);
   char *args;
   size_t arg_size;
@@ -8364,9 +8393,26 @@ static inline void cpu_pause(void) {
 #endif
 }
 
+/* Takes shares of the loop while there are any. What `par_team` says about the
+ * loop stays until the last share is done, so for a thread that has one. */
+static void par_work(void) {
+  for (;;) {
+    int64_t claim = iris_atom_add_i64(&par_team.claim, 1);
+    int64_t next = claim & 0xffff, shares = (claim >> 16) & 0xffff;
+    if (next >= shares)
+      return;
+    par_team.work(par_team.args + (size_t)next * par_team.arg_size);
+    if (iris_atom_add_i64(&par_team.left, -1) == 1) {
+      pthread_mutex_lock(&par_team.mu);
+      pthread_cond_signal(&par_team.done);
+      pthread_mutex_unlock(&par_team.mu);
+    }
+  }
+}
+
 static void *par_helper(void *place) {
-  int64_t me = (int64_t)(intptr_t)place, seen = 0;
-  ParHelper *h = &par_helpers[me];
+  int64_t seen = 0;
+  ParHelper *h = &par_helpers[(intptr_t)place];
   for (;;) {
     for (int i = 0; i < PAR_AWAKE && iris_atom_load_i64(&h->round) == seen; i++)
       cpu_pause();
@@ -8379,14 +8425,9 @@ static void *par_helper(void *place) {
     if (iris_atom_load_i64(&par_team.stopping))
       return NULL;
     seen = iris_atom_load_i64(&h->round);
-    par_team.work(par_team.args + (size_t)me * par_team.arg_size);
+    par_work();
     iris_handlers = NULL;
     mem_settle_counts();
-    if (iris_atom_add_i64(&par_team.left, -1) == 1) {
-      pthread_mutex_lock(&par_team.mu);
-      pthread_cond_signal(&par_team.done);
-      pthread_mutex_unlock(&par_team.mu);
-    }
   }
 }
 
@@ -8400,6 +8441,7 @@ static void par_call(ParHelper *h) {
 #if defined(__MINGW32__)
 /* As `iris_async_shutdown`. */
 static void par_team_shutdown(void) {
+  win_park_late_threads();
   iris_atom_store_i64(&par_team.stopping, 1);
   ULONGLONG deadline = GetTickCount64() + (iris_program_ended ? 0 : 1000);
   for (int64_t i = 0; i < par_team.size; i++)
@@ -8450,17 +8492,56 @@ static int par_team_take(int64_t shares) {
   return mine;
 }
 
-/* Runs `work` once for each of `shares` arguments, each on a thread of its own,
- * and comes back when all are done. */
+static int thread_has_tasks(void);
+
+/* Whether a share of a loop may run on this thread: nothing that belongs to it
+ * could get mixed up with what the loop does. */
+static int par_may_join(void) {
+  return !iris_active_ui_pool && !iris_tx_top && !iris_current_trap &&
+         !g_tape_cleanup_hook && !thread_has_tasks();
+}
+
+/* The same without the team: in a library, or in a loop inside of another. */
+typedef struct {
+  void *(*work)(void *);
+  char *args;
+  size_t arg_size;
+  int64_t next, shares;
+} ParOwn;
+static void *par_own_worker(void *loop) {
+  ParOwn *own = (ParOwn *)loop;
+  for (;;) {
+    int64_t next = iris_atom_add_i64(&own->next, 1);
+    if (next >= own->shares)
+      return NULL;
+    own->work(own->args + (size_t)next * own->arg_size);
+  }
+}
+
+/* Runs `work` once for each of `shares` arguments, and comes back when all are
+ * done. As many run at the same time as there are cores, this thread among them
+ * if it may, and the first ones are started first. */
 static void par_run(void *(*work)(void *), void *args, size_t arg_size,
                     int64_t shares) {
-  if (par_team_take(shares)) {
+  static int64_t loops = 0; /* belongs to who has the team */
+  int64_t threads = iris_hw_threads();
+  if (threads > shares)
+    threads = shares;
+  int64_t helpers = threads - (threads > 1 && par_may_join());
+  if (shares < 0x8000 && par_team_take(helpers)) {
     par_team.work = work;
     par_team.args = (char *)args;
     par_team.arg_size = arg_size;
     iris_atom_store_i64(&par_team.left, shares);
-    for (int64_t w = 0; w < shares; w++)
+    loops = (loops + 1) & 0x7fffffff;
+    iris_atom_store_i64(&par_team.claim, loops << 32 | shares << 16);
+    for (int64_t w = 0; w < helpers; w++)
       par_call(&par_helpers[w]);
+    if (helpers < threads) {
+      IrisHandlerFrame *handlers = iris_handlers;
+      par_work();
+      iris_handlers = handlers;
+    }
     for (int i = 0; i < PAR_AWAKE && iris_atom_load_i64(&par_team.left) > 0; i++)
       cpu_pause();
     pthread_mutex_lock(&par_team.mu);
@@ -8470,25 +8551,25 @@ static void par_run(void *(*work)(void *), void *args, size_t arg_size,
     pthread_mutex_unlock(&par_team.mu);
     return;
   }
-  pthread_t *threads = xmalloc(sizeof(pthread_t) * (size_t)shares);
+  ParOwn own = {work, (char *)args, arg_size, 0, shares};
+  pthread_t *started = xmalloc(sizeof(pthread_t) * (size_t)threads);
   /* Per-slot, not a high-water mark: a failed create in the middle would
    * otherwise leave an uninitialised handle inside the join range. */
-  unsigned char *created = xmalloc((size_t)shares);
-  for (int64_t w = 0; w < shares; w++) {
-    void *own = (char *)args + (size_t)w * arg_size;
-    created[w] = pthread_create(&threads[w], NULL, work, own) == 0;
+  unsigned char *created = xmalloc((size_t)threads);
+  for (int64_t w = 0; w < threads; w++) {
+    created[w] = pthread_create(&started[w], NULL, par_own_worker, &own) == 0;
     if (!created[w])
-      work(own); /* out of threads: here, rather than not at all */
+      par_own_worker(&own); /* out of threads: here, rather than not at all */
   }
-  for (int64_t w = 0; w < shares; w++) {
+  for (int64_t w = 0; w < threads; w++) {
     if (created[w])
-      pthread_join(threads[w], NULL);
+      pthread_join(started[w], NULL);
   }
   xfree(created);
-  xfree(threads);
+  xfree(started);
 }
 
-/* A fixed pool striding the iteration space, not one thread per iteration.
+/* Shares that stride the iteration space, not one thread per iteration.
  *
  * The previous implementation called pthread_create once per index, so
  * `par for i in 0..2000` created two thousand OS threads. At roughly 1 MB of
@@ -8506,6 +8587,8 @@ void iris_par_for(void (*fn)(int64_t, void *), int64_t start, int64_t end,
     return;
 
   int64_t workers = iris_hw_threads();
+  if (workers > 1)
+    workers *= PAR_CUT;
   if (workers > n)
     workers = n;
   if (workers <= 1) {
@@ -8575,6 +8658,8 @@ void iris_par_for_chunked(void (*fn)(int64_t, int64_t, void *), int64_t start,
     return;
 
   int64_t workers = iris_hw_threads();
+  if (workers > 1)
+    workers *= PAR_CUT;
   if (workers > n)
     workers = n;
   if (workers <= 1) {
@@ -9502,6 +9587,7 @@ static void iris_tape_thread_free(void) {
 #if !defined(_MSC_VER) && !defined(__wasm__)
 static pthread_key_t iris_tape_tls_key;
 static pthread_once_t iris_tape_tls_once = PTHREAD_ONCE_INIT;
+static int iris_tape_key_made = 0;
 
 static void iris_tape_tls_dtor(void *unused) {
   (void)unused;
@@ -9509,8 +9595,24 @@ static void iris_tape_tls_dtor(void *unused) {
   iris_tape_thread_free();
 }
 static void iris_tape_tls_init(void) {
-  pthread_key_create(&iris_tape_tls_key, iris_tape_tls_dtor);
+  iris_tape_key_made =
+      pthread_key_create(&iris_tape_tls_key, iris_tape_tls_dtor) == 0;
 }
+
+#if !defined(__wasm__) && !defined(_MSC_VER)
+/* A library may be unloaded before the threads end that have used it. What they
+ * would call at their end is gone then. */
+__attribute__((destructor)) static void library_unloaded(void) {
+  if (iris_is_program)
+    return;
+#if IRIS_THREAD_MEM
+  if (iris_mem_key_made)
+    pthread_key_delete(iris_mem_key);
+#endif
+  if (iris_tape_key_made)
+    pthread_key_delete(iris_tape_tls_key);
+}
+#endif
 static void iris_tape_tls_arm(void) {
   pthread_once(&iris_tape_tls_once, iris_tape_tls_init);
   // The value is a sentinel; the destructor reads the thread-locals directly.
@@ -20995,6 +21097,9 @@ struct IrisTask {
 };
 
 static IRIS_THREAD_LOCAL IrisTask *iris_exec_head = NULL;
+static int thread_has_tasks(void) {
+  return iris_exec_head != NULL || iris_current_task_group != NULL;
+}
 static IRIS_THREAD_LOCAL IrisTask *iris_exec_tail = NULL;
 static IRIS_THREAD_LOCAL IrisTask **iris_exec_leaves = NULL;
 static IRIS_THREAD_LOCAL int64_t iris_exec_nleaves = 0;
