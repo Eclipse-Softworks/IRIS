@@ -25,12 +25,13 @@ def main():
     parser.add_argument("program", nargs="?", default="all", choices=[*PROGRAMS, "all"])
     parser.add_argument("--iris", default=os.environ.get("IRIS_BIN") or shutil.which("iris") or "iris")
     options = parser.parse_args()
+    iris = os.path.abspath(options.iris) if os.path.exists(options.iris) else options.iris
     failed = 0
     for name in PROGRAMS if options.program == "all" else [options.program]:
         path, what = PROGRAMS[name]
         print(f"== {name}: {what}", flush=True)
         start = time.perf_counter()
-        code = subprocess.run([options.iris, "run", str(TOOLS / path)]).returncode
+        code = subprocess.run([iris, "run", str(TOOLS / path)]).returncode
         failed += code != 0
         print(f"== {name}: {time.perf_counter() - start:.2f} s, exit code {code}\n", flush=True)
     return 1 if failed else 0
