@@ -3378,7 +3378,7 @@ Getting smooth 60 FPS responsiveness on a CPU vector rasterizer comes down to av
 4. **Poll events instead of blocking unconditionally during active motion**: use `ui_native_poll(lib, 0)` or short timeouts while `ui_state_has_active_transitions(ui_st)` or live simulation/camera capture is active, and longer waits when purely idle.
 5. **Re-use `DrawBuffer` and detach cleanly**: pre-allocate `draw_buf_new(...)` outside the loop and never let persistent data leak onto the frame pool.
 
-For a measured example, see the [round tracker](../projects/round_tracker/README.md). In December 2026 its window drew 63 pictures a second on an 8-core Ryzen with Windows, used about 5% of the processor and 39 MB of memory, and had new positions 1.9 ms after a picture arrived. The pictures were drawn by the program, not taken by a camera, and a larger window costs more.
+For a measured example, see the [round tracker](../projects/round_tracker/README.md). In December 2026 its window drew 63 pictures a second on an 8-core Ryzen with Windows, used about 5% of the processor and 39 MB of memory, and had new positions 1.9 ms after a picture arrived. The program drew these pictures itself. With the camera of a laptop, which gave 15 pictures a second, new positions came 11.6 ms after a picture was handed over, 7.4 ms of them waiting, with 3.4% of the processor and 49 MB. A larger window costs more.
 
 ---
 
