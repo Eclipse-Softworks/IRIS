@@ -874,11 +874,13 @@ fn git_branch() -> String {
         .unwrap_or_else(|| "unknown".to_owned())
 }
 
-/// Returns true if the working tree has uncommitted changes.
+/// Returns true if the working tree has uncommitted changes. The runtime's objects do not
+/// count: a release build makes them anew from the committed sources.
 fn git_is_dirty() -> bool {
     use std::process::Command;
+    let objects = ":(exclude)src/runtime/prebuilt";
     Command::new("git")
-        .args(["diff", "--quiet", "HEAD"])
+        .args(["diff", "--quiet", "HEAD", "--", ".", objects])
         .status()
         .map(|s| !s.success())
         .unwrap_or(false)

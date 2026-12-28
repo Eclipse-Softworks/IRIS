@@ -468,7 +468,7 @@ jobs:
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: pwsh
         run: |
-          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $version = $env:TAG.TrimStart('v')
           python installer/tests/installed_cli.py $env:LIGHT_ASSET --version $version
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python installer/tests/installed_cli.py $env:ASSET --version $version --bundled
