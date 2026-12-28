@@ -1,7 +1,8 @@
 //! The same source gives the same output, however often it is compiled.
 //!
 //! The order of a hash table differs from run to run. Where the compiler let
-//! one decide the order of functions, each build of a program was another.
+//! one decide the order of functions, or of the places on the stack for values
+//! read from maps, each build of a program was another.
 
 use iris::{compile_file, EmitKind};
 use std::path::Path;
@@ -17,7 +18,7 @@ fn compiling_again_gives_the_same_output() {
         .filter(|p| {
             let name = p.file_name().unwrap().to_string_lossy();
             name.ends_with(".iris")
-                && ["generic", "hkt", "trait", "closure", "dyn", "derive"]
+                && ["generic", "hkt", "trait", "closure", "dyn", "derive", "map"]
                     .iter()
                     .any(|word| name.contains(word))
         })

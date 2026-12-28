@@ -2885,15 +2885,21 @@ fn emit_function_body(
         module,
     );
 
+    // Loops that leave to the same block add their arms to the same phis, so
+    // they are taken in the order of their blocks, not in that of a hash table.
+    let mut versioned_in_order: Vec<_> = versioned_loops.values().collect();
+    versioned_in_order.sort_unstable_by_key(|plan| plan.header_id);
+    let mut counted_in_order: Vec<_> = counted_push_loops.values().collect();
+    counted_in_order.sort_unstable_by_key(|plan| plan.header_id);
     let mut extra_phi_arms: HashMap<(BlockId, usize), Vec<(String, String)>> = HashMap::new();
     let mut pred_label_override: HashMap<(BlockId, BlockId), String> = HashMap::new();
-    for plan in versioned_loops.values() {
+    for plan in &versioned_in_order {
         pred_label_override.insert(
             (plan.header_id, plan.preheader_id),
             format!("fast_slow_{}", plan.header_id.0),
         );
     }
-    for plan in counted_push_loops.values() {
+    for plan in counted_in_order {
         let hid = plan.header_id.0;
         pred_label_override.insert(
             (plan.header_id, plan.preheader_id),
@@ -2940,7 +2946,7 @@ fn emit_function_body(
                 ));
         }
     }
-    for plan in versioned_loops.values() {
+    for plan in versioned_in_order {
         let Some(hdr_blk) = func.blocks().iter().find(|b| b.id == plan.header_id) else {
             continue;
         };
@@ -3036,8 +3042,10 @@ fn emit_function_body(
                 // This thread's position slot, which the stores below write.
                 writeln!(out, "  %__iris_locp = call ptr @iris_loc_slot()")?;
             }
-            for r in &unboxed_map_gets {
-                writeln!(out, "  %mval_{} = alloca i64, align 8", r.0)?;
+            let mut mval_ids: Vec<u32> = unboxed_map_gets.iter().map(|v| v.0).collect();
+            mval_ids.sort_unstable();
+            for id in mval_ids {
+                writeln!(out, "  %mval_{id} = alloca i64, align 8")?;
             }
             let mut sbuf_ids: Vec<u32> = stack_concats.concats.keys().map(|v| v.0).collect();
             sbuf_ids.sort_unstable();

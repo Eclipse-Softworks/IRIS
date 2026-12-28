@@ -1,0 +1,22 @@
+// Several lookups with a default in one function. In native code each of them
+// has a place of its own on the stack; tests/reproducible_output.rs checks that
+// these places come in the same order each time.
+
+def main() -> i64 {
+    val ages: map<str, i64> = { "ann": 31, "bob": 0, "eve": -4 }
+    val squares: map<i64, i64> = { 2: 4, 3: 9, -5: 25 }
+
+    val ann = map_get(ages, "ann") ?? 100
+    val bob = map_get(ages, "bob") ?? 200
+    val eve = map_get(ages, "eve") ?? 300
+    val nobody = map_get(ages, "joe") ?? 400
+    val two = map_get(squares, 2) ?? 500
+    val three = map_get(squares, 3) ?? 600
+    val below = map_get(squares, -5) ?? 700
+    val missing = map_get(squares, 4) ?? 800
+
+    // A value of 0 is there, so the default does not replace it.
+    assert(ann == 31 && bob == 0 && eve == -4 && nobody == 400)
+    assert(two == 4 && three == 9 && below == 25 && missing == 800)
+    0
+}
