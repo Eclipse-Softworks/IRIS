@@ -43,7 +43,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 - **Loops over lists that carry a whole number from pass to pass,** a sum or a carry, are worked on several places at a time when they use `wrapping_add` and its relatives.
 - **A `list<u8>` takes one byte for each element** in native code, where it took 72, and `std.buffer` reads and writes such lists as they are: `input_bytes`, `output_bytes`, `bytes_of_text` and `text_of_bytes`. See the [reference](stdlib-reference.md#buffer).
 - **Lists of numbers stay compact.** `list_slice`, `list_concat`, `clone`, `list_sort`, `list_reverse`, `pop`, `list_contains`, `==`, printing and others turned the whole list into boxed values, which took many times the memory and made everything after it slower.
-- **Regular expressions search long texts faster** in native code: 10 MB take 13 ms where they took 122. The matches are the same, and still no pattern can make a search hang.
+- **Regular expressions search long texts faster** in native code: 10 MB take 13 ms where they took 122. From about 1 MB on, `regex_find_all` and `regex_replace_all` use several threads: replacing 3.5 million matches in 50 MB takes 20 ms. The matches are the same, and still no pattern can make a search hang.
 - **`eprintln` writes to standard error,** as the editor says. It wrote to standard output.
 - **Sorting puts NaN after every number,** on both backends. Before, its place, and that of the numbers around it, differed between the two.
 - **IRIS warns about an LLVM that is too old.** It is made for LLVM 23.1.1; with 20.1.8 on Windows three test programs crashed. `iris setup` installs the right one, and `IRIS_ALLOW_OLD_LLVM=1` accepts another.

@@ -14698,16 +14698,29 @@ typedef struct {
   uint64_t round;
   int64_t *pending;
   IrisReTable *table; /* or NULL */
+  int unchecked; /* nobody has looked yet whether the text is UTF-8 */
 } IrisReSearch;
 
 static void re_table_open(IrisReSearch *s);
 
-static void iris_re_open(IrisReSearch *s, const char *pattern,
-                         const char *text) {
+/* The table is for text that is UTF-8. */
+static void re_check_text(IrisReSearch *s) {
+  s->unchecked = 0;
+  if (s->table &&
+      !bytes_are_text((const unsigned char *)s->text, (size_t)s->text_len)) {
+    re_table_free(s->table);
+    s->table = NULL;
+  }
+}
+
+/* Without a look at the text: it may be long, and known already. */
+static void iris_re_open_part(IrisReSearch *s, const char *pattern,
+                              const char *text, int64_t text_len) {
   memset(s, 0, sizeof *s);
+  s->unchecked = 1;
   iris_re_compile(&s->re, pattern);
   s->text = text;
-  s->text_len = (int64_t)strlen(text);
+  s->text_len = text_len;
   size_t steps = (size_t)s->re.len;
   s->ways = iris_re_alloc(NULL, steps, sizeof *s->ways);
   s->next = iris_re_alloc(NULL, steps, sizeof *s->next);
@@ -14716,6 +14729,12 @@ static void iris_re_open(IrisReSearch *s, const char *pattern,
   memset(s->reached, 0, steps * sizeof *s->reached);
   if (s->text_len >= IRIS_RE_TABLE_TEXT)
     re_table_open(s);
+}
+
+static void iris_re_open(IrisReSearch *s, const char *pattern,
+                         const char *text) {
+  iris_re_open_part(s, pattern, text, (int64_t)strlen(text));
+  re_check_text(s);
 }
 
 static void iris_re_close(IrisReSearch *s) {
@@ -14826,17 +14845,6 @@ static void re_table_open(IrisReSearch *s) {
       }
     }
   }
-  int ascii = 1;
-  for (int64_t i = 0; i < s->text_len && ascii; i += 4096) {
-    unsigned char high = 0;
-    int64_t to = i + 4096 < s->text_len ? i + 4096 : s->text_len;
-    for (int64_t k = i; k < to; k++)
-      high |= (unsigned char)s->text[k];
-    ascii = high < 0x80;
-  }
-  if (!ascii && !bytes_are_text((const unsigned char *)s->text,
-                                (size_t)s->text_len))
-    return;
   qsort(edges, (size_t)count, sizeof *edges, re_compare_u32);
 
   IrisReTable *t = iris_re_alloc(NULL, 1, sizeof *t);
@@ -14990,12 +14998,15 @@ static int re_table_start(IrisReSearch *s) {
   return 1;
 }
 
-/* On from `at` to where a match can begin, or a little before that. */
-static int64_t re_skip(const IrisReSearch *s, int64_t at) {
+/* On from `at` to where a match can begin, or a little before that; not much
+ * farther than `limit`. */
+static int64_t re_skip(const IrisReSearch *s, int64_t at, int64_t limit) {
   const unsigned char *text = (const unsigned char *)s->text;
   const unsigned char a = s->table->skip[0], b = s->table->skip[1],
                       c = s->table->skip[2];
-  for (; at + 16 <= s->text_len; at += 16) {
+  if (limit > s->text_len - 16)
+    limit = s->text_len - 16;
+  for (; at <= limit; at += 16) {
     unsigned char stop = 0;
     for (int i = 0; i < 16; i++) {
       unsigned char this = text[at + i];
@@ -15016,23 +15027,40 @@ static uint32_t re_decode_before(const char *text, int64_t at, int *length) {
   return iris_re_decode(text + first, length);
 }
 
-/* As `iris_re_next`; -1 when the table gives up. */
-static int re_table_next(IrisReSearch *s, int64_t from, int64_t *start,
-                         int64_t *end) {
+/* As `iris_re_next`; -1 when the table gives up. A match that begins at `limit` or
+ * later need not be found. */
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline int re_table_next_before(IrisReSearch *s, int64_t from,
+                                       int64_t limit, int64_t *start,
+                                       int64_t *end) {
   IrisReTable *t = s->table;
   const unsigned char *text = (const unsigned char *)s->text;
   if (t->ends.len == 0 && !re_table_start(s))
     return -1;
   IrisReCell *const first_row = t->ends.rows[0];
   const uint8_t *class_of = t->class_of;
-  int64_t at = t->skips ? re_skip(s, from) : from;
+  int64_t at = t->skips ? re_skip(s, from, limit) : from;
   int64_t last = t->forward[0].ends ? from : -1;
+  if (at >= limit && last < 0)
+    return 0;
   /* In the first state every way has just begun: a match starts here or later. */
   int64_t fresh = at;
   IrisReCell *row = first_row;
   for (;;) {
     IrisReCell to;
-    while (!((to = row[class_of[text[at]]]) & RE_LOOK)) {
+    while (at < limit && !((to = row[class_of[text[at]]]) & RE_LOOK)) {
+      row = (IrisReCell *)to;
+      at++;
+      if (row == first_row)
+        fresh = at;
+    }
+    while (at >= limit) { /* only for what has begun before */
+      if (row == first_row && last < 0)
+        return 0;
+      if ((to = row[class_of[text[at]]]) & RE_LOOK)
+        break;
       row = (IrisReCell *)to;
       at++;
       if (row == first_row)
@@ -15090,6 +15118,11 @@ static int re_table_next(IrisReSearch *s, int64_t from, int64_t *start,
   *start = first;
   *end = last;
   return 1;
+}
+
+static int re_table_next(IrisReSearch *s, int64_t from, int64_t *start,
+                         int64_t *end) {
+  return re_table_next_before(s, from, INT64_MAX, start, end);
 }
 
 /* The first match that begins at `from` or later. */
@@ -15156,6 +15189,258 @@ static int iris_re_step(IrisReSearch *s, int64_t *at, int64_t *start,
   return 0;
 }
 
+/* ---- Long texts, by several threads -------------------------------------
+ *
+ * Each thread takes a part of the text and finds the matches that begin in it.
+ * They are the matches of one search from the start of the text wherever that
+ * search comes to a place between two of them: the next match depends only on
+ * where the search goes on. So a match that reaches into a part puts away those
+ * that it covers, and from its end on the search is done again until it is at
+ * such a place, which is soon. */
+#if !defined(__wasm__)
+#ifndef RE_PART /* a test makes it small */
+#define RE_PART ((int64_t)256 << 10) /* bytes that are worth a part */
+#endif
+
+typedef struct {
+  const char *pattern;
+  const IrisReSearch *whole;
+  int64_t lo, hi;
+  int64_t *found; /* start and end of each match */
+  int64_t n, room;
+  int64_t length; /* of all matches together */
+  int failed;
+} RePart;
+
+/* Matches that follow each other in the text: some of a part, or of `more`. */
+typedef struct {
+  int64_t *found;
+  int64_t at, n; /* `found` from this one on; with -1 for `part`: in `more` */
+  int64_t part;
+  int64_t length;
+  int64_t text_from, out_from, out_end; /* for replacing */
+} ReRun;
+
+typedef struct {
+  RePart *parts;
+  int64_t n_parts;
+  int64_t *more;
+  int64_t more_n, more_room;
+  ReRun *runs;
+  int64_t n_runs, runs_room;
+  int64_t count, length;
+} ReFound;
+
+static void re_found_push(int64_t **found, int64_t *n, int64_t *room,
+                          int64_t start, int64_t end) {
+  if (*n == *room) {
+    *room = *room ? *room * 2 : 256;
+    *found = iris_re_alloc(*found, (size_t)*room * 2, sizeof **found);
+  }
+  (*found)[2 * *n] = start;
+  (*found)[2 * *n + 1] = end;
+  ++*n;
+}
+
+static void *re_part_search(void *arg) {
+  RePart *p = (RePart *)arg;
+  IrisReSearch s;
+  iris_re_open_part(&s, p->pattern, p->whole->text, p->whole->text_len);
+  int64_t at = p->lo, start = 0, end = 0;
+  int there = -1;
+  if (s.table && p->whole->unchecked &&
+      !bytes_are_text((const unsigned char *)s.text + p->lo,
+                      (size_t)(p->hi - p->lo))) {
+    re_table_free(s.table);
+    s.table = NULL;
+  }
+  while (s.table &&
+         (there = re_table_next_before(&s, at, p->hi, &start, &end)) == 1 &&
+         start < p->hi) {
+    if (end == start) { /* one without a length has rules of its own */
+      there = -1;
+      break;
+    }
+    re_found_push(&p->found, &p->n, &p->room, start, end);
+    p->length += end - start;
+    at = end;
+  }
+  p->failed = there < 0;
+  iris_re_close(&s);
+  return NULL;
+}
+
+static void re_run_add(ReFound *f, int64_t part, int64_t at, int64_t n,
+                       int64_t length) {
+  if (!n)
+    return;
+  if (f->n_runs == f->runs_room) {
+    f->runs_room = f->runs_room ? f->runs_room * 2 : 64;
+    f->runs = iris_re_alloc(f->runs, (size_t)f->runs_room, sizeof *f->runs);
+  }
+  ReRun *r = &f->runs[f->n_runs++];
+  memset(r, 0, sizeof *r);
+  r->part = part;
+  r->at = at;
+  r->n = n;
+  r->length = length;
+  f->count += n;
+  f->length += length;
+}
+
+static void re_found_free(ReFound *f) {
+  for (int64_t i = 0; i < f->n_parts; i++)
+    free(f->parts[i].found);
+  free(f->parts);
+  free(f->more);
+  free(f->runs);
+}
+
+/* All matches of `s` in its text, found by several threads. 0 when the text is
+ * short or the pattern does not allow it: then nothing is done, but the text is
+ * checked. */
+static int re_find_parts_unchecked(IrisReSearch *s, const char *pattern,
+                                   ReFound *f) {
+  memset(f, 0, sizeof *f);
+  int64_t parts = s->text_len / RE_PART, most = iris_hw_threads() * PAR_CUT;
+  if (parts > most)
+    parts = most;
+  if (parts < 4 || most < 8 || !s->table)
+    return 0;
+  if ((s->table->ends.len == 0 && !re_table_start(s)) || s->table->forward[0].ends)
+    return 0;
+  f->parts = iris_re_alloc(NULL, (size_t)parts, sizeof *f->parts);
+  f->n_parts = parts;
+  memset(f->parts, 0, (size_t)parts * sizeof *f->parts);
+  int64_t lo = 0;
+  for (int64_t i = 0; i < parts; i++) {
+    int64_t hi = i + 1 == parts ? s->text_len : s->text_len / parts * (i + 1);
+    while (hi < s->text_len && ((unsigned char)s->text[hi] & 0xC0) == 0x80)
+      hi++; /* not inside a character */
+    f->parts[i].pattern = pattern;
+    f->parts[i].whole = s;
+    f->parts[i].lo = lo;
+    f->parts[i].hi = hi;
+    lo = hi;
+  }
+  par_run(re_part_search, f->parts, sizeof *f->parts, parts);
+  int64_t at = 0; /* where the one search would go on */
+  for (int64_t i = 0; i < parts; i++) {
+    RePart *p = &f->parts[i];
+    int64_t j = 0, more_from = f->more_n, more_length = 0;
+    int together = 0;
+    while (!p->failed && at < p->hi) {
+      while (j < p->n && p->found[2 * j] < at)
+        j++;
+      if (j == 0 || p->found[2 * j - 1] <= at) {
+        together = 1;
+        break;
+      }
+      int64_t start, end;
+      int there = re_table_next_before(s, at, p->hi, &start, &end);
+      if (there < 0 || (there && end == start))
+        p->failed = 1;
+      if (there != 1 || p->failed || start >= p->hi)
+        break;
+      re_found_push(&f->more, &f->more_n, &f->more_room, start, end);
+      more_length += end - start;
+      at = end;
+    }
+    if (p->failed) {
+      re_found_free(f);
+      return 0;
+    }
+    re_run_add(f, -1, more_from, f->more_n - more_from, more_length);
+    if (together && j < p->n) {
+      int64_t length = p->length;
+      for (int64_t k = 0; k < j; k++)
+        length -= p->found[2 * k + 1] - p->found[2 * k];
+      re_run_add(f, i, j, p->n - j, length);
+      at = p->found[2 * p->n - 1];
+    }
+  }
+  for (int64_t i = 0; i < f->n_runs; i++) {
+    ReRun *r = &f->runs[i];
+    r->found = (r->part < 0 ? f->more : f->parts[r->part].found) + 2 * r->at;
+  }
+  return 1;
+}
+
+static int re_find_parts(IrisReSearch *s, const char *pattern, ReFound *f) {
+  int yes = re_find_parts_unchecked(s, pattern, f);
+  if (yes)
+    s->unchecked = 0;
+  else if (s->unchecked)
+    re_check_text(s);
+  return yes;
+}
+
+typedef struct {
+  const IrisReSearch *whole;
+  const ReRun *run;
+  const char *replacement;
+  size_t rlen;
+  char *out;
+} ReCopy;
+
+static void *re_run_copy(void *arg) {
+  const ReCopy *c = (const ReCopy *)arg;
+  const ReRun *r = c->run;
+  const char *text = c->whole->text;
+  int64_t kept = r->text_from, len = r->out_from;
+  const int64_t safe_text = c->whole->text_len - 16, safe_out = r->out_end - 16;
+  for (int64_t i = 0; i < r->n; i++) {
+    int64_t before = r->found[2 * i] - kept;
+    if (before <= 16 && kept <= safe_text && len <= safe_out)
+      memcpy(c->out + len, text + kept, 16); /* one step for a short piece */
+    else
+      memcpy(c->out + len, text + kept, (size_t)before);
+    len += before;
+    if (c->rlen == 1)
+      c->out[len] = c->replacement[0];
+    else
+      memcpy(c->out + len, c->replacement, c->rlen);
+    len += (int64_t)c->rlen;
+    kept = r->found[2 * i + 1];
+  }
+  return NULL;
+}
+
+/* The text with every match replaced, or NULL as `re_find_parts`. */
+static char *re_replace_parts(IrisReSearch *s, const char *pattern,
+                              const char *replacement, size_t rlen) {
+  ReFound f;
+  if (!re_find_parts(s, pattern, &f))
+    return NULL;
+  size_t size = (size_t)(s->text_len - f.length) + (size_t)f.count * rlen;
+  char *out = (char *)xmalloc(size + 1);
+  ReCopy *copies = iris_re_alloc(NULL, (size_t)f.n_runs + 1, sizeof *copies);
+  int64_t kept = 0, len = 0;
+  for (int64_t i = 0; i < f.n_runs; i++) {
+    ReRun *r = &f.runs[i];
+    r->text_from = kept;
+    r->out_from = len;
+    kept = r->found[2 * r->n - 1];
+    len += kept - r->text_from - r->length + r->n * (int64_t)rlen;
+    r->out_end = len;
+    copies[i].whole = s;
+    copies[i].run = r;
+    copies[i].replacement = replacement;
+    copies[i].rlen = rlen;
+    copies[i].out = out;
+  }
+  if (f.n_runs > 1)
+    par_run(re_run_copy, copies, sizeof *copies, f.n_runs);
+  else if (f.n_runs)
+    re_run_copy(copies);
+  memcpy(out + len, s->text + kept, (size_t)(s->text_len - kept));
+  out[size] = '\0';
+  free(copies);
+  re_found_free(&f);
+  return out;
+}
+#endif
+
 int iris_regex_match(const char *pattern, const char *str) {
   IrisReSearch s;
   int64_t start, end;
@@ -15165,19 +15450,38 @@ int iris_regex_match(const char *pattern, const char *str) {
   return found;
 }
 
+static void re_push_match(IrisList *results, const IrisReSearch *s,
+                          int64_t start, int64_t end) {
+  size_t len = (size_t)(end - start);
+  char *match = (char *)xmalloc(len + 1);
+  memcpy(match, s->text + start, len);
+  match[len] = '\0';
+  iris_list_push(results, iris_box_str(match));
+  xfree(match);
+}
+
 IrisList *iris_regex_find_all(const char *pattern, const char *str) {
   IrisList *results = iris_list_new();
   IrisReSearch s;
   int64_t at = 0, start, end;
-  iris_re_open(&s, pattern ? pattern : "", str ? str : "");
-  while (iris_re_step(&s, &at, &start, &end)) {
-    size_t len = (size_t)(end - start);
-    char *match = (char *)xmalloc(len + 1);
-    memcpy(match, s.text + start, len);
-    match[len] = '\0';
-    iris_list_push(results, iris_box_str(match));
-    xfree(match);
+  iris_re_open_part(&s, pattern ? pattern : "", str ? str : "",
+                    (int64_t)strlen(str ? str : ""));
+#if !defined(__wasm__)
+  ReFound f;
+  if (re_find_parts(&s, pattern ? pattern : "", &f)) {
+    for (int64_t i = 0; i < f.n_runs; i++)
+      for (int64_t k = 0; k < f.runs[i].n; k++)
+        re_push_match(results, &s, f.runs[i].found[2 * k],
+                      f.runs[i].found[2 * k + 1]);
+    re_found_free(&f);
+    iris_re_close(&s);
+    return results;
   }
+#endif
+  if (s.unchecked)
+    re_check_text(&s);
+  while (iris_re_step(&s, &at, &start, &end))
+    re_push_match(results, &s, start, end);
   iris_re_close(&s);
   return results;
 }
@@ -15189,8 +15493,19 @@ static char *iris_re_replace(const char *pattern, const char *str,
   int64_t at = 0, start, end, kept = 0;
   if (!replacement)
     replacement = "";
-  iris_re_open(&s, pattern ? pattern : "", str ? str : "");
+  iris_re_open_part(&s, pattern ? pattern : "", str ? str : "",
+                    (int64_t)strlen(str ? str : ""));
   size_t rlen = strlen(replacement);
+#if !defined(__wasm__)
+  char *whole =
+      all ? re_replace_parts(&s, pattern ? pattern : "", replacement, rlen) : NULL;
+  if (whole) {
+    iris_re_close(&s);
+    return whole;
+  }
+#endif
+  if (s.unchecked)
+    re_check_text(&s);
   /* Memory that is never written costs nothing: some room to grow. */
   size_t cap = (size_t)s.text_len + (size_t)s.text_len / 4 + rlen + 32, len = 0;
   char *out = (char *)xmalloc(cap);

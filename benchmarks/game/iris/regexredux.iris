@@ -23,26 +23,13 @@ def main() -> i64 {
         ("<[^>]*>", "|"),
         ("\\|[^|][^|]*\\|", "-"),
     ]
-    val done: chan<(i64, i64)> = channel()
-    par for task in 0..10 {
-        if task == 9 {
-            val (first, by_first) = changes[0]
-            var short = regex_replace_all(first, text, by_first)
-            for i in 1..len(changes) {
-                val (pattern, by) = changes[i]
-                short = regex_replace_all(pattern, short, by)
-            }
-            send(done, (9, len(short)))
-        } else {
-            send(done, (task, len(regex_find_all(patterns[task], text))))
-        }
+    // The runtime searches long texts with several threads.
+    for pattern in patterns { println(f"{pattern} {len(regex_find_all(pattern, text))}") }
+    val cleaned = len(text)
+    var short = text
+    for (pattern, by) in changes {
+        short = regex_replace_all(pattern, short, by)
     }
-    val counts = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    for _ in 0..10 {
-        val (task, n) = recv(done)
-        counts[task] = n
-    }
-    for i in 0..9 { println(f"{patterns[i]} {counts[i]}") }
-    println(f"\n{len(input)}\n{len(text)}\n{counts[9]}")
+    println(f"\n{len(input)}\n{cleaned}\n{len(short)}")
     return 0
 }
