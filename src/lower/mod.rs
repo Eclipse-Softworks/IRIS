@@ -3787,10 +3787,22 @@ impl<'m> Lowerer<'m> {
         Ok(())
     }
 
-    /// Whether `e` is a part of a local variable or parameter that `&mut`
-    /// can lend and copy back: a field, tuple element or element at any
-    /// depth (`p.f`, `self.a.b`, `t.0`, `xs[i]`, `rows[i].n`). An index is
-    /// evaluated again for the copy, so it must not have effects (#193).
+    /// Whether `&mut` of `name`, or of a part of it if `projected`, is lent in
+    /// a cell and copied back: a part of a local (a whole one is in a cell of
+    /// its own), and program state, whole or in part.
+    fn lends_back(&self, name: &str, projected: bool) -> bool {
+        if self.names_local(name) {
+            projected
+        } else {
+            self.module.state_slot(name).is_some()
+        }
+    }
+
+    /// Whether `e` is a part of a local variable or parameter, or program
+    /// state, that `&mut` can lend and copy back: a field, tuple element or
+    /// element at any depth (`p.f`, `self.a.b`, `t.0`, `xs[i]`, `rows[i].n`).
+    /// An index is evaluated again for the copy, so it must not have effects
+    /// (#193).
     fn thir_lendable_place(&self, e: &crate::thir::ThirExpr) -> Lendable {
         let mut cur = e;
         let mut projected = false;
@@ -3808,9 +3820,7 @@ impl<'m> Lowerer<'m> {
             projected = true;
         }
         match &cur.kind {
-            crate::thir::ThirExprKind::Value { name, .. }
-                if projected && self.names_local(name) =>
-            {
+            crate::thir::ThirExprKind::Value { name, .. } if self.lends_back(name, projected) => {
                 if pure {
                     Lendable::Place
                 } else {
@@ -3838,7 +3848,7 @@ impl<'m> Lowerer<'m> {
             projected = true;
         }
         match cur {
-            AstExpr::Ident(id) if projected && self.names_local(&id.name) => {
+            AstExpr::Ident(id) if self.lends_back(&id.name, projected) => {
                 if pure {
                     Lendable::Place
                 } else {
@@ -3851,8 +3861,20 @@ impl<'m> Lowerer<'m> {
 
     /// E0128: `return &mut h.n` would give a reference to a copy of the field.
     /// A call's argument is copied back (#193), and `val r = &mut h.n` is
-    /// another name for the field (`compiler::kept_parts`).
-    fn unlent_part_ref(span: Span) -> LowerError {
+    /// another name for the field (`compiler::kept_parts`). `whole` is for a
+    /// variable at the top level of a file, which has no cell either.
+    fn unlent_part_ref(span: Span, whole: bool) -> LowerError {
+        if whole {
+            return LowerError::rich(
+                "E0128",
+                crate::diagnostics::Diagnostic::error(
+                    "`&mut` of a variable at the top level of a file can only be passed to a call"
+                        .to_string(),
+                )
+                .with_primary_span(span.start.0, span.end.0, Some("this one is kept".into()))
+                .with_help("use the variable itself: every function of the file can change it"),
+            );
+        }
         LowerError::rich(
             "E0128",
             crate::diagnostics::Diagnostic::error(
@@ -10166,10 +10188,11 @@ impl<'m> Lowerer<'m> {
         // A `&mut` of a field or element lent to no call (`val r = &mut
         // h.n`) would change only its copy (#193).
         if self.ast_ref_writebacks.len() > writeback_mark {
-            let span = self.ast_ref_writebacks[writeback_mark].3.span();
+            let place = &self.ast_ref_writebacks[writeback_mark].3;
+            let (span, whole) = (place.span(), matches!(place, AstExpr::Ident(_)));
             self.ast_ref_writebacks.truncate(writeback_mark);
             lowered?;
-            return Err(Self::unlent_part_ref(span));
+            return Err(Self::unlent_part_ref(span, whole));
         }
         lowered
     }

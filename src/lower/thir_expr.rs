@@ -1515,10 +1515,12 @@ impl<'m> Lowerer<'m> {
         // A `&mut` of a field or element lent to no call (`val r = &mut
         // h.n`) would change only its copy (#193).
         if self.thir_ref_writebacks.len() > writeback_mark {
-            let span = self.thir_ref_writebacks[writeback_mark].3.span;
+            let place = &self.thir_ref_writebacks[writeback_mark].3;
+            let whole = matches!(place.kind, crate::thir::ThirExprKind::Value { .. });
+            let span = place.span;
             self.thir_ref_writebacks.truncate(writeback_mark);
             if matches!(lowered, Some(Ok(()))) {
-                return Some(Err(Self::unlent_part_ref(span)));
+                return Some(Err(Self::unlent_part_ref(span, whole)));
             }
         }
         lowered

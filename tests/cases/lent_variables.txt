@@ -1692,3 +1692,90 @@ def main() -> i64 {
 }
 --- prints
 42
+
+=== variables at the top level of a file, whole and in part: to functions, methods, closures and generic functions
+--- main.iris
+record P { x: i64, tag: [i64; 2], name: str }
+choice Mode { Off, On(i64) }
+impl P {
+    def grow(self: &mut P, by: i64) { self.x += by; self.tag[1] += by }
+}
+trait Counts { def count(self: &mut Self) -> i64 }
+impl Counts for P { def count(self: &mut P) -> i64 { self.x += 1; self.x } }
+var n: i64 = 1
+var f: f64 = 0.5
+var b: bool = false
+var t: str = "a"
+var a: [i64; 3] = [1, 2, 3]
+var p: P = P { x: 1, tag: [1, 2], name: "a" }
+var m: Mode = Mode.Off
+var o: option<i64> = none()
+var xs: list<i64> = list(1, 2)
+var rows: list<list<i64>> = list(list(1), list(2, 3))
+var names: map<str, i64> = { "x": 1 }
+def on_i(v: &mut i64) { *v += 10 }
+def on_f(v: &mut f64) { *v = *v * 3.0 }
+def on_b(v: &mut bool) { *v = !*v }
+def on_t(v: &mut str) { *v = *v + "b" }
+def on_a(v: &mut [i64; 3]) { v[0] += 10 }
+def on_p(v: &mut P) { v.x += 10; v.tag[0] += 10; v.name = v.name + "!" }
+def on_m(v: &mut Mode) { *v = Mode.On(4) }
+def on_o(v: &mut option<i64>) { *v = some(3) }
+def on_l(v: &mut list<i64>) { push(v, 3) }
+def on_map(v: &mut map<str, i64>) { map_set(v, "y", 2) }
+def two(v: &mut i64, w: &mut i64) { *v += 1; *w += 2 }
+def gives(v: &mut i64) -> i64 { *v += 100; *v }
+def swap2[T](u: &mut T, w: &mut T, keep: T) { *u = keep }
+def through(v: &mut i64) { on_i(v); on_i(&mut *v) }
+def main() -> i64 {
+    on_i(&mut n); on_f(&mut f); on_b(&mut b); on_t(&mut t); on_a(&mut a); on_p(&mut p); on_m(&mut m); on_o(&mut o); on_l(&mut xs); on_map(&mut names)
+    println(f"{n} {f} {b} {t} {a[0]} {p.x} {p.tag[0]} {p.name} {len(xs)} {len(names)}")
+    println(m)
+    println(o)
+    on_i(&mut a[1]); on_i(&mut p.tag[1]); on_i(&mut p.x); on_i(&mut xs[0]); on_i(&mut rows[1][0]); on_l(&mut rows[0])
+    println(f"{a[1]} {p.tag[1]} {p.x} {xs[0]} {rows[1][0]} {len(rows[0])}")
+    two(&mut n, &mut p.x)
+    println(f"{n} {p.x} {gives(&mut n)} {n}")
+    p.grow(5)
+    println(f"{p.x} {p.tag[1]} {p.count()} {p.x}")
+    swap2(&mut n, &mut a[0], 77)
+    through(&mut n)
+    println(f"{n}")
+    val call = |k: i64| { on_i(&mut n); k + n }
+    println(f"{call(1)} {n}")
+    for i in 0..3 { on_i(&mut n); if i == 1 { continue }; on_i(&mut a[i]) }
+    println(f"{n} {a[0]} {a[2]}")
+    0
+}
+--- prints
+11 1.5 true ab 11 11 11 a! 3 2
+Mode.On(4)
+some(3)
+12 12 21 11 12 2
+12 23 112 112
+28 17 29 29
+97
+108 107
+137 21 13
+
+=== `&mut` of a variable at the top level cannot be kept
+--- main.iris
+var n: i64 = 1
+def main() -> i64 {
+    val r = &mut n
+    *r += 5
+    n
+}
+--- refused
+E0128 at 3:18: `&mut` of a variable at the top level of a file can only be passed to a call
+
+=== a loop on several threads that lends a variable at the top level
+--- main.iris
+var n: i64 = 1
+def more(v: &mut i64) { *v += 10 }
+def main() -> i64 {
+    par for i in 0..4 { more(&mut n) }
+    n
+}
+--- refused
+E0108 at 4:25: `n` is changed while another thread may be using it
