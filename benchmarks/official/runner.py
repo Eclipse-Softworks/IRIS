@@ -130,7 +130,7 @@ def run_suite(suite, langs, runs, work, dice):
 
 def report(record):
     names = list(record["languages"])
-    lines = [f"Measured on {record['date']} on a {record['processor']} with {record['system']}: the median of "
+    lines = [f"Measured on {record['date']} on an {record['processor']} with {record['system']}: the median of "
              f"{record['runs']} runs, in milliseconds.", "",
              "| Program | " + " | ".join(names) + " |", "| --- |" + " ---: |" * len(names)]
     for suite, text in SUITES.items():
