@@ -1398,6 +1398,19 @@ Type inference works locally from initializer expressions, literal types, and fu
 <span class="line" data-line="31">    <span class="tok-func">println</span>(<span class="tok-string">&quot;loops: ok&quot;</span>)</span>
 <span class="line" data-line="32">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
 <span class="line" data-line="33">}</span></code></pre></figure>
+<p>The loop variable is a copy. To change the elements themselves, iterate over <code>&amp;mut</code>:</p>
+<figure class="snippet numbered  ">
+    <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1"><span class="tok-keyword">def</span> <span class="tok-func">main</span>() <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
+<span class="line" data-line="2">    <span class="tok-keyword">var</span> weights = <span class="tok-type">list</span>(<span class="tok-number">3</span>, <span class="tok-number">5</span>, <span class="tok-number">8</span>)</span>
+<span class="line" data-line="3">    <span class="tok-keyword">for</span> w <span class="tok-keyword">in</span> &amp;<span class="tok-keyword">mut</span> weights {</span>
+<span class="line" data-line="4">        *w = *w * <span class="tok-number">2</span></span>
+<span class="line" data-line="5">    }</span>
+<span class="line" data-line="6">    <span class="tok-func">assert</span>(weights == <span class="tok-type">list</span>(<span class="tok-number">6</span>, <span class="tok-number">10</span>, <span class="tok-number">16</span>))</span>
+<span class="line" data-line="7">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
+<span class="line" data-line="8">}</span></code></pre></figure>
 <p>Notice that <code>while countdown &gt; 0</code> explicitly mutates <code>countdown</code> inside the loop body. The compiler's lint pass warns when a <code>while</code> loop condition references variables that never change inside the loop body (a common bug when forgetting <code>i = i + 1</code>).</p>
 <h3 id="43-breaking-continuing-and-loop-labels"><span class="section-number">4.3</span> Breaking, Continuing, and Loop Labels</h3>
 <p>Inside <code>while</code>, <code>for</code>, or <code>loop</code>, use <code>continue</code> to skip to the next iteration and <code>break</code> to exit the innermost loop:</p>
@@ -1935,6 +1948,21 @@ Type inference works locally from initializer expressions, literal types, and fu
 <span class="line" data-line="26">    <span class="tok-func">println</span>(<span class="tok-string">&quot;option and result matching: ok&quot;</span>)</span>
 <span class="line" data-line="27">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
 <span class="line" data-line="28">}</span></code></pre></figure>
+<p>To change what an option or a result holds, match it with <code>&amp;mut</code>. The names of the pattern then stand for the parts themselves (Section 8.3):</p>
+<figure class="snippet numbered  ">
+    <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1"><span class="tok-keyword">record</span> <span class="tok-type">Session</span> { user: <span class="tok-type">str</span>, clicks: <span class="tok-type">i64</span> = <span class="tok-number">0</span> }</span>
+<span class="line" data-line="2"></span>
+<span class="line" data-line="3"><span class="tok-keyword">def</span> <span class="tok-func">main</span>() <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
+<span class="line" data-line="4">    <span class="tok-keyword">var</span> current: <span class="tok-type">option</span>&lt;<span class="tok-type">Session</span>&gt; = <span class="tok-func">some</span>(<span class="tok-type">Session</span> { user: <span class="tok-string">&quot;ada&quot;</span> })</span>
+<span class="line" data-line="5">    <span class="tok-keyword">if</span> <span class="tok-keyword">let</span> <span class="tok-func">some</span>(s) = &amp;<span class="tok-keyword">mut</span> current {</span>
+<span class="line" data-line="6">        s.clicks += <span class="tok-number">1</span></span>
+<span class="line" data-line="7">    }</span>
+<span class="line" data-line="8">    <span class="tok-func">assert</span>(<span class="tok-func">unwrap</span>(current).clicks == <span class="tok-number">1</span>)</span>
+<span class="line" data-line="9">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
+<span class="line" data-line="10">}</span></code></pre></figure>
 <p>Note an important IRIS standard-library rule illustrated here: <code>parse_i64(s)</code> and <code>parse_f64(s)</code> return <strong><code>option&lt;i64&gt;</code> / <code>option&lt;f64&gt;</code></strong> (not <code>result</code>), so match <code>some(n)</code> and <code>none</code>—or coalesce directly with <code>??</code>.</p>
 <h3 id="63-literals-inclusive-ranges-tuples-and-wildcards"><span class="section-number">6.3</span> Literals, Inclusive Ranges, Tuples, and Wildcards</h3>
 <p><code>when</code> also matches integers, booleans, strings, inclusive integer ranges (<code>lo..=hi</code>), flat tuples, and the catch-all wildcard <code>_</code>:</p>
@@ -2011,6 +2039,7 @@ Type inference works locally from initializer expressions, literal types, and fu
 <ul>
 <li><strong>Counting a guarded or nested arm as the whole case</strong>: <code>some(0) =&gt; ...</code> or <code>some(x) if x &gt; 0 =&gt; ...</code> leaves the other values of <code>some</code> unhandled.</li>
 <li><strong>Using <code>match</code> instead of <code>when</code></strong>: <code>match</code> is reserved; IRIS uses <code>when</code> for pattern matching.</li>
+<li><strong>Changing a copy</strong>: in <code>when x { some(s) =&gt; { s.n = 1 }, .. }</code> the name <code>s</code> is a copy, and <code>x</code> stays as it was. Write <code>when &amp;mut x</code>.</li>
 <li><strong>Forgetting a fallback arm after guarded arms</strong>: guarded patterns may all evaluate to <code>false</code> at runtime, so include an unguarded catch-all arm.</li>
 </ul>
 <h4 id="try-it-yourself-5">Try It Yourself</h4>
@@ -2334,6 +2363,29 @@ Type inference works locally from initializer expressions, literal types, and fu
 <span class="line" data-line="16">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
 <span class="line" data-line="17">}</span></code></pre></figure>
 <p>If a known callback changes a copy and loses the write, the checker can report <code>E0101</code> at the argument that introduced the copy. Follow the parameter types from the caller to the assignment. If a working copy is intentional, pass a value and return the computed result.</p>
+<h4 id="changing-what-is-inside">Changing what is inside</h4>
+<p>A pattern or a loop that takes a value apart through <code>&amp;mut</code> names its parts. A change to such a name is a change to the value:</p>
+<figure class="snippet numbered  ">
+    <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1"><span class="tok-keyword">record</span> <span class="tok-type">Sensor</span> { name: <span class="tok-type">str</span>, offset: <span class="tok-type">f64</span> = <span class="tok-number">0.0</span> }</span>
+<span class="line" data-line="2"></span>
+<span class="line" data-line="3"><span class="tok-keyword">def</span> <span class="tok-func">main</span>() <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
+<span class="line" data-line="4">    <span class="tok-keyword">var</span> newest: <span class="tok-type">option</span>&lt;<span class="tok-type">Sensor</span>&gt; = <span class="tok-func">some</span>(<span class="tok-type">Sensor</span> { name: <span class="tok-string">&quot;door&quot;</span> })</span>
+<span class="line" data-line="5">    <span class="tok-keyword">if</span> <span class="tok-keyword">let</span> <span class="tok-func">some</span>(s) = &amp;<span class="tok-keyword">mut</span> newest {</span>
+<span class="line" data-line="6">        s.offset = <span class="tok-number">0.5</span></span>
+<span class="line" data-line="7">    }</span>
+<span class="line" data-line="8">    <span class="tok-func">assert</span>(<span class="tok-func">unwrap</span>(newest).offset == <span class="tok-number">0.5</span>)</span>
+<span class="line" data-line="9"></span>
+<span class="line" data-line="10">    <span class="tok-keyword">var</span> counts = <span class="tok-type">list</span>(<span class="tok-number">1</span>, <span class="tok-number">2</span>, <span class="tok-number">3</span>)</span>
+<span class="line" data-line="11">    <span class="tok-keyword">for</span> n <span class="tok-keyword">in</span> &amp;<span class="tok-keyword">mut</span> counts {</span>
+<span class="line" data-line="12">        *n = *n * <span class="tok-number">10</span></span>
+<span class="line" data-line="13">    }</span>
+<span class="line" data-line="14">    <span class="tok-func">assert</span>(counts == <span class="tok-type">list</span>(<span class="tok-number">10</span>, <span class="tok-number">20</span>, <span class="tok-number">30</span>))</span>
+<span class="line" data-line="15">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
+<span class="line" data-line="16">}</span></code></pre></figure>
+<p>Fields are changed with <code>s.offset = ..</code>, a whole part with <code>*n = ..</code>. Without <code>&amp;mut</code> the names stand for copies. A closure or a thread cannot use a name that is changed this way (<code>E0128</code>): give it the value first, <code>val v = *n</code>. If an arm puts another variant in place of the value and then changes a name of the old one, the program stops with <code>E0406</code>.</p>
 <p>Dereference write-back also supports conditional references, loop mutations, compound assignments and projected targets such as <code>(*p).field = v</code>.</p>
 <h3 id="84-cfg-non-lexical-lifetimes-and-explicit-drop-scopes"><span class="section-number">8.4</span> CFG Non-Lexical Lifetimes and Explicit Drop Scopes</h3>
 <p>Unlike naïve lexical borrow scopes, IRIS runs <strong><code>CfgBorrowCheckerPass</code></strong> over control-flow-graph liveness (NLL) alongside <strong><code>DropElaborationPass</code></strong>:</p>
@@ -3942,9 +3994,36 @@ Live <code>rclcpp</code> topics, services, actions, parameters, lifecycle nodes,
 <li><strong>Always stage the release <code>iris_ui_host</code></strong>: debug builds of <code>tiny-skia</code> / <code>cosmic-text</code> run roughly 10× slower than release builds. Build <code>cargo build --release -p iris_ui_host</code> and pass <code>--release</code> to <code>iris bundle</code> (note: modern IRIS prefers release <code>iris_ui_host</code> automatically during release bundles).</li>
 <li><strong>Avoid redundant rounded-clip masks</strong>: full-screen <code>PushRoundClip</code> masks allocate and composite pixel alpha masks across the entire viewport. Keep <code>PushClip</code> rectangular for uncurved viewports and paint vector grids/trails in batched <code>draw_cmd_polyline</code> commands rather than hundreds of tiny separate rect/line primitives.</li>
 <li><strong>Sample camera grids only when <code>info.seq != last_cam_seq</code></strong>: skip re-running CV feature extraction when the camera background thread has not produced a newer frame sequence number.</li>
-<li><strong>Poll events instead of blocking unconditionally during active motion</strong>: use <code>ui_native_poll(lib, 0)</code> or short timeouts while <code>ui_state_has_active_transitions(ui_st)</code> or live simulation/camera capture is active, and longer waits when purely idle.</li>
+<li><strong>Wait for the next frame inside of <code>ui_native_poll</code></strong>: give it what is left of the 16 ms of a frame. It returns as soon as something happens. <code>sleep_ms</code> does not, and Windows may sleep up to 16 ms longer than asked: frames that needed 13 ms of work came every 26 ms with it, and every 16 ms with the wait in <code>ui_native_poll</code>.</li>
+<li><strong>Draw only when something has changed</strong>: when nothing moves and no event has come, keep the last picture. A window of 1060 x 720 that drew the same picture ten times a second used 17% of a core, and 0.3% when it did not. <code>ui_native_poll</code> waits at most 100 ms.</li>
 <li><strong>Re-use <code>DrawBuffer</code> and detach cleanly</strong>: pre-allocate <code>draw_buf_new(...)</code> outside the loop and never let persistent data leak onto the frame pool.</li>
 </ol>
+<h4 id="look-at-the-window-without-opening-it">Look at the window without opening it</h4>
+<p>A window that compiles can still have text that is cut off. A headless host draws the same picture into a file, so that you, or a test, can look at each state in several sizes:</p>
+<figure class="snippet numbered  ">
+    <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1"><span class="tok-keyword">bring</span> std.ui</span>
+<span class="line" data-line="2"></span>
+<span class="line" data-line="3"><span class="tok-comment">/// Saves what `draw` lists as a PNG of `w` x `h`.</span></span>
+<span class="line" data-line="4"><span class="tok-keyword">def</span> <span class="tok-func">picture</span>(file: &amp;<span class="tok-type">str</span>, w: <span class="tok-type">i64</span>, h: <span class="tok-type">i64</span>, draw: |<span class="tok-type">DrawBuffer</span>| <span class="tok-keyword">-&gt;</span> <span class="tok-type">DrawBuffer</span>) <span class="tok-keyword">-&gt;</span> <span class="tok-type">result</span>&lt;<span class="tok-type">i64</span>, <span class="tok-type">str</span>&gt; {</span>
+<span class="line" data-line="5">    <span class="tok-keyword">val</span> host = <span class="tok-type">OwnedUiHost</span> { lib: <span class="tok-func">ui_open_native_host</span>(<span class="tok-type">UiHostMode</span>.<span class="tok-type">Headless</span>, <span class="tok-string">&quot;picture&quot;</span>, w, h, <span class="tok-string">&quot;&quot;</span>)? }</span>
+<span class="line" data-line="6">    <span class="tok-keyword">val</span> owned = <span class="tok-type">OwnedDrawBuffer</span> { buf: <span class="tok-func">draw_buf_new</span>(<span class="tok-number">1048576</span>) }</span>
+<span class="line" data-line="7">    <span class="tok-keyword">val</span> shown = <span class="tok-func">ui_native_submit</span>(host.lib, <span class="tok-func">draw</span>(owned.buf))</span>
+<span class="line" data-line="8">    <span class="tok-keyword">return</span> <span class="tok-keyword">if</span> shown == <span class="tok-number">0</span> &amp;&amp; <span class="tok-func">ui_native_save_png</span>(host.lib, file) == <span class="tok-number">0</span> { <span class="tok-func">ok</span>(<span class="tok-number">0</span>) } <span class="tok-keyword">else</span> { <span class="tok-func">err</span>(<span class="tok-string">&quot;no picture&quot;</span>) }</span>
+<span class="line" data-line="9">}</span></code></pre></figure>
+<p><code>ui_native_measure_text</code> tells how wide a text will be. A test can compare that with the room it has, and check that no two texts lie on each other.</p>
+<h4 id="what-makes-a-window-easy-to-read">What makes a window easy to read</h4>
+<ul>
+<li>Say the finding as the largest text (&quot;The beans need water today&quot;), not the name of the program, which stands in the title bar.</li>
+<li>Give one picture from the subject itself a third of the window or more: the clock of a timer, the candles of a price, the room in front of a sensor.</li>
+<li>Group with space, 8 pixels inside and 24 between, before you draw a frame. Frames in frames make everything equally loud.</li>
+<li>Use one colour for the main button and for what is chosen, and give each colour of the data one meaning.</li>
+<li>Five sizes of text are enough. Text needs a contrast of 4.5 to 1 with its ground; the contrast of two colours can be calculated.</li>
+<li>Numbers belong to the right, so that their digits stand below each other.</li>
+<li>Draw every state once: nothing yet, starting, usual, failed, too much.</li>
+</ul>
 <p>For a measured example, see the <a href="../projects/round_tracker/README.md">round tracker</a>. In December 2026 its window drew 63 pictures a second on an 8-core Ryzen with Windows, used about 5% of the processor and 39 MB of memory, and had new positions 1.9 ms after a picture arrived. The program drew these pictures itself. With the camera of a laptop, which gave 15 pictures a second, new positions came 11.6 ms after a picture was handed over, 7.4 ms of them waiting, with 3.4% of the processor and 49 MB. A larger window costs more.</p>
 <h3 id="174-desktop-manifest-configuration-and-gui-builds"><span class="section-number">17.4</span> Desktop Manifest Configuration and GUI Builds</h3>
 <p>Configure standalone desktop properties in the <code>[app]</code> section of <code>iris.toml</code>:</p>
