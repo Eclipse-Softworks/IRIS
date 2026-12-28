@@ -279,6 +279,9 @@ jobs:
                 awk '{print "- " $NF}' | sort -u || true
               echo "See the platform test log artifact for diagnostics."
             } >> "$GITHUB_STEP_SUMMARY"
+            # Pupil shows these notes in the pull request.
+            { grep -Eo '^error: test failed, to rerun pass .--test [a-z0-9_]+' platform-tests.log || true; } |
+              awk '{print "::error title=Failed test::cargo test --test " $NF}' | sort -u
           fi
 
       - name: Preserve platform test results

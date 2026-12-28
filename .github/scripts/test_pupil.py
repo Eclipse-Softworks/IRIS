@@ -7,16 +7,19 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import yaml
 
-from pupil import DEQUEUE, ENQUEUE, GATE, QUERY, Failure, Pupil
+from pupil import DEQUEUE, ENQUEUE, GATE, QUERY, Failure, Pupil, api
 
 
 class Commands(unittest.TestCase):
     def setUp(self):
         self.role = "write"
-        self.pr = dict(id="PR_id", state="OPEN", headRefOid="a"*40, baseRefName="master",
+        self.queue = {"id": "queue"}
+        self.notes = {}
+        self.pr = dict(id="PR_id", author={"login": "guest"}, state="OPEN", headRefOid="a"*40, baseRefName="master",
                        isDraft=False, isInMergeQueue=False, mergeable="MERGEABLE",
                        reviewDecision=None, headRepository={"databaseId": 24}, headRefName="work")
         self.run = dict(id=117, event="pull_request", head_sha="a"*40,
@@ -32,12 +35,16 @@ class Commands(unittest.TestCase):
 
     def request(self, method, endpoint, body=None):
         if endpoint == "graphql" and body["query"] == QUERY:
-            return {"data": {"repository": {"pullRequest": self.pr}}}
+            return {"data": {"repository": {"mergeQueue": self.queue, "pullRequest": self.pr}}}
         if method == "POST":
             self.writes.append((endpoint, body))
             return {}
         if endpoint.endswith("/collaborators/dev/permission"):
             return {"permission": self.role}
+        if endpoint.endswith("/collaborators/Guest/permission"):
+            return {"permission": "read"}
+        if endpoint.startswith("repos/team/iris/check-runs/"):
+            return [{"message": text} for text in self.notes.get(int(endpoint.split("/")[4]), [])]
         if endpoint.startswith("repos/team/iris/actions/workflows/ci.yml/runs?"):
             self.assertIn("head_sha=" + self.pr["headRefOid"], endpoint)
             return {"workflow_runs": [self.run]}
@@ -121,6 +128,53 @@ class Commands(unittest.TestCase):
         self.assertNotIn("@someone", reply)
         self.assertFalse(self.writes)
 
+    def test_the_author_may_ask_and_retry(self):
+        def guest(command):
+            return self.bot.execute("@pupil " + command, "Guest")
+        self.assertIn("aaaaaaaaaaaa", guest("status"))
+        self.assertIn("status", guest("help"))
+        for command in ("try", "r-", "r+ aaaaaaaaaaaa", "test aaaaaaaaaaaa", "health"):
+            self.assertIn("Only maintainers", guest(command))
+        self.assertEqual(self.writes, [])
+        self.run["conclusion"] = "failure"
+        guest("retry")
+        self.assertEqual(self.writes[0][0], "repos/team/iris/actions/runs/117/rerun-failed-jobs")
+        self.run["run_attempt"] = 5
+        self.assertIn("ask a maintainer", guest("retry"))
+        self.assertEqual(len(self.writes), 1)
+        self.pr["author"] = None  # a deleted account
+        self.assertIsNone(guest("status"))
+
+    def test_start_checks_of_the_reviewed_revision_only(self):
+        self.assertIn("need no approval", self.command("test aaaaaaaaaaaa"))
+        self.run["conclusion"] = "action_required"
+        self.assertIn("Stale", self.command("test bbbbbbbbbbbb"))
+        self.assertIn("maintainer", self.command("why"))
+        self.assertEqual(self.writes, [])
+        self.assertIn("Started", self.command("test aaaaaaaaaaaa"))
+        self.assertEqual(self.writes, [("repos/team/iris/actions/runs/117/approve", None)])
+
+    def test_no_queue_is_said_and_nothing_merged(self):
+        self.queue = None
+        self.assertIn("no merge queue", self.command())
+        self.assertEqual(self.writes, [])
+
+    def test_why_gives_commands_and_names_lost_machines(self):
+        self.run["conclusion"] = "failure"
+        failed = [dict(name="Run tests", conclusion="failure")]
+        self.jobs = [dict(name="Linux", id=1, conclusion="failure", steps=failed),
+                     dict(name="Windows", id=2, conclusion="failure", steps=failed),
+                     dict(name="macOS", id=3, conclusion="cancelled", steps=[]),
+                     dict(name=GATE, id=4, conclusion="failure", steps=failed)]
+        self.notes = {1: ["cargo test --test byte_streams", "cargo test --test x; rm -rf /", "@everyone"],
+                      2: ["cargo test --test byte_streams", "The job was not acquired by Runner of type hosted"],
+                      3: ["The job was not acquired by Runner of type hosted even after multiple attempts"]}
+        reply = self.command("why")
+        self.assertEqual(reply.count("cargo test --test byte_streams"), 1)
+        self.assertEqual(reply.count("GitHub had no machine"), 1)
+        for text in ("rm -rf", "@everyone", GATE):
+            self.assertNotIn(text, reply)
+
     def test_event_origin(self):
         for path, value in [("sender", {"id": 55}), ("action", "edited"), ("issue", {"number": 3}),
                             ("repository", {"full_name": "other/repo"})]:
@@ -140,6 +194,31 @@ class Commands(unittest.TestCase):
         with self.assertRaises(Failure):
             self.bot.handle(self.event)
         self.assertIn("Queue rejected", self.writes[0][1]["body"])
+
+
+class Requests(unittest.TestCase):
+    def ask(self, method, *answers):
+        """How often GitHub is asked, and what comes of it, if it answers like this."""
+        results = [subprocess.CompletedProcess([], int(bool(error)), "[1]", error) for error in answers]
+        with mock.patch("pupil.subprocess.run", side_effect=results) as run, mock.patch("pupil.time.sleep"):
+            try:
+                return run, api(method, "repos/team/iris")
+            except Failure as error:
+                return run, str(error)
+
+    def test_read_again_when_github_does_not_answer(self):
+        run, result = self.ask("GET", "connection reset", "gh: Bad Gateway (HTTP 502)", "")
+        self.assertEqual((run.call_count, result), (3, [1]))
+        run, result = self.ask("GET", "reset", "reset", "reset")
+        self.assertIn("did not answer", result)
+        run, result = self.ask("GET", "gh: Not Found (HTTP 404)", "")
+        self.assertEqual(run.call_count, 1)
+        self.assertIn("HTTP 404", result)
+
+    def test_never_write_twice(self):
+        run, result = self.ask("POST", "connection reset", "")
+        self.assertEqual(run.call_count, 1)
+        self.assertIn("did not answer", result)
 
 
 class Pipeline(unittest.TestCase):

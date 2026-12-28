@@ -27,6 +27,8 @@ for them are collected in [Discussions](https://github.com/Eclipse-Softworks/IRI
 
 - **Checks:** GitHub builds and tests it on Linux, Windows and macOS. For your first pull request a
   maintainer has to start them. They take one to two hours, and **Pupil gate** sums them up.
+  If something fails, Pupil says in a comment what it was. Write `@pupil why` or `@pupil retry` on your
+  pull request to ask again; [all commands](../.github/PUPIL.md).
 - **Review:** a [code owner](../.github/CODEOWNERS) reads it. The project is small, so this can take some
   days. Please answer questions in the pull request; new commits need a new approval.
 - **Merging:** the change lands as one commit, or as your commits if each stands on its own.

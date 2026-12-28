@@ -36,6 +36,8 @@ class Monitoring(unittest.TestCase):
         if "/jobs?" in path:
             return {"jobs": [dict(id=77, name="Linux", conclusion="failure",
                                   steps=[dict(name="Install", conclusion="failure")])]}
+        if "/check-runs/" in path:
+            return []
         name = path.split("/workflows/")[1].split(".yml")[0]
         return {"workflow_runs": self.runs[name]}
 
