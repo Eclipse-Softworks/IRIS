@@ -4386,7 +4386,8 @@ impl<'t> Parser<'t> {
             let end = self.advance().span;
             return Ok(AstExpr::TupleIndex {
                 base: Box::new(base),
-                index: n as usize,
+                // No tuple is that long, and larger numbers mean something else.
+                index: (n as usize).min(super::ast::PAYLOAD - 1),
                 span: start.merge(end),
             });
         }

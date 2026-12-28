@@ -1656,10 +1656,8 @@ impl<'a> Checker<'a> {
             }
             AstExpr::TupleIndex { base, index, .. } => {
                 let p = self.place(base)?;
-                let ty = match self.resolve_value(&p.ty) {
-                    Ty::Tuple(ts) => ts.get(*index).cloned().unwrap_or(Ty::Unknown),
-                    _ => Ty::Unknown,
-                };
+                let of = self.resolve_value(&p.ty);
+                let ty = self.part_at(&of, *index).unwrap_or(Ty::Unknown);
                 Some(Place {
                     ty,
                     whole: false,
@@ -1678,6 +1676,23 @@ impl<'a> Checker<'a> {
                 }
             }
             AstExpr::Deref { expr, .. } | AstExpr::Unsafe { body: expr, .. } => self.place(expr),
+            _ => None,
+        }
+    }
+
+    /// The type of part `index` of an `of`: an element of a tuple, or the
+    /// payload of a variant (`payload_index`).
+    fn part_at(&mut self, of: &Ty, index: usize) -> Option<Ty> {
+        match (of, crate::parser::ast::payload_of(index)) {
+            (Ty::Tuple(ts), None) => ts.get(index).cloned(),
+            (Ty::Option(inner), Some((1, 0))) => Some((**inner).clone()),
+            (Ty::Result(ok, _), Some((0, 0))) => Some((**ok).clone()),
+            (Ty::Result(_, err), Some((1, 0))) => Some((**err).clone()),
+            (Ty::Named(choice), Some((variant, field))) => {
+                let fields = self.reg.module.enum_variant_fields(choice)?;
+                let ty = fields.get(variant)?.get(field)?.clone();
+                Some(self.ty_from_ir(&ty))
+            }
             _ => None,
         }
     }
@@ -3072,10 +3087,10 @@ impl<'a> Checker<'a> {
                 }
                 _ => return None,
             },
-            AstExpr::TupleIndex { base, index, .. } => match self.held_at(base)? {
-                Ty::Tuple(ts) => ts.get(*index)?.clone(),
-                _ => return None,
-            },
+            AstExpr::TupleIndex { base, index, .. } => {
+                let of = self.held_at(base)?;
+                self.part_at(&of, *index)?
+            }
             AstExpr::Index { base, .. } => match self.held_at(base)? {
                 Ty::List(e) | Ty::Array(e, _) => *e,
                 _ => return None,
@@ -4035,10 +4050,8 @@ impl<'a> Checker<'a> {
             }
             AstExpr::TupleIndex { base, index, .. } => {
                 let b = self.infer(base);
-                match self.resolve_value(&b) {
-                    Ty::Tuple(ts) => ts.get(*index).cloned().unwrap_or(Ty::Unknown),
-                    _ => Ty::Unknown,
-                }
+                let of = self.resolve_value(&b);
+                self.part_at(&of, *index).unwrap_or(Ty::Unknown)
             }
             AstExpr::ArrayLit { elems, span } => {
                 // Where the program asks for a list, or for trait objects

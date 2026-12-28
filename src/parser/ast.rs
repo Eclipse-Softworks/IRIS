@@ -647,6 +647,21 @@ pub enum AstBinOp {
     Or,
 }
 
+/// The first index of `TupleIndex` that is not an element of a tuple.
+pub(crate) const PAYLOAD: usize = 1 << 20;
+
+/// The index that stands for field `field` of variant `variant` of a choice.
+/// `none` and `ok` are variant 0, `some` and `err` variant 1.
+pub(crate) fn payload_index(variant: usize, field: usize) -> usize {
+    PAYLOAD + variant * 256 + field
+}
+
+/// The variant and the field that `payload_index` was given.
+pub(crate) fn payload_of(index: usize) -> Option<(usize, usize)> {
+    let index = index.checked_sub(PAYLOAD)?;
+    Some((index / 256, index % 256))
+}
+
 /// An expression in the AST.
 #[derive(Debug, Clone)]
 pub enum AstExpr {
@@ -734,7 +749,8 @@ pub enum AstExpr {
         elements: Vec<AstExpr>,
         span: Span,
     },
-    /// `expr.0` tuple index access
+    /// `expr.0` tuple index access. An `index` from `payload_index` is the
+    /// payload of a variant, which only the compiler writes.
     TupleIndex {
         base: Box<AstExpr>,
         index: usize,

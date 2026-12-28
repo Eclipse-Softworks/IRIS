@@ -203,6 +203,11 @@ impl<'m> Lowerer<'m> {
             crate::thir::ThirExprKind::TupleIndex { base, index } => {
                 match self.resolve_thir_place(base) {
                     Some(Ok((base_val, base_ty, base_place))) => {
+                        let (base_val, base_ty) =
+                            self.held_in_ref(base_val, base_ty, *index, e.span);
+                        if let Some(part) = self.read_payload(base_val, &base_ty, *index, e.span) {
+                            return Some(Ok(part));
+                        }
                         let elem_types =
                             match &base_ty {
                                 IrType::Tuple(elems) => elems.clone(),
@@ -2113,7 +2118,9 @@ impl<'m> Lowerer<'m> {
                 self.field_type(&self.thir_place_type(base)?, field)
             }
             ThirExprKind::TupleIndex { base, index } => {
-                super::part_type(self.thir_place_type(base)?, Some(*index))
+                let of = self.thir_place_type(base)?;
+                self.payload_type(&of, *index)
+                    .or_else(|| super::part_type(of, Some(*index)))
             }
             ThirExprKind::Index { base, .. } => super::part_type(self.thir_place_type(base)?, None),
             ThirExprKind::Deref(inner) => self.thir_place_type(inner),
@@ -2384,6 +2391,17 @@ impl<'m> Lowerer<'m> {
         span: Span,
     ) -> Result<(), LowerError> {
         let (base_val, base_ty) = self.lower_thir_expr_req(base)?;
+        if self.payload_type(&base_ty, index).is_some() {
+            let result = self.rebuild_payload(base_val, &base_ty, index, value_val, span);
+            return self.store_aggregate_to_thir_base(
+                base,
+                index,
+                result,
+                base_ty,
+                span,
+                "cannot change this payload: it must belong to a variable",
+            );
+        }
         let elem_types = match &base_ty {
             IrType::Tuple(elems) => elems.clone(),
             _ => {

@@ -1112,6 +1112,9 @@ pub(crate) fn free_symbol_uses(expr: &AstExpr, symbols: &HashSet<String>) -> Has
 
 fn rewrite_expr(expr: &mut AstExpr, names: &Names, bound: &mut BoundNames) {
     if let Some(parts) = &names.kept_parts {
+        if kept_parts::write_arms(expr, names, bound) {
+            return;
+        }
         if parts.write(expr, bound) {
             return;
         }
@@ -1441,6 +1444,9 @@ fn rewrite_block(block: &mut AstBlock, names: &Names, bound: &mut BoundNames) {
 fn rewrite_stmt(stmt: &mut AstStmt, names: &Names, bound: &mut BoundNames) {
     if let Some(parts) = &names.kept_parts {
         parts.leave_in(stmt, bound);
+        if kept_parts::write_loop(stmt, names, bound) {
+            return;
+        }
     }
     match stmt {
         AstStmt::Let {
