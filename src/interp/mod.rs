@@ -7911,19 +7911,27 @@ fn lookup_dynamic_symbol(name: &str) -> Option<*const u8> {
         libc_dlopen(std::ptr::null(), 1) as usize // RTLD_LAZY = 1
     }) as *mut u8;
 
-    if handle.is_null() {
-        return None;
-    }
-
     let cs = CString::new(name.as_bytes()).unwrap_or_default();
     unsafe {
-        let sym = libc_dlsym(handle, cs.as_ptr());
-        if !sym.is_null() {
-            Some(sym as *const u8)
-        } else {
-            None
+        if !handle.is_null() {
+            let sym = libc_dlsym(handle, cs.as_ptr());
+            if !sym.is_null() {
+                return Some(sym as *const u8);
+            }
         }
     }
+    // On Windows the program exports the functions for models, and the search above finds
+    // them. Here `dlsym` does not see what is linked into the program itself.
+    if name.starts_with("iris_mlrt_") || name.starts_with("iris_onnx_get_") {
+        let sym = unsafe { iris_runtime_resolve(cs.as_ptr()) };
+        return (!sym.is_null()).then_some(sym as *const u8);
+    }
+    None
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn iris_runtime_resolve(name: *const std::os::raw::c_char) -> *mut std::ffi::c_void;
 }
 
 #[cfg(not(any(windows, unix)))]
