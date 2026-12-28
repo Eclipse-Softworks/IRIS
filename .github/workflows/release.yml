@@ -19,6 +19,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Python on Windows would otherwise fail to print what is not in its code page.
+  PYTHONUTF8: '1'
   CARGO_INCREMENTAL: 0
 
 jobs:
