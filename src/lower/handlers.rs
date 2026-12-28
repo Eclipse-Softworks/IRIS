@@ -314,9 +314,6 @@ impl<'m> Lowerer<'m> {
         let mut this = self.new_sub_lowerer(builder, arm.body);
         let entry = this.builder.create_block(Some("entry"));
         this.builder.set_current_block(entry);
-        if !captured {
-            this.lower_constants(self.builder.func_name())?;
-        }
         for (name, _, ty) in &captures {
             let val = this.builder.add_block_param(entry, Some(name), ty.clone());
             this.bind_copy(name, val, ty.clone());

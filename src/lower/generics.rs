@@ -1032,16 +1032,16 @@ pub(super) fn lower_function_with_generics_and_subs(
         }
     }
 
-    // Inject global constants into scope, each after the constants it uses
-    // and otherwise in name order: the IR (and the embedded proof
-    // fingerprint taken from it) must not depend on hash order.
+    // Inject the global constants the body needs into scope, each after the
+    // constants it uses and otherwise in name order: the IR (and the embedded
+    // proof fingerprint taken from it) must not depend on hash order.
     //
     // A parameter hides a constant of its name, though not from the constants
     // themselves: the constant took its place, and `def f(n: i64)` beside
     // `const n: i64 = 5` computed with 5.
     let params_in_scope = std::mem::take(&mut lowerer.scope);
     let param_cells = std::mem::take(&mut lowerer.cell_vars);
-    lowerer.lower_constants(&func.name.name)?;
+    lowerer.lower_constants(func)?;
     lowerer.scope.extend(params_in_scope);
     lowerer.cell_vars = param_cells;
 

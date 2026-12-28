@@ -294,6 +294,26 @@ fn hardware_report_must_match_the_exact_build_and_zero_counters() {
 }
 
 #[test]
+fn an_unused_list_constant_allocates_nothing() {
+    let source = r#"
+const NAMES: list<str> = ["toggle", "pid"]
+const LIMIT: i64 = 20
+def control(x: i64) -> i64 { if x == LIMIT { 0 } else { 1 } }
+def main() -> i64 { control(20) }
+"#;
+    let prove = |source: &str, name: &str| {
+        let module = compile_to_module(source, name).expect("compile control");
+        validate_embedded_module(&module, EmbeddedTarget::CortexM4F, "main").expect("prove it")
+    };
+    let first = prove(source, "embedded_unused_constant");
+    let again = prove(source, "embedded_unused_constant");
+    assert_eq!(first.fingerprint, again.fingerprint);
+    let without = source.replace("const NAMES: list<str> = [\"toggle\", \"pid\"]", "");
+    let without = prove(&without, "embedded_unused_constant");
+    assert_eq!(first.fingerprint, without.fingerprint);
+}
+
+#[test]
 fn proof_fingerprint_changes_when_reachable_code_changes() {
     let first = compile_to_module("def main() -> i64 { 0 }", "embedded_fingerprint_a")
         .expect("compile first image");

@@ -23,6 +23,7 @@
 mod array_args;
 mod calls;
 mod captures;
+mod constants;
 mod control;
 mod coverage;
 mod dotted;
@@ -626,7 +627,7 @@ thread_local! {
     static CURRENT_SHARED_REF_PARAMS: RefCell<HashMap<String, Vec<bool>>> =
         RefCell::new(HashMap::new());
     /// For each function some constant's initialiser can reach, the constants
-    /// its prologue may lower; functions absent here lower them all. See #145.
+    /// its prologue may lower; functions absent here may lower any. See #145.
     static CONST_INIT_REACH: RefCell<HashMap<String, HashSet<String>>> =
         RefCell::new(HashMap::new());
     /// The order prologues lower the constants in: each after the constants
@@ -729,12 +730,12 @@ fn referenced_names(visit_root: impl FnOnce(&mut dyn FnMut(&AstExpr))) -> HashSe
 
 /// Decide which constants each function's prologue may lower (#145).
 ///
-/// Every prologue lowers the global constants' initialisers. A function that
-/// an initialiser can reach -- through calls, or through other constants -- must
-/// not lower one that leads back to it, or evaluating the constant never ends.
-/// Such a function gets only the constants its body names (and the constants
-/// those depend on), minus any that reach the function itself: those form a
-/// genuine cycle. Functions no initialiser reaches keep every constant.
+/// A prologue lowers the initialisers of the constants its function needs
+/// (`constants`). A function that an initialiser can reach -- through calls, or
+/// through other constants -- must not lower one that leads back to it, or
+/// evaluating the constant never ends. Such a function gets only the constants
+/// it can reach, minus any that reach the function itself: those form a
+/// genuine cycle. Functions no initialiser reaches may lower any constant.
 fn set_const_init_reach(ast: &crate::parser::ast::AstModule) -> Result<(), LowerError> {
     let mut edges: HashMap<String, HashSet<String>> = HashMap::new();
     let mut fns: HashSet<String> = HashSet::new();
@@ -1619,6 +1620,7 @@ pub fn lower(ast: &AstModule, module_name: &str) -> Result<IrModule, LowerError>
 
     handlers::check_continuations(ast)?;
     set_const_init_reach(ast)?;
+    constants::start(ast);
     let const_defs_map: HashMap<String, AstExpr> = ast
         .consts
         .iter()
@@ -2833,6 +2835,8 @@ pub fn lower(ast: &AstModule, module_name: &str) -> Result<IrModule, LowerError>
     let mut all_lifted: Vec<crate::ir::function::IrFunction> = Vec::new();
     // Each function's lowering error, with the function's extent.
     let mut errors: Vec<(crate::parser::lexer::Span, LowerError)> = Vec::new();
+    let mut lowered_any = false;
+    constants::forget_made();
     for func in ast
         .functions
         .iter()
@@ -2870,6 +2874,30 @@ pub fn lower(ast: &AstModule, module_name: &str) -> Result<IrModule, LowerError>
                 span: func.name.span,
             })?;
         all_lifted.extend(lifted);
+        lowered_any = true;
+    }
+    // A mistake in a constant that no function needs is an error, too. What
+    // this makes is thrown away, so the caches are its own.
+    if lowered_any || !errors.is_empty() {
+        for (extent, reader) in constants::readers_of_the_rest(ast) {
+            let lowered = lower_function_with_generics(
+                &reader,
+                &module,
+                &fn_sigs,
+                &const_defs,
+                generic_fns.clone(),
+                Default::default(),
+                Default::default(),
+                trait_dispatch.clone(),
+                fn_defaults.clone(),
+                fn_param_names.clone(),
+                fn_param_types.clone(),
+                lambda_counter.clone(),
+            );
+            if let Err(e) = lowered {
+                errors.push((extent, e));
+            }
+        }
     }
     // The methods of generic impls, for the types they turned out to be used
     // with. Lowering one can ask for another.
@@ -2929,8 +2957,8 @@ pub fn lower(ast: &AstModule, module_name: &str) -> Result<IrModule, LowerError>
         let by_checker = told.len();
         let mut all = checked;
         for (extent, e) in errors {
-            // Every function lowers the constants, so each finds the mistake
-            // in one of them.
+            // Every function that needs a constant lowers it, so each finds
+            // the mistake in it.
             let place = at(&e);
             if told[..by_checker]
                 .iter()
@@ -6255,27 +6283,6 @@ impl<'m> Lowerer<'m> {
         })
     }
 
-    /// Gives the function being lowered, which is `name` or a part of it, the
-    /// program's constants.
-    fn lower_constants(&mut self, name: &str) -> Result<(), LowerError> {
-        let const_defs = self.const_defs.clone();
-        for constant in const_prologue_order(&const_defs) {
-            // A built-in's name means that in a brought file's code (#199).
-            if builtin_name_hidden(name, &constant, &constant) {
-                continue;
-            }
-            // A function a constant's initialiser reaches lowers only the
-            // constants it names, and none that lead back to it (#145).
-            if !const_in_prologue(&constant, name) {
-                continue;
-            }
-            let value = self.lower_expr(&const_defs[&constant])?;
-            self.scope.insert(constant, value);
-        }
-        self.note_constants(name);
-        Ok(())
-    }
-
     /// Lowers `code`, whose value nothing uses.
     fn lower_discarded(&mut self, code: Code) -> Result<(), LowerError> {
         match code {
@@ -6898,8 +6905,9 @@ impl<'m> Lowerer<'m> {
         (result, ty)
     }
 
-    /// The constant with the full name `name`. Function prologues put them in
-    /// scope; other code (a handler's body) computes it here.
+    /// The constant with the full name `name`. Function prologues put those
+    /// their bodies need in scope; other code (a handler's arm) computes it
+    /// here.
     fn constant(&mut self, name: &str) -> Option<Result<(ValueId, IrType), LowerError>> {
         if let Some(found) = self.scope.get(name) {
             return Some(Ok(found.clone()));
